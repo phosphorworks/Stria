@@ -20,33 +20,33 @@ fit each prompt.
 
 ## Overview
 
-Stria is a real-time systems programming language designed for data-oriented design, strict compile-time memory safety
-without garbage collection or explicit lifetime annotations, structured concurrency, zero-overhead lambdas, direct C
-and C++ library interop, and LLM-first tooling. This repository holds the Stage 0 bootstrap compiler in C++20 (zero Qt)
-and the canonical language specification.
+Stria is a real-time systems programming language in C++20 with no Qt. It targets data-oriented design, compile-time
+memory safety without garbage collection or lifetime annotations, structured concurrency and direct C and C++ interop.
+This repository holds the Stage 0 bootstrap compiler and the canonical language specification.
 
 ## Layout
 
 | Path | What |
 | --- | --- |
 | `src/` | `stria_core` static library (source manager, structured diagnostics, SoA lexer and string interner, SoA AST, strict LL(2) parser) and the `stria` CLI |
-| `tests/` | `stria_tests` GoogleTest suite covering lexing, strict LL(2) parsing, flat precedence rules, prior-aware diagnostics and JSON output |
-| `docs/SPEC.llm.md` | Canonical LLM-ready Stria v0.3 specification |
-| `docs/DESIGN.md` | Architecture, soundness invariants and compiler design blueprint |
+| `tests/` | `stria_tests` GoogleTest suite covering sources, lexing, strict LL(2) parsing, precedence rules, prior-aware diagnostics and JSON output |
+| `docs/` | `SPEC.llm.md` (canonical Stria v0.3 specification), `DESIGN.md` (compiler architecture) and `README.md` (index) |
+| `cmake/` | `StriaDependencies.cmake` for the shared CI pin check |
 
 ## Build and test
 
 ```sh
-../workspace/tools/run-slot cmake --workflow --preset dev
-../workspace/tools/run-slot cmake --workflow --preset asan
+cmake --workflow --preset dev
+cmake --workflow --preset asan
 ```
 
 - Needs a C++20 compiler (GCC or Clang), CMake 3.25, Ninja and GoogleTest.
-- Builds with `-Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wno-sign-conversion`. Zero warnings under both GCC and Clang is required.
-- Every build and test run runs inside `../workspace/tools/run-slot`.
+- Target warnings use `-Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wno-sign-conversion` on GCC and Clang.
+- CI runs `cpp-ci.yml` on Arch with GCC and Clang, pin checks, `clang-format` lint and staged install.
+- The compiler, tests and docs are GPL-3.0-or-later. Configuration files are CC0-1.0.
 
 ## Rules
 
 - Keep compiler data structures flat and Structure-of-Arrays (`u32` handles with `0` as the invalid sentinel) with no per-node heap allocations.
-- Keep `stria` free of Qt and external runtime dependencies in Stage 0 core.
-- Every syntax or semantic rule implemented in `src/` must match `docs/SPEC.llm.md` exactly.
+- Keep Stage 0 `stria_core` free of Qt and external runtime dependencies.
+- Keep every implemented syntax and semantic rule aligned with `docs/SPEC.llm.md`.

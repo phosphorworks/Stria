@@ -4,6 +4,7 @@
 #include "Parser.h"
 
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace Stria {
@@ -72,7 +73,6 @@ bool familiesConflict(PrecFamily parent, PrecFamily child)
     if (parent == PrecFamily::None || child == PrecFamily::None) {
         return false;
     }
-    // Bitwise/Shift cannot mix with Mul, Add, or Cmp without ().
     if (parent == PrecFamily::Bitwise
         && (child == PrecFamily::Mul || child == PrecFamily::Add || child == PrecFamily::Cmp)) {
         return true;
@@ -81,12 +81,10 @@ bool familiesConflict(PrecFamily parent, PrecFamily child)
         && (parent == PrecFamily::Mul || parent == PrecFamily::Add || parent == PrecFamily::Cmp)) {
         return true;
     }
-    // Logical `and` and `or` cannot mix without ().
     if ((parent == PrecFamily::And && child == PrecFamily::Or)
         || (parent == PrecFamily::Or && child == PrecFamily::And)) {
         return true;
     }
-    // Comparison and Range are non-chaining.
     if (parent == PrecFamily::Cmp && child == PrecFamily::Cmp) {
         return true;
     }
@@ -94,6 +92,29 @@ bool familiesConflict(PrecFamily parent, PrecFamily child)
         return true;
     }
     return false;
+}
+
+bool isSimpleDecimalPair(std::string_view text, std::string_view& leftOut, std::string_view& rightOut)
+{
+    const size_t dot = text.find('.');
+    if (dot == std::string_view::npos || dot == 0 || dot + 1 >= text.size()) {
+        return false;
+    }
+    const std::string_view lhs = text.substr(0, dot);
+    const std::string_view rhs = text.substr(dot + 1);
+    for (char c : lhs) {
+        if (c < '0' || c > '9') {
+            return false;
+        }
+    }
+    for (char c : rhs) {
+        if (c < '0' || c > '9') {
+            return false;
+        }
+    }
+    leftOut = lhs;
+    rightOut = rhs;
+    return true;
 }
 
 class Parser
@@ -129,7 +150,7 @@ public:
                 const TokIdx before = m_pos;
                 items.push_back(parseTopDecl());
                 if (m_pos == before && !atEof()) {
-                    advance(); // Guarantee forward progress on syntax recovery.
+                    advance();
                 }
             }
         }
@@ -145,6 +166,7 @@ private:
     AstPool& m_ast;
     DiagSink& m_diags;
     TokIdx m_pos;
+    uint32_t m_groupDepth = 0;
 
     TokenKind peek(uint32_t delta = 0) const
     {
@@ -166,6 +188,11 @@ private:
     bool checkNext(TokenKind k) const
     {
         return peek(1) == k;
+    }
+
+    bool stmtTerminatedByNewline() const
+    {
+        return m_groupDepth == 0 && m_tokens.precededByNewline(m_pos);
     }
 
     bool checkIdentText(std::string_view text, uint32_t delta = 0) const
@@ -190,10 +217,12 @@ private:
 
     static Span mergeSpans(Span a, Span b)
     {
-        if (a.file == kInvalidFile)
+        if (a.file == kInvalidFile) {
             return b;
-        if (b.file == kInvalidFile)
+        }
+        if (b.file == kInvalidFile) {
             return a;
+        }
         const uint32_t end =
             (b.offset + b.length > a.offset + a.length) ? (b.offset + b.length) : (a.offset + a.length);
         return Span{a.file, a.offset, end - a.offset};
@@ -228,6 +257,25 @@ private:
         return false;
     }
 
+    SymId expectIdent(const char* context)
+    {
+        if (check(TokenKind::Ident)) {
+            return m_tokens.syms[advance()];
+        }
+        errorHere("E_PARSE_EXPECTED_IDENT",
+                  std::string("expected identifier ") + context + ", found " + tokenKindName(peek()));
+        return kInvalidSym;
+    }
+
+    SymId tokenSymOrSlice(TokIdx tok)
+    {
+        const SymId s = m_tokens.syms[tok];
+        if (s != kInvalidSym) {
+            return s;
+        }
+        return m_strings.intern(m_sources.slice(m_tokens.spanOf(tok)));
+    }
+
     void errorHere(std::string code, std::string msg, std::string hint = {})
     {
         m_diags.error(std::move(code), curSpan(), std::move(msg), std::move(hint));
@@ -256,21 +304,18 @@ private:
 
     SymId parseModPath()
     {
-        std::string full;
-        if (check(TokenKind::Ident)) {
-            full += m_strings.view(m_tokens.syms[advance()]);
-        } else {
-            errorHere("E_PARSE_EXPECTED_IDENT", "expected module path identifier");
+        const SymId head = expectIdent("in module path");
+        if (head == kInvalidSym) {
             return kInvalidSym;
         }
+        std::string full(m_strings.view(head));
         while (match(TokenKind::Slash)) {
             full.push_back('/');
-            if (check(TokenKind::Ident)) {
-                full += m_strings.view(m_tokens.syms[advance()]);
-            } else {
-                errorHere("E_PARSE_EXPECTED_IDENT", "expected identifier after '/' in module path");
+            const SymId seg = expectIdent("after '/' in module path");
+            if (seg == kInvalidSym) {
                 break;
             }
+            full += m_strings.view(seg);
         }
         return m_strings.intern(full);
     }
@@ -278,13 +323,11 @@ private:
     SymId parseQualifiedPath(Span& spanOut)
     {
         spanOut = curSpan();
-        std::string full;
-        if (check(TokenKind::Ident)) {
-            full += m_strings.view(m_tokens.syms[advance()]);
-        } else {
-            errorHere("E_PARSE_EXPECTED_IDENT", "expected identifier in path");
+        const SymId head = expectIdent("in path");
+        if (head == kInvalidSym) {
             return kInvalidSym;
         }
+        std::string full(m_strings.view(head));
         while (check(TokenKind::Dot) && checkNext(TokenKind::Ident)) {
             advance();
             full.push_back('.');
@@ -305,11 +348,7 @@ private:
         if (kw == TokenKind::KwImport) {
             target = parseModPath();
             if (match(TokenKind::KwAs)) {
-                if (check(TokenKind::Ident)) {
-                    alias = m_tokens.syms[advance()];
-                } else {
-                    errorHere("E_PARSE_EXPECTED_IDENT", "expected alias after 'as'");
-                }
+                alias = expectIdent("after 'as'");
             }
         } else {
             nk = (kw == TokenKind::KwCImport) ? NodeKind::CImportDecl : NodeKind::CppImportDecl;
@@ -319,11 +358,7 @@ private:
                 errorHere("E_PARSE_EXPECTED_STRING", "expected header string literal");
             }
             if (expect(TokenKind::KwAs, "after header import")) {
-                if (check(TokenKind::Ident)) {
-                    alias = m_tokens.syms[advance()];
-                } else {
-                    errorHere("E_PARSE_EXPECTED_IDENT", "expected alias identifier after 'as'");
-                }
+                alias = expectIdent("after 'as'");
             }
         }
         return m_ast.add(nk, mergeSpans(start, prevSpan()), target, 0, alias);
@@ -346,16 +381,21 @@ private:
             }
             std::vector<NodeId> args;
             if (match(TokenKind::LParen)) {
+                ++m_groupDepth;
                 while (!check(TokenKind::RParen) && !atEof()) {
+                    const Span aStart = curSpan();
+                    SymId key = kInvalidSym;
                     if (check(TokenKind::Ident) && checkNext(TokenKind::Eq)) {
-                        advance();
+                        key = m_tokens.syms[advance()];
                         advance();
                     }
-                    args.push_back(parseExpr(false));
+                    const NodeId val = parseExpr(false);
+                    args.push_back(m_ast.add(NodeKind::AttrArg, mergeSpans(aStart, prevSpan()), key, 0, val));
                     if (!match(TokenKind::Comma)) {
                         break;
                     }
                 }
+                --m_groupDepth;
                 expect(TokenKind::RParen, "closing attribute arguments");
             }
             const NodeList list = m_ast.addList(args);
@@ -367,15 +407,13 @@ private:
     NodeId parseTopDecl()
     {
         const Span start = curSpan();
-        const auto attrs = parseAttrs();
-        (void)attrs; // Stored in AST pool; attached to decls in later sema pass.
+        std::vector<NodeId> attrs = parseAttrs();
 
         uint32_t flagBits = 0;
         if (match(TokenKind::KwPub)) {
             flagBits |= kFlagPub;
         }
 
-        // Prior-aware checks for common Rust/C++ top-level mistakes.
         if (checkIdentText("impl")) {
             emitPrior("E_PRIOR_TRAIT_IMPL", curSpan(), "Stria has no 'impl' blocks or traits",
                       "define plain module functions `fn op(inout x: T)` in the type's defining module",
@@ -393,41 +431,41 @@ private:
 
         switch (peek()) {
         case TokenKind::KwFn:
-            return parseFnDecl(flagBits, true);
+            return parseFnDecl(flagBits, true, attrs);
         case TokenKind::KwView:
             if (checkNext(TokenKind::KwStruct)) {
                 advance();
-                return parseStructDecl(flagBits | kFlagView);
+                return parseStructDecl(flagBits | kFlagView, attrs);
             }
             break;
         case TokenKind::KwLinear:
             if (checkNext(TokenKind::KwStruct)) {
                 advance();
-                return parseStructDecl(flagBits | kFlagLinear);
+                return parseStructDecl(flagBits | kFlagLinear, attrs);
             }
             if (checkNext(TokenKind::KwEnum)) {
                 advance();
-                return parseEnumDecl(flagBits | kFlagLinear);
+                return parseEnumDecl(flagBits | kFlagLinear, attrs);
             }
             break;
         case TokenKind::KwStruct:
-            return parseStructDecl(flagBits);
+            return parseStructDecl(flagBits, attrs);
         case TokenKind::KwTable:
-            return parseTableDecl(flagBits);
+            return parseTableDecl(flagBits, attrs);
         case TokenKind::KwEnum:
-            return parseEnumDecl(flagBits);
+            return parseEnumDecl(flagBits, attrs);
         case TokenKind::KwType:
-            return parseTypeDecl(flagBits);
+            return parseTypeDecl(flagBits, attrs);
         case TokenKind::KwPar:
             if (checkNext(TokenKind::KwCap)) {
                 advance();
-                return parseCapDecl(flagBits | kFlagPar);
+                return parseCapDecl(flagBits | kFlagPar, attrs);
             }
             break;
         case TokenKind::KwCap:
-            return parseCapDecl(flagBits);
+            return parseCapDecl(flagBits, attrs);
         case TokenKind::KwCapset:
-            return parseCapsetDecl(flagBits);
+            return parseCapsetDecl(flagBits, attrs);
         case TokenKind::KwConst:
             return parseConstDecl(flagBits);
         case TokenKind::KwTest:
@@ -469,63 +507,66 @@ private:
         if (!match(TokenKind::LBracket)) {
             return params;
         }
+        ++m_groupDepth;
+        if (check(TokenKind::RBracket)) {
+            errorHere("E_PARSE_EMPTY_LIST", "generic parameter list cannot be empty");
+        }
         while (!check(TokenKind::RBracket) && !atEof()) {
             const Span start = curSpan();
             uint32_t f = 0;
+            std::vector<NodeId> bounds;
             if (match(TokenKind::KwConst)) {
                 f |= kFlagConst;
-                const SymId name = check(TokenKind::Ident) ? m_tokens.syms[advance()] : kInvalidSym;
+                const SymId name = expectIdent("in const generic parameter");
                 expect(TokenKind::Colon, "in const generic parameter");
                 const NodeId ty = parseType(false);
-                params.push_back(m_ast.add(NodeKind::GenParam, mergeSpans(start, prevSpan()), name, f, ty));
+                params.push_back(m_ast.add(NodeKind::GenParam, mergeSpans(start, prevSpan()), name, f, 0, 0, ty));
             } else {
                 if (match(TokenKind::KwErr)) {
                     f |= kFlagErr;
                 } else if (match(TokenKind::KwLinear)) {
                     f |= kFlagLinear;
                 }
-                const SymId name = check(TokenKind::Ident) ? m_tokens.syms[advance()] : kInvalidSym;
-                if (name == kInvalidSym) {
-                    errorHere("E_PARSE_EXPECTED_IDENT", "expected generic parameter name");
-                }
+                const SymId name = expectIdent("as generic parameter name");
                 if (match(TokenKind::Colon)) {
                     do {
-                        if (check(TokenKind::Ident)) {
-                            advance();
-                        } else {
-                            errorHere("E_PARSE_EXPECTED_IDENT", "expected bound name");
+                        const Span bStart = curSpan();
+                        const SymId bName = expectIdent("as generic bound");
+                        if (bName == kInvalidSym) {
                             break;
                         }
+                        bounds.push_back(m_ast.add(NodeKind::Bound, bStart, bName));
                     } while (match(TokenKind::Plus));
                 }
                 NodeId defTy = kInvalidNode;
                 if (match(TokenKind::Eq)) {
                     defTy = parseType(false);
                 }
-                params.push_back(m_ast.add(NodeKind::GenParam, mergeSpans(start, prevSpan()), name, f, defTy));
+                const NodeList bList = m_ast.addList(bounds);
+                params.push_back(m_ast.add(NodeKind::GenParam, mergeSpans(start, prevSpan()), name, f, bList.start,
+                                           bList.count, defTy));
             }
             if (!match(TokenKind::Comma)) {
                 break;
             }
         }
+        --m_groupDepth;
         expect(TokenKind::RBracket, "closing generic parameters");
         return params;
     }
 
-    NodeId parseFnDecl(uint32_t flagBits, bool requireBody)
+    NodeId parseFnDecl(uint32_t flagBits, bool requireBody, const std::vector<NodeId>& attrs)
     {
         const Span start = curSpan();
         expect(TokenKind::KwFn, "at function declaration");
-        SymId name = kInvalidSym;
-        if (check(TokenKind::Ident)) {
-            name = m_tokens.syms[advance()];
-        } else {
-            errorHere("E_PARSE_EXPECTED_IDENT", "expected function name");
-        }
+        const SymId name = expectIdent("as function name");
 
-        std::vector<NodeId> items = parseGenParams();
+        std::vector<NodeId> items = attrs;
+        const auto genParams = parseGenParams();
+        items.insert(items.end(), genParams.begin(), genParams.end());
 
         if (expect(TokenKind::LParen, "starting parameter list")) {
+            ++m_groupDepth;
             while (!check(TokenKind::RParen) && !atEof()) {
                 const Span pStart = curSpan();
                 uint32_t pFlags = 0;
@@ -536,9 +577,8 @@ private:
                 } else if (match(TokenKind::KwMove)) {
                     pFlags |= kFlagMove;
                 }
-                const SymId pName = check(TokenKind::Ident) ? m_tokens.syms[advance()] : kInvalidSym;
+                const SymId pName = expectIdent("as parameter name");
                 if (pName == kInvalidSym) {
-                    errorHere("E_PARSE_EXPECTED_IDENT", "expected parameter name");
                     break;
                 }
                 expect(TokenKind::Colon, "after parameter name");
@@ -548,6 +588,7 @@ private:
                     break;
                 }
             }
+            --m_groupDepth;
             expect(TokenKind::RParen, "closing parameter list");
         }
 
@@ -564,7 +605,9 @@ private:
             const bool isReq = check(TokenKind::KwRequires);
             advance();
             expect(TokenKind::LParen, "after contract keyword");
+            ++m_groupDepth;
             const NodeId expr = parseExpr(false);
+            --m_groupDepth;
             expect(TokenKind::RParen, "closing contract expression");
             items.push_back(m_ast.add(NodeKind::Contract, mergeSpans(cStart, prevSpan()),
                                       m_strings.intern(isReq ? "requires" : "ensures"), 0, expr));
@@ -588,7 +631,7 @@ private:
         do {
             Span sp{};
             const SymId capPath = parseQualifiedPath(sp);
-            out.push_back(m_ast.add(NodeKind::TypePath, sp, capPath));
+            out.push_back(m_ast.add(NodeKind::NeedsItem, sp, capPath));
         } while (match(TokenKind::Comma));
     }
 
@@ -598,25 +641,25 @@ private:
             return;
         }
         do {
-            out.push_back(parseType(false));
+            const Span start = curSpan();
+            const NodeId errTy = parseType(false);
+            out.push_back(m_ast.add(NodeKind::FailsItem, mergeSpans(start, prevSpan()), kInvalidSym, 0, errTy));
         } while (match(TokenKind::Pipe));
     }
 
-    NodeId parseStructDecl(uint32_t flagBits)
+    NodeId parseStructDecl(uint32_t flagBits, const std::vector<NodeId>& attrs)
     {
         const Span start = curSpan();
         expect(TokenKind::KwStruct, "at struct declaration");
-        const SymId name = check(TokenKind::Ident) ? m_tokens.syms[advance()] : kInvalidSym;
-        if (name == kInvalidSym) {
-            errorHere("E_PARSE_EXPECTED_IDENT", "expected struct name");
-        }
-        std::vector<NodeId> fields = parseGenParams();
+        const SymId name = expectIdent("as struct name");
+        std::vector<NodeId> fields = attrs;
+        const auto genParams = parseGenParams();
+        fields.insert(fields.end(), genParams.begin(), genParams.end());
         if (expect(TokenKind::LBrace, "opening struct body")) {
             while (!check(TokenKind::RBrace) && !atEof()) {
                 const Span fStart = curSpan();
-                const SymId fName = check(TokenKind::Ident) ? m_tokens.syms[advance()] : kInvalidSym;
+                const SymId fName = expectIdent("as field name");
                 if (fName == kInvalidSym) {
-                    errorHere("E_PARSE_EXPECTED_IDENT", "expected field name");
                     break;
                 }
                 expect(TokenKind::Colon, "after field name");
@@ -632,15 +675,12 @@ private:
         return m_ast.add(NodeKind::StructDecl, mergeSpans(start, prevSpan()), name, flagBits, list.start, list.count);
     }
 
-    NodeId parseTableDecl(uint32_t flagBits)
+    NodeId parseTableDecl(uint32_t flagBits, const std::vector<NodeId>& attrs)
     {
         const Span start = curSpan();
         expect(TokenKind::KwTable, "at table declaration");
-        const SymId name = check(TokenKind::Ident) ? m_tokens.syms[advance()] : kInvalidSym;
-        if (name == kInvalidSym) {
-            errorHere("E_PARSE_EXPECTED_IDENT", "expected table name");
-        }
-        std::vector<NodeId> cols;
+        const SymId name = expectIdent("as table name");
+        std::vector<NodeId> cols = attrs;
         if (expect(TokenKind::LBrace, "opening table body")) {
             while (!check(TokenKind::RBrace) && !atEof()) {
                 const Span cStart = curSpan();
@@ -648,9 +688,8 @@ private:
                 if (match(TokenKind::KwCold)) {
                     cFlags |= kFlagCold;
                 }
-                const SymId cName = check(TokenKind::Ident) ? m_tokens.syms[advance()] : kInvalidSym;
+                const SymId cName = expectIdent("as column name");
                 if (cName == kInvalidSym) {
-                    errorHere("E_PARSE_EXPECTED_IDENT", "expected column name");
                     break;
                 }
                 expect(TokenKind::Colon, "after column name");
@@ -666,35 +705,38 @@ private:
         return m_ast.add(NodeKind::TableDecl, mergeSpans(start, prevSpan()), name, flagBits, list.start, list.count);
     }
 
-    NodeId parseEnumDecl(uint32_t flagBits)
+    NodeId parseEnumDecl(uint32_t flagBits, const std::vector<NodeId>& attrs)
     {
         const Span start = curSpan();
         expect(TokenKind::KwEnum, "at enum declaration");
-        const SymId name = check(TokenKind::Ident) ? m_tokens.syms[advance()] : kInvalidSym;
-        std::vector<NodeId> variants = parseGenParams();
+        const SymId name = expectIdent("as enum name");
+        std::vector<NodeId> variants = attrs;
+        const auto genParams = parseGenParams();
+        variants.insert(variants.end(), genParams.begin(), genParams.end());
+        SymId reprSym = kInvalidSym;
         if (match(TokenKind::Colon)) {
-            if (check(TokenKind::Ident)) {
-                advance();
-            } else {
-                errorHere("E_PARSE_EXPECTED_IDENT", "expected enum integer representation type");
-            }
+            reprSym = expectIdent("as enum integer representation type");
         }
         if (expect(TokenKind::LBrace, "opening enum body")) {
             while (!check(TokenKind::RBrace) && !atEof()) {
                 const Span vStart = curSpan();
-                const SymId vName = check(TokenKind::Ident) ? m_tokens.syms[advance()] : kInvalidSym;
+                const SymId vName = expectIdent("as variant name");
                 if (vName == kInvalidSym) {
-                    errorHere("E_PARSE_EXPECTED_IDENT", "expected variant name");
                     break;
                 }
                 std::vector<NodeId> payload;
                 if (match(TokenKind::LParen)) {
+                    ++m_groupDepth;
+                    if (check(TokenKind::RParen)) {
+                        errorHere("E_PARSE_EMPTY_LIST", "enum variant payload cannot be empty");
+                    }
                     while (!check(TokenKind::RParen) && !atEof()) {
                         payload.push_back(parseType(false));
                         if (!match(TokenKind::Comma)) {
                             break;
                         }
                     }
+                    --m_groupDepth;
                     expect(TokenKind::RParen, "closing variant payload");
                 }
                 const NodeList pl = m_ast.addList(payload);
@@ -707,41 +749,48 @@ private:
             expect(TokenKind::RBrace, "closing enum body");
         }
         const NodeList list = m_ast.addList(variants);
-        return m_ast.add(NodeKind::EnumDecl, mergeSpans(start, prevSpan()), name, flagBits, list.start, list.count);
+        return m_ast.add(NodeKind::EnumDecl, mergeSpans(start, prevSpan()), name, flagBits, list.start, list.count,
+                         reprSym);
     }
 
-    NodeId parseTypeDecl(uint32_t flagBits)
+    NodeId parseTypeDecl(uint32_t flagBits, const std::vector<NodeId>& attrs)
     {
         const Span start = curSpan();
         expect(TokenKind::KwType, "at type declaration");
-        const SymId name = check(TokenKind::Ident) ? m_tokens.syms[advance()] : kInvalidSym;
-        (void)parseGenParams();
+        const SymId name = expectIdent("as type alias name");
+        std::vector<NodeId> meta = attrs;
+        const auto genParams = parseGenParams();
+        meta.insert(meta.end(), genParams.begin(), genParams.end());
         expect(TokenKind::Eq, "in type declaration");
         if (match(TokenKind::KwDistinct)) {
             flagBits |= kFlagDistinct;
         }
         const NodeId target = parseType(false);
-        return m_ast.add(NodeKind::TypeDecl, mergeSpans(start, prevSpan()), name, flagBits, target);
+        const NodeList list = m_ast.addList(meta);
+        return m_ast.add(NodeKind::TypeDecl, mergeSpans(start, prevSpan()), name, flagBits, list.start, list.count,
+                         target);
     }
 
-    NodeId parseCapDecl(uint32_t flagBits)
+    NodeId parseCapDecl(uint32_t flagBits, const std::vector<NodeId>& attrs)
     {
         const Span start = curSpan();
         expect(TokenKind::KwCap, "at capability declaration");
-        const SymId name = check(TokenKind::Ident) ? m_tokens.syms[advance()] : kInvalidSym;
-        std::vector<NodeId> sigs;
+        const SymId name = expectIdent("as capability name");
+        std::vector<NodeId> sigs = attrs;
         if (expect(TokenKind::LBrace, "opening cap body")) {
             while (!check(TokenKind::RBrace) && !atEof()) {
-                (void)parseAttrs();
+                const auto mAttrs = parseAttrs();
                 uint32_t mFlags = 0;
                 if (match(TokenKind::KwMut)) {
                     mFlags |= kFlagMut;
                 }
                 if (check(TokenKind::KwFn)) {
-                    sigs.push_back(parseFnDecl(mFlags, false));
+                    sigs.push_back(parseFnDecl(mFlags, false, mAttrs));
                 } else {
                     errorHere("E_PARSE_EXPECTED_FN", "expected method signature inside 'cap'");
-                    advance();
+                    if (!check(TokenKind::RBrace) && !atEof()) {
+                        advance();
+                    }
                 }
             }
             expect(TokenKind::RBrace, "closing cap body");
@@ -750,17 +799,17 @@ private:
         return m_ast.add(NodeKind::CapDecl, mergeSpans(start, prevSpan()), name, flagBits, list.start, list.count);
     }
 
-    NodeId parseCapsetDecl(uint32_t flagBits)
+    NodeId parseCapsetDecl(uint32_t flagBits, const std::vector<NodeId>& attrs)
     {
         const Span start = curSpan();
         expect(TokenKind::KwCapset, "at capset declaration");
-        const SymId name = check(TokenKind::Ident) ? m_tokens.syms[advance()] : kInvalidSym;
+        const SymId name = expectIdent("as capset name");
         expect(TokenKind::Eq, "in capset declaration");
-        std::vector<NodeId> members;
+        std::vector<NodeId> members = attrs;
         do {
             Span sp{};
             const SymId p = parseQualifiedPath(sp);
-            members.push_back(m_ast.add(NodeKind::TypePath, sp, p));
+            members.push_back(m_ast.add(NodeKind::NeedsItem, sp, p));
         } while (match(TokenKind::Comma));
         const NodeList list = m_ast.addList(members);
         return m_ast.add(NodeKind::CapsetDecl, mergeSpans(start, prevSpan()), name, flagBits, list.start, list.count);
@@ -770,7 +819,7 @@ private:
     {
         const Span start = curSpan();
         expect(TokenKind::KwConst, "at const declaration");
-        const SymId name = check(TokenKind::Ident) ? m_tokens.syms[advance()] : kInvalidSym;
+        const SymId name = expectIdent("as const name");
         expect(TokenKind::Colon, "in const declaration");
         const NodeId ty = parseType(false);
         expect(TokenKind::Eq, "in const declaration");
@@ -813,9 +862,9 @@ private:
                 if (check(TokenKind::KwFn) || check(TokenKind::KwStruct) || check(TokenKind::KwEnum)
                     || check(TokenKind::KwConst) || checkIdentText("dispatch")) {
                     advance();
-                    const SymId iName = check(TokenKind::Ident) ? m_tokens.syms[advance()] : kInvalidSym;
-                    // Consume balanced overlay_tok until terminating ';'.
+                    const SymId iName = expectIdent("in overlay item");
                     uint32_t braceDepth = 0;
+                    bool sawSemi = false;
                     while (!atEof()) {
                         if (check(TokenKind::LBrace)) {
                             ++braceDepth;
@@ -827,11 +876,15 @@ private:
                             --braceDepth;
                             advance();
                         } else if (check(TokenKind::Semi) && braceDepth == 0) {
+                            sawSemi = true;
                             advance();
                             break;
                         } else {
                             advance();
                         }
+                    }
+                    if (!sawSemi) {
+                        errorHere("E_PARSE_EXPECTED", "expected ';' terminating overlay item");
                     }
                     items.push_back(m_ast.add(NodeKind::OverlayItem, mergeSpans(iStart, prevSpan()), iName));
                 } else {
@@ -846,12 +899,10 @@ private:
         return m_ast.add(NodeKind::OverlayDecl, mergeSpans(start, prevSpan()), hdr, flagBits, list.start, list.count);
     }
 
-    // Strict LL(1) type grammar.
     NodeId parseType(bool inRetType)
     {
         const Span start = curSpan();
 
-        // Prior-aware check for Rust `&T` / `&mut T` in type position.
         if (check(TokenKind::Amp)) {
             const bool isMut = checkNext(TokenKind::KwMut);
             const Span sp = isMut ? mergeSpans(curSpan(), m_tokens.spanOf(m_pos + 1)) : curSpan();
@@ -860,21 +911,19 @@ private:
                 "use `inout x: T` for mutable borrows or `view [T]`/`view mut [T]` for slices",
                 isMut ? "replace '&mut' with 'inout' or 'view mut'" : "remove '&' (parameters borrow by default)");
             advance();
-            if (isMut)
+            if (isMut) {
                 advance();
+            }
             return parseType(inRetType);
         }
 
-        // view [ "(" IDENT ")" ] [ "mut" ] ( "[" type "]" | path [ "[" type_arg... "]" ] )
         if (match(TokenKind::KwView)) {
             uint32_t f = kFlagView;
             SymId originParam = kInvalidSym;
             if (match(TokenKind::LParen)) {
-                if (check(TokenKind::Ident)) {
-                    originParam = m_tokens.syms[advance()];
-                } else {
-                    errorHere("E_PARSE_EXPECTED_IDENT", "expected origin parameter name inside 'view(...)'");
-                }
+                ++m_groupDepth;
+                originParam = expectIdent("inside 'view(...)'");
+                --m_groupDepth;
                 expect(TokenKind::RParen, "closing 'view(...)'");
             }
             if (match(TokenKind::KwMut)) {
@@ -882,7 +931,10 @@ private:
             }
             NodeId inner = kInvalidNode;
             if (match(TokenKind::LBracket)) {
+                f |= kFlagSlice;
+                ++m_groupDepth;
                 inner = parseType(false);
+                --m_groupDepth;
                 expect(TokenKind::RBracket, "closing view slice type");
             } else {
                 inner = parseTypePath();
@@ -890,35 +942,42 @@ private:
             return m_ast.add(NodeKind::TypeView, mergeSpans(start, prevSpan()), originParam, f, inner);
         }
 
-        // "[" type [ ";" expr ] "]"
         if (match(TokenKind::LBracket)) {
+            ++m_groupDepth;
             const NodeId elem = parseType(false);
             NodeId lenExpr = kInvalidNode;
             if (match(TokenKind::Semi)) {
                 lenExpr = parseExpr(false);
             }
+            --m_groupDepth;
             expect(TokenKind::RBracket, "closing array type");
             return m_ast.add(NodeKind::TypeArray, mergeSpans(start, prevSpan()), kInvalidSym, 0, elem, lenExpr);
         }
 
-        // "(" [ type { "," type } [ "," ] ] ")"
         if (match(TokenKind::LParen)) {
+            ++m_groupDepth;
             std::vector<NodeId> elems;
+            bool sawComma = false;
             while (!check(TokenKind::RParen) && !atEof()) {
                 elems.push_back(parseType(false));
-                if (!match(TokenKind::Comma)) {
+                if (match(TokenKind::Comma)) {
+                    sawComma = true;
+                } else {
                     break;
                 }
             }
+            --m_groupDepth;
             expect(TokenKind::RParen, "closing tuple/grouped type");
+            if (elems.size() == 1 && !sawComma) {
+                return elems[0]; // Grouped type (T), not a 1-tuple.
+            }
             const NodeList list = m_ast.addList(elems);
             return m_ast.add(NodeKind::TypeTuple, mergeSpans(start, prevSpan()), kInvalidSym, 0, list.start,
                              list.count);
         }
 
-        // fn_type: { attr } ( "fn" ["mut"] | "par" "fn" ["once"] | "own" "fn" ["mut"|"once"] ) ...
         if (check(TokenKind::At) || check(TokenKind::KwFn) || check(TokenKind::KwPar) || check(TokenKind::KwOwn)) {
-            (void)parseAttrs();
+            std::vector<NodeId> items = parseAttrs();
             uint32_t f = 0;
             if (match(TokenKind::KwPar)) {
                 f |= kFlagPar;
@@ -940,8 +999,8 @@ private:
                     f |= kFlagMut;
                 }
             }
-            std::vector<NodeId> pTypes;
             if (expect(TokenKind::LParen, "opening function type parameters")) {
+                ++m_groupDepth;
                 while (!check(TokenKind::RParen) && !atEof()) {
                     const Span pStart = curSpan();
                     uint32_t pf = 0;
@@ -953,23 +1012,23 @@ private:
                         pf |= kFlagMove;
                     }
                     const NodeId pt = parseType(false);
-                    pTypes.push_back(m_ast.add(NodeKind::Param, mergeSpans(pStart, prevSpan()), kInvalidSym, pf, pt));
+                    items.push_back(m_ast.add(NodeKind::Param, mergeSpans(pStart, prevSpan()), kInvalidSym, pf, pt));
                     if (!match(TokenKind::Comma)) {
                         break;
                     }
                 }
+                --m_groupDepth;
                 expect(TokenKind::RParen, "closing function type parameters");
             }
             NodeId rTy = kInvalidNode;
             if (match(TokenKind::Arrow)) {
                 rTy = parseType(true);
             }
-            // Per SPEC §1: unparenthesized fn_type in ret_type may not have needs/fails.
             if (!inRetType) {
-                parseNeedsClause(pTypes);
-                parseFailsClause(pTypes);
+                parseNeedsClause(items);
+                parseFailsClause(items);
             }
-            const NodeList list = m_ast.addList(pTypes);
+            const NodeList list = m_ast.addList(items);
             return m_ast.add(NodeKind::TypeFn, mergeSpans(start, prevSpan()), kInvalidSym, f, list.start, list.count,
                              rTy);
         }
@@ -983,25 +1042,29 @@ private:
         const SymId sym = parseQualifiedPath(sp);
         std::vector<NodeId> args;
         if (match(TokenKind::LBracket)) {
+            ++m_groupDepth;
+            if (check(TokenKind::RBracket)) {
+                errorHere("E_PARSE_EMPTY_LIST", "generic type argument list cannot be empty");
+            }
             while (!check(TokenKind::RBracket) && !atEof()) {
                 args.push_back(parseTypeArg());
                 if (!match(TokenKind::Comma)) {
                     break;
                 }
             }
+            --m_groupDepth;
             expect(TokenKind::RBracket, "closing generic type arguments");
         }
         const NodeList list = m_ast.addList(args);
         return m_ast.add(NodeKind::TypePath, mergeSpans(sp, prevSpan()), sym, 0, list.start, list.count);
     }
 
-    // type_arg = LITERAL | "true" | "false" | "{" expr "}" | type ;
     NodeId parseTypeArg()
     {
         if (check(TokenKind::IntLit) || check(TokenKind::FloatLit) || check(TokenKind::StringLit)
             || check(TokenKind::ByteLit) || check(TokenKind::KwTrue) || check(TokenKind::KwFalse)) {
             const TokIdx tok = advance();
-            return m_ast.add(NodeKind::LiteralExpr, m_tokens.spanOf(tok), m_tokens.syms[tok]);
+            return m_ast.add(NodeKind::LiteralExpr, m_tokens.spanOf(tok), tokenSymOrSlice(tok));
         }
         if (match(TokenKind::LBrace)) {
             const NodeId e = parseExpr(false);
@@ -1014,26 +1077,47 @@ private:
     NodeId parseBlock()
     {
         const Span start = curSpan();
-        expect(TokenKind::LBrace, "opening block");
+        const uint32_t savedGroup = m_groupDepth;
+        m_groupDepth = 0; // Statement newline rules apply fresh inside every block.
         std::vector<NodeId> stmts;
-        while (!check(TokenKind::RBrace) && !atEof()) {
-            const TokIdx before = m_pos;
-            stmts.push_back(parseStmt());
-            if (m_pos == before && !check(TokenKind::RBrace) && !atEof()) {
-                advance();
+        if (expect(TokenKind::LBrace, "opening block")) {
+            while (!check(TokenKind::RBrace) && !atEof()) {
+                const TokIdx before = m_pos;
+                stmts.push_back(parseStmt());
+                if (m_pos == before && !check(TokenKind::RBrace) && !atEof()) {
+                    advance();
+                }
             }
+            expect(TokenKind::RBrace, "closing block");
         }
-        expect(TokenKind::RBrace, "closing block");
+        m_groupDepth = savedGroup;
         const NodeList list = m_ast.addList(stmts);
         return m_ast.add(NodeKind::Block, mergeSpans(start, prevSpan()), kInvalidSym, 0, list.start, list.count);
+    }
+
+    bool looksLikeWhileLoop() const
+    {
+        if (!checkIdentText("while")) {
+            return false;
+        }
+        if (m_pos + 1 < m_tokens.kinds.size() && m_tokens.precededByNewline(m_pos + 1)) {
+            return false;
+        }
+        const TokenKind next = peek(1);
+        if (next == TokenKind::Eq || next == TokenKind::Dot || next == TokenKind::LBracket || next == TokenKind::RBrace
+            || next == TokenKind::Eof || next == TokenKind::Comma || next == TokenKind::RParen
+            || next == TokenKind::Semi || next == TokenKind::Question || next == TokenKind::QuestionQuestion
+            || next == TokenKind::KwCatch || binOpInfo(next).prec > 0) {
+            return false;
+        }
+        return true;
     }
 
     NodeId parseStmt()
     {
         const Span start = curSpan();
 
-        // Prior-aware checks for common statement mistakes.
-        if (checkIdentText("while")) {
+        if (looksLikeWhileLoop()) {
             emitPrior("E_PRIOR_WHILE_LOOP", curSpan(), "Stria has no 'while' keyword",
                       "use `loop { if !cond { break } ... }` or `for x in 0..n`",
                       "replace 'while' with 'loop { if !cond { break } ... }'");
@@ -1068,10 +1152,7 @@ private:
         }
         case TokenKind::KwVar: {
             advance();
-            const SymId name = check(TokenKind::Ident) ? m_tokens.syms[advance()] : kInvalidSym;
-            if (name == kInvalidSym) {
-                errorHere("E_PARSE_EXPECTED_IDENT", "expected variable name after 'var'");
-            }
+            const SymId name = expectIdent("after 'var'");
             NodeId ty = kInvalidNode;
             if (match(TokenKind::Colon)) {
                 ty = parseType(false);
@@ -1110,7 +1191,7 @@ private:
         case TokenKind::KwScope: {
             advance();
             expect(TokenKind::Pipe, "after 'scope'");
-            const SymId handle = check(TokenKind::Ident) ? m_tokens.syms[advance()] : kInvalidSym;
+            const SymId handle = expectIdent("as scope handle");
             expect(TokenKind::Pipe, "closing scope handle");
             const NodeId body = parseBlock();
             return m_ast.add(NodeKind::ScopeStmt, mergeSpans(start, prevSpan()), handle, 0, body);
@@ -1118,13 +1199,15 @@ private:
         case TokenKind::KwWeakSection: {
             advance();
             expect(TokenKind::LParen, "after 'weak_section'");
+            ++m_groupDepth;
             const NodeId lockExpr = parseExpr(false);
+            --m_groupDepth;
             expect(TokenKind::RParen, "closing weak_section lock");
             const NodeId fastBlock = parseBlock();
             expect(TokenKind::KwUpgrade, "after weak_section fast block");
             expect(TokenKind::Pipe, "after 'upgrade'");
             expect(TokenKind::KwInout, "before upgrade binding");
-            const SymId dataName = check(TokenKind::Ident) ? m_tokens.syms[advance()] : kInvalidSym;
+            const SymId dataName = expectIdent("as upgrade binding");
             expect(TokenKind::Pipe, "closing upgrade binding");
             const NodeId upgBlock = parseBlock();
             return m_ast.add(NodeKind::WeakStmt, mergeSpans(start, prevSpan()), dataName, 0, lockExpr, fastBlock,
@@ -1157,8 +1240,8 @@ private:
         case TokenKind::KwBreak: {
             advance();
             SymId label = kInvalidSym;
-            if (match(TokenKind::At) && check(TokenKind::Ident)) {
-                label = m_tokens.syms[advance()];
+            if (!m_tokens.precededByNewline(m_pos) && match(TokenKind::At)) {
+                label = expectIdent("after '@' in 'break'");
             }
             NodeId val = kInvalidNode;
             if (!atEof() && !check(TokenKind::RBrace) && !m_tokens.precededByNewline(m_pos)) {
@@ -1169,14 +1252,14 @@ private:
         case TokenKind::KwContinue: {
             advance();
             SymId label = kInvalidSym;
-            if (match(TokenKind::At) && check(TokenKind::Ident)) {
-                label = m_tokens.syms[advance()];
+            if (!m_tokens.precededByNewline(m_pos) && match(TokenKind::At)) {
+                label = expectIdent("after '@' in 'continue'");
             }
             return m_ast.add(NodeKind::ContinueStmt, mergeSpans(start, prevSpan()), label);
         }
         default: {
             const NodeId lhs = parseExpr(false);
-            if (match(TokenKind::Eq)) {
+            if (!stmtTerminatedByNewline() && match(TokenKind::Eq)) {
                 const NodeId rhs = parseExpr(false);
                 return m_ast.add(NodeKind::AssignStmt, mergeSpans(start, prevSpan()), kInvalidSym, 0, lhs, rhs);
             }
@@ -1215,6 +1298,7 @@ private:
             lf |= kFlagOwn;
         }
         expect(TokenKind::Pipe, "starting lambda parameter list");
+        ++m_groupDepth;
         std::vector<NodeId> lparams;
         while (!check(TokenKind::Pipe) && !atEof()) {
             const Span pStart = curSpan();
@@ -1229,9 +1313,8 @@ private:
                 } else if (match(TokenKind::KwMove)) {
                     pf |= kFlagMove;
                 }
-                const SymId pName = check(TokenKind::Ident) ? m_tokens.syms[advance()] : kInvalidSym;
+                const SymId pName = expectIdent("as lambda parameter name");
                 if (pName == kInvalidSym) {
-                    errorHere("E_PARSE_EXPECTED_IDENT", "expected lambda parameter name");
                     break;
                 }
                 NodeId pTy = kInvalidNode;
@@ -1244,25 +1327,24 @@ private:
                 break;
             }
         }
+        --m_groupDepth;
         expect(TokenKind::Pipe, "closing lambda parameter list");
 
         NodeId retTy = kInvalidNode;
-        std::vector<NodeId> clauses;
         bool mustBeBlock = false;
         if (match(TokenKind::Arrow)) {
             retTy = parseType(true);
-            parseNeedsClause(clauses);
-            parseFailsClause(clauses);
+            parseNeedsClause(lparams);
+            parseFailsClause(lparams);
             mustBeBlock = true;
         } else if (check(TokenKind::KwNeeds)) {
-            parseNeedsClause(clauses);
-            parseFailsClause(clauses);
+            parseNeedsClause(lparams);
+            parseFailsClause(lparams);
             mustBeBlock = true;
         } else if (check(TokenKind::KwFails)) {
-            parseFailsClause(clauses);
+            parseFailsClause(lparams);
             mustBeBlock = true;
         }
-        (void)clauses;
 
         const NodeId body = mustBeBlock ? parseBlock() : parseExpr(false);
         const NodeList list = m_ast.addList(lparams);
@@ -1273,7 +1355,7 @@ private:
     NodeId parseCatchExpr(bool disallowLeadingBlock)
     {
         NodeId lhs = parseCoalesceExpr(disallowLeadingBlock);
-        if (match(TokenKind::KwCatch)) {
+        if (!stmtTerminatedByNewline() && match(TokenKind::KwCatch)) {
             const Span start = m_ast.spans[lhs];
             expect(TokenKind::Pipe, "after 'catch'");
             SymId errSym = kInvalidSym;
@@ -1283,8 +1365,10 @@ private:
             } else {
                 errorHere("E_PARSE_EXPECTED_IDENT", "expected error binding after 'catch |'");
             }
+            SymId traceSym = kInvalidSym;
             if (match(TokenKind::Comma)) {
                 if (check(TokenKind::Ident) || check(TokenKind::Underscore)) {
+                    traceSym = (peek() == TokenKind::Underscore) ? m_strings.intern("_") : m_tokens.syms[m_pos];
                     advance();
                 } else {
                     errorHere("E_PARSE_EXPECTED_IDENT", "expected trace binding after ',' in 'catch'");
@@ -1292,18 +1376,19 @@ private:
             }
             expect(TokenKind::Pipe, "closing 'catch' bindings");
             const NodeId handler = parseExpr(false);
-            return m_ast.add(NodeKind::CatchExpr, mergeSpans(start, prevSpan()), errSym, 0, lhs, handler);
+            return m_ast.add(NodeKind::CatchExpr, mergeSpans(start, prevSpan()), errSym, 0, lhs, handler, traceSym);
         }
         return lhs;
     }
 
+    // Right-associative coalesce: `a ?? b ?? c` parses as `a ?? (b ?? c)`.
     NodeId parseCoalesceExpr(bool disallowLeadingBlock)
     {
         NodeId lhs = parseBinExpr(1, PrecFamily::None, disallowLeadingBlock);
-        while (match(TokenKind::QuestionQuestion)) {
-            const NodeId rhs = parseBinExpr(1, PrecFamily::None, false);
-            lhs = m_ast.add(NodeKind::CoalesceExpr, mergeSpans(m_ast.spans[lhs], m_ast.spans[rhs]), kInvalidSym, 0, lhs,
-                            rhs);
+        if (!stmtTerminatedByNewline() && match(TokenKind::QuestionQuestion)) {
+            const NodeId rhs = parseCoalesceExpr(false);
+            return m_ast.add(NodeKind::CoalesceExpr, mergeSpans(m_ast.spans[lhs], m_ast.spans[rhs]), kInvalidSym, 0,
+                             lhs, rhs);
         }
         return lhs;
     }
@@ -1314,12 +1399,14 @@ private:
         PrecFamily curFamily = PrecFamily::None;
 
         while (true) {
+            if (stmtTerminatedByNewline()) {
+                break;
+            }
             const TokenKind op = peek();
             const BinOpInfo info = binOpInfo(op);
             if (info.prec == 0 || info.prec < minPrec) {
                 break;
             }
-            // Check flat precedence family rules!
             if (familiesConflict(parentFamily, info.family) || familiesConflict(curFamily, info.family)) {
                 errorHere("E_PRECEDENCE_MIX",
                           std::string("cannot mix ") + tokenKindName(op)
@@ -1328,7 +1415,7 @@ private:
             }
             const Span opSpan = curSpan();
             advance();
-            const uint8_t nextMin = info.prec + 1;
+            const auto nextMin = static_cast<uint8_t>(info.prec + 1U);
             const NodeId rhs = parseBinExpr(nextMin, info.family, false);
             const NodeKind nk = (info.family == PrecFamily::Range) ? NodeKind::RangeExpr : NodeKind::BinaryExpr;
             const uint32_t f = (op == TokenKind::DotDotEq) ? kFlagInclusive : 0;
@@ -1342,7 +1429,6 @@ private:
     NodeId parseUnaryExpr(bool disallowLeadingBlock)
     {
         const Span start = curSpan();
-        // Prior-aware check for `&mut x` in expression position.
         if (check(TokenKind::Amp) && checkNext(TokenKind::KwMut)) {
             const Span sp = mergeSpans(curSpan(), m_tokens.spanOf(m_pos + 1));
             emitPrior("E_PRIOR_RUST_AMP_MUT", sp, "Stria has no '&mut' operator",
@@ -1356,7 +1442,7 @@ private:
             advance();
             const NodeId operand = parseUnaryExpr(false);
             return m_ast.add(NodeKind::UnaryExpr, mergeSpans(start, m_ast.spans[operand]),
-                             m_strings.intern(tokenKindName(op)), 0, operand, static_cast<uint32_t>(op));
+                             m_strings.intern(tokenKindName(op)), 0, operand, 0, static_cast<uint32_t>(op));
         }
         if (match(TokenKind::KwMove)) {
             const NodeId operand = parsePostfix(false);
@@ -1370,8 +1456,7 @@ private:
         NodeId expr = parsePrimary(disallowLeadingBlock);
 
         while (true) {
-            // Newline rule: `(` or `[` on a new line starts a new statement, never continues postfix.
-            if (m_tokens.precededByNewline(m_pos) && (check(TokenKind::LParen) || check(TokenKind::LBracket))) {
+            if (stmtTerminatedByNewline()) {
                 break;
             }
             if (check(TokenKind::Dot)) {
@@ -1387,16 +1472,38 @@ private:
                     expr = m_ast.add(NodeKind::TupleIndexExpr, mergeSpans(m_ast.spans[expr], prevSpan()), idx, 0, expr);
                     continue;
                 }
+                if (checkNext(TokenKind::FloatLit)) {
+                    const std::string fltText(m_strings.view(m_tokens.syms[m_pos + 1]));
+                    std::string_view lhsIdx;
+                    std::string_view rhsIdx;
+                    if (isSimpleDecimalPair(fltText, lhsIdx, rhsIdx)) {
+                        advance();
+                        const Span fltSpan = m_tokens.spanOf(advance());
+                        const Span firstSpan{fltSpan.file, fltSpan.offset, static_cast<uint32_t>(lhsIdx.size())};
+                        const Span secondSpan{fltSpan.file, fltSpan.offset + static_cast<uint32_t>(lhsIdx.size()) + 1U,
+                                              static_cast<uint32_t>(rhsIdx.size())};
+                        expr = m_ast.add(NodeKind::TupleIndexExpr, mergeSpans(m_ast.spans[expr], firstSpan),
+                                         m_strings.intern(lhsIdx), 0, expr);
+                        expr = m_ast.add(NodeKind::TupleIndexExpr, mergeSpans(m_ast.spans[expr], secondSpan),
+                                         m_strings.intern(rhsIdx), 0, expr);
+                        continue;
+                    }
+                }
                 if (checkNext(TokenKind::LBracket)) {
                     advance();
                     advance();
+                    ++m_groupDepth;
                     std::vector<NodeId> targs;
+                    if (check(TokenKind::RBracket)) {
+                        errorHere("E_PARSE_EMPTY_LIST", "generic argument list cannot be empty");
+                    }
                     while (!check(TokenKind::RBracket) && !atEof()) {
                         targs.push_back(parseTypeArg());
                         if (!match(TokenKind::Comma)) {
                             break;
                         }
                     }
+                    --m_groupDepth;
                     expect(TokenKind::RBracket, "closing generic arguments");
                     const NodeList list = m_ast.addList(targs);
                     expr = m_ast.add(NodeKind::GenericApplyExpr, mergeSpans(m_ast.spans[expr], prevSpan()), kInvalidSym,
@@ -1406,6 +1513,7 @@ private:
                 if (checkNext(TokenKind::LBrace)) {
                     advance();
                     advance();
+                    ++m_groupDepth;
                     uint32_t sf = 0;
                     std::vector<NodeId> inits;
                     if (check(TokenKind::DotDot) && checkNext(TokenKind::KwZeroed)) {
@@ -1421,9 +1529,8 @@ private:
                                 break;
                             }
                             const Span fStart = curSpan();
-                            const SymId fName = check(TokenKind::Ident) ? m_tokens.syms[advance()] : kInvalidSym;
+                            const SymId fName = expectIdent("as field name in struct literal");
                             if (fName == kInvalidSym) {
-                                errorHere("E_PARSE_EXPECTED_IDENT", "expected field name in struct literal");
                                 break;
                             }
                             expect(TokenKind::Colon, "after field name in struct literal");
@@ -1435,6 +1542,7 @@ private:
                             }
                         }
                     }
+                    --m_groupDepth;
                     expect(TokenKind::RBrace, "closing struct literal");
                     const NodeList list = m_ast.addList(inits);
                     expr = m_ast.add(NodeKind::StructLitExpr, mergeSpans(m_ast.spans[expr], prevSpan()), kInvalidSym,
@@ -1444,13 +1552,16 @@ private:
                 break;
             }
             if (match(TokenKind::LBracket)) {
+                ++m_groupDepth;
                 const NodeId idx = parseExpr(false);
+                --m_groupDepth;
                 expect(TokenKind::RBracket, "closing index expression");
                 expr = m_ast.add(NodeKind::IndexExpr, mergeSpans(m_ast.spans[expr], prevSpan()), kInvalidSym, 0, expr,
                                  idx);
                 continue;
             }
             if (match(TokenKind::LParen)) {
+                ++m_groupDepth;
                 std::vector<NodeId> args;
                 while (!check(TokenKind::RParen) && !atEof()) {
                     const Span aStart = curSpan();
@@ -1466,6 +1577,7 @@ private:
                         break;
                     }
                 }
+                --m_groupDepth;
                 expect(TokenKind::RParen, "closing call arguments");
                 const NodeList list = m_ast.addList(args);
                 expr = m_ast.add(NodeKind::CallExpr, mergeSpans(m_ast.spans[expr], prevSpan()), kInvalidSym, 0,
@@ -1493,11 +1605,7 @@ private:
         case TokenKind::KwTrue:
         case TokenKind::KwFalse: {
             const TokIdx tok = advance();
-            SymId s = m_tokens.syms[tok];
-            if (s == kInvalidSym) {
-                s = m_strings.intern(m_sources.slice(m_tokens.spanOf(tok)));
-            }
-            return m_ast.add(NodeKind::LiteralExpr, m_tokens.spanOf(tok), s);
+            return m_ast.add(NodeKind::LiteralExpr, m_tokens.spanOf(tok), tokenSymOrSlice(tok));
         }
         case TokenKind::Ident: {
             const TokIdx tok = advance();
@@ -1505,10 +1613,7 @@ private:
         }
         case TokenKind::Dot: {
             advance();
-            const SymId v = check(TokenKind::Ident) ? m_tokens.syms[advance()] : kInvalidSym;
-            if (v == kInvalidSym) {
-                errorHere("E_PARSE_EXPECTED_IDENT", "expected enum variant identifier after '.'");
-            }
+            const SymId v = expectIdent("as enum variant after '.'");
             return m_ast.add(NodeKind::DotVariantExpr, mergeSpans(start, prevSpan()), v);
         }
         case TokenKind::LBrace:
@@ -1524,8 +1629,8 @@ private:
         case TokenKind::KwLoop: {
             advance();
             SymId label = kInvalidSym;
-            if (match(TokenKind::At) && check(TokenKind::Ident)) {
-                label = m_tokens.syms[advance()];
+            if (match(TokenKind::At)) {
+                label = expectIdent("after '@' in 'loop'");
             }
             const NodeId body = parseBlock();
             return m_ast.add(NodeKind::LoopExpr, mergeSpans(start, prevSpan()), label, 0, body);
@@ -1533,30 +1638,41 @@ private:
         case TokenKind::KwTrust: {
             advance();
             expect(TokenKind::LParen, "after 'trust'");
+            ++m_groupDepth;
             const SymId reason = check(TokenKind::StringLit) ? m_tokens.syms[advance()] : kInvalidSym;
             if (reason == kInvalidSym) {
                 errorHere("E_PARSE_EXPECTED_STRING", "expected rationale string literal in 'trust(...)'");
             }
+            --m_groupDepth;
             expect(TokenKind::RParen, "closing 'trust(...)'");
             const NodeId body = parseBlock();
             return m_ast.add(NodeKind::TrustExpr, mergeSpans(start, prevSpan()), reason, 0, body);
         }
         case TokenKind::LParen: {
             advance();
+            ++m_groupDepth;
             std::vector<NodeId> elems;
+            bool sawComma = false;
             while (!check(TokenKind::RParen) && !atEof()) {
                 elems.push_back(parseExpr(false));
-                if (!match(TokenKind::Comma)) {
+                if (match(TokenKind::Comma)) {
+                    sawComma = true;
+                } else {
                     break;
                 }
             }
+            --m_groupDepth;
             expect(TokenKind::RParen, "closing parenthesized/tuple expression");
+            if (elems.size() == 1 && !sawComma) {
+                return elems[0]; // Grouped expression (e), not a 1-tuple.
+            }
             const NodeList list = m_ast.addList(elems);
             return m_ast.add(NodeKind::TupleExpr, mergeSpans(start, prevSpan()), kInvalidSym, 0, list.start,
                              list.count);
         }
         case TokenKind::LBracket: {
             advance();
+            ++m_groupDepth;
             std::vector<NodeId> elems;
             while (!check(TokenKind::RBracket) && !atEof()) {
                 elems.push_back(parseExpr(false));
@@ -1564,6 +1680,7 @@ private:
                     break;
                 }
             }
+            --m_groupDepth;
             expect(TokenKind::RBracket, "closing array literal");
             const NodeList list = m_ast.addList(elems);
             return m_ast.add(NodeKind::ArrayExpr, mergeSpans(start, prevSpan()), kInvalidSym, 0, list.start,
@@ -1600,6 +1717,7 @@ private:
         std::vector<NodeId> arms;
         if (expect(TokenKind::LBrace, "opening match body")) {
             while (!check(TokenKind::RBrace) && !atEof()) {
+                const TokIdx before = m_pos;
                 const Span aStart = curSpan();
                 const NodeId pat = parsePattern();
                 NodeId guard = kInvalidNode;
@@ -1612,13 +1730,16 @@ private:
                     body = parseBlock();
                     match(TokenKind::Comma);
                 } else {
-                    body = parseExpr(true); // expr_no_block
+                    body = parseExpr(true);
                     if (!check(TokenKind::RBrace)) {
                         expect(TokenKind::Comma, "after non-block match arm");
                     }
                 }
                 arms.push_back(
                     m_ast.add(NodeKind::MatchArm, mergeSpans(aStart, prevSpan()), kInvalidSym, 0, pat, guard, body));
+                if (m_pos == before && !check(TokenKind::RBrace) && !atEof()) {
+                    advance(); // Guarantee forward progress on malformed match arm.
+                }
             }
             expect(TokenKind::RBrace, "closing match body");
         }
@@ -1636,37 +1757,48 @@ private:
         if (check(TokenKind::Minus) && (checkNext(TokenKind::IntLit) || checkNext(TokenKind::FloatLit))) {
             advance();
             const TokIdx lit = advance();
-            return m_ast.add(NodeKind::PatternLit, mergeSpans(start, m_tokens.spanOf(lit)), m_tokens.syms[lit]);
+            return m_ast.add(NodeKind::PatternLit, mergeSpans(start, m_tokens.spanOf(lit)), tokenSymOrSlice(lit),
+                             kFlagNeg);
         }
         if (check(TokenKind::IntLit) || check(TokenKind::FloatLit) || check(TokenKind::StringLit)
             || check(TokenKind::ByteLit) || check(TokenKind::KwTrue) || check(TokenKind::KwFalse)) {
             const TokIdx lit = advance();
-            return m_ast.add(NodeKind::PatternLit, m_tokens.spanOf(lit), m_tokens.syms[lit]);
+            return m_ast.add(NodeKind::PatternLit, m_tokens.spanOf(lit), tokenSymOrSlice(lit));
         }
         if (match(TokenKind::Dot)) {
-            const SymId v = check(TokenKind::Ident) ? m_tokens.syms[advance()] : kInvalidSym;
+            const SymId v = expectIdent("as variant pattern after '.'");
             std::vector<NodeId> subs;
             if (match(TokenKind::LParen)) {
+                ++m_groupDepth;
                 while (!check(TokenKind::RParen) && !atEof()) {
                     subs.push_back(parsePattern());
                     if (!match(TokenKind::Comma)) {
                         break;
                     }
                 }
+                --m_groupDepth;
                 expect(TokenKind::RParen, "closing variant pattern");
             }
             const NodeList list = m_ast.addList(subs);
             return m_ast.add(NodeKind::PatternDotVariant, mergeSpans(start, prevSpan()), v, 0, list.start, list.count);
         }
         if (match(TokenKind::LParen)) {
+            ++m_groupDepth;
             std::vector<NodeId> subs;
+            bool sawComma = false;
             while (!check(TokenKind::RParen) && !atEof()) {
                 subs.push_back(parsePattern());
-                if (!match(TokenKind::Comma)) {
+                if (match(TokenKind::Comma)) {
+                    sawComma = true;
+                } else {
                     break;
                 }
             }
+            --m_groupDepth;
             expect(TokenKind::RParen, "closing tuple pattern");
+            if (subs.size() == 1 && !sawComma) {
+                return subs[0]; // Grouped pattern (p), not a 1-tuple.
+            }
             const NodeList list = m_ast.addList(subs);
             return m_ast.add(NodeKind::PatternTuple, mergeSpans(start, prevSpan()), kInvalidSym, 0, list.start,
                              list.count);
@@ -1676,12 +1808,14 @@ private:
             const SymId p = parseQualifiedPath(sp);
             std::vector<NodeId> subs;
             if (match(TokenKind::LParen)) {
+                ++m_groupDepth;
                 while (!check(TokenKind::RParen) && !atEof()) {
                     subs.push_back(parsePattern());
                     if (!match(TokenKind::Comma)) {
                         break;
                     }
                 }
+                --m_groupDepth;
                 expect(TokenKind::RParen, "closing path pattern");
             }
             const NodeList list = m_ast.addList(subs);

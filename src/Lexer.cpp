@@ -4,6 +4,7 @@
 #include "Lexer.h"
 
 #include <cassert>
+#include <cstdio>
 
 namespace Stria {
 
@@ -29,125 +30,180 @@ bool isHexDigit(char c)
     return isDigit(c) || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
 }
 
+enum class SuffixKind : uint8_t {
+    Invalid,
+    Int,
+    Float,
+};
+
+SuffixKind classifyNumSuffix(std::string_view s)
+{
+    if (s == "f32" || s == "f64") {
+        return SuffixKind::Float;
+    }
+    if (s == "usize" || s == "isize" || s == "u128" || s == "i128" || s == "i8" || s == "i16" || s == "i32"
+        || s == "i64") {
+        return SuffixKind::Int;
+    }
+    if (s.size() >= 2 && s.size() <= 3 && s[0] == 'u' && s[1] != '0') {
+        uint32_t bits = 0;
+        for (size_t i = 1; i < s.size(); ++i) {
+            if (!isDigit(s[i])) {
+                return SuffixKind::Invalid;
+            }
+            bits = (bits * 10U) + static_cast<uint32_t>(s[i] - '0');
+        }
+        if (bits >= 1 && bits <= 64) {
+            return SuffixKind::Int;
+        }
+    }
+    return SuffixKind::Invalid;
+}
+
 TokenKind classifyKeyword(std::string_view s)
 {
-    if (s == "_")
-        return TokenKind::Underscore;
-    if (s == "module")
-        return TokenKind::KwModule;
-    if (s == "import")
-        return TokenKind::KwImport;
-    if (s == "cimport")
-        return TokenKind::KwCImport;
-    if (s == "cppimport")
-        return TokenKind::KwCppImport;
-    if (s == "as")
-        return TokenKind::KwAs;
-    if (s == "pub")
-        return TokenKind::KwPub;
-    if (s == "fn")
-        return TokenKind::KwFn;
-    if (s == "struct")
-        return TokenKind::KwStruct;
-    if (s == "table")
-        return TokenKind::KwTable;
-    if (s == "enum")
-        return TokenKind::KwEnum;
-    if (s == "type")
-        return TokenKind::KwType;
-    if (s == "distinct")
-        return TokenKind::KwDistinct;
-    if (s == "cap")
-        return TokenKind::KwCap;
-    if (s == "capset")
-        return TokenKind::KwCapset;
-    if (s == "const")
-        return TokenKind::KwConst;
-    if (s == "test")
-        return TokenKind::KwTest;
-    if (s == "overlay")
-        return TokenKind::KwOverlay;
-    if (s == "view")
-        return TokenKind::KwView;
-    if (s == "linear")
-        return TokenKind::KwLinear;
-    if (s == "cold")
-        return TokenKind::KwCold;
-    if (s == "in")
-        return TokenKind::KwIn;
-    if (s == "inout")
-        return TokenKind::KwInout;
-    if (s == "move")
-        return TokenKind::KwMove;
-    if (s == "mut")
-        return TokenKind::KwMut;
-    if (s == "par")
-        return TokenKind::KwPar;
-    if (s == "own")
-        return TokenKind::KwOwn;
-    if (s == "once")
-        return TokenKind::KwOnce;
-    if (s == "err")
-        return TokenKind::KwErr;
-    if (s == "needs")
-        return TokenKind::KwNeeds;
-    if (s == "fails")
-        return TokenKind::KwFails;
-    if (s == "requires")
-        return TokenKind::KwRequires;
-    if (s == "ensures")
-        return TokenKind::KwEnsures;
-    if (s == "let")
-        return TokenKind::KwLet;
-    if (s == "var")
-        return TokenKind::KwVar;
-    if (s == "if")
-        return TokenKind::KwIf;
-    if (s == "else")
-        return TokenKind::KwElse;
-    if (s == "match")
-        return TokenKind::KwMatch;
-    if (s == "for")
-        return TokenKind::KwFor;
-    if (s == "independent")
-        return TokenKind::KwIndependent;
-    if (s == "loop")
-        return TokenKind::KwLoop;
-    if (s == "break")
-        return TokenKind::KwBreak;
-    if (s == "continue")
-        return TokenKind::KwContinue;
-    if (s == "return")
-        return TokenKind::KwReturn;
-    if (s == "fail")
-        return TokenKind::KwFail;
-    if (s == "defer")
-        return TokenKind::KwDefer;
-    if (s == "errdefer")
-        return TokenKind::KwErrDefer;
-    if (s == "with")
-        return TokenKind::KwWith;
-    if (s == "scope")
-        return TokenKind::KwScope;
-    if (s == "weak_section")
-        return TokenKind::KwWeakSection;
-    if (s == "upgrade")
-        return TokenKind::KwUpgrade;
-    if (s == "trust")
-        return TokenKind::KwTrust;
-    if (s == "catch")
-        return TokenKind::KwCatch;
-    if (s == "and")
-        return TokenKind::KwAnd;
-    if (s == "or")
-        return TokenKind::KwOr;
-    if (s == "true")
-        return TokenKind::KwTrue;
-    if (s == "false")
-        return TokenKind::KwFalse;
-    if (s == "zeroed")
-        return TokenKind::KwZeroed;
-    return TokenKind::Ident;
+    switch (s.size()) {
+    case 1:
+        if (s == "_")
+            return TokenKind::Underscore;
+        return TokenKind::Ident;
+    case 2:
+        if (s == "as")
+            return TokenKind::KwAs;
+        if (s == "fn")
+            return TokenKind::KwFn;
+        if (s == "in")
+            return TokenKind::KwIn;
+        if (s == "if")
+            return TokenKind::KwIf;
+        if (s == "or")
+            return TokenKind::KwOr;
+        return TokenKind::Ident;
+    case 3:
+        if (s == "pub")
+            return TokenKind::KwPub;
+        if (s == "cap")
+            return TokenKind::KwCap;
+        if (s == "mut")
+            return TokenKind::KwMut;
+        if (s == "par")
+            return TokenKind::KwPar;
+        if (s == "own")
+            return TokenKind::KwOwn;
+        if (s == "err")
+            return TokenKind::KwErr;
+        if (s == "let")
+            return TokenKind::KwLet;
+        if (s == "var")
+            return TokenKind::KwVar;
+        if (s == "for")
+            return TokenKind::KwFor;
+        if (s == "and")
+            return TokenKind::KwAnd;
+        return TokenKind::Ident;
+    case 4:
+        if (s == "enum")
+            return TokenKind::KwEnum;
+        if (s == "type")
+            return TokenKind::KwType;
+        if (s == "test")
+            return TokenKind::KwTest;
+        if (s == "view")
+            return TokenKind::KwView;
+        if (s == "cold")
+            return TokenKind::KwCold;
+        if (s == "move")
+            return TokenKind::KwMove;
+        if (s == "once")
+            return TokenKind::KwOnce;
+        if (s == "else")
+            return TokenKind::KwElse;
+        if (s == "loop")
+            return TokenKind::KwLoop;
+        if (s == "fail")
+            return TokenKind::KwFail;
+        if (s == "with")
+            return TokenKind::KwWith;
+        if (s == "true")
+            return TokenKind::KwTrue;
+        return TokenKind::Ident;
+    case 5:
+        if (s == "table")
+            return TokenKind::KwTable;
+        if (s == "const")
+            return TokenKind::KwConst;
+        if (s == "inout")
+            return TokenKind::KwInout;
+        if (s == "needs")
+            return TokenKind::KwNeeds;
+        if (s == "fails")
+            return TokenKind::KwFails;
+        if (s == "match")
+            return TokenKind::KwMatch;
+        if (s == "break")
+            return TokenKind::KwBreak;
+        if (s == "defer")
+            return TokenKind::KwDefer;
+        if (s == "scope")
+            return TokenKind::KwScope;
+        if (s == "trust")
+            return TokenKind::KwTrust;
+        if (s == "catch")
+            return TokenKind::KwCatch;
+        if (s == "false")
+            return TokenKind::KwFalse;
+        return TokenKind::Ident;
+    case 6:
+        if (s == "module")
+            return TokenKind::KwModule;
+        if (s == "import")
+            return TokenKind::KwImport;
+        if (s == "struct")
+            return TokenKind::KwStruct;
+        if (s == "capset")
+            return TokenKind::KwCapset;
+        if (s == "linear")
+            return TokenKind::KwLinear;
+        if (s == "return")
+            return TokenKind::KwReturn;
+        if (s == "zeroed")
+            return TokenKind::KwZeroed;
+        return TokenKind::Ident;
+    case 7:
+        if (s == "cimport")
+            return TokenKind::KwCImport;
+        if (s == "overlay")
+            return TokenKind::KwOverlay;
+        if (s == "ensures")
+            return TokenKind::KwEnsures;
+        if (s == "upgrade")
+            return TokenKind::KwUpgrade;
+        return TokenKind::Ident;
+    case 8:
+        if (s == "distinct")
+            return TokenKind::KwDistinct;
+        if (s == "requires")
+            return TokenKind::KwRequires;
+        if (s == "continue")
+            return TokenKind::KwContinue;
+        if (s == "errdefer")
+            return TokenKind::KwErrDefer;
+        return TokenKind::Ident;
+    case 9:
+        if (s == "cppimport")
+            return TokenKind::KwCppImport;
+        return TokenKind::Ident;
+    case 11:
+        if (s == "independent")
+            return TokenKind::KwIndependent;
+        return TokenKind::Ident;
+    case 12:
+        if (s == "weak_section")
+            return TokenKind::KwWeakSection;
+        return TokenKind::Ident;
+    default:
+        return TokenKind::Ident;
+    }
 }
 
 } // namespace
@@ -206,6 +262,9 @@ SymId StringPool::intern(std::string_view text)
 std::string_view StringPool::view(SymId id) const
 {
     assert(id < m_strings.size());
+    if (id >= m_strings.size()) {
+        return {};
+    }
     return m_strings[id];
 }
 
@@ -235,12 +294,18 @@ void TokenPool::push(TokenKind kind, uint32_t offset, uint32_t length, SymId sym
 Span TokenPool::spanOf(TokIdx idx) const
 {
     assert(idx < kinds.size());
+    if (idx >= kinds.size()) {
+        return Span{};
+    }
     return Span{file, offsets[idx], lengths[idx]};
 }
 
 bool TokenPool::precededByNewline(TokIdx idx) const
 {
     assert(idx < flags.size());
+    if (idx >= flags.size()) {
+        return false;
+    }
     return (flags[idx] & kTokFlagNewline) != 0;
 }
 
@@ -494,7 +559,6 @@ TokenPool lexFile(FileId fileId, const SourceManager& sources, StringPool& strin
             ++pos;
             continue;
         }
-        // Line comment: // ...
         if (c == '/' && peek(1) == '/') {
             pos += 2;
             while (pos < n && src[pos] != '\n') {
@@ -507,7 +571,6 @@ TokenPool lexFile(FileId fileId, const SourceManager& sources, StringPool& strin
         sawNewline = false;
         const uint32_t start = pos;
 
-        // Identifier or keyword
         if (isIdentStart(c)) {
             ++pos;
             while (pos < n && isIdentCont(src[pos])) {
@@ -520,18 +583,42 @@ TokenPool lexFile(FileId fileId, const SourceManager& sources, StringPool& strin
             continue;
         }
 
-        // Numeric literal (int or float, with optional suffixes like u32, f32)
         if (isDigit(c)) {
             bool isFloat = false;
+            bool isRadix = false;
+            bool valid = true;
+
             if (c == '0' && (peek(1) == 'x' || peek(1) == 'X')) {
+                isRadix = true;
                 pos += 2;
+                uint32_t digits = 0;
                 while (pos < n && (isHexDigit(src[pos]) || src[pos] == '_')) {
+                    if (isHexDigit(src[pos])) {
+                        ++digits;
+                    }
                     ++pos;
                 }
+                if (digits == 0) {
+                    valid = false;
+                }
             } else if (c == '0' && (peek(1) == 'b' || peek(1) == 'B')) {
+                isRadix = true;
                 pos += 2;
+                uint32_t digits = 0;
                 while (pos < n && (src[pos] == '0' || src[pos] == '1' || src[pos] == '_')) {
+                    if (src[pos] == '0' || src[pos] == '1') {
+                        ++digits;
+                    }
                     ++pos;
+                }
+                if (pos < n && isDigit(src[pos])) {
+                    valid = false;
+                    while (pos < n && (isDigit(src[pos]) || src[pos] == '_')) {
+                        ++pos;
+                    }
+                }
+                if (digits == 0) {
+                    valid = false;
                 }
             } else {
                 while (pos < n && (isDigit(src[pos]) || src[pos] == '_')) {
@@ -550,42 +637,69 @@ TokenPool lexFile(FileId fileId, const SourceManager& sources, StringPool& strin
                     if (pos < n && (src[pos] == '+' || src[pos] == '-')) {
                         ++pos;
                     }
+                    uint32_t expDigits = 0;
                     while (pos < n && (isDigit(src[pos]) || src[pos] == '_')) {
+                        if (isDigit(src[pos])) {
+                            ++expDigits;
+                        }
                         ++pos;
+                    }
+                    if (expDigits == 0) {
+                        valid = false;
                     }
                 }
             }
-            // Optional type suffix (e.g., u32, i64, f32, f64, usize)
+
             if (pos < n && isIdentStart(src[pos])) {
                 const uint32_t sufStart = pos;
                 while (pos < n && isIdentCont(src[pos])) {
                     ++pos;
                 }
-                if (src[sufStart] == 'f') {
-                    isFloat = true;
+                const std::string_view suffix(src.data() + sufStart, pos - sufStart);
+                const SuffixKind sk = classifyNumSuffix(suffix);
+                if (sk == SuffixKind::Invalid) {
+                    valid = false;
+                } else if (sk == SuffixKind::Float) {
+                    if (isRadix) {
+                        valid = false;
+                    } else {
+                        isFloat = true;
+                    }
+                } else if (sk == SuffixKind::Int && isFloat) {
+                    valid = false;
                 }
             }
+
             const std::string_view text(src.data() + start, pos - start);
-            pool.push(isFloat ? TokenKind::FloatLit : TokenKind::IntLit, start, pos - start, strings.intern(text),
-                      flagBits);
+            if (!valid) {
+                diags.error("E_LEX_INVALID_NUMBER", Span{fileId, start, pos - start},
+                            "invalid numeric literal '" + std::string(text) + "'");
+                pool.push(TokenKind::Invalid, start, pos - start, strings.intern(text), flagBits);
+            } else {
+                pool.push(isFloat ? TokenKind::FloatLit : TokenKind::IntLit, start, pos - start, strings.intern(text),
+                          flagBits);
+            }
             continue;
         }
 
-        // String literal
         if (c == '"') {
             ++pos;
             bool closed = false;
             while (pos < n) {
-                if (src[pos] == '\\' && pos + 1 < n) {
-                    pos += 2;
-                    continue;
+                if (src[pos] == '\\') {
+                    if (pos + 1 < n && src[pos + 1] != '\n' && src[pos + 1] != '\r') {
+                        pos += 2;
+                        continue;
+                    }
+                    ++pos;
+                    break;
                 }
                 if (src[pos] == '"') {
                     ++pos;
                     closed = true;
                     break;
                 }
-                if (src[pos] == '\n') {
+                if (src[pos] == '\n' || src[pos] == '\r') {
                     break;
                 }
                 ++pos;
@@ -599,13 +713,20 @@ TokenPool lexFile(FileId fileId, const SourceManager& sources, StringPool& strin
             continue;
         }
 
-        // Byte literal 'a' or '\n' (also detects Rust lifetime prior like `'a`)
         if (c == '\'') {
             if (isIdentStart(peek(1)) && peek(2) != '\'') {
-                ++pos;
-                while (pos < n && isIdentCont(src[pos])) {
-                    ++pos;
+                uint32_t end = pos + 1;
+                while (end < n && isIdentCont(src[end])) {
+                    ++end;
                 }
+                if (end < n && src[end] == '\'') {
+                    pos = end + 1;
+                    diags.error("E_LEX_INVALID_BYTE", Span{fileId, start, pos - start},
+                                "byte literal must contain a single byte");
+                    pool.push(TokenKind::Invalid, start, pos - start, kInvalidSym, flagBits);
+                    continue;
+                }
+                pos = end;
                 const Span sp{fileId, start, pos - start};
                 Diagnostic diag;
                 diag.code = "E_PRIOR_RUST_LIFETIME";
@@ -619,15 +740,49 @@ TokenPool lexFile(FileId fileId, const SourceManager& sources, StringPool& strin
                 continue;
             }
             ++pos;
-            if (pos < n && src[pos] == '\\' && pos + 1 < n) {
-                pos += 2;
-            } else if (pos < n && src[pos] != '\'' && src[pos] != '\n') {
+            bool hasBody = false;
+            bool badEscape = false;
+            if (pos < n && src[pos] == '\\') {
+                if (pos + 1 < n && src[pos + 1] != '\n' && src[pos + 1] != '\r') {
+                    if (src[pos + 1] == 'x') {
+                        if (pos + 3 < n && isHexDigit(src[pos + 2]) && isHexDigit(src[pos + 3])) {
+                            pos += 4;
+                            hasBody = true;
+                        } else {
+                            pos += 2;
+                            badEscape = true;
+                        }
+                    } else {
+                        pos += 2;
+                        hasBody = true;
+                    }
+                } else {
+                    ++pos;
+                }
+            } else if (pos < n && src[pos] != '\'' && src[pos] != '\n' && src[pos] != '\r') {
                 ++pos;
+                hasBody = true;
             }
-            if (pos < n && src[pos] == '\'') {
+
+            if (badEscape) {
+                while (pos < n && src[pos] != '\'' && src[pos] != '\n' && src[pos] != '\r') {
+                    ++pos;
+                }
+                if (pos < n && src[pos] == '\'') {
+                    ++pos;
+                }
+                diags.error("E_LEX_INVALID_ESCAPE", Span{fileId, start, pos - start},
+                            "invalid hex byte escape (expected \\xHH)");
+                pool.push(TokenKind::Invalid, start, pos - start, kInvalidSym, flagBits);
+            } else if (pos < n && src[pos] == '\'') {
                 ++pos;
-                const std::string_view text(src.data() + start, pos - start);
-                pool.push(TokenKind::ByteLit, start, pos - start, strings.intern(text), flagBits);
+                if (!hasBody) {
+                    diags.error("E_LEX_EMPTY_BYTE", Span{fileId, start, pos - start}, "empty byte literal");
+                    pool.push(TokenKind::Invalid, start, pos - start, kInvalidSym, flagBits);
+                } else {
+                    const std::string_view text(src.data() + start, pos - start);
+                    pool.push(TokenKind::ByteLit, start, pos - start, strings.intern(text), flagBits);
+                }
             } else {
                 diags.error("E_LEX_UNTERMINATED_BYTE", Span{fileId, start, pos - start}, "unterminated byte literal");
                 pool.push(TokenKind::Invalid, start, pos - start, kInvalidSym, flagBits);
@@ -635,7 +790,6 @@ TokenPool lexFile(FileId fileId, const SourceManager& sources, StringPool& strin
             continue;
         }
 
-        // Punctuation and operators
         auto emit = [&](TokenKind kind, uint32_t len) {
             pool.push(kind, start, len, kInvalidSym, flagBits);
             pos += len;
@@ -683,7 +837,7 @@ TokenPool lexFile(FileId fileId, const SourceManager& sources, StringPool& strin
             break;
         case '|':
             emit(TokenKind::Pipe, 1);
-            break; // Always single '|' per SPEC.llm.md §1!
+            break;
         case '/':
             emit(TokenKind::Slash, 1);
             break;
@@ -767,11 +921,20 @@ TokenPool lexFile(FileId fileId, const SourceManager& sources, StringPool& strin
                 emit(TokenKind::Gt, 1);
             }
             break;
-        default:
-            diags.error("E_LEX_UNEXPECTED_CHAR", Span{fileId, start, 1},
-                        std::string("unexpected character '") + c + "'");
+        default: {
+            const auto byteVal = static_cast<unsigned char>(c);
+            std::string msg;
+            if (byteVal >= 0x20 && byteVal < 0x7F) {
+                msg = std::string("unexpected character '") + c + "'";
+            } else {
+                char hex[16];
+                std::snprintf(hex, sizeof(hex), "0x%02x", static_cast<unsigned>(byteVal));
+                msg = std::string("unexpected byte ") + hex;
+            }
+            diags.error("E_LEX_UNEXPECTED_CHAR", Span{fileId, start, 1}, std::move(msg));
             emit(TokenKind::Invalid, 1);
             break;
+        }
         }
     }
 

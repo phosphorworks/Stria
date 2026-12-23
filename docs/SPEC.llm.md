@@ -1,28 +1,33 @@
 <!-- SPDX-FileCopyrightText: 2026 Phosphor Works Team -->
 <!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 
-# Stria v0.3 Language Specification (`SPEC.llm.md`)
+# Stria v0.3 language specification
 
-> **Audience:** Compiler implementers and LLM coding agents. Every construct in Stria v0.3 is defined here. Features not listed (macros, traits/`impl`, value dot-methods, `&mut`, `'a` lifetimes, `async`/`await`, implicit casts, overloading, `null`) **do not exist**.
+This page defines the complete Stria v0.3 syntax, type system, ownership rules, concurrency rules, FFI boundary and
+manifest schema for compiler implementers and coding agents. The Stage 0 compiler currently implements the lexer, SoA
+AST, strict LL(2) parser and JSON diagnostics. Features not listed here (macros, traits, `impl` blocks, value
+dot-methods, `&mut`, `'a` lifetimes, `async`/`await`, implicit casts, overloading and `null`) do not exist.
 
----
+## 1. Lexical rules, strict LL(2) grammar and precedence
 
-## 1. Lexical Rules, Complete Strict LL(2) Grammar & Precedence
+- Each UTF-8 `.stria` file defines one module with `/` paths (`sys/vulkan`). Imports are acyclic with no headers, no preprocessor and no `*` globs. Comments use `//`.
+- Reserved keywords: `module`, `import`, `cimport`, `cppimport`, `as`, `pub`, `fn`, `struct`, `table`, `enum`, `type`, `distinct`, `cap`, `capset`, `const`, `test`, `overlay`, `view`, `linear`, `cold`, `in`, `inout`, `move`, `mut`, `par`, `own`, `once`, `err`, `needs`, `fails`, `requires`, `ensures`, `let`, `var`, `if`, `else`, `match`, `for`, `independent`, `loop`, `break`, `continue`, `return`, `fail`, `defer`, `errdefer`, `with`, `scope`, `weak_section`, `upgrade`, `trust`, `catch`, `and`, `or`, `true`, `false`, `zeroed`. Contextual keywords in `overlay`: `c`, `cpp`, `dispatch`.
+- Adjacent `|` lexes as two `|` tokens, never `||`.
+- A newline terminates a statement unless the previous line ended in an infix operator, `,`, `(`, `[` or `{`. The keywords `return`, `fail`, `break` and `continue` never cross a newline to their operand.
+- Grouping uses `(T)` and `(e)`. A 1-tuple requires a trailing comma `(T,)` or `(e,)`. Unit is `()`.
+- Untyped integer and float literals unify with the expected numeric type (default `i32` and `f64`). Suffixes include `42u32`, `1.0f32`, `0xFF`, `0b1010` and `1_000`. Byte literals like `'a'` have type `u8`. There is no `char` type. Strings are UTF-8.
 
-- **Modules & Comments:** 1 UTF-8 `.stria` file = 1 module. Paths use `/` (`sys/vulkan`). Acyclic imports; no headers, preprocessor, or `*` globs. Comments: `// line` (no nested block comments).
-- **Reserved keywords:** `module`, `import`, `cimport`, `cppimport`, `as`, `pub`, `fn`, `struct`, `table`, `enum`, `type`, `distinct`, `cap`, `capset`, `const`, `test`, `overlay`, `view`, `linear`, `cold`, `in`, `inout`, `move`, `mut`, `par`, `own`, `once`, `err`, `needs`, `fails`, `requires`, `ensures`, `let`, `var`, `if`, `else`, `match`, `for`, `independent`, `loop`, `break`, `continue`, `return`, `fail`, `defer`, `errdefer`, `with`, `scope`, `weak_section`, `upgrade`, `trust`, `catch`, `and`, `or`, `true`, `false`, `zeroed`. Contextual in `overlay`: `c`, `cpp`, `dispatch`.
-- **Tokens & Termination:** Adjacent `|` lexes as two `|` tokens (never `||`). Newline terminates a statement unless the previous line ended in an infix operator, `,`, `(`, `[`, or `{`; `return`/`fail`/`break`/`continue` never cross a newline to their operand. Grouping is `(T)`/`(e)`; 1-tuple requires a trailing comma `(T,)`/`(e,)`; unit is `()`.
-- **Literals:** Untyped int/float literals unify with expected numeric type (default `i32`/`f64`; suffixes `42u32`, `1.0f32`; `0xFF`, `0b1010`, `1_000`). Byte literal `'a'` has type `u8` (no `char` type). Strings are UTF-8 (`"hi\n"`).
-- **Strict Precedence (high → low; marked families MUST use `()` when mixed):**
-  1. Postfix: `.field`, `.0` (tuple index), `.[T]` (generic args), `.{...}` (struct lit), `[i]`, `(args)`, `?`
-  2. Unary: `-`, `!`, `~`, `move`
-  3. Multiplicative: `*`, `/`, `%`, `*%`
-  4. Additive: `+`, `-`, `+%`, `-%`, `+|`, `-|`
-  5. Bitwise / Shift *(cannot mix with 3, 4, or 7 without `()`)*: `&`, `|`, `^`, `<<`, `>>`
-  6. Range *(non-chaining)*: `..`, `..=`
-  7. Comparison *(non-chaining)*: `==`, `!=`, `<`, `<=`, `>`, `>=`
-  8. Logical *(cannot mix `and` with `or` without `()`)*: `and`, `or`
-  9. Coalesce & Catch *(lowest; right-assoc)*: `??`, then `catch`
+Strict operator precedence from highest to lowest (families marked strict require `()` when mixed):
+
+1. Postfix: `.field`, `.0`, `.[T]`, `.{...}`, `[i]`, `(args)`, `?`
+2. Unary: `-`, `!`, `~`, `move`
+3. Multiplicative: `*`, `/`, `%`, `*%`
+4. Additive: `+`, `-`, `+%`, `-%`, `+|`, `-|`
+5. Bitwise and shift (strict against 3, 4 and 7): `&`, `|`, `^`, `<<`, `>>`
+6. Range (non-chaining): `..`, `..=`
+7. Comparison (non-chaining): `==`, `!=`, `<`, `<=`, `>`, `>=`
+8. Logical (strict between `and` and `or`): `and`, `or`
+9. Coalesce and catch (lowest, right-associative): `??`, then `catch`
 
 ```ebnf
 file         = "module" mod_path { import_decl | top_decl } ;
@@ -66,7 +71,6 @@ overlay_decl = "overlay" ( "c" | "cpp" ) STRING "{" { overlay_item } "}" ;
 overlay_item = ( "fn" | "struct" | "enum" | "const" | "dispatch" ) IDENT { overlay_tok } ";" ;
 overlay_tok  = "{" { overlay_tok } "}" | (* any token except ";" and "}" *) ;
 
-(* Strict LL(1) type grammar; effectful returned fn_type must be parenthesized in ret_type *)
 type         = "view" [ "(" IDENT ")" ] [ "mut" ]
                ( "[" type "]" | path [ "[" type_arg { "," type_arg } [ "," ] "]" ] )
              | "[" type [ ";" expr ] "]"
@@ -137,45 +141,36 @@ pattern      = "_" | [ "-" ] LITERAL | "true" | "false"
              | "(" [ pattern { "," pattern } [ "," ] ] ")" ;
 ```
 
----
+## 2. Types, strings, arithmetic and layouts
 
-## 2. Types, Strings, Math & Exact Layouts
+- **Prelude:** `bool`, `u1`..`u64`, `i8`..`i64`, `u128`, `i128`, `usize`, `isize`, `f32`, `f64`, `le16`, `le32`, `le64`, `be16`, `be32`, `be64`, `Never`, `Option[T]` (`Some(v)`/`None`), `Str`, `String`, `TempStr`, `CStr`, `Vec[T]`, `TempVec[T]`, `FixedVec[T, N]`, `Table[T]`, `Id[T]`, `BumpArena`, `ErrorTrace`, `Atomic[T]`, `WeakLock[T]`, `vec[T, N]` (`u8x16`, `f32x2`, `f32x4`), `Alloc`, `Scratch`, `Tasks`, `Threads`, `Blocking`, `Clock`, `Rng`, `Ffi`.
+- **Uniform call syntax:** Stria has no value dot-methods. Use `.` strictly for field access (`p.x`), tuple indexing (`pair.0`), qualification (`vk.acquire_next`, `TempVec.push`, `vec.bitmask`) or `.Variant` inference. Struct literals use `Type.{ field: val }`. `distinct` wraps and unwraps via `OutputId.new(0)` and `OutputId.raw(id)`.
+- **`..zeroed` rule:** `..zeroed` is valid only when every omitted field satisfies `ZeroValid`. `ZeroValid` includes `BitValid` (including open `extern(c) enum`), `bool`, `Id[T]` (`NULL`), `Option[T]` (`None` is always all-zero bytes), C nullable pointers inside `ffi_modules` and arrays, tuples and structs of `ZeroValid` fields. It bans `linear`, owning `Affine`, closed Stria `enum` and `view`.
+- **Strings and formatting:** `Str` is a valid UTF-8 `view [u8]` that may contain `\0`. `String` needs `Alloc`, and `TempStr` needs `Scratch`. `CStr` is null-terminated and literals coerce at zero cost. `cstr.with_cstr(s, |cs| { ... })` uses a 256-byte stack buffer, spills via `Scratch` or `Alloc` and fails with `InteriorNul`. Format calls (`fmt.to`, `TempStr.fmt`, `String.fmt`) interpolate `{...}` only in format literals (`{{` and `}}` escape).
+- **Casts:** Explicit casts only: `u64.from(x)`, `u32.try_from(x)`, `u32.trunc(x)`, `f32.to_i32_sat(x)` (`NaN -> 0`) and `bitcast.[U](x)` (`T: BitValid`, `U: BitValid`, equal size).
+- **Scalar arithmetic:** Integer `+`, `-`, `*`, unary `-` (`MIN`), `/` (`0` or `MIN / -1`) and `%` (`0` or `MIN % -1`) trap in all build profiles. Explicit wrap uses `+%`, `-%`, `*%`. Explicit saturate uses `+|`, `-|`. Signed `>>` is arithmetic right shift, shift count masks modulo bit-width, `clz`/`ctz` return bit-width on `0` and `mul_wide(a, b)` returns `(lo, hi)`. `FP_CONTRACT OFF` is default everywhere, and FMA uses `f32.fma(a, b, c)`.
+- **SIMD arithmetic:** Float `vec[f32/f64, N]` supports `+`, `-`, `*`, `/` and `vec * scalar`. Integer `vec[T, N]` forbids trapping `+`, `-`, `*` and unary `-`, and requires `+%`, `-%`, `*%`, `+|` or `-|`.
 
-- **Prelude:** `bool`, `u1`..`u64`, `i8`..`i64`, `u128`, `i128`, `usize`, `isize`, `f32`, `f64`, `le16`/`le32`/`le64`/`be16`/`be32`/`be64`, `Never`, `Option[T]` (`Some(v)`/`None`), `Str`, `String`, `TempStr`, `CStr`, `Vec[T]`, `TempVec[T]`, `FixedVec[T, N]`, `Table[T]`, `Id[T]`, `BumpArena`, `ErrorTrace`, `Atomic[T]`, `WeakLock[T]`, `vec[T, N]` (`u8x16`, `f32x2`, `f32x4`), `Alloc`, `Scratch`, `Tasks`, `Threads`, `Blocking`, `Clock`, `Rng`, `Ffi`.
-- **Uniform call syntax (zero value dot-methods):** `.` is strictly field access (`p.x`), tuple indexing (`pair.0`), module/type qualification (`vk.acquire_next`, `TempVec.push`, `vec.bitmask`), or `.Variant` enum inference. Struct literals use `Type.{ field: val }`. `..zeroed` is valid ONLY when every omitted field satisfies **`ZeroValid`**: `BitValid` (including open `extern(c) enum`), `bool`, `Id[T]` (`NULL`), `Option[T]` (`None` is **always** all-zero bytes by layout invariant), C nullable pointers inside `ffi_modules`, and structurally `[ZeroValid; N]`, tuples, and structs of `ZeroValid` fields (bans `linear`, owning `Affine`, closed Stria `enum`, and `view`). `distinct` wraps/unwraps via `OutputId.new(0)` / `OutputId.raw(id)`.
-- **Strings & Formatting:** `Str` (`view [u8]`, valid UTF-8, may contain `\0`), `String` (`needs Alloc`), `TempStr` (`needs Scratch`), `CStr` (null-terminated; literals coerce at zero cost). Dynamic `Str -> CStr`: `cstr.with_cstr(s, |cs| { ... })` (256B stack buffer, spills via `Scratch`/`Alloc`, `fails InteriorNul`). Built-in formatting (`fmt.to(inout buf, "fps={fps} dt={dt:.2}")`, `TempStr.fmt(...)`, `String.fmt(...)`) interpolates `{...}` ONLY in format literals (`{{`/`}}` escape).
-- **Zero implicit casts & uniform math (all profiles):**
-  - Explicit casts: `u64.from(x)` (lossless), `u32.try_from(x)` (`Option[u32]`), `u32.trunc(x)` (wrap), `f32.to_i32_sat(x)` (`NaN -> 0`), `bitcast.[U](x)` (`T: BitValid`, `U: BitValid`, equal size).
-  - On scalar integers, `+`, `-`, `*`, unary `-` (`MIN`), `/` (`0` or `MIN / -1`), and `%` (`0` or `MIN % -1`) **trap on overflow / invalid division in ALL build profiles** (debug AND release; RVSDG range analysis elides proven-safe checks). Explicit wrap: `+%`, `-%`, `*%`. Explicit saturate: `+|`, `-|`.
-  - **SIMD `vec[T, N]`:** Float `vec[f32/f64, N]` supports `+`, `-`, `*`, `/`, `vec * scalar`. Integer `vec[T, N]` **forbids** trapping `+`/`-`/`*`/unary `-` and requires explicit `+%`, `-%`, `*%`, `+|`, `-|` (matching hardware SIMD & `@kernel`).
-  - Signed `>>` is arithmetic right shift; shift count masks mod width; `clz`/`ctz` return bit-width on `0`; `mul_wide(a, b) -> (lo, hi)`. `FP_CONTRACT OFF` everywhere; FMA uses `f32.fma(a, b, c)`.
-- **Ownership & structural bounds:**
-  1. **`Plain` (`Copy`):** Primitives, `bool`, `Id[T]`, `vec[T, N]`, `[Plain; N]`, and `@flat` structs/enums of `Plain` fields (bitwise copyable, trivially droppable).
-  2. **`BitValid` (subset of `Plain`):** All bit patterns valid AND **zero implicit padding** (`size_of == sum(field sizes)`): `u8`/`u16`/`u32`/`u64`/`u128`/`i*`, `f32`/`f64`, endian ints, open `extern(c) enum`, `vec` of those, `[BitValid; N]`, and `@flat` zero-padding structs of `BitValid` (NEVER `bool`, closed Stria `enum`, unmasked `u1..u63`, or implicitly padded structs—add explicit `_pad: [u8; K]` fields). Required by `bitcast`, safe `extern(c) union`, `BlockLayout`, and raw IPC/UBO bytes.
-  3. **`Affine` (default generic bound `T`):** Escaping (`!view`) AND `!linear` move-only owning types (`Vec`, `Table`, `String`, `Atomic[T]`, owning structs) with deterministic reverse-declaration drop. Deep copy requires `T.clone(x)`.
-  4. **`linear` (opt-in must-consume):** Declared on `linear struct`/`linear enum` (NEVER repeated on `let`/`var`). Any user struct/enum with a `linear` field MUST be declared `linear`; `Option[T]` and tuples `(A, B)` inherit `linear` if any element is `linear`; `[T; N]` and affine containers (`Vec`, `Table`, `FixedVec`, `TempVec`, `Task`) require `T: Affine` (`!linear`, `!view`). Every CFG exit path must consume (`move`) the value; `if`/`match`/`loop` joins must agree; overwriting a live `linear` `var` is an error.
-  5. **`ArenaSafe`:** `!NeedsDrop` + `!linear` + non-`view` (recursively).
-- **Exact layouts & qualifiers:** `@flat` (bans raw pointers, OS/GPU handles, locks, heap containers—`Id[T]` allowed), `@zero_pad` (materializes explicit zeroed `_padN` fields so struct copies/SROA preserve zeros for `==`/hash), `@packed` (bit-exact `u1`..`u64` lowered to shift/mask, no `view` to bitfields), `@layout(std140 | std430)` / `@repr(C)`, `@align(N | cacheline)`, `@abi_hash`, `@cold`, `@opt(speed)`, `@thread_confined` (forces `!Send`, `!Share`, `!Plain`), `@no_drop_alloc` (signature-transitive on fns, `fn_type`, and `cap` methods; lambdas infer it; may only drop `!HeapDrop` types—note `own fn*` is `HeapDrop`—and call `@no_drop_alloc` fns/closures/caps; built-in `Clock`/`Rng` methods are `@no_drop_alloc`).
+| Ownership bound | Rule |
+| --- | --- |
+| `Plain` (`Copy`) | Primitives, `bool`, `Id[T]`, `vec[T, N]`, `[Plain; N]` and `@flat` structs/enums of `Plain` fields. Bitwise copyable and trivially droppable. |
+| `BitValid` | Subset of `Plain` with all bit patterns valid and zero implicit padding (`size_of == sum(field sizes)`). Includes byte-sized ints, floats, endian ints, open `extern(c) enum`, `vec`, arrays and `@flat` zero-padding structs. Excludes `bool`, closed `enum` and unmasked `u1..u63`. |
+| `Affine` | Default generic bound `T` (`!view` and `!linear`). Move-only owning types with deterministic reverse-declaration drop. Deep copy uses `T.clone(x)`. |
+| `linear` | Opt-in must-consume types declared on `linear struct` or `linear enum`. `Option[T]` and tuples inherit `linear`. Arrays, affine containers, `Task`, `fails` and closures forbid `linear`. Every CFG exit path must consume the value. |
+| `ArenaSafe` | `!NeedsDrop`, `!linear` and non-`view`, recursively. |
 
----
+- **Layout attributes:** `@flat` bans raw pointers, OS/GPU handles, locks and heap containers (`Id[T]` allowed). `@zero_pad` materializes explicit zeroed `_padN` fields. `@packed` gives bit-exact `u1`..`u64` layout with no `view` to bitfields. Other attributes include `@layout(std140 | std430)`, `@repr(C)`, `@align(N | cacheline)`, `@abi_hash`, `@cold`, `@opt(speed)`, `@thread_confined` (`!Send`, `!Share`, `!Plain`) and `@no_drop_alloc`. `@no_drop_alloc` is signature-transitive on functions, `fn_type` and `cap` methods. `own fn*` is `HeapDrop`. `Clock` and `Rng` methods are `@no_drop_alloc`.
 
-## 3. Ownership, Parameter Modes & Airtight Non-Escaping `view`
+## 3. Ownership, parameter modes and non-escaping `view`
 
-- **Three parameter modes (mandatory call-site visibility, zero hidden mutation):**
-  - `in x: T` *(default; optional `in` at call site)*: shared immutable borrow. Transitively freezes `view mut [T]` to read-only `view [T]`.
-  - `inout x: T`: exclusive mutable borrow; requires a `var` or `inout` place; call site MUST write `inout x`. Moving out of an `inout` path is forbidden—use compiler intrinsics `core.swap(inout a, inout b)` or `core.replace(inout a, move v)`.
-  - `move x: T`: transfers ownership. Place expressions MUST write `move x` (which is a unary expr, valid in calls, tuples `(move a, move b)`, struct literals, and returns); rvalues (literals, `Type.{...}`, lambdas, function returns) satisfy `move` directly.
-- **Path-based Law of Exclusivity (CFG backward liveness):** A path (`a.b`, `t.col.pos`) has **N `in` borrows** OR **1 `inout` borrow** across its live CFG region (including loop back-edges). Disjoint static projections are independent. Closures capture **minimal projected paths** (`surfaces.col.pos`). Dynamic indexing (`xs[i]`) aliases `xs[*]`; use `slice.split_at_mut` or `Table.with_pair_mut`.
-- **Airtight `view` rules (zero `'a` lifetimes):**
-  - Non-escaping types: `view [T]`, `view mut [T]` (affine + non-escaping), `view struct`, `TempVec[T]`, `TempStr`, `TopoView[T]`, `ErrorTrace`, `ScopeHandle`, `Task[T]`. Built-in `Option[T]` and tuples `(A, B)` inherit `view`-ness; user generics `T` default to `!view`.
-  - Cannot live in owning structs/containers/globals, `fails` error types, `own` closures, or `Channel`/`Thread.spawn`.
-  - **Origin sets:** Returned `view` borrows from all `in`/`inout` params by default; narrow by param name (`-> view(buf) [u8]`). **`inout` `view` params** (and `view` fields in `inout view struct`s) are **origin-invariant**: `dst = rhs` is valid iff `origin(rhs) ⊆ origin(dst)`. Assigning `v = rhs` (or `core.replace`) to any `var` requires every origin in `origin(rhs)` to strictly outlive `v`'s declaration scope. `core.swap(inout a, inout b)` on `view` requires mutual origin compatibility (`origin(a) == origin(b)` for `inout` params).
-  - **`match` guards:** Pattern bindings inside `match` guards (`if expr`) are strictly **`in`-borrowed**; ownership transfer occurs only once the guard succeeds and control enters the arm body.
-- **`defer` / `errdefer`:** Run strictly LIFO on scope/error exit. Statically forbid `return`, `fail`, `?`, and escaping `break`/`continue` inside `defer`/`errdefer`. Checked at **every exit edge** where they can run: every `move`d binding must be statically live on that edge, and every `in`/`inout` binding unmoved and unborrowed.
+- **Parameter modes:** `in` (default, optional at call sites) is a shared immutable borrow that freezes `view mut [T]` to `view [T]`. `inout` is an exclusive mutable borrow on a `var` or `inout` place and requires `inout x` at call sites. Moving out of an `inout` path is forbidden, so use `core.swap` or `core.replace`. `move` transfers ownership as a unary expression (`move x` on places, implicit on rvalues).
+- **Exclusivity:** Across CFG backward liveness (including loop back-edges), a path has either N `in` borrows or 1 `inout` borrow. Disjoint static projections are independent. Closures capture minimal projected paths (`surfaces.col.pos`). Dynamic indexing aliases `xs[*]`, so use `slice.split_at_mut` or `Table.with_pair_mut`.
+- **Non-escaping `view`:** `view [T]`, `view mut [T]` (affine), `view struct`, `TempVec[T]`, `TempStr`, `TopoView[T]`, `ErrorTrace`, `ScopeHandle` and `Task[T]` cannot escape into owning structs, containers, globals, `fails` errors, `own` closures or channels. Built-in `Option[T]` and tuples inherit `view`-ness.
+- **Origin sets:** A returned `view` borrows from all `in`/`inout` parameters unless narrowed by parameter name (`-> view(buf) [u8]`). Every `inout view` parameter is origin-invariant (`origin(rhs) <= origin(dst)`). Assigning `v = rhs` or calling `core.replace` requires every origin of `rhs` to outlive `v`'s scope. `core.swap` on `view` requires mutual origin compatibility.
+- **Match guards:** Pattern bindings inside `match` guards (`if expr`) are `in`-borrowed only. Ownership transfer occurs only after the guard succeeds.
+- **`defer` and `errdefer`:** Both run LIFO on exit and forbid `return`, `fail`, `?` and escaping `break` or `continue`. The checker validates every `defer` and `errdefer` at each exit edge where it can run.
 
----
-
-## 4. First-Class `table` (SoA), `Id[T]` & Safe Zero-Check Traversal
+## 4. First-class `table` (SoA), `Id[T]` and topology traversal
 
 ```stria
 table Surface {
@@ -185,66 +180,61 @@ table Surface {
 }
 ```
 
-- **Layout:** 64-byte aligned dense hot columns + separate `cold` slab, 64-bit `Plain` `Id[T]` (`slot: u32, gen: u32`, `Id.[T].NULL` has `gen == 0`, slot retired at `gen == u32.MAX`), O(1) swap-remove, `reorder` preserving `Id[T]`, monotonic `epoch: u64`, unique `table_uid: u64`.
-- **Borrow paths:** Accessing `surfaces.col.<f>` takes `in surfaces.#meta`. Structural ops (`Table.insert`, `Table.remove`, `Table.reorder`, `Table.reserve`) require `inout surfaces` (`inout surfaces.#meta`).
-- **Built-in variadic column intrinsics:** `Table.each` and `Table.par_each` are compiler built-ins taking N column projections (`in t.col.a`, `inout t.col.b`, ...) that statically require **all columns to share the same root table binding `t`**, followed by a final lambda argument (`fn mut` for `each`; `par fn` for `par_each`). Standard ops: `Table.insert(inout t, move row) -> Id[T]`, `Table.remove(inout t, id) -> Option[T]`, `Table.get(t, id) -> Option[view Row]`, `Table.len(t) -> usize`.
-- **Safe zero-check topology (`Topology[T]`):** Opaque stdlib type stamped with `(table_uid, epoch)` whose builder validates strict forest invariants (every index `< len`, acyclic, `parent != child`, every node visited at most once). Unified built-in `Table.walk_topology(topo, in t.col.a, inout t.col.b, |...| { ... })?` verifies `t.table_uid == topo.table_uid and t.epoch == topo.epoch` once AND enforces same-table columns—zero unchecked `RowIdx` ever exposed.
-- **Deferred mutation & `BlockLayout`:** `TableCmd[T]` (`T: ArenaSafe`) batches `spawn`/`despawn` in `Scratch` (`TableCmd.apply(move cmds, inout t)`). `BlockLayout` carves aligned `BitValid` slices from 1 allocation via a monotonic `split_mut` cursor.
+- **Layout:** `Table[T]` stores 64-byte aligned hot columns and a separate `cold` slab. `Id[T]` is a 64-bit `Plain` handle (`slot: u32, gen: u32`, `Id.[T].NULL` has `gen == 0`, exhausted slots retire at `u32.MAX`). `Table[T]` tracks monotonic `epoch: u64` and unique `table_uid: u64`.
+- **Borrow paths:** Projecting `t.col.<f>` borrows `in t.#meta`. Structural ops (`Table.insert`, `Table.remove`, `Table.reorder`, `Table.reserve`) require `inout t` (`inout t.#meta`).
+- **Built-in column intrinsics:** `Table.each` and `Table.par_each` are variadic built-ins taking N column projections from the same root table binding plus a final lambda (`fn mut` for `each`, `par fn` for `par_each`). Standard ops: `Table.insert`, `Table.remove`, `Table.get`, `Table.len`.
+- **Safe topology traversal:** Opaque `Topology[T]` stamps `(table_uid, epoch)` and validates strict forest invariants (all `< len`, acyclic, `parent != child`, unique visit). `Table.walk_topology(topo, in t.col.a, inout t.col.b, |...| { ... })?` verifies both identifiers once and traverses without exposing raw indices.
+- **Deferred mutation and slabs:** `TableCmd[T]` (`T: ArenaSafe`) batches spawns and despawns in `Scratch`. `BlockLayout` carves aligned `BitValid` slices from one allocation through a monotonic `split_mut` cursor.
 
----
+## 5. Capabilities, errors, arenas and concurrency
 
-## 5. Capabilities (`needs` / `with`), Errors (`fails`), Arenas & Concurrency
+- **Capabilities:** Every `fn` lists `needs Cap1, Cap2` or a `capset` alias. Built-in `Share` caps are `Alloc`, `Tasks`, `Threads`, `Blocking`, `Clock` and `Ffi` (raw C/C++ capability discharged by `trust` inside `ffi_modules`). Built-in `!Share` caps are `Scratch` and `Rng`.
+- **User capabilities:** `cap` methods default to `fn`. `par cap` (`Share`) requires `par fn`. `mut fn` inside `!Share` caps borrows `inout Cap`. Any closure using a `!Share` or `mut fn` cap captures `inout Cap` and cannot be `fn`. Calling a `needs Cap` function for such a cap borrows `inout Cap`. Bind handlers with `with log.Log = log.Log.{ write: my_write } { ... }`.
+- **Errors and traces:** Every `fails` error type must satisfy `Affine` (`!view` and `!linear`). `?` widens `fails A` into `fails A | B`. `catch |e, trace|` handles errors inline, and `match e` matches exhaustively. Traps jump to a `@cold` handler printing `.stria` stack traces and aborting. Debug and test builds push per-TU `const StriaLoc*` pointers onto a stacked TLS watermark buffer on `fail` and `?` error edges. Worker tasks copy up to 16 locations on error return. `ErrorTrace` is a `view` type that becomes zero-sized in release builds.
+- **Memory tiers:**
+  1. Zero-alloc (no `needs`): `FixedVec`, `StaticPool` and slices. Hard-RT audio code adds `@no_drop_alloc` to ban `free()` transitively.
+  2. Scoped `Scratch` (`needs Scratch`): `TempVec` and `TempStr` (`view`, `T: ArenaSafe`). Every `needs Scratch` parameter and `with Scratch = inout arena` gets a unique static region ID `R_k`. Every constructor requires `needs Scratch`, and every mutating `Scratch` op requires `region(arg) == active_Scratch_region`. Inner `R_k` cannot escape.
+  3. Heap (`needs Alloc`): `Alloc` is sealed to owning `AllocHandle` values. `Vec`, `Table` and `String` store `alloc_id: u32` in the container header (`0` immortal default, `u32.MAX` empty). Custom allocators retain `live_allocs` on first allocation and release on drop. `realloc` uses `container.alloc_id`.
+- **Structured concurrency:**
+  - `scope |s| { ... }` (`needs Tasks`): `ScopeHandle` `s` is lexically confined to its defining `scope` block. `Scope.spawn(inout s, par || { ... })` takes `move f: par fn once(...)`, captures only bindings strictly outer to that `scope` block and pins captured borrows until `scope` exit. `in` captures require `Share`, and `inout`/`move`/returns require `Send`. `scope` joins all children on every exit edge. `Blocking` is withheld from `Tasks` workers.
+  - `independent for`: enforces `par fn` capture rules (zero `inout` or `move` outer captures, no `Scratch` or `Ffi`), `Send` elements for `for inout x in slice` and forbids `break`, `return`, `fail` and `?` in the body.
+  - `WeakLock[T]`: `Send + Share` when `T` is `Send` and non-`view`, non-reentrant and unlocks on all exit edges. `weak_section(wlock) { ... } upgrade |inout data| { ... }` hides `T` on the fast path.
+  - `Atomic[T]`: affine (`!Plain`), `Send + Share`, lock-free scalars only. All ops take `in a: Atomic[T]` with explicit ordering (`.relaxed`, `.acquire`, `.release`, `.acq_rel`, `.seq_cst`). Types holding `Atomic`, `WeakLock` or `Channel` are `InteriorMut` and pass `in` by pointer with no C `const` or read-only `restrict`.
+  - Dedicated threads (`needs Threads`): `Thread.spawn` takes `own fn once(...)` with `Send`, non-`view` and `!linear` captures. RT channels require `T: Plain + Send`.
+  - Deterministic testing: `with Clock = sim.clock(0), Rng = sim.rng(42), Tasks = sim.det_pool(7) { ... }`.
 
-- **Capabilities (`needs` / `with`):** Every `fn` declares `needs Cap1, Cap2` (or `capset` alias).
-  - **Built-in `Share` caps:** `Alloc`, `Tasks`, `Threads`, `Blocking`, `Clock`, `Ffi` (gates raw C/C++ calls inside `ffi_modules`, discharged by `trust("...")` inside safe wrappers). **`!Share` caps:** `Scratch`, `Rng`.
-  - **User `cap` handlers & re-entrancy safety:** Methods in `cap` are `fn` (immutable captures) by default; `par cap` (`Share`, usable in `par` closures) requires `par fn`; `mut fn` inside `!Share` caps takes an exclusive `inout` borrow of the capability. Any closure using a `!Share` cap or any `cap` with `mut fn` (directly or via a `needs Cap` callee) captures `inout Cap` (forcing it to `fn mut`/`once`, NEVER `fn`, and pinning `inout Cap` across its live range); calling any `needs Cap` function for such a cap borrows `inout Cap` at the call site. Bound via `with log.Log = log.Log.{ write: my_write } { ... }`.
-- **Errors (`fails`) & Error Return Traces:** All `fails` error types must satisfy `Affine` (`!view + !linear`). `fails Err1 | Err2` compiles to a zero-cost tagged return union (`?` auto-widens `fails A` into `fails A | B`; `catch |e, trace|` handles inline; `match e` matches error types exhaustively). Traps jump to a `@cold` handler printing `.stria` stack traces and aborting. In `debug`/`test` (and `--error-traces`), `fail` and `?` error branches push a per-TU **`const StriaLoc*`** (survives C23, inlining, and incremental builds) onto a stacked TLS watermark buffer (never overwritten by nested `catch`/`errdefer`/C trampolines; `[Loc; 16]` copied on `Task` error return). `ErrorTrace` is a `view` type (zero-sized no-op in `release`, always typechecks).
-- **Three memory tiers:**
-  1. *Zero-Alloc (no `needs`):* `FixedVec`, `StaticPool`, slices. Proves zero allocation; hard-RT audio entrypoints add `@no_drop_alloc` to ban `free()` transitively.
-  2. *Scoped Scratch (`needs Scratch`):* `TempVec`, `TempStr` (`view`, `T: ArenaSafe`). Every `needs Scratch` param and `with Scratch = inout arena` gets a unique static region ID `R_k`. All `TempVec`/`TempStr` constructors (even `.empty()`) require `needs Scratch`. Every `inout` op requiring `needs Scratch` (e.g., `TempVec.push`) statically requires **`region(arg) == active_Scratch_region`** (which also freezes outer `Scratch`-backed bindings across nested `with Scratch` and callee-supplied `needs Scratch` closures). Inner `R_k` cannot escape via `return`, block value, or outer `var`.
-  3. *Heap (`needs Alloc`):* `Alloc` is sealed to owning `AllocHandle` values (never borrowing closures). `Vec`, `Table`, `String` store `alloc_id: u32` in the container header (`0` = immortal default allocator with zero atomic ops; `u32.MAX` = `UNBOUND` for empty `cap == 0`). On first allocation (`cap: 0 -> N`) under a custom `AllocHandle`, the container atomically retains `live_allocs` in the allocator slot registry and releases it on drop (backend destroyed only when `handle_rc == 0 and live_allocs == 0`); `realloc` always uses `container.alloc_id`.
-- **Structured concurrency & interior mutability (zero `async`/`await`):**
-  - `scope |s| { ... }` (`needs Tasks`): `ScopeHandle` `s` is **lexically confined to its defining `scope |s|` block** (cannot be passed to functions, returned, or captured by closures). `Scope.spawn(inout s, par || { ... })` takes `move f: par fn once(...)` (`!linear` return), may ONLY capture bindings strictly **outer** to *that* `scope |s|` block, and pins all captured `in`/`inout` borrows until `scope |s|` exits. `in` captures/columns require `Share`; `inout`/`move` captures/columns and returns require `Send`. `scope` waits unconditionally for all children on **every exit edge** (normal, `return`, `break`, `continue`, `?`, `fail`, trap). `Blocking` is withheld from `Tasks` workers.
-  - `independent for`: enforces `par fn` capture rules (`Share` `in` captures & `Share` caps ONLY—zero `inout`/`move` outer captures, no `Scratch`, no `Ffi`), `Send` elements for `for inout x in slice` (disjoint slices/arrays/ranges only), and forbids `break`, `return`, `fail`, `?` in the body (`continue` allowed).
-  - `WeakLock[T]`: `Send + Share` iff `T: Send + !view`, non-reentrant, unlocks on all exit edges; `weak_section(wlock) { ... } upgrade |inout data| { ... }` hides `T` from the unlocked fast path.
-  - `Atomic[T]`: `Affine` (`!Plain`), `Send + Share`, lock-free scalars only (`bool`, `u8..u64`, `i8..i64`, `usize`, `isize`). All ops (`load`, `store`, `fetch_add`, `swap`, `compare_exchange`) take **`in a: Atomic[T]`** with mandatory explicit ordering (`.relaxed`, `.acquire`, `.release`, `.acq_rel`, `.seq_cst`). Types containing `Atomic`/`WeakLock`/`Channel` are `InteriorMut` (C codegen always passes `in` params by pointer and never emits `const`/read-only `restrict` on them).
-  - Dedicated threads (`needs Threads`): `Thread.spawn(own || needs ... { ... })` takes `own fn once(...)` (`Send`, non-`view`, `!linear` captures). RT channels require `T: Plain + Send`.
-  - **Deterministic testing:** `with Clock = sim.clock(0), Rng = sim.rng(42), Tasks = sim.det_pool(7) { ... }`.
+## 6. Closure lattice, generics, `const` eval, `@kernel` shaders and target models
 
----
+- **Closure rules:** `linear` captures are forbidden in all closures. Multi-call closures cannot move out of captures. Only `once` closures may move out of captures.
 
-## 6. Closure Lattice, Generics, `const` Eval, `@kernel` Shaders & Target Models
+| Closure type | Escape | Captures and call mode |
+| --- | --- | --- |
+| `fn(...)` | No | Immutable captures and `Share` caps only. Callable via `in`. Subtype of `fn mut`. |
+| `fn mut(...)` | No | Affine. Allows `inout` captures and `!Share`/`mut fn` caps. Callable via `inout f`. |
+| `par fn(...)` | No | `Share`. `Share` `in` captures and `Share` caps only. Concurrently `in`-callable (`Table.par_each`). Subtype of `par fn once`. |
+| `par fn once(...)` | No | Affine. Single-shot `move`-callable (`Scope.spawn`). `Share` `in`, `Send` disjoint `inout`, `Send` `move`. |
+| `own fn(...)` | Yes | `HeapDrop`. Owned `!linear` read-only captures. `Share` when captures are `Share`. Explicit `needs`. |
+| `own fn mut(...)` | Yes | `HeapDrop`. Owned `!linear` mutable captures. Callable via `inout f`. Explicit `needs`. |
+| `own fn once(...)` | Yes | `HeapDrop`. Owned `!linear` captures, `move`-callable once (`Thread.spawn`). Explicit `needs`. |
 
-- **Complete closure/function lattice (prevents aliasing UAF, double-free & data races):**
-  - **`linear` captures are forbidden in ALL closure types.** Multi-call closures (`fn`, `fn mut`, `par fn`, `own fn`, `own fn mut`) **cannot `move` out of captures**. Only `once` closures (`par fn once`, `own fn once`, consumed via `move`) may `move` out of captures.
-  - `fn(...)`: non-escaping, immutable captures only (cannot use `!Share` or `mut fn` caps), `in`-callable, auto-captures lexical `Share` `needs`. (`fn <: fn mut`).
-  - `fn mut(...)`: non-escaping, affine, allows `inout` captures (and `!Share`/`mut fn` caps), callable ONLY via `inout f` (or consumed inline).
-  - `par fn(...)`: non-escaping, `Share`, **`Share` `in` captures & `Share` caps ONLY** (zero `inout`/`move` captures), concurrently `in`-callable (`Table.par_each`). (`par fn <: par fn once`).
-  - `par fn once(...)`: non-escaping, affine, single-shot (`move`-callable, `Scope.spawn`), `Share` `in` + `Send` disjoint `inout` + `Send` `move`.
-  - `own fn(...)` / `own fn mut(...)` / `own fn once(...)`: escaping, owned `!linear` captures only (`HeapDrop`), declares caller-provided `needs` explicitly (`own fn`: read-only captures, `Share` iff captures `Share`; `own fn mut`: `inout`-callable, mutable captures; `own fn once`: `move`-callable once, `Thread.spawn`).
-- **Generics & pure `const` eval:** Definition-checked `[T, const N: usize, err E = Never]` (default `T: Affine` = `!view + !linear`; bounds `Plain`, `BitValid`, `ZeroValid`, `ArenaSafe`, `Send`, `Share`, `Flat`). Auto `==`/`hash` on `@flat @zero_pad`. Pure terminating `const` handles `size_of.[T]()`, `align_of.[T]()`, `offset_of.[T, field]()`, `static_assert(cond)`, and LUTs.
-- **`@kernel` GPU Compute Shaders (v0: barrier-free, dual CPU + SPIR-V):**
-  - Profiles: `@kernel(wg = (64, 1, 1), fp = .exact)` emits `NoContraction`, `SignedZeroInfNanPreserve 32`, `RoundingModeRTE 32`, and `DenormFlushToZero 32` (requires Vulkan 1.2 `shaderDenormFlushToZeroFloat32`; `dispatch_cpu` saves/restores MXCSR/FPCR), guaranteeing bit-exact `+`, `-`, `*`, `fma`, `NMin`/`NMax`, and integer/bit ops on non-subnormal inputs, with Vulkan-spec `/` (`<=2.5 ULP`) and `sqrt` (`<=3 ULP`, optional `div_exact`/`sqrt_exact`); or `fp = .fast_gpu` (ULP tests).
-  - Integer ops in `@kernel` forbid trapping `+`/`-`/`*`/`/`/`%` (use `+%`/`+|`/`div_or`/`rem_or`). GPU buffer/push types must be `ZeroValid` GPU-legal types (`@layout(std430)` for storage slices; bans `bool`, `usize`, and closed Stria `enum`s; OOB read returns `zeroed`, OOB write is no-op; `std140` non-16B arrays cannot be sliced).
-  - Invocation & reflection: `Kernel.dispatch_cpu(my_k, (gx, gy, gz), args...)` (deterministic single-threaded CPU execution—zero data races on shared `inout` slices), `Kernel.spirv(my_k) -> view [u32]`, compiler-generated `@flat @layout(std430)` `Kernel.Push[my_k]` (`<= 128B` default check, overrideable via `gpu.limit(.max_push)`), auto `set=0, binding=0..N` for storage slices. `--gpu-guard` loop watchdog exits only at workgroup-uniform points.
-- **3-Tier Target Models:** `target.has(.avx2)` / `gpu.limit(.max_wg)` fold to constants in `native`/`baseline`, init-filled struct in `dynamic`.
+- **Generics and `const`:** Definition-checked `[T, const N: usize, err E = Never]` with default `T: Affine` (`!view` and `!linear`). Built-in bounds: `Plain`, `BitValid`, `ZeroValid`, `ArenaSafe`, `Send`, `Share`, `Flat`. `@flat @zero_pad` derives `==` and `hash`. Pure terminating `const` supports `size_of.[T]()`, `align_of.[T]()`, `offset_of.[T, field]()`, `static_assert(cond)` and lookup tables.
+- **`@kernel` GPU compute shaders:** Barrier-free in v0. `@kernel(wg = (64, 1, 1), fp = .exact)` emits `NoContraction`, `SignedZeroInfNanPreserve 32`, `RoundingModeRTE 32` and `DenormFlushToZero 32` (with MXCSR/FPCR save/restore in `dispatch_cpu`). It gives bit-exact `+`, `-`, `*`, `fma`, `NMin`, `NMax` and integer/bit ops on non-subnormal inputs, plus Vulkan-spec `/` (`<=2.5 ULP`) and `sqrt` (`<=3 ULP`). `fp = .fast_gpu` uses ULP-tolerance tests. Integer ops require `+%`, `+|`, `div_or` and `rem_or`. GPU buffers and push constants require `ZeroValid` GPU-legal types (`@layout(std430)` for storage slices, banning `bool`, `usize` and closed enums, returning `zeroed` on OOB read and no-op on OOB write). `Kernel.dispatch_cpu` runs deterministically on one thread. `Kernel.spirv(k)` returns `view [u32]`, and `Kernel.Push[k]` gives the `@flat @layout(std430)` push struct (`<= 128B` default). `--gpu-guard` exits only at workgroup-uniform points.
+- **Target models:** `target.has(.avx2)` and `gpu.limit(.max_wg)` fold to constants in `native` and `baseline` builds, and read an init-filled struct in `dynamic` builds.
 
----
-
-## 7. C & C++ FFI Boundary & `stria.toml` Manifest
+## 7. C and C++ FFI boundary and `stria.toml` manifest
 
 ```toml
 [package]
 name = "compositor"
-target_model = "baseline"            # "native" | "baseline" | "dynamic"
+target_model = "baseline"
 ffi_modules = ["sys/vulkan", "sys/wayland", "sys/sdl3"]
-allow_ffi_deps = ["vk", "wl"]        # explicit root authorization for FFI in external deps
+allow_ffi_deps = ["vk", "wl"]
 
-[dependencies]                       # pinned in deterministic stria.lock (SHA-256); --offline / --override supported
+[dependencies]
 math = { path = "../stria-math" }
 vk   = { git = "https://github.com/phosphorworks/stria-vk", rev = "a1b2c3d", sha256 = "..." }
 
-[[dep_rules]]                        # transitive layered architectural firewall (incl. external deps)
+[[dep_rules]]
 from = ["core/**"]
 forbid_transitive = ["ui/**", "sys/**"]
 
@@ -254,12 +244,12 @@ header = "vulkan/vulkan.h"
 pkg_config = ["vulkan"]
 defines = ["VK_USE_PLATFORM_WAYLAND_KHR=1"]
 
-[[c_sources]]                        # vendored C libs compiled directly into Stria's build graph
+[[c_sources]]
 module = "sys/xxhash"
 files = ["third_party/xxhash/xxhash.c"]
 include_dirs = ["third_party/xxhash"]
 
-[[cpp_headers]]                      # optional cached C++20 bridge TU (Phase 1.5)
+[[cpp_headers]]
 module = "sys/luau"
 header = "PhosphorScripting/LuauEngine.h"
 std = "c++20"
@@ -270,32 +260,28 @@ no_tests = "error"
 truncate_diff = 4096
 ```
 
-- **Packages & Quarantine:** External Stria dependencies resolve to a single version per package in `stria.lock` (MVS / conflict error on incompatible majors) and import by declared alias (`import vk/swapchain`). Only `ffi_modules` may use `cimport`/`cppimport`, `overlay c`/`overlay cpp`, or `trust("...") { ... }` (which discharges `Ffi`), and external packages with `ffi_modules` require explicit `allow_ffi_deps` in the root `stria.toml` (`stria query deps` / `stria query audit-ffi`).
-- **`overlay c`:** Supports `in`, `inout`, `out` (lifted to return), `nullable`, `slice(len)`, `mut_slice(len)`, `two_call_slice` (truncates to call-2 count; optional `retry_on = VK_INCOMPLETE`), `cstr`, `retains(owner)`, `owns`/`releases`, `error(...)`, `bitflags`, `vulkan_struct(sType, extends: Base)`, `callback(fn, ud, mode)`, and **`dispatch` tables** (fails load with `MissingSymbol` on NULL required `PFN_vk*`; optional extensions load into `Option[ExtDispatch]`). Cached C bridge TUs wrap Wayland `static inline` protocol helpers & macro constants.
-- **Vulkan & Wayland:** Compiler/overlay intrinsics `vk.chain_in` (shallow-copies **all** chained structs on stack), `vk.chain_inout` (exclusive `inout`, typed `.pNext` writes + `defer` unlink), and `vk.chain_scope` (copies base slice + attached extensions into scope-owned storage—never points to loop-local stack vars). Intrusive C nodes (`wl_listener`, which has no `void* userdata`) live in an RC-backed fixed-address `CNodePool[T]` (same `pool_rc == 0 and live_nodes == 0` lifecycle as `AllocHandle`), referenced by an **owning `Affine` `ListenerGuard`** (storable in `Table`/`Vec`!) whose `drop` calls `wl_list_remove` and frees the node slot. (`linear` stays strictly for stack-scoped frame/command tokens like `SwapchainImage`/`CmdBuf`.) Direct `Id -> void*` packing requires `static_assert(size_of.[usize]() == 8)`.
-- **C edge cases:** Non-escaping callback `fails E` stashes error+trace in stack trampoline (short-circuits on re-entry if `has_err`; single-threaded C sync only), and `fn mut` C callback trampolines carry a 1-byte `in_call: bool` flag trapping on recursive re-entry. `retains(owner)` rejects `view`. `extern(c) union` reads are safe iff all fields are `BitValid`. `extern(c) enum` is open (`_ =>` required). Packed C fields copy by value. Variadics wrap into fixed-arity overlay fns. No `longjmp` across Stria frames.
-- **`cppimport` / `overlay cpp`:** By-value C++ struct import allowed ONLY for `std::is_trivially_copyable_v && std::is_standard_layout_v` with Stria-safe fields (+ bridge `static_assert(sizeof/alignof/offsetof)`); all other C++ classes are heap-boxed behind opaque `void*` (`try { delete p; } catch (...) { trap }`) with non-owning `view CppType`/`view mut CppType` for C++ `const T&`/`T&` returns. `std::string_view` maps to `view [u8]` by default (`Str` only via explicit `utf8` validation); `std::span` decomposes to `(ptr, len)`. C++ methods default to `inout` + `@thread_confined` unless certified `pure_const`/`send_safe`; overloaded C++ methods require explicit aliases in `overlay cpp`; `try/catch` maps to fixed-size `Plain` `CppError` (`code: i32, msg: [u8; 256], len: u16`—zero `Alloc`).
+- **Packages and quarantine:** External Stria packages resolve to one version per package in `stria.lock` (supporting `--offline` and `--override`) and import by alias (`import vk/swapchain`). Only `ffi_modules` may use `cimport`, `cppimport`, `overlay c`, `overlay cpp` or `trust("...") { ... }`. External dependencies with `ffi_modules` require explicit root `allow_ffi_deps`.
+- **`overlay c`:** Supports `in`, `inout`, `out` (lifted to return), `nullable`, `slice(len)`, `mut_slice(len)`, `two_call_slice` (truncates to call-2 count, optional `retry_on = VK_INCOMPLETE`), `cstr`, `retains(owner)`, `owns`, `releases`, `error(...)`, `bitflags`, `vulkan_struct(sType, extends: Base)`, `callback(fn, ud, mode)` and `dispatch` tables (fails load with `MissingSymbol` on NULL required symbols, `Option[ExtDispatch]` for optional extensions). Cached C bridge TUs wrap `static inline` helpers and macro constants.
+- **Vulkan and Wayland:** `vk.chain_in` shallow-copies all chained structs on the stack. `vk.chain_inout` links via typed `.pNext` writes with `defer` unlink. `vk.chain_scope` allocates base slices and attached extensions in scope-owned storage. Intrusive C nodes (`wl_listener`) live in an RC-backed fixed-address `CNodePool[T]` paired with an owning affine `ListenerGuard` (storable in `Table` and `Vec`) whose `drop` calls `wl_list_remove` and frees the slot. Packing `Id[T]` into `void*` requires `static_assert(size_of.[usize]() == 8)`.
+- **C edge cases:** Non-escaping callback `fails E` stashes error and trace in the stack trampoline (short-circuits on re-entry if `has_err`, single-threaded C sync only). `fn mut` C callback trampolines carry a 1-byte `in_call` flag that traps on recursive re-entry. `retains(owner)` rejects `view`. `extern(c) union` reads are safe only when all fields are `BitValid`. `extern(c) enum` is open (`_ =>` required). Packed C fields copy by value. Variadics wrap into fixed-arity overlay functions. `longjmp` cannot cross Stria frames.
+- **`cppimport` and `overlay cpp`:** By-value C++ import applies only to `std::is_trivially_copyable_v && std::is_standard_layout_v` types with Stria-safe fields and bridge `static_assert` checks. Other C++ classes box behind opaque `void*` handles with non-owning `view CppType` and `view mut CppType` for C++ references. `std::string_view` maps to `view [u8]` (`Str` only via explicit `utf8` validation), and `std::span` decomposes to `(ptr, len)`. C++ methods default to `inout` and `@thread_confined`. Overloads require explicit aliases in `overlay cpp`. Exceptions map to fixed-size `Plain` `CppError` (`code: i32, msg: [u8; 256], len: u16`).
 
----
+## 8. Anti-prior steering table
 
-## 8. Anti-Prior Steering Table (LLM Cheat Sheet)
-
-| If you reach for (Rust / C++ / Zig)... | Write in Stria instead |
+| If you reach for (Rust, C++ or Zig)... | Write in Stria instead |
 | --- | --- |
 | `&x`, `&mut x`, `'a` lifetime params | `x`, `inout x`, `view [T]`, `view(param) [T]` |
-| `x.push(v)` / `gpu.begin()` dot-methods | `TempVec.push(inout x, v)` / `vk.begin(inout gpu)` |
+| `x.push(v)` or `gpu.begin()` dot-methods | `TempVec.push(inout x, v)` or `vk.begin(inout gpu)` |
 | `foo(a) \|x\| { ... }` trailing lambda | `foo(a, \|x\| { ... })` |
-| `Foo { a: 1 }` / `bitcast[u32](x)` | `Foo.{ a: 1 }` / `bitcast.[u32](x)` |
+| `Foo { a: 1 }` or `bitcast[u32](x)` | `Foo.{ a: 1 }` or `bitcast.[u32](x)` |
 | `spawn(move \|\| ...)` | `Thread.spawn(own \|\| ...)` |
-| `a.load()` / `Atomic.fetch_add(inout a, ...)` | `Atomic.load(a, .acquire)` / `Atomic.fetch_add(a, 1, .acq_rel)` |
-| `a & b == c` / `x as u32` | `(a & b) == c`, `u32.try_from(x)` / `u32.trunc(x)` |
-| `while c { ... }` / `a ? b : c` | `loop { if !c { break } ... }` or `for x in 0..n`; `if a { b } else { c }` |
-| `async fn` / `Arc<Mutex<T>>` / `unsafe` | `scope \|s\|`, `Table.par_each`, `SpscRing`, `ffi_modules` wrapper |
-| Unsure of C/C++ types or error cause | `stria query c`/`cpp` · `stria check --json` · `stria query cap-trace` |
+| `a.load()` or `Atomic.fetch_add(inout a, ...)` | `Atomic.load(a, .acquire)` or `Atomic.fetch_add(a, 1, .acq_rel)` |
+| `a & b == c` or `x as u32` | `(a & b) == c`, `u32.try_from(x)` or `u32.trunc(x)` |
+| `while c { ... }` or `a ? b : c` | `loop { if !c { break } ... }`, `for x in 0..n` or `if a { b } else { c }` |
+| `async fn`, `Arc<Mutex<T>>` or `unsafe` | `scope \|s\|`, `Table.par_each`, `SpscRing` or an `ffi_modules` wrapper |
+| Unsure of C/C++ types or error cause | `stria query c`, `stria query cpp`, `stria check --json`, `stria query cap-trace` |
 
----
-
-## 9. Complete Verified Example (Compositor Frame Step)
+## 9. Complete example
 
 ```stria
 module compositor/frame
@@ -326,8 +312,7 @@ pub fn render_frame(
 ) needs Tasks, Clock fails vk.Error | vk.SwapchainLost {
     let t0 = Clock.now_ns()
 
-    // Disjoint columns mutated in parallel — `Scope.spawn` takes `par fn once`
-    // and pins captured borrows until `scope` exits; `Table.par_each` takes `par fn`
+    // Disjoint columns mutate in parallel. Scope.spawn takes par fn once and pins borrows.
     scope |s| {
         let t1 = Scope.spawn(inout s, par || {
             Table.par_each(inout surfaces.col.pos, in surfaces.col.vel, par |_, inout p, v| {
@@ -343,7 +328,7 @@ pub fn render_frame(
         Task.join(move t2)
     }
 
-    // Inner block scopes `errdefer`s so `submit_and_present` never double-consumes on `?`
+    // Inner block scopes errdefers so submit_and_present never double-consumes on '?'.
     let (img, cmd) = {
         let img = vk.acquire_next(inout gpu, out_id)?
         errdefer vk.discard_image(inout gpu, move img)
@@ -365,12 +350,12 @@ pub fn render_frame(
                 },
             )
             vk.record_quads(inout cmd, in img, TempVec.as_slice(quads))
-        } // `arena` resets in O(1); `quads` cannot escape
+        }
 
         (move img, move cmd)
     }
 
-    // `errdefer`s are out of scope; `submit_and_present` owns & consumes `cmd` and `img`
+    // errdefers are out of scope. submit_and_present owns and consumes cmd and img.
     vk.submit_and_present(inout gpu, move cmd, move img)?
     let _elapsed = Clock.now_ns() - t0
 }

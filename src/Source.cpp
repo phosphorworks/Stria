@@ -5,7 +5,9 @@
 
 #include <algorithm>
 #include <cassert>
+#include <filesystem>
 #include <fstream>
+#include <limits>
 #include <sstream>
 
 namespace Stria {
@@ -18,6 +20,9 @@ SourceManager::SourceManager()
 
 FileId SourceManager::addFile(std::string path, std::string content)
 {
+    if (content.size() >= static_cast<size_t>(std::numeric_limits<uint32_t>::max())) {
+        content.resize(static_cast<size_t>(std::numeric_limits<uint32_t>::max()) - 1U);
+    }
     SourceFile sf;
     sf.path = std::move(path);
     sf.content = std::move(content);
@@ -34,6 +39,16 @@ FileId SourceManager::addFile(std::string path, std::string content)
 
 std::optional<FileId> SourceManager::loadFile(const std::string& path, std::string& errorOut)
 {
+    std::error_code ec;
+    if (std::filesystem::is_directory(path, ec)) {
+        errorOut = "path is a directory: " + path;
+        return std::nullopt;
+    }
+    const auto fileSize = std::filesystem::file_size(path, ec);
+    if (!ec && fileSize >= static_cast<uintmax_t>(std::numeric_limits<uint32_t>::max())) {
+        errorOut = "file exceeds 4 GiB limit: " + path;
+        return std::nullopt;
+    }
     std::ifstream in(path, std::ios::binary);
     if (!in) {
         errorOut = "cannot open file: " + path;
@@ -41,12 +56,19 @@ std::optional<FileId> SourceManager::loadFile(const std::string& path, std::stri
     }
     std::ostringstream ss;
     ss << in.rdbuf();
+    if (in.bad()) {
+        errorOut = "failed reading file: " + path;
+        return std::nullopt;
+    }
     return addFile(path, ss.str());
 }
 
 const SourceFile& SourceManager::file(FileId id) const
 {
     assert(id < m_files.size());
+    if (id >= m_files.size()) {
+        return m_files[kInvalidFile];
+    }
     return m_files[id];
 }
 

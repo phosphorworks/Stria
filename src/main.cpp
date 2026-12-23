@@ -13,6 +13,10 @@
 #include <string_view>
 #include <vector>
 
+#ifndef STRIA_VERSION
+#define STRIA_VERSION "0.1.0"
+#endif
+
 namespace {
 
 void printUsage()
@@ -34,7 +38,7 @@ int main(int argc, char** argv)
 
     const std::string_view cmd = argv[1];
     if (cmd == "--version" || cmd == "-V") {
-        std::cout << "stria 0.1.0 (stage0)\n";
+        std::cout << "stria " << STRIA_VERSION << " (stage0)\n";
         return 0;
     }
     if (cmd == "--help" || cmd == "-h") {
@@ -45,34 +49,37 @@ int main(int argc, char** argv)
     if (cmd == "check") {
         bool jsonMode = false;
         std::vector<std::string> files;
-        for (int i = 2; i < argc; ++i) {
-            const std::string_view arg = argv[i];
-            if (arg == "--json") {
-                jsonMode = true;
-            } else {
-                files.emplace_back(arg);
-            }
-        }
-        if (files.empty()) {
-            std::cerr << "stria check: expected at least one .stria file\n";
-            return 1;
-        }
-
-        const auto t0 = std::chrono::steady_clock::now();
         Stria::SourceManager sources;
         Stria::StringPool strings;
         Stria::DiagSink diags;
 
-        for (const auto& path : files) {
-            std::string ioErr;
-            const auto fid = sources.loadFile(path, ioErr);
-            if (!fid) {
-                diags.error("E_IO_OPEN", Stria::Span{}, ioErr);
-                continue;
+        for (int i = 2; i < argc; ++i) {
+            const std::string_view arg = argv[i];
+            if (arg == "--json") {
+                jsonMode = true;
+            } else if (arg.starts_with("--")) {
+                diags.error("E_CLI_UNKNOWN_FLAG", Stria::Span{}, "unknown flag '" + std::string(arg) + "'");
+            } else {
+                files.emplace_back(arg);
             }
-            const auto tokens = Stria::lexFile(*fid, sources, strings, diags);
-            Stria::AstPool ast;
-            (void)Stria::parseFile(tokens, sources, strings, ast, diags);
+        }
+        if (files.empty() && !diags.hasErrors()) {
+            diags.error("E_CLI_NO_INPUT", Stria::Span{}, "expected at least one .stria file");
+        }
+
+        const auto t0 = std::chrono::steady_clock::now();
+        if (!diags.hasErrors()) {
+            for (const auto& path : files) {
+                std::string ioErr;
+                const auto fid = sources.loadFile(path, ioErr);
+                if (!fid) {
+                    diags.error("E_IO_OPEN", Stria::Span{}, ioErr);
+                    continue;
+                }
+                const auto tokens = Stria::lexFile(*fid, sources, strings, diags);
+                Stria::AstPool ast;
+                (void)Stria::parseFile(tokens, sources, strings, ast, diags);
+            }
         }
 
         const auto t1 = std::chrono::steady_clock::now();
@@ -80,7 +87,7 @@ int main(int argc, char** argv)
 
         if (jsonMode) {
             std::cout << diags.renderJson(sources, elapsedMs);
-        } else if (diags.hasErrors()) {
+        } else if (!diags.diagnostics().empty()) {
             std::cerr << diags.renderHuman(sources);
         }
         return diags.hasErrors() ? 1 : 0;
@@ -104,11 +111,10 @@ int main(int argc, char** argv)
         Stria::AstPool ast;
         const Stria::NodeId root = Stria::parseFile(tokens, sources, strings, ast, diags);
         std::cout << Stria::dumpAst(ast, root, strings);
-        if (diags.hasErrors()) {
+        if (!diags.diagnostics().empty()) {
             std::cerr << diags.renderHuman(sources);
-            return 1;
         }
-        return 0;
+        return diags.hasErrors() ? 1 : 0;
     }
 
     std::cerr << "stria: unknown command '" << cmd << "'\n";

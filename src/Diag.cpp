@@ -3,9 +3,13 @@
 
 #include "Diag.h"
 
+#include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <iomanip>
+#include <locale>
 #include <sstream>
+#include <string_view>
 
 namespace Stria {
 
@@ -22,6 +26,11 @@ const char* severityString(Severity sev)
         return "note";
     }
     return "error";
+}
+
+bool validFile(const SourceManager& sources, FileId id)
+{
+    return id != kInvalidFile && id <= sources.fileCount();
 }
 
 void writeJsonString(std::ostringstream& out, std::string_view text)
@@ -98,18 +107,21 @@ void DiagSink::clear()
 std::string DiagSink::renderHuman(const SourceManager& sources) const
 {
     std::ostringstream out;
+    out.imbue(std::locale::classic());
     for (const auto& d : m_diags) {
-        const auto lc = sources.lineCol(d.span);
-        const std::string& path =
-            (d.span.file != kInvalidFile) ? sources.file(d.span.file).path : std::string("<unknown>");
+        const bool hasFile = validFile(sources, d.span.file);
+        const auto lc = hasFile ? sources.lineCol(d.span) : LineCol{1, 1};
+        const std::string_view path = hasFile ? std::string_view(sources.file(d.span.file).path) : "<unknown>";
         out << path << ':' << lc.line << ':' << lc.col << ": " << severityString(d.severity) << '[' << d.code
             << "]: " << d.message << '\n';
-        if (d.span.file != kInvalidFile) {
+        if (hasFile) {
             const auto line = sources.lineText(d.span.file, lc.line);
+            const uint32_t colZero = (lc.col > 0) ? (lc.col - 1U) : 0U;
+            const uint32_t remaining = (colZero < line.size()) ? static_cast<uint32_t>(line.size() - colZero) : 1U;
+            const uint32_t rawLen = (d.span.length > 0) ? d.span.length : 1U;
+            const uint32_t caretLen = std::max<uint32_t>(1U, std::min(rawLen, remaining));
             out << "  " << line << '\n';
-            out << "  " << std::string(lc.col > 0 ? lc.col - 1 : 0, ' ');
-            const uint32_t caretLen = d.span.length > 0 ? d.span.length : 1;
-            out << std::string(caretLen, '^') << '\n';
+            out << "  " << std::string(colZero, ' ') << std::string(caretLen, '^') << '\n';
         }
         if (!d.hint.empty()) {
             out << "  hint: " << d.hint << '\n';
@@ -124,17 +136,20 @@ std::string DiagSink::renderHuman(const SourceManager& sources) const
 std::string DiagSink::renderJson(const SourceManager& sources, double elapsedMs) const
 {
     std::ostringstream out;
+    out.imbue(std::locale::classic());
+    const double safeElapsed = std::isfinite(elapsedMs) ? elapsedMs : 0.0;
     out << "{\"ok\":" << (hasErrors() ? "false" : "true");
-    out << ",\"elapsed_ms\":" << std::fixed << std::setprecision(3) << elapsedMs;
+    out << ",\"elapsed_ms\":" << std::fixed << std::setprecision(3) << safeElapsed;
     out << ",\"diagnostics\":[";
     for (size_t i = 0; i < m_diags.size(); ++i) {
         if (i > 0) {
             out << ',';
         }
         const auto& d = m_diags[i];
-        const auto lc = sources.lineCol(d.span);
-        const std::string& path =
-            (d.span.file != kInvalidFile) ? sources.file(d.span.file).path : std::string("<unknown>");
+        const bool hasFile = validFile(sources, d.span.file);
+        const auto lc = hasFile ? sources.lineCol(d.span) : LineCol{1, 1};
+        const std::string_view path = hasFile ? std::string_view(sources.file(d.span.file).path) : "<unknown>";
+        const uint64_t byteEnd = static_cast<uint64_t>(d.span.offset) + static_cast<uint64_t>(d.span.length);
         out << "{\"code\":";
         writeJsonString(out, d.code);
         out << ",\"severity\":";
@@ -142,7 +157,7 @@ std::string DiagSink::renderJson(const SourceManager& sources, double elapsedMs)
         out << ",\"span\":{\"file\":";
         writeJsonString(out, path);
         out << ",\"line\":" << lc.line << ",\"col\":" << lc.col << ",\"byte_start\":" << d.span.offset
-            << ",\"byte_end\":" << (d.span.offset + d.span.length) << '}';
+            << ",\"byte_end\":" << byteEnd << '}';
         out << ",\"message\":";
         writeJsonString(out, d.message);
         if (!d.hint.empty()) {
@@ -165,11 +180,12 @@ std::string DiagSink::renderJson(const SourceManager& sources, double elapsedMs)
                     out << ',';
                 }
                 const auto& e = f.edits[k];
-                const std::string& ePath = (e.span.file != kInvalidFile) ? sources.file(e.span.file).path : path;
+                const std::string_view ePath =
+                    validFile(sources, e.span.file) ? std::string_view(sources.file(e.span.file).path) : path;
+                const uint64_t eByteEnd = static_cast<uint64_t>(e.span.offset) + static_cast<uint64_t>(e.span.length);
                 out << "{\"file\":";
                 writeJsonString(out, ePath);
-                out << ",\"byte_start\":" << e.span.offset << ",\"byte_end\":" << (e.span.offset + e.span.length)
-                    << ",\"replace\":";
+                out << ",\"byte_start\":" << e.span.offset << ",\"byte_end\":" << eByteEnd << ",\"replace\":";
                 writeJsonString(out, e.replacement);
                 out << '}';
             }

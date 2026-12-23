@@ -9,11 +9,22 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
+if(PROJECT_IS_TOP_LEVEL AND NOT CMAKE_CXX_COMPILER_LAUNCHER)
+    find_program(CCACHE_PROGRAM ccache)
+    if(CCACHE_PROGRAM)
+        set(CMAKE_CXX_COMPILER_LAUNCHER "${CCACHE_PROGRAM}")
+    endif()
+endif()
+
+option(BUILD_TESTING "Build the test suite" OFF)
 include(CTest)
 include(GNUInstallDirs)
 
+add_library(stria_warnings INTERFACE)
 if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
-    add_compile_options(-Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wno-sign-conversion)
+    target_compile_options(stria_warnings INTERFACE
+        -Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wno-sign-conversion
+    )
 endif()
 
 add_library(stria_core STATIC
@@ -24,20 +35,23 @@ add_library(stria_core STATIC
     src/Parser.cpp
 )
 target_include_directories(stria_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(stria_core PRIVATE stria_warnings)
 
 add_executable(stria src/main.cpp)
-target_link_libraries(stria PRIVATE stria_core)
+target_link_libraries(stria PRIVATE stria_core stria_warnings)
+target_compile_definitions(stria PRIVATE STRIA_VERSION="${PROJECT_VERSION}")
 install(TARGETS stria RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 
-if(BUILD_TESTING)
+if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING)
     find_package(GTest REQUIRED)
     include(GoogleTest)
 
     add_executable(stria_tests
+        tests/SourceTest.cpp
         tests/LexerTest.cpp
         tests/ParserTest.cpp
         tests/DiagJsonTest.cpp
     )
-    target_link_libraries(stria_tests PRIVATE stria_core GTest::gtest_main)
+    target_link_libraries(stria_tests PRIVATE stria_core stria_warnings GTest::gtest_main)
     gtest_discover_tests(stria_tests)
 endif()
