@@ -1,0 +1,105 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+#include "Source.h"
+
+#include <algorithm>
+#include <cassert>
+#include <fstream>
+#include <sstream>
+
+namespace Stria {
+
+SourceManager::SourceManager()
+{
+    // Entry 0 is the invalid sentinel file.
+    m_files.push_back(SourceFile{"<invalid>", {}, {0}});
+}
+
+FileId SourceManager::addFile(std::string path, std::string content)
+{
+    SourceFile sf;
+    sf.path = std::move(path);
+    sf.content = std::move(content);
+    sf.lineStarts.push_back(0);
+    for (uint32_t i = 0; i < static_cast<uint32_t>(sf.content.size()); ++i) {
+        if (sf.content[i] == '\n') {
+            sf.lineStarts.push_back(i + 1);
+        }
+    }
+    const auto id = static_cast<FileId>(m_files.size());
+    m_files.push_back(std::move(sf));
+    return id;
+}
+
+std::optional<FileId> SourceManager::loadFile(const std::string& path, std::string& errorOut)
+{
+    std::ifstream in(path, std::ios::binary);
+    if (!in) {
+        errorOut = "cannot open file: " + path;
+        return std::nullopt;
+    }
+    std::ostringstream ss;
+    ss << in.rdbuf();
+    return addFile(path, ss.str());
+}
+
+const SourceFile& SourceManager::file(FileId id) const
+{
+    assert(id < m_files.size());
+    return m_files[id];
+}
+
+uint32_t SourceManager::fileCount() const
+{
+    return static_cast<uint32_t>(m_files.size() - 1);
+}
+
+LineCol SourceManager::lineCol(Span span) const
+{
+    if (span.file == kInvalidFile || span.file >= m_files.size()) {
+        return LineCol{1, 1};
+    }
+    const auto& starts = m_files[span.file].lineStarts;
+    auto it = std::upper_bound(starts.begin(), starts.end(), span.offset);
+    if (it != starts.begin()) {
+        --it;
+    }
+    const auto lineIdx = static_cast<uint32_t>(it - starts.begin());
+    const uint32_t col = (span.offset - *it) + 1;
+    return LineCol{lineIdx + 1, col};
+}
+
+std::string_view SourceManager::slice(Span span) const
+{
+    if (span.file == kInvalidFile || span.file >= m_files.size()) {
+        return {};
+    }
+    const auto& content = m_files[span.file].content;
+    if (span.offset >= content.size()) {
+        return {};
+    }
+    const uint32_t avail = static_cast<uint32_t>(content.size()) - span.offset;
+    const uint32_t len = std::min(span.length, avail);
+    return std::string_view(content.data() + span.offset, len);
+}
+
+std::string_view SourceManager::lineText(FileId id, uint32_t line) const
+{
+    if (id == kInvalidFile || id >= m_files.size() || line == 0) {
+        return {};
+    }
+    const auto& sf = m_files[id];
+    const uint32_t idx = line - 1;
+    if (idx >= sf.lineStarts.size()) {
+        return {};
+    }
+    const uint32_t start = sf.lineStarts[idx];
+    uint32_t end = (idx + 1 < sf.lineStarts.size()) ? sf.lineStarts[idx + 1] : static_cast<uint32_t>(sf.content.size());
+    while (end > start && (sf.content[end - 1] == '\n' || sf.content[end - 1] == '\r')) {
+        --end;
+    }
+    return std::string_view(sf.content.data() + start, end - start);
+}
+
+} // namespace Stria

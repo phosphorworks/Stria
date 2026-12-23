@@ -1,0 +1,379 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+#include "Ast.h"
+
+#include <sstream>
+
+namespace Stria {
+
+AstPool::AstPool()
+{
+    // NodeId 0 = invalid sentinel.
+    kinds.push_back(NodeKind::Invalid);
+    spans.push_back(Span{});
+    names.push_back(kInvalidSym);
+    flags.push_back(0);
+    a.push_back(0);
+    b.push_back(0);
+    c.push_back(0);
+    d.push_back(0);
+}
+
+NodeId AstPool::add(NodeKind kind, Span span, SymId name, uint32_t flagBits, uint32_t fa, uint32_t fb, uint32_t fc,
+                    uint32_t fd)
+{
+    const auto id = static_cast<NodeId>(kinds.size());
+    kinds.push_back(kind);
+    spans.push_back(span);
+    names.push_back(name);
+    flags.push_back(flagBits);
+    a.push_back(fa);
+    b.push_back(fb);
+    c.push_back(fc);
+    d.push_back(fd);
+    return id;
+}
+
+NodeList AstPool::addList(const std::vector<NodeId>& items)
+{
+    if (items.empty()) {
+        return NodeList{0, 0};
+    }
+    const auto start = static_cast<uint32_t>(listPool.size());
+    listPool.insert(listPool.end(), items.begin(), items.end());
+    return NodeList{start, static_cast<uint32_t>(items.size())};
+}
+
+uint32_t AstPool::nodeCount() const
+{
+    return static_cast<uint32_t>(kinds.size() - 1);
+}
+
+const char* nodeKindName(NodeKind kind)
+{
+    switch (kind) {
+    case NodeKind::Invalid:
+        return "Invalid";
+    case NodeKind::ErrorNode:
+        return "Error";
+    case NodeKind::File:
+        return "File";
+    case NodeKind::ImportDecl:
+        return "Import";
+    case NodeKind::CImportDecl:
+        return "CImport";
+    case NodeKind::CppImportDecl:
+        return "CppImport";
+    case NodeKind::Attr:
+        return "Attr";
+    case NodeKind::FnDecl:
+        return "FnDecl";
+    case NodeKind::GenParam:
+        return "GenParam";
+    case NodeKind::Param:
+        return "Param";
+    case NodeKind::Contract:
+        return "Contract";
+    case NodeKind::StructDecl:
+        return "StructDecl";
+    case NodeKind::FieldDecl:
+        return "FieldDecl";
+    case NodeKind::TableDecl:
+        return "TableDecl";
+    case NodeKind::ColDecl:
+        return "ColDecl";
+    case NodeKind::EnumDecl:
+        return "EnumDecl";
+    case NodeKind::Variant:
+        return "Variant";
+    case NodeKind::TypeDecl:
+        return "TypeDecl";
+    case NodeKind::CapDecl:
+        return "CapDecl";
+    case NodeKind::CapsetDecl:
+        return "CapsetDecl";
+    case NodeKind::ConstDecl:
+        return "ConstDecl";
+    case NodeKind::TestDecl:
+        return "TestDecl";
+    case NodeKind::OverlayDecl:
+        return "OverlayDecl";
+    case NodeKind::OverlayItem:
+        return "OverlayItem";
+    case NodeKind::TypePath:
+        return "TypePath";
+    case NodeKind::TypeView:
+        return "TypeView";
+    case NodeKind::TypeArray:
+        return "TypeArray";
+    case NodeKind::TypeTuple:
+        return "TypeTuple";
+    case NodeKind::TypeFn:
+        return "TypeFn";
+    case NodeKind::Block:
+        return "Block";
+    case NodeKind::LetStmt:
+        return "LetStmt";
+    case NodeKind::VarStmt:
+        return "VarStmt";
+    case NodeKind::DeferStmt:
+        return "DeferStmt";
+    case NodeKind::ErrDeferStmt:
+        return "ErrDeferStmt";
+    case NodeKind::WithStmt:
+        return "WithStmt";
+    case NodeKind::CapBind:
+        return "CapBind";
+    case NodeKind::ScopeStmt:
+        return "ScopeStmt";
+    case NodeKind::WeakStmt:
+        return "WeakStmt";
+    case NodeKind::ForStmt:
+        return "ForStmt";
+    case NodeKind::ReturnStmt:
+        return "ReturnStmt";
+    case NodeKind::BreakStmt:
+        return "BreakStmt";
+    case NodeKind::ContinueStmt:
+        return "ContinueStmt";
+    case NodeKind::AssignStmt:
+        return "AssignStmt";
+    case NodeKind::ExprStmt:
+        return "ExprStmt";
+    case NodeKind::BinaryExpr:
+        return "BinaryExpr";
+    case NodeKind::RangeExpr:
+        return "RangeExpr";
+    case NodeKind::UnaryExpr:
+        return "UnaryExpr";
+    case NodeKind::MoveExpr:
+        return "MoveExpr";
+    case NodeKind::CoalesceExpr:
+        return "CoalesceExpr";
+    case NodeKind::CatchExpr:
+        return "CatchExpr";
+    case NodeKind::FailExpr:
+        return "FailExpr";
+    case NodeKind::LambdaExpr:
+        return "LambdaExpr";
+    case NodeKind::IfExpr:
+        return "IfExpr";
+    case NodeKind::MatchExpr:
+        return "MatchExpr";
+    case NodeKind::MatchArm:
+        return "MatchArm";
+    case NodeKind::LoopExpr:
+        return "LoopExpr";
+    case NodeKind::TrustExpr:
+        return "TrustExpr";
+    case NodeKind::LiteralExpr:
+        return "Literal";
+    case NodeKind::IdentExpr:
+        return "Ident";
+    case NodeKind::DotVariantExpr:
+        return "DotVariant";
+    case NodeKind::TupleExpr:
+        return "Tuple";
+    case NodeKind::ArrayExpr:
+        return "Array";
+    case NodeKind::CallExpr:
+        return "Call";
+    case NodeKind::CallArg:
+        return "CallArg";
+    case NodeKind::IndexExpr:
+        return "Index";
+    case NodeKind::FieldExpr:
+        return "Field";
+    case NodeKind::TupleIndexExpr:
+        return "TupleIndex";
+    case NodeKind::GenericApplyExpr:
+        return "GenericApply";
+    case NodeKind::StructLitExpr:
+        return "StructLit";
+    case NodeKind::FieldInit:
+        return "FieldInit";
+    case NodeKind::TryExpr:
+        return "Try";
+    case NodeKind::PatternWild:
+        return "PatWild";
+    case NodeKind::PatternLit:
+        return "PatLit";
+    case NodeKind::PatternDotVariant:
+        return "PatDotVariant";
+    case NodeKind::PatternPath:
+        return "PatPath";
+    case NodeKind::PatternTuple:
+        return "PatTuple";
+    }
+    return "Unknown";
+}
+
+namespace {
+
+void dumpNode(const AstPool& ast, NodeId id, const StringPool& strings, std::ostringstream& out, uint32_t depth)
+{
+    if (id == kInvalidNode || id >= ast.kinds.size()) {
+        return;
+    }
+    for (uint32_t i = 0; i < depth; ++i) {
+        out << "  ";
+    }
+    const NodeKind kind = ast.kinds[id];
+    out << nodeKindName(kind);
+    if (ast.names[id] != kInvalidSym) {
+        out << ' ' << strings.view(ast.names[id]);
+    }
+    if (ast.flags[id] != 0) {
+        out << " [";
+        bool first = true;
+        auto flag = [&](uint32_t bit, const char* label) {
+            if ((ast.flags[id] & bit) != 0) {
+                if (!first)
+                    out << ' ';
+                out << label;
+                first = false;
+            }
+        };
+        flag(kFlagPub, "pub");
+        flag(kFlagView, "view");
+        flag(kFlagLinear, "linear");
+        flag(kFlagCold, "cold");
+        flag(kFlagDistinct, "distinct");
+        flag(kFlagIn, "in");
+        flag(kFlagInout, "inout");
+        flag(kFlagMove, "move");
+        flag(kFlagMut, "mut");
+        flag(kFlagPar, "par");
+        flag(kFlagOwn, "own");
+        flag(kFlagOnce, "once");
+        flag(kFlagErr, "err");
+        flag(kFlagConst, "const");
+        flag(kFlagIndependent, "independent");
+        flag(kFlagZeroed, "..zeroed");
+        flag(kFlagInclusive, "..=");
+        flag(kFlagCpp, "cpp");
+        out << ']';
+    }
+    out << '\n';
+
+    auto dumpList = [&](uint32_t start, uint32_t count) {
+        for (uint32_t i = 0; i < count; ++i) {
+            dumpNode(ast, ast.listPool[start + i], strings, out, depth + 1);
+        }
+    };
+
+    switch (kind) {
+    case NodeKind::File:
+    case NodeKind::Block:
+    case NodeKind::TupleExpr:
+    case NodeKind::ArrayExpr:
+    case NodeKind::TypeTuple:
+    case NodeKind::PatternTuple:
+    case NodeKind::OverlayDecl:
+    case NodeKind::CapDecl:
+    case NodeKind::CapsetDecl:
+        dumpList(ast.a[id], ast.b[id]);
+        break;
+    case NodeKind::FnDecl:
+        dumpList(ast.a[id], ast.b[id]); // params + clauses + contracts
+        dumpNode(ast, ast.c[id], strings, out, depth + 1); // return type
+        dumpNode(ast, ast.d[id], strings, out, depth + 1); // body
+        break;
+    case NodeKind::StructDecl:
+    case NodeKind::TableDecl:
+    case NodeKind::EnumDecl:
+        dumpList(ast.a[id], ast.b[id]); // fields/cols/variants
+        break;
+    case NodeKind::CallExpr:
+    case NodeKind::StructLitExpr:
+    case NodeKind::GenericApplyExpr:
+    case NodeKind::TypePath:
+    case NodeKind::PatternPath:
+    case NodeKind::PatternDotVariant:
+        dumpNode(ast, ast.c[id], strings, out, depth + 1); // callee/target
+        dumpList(ast.a[id], ast.b[id]); // args/fields/typeArgs
+        break;
+    case NodeKind::WithStmt:
+        dumpList(ast.a[id], ast.b[id]); // bindings
+        dumpNode(ast, ast.c[id], strings, out, depth + 1); // body
+        break;
+    case NodeKind::MatchExpr:
+        dumpNode(ast, ast.c[id], strings, out, depth + 1); // scrutinee
+        dumpList(ast.a[id], ast.b[id]); // arms
+        break;
+    case NodeKind::MatchArm:
+    case NodeKind::IfExpr:
+    case NodeKind::ForStmt:
+    case NodeKind::WeakStmt:
+    case NodeKind::LetStmt:
+    case NodeKind::VarStmt:
+    case NodeKind::CatchExpr:
+        dumpNode(ast, ast.a[id], strings, out, depth + 1);
+        dumpNode(ast, ast.b[id], strings, out, depth + 1);
+        dumpNode(ast, ast.c[id], strings, out, depth + 1);
+        break;
+    case NodeKind::BinaryExpr:
+    case NodeKind::RangeExpr:
+        dumpNode(ast, ast.a[id], strings, out, depth + 1);
+        dumpNode(ast, ast.b[id], strings, out, depth + 1);
+        break;
+    case NodeKind::LambdaExpr:
+        dumpList(ast.a[id], ast.b[id]); // lparams
+        dumpNode(ast, ast.c[id], strings, out, depth + 1); // ret type
+        dumpNode(ast, ast.d[id], strings, out, depth + 1); // body
+        break;
+    case NodeKind::TypeFn:
+        dumpList(ast.a[id], ast.b[id]); // param types
+        dumpNode(ast, ast.c[id], strings, out, depth + 1); // ret type
+        break;
+    case NodeKind::UnaryExpr:
+    case NodeKind::MoveExpr:
+    case NodeKind::FailExpr:
+    case NodeKind::TryExpr:
+    case NodeKind::DeferStmt:
+    case NodeKind::ErrDeferStmt:
+    case NodeKind::ReturnStmt:
+    case NodeKind::BreakStmt:
+    case NodeKind::ExprStmt:
+    case NodeKind::LoopExpr:
+    case NodeKind::TrustExpr:
+    case NodeKind::ScopeStmt:
+    case NodeKind::TestDecl:
+    case NodeKind::CallArg:
+    case NodeKind::FieldDecl:
+    case NodeKind::ColDecl:
+    case NodeKind::Param:
+    case NodeKind::TypeView:
+    case NodeKind::FieldExpr:
+    case NodeKind::TupleIndexExpr:
+    case NodeKind::FieldInit:
+    case NodeKind::CapBind:
+    case NodeKind::TypeDecl:
+    case NodeKind::Contract:
+        dumpNode(ast, ast.a[id], strings, out, depth + 1);
+        dumpNode(ast, ast.b[id], strings, out, depth + 1);
+        break;
+    case NodeKind::AssignStmt:
+    case NodeKind::CoalesceExpr:
+    case NodeKind::IndexExpr:
+    case NodeKind::TypeArray:
+    case NodeKind::ConstDecl:
+        dumpNode(ast, ast.a[id], strings, out, depth + 1);
+        dumpNode(ast, ast.b[id], strings, out, depth + 1);
+        break;
+    default:
+        break;
+    }
+}
+
+} // namespace
+
+std::string dumpAst(const AstPool& ast, NodeId root, const StringPool& strings)
+{
+    std::ostringstream out;
+    dumpNode(ast, root, strings, out, 0);
+    return out.str();
+}
+
+} // namespace Stria
