@@ -67,12 +67,20 @@ const char* nodeKindName(NodeKind kind)
         return "CppImport";
     case NodeKind::Attr:
         return "Attr";
+    case NodeKind::AttrArg:
+        return "AttrArg";
     case NodeKind::FnDecl:
         return "FnDecl";
     case NodeKind::GenParam:
         return "GenParam";
+    case NodeKind::Bound:
+        return "Bound";
     case NodeKind::Param:
         return "Param";
+    case NodeKind::NeedsItem:
+        return "Needs";
+    case NodeKind::FailsItem:
+        return "Fails";
     case NodeKind::Contract:
         return "Contract";
     case NodeKind::StructDecl:
@@ -229,8 +237,9 @@ void dumpNode(const AstPool& ast, NodeId id, const StringPool& strings, std::ost
         bool first = true;
         auto flag = [&](uint32_t bit, const char* label) {
             if ((ast.flags[id] & bit) != 0) {
-                if (!first)
+                if (!first) {
                     out << ' ';
+                }
                 out << label;
                 first = false;
             }
@@ -253,13 +262,19 @@ void dumpNode(const AstPool& ast, NodeId id, const StringPool& strings, std::ost
         flag(kFlagZeroed, "..zeroed");
         flag(kFlagInclusive, "..=");
         flag(kFlagCpp, "cpp");
+        flag(kFlagSlice, "slice");
+        flag(kFlagNeg, "neg");
         out << ']';
     }
     out << '\n';
 
     auto dumpList = [&](uint32_t start, uint32_t count) {
         for (uint32_t i = 0; i < count; ++i) {
-            dumpNode(ast, ast.listPool[start + i], strings, out, depth + 1);
+            const uint64_t idx = static_cast<uint64_t>(start) + static_cast<uint64_t>(i);
+            if (idx >= ast.listPool.size()) {
+                break;
+            }
+            dumpNode(ast, ast.listPool[static_cast<size_t>(idx)], strings, out, depth + 1);
         }
     };
 
@@ -273,17 +288,25 @@ void dumpNode(const AstPool& ast, NodeId id, const StringPool& strings, std::ost
     case NodeKind::OverlayDecl:
     case NodeKind::CapDecl:
     case NodeKind::CapsetDecl:
-        dumpList(ast.a[id], ast.b[id]);
-        break;
-    case NodeKind::FnDecl:
-        dumpList(ast.a[id], ast.b[id]); // params + clauses + contracts
-        dumpNode(ast, ast.c[id], strings, out, depth + 1); // return type
-        dumpNode(ast, ast.d[id], strings, out, depth + 1); // body
-        break;
+    case NodeKind::Attr:
+    case NodeKind::Variant:
     case NodeKind::StructDecl:
     case NodeKind::TableDecl:
     case NodeKind::EnumDecl:
-        dumpList(ast.a[id], ast.b[id]); // fields/cols/variants
+        dumpList(ast.a[id], ast.b[id]);
+        break;
+    case NodeKind::FnDecl:
+        dumpList(ast.a[id], ast.b[id]);
+        dumpNode(ast, ast.c[id], strings, out, depth + 1);
+        dumpNode(ast, ast.d[id], strings, out, depth + 1);
+        break;
+    case NodeKind::GenParam:
+        dumpList(ast.a[id], ast.b[id]); // bounds
+        dumpNode(ast, ast.c[id], strings, out, depth + 1); // type / default type
+        break;
+    case NodeKind::TypeDecl:
+        dumpList(ast.a[id], ast.b[id]); // attrs + gen params
+        dumpNode(ast, ast.c[id], strings, out, depth + 1); // target type
         break;
     case NodeKind::CallExpr:
     case NodeKind::StructLitExpr:
@@ -291,41 +314,46 @@ void dumpNode(const AstPool& ast, NodeId id, const StringPool& strings, std::ost
     case NodeKind::TypePath:
     case NodeKind::PatternPath:
     case NodeKind::PatternDotVariant:
-        dumpNode(ast, ast.c[id], strings, out, depth + 1); // callee/target
-        dumpList(ast.a[id], ast.b[id]); // args/fields/typeArgs
+        dumpNode(ast, ast.c[id], strings, out, depth + 1);
+        dumpList(ast.a[id], ast.b[id]);
         break;
     case NodeKind::WithStmt:
-        dumpList(ast.a[id], ast.b[id]); // bindings
-        dumpNode(ast, ast.c[id], strings, out, depth + 1); // body
+        dumpList(ast.a[id], ast.b[id]);
+        dumpNode(ast, ast.c[id], strings, out, depth + 1);
         break;
     case NodeKind::MatchExpr:
-        dumpNode(ast, ast.c[id], strings, out, depth + 1); // scrutinee
-        dumpList(ast.a[id], ast.b[id]); // arms
+        dumpNode(ast, ast.c[id], strings, out, depth + 1);
+        dumpList(ast.a[id], ast.b[id]);
         break;
     case NodeKind::MatchArm:
     case NodeKind::IfExpr:
     case NodeKind::ForStmt:
     case NodeKind::WeakStmt:
     case NodeKind::LetStmt:
-    case NodeKind::VarStmt:
-    case NodeKind::CatchExpr:
         dumpNode(ast, ast.a[id], strings, out, depth + 1);
         dumpNode(ast, ast.b[id], strings, out, depth + 1);
         dumpNode(ast, ast.c[id], strings, out, depth + 1);
         break;
+    case NodeKind::VarStmt:
+    case NodeKind::CatchExpr:
     case NodeKind::BinaryExpr:
     case NodeKind::RangeExpr:
+    case NodeKind::AssignStmt:
+    case NodeKind::CoalesceExpr:
+    case NodeKind::IndexExpr:
+    case NodeKind::TypeArray:
+    case NodeKind::ConstDecl:
         dumpNode(ast, ast.a[id], strings, out, depth + 1);
         dumpNode(ast, ast.b[id], strings, out, depth + 1);
         break;
     case NodeKind::LambdaExpr:
-        dumpList(ast.a[id], ast.b[id]); // lparams
-        dumpNode(ast, ast.c[id], strings, out, depth + 1); // ret type
-        dumpNode(ast, ast.d[id], strings, out, depth + 1); // body
+        dumpList(ast.a[id], ast.b[id]);
+        dumpNode(ast, ast.c[id], strings, out, depth + 1);
+        dumpNode(ast, ast.d[id], strings, out, depth + 1);
         break;
     case NodeKind::TypeFn:
-        dumpList(ast.a[id], ast.b[id]); // param types
-        dumpNode(ast, ast.c[id], strings, out, depth + 1); // ret type
+        dumpList(ast.a[id], ast.b[id]);
+        dumpNode(ast, ast.c[id], strings, out, depth + 1);
         break;
     case NodeKind::UnaryExpr:
     case NodeKind::MoveExpr:
@@ -349,18 +377,10 @@ void dumpNode(const AstPool& ast, NodeId id, const StringPool& strings, std::ost
     case NodeKind::TupleIndexExpr:
     case NodeKind::FieldInit:
     case NodeKind::CapBind:
-    case NodeKind::TypeDecl:
     case NodeKind::Contract:
+    case NodeKind::AttrArg:
+    case NodeKind::FailsItem:
         dumpNode(ast, ast.a[id], strings, out, depth + 1);
-        dumpNode(ast, ast.b[id], strings, out, depth + 1);
-        break;
-    case NodeKind::AssignStmt:
-    case NodeKind::CoalesceExpr:
-    case NodeKind::IndexExpr:
-    case NodeKind::TypeArray:
-    case NodeKind::ConstDecl:
-        dumpNode(ast, ast.a[id], strings, out, depth + 1);
-        dumpNode(ast, ast.b[id], strings, out, depth + 1);
         break;
     default:
         break;

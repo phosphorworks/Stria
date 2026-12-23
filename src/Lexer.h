@@ -118,9 +118,9 @@ enum class TokenKind : uint16_t {
     DotDotEq,
     At,
     Underscore,
-    Arrow, // ->
-    FatArrow, // =>
-    Question, // ?
+    Arrow,
+    FatArrow,
+    Question,
     QuestionQuestion,
 
     // Operators
@@ -135,7 +135,7 @@ enum class TokenKind : uint16_t {
     PlusPipe,
     MinusPipe,
     Amp,
-    Pipe, // Always single '|'; adjacent "||" lexes as two Pipe tokens.
+    Pipe, // Always single '|'. Adjacent "||" lexes as two Pipe tokens.
     Caret,
     Shl,
     Shr,

@@ -31,9 +31,13 @@ enum class NodeKind : uint16_t {
     CImportDecl,
     CppImportDecl,
     Attr,
+    AttrArg,
     FnDecl,
     GenParam,
+    Bound,
     Param,
+    NeedsItem,
+    FailsItem,
     Contract,
     StructDecl,
     FieldDecl,
@@ -129,6 +133,8 @@ inline constexpr uint32_t kFlagIndependent = 1U << 14U;
 inline constexpr uint32_t kFlagZeroed = 1U << 15U;
 inline constexpr uint32_t kFlagInclusive = 1U << 16U;
 inline constexpr uint32_t kFlagCpp = 1U << 17U;
+inline constexpr uint32_t kFlagSlice = 1U << 18U;
+inline constexpr uint32_t kFlagNeg = 1U << 19U;
 
 // Flat Structure-of-Arrays AST pool (NodeId 0 = invalid sentinel).
 struct AstPool

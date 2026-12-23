@@ -7,6 +7,8 @@
 
 #include <gtest/gtest.h>
 
+#include <string>
+
 namespace {
 
 using namespace Stria;
@@ -20,7 +22,7 @@ TEST(LexerTest, AdjacentPipesLexAsTwoPipeTokens)
     const TokenPool toks = lexFile(fid, sm, strings, diags);
 
     ASSERT_FALSE(diags.hasErrors());
-    ASSERT_GE(toks.count(), 7U);
+    ASSERT_GE(toks.count(), 8U);
     EXPECT_EQ(toks.kinds[1], TokenKind::KwPar);
     EXPECT_EQ(toks.kinds[2], TokenKind::Pipe);
     EXPECT_EQ(toks.kinds[3], TokenKind::Pipe);
@@ -39,6 +41,7 @@ TEST(LexerTest, OperatorsAndLiterals)
     const TokenPool toks = lexFile(fid, sm, strings, diags);
 
     ASSERT_FALSE(diags.hasErrors());
+    ASSERT_EQ(toks.count(), 16U);
     EXPECT_EQ(toks.kinds[1], TokenKind::PlusPercent);
     EXPECT_EQ(toks.kinds[2], TokenKind::MinusPercent);
     EXPECT_EQ(toks.kinds[3], TokenKind::StarPercent);
@@ -55,6 +58,99 @@ TEST(LexerTest, OperatorsAndLiterals)
     EXPECT_EQ(toks.kinds[14], TokenKind::StringLit);
     EXPECT_EQ(toks.kinds[15], TokenKind::Ident);
     EXPECT_TRUE(toks.precededByNewline(15));
+    EXPECT_EQ(toks.kinds[16], TokenKind::Eof);
+}
+
+TEST(LexerTest, ByteLiteralEscapesAndEmptyRejection)
+{
+    SourceManager sm;
+    StringPool strings;
+    DiagSink diags;
+    const FileId fid = sm.addFile("bytes.stria", "'\\x41' '\\n'");
+    const TokenPool toks = lexFile(fid, sm, strings, diags);
+    ASSERT_FALSE(diags.hasErrors());
+    ASSERT_EQ(toks.count(), 3U);
+    EXPECT_EQ(toks.kinds[1], TokenKind::ByteLit);
+    EXPECT_EQ(toks.kinds[2], TokenKind::ByteLit);
+
+    DiagSink badDiags;
+    const FileId badFid = sm.addFile("empty.stria", "''");
+    (void)lexFile(badFid, sm, strings, badDiags);
+    ASSERT_TRUE(badDiags.hasErrors());
+    EXPECT_EQ(badDiags.diagnostics()[0].code, "E_LEX_EMPTY_BYTE");
+
+    const char* badEscapes[] = {"'\\x4'", "'\\xZZ'"};
+    for (const char* text : badEscapes) {
+        SCOPED_TRACE(text);
+        DiagSink escDiags;
+        const FileId efid = sm.addFile("esc.stria", text);
+        const TokenPool etoks = lexFile(efid, sm, strings, escDiags);
+        ASSERT_EQ(escDiags.diagnostics().size(), 1U);
+        EXPECT_EQ(escDiags.diagnostics()[0].code, "E_LEX_INVALID_ESCAPE");
+        ASSERT_EQ(etoks.count(), 2U);
+        EXPECT_EQ(etoks.kinds[1], TokenKind::Invalid);
+    }
+
+    DiagSink multiDiags;
+    const FileId mfid = sm.addFile("multi.stria", "'ab'");
+    const TokenPool mtoks = lexFile(mfid, sm, strings, multiDiags);
+    ASSERT_EQ(multiDiags.diagnostics().size(), 1U);
+    EXPECT_EQ(multiDiags.diagnostics()[0].code, "E_LEX_INVALID_BYTE");
+    ASSERT_EQ(mtoks.count(), 2U);
+    EXPECT_EQ(mtoks.kinds[1], TokenKind::Invalid);
+}
+
+TEST(LexerTest, BackslashBeforeNewlineDoesNotSwallowNextLine)
+{
+    SourceManager sm;
+    StringPool strings;
+    DiagSink diags;
+    const FileId fid = sm.addFile("eol.stria", "\"abc\\\nx");
+    const TokenPool toks = lexFile(fid, sm, strings, diags);
+    ASSERT_TRUE(diags.hasErrors());
+    ASSERT_EQ(toks.count(), 3U);
+    EXPECT_EQ(toks.kinds[1], TokenKind::StringLit);
+    EXPECT_EQ(toks.kinds[2], TokenKind::Ident);
+    EXPECT_TRUE(toks.precededByNewline(2));
+}
+
+TEST(LexerTest, RejectsMalformedNumericLiterals)
+{
+    const char* cases[] = {"0x", "0b", "0b2", "0xG", "1e", "1e+", "42foo", "1.5u32", "0b10f32", "42u08", "42u01"};
+    for (const char* text : cases) {
+        SCOPED_TRACE(text);
+        SourceManager sm;
+        StringPool strings;
+        DiagSink diags;
+        const FileId fid = sm.addFile("num.stria", text);
+        const TokenPool toks = lexFile(fid, sm, strings, diags);
+        EXPECT_TRUE(diags.hasErrors());
+        if (!diags.diagnostics().empty()) {
+            EXPECT_EQ(diags.diagnostics()[0].code, "E_LEX_INVALID_NUMBER");
+        }
+        EXPECT_EQ(toks.kinds[1], TokenKind::Invalid);
+    }
+
+    // In hexadecimal literals, 'f' is a hex digit, so 0x10f32 is a valid integer literal.
+    SourceManager sm;
+    StringPool strings;
+    DiagSink diags;
+    const FileId fid = sm.addFile("hex.stria", "0x10f32");
+    const TokenPool toks = lexFile(fid, sm, strings, diags);
+    EXPECT_FALSE(diags.hasErrors());
+    ASSERT_EQ(toks.count(), 2U);
+    EXPECT_EQ(toks.kinds[1], TokenKind::IntLit);
+}
+
+TEST(LexerTest, NonAsciiUnexpectedByteProducesSafeAsciiDiagnostic)
+{
+    SourceManager sm;
+    StringPool strings;
+    DiagSink diags;
+    const FileId fid = sm.addFile("bin.stria", std::string("\xFF", 1));
+    (void)lexFile(fid, sm, strings, diags);
+    ASSERT_TRUE(diags.hasErrors());
+    EXPECT_NE(diags.diagnostics()[0].message.find("0xff"), std::string::npos);
 }
 
 TEST(LexerTest, PriorAwareRustLifetimeDiagnostic)
@@ -70,16 +166,17 @@ TEST(LexerTest, PriorAwareRustLifetimeDiagnostic)
     EXPECT_EQ(diags.diagnostics()[0].code, "E_PRIOR_RUST_LIFETIME");
 }
 
-TEST(LexerTest, StringPoolInterningIsDeterministic)
+TEST(LexerTest, StringPoolGrowsBeyondInitialCapacity)
 {
     StringPool strings;
-    const SymId a = strings.intern("surfaces");
-    const SymId b = strings.intern("surfaces");
-    const SymId c = strings.intern("quads");
-    EXPECT_EQ(a, b);
-    EXPECT_NE(a, c);
-    EXPECT_EQ(strings.view(a), "surfaces");
-    EXPECT_EQ(strings.view(c), "quads");
+    for (int i = 0; i < 400; ++i) {
+        const std::string name = "sym_" + std::to_string(i);
+        const SymId id = strings.intern(name);
+        EXPECT_EQ(strings.view(id), name);
+    }
+    EXPECT_EQ(strings.size(), 400U);
+    EXPECT_EQ(strings.intern("sym_0"), strings.intern("sym_0"));
+    EXPECT_EQ(strings.intern("sym_399"), strings.intern("sym_399"));
 }
 
 } // namespace

@@ -9,6 +9,8 @@
 
 #include <gtest/gtest.h>
 
+#include <string>
+
 namespace {
 
 using namespace Stria;
@@ -110,6 +112,7 @@ pub fn render_frame(
 
     const auto res = parseSource(code, "compositor/frame.stria");
     EXPECT_FALSE(res.diags.hasErrors()) << res.diags.renderHuman(res.sources);
+    EXPECT_NE(res.root, kInvalidNode);
     EXPECT_GT(res.ast.nodeCount(), 50U);
 }
 
@@ -141,9 +144,10 @@ pub linear struct CmdToken {
 pub view struct SlicePair {
     a: view [u8],
     b: view mut [u32],
+    c: view Cfg,
 }
 
-pub enum Res[T: Plain] {
+pub enum Res[T: Plain] : u8 {
     Ok(T),
     Err(u32),
 }
@@ -160,17 +164,18 @@ pub fn payload(in cfg: Cfg, in buf: view [u8]) -> view(buf) [u8] {
 pub fn run[T: Plain + Send, err E = Never](
     xs: view [T],
     f: @no_drop_alloc fn(in T) -> u32 fails E,
-    pair: (u32, u32),
+    pair: ((u32, u32), u32),
 ) -> u32 needs FrameCaps fails E {
-    let first = pair.0
+    let nested = pair.0.1
     let zero_st = QuadPush.{ x: 1.0, ..zeroed }
     let raw = bitcast.[u32](zero_st.x)
     let v = match raw {
+        -1 => 99,
         0 => {
-            let tmp = first +% 1u32
+            let tmp = nested +% 1u32
             tmp
         }
-        1 if first > 0 => 10,
+        1 if nested > 0 => 10,
         _ => 20
     }
     let out = loop @outer {
@@ -206,67 +211,265 @@ test "basic" {
 
     const auto res = parseSource(code, "demo/all.stria");
     EXPECT_FALSE(res.diags.hasErrors()) << res.diags.renderHuman(res.sources);
+    EXPECT_NE(res.root, kInvalidNode);
+    EXPECT_GT(res.ast.nodeCount(), 80U);
 }
 
-TEST(ParserTest, RejectsMixedPrecedenceFamiliesWithoutParens)
+TEST(ParserTest, UnaryExprDoesNotCorruptDumpAstOnLargeTree)
 {
-    {
-        const auto res = parseSource("module t\nfn f(a: u32, b: u32, c: u32) -> bool { a & b == c }");
-        ASSERT_TRUE(res.diags.hasErrors());
-        EXPECT_EQ(res.diags.diagnostics()[0].code, "E_PRECEDENCE_MIX");
+    // Regression: UnaryExpr previously stored TokenKind in ast.b[id], causing dumpAst to recurse into
+    // unrelated AST nodes (or stack-overflow) whenever AST size exceeded ~84 nodes.
+    std::string code = "module u\nfn big(x: i32, b: bool) -> i32 {\n";
+    for (int i = 0; i < 60; ++i) {
+        code += "    let v" + std::to_string(i) + " = x + " + std::to_string(i) + "\n";
     }
-    {
-        const auto res = parseSource("module t\nfn f(a: bool, b: bool, c: bool) -> bool { a and b or c }");
-        ASSERT_TRUE(res.diags.hasErrors());
-        EXPECT_EQ(res.diags.diagnostics()[0].code, "E_PRECEDENCE_MIX");
-    }
-    {
-        const auto res = parseSource("module t\nfn f(a: u32, b: u32, c: u32) -> bool { a < b < c }");
-        ASSERT_TRUE(res.diags.hasErrors());
-        EXPECT_EQ(res.diags.diagnostics()[0].code, "E_PRECEDENCE_MIX");
-    }
+    code += "    let c = !b\n    let y = -x\n    ~y\n}\n";
+
+    const auto res = parseSource(code);
+    ASSERT_FALSE(res.diags.hasErrors()) << res.diags.renderHuman(res.sources);
+    ASSERT_GT(res.ast.nodeCount(), 120U);
+
+    const std::string dumped = dumpAst(res.ast, res.root, res.strings);
+    EXPECT_NE(dumped.find("UnaryExpr '-'"), std::string::npos);
+    EXPECT_NE(dumped.find("UnaryExpr '!'"), std::string::npos);
+    EXPECT_NE(dumped.find("UnaryExpr '~'"), std::string::npos);
+}
+
+TEST(ParserTest, MalformedMatchArmDoesNotInfiniteLoop)
+{
+    const auto res = parseSource("module m\nfn f(x: u32) { match x { + } }\n");
+    EXPECT_TRUE(res.diags.hasErrors());
+    EXPECT_NE(res.root, kInvalidNode);
 }
 
 TEST(ParserTest, EnforcesNewlineStatementTermination)
 {
     const std::string code = R"stria(
 module nl
-fn f(a: u32, b: u32) {
+fn f(a: i32, b: i32) {
     let x = a
     (b + 1)
+    let y = a
+    -b
     return
     foo()
 }
 )stria";
     const auto res = parseSource(code);
+    ASSERT_FALSE(res.diags.hasErrors()) << res.diags.renderHuman(res.sources);
+
+    // Find the FnDecl block and inspect exact statement count and children.
+    NodeId fnId = kInvalidNode;
+    for (NodeId id = 1; id <= res.ast.nodeCount(); ++id) {
+        if (res.ast.kinds[id] == NodeKind::FnDecl) {
+            fnId = id;
+            break;
+        }
+    }
+    ASSERT_NE(fnId, kInvalidNode);
+    const NodeId blkId = res.ast.d[fnId];
+    ASSERT_EQ(res.ast.kinds[blkId], NodeKind::Block);
+    ASSERT_EQ(res.ast.b[blkId], 6U); // let x, (b+1), let y, -b, return, foo()
+
+    const uint32_t s0 = res.ast.listPool[res.ast.a[blkId] + 0];
+    const uint32_t s1 = res.ast.listPool[res.ast.a[blkId] + 1];
+    const uint32_t s2 = res.ast.listPool[res.ast.a[blkId] + 2];
+    const uint32_t s3 = res.ast.listPool[res.ast.a[blkId] + 3];
+    const uint32_t s4 = res.ast.listPool[res.ast.a[blkId] + 4];
+    const uint32_t s5 = res.ast.listPool[res.ast.a[blkId] + 5];
+
+    EXPECT_EQ(res.ast.kinds[s0], NodeKind::LetStmt);
+    EXPECT_EQ(res.ast.kinds[res.ast.c[s0]], NodeKind::IdentExpr); // `a`, NOT `a(b + 1)`
+    EXPECT_EQ(res.ast.kinds[s1], NodeKind::ExprStmt);
+    EXPECT_EQ(res.ast.kinds[s2], NodeKind::LetStmt);
+    EXPECT_EQ(res.ast.kinds[res.ast.c[s2]], NodeKind::IdentExpr); // `a`, NOT `a - b`
+    EXPECT_EQ(res.ast.kinds[s3], NodeKind::ExprStmt);
+    EXPECT_EQ(res.ast.kinds[res.ast.a[s3]], NodeKind::UnaryExpr); // `-b`
+    EXPECT_EQ(res.ast.kinds[s4], NodeKind::ReturnStmt);
+    EXPECT_EQ(res.ast.a[s4], kInvalidNode); // bare `return`, did NOT swallow `foo()`
+    EXPECT_EQ(res.ast.kinds[s5], NodeKind::ExprStmt);
+    EXPECT_EQ(res.ast.kinds[res.ast.a[s5]], NodeKind::CallExpr);
+}
+
+TEST(ParserTest, CoalesceIsRightAssociative)
+{
+    const auto res = parseSource("module c\nfn f(a: u32, b: u32, c: u32) -> u32 { a ?? b ?? c }\n");
+    ASSERT_FALSE(res.diags.hasErrors()) << res.diags.renderHuman(res.sources);
+
+    NodeId rootCoalesce = kInvalidNode;
+    for (NodeId id = 1; id <= res.ast.nodeCount(); ++id) {
+        if (res.ast.kinds[id] == NodeKind::ExprStmt) {
+            rootCoalesce = res.ast.a[id];
+            break;
+        }
+    }
+    ASSERT_EQ(res.ast.kinds[rootCoalesce], NodeKind::CoalesceExpr);
+    EXPECT_EQ(res.ast.kinds[res.ast.a[rootCoalesce]], NodeKind::IdentExpr); // `a`
+    EXPECT_EQ(res.ast.kinds[res.ast.b[rootCoalesce]], NodeKind::CoalesceExpr); // `b ?? c`
+}
+
+TEST(ParserTest, DistinguishesGroupingFromOneTupleAndViewSliceFromViewPath)
+{
+    const auto res = parseSource(R"stria(
+module d
+fn f(g: (u32), t1: (u32,), vs: view [u8], vp: view Cfg) -> u32 {
+    let a = (1u32)
+    let b = (1u32,)
+    b.0
+}
+)stria");
+    ASSERT_FALSE(res.diags.hasErrors()) << res.diags.renderHuman(res.sources);
+
+    uint32_t typeTuples = 0;
+    uint32_t exprTuples = 0;
+    uint32_t viewSlices = 0;
+    uint32_t viewPaths = 0;
+    for (NodeId id = 1; id <= res.ast.nodeCount(); ++id) {
+        if (res.ast.kinds[id] == NodeKind::TypeTuple) {
+            ++typeTuples;
+        } else if (res.ast.kinds[id] == NodeKind::TupleExpr) {
+            ++exprTuples;
+        } else if (res.ast.kinds[id] == NodeKind::TypeView) {
+            if ((res.ast.flags[id] & kFlagSlice) != 0) {
+                ++viewSlices;
+            } else {
+                ++viewPaths;
+            }
+        }
+    }
+    EXPECT_EQ(typeTuples, 1U); // only `(u32,)`
+    EXPECT_EQ(exprTuples, 1U); // only `(1u32,)`
+    EXPECT_EQ(viewSlices, 1U); // `view [u8]`
+    EXPECT_EQ(viewPaths, 1U); // `view Cfg`
+}
+
+TEST(ParserTest, DistinguishesNeedsAndFailsInAst)
+{
+    const auto res = parseSource("module nf\nfn f() needs Tasks, Clock fails ErrA | ErrB {}\n");
+    ASSERT_FALSE(res.diags.hasErrors()) << res.diags.renderHuman(res.sources);
+
+    uint32_t needsCount = 0;
+    uint32_t failsCount = 0;
+    for (NodeId id = 1; id <= res.ast.nodeCount(); ++id) {
+        if (res.ast.kinds[id] == NodeKind::NeedsItem) {
+            ++needsCount;
+        } else if (res.ast.kinds[id] == NodeKind::FailsItem) {
+            ++failsCount;
+        }
+    }
+    EXPECT_EQ(needsCount, 2U);
+    EXPECT_EQ(failsCount, 2U);
+}
+
+TEST(ParserTest, RejectsMissingRequiredIdentifiersAndEmptyLists)
+{
+    const char* badCases[] = {
+        "module t\nconst : u32 = 1\n",
+        "module t\nenum {}\n",
+        "module t\ntype = u32\n",
+        "module t\ncap {}\n",
+        "module t\ncapset = Alloc\n",
+        "module t\nfn f() { scope || {} }\n",
+        "module t\nfn f[]() {}\n",
+        "module t\nfn f() { let x = foo.[]() }\n",
+        "module t\noverlay c \"a.h\" { fn foo = bar }\n",
+        "module t\nfn f() { loop @ {} }\n",
+    };
+    for (const char* src : badCases) {
+        SCOPED_TRACE(src);
+        const auto res = parseSource(src);
+        EXPECT_TRUE(res.diags.hasErrors());
+    }
+}
+
+TEST(ParserTest, AllowsIdentifierNamedWhileInNonLoopPosition)
+{
+    const auto res = parseSource(R"stria(
+module w
+fn f(while: Option[u32]) -> u32 fails Err {
+    while?
+    while ?? 0u32
+    while catch |e| 0u32
+}
+fn g() {
+    var while = 1u32
+    while = 2u32
+}
+)stria");
     EXPECT_FALSE(res.diags.hasErrors()) << res.diags.renderHuman(res.sources);
-    const std::string tree = dumpAst(res.ast, res.root, res.strings);
-    // `return` must not swallow `foo()` across a newline.
-    EXPECT_NE(tree.find("ReturnStmt\n"), std::string::npos);
-    EXPECT_NE(tree.find("Call\n"), std::string::npos);
+}
+
+TEST(ParserTest, NestedTupleIndexIsSafeAcrossStringPoolGrowth)
+{
+    std::string src = "module growth\nfn f(pair: ((u32, u32), u32)) -> u32 {\n";
+    // Intern enough unique symbols to trigger StringPool vector reallocation right around `pair.0.1`.
+    for (int i = 0; i < 254; ++i) {
+        src += "    let s" + std::to_string(i) + " = " + std::to_string(i + 10) + "\n";
+    }
+    src += "    let out = pair.0.1\n";
+    src += "    out\n}\n";
+
+    const auto res = parseSource(src);
+    ASSERT_FALSE(res.diags.hasErrors()) << res.diags.renderHuman(res.sources);
+    uint32_t tupleIdxCount = 0;
+    for (NodeId id = 1; id <= res.ast.nodeCount(); ++id) {
+        if (res.ast.kinds[id] == NodeKind::TupleIndexExpr) {
+            ++tupleIdxCount;
+        }
+    }
+    EXPECT_EQ(tupleIdxCount, 2U);
+}
+
+TEST(ParserTest, MissingInnerBlockBraceDoesNotSwallowEnclosingBlock)
+{
+    const auto res = parseSource("module b\nfn f(a: bool) {\n    if a\n        let x = 1\n}\nfn g() {}\n");
+    ASSERT_TRUE(res.diags.hasErrors());
+    uint32_t fnCount = 0;
+    for (NodeId id = 1; id <= res.ast.nodeCount(); ++id) {
+        if (res.ast.kinds[id] == NodeKind::FnDecl) {
+            ++fnCount;
+        }
+    }
+    EXPECT_EQ(fnCount, 2U);
+}
+
+TEST(ParserTest, RejectsMixedPrecedenceFamiliesWithoutParens)
+{
+    const char* badExprs[] = {
+        "module t\nfn f(a: u32, b: u32, c: u32) -> bool { a & b == c }",
+        "module t\nfn f(a: bool, b: bool, c: bool) -> bool { a and b or c }",
+        "module t\nfn f(a: u32, b: u32, c: u32) -> bool { a < b < c }",
+    };
+    for (const char* src : badExprs) {
+        SCOPED_TRACE(src);
+        const auto res = parseSource(src);
+        EXPECT_TRUE(res.diags.hasErrors());
+        if (!res.diags.diagnostics().empty()) {
+            EXPECT_EQ(res.diags.diagnostics()[0].code, "E_PRECEDENCE_MIX");
+        }
+    }
 }
 
 TEST(ParserTest, EmitsPriorAwareDiagnostics)
 {
+    struct Case
     {
-        const auto res = parseSource("module t\nfn f(x: &mut u32) {}");
-        ASSERT_TRUE(res.diags.hasErrors());
-        EXPECT_EQ(res.diags.diagnostics()[0].code, "E_PRIOR_RUST_AMP_MUT");
-    }
-    {
-        const auto res = parseSource("module t\nfn f(c: bool) { while c { break } }");
-        ASSERT_TRUE(res.diags.hasErrors());
-        EXPECT_EQ(res.diags.diagnostics()[0].code, "E_PRIOR_WHILE_LOOP");
-    }
-    {
-        const auto res = parseSource("module t\nimpl Foo { fn bar() {} }");
-        ASSERT_TRUE(res.diags.hasErrors());
-        EXPECT_EQ(res.diags.diagnostics()[0].code, "E_PRIOR_TRAIT_IMPL");
-    }
-    {
-        const auto res = parseSource("module t\nfn f() { unsafe { 1 } }");
-        ASSERT_TRUE(res.diags.hasErrors());
-        EXPECT_EQ(res.diags.diagnostics()[0].code, "E_PRIOR_UNSAFE");
+        const char* src;
+        const char* expectedCode;
+    };
+    const Case cases[] = {
+        {"module t\nfn f(x: &mut u32) {}", "E_PRIOR_RUST_AMP_MUT"},
+        {"module t\nfn f(c: bool) { while c { break } }", "E_PRIOR_WHILE_LOOP"},
+        {"module t\nimpl Foo { fn bar() {} }", "E_PRIOR_TRAIT_IMPL"},
+        {"module t\nfn f() { unsafe { 1 } }", "E_PRIOR_UNSAFE"},
+    };
+    for (const auto& tc : cases) {
+        SCOPED_TRACE(tc.src);
+        const auto res = parseSource(tc.src);
+        EXPECT_TRUE(res.diags.hasErrors());
+        if (!res.diags.diagnostics().empty()) {
+            EXPECT_EQ(res.diags.diagnostics()[0].code, tc.expectedCode);
+        }
     }
 }
 

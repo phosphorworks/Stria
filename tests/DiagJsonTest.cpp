@@ -9,6 +9,9 @@
 
 #include <gtest/gtest.h>
 
+#include <limits>
+#include <string>
+
 namespace {
 
 using namespace Stria;
@@ -46,6 +49,26 @@ TEST(DiagJsonTest, RendersStructuredErrorWithSpanAndFix)
     EXPECT_NE(json.find("\"line\":2"), std::string::npos);
     EXPECT_NE(json.find("\"confidence\":\"machine_applicable\""), std::string::npos);
     EXPECT_NE(json.find("\"replace\":\"inout\""), std::string::npos);
+}
+
+TEST(DiagJsonTest, EscapesSpecialCharactersAndClampsNonFiniteElapsedAndCarets)
+{
+    SourceManager sm;
+    const FileId fid = sm.addFile("esc.stria", "short\nline2\n");
+    DiagSink diags;
+    diags.error("E_ESC", Span{fid, 0, 500}, "quote \" slash \\ nl \n ctrl \x07");
+
+    const std::string json = diags.renderJson(sm, std::numeric_limits<double>::quiet_NaN());
+    EXPECT_NE(json.find("\"elapsed_ms\":0.000"), std::string::npos);
+    EXPECT_NE(json.find("\\\""), std::string::npos);
+    EXPECT_NE(json.find("\\\\"), std::string::npos);
+    EXPECT_NE(json.find("\\n"), std::string::npos);
+    EXPECT_NE(json.find("\\u0007"), std::string::npos);
+
+    const std::string human = diags.renderHuman(sm);
+    // Carets must clamp to the 5-character line "short", not print 500 carets.
+    EXPECT_NE(human.find("  ^^^^^\n"), std::string::npos);
+    EXPECT_EQ(human.find("^^^^^^"), std::string::npos);
 }
 
 } // namespace
