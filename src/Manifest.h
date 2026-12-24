@@ -36,6 +36,8 @@ struct Manifest
     std::vector<std::string> allowFfiDeps;
     std::vector<PathDependency> pathDeps;
     std::vector<DepRule> depRules;
+    std::string noTests; // "", "error", "ok", or "warn"
+    uint32_t truncateDiff = 4096;
     std::filesystem::path rootDir;
     std::filesystem::path manifestPath;
 };

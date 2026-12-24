@@ -152,7 +152,9 @@ bool isPlainImpl(const TypePool& pool, TypeId id, std::unordered_set<TypeId>& ac
     case TypeKind::ViewSlice:
         return !pool.viewSliceInfo(id).isMut;
     case TypeKind::ErrorTrace:
+    case TypeKind::CStr:
     case TypeKind::CapHandler:
+    case TypeKind::FnType:
         return false;
     case TypeKind::ErrorUnion:
         for (TypeId v : pool.errorUnionInfo(id).variants) {
@@ -175,8 +177,14 @@ bool isViewImpl(const TypePool& pool, TypeId id, std::unordered_set<TypeId>& act
     case TypeKind::Str:
     case TypeKind::ViewSlice:
     case TypeKind::ErrorTrace:
+    case TypeKind::CStr:
     case TypeKind::CapHandler:
         return true;
+    case TypeKind::FnType: {
+        const ClosureKind ck = pool.fnTypeInfo(id).kind;
+        return ck == ClosureKind::Fn || ck == ClosureKind::FnMut || ck == ClosureKind::ParFn
+            || ck == ClosureKind::ParFnOnce;
+    }
     case TypeKind::ErrorUnion:
         for (TypeId v : pool.errorUnionInfo(id).variants) {
             if (isViewImpl(pool, v, active)) {
@@ -329,6 +337,10 @@ bool needsDropImpl(const TypePool& pool, TypeId id, std::unordered_set<TypeId>& 
             }
         }
         return false;
+    case TypeKind::FnType: {
+        const ClosureKind ck = pool.fnTypeInfo(id).kind;
+        return ck == ClosureKind::OwnFn || ck == ClosureKind::OwnFnMut || ck == ClosureKind::OwnFnOnce;
+    }
     default:
         return false;
     }
@@ -382,6 +394,10 @@ TypeLayout layoutOfImpl(const TypePool& pool, TypeId id, std::unordered_set<Type
     case TypeKind::Str:
     case TypeKind::ViewSlice:
         return TypeLayout{sizeof(void*) + sizeof(size_t), std::max(alignof(void*), alignof(size_t)), false, true};
+    case TypeKind::CStr:
+        return TypeLayout{sizeof(const char*), alignof(const char*), false, true};
+    case TypeKind::FnType:
+        return TypeLayout{sizeof(void*) * 2U, alignof(void*), false, true};
     case TypeKind::Distinct:
         return layoutOfImpl(pool, pool.distinctInfo(id).underlying, active);
     case TypeKind::Array: {
@@ -646,6 +662,7 @@ TypePool::TypePool()
     pushType(TypeKind::I32Be); // 27
     pushType(TypeKind::I64Be); // 28
     pushType(TypeKind::ErrorTrace); // 29
+    pushType(TypeKind::CStr); // 30
 }
 
 TypeId TypePool::pushType(TypeKind kind, uint32_t payloadIdx)
@@ -1017,6 +1034,24 @@ TypeId TypePool::addCapHandler(CapHandlerInfo info)
     return id;
 }
 
+TypeId TypePool::internFnType(FnTypeInfo info)
+{
+    std::sort(info.needsCaps.begin(), info.needsCaps.end());
+    info.needsCaps.erase(std::unique(info.needsCaps.begin(), info.needsCaps.end()), info.needsCaps.end());
+    for (TypeId tid : m_fnTypeIds) {
+        const auto& f = m_fnTypes[m_payload[tid]];
+        if (f.kind == info.kind && f.paramTypes == info.paramTypes && f.paramModes == info.paramModes
+            && f.retType == info.retType && f.needsCaps == info.needsCaps && f.errorType == info.errorType) {
+            return tid;
+        }
+    }
+    const auto idx = static_cast<uint32_t>(m_fnTypes.size());
+    m_fnTypes.push_back(std::move(info));
+    const TypeId id = pushType(TypeKind::FnType, idx);
+    m_fnTypeIds.push_back(id);
+    return id;
+}
+
 StructInfo& TypePool::structInfo(TypeId id)
 {
     assert(kindOf(id) == TypeKind::Struct);
@@ -1105,6 +1140,12 @@ const CapHandlerInfo& TypePool::capHandlerInfo(TypeId id) const
 {
     assert(kindOf(id) == TypeKind::CapHandler);
     return m_capHandlers[m_payload[id]];
+}
+
+const FnTypeInfo& TypePool::fnTypeInfo(TypeId id) const
+{
+    assert(kindOf(id) == TypeKind::FnType);
+    return m_fnTypes[m_payload[id]];
 }
 
 std::string TypePool::format(TypeId id, const StringPool& strings) const
@@ -1211,6 +1252,8 @@ std::string TypePool::format(TypeId id, const StringPool& strings) const
     }
     case TypeKind::ErrorTrace:
         return "ErrorTrace";
+    case TypeKind::CStr:
+        return "CStr";
     case TypeKind::ErrorUnion: {
         std::string out;
         const auto& vars = errorUnionInfo(id).variants;
@@ -1224,6 +1267,54 @@ std::string TypePool::format(TypeId id, const StringPool& strings) const
     }
     case TypeKind::CapHandler:
         return capHandlerInfo(id).nameStr;
+    case TypeKind::FnType: {
+        const auto& f = fnTypeInfo(id);
+        std::string out;
+        switch (f.kind) {
+        case ClosureKind::Fn:
+            out = "fn(";
+            break;
+        case ClosureKind::FnMut:
+            out = "fn mut(";
+            break;
+        case ClosureKind::ParFn:
+            out = "par fn(";
+            break;
+        case ClosureKind::ParFnOnce:
+            out = "par fn once(";
+            break;
+        case ClosureKind::OwnFn:
+            out = "own fn(";
+            break;
+        case ClosureKind::OwnFnMut:
+            out = "own fn mut(";
+            break;
+        case ClosureKind::OwnFnOnce:
+            out = "own fn once(";
+            break;
+        }
+        for (size_t i = 0; i < f.paramTypes.size(); ++i) {
+            if (i > 0) {
+                out += ", ";
+            }
+            if (i < f.paramModes.size()) {
+                if (f.paramModes[i] == ParamMode::Inout) {
+                    out += "inout ";
+                } else if (f.paramModes[i] == ParamMode::Move) {
+                    out += "move ";
+                }
+            }
+            out += format(f.paramTypes[i], strings);
+        }
+        out += ")";
+        if (f.retType != kUnitType) {
+            out += " -> " + format(f.retType, strings);
+        }
+        if (f.errorType != kErrorType) {
+            out += " fails " + format(f.errorType, strings);
+        }
+        return out;
+    }
     }
     return "<unknown>";
 }

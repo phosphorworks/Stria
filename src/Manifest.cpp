@@ -4,6 +4,7 @@
 #include "Manifest.h"
 
 #include <cctype>
+#include <charconv>
 #include <fstream>
 #include <sstream>
 #include <system_error>
@@ -350,6 +351,7 @@ bool loadManifest(const std::filesystem::path& path, Manifest& out, DiagSink& di
         Package,
         Dependencies,
         DepRule,
+        Test,
         Other,
     };
 
@@ -404,6 +406,8 @@ bool loadManifest(const std::filesystem::path& path, Manifest& out, DiagSink& di
                 section = Section::Package;
             } else if (secName == "dependencies") {
                 section = Section::Dependencies;
+            } else if (secName == "test") {
+                section = Section::Test;
             } else {
                 section = Section::Other;
             }
@@ -521,6 +525,27 @@ bool loadManifest(const std::filesystem::path& path, Manifest& out, DiagSink& di
                                     + ": expected string array for 'dep_rules.forbid_transitive'");
                     return false;
                 }
+            }
+        } else if (section == Section::Test) {
+            if (key == "no_tests") {
+                std::string mode;
+                if (!parseTomlString(val, mode) || (mode != "error" && mode != "ok" && mode != "warn")) {
+                    diags.error("E_MANIFEST_PARSE", Span{},
+                                path.string() + ":" + std::to_string(errLine)
+                                    + ": expected \"error\", \"ok\", or \"warn\" for 'test.no_tests'");
+                    return false;
+                }
+                out.noTests = std::move(mode);
+            } else if (key == "truncate_diff") {
+                uint32_t td = 0;
+                const auto [ptr, parseEc] = std::from_chars(val.data(), val.data() + val.size(), td);
+                if (parseEc != std::errc{} || ptr != val.data() + val.size()) {
+                    diags.error("E_MANIFEST_PARSE", Span{},
+                                path.string() + ":" + std::to_string(errLine)
+                                    + ": expected non-negative integer for 'test.truncate_diff'");
+                    return false;
+                }
+                out.truncateDiff = td;
             }
         }
     }

@@ -51,6 +51,13 @@ enum class TargetKind : uint8_t {
     BuiltinErrorTraceLen,
     BuiltinErrorTracePrint,
     LinearUnpack,
+    Lambda,
+    ClosureCall,
+    FnValue,
+    SliceLen,
+    SliceAsView,
+    SliceAsMut,
+    SliceSub,
 };
 
 using CapId = uint32_t;
@@ -113,6 +120,41 @@ struct CatchInfo
     TypeId okType = kUnitType;
 };
 
+enum class CaptureMode : uint8_t {
+    In = 0,
+    Inout,
+    Move,
+};
+
+struct LambdaCapture
+{
+    uint32_t localId = 0;
+    CaptureMode mode = CaptureMode::In;
+};
+
+struct LambdaInfo
+{
+    uint32_t id = 0;
+    NodeId exprNode = kInvalidNode;
+    TypeId fnType = kErrorType;
+    std::vector<FnParamInfo> params;
+    TypeId returnType = kUnitType;
+    std::vector<CapId> needsCaps;
+    std::vector<TypeId> failTypes;
+    TypeId errorType = kErrorType;
+    std::vector<LambdaCapture> captures;
+    std::vector<CapId> capturedCaps;
+};
+
+struct TestDeclInfo
+{
+    std::string name;
+    std::string modulePath;
+    NodeId declNode = kInvalidNode;
+    uint32_t moduleId = 0;
+    bool isStd = false;
+};
+
 struct FnDeclInfo
 {
     SymId name = kInvalidSym;
@@ -126,6 +168,9 @@ struct FnDeclInfo
     bool isPub = false;
     bool hasBody = false;
     bool isGenericInst = false;
+    bool isExternC = false;
+    std::string externSymbol;
+    std::string externLinkLib;
 };
 
 struct ConstDeclInfo
@@ -163,6 +208,10 @@ struct SemaResult
     std::vector<CapInfo> caps; // Built-in caps 0..7 followed by user-defined caps.
     std::vector<CapCallInfo> capCalls; // Indexed by nodeTargets when TargetKind::CapCall.
     std::vector<CatchInfo> catches; // Indexed by nodeTargets on CatchExpr nodes.
+    std::vector<LambdaInfo> lambdas; // Indexed by nodeTargets when TargetKind::Lambda.
+    std::vector<TestDeclInfo> tests;
+    std::vector<std::string> externLinkLibs;
+    std::vector<uint32_t> coercedFnValues; // Unique fnIdx values coerced to FnType.
     std::unordered_map<NodeId, TypeId> fallibleErrTypes; // Error type produced by a fallible CallExpr.
 
     std::unordered_map<SymId, uint32_t> fnByName;

@@ -6,6 +6,7 @@
 #include "Parser.h"
 
 #include <algorithm>
+#include <cstdlib>
 #include <queue>
 #include <system_error>
 #include <unordered_map>
@@ -55,6 +56,57 @@ bool fileExists(const std::filesystem::path& p)
     return std::filesystem::is_regular_file(p, ec);
 }
 
+bool dirExists(const std::filesystem::path& p)
+{
+    std::error_code ec;
+    return std::filesystem::is_directory(p, ec);
+}
+
+std::filesystem::path resolveStdDir()
+{
+    if (const char* envStd = std::getenv("STRIA_STD_DIR"); envStd != nullptr && envStd[0] != '\0') {
+        const std::filesystem::path p(envStd);
+        if (dirExists(p)) {
+            return canonicalOrSelf(p);
+        }
+    }
+    std::error_code ec;
+    const auto exePath = std::filesystem::read_symlink("/proc/self/exe", ec);
+    if (!ec && !exePath.empty()) {
+        const auto exeDir = exePath.parent_path();
+        const auto shareStd = exeDir / ".." / "share" / "stria" / "std";
+        if (dirExists(shareStd)) {
+            return canonicalOrSelf(shareStd);
+        }
+        const auto siblingStd = exeDir / ".." / "std";
+        if (dirExists(siblingStd)) {
+            return canonicalOrSelf(siblingStd);
+        }
+    }
+#ifdef STRIA_DEFAULT_STD_DIR
+    {
+        const std::filesystem::path defStd(STRIA_DEFAULT_STD_DIR);
+        if (dirExists(defStd)) {
+            return canonicalOrSelf(defStd);
+        }
+    }
+#endif
+    return {};
+}
+
+bool isPathUnderDir(const std::filesystem::path& filePath, const std::filesystem::path& dir)
+{
+    if (dir.empty()) {
+        return false;
+    }
+    const std::string fp = filePath.string();
+    std::string dp = dir.string();
+    if (!dp.empty() && dp.back() != '/') {
+        dp.push_back('/');
+    }
+    return fp.starts_with(dp);
+}
+
 class ProgramLoader
 {
 public:
@@ -70,8 +122,23 @@ public:
     bool load(const std::filesystem::path& entryInput)
     {
         const size_t errsBefore = m_diags.diagnostics().size();
+        m_stdDir = resolveStdDir();
         std::error_code ec;
         std::filesystem::path entryFile = entryInput;
+        auto resolveDefaultEntry = [](const Manifest& m) -> std::filesystem::path {
+            if (!m.entry.empty()) {
+                return m.rootDir / m.entry;
+            }
+            const auto mainCand = m.rootDir / m.srcDir / "main.stria";
+            if (fileExists(mainCand)) {
+                return mainCand;
+            }
+            const auto libCand = m.rootDir / m.srcDir / "lib.stria";
+            if (fileExists(libCand)) {
+                return libCand;
+            }
+            return mainCand;
+        };
         if (std::filesystem::is_directory(entryInput, ec)) {
             const auto mf = entryInput / "stria.toml";
             if (!fileExists(mf)) {
@@ -84,22 +151,14 @@ public:
                 return false;
             }
             m_out.manifest = m;
-            if (!m.entry.empty()) {
-                entryFile = m.rootDir / m.entry;
-            } else {
-                entryFile = m.rootDir / m.srcDir / "main.stria";
-            }
+            entryFile = resolveDefaultEntry(m);
         } else if (entryInput.filename() == "stria.toml") {
             Manifest m;
             if (!loadManifest(entryInput, m, m_diags)) {
                 return false;
             }
             m_out.manifest = m;
-            if (!m.entry.empty()) {
-                entryFile = m.rootDir / m.entry;
-            } else {
-                entryFile = m.rootDir / m.srcDir / "main.stria";
-            }
+            entryFile = resolveDefaultEntry(m);
         } else {
             const auto canonEntry = canonicalOrSelf(entryInput);
             const auto mf = findManifestUpward(canonEntry.parent_path());
@@ -119,8 +178,9 @@ public:
         const Manifest* rootManifest = m_out.manifest ? &(*m_out.manifest) : nullptr;
         const std::filesystem::path rootSrcDir =
             rootManifest ? (rootManifest->rootDir / rootManifest->srcDir) : m_entryBaseDir;
-        const auto entryIdx =
-            loadRecursive(entryFile, /*expectedModPath=*/{}, /*fromPathDep=*/false, rootManifest, rootSrcDir, Span{});
+        const bool entryIsStd = isPathUnderDir(entryFile, m_stdDir);
+        const auto entryIdx = loadRecursive(entryFile, /*expectedModPath=*/{}, /*fromPathDep=*/false, rootManifest,
+                                            rootSrcDir, entryIsStd, Span{});
         if (!entryIdx) {
             return false;
         }
@@ -145,6 +205,7 @@ private:
     DiagSink& m_diags;
     Program& m_out;
     std::filesystem::path m_entryBaseDir;
+    std::filesystem::path m_stdDir;
 
     // Map canonical file path -> loaded module index (once completed).
     std::unordered_map<std::string, uint32_t> m_fileToModId;
@@ -161,6 +222,7 @@ private:
         bool fromPathDep = false;
         const Manifest* targetManifest = nullptr;
         std::filesystem::path targetSrcRoot;
+        bool isStd = false;
     };
 
     const Manifest* loadDepManifestCached(const std::filesystem::path& depDir)
@@ -218,49 +280,65 @@ private:
                 if (rest.empty()) {
                     const auto c1 = depSrcRoot / "lib.stria";
                     if (fileExists(c1)) {
-                        return ResolvedImport{canonicalOrSelf(c1), true, depManifest, depSrcRoot};
+                        return ResolvedImport{canonicalOrSelf(c1), true, depManifest, depSrcRoot, false};
                     }
                     const auto c2 = depSrcRoot / (std::string(firstSeg) + ".stria");
                     if (fileExists(c2)) {
-                        return ResolvedImport{canonicalOrSelf(c2), true, depManifest, depSrcRoot};
+                        return ResolvedImport{canonicalOrSelf(c2), true, depManifest, depSrcRoot, false};
                     }
                 } else {
                     const auto c1 = depSrcRoot / (std::string(rest) + ".stria");
                     if (fileExists(c1)) {
-                        return ResolvedImport{canonicalOrSelf(c1), true, depManifest, depSrcRoot};
+                        return ResolvedImport{canonicalOrSelf(c1), true, depManifest, depSrcRoot, false};
                     }
+                }
+            }
+
+            // 1b. Built-in `std/<name>` resolution (unless shadowed by a manifest path dependency named `std`).
+            if (modPath.starts_with("std/") && !m_stdDir.empty()) {
+                const auto cStd = m_stdDir / (std::string(modPath.substr(4)) + ".stria");
+                if (fileExists(cStd)) {
+                    return ResolvedImport{canonicalOrSelf(cStd), false, nullptr, m_stdDir, true};
                 }
             }
 
             // 2. Owning package source root (`<root>/<src_dir>/<modPath>.stria`).
             const auto cSrc = ownerSrcRoot / relStria;
             if (fileExists(cSrc)) {
-                return ResolvedImport{canonicalOrSelf(cSrc), false, ownerManifest, ownerSrcRoot};
+                return ResolvedImport{canonicalOrSelf(cSrc), false, ownerManifest, ownerSrcRoot, false};
             }
             const auto cRoot = m.rootDir / relStria;
             if (fileExists(cRoot)) {
-                return ResolvedImport{canonicalOrSelf(cRoot), false, ownerManifest, ownerSrcRoot};
+                return ResolvedImport{canonicalOrSelf(cRoot), false, ownerManifest, ownerSrcRoot, false};
             }
             // Under a manifest, do not fall back to importerDir to keep module resolution deterministic.
             return std::nullopt;
+        }
+
+        // 2b. Built-in `std/<name>` resolution for standalone files.
+        if (modPath.starts_with("std/") && !m_stdDir.empty()) {
+            const auto cStd = m_stdDir / (std::string(modPath.substr(4)) + ".stria");
+            if (fileExists(cStd)) {
+                return ResolvedImport{canonicalOrSelf(cStd), false, nullptr, m_stdDir, true};
+            }
         }
 
         // 3. Relative to the owning/entry base directory (standalone multi-file folders without stria.toml).
         if (!ownerSrcRoot.empty()) {
             const auto cBase = ownerSrcRoot / relStria;
             if (fileExists(cBase)) {
-                return ResolvedImport{canonicalOrSelf(cBase), false, nullptr, ownerSrcRoot};
+                return ResolvedImport{canonicalOrSelf(cBase), false, nullptr, ownerSrcRoot, false};
             }
         }
         const auto cEntry = m_entryBaseDir / relStria;
         if (fileExists(cEntry)) {
-            return ResolvedImport{canonicalOrSelf(cEntry), false, nullptr, m_entryBaseDir};
+            return ResolvedImport{canonicalOrSelf(cEntry), false, nullptr, m_entryBaseDir, false};
         }
 
         // 4. Relative to the importing file's directory (only when no manifest is present).
         const auto cLocal = importerDir / relStria;
         if (fileExists(cLocal)) {
-            return ResolvedImport{canonicalOrSelf(cLocal), false, nullptr, ownerSrcRoot};
+            return ResolvedImport{canonicalOrSelf(cLocal), false, nullptr, ownerSrcRoot, false};
         }
 
         return std::nullopt;
@@ -300,7 +378,7 @@ private:
 
     std::optional<uint32_t> loadRecursive(const std::filesystem::path& filePath, std::string_view expectedModPath,
                                           bool fromPathDep, const Manifest* ownerManifest,
-                                          const std::filesystem::path& ownerSrcRoot, Span importSpan)
+                                          const std::filesystem::path& ownerSrcRoot, bool isStd, Span importSpan)
     {
         const std::string key = filePath.string();
         if (const auto it = m_fileToModId.find(key); it != m_fileToModId.end()) {
@@ -397,7 +475,7 @@ private:
 
             const auto targetModId =
                 loadRecursive(resolved->path, targetStr, resolved->fromPathDep, resolved->targetManifest,
-                              resolved->targetSrcRoot, m_ast.spans[decl]);
+                              resolved->targetSrcRoot, resolved->isStd, m_ast.spans[decl]);
             if (targetModId) {
                 resolvedImports.push_back(ModuleImport{aliasSym, *targetModId, m_ast.spans[decl]});
             }
@@ -413,6 +491,7 @@ private:
         mod.filePath = filePath;
         mod.fileId = *fid;
         mod.fileRoot = fileRoot;
+        mod.isStd = isStd;
         mod.imports = std::move(resolvedImports);
         m_out.modules.push_back(std::move(mod));
         m_modDeclaredPaths.push_back(declaredPath);

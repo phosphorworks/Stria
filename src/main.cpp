@@ -121,6 +121,8 @@ void printUsage()
               << "  stria emit-c <file.stria | dir | stria.toml> [-o <out.c>]\n"
               << "  stria build <file.stria | dir | stria.toml> [-o <binary>] [--cc <compiler>] [--keep-c]\n"
               << "  stria run <file.stria | dir | stria.toml> [--cc <compiler>]\n"
+              << "  stria test <file.stria | dir | stria.toml> [--filter <substr>] [--no-tests=error|ok|warn] [--cc "
+                 "<compiler>] [--json]\n"
               << "  stria dump-ast <file.stria>\n"
               << "  stria --version\n";
 }
@@ -133,8 +135,24 @@ bool isSafeOutputStem(std::string_view name)
     return name.find('/') == std::string_view::npos && name.find('\\') == std::string_view::npos;
 }
 
+bool isSafeLinkLib(std::string_view lib)
+{
+    if (lib.empty() || lib.front() == '-') {
+        return false;
+    }
+    for (char c : lib) {
+        const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
+            || c == '-' || c == '.' || c == '+';
+        if (!ok) {
+            return false;
+        }
+    }
+    return true;
+}
+
 bool compileToC(const std::string& path, Stria::SourceManager& sources, Stria::StringPool& strings,
-                Stria::DiagSink& diags, std::string& outC, std::string& defaultOutName)
+                Stria::DiagSink& diags, std::string& outC, std::string& defaultOutName,
+                std::vector<std::string>& outLinkLibs)
 {
     Stria::AstPool ast;
     Stria::Program program;
@@ -150,6 +168,7 @@ bool compileToC(const std::string& path, Stria::SourceManager& sources, Stria::S
     if (diags.hasErrors()) {
         return false;
     }
+    outLinkLibs = sema.externLinkLibs;
     outC = Stria::emitProgramC11(ast, strings, sema, diags, &sources);
     return !diags.hasErrors();
 }
@@ -257,7 +276,8 @@ int main(int argc, char** argv)
         Stria::DiagSink diags;
         std::string cCode;
         std::string defaultOutName;
-        if (!compileToC(inputPath, sources, strings, diags, cCode, defaultOutName)) {
+        std::vector<std::string> linkLibs;
+        if (!compileToC(inputPath, sources, strings, diags, cCode, defaultOutName, linkLibs)) {
             std::cerr << diags.renderHuman(sources);
             return 1;
         }
@@ -317,7 +337,8 @@ int main(int argc, char** argv)
         Stria::DiagSink diags;
         std::string cCode;
         std::string defaultOutName;
-        if (!compileToC(inputPath, sources, strings, diags, cCode, defaultOutName)) {
+        std::vector<std::string> linkLibs;
+        if (!compileToC(inputPath, sources, strings, diags, cCode, defaultOutName, linkLibs)) {
             std::cerr << diags.renderHuman(sources);
             return 1;
         }
@@ -351,10 +372,16 @@ int main(int argc, char** argv)
             }
         }
 
-        const std::vector<std::string> ccArgs = {
+        std::vector<std::string> ccArgs = {
             cc,   "-std=c11",       "-O2", "-Wall", "-Wextra", "-Werror=implicit-function-declaration", cPath.string(),
-            "-o", binPath.string(), "-lm",
+            "-o", binPath.string(),
         };
+        for (const auto& lib : linkLibs) {
+            if (lib != "m" && isSafeLinkLib(lib)) {
+                ccArgs.push_back("-l" + lib);
+            }
+        }
+        ccArgs.emplace_back("-lm");
         const int ccRc = spawnAndWait(ccArgs, err);
         if (ccRc != 0) {
             if (!err.empty()) {
@@ -372,6 +399,179 @@ int main(int argc, char** argv)
             return runRc;
         }
         return 0;
+    }
+
+    if (cmd == "test") {
+        std::string inputPath;
+        std::string filter;
+        std::string noTestsCli;
+        bool hasNoTestsCli = false;
+        std::string cc = "cc";
+        bool jsonMode = false;
+
+        Stria::SourceManager sources;
+        Stria::StringPool strings;
+        Stria::DiagSink diags;
+
+        for (int i = 2; i < argc; ++i) {
+            const std::string_view arg = argv[i];
+            if (arg == "--json") {
+                jsonMode = true;
+            } else if (arg == "--filter") {
+                if (i + 1 >= argc) {
+                    diags.error("E_CLI_MISSING_VALUE", Stria::Span{}, "missing value for '--filter'");
+                } else {
+                    filter = argv[++i];
+                }
+            } else if (arg.starts_with("--filter=")) {
+                filter = std::string(arg.substr(9));
+            } else if (arg == "--no-tests") {
+                if (i + 1 >= argc) {
+                    diags.error("E_CLI_MISSING_VALUE", Stria::Span{}, "missing value for '--no-tests'");
+                } else {
+                    noTestsCli = argv[++i];
+                    hasNoTestsCli = true;
+                }
+            } else if (arg.starts_with("--no-tests=")) {
+                noTestsCli = std::string(arg.substr(11));
+                hasNoTestsCli = true;
+            } else if (arg == "--cc") {
+                if (i + 1 >= argc) {
+                    diags.error("E_CLI_MISSING_VALUE", Stria::Span{}, "missing value for '--cc'");
+                } else {
+                    cc = argv[++i];
+                }
+            } else if (arg.starts_with("-")) {
+                diags.error("E_CLI_UNKNOWN_FLAG", Stria::Span{}, "unknown flag '" + std::string(arg) + "'");
+            } else if (inputPath.empty()) {
+                inputPath = std::string(arg);
+            } else {
+                diags.error("E_CLI_EXTRA_ARG", Stria::Span{}, "unexpected extra argument '" + std::string(arg) + "'");
+            }
+        }
+        if (hasNoTestsCli && noTestsCli != "error" && noTestsCli != "ok" && noTestsCli != "warn") {
+            diags.error("E_CLI_INVALID_VALUE", Stria::Span{},
+                        "invalid value '" + noTestsCli + "' for '--no-tests' (expected 'error', 'ok', or 'warn')");
+        }
+        if (inputPath.empty() && !diags.hasErrors()) {
+            diags.error("E_CLI_NO_INPUT", Stria::Span{}, "expected <file.stria | dir | stria.toml>");
+        }
+
+        const auto t0 = std::chrono::steady_clock::now();
+        Stria::AstPool ast;
+        Stria::Program program;
+        Stria::SemaResult sema;
+        if (!diags.hasErrors()) {
+            if (Stria::loadProgram(inputPath, sources, strings, ast, diags, program) && !diags.hasErrors()) {
+                sema = Stria::checkProgram(ast, program, strings, diags);
+            }
+        }
+
+        if (diags.hasErrors()) {
+            const auto t1 = std::chrono::steady_clock::now();
+            const double elapsedMs = std::chrono::duration<double, std::milli>(t1 - t0).count();
+            if (jsonMode) {
+                std::cout << diags.renderJson(sources, elapsedMs);
+            } else {
+                std::cerr << diags.renderHuman(sources);
+            }
+            return 1;
+        }
+
+        const bool entryIsStd =
+            (program.entryModuleId < program.modules.size() && program.modules[program.entryModuleId].isStd);
+        std::vector<uint32_t> selected;
+        for (uint32_t i = 0; i < sema.tests.size(); ++i) {
+            const auto& ti = sema.tests[i];
+            if (ti.isStd && !entryIsStd) {
+                continue;
+            }
+            const std::string fullName = ti.modulePath.empty() ? ti.name : (ti.modulePath + "::" + ti.name);
+            if (!filter.empty() && fullName.find(filter) == std::string::npos
+                && ti.name.find(filter) == std::string::npos) {
+                continue;
+            }
+            selected.push_back(i);
+        }
+
+        if (selected.empty()) {
+            std::string policy = hasNoTestsCli
+                ? noTestsCli
+                : (program.manifest && !program.manifest->noTests.empty() ? program.manifest->noTests : "ok");
+            if (policy == "error") {
+                diags.error("E_TEST_NONE", Stria::Span{}, "no tests matched");
+                const auto t1 = std::chrono::steady_clock::now();
+                const double elapsedMs = std::chrono::duration<double, std::milli>(t1 - t0).count();
+                if (jsonMode) {
+                    std::cout << diags.renderJson(sources, elapsedMs);
+                } else {
+                    std::cerr << diags.renderHuman(sources);
+                }
+                return 1;
+            }
+            if (policy == "warn") {
+                std::cerr << "warning: no tests matched\n";
+            }
+            std::cout << "test result: ok. 0 passed, 0 failed\n";
+            return 0;
+        }
+
+        Stria::EmitOptions opts;
+        opts.testRunner = true;
+        opts.selectedTestIndices = selected;
+        const std::string cCode = Stria::emitProgramC11(ast, strings, sema, diags, &sources, opts);
+        if (diags.hasErrors()) {
+            const auto t1 = std::chrono::steady_clock::now();
+            const double elapsedMs = std::chrono::duration<double, std::milli>(t1 - t0).count();
+            if (jsonMode) {
+                std::cout << diags.renderJson(sources, elapsedMs);
+            } else {
+                std::cerr << diags.renderHuman(sources);
+            }
+            return 1;
+        }
+
+        std::filesystem::path tmpDir;
+        std::string err;
+        if (!makeTempDir(tmpDir, err)) {
+            std::cerr << "stria test: " << err << '\n';
+            return 1;
+        }
+        const TempDirGuard guard(tmpDir);
+        const std::filesystem::path cPath = tmpDir / "tests.c";
+        const std::filesystem::path binPath = tmpDir / "tests_bin";
+        {
+            std::ofstream out(cPath, std::ios::binary);
+            out << cCode;
+            if (!out.good()) {
+                std::cerr << "stria test: failed to write '" << cPath.string() << "'\n";
+                return 1;
+            }
+        }
+
+        std::vector<std::string> ccArgs = {
+            cc,   "-std=c11",       "-O2", "-Wall", "-Wextra", "-Werror=implicit-function-declaration", cPath.string(),
+            "-o", binPath.string(),
+        };
+        for (const auto& lib : sema.externLinkLibs) {
+            if (lib != "m" && isSafeLinkLib(lib)) {
+                ccArgs.push_back("-l" + lib);
+            }
+        }
+        ccArgs.emplace_back("-lm");
+        const int ccRc = spawnAndWait(ccArgs, err);
+        if (ccRc != 0) {
+            if (!err.empty()) {
+                std::cerr << "stria test: " << err << '\n';
+            }
+            return 1;
+        }
+        const int runRc = spawnAndWait({binPath.string()}, err);
+        if (runRc < 0) {
+            std::cerr << "stria test: " << err << '\n';
+            return 1;
+        }
+        return runRc;
     }
 
     if (cmd == "dump-ast") {

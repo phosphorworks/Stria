@@ -46,6 +46,7 @@ inline constexpr TypeId kI16BeType = 26;
 inline constexpr TypeId kI32BeType = 27;
 inline constexpr TypeId kI64BeType = 28;
 inline constexpr TypeId kErrorTraceType = 29;
+inline constexpr TypeId kCStrType = 30;
 
 enum class TypeKind : uint8_t {
     Error = 0,
@@ -87,8 +88,20 @@ enum class TypeKind : uint8_t {
     Option,
     ViewSlice,
     ErrorTrace,
+    CStr,
     ErrorUnion,
     CapHandler,
+    FnType,
+};
+
+enum class ClosureKind : uint8_t {
+    Fn = 0,
+    FnMut,
+    ParFn,
+    ParFnOnce,
+    OwnFn,
+    OwnFnMut,
+    OwnFnOnce,
 };
 
 enum class ParamMode : uint8_t {
@@ -198,6 +211,16 @@ struct CapHandlerInfo
     uint32_t moduleId = 0;
 };
 
+struct FnTypeInfo
+{
+    ClosureKind kind = ClosureKind::Fn;
+    std::vector<TypeId> paramTypes;
+    std::vector<ParamMode> paramModes;
+    TypeId retType = kUnitType;
+    std::vector<uint32_t> needsCaps;
+    TypeId errorType = kErrorType;
+};
+
 struct TypeLayout
 {
     uint64_t size = 0;
@@ -249,6 +272,7 @@ public:
     TypeId internViewSlice(TypeId elem, bool isMut);
     TypeId internErrorUnion(std::vector<TypeId> variants);
     TypeId addCapHandler(CapHandlerInfo info);
+    TypeId internFnType(FnTypeInfo info);
 
     StructInfo& structInfo(TypeId id);
     const StructInfo& structInfo(TypeId id) const;
@@ -265,6 +289,7 @@ public:
     const ViewSliceInfo& viewSliceInfo(TypeId id) const;
     const ErrorUnionInfo& errorUnionInfo(TypeId id) const;
     const CapHandlerInfo& capHandlerInfo(TypeId id) const;
+    const FnTypeInfo& fnTypeInfo(TypeId id) const;
 
     const std::vector<TypeId>& allStructTypes() const
     {
@@ -294,6 +319,10 @@ public:
     {
         return m_errorUnionTypes;
     }
+    const std::vector<TypeId>& allFnTypes() const
+    {
+        return m_fnTypeIds;
+    }
 
     std::string format(TypeId id, const StringPool& strings) const;
 
@@ -313,6 +342,7 @@ private:
     std::vector<ViewSliceInfo> m_viewSlices;
     std::vector<ErrorUnionInfo> m_errorUnions;
     std::vector<CapHandlerInfo> m_capHandlers;
+    std::vector<FnTypeInfo> m_fnTypes;
 
     std::vector<TypeId> m_structTypes;
     std::vector<TypeId> m_tableTypes;
@@ -325,6 +355,7 @@ private:
     std::vector<TypeId> m_viewSliceTypes;
     std::vector<TypeId> m_errorUnionTypes;
     std::vector<TypeId> m_capHandlerTypes;
+    std::vector<TypeId> m_fnTypeIds;
 };
 
 } // namespace Stria

@@ -32,6 +32,7 @@ struct LoadedModule
     std::filesystem::path filePath;
     FileId fileId = kInvalidFile;
     NodeId fileRoot = kInvalidNode;
+    bool isStd = false;
     std::vector<ModuleImport> imports;
 };
 
