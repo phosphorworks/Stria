@@ -6,6 +6,8 @@
 #include <algorithm>
 #include <charconv>
 #include <limits>
+#include <map>
+#include <set>
 #include <string>
 #include <string_view>
 #include <unordered_set>
@@ -151,13 +153,37 @@ TypeId lookupPrimitiveType(std::string_view name)
         return kF64Type;
     if (name == "str")
         return kStrType;
+    if (name == "u16_le")
+        return kU16LeType;
+    if (name == "u32_le")
+        return kU32LeType;
+    if (name == "u64_le")
+        return kU64LeType;
+    if (name == "u16_be")
+        return kU16BeType;
+    if (name == "u32_be")
+        return kU32BeType;
+    if (name == "u64_be")
+        return kU64BeType;
+    if (name == "i16_le")
+        return kI16LeType;
+    if (name == "i32_le")
+        return kI32LeType;
+    if (name == "i64_le")
+        return kI64LeType;
+    if (name == "i16_be")
+        return kI16BeType;
+    if (name == "i32_be")
+        return kI32BeType;
+    if (name == "i64_be")
+        return kI64BeType;
     return kErrorType;
 }
 
 class Checker
 {
 public:
-    Checker(const AstPool& ast, const StringPool& strings, DiagSink& diags, SemaResult& out)
+    Checker(AstPool& ast, const StringPool& strings, DiagSink& diags, SemaResult& out)
         : m_ast(ast)
         , m_strings(strings)
         , m_diags(diags)
@@ -209,17 +235,21 @@ public:
                 case NodeKind::StructDecl: {
                     const SymId name = m_ast.names[decl];
                     if (!checkDuplicateType(name, m_ast.spans[decl])) {
-                        StructInfo info;
-                        info.name = name;
-                        info.declNode = decl;
-                        info.moduleId = modId;
-                        info.isPub = isPub;
-                        info.isLinear = (m_ast.flags[decl] & kFlagLinear) != 0;
-                        info.isView = (m_ast.flags[decl] & kFlagView) != 0;
-                        info.isFlat = hasAttr(decl, "flat");
-                        const TypeId tid = m_out.types.addStruct(std::move(info));
-                        registerModuleType(modId, name, tid, isPub);
-                        setNode(decl, tid, TargetKind::TypeName, tid);
+                        if (hasGenParams(decl)) {
+                            registerGenericType(modId, name, decl, isPub);
+                        } else {
+                            StructInfo info;
+                            info.name = name;
+                            info.declNode = decl;
+                            info.moduleId = modId;
+                            info.isPub = isPub;
+                            info.isLinear = (m_ast.flags[decl] & kFlagLinear) != 0;
+                            info.isView = (m_ast.flags[decl] & kFlagView) != 0;
+                            info.isFlat = hasAttr(decl, "flat");
+                            const TypeId tid = m_out.types.addStruct(std::move(info));
+                            registerModuleType(modId, name, tid, isPub);
+                            setNode(decl, tid, TargetKind::TypeName, tid);
+                        }
                     }
                     break;
                 }
@@ -240,25 +270,42 @@ public:
                 case NodeKind::EnumDecl: {
                     const SymId name = m_ast.names[decl];
                     if (!checkDuplicateType(name, m_ast.spans[decl])) {
-                        EnumInfo info;
-                        info.name = name;
-                        info.declNode = decl;
-                        info.moduleId = modId;
-                        info.isPub = isPub;
-                        info.isLinear = (m_ast.flags[decl] & kFlagLinear) != 0;
-                        info.isFlat = hasAttr(decl, "flat");
-                        const TypeId tid = m_out.types.addEnum(std::move(info));
-                        registerModuleType(modId, name, tid, isPub);
-                        setNode(decl, tid, TargetKind::TypeName, tid);
+                        if (hasGenParams(decl)) {
+                            registerGenericType(modId, name, decl, isPub);
+                        } else {
+                            EnumInfo info;
+                            info.name = name;
+                            info.declNode = decl;
+                            info.moduleId = modId;
+                            info.isPub = isPub;
+                            info.isLinear = (m_ast.flags[decl] & kFlagLinear) != 0;
+                            info.isFlat = hasAttr(decl, "flat");
+                            const TypeId tid = m_out.types.addEnum(std::move(info));
+                            registerModuleType(modId, name, tid, isPub);
+                            setNode(decl, tid, TargetKind::TypeName, tid);
+                        }
                     }
                     break;
                 }
                 case NodeKind::TypeDecl: {
                     const SymId name = m_ast.names[decl];
                     if (!checkDuplicateType(name, m_ast.spans[decl])) {
-                        m_modules[modId].pendingAliases[name] = decl;
-                        m_modules[modId].pendingAliasByStr[m_strings.view(name)] = name;
-                        m_modules[modId].typeIsPub[name] = isPub;
+                        if (hasGenParams(decl)) {
+                            registerGenericType(modId, name, decl, isPub);
+                        } else if ((m_ast.flags[decl] & kFlagDistinct) != 0) {
+                            DistinctInfo info;
+                            info.name = name;
+                            info.declNode = decl;
+                            info.moduleId = modId;
+                            info.isPub = isPub;
+                            const TypeId tid = m_out.types.addDistinct(std::move(info));
+                            registerModuleType(modId, name, tid, isPub);
+                            setNode(decl, tid, TargetKind::TypeName, tid);
+                        } else {
+                            m_modules[modId].pendingAliases[name] = decl;
+                            m_modules[modId].pendingAliasByStr[m_strings.view(name)] = name;
+                            m_modules[modId].typeIsPub[name] = isPub;
+                        }
                     }
                     break;
                 }
@@ -268,12 +315,19 @@ public:
             }
         }
 
-        // Resolve all type aliases across modules (dependencies first, supports forward & cross-module references).
+        // Resolve all non-generic type aliases and distinct underlying types across modules.
         for (uint32_t modId = 0; modId < m_modules.size(); ++modId) {
             m_curMod = modId;
             for (NodeId decl : m_modules[modId].topDecls) {
-                if (m_ast.kinds[decl] == NodeKind::TypeDecl) {
-                    (void)resolveAliasInModule(modId, m_ast.names[decl]);
+                if (m_ast.kinds[decl] == NodeKind::TypeDecl && !hasGenParams(decl)) {
+                    if ((m_ast.flags[decl] & kFlagDistinct) != 0) {
+                        const TypeId tid = m_out.nodeTypes[decl];
+                        if (m_out.types.kindOf(tid) == TypeKind::Distinct) {
+                            m_out.types.distinctInfo(tid).underlying = resolveType(m_ast.c[decl]);
+                        }
+                    } else {
+                        (void)resolveAliasInModule(modId, m_ast.names[decl]);
+                    }
                 }
             }
         }
@@ -366,7 +420,8 @@ public:
                 }
                 case NodeKind::ConstDecl: {
                     const SymId name = m_ast.names[decl];
-                    if (curMod().constByName.contains(name) || curMod().fnByName.contains(name)) {
+                    if (curMod().constByName.contains(name) || curMod().fnByName.contains(name)
+                        || curMod().genericFns.contains(name)) {
                         m_diags.error("E_SEMA_DUPLICATE_DECL", m_ast.spans[decl],
                                       "duplicate declaration '" + std::string(m_strings.view(name)) + "'");
                         break;
@@ -381,9 +436,19 @@ public:
                 }
                 case NodeKind::FnDecl: {
                     const SymId name = m_ast.names[decl];
-                    if (curMod().fnByName.contains(name) || curMod().constByName.contains(name)) {
+                    if (curMod().fnByName.contains(name) || curMod().constByName.contains(name)
+                        || curMod().genericFns.contains(name)) {
                         m_diags.error("E_SEMA_DUPLICATE_DECL", m_ast.spans[decl],
                                       "duplicate declaration '" + std::string(m_strings.view(name)) + "'");
+                        break;
+                    }
+                    if (hasGenParams(decl)) {
+                        if (modId == m_entryMod && m_strings.view(name) == "main") {
+                            m_diags.error("E_SEMA_MAIN_SIGNATURE", m_ast.spans[decl],
+                                          "'main' cannot have generic parameters");
+                        }
+                        GenericTemplate tmpl = extractGenericTemplate(decl, modId, (m_ast.flags[decl] & kFlagPub) != 0);
+                        curMod().genericFns[name] = std::move(tmpl);
                         break;
                     }
                     FnDeclInfo fn;
@@ -436,6 +501,17 @@ public:
             }
         }
 
+        // Validate const generic parameter declared types across all generic templates.
+        for (uint32_t modId = 0; modId < m_modules.size(); ++modId) {
+            m_curMod = modId;
+            for (const auto& [sym, tmpl] : m_modules[modId].genericTypes) {
+                validateConstGenParamTypes(tmpl);
+            }
+            for (const auto& [sym, tmpl] : m_modules[modId].genericFns) {
+                validateConstGenParamTypes(tmpl);
+            }
+        }
+
         // Expose entry module lookup tables on SemaResult for single-module consumers and tests.
         if (m_entryMod < m_modules.size()) {
             m_out.typeByName = m_modules[m_entryMod].typeByName;
@@ -444,9 +520,10 @@ public:
         }
 
         // Pass 1c: Detect cyclic value types (infinite-size struct/enum/table/tuple/array/option cycles).
-        checkTypeCycles();
+        checkTypeCycles(0);
+        const uint32_t typesAfterPass1 = m_out.types.count();
 
-        // Pass 2: Check constant initializers and function bodies in topological module order.
+        // Pass 2: Check constant initializers and non-generic function bodies.
         for (uint32_t cid = 0; cid < m_out.consts.size(); ++cid) {
             m_curMod = m_out.consts[cid].moduleId;
             const NodeId decl = m_out.consts[cid].declNode;
@@ -467,16 +544,85 @@ public:
             validateConstExpr(m_ast.b[m_out.consts[cid].declNode], visiting, folded, hasSigned);
         }
 
-        for (uint32_t fnIdx = 0; fnIdx < m_out.fns.size(); ++fnIdx) {
+        const uint32_t nonGenericFnCount = static_cast<uint32_t>(m_out.fns.size());
+        for (uint32_t fnIdx = 0; fnIdx < nonGenericFnCount; ++fnIdx) {
             if (!m_out.fns[fnIdx].hasBody) {
                 continue;
             }
             m_curMod = m_out.fns[fnIdx].moduleId;
             checkFnBody(fnIdx);
         }
+
+        // Drain monomorphized generic function bodies (checking one body can enqueue further instantiations).
+        for (size_t i = 0; i < m_pendingGenericFnBodies.size(); ++i) {
+            const PendingGenericFn item = m_pendingGenericFnBodies[i];
+            const uint32_t prevMod = m_curMod;
+            const uint32_t prevDepth = m_instDepth;
+            auto prevTypes = std::move(m_typeParamSubst);
+            auto prevConsts = std::move(m_constParamSubst);
+            m_curMod = item.moduleId;
+            m_instDepth = item.depth;
+            m_typeParamSubst = item.typeSubst;
+            m_constParamSubst = item.constSubst;
+            checkFnBody(item.fnIdx);
+            m_curMod = prevMod;
+            m_instDepth = prevDepth;
+            m_typeParamSubst = std::move(prevTypes);
+            m_constParamSubst = std::move(prevConsts);
+        }
+
+        // Re-check value-type cycles if Pass 2 or monomorphization created new generic struct/enum/distinct types.
+        if (m_out.types.count() > typesAfterPass1) {
+            checkTypeCycles(typesAfterPass1);
+        }
     }
 
 private:
+    struct GenParamInfo
+    {
+        SymId name = kInvalidSym;
+        bool isConst = false;
+        bool isLinear = false;
+        bool isErr = false;
+        NodeId constOrDefaultType = kInvalidNode;
+        std::vector<SymId> bounds;
+        Span span{};
+    };
+
+    struct GenericTemplate
+    {
+        NodeId declNode = kInvalidNode;
+        uint32_t moduleId = 0;
+        bool isPub = false;
+        std::vector<GenParamInfo> params;
+    };
+
+    struct InstKey
+    {
+        NodeId declNode = kInvalidNode;
+        std::vector<TypeId> typeArgs;
+        std::vector<uint64_t> constArgs;
+        bool operator<(const InstKey& o) const
+        {
+            if (declNode != o.declNode) {
+                return declNode < o.declNode;
+            }
+            if (typeArgs != o.typeArgs) {
+                return typeArgs < o.typeArgs;
+            }
+            return constArgs < o.constArgs;
+        }
+    };
+
+    struct PendingGenericFn
+    {
+        uint32_t fnIdx = 0;
+        uint32_t moduleId = 0;
+        uint32_t depth = 0;
+        std::unordered_map<SymId, TypeId> typeSubst;
+        std::unordered_map<SymId, uint64_t> constSubst;
+    };
+
     struct ModuleEnv
     {
         uint32_t id = 0;
@@ -489,6 +635,9 @@ private:
         std::unordered_map<SymId, NodeId> pendingAliases;
         std::unordered_map<std::string_view, SymId> pendingAliasByStr;
         std::unordered_set<SymId> resolvingAliases;
+        std::unordered_map<SymId, GenericTemplate> genericTypes;
+        std::unordered_map<std::string_view, SymId> genericTypeSymByStr;
+        std::unordered_map<SymId, GenericTemplate> genericFns;
         std::unordered_map<SymId, uint32_t> constByName;
         std::unordered_map<SymId, uint32_t> fnByName;
         std::unordered_map<SymId, uint32_t> importAliasToModId;
@@ -503,7 +652,7 @@ private:
         bool sawBreak = false;
     };
 
-    const AstPool& m_ast;
+    AstPool& m_ast;
     const StringPool& m_strings;
     DiagSink& m_diags;
     SemaResult& m_out;
@@ -511,6 +660,15 @@ private:
     std::vector<ModuleEnv> m_modules;
     uint32_t m_curMod = 0;
     uint32_t m_entryMod = 0;
+    std::unordered_map<SymId, TypeId> m_typeParamSubst;
+    std::unordered_map<SymId, uint64_t> m_constParamSubst;
+    std::map<InstKey, TypeId> m_genericTypeInsts;
+    std::set<InstKey> m_resolvingGenericAliases;
+    std::map<InstKey, uint32_t> m_genericFnInsts;
+    std::vector<PendingGenericFn> m_pendingGenericFnBodies;
+    uint32_t m_instDepth = 0;
+    static constexpr uint32_t kMaxInstDepth = 64;
+    static constexpr size_t kMaxGenericFnInsts = 4096;
 
     ModuleEnv& curMod()
     {
@@ -572,6 +730,92 @@ private:
         return m_ast.listPool[static_cast<size_t>(pos)];
     }
 
+    void ensureNodeCapacity()
+    {
+        const size_t n = m_ast.kinds.size();
+        if (m_out.nodeTypes.size() < n) {
+            m_out.nodeTypes.resize(n, kErrorType);
+            m_out.nodeTargetKinds.resize(n, TargetKind::None);
+            m_out.nodeTargets.resize(n, 0);
+        }
+    }
+
+    bool hasGenParams(NodeId decl) const
+    {
+        const uint32_t s = m_ast.a[decl];
+        const uint32_t c = m_ast.b[decl];
+        for (uint32_t i = 0; i < c; ++i) {
+            const NodeId item = listItem(s, i);
+            if (item != kInvalidNode && m_ast.kinds[item] == NodeKind::GenParam) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    GenericTemplate extractGenericTemplate(NodeId decl, uint32_t modId, bool isPub)
+    {
+        GenericTemplate tmpl;
+        tmpl.declNode = decl;
+        tmpl.moduleId = modId;
+        tmpl.isPub = isPub;
+        const uint32_t s = m_ast.a[decl];
+        const uint32_t c = m_ast.b[decl];
+        std::unordered_set<SymId> seenParams;
+        for (uint32_t i = 0; i < c; ++i) {
+            const NodeId item = listItem(s, i);
+            if (item == kInvalidNode || m_ast.kinds[item] != NodeKind::GenParam) {
+                continue;
+            }
+            const SymId pname = m_ast.names[item];
+            if (pname != kInvalidSym && !seenParams.insert(pname).second) {
+                m_diags.error("E_SEMA_DUPLICATE_GEN_PARAM", m_ast.spans[item],
+                              "duplicate generic parameter '" + std::string(m_strings.view(pname)) + "'");
+                continue;
+            }
+            GenParamInfo gp;
+            gp.name = pname;
+            gp.isConst = (m_ast.flags[item] & kFlagConst) != 0;
+            gp.isLinear = (m_ast.flags[item] & kFlagLinear) != 0;
+            gp.isErr = (m_ast.flags[item] & kFlagErr) != 0;
+            gp.constOrDefaultType = m_ast.c[item];
+            gp.span = m_ast.spans[item];
+            const uint32_t bs = m_ast.a[item];
+            const uint32_t bc = m_ast.b[item];
+            for (uint32_t j = 0; j < bc; ++j) {
+                const NodeId bNode = listItem(bs, j);
+                if (bNode != kInvalidNode && m_ast.kinds[bNode] == NodeKind::Bound) {
+                    gp.bounds.push_back(m_ast.names[bNode]);
+                }
+            }
+            tmpl.params.push_back(std::move(gp));
+        }
+        return tmpl;
+    }
+
+    void validateConstGenParamTypes(const GenericTemplate& tmpl)
+    {
+        for (const auto& gp : tmpl.params) {
+            if (!gp.isConst) {
+                continue;
+            }
+            const TypeId cty = resolveType(gp.constOrDefaultType);
+            if (cty != kErrorType && cty != kUSizeType) {
+                m_diags.error("E_SEMA_CONST_GENERIC_TYPE", gp.span,
+                              "const generic parameter '" + std::string(m_strings.view(gp.name))
+                                  + "' must have type 'usize', got '" + m_out.types.format(cty, m_strings) + "'");
+            }
+        }
+    }
+
+    void registerGenericType(uint32_t modId, SymId name, NodeId decl, bool isPub)
+    {
+        auto& env = m_modules[modId];
+        env.genericTypes[name] = extractGenericTemplate(decl, modId, isPub);
+        env.genericTypeSymByStr[m_strings.view(name)] = name;
+        env.typeIsPub[name] = isPub;
+    }
+
     void setNode(NodeId id, TypeId ty, TargetKind tk = TargetKind::None, uint32_t target = 0)
     {
         if (id == kInvalidNode || id >= m_out.nodeTypes.size()) {
@@ -599,11 +843,500 @@ private:
 
     bool checkDuplicateType(SymId name, Span sp)
     {
-        if (curMod().typeByName.contains(name) || curMod().pendingAliases.contains(name)) {
+        if (curMod().typeByName.contains(name) || curMod().pendingAliases.contains(name)
+            || curMod().genericTypes.contains(name)) {
             m_diags.error("E_SEMA_DUPLICATE_TYPE", sp, "duplicate type '" + std::string(m_strings.view(name)) + "'");
             return true;
         }
         return false;
+    }
+
+    bool evalConstGenericArg(NodeId argNode, uint64_t& valOut) const
+    {
+        if (argNode == kInvalidNode) {
+            return false;
+        }
+        if (m_ast.kinds[argNode] == NodeKind::LiteralExpr
+            && static_cast<TokenKind>(m_ast.c[argNode]) == TokenKind::IntLit) {
+            return parseConstIntMagnitude(m_strings.view(m_ast.names[argNode]), valOut);
+        }
+        if ((m_ast.kinds[argNode] == NodeKind::TypePath && m_ast.b[argNode] == 0)
+            || m_ast.kinds[argNode] == NodeKind::IdentExpr) {
+            const SymId sym = m_ast.names[argNode];
+            if (const auto it = m_constParamSubst.find(sym); it != m_constParamSubst.end()) {
+                valOut = it->second;
+                return true;
+            }
+            if (const auto cit = curMod().constByName.find(sym); cit != curMod().constByName.end()) {
+                const NodeId init = m_ast.b[m_out.consts[cit->second].declNode];
+                if (init != kInvalidNode && m_ast.kinds[init] == NodeKind::LiteralExpr
+                    && static_cast<TokenKind>(m_ast.c[init]) == TokenKind::IntLit) {
+                    return parseConstIntMagnitude(m_strings.view(m_ast.names[init]), valOut);
+                }
+            }
+        }
+        return false;
+    }
+
+    static bool isKnownBoundName(std::string_view b)
+    {
+        return b == "Plain" || b == "BitValid" || b == "ZeroValid" || b == "Affine" || b == "ArenaSafe" || b == "Flat";
+    }
+
+    void checkGenParamBounds(const GenericTemplate& tmpl, const std::vector<TypeId>& typeArgs, Span useSpan)
+    {
+        size_t ti = 0;
+        for (const auto& gp : tmpl.params) {
+            if (gp.isConst) {
+                continue;
+            }
+            if (ti >= typeArgs.size()) {
+                break;
+            }
+            const TypeId argTy = typeArgs[ti++];
+            if (argTy == kErrorType) {
+                continue;
+            }
+            if (!gp.isLinear && !gp.isErr && !m_out.types.isAffine(argTy)) {
+                m_diags.error("E_SEMA_BOUND_VIOLATION", useSpan,
+                              "type '" + m_out.types.format(argTy, m_strings)
+                                  + "' does not satisfy default 'Affine' bound (non-view, non-linear) for '"
+                                  + std::string(m_strings.view(gp.name)) + "'");
+            }
+            for (SymId bSym : gp.bounds) {
+                const std::string_view bName = m_strings.view(bSym);
+                if (!isKnownBoundName(bName)) {
+                    m_diags.error("E_SEMA_UNKNOWN_BOUND", gp.span,
+                                  "unknown generic bound '" + std::string(bName) + "'");
+                    continue;
+                }
+                if (!m_out.types.satisfiesBound(argTy, bName)) {
+                    m_diags.error("E_SEMA_BOUND_VIOLATION", useSpan,
+                                  "type '" + m_out.types.format(argTy, m_strings) + "' does not satisfy bound '"
+                                      + std::string(bName) + "' for generic parameter '"
+                                      + std::string(m_strings.view(gp.name)) + "'");
+                }
+            }
+        }
+    }
+
+    bool resolveGenericArgList(const GenericTemplate& tmpl, uint32_t argStart, uint32_t argCount, Span useSpan,
+                               std::vector<TypeId>& typeArgsOut, std::vector<uint64_t>& constArgsOut,
+                               std::vector<GenericArgDisplay>& displayOut)
+    {
+        typeArgsOut.clear();
+        constArgsOut.clear();
+        displayOut.clear();
+        if (argCount > tmpl.params.size()) {
+            m_diags.error("E_SEMA_GENERIC_ARITY", useSpan,
+                          "expected at most " + std::to_string(tmpl.params.size()) + " generic arguments, got "
+                              + std::to_string(argCount));
+            return false;
+        }
+        std::unordered_map<SymId, TypeId> resolvedTypeSubst;
+        std::unordered_map<SymId, uint64_t> resolvedConstSubst;
+        bool ok = true;
+        for (size_t i = 0; i < tmpl.params.size(); ++i) {
+            const auto& gp = tmpl.params[i];
+            if (i < argCount) {
+                const NodeId argNode = listItem(argStart, static_cast<uint32_t>(i));
+                if (gp.isConst) {
+                    uint64_t val = 0;
+                    if (!evalConstGenericArg(argNode, val)) {
+                        m_diags.error("E_SEMA_CONST_GENERIC_ARG", m_ast.spans[argNode],
+                                      "const generic argument for '" + std::string(m_strings.view(gp.name))
+                                          + "' must be a non-negative integer constant");
+                        ok = false;
+                    }
+                    constArgsOut.push_back(val);
+                    displayOut.push_back(GenericArgDisplay{true, kErrorType, val});
+                    resolvedConstSubst[gp.name] = val;
+                } else {
+                    const TypeId ty = resolveType(argNode);
+                    if (ty == kErrorType) {
+                        ok = false;
+                    }
+                    typeArgsOut.push_back(ty);
+                    displayOut.push_back(GenericArgDisplay{false, ty, 0});
+                    resolvedTypeSubst[gp.name] = ty;
+                }
+            } else if (!gp.isConst && gp.constOrDefaultType != kInvalidNode) {
+                const uint32_t prevMod = m_curMod;
+                auto prevTypes = std::move(m_typeParamSubst);
+                auto prevConsts = std::move(m_constParamSubst);
+                m_curMod = tmpl.moduleId;
+                m_typeParamSubst = resolvedTypeSubst;
+                m_constParamSubst = resolvedConstSubst;
+                const TypeId defTy = resolveType(gp.constOrDefaultType);
+                m_curMod = prevMod;
+                m_typeParamSubst = std::move(prevTypes);
+                m_constParamSubst = std::move(prevConsts);
+                typeArgsOut.push_back(defTy);
+                displayOut.push_back(GenericArgDisplay{false, defTy, 0});
+                resolvedTypeSubst[gp.name] = defTy;
+            } else {
+                m_diags.error("E_SEMA_GENERIC_ARITY", useSpan,
+                              "missing generic argument for '" + std::string(m_strings.view(gp.name)) + "'");
+                return false;
+            }
+        }
+        checkGenParamBounds(tmpl, typeArgsOut, useSpan);
+        return ok;
+    }
+
+    TypeId instantiateGenericType(const GenericTemplate& tmpl, const std::vector<TypeId>& typeArgs,
+                                  const std::vector<uint64_t>& constArgs,
+                                  const std::vector<GenericArgDisplay>& displayArgs, Span useSpan)
+    {
+        const InstKey key{tmpl.declNode, typeArgs, constArgs};
+        if (m_resolvingGenericAliases.contains(key)) {
+            m_diags.error("E_SEMA_CYCLIC_TYPE", useSpan,
+                          "cyclic generic type alias '" + std::string(m_strings.view(m_ast.names[tmpl.declNode]))
+                              + "'");
+            return kErrorType;
+        }
+        if (const auto it = m_genericTypeInsts.find(key); it != m_genericTypeInsts.end()) {
+            return it->second;
+        }
+        if (m_instDepth >= kMaxInstDepth) {
+            m_diags.error("E_SEMA_GENERIC_RECURSION", useSpan,
+                          "generic instantiation depth limit exceeded for '"
+                              + std::string(m_strings.view(m_ast.names[tmpl.declNode])) + "'");
+            return kErrorType;
+        }
+
+        std::unordered_map<SymId, TypeId> newTypeSubst;
+        std::unordered_map<SymId, uint64_t> newConstSubst;
+        size_t ti = 0;
+        size_t ci = 0;
+        for (const auto& gp : tmpl.params) {
+            if (gp.isConst) {
+                if (ci < constArgs.size()) {
+                    newConstSubst[gp.name] = constArgs[ci++];
+                }
+            } else {
+                if (ti < typeArgs.size()) {
+                    newTypeSubst[gp.name] = typeArgs[ti++];
+                }
+            }
+        }
+
+        const uint32_t prevMod = m_curMod;
+        auto prevTypes = std::move(m_typeParamSubst);
+        auto prevConsts = std::move(m_constParamSubst);
+        m_curMod = tmpl.moduleId;
+        m_typeParamSubst = std::move(newTypeSubst);
+        m_constParamSubst = std::move(newConstSubst);
+        ++m_instDepth;
+
+        TypeId result = kErrorType;
+        const NodeId decl = tmpl.declNode;
+        const SymId name = m_ast.names[decl];
+        const NodeKind dk = m_ast.kinds[decl];
+
+        if (dk == NodeKind::StructDecl) {
+            StructInfo info;
+            info.name = name;
+            info.declNode = decl;
+            info.moduleId = tmpl.moduleId;
+            info.isPub = tmpl.isPub;
+            info.isLinear = (m_ast.flags[decl] & kFlagLinear) != 0;
+            info.isView = (m_ast.flags[decl] & kFlagView) != 0;
+            info.isFlat = hasAttr(decl, "flat");
+            info.isGenericInst = true;
+            info.genericArgs = displayArgs;
+            result = m_out.types.addStruct(std::move(info));
+            m_genericTypeInsts[key] = result;
+
+            const uint32_t s = m_ast.a[decl];
+            const uint32_t c = m_ast.b[decl];
+            std::unordered_set<SymId> seen;
+            for (uint32_t i = 0; i < c; ++i) {
+                const NodeId item = listItem(s, i);
+                if (m_ast.kinds[item] != NodeKind::FieldDecl) {
+                    continue;
+                }
+                const SymId fname = m_ast.names[item];
+                if (!seen.insert(fname).second) {
+                    m_diags.error("E_SEMA_DUPLICATE_FIELD", m_ast.spans[item],
+                                  "duplicate field '" + std::string(m_strings.view(fname)) + "'");
+                    continue;
+                }
+                const TypeId fty = resolveType(m_ast.a[item]);
+                m_out.types.structInfo(result).fields.push_back(FieldInfo{fname, fty, false});
+            }
+        } else if (dk == NodeKind::EnumDecl) {
+            EnumInfo info;
+            info.name = name;
+            info.declNode = decl;
+            info.moduleId = tmpl.moduleId;
+            info.isPub = tmpl.isPub;
+            info.isLinear = (m_ast.flags[decl] & kFlagLinear) != 0;
+            info.isFlat = hasAttr(decl, "flat");
+            info.isGenericInst = true;
+            info.genericArgs = displayArgs;
+            result = m_out.types.addEnum(std::move(info));
+            m_genericTypeInsts[key] = result;
+
+            const uint32_t s = m_ast.a[decl];
+            const uint32_t c = m_ast.b[decl];
+            std::unordered_set<SymId> seen;
+            for (uint32_t i = 0; i < c; ++i) {
+                const NodeId item = listItem(s, i);
+                if (m_ast.kinds[item] != NodeKind::Variant) {
+                    continue;
+                }
+                const SymId vname = m_ast.names[item];
+                if (!seen.insert(vname).second) {
+                    m_diags.error("E_SEMA_DUPLICATE_VARIANT", m_ast.spans[item],
+                                  "duplicate variant '" + std::string(m_strings.view(vname)) + "'");
+                    continue;
+                }
+                VariantInfo vi;
+                vi.name = vname;
+                const uint32_t ps = m_ast.a[item];
+                const uint32_t pc = m_ast.b[item];
+                for (uint32_t j = 0; j < pc; ++j) {
+                    vi.payloads.push_back(resolveType(listItem(ps, j)));
+                }
+                m_out.types.enumInfo(result).variants.push_back(std::move(vi));
+            }
+        } else if (dk == NodeKind::TypeDecl) {
+            if ((m_ast.flags[decl] & kFlagDistinct) != 0) {
+                DistinctInfo info;
+                info.name = name;
+                info.declNode = decl;
+                info.moduleId = tmpl.moduleId;
+                info.isPub = tmpl.isPub;
+                info.isGenericInst = true;
+                info.genericArgs = displayArgs;
+                result = m_out.types.addDistinct(std::move(info));
+                m_genericTypeInsts[key] = result;
+                m_out.types.distinctInfo(result).underlying = resolveType(m_ast.c[decl]);
+            } else {
+                m_resolvingGenericAliases.insert(key);
+                result = resolveType(m_ast.c[decl]);
+                m_resolvingGenericAliases.erase(key);
+                m_genericTypeInsts[key] = result;
+            }
+        }
+
+        --m_instDepth;
+        m_curMod = prevMod;
+        m_typeParamSubst = std::move(prevTypes);
+        m_constParamSubst = std::move(prevConsts);
+        return result;
+    }
+
+    uint32_t instantiateGenericFn(const GenericTemplate& tmpl, const std::vector<TypeId>& typeArgs,
+                                  const std::vector<uint64_t>& constArgs, Span useSpan)
+    {
+        const InstKey key{tmpl.declNode, typeArgs, constArgs};
+        if (const auto it = m_genericFnInsts.find(key); it != m_genericFnInsts.end()) {
+            return it->second;
+        }
+        if (m_instDepth >= kMaxInstDepth || m_genericFnInsts.size() >= kMaxGenericFnInsts) {
+            m_diags.error("E_SEMA_GENERIC_RECURSION", useSpan,
+                          "generic function instantiation depth limit exceeded for '"
+                              + std::string(m_strings.view(m_ast.names[tmpl.declNode])) + "'");
+            return std::numeric_limits<uint32_t>::max();
+        }
+
+        std::unordered_map<SymId, TypeId> newTypeSubst;
+        std::unordered_map<SymId, uint64_t> newConstSubst;
+        size_t ti = 0;
+        size_t ci = 0;
+        for (const auto& gp : tmpl.params) {
+            if (gp.isConst) {
+                if (ci < constArgs.size()) {
+                    newConstSubst[gp.name] = constArgs[ci++];
+                }
+            } else {
+                if (ti < typeArgs.size()) {
+                    newTypeSubst[gp.name] = typeArgs[ti++];
+                }
+            }
+        }
+
+        const NodeId clonedDecl = cloneSubtree(m_ast, tmpl.declNode);
+        ensureNodeCapacity();
+
+        const uint32_t prevMod = m_curMod;
+        auto prevTypes = std::move(m_typeParamSubst);
+        auto prevConsts = std::move(m_constParamSubst);
+        m_curMod = tmpl.moduleId;
+        m_typeParamSubst = newTypeSubst;
+        m_constParamSubst = newConstSubst;
+        ++m_instDepth;
+
+        FnDeclInfo fn;
+        fn.name = m_ast.names[clonedDecl];
+        fn.declNode = clonedDecl;
+        fn.moduleId = tmpl.moduleId;
+        fn.isPub = tmpl.isPub;
+        fn.hasBody = m_ast.d[clonedDecl] != kInvalidNode;
+        fn.isGenericInst = true;
+        fn.returnType = (m_ast.c[clonedDecl] != kInvalidNode) ? resolveType(m_ast.c[clonedDecl]) : kUnitType;
+
+        const uint32_t s = m_ast.a[clonedDecl];
+        const uint32_t c = m_ast.b[clonedDecl];
+        for (uint32_t i = 0; i < c; ++i) {
+            const NodeId item = listItem(s, i);
+            if (m_ast.kinds[item] != NodeKind::Param) {
+                continue;
+            }
+            FnParamInfo pi;
+            pi.name = m_ast.names[item];
+            pi.type = resolveType(m_ast.a[item]);
+            const uint32_t pf = m_ast.flags[item];
+            if ((pf & kFlagInout) != 0) {
+                pi.mode = ParamMode::Inout;
+            } else if ((pf & kFlagMove) != 0) {
+                pi.mode = ParamMode::Move;
+            } else {
+                pi.mode = ParamMode::In;
+            }
+            setNode(item, pi.type);
+            fn.params.push_back(pi);
+        }
+
+        --m_instDepth;
+        m_curMod = prevMod;
+        m_typeParamSubst = std::move(prevTypes);
+        m_constParamSubst = std::move(prevConsts);
+
+        const auto fnIdx = static_cast<uint32_t>(m_out.fns.size());
+        const TypeId retTy = fn.returnType;
+        m_out.fns.push_back(std::move(fn));
+        setNode(clonedDecl, retTy, TargetKind::Fn, fnIdx);
+        m_genericFnInsts[key] = fnIdx;
+        if (m_out.fns[fnIdx].hasBody) {
+            m_pendingGenericFnBodies.push_back(PendingGenericFn{fnIdx, tmpl.moduleId, m_instDepth + 1,
+                                                                std::move(newTypeSubst), std::move(newConstSubst)});
+        }
+        return fnIdx;
+    }
+
+    void unifyPatternType(NodeId patNode, TypeId actualTy, const GenericTemplate& tmpl,
+                          std::unordered_map<SymId, TypeId>& inferredTypes,
+                          std::unordered_map<SymId, uint64_t>& inferredConsts) const
+    {
+        if (patNode == kInvalidNode || actualTy == kErrorType || actualTy == kNeverType) {
+            return;
+        }
+        auto isTypeParam = [&](SymId sym) {
+            for (const auto& gp : tmpl.params) {
+                if (!gp.isConst && gp.name == sym) {
+                    return true;
+                }
+            }
+            return false;
+        };
+        auto isConstParam = [&](SymId sym) {
+            for (const auto& gp : tmpl.params) {
+                if (gp.isConst && gp.name == sym) {
+                    return true;
+                }
+            }
+            return false;
+        };
+
+        switch (m_ast.kinds[patNode]) {
+        case NodeKind::TypePath: {
+            const SymId sym = m_ast.names[patNode];
+            const uint32_t ac = m_ast.b[patNode];
+            if (ac == 0 && isTypeParam(sym)) {
+                if (!inferredTypes.contains(sym)) {
+                    inferredTypes[sym] = actualTy;
+                }
+                return;
+            }
+            const std::string_view name = m_strings.view(sym);
+            if (name == "Option" && ac == 1 && m_out.types.kindOf(actualTy) == TypeKind::Option) {
+                unifyPatternType(listItem(m_ast.a[patNode], 0), m_out.types.optionInfo(actualTy).inner, tmpl,
+                                 inferredTypes, inferredConsts);
+                return;
+            }
+            if (ac > 0) {
+                const std::vector<GenericArgDisplay>* actualArgs = nullptr;
+                if (m_out.types.kindOf(actualTy) == TypeKind::Struct) {
+                    actualArgs = &m_out.types.structInfo(actualTy).genericArgs;
+                } else if (m_out.types.kindOf(actualTy) == TypeKind::Enum) {
+                    actualArgs = &m_out.types.enumInfo(actualTy).genericArgs;
+                } else if (m_out.types.kindOf(actualTy) == TypeKind::Distinct) {
+                    actualArgs = &m_out.types.distinctInfo(actualTy).genericArgs;
+                }
+                if (actualArgs && actualArgs->size() == ac) {
+                    for (uint32_t i = 0; i < ac; ++i) {
+                        const NodeId argPat = listItem(m_ast.a[patNode], i);
+                        if ((*actualArgs)[i].isConst) {
+                            if (argPat != kInvalidNode
+                                && (m_ast.kinds[argPat] == NodeKind::TypePath
+                                    || m_ast.kinds[argPat] == NodeKind::IdentExpr)
+                                && isConstParam(m_ast.names[argPat]) && !inferredConsts.contains(m_ast.names[argPat])) {
+                                inferredConsts[m_ast.names[argPat]] = (*actualArgs)[i].constVal;
+                            }
+                        } else {
+                            unifyPatternType(argPat, (*actualArgs)[i].typeVal, tmpl, inferredTypes, inferredConsts);
+                        }
+                    }
+                }
+            }
+            break;
+        }
+        case NodeKind::TypeTuple:
+            if (m_out.types.kindOf(actualTy) == TypeKind::Tuple) {
+                const auto& elems = m_out.types.tupleInfo(actualTy).elems;
+                const uint32_t n = std::min(m_ast.b[patNode], static_cast<uint32_t>(elems.size()));
+                for (uint32_t i = 0; i < n; ++i) {
+                    unifyPatternType(listItem(m_ast.a[patNode], i), elems[i], tmpl, inferredTypes, inferredConsts);
+                }
+            }
+            break;
+        case NodeKind::TypeArray:
+            if (m_out.types.kindOf(actualTy) == TypeKind::Array) {
+                const auto& ai = m_out.types.arrayInfo(actualTy);
+                unifyPatternType(m_ast.a[patNode], ai.elem, tmpl, inferredTypes, inferredConsts);
+                const NodeId lenNode = m_ast.b[patNode];
+                if (lenNode != kInvalidNode
+                    && (m_ast.kinds[lenNode] == NodeKind::IdentExpr || m_ast.kinds[lenNode] == NodeKind::TypePath)
+                    && isConstParam(m_ast.names[lenNode]) && !inferredConsts.contains(m_ast.names[lenNode])) {
+                    inferredConsts[m_ast.names[lenNode]] = ai.length;
+                }
+            }
+            break;
+        case NodeKind::TypeView:
+            if ((m_ast.flags[patNode] & kFlagSlice) != 0 && m_out.types.kindOf(actualTy) == TypeKind::ViewSlice) {
+                unifyPatternType(m_ast.a[patNode], m_out.types.viewSliceInfo(actualTy).elem, tmpl, inferredTypes,
+                                 inferredConsts);
+            } else {
+                unifyPatternType(m_ast.a[patNode], actualTy, tmpl, inferredTypes, inferredConsts);
+            }
+            break;
+        default:
+            break;
+        }
+    }
+
+    const GenericTemplate* lookupGenericTypeTemplate(uint32_t modId, std::string_view typeName, Span useSpan,
+                                                     bool reportMissing)
+    {
+        auto& env = m_modules[modId];
+        const auto sit = env.genericTypeSymByStr.find(typeName);
+        if (sit == env.genericTypeSymByStr.end()) {
+            if (reportMissing) {
+                m_diags.error("E_SEMA_UNKNOWN_TYPE", useSpan,
+                              "module '" + env.pathStr + "' has no generic type '" + std::string(typeName) + "'");
+            }
+            return nullptr;
+        }
+        const auto& tmpl = env.genericTypes.at(sit->second);
+        if (modId != m_curMod && !tmpl.isPub) {
+            m_diags.error("E_SEMA_PRIVATE_ITEM", useSpan,
+                          "type '" + std::string(typeName) + "' in module '" + env.pathStr + "' is private",
+                          "mark the declaration `pub` to export it");
+        }
+        return &tmpl;
     }
 
     TypeId resolveAliasInModule(uint32_t modId, SymId name)
@@ -657,10 +1390,12 @@ private:
         return targetEnv.typeByName[sym];
     }
 
-    void checkTypeCycles()
+    void checkTypeCycles(uint32_t minTypeId)
     {
         // 0 = unvisited, 1 = visiting, 2 = done
         std::vector<uint8_t> color(m_out.types.count(), 0);
+        // Mark types already checked in earlier pass as done if starting an incremental pass?
+        // Only skip starting roots < minTypeId; cycles among new types are still traced cleanly.
         auto dfs = [&](auto&& self, TypeId tid, Span originSpan) -> bool {
             if (tid == kErrorType || tid >= color.size()) {
                 return false;
@@ -737,6 +1472,15 @@ private:
                     return true;
                 }
                 break;
+            case TypeKind::Distinct: {
+                const auto& d = m_out.types.distinctInfo(tid);
+                const Span sp = (d.declNode != kInvalidNode) ? m_ast.spans[d.declNode] : originSpan;
+                if (self(self, d.underlying, sp)) {
+                    color[tid] = 2;
+                    return true;
+                }
+                break;
+            }
             default:
                 break;
             }
@@ -745,15 +1489,31 @@ private:
         };
 
         for (TypeId tid : m_out.types.allStructTypes()) {
+            if (tid < minTypeId) {
+                continue;
+            }
             const NodeId dn = m_out.types.structInfo(tid).declNode;
             (void)dfs(dfs, tid, dn != kInvalidNode ? m_ast.spans[dn] : Span{});
         }
         for (TypeId tid : m_out.types.allEnumTypes()) {
+            if (tid < minTypeId) {
+                continue;
+            }
             const NodeId dn = m_out.types.enumInfo(tid).declNode;
             (void)dfs(dfs, tid, dn != kInvalidNode ? m_ast.spans[dn] : Span{});
         }
         for (TypeId tid : m_out.types.allTableTypes()) {
+            if (tid < minTypeId) {
+                continue;
+            }
             const NodeId dn = m_out.types.tableInfo(tid).declNode;
+            (void)dfs(dfs, tid, dn != kInvalidNode ? m_ast.spans[dn] : Span{});
+        }
+        for (TypeId tid : m_out.types.allDistinctTypes()) {
+            if (tid < minTypeId) {
+                continue;
+            }
+            const NodeId dn = m_out.types.distinctInfo(tid).declNode;
             (void)dfs(dfs, tid, dn != kInvalidNode ? m_ast.spans[dn] : Span{});
         }
     }
@@ -910,19 +1670,31 @@ private:
         case NodeKind::TypePath: {
             const SymId sym = m_ast.names[node];
             const std::string_view name = m_strings.view(sym);
+            const uint32_t argStart = m_ast.a[node];
+            const uint32_t argCount = m_ast.b[node];
+            if (const auto tpit = m_typeParamSubst.find(sym); tpit != m_typeParamSubst.end()) {
+                if (argCount > 0) {
+                    m_diags.error("E_SEMA_GENERIC_ARITY", m_ast.spans[node],
+                                  "type parameter '" + std::string(name) + "' takes no generic arguments");
+                }
+                setNode(node, tpit->second, TargetKind::TypeName, tpit->second);
+                return tpit->second;
+            }
             const TypeId prim = lookupPrimitiveType(name);
             if (prim != kErrorType) {
+                if (argCount > 0) {
+                    m_diags.error("E_SEMA_GENERIC_ARITY", m_ast.spans[node],
+                                  "primitive type '" + std::string(name) + "' takes no generic arguments");
+                }
                 setNode(node, prim);
                 return prim;
             }
             if (name == "Option") {
-                const uint32_t s = m_ast.a[node];
-                const uint32_t c = m_ast.b[node];
-                if (c != 1) {
+                if (argCount != 1) {
                     m_diags.error("E_SEMA_GENERIC_ARITY", m_ast.spans[node], "'Option' requires 1 type argument");
                     return kErrorType;
                 }
-                const TypeId inner = resolveType(listItem(s, 0));
+                const TypeId inner = resolveType(listItem(argStart, 0));
                 const TypeId opt = (inner == kErrorType) ? kErrorType : m_out.types.internOption(inner);
                 setNode(node, opt);
                 return opt;
@@ -931,19 +1703,55 @@ private:
                 const std::string_view alias = name.substr(0, dot);
                 const std::string_view tname = name.substr(dot + 1);
                 if (const auto ait = curMod().importAliasByStr.find(alias); ait != curMod().importAliasByStr.end()) {
-                    const TypeId tid = lookupImportedType(ait->second, tname, m_ast.spans[node]);
+                    const uint32_t targetModId = ait->second;
+                    if (const GenericTemplate* tmpl =
+                            lookupGenericTypeTemplate(targetModId, tname, m_ast.spans[node], /*reportMissing=*/false)) {
+                        std::vector<TypeId> tArgs;
+                        std::vector<uint64_t> cArgs;
+                        std::vector<GenericArgDisplay> disp;
+                        if (!resolveGenericArgList(*tmpl, argStart, argCount, m_ast.spans[node], tArgs, cArgs, disp)) {
+                            return kErrorType;
+                        }
+                        const TypeId tid = instantiateGenericType(*tmpl, tArgs, cArgs, disp, m_ast.spans[node]);
+                        setNode(node, tid, TargetKind::TypeName, tid);
+                        return tid;
+                    }
+                    const TypeId tid = lookupImportedType(targetModId, tname, m_ast.spans[node]);
+                    if (tid != kErrorType && argCount > 0) {
+                        m_diags.error("E_SEMA_GENERIC_ARITY", m_ast.spans[node],
+                                      "type '" + std::string(name) + "' takes no generic arguments");
+                    }
                     setNode(node, tid, TargetKind::TypeName, tid);
                     return tid;
                 }
                 m_diags.error("E_SEMA_UNKNOWN_TYPE", m_ast.spans[node], "unknown type '" + std::string(name) + "'");
                 return kErrorType;
             }
+            if (const auto git = curMod().genericTypes.find(sym); git != curMod().genericTypes.end()) {
+                std::vector<TypeId> tArgs;
+                std::vector<uint64_t> cArgs;
+                std::vector<GenericArgDisplay> disp;
+                if (!resolveGenericArgList(git->second, argStart, argCount, m_ast.spans[node], tArgs, cArgs, disp)) {
+                    return kErrorType;
+                }
+                const TypeId tid = instantiateGenericType(git->second, tArgs, cArgs, disp, m_ast.spans[node]);
+                setNode(node, tid, TargetKind::TypeName, tid);
+                return tid;
+            }
             if (const auto it = curMod().typeByName.find(sym); it != curMod().typeByName.end()) {
+                if (argCount > 0) {
+                    m_diags.error("E_SEMA_GENERIC_ARITY", m_ast.spans[node],
+                                  "type '" + std::string(name) + "' takes no generic arguments");
+                }
                 setNode(node, it->second, TargetKind::TypeName, it->second);
                 return it->second;
             }
             if (curMod().pendingAliases.contains(sym)) {
                 const TypeId tid = resolveAliasInModule(m_curMod, sym);
+                if (tid != kErrorType && argCount > 0) {
+                    m_diags.error("E_SEMA_GENERIC_ARITY", m_ast.spans[node],
+                                  "type '" + std::string(name) + "' takes no generic arguments");
+                }
                 setNode(node, tid, TargetKind::TypeName, tid);
                 return tid;
             }
@@ -970,8 +1778,7 @@ private:
             const TypeId elem = resolveType(m_ast.a[node]);
             const NodeId lenNode = m_ast.b[node];
             uint64_t len = 0;
-            if (lenNode != kInvalidNode && m_ast.kinds[lenNode] == NodeKind::LiteralExpr
-                && parseDecimalU64(m_strings.view(m_ast.names[lenNode]), len)) {
+            if (evalConstGenericArg(lenNode, len)) {
                 const TypeId tid = (elem == kErrorType) ? kErrorType : m_out.types.internArray(elem, len);
                 setNode(node, tid);
                 return tid;
@@ -1694,13 +2501,20 @@ private:
                 setNode(id, m_out.locals[lid].type, TargetKind::Local, lid);
                 return m_out.locals[lid].type;
             }
+            if (const auto cpit = m_constParamSubst.find(name); cpit != m_constParamSubst.end()) {
+                const auto idx = static_cast<uint32_t>(m_out.constParamValues.size());
+                m_out.constParamValues.push_back(cpit->second);
+                setNode(id, kUSizeType, TargetKind::ConstParam, idx);
+                return kUSizeType;
+            }
             if (const auto cit = curMod().constByName.find(name); cit != curMod().constByName.end()) {
                 const TypeId ty = m_out.consts[cit->second].type;
                 setNode(id, ty, TargetKind::Const, cit->second);
                 return ty;
             }
             const std::string_view sv = m_strings.view(name);
-            if (curMod().fnByName.contains(name) || curMod().typeByName.contains(name)
+            if (curMod().fnByName.contains(name) || curMod().genericFns.contains(name)
+                || curMod().typeByName.contains(name) || curMod().genericTypes.contains(name)
                 || curMod().importAliasToModId.contains(name) || sv == "io" || sv == "Table" || sv == "Option"
                 || lookupPrimitiveType(sv) != kErrorType) {
                 m_diags.error("E_SEMA_NOT_A_VALUE", m_ast.spans[id],
@@ -1944,7 +2758,7 @@ private:
             return tid;
         }
         case NodeKind::StructLitExpr:
-            return checkStructLit(id);
+            return checkStructLit(id, expected);
         case NodeKind::FieldExpr:
             return checkFieldExpr(id, expected, allowTableColAccess, allowTempTableCol);
         case NodeKind::TupleIndexExpr: {
@@ -2020,16 +2834,11 @@ private:
         case NodeKind::CallExpr:
             return checkCallExpr(id, expected);
         case NodeKind::GenericApplyExpr: {
-            const NodeId base = m_ast.c[id];
-            if (base != kInvalidNode && m_ast.kinds[base] == NodeKind::IdentExpr
-                && m_strings.view(m_ast.names[base]) == "Option" && m_ast.b[id] == 1) {
-                const TypeId inner = resolveType(listItem(m_ast.a[id], 0));
-                const TypeId opt = (inner == kErrorType) ? kErrorType : m_out.types.internOption(inner);
-                setNode(id, opt, TargetKind::TypeName, opt);
-                return opt;
+            const TypeId tid = resolveGenericTypeApply(id, /*reportErrors=*/true);
+            if (tid != kErrorType) {
+                setNode(id, tid, TargetKind::TypeName, tid);
+                return tid;
             }
-            m_diags.error("E_SEMA_UNSUPPORTED_GENERIC", m_ast.spans[id],
-                          "generic application is only supported on Option.[T] in Stage 0 Milestone 2");
             return kErrorType;
         }
         default:
@@ -2104,9 +2913,14 @@ private:
         if (checkTy != kNeverType && checkTy != kErrorType) {
             if (isCmp) {
                 if (op == TokenKind::EqEq || op == TokenKind::BangEq) {
-                    const bool isUnitEnum = (m_out.types.kindOf(checkTy) == TypeKind::Enum && !enumHasPayload(checkTy));
-                    if (!m_out.types.isNumeric(checkTy) && checkTy != kBoolType && checkTy != kStrType && !isUnitEnum) {
-                        const std::string hint = (m_out.types.kindOf(checkTy) == TypeKind::Enum)
+                    TypeId eqTy = checkTy;
+                    while (m_out.types.kindOf(eqTy) == TypeKind::Distinct) {
+                        eqTy = m_out.types.distinctInfo(eqTy).underlying;
+                    }
+                    const bool isUnitEnum = (m_out.types.kindOf(eqTy) == TypeKind::Enum && !enumHasPayload(eqTy));
+                    if (!m_out.types.isNumeric(eqTy) && !m_out.types.isEndianInt(eqTy) && eqTy != kBoolType
+                        && eqTy != kStrType && !isUnitEnum) {
+                        const std::string hint = (m_out.types.kindOf(eqTy) == TypeKind::Enum)
                             ? "use `match` to inspect payload enum variants"
                             : "";
                         m_diags.error("E_SEMA_BINARY_OP", m_ast.spans[id],
@@ -2145,16 +2959,90 @@ private:
         return resTy;
     }
 
-    TypeId checkStructLit(NodeId id)
+    TypeId resolveGenericTypeApply(NodeId id, bool reportErrors)
+    {
+        const NodeId base = m_ast.c[id];
+        const uint32_t argStart = m_ast.a[id];
+        const uint32_t argCount = m_ast.b[id];
+        if (base != kInvalidNode && m_ast.kinds[base] == NodeKind::IdentExpr) {
+            const SymId bsym = m_ast.names[base];
+            const std::string_view bname = m_strings.view(bsym);
+            if (bname == "Option") {
+                if (argCount != 1) {
+                    if (reportErrors) {
+                        m_diags.error("E_SEMA_GENERIC_ARITY", m_ast.spans[id], "'Option' requires 1 type argument");
+                    }
+                    return kErrorType;
+                }
+                const TypeId inner = resolveType(listItem(argStart, 0));
+                return (inner == kErrorType) ? kErrorType : m_out.types.internOption(inner);
+            }
+            if (const auto git = curMod().genericTypes.find(bsym); git != curMod().genericTypes.end()) {
+                std::vector<TypeId> tArgs;
+                std::vector<uint64_t> cArgs;
+                std::vector<GenericArgDisplay> disp;
+                if (!resolveGenericArgList(git->second, argStart, argCount, m_ast.spans[id], tArgs, cArgs, disp)) {
+                    return kErrorType;
+                }
+                return instantiateGenericType(git->second, tArgs, cArgs, disp, m_ast.spans[id]);
+            }
+        } else if (base != kInvalidNode && m_ast.kinds[base] == NodeKind::FieldExpr) {
+            const NodeId modNode = m_ast.a[base];
+            if (modNode != kInvalidNode && m_ast.kinds[modNode] == NodeKind::IdentExpr) {
+                if (const auto ait = curMod().importAliasToModId.find(m_ast.names[modNode]);
+                    ait != curMod().importAliasToModId.end()) {
+                    setNode(modNode, kUnitType, TargetKind::ModuleAlias, ait->second);
+                    const std::string_view tname = m_strings.view(m_ast.names[base]);
+                    if (const GenericTemplate* tmpl =
+                            lookupGenericTypeTemplate(ait->second, tname, m_ast.spans[base], reportErrors)) {
+                        std::vector<TypeId> tArgs;
+                        std::vector<uint64_t> cArgs;
+                        std::vector<GenericArgDisplay> disp;
+                        if (!resolveGenericArgList(*tmpl, argStart, argCount, m_ast.spans[id], tArgs, cArgs, disp)) {
+                            return kErrorType;
+                        }
+                        return instantiateGenericType(*tmpl, tArgs, cArgs, disp, m_ast.spans[id]);
+                    }
+                    return kErrorType;
+                }
+            }
+        }
+        if (reportErrors) {
+            m_diags.error("E_SEMA_UNSUPPORTED_GENERIC", m_ast.spans[id], "unknown generic type application");
+        }
+        return kErrorType;
+    }
+
+    TypeId checkStructLit(NodeId id, TypeId expected)
     {
         const NodeId pathNode = m_ast.c[id];
         TypeId ty = kErrorType;
         bool reportedLookupError = false;
-        if (pathNode != kInvalidNode && m_ast.kinds[pathNode] == NodeKind::IdentExpr) {
-            const auto it = curMod().typeByName.find(m_ast.names[pathNode]);
-            if (it != curMod().typeByName.end()) {
+        if (pathNode != kInvalidNode && m_ast.kinds[pathNode] == NodeKind::GenericApplyExpr) {
+            ty = resolveGenericTypeApply(pathNode, /*reportErrors=*/true);
+            setNode(pathNode, ty, TargetKind::TypeName, ty);
+            if (ty == kErrorType) {
+                reportedLookupError = true;
+            }
+        } else if (pathNode != kInvalidNode && m_ast.kinds[pathNode] == NodeKind::IdentExpr) {
+            const SymId psym = m_ast.names[pathNode];
+            if (const auto tpit = m_typeParamSubst.find(psym); tpit != m_typeParamSubst.end()) {
+                ty = tpit->second;
+                setNode(pathNode, ty, TargetKind::TypeName, ty);
+            } else if (const auto it = curMod().typeByName.find(psym); it != curMod().typeByName.end()) {
                 ty = it->second;
                 setNode(pathNode, ty, TargetKind::TypeName, ty);
+            } else if (const auto git = curMod().genericTypes.find(psym); git != curMod().genericTypes.end()) {
+                if (m_out.types.kindOf(expected) == TypeKind::Struct
+                    && m_out.types.structInfo(expected).declNode == git->second.declNode) {
+                    ty = expected;
+                    setNode(pathNode, ty, TargetKind::TypeName, ty);
+                } else {
+                    m_diags.error("E_SEMA_INFER_GENERIC", m_ast.spans[pathNode],
+                                  "cannot infer generic arguments for struct '" + std::string(m_strings.view(psym))
+                                      + "'; write `" + std::string(m_strings.view(psym)) + ".[...].{ ... }`");
+                    reportedLookupError = true;
+                }
             }
         } else if (pathNode != kInvalidNode && m_ast.kinds[pathNode] == NodeKind::FieldExpr) {
             const NodeId modNode = m_ast.a[pathNode];
@@ -2162,10 +3050,25 @@ private:
                 if (const auto ait = curMod().importAliasToModId.find(m_ast.names[modNode]);
                     ait != curMod().importAliasToModId.end()) {
                     setNode(modNode, kUnitType, TargetKind::ModuleAlias, ait->second);
-                    ty = lookupImportedType(ait->second, m_strings.view(m_ast.names[pathNode]), m_ast.spans[pathNode]);
-                    setNode(pathNode, ty, TargetKind::TypeName, ty);
-                    if (ty == kErrorType) {
-                        reportedLookupError = true;
+                    const std::string_view tname = m_strings.view(m_ast.names[pathNode]);
+                    if (const GenericTemplate* tmpl = lookupGenericTypeTemplate(
+                            ait->second, tname, m_ast.spans[pathNode], /*reportMissing=*/false)) {
+                        if (m_out.types.kindOf(expected) == TypeKind::Struct
+                            && m_out.types.structInfo(expected).declNode == tmpl->declNode) {
+                            ty = expected;
+                            setNode(pathNode, ty, TargetKind::TypeName, ty);
+                        } else {
+                            m_diags.error("E_SEMA_INFER_GENERIC", m_ast.spans[pathNode],
+                                          "cannot infer generic arguments for imported struct '" + std::string(tname)
+                                              + "'; specify `.[...]`");
+                            reportedLookupError = true;
+                        }
+                    } else {
+                        ty = lookupImportedType(ait->second, tname, m_ast.spans[pathNode]);
+                        setNode(pathNode, ty, TargetKind::TypeName, ty);
+                        if (ty == kErrorType) {
+                            reportedLookupError = true;
+                        }
                     }
                 }
             }
@@ -2177,7 +3080,7 @@ private:
             }
             return kErrorType;
         }
-        const std::vector<FieldInfo>& fields =
+        const std::vector<FieldInfo> fields =
             (tk == TypeKind::Struct) ? m_out.types.structInfo(ty).fields : m_out.types.tableInfo(ty).cols;
 
         const uint32_t s = m_ast.a[id];
@@ -2192,14 +3095,16 @@ private:
                               "duplicate initializer for field '" + std::string(m_strings.view(fname)) + "'");
                 continue;
             }
-            const FieldInfo* found = nullptr;
+            bool foundField = false;
+            TypeId fieldType = kErrorType;
             for (const auto& f : fields) {
                 if (f.name == fname) {
-                    found = &f;
+                    foundField = true;
+                    fieldType = f.type;
                     break;
                 }
             }
-            if (!found) {
+            if (!foundField) {
                 m_diags.error("E_SEMA_UNKNOWN_FIELD", m_ast.spans[fi],
                               "type '" + m_out.types.format(ty, m_strings) + "' has no field '"
                                   + std::string(m_strings.view(fname)) + "'");
@@ -2207,13 +3112,13 @@ private:
                 continue;
             }
             const NodeId val = m_ast.a[fi];
-            const TypeId vt = checkExpr(val, found->type);
+            const TypeId vt = checkExpr(val, fieldType);
             if (vt == kNeverType) {
                 diverged = true;
             }
-            checkAssignable(found->type, vt, m_ast.spans[val], "field initializer");
+            checkAssignable(fieldType, vt, m_ast.spans[val], "field initializer");
             consumeValueIfAffine(val);
-            setNode(fi, found->type);
+            setNode(fi, fieldType);
         }
 
         const bool zeroed = (m_ast.flags[id] & kFlagZeroed) != 0;
@@ -2223,6 +3128,15 @@ private:
                     m_diags.error("E_SEMA_MISSING_FIELD", m_ast.spans[id],
                                   "missing field '" + std::string(m_strings.view(f.name)) + "' in '"
                                       + m_out.types.format(ty, m_strings) + "' literal");
+                }
+            }
+        } else {
+            for (const auto& f : fields) {
+                if (!provided.contains(f.name) && !m_out.types.isZeroValid(f.type)) {
+                    m_diags.error("E_SEMA_NOT_ZERO_VALID", m_ast.spans[id],
+                                  "omitted field '" + std::string(m_strings.view(f.name)) + "' of type '"
+                                      + m_out.types.format(f.type, m_strings)
+                                      + "' does not satisfy 'ZeroValid' for `..zeroed`");
                 }
             }
         }
@@ -2252,11 +3166,36 @@ private:
             }
         }
         if (base != kInvalidNode && m_ast.kinds[base] == NodeKind::GenericApplyExpr) {
-            const TypeId opt = checkExpr(base, expected);
-            if (m_out.types.kindOf(opt) == TypeKind::Option && fname == "None") {
-                setNode(id, opt, TargetKind::OptionNone, opt);
-                return opt;
+            const TypeId genTy = resolveGenericTypeApply(base, /*reportErrors=*/true);
+            setNode(base, genTy, TargetKind::TypeName, genTy);
+            if (genTy == kErrorType) {
+                return kErrorType;
             }
+            if (m_out.types.kindOf(genTy) == TypeKind::Option && fname == "None") {
+                setNode(id, genTy, TargetKind::OptionNone, genTy);
+                return genTy;
+            }
+            if (m_out.types.kindOf(genTy) == TypeKind::Enum) {
+                const auto& ei = m_out.types.enumInfo(genTy);
+                for (uint32_t i = 0; i < ei.variants.size(); ++i) {
+                    if (ei.variants[i].name == field) {
+                        if (!ei.variants[i].payloads.empty()) {
+                            m_diags.error("E_SEMA_VARIANT_ARITY", m_ast.spans[id],
+                                          "variant '" + std::string(fname) + "' requires payload arguments");
+                        }
+                        setNode(id, genTy, TargetKind::EnumVariant, i);
+                        return genTy;
+                    }
+                }
+                m_diags.error("E_SEMA_UNKNOWN_VARIANT", m_ast.spans[id],
+                              "enum '" + m_out.types.format(genTy, m_strings) + "' has no variant '"
+                                  + std::string(fname) + "'");
+                return kErrorType;
+            }
+            m_diags.error("E_SEMA_NO_FIELD", m_ast.spans[id],
+                          "type '" + m_out.types.format(genTy, m_strings) + "' has no static member '"
+                              + std::string(fname) + "'");
+            return kErrorType;
         }
 
         // Imported module member: `alias.CONST` (only when not shadowed by a local binding)
@@ -2278,7 +3217,8 @@ private:
                     setNode(id, ci.type, TargetKind::Const, cid);
                     return ci.type;
                 }
-                if (targetEnv.fnByName.contains(field) || targetEnv.typeByName.contains(field)) {
+                if (targetEnv.fnByName.contains(field) || targetEnv.typeByName.contains(field)
+                    || targetEnv.genericFns.contains(field) || targetEnv.genericTypes.contains(field)) {
                     m_diags.error("E_SEMA_NOT_A_VALUE", m_ast.spans[id],
                                   "'" + std::string(m_strings.view(m_ast.names[base])) + "." + std::string(fname)
                                       + "' is a type or function, not a value");
@@ -2405,11 +3345,356 @@ private:
         return kErrorType;
     }
 
+    TypeId checkDistinctCall(NodeId callId, TypeId distTy, std::string_view mname, uint32_t s, uint32_t c)
+    {
+        const TypeId underlying = m_out.types.distinctInfo(distTy).underlying;
+        const std::string tname(m_strings.view(m_out.types.distinctInfo(distTy).name));
+        if (mname == "new") {
+            if (c != 1) {
+                m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[callId], "'" + tname + ".new' takes 1 argument");
+                return distTy;
+            }
+            const NodeId argExpr = m_ast.a[listItem(s, 0)];
+            const TypeId at = checkExpr(argExpr, underlying);
+            checkAssignable(underlying, at, m_ast.spans[argExpr], "'" + tname + ".new' argument");
+            consumeValueIfAffine(argExpr);
+            const TypeId res = (at == kNeverType) ? kNeverType : distTy;
+            setNode(callId, res, TargetKind::DistinctNew, distTy);
+            return res;
+        }
+        if (mname == "raw") {
+            if (c != 1) {
+                m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[callId], "'" + tname + ".raw' takes 1 argument");
+                return underlying;
+            }
+            const NodeId argExpr = m_ast.a[listItem(s, 0)];
+            const TypeId at = checkExpr(argExpr, distTy);
+            checkAssignable(distTy, at, m_ast.spans[argExpr], "'" + tname + ".raw' argument");
+            consumeValueIfAffine(argExpr);
+            const TypeId res = (at == kNeverType) ? kNeverType : underlying;
+            setNode(callId, res, TargetKind::DistinctRaw, distTy);
+            return res;
+        }
+        m_diags.error("E_SEMA_UNKNOWN_FN", m_ast.spans[callId],
+                      "distinct type '" + tname + "' has no function '" + std::string(mname)
+                          + "' (use `.new` or `.raw`)");
+        for (uint32_t i = 0; i < c; ++i) {
+            (void)checkExpr(m_ast.a[listItem(s, i)], kErrorType);
+        }
+        return kErrorType;
+    }
+
+    TypeId checkGenericFnCall(NodeId callId, NodeId calleeNode, const GenericTemplate& tmpl, uint32_t argStart,
+                              uint32_t argCount, TypeId expected, bool hasExplicitArgs, uint32_t genArgStart,
+                              uint32_t genArgCount)
+    {
+        const SymId fnName = m_ast.names[tmpl.declNode];
+        if (tmpl.moduleId != m_curMod && !tmpl.isPub) {
+            m_diags.error("E_SEMA_PRIVATE_ITEM", m_ast.spans[calleeNode],
+                          "function '" + std::string(m_strings.view(fnName)) + "' in module '"
+                              + m_modules[tmpl.moduleId].pathStr + "' is private",
+                          "mark the declaration `pub` to export it");
+        }
+
+        if (hasExplicitArgs) {
+            std::vector<TypeId> tArgs;
+            std::vector<uint64_t> cArgs;
+            std::vector<GenericArgDisplay> disp;
+            if (!resolveGenericArgList(tmpl, genArgStart, genArgCount, m_ast.spans[calleeNode], tArgs, cArgs, disp)) {
+                for (uint32_t i = 0; i < argCount; ++i) {
+                    (void)checkExpr(m_ast.a[listItem(argStart, i)], kErrorType);
+                }
+                return kErrorType;
+            }
+            const uint32_t fnIdx = instantiateGenericFn(tmpl, tArgs, cArgs, m_ast.spans[calleeNode]);
+            if (fnIdx == std::numeric_limits<uint32_t>::max()) {
+                for (uint32_t i = 0; i < argCount; ++i) {
+                    (void)checkExpr(m_ast.a[listItem(argStart, i)], kErrorType);
+                }
+                return kErrorType;
+            }
+            const bool hasBody = m_out.fns[fnIdx].hasBody;
+            const TypeId retTy = m_out.fns[fnIdx].returnType;
+            const std::vector<FnParamInfo> params = m_out.fns[fnIdx].params;
+            if (!hasBody) {
+                m_diags.error("E_SEMA_EXTERN_FN_UNSUPPORTED", m_ast.spans[calleeNode],
+                              "function '" + std::string(m_strings.view(fnName)) + "' has no body");
+            }
+            setNode(calleeNode, retTy, TargetKind::Fn, fnIdx);
+            const bool argDiverged = checkCallArguments(callId, params, argStart, argCount);
+            const TypeId res = argDiverged ? kNeverType : retTy;
+            setNode(callId, res, TargetKind::Fn, fnIdx);
+            return res;
+        }
+
+        // Implicit type inference: collect AST param nodes and modes from template decl.
+        std::vector<NodeId> paramNodes;
+        const uint32_t ps = m_ast.a[tmpl.declNode];
+        const uint32_t pc = m_ast.b[tmpl.declNode];
+        for (uint32_t i = 0; i < pc; ++i) {
+            const NodeId item = listItem(ps, i);
+            if (item != kInvalidNode && m_ast.kinds[item] == NodeKind::Param) {
+                paramNodes.push_back(item);
+            }
+        }
+        if (argCount != paramNodes.size()) {
+            m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[callId],
+                          "expected " + std::to_string(paramNodes.size()) + " arguments, got "
+                              + std::to_string(argCount));
+        }
+
+        std::unordered_set<uint32_t> readRoots;
+        std::unordered_set<uint32_t> mutRoots;
+        bool anyDiverged = false;
+        const uint32_t n = std::min(argCount, static_cast<uint32_t>(paramNodes.size()));
+        std::vector<TypeId> argTypes(n, kErrorType);
+
+        for (uint32_t i = 0; i < n; ++i) {
+            const NodeId argNode = listItem(argStart, i);
+            const NodeId argExpr = m_ast.a[argNode];
+            const bool argInout = (m_ast.flags[argNode] & kFlagInout) != 0;
+            const NodeId pNode = paramNodes[i];
+            const bool paramIsInout = (m_ast.flags[pNode] & kFlagInout) != 0;
+
+            m_callArgTrackers.push_back(CallArgTracker{m_out.locals.size(), {}});
+            if (paramIsInout) {
+                if (!argInout) {
+                    m_diags.error("E_SEMA_INOUT_REQUIRED", m_ast.spans[argNode],
+                                  "argument for 'inout' parameter '" + std::string(m_strings.view(m_ast.names[pNode]))
+                                      + "' must be prefixed with `inout`");
+                }
+                const TypeId at = checkExpr(argExpr, kErrorType);
+                const auto argLocals = std::move(m_callArgTrackers.back().locals);
+                m_callArgTrackers.pop_back();
+                argTypes[i] = at;
+                if (at == kNeverType) {
+                    anyDiverged = true;
+                }
+                const uint32_t lid = checkMutablePlace(argExpr);
+                recordMutatedLocal(lid);
+                if (lid != 0) {
+                    if (mutRoots.contains(lid) || readRoots.contains(lid)) {
+                        m_diags.error("E_SEMA_ALIAS_CONFLICT", m_ast.spans[argNode],
+                                      "conflicting 'inout' borrow of '"
+                                          + std::string(m_strings.view(m_out.locals[lid].name)) + "' in the same call");
+                    }
+                    mutRoots.insert(lid);
+                }
+                for (uint32_t rl : argLocals) {
+                    if (rl == lid) {
+                        continue;
+                    }
+                    if (mutRoots.contains(rl)) {
+                        m_diags.error("E_SEMA_ALIAS_CONFLICT", m_ast.spans[argNode],
+                                      "cannot read '" + std::string(m_strings.view(m_out.locals[rl].name))
+                                          + "' while it is borrowed 'inout' in the same call");
+                    }
+                    readRoots.insert(rl);
+                }
+            } else {
+                if (argInout) {
+                    m_diags.error("E_SEMA_INOUT_UNEXPECTED", m_ast.spans[argNode],
+                                  "parameter '" + std::string(m_strings.view(m_ast.names[pNode])) + "' is not 'inout'");
+                }
+                const TypeId at = checkExpr(argExpr, kErrorType);
+                const auto argLocals = std::move(m_callArgTrackers.back().locals);
+                m_callArgTrackers.pop_back();
+                argTypes[i] = at;
+                if (at == kNeverType) {
+                    anyDiverged = true;
+                }
+                for (uint32_t rl : argLocals) {
+                    if (mutRoots.contains(rl)) {
+                        m_diags.error("E_SEMA_ALIAS_CONFLICT", m_ast.spans[argNode],
+                                      "cannot read '" + std::string(m_strings.view(m_out.locals[rl].name))
+                                          + "' while it is borrowed 'inout' in the same call");
+                    }
+                    readRoots.insert(rl);
+                }
+                consumeValueIfAffine(argExpr);
+            }
+        }
+        for (uint32_t i = n; i < argCount; ++i) {
+            (void)checkExpr(m_ast.a[listItem(argStart, i)], kErrorType);
+        }
+
+        std::unordered_map<SymId, TypeId> inferredTypes;
+        std::unordered_map<SymId, uint64_t> inferredConsts;
+        for (uint32_t i = 0; i < n; ++i) {
+            unifyPatternType(m_ast.a[paramNodes[i]], argTypes[i], tmpl, inferredTypes, inferredConsts);
+        }
+        if (m_ast.c[tmpl.declNode] != kInvalidNode && expected != kErrorType) {
+            unifyPatternType(m_ast.c[tmpl.declNode], expected, tmpl, inferredTypes, inferredConsts);
+        }
+
+        std::vector<TypeId> tArgs;
+        std::vector<uint64_t> cArgs;
+        std::unordered_map<SymId, TypeId> resolvedTSubst;
+        std::unordered_map<SymId, uint64_t> resolvedCSubst;
+        bool missing = false;
+        for (const auto& gp : tmpl.params) {
+            if (gp.isConst) {
+                const auto it = inferredConsts.find(gp.name);
+                if (it == inferredConsts.end()) {
+                    m_diags.error("E_SEMA_INFER_GENERIC", m_ast.spans[calleeNode],
+                                  "cannot infer const generic argument '" + std::string(m_strings.view(gp.name))
+                                      + "' for '" + std::string(m_strings.view(fnName)) + "'; specify `"
+                                      + std::string(m_strings.view(fnName)) + ".[...](...)`");
+                    missing = true;
+                } else {
+                    cArgs.push_back(it->second);
+                    resolvedCSubst[gp.name] = it->second;
+                }
+            } else {
+                const auto it = inferredTypes.find(gp.name);
+                if (it != inferredTypes.end()) {
+                    tArgs.push_back(it->second);
+                    resolvedTSubst[gp.name] = it->second;
+                } else if (gp.constOrDefaultType != kInvalidNode) {
+                    const uint32_t prevMod = m_curMod;
+                    auto prevTSubst = std::move(m_typeParamSubst);
+                    auto prevCSubst = std::move(m_constParamSubst);
+                    m_curMod = tmpl.moduleId;
+                    m_typeParamSubst = resolvedTSubst;
+                    m_constParamSubst = resolvedCSubst;
+                    const TypeId defTy = resolveType(gp.constOrDefaultType);
+                    m_curMod = prevMod;
+                    m_typeParamSubst = std::move(prevTSubst);
+                    m_constParamSubst = std::move(prevCSubst);
+                    tArgs.push_back(defTy);
+                    resolvedTSubst[gp.name] = defTy;
+                } else {
+                    m_diags.error("E_SEMA_INFER_GENERIC", m_ast.spans[calleeNode],
+                                  "cannot infer generic type argument '" + std::string(m_strings.view(gp.name))
+                                      + "' for '" + std::string(m_strings.view(fnName)) + "'; specify `"
+                                      + std::string(m_strings.view(fnName)) + ".[...](...)`");
+                    missing = true;
+                }
+            }
+        }
+        if (missing) {
+            return kErrorType;
+        }
+
+        checkGenParamBounds(tmpl, tArgs, m_ast.spans[calleeNode]);
+        const uint32_t fnIdx = instantiateGenericFn(tmpl, tArgs, cArgs, m_ast.spans[calleeNode]);
+        if (fnIdx == std::numeric_limits<uint32_t>::max()) {
+            return kErrorType;
+        }
+        const bool hasBody = m_out.fns[fnIdx].hasBody;
+        const TypeId retTy = m_out.fns[fnIdx].returnType;
+        const std::vector<FnParamInfo> params = m_out.fns[fnIdx].params;
+        if (!hasBody) {
+            m_diags.error("E_SEMA_EXTERN_FN_UNSUPPORTED", m_ast.spans[calleeNode],
+                          "function '" + std::string(m_strings.view(fnName)) + "' has no body");
+        }
+        for (uint32_t i = 0; i < n && i < params.size(); ++i) {
+            const NodeId argNode = listItem(argStart, i);
+            checkAssignable(params[i].type, argTypes[i], m_ast.spans[argNode],
+                            "argument '" + std::string(m_strings.view(params[i].name)) + "'");
+        }
+        setNode(calleeNode, retTy, TargetKind::Fn, fnIdx);
+        const TypeId res = anyDiverged ? kNeverType : retTy;
+        setNode(callId, res, TargetKind::Fn, fnIdx);
+        return res;
+    }
+
     TypeId checkCallExpr(NodeId id, TypeId expected)
     {
         const NodeId callee = m_ast.c[id];
         const uint32_t s = m_ast.a[id];
         const uint32_t c = m_ast.b[id];
+
+        // 0. Generic-applied calls: `bitcast.[U](x)`, `size_of.[T]()`, `align_of.[T]()`, `fn.[T](...)`,
+        // `mod.fn.[T](...)`.
+        if (callee != kInvalidNode && m_ast.kinds[callee] == NodeKind::GenericApplyExpr) {
+            const NodeId gBase = m_ast.c[callee];
+            const uint32_t gs = m_ast.a[callee];
+            const uint32_t gc = m_ast.b[callee];
+            if (gBase != kInvalidNode && m_ast.kinds[gBase] == NodeKind::IdentExpr) {
+                const SymId bsym = m_ast.names[gBase];
+                const std::string_view bname = m_strings.view(bsym);
+                if (bname == "size_of" || bname == "align_of") {
+                    if (gc != 1) {
+                        m_diags.error("E_SEMA_GENERIC_ARITY", m_ast.spans[callee],
+                                      "'" + std::string(bname) + "' requires 1 type argument");
+                        return kUSizeType;
+                    }
+                    if (c != 0) {
+                        m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[id],
+                                      "'" + std::string(bname) + "' takes no value arguments");
+                    }
+                    const TypeId targetTy = resolveType(listItem(gs, 0));
+                    setNode(id, kUSizeType,
+                            (bname == "size_of") ? TargetKind::BuiltinSizeOf : TargetKind::BuiltinAlignOf, targetTy);
+                    return kUSizeType;
+                }
+                if (bname == "bitcast") {
+                    if (gc != 1) {
+                        m_diags.error("E_SEMA_GENERIC_ARITY", m_ast.spans[callee],
+                                      "'bitcast' requires 1 type argument");
+                        return kErrorType;
+                    }
+                    const TypeId dstTy = resolveType(listItem(gs, 0));
+                    if (c != 1) {
+                        m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[id], "'bitcast' takes 1 value argument");
+                        return dstTy;
+                    }
+                    const NodeId argExpr = m_ast.a[listItem(s, 0)];
+                    const TypeId srcTy = checkExpr(argExpr, kErrorType);
+                    if (srcTy == kNeverType) {
+                        setNode(id, kNeverType, TargetKind::BuiltinBitcast, dstTy);
+                        return kNeverType;
+                    }
+                    if (srcTy != kErrorType && dstTy != kErrorType) {
+                        if (!m_out.types.isBitValid(srcTy)) {
+                            m_diags.error("E_SEMA_NOT_BIT_VALID", m_ast.spans[argExpr],
+                                          "source type '" + m_out.types.format(srcTy, m_strings)
+                                              + "' does not satisfy 'BitValid' for `bitcast`");
+                        }
+                        if (!m_out.types.isBitValid(dstTy)) {
+                            m_diags.error("E_SEMA_NOT_BIT_VALID", m_ast.spans[callee],
+                                          "target type '" + m_out.types.format(dstTy, m_strings)
+                                              + "' does not satisfy 'BitValid' for `bitcast`");
+                        }
+                        const TypeLayout srcLay = m_out.types.layoutOf(srcTy);
+                        const TypeLayout dstLay = m_out.types.layoutOf(dstTy);
+                        if (!srcLay.valid || !dstLay.valid) {
+                            m_diags.error("E_SEMA_BITCAST_SIZE", m_ast.spans[id],
+                                          "cannot compute byte layout for bitcast between '"
+                                              + m_out.types.format(srcTy, m_strings) + "' and '"
+                                              + m_out.types.format(dstTy, m_strings) + "'");
+                        } else if (srcLay.size != dstLay.size) {
+                            m_diags.error("E_SEMA_BITCAST_SIZE", m_ast.spans[id],
+                                          "bitcast size mismatch: '" + m_out.types.format(srcTy, m_strings) + "' is "
+                                              + std::to_string(srcLay.size) + " bytes, '"
+                                              + m_out.types.format(dstTy, m_strings) + "' is "
+                                              + std::to_string(dstLay.size) + " bytes");
+                        }
+                    }
+                    setNode(id, dstTy, TargetKind::BuiltinBitcast, dstTy);
+                    return dstTy;
+                }
+                if (const auto gfit = curMod().genericFns.find(bsym); gfit != curMod().genericFns.end()) {
+                    return checkGenericFnCall(id, callee, gfit->second, s, c, expected, /*hasExplicitArgs=*/true, gs,
+                                              gc);
+                }
+            } else if (gBase != kInvalidNode && m_ast.kinds[gBase] == NodeKind::FieldExpr) {
+                const NodeId modNode = m_ast.a[gBase];
+                if (modNode != kInvalidNode && m_ast.kinds[modNode] == NodeKind::IdentExpr) {
+                    if (const auto ait = curMod().importAliasToModId.find(m_ast.names[modNode]);
+                        ait != curMod().importAliasToModId.end()) {
+                        setNode(modNode, kUnitType, TargetKind::ModuleAlias, ait->second);
+                        const auto& targetEnv = m_modules[ait->second];
+                        if (const auto gfit = targetEnv.genericFns.find(m_ast.names[gBase]);
+                            gfit != targetEnv.genericFns.end()) {
+                            return checkGenericFnCall(id, callee, gfit->second, s, c, expected,
+                                                      /*hasExplicitArgs=*/true, gs, gc);
+                        }
+                    }
+                }
+            }
+        }
 
         // 1. Bare identifier calls: `assert(...)` or user-defined `fn(...)`.
         if (callee != kInvalidNode && m_ast.kinds[callee] == NodeKind::IdentExpr) {
@@ -2429,16 +3714,21 @@ private:
             }
             if (const auto fit = curMod().fnByName.find(name); fit != curMod().fnByName.end()) {
                 const uint32_t fnIdx = fit->second;
-                const auto& fn = m_out.fns[fnIdx];
-                if (!fn.hasBody) {
+                const bool hasBody = m_out.fns[fnIdx].hasBody;
+                const TypeId retTy = m_out.fns[fnIdx].returnType;
+                const std::vector<FnParamInfo> params = m_out.fns[fnIdx].params;
+                if (!hasBody) {
                     m_diags.error("E_SEMA_EXTERN_FN_UNSUPPORTED", m_ast.spans[callee],
                                   "function '" + std::string(sv) + "' has no body");
                 }
-                setNode(callee, fn.returnType, TargetKind::Fn, fnIdx);
-                const bool argDiverged = checkCallArguments(id, fn.params, s, c);
-                const TypeId res = argDiverged ? kNeverType : fn.returnType;
+                setNode(callee, retTy, TargetKind::Fn, fnIdx);
+                const bool argDiverged = checkCallArguments(id, params, s, c);
+                const TypeId res = argDiverged ? kNeverType : retTy;
                 setNode(id, res, TargetKind::Fn, fnIdx);
                 return res;
+            }
+            if (const auto gfit = curMod().genericFns.find(name); gfit != curMod().genericFns.end()) {
+                return checkGenericFnCall(id, callee, gfit->second, s, c, expected, /*hasExplicitArgs=*/false, 0, 0);
             }
             m_diags.error("E_SEMA_UNKNOWN_FN", m_ast.spans[callee], "unknown function '" + std::string(sv) + "'");
             for (uint32_t i = 0; i < c; ++i) {
@@ -2581,6 +3871,37 @@ private:
                 }
 
                 const TypeId primTarget = lookupPrimitiveType(qname);
+                if (primTarget != kErrorType && m_out.types.isEndianInt(primTarget)) {
+                    const TypeId nativeTy = m_out.types.endianNativeType(primTarget);
+                    if (mname == "from") {
+                        if (c != 1) {
+                            m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[id],
+                                          "'" + std::string(qname) + ".from' takes 1 argument");
+                            return primTarget;
+                        }
+                        const NodeId arg = listItem(s, 0);
+                        const TypeId srcTy = checkExpr(m_ast.a[arg], nativeTy);
+                        checkAssignable(nativeTy, srcTy, m_ast.spans[arg],
+                                        "'" + std::string(qname) + ".from' argument");
+                        const TypeId res = (srcTy == kNeverType) ? kNeverType : primTarget;
+                        setNode(id, res, TargetKind::EndianFrom, primTarget);
+                        return res;
+                    }
+                    if (mname == "to_native") {
+                        if (c != 1) {
+                            m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[id],
+                                          "'" + std::string(qname) + ".to_native' takes 1 argument");
+                            return nativeTy;
+                        }
+                        const NodeId arg = listItem(s, 0);
+                        const TypeId srcTy = checkExpr(m_ast.a[arg], primTarget);
+                        checkAssignable(primTarget, srcTy, m_ast.spans[arg],
+                                        "'" + std::string(qname) + ".to_native' argument");
+                        const TypeId res = (srcTy == kNeverType) ? kNeverType : nativeTy;
+                        setNode(id, res, TargetKind::EndianToNative, primTarget);
+                        return res;
+                    }
+                }
                 if (primTarget != kErrorType && m_out.types.isNumeric(primTarget)) {
                     if (mname == "from" || mname == "trunc") {
                         if (c != 1) {
@@ -2591,6 +3912,16 @@ private:
                         }
                         const NodeId arg = listItem(s, 0);
                         const TypeId srcTy = checkExpr(m_ast.a[arg], kErrorType);
+                        if (mname == "from" && m_out.types.isEndianInt(srcTy)) {
+                            if (m_out.types.endianNativeType(srcTy) != primTarget) {
+                                m_diags.error("E_SEMA_INVALID_CAST", m_ast.spans[arg],
+                                              "cannot convert endian type '" + m_out.types.format(srcTy, m_strings)
+                                                  + "' directly to '" + std::string(qname) + "'");
+                            }
+                            const TypeId res = (srcTy == kNeverType) ? kNeverType : primTarget;
+                            setNode(id, res, TargetKind::EndianToNative, srcTy);
+                            return res;
+                        }
                         if (srcTy != kErrorType && srcTy != kNeverType && !m_out.types.isNumeric(srcTy)
                             && srcTy != kBoolType) {
                             m_diags.error("E_SEMA_INVALID_CAST", m_ast.spans[arg],
@@ -2625,22 +3956,29 @@ private:
                     setNode(qual, kUnitType, TargetKind::ModuleAlias, targetModId);
                     if (const auto fit = targetEnv.fnByName.find(member); fit != targetEnv.fnByName.end()) {
                         const uint32_t fnIdx = fit->second;
-                        const auto& fn = m_out.fns[fnIdx];
-                        if (targetModId != m_curMod && !fn.isPub) {
+                        const bool isPub = m_out.fns[fnIdx].isPub;
+                        const bool hasBody = m_out.fns[fnIdx].hasBody;
+                        const TypeId retTy = m_out.fns[fnIdx].returnType;
+                        const std::vector<FnParamInfo> params = m_out.fns[fnIdx].params;
+                        if (targetModId != m_curMod && !isPub) {
                             m_diags.error("E_SEMA_PRIVATE_ITEM", m_ast.spans[callee],
                                           "function '" + std::string(mname) + "' in module '" + targetEnv.pathStr
                                               + "' is private",
                                           "mark the declaration `pub` to export it");
                         }
-                        if (!fn.hasBody) {
+                        if (!hasBody) {
                             m_diags.error("E_SEMA_EXTERN_FN_UNSUPPORTED", m_ast.spans[callee],
                                           "function '" + std::string(mname) + "' has no body");
                         }
-                        setNode(callee, fn.returnType, TargetKind::Fn, fnIdx);
-                        const bool argDiverged = checkCallArguments(id, fn.params, s, c);
-                        const TypeId res = argDiverged ? kNeverType : fn.returnType;
+                        setNode(callee, retTy, TargetKind::Fn, fnIdx);
+                        const bool argDiverged = checkCallArguments(id, params, s, c);
+                        const TypeId res = argDiverged ? kNeverType : retTy;
                         setNode(id, res, TargetKind::Fn, fnIdx);
                         return res;
+                    }
+                    if (const auto gfit = targetEnv.genericFns.find(member); gfit != targetEnv.genericFns.end()) {
+                        return checkGenericFnCall(id, callee, gfit->second, s, c, expected, /*hasExplicitArgs=*/false,
+                                                  0, 0);
                     }
                     m_diags.error("E_SEMA_UNKNOWN_FN", m_ast.spans[callee],
                                   "module '" + targetEnv.pathStr + "' has no function '" + std::string(mname) + "'");
@@ -2669,9 +4007,13 @@ private:
                     if (m_out.types.kindOf(nt) == TypeKind::Enum) {
                         return checkEnumVariantCall(id, nt, member, s, c);
                     }
+                    if (m_out.types.kindOf(nt) == TypeKind::Distinct) {
+                        return checkDistinctCall(id, nt, mname, s, c);
+                    }
                 }
             } else if (qual != kInvalidNode && m_ast.kinds[qual] == NodeKind::FieldExpr) {
-                // Imported type constructor call: `alias.Table.new(cap)` or `alias.Enum.Variant(args...)`
+                // Imported type constructor call: `alias.Table.new(cap)`, `alias.Enum.Variant(...)`,
+                // `alias.Distinct.new/raw(...)`
                 const NodeId modNode = m_ast.a[qual];
                 if (modNode != kInvalidNode && m_ast.kinds[modNode] == NodeKind::IdentExpr) {
                     if (const auto ait = curMod().importAliasToModId.find(m_ast.names[modNode]);
@@ -2702,7 +4044,41 @@ private:
                         if (m_out.types.kindOf(nt) == TypeKind::Enum) {
                             return checkEnumVariantCall(id, nt, member, s, c);
                         }
+                        if (m_out.types.kindOf(nt) == TypeKind::Distinct) {
+                            return checkDistinctCall(id, nt, mname, s, c);
+                        }
                     }
+                }
+            } else if (qual != kInvalidNode && m_ast.kinds[qual] == NodeKind::GenericApplyExpr) {
+                // Generic type constructor call: `Option.[T].Some(x)`, `Maybe.[T].Just(x)`, `mod.Maybe.[T].Just(x)`,
+                // `Wrap.[T].new(x)`.
+                const TypeId nt = resolveGenericTypeApply(qual, /*reportErrors=*/true);
+                setNode(qual, nt, TargetKind::TypeName, nt);
+                if (nt == kErrorType) {
+                    for (uint32_t i = 0; i < c; ++i) {
+                        (void)checkExpr(m_ast.a[listItem(s, i)], kErrorType);
+                    }
+                    return kErrorType;
+                }
+                if (m_out.types.kindOf(nt) == TypeKind::Option && mname == "Some") {
+                    if (c != 1) {
+                        m_diags.error("E_SEMA_VARIANT_ARITY", m_ast.spans[id], "'Option.Some' takes 1 argument");
+                        return kErrorType;
+                    }
+                    const TypeId inner = m_out.types.optionInfo(nt).inner;
+                    const NodeId val = m_ast.a[listItem(s, 0)];
+                    const TypeId vt = checkExpr(val, inner);
+                    checkAssignable(inner, vt, m_ast.spans[val], "Option.Some payload");
+                    consumeValueIfAffine(val);
+                    const TypeId res = (vt == kNeverType) ? kNeverType : nt;
+                    setNode(id, res, TargetKind::OptionSome, nt);
+                    return res;
+                }
+                if (m_out.types.kindOf(nt) == TypeKind::Enum) {
+                    return checkEnumVariantCall(id, nt, member, s, c);
+                }
+                if (m_out.types.kindOf(nt) == TypeKind::Distinct) {
+                    return checkDistinctCall(id, nt, mname, s, c);
                 }
             }
         }
@@ -2716,12 +4092,20 @@ private:
 
     TypeId checkEnumVariantCall(NodeId callId, TypeId enumTy, SymId vname, uint32_t argStart, uint32_t argCount)
     {
-        const auto& ei = m_out.types.enumInfo(enumTy);
-        for (uint32_t i = 0; i < ei.variants.size(); ++i) {
-            if (ei.variants[i].name != vname) {
-                continue;
+        const std::string enumName(m_strings.view(m_out.types.enumInfo(enumTy).name));
+        uint32_t matchedVariant = std::numeric_limits<uint32_t>::max();
+        std::vector<TypeId> payloads;
+        {
+            const auto& ei = m_out.types.enumInfo(enumTy);
+            for (uint32_t i = 0; i < ei.variants.size(); ++i) {
+                if (ei.variants[i].name == vname) {
+                    matchedVariant = i;
+                    payloads = ei.variants[i].payloads;
+                    break;
+                }
             }
-            const auto& payloads = ei.variants[i].payloads;
+        }
+        if (matchedVariant != std::numeric_limits<uint32_t>::max()) {
             if (argCount != payloads.size()) {
                 m_diags.error("E_SEMA_VARIANT_ARITY", m_ast.spans[callId],
                               "variant '" + std::string(m_strings.view(vname)) + "' expects "
@@ -2739,12 +4123,11 @@ private:
                 consumeValueIfAffine(val);
             }
             const TypeId res = diverged ? kNeverType : enumTy;
-            setNode(callId, res, TargetKind::EnumVariant, i);
+            setNode(callId, res, TargetKind::EnumVariant, matchedVariant);
             return res;
         }
         m_diags.error("E_SEMA_UNKNOWN_VARIANT", m_ast.spans[callId],
-                      "enum '" + std::string(m_strings.view(ei.name)) + "' has no variant '"
-                          + std::string(m_strings.view(vname)) + "'");
+                      "enum '" + enumName + "' has no variant '" + std::string(m_strings.view(vname)) + "'");
         return kErrorType;
     }
 
@@ -3008,10 +4391,22 @@ private:
                         const std::string_view ename = qpart.substr(qdot + 1);
                         if (const auto ait = curMod().importAliasByStr.find(alias);
                             ait != curMod().importAliasByStr.end()) {
-                            patEnumTy = lookupImportedType(ait->second, ename, m_ast.spans[pat]);
-                            if (patEnumTy == kErrorType) {
-                                break;
+                            if (const GenericTemplate* tmpl = lookupGenericTypeTemplate(
+                                    ait->second, ename, m_ast.spans[pat], /*reportMissing=*/false)) {
+                                if (tmpl->declNode == ei.declNode) {
+                                    patEnumTy = scrutTy;
+                                }
+                            } else {
+                                patEnumTy = lookupImportedType(ait->second, ename, m_ast.spans[pat]);
+                                if (patEnumTy == kErrorType) {
+                                    break;
+                                }
                             }
+                        }
+                    } else if (const auto gsit = curMod().genericTypeSymByStr.find(qpart);
+                               gsit != curMod().genericTypeSymByStr.end()) {
+                        if (curMod().genericTypes.at(gsit->second).declNode == ei.declNode) {
+                            patEnumTy = scrutTy;
                         }
                     } else if (const auto sit = curMod().typeSymByStr.find(qpart); sit != curMod().typeSymByStr.end()) {
                         patEnumTy = curMod().typeByName[sit->second];
@@ -3133,7 +4528,7 @@ private:
 
 } // namespace
 
-SemaResult checkModule(const AstPool& ast, NodeId fileRoot, const StringPool& strings, DiagSink& diags)
+SemaResult checkModule(AstPool& ast, NodeId fileRoot, const StringPool& strings, DiagSink& diags)
 {
     Program prog;
     LoadedModule mod;
@@ -3148,7 +4543,7 @@ SemaResult checkModule(const AstPool& ast, NodeId fileRoot, const StringPool& st
     return checkProgram(ast, prog, strings, diags);
 }
 
-SemaResult checkProgram(const AstPool& ast, const Program& program, const StringPool& strings, DiagSink& diags)
+SemaResult checkProgram(AstPool& ast, const Program& program, const StringPool& strings, DiagSink& diags)
 {
     SemaResult result;
     Checker checker(ast, strings, diags, result);

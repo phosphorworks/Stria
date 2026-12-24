@@ -8,6 +8,7 @@
 
 #include <cstdint>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace Stria {
@@ -32,6 +33,18 @@ inline constexpr TypeId kUSizeType = 13;
 inline constexpr TypeId kF32Type = 14;
 inline constexpr TypeId kF64Type = 15;
 inline constexpr TypeId kStrType = 16;
+inline constexpr TypeId kU16LeType = 17;
+inline constexpr TypeId kU32LeType = 18;
+inline constexpr TypeId kU64LeType = 19;
+inline constexpr TypeId kU16BeType = 20;
+inline constexpr TypeId kU32BeType = 21;
+inline constexpr TypeId kU64BeType = 22;
+inline constexpr TypeId kI16LeType = 23;
+inline constexpr TypeId kI32LeType = 24;
+inline constexpr TypeId kI64LeType = 25;
+inline constexpr TypeId kI16BeType = 26;
+inline constexpr TypeId kI32BeType = 27;
+inline constexpr TypeId kI64BeType = 28;
 
 enum class TypeKind : uint8_t {
     Error = 0,
@@ -51,10 +64,23 @@ enum class TypeKind : uint8_t {
     F32,
     F64,
     Str,
+    U16Le,
+    U32Le,
+    U64Le,
+    U16Be,
+    U32Be,
+    U64Be,
+    I16Le,
+    I32Le,
+    I64Le,
+    I16Be,
+    I32Be,
+    I64Be,
     Struct,
     Table,
     TableRow,
     Enum,
+    Distinct,
     Tuple,
     Array,
     Option,
@@ -74,6 +100,13 @@ struct FieldInfo
     bool isCold = false;
 };
 
+struct GenericArgDisplay
+{
+    bool isConst = false;
+    TypeId typeVal = kErrorType;
+    uint64_t constVal = 0;
+};
+
 struct StructInfo
 {
     SymId name = kInvalidSym;
@@ -83,6 +116,8 @@ struct StructInfo
     bool isFlat = false;
     bool isLinear = false;
     bool isView = false;
+    bool isGenericInst = false;
+    std::vector<GenericArgDisplay> genericArgs;
     std::vector<FieldInfo> fields;
 };
 
@@ -109,7 +144,20 @@ struct EnumInfo
     bool isPub = false;
     bool isFlat = false;
     bool isLinear = false;
+    bool isGenericInst = false;
+    std::vector<GenericArgDisplay> genericArgs;
     std::vector<VariantInfo> variants;
+};
+
+struct DistinctInfo
+{
+    SymId name = kInvalidSym;
+    NodeId declNode = kInvalidNode;
+    uint32_t moduleId = 0;
+    bool isPub = false;
+    bool isGenericInst = false;
+    std::vector<GenericArgDisplay> genericArgs;
+    TypeId underlying = kErrorType;
 };
 
 struct TupleInfo
@@ -134,6 +182,14 @@ struct ViewSliceInfo
     bool isMut = false;
 };
 
+struct TypeLayout
+{
+    uint64_t size = 0;
+    uint64_t align = 1;
+    bool hasPadding = false;
+    bool valid = false;
+};
+
 // Flat interned type pool indexed by TypeId.
 class TypePool
 {
@@ -149,14 +205,28 @@ public:
     bool isInt(TypeId id) const;
     bool isFloat(TypeId id) const;
     bool isNumeric(TypeId id) const;
+    bool isEndianInt(TypeId id) const;
+    TypeId endianNativeType(TypeId id) const;
+    bool isEndianBig(TypeId id) const;
+    uint32_t endianByteWidth(TypeId id) const;
+
     bool isPlain(TypeId id) const;
     bool isView(TypeId id) const;
+    bool isLinear(TypeId id) const;
+    bool isAffine(TypeId id) const;
+    bool isBitValid(TypeId id) const;
+    bool isZeroValid(TypeId id) const;
+    bool isArenaSafe(TypeId id) const;
+    bool isFlat(TypeId id) const;
     bool needsDrop(TypeId id) const;
+    TypeLayout layoutOf(TypeId id) const;
+    bool satisfiesBound(TypeId id, std::string_view boundName) const;
 
     TypeId addStruct(StructInfo info);
     TypeId addTable(TableInfo info);
     TypeId internTableRow(TypeId tableType);
     TypeId addEnum(EnumInfo info);
+    TypeId addDistinct(DistinctInfo info);
     TypeId internTuple(const std::vector<TypeId>& elems);
     TypeId internArray(TypeId elem, uint64_t length);
     TypeId internOption(TypeId inner);
@@ -169,6 +239,8 @@ public:
     TypeId tableRowTarget(TypeId id) const;
     EnumInfo& enumInfo(TypeId id);
     const EnumInfo& enumInfo(TypeId id) const;
+    DistinctInfo& distinctInfo(TypeId id);
+    const DistinctInfo& distinctInfo(TypeId id) const;
     const TupleInfo& tupleInfo(TypeId id) const;
     const ArrayInfo& arrayInfo(TypeId id) const;
     const OptionInfo& optionInfo(TypeId id) const;
@@ -185,6 +257,10 @@ public:
     const std::vector<TypeId>& allEnumTypes() const
     {
         return m_enumTypes;
+    }
+    const std::vector<TypeId>& allDistinctTypes() const
+    {
+        return m_distinctTypes;
     }
     const std::vector<TypeId>& allTupleTypes() const
     {
@@ -206,6 +282,7 @@ private:
     std::vector<StructInfo> m_structs;
     std::vector<TableInfo> m_tables;
     std::vector<EnumInfo> m_enums;
+    std::vector<DistinctInfo> m_distincts;
     std::vector<TupleInfo> m_tuples;
     std::vector<ArrayInfo> m_arrays;
     std::vector<OptionInfo> m_options;
@@ -215,6 +292,7 @@ private:
     std::vector<TypeId> m_tableTypes;
     std::vector<TypeId> m_tableRowTypes;
     std::vector<TypeId> m_enumTypes;
+    std::vector<TypeId> m_distinctTypes;
     std::vector<TypeId> m_tupleTypes;
     std::vector<TypeId> m_optionTypes;
     std::vector<TypeId> m_arrayTypes;

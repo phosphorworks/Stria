@@ -10,7 +10,7 @@ language specification.
 ## Features
 
 - The Stage 0 compiler lexes, parses, type-checks and compiles Stria programs to ISO C11 (`emit-c`, `build` and `run`). It supports multi-module projects with `stria.toml`, `import`, `pub` visibility and `[[dep_rules]]`.
-- The semantic checker enforces explicit numeric casts, immutability, explicit `inout` call-site borrows, aliasing checks, affine moves and exhaustive `match`.
+- The semantic checker enforces explicit casts, immutability, explicit `inout` borrows, aliasing checks, affine moves, exhaustive `match`, generics, structural bounds, `distinct`, `..zeroed` and endian integers.
 - The ISO C11 emitter generates checked trapping integer arithmetic, wrapping and saturating operators, 64-byte aligned SoA `table` columns and LIFO `defer`.
 - The `stria check --json` command emits structured diagnostics with exact byte spans, hints and machine-applicable edits.
 - The specification defines generational `Id[T]` handles, non-escaping `view` types, `Scratch` arenas, `linear` handles, structured concurrency and quarantined C and C++ FFI.
@@ -32,6 +32,7 @@ Run the CLI from `build/`:
 ```sh
 ./build/stria check --json examples/particles.stria
 ./build/stria run examples/particles.stria
+./build/stria run examples/generics.stria
 ./build/stria run examples/project
 ./build/stria dump-ast examples/hello.stria
 ```
