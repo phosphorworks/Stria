@@ -45,6 +45,7 @@ struct CTypeRef
     bool isStdSpan = false;
     bool isSpanConst = false;
     bool isRef = false;
+    bool isPlainChar = false;
 };
 
 struct CParamDecl

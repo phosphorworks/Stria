@@ -3,6 +3,7 @@
 
 #include "EmitC.h"
 
+#include "Lexer.h"
 #include "Manifest.h"
 
 #include <algorithm>
@@ -667,6 +668,11 @@ private:
         }
         if (m_sema.usesConcurrency) {
             m_out << "#include <pthread.h>\n";
+        }
+        if (!m_sema.types.allSimdVecTypes().empty()) {
+            m_out << "#if defined(__SSE2__)\n"
+                  << "#include <emmintrin.h>\n"
+                  << "#endif\n";
         }
         for (const auto& hdr : m_sema.cIncludeHeaders) {
             if (!isSafeHeaderIncludePath(hdr)) {
@@ -1520,6 +1526,82 @@ private:
             const char* tag = typeShortTag(ek);
             const char* uty = unsignedCTypeForIntKind(ek);
             const uint32_t bits = elemBitsForSimdKind(ek);
+            const uint32_t totalBytes = n * (bits / 8U);
+            const bool hasSse2Sat = (bits == 8U || bits == 16U) && totalBytes >= 16U && (totalBytes % 16U == 0U);
+            const char* signedMaxLit = (bits == 8U) ? "0x7fu"
+                : (bits == 16U)                     ? "0x7fffu"
+                : (bits == 32U)                     ? "0x7fffffffu"
+                                                    : "0x7fffffffffffffffULL";
+            auto emitSatFn = [&](bool isSub) {
+                const char* opName = isSub ? "_ssub" : "_sadd";
+                const char* scalarFn = isSub ? "stria_ssub_" : "stria_sadd_";
+                m_out << "STRIA_MAYBE_UNUSED static inline " << vt << " " << vt << opName << "(" << vt << " a, " << vt
+                      << " b) {\n"
+                      << "    " << vt << " r;\n";
+                if (hasSse2Sat) {
+                    const char* sseFn = nullptr;
+                    if (bits == 8U) {
+                        sseFn = isSigned ? (isSub ? "_mm_subs_epi8" : "_mm_adds_epi8")
+                                         : (isSub ? "_mm_subs_epu8" : "_mm_adds_epu8");
+                    } else {
+                        sseFn = isSigned ? (isSub ? "_mm_subs_epi16" : "_mm_adds_epi16")
+                                         : (isSub ? "_mm_subs_epu16" : "_mm_adds_epu16");
+                    }
+                    const uint32_t chunks = totalBytes / 16U;
+                    const uint32_t elemsPerChunk = 16U / (bits / 8U);
+                    m_out << "#if defined(__SSE2__)\n";
+                    for (uint32_t ci = 0; ci < chunks; ++ci) {
+                        const uint32_t off = ci * elemsPerChunk;
+                        m_out << "    {\n"
+                              << "        __m128i va, vb, vr;\n"
+                              << "        memcpy(&va, a.v + " << off << "u, 16u);\n"
+                              << "        memcpy(&vb, b.v + " << off << "u, 16u);\n"
+                              << "        vr = " << sseFn << "(va, vb);\n"
+                              << "        memcpy(r.v + " << off << "u, &vr, 16u);\n"
+                              << "    }\n";
+                    }
+                    m_out << "#elif defined(__GNUC__) || defined(__clang__)\n";
+                } else {
+                    m_out << "#if defined(__GNUC__) || defined(__clang__)\n";
+                }
+                m_out << "    __extension__ typedef " << uty << " stria_gvu __attribute__((vector_size(" << totalBytes
+                      << ")));\n";
+                if (!isSigned) {
+                    m_out << "    stria_gvu va, vb, vr;\n"
+                          << "    memcpy(&va, a.v, sizeof(va));\n"
+                          << "    memcpy(&vb, b.v, sizeof(vb));\n";
+                    if (isSub) {
+                        m_out << "    vr = (va - vb) & (stria_gvu)(va > vb);\n";
+                    } else {
+                        m_out << "    vr = va + vb;\n"
+                              << "    vr |= (stria_gvu)(vr < va);\n";
+                    }
+                    m_out << "    memcpy(r.v, &vr, sizeof(vr));\n";
+                } else {
+                    m_out << "    __extension__ typedef " << et << " stria_gvs __attribute__((vector_size("
+                          << totalBytes << ")));\n"
+                          << "    stria_gvu ua, ub, ur, sat, ov;\n"
+                          << "    stria_gvs sa, sb, sr;\n"
+                          << "    stria_gvs zero = {0};\n"
+                          << "    memcpy(&ua, a.v, sizeof(ua));\n"
+                          << "    memcpy(&ub, b.v, sizeof(ub));\n"
+                          << "    ur = " << (isSub ? "ua - ub" : "ua + ub") << ";\n"
+                          << "    memcpy(&sa, &ua, sizeof(sa));\n"
+                          << "    memcpy(&sb, &ub, sizeof(sb));\n"
+                          << "    memcpy(&sr, &ur, sizeof(sr));\n"
+                          << "    ov = (stria_gvu)(" << (isSub ? "((sa ^ sb) & (sa ^ sr))" : "((sa ^ sr) & (sb ^ sr))")
+                          << " < zero);\n"
+                          << "    sat = (" << uty << ")" << signedMaxLit << " + (ua >> " << (bits - 1U) << "u);\n"
+                          << "    ur = (ur & ~ov) | (sat & ov);\n"
+                          << "    memcpy(r.v, &ur, sizeof(ur));\n";
+                }
+                m_out << "#else\n"
+                      << "    for (size_t i = 0; i < " << n << "u; ++i) { r.v[i] = " << scalarFn << tag
+                      << "(a.v[i], b.v[i]); }\n"
+                      << "#endif\n"
+                      << "    return r;\n"
+                      << "}\n";
+            };
             m_out << "STRIA_MAYBE_UNUSED static inline " << vt << " " << vt << "_wadd(" << vt << " a, " << vt
                   << " b) { " << vt << " r; for (size_t i = 0; i < " << n << "u; ++i) r.v[i] = stria_wadd_" << tag
                   << "(a.v[i], b.v[i]); return r; }\n"
@@ -1528,14 +1610,10 @@ private:
                   << "(a.v[i], b.v[i]); return r; }\n"
                   << "STRIA_MAYBE_UNUSED static inline " << vt << " " << vt << "_wmul(" << vt << " a, " << vt
                   << " b) { " << vt << " r; for (size_t i = 0; i < " << n << "u; ++i) r.v[i] = stria_wmul_" << tag
-                  << "(a.v[i], b.v[i]); return r; }\n"
-                  << "STRIA_MAYBE_UNUSED static inline " << vt << " " << vt << "_sadd(" << vt << " a, " << vt
-                  << " b) { " << vt << " r; for (size_t i = 0; i < " << n << "u; ++i) r.v[i] = stria_sadd_" << tag
-                  << "(a.v[i], b.v[i]); return r; }\n"
-                  << "STRIA_MAYBE_UNUSED static inline " << vt << " " << vt << "_ssub(" << vt << " a, " << vt
-                  << " b) { " << vt << " r; for (size_t i = 0; i < " << n << "u; ++i) r.v[i] = stria_ssub_" << tag
-                  << "(a.v[i], b.v[i]); return r; }\n"
-                  << "STRIA_MAYBE_UNUSED static inline " << vt << " " << vt << "_bitand(" << vt << " a, " << vt
+                  << "(a.v[i], b.v[i]); return r; }\n";
+            emitSatFn(/*isSub=*/false);
+            emitSatFn(/*isSub=*/true);
+            m_out << "STRIA_MAYBE_UNUSED static inline " << vt << " " << vt << "_bitand(" << vt << " a, " << vt
                   << " b) { " << vt << " r; for (size_t i = 0; i < " << n << "u; ++i) r.v[i] = (" << et << ")((" << uty
                   << ")a.v[i] & (" << uty << ")b.v[i]); return r; }\n"
                   << "STRIA_MAYBE_UNUSED static inline " << vt << " " << vt << "_bitor(" << vt << " a, " << vt
@@ -2943,6 +3021,14 @@ private:
         if (m_ast.kinds[id] == NodeKind::LiteralExpr) {
             const auto tk = static_cast<TokenKind>(m_ast.c[id]);
             if (tk == TokenKind::StringLit) {
+                std::string decoded;
+                if (unquoteStringLit(m_strings.view(m_ast.names[id]), decoded)) {
+                    const std::string clit = cStringLiteral(decoded);
+                    if (ty == kCStrType) {
+                        return clit;
+                    }
+                    return "{" + clit + ", " + std::to_string(decoded.size()) + "u}";
+                }
                 const std::string raw(m_strings.view(m_ast.names[id]));
                 if (ty == kCStrType) {
                     return raw;
@@ -3614,9 +3700,24 @@ private:
         for (size_t ai = 0; ai < winfo.cArgMaps.size(); ++ai) {
             const auto& pm = winfo.cArgMaps[ai];
             switch (pm.kind) {
-            case OverlayParamMap::Kind::PassVal:
-                callArgs.push_back(localCName(fn.params[pm.striaParamIdx].localId));
+            case OverlayParamMap::Kind::PassVal: {
+                const auto& sp = fn.params[pm.striaParamIdx];
+                const std::string pname = localCName(sp.localId);
+                if (pm.isVariadicArg) {
+                    const TypeKind pk = m_sema.types.kindOf(sp.type);
+                    if (pk == TypeKind::Bool || pk == TypeKind::I8 || pk == TypeKind::I16 || pk == TypeKind::U8
+                        || pk == TypeKind::U16) {
+                        callArgs.push_back("((int)(" + pname + "))");
+                    } else if (pk == TypeKind::F32) {
+                        callArgs.push_back("((double)(" + pname + "))");
+                    } else {
+                        callArgs.push_back(pname);
+                    }
+                } else {
+                    callArgs.push_back(pname);
+                }
                 break;
+            }
             case OverlayParamMap::Kind::PassAddrIn:
                 callArgs.push_back("&" + localCName(fn.params[pm.striaParamIdx].localId));
                 break;
@@ -3628,7 +3729,9 @@ private:
                 break;
             case OverlayParamMap::Kind::PassSliceData: {
                 const std::string pname = localCName(fn.params[pm.striaParamIdx].localId);
-                if (pm.cParamType == kCStrType) {
+                if (!pm.cParamTypeStr.empty()) {
+                    callArgs.push_back("((" + pm.cParamTypeStr + ")(" + pname + ".data))");
+                } else if (pm.cParamType == kCStrType) {
                     callArgs.push_back("((const char*)(" + pname + ".data))");
                 } else {
                     callArgs.push_back(pname + ".data");
@@ -3643,16 +3746,16 @@ private:
                 const auto& sp = fn.params[pm.striaParamIdx];
                 const std::string pname = localCName(sp.localId);
                 if (pm.cParamType == kCStrType) {
-                    callArgs.push_back("(" + pname + ".has_value ? " + pname + ".value : NULL)");
+                    callArgs.push_back("(" + pname + ".has_value ? " + pname + ".value : (const char*)NULL)");
                 } else if (m_sema.types.kindOf(sp.type) == TypeKind::Option) {
                     const TypeId inner = m_sema.types.optionInfo(sp.type).inner;
+                    const std::string castTy = !pm.cParamTypeStr.empty() ? pm.cParamTypeStr : cType(pm.cParamType);
                     if (m_sema.types.kindOf(inner) == TypeKind::Struct
                         && (m_sema.types.structInfo(inner).isOpaque || m_sema.types.structInfo(inner).isCppOpaque)) {
-                        const std::string castTy = !pm.cParamTypeStr.empty() ? pm.cParamTypeStr : cType(pm.cParamType);
-                        callArgs.push_back("(" + pname + ".has_value ? ((" + castTy + ")(" + pname
-                                           + ".value.ptr)) : NULL)");
+                        callArgs.push_back("(" + pname + ".has_value ? ((" + castTy + ")(" + pname + ".value.ptr)) : (("
+                                           + castTy + ")NULL))");
                     } else {
-                        callArgs.push_back("(" + pname + ".has_value ? &" + pname + ".value : NULL)");
+                        callArgs.push_back("(" + pname + ".has_value ? &" + pname + ".value : ((" + castTy + ")NULL))");
                     }
                 } else {
                     callArgs.push_back("(" + pname + ".has_value ? &" + pname + ".value : NULL)");
@@ -3695,7 +3798,10 @@ private:
         } else {
             const bool hasCRet = (targetFn.returnType != kUnitType && targetFn.returnType != kErrorType);
             if (hasCRet) {
-                m_out << "    " << cType(targetFn.returnType) << " _cret = " << callExpr << ";\n";
+                const std::string cretType = (winfo.wrapsNullableCStrReturn || winfo.wrapsCStrReturn)
+                    ? "const char*"
+                    : cType(targetFn.returnType);
+                m_out << "    " << cretType << " _cret = " << callExpr << ";\n";
                 cRetExpr = "_cret";
             } else {
                 m_out << "    " << callExpr << ";\n";
@@ -3738,6 +3844,19 @@ private:
                 }
                 m_out << "    " << cType(winfo.ownedReturnType) << " _owned = { (void*)_cret };\n";
                 cRetExpr = "_owned";
+            } else if (winfo.wrapsNullableCStrReturn && hasCRet) {
+                m_out << "    " << cType(winfo.cstrReturnOptionType) << " _opt_cstr = {0};\n"
+                      << "    if (_cret != NULL) {\n"
+                      << "        _opt_cstr.has_value = true;\n"
+                      << "        _opt_cstr.value = (stria_str){ _cret, strlen(_cret) };\n"
+                      << "    }\n";
+                cRetExpr = "_opt_cstr";
+            } else if (winfo.wrapsCStrReturn && hasCRet) {
+                if (winfo.errorKind != OverlayErrorKind::Null) {
+                    m_out << "    if (_cret == NULL) { stria_trap(\"C function returned NULL for cstr\"); }\n";
+                }
+                m_out << "    stria_str _cstr_ret = { _cret, strlen(_cret) };\n";
+                cRetExpr = "_cstr_ret";
             }
         }
 
@@ -5253,13 +5372,27 @@ private:
             return "true";
         case TokenKind::KwFalse:
             return "false";
-        case TokenKind::ByteLit:
+        case TokenKind::ByteLit: {
+            uint8_t bv = 0;
+            if (decodeByteLit(raw, bv)) {
+                return "((uint8_t)" + std::to_string(static_cast<unsigned>(bv)) + "u)";
+            }
             return "((uint8_t)" + std::string(raw) + ")";
-        case TokenKind::StringLit:
+        }
+        case TokenKind::StringLit: {
+            std::string decoded;
+            if (unquoteStringLit(raw, decoded)) {
+                const std::string clit = cStringLiteral(decoded);
+                if (ty == kCStrType) {
+                    return clit;
+                }
+                return "((stria_str){" + clit + ", " + std::to_string(decoded.size()) + "u})";
+            }
             if (ty == kCStrType) {
                 return std::string(raw);
             }
             return "((stria_str){" + std::string(raw) + ", sizeof(" + std::string(raw) + ") - 1u})";
+        }
         case TokenKind::IntLit: {
             bool isBin = false;
             bool isHex = false;

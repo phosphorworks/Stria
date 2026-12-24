@@ -264,6 +264,7 @@ struct FnDeclInfo
     bool isGenericInst = false;
     bool isExternC = false;
     bool isFromHeader = false;
+    bool isVariadic = false;
     bool isCppBridge = false;
     uint32_t cppBridgeIdx = 0;
     bool isOverlayWrapper = false;
@@ -436,6 +437,7 @@ struct OverlayParamMap
     uint32_t outIdx = 0;
     TypeId cParamType = kErrorType;
     std::string cParamTypeStr;
+    bool isVariadicArg = false;
 };
 
 enum class OverlayErrorKind : uint8_t {
@@ -453,6 +455,9 @@ struct OverlayWrapperInfo
     bool isCppBridge = false;
     bool wrapsOwnedReturn = false;
     TypeId ownedReturnType = kErrorType;
+    bool wrapsNullableCStrReturn = false;
+    bool wrapsCStrReturn = false;
+    TypeId cstrReturnOptionType = kErrorType;
     OverlayErrorKind errorKind = OverlayErrorKind::None;
     TypeId errorType = kErrorType;
     std::vector<OverlayParamMap> cArgMaps;

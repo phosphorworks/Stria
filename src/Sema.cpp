@@ -299,96 +299,13 @@ TypeId lookupPrimitiveType(std::string_view name)
     return kErrorType;
 }
 
-bool unquoteStringLit(std::string_view raw, std::string& out)
-{
-    if (raw.size() < 2 || raw.front() != '"' || raw.back() != '"') {
-        return false;
-    }
-    out.clear();
-    out.reserve(raw.size() - 2);
-    for (size_t i = 1; i + 1 < raw.size(); ++i) {
-        const char c = raw[i];
-        if (c == '\\' && i + 2 < raw.size()) {
-            const char next = raw[++i];
-            switch (next) {
-            case 'n':
-                out.push_back('\n');
-                break;
-            case 'r':
-                out.push_back('\r');
-                break;
-            case 't':
-                out.push_back('\t');
-                break;
-            case '\\':
-                out.push_back('\\');
-                break;
-            case '"':
-                out.push_back('"');
-                break;
-            case '0':
-                out.push_back('\0');
-                break;
-            default:
-                out.push_back(next);
-                break;
-            }
-        } else {
-            out.push_back(c);
-        }
-    }
-    return true;
-}
-
 bool stringLitHasInteriorNul(std::string_view raw)
 {
-    if (raw.size() < 2 || raw.front() != '"' || raw.back() != '"') {
+    std::string decoded;
+    if (!unquoteStringLit(raw, decoded)) {
         return false;
     }
-    const size_t end = raw.size() - 1;
-    for (size_t i = 1; i < end; ++i) {
-        const char c = raw[i];
-        if (c == '\0') {
-            return true;
-        }
-        if (c == '\\' && i + 1 < end) {
-            const char next = raw[++i];
-            if (next >= '0' && next <= '7') {
-                uint32_t val = static_cast<uint32_t>(next - '0');
-                for (int k = 0; k < 2 && i + 1 < end && raw[i + 1] >= '0' && raw[i + 1] <= '7'; ++k) {
-                    val = val * 8U + static_cast<uint32_t>(raw[++i] - '0');
-                }
-                if ((val & 0xFFU) == 0U) {
-                    return true;
-                }
-            } else if (next == 'x') {
-                uint32_t val = 0;
-                bool anyHex = false;
-                while (i + 1 < end) {
-                    const char h = raw[i + 1];
-                    if (h >= '0' && h <= '9') {
-                        val = (val << 4U) | static_cast<uint32_t>(h - '0');
-                        anyHex = true;
-                        ++i;
-                    } else if (h >= 'a' && h <= 'f') {
-                        val = (val << 4U) | static_cast<uint32_t>(10 + h - 'a');
-                        anyHex = true;
-                        ++i;
-                    } else if (h >= 'A' && h <= 'F') {
-                        val = (val << 4U) | static_cast<uint32_t>(10 + h - 'A');
-                        anyHex = true;
-                        ++i;
-                    } else {
-                        break;
-                    }
-                }
-                if (anyHex && (val & 0xFFU) == 0U) {
-                    return true;
-                }
-            }
-        }
-    }
-    return false;
+    return decoded.find('\0') != std::string::npos;
 }
 
 bool canCoerceClosureKind(ClosureKind from, ClosureKind to)
@@ -1178,6 +1095,7 @@ private:
         std::unordered_map<SymId, GenericTemplate> genericFns;
         std::unordered_map<SymId, uint32_t> constByName;
         std::unordered_map<SymId, uint32_t> fnByName;
+        std::unordered_set<SymId> variadicCFns;
         std::unordered_map<SymId, CapId> capByName;
         std::unordered_map<std::string_view, SymId> capSymByStr;
         std::unordered_map<SymId, bool> capIsPub;
@@ -2914,11 +2832,20 @@ private:
             const NodeId argExpr = m_ast.a[argNode];
             if (trackViews) {
                 const bool argInout = (m_ast.flags[argNode] & kFlagInout) != 0;
-                const auto origs = collectExprBorrowOrigins(argExpr, /*forceMut=*/retIsMutSlice && argInout,
-                                                            /*forceImmut=*/false);
-                if (!origs.empty()) {
-                    auto& dst = m_nodeBorrowOrigins[callId];
-                    dst.insert(dst.end(), origs.begin(), origs.end());
+                const TypeId argTy = (argExpr != kInvalidNode && argExpr < m_out.nodeTypes.size())
+                    ? m_out.nodeTypes[argExpr]
+                    : kErrorType;
+                const bool isByValueScalar = !argInout && argTy != kErrorType && !containsAnyView(argTy)
+                    && (argTy == kBoolType || argTy == kUnitType || m_out.types.isNumeric(argTy)
+                        || m_out.types.isSimdVec(argTy) || m_out.types.kindOf(argTy) == TypeKind::Id
+                        || (m_out.types.kindOf(argTy) == TypeKind::Enum && m_out.types.enumInfo(argTy).isOpenExternC));
+                if (!isByValueScalar) {
+                    const auto origs = collectExprBorrowOrigins(argExpr, /*forceMut=*/retIsMutSlice && argInout,
+                                                                /*forceImmut=*/false);
+                    if (!origs.empty()) {
+                        auto& dst = m_nodeBorrowOrigins[callId];
+                        dst.insert(dst.end(), origs.begin(), origs.end());
+                    }
                 }
             }
             if (trackScratch) {
@@ -4574,36 +4501,8 @@ private:
                 return true;
             }
             if (tk == TokenKind::ByteLit) {
-                const std::string_view raw = m_strings.view(m_ast.names[id]);
-                if (raw.size() >= 3 && raw.front() == '\'' && raw.back() == '\'') {
-                    uint8_t bv = 0;
-                    if (raw[1] == '\\' && raw.size() >= 4) {
-                        switch (raw[2]) {
-                        case 'n':
-                            bv = '\n';
-                            break;
-                        case 'r':
-                            bv = '\r';
-                            break;
-                        case 't':
-                            bv = '\t';
-                            break;
-                        case '0':
-                            bv = '\0';
-                            break;
-                        case '\\':
-                            bv = '\\';
-                            break;
-                        case '\'':
-                            bv = '\'';
-                            break;
-                        default:
-                            bv = static_cast<uint8_t>(raw[2]);
-                            break;
-                        }
-                    } else {
-                        bv = static_cast<uint8_t>(raw[1]);
-                    }
+                uint8_t bv = 0;
+                if (decodeByteLit(m_strings.view(m_ast.names[id]), bv)) {
                     out.kind = ConstValue::Kind::Unsigned;
                     out.unsignedVal = bv;
                     return true;
@@ -9928,6 +9827,12 @@ private:
                                       + "' is a type or function, not a value");
                     return kErrorType;
                 }
+                if (targetEnv.variadicCFns.contains(field)) {
+                    m_diags.error("E_SEMA_FFI_VARIADIC", m_ast.spans[id],
+                                  "cannot reference variadic C function '" + std::string(fname) + "' directly",
+                                  "wrap '" + std::string(fname) + "' in a fixed-arity `overlay c` function");
+                    return kErrorType;
+                }
                 m_diags.error("E_SEMA_UNKNOWN_MEMBER", m_ast.spans[id],
                               "module '" + targetEnv.pathStr + "' has no member '" + std::string(fname) + "'");
                 return kErrorType;
@@ -13969,6 +13874,15 @@ private:
                         return checkGenericFnCall(id, callee, gfit->second, s, c, expected, /*hasExplicitArgs=*/false,
                                                   0, 0, allowFallible);
                     }
+                    if (targetEnv.variadicCFns.contains(member)) {
+                        m_diags.error("E_SEMA_FFI_VARIADIC", m_ast.spans[callee],
+                                      "cannot call variadic C function '" + std::string(mname) + "' directly",
+                                      "wrap '" + std::string(mname) + "' in a fixed-arity `overlay c` function");
+                        for (uint32_t i = 0; i < c; ++i) {
+                            (void)checkExpr(m_ast.a[listItem(s, i)], kErrorType);
+                        }
+                        return kErrorType;
+                    }
                     m_diags.error("E_SEMA_UNKNOWN_FN", m_ast.spans[callee],
                                   "module '" + targetEnv.pathStr + "' has no function '" + std::string(mname) + "'");
                     for (uint32_t i = 0; i < c; ++i) {
@@ -14978,7 +14892,8 @@ private:
         }
 
         // `const char*` parameter maps cleanly to `CStr`.
-        if (isParam && tr.kind == CTypeRef::Kind::I8 && tr.pointerDepth == 1 && tr.isConst && !tr.isArray) {
+        if (isParam && tr.kind == CTypeRef::Kind::I8 && tr.pointerDepth == 1 && tr.isConst && !tr.isArray
+            && tr.isPlainChar) {
             return kCStrType;
         }
 
@@ -15564,20 +15479,21 @@ private:
         // 5. Register functions (and for C++, class constructors and methods).
         if (!isCpp) {
             for (const auto& cf : hdr.index.functions) {
-                if (cf.name.empty() || cf.isVariadic) {
+                if (cf.name.empty()) {
                     continue;
                 }
                 const SymId fnSym = m_strings.intern(cf.name);
-                if (m_modules[synModId].fnByName.contains(fnSym)) {
+                if (hdr.fnByCName.contains(cf.name)) {
                     continue;
                 }
                 FnDeclInfo fn;
                 fn.name = fnSym;
                 fn.moduleId = synModId;
-                fn.isPub = true;
+                fn.isPub = !cf.isVariadic;
                 fn.hasBody = false;
                 fn.isExternC = true;
                 fn.isFromHeader = true;
+                fn.isVariadic = cf.isVariadic;
                 fn.externSymbol = cf.name;
                 fn.needsCaps.push_back(kCapFfi);
                 bool badType = false;
@@ -15599,7 +15515,11 @@ private:
                 }
                 const uint32_t fnIdx = static_cast<uint32_t>(m_out.fns.size());
                 m_out.fns.push_back(std::move(fn));
-                m_modules[synModId].fnByName[fnSym] = fnIdx;
+                if (!cf.isVariadic) {
+                    m_modules[synModId].fnByName[fnSym] = fnIdx;
+                } else {
+                    m_modules[synModId].variadicCFns.insert(fnSym);
+                }
                 hdr.fnByCName[cf.name] = fnIdx;
                 hdr.cFuncDecls[cf.name] = cf;
             }
@@ -15832,6 +15752,36 @@ private:
         return kErrorType;
     }
 
+    TypeId resolveOverlayTypeSpec(uint32_t modId, const ImportedHeaderRef& hdr, const std::vector<OverlayTok>& toks,
+                                  size_t& pos)
+    {
+        if (pos >= toks.size() || toks[pos].isPunct) {
+            return kErrorType;
+        }
+        const std::string& tname = toks[pos++].text;
+        if (tname == "cstr") {
+            return kCStrType;
+        }
+        if (tname == "void") {
+            return kUnitType;
+        }
+        if ((tname == "CPtr" || tname == "CPtrMut") && pos < toks.size() && toks[pos].text == "[") {
+            ++pos;
+            bool isMut = (tname == "CPtrMut");
+            if (pos < toks.size() && toks[pos].text == "mut") {
+                isMut = true;
+                ++pos;
+            }
+            const TypeId inner = resolveOverlayTypeSpec(modId, hdr, toks, pos);
+            if (inner == kErrorType || pos >= toks.size() || toks[pos].text != "]") {
+                return kErrorType;
+            }
+            ++pos;
+            return m_out.types.internCPtr(inner, isMut);
+        }
+        return resolveSimpleOverlayTypeName(modId, hdr, tname);
+    }
+
     std::string cTypeNameForCast(TypeId tid) const
     {
         switch (m_out.types.kindOf(tid)) {
@@ -16003,10 +15953,13 @@ private:
                 ++pos;
                 while (pos < toks.size() && toks[pos].text != "}") {
                     const std::string& symName = toks[pos].text;
-                    if (!toks[pos].isPunct && !hdr.fnByCName.contains(symName)) {
-                        m_diags.error("E_SEMA_OVERLAY_UNKNOWN", m_ast.spans[item],
-                                      "dispatch symbol '" + symName + "' not found in header '" + hdr.index.headerName
-                                          + "'");
+                    if (!toks[pos].isPunct) {
+                        const auto fit = hdr.fnByCName.find(symName);
+                        if (fit == hdr.fnByCName.end() || m_out.fns[fit->second].isVariadic) {
+                            m_diags.error("E_SEMA_OVERLAY_UNKNOWN", m_ast.spans[item],
+                                          "dispatch symbol '" + symName + "' not found in header '"
+                                              + hdr.index.headerName + "'");
+                        }
                     }
                     ++pos;
                 }
@@ -16083,6 +16036,8 @@ private:
             std::string mode; // "in", "inout", "out", "cstr", "slice", "mut_slice", "nullable", "move", "releases"
             std::string name;
             std::string lenParam;
+            bool hasTypeAnnot = false;
+            TypeId explicitType = kErrorType;
         };
         std::vector<ParamSpec> specs;
 
@@ -16124,6 +16079,18 @@ private:
                 if (pos < toks.size() && !toks[pos].isPunct && toks[pos].text != "," && toks[pos].text != ")") {
                     ps.name = toks[pos++].text;
                 }
+                if (pos < toks.size() && toks[pos].text == ":") {
+                    ++pos;
+                    ps.hasTypeAnnot = true;
+                    const size_t typeStart = pos;
+                    ps.explicitType = resolveOverlayTypeSpec(modId, hdr, toks, pos);
+                    if (ps.explicitType == kErrorType) {
+                        const std::string badTok = (typeStart < toks.size()) ? toks[typeStart].text : "";
+                        m_diags.error("E_SEMA_OVERLAY_INVALID", m_ast.spans[item],
+                                      "invalid type '" + badTok + "' in overlay parameter '" + ps.name + "'");
+                        return;
+                    }
+                }
                 if (pos == before) {
                     m_diags.error("E_SEMA_OVERLAY_INVALID", m_ast.spans[item],
                                   "unexpected token '" + toks[pos].text + "' in overlay parameter list");
@@ -16146,10 +16113,12 @@ private:
             ++pos;
         }
 
-        // Parse trailing annotations: `owns`, `releases`, `error(nonzero | negative | null [, ErrType])`.
+        // Parse trailing annotations: `owns`, `releases`, `nullable cstr`, `cstr`, `error(...)`.
         bool annotOwns = false;
         std::string ownsTypeName;
         bool annotReleases = false;
+        bool annotNullableCStr = false;
+        bool annotCStr = false;
         OverlayErrorKind errKind = isCppBridgeTarget ? OverlayErrorKind::CppException : OverlayErrorKind::None;
         TypeId errType = isCppBridgeTarget ? m_out.cppErrorType : kErrorType;
 
@@ -16176,6 +16145,18 @@ private:
                 }
             } else if (w == "releases") {
                 annotReleases = true;
+                ++pos;
+            } else if (w == "nullable") {
+                if (pos + 1 < toks.size() && toks[pos + 1].text == "cstr") {
+                    annotNullableCStr = true;
+                    pos += 2;
+                } else {
+                    m_diags.error("E_SEMA_OVERLAY_INVALID", m_ast.spans[item],
+                                  "overlay return `nullable` requires `nullable cstr`");
+                    return;
+                }
+            } else if (w == "cstr") {
+                annotCStr = true;
                 ++pos;
             } else if (w == "error") {
                 if (isCppBridgeTarget) {
@@ -16242,10 +16223,10 @@ private:
             }
         }
 
-        // Validate `error(...)` mode against target return type.
+        // Validate `error(...)` and C string return annotations against target return type.
         if (!isCppBridgeTarget && errKind != OverlayErrorKind::None) {
             if (errKind == OverlayErrorKind::Null) {
-                if (m_out.types.kindOf(targetFn.returnType) != TypeKind::CPtr) {
+                if (m_out.types.kindOf(targetFn.returnType) != TypeKind::CPtr && targetFn.returnType != kCStrType) {
                     m_diags.error("E_SEMA_OVERLAY_INVALID", m_ast.spans[item],
                                   "overlay `error(null)` requires a C pointer return type");
                     return;
@@ -16258,6 +16239,39 @@ private:
                                   "overlay `error(nonzero|negative)` requires an integer or enum return type");
                     return;
                 }
+            }
+        }
+        const auto cDeclIt = hdr.cFuncDecls.find(cName);
+        if (annotNullableCStr || annotCStr) {
+            if (isCppBridgeTarget) {
+                m_diags.error("E_SEMA_OVERLAY_INVALID", m_ast.spans[item],
+                              "overlay `cstr` return annotation applies only to C functions");
+                return;
+            }
+            if (annotOwns || (annotNullableCStr && annotCStr)) {
+                m_diags.error("E_SEMA_OVERLAY_INVALID", m_ast.spans[item],
+                              "overlay return annotations `owns`, `cstr`, and `nullable cstr` are mutually exclusive");
+                return;
+            }
+            if (annotNullableCStr && errKind == OverlayErrorKind::Null) {
+                m_diags.error("E_SEMA_OVERLAY_INVALID", m_ast.spans[item],
+                              "overlay `nullable cstr` return conflicts with `error(null)`");
+                return;
+            }
+            bool retIsCharPtr = (targetFn.returnType == kCStrType)
+                || (m_out.types.kindOf(targetFn.returnType) == TypeKind::CPtr
+                    && m_out.types.cPtrInfo(targetFn.returnType).pointee == kI8Type);
+            if (retIsCharPtr && cDeclIt != hdr.cFuncDecls.end()) {
+                const auto& rtr = cDeclIt->second.returnType;
+                if (rtr.kind == CTypeRef::Kind::I8 && rtr.pointerDepth == 1 && !rtr.isPlainChar) {
+                    retIsCharPtr = false;
+                }
+            }
+            if (!retIsCharPtr) {
+                m_diags.error("E_SEMA_OVERLAY_INVALID", m_ast.spans[item],
+                              std::string("overlay `") + (annotNullableCStr ? "nullable cstr" : "cstr")
+                                  + "` return requires a `char*` or `const char*` C return type");
+                return;
             }
         }
 
@@ -16338,6 +16352,11 @@ private:
             }
             const std::string pNameStr = !ps.name.empty() ? ps.name : std::string(m_strings.view(cp.name));
             const SymId pNameSym = m_strings.intern(pNameStr);
+            if (ps.hasTypeAnnot) {
+                m_diags.error("E_SEMA_OVERLAY_INVALID", m_ast.spans[item],
+                              "fixed C parameter '" + pNameStr + "' cannot carry a type annotation");
+                return;
+            }
 
             if (ps.mode == "out") {
                 if (m_out.types.kindOf(cParamTy) != TypeKind::CPtr || !m_out.types.cPtrInfo(cParamTy).isMut) {
@@ -16366,7 +16385,11 @@ private:
 
             if (ps.mode == "slice" || ps.mode == "mut_slice") {
                 const bool isMut = (ps.mode == "mut_slice");
+                const CTypeRef* rawCParam = (cDeclIt != hdr.cFuncDecls.end() && ci < cDeclIt->second.params.size())
+                    ? &cDeclIt->second.params[ci].type
+                    : nullptr;
                 TypeId elemTy = kErrorType;
+                std::string sliceCastStr;
                 if (cParamTy == kCStrType) {
                     if (isMut) {
                         m_diags.error("E_SEMA_OVERLAY_INVALID", m_ast.spans[item],
@@ -16374,25 +16397,39 @@ private:
                         return;
                     }
                     elemTy = kU8Type;
+                    sliceCastStr = "const char*";
                 } else if (m_out.types.kindOf(cParamTy) == TypeKind::CPtr) {
-                    if (isMut && !m_out.types.cPtrInfo(cParamTy).isMut) {
+                    const auto& cpi = m_out.types.cPtrInfo(cParamTy);
+                    if (isMut && !cpi.isMut) {
                         m_diags.error("E_SEMA_OVERLAY_INVALID", m_ast.spans[item],
                                       "overlay `mut_slice` parameter '" + pNameStr + "' requires a mutable C pointer");
                         return;
                     }
-                    elemTy = m_out.types.cPtrInfo(cParamTy).pointee;
-                    if (elemTy == kUnitType) {
+                    if (!isMut && cpi.isMut) {
                         m_diags.error("E_SEMA_OVERLAY_INVALID", m_ast.spans[item],
-                                      "overlay `" + ps.mode + "` parameter '" + pNameStr
-                                          + "' cannot use an untyped `void*` element type");
+                                      "overlay `slice` parameter '" + pNameStr + "' requires a `const` C pointer",
+                                      "use `mut_slice` for mutable C pointers");
                         return;
+                    }
+                    if (cpi.pointee == kUnitType) {
+                        elemTy = kU8Type;
+                        sliceCastStr = isMut ? "void*" : "const void*";
+                    } else if (isMut && cpi.pointee == kI8Type && rawCParam != nullptr && rawCParam->isPlainChar) {
+                        elemTy = kU8Type;
+                        sliceCastStr = "char*";
+                    } else {
+                        elemTy = cpi.pointee;
+                        if (!isMut && elemTy == kU8Type) {
+                            sliceCastStr = "const uint8_t*";
+                        }
                     }
                 } else {
                     m_diags.error("E_SEMA_OVERLAY_INVALID", m_ast.spans[item],
                                   "overlay `" + ps.mode + "` parameter '" + pNameStr + "' requires a C pointer");
                     return;
                 }
-                const TypeId sliceTy = m_out.types.internViewSlice(elemTy, isMut);
+                const TypeId sliceTy =
+                    (!isMut && elemTy == kU8Type) ? kStrType : m_out.types.internViewSlice(elemTy, isMut);
                 const uint32_t spIdx = static_cast<uint32_t>(wrapFn.params.size());
                 if (curSpecIdx < specToStriaParam.size()) {
                     specToStriaParam[curSpecIdx] = spIdx;
@@ -16407,6 +16444,7 @@ private:
                 pm.kind = OverlayParamMap::Kind::PassSliceData;
                 pm.striaParamIdx = spIdx;
                 pm.cParamType = cParamTy;
+                pm.cParamTypeStr = std::move(sliceCastStr);
                 winfo.cArgMaps.push_back(std::move(pm));
                 continue;
             }
@@ -16526,9 +16564,149 @@ private:
         }
 
         if (specCursor < specs.size()) {
-            m_diags.error("E_SEMA_OVERLAY_INVALID", m_ast.spans[item],
-                          "too many parameter annotations in overlay function '" + striaName + "'");
-            return;
+            if (!targetFn.isVariadic) {
+                m_diags.error("E_SEMA_OVERLAY_INVALID", m_ast.spans[item],
+                              "too many parameter annotations in overlay function '" + striaName + "'");
+                return;
+            }
+            uint32_t varArgNum = 0;
+            while (specCursor < specs.size()) {
+                const ParamSpec& ps = specs[specCursor++];
+                const std::string pNameStr = !ps.name.empty() ? ps.name : ("va" + std::to_string(varArgNum));
+                ++varArgNum;
+                const SymId pNameSym = m_strings.intern(pNameStr);
+
+                if (ps.mode == "slice" || ps.mode == "mut_slice") {
+                    m_diags.error("E_SEMA_OVERLAY_INVALID", m_ast.spans[item],
+                                  "variadic overlay parameter '" + pNameStr + "' does not support `" + ps.mode + "`");
+                    return;
+                }
+                if (ps.mode == "cstr") {
+                    if (ps.hasTypeAnnot && ps.explicitType != kCStrType) {
+                        m_diags.error("E_SEMA_OVERLAY_INVALID", m_ast.spans[item],
+                                      "overlay `cstr` variadic parameter '" + pNameStr + "' must have type `CStr`");
+                        return;
+                    }
+                    const uint32_t spIdx = static_cast<uint32_t>(wrapFn.params.size());
+                    FnParamInfo spi;
+                    spi.name = pNameSym;
+                    spi.type = kCStrType;
+                    spi.mode = ParamMode::In;
+                    spi.localId = addLocal(pNameSym, kCStrType, m_ast.spans[item], false, false, true);
+                    wrapFn.params.push_back(spi);
+                    OverlayParamMap pm;
+                    pm.kind = OverlayParamMap::Kind::PassVal;
+                    pm.striaParamIdx = spIdx;
+                    pm.cParamType = kCStrType;
+                    pm.isVariadicArg = true;
+                    winfo.cArgMaps.push_back(std::move(pm));
+                    continue;
+                }
+                if (!ps.hasTypeAnnot || ps.explicitType == kErrorType) {
+                    m_diags.error("E_SEMA_OVERLAY_INVALID", m_ast.spans[item],
+                                  "variadic overlay parameter '" + pNameStr
+                                      + "' requires an explicit `: Type` annotation");
+                    return;
+                }
+                const TypeId vaTy = ps.explicitType;
+                if (ps.mode == "out") {
+                    if (vaTy == kUnitType || vaTy == kCStrType
+                        || (m_out.types.kindOf(vaTy) == TypeKind::Struct
+                            && (m_out.types.structInfo(vaTy).isOpaque || m_out.types.structInfo(vaTy).isCppOpaque))
+                        || !isCAbiType(vaTy, /*allowUnit=*/false)) {
+                        m_diags.error("E_SEMA_OVERLAY_INVALID", m_ast.spans[item],
+                                      "variadic overlay `out` parameter '" + pNameStr
+                                          + "' requires a concrete C-ABI value type");
+                        return;
+                    }
+                    const uint32_t outIdx = static_cast<uint32_t>(winfo.outTypes.size());
+                    winfo.outTypes.push_back(vaTy);
+                    OverlayParamMap pm;
+                    pm.kind = OverlayParamMap::Kind::PassOutAddr;
+                    pm.outIdx = outIdx;
+                    pm.cParamType = m_out.types.internCPtr(vaTy, /*isMut=*/true);
+                    pm.isVariadicArg = true;
+                    winfo.cArgMaps.push_back(std::move(pm));
+                    continue;
+                }
+                if (ps.mode == "nullable") {
+                    const bool isOpaque =
+                        (m_out.types.kindOf(vaTy) == TypeKind::Struct
+                         && (m_out.types.structInfo(vaTy).isOpaque || m_out.types.structInfo(vaTy).isCppOpaque));
+                    if (vaTy == kUnitType
+                        || (!isOpaque && vaTy != kCStrType && !isCAbiType(vaTy, /*allowUnit=*/false))) {
+                        m_diags.error("E_SEMA_OVERLAY_INVALID", m_ast.spans[item],
+                                      "variadic overlay `nullable` parameter '" + pNameStr
+                                          + "' requires `cstr`, an opaque handle, or a C-ABI value type");
+                        return;
+                    }
+                    const TypeId optTy = m_out.types.internOption(vaTy);
+                    const TypeId cPtrTy =
+                        (vaTy == kCStrType) ? kCStrType : m_out.types.internCPtr(vaTy, /*isMut=*/false);
+                    const uint32_t spIdx = static_cast<uint32_t>(wrapFn.params.size());
+                    FnParamInfo spi;
+                    spi.name = pNameSym;
+                    spi.type = optTy;
+                    spi.mode = ParamMode::In;
+                    spi.localId = addLocal(pNameSym, optTy, m_ast.spans[item], false, false, true);
+                    wrapFn.params.push_back(spi);
+                    OverlayParamMap pm;
+                    pm.kind = OverlayParamMap::Kind::PassNullableAddr;
+                    pm.striaParamIdx = spIdx;
+                    pm.cParamType = cPtrTy;
+                    if (isOpaque) {
+                        pm.cParamTypeStr = cTypeNameForCast(cPtrTy);
+                    }
+                    pm.isVariadicArg = true;
+                    winfo.cArgMaps.push_back(std::move(pm));
+                    continue;
+                }
+                const bool isOpaque =
+                    (m_out.types.kindOf(vaTy) == TypeKind::Struct
+                     && (m_out.types.structInfo(vaTy).isOpaque || m_out.types.structInfo(vaTy).isCppOpaque));
+                if (vaTy == kUnitType || (!isOpaque && !isCAbiType(vaTy, /*allowUnit=*/false))) {
+                    m_diags.error("E_SEMA_OVERLAY_INVALID", m_ast.spans[item],
+                                  "variadic overlay parameter '" + pNameStr + "' type '"
+                                      + m_out.types.format(vaTy, m_strings) + "' is not C-ABI compatible");
+                    return;
+                }
+                const uint32_t spIdx = static_cast<uint32_t>(wrapFn.params.size());
+                ParamMode mode = ParamMode::In;
+                if (ps.mode == "inout") {
+                    mode = ParamMode::Inout;
+                } else if (ps.mode == "move" || ps.mode == "releases") {
+                    mode = ParamMode::Move;
+                }
+                OverlayParamMap pm;
+                pm.striaParamIdx = spIdx;
+                pm.isVariadicArg = true;
+                if (isOpaque) {
+                    if (annotReleases && mode == ParamMode::In) {
+                        mode = ParamMode::Move;
+                    }
+                    const TypeId cPtrTy = m_out.types.internCPtr(vaTy, /*isMut=*/mode != ParamMode::In);
+                    pm.kind = OverlayParamMap::Kind::PassOpaquePtr;
+                    pm.cParamType = cPtrTy;
+                    pm.cParamTypeStr = cTypeNameForCast(cPtrTy);
+                } else if (mode == ParamMode::Inout) {
+                    pm.kind = OverlayParamMap::Kind::PassAddrInout;
+                    pm.cParamType = m_out.types.internCPtr(vaTy, /*isMut=*/true);
+                } else {
+                    if (annotReleases && m_out.types.isLinear(vaTy)) {
+                        mode = ParamMode::Move;
+                    }
+                    pm.kind = OverlayParamMap::Kind::PassVal;
+                    pm.cParamType = vaTy;
+                }
+                FnParamInfo spi;
+                spi.name = pNameSym;
+                spi.type = vaTy;
+                spi.mode = mode;
+                const bool isInout = (mode == ParamMode::Inout);
+                spi.localId = addLocal(pNameSym, vaTy, m_ast.spans[item], isInout, isInout, true);
+                wrapFn.params.push_back(spi);
+                winfo.cArgMaps.push_back(std::move(pm));
+            }
         }
 
         // Fix up any slice length mappings that appeared BEFORE their slice pointer parameter.
@@ -16590,6 +16768,14 @@ private:
                 winfo.ownedReturnType = handleTy;
                 effectiveCRet = handleTy;
             }
+        } else if (annotNullableCStr) {
+            const TypeId optStrTy = m_out.types.internOption(kStrType);
+            winfo.wrapsNullableCStrReturn = true;
+            winfo.cstrReturnOptionType = optStrTy;
+            effectiveCRet = optStrTy;
+        } else if (annotCStr) {
+            winfo.wrapsCStrReturn = true;
+            effectiveCRet = kStrType;
         }
 
         const bool cRetConsumedByError = (errKind == OverlayErrorKind::NonZero)

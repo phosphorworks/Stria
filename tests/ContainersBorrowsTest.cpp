@@ -2095,4 +2095,345 @@ TEST(ContainersBorrowsTest, RunsContainersArenaAndModernizedExamplesWithStrictC1
     }
 }
 
+TEST(ContainersBorrowsTest, LoopEmbeddedSimdSaturatingVectorizationO2AndO3)
+{
+    constexpr std::string_view kSrc = R"stria(
+module main
+
+fn spread_fire_simd(inout dst: view mut [u8], src: view [u8], decay: view [u8], count: usize) {
+    var i: usize = 0usize
+    loop {
+        if i + 16usize > count {
+            break
+        }
+        let a = vec.[u8, 16].load(src, i)
+        let d = vec.[u8, 16].load(decay, i)
+        let cooled = a -| d
+        vec.[u8, 16].store(inout dst, i, cooled)
+        i = i + 16usize
+    }
+}
+
+fn boost_fire_simd(inout dst: view mut [u8], src: view [u8], addv: view [u8], count: usize) {
+    var i: usize = 0usize
+    loop {
+        if i + 16usize > count {
+            break
+        }
+        let a = vec.[u8, 16].load(src, i)
+        let b = vec.[u8, 16].load(addv, i)
+        let heated = a +| b
+        vec.[u8, 16].store(inout dst, i, heated)
+        i = i + 16usize
+    }
+}
+
+fn sat_i8x16_loop(inout dst: view mut [i8], src: view [i8], rhs: view [i8], count: usize) {
+    var i: usize = 0usize
+    loop {
+        if i + 16usize > count {
+            break
+        }
+        let a = vec.[i8, 16].load(src, i)
+        let b = vec.[i8, 16].load(rhs, i)
+        let s = (a +| b) -| b
+        vec.[i8, 16].store(inout dst, i, s)
+        i = i + 16usize
+    }
+}
+
+fn sat_u16x8_loop(inout dst: view mut [u16], src: view [u16], rhs: view [u16], count: usize) {
+    var i: usize = 0usize
+    loop {
+        if i + 8usize > count {
+            break
+        }
+        let a = vec.[u16, 8].load(src, i)
+        let b = vec.[u16, 8].load(rhs, i)
+        let s = (a -| b) +| b
+        vec.[u16, 8].store(inout dst, i, s)
+        i = i + 8usize
+    }
+}
+
+fn sat_i16x8_loop(inout dst: view mut [i16], src: view [i16], rhs: view [i16], count: usize) {
+    var i: usize = 0usize
+    loop {
+        if i + 8usize > count {
+            break
+        }
+        let a = vec.[i16, 8].load(src, i)
+        let b = vec.[i16, 8].load(rhs, i)
+        let s = (a +| b) -| b
+        vec.[i16, 8].store(inout dst, i, s)
+        i = i + 8usize
+    }
+}
+
+fn main() {
+    var src: [u8; 32] = [
+        0u8, 0u8, 1u8, 1u8, 254u8, 254u8, 255u8, 255u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        254u8, 3u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    ]
+    var dec: [u8; 32] = [
+        0u8, 1u8, 1u8, 2u8, 1u8, 2u8, 1u8, 255u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        5u8, 10u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    ]
+    var dst_sub: [u8; 32] = [
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    ]
+    var dst_add: [u8; 32] = [
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    ]
+
+    {
+        var dm = Slice.as_mut(inout dst_sub)
+        spread_fire_simd(inout dm, Slice.as_view(src), Slice.as_view(dec), 32usize)
+    }
+    assert(dst_sub[0usize] == 0u8)
+    assert(dst_sub[1usize] == 0u8)
+    assert(dst_sub[2usize] == 0u8)
+    assert(dst_sub[3usize] == 0u8)
+    assert(dst_sub[4usize] == 253u8)
+    assert(dst_sub[5usize] == 252u8)
+    assert(dst_sub[6usize] == 254u8)
+    assert(dst_sub[7usize] == 0u8)
+    assert(dst_sub[16usize] == 249u8)
+    assert(dst_sub[17usize] == 0u8)
+
+    {
+        var dm = Slice.as_mut(inout dst_add)
+        boost_fire_simd(inout dm, Slice.as_view(src), Slice.as_view(dec), 32usize)
+    }
+    assert(dst_add[0usize] == 0u8)
+    assert(dst_add[1usize] == 1u8)
+    assert(dst_add[2usize] == 2u8)
+    assert(dst_add[3usize] == 3u8)
+    assert(dst_add[4usize] == 255u8)
+    assert(dst_add[5usize] == 255u8)
+    assert(dst_add[6usize] == 255u8)
+    assert(dst_add[7usize] == 255u8)
+    assert(dst_add[16usize] == 255u8)
+    assert(dst_add[17usize] == 13u8)
+
+    // Verify signed i8x16, u16x8, i16x8, u32x4, and i32x4 edge saturation.
+    var s8_a: [i8; 16] = [127i8, -128i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8]
+    var s8_b: [i8; 16] = [10i8, -10i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8]
+    var s8_d: [i8; 16] = [0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8]
+    {
+        var dm = Slice.as_mut(inout s8_d)
+        sat_i8x16_loop(inout dm, Slice.as_view(s8_a), Slice.as_view(s8_b), 16usize)
+    }
+    assert(s8_d[0usize] == 117i8)
+    assert(s8_d[1usize] == -118i8)
+
+    var u16_a: [u16; 8] = [65535u16, 10u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16]
+    var u16_b: [u16; 8] = [100u16, 20u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16]
+    var u16_d: [u16; 8] = [0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16]
+    {
+        var dm = Slice.as_mut(inout u16_d)
+        sat_u16x8_loop(inout dm, Slice.as_view(u16_a), Slice.as_view(u16_b), 8usize)
+    }
+    assert(u16_d[0usize] == 65535u16)
+    assert(u16_d[1usize] == 20u16)
+
+    var i16_a: [i16; 8] = [32767i16, -32768i16, 0i16, 0i16, 0i16, 0i16, 0i16, 0i16]
+    var i16_b: [i16; 8] = [5i16, -5i16, 0i16, 0i16, 0i16, 0i16, 0i16, 0i16]
+    var i16_d: [i16; 8] = [0i16, 0i16, 0i16, 0i16, 0i16, 0i16, 0i16, 0i16]
+    {
+        var dm = Slice.as_mut(inout i16_d)
+        sat_i16x8_loop(inout dm, Slice.as_view(i16_a), Slice.as_view(i16_b), 8usize)
+    }
+    assert(i16_d[0usize] == 32762i16)
+    assert(i16_d[1usize] == -32763i16)
+
+    let v32a = vec.[i32, 4].new(2147483647, -2147483648, 10, -10)
+    let v32b = vec.[i32, 4].new(5, -5, 20, -20)
+    let v32s = v32a +| v32b
+    let v32d = v32a -| v32b
+    assert(v32s[0usize] == 2147483647)
+    assert(v32s[1usize] == -2147483648)
+    assert(v32s[2usize] == 30)
+    assert(v32s[3usize] == -30)
+    assert(v32d[0usize] == 2147483642)
+    assert(v32d[1usize] == -2147483643)
+    assert(v32d[2usize] == -10)
+    assert(v32d[3usize] == 10)
+
+    let vu32a = vec.[u32, 4].new(4294967295u32, 0u32, 100u32, 1u32)
+    let vu32b = vec.[u32, 4].new(10u32, 10u32, 200u32, 1u32)
+    let vu32s = vu32a +| vu32b
+    let vu32d = vu32a -| vu32b
+    assert(vu32s[0usize] == 4294967295u32)
+    assert(vu32s[1usize] == 10u32)
+    assert(vu32d[1usize] == 0u32)
+    assert(vu32d[2usize] == 0u32)
+    assert(vu32d[3usize] == 0u32)
+
+    io.println("simd-sat-ok")
+}
+)stria";
+
+    std::string cSrc;
+    emitAndRunContainersBorrowsC11(kSrc, {}, 0, "simd-sat-ok\n", "stria_cb_simd_sat_o3_", false, &cSrc);
+
+#if defined(__x86_64__)
+    const auto dir = StriaTest::makeUniqueTempDir("stria_cb_simd_o3_asm_");
+    ASSERT_FALSE(dir.empty());
+    const StriaTest::TempDirGuard guard(dir);
+    const auto cPath = guard.path() / "simd_loop.c";
+    ASSERT_TRUE(StriaTest::writeTextFile(cPath, cSrc));
+
+    const auto compilers = StriaTest::detectCCompilers();
+    ASSERT_FALSE(compilers.empty());
+    const char* optLevels[] = {"-O2", "-O3"};
+    for (const auto& cc : compilers) {
+        for (const char* opt : optLevels) {
+            SCOPED_TRACE(cc + " " + opt);
+            const auto asmPath = guard.path() / "simd_loop.s";
+            const ProcResult asmRes = runCommand({cc, "-std=c11", "-Wall", "-Wextra", "-Wpedantic", "-Werror", opt,
+                                                  "-S", cPath.string(), "-o", asmPath.string()});
+            ASSERT_EQ(asmRes.exitCode, 0) << cc << " " << opt << ":\n" << asmRes.stderrText;
+            std::ifstream ifs(asmPath);
+            ASSERT_TRUE(ifs.is_open()) << asmPath;
+            const std::string asmText((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+            EXPECT_NE(asmText.find("psubusb"), std::string::npos) << cc << " " << opt << " missing psubusb";
+            EXPECT_NE(asmText.find("paddusb"), std::string::npos) << cc << " " << opt << " missing paddusb";
+            EXPECT_NE(asmText.find("psubsb"), std::string::npos) << cc << " " << opt << " missing psubsb";
+            EXPECT_NE(asmText.find("paddsb"), std::string::npos) << cc << " " << opt << " missing paddsb";
+            EXPECT_NE(asmText.find("psubusw"), std::string::npos) << cc << " " << opt << " missing psubusw";
+            EXPECT_NE(asmText.find("paddusw"), std::string::npos) << cc << " " << opt << " missing paddusw";
+            EXPECT_NE(asmText.find("psubsw"), std::string::npos) << cc << " " << opt << " missing psubsw";
+            EXPECT_NE(asmText.find("paddsw"), std::string::npos) << cc << " " << opt << " missing paddsw";
+        }
+    }
+#endif
+}
+
+TEST(ContainersBorrowsTest, HexEscapesInByteStringConstFmtAndQuery)
+{
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
+
+    constexpr std::string_view kSrc = R"stria(
+module main
+
+const ESC_BYTE: u8 = '\x1b'
+const ZERO_BYTE: u8 = '\x00'
+const MAX_BYTE: u8 = '\xff'
+
+const SGR_FG: [Str; 2] = ["\x1b[38;5;0m", "\x1b[38;5;52m"]
+const ESC_HEX_FOLLOW: Str = "\x1babc"
+const ESC_CSTR: CStr = "\x1babc"
+
+static_assert(ESC_BYTE == 27u8)
+static_assert(ZERO_BYTE == 0u8)
+static_assert(MAX_BYTE == 255u8)
+
+fn match_esc(b: u8) -> i32 {
+    match b {
+        '\x1b' => 27,
+        '\xff' => 255,
+        _ => 0,
+    }
+}
+
+fn main() needs Alloc {
+    let rt_esc: u8 = '\x1b'
+    let rt_max: u8 = '\xff'
+    assert(rt_esc == ESC_BYTE)
+    assert(rt_max == MAX_BYTE)
+    assert(match_esc(rt_esc) == 27)
+    assert(match_esc(rt_max) == 255)
+
+    // Verify exact decoded byte lengths and values for runtime and const strings.
+    let sgr0 = "\x1b[38;5;0m"
+    assert(Slice.len(sgr0) == 9usize)
+    assert(sgr0[0usize] == 27u8)
+    assert(sgr0[1usize] == '[')
+    assert(sgr0[8usize] == 'm')
+
+    assert(Slice.len(SGR_FG[0usize]) == 9usize)
+    assert(SGR_FG[0usize][0usize] == 27u8)
+    assert(Slice.len(SGR_FG[1usize]) == 10usize)
+    assert(SGR_FG[1usize][0usize] == 27u8)
+
+    // Hex digits immediately following \x1b remain literal ASCII bytes.
+    let hex_follow = "\x1babc"
+    assert(Slice.len(hex_follow) == 4usize)
+    assert(hex_follow[0usize] == 27u8)
+    assert(hex_follow[1usize] == 'a')
+    assert(hex_follow[2usize] == 'b')
+    assert(hex_follow[3usize] == 'c')
+    assert(hex_follow == ESC_HEX_FOLLOW)
+
+    // Verify fmt.to, String.fmt, and TempStr.fmt decode \xHH in format templates.
+    var buf = [
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    ]
+    let n = {
+        var bm = Slice.as_mut(inout buf)
+        match fmt.to(inout bm, "\x1b[{};5;{}m", 38u8, 52u8) {
+            .Some(len) => len,
+            .None => 0usize,
+        }
+    }
+    assert(n == 10usize)
+    assert(buf[0usize] == 27u8)
+    assert(buf[1usize] == '[')
+    assert(buf[9usize] == 'm')
+
+    let fstr = String.fmt("\x1b[{};5;{}m", 38u8, 52u8)
+    assert(String.as_str(fstr) == SGR_FG[1usize])
+
+    var arena = BumpArena.new(256usize)
+    with Scratch = inout arena {
+        let ts = TempStr.fmt("\x1babc={}", ESC_CSTR)
+        assert(TempStr.len(ts) == 9usize)
+        assert(TempStr.as_str(ts)[0usize] == 27u8)
+        assert(TempStr.as_str(ts)[1usize] == 'a')
+        assert(TempStr.as_str(ts)[5usize] == 27u8)
+        assert(TempStr.as_str(ts)[6usize] == 'a')
+    }
+
+    io.println("hex-escapes-ok")
+}
+)stria";
+
+    std::string cSrc;
+    emitAndRunContainersBorrowsC11(kSrc, {}, 0, "hex-escapes-ok\n", "stria_cb_hex_esc_", false, &cSrc);
+
+    // Emitted C11 uses 3-digit octal escapes so following hex digits never merge into the escape.
+    EXPECT_NE(cSrc.find("\"\\033abc\""), std::string::npos) << cSrc;
+    EXPECT_EQ(cSrc.find("\\x1babc"), std::string::npos) << cSrc;
+
+    // Verify stria query escapes non-printable bytes cleanly as \x1b.
+    const auto dir = StriaTest::makeUniqueTempDir("stria_cb_hex_query_");
+    ASSERT_FALSE(dir.empty());
+    const StriaTest::TempDirGuard guard(dir);
+    const auto striaPath = guard.path() / "hex_query.stria";
+    ASSERT_TRUE(StriaTest::writeTextFile(striaPath, kSrc));
+    const ProcResult qRes = runCommand({STRIA_BIN_PATH, "query", "symbols", striaPath.string(), "--json"});
+    ASSERT_EQ(qRes.exitCode, 0) << qRes.stderrText;
+    EXPECT_NE(qRes.stdoutText.find("\\\\x1babc"), std::string::npos) << qRes.stdoutText;
+
+    // Verify \x00 followed by a hex digit still fails with interior NUL in CStr.
+    const auto badNul = checkContainersBorrowsSource(R"stria(
+module main
+const BAD: CStr = "\x00a"
+fn main() {}
+)stria");
+    EXPECT_TRUE(badNul.hasCode("E_SEMA_CSTR_INTERIOR_NUL")) << badNul.diags.renderHuman(badNul.sources);
+}
+
 } // namespace

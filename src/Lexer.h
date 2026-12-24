@@ -173,6 +173,8 @@ struct TokenPool
 };
 
 const char* tokenKindName(TokenKind kind);
+bool decodeByteLit(std::string_view raw, uint8_t& out);
+bool unquoteStringLit(std::string_view raw, std::string& out);
 TokenPool lexFile(FileId fileId, const SourceManager& sources, StringPool& strings, DiagSink& diags);
 
 } // namespace Stria
