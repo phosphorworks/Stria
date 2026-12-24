@@ -94,6 +94,8 @@ bool isPlainImpl(const TypePool& pool, TypeId id, std::unordered_set<TypeId>& ac
     case TypeKind::I16Be:
     case TypeKind::I32Be:
     case TypeKind::I64Be:
+    case TypeKind::BitUInt:
+    case TypeKind::SimdVec:
         return true;
     case TypeKind::Distinct:
         return isPlainImpl(pool, pool.distinctInfo(id).underlying, active);
@@ -346,8 +348,324 @@ bool needsDropImpl(const TypePool& pool, TypeId id, std::unordered_set<TypeId>& 
     }
 }
 
+uint64_t simdElemSize(TypeKind k)
+{
+    switch (k) {
+    case TypeKind::I8:
+    case TypeKind::U8:
+        return 1;
+    case TypeKind::I16:
+    case TypeKind::U16:
+        return 2;
+    case TypeKind::I32:
+    case TypeKind::U32:
+    case TypeKind::F32:
+        return 4;
+    case TypeKind::I64:
+    case TypeKind::U64:
+    case TypeKind::F64:
+        return 8;
+    default:
+        return 0;
+    }
+}
+
+uint64_t bitUIntStorageBytes(uint8_t bits)
+{
+    if (bits <= 8) {
+        return 1;
+    }
+    if (bits <= 16) {
+        return 2;
+    }
+    if (bits <= 32) {
+        return 4;
+    }
+    return 8;
+}
+
+uint64_t packedBitWidthOfImpl(const TypePool& pool, TypeId id, std::unordered_set<TypeId>& active)
+{
+    if (!active.insert(id).second) {
+        return 0;
+    }
+    const ScopedVisit guard{active, id};
+    switch (pool.kindOf(id)) {
+    case TypeKind::Bool:
+        return 1;
+    case TypeKind::BitUInt:
+        return pool.bitUIntInfo(id).bits;
+    case TypeKind::I8:
+    case TypeKind::U8:
+        return 8;
+    case TypeKind::I16:
+    case TypeKind::U16:
+    case TypeKind::U16Le:
+    case TypeKind::U16Be:
+    case TypeKind::I16Le:
+    case TypeKind::I16Be:
+        return 16;
+    case TypeKind::I32:
+    case TypeKind::U32:
+    case TypeKind::F32:
+    case TypeKind::U32Le:
+    case TypeKind::U32Be:
+    case TypeKind::I32Le:
+    case TypeKind::I32Be:
+        return 32;
+    case TypeKind::I64:
+    case TypeKind::U64:
+    case TypeKind::F64:
+    case TypeKind::U64Le:
+    case TypeKind::U64Be:
+    case TypeKind::I64Le:
+    case TypeKind::I64Be:
+        return 64;
+    case TypeKind::Struct: {
+        const auto& si = pool.structInfo(id);
+        if (si.layoutKind != StructLayoutKind::Packed || si.isLinear || si.isView) {
+            return 0;
+        }
+        uint64_t total = 0;
+        for (const auto& f : si.fields) {
+            const uint64_t fw = packedBitWidthOfImpl(pool, f.type, active);
+            if (fw == 0 || !addCheckedU64(total, fw, total)) {
+                return 0;
+            }
+        }
+        return total;
+    }
+    default:
+        return 0;
+    }
+}
+
+TypeLayout layoutOfImpl(const TypePool& pool, TypeId id, std::unordered_set<TypeId>& active);
+
+StructLayout structLayoutOfImpl(const TypePool& pool, TypeId id, std::unordered_set<TypeId>& active)
+{
+    if (pool.kindOf(id) != TypeKind::Struct) {
+        return StructLayout{};
+    }
+    if (!active.insert(id).second) {
+        return StructLayout{};
+    }
+    const ScopedVisit guard{active, id};
+    const auto& si = pool.structInfo(id);
+
+    if (si.layoutKind == StructLayoutKind::Packed) {
+        StructLayout res;
+        res.align = 1;
+        res.naturalAlign = 1;
+        uint64_t bitPos = 0;
+        res.fields.reserve(si.fields.size());
+        for (const auto& f : si.fields) {
+            const uint64_t bw = packedBitWidthOfImpl(pool, f.type, active);
+            if (bw == 0) {
+                return StructLayout{};
+            }
+            FieldLayout fl;
+            fl.bitOffset = bitPos;
+            fl.bitWidth = bw;
+            fl.byteOffset = bitPos / 8ULL;
+            fl.byteSize = (bw + 7ULL) / 8ULL;
+            fl.align = 1;
+            if (!addCheckedU64(bitPos, bw, bitPos)) {
+                return StructLayout{};
+            }
+            res.fields.push_back(fl);
+        }
+        res.totalBits = bitPos;
+        res.size = (bitPos == 0) ? 1ULL : ((bitPos + 7ULL) / 8ULL);
+        res.hasPadding = (bitPos == 0) ? false : ((bitPos % 8ULL) != 0);
+        res.valid = true;
+        return res;
+    }
+
+    if (si.layoutKind == StructLayoutKind::Std140 || si.layoutKind == StructLayoutKind::Std430) {
+        const bool is140 = (si.layoutKind == StructLayoutKind::Std140);
+        StructLayout res;
+        if (si.fields.empty()) {
+            res.naturalAlign = is140 ? 16ULL : 1ULL;
+            res.align = (si.explicitAlign > res.naturalAlign) ? si.explicitAlign : res.naturalAlign;
+            res.size = res.align;
+            res.hasPadding = (res.size > 1ULL);
+            res.valid = true;
+            return res;
+        }
+        uint64_t offset = 0;
+        uint64_t maxAlign = 1;
+        bool hasPad = false;
+        res.fields.reserve(si.fields.size());
+        for (const auto& f : si.fields) {
+            TypeId ft = f.type;
+            while (pool.kindOf(ft) == TypeKind::Distinct) {
+                ft = pool.distinctInfo(ft).underlying;
+            }
+            uint64_t fSize = 0;
+            uint64_t fAlign = 1;
+            uint64_t arrStride = 0;
+            bool isStridedArr = false;
+            bool fieldHasPad = false;
+
+            const TypeKind fk = pool.kindOf(ft);
+            if (fk == TypeKind::Array) {
+                const auto& ai = pool.arrayInfo(ft);
+                if (ai.length == 0) {
+                    return StructLayout{};
+                }
+                TypeId et = ai.elem;
+                while (pool.kindOf(et) == TypeKind::Distinct) {
+                    et = pool.distinctInfo(et).underlying;
+                }
+                const TypeLayout el = layoutOfImpl(pool, et, active);
+                if (!el.valid) {
+                    return StructLayout{};
+                }
+                if (is140) {
+                    if (!alignUpChecked(el.align, 16ULL, fAlign)) {
+                        return StructLayout{};
+                    }
+                    if (!alignUpChecked(el.size, 16ULL, arrStride)) {
+                        return StructLayout{};
+                    }
+                    isStridedArr = (arrStride > el.size);
+                    fieldHasPad = isStridedArr || el.hasPadding;
+                } else {
+                    fAlign = el.align;
+                    if (!alignUpChecked(el.size, el.align, arrStride)) {
+                        return StructLayout{};
+                    }
+                    fieldHasPad = (arrStride > el.size) || el.hasPadding;
+                }
+                if (!mulCheckedU64(arrStride, ai.length, fSize)) {
+                    return StructLayout{};
+                }
+            } else if (fk == TypeKind::Struct) {
+                const StructLayout nsl = structLayoutOfImpl(pool, ft, active);
+                if (!nsl.valid) {
+                    return StructLayout{};
+                }
+                if (is140) {
+                    if (!alignUpChecked(nsl.align, 16ULL, fAlign)) {
+                        return StructLayout{};
+                    }
+                    if (!alignUpChecked(nsl.size, 16ULL, fSize)) {
+                        return StructLayout{};
+                    }
+                    fieldHasPad = (fSize > nsl.size) || (!pool.structInfo(ft).isZeroPad && nsl.hasPadding);
+                } else {
+                    fAlign = nsl.align;
+                    fSize = nsl.size;
+                    fieldHasPad = (!pool.structInfo(ft).isZeroPad && nsl.hasPadding);
+                }
+            } else {
+                const TypeLayout fl = layoutOfImpl(pool, ft, active);
+                if (!fl.valid) {
+                    return StructLayout{};
+                }
+                fSize = fl.size;
+                fAlign = fl.align;
+                fieldHasPad = fl.hasPadding;
+            }
+
+            uint64_t aligned = 0;
+            if (!alignUpChecked(offset, fAlign, aligned)) {
+                return StructLayout{};
+            }
+            if (aligned != offset || fieldHasPad) {
+                hasPad = true;
+            }
+            FieldLayout flOut;
+            flOut.byteOffset = aligned;
+            flOut.byteSize = fSize;
+            flOut.align = fAlign;
+            flOut.arrayStride = arrStride;
+            flOut.isStridedStd140Array = isStridedArr;
+            res.fields.push_back(flOut);
+            if (!addCheckedU64(aligned, fSize, offset)) {
+                return StructLayout{};
+            }
+            maxAlign = std::max(maxAlign, fAlign);
+        }
+        uint64_t natAlign = maxAlign;
+        if (is140) {
+            if (!alignUpChecked(maxAlign, 16ULL, natAlign)) {
+                return StructLayout{};
+            }
+        }
+        res.naturalAlign = natAlign;
+        res.align = (si.explicitAlign > natAlign) ? si.explicitAlign : natAlign;
+        if (!alignUpChecked(offset, res.align, res.size)) {
+            return StructLayout{};
+        }
+        if (res.size != offset) {
+            hasPad = true;
+        }
+        res.hasPadding = hasPad;
+        res.valid = true;
+        return res;
+    }
+
+    // Default or @repr(C) layout.
+    StructLayout res;
+    if (si.fields.empty()) {
+        res.naturalAlign = 1;
+        res.align = (si.explicitAlign > 1ULL) ? si.explicitAlign : 1ULL;
+        res.size = res.align;
+        res.hasPadding = (res.size > 1ULL);
+        res.valid = true;
+        return res;
+    }
+    uint64_t offset = 0;
+    uint64_t maxAlign = 1;
+    bool hasPad = false;
+    res.fields.reserve(si.fields.size());
+    for (const auto& f : si.fields) {
+        const TypeLayout fl = layoutOfImpl(pool, f.type, active);
+        if (!fl.valid) {
+            return StructLayout{};
+        }
+        uint64_t aligned = 0;
+        if (!alignUpChecked(offset, fl.align, aligned)) {
+            return StructLayout{};
+        }
+        if (aligned != offset || fl.hasPadding) {
+            hasPad = true;
+        }
+        FieldLayout flOut;
+        flOut.byteOffset = aligned;
+        flOut.byteSize = fl.size;
+        flOut.align = fl.align;
+        res.fields.push_back(flOut);
+        if (!addCheckedU64(aligned, fl.size, offset)) {
+            return StructLayout{};
+        }
+        maxAlign = std::max(maxAlign, fl.align);
+    }
+    res.naturalAlign = maxAlign;
+    res.align = (si.explicitAlign > maxAlign) ? si.explicitAlign : maxAlign;
+    if (!alignUpChecked(offset, res.align, res.size)) {
+        return StructLayout{};
+    }
+    if (res.size != offset) {
+        hasPad = true;
+    }
+    res.hasPadding = hasPad;
+    res.valid = true;
+    return res;
+}
+
 TypeLayout layoutOfImpl(const TypePool& pool, TypeId id, std::unordered_set<TypeId>& active)
 {
+    if (pool.kindOf(id) == TypeKind::Struct) {
+        const StructLayout sl = structLayoutOfImpl(pool, id, active);
+        if (!sl.valid) {
+            return TypeLayout{};
+        }
+        const auto& si = pool.structInfo(id);
+        return TypeLayout{sl.size, sl.align, si.isZeroPad ? false : sl.hasPadding, true};
+    }
     if (!active.insert(id).second) {
         return TypeLayout{};
     }
@@ -362,6 +680,20 @@ TypeLayout layoutOfImpl(const TypePool& pool, TypeId id, std::unordered_set<Type
     case TypeKind::I8:
     case TypeKind::U8:
         return TypeLayout{1, 1, false, true};
+    case TypeKind::BitUInt: {
+        const uint64_t bytes = bitUIntStorageBytes(pool.bitUIntInfo(id).bits);
+        return TypeLayout{bytes, bytes, false, true};
+    }
+    case TypeKind::SimdVec: {
+        const auto& sv = pool.simdVecInfo(id);
+        const uint64_t es = simdElemSize(pool.kindOf(sv.elem));
+        if (es == 0 || sv.lanes == 0) {
+            return TypeLayout{};
+        }
+        const uint64_t sz = es * static_cast<uint64_t>(sv.lanes);
+        const uint64_t al = std::min<uint64_t>(sz, 64ULL);
+        return TypeLayout{sz, al, false, true};
+    }
     case TypeKind::I16:
     case TypeKind::U16:
         return TypeLayout{2, 2, false, true};
@@ -413,40 +745,6 @@ TypeLayout layoutOfImpl(const TypePool& pool, TypeId id, std::unordered_set<Type
         }
         return TypeLayout{totalSize, el.align, el.hasPadding, true};
     }
-    case TypeKind::Struct: {
-        const auto& si = pool.structInfo(id);
-        if (si.fields.empty()) {
-            return TypeLayout{1, 1, false, true};
-        }
-        uint64_t offset = 0;
-        uint64_t maxAlign = 1;
-        bool hasPad = false;
-        for (const auto& f : si.fields) {
-            const TypeLayout fl = layoutOfImpl(pool, f.type, active);
-            if (!fl.valid) {
-                return TypeLayout{};
-            }
-            uint64_t aligned = 0;
-            if (!alignUpChecked(offset, fl.align, aligned)) {
-                return TypeLayout{};
-            }
-            if (aligned != offset || fl.hasPadding) {
-                hasPad = true;
-            }
-            if (!addCheckedU64(aligned, fl.size, offset)) {
-                return TypeLayout{};
-            }
-            maxAlign = std::max(maxAlign, fl.align);
-        }
-        uint64_t finalSize = 0;
-        if (!alignUpChecked(offset, maxAlign, finalSize)) {
-            return TypeLayout{};
-        }
-        if (finalSize != offset) {
-            hasPad = true;
-        }
-        return TypeLayout{finalSize, maxAlign, hasPad, true};
-    }
     case TypeKind::Tuple: {
         const auto& ti = pool.tupleInfo(id);
         uint64_t offset = 0;
@@ -477,6 +775,51 @@ TypeLayout layoutOfImpl(const TypePool& pool, TypeId id, std::unordered_set<Type
             hasPad = true;
         }
         return TypeLayout{finalSize, maxAlign, hasPad, true};
+    }
+    case TypeKind::Enum: {
+        const auto& ei = pool.enumInfo(id);
+        bool hasAnyPayload = false;
+        uint64_t unionSize = 0;
+        uint64_t unionAlign = 1;
+        for (const auto& v : ei.variants) {
+            if (v.payloads.empty()) {
+                continue;
+            }
+            hasAnyPayload = true;
+            uint64_t vOff = 0;
+            uint64_t vMaxAlign = 1;
+            for (TypeId pt : v.payloads) {
+                const TypeLayout pl = layoutOfImpl(pool, pt, active);
+                if (!pl.valid) {
+                    return TypeLayout{};
+                }
+                uint64_t aligned = 0;
+                if (!alignUpChecked(vOff, pl.align, aligned) || !addCheckedU64(aligned, pl.size, vOff)) {
+                    return TypeLayout{};
+                }
+                vMaxAlign = std::max(vMaxAlign, pl.align);
+            }
+            uint64_t vSize = 0;
+            if (!alignUpChecked(vOff, vMaxAlign, vSize)) {
+                return TypeLayout{};
+            }
+            unionAlign = std::max(unionAlign, vMaxAlign);
+            unionSize = std::max(unionSize, vSize);
+        }
+        if (!hasAnyPayload) {
+            return TypeLayout{4, 4, false, true};
+        }
+        uint64_t paddedUnionSize = 0;
+        uint64_t unionOffset = 0;
+        uint64_t endOffset = 0;
+        const uint64_t structAlign = std::max<uint64_t>(4ULL, unionAlign);
+        uint64_t finalSize = 0;
+        if (!alignUpChecked(unionSize, unionAlign, paddedUnionSize) || !alignUpChecked(4ULL, unionAlign, unionOffset)
+            || !addCheckedU64(unionOffset, paddedUnionSize, endOffset)
+            || !alignUpChecked(endOffset, structAlign, finalSize)) {
+            return TypeLayout{};
+        }
+        return TypeLayout{finalSize, structAlign, true, true};
     }
     default:
         return TypeLayout{};
@@ -514,6 +857,7 @@ bool isBitValidImpl(const TypePool& pool, TypeId id, std::unordered_set<TypeId>&
     case TypeKind::I16Be:
     case TypeKind::I32Be:
     case TypeKind::I64Be:
+    case TypeKind::SimdVec:
         return true;
     case TypeKind::Distinct:
         return isBitValidImpl(pool, pool.distinctInfo(id).underlying, active);
@@ -530,7 +874,7 @@ bool isBitValidImpl(const TypePool& pool, TypeId id, std::unordered_set<TypeId>&
             }
         }
         const TypeLayout lay = pool.layoutOf(id);
-        return lay.valid && !lay.hasPadding;
+        return lay.valid && (si.isZeroPad || !lay.hasPadding);
     }
     default:
         // Excludes bool, closed enums, Option, Unit, Str, ViewSlice, Table, non-@flat structs.
@@ -571,6 +915,8 @@ bool isZeroValidImpl(const TypePool& pool, TypeId id, std::unordered_set<TypeId>
     case TypeKind::I16Be:
     case TypeKind::I32Be:
     case TypeKind::I64Be:
+    case TypeKind::BitUInt:
+    case TypeKind::SimdVec:
         return true;
     case TypeKind::Distinct:
         return isZeroValidImpl(pool, pool.distinctInfo(id).underlying, active);
@@ -738,6 +1084,43 @@ bool TypePool::isNumeric(TypeId id) const
     return isInt(id) || isFloat(id);
 }
 
+bool TypePool::isBitUInt(TypeId id) const
+{
+    return kindOf(id) == TypeKind::BitUInt;
+}
+
+uint8_t TypePool::bitUIntBits(TypeId id) const
+{
+    if (kindOf(id) != TypeKind::BitUInt) {
+        return 0;
+    }
+    return m_bitUInts[m_payload[id]].bits;
+}
+
+bool TypePool::isSimdVec(TypeId id) const
+{
+    return kindOf(id) == TypeKind::SimdVec;
+}
+
+bool TypePool::isValidSimdElem(TypeKind k)
+{
+    return simdElemSize(k) != 0;
+}
+
+bool TypePool::isValidSimdLanes(uint32_t lanes)
+{
+    return lanes == 2U || lanes == 4U || lanes == 8U || lanes == 16U || lanes == 32U;
+}
+
+bool TypePool::isValidSimd(TypeId elem, uint32_t lanes) const
+{
+    const uint64_t es = simdElemSize(kindOf(elem));
+    if (es == 0 || !isValidSimdLanes(lanes)) {
+        return false;
+    }
+    return (es * static_cast<uint64_t>(lanes)) <= 64ULL;
+}
+
 bool TypePool::isEndianInt(TypeId id) const
 {
     return endianNativeType(id) != kErrorType;
@@ -871,6 +1254,238 @@ TypeLayout TypePool::layoutOf(TypeId id) const
 {
     std::unordered_set<TypeId> visited;
     return layoutOfImpl(*this, id, visited);
+}
+
+StructLayout TypePool::structLayoutOf(TypeId id) const
+{
+    std::unordered_set<TypeId> visited;
+    return structLayoutOfImpl(*this, id, visited);
+}
+
+uint64_t TypePool::packedBitWidthOf(TypeId id) const
+{
+    std::unordered_set<TypeId> visited;
+    return packedBitWidthOfImpl(*this, id, visited);
+}
+
+bool TypePool::isGpuLegalType(TypeId id, StructLayoutKind layoutKind, std::string* reasonOut) const
+{
+    std::unordered_set<TypeId> active;
+    auto check = [&](auto&& self, TypeId cur, bool insideArray) -> bool {
+        if (cur == kErrorType) {
+            return true;
+        }
+        if (!active.insert(cur).second) {
+            return false;
+        }
+        const ScopedVisit guard{active, cur};
+        switch (kindOf(cur)) {
+        case TypeKind::I32:
+        case TypeKind::U32:
+        case TypeKind::F32:
+        case TypeKind::F64:
+            return true;
+        case TypeKind::SimdVec: {
+            const auto& sv = simdVecInfo(cur);
+            const TypeKind ek = kindOf(sv.elem);
+            const bool elemOk =
+                (ek == TypeKind::I32 || ek == TypeKind::U32 || ek == TypeKind::F32 || ek == TypeKind::F64);
+            const bool lanesOk = (sv.lanes == 2U || sv.lanes == 4U);
+            if (!elemOk || !lanesOk) {
+                if (reasonOut) {
+                    *reasonOut = "GPU layout requires 2- or 4-lane vectors of i32, u32, f32 or f64";
+                }
+                return false;
+            }
+            return true;
+        }
+        case TypeKind::Distinct:
+            return self(self, distinctInfo(cur).underlying, insideArray);
+        case TypeKind::Array: {
+            const auto& ai = arrayInfo(cur);
+            if (ai.length == 0) {
+                if (reasonOut) {
+                    *reasonOut = "GPU layout forbids zero-length arrays";
+                }
+                return false;
+            }
+            if (insideArray && layoutKind == StructLayoutKind::Std140) {
+                const TypeLayout el = layoutOf(ai.elem);
+                if (!el.valid || (el.size % 16ULL) != 0) {
+                    if (reasonOut) {
+                        *reasonOut = "nested arrays with sub-16-byte stride are unsupported in @layout(std140)";
+                    }
+                    return false;
+                }
+            }
+            return self(self, ai.elem, true);
+        }
+        case TypeKind::Struct: {
+            const auto& si = structInfo(cur);
+            if (si.isLinear || si.isView || si.layoutKind == StructLayoutKind::Packed) {
+                if (reasonOut) {
+                    *reasonOut = "GPU layout forbids view, linear or @packed structs";
+                }
+                return false;
+            }
+            if (layoutKind == StructLayoutKind::Std140 && si.layoutKind != StructLayoutKind::Std140) {
+                // Allow default/@flat nested structs only if they contain no arrays or nested structs whose std140
+                // alignment/stride differs from C layout.
+                for (const auto& f : si.fields) {
+                    TypeId ft = f.type;
+                    while (kindOf(ft) == TypeKind::Distinct) {
+                        ft = distinctInfo(ft).underlying;
+                    }
+                    if (kindOf(ft) == TypeKind::Array || kindOf(ft) == TypeKind::Struct) {
+                        if (reasonOut) {
+                            *reasonOut = "nested struct containing an array or struct requires @layout(std140)";
+                        }
+                        return false;
+                    }
+                }
+            }
+            if (layoutKind == StructLayoutKind::Std430 && si.layoutKind == StructLayoutKind::Std140) {
+                if (reasonOut) {
+                    *reasonOut = "cannot nest @layout(std140) struct inside @layout(std430)";
+                }
+                return false;
+            }
+            for (const auto& f : si.fields) {
+                if (!self(self, f.type, false)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        default:
+            if (reasonOut) {
+                *reasonOut = "type is not legal in GPU @layout(std140/std430) structs";
+            }
+            return false;
+        }
+    };
+    return check(check, id, false);
+}
+
+uint64_t TypePool::abiHashOf(TypeId id, const StringPool& strings) const
+{
+    uint64_t h = 14695981039346656037ULL;
+    auto mixByte = [&](uint8_t b) {
+        h ^= static_cast<uint64_t>(b);
+        h *= 1099511628211ULL;
+    };
+    auto mixU64 = [&](uint64_t v) {
+        for (unsigned i = 0; i < 8; ++i) {
+            mixByte(static_cast<uint8_t>((v >> (i * 8U)) & 0xFFU));
+        }
+    };
+    auto mixStr = [&](std::string_view sv) {
+        mixU64(static_cast<uint64_t>(sv.size()));
+        for (char ch : sv) {
+            mixByte(static_cast<uint8_t>(ch));
+        }
+    };
+    std::unordered_set<TypeId> active;
+    auto hashTypeTag = [&](auto&& self, TypeId tid) -> void {
+        if (!active.insert(tid).second) {
+            mixStr("<cycle>");
+            return;
+        }
+        const ScopedVisit guard{active, tid};
+        const TypeKind k = kindOf(tid);
+        mixByte(static_cast<uint8_t>(k));
+        switch (k) {
+        case TypeKind::BitUInt:
+            mixByte(bitUIntInfo(tid).bits);
+            break;
+        case TypeKind::SimdVec: {
+            const auto& sv = simdVecInfo(tid);
+            mixU64(sv.lanes);
+            self(self, sv.elem);
+            break;
+        }
+        case TypeKind::Array: {
+            const auto& ai = arrayInfo(tid);
+            mixU64(ai.length);
+            self(self, ai.elem);
+            break;
+        }
+        case TypeKind::Tuple: {
+            const auto& ti = tupleInfo(tid);
+            mixU64(ti.elems.size());
+            for (TypeId e : ti.elems) {
+                self(self, e);
+            }
+            break;
+        }
+        case TypeKind::Option:
+            self(self, optionInfo(tid).inner);
+            break;
+        case TypeKind::Distinct:
+            mixStr(strings.view(distinctInfo(tid).name));
+            self(self, distinctInfo(tid).underlying);
+            break;
+        case TypeKind::Struct: {
+            const auto& si = structInfo(tid);
+            const StructLayout sl = structLayoutOf(tid);
+            mixByte(static_cast<uint8_t>(si.layoutKind));
+            mixByte(si.isFlat ? 1U : 0U);
+            mixByte(si.isZeroPad ? 1U : 0U);
+            mixU64(sl.size);
+            mixU64(sl.align);
+            mixU64(si.fields.size());
+            for (size_t i = 0; i < si.fields.size(); ++i) {
+                mixStr(strings.view(si.fields[i].name));
+                if (i < sl.fields.size()) {
+                    mixU64(sl.fields[i].byteOffset);
+                    mixU64(sl.fields[i].byteSize);
+                    if (si.layoutKind == StructLayoutKind::Packed) {
+                        mixU64(sl.fields[i].bitOffset);
+                        mixU64(sl.fields[i].bitWidth);
+                    }
+                }
+                self(self, si.fields[i].type);
+            }
+            break;
+        }
+        case TypeKind::Enum: {
+            const auto& ei = enumInfo(tid);
+            mixStr(strings.view(ei.name));
+            mixU64(ei.variants.size());
+            for (const auto& v : ei.variants) {
+                mixStr(strings.view(v.name));
+                mixU64(v.payloads.size());
+                for (TypeId pt : v.payloads) {
+                    self(self, pt);
+                }
+            }
+            break;
+        }
+        case TypeKind::ViewSlice: {
+            const auto& vs = viewSliceInfo(tid);
+            mixByte(vs.isMut ? 1U : 0U);
+            self(self, vs.elem);
+            break;
+        }
+        case TypeKind::FnType: {
+            const auto& f = fnTypeInfo(tid);
+            mixByte(static_cast<uint8_t>(f.kind));
+            mixU64(f.paramTypes.size());
+            for (size_t i = 0; i < f.paramTypes.size(); ++i) {
+                const uint8_t mode = (i < f.paramModes.size()) ? static_cast<uint8_t>(f.paramModes[i]) : 0U;
+                mixByte(mode);
+                self(self, f.paramTypes[i]);
+            }
+            self(self, f.retType);
+            self(self, f.errorType);
+            break;
+        }
+        default:
+            break;
+        }
+    };
+    hashTypeTag(hashTypeTag, id);
+    return h;
 }
 
 bool TypePool::satisfiesBound(TypeId id, std::string_view boundName) const
@@ -1052,6 +1667,50 @@ TypeId TypePool::internFnType(FnTypeInfo info)
     return id;
 }
 
+TypeId TypePool::internBitUInt(uint8_t bits)
+{
+    if (bits == 8) {
+        return kU8Type;
+    }
+    if (bits == 16) {
+        return kU16Type;
+    }
+    if (bits == 32) {
+        return kU32Type;
+    }
+    if (bits == 64) {
+        return kU64Type;
+    }
+    if (bits == 0 || bits > 63) {
+        return kErrorType;
+    }
+    for (TypeId tid : m_bitUIntTypes) {
+        if (m_bitUInts[m_payload[tid]].bits == bits) {
+            return tid;
+        }
+    }
+    const auto idx = static_cast<uint32_t>(m_bitUInts.size());
+    m_bitUInts.push_back(BitUIntInfo{bits});
+    const TypeId id = pushType(TypeKind::BitUInt, idx);
+    m_bitUIntTypes.push_back(id);
+    return id;
+}
+
+TypeId TypePool::internSimdVec(TypeId elem, uint32_t lanes)
+{
+    for (TypeId tid : m_simdVecTypes) {
+        const auto& sv = m_simdVecs[m_payload[tid]];
+        if (sv.elem == elem && sv.lanes == lanes) {
+            return tid;
+        }
+    }
+    const auto idx = static_cast<uint32_t>(m_simdVecs.size());
+    m_simdVecs.push_back(SimdVecInfo{elem, lanes});
+    const TypeId id = pushType(TypeKind::SimdVec, idx);
+    m_simdVecTypes.push_back(id);
+    return id;
+}
+
 StructInfo& TypePool::structInfo(TypeId id)
 {
     assert(kindOf(id) == TypeKind::Struct);
@@ -1146,6 +1805,18 @@ const FnTypeInfo& TypePool::fnTypeInfo(TypeId id) const
 {
     assert(kindOf(id) == TypeKind::FnType);
     return m_fnTypes[m_payload[id]];
+}
+
+const BitUIntInfo& TypePool::bitUIntInfo(TypeId id) const
+{
+    assert(kindOf(id) == TypeKind::BitUInt);
+    return m_bitUInts[m_payload[id]];
+}
+
+const SimdVecInfo& TypePool::simdVecInfo(TypeId id) const
+{
+    assert(kindOf(id) == TypeKind::SimdVec);
+    return m_simdVecs[m_payload[id]];
 }
 
 std::string TypePool::format(TypeId id, const StringPool& strings) const
@@ -1314,6 +1985,12 @@ std::string TypePool::format(TypeId id, const StringPool& strings) const
             out += " fails " + format(f.errorType, strings);
         }
         return out;
+    }
+    case TypeKind::BitUInt:
+        return "u" + std::to_string(bitUIntInfo(id).bits);
+    case TypeKind::SimdVec: {
+        const auto& sv = simdVecInfo(id);
+        return "vec[" + format(sv.elem, strings) + ", " + std::to_string(sv.lanes) + "]";
     }
     }
     return "<unknown>";

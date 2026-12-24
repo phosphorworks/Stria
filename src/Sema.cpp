@@ -99,7 +99,26 @@ bool parseDecimalU64(std::string_view text, uint64_t& out)
     return true;
 }
 
-TypeId parseNumericSuffixType(std::string_view text)
+bool parseBitUIntWidth(std::string_view name, uint8_t& bitsOut)
+{
+    if (name.size() < 2 || name.size() > 3 || name[0] != 'u' || name[1] == '0') {
+        return false;
+    }
+    uint32_t bits = 0;
+    for (size_t i = 1; i < name.size(); ++i) {
+        if (name[i] < '0' || name[i] > '9') {
+            return false;
+        }
+        bits = (bits * 10U) + static_cast<uint32_t>(name[i] - '0');
+    }
+    if (bits < 1U || bits > 63U || bits == 8U || bits == 16U || bits == 32U) {
+        return false;
+    }
+    bitsOut = static_cast<uint8_t>(bits);
+    return true;
+}
+
+TypeId parseNumericSuffixType(std::string_view text, TypePool* types = nullptr)
 {
     struct SuffixEntry
     {
@@ -118,6 +137,16 @@ TypeId parseNumericSuffixType(std::string_view text)
                 continue;
             }
             return e.tid;
+        }
+    }
+    // Check bit-width unsigned suffix u1..u63 (excluding u8/u16/u32).
+    if (const size_t uPos = text.rfind('u'); uPos != std::string_view::npos && uPos > 0) {
+        uint8_t bits = 0;
+        if (parseBitUIntWidth(text.substr(uPos), bits)) {
+            if (types != nullptr) {
+                return types->internBitUInt(bits);
+            }
+            return kU64Type; // Non-error sentinel for suffix presence checks.
         }
     }
     return kErrorType;
@@ -386,6 +415,12 @@ public:
                     const SymId name = m_ast.names[decl];
                     if (!checkDuplicateType(name, m_ast.spans[decl])) {
                         if (hasGenParams(decl)) {
+                            StructInfo attrProbe;
+                            attrProbe.name = name;
+                            attrProbe.declNode = decl;
+                            attrProbe.isLinear = (m_ast.flags[decl] & kFlagLinear) != 0;
+                            attrProbe.isView = (m_ast.flags[decl] & kFlagView) != 0;
+                            parseStructLayoutAttrs(decl, attrProbe, /*reportErrors=*/true);
                             registerGenericType(modId, name, decl, isPub);
                         } else {
                             StructInfo info;
@@ -395,7 +430,7 @@ public:
                             info.isPub = isPub;
                             info.isLinear = (m_ast.flags[decl] & kFlagLinear) != 0;
                             info.isView = (m_ast.flags[decl] & kFlagView) != 0;
-                            info.isFlat = hasAttr(decl, "flat");
+                            parseStructLayoutAttrs(decl, info, /*reportErrors=*/true);
                             const TypeId tid = m_out.types.addStruct(std::move(info));
                             registerModuleType(modId, name, tid, isPub);
                             setNode(decl, tid, TargetKind::TypeName, tid);
@@ -644,7 +679,7 @@ public:
                     const TypeId ty = resolveType(m_ast.a[decl]);
                     const bool isPub = (m_ast.flags[decl] & kFlagPub) != 0;
                     const auto cid = static_cast<uint32_t>(m_out.consts.size());
-                    m_out.consts.push_back(ConstDeclInfo{name, decl, modId, ty, isPub});
+                    m_out.consts.push_back(ConstDeclInfo{name, decl, modId, ty, isPub, ConstValue{}});
                     curMod().constByName[name] = cid;
                     setNode(decl, ty, TargetKind::Const, cid);
                     break;
@@ -864,7 +899,26 @@ public:
             std::unordered_set<uint32_t> visiting{cid};
             int64_t folded = 0;
             bool hasSigned = false;
-            validateConstExpr(m_ast.b[m_out.consts[cid].declNode], visiting, folded, hasSigned);
+            const NodeId initNode = m_ast.b[m_out.consts[cid].declNode];
+            const size_t errsBefore = m_diags.diagnostics().size();
+            validateConstExpr(initNode, visiting, folded, hasSigned);
+            if (m_diags.diagnostics().size() == errsBefore) {
+                std::unordered_set<uint32_t> evalVisiting{cid};
+                ConstValue cv;
+                if (evalConstValue(initNode, cv, evalVisiting)) {
+                    m_out.consts[cid].foldedValue = cv;
+                }
+            }
+        }
+
+        // Check top-level `static_assert(cond)` declarations after layouts and constants are resolved.
+        for (uint32_t modId = 0; modId < m_modules.size(); ++modId) {
+            m_curMod = modId;
+            for (NodeId decl : m_modules[modId].topDecls) {
+                if (m_ast.kinds[decl] == NodeKind::StaticAssertDecl) {
+                    checkStaticAssertCond(m_ast.a[decl], m_ast.spans[decl]);
+                }
+            }
         }
 
         const uint32_t nonGenericFnCount = static_cast<uint32_t>(m_out.fns.size());
@@ -1528,26 +1582,29 @@ private:
                     break;
                 case NodeKind::StructDecl: {
                     const TypeId tid = m_out.nodeTypes[decl];
-                    if (m_out.types.kindOf(tid) != TypeKind::Struct || m_out.types.structInfo(tid).isView) {
+                    if (m_out.types.kindOf(tid) != TypeKind::Struct) {
                         break;
                     }
-                    const std::string sname(m_strings.view(m_out.types.structInfo(tid).name));
-                    const uint32_t s = m_ast.a[decl];
-                    const uint32_t c = m_ast.b[decl];
-                    for (uint32_t i = 0; i < c; ++i) {
-                        const NodeId item = listItem(s, i);
-                        if (m_ast.kinds[item] != NodeKind::FieldDecl) {
-                            continue;
-                        }
-                        const TypeId fty = m_out.nodeTypes[item];
-                        if (fty != kErrorType && containsNonEscapingView(fty)) {
-                            m_diags.error("E_SEMA_VIEW_ESCAPE", m_ast.spans[item],
-                                          "owning struct '" + sname
-                                              + "' cannot contain non-escaping closure or CStr field '"
-                                              + std::string(m_strings.view(m_ast.names[item])) + "'",
-                                          "declare the struct `view struct` to hold non-escaping views");
+                    if (!m_out.types.structInfo(tid).isView) {
+                        const std::string sname(m_strings.view(m_out.types.structInfo(tid).name));
+                        const uint32_t s = m_ast.a[decl];
+                        const uint32_t c = m_ast.b[decl];
+                        for (uint32_t i = 0; i < c; ++i) {
+                            const NodeId item = listItem(s, i);
+                            if (m_ast.kinds[item] != NodeKind::FieldDecl) {
+                                continue;
+                            }
+                            const TypeId fty = m_out.nodeTypes[item];
+                            if (fty != kErrorType && containsNonEscapingView(fty)) {
+                                m_diags.error("E_SEMA_VIEW_ESCAPE", m_ast.spans[item],
+                                              "owning struct '" + sname
+                                                  + "' cannot contain non-escaping closure or CStr field '"
+                                                  + std::string(m_strings.view(m_ast.names[item])) + "'",
+                                              "declare the struct `view struct` to hold non-escaping views");
+                            }
                         }
                     }
+                    validateStructLayout(tid, m_ast.spans[decl], /*useFieldSpans=*/true);
                     break;
                 }
                 case NodeKind::TableDecl: {
@@ -2030,6 +2087,377 @@ private:
         return false;
     }
 
+    TypeId resolveBuiltinTypeName(std::string_view name)
+    {
+        const TypeId prim = lookupPrimitiveType(name);
+        if (prim != kErrorType) {
+            return prim;
+        }
+        uint8_t bits = 0;
+        if (parseBitUIntWidth(name, bits)) {
+            return m_out.types.internBitUInt(bits);
+        }
+        if (name == "f32x2") {
+            return m_out.types.internSimdVec(kF32Type, 2);
+        }
+        if (name == "f32x4") {
+            return m_out.types.internSimdVec(kF32Type, 4);
+        }
+        if (name == "f64x2") {
+            return m_out.types.internSimdVec(kF64Type, 2);
+        }
+        if (name == "i32x4") {
+            return m_out.types.internSimdVec(kI32Type, 4);
+        }
+        if (name == "u32x4") {
+            return m_out.types.internSimdVec(kU32Type, 4);
+        }
+        if (name == "u8x16") {
+            return m_out.types.internSimdVec(kU8Type, 16);
+        }
+        if (name == "i8x16") {
+            return m_out.types.internSimdVec(kI8Type, 16);
+        }
+        if (name == "i16x8") {
+            return m_out.types.internSimdVec(kI16Type, 8);
+        }
+        if (name == "u16x8") {
+            return m_out.types.internSimdVec(kU16Type, 8);
+        }
+        return kErrorType;
+    }
+
+    TypeId resolveSimdVecType(NodeId spanNode, uint32_t argStart, uint32_t argCount, bool reportErrors)
+    {
+        if (argCount != 2) {
+            if (reportErrors) {
+                m_diags.error("E_SEMA_SIMD_INVALID", m_ast.spans[spanNode],
+                              "'vec[T, N]' requires 2 arguments: element type and lane count");
+            }
+            return kErrorType;
+        }
+        const TypeId elem = resolveType(listItem(argStart, 0));
+        uint64_t lanes = 0;
+        if (!evalConstGenericArg(listItem(argStart, 1), lanes)) {
+            if (reportErrors) {
+                m_diags.error("E_SEMA_SIMD_INVALID", m_ast.spans[listItem(argStart, 1)],
+                              "SIMD vector lane count must be a constant power-of-2 integer in {2, 4, 8, 16, 32}");
+            }
+            return kErrorType;
+        }
+        if (elem == kErrorType) {
+            return kErrorType;
+        }
+        if (lanes > 64ULL || !m_out.types.isValidSimd(elem, static_cast<uint32_t>(lanes))) {
+            if (reportErrors) {
+                m_diags.error("E_SEMA_SIMD_INVALID", m_ast.spans[spanNode],
+                              "invalid SIMD vector 'vec[" + m_out.types.format(elem, m_strings) + ", "
+                                  + std::to_string(lanes)
+                                  + "]': element must be i8..i64, u8..u64, f32 or f64, lanes in {2, 4, 8, 16, 32}, "
+                                    "and total size <= 64 bytes");
+            }
+            return kErrorType;
+        }
+        return m_out.types.internSimdVec(elem, static_cast<uint32_t>(lanes));
+    }
+
+    void parseStructLayoutAttrs(NodeId decl, StructInfo& info, bool reportErrors)
+    {
+        const uint32_t s = m_ast.a[decl];
+        const uint32_t c = m_ast.b[decl];
+        bool sawLayoutKind = false;
+        Span alignSpan{};
+        Span packedSpan{};
+        Span layoutSpan{};
+        for (uint32_t i = 0; i < c; ++i) {
+            const NodeId item = listItem(s, i);
+            if (item == kInvalidNode || m_ast.kinds[item] != NodeKind::Attr) {
+                continue;
+            }
+            const std::string_view aname = m_strings.view(m_ast.names[item]);
+            const uint32_t as = m_ast.a[item];
+            const uint32_t ac = m_ast.b[item];
+            auto err = [&](Span sp, const std::string& msg) {
+                if (reportErrors) {
+                    m_diags.error("E_SEMA_LAYOUT_INVALID", sp, msg);
+                }
+            };
+            if (aname == "flat") {
+                if (ac != 0) {
+                    err(m_ast.spans[item], "'@flat' takes no arguments");
+                }
+                info.isFlat = true;
+            } else if (aname == "zero_pad") {
+                if (ac != 0) {
+                    err(m_ast.spans[item], "'@zero_pad' takes no arguments");
+                }
+                info.isZeroPad = true;
+            } else if (aname == "abi_hash") {
+                if (ac != 0) {
+                    err(m_ast.spans[item], "'@abi_hash' takes no arguments");
+                }
+                info.hasAbiHash = true;
+            } else if (aname == "packed") {
+                if (ac != 0) {
+                    err(m_ast.spans[item], "'@packed' takes no arguments");
+                }
+                if (sawLayoutKind && info.layoutKind != StructLayoutKind::Packed) {
+                    err(m_ast.spans[item], "cannot combine '@packed' with another '@layout' or '@repr' attribute");
+                } else {
+                    info.layoutKind = StructLayoutKind::Packed;
+                    sawLayoutKind = true;
+                    packedSpan = m_ast.spans[item];
+                }
+            } else if (aname == "repr") {
+                bool ok = false;
+                if (ac == 1) {
+                    const NodeId argNode = listItem(as, 0);
+                    const NodeId valNode = (argNode != kInvalidNode && m_ast.kinds[argNode] == NodeKind::AttrArg
+                                            && m_ast.names[argNode] == kInvalidSym)
+                        ? m_ast.a[argNode]
+                        : kInvalidNode;
+                    if (valNode != kInvalidNode && m_ast.kinds[valNode] == NodeKind::IdentExpr
+                        && m_strings.view(m_ast.names[valNode]) == "C") {
+                        ok = true;
+                    }
+                }
+                if (!ok) {
+                    err(m_ast.spans[item], "'@repr' requires argument 'C' (`@repr(C)`)");
+                } else if (sawLayoutKind && info.layoutKind != StructLayoutKind::ReprC) {
+                    err(m_ast.spans[item], "cannot combine '@repr(C)' with '@packed' or '@layout(...)'");
+                } else {
+                    info.layoutKind = StructLayoutKind::ReprC;
+                    sawLayoutKind = true;
+                    layoutSpan = m_ast.spans[item];
+                }
+            } else if (aname == "layout") {
+                StructLayoutKind lk = StructLayoutKind::Default;
+                if (ac == 1) {
+                    const NodeId argNode = listItem(as, 0);
+                    const NodeId valNode = (argNode != kInvalidNode && m_ast.kinds[argNode] == NodeKind::AttrArg
+                                            && m_ast.names[argNode] == kInvalidSym)
+                        ? m_ast.a[argNode]
+                        : kInvalidNode;
+                    if (valNode != kInvalidNode && m_ast.kinds[valNode] == NodeKind::IdentExpr) {
+                        const std::string_view lv = m_strings.view(m_ast.names[valNode]);
+                        if (lv == "std140") {
+                            lk = StructLayoutKind::Std140;
+                        } else if (lv == "std430") {
+                            lk = StructLayoutKind::Std430;
+                        }
+                    }
+                }
+                if (lk == StructLayoutKind::Default) {
+                    err(m_ast.spans[item], "'@layout' requires 'std140' or 'std430'");
+                } else if (sawLayoutKind && info.layoutKind != lk) {
+                    err(m_ast.spans[item], "conflicting layout attributes on struct");
+                } else {
+                    info.layoutKind = lk;
+                    sawLayoutKind = true;
+                    layoutSpan = m_ast.spans[item];
+                }
+            } else if (aname == "align") {
+                uint64_t alignVal = 0;
+                bool ok = false;
+                if (ac == 1) {
+                    const NodeId argNode = listItem(as, 0);
+                    const NodeId valNode = (argNode != kInvalidNode && m_ast.kinds[argNode] == NodeKind::AttrArg
+                                            && m_ast.names[argNode] == kInvalidSym)
+                        ? m_ast.a[argNode]
+                        : kInvalidNode;
+                    if (valNode != kInvalidNode && m_ast.kinds[valNode] == NodeKind::IdentExpr
+                        && m_strings.view(m_ast.names[valNode]) == "cacheline") {
+                        alignVal = 64ULL;
+                        ok = true;
+                    } else if (valNode != kInvalidNode && m_ast.kinds[valNode] == NodeKind::LiteralExpr
+                               && static_cast<TokenKind>(m_ast.c[valNode]) == TokenKind::IntLit) {
+                        if (parseConstIntMagnitude(m_strings.view(m_ast.names[valNode]), alignVal) && alignVal >= 1ULL
+                            && alignVal <= 4096ULL && (alignVal & (alignVal - 1ULL)) == 0ULL) {
+                            ok = true;
+                        }
+                    }
+                }
+                if (!ok) {
+                    err(m_ast.spans[item], "'@align' requires a power-of-2 integer in 1..4096 or 'cacheline'");
+                } else {
+                    info.explicitAlign = alignVal;
+                    alignSpan = m_ast.spans[item];
+                }
+            }
+        }
+        if (info.layoutKind == StructLayoutKind::Packed && info.explicitAlign != 0) {
+            if (reportErrors) {
+                m_diags.error("E_SEMA_LAYOUT_INVALID", alignSpan.length > 0 ? alignSpan : packedSpan,
+                              "cannot combine '@packed' with '@align(...)'");
+            }
+            info.explicitAlign = 0;
+        }
+        if (info.isFlat && (info.isView || info.isLinear)) {
+            if (reportErrors) {
+                m_diags.error("E_SEMA_LAYOUT_INVALID", m_ast.spans[decl],
+                              "'@flat' cannot be applied to 'view' or 'linear' structs");
+            }
+        }
+        if (info.layoutKind == StructLayoutKind::Packed && (info.isView || info.isLinear)) {
+            if (reportErrors) {
+                m_diags.error("E_SEMA_LAYOUT_INVALID", packedSpan.length > 0 ? packedSpan : m_ast.spans[decl],
+                              "'@packed' cannot be applied to 'view' or 'linear' structs");
+            }
+        }
+        if ((info.layoutKind == StructLayoutKind::Std140 || info.layoutKind == StructLayoutKind::Std430)
+            && (info.isView || info.isLinear)) {
+            if (reportErrors) {
+                m_diags.error("E_SEMA_LAYOUT_INVALID", layoutSpan.length > 0 ? layoutSpan : m_ast.spans[decl],
+                              "'@layout(std140/std430)' cannot be applied to 'view' or 'linear' structs");
+            }
+        }
+    }
+
+    void validateStructLayout(TypeId tid, Span fallbackSpan, bool useFieldSpans)
+    {
+        if (m_out.types.kindOf(tid) != TypeKind::Struct) {
+            return;
+        }
+        const auto& si = m_out.types.structInfo(tid);
+        const std::string sname = m_out.types.format(tid, m_strings);
+        std::vector<Span> fieldSpans;
+        if (useFieldSpans && si.declNode != kInvalidNode) {
+            const uint32_t s = m_ast.a[si.declNode];
+            const uint32_t c = m_ast.b[si.declNode];
+            for (uint32_t i = 0; i < c; ++i) {
+                const NodeId item = listItem(s, i);
+                if (item != kInvalidNode && m_ast.kinds[item] == NodeKind::FieldDecl) {
+                    fieldSpans.push_back(m_ast.spans[item]);
+                }
+            }
+        }
+        auto spanForField = [&](size_t idx) -> Span {
+            return (idx < fieldSpans.size()) ? fieldSpans[idx] : fallbackSpan;
+        };
+
+        bool hadFieldLayoutErr = false;
+        for (const auto& f : si.fields) {
+            if (f.type == kErrorType) {
+                hadFieldLayoutErr = true;
+                break;
+            }
+        }
+
+        if (si.isFlat) {
+            for (size_t i = 0; i < si.fields.size(); ++i) {
+                const TypeId ft = si.fields[i].type;
+                if (ft != kErrorType && !m_out.types.isFlat(ft)) {
+                    m_diags.error("E_SEMA_LAYOUT_INVALID", spanForField(i),
+                                  "field '" + std::string(m_strings.view(si.fields[i].name)) + "' of type '"
+                                      + m_out.types.format(ft, m_strings) + "' is not allowed in '@flat' struct '"
+                                      + sname + "'");
+                }
+            }
+        }
+
+        if (si.layoutKind == StructLayoutKind::Packed) {
+            for (size_t i = 0; i < si.fields.size(); ++i) {
+                const TypeId ft = si.fields[i].type;
+                if (ft != kErrorType && m_out.types.packedBitWidthOf(ft) == 0) {
+                    hadFieldLayoutErr = true;
+                    m_diags.error("E_SEMA_LAYOUT_INVALID", spanForField(i),
+                                  "field '" + std::string(m_strings.view(si.fields[i].name)) + "' of type '"
+                                      + m_out.types.format(ft, m_strings) + "' is not allowed in '@packed' struct '"
+                                      + sname + "'");
+                }
+            }
+        }
+
+        if (si.layoutKind == StructLayoutKind::Std140 || si.layoutKind == StructLayoutKind::Std430) {
+            const char* lkName = (si.layoutKind == StructLayoutKind::Std140) ? "std140" : "std430";
+            for (size_t i = 0; i < si.fields.size(); ++i) {
+                const TypeId ft = si.fields[i].type;
+                if (ft == kErrorType) {
+                    continue;
+                }
+                std::string reason;
+                if (!m_out.types.isGpuLegalType(ft, si.layoutKind, &reason)) {
+                    hadFieldLayoutErr = true;
+                    m_diags.error("E_SEMA_LAYOUT_INVALID", spanForField(i),
+                                  "field '" + std::string(m_strings.view(si.fields[i].name)) + "' of type '"
+                                      + m_out.types.format(ft, m_strings) + "' is not allowed in '@layout(" + lkName
+                                      + ")' struct '" + sname + "': " + reason);
+                }
+            }
+        }
+
+        if (si.isZeroPad || si.explicitAlign != 0 || si.hasAbiHash) {
+            const StructLayout sl = m_out.types.structLayoutOf(tid);
+            if (!sl.valid) {
+                if (!hadFieldLayoutErr) {
+                    m_diags.error("E_SEMA_LAYOUT_INVALID", fallbackSpan,
+                                  "cannot compute fixed byte layout for struct '" + sname
+                                      + "' required by '@zero_pad', '@align' or '@abi_hash'");
+                }
+            } else if (si.explicitAlign != 0 && si.explicitAlign < sl.naturalAlign) {
+                m_diags.error("E_SEMA_LAYOUT_INVALID", fallbackSpan,
+                              "'@align(" + std::to_string(si.explicitAlign) + ")' on struct '" + sname
+                                  + "' is less than its natural alignment " + std::to_string(sl.naturalAlign));
+            }
+        }
+    }
+
+    bool isPackedFieldProjection(NodeId expr) const
+    {
+        NodeId cur = expr;
+        while (cur != kInvalidNode) {
+            switch (m_ast.kinds[cur]) {
+            case NodeKind::FieldExpr: {
+                const NodeId base = m_ast.a[cur];
+                if (base != kInvalidNode && base < m_out.nodeTypes.size()) {
+                    const TypeId bt = m_out.nodeTypes[base];
+                    if (m_out.types.kindOf(bt) == TypeKind::Struct
+                        && m_out.types.structInfo(bt).layoutKind == StructLayoutKind::Packed) {
+                        return true;
+                    }
+                }
+                cur = base;
+                break;
+            }
+            case NodeKind::TupleIndexExpr:
+            case NodeKind::IndexExpr:
+                cur = m_ast.a[cur];
+                break;
+            default:
+                return false;
+            }
+        }
+        return false;
+    }
+
+    bool isStridedStd140ArrayField(NodeId expr) const
+    {
+        if (expr == kInvalidNode || m_ast.kinds[expr] != NodeKind::FieldExpr) {
+            return false;
+        }
+        const NodeId base = m_ast.a[expr];
+        if (base == kInvalidNode || base >= m_out.nodeTypes.size()) {
+            return false;
+        }
+        const TypeId bt = m_out.nodeTypes[base];
+        if (m_out.types.kindOf(bt) != TypeKind::Struct
+            || m_out.types.structInfo(bt).layoutKind != StructLayoutKind::Std140) {
+            return false;
+        }
+        const auto& si = m_out.types.structInfo(bt);
+        const StructLayout sl = m_out.types.structLayoutOf(bt);
+        if (!sl.valid) {
+            return false;
+        }
+        const SymId fname = m_ast.names[expr];
+        for (size_t i = 0; i < si.fields.size() && i < sl.fields.size(); ++i) {
+            if (si.fields[i].name == fname) {
+                return sl.fields[i].isStridedStd140Array;
+            }
+        }
+        return false;
+    }
+
     bool checkDuplicateType(SymId name, Span sp)
     {
         if (curMod().typeByName.contains(name) || curMod().pendingAliases.contains(name)
@@ -2239,7 +2667,7 @@ private:
             info.isPub = tmpl.isPub;
             info.isLinear = (m_ast.flags[decl] & kFlagLinear) != 0;
             info.isView = (m_ast.flags[decl] & kFlagView) != 0;
-            info.isFlat = hasAttr(decl, "flat");
+            parseStructLayoutAttrs(decl, info, /*reportErrors=*/false);
             info.isGenericInst = true;
             info.genericArgs = displayArgs;
             result = m_out.types.addStruct(std::move(info));
@@ -2273,6 +2701,7 @@ private:
                 }
                 m_out.types.structInfo(result).fields.push_back(FieldInfo{fname, fty, false});
             }
+            validateStructLayout(result, useSpan, /*useFieldSpans=*/false);
         } else if (dk == NodeKind::EnumDecl) {
             EnumInfo info;
             info.name = name;
@@ -2489,6 +2918,17 @@ private:
             if (name == "Option" && ac == 1 && m_out.types.kindOf(actualTy) == TypeKind::Option) {
                 unifyPatternType(listItem(m_ast.a[patNode], 0), m_out.types.optionInfo(actualTy).inner, tmpl,
                                  inferredTypes, inferredConsts);
+                return;
+            }
+            if (name == "vec" && ac == 2 && m_out.types.kindOf(actualTy) == TypeKind::SimdVec) {
+                const auto& sv = m_out.types.simdVecInfo(actualTy);
+                unifyPatternType(listItem(m_ast.a[patNode], 0), sv.elem, tmpl, inferredTypes, inferredConsts);
+                const NodeId lanesPat = listItem(m_ast.a[patNode], 1);
+                if (lanesPat != kInvalidNode
+                    && (m_ast.kinds[lanesPat] == NodeKind::TypePath || m_ast.kinds[lanesPat] == NodeKind::IdentExpr)
+                    && isConstParam(m_ast.names[lanesPat]) && !inferredConsts.contains(m_ast.names[lanesPat])) {
+                    inferredConsts[m_ast.names[lanesPat]] = sv.lanes;
+                }
                 return;
             }
             if (ac > 0) {
@@ -2790,6 +3230,604 @@ private:
         }
     }
 
+    uint32_t intBitWidth(TypeId ty) const
+    {
+        switch (m_out.types.kindOf(ty)) {
+        case TypeKind::I8:
+        case TypeKind::U8:
+            return 8;
+        case TypeKind::I16:
+        case TypeKind::U16:
+            return 16;
+        case TypeKind::I32:
+        case TypeKind::U32:
+            return 32;
+        case TypeKind::I64:
+        case TypeKind::U64:
+            return 64;
+        case TypeKind::ISize:
+        case TypeKind::USize:
+            return static_cast<uint32_t>(sizeof(size_t) * 8U);
+        case TypeKind::BitUInt:
+            return m_out.types.bitUIntBits(ty);
+        default:
+            return 64;
+        }
+    }
+
+    static uint64_t maskForBits(uint32_t bits)
+    {
+        if (bits >= 64U) {
+            return ~0ULL;
+        }
+        return (1ULL << bits) - 1ULL;
+    }
+
+    static int64_t signExtendBits(uint64_t u, uint32_t bits)
+    {
+        if (bits >= 64U) {
+            return static_cast<int64_t>(u);
+        }
+        const uint64_t signBit = 1ULL << (bits - 1U);
+        const uint64_t masked = u & maskForBits(bits);
+        if ((masked & signBit) != 0ULL) {
+            return static_cast<int64_t>(masked | ~maskForBits(bits));
+        }
+        return static_cast<int64_t>(masked);
+    }
+
+    static bool signedRangeForBits(uint32_t bits, int64_t& minOut, int64_t& maxOut)
+    {
+        if (bits == 8U) {
+            minOut = -128;
+            maxOut = 127;
+            return true;
+        }
+        if (bits == 16U) {
+            minOut = -32768;
+            maxOut = 32767;
+            return true;
+        }
+        if (bits == 32U) {
+            minOut = -2147483648LL;
+            maxOut = 2147483647LL;
+            return true;
+        }
+        if (bits == 64U) {
+            minOut = std::numeric_limits<int64_t>::min();
+            maxOut = std::numeric_limits<int64_t>::max();
+            return true;
+        }
+        return false;
+    }
+
+    bool evalConstValue(NodeId id, ConstValue& out, std::unordered_set<uint32_t>& visiting) const
+    {
+        out = ConstValue{};
+        if (id == kInvalidNode || id >= m_out.nodeTypes.size()) {
+            return false;
+        }
+        const TypeId ty = m_out.nodeTypes[id];
+        if (ty == kErrorType || ty == kNeverType) {
+            return false;
+        }
+
+        switch (m_ast.kinds[id]) {
+        case NodeKind::LiteralExpr: {
+            const auto tk = static_cast<TokenKind>(m_ast.c[id]);
+            if (tk == TokenKind::KwTrue || tk == TokenKind::KwFalse) {
+                out.kind = ConstValue::Kind::Bool;
+                out.boolVal = (tk == TokenKind::KwTrue);
+                return true;
+            }
+            if (tk == TokenKind::ByteLit) {
+                const std::string_view raw = m_strings.view(m_ast.names[id]);
+                if (raw.size() >= 3 && raw.front() == '\'' && raw.back() == '\'') {
+                    uint8_t bv = 0;
+                    if (raw[1] == '\\' && raw.size() >= 4) {
+                        switch (raw[2]) {
+                        case 'n':
+                            bv = '\n';
+                            break;
+                        case 'r':
+                            bv = '\r';
+                            break;
+                        case 't':
+                            bv = '\t';
+                            break;
+                        case '0':
+                            bv = '\0';
+                            break;
+                        case '\\':
+                            bv = '\\';
+                            break;
+                        case '\'':
+                            bv = '\'';
+                            break;
+                        default:
+                            bv = static_cast<uint8_t>(raw[2]);
+                            break;
+                        }
+                    } else {
+                        bv = static_cast<uint8_t>(raw[1]);
+                    }
+                    out.kind = ConstValue::Kind::Unsigned;
+                    out.unsignedVal = bv;
+                    return true;
+                }
+                return false;
+            }
+            if (tk == TokenKind::IntLit) {
+                uint64_t mag = 0;
+                if (!parseConstIntMagnitude(m_strings.view(m_ast.names[id]), mag)) {
+                    return false;
+                }
+                if (m_out.types.isSignedInt(ty)) {
+                    if (mag > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+                        return false;
+                    }
+                    out.kind = ConstValue::Kind::Signed;
+                    out.signedVal = static_cast<int64_t>(mag);
+                    return true;
+                }
+                if (m_out.types.isUnsignedInt(ty) || m_out.types.isBitUInt(ty)) {
+                    out.kind = ConstValue::Kind::Unsigned;
+                    out.unsignedVal = mag & maskForBits(intBitWidth(ty));
+                    return true;
+                }
+            }
+            return false;
+        }
+        case NodeKind::IdentExpr:
+        case NodeKind::FieldExpr: {
+            const TargetKind tk = m_out.nodeTargetKinds[id];
+            if (tk == TargetKind::ConstParam) {
+                out.kind = ConstValue::Kind::Unsigned;
+                out.unsignedVal = m_out.constParamValues[m_out.nodeTargets[id]];
+                return true;
+            }
+            if (tk == TargetKind::Const) {
+                const uint32_t cid = m_out.nodeTargets[id];
+                if (!visiting.insert(cid).second) {
+                    return false;
+                }
+                const bool ok = evalConstValue(m_ast.b[m_out.consts[cid].declNode], out, visiting);
+                visiting.erase(cid);
+                return ok;
+            }
+            return false;
+        }
+        case NodeKind::CallExpr: {
+            const TargetKind tk = m_out.nodeTargetKinds[id];
+            if (tk == TargetKind::BuiltinSizeOf) {
+                const TypeLayout lay = m_out.types.layoutOf(static_cast<TypeId>(m_out.nodeTargets[id]));
+                if (!lay.valid) {
+                    return false;
+                }
+                out.kind = ConstValue::Kind::Unsigned;
+                out.unsignedVal = lay.size;
+                return true;
+            }
+            if (tk == TargetKind::BuiltinAlignOf) {
+                const TypeLayout lay = m_out.types.layoutOf(static_cast<TypeId>(m_out.nodeTargets[id]));
+                if (!lay.valid) {
+                    return false;
+                }
+                out.kind = ConstValue::Kind::Unsigned;
+                out.unsignedVal = lay.align;
+                return true;
+            }
+            if (tk == TargetKind::BuiltinOffsetOf || tk == TargetKind::BuiltinAbiHash) {
+                out.kind = ConstValue::Kind::Unsigned;
+                out.unsignedVal = m_out.constBuiltinValues[m_out.nodeTargets[id]];
+                return true;
+            }
+            if ((tk == TargetKind::BuiltinCastFrom || tk == TargetKind::BuiltinCastTrunc) && m_ast.b[id] == 1) {
+                ConstValue inner;
+                if (!evalConstValue(m_ast.a[listItem(m_ast.a[id], 0)], inner, visiting)) {
+                    return false;
+                }
+                uint64_t raw = 0;
+                if (inner.kind == ConstValue::Kind::Bool) {
+                    raw = inner.boolVal ? 1ULL : 0ULL;
+                } else if (inner.kind == ConstValue::Kind::Unsigned) {
+                    raw = inner.unsignedVal;
+                } else if (inner.kind == ConstValue::Kind::Signed) {
+                    raw = static_cast<uint64_t>(inner.signedVal);
+                } else {
+                    return false;
+                }
+                const uint32_t bw = intBitWidth(ty);
+                if (m_out.types.isSignedInt(ty)) {
+                    out.kind = ConstValue::Kind::Signed;
+                    out.signedVal = signExtendBits(raw, bw);
+                    return true;
+                }
+                if (m_out.types.isUnsignedInt(ty) || m_out.types.isBitUInt(ty)) {
+                    out.kind = ConstValue::Kind::Unsigned;
+                    out.unsignedVal = raw & maskForBits(bw);
+                    return true;
+                }
+                return false;
+            }
+            return false;
+        }
+        case NodeKind::UnaryExpr: {
+            const auto op = static_cast<TokenKind>(m_ast.c[id]);
+            const NodeId inner = m_ast.a[id];
+            if (op == TokenKind::Minus && inner != kInvalidNode && m_ast.kinds[inner] == NodeKind::LiteralExpr
+                && static_cast<TokenKind>(m_ast.c[inner]) == TokenKind::IntLit && m_out.types.isSignedInt(ty)) {
+                uint64_t mag = 0;
+                if (!parseConstIntMagnitude(m_strings.view(m_ast.names[inner]), mag)) {
+                    return false;
+                }
+                if (mag == 9223372036854775808ULL) {
+                    out.kind = ConstValue::Kind::Signed;
+                    out.signedVal = std::numeric_limits<int64_t>::min();
+                    return true;
+                }
+                if (mag <= static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+                    out.kind = ConstValue::Kind::Signed;
+                    out.signedVal = -static_cast<int64_t>(mag);
+                    return true;
+                }
+                return false;
+            }
+            ConstValue v;
+            if (!evalConstValue(inner, v, visiting)) {
+                return false;
+            }
+            if (op == TokenKind::Bang && v.kind == ConstValue::Kind::Bool) {
+                out.kind = ConstValue::Kind::Bool;
+                out.boolVal = !v.boolVal;
+                return true;
+            }
+            if (op == TokenKind::Minus && v.kind == ConstValue::Kind::Signed) {
+                int64_t minV = 0;
+                int64_t maxV = 0;
+                if (signedRangeForBits(intBitWidth(ty), minV, maxV) && v.signedVal <= minV) {
+                    return false;
+                }
+                out.kind = ConstValue::Kind::Signed;
+                out.signedVal = -v.signedVal;
+                return true;
+            }
+            if (op == TokenKind::Tilde) {
+                const uint32_t bw = intBitWidth(ty);
+                if (v.kind == ConstValue::Kind::Unsigned) {
+                    out.kind = ConstValue::Kind::Unsigned;
+                    out.unsignedVal = (~v.unsignedVal) & maskForBits(bw);
+                    return true;
+                }
+                if (v.kind == ConstValue::Kind::Signed) {
+                    out.kind = ConstValue::Kind::Signed;
+                    out.signedVal = signExtendBits(~static_cast<uint64_t>(v.signedVal), bw);
+                    return true;
+                }
+            }
+            return false;
+        }
+        case NodeKind::BinaryExpr: {
+            const auto op = static_cast<TokenKind>(m_ast.c[id]);
+            const NodeId lhs = m_ast.a[id];
+            const NodeId rhs = m_ast.b[id];
+            ConstValue lv;
+            if (!evalConstValue(lhs, lv, visiting)) {
+                return false;
+            }
+            if (op == TokenKind::KwAnd || op == TokenKind::KwOr) {
+                if (lv.kind != ConstValue::Kind::Bool) {
+                    return false;
+                }
+                if (op == TokenKind::KwAnd && !lv.boolVal) {
+                    out.kind = ConstValue::Kind::Bool;
+                    out.boolVal = false;
+                    return true;
+                }
+                if (op == TokenKind::KwOr && lv.boolVal) {
+                    out.kind = ConstValue::Kind::Bool;
+                    out.boolVal = true;
+                    return true;
+                }
+                ConstValue rv;
+                if (!evalConstValue(rhs, rv, visiting) || rv.kind != ConstValue::Kind::Bool) {
+                    return false;
+                }
+                out.kind = ConstValue::Kind::Bool;
+                out.boolVal = rv.boolVal;
+                return true;
+            }
+            ConstValue rv;
+            if (!evalConstValue(rhs, rv, visiting)) {
+                return false;
+            }
+            if (op == TokenKind::EqEq || op == TokenKind::BangEq || op == TokenKind::Lt || op == TokenKind::LtEq
+                || op == TokenKind::Gt || op == TokenKind::GtEq) {
+                if (lv.kind != rv.kind) {
+                    return false;
+                }
+                out.kind = ConstValue::Kind::Bool;
+                if (lv.kind == ConstValue::Kind::Bool) {
+                    if (op == TokenKind::EqEq) {
+                        out.boolVal = (lv.boolVal == rv.boolVal);
+                        return true;
+                    }
+                    if (op == TokenKind::BangEq) {
+                        out.boolVal = (lv.boolVal != rv.boolVal);
+                        return true;
+                    }
+                    return false;
+                }
+                if (lv.kind == ConstValue::Kind::Unsigned) {
+                    switch (op) {
+                    case TokenKind::EqEq:
+                        out.boolVal = lv.unsignedVal == rv.unsignedVal;
+                        return true;
+                    case TokenKind::BangEq:
+                        out.boolVal = lv.unsignedVal != rv.unsignedVal;
+                        return true;
+                    case TokenKind::Lt:
+                        out.boolVal = lv.unsignedVal < rv.unsignedVal;
+                        return true;
+                    case TokenKind::LtEq:
+                        out.boolVal = lv.unsignedVal <= rv.unsignedVal;
+                        return true;
+                    case TokenKind::Gt:
+                        out.boolVal = lv.unsignedVal > rv.unsignedVal;
+                        return true;
+                    case TokenKind::GtEq:
+                        out.boolVal = lv.unsignedVal >= rv.unsignedVal;
+                        return true;
+                    default:
+                        return false;
+                    }
+                }
+                if (lv.kind == ConstValue::Kind::Signed) {
+                    switch (op) {
+                    case TokenKind::EqEq:
+                        out.boolVal = lv.signedVal == rv.signedVal;
+                        return true;
+                    case TokenKind::BangEq:
+                        out.boolVal = lv.signedVal != rv.signedVal;
+                        return true;
+                    case TokenKind::Lt:
+                        out.boolVal = lv.signedVal < rv.signedVal;
+                        return true;
+                    case TokenKind::LtEq:
+                        out.boolVal = lv.signedVal <= rv.signedVal;
+                        return true;
+                    case TokenKind::Gt:
+                        out.boolVal = lv.signedVal > rv.signedVal;
+                        return true;
+                    case TokenKind::GtEq:
+                        out.boolVal = lv.signedVal >= rv.signedVal;
+                        return true;
+                    default:
+                        return false;
+                    }
+                }
+                return false;
+            }
+            const uint32_t bw = intBitWidth(ty);
+            const uint64_t mask = maskForBits(bw);
+            if (op == TokenKind::Shl || op == TokenKind::Shr) {
+                const uint64_t rawShift =
+                    (rv.kind == ConstValue::Kind::Unsigned) ? rv.unsignedVal : static_cast<uint64_t>(rv.signedVal);
+                const uint32_t sh = static_cast<uint32_t>(rawShift % bw);
+                if (lv.kind == ConstValue::Kind::Unsigned) {
+                    out.kind = ConstValue::Kind::Unsigned;
+                    out.unsignedVal = (op == TokenKind::Shl) ? ((lv.unsignedVal << sh) & mask) : (lv.unsignedVal >> sh);
+                    return true;
+                }
+                if (lv.kind == ConstValue::Kind::Signed) {
+                    out.kind = ConstValue::Kind::Signed;
+                    if (op == TokenKind::Shl) {
+                        out.signedVal = signExtendBits(static_cast<uint64_t>(lv.signedVal) << sh, bw);
+                    } else {
+                        out.signedVal = lv.signedVal >> sh;
+                    }
+                    return true;
+                }
+                return false;
+            }
+            if (lv.kind == ConstValue::Kind::Unsigned && rv.kind == ConstValue::Kind::Unsigned) {
+                out.kind = ConstValue::Kind::Unsigned;
+                const uint64_t a = lv.unsignedVal;
+                const uint64_t b = rv.unsignedVal;
+                switch (op) {
+                case TokenKind::Plus:
+                    if (a > mask - b) {
+                        return false;
+                    }
+                    out.unsignedVal = a + b;
+                    return true;
+                case TokenKind::Minus:
+                    if (a < b) {
+                        return false;
+                    }
+                    out.unsignedVal = a - b;
+                    return true;
+                case TokenKind::Star:
+                    if (a != 0 && b > mask / a) {
+                        return false;
+                    }
+                    out.unsignedVal = a * b;
+                    return true;
+                case TokenKind::Slash:
+                    if (b == 0) {
+                        return false;
+                    }
+                    out.unsignedVal = a / b;
+                    return true;
+                case TokenKind::Percent:
+                    if (b == 0) {
+                        return false;
+                    }
+                    out.unsignedVal = a % b;
+                    return true;
+                case TokenKind::PlusPercent:
+                    out.unsignedVal = (a + b) & mask;
+                    return true;
+                case TokenKind::MinusPercent:
+                    out.unsignedVal = (a - b) & mask;
+                    return true;
+                case TokenKind::StarPercent:
+                    out.unsignedVal = (a * b) & mask;
+                    return true;
+                case TokenKind::PlusPipe:
+                    out.unsignedVal = (a > mask - b) ? mask : (a + b);
+                    return true;
+                case TokenKind::MinusPipe:
+                    out.unsignedVal = (a < b) ? 0ULL : (a - b);
+                    return true;
+                case TokenKind::Amp:
+                    out.unsignedVal = (a & b) & mask;
+                    return true;
+                case TokenKind::Pipe:
+                    out.unsignedVal = (a | b) & mask;
+                    return true;
+                case TokenKind::Caret:
+                    out.unsignedVal = (a ^ b) & mask;
+                    return true;
+                default:
+                    return false;
+                }
+            }
+            if (lv.kind == ConstValue::Kind::Signed && rv.kind == ConstValue::Kind::Signed) {
+                out.kind = ConstValue::Kind::Signed;
+                const int64_t a = lv.signedVal;
+                const int64_t b = rv.signedVal;
+                int64_t minV = 0;
+                int64_t maxV = 0;
+                if (!signedRangeForBits(bw, minV, maxV)) {
+                    return false;
+                }
+                switch (op) {
+                case TokenKind::Plus: {
+                    if ((b > 0 && a > maxV - b) || (b < 0 && a < minV - b)) {
+                        return false;
+                    }
+                    out.signedVal = a + b;
+                    return true;
+                }
+                case TokenKind::Minus: {
+                    if ((b < 0 && a > maxV + b) || (b > 0 && a < minV + b)) {
+                        return false;
+                    }
+                    out.signedVal = a - b;
+                    return true;
+                }
+                case TokenKind::Star: {
+                    int64_t prod = 0;
+                    if (__builtin_mul_overflow(a, b, &prod) || prod < minV || prod > maxV) {
+                        return false;
+                    }
+                    out.signedVal = prod;
+                    return true;
+                }
+                case TokenKind::Slash:
+                    if (b == 0 || (a == minV && b == -1)) {
+                        return false;
+                    }
+                    out.signedVal = a / b;
+                    return true;
+                case TokenKind::Percent:
+                    if (b == 0 || (a == minV && b == -1)) {
+                        return false;
+                    }
+                    out.signedVal = a % b;
+                    return true;
+                case TokenKind::PlusPercent:
+                    out.signedVal = signExtendBits(static_cast<uint64_t>(a) + static_cast<uint64_t>(b), bw);
+                    return true;
+                case TokenKind::MinusPercent:
+                    out.signedVal = signExtendBits(static_cast<uint64_t>(a) - static_cast<uint64_t>(b), bw);
+                    return true;
+                case TokenKind::StarPercent:
+                    out.signedVal = signExtendBits(static_cast<uint64_t>(a) * static_cast<uint64_t>(b), bw);
+                    return true;
+                case TokenKind::PlusPipe: {
+                    if (b > 0 && a > maxV - b) {
+                        out.signedVal = maxV;
+                    } else if (b < 0 && a < minV - b) {
+                        out.signedVal = minV;
+                    } else {
+                        out.signedVal = a + b;
+                    }
+                    return true;
+                }
+                case TokenKind::MinusPipe: {
+                    if (b < 0 && a > maxV + b) {
+                        out.signedVal = maxV;
+                    } else if (b > 0 && a < minV + b) {
+                        out.signedVal = minV;
+                    } else {
+                        out.signedVal = a - b;
+                    }
+                    return true;
+                }
+                case TokenKind::Amp:
+                    out.signedVal = signExtendBits(static_cast<uint64_t>(a) & static_cast<uint64_t>(b), bw);
+                    return true;
+                case TokenKind::Pipe:
+                    out.signedVal = signExtendBits(static_cast<uint64_t>(a) | static_cast<uint64_t>(b), bw);
+                    return true;
+                case TokenKind::Caret:
+                    out.signedVal = signExtendBits(static_cast<uint64_t>(a) ^ static_cast<uint64_t>(b), bw);
+                    return true;
+                default:
+                    return false;
+                }
+            }
+            return false;
+        }
+        case NodeKind::IfExpr: {
+            ConstValue cond;
+            if (!evalConstValue(m_ast.a[id], cond, visiting) || cond.kind != ConstValue::Kind::Bool) {
+                return false;
+            }
+            return evalConstValue(cond.boolVal ? m_ast.b[id] : m_ast.c[id], out, visiting);
+        }
+        case NodeKind::Block: {
+            const uint32_t s = m_ast.a[id];
+            const uint32_t c = m_ast.b[id];
+            if (c == 1) {
+                const NodeId st = listItem(s, 0);
+                if (st != kInvalidNode && m_ast.kinds[st] == NodeKind::ExprStmt) {
+                    return evalConstValue(m_ast.a[st], out, visiting);
+                }
+            }
+            return false;
+        }
+        default:
+            return false;
+        }
+    }
+
+    void checkStaticAssertCond(NodeId condNode, Span assertSpan)
+    {
+        const TypeId ct = checkExpr(condNode, kBoolType);
+        checkAssignable(kBoolType, ct, m_ast.spans[condNode], "'static_assert' condition");
+        if (ct == kNeverType) {
+            m_diags.error("E_SEMA_NOT_CONST", m_ast.spans[condNode],
+                          "'static_assert' condition must be a compile-time constant expression");
+            return;
+        }
+        if (ct == kErrorType || ct != kBoolType) {
+            return;
+        }
+        std::unordered_set<uint32_t> visiting;
+        ConstValue cv;
+        if (!evalConstValue(condNode, cv, visiting) || cv.kind != ConstValue::Kind::Bool) {
+            m_diags.error("E_SEMA_NOT_CONST", m_ast.spans[condNode],
+                          "'static_assert' condition must be a compile-time constant expression");
+            return;
+        }
+        if (!cv.boolVal) {
+            m_diags.error("E_SEMA_STATIC_ASSERT", assertSpan, "static assertion failed");
+        }
+    }
+
     void validateConstExpr(NodeId id, std::unordered_set<uint32_t>& visiting, int64_t& signedOut, bool& hasSigned)
     {
         hasSigned = false;
@@ -2864,8 +3902,17 @@ private:
                 return;
             }
         }
+        std::unordered_set<uint32_t> evalVisiting = visiting;
+        ConstValue cv;
+        if (evalConstValue(id, cv, evalVisiting)) {
+            if (cv.kind == ConstValue::Kind::Signed) {
+                signedOut = cv.signedVal;
+                hasSigned = true;
+            }
+            return;
+        }
         m_diags.error("E_SEMA_CONST_EXPR", m_ast.spans[id],
-                      "constant initializer must be a literal, unary expression, or constant reference in Stage 0");
+                      "constant initializer must be a compile-time constant expression");
     }
 
     uint32_t addLocal(SymId name, TypeId type, Span sp, bool isMut, bool isInoutParam, bool isParam)
@@ -3065,7 +4112,7 @@ private:
                 setNode(node, tpit->second, TargetKind::TypeName, tpit->second);
                 return tpit->second;
             }
-            const TypeId prim = lookupPrimitiveType(name);
+            const TypeId prim = resolveBuiltinTypeName(name);
             if (prim != kErrorType) {
                 if (argCount > 0) {
                     m_diags.error("E_SEMA_GENERIC_ARITY", m_ast.spans[node],
@@ -3073,6 +4120,11 @@ private:
                 }
                 setNode(node, prim);
                 return prim;
+            }
+            if (name == "vec") {
+                const TypeId vt = resolveSimdVecType(node, argStart, argCount, /*reportErrors=*/true);
+                setNode(node, vt);
+                return vt;
             }
             if (name == "Option") {
                 if (argCount != 1) {
@@ -4180,13 +5232,23 @@ private:
                 ty = kU8Type;
                 break;
             case TokenKind::IntLit: {
-                const TypeId suf = parseNumericSuffixType(text);
+                const TypeId suf = parseNumericSuffixType(text, &m_out.types);
                 if (suf != kErrorType) {
                     ty = suf;
-                } else if (m_out.types.isInt(expected)) {
+                } else if (m_out.types.isInt(expected) || m_out.types.isBitUInt(expected)) {
                     ty = expected;
                 } else {
                     ty = kI32Type;
+                }
+                if (m_out.types.isBitUInt(ty)) {
+                    const uint8_t bits = m_out.types.bitUIntBits(ty);
+                    const uint64_t maxVal = (1ULL << bits) - 1ULL;
+                    uint64_t mag = 0;
+                    if (!parseConstIntMagnitude(text, mag) || mag > maxVal) {
+                        m_diags.error("E_SEMA_INT_RANGE", m_ast.spans[id],
+                                      "integer literal '" + std::string(text) + "' is out of range for 'u"
+                                          + std::to_string(bits) + "' (0.." + std::to_string(maxVal) + ")");
+                    }
                 }
                 break;
             }
@@ -4256,8 +5318,8 @@ private:
                 || curMod().typeByName.contains(name) || curMod().genericTypes.contains(name)
                 || curMod().capByName.contains(name) || curMod().capsetByName.contains(name)
                 || curMod().importAliasToModId.contains(name) || sv == "io" || sv == "Table" || sv == "Option"
-                || sv == "Slice" || sv == "ErrorTrace" || lookupBuiltinCap(sv) != kInvalidCap
-                || lookupPrimitiveType(sv) != kErrorType) {
+                || sv == "Slice" || sv == "ErrorTrace" || sv == "vec" || lookupBuiltinCap(sv) != kInvalidCap
+                || resolveBuiltinTypeName(sv) != kErrorType) {
                 m_diags.error("E_SEMA_NOT_A_VALUE", m_ast.spans[id],
                               "'" + std::string(sv) + "' is a type, module or function, not a value");
                 return kErrorType;
@@ -4316,6 +5378,18 @@ private:
                 return kBoolType;
             }
             if (op == TokenKind::Minus) {
+                if (m_out.types.isSimdVec(ot)) {
+                    const TypeId elem = m_out.types.simdVecInfo(ot).elem;
+                    if (m_out.types.isFloat(elem)) {
+                        setNode(id, ot);
+                        return ot;
+                    }
+                    m_diags.error("E_SEMA_SIMD_TRAPPING_OP", m_ast.spans[id],
+                                  "trapping unary '-' is forbidden on integer SIMD vector '"
+                                      + m_out.types.format(ot, m_strings) + "'",
+                                  "use wrapping `-%` or saturating `-|` subtraction from a zero vector");
+                    return kErrorType;
+                }
                 if (!m_out.types.isSignedInt(ot) && !m_out.types.isFloat(ot)) {
                     m_diags.error("E_SEMA_UNARY_OP", m_ast.spans[id],
                                   "unary '-' requires a signed integer or float, got '"
@@ -4326,6 +5400,17 @@ private:
                 return ot;
             }
             if (op == TokenKind::Tilde) {
+                if (m_out.types.isSimdVec(ot)) {
+                    const TypeId elem = m_out.types.simdVecInfo(ot).elem;
+                    if (m_out.types.isInt(elem)) {
+                        setNode(id, ot);
+                        return ot;
+                    }
+                    m_diags.error("E_SEMA_UNARY_OP", m_ast.spans[id],
+                                  "bitwise '~' requires an integer or integer SIMD vector, got '"
+                                      + m_out.types.format(ot, m_strings) + "'");
+                    return kErrorType;
+                }
                 if (!m_out.types.isInt(ot)) {
                     m_diags.error("E_SEMA_UNARY_OP", m_ast.spans[id],
                                   "bitwise '~' requires an integer, got '" + m_out.types.format(ot, m_strings) + "'");
@@ -4754,6 +5839,8 @@ private:
             if (bt != kErrorType) {
                 if (m_out.types.kindOf(bt) == TypeKind::Array) {
                     elemTy = m_out.types.arrayInfo(bt).elem;
+                } else if (m_out.types.kindOf(bt) == TypeKind::SimdVec) {
+                    elemTy = m_out.types.simdVecInfo(bt).elem;
                 } else if (m_out.types.kindOf(bt) == TypeKind::ViewSlice) {
                     elemTy = m_out.types.viewSliceInfo(bt).elem;
                 } else if (bt == kStrType) {
@@ -4886,10 +5973,50 @@ private:
         TypeId rt = kErrorType;
         if (lhsUntyped && !rhsUntyped) {
             rt = checkExpr(rhs, opHint);
-            lt = checkExpr(lhs, (rt == kNeverType) ? opHint : rt);
+            TypeId lhsHint = (rt == kNeverType) ? opHint : rt;
+            if (op == TokenKind::Star && m_out.types.isSimdVec(rt)
+                && m_out.types.isFloat(m_out.types.simdVecInfo(rt).elem)) {
+                lhsHint = m_out.types.simdVecInfo(rt).elem;
+            }
+            lt = checkExpr(lhs, lhsHint);
         } else {
             lt = checkExpr(lhs, opHint);
-            rt = checkExpr(rhs, isShift ? kU32Type : ((lt == kNeverType) ? opHint : lt));
+            TypeId rhsHint = isShift ? kU32Type : ((lt == kNeverType) ? opHint : lt);
+            if (op == TokenKind::Star && m_out.types.isSimdVec(lt)
+                && m_out.types.isFloat(m_out.types.simdVecInfo(lt).elem) && rhsUntyped) {
+                rhsHint = m_out.types.simdVecInfo(lt).elem;
+            }
+            rt = checkExpr(rhs, rhsHint);
+        }
+
+        // Float SIMD vector * scalar and scalar * vector.
+        if (op == TokenKind::Star && lt != kErrorType && rt != kErrorType && lt != kNeverType && rt != kNeverType) {
+            if (m_out.types.isSimdVec(lt) && !m_out.types.isSimdVec(rt)) {
+                const TypeId elem = m_out.types.simdVecInfo(lt).elem;
+                if (m_out.types.isFloat(elem)) {
+                    checkAssignable(elem, rt, m_ast.spans[rhs], "SIMD vector-scalar multiplication");
+                    setNode(id, lt);
+                    return lt;
+                }
+                m_diags.error("E_SEMA_SIMD_TRAPPING_OP", m_ast.spans[id],
+                              "trapping '*' is forbidden on integer SIMD vector '" + m_out.types.format(lt, m_strings)
+                                  + "'",
+                              "use `*%` with a splatted vector");
+                return kErrorType;
+            }
+            if (!m_out.types.isSimdVec(lt) && m_out.types.isSimdVec(rt)) {
+                const TypeId elem = m_out.types.simdVecInfo(rt).elem;
+                if (m_out.types.isFloat(elem)) {
+                    checkAssignable(elem, lt, m_ast.spans[lhs], "scalar-SIMD vector multiplication");
+                    setNode(id, rt);
+                    return rt;
+                }
+                m_diags.error("E_SEMA_SIMD_TRAPPING_OP", m_ast.spans[id],
+                              "trapping '*' is forbidden on integer SIMD vector '" + m_out.types.format(rt, m_strings)
+                                  + "'",
+                              "use `*%` with a splatted vector");
+                return kErrorType;
+            }
         }
 
         if (isShift) {
@@ -4916,23 +6043,66 @@ private:
 
         const TypeId checkTy = (lt != kNeverType && lt != kErrorType) ? lt : rt;
         if (checkTy != kNeverType && checkTy != kErrorType) {
-            if (isCmp) {
+            if (m_out.types.isSimdVec(checkTy)) {
+                const TypeId elem = m_out.types.simdVecInfo(checkTy).elem;
+                const bool isFloatVec = m_out.types.isFloat(elem);
+                if (op == TokenKind::EqEq || op == TokenKind::BangEq) {
+                    // Valid for all SIMD vectors.
+                } else if (isCmp) {
+                    m_diags.error("E_SEMA_BINARY_OP", m_ast.spans[id],
+                                  "ordered comparison is not supported on SIMD vector '"
+                                      + m_out.types.format(checkTy, m_strings) + "'");
+                    return kBoolType;
+                } else if (isFloatVec) {
+                    if (op != TokenKind::Plus && op != TokenKind::Minus && op != TokenKind::Star
+                        && op != TokenKind::Slash) {
+                        m_diags.error("E_SEMA_BINARY_OP", m_ast.spans[id],
+                                      "operator '" + std::string(tokenKindName(op))
+                                          + "' is not supported on float SIMD vector '"
+                                          + m_out.types.format(checkTy, m_strings) + "'");
+                        return kErrorType;
+                    }
+                } else {
+                    if (op == TokenKind::Plus || op == TokenKind::Minus || op == TokenKind::Star
+                        || op == TokenKind::Slash || op == TokenKind::Percent) {
+                        m_diags.error("E_SEMA_SIMD_TRAPPING_OP", m_ast.spans[id],
+                                      "trapping operator '" + std::string(tokenKindName(op))
+                                          + "' is forbidden on integer SIMD vector '"
+                                          + m_out.types.format(checkTy, m_strings) + "'",
+                                      "use wrapping `+%`, `-%`, `*%` or saturating `+|`, `-|` instead");
+                        return kErrorType;
+                    }
+                    if (!isWrapOrSat && !isBit) {
+                        m_diags.error("E_SEMA_BINARY_OP", m_ast.spans[id],
+                                      "operator '" + std::string(tokenKindName(op))
+                                          + "' is not supported on integer SIMD vector '"
+                                          + m_out.types.format(checkTy, m_strings) + "'");
+                        return kErrorType;
+                    }
+                }
+            } else if (isCmp) {
                 if (op == TokenKind::EqEq || op == TokenKind::BangEq) {
                     TypeId eqTy = checkTy;
                     while (m_out.types.kindOf(eqTy) == TypeKind::Distinct) {
                         eqTy = m_out.types.distinctInfo(eqTy).underlying;
                     }
                     const bool isUnitEnum = (m_out.types.kindOf(eqTy) == TypeKind::Enum && !enumHasPayload(eqTy));
-                    if (!m_out.types.isNumeric(eqTy) && !m_out.types.isEndianInt(eqTy) && eqTy != kBoolType
-                        && eqTy != kStrType && !isUnitEnum) {
+                    const bool isFlatZeroPadStruct =
+                        (m_out.types.kindOf(eqTy) == TypeKind::Struct && m_out.types.structInfo(eqTy).isFlat
+                         && m_out.types.structInfo(eqTy).isZeroPad);
+                    if (!m_out.types.isNumeric(eqTy) && !m_out.types.isBitUInt(eqTy) && !m_out.types.isEndianInt(eqTy)
+                        && !m_out.types.isSimdVec(eqTy) && eqTy != kBoolType && eqTy != kStrType && !isUnitEnum
+                        && !isFlatZeroPadStruct) {
                         const std::string hint = (m_out.types.kindOf(eqTy) == TypeKind::Enum)
                             ? "use `match` to inspect payload enum variants"
-                            : "";
+                            : ((m_out.types.kindOf(eqTy) == TypeKind::Struct)
+                                   ? "annotate the struct with `@flat @zero_pad` to derive `==` and `!=`"
+                                   : "");
                         m_diags.error("E_SEMA_BINARY_OP", m_ast.spans[id],
                                       "cannot compare values of type '" + m_out.types.format(checkTy, m_strings) + "'",
                                       hint);
                     }
-                } else if (!m_out.types.isNumeric(checkTy)) {
+                } else if (!m_out.types.isNumeric(checkTy) && !m_out.types.isBitUInt(checkTy)) {
                     m_diags.error("E_SEMA_BINARY_OP", m_ast.spans[id],
                                   "ordered comparison requires numeric operands, got '"
                                       + m_out.types.format(checkTy, m_strings) + "'");
@@ -5515,6 +6685,9 @@ private:
                 const TypeId inner = resolveType(listItem(argStart, 0));
                 return (inner == kErrorType) ? kErrorType : m_out.types.internOption(inner);
             }
+            if (bname == "vec") {
+                return resolveSimdVecType(id, argStart, argCount, reportErrors);
+            }
             if (const auto git = curMod().genericTypes.find(bsym); git != curMod().genericTypes.end()) {
                 std::vector<TypeId> tArgs;
                 std::vector<uint64_t> cArgs;
@@ -6024,6 +7197,30 @@ private:
             return kErrorType;
         }
 
+        if (m_out.types.kindOf(bt) == TypeKind::SimdVec) {
+            const auto& sv = m_out.types.simdVecInfo(bt);
+            if (sv.lanes <= 4U) {
+                uint32_t laneIdx = 4U;
+                if (fname == "x") {
+                    laneIdx = 0U;
+                } else if (fname == "y") {
+                    laneIdx = 1U;
+                } else if (fname == "z") {
+                    laneIdx = 2U;
+                } else if (fname == "w") {
+                    laneIdx = 3U;
+                }
+                if (laneIdx < sv.lanes) {
+                    setNode(id, sv.elem, TargetKind::SimdLane, laneIdx);
+                    return sv.elem;
+                }
+            }
+            m_diags.error("E_SEMA_UNKNOWN_FIELD", m_ast.spans[id],
+                          "SIMD vector '" + m_out.types.format(bt, m_strings) + "' has no lane field '"
+                              + std::string(fname) + "'");
+            return kErrorType;
+        }
+
         if (m_out.types.kindOf(bt) == TypeKind::Struct) {
             if (m_out.types.isLinear(bt) && !inspectPlaceMutability(base).isPlace) {
                 m_diags.error("E_SEMA_LINEAR_DISCARD", m_ast.spans[base],
@@ -6051,6 +7248,45 @@ private:
                       "type '" + m_out.types.format(bt, m_strings) + "' has no field '" + std::string(fname)
                           + "' (Stria uses Type.func(x) instead of value methods)");
         return kErrorType;
+    }
+
+    TypeId checkSimdCtorCall(NodeId callId, TypeId vecTy, std::string_view typeLabel, std::string_view methodName,
+                             uint32_t s, uint32_t c)
+    {
+        // Copy by value: checking lane arguments may intern additional SimdVec types and reallocate m_simdVecs.
+        const SimdVecInfo sv = m_out.types.simdVecInfo(vecTy);
+        if (methodName == "splat") {
+            if (c != 1) {
+                m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[callId],
+                              "'" + std::string(typeLabel) + ".splat' takes 1 argument");
+                return vecTy;
+            }
+            const NodeId argExpr = m_ast.a[listItem(s, 0)];
+            const TypeId at = checkExpr(argExpr, sv.elem);
+            checkAssignable(sv.elem, at, m_ast.spans[argExpr], "SIMD splat");
+            const TypeId res = (at == kNeverType) ? kNeverType : vecTy;
+            setNode(callId, res, TargetKind::SimdSplat, vecTy);
+            return res;
+        }
+        const std::string label = methodName.empty()
+            ? ("'" + std::string(typeLabel) + "' constructor")
+            : ("'" + std::string(typeLabel) + "." + std::string(methodName) + "'");
+        if (c != sv.lanes) {
+            m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[callId],
+                          label + " expects " + std::to_string(sv.lanes) + " arguments, got " + std::to_string(c));
+        }
+        bool diverged = false;
+        for (uint32_t i = 0; i < c; ++i) {
+            const NodeId argExpr = m_ast.a[listItem(s, i)];
+            const TypeId at = checkExpr(argExpr, sv.elem);
+            if (at == kNeverType) {
+                diverged = true;
+            }
+            checkAssignable(sv.elem, at, m_ast.spans[argExpr], "SIMD lane");
+        }
+        const TypeId res = diverged ? kNeverType : vecTy;
+        setNode(callId, res, TargetKind::SimdNew, vecTy);
+        return res;
     }
 
     TypeId checkDistinctCall(NodeId callId, TypeId distTy, std::string_view mname, uint32_t s, uint32_t c)
@@ -6276,6 +7512,13 @@ private:
                 if (at == kNeverType) {
                     anyDiverged = true;
                 }
+                if (isPackedFieldProjection(argExpr)) {
+                    m_diags.error("E_SEMA_PACKED_BORROW", m_ast.spans[argNode],
+                                  "cannot take 'inout' borrow of field inside '@packed' struct");
+                } else if (isStridedStd140ArrayField(argExpr)) {
+                    m_diags.error("E_SEMA_LAYOUT_INVALID", m_ast.spans[argNode],
+                                  "cannot take contiguous 'inout' borrow of strided '@layout(std140)' array");
+                }
                 const uint32_t lid = checkMutablePlace(argExpr);
                 recordMutatedLocal(lid);
                 recordLambdaCapture(lid, CaptureMode::Inout, m_ast.spans[argNode]);
@@ -6477,6 +7720,106 @@ private:
                             (bname == "size_of") ? TargetKind::BuiltinSizeOf : TargetKind::BuiltinAlignOf, targetTy);
                     return kUSizeType;
                 }
+                if (bname == "offset_of") {
+                    if (gc != 2) {
+                        m_diags.error("E_SEMA_OFFSET_OF", m_ast.spans[callee],
+                                      "'offset_of' requires 2 arguments: `offset_of.[StructType, field]()`");
+                        return kUSizeType;
+                    }
+                    if (c != 0) {
+                        m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[id], "'offset_of' takes no value arguments");
+                    }
+                    const TypeId targetTy = resolveType(listItem(gs, 0));
+                    const NodeId fieldArg = listItem(gs, 1);
+                    uint64_t byteOff = 0;
+                    if (targetTy != kErrorType) {
+                        if (m_out.types.kindOf(targetTy) != TypeKind::Struct) {
+                            m_diags.error("E_SEMA_OFFSET_OF", m_ast.spans[listItem(gs, 0)],
+                                          "'offset_of' requires a struct type, got '"
+                                              + m_out.types.format(targetTy, m_strings) + "'");
+                        } else if (fieldArg == kInvalidNode || m_ast.kinds[fieldArg] != NodeKind::TypePath
+                                   || m_ast.b[fieldArg] != 0
+                                   || m_strings.view(m_ast.names[fieldArg]).find('.') != std::string_view::npos) {
+                            m_diags.error("E_SEMA_OFFSET_OF", m_ast.spans[fieldArg],
+                                          "'offset_of' second argument must be a field name");
+                        } else {
+                            const SymId fieldSym = m_ast.names[fieldArg];
+                            const auto& si = m_out.types.structInfo(targetTy);
+                            size_t fieldIdx = si.fields.size();
+                            for (size_t i = 0; i < si.fields.size(); ++i) {
+                                if (si.fields[i].name == fieldSym) {
+                                    fieldIdx = i;
+                                    break;
+                                }
+                            }
+                            if (fieldIdx == si.fields.size()) {
+                                m_diags.error("E_SEMA_OFFSET_OF", m_ast.spans[fieldArg],
+                                              "struct '" + m_out.types.format(targetTy, m_strings) + "' has no field '"
+                                                  + std::string(m_strings.view(fieldSym)) + "'");
+                            } else {
+                                const StructLayout sl = m_out.types.structLayoutOf(targetTy);
+                                if (!sl.valid || fieldIdx >= sl.fields.size()) {
+                                    m_diags.error("E_SEMA_OFFSET_OF", m_ast.spans[id],
+                                                  "cannot compute layout for struct '"
+                                                      + m_out.types.format(targetTy, m_strings) + "'");
+                                } else if (si.layoutKind == StructLayoutKind::Packed
+                                           && (sl.fields[fieldIdx].bitOffset % 8ULL) != 0) {
+                                    m_diags.error("E_SEMA_OFFSET_OF", m_ast.spans[id],
+                                                  "field '" + std::string(m_strings.view(fieldSym))
+                                                      + "' in '@packed' struct '"
+                                                      + m_out.types.format(targetTy, m_strings)
+                                                      + "' is not byte-aligned (bit offset "
+                                                      + std::to_string(sl.fields[fieldIdx].bitOffset) + ")");
+                                } else {
+                                    byteOff = (si.layoutKind == StructLayoutKind::Packed)
+                                        ? (sl.fields[fieldIdx].bitOffset / 8ULL)
+                                        : sl.fields[fieldIdx].byteOffset;
+                                }
+                            }
+                        }
+                    }
+                    const auto idx = static_cast<uint32_t>(m_out.constBuiltinValues.size());
+                    m_out.constBuiltinValues.push_back(byteOff);
+                    setNode(id, kUSizeType, TargetKind::BuiltinOffsetOf, idx);
+                    return kUSizeType;
+                }
+                if (bname == "abi_hash") {
+                    if (gc != 1) {
+                        m_diags.error("E_SEMA_GENERIC_ARITY", m_ast.spans[callee],
+                                      "'abi_hash' requires 1 type argument");
+                        return kU64Type;
+                    }
+                    if (c != 0) {
+                        m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[id], "'abi_hash' takes no value arguments");
+                    }
+                    const TypeId targetTy = resolveType(listItem(gs, 0));
+                    uint64_t hashVal = 0;
+                    if (targetTy != kErrorType) {
+                        if (m_out.types.kindOf(targetTy) != TypeKind::Struct
+                            || !m_out.types.structInfo(targetTy).hasAbiHash) {
+                            m_diags.error("E_SEMA_ABI_HASH_MISSING", m_ast.spans[callee],
+                                          "type '" + m_out.types.format(targetTy, m_strings)
+                                              + "' must be a struct annotated with '@abi_hash'",
+                                          "add `@abi_hash` to the struct declaration");
+                        } else {
+                            hashVal = m_out.types.abiHashOf(targetTy, m_strings);
+                        }
+                    }
+                    const auto idx = static_cast<uint32_t>(m_out.constBuiltinValues.size());
+                    m_out.constBuiltinValues.push_back(hashVal);
+                    setNode(id, kU64Type, TargetKind::BuiltinAbiHash, idx);
+                    return kU64Type;
+                }
+                if (bname == "vec") {
+                    const TypeId vecTy = resolveSimdVecType(callee, gs, gc, /*reportErrors=*/true);
+                    if (vecTy == kErrorType) {
+                        for (uint32_t i = 0; i < c; ++i) {
+                            (void)checkExpr(m_ast.a[listItem(s, i)], kErrorType);
+                        }
+                        return kErrorType;
+                    }
+                    return checkSimdCtorCall(id, vecTy, m_out.types.format(vecTy, m_strings), "", s, c);
+                }
                 if (bname == "bitcast") {
                     if (gc != 1) {
                         m_diags.error("E_SEMA_GENERIC_ARITY", m_ast.spans[callee],
@@ -6530,6 +7873,17 @@ private:
             } else if (gBase != kInvalidNode && m_ast.kinds[gBase] == NodeKind::FieldExpr) {
                 const NodeId modNode = m_ast.a[gBase];
                 if (modNode != kInvalidNode && m_ast.kinds[modNode] == NodeKind::IdentExpr) {
+                    if (m_strings.view(m_ast.names[modNode]) == "vec"
+                        && m_strings.view(m_ast.names[gBase]) == "splat") {
+                        const TypeId vecTy = resolveSimdVecType(callee, gs, gc, /*reportErrors=*/true);
+                        if (vecTy == kErrorType) {
+                            for (uint32_t i = 0; i < c; ++i) {
+                                (void)checkExpr(m_ast.a[listItem(s, i)], kErrorType);
+                            }
+                            return kErrorType;
+                        }
+                        return checkSimdCtorCall(id, vecTy, "vec", "splat", s, c);
+                    }
                     if (const auto ait = curMod().importAliasToModId.find(m_ast.names[modNode]);
                         ait != curMod().importAliasToModId.end()) {
                         setNode(modNode, kUnitType, TargetKind::ModuleAlias, ait->second);
@@ -6560,6 +7914,16 @@ private:
                 const TypeId res = (at == kNeverType) ? kNeverType : kUnitType;
                 setNode(id, res, TargetKind::BuiltinAssert, 0);
                 return res;
+            }
+            if (sv == "static_assert") {
+                if (c != 1) {
+                    m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[id], "'static_assert' takes 1 argument");
+                    return kUnitType;
+                }
+                const NodeId arg = listItem(s, 0);
+                checkStaticAssertCond(m_ast.a[arg], m_ast.spans[id]);
+                setNode(id, kUnitType, TargetKind::BuiltinStaticAssert, 0);
+                return kUnitType;
             }
             if (const auto fit = curMod().fnByName.find(name); fit != curMod().fnByName.end()) {
                 const uint32_t fnIdx = fit->second;
@@ -6646,7 +8010,7 @@ private:
                     const NodeId argNode = listItem(s, 0);
                     const TypeId at = checkExpr(m_ast.a[argNode], kErrorType);
                     if (at != kErrorType && at != kNeverType && at != kStrType && at != kBoolType
-                        && !m_out.types.isNumeric(at)) {
+                        && !m_out.types.isNumeric(at) && !m_out.types.isBitUInt(at)) {
                         m_diags.error("E_SEMA_PRINT_TYPE", m_ast.spans[argNode],
                                       "'io." + std::string(mname) + "' does not support type '"
                                           + m_out.types.format(at, m_strings) + "'");
@@ -6708,6 +8072,10 @@ private:
                         }
                         const NodeId tblExpr = m_ast.a[tblArg];
                         const TypeId tt = checkExpr(tblExpr, kErrorType);
+                        if (isPackedFieldProjection(tblExpr)) {
+                            m_diags.error("E_SEMA_PACKED_BORROW", m_ast.spans[tblArg],
+                                          "cannot take 'inout' borrow of field inside '@packed' struct");
+                        }
                         const uint32_t tblLid = checkMutablePlace(tblExpr);
                         recordMutatedLocal(tblLid);
                         recordLambdaCapture(tblLid, CaptureMode::Inout, m_ast.spans[tblArg]);
@@ -6779,7 +8147,13 @@ private:
                             return dst;
                         }
                         if (m_out.types.kindOf(st) == TypeKind::Array) {
-                            if (!inspectPlaceMutability(argExpr).isPlace) {
+                            if (isPackedFieldProjection(argExpr)) {
+                                m_diags.error("E_SEMA_PACKED_BORROW", m_ast.spans[arg],
+                                              "cannot take 'view' borrow of field inside '@packed' struct");
+                            } else if (isStridedStd140ArrayField(argExpr)) {
+                                m_diags.error("E_SEMA_LAYOUT_INVALID", m_ast.spans[arg],
+                                              "cannot take contiguous 'view' slice of strided '@layout(std140)' array");
+                            } else if (!inspectPlaceMutability(argExpr).isPlace) {
                                 m_diags.error("E_SEMA_TEMP_TABLE_SLICE", m_ast.spans[arg],
                                               "cannot form a view slice from a temporary array",
                                               "bind the array to a local variable first");
@@ -6808,6 +8182,13 @@ private:
                         }
                         const NodeId argExpr = m_ast.a[arg];
                         const TypeId st = checkExpr(argExpr, kErrorType);
+                        if (isPackedFieldProjection(argExpr)) {
+                            m_diags.error("E_SEMA_PACKED_BORROW", m_ast.spans[arg],
+                                          "cannot take 'inout' borrow of field inside '@packed' struct");
+                        } else if (isStridedStd140ArrayField(argExpr)) {
+                            m_diags.error("E_SEMA_LAYOUT_INVALID", m_ast.spans[arg],
+                                          "cannot take contiguous 'view mut' slice of strided '@layout(std140)' array");
+                        }
                         const uint32_t lid = checkMutablePlace(argExpr);
                         recordMutatedLocal(lid);
                         recordLambdaCapture(lid, CaptureMode::Inout, m_ast.spans[arg]);
@@ -6859,7 +8240,208 @@ private:
                     }
                 }
 
-                const TypeId primTarget = lookupPrimitiveType(qname);
+                if (qname == "vec") {
+                    if (mname == "min" || mname == "max") {
+                        if (c != 2) {
+                            m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[id],
+                                          "'vec." + std::string(mname) + "' takes 2 vector arguments");
+                            return kErrorType;
+                        }
+                        const NodeId aExpr = m_ast.a[listItem(s, 0)];
+                        const NodeId bExpr = m_ast.a[listItem(s, 1)];
+                        const TypeId at = checkExpr(aExpr, expected);
+                        const TypeId bt = checkExpr(bExpr, (at == kNeverType) ? expected : at);
+                        if (at == kNeverType || bt == kNeverType) {
+                            setNode(id, kNeverType);
+                            return kNeverType;
+                        }
+                        if (at != kErrorType && !m_out.types.isSimdVec(at)) {
+                            m_diags.error("E_SEMA_SIMD_INVALID", m_ast.spans[aExpr],
+                                          "'vec." + std::string(mname) + "' expects a SIMD vector, got '"
+                                              + m_out.types.format(at, m_strings) + "'");
+                            return kErrorType;
+                        }
+                        checkAssignable(at, bt, m_ast.spans[bExpr], "'vec." + std::string(mname) + "' argument");
+                        setNode(id, at, (mname == "min") ? TargetKind::SimdMin : TargetKind::SimdMax, at);
+                        return at;
+                    }
+                    if (mname == "abs") {
+                        if (c != 1) {
+                            m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[id], "'vec.abs' takes 1 vector argument");
+                            return kErrorType;
+                        }
+                        const NodeId aExpr = m_ast.a[listItem(s, 0)];
+                        const TypeId at = checkExpr(aExpr, expected);
+                        if (at == kNeverType) {
+                            setNode(id, kNeverType);
+                            return kNeverType;
+                        }
+                        if (at != kErrorType) {
+                            if (!m_out.types.isSimdVec(at)
+                                || (!m_out.types.isFloat(m_out.types.simdVecInfo(at).elem)
+                                    && !m_out.types.isSignedInt(m_out.types.simdVecInfo(at).elem))) {
+                                m_diags.error("E_SEMA_SIMD_INVALID", m_ast.spans[aExpr],
+                                              "'vec.abs' requires a float or signed integer SIMD vector, got '"
+                                                  + m_out.types.format(at, m_strings) + "'");
+                                return kErrorType;
+                            }
+                        }
+                        setNode(id, at, TargetKind::SimdAbs, at);
+                        return at;
+                    }
+                    if (mname == "dot") {
+                        if (c != 2) {
+                            m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[id], "'vec.dot' takes 2 vector arguments");
+                            return kErrorType;
+                        }
+                        const NodeId aExpr = m_ast.a[listItem(s, 0)];
+                        const NodeId bExpr = m_ast.a[listItem(s, 1)];
+                        const TypeId at = checkExpr(aExpr, kErrorType);
+                        const TypeId bt = checkExpr(bExpr, (at == kNeverType) ? kErrorType : at);
+                        if (at == kNeverType || bt == kNeverType) {
+                            setNode(id, kNeverType);
+                            return kNeverType;
+                        }
+                        if (at == kErrorType) {
+                            return kErrorType;
+                        }
+                        if (!m_out.types.isSimdVec(at) || !m_out.types.isFloat(m_out.types.simdVecInfo(at).elem)) {
+                            m_diags.error("E_SEMA_SIMD_INVALID", m_ast.spans[aExpr],
+                                          "'vec.dot' requires float SIMD vectors, got '"
+                                              + m_out.types.format(at, m_strings) + "'");
+                            return kErrorType;
+                        }
+                        checkAssignable(at, bt, m_ast.spans[bExpr], "'vec.dot' argument");
+                        const TypeId elem = m_out.types.simdVecInfo(at).elem;
+                        setNode(id, elem, TargetKind::SimdDot, at);
+                        return elem;
+                    }
+                    if (mname == "fma") {
+                        if (c != 3) {
+                            m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[id], "'vec.fma' takes 3 vector arguments");
+                            return kErrorType;
+                        }
+                        const NodeId aExpr = m_ast.a[listItem(s, 0)];
+                        const NodeId bExpr = m_ast.a[listItem(s, 1)];
+                        const NodeId cExpr = m_ast.a[listItem(s, 2)];
+                        const TypeId at = checkExpr(aExpr, expected);
+                        const TypeId bt = checkExpr(bExpr, (at == kNeverType) ? expected : at);
+                        const TypeId ct = checkExpr(cExpr, (at == kNeverType) ? expected : at);
+                        if (at == kNeverType || bt == kNeverType || ct == kNeverType) {
+                            setNode(id, kNeverType);
+                            return kNeverType;
+                        }
+                        if (at == kErrorType) {
+                            return kErrorType;
+                        }
+                        if (!m_out.types.isSimdVec(at) || !m_out.types.isFloat(m_out.types.simdVecInfo(at).elem)) {
+                            m_diags.error("E_SEMA_SIMD_INVALID", m_ast.spans[aExpr],
+                                          "'vec.fma' requires float SIMD vectors, got '"
+                                              + m_out.types.format(at, m_strings) + "'");
+                            return kErrorType;
+                        }
+                        checkAssignable(at, bt, m_ast.spans[bExpr], "'vec.fma' argument");
+                        checkAssignable(at, ct, m_ast.spans[cExpr], "'vec.fma' argument");
+                        setNode(id, at, TargetKind::SimdFma, at);
+                        return at;
+                    }
+                    if (mname == "sum") {
+                        if (c != 1) {
+                            m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[id], "'vec.sum' takes 1 vector argument");
+                            return kErrorType;
+                        }
+                        const NodeId aExpr = m_ast.a[listItem(s, 0)];
+                        const TypeId at = checkExpr(aExpr, kErrorType);
+                        if (at == kNeverType) {
+                            setNode(id, kNeverType);
+                            return kNeverType;
+                        }
+                        if (at == kErrorType) {
+                            return kErrorType;
+                        }
+                        if (!m_out.types.isSimdVec(at)) {
+                            m_diags.error("E_SEMA_SIMD_INVALID", m_ast.spans[aExpr],
+                                          "'vec.sum' requires a SIMD vector, got '" + m_out.types.format(at, m_strings)
+                                              + "'");
+                            return kErrorType;
+                        }
+                        const TypeId elem = m_out.types.simdVecInfo(at).elem;
+                        setNode(id, elem, TargetKind::SimdSum, at);
+                        return elem;
+                    }
+                    if (mname == "bitmask") {
+                        if (c != 1) {
+                            m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[id],
+                                          "'vec.bitmask' takes 1 integer vector argument");
+                            return kU32Type;
+                        }
+                        const NodeId aExpr = m_ast.a[listItem(s, 0)];
+                        const TypeId at = checkExpr(aExpr, kErrorType);
+                        if (at == kNeverType) {
+                            setNode(id, kNeverType);
+                            return kNeverType;
+                        }
+                        if (at != kErrorType) {
+                            if (!m_out.types.isSimdVec(at) || !m_out.types.isInt(m_out.types.simdVecInfo(at).elem)) {
+                                m_diags.error("E_SEMA_SIMD_INVALID", m_ast.spans[aExpr],
+                                              "'vec.bitmask' requires an integer SIMD vector, got '"
+                                                  + m_out.types.format(at, m_strings) + "'");
+                                return kU32Type;
+                            }
+                        }
+                        setNode(id, kU32Type, TargetKind::SimdBitmask, at);
+                        return kU32Type;
+                    }
+                    if (mname == "select") {
+                        if (c != 3) {
+                            m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[id],
+                                          "'vec.select' takes 3 arguments: `vec.select(mask, a, b)`");
+                            return kErrorType;
+                        }
+                        const NodeId mExpr = m_ast.a[listItem(s, 0)];
+                        const NodeId aExpr = m_ast.a[listItem(s, 1)];
+                        const NodeId bExpr = m_ast.a[listItem(s, 2)];
+                        const TypeId mt = checkExpr(mExpr, kErrorType);
+                        const TypeId at = checkExpr(aExpr, expected);
+                        const TypeId bt = checkExpr(bExpr, (at == kNeverType) ? expected : at);
+                        if (mt == kNeverType || at == kNeverType || bt == kNeverType) {
+                            setNode(id, kNeverType);
+                            return kNeverType;
+                        }
+                        if (mt == kErrorType || at == kErrorType) {
+                            return kErrorType;
+                        }
+                        if (!m_out.types.isSimdVec(mt) || !m_out.types.isInt(m_out.types.simdVecInfo(mt).elem)) {
+                            m_diags.error("E_SEMA_SIMD_INVALID", m_ast.spans[mExpr],
+                                          "'vec.select' mask must be an integer SIMD vector, got '"
+                                              + m_out.types.format(mt, m_strings) + "'");
+                            return kErrorType;
+                        }
+                        if (!m_out.types.isSimdVec(at)) {
+                            m_diags.error("E_SEMA_SIMD_INVALID", m_ast.spans[aExpr],
+                                          "'vec.select' values must be SIMD vectors, got '"
+                                              + m_out.types.format(at, m_strings) + "'");
+                            return kErrorType;
+                        }
+                        if (m_out.types.simdVecInfo(mt).lanes != m_out.types.simdVecInfo(at).lanes) {
+                            m_diags.error("E_SEMA_SIMD_INVALID", m_ast.spans[id],
+                                          "'vec.select' mask lane count ("
+                                              + std::to_string(m_out.types.simdVecInfo(mt).lanes)
+                                              + ") must match value lane count ("
+                                              + std::to_string(m_out.types.simdVecInfo(at).lanes) + ")");
+                            return kErrorType;
+                        }
+                        checkAssignable(at, bt, m_ast.spans[bExpr], "'vec.select' argument");
+                        setNode(id, at, TargetKind::SimdSelect, at);
+                        return at;
+                    }
+                }
+
+                const TypeId primTarget = resolveBuiltinTypeName(qname);
+                if (primTarget != kErrorType && m_out.types.isSimdVec(primTarget)
+                    && (mname == "new" || mname == "splat")) {
+                    return checkSimdCtorCall(id, primTarget, qname, mname, s, c);
+                }
                 if (primTarget != kErrorType && m_out.types.isEndianInt(primTarget)) {
                     const TypeId nativeTy = m_out.types.endianNativeType(primTarget);
                     if (mname == "from") {
@@ -6891,7 +8473,8 @@ private:
                         return res;
                     }
                 }
-                if (primTarget != kErrorType && m_out.types.isNumeric(primTarget)) {
+                if (primTarget != kErrorType
+                    && (m_out.types.isNumeric(primTarget) || m_out.types.isBitUInt(primTarget))) {
                     if (mname == "from" || mname == "trunc") {
                         if (c != 1) {
                             m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[id],
@@ -6900,7 +8483,9 @@ private:
                             return primTarget;
                         }
                         const NodeId arg = listItem(s, 0);
-                        const TypeId srcTy = checkExpr(m_ast.a[arg], kErrorType);
+                        const TypeId argHint =
+                            (mname == "from" && m_out.types.isBitUInt(primTarget)) ? primTarget : kErrorType;
+                        const TypeId srcTy = checkExpr(m_ast.a[arg], argHint);
                         if (mname == "from" && m_out.types.isEndianInt(srcTy)) {
                             if (m_out.types.endianNativeType(srcTy) != primTarget) {
                                 m_diags.error("E_SEMA_INVALID_CAST", m_ast.spans[arg],
@@ -6912,7 +8497,7 @@ private:
                             return res;
                         }
                         if (srcTy != kErrorType && srcTy != kNeverType && !m_out.types.isNumeric(srcTy)
-                            && srcTy != kBoolType) {
+                            && !m_out.types.isBitUInt(srcTy) && srcTy != kBoolType) {
                             m_diags.error("E_SEMA_INVALID_CAST", m_ast.spans[arg],
                                           "cannot cast '" + m_out.types.format(srcTy, m_strings) + "' to '"
                                               + std::string(qname) + "'");
@@ -7040,6 +8625,9 @@ private:
                     if (m_out.types.kindOf(nt) == TypeKind::Distinct) {
                         return checkDistinctCall(id, nt, mname, s, c);
                     }
+                    if (m_out.types.kindOf(nt) == TypeKind::SimdVec && (mname == "new" || mname == "splat")) {
+                        return checkSimdCtorCall(id, nt, qname, mname, s, c);
+                    }
                 }
             } else if (qual != kInvalidNode && m_ast.kinds[qual] == NodeKind::FieldExpr) {
                 // Imported type/capability constructor or method call:
@@ -7093,6 +8681,9 @@ private:
                         if (m_out.types.kindOf(nt) == TypeKind::Distinct) {
                             return checkDistinctCall(id, nt, mname, s, c);
                         }
+                        if (m_out.types.kindOf(nt) == TypeKind::SimdVec && (mname == "new" || mname == "splat")) {
+                            return checkSimdCtorCall(id, nt, tname, mname, s, c);
+                        }
                     }
                 }
             } else if (qual != kInvalidNode && m_ast.kinds[qual] == NodeKind::GenericApplyExpr) {
@@ -7130,6 +8721,9 @@ private:
                 }
                 if (m_out.types.kindOf(nt) == TypeKind::Distinct) {
                     return checkDistinctCall(id, nt, mname, s, c);
+                }
+                if (m_out.types.kindOf(nt) == TypeKind::SimdVec && (mname == "new" || mname == "splat")) {
+                    return checkSimdCtorCall(id, nt, m_out.types.format(nt, m_strings), mname, s, c);
                 }
             }
         }
@@ -7305,6 +8899,13 @@ private:
                 m_callArgTrackers.pop_back();
                 if (at == kNeverType) {
                     anyDiverged = true;
+                }
+                if (isPackedFieldProjection(argExpr)) {
+                    m_diags.error("E_SEMA_PACKED_BORROW", m_ast.spans[argNode],
+                                  "cannot take 'inout' borrow of field inside '@packed' struct");
+                } else if (isStridedStd140ArrayField(argExpr)) {
+                    m_diags.error("E_SEMA_LAYOUT_INVALID", m_ast.spans[argNode],
+                                  "cannot take contiguous 'inout' borrow of strided '@layout(std140)' array");
                 }
                 const uint32_t lid = checkMutablePlace(argExpr);
                 if (lid != 0) {
@@ -7552,12 +9153,23 @@ private:
                     sawFalse = true;
                 setNode(pat, kBoolType);
             } else if (tk == TokenKind::IntLit) {
-                const TypeId suf = parseNumericSuffixType(text);
-                const TypeId litTy = (suf != kErrorType) ? suf : (m_out.types.isInt(scrutTy) ? scrutTy : kI32Type);
-                if (isNeg && m_out.types.isUnsignedInt(litTy)) {
+                const TypeId suf = parseNumericSuffixType(text, &m_out.types);
+                const TypeId litTy = (suf != kErrorType)
+                    ? suf
+                    : ((m_out.types.isInt(scrutTy) || m_out.types.isBitUInt(scrutTy)) ? scrutTy : kI32Type);
+                if (isNeg && (m_out.types.isUnsignedInt(litTy) || m_out.types.isBitUInt(litTy))) {
                     m_diags.error("E_SEMA_PATTERN_MISMATCH", m_ast.spans[pat],
                                   "negative literal pattern cannot match unsigned type '"
                                       + m_out.types.format(litTy, m_strings) + "'");
+                } else if (!isNeg && m_out.types.isBitUInt(litTy)) {
+                    const uint8_t bits = m_out.types.bitUIntBits(litTy);
+                    const uint64_t maxVal = (1ULL << bits) - 1ULL;
+                    uint64_t mag = 0;
+                    if (!parseConstIntMagnitude(text, mag) || mag > maxVal) {
+                        m_diags.error("E_SEMA_INT_RANGE", m_ast.spans[pat],
+                                      "integer literal '" + std::string(text) + "' is out of range for 'u"
+                                          + std::to_string(bits) + "' (0.." + std::to_string(maxVal) + ")");
+                    }
                 }
                 checkAssignable(scrutTy, litTy, m_ast.spans[pat], "match pattern");
                 setNode(pat, litTy);

@@ -58,6 +58,20 @@ enum class TargetKind : uint8_t {
     SliceAsView,
     SliceAsMut,
     SliceSub,
+    BuiltinOffsetOf,
+    BuiltinAbiHash,
+    BuiltinStaticAssert,
+    SimdNew,
+    SimdSplat,
+    SimdLane,
+    SimdMin,
+    SimdMax,
+    SimdAbs,
+    SimdDot,
+    SimdFma,
+    SimdSum,
+    SimdBitmask,
+    SimdSelect,
 };
 
 using CapId = uint32_t;
@@ -173,6 +187,20 @@ struct FnDeclInfo
     std::string externLinkLib;
 };
 
+struct ConstValue
+{
+    enum class Kind : uint8_t {
+        Invalid = 0,
+        Bool,
+        Signed,
+        Unsigned
+    };
+    Kind kind = Kind::Invalid;
+    bool boolVal = false;
+    int64_t signedVal = 0;
+    uint64_t unsignedVal = 0;
+};
+
 struct ConstDeclInfo
 {
     SymId name = kInvalidSym;
@@ -180,6 +208,7 @@ struct ConstDeclInfo
     uint32_t moduleId = 0;
     TypeId type = kErrorType;
     bool isPub = false;
+    ConstValue foldedValue;
 };
 
 struct LocalInfo
@@ -205,6 +234,7 @@ struct SemaResult
     std::vector<ConstDeclInfo> consts;
     std::vector<LocalInfo> locals; // 1-indexed (0 = sentinel)
     std::vector<uint64_t> constParamValues; // Indexed by nodeTargets when TargetKind::ConstParam.
+    std::vector<uint64_t> constBuiltinValues; // Indexed by nodeTargets for offset_of / abi_hash.
     std::vector<CapInfo> caps; // Built-in caps 0..7 followed by user-defined caps.
     std::vector<CapCallInfo> capCalls; // Indexed by nodeTargets when TargetKind::CapCall.
     std::vector<CatchInfo> catches; // Indexed by nodeTargets on CatchExpr nodes.
