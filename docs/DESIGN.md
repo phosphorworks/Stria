@@ -127,6 +127,6 @@ flowchart LR
 
 | Stage | Compiler source | Backend and link | External tools |
 | --- | --- | --- | --- |
-| Stage 0 | C++20 with SoA pools | Split C11/C23 (`@packed` lowered to shift/mask, `@zero_pad` explicit `_padN` fields) | Host GCC or Clang, isolated `.cidx` helper on C/C++ cache miss |
+| Stage 0 | C++23 with SoA pools | Split C11/C23 (`@packed` lowered to shift/mask, `@zero_pad` explicit `_padN` fields) | Host GCC or Clang, isolated `.cidx` helper on C/C++ cache miss |
 | Stage 1 | Stria | Split C11/C23 with 3-stage fixed-point verification | Host GCC or Clang |
 | Stage 2 | Stria | Direct ELF64, PE and Mach-O emission with SPIR-V `@kernel` emitter | Zero for pure Linux and Windows builds, host linker for external `.so`/`.dylib`/`.dll`, Mach-O `libSystem.B.dylib` fixups and ad-hoc `LC_CODE_SIGNATURE` |

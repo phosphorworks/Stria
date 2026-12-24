@@ -20,7 +20,7 @@ fit each prompt.
 
 ## Overview
 
-Stria is a real-time systems programming language in C++20 with no Qt. It targets data-oriented design, compile-time
+Stria is a real-time systems programming language in C++23 with no Qt. It targets data-oriented design, compile-time
 memory safety without garbage collection or lifetime annotations, structured concurrency and direct C and C++ interop.
 This repository holds the Stage 0 bootstrap compiler and the canonical language specification.
 
@@ -41,7 +41,7 @@ cmake --workflow --preset dev
 cmake --workflow --preset asan
 ```
 
-- Needs a C++20 compiler (GCC or Clang), CMake 3.25, Ninja and GoogleTest.
+- Needs a C++23 compiler (GCC or Clang), CMake 3.25, Ninja and GoogleTest.
 - Target warnings use `-Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wno-sign-conversion` on GCC and Clang.
 - CI runs `cpp-ci.yml` on Arch with GCC and Clang, pin checks, `clang-format` lint and staged install.
 - The compiler, tests and docs are GPL-3.0-or-later. Configuration files are CC0-1.0.

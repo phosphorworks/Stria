@@ -4,7 +4,7 @@
 # Stria
 
 Stria is a real-time systems programming language for data-oriented design, compile-time memory safety, structured
-concurrency and direct C and C++ interop. This repository holds the Stage 0 bootstrap compiler in C++20 and the
+concurrency and direct C and C++ interop. This repository holds the Stage 0 bootstrap compiler in C++23 and the
 language specification.
 
 ## Features
@@ -21,7 +21,7 @@ Stria has no binary packages yet. Build from source to run `stria`.
 
 ## Build
 
-You need a C++20 compiler, CMake 3.25 or later, Ninja and GoogleTest.
+You need a C++23 compiler, CMake 3.25 or later, Ninja and GoogleTest.
 
 ```sh
 cmake --workflow --preset dev
