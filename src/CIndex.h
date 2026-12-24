@@ -65,6 +65,7 @@ struct CFuncDecl
     bool isStaticMethod = false;
     bool isNoexcept = false;
     bool isVariadic = false;
+    bool isDeleted = false;
     CTypeRef returnType;
     std::vector<CParamDecl> params;
 };

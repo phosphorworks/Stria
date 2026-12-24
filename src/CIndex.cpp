@@ -30,7 +30,7 @@ namespace Stria {
 
 namespace {
 
-constexpr const char* kCidxMagic = "STRIA_CIDX_V2";
+constexpr const char* kCidxMagic = "STRIA_CIDX_V3";
 std::atomic<uint64_t> g_cidxTmpSeq{0};
 
 bool isSafeCachedIdent(std::string_view s, bool allowEmpty = false, bool allowQualified = false)
@@ -359,7 +359,7 @@ bool writeCidxCache(const std::filesystem::path& cachePath, const CIndex& idx)
             << escapeLineField(fn.cppNamespace) << '\t' << (fn.isCppMethod ? 1 : 0) << '\t' << (fn.isCppCtor ? 1 : 0)
             << '\t' << (fn.isCppDtor ? 1 : 0) << '\t' << (fn.isCppConstMethod ? 1 : 0) << '\t'
             << (fn.isStaticMethod ? 1 : 0) << '\t' << (fn.isNoexcept ? 1 : 0) << '\t' << (fn.isVariadic ? 1 : 0) << '\t'
-            << escapeLineField(serializeTypeRef(fn.returnType)) << '\n';
+            << (fn.isDeleted ? 1 : 0) << '\t' << escapeLineField(serializeTypeRef(fn.returnType)) << '\n';
         for (const auto& p : fn.params) {
             out << "PARAM\t" << escapeLineField(p.name) << '\t' << escapeLineField(serializeTypeRef(p.type)) << '\n';
         }
@@ -551,7 +551,7 @@ bool readCidxCache(const std::filesystem::path& cachePath, uint64_t expectedHash
             parsed.records.back().fields.push_back(CFieldDecl{cols[1], std::move(tr), cols[2] != "0"});
             lastFn = nullptr;
         } else if (tag == "FN" || tag == "CTOR" || tag == "METH") {
-            if (cols.size() < 12 || !isSafeCachedIdent(cols[1]) || !isSafeCachedIdent(cols[2], true, true)
+            if (cols.size() < 13 || !isSafeCachedIdent(cols[1]) || !isSafeCachedIdent(cols[2], true, true)
                 || !isSafeCachedIdent(cols[3], true, true)) {
                 return false;
             }
@@ -566,7 +566,8 @@ bool readCidxCache(const std::filesystem::path& cachePath, uint64_t expectedHash
             fn.isStaticMethod = (cols[8] != "0");
             fn.isNoexcept = (cols[9] != "0");
             fn.isVariadic = (cols[10] != "0");
-            if (!deserializeTypeRef(cols[11], fn.returnType)) {
+            fn.isDeleted = (cols[11] != "0");
+            if (!deserializeTypeRef(cols[12], fn.returnType)) {
                 return false;
             }
             if (tag == "FN") {
@@ -1843,26 +1844,42 @@ private:
             // Destructor `~Name()`
             if (m_lang == CIndexLang::Cpp && check(CTokKind::Tilde)) {
                 advance();
+                std::string dtorName = name;
                 if (check(CTokKind::Ident)) {
-                    advance();
+                    dtorName = advance().text;
                 }
                 rec.hasExplicitDtor = true;
+                CFuncDecl dtor;
+                dtor.name = dtorName.empty() ? name : dtorName;
+                dtor.cppOwner = name;
+                dtor.cppNamespace = rec.cppNamespace;
+                dtor.isCppMethod = true;
+                dtor.isCppDtor = true;
                 if (check(CTokKind::LParen)) {
                     skipBalanced(CTokKind::LParen, CTokKind::RParen);
                 }
                 while (matchWord("noexcept") || matchWord("override") || matchWord("final") || matchWord("default")
                        || matchWord("delete")) {
+                    if (m_toks[m_pos - 1].text == "noexcept") {
+                        dtor.isNoexcept = true;
+                    }
                     if (check(CTokKind::LParen)) {
                         skipBalanced(CTokKind::LParen, CTokKind::RParen);
                     }
                 }
                 if (match(CTokKind::Eq)) {
+                    if (checkWord("delete")) {
+                        dtor.isDeleted = true;
+                    }
                     advance();
                 }
                 if (check(CTokKind::LBrace)) {
                     skipBalanced(CTokKind::LBrace, CTokKind::RBrace);
                 } else {
                     match(CTokKind::Semi);
+                }
+                if (isPublic && !dtor.name.empty()) {
+                    rec.methods.push_back(std::move(dtor));
                 }
                 continue;
             }
@@ -1898,10 +1915,10 @@ private:
                     advance();
                     match(CTokKind::Semi);
                     if (isDeleted) {
+                        ctor.isDeleted = true;
                         if (ctor.params.empty()) {
                             rec.hasDeletedDefaultCtor = true;
                         }
-                        continue;
                     }
                 } else if (check(CTokKind::LBrace)) {
                     skipBalanced(CTokKind::LBrace, CTokKind::RBrace);
@@ -1910,7 +1927,7 @@ private:
                 }
                 if (isPublic) {
                     rec.ctors.push_back(std::move(ctor));
-                } else {
+                } else if (!ctor.isDeleted) {
                     rec.hasNonPublicCtor = true;
                 }
                 continue;
@@ -1956,6 +1973,9 @@ private:
                     }
                 }
                 if (match(CTokKind::Eq)) {
+                    if (checkWord("delete")) {
+                        meth.isDeleted = true;
+                    }
                     advance();
                     match(CTokKind::Semi);
                 } else if (check(CTokKind::LBrace)) {

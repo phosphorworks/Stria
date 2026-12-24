@@ -612,7 +612,15 @@ public:
                             m_out.types.distinctInfo(tid).underlying = und;
                         }
                     } else {
-                        (void)resolveAliasInModule(modId, m_ast.names[decl]);
+                        const SymId aliasSym = m_ast.names[decl];
+                        const TypeId resolvedTarget = resolveAliasInModule(modId, aliasSym);
+                        TypeAliasInfo tai;
+                        tai.name = aliasSym;
+                        tai.declNode = decl;
+                        tai.moduleId = modId;
+                        tai.isPub = (m_ast.flags[decl] & kFlagPub) != 0;
+                        tai.target = resolvedTarget;
+                        m_out.typeAliases.push_back(std::move(tai));
                     }
                 }
             }
@@ -901,7 +909,16 @@ public:
                     break;
                 }
                 case NodeKind::CapsetDecl: {
-                    (void)resolveCapsetInModule(modId, m_ast.names[decl]);
+                    std::vector<CapId> resolvedCaps;
+                    if (resolveCapsetInModule(modId, m_ast.names[decl], &resolvedCaps)) {
+                        CapsetDeclInfo csi;
+                        csi.name = m_ast.names[decl];
+                        csi.declNode = decl;
+                        csi.moduleId = modId;
+                        csi.isPub = (m_ast.flags[decl] & kFlagPub) != 0;
+                        csi.caps = std::move(resolvedCaps);
+                        m_out.capsets.push_back(std::move(csi));
+                    }
                     break;
                 }
                 case NodeKind::TestDecl: {
@@ -12401,14 +12418,19 @@ private:
                     defCtor.isCppCtor = true;
                     registerCppBridgeFn(cr.name + "_new", defCtor, tid, qualOwner, qualOwner);
                 } else {
-                    for (size_t ci = 0; ci < cr.ctors.size(); ++ci) {
+                    size_t usableIdx = 0;
+                    for (const auto& ctor : cr.ctors) {
+                        if (ctor.isDeleted) {
+                            continue;
+                        }
                         const std::string expName =
-                            (ci == 0) ? (cr.name + "_new") : (cr.name + "_new_" + std::to_string(ci));
-                        registerCppBridgeFn(expName, cr.ctors[ci], tid, qualOwner, qualOwner);
+                            (usableIdx == 0) ? (cr.name + "_new") : (cr.name + "_new_" + std::to_string(usableIdx));
+                        registerCppBridgeFn(expName, ctor, tid, qualOwner, qualOwner);
+                        ++usableIdx;
                     }
                 }
                 for (const auto& m : cr.methods) {
-                    if (m.isVariadic) {
+                    if (m.isVariadic || m.isDeleted || m.isCppDtor) {
                         continue;
                     }
                     const std::string expName = cr.name + "_" + m.name;
