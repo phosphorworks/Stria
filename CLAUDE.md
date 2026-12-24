@@ -28,8 +28,9 @@ This repository holds the Stage 0 bootstrap compiler and the canonical language 
 
 | Path | What |
 | --- | --- |
-| `src/` | `stria_core` static library (source manager, structured diagnostics, SoA lexer and string interner, SoA AST, strict LL(2) parser) and the `stria` CLI |
-| `tests/` | `stria_tests` GoogleTest suite covering sources, lexing, strict LL(2) parsing, precedence rules, prior-aware diagnostics and JSON output |
+| `src/` | `stria_core` static library (source manager, structured diagnostics, SoA lexer and string interner, SoA AST, strict LL(2) parser, semantic/ownership checker and ISO C11 emitter) and the `stria` CLI |
+| `tests/` | `stria_tests` GoogleTest suite covering sources, lexing, strict LL(2) parsing, semantic/ownership checking, end-to-end C11 execution and JSON output |
+| `examples/` | Runnable `.stria` programs checked and executed by the test suite |
 | `docs/` | `SPEC.llm.md` (canonical Stria v0.3 specification), `DESIGN.md` (compiler architecture) and `README.md` (index) |
 | `cmake/` | `StriaDependencies.cmake` for the shared CI pin check |
 

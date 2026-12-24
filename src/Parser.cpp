@@ -1064,7 +1064,8 @@ private:
         if (check(TokenKind::IntLit) || check(TokenKind::FloatLit) || check(TokenKind::StringLit)
             || check(TokenKind::ByteLit) || check(TokenKind::KwTrue) || check(TokenKind::KwFalse)) {
             const TokIdx tok = advance();
-            return m_ast.add(NodeKind::LiteralExpr, m_tokens.spanOf(tok), tokenSymOrSlice(tok));
+            return m_ast.add(NodeKind::LiteralExpr, m_tokens.spanOf(tok), tokenSymOrSlice(tok), 0, 0, 0,
+                             static_cast<uint32_t>(m_tokens.kinds[tok]));
         }
         if (match(TokenKind::LBrace)) {
             const NodeId e = parseExpr(false);
@@ -1605,7 +1606,8 @@ private:
         case TokenKind::KwTrue:
         case TokenKind::KwFalse: {
             const TokIdx tok = advance();
-            return m_ast.add(NodeKind::LiteralExpr, m_tokens.spanOf(tok), tokenSymOrSlice(tok));
+            return m_ast.add(NodeKind::LiteralExpr, m_tokens.spanOf(tok), tokenSymOrSlice(tok), 0, 0, 0,
+                             static_cast<uint32_t>(m_tokens.kinds[tok]));
         }
         case TokenKind::Ident: {
             const TokIdx tok = advance();
@@ -1758,12 +1760,13 @@ private:
             advance();
             const TokIdx lit = advance();
             return m_ast.add(NodeKind::PatternLit, mergeSpans(start, m_tokens.spanOf(lit)), tokenSymOrSlice(lit),
-                             kFlagNeg);
+                             kFlagNeg, 0, 0, static_cast<uint32_t>(m_tokens.kinds[lit]));
         }
         if (check(TokenKind::IntLit) || check(TokenKind::FloatLit) || check(TokenKind::StringLit)
             || check(TokenKind::ByteLit) || check(TokenKind::KwTrue) || check(TokenKind::KwFalse)) {
             const TokIdx lit = advance();
-            return m_ast.add(NodeKind::PatternLit, m_tokens.spanOf(lit), tokenSymOrSlice(lit));
+            return m_ast.add(NodeKind::PatternLit, m_tokens.spanOf(lit), tokenSymOrSlice(lit), 0, 0, 0,
+                             static_cast<uint32_t>(m_tokens.kinds[lit]));
         }
         if (match(TokenKind::Dot)) {
             const SymId v = expectIdent("as variant pattern after '.'");

@@ -3,15 +3,28 @@
 
 #include "Ast.h"
 #include "Diag.h"
+#include "EmitC.h"
 #include "Lexer.h"
 #include "Parser.h"
+#include "Sema.h"
 #include "Source.h"
 
+#include <spawn.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#include <cerrno>
 #include <chrono>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <vector>
+
+extern char** environ;
 
 #ifndef STRIA_VERSION
 #define STRIA_VERSION "0.1.0"
@@ -19,12 +32,119 @@
 
 namespace {
 
+class TempDirGuard
+{
+public:
+    explicit TempDirGuard(std::filesystem::path dir)
+        : m_dir(std::move(dir))
+    {
+    }
+    ~TempDirGuard()
+    {
+        if (!m_dir.empty()) {
+            std::error_code ec;
+            std::filesystem::remove_all(m_dir, ec);
+        }
+    }
+    TempDirGuard(const TempDirGuard&) = delete;
+    TempDirGuard& operator=(const TempDirGuard&) = delete;
+
+    const std::filesystem::path& path() const
+    {
+        return m_dir;
+    }
+
+private:
+    std::filesystem::path m_dir;
+};
+
+bool makeTempDir(std::filesystem::path& outDir, std::string& errOut)
+{
+    std::error_code ec;
+    const auto base = std::filesystem::temp_directory_path(ec);
+    if (ec || base.empty()) {
+        errOut = "failed to resolve temporary directory";
+        return false;
+    }
+    const std::string tmplStr = (base / "stria_build_XXXXXX").string();
+    std::vector<char> tmpl(tmplStr.begin(), tmplStr.end());
+    tmpl.push_back('\0');
+    char* created = mkdtemp(tmpl.data());
+    if (!created) {
+        errOut = "failed to create temporary build directory";
+        return false;
+    }
+    outDir = created;
+    return true;
+}
+
+int spawnAndWait(const std::vector<std::string>& args, std::string& errOut)
+{
+    if (args.empty()) {
+        errOut = "empty command";
+        return -1;
+    }
+    std::vector<char*> argv;
+    argv.reserve(args.size() + 1);
+    for (const auto& s : args) {
+        argv.push_back(const_cast<char*>(s.c_str()));
+    }
+    argv.push_back(nullptr);
+
+    pid_t pid = 0;
+    const int rc = posix_spawnp(&pid, argv[0], nullptr, nullptr, argv.data(), environ);
+    if (rc != 0) {
+        errOut = "failed to execute '" + args[0] + "'";
+        return -1;
+    }
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0) {
+        if (errno != EINTR) {
+            errOut = "waitpid failed for '" + args[0] + "'";
+            return -1;
+        }
+    }
+    if (WIFEXITED(status)) {
+        return WEXITSTATUS(status);
+    }
+    if (WIFSIGNALED(status)) {
+        return 128 + WTERMSIG(status);
+    }
+    return 1;
+}
+
 void printUsage()
 {
     std::cout << "Usage:\n"
               << "  stria check [--json] <file.stria>...\n"
+              << "  stria emit-c <file.stria> [-o <out.c>]\n"
+              << "  stria build <file.stria> [-o <binary>] [--cc <compiler>] [--keep-c]\n"
+              << "  stria run <file.stria> [--cc <compiler>]\n"
               << "  stria dump-ast <file.stria>\n"
               << "  stria --version\n";
+}
+
+bool compileToC(const std::string& path, Stria::SourceManager& sources, Stria::StringPool& strings,
+                Stria::DiagSink& diags, std::string& outC)
+{
+    std::string ioErr;
+    const auto fid = sources.loadFile(path, ioErr);
+    if (!fid) {
+        diags.error("E_IO_OPEN", Stria::Span{}, ioErr);
+        return false;
+    }
+    const auto tokens = Stria::lexFile(*fid, sources, strings, diags);
+    Stria::AstPool ast;
+    const Stria::NodeId root = Stria::parseFile(tokens, sources, strings, ast, diags);
+    if (diags.hasErrors()) {
+        return false;
+    }
+    const Stria::SemaResult sema = Stria::checkModule(ast, root, strings, diags);
+    if (diags.hasErrors()) {
+        return false;
+    }
+    outC = Stria::emitC11(ast, root, strings, sema, diags);
+    return !diags.hasErrors();
 }
 
 } // namespace
@@ -76,9 +196,20 @@ int main(int argc, char** argv)
                     diags.error("E_IO_OPEN", Stria::Span{}, ioErr);
                     continue;
                 }
+                const size_t errsBefore = diags.diagnostics().size();
                 const auto tokens = Stria::lexFile(*fid, sources, strings, diags);
                 Stria::AstPool ast;
-                (void)Stria::parseFile(tokens, sources, strings, ast, diags);
+                const Stria::NodeId root = Stria::parseFile(tokens, sources, strings, ast, diags);
+                bool fileHasErr = false;
+                for (size_t d = errsBefore; d < diags.diagnostics().size(); ++d) {
+                    if (diags.diagnostics()[d].severity == Stria::Severity::Error) {
+                        fileHasErr = true;
+                        break;
+                    }
+                }
+                if (!fileHasErr) {
+                    (void)Stria::checkModule(ast, root, strings, diags);
+                }
             }
         }
 
@@ -91,6 +222,136 @@ int main(int argc, char** argv)
             std::cerr << diags.renderHuman(sources);
         }
         return diags.hasErrors() ? 1 : 0;
+    }
+
+    if (cmd == "emit-c") {
+        std::string inputPath;
+        std::string outputPath;
+        for (int i = 2; i < argc; ++i) {
+            const std::string_view arg = argv[i];
+            if (arg == "-o" && i + 1 < argc) {
+                outputPath = argv[++i];
+            } else if (arg.starts_with("-")) {
+                std::cerr << "stria emit-c: unknown flag '" << arg << "'\n";
+                return 1;
+            } else if (inputPath.empty()) {
+                inputPath = std::string(arg);
+            } else {
+                std::cerr << "stria emit-c: unexpected extra argument '" << arg << "'\n";
+                return 1;
+            }
+        }
+        if (inputPath.empty()) {
+            std::cerr << "stria emit-c: expected <file.stria>\n";
+            return 1;
+        }
+        Stria::SourceManager sources;
+        Stria::StringPool strings;
+        Stria::DiagSink diags;
+        std::string cCode;
+        if (!compileToC(inputPath, sources, strings, diags, cCode)) {
+            std::cerr << diags.renderHuman(sources);
+            return 1;
+        }
+        if (outputPath.empty()) {
+            std::cout << cCode;
+        } else {
+            std::ofstream out(outputPath, std::ios::binary);
+            out << cCode;
+            if (!out.good()) {
+                std::cerr << "stria emit-c: failed to write '" << outputPath << "'\n";
+                return 1;
+            }
+        }
+        return 0;
+    }
+
+    if (cmd == "build" || cmd == "run") {
+        const bool isRun = (cmd == "run");
+        std::string inputPath;
+        std::string outputPath;
+        std::string cc = "cc";
+        bool keepC = false;
+
+        for (int i = 2; i < argc; ++i) {
+            const std::string_view arg = argv[i];
+            if (!isRun && arg == "-o" && i + 1 < argc) {
+                outputPath = argv[++i];
+            } else if (arg == "--cc" && i + 1 < argc) {
+                cc = argv[++i];
+            } else if (!isRun && arg == "--keep-c") {
+                keepC = true;
+            } else if (arg.starts_with("-")) {
+                std::cerr << "stria " << cmd << ": unknown flag '" << arg << "'\n";
+                return 1;
+            } else if (inputPath.empty()) {
+                inputPath = std::string(arg);
+            } else {
+                std::cerr << "stria " << cmd << ": unexpected extra argument '" << arg << "'\n";
+                return 1;
+            }
+        }
+        if (inputPath.empty()) {
+            std::cerr << "stria " << cmd << ": expected <file.stria>\n";
+            return 1;
+        }
+
+        Stria::SourceManager sources;
+        Stria::StringPool strings;
+        Stria::DiagSink diags;
+        std::string cCode;
+        if (!compileToC(inputPath, sources, strings, diags, cCode)) {
+            std::cerr << diags.renderHuman(sources);
+            return 1;
+        }
+
+        std::filesystem::path tmpDir;
+        std::string err;
+        if (!makeTempDir(tmpDir, err)) {
+            std::cerr << "stria " << cmd << ": " << err << '\n';
+            return 1;
+        }
+        const TempDirGuard guard(tmpDir);
+
+        std::filesystem::path binPath;
+        if (isRun) {
+            binPath = tmpDir / "program";
+        } else if (!outputPath.empty()) {
+            binPath = outputPath;
+        } else {
+            binPath = std::filesystem::path(inputPath).stem();
+        }
+        const std::filesystem::path cPath = keepC ? std::filesystem::path(binPath.string() + ".c") : (tmpDir / "out.c");
+        {
+            std::ofstream out(cPath, std::ios::binary);
+            out << cCode;
+            if (!out.good()) {
+                std::cerr << "stria " << cmd << ": failed to write '" << cPath.string() << "'\n";
+                return 1;
+            }
+        }
+
+        const std::vector<std::string> ccArgs = {
+            cc,   "-std=c11",       "-O2", "-Wall", "-Wextra", "-Werror=implicit-function-declaration", cPath.string(),
+            "-o", binPath.string(), "-lm",
+        };
+        const int ccRc = spawnAndWait(ccArgs, err);
+        if (ccRc != 0) {
+            if (!err.empty()) {
+                std::cerr << "stria " << cmd << ": " << err << '\n';
+            }
+            return 1;
+        }
+
+        if (isRun) {
+            const int runRc = spawnAndWait({binPath.string()}, err);
+            if (runRc < 0) {
+                std::cerr << "stria run: " << err << '\n';
+                return 1;
+            }
+            return runRc;
+        }
+        return 0;
     }
 
     if (cmd == "dump-ast") {

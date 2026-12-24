@@ -9,10 +9,11 @@ language specification.
 
 ## Features
 
-- The Stage 0 frontend lexes and parses the Stria v0.3 grammar with flat Structure-of-Arrays token and AST pools.
+- The Stage 0 compiler lexes, parses, type-checks and compiles Stria programs to ISO C11 (`emit-c`, `build` and `run`).
+- The semantic checker enforces explicit numeric casts, immutability, explicit `inout` call-site borrows, aliasing checks, affine moves and exhaustive `match`.
+- The ISO C11 emitter generates checked trapping integer arithmetic, wrapping and saturating operators, 64-byte aligned SoA `table` columns and LIFO `defer`.
 - The `stria check --json` command emits structured diagnostics with exact byte spans, hints and machine-applicable edits.
-- The parser enforces flat operator precedence families, newline statement termination and prior-aware error recovery.
-- The specification defines SoA `table` types, generational `Id[T]` handles, non-escaping `view` types, `Scratch` arenas, `linear` handles, structured concurrency and quarantined C and C++ FFI.
+- The specification defines generational `Id[T]` handles, non-escaping `view` types, `Scratch` arenas, `linear` handles, structured concurrency and quarantined C and C++ FFI.
 
 ## Install
 
@@ -29,8 +30,9 @@ cmake --workflow --preset dev
 Run the CLI from `build/`:
 
 ```sh
-./build/stria check --json path/to/file.stria
-./build/stria dump-ast path/to/file.stria
+./build/stria check --json examples/particles.stria
+./build/stria run examples/particles.stria
+./build/stria dump-ast examples/hello.stria
 ```
 
 ## Documentation
