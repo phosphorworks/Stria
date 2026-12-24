@@ -151,6 +151,16 @@ bool isPlainImpl(const TypePool& pool, TypeId id, std::unordered_set<TypeId>& ac
         return isPlainImpl(pool, pool.optionInfo(id).inner, active);
     case TypeKind::ViewSlice:
         return !pool.viewSliceInfo(id).isMut;
+    case TypeKind::ErrorTrace:
+    case TypeKind::CapHandler:
+        return false;
+    case TypeKind::ErrorUnion:
+        for (TypeId v : pool.errorUnionInfo(id).variants) {
+            if (!isPlainImpl(pool, v, active)) {
+                return false;
+            }
+        }
+        return true;
     }
     return false;
 }
@@ -164,7 +174,16 @@ bool isViewImpl(const TypePool& pool, TypeId id, std::unordered_set<TypeId>& act
     switch (pool.kindOf(id)) {
     case TypeKind::Str:
     case TypeKind::ViewSlice:
+    case TypeKind::ErrorTrace:
+    case TypeKind::CapHandler:
         return true;
+    case TypeKind::ErrorUnion:
+        for (TypeId v : pool.errorUnionInfo(id).variants) {
+            if (isViewImpl(pool, v, active)) {
+                return true;
+            }
+        }
+        return false;
     case TypeKind::Distinct:
         return isViewImpl(pool, pool.distinctInfo(id).underlying, active);
     case TypeKind::Struct:
@@ -244,6 +263,13 @@ bool isLinearImpl(const TypePool& pool, TypeId id, std::unordered_set<TypeId>& a
         return isLinearImpl(pool, pool.optionInfo(id).inner, active);
     case TypeKind::Array:
         return isLinearImpl(pool, pool.arrayInfo(id).elem, active);
+    case TypeKind::ErrorUnion:
+        for (TypeId v : pool.errorUnionInfo(id).variants) {
+            if (isLinearImpl(pool, v, active)) {
+                return true;
+            }
+        }
+        return false;
     default:
         return false;
     }
@@ -296,6 +322,13 @@ bool needsDropImpl(const TypePool& pool, TypeId id, std::unordered_set<TypeId>& 
         return needsDropImpl(pool, pool.arrayInfo(id).elem, active);
     case TypeKind::Option:
         return needsDropImpl(pool, pool.optionInfo(id).inner, active);
+    case TypeKind::ErrorUnion:
+        for (TypeId v : pool.errorUnionInfo(id).variants) {
+            if (needsDropImpl(pool, v, active)) {
+                return true;
+            }
+        }
+        return false;
     default:
         return false;
     }
@@ -612,6 +645,7 @@ TypePool::TypePool()
     pushType(TypeKind::I16Be); // 26
     pushType(TypeKind::I32Be); // 27
     pushType(TypeKind::I64Be); // 28
+    pushType(TypeKind::ErrorTrace); // 29
 }
 
 TypeId TypePool::pushType(TypeKind kind, uint32_t payloadIdx)
@@ -958,6 +992,31 @@ TypeId TypePool::internViewSlice(TypeId elem, bool isMut)
     return id;
 }
 
+TypeId TypePool::internErrorUnion(std::vector<TypeId> variants)
+{
+    std::sort(variants.begin(), variants.end());
+    variants.erase(std::unique(variants.begin(), variants.end()), variants.end());
+    for (TypeId tid : m_errorUnionTypes) {
+        if (m_errorUnions[m_payload[tid]].variants == variants) {
+            return tid;
+        }
+    }
+    const auto idx = static_cast<uint32_t>(m_errorUnions.size());
+    m_errorUnions.push_back(ErrorUnionInfo{std::move(variants)});
+    const TypeId id = pushType(TypeKind::ErrorUnion, idx);
+    m_errorUnionTypes.push_back(id);
+    return id;
+}
+
+TypeId TypePool::addCapHandler(CapHandlerInfo info)
+{
+    const auto idx = static_cast<uint32_t>(m_capHandlers.size());
+    m_capHandlers.push_back(std::move(info));
+    const TypeId id = pushType(TypeKind::CapHandler, idx);
+    m_capHandlerTypes.push_back(id);
+    return id;
+}
+
 StructInfo& TypePool::structInfo(TypeId id)
 {
     assert(kindOf(id) == TypeKind::Struct);
@@ -1034,6 +1093,18 @@ const ViewSliceInfo& TypePool::viewSliceInfo(TypeId id) const
 {
     assert(kindOf(id) == TypeKind::ViewSlice);
     return m_viewSlices[m_payload[id]];
+}
+
+const ErrorUnionInfo& TypePool::errorUnionInfo(TypeId id) const
+{
+    assert(kindOf(id) == TypeKind::ErrorUnion);
+    return m_errorUnions[m_payload[id]];
+}
+
+const CapHandlerInfo& TypePool::capHandlerInfo(TypeId id) const
+{
+    assert(kindOf(id) == TypeKind::CapHandler);
+    return m_capHandlers[m_payload[id]];
 }
 
 std::string TypePool::format(TypeId id, const StringPool& strings) const
@@ -1138,6 +1209,21 @@ std::string TypePool::format(TypeId id, const StringPool& strings) const
         const auto& v = viewSliceInfo(id);
         return std::string(v.isMut ? "view mut [" : "view [") + format(v.elem, strings) + "]";
     }
+    case TypeKind::ErrorTrace:
+        return "ErrorTrace";
+    case TypeKind::ErrorUnion: {
+        std::string out;
+        const auto& vars = errorUnionInfo(id).variants;
+        for (size_t i = 0; i < vars.size(); ++i) {
+            if (i > 0) {
+                out += " | ";
+            }
+            out += format(vars[i], strings);
+        }
+        return out;
+    }
+    case TypeKind::CapHandler:
+        return capHandlerInfo(id).nameStr;
     }
     return "<unknown>";
 }

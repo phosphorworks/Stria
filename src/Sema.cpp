@@ -177,6 +177,8 @@ TypeId lookupPrimitiveType(std::string_view name)
         return kI32BeType;
     if (name == "i64_be")
         return kI64BeType;
+    if (name == "ErrorTrace")
+        return kErrorTraceType;
     return kErrorType;
 }
 
@@ -196,6 +198,7 @@ public:
         // LocalId 0 = invalid sentinel.
         m_out.locals.push_back(LocalInfo{});
         m_moved.push_back(false);
+        initBuiltinCaps();
     }
 
     void checkProgram(const Program& program)
@@ -309,6 +312,49 @@ public:
                     }
                     break;
                 }
+                case NodeKind::CapDecl: {
+                    const SymId name = m_ast.names[decl];
+                    const std::string_view sv = m_strings.view(name);
+                    if (lookupBuiltinCap(sv) != kInvalidCap || curMod().capByName.contains(name)
+                        || curMod().capsetByName.contains(name) || curMod().typeByName.contains(name)
+                        || curMod().pendingAliases.contains(name) || curMod().genericTypes.contains(name)) {
+                        m_diags.error("E_SEMA_DUPLICATE_DECL", m_ast.spans[decl],
+                                      "duplicate capability or type '" + std::string(sv) + "'");
+                        break;
+                    }
+                    const CapId cid = static_cast<CapId>(m_out.caps.size());
+                    CapInfo info;
+                    info.id = cid;
+                    info.name = name;
+                    info.nameStr = std::string(sv);
+                    info.declNode = decl;
+                    info.moduleId = modId;
+                    info.isPub = isPub;
+                    info.isPar = (m_ast.flags[decl] & kFlagPar) != 0;
+                    info.isBuiltin = false;
+                    info.handlerType = m_out.types.addCapHandler(CapHandlerInfo{cid, info.nameStr, modId});
+                    const TypeId hty = info.handlerType;
+                    m_out.caps.push_back(std::move(info));
+                    m_modules[modId].capByName[name] = cid;
+                    m_modules[modId].capSymByStr[sv] = name;
+                    m_modules[modId].capIsPub[name] = isPub;
+                    setNode(decl, hty, TargetKind::CapHandlerLit, cid);
+                    break;
+                }
+                case NodeKind::CapsetDecl: {
+                    const SymId name = m_ast.names[decl];
+                    const std::string_view sv = m_strings.view(name);
+                    if (lookupBuiltinCap(sv) != kInvalidCap || curMod().capByName.contains(name)
+                        || curMod().capsetByName.contains(name)) {
+                        m_diags.error("E_SEMA_DUPLICATE_DECL", m_ast.spans[decl],
+                                      "duplicate capability or capset '" + std::string(sv) + "'");
+                        break;
+                    }
+                    m_modules[modId].capsetByName[name] = decl;
+                    m_modules[modId].capsetSymByStr[sv] = name;
+                    m_modules[modId].capsetIsPub[name] = isPub;
+                    break;
+                }
                 default:
                     break;
                 }
@@ -358,6 +404,12 @@ public:
                         }
                         const TypeId fty = resolveType(m_ast.a[item]);
                         setNode(item, fty);
+                        if (!m_out.types.structInfo(tid).isLinear && fty != kErrorType && m_out.types.isLinear(fty)) {
+                            m_diags.error("E_SEMA_LINEAR_FIELD", m_ast.spans[item],
+                                          "struct '" + std::string(m_strings.view(m_out.types.structInfo(tid).name))
+                                              + "' has linear field '" + std::string(m_strings.view(fname))
+                                              + "' and must be declared `linear struct`");
+                        }
                         m_out.types.structInfo(tid).fields.push_back(FieldInfo{fname, fty, false});
                     }
                     break;
@@ -384,6 +436,12 @@ public:
                         const TypeId cty = resolveType(m_ast.a[item]);
                         const bool isCold = (m_ast.flags[item] & kFlagCold) != 0;
                         setNode(item, cty);
+                        if (cty != kErrorType && m_out.types.isLinear(cty)) {
+                            m_diags.error("E_SEMA_LINEAR_IN_CONTAINER", m_ast.spans[item],
+                                          "table column '" + std::string(m_strings.view(cname))
+                                              + "' cannot have linear type '" + m_out.types.format(cty, m_strings)
+                                              + "'");
+                        }
                         m_out.types.tableInfo(tid).cols.push_back(FieldInfo{cname, cty, isCold});
                     }
                     break;
@@ -412,7 +470,16 @@ public:
                         const uint32_t ps = m_ast.a[item];
                         const uint32_t pc = m_ast.b[item];
                         for (uint32_t j = 0; j < pc; ++j) {
-                            vi.payloads.push_back(resolveType(listItem(ps, j)));
+                            const NodeId pNode = listItem(ps, j);
+                            const TypeId pty = resolveType(pNode);
+                            if (!m_out.types.enumInfo(tid).isLinear && pty != kErrorType && m_out.types.isLinear(pty)) {
+                                m_diags.error("E_SEMA_LINEAR_FIELD", m_ast.spans[pNode],
+                                              "enum '" + std::string(m_strings.view(m_out.types.enumInfo(tid).name))
+                                                  + "' has linear payload in variant '"
+                                                  + std::string(m_strings.view(vname))
+                                                  + "' and must be declared `linear enum`");
+                            }
+                            vi.payloads.push_back(pty);
                         }
                         m_out.types.enumInfo(tid).variants.push_back(std::move(vi));
                     }
@@ -480,10 +547,19 @@ public:
                         setNode(item, pi.type);
                         fn.params.push_back(pi);
                     }
+                    resolveFnEffects(decl, fn.needsCaps, fn.failTypes, fn.errorType);
                     if (modId == m_entryMod && m_strings.view(name) == "main" && fn.hasBody) {
                         if (!fn.params.empty() || (fn.returnType != kUnitType && fn.returnType != kI32Type)) {
                             m_diags.error("E_SEMA_MAIN_SIGNATURE", m_ast.spans[decl],
                                           "'main' must take no parameters and return '()' or 'i32'");
+                        }
+                        for (CapId req : fn.needsCaps) {
+                            if (req >= kFirstUserCap) {
+                                m_diags.error("E_SEMA_MAIN_USER_CAP", m_ast.spans[decl],
+                                              "'main' cannot require user capability '" + m_out.caps[req].nameStr + "'",
+                                              "bind it inside 'main' with `with " + m_out.caps[req].nameStr
+                                                  + " = ... { ... }`");
+                            }
                         }
                     }
                     const auto fnIdx = static_cast<uint32_t>(m_out.fns.size());
@@ -493,6 +569,78 @@ public:
                     m_out.fns.push_back(std::move(fn));
                     curMod().fnByName[name] = fnIdx;
                     setNode(decl, m_out.fns[fnIdx].returnType, TargetKind::Fn, fnIdx);
+                    break;
+                }
+                case NodeKind::CapDecl: {
+                    if (m_out.nodeTargetKinds[decl] != TargetKind::CapHandlerLit) {
+                        break;
+                    }
+                    const CapId cid = m_out.nodeTargets[decl];
+                    const bool isParCap = m_out.caps[cid].isPar;
+                    const std::string capName = m_out.caps[cid].nameStr;
+                    const uint32_t s = m_ast.a[decl];
+                    const uint32_t c = m_ast.b[decl];
+                    std::unordered_set<SymId> seenMethods;
+                    for (uint32_t i = 0; i < c; ++i) {
+                        const NodeId item = listItem(s, i);
+                        if (m_ast.kinds[item] != NodeKind::FnDecl) {
+                            continue;
+                        }
+                        const SymId mname = m_ast.names[item];
+                        if (!seenMethods.insert(mname).second) {
+                            m_diags.error("E_SEMA_DUPLICATE_DECL", m_ast.spans[item],
+                                          "duplicate method '" + std::string(m_strings.view(mname))
+                                              + "' in capability '" + capName + "'");
+                            continue;
+                        }
+                        CapMethodInfo mi;
+                        mi.name = mname;
+                        mi.nameStr = std::string(m_strings.view(mname));
+                        mi.declNode = item;
+                        mi.isMut = (m_ast.flags[item] & kFlagMut) != 0;
+                        if (isParCap && mi.isMut) {
+                            m_diags.error("E_SEMA_PAR_CAP_MUT", m_ast.spans[item],
+                                          "'par cap' '" + capName + "' cannot declare 'mut fn' method '" + mi.nameStr
+                                              + "'");
+                        }
+                        if (mi.isMut) {
+                            m_out.caps[cid].hasMutMethod = true;
+                        }
+                        mi.returnType = (m_ast.c[item] != kInvalidNode) ? resolveType(m_ast.c[item]) : kUnitType;
+                        const uint32_t ps = m_ast.a[item];
+                        const uint32_t pc = m_ast.b[item];
+                        for (uint32_t j = 0; j < pc; ++j) {
+                            const NodeId pItem = listItem(ps, j);
+                            if (m_ast.kinds[pItem] != NodeKind::Param) {
+                                continue;
+                            }
+                            FnParamInfo pi;
+                            pi.name = m_ast.names[pItem];
+                            pi.type = resolveType(m_ast.a[pItem]);
+                            const uint32_t pf = m_ast.flags[pItem];
+                            if ((pf & kFlagInout) != 0) {
+                                pi.mode = ParamMode::Inout;
+                            } else if ((pf & kFlagMove) != 0) {
+                                pi.mode = ParamMode::Move;
+                            } else {
+                                pi.mode = ParamMode::In;
+                            }
+                            setNode(pItem, pi.type);
+                            mi.params.push_back(pi);
+                        }
+                        std::vector<CapId> methodNeeds;
+                        resolveFnEffects(item, methodNeeds, mi.failTypes, mi.errorType);
+                        if (!methodNeeds.empty()) {
+                            m_diags.error("E_SEMA_CAP_METHOD_NEEDS", m_ast.spans[item],
+                                          "capability method '" + capName + "." + mi.nameStr
+                                              + "' cannot declare 'needs' capabilities");
+                        }
+                        m_out.caps[cid].methods.push_back(std::move(mi));
+                    }
+                    break;
+                }
+                case NodeKind::CapsetDecl: {
+                    (void)resolveCapsetInModule(modId, m_ast.names[decl]);
                     break;
                 }
                 default:
@@ -640,17 +788,268 @@ private:
         std::unordered_map<SymId, GenericTemplate> genericFns;
         std::unordered_map<SymId, uint32_t> constByName;
         std::unordered_map<SymId, uint32_t> fnByName;
+        std::unordered_map<SymId, CapId> capByName;
+        std::unordered_map<std::string_view, SymId> capSymByStr;
+        std::unordered_map<SymId, bool> capIsPub;
+        std::unordered_map<SymId, NodeId> capsetByName;
+        std::unordered_map<std::string_view, SymId> capsetSymByStr;
+        std::unordered_map<SymId, bool> capsetIsPub;
+        std::unordered_map<SymId, std::vector<CapId>> resolvedCapsets;
+        std::unordered_set<SymId> resolvingCapsets;
         std::unordered_map<SymId, uint32_t> importAliasToModId;
         std::unordered_map<std::string_view, uint32_t> importAliasByStr;
+    };
+
+    struct DeferEntry
+    {
+        NodeId expr = kInvalidNode;
+        Span span{};
+        bool isErrOnly = false;
+        std::vector<uint32_t> readLocals;
+        std::vector<uint32_t> movedLocals;
+    };
+
+    struct Scope
+    {
+        std::unordered_map<SymId, uint32_t> locals;
+        std::vector<uint32_t> declaredLocals;
+        std::vector<DeferEntry> defers;
     };
 
     struct LoopFrame
     {
         SymId label = kInvalidSym;
+        size_t scopeDepth = 0;
+        bool isForLoop = false;
         std::vector<bool> movedBefore;
         std::vector<bool> movedAtBreak;
         bool sawBreak = false;
     };
+
+    static constexpr CapId kInvalidCap = std::numeric_limits<CapId>::max();
+
+    static CapId lookupBuiltinCap(std::string_view name)
+    {
+        if (name == "Alloc")
+            return kCapAlloc;
+        if (name == "Scratch")
+            return kCapScratch;
+        if (name == "Tasks")
+            return kCapTasks;
+        if (name == "Threads")
+            return kCapThreads;
+        if (name == "Blocking")
+            return kCapBlocking;
+        if (name == "Clock")
+            return kCapClock;
+        if (name == "Rng")
+            return kCapRng;
+        if (name == "Ffi")
+            return kCapFfi;
+        return kInvalidCap;
+    }
+
+    void initBuiltinCaps()
+    {
+        auto addBuiltin = [&](CapId id, const char* name, bool isPar, bool hasMut) {
+            CapInfo info;
+            info.id = id;
+            info.name = kInvalidSym;
+            info.nameStr = name;
+            info.isPub = true;
+            info.isPar = isPar;
+            info.isBuiltin = true;
+            info.hasMutMethod = hasMut;
+            info.handlerType = m_out.types.addCapHandler(CapHandlerInfo{id, info.nameStr, 0});
+            m_out.caps.push_back(std::move(info));
+        };
+        addBuiltin(kCapAlloc, "Alloc", true, false);
+        addBuiltin(kCapScratch, "Scratch", false, true);
+        addBuiltin(kCapTasks, "Tasks", true, false);
+        addBuiltin(kCapThreads, "Threads", true, false);
+        addBuiltin(kCapBlocking, "Blocking", true, false);
+        addBuiltin(kCapClock, "Clock", true, false);
+        addBuiltin(kCapRng, "Rng", false, true);
+        addBuiltin(kCapFfi, "Ffi", true, false);
+
+        CapMethodInfo nowNs;
+        nowNs.nameStr = "now_ns";
+        nowNs.returnType = kU64Type;
+        nowNs.isMut = false;
+        m_out.caps[kCapClock].methods.push_back(std::move(nowNs));
+
+        CapMethodInfo nextU64;
+        nextU64.nameStr = "next_u64";
+        nextU64.returnType = kU64Type;
+        nextU64.isMut = true;
+        m_out.caps[kCapRng].methods.push_back(std::move(nextU64));
+    }
+
+    bool resolveCapsetInModule(uint32_t modId, SymId name, std::vector<CapId>* outCaps = nullptr)
+    {
+        auto& env = m_modules[modId];
+        if (const auto rit = env.resolvedCapsets.find(name); rit != env.resolvedCapsets.end()) {
+            if (outCaps != nullptr) {
+                *outCaps = rit->second;
+            }
+            return true;
+        }
+        const auto dit = env.capsetByName.find(name);
+        if (dit == env.capsetByName.end()) {
+            return false;
+        }
+        const NodeId decl = dit->second;
+        if (!env.resolvingCapsets.insert(name).second) {
+            m_diags.error("E_SEMA_CYCLIC_CAPSET", m_ast.spans[decl],
+                          "cyclic capset definition '" + std::string(m_strings.view(name)) + "'");
+            return true;
+        }
+        const uint32_t prevMod = m_curMod;
+        m_curMod = modId;
+        std::vector<CapId> caps;
+        const uint32_t s = m_ast.a[decl];
+        const uint32_t c = m_ast.b[decl];
+        for (uint32_t i = 0; i < c; ++i) {
+            const NodeId item = listItem(s, i);
+            if (item == kInvalidNode || m_ast.kinds[item] != NodeKind::NeedsItem) {
+                continue;
+            }
+            resolveNeedsPath(m_strings.view(m_ast.names[item]), m_ast.spans[item], caps);
+        }
+        m_curMod = prevMod;
+        env.resolvingCapsets.erase(name);
+        std::sort(caps.begin(), caps.end());
+        caps.erase(std::unique(caps.begin(), caps.end()), caps.end());
+        env.resolvedCapsets[name] = caps;
+        if (outCaps != nullptr) {
+            *outCaps = std::move(caps);
+        }
+        return true;
+    }
+
+    CapId lookupCapByPath(std::string_view path, Span sp, bool reportUnknown)
+    {
+        if (const CapId bc = lookupBuiltinCap(path); bc != kInvalidCap) {
+            return bc;
+        }
+        if (const size_t dot = path.find('.'); dot != std::string_view::npos) {
+            const std::string_view alias = path.substr(0, dot);
+            const std::string_view cname = path.substr(dot + 1);
+            if (const auto ait = curMod().importAliasByStr.find(alias); ait != curMod().importAliasByStr.end()) {
+                const uint32_t targetMod = ait->second;
+                const auto& targetEnv = m_modules[targetMod];
+                if (const auto sit = targetEnv.capSymByStr.find(cname); sit != targetEnv.capSymByStr.end()) {
+                    if (targetMod != m_curMod && !targetEnv.capIsPub.at(sit->second)) {
+                        m_diags.error("E_SEMA_PRIVATE_ITEM", sp,
+                                      "capability '" + std::string(cname) + "' in module '" + targetEnv.pathStr
+                                          + "' is private",
+                                      "mark the declaration `pub` to export it");
+                    }
+                    return targetEnv.capByName.at(sit->second);
+                }
+            }
+            if (reportUnknown) {
+                m_diags.error("E_SEMA_UNKNOWN_CAP", sp, "unknown capability '" + std::string(path) + "'");
+            }
+            return kInvalidCap;
+        }
+        if (const auto sit = curMod().capSymByStr.find(path); sit != curMod().capSymByStr.end()) {
+            return curMod().capByName.at(sit->second);
+        }
+        if (reportUnknown) {
+            m_diags.error("E_SEMA_UNKNOWN_CAP", sp, "unknown capability '" + std::string(path) + "'");
+        }
+        return kInvalidCap;
+    }
+
+    void resolveNeedsPath(std::string_view path, Span sp, std::vector<CapId>& out)
+    {
+        if (const CapId bc = lookupBuiltinCap(path); bc != kInvalidCap) {
+            out.push_back(bc);
+            return;
+        }
+        if (const size_t dot = path.find('.'); dot != std::string_view::npos) {
+            const std::string_view alias = path.substr(0, dot);
+            const std::string_view cname = path.substr(dot + 1);
+            if (const auto ait = curMod().importAliasByStr.find(alias); ait != curMod().importAliasByStr.end()) {
+                const uint32_t targetMod = ait->second;
+                const auto& targetEnv = m_modules[targetMod];
+                if (const auto sit = targetEnv.capSymByStr.find(cname); sit != targetEnv.capSymByStr.end()) {
+                    if (targetMod != m_curMod && !targetEnv.capIsPub.at(sit->second)) {
+                        m_diags.error("E_SEMA_PRIVATE_ITEM", sp,
+                                      "capability '" + std::string(cname) + "' in module '" + targetEnv.pathStr
+                                          + "' is private",
+                                      "mark the declaration `pub` to export it");
+                    }
+                    out.push_back(targetEnv.capByName.at(sit->second));
+                    return;
+                }
+                if (const auto csit = targetEnv.capsetSymByStr.find(cname); csit != targetEnv.capsetSymByStr.end()) {
+                    if (targetMod != m_curMod && !targetEnv.capsetIsPub.at(csit->second)) {
+                        m_diags.error("E_SEMA_PRIVATE_ITEM", sp,
+                                      "capset '" + std::string(cname) + "' in module '" + targetEnv.pathStr
+                                          + "' is private",
+                                      "mark the declaration `pub` to export it");
+                    }
+                    std::vector<CapId> expanded;
+                    (void)resolveCapsetInModule(targetMod, csit->second, &expanded);
+                    out.insert(out.end(), expanded.begin(), expanded.end());
+                    return;
+                }
+            }
+            m_diags.error("E_SEMA_UNKNOWN_CAP", sp, "unknown capability or capset '" + std::string(path) + "'");
+            return;
+        }
+        if (const auto sit = curMod().capSymByStr.find(path); sit != curMod().capSymByStr.end()) {
+            out.push_back(curMod().capByName.at(sit->second));
+            return;
+        }
+        if (const auto csit = curMod().capsetSymByStr.find(path); csit != curMod().capsetSymByStr.end()) {
+            std::vector<CapId> expanded;
+            (void)resolveCapsetInModule(m_curMod, csit->second, &expanded);
+            out.insert(out.end(), expanded.begin(), expanded.end());
+            return;
+        }
+        m_diags.error("E_SEMA_UNKNOWN_CAP", sp, "unknown capability or capset '" + std::string(path) + "'");
+    }
+
+    void resolveFnEffects(NodeId decl, std::vector<CapId>& needsOut, std::vector<TypeId>& failsOut, TypeId& errTypeOut)
+    {
+        needsOut.clear();
+        failsOut.clear();
+        errTypeOut = kErrorType;
+        const uint32_t s = m_ast.a[decl];
+        const uint32_t c = m_ast.b[decl];
+        for (uint32_t i = 0; i < c; ++i) {
+            const NodeId item = listItem(s, i);
+            if (item == kInvalidNode) {
+                continue;
+            }
+            if (m_ast.kinds[item] == NodeKind::NeedsItem) {
+                resolveNeedsPath(m_strings.view(m_ast.names[item]), m_ast.spans[item], needsOut);
+            } else if (m_ast.kinds[item] == NodeKind::FailsItem) {
+                const TypeId et = resolveType(m_ast.a[item]);
+                if (et != kErrorType) {
+                    if (!m_out.types.isAffine(et)) {
+                        m_diags.error("E_SEMA_INVALID_ERROR_TYPE", m_ast.spans[item],
+                                      "error type '" + m_out.types.format(et, m_strings)
+                                          + "' must satisfy 'Affine' (non-view, non-linear)");
+                    } else {
+                        failsOut.push_back(et);
+                    }
+                }
+            }
+        }
+        std::sort(needsOut.begin(), needsOut.end());
+        needsOut.erase(std::unique(needsOut.begin(), needsOut.end()), needsOut.end());
+        std::sort(failsOut.begin(), failsOut.end());
+        failsOut.erase(std::unique(failsOut.begin(), failsOut.end()), failsOut.end());
+        if (failsOut.size() == 1) {
+            errTypeOut = failsOut[0];
+        } else if (failsOut.size() > 1) {
+            errTypeOut = m_out.types.internErrorUnion(failsOut);
+        }
+    }
 
     AstPool& m_ast;
     const StringPool& m_strings;
@@ -701,12 +1100,18 @@ private:
         uint32_t rootLocal = 0;
     };
 
-    std::vector<std::unordered_map<SymId, uint32_t>> m_scopes;
+    std::vector<Scope> m_scopes;
     std::vector<bool> m_moved; // Always matches m_out.locals.size(); never shrinks.
     std::vector<LoopFrame> m_loops;
     std::vector<CallArgTracker> m_callArgTrackers;
     std::vector<CallArgTracker> m_mutatedTrackers;
+    std::vector<size_t> m_liveLinearTempScopes;
+    std::unordered_set<CapId> m_activeCaps;
+    std::vector<TypeId> m_curFailTypes;
+    TypeId m_curErrorType = kErrorType;
+    uint32_t m_curFnIdx = std::numeric_limits<uint32_t>::max();
     uint32_t m_deferDepth = 0;
+    size_t m_deferLoopFloor = 0;
     TypeId m_curReturnType = kUnitType;
 
     void recordMutatedLocal(uint32_t lid)
@@ -844,7 +1249,8 @@ private:
     bool checkDuplicateType(SymId name, Span sp)
     {
         if (curMod().typeByName.contains(name) || curMod().pendingAliases.contains(name)
-            || curMod().genericTypes.contains(name)) {
+            || curMod().genericTypes.contains(name) || curMod().capByName.contains(name)
+            || curMod().capsetByName.contains(name) || lookupBuiltinCap(m_strings.view(name)) != kInvalidCap) {
             m_diags.error("E_SEMA_DUPLICATE_TYPE", sp, "duplicate type '" + std::string(m_strings.view(name)) + "'");
             return true;
         }
@@ -897,7 +1303,14 @@ private:
             if (argTy == kErrorType) {
                 continue;
             }
-            if (!gp.isLinear && !gp.isErr && !m_out.types.isAffine(argTy)) {
+            if (gp.isLinear) {
+                if (m_out.types.isView(argTy)) {
+                    m_diags.error("E_SEMA_BOUND_VIOLATION", useSpan,
+                                  "view type '" + m_out.types.format(argTy, m_strings)
+                                      + "' cannot satisfy 'linear' generic parameter '"
+                                      + std::string(m_strings.view(gp.name)) + "'");
+                }
+            } else if (!m_out.types.isAffine(argTy)) {
                 m_diags.error("E_SEMA_BOUND_VIOLATION", useSpan,
                               "type '" + m_out.types.format(argTy, m_strings)
                                   + "' does not satisfy default 'Affine' bound (non-view, non-linear) for '"
@@ -1063,6 +1476,11 @@ private:
                     continue;
                 }
                 const TypeId fty = resolveType(m_ast.a[item]);
+                if (!m_out.types.structInfo(result).isLinear && fty != kErrorType && m_out.types.isLinear(fty)) {
+                    m_diags.error("E_SEMA_LINEAR_FIELD", useSpan,
+                                  "struct '" + m_out.types.format(result, m_strings) + "' has linear field '"
+                                      + std::string(m_strings.view(fname)) + "' and must be declared `linear struct`");
+                }
                 m_out.types.structInfo(result).fields.push_back(FieldInfo{fname, fty, false});
             }
         } else if (dk == NodeKind::EnumDecl) {
@@ -1097,7 +1515,14 @@ private:
                 const uint32_t ps = m_ast.a[item];
                 const uint32_t pc = m_ast.b[item];
                 for (uint32_t j = 0; j < pc; ++j) {
-                    vi.payloads.push_back(resolveType(listItem(ps, j)));
+                    const TypeId pty = resolveType(listItem(ps, j));
+                    if (!m_out.types.enumInfo(result).isLinear && pty != kErrorType && m_out.types.isLinear(pty)) {
+                        m_diags.error("E_SEMA_LINEAR_FIELD", useSpan,
+                                      "enum '" + m_out.types.format(result, m_strings)
+                                          + "' has linear payload in variant '" + std::string(m_strings.view(vname))
+                                          + "' and must be declared `linear enum`");
+                    }
+                    vi.payloads.push_back(pty);
                 }
                 m_out.types.enumInfo(result).variants.push_back(std::move(vi));
             }
@@ -1199,6 +1624,7 @@ private:
             setNode(item, pi.type);
             fn.params.push_back(pi);
         }
+        resolveFnEffects(clonedDecl, fn.needsCaps, fn.failTypes, fn.errorType);
 
         --m_instDepth;
         m_curMod = prevMod;
@@ -1602,10 +2028,110 @@ private:
         m_out.locals.push_back(LocalInfo{name, type, sp, isMut, isInoutParam, isParam});
         m_moved.resize(m_out.locals.size(), false);
         m_moved[id] = false;
-        if (!m_scopes.empty() && name != kInvalidSym && m_strings.view(name) != "_") {
-            m_scopes.back()[name] = id;
+        if (!m_scopes.empty()) {
+            m_scopes.back().declaredLocals.push_back(id);
+            if (name != kInvalidSym && m_strings.view(name) != "_") {
+                m_scopes.back().locals[name] = id;
+            }
         }
         return id;
+    }
+
+    bool isOwnedLinearLocal(uint32_t lid) const
+    {
+        if (lid == 0 || lid >= m_out.locals.size()) {
+            return false;
+        }
+        const auto& li = m_out.locals[lid];
+        if (!m_out.types.isLinear(li.type)) {
+            return false;
+        }
+        if (li.isInoutParam) {
+            return false;
+        }
+        // For parameters, only `move` parameters (isParam && isMut && !isInoutParam) own a linear value.
+        if (li.isParam && !li.isMut) {
+            return false;
+        }
+        return true;
+    }
+
+    void checkLinearBranchAgreement(const std::vector<bool>& stateA, const std::vector<bool>& stateB, size_t localLimit,
+                                    Span sp, std::string_view context)
+    {
+        const size_t n = std::min({localLimit, stateA.size(), stateB.size(), m_out.locals.size()});
+        for (size_t i = 1; i < n; ++i) {
+            if (!isOwnedLinearLocal(static_cast<uint32_t>(i))) {
+                continue;
+            }
+            if (stateA[i] != stateB[i]) {
+                m_diags.error("E_SEMA_LINEAR_BRANCH_MISMATCH", sp,
+                              "linear value '" + std::string(m_strings.view(m_out.locals[i].name))
+                                  + "' is consumed on one branch of " + std::string(context) + " but not another");
+            }
+        }
+    }
+
+    std::vector<bool> checkExitEdge(size_t targetScopeDepth, bool isErrorExit, Span exitSpan)
+    {
+        for (size_t d : m_liveLinearTempScopes) {
+            if (d > targetScopeDepth) {
+                m_diags.error("E_SEMA_LINEAR_UNCONSUMED", exitSpan,
+                              "linear temporary value would leak on early exit while evaluating sibling expressions",
+                              "bind the linear value to a local variable with an `errdefer` before evaluating "
+                              "expressions that can exit early");
+                break;
+            }
+        }
+        std::vector<bool> sim = m_moved;
+        sim.resize(m_out.locals.size(), false);
+        for (size_t si = m_scopes.size(); si > targetScopeDepth; --si) {
+            const Scope& sc = m_scopes[si - 1];
+            for (auto dit = sc.defers.rbegin(); dit != sc.defers.rend(); ++dit) {
+                if (!isErrorExit && dit->isErrOnly) {
+                    continue;
+                }
+                for (uint32_t rl : dit->readLocals) {
+                    if (rl < sim.size() && sim[rl]) {
+                        m_diags.error("E_SEMA_DEFER_USE_AFTER_MOVE", dit->span,
+                                      "deferred action uses '" + std::string(m_strings.view(m_out.locals[rl].name))
+                                          + "' after it was moved");
+                    }
+                }
+                for (uint32_t ml : dit->movedLocals) {
+                    if (ml < sim.size() && sim[ml]) {
+                        m_diags.error("E_SEMA_DEFER_USE_AFTER_MOVE", dit->span,
+                                      "deferred action moves '" + std::string(m_strings.view(m_out.locals[ml].name))
+                                          + "' after it was already moved");
+                    } else if (ml < sim.size()) {
+                        sim[ml] = true;
+                    }
+                }
+            }
+            for (uint32_t lid : sc.declaredLocals) {
+                if (isOwnedLinearLocal(lid) && !sim[lid]) {
+                    m_diags.error("E_SEMA_LINEAR_UNCONSUMED", exitSpan,
+                                  "linear value '" + std::string(m_strings.view(m_out.locals[lid].name))
+                                      + "' must be consumed before scope exit",
+                                  "consume it with `move " + std::string(m_strings.view(m_out.locals[lid].name))
+                                      + "` or register an `errdefer` for error exits");
+                }
+            }
+        }
+        return sim;
+    }
+
+    void checkNeedsSatisfied(const std::vector<CapId>& required, Span callSpan, std::string_view calleeDesc)
+    {
+        for (CapId capId : required) {
+            if (!m_activeCaps.contains(capId)) {
+                const std::string& capName = m_out.caps[capId].nameStr;
+                m_diags.error("E_SEMA_MISSING_CAP", callSpan,
+                              "call to '" + std::string(calleeDesc) + "' requires capability '" + capName + "'",
+                              "add `needs " + capName + "` to the enclosing function or bind it with `with " + capName
+                                  + " = ... { ... }`");
+            }
+        }
     }
 
     // Restore only the existing prefix without shrinking m_moved below m_out.locals.size().
@@ -1629,14 +2155,18 @@ private:
         }
     }
 
-    void checkLoopBackEdgeMoves(const LoopFrame& frame, Span sp)
+    void checkLoopBackEdgeMoves(const LoopFrame& frame, const std::vector<bool>& state, Span sp)
     {
-        const size_t n = std::min(frame.movedBefore.size(), m_moved.size());
+        const size_t n = std::min(frame.movedBefore.size(), state.size());
         for (size_t i = 1; i < n; ++i) {
-            if (!frame.movedBefore[i] && m_moved[i]) {
+            if (!frame.movedBefore[i] && state[i]) {
                 m_diags.error("E_SEMA_MOVE_IN_LOOP", sp,
                               "cannot move outer affine value '" + std::string(m_strings.view(m_out.locals[i].name))
                                   + "' across loop iterations");
+            } else if (isOwnedLinearLocal(static_cast<uint32_t>(i)) && frame.movedBefore[i] && !state[i]) {
+                m_diags.error("E_SEMA_LINEAR_UNCONSUMED", sp,
+                              "linear variable '" + std::string(m_strings.view(m_out.locals[i].name))
+                                  + "' was re-initialized inside loop without being consumed before next iteration");
             }
         }
     }
@@ -1644,8 +2174,8 @@ private:
     uint32_t lookupLocal(SymId name) const
     {
         for (auto it = m_scopes.rbegin(); it != m_scopes.rend(); ++it) {
-            const auto found = it->find(name);
-            if (found != it->end()) {
+            const auto found = it->locals.find(name);
+            if (found != it->locals.end()) {
                 return found->second;
             }
         }
@@ -1656,8 +2186,11 @@ private:
     {
         m_scopes.emplace_back();
     }
-    void popScope()
+    void popScope(Span exitSpan = Span{}, bool checkNormalExit = false)
     {
+        if (checkNormalExit && !m_scopes.empty()) {
+            restoreMovedPrefix(checkExitEdge(m_scopes.size() - 1, /*isErrorExit=*/false, exitSpan));
+        }
         m_scopes.pop_back();
     }
 
@@ -1776,6 +2309,10 @@ private:
         }
         case NodeKind::TypeArray: {
             const TypeId elem = resolveType(m_ast.a[node]);
+            if (elem != kErrorType && m_out.types.isLinear(elem)) {
+                m_diags.error("E_SEMA_LINEAR_IN_CONTAINER", m_ast.spans[node],
+                              "array element type '" + m_out.types.format(elem, m_strings) + "' cannot be linear");
+            }
             const NodeId lenNode = m_ast.b[node];
             uint64_t len = 0;
             if (evalConstGenericArg(lenNode, len)) {
@@ -1841,9 +2378,18 @@ private:
 
     void checkFnBody(uint32_t fnIdx)
     {
+        m_curFnIdx = fnIdx;
         m_curReturnType = m_out.fns[fnIdx].returnType;
+        m_curFailTypes = m_out.fns[fnIdx].failTypes;
+        m_curErrorType = m_out.fns[fnIdx].errorType;
+        m_activeCaps.clear();
+        for (CapId cid : m_out.fns[fnIdx].needsCaps) {
+            m_activeCaps.insert(cid);
+        }
         m_loops.clear();
+        m_liveLinearTempScopes.clear();
         m_deferDepth = 0;
+        m_deferLoopFloor = 0;
         pushScope();
 
         const NodeId decl = m_out.fns[fnIdx].declNode;
@@ -1867,7 +2413,11 @@ private:
         if (m_curReturnType != kUnitType) {
             checkAssignable(m_curReturnType, bodyTy, m_ast.spans[body], "function return");
         }
-        popScope();
+        popScope(m_ast.spans[body], /*checkNormalExit=*/bodyTy != kNeverType);
+        m_curFnIdx = std::numeric_limits<uint32_t>::max();
+        m_curFailTypes.clear();
+        m_curErrorType = kErrorType;
+        m_activeCaps.clear();
     }
 
     TypeId checkBlock(NodeId blk, TypeId expected)
@@ -1892,7 +2442,7 @@ private:
         if (diverged) {
             result = kNeverType;
         }
-        popScope();
+        popScope(m_ast.spans[blk], /*checkNormalExit=*/!diverged);
         setNode(blk, result);
         return result;
     }
@@ -1966,84 +2516,187 @@ private:
             }
 
             recordMutatedLocal(rootLocal);
+            if (!isBareIdent && lhsTy != kErrorType && lhsTy != kNeverType && m_out.types.isLinear(lhsTy)) {
+                m_diags.error("E_SEMA_LINEAR_OVERWRITE", m_ast.spans[lhs],
+                              "cannot overwrite live linear field or element of type '"
+                                  + m_out.types.format(lhsTy, m_strings) + "'");
+            }
             if (isBareIdent && rhsTy != kNeverType && rootLocal != 0 && rootLocal < m_moved.size()) {
+                if (m_out.types.isLinear(m_out.locals[rootLocal].type) && !lhsRootWasMoved && !m_moved[rootLocal]) {
+                    m_diags.error("E_SEMA_LINEAR_OVERWRITE", m_ast.spans[lhs],
+                                  "cannot overwrite live linear variable '"
+                                      + std::string(m_strings.view(m_out.locals[rootLocal].name))
+                                      + "' before consuming it");
+                }
                 m_moved[rootLocal] = false;
             }
             const TypeId stmtTy = (lhsTy == kNeverType || rhsTy == kNeverType) ? kNeverType : kUnitType;
             setNode(st, stmtTy);
             return stmtTy;
         }
-        case NodeKind::DeferStmt: {
+        case NodeKind::DeferStmt:
+        case NodeKind::ErrDeferStmt: {
+            const bool isErrOnly = (m_ast.kinds[st] == NodeKind::ErrDeferStmt);
+            const size_t outerLocalLimit = m_out.locals.size();
+            const std::vector<bool> savedMoved = m_moved;
+            const size_t prevLoopFloor = m_deferLoopFloor;
+            if (m_deferDepth == 0) {
+                m_deferLoopFloor = m_loops.size();
+            }
             ++m_deferDepth;
+            m_callArgTrackers.push_back(CallArgTracker{outerLocalLimit, {}});
             const NodeId expr = m_ast.a[st];
             const TypeId ty = checkExpr(expr, kUnitType);
+            if (ty != kErrorType && ty != kNeverType && m_out.types.isLinear(ty)) {
+                m_diags.error("E_SEMA_LINEAR_DISCARD", m_ast.spans[expr],
+                              "cannot discard linear value of type '" + m_out.types.format(ty, m_strings)
+                                  + "' in deferred expression");
+            }
             if (ty != kUnitType && ty != kNeverType) {
                 consumeValueIfAffine(expr);
             }
+            const auto touchedReads = std::move(m_callArgTrackers.back().locals);
+            m_callArgTrackers.pop_back();
             --m_deferDepth;
+            m_deferLoopFloor = prevLoopFloor;
+
+            DeferEntry entry;
+            entry.expr = expr;
+            entry.span = m_ast.spans[st];
+            entry.isErrOnly = isErrOnly;
+            for (size_t lid = 1; lid < outerLocalLimit && lid < m_moved.size(); ++lid) {
+                if (!savedMoved[lid] && m_moved[lid]) {
+                    entry.movedLocals.push_back(static_cast<uint32_t>(lid));
+                }
+            }
+            for (uint32_t rl : touchedReads) {
+                if (std::find(entry.movedLocals.begin(), entry.movedLocals.end(), rl) == entry.movedLocals.end()) {
+                    entry.readLocals.push_back(rl);
+                }
+            }
+            restoreMovedPrefix(savedMoved);
+            if (!m_scopes.empty()) {
+                m_scopes.back().defers.push_back(std::move(entry));
+            }
             setNode(st, kUnitType);
             return kUnitType;
+        }
+        case NodeKind::WithStmt: {
+            const uint32_t bs = m_ast.a[st];
+            const uint32_t bc = m_ast.b[st];
+            const NodeId body = m_ast.c[st];
+            std::vector<CapId> boundCaps;
+            bool diverged = false;
+            for (uint32_t i = 0; i < bc; ++i) {
+                const NodeId bind = listItem(bs, i);
+                if (bind == kInvalidNode || m_ast.kinds[bind] != NodeKind::CapBind) {
+                    continue;
+                }
+                const std::string_view capPath = m_strings.view(m_ast.names[bind]);
+                const CapId cid = lookupCapByPath(capPath, m_ast.spans[bind], /*reportUnknown=*/true);
+                const NodeId valNode = m_ast.a[bind];
+                if (cid == kInvalidCap) {
+                    (void)checkExpr(valNode, kErrorType);
+                    continue;
+                }
+                const TypeId expectedHandler = m_out.caps[cid].handlerType;
+                const TypeId valTy = checkExpr(valNode, expectedHandler);
+                if (valTy == kNeverType) {
+                    diverged = true;
+                }
+                checkAssignable(expectedHandler, valTy, m_ast.spans[valNode],
+                                "'with " + m_out.caps[cid].nameStr + "' capability binding");
+                setNode(bind, expectedHandler, TargetKind::CapHandlerLit, cid);
+                boundCaps.push_back(cid);
+            }
+            const auto savedCaps = m_activeCaps;
+            for (CapId cid : boundCaps) {
+                m_activeCaps.insert(cid);
+            }
+            const TypeId bodyTy = checkBlock(body, isTail ? expected : kUnitType);
+            m_activeCaps = savedCaps;
+            const TypeId resTy = (diverged || bodyTy == kNeverType) ? kNeverType : (isTail ? bodyTy : kUnitType);
+            setNode(st, resTy);
+            return resTy;
         }
         case NodeKind::ReturnStmt: {
             if (m_deferDepth > 0) {
                 m_diags.error("E_SEMA_DEFER_CONTROL_FLOW", m_ast.spans[st],
-                              "'return' is forbidden inside a 'defer' statement");
+                              "'return' is forbidden inside a 'defer' or 'errdefer' statement");
             }
             const NodeId val = m_ast.a[st];
+            TypeId valTy = kUnitType;
             if (val != kInvalidNode) {
-                const TypeId valTy = checkExpr(val, m_curReturnType);
+                valTy = checkExpr(val, m_curReturnType);
                 checkAssignable(m_curReturnType, valTy, m_ast.spans[val], "return statement");
                 consumeValueIfAffine(val);
             } else if (m_curReturnType != kUnitType && m_curReturnType != kErrorType) {
                 m_diags.error("E_SEMA_MISSING_RETURN_VALUE", m_ast.spans[st],
                               "expected return value of type '" + m_out.types.format(m_curReturnType, m_strings) + "'");
             }
+            if (valTy != kNeverType) {
+                (void)checkExitEdge(0, /*isErrorExit=*/false, m_ast.spans[st]);
+            }
             setNode(st, kNeverType);
             return kNeverType;
         }
         case NodeKind::BreakStmt: {
-            if (m_deferDepth > 0) {
-                m_diags.error("E_SEMA_DEFER_CONTROL_FLOW", m_ast.spans[st],
-                              "'break' is forbidden inside a 'defer' statement");
-            }
             const SymId label = m_ast.names[st];
-            LoopFrame* lf = nullptr;
+            bool hasLoop = false;
+            size_t lfIdx = 0;
             if (m_loops.empty()) {
                 m_diags.error("E_SEMA_OUTSIDE_LOOP", m_ast.spans[st], "'break' is only valid inside a loop");
             } else {
-                lf = findLoopFrame(label);
+                const LoopFrame* lf = findLoopFrame(label, &lfIdx);
                 if (lf == nullptr) {
                     m_diags.error("E_SEMA_UNKNOWN_LABEL", m_ast.spans[st],
                                   "unknown loop label '@" + std::string(m_strings.view(label)) + "'");
+                } else {
+                    hasLoop = true;
+                    if (m_deferDepth > 0 && lfIdx < m_deferLoopFloor) {
+                        m_diags.error("E_SEMA_DEFER_CONTROL_FLOW", m_ast.spans[st],
+                                      "'break' cannot escape a 'defer' or 'errdefer' statement");
+                    }
                 }
             }
+            TypeId brkValTy = kUnitType;
             if (m_ast.a[st] != kInvalidNode) {
-                (void)checkExpr(m_ast.a[st], kErrorType);
+                brkValTy = checkExpr(m_ast.a[st], kErrorType);
             }
-            if (lf != nullptr) {
-                if (!lf->sawBreak) {
-                    lf->movedAtBreak = m_moved;
-                    lf->sawBreak = true;
+            if (hasLoop && brkValTy != kNeverType) {
+                const size_t targetDepth = m_loops[lfIdx].scopeDepth;
+                const std::vector<bool> afterBreak = checkExitEdge(targetDepth, /*isErrorExit=*/false, m_ast.spans[st]);
+                LoopFrame& frame = m_loops[lfIdx];
+                if (!frame.sawBreak) {
+                    frame.movedAtBreak = afterBreak;
+                    frame.sawBreak = true;
                 } else {
-                    mergeMovedIntoPrefix(lf->movedAtBreak, m_moved);
+                    checkLinearBranchAgreement(frame.movedAtBreak, afterBreak, frame.movedBefore.size(),
+                                               m_ast.spans[st], "'break' paths");
+                    mergeMovedIntoPrefix(frame.movedAtBreak, afterBreak);
                 }
             }
             setNode(st, kNeverType);
             return kNeverType;
         }
         case NodeKind::ContinueStmt: {
-            if (m_deferDepth > 0) {
-                m_diags.error("E_SEMA_DEFER_CONTROL_FLOW", m_ast.spans[st],
-                              "'continue' is forbidden inside a 'defer' statement");
-            }
             const SymId label = m_ast.names[st];
             if (m_loops.empty()) {
                 m_diags.error("E_SEMA_OUTSIDE_LOOP", m_ast.spans[st], "'continue' is only valid inside a loop");
-            } else if (const LoopFrame* lf = findLoopFrame(label)) {
-                checkLoopBackEdgeMoves(*lf, m_ast.spans[st]);
             } else {
-                m_diags.error("E_SEMA_UNKNOWN_LABEL", m_ast.spans[st],
-                              "unknown loop label '@" + std::string(m_strings.view(label)) + "'");
+                size_t lfIdx = 0;
+                if (const LoopFrame* lf = findLoopFrame(label, &lfIdx)) {
+                    if (m_deferDepth > 0 && lfIdx < m_deferLoopFloor) {
+                        m_diags.error("E_SEMA_DEFER_CONTROL_FLOW", m_ast.spans[st],
+                                      "'continue' cannot escape a 'defer' or 'errdefer' statement");
+                    }
+                    const std::vector<bool> afterCont =
+                        checkExitEdge(lf->scopeDepth, /*isErrorExit=*/false, m_ast.spans[st]);
+                    checkLoopBackEdgeMoves(m_loops[lfIdx], afterCont, m_ast.spans[st]);
+                } else {
+                    m_diags.error("E_SEMA_UNKNOWN_LABEL", m_ast.spans[st],
+                                  "unknown loop label '@" + std::string(m_strings.view(label)) + "'");
+                }
             }
             setNode(st, kNeverType);
             return kNeverType;
@@ -2100,11 +2753,11 @@ private:
             pushScope();
             bindPattern(pat, elemTy, false);
             const std::vector<bool> saved = m_moved;
-            m_loops.push_back(LoopFrame{kInvalidSym, saved, {}, false});
+            m_loops.push_back(LoopFrame{kInvalidSym, m_scopes.size(), /*isForLoop=*/true, saved, {}, false});
             if (iterColRoot != 0) {
                 m_mutatedTrackers.push_back(CallArgTracker{m_out.locals.size(), {}});
             }
-            (void)checkBlock(body, kUnitType);
+            const TypeId bodyTy = checkBlock(body, kUnitType);
             if (iterColRoot != 0) {
                 const auto bodyMutated = std::move(m_mutatedTrackers.back().locals);
                 m_mutatedTrackers.pop_back();
@@ -2120,14 +2773,22 @@ private:
                     }
                 }
             }
-            checkLoopBackEdgeMoves(m_loops.back(), m_ast.spans[body]);
+            if (bodyTy != kNeverType) {
+                checkLoopBackEdgeMoves(m_loops.back(), m_moved, m_ast.spans[body]);
+            }
+            if (m_loops.back().sawBreak) {
+                checkLinearBranchAgreement(saved, m_loops.back().movedAtBreak, saved.size(), m_ast.spans[body],
+                                           "'for' loop exit");
+            }
             std::vector<bool> afterFor = saved;
-            mergeMovedIntoPrefix(afterFor, m_moved);
+            if (bodyTy != kNeverType) {
+                mergeMovedIntoPrefix(afterFor, m_moved);
+            }
             if (m_loops.back().sawBreak) {
                 mergeMovedIntoPrefix(afterFor, m_loops.back().movedAtBreak);
             }
             m_loops.pop_back();
-            popScope();
+            popScope(m_ast.spans[body], /*checkNormalExit=*/false);
             restoreMovedPrefix(afterFor);
             const TypeId forTy = iterDiverged ? kNeverType : kUnitType;
             setNode(st, forTy);
@@ -2136,6 +2797,12 @@ private:
         case NodeKind::ExprStmt: {
             const NodeId expr = m_ast.a[st];
             const TypeId ty = checkExpr(expr, isTail ? expected : kErrorType);
+            if ((!isTail || expected == kUnitType) && ty != kErrorType && ty != kNeverType
+                && m_out.types.isLinear(ty)) {
+                m_diags.error("E_SEMA_LINEAR_DISCARD", m_ast.spans[expr],
+                              "cannot discard linear value of type '" + m_out.types.format(ty, m_strings) + "'",
+                              "bind the value to a variable and consume it explicitly");
+            }
             if (ty != kUnitType && ty != kNeverType) {
                 consumeValueIfAffine(expr);
             }
@@ -2148,17 +2815,23 @@ private:
         }
     }
 
-    LoopFrame* findLoopFrame(SymId label)
+    LoopFrame* findLoopFrame(SymId label, size_t* indexOut = nullptr)
     {
         if (m_loops.empty()) {
             return nullptr;
         }
         if (label == kInvalidSym) {
+            if (indexOut != nullptr) {
+                *indexOut = m_loops.size() - 1;
+            }
             return &m_loops.back();
         }
-        for (auto it = m_loops.rbegin(); it != m_loops.rend(); ++it) {
-            if (it->label == label) {
-                return &(*it);
+        for (size_t i = m_loops.size(); i > 0; --i) {
+            if (m_loops[i - 1].label == label) {
+                if (indexOut != nullptr) {
+                    *indexOut = i - 1;
+                }
+                return &m_loops[i - 1];
             }
         }
         return nullptr;
@@ -2328,6 +3001,13 @@ private:
                     m_diags.error("E_SEMA_MOVE_FROM_INOUT", m_ast.spans[expr],
                                   "cannot move out of 'inout' parameter '"
                                       + std::string(m_strings.view(m_out.locals[lid].name)) + "'");
+                } else if (m_out.types.isLinear(m_out.locals[lid].type) && m_out.locals[lid].isParam
+                           && !m_out.locals[lid].isMut) {
+                    m_diags.error("E_SEMA_MOVE_FROM_IN", m_ast.spans[expr],
+                                  "cannot move out of borrowed 'in' linear parameter '"
+                                      + std::string(m_strings.view(m_out.locals[lid].name)) + "'",
+                                  "declare the parameter as `move "
+                                      + std::string(m_strings.view(m_out.locals[lid].name)) + ": ...`");
                 } else {
                     m_moved[lid] = true;
                     recordMutatedLocal(lid);
@@ -2354,6 +3034,11 @@ private:
         }
         switch (m_ast.kinds[pat]) {
         case NodeKind::PatternWild:
+            if (ty != kErrorType && ty != kNeverType && m_out.types.isLinear(ty)) {
+                m_diags.error("E_SEMA_LINEAR_DISCARD", m_ast.spans[pat],
+                              "cannot discard linear value of type '" + m_out.types.format(ty, m_strings)
+                                  + "' with wildcard '_'");
+            }
             setNode(pat, ty);
             break;
         case NodeKind::PatternPath: {
@@ -2435,7 +3120,7 @@ private:
     }
 
     TypeId checkExpr(NodeId id, TypeId expected, bool forPlaceWrite = false, bool allowTableColAccess = false,
-                     bool allowTempTableCol = false)
+                     bool allowTempTableCol = false, bool allowFallible = false)
     {
         if (id == kInvalidNode) {
             return kErrorType;
@@ -2515,8 +3200,9 @@ private:
             const std::string_view sv = m_strings.view(name);
             if (curMod().fnByName.contains(name) || curMod().genericFns.contains(name)
                 || curMod().typeByName.contains(name) || curMod().genericTypes.contains(name)
+                || curMod().capByName.contains(name) || curMod().capsetByName.contains(name)
                 || curMod().importAliasToModId.contains(name) || sv == "io" || sv == "Table" || sv == "Option"
-                || lookupPrimitiveType(sv) != kErrorType) {
+                || sv == "ErrorTrace" || lookupBuiltinCap(sv) != kInvalidCap || lookupPrimitiveType(sv) != kErrorType) {
                 m_diags.error("E_SEMA_NOT_A_VALUE", m_ast.spans[id],
                               "'" + std::string(sv) + "' is a type, module or function, not a value");
                 return kErrorType;
@@ -2605,6 +3291,135 @@ private:
         }
         case NodeKind::BinaryExpr:
             return checkBinaryExpr(id, expected);
+        case NodeKind::FailExpr: {
+            if (m_deferDepth > 0) {
+                m_diags.error("E_SEMA_DEFER_CONTROL_FLOW", m_ast.spans[id],
+                              "'fail' is forbidden inside a 'defer' or 'errdefer' statement");
+            }
+            const NodeId valNode = m_ast.a[id];
+            const TypeId errHint = (m_curFailTypes.size() == 1) ? m_curFailTypes[0] : kErrorType;
+            const TypeId et = checkExpr(valNode, errHint);
+            consumeValueIfAffine(valNode);
+            if (m_curFailTypes.empty()) {
+                m_diags.error("E_SEMA_FAIL_IN_INFALLIBLE", m_ast.spans[id],
+                              "'fail' used in a function without a 'fails' clause",
+                              "add `fails <ErrorType>` to the function signature");
+            } else if (et != kErrorType && et != kNeverType) {
+                auto isAllowedErr = [&](TypeId candidate) {
+                    return std::find(m_curFailTypes.begin(), m_curFailTypes.end(), candidate) != m_curFailTypes.end();
+                };
+                if (m_out.types.kindOf(et) == TypeKind::ErrorUnion) {
+                    for (TypeId v : m_out.types.errorUnionInfo(et).variants) {
+                        if (!isAllowedErr(v)) {
+                            m_diags.error("E_SEMA_UNHANDLED_ERROR", m_ast.spans[valNode],
+                                          "error type '" + m_out.types.format(v, m_strings)
+                                              + "' is not declared in this function's 'fails' clause");
+                        }
+                    }
+                } else if (!isAllowedErr(et)) {
+                    m_diags.error("E_SEMA_UNHANDLED_ERROR", m_ast.spans[valNode],
+                                  "error type '" + m_out.types.format(et, m_strings)
+                                      + "' is not declared in this function's 'fails' clause");
+                }
+            }
+            if (et != kNeverType) {
+                (void)checkExitEdge(0, /*isErrorExit=*/true, m_ast.spans[id]);
+            }
+            setNode(id, kNeverType);
+            return kNeverType;
+        }
+        case NodeKind::TryExpr: {
+            if (m_deferDepth > 0) {
+                m_diags.error("E_SEMA_DEFER_CONTROL_FLOW", m_ast.spans[id],
+                              "'?' is forbidden inside a 'defer' or 'errdefer' statement");
+            }
+            const NodeId inner = m_ast.a[id];
+            const TypeId okTy = checkExpr(inner, expected, false, false, false, /*allowFallible=*/true);
+            const auto fit = m_out.fallibleErrTypes.find(inner);
+            if (fit == m_out.fallibleErrTypes.end()) {
+                if (okTy != kErrorType && okTy != kNeverType) {
+                    m_diags.error("E_SEMA_TRY_NON_FALLIBLE", m_ast.spans[id],
+                                  "'?' can only be applied to a fallible call");
+                }
+                setNode(id, okTy);
+                return okTy;
+            }
+            const TypeId calleeErrTy = fit->second;
+            auto isAllowedErr = [&](TypeId candidate) {
+                return std::find(m_curFailTypes.begin(), m_curFailTypes.end(), candidate) != m_curFailTypes.end();
+            };
+            if (m_out.types.kindOf(calleeErrTy) == TypeKind::ErrorUnion) {
+                for (TypeId v : m_out.types.errorUnionInfo(calleeErrTy).variants) {
+                    if (!isAllowedErr(v)) {
+                        m_diags.error("E_SEMA_UNHANDLED_ERROR", m_ast.spans[id],
+                                      "error type '" + m_out.types.format(v, m_strings)
+                                          + "' propagated by '?' is not in this function's 'fails' clause");
+                    }
+                }
+            } else if (calleeErrTy != kErrorType && !isAllowedErr(calleeErrTy)) {
+                m_diags.error("E_SEMA_UNHANDLED_ERROR", m_ast.spans[id],
+                              "error type '" + m_out.types.format(calleeErrTy, m_strings)
+                                  + "' propagated by '?' is not in this function's 'fails' clause");
+            }
+            if (okTy != kNeverType) {
+                (void)checkExitEdge(0, /*isErrorExit=*/true, m_ast.spans[id]);
+            }
+            setNode(id, okTy);
+            m_out.nodeTargets[id] = calleeErrTy;
+            return okTy;
+        }
+        case NodeKind::CatchExpr: {
+            const NodeId lhs = m_ast.a[id];
+            const NodeId handler = m_ast.b[id];
+            const SymId errSym = m_ast.names[id];
+            const SymId traceSym = m_ast.c[id];
+            const TypeId lhsTy = checkExpr(lhs, expected, false, false, false, /*allowFallible=*/true);
+            const auto fit = m_out.fallibleErrTypes.find(lhs);
+            TypeId errTy = kErrorType;
+            if (fit == m_out.fallibleErrTypes.end()) {
+                if (lhsTy != kErrorType && lhsTy != kNeverType) {
+                    m_diags.error("E_SEMA_CATCH_NON_FALLIBLE", m_ast.spans[id],
+                                  "'catch' can only be applied to a fallible call");
+                }
+            } else {
+                errTy = fit->second;
+            }
+            const std::vector<bool> afterOk = m_moved;
+            const size_t outerLimit = m_out.locals.size();
+            pushScope();
+            uint32_t errLid = 0;
+            if (errSym != kInvalidSym && m_strings.view(errSym) != "_") {
+                errLid = addLocal(errSym, errTy, m_ast.spans[id], false, false, false);
+            }
+            uint32_t traceLid = 0;
+            if (traceSym != kInvalidSym && m_strings.view(traceSym) != "_") {
+                traceLid = addLocal(traceSym, kErrorTraceType, m_ast.spans[id], false, false, false);
+            }
+            const TypeId handlerHint = (lhsTy != kErrorType && lhsTy != kNeverType) ? lhsTy : expected;
+            const TypeId handlerTy = checkExpr(handler, handlerHint);
+            if (handlerTy != kUnitType && handlerTy != kNeverType) {
+                consumeValueIfAffine(handler);
+            }
+            popScope(m_ast.spans[handler], /*checkNormalExit=*/handlerTy != kNeverType);
+
+            if (lhsTy != kNeverType && handlerTy != kNeverType) {
+                checkLinearBranchAgreement(afterOk, m_moved, outerLimit, m_ast.spans[id], "'catch' handler");
+                std::vector<bool> merged = afterOk;
+                mergeMovedIntoPrefix(merged, m_moved);
+                restoreMovedPrefix(merged);
+            } else if (lhsTy != kNeverType) {
+                restoreMovedPrefix(afterOk);
+            }
+            if (lhsTy != kErrorType && lhsTy != kNeverType && handlerTy != kErrorType && handlerTy != kNeverType) {
+                checkAssignable(lhsTy, handlerTy, m_ast.spans[handler], "'catch' handler");
+            }
+            const TypeId resTy = (lhsTy == kNeverType) ? handlerTy : lhsTy;
+            const auto catchIdx = static_cast<uint32_t>(m_out.catches.size());
+            m_out.catches.push_back(CatchInfo{errLid, traceLid, errTy, resTy});
+            setNode(id, resTy);
+            m_out.nodeTargets[id] = catchIdx;
+            return resTy;
+        }
         case NodeKind::CoalesceExpr: {
             const NodeId lhs = m_ast.a[id];
             const NodeId rhs = m_ast.b[id];
@@ -2629,11 +3444,19 @@ private:
             }
             const TypeId inner = m_out.types.optionInfo(lt).inner;
             const std::vector<bool> beforeRhs = m_moved;
+            const size_t outerLimit = m_out.locals.size();
             const TypeId rt = checkExpr(rhs, inner);
             consumeValueIfAffine(rhs);
-            std::vector<bool> merged = beforeRhs;
-            mergeMovedIntoPrefix(merged, m_moved);
-            restoreMovedPrefix(merged);
+            if (rt != kNeverType) {
+                checkLinearBranchAgreement(beforeRhs, m_moved, outerLimit, m_ast.spans[id],
+                                           "'?"
+                                           "?' fallback");
+                std::vector<bool> merged = beforeRhs;
+                mergeMovedIntoPrefix(merged, m_moved);
+                restoreMovedPrefix(merged);
+            } else {
+                restoreMovedPrefix(beforeRhs);
+            }
             checkAssignable(inner, rt, m_ast.spans[rhs],
                             "'?"
                             "?' fallback");
@@ -2649,12 +3472,18 @@ private:
             const TypeId ct = checkExpr(cond, kBoolType);
             checkAssignable(kBoolType, ct, m_ast.spans[cond], "'if' condition");
             const std::vector<bool> savedMoved = m_moved;
-            const TypeId thenTy = checkBlock(thenBlk, expected);
+            const size_t outerLimit = m_out.locals.size();
+            const TypeId thenTy = checkBlock(thenBlk, (elseNode == kInvalidNode) ? kUnitType : expected);
             const std::vector<bool> afterThen = m_moved;
             if (elseNode == kInvalidNode) {
-                std::vector<bool> merged = savedMoved;
-                mergeMovedIntoPrefix(merged, afterThen);
-                restoreMovedPrefix(merged);
+                if (thenTy == kNeverType) {
+                    restoreMovedPrefix(savedMoved);
+                } else {
+                    checkLinearBranchAgreement(savedMoved, afterThen, outerLimit, m_ast.spans[id], "'if' branch");
+                    std::vector<bool> merged = savedMoved;
+                    mergeMovedIntoPrefix(merged, afterThen);
+                    restoreMovedPrefix(merged);
+                }
                 const TypeId res = (ct == kNeverType) ? kNeverType : kUnitType;
                 setNode(id, res);
                 return res;
@@ -2662,9 +3491,14 @@ private:
             restoreMovedPrefix(savedMoved);
             const TypeId elseTy = (m_ast.kinds[elseNode] == NodeKind::Block) ? checkBlock(elseNode, expected)
                                                                              : checkExpr(elseNode, expected);
-            std::vector<bool> merged = afterThen;
-            mergeMovedIntoPrefix(merged, m_moved);
-            restoreMovedPrefix(merged);
+            if (thenTy != kNeverType && elseTy != kNeverType) {
+                checkLinearBranchAgreement(afterThen, m_moved, outerLimit, m_ast.spans[id], "'if' / 'else' branches");
+                std::vector<bool> merged = afterThen;
+                mergeMovedIntoPrefix(merged, m_moved);
+                restoreMovedPrefix(merged);
+            } else if (thenTy != kNeverType) {
+                restoreMovedPrefix(afterThen);
+            }
             if (ct == kNeverType) {
                 setNode(id, kNeverType);
                 return kNeverType;
@@ -2684,19 +3518,25 @@ private:
         case NodeKind::LoopExpr: {
             const SymId label = m_ast.names[id];
             const std::vector<bool> saved = m_moved;
-            m_loops.push_back(LoopFrame{label, saved, {}, false});
-            (void)checkBlock(m_ast.a[id], kUnitType);
-            checkLoopBackEdgeMoves(m_loops.back(), m_ast.spans[m_ast.a[id]]);
+            m_loops.push_back(LoopFrame{label, m_scopes.size(), /*isForLoop=*/false, saved, {}, false});
+            const TypeId bodyTy = checkBlock(m_ast.a[id], kUnitType);
+            if (bodyTy != kNeverType) {
+                checkLoopBackEdgeMoves(m_loops.back(), m_moved, m_ast.spans[m_ast.a[id]]);
+            }
             if (m_loops.back().sawBreak) {
                 restoreMovedPrefix(m_loops.back().movedAtBreak);
             } else {
                 std::vector<bool> merged = saved;
-                mergeMovedIntoPrefix(merged, m_moved);
+                if (bodyTy != kNeverType) {
+                    mergeMovedIntoPrefix(merged, m_moved);
+                }
                 restoreMovedPrefix(merged);
             }
+            const bool sawBreak = m_loops.back().sawBreak;
             m_loops.pop_back();
-            setNode(id, kUnitType);
-            return kUnitType;
+            const TypeId resTy = sawBreak ? kUnitType : kNeverType;
+            setNode(id, resTy);
+            return resTy;
         }
         case NodeKind::MatchExpr:
             return checkMatchExpr(id, expected);
@@ -2708,6 +3548,7 @@ private:
             const bool hasHint =
                 (m_out.types.kindOf(expected) == TypeKind::Tuple && m_out.types.tupleInfo(expected).elems.size() == c);
             bool diverged = false;
+            const size_t linTempMark = m_liveLinearTempScopes.size();
             for (uint32_t i = 0; i < c; ++i) {
                 const TypeId hint = hasHint ? m_out.types.tupleInfo(expected).elems[i] : kErrorType;
                 const NodeId elem = listItem(s, i);
@@ -2716,8 +3557,12 @@ private:
                     diverged = true;
                 }
                 consumeValueIfAffine(elem);
+                if (et != kNeverType && et != kErrorType && m_out.types.isLinear(et)) {
+                    m_liveLinearTempScopes.push_back(m_scopes.size());
+                }
                 elems.push_back(et);
             }
+            m_liveLinearTempScopes.resize(linTempMark);
             if (diverged) {
                 setNode(id, kNeverType);
                 return kNeverType;
@@ -2753,6 +3598,11 @@ private:
                 m_diags.error("E_SEMA_EMPTY_ARRAY", m_ast.spans[id], "cannot infer element type of empty array");
                 return kErrorType;
             }
+            if (m_out.types.isLinear(elemTy)) {
+                m_diags.error("E_SEMA_LINEAR_IN_CONTAINER", m_ast.spans[id],
+                              "array literal cannot hold linear element type '" + m_out.types.format(elemTy, m_strings)
+                                  + "'");
+            }
             const TypeId tid = m_out.types.internArray(elemTy, c);
             setNode(id, tid);
             return tid;
@@ -2775,6 +3625,12 @@ private:
                 m_diags.error("E_SEMA_TUPLE_INDEX", m_ast.spans[id],
                               "cannot tuple-index non-tuple type '" + m_out.types.format(bt, m_strings) + "'");
                 return kErrorType;
+            }
+            if (m_out.types.isLinear(bt) && !inspectPlaceMutability(base).isPlace) {
+                m_diags.error("E_SEMA_LINEAR_DISCARD", m_ast.spans[base],
+                              "cannot project element from temporary linear tuple '" + m_out.types.format(bt, m_strings)
+                                  + "'",
+                              "bind the tuple to a variable or destructure it with `let (...) = ...`");
             }
             uint64_t idx = 0;
             const auto& elems = m_out.types.tupleInfo(bt).elems;
@@ -2832,7 +3688,7 @@ private:
             return elemTy;
         }
         case NodeKind::CallExpr:
-            return checkCallExpr(id, expected);
+            return checkCallExpr(id, expected, allowFallible);
         case NodeKind::GenericApplyExpr: {
             const TypeId tid = resolveGenericTypeApply(id, /*reportErrors=*/true);
             if (tid != kErrorType) {
@@ -2864,10 +3720,16 @@ private:
         if (isLogic) {
             const TypeId lt = checkExpr(lhs, kBoolType);
             const std::vector<bool> beforeRhs = m_moved;
+            const size_t outerLimit = m_out.locals.size();
             const TypeId rt = checkExpr(rhs, kBoolType);
-            std::vector<bool> merged = beforeRhs;
-            mergeMovedIntoPrefix(merged, m_moved);
-            restoreMovedPrefix(merged);
+            if (rt != kNeverType) {
+                checkLinearBranchAgreement(beforeRhs, m_moved, outerLimit, m_ast.spans[id], "logical operator");
+                std::vector<bool> merged = beforeRhs;
+                mergeMovedIntoPrefix(merged, m_moved);
+                restoreMovedPrefix(merged);
+            } else {
+                restoreMovedPrefix(beforeRhs);
+            }
             checkAssignable(kBoolType, lt, m_ast.spans[lhs], "logical operator");
             checkAssignable(kBoolType, rt, m_ast.spans[rhs], "logical operator");
             setNode(id, (lt == kNeverType) ? kNeverType : kBoolType);
@@ -3013,6 +3875,118 @@ private:
         return kErrorType;
     }
 
+    TypeId checkCapHandlerLit(NodeId id, CapId capId)
+    {
+        const CapInfo cap = m_out.caps[capId];
+        if ((m_ast.flags[id] & kFlagZeroed) != 0) {
+            m_diags.error("E_SEMA_CAP_HANDLER", m_ast.spans[id],
+                          "capability handler '" + cap.nameStr + "' cannot use `..zeroed`");
+        }
+        const uint32_t s = m_ast.a[id];
+        const uint32_t c = m_ast.b[id];
+        std::unordered_set<std::string> provided;
+        for (uint32_t i = 0; i < c; ++i) {
+            const NodeId fi = listItem(s, i);
+            const std::string fname(m_strings.view(m_ast.names[fi]));
+            if (!provided.insert(fname).second) {
+                m_diags.error("E_SEMA_DUPLICATE_FIELD_INIT", m_ast.spans[fi],
+                              "duplicate method handler '" + fname + "' in capability '" + cap.nameStr + "'");
+                continue;
+            }
+            const CapMethodInfo* method = nullptr;
+            for (const auto& m : cap.methods) {
+                if (m.nameStr == fname) {
+                    method = &m;
+                    break;
+                }
+            }
+            if (method == nullptr) {
+                m_diags.error("E_SEMA_UNKNOWN_FIELD", m_ast.spans[fi],
+                              "capability '" + cap.nameStr + "' has no method '" + fname + "'");
+                continue;
+            }
+            const NodeId valNode = m_ast.a[fi];
+            uint32_t fnIdx = std::numeric_limits<uint32_t>::max();
+            if (valNode != kInvalidNode && m_ast.kinds[valNode] == NodeKind::IdentExpr) {
+                const SymId fnSym = m_ast.names[valNode];
+                if (const auto fit = curMod().fnByName.find(fnSym); fit != curMod().fnByName.end()) {
+                    fnIdx = fit->second;
+                }
+            } else if (valNode != kInvalidNode && m_ast.kinds[valNode] == NodeKind::FieldExpr) {
+                const NodeId modNode = m_ast.a[valNode];
+                if (modNode != kInvalidNode && m_ast.kinds[modNode] == NodeKind::IdentExpr) {
+                    if (const auto ait = curMod().importAliasToModId.find(m_ast.names[modNode]);
+                        ait != curMod().importAliasToModId.end()) {
+                        const uint32_t targetMod = ait->second;
+                        const auto& targetEnv = m_modules[targetMod];
+                        setNode(modNode, kUnitType, TargetKind::ModuleAlias, targetMod);
+                        if (const auto fit = targetEnv.fnByName.find(m_ast.names[valNode]);
+                            fit != targetEnv.fnByName.end()) {
+                            fnIdx = fit->second;
+                            if (targetMod != m_curMod && !m_out.fns[fnIdx].isPub) {
+                                m_diags.error("E_SEMA_PRIVATE_ITEM", m_ast.spans[valNode],
+                                              "function '" + std::string(m_strings.view(m_ast.names[valNode]))
+                                                  + "' in module '" + targetEnv.pathStr + "' is private",
+                                              "mark the declaration `pub` to export it");
+                            }
+                        }
+                    }
+                }
+            }
+            if (fnIdx == std::numeric_limits<uint32_t>::max()) {
+                m_diags.error("E_SEMA_CAP_HANDLER", m_ast.spans[valNode],
+                              "handler for '" + cap.nameStr + "." + fname + "' must be a concrete function name");
+                continue;
+            }
+            const auto& fn = m_out.fns[fnIdx];
+            if (!fn.hasBody) {
+                m_diags.error("E_SEMA_EXTERN_FN_UNSUPPORTED", m_ast.spans[valNode],
+                              "capability handler function '" + std::string(m_strings.view(fn.name)) + "' has no body");
+            }
+            if (!fn.needsCaps.empty()) {
+                m_diags.error("E_SEMA_CAP_HANDLER_NEEDS", m_ast.spans[valNode],
+                              "capability handler function '" + std::string(m_strings.view(fn.name))
+                                  + "' cannot declare additional 'needs' capabilities");
+            }
+            if (fn.params.size() != method->params.size()) {
+                m_diags.error("E_SEMA_CAP_HANDLER_SIG", m_ast.spans[valNode],
+                              "handler '" + std::string(m_strings.view(fn.name)) + "' expects "
+                                  + std::to_string(fn.params.size()) + " parameters, but '" + cap.nameStr + "." + fname
+                                  + "' requires " + std::to_string(method->params.size()));
+            } else {
+                for (size_t pi = 0; pi < fn.params.size(); ++pi) {
+                    if (fn.params[pi].mode != method->params[pi].mode
+                        || !typesCompatible(method->params[pi].type, fn.params[pi].type)) {
+                        m_diags.error("E_SEMA_CAP_HANDLER_SIG", m_ast.spans[valNode],
+                                      "parameter " + std::to_string(pi + 1) + " of handler '"
+                                          + std::string(m_strings.view(fn.name)) + "' does not match '" + cap.nameStr
+                                          + "." + fname + "'");
+                    }
+                }
+            }
+            if (!typesCompatible(method->returnType, fn.returnType)) {
+                m_diags.error("E_SEMA_CAP_HANDLER_SIG", m_ast.spans[valNode],
+                              "return type of handler '" + std::string(m_strings.view(fn.name)) + "' does not match '"
+                                  + cap.nameStr + "." + fname + "'");
+            }
+            if (fn.failTypes != method->failTypes) {
+                m_diags.error("E_SEMA_CAP_HANDLER_SIG", m_ast.spans[valNode],
+                              "'fails' clause of handler '" + std::string(m_strings.view(fn.name))
+                                  + "' does not match '" + cap.nameStr + "." + fname + "'");
+            }
+            setNode(valNode, fn.returnType, TargetKind::Fn, fnIdx);
+            setNode(fi, fn.returnType, TargetKind::Fn, fnIdx);
+        }
+        for (const auto& m : cap.methods) {
+            if (!provided.contains(m.nameStr)) {
+                m_diags.error("E_SEMA_MISSING_FIELD", m_ast.spans[id],
+                              "missing handler for method '" + m.nameStr + "' in capability '" + cap.nameStr + "'");
+            }
+        }
+        setNode(id, cap.handlerType, TargetKind::CapHandlerLit, capId);
+        return cap.handlerType;
+    }
+
     TypeId checkStructLit(NodeId id, TypeId expected)
     {
         const NodeId pathNode = m_ast.c[id];
@@ -3026,6 +4000,15 @@ private:
             }
         } else if (pathNode != kInvalidNode && m_ast.kinds[pathNode] == NodeKind::IdentExpr) {
             const SymId psym = m_ast.names[pathNode];
+            const std::string_view psv = m_strings.view(psym);
+            if (const CapId bc = lookupBuiltinCap(psv); bc != kInvalidCap) {
+                setNode(pathNode, m_out.caps[bc].handlerType, TargetKind::CapHandlerLit, bc);
+                return checkCapHandlerLit(id, bc);
+            }
+            if (const auto cit = curMod().capByName.find(psym); cit != curMod().capByName.end()) {
+                setNode(pathNode, m_out.caps[cit->second].handlerType, TargetKind::CapHandlerLit, cit->second);
+                return checkCapHandlerLit(id, cit->second);
+            }
             if (const auto tpit = m_typeParamSubst.find(psym); tpit != m_typeParamSubst.end()) {
                 ty = tpit->second;
                 setNode(pathNode, ty, TargetKind::TypeName, ty);
@@ -3051,6 +4034,18 @@ private:
                     ait != curMod().importAliasToModId.end()) {
                     setNode(modNode, kUnitType, TargetKind::ModuleAlias, ait->second);
                     const std::string_view tname = m_strings.view(m_ast.names[pathNode]);
+                    const auto& targetEnv = m_modules[ait->second];
+                    if (const auto csit = targetEnv.capSymByStr.find(tname); csit != targetEnv.capSymByStr.end()) {
+                        if (ait->second != m_curMod && !targetEnv.capIsPub.at(csit->second)) {
+                            m_diags.error("E_SEMA_PRIVATE_ITEM", m_ast.spans[pathNode],
+                                          "capability '" + std::string(tname) + "' in module '" + targetEnv.pathStr
+                                              + "' is private",
+                                          "mark the declaration `pub` to export it");
+                        }
+                        const CapId cid = targetEnv.capByName.at(csit->second);
+                        setNode(pathNode, m_out.caps[cid].handlerType, TargetKind::CapHandlerLit, cid);
+                        return checkCapHandlerLit(id, cid);
+                    }
                     if (const GenericTemplate* tmpl = lookupGenericTypeTemplate(
                             ait->second, tname, m_ast.spans[pathNode], /*reportMissing=*/false)) {
                         if (m_out.types.kindOf(expected) == TypeKind::Struct
@@ -3087,6 +4082,7 @@ private:
         const uint32_t c = m_ast.b[id];
         std::unordered_set<SymId> provided;
         bool diverged = false;
+        const size_t linTempMark = m_liveLinearTempScopes.size();
         for (uint32_t i = 0; i < c; ++i) {
             const NodeId fi = listItem(s, i);
             const SymId fname = m_ast.names[fi];
@@ -3118,8 +4114,12 @@ private:
             }
             checkAssignable(fieldType, vt, m_ast.spans[val], "field initializer");
             consumeValueIfAffine(val);
+            if (vt != kNeverType && vt != kErrorType && m_out.types.isLinear(fieldType)) {
+                m_liveLinearTempScopes.push_back(m_scopes.size());
+            }
             setNode(fi, fieldType);
         }
+        m_liveLinearTempScopes.resize(linTempMark);
 
         const bool zeroed = (m_ast.flags[id] & kFlagZeroed) != 0;
         if (!zeroed) {
@@ -3218,7 +4218,8 @@ private:
                     return ci.type;
                 }
                 if (targetEnv.fnByName.contains(field) || targetEnv.typeByName.contains(field)
-                    || targetEnv.genericFns.contains(field) || targetEnv.genericTypes.contains(field)) {
+                    || targetEnv.genericFns.contains(field) || targetEnv.genericTypes.contains(field)
+                    || targetEnv.capByName.contains(field) || targetEnv.capsetByName.contains(field)) {
                     m_diags.error("E_SEMA_NOT_A_VALUE", m_ast.spans[id],
                                   "'" + std::string(m_strings.view(m_ast.names[base])) + "." + std::string(fname)
                                       + "' is a type or function, not a value");
@@ -3326,6 +4327,12 @@ private:
         }
 
         if (m_out.types.kindOf(bt) == TypeKind::Struct) {
+            if (m_out.types.isLinear(bt) && !inspectPlaceMutability(base).isPlace) {
+                m_diags.error("E_SEMA_LINEAR_DISCARD", m_ast.spans[base],
+                              "cannot project field from temporary linear struct '" + m_out.types.format(bt, m_strings)
+                                  + "'",
+                              "bind the linear struct to a variable before reading its fields");
+            }
             const auto& si = m_out.types.structInfo(bt);
             for (const auto& f : si.fields) {
                 if (f.name == field) {
@@ -3384,9 +4391,80 @@ private:
         return kErrorType;
     }
 
+    TypeId checkCapMethodCall(NodeId callId, CapId capId, std::string_view mname, uint32_t s, uint32_t c,
+                              bool allowFallible)
+    {
+        const CapInfo cap = m_out.caps[capId];
+        uint32_t methodIdx = std::numeric_limits<uint32_t>::max();
+        for (uint32_t i = 0; i < cap.methods.size(); ++i) {
+            if (cap.methods[i].nameStr == mname) {
+                methodIdx = i;
+                break;
+            }
+        }
+        if (methodIdx == std::numeric_limits<uint32_t>::max()) {
+            m_diags.error("E_SEMA_UNKNOWN_FN", m_ast.spans[callId],
+                          "capability '" + cap.nameStr + "' has no method '" + std::string(mname) + "'");
+            for (uint32_t i = 0; i < c; ++i) {
+                (void)checkExpr(m_ast.a[listItem(s, i)], kErrorType);
+            }
+            return kErrorType;
+        }
+        checkNeedsSatisfied({capId}, m_ast.spans[callId], cap.nameStr + "." + std::string(mname));
+        const CapMethodInfo method = cap.methods[methodIdx];
+        const bool argDiverged = checkCallArguments(callId, method.params, s, c);
+        if (!method.failTypes.empty()) {
+            if (!allowFallible) {
+                m_diags.error("E_SEMA_UNHANDLED_FAIL", m_ast.spans[callId],
+                              "call to fallible capability method '" + cap.nameStr + "." + std::string(mname)
+                                  + "' must be handled with `?` or `catch`");
+            }
+            m_out.fallibleErrTypes[callId] = method.errorType;
+        }
+        const auto capCallIdx = static_cast<uint32_t>(m_out.capCalls.size());
+        m_out.capCalls.push_back(CapCallInfo{capId, methodIdx});
+        const TypeId res = argDiverged ? kNeverType : method.returnType;
+        setNode(callId, res, TargetKind::CapCall, capCallIdx);
+        return res;
+    }
+
+    TypeId checkLinearUnpackCall(NodeId callId, TypeId structTy, uint32_t s, uint32_t c)
+    {
+        const uint32_t defMod = m_out.types.structInfo(structTy).moduleId;
+        const std::string tname(m_strings.view(m_out.types.structInfo(structTy).name));
+        const std::vector<FieldInfo> fields = m_out.types.structInfo(structTy).fields;
+        if (defMod != m_curMod) {
+            m_diags.error("E_SEMA_PRIVATE_UNPACK", m_ast.spans[callId],
+                          "cannot unpack linear struct '" + tname + "' outside its defining module",
+                          "call a consuming function exported by '" + m_modules[defMod].pathStr + "'");
+        }
+        if (c != 1) {
+            m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[callId], "'" + tname + ".unpack' takes 1 argument");
+            return kErrorType;
+        }
+        const NodeId argExpr = m_ast.a[listItem(s, 0)];
+        const TypeId at = checkExpr(argExpr, structTy);
+        checkAssignable(structTy, at, m_ast.spans[argExpr], "'" + tname + ".unpack' argument");
+        consumeValueIfAffine(argExpr);
+        TypeId resTy = kUnitType;
+        if (fields.size() == 1) {
+            resTy = fields[0].type;
+        } else if (fields.size() > 1) {
+            std::vector<TypeId> elems;
+            elems.reserve(fields.size());
+            for (const auto& f : fields) {
+                elems.push_back(f.type);
+            }
+            resTy = m_out.types.internTuple(elems);
+        }
+        const TypeId outTy = (at == kNeverType) ? kNeverType : resTy;
+        setNode(callId, outTy, TargetKind::LinearUnpack, structTy);
+        return outTy;
+    }
+
     TypeId checkGenericFnCall(NodeId callId, NodeId calleeNode, const GenericTemplate& tmpl, uint32_t argStart,
                               uint32_t argCount, TypeId expected, bool hasExplicitArgs, uint32_t genArgStart,
-                              uint32_t genArgCount)
+                              uint32_t genArgCount, bool allowFallible)
     {
         const SymId fnName = m_ast.names[tmpl.declNode];
         if (tmpl.moduleId != m_curMod && !tmpl.isPub) {
@@ -3416,9 +4494,21 @@ private:
             const bool hasBody = m_out.fns[fnIdx].hasBody;
             const TypeId retTy = m_out.fns[fnIdx].returnType;
             const std::vector<FnParamInfo> params = m_out.fns[fnIdx].params;
+            const std::vector<CapId> needsCaps = m_out.fns[fnIdx].needsCaps;
+            const std::vector<TypeId> failTypes = m_out.fns[fnIdx].failTypes;
+            const TypeId errTy = m_out.fns[fnIdx].errorType;
             if (!hasBody) {
                 m_diags.error("E_SEMA_EXTERN_FN_UNSUPPORTED", m_ast.spans[calleeNode],
                               "function '" + std::string(m_strings.view(fnName)) + "' has no body");
+            }
+            checkNeedsSatisfied(needsCaps, m_ast.spans[callId], m_strings.view(fnName));
+            if (!failTypes.empty()) {
+                if (!allowFallible) {
+                    m_diags.error("E_SEMA_UNHANDLED_FAIL", m_ast.spans[callId],
+                                  "call to fallible function '" + std::string(m_strings.view(fnName))
+                                      + "' must be handled with `?` or `catch`");
+                }
+                m_out.fallibleErrTypes[callId] = errTy;
             }
             setNode(calleeNode, retTy, TargetKind::Fn, fnIdx);
             const bool argDiverged = checkCallArguments(callId, params, argStart, argCount);
@@ -3448,6 +4538,7 @@ private:
         bool anyDiverged = false;
         const uint32_t n = std::min(argCount, static_cast<uint32_t>(paramNodes.size()));
         std::vector<TypeId> argTypes(n, kErrorType);
+        const size_t linTempMark = m_liveLinearTempScopes.size();
 
         for (uint32_t i = 0; i < n; ++i) {
             const NodeId argNode = listItem(argStart, i);
@@ -3511,9 +4602,24 @@ private:
                     }
                     readRoots.insert(rl);
                 }
-                consumeValueIfAffine(argExpr);
+                const bool paramIsMove = (m_ast.flags[pNode] & kFlagMove) != 0;
+                if (!paramIsMove && at != kNeverType && at != kErrorType && m_out.types.isLinear(at)) {
+                    if (m_ast.kinds[argExpr] == NodeKind::MoveExpr || !inspectPlaceMutability(argExpr).isPlace) {
+                        m_diags.error("E_SEMA_LINEAR_DISCARD", m_ast.spans[argExpr],
+                                      "cannot pass a temporary or moved linear value to borrowed 'in' parameter '"
+                                          + std::string(m_strings.view(m_ast.names[pNode])) + "'",
+                                      "bind the linear value to a variable before borrowing it");
+                    }
+                }
+                if (paramIsMove || (!m_out.types.isPlain(at) && !m_out.types.isLinear(at))) {
+                    consumeValueIfAffine(argExpr);
+                }
+                if (paramIsMove && at != kNeverType && at != kErrorType && m_out.types.isLinear(at)) {
+                    m_liveLinearTempScopes.push_back(m_scopes.size());
+                }
             }
         }
+        m_liveLinearTempScopes.resize(linTempMark);
         for (uint32_t i = n; i < argCount; ++i) {
             (void)checkExpr(m_ast.a[listItem(argStart, i)], kErrorType);
         }
@@ -3584,9 +4690,21 @@ private:
         const bool hasBody = m_out.fns[fnIdx].hasBody;
         const TypeId retTy = m_out.fns[fnIdx].returnType;
         const std::vector<FnParamInfo> params = m_out.fns[fnIdx].params;
+        const std::vector<CapId> needsCaps = m_out.fns[fnIdx].needsCaps;
+        const std::vector<TypeId> failTypes = m_out.fns[fnIdx].failTypes;
+        const TypeId errTy = m_out.fns[fnIdx].errorType;
         if (!hasBody) {
             m_diags.error("E_SEMA_EXTERN_FN_UNSUPPORTED", m_ast.spans[calleeNode],
                           "function '" + std::string(m_strings.view(fnName)) + "' has no body");
+        }
+        checkNeedsSatisfied(needsCaps, m_ast.spans[callId], m_strings.view(fnName));
+        if (!failTypes.empty()) {
+            if (!allowFallible) {
+                m_diags.error("E_SEMA_UNHANDLED_FAIL", m_ast.spans[callId],
+                              "call to fallible function '" + std::string(m_strings.view(fnName))
+                                  + "' must be handled with `?` or `catch`");
+            }
+            m_out.fallibleErrTypes[callId] = errTy;
         }
         for (uint32_t i = 0; i < n && i < params.size(); ++i) {
             const NodeId argNode = listItem(argStart, i);
@@ -3599,7 +4717,7 @@ private:
         return res;
     }
 
-    TypeId checkCallExpr(NodeId id, TypeId expected)
+    TypeId checkCallExpr(NodeId id, TypeId expected, bool allowFallible = false)
     {
         const NodeId callee = m_ast.c[id];
         const uint32_t s = m_ast.a[id];
@@ -3677,7 +4795,7 @@ private:
                 }
                 if (const auto gfit = curMod().genericFns.find(bsym); gfit != curMod().genericFns.end()) {
                     return checkGenericFnCall(id, callee, gfit->second, s, c, expected, /*hasExplicitArgs=*/true, gs,
-                                              gc);
+                                              gc, allowFallible);
                 }
             } else if (gBase != kInvalidNode && m_ast.kinds[gBase] == NodeKind::FieldExpr) {
                 const NodeId modNode = m_ast.a[gBase];
@@ -3689,7 +4807,7 @@ private:
                         if (const auto gfit = targetEnv.genericFns.find(m_ast.names[gBase]);
                             gfit != targetEnv.genericFns.end()) {
                             return checkGenericFnCall(id, callee, gfit->second, s, c, expected,
-                                                      /*hasExplicitArgs=*/true, gs, gc);
+                                                      /*hasExplicitArgs=*/true, gs, gc, allowFallible);
                         }
                     }
                 }
@@ -3717,9 +4835,21 @@ private:
                 const bool hasBody = m_out.fns[fnIdx].hasBody;
                 const TypeId retTy = m_out.fns[fnIdx].returnType;
                 const std::vector<FnParamInfo> params = m_out.fns[fnIdx].params;
+                const std::vector<CapId> needsCaps = m_out.fns[fnIdx].needsCaps;
+                const std::vector<TypeId> failTypes = m_out.fns[fnIdx].failTypes;
+                const TypeId errTy = m_out.fns[fnIdx].errorType;
                 if (!hasBody) {
                     m_diags.error("E_SEMA_EXTERN_FN_UNSUPPORTED", m_ast.spans[callee],
                                   "function '" + std::string(sv) + "' has no body");
+                }
+                checkNeedsSatisfied(needsCaps, m_ast.spans[id], sv);
+                if (!failTypes.empty()) {
+                    if (!allowFallible) {
+                        m_diags.error("E_SEMA_UNHANDLED_FAIL", m_ast.spans[id],
+                                      "call to fallible function '" + std::string(sv)
+                                          + "' must be handled with `?` or `catch`");
+                    }
+                    m_out.fallibleErrTypes[id] = errTy;
                 }
                 setNode(callee, retTy, TargetKind::Fn, fnIdx);
                 const bool argDiverged = checkCallArguments(id, params, s, c);
@@ -3728,7 +4858,8 @@ private:
                 return res;
             }
             if (const auto gfit = curMod().genericFns.find(name); gfit != curMod().genericFns.end()) {
-                return checkGenericFnCall(id, callee, gfit->second, s, c, expected, /*hasExplicitArgs=*/false, 0, 0);
+                return checkGenericFnCall(id, callee, gfit->second, s, c, expected, /*hasExplicitArgs=*/false, 0, 0,
+                                          allowFallible);
             }
             m_diags.error("E_SEMA_UNKNOWN_FN", m_ast.spans[callee], "unknown function '" + std::string(sv) + "'");
             for (uint32_t i = 0; i < c; ++i) {
@@ -3949,6 +5080,30 @@ private:
                     }
                 }
 
+                if (qname == "ErrorTrace" && (mname == "len" || mname == "print")) {
+                    if (c != 1) {
+                        m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[id],
+                                      "'ErrorTrace." + std::string(mname) + "' takes 1 argument");
+                        return (mname == "len") ? kUSizeType : kUnitType;
+                    }
+                    const NodeId arg = listItem(s, 0);
+                    const TypeId at = checkExpr(m_ast.a[arg], kErrorTraceType);
+                    checkAssignable(kErrorTraceType, at, m_ast.spans[arg], "'ErrorTrace." + std::string(mname) + "'");
+                    const TypeId res = (at == kNeverType) ? kNeverType : ((mname == "len") ? kUSizeType : kUnitType);
+                    setNode(id, res,
+                            (mname == "len") ? TargetKind::BuiltinErrorTraceLen : TargetKind::BuiltinErrorTracePrint,
+                            0);
+                    return res;
+                }
+
+                if (const CapId bc = lookupBuiltinCap(qname); bc != kInvalidCap) {
+                    return checkCapMethodCall(id, bc, mname, s, c, allowFallible);
+                }
+
+                if (const auto cit = curMod().capByName.find(qsym); cit != curMod().capByName.end()) {
+                    return checkCapMethodCall(id, cit->second, mname, s, c, allowFallible);
+                }
+
                 // Imported module function call: `alias.fn(...)`
                 if (const auto ait = curMod().importAliasToModId.find(qsym); ait != curMod().importAliasToModId.end()) {
                     const uint32_t targetModId = ait->second;
@@ -3960,6 +5115,9 @@ private:
                         const bool hasBody = m_out.fns[fnIdx].hasBody;
                         const TypeId retTy = m_out.fns[fnIdx].returnType;
                         const std::vector<FnParamInfo> params = m_out.fns[fnIdx].params;
+                        const std::vector<CapId> needsCaps = m_out.fns[fnIdx].needsCaps;
+                        const std::vector<TypeId> failTypes = m_out.fns[fnIdx].failTypes;
+                        const TypeId errTy = m_out.fns[fnIdx].errorType;
                         if (targetModId != m_curMod && !isPub) {
                             m_diags.error("E_SEMA_PRIVATE_ITEM", m_ast.spans[callee],
                                           "function '" + std::string(mname) + "' in module '" + targetEnv.pathStr
@@ -3970,6 +5128,15 @@ private:
                             m_diags.error("E_SEMA_EXTERN_FN_UNSUPPORTED", m_ast.spans[callee],
                                           "function '" + std::string(mname) + "' has no body");
                         }
+                        checkNeedsSatisfied(needsCaps, m_ast.spans[id], mname);
+                        if (!failTypes.empty()) {
+                            if (!allowFallible) {
+                                m_diags.error("E_SEMA_UNHANDLED_FAIL", m_ast.spans[id],
+                                              "call to fallible function '" + std::string(mname)
+                                                  + "' must be handled with `?` or `catch`");
+                            }
+                            m_out.fallibleErrTypes[id] = errTy;
+                        }
                         setNode(callee, retTy, TargetKind::Fn, fnIdx);
                         const bool argDiverged = checkCallArguments(id, params, s, c);
                         const TypeId res = argDiverged ? kNeverType : retTy;
@@ -3978,7 +5145,7 @@ private:
                     }
                     if (const auto gfit = targetEnv.genericFns.find(member); gfit != targetEnv.genericFns.end()) {
                         return checkGenericFnCall(id, callee, gfit->second, s, c, expected, /*hasExplicitArgs=*/false,
-                                                  0, 0);
+                                                  0, 0, allowFallible);
                     }
                     m_diags.error("E_SEMA_UNKNOWN_FN", m_ast.spans[callee],
                                   "module '" + targetEnv.pathStr + "' has no function '" + std::string(mname) + "'");
@@ -4004,6 +5171,10 @@ private:
                         setNode(id, res, TargetKind::TableNew, nt);
                         return res;
                     }
+                    if (m_out.types.kindOf(nt) == TypeKind::Struct && m_out.types.structInfo(nt).isLinear
+                        && mname == "unpack") {
+                        return checkLinearUnpackCall(id, nt, s, c);
+                    }
                     if (m_out.types.kindOf(nt) == TypeKind::Enum) {
                         return checkEnumVariantCall(id, nt, member, s, c);
                     }
@@ -4012,14 +5183,26 @@ private:
                     }
                 }
             } else if (qual != kInvalidNode && m_ast.kinds[qual] == NodeKind::FieldExpr) {
-                // Imported type constructor call: `alias.Table.new(cap)`, `alias.Enum.Variant(...)`,
-                // `alias.Distinct.new/raw(...)`
+                // Imported type/capability constructor or method call:
+                // `alias.Cap.method(...)`, `alias.Table.new(cap)`, `alias.Enum.Variant(...)`,
+                // `alias.Distinct.new/raw(...)`, `alias.LinStruct.unpack(...)`
                 const NodeId modNode = m_ast.a[qual];
                 if (modNode != kInvalidNode && m_ast.kinds[modNode] == NodeKind::IdentExpr) {
                     if (const auto ait = curMod().importAliasToModId.find(m_ast.names[modNode]);
                         ait != curMod().importAliasToModId.end()) {
                         setNode(modNode, kUnitType, TargetKind::ModuleAlias, ait->second);
                         const std::string_view tname = m_strings.view(m_ast.names[qual]);
+                        const auto& targetEnv = m_modules[ait->second];
+                        if (const auto csit = targetEnv.capSymByStr.find(tname); csit != targetEnv.capSymByStr.end()) {
+                            if (ait->second != m_curMod && !targetEnv.capIsPub.at(csit->second)) {
+                                m_diags.error("E_SEMA_PRIVATE_ITEM", m_ast.spans[qual],
+                                              "capability '" + std::string(tname) + "' in module '" + targetEnv.pathStr
+                                                  + "' is private",
+                                              "mark the declaration `pub` to export it");
+                            }
+                            return checkCapMethodCall(id, targetEnv.capByName.at(csit->second), mname, s, c,
+                                                      allowFallible);
+                        }
                         const TypeId nt = lookupImportedType(ait->second, tname, m_ast.spans[qual]);
                         setNode(qual, nt, TargetKind::TypeName, nt);
                         if (nt == kErrorType) {
@@ -4041,6 +5224,10 @@ private:
                             setNode(id, res, TargetKind::TableNew, nt);
                             return res;
                         }
+                        if (m_out.types.kindOf(nt) == TypeKind::Struct && m_out.types.structInfo(nt).isLinear
+                            && mname == "unpack") {
+                            return checkLinearUnpackCall(id, nt, s, c);
+                        }
                         if (m_out.types.kindOf(nt) == TypeKind::Enum) {
                             return checkEnumVariantCall(id, nt, member, s, c);
                         }
@@ -4051,7 +5238,7 @@ private:
                 }
             } else if (qual != kInvalidNode && m_ast.kinds[qual] == NodeKind::GenericApplyExpr) {
                 // Generic type constructor call: `Option.[T].Some(x)`, `Maybe.[T].Just(x)`, `mod.Maybe.[T].Just(x)`,
-                // `Wrap.[T].new(x)`.
+                // `Wrap.[T].new(x)`, `LinBox.[T].unpack(x)`.
                 const TypeId nt = resolveGenericTypeApply(qual, /*reportErrors=*/true);
                 setNode(qual, nt, TargetKind::TypeName, nt);
                 if (nt == kErrorType) {
@@ -4073,6 +5260,10 @@ private:
                     const TypeId res = (vt == kNeverType) ? kNeverType : nt;
                     setNode(id, res, TargetKind::OptionSome, nt);
                     return res;
+                }
+                if (m_out.types.kindOf(nt) == TypeKind::Struct && m_out.types.structInfo(nt).isLinear
+                    && mname == "unpack") {
+                    return checkLinearUnpackCall(id, nt, s, c);
                 }
                 if (m_out.types.kindOf(nt) == TypeKind::Enum) {
                     return checkEnumVariantCall(id, nt, member, s, c);
@@ -4113,6 +5304,7 @@ private:
             }
             const uint32_t n = std::min(argCount, static_cast<uint32_t>(payloads.size()));
             bool diverged = false;
+            const size_t linTempMark = m_liveLinearTempScopes.size();
             for (uint32_t j = 0; j < n; ++j) {
                 const NodeId val = m_ast.a[listItem(argStart, j)];
                 const TypeId vt = checkExpr(val, payloads[j]);
@@ -4121,7 +5313,11 @@ private:
                 }
                 checkAssignable(payloads[j], vt, m_ast.spans[val], "variant payload");
                 consumeValueIfAffine(val);
+                if (vt != kNeverType && vt != kErrorType && m_out.types.isLinear(payloads[j])) {
+                    m_liveLinearTempScopes.push_back(m_scopes.size());
+                }
             }
+            m_liveLinearTempScopes.resize(linTempMark);
             const TypeId res = diverged ? kNeverType : enumTy;
             setNode(callId, res, TargetKind::EnumVariant, matchedVariant);
             return res;
@@ -4143,6 +5339,7 @@ private:
         bool anyDiverged = false;
 
         const uint32_t n = std::min(argCount, static_cast<uint32_t>(params.size()));
+        const size_t linTempMark = m_liveLinearTempScopes.size();
         for (uint32_t i = 0; i < n; ++i) {
             const NodeId argNode = listItem(argStart, i);
             const NodeId argExpr = m_ast.a[argNode];
@@ -4204,11 +5401,26 @@ private:
                     readRoots.insert(usedLid);
                 }
                 checkAssignable(param.type, at, m_ast.spans[argExpr], "call argument");
-                if (param.mode == ParamMode::Move || !m_out.types.isPlain(param.type)) {
+                if (param.mode == ParamMode::In && at != kNeverType && at != kErrorType
+                    && m_out.types.isLinear(param.type)) {
+                    if (m_ast.kinds[argExpr] == NodeKind::MoveExpr || !inspectPlaceMutability(argExpr).isPlace) {
+                        m_diags.error("E_SEMA_LINEAR_DISCARD", m_ast.spans[argExpr],
+                                      "cannot pass a temporary or moved linear value to borrowed 'in' parameter '"
+                                          + std::string(m_strings.view(param.name)) + "'",
+                                      "bind the linear value to a variable before borrowing it");
+                    }
+                }
+                if (param.mode == ParamMode::Move
+                    || (!m_out.types.isPlain(param.type) && !m_out.types.isLinear(param.type))) {
                     consumeValueIfAffine(argExpr);
+                }
+                if (param.mode == ParamMode::Move && at != kNeverType && at != kErrorType
+                    && m_out.types.isLinear(param.type)) {
+                    m_liveLinearTempScopes.push_back(m_scopes.size());
                 }
             }
         }
+        m_liveLinearTempScopes.resize(linTempMark);
         return anyDiverged;
     }
 
@@ -4233,6 +5445,9 @@ private:
 
         TypeId inferredTy = kNeverType;
         const std::vector<bool> savedMoved = m_moved;
+        const size_t outerLimit = m_out.locals.size();
+        bool sawNonDivergingArm = false;
+        std::vector<bool> firstNonDivergingMoved;
         std::vector<bool> mergedMoved = savedMoved;
 
         for (uint32_t i = 0; i < c; ++i) {
@@ -4274,8 +5489,18 @@ private:
                     checkAssignable(inferredTy, effectiveBt, m_ast.spans[body], "match arm");
                 }
             }
-            popScope();
-            mergeMovedIntoPrefix(mergedMoved, m_moved);
+            popScope(m_ast.spans[body], /*checkNormalExit=*/effectiveBt != kNeverType);
+            if (effectiveBt != kNeverType) {
+                if (!sawNonDivergingArm) {
+                    firstNonDivergingMoved = m_moved;
+                    mergedMoved = m_moved;
+                    sawNonDivergingArm = true;
+                } else {
+                    checkLinearBranchAgreement(firstNonDivergingMoved, m_moved, outerLimit, m_ast.spans[arm],
+                                               "'match' arms");
+                    mergeMovedIntoPrefix(mergedMoved, m_moved);
+                }
+            }
         }
         restoreMovedPrefix(mergedMoved);
 
@@ -4297,6 +5522,12 @@ private:
                     m_diags.error("E_SEMA_NON_EXHAUSTIVE_MATCH", m_ast.spans[id],
                                   "non-exhaustive 'match' on enum '" + std::string(m_strings.view(ei.name)) + "'");
                 }
+            } else if (m_out.types.kindOf(st) == TypeKind::ErrorUnion) {
+                const auto& eu = m_out.types.errorUnionInfo(st);
+                if (coveredVariants.size() < eu.variants.size()) {
+                    m_diags.error("E_SEMA_NON_EXHAUSTIVE_MATCH", m_ast.spans[id],
+                                  "non-exhaustive 'match' on error union '" + m_out.types.format(st, m_strings) + "'");
+                }
             } else if (st != kNeverType) {
                 m_diags.error("E_SEMA_NON_EXHAUSTIVE_MATCH", m_ast.spans[id],
                               "non-exhaustive 'match' on '" + m_out.types.format(st, m_strings)
@@ -4317,6 +5548,11 @@ private:
         }
         switch (m_ast.kinds[pat]) {
         case NodeKind::PatternWild:
+            if (scrutTy != kErrorType && scrutTy != kNeverType && m_out.types.isLinear(scrutTy)) {
+                m_diags.error("E_SEMA_LINEAR_DISCARD", m_ast.spans[pat],
+                              "cannot discard linear value of type '" + m_out.types.format(scrutTy, m_strings)
+                                  + "' with wildcard '_'");
+            }
             if (unguarded) {
                 hasWildcard = true;
             }
@@ -4369,6 +5605,54 @@ private:
         case NodeKind::PatternPath: {
             const SymId sym = m_ast.names[pat];
             const std::string_view text = m_strings.view(sym);
+            if (m_out.types.kindOf(scrutTy) == TypeKind::ErrorUnion) {
+                TypeId matchErrTy = lookupPrimitiveType(text);
+                if (matchErrTy == kErrorType) {
+                    if (const size_t qdot = text.find('.'); qdot != std::string_view::npos) {
+                        const std::string_view alias = text.substr(0, qdot);
+                        const std::string_view tname = text.substr(qdot + 1);
+                        if (const auto ait = curMod().importAliasByStr.find(alias);
+                            ait != curMod().importAliasByStr.end()) {
+                            matchErrTy = lookupImportedType(ait->second, tname, m_ast.spans[pat]);
+                        }
+                    } else if (const auto sit = curMod().typeSymByStr.find(text); sit != curMod().typeSymByStr.end()) {
+                        matchErrTy = curMod().typeByName[sit->second];
+                    }
+                }
+                if (matchErrTy != kErrorType) {
+                    const std::vector<TypeId> variants = m_out.types.errorUnionInfo(scrutTy).variants;
+                    uint32_t vIdx = std::numeric_limits<uint32_t>::max();
+                    for (uint32_t vi = 0; vi < variants.size(); ++vi) {
+                        if (variants[vi] == matchErrTy) {
+                            vIdx = vi;
+                            break;
+                        }
+                    }
+                    if (vIdx == std::numeric_limits<uint32_t>::max()) {
+                        m_diags.error("E_SEMA_PATTERN_MISMATCH", m_ast.spans[pat],
+                                      "error type '" + std::string(text) + "' is not a member of '"
+                                          + m_out.types.format(scrutTy, m_strings) + "'");
+                        break;
+                    }
+                    const uint32_t subCount = m_ast.b[pat];
+                    if (subCount > 1) {
+                        m_diags.error("E_SEMA_PATTERN_ARITY", m_ast.spans[pat],
+                                      "error union pattern '" + std::string(text) + "' takes at most 1 binding");
+                    } else if (subCount == 1) {
+                        bindPattern(listItem(m_ast.a[pat], 0), matchErrTy, false);
+                    }
+                    if (unguarded) {
+                        coveredVariants.insert(vIdx);
+                    }
+                    setNode(pat, scrutTy, TargetKind::ErrorUnionVariant, vIdx);
+                    break;
+                }
+                if (m_ast.b[pat] > 0 || text.find('.') != std::string_view::npos) {
+                    m_diags.error("E_SEMA_UNKNOWN_TYPE", m_ast.spans[pat],
+                                  "unknown error type pattern '" + std::string(text) + "'");
+                    break;
+                }
+            }
             const size_t dot = text.rfind('.');
             if (dot != std::string_view::npos) {
                 const std::string_view qpart = text.substr(0, dot);

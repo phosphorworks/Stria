@@ -12,6 +12,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <sstream>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -191,6 +192,32 @@ inline bool writeTextFile(const std::filesystem::path& filePath, std::string_vie
     std::ofstream out(filePath, std::ios::binary);
     out << content;
     return out.good();
+}
+
+inline bool hasExecutableInPath(std::string_view exe)
+{
+    if (exe.empty()) {
+        return false;
+    }
+    if (exe.find('/') != std::string_view::npos) {
+        return ::access(std::string(exe).c_str(), X_OK) == 0;
+    }
+    const char* pathEnv = std::getenv("PATH");
+    if (pathEnv == nullptr) {
+        return false;
+    }
+    std::stringstream ss(pathEnv);
+    std::string dir;
+    while (std::getline(ss, dir, ':')) {
+        if (dir.empty()) {
+            continue;
+        }
+        const auto candidate = std::filesystem::path(dir) / std::string(exe);
+        if (::access(candidate.c_str(), X_OK) == 0) {
+            return true;
+        }
+    }
+    return false;
 }
 
 } // namespace StriaTest
