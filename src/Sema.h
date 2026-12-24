@@ -89,8 +89,51 @@ enum class TargetKind : uint8_t {
     TaskJoin,
     TableEach,
     TableParEach,
+    TableInsert,
+    TableRemove,
+    TableGet,
+    TableIsAlive,
     CPtrNull,
     CPtrIsNull,
+    IdNull,
+    VecNew,
+    VecWithCapacity,
+    VecPush,
+    VecPop,
+    VecLen,
+    VecCapacity,
+    VecIsEmpty,
+    VecClear,
+    VecReserve,
+    VecResize,
+    VecExtendFromSlice,
+    VecAsSlice,
+    VecAsMutSlice,
+    StringNew,
+    StringWithCapacity,
+    StringFromStr,
+    StringPushStr,
+    StringAsStr,
+    StringAsBytes,
+    StringLen,
+    StringIsEmpty,
+    StringClear,
+    BumpArenaNew,
+    BumpArenaReset,
+    TempVecNew,
+    TempVecWithCapacity,
+    TempVecPush,
+    TempVecLen,
+    TempVecAsSlice,
+    TempVecAsMutSlice,
+    TempStrNew,
+    TempStrFromStr,
+    TempStrPushStr,
+    TempStrAsStr,
+    TempStrLen,
+    FmtString,
+    FmtTempStr,
+    FmtTo,
 };
 
 using CapId = uint32_t;
@@ -235,12 +278,40 @@ struct ConstValue
         Invalid = 0,
         Bool,
         Signed,
-        Unsigned
+        Unsigned,
+        Float,
+        Str,
+        Array,
+        Tuple,
+        Struct,
+        Distinct,
+        Option,
+        Enum,
+        IdNull,
+        Zeroed,
     };
     Kind kind = Kind::Invalid;
     bool boolVal = false;
     int64_t signedVal = 0;
     uint64_t unsignedVal = 0;
+    double floatVal = 0.0;
+    std::string strVal;
+    std::vector<ConstValue> elements;
+};
+
+struct FmtSegment
+{
+    bool isArg = false;
+    std::string literal;
+    uint32_t argIdx = 0;
+};
+
+struct FmtCallInfo
+{
+    std::vector<FmtSegment> segments;
+    std::vector<TypeId> argTypes;
+    TypeId retType = kErrorType;
+    TypeId dstType = kErrorType;
 };
 
 struct ConstDeclInfo
@@ -414,6 +485,7 @@ struct SemaResult
     std::vector<ScopeSpawnInfo> scopeSpawns; // Indexed by nodeTargets when TargetKind::ScopeSpawn.
     std::vector<WeakStmtInfo> weakStmts; // Indexed by nodeTargets on WeakStmt nodes.
     std::vector<TableEachInfo> tableEaches; // Indexed by nodeTargets for TableEach / TableParEach.
+    std::vector<FmtCallInfo> fmtCalls; // Indexed by nodeTargets for FmtString / FmtTempStr / FmtTo.
     std::vector<TestDeclInfo> tests;
     std::vector<std::string> externLinkLibs;
     std::vector<std::string> cIncludeHeaders;

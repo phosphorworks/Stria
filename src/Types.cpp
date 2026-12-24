@@ -97,6 +97,7 @@ bool isPlainImpl(const TypePool& pool, TypeId id, std::unordered_set<TypeId>& ac
     case TypeKind::BitUInt:
     case TypeKind::SimdVec:
     case TypeKind::CPtr:
+    case TypeKind::Id:
         return true;
     case TypeKind::Distinct:
         return isPlainImpl(pool, pool.distinctInfo(id).underlying, active);
@@ -162,6 +163,11 @@ bool isPlainImpl(const TypePool& pool, TypeId id, std::unordered_set<TypeId>& ac
     case TypeKind::WeakLock:
     case TypeKind::ScopeHandle:
     case TypeKind::Task:
+    case TypeKind::String:
+    case TypeKind::BumpArena:
+    case TypeKind::TempStr:
+    case TypeKind::Vec:
+    case TypeKind::TempVec:
         return false;
     case TypeKind::ErrorUnion:
         for (TypeId v : pool.errorUnionInfo(id).variants) {
@@ -188,6 +194,8 @@ bool isViewImpl(const TypePool& pool, TypeId id, std::unordered_set<TypeId>& act
     case TypeKind::CapHandler:
     case TypeKind::ScopeHandle:
     case TypeKind::Task:
+    case TypeKind::TempStr:
+    case TypeKind::TempVec:
         return true;
     case TypeKind::FnType: {
         const ClosureKind ck = pool.fnTypeInfo(id).kind;
@@ -303,6 +311,9 @@ bool needsDropImpl(const TypePool& pool, TypeId id, std::unordered_set<TypeId>& 
         return needsDropImpl(pool, pool.distinctInfo(id).underlying, active);
     case TypeKind::Table:
     case TypeKind::WeakLock:
+    case TypeKind::String:
+    case TypeKind::BumpArena:
+    case TypeKind::Vec:
         return true;
     case TypeKind::TableRow: {
         const auto& ti = pool.tableInfo(pool.tableRowTarget(id));
@@ -396,6 +407,12 @@ bool isInteriorMutImpl(const TypePool& pool, TypeId id, std::unordered_set<TypeI
         return false;
     case TypeKind::Array:
         return isInteriorMutImpl(pool, pool.arrayInfo(id).elem, active);
+    case TypeKind::Vec:
+        return isInteriorMutImpl(pool, pool.vecInfo(id).elem, active);
+    case TypeKind::TempVec:
+        return isInteriorMutImpl(pool, pool.tempVecInfo(id).elem, active);
+    case TypeKind::ViewSlice:
+        return isInteriorMutImpl(pool, pool.viewSliceInfo(id).elem, active);
     case TypeKind::Option:
         return isInteriorMutImpl(pool, pool.optionInfo(id).inner, active);
     case TypeKind::ErrorUnion:
@@ -466,7 +483,12 @@ bool isSendImpl(const TypePool& pool, TypeId id, std::unordered_set<TypeId>& act
     case TypeKind::BitUInt:
     case TypeKind::SimdVec:
     case TypeKind::Atomic:
+    case TypeKind::String:
+    case TypeKind::BumpArena:
+    case TypeKind::Id:
         return true;
+    case TypeKind::Vec:
+        return isSendImpl(pool, pool.vecInfo(id).elem, active);
     case TypeKind::Str:
     case TypeKind::ViewSlice:
     case TypeKind::ErrorTrace:
@@ -476,6 +498,8 @@ bool isSendImpl(const TypePool& pool, TypeId id, std::unordered_set<TypeId>& act
     case TypeKind::ScopeHandle:
     case TypeKind::Task:
     case TypeKind::CPtr:
+    case TypeKind::TempStr:
+    case TypeKind::TempVec:
         return false;
     case TypeKind::WeakLock: {
         const TypeId inner = pool.weakLockInfo(id).inner;
@@ -583,7 +607,11 @@ bool isShareImpl(const TypePool& pool, TypeId id, std::unordered_set<TypeId>& ac
     case TypeKind::BitUInt:
     case TypeKind::SimdVec:
     case TypeKind::Atomic:
+    case TypeKind::String:
+    case TypeKind::Id:
         return true;
+    case TypeKind::Vec:
+        return isShareImpl(pool, pool.vecInfo(id).elem, active);
     case TypeKind::WeakLock: {
         const TypeId inner = pool.weakLockInfo(id).inner;
         return !pool.isView(inner) && pool.isSend(inner);
@@ -600,6 +628,9 @@ bool isShareImpl(const TypePool& pool, TypeId id, std::unordered_set<TypeId>& ac
     case TypeKind::ScopeHandle:
     case TypeKind::Task:
     case TypeKind::CPtr:
+    case TypeKind::BumpArena:
+    case TypeKind::TempStr:
+    case TypeKind::TempVec:
         return false;
     case TypeKind::Distinct:
         return isShareImpl(pool, pool.distinctInfo(id).underlying, active);
@@ -1101,6 +1132,14 @@ TypeLayout layoutOfImpl(const TypePool& pool, TypeId id, std::unordered_set<Type
         return TypeLayout{sizeof(const char*), alignof(const char*), false, true};
     case TypeKind::CPtr:
         return TypeLayout{sizeof(void*), alignof(void*), false, true};
+    case TypeKind::Id:
+        return TypeLayout{8, 4, false, true};
+    case TypeKind::String:
+    case TypeKind::BumpArena:
+    case TypeKind::TempStr:
+    case TypeKind::Vec:
+    case TypeKind::TempVec:
+        return TypeLayout{sizeof(void*) + 2U * sizeof(size_t), std::max(alignof(void*), alignof(size_t)), false, true};
     case TypeKind::FnType:
         return TypeLayout{sizeof(void*) * 2U, alignof(void*), false, true};
     case TypeKind::Distinct:
@@ -1303,6 +1342,7 @@ bool isZeroValidImpl(const TypePool& pool, TypeId id, std::unordered_set<TypeId>
     case TypeKind::BitUInt:
     case TypeKind::SimdVec:
     case TypeKind::CPtr:
+    case TypeKind::Id:
         return true;
     case TypeKind::Enum: {
         const auto& ei = pool.enumInfo(id);
@@ -1475,6 +1515,9 @@ TypePool::TypePool()
     pushType(TypeKind::ErrorTrace); // 29
     pushType(TypeKind::CStr); // 30
     pushType(TypeKind::ScopeHandle); // 31
+    pushType(TypeKind::String); // 32
+    pushType(TypeKind::BumpArena); // 33
+    pushType(TypeKind::TempStr); // 34
 }
 
 TypeId TypePool::pushType(TypeKind kind, uint32_t payloadIdx)
@@ -1998,6 +2041,15 @@ uint64_t TypePool::abiHashOf(TypeId id, const StringPool& strings) const
             self(self, cp.pointee);
             break;
         }
+        case TypeKind::Vec:
+            self(self, vecInfo(tid).elem);
+            break;
+        case TypeKind::TempVec:
+            self(self, tempVecInfo(tid).elem);
+            break;
+        case TypeKind::Id:
+            mixStr(strings.view(tableInfo(idInfo(tid).tableType).name));
+            break;
         default:
             break;
         }
@@ -2293,6 +2345,48 @@ TypeId TypePool::internCPtr(TypeId pointee, bool isMut)
     return id;
 }
 
+TypeId TypePool::internVec(TypeId elem)
+{
+    for (TypeId tid : m_vecTypes) {
+        if (m_vecs[m_payload[tid]].elem == elem) {
+            return tid;
+        }
+    }
+    const auto idx = static_cast<uint32_t>(m_vecs.size());
+    m_vecs.push_back(VecInfo{elem});
+    const TypeId id = pushType(TypeKind::Vec, idx);
+    m_vecTypes.push_back(id);
+    return id;
+}
+
+TypeId TypePool::internTempVec(TypeId elem)
+{
+    for (TypeId tid : m_tempVecTypes) {
+        if (m_tempVecs[m_payload[tid]].elem == elem) {
+            return tid;
+        }
+    }
+    const auto idx = static_cast<uint32_t>(m_tempVecs.size());
+    m_tempVecs.push_back(TempVecInfo{elem});
+    const TypeId id = pushType(TypeKind::TempVec, idx);
+    m_tempVecTypes.push_back(id);
+    return id;
+}
+
+TypeId TypePool::internId(TypeId tableType)
+{
+    for (TypeId tid : m_idTypes) {
+        if (m_ids[m_payload[tid]].tableType == tableType) {
+            return tid;
+        }
+    }
+    const auto idx = static_cast<uint32_t>(m_ids.size());
+    m_ids.push_back(IdInfo{tableType});
+    const TypeId id = pushType(TypeKind::Id, idx);
+    m_idTypes.push_back(id);
+    return id;
+}
+
 StructInfo& TypePool::structInfo(TypeId id)
 {
     assert(kindOf(id) == TypeKind::Struct);
@@ -2423,6 +2517,24 @@ const CPtrInfo& TypePool::cPtrInfo(TypeId id) const
 {
     assert(kindOf(id) == TypeKind::CPtr);
     return m_cPtrs[m_payload[id]];
+}
+
+const VecInfo& TypePool::vecInfo(TypeId id) const
+{
+    assert(kindOf(id) == TypeKind::Vec);
+    return m_vecs[m_payload[id]];
+}
+
+const TempVecInfo& TypePool::tempVecInfo(TypeId id) const
+{
+    assert(kindOf(id) == TypeKind::TempVec);
+    return m_tempVecs[m_payload[id]];
+}
+
+const IdInfo& TypePool::idInfo(TypeId id) const
+{
+    assert(kindOf(id) == TypeKind::Id);
+    return m_ids[m_payload[id]];
 }
 
 std::string TypePool::format(TypeId id, const StringPool& strings) const
@@ -2617,6 +2729,18 @@ std::string TypePool::format(TypeId id, const StringPool& strings) const
         const std::string inner = (cp.pointee == kUnitType) ? "()" : format(cp.pointee, strings);
         return std::string(cp.isMut ? "CPtr[mut " : "CPtr[") + inner + "]";
     }
+    case TypeKind::String:
+        return "String";
+    case TypeKind::BumpArena:
+        return "BumpArena";
+    case TypeKind::TempStr:
+        return "TempStr";
+    case TypeKind::Vec:
+        return "Vec[" + format(vecInfo(id).elem, strings) + "]";
+    case TypeKind::TempVec:
+        return "TempVec[" + format(tempVecInfo(id).elem, strings) + "]";
+    case TypeKind::Id:
+        return "Id[" + format(idInfo(id).tableType, strings) + "]";
     }
     return "<unknown>";
 }

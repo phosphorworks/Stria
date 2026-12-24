@@ -217,13 +217,13 @@ fn main() {
     EXPECT_NE(cSrc.find("STRIA_MAYBE_UNUSED static const int32_t stria_m0_const_FACTOR ="), std::string::npos);
     EXPECT_EQ(cSrc.find("extern const "), std::string::npos);
 
-    // No `restrict` on inout parameters, InteriorMut parameters, or @extern("C") declarations.
+    // Non-InteriorMut inout parameters emit restrict. InteriorMut and @extern("C") parameters omit it.
     const size_t scalePos = cSrc.find("stria_m0_fn_scale_and_sum(");
     ASSERT_NE(scalePos, std::string::npos);
     const size_t scaleEnd = cSrc.find(')', scalePos);
     ASSERT_NE(scaleEnd, std::string::npos);
     const std::string scaleSig = cSrc.substr(scalePos, scaleEnd - scalePos + 1);
-    EXPECT_EQ(scaleSig.find("restrict"), std::string::npos) << scaleSig;
+    EXPECT_NE(scaleSig.find("* restrict "), std::string::npos) << scaleSig;
 
     const size_t atomicPos = cSrc.find("stria_m0_fn_bump_atomic(");
     ASSERT_NE(atomicPos, std::string::npos);
@@ -323,7 +323,7 @@ fn main() {
     Slice.fill(inout other_mut, 99u8)
     assert(other_mut[9] == 99u8)
 
-    // 3. Slice.copy_at with offsets, Str source, overlapping shift via view + mut handles, and count == 0 on empty table.
+    // 3. Slice.copy_at with offsets, Str source, non-overlapping copy via view and mut handles, and count == 0 on empty table.
     var work = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8]
     Slice.copy_at(inout work, 4usize, "WXYZ", 1usize, 3usize)
     assert(work[4] == 88u8)
@@ -332,9 +332,9 @@ fn main() {
     assert(work[7] == 8u8)
 
     var ov_buf = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8]
-    let ov_src = Slice.as_view(ov_buf)
+    let ov_src = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8]
     var ov_dst = Slice.as_mut(inout ov_buf)
-    Slice.copy_at(inout ov_dst, 2usize, ov_src, 0usize, 4usize)
+    Slice.copy_at(inout ov_dst, 2usize, Slice.as_view(ov_src), 0usize, 4usize)
     assert(ov_dst[0] == 1u8)
     assert(ov_dst[1] == 2u8)
     assert(ov_dst[2] == 1u8)
@@ -344,9 +344,10 @@ fn main() {
 
     // Empty / zero-length table column: count == 0 must not trigger NULL+0 or memmove(NULL, ...) UB.
     var empty_tbl = ByteTbl.new(0usize)
+    var empty_tbl2 = ByteTbl.new(0usize)
     var empty_col = empty_tbl.col.b
     assert(Slice.copy(inout empty_col, "") == 0usize)
-    Slice.copy_at(inout empty_col, 0usize, empty_tbl.col.b, 0usize, 0usize)
+    Slice.copy_at(inout empty_col, 0usize, empty_tbl2.col.b, 0usize, 0usize)
     Slice.fill(inout empty_col, 7u8)
     // Direct table column projection as inout dst (empty and non-empty).
     Slice.copy_at(inout empty_tbl.col.b, 0usize, "", 0usize, 0usize)

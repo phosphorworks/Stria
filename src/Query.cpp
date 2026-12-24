@@ -365,22 +365,152 @@ std::vector<std::string> collectEnumAttributes(const EnumInfo& ei)
     return attrs;
 }
 
-std::string formatConstValue(const ConstDeclInfo& ci)
+std::string escapeConstString(std::string_view s)
 {
-    if (!ci.stringVal.empty()) {
-        return "\"" + ci.stringVal + "\"";
+    std::string out = "\"";
+    for (unsigned char ch : s) {
+        switch (ch) {
+        case '\\':
+            out += "\\\\";
+            break;
+        case '"':
+            out += "\\\"";
+            break;
+        case '\n':
+            out += "\\n";
+            break;
+        case '\r':
+            out += "\\r";
+            break;
+        case '\t':
+            out += "\\t";
+            break;
+        case '\0':
+            out += "\\0";
+            break;
+        default:
+            out.push_back(static_cast<char>(ch));
+            break;
+        }
     }
-    switch (ci.foldedValue.kind) {
+    out.push_back('"');
+    return out;
+}
+
+std::string formatConstValRecursive(const ConstValue& cv, TypeId ty, const TypePool& types, const StringPool& strings)
+{
+    switch (cv.kind) {
     case ConstValue::Kind::Bool:
-        return ci.foldedValue.boolVal ? "true" : "false";
+        return cv.boolVal ? "true" : "false";
     case ConstValue::Kind::Signed:
-        return std::to_string(ci.foldedValue.signedVal);
+        return std::to_string(cv.signedVal);
     case ConstValue::Kind::Unsigned:
-        return std::to_string(ci.foldedValue.unsignedVal);
+        return std::to_string(cv.unsignedVal);
+    case ConstValue::Kind::Float: {
+        char buf[64];
+        const char* fmt = (ty == kF32Type) ? "%.9g" : "%.17g";
+        std::snprintf(buf, sizeof(buf), fmt, cv.floatVal);
+        return std::string(buf);
+    }
+    case ConstValue::Kind::Str:
+        return escapeConstString(cv.strVal);
+    case ConstValue::Kind::IdNull:
+        return types.format(ty, strings) + ".NULL";
+    case ConstValue::Kind::Zeroed:
+        if (types.kindOf(ty) == TypeKind::Struct) {
+            return types.format(ty, strings) + ".{ ..zeroed }";
+        }
+        return "..zeroed";
+    case ConstValue::Kind::Distinct:
+        if (!cv.elements.empty() && types.kindOf(ty) == TypeKind::Distinct) {
+            return types.format(ty, strings) + ".new("
+                + formatConstValRecursive(cv.elements[0], types.distinctInfo(ty).underlying, types, strings) + ")";
+        }
+        return {};
+    case ConstValue::Kind::Option:
+        if (!cv.boolVal || cv.elements.empty()) {
+            return "None";
+        }
+        if (types.kindOf(ty) == TypeKind::Option) {
+            return "Some(" + formatConstValRecursive(cv.elements[0], types.optionInfo(ty).inner, types, strings) + ")";
+        }
+        return {};
+    case ConstValue::Kind::Enum:
+        if (types.kindOf(ty) == TypeKind::Enum) {
+            const auto& ei = types.enumInfo(ty);
+            if (cv.unsignedVal < ei.variants.size()) {
+                const auto& var = ei.variants[static_cast<size_t>(cv.unsignedVal)];
+                std::string out = std::string(strings.view(ei.name)) + "." + std::string(strings.view(var.name));
+                if (!cv.elements.empty()) {
+                    out += "(";
+                    for (size_t j = 0; j < cv.elements.size() && j < var.payloads.size(); ++j) {
+                        if (j > 0) {
+                            out += ", ";
+                        }
+                        out += formatConstValRecursive(cv.elements[j], var.payloads[j], types, strings);
+                    }
+                    out += ")";
+                }
+                return out;
+            }
+        }
+        return {};
+    case ConstValue::Kind::Array: {
+        const TypeId elemTy = (types.kindOf(ty) == TypeKind::Array) ? types.arrayInfo(ty).elem : kErrorType;
+        std::string out = "[";
+        for (size_t i = 0; i < cv.elements.size(); ++i) {
+            if (i > 0) {
+                out += ", ";
+            }
+            out += formatConstValRecursive(cv.elements[i], elemTy, types, strings);
+        }
+        out += "]";
+        return out;
+    }
+    case ConstValue::Kind::Tuple: {
+        std::string out = "(";
+        const bool isTup = (types.kindOf(ty) == TypeKind::Tuple);
+        for (size_t i = 0; i < cv.elements.size(); ++i) {
+            if (i > 0) {
+                out += ", ";
+            }
+            const TypeId elemTy =
+                (isTup && i < types.tupleInfo(ty).elems.size()) ? types.tupleInfo(ty).elems[i] : kErrorType;
+            out += formatConstValRecursive(cv.elements[i], elemTy, types, strings);
+        }
+        if (cv.elements.size() == 1) {
+            out += ",";
+        }
+        out += ")";
+        return out;
+    }
+    case ConstValue::Kind::Struct:
+        if (types.kindOf(ty) == TypeKind::Struct) {
+            const auto& si = types.structInfo(ty);
+            std::string out = types.format(ty, strings) + ".{ ";
+            for (size_t i = 0; i < si.fields.size() && i < cv.elements.size(); ++i) {
+                if (i > 0) {
+                    out += ", ";
+                }
+                out += std::string(strings.view(si.fields[i].name)) + ": "
+                    + formatConstValRecursive(cv.elements[i], si.fields[i].type, types, strings);
+            }
+            out += " }";
+            return out;
+        }
+        return {};
     case ConstValue::Kind::Invalid:
         return {};
     }
     return {};
+}
+
+std::string formatConstValue(const ConstDeclInfo& ci, const TypePool& types, const StringPool& strings)
+{
+    if (!ci.stringVal.empty()) {
+        return escapeConstString(ci.stringVal);
+    }
+    return formatConstValRecursive(ci.foldedValue, ci.type, types, strings);
 }
 
 struct LoadedCheckedProgram
@@ -1635,7 +1765,7 @@ QueryResult querySymbols(const SymbolsQueryOptions& opts)
             }
             const auto& c = lcp.sema.consts[constIndices[i]];
             const QuerySpanInfo sp = resolveNodeSpan(lcp.sources, lcp.ast, c.declNode);
-            const std::string valStr = formatConstValue(c);
+            const std::string valStr = formatConstValue(c, lcp.sema.types, lcp.strings);
             json += "{\"name\":";
             appendJsonString(json, lcp.strings.view(c.name));
             json += ",\"type\":";
@@ -1960,7 +2090,7 @@ QueryResult queryType(const TypeQueryOptions& opts)
             }
             const std::string modStr = modulePathOf(lcp.program, modId);
             const std::string typeStr = lcp.sema.types.format(c.type, lcp.strings);
-            const std::string valStr = formatConstValue(c);
+            const std::string valStr = formatConstValue(c, lcp.sema.types, lcp.strings);
             const QuerySpanInfo sp = resolveNodeSpan(lcp.sources, lcp.ast, c.declNode);
             const TypeLayout tl = lcp.sema.types.layoutOf(c.type);
 
