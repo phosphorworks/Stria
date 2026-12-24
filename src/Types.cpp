@@ -96,12 +96,13 @@ bool isPlainImpl(const TypePool& pool, TypeId id, std::unordered_set<TypeId>& ac
     case TypeKind::I64Be:
     case TypeKind::BitUInt:
     case TypeKind::SimdVec:
+    case TypeKind::CPtr:
         return true;
     case TypeKind::Distinct:
         return isPlainImpl(pool, pool.distinctInfo(id).underlying, active);
     case TypeKind::Struct: {
         const auto& s = pool.structInfo(id);
-        if (!s.isFlat || s.isLinear || s.isThreadConfined) {
+        if (!s.isFlat || s.isLinear || s.isThreadConfined || s.isOpaque || s.isCppOpaque) {
             return false;
         }
         for (const auto& f : s.fields) {
@@ -313,6 +314,9 @@ bool needsDropImpl(const TypePool& pool, TypeId id, std::unordered_set<TypeId>& 
         return false;
     }
     case TypeKind::Struct:
+        if (pool.structInfo(id).isCppOpaque) {
+            return true;
+        }
         for (const auto& f : pool.structInfo(id).fields) {
             if (needsDropImpl(pool, f.type, active)) {
                 return true;
@@ -471,6 +475,7 @@ bool isSendImpl(const TypePool& pool, TypeId id, std::unordered_set<TypeId>& act
     case TypeKind::FnType:
     case TypeKind::ScopeHandle:
     case TypeKind::Task:
+    case TypeKind::CPtr:
         return false;
     case TypeKind::WeakLock: {
         const TypeId inner = pool.weakLockInfo(id).inner;
@@ -480,7 +485,7 @@ bool isSendImpl(const TypePool& pool, TypeId id, std::unordered_set<TypeId>& act
         return isSendImpl(pool, pool.distinctInfo(id).underlying, active);
     case TypeKind::Struct: {
         const auto& s = pool.structInfo(id);
-        if (s.isView || s.isThreadConfined) {
+        if (s.isView || s.isThreadConfined || s.isOpaque || s.isCppOpaque) {
             return false;
         }
         for (const auto& f : s.fields) {
@@ -594,12 +599,13 @@ bool isShareImpl(const TypePool& pool, TypeId id, std::unordered_set<TypeId>& ac
     case TypeKind::CapHandler:
     case TypeKind::ScopeHandle:
     case TypeKind::Task:
+    case TypeKind::CPtr:
         return false;
     case TypeKind::Distinct:
         return isShareImpl(pool, pool.distinctInfo(id).underlying, active);
     case TypeKind::Struct: {
         const auto& s = pool.structInfo(id);
-        if (s.isThreadConfined) {
+        if (s.isThreadConfined || s.isOpaque || s.isCppOpaque) {
             return false;
         }
         for (const auto& f : s.fields) {
@@ -762,6 +768,61 @@ StructLayout structLayoutOfImpl(const TypePool& pool, TypeId id, std::unordered_
     }
     const ScopedVisit guard{active, id};
     const auto& si = pool.structInfo(id);
+
+    if (si.isOpaque || si.isCppOpaque) {
+        StructLayout res;
+        res.size = sizeof(void*);
+        res.align = alignof(void*);
+        res.naturalAlign = alignof(void*);
+        res.hasPadding = false;
+        res.valid = true;
+        return res;
+    }
+
+    if (si.isUnion) {
+        StructLayout res;
+        if (si.fields.empty()) {
+            res.naturalAlign = 1;
+            res.align = (si.explicitAlign > 1ULL) ? si.explicitAlign : 1ULL;
+            res.size = res.align;
+            res.hasPadding = (res.size > 1ULL);
+            res.valid = true;
+            return res;
+        }
+        uint64_t maxSize = 0;
+        uint64_t minSize = UINT64_MAX;
+        uint64_t maxAlign = 1;
+        bool hasPad = false;
+        res.fields.reserve(si.fields.size());
+        for (const auto& f : si.fields) {
+            const TypeLayout fl = layoutOfImpl(pool, f.type, active);
+            if (!fl.valid) {
+                return StructLayout{};
+            }
+            FieldLayout flOut;
+            flOut.byteOffset = 0;
+            flOut.byteSize = fl.size;
+            flOut.align = fl.align;
+            res.fields.push_back(flOut);
+            maxSize = std::max(maxSize, fl.size);
+            minSize = std::min(minSize, fl.size);
+            maxAlign = std::max(maxAlign, fl.align);
+            if (fl.hasPadding) {
+                hasPad = true;
+            }
+        }
+        res.naturalAlign = maxAlign;
+        res.align = (si.explicitAlign > maxAlign) ? si.explicitAlign : maxAlign;
+        if (!alignUpChecked(maxSize, res.align, res.size)) {
+            return StructLayout{};
+        }
+        if (res.size != maxSize || minSize != res.size) {
+            hasPad = true;
+        }
+        res.hasPadding = hasPad;
+        res.valid = true;
+        return res;
+    }
 
     if (si.layoutKind == StructLayoutKind::Packed) {
         StructLayout res;
@@ -1038,6 +1099,8 @@ TypeLayout layoutOfImpl(const TypePool& pool, TypeId id, std::unordered_set<Type
         return TypeLayout{sizeof(void*) + sizeof(size_t), std::max(alignof(void*), alignof(size_t)), false, true};
     case TypeKind::CStr:
         return TypeLayout{sizeof(const char*), alignof(const char*), false, true};
+    case TypeKind::CPtr:
+        return TypeLayout{sizeof(void*), alignof(void*), false, true};
     case TypeKind::FnType:
         return TypeLayout{sizeof(void*) * 2U, alignof(void*), false, true};
     case TypeKind::Distinct:
@@ -1175,7 +1238,7 @@ bool isBitValidImpl(const TypePool& pool, TypeId id, std::unordered_set<TypeId>&
         return isBitValidImpl(pool, pool.arrayInfo(id).elem, active);
     case TypeKind::Struct: {
         const auto& si = pool.structInfo(id);
-        if (!si.isFlat || si.isLinear || si.isView || si.fields.empty()) {
+        if (!si.isFlat || si.isLinear || si.isView || si.isOpaque || si.isCppOpaque || si.fields.empty()) {
             return false;
         }
         for (const auto& f : si.fields) {
@@ -1186,8 +1249,20 @@ bool isBitValidImpl(const TypePool& pool, TypeId id, std::unordered_set<TypeId>&
         const TypeLayout lay = pool.layoutOf(id);
         return lay.valid && (si.isZeroPad || !lay.hasPadding);
     }
+    case TypeKind::Enum: {
+        const auto& ei = pool.enumInfo(id);
+        if (!ei.isOpenExternC || ei.isLinear) {
+            return false;
+        }
+        for (const auto& v : ei.variants) {
+            if (!v.payloads.empty()) {
+                return false;
+            }
+        }
+        return true;
+    }
     default:
-        // Excludes bool, closed enums, Option, Unit, Str, ViewSlice, Table, non-@flat structs.
+        // Excludes bool, closed enums, Option, Unit, Str, ViewSlice, Table, non-@flat structs, CPtr.
         return false;
     }
 }
@@ -1227,7 +1302,20 @@ bool isZeroValidImpl(const TypePool& pool, TypeId id, std::unordered_set<TypeId>
     case TypeKind::I64Be:
     case TypeKind::BitUInt:
     case TypeKind::SimdVec:
+    case TypeKind::CPtr:
         return true;
+    case TypeKind::Enum: {
+        const auto& ei = pool.enumInfo(id);
+        if (!ei.isOpenExternC || ei.isLinear) {
+            return false;
+        }
+        for (const auto& v : ei.variants) {
+            if (!v.payloads.empty()) {
+                return false;
+            }
+        }
+        return true;
+    }
     case TypeKind::Distinct:
         return isZeroValidImpl(pool, pool.distinctInfo(id).underlying, active);
     case TypeKind::Option: {
@@ -1246,7 +1334,7 @@ bool isZeroValidImpl(const TypePool& pool, TypeId id, std::unordered_set<TypeId>
         return true;
     case TypeKind::Struct: {
         const auto& si = pool.structInfo(id);
-        if (si.isLinear || si.isView) {
+        if (si.isLinear || si.isView || si.isOpaque || si.isCppOpaque) {
             return false;
         }
         for (const auto& f : si.fields) {
@@ -1259,6 +1347,73 @@ bool isZeroValidImpl(const TypePool& pool, TypeId id, std::unordered_set<TypeId>
     default:
         // Bans closed Stria enums, Table, Str, ViewSlice, Error, Never.
         return false;
+    }
+}
+
+bool isFlatImpl(const TypePool& pool, TypeId id, std::unordered_set<TypeId>& active)
+{
+    if (id == kErrorType) {
+        return true;
+    }
+    if (!active.insert(id).second) {
+        return false;
+    }
+    const ScopedVisit guard{active, id};
+    switch (pool.kindOf(id)) {
+    case TypeKind::CPtr:
+        return false;
+    case TypeKind::Struct: {
+        const auto& si = pool.structInfo(id);
+        if (!si.isFlat || si.isLinear || si.isView || si.isOpaque || si.isCppOpaque || si.isThreadConfined) {
+            return false;
+        }
+        for (const auto& f : si.fields) {
+            if (!isFlatImpl(pool, f.type, active)) {
+                return false;
+            }
+        }
+        return true;
+    }
+    case TypeKind::Distinct:
+        return isFlatImpl(pool, pool.distinctInfo(id).underlying, active);
+    case TypeKind::Array:
+        return isFlatImpl(pool, pool.arrayInfo(id).elem, active);
+    case TypeKind::Tuple:
+        for (TypeId elem : pool.tupleInfo(id).elems) {
+            if (!isFlatImpl(pool, elem, active)) {
+                return false;
+            }
+        }
+        return true;
+    case TypeKind::Option:
+        return isFlatImpl(pool, pool.optionInfo(id).inner, active);
+    case TypeKind::Enum: {
+        const auto& ei = pool.enumInfo(id);
+        if (ei.isLinear) {
+            return false;
+        }
+        bool hasPayload = false;
+        for (const auto& v : ei.variants) {
+            if (!v.payloads.empty()) {
+                hasPayload = true;
+            }
+            for (TypeId pt : v.payloads) {
+                if (!isFlatImpl(pool, pt, active)) {
+                    return false;
+                }
+            }
+        }
+        return !hasPayload || ei.isFlat;
+    }
+    case TypeKind::ErrorUnion:
+        for (TypeId v : pool.errorUnionInfo(id).variants) {
+            if (!isFlatImpl(pool, v, active)) {
+                return false;
+            }
+        }
+        return true;
+    default:
+        return pool.isPlain(id) && !pool.isView(id) && !pool.needsDrop(id) && !pool.isLinear(id);
     }
 }
 
@@ -1549,10 +1704,8 @@ bool TypePool::isArenaSafe(TypeId id) const
 
 bool TypePool::isFlat(TypeId id) const
 {
-    if (id == kErrorType) {
-        return true;
-    }
-    return isPlain(id) && !isView(id) && !needsDrop(id) && !isLinear(id);
+    std::unordered_set<TypeId> visited;
+    return isFlatImpl(*this, id, visited);
 }
 
 bool TypePool::needsDrop(TypeId id) const
@@ -1839,6 +1992,12 @@ uint64_t TypePool::abiHashOf(TypeId id, const StringPool& strings) const
             self(self, taskInfo(tid).ret);
             self(self, taskInfo(tid).err);
             break;
+        case TypeKind::CPtr: {
+            const auto& cp = cPtrInfo(tid);
+            mixByte(cp.isMut ? 1U : 0U);
+            self(self, cp.pointee);
+            break;
+        }
         default:
             break;
         }
@@ -2119,6 +2278,21 @@ TypeId TypePool::internTask(TypeId ret, TypeId err)
     return id;
 }
 
+TypeId TypePool::internCPtr(TypeId pointee, bool isMut)
+{
+    for (TypeId tid : m_cPtrTypes) {
+        const auto& cp = m_cPtrs[m_payload[tid]];
+        if (cp.pointee == pointee && cp.isMut == isMut) {
+            return tid;
+        }
+    }
+    const auto idx = static_cast<uint32_t>(m_cPtrs.size());
+    m_cPtrs.push_back(CPtrInfo{pointee, isMut});
+    const TypeId id = pushType(TypeKind::CPtr, idx);
+    m_cPtrTypes.push_back(id);
+    return id;
+}
+
 StructInfo& TypePool::structInfo(TypeId id)
 {
     assert(kindOf(id) == TypeKind::Struct);
@@ -2243,6 +2417,12 @@ const TaskInfo& TypePool::taskInfo(TypeId id) const
 {
     assert(kindOf(id) == TypeKind::Task);
     return m_tasks[m_payload[id]];
+}
+
+const CPtrInfo& TypePool::cPtrInfo(TypeId id) const
+{
+    assert(kindOf(id) == TypeKind::CPtr);
+    return m_cPtrs[m_payload[id]];
 }
 
 std::string TypePool::format(TypeId id, const StringPool& strings) const
@@ -2431,6 +2611,11 @@ std::string TypePool::format(TypeId id, const StringPool& strings) const
             out += " fails " + format(ti.err, strings);
         }
         return out;
+    }
+    case TypeKind::CPtr: {
+        const auto& cp = cPtrInfo(id);
+        const std::string inner = (cp.pointee == kUnitType) ? "()" : format(cp.pointee, strings);
+        return std::string(cp.isMut ? "CPtr[mut " : "CPtr[") + inner + "]";
     }
     }
     return "<unknown>";

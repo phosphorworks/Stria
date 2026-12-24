@@ -28,11 +28,22 @@ struct LoadedModule
 {
     uint32_t id = 0;
     std::string pathStr;
+    std::string packageLocalPath;
     SymId pathSym = kInvalidSym;
     std::filesystem::path filePath;
+    std::filesystem::path packageRoot;
     FileId fileId = kInvalidFile;
     NodeId fileRoot = kInvalidNode;
     bool isStd = false;
+    bool fromPathDep = false;
+    std::string depAlias;
+    Span depImportSpan{};
+    bool depHasFfiManifest = false;
+    bool depFfiAllowed = true;
+    bool packageFfiAllowed = true;
+    std::vector<CHeaderEntry> cHeaders;
+    std::vector<CSourceEntry> cSources;
+    std::vector<CppHeaderEntry> cppHeaders;
     std::vector<ModuleImport> imports;
 };
 

@@ -883,7 +883,8 @@ private:
                 const Span iStart = curSpan();
                 if (check(TokenKind::KwFn) || check(TokenKind::KwStruct) || check(TokenKind::KwEnum)
                     || check(TokenKind::KwConst) || checkIdentText("dispatch")) {
-                    advance();
+                    const TokIdx kindTok = advance();
+                    const SymId kindSym = tokenSymOrSlice(kindTok);
                     const SymId iName = expectIdent("in overlay item");
                     uint32_t braceDepth = 0;
                     bool sawSemi = false;
@@ -908,7 +909,9 @@ private:
                     if (!sawSemi) {
                         errorHere("E_PARSE_EXPECTED", "expected ';' terminating overlay item");
                     }
-                    items.push_back(m_ast.add(NodeKind::OverlayItem, mergeSpans(iStart, prevSpan()), iName));
+                    const Span itemSpan = mergeSpans(iStart, prevSpan());
+                    const SymId rawSym = m_strings.intern(m_sources.slice(itemSpan));
+                    items.push_back(m_ast.add(NodeKind::OverlayItem, itemSpan, iName, 0, kindSym, rawSym));
                 } else {
                     errorHere("E_PARSE_EXPECTED",
                               "expected overlay item ('fn', 'struct', 'enum', 'const', 'dispatch')");
@@ -1094,7 +1097,12 @@ private:
             expect(TokenKind::RBrace, "closing const generic expression");
             return e;
         }
-        return parseType(false);
+        const bool isMut = match(TokenKind::KwMut);
+        const NodeId ty = parseType(false);
+        if (isMut && ty != kInvalidNode) {
+            m_ast.flags[ty] |= kFlagTypeArgMut;
+        }
+        return ty;
     }
 
     NodeId parseBlock()

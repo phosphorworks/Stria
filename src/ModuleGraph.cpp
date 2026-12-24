@@ -176,11 +176,20 @@ public:
         m_entryBaseDir = entryFile.parent_path();
 
         const Manifest* rootManifest = m_out.manifest ? &(*m_out.manifest) : nullptr;
+        m_allowedFfiDepRoots.clear();
+        if (rootManifest) {
+            for (const auto& dep : rootManifest->pathDeps) {
+                if (std::find(rootManifest->allowFfiDeps.begin(), rootManifest->allowFfiDeps.end(), dep.alias)
+                    != rootManifest->allowFfiDeps.end()) {
+                    m_allowedFfiDepRoots.insert(canonicalOrSelf(dep.path).string());
+                }
+            }
+        }
         const std::filesystem::path rootSrcDir =
             rootManifest ? (rootManifest->rootDir / rootManifest->srcDir) : m_entryBaseDir;
         const bool entryIsStd = isPathUnderDir(entryFile, m_stdDir);
-        const auto entryIdx = loadRecursive(entryFile, /*expectedModPath=*/{}, /*fromPathDep=*/false, rootManifest,
-                                            rootSrcDir, entryIsStd, Span{});
+        const auto entryIdx = loadRecursive(entryFile, /*expectedModPath=*/{}, /*fromPathDep=*/false, /*depAlias=*/{},
+                                            rootManifest, rootSrcDir, entryIsStd, Span{});
         if (!entryIdx) {
             return false;
         }
@@ -215,11 +224,14 @@ private:
     std::vector<std::pair<std::string, std::string>> m_activeStack;
     // Cached path dependency manifests keyed by canonical dep directory path (`nullopt` = failed load).
     std::unordered_map<std::string, std::optional<Manifest>> m_depManifests;
+    // Canonical root directories of direct path dependencies explicitly authorized by root `allow_ffi_deps`.
+    std::unordered_set<std::string> m_allowedFfiDepRoots;
 
     struct ResolvedImport
     {
         std::filesystem::path path;
         bool fromPathDep = false;
+        std::string depAlias;
         const Manifest* targetManifest = nullptr;
         std::filesystem::path targetSrcRoot;
         bool isStd = false;
@@ -280,16 +292,16 @@ private:
                 if (rest.empty()) {
                     const auto c1 = depSrcRoot / "lib.stria";
                     if (fileExists(c1)) {
-                        return ResolvedImport{canonicalOrSelf(c1), true, depManifest, depSrcRoot, false};
+                        return ResolvedImport{canonicalOrSelf(c1), true, dep.alias, depManifest, depSrcRoot, false};
                     }
                     const auto c2 = depSrcRoot / (std::string(firstSeg) + ".stria");
                     if (fileExists(c2)) {
-                        return ResolvedImport{canonicalOrSelf(c2), true, depManifest, depSrcRoot, false};
+                        return ResolvedImport{canonicalOrSelf(c2), true, dep.alias, depManifest, depSrcRoot, false};
                     }
                 } else {
                     const auto c1 = depSrcRoot / (std::string(rest) + ".stria");
                     if (fileExists(c1)) {
-                        return ResolvedImport{canonicalOrSelf(c1), true, depManifest, depSrcRoot, false};
+                        return ResolvedImport{canonicalOrSelf(c1), true, dep.alias, depManifest, depSrcRoot, false};
                     }
                 }
             }
@@ -298,18 +310,18 @@ private:
             if (modPath.starts_with("std/") && !m_stdDir.empty()) {
                 const auto cStd = m_stdDir / (std::string(modPath.substr(4)) + ".stria");
                 if (fileExists(cStd)) {
-                    return ResolvedImport{canonicalOrSelf(cStd), false, nullptr, m_stdDir, true};
+                    return ResolvedImport{canonicalOrSelf(cStd), false, {}, nullptr, m_stdDir, true};
                 }
             }
 
             // 2. Owning package source root (`<root>/<src_dir>/<modPath>.stria`).
             const auto cSrc = ownerSrcRoot / relStria;
             if (fileExists(cSrc)) {
-                return ResolvedImport{canonicalOrSelf(cSrc), false, ownerManifest, ownerSrcRoot, false};
+                return ResolvedImport{canonicalOrSelf(cSrc), false, {}, ownerManifest, ownerSrcRoot, false};
             }
             const auto cRoot = m.rootDir / relStria;
             if (fileExists(cRoot)) {
-                return ResolvedImport{canonicalOrSelf(cRoot), false, ownerManifest, ownerSrcRoot, false};
+                return ResolvedImport{canonicalOrSelf(cRoot), false, {}, ownerManifest, ownerSrcRoot, false};
             }
             // Under a manifest, do not fall back to importerDir to keep module resolution deterministic.
             return std::nullopt;
@@ -319,7 +331,7 @@ private:
         if (modPath.starts_with("std/") && !m_stdDir.empty()) {
             const auto cStd = m_stdDir / (std::string(modPath.substr(4)) + ".stria");
             if (fileExists(cStd)) {
-                return ResolvedImport{canonicalOrSelf(cStd), false, nullptr, m_stdDir, true};
+                return ResolvedImport{canonicalOrSelf(cStd), false, {}, nullptr, m_stdDir, true};
             }
         }
 
@@ -327,18 +339,18 @@ private:
         if (!ownerSrcRoot.empty()) {
             const auto cBase = ownerSrcRoot / relStria;
             if (fileExists(cBase)) {
-                return ResolvedImport{canonicalOrSelf(cBase), false, nullptr, ownerSrcRoot, false};
+                return ResolvedImport{canonicalOrSelf(cBase), false, {}, nullptr, ownerSrcRoot, false};
             }
         }
         const auto cEntry = m_entryBaseDir / relStria;
         if (fileExists(cEntry)) {
-            return ResolvedImport{canonicalOrSelf(cEntry), false, nullptr, m_entryBaseDir, false};
+            return ResolvedImport{canonicalOrSelf(cEntry), false, {}, nullptr, m_entryBaseDir, false};
         }
 
         // 4. Relative to the importing file's directory (only when no manifest is present).
         const auto cLocal = importerDir / relStria;
         if (fileExists(cLocal)) {
-            return ResolvedImport{canonicalOrSelf(cLocal), false, nullptr, ownerSrcRoot, false};
+            return ResolvedImport{canonicalOrSelf(cLocal), false, {}, nullptr, ownerSrcRoot, false};
         }
 
         return std::nullopt;
@@ -377,7 +389,7 @@ private:
     }
 
     std::optional<uint32_t> loadRecursive(const std::filesystem::path& filePath, std::string_view expectedModPath,
-                                          bool fromPathDep, const Manifest* ownerManifest,
+                                          bool fromPathDep, const std::string& depAlias, const Manifest* ownerManifest,
                                           const std::filesystem::path& ownerSrcRoot, bool isStd, Span importSpan)
     {
         const std::string key = filePath.string();
@@ -473,8 +485,10 @@ private:
                 continue;
             }
 
+            const bool childFromDep = resolved->fromPathDep || fromPathDep;
+            const std::string childDepAlias = !resolved->depAlias.empty() ? resolved->depAlias : depAlias;
             const auto targetModId =
-                loadRecursive(resolved->path, targetStr, resolved->fromPathDep, resolved->targetManifest,
+                loadRecursive(resolved->path, targetStr, childFromDep, childDepAlias, resolved->targetManifest,
                               resolved->targetSrcRoot, resolved->isStd, m_ast.spans[decl]);
             if (targetModId) {
                 resolvedImports.push_back(ModuleImport{aliasSym, *targetModId, m_ast.spans[decl]});
@@ -487,11 +501,37 @@ private:
         LoadedModule mod;
         mod.id = myId;
         mod.pathStr = canonicalModPath;
+        mod.packageLocalPath = declaredPath;
         mod.pathSym = m_strings.intern(canonicalModPath);
         mod.filePath = filePath;
+        mod.packageRoot = ownerManifest ? ownerManifest->rootDir : filePath.parent_path();
         mod.fileId = *fid;
         mod.fileRoot = fileRoot;
         mod.isStd = isStd;
+        mod.fromPathDep = fromPathDep;
+        mod.depAlias = depAlias;
+        mod.depImportSpan = importSpan;
+        if (ownerManifest) {
+            mod.cHeaders = ownerManifest->cHeaders;
+            mod.cSources = ownerManifest->cSources;
+            mod.cppHeaders = ownerManifest->cppHeaders;
+            mod.depHasFfiManifest = fromPathDep
+                && (!ownerManifest->ffiModules.empty() || !ownerManifest->cHeaders.empty()
+                    || !ownerManifest->cSources.empty() || !ownerManifest->cppHeaders.empty());
+            bool matchedPkgFfi = false;
+            for (const auto& pat : ownerManifest->ffiModules) {
+                if (matchModuleGlob(pat, canonicalModPath) || matchModuleGlob(pat, declaredPath)) {
+                    matchedPkgFfi = true;
+                    break;
+                }
+            }
+            mod.packageFfiAllowed = isStd || matchedPkgFfi;
+        } else {
+            mod.packageFfiAllowed = !m_out.manifest.has_value() || isStd;
+        }
+        if (fromPathDep && m_out.manifest) {
+            mod.depFfiAllowed = m_allowedFfiDepRoots.contains(canonicalOrSelf(mod.packageRoot).string());
+        }
         mod.imports = std::move(resolvedImports);
         m_out.modules.push_back(std::move(mod));
         m_modDeclaredPaths.push_back(declaredPath);

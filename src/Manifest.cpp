@@ -351,6 +351,9 @@ bool loadManifest(const std::filesystem::path& path, Manifest& out, DiagSink& di
         Package,
         Dependencies,
         DepRule,
+        CHeader,
+        CSource,
+        CppHeader,
         Test,
         Other,
     };
@@ -394,6 +397,15 @@ bool loadManifest(const std::filesystem::path& path, Manifest& out, DiagSink& di
             if (secName == "dep_rules") {
                 section = Section::DepRule;
                 out.depRules.emplace_back();
+            } else if (secName == "c_headers") {
+                section = Section::CHeader;
+                out.cHeaders.emplace_back();
+            } else if (secName == "c_sources") {
+                section = Section::CSource;
+                out.cSources.emplace_back();
+            } else if (secName == "cpp_headers") {
+                section = Section::CppHeader;
+                out.cppHeaders.emplace_back();
             } else {
                 section = Section::Other;
             }
@@ -526,6 +538,209 @@ bool loadManifest(const std::filesystem::path& path, Manifest& out, DiagSink& di
                     return false;
                 }
             }
+        } else if (section == Section::CHeader) {
+            auto& entry = out.cHeaders.back();
+            if (key == "module") {
+                if (!parseTomlString(val, entry.module) || entry.module.empty()) {
+                    diags.error("E_MANIFEST_PARSE", Span{},
+                                path.string() + ":" + std::to_string(errLine)
+                                    + ": expected non-empty string for 'c_headers.module'");
+                    return false;
+                }
+            } else if (key == "header") {
+                if (!parseTomlString(val, entry.header) || !isSafeRelativePath(entry.header)
+                    || !isSafeHeaderIncludePath(entry.header)) {
+                    diags.error("E_MANIFEST_PARSE", Span{},
+                                path.string() + ":" + std::to_string(errLine)
+                                    + ": invalid header path for 'c_headers.header'");
+                    return false;
+                }
+            } else if (key == "include_dirs") {
+                if (!parseTomlStringArray(val, entry.includeDirs)) {
+                    diags.error("E_MANIFEST_PARSE", Span{},
+                                path.string() + ":" + std::to_string(errLine)
+                                    + ": expected string array for 'c_headers.include_dirs'");
+                    return false;
+                }
+                for (const auto& d : entry.includeDirs) {
+                    if (!isSafeRelativePath(d)) {
+                        diags.error("E_MANIFEST_PARSE", Span{},
+                                    path.string() + ":" + std::to_string(errLine) + ": unsafe include directory '" + d
+                                        + "' in 'c_headers.include_dirs'");
+                        return false;
+                    }
+                }
+            } else if (key == "defines") {
+                if (!parseTomlStringArray(val, entry.defines)) {
+                    diags.error("E_MANIFEST_PARSE", Span{},
+                                path.string() + ":" + std::to_string(errLine)
+                                    + ": expected string array for 'c_headers.defines'");
+                    return false;
+                }
+                for (const auto& def : entry.defines) {
+                    if (!isSafeDefineString(def)) {
+                        diags.error("E_MANIFEST_PARSE", Span{},
+                                    path.string() + ":" + std::to_string(errLine) + ": unsafe define '" + def
+                                        + "' in 'c_headers.defines'");
+                        return false;
+                    }
+                }
+            } else if (key == "pkg_config") {
+                if (!parseTomlStringArray(val, entry.pkgConfig)) {
+                    diags.error("E_MANIFEST_PARSE", Span{},
+                                path.string() + ":" + std::to_string(errLine)
+                                    + ": expected string array for 'c_headers.pkg_config'");
+                    return false;
+                }
+                for (const auto& pkg : entry.pkgConfig) {
+                    if (!isSafeFfiIdentifier(pkg)) {
+                        diags.error("E_MANIFEST_PARSE", Span{},
+                                    path.string() + ":" + std::to_string(errLine) + ": unsafe pkg-config name '" + pkg
+                                        + "' in 'c_headers.pkg_config'");
+                        return false;
+                    }
+                }
+            } else if (key == "link_libs") {
+                if (!parseTomlStringArray(val, entry.linkLibs)) {
+                    diags.error("E_MANIFEST_PARSE", Span{},
+                                path.string() + ":" + std::to_string(errLine)
+                                    + ": expected string array for 'c_headers.link_libs'");
+                    return false;
+                }
+                for (const auto& lib : entry.linkLibs) {
+                    if (!isSafeFfiIdentifier(lib)) {
+                        diags.error("E_MANIFEST_PARSE", Span{},
+                                    path.string() + ":" + std::to_string(errLine) + ": unsafe library name '" + lib
+                                        + "' in 'c_headers.link_libs'");
+                        return false;
+                    }
+                }
+            }
+        } else if (section == Section::CSource) {
+            auto& entry = out.cSources.back();
+            if (key == "module") {
+                if (!parseTomlString(val, entry.module) || entry.module.empty()) {
+                    diags.error("E_MANIFEST_PARSE", Span{},
+                                path.string() + ":" + std::to_string(errLine)
+                                    + ": expected non-empty string for 'c_sources.module'");
+                    return false;
+                }
+            } else if (key == "files") {
+                if (!parseTomlStringArray(val, entry.files)) {
+                    diags.error("E_MANIFEST_PARSE", Span{},
+                                path.string() + ":" + std::to_string(errLine)
+                                    + ": expected string array for 'c_sources.files'");
+                    return false;
+                }
+                for (const auto& f : entry.files) {
+                    if (!isSafeRelativePath(f)) {
+                        diags.error("E_MANIFEST_PARSE", Span{},
+                                    path.string() + ":" + std::to_string(errLine) + ": unsafe C source path '" + f
+                                        + "' in 'c_sources.files'");
+                        return false;
+                    }
+                }
+            } else if (key == "include_dirs") {
+                if (!parseTomlStringArray(val, entry.includeDirs)) {
+                    diags.error("E_MANIFEST_PARSE", Span{},
+                                path.string() + ":" + std::to_string(errLine)
+                                    + ": expected string array for 'c_sources.include_dirs'");
+                    return false;
+                }
+                for (const auto& d : entry.includeDirs) {
+                    if (!isSafeRelativePath(d)) {
+                        diags.error("E_MANIFEST_PARSE", Span{},
+                                    path.string() + ":" + std::to_string(errLine) + ": unsafe include directory '" + d
+                                        + "' in 'c_sources.include_dirs'");
+                        return false;
+                    }
+                }
+            } else if (key == "defines") {
+                if (!parseTomlStringArray(val, entry.defines)) {
+                    diags.error("E_MANIFEST_PARSE", Span{},
+                                path.string() + ":" + std::to_string(errLine)
+                                    + ": expected string array for 'c_sources.defines'");
+                    return false;
+                }
+                for (const auto& def : entry.defines) {
+                    if (!isSafeDefineString(def)) {
+                        diags.error("E_MANIFEST_PARSE", Span{},
+                                    path.string() + ":" + std::to_string(errLine) + ": unsafe define '" + def
+                                        + "' in 'c_sources.defines'");
+                        return false;
+                    }
+                }
+            }
+        } else if (section == Section::CppHeader) {
+            auto& entry = out.cppHeaders.back();
+            if (key == "module") {
+                if (!parseTomlString(val, entry.module) || entry.module.empty()) {
+                    diags.error("E_MANIFEST_PARSE", Span{},
+                                path.string() + ":" + std::to_string(errLine)
+                                    + ": expected non-empty string for 'cpp_headers.module'");
+                    return false;
+                }
+            } else if (key == "header") {
+                if (!parseTomlString(val, entry.header) || !isSafeRelativePath(entry.header)
+                    || !isSafeHeaderIncludePath(entry.header)) {
+                    diags.error("E_MANIFEST_PARSE", Span{},
+                                path.string() + ":" + std::to_string(errLine)
+                                    + ": invalid header path for 'cpp_headers.header'");
+                    return false;
+                }
+            } else if (key == "std") {
+                if (!parseTomlString(val, entry.std) || !isSafeCppStd(entry.std)) {
+                    diags.error("E_MANIFEST_PARSE", Span{},
+                                path.string() + ":" + std::to_string(errLine)
+                                    + ": invalid C++ standard for 'cpp_headers.std'");
+                    return false;
+                }
+            } else if (key == "include_dirs") {
+                if (!parseTomlStringArray(val, entry.includeDirs)) {
+                    diags.error("E_MANIFEST_PARSE", Span{},
+                                path.string() + ":" + std::to_string(errLine)
+                                    + ": expected string array for 'cpp_headers.include_dirs'");
+                    return false;
+                }
+                for (const auto& d : entry.includeDirs) {
+                    if (!isSafeRelativePath(d)) {
+                        diags.error("E_MANIFEST_PARSE", Span{},
+                                    path.string() + ":" + std::to_string(errLine) + ": unsafe include directory '" + d
+                                        + "' in 'cpp_headers.include_dirs'");
+                        return false;
+                    }
+                }
+            } else if (key == "defines") {
+                if (!parseTomlStringArray(val, entry.defines)) {
+                    diags.error("E_MANIFEST_PARSE", Span{},
+                                path.string() + ":" + std::to_string(errLine)
+                                    + ": expected string array for 'cpp_headers.defines'");
+                    return false;
+                }
+                for (const auto& def : entry.defines) {
+                    if (!isSafeDefineString(def)) {
+                        diags.error("E_MANIFEST_PARSE", Span{},
+                                    path.string() + ":" + std::to_string(errLine) + ": unsafe define '" + def
+                                        + "' in 'cpp_headers.defines'");
+                        return false;
+                    }
+                }
+            } else if (key == "link_libs") {
+                if (!parseTomlStringArray(val, entry.linkLibs)) {
+                    diags.error("E_MANIFEST_PARSE", Span{},
+                                path.string() + ":" + std::to_string(errLine)
+                                    + ": expected string array for 'cpp_headers.link_libs'");
+                    return false;
+                }
+                for (const auto& lib : entry.linkLibs) {
+                    if (!isSafeFfiIdentifier(lib)) {
+                        diags.error("E_MANIFEST_PARSE", Span{},
+                                    path.string() + ":" + std::to_string(errLine) + ": unsafe library name '" + lib
+                                        + "' in 'cpp_headers.link_libs'");
+                        return false;
+                    }
+                }
+            }
         } else if (section == Section::Test) {
             if (key == "no_tests") {
                 std::string mode;
@@ -604,6 +819,130 @@ bool matchModuleGlob(std::string_view pattern, std::string_view modPath)
     const auto patSegs = splitSegments(pattern);
     const auto modSegs = splitSegments(modPath);
     return matchSegments(patSegs, modSegs);
+}
+
+bool isSafeFfiIdentifier(std::string_view value)
+{
+    if (value.empty() || value.front() == '-') {
+        return false;
+    }
+    for (char c : value) {
+        const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
+            || c == '-' || c == '.' || c == '+';
+        if (!ok) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool isSafeDefineString(std::string_view value)
+{
+    if (value.empty()) {
+        return false;
+    }
+    const size_t eq = value.find('=');
+    const std::string_view name = (eq == std::string_view::npos) ? value : value.substr(0, eq);
+    if (name.empty()) {
+        return false;
+    }
+    const char first = name.front();
+    if (!((first >= 'a' && first <= 'z') || (first >= 'A' && first <= 'Z') || first == '_')) {
+        return false;
+    }
+    for (char c : name) {
+        const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
+        if (!ok) {
+            return false;
+        }
+    }
+    if (eq != std::string_view::npos) {
+        const std::string_view rhs = value.substr(eq + 1);
+        for (char c : rhs) {
+            const unsigned char uc = static_cast<unsigned char>(c);
+            if (uc < 0x20 || uc == 0x7f || c == ';' || c == '|' || c == '&' || c == '$' || c == '`' || c == '<'
+                || c == '>') {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+bool isSafeCppStd(std::string_view value)
+{
+    if (!(value.starts_with("c++") || value.starts_with("gnu++")) || value.size() < 5 || value.size() > 16) {
+        return false;
+    }
+    for (char c : value) {
+        const bool ok = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '+';
+        if (!ok) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool hasTraversalSegment(std::string_view value)
+{
+    size_t pos = 0;
+    while (pos <= value.size()) {
+        size_t sep = value.find_first_of("/\\", pos);
+        const std::string_view seg = (sep == std::string_view::npos) ? value.substr(pos) : value.substr(pos, sep - pos);
+        if (seg == "..") {
+            return true;
+        }
+        if (sep == std::string_view::npos) {
+            break;
+        }
+        pos = sep + 1;
+    }
+    return false;
+}
+
+bool hasUnsafePathChars(std::string_view value)
+{
+    for (char c : value) {
+        const unsigned char uc = static_cast<unsigned char>(c);
+        if (uc < 0x20 || uc == 0x7f || c == ';' || c == '|' || c == '&' || c == '$' || c == '`' || c == '"' || c == '\''
+            || c == '<' || c == '>' || c == '\\') {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool isSafeRelativePath(std::string_view value)
+{
+    if (value.empty() || value.front() == '-' || value.front() == '/' || value.front() == '\\') {
+        return false;
+    }
+    if (hasUnsafePathChars(value) || hasTraversalSegment(value)) {
+        return false;
+    }
+    return true;
+}
+
+bool isSafeSystemPath(std::string_view value)
+{
+    if (value.empty() || value.front() == '-') {
+        return false;
+    }
+    if (hasUnsafePathChars(value) || hasTraversalSegment(value)) {
+        return false;
+    }
+    return true;
+}
+
+bool isSafeHeaderIncludePath(std::string_view value)
+{
+    if (value.empty() || value.front() == '-') {
+        return false;
+    }
+    if (hasUnsafePathChars(value) || hasTraversalSegment(value)) {
+        return false;
+    }
+    return true;
 }
 
 } // namespace Stria

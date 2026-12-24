@@ -25,6 +25,34 @@ struct PathDependency
     std::filesystem::path path;
 };
 
+struct CHeaderEntry
+{
+    std::string module;
+    std::string header;
+    std::vector<std::string> includeDirs;
+    std::vector<std::string> defines;
+    std::vector<std::string> pkgConfig;
+    std::vector<std::string> linkLibs;
+};
+
+struct CSourceEntry
+{
+    std::string module;
+    std::vector<std::string> files;
+    std::vector<std::string> includeDirs;
+    std::vector<std::string> defines;
+};
+
+struct CppHeaderEntry
+{
+    std::string module;
+    std::string header;
+    std::string std = "c++23";
+    std::vector<std::string> includeDirs;
+    std::vector<std::string> defines;
+    std::vector<std::string> linkLibs;
+};
+
 struct Manifest
 {
     std::string packageName;
@@ -36,6 +64,9 @@ struct Manifest
     std::vector<std::string> allowFfiDeps;
     std::vector<PathDependency> pathDeps;
     std::vector<DepRule> depRules;
+    std::vector<CHeaderEntry> cHeaders;
+    std::vector<CSourceEntry> cSources;
+    std::vector<CppHeaderEntry> cppHeaders;
     std::string noTests; // "", "error", "ok", or "warn"
     uint32_t truncateDiff = 4096;
     std::filesystem::path rootDir;
@@ -50,5 +81,13 @@ std::optional<std::filesystem::path> findManifestUpward(const std::filesystem::p
 
 // Match a slash-separated module path (e.g. `core/math/vec2`) against a glob pattern (`core/**`, `sys/*`, `ui/view`).
 bool matchModuleGlob(std::string_view pattern, std::string_view modPath);
+
+// Validate safe FFI identifiers, preprocessor defines, C++ standards and paths.
+bool isSafeFfiIdentifier(std::string_view value);
+bool isSafeDefineString(std::string_view value);
+bool isSafeCppStd(std::string_view value);
+bool isSafeRelativePath(std::string_view value);
+bool isSafeSystemPath(std::string_view value);
+bool isSafeHeaderIncludePath(std::string_view value);
 
 } // namespace Stria

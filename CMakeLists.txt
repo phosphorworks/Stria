@@ -35,6 +35,7 @@ add_library(stria_core STATIC
     src/Parser.cpp
     src/Manifest.cpp
     src/ModuleGraph.cpp
+    src/CIndex.cpp
     src/Types.cpp
     src/Sema.cpp
     src/EmitC.cpp
@@ -69,6 +70,7 @@ if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING)
         tests/LayoutsSimdTest.cpp
         tests/ConcurrencyTest.cpp
         tests/PerfIntrinsicsTest.cpp
+        tests/CImportOverlayTest.cpp
     )
     target_compile_definitions(stria_tests PRIVATE
         STRIA_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"

@@ -150,9 +150,207 @@ bool isSafeLinkLib(std::string_view lib)
     return true;
 }
 
+struct NativeBuildInfo
+{
+    std::vector<std::string> cIncludeDirs;
+    std::vector<std::string> cDefines;
+    std::vector<std::string> pkgConfigLibDirs;
+    std::vector<std::string> extraCflags;
+    std::vector<std::string> externLinkLibs;
+    std::vector<Stria::ResolvedCSource> cSources;
+    std::string cppBridgeSource;
+    std::string cppStd = "c++23";
+    std::vector<std::string> cppIncludeDirs;
+    std::vector<std::string> cppDefines;
+    std::vector<std::string> cppLinkLibs;
+    bool usesConcurrency = false;
+
+    static NativeBuildInfo fromSema(const Stria::SemaResult& sema)
+    {
+        NativeBuildInfo info;
+        info.cIncludeDirs = sema.cIncludeDirs;
+        info.cDefines = sema.cDefines;
+        info.pkgConfigLibDirs = sema.pkgConfigLibDirs;
+        info.extraCflags = sema.extraCflags;
+        info.externLinkLibs = sema.externLinkLibs;
+        info.cSources = sema.cSources;
+        info.cppBridgeSource = sema.cppBridgeSource;
+        info.cppStd = sema.cppStd;
+        info.cppIncludeDirs = sema.cppIncludeDirs;
+        info.cppDefines = sema.cppDefines;
+        info.cppLinkLibs = sema.cppLinkLibs;
+        info.usesConcurrency = sema.usesConcurrency;
+        return info;
+    }
+};
+
+std::string deriveCxxCompiler(const std::string& cc)
+{
+    if (cc == "clang") {
+        return "clang++";
+    }
+    if (cc == "gcc") {
+        return "g++";
+    }
+    if (cc.size() > 6 && cc.ends_with("/clang")) {
+        return cc + "++";
+    }
+    if (cc.size() > 4 && cc.ends_with("/gcc")) {
+        return cc.substr(0, cc.size() - 3) + "g++";
+    }
+    return "c++";
+}
+
+bool compileAndLinkProgram(const std::string& cc, const std::filesystem::path& cPath,
+                           const std::filesystem::path& binPath, const std::filesystem::path& tmpDir,
+                           const NativeBuildInfo& info, std::string& errOut)
+{
+    std::vector<std::string> objFiles;
+    const bool needsPthread = info.usesConcurrency
+        || std::find(info.extraCflags.begin(), info.extraCflags.end(), "-pthread") != info.extraCflags.end();
+
+    // 1. Compile any `[[c_sources]]` C translation units.
+    for (size_t i = 0; i < info.cSources.size(); ++i) {
+        const auto& cs = info.cSources[i];
+        const auto objPath = tmpDir / ("csrc_" + std::to_string(i) + ".o");
+        std::vector<std::string> args = {cc, "-std=c11", "-O2", "-Wall", "-Wextra"};
+        if (needsPthread) {
+            args.emplace_back("-pthread");
+        }
+        args.emplace_back("-c");
+        args.push_back(cs.filePath);
+        for (const auto& d : cs.includeDirs) {
+            args.push_back("-I" + d);
+        }
+        for (const auto& d : info.cIncludeDirs) {
+            args.push_back("-I" + d);
+        }
+        for (const auto& def : info.cDefines) {
+            args.push_back("-D" + def);
+        }
+        for (const auto& def : cs.defines) {
+            args.push_back("-D" + def);
+        }
+        args.emplace_back("-o");
+        args.push_back(objPath.string());
+        if (spawnAndWait(args, errOut) != 0) {
+            return false;
+        }
+        objFiles.push_back(objPath.string());
+    }
+
+    // 2. Compile generated C++23 bridge TU when `cppimport` is used.
+    const bool hasCpp = !info.cppBridgeSource.empty();
+    const std::string cxx = deriveCxxCompiler(cc);
+    if (hasCpp) {
+        const auto cppPath = tmpDir / "cpp_bridge.cpp";
+        const auto cppObj = tmpDir / "cpp_bridge.o";
+        {
+            std::ofstream out(cppPath, std::ios::binary);
+            out << info.cppBridgeSource;
+            if (!out.good()) {
+                errOut = "failed to write '" + cppPath.string() + "'";
+                return false;
+            }
+        }
+        std::vector<std::string> args = {
+            cxx, "-std=" + (info.cppStd.empty() ? std::string("c++23") : info.cppStd), "-O2", "-Wall", "-Wextra",
+        };
+        if (needsPthread) {
+            args.emplace_back("-pthread");
+        }
+        args.emplace_back("-c");
+        args.push_back(cppPath.string());
+        for (const auto& d : info.cppIncludeDirs) {
+            args.push_back("-I" + d);
+        }
+        for (const auto& def : info.cppDefines) {
+            args.push_back("-D" + def);
+        }
+        args.emplace_back("-o");
+        args.push_back(cppObj.string());
+        if (spawnAndWait(args, errOut) != 0) {
+            return false;
+        }
+        objFiles.push_back(cppObj.string());
+    }
+
+    auto appendLinkFlags = [&](std::vector<std::string>& args) {
+        if (needsPthread) {
+            args.emplace_back("-pthread");
+        }
+        for (const auto& ldir : info.pkgConfigLibDirs) {
+            args.push_back("-L" + ldir);
+        }
+        for (const auto& lib : info.externLinkLibs) {
+            if (lib != "m" && isSafeLinkLib(lib)) {
+                args.push_back("-l" + lib);
+            }
+        }
+        for (const auto& lib : info.cppLinkLibs) {
+            if (lib != "m" && isSafeLinkLib(lib)) {
+                args.push_back("-l" + lib);
+            }
+        }
+        args.emplace_back("-lm");
+    };
+
+    if (objFiles.empty()) {
+        std::vector<std::string> ccArgs = {
+            cc, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror=implicit-function-declaration",
+        };
+        if (needsPthread) {
+            ccArgs.emplace_back("-pthread");
+        }
+        for (const auto& d : info.cIncludeDirs) {
+            ccArgs.push_back("-I" + d);
+        }
+        for (const auto& def : info.cDefines) {
+            ccArgs.push_back("-D" + def);
+        }
+        ccArgs.push_back(cPath.string());
+        ccArgs.emplace_back("-o");
+        ccArgs.push_back(binPath.string());
+        appendLinkFlags(ccArgs);
+        return spawnAndWait(ccArgs, errOut) == 0;
+    }
+
+    // 3. Compile main generated C11 file to object, then link all objects together.
+    const auto mainObj = tmpDir / "stria_main.o";
+    {
+        std::vector<std::string> ccArgs = {
+            cc, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror=implicit-function-declaration",
+        };
+        if (needsPthread) {
+            ccArgs.emplace_back("-pthread");
+        }
+        ccArgs.emplace_back("-c");
+        for (const auto& d : info.cIncludeDirs) {
+            ccArgs.push_back("-I" + d);
+        }
+        for (const auto& def : info.cDefines) {
+            ccArgs.push_back("-D" + def);
+        }
+        ccArgs.push_back(cPath.string());
+        ccArgs.emplace_back("-o");
+        ccArgs.push_back(mainObj.string());
+        if (spawnAndWait(ccArgs, errOut) != 0) {
+            return false;
+        }
+    }
+
+    std::vector<std::string> linkArgs = {hasCpp ? cxx : cc, mainObj.string()};
+    for (const auto& obj : objFiles) {
+        linkArgs.push_back(obj);
+    }
+    linkArgs.emplace_back("-o");
+    linkArgs.push_back(binPath.string());
+    appendLinkFlags(linkArgs);
+    return spawnAndWait(linkArgs, errOut) == 0;
+}
+
 bool compileToC(const std::string& path, Stria::SourceManager& sources, Stria::StringPool& strings,
-                Stria::DiagSink& diags, std::string& outC, std::string& defaultOutName,
-                std::vector<std::string>& outLinkLibs, bool& outUsesConcurrency)
+                Stria::DiagSink& diags, std::string& outC, std::string& defaultOutName, NativeBuildInfo& outBuildInfo)
 {
     Stria::AstPool ast;
     Stria::Program program;
@@ -168,8 +366,7 @@ bool compileToC(const std::string& path, Stria::SourceManager& sources, Stria::S
     if (diags.hasErrors()) {
         return false;
     }
-    outLinkLibs = sema.externLinkLibs;
-    outUsesConcurrency = sema.usesConcurrency;
+    outBuildInfo = NativeBuildInfo::fromSema(sema);
     outC = Stria::emitProgramC11(ast, strings, sema, diags, &sources);
     return !diags.hasErrors();
 }
@@ -250,6 +447,7 @@ int main(int argc, char** argv)
     if (cmd == "emit-c") {
         std::string inputPath;
         std::string outputPath;
+        std::string emitCppPath;
         for (int i = 2; i < argc; ++i) {
             const std::string_view arg = argv[i];
             if (arg == "-o") {
@@ -258,6 +456,12 @@ int main(int argc, char** argv)
                     return 1;
                 }
                 outputPath = argv[++i];
+            } else if (arg == "--emit-cpp") {
+                if (i + 1 >= argc) {
+                    std::cerr << "stria emit-c: missing value for '--emit-cpp'\n";
+                    return 1;
+                }
+                emitCppPath = argv[++i];
             } else if (arg.starts_with("-")) {
                 std::cerr << "stria emit-c: unknown flag '" << arg << "'\n";
                 return 1;
@@ -277,9 +481,8 @@ int main(int argc, char** argv)
         Stria::DiagSink diags;
         std::string cCode;
         std::string defaultOutName;
-        std::vector<std::string> linkLibs;
-        bool usesConcurrency = false;
-        if (!compileToC(inputPath, sources, strings, diags, cCode, defaultOutName, linkLibs, usesConcurrency)) {
+        NativeBuildInfo buildInfo;
+        if (!compileToC(inputPath, sources, strings, diags, cCode, defaultOutName, buildInfo)) {
             std::cerr << diags.renderHuman(sources);
             return 1;
         }
@@ -290,6 +493,14 @@ int main(int argc, char** argv)
             out << cCode;
             if (!out.good()) {
                 std::cerr << "stria emit-c: failed to write '" << outputPath << "'\n";
+                return 1;
+            }
+        }
+        if (!emitCppPath.empty()) {
+            std::ofstream cppOut(emitCppPath, std::ios::binary);
+            cppOut << buildInfo.cppBridgeSource;
+            if (!cppOut.good()) {
+                std::cerr << "stria emit-c: failed to write '" << emitCppPath << "'\n";
                 return 1;
             }
         }
@@ -339,9 +550,8 @@ int main(int argc, char** argv)
         Stria::DiagSink diags;
         std::string cCode;
         std::string defaultOutName;
-        std::vector<std::string> linkLibs;
-        bool usesConcurrency = false;
-        if (!compileToC(inputPath, sources, strings, diags, cCode, defaultOutName, linkLibs, usesConcurrency)) {
+        NativeBuildInfo buildInfo;
+        if (!compileToC(inputPath, sources, strings, diags, cCode, defaultOutName, buildInfo)) {
             std::cerr << diags.renderHuman(sources);
             return 1;
         }
@@ -375,21 +585,7 @@ int main(int argc, char** argv)
             }
         }
 
-        std::vector<std::string> ccArgs = {
-            cc,   "-std=c11",       "-O2", "-Wall", "-Wextra", "-Werror=implicit-function-declaration", cPath.string(),
-            "-o", binPath.string(),
-        };
-        if (usesConcurrency) {
-            ccArgs.emplace_back("-pthread");
-        }
-        for (const auto& lib : linkLibs) {
-            if (lib != "m" && isSafeLinkLib(lib)) {
-                ccArgs.push_back("-l" + lib);
-            }
-        }
-        ccArgs.emplace_back("-lm");
-        const int ccRc = spawnAndWait(ccArgs, err);
-        if (ccRc != 0) {
+        if (!compileAndLinkProgram(cc, cPath, binPath, tmpDir, buildInfo, err)) {
             if (!err.empty()) {
                 std::cerr << "stria " << cmd << ": " << err << '\n';
             }
@@ -555,21 +751,8 @@ int main(int argc, char** argv)
             }
         }
 
-        std::vector<std::string> ccArgs = {
-            cc,   "-std=c11",       "-O2", "-Wall", "-Wextra", "-Werror=implicit-function-declaration", cPath.string(),
-            "-o", binPath.string(),
-        };
-        if (sema.usesConcurrency) {
-            ccArgs.emplace_back("-pthread");
-        }
-        for (const auto& lib : sema.externLinkLibs) {
-            if (lib != "m" && isSafeLinkLib(lib)) {
-                ccArgs.push_back("-l" + lib);
-            }
-        }
-        ccArgs.emplace_back("-lm");
-        const int ccRc = spawnAndWait(ccArgs, err);
-        if (ccRc != 0) {
+        const NativeBuildInfo buildInfo = NativeBuildInfo::fromSema(sema);
+        if (!compileAndLinkProgram(cc, cPath, binPath, tmpDir, buildInfo, err)) {
             if (!err.empty()) {
                 std::cerr << "stria test: " << err << '\n';
             }

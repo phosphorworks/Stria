@@ -9,9 +9,9 @@ language specification.
 
 ## Features
 
-- The Stage 0 compiler lexes, parses, type-checks and compiles Stria programs to ISO C11 (`emit-c`, `build`, `run` and `test`). It supports multi-module projects with `stria.toml`, `import`, `pub` visibility, `[[dep_rules]]`, `std/` library modules and quarantined `ffi_modules`.
-- The semantic checker enforces explicit casts, immutability, explicit `inout` borrows, aliasing checks, affine moves, exhaustive `match` and `linear` must-consume rules. It checks generics, structural bounds (`Plain`, `BitValid`, `ZeroValid`, `ArenaSafe`, `Flat`), `distinct`, `..zeroed`, endian and bit-width integers, `fails` errors, `needs`/`with` capabilities and non-escaping closures. It validates `@extern("C")` FFI, layout attributes (`@flat`, `@zero_pad`, `@packed`, `@layout`, `@repr(C)`, `@align`, `@abi_hash`), `static_assert` and SIMD `vec[T, N]`. It also checks structured concurrency (`scope`, `Scope.spawn`, `Task.join`), `Send`/`Share` bounds, `@thread_confined`, `Table.each`, `Table.par_each`, `independent for`, `Atomic[T]` and `WeakLock[T]`.
-- The ISO C11 emitter generates checked trapping integer arithmetic, wrapping and saturating operators, 64-byte aligned SoA `table` columns and LIFO `defer`/`errdefer`. It also emits lifted closures, `ErrorTrace` stacks, capability dispatch, bit-packed helpers, `_Static_assert` checks, SIMD helpers and isolated `stria test` runners. It lowers bulk `Slice.copy`, `Slice.copy_at`, `Slice.fill`, `vec.load` and `vec.store` intrinsics with cold trap hints and static module constants. For concurrency, it emits C11 `<stdatomic.h>` operations, `pthread` mutex locks, structured `scope` cleanup and parallel `Table.par_each` workers.
+- The Stage 0 compiler lexes, parses, type-checks and compiles Stria programs to ISO C11 (`emit-c`, `build`, `run` and `test`). It supports multi-module projects with `stria.toml`, `import`, `pub` visibility, `[[dep_rules]]`, `std/` library modules, `ffi_modules` and `allow_ffi_deps`.
+- The semantic checker enforces explicit casts, immutability, explicit `inout` borrows, aliasing checks, affine moves, exhaustive `match` and `linear` must-consume rules. It checks generics, structural bounds (`Plain`, `BitValid`, `ZeroValid`, `ArenaSafe`, `Flat`), `distinct`, `..zeroed`, endian and bit-width integers, `fails` errors, `needs`/`with` capabilities and non-escaping closures. It validates `@extern("C")`, `cimport`, `cppimport`, `overlay c`, `overlay cpp`, `CPtr` and open `extern(c) enum`. It checks layout attributes (`@flat`, `@zero_pad`, `@packed`, `@layout`, `@repr(C)`, `@align`, `@abi_hash`), `static_assert` and SIMD `vec[T, N]`. It also checks structured concurrency (`scope`, `Scope.spawn`, `Task.join`), `Send`/`Share` bounds, `@thread_confined`, `Table.each`, `Table.par_each`, `independent for`, `Atomic[T]` and `WeakLock[T]`.
+- The compiler indexes C and C++ headers with a `.cidx` cache and emits ISO C11 plus C++23 bridges. It generates checked trapping arithmetic, wrapping and saturating operators, 64-byte aligned SoA `table` columns and LIFO `defer`/`errdefer`. It also emits lifted closures, `ErrorTrace` stacks, capability dispatch, bit-packed helpers, `_Static_assert` checks, SIMD helpers and isolated `stria test` runners. It lowers `Slice` and `vec` intrinsics, C11 `<stdatomic.h>` operations, `pthread` locks, `scope` cleanup, parallel `Table.par_each` workers and `CppError` exception bridges.
 - The `stria check --json` command emits structured diagnostics with exact byte spans, hints and machine-applicable edits.
 - The specification defines generational `Id[T]` handles, non-escaping `view` types, `Scratch` arenas, structured concurrency and quarantined C and C++ FFI.
 
@@ -42,6 +42,8 @@ Run the CLI from `build/`:
 ./build/stria test examples/concurrency.stria
 ./build/stria test std/core.stria
 ./build/stria run examples/project
+./build/stria run examples/cimport_overlay
+./build/stria test examples/cimport_overlay
 ./build/stria dump-ast examples/hello.stria
 ```
 
