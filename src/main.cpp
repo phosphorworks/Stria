@@ -152,7 +152,7 @@ bool isSafeLinkLib(std::string_view lib)
 
 bool compileToC(const std::string& path, Stria::SourceManager& sources, Stria::StringPool& strings,
                 Stria::DiagSink& diags, std::string& outC, std::string& defaultOutName,
-                std::vector<std::string>& outLinkLibs)
+                std::vector<std::string>& outLinkLibs, bool& outUsesConcurrency)
 {
     Stria::AstPool ast;
     Stria::Program program;
@@ -169,6 +169,7 @@ bool compileToC(const std::string& path, Stria::SourceManager& sources, Stria::S
         return false;
     }
     outLinkLibs = sema.externLinkLibs;
+    outUsesConcurrency = sema.usesConcurrency;
     outC = Stria::emitProgramC11(ast, strings, sema, diags, &sources);
     return !diags.hasErrors();
 }
@@ -277,7 +278,8 @@ int main(int argc, char** argv)
         std::string cCode;
         std::string defaultOutName;
         std::vector<std::string> linkLibs;
-        if (!compileToC(inputPath, sources, strings, diags, cCode, defaultOutName, linkLibs)) {
+        bool usesConcurrency = false;
+        if (!compileToC(inputPath, sources, strings, diags, cCode, defaultOutName, linkLibs, usesConcurrency)) {
             std::cerr << diags.renderHuman(sources);
             return 1;
         }
@@ -338,7 +340,8 @@ int main(int argc, char** argv)
         std::string cCode;
         std::string defaultOutName;
         std::vector<std::string> linkLibs;
-        if (!compileToC(inputPath, sources, strings, diags, cCode, defaultOutName, linkLibs)) {
+        bool usesConcurrency = false;
+        if (!compileToC(inputPath, sources, strings, diags, cCode, defaultOutName, linkLibs, usesConcurrency)) {
             std::cerr << diags.renderHuman(sources);
             return 1;
         }
@@ -376,6 +379,9 @@ int main(int argc, char** argv)
             cc,   "-std=c11",       "-O2", "-Wall", "-Wextra", "-Werror=implicit-function-declaration", cPath.string(),
             "-o", binPath.string(),
         };
+        if (usesConcurrency) {
+            ccArgs.emplace_back("-pthread");
+        }
         for (const auto& lib : linkLibs) {
             if (lib != "m" && isSafeLinkLib(lib)) {
                 ccArgs.push_back("-l" + lib);
@@ -553,6 +559,9 @@ int main(int argc, char** argv)
             cc,   "-std=c11",       "-O2", "-Wall", "-Wextra", "-Werror=implicit-function-declaration", cPath.string(),
             "-o", binPath.string(),
         };
+        if (sema.usesConcurrency) {
+            ccArgs.emplace_back("-pthread");
+        }
         for (const auto& lib : sema.externLinkLibs) {
             if (lib != "m" && isSafeLinkLib(lib)) {
                 ccArgs.push_back("-l" + lib);

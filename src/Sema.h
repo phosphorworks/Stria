@@ -72,6 +72,18 @@ enum class TargetKind : uint8_t {
     SimdSum,
     SimdBitmask,
     SimdSelect,
+    AtomicNew,
+    AtomicLoad,
+    AtomicStore,
+    AtomicSwap,
+    AtomicFetchAdd,
+    AtomicFetchSub,
+    AtomicCompareExchange,
+    WeakLockNew,
+    ScopeSpawn,
+    TaskJoin,
+    TableEach,
+    TableParEach,
 };
 
 using CapId = uint32_t;
@@ -219,6 +231,59 @@ struct LocalInfo
     bool isMut = false;
     bool isInoutParam = false;
     bool isParam = false;
+    bool isPassedByPtr = false;
+};
+
+enum class AtomicOrder : uint8_t {
+    Relaxed = 0,
+    Acquire,
+    Release,
+    AcqRel,
+    SeqCst,
+};
+
+struct AtomicOpInfo
+{
+    TypeId atomicType = kErrorType;
+    AtomicOrder order = AtomicOrder::SeqCst;
+    AtomicOrder failOrder = AtomicOrder::Relaxed;
+};
+
+struct ScopeStmtInfo
+{
+    uint32_t handleLocalId = 0;
+};
+
+struct ScopeSpawnInfo
+{
+    uint32_t scopeHandleLocalId = 0;
+    TypeId taskType = kErrorType;
+    TypeId fnType = kErrorType;
+    NodeId fnArgExpr = kInvalidNode;
+    uint32_t directLambdaId = std::numeric_limits<uint32_t>::max();
+};
+
+struct WeakStmtInfo
+{
+    TypeId weakLockType = kErrorType;
+    uint32_t dataLocalId = 0;
+};
+
+struct TableEachColInfo
+{
+    uint32_t colIndex = 0;
+    bool isInout = false;
+};
+
+struct TableEachInfo
+{
+    TypeId tableType = kErrorType;
+    TypeId fnType = kErrorType;
+    NodeId tableExpr = kInvalidNode;
+    NodeId lambdaExpr = kInvalidNode;
+    std::vector<TableEachColInfo> cols;
+    bool isPar = false;
+    bool anyMutCol = false;
 };
 
 struct SemaResult
@@ -239,10 +304,17 @@ struct SemaResult
     std::vector<CapCallInfo> capCalls; // Indexed by nodeTargets when TargetKind::CapCall.
     std::vector<CatchInfo> catches; // Indexed by nodeTargets on CatchExpr nodes.
     std::vector<LambdaInfo> lambdas; // Indexed by nodeTargets when TargetKind::Lambda.
+    std::vector<AtomicOpInfo> atomicOps; // Indexed by nodeTargets for Atomic* ops.
+    std::vector<ScopeStmtInfo> scopeStmts; // Indexed by nodeTargets on ScopeStmt nodes.
+    std::vector<ScopeSpawnInfo> scopeSpawns; // Indexed by nodeTargets when TargetKind::ScopeSpawn.
+    std::vector<WeakStmtInfo> weakStmts; // Indexed by nodeTargets on WeakStmt nodes.
+    std::vector<TableEachInfo> tableEaches; // Indexed by nodeTargets for TableEach / TableParEach.
     std::vector<TestDeclInfo> tests;
     std::vector<std::string> externLinkLibs;
     std::vector<uint32_t> coercedFnValues; // Unique fnIdx values coerced to FnType.
     std::unordered_map<NodeId, TypeId> fallibleErrTypes; // Error type produced by a fallible CallExpr.
+    bool usesAtomics = false;
+    bool usesConcurrency = false;
 
     std::unordered_map<SymId, uint32_t> fnByName;
     std::unordered_map<SymId, TypeId> typeByName;

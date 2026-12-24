@@ -101,7 +101,7 @@ bool isPlainImpl(const TypePool& pool, TypeId id, std::unordered_set<TypeId>& ac
         return isPlainImpl(pool, pool.distinctInfo(id).underlying, active);
     case TypeKind::Struct: {
         const auto& s = pool.structInfo(id);
-        if (!s.isFlat || s.isLinear) {
+        if (!s.isFlat || s.isLinear || s.isThreadConfined) {
             return false;
         }
         for (const auto& f : s.fields) {
@@ -157,6 +157,10 @@ bool isPlainImpl(const TypePool& pool, TypeId id, std::unordered_set<TypeId>& ac
     case TypeKind::CStr:
     case TypeKind::CapHandler:
     case TypeKind::FnType:
+    case TypeKind::Atomic:
+    case TypeKind::WeakLock:
+    case TypeKind::ScopeHandle:
+    case TypeKind::Task:
         return false;
     case TypeKind::ErrorUnion:
         for (TypeId v : pool.errorUnionInfo(id).variants) {
@@ -181,6 +185,8 @@ bool isViewImpl(const TypePool& pool, TypeId id, std::unordered_set<TypeId>& act
     case TypeKind::ErrorTrace:
     case TypeKind::CStr:
     case TypeKind::CapHandler:
+    case TypeKind::ScopeHandle:
+    case TypeKind::Task:
         return true;
     case TypeKind::FnType: {
         const ClosureKind ck = pool.fnTypeInfo(id).kind;
@@ -295,6 +301,7 @@ bool needsDropImpl(const TypePool& pool, TypeId id, std::unordered_set<TypeId>& 
     case TypeKind::Distinct:
         return needsDropImpl(pool, pool.distinctInfo(id).underlying, active);
     case TypeKind::Table:
+    case TypeKind::WeakLock:
         return true;
     case TypeKind::TableRow: {
         const auto& ti = pool.tableInfo(pool.tableRowTarget(id));
@@ -346,6 +353,309 @@ bool needsDropImpl(const TypePool& pool, TypeId id, std::unordered_set<TypeId>& 
     default:
         return false;
     }
+}
+
+bool isInteriorMutImpl(const TypePool& pool, TypeId id, std::unordered_set<TypeId>& active)
+{
+    if (!active.insert(id).second) {
+        return false;
+    }
+    const ScopedVisit guard{active, id};
+    switch (pool.kindOf(id)) {
+    case TypeKind::Atomic:
+    case TypeKind::WeakLock:
+        return true;
+    case TypeKind::Distinct:
+        return isInteriorMutImpl(pool, pool.distinctInfo(id).underlying, active);
+    case TypeKind::Struct:
+        for (const auto& f : pool.structInfo(id).fields) {
+            if (isInteriorMutImpl(pool, f.type, active)) {
+                return true;
+            }
+        }
+        return false;
+    case TypeKind::Enum:
+        for (const auto& v : pool.enumInfo(id).variants) {
+            for (TypeId pt : v.payloads) {
+                if (isInteriorMutImpl(pool, pt, active)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    case TypeKind::Tuple:
+        for (TypeId elem : pool.tupleInfo(id).elems) {
+            if (isInteriorMutImpl(pool, elem, active)) {
+                return true;
+            }
+        }
+        return false;
+    case TypeKind::Array:
+        return isInteriorMutImpl(pool, pool.arrayInfo(id).elem, active);
+    case TypeKind::Option:
+        return isInteriorMutImpl(pool, pool.optionInfo(id).inner, active);
+    case TypeKind::ErrorUnion:
+        for (TypeId v : pool.errorUnionInfo(id).variants) {
+            if (isInteriorMutImpl(pool, v, active)) {
+                return true;
+            }
+        }
+        return false;
+    case TypeKind::Table: {
+        const auto& ti = pool.tableInfo(id);
+        for (const auto& c : ti.cols) {
+            if (isInteriorMutImpl(pool, c.type, active)) {
+                return true;
+            }
+        }
+        return false;
+    }
+    case TypeKind::TableRow: {
+        const auto& ti = pool.tableInfo(pool.tableRowTarget(id));
+        for (const auto& c : ti.cols) {
+            if (isInteriorMutImpl(pool, c.type, active)) {
+                return true;
+            }
+        }
+        return false;
+    }
+    default:
+        return false;
+    }
+}
+
+bool isSendImpl(const TypePool& pool, TypeId id, std::unordered_set<TypeId>& active)
+{
+    if (!active.insert(id).second) {
+        return true;
+    }
+    const ScopedVisit guard{active, id};
+    switch (pool.kindOf(id)) {
+    case TypeKind::Error:
+    case TypeKind::Unit:
+    case TypeKind::Bool:
+    case TypeKind::Never:
+    case TypeKind::I8:
+    case TypeKind::I16:
+    case TypeKind::I32:
+    case TypeKind::I64:
+    case TypeKind::ISize:
+    case TypeKind::U8:
+    case TypeKind::U16:
+    case TypeKind::U32:
+    case TypeKind::U64:
+    case TypeKind::USize:
+    case TypeKind::F32:
+    case TypeKind::F64:
+    case TypeKind::U16Le:
+    case TypeKind::U32Le:
+    case TypeKind::U64Le:
+    case TypeKind::U16Be:
+    case TypeKind::U32Be:
+    case TypeKind::U64Be:
+    case TypeKind::I16Le:
+    case TypeKind::I32Le:
+    case TypeKind::I64Le:
+    case TypeKind::I16Be:
+    case TypeKind::I32Be:
+    case TypeKind::I64Be:
+    case TypeKind::BitUInt:
+    case TypeKind::SimdVec:
+    case TypeKind::Atomic:
+        return true;
+    case TypeKind::Str:
+    case TypeKind::ViewSlice:
+    case TypeKind::ErrorTrace:
+    case TypeKind::CStr:
+    case TypeKind::CapHandler:
+    case TypeKind::FnType:
+    case TypeKind::ScopeHandle:
+    case TypeKind::Task:
+        return false;
+    case TypeKind::WeakLock: {
+        const TypeId inner = pool.weakLockInfo(id).inner;
+        return !pool.isView(inner) && isSendImpl(pool, inner, active);
+    }
+    case TypeKind::Distinct:
+        return isSendImpl(pool, pool.distinctInfo(id).underlying, active);
+    case TypeKind::Struct: {
+        const auto& s = pool.structInfo(id);
+        if (s.isView || s.isThreadConfined) {
+            return false;
+        }
+        for (const auto& f : s.fields) {
+            if (!isSendImpl(pool, f.type, active)) {
+                return false;
+            }
+        }
+        return true;
+    }
+    case TypeKind::Enum:
+        for (const auto& v : pool.enumInfo(id).variants) {
+            for (TypeId pt : v.payloads) {
+                if (!isSendImpl(pool, pt, active)) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    case TypeKind::Table: {
+        const auto& ti = pool.tableInfo(id);
+        for (const auto& c : ti.cols) {
+            if (!isSendImpl(pool, c.type, active)) {
+                return false;
+            }
+        }
+        return true;
+    }
+    case TypeKind::TableRow: {
+        const auto& ti = pool.tableInfo(pool.tableRowTarget(id));
+        for (const auto& c : ti.cols) {
+            if (!isSendImpl(pool, c.type, active)) {
+                return false;
+            }
+        }
+        return true;
+    }
+    case TypeKind::Tuple:
+        for (TypeId elem : pool.tupleInfo(id).elems) {
+            if (!isSendImpl(pool, elem, active)) {
+                return false;
+            }
+        }
+        return true;
+    case TypeKind::Array:
+        return isSendImpl(pool, pool.arrayInfo(id).elem, active);
+    case TypeKind::Option:
+        return isSendImpl(pool, pool.optionInfo(id).inner, active);
+    case TypeKind::ErrorUnion:
+        for (TypeId v : pool.errorUnionInfo(id).variants) {
+            if (!isSendImpl(pool, v, active)) {
+                return false;
+            }
+        }
+        return true;
+    }
+    return false;
+}
+
+bool isShareImpl(const TypePool& pool, TypeId id, std::unordered_set<TypeId>& active)
+{
+    if (!active.insert(id).second) {
+        return true;
+    }
+    const ScopedVisit guard{active, id};
+    switch (pool.kindOf(id)) {
+    case TypeKind::Error:
+    case TypeKind::Unit:
+    case TypeKind::Bool:
+    case TypeKind::Never:
+    case TypeKind::I8:
+    case TypeKind::I16:
+    case TypeKind::I32:
+    case TypeKind::I64:
+    case TypeKind::ISize:
+    case TypeKind::U8:
+    case TypeKind::U16:
+    case TypeKind::U32:
+    case TypeKind::U64:
+    case TypeKind::USize:
+    case TypeKind::F32:
+    case TypeKind::F64:
+    case TypeKind::Str:
+    case TypeKind::U16Le:
+    case TypeKind::U32Le:
+    case TypeKind::U64Le:
+    case TypeKind::U16Be:
+    case TypeKind::U32Be:
+    case TypeKind::U64Be:
+    case TypeKind::I16Le:
+    case TypeKind::I32Le:
+    case TypeKind::I64Le:
+    case TypeKind::I16Be:
+    case TypeKind::I32Be:
+    case TypeKind::I64Be:
+    case TypeKind::BitUInt:
+    case TypeKind::SimdVec:
+    case TypeKind::Atomic:
+        return true;
+    case TypeKind::WeakLock: {
+        const TypeId inner = pool.weakLockInfo(id).inner;
+        return !pool.isView(inner) && pool.isSend(inner);
+    }
+    case TypeKind::ViewSlice: {
+        const auto& vs = pool.viewSliceInfo(id);
+        return !vs.isMut && isShareImpl(pool, vs.elem, active);
+    }
+    case TypeKind::FnType:
+        return pool.fnTypeInfo(id).kind == ClosureKind::ParFn;
+    case TypeKind::ErrorTrace:
+    case TypeKind::CStr:
+    case TypeKind::CapHandler:
+    case TypeKind::ScopeHandle:
+    case TypeKind::Task:
+        return false;
+    case TypeKind::Distinct:
+        return isShareImpl(pool, pool.distinctInfo(id).underlying, active);
+    case TypeKind::Struct: {
+        const auto& s = pool.structInfo(id);
+        if (s.isThreadConfined) {
+            return false;
+        }
+        for (const auto& f : s.fields) {
+            if (!isShareImpl(pool, f.type, active)) {
+                return false;
+            }
+        }
+        return true;
+    }
+    case TypeKind::Enum:
+        for (const auto& v : pool.enumInfo(id).variants) {
+            for (TypeId pt : v.payloads) {
+                if (!isShareImpl(pool, pt, active)) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    case TypeKind::Table: {
+        const auto& ti = pool.tableInfo(id);
+        for (const auto& c : ti.cols) {
+            if (!isShareImpl(pool, c.type, active)) {
+                return false;
+            }
+        }
+        return true;
+    }
+    case TypeKind::TableRow: {
+        const auto& ti = pool.tableInfo(pool.tableRowTarget(id));
+        for (const auto& c : ti.cols) {
+            if (!isShareImpl(pool, c.type, active)) {
+                return false;
+            }
+        }
+        return true;
+    }
+    case TypeKind::Tuple:
+        for (TypeId elem : pool.tupleInfo(id).elems) {
+            if (!isShareImpl(pool, elem, active)) {
+                return false;
+            }
+        }
+        return true;
+    case TypeKind::Array:
+        return isShareImpl(pool, pool.arrayInfo(id).elem, active);
+    case TypeKind::Option:
+        return isShareImpl(pool, pool.optionInfo(id).inner, active);
+    case TypeKind::ErrorUnion:
+        for (TypeId v : pool.errorUnionInfo(id).variants) {
+            if (!isShareImpl(pool, v, active)) {
+                return false;
+            }
+        }
+        return true;
+    }
+    return false;
 }
 
 uint64_t simdElemSize(TypeKind k)
@@ -1009,6 +1319,7 @@ TypePool::TypePool()
     pushType(TypeKind::I64Be); // 28
     pushType(TypeKind::ErrorTrace); // 29
     pushType(TypeKind::CStr); // 30
+    pushType(TypeKind::ScopeHandle); // 31
 }
 
 TypeId TypePool::pushType(TypeKind kind, uint32_t payloadIdx)
@@ -1250,6 +1561,44 @@ bool TypePool::needsDrop(TypeId id) const
     return needsDropImpl(*this, id, visited);
 }
 
+bool TypePool::isValidAtomicElem(TypeId id) const
+{
+    switch (kindOf(id)) {
+    case TypeKind::Bool:
+    case TypeKind::I8:
+    case TypeKind::I16:
+    case TypeKind::I32:
+    case TypeKind::I64:
+    case TypeKind::ISize:
+    case TypeKind::U8:
+    case TypeKind::U16:
+    case TypeKind::U32:
+    case TypeKind::U64:
+    case TypeKind::USize:
+        return true;
+    default:
+        return false;
+    }
+}
+
+bool TypePool::isInteriorMut(TypeId id) const
+{
+    std::unordered_set<TypeId> visited;
+    return isInteriorMutImpl(*this, id, visited);
+}
+
+bool TypePool::isSend(TypeId id) const
+{
+    std::unordered_set<TypeId> visited;
+    return isSendImpl(*this, id, visited);
+}
+
+bool TypePool::isShare(TypeId id) const
+{
+    std::unordered_set<TypeId> visited;
+    return isShareImpl(*this, id, visited);
+}
+
 TypeLayout TypePool::layoutOf(TypeId id) const
 {
     std::unordered_set<TypeId> visited;
@@ -1480,6 +1829,16 @@ uint64_t TypePool::abiHashOf(TypeId id, const StringPool& strings) const
             self(self, f.errorType);
             break;
         }
+        case TypeKind::Atomic:
+            self(self, atomicInfo(tid).elem);
+            break;
+        case TypeKind::WeakLock:
+            self(self, weakLockInfo(tid).inner);
+            break;
+        case TypeKind::Task:
+            self(self, taskInfo(tid).ret);
+            self(self, taskInfo(tid).err);
+            break;
         default:
             break;
         }
@@ -1510,6 +1869,12 @@ bool TypePool::satisfiesBound(TypeId id, std::string_view boundName) const
     }
     if (boundName == "Flat") {
         return isFlat(id);
+    }
+    if (boundName == "Send") {
+        return isSend(id);
+    }
+    if (boundName == "Share") {
+        return isShare(id);
     }
     return false;
 }
@@ -1711,6 +2076,49 @@ TypeId TypePool::internSimdVec(TypeId elem, uint32_t lanes)
     return id;
 }
 
+TypeId TypePool::internAtomic(TypeId elem)
+{
+    for (TypeId tid : m_atomicTypes) {
+        if (m_atomics[m_payload[tid]].elem == elem) {
+            return tid;
+        }
+    }
+    const auto idx = static_cast<uint32_t>(m_atomics.size());
+    m_atomics.push_back(AtomicInfo{elem});
+    const TypeId id = pushType(TypeKind::Atomic, idx);
+    m_atomicTypes.push_back(id);
+    return id;
+}
+
+TypeId TypePool::internWeakLock(TypeId inner)
+{
+    for (TypeId tid : m_weakLockTypes) {
+        if (m_weakLocks[m_payload[tid]].inner == inner) {
+            return tid;
+        }
+    }
+    const auto idx = static_cast<uint32_t>(m_weakLocks.size());
+    m_weakLocks.push_back(WeakLockInfo{inner});
+    const TypeId id = pushType(TypeKind::WeakLock, idx);
+    m_weakLockTypes.push_back(id);
+    return id;
+}
+
+TypeId TypePool::internTask(TypeId ret, TypeId err)
+{
+    for (TypeId tid : m_taskTypes) {
+        const auto& ti = m_tasks[m_payload[tid]];
+        if (ti.ret == ret && ti.err == err) {
+            return tid;
+        }
+    }
+    const auto idx = static_cast<uint32_t>(m_tasks.size());
+    m_tasks.push_back(TaskInfo{ret, err});
+    const TypeId id = pushType(TypeKind::Task, idx);
+    m_taskTypes.push_back(id);
+    return id;
+}
+
 StructInfo& TypePool::structInfo(TypeId id)
 {
     assert(kindOf(id) == TypeKind::Struct);
@@ -1817,6 +2225,24 @@ const SimdVecInfo& TypePool::simdVecInfo(TypeId id) const
 {
     assert(kindOf(id) == TypeKind::SimdVec);
     return m_simdVecs[m_payload[id]];
+}
+
+const AtomicInfo& TypePool::atomicInfo(TypeId id) const
+{
+    assert(kindOf(id) == TypeKind::Atomic);
+    return m_atomics[m_payload[id]];
+}
+
+const WeakLockInfo& TypePool::weakLockInfo(TypeId id) const
+{
+    assert(kindOf(id) == TypeKind::WeakLock);
+    return m_weakLocks[m_payload[id]];
+}
+
+const TaskInfo& TypePool::taskInfo(TypeId id) const
+{
+    assert(kindOf(id) == TypeKind::Task);
+    return m_tasks[m_payload[id]];
 }
 
 std::string TypePool::format(TypeId id, const StringPool& strings) const
@@ -1991,6 +2417,20 @@ std::string TypePool::format(TypeId id, const StringPool& strings) const
     case TypeKind::SimdVec: {
         const auto& sv = simdVecInfo(id);
         return "vec[" + format(sv.elem, strings) + ", " + std::to_string(sv.lanes) + "]";
+    }
+    case TypeKind::Atomic:
+        return "Atomic[" + format(atomicInfo(id).elem, strings) + "]";
+    case TypeKind::WeakLock:
+        return "WeakLock[" + format(weakLockInfo(id).inner, strings) + "]";
+    case TypeKind::ScopeHandle:
+        return "ScopeHandle";
+    case TypeKind::Task: {
+        const auto& ti = taskInfo(id);
+        std::string out = "Task[" + format(ti.ret, strings) + "]";
+        if (ti.err != kErrorType) {
+            out += " fails " + format(ti.err, strings);
+        }
+        return out;
     }
     }
     return "<unknown>";

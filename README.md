@@ -10,8 +10,8 @@ language specification.
 ## Features
 
 - The Stage 0 compiler lexes, parses, type-checks and compiles Stria programs to ISO C11 (`emit-c`, `build`, `run` and `test`). It supports multi-module projects with `stria.toml`, `import`, `pub` visibility, `[[dep_rules]]`, `std/` library modules and quarantined `ffi_modules`.
-- The semantic checker enforces explicit casts, immutability, explicit `inout` borrows, aliasing checks, affine moves, exhaustive `match` and `linear` must-consume rules. It also checks generics, structural bounds, `distinct`, `..zeroed`, endian and bit-width integers, `fails` errors, `needs`/`with` capabilities and non-escaping closures. It validates `@extern("C")` FFI, struct layout attributes (`@flat`, `@zero_pad`, `@packed`, `@layout`, `@repr(C)`, `@align`, `@abi_hash`), `static_assert` and SIMD `vec[T, N]`.
-- The ISO C11 emitter generates checked trapping integer arithmetic, wrapping and saturating operators, 64-byte aligned SoA `table` columns and LIFO `defer`/`errdefer`. It also emits lifted closures, `ErrorTrace` stacks, capability dispatch, bit-packed helpers, `_Static_assert` checks, SIMD helpers and isolated `stria test` runners.
+- The semantic checker enforces explicit casts, immutability, explicit `inout` borrows, aliasing checks, affine moves, exhaustive `match` and `linear` must-consume rules. It checks generics, structural bounds (`Plain`, `BitValid`, `ZeroValid`, `ArenaSafe`, `Flat`), `distinct`, `..zeroed`, endian and bit-width integers, `fails` errors, `needs`/`with` capabilities and non-escaping closures. It validates `@extern("C")` FFI, layout attributes (`@flat`, `@zero_pad`, `@packed`, `@layout`, `@repr(C)`, `@align`, `@abi_hash`), `static_assert` and SIMD `vec[T, N]`. It also checks structured concurrency (`scope`, `Scope.spawn`, `Task.join`), `Send`/`Share` bounds, `@thread_confined`, `Table.each`, `Table.par_each`, `independent for`, `Atomic[T]` and `WeakLock[T]`.
+- The ISO C11 emitter generates checked trapping integer arithmetic, wrapping and saturating operators, 64-byte aligned SoA `table` columns and LIFO `defer`/`errdefer`. It also emits lifted closures, `ErrorTrace` stacks, capability dispatch, bit-packed helpers, `_Static_assert` checks, SIMD helpers and isolated `stria test` runners. For concurrency, it emits C11 `<stdatomic.h>` operations, `pthread` mutex locks, structured `scope` cleanup and parallel `Table.par_each` workers.
 - The `stria check --json` command emits structured diagnostics with exact byte spans, hints and machine-applicable edits.
 - The specification defines generational `Id[T]` handles, non-escaping `view` types, `Scratch` arenas, structured concurrency and quarantined C and C++ FFI.
 
@@ -36,8 +36,10 @@ Run the CLI from `build/`:
 ./build/stria run examples/errors_caps_linear.stria
 ./build/stria run examples/closures_ffi_std.stria
 ./build/stria run examples/layouts_simd.stria
+./build/stria run examples/concurrency.stria
 ./build/stria test examples/closures_ffi_std.stria
 ./build/stria test examples/layouts_simd.stria
+./build/stria test examples/concurrency.stria
 ./build/stria test std/core.stria
 ./build/stria run examples/project
 ./build/stria dump-ast examples/hello.stria
