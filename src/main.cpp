@@ -5,8 +5,10 @@
 #include "Diag.h"
 #include "EmitC.h"
 #include "Lexer.h"
+#include "McpServer.h"
 #include "ModuleGraph.h"
 #include "Parser.h"
+#include "Query.h"
 #include "Sema.h"
 #include "Source.h"
 
@@ -123,6 +125,15 @@ void printUsage()
               << "  stria run <file.stria | dir | stria.toml> [--cc <compiler>]\n"
               << "  stria test <file.stria | dir | stria.toml> [--filter <substr>] [--no-tests=error|ok|warn] [--cc "
                  "<compiler>] [--json]\n"
+              << "  stria query symbols <path> [--module <mod>] [--filter <substr>] [--json]\n"
+              << "  stria query type <path> <name> [--module <mod>] [--json]\n"
+              << "  stria query layout <path> <TypeName> [--module <mod>] [--json]\n"
+              << "  stria query cap-trace <path> <fn_name> [--cap <CapName>] [--module <mod>] [--json]\n"
+              << "  stria query c <path_or_header> [--filter <substr>] [--include-dir <dir>] [--define <K=V>] "
+                 "[--json]\n"
+              << "  stria query cpp <path_or_header> [--std <c++23|c++20>] [--filter <substr>] [--include-dir <dir>] "
+                 "[--define <K=V>] [--json]\n"
+              << "  stria mcp\n"
               << "  stria dump-ast <file.stria>\n"
               << "  stria --version\n";
 }
@@ -764,6 +775,215 @@ int main(int argc, char** argv)
             return 1;
         }
         return runRc;
+    }
+
+    if (cmd == "query") {
+        auto emitCliError = [](bool jsonMode, std::string_view msg) -> int {
+            if (jsonMode) {
+                std::string out = "{\"ok\":false,\"error\":";
+                Stria::appendJsonString(out, msg);
+                out += "}\n";
+                std::cout << out;
+            } else {
+                std::cerr << "stria query: " << msg << '\n';
+            }
+            return 1;
+        };
+
+        bool anyJsonFlag = false;
+        for (int i = 2; i < argc; ++i) {
+            if (std::string_view(argv[i]) == "--json") {
+                anyJsonFlag = true;
+                break;
+            }
+        }
+        if (argc < 3) {
+            return emitCliError(anyJsonFlag, "expected subcommand (symbols, type, layout, cap-trace, c, cpp)");
+        }
+
+        const std::string_view sub = argv[2];
+        if (sub != "symbols" && sub != "type" && sub != "layout" && sub != "cap-trace" && sub != "c" && sub != "cpp") {
+            return emitCliError(anyJsonFlag, "unknown query subcommand '" + std::string(sub) + "'");
+        }
+
+        const bool allowModule = (sub == "symbols" || sub == "type" || sub == "layout" || sub == "cap-trace");
+        const bool allowFilter = (sub == "symbols" || sub == "c" || sub == "cpp");
+        const bool allowCap = (sub == "cap-trace");
+        const bool allowStd = (sub == "cpp");
+        const bool allowHeaderFlags = (sub == "c" || sub == "cpp");
+
+        bool jsonMode = false;
+        std::string moduleFilter;
+        std::string nameFilter;
+        std::string capFilter;
+        std::string cppStd = "c++23";
+        std::vector<std::string> includeDirs;
+        std::vector<std::string> defines;
+        std::vector<std::string> positional;
+
+        auto takeOptVal = [&](int& idx, std::string_view flag, std::string& dst) -> bool {
+            if (idx + 1 >= argc) {
+                return false;
+            }
+            dst = argv[++idx];
+            (void)flag;
+            return true;
+        };
+
+        auto rejectFlagForSub = [&](std::string_view flag) -> int {
+            return emitCliError(anyJsonFlag,
+                                "flag '" + std::string(flag) + "' is not valid for 'stria query " + std::string(sub)
+                                    + "'");
+        };
+
+        for (int i = 3; i < argc; ++i) {
+            const std::string_view arg = argv[i];
+            if (arg == "--json") {
+                jsonMode = true;
+            } else if (arg == "--module") {
+                if (!allowModule) {
+                    return rejectFlagForSub("--module");
+                }
+                if (!takeOptVal(i, arg, moduleFilter)) {
+                    return emitCliError(anyJsonFlag, "missing value for '--module'");
+                }
+            } else if (arg.starts_with("--module=")) {
+                if (!allowModule) {
+                    return rejectFlagForSub("--module");
+                }
+                moduleFilter = std::string(arg.substr(9));
+            } else if (arg == "--filter") {
+                if (!allowFilter) {
+                    return rejectFlagForSub("--filter");
+                }
+                if (!takeOptVal(i, arg, nameFilter)) {
+                    return emitCliError(anyJsonFlag, "missing value for '--filter'");
+                }
+            } else if (arg.starts_with("--filter=")) {
+                if (!allowFilter) {
+                    return rejectFlagForSub("--filter");
+                }
+                nameFilter = std::string(arg.substr(9));
+            } else if (arg == "--cap") {
+                if (!allowCap) {
+                    return rejectFlagForSub("--cap");
+                }
+                if (!takeOptVal(i, arg, capFilter)) {
+                    return emitCliError(anyJsonFlag, "missing value for '--cap'");
+                }
+            } else if (arg.starts_with("--cap=")) {
+                if (!allowCap) {
+                    return rejectFlagForSub("--cap");
+                }
+                capFilter = std::string(arg.substr(6));
+            } else if (arg == "--std") {
+                if (!allowStd) {
+                    return rejectFlagForSub("--std");
+                }
+                if (!takeOptVal(i, arg, cppStd)) {
+                    return emitCliError(anyJsonFlag, "missing value for '--std'");
+                }
+            } else if (arg.starts_with("--std=")) {
+                if (!allowStd) {
+                    return rejectFlagForSub("--std");
+                }
+                cppStd = std::string(arg.substr(6));
+            } else if (arg == "--include-dir") {
+                if (!allowHeaderFlags) {
+                    return rejectFlagForSub("--include-dir");
+                }
+                std::string val;
+                if (!takeOptVal(i, arg, val)) {
+                    return emitCliError(anyJsonFlag, "missing value for '--include-dir'");
+                }
+                includeDirs.push_back(std::move(val));
+            } else if (arg.starts_with("--include-dir=")) {
+                if (!allowHeaderFlags) {
+                    return rejectFlagForSub("--include-dir");
+                }
+                includeDirs.emplace_back(arg.substr(14));
+            } else if (arg == "--define") {
+                if (!allowHeaderFlags) {
+                    return rejectFlagForSub("--define");
+                }
+                std::string val;
+                if (!takeOptVal(i, arg, val)) {
+                    return emitCliError(anyJsonFlag, "missing value for '--define'");
+                }
+                defines.push_back(std::move(val));
+            } else if (arg.starts_with("--define=")) {
+                if (!allowHeaderFlags) {
+                    return rejectFlagForSub("--define");
+                }
+                defines.emplace_back(arg.substr(9));
+            } else if (arg.starts_with("-")) {
+                return emitCliError(anyJsonFlag, "unknown flag '" + std::string(arg) + "'");
+            } else {
+                positional.emplace_back(arg);
+            }
+        }
+
+        auto finishQuery = [&](const Stria::QueryResult& res) -> int {
+            if (jsonMode) {
+                std::cout << res.json;
+            } else if (res.ok) {
+                std::cout << res.human;
+            } else {
+                std::cerr << res.human;
+            }
+            return res.ok ? 0 : 1;
+        };
+
+        if (sub == "symbols") {
+            if (positional.size() != 1) {
+                return emitCliError(anyJsonFlag, "expected: stria query symbols <path>");
+            }
+            return finishQuery(
+                Stria::querySymbols(Stria::SymbolsQueryOptions{positional[0], moduleFilter, nameFilter}));
+        }
+        if (sub == "type") {
+            if (positional.size() != 2) {
+                return emitCliError(anyJsonFlag, "expected: stria query type <path> <name>");
+            }
+            return finishQuery(Stria::queryType(Stria::TypeQueryOptions{positional[0], positional[1], moduleFilter}));
+        }
+        if (sub == "layout") {
+            if (positional.size() != 2) {
+                return emitCliError(anyJsonFlag, "expected: stria query layout <path> <TypeName>");
+            }
+            return finishQuery(
+                Stria::queryLayout(Stria::LayoutQueryOptions{positional[0], positional[1], moduleFilter}));
+        }
+        if (sub == "cap-trace") {
+            if (positional.size() != 2) {
+                return emitCliError(anyJsonFlag, "expected: stria query cap-trace <path> <fn_name>");
+            }
+            return finishQuery(Stria::queryCapTrace(
+                Stria::CapTraceQueryOptions{positional[0], positional[1], capFilter, moduleFilter}));
+        }
+        if (sub == "c" || sub == "cpp") {
+            if (positional.size() != 1) {
+                return emitCliError(anyJsonFlag, "expected: stria query " + std::string(sub) + " <path_or_header>");
+            }
+            Stria::HeaderQueryOptions hopts;
+            hopts.lang = (sub == "cpp") ? Stria::CIndexLang::Cpp : Stria::CIndexLang::C;
+            hopts.path = positional[0];
+            hopts.cppStd = cppStd;
+            hopts.filter = nameFilter;
+            hopts.includeDirs = std::move(includeDirs);
+            hopts.defines = std::move(defines);
+            return finishQuery(Stria::queryHeader(hopts));
+        }
+
+        return emitCliError(anyJsonFlag, "unknown query subcommand '" + std::string(sub) + "'");
+    }
+
+    if (cmd == "mcp") {
+        if (argc > 2) {
+            std::cerr << "stria mcp: unexpected argument '" << argv[2] << "'\n";
+            return 1;
+        }
+        return Stria::runMcpServer(std::cin, std::cout);
     }
 
     if (cmd == "dump-ast") {

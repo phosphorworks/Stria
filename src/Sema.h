@@ -139,6 +139,24 @@ struct CapInfo
     std::vector<CapMethodInfo> methods;
 };
 
+struct CapsetDeclInfo
+{
+    SymId name = kInvalidSym;
+    NodeId declNode = kInvalidNode;
+    uint32_t moduleId = 0;
+    bool isPub = false;
+    std::vector<CapId> caps;
+};
+
+struct TypeAliasInfo
+{
+    SymId name = kInvalidSym;
+    NodeId declNode = kInvalidNode;
+    uint32_t moduleId = 0;
+    bool isPub = false;
+    TypeId target = kErrorType;
+};
+
 struct CapCallInfo
 {
     CapId capId = 0;
@@ -386,6 +404,8 @@ struct SemaResult
     std::vector<uint64_t> constParamValues; // Indexed by nodeTargets when TargetKind::ConstParam.
     std::vector<uint64_t> constBuiltinValues; // Indexed by nodeTargets for offset_of / abi_hash.
     std::vector<CapInfo> caps; // Built-in caps 0..7 followed by user-defined caps.
+    std::vector<CapsetDeclInfo> capsets;
+    std::vector<TypeAliasInfo> typeAliases;
     std::vector<CapCallInfo> capCalls; // Indexed by nodeTargets when TargetKind::CapCall.
     std::vector<CatchInfo> catches; // Indexed by nodeTargets on CatchExpr nodes.
     std::vector<LambdaInfo> lambdas; // Indexed by nodeTargets when TargetKind::Lambda.
