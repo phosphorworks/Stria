@@ -30,7 +30,7 @@ namespace Stria {
 
 namespace {
 
-constexpr const char* kCidxMagic = "STRIA_CIDX_V3";
+constexpr const char* kCidxMagic = "STRIA_CIDX_V4";
 std::atomic<uint64_t> g_cidxTmpSeq{0};
 
 bool isSafeCachedIdent(std::string_view s, bool allowEmpty = false, bool allowQualified = false)
@@ -273,16 +273,17 @@ std::string serializeTypeRef(const CTypeRef& t)
     std::ostringstream oss;
     oss << static_cast<unsigned>(t.kind) << ',' << static_cast<unsigned>(t.pointerDepth) << ',' << (t.isConst ? 1 : 0)
         << ',' << (t.isArray ? 1 : 0) << ',' << t.arrayLen << ',' << (t.isStdStringView ? 1 : 0) << ','
-        << (t.isStdSpan ? 1 : 0) << ',' << (t.isSpanConst ? 1 : 0) << ',' << (t.isRef ? 1 : 0) << ',' << t.name;
+        << (t.isStdSpan ? 1 : 0) << ',' << (t.isSpanConst ? 1 : 0) << ',' << (t.isRef ? 1 : 0) << ','
+        << (t.isPlainChar ? 1 : 0) << ',' << t.name;
     return oss.str();
 }
 
 bool deserializeTypeRef(std::string_view s, CTypeRef& out)
 {
     out = CTypeRef{};
-    uint64_t vals[9] = {};
+    uint64_t vals[10] = {};
     size_t pos = 0;
-    for (int i = 0; i < 9; ++i) {
+    for (int i = 0; i < 10; ++i) {
         const size_t comma = s.find(',', pos);
         if (comma == std::string_view::npos) {
             return false;
@@ -306,6 +307,7 @@ bool deserializeTypeRef(std::string_view s, CTypeRef& out)
     out.isStdSpan = vals[6] != 0;
     out.isSpanConst = vals[7] != 0;
     out.isRef = vals[8] != 0;
+    out.isPlainChar = vals[9] != 0;
     out.name = std::string(s.substr(pos));
     if (!isSafeCachedIdent(out.name, /*allowEmpty=*/true, /*allowQualified=*/true)) {
         return false;
@@ -2272,6 +2274,7 @@ private:
         out = CTypeRef{};
         bool isConst = false;
         bool isUnsigned = false;
+        bool isSigned = false;
         bool isShort = false;
         int longCount = 0;
         bool sawIntKw = false;
@@ -2290,6 +2293,7 @@ private:
                 sawIntKw = true;
                 sawBase = true;
             } else if (matchWord("signed")) {
+                isSigned = true;
                 sawIntKw = true;
                 sawBase = true;
             } else if (matchWord("short")) {
@@ -2308,6 +2312,7 @@ private:
                     out.kind = CTypeRef::Kind::U8;
                 } else {
                     out.kind = CTypeRef::Kind::I8;
+                    out.isPlainChar = !isSigned;
                 }
                 sawBase = true;
                 break;

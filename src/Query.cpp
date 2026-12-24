@@ -389,7 +389,13 @@ std::string escapeConstString(std::string_view s)
             out += "\\0";
             break;
         default:
-            out.push_back(static_cast<char>(ch));
+            if (ch < 0x20U || ch >= 0x7FU) {
+                char esc[8];
+                std::snprintf(esc, sizeof(esc), "\\x%02x", static_cast<unsigned>(ch));
+                out += esc;
+            } else {
+                out.push_back(static_cast<char>(ch));
+            }
             break;
         }
     }

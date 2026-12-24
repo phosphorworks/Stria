@@ -30,6 +30,20 @@ bool isHexDigit(char c)
     return isDigit(c) || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
 }
 
+int hexDigitValue(char c)
+{
+    if (c >= '0' && c <= '9') {
+        return c - '0';
+    }
+    if (c >= 'a' && c <= 'f') {
+        return 10 + (c - 'a');
+    }
+    if (c >= 'A' && c <= 'F') {
+        return 10 + (c - 'A');
+    }
+    return -1;
+}
+
 enum class SuffixKind : uint8_t {
     Invalid,
     Int,
@@ -685,9 +699,33 @@ TokenPool lexFile(FileId fileId, const SourceManager& sources, StringPool& strin
         if (c == '"') {
             ++pos;
             bool closed = false;
+            bool badEscape = false;
+            uint32_t badEscOff = 0;
+            uint32_t badEscLen = 0;
             while (pos < n) {
                 if (src[pos] == '\\') {
                     if (pos + 1 < n && src[pos + 1] != '\n' && src[pos + 1] != '\r') {
+                        if (src[pos + 1] == 'x') {
+                            if (pos + 3 < n && isHexDigit(src[pos + 2]) && isHexDigit(src[pos + 3])) {
+                                pos += 4;
+                                continue;
+                            }
+                            if (!badEscape) {
+                                badEscape = true;
+                                badEscOff = pos;
+                                badEscLen = 2;
+                                if (pos + 2 < n && src[pos + 2] != '"' && src[pos + 2] != '\n'
+                                    && src[pos + 2] != '\r') {
+                                    ++badEscLen;
+                                    if (pos + 3 < n && src[pos + 3] != '"' && src[pos + 3] != '\n'
+                                        && src[pos + 3] != '\r') {
+                                        ++badEscLen;
+                                    }
+                                }
+                            }
+                            pos += 2;
+                            continue;
+                        }
                         pos += 2;
                         continue;
                     }
@@ -707,6 +745,12 @@ TokenPool lexFile(FileId fileId, const SourceManager& sources, StringPool& strin
             if (!closed) {
                 diags.error("E_LEX_UNTERMINATED_STRING", Span{fileId, start, pos - start},
                             "unterminated string literal");
+            }
+            if (badEscape) {
+                diags.error("E_LEX_INVALID_ESCAPE", Span{fileId, badEscOff, badEscLen},
+                            "invalid hex escape in string literal (expected \\xHH)");
+                pool.push(TokenKind::Invalid, start, pos - start, kInvalidSym, flagBits);
+                continue;
             }
             const std::string_view text(src.data() + start, pos - start);
             pool.push(TokenKind::StringLit, start, pos - start, strings.intern(text), flagBits);
@@ -940,6 +984,120 @@ TokenPool lexFile(FileId fileId, const SourceManager& sources, StringPool& strin
 
     pool.push(TokenKind::Eof, n, 0, kInvalidSym, sawNewline ? kTokFlagNewline : 0);
     return pool;
+}
+
+bool decodeByteLit(std::string_view raw, uint8_t& out)
+{
+    if (raw.size() < 3 || raw.front() != '\'' || raw.back() != '\'') {
+        return false;
+    }
+    if (raw[1] == '\\') {
+        if (raw.size() == 4) {
+            switch (raw[2]) {
+            case 'n':
+                out = static_cast<uint8_t>('\n');
+                return true;
+            case 'r':
+                out = static_cast<uint8_t>('\r');
+                return true;
+            case 't':
+                out = static_cast<uint8_t>('\t');
+                return true;
+            case '0':
+                out = 0U;
+                return true;
+            case '\\':
+                out = static_cast<uint8_t>('\\');
+                return true;
+            case '\'':
+                out = static_cast<uint8_t>('\'');
+                return true;
+            case '"':
+                out = static_cast<uint8_t>('"');
+                return true;
+            case 'x':
+                return false;
+            default:
+                out = static_cast<uint8_t>(raw[2]);
+                return true;
+            }
+        }
+        if (raw.size() == 6 && raw[2] == 'x') {
+            const int hi = hexDigitValue(raw[3]);
+            const int lo = hexDigitValue(raw[4]);
+            if (hi >= 0 && lo >= 0) {
+                out = static_cast<uint8_t>((hi << 4) | lo);
+                return true;
+            }
+        }
+        return false;
+    }
+    if (raw.size() == 3) {
+        out = static_cast<uint8_t>(raw[1]);
+        return true;
+    }
+    return false;
+}
+
+bool unquoteStringLit(std::string_view raw, std::string& out)
+{
+    if (raw.size() < 2 || raw.front() != '"' || raw.back() != '"') {
+        return false;
+    }
+    out.clear();
+    out.reserve(raw.size() - 2);
+    const size_t end = raw.size() - 1;
+    for (size_t i = 1; i < end; ++i) {
+        const char c = raw[i];
+        if (c == '\\') {
+            if (i + 1 >= end) {
+                return false;
+            }
+            const char next = raw[++i];
+            switch (next) {
+            case 'n':
+                out.push_back('\n');
+                break;
+            case 'r':
+                out.push_back('\r');
+                break;
+            case 't':
+                out.push_back('\t');
+                break;
+            case '\\':
+                out.push_back('\\');
+                break;
+            case '"':
+                out.push_back('"');
+                break;
+            case '\'':
+                out.push_back('\'');
+                break;
+            case '0':
+                out.push_back('\0');
+                break;
+            case 'x': {
+                if (i + 2 >= end) {
+                    return false;
+                }
+                const int hi = hexDigitValue(raw[i + 1]);
+                const int lo = hexDigitValue(raw[i + 2]);
+                if (hi < 0 || lo < 0) {
+                    return false;
+                }
+                out.push_back(static_cast<char>((hi << 4) | lo));
+                i += 2;
+                break;
+            }
+            default:
+                out.push_back(next);
+                break;
+            }
+        } else {
+            out.push_back(c);
+        }
+    }
+    return true;
 }
 
 } // namespace Stria

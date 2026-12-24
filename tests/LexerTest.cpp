@@ -179,4 +179,77 @@ TEST(LexerTest, StringPoolGrowsBeyondInitialCapacity)
     EXPECT_EQ(strings.intern("sym_399"), strings.intern("sym_399"));
 }
 
+TEST(LexerTest, StringAndByteHexEscapeValidationAndDecoding)
+{
+    // Valid hex escapes in byte and string literals lex without errors.
+    {
+        SourceManager sm;
+        StringPool strings;
+        DiagSink diags;
+        const FileId fid = sm.addFile("hex_esc.stria",
+                                      "let a = '\\x1b'\nlet b = '\\x00'\nlet c = '\\xff'\nlet s = "
+                                      "\"\\x1b[38;5;0m\"\nlet t = \"\\x1babc\"\nlet u = \"\\\\x1g\"\n");
+        const TokenPool toks = lexFile(fid, sm, strings, diags);
+        EXPECT_FALSE(diags.hasErrors()) << diags.renderHuman(sm);
+        ASSERT_GE(toks.count(), 25U);
+    }
+
+    // Shared decoding helpers decode hex and standard escapes identically.
+    {
+        uint8_t b = 0;
+        ASSERT_TRUE(decodeByteLit("'\\x00'", b));
+        EXPECT_EQ(b, 0x00U);
+        ASSERT_TRUE(decodeByteLit("'\\x1b'", b));
+        EXPECT_EQ(b, 0x1BU);
+        ASSERT_TRUE(decodeByteLit("'\\x7F'", b));
+        EXPECT_EQ(b, 0x7FU);
+        ASSERT_TRUE(decodeByteLit("'\\xff'", b));
+        EXPECT_EQ(b, 0xFFU);
+        EXPECT_FALSE(decodeByteLit("'\\x'", b));
+        EXPECT_FALSE(decodeByteLit("'\\x1'", b));
+        EXPECT_FALSE(decodeByteLit("'\\xZZ'", b));
+
+        std::string s;
+        ASSERT_TRUE(unquoteStringLit("\"\\x1b[38;5;0m\"", s));
+        EXPECT_EQ(s.size(), 9U);
+        EXPECT_EQ(static_cast<uint8_t>(s[0]), 0x1BU);
+        EXPECT_EQ(s.substr(1), "[38;5;0m");
+
+        ASSERT_TRUE(unquoteStringLit("\"\\x1babc\"", s));
+        EXPECT_EQ(s.size(), 4U);
+        EXPECT_EQ(static_cast<uint8_t>(s[0]), 0x1BU);
+        EXPECT_EQ(s.substr(1), "abc");
+
+        ASSERT_TRUE(unquoteStringLit("\"\\x00\\x1b\\xff\"", s));
+        EXPECT_EQ(s.size(), 3U);
+        EXPECT_EQ(static_cast<uint8_t>(s[0]), 0x00U);
+        EXPECT_EQ(static_cast<uint8_t>(s[1]), 0x1BU);
+        EXPECT_EQ(static_cast<uint8_t>(s[2]), 0xFFU);
+
+        ASSERT_TRUE(unquoteStringLit("\"\\\\x1b\"", s));
+        EXPECT_EQ(s, "\\x1b");
+        EXPECT_FALSE(unquoteStringLit("\"\\x1\"", s));
+        EXPECT_FALSE(unquoteStringLit("\"\\xGG\"", s));
+    }
+
+    // Incomplete or non-hex string escapes fail with E_LEX_INVALID_ESCAPE.
+    const char* badStrings[] = {"\"\\x\"", "\"\\x1\"", "\"\\x1g\"", "\"\\xZZ\"", "\"prefix\\x1\""};
+    for (const char* text : badStrings) {
+        SCOPED_TRACE(text);
+        SourceManager sm;
+        StringPool strings;
+        DiagSink diags;
+        const FileId fid = sm.addFile("bad_hex_str.stria", text);
+        const TokenPool toks = lexFile(fid, sm, strings, diags);
+        EXPECT_TRUE(diags.hasErrors()) << diags.renderHuman(sm);
+        if (!diags.diagnostics().empty()) {
+            EXPECT_EQ(diags.diagnostics()[0].code, "E_LEX_INVALID_ESCAPE") << diags.renderHuman(sm);
+        }
+        EXPECT_GE(toks.count(), 2U);
+        if (toks.count() >= 2U) {
+            EXPECT_EQ(toks.kinds[1], TokenKind::Invalid);
+        }
+    }
+}
+
 } // namespace

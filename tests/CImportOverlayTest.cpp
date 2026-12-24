@@ -1320,4 +1320,628 @@ fn main() {
     }
 }
 
+TEST(CImportOverlayTest, SliceByteStrVariadicWrappersAndNullableCStrReturn)
+{
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
+    const auto dir = StriaTest::makeUniqueTempDir("stria_overlay_ext_");
+    ASSERT_FALSE(dir.empty());
+    const StriaTest::TempDirGuard guard(dir);
+
+    const auto projDir = guard.path() / "proj";
+    ASSERT_TRUE(StriaTest::writeTextFile(projDir / "third_party/extlib.h", R"(
+#pragma once
+#include <stddef.h>
+#include <stdint.h>
+
+typedef struct WinSize {
+    uint16_t rows;
+    uint16_t cols;
+} WinSize;
+
+size_t ext_sum_u8(const uint8_t* data, size_t len);
+int32_t ext_sum_i8(const int8_t* data, size_t len);
+size_t ext_sum_cchar(const char* data, size_t len);
+size_t ext_sum_void(const void* data, size_t len);
+size_t ext_fill_void(void* dst, size_t len, uint8_t val);
+
+int32_t ext_ioctl(int32_t fd, uint64_t req, ...);
+int32_t ext_open(const char* path, int32_t flags, ...);
+int32_t ext_fmt(char* buf, size_t cap, const char* fmt, ...);
+int32_t ext_opt_cstr(int32_t tag, ...);
+uint32_t ext_opt_u32(uint32_t base, ...);
+
+char* ext_lookup_env(const char* key);
+const char* ext_const_tag(int32_t id);
+)"));
+
+    ASSERT_TRUE(StriaTest::writeTextFile(projDir / "third_party/extlib.c", R"(
+#include "extlib.h"
+#include <stdarg.h>
+#include <stdio.h>
+#include <string.h>
+
+size_t ext_sum_u8(const uint8_t* data, size_t len) {
+    size_t s = 0;
+    for (size_t i = 0; i < len; ++i) {
+        s += data[i];
+    }
+    return s;
+}
+
+int32_t ext_sum_i8(const int8_t* data, size_t len) {
+    int32_t s = 0;
+    for (size_t i = 0; i < len; ++i) {
+        s += data[i];
+    }
+    return s;
+}
+
+size_t ext_sum_cchar(const char* data, size_t len) {
+    size_t s = 0;
+    for (size_t i = 0; i < len; ++i) {
+        s += (unsigned char)data[i];
+    }
+    return s;
+}
+
+size_t ext_sum_void(const void* data, size_t len) {
+    const uint8_t* p = (const uint8_t*)data;
+    size_t s = 0;
+    for (size_t i = 0; i < len; ++i) {
+        s += p[i];
+    }
+    return s;
+}
+
+size_t ext_fill_void(void* dst, size_t len, uint8_t val) {
+    memset(dst, val, len);
+    return len;
+}
+
+int32_t ext_ioctl(int32_t fd, uint64_t req, ...) {
+    if (fd < 0) {
+        return -1;
+    }
+    va_list ap;
+    va_start(ap, req);
+    WinSize* ws = va_arg(ap, WinSize*);
+    va_end(ap);
+    if (req == 1u) {
+        ws->rows = 40u;
+        ws->cols = 120u;
+        return 0;
+    }
+    if (req == 2u) {
+        ws->rows = (uint16_t)(ws->rows + 1u);
+        ws->cols = (uint16_t)(ws->cols + 2u);
+        return 0;
+    }
+    return -2;
+}
+
+int32_t ext_open(const char* path, int32_t flags, ...) {
+    if (!path || path[0] == '\0') {
+        return -1;
+    }
+    int32_t base = (int32_t)strlen(path) + flags;
+    if ((flags & 0x40) != 0) {
+        va_list ap;
+        va_start(ap, flags);
+        uint32_t mode = va_arg(ap, uint32_t);
+        va_end(ap);
+        return base + (int32_t)mode;
+    }
+    return base;
+}
+
+int32_t ext_fmt(char* buf, size_t cap, const char* fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(buf, cap, fmt, ap);
+    va_end(ap);
+    return (int32_t)n;
+}
+
+int32_t ext_opt_cstr(int32_t tag, ...) {
+    va_list ap;
+    va_start(ap, tag);
+    const char* s = va_arg(ap, const char*);
+    va_end(ap);
+    if (!s) {
+        return tag;
+    }
+    return tag + (int32_t)strlen(s);
+}
+
+uint32_t ext_opt_u32(uint32_t base, ...) {
+    va_list ap;
+    va_start(ap, base);
+    const uint32_t* p = va_arg(ap, const uint32_t*);
+    va_end(ap);
+    if (!p) {
+        return base;
+    }
+    return base + *p;
+}
+
+static char g_env_val[] = "xterm-256color";
+
+char* ext_lookup_env(const char* key) {
+    if (key && strcmp(key, "TERM") == 0) {
+        return g_env_val;
+    }
+    return NULL;
+}
+
+const char* ext_const_tag(int32_t id) {
+    if (id == 1) {
+        return "alpha";
+    }
+    return NULL;
+}
+)"));
+
+    ASSERT_TRUE(StriaTest::writeTextFile(projDir / "stria.toml", R"(
+[package]
+name = "overlay_ext"
+ffi_modules = ["sys/ext"]
+
+[[c_headers]]
+module = "sys/ext"
+header = "extlib.h"
+include_dirs = ["third_party"]
+
+[[c_sources]]
+module = "sys/ext"
+files = ["third_party/extlib.c"]
+include_dirs = ["third_party"]
+)"));
+
+    ASSERT_TRUE(StriaTest::writeTextFile(projDir / "src/sys/ext.stria", R"(
+module sys/ext
+
+cimport "extlib.h" as c
+
+pub type TagId = distinct u32
+
+overlay c "extlib.h" {
+    fn ext_sum_u8 as sum_u8_raw(slice(len) data);
+    fn ext_sum_i8 as sum_i8_raw(slice(len) data);
+    fn ext_sum_cchar as sum_cchar_raw(slice(len) data);
+    fn ext_sum_void as sum_void_raw(slice(len) data);
+    fn ext_fill_void as fill_void_raw(mut_slice(len) dst, in val);
+
+    fn ext_ioctl as ioctl_get_size(in fd, in req, out ws: WinSize) error(negative);
+    fn ext_ioctl as ioctl_bump_size(in fd, in req, inout ws: WinSize) error(negative);
+    fn ext_open as open_plain(cstr path, in flags) error(negative);
+    fn ext_open as open_mode(cstr path, in flags, in mode: u32) error(negative);
+    fn ext_fmt as fmt_mixed(mut_slice(cap) buf, cstr fmt, in tag: u8, in count: i32, in ratio: f32, cstr label);
+    fn ext_opt_cstr as opt_cstr_va(in tag, nullable name: cstr);
+    fn ext_opt_u32 as opt_tag_va(in base, nullable tag: TagId);
+
+    fn ext_lookup_env as lookup_env_raw(cstr key) -> nullable cstr;
+    fn ext_const_tag as const_tag_opt_raw(in id) -> nullable cstr;
+    fn ext_const_tag as const_tag_req_raw(in id) -> cstr error(null);
+}
+
+pub type WinSize = c.WinSize
+
+pub fn sum_u8(data: view [u8]) -> usize { sum_u8_raw(data) }
+pub fn sum_i8(data: view [i8]) -> i32 { sum_i8_raw(data) }
+pub fn sum_cchar(data: Str) -> usize { sum_cchar_raw(data) }
+pub fn sum_void(data: view [u8]) -> usize { sum_void_raw(data) }
+pub fn fill_void(dst: view mut [u8], val: u8) -> usize { fill_void_raw(dst, val) }
+
+pub fn get_winsize(fd: i32) -> WinSize fails CError {
+    ioctl_get_size(fd, 1u64)?
+}
+
+pub fn bump_winsize(fd: i32, inout ws: WinSize) fails CError {
+    let _ = ioctl_bump_size(fd, 2u64, inout ws)?
+}
+
+pub fn open_ro(path: CStr) -> i32 fails CError {
+    open_plain(path, 1)?
+}
+
+pub fn open_create(path: CStr, mode: u32) -> i32 fails CError {
+    open_mode(path, 0x40, mode)?
+}
+
+pub fn format_mixed(buf: view mut [u8], tag: u8, count: i32, ratio: f32, label: CStr) -> i32 {
+    fmt_mixed(buf, "%d:%d:%.1f:%s", tag, count, ratio, label)
+}
+
+pub fn call_opt_cstr(tag: i32, name: Option[CStr]) -> i32 {
+    opt_cstr_va(tag, name)
+}
+
+pub fn call_opt_tag(base: u32, tag: Option[TagId]) -> u32 {
+    opt_tag_va(base, tag)
+}
+
+pub fn get_env(key: CStr) -> Option[Str] {
+    lookup_env_raw(key)
+}
+
+pub fn get_tag_opt(id: i32) -> Option[Str] {
+    const_tag_opt_raw(id)
+}
+
+pub fn get_tag_req(id: i32) -> Str fails CError {
+    const_tag_req_raw(id)?
+}
+)"));
+
+    ASSERT_TRUE(StriaTest::writeTextFile(projDir / "src/main.stria", R"(
+module main
+
+import sys/ext as ext
+
+fn main() needs Alloc {
+    // 1. Byte slice(len) accepts both Str and view [u8] across uint8_t*, char*, and void*.
+    let msg: Str = "ABC"
+    let owned = String.from_str("ABC")
+    var bytes: [u8; 3] = [65u8, 66u8, 67u8]
+    assert(ext.sum_u8(msg) == 198usize)
+    assert(ext.sum_u8(String.as_str(owned)) == 198usize)
+    assert(ext.sum_u8(Slice.as_view(bytes)) == 198usize)
+    assert(ext.sum_cchar(msg) == 198usize)
+    assert(ext.sum_cchar(Slice.as_view(bytes)) == 198usize)
+    assert(ext.sum_void(msg) == 198usize)
+    assert(ext.sum_void(Slice.as_view(bytes)) == 198usize)
+
+    // Signed int8_t* slice maps to view [i8], not CStr.
+    let sbytes: [i8; 3] = [-10i8, 25i8, -5i8]
+    assert(ext.sum_i8(Slice.as_view(sbytes)) == 10)
+
+    // 2. mut_slice(len) on void* writes through view mut [u8].
+    var fill_buf: [u8; 4] = [0u8, 0u8, 0u8, 0u8]
+    let filled = ext.fill_void(Slice.as_mut(inout fill_buf), 7u8)
+    assert(filled == 4usize)
+    assert(fill_buf[0usize] == 7u8)
+    assert(fill_buf[3usize] == 7u8)
+
+    // 3. Fixed-arity variadic wrappers (out struct, inout struct, 0 args, 1 arg, promotions, nullable).
+    var ws = ext.get_winsize(1) catch |_| {
+        assert(false)
+        ext.WinSize.{ rows: 0u16, cols: 0u16 }
+    }
+    assert(ws.rows == 40u16)
+    assert(ws.cols == 120u16)
+    ext.bump_winsize(1, inout ws) catch |_| { assert(false) }
+    assert(ws.rows == 41u16)
+    assert(ws.cols == 122u16)
+
+    let bad_ioctl = ext.get_winsize(-1) catch |e| {
+        assert(e.code == -1)
+        ext.WinSize.{ rows: 9u16, cols: 9u16 }
+    }
+    assert(bad_ioctl.rows == 9u16)
+
+    let fd1 = ext.open_ro("/tmp") catch |_| { -1 }
+    assert(fd1 == 5)
+    let fd2 = ext.open_create("/tmp", 420u32) catch |_| { -1 }
+    assert(fd2 == 4 + 0x40 + 420)
+
+    var fbuf: [u8; 32] = [
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    ]
+    let fn_len = ext.format_mixed(Slice.as_mut(inout fbuf), 7u8, 12, 2.5f32, "ok")
+    assert(fn_len == 11)
+    let fview = Slice.sub(Slice.as_view(fbuf), 0usize, 11usize)
+    assert(fview == "7:12:2.5:ok")
+
+    assert(ext.call_opt_cstr(10, .Some("hello")) == 15)
+    assert(ext.call_opt_cstr(10, .None) == 10)
+    assert(ext.call_opt_tag(100u32, .Some(ext.TagId.new(42u32))) == 142u32)
+    assert(ext.call_opt_tag(100u32, .None) == 100u32)
+
+    // 4. Nullable cstr and required cstr returns.
+    let term_len = match ext.get_env("TERM") {
+        .Some(v) => {
+            assert(v == "xterm-256color")
+            Slice.len(v)
+        },
+        .None => 0usize,
+    }
+    assert(term_len == 14usize)
+
+    let missing_env = match ext.get_env("NO_SUCH_VAR") {
+        .Some(_) => true,
+        .None => false,
+    }
+    assert(!missing_env)
+
+    let t1 = match ext.get_tag_opt(1) {
+        .Some(v) => v == "alpha",
+        .None => false,
+    }
+    assert(t1)
+    let t0 = match ext.get_tag_opt(0) {
+        .Some(_) => true,
+        .None => false,
+    }
+    assert(!t0)
+
+    let req_ok = ext.get_tag_req(1) catch |_| { "" }
+    assert(req_ok == "alpha")
+    let req_err = ext.get_tag_req(0) catch |e| {
+        assert(e.code == -1)
+        "missing"
+    }
+    assert(req_err == "missing")
+
+    io.println("overlay-ext-ok")
+}
+)"));
+
+    // Run end-to-end via `stria run`.
+    const ProcResult runRes = runCommand({STRIA_BIN_PATH, "run", projDir.string()});
+    ASSERT_EQ(runRes.exitCode, 0) << "stderr:\n" << runRes.stderrText;
+    EXPECT_TRUE(runRes.stderrText.empty()) << runRes.stderrText;
+    EXPECT_EQ(runRes.stdoutText, "overlay-ext-ok\n");
+
+    // Emit C11 and compile strictly with both GCC and Clang (and ASan/UBSan when active).
+    const auto cPath = guard.path() / "emitted.c";
+    const ProcResult emitRes = runCommand({STRIA_BIN_PATH, "emit-c", projDir.string(), "-o", cPath.string()});
+    ASSERT_EQ(emitRes.exitCode, 0) << emitRes.stderrText;
+    EXPECT_TRUE(emitRes.stderrText.empty()) << emitRes.stderrText;
+
+    const auto compilers = StriaTest::detectCCompilers();
+    ASSERT_FALSE(compilers.empty());
+    const auto incDir = projDir / "third_party";
+    const auto extC = incDir / "extlib.c";
+
+    for (size_t i = 0; i < compilers.size(); ++i) {
+        const std::string& cc = compilers[i];
+        const auto mainObj = guard.path() / ("main_" + std::to_string(i) + ".o");
+        const auto extObj = guard.path() / ("ext_" + std::to_string(i) + ".o");
+        const auto outBin = guard.path() / ("bin_" + std::to_string(i));
+
+        auto addSanFlags = []([[maybe_unused]] std::vector<std::string>& args) {
+#if defined(__SANITIZE_ADDRESS__)
+            args.emplace_back("-fsanitize=address,undefined");
+            args.emplace_back("-fno-sanitize-recover=all");
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer)
+            args.emplace_back("-fsanitize=address,undefined");
+            args.emplace_back("-fno-sanitize-recover=all");
+#endif
+#endif
+        };
+
+        std::vector<std::string> cMainArgs = {
+            cc,   "-std=c11",     "-Wall", "-Wextra",        "-Wpedantic", "-Werror", "-O2", "-I" + incDir.string(),
+            "-c", cPath.string(), "-o",    mainObj.string(),
+        };
+        addSanFlags(cMainArgs);
+        const ProcResult r1 = runCommand(cMainArgs);
+        ASSERT_EQ(r1.exitCode, 0) << cc << " main:\n" << r1.stderrText;
+
+        std::vector<std::string> cSrcArgs = {
+            cc,   "-std=c11",    "-Wall", "-Wextra",       "-Wpedantic", "-Werror", "-O2", "-I" + incDir.string(),
+            "-c", extC.string(), "-o",    extObj.string(),
+        };
+        addSanFlags(cSrcArgs);
+        const ProcResult r2 = runCommand(cSrcArgs);
+        ASSERT_EQ(r2.exitCode, 0) << cc << " extlib.c:\n" << r2.stderrText;
+
+        std::vector<std::string> linkArgs = {cc, mainObj.string(), extObj.string(), "-o", outBin.string(), "-lm"};
+        addSanFlags(linkArgs);
+        const ProcResult r3 = runCommand(linkArgs);
+        ASSERT_EQ(r3.exitCode, 0) << cc << " link:\n" << r3.stderrText;
+
+        const ProcResult runBin = runCommand({outBin.string()});
+        ASSERT_EQ(runBin.exitCode, 0) << cc << " run:\n" << runBin.stderrText;
+        EXPECT_TRUE(runBin.stderrText.empty()) << cc << " stderr:\n" << runBin.stderrText;
+        EXPECT_EQ(runBin.stdoutText, "overlay-ext-ok\n") << cc;
+    }
+}
+
+TEST(CImportOverlayTest, SliceVariadicAndNullableCStrNegativeDiagnostics)
+{
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
+    const auto dir = StriaTest::makeUniqueTempDir("stria_overlay_ext_neg_");
+    ASSERT_FALSE(dir.empty());
+    const StriaTest::TempDirGuard guard(dir);
+
+    const auto pDir = guard.path() / "neg";
+    ASSERT_TRUE(StriaTest::writeTextFile(pDir / "third_party/neg.h", R"(
+#pragma once
+#include <stddef.h>
+#include <stdint.h>
+
+size_t sum_i32(const int32_t* data, size_t len);
+size_t sum_u8(const uint8_t* data, size_t len);
+int32_t sum_i8(const int8_t* data, size_t len);
+size_t mut_void(void* data, size_t len);
+size_t mut_u8(uint8_t* data, size_t len);
+size_t mut_char(char* data, size_t len);
+int32_t var_fn(const char* fmt, ...);
+int32_t ret_int(void);
+const uint8_t* ret_u8ptr(void);
+const char* ret_cstr(void);
+)"));
+    ASSERT_TRUE(StriaTest::writeTextFile(pDir / "stria.toml", R"(
+[package]
+name = "neg_overlay"
+ffi_modules = ["main"]
+
+[[c_headers]]
+module = "main"
+header = "neg.h"
+include_dirs = ["third_party"]
+)"));
+
+    auto checkMain = [&](std::string_view src, std::string_view expectedCode) {
+        SCOPED_TRACE(std::string(expectedCode));
+        ASSERT_TRUE(StriaTest::writeTextFile(pDir / "src/main.stria", src));
+        const auto res = checkProjectDir(pDir);
+        EXPECT_TRUE(res.hasCode(expectedCode)) << res.diags.renderHuman(res.sources);
+    };
+
+    // 1. Passing Str to non-u8 slice(len) fails with E_SEMA_TYPE_MISMATCH.
+    checkMain(R"(
+module main
+overlay c "neg.h" {
+    fn sum_i32 as sum_i32_safe(slice(len) data);
+}
+fn main() {
+    let _ = sum_i32_safe("nope")
+}
+)",
+              "E_SEMA_TYPE_MISMATCH");
+
+    // 2. Passing view [i32] to u8 slice(len) fails with E_SEMA_TYPE_MISMATCH.
+    checkMain(R"(
+module main
+overlay c "neg.h" {
+    fn sum_u8 as sum_u8_safe(slice(len) data);
+}
+fn main() {
+    let xs: [i32; 2] = [1, 2]
+    let _ = sum_u8_safe(Slice.as_view(xs))
+}
+)",
+              "E_SEMA_TYPE_MISMATCH");
+
+    // 3. Immutable slice(len) on mutable void* fails with E_SEMA_OVERLAY_INVALID.
+    checkMain(R"(
+module main
+overlay c "neg.h" {
+    fn mut_void as bad_void(slice(len) data);
+}
+fn main() {}
+)",
+              "E_SEMA_OVERLAY_INVALID");
+
+    // 4. Direct call to variadic C function fails with E_SEMA_FFI_VARIADIC.
+    checkMain(R"(
+module main
+cimport "neg.h" as c
+fn main() {
+    trust("test direct variadic rejection") {
+        let _ = c.var_fn("hi")
+    }
+}
+)",
+              "E_SEMA_FFI_VARIADIC");
+
+    // 5. Direct value reference to variadic C function fails with E_SEMA_FFI_VARIADIC.
+    checkMain(R"(
+module main
+cimport "neg.h" as c
+fn main() {
+    let _ = c.var_fn
+}
+)",
+              "E_SEMA_FFI_VARIADIC");
+
+    // 6. Variadic overlay parameter missing `: Type` fails with E_SEMA_OVERLAY_INVALID.
+    checkMain(R"(
+module main
+overlay c "neg.h" {
+    fn var_fn as bad_var(cstr fmt, in val);
+}
+fn main() {}
+)",
+              "E_SEMA_OVERLAY_INVALID");
+
+    // 7. Variadic overlay parameter with non-C-ABI type fails with E_SEMA_OVERLAY_INVALID.
+    checkMain(R"(
+module main
+overlay c "neg.h" {
+    fn var_fn as bad_var_str(cstr fmt, in val: Str);
+}
+fn main() {}
+)",
+              "E_SEMA_OVERLAY_INVALID");
+
+    // 8. `-> nullable cstr` on int32_t return fails with E_SEMA_OVERLAY_INVALID.
+    checkMain(R"(
+module main
+overlay c "neg.h" {
+    fn ret_int as bad_null_cstr() -> nullable cstr;
+}
+fn main() {}
+)",
+              "E_SEMA_OVERLAY_INVALID");
+
+    // 9. `-> nullable cstr` on const uint8_t* return fails with E_SEMA_OVERLAY_INVALID.
+    checkMain(R"(
+module main
+overlay c "neg.h" {
+    fn ret_u8ptr as bad_u8_cstr() -> nullable cstr;
+}
+fn main() {}
+)",
+              "E_SEMA_OVERLAY_INVALID");
+
+    // 10. Combining `-> nullable cstr` with `error(null)` fails with E_SEMA_OVERLAY_INVALID.
+    checkMain(R"(
+module main
+overlay c "neg.h" {
+    fn ret_cstr as bad_combo() -> nullable cstr error(null);
+}
+fn main() {}
+)",
+              "E_SEMA_OVERLAY_INVALID");
+
+    // 11. `-> nullable i32` fails with E_SEMA_OVERLAY_INVALID.
+    checkMain(R"(
+module main
+overlay c "neg.h" {
+    fn ret_cstr as bad_null_i32() -> nullable i32;
+}
+fn main() {}
+)",
+              "E_SEMA_OVERLAY_INVALID");
+
+    // 12. Immutable slice(len) on mutable uint8_t* fails with E_SEMA_OVERLAY_INVALID.
+    checkMain(R"(
+module main
+overlay c "neg.h" {
+    fn mut_u8 as bad_mut_u8(slice(len) data);
+}
+fn main() {}
+)",
+              "E_SEMA_OVERLAY_INVALID");
+
+    // 13. Immutable slice(len) on mutable char* fails with E_SEMA_OVERLAY_INVALID.
+    checkMain(R"(
+module main
+overlay c "neg.h" {
+    fn mut_char as bad_mut_char(slice(len) data);
+}
+fn main() {}
+)",
+              "E_SEMA_OVERLAY_INVALID");
+
+    // 14. Passing Str to const int8_t* slice(len) fails with E_SEMA_TYPE_MISMATCH.
+    checkMain(R"(
+module main
+overlay c "neg.h" {
+    fn sum_i8 as sum_i8_safe(slice(len) data);
+}
+fn main() {
+    let _ = sum_i8_safe("nope")
+}
+)",
+              "E_SEMA_TYPE_MISMATCH");
+
+    // 15. Variadic `out s: cstr` fails with E_SEMA_OVERLAY_INVALID.
+    checkMain(R"(
+module main
+overlay c "neg.h" {
+    fn var_fn as bad_out_cstr(cstr fmt, out s: cstr);
+}
+fn main() {}
+)",
+              "E_SEMA_OVERLAY_INVALID");
+}
+
 } // namespace
