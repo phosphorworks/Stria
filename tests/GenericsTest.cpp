@@ -13,10 +13,8 @@
 
 #include <cstdlib>
 #include <filesystem>
-#include <sstream>
 #include <string>
 #include <string_view>
-#include <unistd.h>
 #include <vector>
 
 namespace {
@@ -55,32 +53,6 @@ CheckOutput checkGenericsSource(std::string_view src)
     return out;
 }
 
-bool hasExecutableInPath(std::string_view exe)
-{
-    if (exe.empty()) {
-        return false;
-    }
-    if (exe.find('/') != std::string_view::npos) {
-        return ::access(std::string(exe).c_str(), X_OK) == 0;
-    }
-    const char* pathEnv = std::getenv("PATH");
-    if (pathEnv == nullptr) {
-        return false;
-    }
-    std::stringstream ss(pathEnv);
-    std::string dir;
-    while (std::getline(ss, dir, ':')) {
-        if (dir.empty()) {
-            continue;
-        }
-        const auto candidate = std::filesystem::path(dir) / std::string(exe);
-        if (::access(candidate.c_str(), X_OK) == 0) {
-            return true;
-        }
-    }
-    return false;
-}
-
 TEST(GenericsTest, RunsGenericsExampleEndToEndAndPassesStrictGccAndClangC11)
 {
     const auto exPath = std::filesystem::path(STRIA_SOURCE_DIR) / "examples" / "generics.stria";
@@ -99,16 +71,16 @@ TEST(GenericsTest, RunsGenericsExampleEndToEndAndPassesStrictGccAndClangC11)
     ASSERT_EQ(emitRes.exitCode, 0) << emitRes.stderrText;
 
     std::vector<std::string> compilers;
-    if (hasExecutableInPath("gcc")) {
+    if (StriaTest::hasExecutableInPath("gcc")) {
         compilers.emplace_back("gcc");
     }
-    if (hasExecutableInPath("clang")) {
+    if (StriaTest::hasExecutableInPath("clang")) {
         compilers.emplace_back("clang");
     }
     if (compilers.empty()) {
-        if (const char* ccEnv = std::getenv("CC"); ccEnv != nullptr && hasExecutableInPath(ccEnv)) {
+        if (const char* ccEnv = std::getenv("CC"); ccEnv != nullptr && StriaTest::hasExecutableInPath(ccEnv)) {
             compilers.emplace_back(ccEnv);
-        } else if (hasExecutableInPath("cc")) {
+        } else if (StriaTest::hasExecutableInPath("cc")) {
             compilers.emplace_back("cc");
         }
     }

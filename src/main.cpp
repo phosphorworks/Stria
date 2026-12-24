@@ -150,7 +150,7 @@ bool compileToC(const std::string& path, Stria::SourceManager& sources, Stria::S
     if (diags.hasErrors()) {
         return false;
     }
-    outC = Stria::emitProgramC11(ast, strings, sema, diags);
+    outC = Stria::emitProgramC11(ast, strings, sema, diags, &sources);
     return !diags.hasErrors();
 }
 

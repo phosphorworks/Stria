@@ -10,10 +10,10 @@ language specification.
 ## Features
 
 - The Stage 0 compiler lexes, parses, type-checks and compiles Stria programs to ISO C11 (`emit-c`, `build` and `run`). It supports multi-module projects with `stria.toml`, `import`, `pub` visibility and `[[dep_rules]]`.
-- The semantic checker enforces explicit casts, immutability, explicit `inout` borrows, aliasing checks, affine moves, exhaustive `match`, generics, structural bounds, `distinct`, `..zeroed` and endian integers.
-- The ISO C11 emitter generates checked trapping integer arithmetic, wrapping and saturating operators, 64-byte aligned SoA `table` columns and LIFO `defer`.
+- The semantic checker enforces explicit casts, immutability, explicit `inout` borrows, aliasing checks, affine moves, exhaustive `match` and `linear` must-consume rules. It also checks generics, structural bounds, `distinct`, `..zeroed`, endian integers, `fails` errors and `needs`/`with` capabilities.
+- The ISO C11 emitter generates checked trapping integer arithmetic, wrapping and saturating operators, 64-byte aligned SoA `table` columns and LIFO `defer`/`errdefer`. It also emits `ErrorTrace` stacks and lexical capability dispatch.
 - The `stria check --json` command emits structured diagnostics with exact byte spans, hints and machine-applicable edits.
-- The specification defines generational `Id[T]` handles, non-escaping `view` types, `Scratch` arenas, `linear` handles, structured concurrency and quarantined C and C++ FFI.
+- The specification defines generational `Id[T]` handles, non-escaping `view` types, `Scratch` arenas, structured concurrency and quarantined C and C++ FFI.
 
 ## Install
 
@@ -33,6 +33,7 @@ Run the CLI from `build/`:
 ./build/stria check --json examples/particles.stria
 ./build/stria run examples/particles.stria
 ./build/stria run examples/generics.stria
+./build/stria run examples/errors_caps_linear.stria
 ./build/stria run examples/project
 ./build/stria dump-ast examples/hello.stria
 ```

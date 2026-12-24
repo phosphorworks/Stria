@@ -7,6 +7,7 @@
 #include "Diag.h"
 #include "Lexer.h"
 #include "Sema.h"
+#include "Source.h"
 
 #include <string>
 
@@ -14,9 +15,10 @@ namespace Stria {
 
 // Emit standalone ISO C11 source for a single semantically checked Stria module.
 std::string emitC11(const AstPool& ast, NodeId fileRoot, const StringPool& strings, const SemaResult& sema,
-                    DiagSink& diags);
+                    DiagSink& diags, const SourceManager* sources = nullptr);
 
 // Emit standalone ISO C11 source for a semantically checked multi-module Stria program.
-std::string emitProgramC11(const AstPool& ast, const StringPool& strings, const SemaResult& sema, DiagSink& diags);
+std::string emitProgramC11(const AstPool& ast, const StringPool& strings, const SemaResult& sema, DiagSink& diags,
+                           const SourceManager* sources = nullptr);
 
 } // namespace Stria

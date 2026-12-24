@@ -45,7 +45,24 @@ enum class TargetKind : uint8_t {
     BuiltinSizeOf,
     BuiltinAlignOf,
     ConstParam,
+    ErrorUnionVariant,
+    CapCall,
+    CapHandlerLit,
+    BuiltinErrorTraceLen,
+    BuiltinErrorTracePrint,
+    LinearUnpack,
 };
+
+using CapId = uint32_t;
+inline constexpr CapId kCapAlloc = 0;
+inline constexpr CapId kCapScratch = 1;
+inline constexpr CapId kCapTasks = 2;
+inline constexpr CapId kCapThreads = 3;
+inline constexpr CapId kCapBlocking = 4;
+inline constexpr CapId kCapClock = 5;
+inline constexpr CapId kCapRng = 6;
+inline constexpr CapId kCapFfi = 7;
+inline constexpr CapId kFirstUserCap = 8;
 
 struct FnParamInfo
 {
@@ -55,6 +72,47 @@ struct FnParamInfo
     uint32_t localId = 0;
 };
 
+struct CapMethodInfo
+{
+    SymId name = kInvalidSym;
+    std::string nameStr;
+    NodeId declNode = kInvalidNode;
+    std::vector<FnParamInfo> params;
+    TypeId returnType = kUnitType;
+    std::vector<TypeId> failTypes;
+    TypeId errorType = kErrorType;
+    bool isMut = false;
+};
+
+struct CapInfo
+{
+    CapId id = 0;
+    SymId name = kInvalidSym;
+    std::string nameStr;
+    NodeId declNode = kInvalidNode;
+    uint32_t moduleId = 0;
+    bool isPub = false;
+    bool isPar = false;
+    bool isBuiltin = false;
+    bool hasMutMethod = false;
+    TypeId handlerType = kErrorType;
+    std::vector<CapMethodInfo> methods;
+};
+
+struct CapCallInfo
+{
+    CapId capId = 0;
+    uint32_t methodIdx = 0;
+};
+
+struct CatchInfo
+{
+    uint32_t errLocalId = 0;
+    uint32_t traceLocalId = 0;
+    TypeId errType = kErrorType;
+    TypeId okType = kUnitType;
+};
+
 struct FnDeclInfo
 {
     SymId name = kInvalidSym;
@@ -62,6 +120,9 @@ struct FnDeclInfo
     uint32_t moduleId = 0;
     std::vector<FnParamInfo> params;
     TypeId returnType = kUnitType;
+    std::vector<CapId> needsCaps;
+    std::vector<TypeId> failTypes;
+    TypeId errorType = kErrorType;
     bool isPub = false;
     bool hasBody = false;
     bool isGenericInst = false;
@@ -99,6 +160,10 @@ struct SemaResult
     std::vector<ConstDeclInfo> consts;
     std::vector<LocalInfo> locals; // 1-indexed (0 = sentinel)
     std::vector<uint64_t> constParamValues; // Indexed by nodeTargets when TargetKind::ConstParam.
+    std::vector<CapInfo> caps; // Built-in caps 0..7 followed by user-defined caps.
+    std::vector<CapCallInfo> capCalls; // Indexed by nodeTargets when TargetKind::CapCall.
+    std::vector<CatchInfo> catches; // Indexed by nodeTargets on CatchExpr nodes.
+    std::unordered_map<NodeId, TypeId> fallibleErrTypes; // Error type produced by a fallible CallExpr.
 
     std::unordered_map<SymId, uint32_t> fnByName;
     std::unordered_map<SymId, TypeId> typeByName;

@@ -45,6 +45,7 @@ inline constexpr TypeId kI64LeType = 25;
 inline constexpr TypeId kI16BeType = 26;
 inline constexpr TypeId kI32BeType = 27;
 inline constexpr TypeId kI64BeType = 28;
+inline constexpr TypeId kErrorTraceType = 29;
 
 enum class TypeKind : uint8_t {
     Error = 0,
@@ -85,6 +86,9 @@ enum class TypeKind : uint8_t {
     Array,
     Option,
     ViewSlice,
+    ErrorTrace,
+    ErrorUnion,
+    CapHandler,
 };
 
 enum class ParamMode : uint8_t {
@@ -182,6 +186,18 @@ struct ViewSliceInfo
     bool isMut = false;
 };
 
+struct ErrorUnionInfo
+{
+    std::vector<TypeId> variants;
+};
+
+struct CapHandlerInfo
+{
+    uint32_t capId = 0;
+    std::string nameStr;
+    uint32_t moduleId = 0;
+};
+
 struct TypeLayout
 {
     uint64_t size = 0;
@@ -231,6 +247,8 @@ public:
     TypeId internArray(TypeId elem, uint64_t length);
     TypeId internOption(TypeId inner);
     TypeId internViewSlice(TypeId elem, bool isMut);
+    TypeId internErrorUnion(std::vector<TypeId> variants);
+    TypeId addCapHandler(CapHandlerInfo info);
 
     StructInfo& structInfo(TypeId id);
     const StructInfo& structInfo(TypeId id) const;
@@ -245,6 +263,8 @@ public:
     const ArrayInfo& arrayInfo(TypeId id) const;
     const OptionInfo& optionInfo(TypeId id) const;
     const ViewSliceInfo& viewSliceInfo(TypeId id) const;
+    const ErrorUnionInfo& errorUnionInfo(TypeId id) const;
+    const CapHandlerInfo& capHandlerInfo(TypeId id) const;
 
     const std::vector<TypeId>& allStructTypes() const
     {
@@ -270,6 +290,10 @@ public:
     {
         return m_optionTypes;
     }
+    const std::vector<TypeId>& allErrorUnionTypes() const
+    {
+        return m_errorUnionTypes;
+    }
 
     std::string format(TypeId id, const StringPool& strings) const;
 
@@ -287,6 +311,8 @@ private:
     std::vector<ArrayInfo> m_arrays;
     std::vector<OptionInfo> m_options;
     std::vector<ViewSliceInfo> m_viewSlices;
+    std::vector<ErrorUnionInfo> m_errorUnions;
+    std::vector<CapHandlerInfo> m_capHandlers;
 
     std::vector<TypeId> m_structTypes;
     std::vector<TypeId> m_tableTypes;
@@ -297,6 +323,8 @@ private:
     std::vector<TypeId> m_optionTypes;
     std::vector<TypeId> m_arrayTypes;
     std::vector<TypeId> m_viewSliceTypes;
+    std::vector<TypeId> m_errorUnionTypes;
+    std::vector<TypeId> m_capHandlerTypes;
 };
 
 } // namespace Stria
