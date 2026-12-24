@@ -47,6 +47,7 @@ inline constexpr TypeId kI32BeType = 27;
 inline constexpr TypeId kI64BeType = 28;
 inline constexpr TypeId kErrorTraceType = 29;
 inline constexpr TypeId kCStrType = 30;
+inline constexpr TypeId kScopeHandleType = 31;
 
 enum class TypeKind : uint8_t {
     Error = 0,
@@ -94,6 +95,10 @@ enum class TypeKind : uint8_t {
     FnType,
     BitUInt,
     SimdVec,
+    Atomic,
+    WeakLock,
+    ScopeHandle,
+    Task,
 };
 
 enum class StructLayoutKind : uint8_t {
@@ -113,6 +118,22 @@ struct SimdVecInfo
 {
     TypeId elem = kErrorType;
     uint32_t lanes = 0;
+};
+
+struct AtomicInfo
+{
+    TypeId elem = kErrorType;
+};
+
+struct WeakLockInfo
+{
+    TypeId inner = kErrorType;
+};
+
+struct TaskInfo
+{
+    TypeId ret = kUnitType;
+    TypeId err = kErrorType;
 };
 
 enum class ClosureKind : uint8_t {
@@ -156,6 +177,7 @@ struct StructInfo
     bool hasAbiHash = false;
     bool isLinear = false;
     bool isView = false;
+    bool isThreadConfined = false;
     bool isGenericInst = false;
     StructLayoutKind layoutKind = StructLayoutKind::Default;
     uint64_t explicitAlign = 0;
@@ -311,6 +333,10 @@ public:
     bool isArenaSafe(TypeId id) const;
     bool isFlat(TypeId id) const;
     bool needsDrop(TypeId id) const;
+    bool isValidAtomicElem(TypeId id) const;
+    bool isInteriorMut(TypeId id) const;
+    bool isSend(TypeId id) const;
+    bool isShare(TypeId id) const;
     TypeLayout layoutOf(TypeId id) const;
     StructLayout structLayoutOf(TypeId id) const;
     uint64_t packedBitWidthOf(TypeId id) const;
@@ -332,6 +358,9 @@ public:
     TypeId internFnType(FnTypeInfo info);
     TypeId internBitUInt(uint8_t bits);
     TypeId internSimdVec(TypeId elem, uint32_t lanes);
+    TypeId internAtomic(TypeId elem);
+    TypeId internWeakLock(TypeId inner);
+    TypeId internTask(TypeId ret, TypeId err = kErrorType);
 
     StructInfo& structInfo(TypeId id);
     const StructInfo& structInfo(TypeId id) const;
@@ -351,6 +380,9 @@ public:
     const FnTypeInfo& fnTypeInfo(TypeId id) const;
     const BitUIntInfo& bitUIntInfo(TypeId id) const;
     const SimdVecInfo& simdVecInfo(TypeId id) const;
+    const AtomicInfo& atomicInfo(TypeId id) const;
+    const WeakLockInfo& weakLockInfo(TypeId id) const;
+    const TaskInfo& taskInfo(TypeId id) const;
 
     const std::vector<TypeId>& allStructTypes() const
     {
@@ -388,6 +420,18 @@ public:
     {
         return m_simdVecTypes;
     }
+    const std::vector<TypeId>& allAtomicTypes() const
+    {
+        return m_atomicTypes;
+    }
+    const std::vector<TypeId>& allWeakLockTypes() const
+    {
+        return m_weakLockTypes;
+    }
+    const std::vector<TypeId>& allTaskTypes() const
+    {
+        return m_taskTypes;
+    }
 
     std::string format(TypeId id, const StringPool& strings) const;
 
@@ -410,6 +454,9 @@ private:
     std::vector<FnTypeInfo> m_fnTypes;
     std::vector<BitUIntInfo> m_bitUInts;
     std::vector<SimdVecInfo> m_simdVecs;
+    std::vector<AtomicInfo> m_atomics;
+    std::vector<WeakLockInfo> m_weakLocks;
+    std::vector<TaskInfo> m_tasks;
 
     std::vector<TypeId> m_structTypes;
     std::vector<TypeId> m_tableTypes;
@@ -425,6 +472,9 @@ private:
     std::vector<TypeId> m_fnTypeIds;
     std::vector<TypeId> m_bitUIntTypes;
     std::vector<TypeId> m_simdVecTypes;
+    std::vector<TypeId> m_atomicTypes;
+    std::vector<TypeId> m_weakLockTypes;
+    std::vector<TypeId> m_taskTypes;
 };
 
 } // namespace Stria

@@ -1,0 +1,179 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+module concurrency
+
+table Surface {
+    pos: vec[f32, 2],
+    vel: vec[f32, 2],
+    alpha: f32,
+    dirty: bool,
+}
+
+fn bump_atomic(counter: Atomic[i32], times: i32) {
+    for _ in 0..times {
+        let _ = Atomic.fetch_add(counter, 1, .acq_rel)
+    }
+}
+
+fn bump_locked(lock: WeakLock[i32], delta: i32) {
+    weak_section(lock) {
+        let _fast = delta
+    } upgrade |inout data| {
+        data = data + delta
+    }
+}
+
+fn step_surfaces(inout surfaces: Table[Surface], dt: f32) needs Tasks {
+    scope |s| {
+        let t1 = Scope.spawn(inout s, par || {
+            Table.par_each(inout surfaces.col.pos, in surfaces.col.vel, par |_, inout p, v| {
+                p = p + (v * dt)
+            })
+        })
+        let t2 = Scope.spawn(inout s, par || {
+            Table.par_each(inout surfaces.col.alpha, in surfaces.col.dirty, par |_, inout a, d| {
+                if d {
+                    let next = a + (dt * 4.0f32)
+                    if next > 1.0f32 {
+                        a = 1.0f32
+                    } else {
+                        a = next
+                    }
+                }
+            })
+        })
+        Task.join(move t1)
+        Task.join(move t2)
+    }
+}
+
+fn main() needs Tasks {
+    var surfaces = Surface.new(8)
+    for i in 0..8 {
+        let fi = f32.from(i)
+        let _ = Table.push(inout surfaces, Surface.{
+            pos: vec.[f32, 2].new(fi, 0.0f32),
+            vel: vec.[f32, 2].new(2.0f32, 4.0f32),
+            alpha: 0.25f32,
+            dirty: (i % 2) == 0,
+        })
+    }
+
+    step_surfaces(inout surfaces, 0.25f32)
+
+    var visible: i32 = 0
+    Table.each(in surfaces.col.pos, in surfaces.col.alpha, |_, p, a| {
+        if (p.x >= 0.5f32) and (a >= 0.25f32) {
+            visible = visible + 1
+        }
+    })
+
+    var weights = [1i32, 2, 3, 4]
+    let scale: i32 = 3
+    independent for inout w in weights {
+        w = w * scale
+    }
+
+    let counter = Atomic.[i32].new(0)
+    let total = WeakLock.[i32].new(0)
+    let mut_check = Atomic.new(false)
+
+    scope |s| {
+        let ta = Scope.spawn(inout s, par || {
+            bump_atomic(counter, 10)
+            bump_locked(total, 15)
+            Atomic.store(mut_check, true, .release)
+            100i32
+        })
+        let tb = Scope.spawn(inout s, par || {
+            bump_atomic(counter, 10)
+            bump_locked(total, 27)
+            200i32
+        })
+        let sum = Task.join(move ta) + Task.join(move tb)
+        assert(sum == 300)
+    }
+
+    assert(Atomic.load(mut_check, .acquire))
+    let prev = Atomic.swap(counter, 50, .seq_cst)
+    assert(prev == 20)
+    let ok = Atomic.compare_exchange(counter, 50, 99, .acq_rel, .acquire)
+    assert(ok)
+    let _ = Atomic.fetch_sub(counter, 9, .relaxed)
+
+    var locked_val: i32 = 0
+    weak_section(total) {
+        let _ = 0
+    } upgrade |inout data| {
+        locked_val = data
+    }
+
+    assert(visible == 8)
+    assert(surfaces.col.alpha[0] == 1.0f32)
+    assert(surfaces.col.alpha[1] == 0.25f32)
+    assert(weights[3] == 12)
+    assert(Atomic.load(counter, .seq_cst) == 90)
+    assert(locked_val == 42)
+    io.println(visible)
+    io.println(locked_val)
+}
+
+test "parallel table columns and independent for" {
+    var surfaces = Surface.new(4)
+    for i in 0..4 {
+        let fi = f32.from(i)
+        let _ = Table.push(inout surfaces, Surface.{
+            pos: vec.[f32, 2].new(fi, 1.0f32),
+            vel: vec.[f32, 2].new(4.0f32, 2.0f32),
+            alpha: 0.5f32,
+            dirty: true,
+        })
+    }
+    step_surfaces(inout surfaces, 0.5f32)
+    assert(surfaces.col.pos[0].x == 2.0f32)
+    assert(surfaces.col.pos[0].y == 2.0f32)
+    assert(surfaces.col.alpha[0] == 1.0f32)
+
+    var buf = [2i32, 4, 6, 8]
+    let bias: i32 = 1
+    independent for inout x in buf {
+        x = x + bias
+    }
+    assert(buf[0] == 3)
+    assert(buf[3] == 9)
+}
+
+test "atomics and weak locks across scoped tasks" {
+    let a = Atomic.new(0u32)
+    let wl = WeakLock.new(0i32)
+    scope |s| {
+        let t1 = Scope.spawn(inout s, par || {
+            for _ in 0..50 {
+                let _ = Atomic.fetch_add(a, 1u32, .relaxed)
+                weak_section(wl) {
+                } upgrade |inout v| {
+                    v = v + 1
+                }
+            }
+        })
+        let t2 = Scope.spawn(inout s, par || {
+            for _ in 0..50 {
+                let _ = Atomic.fetch_add(a, 1u32, .relaxed)
+                weak_section(wl) {
+                } upgrade |inout v| {
+                    v = v + 1
+                }
+            }
+        })
+        Task.join(move t1)
+        Task.join(move t2)
+    }
+    assert(Atomic.load(a, .seq_cst) == 100u32)
+    var out: i32 = 0
+    weak_section(wl) {
+    } upgrade |inout v| {
+        out = v
+    }
+    assert(out == 100)
+}
