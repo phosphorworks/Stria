@@ -252,7 +252,7 @@ include_dirs = ["third_party/xxhash"]
 [[cpp_headers]]
 module = "sys/luau"
 header = "PhosphorScripting/LuauEngine.h"
-std = "c++20"
+std = "c++23"
 link_libs = ["PhosphorScripting"]
 
 [test]
