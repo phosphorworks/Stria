@@ -37,6 +37,14 @@ enum class TargetKind : uint8_t {
     TableColAccess,
     TableColField,
     ModuleAlias,
+    DistinctNew,
+    DistinctRaw,
+    EndianFrom,
+    EndianToNative,
+    BuiltinBitcast,
+    BuiltinSizeOf,
+    BuiltinAlignOf,
+    ConstParam,
 };
 
 struct FnParamInfo
@@ -56,6 +64,7 @@ struct FnDeclInfo
     TypeId returnType = kUnitType;
     bool isPub = false;
     bool hasBody = false;
+    bool isGenericInst = false;
 };
 
 struct ConstDeclInfo
@@ -89,6 +98,7 @@ struct SemaResult
     std::vector<FnDeclInfo> fns;
     std::vector<ConstDeclInfo> consts;
     std::vector<LocalInfo> locals; // 1-indexed (0 = sentinel)
+    std::vector<uint64_t> constParamValues; // Indexed by nodeTargets when TargetKind::ConstParam.
 
     std::unordered_map<SymId, uint32_t> fnByName;
     std::unordered_map<SymId, TypeId> typeByName;
@@ -102,7 +112,7 @@ struct SemaResult
     uint32_t entryMainFnIdx = std::numeric_limits<uint32_t>::max();
 };
 
-SemaResult checkModule(const AstPool& ast, NodeId fileRoot, const StringPool& strings, DiagSink& diags);
-SemaResult checkProgram(const AstPool& ast, const Program& program, const StringPool& strings, DiagSink& diags);
+SemaResult checkModule(AstPool& ast, NodeId fileRoot, const StringPool& strings, DiagSink& diags);
+SemaResult checkProgram(AstPool& ast, const Program& program, const StringPool& strings, DiagSink& diags);
 
 } // namespace Stria

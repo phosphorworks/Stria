@@ -396,4 +396,152 @@ std::string dumpAst(const AstPool& ast, NodeId root, const StringPool& strings)
     return out.str();
 }
 
+NodeId cloneSubtree(AstPool& ast, NodeId root)
+{
+    if (root == kInvalidNode || root >= ast.kinds.size()) {
+        return kInvalidNode;
+    }
+
+    // Copy all fields before recursing because AstPool vectors reallocate on add().
+    const NodeKind kind = ast.kinds[root];
+    const Span span = ast.spans[root];
+    const SymId name = ast.names[root];
+    const uint32_t flagBits = ast.flags[root];
+    uint32_t fa = ast.a[root];
+    uint32_t fb = ast.b[root];
+    uint32_t fc = ast.c[root];
+    uint32_t fd = ast.d[root];
+
+    auto cloneList = [&](uint32_t start, uint32_t count) -> NodeList {
+        if (count == 0) {
+            return NodeList{0, 0};
+        }
+        std::vector<NodeId> cloned;
+        cloned.reserve(count);
+        for (uint32_t i = 0; i < count; ++i) {
+            const uint64_t pos = static_cast<uint64_t>(start) + static_cast<uint64_t>(i);
+            if (pos >= ast.listPool.size()) {
+                break;
+            }
+            const NodeId orig = ast.listPool[static_cast<size_t>(pos)];
+            cloned.push_back(cloneSubtree(ast, orig));
+        }
+        return ast.addList(cloned);
+    };
+
+    switch (kind) {
+    case NodeKind::File:
+    case NodeKind::Block:
+    case NodeKind::TupleExpr:
+    case NodeKind::ArrayExpr:
+    case NodeKind::TypeTuple:
+    case NodeKind::PatternTuple:
+    case NodeKind::OverlayDecl:
+    case NodeKind::CapDecl:
+    case NodeKind::CapsetDecl:
+    case NodeKind::Attr:
+    case NodeKind::Variant:
+    case NodeKind::StructDecl:
+    case NodeKind::TableDecl:
+    case NodeKind::EnumDecl: {
+        // Note: EnumDecl stores reprSym (SymId, not NodeId) in c, so fc stays untouched.
+        const NodeList nl = cloneList(fa, fb);
+        fa = nl.start;
+        fb = nl.count;
+        break;
+    }
+    case NodeKind::FnDecl:
+    case NodeKind::LambdaExpr: {
+        const NodeList nl = cloneList(fa, fb);
+        fa = nl.start;
+        fb = nl.count;
+        fc = cloneSubtree(ast, fc);
+        fd = cloneSubtree(ast, fd);
+        break;
+    }
+    case NodeKind::GenParam:
+    case NodeKind::TypeDecl:
+    case NodeKind::WithStmt:
+    case NodeKind::TypeFn: {
+        const NodeList nl = cloneList(fa, fb);
+        fa = nl.start;
+        fb = nl.count;
+        fc = cloneSubtree(ast, fc);
+        break;
+    }
+    case NodeKind::CallExpr:
+    case NodeKind::StructLitExpr:
+    case NodeKind::GenericApplyExpr:
+    case NodeKind::TypePath:
+    case NodeKind::PatternPath:
+    case NodeKind::PatternDotVariant:
+    case NodeKind::MatchExpr: {
+        const NodeList nl = cloneList(fa, fb);
+        fa = nl.start;
+        fb = nl.count;
+        fc = cloneSubtree(ast, fc);
+        break;
+    }
+    case NodeKind::MatchArm:
+    case NodeKind::IfExpr:
+    case NodeKind::ForStmt:
+    case NodeKind::WeakStmt:
+    case NodeKind::LetStmt: {
+        fa = cloneSubtree(ast, fa);
+        fb = cloneSubtree(ast, fb);
+        fc = cloneSubtree(ast, fc);
+        break;
+    }
+    case NodeKind::VarStmt:
+    case NodeKind::CatchExpr:
+    case NodeKind::BinaryExpr:
+    case NodeKind::RangeExpr:
+    case NodeKind::AssignStmt:
+    case NodeKind::CoalesceExpr:
+    case NodeKind::IndexExpr:
+    case NodeKind::TypeArray:
+    case NodeKind::ConstDecl: {
+        // BinaryExpr stores TokenKind in c; CatchExpr stores SymIds in c/d; leave fc/fd untouched.
+        fa = cloneSubtree(ast, fa);
+        fb = cloneSubtree(ast, fb);
+        break;
+    }
+    case NodeKind::UnaryExpr:
+    case NodeKind::MoveExpr:
+    case NodeKind::FailExpr:
+    case NodeKind::TryExpr:
+    case NodeKind::DeferStmt:
+    case NodeKind::ErrDeferStmt:
+    case NodeKind::ReturnStmt:
+    case NodeKind::BreakStmt:
+    case NodeKind::ExprStmt:
+    case NodeKind::LoopExpr:
+    case NodeKind::TrustExpr:
+    case NodeKind::ScopeStmt:
+    case NodeKind::TestDecl:
+    case NodeKind::CallArg:
+    case NodeKind::FieldDecl:
+    case NodeKind::ColDecl:
+    case NodeKind::Param:
+    case NodeKind::TypeView:
+    case NodeKind::FieldExpr:
+    case NodeKind::TupleIndexExpr:
+    case NodeKind::FieldInit:
+    case NodeKind::CapBind:
+    case NodeKind::Contract:
+    case NodeKind::AttrArg:
+    case NodeKind::FailsItem: {
+        // UnaryExpr stores TokenKind in c; leave fc untouched.
+        fa = cloneSubtree(ast, fa);
+        break;
+    }
+    default:
+        // Leaf nodes (LiteralExpr, IdentExpr, DotVariantExpr, PatternWild, PatternLit,
+        // ContinueStmt, ImportDecl, NeedsItem, Bound, etc.) carry no child NodeIds.
+        break;
+    }
+
+    return ast.add(kind, span, name, flagBits, fa, fb, fc, fd);
+}
+
 } // namespace Stria

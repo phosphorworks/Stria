@@ -159,5 +159,6 @@ struct AstPool
 
 const char* nodeKindName(NodeKind kind);
 std::string dumpAst(const AstPool& ast, NodeId root, const StringPool& strings);
+NodeId cloneSubtree(AstPool& ast, NodeId root);
 
 } // namespace Stria
