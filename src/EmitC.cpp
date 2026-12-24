@@ -148,7 +148,11 @@ public:
         if (fileRoot == kInvalidNode || m_ast.kinds[fileRoot] != NodeKind::File) {
             return {};
         }
+        return emitProgram();
+    }
 
+    std::string emitProgram()
+    {
         emitPrelude();
         emitTypeDefs();
         emitDropHelpers();
@@ -230,6 +234,18 @@ private:
         return "l_" + std::to_string(lid) + "_" + std::string(m_strings.view(m_sema.locals[lid].name));
     }
 
+    std::string fnCName(uint32_t fnIdx) const
+    {
+        const auto& fn = m_sema.fns[fnIdx];
+        return "stria_m" + std::to_string(fn.moduleId) + "_fn_" + std::string(m_strings.view(fn.name));
+    }
+
+    std::string constCName(uint32_t cid) const
+    {
+        const auto& ci = m_sema.consts[cid];
+        return "stria_m" + std::to_string(ci.moduleId) + "_const_" + std::string(m_strings.view(ci.name));
+    }
+
     // Value C type (Unit is represented as `stria_unit`, never `void`, so locals/fields/tuples/options work).
     std::string cType(TypeId tid) const
     {
@@ -266,14 +282,20 @@ private:
             return "double";
         case TypeKind::Str:
             return "stria_str";
-        case TypeKind::Struct:
-            return "stria_s_" + std::string(m_strings.view(m_sema.types.structInfo(tid).name));
-        case TypeKind::Table:
-            return "stria_tbl_" + std::string(m_strings.view(m_sema.types.tableInfo(tid).name));
+        case TypeKind::Struct: {
+            const auto& si = m_sema.types.structInfo(tid);
+            return "stria_m" + std::to_string(si.moduleId) + "_s_" + std::string(m_strings.view(si.name));
+        }
+        case TypeKind::Table: {
+            const auto& ti = m_sema.types.tableInfo(tid);
+            return "stria_m" + std::to_string(ti.moduleId) + "_tbl_" + std::string(m_strings.view(ti.name));
+        }
         case TypeKind::TableRow:
             return cType(m_sema.types.tableRowTarget(tid)) + "_row";
-        case TypeKind::Enum:
-            return "stria_e_" + std::string(m_strings.view(m_sema.types.enumInfo(tid).name));
+        case TypeKind::Enum: {
+            const auto& ei = m_sema.types.enumInfo(tid);
+            return "stria_m" + std::to_string(ei.moduleId) + "_e_" + std::string(m_strings.view(ei.name));
+        }
         case TypeKind::Tuple:
             return "stria_tup_" + std::to_string(tid);
         case TypeKind::Option:
@@ -743,17 +765,119 @@ private:
 
     void emitConsts()
     {
-        for (const auto& ci : m_sema.consts) {
+        for (uint32_t cid = 0; cid < m_sema.consts.size(); ++cid) {
+            const auto& ci = m_sema.consts[cid];
             const NodeId init = m_ast.b[ci.declNode];
-            m_out << "static const " << cType(ci.type) << " stria_const_" << m_strings.view(ci.name) << " = "
-                  << emitConstExpr(init) << ";\n";
+            std::unordered_set<uint32_t> visiting{cid};
+            const std::string cname = constCName(cid);
+            const std::string cty = cType(ci.type);
+            m_out << "extern const " << cty << " " << cname << ";\n";
+            m_out << "const " << cty << " " << cname << " = " << emitConstExpr(init, visiting) << ";\n";
         }
         if (!m_sema.consts.empty()) {
             m_out << '\n';
         }
     }
 
-    std::string emitConstExpr(NodeId id)
+    bool evalConstSignedInt(NodeId id, TypeId ty, std::unordered_set<uint32_t>& visiting, int64_t& out, bool& hadError)
+    {
+        if (id == kInvalidNode || !m_sema.types.isSignedInt(ty)) {
+            return false;
+        }
+        if (m_ast.kinds[id] == NodeKind::LiteralExpr && static_cast<TokenKind>(m_ast.c[id]) == TokenKind::IntLit) {
+            uint64_t mag = 0;
+            if (parseUnsignedMagnitude(m_strings.view(m_ast.names[id]), mag)
+                && mag <= static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+                out = static_cast<int64_t>(mag);
+                return true;
+            }
+            return false;
+        }
+        if ((m_ast.kinds[id] == NodeKind::IdentExpr || m_ast.kinds[id] == NodeKind::FieldExpr)
+            && m_sema.nodeTargetKinds[id] == TargetKind::Const) {
+            const uint32_t targetCid = m_sema.nodeTargets[id];
+            if (!visiting.insert(targetCid).second) {
+                m_diags.error("E_CODEGEN_CONST_CYCLE", m_ast.spans[id], "cyclic constant initializer");
+                hadError = true;
+                return false;
+            }
+            const bool ok = evalConstSignedInt(m_ast.b[m_sema.consts[targetCid].declNode],
+                                               m_sema.consts[targetCid].type, visiting, out, hadError);
+            visiting.erase(targetCid);
+            return ok;
+        }
+        if (m_ast.kinds[id] == NodeKind::UnaryExpr) {
+            const auto op = static_cast<TokenKind>(m_ast.c[id]);
+            const NodeId inner = m_ast.a[id];
+            if (op == TokenKind::Minus) {
+                if (inner != kInvalidNode && m_ast.kinds[inner] == NodeKind::LiteralExpr
+                    && static_cast<TokenKind>(m_ast.c[inner]) == TokenKind::IntLit) {
+                    uint64_t mag = 0;
+                    if (!parseUnsignedMagnitude(m_strings.view(m_ast.names[inner]), mag)) {
+                        return false;
+                    }
+                    if (mag == 9223372036854775808ULL) {
+                        out = std::numeric_limits<int64_t>::min();
+                        return true;
+                    }
+                    if (mag <= static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+                        out = -static_cast<int64_t>(mag);
+                        return true;
+                    }
+                    return false;
+                }
+                int64_t innerVal = 0;
+                if (!evalConstSignedInt(inner, ty, visiting, innerVal, hadError)) {
+                    return false;
+                }
+                int64_t minVal = std::numeric_limits<int64_t>::min();
+                switch (m_sema.types.kindOf(ty)) {
+                case TypeKind::I8:
+                    minVal = -128;
+                    break;
+                case TypeKind::I16:
+                    minVal = -32768;
+                    break;
+                case TypeKind::I32:
+                    minVal = -2147483648LL;
+                    break;
+                default:
+                    break;
+                }
+                if (innerVal <= minVal) {
+                    m_diags.error("E_CODEGEN_CONST_OVERFLOW", m_ast.spans[id],
+                                  "signed constant negation overflows target integer type");
+                    hadError = true;
+                    return false;
+                }
+                out = -innerVal;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    std::string formatSignedConstLiteral(int64_t val, TypeId ty) const
+    {
+        switch (m_sema.types.kindOf(ty)) {
+        case TypeKind::I8:
+            return (val == -128) ? "((int8_t)INT8_MIN)" : ("((int8_t)(" + std::to_string(val) + "))");
+        case TypeKind::I16:
+            return (val == -32768) ? "((int16_t)INT16_MIN)" : ("((int16_t)(" + std::to_string(val) + "))");
+        case TypeKind::I32:
+            return (val == -2147483648LL) ? "((int32_t)INT32_MIN)" : ("((int32_t)(" + std::to_string(val) + "))");
+        case TypeKind::I64:
+            return (val == std::numeric_limits<int64_t>::min()) ? "((int64_t)INT64_MIN)"
+                                                                : ("((int64_t)(" + std::to_string(val) + "LL))");
+        case TypeKind::ISize:
+            return (val == std::numeric_limits<int64_t>::min()) ? "((ptrdiff_t)PTRDIFF_MIN)"
+                                                                : ("((ptrdiff_t)(" + std::to_string(val) + "LL))");
+        default:
+            return std::to_string(val);
+        }
+    }
+
+    std::string emitConstExpr(NodeId id, std::unordered_set<uint32_t>& visiting)
     {
         if (id == kInvalidNode) {
             return "{0}";
@@ -767,31 +891,53 @@ private:
             }
             return emitLiteral(id, ty);
         }
+        if ((m_ast.kinds[id] == NodeKind::IdentExpr || m_ast.kinds[id] == NodeKind::FieldExpr)
+            && m_sema.nodeTargetKinds[id] == TargetKind::Const) {
+            const uint32_t targetCid = m_sema.nodeTargets[id];
+            if (!visiting.insert(targetCid).second) {
+                m_diags.error("E_CODEGEN_CONST_CYCLE", m_ast.spans[id], "cyclic constant initializer");
+                return "0";
+            }
+            const std::string val = emitConstExpr(m_ast.b[m_sema.consts[targetCid].declNode], visiting);
+            visiting.erase(targetCid);
+            return val;
+        }
         if (m_ast.kinds[id] == NodeKind::UnaryExpr) {
             const auto op = static_cast<TokenKind>(m_ast.c[id]);
             const NodeId inner = m_ast.a[id];
             if (op == TokenKind::Minus) {
-                if (inner != kInvalidNode && m_ast.kinds[inner] == NodeKind::LiteralExpr
-                    && static_cast<TokenKind>(m_ast.c[inner]) == TokenKind::IntLit) {
-                    return emitSignedNegIntLiteral(m_strings.view(m_ast.names[inner]), ty);
+                if (m_sema.types.isSignedInt(ty)) {
+                    std::unordered_set<uint32_t> evalVisiting = visiting;
+                    int64_t folded = 0;
+                    bool hadError = false;
+                    if (evalConstSignedInt(id, ty, evalVisiting, folded, hadError)) {
+                        return formatSignedConstLiteral(folded, ty);
+                    }
+                    if (hadError) {
+                        return "0";
+                    }
                 }
-                return "(-" + emitConstExpr(inner) + ")";
+                return "(-" + emitConstExpr(inner, visiting) + ")";
             }
             if (op == TokenKind::Bang) {
-                return "(!" + emitConstExpr(inner) + ")";
+                return "(!" + emitConstExpr(inner, visiting) + ")";
             }
             if (op == TokenKind::Tilde) {
-                return "((" + cType(ty) + ")(~" + emitConstExpr(inner) + "))";
+                return "((" + cType(ty) + ")(~" + emitConstExpr(inner, visiting) + "))";
             }
         }
         m_diags.error("E_CODEGEN_UNSUPPORTED_CONST", m_ast.spans[id],
-                      "constant initializer must be a literal or unary literal expression in Stage 0 Milestone 2");
+                      "constant initializer must be a literal, unary expression, or constant reference in Stage 0");
         return "0";
     }
 
-    void emitFnSignature(const FnDeclInfo& fn, std::ostringstream& dst)
+    void emitFnSignature(uint32_t fnIdx, std::ostringstream& dst, bool isProto)
     {
-        dst << "static " << cFnReturnType(fn.returnType) << " stria_fn_" << m_strings.view(fn.name) << "(";
+        const auto& fn = m_sema.fns[fnIdx];
+        if (isProto) {
+            dst << "extern ";
+        }
+        dst << cFnReturnType(fn.returnType) << " " << fnCName(fnIdx) << "(";
         if (fn.params.empty()) {
             dst << "void";
         } else {
@@ -812,11 +958,11 @@ private:
 
     void emitFnPrototypes()
     {
-        for (const auto& fn : m_sema.fns) {
-            if (!fn.hasBody) {
+        for (uint32_t fnIdx = 0; fnIdx < m_sema.fns.size(); ++fnIdx) {
+            if (!m_sema.fns[fnIdx].hasBody) {
                 continue;
             }
-            emitFnSignature(fn, m_out);
+            emitFnSignature(fnIdx, m_out, /*isProto=*/true);
             m_out << ";\n";
         }
         if (!m_sema.fns.empty()) {
@@ -826,18 +972,20 @@ private:
 
     void emitFnBodies()
     {
-        for (const auto& fn : m_sema.fns) {
+        for (uint32_t fnIdx = 0; fnIdx < m_sema.fns.size(); ++fnIdx) {
+            const auto& fn = m_sema.fns[fnIdx];
             if (!fn.hasBody) {
                 continue;
             }
             m_curReturnType = fn.returnType;
             m_scopes.clear();
             m_loops.clear();
-            emitFnSignature(fn, m_out);
+            emitFnSignature(fnIdx, m_out, /*isProto=*/false);
             m_out << " {\n";
             m_scopes.emplace_back();
 
             for (const auto& p : fn.params) {
+                m_out << "    (void)" << localCName(p.localId) << ";\n";
                 if (p.mode != ParamMode::Inout && m_sema.types.needsDrop(p.type)) {
                     m_scopes.back().push_back(CleanupItem::makeDropLocal(p.localId, p.type));
                 }
@@ -866,18 +1014,21 @@ private:
 
     void emitMainWrapper()
     {
-        for (const auto& fn : m_sema.fns) {
-            if (m_strings.view(fn.name) == "main" && fn.hasBody && fn.params.empty()) {
-                m_out << "int main(void) {\n";
-                if (fn.returnType == kUnitType) {
-                    m_out << "    stria_fn_main();\n    return 0;\n";
-                } else {
-                    m_out << "    return (int)stria_fn_main();\n";
-                }
-                m_out << "}\n";
-                break;
-            }
+        if (m_sema.entryMainFnIdx == UINT32_MAX || m_sema.entryMainFnIdx >= m_sema.fns.size()) {
+            return;
         }
+        const auto& fn = m_sema.fns[m_sema.entryMainFnIdx];
+        if (!fn.hasBody || !fn.params.empty()) {
+            return;
+        }
+        const std::string mainCall = fnCName(m_sema.entryMainFnIdx) + "()";
+        m_out << "int main(void) {\n";
+        if (fn.returnType == kUnitType) {
+            m_out << "    " << mainCall << ";\n    return 0;\n";
+        } else {
+            m_out << "    return (int)" << mainCall << ";\n";
+        }
+        m_out << "}\n";
     }
 
     static void indent(std::ostringstream& out, uint32_t level)
@@ -997,6 +1148,8 @@ private:
             }
             indent(out, ind);
             out << cType(ty) << " " << localCName(lid) << " = " << val << ";\n";
+            indent(out, ind);
+            out << "(void)" << localCName(lid) << ";\n";
             if (m_sema.types.needsDrop(ty)) {
                 m_scopes.back().push_back(CleanupItem::makeDropLocal(lid, ty));
             }
@@ -1312,7 +1465,8 @@ private:
             case NodeKind::FieldExpr:
                 if (m_sema.nodeTargetKinds[cur] == TargetKind::OptionNone
                     || m_sema.nodeTargetKinds[cur] == TargetKind::EnumVariant
-                    || m_sema.nodeTargetKinds[cur] == TargetKind::TableColField) {
+                    || m_sema.nodeTargetKinds[cur] == TargetKind::TableColField
+                    || m_sema.nodeTargetKinds[cur] == TargetKind::Const) {
                     return false;
                 }
                 cur = m_ast.a[cur];
@@ -1548,7 +1702,7 @@ private:
                 return localCName(target);
             }
             if (tk == TargetKind::Const) {
-                return "stria_const_" + std::string(m_strings.view(m_sema.consts[target].name));
+                return constCName(target);
             }
             return "((stria_unit){0})";
         }
@@ -1823,6 +1977,9 @@ private:
         }
         case NodeKind::FieldExpr: {
             const TargetKind tk = m_sema.nodeTargetKinds[id];
+            if (tk == TargetKind::Const) {
+                return constCName(m_sema.nodeTargets[id]);
+            }
             if (tk == TargetKind::OptionNone) {
                 const std::string tmp = freshTmp();
                 indent(out, ind);
@@ -2394,7 +2551,7 @@ private:
                 }
                 return {};
             }
-            std::string call = "stria_fn_" + std::string(m_strings.view(fn.name)) + "(";
+            std::string call = fnCName(target) + "(";
             for (size_t i = 0; i < args.size(); ++i) {
                 if (i > 0) {
                     call += ", ";
@@ -2642,6 +2799,12 @@ std::string emitC11(const AstPool& ast, NodeId fileRoot, const StringPool& strin
 {
     CEmitter emitter(ast, strings, sema, diags);
     return emitter.emit(fileRoot);
+}
+
+std::string emitProgramC11(const AstPool& ast, const StringPool& strings, const SemaResult& sema, DiagSink& diags)
+{
+    CEmitter emitter(ast, strings, sema, diags);
+    return emitter.emitProgram();
 }
 
 } // namespace Stria

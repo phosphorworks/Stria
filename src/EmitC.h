@@ -12,8 +12,11 @@
 
 namespace Stria {
 
-// Emit standalone ISO C11 source for a semantically checked Stria module.
+// Emit standalone ISO C11 source for a single semantically checked Stria module.
 std::string emitC11(const AstPool& ast, NodeId fileRoot, const StringPool& strings, const SemaResult& sema,
                     DiagSink& diags);
+
+// Emit standalone ISO C11 source for a semantically checked multi-module Stria program.
+std::string emitProgramC11(const AstPool& ast, const StringPool& strings, const SemaResult& sema, DiagSink& diags);
 
 } // namespace Stria

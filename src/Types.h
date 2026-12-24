@@ -78,6 +78,8 @@ struct StructInfo
 {
     SymId name = kInvalidSym;
     NodeId declNode = kInvalidNode;
+    uint32_t moduleId = 0;
+    bool isPub = false;
     bool isFlat = false;
     bool isLinear = false;
     bool isView = false;
@@ -88,6 +90,8 @@ struct TableInfo
 {
     SymId name = kInvalidSym;
     NodeId declNode = kInvalidNode;
+    uint32_t moduleId = 0;
+    bool isPub = false;
     std::vector<FieldInfo> cols;
 };
 
@@ -101,6 +105,8 @@ struct EnumInfo
 {
     SymId name = kInvalidSym;
     NodeId declNode = kInvalidNode;
+    uint32_t moduleId = 0;
+    bool isPub = false;
     bool isFlat = false;
     bool isLinear = false;
     std::vector<VariantInfo> variants;

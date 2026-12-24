@@ -33,6 +33,8 @@ add_library(stria_core STATIC
     src/Lexer.cpp
     src/Ast.cpp
     src/Parser.cpp
+    src/Manifest.cpp
+    src/ModuleGraph.cpp
     src/Types.cpp
     src/Sema.cpp
     src/EmitC.cpp
@@ -56,6 +58,7 @@ if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING)
         tests/DiagJsonTest.cpp
         tests/SemaTest.cpp
         tests/EmitCTest.cpp
+        tests/ModuleTest.cpp
     )
     target_compile_definitions(stria_tests PRIVATE
         STRIA_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"

@@ -1,0 +1,51 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+#pragma once
+
+#include "Ast.h"
+#include "Diag.h"
+#include "Lexer.h"
+#include "Manifest.h"
+#include "Source.h"
+
+#include <cstdint>
+#include <filesystem>
+#include <optional>
+#include <string>
+#include <vector>
+
+namespace Stria {
+
+struct ModuleImport
+{
+    SymId alias = kInvalidSym;
+    uint32_t targetModuleId = 0;
+    Span span{};
+};
+
+struct LoadedModule
+{
+    uint32_t id = 0;
+    std::string pathStr;
+    SymId pathSym = kInvalidSym;
+    std::filesystem::path filePath;
+    FileId fileId = kInvalidFile;
+    NodeId fileRoot = kInvalidNode;
+    std::vector<ModuleImport> imports;
+};
+
+struct Program
+{
+    std::optional<Manifest> manifest;
+    // Topologically ordered: imported dependencies appear before their importers.
+    std::vector<LoadedModule> modules;
+    uint32_t entryModuleId = 0;
+};
+
+// Load an entry `.stria` file (or project directory containing `stria.toml`) and recursively load all
+// transitive `import` dependencies into one shared `AstPool`, checking for import cycles and `[[dep_rules]]`.
+bool loadProgram(const std::filesystem::path& entryInput, SourceManager& sources, StringPool& strings, AstPool& ast,
+                 DiagSink& diags, Program& out);
+
+} // namespace Stria

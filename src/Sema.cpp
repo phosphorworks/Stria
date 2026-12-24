@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <charconv>
+#include <limits>
 #include <string>
 #include <string_view>
 #include <unordered_set>
@@ -12,6 +13,64 @@
 namespace Stria {
 
 namespace {
+
+bool parseConstIntMagnitude(std::string_view text, uint64_t& out)
+{
+    int base = 10;
+    size_t pos = 0;
+    if (text.size() >= 2 && text[0] == '0' && (text[1] == 'x' || text[1] == 'X')) {
+        base = 16;
+        pos = 2;
+    } else if (text.size() >= 2 && text[0] == '0' && (text[1] == 'b' || text[1] == 'B')) {
+        base = 2;
+        pos = 2;
+    }
+    std::string clean;
+    clean.reserve(text.size());
+    for (size_t i = pos; i < text.size(); ++i) {
+        const char c = text[i];
+        if (c == '_') {
+            continue;
+        }
+        const bool isDigit = (base == 2 && (c == '0' || c == '1')) || (base == 10 && (c >= '0' && c <= '9'))
+            || (base == 16 && ((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')));
+        if (!isDigit) {
+            break;
+        }
+        clean.push_back(c);
+    }
+    if (clean.empty()) {
+        return false;
+    }
+    uint64_t val = 0;
+    const auto [ptr, ec] = std::from_chars(clean.data(), clean.data() + clean.size(), val, base);
+    if (ec != std::errc{} || ptr != clean.data() + clean.size()) {
+        return false;
+    }
+    out = val;
+    return true;
+}
+
+bool signedMinValueForType(TypeKind k, int64_t& minOut)
+{
+    switch (k) {
+    case TypeKind::I8:
+        minOut = -128;
+        return true;
+    case TypeKind::I16:
+        minOut = -32768;
+        return true;
+    case TypeKind::I32:
+        minOut = -2147483648LL;
+        return true;
+    case TypeKind::I64:
+    case TypeKind::ISize:
+        minOut = std::numeric_limits<int64_t>::min();
+        return true;
+    default:
+        return false;
+    }
+}
 
 bool parseDecimalU64(std::string_view text, uint64_t& out)
 {
@@ -113,249 +172,329 @@ public:
         m_moved.push_back(false);
     }
 
-    void checkFile(NodeId root)
+    void checkProgram(const Program& program)
     {
-        if (root == kInvalidNode || m_ast.kinds[root] != NodeKind::File) {
-            return;
-        }
-        const uint32_t start = m_ast.a[root];
-        const uint32_t count = m_ast.b[root];
+        m_out.entryModuleId = program.entryModuleId;
+        m_entryMod = program.entryModuleId;
+        m_modules.clear();
+        m_modules.resize(program.modules.size());
 
-        // Pass 1a: Register nominal type names and forward type alias declarations.
-        for (uint32_t i = 0; i < count; ++i) {
-            const NodeId decl = listItem(start, i);
-            m_out.topDecls.push_back(decl);
-            switch (m_ast.kinds[decl]) {
-            case NodeKind::StructDecl: {
-                const SymId name = m_ast.names[decl];
-                if (!checkDuplicateType(name, m_ast.spans[decl])) {
-                    StructInfo info;
-                    info.name = name;
-                    info.declNode = decl;
-                    info.isLinear = (m_ast.flags[decl] & kFlagLinear) != 0;
-                    info.isView = (m_ast.flags[decl] & kFlagView) != 0;
-                    info.isFlat = hasAttr(decl, "flat");
-                    const TypeId tid = m_out.types.addStruct(std::move(info));
-                    m_out.typeByName[name] = tid;
-                    setNode(decl, tid, TargetKind::TypeName, tid);
-                }
-                break;
-            }
-            case NodeKind::TableDecl: {
-                const SymId name = m_ast.names[decl];
-                if (!checkDuplicateType(name, m_ast.spans[decl])) {
-                    TableInfo info;
-                    info.name = name;
-                    info.declNode = decl;
-                    const TypeId tid = m_out.types.addTable(std::move(info));
-                    m_out.typeByName[name] = tid;
-                    setNode(decl, tid, TargetKind::TypeName, tid);
-                }
-                break;
-            }
-            case NodeKind::EnumDecl: {
-                const SymId name = m_ast.names[decl];
-                if (!checkDuplicateType(name, m_ast.spans[decl])) {
-                    EnumInfo info;
-                    info.name = name;
-                    info.declNode = decl;
-                    info.isLinear = (m_ast.flags[decl] & kFlagLinear) != 0;
-                    info.isFlat = hasAttr(decl, "flat");
-                    const TypeId tid = m_out.types.addEnum(std::move(info));
-                    m_out.typeByName[name] = tid;
-                    setNode(decl, tid, TargetKind::TypeName, tid);
-                }
-                break;
-            }
-            case NodeKind::TypeDecl: {
-                const SymId name = m_ast.names[decl];
-                if (!checkDuplicateType(name, m_ast.spans[decl])) {
-                    m_pendingAliases[name] = decl;
-                }
-                break;
-            }
-            default:
-                break;
+        for (size_t i = 0; i < program.modules.size(); ++i) {
+            const auto& lm = program.modules[i];
+            auto& env = m_modules[i];
+            env.id = static_cast<uint32_t>(i);
+            env.pathStr = lm.pathStr;
+            env.fileRoot = lm.fileRoot;
+            for (const auto& imp : lm.imports) {
+                env.importAliasToModId[imp.alias] = imp.targetModuleId;
+                env.importAliasByStr[m_strings.view(imp.alias)] = imp.targetModuleId;
             }
         }
 
-        // Resolve all type aliases (supports forward references with cycle detection).
-        for (NodeId decl : m_out.topDecls) {
-            if (m_ast.kinds[decl] == NodeKind::TypeDecl) {
-                (void)resolveAlias(m_ast.names[decl]);
+        // Pass 1a: Register nominal type names and forward type alias declarations in every module.
+        for (uint32_t modId = 0; modId < m_modules.size(); ++modId) {
+            m_curMod = modId;
+            const NodeId root = m_modules[modId].fileRoot;
+            if (root == kInvalidNode || m_ast.kinds[root] != NodeKind::File) {
+                continue;
+            }
+            const uint32_t start = m_ast.a[root];
+            const uint32_t count = m_ast.b[root];
+            for (uint32_t i = 0; i < count; ++i) {
+                const NodeId decl = listItem(start, i);
+                m_modules[modId].topDecls.push_back(decl);
+                m_out.topDecls.push_back(decl);
+                const bool isPub = (m_ast.flags[decl] & kFlagPub) != 0;
+                switch (m_ast.kinds[decl]) {
+                case NodeKind::StructDecl: {
+                    const SymId name = m_ast.names[decl];
+                    if (!checkDuplicateType(name, m_ast.spans[decl])) {
+                        StructInfo info;
+                        info.name = name;
+                        info.declNode = decl;
+                        info.moduleId = modId;
+                        info.isPub = isPub;
+                        info.isLinear = (m_ast.flags[decl] & kFlagLinear) != 0;
+                        info.isView = (m_ast.flags[decl] & kFlagView) != 0;
+                        info.isFlat = hasAttr(decl, "flat");
+                        const TypeId tid = m_out.types.addStruct(std::move(info));
+                        registerModuleType(modId, name, tid, isPub);
+                        setNode(decl, tid, TargetKind::TypeName, tid);
+                    }
+                    break;
+                }
+                case NodeKind::TableDecl: {
+                    const SymId name = m_ast.names[decl];
+                    if (!checkDuplicateType(name, m_ast.spans[decl])) {
+                        TableInfo info;
+                        info.name = name;
+                        info.declNode = decl;
+                        info.moduleId = modId;
+                        info.isPub = isPub;
+                        const TypeId tid = m_out.types.addTable(std::move(info));
+                        registerModuleType(modId, name, tid, isPub);
+                        setNode(decl, tid, TargetKind::TypeName, tid);
+                    }
+                    break;
+                }
+                case NodeKind::EnumDecl: {
+                    const SymId name = m_ast.names[decl];
+                    if (!checkDuplicateType(name, m_ast.spans[decl])) {
+                        EnumInfo info;
+                        info.name = name;
+                        info.declNode = decl;
+                        info.moduleId = modId;
+                        info.isPub = isPub;
+                        info.isLinear = (m_ast.flags[decl] & kFlagLinear) != 0;
+                        info.isFlat = hasAttr(decl, "flat");
+                        const TypeId tid = m_out.types.addEnum(std::move(info));
+                        registerModuleType(modId, name, tid, isPub);
+                        setNode(decl, tid, TargetKind::TypeName, tid);
+                    }
+                    break;
+                }
+                case NodeKind::TypeDecl: {
+                    const SymId name = m_ast.names[decl];
+                    if (!checkDuplicateType(name, m_ast.spans[decl])) {
+                        m_modules[modId].pendingAliases[name] = decl;
+                        m_modules[modId].pendingAliasByStr[m_strings.view(name)] = name;
+                        m_modules[modId].typeIsPub[name] = isPub;
+                    }
+                    break;
+                }
+                default:
+                    break;
+                }
+            }
+        }
+
+        // Resolve all type aliases across modules (dependencies first, supports forward & cross-module references).
+        for (uint32_t modId = 0; modId < m_modules.size(); ++modId) {
+            m_curMod = modId;
+            for (NodeId decl : m_modules[modId].topDecls) {
+                if (m_ast.kinds[decl] == NodeKind::TypeDecl) {
+                    (void)resolveAliasInModule(modId, m_ast.names[decl]);
+                }
             }
         }
 
         // Pass 1b: Resolve struct fields, table columns, enum variants, constants, and fn signatures.
-        for (NodeId decl : m_out.topDecls) {
-            switch (m_ast.kinds[decl]) {
-            case NodeKind::StructDecl: {
-                const TypeId tid = m_out.nodeTypes[decl];
-                if (m_out.types.kindOf(tid) != TypeKind::Struct) {
+        for (uint32_t modId = 0; modId < m_modules.size(); ++modId) {
+            m_curMod = modId;
+            for (NodeId decl : m_modules[modId].topDecls) {
+                switch (m_ast.kinds[decl]) {
+                case NodeKind::StructDecl: {
+                    const TypeId tid = m_out.nodeTypes[decl];
+                    if (m_out.types.kindOf(tid) != TypeKind::Struct) {
+                        break;
+                    }
+                    const uint32_t s = m_ast.a[decl];
+                    const uint32_t c = m_ast.b[decl];
+                    std::unordered_set<SymId> seen;
+                    for (uint32_t i = 0; i < c; ++i) {
+                        const NodeId item = listItem(s, i);
+                        if (m_ast.kinds[item] != NodeKind::FieldDecl) {
+                            continue;
+                        }
+                        const SymId fname = m_ast.names[item];
+                        if (!seen.insert(fname).second) {
+                            m_diags.error("E_SEMA_DUPLICATE_FIELD", m_ast.spans[item],
+                                          "duplicate field '" + std::string(m_strings.view(fname)) + "'");
+                            continue;
+                        }
+                        const TypeId fty = resolveType(m_ast.a[item]);
+                        setNode(item, fty);
+                        m_out.types.structInfo(tid).fields.push_back(FieldInfo{fname, fty, false});
+                    }
                     break;
                 }
-                const uint32_t s = m_ast.a[decl];
-                const uint32_t c = m_ast.b[decl];
-                std::unordered_set<SymId> seen;
-                for (uint32_t i = 0; i < c; ++i) {
-                    const NodeId item = listItem(s, i);
-                    if (m_ast.kinds[item] != NodeKind::FieldDecl) {
-                        continue;
+                case NodeKind::TableDecl: {
+                    const TypeId tid = m_out.nodeTypes[decl];
+                    if (m_out.types.kindOf(tid) != TypeKind::Table) {
+                        break;
                     }
-                    const SymId fname = m_ast.names[item];
-                    if (!seen.insert(fname).second) {
-                        m_diags.error("E_SEMA_DUPLICATE_FIELD", m_ast.spans[item],
-                                      "duplicate field '" + std::string(m_strings.view(fname)) + "'");
-                        continue;
+                    const uint32_t s = m_ast.a[decl];
+                    const uint32_t c = m_ast.b[decl];
+                    std::unordered_set<SymId> seen;
+                    for (uint32_t i = 0; i < c; ++i) {
+                        const NodeId item = listItem(s, i);
+                        if (m_ast.kinds[item] != NodeKind::ColDecl) {
+                            continue;
+                        }
+                        const SymId cname = m_ast.names[item];
+                        if (!seen.insert(cname).second) {
+                            m_diags.error("E_SEMA_DUPLICATE_FIELD", m_ast.spans[item],
+                                          "duplicate column '" + std::string(m_strings.view(cname)) + "'");
+                            continue;
+                        }
+                        const TypeId cty = resolveType(m_ast.a[item]);
+                        const bool isCold = (m_ast.flags[item] & kFlagCold) != 0;
+                        setNode(item, cty);
+                        m_out.types.tableInfo(tid).cols.push_back(FieldInfo{cname, cty, isCold});
                     }
-                    const TypeId fty = resolveType(m_ast.a[item]);
-                    setNode(item, fty);
-                    m_out.types.structInfo(tid).fields.push_back(FieldInfo{fname, fty, false});
-                }
-                break;
-            }
-            case NodeKind::TableDecl: {
-                const TypeId tid = m_out.nodeTypes[decl];
-                if (m_out.types.kindOf(tid) != TypeKind::Table) {
                     break;
                 }
-                const uint32_t s = m_ast.a[decl];
-                const uint32_t c = m_ast.b[decl];
-                std::unordered_set<SymId> seen;
-                for (uint32_t i = 0; i < c; ++i) {
-                    const NodeId item = listItem(s, i);
-                    if (m_ast.kinds[item] != NodeKind::ColDecl) {
-                        continue;
+                case NodeKind::EnumDecl: {
+                    const TypeId tid = m_out.nodeTypes[decl];
+                    if (m_out.types.kindOf(tid) != TypeKind::Enum) {
+                        break;
                     }
-                    const SymId cname = m_ast.names[item];
-                    if (!seen.insert(cname).second) {
-                        m_diags.error("E_SEMA_DUPLICATE_FIELD", m_ast.spans[item],
-                                      "duplicate column '" + std::string(m_strings.view(cname)) + "'");
-                        continue;
+                    const uint32_t s = m_ast.a[decl];
+                    const uint32_t c = m_ast.b[decl];
+                    std::unordered_set<SymId> seen;
+                    for (uint32_t i = 0; i < c; ++i) {
+                        const NodeId item = listItem(s, i);
+                        if (m_ast.kinds[item] != NodeKind::Variant) {
+                            continue;
+                        }
+                        const SymId vname = m_ast.names[item];
+                        if (!seen.insert(vname).second) {
+                            m_diags.error("E_SEMA_DUPLICATE_VARIANT", m_ast.spans[item],
+                                          "duplicate variant '" + std::string(m_strings.view(vname)) + "'");
+                            continue;
+                        }
+                        VariantInfo vi;
+                        vi.name = vname;
+                        const uint32_t ps = m_ast.a[item];
+                        const uint32_t pc = m_ast.b[item];
+                        for (uint32_t j = 0; j < pc; ++j) {
+                            vi.payloads.push_back(resolveType(listItem(ps, j)));
+                        }
+                        m_out.types.enumInfo(tid).variants.push_back(std::move(vi));
                     }
-                    const TypeId cty = resolveType(m_ast.a[item]);
-                    const bool isCold = (m_ast.flags[item] & kFlagCold) != 0;
-                    setNode(item, cty);
-                    m_out.types.tableInfo(tid).cols.push_back(FieldInfo{cname, cty, isCold});
-                }
-                break;
-            }
-            case NodeKind::EnumDecl: {
-                const TypeId tid = m_out.nodeTypes[decl];
-                if (m_out.types.kindOf(tid) != TypeKind::Enum) {
                     break;
                 }
-                const uint32_t s = m_ast.a[decl];
-                const uint32_t c = m_ast.b[decl];
-                std::unordered_set<SymId> seen;
-                for (uint32_t i = 0; i < c; ++i) {
-                    const NodeId item = listItem(s, i);
-                    if (m_ast.kinds[item] != NodeKind::Variant) {
-                        continue;
+                case NodeKind::ConstDecl: {
+                    const SymId name = m_ast.names[decl];
+                    if (curMod().constByName.contains(name) || curMod().fnByName.contains(name)) {
+                        m_diags.error("E_SEMA_DUPLICATE_DECL", m_ast.spans[decl],
+                                      "duplicate declaration '" + std::string(m_strings.view(name)) + "'");
+                        break;
                     }
-                    const SymId vname = m_ast.names[item];
-                    if (!seen.insert(vname).second) {
-                        m_diags.error("E_SEMA_DUPLICATE_VARIANT", m_ast.spans[item],
-                                      "duplicate variant '" + std::string(m_strings.view(vname)) + "'");
-                        continue;
-                    }
-                    VariantInfo vi;
-                    vi.name = vname;
-                    const uint32_t ps = m_ast.a[item];
-                    const uint32_t pc = m_ast.b[item];
-                    for (uint32_t j = 0; j < pc; ++j) {
-                        vi.payloads.push_back(resolveType(listItem(ps, j)));
-                    }
-                    m_out.types.enumInfo(tid).variants.push_back(std::move(vi));
-                }
-                break;
-            }
-            case NodeKind::ConstDecl: {
-                const SymId name = m_ast.names[decl];
-                if (m_out.constByName.contains(name) || m_out.fnByName.contains(name)) {
-                    m_diags.error("E_SEMA_DUPLICATE_DECL", m_ast.spans[decl],
-                                  "duplicate declaration '" + std::string(m_strings.view(name)) + "'");
+                    const TypeId ty = resolveType(m_ast.a[decl]);
+                    const bool isPub = (m_ast.flags[decl] & kFlagPub) != 0;
+                    const auto cid = static_cast<uint32_t>(m_out.consts.size());
+                    m_out.consts.push_back(ConstDeclInfo{name, decl, modId, ty, isPub});
+                    curMod().constByName[name] = cid;
+                    setNode(decl, ty, TargetKind::Const, cid);
                     break;
                 }
-                const TypeId ty = resolveType(m_ast.a[decl]);
-                const auto cid = static_cast<uint32_t>(m_out.consts.size());
-                m_out.consts.push_back(ConstDeclInfo{name, decl, ty});
-                m_out.constByName[name] = cid;
-                setNode(decl, ty, TargetKind::Const, cid);
-                break;
-            }
-            case NodeKind::FnDecl: {
-                const SymId name = m_ast.names[decl];
-                if (m_out.fnByName.contains(name) || m_out.constByName.contains(name)) {
-                    m_diags.error("E_SEMA_DUPLICATE_DECL", m_ast.spans[decl],
-                                  "duplicate declaration '" + std::string(m_strings.view(name)) + "'");
-                    break;
-                }
-                FnDeclInfo fn;
-                fn.name = name;
-                fn.declNode = decl;
-                fn.isPub = (m_ast.flags[decl] & kFlagPub) != 0;
-                fn.hasBody = m_ast.d[decl] != kInvalidNode;
-                fn.returnType = (m_ast.c[decl] != kInvalidNode) ? resolveType(m_ast.c[decl]) : kUnitType;
+                case NodeKind::FnDecl: {
+                    const SymId name = m_ast.names[decl];
+                    if (curMod().fnByName.contains(name) || curMod().constByName.contains(name)) {
+                        m_diags.error("E_SEMA_DUPLICATE_DECL", m_ast.spans[decl],
+                                      "duplicate declaration '" + std::string(m_strings.view(name)) + "'");
+                        break;
+                    }
+                    FnDeclInfo fn;
+                    fn.name = name;
+                    fn.declNode = decl;
+                    fn.moduleId = modId;
+                    fn.isPub = (m_ast.flags[decl] & kFlagPub) != 0;
+                    fn.hasBody = m_ast.d[decl] != kInvalidNode;
+                    fn.returnType = (m_ast.c[decl] != kInvalidNode) ? resolveType(m_ast.c[decl]) : kUnitType;
 
-                const uint32_t s = m_ast.a[decl];
-                const uint32_t c = m_ast.b[decl];
-                for (uint32_t i = 0; i < c; ++i) {
-                    const NodeId item = listItem(s, i);
-                    if (m_ast.kinds[item] != NodeKind::Param) {
-                        continue;
+                    const uint32_t s = m_ast.a[decl];
+                    const uint32_t c = m_ast.b[decl];
+                    for (uint32_t i = 0; i < c; ++i) {
+                        const NodeId item = listItem(s, i);
+                        if (m_ast.kinds[item] != NodeKind::Param) {
+                            continue;
+                        }
+                        FnParamInfo pi;
+                        pi.name = m_ast.names[item];
+                        pi.type = resolveType(m_ast.a[item]);
+                        const uint32_t pf = m_ast.flags[item];
+                        if ((pf & kFlagInout) != 0) {
+                            pi.mode = ParamMode::Inout;
+                        } else if ((pf & kFlagMove) != 0) {
+                            pi.mode = ParamMode::Move;
+                        } else {
+                            pi.mode = ParamMode::In;
+                        }
+                        setNode(item, pi.type);
+                        fn.params.push_back(pi);
                     }
-                    FnParamInfo pi;
-                    pi.name = m_ast.names[item];
-                    pi.type = resolveType(m_ast.a[item]);
-                    const uint32_t pf = m_ast.flags[item];
-                    if ((pf & kFlagInout) != 0) {
-                        pi.mode = ParamMode::Inout;
-                    } else if ((pf & kFlagMove) != 0) {
-                        pi.mode = ParamMode::Move;
-                    } else {
-                        pi.mode = ParamMode::In;
+                    if (modId == m_entryMod && m_strings.view(name) == "main" && fn.hasBody) {
+                        if (!fn.params.empty() || (fn.returnType != kUnitType && fn.returnType != kI32Type)) {
+                            m_diags.error("E_SEMA_MAIN_SIGNATURE", m_ast.spans[decl],
+                                          "'main' must take no parameters and return '()' or 'i32'");
+                        }
                     }
-                    setNode(item, pi.type);
-                    fn.params.push_back(pi);
+                    const auto fnIdx = static_cast<uint32_t>(m_out.fns.size());
+                    if (modId == m_entryMod && m_strings.view(name) == "main" && fn.hasBody) {
+                        m_out.entryMainFnIdx = fnIdx;
+                    }
+                    m_out.fns.push_back(std::move(fn));
+                    curMod().fnByName[name] = fnIdx;
+                    setNode(decl, m_out.fns[fnIdx].returnType, TargetKind::Fn, fnIdx);
+                    break;
                 }
-                if (m_strings.view(name) == "main" && fn.hasBody) {
-                    if (!fn.params.empty() || (fn.returnType != kUnitType && fn.returnType != kI32Type)) {
-                        m_diags.error("E_SEMA_MAIN_SIGNATURE", m_ast.spans[decl],
-                                      "'main' must take no parameters and return '()' or 'i32'");
-                    }
+                default:
+                    break;
                 }
-                const auto fnIdx = static_cast<uint32_t>(m_out.fns.size());
-                m_out.fns.push_back(std::move(fn));
-                m_out.fnByName[name] = fnIdx;
-                setNode(decl, m_out.fns[fnIdx].returnType, TargetKind::Fn, fnIdx);
-                break;
-            }
-            default:
-                break;
             }
         }
 
-        // Pass 1c: Detect cyclic value types (infinite-size struct/enum/tuple/array/option cycles).
+        // Expose entry module lookup tables on SemaResult for single-module consumers and tests.
+        if (m_entryMod < m_modules.size()) {
+            m_out.typeByName = m_modules[m_entryMod].typeByName;
+            m_out.constByName = m_modules[m_entryMod].constByName;
+            m_out.fnByName = m_modules[m_entryMod].fnByName;
+        }
+
+        // Pass 1c: Detect cyclic value types (infinite-size struct/enum/table/tuple/array/option cycles).
         checkTypeCycles();
 
-        // Pass 2: Check constant initializers and function bodies.
+        // Pass 2: Check constant initializers and function bodies in topological module order.
         for (uint32_t cid = 0; cid < m_out.consts.size(); ++cid) {
+            m_curMod = m_out.consts[cid].moduleId;
             const NodeId decl = m_out.consts[cid].declNode;
             const TypeId expected = m_out.consts[cid].type;
+            if (expected != kErrorType && m_out.types.needsDrop(expected)) {
+                m_diags.error("E_SEMA_CONST_TYPE", m_ast.spans[decl],
+                              "constant type '" + m_out.types.format(expected, m_strings)
+                                  + "' owns heap resources and cannot be declared `const`");
+            }
             const TypeId got = checkExpr(m_ast.b[decl], expected);
             checkAssignable(expected, got, m_ast.spans[m_ast.b[decl]], "constant initializer");
+        }
+        for (uint32_t cid = 0; cid < m_out.consts.size(); ++cid) {
+            m_curMod = m_out.consts[cid].moduleId;
+            std::unordered_set<uint32_t> visiting{cid};
+            int64_t folded = 0;
+            bool hasSigned = false;
+            validateConstExpr(m_ast.b[m_out.consts[cid].declNode], visiting, folded, hasSigned);
         }
 
         for (uint32_t fnIdx = 0; fnIdx < m_out.fns.size(); ++fnIdx) {
             if (!m_out.fns[fnIdx].hasBody) {
                 continue;
             }
+            m_curMod = m_out.fns[fnIdx].moduleId;
             checkFnBody(fnIdx);
         }
     }
 
 private:
+    struct ModuleEnv
+    {
+        uint32_t id = 0;
+        std::string pathStr;
+        NodeId fileRoot = kInvalidNode;
+        std::vector<NodeId> topDecls;
+        std::unordered_map<SymId, TypeId> typeByName;
+        std::unordered_map<std::string_view, SymId> typeSymByStr;
+        std::unordered_map<SymId, bool> typeIsPub;
+        std::unordered_map<SymId, NodeId> pendingAliases;
+        std::unordered_map<std::string_view, SymId> pendingAliasByStr;
+        std::unordered_set<SymId> resolvingAliases;
+        std::unordered_map<SymId, uint32_t> constByName;
+        std::unordered_map<SymId, uint32_t> fnByName;
+        std::unordered_map<SymId, uint32_t> importAliasToModId;
+        std::unordered_map<std::string_view, uint32_t> importAliasByStr;
+    };
+
     struct LoopFrame
     {
         SymId label = kInvalidSym;
@@ -369,8 +508,26 @@ private:
     DiagSink& m_diags;
     SemaResult& m_out;
 
-    std::unordered_map<SymId, NodeId> m_pendingAliases;
-    std::unordered_set<SymId> m_resolvingAliases;
+    std::vector<ModuleEnv> m_modules;
+    uint32_t m_curMod = 0;
+    uint32_t m_entryMod = 0;
+
+    ModuleEnv& curMod()
+    {
+        return m_modules[m_curMod];
+    }
+    const ModuleEnv& curMod() const
+    {
+        return m_modules[m_curMod];
+    }
+
+    void registerModuleType(uint32_t modId, SymId name, TypeId tid, bool isPub)
+    {
+        auto& env = m_modules[modId];
+        env.typeByName[name] = tid;
+        env.typeSymByStr[m_strings.view(name)] = name;
+        env.typeIsPub[name] = isPub;
+    }
 
     struct CallArgTracker
     {
@@ -442,34 +599,62 @@ private:
 
     bool checkDuplicateType(SymId name, Span sp)
     {
-        if (m_out.typeByName.contains(name) || m_pendingAliases.contains(name)) {
+        if (curMod().typeByName.contains(name) || curMod().pendingAliases.contains(name)) {
             m_diags.error("E_SEMA_DUPLICATE_TYPE", sp, "duplicate type '" + std::string(m_strings.view(name)) + "'");
             return true;
         }
         return false;
     }
 
-    TypeId resolveAlias(SymId name)
+    TypeId resolveAliasInModule(uint32_t modId, SymId name)
     {
-        if (const auto it = m_out.typeByName.find(name); it != m_out.typeByName.end()) {
+        auto& env = m_modules[modId];
+        if (const auto it = env.typeByName.find(name); it != env.typeByName.end()) {
             return it->second;
         }
-        const auto pit = m_pendingAliases.find(name);
-        if (pit == m_pendingAliases.end()) {
+        const auto pit = env.pendingAliases.find(name);
+        if (pit == env.pendingAliases.end()) {
             return kErrorType;
         }
         const NodeId decl = pit->second;
-        if (!m_resolvingAliases.insert(name).second) {
+        if (!env.resolvingAliases.insert(name).second) {
             m_diags.error("E_SEMA_CYCLIC_TYPE", m_ast.spans[decl],
                           "cyclic type alias '" + std::string(m_strings.view(name)) + "'");
-            m_out.typeByName[name] = kErrorType;
+            registerModuleType(modId, name, kErrorType, env.typeIsPub[name]);
             return kErrorType;
         }
+        const uint32_t prevMod = m_curMod;
+        m_curMod = modId;
         const TypeId target = resolveType(m_ast.c[decl]);
-        m_resolvingAliases.erase(name);
-        m_out.typeByName[name] = target;
+        m_curMod = prevMod;
+        env.resolvingAliases.erase(name);
+        registerModuleType(modId, name, target, env.typeIsPub[name]);
         setNode(decl, target, TargetKind::TypeName, target);
         return target;
+    }
+
+    TypeId lookupImportedType(uint32_t targetModId, std::string_view typeName, Span useSpan)
+    {
+        auto& targetEnv = m_modules[targetModId];
+        SymId sym = kInvalidSym;
+        if (const auto sit = targetEnv.typeSymByStr.find(typeName); sit != targetEnv.typeSymByStr.end()) {
+            sym = sit->second;
+        } else if (const auto pit = targetEnv.pendingAliasByStr.find(typeName);
+                   pit != targetEnv.pendingAliasByStr.end()) {
+            sym = pit->second;
+            (void)resolveAliasInModule(targetModId, sym);
+        }
+        if (sym == kInvalidSym) {
+            m_diags.error("E_SEMA_UNKNOWN_TYPE", useSpan,
+                          "module '" + targetEnv.pathStr + "' has no type '" + std::string(typeName) + "'");
+            return kErrorType;
+        }
+        if (targetModId != m_curMod && !targetEnv.typeIsPub[sym]) {
+            m_diags.error("E_SEMA_PRIVATE_ITEM", useSpan,
+                          "type '" + std::string(typeName) + "' in module '" + targetEnv.pathStr + "' is private",
+                          "mark the declaration `pub` to export it");
+        }
+        return targetEnv.typeByName[sym];
     }
 
     void checkTypeCycles()
@@ -573,6 +758,84 @@ private:
         }
     }
 
+    void validateConstExpr(NodeId id, std::unordered_set<uint32_t>& visiting, int64_t& signedOut, bool& hasSigned)
+    {
+        hasSigned = false;
+        if (id == kInvalidNode) {
+            return;
+        }
+        const TypeId ty = m_out.nodeTypes[id];
+        if (ty == kErrorType) {
+            return;
+        }
+        if (m_ast.kinds[id] == NodeKind::LiteralExpr) {
+            const auto tk = static_cast<TokenKind>(m_ast.c[id]);
+            if (tk == TokenKind::IntLit && m_out.types.isSignedInt(ty)) {
+                uint64_t mag = 0;
+                if (parseConstIntMagnitude(m_strings.view(m_ast.names[id]), mag)
+                    && mag <= static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+                    signedOut = static_cast<int64_t>(mag);
+                    hasSigned = true;
+                }
+            }
+            return;
+        }
+        if ((m_ast.kinds[id] == NodeKind::IdentExpr || m_ast.kinds[id] == NodeKind::FieldExpr)
+            && m_out.nodeTargetKinds[id] == TargetKind::Const) {
+            const uint32_t targetCid = m_out.nodeTargets[id];
+            if (!visiting.insert(targetCid).second) {
+                m_diags.error("E_SEMA_CONST_CYCLE", m_ast.spans[id], "cyclic constant initializer");
+                return;
+            }
+            validateConstExpr(m_ast.b[m_out.consts[targetCid].declNode], visiting, signedOut, hasSigned);
+            visiting.erase(targetCid);
+            return;
+        }
+        if (m_ast.kinds[id] == NodeKind::UnaryExpr) {
+            const auto op = static_cast<TokenKind>(m_ast.c[id]);
+            const NodeId inner = m_ast.a[id];
+            if (op == TokenKind::Minus) {
+                if (inner != kInvalidNode && m_ast.kinds[inner] == NodeKind::LiteralExpr
+                    && static_cast<TokenKind>(m_ast.c[inner]) == TokenKind::IntLit && m_out.types.isSignedInt(ty)) {
+                    uint64_t mag = 0;
+                    if (parseConstIntMagnitude(m_strings.view(m_ast.names[inner]), mag)) {
+                        if (mag == 9223372036854775808ULL) {
+                            signedOut = std::numeric_limits<int64_t>::min();
+                            hasSigned = true;
+                        } else if (mag <= static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+                            signedOut = -static_cast<int64_t>(mag);
+                            hasSigned = true;
+                        }
+                    }
+                    return;
+                }
+                int64_t innerVal = 0;
+                bool innerHasSigned = false;
+                validateConstExpr(inner, visiting, innerVal, innerHasSigned);
+                if (innerHasSigned && m_out.types.isSignedInt(ty)) {
+                    int64_t minVal = 0;
+                    if (signedMinValueForType(m_out.types.kindOf(ty), minVal) && innerVal <= minVal) {
+                        m_diags.error("E_SEMA_CONST_OVERFLOW", m_ast.spans[id],
+                                      "signed constant negation overflows type '" + m_out.types.format(ty, m_strings)
+                                          + "'");
+                        return;
+                    }
+                    signedOut = -innerVal;
+                    hasSigned = true;
+                }
+                return;
+            }
+            if (op == TokenKind::Bang || op == TokenKind::Tilde) {
+                int64_t unusedVal = 0;
+                bool unusedSigned = false;
+                validateConstExpr(inner, visiting, unusedVal, unusedSigned);
+                return;
+            }
+        }
+        m_diags.error("E_SEMA_CONST_EXPR", m_ast.spans[id],
+                      "constant initializer must be a literal, unary expression, or constant reference in Stage 0");
+    }
+
     uint32_t addLocal(SymId name, TypeId type, Span sp, bool isMut, bool isInoutParam, bool isParam)
     {
         const auto id = static_cast<uint32_t>(m_out.locals.size());
@@ -664,12 +927,23 @@ private:
                 setNode(node, opt);
                 return opt;
             }
-            if (const auto it = m_out.typeByName.find(sym); it != m_out.typeByName.end()) {
+            if (const size_t dot = name.find('.'); dot != std::string_view::npos) {
+                const std::string_view alias = name.substr(0, dot);
+                const std::string_view tname = name.substr(dot + 1);
+                if (const auto ait = curMod().importAliasByStr.find(alias); ait != curMod().importAliasByStr.end()) {
+                    const TypeId tid = lookupImportedType(ait->second, tname, m_ast.spans[node]);
+                    setNode(node, tid, TargetKind::TypeName, tid);
+                    return tid;
+                }
+                m_diags.error("E_SEMA_UNKNOWN_TYPE", m_ast.spans[node], "unknown type '" + std::string(name) + "'");
+                return kErrorType;
+            }
+            if (const auto it = curMod().typeByName.find(sym); it != curMod().typeByName.end()) {
                 setNode(node, it->second, TargetKind::TypeName, it->second);
                 return it->second;
             }
-            if (m_pendingAliases.contains(sym)) {
-                const TypeId tid = resolveAlias(sym);
+            if (curMod().pendingAliases.contains(sym)) {
+                const TypeId tid = resolveAliasInModule(m_curMod, sym);
                 setNode(node, tid, TargetKind::TypeName, tid);
                 return tid;
             }
@@ -1183,7 +1457,8 @@ private:
             case NodeKind::FieldExpr:
                 if (m_out.nodeTargetKinds[cur] == TargetKind::OptionNone
                     || m_out.nodeTargetKinds[cur] == TargetKind::EnumVariant
-                    || m_out.nodeTargetKinds[cur] == TargetKind::TableColField) {
+                    || m_out.nodeTargetKinds[cur] == TargetKind::TableColField
+                    || m_out.nodeTargetKinds[cur] == TargetKind::Const) {
                     return PlaceMutInfo{};
                 }
                 cur = m_ast.a[cur];
@@ -1419,14 +1694,15 @@ private:
                 setNode(id, m_out.locals[lid].type, TargetKind::Local, lid);
                 return m_out.locals[lid].type;
             }
-            if (const auto cit = m_out.constByName.find(name); cit != m_out.constByName.end()) {
+            if (const auto cit = curMod().constByName.find(name); cit != curMod().constByName.end()) {
                 const TypeId ty = m_out.consts[cit->second].type;
                 setNode(id, ty, TargetKind::Const, cit->second);
                 return ty;
             }
             const std::string_view sv = m_strings.view(name);
-            if (m_out.fnByName.contains(name) || m_out.typeByName.contains(name) || sv == "io" || sv == "Table"
-                || sv == "Option" || lookupPrimitiveType(sv) != kErrorType) {
+            if (curMod().fnByName.contains(name) || curMod().typeByName.contains(name)
+                || curMod().importAliasToModId.contains(name) || sv == "io" || sv == "Table" || sv == "Option"
+                || lookupPrimitiveType(sv) != kErrorType) {
                 m_diags.error("E_SEMA_NOT_A_VALUE", m_ast.spans[id],
                               "'" + std::string(sv) + "' is a type, module or function, not a value");
                 return kErrorType;
@@ -1873,16 +2149,32 @@ private:
     {
         const NodeId pathNode = m_ast.c[id];
         TypeId ty = kErrorType;
+        bool reportedLookupError = false;
         if (pathNode != kInvalidNode && m_ast.kinds[pathNode] == NodeKind::IdentExpr) {
-            const auto it = m_out.typeByName.find(m_ast.names[pathNode]);
-            if (it != m_out.typeByName.end()) {
+            const auto it = curMod().typeByName.find(m_ast.names[pathNode]);
+            if (it != curMod().typeByName.end()) {
                 ty = it->second;
                 setNode(pathNode, ty, TargetKind::TypeName, ty);
+            }
+        } else if (pathNode != kInvalidNode && m_ast.kinds[pathNode] == NodeKind::FieldExpr) {
+            const NodeId modNode = m_ast.a[pathNode];
+            if (modNode != kInvalidNode && m_ast.kinds[modNode] == NodeKind::IdentExpr) {
+                if (const auto ait = curMod().importAliasToModId.find(m_ast.names[modNode]);
+                    ait != curMod().importAliasToModId.end()) {
+                    setNode(modNode, kUnitType, TargetKind::ModuleAlias, ait->second);
+                    ty = lookupImportedType(ait->second, m_strings.view(m_ast.names[pathNode]), m_ast.spans[pathNode]);
+                    setNode(pathNode, ty, TargetKind::TypeName, ty);
+                    if (ty == kErrorType) {
+                        reportedLookupError = true;
+                    }
+                }
             }
         }
         const TypeKind tk = m_out.types.kindOf(ty);
         if (tk != TypeKind::Struct && tk != TypeKind::Table) {
-            m_diags.error("E_SEMA_UNKNOWN_STRUCT", m_ast.spans[id], "unknown struct or table type in literal");
+            if (!reportedLookupError) {
+                m_diags.error("E_SEMA_UNKNOWN_STRUCT", m_ast.spans[id], "unknown struct or table type in literal");
+            }
             return kErrorType;
         }
         const std::vector<FieldInfo>& fields =
@@ -1967,28 +2259,82 @@ private:
             }
         }
 
-        // Enum unit variant: MyEnum.Variant
-        if (base != kInvalidNode && m_ast.kinds[base] == NodeKind::IdentExpr) {
-            const auto tit = m_out.typeByName.find(m_ast.names[base]);
-            if (tit != m_out.typeByName.end() && m_out.types.kindOf(tit->second) == TypeKind::Enum) {
-                const TypeId et = tit->second;
-                setNode(base, et, TargetKind::TypeName, et);
-                const auto& ei = m_out.types.enumInfo(et);
-                for (uint32_t i = 0; i < ei.variants.size(); ++i) {
-                    if (ei.variants[i].name == field) {
-                        if (!ei.variants[i].payloads.empty()) {
-                            m_diags.error("E_SEMA_VARIANT_ARITY", m_ast.spans[id],
-                                          "variant '" + std::string(fname) + "' requires payload arguments");
-                        }
-                        setNode(id, et, TargetKind::EnumVariant, i);
-                        return et;
+        // Imported module member: `alias.CONST` (only when not shadowed by a local binding)
+        if (base != kInvalidNode && m_ast.kinds[base] == NodeKind::IdentExpr && lookupLocal(m_ast.names[base]) == 0) {
+            if (const auto ait = curMod().importAliasToModId.find(m_ast.names[base]);
+                ait != curMod().importAliasToModId.end()) {
+                const uint32_t targetModId = ait->second;
+                const auto& targetEnv = m_modules[targetModId];
+                setNode(base, kUnitType, TargetKind::ModuleAlias, targetModId);
+                if (const auto cit = targetEnv.constByName.find(field); cit != targetEnv.constByName.end()) {
+                    const uint32_t cid = cit->second;
+                    const auto& ci = m_out.consts[cid];
+                    if (targetModId != m_curMod && !ci.isPub) {
+                        m_diags.error("E_SEMA_PRIVATE_ITEM", m_ast.spans[id],
+                                      "constant '" + std::string(fname) + "' in module '" + targetEnv.pathStr
+                                          + "' is private",
+                                      "mark the declaration `pub` to export it");
                     }
+                    setNode(id, ci.type, TargetKind::Const, cid);
+                    return ci.type;
                 }
-                m_diags.error("E_SEMA_UNKNOWN_VARIANT", m_ast.spans[id],
-                              "enum '" + std::string(m_strings.view(ei.name)) + "' has no variant '"
-                                  + std::string(fname) + "'");
+                if (targetEnv.fnByName.contains(field) || targetEnv.typeByName.contains(field)) {
+                    m_diags.error("E_SEMA_NOT_A_VALUE", m_ast.spans[id],
+                                  "'" + std::string(m_strings.view(m_ast.names[base])) + "." + std::string(fname)
+                                      + "' is a type or function, not a value");
+                    return kErrorType;
+                }
+                m_diags.error("E_SEMA_UNKNOWN_MEMBER", m_ast.spans[id],
+                              "module '" + targetEnv.pathStr + "' has no member '" + std::string(fname) + "'");
                 return kErrorType;
             }
+        }
+
+        // Enum unit variant: `MyEnum.Variant` or `alias.MyEnum.Variant`
+        TypeId enumTargetTy = kErrorType;
+        if (base != kInvalidNode && m_ast.kinds[base] == NodeKind::IdentExpr && lookupLocal(m_ast.names[base]) == 0) {
+            const auto tit = curMod().typeByName.find(m_ast.names[base]);
+            if (tit != curMod().typeByName.end() && m_out.types.kindOf(tit->second) == TypeKind::Enum) {
+                enumTargetTy = tit->second;
+                setNode(base, enumTargetTy, TargetKind::TypeName, enumTargetTy);
+            }
+        } else if (base != kInvalidNode && m_ast.kinds[base] == NodeKind::FieldExpr) {
+            const NodeId modNode = m_ast.a[base];
+            if (modNode != kInvalidNode && m_ast.kinds[modNode] == NodeKind::IdentExpr
+                && lookupLocal(m_ast.names[modNode]) == 0) {
+                if (const auto ait = curMod().importAliasToModId.find(m_ast.names[modNode]);
+                    ait != curMod().importAliasToModId.end()) {
+                    const auto& targetEnv = m_modules[ait->second];
+                    const std::string_view tname = m_strings.view(m_ast.names[base]);
+                    if (targetEnv.typeSymByStr.contains(tname) || targetEnv.pendingAliasByStr.contains(tname)) {
+                        setNode(modNode, kUnitType, TargetKind::ModuleAlias, ait->second);
+                        const TypeId importedTy = lookupImportedType(ait->second, tname, m_ast.spans[base]);
+                        if (m_out.types.kindOf(importedTy) == TypeKind::Enum) {
+                            enumTargetTy = importedTy;
+                            setNode(base, enumTargetTy, TargetKind::TypeName, enumTargetTy);
+                        } else if (importedTy == kErrorType) {
+                            return kErrorType;
+                        }
+                    }
+                }
+            }
+        }
+        if (enumTargetTy != kErrorType) {
+            const auto& ei = m_out.types.enumInfo(enumTargetTy);
+            for (uint32_t i = 0; i < ei.variants.size(); ++i) {
+                if (ei.variants[i].name == field) {
+                    if (!ei.variants[i].payloads.empty()) {
+                        m_diags.error("E_SEMA_VARIANT_ARITY", m_ast.spans[id],
+                                      "variant '" + std::string(fname) + "' requires payload arguments");
+                    }
+                    setNode(id, enumTargetTy, TargetKind::EnumVariant, i);
+                    return enumTargetTy;
+                }
+            }
+            m_diags.error("E_SEMA_UNKNOWN_VARIANT", m_ast.spans[id],
+                          "enum '" + std::string(m_strings.view(ei.name)) + "' has no variant '" + std::string(fname)
+                              + "'");
+            return kErrorType;
         }
 
         const TypeId bt = checkExpr(base, kErrorType, /*forPlaceWrite=*/false, /*allowTableColAccess=*/true);
@@ -2081,7 +2427,7 @@ private:
                 setNode(id, res, TargetKind::BuiltinAssert, 0);
                 return res;
             }
-            if (const auto fit = m_out.fnByName.find(name); fit != m_out.fnByName.end()) {
+            if (const auto fit = curMod().fnByName.find(name); fit != curMod().fnByName.end()) {
                 const uint32_t fnIdx = fit->second;
                 const auto& fn = m_out.fns[fnIdx];
                 if (!fn.hasBody) {
@@ -2272,7 +2618,39 @@ private:
                     }
                 }
 
-                if (const auto tit = m_out.typeByName.find(qsym); tit != m_out.typeByName.end()) {
+                // Imported module function call: `alias.fn(...)`
+                if (const auto ait = curMod().importAliasToModId.find(qsym); ait != curMod().importAliasToModId.end()) {
+                    const uint32_t targetModId = ait->second;
+                    const auto& targetEnv = m_modules[targetModId];
+                    setNode(qual, kUnitType, TargetKind::ModuleAlias, targetModId);
+                    if (const auto fit = targetEnv.fnByName.find(member); fit != targetEnv.fnByName.end()) {
+                        const uint32_t fnIdx = fit->second;
+                        const auto& fn = m_out.fns[fnIdx];
+                        if (targetModId != m_curMod && !fn.isPub) {
+                            m_diags.error("E_SEMA_PRIVATE_ITEM", m_ast.spans[callee],
+                                          "function '" + std::string(mname) + "' in module '" + targetEnv.pathStr
+                                              + "' is private",
+                                          "mark the declaration `pub` to export it");
+                        }
+                        if (!fn.hasBody) {
+                            m_diags.error("E_SEMA_EXTERN_FN_UNSUPPORTED", m_ast.spans[callee],
+                                          "function '" + std::string(mname) + "' has no body");
+                        }
+                        setNode(callee, fn.returnType, TargetKind::Fn, fnIdx);
+                        const bool argDiverged = checkCallArguments(id, fn.params, s, c);
+                        const TypeId res = argDiverged ? kNeverType : fn.returnType;
+                        setNode(id, res, TargetKind::Fn, fnIdx);
+                        return res;
+                    }
+                    m_diags.error("E_SEMA_UNKNOWN_FN", m_ast.spans[callee],
+                                  "module '" + targetEnv.pathStr + "' has no function '" + std::string(mname) + "'");
+                    for (uint32_t i = 0; i < c; ++i) {
+                        (void)checkExpr(m_ast.a[listItem(s, i)], kErrorType);
+                    }
+                    return kErrorType;
+                }
+
+                if (const auto tit = curMod().typeByName.find(qsym); tit != curMod().typeByName.end()) {
                     const TypeId nt = tit->second;
                     setNode(qual, nt, TargetKind::TypeName, nt);
                     if (m_out.types.kindOf(nt) == TypeKind::Table && mname == "new") {
@@ -2290,6 +2668,40 @@ private:
                     }
                     if (m_out.types.kindOf(nt) == TypeKind::Enum) {
                         return checkEnumVariantCall(id, nt, member, s, c);
+                    }
+                }
+            } else if (qual != kInvalidNode && m_ast.kinds[qual] == NodeKind::FieldExpr) {
+                // Imported type constructor call: `alias.Table.new(cap)` or `alias.Enum.Variant(args...)`
+                const NodeId modNode = m_ast.a[qual];
+                if (modNode != kInvalidNode && m_ast.kinds[modNode] == NodeKind::IdentExpr) {
+                    if (const auto ait = curMod().importAliasToModId.find(m_ast.names[modNode]);
+                        ait != curMod().importAliasToModId.end()) {
+                        setNode(modNode, kUnitType, TargetKind::ModuleAlias, ait->second);
+                        const std::string_view tname = m_strings.view(m_ast.names[qual]);
+                        const TypeId nt = lookupImportedType(ait->second, tname, m_ast.spans[qual]);
+                        setNode(qual, nt, TargetKind::TypeName, nt);
+                        if (nt == kErrorType) {
+                            for (uint32_t i = 0; i < c; ++i) {
+                                (void)checkExpr(m_ast.a[listItem(s, i)], kErrorType);
+                            }
+                            return kErrorType;
+                        }
+                        if (m_out.types.kindOf(nt) == TypeKind::Table && mname == "new") {
+                            if (c != 1) {
+                                m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[id],
+                                              "'" + std::string(tname) + ".new' takes 1 capacity argument");
+                                return nt;
+                            }
+                            const NodeId capArg = listItem(s, 0);
+                            const TypeId ct = checkExpr(m_ast.a[capArg], kUSizeType);
+                            checkAssignable(kUSizeType, ct, m_ast.spans[capArg], "table initial capacity");
+                            const TypeId res = (ct == kNeverType) ? kNeverType : nt;
+                            setNode(id, res, TargetKind::TableNew, nt);
+                            return res;
+                        }
+                        if (m_out.types.kindOf(nt) == TypeKind::Enum) {
+                            return checkEnumVariantCall(id, nt, member, s, c);
+                        }
                     }
                 }
             }
@@ -2590,7 +3002,21 @@ private:
                 }
                 if (m_out.types.kindOf(scrutTy) == TypeKind::Enum) {
                     const auto& ei = m_out.types.enumInfo(scrutTy);
-                    if (qpart != m_strings.view(ei.name)) {
+                    TypeId patEnumTy = kErrorType;
+                    if (const size_t qdot = qpart.find('.'); qdot != std::string_view::npos) {
+                        const std::string_view alias = qpart.substr(0, qdot);
+                        const std::string_view ename = qpart.substr(qdot + 1);
+                        if (const auto ait = curMod().importAliasByStr.find(alias);
+                            ait != curMod().importAliasByStr.end()) {
+                            patEnumTy = lookupImportedType(ait->second, ename, m_ast.spans[pat]);
+                            if (patEnumTy == kErrorType) {
+                                break;
+                            }
+                        }
+                    } else if (const auto sit = curMod().typeSymByStr.find(qpart); sit != curMod().typeSymByStr.end()) {
+                        patEnumTy = curMod().typeByName[sit->second];
+                    }
+                    if (patEnumTy != scrutTy) {
                         m_diags.error("E_SEMA_PATTERN_MISMATCH", m_ast.spans[pat],
                                       "pattern '" + std::string(text) + "' does not match enum '"
                                           + std::string(m_strings.view(ei.name)) + "'");
@@ -2609,8 +3035,10 @@ private:
                         break;
                     }
                 }
-                m_diags.error("E_SEMA_UNKNOWN_VARIANT", m_ast.spans[pat],
-                              "unknown variant pattern '" + std::string(text) + "'");
+                if (scrutTy != kErrorType) {
+                    m_diags.error("E_SEMA_UNKNOWN_VARIANT", m_ast.spans[pat],
+                                  "unknown variant pattern '" + std::string(text) + "'");
+                }
                 break;
             }
             if (m_ast.b[pat] > 0) {
@@ -2707,9 +3135,24 @@ private:
 
 SemaResult checkModule(const AstPool& ast, NodeId fileRoot, const StringPool& strings, DiagSink& diags)
 {
+    Program prog;
+    LoadedModule mod;
+    mod.id = 0;
+    mod.fileRoot = fileRoot;
+    if (fileRoot != kInvalidNode && fileRoot < ast.names.size() && ast.names[fileRoot] != kInvalidSym) {
+        mod.pathSym = ast.names[fileRoot];
+        mod.pathStr = std::string(strings.view(mod.pathSym));
+    }
+    prog.modules.push_back(std::move(mod));
+    prog.entryModuleId = 0;
+    return checkProgram(ast, prog, strings, diags);
+}
+
+SemaResult checkProgram(const AstPool& ast, const Program& program, const StringPool& strings, DiagSink& diags)
+{
     SemaResult result;
     Checker checker(ast, strings, diags, result);
-    checker.checkFile(fileRoot);
+    checker.checkProgram(program);
     return result;
 }
 
