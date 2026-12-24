@@ -5,6 +5,7 @@
 #include "Diag.h"
 #include "EmitC.h"
 #include "Lexer.h"
+#include "ModuleGraph.h"
 #include "Parser.h"
 #include "Sema.h"
 #include "Source.h"
@@ -116,34 +117,40 @@ int spawnAndWait(const std::vector<std::string>& args, std::string& errOut)
 void printUsage()
 {
     std::cout << "Usage:\n"
-              << "  stria check [--json] <file.stria>...\n"
-              << "  stria emit-c <file.stria> [-o <out.c>]\n"
-              << "  stria build <file.stria> [-o <binary>] [--cc <compiler>] [--keep-c]\n"
-              << "  stria run <file.stria> [--cc <compiler>]\n"
+              << "  stria check [--json] <file.stria | dir | stria.toml>...\n"
+              << "  stria emit-c <file.stria | dir | stria.toml> [-o <out.c>]\n"
+              << "  stria build <file.stria | dir | stria.toml> [-o <binary>] [--cc <compiler>] [--keep-c]\n"
+              << "  stria run <file.stria | dir | stria.toml> [--cc <compiler>]\n"
               << "  stria dump-ast <file.stria>\n"
               << "  stria --version\n";
 }
 
-bool compileToC(const std::string& path, Stria::SourceManager& sources, Stria::StringPool& strings,
-                Stria::DiagSink& diags, std::string& outC)
+bool isSafeOutputStem(std::string_view name)
 {
-    std::string ioErr;
-    const auto fid = sources.loadFile(path, ioErr);
-    if (!fid) {
-        diags.error("E_IO_OPEN", Stria::Span{}, ioErr);
+    if (name.empty() || name == "." || name == ".." || name.front() == '-') {
         return false;
     }
-    const auto tokens = Stria::lexFile(*fid, sources, strings, diags);
+    return name.find('/') == std::string_view::npos && name.find('\\') == std::string_view::npos;
+}
+
+bool compileToC(const std::string& path, Stria::SourceManager& sources, Stria::StringPool& strings,
+                Stria::DiagSink& diags, std::string& outC, std::string& defaultOutName)
+{
     Stria::AstPool ast;
-    const Stria::NodeId root = Stria::parseFile(tokens, sources, strings, ast, diags);
+    Stria::Program program;
+    if (!Stria::loadProgram(path, sources, strings, ast, diags, program)) {
+        return false;
+    }
+    if (program.manifest && !program.manifest->packageName.empty()) {
+        defaultOutName = program.manifest->packageName;
+    } else if (program.entryModuleId < program.modules.size()) {
+        defaultOutName = program.modules[program.entryModuleId].filePath.stem().string();
+    }
+    const Stria::SemaResult sema = Stria::checkProgram(ast, program, strings, diags);
     if (diags.hasErrors()) {
         return false;
     }
-    const Stria::SemaResult sema = Stria::checkModule(ast, root, strings, diags);
-    if (diags.hasErrors()) {
-        return false;
-    }
-    outC = Stria::emitC11(ast, root, strings, sema, diags);
+    outC = Stria::emitProgramC11(ast, strings, sema, diags);
     return !diags.hasErrors();
 }
 
@@ -177,38 +184,34 @@ int main(int argc, char** argv)
             const std::string_view arg = argv[i];
             if (arg == "--json") {
                 jsonMode = true;
-            } else if (arg.starts_with("--")) {
+            } else if (arg.starts_with("-")) {
                 diags.error("E_CLI_UNKNOWN_FLAG", Stria::Span{}, "unknown flag '" + std::string(arg) + "'");
             } else {
                 files.emplace_back(arg);
             }
         }
         if (files.empty() && !diags.hasErrors()) {
-            diags.error("E_CLI_NO_INPUT", Stria::Span{}, "expected at least one .stria file");
+            diags.error("E_CLI_NO_INPUT", Stria::Span{}, "expected at least one <file.stria | dir | stria.toml>");
         }
 
         const auto t0 = std::chrono::steady_clock::now();
         if (!diags.hasErrors()) {
             for (const auto& path : files) {
-                std::string ioErr;
-                const auto fid = sources.loadFile(path, ioErr);
-                if (!fid) {
-                    diags.error("E_IO_OPEN", Stria::Span{}, ioErr);
+                const size_t errsBefore = diags.diagnostics().size();
+                Stria::AstPool ast;
+                Stria::Program program;
+                if (!Stria::loadProgram(path, sources, strings, ast, diags, program)) {
                     continue;
                 }
-                const size_t errsBefore = diags.diagnostics().size();
-                const auto tokens = Stria::lexFile(*fid, sources, strings, diags);
-                Stria::AstPool ast;
-                const Stria::NodeId root = Stria::parseFile(tokens, sources, strings, ast, diags);
-                bool fileHasErr = false;
+                bool inputHasErr = false;
                 for (size_t d = errsBefore; d < diags.diagnostics().size(); ++d) {
                     if (diags.diagnostics()[d].severity == Stria::Severity::Error) {
-                        fileHasErr = true;
+                        inputHasErr = true;
                         break;
                     }
                 }
-                if (!fileHasErr) {
-                    (void)Stria::checkModule(ast, root, strings, diags);
+                if (!inputHasErr) {
+                    (void)Stria::checkProgram(ast, program, strings, diags);
                 }
             }
         }
@@ -229,7 +232,11 @@ int main(int argc, char** argv)
         std::string outputPath;
         for (int i = 2; i < argc; ++i) {
             const std::string_view arg = argv[i];
-            if (arg == "-o" && i + 1 < argc) {
+            if (arg == "-o") {
+                if (i + 1 >= argc) {
+                    std::cerr << "stria emit-c: missing value for '-o'\n";
+                    return 1;
+                }
                 outputPath = argv[++i];
             } else if (arg.starts_with("-")) {
                 std::cerr << "stria emit-c: unknown flag '" << arg << "'\n";
@@ -242,14 +249,15 @@ int main(int argc, char** argv)
             }
         }
         if (inputPath.empty()) {
-            std::cerr << "stria emit-c: expected <file.stria>\n";
+            std::cerr << "stria emit-c: expected <file.stria | dir | stria.toml>\n";
             return 1;
         }
         Stria::SourceManager sources;
         Stria::StringPool strings;
         Stria::DiagSink diags;
         std::string cCode;
-        if (!compileToC(inputPath, sources, strings, diags, cCode)) {
+        std::string defaultOutName;
+        if (!compileToC(inputPath, sources, strings, diags, cCode, defaultOutName)) {
             std::cerr << diags.renderHuman(sources);
             return 1;
         }
@@ -275,9 +283,17 @@ int main(int argc, char** argv)
 
         for (int i = 2; i < argc; ++i) {
             const std::string_view arg = argv[i];
-            if (!isRun && arg == "-o" && i + 1 < argc) {
+            if (!isRun && arg == "-o") {
+                if (i + 1 >= argc) {
+                    std::cerr << "stria " << cmd << ": missing value for '-o'\n";
+                    return 1;
+                }
                 outputPath = argv[++i];
-            } else if (arg == "--cc" && i + 1 < argc) {
+            } else if (arg == "--cc") {
+                if (i + 1 >= argc) {
+                    std::cerr << "stria " << cmd << ": missing value for '--cc'\n";
+                    return 1;
+                }
                 cc = argv[++i];
             } else if (!isRun && arg == "--keep-c") {
                 keepC = true;
@@ -292,7 +308,7 @@ int main(int argc, char** argv)
             }
         }
         if (inputPath.empty()) {
-            std::cerr << "stria " << cmd << ": expected <file.stria>\n";
+            std::cerr << "stria " << cmd << ": expected <file.stria | dir | stria.toml>\n";
             return 1;
         }
 
@@ -300,7 +316,8 @@ int main(int argc, char** argv)
         Stria::StringPool strings;
         Stria::DiagSink diags;
         std::string cCode;
-        if (!compileToC(inputPath, sources, strings, diags, cCode)) {
+        std::string defaultOutName;
+        if (!compileToC(inputPath, sources, strings, diags, cCode, defaultOutName)) {
             std::cerr << diags.renderHuman(sources);
             return 1;
         }
@@ -318,8 +335,11 @@ int main(int argc, char** argv)
             binPath = tmpDir / "program";
         } else if (!outputPath.empty()) {
             binPath = outputPath;
+        } else if (isSafeOutputStem(defaultOutName)) {
+            binPath = defaultOutName;
         } else {
-            binPath = std::filesystem::path(inputPath).stem();
+            const std::string stem = std::filesystem::path(inputPath).stem().string();
+            binPath = isSafeOutputStem(stem) ? std::filesystem::path(stem) : std::filesystem::path("a.out");
         }
         const std::filesystem::path cPath = keepC ? std::filesystem::path(binPath.string() + ".c") : (tmpDir / "out.c");
         {

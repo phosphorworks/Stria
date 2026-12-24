@@ -6,9 +6,11 @@
 #include "Ast.h"
 #include "Diag.h"
 #include "Lexer.h"
+#include "ModuleGraph.h"
 #include "Types.h"
 
 #include <cstdint>
+#include <limits>
 #include <unordered_map>
 #include <vector>
 
@@ -34,6 +36,7 @@ enum class TargetKind : uint8_t {
     TableLen,
     TableColAccess,
     TableColField,
+    ModuleAlias,
 };
 
 struct FnParamInfo
@@ -48,6 +51,7 @@ struct FnDeclInfo
 {
     SymId name = kInvalidSym;
     NodeId declNode = kInvalidNode;
+    uint32_t moduleId = 0;
     std::vector<FnParamInfo> params;
     TypeId returnType = kUnitType;
     bool isPub = false;
@@ -58,7 +62,9 @@ struct ConstDeclInfo
 {
     SymId name = kInvalidSym;
     NodeId declNode = kInvalidNode;
+    uint32_t moduleId = 0;
     TypeId type = kErrorType;
+    bool isPub = false;
 };
 
 struct LocalInfo
@@ -90,8 +96,13 @@ struct SemaResult
 
     // Ordered top-level declarations for deterministic code generation.
     std::vector<NodeId> topDecls;
+
+    // Entry module id and index into `fns` of the entry module's `main` function (if present).
+    uint32_t entryModuleId = 0;
+    uint32_t entryMainFnIdx = std::numeric_limits<uint32_t>::max();
 };
 
 SemaResult checkModule(const AstPool& ast, NodeId fileRoot, const StringPool& strings, DiagSink& diags);
+SemaResult checkProgram(const AstPool& ast, const Program& program, const StringPool& strings, DiagSink& diags);
 
 } // namespace Stria
