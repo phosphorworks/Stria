@@ -22,7 +22,7 @@ namespace {
 using StriaTest::ProcResult;
 using StriaTest::runCommand;
 
-struct M41CheckOutput
+struct LayoutsSimdCheckOutput
 {
     Stria::SourceManager sources;
     Stria::StringPool strings;
@@ -42,9 +42,9 @@ struct M41CheckOutput
     }
 };
 
-M41CheckOutput checkM41Source(std::string_view src)
+LayoutsSimdCheckOutput checkLayoutsSimdSource(std::string_view src)
 {
-    M41CheckOutput out;
+    LayoutsSimdCheckOutput out;
     const Stria::FileId fid = out.sources.addFile("test.stria", std::string(src));
     const auto toks = Stria::lexFile(fid, out.sources, out.strings, out.diags);
     out.root = Stria::parseFile(toks, out.sources, out.strings, out.ast, out.diags);
@@ -54,8 +54,8 @@ M41CheckOutput checkM41Source(std::string_view src)
     return out;
 }
 
-void compileAndRunStrictC11M41(const std::filesystem::path& cPath, const std::filesystem::path& workDir,
-                               std::string_view expectedStdout, const std::string& binPrefix)
+void compileAndRunLayoutsSimdC11(const std::filesystem::path& cPath, const std::filesystem::path& workDir,
+                                 std::string_view expectedStdout, const std::string& binPrefix)
 {
     const auto compilers = StriaTest::detectCCompilers();
     ASSERT_FALSE(compilers.empty()) << "no C compiler found in PATH";
@@ -88,9 +88,9 @@ void compileAndRunStrictC11M41(const std::filesystem::path& cPath, const std::fi
     }
 }
 
-void emitAndRunStrictC11M41(std::string_view src, std::string_view expectedStdout, const char* prefix)
+void emitAndRunLayoutsSimdC11(std::string_view src, std::string_view expectedStdout, const char* prefix)
 {
-    const auto res = checkM41Source(src);
+    const auto res = checkLayoutsSimdSource(src);
     ASSERT_FALSE(res.diags.hasErrors()) << res.diags.renderHuman(res.sources);
 
     Stria::DiagSink emitDiags;
@@ -103,7 +103,7 @@ void emitAndRunStrictC11M41(std::string_view src, std::string_view expectedStdou
     const auto cPath = guard.path() / "out.c";
     ASSERT_TRUE(StriaTest::writeTextFile(cPath, cSrc));
 
-    compileAndRunStrictC11M41(cPath, guard.path(), expectedStdout, "m41_cc");
+    compileAndRunLayoutsSimdC11(cPath, guard.path(), expectedStdout, "layout_cc");
 }
 
 TEST(LayoutsSimdTest, RunsExampleEndToEndWithStrictGccAndClangAndAsanUbsan)
@@ -125,7 +125,7 @@ TEST(LayoutsSimdTest, RunsExampleEndToEndWithStrictGccAndClangAndAsanUbsan)
         << testRes.stdoutText;
     EXPECT_NE(testRes.stdoutText.find("test result: ok. 2 passed, 0 failed"), std::string::npos) << testRes.stdoutText;
 
-    const auto dir = StriaTest::makeUniqueTempDir("stria_m41_c11");
+    const auto dir = StriaTest::makeUniqueTempDir("stria_layout_c11");
     ASSERT_FALSE(dir.empty());
     const StriaTest::TempDirGuard guard(dir);
     const auto cPath = guard.path() / "layouts_simd.c";
@@ -134,13 +134,13 @@ TEST(LayoutsSimdTest, RunsExampleEndToEndWithStrictGccAndClangAndAsanUbsan)
     ASSERT_EQ(emitRes.exitCode, 0) << emitRes.stderrText;
     EXPECT_TRUE(emitRes.stderrText.empty()) << emitRes.stderrText;
 
-    compileAndRunStrictC11M41(cPath, guard.path(), "9\n5\n", "m41_ex");
+    compileAndRunLayoutsSimdC11(cPath, guard.path(), "9\n5\n", "layout_ex");
 }
 
 TEST(LayoutsSimdTest, VerifiesGenericLayoutsPackedNestingBitWidthsAndAbiHash)
 {
-    emitAndRunStrictC11M41(R"(
-module m41_layouts
+    emitAndRunLayoutsSimdC11(R"(
+module layout_layouts
 
 @flat @zero_pad @abi_hash
 struct GenPadded[T: Plain] {
@@ -259,13 +259,13 @@ fn main() {
     io.println(u8.from(pkt.inner.code))
 }
 )",
-                           "7\n", "stria_m41_layouts");
+                             "7\n", "stria_layout_layouts");
 }
 
 TEST(LayoutsSimdTest, VerifiesAllSimdTypesOperatorsIntrinsicsAndGenerics)
 {
-    emitAndRunStrictC11M41(R"(
-module m41_simd
+    emitAndRunLayoutsSimdC11(R"(
+module layout_simd
 
 fn add_generic_vec[const N: usize](a: vec[f32, N], b: vec[f32, N]) -> vec[f32, N] {
     a + b
@@ -364,21 +364,21 @@ fn main() {
     io.println(vec.sum(sel))
 }
 )",
-                           "18\n", "stria_m41_simd");
+                             "18\n", "stria_layout_simd");
 }
 
 TEST(LayoutsSimdTest, RejectsInvalidLayoutsInSema)
 {
     // 1. @flat rejects view, linear, non-@flat struct, and Table fields.
     {
-        const auto r1 = checkM41Source(R"(
+        const auto r1 = checkLayoutsSimdSource(R"(
 module m
 @flat struct BadView { s: Str }
 fn main() {}
 )");
         EXPECT_TRUE(r1.hasCode("E_SEMA_LAYOUT_INVALID")) << r1.diags.renderHuman(r1.sources);
 
-        const auto r2 = checkM41Source(R"(
+        const auto r2 = checkLayoutsSimdSource(R"(
 module m
 struct NotFlat { x: i32 }
 @flat struct BadNested { n: NotFlat }
@@ -386,7 +386,7 @@ fn main() {}
 )");
         EXPECT_TRUE(r2.hasCode("E_SEMA_LAYOUT_INVALID")) << r2.diags.renderHuman(r2.sources);
 
-        const auto r3 = checkM41Source(R"(
+        const auto r3 = checkLayoutsSimdSource(R"(
 module m
 table Rows { x: i32 }
 @flat struct BadTable { r: Rows }
@@ -394,7 +394,7 @@ fn main() {}
 )");
         EXPECT_TRUE(r3.hasCode("E_SEMA_LAYOUT_INVALID")) << r3.diags.renderHuman(r3.sources);
 
-        const auto r4 = checkM41Source(R"(
+        const auto r4 = checkLayoutsSimdSource(R"(
 module m
 @flat linear struct BadLin { x: i32 }
 fn main() {}
@@ -404,28 +404,28 @@ fn main() {}
 
     // 2. @packed rejects combining with @layout / @align / @repr and illegal fields.
     {
-        const auto r1 = checkM41Source(R"(
+        const auto r1 = checkLayoutsSimdSource(R"(
 module m
 @packed @align(16) struct BadPackedAlign { a: u8 }
 fn main() {}
 )");
         EXPECT_TRUE(r1.hasCode("E_SEMA_LAYOUT_INVALID")) << r1.diags.renderHuman(r1.sources);
 
-        const auto r2 = checkM41Source(R"(
+        const auto r2 = checkLayoutsSimdSource(R"(
 module m
 @packed @layout(std140) struct BadPackedLayout { a: u32 }
 fn main() {}
 )");
         EXPECT_TRUE(r2.hasCode("E_SEMA_LAYOUT_INVALID")) << r2.diags.renderHuman(r2.sources);
 
-        const auto r3 = checkM41Source(R"(
+        const auto r3 = checkLayoutsSimdSource(R"(
 module m
 @packed struct BadPackedField { a: usize }
 fn main() {}
 )");
         EXPECT_TRUE(r3.hasCode("E_SEMA_LAYOUT_INVALID")) << r3.diags.renderHuman(r3.sources);
 
-        const auto r4 = checkM41Source(R"(
+        const auto r4 = checkLayoutsSimdSource(R"(
 module m
 @packed @repr(C) struct BadPackedRepr { a: u8 }
 fn main() {}
@@ -435,28 +435,28 @@ fn main() {}
 
     // 3. @layout(std140) / @layout(std430) reject GPU-illegal field types.
     {
-        const auto rBool = checkM41Source(R"(
+        const auto rBool = checkLayoutsSimdSource(R"(
 module m
 @layout(std140) struct BadBool { b: bool }
 fn main() {}
 )");
         EXPECT_TRUE(rBool.hasCode("E_SEMA_LAYOUT_INVALID")) << rBool.diags.renderHuman(rBool.sources);
 
-        const auto rUsize = checkM41Source(R"(
+        const auto rUsize = checkLayoutsSimdSource(R"(
 module m
 @layout(std430) struct BadUsize { n: usize }
 fn main() {}
 )");
         EXPECT_TRUE(rUsize.hasCode("E_SEMA_LAYOUT_INVALID")) << rUsize.diags.renderHuman(rUsize.sources);
 
-        const auto rU8 = checkM41Source(R"(
+        const auto rU8 = checkLayoutsSimdSource(R"(
 module m
 @layout(std430) struct BadU8 { b: u8 }
 fn main() {}
 )");
         EXPECT_TRUE(rU8.hasCode("E_SEMA_LAYOUT_INVALID")) << rU8.diags.renderHuman(rU8.sources);
 
-        const auto rEnum = checkM41Source(R"(
+        const auto rEnum = checkLayoutsSimdSource(R"(
 module m
 enum Mode { A, B }
 @layout(std140) struct BadEnum { m: Mode }
@@ -464,7 +464,7 @@ fn main() {}
 )");
         EXPECT_TRUE(rEnum.hasCode("E_SEMA_LAYOUT_INVALID")) << rEnum.diags.renderHuman(rEnum.sources);
 
-        const auto rVec = checkM41Source(R"(
+        const auto rVec = checkLayoutsSimdSource(R"(
 module m
 @layout(std430) struct BadVec { v: u8x16 }
 fn main() {}
@@ -474,21 +474,21 @@ fn main() {}
 
     // 4. @align rejects non-power-of-2, > 4096, and < natural alignment.
     {
-        const auto rNonPow2 = checkM41Source(R"(
+        const auto rNonPow2 = checkLayoutsSimdSource(R"(
 module m
 @align(12) struct BadAlign { x: u32 }
 fn main() {}
 )");
         EXPECT_TRUE(rNonPow2.hasCode("E_SEMA_LAYOUT_INVALID")) << rNonPow2.diags.renderHuman(rNonPow2.sources);
 
-        const auto rTooBig = checkM41Source(R"(
+        const auto rTooBig = checkLayoutsSimdSource(R"(
 module m
 @align(8192) struct BadAlign { x: u32 }
 fn main() {}
 )");
         EXPECT_TRUE(rTooBig.hasCode("E_SEMA_LAYOUT_INVALID")) << rTooBig.diags.renderHuman(rTooBig.sources);
 
-        const auto rTooSmall = checkM41Source(R"(
+        const auto rTooSmall = checkLayoutsSimdSource(R"(
 module m
 @align(2) struct BadAlign { x: u64 }
 fn main() {}
@@ -498,7 +498,7 @@ fn main() {}
 
     // 5. Generic structs preserve and validate layout attributes on instantiation.
     {
-        const auto rGen = checkM41Source(R"(
+        const auto rGen = checkLayoutsSimdSource(R"(
 module m
 @layout(std430) struct GpuBox[T] { v: T }
 fn main() {
@@ -513,7 +513,7 @@ TEST(LayoutsSimdTest, RejectsPackedBorrowsOffsetOfAbiHashStaticAssertAndBitUIntE
 {
     // 1. E_SEMA_PACKED_BORROW on inout to @packed field (direct and generic) and strided std140 array borrows.
     {
-        const auto res = checkM41Source(R"(
+        const auto res = checkLayoutsSimdSource(R"(
 module m
 @packed struct Pkt { a: u4, b: u4, c: u32 }
 fn bump(inout x: u32) { x = x + 1u32 }
@@ -524,7 +524,7 @@ fn main() {
 )");
         EXPECT_TRUE(res.hasCode("E_SEMA_PACKED_BORROW")) << res.diags.renderHuman(res.sources);
 
-        const auto resGenPacked = checkM41Source(R"(
+        const auto resGenPacked = checkLayoutsSimdSource(R"(
 module m
 @packed struct Pkt { a: u4, b: u4, c: u32 }
 fn touch[T](inout x: T) { let _ = x }
@@ -536,7 +536,7 @@ fn main() {
         EXPECT_TRUE(resGenPacked.hasCode("E_SEMA_PACKED_BORROW"))
             << resGenPacked.diags.renderHuman(resGenPacked.sources);
 
-        const auto resStd140View = checkM41Source(R"(
+        const auto resStd140View = checkLayoutsSimdSource(R"(
 module m
 @layout(std140) struct Ubo { taps: [f32; 2] }
 fn main() {
@@ -547,7 +547,7 @@ fn main() {
         EXPECT_TRUE(resStd140View.hasCode("E_SEMA_LAYOUT_INVALID"))
             << resStd140View.diags.renderHuman(resStd140View.sources);
 
-        const auto resStd140Mut = checkM41Source(R"(
+        const auto resStd140Mut = checkLayoutsSimdSource(R"(
 module m
 @layout(std140) struct Ubo { taps: [f32; 2] }
 fn main() {
@@ -558,7 +558,7 @@ fn main() {
         EXPECT_TRUE(resStd140Mut.hasCode("E_SEMA_LAYOUT_INVALID"))
             << resStd140Mut.diags.renderHuman(resStd140Mut.sources);
 
-        const auto resStd140Inout = checkM41Source(R"(
+        const auto resStd140Inout = checkLayoutsSimdSource(R"(
 module m
 @layout(std140) struct Ubo { taps: [f32; 2] }
 fn edit(inout a: [f32; 2]) { a[0] = 3.0f32 }
@@ -570,7 +570,7 @@ fn main() {
         EXPECT_TRUE(resStd140Inout.hasCode("E_SEMA_LAYOUT_INVALID"))
             << resStd140Inout.diags.renderHuman(resStd140Inout.sources);
 
-        const auto resStd140GenInout = checkM41Source(R"(
+        const auto resStd140GenInout = checkLayoutsSimdSource(R"(
 module m
 @layout(std140) struct Ubo { taps: [f32; 2] }
 fn touch[T](inout x: T) { let _ = x }
@@ -585,20 +585,20 @@ fn main() {
 
     // 2. E_SEMA_OFFSET_OF: non-struct, unknown field, non-byte-aligned @packed bitfield.
     {
-        const auto r1 = checkM41Source(R"(
+        const auto r1 = checkLayoutsSimdSource(R"(
 module m
 fn main() { let _ = offset_of.[u32, x]() }
 )");
         EXPECT_TRUE(r1.hasCode("E_SEMA_OFFSET_OF")) << r1.diags.renderHuman(r1.sources);
 
-        const auto r2 = checkM41Source(R"(
+        const auto r2 = checkLayoutsSimdSource(R"(
 module m
 struct S { x: u32 }
 fn main() { let _ = offset_of.[S, missing]() }
 )");
         EXPECT_TRUE(r2.hasCode("E_SEMA_OFFSET_OF")) << r2.diags.renderHuman(r2.sources);
 
-        const auto r3 = checkM41Source(R"(
+        const auto r3 = checkLayoutsSimdSource(R"(
 module m
 @packed struct Pkt { a: u4, b: u12 }
 fn main() { let _ = offset_of.[Pkt, b]() }
@@ -608,7 +608,7 @@ fn main() { let _ = offset_of.[Pkt, b]() }
 
     // 3. E_SEMA_ABI_HASH_MISSING.
     {
-        const auto res = checkM41Source(R"(
+        const auto res = checkLayoutsSimdSource(R"(
 module m
 struct PlainS { x: u32 }
 fn main() { let _ = abi_hash.[PlainS]() }
@@ -618,14 +618,14 @@ fn main() { let _ = abi_hash.[PlainS]() }
 
     // 4. E_SEMA_STATIC_ASSERT and E_SEMA_NOT_CONST.
     {
-        const auto rFailTop = checkM41Source(R"(
+        const auto rFailTop = checkLayoutsSimdSource(R"(
 module m
 static_assert(size_of.[u32]() == 8usize)
 fn main() {}
 )");
         EXPECT_TRUE(rFailTop.hasCode("E_SEMA_STATIC_ASSERT")) << rFailTop.diags.renderHuman(rFailTop.sources);
 
-        const auto rFailFn = checkM41Source(R"(
+        const auto rFailFn = checkLayoutsSimdSource(R"(
 module m
 fn main() {
     static_assert(1 + 1 == 3)
@@ -633,7 +633,7 @@ fn main() {
 )");
         EXPECT_TRUE(rFailFn.hasCode("E_SEMA_STATIC_ASSERT")) << rFailFn.diags.renderHuman(rFailFn.sources);
 
-        const auto rNotConst = checkM41Source(R"(
+        const auto rNotConst = checkLayoutsSimdSource(R"(
 module m
 fn check(x: i32) {
     static_assert(x == 1)
@@ -645,7 +645,7 @@ fn main() {}
 
     // 5. uN literal range overflow and uN not BitValid.
     {
-        const auto rOverflow = checkM41Source(R"(
+        const auto rOverflow = checkLayoutsSimdSource(R"(
 module m
 fn main() {
     let _x: u4 = 16
@@ -653,7 +653,7 @@ fn main() {
 )");
         EXPECT_TRUE(rOverflow.hasCode("E_SEMA_INT_RANGE")) << rOverflow.diags.renderHuman(rOverflow.sources);
 
-        const auto rSuffixOverflow = checkM41Source(R"(
+        const auto rSuffixOverflow = checkLayoutsSimdSource(R"(
 module m
 fn main() {
     let _x = 2u1
@@ -662,7 +662,7 @@ fn main() {
         EXPECT_TRUE(rSuffixOverflow.hasCode("E_SEMA_INT_RANGE"))
             << rSuffixOverflow.diags.renderHuman(rSuffixOverflow.sources);
 
-        const auto rBitValid = checkM41Source(R"(
+        const auto rBitValid = checkLayoutsSimdSource(R"(
 module m
 fn main() {
     let x: u4 = 3
@@ -677,28 +677,28 @@ TEST(LayoutsSimdTest, RejectsInvalidSimdTypesAndTrappingIntOperators)
 {
     // 1. E_SEMA_SIMD_INVALID for illegal element types, non-power-of-2 lanes, and > 64 bytes.
     {
-        const auto rBool = checkM41Source(R"(
+        const auto rBool = checkLayoutsSimdSource(R"(
 module m
 fn f(v: vec[bool, 4]) { let _ = v }
 fn main() {}
 )");
         EXPECT_TRUE(rBool.hasCode("E_SEMA_SIMD_INVALID")) << rBool.diags.renderHuman(rBool.sources);
 
-        const auto rLanes = checkM41Source(R"(
+        const auto rLanes = checkLayoutsSimdSource(R"(
 module m
 fn f(v: vec[f32, 3]) { let _ = v }
 fn main() {}
 )");
         EXPECT_TRUE(rLanes.hasCode("E_SEMA_SIMD_INVALID")) << rLanes.diags.renderHuman(rLanes.sources);
 
-        const auto rWide = checkM41Source(R"(
+        const auto rWide = checkLayoutsSimdSource(R"(
 module m
 fn f(v: vec[f64, 16]) { let _ = v }
 fn main() {}
 )");
         EXPECT_TRUE(rWide.hasCode("E_SEMA_SIMD_INVALID")) << rWide.diags.renderHuman(rWide.sources);
 
-        const auto rDotInt = checkM41Source(R"(
+        const auto rDotInt = checkLayoutsSimdSource(R"(
 module m
 fn main() {
     let a = i32x4.splat(1)
@@ -707,7 +707,7 @@ fn main() {
 )");
         EXPECT_TRUE(rDotInt.hasCode("E_SEMA_SIMD_INVALID")) << rDotInt.diags.renderHuman(rDotInt.sources);
 
-        const auto rBitmaskFloat = checkM41Source(R"(
+        const auto rBitmaskFloat = checkLayoutsSimdSource(R"(
 module m
 fn main() {
     let a = f32x4.splat(1.0)
@@ -720,7 +720,7 @@ fn main() {
 
     // 2. E_SEMA_SIMD_TRAPPING_OP on integer SIMD +, -, *, /, %, unary -.
     {
-        const auto rAdd = checkM41Source(R"(
+        const auto rAdd = checkLayoutsSimdSource(R"(
 module m
 fn main() {
     let a = i32x4.splat(1)
@@ -729,7 +729,7 @@ fn main() {
 )");
         EXPECT_TRUE(rAdd.hasCode("E_SEMA_SIMD_TRAPPING_OP")) << rAdd.diags.renderHuman(rAdd.sources);
 
-        const auto rSub = checkM41Source(R"(
+        const auto rSub = checkLayoutsSimdSource(R"(
 module m
 fn main() {
     let a = u8x16.splat(5u8)
@@ -738,7 +738,7 @@ fn main() {
 )");
         EXPECT_TRUE(rSub.hasCode("E_SEMA_SIMD_TRAPPING_OP")) << rSub.diags.renderHuman(rSub.sources);
 
-        const auto rMul = checkM41Source(R"(
+        const auto rMul = checkLayoutsSimdSource(R"(
 module m
 fn main() {
     let a = i32x4.splat(2)
@@ -747,7 +747,7 @@ fn main() {
 )");
         EXPECT_TRUE(rMul.hasCode("E_SEMA_SIMD_TRAPPING_OP")) << rMul.diags.renderHuman(rMul.sources);
 
-        const auto rDiv = checkM41Source(R"(
+        const auto rDiv = checkLayoutsSimdSource(R"(
 module m
 fn main() {
     let a = i32x4.splat(2)
@@ -756,7 +756,7 @@ fn main() {
 )");
         EXPECT_TRUE(rDiv.hasCode("E_SEMA_SIMD_TRAPPING_OP")) << rDiv.diags.renderHuman(rDiv.sources);
 
-        const auto rNeg = checkM41Source(R"(
+        const auto rNeg = checkLayoutsSimdSource(R"(
 module m
 fn main() {
     let a = i32x4.splat(2)
@@ -765,7 +765,7 @@ fn main() {
 )");
         EXPECT_TRUE(rNeg.hasCode("E_SEMA_SIMD_TRAPPING_OP")) << rNeg.diags.renderHuman(rNeg.sources);
 
-        const auto rRem = checkM41Source(R"(
+        const auto rRem = checkLayoutsSimdSource(R"(
 module m
 fn main() {
     let a = i32x4.splat(5)
@@ -774,7 +774,7 @@ fn main() {
 )");
         EXPECT_TRUE(rRem.hasCode("E_SEMA_SIMD_TRAPPING_OP")) << rRem.diags.renderHuman(rRem.sources);
 
-        const auto rVecScalarMul = checkM41Source(R"(
+        const auto rVecScalarMul = checkLayoutsSimdSource(R"(
 module m
 fn main() {
     let a = i32x4.splat(2)
@@ -784,7 +784,7 @@ fn main() {
         EXPECT_TRUE(rVecScalarMul.hasCode("E_SEMA_SIMD_TRAPPING_OP"))
             << rVecScalarMul.diags.renderHuman(rVecScalarMul.sources);
 
-        const auto rScalarVecMul = checkM41Source(R"(
+        const auto rScalarVecMul = checkLayoutsSimdSource(R"(
 module m
 fn main() {
     let a = i32x4.splat(2)
@@ -794,7 +794,7 @@ fn main() {
         EXPECT_TRUE(rScalarVecMul.hasCode("E_SEMA_SIMD_TRAPPING_OP"))
             << rScalarVecMul.diags.renderHuman(rScalarVecMul.sources);
 
-        const auto rAbsUnsigned = checkM41Source(R"(
+        const auto rAbsUnsigned = checkLayoutsSimdSource(R"(
 module m
 fn main() {
     let _ = vec.abs(u32x4.splat(1u32))
@@ -805,12 +805,12 @@ fn main() {
     }
 }
 
-TEST(LayoutsSimdTest, RegressesReviewFindingsConstFoldingEqPackedOrderDistinctStd140AndImportedSimd)
+TEST(LayoutsSimdTest, ConstFoldingStructuralEqPackedOrderDistinctStd140AndImportedSimd)
 {
     // 1. Folded const expressions, structural ==/!= (payload enum, unit, packed endian), side-effecting nested packed
     // write, and distinct + plain strided std140 array read/write/==.
-    emitAndRunStrictC11M41(R"(
-module m41_regress
+    emitAndRunLayoutsSimdC11(R"(
+module layout_regress
 
 const SAT_U8: u8 = 250u8 +| 10u8
 const WRAP_I8: i8 = 127i8 +% 1i8
@@ -934,33 +934,33 @@ fn main() {
     io.println(log)
 }
 )",
-                           "12\n", "stria_m41_regress");
+                             "12\n", "stria_layout_regress");
 
     // 2. Sema / Parser regressions: non-layout fields on @zero_pad/@align/@abi_hash, offset_of error distinction,
     // BitUInt match pattern range, static_assert(Never), and pub static_assert.
     {
-        const auto rOptZeroPad = checkM41Source(R"(
+        const auto rOptZeroPad = checkLayoutsSimdSource(R"(
 module m
 @zero_pad struct BadOpt { o: Option[i32] }
 fn main() {}
 )");
         EXPECT_TRUE(rOptZeroPad.hasCode("E_SEMA_LAYOUT_INVALID")) << rOptZeroPad.diags.renderHuman(rOptZeroPad.sources);
 
-        const auto rOptAlign = checkM41Source(R"(
+        const auto rOptAlign = checkLayoutsSimdSource(R"(
 module m
 @align(16) struct BadOptAlign { o: Option[i32] }
 fn main() {}
 )");
         EXPECT_TRUE(rOptAlign.hasCode("E_SEMA_LAYOUT_INVALID")) << rOptAlign.diags.renderHuman(rOptAlign.sources);
 
-        const auto rOptAbiHash = checkM41Source(R"(
+        const auto rOptAbiHash = checkLayoutsSimdSource(R"(
 module m
 @abi_hash struct BadOptHash { o: Option[i32] }
 fn main() {}
 )");
         EXPECT_TRUE(rOptAbiHash.hasCode("E_SEMA_LAYOUT_INVALID")) << rOptAbiHash.diags.renderHuman(rOptAbiHash.sources);
 
-        const auto rOffUnknown = checkM41Source(R"(
+        const auto rOffUnknown = checkLayoutsSimdSource(R"(
 module m
 struct WithOpt { o: Option[i32] }
 fn main() { let _ = offset_of.[WithOpt, nope]() }
@@ -968,7 +968,7 @@ fn main() { let _ = offset_of.[WithOpt, nope]() }
         EXPECT_TRUE(rOffUnknown.hasCode("E_SEMA_OFFSET_OF")) << rOffUnknown.diags.renderHuman(rOffUnknown.sources);
         EXPECT_NE(rOffUnknown.diags.renderHuman(rOffUnknown.sources).find("has no field"), std::string::npos);
 
-        const auto rOffNoLayout = checkM41Source(R"(
+        const auto rOffNoLayout = checkLayoutsSimdSource(R"(
 module m
 struct WithOpt { o: Option[i32] }
 fn main() { let _ = offset_of.[WithOpt, o]() }
@@ -977,7 +977,7 @@ fn main() { let _ = offset_of.[WithOpt, o]() }
         EXPECT_NE(rOffNoLayout.diags.renderHuman(rOffNoLayout.sources).find("cannot compute layout"),
                   std::string::npos);
 
-        const auto rBitMatch = checkM41Source(R"(
+        const auto rBitMatch = checkLayoutsSimdSource(R"(
 module m
 fn main() {
     let x: u4 = 3
@@ -989,7 +989,7 @@ fn main() {
 )");
         EXPECT_TRUE(rBitMatch.hasCode("E_SEMA_INT_RANGE")) << rBitMatch.diags.renderHuman(rBitMatch.sources);
 
-        const auto rStaticNever = checkM41Source(R"(
+        const auto rStaticNever = checkLayoutsSimdSource(R"(
 module m
 fn check() -> i32 {
     static_assert({ return 0 })
@@ -999,7 +999,7 @@ fn main() {}
 )");
         EXPECT_TRUE(rStaticNever.hasCode("E_SEMA_NOT_CONST")) << rStaticNever.diags.renderHuman(rStaticNever.sources);
 
-        const auto rPubStaticAssert = checkM41Source(R"(
+        const auto rPubStaticAssert = checkLayoutsSimdSource(R"(
 module m
 pub static_assert(true)
 fn main() {}
@@ -1011,7 +1011,7 @@ fn main() {}
     // 3. Imported SIMD type alias (`m.Vec4.new` / `m.Vec4.splat`) in a multi-module project.
     {
         const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
-        const auto dir = StriaTest::makeUniqueTempDir("stria_m41_imp_simd");
+        const auto dir = StriaTest::makeUniqueTempDir("stria_layout_imp_simd");
         ASSERT_FALSE(dir.empty());
         const StriaTest::TempDirGuard guard(dir);
 
@@ -1047,7 +1047,7 @@ fn main() {
         const ProcResult emitRes = runCommand({STRIA_BIN_PATH, "emit-c", guard.path().string(), "-o", cPath.string()});
         ASSERT_EQ(emitRes.exitCode, 0) << emitRes.stderrText;
         EXPECT_TRUE(emitRes.stderrText.empty()) << emitRes.stderrText;
-        compileAndRunStrictC11M41(cPath, guard.path(), "18\n", "m41_imp");
+        compileAndRunLayoutsSimdC11(cPath, guard.path(), "18\n", "layout_imp");
     }
 }
 

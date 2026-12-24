@@ -25,7 +25,7 @@ namespace {
 using StriaTest::ProcResult;
 using StriaTest::runCommand;
 
-struct PolishCheckOutput
+struct ContainersBorrowsCheckOutput
 {
     Stria::SourceManager sources;
     Stria::StringPool strings;
@@ -45,10 +45,10 @@ struct PolishCheckOutput
     }
 };
 
-PolishCheckOutput checkPolishSource(std::string_view src)
+ContainersBorrowsCheckOutput checkContainersBorrowsSource(std::string_view src)
 {
-    PolishCheckOutput out;
-    const Stria::FileId fid = out.sources.addFile("polish_test.stria", std::string(src));
+    ContainersBorrowsCheckOutput out;
+    const Stria::FileId fid = out.sources.addFile("containers_borrows_test.stria", std::string(src));
     const auto toks = Stria::lexFile(fid, out.sources, out.strings, out.diags);
     out.root = Stria::parseFile(toks, out.sources, out.strings, out.ast, out.diags);
     if (!out.diags.hasErrors()) {
@@ -57,7 +57,7 @@ PolishCheckOutput checkPolishSource(std::string_view src)
     return out;
 }
 
-void appendSanitizerFlagsPolish(std::vector<std::string>& ccArgs)
+void appendContainersBorrowsSanitizerFlags(std::vector<std::string>& ccArgs)
 {
     (void)ccArgs;
 #if defined(__SANITIZE_ADDRESS__)
@@ -71,11 +71,11 @@ void appendSanitizerFlagsPolish(std::vector<std::string>& ccArgs)
 #endif
 }
 
-void emitAndRunStrictC11Polish(std::string_view src, const std::vector<std::string>& progArgs, int expectedExitCode,
-                               std::string_view expectedStdout, const char* prefix, bool needPthread = false,
-                               std::string* cOut = nullptr, bool checkEmptyStderr = true)
+void emitAndRunContainersBorrowsC11(std::string_view src, const std::vector<std::string>& progArgs,
+                                    int expectedExitCode, std::string_view expectedStdout, const char* prefix,
+                                    bool needPthread = false, std::string* cOut = nullptr, bool checkEmptyStderr = true)
 {
-    const auto res = checkPolishSource(src);
+    const auto res = checkContainersBorrowsSource(src);
     ASSERT_FALSE(res.diags.hasErrors()) << res.diags.renderHuman(res.sources);
 
     Stria::DiagSink emitDiags;
@@ -95,11 +95,11 @@ void emitAndRunStrictC11Polish(std::string_view src, const std::vector<std::stri
     ASSERT_FALSE(compilers.empty()) << "no C compiler found in PATH";
 
     for (size_t i = 0; i < compilers.size(); ++i) {
-        const auto outBin = guard.path() / ("polish_cc_" + std::to_string(i));
+        const auto outBin = guard.path() / ("cb_cc_" + std::to_string(i));
         std::vector<std::string> ccArgs = {
             compilers[i], "-std=c11", "-Wall", "-Wextra", "-Wpedantic", "-Werror", "-O2",
         };
-        appendSanitizerFlagsPolish(ccArgs);
+        appendContainersBorrowsSanitizerFlags(ccArgs);
         ccArgs.push_back(cPath.string());
         ccArgs.emplace_back("-o");
         ccArgs.push_back(outBin.string());
@@ -125,9 +125,9 @@ void emitAndRunStrictC11Polish(std::string_view src, const std::vector<std::stri
     }
 }
 
-void emitAndExpectTrapPolish(std::string_view src, std::string_view expectedTrapSubstr, const char* prefix)
+void emitAndExpectContainersBorrowsTrap(std::string_view src, std::string_view expectedTrapSubstr, const char* prefix)
 {
-    const auto res = checkPolishSource(src);
+    const auto res = checkContainersBorrowsSource(src);
     ASSERT_FALSE(res.diags.hasErrors()) << res.diags.renderHuman(res.sources);
 
     Stria::DiagSink emitDiags;
@@ -144,11 +144,11 @@ void emitAndExpectTrapPolish(std::string_view src, std::string_view expectedTrap
     ASSERT_FALSE(compilers.empty()) << "no C compiler found in PATH";
 
     for (size_t i = 0; i < compilers.size(); ++i) {
-        const auto outBin = guard.path() / ("polish_trap_" + std::to_string(i));
+        const auto outBin = guard.path() / ("cb_trap_" + std::to_string(i));
         std::vector<std::string> ccArgs = {
             compilers[i], "-std=c11", "-Wall", "-Wextra", "-Wpedantic", "-Werror", "-O2",
         };
-        appendSanitizerFlagsPolish(ccArgs);
+        appendContainersBorrowsSanitizerFlags(ccArgs);
         ccArgs.push_back(cPath.string());
         ccArgs.emplace_back("-o");
         ccArgs.push_back(outBin.string());
@@ -167,7 +167,7 @@ void emitAndExpectTrapPolish(std::string_view src, std::string_view expectedTrap
 // 1. fn main(args: view [Str])
 // ============================================================================
 
-TEST(Stage0PolishTest, MainArgsZeroSmallLargeErrorAndCliRun)
+TEST(ContainersBorrowsTest, MainArgsZeroSmallLargeErrorAndCliRun)
 {
     constexpr std::string_view kSrc = R"stria(
 module main
@@ -186,10 +186,10 @@ fn main(args: view [Str]) -> i32 {
 )stria";
 
     // 0 extra args (only argv[0]).
-    emitAndRunStrictC11Polish(kSrc, {}, 0, "1\n", "stria_polish_main0_");
+    emitAndRunContainersBorrowsC11(kSrc, {}, 0, "1\n", "stria_cb_main0_");
 
     // 3 extra args (stack buffer path).
-    emitAndRunStrictC11Polish(kSrc, {"alpha", "beta", "gamma"}, 0, "4\nalpha\ngamma\n", "stria_polish_main3_");
+    emitAndRunContainersBorrowsC11(kSrc, {"alpha", "beta", "gamma"}, 0, "4\nalpha\ngamma\n", "stria_cb_main3_");
 
     // 80 extra args (heap fallback path > 64, must free cleanly under ASan).
     std::vector<std::string> manyArgs;
@@ -197,7 +197,7 @@ fn main(args: view [Str]) -> i32 {
     for (int i = 0; i < 80; ++i) {
         manyArgs.push_back("arg_" + std::to_string(i));
     }
-    emitAndRunStrictC11Polish(kSrc, manyArgs, 0, "81\narg_0\narg_79\n", "stria_polish_main80_");
+    emitAndRunContainersBorrowsC11(kSrc, manyArgs, 0, "81\narg_0\narg_79\n", "stria_cb_main80_");
 
     // Error exit path with > 64 args must also free heap argv buffer cleanly under ASan.
     constexpr std::string_view kFallibleSrc = R"stria(
@@ -213,10 +213,10 @@ fn main(args: view [Str]) -> i32 needs Alloc fails CliErr {
     return 0
 }
 )stria";
-    emitAndRunStrictC11Polish(kFallibleSrc, manyArgs, 1, "arg_49\n", "stria_polish_mainerr_", false, nullptr, false);
+    emitAndRunContainersBorrowsC11(kFallibleSrc, manyArgs, 1, "arg_49\n", "stria_cb_mainerr_", false, nullptr, false);
 
     // Verify `stria run <file> -- arg1 arg2` forwards CLI args.
-    const auto dir = StriaTest::makeUniqueTempDir("stria_polish_cli_run_");
+    const auto dir = StriaTest::makeUniqueTempDir("stria_cb_cli_run_");
     ASSERT_FALSE(dir.empty());
     const StriaTest::TempDirGuard guard(dir);
     const auto srcPath = guard.path() / "cli.stria";
@@ -228,26 +228,26 @@ fn main(args: view [Str]) -> i32 needs Alloc fails CliErr {
     EXPECT_EQ(runRes.stdoutText, "3\nhello\nworld\n");
 }
 
-TEST(Stage0PolishTest, MainSignatureNegativeDiagnostics)
+TEST(ContainersBorrowsTest, MainSignatureNegativeDiagnostics)
 {
     {
-        const auto res = checkPolishSource("module main\nfn main(x: i32) { }\n");
+        const auto res = checkContainersBorrowsSource("module main\nfn main(x: i32) { }\n");
         EXPECT_TRUE(res.hasCode("E_SEMA_MAIN_SIGNATURE"));
     }
     {
-        const auto res = checkPolishSource("module main\nfn main(a: view [Str], b: i32) { }\n");
+        const auto res = checkContainersBorrowsSource("module main\nfn main(a: view [Str], b: i32) { }\n");
         EXPECT_TRUE(res.hasCode("E_SEMA_MAIN_SIGNATURE"));
     }
     {
-        const auto res = checkPolishSource("module main\nfn main(args: view mut [Str]) { }\n");
+        const auto res = checkContainersBorrowsSource("module main\nfn main(args: view mut [Str]) { }\n");
         EXPECT_TRUE(res.hasCode("E_SEMA_MAIN_SIGNATURE"));
     }
     {
-        const auto res = checkPolishSource("module main\nfn main(inout args: view [Str]) { }\n");
+        const auto res = checkContainersBorrowsSource("module main\nfn main(inout args: view [Str]) { }\n");
         EXPECT_TRUE(res.hasCode("E_SEMA_MAIN_SIGNATURE"));
     }
     {
-        const auto res = checkPolishSource("module main\nfn main() needs Scratch { }\n");
+        const auto res = checkContainersBorrowsSource("module main\nfn main() needs Scratch { }\n");
         EXPECT_TRUE(res.hasCode("E_SEMA_MAIN_USER_CAP"));
     }
 }
@@ -256,7 +256,7 @@ TEST(Stage0PolishTest, MainSignatureNegativeDiagnostics)
 // 2. Branchless saturating arithmetic (-| / +|) for scalar & SIMD
 // ============================================================================
 
-TEST(Stage0PolishTest, BranchlessUnsignedSaturatingMathAndSimdVectorization)
+TEST(ContainersBorrowsTest, BranchlessUnsignedSaturatingMathAndSimdVectorization)
 {
     constexpr std::string_view kSrc = R"stria(
 module main
@@ -301,8 +301,8 @@ fn main() {
 )stria";
 
     std::string cSrc;
-    emitAndRunStrictC11Polish(kSrc, {}, 0, "0\n5\n255\n65535\n0\n4294967295\n0\n0\n0\n255\n255\n", "stria_polish_sat_",
-                              false, &cSrc);
+    emitAndRunContainersBorrowsC11(kSrc, {}, 0, "0\n5\n255\n65535\n0\n4294967295\n0\n0\n0\n255\n255\n", "stria_cb_sat_",
+                                   false, &cSrc);
 
     // Unsigned saturating helpers must use branchless expressions (no __builtin_*_overflow).
     const auto saddU8Pos = cSrc.find("stria_sadd_u8(");
@@ -318,7 +318,7 @@ fn main() {
 
 #if defined(__x86_64__)
     // Verify GCC and Clang -O2 vectorize vec[u8, 16] -| and +| to SSE2 psubusb / paddusb.
-    const auto dir = StriaTest::makeUniqueTempDir("stria_polish_asm_");
+    const auto dir = StriaTest::makeUniqueTempDir("stria_cb_asm_");
     ASSERT_FALSE(dir.empty());
     const StriaTest::TempDirGuard guard(dir);
     const auto cPath = guard.path() / "sat.c";
@@ -342,7 +342,7 @@ fn main() {
 // 3. Aggregate const arrays, structs, tuples, nested & stria query
 // ============================================================================
 
-TEST(Stage0PolishTest, AggregateConstArraysStructsTuplesStaticAssertRodataAndQuery)
+TEST(ContainersBorrowsTest, AggregateConstArraysStructsTuplesStaticAssertRodataAndQuery)
 {
     constexpr std::string_view kSrc = R"stria(
 module main
@@ -400,7 +400,7 @@ fn main() {
 )stria";
 
     std::string cSrc;
-    emitAndRunStrictC11Polish(kSrc, {}, 0, "30\n210\n8\n0\n42\n", "stria_polish_const_", false, &cSrc);
+    emitAndRunContainersBorrowsC11(kSrc, {}, 0, "30\n210\n8\n0\n42\n", "stria_cb_const_", false, &cSrc);
 
     // Aggregate constants must be emitted as static const globals and read directly without stack copy.
     EXPECT_NE(cSrc.find("static const "), std::string::npos);
@@ -426,7 +426,7 @@ fn main() {
     EXPECT_NE(lookupBody.find("->data["), std::string::npos) << lookupBody;
 
     // Verify `stria query symbols` handles aggregate const cleanly.
-    const auto dir = StriaTest::makeUniqueTempDir("stria_polish_query_const_");
+    const auto dir = StriaTest::makeUniqueTempDir("stria_cb_query_const_");
     ASSERT_FALSE(dir.empty());
     const StriaTest::TempDirGuard guard(dir);
     const auto srcPath = guard.path() / "consts.stria";
@@ -443,10 +443,10 @@ fn main() {
     EXPECT_NE(qRes.stdoutText.find("Point.{ x: 3, y: 7 }"), std::string::npos);
 }
 
-TEST(Stage0PolishTest, AggregateConstNegativeDiagnostics)
+TEST(ContainersBorrowsTest, AggregateConstNegativeDiagnostics)
 {
     {
-        const auto res = checkPolishSource(R"stria(
+        const auto res = checkContainersBorrowsSource(R"stria(
 module main
 const A: [u8; 2] = [1u8, 2u8]
 static_assert(A[5usize] == 0u8)
@@ -454,7 +454,7 @@ static_assert(A[5usize] == 0u8)
         EXPECT_TRUE(res.hasCode("E_SEMA_NOT_CONST")) << res.diags.renderHuman(res.sources);
     }
     {
-        const auto res = checkPolishSource(R"stria(
+        const auto res = checkContainersBorrowsSource(R"stria(
 module main
 fn runtime_val() -> i32 { return 7 }
 const A: [i32; 2] = [runtime_val(), 2]
@@ -462,7 +462,7 @@ const A: [i32; 2] = [runtime_val(), 2]
         EXPECT_TRUE(res.hasCode("E_SEMA_CONST_EXPR")) << res.diags.renderHuman(res.sources);
     }
     {
-        const auto res = checkPolishSource(R"stria(
+        const auto res = checkContainersBorrowsSource(R"stria(
 module main
 const S: String = String.new()
 )stria");
@@ -474,7 +474,7 @@ const S: String = String.new()
 // 4. Standard Containers (Vec, String, BumpArena, TempVec, TempStr) & Format
 // ============================================================================
 
-TEST(Stage0PolishTest, VecAndStringEndToEndStrictC11AndAsan)
+TEST(ContainersBorrowsTest, VecAndStringEndToEndStrictC11AndAsan)
 {
     constexpr std::string_view kSrc = R"stria(
 module main
@@ -555,10 +555,10 @@ fn main() needs Alloc {
     const std::string expected =
         "true\n10\n0\n90\n333\n90\n9\ntrue\n12\n7\n14\n99\n555\ntrue\nempty\n"
         "third\n2\nrebuilt\ntrue\nhello, stria\n12\n104\ntrue\n";
-    emitAndRunStrictC11Polish(kSrc, {}, 0, expected, "stria_polish_vec_str_");
+    emitAndRunContainersBorrowsC11(kSrc, {}, 0, expected, "stria_cb_vec_str_");
 }
 
-TEST(Stage0PolishTest, VecOutOfBoundsTraps)
+TEST(ContainersBorrowsTest, VecOutOfBoundsTraps)
 {
     constexpr std::string_view kSrc = R"stria(
 module main
@@ -570,10 +570,10 @@ fn main() needs Alloc {
     io.println(x)
 }
 )stria";
-    emitAndExpectTrapPolish(kSrc, "bounds", "stria_polish_vec_oob_");
+    emitAndExpectContainersBorrowsTrap(kSrc, "bounds", "stria_cb_vec_oob_");
 }
 
-TEST(Stage0PolishTest, BumpArenaTempVecTempStrAndNestedScratchScopes)
+TEST(ContainersBorrowsTest, BumpArenaTempVecTempStrAndNestedScratchScopes)
 {
     constexpr std::string_view kSrc = R"stria(
 module main
@@ -629,10 +629,10 @@ fn main() needs Alloc {
 )stria";
 
     // acc = sum_{iter=0..99} (iter + 1) = 5050.
-    emitAndRunStrictC11Polish(kSrc, {}, 0, "iter=ok\n7\n5050\n33\n16\n2\n", "stria_polish_arena_");
+    emitAndRunContainersBorrowsC11(kSrc, {}, 0, "iter=ok\n7\n5050\n33\n16\n2\n", "stria_cb_arena_");
 }
 
-TEST(Stage0PolishTest, FormatInterpolationStringTempStrAndFmtTo)
+TEST(ContainersBorrowsTest, FormatInterpolationStringTempStrAndFmtTo)
 {
     constexpr std::string_view kSrc = R"stria(
 module main
@@ -684,14 +684,14 @@ fn main() needs Alloc {
         "10\n"
         "k=abc v=99\n"
         "none\n";
-    emitAndRunStrictC11Polish(kSrc, {}, 0, expected, "stria_polish_fmt_");
+    emitAndRunContainersBorrowsC11(kSrc, {}, 0, expected, "stria_cb_fmt_");
 }
 
-TEST(Stage0PolishTest, ContainersArenaAndFmtNegativeDiagnostics)
+TEST(ContainersBorrowsTest, ContainersArenaAndFmtNegativeDiagnostics)
 {
     // Missing Alloc on Vec.push / String.from_str.
     {
-        const auto res = checkPolishSource(R"stria(
+        const auto res = checkContainersBorrowsSource(R"stria(
 module main
 fn bad() {
     var v = Vec.[i32].new()
@@ -701,7 +701,7 @@ fn bad() {
         EXPECT_TRUE(res.hasCode("E_SEMA_MISSING_CAP"));
     }
     {
-        const auto res = checkPolishSource(R"stria(
+        const auto res = checkContainersBorrowsSource(R"stria(
 module main
 fn bad() {
     let s = String.from_str("x")
@@ -712,7 +712,7 @@ fn bad() {
     }
     // Missing Scratch on TempVec.new.
     {
-        const auto res = checkPolishSource(R"stria(
+        const auto res = checkContainersBorrowsSource(R"stria(
 module main
 fn bad() {
     let v = TempVec.[i32].new()
@@ -723,7 +723,7 @@ fn bad() {
     }
     // Non-ArenaSafe element in TempVec.
     {
-        const auto res = checkPolishSource(R"stria(
+        const auto res = checkContainersBorrowsSource(R"stria(
 module main
 fn bad() needs Scratch {
     let v = TempVec.[String].new()
@@ -734,7 +734,7 @@ fn bad() needs Scratch {
     }
     // Non-Affine element in Vec.
     {
-        const auto res = checkPolishSource(R"stria(
+        const auto res = checkContainersBorrowsSource(R"stria(
 module main
 fn bad() {
     let v = Vec.[view [i32]].new()
@@ -745,7 +745,7 @@ fn bad() {
     }
     // TempStr / TempVec escaping with Scratch block.
     {
-        const auto res = checkPolishSource(R"stria(
+        const auto res = checkContainersBorrowsSource(R"stria(
 module main
 fn bad(inout a: BumpArena) -> Str {
     with Scratch = inout a {
@@ -757,7 +757,7 @@ fn bad(inout a: BumpArena) -> Str {
         EXPECT_TRUE(res.hasCode("E_SEMA_VIEW_ESCAPE")) << res.diags.renderHuman(res.sources);
     }
     {
-        const auto res = checkPolishSource(R"stria(
+        const auto res = checkContainersBorrowsSource(R"stria(
 module main
 fn bad(inout a: BumpArena) -> TempStr {
     with Scratch = inout a {
@@ -769,7 +769,7 @@ fn bad(inout a: BumpArena) -> TempStr {
     }
     // Mutating an outer-region TempVec inside an inner with Scratch block.
     {
-        const auto res = checkPolishSource(R"stria(
+        const auto res = checkContainersBorrowsSource(R"stria(
 module main
 fn bad(inout a: BumpArena) {
     with Scratch = inout a {
@@ -784,7 +784,7 @@ fn bad(inout a: BumpArena) {
     }
     // Resetting a pinned BumpArena inside with Scratch.
     {
-        const auto res = checkPolishSource(R"stria(
+        const auto res = checkContainersBorrowsSource(R"stria(
 module main
 fn bad(inout a: BumpArena) {
     with Scratch = inout a {
@@ -796,7 +796,7 @@ fn bad(inout a: BumpArena) {
     }
     // Bad format strings, arity mismatches, and unformattable types.
     {
-        const auto res = checkPolishSource(R"stria(
+        const auto res = checkContainersBorrowsSource(R"stria(
 module main
 fn bad(f: Str) needs Alloc {
     let _ = String.fmt(f)
@@ -805,7 +805,7 @@ fn bad(f: Str) needs Alloc {
         EXPECT_TRUE(res.hasCode("E_SEMA_FMT_LITERAL")) << res.diags.renderHuman(res.sources);
     }
     {
-        const auto res = checkPolishSource(R"stria(
+        const auto res = checkContainersBorrowsSource(R"stria(
 module main
 fn bad() needs Alloc {
     let _ = String.fmt("unclosed {")
@@ -814,7 +814,7 @@ fn bad() needs Alloc {
         EXPECT_TRUE(res.hasCode("E_SEMA_FMT_SYNTAX")) << res.diags.renderHuman(res.sources);
     }
     {
-        const auto res = checkPolishSource(R"stria(
+        const auto res = checkContainersBorrowsSource(R"stria(
 module main
 fn bad() needs Alloc {
     let _ = String.fmt("{} {}", 1)
@@ -823,7 +823,7 @@ fn bad() needs Alloc {
         EXPECT_TRUE(res.hasCode("E_SEMA_FMT_ARITY")) << res.diags.renderHuman(res.sources);
     }
     {
-        const auto res = checkPolishSource(R"stria(
+        const auto res = checkContainersBorrowsSource(R"stria(
 module main
 struct S { x: i32 }
 fn bad() needs Alloc {
@@ -838,7 +838,7 @@ fn bad() needs Alloc {
 // 5. Generational Id[T] and Table CRUD
 // ============================================================================
 
-TEST(Stage0PolishTest, GenerationalIdAndTableCrudEndToEnd)
+TEST(ContainersBorrowsTest, GenerationalIdAndTableCrudEndToEnd)
 {
     constexpr std::string_view kSrc = R"stria(
 module main
@@ -936,20 +936,20 @@ fn main() needs Alloc, Tasks {
         "40\n101\n301\n"
         "true\nfalse\ntrue\n3\n40\n"
         "true\nfalse\ntrue\ntrue\n2\n";
-    emitAndRunStrictC11Polish(kSrc, {}, 0, expected, "stria_polish_table_", true);
+    emitAndRunContainersBorrowsC11(kSrc, {}, 0, expected, "stria_cb_table_", true);
 }
 
-TEST(Stage0PolishTest, GenerationalIdAndTableCrudNegativeDiagnostics)
+TEST(ContainersBorrowsTest, GenerationalIdAndTableCrudNegativeDiagnostics)
 {
     {
-        const auto res = checkPolishSource(R"stria(
+        const auto res = checkContainersBorrowsSource(R"stria(
 module main
 fn bad(x: Id[i32]) { let _ = x }
 )stria");
         EXPECT_TRUE(res.hasCode("E_SEMA_ID_ARG")) << res.diags.renderHuman(res.sources);
     }
     {
-        const auto res = checkPolishSource(R"stria(
+        const auto res = checkContainersBorrowsSource(R"stria(
 module main
 table A { x: i32 }
 table B { y: i32 }
@@ -960,7 +960,7 @@ fn bad(inout a: Table[A], id_b: Id[B]) {
         EXPECT_TRUE(res.hasCode("E_SEMA_TYPE_MISMATCH")) << res.diags.renderHuman(res.sources);
     }
     {
-        const auto res = checkPolishSource(R"stria(
+        const auto res = checkContainersBorrowsSource(R"stria(
 module main
 table Named { s: String }
 fn bad(t: Table[Named], id: Id[Named]) {
@@ -970,7 +970,7 @@ fn bad(t: Table[Named], id: Id[Named]) {
         EXPECT_TRUE(res.hasCode("E_SEMA_BOUND_VIOLATION")) << res.diags.renderHuman(res.sources);
     }
     {
-        const auto res = checkPolishSource(R"stria(
+        const auto res = checkContainersBorrowsSource(R"stria(
 module main
 table A { x: i32 }
 fn bad(inout a: Table[A]) {
@@ -985,7 +985,7 @@ fn bad(inout a: Table[A]) {
 // 6. Lexical Borrow-Freezing + Aliasing Checks + Sound C11 restrict
 // ============================================================================
 
-TEST(Stage0PolishTest, LexicalBorrowFreezingPositiveAndRestrictEmission)
+TEST(ContainersBorrowsTest, LexicalBorrowFreezingPositiveAndRestrictEmission)
 {
     constexpr std::string_view kSrc = R"stria(
 module main
@@ -1057,7 +1057,7 @@ fn main() needs Alloc {
 )stria";
 
     std::string cSrc;
-    emitAndRunStrictC11Polish(kSrc, {}, 0, "30\n3\n42\n1\n6\n8\n", "stria_polish_restrict_", true, &cSrc);
+    emitAndRunContainersBorrowsC11(kSrc, {}, 0, "30\n3\n42\n1\n6\n8\n", "stria_cb_restrict_", true, &cSrc);
 
     auto sigLine = [&](std::string_view fnName) -> std::string {
         const auto pos = cSrc.find(fnName);
@@ -1086,11 +1086,11 @@ fn main() needs Alloc {
     EXPECT_EQ(lockSig.find("restrict"), std::string::npos) << lockSig;
 }
 
-TEST(Stage0PolishTest, LexicalBorrowFreezingAndAliasingNegativeDiagnostics)
+TEST(ContainersBorrowsTest, LexicalBorrowFreezingAndAliasingNegativeDiagnostics)
 {
     // Mutating Vec while immutable slice view is still live.
     {
-        const auto res = checkPolishSource(R"stria(
+        const auto res = checkContainersBorrowsSource(R"stria(
 module main
 fn bad() -> i32 needs Alloc {
     var v = Vec.[i32].new()
@@ -1105,7 +1105,7 @@ fn bad() -> i32 needs Alloc {
 
     // Moving Vec while immutable slice view is still live.
     {
-        const auto res = checkPolishSource(R"stria(
+        const auto res = checkContainersBorrowsSource(R"stria(
 module main
 fn consume(v: Vec[i32]) { let _ = Vec.len(v) }
 fn bad() -> i32 needs Alloc {
@@ -1121,7 +1121,7 @@ fn bad() -> i32 needs Alloc {
 
     // Mutating String while String.as_str view is still live.
     {
-        const auto res = checkPolishSource(R"stria(
+        const auto res = checkContainersBorrowsSource(R"stria(
 module main
 fn bad() -> usize needs Alloc {
     var s = String.from_str("hi")
@@ -1135,7 +1135,7 @@ fn bad() -> usize needs Alloc {
 
     // Reading Vec while view mut slice is still live.
     {
-        const auto res = checkPolishSource(R"stria(
+        const auto res = checkContainersBorrowsSource(R"stria(
 module main
 fn bad() -> i32 needs Alloc {
     var v = Vec.[i32].new()
@@ -1151,7 +1151,7 @@ fn bad() -> i32 needs Alloc {
 
     // Mutating array while Slice.as_view is still live.
     {
-        const auto res = checkPolishSource(R"stria(
+        const auto res = checkContainersBorrowsSource(R"stria(
 module main
 fn bad() -> i32 {
     var arr: [i32; 2] = [1, 2]
@@ -1165,7 +1165,7 @@ fn bad() -> i32 {
 
     // Loop back-edge invalidation of a view created before the loop.
     {
-        const auto res = checkPolishSource(R"stria(
+        const auto res = checkContainersBorrowsSource(R"stria(
 module main
 fn bad() -> i32 needs Alloc {
     var v = Vec.[i32].new()
@@ -1182,9 +1182,9 @@ fn bad() -> i32 needs Alloc {
         EXPECT_TRUE(res.hasCode("E_SEMA_ALIAS_CONFLICT")) << res.diags.renderHuman(res.sources);
     }
 
-    // Call-argument aliasing: passing view of v alongside inout v.
+    // Reject passing a view of v alongside inout v.
     {
-        const auto res = checkPolishSource(R"stria(
+        const auto res = checkContainersBorrowsSource(R"stria(
 module main
 fn alias_fn(s: view [i32], inout v: Vec[i32]) needs Alloc {
     if Slice.len(s) > 0usize {
@@ -1201,9 +1201,9 @@ fn bad() needs Alloc {
         EXPECT_TRUE(res.hasCode("E_SEMA_ALIAS_CONFLICT")) << res.diags.renderHuman(res.sources);
     }
 
-    // Call-argument aliasing: passing two view mut slices derived from the same array.
+    // Reject passing two view mut slices derived from the same array.
     {
-        const auto res = checkPolishSource(R"stria(
+        const auto res = checkContainersBorrowsSource(R"stria(
 module main
 fn two_mut(a: view mut [i32], b: view mut [i32]) {
     let _ = a[0usize] + b[0usize]
@@ -1216,9 +1216,9 @@ fn bad() {
         EXPECT_TRUE(res.hasCode("E_SEMA_ALIAS_CONFLICT")) << res.diags.renderHuman(res.sources);
     }
 
-    // Closure-capture aliasing: passing inout x alongside inline closure capturing x.
+    // Reject passing inout x alongside an inline closure capturing x.
     {
-        const auto res = checkPolishSource(R"stria(
+        const auto res = checkContainersBorrowsSource(R"stria(
 module main
 fn apply_and_bump(inout x: i32, f: fn(i32) -> i32) -> i32 {
     x = x + 1
@@ -1234,7 +1234,7 @@ fn bad() -> i32 {
 
     // Closure-capture aliasing when passing inout x alongside a stored closure capturing x.
     {
-        const auto res = checkPolishSource(R"stria(
+        const auto res = checkContainersBorrowsSource(R"stria(
 module main
 fn apply_and_bump(inout x: i32, f: fn(i32) -> i32) -> i32 {
     x = x + 1
@@ -1251,14 +1251,14 @@ fn bad() -> i32 {
 }
 
 // ============================================================================
-// 7. Pass 1 Review Regression Tests
+// 7. Borrow Escape, Defer, Tombstone, and Layout Edge Cases
 // ============================================================================
 
-TEST(Stage0PolishTest, RegressesViewReturnCallPropagationAndExpressionChains)
+TEST(ContainersBorrowsTest, ViewReturnCallPropagationAndExpressionChains)
 {
     // Returning a view that borrows a local array must fail.
     {
-        const auto res = checkPolishSource(R"stria(
+        const auto res = checkContainersBorrowsSource(R"stria(
 module main
 fn bad() -> view [i32] {
     let arr: [i32; 2] = [1, 2]
@@ -1270,7 +1270,7 @@ fn bad() -> view [i32] {
 
     // Returning a Str that borrows a local String via tail expression must fail.
     {
-        const auto res = checkPolishSource(R"stria(
+        const auto res = checkContainersBorrowsSource(R"stria(
 module main
 fn bad() -> Str needs Alloc {
     let s = String.from_str("local")
@@ -1282,7 +1282,7 @@ fn bad() -> Str needs Alloc {
 
     // Call returning a view propagates argument borrow origins.
     {
-        const auto res = checkPolishSource(R"stria(
+        const auto res = checkContainersBorrowsSource(R"stria(
 module main
 fn id_view(s: view [i32]) -> view [i32] {
     return s
@@ -1300,7 +1300,7 @@ fn bad() -> i32 needs Alloc {
 
     // Call returning a Str propagates argument scratch region.
     {
-        const auto res = checkPolishSource(R"stria(
+        const auto res = checkContainersBorrowsSource(R"stria(
 module main
 fn id_str(s: Str) -> Str {
     return s
@@ -1317,7 +1317,7 @@ fn bad(inout a: BumpArena) -> Str {
 
     // Borrow origins propagate through MoveExpr, FieldExpr, TupleIndexExpr, Distinct, Option, and CoalesceExpr.
     {
-        const auto res = checkPolishSource(R"stria(
+        const auto res = checkContainersBorrowsSource(R"stria(
 module main
 view struct Wrap { s: view [i32] }
 fn bad() -> i32 needs Alloc {
@@ -1338,7 +1338,7 @@ fn bad() -> i32 needs Alloc {
 
     // Enum variant payload propagates borrow origins.
     {
-        const auto res = checkPolishSource(R"stria(
+        const auto res = checkContainersBorrowsSource(R"stria(
 module main
 enum MaybeStr {
     Has(Str),
@@ -1356,7 +1356,7 @@ fn bad(inout a: BumpArena) -> MaybeStr {
 
     // Distinct wrapper preserves borrow origins.
     {
-        const auto res = checkPolishSource(R"stria(
+        const auto res = checkContainersBorrowsSource(R"stria(
 module main
 type MyStr = distinct Str
 fn bad() -> usize needs Alloc {
@@ -1372,7 +1372,7 @@ fn bad() -> usize needs Alloc {
 
     // Array and IndexExpr propagate scratch regions.
     {
-        const auto res = checkPolishSource(R"stria(
+        const auto res = checkContainersBorrowsSource(R"stria(
 module main
 fn bad(inout a: BumpArena) -> Str {
     with Scratch = inout a {
@@ -1386,11 +1386,11 @@ fn bad(inout a: BumpArena) -> Str {
     }
 }
 
-TEST(Stage0PolishTest, RegressesBranchAssignLoopBreakContinueAndForInoutBorrows)
+TEST(ContainersBorrowsTest, BranchAssignLoopBreakContinueAndForInoutBorrows)
 {
     // Conditional reassignment in if must preserve prior borrow origins.
     {
-        const auto res = checkPolishSource(R"stria(
+        const auto res = checkContainersBorrowsSource(R"stria(
 module main
 fn bad(cond: bool) -> i32 needs Alloc {
     var v1 = Vec.[i32].new()
@@ -1410,7 +1410,7 @@ fn bad(cond: bool) -> i32 needs Alloc {
 
     // Field assignment must union rhs borrow origins onto the root local.
     {
-        const auto res = checkPolishSource(R"stria(
+        const auto res = checkContainersBorrowsSource(R"stria(
 module main
 view struct Holder { s: view [i32] }
 fn bad() -> i32 needs Alloc {
@@ -1429,7 +1429,7 @@ fn bad() -> i32 needs Alloc {
 
     // Invalidating a view before break must reject using that view after the loop.
     {
-        const auto res = checkPolishSource(R"stria(
+        const auto res = checkContainersBorrowsSource(R"stria(
 module main
 fn bad(cond: bool) -> i32 needs Alloc {
     var v = Vec.[i32].new()
@@ -1450,7 +1450,7 @@ fn bad(cond: bool) -> i32 needs Alloc {
 
     // Invalidating an outer view before continue must reject the loop back-edge.
     {
-        const auto res = checkPolishSource(R"stria(
+        const auto res = checkContainersBorrowsSource(R"stria(
 module main
 fn bad(cond: bool) -> i32 needs Alloc {
     var v = Vec.[i32].new()
@@ -1472,7 +1472,7 @@ fn bad(cond: bool) -> i32 needs Alloc {
 
     // Mutating owner inside for loop over derived slice must fail.
     {
-        const auto res = checkPolishSource(R"stria(
+        const auto res = checkContainersBorrowsSource(R"stria(
 module main
 fn bad() needs Alloc {
     var v = Vec.[i32].new()
@@ -1487,7 +1487,7 @@ fn bad() needs Alloc {
 
     // Reading owner inside for inout over derived mutable slice must fail.
     {
-        const auto res = checkPolishSource(R"stria(
+        const auto res = checkContainersBorrowsSource(R"stria(
 module main
 fn bad() needs Alloc {
     var v = Vec.[i32].new()
@@ -1514,14 +1514,14 @@ fn main() needs Alloc {
     io.println(v[0usize] + v[1usize])
 }
 )stria";
-    emitAndRunStrictC11Polish(kForInoutOk, {}, 0, "40\n", "stria_polish_forinout_");
+    emitAndRunContainersBorrowsC11(kForInoutOk, {}, 0, "40\n", "stria_cb_forinout_");
 }
 
-TEST(Stage0PolishTest, RegressesClosuresCompositesGenericAliasingAndOuterScratchCallee)
+TEST(ContainersBorrowsTest, ClosuresCompositesGenericAliasingAndOuterScratchCallee)
 {
     // Closure stored inside a struct capturing x conflicts with inout x in a call.
     {
-        const auto res = checkPolishSource(R"stria(
+        const auto res = checkContainersBorrowsSource(R"stria(
 module main
 view struct BoxFn { f: fn(i32) -> i32 }
 fn run_box(inout x: i32, b: BoxFn) -> i32 {
@@ -1539,7 +1539,7 @@ fn bad() -> i32 {
 
     // Closure capturing a borrowed view conflicts with inout of the view owner.
     {
-        const auto res = checkPolishSource(R"stria(
+        const auto res = checkContainersBorrowsSource(R"stria(
 module main
 fn run_vec(inout v: Vec[i32], f: fn() -> i32) -> i32 needs Alloc {
     Vec.push(inout v, 5)
@@ -1557,7 +1557,7 @@ fn bad() -> i32 needs Alloc {
 
     // Passing outer-region TempVec inout to a callee needing Scratch inside inner with Scratch fails.
     {
-        const auto res = checkPolishSource(R"stria(
+        const auto res = checkContainersBorrowsSource(R"stria(
 module main
 fn grow(inout tv: TempVec[i32]) needs Scratch {
     TempVec.push(inout tv, 1)
@@ -1576,7 +1576,7 @@ fn bad(inout a: BumpArena) {
 
     // Implicit generic function call enforces call-argument aliasing.
     {
-        const auto res = checkPolishSource(R"stria(
+        const auto res = checkContainersBorrowsSource(R"stria(
 module main
 fn alias_gen[T: Plain](s: view [T], inout v: Vec[T]) needs Alloc {
     if Slice.len(s) > 0usize {
@@ -1595,7 +1595,7 @@ fn bad() needs Alloc {
 
     // Max-depth scratch region merge across if catches inner scratch escape.
     {
-        const auto res = checkPolishSource(R"stria(
+        const auto res = checkContainersBorrowsSource(R"stria(
 module main
 fn bad(inout a: BumpArena, cond: bool) -> Str {
     with Scratch = inout a {
@@ -1614,7 +1614,7 @@ fn bad(inout a: BumpArena, cond: bool) -> Str {
 
     // LIFO defer mutation invalidates an earlier-registered defer reading a borrowed view.
     {
-        const auto res = checkPolishSource(R"stria(
+        const auto res = checkContainersBorrowsSource(R"stria(
 module main
 fn bad() needs Alloc {
     var v = Vec.[i32].new()
@@ -1633,7 +1633,7 @@ fn bad() needs Alloc {
 
     // Active pin blocks BumpArena.reset inside defer within with Scratch.
     {
-        const auto res = checkPolishSource(R"stria(
+        const auto res = checkContainersBorrowsSource(R"stria(
 module main
 fn bad(inout a: BumpArena) {
     with Scratch = inout a {
@@ -1648,7 +1648,7 @@ fn bad(inout a: BumpArena) {
 
     // Table.get rejects second argument mutating the table and Vec.len rejects unexpected inout.
     {
-        const auto res = checkPolishSource(R"stria(
+        const auto res = checkContainersBorrowsSource(R"stria(
 module main
 table Row { x: i32 }
 fn make_id(inout t: Table[Row]) -> Id[Row] needs Alloc {
@@ -1662,7 +1662,7 @@ fn bad() needs Alloc {
         EXPECT_TRUE(res.hasCode("E_SEMA_ALIAS_CONFLICT")) << res.diags.renderHuman(res.sources);
     }
     {
-        const auto res = checkPolishSource(R"stria(
+        const auto res = checkContainersBorrowsSource(R"stria(
 module main
 fn bad() {
     var v = Vec.[i32].new()
@@ -1673,7 +1673,7 @@ fn bad() {
     }
 }
 
-TEST(Stage0PolishTest, RegressesTableTombstoneColSliceForLoopAndStringEqAsan)
+TEST(ContainersBorrowsTest, TableTombstoneColSliceForLoopAndStringEqAsan)
 {
     // for and for inout over t.col.<f> skip removed slots. Temporary String equality leaks zero bytes.
     // Empty fmt.to and TableColField fmt.to compile cleanly with -Werror.
@@ -1739,7 +1739,7 @@ fn main() needs Alloc {
 }
 )stria";
 
-    emitAndRunStrictC11Polish(kSrc, {}, 0, "40\n11\n31\ntrue\ntrue\n0\n4\nok=7\n", "stria_polish_tomb_str_");
+    emitAndRunContainersBorrowsC11(kSrc, {}, 0, "40\n11\n31\ntrue\ntrue\n0\n4\nok=7\n", "stria_cb_tomb_str_");
 
     // Indexing a removed tombstone slot via t.col.<f>[idx] traps cleanly.
     constexpr std::string_view kTrapIdx = R"stria(
@@ -1753,7 +1753,7 @@ fn main() needs Alloc {
     io.println(t.col.hp[0usize])
 }
 )stria";
-    emitAndExpectTrapPolish(kTrapIdx, "not alive", "stria_polish_tomb_idx_");
+    emitAndExpectContainersBorrowsTrap(kTrapIdx, "not alive", "stria_cb_tomb_idx_");
 
     // Raw column slice projection on a non-dense table traps cleanly.
     constexpr std::string_view kTrapSlice = R"stria(
@@ -1768,11 +1768,11 @@ fn main() needs Alloc {
     io.println(Slice.len(sv))
 }
 )stria";
-    emitAndExpectTrapPolish(kTrapSlice, "dense table", "stria_polish_tomb_slice_");
+    emitAndExpectContainersBorrowsTrap(kTrapSlice, "dense table", "stria_cb_tomb_slice_");
 
     // fmt.to rejects aliasing between destination slice and format argument.
     {
-        const auto res = checkPolishSource(R"stria(
+        const auto res = checkContainersBorrowsSource(R"stria(
 module main
 fn bad() {
     var buf = [65u8, 66u8, 67u8, 68u8]
@@ -1784,7 +1784,7 @@ fn bad() {
     }
 }
 
-TEST(Stage0PolishTest, RegressesConstZeroedArenaAlignTempVecAtomicAndQueryFormatting)
+TEST(ContainersBorrowsTest, ConstZeroedArenaAlignTempVecAtomicAndQueryFormatting)
 {
     constexpr std::string_view kSrc = R"stria(
 module main
@@ -1837,7 +1837,7 @@ fn main() needs Alloc {
 )stria";
 
     std::string cSrc;
-    emitAndRunStrictC11Polish(kSrc, {}, 0, "0\n0\n77\n7\n", "stria_polish_align_const_", true, &cSrc);
+    emitAndRunContainersBorrowsC11(kSrc, {}, 0, "0\n0\n77\n7\n", "stria_cb_align_const_", true, &cSrc);
 
     // TempVec[Atomic[u32]] is InteriorMut and must omit restrict on inout parameters.
     const size_t pos = cSrc.find("stria_m0_fn_bump_atomic_tv(");
@@ -1846,7 +1846,7 @@ fn main() needs Alloc {
     EXPECT_EQ(sig.find("restrict"), std::string::npos) << sig;
 
     // Verify stria query formats full f64 precision, escaped strings, and ..zeroed cleanly.
-    const auto dir = StriaTest::makeUniqueTempDir("stria_polish_query_esc_");
+    const auto dir = StriaTest::makeUniqueTempDir("stria_cb_query_esc_");
     ASSERT_FALSE(dir.empty());
     const StriaTest::TempDirGuard guard(dir);
     const auto srcPath = guard.path() / "q.stria";
@@ -1863,11 +1863,11 @@ fn main() needs Alloc {
     EXPECT_NE(qRes.stdoutText.find("a\\\\\\\"b\\\\\\\\c\\\\nd"), std::string::npos) << qRes.stdoutText;
 }
 
-TEST(Stage0PolishTest, RegressesPass2ParamEscapeDeferPropagationStoredClosureScratchAndStd140Distinct)
+TEST(ContainersBorrowsTest, ParamEscapeDeferPropagationStoredClosureScratchAndStd140Distinct)
 {
     // Returning a view borrowing a by-value array parameter must fail.
     {
-        const auto res = checkPolishSource(R"stria(
+        const auto res = checkContainersBorrowsSource(R"stria(
 module main
 fn bad(arr: [i32; 4]) -> view [i32] {
     return Slice.as_view(arr)
@@ -1878,7 +1878,7 @@ fn bad(arr: [i32; 4]) -> view [i32] {
 
     // Returning a Str borrowing a by-value owned String parameter must fail.
     {
-        const auto res = checkPolishSource(R"stria(
+        const auto res = checkContainersBorrowsSource(R"stria(
 module main
 fn bad(s: String) -> Str {
     return String.as_str(s)
@@ -1889,7 +1889,7 @@ fn bad(s: String) -> Str {
 
     // A mutating defer inside an inner block invalidates outer borrows after block exit.
     {
-        const auto res = checkPolishSource(R"stria(
+        const auto res = checkContainersBorrowsSource(R"stria(
 module main
 fn bad() -> i32 needs Alloc {
     var v = Vec.[i32].new()
@@ -1908,7 +1908,7 @@ fn bad() -> i32 needs Alloc {
 
     // A mutating defer executed by break invalidates outer borrows after the loop.
     {
-        const auto res = checkPolishSource(R"stria(
+        const auto res = checkContainersBorrowsSource(R"stria(
 module main
 fn bad() -> i32 needs Alloc {
     var v = Vec.[i32].new()
@@ -1930,7 +1930,7 @@ fn bad() -> i32 needs Alloc {
 
     // A mutating defer executed by continue invalidates outer borrows on the loop back-edge.
     {
-        const auto res = checkPolishSource(R"stria(
+        const auto res = checkContainersBorrowsSource(R"stria(
 module main
 fn bad() -> i32 needs Alloc {
     var v = Vec.[i32].new()
@@ -1954,7 +1954,7 @@ fn bad() -> i32 needs Alloc {
 
     // Stored closure capturing Scratch cannot mutate an outer TempVec inside an inner with Scratch.
     {
-        const auto res = checkPolishSource(R"stria(
+        const auto res = checkContainersBorrowsSource(R"stria(
 module main
 fn bad(inout a: BumpArena) {
     with Scratch = inout a {
@@ -1973,7 +1973,7 @@ fn bad(inout a: BumpArena) {
 
     // Stored closure returning TempStr.as_str cannot escape its with Scratch block.
     {
-        const auto res = checkPolishSource(R"stria(
+        const auto res = checkContainersBorrowsSource(R"stria(
 module main
 fn bad(inout a: BumpArena) -> Str {
     with Scratch = inout a {
@@ -2012,7 +2012,87 @@ fn main() {
     io.println(FILTER.gain)
 }
 )stria";
-    emitAndRunStrictC11Polish(kStd140Distinct, {}, 0, "5\n0\n0.5\n", "stria_polish_std140_dist_");
+    emitAndRunContainersBorrowsC11(kStd140Distinct, {}, 0, "5\n0\n0.5\n", "stria_cb_std140_dist_");
+}
+
+TEST(ContainersBorrowsTest, RunsContainersArenaAndModernizedExamplesWithStrictC11AndAsan)
+{
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
+    const auto exDir = std::filesystem::path(STRIA_SOURCE_DIR) / "examples";
+    const auto containersEx = exDir / "containers_arena.stria";
+
+    const ProcResult runDefault = runCommand({STRIA_BIN_PATH, "run", containersEx.string()});
+    ASSERT_EQ(runDefault.exitCode, 0) << "stderr:\n" << runDefault.stderrText;
+    EXPECT_TRUE(runDefault.stderrText.empty()) << runDefault.stderrText;
+    EXPECT_EQ(runDefault.stdoutText, "cooled=8,23\n[job-default: count=3 total=55]\n");
+
+    const ProcResult runArg = runCommand({STRIA_BIN_PATH, "run", containersEx.string(), "--", "nightly"});
+    ASSERT_EQ(runArg.exitCode, 0) << "stderr:\n" << runArg.stderrText;
+    EXPECT_TRUE(runArg.stderrText.empty()) << runArg.stderrText;
+    EXPECT_EQ(runArg.stdoutText, "cooled=8,23\n[job-nightly: count=3 total=55]\n");
+
+    const ProcResult testRes = runCommand({STRIA_BIN_PATH, "test", containersEx.string()});
+    ASSERT_EQ(testRes.exitCode, 0) << "stderr:\n" << testRes.stderrText;
+    EXPECT_TRUE(testRes.stderrText.empty()) << testRes.stderrText;
+    EXPECT_NE(testRes.stdoutText.find("PASS containers_arena::vec string and scratch formatting"), std::string::npos)
+        << testRes.stdoutText;
+    EXPECT_NE(testRes.stdoutText.find("PASS containers_arena::generational handles and saturating sub"),
+              std::string::npos)
+        << testRes.stdoutText;
+    EXPECT_NE(testRes.stdoutText.find("test result: ok. 2 passed, 0 failed"), std::string::npos) << testRes.stdoutText;
+
+    // Compile and run hello, particles, and containers_arena under strict C11 with sanitizers when enabled.
+    struct ExampleExpectation
+    {
+        const char* file;
+        std::vector<std::string> args;
+        const char* expectedStdout;
+    };
+    const std::vector<ExampleExpectation> examples = {
+        {"hello.stria", {"hi"}, "hi\n35\n"},
+        {"particles.stria", {}, "18\n16\n4\n255\n0\n"},
+        {"containers_arena.stria", {"bench"}, "cooled=8,23\n[job-bench: count=3 total=55]\n"},
+    };
+
+    const auto compilers = StriaTest::detectCCompilers();
+    ASSERT_FALSE(compilers.empty()) << "no C compiler found in PATH";
+
+    for (const auto& ex : examples) {
+        const auto dir = StriaTest::makeUniqueTempDir("stria_cb_ex_c11_");
+        ASSERT_FALSE(dir.empty());
+        const StriaTest::TempDirGuard guard(dir);
+        const auto cPath = guard.path() / "ex.c";
+
+        const ProcResult emitRes =
+            runCommand({STRIA_BIN_PATH, "emit-c", (exDir / ex.file).string(), "-o", cPath.string()});
+        ASSERT_EQ(emitRes.exitCode, 0) << ex.file << ":\n" << emitRes.stderrText;
+        EXPECT_TRUE(emitRes.stderrText.empty()) << ex.file << ":\n" << emitRes.stderrText;
+
+        for (size_t i = 0; i < compilers.size(); ++i) {
+            const auto outBin = guard.path() / ("ex_cc_" + std::to_string(i));
+            std::vector<std::string> ccArgs = {
+                compilers[i], "-std=c11", "-Wall", "-Wextra", "-Wpedantic", "-Werror", "-O2",
+            };
+            appendContainersBorrowsSanitizerFlags(ccArgs);
+            ccArgs.push_back(cPath.string());
+            ccArgs.emplace_back("-o");
+            ccArgs.push_back(outBin.string());
+            ccArgs.emplace_back("-lm");
+
+            const ProcResult ccRes = runCommand(ccArgs);
+            ASSERT_EQ(ccRes.exitCode, 0) << ex.file << " (" << compilers[i] << "):\n" << ccRes.stderrText;
+
+            std::vector<std::string> runArgs;
+            runArgs.push_back(outBin.string());
+            for (const auto& a : ex.args) {
+                runArgs.push_back(a);
+            }
+            const ProcResult ccRun = runCommand(runArgs);
+            ASSERT_EQ(ccRun.exitCode, 0) << ex.file << " (" << compilers[i] << "):\n" << ccRun.stderrText;
+            EXPECT_TRUE(ccRun.stderrText.empty()) << ex.file << " (" << compilers[i] << "):\n" << ccRun.stderrText;
+            EXPECT_EQ(ccRun.stdoutText, ex.expectedStdout) << ex.file << " (" << compilers[i] << ")";
+        }
+    }
 }
 
 } // namespace

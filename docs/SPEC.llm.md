@@ -4,9 +4,10 @@
 # Stria v0.3 language specification
 
 This page defines the complete Stria v0.3 syntax, type system, ownership rules, concurrency rules, FFI boundary and
-manifest schema for compiler implementers and coding agents. The Stage 0 compiler currently implements the lexer, SoA
-AST, strict LL(2) parser and JSON diagnostics. Features not listed here (macros, traits, `impl` blocks, value
-dot-methods, `&mut`, `'a` lifetimes, `async`/`await`, implicit casts, overloading and `null`) do not exist.
+manifest schema for compiler implementers and coding agents. The compiler implements lexing, SoA AST construction,
+strict LL(2) parsing, semantic and ownership checking, C11 and C++23 bridge emission, JSON diagnostics and compiler
+queries. Features not listed here (macros, traits, `impl` blocks, value dot-methods, `&mut`, `'a` lifetimes,
+`async`/`await`, implicit casts, overloading and `null`) do not exist.
 
 ## 1. Lexical rules, strict LL(2) grammar and precedence
 

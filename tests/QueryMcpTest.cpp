@@ -626,7 +626,7 @@ TEST(QueryMcpTest, QuerySymbolsTypeAndLayoutOnLayoutsSimdAndCImportOverlay)
     }
 
     // 8. Empty struct, aligned empty struct, and aligned payload enum layout regressions
-    const auto tmpDir = StriaTest::makeUniqueTempDir("stria_m52_traits");
+    const auto tmpDir = StriaTest::makeUniqueTempDir("stria_query_traits");
     ASSERT_FALSE(tmpDir.empty());
     const StriaTest::TempDirGuard guard(tmpDir);
 
@@ -789,7 +789,7 @@ fn main() {
 TEST(QueryMcpTest, QueryCapTraceChainsDischargeConcurrencyLambdaNeedsAndMissingCapErrors)
 {
     const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
-    const auto tmpDir = StriaTest::makeUniqueTempDir("stria_m52_captrace");
+    const auto tmpDir = StriaTest::makeUniqueTempDir("stria_query_captrace");
     ASSERT_FALSE(tmpDir.empty());
     const StriaTest::TempDirGuard guard(tmpDir);
 
@@ -1047,7 +1047,7 @@ fn main() {
 TEST(QueryMcpTest, QueryCAndCppForProjectAndDirectHeaders)
 {
     const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
-    const auto tmpDir = StriaTest::makeUniqueTempDir("stria_m52_headers");
+    const auto tmpDir = StriaTest::makeUniqueTempDir("stria_query_headers");
     ASSERT_FALSE(tmpDir.empty());
     const StriaTest::TempDirGuard guard(tmpDir);
     const auto projDir = guard.path() / "cimport_overlay";
@@ -1271,7 +1271,7 @@ TEST(QueryMcpTest, JsonParserRfc8259EdgeCases)
 TEST(QueryMcpTest, McpInProcessProtocolErrorsSecurityFramingAndAllTools)
 {
     const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
-    const auto tmpDir = StriaTest::makeUniqueTempDir("stria_m52_mcp");
+    const auto tmpDir = StriaTest::makeUniqueTempDir("stria_query_mcp");
     ASSERT_FALSE(tmpDir.empty());
     const StriaTest::TempDirGuard guard(tmpDir);
     const auto projDir = guard.path() / "cimport_overlay";

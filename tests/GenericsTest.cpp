@@ -55,6 +55,7 @@ CheckOutput checkGenericsSource(std::string_view src)
 
 TEST(GenericsTest, RunsGenericsExampleEndToEndAndPassesStrictGccAndClangC11)
 {
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
     const auto exPath = std::filesystem::path(STRIA_SOURCE_DIR) / "examples" / "generics.stria";
 
     const ProcResult runRes = runCommand({STRIA_BIN_PATH, "run", exPath.string()});
@@ -110,6 +111,7 @@ TEST(GenericsTest, RunsGenericsExampleEndToEndAndPassesStrictGccAndClangC11)
 
 TEST(GenericsTest, SupportsCrossModuleGenericsAndInference)
 {
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
     const auto dir = StriaTest::makeUniqueTempDir("stria_gen_mod");
     ASSERT_FALSE(dir.empty());
     const StriaTest::TempDirGuard guard(dir);
@@ -305,6 +307,7 @@ fn main() {
 
 TEST(GenericsTest, EnforcesDistinctNominalSafetyAndAffineDistinctDrops)
 {
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
     // Distinct types are incompatible with sibling distinct types and their underlying type.
     {
         const auto siblingMismatch = checkGenericsSource(R"(
@@ -388,6 +391,7 @@ fn main() {
 
 TEST(GenericsTest, VerifiesAllTwelveEndianTypesAndBitcastChecks)
 {
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
     const auto dir = StriaTest::makeUniqueTempDir("stria_endian");
     ASSERT_FALSE(dir.empty());
     const StriaTest::TempDirGuard guard(dir);
