@@ -52,6 +52,7 @@ enum class NodeKind : uint16_t {
     TestDecl,
     OverlayDecl,
     OverlayItem,
+    StaticAssertDecl,
 
     // Types
     TypePath,

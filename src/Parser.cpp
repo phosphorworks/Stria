@@ -429,6 +429,19 @@ private:
             advance();
         }
 
+        if (checkIdentText("static_assert") && checkNext(TokenKind::LParen)) {
+            if (!attrs.empty() || (flagBits & kFlagPub) != 0) {
+                errorHere("E_PARSE_UNEXPECTED_ATTR", "'static_assert' declaration cannot have attributes or 'pub'");
+            }
+            advance(); // static_assert
+            expect(TokenKind::LParen, "opening 'static_assert' condition");
+            ++m_groupDepth;
+            const NodeId cond = parseExpr(false);
+            --m_groupDepth;
+            expect(TokenKind::RParen, "closing 'static_assert' condition");
+            return m_ast.add(NodeKind::StaticAssertDecl, mergeSpans(start, prevSpan()), kInvalidSym, 0, cond);
+        }
+
         switch (peek()) {
         case TokenKind::KwFn:
             return parseFnDecl(flagBits, true, attrs);

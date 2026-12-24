@@ -109,6 +109,8 @@ const char* nodeKindName(NodeKind kind)
         return "OverlayDecl";
     case NodeKind::OverlayItem:
         return "OverlayItem";
+    case NodeKind::StaticAssertDecl:
+        return "StaticAssertDecl";
     case NodeKind::TypePath:
         return "TypePath";
     case NodeKind::TypeView:
@@ -368,6 +370,7 @@ void dumpNode(const AstPool& ast, NodeId id, const StringPool& strings, std::ost
     case NodeKind::TrustExpr:
     case NodeKind::ScopeStmt:
     case NodeKind::TestDecl:
+    case NodeKind::StaticAssertDecl:
     case NodeKind::CallArg:
     case NodeKind::FieldDecl:
     case NodeKind::ColDecl:
@@ -519,6 +522,7 @@ NodeId cloneSubtree(AstPool& ast, NodeId root)
     case NodeKind::TrustExpr:
     case NodeKind::ScopeStmt:
     case NodeKind::TestDecl:
+    case NodeKind::StaticAssertDecl:
     case NodeKind::CallArg:
     case NodeKind::FieldDecl:
     case NodeKind::ColDecl:

@@ -92,6 +92,27 @@ enum class TypeKind : uint8_t {
     ErrorUnion,
     CapHandler,
     FnType,
+    BitUInt,
+    SimdVec,
+};
+
+enum class StructLayoutKind : uint8_t {
+    Default = 0,
+    ReprC,
+    Std140,
+    Std430,
+    Packed,
+};
+
+struct BitUIntInfo
+{
+    uint8_t bits = 0;
+};
+
+struct SimdVecInfo
+{
+    TypeId elem = kErrorType;
+    uint32_t lanes = 0;
 };
 
 enum class ClosureKind : uint8_t {
@@ -131,9 +152,13 @@ struct StructInfo
     uint32_t moduleId = 0;
     bool isPub = false;
     bool isFlat = false;
+    bool isZeroPad = false;
+    bool hasAbiHash = false;
     bool isLinear = false;
     bool isView = false;
     bool isGenericInst = false;
+    StructLayoutKind layoutKind = StructLayoutKind::Default;
+    uint64_t explicitAlign = 0;
     std::vector<GenericArgDisplay> genericArgs;
     std::vector<FieldInfo> fields;
 };
@@ -229,6 +254,28 @@ struct TypeLayout
     bool valid = false;
 };
 
+struct FieldLayout
+{
+    uint64_t byteOffset = 0;
+    uint64_t byteSize = 0;
+    uint64_t bitOffset = 0;
+    uint64_t bitWidth = 0;
+    uint64_t align = 1;
+    uint64_t arrayStride = 0;
+    bool isStridedStd140Array = false;
+};
+
+struct StructLayout
+{
+    uint64_t size = 0;
+    uint64_t align = 1;
+    uint64_t naturalAlign = 1;
+    uint64_t totalBits = 0;
+    bool hasPadding = false;
+    bool valid = false;
+    std::vector<FieldLayout> fields;
+};
+
 // Flat interned type pool indexed by TypeId.
 class TypePool
 {
@@ -244,6 +291,12 @@ public:
     bool isInt(TypeId id) const;
     bool isFloat(TypeId id) const;
     bool isNumeric(TypeId id) const;
+    bool isBitUInt(TypeId id) const;
+    uint8_t bitUIntBits(TypeId id) const;
+    bool isSimdVec(TypeId id) const;
+    static bool isValidSimdElem(TypeKind k);
+    static bool isValidSimdLanes(uint32_t lanes);
+    bool isValidSimd(TypeId elem, uint32_t lanes) const;
     bool isEndianInt(TypeId id) const;
     TypeId endianNativeType(TypeId id) const;
     bool isEndianBig(TypeId id) const;
@@ -259,6 +312,10 @@ public:
     bool isFlat(TypeId id) const;
     bool needsDrop(TypeId id) const;
     TypeLayout layoutOf(TypeId id) const;
+    StructLayout structLayoutOf(TypeId id) const;
+    uint64_t packedBitWidthOf(TypeId id) const;
+    bool isGpuLegalType(TypeId id, StructLayoutKind layoutKind, std::string* reasonOut = nullptr) const;
+    uint64_t abiHashOf(TypeId id, const StringPool& strings) const;
     bool satisfiesBound(TypeId id, std::string_view boundName) const;
 
     TypeId addStruct(StructInfo info);
@@ -273,6 +330,8 @@ public:
     TypeId internErrorUnion(std::vector<TypeId> variants);
     TypeId addCapHandler(CapHandlerInfo info);
     TypeId internFnType(FnTypeInfo info);
+    TypeId internBitUInt(uint8_t bits);
+    TypeId internSimdVec(TypeId elem, uint32_t lanes);
 
     StructInfo& structInfo(TypeId id);
     const StructInfo& structInfo(TypeId id) const;
@@ -290,6 +349,8 @@ public:
     const ErrorUnionInfo& errorUnionInfo(TypeId id) const;
     const CapHandlerInfo& capHandlerInfo(TypeId id) const;
     const FnTypeInfo& fnTypeInfo(TypeId id) const;
+    const BitUIntInfo& bitUIntInfo(TypeId id) const;
+    const SimdVecInfo& simdVecInfo(TypeId id) const;
 
     const std::vector<TypeId>& allStructTypes() const
     {
@@ -323,6 +384,10 @@ public:
     {
         return m_fnTypeIds;
     }
+    const std::vector<TypeId>& allSimdVecTypes() const
+    {
+        return m_simdVecTypes;
+    }
 
     std::string format(TypeId id, const StringPool& strings) const;
 
@@ -343,6 +408,8 @@ private:
     std::vector<ErrorUnionInfo> m_errorUnions;
     std::vector<CapHandlerInfo> m_capHandlers;
     std::vector<FnTypeInfo> m_fnTypes;
+    std::vector<BitUIntInfo> m_bitUInts;
+    std::vector<SimdVecInfo> m_simdVecs;
 
     std::vector<TypeId> m_structTypes;
     std::vector<TypeId> m_tableTypes;
@@ -356,6 +423,8 @@ private:
     std::vector<TypeId> m_errorUnionTypes;
     std::vector<TypeId> m_capHandlerTypes;
     std::vector<TypeId> m_fnTypeIds;
+    std::vector<TypeId> m_bitUIntTypes;
+    std::vector<TypeId> m_simdVecTypes;
 };
 
 } // namespace Stria

@@ -1,0 +1,199 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+module layouts_simd
+
+@flat @zero_pad @abi_hash
+pub struct PaddedKey {
+    tag: u8,
+    id: u32,
+    kind: u16,
+}
+
+@flat @packed
+pub struct WireHeader {
+    version: u4,
+    length: u12,
+    urgent: bool,
+    channel: u7,
+    seq: u16_be,
+}
+
+@flat @layout(std140)
+pub struct UniformInner {
+    weight: f32,
+}
+
+@flat @zero_pad @layout(std140) @abi_hash
+pub struct UniformBlock {
+    scale: f32,
+    uv: vec[f32, 2],
+    inner: UniformInner,
+    taps: [f32; 2],
+    tint: f32x4,
+}
+
+@flat @zero_pad @layout(std430)
+pub struct StorageBlock {
+    scale: f32,
+    uv: vec[f32, 2],
+    taps: [f32; 2],
+    tint: f32x4,
+}
+
+@flat @zero_pad @align(cacheline)
+pub struct CacheAlignedCounter {
+    count: u64,
+    epoch: u64,
+}
+
+pub table Particles {
+    pos: vec[f32, 2],
+    vel: vec[f32, 2],
+}
+
+const KEY_SIZE: usize = size_of.[PaddedKey]()
+const KEY_ID_OFF: usize = offset_of.[PaddedKey, id]()
+
+static_assert(KEY_SIZE == 12usize)
+static_assert(KEY_ID_OFF == 4usize)
+static_assert(offset_of.[PaddedKey, kind]() == 8usize)
+static_assert(size_of.[WireHeader]() == 5usize)
+static_assert(align_of.[WireHeader]() == 1usize)
+static_assert(offset_of.[WireHeader, seq]() == 3usize)
+static_assert(size_of.[UniformInner]() == 16usize)
+static_assert(align_of.[UniformInner]() == 16usize)
+static_assert(offset_of.[UniformBlock, uv]() == 8usize)
+static_assert(offset_of.[UniformBlock, inner]() == 16usize)
+static_assert(offset_of.[UniformBlock, taps]() == 32usize)
+static_assert(offset_of.[UniformBlock, tint]() == 64usize)
+static_assert(size_of.[UniformBlock]() == 80usize)
+static_assert(offset_of.[StorageBlock, uv]() == 8usize)
+static_assert(offset_of.[StorageBlock, taps]() == 16usize)
+static_assert(offset_of.[StorageBlock, tint]() == 32usize)
+static_assert(size_of.[StorageBlock]() == 48usize)
+static_assert(align_of.[CacheAlignedCounter]() == 64usize)
+static_assert(size_of.[CacheAlignedCounter]() == 64usize)
+static_assert(abi_hash.[PaddedKey]() != 0u64)
+static_assert(abi_hash.[PaddedKey]() != abi_hash.[UniformBlock]())
+
+fn step_particles(inout pts: Particles, dt: f32) {
+    let n = Table.len(pts)
+    for i in 0usize..n {
+        let p = pts.col.pos[i]
+        let v = pts.col.vel[i]
+        pts.col.pos[i] = p + (v * dt)
+    }
+}
+
+fn doomfire_cool(row: u8x16, decay: u8x16) -> u8x16 {
+    row -| decay
+}
+
+fn main() {
+    let k1 = PaddedKey.{ tag: 3u8, id: 99u32, kind: 7u16 }
+    let k2 = PaddedKey.{ tag: 3u8, id: 99u32, kind: 7u16 }
+    let k3 = PaddedKey.{ tag: 4u8, ..zeroed }
+    assert(k1 == k2)
+    assert(k1 != k3)
+    let raw_key = bitcast.[[u8; 12]](k1)
+    assert(raw_key[0] == 3u8)
+    assert(raw_key[1] == 0u8)
+    assert(raw_key[2] == 0u8)
+    assert(raw_key[3] == 0u8)
+    assert(raw_key[10] == 0u8)
+    assert(raw_key[11] == 0u8)
+
+    var hdr = WireHeader.{
+        version: 4,
+        length: 1024,
+        urgent: true,
+        channel: u7.trunc(0xFFu32),
+        seq: u16_be.from(0x1234u16),
+    }
+    assert(u32.from(hdr.version) == 4u32)
+    assert(u32.from(hdr.length) == 1024u32)
+    assert(hdr.urgent)
+    assert(u8.from(hdr.channel) == 127u8)
+    assert(u16.from(hdr.seq) == 0x1234u16)
+    hdr.version = 9
+    hdr.urgent = false
+    assert(u32.from(hdr.version) == 9u32)
+    assert(!hdr.urgent)
+
+    var ubo = UniformBlock.{
+        scale: 2.0f32,
+        uv: vec.[f32, 2](0.25f32, 0.75f32),
+        inner: UniformInner.{ weight: 0.5f32 },
+        taps: [1.0f32, 3.0f32],
+        tint: f32x4.new(1.0f32, 0.5f32, 0.25f32, 1.0f32),
+    }
+    ubo.taps[1] = 4.0f32
+    assert(ubo.taps[0] == 1.0f32)
+    assert(ubo.taps[1] == 4.0f32)
+
+    var pts = Particles.new(4usize)
+    let _ = Table.push(inout pts, Particles.{
+        pos: vec.[f32, 2](1.0f32, 2.0f32),
+        vel: vec.[f32, 2](3.0f32, 4.0f32),
+    })
+    step_particles(inout pts, 2.0f32)
+    let moved = pts.col.pos[0]
+    assert(moved.x == 7.0f32)
+    assert(moved.y == 10.0f32)
+
+    let a = f32x4.new(1.0f32, -2.0f32, 3.0f32, -4.0f32)
+    let b = f32x4.splat(2.0f32)
+    let c = vec.fma(vec.abs(a), b, f32x4.splat(1.0f32))
+    assert(vec.dot(c, f32x4.splat(1.0f32)) == 24.0f32)
+
+    let heat = u8x16.splat(5u8)
+    let cooled = doomfire_cool(heat, u8x16.splat(9u8))
+    assert(vec.sum(cooled) == 0u8)
+
+    let mask_vec = i32x4.new(-1, 0, -5, 7)
+    assert(vec.bitmask(mask_vec) == 5u32)
+    let chosen = vec.select(mask_vec, f32x4.splat(10.0f32), f32x4.splat(1.0f32))
+    assert(vec.sum(chosen) == 31.0f32)
+
+    io.println(u32.from(hdr.version))
+    io.println(vec.bitmask(mask_vec))
+}
+
+test "layouts and packed bitfields" {
+    static_assert(size_of.[WireHeader]() == 5usize)
+    static_assert(align_of.[CacheAlignedCounter]() == 64usize)
+    let c = CacheAlignedCounter.{ count: 10u64, ..zeroed }
+    assert(c.count == 10u64)
+    assert(c.epoch == 0u64)
+    let h1 = WireHeader.{
+        version: 15,
+        length: 4095,
+        urgent: true,
+        channel: 100,
+        seq: u16_be.from(0xBEEFu16),
+    }
+    assert(u32.from(h1.version) == 15u32)
+    assert(u32.from(h1.length) == 4095u32)
+    assert(u16.from(h1.seq) == 0xBEEFu16)
+}
+
+test "simd arithmetic and intrinsics" {
+    var v = f32x4.new(1.0f32, 2.0f32, 3.0f32, 4.0f32)
+    v.w = 5.0f32
+    v[0] = 2.0f32
+    let scaled = 2.0f32 * v
+    assert(scaled.x == 4.0f32)
+    assert(scaled.w == 10.0f32)
+    let neg_v = -v
+    assert(neg_v.y == -2.0f32)
+    assert(vec.min(v, f32x4.splat(3.0f32)).w == 3.0f32)
+    assert(vec.max(v, f32x4.splat(3.0f32)).x == 3.0f32)
+
+    let iv = i32x4.new(10, -20, 30, -40)
+    assert(vec.sum(vec.abs(iv)) == 100)
+    let wrap = u8x16.splat(250u8) +% u8x16.splat(10u8)
+    assert(wrap[0] == 4u8)
+    let sat = u8x16.splat(250u8) +| u8x16.splat(10u8)
+    assert(sat[0] == 255u8)
+}
