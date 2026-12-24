@@ -33,6 +33,9 @@ add_library(stria_core STATIC
     src/Lexer.cpp
     src/Ast.cpp
     src/Parser.cpp
+    src/Types.cpp
+    src/Sema.cpp
+    src/EmitC.cpp
 )
 target_include_directories(stria_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(stria_core PRIVATE stria_warnings)
@@ -51,7 +54,14 @@ if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING)
         tests/LexerTest.cpp
         tests/ParserTest.cpp
         tests/DiagJsonTest.cpp
+        tests/SemaTest.cpp
+        tests/EmitCTest.cpp
+    )
+    target_compile_definitions(stria_tests PRIVATE
+        STRIA_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
+        STRIA_BIN_PATH="$<TARGET_FILE:stria>"
     )
     target_link_libraries(stria_tests PRIVATE stria_core stria_warnings GTest::gtest_main)
+    add_dependencies(stria_tests stria)
     gtest_discover_tests(stria_tests)
 endif()

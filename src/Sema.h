@@ -1,0 +1,97 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+#pragma once
+
+#include "Ast.h"
+#include "Diag.h"
+#include "Lexer.h"
+#include "Types.h"
+
+#include <cstdint>
+#include <unordered_map>
+#include <vector>
+
+namespace Stria {
+
+enum class TargetKind : uint8_t {
+    None = 0,
+    Local,
+    Const,
+    Fn,
+    TypeName,
+    EnumVariant,
+    OptionSome,
+    OptionNone,
+    BuiltinPrintln,
+    BuiltinPrint,
+    BuiltinAssert,
+    BuiltinCastFrom,
+    BuiltinCastTrunc,
+    BuiltinCastSat,
+    TableNew,
+    TablePush,
+    TableLen,
+    TableColAccess,
+    TableColField,
+};
+
+struct FnParamInfo
+{
+    SymId name = kInvalidSym;
+    TypeId type = kErrorType;
+    ParamMode mode = ParamMode::In;
+    uint32_t localId = 0;
+};
+
+struct FnDeclInfo
+{
+    SymId name = kInvalidSym;
+    NodeId declNode = kInvalidNode;
+    std::vector<FnParamInfo> params;
+    TypeId returnType = kUnitType;
+    bool isPub = false;
+    bool hasBody = false;
+};
+
+struct ConstDeclInfo
+{
+    SymId name = kInvalidSym;
+    NodeId declNode = kInvalidNode;
+    TypeId type = kErrorType;
+};
+
+struct LocalInfo
+{
+    SymId name = kInvalidSym;
+    TypeId type = kErrorType;
+    Span span{};
+    bool isMut = false;
+    bool isInoutParam = false;
+    bool isParam = false;
+};
+
+struct SemaResult
+{
+    TypePool types;
+
+    // Flat SoA annotations indexed by NodeId (size == ast.kinds.size()).
+    std::vector<TypeId> nodeTypes;
+    std::vector<TargetKind> nodeTargetKinds;
+    std::vector<uint32_t> nodeTargets;
+
+    std::vector<FnDeclInfo> fns;
+    std::vector<ConstDeclInfo> consts;
+    std::vector<LocalInfo> locals; // 1-indexed (0 = sentinel)
+
+    std::unordered_map<SymId, uint32_t> fnByName;
+    std::unordered_map<SymId, TypeId> typeByName;
+    std::unordered_map<SymId, uint32_t> constByName;
+
+    // Ordered top-level declarations for deterministic code generation.
+    std::vector<NodeId> topDecls;
+};
+
+SemaResult checkModule(const AstPool& ast, NodeId fileRoot, const StringPool& strings, DiagSink& diags);
+
+} // namespace Stria
