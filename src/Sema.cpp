@@ -7996,6 +7996,261 @@ private:
         return kErrorType;
     }
 
+    struct SliceDstCheckResult
+    {
+        TypeId dstType = kErrorType;
+        TypeId elemType = kErrorType;
+        bool diverged = false;
+    };
+
+    SliceDstCheckResult checkMutSliceOrArrayDstArg(NodeId argNode, std::string_view fnLabel,
+                                                   std::unordered_set<uint32_t>& mutRoots,
+                                                   std::unordered_set<uint32_t>& readRoots)
+    {
+        SliceDstCheckResult res;
+        const NodeId argExpr = m_ast.a[argNode];
+        if ((m_ast.flags[argNode] & kFlagInout) == 0) {
+            m_diags.error("E_SEMA_INOUT_REQUIRED", m_ast.spans[argNode],
+                          "first argument to '" + std::string(fnLabel) + "' must be passed as `inout`");
+        }
+        m_callArgTrackers.push_back(CallArgTracker{m_out.locals.size(), {}, {}});
+        m_mutatedTrackers.push_back(CallArgTracker{m_out.locals.size(), {}, {}});
+        const TypeId dstTy = checkExpr(argExpr, kErrorType);
+        const auto argLocals = std::move(m_callArgTrackers.back().locals);
+        auto argMutLocals = std::move(m_callArgTrackers.back().mutLocals);
+        m_callArgTrackers.pop_back();
+        const auto argDirectMut = std::move(m_mutatedTrackers.back().locals);
+        m_mutatedTrackers.pop_back();
+        for (uint32_t dm : argDirectMut) {
+            argMutLocals.insert(dm);
+        }
+        res.dstType = dstTy;
+        if (dstTy == kNeverType) {
+            res.diverged = true;
+            return res;
+        }
+        if (isPackedFieldProjection(argExpr)) {
+            m_diags.error("E_SEMA_PACKED_BORROW", m_ast.spans[argNode],
+                          "cannot take 'inout' borrow of field inside '@packed' struct");
+        } else if (isStridedStd140ArrayField(argExpr)) {
+            m_diags.error("E_SEMA_LAYOUT_INVALID", m_ast.spans[argNode],
+                          "cannot take contiguous 'inout' borrow of strided '@layout(std140)' array");
+        }
+        const NodeId placeTarget =
+            (m_out.nodeTargetKinds[argExpr] == TargetKind::TableColField) ? m_ast.a[m_ast.a[argExpr]] : argExpr;
+        const uint32_t lid = checkMutablePlace(placeTarget);
+        if (lid != 0) {
+            if (mutRoots.contains(lid) || readRoots.contains(lid)) {
+                m_diags.error("E_SEMA_ALIAS_CONFLICT", m_ast.spans[argNode],
+                              "conflicting 'inout' borrow of '" + std::string(m_strings.view(m_out.locals[lid].name))
+                                  + "' in '" + std::string(fnLabel) + "'");
+            }
+            mutRoots.insert(lid);
+            checkPinnedBorrowConflict(lid, std::numeric_limits<uint32_t>::max(), /*isMut=*/true, m_ast.spans[argNode]);
+            recordMutatedLocal(lid);
+            recordLambdaCapture(lid, CaptureMode::Inout, m_ast.spans[argNode]);
+        }
+        for (uint32_t ml : argMutLocals) {
+            if (mutRoots.contains(ml) || readRoots.contains(ml)) {
+                m_diags.error("E_SEMA_ALIAS_CONFLICT", m_ast.spans[argNode],
+                              "conflicting mutable capture or borrow of '"
+                                  + std::string(m_strings.view(m_out.locals[ml].name)) + "' in '" + std::string(fnLabel)
+                                  + "'");
+            }
+        }
+        for (uint32_t other : argLocals) {
+            if (other == lid || argMutLocals.contains(other)) {
+                continue;
+            }
+            if (mutRoots.contains(other)) {
+                m_diags.error("E_SEMA_ALIAS_CONFLICT", m_ast.spans[argNode],
+                              "cannot borrow '" + std::string(m_strings.view(m_out.locals[other].name))
+                                  + "' while it is also borrowed 'inout' in '" + std::string(fnLabel) + "'");
+            }
+        }
+        for (uint32_t ml : argMutLocals) {
+            mutRoots.insert(ml);
+        }
+        for (uint32_t other : argLocals) {
+            if (other != lid && !argMutLocals.contains(other)) {
+                readRoots.insert(other);
+            }
+        }
+
+        const TypeKind dk = m_out.types.kindOf(dstTy);
+        if (dk == TypeKind::ViewSlice && m_out.types.viewSliceInfo(dstTy).isMut) {
+            res.elemType = m_out.types.viewSliceInfo(dstTy).elem;
+        } else if (dk == TypeKind::Array) {
+            res.elemType = m_out.types.arrayInfo(dstTy).elem;
+        } else if (dstTy != kErrorType) {
+            m_diags.error("E_SEMA_TYPE_MISMATCH", m_ast.spans[argNode],
+                          "'" + std::string(fnLabel)
+                              + "' destination must be a mutable slice ('view mut [T]') or array, got '"
+                              + m_out.types.format(dstTy, m_strings) + "'");
+        }
+        return res;
+    }
+
+    TypeId checkTrackedValueArg(NodeId argNode, TypeId expected, std::string_view fnLabel,
+                                std::unordered_set<uint32_t>& mutRoots, std::unordered_set<uint32_t>& readRoots)
+    {
+        if ((m_ast.flags[argNode] & kFlagInout) != 0) {
+            m_diags.error("E_SEMA_INOUT_UNEXPECTED", m_ast.spans[argNode],
+                          "argument to '" + std::string(fnLabel) + "' must not be marked 'inout'");
+        }
+        const NodeId argExpr = m_ast.a[argNode];
+        m_callArgTrackers.push_back(CallArgTracker{m_out.locals.size(), {}, {}});
+        m_mutatedTrackers.push_back(CallArgTracker{m_out.locals.size(), {}, {}});
+        const TypeId at = checkExpr(argExpr, expected);
+        const auto argLocals = std::move(m_callArgTrackers.back().locals);
+        auto argMutLocals = std::move(m_callArgTrackers.back().mutLocals);
+        m_callArgTrackers.pop_back();
+        const auto argDirectMut = std::move(m_mutatedTrackers.back().locals);
+        m_mutatedTrackers.pop_back();
+        for (uint32_t dm : argDirectMut) {
+            argMutLocals.insert(dm);
+        }
+        for (uint32_t ml : argMutLocals) {
+            if (mutRoots.contains(ml) || readRoots.contains(ml)) {
+                m_diags.error("E_SEMA_ALIAS_CONFLICT", m_ast.spans[argNode],
+                              "conflicting mutable capture or borrow of '"
+                                  + std::string(m_strings.view(m_out.locals[ml].name)) + "' in '" + std::string(fnLabel)
+                                  + "'");
+            }
+        }
+        for (uint32_t usedLid : argLocals) {
+            if (argMutLocals.contains(usedLid)) {
+                continue;
+            }
+            if (mutRoots.contains(usedLid)) {
+                m_diags.error("E_SEMA_ALIAS_CONFLICT", m_ast.spans[argNode],
+                              "cannot borrow '" + std::string(m_strings.view(m_out.locals[usedLid].name))
+                                  + "' while it is also borrowed 'inout' in '" + std::string(fnLabel) + "'");
+            }
+        }
+        for (uint32_t ml : argMutLocals) {
+            mutRoots.insert(ml);
+        }
+        for (uint32_t usedLid : argLocals) {
+            if (!argMutLocals.contains(usedLid)) {
+                readRoots.insert(usedLid);
+            }
+        }
+        return at;
+    }
+
+    TypeId extractReadableSliceElem(NodeId argNode, TypeId srcTy, std::string_view fnLabel)
+    {
+        if (srcTy == kErrorType || srcTy == kNeverType) {
+            return kErrorType;
+        }
+        if (srcTy == kStrType) {
+            return kU8Type;
+        }
+        const TypeKind sk = m_out.types.kindOf(srcTy);
+        if (sk == TypeKind::ViewSlice) {
+            return m_out.types.viewSliceInfo(srcTy).elem;
+        }
+        if (sk == TypeKind::Array) {
+            const NodeId argExpr = m_ast.a[argNode];
+            if (isPackedFieldProjection(argExpr)) {
+                m_diags.error("E_SEMA_PACKED_BORROW", m_ast.spans[argNode],
+                              "cannot read contiguous slice from field inside '@packed' struct");
+            } else if (isStridedStd140ArrayField(argExpr)) {
+                m_diags.error("E_SEMA_LAYOUT_INVALID", m_ast.spans[argNode],
+                              "cannot read contiguous slice from strided '@layout(std140)' array");
+            }
+            return m_out.types.arrayInfo(srcTy).elem;
+        }
+        m_diags.error("E_SEMA_TYPE_MISMATCH", m_ast.spans[argNode],
+                      "'" + std::string(fnLabel) + "' source must be a slice, array or Str, got '"
+                          + m_out.types.format(srcTy, m_strings) + "'");
+        return kErrorType;
+    }
+
+    TypeId checkSimdLoadCall(NodeId callId, TypeId vecTy, std::string_view typeLabel, uint32_t s, uint32_t c)
+    {
+        const SimdVecInfo sv = m_out.types.simdVecInfo(vecTy);
+        const std::string fnLabel = std::string(typeLabel) + ".load";
+        if (c != 2) {
+            m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[callId],
+                          "'" + fnLabel + "' takes 2 arguments: `(src, offset)`");
+            for (uint32_t i = 0; i < c; ++i) {
+                (void)checkExpr(m_ast.a[listItem(s, i)], kErrorType);
+            }
+            return vecTy;
+        }
+        std::unordered_set<uint32_t> mutRoots;
+        std::unordered_set<uint32_t> readRoots;
+        const NodeId srcArg = listItem(s, 0);
+        const NodeId offArg = listItem(s, 1);
+        const NodeId srcExpr = m_ast.a[srcArg];
+        const TypeId srcHint = (m_ast.kinds[srcExpr] == NodeKind::ArrayExpr)
+            ? m_out.types.internArray(sv.elem, m_ast.b[srcExpr])
+            : kErrorType;
+        const TypeId srcTy = checkTrackedValueArg(srcArg, srcHint, fnLabel, mutRoots, readRoots);
+        const TypeId srcElem = extractReadableSliceElem(srcArg, srcTy, fnLabel);
+        if (srcElem != kErrorType && srcElem != sv.elem) {
+            m_diags.error("E_SEMA_TYPE_MISMATCH", m_ast.spans[srcArg],
+                          "'" + fnLabel + "' expects element type '" + m_out.types.format(sv.elem, m_strings)
+                              + "', got '" + m_out.types.format(srcElem, m_strings) + "'");
+        }
+        const NodeId offExpr = m_ast.a[offArg];
+        const TypeId offTy = checkTrackedValueArg(offArg, kUSizeType, fnLabel, mutRoots, readRoots);
+        checkAssignable(kUSizeType, offTy, m_ast.spans[offExpr], "'" + fnLabel + "' offset");
+        const TypeId res = (srcTy == kNeverType || offTy == kNeverType) ? kNeverType : vecTy;
+        setNode(callId, res, TargetKind::SimdLoad, vecTy);
+        return res;
+    }
+
+    TypeId checkSimdStoreCall(NodeId callId, TypeId expectedVecTy, std::string_view typeLabel, uint32_t s, uint32_t c)
+    {
+        const std::string fnLabel = std::string(typeLabel) + ".store";
+        if (c != 3) {
+            m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[callId],
+                          "'" + fnLabel + "' takes 3 arguments: `(inout dst, offset, val)`");
+            for (uint32_t i = 0; i < c; ++i) {
+                (void)checkExpr(m_ast.a[listItem(s, i)], kErrorType);
+            }
+            return kUnitType;
+        }
+        std::unordered_set<uint32_t> mutRoots;
+        std::unordered_set<uint32_t> readRoots;
+        const NodeId dstArg = listItem(s, 0);
+        const NodeId offArg = listItem(s, 1);
+        const NodeId valArg = listItem(s, 2);
+
+        const SliceDstCheckResult dst = checkMutSliceOrArrayDstArg(dstArg, fnLabel, mutRoots, readRoots);
+        const TypeId offTy = checkTrackedValueArg(offArg, kUSizeType, fnLabel, mutRoots, readRoots);
+        checkAssignable(kUSizeType, offTy, m_ast.spans[m_ast.a[offArg]], "'" + fnLabel + "' offset");
+        const TypeId valTy = checkTrackedValueArg(valArg, expectedVecTy, fnLabel, mutRoots, readRoots);
+
+        TypeId vecTy = expectedVecTy;
+        if (expectedVecTy != kErrorType) {
+            checkAssignable(expectedVecTy, valTy, m_ast.spans[m_ast.a[valArg]], "'" + fnLabel + "' value");
+        } else if (valTy != kErrorType && valTy != kNeverType) {
+            if (!m_out.types.isSimdVec(valTy)) {
+                m_diags.error("E_SEMA_SIMD_INVALID", m_ast.spans[m_ast.a[valArg]],
+                              "'" + fnLabel + "' expects a SIMD vector value, got '"
+                                  + m_out.types.format(valTy, m_strings) + "'");
+            } else {
+                vecTy = valTy;
+            }
+        }
+        if (vecTy != kErrorType && dst.elemType != kErrorType) {
+            const TypeId vecElem = m_out.types.simdVecInfo(vecTy).elem;
+            if (dst.elemType != vecElem) {
+                m_diags.error(
+                    "E_SEMA_TYPE_MISMATCH", m_ast.spans[dstArg],
+                    "'" + fnLabel + "' destination element type '" + m_out.types.format(dst.elemType, m_strings)
+                        + "' does not match vector element type '" + m_out.types.format(vecElem, m_strings) + "'");
+            }
+        }
+        const TypeId res = (dst.diverged || offTy == kNeverType || valTy == kNeverType) ? kNeverType : kUnitType;
+        setNode(callId, res, TargetKind::SimdStore, vecTy);
+        return res;
+    }
+
     TypeId checkSimdCtorCall(NodeId callId, TypeId vecTy, std::string_view typeLabel, std::string_view methodName,
                              uint32_t s, uint32_t c)
     {
@@ -9417,16 +9672,24 @@ private:
             } else if (gBase != kInvalidNode && m_ast.kinds[gBase] == NodeKind::FieldExpr) {
                 const NodeId modNode = m_ast.a[gBase];
                 if (modNode != kInvalidNode && m_ast.kinds[modNode] == NodeKind::IdentExpr) {
-                    if (m_strings.view(m_ast.names[modNode]) == "vec"
-                        && m_strings.view(m_ast.names[gBase]) == "splat") {
-                        const TypeId vecTy = resolveSimdVecType(callee, gs, gc, /*reportErrors=*/true);
-                        if (vecTy == kErrorType) {
-                            for (uint32_t i = 0; i < c; ++i) {
-                                (void)checkExpr(m_ast.a[listItem(s, i)], kErrorType);
+                    if (m_strings.view(m_ast.names[modNode]) == "vec") {
+                        const std::string_view methodName = m_strings.view(m_ast.names[gBase]);
+                        if (methodName == "splat" || methodName == "load" || methodName == "store") {
+                            const TypeId vecTy = resolveSimdVecType(callee, gs, gc, /*reportErrors=*/true);
+                            if (vecTy == kErrorType) {
+                                for (uint32_t i = 0; i < c; ++i) {
+                                    (void)checkExpr(m_ast.a[listItem(s, i)], kErrorType);
+                                }
+                                return kErrorType;
                             }
-                            return kErrorType;
+                            if (methodName == "splat") {
+                                return checkSimdCtorCall(id, vecTy, "vec", "splat", s, c);
+                            }
+                            if (methodName == "load") {
+                                return checkSimdLoadCall(id, vecTy, "vec", s, c);
+                            }
+                            return checkSimdStoreCall(id, vecTy, "vec", s, c);
                         }
-                        return checkSimdCtorCall(id, vecTy, "vec", "splat", s, c);
                     }
                     if (const auto ait = curMod().importAliasToModId.find(m_ast.names[modNode]);
                         ait != curMod().importAliasToModId.end()) {
@@ -9805,6 +10068,128 @@ private:
                         setNode(id, st, TargetKind::SliceSub, st);
                         return st;
                     }
+                    if (mname == "copy") {
+                        if (c != 2) {
+                            m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[id],
+                                          "'Slice.copy' takes 2 arguments: `Slice.copy(inout dst, src)`");
+                            for (uint32_t i = 0; i < c; ++i) {
+                                (void)checkExpr(m_ast.a[listItem(s, i)], kErrorType);
+                            }
+                            return kUSizeType;
+                        }
+                        std::unordered_set<uint32_t> mutRoots;
+                        std::unordered_set<uint32_t> readRoots;
+                        const NodeId dstArg = listItem(s, 0);
+                        const NodeId srcArg = listItem(s, 1);
+                        const SliceDstCheckResult dst =
+                            checkMutSliceOrArrayDstArg(dstArg, "Slice.copy", mutRoots, readRoots);
+                        if (dst.elemType != kErrorType && !m_out.types.isPlain(dst.elemType)) {
+                            m_diags.error("E_SEMA_NOT_PLAIN", m_ast.spans[dstArg],
+                                          "'Slice.copy' requires a 'Plain' element type, got '"
+                                              + m_out.types.format(dst.elemType, m_strings) + "'");
+                        }
+                        const NodeId srcExpr = m_ast.a[srcArg];
+                        const TypeId srcHint =
+                            (dst.elemType != kErrorType && m_ast.kinds[srcExpr] == NodeKind::ArrayExpr)
+                            ? m_out.types.internArray(dst.elemType, m_ast.b[srcExpr])
+                            : kErrorType;
+                        const TypeId srcTy = checkTrackedValueArg(srcArg, srcHint, "Slice.copy", mutRoots, readRoots);
+                        const TypeId srcElem = extractReadableSliceElem(srcArg, srcTy, "Slice.copy");
+                        if (dst.elemType != kErrorType && srcElem != kErrorType && dst.elemType != srcElem) {
+                            m_diags.error("E_SEMA_TYPE_MISMATCH", m_ast.spans[srcArg],
+                                          "'Slice.copy' element type mismatch: destination has '"
+                                              + m_out.types.format(dst.elemType, m_strings) + "', source has '"
+                                              + m_out.types.format(srcElem, m_strings) + "'");
+                        }
+                        const TypeId res = (dst.diverged || srcTy == kNeverType) ? kNeverType : kUSizeType;
+                        setNode(id, res, TargetKind::SliceCopy, dst.elemType);
+                        return res;
+                    }
+                    if (mname == "copy_at") {
+                        if (c != 5) {
+                            m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[id],
+                                          "'Slice.copy_at' takes 5 arguments: `Slice.copy_at(inout dst, dst_off, src, "
+                                          "src_off, count)`");
+                            for (uint32_t i = 0; i < c; ++i) {
+                                (void)checkExpr(m_ast.a[listItem(s, i)], kErrorType);
+                            }
+                            return kUnitType;
+                        }
+                        std::unordered_set<uint32_t> mutRoots;
+                        std::unordered_set<uint32_t> readRoots;
+                        const NodeId dstArg = listItem(s, 0);
+                        const NodeId dstOffArg = listItem(s, 1);
+                        const NodeId srcArg = listItem(s, 2);
+                        const NodeId srcOffArg = listItem(s, 3);
+                        const NodeId countArg = listItem(s, 4);
+
+                        const SliceDstCheckResult dst =
+                            checkMutSliceOrArrayDstArg(dstArg, "Slice.copy_at", mutRoots, readRoots);
+                        if (dst.elemType != kErrorType && !m_out.types.isPlain(dst.elemType)) {
+                            m_diags.error("E_SEMA_NOT_PLAIN", m_ast.spans[dstArg],
+                                          "'Slice.copy_at' requires a 'Plain' element type, got '"
+                                              + m_out.types.format(dst.elemType, m_strings) + "'");
+                        }
+                        const TypeId dstOffTy =
+                            checkTrackedValueArg(dstOffArg, kUSizeType, "Slice.copy_at", mutRoots, readRoots);
+                        checkAssignable(kUSizeType, dstOffTy, m_ast.spans[m_ast.a[dstOffArg]],
+                                        "'Slice.copy_at' dst_off");
+                        const NodeId srcExpr = m_ast.a[srcArg];
+                        const TypeId srcHint =
+                            (dst.elemType != kErrorType && m_ast.kinds[srcExpr] == NodeKind::ArrayExpr)
+                            ? m_out.types.internArray(dst.elemType, m_ast.b[srcExpr])
+                            : kErrorType;
+                        const TypeId srcTy =
+                            checkTrackedValueArg(srcArg, srcHint, "Slice.copy_at", mutRoots, readRoots);
+                        const TypeId srcElem = extractReadableSliceElem(srcArg, srcTy, "Slice.copy_at");
+                        if (dst.elemType != kErrorType && srcElem != kErrorType && dst.elemType != srcElem) {
+                            m_diags.error("E_SEMA_TYPE_MISMATCH", m_ast.spans[srcArg],
+                                          "'Slice.copy_at' element type mismatch: destination has '"
+                                              + m_out.types.format(dst.elemType, m_strings) + "', source has '"
+                                              + m_out.types.format(srcElem, m_strings) + "'");
+                        }
+                        const TypeId srcOffTy =
+                            checkTrackedValueArg(srcOffArg, kUSizeType, "Slice.copy_at", mutRoots, readRoots);
+                        checkAssignable(kUSizeType, srcOffTy, m_ast.spans[m_ast.a[srcOffArg]],
+                                        "'Slice.copy_at' src_off");
+                        const TypeId countTy =
+                            checkTrackedValueArg(countArg, kUSizeType, "Slice.copy_at", mutRoots, readRoots);
+                        checkAssignable(kUSizeType, countTy, m_ast.spans[m_ast.a[countArg]], "'Slice.copy_at' count");
+                        const bool diverged = dst.diverged || dstOffTy == kNeverType || srcTy == kNeverType
+                            || srcOffTy == kNeverType || countTy == kNeverType;
+                        const TypeId res = diverged ? kNeverType : kUnitType;
+                        setNode(id, res, TargetKind::SliceCopyAt, dst.elemType);
+                        return res;
+                    }
+                    if (mname == "fill") {
+                        if (c != 2) {
+                            m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[id],
+                                          "'Slice.fill' takes 2 arguments: `Slice.fill(inout dst, val)`");
+                            for (uint32_t i = 0; i < c; ++i) {
+                                (void)checkExpr(m_ast.a[listItem(s, i)], kErrorType);
+                            }
+                            return kUnitType;
+                        }
+                        std::unordered_set<uint32_t> mutRoots;
+                        std::unordered_set<uint32_t> readRoots;
+                        const NodeId dstArg = listItem(s, 0);
+                        const NodeId valArg = listItem(s, 1);
+                        const SliceDstCheckResult dst =
+                            checkMutSliceOrArrayDstArg(dstArg, "Slice.fill", mutRoots, readRoots);
+                        if (dst.elemType != kErrorType && !m_out.types.isPlain(dst.elemType)) {
+                            m_diags.error("E_SEMA_NOT_PLAIN", m_ast.spans[dstArg],
+                                          "'Slice.fill' requires a 'Plain' element type, got '"
+                                              + m_out.types.format(dst.elemType, m_strings) + "'");
+                        }
+                        const TypeId valTy =
+                            checkTrackedValueArg(valArg, dst.elemType, "Slice.fill", mutRoots, readRoots);
+                        if (dst.elemType != kErrorType) {
+                            checkAssignable(dst.elemType, valTy, m_ast.spans[m_ast.a[valArg]], "'Slice.fill' value");
+                        }
+                        const TypeId res = (dst.diverged || valTy == kNeverType) ? kNeverType : kUnitType;
+                        setNode(id, res, TargetKind::SliceFill, dst.elemType);
+                        return res;
+                    }
                 }
 
                 if (qname == "vec") {
@@ -10002,12 +10387,22 @@ private:
                         setNode(id, at, TargetKind::SimdSelect, at);
                         return at;
                     }
+                    if (mname == "store") {
+                        return checkSimdStoreCall(id, kErrorType, "vec", s, c);
+                    }
                 }
 
                 const TypeId primTarget = resolveBuiltinTypeName(qname);
-                if (primTarget != kErrorType && m_out.types.isSimdVec(primTarget)
-                    && (mname == "new" || mname == "splat")) {
-                    return checkSimdCtorCall(id, primTarget, qname, mname, s, c);
+                if (primTarget != kErrorType && m_out.types.isSimdVec(primTarget)) {
+                    if (mname == "new" || mname == "splat") {
+                        return checkSimdCtorCall(id, primTarget, qname, mname, s, c);
+                    }
+                    if (mname == "load") {
+                        return checkSimdLoadCall(id, primTarget, qname, s, c);
+                    }
+                    if (mname == "store") {
+                        return checkSimdStoreCall(id, primTarget, qname, s, c);
+                    }
                 }
                 if (primTarget != kErrorType && m_out.types.isEndianInt(primTarget)) {
                     const TypeId nativeTy = m_out.types.endianNativeType(primTarget);
@@ -10192,8 +10587,16 @@ private:
                     if (m_out.types.kindOf(nt) == TypeKind::Distinct) {
                         return checkDistinctCall(id, nt, mname, s, c);
                     }
-                    if (m_out.types.kindOf(nt) == TypeKind::SimdVec && (mname == "new" || mname == "splat")) {
-                        return checkSimdCtorCall(id, nt, qname, mname, s, c);
+                    if (m_out.types.kindOf(nt) == TypeKind::SimdVec) {
+                        if (mname == "new" || mname == "splat") {
+                            return checkSimdCtorCall(id, nt, qname, mname, s, c);
+                        }
+                        if (mname == "load") {
+                            return checkSimdLoadCall(id, nt, qname, s, c);
+                        }
+                        if (mname == "store") {
+                            return checkSimdStoreCall(id, nt, qname, s, c);
+                        }
                     }
                 }
             } else if (qual != kInvalidNode && m_ast.kinds[qual] == NodeKind::FieldExpr) {
@@ -10248,8 +10651,16 @@ private:
                         if (m_out.types.kindOf(nt) == TypeKind::Distinct) {
                             return checkDistinctCall(id, nt, mname, s, c);
                         }
-                        if (m_out.types.kindOf(nt) == TypeKind::SimdVec && (mname == "new" || mname == "splat")) {
-                            return checkSimdCtorCall(id, nt, tname, mname, s, c);
+                        if (m_out.types.kindOf(nt) == TypeKind::SimdVec) {
+                            if (mname == "new" || mname == "splat") {
+                                return checkSimdCtorCall(id, nt, tname, mname, s, c);
+                            }
+                            if (mname == "load") {
+                                return checkSimdLoadCall(id, nt, tname, s, c);
+                            }
+                            if (mname == "store") {
+                                return checkSimdStoreCall(id, nt, tname, s, c);
+                            }
                         }
                     }
                 }
@@ -10289,8 +10700,17 @@ private:
                 if (m_out.types.kindOf(nt) == TypeKind::Distinct) {
                     return checkDistinctCall(id, nt, mname, s, c);
                 }
-                if (m_out.types.kindOf(nt) == TypeKind::SimdVec && (mname == "new" || mname == "splat")) {
-                    return checkSimdCtorCall(id, nt, m_out.types.format(nt, m_strings), mname, s, c);
+                if (m_out.types.kindOf(nt) == TypeKind::SimdVec) {
+                    const std::string label = m_out.types.format(nt, m_strings);
+                    if (mname == "new" || mname == "splat") {
+                        return checkSimdCtorCall(id, nt, label, mname, s, c);
+                    }
+                    if (mname == "load") {
+                        return checkSimdLoadCall(id, nt, label, s, c);
+                    }
+                    if (mname == "store") {
+                        return checkSimdStoreCall(id, nt, label, s, c);
+                    }
                 }
                 if (m_out.types.kindOf(nt) == TypeKind::Atomic && mname == "new") {
                     return checkAtomicNewCall(id, nt, s, c, expected);
