@@ -15,7 +15,7 @@ Stria targets real-time systems workloads such as compositors, GPU renderers, te
 | --- | --- |
 | Generational handles and hot/cold SoA tables | Built-in `table` with 64-byte aligned hot columns, `cold` slabs, 64-bit `Id[T]` and forest-verified `Table.walk_topology` |
 | Per-frame bump arenas and single-allocation slabs | Lexical `with Scratch = inout arena` with static region IDs `R_k` and monotonic `BlockLayout` |
-| Exact bit, GPU and cache-line layouts | `@flat`, `@zero_pad`, `BitValid`, `ZeroValid`, `@packed`, `@layout(std140 \| std430)`, `@align(cacheline)`, `le32`, `be32`, `@abi_hash` |
+| Exact bit, GPU and cache-line layouts | `@flat`, `@zero_pad`, `BitValid`, `ZeroValid`, `@packed`, `@layout(std140 \| std430)`, `@align(cacheline)`, `u32_le`, `u32_be`, `@abi_hash` |
 | Defined arithmetic and explicit atomics | `in a: Atomic[T]` with mandatory ordering, all-profile trapping scalar math, explicit `+%`/`+|` for integer SIMD and `@kernel`, `FP_CONTRACT OFF` |
 | Zero-allocation callbacks and C/C++ interop | 7-type closure lattice, `defer`/`errdefer`, opt-in `linear` tokens, manifest-gated `ffi_modules`, `overlay c` and `overlay cpp` |
 | Portable SIMD and dual CPU/SPIR-V compute | First-class `vec[T, N]` and `@kernel(fp = .exact \| .fast_gpu)` |
