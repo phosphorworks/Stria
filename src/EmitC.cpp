@@ -163,12 +163,13 @@ class CEmitter
 {
 public:
     CEmitter(const AstPool& ast, const StringPool& strings, const SemaResult& sema, DiagSink& diags,
-             const SourceManager* sources)
+             const SourceManager* sources, const EmitOptions& opts = {})
         : m_ast(ast)
         , m_strings(strings)
         , m_sema(sema)
         , m_diags(diags)
         , m_sources(sources)
+        , m_opts(opts)
     {
     }
 
@@ -189,7 +190,12 @@ public:
         emitConsts();
         emitFnPrototypes();
         emitFnBodies();
-        emitMainWrapper();
+        emitLambdaBodies();
+        if (m_opts.testRunner) {
+            emitTestRunner();
+        } else {
+            emitMainWrapper();
+        }
 
         return m_out.str();
     }
@@ -199,8 +205,10 @@ private:
     {
         bool isDefer = false;
         bool isErrOnly = false;
+        bool isDropEnv = false;
         NodeId deferExpr = kInvalidNode;
         uint32_t dropLocalId = 0;
+        uint32_t dropEnvLamId = 0;
         TypeId dropType = kErrorType;
         std::string dropTmpName;
         std::string traceResetVar;
@@ -237,6 +245,14 @@ private:
             item.dropTmpName = std::move(name);
             return item;
         }
+        static CleanupItem makeDropEnv(std::string envName, uint32_t lamId)
+        {
+            CleanupItem item;
+            item.isDropEnv = true;
+            item.dropTmpName = std::move(envName);
+            item.dropEnvLamId = lamId;
+            return item;
+        }
         static CleanupItem makeTraceReset(std::string wmVar)
         {
             CleanupItem item;
@@ -260,13 +276,16 @@ private:
     const SemaResult& m_sema;
     DiagSink& m_diags;
     const SourceManager* m_sources = nullptr;
+    EmitOptions m_opts;
 
     std::ostringstream m_out;
+    std::ostringstream m_fnEnvDecls;
     uint32_t m_tmpCounter = 0;
     uint32_t m_labelCounter = 0;
     std::vector<std::vector<CleanupItem>> m_scopes;
     std::vector<LoopTarget> m_loops;
     std::unordered_map<CapId, std::string> m_capVarNames;
+    std::unordered_map<uint32_t, CaptureMode> m_curLambdaCaptures;
     TypeId m_curReturnType = kUnitType;
     TypeId m_curErrorType = kErrorType;
     std::string m_curFnName;
@@ -295,9 +314,36 @@ private:
         return "l_" + std::to_string(lid) + "_" + std::string(m_strings.view(m_sema.locals[lid].name));
     }
 
+    std::string localRef(uint32_t lid) const
+    {
+        if (const auto it = m_curLambdaCaptures.find(lid); it != m_curLambdaCaptures.end()) {
+            if (it->second == CaptureMode::Move) {
+                return localCName(lid);
+            }
+            return "(*_env->c_" + std::to_string(lid) + ")";
+        }
+        if (m_sema.locals[lid].isInoutParam) {
+            return "(*" + localCName(lid) + ")";
+        }
+        return localCName(lid);
+    }
+
+    bool lambdaHasDropMove(const LambdaInfo& lam) const
+    {
+        for (const auto& cap : lam.captures) {
+            if (cap.mode == CaptureMode::Move && m_sema.types.needsDrop(m_sema.locals[cap.localId].type)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     std::string fnCName(uint32_t fnIdx) const
     {
         const auto& fn = m_sema.fns[fnIdx];
+        if (fn.isExternC) {
+            return fn.externSymbol;
+        }
         if (fn.isGenericInst) {
             return "stria_m" + std::to_string(fn.moduleId) + "_gfn_" + std::to_string(fnIdx) + "_"
                 + std::string(m_strings.view(fn.name));
@@ -408,10 +454,14 @@ private:
             return "stria_slice_" + std::to_string(tid);
         case TypeKind::ErrorTrace:
             return "stria_error_trace";
+        case TypeKind::CStr:
+            return "stria_cstr";
         case TypeKind::ErrorUnion:
             return "stria_eu_" + std::to_string(tid);
         case TypeKind::CapHandler:
             return capCType(m_sema.types.capHandlerInfo(tid).capId);
+        case TypeKind::FnType:
+            return "stria_fn_" + std::to_string(tid);
         }
         return "stria_unit";
     }
@@ -467,14 +517,21 @@ private:
               << "#include <stdio.h>\n"
               << "#include <stdlib.h>\n"
               << "#include <string.h>\n"
-              << "#include <time.h>\n\n"
+              << "#include <time.h>\n";
+        if (m_opts.testRunner) {
+            m_out << "#include <setjmp.h>\n";
+        }
+        m_out << "\n"
               << "#if defined(__GNUC__) || defined(__clang__)\n"
               << "#define STRIA_MAYBE_UNUSED __attribute__((unused))\n"
+              << "#define STRIA_NOINLINE __attribute__((noinline))\n"
               << "#else\n"
               << "#define STRIA_MAYBE_UNUSED\n"
+              << "#define STRIA_NOINLINE\n"
               << "#endif\n\n"
               << "typedef struct { uint8_t _unit; } stria_unit;\n"
               << "typedef struct { const char* data; size_t len; } stria_str;\n"
+              << "typedef const char* stria_cstr;\n"
               << "typedef struct { const char* file; const char* fn_name; uint32_t line; uint32_t col; } stria_loc;\n"
               << "typedef struct { size_t start; size_t end; } stria_error_trace;\n\n"
               << "#define STRIA_TRACE_MAX 64u\n"
@@ -510,12 +567,26 @@ private:
               << "    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;\n"
               << "    z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;\n"
               << "    return z ^ (z >> 31);\n"
-              << "}\n\n"
-              << "STRIA_MAYBE_UNUSED static inline _Noreturn void stria_trap(const char* msg) {\n"
-              << "    fprintf(stderr, \"stria trap: %s\\n\", msg);\n"
-              << "    abort();\n"
-              << "}\n\n"
-              << "STRIA_MAYBE_UNUSED static inline void stria_assert(bool cond) {\n"
+              << "}\n\n";
+        if (m_opts.testRunner) {
+            m_out << "static jmp_buf stria_test_jmp;\n"
+                  << "static int stria_test_active = 0;\n"
+                  << "static const char* stria_test_err = NULL;\n\n"
+                  << "STRIA_MAYBE_UNUSED static inline _Noreturn void stria_trap(const char* msg) {\n"
+                  << "    if (stria_test_active) {\n"
+                  << "        stria_test_err = msg;\n"
+                  << "        longjmp(stria_test_jmp, 1);\n"
+                  << "    }\n"
+                  << "    fprintf(stderr, \"stria trap: %s\\n\", msg);\n"
+                  << "    abort();\n"
+                  << "}\n\n";
+        } else {
+            m_out << "STRIA_MAYBE_UNUSED static inline _Noreturn void stria_trap(const char* msg) {\n"
+                  << "    fprintf(stderr, \"stria trap: %s\\n\", msg);\n"
+                  << "    abort();\n"
+                  << "}\n\n";
+        }
+        m_out << "STRIA_MAYBE_UNUSED static inline void stria_assert(bool cond) {\n"
               << "    if (!cond) { stria_trap(\"assertion failed\"); }\n"
               << "}\n\n"
               << "STRIA_MAYBE_UNUSED static inline size_t stria_bounds_check(size_t idx, size_t len) {\n"
@@ -826,29 +897,7 @@ private:
 
     void emitTypeDefs()
     {
-        bool anyFwd = false;
-        for (TypeId tid = 1; tid < m_sema.types.count(); ++tid) {
-            const TypeKind k = m_sema.types.kindOf(tid);
-            if (k == TypeKind::Table) {
-                m_out << "typedef struct " << cType(tid) << "_row " << cType(tid) << "_row;\n";
-                m_out << "typedef struct " << cType(tid) << " " << cType(tid) << ";\n";
-                anyFwd = true;
-            } else if (k == TypeKind::Struct || k == TypeKind::Enum || k == TypeKind::Distinct || k == TypeKind::Tuple
-                       || k == TypeKind::Option || k == TypeKind::Array || k == TypeKind::ViewSlice
-                       || k == TypeKind::ErrorUnion) {
-                m_out << "typedef struct " << cType(tid) << " " << cType(tid) << ";\n";
-                anyFwd = true;
-            }
-        }
-        if (anyFwd) {
-            m_out << "\n";
-        }
-        std::unordered_set<TypeId> emitted;
-        for (TypeId tid = 1; tid < m_sema.types.count(); ++tid) {
-            emitTypeDefRecursive(tid, emitted);
-        }
-
-        // Emit deduplicated tagged result structs for all fallible functions and capability methods.
+        // Collect deduplicated tagged result structs for all fallible functions, capability methods, and FnTypes.
         std::set<std::pair<TypeId, TypeId>> resPairs;
         for (const auto& fn : m_sema.fns) {
             if (fn.errorType != kErrorType) {
@@ -862,21 +911,114 @@ private:
                 }
             }
         }
+        for (TypeId tid : m_sema.types.allFnTypes()) {
+            const auto& fti = m_sema.types.fnTypeInfo(tid);
+            if (fti.errorType != kErrorType) {
+                resPairs.insert({normOkType(fti.retType), fti.errorType});
+            }
+        }
+
+        // Canonicalize FnType structs by C call signature (ignoring ClosureKind) so subtyping is a zero-cost C typedef
+        // alias under strict ISO C11 `-Wall -Wextra -Wpedantic -Werror`.
+        std::vector<TypeId> canonFnTypes;
+        std::unordered_map<TypeId, TypeId> fnTypeCanon;
+        for (TypeId tid : m_sema.types.allFnTypes()) {
+            const auto& f = m_sema.types.fnTypeInfo(tid);
+            TypeId found = kErrorType;
+            for (TypeId cid : canonFnTypes) {
+                const auto& cf = m_sema.types.fnTypeInfo(cid);
+                if (f.paramTypes == cf.paramTypes && f.paramModes == cf.paramModes && f.retType == cf.retType
+                    && f.needsCaps == cf.needsCaps && f.errorType == cf.errorType) {
+                    found = cid;
+                    break;
+                }
+            }
+            if (found != kErrorType) {
+                fnTypeCanon[tid] = found;
+            } else {
+                canonFnTypes.push_back(tid);
+                fnTypeCanon[tid] = tid;
+            }
+        }
+
+        bool anyFwd = false;
+        for (TypeId tid = 1; tid < m_sema.types.count(); ++tid) {
+            const TypeKind k = m_sema.types.kindOf(tid);
+            if (k == TypeKind::Table) {
+                m_out << "typedef struct " << cType(tid) << "_row " << cType(tid) << "_row;\n";
+                m_out << "typedef struct " << cType(tid) << " " << cType(tid) << ";\n";
+                anyFwd = true;
+            } else if (k == TypeKind::Struct || k == TypeKind::Enum || k == TypeKind::Distinct || k == TypeKind::Tuple
+                       || k == TypeKind::Option || k == TypeKind::Array || k == TypeKind::ViewSlice
+                       || k == TypeKind::ErrorUnion) {
+                m_out << "typedef struct " << cType(tid) << " " << cType(tid) << ";\n";
+                anyFwd = true;
+            } else if (k == TypeKind::FnType) {
+                const TypeId cid = fnTypeCanon[tid];
+                if (cid == tid) {
+                    m_out << "typedef struct " << cType(tid) << " " << cType(tid) << ";\n";
+                } else {
+                    m_out << "typedef " << cType(cid) << " " << cType(tid) << ";\n";
+                }
+                anyFwd = true;
+            }
+        }
         for (const auto& pair : resPairs) {
             const std::string rn = resultCType(pair.first, pair.second);
-            m_out << "typedef struct {\n"
+            m_out << "typedef struct " << rn << " " << rn << ";\n";
+            anyFwd = true;
+        }
+        for (const auto& cap : m_sema.caps) {
+            const std::string cn = capCType(cap.id);
+            m_out << "typedef struct " << cn << " " << cn << ";\n";
+            anyFwd = true;
+        }
+        if (anyFwd) {
+            m_out << "\n";
+        }
+
+        // Emit canonical closure fat-pointer struct definitions (function pointers only require forward-declared
+        // parameter/return structs in ISO C11).
+        for (TypeId cid : canonFnTypes) {
+            const auto& fti = m_sema.types.fnTypeInfo(cid);
+            m_out << "struct " << cType(cid) << " {\n"
+                  << "    " << cFnReturnType(fti.retType, fti.errorType) << " (*call)(void* _env";
+            for (size_t i = 0; i < fti.paramTypes.size(); ++i) {
+                m_out << ", " << cType(fti.paramTypes[i]);
+                if (i < fti.paramModes.size() && fti.paramModes[i] == ParamMode::Inout) {
+                    m_out << '*';
+                }
+            }
+            for (CapId capId : fti.needsCaps) {
+                if (capHasHandler(capId)) {
+                    m_out << ", const " << capCType(capId) << '*';
+                }
+            }
+            m_out << ");\n"
+                  << "    void* env;\n"
+                  << "};\n\n";
+        }
+
+        std::unordered_set<TypeId> emitted;
+        for (TypeId tid = 1; tid < m_sema.types.count(); ++tid) {
+            emitTypeDefRecursive(tid, emitted);
+        }
+
+        for (const auto& pair : resPairs) {
+            const std::string rn = resultCType(pair.first, pair.second);
+            m_out << "struct " << rn << " {\n"
                   << "    bool is_err;\n"
                   << "    union {\n"
                   << "        " << cType(pair.first) << " ok;\n"
                   << "        " << cType(pair.second) << " err;\n"
                   << "    } u;\n"
-                  << "} " << rn << ";\n\n";
+                  << "};\n\n";
         }
 
         // Emit capability handler vtable structs and built-in default handlers.
         for (const auto& cap : m_sema.caps) {
             const std::string cn = capCType(cap.id);
-            m_out << "typedef struct {\n";
+            m_out << "struct " << cn << " {\n";
             if (cap.methods.empty()) {
                 m_out << "    uint8_t _empty;\n";
             } else {
@@ -898,7 +1040,7 @@ private:
                     m_out << ");\n";
                 }
             }
-            m_out << "} " << cn << ";\n\n";
+            m_out << "};\n\n";
         }
         if (capHasHandler(kCapClock)) {
             m_out << "STRIA_MAYBE_UNUSED static const " << capCType(kCapClock)
@@ -907,6 +1049,44 @@ private:
         if (capHasHandler(kCapRng)) {
             m_out << "STRIA_MAYBE_UNUSED static const " << capCType(kCapRng)
                   << " stria_default_rng = { stria_default_rng_next_u64 };\n\n";
+        }
+
+        // Emit lifted closure environment structs.
+        for (const auto& lam : m_sema.lambdas) {
+            const bool hasDropMove = lambdaHasDropMove(lam);
+            bool hasAnyField = hasDropMove || !lam.captures.empty();
+            if (!hasAnyField) {
+                for (CapId cid : lam.capturedCaps) {
+                    if (capHasHandler(cid)) {
+                        hasAnyField = true;
+                        break;
+                    }
+                }
+            }
+            m_out << "typedef struct stria_env_" << lam.id << " {\n";
+            if (!hasAnyField) {
+                m_out << "    uint8_t _empty;\n";
+            } else {
+                if (hasDropMove) {
+                    m_out << "    bool _consumed;\n";
+                }
+                for (const auto& cap : lam.captures) {
+                    const TypeId cty = m_sema.locals[cap.localId].type;
+                    if (cap.mode == CaptureMode::In) {
+                        m_out << "    const " << cType(cty) << "* c_" << cap.localId << ";\n";
+                    } else if (cap.mode == CaptureMode::Inout) {
+                        m_out << "    " << cType(cty) << "* c_" << cap.localId << ";\n";
+                    } else {
+                        m_out << "    " << cType(cty) << " c_" << cap.localId << ";\n";
+                    }
+                }
+                for (CapId cid : lam.capturedCaps) {
+                    if (capHasHandler(cid)) {
+                        m_out << "    const " << capCType(cid) << "* cap_" << cid << ";\n";
+                    }
+                }
+            }
+            m_out << "} stria_env_" << lam.id << ";\n\n";
         }
     }
 
@@ -1052,6 +1232,23 @@ private:
         std::unordered_set<TypeId> emitted;
         for (TypeId tid = 1; tid < m_sema.types.count(); ++tid) {
             emitDropHelperRecursive(tid, emitted);
+        }
+        for (const auto& lam : m_sema.lambdas) {
+            if (!lambdaHasDropMove(lam)) {
+                continue;
+            }
+            m_out << "STRIA_MAYBE_UNUSED static inline void stria_env_drop_" << lam.id << "(stria_env_" << lam.id
+                  << "* e) {\n"
+                  << "    if (!e || e->_consumed) return;\n"
+                  << "    e->_consumed = true;\n";
+            for (size_t i = lam.captures.size(); i-- > 0;) {
+                const auto& cap = lam.captures[i];
+                const TypeId cty = m_sema.locals[cap.localId].type;
+                if (cap.mode == CaptureMode::Move && m_sema.types.needsDrop(cty)) {
+                    m_out << "    " << dropFnName(cty) << "(&e->c_" << cap.localId << ");\n";
+                }
+            }
+            m_out << "}\n\n";
         }
     }
 
@@ -1223,6 +1420,9 @@ private:
             const auto tk = static_cast<TokenKind>(m_ast.c[id]);
             if (tk == TokenKind::StringLit) {
                 const std::string raw(m_strings.view(m_ast.names[id]));
+                if (ty == kCStrType) {
+                    return raw;
+                }
                 return "{" + raw + ", sizeof(" + raw + ") - 1u}";
             }
             return emitLiteral(id, ty);
@@ -1303,16 +1503,112 @@ private:
         dst << ')';
     }
 
+    void emitLambdaSignature(const LambdaInfo& lam, std::ostringstream& dst)
+    {
+        dst << "STRIA_MAYBE_UNUSED static " << cFnReturnType(lam.returnType, lam.errorType) << " stria_lam_" << lam.id
+            << "(void* _raw_env";
+        for (const auto& p : lam.params) {
+            dst << ", " << cType(p.type);
+            if (p.mode == ParamMode::Inout) {
+                dst << '*';
+            }
+            dst << ' ' << localCName(p.localId);
+        }
+        for (CapId cid : lam.needsCaps) {
+            if (capHasHandler(cid)) {
+                dst << ", const " << capCType(cid) << "* _cap_" << cid;
+            }
+        }
+        dst << ')';
+    }
+
     void emitFnPrototypes()
     {
+        std::unordered_set<std::string> emittedExterns;
         for (uint32_t fnIdx = 0; fnIdx < m_sema.fns.size(); ++fnIdx) {
-            if (!m_sema.fns[fnIdx].hasBody) {
+            const auto& fn = m_sema.fns[fnIdx];
+            if (fn.isExternC) {
+                if (!emittedExterns.insert(fn.externSymbol).second) {
+                    continue;
+                }
+                m_out << "extern " << cFnReturnType(fn.returnType) << " " << fn.externSymbol << "(";
+                if (fn.params.empty()) {
+                    m_out << "void";
+                } else {
+                    for (size_t i = 0; i < fn.params.size(); ++i) {
+                        if (i > 0) {
+                            m_out << ", ";
+                        }
+                        m_out << cType(fn.params[i].type);
+                        if (fn.params[i].mode == ParamMode::Inout) {
+                            m_out << '*';
+                        }
+                    }
+                }
+                m_out << ");\n";
+                continue;
+            }
+            if (!fn.hasBody) {
                 continue;
             }
             emitFnSignature(fnIdx, m_out, /*isProto=*/true);
             m_out << ";\n";
         }
-        if (!m_sema.fns.empty()) {
+        for (const auto& lam : m_sema.lambdas) {
+            emitLambdaSignature(lam, m_out);
+            m_out << ";\n";
+        }
+        for (uint32_t fnIdx : m_sema.coercedFnValues) {
+            const auto& fn = m_sema.fns[fnIdx];
+            const std::string retCty = cFnReturnType(fn.returnType, fn.errorType);
+            m_out << "STRIA_MAYBE_UNUSED static " << retCty << " stria_fnwrap_" << fnIdx << "(void* _env";
+            for (size_t i = 0; i < fn.params.size(); ++i) {
+                m_out << ", " << cType(fn.params[i].type);
+                if (fn.params[i].mode == ParamMode::Inout) {
+                    m_out << '*';
+                }
+                m_out << " _p" << i;
+            }
+            for (CapId cid : fn.needsCaps) {
+                if (capHasHandler(cid)) {
+                    m_out << ", const " << capCType(cid) << "* _cap_" << cid;
+                }
+            }
+            m_out << ") {\n    (void)_env;\n";
+            if (fn.isExternC) {
+                for (CapId cid : fn.needsCaps) {
+                    if (capHasHandler(cid)) {
+                        m_out << "    (void)_cap_" << cid << ";\n";
+                    }
+                }
+            }
+            m_out << "    ";
+            if (retCty != "void") {
+                m_out << "return ";
+            }
+            m_out << fnCName(fnIdx) << "(";
+            bool wrote = false;
+            for (size_t i = 0; i < fn.params.size(); ++i) {
+                if (wrote) {
+                    m_out << ", ";
+                }
+                m_out << "_p" << i;
+                wrote = true;
+            }
+            if (!fn.isExternC) {
+                for (CapId cid : fn.needsCaps) {
+                    if (capHasHandler(cid)) {
+                        if (wrote) {
+                            m_out << ", ";
+                        }
+                        m_out << "_cap_" << cid;
+                        wrote = true;
+                    }
+                }
+            }
+            m_out << ");\n}\n";
+        }
+        if (!m_sema.fns.empty() || !m_sema.lambdas.empty() || !m_sema.coercedFnValues.empty()) {
             m_out << '\n';
         }
     }
@@ -1353,37 +1649,229 @@ private:
             }
 
             std::ostringstream bodyCode;
+            m_fnEnvDecls.str("");
+            m_fnEnvDecls.clear();
             const NodeId body = m_ast.d[fn.declNode];
             const bool returnsVal = (fn.returnType != kUnitType && fn.returnType != kNeverType);
             const std::string tail = emitBlock(body, returnsVal, bodyCode, 1);
-            m_out << bodyCode.str();
 
             if (fn.errorType != kErrorType) {
                 if (m_sema.nodeTypes[body] != kNeverType) {
                     const std::string resTmp = freshTmp();
-                    m_out << "    " << resultCType(fn.returnType, fn.errorType) << " " << resTmp << ";\n"
-                          << "    " << resTmp << ".is_err = false;\n";
+                    bodyCode << "    " << resultCType(fn.returnType, fn.errorType) << " " << resTmp << ";\n"
+                             << "    " << resTmp << ".is_err = false;\n";
                     if (returnsVal) {
-                        m_out << "    " << resTmp << ".u.ok = " << tail << ";\n";
+                        bodyCode << "    " << resTmp << ".u.ok = " << tail << ";\n";
                     } else {
-                        m_out << "    " << resTmp << ".u.ok = ((stria_unit){0});\n";
+                        bodyCode << "    " << resTmp << ".u.ok = ((stria_unit){0});\n";
                     }
-                    emitCleanupsRange(m_out, 0, 1, /*isErrorExit=*/false);
-                    m_out << "    return " << resTmp << ";\n";
+                    emitCleanupsRange(bodyCode, 0, 1, /*isErrorExit=*/false);
+                    bodyCode << "    return " << resTmp << ";\n";
                 }
             } else if (returnsVal) {
                 if (m_sema.nodeTypes[body] != kNeverType) {
                     const std::string retTmp = freshTmp();
-                    m_out << "    " << cType(fn.returnType) << " " << retTmp << " = " << tail << ";\n";
-                    emitCleanupsRange(m_out, 0, 1, /*isErrorExit=*/false);
-                    m_out << "    return " << retTmp << ";\n";
+                    bodyCode << "    " << cType(fn.returnType) << " " << retTmp << " = " << tail << ";\n";
+                    emitCleanupsRange(bodyCode, 0, 1, /*isErrorExit=*/false);
+                    bodyCode << "    return " << retTmp << ";\n";
                 }
             } else if (m_sema.nodeTypes[body] != kNeverType) {
-                emitCleanupsRange(m_out, 0, 1, /*isErrorExit=*/false);
+                emitCleanupsRange(bodyCode, 0, 1, /*isErrorExit=*/false);
             }
+            m_out << m_fnEnvDecls.str();
+            m_out << bodyCode.str();
             m_scopes.pop_back();
             m_out << "}\n\n";
         }
+    }
+
+    void emitLambdaBodies()
+    {
+        for (const auto& lam : m_sema.lambdas) {
+            m_curReturnType = lam.returnType;
+            m_curErrorType = lam.errorType;
+            m_curFnName = "<lambda>";
+            m_scopes.clear();
+            m_loops.clear();
+            m_capVarNames.clear();
+            m_curLambdaCaptures.clear();
+            for (const auto& cap : lam.captures) {
+                m_curLambdaCaptures[cap.localId] = cap.mode;
+            }
+            for (CapId cid : lam.capturedCaps) {
+                if (capHasHandler(cid)) {
+                    m_capVarNames[cid] = "_env->cap_" + std::to_string(cid);
+                }
+            }
+            for (CapId cid : lam.needsCaps) {
+                if (capHasHandler(cid)) {
+                    m_capVarNames[cid] = "_cap_" + std::to_string(cid);
+                }
+            }
+
+            emitLambdaSignature(lam, m_out);
+            m_out << " {\n";
+            m_out << "    stria_env_" << lam.id << "* _env = (stria_env_" << lam.id << "*)_raw_env;\n";
+            m_out << "    (void)_env;\n";
+            if (lambdaHasDropMove(lam)) {
+                m_out << "    _env->_consumed = true;\n";
+            }
+
+            m_scopes.emplace_back();
+            for (const auto& cap : lam.captures) {
+                if (cap.mode != CaptureMode::Move) {
+                    continue;
+                }
+                const TypeId cty = m_sema.locals[cap.localId].type;
+                m_out << "    " << cType(cty) << " " << localCName(cap.localId) << " = _env->c_" << cap.localId
+                      << ";\n";
+                m_out << "    (void)" << localCName(cap.localId) << ";\n";
+                if (m_sema.types.needsDrop(cty)) {
+                    m_out << "    memset(&_env->c_" << cap.localId << ", 0, sizeof(_env->c_" << cap.localId << "));\n";
+                    m_scopes.back().push_back(CleanupItem::makeDropLocal(cap.localId, cty));
+                }
+            }
+            for (const auto& p : lam.params) {
+                m_out << "    (void)" << localCName(p.localId) << ";\n";
+                const bool callerKeepsLinear = (p.mode == ParamMode::In && m_sema.types.isLinear(p.type));
+                if (p.mode != ParamMode::Inout && !callerKeepsLinear && m_sema.types.needsDrop(p.type)) {
+                    m_scopes.back().push_back(CleanupItem::makeDropLocal(p.localId, p.type));
+                }
+            }
+            for (CapId cid : lam.needsCaps) {
+                if (capHasHandler(cid)) {
+                    m_out << "    (void)_cap_" << cid << ";\n";
+                }
+            }
+
+            std::ostringstream bodyCode;
+            m_fnEnvDecls.str("");
+            m_fnEnvDecls.clear();
+            const NodeId body = m_ast.d[lam.exprNode];
+            const bool returnsVal = (lam.returnType != kUnitType && lam.returnType != kNeverType);
+            const std::string tail = (m_ast.kinds[body] == NodeKind::Block) ? emitBlock(body, returnsVal, bodyCode, 1)
+                                                                            : emitMoveOrExpr(body, bodyCode, 1);
+
+            if (lam.errorType != kErrorType) {
+                if (m_sema.nodeTypes[body] != kNeverType) {
+                    const std::string resTmp = freshTmp();
+                    bodyCode << "    " << resultCType(lam.returnType, lam.errorType) << " " << resTmp << ";\n"
+                             << "    " << resTmp << ".is_err = false;\n";
+                    if (returnsVal) {
+                        bodyCode << "    " << resTmp << ".u.ok = " << tail << ";\n";
+                    } else {
+                        bodyCode << "    " << resTmp << ".u.ok = ((stria_unit){0});\n";
+                    }
+                    emitCleanupsRange(bodyCode, 0, 1, /*isErrorExit=*/false);
+                    bodyCode << "    return " << resTmp << ";\n";
+                }
+            } else if (returnsVal) {
+                if (m_sema.nodeTypes[body] != kNeverType) {
+                    const std::string retTmp = freshTmp();
+                    bodyCode << "    " << cType(lam.returnType) << " " << retTmp << " = " << tail << ";\n";
+                    emitCleanupsRange(bodyCode, 0, 1, /*isErrorExit=*/false);
+                    bodyCode << "    return " << retTmp << ";\n";
+                }
+            } else if (m_sema.nodeTypes[body] != kNeverType) {
+                if (m_ast.kinds[body] != NodeKind::Block) {
+                    emitDiscardValue(bodyCode, tail, m_sema.nodeTypes[body], 1);
+                }
+                emitCleanupsRange(bodyCode, 0, 1, /*isErrorExit=*/false);
+            }
+            m_out << m_fnEnvDecls.str();
+            m_out << bodyCode.str();
+            m_scopes.pop_back();
+            m_curLambdaCaptures.clear();
+            m_out << "}\n\n";
+        }
+    }
+
+    void emitTestRunner()
+    {
+        std::vector<uint32_t> validIndices;
+        validIndices.reserve(m_opts.selectedTestIndices.size());
+        for (uint32_t idx : m_opts.selectedTestIndices) {
+            if (idx < m_sema.tests.size()) {
+                validIndices.push_back(idx);
+            }
+        }
+
+        for (uint32_t idx : validIndices) {
+            const auto& ti = m_sema.tests[idx];
+            m_curReturnType = kUnitType;
+            m_curErrorType = kErrorType;
+            m_curFnName = ti.modulePath + "::" + ti.name;
+            m_scopes.clear();
+            m_loops.clear();
+            m_capVarNames.clear();
+            m_curLambdaCaptures.clear();
+            if (capHasHandler(kCapClock)) {
+                m_capVarNames[kCapClock] = "(&stria_default_clock)";
+            }
+            if (capHasHandler(kCapRng)) {
+                m_capVarNames[kCapRng] = "(&stria_default_rng)";
+            }
+
+            m_out << "static void stria_test_" << idx << "(void) {\n";
+            m_scopes.emplace_back();
+            std::ostringstream bodyCode;
+            m_fnEnvDecls.str("");
+            m_fnEnvDecls.clear();
+            const NodeId body = m_ast.a[ti.declNode];
+            (void)emitBlock(body, false, bodyCode, 1);
+            if (m_sema.nodeTypes[body] != kNeverType) {
+                emitCleanupsRange(bodyCode, 0, 1, /*isErrorExit=*/false);
+            }
+            m_out << m_fnEnvDecls.str();
+            m_out << bodyCode.str();
+            m_scopes.pop_back();
+            m_out << "}\n\n";
+        }
+
+        m_out << "STRIA_MAYBE_UNUSED STRIA_NOINLINE static int stria_run_one_test(void (*fn)(void)) {\n"
+              << "    stria_tls_trace_len = 0;\n"
+              << "    stria_test_err = NULL;\n"
+              << "    stria_test_active = 1;\n"
+              << "    if (setjmp(stria_test_jmp) == 0) {\n"
+              << "        fn();\n"
+              << "        stria_test_active = 0;\n"
+              << "        return 0;\n"
+              << "    }\n"
+              << "    stria_test_active = 0;\n"
+              << "    return 1;\n"
+              << "}\n\n";
+
+        m_out << "int main(void) {\n";
+        if (validIndices.empty()) {
+            m_out << "    printf(\"test result: ok. 0 passed, 0 failed\\n\");\n"
+                  << "    return 0;\n"
+                  << "}\n";
+            return;
+        }
+        m_out << "    static const struct { const char* name; void (*fn)(void); } stria_tests[] = {\n";
+        for (uint32_t idx : validIndices) {
+            const auto& ti = m_sema.tests[idx];
+            const std::string fullName = ti.modulePath.empty() ? ti.name : (ti.modulePath + "::" + ti.name);
+            m_out << "        { " << cStringLiteral(fullName) << ", stria_test_" << idx << " },\n";
+        }
+        m_out << "    };\n"
+              << "    const size_t total = sizeof(stria_tests) / sizeof(stria_tests[0]);\n"
+              << "    size_t passed = 0;\n"
+              << "    size_t failed = 0;\n"
+              << "    for (size_t i = 0; i < total; ++i) {\n"
+              << "        if (stria_run_one_test(stria_tests[i].fn) == 0) {\n"
+              << "            printf(\"PASS %s\\n\", stria_tests[i].name);\n"
+              << "            ++passed;\n"
+              << "        } else {\n"
+              << "            printf(\"FAIL %s: %s\\n\", stria_tests[i].name, stria_test_err ? stria_test_err : "
+                 "\"trap\");\n"
+              << "            ++failed;\n"
+              << "        }\n"
+              << "    }\n"
+              << "    printf(\"test result: %s. %zu passed, %zu failed\\n\", failed == 0 ? \"ok\" : \"FAILED\", "
+                 "passed, failed);\n"
+              << "    return failed == 0 ? 0 : 1;\n"
+              << "}\n";
     }
 
     void emitMainWrapper()
@@ -1480,19 +1968,26 @@ private:
                     if (!isErrorExit && item.isErrOnly) {
                         continue;
                     }
+                    m_scopes.emplace_back();
+                    const size_t deferDepth = m_scopes.size() - 1;
                     const size_t prevFloor = m_cleanupFloor;
                     const auto prevCaps = m_capVarNames;
-                    m_cleanupFloor = m_scopes.size();
+                    m_cleanupFloor = deferDepth;
                     m_capVarNames = item.capVarNames;
                     const std::string dv = emitMoveOrExpr(item.deferExpr, out, ind);
                     emitDiscardValue(out, dv, m_sema.nodeTypes[item.deferExpr], ind);
+                    emitCleanupsRange(out, deferDepth, ind, isErrorExit);
                     m_capVarNames = prevCaps;
                     m_cleanupFloor = prevFloor;
+                    m_scopes.pop_back();
                 } else if (!item.traceResetVar.empty()) {
                     if (!isErrorExit) {
                         indent(out, ind);
                         out << "stria_trace_reset(" << item.traceResetVar << ");\n";
                     }
+                } else if (item.isDropEnv) {
+                    indent(out, ind);
+                    out << "stria_env_drop_" << item.dropEnvLamId << "(&" << item.dropTmpName << ");\n";
                 } else if (item.dropLocalId != 0) {
                     emitDropCall(out, localCName(item.dropLocalId), item.dropType, ind);
                 } else if (!item.dropTmpName.empty()) {
@@ -1830,9 +2325,11 @@ private:
             return;
         }
         const TypeKind ik = m_sema.types.kindOf(iterTy);
-        if (ik == TypeKind::Array || ik == TypeKind::ViewSlice) {
-            const TypeId elemTy =
-                (ik == TypeKind::Array) ? m_sema.types.arrayInfo(iterTy).elem : m_sema.types.viewSliceInfo(iterTy).elem;
+        if (ik == TypeKind::Array || ik == TypeKind::ViewSlice || iterTy == kStrType) {
+            const TypeId elemTy = (iterTy == kStrType)
+                ? kU8Type
+                : ((ik == TypeKind::Array) ? m_sema.types.arrayInfo(iterTy).elem
+                                           : m_sema.types.viewSliceInfo(iterTy).elem);
             const std::string container = emitExpr(iter, out, ind);
             if (container.empty()) {
                 return;
@@ -1852,7 +2349,9 @@ private:
 
             m_scopes.emplace_back();
             m_loops.push_back(LoopTarget{kInvalidSym, brk, cont, m_scopes.size() - 1, false, false});
-            emitBindPattern(pat, cTmp + ".data[" + iv + "]", elemTy, out, ind + 2);
+            const std::string elemVal =
+                (iterTy == kStrType) ? ("((uint8_t)" + cTmp + ".data[" + iv + "])") : (cTmp + ".data[" + iv + "]");
+            emitBindPattern(pat, elemVal, elemTy, out, ind + 2);
             (void)emitBlock(body, false, out, ind + 2);
             const bool usedBrk = m_loops.back().usedBreak;
             const bool usedCont = m_loops.back().usedContinue;
@@ -2001,10 +2500,7 @@ private:
         switch (m_ast.kinds[id]) {
         case NodeKind::IdentExpr: {
             const uint32_t lid = m_sema.nodeTargets[id];
-            if (m_sema.locals[lid].isInoutParam) {
-                return "(*" + localCName(lid) + ")";
-            }
-            return localCName(lid);
+            return localRef(lid);
         }
         case NodeKind::FieldExpr: {
             const NodeId base = m_ast.a[id];
@@ -2139,6 +2635,9 @@ private:
         case TokenKind::ByteLit:
             return "((uint8_t)" + std::string(raw) + ")";
         case TokenKind::StringLit:
+            if (ty == kCStrType) {
+                return std::string(raw);
+            }
             return "((stria_str){" + std::string(raw) + ", sizeof(" + std::string(raw) + ") - 1u})";
         case TokenKind::IntLit: {
             bool isBin = false;
@@ -2174,11 +2673,12 @@ private:
         if (m_ast.kinds[id] == NodeKind::IdentExpr && m_sema.nodeTargetKinds[id] == TargetKind::Local
             && m_sema.types.needsDrop(ty)) {
             const uint32_t lid = m_sema.nodeTargets[id];
+            const std::string ref = localRef(lid);
             const std::string tmp = freshTmp();
             indent(out, ind);
-            out << cType(ty) << " " << tmp << " = " << localCName(lid) << ";\n";
+            out << cType(ty) << " " << tmp << " = " << ref << ";\n";
             indent(out, ind);
-            out << "memset(&" << localCName(lid) << ", 0, sizeof(" << localCName(lid) << "));\n";
+            out << "memset(&(" << ref << "), 0, sizeof(" << ref << "));\n";
             return tmp;
         }
         return emitExpr(id, out, ind);
@@ -2197,16 +2697,16 @@ private:
             const TargetKind tk = m_sema.nodeTargetKinds[id];
             const uint32_t target = m_sema.nodeTargets[id];
             if (tk == TargetKind::Local) {
-                if (m_sema.locals[target].isInoutParam) {
-                    return "(*" + localCName(target) + ")";
-                }
-                return localCName(target);
+                return localRef(target);
             }
             if (tk == TargetKind::Const) {
                 return constCName(target);
             }
             if (tk == TargetKind::ConstParam) {
                 return "((size_t)" + std::to_string(m_sema.constParamValues[target]) + "ULL)";
+            }
+            if (tk == TargetKind::FnValue) {
+                return "((" + cType(ty) + "){ stria_fnwrap_" + std::to_string(target) + ", NULL })";
             }
             return "((stria_unit){0})";
         }
@@ -2624,6 +3124,9 @@ private:
         }
         case NodeKind::FieldExpr: {
             const TargetKind tk = m_sema.nodeTargetKinds[id];
+            if (tk == TargetKind::FnValue) {
+                return "((" + cType(ty) + "){ stria_fnwrap_" + std::to_string(m_sema.nodeTargets[id]) + ", NULL })";
+            }
             if (tk == TargetKind::Const) {
                 return constCName(m_sema.nodeTargets[id]);
             }
@@ -2847,10 +3350,60 @@ private:
                 out << "(void)" << sTmp << ";\n";
                 return {};
             }
+            if (bt == kStrType) {
+                return "((uint8_t)" + sTmp + ".data[stria_bounds_check(" + idx + ", " + sTmp + ".len)])";
+            }
             return "(" + sTmp + ".data[stria_bounds_check(" + idx + ", " + sTmp + ".len)])";
         }
         case NodeKind::CallExpr:
             return emitCallExpr(id, out, ind);
+        case NodeKind::LambdaExpr: {
+            const uint32_t lamIdx = m_sema.nodeTargets[id];
+            const auto& lam = m_sema.lambdas[lamIdx];
+            const bool hasDropMove = lambdaHasDropMove(lam);
+            const std::string envVar = freshTmp();
+            m_fnEnvDecls << "    stria_env_" << lamIdx << " " << envVar << " = {0};\n";
+            if (hasDropMove) {
+                m_fnEnvDecls << "    " << envVar << "._consumed = true;\n";
+                indent(out, ind);
+                out << "stria_env_drop_" << lamIdx << "(&" << envVar << ");\n";
+            }
+            for (const auto& cap : lam.captures) {
+                const TypeId cty = m_sema.locals[cap.localId].type;
+                const std::string ref = localRef(cap.localId);
+                if (cap.mode == CaptureMode::In || cap.mode == CaptureMode::Inout) {
+                    indent(out, ind);
+                    out << envVar << ".c_" << cap.localId << " = &(" << ref << ");\n";
+                } else {
+                    indent(out, ind);
+                    out << envVar << ".c_" << cap.localId << " = " << ref << ";\n";
+                    if (m_sema.types.needsDrop(cty)) {
+                        indent(out, ind);
+                        out << "memset(&(" << ref << "), 0, sizeof(" << ref << "));\n";
+                    }
+                }
+            }
+            for (CapId cid : lam.capturedCaps) {
+                if (capHasHandler(cid)) {
+                    indent(out, ind);
+                    out << envVar << ".cap_" << cid << " = " << m_capVarNames.at(cid) << ";\n";
+                }
+            }
+            if (hasDropMove) {
+                indent(out, ind);
+                out << envVar << "._consumed = false;\n";
+                const size_t dropScope = (m_cleanupFloor < m_scopes.size()) ? m_cleanupFloor : 0;
+                m_scopes[dropScope].push_back(CleanupItem::makeDropEnv(envVar, lamIdx));
+            }
+            return "((" + cType(ty) + "){ stria_lam_" + std::to_string(lamIdx) + ", &" + envVar + " })";
+        }
+        case NodeKind::TrustExpr:
+            return emitBlock(m_ast.a[id], ty != kUnitType && ty != kNeverType, out, ind);
+        case NodeKind::GenericApplyExpr:
+            if (m_sema.nodeTargetKinds[id] == TargetKind::FnValue) {
+                return "((" + cType(ty) + "){ stria_fnwrap_" + std::to_string(m_sema.nodeTargets[id]) + ", NULL })";
+            }
+            return "((stria_unit){0})";
         default:
             m_diags.error("E_CODEGEN_UNSUPPORTED", m_ast.spans[id],
                           std::string("expression kind '") + nodeKindName(m_ast.kinds[id])
@@ -3368,6 +3921,201 @@ private:
             out << cType(method.returnType) << " " << tmp << " = " << call << ";\n";
             return tmp;
         }
+        if (tk == TargetKind::SliceLen) {
+            const NodeId argExpr = m_ast.a[listItem(s, 0)];
+            const TypeId st = m_sema.nodeTypes[argExpr];
+            const std::string sv = emitExpr(argExpr, out, ind);
+            if (st == kNeverType || sv.empty()) {
+                return {};
+            }
+            if (m_sema.types.kindOf(st) == TypeKind::Array) {
+                if (!isPlaceExpr(argExpr) && m_sema.types.needsDrop(st)) {
+                    emitDiscardValue(out, sv, st, ind);
+                } else {
+                    indent(out, ind);
+                    out << "(void)(" << sv << ");\n";
+                }
+                return "((size_t)" + std::to_string(m_sema.types.arrayInfo(st).length) + "ULL)";
+            }
+            return "(" + sv + ".len)";
+        }
+        if (tk == TargetKind::SliceAsView) {
+            const NodeId argExpr = m_ast.a[listItem(s, 0)];
+            const TypeId st = m_sema.nodeTypes[argExpr];
+            if (st == kNeverType) {
+                (void)emitExpr(argExpr, out, ind);
+                return {};
+            }
+            if (st == kStrType) {
+                return emitExpr(argExpr, out, ind);
+            }
+            if (m_sema.types.kindOf(st) == TypeKind::Array) {
+                const std::string place = emitPlace(argExpr, out, ind, /*isReadOnly=*/true);
+                if (place.empty()) {
+                    return {};
+                }
+                const std::string aPtr = freshTmp();
+                const uint64_t len = m_sema.types.arrayInfo(st).length;
+                indent(out, ind);
+                out << "const " << cType(st) << "* " << aPtr << " = &(" << place << ");\n";
+                if (ty == kStrType) {
+                    return "((stria_str){ (const char*)" + aPtr + "->data, " + std::to_string(len) + "u })";
+                }
+                return "((" + cType(ty) + "){ " + aPtr + "->data, " + std::to_string(len) + "u })";
+            }
+            const std::string sv = emitExpr(argExpr, out, ind);
+            if (sv.empty()) {
+                return {};
+            }
+            const std::string sTmp = freshTmp();
+            indent(out, ind);
+            out << cType(st) << " " << sTmp << " = " << sv << ";\n";
+            if (ty == kStrType) {
+                return "((stria_str){ (const char*)" + sTmp + ".data, " + sTmp + ".len })";
+            }
+            return "((" + cType(ty) + "){ " + sTmp + ".data, " + sTmp + ".len })";
+        }
+        if (tk == TargetKind::SliceAsMut) {
+            const NodeId argExpr = m_ast.a[listItem(s, 0)];
+            const TypeId st = m_sema.nodeTypes[argExpr];
+            if (st == kNeverType) {
+                (void)emitExpr(argExpr, out, ind);
+                return {};
+            }
+            const std::string place = emitPlace(argExpr, out, ind);
+            if (place.empty()) {
+                return {};
+            }
+            if (m_sema.types.kindOf(st) == TypeKind::Array) {
+                const std::string aPtr = freshTmp();
+                const uint64_t len = m_sema.types.arrayInfo(st).length;
+                indent(out, ind);
+                out << cType(st) << "* " << aPtr << " = &(" << place << ");\n";
+                return "((" + cType(ty) + "){ " + aPtr + "->data, " + std::to_string(len) + "u })";
+            }
+            return place;
+        }
+        if (tk == TargetKind::SliceSub) {
+            const NodeId sExpr = m_ast.a[listItem(s, 0)];
+            const NodeId loExpr = m_ast.a[listItem(s, 1)];
+            const NodeId hiExpr = m_ast.a[listItem(s, 2)];
+            const std::string sv = emitExpr(sExpr, out, ind);
+            if (m_sema.nodeTypes[sExpr] == kNeverType || sv.empty()) {
+                return {};
+            }
+            const std::string sTmp = freshTmp();
+            indent(out, ind);
+            out << cType(ty) << " " << sTmp << " = " << sv << ";\n";
+            const std::string lov = emitExpr(loExpr, out, ind);
+            if (m_sema.nodeTypes[loExpr] == kNeverType || lov.empty()) {
+                indent(out, ind);
+                out << "(void)" << sTmp << ";\n";
+                return {};
+            }
+            const std::string loTmp = freshTmp();
+            indent(out, ind);
+            out << "size_t " << loTmp << " = " << lov << ";\n";
+            const std::string hiv = emitExpr(hiExpr, out, ind);
+            if (m_sema.nodeTypes[hiExpr] == kNeverType || hiv.empty()) {
+                indent(out, ind);
+                out << "(void)" << sTmp << "; (void)" << loTmp << ";\n";
+                return {};
+            }
+            const std::string hiTmp = freshTmp();
+            indent(out, ind);
+            out << "size_t " << hiTmp << " = " << hiv << ";\n";
+            indent(out, ind);
+            out << "if (" << loTmp << " > " << hiTmp << " || " << hiTmp << " > " << sTmp
+                << ".len) { stria_trap(\"slice subrange out of bounds\"); }\n";
+            return "((" + cType(ty) + "){ (" + loTmp + " == 0u ? " + sTmp + ".data : " + sTmp + ".data + " + loTmp
+                + "), " + hiTmp + " - " + loTmp + " })";
+        }
+        if (tk == TargetKind::ClosureCall) {
+            const NodeId callee = m_ast.c[id];
+            const TypeId calleeTy = static_cast<TypeId>(target);
+            const auto& fti = m_sema.types.fnTypeInfo(calleeTy);
+            const std::string fv = emitExpr(callee, out, ind);
+            if (m_sema.nodeTypes[callee] == kNeverType || fv.empty()) {
+                return {};
+            }
+            const std::string fnTmp = freshTmp();
+            indent(out, ind);
+            out << cType(calleeTy) << " " << fnTmp << " = " << fv << ";\n";
+
+            m_scopes.emplace_back();
+            std::vector<std::string> args;
+            args.reserve(1 + c + fti.needsCaps.size());
+            args.push_back(fnTmp + ".env");
+            bool diverged = false;
+            for (uint32_t i = 0; i < c; ++i) {
+                const NodeId argNode = listItem(s, i);
+                const NodeId argExpr = m_ast.a[argNode];
+                if (i < fti.paramModes.size() && fti.paramModes[i] == ParamMode::Inout) {
+                    const std::string pv = emitPlace(argExpr, out, ind);
+                    if (m_sema.nodeTypes[argExpr] == kNeverType || pv.empty()) {
+                        diverged = true;
+                        break;
+                    }
+                    args.push_back("&(" + pv + ")");
+                } else {
+                    const bool borrowLinear =
+                        (i < fti.paramModes.size() && fti.paramModes[i] == ParamMode::In && i < fti.paramTypes.size()
+                         && m_sema.types.isLinear(fti.paramTypes[i]));
+                    const std::string av =
+                        borrowLinear ? emitExpr(argExpr, out, ind) : emitMoveOrExpr(argExpr, out, ind);
+                    const TypeId at = m_sema.nodeTypes[argExpr];
+                    if (at == kNeverType || av.empty()) {
+                        diverged = true;
+                        break;
+                    }
+                    if (!borrowLinear && m_sema.types.needsDrop(at)) {
+                        const std::string hold = freshTmp();
+                        indent(out, ind);
+                        out << cType(at) << " " << hold << " = " << av << ";\n";
+                        m_scopes.back().push_back(CleanupItem::makeDropTmp(hold, at));
+                        args.push_back(hold);
+                    } else {
+                        args.push_back(av);
+                    }
+                }
+            }
+            m_scopes.pop_back();
+            if (diverged) {
+                for (const auto& a : args) {
+                    indent(out, ind);
+                    out << "(void)(" << a << ");\n";
+                }
+                return {};
+            }
+            for (CapId cid : fti.needsCaps) {
+                if (capHasHandler(cid)) {
+                    args.push_back(m_capVarNames.at(cid));
+                }
+            }
+            std::string call = fnTmp + ".call(";
+            for (size_t i = 0; i < args.size(); ++i) {
+                if (i > 0) {
+                    call += ", ";
+                }
+                call += args[i];
+            }
+            call += ")";
+            if (fti.errorType != kErrorType) {
+                const std::string tmp = freshTmp();
+                indent(out, ind);
+                out << resultCType(fti.retType, fti.errorType) << " " << tmp << " = " << call << ";\n";
+                return tmp;
+            }
+            if (fti.retType == kUnitType || fti.retType == kNeverType) {
+                indent(out, ind);
+                out << call << ";\n";
+                return "((stria_unit){0})";
+            }
+            const std::string tmp = freshTmp();
+            indent(out, ind);
+            out << cType(fti.retType) << " " << tmp << " = " << call << ";\n";
+            return tmp;
+        }
         if (tk == TargetKind::Fn) {
             const auto& fn = m_sema.fns[target];
             m_scopes.emplace_back();
@@ -3413,9 +4161,11 @@ private:
                 }
                 return {};
             }
-            for (CapId cid : fn.needsCaps) {
-                if (capHasHandler(cid)) {
-                    args.push_back(m_capVarNames.at(cid));
+            if (!fn.isExternC) {
+                for (CapId cid : fn.needsCaps) {
+                    if (capHasHandler(cid)) {
+                        args.push_back(m_capVarNames.at(cid));
+                    }
                 }
             }
             std::string call = fnCName(target) + "(";
@@ -3768,9 +4518,9 @@ std::string emitC11(const AstPool& ast, NodeId fileRoot, const StringPool& strin
 }
 
 std::string emitProgramC11(const AstPool& ast, const StringPool& strings, const SemaResult& sema, DiagSink& diags,
-                           const SourceManager* sources)
+                           const SourceManager* sources, const EmitOptions& opts)
 {
-    CEmitter emitter(ast, strings, sema, diags, sources);
+    CEmitter emitter(ast, strings, sema, diags, sources, opts);
     return emitter.emitProgram();
 }
 

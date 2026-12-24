@@ -1,0 +1,185 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+module closures_ffi_std
+
+import std/core
+import std/mem
+import std/fmt
+import std/io as sio
+
+@extern("C")
+fn abs(x: i32) -> i32 needs Ffi
+
+@extern("C")
+fn floor(x: f64) -> f64 needs Ffi
+
+@extern("C")
+fn sqrt(x: f64) -> f64 needs Ffi
+
+enum MathErr {
+    Negative,
+}
+
+table Bag {
+    v: i32,
+}
+
+par cap Tag {
+    fn tag() -> i32
+}
+
+struct Buf32 {
+    data: [u8; 32],
+}
+
+fn tag_seven() -> i32 {
+    7
+}
+
+fn triple(x: i32) -> i32 {
+    x * 3
+}
+
+fn identity[T](move x: T) -> T {
+    move x
+}
+
+fn apply[T, U](x: T, f: fn(T) -> U) -> U {
+    f(x)
+}
+
+fn repeat_mut(n: i32, inout f: fn mut(i32)) {
+    for i in 0..n {
+        f(i)
+    }
+}
+
+fn invoke_once(move f: par fn once() -> i32) -> i32 {
+    f()
+}
+
+fn consume_bag(move b: Bag) -> i32 {
+    let n = Table.len(b)
+    if n == 0usize {
+        return 0
+    }
+    b.col.v[0usize]
+}
+
+fn c_abs_safe(x: i32) -> i32 {
+    assert(x != -2147483648i32)
+    trust("C abs is safe for non-INT_MIN inputs") {
+        abs(x)
+    }
+}
+
+fn c_isqrt_safe(x: f64) -> i32 {
+    assert(x >= 0.0)
+    let v = trust("C sqrt and floor are pure for non-negative finite doubles") {
+        floor(sqrt(x))
+    }
+    i32.trunc(core.clamp_i64(f64.to_i64_sat(v), -2147483648i64, 2147483647i64))
+}
+
+fn run_fallible(x: i32, f: fn(i32) -> i32 fails MathErr) -> i32 fails MathErr {
+    let v = f(x)?
+    v + 1
+}
+
+fn main() {
+    // 1. Immutable closures, standalone lambdas, subtyping (`par fn` -> `fn` / `fn mut`), and generic higher-order calls.
+    let offset = 10
+    let add_off: fn(i32) -> i32 = |x| x + offset
+    assert(apply(5, add_off) == 15)
+
+    let standalone = |a: i32, b: i32| a + b
+    assert(standalone(3, 4) == 7)
+
+    let par_mul: par fn(i32) -> i32 = par |x| x * 2
+    let as_fn: fn(i32) -> i32 = par_mul
+    assert(apply(9, as_fn) == 18)
+
+    // 2. Top-level function coercion (non-generic and explicitly instantiated generic).
+    assert(apply(6, triple) == 18)
+    let id_i32: fn(move i32) -> i32 = identity.[i32]
+    assert(id_i32(42) == 42)
+
+    // 3. Mutable `fn mut` closure capturing outer `var` by `inout`.
+    var sum = 0
+    var accum: fn mut(i32) = |v| {
+        sum = sum + v
+    }
+    repeat_mut(5, inout accum)
+    assert(sum == 10)
+
+    // 4. Single-shot `par fn once` moving an owning Table capture + unused `once` closure (zero leaks under ASan).
+    var bag1 = Bag.new(2usize)
+    let _ = Table.push(inout bag1, Bag.{ v: 99 })
+    let once_used: par fn once() -> i32 = par || {
+        consume_bag(move bag1)
+    }
+    assert(invoke_once(move once_used) == 99)
+
+    var bag2 = Bag.new(2usize)
+    let _ = Table.push(inout bag2, Bag.{ v: 123 })
+    let _unused_once: par fn once() -> i32 = par || {
+        consume_bag(move bag2)
+    }
+
+    // 5. Captured lexical capability and fallible closure with `?` / `catch`.
+    with Tag = Tag.{ tag: tag_seven } {
+        let with_cap: fn(i32) -> i32 = |x| x + Tag.tag()
+        assert(apply(3, with_cap) == 10)
+    }
+
+    let checked_pos: fn(i32) -> i32 fails MathErr = |x| {
+        if x < 0 {
+            fail MathErr.Negative
+        }
+        x * 2
+    }
+    let ok_v = run_fallible(4, checked_pos) catch |_| -1
+    let err_v = run_fallible(-2, checked_pos) catch |_| -1
+    assert(ok_v == 9)
+    assert(err_v == -1)
+
+    // 6. `@extern("C")`, `trust(...)`, `CStr`, and real `std/*` modules.
+    assert(c_abs_safe(-25) == 25)
+    assert(c_isqrt_safe(81.0) == 9)
+    assert(core.clamp_i32(50, 0, 20) == 20)
+    assert(mem.align_up(19usize, 16usize) == 32usize)
+    assert(mem.c_strlen("stria") == 5usize)
+
+    let mapped = core.map_option(Option.Some(14), |v| v + 6)
+    assert(core.unwrap_or(move mapped, 0) == 20)
+
+    var buf = Buf32.{ ..zeroed }
+    var slice = Slice.as_mut(inout buf.data)
+    let n = fmt.format_i64(-1234i64, inout slice)
+    let formatted = Slice.sub(Slice.as_view(slice), 0usize, n)
+    let parsed = fmt.parse_i64(formatted) catch |_| 0i64
+    assert(parsed == -1234i64)
+
+    sio.write_line(formatted)
+}
+
+test "closures and higher order generics" {
+    let base = 100
+    assert(apply(23, |x| x + base) == 123)
+    assert(apply(7, triple) == 21)
+
+    var total = 0
+    var step: fn mut(i32) = |x| {
+        total = total + x
+    }
+    repeat_mut(4, inout step)
+    assert(total == 6)
+}
+
+test "ffi and std modules" {
+    assert(c_abs_safe(-77) == 77)
+    assert(mem.c_strlen("closures") == 8usize)
+    let v = fmt.parse_u64("98765") catch |_| 0u64
+    assert(v == 98765u64)
+}

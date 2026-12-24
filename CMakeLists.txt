@@ -40,12 +40,16 @@ add_library(stria_core STATIC
     src/EmitC.cpp
 )
 target_include_directories(stria_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
+set_source_files_properties(src/ModuleGraph.cpp PROPERTIES
+    COMPILE_DEFINITIONS "STRIA_DEFAULT_STD_DIR=\"${CMAKE_INSTALL_FULL_DATADIR}/stria/std\""
+)
 target_link_libraries(stria_core PRIVATE stria_warnings)
 
 add_executable(stria src/main.cpp)
 target_link_libraries(stria PRIVATE stria_core stria_warnings)
 target_compile_definitions(stria PRIVATE STRIA_VERSION="${PROJECT_VERSION}")
 install(TARGETS stria RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+install(DIRECTORY std DESTINATION ${CMAKE_INSTALL_DATADIR}/stria FILES_MATCHING PATTERN "*.stria")
 
 if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING)
     find_package(GTest REQUIRED)
@@ -61,6 +65,7 @@ if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING)
         tests/ModuleTest.cpp
         tests/GenericsTest.cpp
         tests/EffectsLinearTest.cpp
+        tests/ClosuresFfiStdTest.cpp
     )
     target_compile_definitions(stria_tests PRIVATE
         STRIA_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"

@@ -614,8 +614,17 @@ private:
         }
 
         NodeId body = kInvalidNode;
+        bool hasExternAttr = false;
+        for (NodeId a : attrs) {
+            if (m_ast.kinds[a] == NodeKind::Attr && m_strings.view(m_ast.names[a]) == "extern") {
+                hasExternAttr = true;
+                break;
+            }
+        }
         if (requireBody) {
-            body = parseBlock();
+            if (!hasExternAttr || check(TokenKind::LBrace)) {
+                body = parseBlock();
+            }
         }
 
         const NodeList list = m_ast.addList(items);

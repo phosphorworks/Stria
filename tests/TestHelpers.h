@@ -220,4 +220,52 @@ inline bool hasExecutableInPath(std::string_view exe)
     return false;
 }
 
+class ScopedUnsetEnv
+{
+public:
+    explicit ScopedUnsetEnv(const char* name)
+        : m_name(name)
+    {
+        if (const char* cur = std::getenv(m_name.c_str()); cur != nullptr) {
+            m_hadPrev = true;
+            m_prevVal = cur;
+        }
+        ::unsetenv(m_name.c_str());
+    }
+    ~ScopedUnsetEnv()
+    {
+        if (m_hadPrev) {
+            ::setenv(m_name.c_str(), m_prevVal.c_str(), 1);
+        } else {
+            ::unsetenv(m_name.c_str());
+        }
+    }
+    ScopedUnsetEnv(const ScopedUnsetEnv&) = delete;
+    ScopedUnsetEnv& operator=(const ScopedUnsetEnv&) = delete;
+
+private:
+    std::string m_name;
+    std::string m_prevVal;
+    bool m_hadPrev = false;
+};
+
+inline std::vector<std::string> detectCCompilers()
+{
+    std::vector<std::string> compilers;
+    if (hasExecutableInPath("gcc")) {
+        compilers.emplace_back("gcc");
+    }
+    if (hasExecutableInPath("clang")) {
+        compilers.emplace_back("clang");
+    }
+    if (compilers.empty()) {
+        if (const char* ccEnv = std::getenv("CC"); ccEnv != nullptr && hasExecutableInPath(ccEnv)) {
+            compilers.emplace_back(ccEnv);
+        } else if (hasExecutableInPath("cc")) {
+            compilers.emplace_back("cc");
+        }
+    }
+    return compilers;
+}
+
 } // namespace StriaTest
