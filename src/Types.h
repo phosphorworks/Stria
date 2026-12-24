@@ -99,6 +99,7 @@ enum class TypeKind : uint8_t {
     WeakLock,
     ScopeHandle,
     Task,
+    CPtr,
 };
 
 enum class StructLayoutKind : uint8_t {
@@ -134,6 +135,12 @@ struct TaskInfo
 {
     TypeId ret = kUnitType;
     TypeId err = kErrorType;
+};
+
+struct CPtrInfo
+{
+    TypeId pointee = kUnitType;
+    bool isMut = false;
 };
 
 enum class ClosureKind : uint8_t {
@@ -179,8 +186,16 @@ struct StructInfo
     bool isView = false;
     bool isThreadConfined = false;
     bool isGenericInst = false;
+    bool isExternC = false;
+    bool isUnion = false;
+    bool isOpaque = false;
+    bool isCppOpaque = false;
+    bool isCppByValue = false;
     StructLayoutKind layoutKind = StructLayoutKind::Default;
     uint64_t explicitAlign = 0;
+    std::string externCName;
+    std::string cppFullName;
+    std::string cppDestroySymbol;
     std::vector<GenericArgDisplay> genericArgs;
     std::vector<FieldInfo> fields;
 };
@@ -198,6 +213,8 @@ struct VariantInfo
 {
     SymId name = kInvalidSym;
     std::vector<TypeId> payloads;
+    int64_t value = 0;
+    bool hasExplicitValue = false;
 };
 
 struct EnumInfo
@@ -209,6 +226,9 @@ struct EnumInfo
     bool isFlat = false;
     bool isLinear = false;
     bool isGenericInst = false;
+    bool isOpenExternC = false;
+    bool isBitflags = false;
+    std::string externCName;
     std::vector<GenericArgDisplay> genericArgs;
     std::vector<VariantInfo> variants;
 };
@@ -361,6 +381,7 @@ public:
     TypeId internAtomic(TypeId elem);
     TypeId internWeakLock(TypeId inner);
     TypeId internTask(TypeId ret, TypeId err = kErrorType);
+    TypeId internCPtr(TypeId pointee, bool isMut);
 
     StructInfo& structInfo(TypeId id);
     const StructInfo& structInfo(TypeId id) const;
@@ -383,6 +404,7 @@ public:
     const AtomicInfo& atomicInfo(TypeId id) const;
     const WeakLockInfo& weakLockInfo(TypeId id) const;
     const TaskInfo& taskInfo(TypeId id) const;
+    const CPtrInfo& cPtrInfo(TypeId id) const;
 
     const std::vector<TypeId>& allStructTypes() const
     {
@@ -432,6 +454,10 @@ public:
     {
         return m_taskTypes;
     }
+    const std::vector<TypeId>& allCPtrTypes() const
+    {
+        return m_cPtrTypes;
+    }
 
     std::string format(TypeId id, const StringPool& strings) const;
 
@@ -457,6 +483,7 @@ private:
     std::vector<AtomicInfo> m_atomics;
     std::vector<WeakLockInfo> m_weakLocks;
     std::vector<TaskInfo> m_tasks;
+    std::vector<CPtrInfo> m_cPtrs;
 
     std::vector<TypeId> m_structTypes;
     std::vector<TypeId> m_tableTypes;
@@ -475,6 +502,7 @@ private:
     std::vector<TypeId> m_atomicTypes;
     std::vector<TypeId> m_weakLockTypes;
     std::vector<TypeId> m_taskTypes;
+    std::vector<TypeId> m_cPtrTypes;
 };
 
 } // namespace Stria

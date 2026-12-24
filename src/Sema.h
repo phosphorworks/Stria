@@ -89,6 +89,8 @@ enum class TargetKind : uint8_t {
     TaskJoin,
     TableEach,
     TableParEach,
+    CPtrNull,
+    CPtrIsNull,
 };
 
 using CapId = uint32_t;
@@ -200,6 +202,11 @@ struct FnDeclInfo
     bool hasBody = false;
     bool isGenericInst = false;
     bool isExternC = false;
+    bool isFromHeader = false;
+    bool isCppBridge = false;
+    uint32_t cppBridgeIdx = 0;
+    bool isOverlayWrapper = false;
+    uint32_t overlayWrapperIdx = 0;
     std::string externSymbol;
     std::string externLinkLib;
 };
@@ -226,6 +233,8 @@ struct ConstDeclInfo
     TypeId type = kErrorType;
     bool isPub = false;
     ConstValue foldedValue;
+    bool isSynthetic = false;
+    std::string stringVal;
 };
 
 struct LocalInfo
@@ -291,6 +300,77 @@ struct TableEachInfo
     bool anyMutCol = false;
 };
 
+struct ResolvedCSource
+{
+    std::string filePath;
+    std::vector<std::string> includeDirs;
+    std::vector<std::string> defines;
+};
+
+struct CppBridgeFnInfo
+{
+    uint32_t fnIdx = 0;
+    std::string bridgeSymbol;
+    std::string cppCallTarget;
+    std::string cppOwnerType;
+    bool isCtor = false;
+    bool isMethod = false;
+    bool isStaticMethod = false;
+    TypeId selfType = kErrorType;
+    std::vector<TypeId> paramTypes;
+    std::vector<bool> paramIsStringView;
+    std::vector<bool> paramIsSpan;
+    std::vector<bool> paramIsSpanConst;
+    std::vector<bool> paramIsRef;
+    std::vector<bool> paramIsConstRef;
+    std::vector<std::string> paramCppEnumTypes;
+    TypeId returnType = kUnitType;
+    std::string retCppEnumType;
+    TypeId cppErrorType = kErrorType;
+};
+
+struct OverlayParamMap
+{
+    enum class Kind : uint8_t {
+        PassVal = 0,
+        PassAddrIn,
+        PassAddrInout,
+        PassOutAddr,
+        PassSliceData,
+        PassSliceLen,
+        PassNullableAddr,
+        PassOpaquePtr,
+    };
+
+    Kind kind = Kind::PassVal;
+    uint32_t striaParamIdx = 0;
+    uint32_t outIdx = 0;
+    TypeId cParamType = kErrorType;
+    std::string cParamTypeStr;
+};
+
+enum class OverlayErrorKind : uint8_t {
+    None = 0,
+    NonZero,
+    Negative,
+    Null,
+    CppException,
+};
+
+struct OverlayWrapperInfo
+{
+    uint32_t fnIdx = 0;
+    uint32_t targetFnIdx = 0;
+    bool isCppBridge = false;
+    bool wrapsOwnedReturn = false;
+    TypeId ownedReturnType = kErrorType;
+    OverlayErrorKind errorKind = OverlayErrorKind::None;
+    TypeId errorType = kErrorType;
+    std::vector<OverlayParamMap> cArgMaps;
+    std::vector<TypeId> outTypes;
+    bool includeCRetInResult = false;
+};
+
 struct SemaResult
 {
     TypePool types;
@@ -316,6 +396,23 @@ struct SemaResult
     std::vector<TableEachInfo> tableEaches; // Indexed by nodeTargets for TableEach / TableParEach.
     std::vector<TestDeclInfo> tests;
     std::vector<std::string> externLinkLibs;
+    std::vector<std::string> cIncludeHeaders;
+    std::vector<std::string> cIncludeDirs;
+    std::vector<std::string> cDefines;
+    std::vector<std::string> pkgConfigLibDirs;
+    std::vector<std::string> extraCflags;
+    std::vector<ResolvedCSource> cSources;
+    std::vector<CppBridgeFnInfo> cppBridgeFns;
+    std::vector<OverlayWrapperInfo> overlayWrappers;
+    std::string cppBridgeSource;
+    std::string cppStd = "c++23";
+    std::vector<std::string> cppIncludeDirs;
+    std::vector<std::string> cppDefines;
+    std::vector<std::string> cppLinkLibs;
+    std::vector<std::filesystem::path> cidxCachePaths;
+    uint32_t cidxCacheHits = 0;
+    TypeId cErrorType = kErrorType;
+    TypeId cppErrorType = kErrorType;
     std::vector<uint32_t> coercedFnValues; // Unique fnIdx values coerced to FnType.
     std::unordered_map<NodeId, TypeId> fallibleErrTypes; // Error type produced by a fallible CallExpr.
     bool usesAtomics = false;
@@ -333,7 +430,7 @@ struct SemaResult
     uint32_t entryMainFnIdx = std::numeric_limits<uint32_t>::max();
 };
 
-SemaResult checkModule(AstPool& ast, NodeId fileRoot, const StringPool& strings, DiagSink& diags);
-SemaResult checkProgram(AstPool& ast, const Program& program, const StringPool& strings, DiagSink& diags);
+SemaResult checkModule(AstPool& ast, NodeId fileRoot, StringPool& strings, DiagSink& diags);
+SemaResult checkProgram(AstPool& ast, const Program& program, StringPool& strings, DiagSink& diags);
 
 } // namespace Stria

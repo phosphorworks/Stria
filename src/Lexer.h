@@ -7,6 +7,7 @@
 #include "Source.h"
 
 #include <cstdint>
+#include <deque>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -29,7 +30,7 @@ private:
     void grow();
     static uint64_t hashFnv1a(std::string_view text);
 
-    std::vector<std::string> m_strings;
+    std::deque<std::string> m_strings;
     std::vector<SymId> m_slots;
 };
 

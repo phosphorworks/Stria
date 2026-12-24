@@ -3,6 +3,8 @@
 
 #include "EmitC.h"
 
+#include "Manifest.h"
+
 #include <algorithm>
 #include <charconv>
 #include <cstdint>
@@ -456,11 +458,15 @@ private:
             return "stria_i64_be";
         case TypeKind::Struct: {
             const auto& si = m_sema.types.structInfo(tid);
+            if (si.isExternC && !si.isOpaque && !si.isCppOpaque && !si.externCName.empty()) {
+                return si.externCName;
+            }
             if (si.isGenericInst) {
                 return "stria_m" + std::to_string(si.moduleId) + "_gs_" + std::to_string(tid) + "_"
                     + std::string(m_strings.view(si.name));
             }
-            return "stria_m" + std::to_string(si.moduleId) + "_s_" + std::string(m_strings.view(si.name));
+            return "stria_m" + std::to_string(si.moduleId) + "_s_" + std::to_string(tid) + "_"
+                + std::string(m_strings.view(si.name));
         }
         case TypeKind::Table: {
             const auto& ti = m_sema.types.tableInfo(tid);
@@ -470,6 +476,9 @@ private:
             return cType(m_sema.types.tableRowTarget(tid)) + "_row";
         case TypeKind::Enum: {
             const auto& ei = m_sema.types.enumInfo(tid);
+            if (ei.isOpenExternC) {
+                return !ei.externCName.empty() ? ei.externCName : "int32_t";
+            }
             if (ei.isGenericInst) {
                 return "stria_m" + std::to_string(ei.moduleId) + "_ge_" + std::to_string(tid) + "_"
                     + std::string(m_strings.view(ei.name));
@@ -522,8 +531,33 @@ private:
             return "stria_scope";
         case TypeKind::Task:
             return "stria_task_" + std::to_string(tid);
+        case TypeKind::CPtr: {
+            const auto& cp = m_sema.types.cPtrInfo(tid);
+            if (cp.pointee == kUnitType) {
+                return cp.isMut ? "void*" : "void const*";
+            }
+            std::string inner;
+            if (m_sema.types.kindOf(cp.pointee) == TypeKind::Struct && m_sema.types.structInfo(cp.pointee).isExternC
+                && !m_sema.types.structInfo(cp.pointee).externCName.empty()) {
+                inner = m_sema.types.structInfo(cp.pointee).externCName;
+            } else {
+                inner = cType(cp.pointee);
+            }
+            return inner + (cp.isMut ? "*" : " const*");
+        }
         }
         return "stria_unit";
+    }
+
+    const char* structFieldPrefix(TypeId tid) const
+    {
+        if (m_sema.types.kindOf(tid) == TypeKind::Struct) {
+            const auto& si = m_sema.types.structInfo(tid);
+            if (si.isExternC && !si.isOpaque && !si.isCppOpaque) {
+                return "";
+            }
+        }
+        return "f_";
     }
 
     bool capHasHandler(CapId cid) const
@@ -594,6 +628,12 @@ private:
         }
         if (m_sema.usesConcurrency) {
             m_out << "#include <pthread.h>\n";
+        }
+        for (const auto& hdr : m_sema.cIncludeHeaders) {
+            if (!isSafeHeaderIncludePath(hdr)) {
+                continue;
+            }
+            m_out << "#include \"" << hdr << "\"\n";
         }
         m_out << "\n"
               << "#if defined(__GNUC__) || defined(__clang__)\n"
@@ -1039,6 +1079,11 @@ private:
         }
         if (k == TypeKind::Enum) {
             const auto& ei = m_sema.types.enumInfo(tid);
+            if (ei.isOpenExternC) {
+                indent(m_out, ind);
+                m_out << "if ((int64_t)(" << aExpr << ") != (int64_t)(" << bExpr << ")) return false;\n";
+                return;
+            }
             bool hasPayload = false;
             for (const auto& v : ei.variants) {
                 if (!v.payloads.empty()) {
@@ -1366,6 +1411,16 @@ private:
         } else if (k == TypeKind::Struct) {
             emitted.insert(tid);
             const auto& s = m_sema.types.structInfo(tid);
+            if (s.isExternC && !s.isOpaque && !s.isCppOpaque) {
+                return;
+            }
+            if (s.isOpaque || s.isCppOpaque) {
+                const std::string ct = cType(tid);
+                m_out << "struct " << ct << " {\n"
+                      << "    void* ptr;\n"
+                      << "};\n\n";
+                return;
+            }
             for (const auto& f : s.fields) {
                 emitTypeDefRecursive(f.type, emitted);
             }
@@ -1506,6 +1561,9 @@ private:
         } else if (k == TypeKind::Enum) {
             emitted.insert(tid);
             const auto& e = m_sema.types.enumInfo(tid);
+            if (e.isOpenExternC) {
+                return;
+            }
             bool hasAnyPayload = false;
             for (const auto& v : e.variants) {
                 for (TypeId pt : v.payloads) {
@@ -1700,9 +1758,20 @@ private:
                 m_out << "typedef struct " << cType(tid) << "_row " << cType(tid) << "_row;\n";
                 m_out << "typedef struct " << cType(tid) << " " << cType(tid) << ";\n";
                 anyFwd = true;
-            } else if (k == TypeKind::Struct || k == TypeKind::Enum || k == TypeKind::Distinct || k == TypeKind::Tuple
-                       || k == TypeKind::Option || k == TypeKind::Array || k == TypeKind::ViewSlice
-                       || k == TypeKind::ErrorUnion || k == TypeKind::SimdVec || k == TypeKind::Atomic) {
+            } else if (k == TypeKind::Struct) {
+                const auto& si = m_sema.types.structInfo(tid);
+                if (!(si.isExternC && !si.isOpaque && !si.isCppOpaque)) {
+                    m_out << "typedef struct " << cType(tid) << " " << cType(tid) << ";\n";
+                    anyFwd = true;
+                }
+            } else if (k == TypeKind::Enum) {
+                if (!m_sema.types.enumInfo(tid).isOpenExternC) {
+                    m_out << "typedef struct " << cType(tid) << " " << cType(tid) << ";\n";
+                    anyFwd = true;
+                }
+            } else if (k == TypeKind::Distinct || k == TypeKind::Tuple || k == TypeKind::Option || k == TypeKind::Array
+                       || k == TypeKind::ViewSlice || k == TypeKind::ErrorUnion || k == TypeKind::SimdVec
+                       || k == TypeKind::Atomic) {
                 m_out << "typedef struct " << cType(tid) << " " << cType(tid) << ";\n";
                 anyFwd = true;
             } else if (k == TypeKind::WeakLock) {
@@ -1889,6 +1958,15 @@ private:
             m_out << "}\n\n";
         } else if (k == TypeKind::Struct) {
             const auto& si = m_sema.types.structInfo(tid);
+            if (si.isCppOpaque) {
+                m_out << "extern void " << si.cppDestroySymbol << "(void* raw);\n"
+                      << "STRIA_MAYBE_UNUSED static inline void " << dropFnName(tid) << "(" << cType(tid) << "* s) {\n"
+                      << "    if (!s || !s->ptr) return;\n"
+                      << "    " << si.cppDestroySymbol << "(s->ptr);\n"
+                      << "    s->ptr = NULL;\n"
+                      << "}\n\n";
+                return;
+            }
             for (const auto& f : si.fields) {
                 emitDropHelperRecursive(f.type, emitted);
             }
@@ -1896,8 +1974,8 @@ private:
                   << "    if (!s) return;\n";
             for (size_t i = si.fields.size(); i-- > 0;) {
                 if (m_sema.types.needsDrop(si.fields[i].type)) {
-                    m_out << "    " << dropFnName(si.fields[i].type) << "(&s->f_" << m_strings.view(si.fields[i].name)
-                          << ");\n";
+                    m_out << "    " << dropFnName(si.fields[i].type) << "(&s->" << structFieldPrefix(tid)
+                          << m_strings.view(si.fields[i].name) << ");\n";
                 }
             }
             m_out << "}\n\n";
@@ -2092,9 +2170,26 @@ private:
     {
         for (uint32_t cid = 0; cid < m_sema.consts.size(); ++cid) {
             const auto& ci = m_sema.consts[cid];
-            const NodeId init = m_ast.b[ci.declNode];
             const std::string cname = constCName(cid);
             const std::string cty = cType(ci.type);
+            if (ci.isSynthetic) {
+                if (ci.type == kStrType) {
+                    m_out << "STRIA_MAYBE_UNUSED static const stria_str " << cname << " = {"
+                          << cStringLiteral(ci.stringVal) << ", " << ci.stringVal.size() << "u};\n";
+                } else if (ci.type == kCStrType) {
+                    m_out << "STRIA_MAYBE_UNUSED static const stria_cstr " << cname << " = "
+                          << cStringLiteral(ci.stringVal) << ";\n";
+                } else if (m_sema.types.kindOf(ci.type) == TypeKind::Enum
+                           && m_sema.types.enumInfo(ci.type).isOpenExternC) {
+                    m_out << "STRIA_MAYBE_UNUSED static const " << cty << " " << cname << " = ((" << cty << ")("
+                          << ci.foldedValue.signedVal << "LL));\n";
+                } else if (ci.foldedValue.kind != ConstValue::Kind::Invalid) {
+                    m_out << "STRIA_MAYBE_UNUSED static const " << cty << " " << cname << " = "
+                          << formatFoldedConst(ci.foldedValue, ci.type) << ";\n";
+                }
+                continue;
+            }
+            const NodeId init = m_ast.b[ci.declNode];
             if (ci.foldedValue.kind != ConstValue::Kind::Invalid) {
                 m_out << "STRIA_MAYBE_UNUSED static const " << cty << " " << cname << " = "
                       << formatFoldedConst(ci.foldedValue, ci.type) << ";\n";
@@ -2227,6 +2322,10 @@ private:
         if ((m_ast.kinds[id] == NodeKind::IdentExpr || m_ast.kinds[id] == NodeKind::FieldExpr)
             && m_sema.nodeTargetKinds[id] == TargetKind::Const) {
             const uint32_t targetCid = m_sema.nodeTargets[id];
+            if (m_sema.consts[targetCid].isSynthetic && m_sema.consts[targetCid].type == kStrType) {
+                return "{" + cStringLiteral(m_sema.consts[targetCid].stringVal) + ", "
+                    + std::to_string(m_sema.consts[targetCid].stringVal.size()) + "u}";
+            }
             if (m_sema.consts[targetCid].foldedValue.kind != ConstValue::Kind::Invalid) {
                 return formatFoldedConst(m_sema.consts[targetCid].foldedValue, m_sema.consts[targetCid].type);
             }
@@ -2371,6 +2470,9 @@ private:
                 return "(!" + emitConstExpr(inner, visiting) + ")";
             }
             if (op == TokenKind::Tilde) {
+                if (m_sema.types.kindOf(ty) == TypeKind::Enum && m_sema.types.enumInfo(ty).isBitflags) {
+                    return "((" + cType(ty) + ")(~((uint64_t)(" + emitConstExpr(inner, visiting) + "))))";
+                }
                 return "((" + cType(ty) + ")(~" + emitConstExpr(inner, visiting) + "))";
             }
         }
@@ -2440,6 +2542,9 @@ private:
         for (uint32_t fnIdx = 0; fnIdx < m_sema.fns.size(); ++fnIdx) {
             const auto& fn = m_sema.fns[fnIdx];
             if (fn.isExternC) {
+                if (fn.isFromHeader) {
+                    continue;
+                }
                 if (!emittedExterns.insert(fn.externSymbol).second) {
                     continue;
                 }
@@ -2459,6 +2564,62 @@ private:
                 }
                 m_out << ");\n";
                 continue;
+            }
+            if (fn.isCppBridge) {
+                const auto& bf = m_sema.cppBridgeFns[fn.cppBridgeIdx];
+                m_out << "extern bool " << bf.bridgeSymbol << "(";
+                bool wrote = false;
+                auto comma = [&]() {
+                    if (wrote) {
+                        m_out << ", ";
+                    }
+                    wrote = true;
+                };
+                if (bf.isMethod && !bf.isStaticMethod) {
+                    comma();
+                    m_out << "void* _self";
+                }
+                for (size_t i = 0; i < bf.paramTypes.size(); ++i) {
+                    const TypeId pty = bf.paramTypes[i];
+                    const bool pIsOpaque =
+                        (m_sema.types.kindOf(pty) == TypeKind::Struct
+                         && (m_sema.types.structInfo(pty).isCppOpaque || m_sema.types.structInfo(pty).isOpaque));
+                    const bool pIsMutRef =
+                        (i < bf.paramIsRef.size() && bf.paramIsRef[i] && !bf.paramIsConstRef[i] && !pIsOpaque);
+                    if (bf.paramIsStringView[i]) {
+                        comma();
+                        m_out << "const uint8_t* _p" << i << "_data";
+                        comma();
+                        m_out << "size_t _p" << i << "_len";
+                    } else if (bf.paramIsSpan[i]) {
+                        const auto& vs = m_sema.types.viewSliceInfo(pty);
+                        comma();
+                        m_out << (vs.isMut ? "" : "const ") << cType(vs.elem) << "* _p" << i << "_data";
+                        comma();
+                        m_out << "size_t _p" << i << "_len";
+                    } else if (pIsOpaque) {
+                        comma();
+                        m_out << "void* _p" << i;
+                    } else if (pIsMutRef) {
+                        comma();
+                        m_out << cType(pty) << "* _p" << i;
+                    } else {
+                        comma();
+                        m_out << cType(pty) << " _p" << i;
+                    }
+                }
+                const bool hasRetOut = (bf.returnType != kUnitType && bf.returnType != kErrorType);
+                if (hasRetOut) {
+                    comma();
+                    if (m_sema.types.kindOf(bf.returnType) == TypeKind::Struct
+                        && m_sema.types.structInfo(bf.returnType).isCppOpaque) {
+                        m_out << "void** _ret_out";
+                    } else {
+                        m_out << cType(bf.returnType) << "* _ret_out";
+                    }
+                }
+                comma();
+                m_out << cType(bf.cppErrorType) << "* _err_out);\n";
             }
             if (!fn.hasBody) {
                 continue;
@@ -2682,11 +2843,306 @@ private:
         }
     }
 
+    void emitCppBridgeFnBody(uint32_t fnIdx)
+    {
+        const auto& fn = m_sema.fns[fnIdx];
+        const auto& bf = m_sema.cppBridgeFns[fn.cppBridgeIdx];
+        emitFnSignature(fnIdx, m_out, /*isProto=*/false);
+        m_out << " {\n";
+        const std::string resCt = resultCType(fn.returnType, fn.errorType);
+        m_out << "    " << resCt << " _res;\n"
+              << "    memset(&_res, 0, sizeof(_res));\n";
+        const bool hasRetOut = (bf.returnType != kUnitType && bf.returnType != kErrorType);
+        const bool retIsOpaque = (hasRetOut && m_sema.types.kindOf(bf.returnType) == TypeKind::Struct
+                                  && m_sema.types.structInfo(bf.returnType).isCppOpaque);
+        if (hasRetOut) {
+            if (retIsOpaque) {
+                m_out << "    void* _raw_ret = NULL;\n";
+            } else {
+                m_out << "    " << cType(bf.returnType) << " _raw_ret = {0};\n";
+            }
+        }
+        m_out << "    " << cType(bf.cppErrorType) << " _err = {0};\n"
+              << "    const bool _ok = " << bf.bridgeSymbol << "(";
+        bool wrote = false;
+        auto comma = [&]() {
+            if (wrote) {
+                m_out << ", ";
+            }
+            wrote = true;
+        };
+        size_t fnParamIdx = 0;
+        if (bf.isMethod && !bf.isStaticMethod) {
+            comma();
+            const auto& sp = fn.params[fnParamIdx++];
+            m_out << localCName(sp.localId) << (passParamByPtr(sp.type, sp.mode) ? "->ptr" : ".ptr");
+        }
+        for (size_t i = 0; i < bf.paramTypes.size(); ++i) {
+            const auto& p = fn.params[fnParamIdx++];
+            const std::string pname = localCName(p.localId);
+            if (bf.paramIsStringView[i] || bf.paramIsSpan[i]) {
+                comma();
+                m_out << pname << ".data";
+                comma();
+                m_out << pname << ".len";
+            } else if (m_sema.types.kindOf(p.type) == TypeKind::Struct
+                       && (m_sema.types.structInfo(p.type).isCppOpaque || m_sema.types.structInfo(p.type).isOpaque)) {
+                comma();
+                m_out << pname << (passParamByPtr(p.type, p.mode) ? "->ptr" : ".ptr");
+            } else {
+                comma();
+                m_out << pname;
+            }
+        }
+        if (hasRetOut) {
+            comma();
+            m_out << "&_raw_ret";
+        }
+        comma();
+        m_out << "&_err);\n";
+        auto emitDropOwnedParams = [&](const char* pad) {
+            for (size_t pi = fn.params.size(); pi-- > 0;) {
+                const auto& p = fn.params[pi];
+                const bool callerKeepsLinear = (p.mode == ParamMode::In && m_sema.types.isLinear(p.type));
+                if (!passParamByPtr(p.type, p.mode) && !callerKeepsLinear && m_sema.types.needsDrop(p.type)) {
+                    m_out << pad << dropFnName(p.type) << "(&" << localCName(p.localId) << ");\n";
+                }
+            }
+        };
+        m_out << "    if (!_ok) {\n"
+              << "        _res.is_err = true;\n"
+              << "        _res.u.err = _err;\n";
+        emitDropOwnedParams("        ");
+        m_out << "        return _res;\n"
+              << "    }\n";
+        if (hasRetOut) {
+            if (retIsOpaque) {
+                m_out << "    _res.u.ok.ptr = _raw_ret;\n";
+            } else {
+                m_out << "    _res.u.ok = _raw_ret;\n";
+            }
+        }
+        emitDropOwnedParams("    ");
+        m_out << "    return _res;\n}\n\n";
+    }
+
+    void emitOverlayWrapperBody(uint32_t fnIdx)
+    {
+        const auto& fn = m_sema.fns[fnIdx];
+        const auto& winfo = m_sema.overlayWrappers[fn.overlayWrapperIdx];
+        const auto& targetFn = m_sema.fns[winfo.targetFnIdx];
+        emitFnSignature(fnIdx, m_out, /*isProto=*/false);
+        m_out << " {\n";
+        for (const auto& p : fn.params) {
+            m_out << "    (void)" << localCName(p.localId) << ";\n";
+        }
+        auto emitDropOwnedParams = [&](const char* pad) {
+            for (size_t pi = fn.params.size(); pi-- > 0;) {
+                const auto& p = fn.params[pi];
+                const bool callerKeepsLinear = (p.mode == ParamMode::In && m_sema.types.isLinear(p.type));
+                if (passParamByPtr(p.type, p.mode) || callerKeepsLinear || !m_sema.types.needsDrop(p.type)) {
+                    continue;
+                }
+                bool transferredToCallee = false;
+                if (winfo.isCppBridge) {
+                    for (const auto& pm : winfo.cArgMaps) {
+                        if (pm.kind == OverlayParamMap::Kind::PassVal && pm.striaParamIdx == pi) {
+                            transferredToCallee = true;
+                            break;
+                        }
+                    }
+                }
+                if (!transferredToCallee) {
+                    m_out << pad << dropFnName(p.type) << "(&" << localCName(p.localId) << ");\n";
+                }
+            }
+        };
+        const bool isFallible = (fn.errorType != kErrorType);
+        const std::string resCt = isFallible ? resultCType(fn.returnType, fn.errorType) : cFnReturnType(fn.returnType);
+        if (isFallible) {
+            m_out << "    " << resCt << " _res;\n"
+                  << "    memset(&_res, 0, sizeof(_res));\n";
+        }
+        for (size_t oi = 0; oi < winfo.outTypes.size(); ++oi) {
+            m_out << "    " << cType(winfo.outTypes[oi]) << " _out_" << oi << " = {0};\n";
+        }
+
+        std::vector<std::string> callArgs;
+        callArgs.reserve(winfo.cArgMaps.size());
+        for (size_t ai = 0; ai < winfo.cArgMaps.size(); ++ai) {
+            const auto& pm = winfo.cArgMaps[ai];
+            switch (pm.kind) {
+            case OverlayParamMap::Kind::PassVal:
+                callArgs.push_back(localCName(fn.params[pm.striaParamIdx].localId));
+                break;
+            case OverlayParamMap::Kind::PassAddrIn:
+                callArgs.push_back("&" + localCName(fn.params[pm.striaParamIdx].localId));
+                break;
+            case OverlayParamMap::Kind::PassAddrInout:
+                callArgs.push_back(localCName(fn.params[pm.striaParamIdx].localId));
+                break;
+            case OverlayParamMap::Kind::PassOutAddr:
+                callArgs.push_back("&_out_" + std::to_string(pm.outIdx));
+                break;
+            case OverlayParamMap::Kind::PassSliceData: {
+                const std::string pname = localCName(fn.params[pm.striaParamIdx].localId);
+                if (pm.cParamType == kCStrType) {
+                    callArgs.push_back("((const char*)(" + pname + ".data))");
+                } else {
+                    callArgs.push_back(pname + ".data");
+                }
+                break;
+            }
+            case OverlayParamMap::Kind::PassSliceLen:
+                callArgs.push_back("((" + cType(pm.cParamType) + ")" + localCName(fn.params[pm.striaParamIdx].localId)
+                                   + ".len)");
+                break;
+            case OverlayParamMap::Kind::PassNullableAddr: {
+                const auto& sp = fn.params[pm.striaParamIdx];
+                const std::string pname = localCName(sp.localId);
+                if (pm.cParamType == kCStrType) {
+                    callArgs.push_back("(" + pname + ".has_value ? " + pname + ".value : NULL)");
+                } else if (m_sema.types.kindOf(sp.type) == TypeKind::Option) {
+                    const TypeId inner = m_sema.types.optionInfo(sp.type).inner;
+                    if (m_sema.types.kindOf(inner) == TypeKind::Struct
+                        && (m_sema.types.structInfo(inner).isOpaque || m_sema.types.structInfo(inner).isCppOpaque)) {
+                        const std::string castTy = !pm.cParamTypeStr.empty() ? pm.cParamTypeStr : cType(pm.cParamType);
+                        callArgs.push_back("(" + pname + ".has_value ? ((" + castTy + ")(" + pname
+                                           + ".value.ptr)) : NULL)");
+                    } else {
+                        callArgs.push_back("(" + pname + ".has_value ? &" + pname + ".value : NULL)");
+                    }
+                } else {
+                    callArgs.push_back("(" + pname + ".has_value ? &" + pname + ".value : NULL)");
+                }
+                break;
+            }
+            case OverlayParamMap::Kind::PassOpaquePtr: {
+                const auto& sp = fn.params[pm.striaParamIdx];
+                const std::string access =
+                    localCName(sp.localId) + (passParamByPtr(sp.type, sp.mode) ? "->ptr" : ".ptr");
+                const std::string castTy = !pm.cParamTypeStr.empty() ? pm.cParamTypeStr : cType(pm.cParamType);
+                callArgs.push_back("((" + castTy + ")(" + access + "))");
+                break;
+            }
+            }
+        }
+
+        std::string callExpr = fnCName(winfo.targetFnIdx) + "(";
+        for (size_t i = 0; i < callArgs.size(); ++i) {
+            if (i > 0) {
+                callExpr += ", ";
+            }
+            callExpr += callArgs[i];
+        }
+        callExpr += ")";
+
+        std::string cRetExpr;
+        if (winfo.isCppBridge) {
+            const std::string bResCt = resultCType(targetFn.returnType, targetFn.errorType);
+            m_out << "    " << bResCt << " _bres = " << callExpr << ";\n"
+                  << "    if (_bres.is_err) {\n"
+                  << "        _res.is_err = true;\n"
+                  << "        _res.u.err = _bres.u.err;\n";
+            emitDropOwnedParams("        ");
+            m_out << "        return _res;\n"
+                  << "    }\n";
+            if (targetFn.returnType != kUnitType && targetFn.returnType != kErrorType) {
+                cRetExpr = "_bres.u.ok";
+            }
+        } else {
+            const bool hasCRet = (targetFn.returnType != kUnitType && targetFn.returnType != kErrorType);
+            if (hasCRet) {
+                m_out << "    " << cType(targetFn.returnType) << " _cret = " << callExpr << ";\n";
+                cRetExpr = "_cret";
+            } else {
+                m_out << "    " << callExpr << ";\n";
+            }
+            auto emitErrAssign = [&](const std::string& codeExpr) {
+                if (m_sema.types.kindOf(winfo.errorType) == TypeKind::Struct && winfo.errorType == m_sema.cErrorType) {
+                    m_out << "        _res.u.err.f_code = (int32_t)(" << codeExpr << ");\n";
+                } else if (m_sema.types.kindOf(winfo.errorType) == TypeKind::Enum
+                           && m_sema.types.enumInfo(winfo.errorType).isOpenExternC) {
+                    m_out << "        _res.u.err = (" << cType(winfo.errorType) << ")(" << codeExpr << ");\n";
+                } else if (m_sema.types.kindOf(winfo.errorType) == TypeKind::Enum) {
+                    m_out << "        _res.u.err.tag = (uint32_t)(" << codeExpr << ");\n";
+                }
+            };
+            if (winfo.errorKind == OverlayErrorKind::NonZero && hasCRet) {
+                m_out << "    if (_cret != 0) {\n"
+                      << "        _res.is_err = true;\n";
+                emitErrAssign("_cret");
+                emitDropOwnedParams("        ");
+                m_out << "        return _res;\n"
+                      << "    }\n";
+            } else if (winfo.errorKind == OverlayErrorKind::Negative && hasCRet) {
+                m_out << "    if (_cret < 0) {\n"
+                      << "        _res.is_err = true;\n";
+                emitErrAssign("_cret");
+                emitDropOwnedParams("        ");
+                m_out << "        return _res;\n"
+                      << "    }\n";
+            } else if (winfo.errorKind == OverlayErrorKind::Null && hasCRet) {
+                m_out << "    if (_cret == NULL) {\n"
+                      << "        _res.is_err = true;\n";
+                emitErrAssign("-1");
+                emitDropOwnedParams("        ");
+                m_out << "        return _res;\n"
+                      << "    }\n";
+            }
+            if (winfo.wrapsOwnedReturn && hasCRet) {
+                if (winfo.errorKind != OverlayErrorKind::Null) {
+                    m_out << "    if (_cret == NULL) { stria_trap(\"C function returned NULL for owns handle\"); }\n";
+                }
+                m_out << "    " << cType(winfo.ownedReturnType) << " _owned = { (void*)_cret };\n";
+                cRetExpr = "_owned";
+            }
+        }
+
+        // Pack return value (unit, single value, or tuple).
+        std::vector<std::string> outVals;
+        if (winfo.includeCRetInResult && !cRetExpr.empty()) {
+            outVals.push_back(cRetExpr);
+        }
+        for (size_t oi = 0; oi < winfo.outTypes.size(); ++oi) {
+            outVals.push_back("_out_" + std::to_string(oi));
+        }
+        std::string finalVal;
+        if (outVals.size() == 1) {
+            finalVal = outVals[0];
+        } else if (outVals.size() > 1) {
+            m_out << "    " << cType(fn.returnType) << " _tup = {0};\n";
+            for (size_t i = 0; i < outVals.size(); ++i) {
+                m_out << "    _tup.f" << i << " = " << outVals[i] << ";\n";
+            }
+            finalVal = "_tup";
+        }
+
+        emitDropOwnedParams("    ");
+        if (isFallible) {
+            if (!finalVal.empty()) {
+                m_out << "    _res.u.ok = " << finalVal << ";\n";
+            }
+            m_out << "    return _res;\n";
+        } else if (!finalVal.empty()) {
+            m_out << "    return " << finalVal << ";\n";
+        }
+        m_out << "}\n\n";
+    }
+
     void emitFnBodies()
     {
         for (uint32_t fnIdx = 0; fnIdx < m_sema.fns.size(); ++fnIdx) {
             const auto& fn = m_sema.fns[fnIdx];
             if (!fn.hasBody) {
+                continue;
+            }
+            if (fn.isCppBridge) {
+                emitCppBridgeFnBody(fnIdx);
+                continue;
+            }
+            if (fn.isOverlayWrapper) {
+                emitOverlayWrapperBody(fnIdx);
                 continue;
             }
             m_curReturnType = fn.returnType;
@@ -3842,7 +4298,7 @@ private:
             if (m_sema.nodeTargetKinds[id] == TargetKind::SimdLane) {
                 return b + ".v[" + std::to_string(m_sema.nodeTargets[id]) + "]";
             }
-            return b + ".f_" + std::string(m_strings.view(m_ast.names[id]));
+            return b + "." + structFieldPrefix(m_sema.nodeTypes[base]) + std::string(m_strings.view(m_ast.names[id]));
         }
         case NodeKind::TupleIndexExpr: {
             const NodeId base = m_ast.a[id];
@@ -4103,6 +4559,10 @@ private:
             }
             if (tk == TargetKind::EnumVariant) {
                 const uint32_t tag = m_sema.nodeTargets[id];
+                if (m_sema.types.kindOf(ty) == TypeKind::Enum && m_sema.types.enumInfo(ty).isOpenExternC) {
+                    const int64_t val = m_sema.types.enumInfo(ty).variants[tag].value;
+                    return "((" + cType(ty) + ")(" + std::to_string(val) + "LL))";
+                }
                 const std::string tmp = freshTmp();
                 indent(out, ind);
                 out << cType(ty) << " " << tmp << " = {0}; " << tmp << ".tag = " << tag << "u;\n";
@@ -4128,6 +4588,9 @@ private:
                 return "(!" + v + ")";
             }
             if (op == TokenKind::Tilde) {
+                if (m_sema.types.kindOf(ty) == TypeKind::Enum && m_sema.types.enumInfo(ty).isBitflags) {
+                    return "((" + cType(ty) + ")(~((uint64_t)(" + v + "))))";
+                }
                 if (m_sema.types.isSimdVec(ty)) {
                     return cType(ty) + "_bitnot(" + v + ")";
                 }
@@ -4502,7 +4965,7 @@ private:
             const bool isTableRow = (m_sema.types.kindOf(ty) == TypeKind::TableRow);
             const bool isPacked = (m_sema.types.kindOf(ty) == TypeKind::Struct
                                    && m_sema.types.structInfo(ty).layoutKind == StructLayoutKind::Packed);
-            const std::string prefix = isTableRow ? "c_" : "f_";
+            const std::string prefix = isTableRow ? "c_" : structFieldPrefix(ty);
             const std::string tmp = freshTmp();
             indent(out, ind);
             out << cType(ty) << " " << tmp << " = {0};\n";
@@ -4534,6 +4997,10 @@ private:
             }
             if (tk == TargetKind::EnumVariant) {
                 const uint32_t tag = m_sema.nodeTargets[id];
+                if (m_sema.types.kindOf(ty) == TypeKind::Enum && m_sema.types.enumInfo(ty).isOpenExternC) {
+                    const int64_t val = m_sema.types.enumInfo(ty).variants[tag].value;
+                    return "((" + cType(ty) + ")(" + std::to_string(val) + "LL))";
+                }
                 const std::string tmp = freshTmp();
                 indent(out, ind);
                 out << cType(ty) << " " << tmp << " = {0}; " << tmp << ".tag = " << tag << "u;\n";
@@ -4579,7 +5046,7 @@ private:
                     || isStridedStd140Field(bt, m_ast.names[id]))) {
                 return cType(bt) + "_get_" + std::string(m_strings.view(m_ast.names[id])) + "(" + b + ")";
             }
-            const std::string field = "f_" + std::string(m_strings.view(m_ast.names[id]));
+            const std::string field = std::string(structFieldPrefix(bt)) + std::string(m_strings.view(m_ast.names[id]));
             if (!isPlaceExpr(base) && m_sema.types.needsDrop(bt)) {
                 const std::string cTmp = freshTmp();
                 const std::string resTmp = freshTmp();
@@ -4989,7 +5456,14 @@ private:
                 return (op == TokenKind::EqEq ? "" : "!") + cType(cmpTy) + "_eq(" + cmpL + ", " + cmpR + ")";
             }
             if (m_sema.types.kindOf(cmpTy) == TypeKind::Enum) {
+                if (m_sema.types.enumInfo(cmpTy).isOpenExternC) {
+                    return "((int64_t)(" + cmpL + ") " + (op == TokenKind::EqEq ? "==" : "!=") + " (int64_t)(" + cmpR
+                        + "))";
+                }
                 return "(" + cmpL + ".tag " + (op == TokenKind::EqEq ? "==" : "!=") + " " + cmpR + ".tag)";
+            }
+            if (m_sema.types.kindOf(cmpTy) == TypeKind::CPtr) {
+                return "((" + cmpL + ") " + (op == TokenKind::EqEq ? "==" : "!=") + " (" + cmpR + "))";
             }
             if (m_sema.types.isEndianInt(cmpTy)) {
                 const std::string lTmp = freshTmp();
@@ -5006,6 +5480,11 @@ private:
             }
         }
 
+        if (m_sema.types.kindOf(lt) == TypeKind::Enum && m_sema.types.enumInfo(lt).isBitflags
+            && (op == TokenKind::Amp || op == TokenKind::Pipe || op == TokenKind::Caret)) {
+            const char* bop = (op == TokenKind::Amp) ? "&" : ((op == TokenKind::Pipe) ? "|" : "^");
+            return "((" + cType(lt) + ")(((uint64_t)(" + lv + ")) " + bop + " ((uint64_t)(" + rv + "))))";
+        }
         const char* tag = typeShortTag(m_sema.types.kindOf(lt));
         if (m_sema.types.isInt(lt)) {
             switch (op) {
@@ -5969,6 +6448,17 @@ private:
             }
             return "((stria_unit){0})";
         }
+        if (tk == TargetKind::CPtrNull) {
+            return "((" + cType(static_cast<TypeId>(target)) + ")NULL)";
+        }
+        if (tk == TargetKind::CPtrIsNull) {
+            const NodeId argExpr = m_ast.a[listItem(s, 0)];
+            const std::string av = emitExpr(argExpr, out, ind);
+            if (m_sema.nodeTypes[argExpr] == kNeverType || av.empty()) {
+                return {};
+            }
+            return "((" + av + ") == NULL)";
+        }
         if (tk == TargetKind::BuiltinErrorTraceLen) {
             const NodeId argExpr = m_ast.a[listItem(s, 0)];
             const std::string av = emitExpr(argExpr, out, ind);
@@ -6717,7 +7207,15 @@ private:
             if (tk == TargetKind::OptionNone) {
                 return "!" + scrut + ".has_value";
             }
-            if (tk == TargetKind::EnumVariant || tk == TargetKind::ErrorUnionVariant) {
+            if (tk == TargetKind::EnumVariant) {
+                if (m_sema.types.kindOf(st) == TypeKind::Enum && m_sema.types.enumInfo(st).isOpenExternC) {
+                    const uint32_t vIdx = m_sema.nodeTargets[pat];
+                    const int64_t val = m_sema.types.enumInfo(st).variants[vIdx].value;
+                    return "((int64_t)(" + scrut + ") == " + std::to_string(val) + "LL)";
+                }
+                return scrut + ".tag == " + std::to_string(m_sema.nodeTargets[pat]) + "u";
+            }
+            if (tk == TargetKind::ErrorUnionVariant) {
                 return scrut + ".tag == " + std::to_string(m_sema.nodeTargets[pat]) + "u";
             }
             return "false";
