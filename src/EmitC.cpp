@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <charconv>
 #include <cstdint>
+#include <cstdio>
 #include <limits>
 #include <set>
 #include <sstream>
@@ -154,7 +155,9 @@ std::string cStringLiteral(std::string_view s)
         } else if (ch >= 0x20 && ch < 0x7f) {
             out.push_back(static_cast<char>(ch));
         } else {
-            out.push_back('?');
+            char esc[8];
+            std::snprintf(esc, sizeof(esc), "\\%03o", static_cast<unsigned>(ch));
+            out += esc;
         }
     }
     out.push_back('"');
@@ -189,6 +192,7 @@ public:
         emitTypeDefs();
         emitDropHelpers();
         emitTableHelpers();
+        emitContainerHelpers();
         emitConsts();
         emitFnPrototypes();
         emitConcurrencyHelpers();
@@ -217,6 +221,8 @@ private:
         std::string traceResetVar;
         std::string unlockMutexPtr;
         std::string scopeFinishVar;
+        std::string arenaRestorePtr;
+        std::string arenaRestoreMark;
         std::unordered_map<CapId, std::string> capVarNames;
 
         static CleanupItem makeDefer(NodeId expr, std::unordered_map<CapId, std::string> caps)
@@ -274,6 +280,13 @@ private:
         {
             CleanupItem item;
             item.scopeFinishVar = std::move(scVar);
+            return item;
+        }
+        static CleanupItem makeArenaRestore(std::string arenaPtr, std::string markVar)
+        {
+            CleanupItem item;
+            item.arenaRestorePtr = std::move(arenaPtr);
+            item.arenaRestoreMark = std::move(markVar);
             return item;
         }
     };
@@ -545,12 +558,27 @@ private:
             }
             return inner + (cp.isMut ? "*" : " const*");
         }
+        case TypeKind::String:
+            return "stria_string";
+        case TypeKind::BumpArena:
+            return "stria_bump_arena";
+        case TypeKind::TempStr:
+            return "stria_temp_str";
+        case TypeKind::Vec:
+            return "stria_vec_" + std::to_string(tid);
+        case TypeKind::TempVec:
+            return "stria_tvec_" + std::to_string(tid);
+        case TypeKind::Id:
+            return "stria_id_" + std::to_string(m_sema.types.idInfo(tid).tableType);
         }
         return "stria_unit";
     }
 
     const char* structFieldPrefix(TypeId tid) const
     {
+        if (m_sema.types.kindOf(tid) == TypeKind::TableRow) {
+            return "c_";
+        }
         if (m_sema.types.kindOf(tid) == TypeKind::Struct) {
             const auto& si = m_sema.types.structInfo(tid);
             if (si.isExternC && !si.isOpaque && !si.isCppOpaque) {
@@ -562,12 +590,23 @@ private:
 
     bool capHasHandler(CapId cid) const
     {
-        return cid < m_sema.caps.size() && !m_sema.caps[cid].methods.empty();
+        return cid == kCapScratch || (cid < m_sema.caps.size() && !m_sema.caps[cid].methods.empty());
     }
 
     static std::string capCType(CapId cid)
     {
+        if (cid == kCapScratch) {
+            return "stria_bump_arena";
+        }
         return "stria_cap_" + std::to_string(cid);
+    }
+
+    static std::string capPtrCType(CapId cid)
+    {
+        if (cid == kCapScratch) {
+            return "stria_bump_arena*";
+        }
+        return "const " + capCType(cid) + "*";
     }
 
     static TypeId normOkType(TypeId okTy)
@@ -756,6 +795,135 @@ private:
               << "STRIA_MAYBE_UNUSED static inline bool stria_str_eq(stria_str a, stria_str b) {\n"
               << "    return a.len == b.len && (a.len == 0 || memcmp(a.data, b.data, a.len) == 0);\n"
               << "}\n\n"
+              << "typedef struct { uint8_t* data; size_t len; size_t cap; } stria_string;\n"
+              << "typedef struct { uint8_t* data; size_t len; size_t cap; } stria_bump_arena;\n"
+              << "typedef struct { uint8_t* data; size_t len; size_t cap; } stria_temp_str;\n\n"
+              << "STRIA_MAYBE_UNUSED static inline stria_string stria_string_new(void) {\n"
+              << "    return (stria_string){ NULL, 0u, 0u };\n"
+              << "}\n"
+              << "STRIA_MAYBE_UNUSED static inline stria_string stria_string_with_capacity(size_t cap) {\n"
+              << "    if (cap == 0u) return (stria_string){ NULL, 0u, 0u };\n"
+              << "    uint8_t* p = (uint8_t*)malloc(cap);\n"
+              << "    if (STRIA_UNLIKELY(!p)) { stria_trap(\"out of memory\"); }\n"
+              << "    return (stria_string){ p, 0u, cap };\n"
+              << "}\n"
+              << "STRIA_MAYBE_UNUSED static inline void stria_string_reserve(stria_string* s, size_t extra) {\n"
+              << "    if (STRIA_UNLIKELY(extra > SIZE_MAX - s->len)) { stria_trap(\"out of memory\"); }\n"
+              << "    size_t need = s->len + extra;\n"
+              << "    if (need <= s->cap) return;\n"
+              << "    size_t next_cap = (s->cap == 0u) ? 16u : s->cap;\n"
+              << "    while (next_cap < need) {\n"
+              << "        if (next_cap > SIZE_MAX / 2u) { next_cap = need; break; }\n"
+              << "        next_cap *= 2u;\n"
+              << "    }\n"
+              << "    uint8_t* np = (uint8_t*)realloc(s->data, next_cap);\n"
+              << "    if (STRIA_UNLIKELY(!np)) { stria_trap(\"out of memory\"); }\n"
+              << "    s->data = np;\n"
+              << "    s->cap = next_cap;\n"
+              << "}\n"
+              << "STRIA_MAYBE_UNUSED static inline void stria_string_push_bytes(stria_string* s, const void* src, "
+                 "size_t n) {\n"
+              << "    if (n == 0u) return;\n"
+              << "    stria_string_reserve(s, n);\n"
+              << "    memcpy(s->data + s->len, src, n);\n"
+              << "    s->len += n;\n"
+              << "}\n"
+              << "STRIA_MAYBE_UNUSED static inline stria_string stria_string_from_str(stria_str src) {\n"
+              << "    stria_string s = stria_string_with_capacity(src.len);\n"
+              << "    if (src.len > 0u) { memcpy(s.data, src.data, src.len); s.len = src.len; }\n"
+              << "    return s;\n"
+              << "}\n"
+              << "STRIA_MAYBE_UNUSED static inline stria_str stria_string_as_str(stria_string s) {\n"
+              << "    return (stria_str){ s.data ? (const char*)s.data : \"\", s.len };\n"
+              << "}\n"
+              << "STRIA_MAYBE_UNUSED static inline bool stria_string_eq(stria_string a, stria_string b) {\n"
+              << "    return a.len == b.len && (a.len == 0u || memcmp(a.data, b.data, a.len) == 0);\n"
+              << "}\n"
+              << "STRIA_MAYBE_UNUSED static inline void stria_string_drop(stria_string* s) {\n"
+              << "    if (!s) return;\n"
+              << "    free(s->data); s->data = NULL; s->len = 0u; s->cap = 0u;\n"
+              << "}\n\n"
+              << "STRIA_MAYBE_UNUSED static inline stria_bump_arena stria_bump_arena_new(size_t cap) {\n"
+              << "    if (cap == 0u) return (stria_bump_arena){ NULL, 0u, 0u };\n"
+              << "    uint8_t* p = (uint8_t*)stria_aligned_alloc64(cap);\n"
+              << "    return (stria_bump_arena){ p, 0u, cap };\n"
+              << "}\n"
+              << "STRIA_MAYBE_UNUSED static inline void stria_bump_arena_drop(stria_bump_arena* a) {\n"
+              << "    if (!a) return;\n"
+              << "    free(a->data); a->data = NULL; a->len = 0u; a->cap = 0u;\n"
+              << "}\n"
+              << "STRIA_MAYBE_UNUSED static inline void* stria_arena_alloc(stria_bump_arena* a, size_t size, size_t "
+                 "align) {\n"
+              << "    if (STRIA_UNLIKELY(!a)) { stria_trap(\"null bump arena\"); }\n"
+              << "    if (size == 0u) return NULL;\n"
+              << "    if (STRIA_UNLIKELY(!a->data || a->len > a->cap)) { stria_trap(\"bump arena out of memory\"); }\n"
+              << "    if (align == 0u) align = 1u;\n"
+              << "    size_t mask = align - 1u;\n"
+              << "    uintptr_t cur = (uintptr_t)a->data + (uintptr_t)a->len;\n"
+              << "    size_t pad = (size_t)((align - (cur & (uintptr_t)mask)) & (uintptr_t)mask);\n"
+              << "    if (STRIA_UNLIKELY(pad > a->cap - a->len)) { stria_trap(\"bump arena out of memory\"); }\n"
+              << "    size_t off = a->len + pad;\n"
+              << "    if (STRIA_UNLIKELY(size > a->cap - off)) { stria_trap(\"bump arena out of memory\"); }\n"
+              << "    a->len = off + size;\n"
+              << "    return a->data + off;\n"
+              << "}\n\n"
+              << "STRIA_MAYBE_UNUSED static inline stria_temp_str stria_temp_str_new(void) {\n"
+              << "    return (stria_temp_str){ NULL, 0u, 0u };\n"
+              << "}\n"
+              << "STRIA_MAYBE_UNUSED static inline void stria_temp_str_push_bytes(stria_bump_arena* a, "
+                 "stria_temp_str* s, const void* src, size_t n) {\n"
+              << "    if (n == 0u) return;\n"
+              << "    if (STRIA_UNLIKELY(n > SIZE_MAX - s->len)) { stria_trap(\"bump arena out of memory\"); }\n"
+              << "    size_t need = s->len + n;\n"
+              << "    if (need > s->cap) {\n"
+              << "        size_t next_cap = (s->cap == 0u) ? 32u : s->cap;\n"
+              << "        while (next_cap < need) {\n"
+              << "            if (next_cap > SIZE_MAX / 2u) { next_cap = need; break; }\n"
+              << "            next_cap *= 2u;\n"
+              << "        }\n"
+              << "        uint8_t* np = (uint8_t*)stria_arena_alloc(a, next_cap, 1u);\n"
+              << "        if (s->len > 0u) memcpy(np, s->data, s->len);\n"
+              << "        s->data = np;\n"
+              << "        s->cap = next_cap;\n"
+              << "    }\n"
+              << "    memcpy(s->data + s->len, src, n);\n"
+              << "    s->len += n;\n"
+              << "}\n"
+              << "STRIA_MAYBE_UNUSED static inline stria_temp_str stria_temp_str_from_str(stria_bump_arena* a, "
+                 "stria_str src) {\n"
+              << "    stria_temp_str s = { NULL, 0u, 0u };\n"
+              << "    if (src.len > 0u) {\n"
+              << "        s.data = (uint8_t*)stria_arena_alloc(a, src.len, 1u);\n"
+              << "        memcpy(s.data, src.data, src.len);\n"
+              << "        s.len = src.len;\n"
+              << "        s.cap = src.len;\n"
+              << "    }\n"
+              << "    return s;\n"
+              << "}\n"
+              << "STRIA_MAYBE_UNUSED static inline stria_str stria_temp_str_as_str(stria_temp_str s) {\n"
+              << "    return (stria_str){ s.data ? (const char*)s.data : \"\", s.len };\n"
+              << "}\n"
+              << "STRIA_MAYBE_UNUSED static inline bool stria_temp_str_eq(stria_temp_str a, stria_temp_str b) {\n"
+              << "    return a.len == b.len && (a.len == 0u || memcmp(a.data, b.data, a.len) == 0);\n"
+              << "}\n\n"
+              << "STRIA_MAYBE_UNUSED static inline size_t stria_fmt_i64(int64_t v, char* buf, size_t cap) {\n"
+              << "    if (cap == 0u) return 0u;\n"
+              << "    int n = snprintf(buf, cap, \"%\" PRId64, v);\n"
+              << "    if (n <= 0) return 0u;\n"
+              << "    return ((size_t)n >= cap) ? (cap - 1u) : (size_t)n;\n"
+              << "}\n"
+              << "STRIA_MAYBE_UNUSED static inline size_t stria_fmt_u64(uint64_t v, char* buf, size_t cap) {\n"
+              << "    if (cap == 0u) return 0u;\n"
+              << "    int n = snprintf(buf, cap, \"%\" PRIu64, v);\n"
+              << "    if (n <= 0) return 0u;\n"
+              << "    return ((size_t)n >= cap) ? (cap - 1u) : (size_t)n;\n"
+              << "}\n"
+              << "STRIA_MAYBE_UNUSED static inline size_t stria_fmt_f64(double v, char* buf, size_t cap) {\n"
+              << "    if (cap == 0u) return 0u;\n"
+              << "    int n = snprintf(buf, cap, \"%.6g\", v);\n"
+              << "    if (n <= 0) return 0u;\n"
+              << "    return ((size_t)n >= cap) ? (cap - 1u) : (size_t)n;\n"
+              << "}\n\n"
               << "STRIA_MAYBE_UNUSED static inline uint64_t stria_bits_read(const uint8_t* bytes, size_t bit_off, "
                  "size_t bit_len) {\n"
               << "    uint64_t out = 0u;\n"
@@ -910,16 +1078,21 @@ private:
             m_out << "STRIA_MAYBE_UNUSED static inline " << s.cty << " stria_wmul_" << s.tag << "(" << s.cty << " a, "
                   << s.cty << " b) { return (" << s.cty << ")((" << s.mulUty << ")(" << s.uty << ")a * (" << s.mulUty
                   << ")(" << s.uty << ")b); }\n";
-            m_out << "STRIA_MAYBE_UNUSED static inline " << s.cty << " stria_sadd_" << s.tag << "(" << s.cty << " a, "
-                  << s.cty << " b) { " << s.cty << " r; if (__builtin_add_overflow(a, b, &r)) return "
-                  << (s.isSigned ? "(b < 0 ? " + std::string(s.minExpr) + " : " + std::string(s.maxExpr) + ")"
-                                 : std::string(s.maxExpr))
-                  << "; return r; }\n";
-            m_out << "STRIA_MAYBE_UNUSED static inline " << s.cty << " stria_ssub_" << s.tag << "(" << s.cty << " a, "
-                  << s.cty << " b) { " << s.cty << " r; if (__builtin_sub_overflow(a, b, &r)) return "
-                  << (s.isSigned ? "(b > 0 ? " + std::string(s.minExpr) + " : " + std::string(s.maxExpr) + ")"
-                                 : std::string(s.minExpr))
-                  << "; return r; }\n";
+            if (s.isSigned) {
+                m_out << "STRIA_MAYBE_UNUSED static inline " << s.cty << " stria_sadd_" << s.tag << "(" << s.cty
+                      << " a, " << s.cty << " b) { " << s.cty << " r; if (__builtin_add_overflow(a, b, &r)) return "
+                      << "(b < 0 ? " << s.minExpr << " : " << s.maxExpr << "); return r; }\n";
+                m_out << "STRIA_MAYBE_UNUSED static inline " << s.cty << " stria_ssub_" << s.tag << "(" << s.cty
+                      << " a, " << s.cty << " b) { " << s.cty << " r; if (__builtin_sub_overflow(a, b, &r)) return "
+                      << "(b > 0 ? " << s.minExpr << " : " << s.maxExpr << "); return r; }\n";
+            } else {
+                m_out << "STRIA_MAYBE_UNUSED static inline " << s.cty << " stria_sadd_" << s.tag << "(" << s.cty
+                      << " a, " << s.cty << " b) { " << s.cty << " r = (" << s.cty << ")((" << s.mulUty << ")a + ("
+                      << s.mulUty << ")b); return (r < a) ? (" << s.cty << ")" << s.maxExpr << " : r; }\n";
+                m_out << "STRIA_MAYBE_UNUSED static inline " << s.cty << " stria_ssub_" << s.tag << "(" << s.cty
+                      << " a, " << s.cty << " b) { return (a > b) ? (" << s.cty << ")((" << s.mulUty << ")a - ("
+                      << s.mulUty << ")b) : (" << s.cty << ")0; }\n";
+            }
             const unsigned mask = s.bits - 1U;
             m_out << "STRIA_MAYBE_UNUSED static inline " << s.cty << " stria_shl_" << s.tag << "(" << s.cty
                   << " a, uint64_t sh) { return (" << s.cty << ")((" << s.mulUty << ")(" << s.uty << ")a << (sh & "
@@ -1066,6 +1239,12 @@ private:
         if (k == TypeKind::SimdVec) {
             indent(m_out, ind);
             m_out << "if (!" << cType(tid) << "_eq(" << aExpr << ", " << bExpr << ")) return false;\n";
+            return;
+        }
+        if (k == TypeKind::Id) {
+            indent(m_out, ind);
+            m_out << "if ((" << aExpr << ").slot != (" << bExpr << ").slot || (" << aExpr << ").gen != (" << bExpr
+                  << ").gen) return false;\n";
             return;
         }
         if (m_sema.types.isEndianInt(tid)) {
@@ -1550,14 +1729,46 @@ private:
             m_out << "};\n\n";
             m_out << "struct " << cType(tid) << " {\n"
                   << "    size_t len;\n"
-                  << "    size_t cap;\n";
+                  << "    size_t cap;\n"
+                  << "    uint64_t epoch;\n"
+                  << "    size_t _alive_count;\n"
+                  << "    uint32_t* _gen;\n"
+                  << "    uint8_t* _alive;\n"
+                  << "    uint32_t* _free;\n"
+                  << "    size_t _free_len;\n"
+                  << "    size_t _free_cap;\n";
             for (const auto& c : t.cols) {
                 m_out << "    " << cType(c.type) << "* c_" << m_strings.view(c.name) << ";\n";
             }
             m_out << "};\n\n";
+            m_out << "struct stria_id_" << tid << " {\n"
+                  << "    uint32_t slot;\n"
+                  << "    uint32_t gen;\n"
+                  << "};\n\n";
         } else if (k == TypeKind::TableRow) {
             emitted.insert(tid);
             emitTypeDefRecursive(m_sema.types.tableRowTarget(tid), emitted);
+        } else if (k == TypeKind::Id) {
+            emitted.insert(tid);
+            emitTypeDefRecursive(m_sema.types.idInfo(tid).tableType, emitted);
+        } else if (k == TypeKind::Vec) {
+            emitted.insert(tid);
+            const TypeId elem = m_sema.types.vecInfo(tid).elem;
+            emitTypeDefRecursive(elem, emitted);
+            m_out << "struct " << cType(tid) << " {\n"
+                  << "    " << cType(elem) << "* data;\n"
+                  << "    size_t len;\n"
+                  << "    size_t cap;\n"
+                  << "};\n\n";
+        } else if (k == TypeKind::TempVec) {
+            emitted.insert(tid);
+            const TypeId elem = m_sema.types.tempVecInfo(tid).elem;
+            emitTypeDefRecursive(elem, emitted);
+            m_out << "struct " << cType(tid) << " {\n"
+                  << "    " << cType(elem) << "* data;\n"
+                  << "    size_t len;\n"
+                  << "    size_t cap;\n"
+                  << "};\n\n";
         } else if (k == TypeKind::Enum) {
             emitted.insert(tid);
             const auto& e = m_sema.types.enumInfo(tid);
@@ -1757,6 +1968,7 @@ private:
             if (k == TypeKind::Table) {
                 m_out << "typedef struct " << cType(tid) << "_row " << cType(tid) << "_row;\n";
                 m_out << "typedef struct " << cType(tid) << " " << cType(tid) << ";\n";
+                m_out << "typedef struct stria_id_" << tid << " stria_id_" << tid << ";\n";
                 anyFwd = true;
             } else if (k == TypeKind::Struct) {
                 const auto& si = m_sema.types.structInfo(tid);
@@ -1771,7 +1983,7 @@ private:
                 }
             } else if (k == TypeKind::Distinct || k == TypeKind::Tuple || k == TypeKind::Option || k == TypeKind::Array
                        || k == TypeKind::ViewSlice || k == TypeKind::ErrorUnion || k == TypeKind::SimdVec
-                       || k == TypeKind::Atomic) {
+                       || k == TypeKind::Atomic || k == TypeKind::Vec || k == TypeKind::TempVec) {
                 m_out << "typedef struct " << cType(tid) << " " << cType(tid) << ";\n";
                 anyFwd = true;
             } else if (k == TypeKind::WeakLock) {
@@ -1798,6 +2010,9 @@ private:
             anyFwd = true;
         }
         for (const auto& cap : m_sema.caps) {
+            if (cap.id == kCapScratch) {
+                continue;
+            }
             const std::string cn = capCType(cap.id);
             m_out << "typedef struct " << cn << " " << cn << ";\n";
             anyFwd = true;
@@ -1820,7 +2035,7 @@ private:
             }
             for (CapId capId : fti.needsCaps) {
                 if (capHasHandler(capId)) {
-                    m_out << ", const " << capCType(capId) << '*';
+                    m_out << ", " << capPtrCType(capId);
                 }
             }
             m_out << ");\n"
@@ -1846,6 +2061,9 @@ private:
 
         // Emit capability handler vtable structs and built-in default handlers.
         for (const auto& cap : m_sema.caps) {
+            if (cap.id == kCapScratch) {
+                continue;
+            }
             const std::string cn = capCType(cap.id);
             m_out << "struct " << cn << " {\n";
             if (cap.methods.empty()) {
@@ -1912,7 +2130,7 @@ private:
                 }
                 for (CapId cid : lam.capturedCaps) {
                     if (capHasHandler(cid)) {
-                        m_out << "    const " << capCType(cid) << "* cap_" << cid << ";\n";
+                        m_out << "    " << capPtrCType(cid) << " cap_" << cid << ";\n";
                     }
                 }
             }
@@ -1937,12 +2155,31 @@ private:
             for (const auto& c : ti.cols) {
                 const std::string cn = "c_" + std::string(m_strings.view(c.name));
                 if (m_sema.types.needsDrop(c.type)) {
-                    m_out << "    if (t->" << cn << ") { for (size_t i = 0; i < t->len; ++i) { " << dropFnName(c.type)
-                          << "(&t->" << cn << "[i]); } }\n";
+                    m_out << "    if (t->" << cn << " && t->_alive) { for (size_t i = 0; i < t->len; ++i) { "
+                          << "if (t->_alive[i]) { " << dropFnName(c.type) << "(&t->" << cn << "[i]); } } }\n";
                 }
                 m_out << "    free(t->" << cn << "); t->" << cn << " = NULL;\n";
             }
-            m_out << "    t->len = 0; t->cap = 0;\n}\n\n";
+            m_out << "    free(t->_gen); t->_gen = NULL;\n"
+                  << "    free(t->_alive); t->_alive = NULL;\n"
+                  << "    free(t->_free); t->_free = NULL;\n"
+                  << "    t->len = 0u; t->cap = 0u; t->_alive_count = 0u; t->_free_len = 0u; t->_free_cap = 0u;\n}\n\n";
+        } else if (k == TypeKind::String) {
+            m_out << "STRIA_MAYBE_UNUSED static inline void " << dropFnName(tid) << "(stria_string* s) {\n"
+                  << "    stria_string_drop(s);\n}\n\n";
+        } else if (k == TypeKind::BumpArena) {
+            m_out << "STRIA_MAYBE_UNUSED static inline void " << dropFnName(tid) << "(stria_bump_arena* a) {\n"
+                  << "    stria_bump_arena_drop(a);\n}\n\n";
+        } else if (k == TypeKind::Vec) {
+            const TypeId elem = m_sema.types.vecInfo(tid).elem;
+            emitDropHelperRecursive(elem, emitted);
+            m_out << "STRIA_MAYBE_UNUSED static inline void " << dropFnName(tid) << "(" << cType(tid) << "* v) {\n"
+                  << "    if (!v) return;\n";
+            if (m_sema.types.needsDrop(elem)) {
+                m_out << "    if (v->data) { for (size_t i = v->len; i-- > 0;) { " << dropFnName(elem)
+                      << "(&v->data[i]); } }\n";
+            }
+            m_out << "    free(v->data); v->data = NULL; v->len = 0u; v->cap = 0u;\n}\n\n";
         } else if (k == TypeKind::TableRow) {
             const auto& ti = m_sema.types.tableInfo(m_sema.types.tableRowTarget(tid));
             for (const auto& c : ti.cols) {
@@ -2103,15 +2340,45 @@ private:
         }
     }
 
+    TypeId findInternedOption(TypeId inner) const
+    {
+        for (TypeId oid : m_sema.types.allOptionTypes()) {
+            if (m_sema.types.optionInfo(oid).inner == inner) {
+                return oid;
+            }
+        }
+        return kErrorType;
+    }
+
+    TypeId findInternedTableRow(TypeId tblTid) const
+    {
+        for (TypeId oid : m_sema.types.allOptionTypes()) {
+            const TypeId inner = m_sema.types.optionInfo(oid).inner;
+            if (m_sema.types.kindOf(inner) == TypeKind::TableRow && m_sema.types.tableRowTarget(inner) == tblTid) {
+                return inner;
+            }
+        }
+        return kErrorType;
+    }
+
     void emitTableHelpers()
     {
         for (TypeId tid : m_sema.types.allTableTypes()) {
             const auto& ti = m_sema.types.tableInfo(tid);
             const std::string tn = cType(tid);
+            const std::string idTn = "stria_id_" + std::to_string(tid);
+
             m_out << "STRIA_MAYBE_UNUSED static inline " << tn << " " << tn << "_new(size_t cap) {\n"
                   << "    " << tn << " t;\n"
-                  << "    t.len = 0;\n"
-                  << "    t.cap = (cap == 0) ? 16u : cap;\n";
+                  << "    t.len = 0u;\n"
+                  << "    t.cap = (cap == 0u) ? 16u : cap;\n"
+                  << "    t.epoch = 0u;\n"
+                  << "    t._alive_count = 0u;\n"
+                  << "    t._gen = (uint32_t*)stria_aligned_alloc64(stria_checked_mul_size(t.cap, sizeof(uint32_t)));\n"
+                  << "    t._alive = (uint8_t*)stria_aligned_alloc64(t.cap);\n"
+                  << "    t._free = NULL;\n"
+                  << "    t._free_len = 0u;\n"
+                  << "    t._free_cap = 0u;\n";
             for (const auto& c : ti.cols) {
                 const std::string cn = "c_" + std::string(m_strings.view(c.name));
                 m_out << "    t." << cn << " = (" << cType(c.type)
@@ -2119,23 +2386,36 @@ private:
             }
             m_out << "    return t;\n}\n\n";
 
-            m_out << "STRIA_MAYBE_UNUSED static inline size_t " << tn << "_push(" << tn << "* t, " << tn
-                  << "_row row) {\n"
-                  << "    if (t->len == t->cap) {\n"
-                  << "        if (t->cap > SIZE_MAX / 2u) { stria_trap(\"out of memory\"); }\n"
-                  << "        size_t next_cap = (t->cap == 0) ? 16u : t->cap * 2u;\n";
+            m_out << "STRIA_MAYBE_UNUSED static inline void " << tn << "_grow(" << tn << "* t) {\n"
+                  << "    if (t->cap > SIZE_MAX / 2u) { stria_trap(\"out of memory\"); }\n"
+                  << "    size_t next_cap = (t->cap == 0u) ? 16u : t->cap * 2u;\n"
+                  << "    uint32_t* ng = (uint32_t*)stria_aligned_alloc64(stria_checked_mul_size(next_cap, "
+                     "sizeof(uint32_t)));\n"
+                  << "    if (t->len > 0u && t->_gen) memcpy(ng, t->_gen, stria_checked_mul_size(t->len, "
+                     "sizeof(uint32_t)));\n"
+                  << "    free(t->_gen); t->_gen = ng;\n"
+                  << "    uint8_t* na = (uint8_t*)stria_aligned_alloc64(next_cap);\n"
+                  << "    if (t->len > 0u && t->_alive) memcpy(na, t->_alive, t->len);\n"
+                  << "    free(t->_alive); t->_alive = na;\n";
             for (const auto& c : ti.cols) {
                 const std::string cn = "c_" + std::string(m_strings.view(c.name));
-                m_out << "        " << cType(c.type) << "* nc_" << m_strings.view(c.name) << " = (" << cType(c.type)
+                m_out << "    " << cType(c.type) << "* nc_" << m_strings.view(c.name) << " = (" << cType(c.type)
                       << "*)stria_aligned_alloc64(stria_checked_mul_size(next_cap, sizeof(" << cType(c.type) << ")));\n"
-                      << "        if (t->len > 0) memcpy(nc_" << m_strings.view(c.name) << ", t->" << cn
+                      << "    if (t->len > 0u && t->" << cn << ") memcpy(nc_" << m_strings.view(c.name) << ", t->" << cn
                       << ", stria_checked_mul_size(t->len, sizeof(" << cType(c.type) << ")));\n"
-                      << "        free(t->" << cn << ");\n"
-                      << "        t->" << cn << " = nc_" << m_strings.view(c.name) << ";\n";
+                      << "    free(t->" << cn << ");\n"
+                      << "    t->" << cn << " = nc_" << m_strings.view(c.name) << ";\n";
             }
-            m_out << "        t->cap = next_cap;\n"
-                  << "    }\n"
-                  << "    size_t idx = t->len++;\n";
+            m_out << "    t->cap = next_cap;\n}\n\n";
+
+            m_out << "STRIA_MAYBE_UNUSED static inline size_t " << tn << "_push(" << tn << "* t, " << tn
+                  << "_row row) {\n"
+                  << "    if (t->len == t->cap) { " << tn << "_grow(t); }\n"
+                  << "    size_t idx = t->len++;\n"
+                  << "    t->_gen[idx] = 1u;\n"
+                  << "    t->_alive[idx] = 1u;\n"
+                  << "    t->_alive_count++;\n"
+                  << "    t->epoch++;\n";
             if (ti.cols.empty()) {
                 m_out << "    (void)row;\n";
             }
@@ -2144,7 +2424,192 @@ private:
                 m_out << "    t->" << cn << "[idx] = row." << cn << ";\n";
             }
             m_out << "    return idx;\n}\n\n";
+
+            m_out << "STRIA_MAYBE_UNUSED static inline " << idTn << " " << tn << "_insert(" << tn << "* t, " << tn
+                  << "_row row) {\n"
+                  << "    size_t idx = 0u;\n"
+                  << "    uint32_t gen = 1u;\n"
+                  << "    if (t->_free_len > 0u) {\n"
+                  << "        idx = (size_t)t->_free[--t->_free_len];\n"
+                  << "        gen = t->_gen[idx];\n"
+                  << "    } else {\n"
+                  << "        if (STRIA_UNLIKELY(t->len >= (size_t)UINT32_MAX)) { stria_trap(\"table slot limit "
+                     "exceeded\"); }\n"
+                  << "        if (t->len == t->cap) { " << tn << "_grow(t); }\n"
+                  << "        idx = t->len++;\n"
+                  << "        t->_gen[idx] = 1u;\n"
+                  << "        gen = 1u;\n"
+                  << "    }\n"
+                  << "    t->_alive[idx] = 1u;\n"
+                  << "    t->_alive_count++;\n"
+                  << "    t->epoch++;\n";
+            if (ti.cols.empty()) {
+                m_out << "    (void)row;\n";
+            }
+            for (const auto& c : ti.cols) {
+                const std::string cn = "c_" + std::string(m_strings.view(c.name));
+                m_out << "    t->" << cn << "[idx] = row." << cn << ";\n";
+            }
+            m_out << "    return (" << idTn << "){ (uint32_t)idx, gen };\n}\n\n";
+
+            m_out << "STRIA_MAYBE_UNUSED static inline bool " << tn << "_is_alive(const " << tn << "* t, " << idTn
+                  << " id) {\n"
+                  << "    if (!t || id.gen == 0u || (size_t)id.slot >= t->len || !t->_alive || !t->_gen) return "
+                     "false;\n"
+                  << "    return t->_alive[id.slot] != 0u && t->_gen[id.slot] == id.gen;\n"
+                  << "}\n\n";
+
+            m_out << "STRIA_MAYBE_UNUSED static inline bool " << tn << "_remove(" << tn << "* t, " << idTn << " id) {\n"
+                  << "    if (!" << tn << "_is_alive(t, id)) return false;\n"
+                  << "    size_t idx = (size_t)id.slot;\n";
+            for (const auto& c : ti.cols) {
+                const std::string cn = "c_" + std::string(m_strings.view(c.name));
+                if (m_sema.types.needsDrop(c.type)) {
+                    m_out << "    " << dropFnName(c.type) << "(&t->" << cn << "[idx]);\n";
+                }
+            }
+            m_out << "    t->_alive[idx] = 0u;\n"
+                  << "    if (t->_alive_count > 0u) t->_alive_count--;\n"
+                  << "    t->epoch++;\n"
+                  << "    if (t->_gen[idx] < UINT32_MAX) {\n"
+                  << "        t->_gen[idx] += 1u;\n"
+                  << "        if (t->_free_len == t->_free_cap) {\n"
+                  << "            if (t->_free_cap > SIZE_MAX / 2u) { stria_trap(\"out of memory\"); }\n"
+                  << "            size_t nc = (t->_free_cap == 0u) ? 16u : t->_free_cap * 2u;\n"
+                  << "            uint32_t* nf = (uint32_t*)realloc(t->_free, stria_checked_mul_size(nc, "
+                     "sizeof(uint32_t)));\n"
+                  << "            if (STRIA_UNLIKELY(!nf)) { stria_trap(\"out of memory\"); }\n"
+                  << "            t->_free = nf;\n"
+                  << "            t->_free_cap = nc;\n"
+                  << "        }\n"
+                  << "        t->_free[t->_free_len++] = (uint32_t)idx;\n"
+                  << "    }\n"
+                  << "    return true;\n}\n\n";
+
+            const TypeId rowTy = findInternedTableRow(tid);
+            const TypeId optRowTy = (rowTy != kErrorType) ? findInternedOption(rowTy) : kErrorType;
+            if (optRowTy != kErrorType) {
+                const std::string optCn = cType(optRowTy);
+                m_out << "STRIA_MAYBE_UNUSED static inline " << optCn << " " << tn << "_get(const " << tn << "* t, "
+                      << idTn << " id) {\n"
+                      << "    " << optCn << " res;\n"
+                      << "    memset(&res, 0, sizeof(res));\n"
+                      << "    if (!" << tn << "_is_alive(t, id)) return res;\n"
+                      << "    res.has_value = true;\n";
+                for (const auto& c : ti.cols) {
+                    const std::string cn = "c_" + std::string(m_strings.view(c.name));
+                    m_out << "    res.value." << cn << " = t->" << cn << "[id.slot];\n";
+                }
+                m_out << "    return res;\n}\n\n";
+            }
         }
+    }
+
+    void emitContainerHelpers()
+    {
+        for (TypeId tid : m_sema.types.allVecTypes()) {
+            const TypeId elem = m_sema.types.vecInfo(tid).elem;
+            const std::string vn = cType(tid);
+            const std::string en = cType(elem);
+            m_out << "STRIA_MAYBE_UNUSED static inline " << vn << " " << vn << "_new(void) {\n"
+                  << "    return (" << vn << "){ NULL, 0u, 0u };\n}\n"
+                  << "STRIA_MAYBE_UNUSED static inline " << vn << " " << vn << "_with_capacity(size_t cap) {\n"
+                  << "    if (cap == 0u) return (" << vn << "){ NULL, 0u, 0u };\n"
+                  << "    " << en << "* p = (" << en << "*)malloc(stria_checked_mul_size(cap, sizeof(" << en << ")));\n"
+                  << "    if (STRIA_UNLIKELY(!p)) { stria_trap(\"out of memory\"); }\n"
+                  << "    return (" << vn << "){ p, 0u, cap };\n}\n"
+                  << "STRIA_MAYBE_UNUSED static inline void " << vn << "_reserve(" << vn << "* v, size_t extra) {\n"
+                  << "    if (STRIA_UNLIKELY(extra > SIZE_MAX - v->len)) { stria_trap(\"out of memory\"); }\n"
+                  << "    size_t need = v->len + extra;\n"
+                  << "    if (need <= v->cap) return;\n"
+                  << "    size_t next_cap = (v->cap == 0u) ? 8u : v->cap;\n"
+                  << "    while (next_cap < need) {\n"
+                  << "        if (next_cap > SIZE_MAX / 2u) { next_cap = need; break; }\n"
+                  << "        next_cap *= 2u;\n"
+                  << "    }\n"
+                  << "    " << en << "* np = (" << en << "*)realloc(v->data, stria_checked_mul_size(next_cap, sizeof("
+                  << en << ")));\n"
+                  << "    if (STRIA_UNLIKELY(!np)) { stria_trap(\"out of memory\"); }\n"
+                  << "    v->data = np;\n"
+                  << "    v->cap = next_cap;\n}\n"
+                  << "STRIA_MAYBE_UNUSED static inline void " << vn << "_push(" << vn << "* v, " << en << " val) {\n"
+                  << "    if (v->len == v->cap) { " << vn << "_reserve(v, 1u); }\n"
+                  << "    v->data[v->len++] = val;\n}\n"
+                  << "STRIA_MAYBE_UNUSED static inline void " << vn << "_clear(" << vn << "* v) {\n";
+            if (m_sema.types.needsDrop(elem)) {
+                m_out << "    if (v->data) { for (size_t i = v->len; i-- > 0;) { " << dropFnName(elem)
+                      << "(&v->data[i]); } }\n";
+            }
+            m_out << "    v->len = 0u;\n}\n";
+            const TypeId optElem = findInternedOption(elem);
+            if (optElem != kErrorType) {
+                const std::string optCn = cType(optElem);
+                m_out << "STRIA_MAYBE_UNUSED static inline " << optCn << " " << vn << "_pop(" << vn << "* v) {\n"
+                      << "    " << optCn << " res;\n"
+                      << "    memset(&res, 0, sizeof(res));\n"
+                      << "    if (v->len == 0u) return res;\n"
+                      << "    res.has_value = true;\n"
+                      << "    res.value = v->data[--v->len];\n"
+                      << "    return res;\n}\n";
+            }
+            if (m_sema.types.isPlain(elem)) {
+                m_out << "STRIA_MAYBE_UNUSED static inline void " << vn << "_resize(" << vn << "* v, size_t new_len, "
+                      << en << " fill) {\n"
+                      << "    if (new_len > v->len) {\n"
+                      << "        " << vn << "_reserve(v, new_len - v->len);\n"
+                      << "        for (size_t i = v->len; i < new_len; ++i) { v->data[i] = fill; }\n"
+                      << "    }\n"
+                      << "    v->len = new_len;\n}\n"
+                      << "STRIA_MAYBE_UNUSED static inline void " << vn << "_extend_from_ptr(" << vn << "* v, const "
+                      << en << "* src, size_t n) {\n"
+                      << "    if (n == 0u) return;\n"
+                      << "    " << vn << "_reserve(v, n);\n"
+                      << "    memcpy(v->data + v->len, src, stria_checked_mul_size(n, sizeof(" << en << ")));\n"
+                      << "    v->len += n;\n}\n";
+            }
+            m_out << "\n";
+        }
+        for (TypeId tid : m_sema.types.allTempVecTypes()) {
+            const TypeId elem = m_sema.types.tempVecInfo(tid).elem;
+            const std::string vn = cType(tid);
+            const std::string en = cType(elem);
+            m_out << "STRIA_MAYBE_UNUSED static inline " << vn << " " << vn << "_new(void) {\n"
+                  << "    return (" << vn << "){ NULL, 0u, 0u };\n}\n"
+                  << "STRIA_MAYBE_UNUSED static inline " << vn << " " << vn
+                  << "_with_capacity(stria_bump_arena* a, size_t cap) {\n"
+                  << "    if (cap == 0u) return (" << vn << "){ NULL, 0u, 0u };\n"
+                  << "    " << en << "* p = (" << en << "*)stria_arena_alloc(a, stria_checked_mul_size(cap, sizeof("
+                  << en << ")), _Alignof(" << en << "));\n"
+                  << "    return (" << vn << "){ p, 0u, cap };\n}\n"
+                  << "STRIA_MAYBE_UNUSED static inline void " << vn << "_push(stria_bump_arena* a, " << vn << "* v, "
+                  << en << " val) {\n"
+                  << "    if (v->len == v->cap) {\n"
+                  << "        if (v->cap > SIZE_MAX / 2u) { stria_trap(\"bump arena out of memory\"); }\n"
+                  << "        size_t next_cap = (v->cap == 0u) ? 8u : v->cap * 2u;\n"
+                  << "        " << en << "* np = (" << en
+                  << "*)stria_arena_alloc(a, stria_checked_mul_size(next_cap, sizeof(" << en << ")), _Alignof(" << en
+                  << "));\n"
+                  << "        if (v->len > 0u) memcpy(np, v->data, stria_checked_mul_size(v->len, sizeof(" << en
+                  << ")));\n"
+                  << "        v->data = np;\n"
+                  << "        v->cap = next_cap;\n"
+                  << "    }\n"
+                  << "    v->data[v->len++] = val;\n}\n\n";
+        }
+    }
+
+    std::string formatFloatConstLiteral(double val, TypeId ty) const
+    {
+        char buf[64];
+        std::snprintf(buf, sizeof(buf), "%.17g", val);
+        std::string s(buf);
+        if (s.find('.') == std::string::npos && s.find('e') == std::string::npos && s.find('E') == std::string::npos) {
+            s += ".0";
+        }
+        if (ty == kF32Type) {
+            return "((float)(" + s + "))";
+        }
+        return "((double)(" + s + "))";
     }
 
     std::string formatFoldedConst(const ConstValue& cv, TypeId ty) const
@@ -2153,13 +2618,180 @@ private:
         case ConstValue::Kind::Bool:
             return cv.boolVal ? "true" : "false";
         case ConstValue::Kind::Signed:
+            if (m_sema.types.isEndianInt(ty)) {
+                const uint32_t bytes = m_sema.types.endianByteWidth(ty);
+                const bool big = m_sema.types.isEndianBig(ty);
+                const uint64_t u = static_cast<uint64_t>(cv.signedVal);
+                std::string out = "{ { ";
+                for (uint32_t b = 0; b < bytes; ++b) {
+                    if (b > 0) {
+                        out += ", ";
+                    }
+                    const unsigned shift = (big ? (bytes - 1u - b) : b) * 8u;
+                    out += std::to_string((u >> shift) & 0xFFu) + "u";
+                }
+                out += " } }";
+                return out;
+            }
             return formatSignedConstLiteral(cv.signedVal, ty);
         case ConstValue::Kind::Unsigned: {
+            if (m_sema.types.isEndianInt(ty)) {
+                const uint32_t bytes = m_sema.types.endianByteWidth(ty);
+                const bool big = m_sema.types.isEndianBig(ty);
+                const uint64_t u = cv.unsignedVal;
+                std::string out = "{ { ";
+                for (uint32_t b = 0; b < bytes; ++b) {
+                    if (b > 0) {
+                        out += ", ";
+                    }
+                    const unsigned shift = (big ? (bytes - 1u - b) : b) * 8u;
+                    out += std::to_string((u >> shift) & 0xFFu) + "u";
+                }
+                out += " } }";
+                return out;
+            }
             uint64_t val = cv.unsignedVal;
             if (m_sema.types.isBitUInt(ty)) {
                 val &= (1ULL << m_sema.types.bitUIntBits(ty)) - 1ULL;
             }
             return "((" + cType(ty) + ")" + std::to_string(val) + "ULL)";
+        }
+        case ConstValue::Kind::Float:
+            return formatFloatConstLiteral(cv.floatVal, ty);
+        case ConstValue::Kind::Str:
+            if (ty == kCStrType) {
+                return cStringLiteral(cv.strVal);
+            }
+            return "{ " + cStringLiteral(cv.strVal) + ", " + std::to_string(cv.strVal.size()) + "u }";
+        case ConstValue::Kind::IdNull:
+            return "{ .slot = 0u, .gen = 0u }";
+        case ConstValue::Kind::Zeroed: {
+            if (ty == kUnitType) {
+                return "{ 0 }";
+            }
+            if (ty == kBoolType) {
+                return "false";
+            }
+            if (m_sema.types.isFloat(ty)) {
+                return (ty == kF32Type) ? "0.0f" : "0.0";
+            }
+            if (m_sema.types.isInt(ty) || m_sema.types.isBitUInt(ty) || m_sema.types.kindOf(ty) == TypeKind::CPtr) {
+                return "((" + cType(ty) + ")0)";
+            }
+            if (m_sema.types.kindOf(ty) == TypeKind::Enum && m_sema.types.enumInfo(ty).isOpenExternC) {
+                return "((" + cType(ty) + ")0)";
+            }
+            return "{ 0 }";
+        }
+        case ConstValue::Kind::Distinct: {
+            const TypeId und = m_sema.types.distinctInfo(ty).underlying;
+            if (cv.elements.empty()) {
+                return "{ 0 }";
+            }
+            return "{ .v = " + formatFoldedConst(cv.elements[0], und) + " }";
+        }
+        case ConstValue::Kind::Option: {
+            const TypeId inner = m_sema.types.optionInfo(ty).inner;
+            if (!cv.boolVal || cv.elements.empty()) {
+                return "{ .has_value = false }";
+            }
+            return "{ .has_value = true, .value = " + formatFoldedConst(cv.elements[0], inner) + " }";
+        }
+        case ConstValue::Kind::Enum: {
+            const auto& ei = m_sema.types.enumInfo(ty);
+            if (ei.isOpenExternC) {
+                const int64_t val =
+                    (cv.unsignedVal < ei.variants.size()) ? ei.variants[static_cast<size_t>(cv.unsignedVal)].value : 0;
+                return "((" + cType(ty) + ")(" + std::to_string(val) + "LL))";
+            }
+            std::string out = "{ .tag = " + std::to_string(cv.unsignedVal) + "u";
+            if (!cv.elements.empty() && cv.unsignedVal < ei.variants.size()) {
+                const auto& var = ei.variants[static_cast<size_t>(cv.unsignedVal)];
+                out += ", .u = { .v" + std::to_string(cv.unsignedVal) + " = { ";
+                for (size_t j = 0; j < cv.elements.size() && j < var.payloads.size(); ++j) {
+                    if (j > 0) {
+                        out += ", ";
+                    }
+                    out += ".p" + std::to_string(j) + " = " + formatFoldedConst(cv.elements[j], var.payloads[j]);
+                }
+                out += " } }";
+            }
+            out += " }";
+            return out;
+        }
+        case ConstValue::Kind::Array: {
+            const auto& ai = m_sema.types.arrayInfo(ty);
+            if (cv.elements.empty()) {
+                return "{ .data = { 0 } }";
+            }
+            std::string out = "{ .data = { ";
+            for (size_t i = 0; i < cv.elements.size(); ++i) {
+                if (i > 0) {
+                    out += ", ";
+                }
+                out += formatFoldedConst(cv.elements[i], ai.elem);
+            }
+            out += " } }";
+            return out;
+        }
+        case ConstValue::Kind::Tuple: {
+            if (ty == kUnitType) {
+                return "{ 0 }";
+            }
+            const auto& ti = m_sema.types.tupleInfo(ty);
+            if (cv.elements.empty()) {
+                return "{ 0 }";
+            }
+            std::string out = "{ ";
+            for (size_t i = 0; i < cv.elements.size() && i < ti.elems.size(); ++i) {
+                if (i > 0) {
+                    out += ", ";
+                }
+                out += ".f" + std::to_string(i) + " = " + formatFoldedConst(cv.elements[i], ti.elems[i]);
+            }
+            out += " }";
+            return out;
+        }
+        case ConstValue::Kind::Struct: {
+            const auto& si = m_sema.types.structInfo(ty);
+            if (si.fields.empty()) {
+                return "{ ._empty = 0u }";
+            }
+            const std::string pfx = structFieldPrefix(ty);
+            std::string out = "{ ";
+            for (size_t i = 0; i < si.fields.size() && i < cv.elements.size(); ++i) {
+                if (i > 0) {
+                    out += ", ";
+                }
+                out += "." + pfx + std::string(m_strings.view(si.fields[i].name)) + " = ";
+                if (isStridedStd140Field(ty, si.fields[i].name)) {
+                    TypeId arrTy = si.fields[i].type;
+                    const ConstValue* arrCv = &cv.elements[i];
+                    while (m_sema.types.kindOf(arrTy) == TypeKind::Distinct) {
+                        arrTy = m_sema.types.distinctInfo(arrTy).underlying;
+                        if (arrCv->kind == ConstValue::Kind::Distinct && !arrCv->elements.empty()) {
+                            arrCv = &arrCv->elements[0];
+                        }
+                    }
+                    const TypeId elemTy = m_sema.types.arrayInfo(arrTy).elem;
+                    if (arrCv->kind == ConstValue::Kind::Zeroed || arrCv->elements.empty()) {
+                        out += "{ { 0 } }";
+                    } else {
+                        out += "{ ";
+                        for (size_t j = 0; j < arrCv->elements.size(); ++j) {
+                            if (j > 0) {
+                                out += ", ";
+                            }
+                            out += "{ .v = " + formatFoldedConst(arrCv->elements[j], elemTy) + " }";
+                        }
+                        out += " }";
+                    }
+                } else {
+                    out += formatFoldedConst(cv.elements[i], si.fields[i].type);
+                }
+            }
+            out += " }";
+            return out;
         }
         default:
             return "0";
@@ -2497,6 +3129,9 @@ private:
             dst << cType(p.type);
             if (passParamByPtr(p.type, p.mode)) {
                 dst << '*';
+                if (p.mode == ParamMode::Inout && !m_sema.types.isInteriorMut(p.type)) {
+                    dst << " restrict";
+                }
             }
             dst << ' ' << localCName(p.localId);
             wroteAny = true;
@@ -2508,7 +3143,7 @@ private:
             if (wroteAny) {
                 dst << ", ";
             }
-            dst << "const " << capCType(cid) << "* _cap_" << cid;
+            dst << capPtrCType(cid) << " _cap_" << cid;
             wroteAny = true;
         }
         if (!wroteAny) {
@@ -2525,12 +3160,15 @@ private:
             dst << ", " << cType(p.type);
             if (passParamByPtr(p.type, p.mode)) {
                 dst << '*';
+                if (p.mode == ParamMode::Inout && !m_sema.types.isInteriorMut(p.type)) {
+                    dst << " restrict";
+                }
             }
             dst << ' ' << localCName(p.localId);
         }
         for (CapId cid : lam.needsCaps) {
             if (capHasHandler(cid)) {
-                dst << ", const " << capCType(cid) << "* _cap_" << cid;
+                dst << ", " << capPtrCType(cid) << " _cap_" << cid;
             }
         }
         dst << ')';
@@ -2639,12 +3277,15 @@ private:
                 m_out << ", " << cType(fn.params[i].type);
                 if (passParamByPtr(fn.params[i].type, fn.params[i].mode)) {
                     m_out << '*';
+                    if (fn.params[i].mode == ParamMode::Inout && !m_sema.types.isInteriorMut(fn.params[i].type)) {
+                        m_out << " restrict";
+                    }
                 }
                 m_out << " _p" << i;
             }
             for (CapId cid : fn.needsCaps) {
                 if (capHasHandler(cid)) {
-                    m_out << ", const " << capCType(cid) << "* _cap_" << cid;
+                    m_out << ", " << capPtrCType(cid) << " _cap_" << cid;
                 }
             }
             m_out << ") {\n    (void)_env;\n";
@@ -2767,7 +3408,7 @@ private:
             }
             for (CapId cid : fti.needsCaps) {
                 if (capHasHandler(cid)) {
-                    m_out << "    const " << capCType(cid) << "* cap_" << cid << ";\n";
+                    m_out << "    " << capPtrCType(cid) << " cap_" << cid << ";\n";
                 }
             }
             m_out << "} stria_spawn_ctx_" << spawnIdx << ";\n";
@@ -2814,13 +3455,14 @@ private:
                   << "    size_t end;\n";
             for (CapId cid : fti.needsCaps) {
                 if (capHasHandler(cid)) {
-                    m_out << "    const " << capCType(cid) << "* cap_" << cid << ";\n";
+                    m_out << "    " << capPtrCType(cid) << " cap_" << cid << ";\n";
                 }
             }
             m_out << "} stria_pareach_chunk_" << eachIdx << ";\n"
                   << "STRIA_MAYBE_UNUSED static void* stria_pareach_worker_" << eachIdx << "(void* _arg) {\n"
                   << "    stria_pareach_chunk_" << eachIdx << "* _ch = (stria_pareach_chunk_" << eachIdx << "*)_arg;\n"
                   << "    for (size_t _i = _ch->start; _i < _ch->end; ++_i) {\n"
+                  << "        if (!_ch->tbl->_alive || !_ch->tbl->_alive[_i]) continue;\n"
                   << "        _ch->fn.call(_ch->fn.env, _i";
             for (const auto& col : te.cols) {
                 const auto& cinfo = ti.cols[col.colIndex];
@@ -3405,10 +4047,20 @@ private:
             return;
         }
         const auto& fn = m_sema.fns[m_sema.entryMainFnIdx];
-        if (!fn.hasBody || !fn.params.empty()) {
+        if (!fn.hasBody) {
+            return;
+        }
+        const bool hasArgsParam =
+            (fn.params.size() == 1 && m_sema.types.kindOf(fn.params[0].type) == TypeKind::ViewSlice
+             && !m_sema.types.viewSliceInfo(fn.params[0].type).isMut
+             && m_sema.types.viewSliceInfo(fn.params[0].type).elem == kStrType);
+        if (!fn.params.empty() && !hasArgsParam) {
             return;
         }
         std::string mainArgs;
+        if (hasArgsParam) {
+            mainArgs = "_stria_args";
+        }
         for (CapId cid : fn.needsCaps) {
             if (!capHasHandler(cid)) {
                 continue;
@@ -3423,7 +4075,26 @@ private:
             }
         }
         const std::string mainCall = fnCName(m_sema.entryMainFnIdx) + "(" + mainArgs + ")";
-        m_out << "int main(void) {\n";
+        if (hasArgsParam) {
+            m_out << "int main(int argc, char** argv) {\n"
+                  << "    stria_str _args_stack[64];\n"
+                  << "    size_t _argc = (argc > 0) ? (size_t)argc : 0u;\n"
+                  << "    stria_str* _args_buf = _args_stack;\n"
+                  << "    bool _args_heap = false;\n"
+                  << "    if (_argc > 64u) {\n"
+                  << "        _args_buf = (stria_str*)malloc(stria_checked_mul_size(_argc, sizeof(stria_str)));\n"
+                  << "        if (STRIA_UNLIKELY(!_args_buf)) { stria_trap(\"out of memory\"); }\n"
+                  << "        _args_heap = true;\n"
+                  << "    }\n"
+                  << "    for (size_t _i = 0u; _i < _argc; ++_i) {\n"
+                  << "        const char* _s = (argv && argv[_i]) ? argv[_i] : \"\";\n"
+                  << "        _args_buf[_i] = (stria_str){ _s, strlen(_s) };\n"
+                  << "    }\n"
+                  << "    " << cType(fn.params[0].type) << " _stria_args = { _args_buf, _argc };\n";
+        } else {
+            m_out << "int main(void) {\n";
+        }
+        m_out << "    int _main_rc = 0;\n";
         if (fn.errorType != kErrorType) {
             const std::string resTy = resultCType(fn.returnType, fn.errorType);
             m_out << "    " << resTy << " _main_res = " << mainCall << ";\n"
@@ -3433,19 +4104,23 @@ private:
             if (m_sema.types.needsDrop(fn.errorType)) {
                 m_out << "        " << dropFnName(fn.errorType) << "(&_main_res.u.err);\n";
             }
-            m_out << "        return 1;\n"
-                  << "    }\n";
+            m_out << "        _main_rc = 1;\n"
+                  << "    } else {\n";
             if (fn.returnType == kUnitType) {
-                m_out << "    return 0;\n";
+                m_out << "        _main_rc = 0;\n";
             } else {
-                m_out << "    return (int)_main_res.u.ok;\n";
+                m_out << "        _main_rc = (int)_main_res.u.ok;\n";
             }
+            m_out << "    }\n";
         } else if (fn.returnType == kUnitType) {
-            m_out << "    " << mainCall << ";\n    return 0;\n";
+            m_out << "    " << mainCall << ";\n";
         } else {
-            m_out << "    return (int)" << mainCall << ";\n";
+            m_out << "    _main_rc = (int)" << mainCall << ";\n";
         }
-        m_out << "}\n";
+        if (hasArgsParam) {
+            m_out << "    if (_args_heap) { free(_args_buf); }\n";
+        }
+        m_out << "    return _main_rc;\n}\n";
     }
 
     static void indent(std::ostringstream& out, uint32_t level)
@@ -3516,6 +4191,9 @@ private:
                 } else if (!item.scopeFinishVar.empty()) {
                     indent(out, ind);
                     out << "stria_scope_finish(&" << item.scopeFinishVar << ");\n";
+                } else if (!item.arenaRestorePtr.empty()) {
+                    indent(out, ind);
+                    out << item.arenaRestorePtr << "->len = " << item.arenaRestoreMark << ";\n";
                 } else if (item.isDropEnv) {
                     indent(out, ind);
                     out << "stria_env_drop_" << item.dropEnvLamId << "(&" << item.dropTmpName << ");\n";
@@ -3672,6 +4350,7 @@ private:
             indent(out, ind);
             out << "{\n";
             std::vector<std::pair<CapId, std::string>> stagedCaps;
+            std::vector<std::pair<std::string, std::string>> scratchRestores;
             bool diverged = false;
             for (uint32_t i = 0; i < bc; ++i) {
                 const NodeId bind = listItem(bs, i);
@@ -3680,6 +4359,24 @@ private:
                 }
                 const CapId cid = m_sema.nodeTargets[bind];
                 const NodeId valNode = m_ast.a[bind];
+                if (cid == kCapScratch) {
+                    const std::string arenaPlace = emitPlace(valNode, out, ind + 1);
+                    if (m_sema.nodeTypes[valNode] == kNeverType || arenaPlace.empty()) {
+                        diverged = true;
+                        break;
+                    }
+                    const std::string ptrVar = freshTmp();
+                    const std::string markVar = freshTmp();
+                    indent(out, ind + 1);
+                    out << "stria_bump_arena* " << ptrVar << " = &(" << arenaPlace << ");\n";
+                    indent(out, ind + 1);
+                    out << "size_t " << markVar << " = " << ptrVar << "->len;\n";
+                    indent(out, ind + 1);
+                    out << "(void)" << ptrVar << "; (void)" << markVar << ";\n";
+                    stagedCaps.emplace_back(cid, ptrVar);
+                    scratchRestores.emplace_back(ptrVar, markVar);
+                    continue;
+                }
                 const std::string hv = emitExpr(valNode, out, ind + 1);
                 if (m_sema.nodeTypes[valNode] == kNeverType || hv.empty()) {
                     diverged = true;
@@ -3704,11 +4401,20 @@ private:
                 for (const auto& [cid, ptrVar] : stagedCaps) {
                     m_capVarNames[cid] = ptrVar;
                 }
-                const std::string bv = emitBlock(body, hasVal, out, ind + 1);
-                if (hasVal && m_sema.nodeTypes[body] != kNeverType && !bv.empty()) {
-                    indent(out, ind + 1);
-                    out << resTmp << " = " << bv << ";\n";
+                m_scopes.emplace_back();
+                const size_t withDepth = m_scopes.size() - 1;
+                for (const auto& [ptrVar, markVar] : scratchRestores) {
+                    m_scopes.back().push_back(CleanupItem::makeArenaRestore(ptrVar, markVar));
                 }
+                const std::string bv = emitBlock(body, hasVal, out, ind + 1);
+                if (m_sema.nodeTypes[body] != kNeverType) {
+                    if (hasVal && !bv.empty()) {
+                        indent(out, ind + 1);
+                        out << resTmp << " = " << bv << ";\n";
+                    }
+                    emitCleanupsRange(out, withDepth, ind + 1);
+                }
+                m_scopes.pop_back();
             }
             indent(out, ind);
             out << "}\n";
@@ -4023,7 +4729,47 @@ private:
             std::string lenExpr;
             std::string elemPtrExpr;
             std::string elemValExpr;
-            if (isInoutFor && ik == TypeKind::Array) {
+            std::string aliveExpr;
+            bool pushedIterDrop = false;
+            if (m_sema.nodeTargetKinds[iter] == TargetKind::TableColField) {
+                const NodeId colAccess = m_ast.a[iter];
+                const NodeId tblNode = m_ast.a[colAccess];
+                const TypeId tblTy = m_sema.nodeTypes[tblNode];
+                const std::string colName = "c_" + std::string(m_strings.view(m_ast.names[iter]));
+                if (isPlaceExpr(tblNode)) {
+                    const std::string place = emitPlace(tblNode, out, ind + 1, /*isReadOnly=*/!isInoutFor);
+                    if (tblTy == kNeverType || place.empty()) {
+                        indent(out, ind);
+                        out << "}\n";
+                        return;
+                    }
+                    const bool useConst = !isInoutFor && !m_sema.types.isInteriorMut(tblTy);
+                    indent(out, ind + 1);
+                    out << (useConst ? "const " : "") << cType(tblTy) << "* " << cTmp << " = &(" << place << ");\n";
+                    lenExpr = cTmp + "->len";
+                    elemPtrExpr = "&" + cTmp + "->" + colName + "[" + iv + "]";
+                    elemValExpr = cTmp + "->" + colName + "[" + iv + "]";
+                    aliveExpr = cTmp + "->_alive[" + iv + "]";
+                } else {
+                    const std::string tblVal = emitExpr(tblNode, out, ind + 1);
+                    if (tblTy == kNeverType || tblVal.empty()) {
+                        indent(out, ind);
+                        out << "}\n";
+                        return;
+                    }
+                    indent(out, ind + 1);
+                    out << cType(tblTy) << " " << cTmp << " = " << tblVal << ";\n";
+                    if (m_sema.types.needsDrop(tblTy)) {
+                        m_scopes.emplace_back();
+                        m_scopes.back().push_back(CleanupItem::makeDropTmp(cTmp, tblTy));
+                        pushedIterDrop = true;
+                    }
+                    lenExpr = cTmp + ".len";
+                    elemPtrExpr = "&" + cTmp + "." + colName + "[" + iv + "]";
+                    elemValExpr = cTmp + "." + colName + "[" + iv + "]";
+                    aliveExpr = cTmp + "._alive[" + iv + "]";
+                }
+            } else if (isInoutFor && ik == TypeKind::Array) {
                 const std::string place = emitPlace(iter, out, ind + 1);
                 if (place.empty()) {
                     indent(out, ind);
@@ -4051,6 +4797,10 @@ private:
             }
             indent(out, ind + 1);
             out << "for (size_t " << iv << " = 0; " << iv << " < " << lenExpr << "; ) {\n";
+            if (!aliveExpr.empty()) {
+                indent(out, ind + 2);
+                out << "if (!" << aliveExpr << ") { ++" << iv << "; continue; }\n";
+            }
 
             m_scopes.emplace_back();
             m_loops.push_back(LoopTarget{kInvalidSym, brk, cont, m_scopes.size() - 1, false, false});
@@ -4083,6 +4833,10 @@ private:
             if (usedBrk) {
                 indent(out, ind + 1);
                 out << brk << ":;\n";
+            }
+            if (pushedIterDrop) {
+                emitCleanupsRange(out, m_scopes.size() - 1, ind + 1);
+                m_scopes.pop_back();
             }
             indent(out, ind);
             out << "}\n";
@@ -4168,18 +4922,22 @@ private:
         }
     }
 
-    bool isPlaceExpr(NodeId id) const
+    bool isPlaceExpr(NodeId id, bool allowConst = false) const
     {
         NodeId cur = id;
         while (cur != kInvalidNode) {
             switch (m_ast.kinds[cur]) {
             case NodeKind::IdentExpr:
-                return m_sema.nodeTargetKinds[cur] == TargetKind::Local;
+                return m_sema.nodeTargetKinds[cur] == TargetKind::Local
+                    || (allowConst && m_sema.nodeTargetKinds[cur] == TargetKind::Const);
             case NodeKind::FieldExpr:
+                if (m_sema.nodeTargetKinds[cur] == TargetKind::Const) {
+                    return allowConst;
+                }
                 if (m_sema.nodeTargetKinds[cur] == TargetKind::OptionNone
                     || m_sema.nodeTargetKinds[cur] == TargetKind::EnumVariant
                     || m_sema.nodeTargetKinds[cur] == TargetKind::TableColField
-                    || m_sema.nodeTargetKinds[cur] == TargetKind::Const) {
+                    || m_sema.nodeTargetKinds[cur] == TargetKind::IdNull) {
                     return false;
                 }
                 cur = m_ast.a[cur];
@@ -4286,10 +5044,16 @@ private:
     {
         switch (m_ast.kinds[id]) {
         case NodeKind::IdentExpr: {
+            if (m_sema.nodeTargetKinds[id] == TargetKind::Const) {
+                return constCName(m_sema.nodeTargets[id]);
+            }
             const uint32_t lid = m_sema.nodeTargets[id];
             return localRef(lid);
         }
         case NodeKind::FieldExpr: {
+            if (m_sema.nodeTargetKinds[id] == TargetKind::Const) {
+                return constCName(m_sema.nodeTargets[id]);
+            }
             const NodeId base = m_ast.a[id];
             const std::string b = emitPlace(base, out, ind, isReadOnly);
             if (m_sema.nodeTypes[base] == kNeverType || b.empty()) {
@@ -4332,6 +5096,9 @@ private:
                 const std::string iTmp = freshTmp();
                 indent(out, ind);
                 out << "size_t " << iTmp << " = stria_bounds_check(" << idx << ", " << tPtr << "->len);\n";
+                indent(out, ind);
+                out << "if (STRIA_UNLIKELY(!" << tPtr << "->_alive[" << iTmp
+                    << "])) { stria_trap(\"table slot is not alive\"); }\n";
                 const std::string colName = "c_" + std::string(m_strings.view(m_ast.names[base]));
                 return tPtr + "->" + colName + "[" + iTmp + "]";
             }
@@ -4377,6 +5144,26 @@ private:
                 indent(out, ind);
                 out << "size_t " << iTmp << " = stria_bounds_check(" << idx << ", " << sTmp << ".len);\n";
                 return sTmp + ".data[" + iTmp + "]";
+            }
+            if (m_sema.types.kindOf(bt) == TypeKind::Vec || m_sema.types.kindOf(bt) == TypeKind::TempVec) {
+                const std::string b = emitPlace(base, out, ind, isReadOnly);
+                if (bt == kNeverType || b.empty()) {
+                    return {};
+                }
+                const std::string vPtr = freshTmp();
+                const bool useConst = isReadOnly && !m_sema.types.isInteriorMut(bt);
+                indent(out, ind);
+                out << (useConst ? "const " : "") << cType(bt) << "* " << vPtr << " = &(" << b << ");\n";
+                const std::string idx = emitExpr(idxNode, out, ind);
+                if (m_sema.nodeTypes[idxNode] == kNeverType || idx.empty()) {
+                    indent(out, ind);
+                    out << "(void)" << vPtr << ";\n";
+                    return {};
+                }
+                const std::string iTmp = freshTmp();
+                indent(out, ind);
+                out << "size_t " << iTmp << " = stria_bounds_check(" << idx << ", " << vPtr << "->len);\n";
+                return vPtr + "->data[" + iTmp + "]";
             }
             if (m_sema.types.kindOf(bt) == TypeKind::SimdVec) {
                 const std::string b = emitPlace(base, out, ind, isReadOnly);
@@ -4556,6 +5343,9 @@ private:
                 indent(out, ind);
                 out << cType(ty) << " " << tmp << " = {0};\n";
                 return tmp;
+            }
+            if (tk == TargetKind::IdNull) {
+                return "((" + cType(ty) + "){ 0u, 0u })";
             }
             if (tk == TargetKind::EnumVariant) {
                 const uint32_t tag = m_sema.nodeTargets[id];
@@ -4995,6 +5785,9 @@ private:
                 out << cType(ty) << " " << tmp << " = {0};\n";
                 return tmp;
             }
+            if (tk == TargetKind::IdNull) {
+                return "((" + cType(ty) + "){ 0u, 0u })";
+            }
             if (tk == TargetKind::EnumVariant) {
                 const uint32_t tag = m_sema.nodeTargets[id];
                 if (m_sema.types.kindOf(ty) == TypeKind::Enum && m_sema.types.enumInfo(ty).isOpenExternC) {
@@ -5021,11 +5814,17 @@ private:
                     indent(out, ind);
                     out << "const " << cType(tblTy) << "* " << tPtr << " = &(" << tbl << ");\n";
                     indent(out, ind);
+                    out << "if (STRIA_UNLIKELY(" << tPtr << "->_alive_count != " << tPtr
+                        << "->len)) { stria_trap(\"table column slice requires dense table\"); }\n";
+                    indent(out, ind);
                     out << cType(ty) << " " << tmp << " = {" << tPtr << "->" << colName << ", " << tPtr << "->len};\n";
                 } else {
                     const std::string tblTmp = freshTmp();
                     indent(out, ind);
                     out << cType(tblTy) << " " << tblTmp << " = " << tbl << ";\n";
+                    indent(out, ind);
+                    out << "if (STRIA_UNLIKELY(" << tblTmp << "._alive_count != " << tblTmp
+                        << ".len)) { stria_trap(\"table column slice requires dense table\"); }\n";
                     indent(out, ind);
                     out << cType(ty) << " " << tmp << " = {" << tblTmp << "." << colName << ", " << tblTmp
                         << ".len};\n";
@@ -5117,6 +5916,9 @@ private:
                     indent(out, ind);
                     out << "size_t " << iTmp << " = stria_bounds_check(" << idx << ", " << cTmp << ".len);\n";
                     indent(out, ind);
+                    out << "if (STRIA_UNLIKELY(!" << cTmp << "._alive[" << iTmp
+                        << "])) { stria_trap(\"table slot is not alive\"); }\n";
+                    indent(out, ind);
                     out << cType(ty) << " " << resTmp << " = " << cTmp << "." << colName << "[" << iTmp << "];\n";
                     if (m_sema.types.needsDrop(ty)) {
                         indent(out, ind);
@@ -5138,7 +5940,13 @@ private:
                     out << "(void)" << tPtr << ";\n";
                     return {};
                 }
-                return "(" + tPtr + "->" + colName + "[stria_bounds_check(" + idx + ", " + tPtr + "->len)])";
+                const std::string iTmp = freshTmp();
+                indent(out, ind);
+                out << "size_t " << iTmp << " = stria_bounds_check(" << idx << ", " << tPtr << "->len);\n";
+                indent(out, ind);
+                out << "if (STRIA_UNLIKELY(!" << tPtr << "->_alive[" << iTmp
+                    << "])) { stria_trap(\"table slot is not alive\"); }\n";
+                return "(" + tPtr + "->" + colName + "[" + iTmp + "])";
             }
             if (base != kInvalidNode && m_ast.kinds[base] == NodeKind::FieldExpr
                 && isStridedStd140Field(m_sema.nodeTypes[m_ast.a[base]], m_ast.names[base])) {
@@ -5182,6 +5990,68 @@ private:
             if (bt == kNeverType) {
                 (void)emitExpr(base, out, ind);
                 return {};
+            }
+            if (m_sema.types.kindOf(bt) == TypeKind::Vec || m_sema.types.kindOf(bt) == TypeKind::TempVec) {
+                if (!isPlaceExpr(base) && m_sema.types.needsDrop(bt)) {
+                    const std::string b = emitExpr(base, out, ind);
+                    if (b.empty()) {
+                        return {};
+                    }
+                    const std::string cTmp = freshTmp();
+                    indent(out, ind);
+                    out << cType(bt) << " " << cTmp << " = " << b << ";\n";
+                    m_scopes.emplace_back();
+                    m_scopes.back().push_back(CleanupItem::makeDropTmp(cTmp, bt));
+                    const std::string idx = emitExpr(idxNode, out, ind);
+                    m_scopes.pop_back();
+                    if (m_sema.nodeTypes[idxNode] == kNeverType || idx.empty()) {
+                        indent(out, ind);
+                        out << "(void)" << cTmp << ";\n";
+                        return {};
+                    }
+                    const std::string iTmp = freshTmp();
+                    const std::string resTmp = freshTmp();
+                    indent(out, ind);
+                    out << "size_t " << iTmp << " = stria_bounds_check(" << idx << ", " << cTmp << ".len);\n";
+                    indent(out, ind);
+                    out << cType(ty) << " " << resTmp << " = " << cTmp << ".data[" << iTmp << "];\n";
+                    if (m_sema.types.needsDrop(ty)) {
+                        indent(out, ind);
+                        out << cTmp << ".data[" << iTmp << "] = (" << cType(ty) << "){0};\n";
+                    }
+                    emitDropCall(out, cTmp, bt, ind);
+                    return resTmp;
+                }
+                if (isPlaceExpr(base)) {
+                    const std::string b = emitPlace(base, out, ind, /*isReadOnly=*/true);
+                    if (b.empty()) {
+                        return {};
+                    }
+                    const std::string vPtr = freshTmp();
+                    indent(out, ind);
+                    out << "const " << cType(bt) << "* " << vPtr << " = &(" << b << ");\n";
+                    const std::string idx = emitExpr(idxNode, out, ind);
+                    if (m_sema.nodeTypes[idxNode] == kNeverType || idx.empty()) {
+                        indent(out, ind);
+                        out << "(void)" << vPtr << ";\n";
+                        return {};
+                    }
+                    return "(" + vPtr + "->data[stria_bounds_check(" + idx + ", " + vPtr + "->len)])";
+                }
+                const std::string b = emitExpr(base, out, ind);
+                if (b.empty()) {
+                    return {};
+                }
+                const std::string vTmp = freshTmp();
+                indent(out, ind);
+                out << cType(bt) << " " << vTmp << " = " << b << ";\n";
+                const std::string idx = emitExpr(idxNode, out, ind);
+                if (m_sema.nodeTypes[idxNode] == kNeverType || idx.empty()) {
+                    indent(out, ind);
+                    out << "(void)" << vTmp << ";\n";
+                    return {};
+                }
+                return "(" + vTmp + ".data[stria_bounds_check(" + idx + ", " + vTmp + ".len)])";
             }
             if (m_sema.types.kindOf(bt) == TypeKind::SimdVec) {
                 const uint32_t lanes = m_sema.types.simdVecInfo(bt).lanes;
@@ -5248,7 +6118,7 @@ private:
                     emitDropCall(out, cTmp, bt, ind);
                     return resTmp;
                 }
-                if (isPlaceExpr(base)) {
+                if (isPlaceExpr(base, /*allowConst=*/true)) {
                     const std::string b = emitPlace(base, out, ind, /*isReadOnly=*/true);
                     if (b.empty()) {
                         return {};
@@ -5383,15 +6253,34 @@ private:
             return res;
         }
 
-        const std::string lv = emitExpr(lhs, out, ind);
+        std::string lv = emitExpr(lhs, out, ind);
         if (lt == kNeverType) {
             return {};
         }
-        const std::string rv = emitExpr(rhs, out, ind);
+        std::string lhsDropTmp;
+        if (!isPlaceExpr(lhs) && m_sema.types.needsDrop(lt)) {
+            lhsDropTmp = freshTmp();
+            indent(out, ind);
+            out << cType(lt) << " " << lhsDropTmp << " = " << lv << ";\n";
+            lv = lhsDropTmp;
+            m_scopes.emplace_back();
+            m_scopes.back().push_back(CleanupItem::makeDropTmp(lhsDropTmp, lt));
+        }
+        std::string rv = emitExpr(rhs, out, ind);
+        if (!lhsDropTmp.empty()) {
+            m_scopes.pop_back();
+        }
         if (rt == kNeverType || rv.empty()) {
             indent(out, ind);
             out << "(void)(" << lv << ");\n";
             return {};
+        }
+        std::string rhsDropTmp;
+        if (!isPlaceExpr(rhs) && m_sema.types.needsDrop(rt)) {
+            rhsDropTmp = freshTmp();
+            indent(out, ind);
+            out << cType(rt) << " " << rhsDropTmp << " = " << rv << ";\n";
+            rv = rhsDropTmp;
         }
 
         // SIMD vector-scalar and vector-vector operations.
@@ -5448,6 +6337,39 @@ private:
             }
             if (cmpTy == kStrType) {
                 return (op == TokenKind::EqEq ? "" : "!") + std::string("stria_str_eq(") + cmpL + ", " + cmpR + ")";
+            }
+            if (cmpTy == kStringType) {
+                const std::string eqExpr =
+                    (op == TokenKind::EqEq ? "" : "!") + std::string("stria_string_eq(") + cmpL + ", " + cmpR + ")";
+                if (!lhsDropTmp.empty() || !rhsDropTmp.empty()) {
+                    const std::string bTmp = freshTmp();
+                    indent(out, ind);
+                    out << "bool " << bTmp << " = " << eqExpr << ";\n";
+                    if (!rhsDropTmp.empty()) {
+                        emitDropCall(out, rhsDropTmp, rt, ind);
+                    }
+                    if (!lhsDropTmp.empty()) {
+                        emitDropCall(out, lhsDropTmp, lt, ind);
+                    }
+                    return bTmp;
+                }
+                return eqExpr;
+            }
+            if (cmpTy == kTempStrType) {
+                return (op == TokenKind::EqEq ? "" : "!") + std::string("stria_temp_str_eq(") + cmpL + ", " + cmpR
+                    + ")";
+            }
+            if (m_sema.types.kindOf(cmpTy) == TypeKind::Id) {
+                const std::string lTmp = freshTmp();
+                const std::string rTmp = freshTmp();
+                indent(out, ind);
+                out << cType(cmpTy) << " " << lTmp << " = " << cmpL << ";\n";
+                indent(out, ind);
+                out << cType(cmpTy) << " " << rTmp << " = " << cmpR << ";\n";
+                if (op == TokenKind::EqEq) {
+                    return "(" + lTmp + ".slot == " + rTmp + ".slot && " + lTmp + ".gen == " + rTmp + ".gen)";
+                }
+                return "(" + lTmp + ".slot != " + rTmp + ".slot || " + lTmp + ".gen != " + rTmp + ".gen)";
             }
             if (m_sema.types.kindOf(cmpTy) == TypeKind::SimdVec) {
                 return (op == TokenKind::EqEq ? "" : "!") + cType(cmpTy) + "_eq(" + cmpL + ", " + cmpR + ")";
@@ -6060,7 +6982,7 @@ private:
                 indent(out, ind);
                 out << cType(bt) << " " << cTmp << " = " << tv << ";\n";
                 indent(out, ind);
-                out << "size_t " << resTmp << " = " << cTmp << ".len;\n";
+                out << "size_t " << resTmp << " = " << cTmp << "._alive_count;\n";
                 emitDropCall(out, cTmp, bt, ind);
                 return resTmp;
             }
@@ -6068,9 +6990,9 @@ private:
             if (tbl.empty()) {
                 return {};
             }
-            return "(" + tbl + ".len)";
+            return "(" + tbl + "._alive_count)";
         }
-        if (tk == TargetKind::TablePush) {
+        if (tk == TargetKind::TablePush || tk == TargetKind::TableInsert) {
             const NodeId tblNode = m_ast.a[listItem(s, 0)];
             const std::string tbl = emitPlace(tblNode, out, ind);
             if (m_sema.nodeTypes[tblNode] == kNeverType || tbl.empty()) {
@@ -6086,8 +7008,606 @@ private:
             const TypeId tblTy = static_cast<TypeId>(target);
             const std::string tmp = freshTmp();
             indent(out, ind);
-            out << "size_t " << tmp << " = " << cType(tblTy) << "_push(&(" << tbl << "), " << row << ");\n";
+            if (tk == TargetKind::TablePush) {
+                out << "size_t " << tmp << " = " << cType(tblTy) << "_push(&(" << tbl << "), " << row << ");\n";
+            } else {
+                out << cType(ty) << " " << tmp << " = " << cType(tblTy) << "_insert(&(" << tbl << "), " << row
+                    << ");\n";
+            }
             return tmp;
+        }
+        if (tk == TargetKind::TableRemove) {
+            const NodeId tblNode = m_ast.a[listItem(s, 0)];
+            const std::string tbl = emitPlace(tblNode, out, ind);
+            if (m_sema.nodeTypes[tblNode] == kNeverType || tbl.empty()) {
+                return {};
+            }
+            const NodeId idNode = m_ast.a[listItem(s, 1)];
+            const std::string idv = emitExpr(idNode, out, ind);
+            if (m_sema.nodeTypes[idNode] == kNeverType || idv.empty()) {
+                indent(out, ind);
+                out << "(void)&(" << tbl << ");\n";
+                return {};
+            }
+            const TypeId tblTy = static_cast<TypeId>(target);
+            const std::string tmp = freshTmp();
+            indent(out, ind);
+            out << "bool " << tmp << " = " << cType(tblTy) << "_remove(&(" << tbl << "), " << idv << ");\n";
+            return tmp;
+        }
+        if (tk == TargetKind::TableIsAlive || tk == TargetKind::TableGet) {
+            const NodeId tblNode = m_ast.a[listItem(s, 0)];
+            const NodeId idNode = m_ast.a[listItem(s, 1)];
+            const TypeId tblTy = static_cast<TypeId>(target);
+            const bool isGet = (tk == TargetKind::TableGet);
+            if (m_sema.nodeTypes[tblNode] == kNeverType) {
+                (void)emitExpr(tblNode, out, ind);
+                return {};
+            }
+            if (!isPlaceExpr(tblNode) && m_sema.types.needsDrop(tblTy)) {
+                const std::string tv = emitExpr(tblNode, out, ind);
+                if (tv.empty()) {
+                    return {};
+                }
+                const std::string cTmp = freshTmp();
+                indent(out, ind);
+                out << cType(tblTy) << " " << cTmp << " = " << tv << ";\n";
+                m_scopes.emplace_back();
+                m_scopes.back().push_back(CleanupItem::makeDropTmp(cTmp, tblTy));
+                const std::string idv = emitExpr(idNode, out, ind);
+                m_scopes.pop_back();
+                if (m_sema.nodeTypes[idNode] == kNeverType || idv.empty()) {
+                    return {};
+                }
+                const std::string resTmp = freshTmp();
+                indent(out, ind);
+                out << cType(ty) << " " << resTmp << " = " << cType(tblTy) << (isGet ? "_get(&" : "_is_alive(&") << cTmp
+                    << ", " << idv << ");\n";
+                emitDropCall(out, cTmp, tblTy, ind);
+                return resTmp;
+            }
+            const std::string tbl = emitPlace(tblNode, out, ind, /*isReadOnly=*/true);
+            if (tbl.empty()) {
+                return {};
+            }
+            const std::string tPtr = freshTmp();
+            indent(out, ind);
+            out << "const " << cType(tblTy) << "* " << tPtr << " = &(" << tbl << ");\n";
+            const std::string idv = emitExpr(idNode, out, ind);
+            if (m_sema.nodeTypes[idNode] == kNeverType || idv.empty()) {
+                indent(out, ind);
+                out << "(void)" << tPtr << ";\n";
+                return {};
+            }
+            const std::string resTmp = freshTmp();
+            indent(out, ind);
+            out << cType(ty) << " " << resTmp << " = " << cType(tblTy) << (isGet ? "_get(" : "_is_alive(") << tPtr
+                << ", " << idv << ");\n";
+            return resTmp;
+        }
+        if (tk == TargetKind::VecNew) {
+            return cType(static_cast<TypeId>(target)) + "_new()";
+        }
+        if (tk == TargetKind::VecWithCapacity) {
+            const NodeId capExpr = m_ast.a[listItem(s, 0)];
+            const std::string cap = emitExpr(capExpr, out, ind);
+            if (m_sema.nodeTypes[capExpr] == kNeverType || cap.empty()) {
+                return {};
+            }
+            const std::string tmp = freshTmp();
+            indent(out, ind);
+            out << cType(ty) << " " << tmp << " = " << cType(static_cast<TypeId>(target)) << "_with_capacity(" << cap
+                << ");\n";
+            return tmp;
+        }
+        if (tk == TargetKind::VecLen || tk == TargetKind::VecCapacity || tk == TargetKind::VecIsEmpty) {
+            const NodeId vNode = m_ast.a[listItem(s, 0)];
+            const TypeId vt = m_sema.nodeTypes[vNode];
+            if (vt == kNeverType) {
+                (void)emitExpr(vNode, out, ind);
+                return {};
+            }
+            const char* fieldExpr = (tk == TargetKind::VecLen) ? ".len"
+                : (tk == TargetKind::VecCapacity)              ? ".cap"
+                                                               : ".len == 0u";
+            if (!isPlaceExpr(vNode) && m_sema.types.needsDrop(vt)) {
+                const std::string vv = emitExpr(vNode, out, ind);
+                if (vv.empty()) {
+                    return {};
+                }
+                const std::string cTmp = freshTmp();
+                const std::string resTmp = freshTmp();
+                indent(out, ind);
+                out << cType(vt) << " " << cTmp << " = " << vv << ";\n";
+                indent(out, ind);
+                out << cType(ty) << " " << resTmp << " = (" << cTmp << fieldExpr << ");\n";
+                emitDropCall(out, cTmp, vt, ind);
+                return resTmp;
+            }
+            const std::string vp = emitPlace(vNode, out, ind, /*isReadOnly=*/true);
+            if (vp.empty()) {
+                return {};
+            }
+            return "(" + vp + fieldExpr + ")";
+        }
+        if (tk == TargetKind::VecPush || tk == TargetKind::VecReserve) {
+            const NodeId vNode = m_ast.a[listItem(s, 0)];
+            const std::string vp = emitPlace(vNode, out, ind);
+            if (m_sema.nodeTypes[vNode] == kNeverType || vp.empty()) {
+                return {};
+            }
+            const NodeId aNode = m_ast.a[listItem(s, 1)];
+            const std::string av =
+                (tk == TargetKind::VecPush) ? emitMoveOrExpr(aNode, out, ind) : emitExpr(aNode, out, ind);
+            if (m_sema.nodeTypes[aNode] == kNeverType || av.empty()) {
+                indent(out, ind);
+                out << "(void)&(" << vp << ");\n";
+                return {};
+            }
+            const TypeId vt = static_cast<TypeId>(target);
+            indent(out, ind);
+            out << cType(vt) << (tk == TargetKind::VecPush ? "_push(&(" : "_reserve(&(") << vp << "), " << av << ");\n";
+            return "((stria_unit){0})";
+        }
+        if (tk == TargetKind::VecPop || tk == TargetKind::VecClear) {
+            const NodeId vNode = m_ast.a[listItem(s, 0)];
+            const std::string vp = emitPlace(vNode, out, ind);
+            if (m_sema.nodeTypes[vNode] == kNeverType || vp.empty()) {
+                return {};
+            }
+            const TypeId vt = static_cast<TypeId>(target);
+            if (tk == TargetKind::VecClear) {
+                indent(out, ind);
+                out << cType(vt) << "_clear(&(" << vp << "));\n";
+                return "((stria_unit){0})";
+            }
+            const std::string tmp = freshTmp();
+            indent(out, ind);
+            out << cType(ty) << " " << tmp << " = " << cType(vt) << "_pop(&(" << vp << "));\n";
+            return tmp;
+        }
+        if (tk == TargetKind::VecResize) {
+            const NodeId vNode = m_ast.a[listItem(s, 0)];
+            const std::string vp = emitPlace(vNode, out, ind);
+            if (m_sema.nodeTypes[vNode] == kNeverType || vp.empty()) {
+                return {};
+            }
+            const NodeId nNode = m_ast.a[listItem(s, 1)];
+            const std::string nv = emitExpr(nNode, out, ind);
+            if (m_sema.nodeTypes[nNode] == kNeverType || nv.empty()) {
+                indent(out, ind);
+                out << "(void)&(" << vp << ");\n";
+                return {};
+            }
+            const NodeId fNode = m_ast.a[listItem(s, 2)];
+            const std::string fv = emitExpr(fNode, out, ind);
+            if (m_sema.nodeTypes[fNode] == kNeverType || fv.empty()) {
+                indent(out, ind);
+                out << "(void)&(" << vp << ");\n";
+                indent(out, ind);
+                out << "(void)(" << nv << ");\n";
+                return {};
+            }
+            const TypeId vt = static_cast<TypeId>(target);
+            indent(out, ind);
+            out << cType(vt) << "_resize(&(" << vp << "), " << nv << ", " << fv << ");\n";
+            return "((stria_unit){0})";
+        }
+        if (tk == TargetKind::VecExtendFromSlice) {
+            const NodeId vNode = m_ast.a[listItem(s, 0)];
+            const std::string vp = emitPlace(vNode, out, ind);
+            if (m_sema.nodeTypes[vNode] == kNeverType || vp.empty()) {
+                return {};
+            }
+            const NodeId sNode = m_ast.a[listItem(s, 1)];
+            const TypeId st = m_sema.nodeTypes[sNode];
+            const std::string sv = emitExpr(sNode, out, ind);
+            if (st == kNeverType || sv.empty()) {
+                indent(out, ind);
+                out << "(void)&(" << vp << ");\n";
+                return {};
+            }
+            const std::string sTmp = freshTmp();
+            indent(out, ind);
+            out << cType(st) << " " << sTmp << " = " << sv << ";\n";
+            const TypeId vt = static_cast<TypeId>(target);
+            const TypeId elem = m_sema.types.vecInfo(vt).elem;
+            indent(out, ind);
+            out << cType(vt) << "_extend_from_ptr(&(" << vp << "), (const " << cType(elem) << "*)" << sTmp << ".data, "
+                << sTmp << ".len);\n";
+            return "((stria_unit){0})";
+        }
+        if (tk == TargetKind::VecAsSlice || tk == TargetKind::VecAsMutSlice || tk == TargetKind::TempVecAsSlice
+            || tk == TargetKind::TempVecAsMutSlice) {
+            const NodeId vNode = m_ast.a[listItem(s, 0)];
+            const bool isMut = (tk == TargetKind::VecAsMutSlice || tk == TargetKind::TempVecAsMutSlice);
+            const TypeId vt = static_cast<TypeId>(target);
+            if (m_sema.nodeTypes[vNode] == kNeverType) {
+                (void)emitExpr(vNode, out, ind);
+                return {};
+            }
+            std::string ptrExpr;
+            std::string lenExpr;
+            if (isPlaceExpr(vNode)) {
+                const std::string vp = emitPlace(vNode, out, ind, /*isReadOnly=*/!isMut);
+                if (vp.empty()) {
+                    return {};
+                }
+                const std::string vPtr = freshTmp();
+                const bool useConst = !isMut && !m_sema.types.isInteriorMut(vt);
+                indent(out, ind);
+                out << (useConst ? "const " : "") << cType(vt) << "* " << vPtr << " = &(" << vp << ");\n";
+                ptrExpr = vPtr + "->data";
+                lenExpr = vPtr + "->len";
+            } else {
+                const std::string vv = emitExpr(vNode, out, ind);
+                if (vv.empty()) {
+                    return {};
+                }
+                const std::string vTmp = freshTmp();
+                indent(out, ind);
+                out << cType(vt) << " " << vTmp << " = " << vv << ";\n";
+                ptrExpr = vTmp + ".data";
+                lenExpr = vTmp + ".len";
+            }
+            if (ty == kStrType) {
+                return "((stria_str){ " + ptrExpr + " ? (const char*)" + ptrExpr + " : \"\", " + lenExpr + " })";
+            }
+            return "((" + cType(ty) + "){ " + ptrExpr + ", " + lenExpr + " })";
+        }
+        if (tk == TargetKind::StringNew) {
+            return "stria_string_new()";
+        }
+        if (tk == TargetKind::StringWithCapacity || tk == TargetKind::StringFromStr) {
+            const NodeId argExpr = m_ast.a[listItem(s, 0)];
+            const std::string av = emitExpr(argExpr, out, ind);
+            if (m_sema.nodeTypes[argExpr] == kNeverType || av.empty()) {
+                return {};
+            }
+            const std::string tmp = freshTmp();
+            indent(out, ind);
+            out << "stria_string " << tmp << " = "
+                << (tk == TargetKind::StringWithCapacity ? "stria_string_with_capacity(" : "stria_string_from_str(")
+                << av << ");\n";
+            return tmp;
+        }
+        if (tk == TargetKind::StringPushStr) {
+            const NodeId sNode = m_ast.a[listItem(s, 0)];
+            const std::string sp = emitPlace(sNode, out, ind);
+            if (m_sema.nodeTypes[sNode] == kNeverType || sp.empty()) {
+                return {};
+            }
+            const NodeId pNode = m_ast.a[listItem(s, 1)];
+            const std::string pv = emitExpr(pNode, out, ind);
+            if (m_sema.nodeTypes[pNode] == kNeverType || pv.empty()) {
+                indent(out, ind);
+                out << "(void)&(" << sp << ");\n";
+                return {};
+            }
+            const std::string pTmp = freshTmp();
+            indent(out, ind);
+            out << "stria_str " << pTmp << " = " << pv << ";\n";
+            indent(out, ind);
+            out << "stria_string_push_bytes(&(" << sp << "), " << pTmp << ".data, " << pTmp << ".len);\n";
+            return "((stria_unit){0})";
+        }
+        if (tk == TargetKind::StringAsStr || tk == TargetKind::StringAsBytes) {
+            const NodeId sNode = m_ast.a[listItem(s, 0)];
+            const std::string sp = emitPlace(sNode, out, ind, /*isReadOnly=*/true);
+            if (m_sema.nodeTypes[sNode] == kNeverType || sp.empty()) {
+                return {};
+            }
+            return "stria_string_as_str(" + sp + ")";
+        }
+        if (tk == TargetKind::StringLen || tk == TargetKind::StringIsEmpty) {
+            const NodeId sNode = m_ast.a[listItem(s, 0)];
+            if (m_sema.nodeTypes[sNode] == kNeverType) {
+                (void)emitExpr(sNode, out, ind);
+                return {};
+            }
+            const char* exprSuffix = (tk == TargetKind::StringLen) ? ".len" : ".len == 0u";
+            if (!isPlaceExpr(sNode)) {
+                const std::string sv = emitExpr(sNode, out, ind);
+                if (sv.empty()) {
+                    return {};
+                }
+                const std::string cTmp = freshTmp();
+                const std::string resTmp = freshTmp();
+                indent(out, ind);
+                out << "stria_string " << cTmp << " = " << sv << ";\n";
+                indent(out, ind);
+                out << cType(ty) << " " << resTmp << " = (" << cTmp << exprSuffix << ");\n";
+                emitDropCall(out, cTmp, kStringType, ind);
+                return resTmp;
+            }
+            const std::string sp = emitPlace(sNode, out, ind, /*isReadOnly=*/true);
+            if (sp.empty()) {
+                return {};
+            }
+            return "(" + sp + exprSuffix + ")";
+        }
+        if (tk == TargetKind::StringClear) {
+            const NodeId sNode = m_ast.a[listItem(s, 0)];
+            const std::string sp = emitPlace(sNode, out, ind);
+            if (m_sema.nodeTypes[sNode] == kNeverType || sp.empty()) {
+                return {};
+            }
+            indent(out, ind);
+            out << "(" << sp << ").len = 0u;\n";
+            return "((stria_unit){0})";
+        }
+        if (tk == TargetKind::BumpArenaNew) {
+            const NodeId capExpr = m_ast.a[listItem(s, 0)];
+            const std::string cap = emitExpr(capExpr, out, ind);
+            if (m_sema.nodeTypes[capExpr] == kNeverType || cap.empty()) {
+                return {};
+            }
+            const std::string tmp = freshTmp();
+            indent(out, ind);
+            out << "stria_bump_arena " << tmp << " = stria_bump_arena_new(" << cap << ");\n";
+            return tmp;
+        }
+        if (tk == TargetKind::BumpArenaReset) {
+            const NodeId aNode = m_ast.a[listItem(s, 0)];
+            const std::string ap = emitPlace(aNode, out, ind);
+            if (m_sema.nodeTypes[aNode] == kNeverType || ap.empty()) {
+                return {};
+            }
+            indent(out, ind);
+            out << "(" << ap << ").len = 0u;\n";
+            return "((stria_unit){0})";
+        }
+        if (tk == TargetKind::TempVecNew) {
+            return cType(static_cast<TypeId>(target)) + "_new()";
+        }
+        if (tk == TargetKind::TempVecWithCapacity) {
+            const NodeId capExpr = m_ast.a[listItem(s, 0)];
+            const std::string cap = emitExpr(capExpr, out, ind);
+            if (m_sema.nodeTypes[capExpr] == kNeverType || cap.empty()) {
+                return {};
+            }
+            const std::string tmp = freshTmp();
+            indent(out, ind);
+            out << cType(ty) << " " << tmp << " = " << cType(static_cast<TypeId>(target)) << "_with_capacity("
+                << m_capVarNames.at(kCapScratch) << ", " << cap << ");\n";
+            return tmp;
+        }
+        if (tk == TargetKind::TempVecPush) {
+            const NodeId vNode = m_ast.a[listItem(s, 0)];
+            const std::string vp = emitPlace(vNode, out, ind);
+            if (m_sema.nodeTypes[vNode] == kNeverType || vp.empty()) {
+                return {};
+            }
+            const NodeId aNode = m_ast.a[listItem(s, 1)];
+            const std::string av = emitMoveOrExpr(aNode, out, ind);
+            if (m_sema.nodeTypes[aNode] == kNeverType || av.empty()) {
+                indent(out, ind);
+                out << "(void)&(" << vp << ");\n";
+                return {};
+            }
+            indent(out, ind);
+            out << cType(static_cast<TypeId>(target)) << "_push(" << m_capVarNames.at(kCapScratch) << ", &(" << vp
+                << "), " << av << ");\n";
+            return "((stria_unit){0})";
+        }
+        if (tk == TargetKind::TempVecLen) {
+            const NodeId vNode = m_ast.a[listItem(s, 0)];
+            const std::string vv = emitExpr(vNode, out, ind);
+            if (m_sema.nodeTypes[vNode] == kNeverType || vv.empty()) {
+                return {};
+            }
+            return "(" + vv + ".len)";
+        }
+        if (tk == TargetKind::TempStrNew) {
+            return "stria_temp_str_new()";
+        }
+        if (tk == TargetKind::TempStrFromStr) {
+            const NodeId argExpr = m_ast.a[listItem(s, 0)];
+            const std::string av = emitExpr(argExpr, out, ind);
+            if (m_sema.nodeTypes[argExpr] == kNeverType || av.empty()) {
+                return {};
+            }
+            const std::string tmp = freshTmp();
+            indent(out, ind);
+            out << "stria_temp_str " << tmp << " = stria_temp_str_from_str(" << m_capVarNames.at(kCapScratch) << ", "
+                << av << ");\n";
+            return tmp;
+        }
+        if (tk == TargetKind::TempStrPushStr) {
+            const NodeId sNode = m_ast.a[listItem(s, 0)];
+            const std::string sp = emitPlace(sNode, out, ind);
+            if (m_sema.nodeTypes[sNode] == kNeverType || sp.empty()) {
+                return {};
+            }
+            const NodeId pNode = m_ast.a[listItem(s, 1)];
+            const std::string pv = emitExpr(pNode, out, ind);
+            if (m_sema.nodeTypes[pNode] == kNeverType || pv.empty()) {
+                indent(out, ind);
+                out << "(void)&(" << sp << ");\n";
+                return {};
+            }
+            const std::string pTmp = freshTmp();
+            indent(out, ind);
+            out << "stria_str " << pTmp << " = " << pv << ";\n";
+            indent(out, ind);
+            out << "stria_temp_str_push_bytes(" << m_capVarNames.at(kCapScratch) << ", &(" << sp << "), " << pTmp
+                << ".data, " << pTmp << ".len);\n";
+            return "((stria_unit){0})";
+        }
+        if (tk == TargetKind::TempStrAsStr) {
+            const NodeId sNode = m_ast.a[listItem(s, 0)];
+            const std::string sv = emitExpr(sNode, out, ind);
+            if (m_sema.nodeTypes[sNode] == kNeverType || sv.empty()) {
+                return {};
+            }
+            return "stria_temp_str_as_str(" + sv + ")";
+        }
+        if (tk == TargetKind::TempStrLen) {
+            const NodeId sNode = m_ast.a[listItem(s, 0)];
+            const std::string sv = emitExpr(sNode, out, ind);
+            if (m_sema.nodeTypes[sNode] == kNeverType || sv.empty()) {
+                return {};
+            }
+            return "(" + sv + ".len)";
+        }
+        if (tk == TargetKind::FmtString || tk == TargetKind::FmtTempStr || tk == TargetKind::FmtTo) {
+            const auto& fi = m_sema.fmtCalls[target];
+            const bool isFmtTo = (tk == TargetKind::FmtTo);
+            const uint32_t fmtArgStart = isFmtTo ? 2U : 1U;
+            std::string dstData;
+            std::string dstLen;
+            std::string dstHoldVar;
+            if (isFmtTo) {
+                const NodeId dstNode = m_ast.a[listItem(s, 0)];
+                const EmittedSliceView dst = emitMutSliceOrArray(dstNode, out, ind);
+                if (!dst.ok) {
+                    return {};
+                }
+                dstData = dst.dataExpr;
+                dstLen = dst.lenExpr;
+                dstHoldVar = dst.holdVar;
+            }
+
+            // Evaluate all format arguments left-to-right, tracking temporary drops for String args.
+            std::vector<std::string> argVals;
+            std::vector<std::pair<std::string, TypeId>> tempDrops;
+            m_scopes.emplace_back();
+            bool diverged = false;
+            for (uint32_t i = 0; i < fi.argTypes.size(); ++i) {
+                const NodeId argExpr = m_ast.a[listItem(s, fmtArgStart + i)];
+                const TypeId at = fi.argTypes[i];
+                if (at == kStringType && isPlaceExpr(argExpr)) {
+                    const std::string ap = emitPlace(argExpr, out, ind, /*isReadOnly=*/true);
+                    if (m_sema.nodeTypes[argExpr] == kNeverType || ap.empty()) {
+                        diverged = true;
+                        break;
+                    }
+                    const std::string aPtr = freshTmp();
+                    indent(out, ind);
+                    out << "const stria_string* " << aPtr << " = &(" << ap << ");\n";
+                    argVals.push_back("(*" + aPtr + ")");
+                } else {
+                    const std::string av = emitExpr(argExpr, out, ind);
+                    if (at == kNeverType || av.empty()) {
+                        diverged = true;
+                        break;
+                    }
+                    const std::string aTmp = freshTmp();
+                    indent(out, ind);
+                    out << cType(at) << " " << aTmp << " = " << av << ";\n";
+                    if (m_sema.types.needsDrop(at)) {
+                        m_scopes.back().push_back(CleanupItem::makeDropTmp(aTmp, at));
+                        tempDrops.emplace_back(aTmp, at);
+                    }
+                    argVals.push_back(aTmp);
+                }
+            }
+            m_scopes.pop_back();
+            if (diverged) {
+                if (!dstHoldVar.empty()) {
+                    indent(out, ind);
+                    out << "(void)" << dstHoldVar << ";\n";
+                }
+                for (const auto& av : argVals) {
+                    indent(out, ind);
+                    out << "(void)(" << av << ");\n";
+                }
+                return {};
+            }
+
+            std::string resVar = freshTmp();
+            std::string okVar;
+            std::string posVar;
+            if (tk == TargetKind::FmtString) {
+                indent(out, ind);
+                out << "stria_string " << resVar << " = stria_string_new();\n";
+            } else if (tk == TargetKind::FmtTempStr) {
+                indent(out, ind);
+                out << "stria_temp_str " << resVar << " = stria_temp_str_new();\n";
+            } else {
+                if (!dstHoldVar.empty()) {
+                    indent(out, ind);
+                    out << "(void)" << dstHoldVar << ";\n";
+                }
+                okVar = freshTmp();
+                posVar = freshTmp();
+                indent(out, ind);
+                out << "bool " << okVar << " = true;\n";
+                indent(out, ind);
+                out << "size_t " << posVar << " = 0u;\n";
+            }
+
+            auto emitAppendBytes = [&](const std::string& ptrE, const std::string& lenE) {
+                if (tk == TargetKind::FmtString) {
+                    indent(out, ind);
+                    out << "stria_string_push_bytes(&" << resVar << ", " << ptrE << ", " << lenE << ");\n";
+                } else if (tk == TargetKind::FmtTempStr) {
+                    indent(out, ind);
+                    out << "stria_temp_str_push_bytes(" << m_capVarNames.at(kCapScratch) << ", &" << resVar << ", "
+                        << ptrE << ", " << lenE << ");\n";
+                } else {
+                    const std::string nTmp = freshTmp();
+                    indent(out, ind);
+                    out << "if (" << okVar << ") { size_t " << nTmp << " = " << lenE << "; if (" << nTmp << " > ("
+                        << dstLen << " - " << posVar << ")) { " << okVar << " = false; } else if (" << nTmp
+                        << " > 0u) { memcpy(" << dstData << " + " << posVar << ", " << ptrE << ", " << nTmp << "); "
+                        << posVar << " += " << nTmp << "; } }\n";
+                }
+            };
+
+            for (const auto& seg : fi.segments) {
+                if (!seg.isArg) {
+                    emitAppendBytes(cStringLiteral(seg.literal), std::to_string(seg.literal.size()) + "u");
+                    continue;
+                }
+                const TypeId at = fi.argTypes[seg.argIdx];
+                const std::string& av = argVals[seg.argIdx];
+                if (at == kStrType) {
+                    emitAppendBytes(av + ".data", av + ".len");
+                } else if (at == kStringType) {
+                    emitAppendBytes(av + ".data", av + ".len");
+                } else if (at == kTempStrType) {
+                    emitAppendBytes(av + ".data", av + ".len");
+                } else if (at == kCStrType) {
+                    const std::string csTmp = freshTmp();
+                    indent(out, ind);
+                    out << "const char* " << csTmp << " = " << av << " ? " << av << " : \"\";\n";
+                    emitAppendBytes(csTmp, "strlen(" + csTmp + ")");
+                } else if (at == kBoolType) {
+                    emitAppendBytes("(" + av + " ? \"true\" : \"false\")", "(" + av + " ? 4u : 5u)");
+                } else if (m_sema.types.isSignedInt(at)) {
+                    const std::string nb = freshTmp();
+                    const std::string nl = freshTmp();
+                    indent(out, ind);
+                    out << "char " << nb << "[64]; size_t " << nl << " = stria_fmt_i64((int64_t)" << av << ", " << nb
+                        << ", sizeof(" << nb << "));\n";
+                    emitAppendBytes(nb, nl);
+                } else if (m_sema.types.isUnsignedInt(at) || m_sema.types.isBitUInt(at)) {
+                    const std::string nb = freshTmp();
+                    const std::string nl = freshTmp();
+                    indent(out, ind);
+                    out << "char " << nb << "[64]; size_t " << nl << " = stria_fmt_u64((uint64_t)" << av << ", " << nb
+                        << ", sizeof(" << nb << "));\n";
+                    emitAppendBytes(nb, nl);
+                } else if (m_sema.types.isFloat(at)) {
+                    const std::string nb = freshTmp();
+                    const std::string nl = freshTmp();
+                    indent(out, ind);
+                    out << "char " << nb << "[64]; size_t " << nl << " = stria_fmt_f64((double)" << av << ", " << nb
+                        << ", sizeof(" << nb << "));\n";
+                    emitAppendBytes(nb, nl);
+                }
+            }
+
+            for (size_t di = tempDrops.size(); di-- > 0;) {
+                emitDropCall(out, tempDrops[di].first, tempDrops[di].second, ind);
+            }
+            if (isFmtTo) {
+                indent(out, ind);
+                out << cType(ty) << " " << resVar << " = { " << okVar << ", " << okVar << " ? " << posVar
+                    << " : 0u };\n";
+            }
+            return resVar;
         }
         if (tk == TargetKind::AtomicNew) {
             const NodeId valExpr = m_ast.a[listItem(s, 0)];
@@ -6346,6 +7866,8 @@ private:
                 const std::string iv = freshTmp();
                 indent(out, ind);
                 out << "for (size_t " << iv << " = 0; " << iv << " < " << tblPtr << "->len; ++" << iv << ") {\n";
+                indent(out, ind + 1);
+                out << "if (!" << tblPtr << "->_alive || !" << tblPtr << "->_alive[" << iv << "]) continue;\n";
                 indent(out, ind + 1);
                 out << fnTmp << ".call(" << fnTmp << ".env, " << iv;
                 for (const auto& col : te.cols) {

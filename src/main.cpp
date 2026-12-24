@@ -122,7 +122,7 @@ void printUsage()
               << "  stria check [--json] <file.stria | dir | stria.toml>...\n"
               << "  stria emit-c <file.stria | dir | stria.toml> [-o <out.c>]\n"
               << "  stria build <file.stria | dir | stria.toml> [-o <binary>] [--cc <compiler>] [--keep-c]\n"
-              << "  stria run <file.stria | dir | stria.toml> [--cc <compiler>]\n"
+              << "  stria run <file.stria | dir | stria.toml> [--cc <compiler>] [-- <args>...]\n"
               << "  stria test <file.stria | dir | stria.toml> [--filter <substr>] [--no-tests=error|ok|warn] [--cc "
                  "<compiler>] [--json]\n"
               << "  stria query symbols <path> [--module <mod>] [--filter <substr>] [--json]\n"
@@ -524,9 +524,16 @@ int main(int argc, char** argv)
         std::string outputPath;
         std::string cc = "cc";
         bool keepC = false;
+        std::vector<std::string> runArgs;
 
         for (int i = 2; i < argc; ++i) {
             const std::string_view arg = argv[i];
+            if (isRun && arg == "--") {
+                for (int j = i + 1; j < argc; ++j) {
+                    runArgs.emplace_back(argv[j]);
+                }
+                break;
+            }
             if (!isRun && arg == "-o") {
                 if (i + 1 >= argc) {
                     std::cerr << "stria " << cmd << ": missing value for '-o'\n";
@@ -604,7 +611,11 @@ int main(int argc, char** argv)
         }
 
         if (isRun) {
-            const int runRc = spawnAndWait({binPath.string()}, err);
+            std::vector<std::string> execCmd;
+            execCmd.reserve(1 + runArgs.size());
+            execCmd.push_back(binPath.string());
+            execCmd.insert(execCmd.end(), runArgs.begin(), runArgs.end());
+            const int runRc = spawnAndWait(execCmd, err);
             if (runRc < 0) {
                 std::cerr << "stria run: " << err << '\n';
                 return 1;

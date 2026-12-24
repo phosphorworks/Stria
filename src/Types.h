@@ -48,6 +48,9 @@ inline constexpr TypeId kI64BeType = 28;
 inline constexpr TypeId kErrorTraceType = 29;
 inline constexpr TypeId kCStrType = 30;
 inline constexpr TypeId kScopeHandleType = 31;
+inline constexpr TypeId kStringType = 32;
+inline constexpr TypeId kBumpArenaType = 33;
+inline constexpr TypeId kTempStrType = 34;
 
 enum class TypeKind : uint8_t {
     Error = 0,
@@ -100,6 +103,12 @@ enum class TypeKind : uint8_t {
     ScopeHandle,
     Task,
     CPtr,
+    String,
+    BumpArena,
+    TempStr,
+    Vec,
+    TempVec,
+    Id,
 };
 
 enum class StructLayoutKind : uint8_t {
@@ -141,6 +150,21 @@ struct CPtrInfo
 {
     TypeId pointee = kUnitType;
     bool isMut = false;
+};
+
+struct VecInfo
+{
+    TypeId elem = kErrorType;
+};
+
+struct TempVecInfo
+{
+    TypeId elem = kErrorType;
+};
+
+struct IdInfo
+{
+    TypeId tableType = kErrorType;
 };
 
 enum class ClosureKind : uint8_t {
@@ -382,6 +406,9 @@ public:
     TypeId internWeakLock(TypeId inner);
     TypeId internTask(TypeId ret, TypeId err = kErrorType);
     TypeId internCPtr(TypeId pointee, bool isMut);
+    TypeId internVec(TypeId elem);
+    TypeId internTempVec(TypeId elem);
+    TypeId internId(TypeId tableType);
 
     StructInfo& structInfo(TypeId id);
     const StructInfo& structInfo(TypeId id) const;
@@ -405,6 +432,9 @@ public:
     const WeakLockInfo& weakLockInfo(TypeId id) const;
     const TaskInfo& taskInfo(TypeId id) const;
     const CPtrInfo& cPtrInfo(TypeId id) const;
+    const VecInfo& vecInfo(TypeId id) const;
+    const TempVecInfo& tempVecInfo(TypeId id) const;
+    const IdInfo& idInfo(TypeId id) const;
 
     const std::vector<TypeId>& allStructTypes() const
     {
@@ -458,6 +488,18 @@ public:
     {
         return m_cPtrTypes;
     }
+    const std::vector<TypeId>& allVecTypes() const
+    {
+        return m_vecTypes;
+    }
+    const std::vector<TypeId>& allTempVecTypes() const
+    {
+        return m_tempVecTypes;
+    }
+    const std::vector<TypeId>& allIdTypes() const
+    {
+        return m_idTypes;
+    }
 
     std::string format(TypeId id, const StringPool& strings) const;
 
@@ -484,6 +526,9 @@ private:
     std::vector<WeakLockInfo> m_weakLocks;
     std::vector<TaskInfo> m_tasks;
     std::vector<CPtrInfo> m_cPtrs;
+    std::vector<VecInfo> m_vecs;
+    std::vector<TempVecInfo> m_tempVecs;
+    std::vector<IdInfo> m_ids;
 
     std::vector<TypeId> m_structTypes;
     std::vector<TypeId> m_tableTypes;
@@ -503,6 +548,9 @@ private:
     std::vector<TypeId> m_weakLockTypes;
     std::vector<TypeId> m_taskTypes;
     std::vector<TypeId> m_cPtrTypes;
+    std::vector<TypeId> m_vecTypes;
+    std::vector<TypeId> m_tempVecTypes;
+    std::vector<TypeId> m_idTypes;
 };
 
 } // namespace Stria
