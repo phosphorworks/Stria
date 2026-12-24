@@ -4,8 +4,9 @@
 # Stria compiler design
 
 This page explains the architecture, soundness invariants and compiler pipeline of Stria. Compiler contributors and
-systems developers read it to understand how the language rules lower to native code. The Stage 0 compiler currently
-implements the lexer, SoA AST, strict LL(2) parser and structured JSON diagnostics.
+systems developers read it to understand how the language rules lower to native code. The compiler implements lexing,
+SoA AST construction, strict LL(2) parsing, semantic and ownership checking, C11 and C++23 bridge emission, JSON
+diagnostics and compiler queries.
 
 ## Design goals
 

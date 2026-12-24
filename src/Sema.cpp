@@ -492,10 +492,10 @@ public:
             }
         }
 
-        // Enforce `allow_ffi_deps` on path dependencies and process `cimport`/`cppimport` before Pass 1a.
+        // Enforce `allow_ffi_deps` on path dependencies and process `cimport`/`cppimport` before nominal registration.
         processCImportsAndCppImports(program, realModCount);
 
-        // Pass 1a: Register nominal type names and forward type alias declarations in every module.
+        // Register nominal type names and forward type alias declarations in every module.
         for (uint32_t modId = 0; modId < realModCount; ++modId) {
             m_curMod = modId;
             const NodeId root = m_modules[modId].fileRoot;
@@ -668,11 +668,12 @@ public:
             }
         }
 
-        // Process `overlay c` / `overlay cpp` declarations after nominal types are registered and before Pass 1b.
+        // Process `overlay c` and `overlay cpp` declarations after nominal registration and before signature
+        // resolution.
         processOverlays(program, realModCount);
         generateCppBridgeSource();
 
-        // Pass 1b: Resolve struct fields, table columns, enum variants, constants, and fn signatures.
+        // Resolve struct fields, table columns, enum variants, constants, and function signatures.
         for (uint32_t modId = 0; modId < realModCount; ++modId) {
             m_curMod = modId;
             for (NodeId decl : m_modules[modId].topDecls) {
@@ -1015,13 +1016,12 @@ public:
             m_out.fnByName = m_modules[m_entryMod].fnByName;
         }
 
-        // Pass 1c: Detect cyclic value types (infinite-size struct/enum/table/tuple/array/option cycles) and validate
-        // view-escape and C-ABI rules after all struct/table/enum/distinct definitions are populated.
+        // Detect cyclic value types and validate view-escape and C-ABI rules after type definitions are populated.
         checkTypeCycles(0);
-        validatePostPass1Types();
-        const uint32_t typesAfterPass1 = m_out.types.count();
+        validateResolvedTypes();
+        const uint32_t typesAfterResolution = m_out.types.count();
 
-        // Pass 2: Check constant initializers and non-generic function bodies.
+        // Check constant initializers and non-generic function bodies.
         for (uint32_t cid = 0; cid < m_out.consts.size(); ++cid) {
             if (m_out.consts[cid].isSynthetic) {
                 continue;
@@ -1099,9 +1099,9 @@ public:
             m_constParamSubst = std::move(prevConsts);
         }
 
-        // Re-check value-type cycles if Pass 2 or monomorphization created new generic struct/enum/distinct types.
-        if (m_out.types.count() > typesAfterPass1) {
-            checkTypeCycles(typesAfterPass1);
+        // Re-check value-type cycles when body checking or monomorphization creates new nominal types.
+        if (m_out.types.count() > typesAfterResolution) {
+            checkTypeCycles(typesAfterResolution);
         }
     }
 
@@ -1911,7 +1911,7 @@ private:
         }
     }
 
-    void validatePostPass1Types()
+    void validateResolvedTypes()
     {
         // Validate structs, tables, enums, and distinct types after all fields/variants/underlying types are populated.
         for (uint32_t modId = 0; modId < m_modules.size(); ++modId) {
@@ -2233,8 +2233,7 @@ private:
             }
         }
         if (!sawAbi || abiStr != "C") {
-            m_diags.error("E_SEMA_EXTERN_INVALID", m_ast.spans[externAttr],
-                          "'@extern' only supports the \"C\" ABI in Stage 0");
+            m_diags.error("E_SEMA_EXTERN_INVALID", m_ast.spans[externAttr], "'@extern' only supports the \"C\" ABI");
         }
         for (CapId cid : fn.needsCaps) {
             if (cid != kCapFfi) {
@@ -6179,7 +6178,7 @@ private:
             const uint32_t f = m_ast.flags[node];
             if ((f & kFlagOwn) != 0) {
                 m_diags.error("E_SEMA_UNSUPPORTED", m_ast.spans[node],
-                              "escaping 'own fn' heap closures are not yet supported in Stage 0 Milestone 3.4");
+                              "escaping 'own fn' heap closures are not yet supported");
                 return kErrorType;
             }
             FnTypeInfo info;
@@ -6224,8 +6223,7 @@ private:
             return tid;
         }
         default:
-            m_diags.error("E_SEMA_UNSUPPORTED_TYPE", m_ast.spans[node],
-                          "type form is not yet supported in Stage 0 Milestone 2");
+            m_diags.error("E_SEMA_UNSUPPORTED_TYPE", m_ast.spans[node], "type form is not yet supported");
             return kErrorType;
         }
     }
@@ -7639,8 +7637,7 @@ private:
             break;
         }
         default:
-            m_diags.error("E_SEMA_UNSUPPORTED_PATTERN", m_ast.spans[pat],
-                          "unsupported binding pattern in Stage 0 Milestone 2");
+            m_diags.error("E_SEMA_UNSUPPORTED_PATTERN", m_ast.spans[pat], "unsupported binding pattern");
             setNode(pat, ty);
             break;
         }
@@ -8971,8 +8968,7 @@ private:
     {
         const uint32_t lf = m_ast.flags[id];
         if ((lf & kFlagOwn) != 0) {
-            m_diags.error("E_SEMA_UNSUPPORTED", m_ast.spans[id],
-                          "escaping 'own' heap closures are not yet supported in Stage 0 Milestone 3.4");
+            m_diags.error("E_SEMA_UNSUPPORTED", m_ast.spans[id], "escaping 'own' heap closures are not yet supported");
             return kErrorType;
         }
 
@@ -14844,8 +14840,7 @@ private:
             break;
         }
         default:
-            m_diags.error("E_SEMA_UNSUPPORTED_PATTERN", m_ast.spans[pat],
-                          "unsupported match pattern in Stage 0 Milestone 2");
+            m_diags.error("E_SEMA_UNSUPPORTED_PATTERN", m_ast.spans[pat], "unsupported match pattern");
             setNode(pat, scrutTy);
             break;
         }
@@ -16660,7 +16655,7 @@ private:
 
                 const uint32_t s = m_ast.a[decl];
                 const uint32_t c = m_ast.b[decl];
-                // Sub-pass 1: struct, enum, const, dispatch items.
+                // Register struct, enum, const, and dispatch overlay items first.
                 for (uint32_t i = 0; i < c; ++i) {
                     const NodeId item = listItem(s, i);
                     if (item == kInvalidNode || m_ast.kinds[item] != NodeKind::OverlayItem) {
@@ -16671,7 +16666,7 @@ private:
                         processOverlayTypeItem(modId, isPub, *hdr, item);
                     }
                 }
-                // Sub-pass 2: fn wrapper items.
+                // Register function wrapper overlay items next.
                 for (uint32_t i = 0; i < c; ++i) {
                     const NodeId item = listItem(s, i);
                     if (item == kInvalidNode || m_ast.kinds[item] != NodeKind::OverlayItem) {
@@ -16771,7 +16766,7 @@ private:
         }
 
         std::ostringstream cpp;
-        cpp << "// Generated by Stria Stage 0 compiler (C++23 FFI bridge).\n"
+        cpp << "// Generated by Stria compiler (C++23 FFI bridge).\n"
             << "#include <cstddef>\n"
             << "#include <cstdint>\n"
             << "#include <cstring>\n"

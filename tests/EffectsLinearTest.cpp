@@ -55,6 +55,7 @@ EffectsCheckOutput checkEffectsSource(std::string_view src)
 
 TEST(EffectsLinearTest, RunsExampleEndToEndAndPassesStrictGccAndClangC11)
 {
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
     const auto exPath = std::filesystem::path(STRIA_SOURCE_DIR) / "examples" / "errors_caps_linear.stria";
 
     const ProcResult runRes = runCommand({STRIA_BIN_PATH, "run", exPath.string()});
@@ -62,7 +63,7 @@ TEST(EffectsLinearTest, RunsExampleEndToEndAndPassesStrictGccAndClangC11)
     EXPECT_TRUE(runRes.stderrText.empty()) << runRes.stderrText;
     EXPECT_EQ(runRes.stdoutText, "submitting\n107\ndiscarded\n3\n");
 
-    const auto dir = StriaTest::makeUniqueTempDir("stria_m33_c11");
+    const auto dir = StriaTest::makeUniqueTempDir("stria_effects_c11");
     ASSERT_FALSE(dir.empty());
     const StriaTest::TempDirGuard guard(dir);
     const auto cPath = guard.path() / "errors_caps_linear.c";
@@ -87,7 +88,7 @@ TEST(EffectsLinearTest, RunsExampleEndToEndAndPassesStrictGccAndClangC11)
     ASSERT_FALSE(compilers.empty()) << "no C compiler found in PATH";
 
     for (size_t i = 0; i < compilers.size(); ++i) {
-        const auto outBin = guard.path() / ("m33_cc_" + std::to_string(i));
+        const auto outBin = guard.path() / ("effects_cc_" + std::to_string(i));
         const ProcResult ccRes = runCommand({
             compilers[i],
             "-std=c11",
@@ -110,6 +111,7 @@ TEST(EffectsLinearTest, RunsExampleEndToEndAndPassesStrictGccAndClangC11)
 
 TEST(EffectsLinearTest, VerifiesErrorPropagationNestedCatchRefailTracePrintAndMainFails)
 {
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
     const auto dir = StriaTest::makeUniqueTempDir("stria_err_trace");
     ASSERT_FALSE(dir.empty());
     const StriaTest::TempDirGuard guard(dir);
@@ -362,6 +364,7 @@ fn main() {}
 
 TEST(EffectsLinearTest, VerifiesCapabilitiesWithShadowingFallibleCapEmptyCapAndLexicalDefer)
 {
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
     const auto dir = StriaTest::makeUniqueTempDir("stria_caps");
     ASSERT_FALSE(dir.empty());
     const StriaTest::TempDirGuard guard(dir);
@@ -550,6 +553,7 @@ fn main() {}
 
 TEST(EffectsLinearTest, EnforcesLinearMustConsumeCfgUnpackLinearEnumAndRearming)
 {
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
     // End-to-end runtime test: multi-field unpack, zero-field unpack, linear enum, var re-arming, and defer move.
     const auto runDir = StriaTest::makeUniqueTempDir("stria_lin_run");
     ASSERT_FALSE(runDir.empty());

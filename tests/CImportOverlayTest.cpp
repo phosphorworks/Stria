@@ -101,7 +101,7 @@ TEST(CImportOverlayTest, RunsExampleEndToEndWithStrictGccClangAndAsanUbsan)
 {
     const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
     const auto exSrc = std::filesystem::path(STRIA_SOURCE_DIR) / "examples" / "cimport_overlay";
-    const auto dir = StriaTest::makeUniqueTempDir("stria_m51_example");
+    const auto dir = StriaTest::makeUniqueTempDir("stria_cimport_example");
     ASSERT_FALSE(dir.empty());
     const StriaTest::TempDirGuard guard(dir);
     const auto projDir = guard.path() / "proj";
@@ -224,7 +224,7 @@ TEST(CImportOverlayTest, RunsExampleEndToEndWithStrictGccClangAndAsanUbsan)
 
 TEST(CImportOverlayTest, CidxCacheCreatesHitsAndInvalidatesOnContentOrDefineChange)
 {
-    const auto dir = StriaTest::makeUniqueTempDir("stria_m51_cidx_cache");
+    const auto dir = StriaTest::makeUniqueTempDir("stria_cimport_cidx_cache");
     ASSERT_FALSE(dir.empty());
     const StriaTest::TempDirGuard guard(dir);
 
@@ -340,7 +340,7 @@ int32_t demo_add(int32_t a, int32_t b);
 TEST(CImportOverlayTest, OpenExternCEnumTraitsAndWildcardMatchRequirement)
 {
     const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
-    const auto dir = StriaTest::makeUniqueTempDir("stria_m51_open_enum");
+    const auto dir = StriaTest::makeUniqueTempDir("stria_cimport_open_enum");
     ASSERT_FALSE(dir.empty());
     const StriaTest::TempDirGuard guard(dir);
 
@@ -435,7 +435,7 @@ fn main() {
 TEST(CImportOverlayTest, OverlayLinearHandleAndBitflagsAndNullableEnforcement)
 {
     const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
-    const auto dir = StriaTest::makeUniqueTempDir("stria_m51_overlay_rules");
+    const auto dir = StriaTest::makeUniqueTempDir("stria_cimport_overlay_rules");
     ASSERT_FALSE(dir.empty());
     const StriaTest::TempDirGuard guard(dir);
 
@@ -551,7 +551,7 @@ fn main() {
 TEST(CImportOverlayTest, CppImportOpaqueIsThreadConfinedAndBridgeHasStaticAsserts)
 {
     const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
-    const auto dir = StriaTest::makeUniqueTempDir("stria_m51_cpp_confined");
+    const auto dir = StriaTest::makeUniqueTempDir("stria_cimport_cpp_confined");
     ASSERT_FALSE(dir.empty());
     const StriaTest::TempDirGuard guard(dir);
 
@@ -627,7 +627,7 @@ fn main() {
 TEST(CImportOverlayTest, EnforcesFfiModulesQuarantineAndAllowFfiDepsAndSafeManifest)
 {
     const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
-    const auto dir = StriaTest::makeUniqueTempDir("stria_m51_quarantine");
+    const auto dir = StriaTest::makeUniqueTempDir("stria_cimport_quarantine");
     ASSERT_FALSE(dir.empty());
     const StriaTest::TempDirGuard guard(dir);
 
@@ -898,7 +898,7 @@ header = "a.h\" #include \"evil.h"
 TEST(CImportOverlayTest, SecurityAndSoundnessRegressions)
 {
     const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
-    const auto dir = StriaTest::makeUniqueTempDir("stria_m51_regressions");
+    const auto dir = StriaTest::makeUniqueTempDir("stria_cimport_regressions");
     ASSERT_FALSE(dir.empty());
     const StriaTest::TempDirGuard guard(dir);
 

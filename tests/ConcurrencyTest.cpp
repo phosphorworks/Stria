@@ -22,7 +22,7 @@ namespace {
 using StriaTest::ProcResult;
 using StriaTest::runCommand;
 
-struct M42CheckOutput
+struct ConcurrencyCheckOutput
 {
     Stria::SourceManager sources;
     Stria::StringPool strings;
@@ -42,9 +42,9 @@ struct M42CheckOutput
     }
 };
 
-M42CheckOutput checkM42Source(std::string_view src)
+ConcurrencyCheckOutput checkConcurrencySource(std::string_view src)
 {
-    M42CheckOutput out;
+    ConcurrencyCheckOutput out;
     const Stria::FileId fid = out.sources.addFile("test.stria", std::string(src));
     const auto toks = Stria::lexFile(fid, out.sources, out.strings, out.diags);
     out.root = Stria::parseFile(toks, out.sources, out.strings, out.ast, out.diags);
@@ -54,8 +54,8 @@ M42CheckOutput checkM42Source(std::string_view src)
     return out;
 }
 
-void compileAndRunStrictC11M42(const std::filesystem::path& cPath, const std::filesystem::path& workDir,
-                               std::string_view expectedStdout, const std::string& binPrefix)
+void compileAndRunConcurrencyC11(const std::filesystem::path& cPath, const std::filesystem::path& workDir,
+                                 std::string_view expectedStdout, const std::string& binPrefix)
 {
     const auto compilers = StriaTest::detectCCompilers();
     ASSERT_FALSE(compilers.empty()) << "no C compiler found in PATH";
@@ -88,9 +88,9 @@ void compileAndRunStrictC11M42(const std::filesystem::path& cPath, const std::fi
     }
 }
 
-void emitAndRunStrictC11M42(std::string_view src, std::string_view expectedStdout, const char* prefix)
+void emitAndRunConcurrencyC11(std::string_view src, std::string_view expectedStdout, const char* prefix)
 {
-    const auto res = checkM42Source(src);
+    const auto res = checkConcurrencySource(src);
     ASSERT_FALSE(res.diags.hasErrors()) << res.diags.renderHuman(res.sources);
 
     Stria::DiagSink emitDiags;
@@ -103,7 +103,7 @@ void emitAndRunStrictC11M42(std::string_view src, std::string_view expectedStdou
     const auto cPath = guard.path() / "out.c";
     ASSERT_TRUE(StriaTest::writeTextFile(cPath, cSrc));
 
-    compileAndRunStrictC11M42(cPath, guard.path(), expectedStdout, "m42_cc");
+    compileAndRunConcurrencyC11(cPath, guard.path(), expectedStdout, "conc_cc");
 }
 
 TEST(ConcurrencyTest, RunsExampleEndToEndWithStrictGccAndClangAndAsanUbsan)
@@ -127,7 +127,7 @@ TEST(ConcurrencyTest, RunsExampleEndToEndWithStrictGccAndClangAndAsanUbsan)
         << testRes.stdoutText;
     EXPECT_NE(testRes.stdoutText.find("test result: ok. 2 passed, 0 failed"), std::string::npos) << testRes.stdoutText;
 
-    const auto dir = StriaTest::makeUniqueTempDir("stria_m42_c11");
+    const auto dir = StriaTest::makeUniqueTempDir("stria_conc_c11");
     ASSERT_FALSE(dir.empty());
     const StriaTest::TempDirGuard guard(dir);
     const auto cPath = guard.path() / "concurrency.c";
@@ -136,13 +136,13 @@ TEST(ConcurrencyTest, RunsExampleEndToEndWithStrictGccAndClangAndAsanUbsan)
     ASSERT_EQ(emitRes.exitCode, 0) << emitRes.stderrText;
     EXPECT_TRUE(emitRes.stderrText.empty()) << emitRes.stderrText;
 
-    compileAndRunStrictC11M42(cPath, guard.path(), "8\n42\n", "m42_ex");
+    compileAndRunConcurrencyC11(cPath, guard.path(), "8\n42\n", "conc_ex");
 }
 
 TEST(ConcurrencyTest, CleansUpUnjoinedTasksOnNormalEarlyReturnAndTryExit)
 {
-    emitAndRunStrictC11M42(R"(
-module m42_cleanup
+    emitAndRunConcurrencyC11(R"(
+module conc_cleanup
 
 enum Boom { Fail }
 
@@ -214,13 +214,13 @@ fn main() needs Tasks {
     io.println(Atomic.load(done, .seq_cst))
 }
 )",
-                           "4\n", "stria_m42_unjoined");
+                             "4\n", "stria_conc_unjoined");
 }
 
 TEST(ConcurrencyTest, WeakLockUnlocksOnEarlyReturnAndTryAndDropsInner)
 {
-    emitAndRunStrictC11M42(R"(
-module m42_wlock
+    emitAndRunConcurrencyC11(R"(
+module conc_wlock
 
 enum Err { Bad }
 
@@ -337,13 +337,13 @@ fn main() needs Tasks {
     io.println(final_v)
 }
 )",
-                           "80\n", "stria_m42_wlock");
+                             "80\n", "stria_conc_wlock");
 }
 
 TEST(ConcurrencyTest, ExercisesAtomicsParEachLargeTableAndGenericSendShareBounds)
 {
-    emitAndRunStrictC11M42(R"(
-module m42_bounds_pareach
+    emitAndRunConcurrencyC11(R"(
+module conc_bounds_pareach
 
 table Row {
     a: i32,
@@ -411,13 +411,13 @@ fn main() needs Tasks {
     io.println(sum)
 }
 )",
-                           "32640\n", "stria_m42_pareach");
+                             "32640\n", "stria_conc_pareach");
 }
 
 TEST(ConcurrencyTest, RejectsInvalidAtomicsAndOrderings)
 {
     {
-        const auto res = checkM42Source(R"(
+        const auto res = checkConcurrencySource(R"(
 module m
 fn main() {
     let _a = Atomic.new(1.5f32)
@@ -426,7 +426,7 @@ fn main() {
         EXPECT_TRUE(res.hasCode("E_SEMA_ATOMIC_INVALID")) << res.diags.renderHuman(res.sources);
     }
     {
-        const auto res = checkM42Source(R"(
+        const auto res = checkConcurrencySource(R"(
 module m
 fn main() {
     let _a: Atomic[Str] = Atomic.[Str].new("hi")
@@ -435,7 +435,7 @@ fn main() {
         EXPECT_TRUE(res.hasCode("E_SEMA_ATOMIC_INVALID")) << res.diags.renderHuman(res.sources);
     }
     {
-        const auto res = checkM42Source(R"(
+        const auto res = checkConcurrencySource(R"(
 module m
 fn main() {
     let a = Atomic.new(true)
@@ -445,7 +445,7 @@ fn main() {
         EXPECT_TRUE(res.hasCode("E_SEMA_ATOMIC_INVALID")) << res.diags.renderHuman(res.sources);
     }
     {
-        const auto res = checkM42Source(R"(
+        const auto res = checkConcurrencySource(R"(
 module m
 fn main() {
     var a = Atomic.new(0i32)
@@ -455,7 +455,7 @@ fn main() {
         EXPECT_TRUE(res.hasCode("E_SEMA_INOUT_UNEXPECTED")) << res.diags.renderHuman(res.sources);
     }
     {
-        const auto res = checkM42Source(R"(
+        const auto res = checkConcurrencySource(R"(
 module m
 fn main() {
     let a = Atomic.new(0i32)
@@ -465,7 +465,7 @@ fn main() {
         EXPECT_TRUE(res.hasCode("E_SEMA_ATOMIC_ORDERING")) << res.diags.renderHuman(res.sources);
     }
     {
-        const auto res = checkM42Source(R"(
+        const auto res = checkConcurrencySource(R"(
 module m
 fn main() {
     let a = Atomic.new(0i32)
@@ -475,7 +475,7 @@ fn main() {
         EXPECT_TRUE(res.hasCode("E_SEMA_ATOMIC_ORDERING")) << res.diags.renderHuman(res.sources);
     }
     {
-        const auto res = checkM42Source(R"(
+        const auto res = checkConcurrencySource(R"(
 module m
 fn main() {
     let a = Atomic.new(0i32)
@@ -485,7 +485,7 @@ fn main() {
         EXPECT_TRUE(res.hasCode("E_SEMA_ATOMIC_ORDERING")) << res.diags.renderHuman(res.sources);
     }
     {
-        const auto res = checkM42Source(R"(
+        const auto res = checkConcurrencySource(R"(
 module m
 fn main() {
     let a = Atomic.new(0i32)
@@ -495,7 +495,7 @@ fn main() {
         EXPECT_TRUE(res.hasCode("E_SEMA_ATOMIC_ORDERING")) << res.diags.renderHuman(res.sources);
     }
     {
-        const auto res = checkM42Source(R"(
+        const auto res = checkConcurrencySource(R"(
 module m
 fn main() {
     let a = Atomic.new(0i32)
@@ -505,7 +505,7 @@ fn main() {
         EXPECT_TRUE(res.hasCode("E_SEMA_ATOMIC_ORDERING")) << res.diags.renderHuman(res.sources);
     }
     {
-        const auto res = checkM42Source(R"(
+        const auto res = checkConcurrencySource(R"(
 module m
 fn main() {
     let a = Atomic.new(0i32)
@@ -519,7 +519,7 @@ fn main() {
 TEST(ConcurrencyTest, RejectsInvalidWeakLockAndThreadConfined)
 {
     {
-        const auto res = checkM42Source(R"(
+        const auto res = checkConcurrencySource(R"(
 module m
 fn main() {
     let _w = WeakLock.new("view_str")
@@ -528,7 +528,7 @@ fn main() {
         EXPECT_TRUE(res.hasCode("E_SEMA_WEAKLOCK_INVALID")) << res.diags.renderHuman(res.sources);
     }
     {
-        const auto res = checkM42Source(R"(
+        const auto res = checkConcurrencySource(R"(
 module m
 @thread_confined
 struct LocalOnly {
@@ -541,7 +541,7 @@ fn main() {
         EXPECT_TRUE(res.hasCode("E_SEMA_WEAKLOCK_INVALID")) << res.diags.renderHuman(res.sources);
     }
     {
-        const auto res = checkM42Source(R"(
+        const auto res = checkConcurrencySource(R"(
 module m
 @flat @thread_confined
 struct BadFlat {
@@ -552,7 +552,7 @@ fn main() {}
         EXPECT_TRUE(res.hasCode("E_SEMA_LAYOUT_INVALID")) << res.diags.renderHuman(res.sources);
     }
     {
-        const auto res = checkM42Source(R"(
+        const auto res = checkConcurrencySource(R"(
 module m
 @thread_confined
 struct LocalOnly {
@@ -566,7 +566,7 @@ fn main() {
         EXPECT_TRUE(res.hasCode("E_SEMA_BOUND_VIOLATION")) << res.diags.renderHuman(res.sources);
     }
     {
-        const auto res = checkM42Source(R"(
+        const auto res = checkConcurrencySource(R"(
 module m
 @thread_confined
 struct LocalOnly {
@@ -583,7 +583,7 @@ fn main() {
         EXPECT_TRUE(res.hasCode("E_SEMA_BOUND_VIOLATION")) << res.diags.renderHuman(res.sources);
     }
     {
-        const auto res = checkM42Source(R"(
+        const auto res = checkConcurrencySource(R"(
 module m
 fn main() {
     let x = 10
@@ -600,7 +600,7 @@ fn main() {
 TEST(ConcurrencyTest, RejectsScopeViolationsMissingCapSendShareAndPinnedAliasing)
 {
     {
-        const auto res = checkM42Source(R"(
+        const auto res = checkConcurrencySource(R"(
 module m
 fn main() {
     scope |s| {
@@ -612,7 +612,7 @@ fn main() {
         EXPECT_TRUE(res.hasCode("E_SEMA_MISSING_CAP")) << res.diags.renderHuman(res.sources);
     }
     {
-        const auto res = checkM42Source(R"(
+        const auto res = checkConcurrencySource(R"(
 module m
 fn main() needs Tasks {
     scope |s| {
@@ -625,7 +625,7 @@ fn main() needs Tasks {
         EXPECT_TRUE(res.hasCode("E_SEMA_SCOPE_CAPTURE")) << res.diags.renderHuman(res.sources);
     }
     {
-        const auto res = checkM42Source(R"(
+        const auto res = checkConcurrencySource(R"(
 module m
 @thread_confined
 struct LocalOnly { x: i32 }
@@ -640,7 +640,7 @@ fn main() needs Tasks {
         EXPECT_TRUE(res.hasCode("E_SEMA_NOT_SHARE")) << res.diags.renderHuman(res.sources);
     }
     {
-        const auto res = checkM42Source(R"(
+        const auto res = checkConcurrencySource(R"(
 module m
 @thread_confined
 struct LocalOnly { x: i32 }
@@ -657,7 +657,7 @@ fn main() needs Tasks {
         EXPECT_TRUE(res.hasCode("E_SEMA_NOT_SEND")) << res.diags.renderHuman(res.sources);
     }
     {
-        const auto res = checkM42Source(R"(
+        const auto res = checkConcurrencySource(R"(
 module m
 fn main() needs Tasks {
     scope |s| {
@@ -669,7 +669,7 @@ fn main() needs Tasks {
         EXPECT_TRUE(res.hasCode("E_SEMA_NOT_SEND")) << res.diags.renderHuman(res.sources);
     }
     {
-        const auto res = checkM42Source(R"(
+        const auto res = checkConcurrencySource(R"(
 module m
 fn do_block() needs Blocking {}
 fn main() needs Tasks, Blocking {
@@ -684,7 +684,7 @@ fn main() needs Tasks, Blocking {
         EXPECT_TRUE(res.hasCode("E_SEMA_TASK_FORBIDDEN_CAP")) << res.diags.renderHuman(res.sources);
     }
     {
-        const auto res = checkM42Source(R"(
+        const auto res = checkConcurrencySource(R"(
 module m
 fn main() needs Tasks, Rng {
     scope |s| {
@@ -698,7 +698,7 @@ fn main() needs Tasks, Rng {
         EXPECT_TRUE(res.hasCode("E_SEMA_TASK_FORBIDDEN_CAP")) << res.diags.renderHuman(res.sources);
     }
     {
-        const auto res = checkM42Source(R"(
+        const auto res = checkConcurrencySource(R"(
 module m
 fn main() needs Tasks {
     var x: i32 = 1
@@ -714,7 +714,7 @@ fn main() needs Tasks {
         EXPECT_TRUE(res.hasCode("E_SEMA_ALIAS_CONFLICT")) << res.diags.renderHuman(res.sources);
     }
     {
-        const auto res = checkM42Source(R"(
+        const auto res = checkConcurrencySource(R"(
 module m
 fn main() needs Tasks {
     var x: i32 = 1
@@ -728,7 +728,7 @@ fn main() needs Tasks {
         EXPECT_TRUE(res.hasCode("E_SEMA_ALIAS_CONFLICT")) << res.diags.renderHuman(res.sources);
     }
     {
-        const auto res = checkM42Source(R"(
+        const auto res = checkConcurrencySource(R"(
 module m
 fn main() needs Tasks {
     scope |s| {
@@ -741,7 +741,7 @@ fn main() needs Tasks {
         EXPECT_TRUE(res.hasCode("E_SEMA_USE_AFTER_MOVE")) << res.diags.renderHuman(res.sources);
     }
     {
-        const auto res = checkM42Source(R"(
+        const auto res = checkConcurrencySource(R"(
 module m
 fn main() needs Tasks {
     scope |s| {
@@ -756,7 +756,7 @@ fn main() needs Tasks {
 TEST(ConcurrencyTest, RejectsTableEachMismatchAliasingAndIndependentForViolations)
 {
     {
-        const auto res = checkM42Source(R"(
+        const auto res = checkConcurrencySource(R"(
 module m
 table P { x: i32, y: i32 }
 fn main() {
@@ -770,7 +770,7 @@ fn main() {
         EXPECT_TRUE(res.hasCode("E_SEMA_TABLE_MISMATCH")) << res.diags.renderHuman(res.sources);
     }
     {
-        const auto res = checkM42Source(R"(
+        const auto res = checkConcurrencySource(R"(
 module m
 table P { x: i32, y: i32 }
 fn main() {
@@ -783,7 +783,7 @@ fn main() {
         EXPECT_TRUE(res.hasCode("E_SEMA_ALIAS_CONFLICT")) << res.diags.renderHuman(res.sources);
     }
     {
-        const auto res = checkM42Source(R"(
+        const auto res = checkConcurrencySource(R"(
 module m
 table P { x: i32, y: i32 }
 fn main() {
@@ -796,7 +796,7 @@ fn main() {
         EXPECT_TRUE(res.hasCode("E_SEMA_MISSING_CAP")) << res.diags.renderHuman(res.sources);
     }
     {
-        const auto res = checkM42Source(R"(
+        const auto res = checkConcurrencySource(R"(
 module m
 table P { x: i32, y: i32 }
 fn main() needs Tasks {
@@ -816,7 +816,7 @@ fn main() needs Tasks {
         EXPECT_TRUE(res.hasCode("E_SEMA_ALIAS_CONFLICT")) << res.diags.renderHuman(res.sources);
     }
     {
-        const auto res = checkM42Source(R"(
+        const auto res = checkConcurrencySource(R"(
 module m
 fn main() {
     var acc: i32 = 0
@@ -829,7 +829,7 @@ fn main() {
         EXPECT_TRUE(res.hasCode("E_SEMA_INDEPENDENT_FOR_CAPTURE")) << res.diags.renderHuman(res.sources);
     }
     {
-        const auto res = checkM42Source(R"(
+        const auto res = checkConcurrencySource(R"(
 module m
 fn main() needs Rng {
     let xs = [1i32, 2, 3]
@@ -842,7 +842,7 @@ fn main() needs Rng {
         EXPECT_TRUE(res.hasCode("E_SEMA_INDEPENDENT_FOR_CAP")) << res.diags.renderHuman(res.sources);
     }
     {
-        const auto res = checkM42Source(R"(
+        const auto res = checkConcurrencySource(R"(
 module m
 fn main() {
     let xs = [1i32, 2, 3]
@@ -856,7 +856,7 @@ fn main() {
         EXPECT_TRUE(res.hasCode("E_SEMA_INDEPENDENT_FOR_CONTROL_FLOW")) << res.diags.renderHuman(res.sources);
     }
     {
-        const auto res = checkM42Source(R"(
+        const auto res = checkConcurrencySource(R"(
 module m
 fn main() {
     let xs = [1i32, 2, 3]
@@ -870,7 +870,7 @@ fn main() {
         EXPECT_TRUE(res.hasCode("E_SEMA_INDEPENDENT_FOR_CONTROL_FLOW")) << res.diags.renderHuman(res.sources);
     }
     {
-        const auto res = checkM42Source(R"(
+        const auto res = checkConcurrencySource(R"(
 module m
 enum E { Err }
 fn f() -> i32 fails E { fail E.Err }
@@ -884,7 +884,7 @@ fn main() fails E {
         EXPECT_TRUE(res.hasCode("E_SEMA_INDEPENDENT_FOR_CONTROL_FLOW")) << res.diags.renderHuman(res.sources);
     }
     {
-        const auto res = checkM42Source(R"(
+        const auto res = checkConcurrencySource(R"(
 module m
 @thread_confined
 struct LocalOnly { x: i32 }
@@ -901,8 +901,8 @@ fn main() {
 
 TEST(ConcurrencyTest, FallibleSpawnedTasksJoinCatchTryAndUnjoinedCleanup)
 {
-    emitAndRunStrictC11M42(R"(
-module m42_fallible_tasks
+    emitAndRunConcurrencyC11(R"(
+module conc_fallible_tasks
 
 enum TaskErr { Failed(i32) }
 
@@ -984,10 +984,10 @@ fn main() needs Tasks {
     io.println(try_err)
 }
 )",
-                           "4\n", "stria_m42_fallible_tasks");
+                             "4\n", "stria_conc_fallible_tasks");
 
     {
-        const auto res = checkM42Source(R"(
+        const auto res = checkConcurrencySource(R"(
 module m
 enum E { Bad }
 fn boom() -> i32 fails E { fail E.Bad }
@@ -1004,7 +1004,7 @@ fn main() needs Tasks {
         EXPECT_TRUE(res.hasCode("E_SEMA_UNHANDLED_FAIL")) << res.diags.renderHuman(res.sources);
     }
     {
-        const auto res = checkM42Source(R"(
+        const auto res = checkConcurrencySource(R"(
 module m
 @thread_confined
 struct LocalErr { code: i32 }
@@ -1025,8 +1025,8 @@ fn main() needs Tasks {
 
 TEST(ConcurrencyTest, TableParEachEdgeSizesAndMoveOwnedTableIntoSpawn)
 {
-    emitAndRunStrictC11M42(R"(
-module m42_edges_move
+    emitAndRunConcurrencyC11(R"(
+module conc_edges_move
 
 table Row {
     val: i32,
@@ -1073,13 +1073,13 @@ fn main() needs Tasks {
     io.println(out_sum)
 }
 )",
-                           "15\n", "stria_m42_edges_move");
+                             "15\n", "stria_conc_edges_move");
 }
 
 TEST(ConcurrencyTest, ValueReturningScopeWeakLockMovesNestedScopeAndCaps)
 {
-    emitAndRunStrictC11M42(R"(
-module m42_regressions_rt
+    emitAndRunConcurrencyC11(R"(
+module conc_regressions_rt
 
 table LockRow {
     wl: WeakLock[i32],
@@ -1176,14 +1176,14 @@ fn main() needs Tasks, Clock {
     io.println(scope_val)
 }
 )",
-                           "42\n", "stria_m42_rt_regressions");
+                             "42\n", "stria_conc_rt_regressions");
 }
 
-TEST(ConcurrencyTest, RejectsPass1ReviewEdgeCasesAndRegressions)
+TEST(ConcurrencyTest, RejectsParallelClosureAliasingAndScopeEdgeCases)
 {
     // Missing `par` on Scope.spawn and Table.par_each.
     {
-        const auto res = checkM42Source(R"(
+        const auto res = checkConcurrencySource(R"(
 module m
 fn main() needs Tasks {
     scope |s| {
@@ -1195,7 +1195,7 @@ fn main() needs Tasks {
         EXPECT_TRUE(res.hasCode("E_SEMA_TYPE_MISMATCH")) << res.diags.renderHuman(res.sources);
     }
     {
-        const auto res = checkM42Source(R"(
+        const auto res = checkConcurrencySource(R"(
 module m
 table P { x: i32 }
 fn main() needs Tasks {
@@ -1207,7 +1207,7 @@ fn main() needs Tasks {
     }
     // Indirect closure variable in Scope.spawn.
     {
-        const auto res = checkM42Source(R"(
+        const auto res = checkConcurrencySource(R"(
 module m
 fn main() needs Tasks {
     let f: par fn once() -> i32 = par || 1
@@ -1221,7 +1221,7 @@ fn main() needs Tasks {
     }
     // Non-Plain owning `in` column in Table.each and Table.par_each.
     {
-        const auto res = checkM42Source(R"(
+        const auto res = checkConcurrencySource(R"(
 module m
 table Inner { a: i32 }
 table Outer { child: Table[Inner] }
@@ -1233,7 +1233,7 @@ fn main() {
         EXPECT_TRUE(res.hasCode("E_SEMA_FOR_NON_PLAIN")) << res.diags.renderHuman(res.sources);
     }
     {
-        const auto res = checkM42Source(R"(
+        const auto res = checkConcurrencySource(R"(
 module m
 table Inner { a: i32 }
 table Outer { child: Table[Inner] }
@@ -1246,7 +1246,7 @@ fn main() needs Tasks {
     }
     // Reject `move` into borrowed `in` InteriorMut param, WeakStmt, and Atomic.*.
     {
-        const auto res = checkM42Source(R"(
+        const auto res = checkConcurrencySource(R"(
 module m
 fn read_atomic(a: Atomic[i32]) -> i32 { Atomic.load(a, .seq_cst) }
 fn main() {
@@ -1257,7 +1257,7 @@ fn main() {
         EXPECT_TRUE(res.hasCode("E_SEMA_MOVE_INTO_IN")) << res.diags.renderHuman(res.sources);
     }
     {
-        const auto res = checkM42Source(R"(
+        const auto res = checkConcurrencySource(R"(
 module m
 fn main() {
     let wl = WeakLock.new(1i32)
@@ -1270,7 +1270,7 @@ fn main() {
         EXPECT_TRUE(res.hasCode("E_SEMA_MOVE_INTO_IN")) << res.diags.renderHuman(res.sources);
     }
     {
-        const auto res = checkM42Source(R"(
+        const auto res = checkConcurrencySource(R"(
 module m
 fn main() {
     let a = Atomic.new(1i32)
@@ -1281,7 +1281,7 @@ fn main() {
     }
     // Reject nested weak_section re-locking the same WeakLock.
     {
-        const auto res = checkM42Source(R"(
+        const auto res = checkConcurrencySource(R"(
 module m
 fn main() {
     let wl = WeakLock.new(1i32)
@@ -1298,7 +1298,7 @@ fn main() {
     }
     // Reject moving or mutating WeakLock inside its own weak_section.
     {
-        const auto res = checkM42Source(R"(
+        const auto res = checkConcurrencySource(R"(
 module m
 fn main() {
     var wl = WeakLock.new(1i32)
@@ -1312,7 +1312,7 @@ fn main() {
         EXPECT_TRUE(res.hasCode("E_SEMA_ALIAS_CONFLICT")) << res.diags.renderHuman(res.sources);
     }
     {
-        const auto res = checkM42Source(R"(
+        const auto res = checkConcurrencySource(R"(
 module m
 fn consume(move _w: WeakLock[i32]) {}
 fn main() {
@@ -1328,7 +1328,7 @@ fn main() {
     }
     // Reject scope returning Task or ScopeHandle, and Task/ScopeHandle in inout param or closure.
     {
-        const auto res = checkM42Source(R"(
+        const auto res = checkConcurrencySource(R"(
 module m
 fn main() needs Tasks {
     let _bad = {
@@ -1341,7 +1341,7 @@ fn main() needs Tasks {
         EXPECT_TRUE(res.hasCode("E_SEMA_VIEW_ESCAPE")) << res.diags.renderHuman(res.sources);
     }
     {
-        const auto res = checkM42Source(R"(
+        const auto res = checkConcurrencySource(R"(
 module m
 fn main() needs Tasks {
     let _bad = {
@@ -1354,7 +1354,7 @@ fn main() needs Tasks {
         EXPECT_TRUE(res.hasCode("E_SEMA_VIEW_ESCAPE")) << res.diags.renderHuman(res.sources);
     }
     {
-        const auto res = checkM42Source(R"(
+        const auto res = checkConcurrencySource(R"(
 module m
 fn smuggle(inout _slot: Option[Task[i32]]) {}
 fn main() {}
@@ -1362,7 +1362,7 @@ fn main() {}
         EXPECT_TRUE(res.hasCode("E_SEMA_VIEW_ESCAPE")) << res.diags.renderHuman(res.sources);
     }
     {
-        const auto res = checkM42Source(R"(
+        const auto res = checkConcurrencySource(R"(
 module m
 fn take_cb(_cb: fn(Task[i32])) {}
 fn main() {}
@@ -1371,7 +1371,7 @@ fn main() {}
     }
     // Reject invalid Task[T] element types in annotations.
     {
-        const auto res = checkM42Source(R"(
+        const auto res = checkConcurrencySource(R"(
 module m
 @thread_confined
 struct LocalOnly { x: i32 }
@@ -1381,7 +1381,7 @@ fn main() {}
         EXPECT_TRUE(res.hasCode("E_SEMA_NOT_SEND")) << res.diags.renderHuman(res.sources);
     }
     {
-        const auto res = checkM42Source(R"(
+        const auto res = checkConcurrencySource(R"(
 module m
 fn f(_t: Task[Str]) {}
 fn main() {}
@@ -1390,7 +1390,7 @@ fn main() {}
     }
     // Reject loop back-edge mutation and pre-spawn defer accessing pinned borrow inside scope.
     {
-        const auto res = checkM42Source(R"(
+        const auto res = checkConcurrencySource(R"(
 module m
 fn main() needs Tasks {
     var x: i32 = 0
@@ -1405,7 +1405,7 @@ fn main() needs Tasks {
         EXPECT_TRUE(res.hasCode("E_SEMA_ALIAS_CONFLICT")) << res.diags.renderHuman(res.sources);
     }
     {
-        const auto res = checkM42Source(R"(
+        const auto res = checkConcurrencySource(R"(
 module m
 fn main() needs Tasks {
     var x: i32 = 0
@@ -1419,7 +1419,7 @@ fn main() needs Tasks {
     }
     // Reject distinct table fields on the same wrapper struct and indirect closure capturing table.
     {
-        const auto res = checkM42Source(R"(
+        const auto res = checkConcurrencySource(R"(
 module m
 table P { x: i32, y: i32 }
 struct World { t1: Table[P], t2: Table[P] }
@@ -1431,7 +1431,7 @@ fn main() {
         EXPECT_TRUE(res.hasCode("E_SEMA_TABLE_MISMATCH")) << res.diags.renderHuman(res.sources);
     }
     {
-        const auto res = checkM42Source(R"(
+        const auto res = checkConcurrencySource(R"(
 module m
 table P { x: i32 }
 fn main() {
@@ -1446,7 +1446,7 @@ fn main() {
         EXPECT_TRUE(res.hasCode("E_SEMA_ALIAS_CONFLICT")) << res.diags.renderHuman(res.sources);
     }
     {
-        const auto res = checkM42Source(R"(
+        const auto res = checkConcurrencySource(R"(
 module m
 table P { x: i32 }
 fn main() needs Tasks {
@@ -1460,7 +1460,7 @@ fn main() needs Tasks {
     }
     // Reject Table.par_each over @thread_confined column.
     {
-        const auto res = checkM42Source(R"(
+        const auto res = checkConcurrencySource(R"(
 module m
 @thread_confined
 struct LocalOnly { x: i32 }
@@ -1474,7 +1474,7 @@ fn main() needs Tasks {
     }
     // Reject independent for with non-Share outer read, non-Share element, fail, or labeled outer continue.
     {
-        const auto res = checkM42Source(R"(
+        const auto res = checkConcurrencySource(R"(
 module m
 @thread_confined
 struct LocalOnly { x: i32 }
@@ -1489,7 +1489,7 @@ fn main() {
         EXPECT_TRUE(res.hasCode("E_SEMA_NOT_SHARE")) << res.diags.renderHuman(res.sources);
     }
     {
-        const auto res = checkM42Source(R"(
+        const auto res = checkConcurrencySource(R"(
 module m
 @thread_confined
 struct LocalOnly { x: i32 }
@@ -1503,7 +1503,7 @@ fn main() {
         EXPECT_TRUE(res.hasCode("E_SEMA_NOT_SHARE")) << res.diags.renderHuman(res.sources);
     }
     {
-        const auto res = checkM42Source(R"(
+        const auto res = checkConcurrencySource(R"(
 module m
 enum E { Bad }
 fn main() fails E {
@@ -1516,7 +1516,7 @@ fn main() fails E {
         EXPECT_TRUE(res.hasCode("E_SEMA_INDEPENDENT_FOR_CONTROL_FLOW")) << res.diags.renderHuman(res.sources);
     }
     {
-        const auto res = checkM42Source(R"(
+        const auto res = checkConcurrencySource(R"(
 module m
 fn main() {
     let xs = [1i32, 2]
@@ -1532,7 +1532,7 @@ fn main() {
     }
     // Reject for inout aliasing the iterated array and for inout over a @packed array field.
     {
-        const auto res = checkM42Source(R"(
+        const auto res = checkConcurrencySource(R"(
 module m
 fn main() {
     var xs = [1i32, 2, 3]
@@ -1544,7 +1544,7 @@ fn main() {
         EXPECT_TRUE(res.hasCode("E_SEMA_ALIAS_CONFLICT")) << res.diags.renderHuman(res.sources);
     }
     {
-        const auto res = checkM42Source(R"(
+        const auto res = checkConcurrencySource(R"(
 module m
 @packed
 struct PackedArr {
@@ -1562,7 +1562,7 @@ fn main() {
     }
     // Reject defer mutating a local that is later moved before scope exit.
     {
-        const auto res = checkM42Source(R"(
+        const auto res = checkConcurrencySource(R"(
 module m
 table P { x: i32 }
 fn main() {

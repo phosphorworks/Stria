@@ -1,0 +1,150 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+module containers_arena
+
+@flat
+struct PipelineConfig {
+    arena_bytes: usize,
+    decay_step: u8,
+}
+
+@flat
+struct StackBuf {
+    data: [u8; 64],
+}
+
+const CONFIG: PipelineConfig = PipelineConfig.{
+    arena_bytes: 2048usize,
+    decay_step: 12u8,
+}
+
+const SEED_HEAT: [u8; 4] = [8u8, 20u8, 35u8, 5u8]
+
+static_assert(CONFIG.arena_bytes == 2048usize)
+static_assert(SEED_HEAT[1usize] == 20u8)
+
+table Jobs {
+    weight: i32,
+    heat: u8,
+    tag: u32,
+}
+
+fn cool_u8x16(levels: u8x16, step: u8) -> u8x16 {
+    levels -| u8x16.splat(step)
+}
+
+fn format_scratch_summary(inout arena: BumpArena, label: Str, count: usize, total: i32) -> String needs Alloc {
+    with Scratch = inout arena {
+        var scratch_ids = TempVec.[i32].with_capacity(4usize)
+        TempVec.push(inout scratch_ids, total)
+        let scratch_slice = TempVec.as_slice(scratch_ids)
+
+        let line = TempStr.fmt("{}: count={} total={}", label, count, scratch_slice[0usize])
+        String.fmt("[{}]", line)
+    }
+}
+
+fn main(args: view [Str]) -> i32 needs Alloc {
+    let run_name: Str = if Slice.len(args) > 1usize {
+        args[1usize]
+    } else {
+        "default"
+    }
+
+    // Build an owned Vec and cool each sample with branchless saturating subtraction.
+    var cooled = Vec.[u8].with_capacity(4usize)
+    for h in SEED_HEAT {
+        Vec.push(inout cooled, h -| CONFIG.decay_step)
+    }
+    assert(Vec.len(cooled) == 4usize)
+    assert(cooled[0usize] == 0u8)
+    assert(cooled[1usize] == 8u8)
+    assert(cooled[2usize] == 23u8)
+    assert(cooled[3usize] == 0u8)
+
+    let simd_cooled = cool_u8x16(u8x16.splat(10u8), CONFIG.decay_step)
+    assert(vec.sum(simd_cooled) == 0u8)
+
+    // Exercise owned String and Vec[String] lifecycle.
+    var names = Vec.[String].with_capacity(2usize)
+    var primary = String.from_str("job-")
+    String.push_str(inout primary, run_name)
+    Vec.push(inout names, move primary)
+    assert(Vec.len(names) == 1usize)
+
+    // Store jobs in a generational SoA Table and verify stale handle rejection.
+    var jobs = Jobs.new(4usize)
+    let j1 = Table.insert(inout jobs, Jobs.{ weight: 10, heat: cooled[1usize], tag: 1u32 })
+    let j2 = Table.insert(inout jobs, Jobs.{ weight: 25, heat: cooled[2usize], tag: 2u32 })
+    let j3 = Table.insert(inout jobs, Jobs.{ weight: 15, heat: cooled[0usize], tag: 3u32 })
+
+    assert(Table.remove(inout jobs, j2))
+    assert(!Table.is_alive(jobs, j2))
+    match Table.get(jobs, j2) {
+        .Some(_) => assert(false),
+        .None => {},
+    }
+
+    let j4 = Table.insert(inout jobs, Jobs.{ weight: 30, heat: 4u8, tag: 4u32 })
+    assert(j4 != j2)
+    assert(Table.is_alive(jobs, j1))
+    assert(Table.is_alive(jobs, j3))
+    assert(Table.is_alive(jobs, j4))
+    match Table.get(jobs, j4) {
+        .Some(row) => assert(row.tag == 4u32),
+        .None => assert(false),
+    }
+
+    var total_weight: i32 = 0
+    Table.each(in jobs.col.weight, |_, w| {
+        total_weight = total_weight + w
+    })
+    assert(total_weight == 55)
+
+    // Reuse a fixed-size BumpArena across scratch scopes.
+    var arena = BumpArena.new(CONFIG.arena_bytes)
+    let summary = format_scratch_summary(inout arena, String.as_str(names[0usize]), Table.len(jobs), total_weight)
+    BumpArena.reset(inout arena)
+    let reused = format_scratch_summary(inout arena, "reset", Vec.len(cooled), 1)
+    assert(String.as_str(reused) == "[reset: count=4 total=1]")
+
+    // Format into a stack buffer with zero heap allocation.
+    var stack_buf = StackBuf.{ ..zeroed }
+    var out_slice = Slice.as_mut(inout stack_buf.data)
+    let written = fmt.to(inout out_slice, "cooled={},{}", cooled[1usize], cooled[2usize])
+    match written {
+        .Some(n) => io.println(Slice.sub(Slice.as_view(stack_buf.data), 0usize, n)),
+        .None => assert(false),
+    }
+
+    io.println(String.as_str(summary))
+    return 0
+}
+
+test "vec string and scratch formatting" {
+    var nums = Vec.[i32].new()
+    Vec.push(inout nums, 3)
+    Vec.push(inout nums, 7)
+    let popped = Vec.pop(inout nums)
+    match popped {
+        .Some(v) => assert(v == 7),
+        .None => assert(false),
+    }
+    var arena = BumpArena.new(1024usize)
+    let msg = format_scratch_summary(inout arena, "unit", Vec.len(nums), nums[0usize])
+    assert(String.as_str(msg) == "[unit: count=1 total=3]")
+}
+
+test "generational handles and saturating sub" {
+    var jobs = Jobs.new(2usize)
+    let id_a = Table.insert(inout jobs, Jobs.{ weight: 5, heat: 9u8 -| 20u8, tag: 1u32 })
+    let id_b = Table.insert(inout jobs, Jobs.{ weight: 8, heat: 20u8 -| 9u8, tag: 2u32 })
+    assert(Table.remove(inout jobs, id_a))
+    assert(!Table.is_alive(jobs, id_a))
+    assert(Table.is_alive(jobs, id_b))
+    match Table.get(jobs, id_b) {
+        .Some(row) => assert(row.heat == 11u8),
+        .None => assert(false),
+    }
+}

@@ -22,22 +22,31 @@ std::filesystem::path examplePath(const char* name)
 
 TEST(EmitCTest, RunsHelloExampleEndToEnd)
 {
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
     const ProcResult r = runCommand({STRIA_BIN_PATH, "run", examplePath("hello.stria").string()});
     ASSERT_EQ(r.exitCode, 0) << "stderr:\n" << r.stderrText;
     EXPECT_TRUE(r.stderrText.empty()) << r.stderrText;
     EXPECT_EQ(r.stdoutText, "hello from Stria\n35\n");
+
+    const ProcResult rArg =
+        runCommand({STRIA_BIN_PATH, "run", examplePath("hello.stria").string(), "--", "custom greeting"});
+    ASSERT_EQ(rArg.exitCode, 0) << "stderr:\n" << rArg.stderrText;
+    EXPECT_TRUE(rArg.stderrText.empty()) << rArg.stderrText;
+    EXPECT_EQ(rArg.stdoutText, "custom greeting\n35\n");
 }
 
 TEST(EmitCTest, RunsParticlesSoATableExampleEndToEnd)
 {
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
     const ProcResult r = runCommand({STRIA_BIN_PATH, "run", examplePath("particles.stria").string()});
     ASSERT_EQ(r.exitCode, 0) << "stderr:\n" << r.stderrText;
     EXPECT_TRUE(r.stderrText.empty()) << r.stderrText;
-    EXPECT_EQ(r.stdoutText, "18\n16\n4\n255\n");
+    EXPECT_EQ(r.stdoutText, "18\n16\n4\n255\n0\n");
 }
 
 TEST(EmitCTest, RunsStateMachineWithMatchOptionAndLifoDeferEndToEnd)
 {
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
     const ProcResult r = runCommand({STRIA_BIN_PATH, "run", examplePath("state_machine.stria").string()});
     ASSERT_EQ(r.exitCode, 0) << "stderr:\n" << r.stderrText;
     EXPECT_TRUE(r.stderrText.empty()) << r.stderrText;
@@ -46,6 +55,7 @@ TEST(EmitCTest, RunsStateMachineWithMatchOptionAndLifoDeferEndToEnd)
 
 TEST(EmitCTest, EmitCAndBuildCommandsProduceWorkingBinary)
 {
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
     const auto dir = StriaTest::makeUniqueTempDir("stria_build_cmd");
     ASSERT_FALSE(dir.empty());
     const StriaTest::TempDirGuard guard(dir);
@@ -71,6 +81,7 @@ TEST(EmitCTest, EmitCAndBuildCommandsProduceWorkingBinary)
 
 TEST(EmitCTest, HandlesTableReturnNestedDropsArrayAndSliceLoopsMinIntsAndUnitNever)
 {
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
     const auto dir = StriaTest::makeUniqueTempDir("stria_edge_cases");
     ASSERT_FALSE(dir.empty());
     const StriaTest::TempDirGuard guard(dir);
@@ -158,6 +169,7 @@ fn main() {
 
 TEST(EmitCTest, TrapsOnCheckedIntegerOverflowAndBoundsViolation)
 {
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
     const auto dir = StriaTest::makeUniqueTempDir("stria_trap_test");
     ASSERT_FALSE(dir.empty());
     const StriaTest::TempDirGuard guard(dir);
@@ -186,6 +198,7 @@ TEST(EmitCTest, TrapsOnCheckedIntegerOverflowAndBoundsViolation)
 
 TEST(EmitCTest, CheckJsonReportsSemanticErrorsAcrossMultipleFiles)
 {
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
     const auto dir = StriaTest::makeUniqueTempDir("stria_json_test");
     ASSERT_FALSE(dir.empty());
     const StriaTest::TempDirGuard guard(dir);
@@ -212,6 +225,7 @@ TEST(EmitCTest, CheckJsonReportsSemanticErrorsAcrossMultipleFiles)
 
 TEST(EmitCTest, HandlesNestedDefersWildcardDropsRvalueProjectionsAndSelfRefViews)
 {
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
     const auto dir = StriaTest::makeUniqueTempDir("stria_edge_cases_test");
     ASSERT_FALSE(dir.empty());
     const StriaTest::TempDirGuard guard(dir);

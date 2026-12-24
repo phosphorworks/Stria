@@ -23,7 +23,7 @@ namespace {
 using StriaTest::ProcResult;
 using StriaTest::runCommand;
 
-struct M34CheckOutput
+struct ClosureFfiCheckOutput
 {
     Stria::SourceManager sources;
     Stria::StringPool strings;
@@ -42,9 +42,9 @@ struct M34CheckOutput
     }
 };
 
-M34CheckOutput checkM34Source(std::string_view src)
+ClosureFfiCheckOutput checkClosureFfiSource(std::string_view src)
 {
-    M34CheckOutput out;
+    ClosureFfiCheckOutput out;
     const Stria::FileId fid = out.sources.addFile("test.stria", std::string(src));
     const auto toks = Stria::lexFile(fid, out.sources, out.strings, out.diags);
     const Stria::NodeId root = Stria::parseFile(toks, out.sources, out.strings, out.ast, out.diags);
@@ -107,7 +107,7 @@ TEST(ClosuresFfiStdTest, RunsExampleEndToEndWithStrictGccAndClangAndAsanUbsan)
         << testRes.stdoutText;
     EXPECT_NE(testRes.stdoutText.find("test result: ok. 2 passed, 0 failed"), std::string::npos) << testRes.stdoutText;
 
-    const auto dir = StriaTest::makeUniqueTempDir("stria_m34_c11");
+    const auto dir = StriaTest::makeUniqueTempDir("stria_closures_c11");
     ASSERT_FALSE(dir.empty());
     const StriaTest::TempDirGuard guard(dir);
     const auto cPath = guard.path() / "closures_ffi_std.c";
@@ -115,14 +115,14 @@ TEST(ClosuresFfiStdTest, RunsExampleEndToEndWithStrictGccAndClangAndAsanUbsan)
     const ProcResult emitRes = runCommand({STRIA_BIN_PATH, "emit-c", exPath.string(), "-o", cPath.string()});
     ASSERT_EQ(emitRes.exitCode, 0) << emitRes.stderrText;
 
-    compileAndRunStrictC11(cPath, guard.path(), "-1234\n", "m34_cc");
+    compileAndRunStrictC11(cPath, guard.path(), "-1234\n", "closures_cc");
 }
 
 TEST(ClosuresFfiStdTest, EnforcesClosureCaptureCallModeAndEscapeRulesInSema)
 {
     // 1. Linear capture forbidden in all closures.
     {
-        const auto res = checkM34Source(R"(
+        const auto res = checkClosureFfiSource(R"(
 module m
 linear struct Tok { id: i32 }
 fn consume(move t: Tok) { let _ = Tok.unpack(move t) }
@@ -138,7 +138,7 @@ fn main() {
 
     // 2. Move capture forbidden in multi-call closures (`fn`, `fn mut`, `par fn`).
     {
-        const auto r1 = checkM34Source(R"(
+        const auto r1 = checkClosureFfiSource(R"(
 module m
 table Rows { v: i32 }
 fn take(move r: Rows) -> usize { Table.len(r) }
@@ -150,7 +150,7 @@ fn main() {
 )");
         EXPECT_TRUE(r1.hasCode("E_SEMA_CLOSURE_MOVE_CAPTURE")) << r1.diags.renderHuman(r1.sources);
 
-        const auto r2 = checkM34Source(R"(
+        const auto r2 = checkClosureFfiSource(R"(
 module m
 table Rows { v: i32 }
 fn take(move r: Rows) -> usize { Table.len(r) }
@@ -165,7 +165,7 @@ fn main() {
 
     // 3. `inout` capture forbidden in `fn` and `par fn`.
     {
-        const auto r1 = checkM34Source(R"(
+        const auto r1 = checkClosureFfiSource(R"(
 module m
 fn main() {
     var x = 1
@@ -175,7 +175,7 @@ fn main() {
 )");
         EXPECT_TRUE(r1.hasCode("E_SEMA_CLOSURE_MUT_CAPTURE")) << r1.diags.renderHuman(r1.sources);
 
-        const auto r2 = checkM34Source(R"(
+        const auto r2 = checkClosureFfiSource(R"(
 module m
 fn main() {
     var x = 1
@@ -188,7 +188,7 @@ fn main() {
 
     // 4. `!Share` (`Rng`) or `mut fn` capability capture forbidden in `fn` and `par fn`.
     {
-        const auto r1 = checkM34Source(R"(
+        const auto r1 = checkClosureFfiSource(R"(
 module m
 fn main() needs Rng {
     let f: fn() -> u64 = || Rng.next_u64()
@@ -197,7 +197,7 @@ fn main() needs Rng {
 )");
         EXPECT_TRUE(r1.hasCode("E_SEMA_CLOSURE_MUT_CAP")) << r1.diags.renderHuman(r1.sources);
 
-        const auto r2 = checkM34Source(R"(
+        const auto r2 = checkClosureFfiSource(R"(
 module m
 cap Counter {
     mut fn bump() -> i32
@@ -215,7 +215,7 @@ fn main() {
 
     // 5. Calling `par fn once` twice fails with `E_SEMA_USE_AFTER_MOVE`.
     {
-        const auto res = checkM34Source(R"(
+        const auto res = checkClosureFfiSource(R"(
 module m
 fn main() {
     let f: par fn once() -> i32 = par || 42
@@ -228,7 +228,7 @@ fn main() {
 
     // 6. Calling `fn mut` through immutable `let` fails with `E_SEMA_IMMUTABLE`.
     {
-        const auto res = checkM34Source(R"(
+        const auto res = checkClosureFfiSource(R"(
 module m
 fn main() {
     var x = 0
@@ -241,21 +241,21 @@ fn main() {
 
     // 7. Non-escaping closures cannot be returned or stored in owning structs/arrays/fails.
     {
-        const auto rRet = checkM34Source(R"(
+        const auto rRet = checkClosureFfiSource(R"(
 module m
 fn make() -> fn(i32) -> i32 { |x| x + 1 }
 fn main() {}
 )");
         EXPECT_TRUE(rRet.hasCode("E_SEMA_VIEW_ESCAPE")) << rRet.diags.renderHuman(rRet.sources);
 
-        const auto rStruct = checkM34Source(R"(
+        const auto rStruct = checkClosureFfiSource(R"(
 module m
 struct Holder { cb: fn(i32) -> i32 }
 fn main() {}
 )");
         EXPECT_TRUE(rStruct.hasCode("E_SEMA_VIEW_ESCAPE")) << rStruct.diags.renderHuman(rStruct.sources);
 
-        const auto rArr = checkM34Source(R"(
+        const auto rArr = checkClosureFfiSource(R"(
 module m
 fn main() {
     let f: fn(i32) -> i32 = |x| x
@@ -264,14 +264,14 @@ fn main() {
 )");
         EXPECT_TRUE(rArr.hasCode("E_SEMA_VIEW_ESCAPE")) << rArr.diags.renderHuman(rArr.sources);
 
-        const auto rFails = checkM34Source(R"(
+        const auto rFails = checkClosureFfiSource(R"(
 module m
 fn bad() fails fn() {}
 fn main() {}
 )");
         EXPECT_TRUE(rFails.hasCode("E_SEMA_VIEW_ESCAPE")) << rFails.diags.renderHuman(rFails.sources);
 
-        const auto rOwn = checkM34Source(R"(
+        const auto rOwn = checkClosureFfiSource(R"(
 module m
 fn main() {
     let _f: own fn() = own || {}
@@ -283,9 +283,10 @@ fn main() {
 
 TEST(ClosuresFfiStdTest, EnforcesExternCCStrTrustAndFfiModulesQuarantine)
 {
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
     // 1. Interior NUL rejected in CStr string literals.
     {
-        const auto res = checkM34Source(R"(
+        const auto res = checkClosureFfiSource(R"(
 module m
 @extern("C")
 fn strlen(s: CStr) -> usize needs Ffi
@@ -298,7 +299,7 @@ fn main() {
 
     // 2. Calling `@extern("C")` without `needs Ffi` or `trust(...)` fails with `E_SEMA_MISSING_CAP`.
     {
-        const auto res = checkM34Source(R"(
+        const auto res = checkClosureFfiSource(R"(
 module m
 @extern("C")
 fn abs(x: i32) -> i32
@@ -311,7 +312,7 @@ fn main() {
 
     // 3. `@extern("C")` rejects body, generics, and `fails`.
     {
-        const auto rBody = checkM34Source(R"(
+        const auto rBody = checkClosureFfiSource(R"(
 module m
 @extern("C")
 fn abs(x: i32) -> i32 { x }
@@ -319,7 +320,7 @@ fn main() {}
 )");
         EXPECT_TRUE(rBody.hasCode("E_SEMA_EXTERN_INVALID")) << rBody.diags.renderHuman(rBody.sources);
 
-        const auto rGen = checkM34Source(R"(
+        const auto rGen = checkClosureFfiSource(R"(
 module m
 @extern("C")
 fn foo[T](x: T) -> T
@@ -327,7 +328,7 @@ fn main() {}
 )");
         EXPECT_TRUE(rGen.hasCode("E_SEMA_EXTERN_INVALID")) << rGen.diags.renderHuman(rGen.sources);
 
-        const auto rFails = checkM34Source(R"(
+        const auto rFails = checkClosureFfiSource(R"(
 module m
 enum E { X }
 @extern("C")
@@ -443,7 +444,7 @@ fn main() {
 
     // 5. `trust("")` / whitespace reason, invalid `@extern` symbol/link/caps, non-extern bodyless fn, and CStr escape.
     {
-        const auto rEmptyTrust = checkM34Source(R"(
+        const auto rEmptyTrust = checkClosureFfiSource(R"(
 module m
 fn main() {
     let _ = trust("") { 1 }
@@ -451,7 +452,7 @@ fn main() {
 )");
         EXPECT_TRUE(rEmptyTrust.hasCode("E_SEMA_TRUST_REASON")) << rEmptyTrust.diags.renderHuman(rEmptyTrust.sources);
 
-        const auto rSpaceTrust = checkM34Source(R"(
+        const auto rSpaceTrust = checkClosureFfiSource(R"(
 module m
 fn main() {
     let _ = trust("   ") { 1 }
@@ -459,7 +460,7 @@ fn main() {
 )");
         EXPECT_TRUE(rSpaceTrust.hasCode("E_SEMA_TRUST_REASON")) << rSpaceTrust.diags.renderHuman(rSpaceTrust.sources);
 
-        const auto rBadSym = checkM34Source(R"(
+        const auto rBadSym = checkClosureFfiSource(R"(
 module m
 @extern("C", symbol = "123;bad")
 fn f(x: i32) -> i32
@@ -467,7 +468,7 @@ fn main() {}
 )");
         EXPECT_TRUE(rBadSym.hasCode("E_SEMA_EXTERN_INVALID")) << rBadSym.diags.renderHuman(rBadSym.sources);
 
-        const auto rBadLink = checkM34Source(R"(
+        const auto rBadLink = checkClosureFfiSource(R"(
 module m
 @extern("C", link = "-Wl,bad")
 fn f(x: i32) -> i32
@@ -475,7 +476,7 @@ fn main() {}
 )");
         EXPECT_TRUE(rBadLink.hasCode("E_SEMA_EXTERN_INVALID")) << rBadLink.diags.renderHuman(rBadLink.sources);
 
-        const auto rBadCap = checkM34Source(R"(
+        const auto rBadCap = checkClosureFfiSource(R"(
 module m
 @extern("C")
 fn abs(x: i32) -> i32 needs Clock
@@ -483,7 +484,7 @@ fn main() {}
 )");
         EXPECT_TRUE(rBadCap.hasCode("E_SEMA_EXTERN_INVALID")) << rBadCap.diags.renderHuman(rBadCap.sources);
 
-        const auto rBodyless = checkM34Source(R"(
+        const auto rBodyless = checkClosureFfiSource(R"(
 module m
 @extern("C")
 fn abs(x: i32) -> i32 needs Ffi
@@ -499,14 +500,14 @@ fn main() {
         EXPECT_TRUE(rBodyless.hasCode("E_SEMA_EXTERN_FN_UNSUPPORTED"))
             << rBodyless.diags.renderHuman(rBodyless.sources);
 
-        const auto rCStrStruct = checkM34Source(R"(
+        const auto rCStrStruct = checkClosureFfiSource(R"(
 module m
 struct BadCStr { s: CStr }
 fn main() {}
 )");
         EXPECT_TRUE(rCStrStruct.hasCode("E_SEMA_VIEW_ESCAPE")) << rCStrStruct.diags.renderHuman(rCStrStruct.sources);
 
-        const auto rCStrRet = checkM34Source(R"(
+        const auto rCStrRet = checkClosureFfiSource(R"(
 module m
 fn leak_cstr() -> CStr { "hi" }
 fn main() {}
@@ -646,7 +647,7 @@ TEST(ClosuresFfiStdTest, RegressesClosureScopeEscapeInvarianceReturnAliasingOrde
 {
     // 1. Inner-block, with-block, outer-var assignment, and inout-param closure escape checks.
     {
-        const auto rBlk = checkM34Source(R"(
+        const auto rBlk = checkClosureFfiSource(R"(
 module m
 fn main() {
     let f: fn(i32) -> i32 = {
@@ -658,7 +659,7 @@ fn main() {
 )");
         EXPECT_TRUE(rBlk.hasCode("E_SEMA_VIEW_ESCAPE")) << rBlk.diags.renderHuman(rBlk.sources);
 
-        const auto rWith = checkM34Source(R"(
+        const auto rWith = checkClosureFfiSource(R"(
 module m
 par cap Tag { fn tag() -> i32 }
 fn seven() -> i32 { 7 }
@@ -673,7 +674,7 @@ fn main() {
 )");
         EXPECT_TRUE(rWith.hasCode("E_SEMA_VIEW_ESCAPE")) << rWith.diags.renderHuman(rWith.sources);
 
-        const auto rWithAssign = checkM34Source(R"(
+        const auto rWithAssign = checkClosureFfiSource(R"(
 module m
 par cap Tag { fn tag() -> i32 }
 fn seven() -> i32 { 7 }
@@ -687,7 +688,7 @@ fn main() {
 )");
         EXPECT_TRUE(rWithAssign.hasCode("E_SEMA_VIEW_ESCAPE")) << rWithAssign.diags.renderHuman(rWithAssign.sources);
 
-        const auto rAssign = checkM34Source(R"(
+        const auto rAssign = checkClosureFfiSource(R"(
 module m
 fn main() {
     var f: fn(i32) -> i32 = |a| a
@@ -701,7 +702,7 @@ fn main() {
 )");
         EXPECT_TRUE(rAssign.hasCode("E_SEMA_VIEW_ESCAPE")) << rAssign.diags.renderHuman(rAssign.sources);
 
-        const auto rInoutParam = checkM34Source(R"(
+        const auto rInoutParam = checkClosureFfiSource(R"(
 module m
 fn store_cb(x: i32, inout out_cb: fn(i32) -> i32) {
     out_cb = |a| a + x
@@ -710,7 +711,7 @@ fn main() {}
 )");
         EXPECT_TRUE(rInoutParam.hasCode("E_SEMA_VIEW_ESCAPE")) << rInoutParam.diags.renderHuman(rInoutParam.sources);
 
-        const auto rOptSomeEsc = checkM34Source(R"(
+        const auto rOptSomeEsc = checkClosureFfiSource(R"(
 module m
 fn main() {
     let opt: Option[fn() -> i32] = {
@@ -722,7 +723,7 @@ fn main() {
 )");
         EXPECT_TRUE(rOptSomeEsc.hasCode("E_SEMA_VIEW_ESCAPE")) << rOptSomeEsc.diags.renderHuman(rOptSomeEsc.sources);
 
-        const auto rCoalesceEsc = checkM34Source(R"(
+        const auto rCoalesceEsc = checkClosureFfiSource(R"(
 module m
 fn main() {
     let opt_none: Option[fn() -> i32] = Option.[fn() -> i32].None
@@ -735,7 +736,7 @@ fn main() {
 )");
         EXPECT_TRUE(rCoalesceEsc.hasCode("E_SEMA_VIEW_ESCAPE")) << rCoalesceEsc.diags.renderHuman(rCoalesceEsc.sources);
 
-        const auto rMatchEsc = checkM34Source(R"(
+        const auto rMatchEsc = checkClosureFfiSource(R"(
 module m
 fn main() {
     var outer_cb: fn() -> i32 = || 0
@@ -755,7 +756,7 @@ fn main() {
 
     // 2. `inout` parameter exact type invariance (forbids `par fn` -> `fn mut` subtype coercion under `inout`).
     {
-        const auto rInout = checkM34Source(R"(
+        const auto rInout = checkClosureFfiSource(R"(
 module m
 fn take_mut(inout f: fn mut(i32)) { f(1) }
 fn main() {
@@ -768,7 +769,7 @@ fn main() {
 
     // 3. Closure `ReturnStmt` inference/unification and non-block unit return enforcement.
     {
-        const auto rRetOk = checkM34Source(R"(
+        const auto rRetOk = checkClosureFfiSource(R"(
 module m
 fn main() {
     let f = |x: i32| {
@@ -780,7 +781,7 @@ fn main() {
 )");
         EXPECT_FALSE(rRetOk.diags.hasErrors()) << rRetOk.diags.renderHuman(rRetOk.sources);
 
-        const auto rRetBad = checkM34Source(R"(
+        const auto rRetBad = checkClosureFfiSource(R"(
 module m
 fn main() {
     let f = |x: i32| {
@@ -792,7 +793,7 @@ fn main() {
 )");
         EXPECT_TRUE(rRetBad.hasCode("E_SEMA_TYPE_MISMATCH")) << rRetBad.diags.renderHuman(rRetBad.sources);
 
-        const auto rUnitNonBlock = checkM34Source(R"(
+        const auto rUnitNonBlock = checkClosureFfiSource(R"(
 module m
 fn main() {
     let f: fn(i32) = |x| x + 1
@@ -802,7 +803,7 @@ fn main() {
         EXPECT_TRUE(rUnitNonBlock.hasCode("E_SEMA_TYPE_MISMATCH"))
             << rUnitNonBlock.diags.renderHuman(rUnitNonBlock.sources);
 
-        const auto rLinearDiscard = checkM34Source(R"(
+        const auto rLinearDiscard = checkClosureFfiSource(R"(
 module m
 linear struct Tok { id: i32 }
 fn main() {
@@ -815,9 +816,9 @@ fn main() {
             << rLinearDiscard.diags.renderHuman(rLinearDiscard.sources);
     }
 
-    // 4. Forward-ordered struct/extern/cap checks after Pass 1b.
+    // 4. Forward-ordered struct, extern, and capability checks after signature resolution.
     {
-        const auto rFwdStruct = checkM34Source(R"(
+        const auto rFwdStruct = checkClosureFfiSource(R"(
 module m
 struct Outer { inner: Inner }
 view struct Inner { cb: fn() }
@@ -825,7 +826,7 @@ fn main() {}
 )");
         EXPECT_TRUE(rFwdStruct.hasCode("E_SEMA_VIEW_ESCAPE")) << rFwdStruct.diags.renderHuman(rFwdStruct.sources);
 
-        const auto rFwdExtern = checkM34Source(R"(
+        const auto rFwdExtern = checkClosureFfiSource(R"(
 module m
 @extern("C")
 fn bad_c(x: BadArg) -> i32
@@ -834,7 +835,7 @@ fn main() {}
 )");
         EXPECT_TRUE(rFwdExtern.hasCode("E_SEMA_EXTERN_INVALID")) << rFwdExtern.diags.renderHuman(rFwdExtern.sources);
 
-        const auto rCapRet = checkM34Source(R"(
+        const auto rCapRet = checkClosureFfiSource(R"(
 module m
 cap BadCap {
     fn get_cb() -> fn()
@@ -846,7 +847,7 @@ fn main() {}
 
     // 5. Closure mutable capture aliasing and `ClosureCall` callee/arg aliasing (`E_SEMA_ALIAS_CONFLICT`).
     {
-        const auto rAlias = checkM34Source(R"(
+        const auto rAlias = checkClosureFfiSource(R"(
 module m
 fn take_both(a: i32, f: fn mut()) {
     let _ = a
@@ -860,7 +861,7 @@ fn main() {
 )");
         EXPECT_TRUE(rAlias.hasCode("E_SEMA_ALIAS_CONFLICT")) << rAlias.diags.renderHuman(rAlias.sources);
 
-        const auto rSelfAlias = checkM34Source(R"(
+        const auto rSelfAlias = checkClosureFfiSource(R"(
 module m
 fn main() {
     var x = 1
@@ -876,7 +877,7 @@ fn main() {
 
     // 6. Affine `Slice.sub` on `view mut [u8]` and `Slice.as_mut` rejecting `view mut [u8]`.
     {
-        const auto rSubAffine = checkM34Source(R"(
+        const auto rSubAffine = checkClosureFfiSource(R"(
 module m
 struct Buf { data: [u8; 4] }
 fn main() {
@@ -888,7 +889,7 @@ fn main() {
 )");
         EXPECT_TRUE(rSubAffine.hasCode("E_SEMA_USE_AFTER_MOVE")) << rSubAffine.diags.renderHuman(rSubAffine.sources);
 
-        const auto rAsMutSlice = checkM34Source(R"(
+        const auto rAsMutSlice = checkClosureFfiSource(R"(
 module m
 struct Buf { data: [u8; 4] }
 fn main() {
@@ -903,7 +904,7 @@ fn main() {
     // 7. Generic fallible closure inference (`FailsItem` unification) and bad generic fn value args (no spurious type
     // error).
     {
-        const auto rGenFail = checkM34Source(R"(
+        const auto rGenFail = checkClosureFfiSource(R"(
 module m
 enum ErrA { Bad }
 fn run_err[T, E](f: fn() -> T fails E) -> T fails E {
@@ -921,7 +922,7 @@ fn main() {
 )");
         EXPECT_FALSE(rGenFail.diags.hasErrors()) << rGenFail.diags.renderHuman(rGenFail.sources);
 
-        const auto rBadGenFn = checkM34Source(R"(
+        const auto rBadGenFn = checkClosureFfiSource(R"(
 module m
 fn id[T](x: T) -> T { x }
 fn main() {
@@ -937,7 +938,7 @@ fn main() {
     //    - `Slice.sub` on empty table column (no NULL + 0 UB)
     //    - `par fn once` owning capture in `if`/`else`, `for` loop (uncalled iterations), `defer`, and direct call arg
     const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
-    const auto dir = StriaTest::makeUniqueTempDir("stria_m34_regress_rt");
+    const auto dir = StriaTest::makeUniqueTempDir("stria_closures_regress_rt");
     ASSERT_FALSE(dir.empty());
     const StriaTest::TempDirGuard guard(dir);
     const auto srcPath = guard.path() / "regress.stria";
@@ -1032,7 +1033,7 @@ fn main() {
 
     const ProcResult emitRes = runCommand({STRIA_BIN_PATH, "emit-c", srcPath.string(), "-o", cPath.string()});
     ASSERT_EQ(emitRes.exitCode, 0) << emitRes.stderrText;
-    compileAndRunStrictC11(cPath, guard.path(), "regress ok\n", "m34_reg");
+    compileAndRunStrictC11(cPath, guard.path(), "regress ok\n", "closures_reg");
 }
 
 } // namespace

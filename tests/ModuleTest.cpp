@@ -204,6 +204,7 @@ TEST(ModuleTest, MatchesModuleGlobs)
 
 TEST(ModuleTest, RunsExampleProjectEndToEnd)
 {
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
     const auto projectDir = std::filesystem::path(STRIA_SOURCE_DIR) / "examples" / "project";
 
     const ProcResult rDir = runCommand({STRIA_BIN_PATH, "run", projectDir.string()});
@@ -223,6 +224,7 @@ TEST(ModuleTest, RunsExampleProjectEndToEnd)
 
 TEST(ModuleTest, ExampleProjectGeneratedCCompilesCleanWithStrictPedanticFlags)
 {
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
     TempProjectDir tmp;
     ASSERT_FALSE(tmp.path().empty());
     const auto projectDir = std::filesystem::path(STRIA_SOURCE_DIR) / "examples" / "project";
@@ -279,6 +281,7 @@ forbid_transitive = ["forbidden"]
 
 TEST(ModuleTest, AllowsLocalShadowingImportAliasAndEmitsWarningFreeUnusedVars)
 {
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
     TempProjectDir tmp;
     ASSERT_FALSE(tmp.path().empty());
     tmp.writeFile("stria.toml", "[package]\nname = \"shadow\"\nversion = \"0.1.0\"\n");
@@ -331,6 +334,7 @@ fn main() {
 
 TEST(ModuleTest, SupportsDiamondImportsAndSharedTypes)
 {
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
     TempProjectDir tmp;
     ASSERT_FALSE(tmp.path().empty());
     tmp.writeFile("stria.toml", R"(
@@ -382,6 +386,7 @@ fn main() {
 
 TEST(ModuleTest, IsolatesIdenticalSymbolNamesAcrossModules)
 {
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
     TempProjectDir tmp;
     ASSERT_FALSE(tmp.path().empty());
     tmp.writeFile("stria.toml", R"(
@@ -617,6 +622,7 @@ fn main() { io.println(engine.tick()) }
 
 TEST(ModuleTest, ResolvesMultiFilePathDependenciesAndLibEntryWithCustomAlias)
 {
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
     TempProjectDir tmp;
     ASSERT_FALSE(tmp.path().empty());
     tmp.writeFile("mylib/stria.toml", R"(
@@ -665,6 +671,7 @@ fn main() {
 
 TEST(ModuleTest, SupportsCrossModuleConstInitializerAndCatchesConstErrorsInSema)
 {
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
     {
         TempProjectDir tmp;
         ASSERT_FALSE(tmp.path().empty());
