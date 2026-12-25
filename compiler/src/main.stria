@@ -5,12 +5,15 @@ module main
 
 import ast
 import diag
+import emit_c
 import intern
 import lexer
 import modules
 import parser
+import rvsdg
 import sema
 import source
+import spirv_emit
 import sys/os as os
 import token
 import types
@@ -21,6 +24,8 @@ fn print_usage() {
     let _ = os.write_stderr("  stria_selfhost parse <file.stria> [--json]\n")
     let _ = os.write_stderr("  stria_selfhost check-syntax <file1.stria> [file2.stria ...] [--json]\n")
     let _ = os.write_stderr("  stria_selfhost check <file.stria | dir | stria.toml> [--json]\n")
+    let _ = os.write_stderr("  stria_selfhost emit-c <file.stria | dir | stria.toml> [-o <out.c>]\n")
+    let _ = os.write_stderr("  stria_selfhost query ir <file.stria | dir | stria.toml> [fn_name] [--json]\n")
 }
 
 fn load_source_file(inout sm: source.SourceMap, path: Str, inout diags: diag.DiagBag) -> u32 needs Alloc {
@@ -198,7 +203,7 @@ fn run_check(target: Str, json_mode: bool) -> i32 needs Alloc {
     let prog = modules.load_program(target, inout sm, inout strings, inout pool, inout diags)
     mod_count = u64.from(Vec.len(prog.modules))
     if (!diag.has_errors(diags)) and (prog.entry_module_id != modules.INVALID_MOD) {
-        let res = sema.check_program(pool, prog, inout strings, inout diags)
+        let res = sema.check_program(inout pool, prog, inout strings, inout diags)
         type_count = u64.from(types.count(res.types))
         fn_count = u64.from(Vec.len(res.fns))
     }
@@ -232,6 +237,93 @@ fn run_check(target: Str, json_mode: bool) -> i32 needs Alloc {
     if ok and write_ok { 0 } else { 1 }
 }
 
+fn run_emit_c(target: Str, out_path: Str, has_out_path: bool) -> i32 needs Alloc {
+    var sm = source.new()
+    var strings = intern.new()
+    var diags = diag.new()
+    var pool = ast.new()
+
+    let prog = modules.load_program(target, inout sm, inout strings, inout pool, inout diags)
+    var c_code = String.new()
+    if (!diag.has_errors(diags)) and (prog.entry_module_id != modules.INVALID_MOD) {
+        let sr = sema.check_program(inout pool, prog, inout strings, inout diags)
+        if !diag.has_errors(diags) {
+            let rm = rvsdg.build_and_optimize(pool, strings, sr)
+            c_code = emit_c.emit_program_c11(pool, strings, sr, rm, sm, inout diags)
+        }
+    }
+
+    if diag.has_errors(diags) {
+        let report = diag.render_human(diags, sm)
+        let _ = os.write_stderr(String.as_str(report))
+        return 1
+    }
+
+    if has_out_path {
+        if !os.write_file(out_path, String.as_str(c_code)) {
+            let msg = String.fmt("error: cannot write output file '{}'\n", out_path)
+            let _ = os.write_stderr(String.as_str(msg))
+            return 1
+        }
+        return 0
+    }
+    if !os.write_stdout(String.as_str(c_code)) {
+        return 1
+    }
+    0
+}
+
+fn run_query_ir(target: Str, filter_fn: Str, json_mode: bool) -> i32 needs Alloc {
+    var sm = source.new()
+    var strings = intern.new()
+    var diags = diag.new()
+    var pool = ast.new()
+
+    let prog = modules.load_program(target, inout sm, inout strings, inout pool, inout diags)
+    var rendered = String.new()
+    var matched_ok = true
+    if (!diag.has_errors(diags)) and (prog.entry_module_id != modules.INVALID_MOD) {
+        let sr = sema.check_program(inout pool, prog, inout strings, inout diags)
+        if !diag.has_errors(diags) {
+            let rm = rvsdg.build_and_optimize(pool, strings, sr)
+            let opt_rendered = if json_mode {
+                rvsdg.format_ir_json(rm, prog, sr, strings, filter_fn)
+            } else {
+                rvsdg.format_ir_human(rm, prog, sr, strings, filter_fn)
+            }
+            match move opt_rendered {
+                .Some(txt) => {
+                    rendered = move txt
+                }
+                .None => {
+                    matched_ok = false
+                    let msg = String.fmt("no function named '{}'", filter_fn)
+                    diag.error(inout diags, "E_QUERY_UNKNOWN_FN", source.span_invalid(), String.as_str(msg))
+                }
+            }
+        }
+    }
+
+    let ok = (!diag.has_errors(diags)) and matched_ok
+    if !ok {
+        if json_mode {
+            var out = String.with_capacity(256usize)
+            String.push_str(inout out, "{\"ok\":false,\"diagnostics\":")
+            diag.push_diagnostics_json_array(inout out, diags, sm)
+            String.push_str(inout out, "}\n")
+            let _ = os.write_stdout(String.as_str(out))
+        } else {
+            let report = diag.render_human(diags, sm)
+            let _ = os.write_stderr(String.as_str(report))
+        }
+        return 1
+    }
+    if !os.write_stdout(String.as_str(rendered)) {
+        return 1
+    }
+    0
+}
+
 fn main(args: view [Str]) -> i32 needs Alloc {
     let argc = Slice.len(args)
     if argc < 2usize {
@@ -240,6 +332,66 @@ fn main(args: view [Str]) -> i32 needs Alloc {
     }
 
     let cmd = args[1usize]
+    if cmd == "emit-c" {
+        var target = ""
+        var has_target = false
+        var out_path = ""
+        var has_out = false
+        var i: usize = 2usize
+        loop {
+            if i >= argc { break }
+            let arg = args[i]
+            if arg == "-o" {
+                if (i + 1usize) >= argc {
+                    print_usage()
+                    return 1
+                }
+                out_path = args[i + 1usize]
+                has_out = true
+                i = i + 2usize
+            } else if !has_target {
+                target = arg
+                has_target = true
+                i = i + 1usize
+            } else {
+                print_usage()
+                return 1
+            }
+        }
+        if !has_target {
+            print_usage()
+            return 1
+        }
+        return run_emit_c(target, out_path, has_out)
+    }
+    if cmd == "query" {
+        if (argc < 4usize) or (args[2usize] != "ir") {
+            print_usage()
+            return 1
+        }
+        var json_mode = false
+        var pos_indices = Vec.[usize].new()
+        var i: usize = 3usize
+        loop {
+            if i >= argc { break }
+            let arg = args[i]
+            if arg == "--json" {
+                json_mode = true
+            } else {
+                Vec.push(inout pos_indices, i)
+            }
+            i = i + 1usize
+        }
+        let pn = Vec.len(pos_indices)
+        if (pn < 1usize) or (pn > 2usize) {
+            print_usage()
+            return 1
+        }
+        let target = args[pos_indices[0usize]]
+        let filter_fn = if pn == 2usize { args[pos_indices[1usize]] } else { "" }
+        return run_query_ir(target, filter_fn, json_mode)
+    }
+
     var json_mode = false
     var path_indices = Vec.[usize].new()
     var i: usize = 2usize

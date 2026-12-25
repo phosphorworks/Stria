@@ -22,3 +22,4 @@ int32_t stria_os_is_dir(const uint8_t* path, size_t path_len);
 StriaOsBuf* stria_os_get_env_open(const uint8_t* name, size_t name_len);
 StriaOsBuf* stria_os_exe_path_open(void);
 StriaOsBuf* stria_os_cwd_open(void);
+double stria_os_parse_f64(const uint8_t* data, size_t len);

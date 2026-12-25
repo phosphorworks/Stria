@@ -115,6 +115,16 @@ pub const TGT_TASK_JOIN: u8 = 95u8
 pub const TGT_CPTR_OP: u8 = 96u8
 pub const TGT_KERNEL_OP: u8 = 97u8
 pub const TGT_CONST_PARAM: u8 = 98u8
+pub const TGT_SIMD_LANE: u8 = 99u8
+pub const TGT_KERNEL_DISPATCH_CPU: u8 = 100u8
+pub const TGT_KERNEL_SPIRV: u8 = 101u8
+
+// Kernel parameter binding kinds.
+pub const KPARAM_GLOBAL_ID_VEC3: u8 = 0u8
+pub const KPARAM_GLOBAL_ID_U32: u8 = 1u8
+pub const KPARAM_PUSH_CONSTANT: u8 = 2u8
+pub const KPARAM_STORAGE_READ: u8 = 3u8
+pub const KPARAM_STORAGE_READ_WRITE: u8 = 4u8
 
 // Built-in capability ids.
 pub const CAP_ALLOC: u32 = 0u32
@@ -316,10 +326,39 @@ pub struct TableEachInfo {
     is_par: bool,
 }
 
+pub struct FmtSegment {
+    is_arg: bool,
+    literal: String,
+    arg_idx: u32,
+}
+
 pub struct FmtCallInfo {
+    segments: Vec[FmtSegment],
     arg_types: Vec[u32],
     ret_type: u32,
     dst_type: u32,
+}
+
+@flat
+pub struct CatchInfo {
+    err_local_id: u32,
+    trace_local_id: u32,
+    err_type: u32,
+    ok_type: u32,
+}
+
+@flat
+pub struct CapCallInfo {
+    cap_id: u32,
+    method_idx: u32,
+}
+
+@flat
+pub struct KernelParamBinding {
+    kind: u8,
+    param_idx: u32,
+    binding_idx: u32,
+    elem_type: u32,
 }
 
 pub struct KernelInfo {
@@ -328,6 +367,14 @@ pub struct KernelInfo {
     wg_y: u32,
     wg_z: u32,
     is_fast_gpu: bool,
+    has_global_id: bool,
+    global_id_is_vec3: bool,
+    global_id_param_idx: u32,
+    has_push_constant: bool,
+    push_param_idx: u32,
+    push_type: u32,
+    push_size_bytes: u64,
+    bindings: Vec[KernelParamBinding],
 }
 
 pub struct TestInfo {
@@ -341,11 +388,13 @@ pub struct SemaResult {
     node_types: Vec[u32],
     node_target_kinds: Vec[u8],
     node_targets: Vec[u32],
+    node_fallible_err: Vec[u32],
 
     const_vals: Vec[ConstVal],
     const_strs: Vec[String],
     const_elems: Vec[u32],
     const_builtin_u64s: Vec[u64],
+    const_param_values: Vec[u64],
 
     fns: Vec[FnInfo],
     consts: Vec[ConstInfo],
@@ -354,6 +403,9 @@ pub struct SemaResult {
     capsets: Vec[CapsetInfo],
     type_aliases: Vec[TypeAliasInfo],
     c_overlay_infos: Vec[COverlayWrapperInfo],
+    c_include_headers: Vec[String],
+    catches: Vec[CatchInfo],
+    cap_calls: Vec[CapCallInfo],
     lambdas: Vec[LambdaInfo],
     table_eaches: Vec[TableEachInfo],
     fmt_calls: Vec[FmtCallInfo],
@@ -409,10 +461,12 @@ fn make_sema_result(node_count: usize, entry_mod: u32) -> SemaResult needs Alloc
         node_types: move node_types,
         node_target_kinds: move node_target_kinds,
         node_targets: move node_targets,
+        node_fallible_err: Vec.[u32].new(),
         const_vals: move const_vals,
         const_strs: Vec.[String].new(),
         const_elems: Vec.[u32].new(),
         const_builtin_u64s: Vec.[u64].new(),
+        const_param_values: Vec.[u64].new(),
         fns: Vec.[FnInfo].new(),
         consts: Vec.[ConstInfo].new(),
         locals: move locals,
@@ -420,6 +474,9 @@ fn make_sema_result(node_count: usize, entry_mod: u32) -> SemaResult needs Alloc
         capsets: Vec.[CapsetInfo].new(),
         type_aliases: Vec.[TypeAliasInfo].new(),
         c_overlay_infos: Vec.[COverlayWrapperInfo].new(),
+        c_include_headers: Vec.[String].new(),
+        catches: Vec.[CatchInfo].new(),
+        cap_calls: Vec.[CapCallInfo].new(),
         lambdas: Vec.[LambdaInfo].new(),
         table_eaches: Vec.[TableEachInfo].new(),
         fmt_calls: Vec.[FmtCallInfo].new(),
@@ -520,6 +577,7 @@ struct LoopFrame {
     label: u32,
     break_ty: u32,
     has_break_val: bool,
+    saw_break: bool,
     saw_continue: bool,
     scope_depth: u32,
 }
@@ -940,6 +998,34 @@ fn current_scope_depth(in ck: Checker) -> u32 {
     u32.trunc(Vec.len(ck.scope_starts))
 }
 
+fn add_synthetic_param_local(inout ck: Checker, name: u32, ty: u32, mode: u8) -> u32 needs Alloc {
+    let lid = u32.trunc(Vec.len(ck.out[0usize].locals))
+    let by_ptr = types.is_param_passed_by_ptr(ck.out[0usize].types, ty, mode)
+    let is_mut = (mode == types.PARAM_INOUT) or (mode == types.PARAM_MOVE)
+    Vec.push(
+        inout ck.out[0usize].locals,
+        LocalInfo.{
+            name: name,
+            ty: ty,
+            span: source.span_invalid(),
+            is_mut: is_mut,
+            is_inout_param: mode == types.PARAM_INOUT,
+            is_param: true,
+            is_in_borrow: mode == types.PARAM_IN_BORROW,
+            is_passed_by_ptr: by_ptr,
+        },
+    )
+    Vec.push(inout ck.local_moved, 0u8)
+    Vec.push(inout ck.local_linear_consumed, 0u8)
+    Vec.push(inout ck.local_scope_depth, 0u32)
+    Vec.push(inout ck.local_scratch_region, 0u32)
+    Vec.push(inout ck.local_origin_root, 0u32)
+    Vec.push(inout ck.local_origin_is_param, 1u8)
+    Vec.push(inout ck.local_borrow_invalidated, 0u8)
+    Vec.push(inout ck.local_borrow_inv_owner, 0u32)
+    lid
+}
+
 fn add_local(
     inout ck: Checker,
     name: u32,
@@ -955,8 +1041,8 @@ fn add_local(
         types.PARAM_INOUT
     } else if is_in_borrow {
         types.PARAM_IN_BORROW
-    } else if is_param {
-        types.PARAM_IN
+    } else if is_param and is_mut {
+        types.PARAM_MOVE
     } else {
         types.PARAM_IN
     }
@@ -2238,14 +2324,16 @@ fn process_overlay_c(
                     }
                     let sp_idx = u32.trunc(Vec.len(wrap_params))
                     if has_spec { spec_to_param[cur_spec] = sp_idx }
-                    Vec.push(inout wrap_params, FnParamInfo.{ name: psym, ty: slice_ty, mode: types.PARAM_IN, local_id: 0u32 })
+                    let plid = add_synthetic_param_local(inout ck, psym, slice_ty, types.PARAM_IN)
+                    Vec.push(inout wrap_params, FnParamInfo.{ name: psym, ty: slice_ty, mode: types.PARAM_IN, local_id: plid })
                     Vec.push(
                         inout arg_maps,
                         COverlayParamMap.{ kind: OMAP_PASS_SLICE_DATA, stria_param_idx: sp_idx, out_idx: 0u32, c_param_type: cp_ty },
                     )
                 } else if smode == "cstr" {
                     let sp_idx = u32.trunc(Vec.len(wrap_params))
-                    Vec.push(inout wrap_params, FnParamInfo.{ name: psym, ty: types.TY_CSTR, mode: types.PARAM_IN, local_id: 0u32 })
+                    let plid = add_synthetic_param_local(inout ck, psym, types.TY_CSTR, types.PARAM_IN)
+                    Vec.push(inout wrap_params, FnParamInfo.{ name: psym, ty: types.TY_CSTR, mode: types.PARAM_IN, local_id: plid })
                     Vec.push(
                         inout arg_maps,
                         COverlayParamMap.{ kind: OMAP_PASS_VAL, stria_param_idx: sp_idx, out_idx: 0u32, c_param_type: cp_ty },
@@ -2257,7 +2345,8 @@ fn process_overlay_c(
                     }
                     let opt_ty = types.intern_option(inout ck.out[0usize].types, inner_ty)
                     let sp_idx = u32.trunc(Vec.len(wrap_params))
-                    Vec.push(inout wrap_params, FnParamInfo.{ name: psym, ty: opt_ty, mode: types.PARAM_IN, local_id: 0u32 })
+                    let plid = add_synthetic_param_local(inout ck, psym, opt_ty, types.PARAM_IN)
+                    Vec.push(inout wrap_params, FnParamInfo.{ name: psym, ty: opt_ty, mode: types.PARAM_IN, local_id: plid })
                     Vec.push(
                         inout arg_maps,
                         COverlayParamMap.{ kind: OMAP_PASS_NULLABLE_ADDR, stria_param_idx: sp_idx, out_idx: 0u32, c_param_type: cp_ty },
@@ -2290,7 +2379,8 @@ fn process_overlay_c(
                         pmode = types.PARAM_INOUT
                     }
                     let sp_idx = u32.trunc(Vec.len(wrap_params))
-                    Vec.push(inout wrap_params, FnParamInfo.{ name: psym, ty: stria_ty, mode: pmode, local_id: 0u32 })
+                    let plid = add_synthetic_param_local(inout ck, psym, stria_ty, pmode)
+                    Vec.push(inout wrap_params, FnParamInfo.{ name: psym, ty: stria_ty, mode: pmode, local_id: plid })
                     Vec.push(
                         inout arg_maps,
                         COverlayParamMap.{ kind: map_kind, stria_param_idx: sp_idx, out_idx: 0u32, c_param_type: cp_ty },
@@ -3127,6 +3217,11 @@ fn resolve_type(
             set_node_ty(inout ck, node, tid)
             return tid
         }
+        if name_str == "Kernel.Push" {
+            let pty = resolve_kernel_push_type(inout ck, pool, prog, node, arg_start, arg_count, inout strings, inout diags)
+            set_node_ty(inout ck, node, pty)
+            return pty
+        }
         if name_str == "Table" {
             if arg_count != 1u32 {
                 diag.error(inout diags, "E_SEMA_GENERIC_ARITY", sp, "'Table' requires 1 type argument")
@@ -3929,6 +4024,26 @@ fn eval_const_expr(
                 }
             }
         }
+        if (callee != ast.INVALID_NODE) and (pool.kinds[usize.from(callee)] == ast.NODE_FIELD_EXPR) and (pool.b[usize.from(expr)] == 1u32) {
+            let mname_owned = String.from_str(intern.get(strings, pool.names[usize.from(callee)]))
+            let mname = String.as_str(mname_owned)
+            if (mname == "new") or (mname == "raw") {
+                let base_n = pool.a[usize.from(callee)]
+                if (base_n != ast.INVALID_NODE) and (pool.kinds[usize.from(base_n)] == ast.NODE_IDENT_EXPR) {
+                    let bsym = pool.names[usize.from(base_n)]
+                    match lookup_named_type_in_mod(ck, ck.cur_mod, bsym, sp, strings, inout diags) {
+                        .Some(tid) => {
+                            if types.kind_of(ck.out[0usize].types, tid) == types.TK_DISTINCT {
+                                let underlying = ck.out[0usize].types.distincts[usize.from(types.payload_of(ck.out[0usize].types, tid))].underlying
+                                let arg0 = pool.a[usize.from(list_item(pool, pool.a[usize.from(expr)], 0u32))]
+                                return eval_const_expr(inout ck, pool, prog, arg0, underlying, inout strings, inout diags)
+                            }
+                        }
+                        .None => {}
+                    }
+                }
+            }
+        }
         return empty_const_val()
     }
 
@@ -4033,6 +4148,16 @@ fn register_module_decls(
             }
             let raw_hdr = intern.get(strings, pool.names[usize.from(decl)])
             let hdr_name = unquote_string_literal(raw_hdr)
+            var hdr_seen = false
+            for hi in 0usize..Vec.len(ck.out[0usize].c_include_headers) {
+                if String.as_str(ck.out[0usize].c_include_headers[hi]) == String.as_str(hdr_name) {
+                    hdr_seen = true
+                    break
+                }
+            }
+            if !hdr_seen {
+                Vec.push(inout ck.out[0usize].c_include_headers, String.from_str(String.as_str(hdr_name)))
+            }
             let alias_sym = pool.a[usize.from(decl)]
             let hidx = Vec.len(ck.c_headers)
             Vec.push(
@@ -4281,7 +4406,21 @@ fn register_module_decls(
                     kidx = u32.trunc(Vec.len(ck.out[0usize].kernels))
                     Vec.push(
                         inout ck.out[0usize].kernels,
-                        KernelInfo.{ fn_idx: fidx, wg_x: 64u32, wg_y: 1u32, wg_z: 1u32, is_fast_gpu: false },
+                        KernelInfo.{
+                            fn_idx: fidx,
+                            wg_x: 64u32,
+                            wg_y: 1u32,
+                            wg_z: 1u32,
+                            is_fast_gpu: false,
+                            has_global_id: false,
+                            global_id_is_vec3: false,
+                            global_id_param_idx: 0u32,
+                            has_push_constant: false,
+                            push_param_idx: 0u32,
+                            push_type: types.TY_ERROR,
+                            push_size_bytes: 0u64,
+                            bindings: Vec.[KernelParamBinding].new(),
+                        },
                     )
                 }
                 Vec.push(
@@ -4579,7 +4718,7 @@ fn resolve_all_decls(
         ck.out[0usize].fns[i].fail_types = move fail_types
         ck.out[0usize].fns[i].error_type = ety
 
-        // Validate @kernel signature rules.
+        // Validate @kernel signature rules and collect workgroup, FP mode, and bindings.
         if ck.out[0usize].fns[i].is_kernel {
             if Vec.len(ck.out[0usize].fns[i].needs_caps) > 0usize {
                 diag.error(inout diags, "E_SEMA_KERNEL_CAP", ast.span_of(pool, decl), "'@kernel' function cannot require capabilities")
@@ -4590,6 +4729,139 @@ fn resolve_all_decls(
             if rty != types.TY_UNIT {
                 diag.error(inout diags, "E_SEMA_KERNEL_SIGNATURE", ast.span_of(pool, decl), "'@kernel' function must return ()")
             }
+            let ki_idx = usize.from(ck.out[0usize].fns[i].kernel_idx)
+            var wg_x: u32 = 64u32
+            var wg_y: u32 = 1u32
+            var wg_z: u32 = 1u32
+            var is_fast_gpu = false
+            for ai in 0u32..lc {
+                let anode = list_item(pool, ls, ai)
+                if (anode == ast.INVALID_NODE) or (pool.kinds[usize.from(anode)] != ast.NODE_ATTR) { continue }
+                if !intern.equals_str(strings, pool.names[usize.from(anode)], "kernel") { continue }
+                let aas = pool.a[usize.from(anode)]
+                let aac = pool.b[usize.from(anode)]
+                for aj in 0u32..aac {
+                    let arg = list_item(pool, aas, aj)
+                    if (arg == ast.INVALID_NODE) or (pool.kinds[usize.from(arg)] != ast.NODE_ATTR_ARG) { continue }
+                    let key_sym = pool.names[usize.from(arg)]
+                    let val_node = pool.a[usize.from(arg)]
+                    if key_sym == intern.INVALID_SYM {
+                        diag.error(inout diags, "E_SEMA_KERNEL_ATTR", ast.span_of(pool, arg), "'@kernel' attribute arguments require named keys")
+                        continue
+                    }
+                    let key_str = intern.get(strings, key_sym)
+                    if key_str == "wg" {
+                        if (val_node != ast.INVALID_NODE) and (pool.kinds[usize.from(val_node)] == ast.NODE_TUPLE_EXPR) and (pool.b[usize.from(val_node)] == 3u32) {
+                            let ts = pool.a[usize.from(val_node)]
+                            let d0 = eval_const_u64(inout ck, pool, prog, list_item(pool, ts, 0u32), inout strings, inout diags)
+                            let d1 = eval_const_u64(inout ck, pool, prog, list_item(pool, ts, 1u32), inout strings, inout diags)
+                            let d2 = eval_const_u64(inout ck, pool, prog, list_item(pool, ts, 2u32), inout strings, inout diags)
+                            var wg_ok = true
+                            match d0 {
+                                .Some(v) => {
+                                    if (v >= 1u64) and (v <= 0xFFFFFFFFu64) { wg_x = u32.trunc(v) } else { wg_ok = false }
+                                }
+                                .None => { wg_ok = false }
+                            }
+                            match d1 {
+                                .Some(v) => {
+                                    if (v >= 1u64) and (v <= 0xFFFFFFFFu64) { wg_y = u32.trunc(v) } else { wg_ok = false }
+                                }
+                                .None => { wg_ok = false }
+                            }
+                            match d2 {
+                                .Some(v) => {
+                                    if (v >= 1u64) and (v <= 0xFFFFFFFFu64) { wg_z = u32.trunc(v) } else { wg_ok = false }
+                                }
+                                .None => { wg_ok = false }
+                            }
+                            if !wg_ok {
+                                diag.error(inout diags, "E_SEMA_KERNEL_ATTR", ast.span_of(pool, arg), "'@kernel' workgroup dimensions must be constants between 1 and 4294967295")
+                            }
+                        } else {
+                            diag.error(inout diags, "E_SEMA_KERNEL_ATTR", ast.span_of(pool, arg), "'@kernel' 'wg' expects a 3-tuple of positive u32 constants")
+                        }
+                    } else if key_str == "fp" {
+                        if (val_node != ast.INVALID_NODE) and (pool.kinds[usize.from(val_node)] == ast.NODE_DOT_VARIANT_EXPR) {
+                            let mode_str = intern.get(strings, pool.names[usize.from(val_node)])
+                            if mode_str == "fast_gpu" {
+                                is_fast_gpu = true
+                            } else if mode_str == "exact" {
+                                is_fast_gpu = false
+                            } else {
+                                diag.error(inout diags, "E_SEMA_KERNEL_ATTR", ast.span_of(pool, arg), "'@kernel' 'fp' mode must be '.exact' or '.fast_gpu'")
+                            }
+                        } else {
+                            diag.error(inout diags, "E_SEMA_KERNEL_ATTR", ast.span_of(pool, arg), "'@kernel' 'fp' mode must be '.exact' or '.fast_gpu'")
+                        }
+                    } else {
+                        diag.error(inout diags, "E_SEMA_KERNEL_ATTR", ast.span_of(pool, arg), "unknown '@kernel' attribute argument")
+                    }
+                }
+            }
+            var has_gid = false
+            var gid_vec3 = false
+            var gid_pidx: u32 = 0u32
+            var has_push = false
+            var push_pidx: u32 = 0u32
+            var push_ty = types.TY_ERROR
+            var push_sz: u64 = 0u64
+            var next_bind: u32 = 0u32
+            var binds = Vec.[KernelParamBinding].new()
+            let pcount = Vec.len(ck.out[0usize].fns[i].params)
+            for pi in 0usize..pcount {
+                let pt = ck.out[0usize].fns[i].params[pi].ty
+                if pt == types.TY_ERROR { continue }
+                let pk = types.kind_of(ck.out[0usize].types, pt)
+                var is_gid_vec3 = false
+                if pk == types.TK_SIMD_VEC {
+                    let sv = ck.out[0usize].types.simd_vecs[usize.from(types.payload_of(ck.out[0usize].types, pt))]
+                    if (sv.elem == types.TY_U32) and (sv.lanes == 3u32) {
+                        is_gid_vec3 = true
+                    }
+                }
+                if is_gid_vec3 or (pt == types.TY_U32) {
+                    if !has_gid {
+                        has_gid = true
+                        gid_vec3 = is_gid_vec3
+                        gid_pidx = u32.trunc(pi)
+                        let bk = if is_gid_vec3 { KPARAM_GLOBAL_ID_VEC3 } else { KPARAM_GLOBAL_ID_U32 }
+                        Vec.push(inout binds, KernelParamBinding.{ kind: bk, param_idx: u32.trunc(pi), binding_idx: 0u32, elem_type: pt })
+                    } else {
+                        diag.error(inout diags, "E_SEMA_KERNEL_SIGNATURE", ast.span_of(pool, decl), "'@kernel' function accepts at most one global id parameter")
+                    }
+                } else if pk == types.TK_VIEW_SLICE {
+                    let vs = ck.out[0usize].types.view_slices[usize.from(types.payload_of(ck.out[0usize].types, pt))]
+                    let bk = if vs.is_mut { KPARAM_STORAGE_READ_WRITE } else { KPARAM_STORAGE_READ }
+                    Vec.push(inout binds, KernelParamBinding.{ kind: bk, param_idx: u32.trunc(pi), binding_idx: next_bind, elem_type: vs.elem })
+                    next_bind = next_bind + 1u32
+                } else if pk == types.TK_STRUCT {
+                    if !has_push {
+                        has_push = true
+                        push_pidx = u32.trunc(pi)
+                        push_ty = pt
+                        let lay = types.layout_of(ck.out[0usize].types, pt)
+                        if lay.valid { push_sz = lay.size }
+                        Vec.push(inout binds, KernelParamBinding.{ kind: KPARAM_PUSH_CONSTANT, param_idx: u32.trunc(pi), binding_idx: 0u32, elem_type: pt })
+                    } else {
+                        diag.error(inout diags, "E_SEMA_KERNEL_SIGNATURE", ast.span_of(pool, decl), "'@kernel' function accepts at most one push constant struct parameter")
+                    }
+                } else {
+                    diag.error(inout diags, "E_SEMA_KERNEL_SIGNATURE", ast.span_of(pool, decl), "unsupported '@kernel' parameter type")
+                }
+            }
+            ck.out[0usize].kernels[ki_idx].wg_x = wg_x
+            ck.out[0usize].kernels[ki_idx].wg_y = wg_y
+            ck.out[0usize].kernels[ki_idx].wg_z = wg_z
+            ck.out[0usize].kernels[ki_idx].is_fast_gpu = is_fast_gpu
+            ck.out[0usize].kernels[ki_idx].has_global_id = has_gid
+            ck.out[0usize].kernels[ki_idx].global_id_is_vec3 = gid_vec3
+            ck.out[0usize].kernels[ki_idx].global_id_param_idx = gid_pidx
+            ck.out[0usize].kernels[ki_idx].has_push_constant = has_push
+            ck.out[0usize].kernels[ki_idx].push_param_idx = push_pidx
+            ck.out[0usize].kernels[ki_idx].push_type = push_ty
+            ck.out[0usize].kernels[ki_idx].push_size_bytes = push_sz
+            ck.out[0usize].kernels[ki_idx].bindings = move binds
         }
     }
 }
@@ -5187,6 +5459,9 @@ fn check_stmt(
         if sk == ast.NODE_CONTINUE_STMT {
             ck.loops[target_idx].saw_continue = true
         }
+        if sk == ast.NODE_BREAK_STMT {
+            ck.loops[target_idx].saw_break = true
+        }
         if (sk == ast.NODE_BREAK_STMT) and (pool.a[usize.from(stmt)] != ast.INVALID_NODE) {
             let bval = pool.a[usize.from(stmt)]
             let break_hint = ck.loops[target_idx].break_ty
@@ -5274,6 +5549,7 @@ fn check_stmt(
                     }
                 }
                 add_active_cap(inout ck, cid)
+                set_node(inout ck, bind, types.TY_UNIT, TGT_NONE, cid)
             }
         }
         ck.active_scratch_region = new_scratch
@@ -5321,13 +5597,24 @@ fn check_stmt(
         } else if iter_ty != types.TY_ERROR {
             diag.error(inout diags, "E_SEMA_NOT_ITERABLE", ast.span_of(pool, iter), "expression is not iterable in 'for' loop")
         }
+        if (ik != ast.NODE_RANGE_EXPR) and (!is_inout) and (elem_ty != types.TY_ERROR) and
+            (!types.is_plain(ck.out[0usize].types, elem_ty)) and (!types.is_interior_mut(ck.out[0usize].types, elem_ty)) {
+            diag.error(inout diags, "E_SEMA_FOR_NON_PLAIN", ast.span_of(pool, pat), "'for' loop by value requires a Plain element type")
+        }
 
         let outer_limit = Vec.len(ck.out[0usize].locals)
         let before_moved = copy_vec_u8(ck.local_moved)
         push_scope(inout ck)
         bind_pattern(inout ck, pool, pat, elem_ty, is_inout, 0u32, false, 0u32, inout strings, inout diags)
+        if is_inout and (pat != ast.INVALID_NODE) and (usize.from(pat) < Vec.len(ck.out[0usize].node_target_kinds)) and
+            (ck.out[0usize].node_target_kinds[usize.from(pat)] == TGT_LOCAL) {
+            let flid = ck.out[0usize].node_targets[usize.from(pat)]
+            if usize.from(flid) < Vec.len(ck.out[0usize].locals) {
+                ck.out[0usize].locals[usize.from(flid)].is_passed_by_ptr = true
+            }
+        }
         let loop_depth = current_scope_depth(ck)
-        Vec.push(inout ck.loops, LoopFrame.{ label: intern.INVALID_SYM, break_ty: types.TY_UNIT, has_break_val: false, saw_continue: false, scope_depth: loop_depth })
+        Vec.push(inout ck.loops, LoopFrame.{ label: intern.INVALID_SYM, break_ty: types.TY_UNIT, has_break_val: false, saw_break: false, saw_continue: false, scope_depth: loop_depth })
         let body_ty = check_block(inout ck, pool, prog, body, types.TY_UNIT, inout strings, inout diags)
         let saw_cont = ck.loops[Vec.len(ck.loops) - 1usize].saw_continue
         let _ = Vec.pop(inout ck.loops)
@@ -5571,8 +5858,10 @@ fn check_ident_expr(
     }
 
     match lookup_active_gen_const(ck, sym) {
-        .Some(_) => {
-            set_node(inout ck, expr, types.TY_USIZE, TGT_CONST_PARAM, 0u32)
+        .Some(cval) => {
+            let cp_idx = u32.trunc(Vec.len(ck.out[0usize].const_param_values))
+            Vec.push(inout ck.out[0usize].const_param_values, cval)
+            set_node(inout ck, expr, types.TY_USIZE, TGT_CONST_PARAM, cp_idx)
             return types.TY_USIZE
         }
         .None => {}
@@ -6165,10 +6454,11 @@ fn check_expr(
         let outer_limit = Vec.len(ck.out[0usize].locals)
         let before_moved = copy_vec_u8(ck.local_moved)
         let loop_depth = current_scope_depth(ck)
-        Vec.push(inout ck.loops, LoopFrame.{ label: label, break_ty: hint, has_break_val: false, saw_continue: false, scope_depth: loop_depth })
+        Vec.push(inout ck.loops, LoopFrame.{ label: label, break_ty: hint, has_break_val: false, saw_break: false, saw_continue: false, scope_depth: loop_depth })
         let body_ty = check_block(inout ck, pool, prog, body, types.TY_UNIT, inout strings, inout diags)
         let frame_idx = Vec.len(ck.loops) - 1usize
         let has_val = ck.loops[frame_idx].has_break_val
+        let saw_brk = ck.loops[frame_idx].saw_break
         let bty = ck.loops[frame_idx].break_ty
         let saw_cont = ck.loops[frame_idx].saw_continue
         let _ = Vec.pop(inout ck.loops)
@@ -6181,7 +6471,13 @@ fn check_expr(
                 }
             }
         }
-        let res = if has_val { bty } else { types.TY_UNIT }
+        let res = if !saw_brk {
+            types.TY_NEVER
+        } else if has_val {
+            bty
+        } else {
+            types.TY_UNIT
+        }
         set_node_ty(inout ck, expr, res)
         return res
     }
@@ -6260,6 +6556,11 @@ fn check_expr(
             if (!types.is_signed_int(ck.out[0usize].types, ot)) and (!types.is_float(ck.out[0usize].types, ot)) and
                 (!(types.is_simd_vec(ck.out[0usize].types, ot) and types.is_float(ck.out[0usize].types, ck.out[0usize].types.simd_vecs[usize.from(types.payload_of(ck.out[0usize].types, ot))].elem))) {
                 diag.error(inout diags, "E_SEMA_UNARY_OP", sp, "unary '-' requires a signed integer or floating-point type")
+                return types.TY_ERROR
+            }
+            if ck.in_kernel and types.is_signed_int(ck.out[0usize].types, ot) {
+                diag.error(inout diags, "E_SEMA_KERNEL_TRAPPING_OP", sp, "'@kernel' functions forbid trapping unary '-' on integers")
+                set_node_ty(inout ck, expr, types.TY_ERROR)
                 return types.TY_ERROR
             }
             set_node_ty(inout ck, expr, ot)
@@ -6365,6 +6666,11 @@ fn check_expr(
             if (!types.is_int(ck.out[0usize].types, lt)) and (!types.is_bit_uint(ck.out[0usize].types, lt)) {
                 diag.error(inout diags, "E_SEMA_BINARY_OP", sp, "bitwise operator requires an integer type")
             }
+        } else if ck.in_kernel and (types.is_int(ck.out[0usize].types, lt) or types.is_bit_uint(ck.out[0usize].types, lt)) and
+            ((op == token.TOK_PLUS) or (op == token.TOK_MINUS) or (op == token.TOK_STAR) or (op == token.TOK_SLASH) or (op == token.TOK_PERCENT)) {
+            diag.error(inout diags, "E_SEMA_KERNEL_TRAPPING_OP", sp, "'@kernel' functions forbid trapping integer operators")
+            set_node_ty(inout ck, expr, types.TY_ERROR)
+            return types.TY_ERROR
         } else if (!types.is_numeric(ck.out[0usize].types, lt)) and (!types.is_bit_uint(ck.out[0usize].types, lt)) {
             diag.error(inout diags, "E_SEMA_BINARY_OP", sp, "arithmetic operator requires a numeric type")
         }
@@ -6469,11 +6775,13 @@ fn check_expr(
         let saved_moved = copy_vec_u8(ck.local_moved)
         let saved_lin = copy_vec_u8(ck.local_linear_consumed)
         push_scope(inout ck)
+        var err_lid: u32 = 0u32
+        var trace_lid: u32 = 0u32
         if (err_sym != intern.INVALID_SYM) and (!intern.equals_str(strings, err_sym, "_")) {
-            let _ = add_local(inout ck, err_sym, err_ty, sp, false, false, false, false)
+            err_lid = add_local(inout ck, err_sym, err_ty, sp, false, false, false, false)
         }
         if (trace_sym != intern.INVALID_SYM) and (!intern.equals_str(strings, trace_sym, "_")) {
-            let _ = add_local(inout ck, trace_sym, types.TY_ERROR_TRACE, sp, false, false, false, false)
+            trace_lid = add_local(inout ck, trace_sym, types.TY_ERROR_TRACE, sp, false, false, false, false)
         }
         let ht = check_expr(inout ck, pool, prog, handler, lt, inout strings, inout diags)
         if ht != types.TY_NEVER {
@@ -6483,7 +6791,12 @@ fn check_expr(
         if ht == types.TY_NEVER {
             restore_move_state(inout ck, saved_moved, saved_lin)
         }
-        set_node_ty(inout ck, expr, lt)
+        let cidx = u32.trunc(Vec.len(ck.out[0usize].catches))
+        Vec.push(
+            inout ck.out[0usize].catches,
+            CatchInfo.{ err_local_id: err_lid, trace_local_id: trace_lid, err_type: err_ty, ok_type: lt },
+        )
+        set_node(inout ck, expr, lt, TGT_NONE, cidx)
         return lt
     }
 
@@ -6774,6 +7087,162 @@ fn check_expr(
     types.TY_ERROR
 }
 
+fn resolve_kernel_push_type(
+    inout ck: Checker,
+    in pool: ast.AstPool,
+    in prog: modules.Program,
+    span_node: u32,
+    arg_start: u32,
+    arg_count: u32,
+    inout strings: intern.StringInterner,
+    inout diags: diag.DiagBag,
+) -> u32 needs Alloc {
+    let sp = ast.span_of(pool, span_node)
+    if arg_count != 1u32 {
+        diag.error(inout diags, "E_SEMA_GENERIC_ARITY", sp, "'Kernel.Push[k]' requires 1 kernel name argument")
+        return types.TY_ERROR
+    }
+    let arg_node = list_item(pool, arg_start, 0u32)
+    if arg_node == ast.INVALID_NODE {
+        diag.error(inout diags, "E_SEMA_KERNEL_EXPECTED", sp, "'Kernel.Push[k]' requires a '@kernel' function name")
+        return types.TY_ERROR
+    }
+    let ak = pool.kinds[usize.from(arg_node)]
+    var target_mod = ck.cur_mod
+    var fn_sym = intern.INVALID_SYM
+    if (ak == ast.NODE_TYPE_PATH) or (ak == ast.NODE_IDENT_EXPR) {
+        let raw_copy = String.from_str(intern.get(strings, pool.names[usize.from(arg_node)]))
+        let raw = String.as_str(raw_copy)
+        match find_dot_pos(raw) {
+            .Some(dot) => {
+                let alias_s = Slice.sub(raw, 0usize, dot)
+                let fn_s = Slice.sub(raw, dot + 1usize, Slice.len(raw))
+                let asym = intern.intern(inout strings, alias_s)
+                match find_import_target(prog, ck.cur_mod, asym) {
+                    .Some(tm) => { target_mod = tm }
+                    .None => {
+                        diag.error(inout diags, "E_SEMA_KERNEL_EXPECTED", ast.span_of(pool, arg_node), "unknown module alias in 'Kernel.Push'")
+                        return types.TY_ERROR
+                    }
+                }
+                fn_sym = intern.intern(inout strings, fn_s)
+            }
+            .None => {
+                fn_sym = pool.names[usize.from(arg_node)]
+            }
+        }
+    } else if ak == ast.NODE_FIELD_EXPR {
+        let base = pool.a[usize.from(arg_node)]
+        if (base != ast.INVALID_NODE) and (pool.kinds[usize.from(base)] == ast.NODE_IDENT_EXPR) {
+            match find_import_target(prog, ck.cur_mod, pool.names[usize.from(base)]) {
+                .Some(tm) => { target_mod = tm }
+                .None => {
+                    diag.error(inout diags, "E_SEMA_KERNEL_EXPECTED", ast.span_of(pool, arg_node), "unknown module alias in 'Kernel.Push'")
+                    return types.TY_ERROR
+                }
+            }
+            fn_sym = pool.names[usize.from(arg_node)]
+        }
+    } else {
+        diag.error(inout diags, "E_SEMA_KERNEL_EXPECTED", sp, "'Kernel.Push[k]' requires a '@kernel' function name")
+        return types.TY_ERROR
+    }
+
+    match find_fn_in_env(ck.envs[usize.from(target_mod)], fn_sym) {
+        .Some(fidx) => {
+            if !ck.out[0usize].fns[usize.from(fidx)].is_kernel {
+                diag.error(inout diags, "E_SEMA_KERNEL_EXPECTED", ast.span_of(pool, arg_node), "function is not a '@kernel'")
+                return types.TY_ERROR
+            }
+            let kidx = usize.from(ck.out[0usize].fns[usize.from(fidx)].kernel_idx)
+            if kidx < Vec.len(ck.out[0usize].kernels) {
+                if ck.out[0usize].kernels[kidx].has_push_constant and (ck.out[0usize].kernels[kidx].push_type != types.TY_ERROR) {
+                    return ck.out[0usize].kernels[kidx].push_type
+                }
+            }
+            // Resolve push constant struct parameter from declaration before signature resolution.
+            let decl = ck.out[0usize].fns[usize.from(fidx)].decl_node
+            let prev_mod = ck.cur_mod
+            ck.cur_mod = target_mod
+            let dls = pool.a[usize.from(decl)]
+            let dlc = pool.b[usize.from(decl)]
+            var found_push = types.TY_ERROR
+            for di in 0u32..dlc {
+                let item = list_item(pool, dls, di)
+                if (item == ast.INVALID_NODE) or (pool.kinds[usize.from(item)] != ast.NODE_PARAM) { continue }
+                let pt = resolve_type(inout ck, pool, prog, pool.a[usize.from(item)], inout strings, inout diags)
+                if types.kind_of(ck.out[0usize].types, pt) == types.TK_STRUCT {
+                    found_push = pt
+                    break
+                }
+            }
+            ck.cur_mod = prev_mod
+            if found_push != types.TY_ERROR {
+                return found_push
+            }
+            diag.error(inout diags, "E_SEMA_KERNEL_NO_PUSH", sp, "'@kernel' function has no push constant parameter")
+            return types.TY_ERROR
+        }
+        .None => {}
+    }
+    diag.error(inout diags, "E_SEMA_KERNEL_EXPECTED", ast.span_of(pool, arg_node), "expected a '@kernel' function name")
+    types.TY_ERROR
+}
+
+fn resolve_kernel_expr_fn_idx(
+    inout ck: Checker,
+    in pool: ast.AstPool,
+    in prog: modules.Program,
+    expr: u32,
+    in strings: intern.StringInterner,
+    inout diags: diag.DiagBag,
+) -> u32 needs Alloc {
+    if expr == ast.INVALID_NODE {
+        return INVALID_INDEX
+    }
+    let ek = pool.kinds[usize.from(expr)]
+    if ek == ast.NODE_IDENT_EXPR {
+        let sym = pool.names[usize.from(expr)]
+        match find_fn_in_env(ck.envs[usize.from(ck.cur_mod)], sym) {
+            .Some(fidx) => {
+                if !ck.out[0usize].fns[usize.from(fidx)].is_kernel {
+                    diag.error(inout diags, "E_SEMA_KERNEL_EXPECTED", ast.span_of(pool, expr), "function is not a '@kernel'")
+                    return INVALID_INDEX
+                }
+                set_node(inout ck, expr, types.TY_UNIT, TGT_FN, fidx)
+                return fidx
+            }
+            .None => {}
+        }
+    } else if ek == ast.NODE_FIELD_EXPR {
+        let base = pool.a[usize.from(expr)]
+        if (base != ast.INVALID_NODE) and (pool.kinds[usize.from(base)] == ast.NODE_IDENT_EXPR) {
+            match find_import_target(prog, ck.cur_mod, pool.names[usize.from(base)]) {
+                .Some(tmod) => {
+                    set_node(inout ck, base, types.TY_UNIT, TGT_MODULE_ALIAS, tmod)
+                    let fname = pool.names[usize.from(expr)]
+                    match find_fn_in_env(ck.envs[usize.from(tmod)], fname) {
+                        .Some(fidx) => {
+                            let is_pub = ck.out[0usize].fns[usize.from(fidx)].is_pub
+                            let _ = check_pub_visibility(ck, tmod, is_pub, "kernel", intern.get(strings, fname), ast.span_of(pool, expr), inout diags)
+                            if !ck.out[0usize].fns[usize.from(fidx)].is_kernel {
+                                diag.error(inout diags, "E_SEMA_KERNEL_EXPECTED", ast.span_of(pool, expr), "function is not a '@kernel'")
+                                return INVALID_INDEX
+                            }
+                            set_node(inout ck, expr, types.TY_UNIT, TGT_FN, fidx)
+                            return fidx
+                        }
+                        .None => {}
+                    }
+                }
+                .None => {}
+            }
+        }
+    }
+    diag.error(inout diags, "E_SEMA_KERNEL_EXPECTED", ast.span_of(pool, expr), "expected a '@kernel' function name")
+    INVALID_INDEX
+}
+
 fn resolve_type_target_expr(
     inout ck: Checker,
     in pool: ast.AstPool,
@@ -6829,6 +7298,9 @@ fn resolve_type_target_expr(
             let bmod = pool.a[usize.from(base)]
             let tname = pool.names[usize.from(base)]
             if (bmod != ast.INVALID_NODE) and (pool.kinds[usize.from(bmod)] == ast.NODE_IDENT_EXPR) {
+                if intern.equals_str(strings, pool.names[usize.from(bmod)], "Kernel") and intern.equals_str(strings, tname, "Push") {
+                    return resolve_kernel_push_type(inout ck, pool, prog, node, gs, gc, inout strings, inout diags)
+                }
                 match find_import_target(prog, ck.cur_mod, pool.names[usize.from(bmod)]) {
                     .Some(tmod) => {
                         match find_generic_type_in_env(ck.envs[usize.from(tmod)], tname) {
@@ -7073,9 +7545,13 @@ fn check_field_expr(
 
     if bk == types.TK_SIMD_VEC {
         let sv = ck.out[0usize].types.simd_vecs[usize.from(types.payload_of(ck.out[0usize].types, bt))]
-        if ((fstr == "x") and (sv.lanes >= 1u32)) or ((fstr == "y") and (sv.lanes >= 2u32)) or
-            ((fstr == "z") and (sv.lanes >= 3u32)) or ((fstr == "w") and (sv.lanes >= 4u32)) {
-            set_node_ty(inout ck, expr, sv.elem)
+        var lane_idx: u32 = INVALID_INDEX
+        if ((fstr == "x") or (fstr == "r")) and (sv.lanes >= 1u32) { lane_idx = 0u32 }
+        else if ((fstr == "y") or (fstr == "g")) and (sv.lanes >= 2u32) { lane_idx = 1u32 }
+        else if ((fstr == "z") or (fstr == "b")) and (sv.lanes >= 3u32) { lane_idx = 2u32 }
+        else if ((fstr == "w") or (fstr == "a")) and (sv.lanes >= 4u32) { lane_idx = 3u32 }
+        if lane_idx != INVALID_INDEX {
+            set_node(inout ck, expr, sv.elem, TGT_SIMD_LANE, lane_idx)
             return sv.elem
         }
     }
@@ -7415,13 +7891,20 @@ fn check_fmt_call(
     let s = String.as_str(unq)
     let sn = Slice.len(s)
     var expected_args: u32 = 0u32
+    var segments = Vec.[FmtSegment].new()
+    var lit_buf = String.new()
     var i: usize = 0usize
     loop {
         if i >= sn { break }
         if s[i] == '{' {
             if ((i + 1usize) < sn) and (s[i + 1usize] == '{') {
+                String.push_str(inout lit_buf, "{")
                 i = i + 2usize
                 continue
+            }
+            if !String.is_empty(lit_buf) {
+                Vec.push(inout segments, FmtSegment.{ is_arg: false, literal: move lit_buf, arg_idx: 0u32 })
+                lit_buf = String.new()
             }
             i = i + 1usize
             var closed = false
@@ -7437,18 +7920,28 @@ fn check_fmt_call(
             if !closed {
                 diag.error(inout diags, "E_SEMA_FMT_SYNTAX", ast.span_of(pool, fmt_expr), "unclosed '{' in format string")
             } else {
+                Vec.push(inout segments, FmtSegment.{ is_arg: true, literal: String.new(), arg_idx: expected_args })
                 expected_args = expected_args + 1u32
             }
         } else if s[i] == '}' {
             if ((i + 1usize) < sn) and (s[i + 1usize] == '}') {
+                String.push_str(inout lit_buf, "}")
                 i = i + 2usize
             } else {
                 diag.error(inout diags, "E_SEMA_FMT_SYNTAX", ast.span_of(pool, fmt_expr), "unmatched '}' in format string")
                 i = i + 1usize
             }
         } else {
-            i = i + 1usize
+            let start = i
+            loop {
+                if (i >= sn) or (s[i] == '{') or (s[i] == '}') { break }
+                i = i + 1usize
+            }
+            String.push_str(inout lit_buf, Slice.sub(s, start, i))
         }
+    }
+    if !String.is_empty(lit_buf) {
+        Vec.push(inout segments, FmtSegment.{ is_arg: false, literal: move lit_buf, arg_idx: 0u32 })
     }
 
     let provided = arg_count - (fmt_arg_idx + 1u32)
@@ -7467,8 +7960,18 @@ fn check_fmt_call(
         Vec.push(inout atypes, at)
         ai = ai + 1u32
     }
+    var dst_ty = types.TY_ERROR
+    if (tgt_kind == TGT_FMT_TO) and (arg_count >= 1u32) {
+        let dst_e = pool.a[usize.from(list_item(pool, arg_start, 0u32))]
+        if usize.from(dst_e) < Vec.len(ck.out[0usize].node_types) {
+            dst_ty = ck.out[0usize].node_types[usize.from(dst_e)]
+        }
+    }
     let fidx = u32.trunc(Vec.len(ck.out[0usize].fmt_calls))
-    Vec.push(inout ck.out[0usize].fmt_calls, FmtCallInfo.{ arg_types: move atypes, ret_type: ret_ty, dst_type: types.TY_ERROR })
+    Vec.push(
+        inout ck.out[0usize].fmt_calls,
+        FmtCallInfo.{ segments: move segments, arg_types: move atypes, ret_type: ret_ty, dst_type: dst_ty },
+    )
     set_node(inout ck, call_expr, ret_ty, tgt_kind, fidx)
     ret_ty
 }
@@ -8446,7 +8949,9 @@ fn check_cap_method_call(
                 }
             }
             let rty = ck.out[0usize].caps[ci].methods[mi].return_type
-            set_node(inout ck, expr, rty, TGT_CAP_CALL, cid)
+            let cc_idx = u32.trunc(Vec.len(ck.out[0usize].cap_calls))
+            Vec.push(inout ck.out[0usize].cap_calls, CapCallInfo.{ cap_id: cid, method_idx: u32.trunc(mi) })
+            set_node(inout ck, expr, rty, TGT_CAP_CALL, cc_idx)
             ensure_node_slots(inout ck, expr)
             ck.node_fallible_err[usize.from(expr)] = ck.out[0usize].caps[ci].methods[mi].error_type
             return rty
@@ -8964,8 +9469,7 @@ fn check_table_builtin(
                     if tbl_ty == types.TY_ERROR {
                         tbl_ty = cur_tbl
                         tbl_expr = pool.a[usize.from(col_acc)]
-                        let id_ty = types.intern_id(inout ck.out[0usize].types, tbl_ty)
-                        Vec.push(inout lam_ptypes, id_ty)
+                        Vec.push(inout lam_ptypes, types.TY_USIZE)
                         Vec.push(inout lam_pmodes, types.PARAM_IN)
                     } else if tbl_ty != cur_tbl {
                         diag.error(inout diags, "E_SEMA_TABLE_MISMATCH", ast.span_of(pool, carg), "all columns in 'Table.each' must belong to the same table")
@@ -8980,6 +9484,10 @@ fn check_table_builtin(
                 elem_ty = ck.out[0usize].types.view_slices[usize.from(types.payload_of(ck.out[0usize].types, cslice_ty))].elem
             } else if cslice_ty == types.TY_STR {
                 elem_ty = types.TY_U8
+            }
+            if (!is_inout) and (elem_ty != types.TY_ERROR) and (!types.is_plain(ck.out[0usize].types, elem_ty)) and
+                (!types.is_interior_mut(ck.out[0usize].types, elem_ty)) {
+                diag.error(inout diags, "E_SEMA_FOR_NON_PLAIN", ast.span_of(pool, carg), "read-only 'Table.each' column requires a Plain element type")
             }
             Vec.push(inout cols_info, TableEachColInfo.{ col_index: col_idx, is_inout: is_inout })
             Vec.push(inout lam_ptypes, elem_ty)
@@ -9107,11 +9615,12 @@ fn check_builtin_type_op(
         let sv = ck.out[0usize].types.simd_vecs[usize.from(types.payload_of(ck.out[0usize].types, bty))]
         for ai in 0u32..arg_count {
             let ae = pool.a[usize.from(list_item(pool, arg_start, ai))]
-            let h = if (mname == "splat") or (mname == "new") { sv.elem } else { types.TY_ERROR }
+            let h = if (mname == "splat") or (mname == "new") { sv.elem } else if (mname == "store") and (ai == 2u32) { bty } else { types.TY_ERROR }
             let _ = check_expr(inout ck, pool, prog, ae, h, inout strings, inout diags)
         }
-        set_node(inout ck, expr, bty, TGT_SIMD_OP, bty)
-        return bty
+        let rty = if mname == "store" { types.TY_UNIT } else { bty }
+        set_node(inout ck, expr, rty, TGT_SIMD_OP, bty)
+        return rty
     }
     if types.is_endian_int(ck.out[0usize].types, bty) {
         let nat = types.endian_native_type(ck.out[0usize].types, bty)
@@ -9149,14 +9658,15 @@ fn check_builtin_type_op(
         set_node(inout ck, expr, opt, TGT_BUILTIN_CAST_TRY_FROM, bty)
         return opt
     }
-    if (mname == "to_i32_sat") and types.is_float(ck.out[0usize].types, bty) {
+    if ((mname == "to_i32_sat") or (mname == "to_i64_sat")) and types.is_float(ck.out[0usize].types, bty) {
         if arg_count == 1u32 {
             let ae = pool.a[usize.from(list_item(pool, arg_start, 0u32))]
             let at = check_expr(inout ck, pool, prog, ae, bty, inout strings, inout diags)
-            check_assignable(ck, bty, at, ast.span_of(pool, ae), "'to_i32_sat'", strings, inout diags)
+            check_assignable(ck, bty, at, ast.span_of(pool, ae), "'to_sat'", strings, inout diags)
         }
-        set_node(inout ck, expr, types.TY_I32, TGT_BUILTIN_CAST_SAT, bty)
-        return types.TY_I32
+        let dst_ty = if mname == "to_i32_sat" { types.TY_I32 } else { types.TY_I64 }
+        set_node(inout ck, expr, dst_ty, TGT_BUILTIN_CAST_SAT, bty)
+        return dst_ty
     }
     if types.is_float(ck.out[0usize].types, bty) and ((mname == "fma") or (mname == "min") or (mname == "max") or (mname == "sqrt")) {
         for ai in 0u32..arg_count {
@@ -9188,19 +9698,22 @@ fn check_simd_vec_ns_builtin(
         return types.TY_ERROR
     }
     let a0 = check_expr(inout ck, pool, prog, pool.a[usize.from(list_item(pool, arg_start, 0u32))], types.TY_ERROR, inout strings, inout diags)
+    var a1 = a0
     var i: u32 = 1u32
     loop {
         if i >= arg_count { break }
-        let _ = check_expr(inout ck, pool, prog, pool.a[usize.from(list_item(pool, arg_start, i))], a0, inout strings, inout diags)
+        let hint = if mname == "select" { if i == 1u32 { types.TY_ERROR } else { a1 } } else { a0 }
+        let at = check_expr(inout ck, pool, prog, pool.a[usize.from(list_item(pool, arg_start, i))], hint, inout strings, inout diags)
+        if i == 1u32 { a1 = at }
         i = i + 1u32
     }
-    var rty = a0
-    if types.is_simd_vec(ck.out[0usize].types, a0) {
-        let elem = ck.out[0usize].types.simd_vecs[usize.from(types.payload_of(ck.out[0usize].types, a0))].elem
+    var rty = if mname == "select" { a1 } else { a0 }
+    if types.is_simd_vec(ck.out[0usize].types, rty) {
+        let elem = ck.out[0usize].types.simd_vecs[usize.from(types.payload_of(ck.out[0usize].types, rty))].elem
         if (mname == "sum") or (mname == "dot") or (mname == "lane") { rty = elem }
         else if mname == "bitmask" { rty = types.TY_U32 }
     }
-    set_node(inout ck, expr, rty, TGT_SIMD_OP, rty)
+    set_node(inout ck, expr, rty, TGT_SIMD_OP, if mname == "select" { a1 } else { a0 })
     rty
 }
 
@@ -9219,12 +9732,16 @@ fn check_runtime_ns_builtin(
 ) -> u32 needs Alloc {
     if bname == "Clock" {
         require_cap(inout ck, CAP_CLOCK, sp, "'Clock'", inout diags)
-        set_node(inout ck, expr, types.TY_U64, TGT_CAP_CALL, CAP_CLOCK)
+        let cc_idx = u32.trunc(Vec.len(ck.out[0usize].cap_calls))
+        Vec.push(inout ck.out[0usize].cap_calls, CapCallInfo.{ cap_id: CAP_CLOCK, method_idx: 0u32 })
+        set_node(inout ck, expr, types.TY_U64, TGT_CAP_CALL, cc_idx)
         return types.TY_U64
     }
     if bname == "Rng" {
         require_cap(inout ck, CAP_RNG, sp, "'Rng'", inout diags)
-        set_node(inout ck, expr, types.TY_U64, TGT_CAP_CALL, CAP_RNG)
+        let cc_idx = u32.trunc(Vec.len(ck.out[0usize].cap_calls))
+        Vec.push(inout ck.out[0usize].cap_calls, CapCallInfo.{ cap_id: CAP_RNG, method_idx: 0u32 })
+        set_node(inout ck, expr, types.TY_U64, TGT_CAP_CALL, cc_idx)
         return types.TY_U64
     }
     if bname == "Atomic" {
@@ -9306,12 +9823,73 @@ fn check_runtime_ns_builtin(
         return rty
     }
     if bname == "Kernel" {
+        if mname == "spirv" {
+            let rty = types.intern_view_slice(inout ck.out[0usize].types, types.TY_U32, false)
+            if arg_count != 1u32 {
+                diag.error(inout diags, "E_SEMA_CALL_ARITY", sp, "'Kernel.spirv' takes 1 kernel argument")
+                return rty
+            }
+            let k_arg = list_item(pool, arg_start, 0u32)
+            let fidx = resolve_kernel_expr_fn_idx(inout ck, pool, prog, pool.a[usize.from(k_arg)], strings, inout diags)
+            if fidx == INVALID_INDEX {
+                return rty
+            }
+            let kidx = ck.out[0usize].fns[usize.from(fidx)].kernel_idx
+            set_node(inout ck, expr, rty, TGT_KERNEL_SPIRV, kidx)
+            return rty
+        }
+        if mname == "dispatch_cpu" {
+            if arg_count < 3u32 {
+                diag.error(inout diags, "E_SEMA_CALL_ARITY", sp, "'Kernel.dispatch_cpu' requires kernel, grid tuple and buffer arguments")
+                return types.TY_UNIT
+            }
+            let k_arg = list_item(pool, arg_start, 0u32)
+            let fidx = resolve_kernel_expr_fn_idx(inout ck, pool, prog, pool.a[usize.from(k_arg)], strings, inout diags)
+            var g_elems = Vec.[u32].with_capacity(3usize)
+            Vec.push(inout g_elems, types.TY_U32)
+            Vec.push(inout g_elems, types.TY_U32)
+            Vec.push(inout g_elems, types.TY_U32)
+            let grid_ty = types.intern_tuple(inout ck.out[0usize].types, Vec.as_slice(g_elems))
+            let grid_arg = list_item(pool, arg_start, 1u32)
+            let gt = check_expr(inout ck, pool, prog, pool.a[usize.from(grid_arg)], grid_ty, inout strings, inout diags)
+            check_assignable(ck, grid_ty, gt, ast.span_of(pool, grid_arg), "'Kernel.dispatch_cpu' grid dimensions", strings, inout diags)
+            if fidx == INVALID_INDEX {
+                var ai: u32 = 2u32
+                loop {
+                    if ai >= arg_count { break }
+                    let _ = check_expr(inout ck, pool, prog, pool.a[usize.from(list_item(pool, arg_start, ai))], types.TY_ERROR, inout strings, inout diags)
+                    ai = ai + 1u32
+                }
+                return types.TY_UNIT
+            }
+            let kidx = ck.out[0usize].fns[usize.from(fidx)].kernel_idx
+            let ki_u = usize.from(kidx)
+            var bind_arg_idx: u32 = 2u32
+            let bn = Vec.len(ck.out[0usize].kernels[ki_u].bindings)
+            for bi in 0usize..bn {
+                let bk = ck.out[0usize].kernels[ki_u].bindings[bi].kind
+                if (bk != KPARAM_PUSH_CONSTANT) and (bk != KPARAM_STORAGE_READ) and (bk != KPARAM_STORAGE_READ_WRITE) {
+                    continue
+                }
+                if bind_arg_idx >= arg_count { break }
+                let pidx = usize.from(ck.out[0usize].kernels[ki_u].bindings[bi].param_idx)
+                let pty = ck.out[0usize].fns[usize.from(fidx)].params[pidx].ty
+                let an = list_item(pool, arg_start, bind_arg_idx)
+                let at = check_expr(inout ck, pool, prog, pool.a[usize.from(an)], pty, inout strings, inout diags)
+                check_assignable(ck, pty, at, ast.span_of(pool, an), "'Kernel.dispatch_cpu' argument", strings, inout diags)
+                bind_arg_idx = bind_arg_idx + 1u32
+            }
+            if bind_arg_idx != arg_count {
+                diag.error(inout diags, "E_SEMA_CALL_ARITY", sp, "'Kernel.dispatch_cpu' argument count mismatch")
+            }
+            set_node(inout ck, expr, types.TY_UNIT, TGT_KERNEL_DISPATCH_CPU, kidx)
+            return types.TY_UNIT
+        }
         for ai in 0u32..arg_count {
             let _ = check_expr(inout ck, pool, prog, pool.a[usize.from(list_item(pool, arg_start, ai))], types.TY_ERROR, inout strings, inout diags)
         }
-        let rty = if mname == "spirv" { types.intern_view_slice(inout ck.out[0usize].types, types.TY_U32, false) } else { types.TY_UNIT }
-        set_node(inout ck, expr, rty, TGT_KERNEL_OP, 0u32)
-        return rty
+        set_node(inout ck, expr, types.TY_UNIT, TGT_KERNEL_OP, 0u32)
+        return types.TY_UNIT
     }
     types.TY_ERROR
 }
@@ -9431,7 +10009,7 @@ fn check_test_body(
 }
 
 pub fn check_program(
-    in pool: ast.AstPool,
+    inout pool: ast.AstPool,
     in prog: modules.Program,
     inout strings: intern.StringInterner,
     inout diags: diag.DiagBag,
@@ -9476,11 +10054,17 @@ pub fn check_program(
         check_test_body(inout ck, pool, prog, ti, inout strings, inout diags)
     }
 
-    // Drain instantiated generic function bodies.
+    // Drain instantiated generic function bodies with cloned AST subtrees.
     var gi: usize = 0usize
     loop {
         if gi >= Vec.len(ck.pending_gen_fns) { break }
         let fn_idx = ck.pending_gen_fns[gi].fn_idx
+        let orig_decl = ck.out[0usize].fns[usize.from(fn_idx)].decl_node
+        let cloned_decl = ast.clone_subtree(inout pool, orig_decl)
+        ck.out[0usize].fns[usize.from(fn_idx)].decl_node = cloned_decl
+        if Vec.len(pool.kinds) > 0usize {
+            ensure_node_slots(inout ck, u32.trunc(Vec.len(pool.kinds) - 1usize))
+        }
         let prev_gen_len = Vec.len(ck.gen_names)
         let pn = Vec.len(ck.pending_gen_fns[gi].param_names)
         for k in 0usize..pn {
@@ -9504,6 +10088,7 @@ pub fn check_program(
         gi = gi + 1usize
     }
 
+    ck.out[0usize].node_fallible_err = copy_vec_u32(ck.node_fallible_err)
     match Vec.pop(inout ck.out) {
         .Some(res) => res,
         .None => make_sema_result(0usize, 0u32),
@@ -9517,7 +10102,7 @@ fn check_snippet_has_code(code: Str, ffi_allowed: bool, expected_code: Str) -> b
     var diags = diag.new()
     let prog = modules.program_from_single_source("test.stria", code, ffi_allowed, inout sm, inout strings, inout pool, inout diags)
     if !diag.has_errors(diags) {
-        let _ = check_program(pool, prog, inout strings, inout diags)
+        let _ = check_program(inout pool, prog, inout strings, inout diags)
     }
     diag.has_code(diags, expected_code)
 }
@@ -9529,7 +10114,7 @@ fn check_snippet_ok(code: Str, ffi_allowed: bool) -> bool needs Alloc {
     var diags = diag.new()
     let prog = modules.program_from_single_source("test.stria", code, ffi_allowed, inout sm, inout strings, inout pool, inout diags)
     if !diag.has_errors(diags) {
-        let _ = check_program(pool, prog, inout strings, inout diags)
+        let _ = check_program(inout pool, prog, inout strings, inout diags)
     }
     !diag.has_errors(diags)
 }
@@ -9541,7 +10126,7 @@ test "sema accepts valid structs tables consts generics and catches errors" {
     var diags = diag.new()
     let ok_src = "module ok\n@flat struct Pt { x: i32, y: i32 }\nconst ORIGIN: Pt = Pt.{ x: 1, y: 2 }\nstatic_assert(ORIGIN.x + ORIGIN.y == 3)\nfn id[T](x: T) -> T { x }\nfn main() -> i32 needs Alloc {\n    var v = Vec.[i32].new()\n    Vec.push(inout v, id(42))\n    v[0usize]\n}\n"
     let prog = modules.program_from_single_source("ok.stria", ok_src, true, inout sm, inout strings, inout pool, inout diags)
-    let res = check_program(pool, prog, inout strings, inout diags)
+    let res = check_program(inout pool, prog, inout strings, inout diags)
     assert(!diag.has_errors(diags))
     assert(Vec.len(res.fns) >= 2usize)
 
