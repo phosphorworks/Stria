@@ -176,6 +176,7 @@ const char* paramModeName(ParamMode mode)
 {
     switch (mode) {
     case ParamMode::In:
+    case ParamMode::InBorrow:
         return "in";
     case ParamMode::Inout:
         return "inout";
@@ -228,6 +229,8 @@ std::string formatFnSignature(const FnDeclInfo& fn, const SemaResult& sema, cons
             sig += "inout ";
         } else if (p.mode == ParamMode::Move) {
             sig += "move ";
+        } else if (p.mode == ParamMode::InBorrow) {
+            sig += "in ";
         }
         if (p.name != kInvalidSym) {
             sig += strings.view(p.name);
@@ -275,6 +278,8 @@ std::string formatCapMethodSignature(const CapMethodInfo& m, const SemaResult& s
             sig += "inout ";
         } else if (p.mode == ParamMode::Move) {
             sig += "move ";
+        } else if (p.mode == ParamMode::InBorrow) {
+            sig += "in ";
         }
         if (p.name != kInvalidSym) {
             sig += strings.view(p.name);

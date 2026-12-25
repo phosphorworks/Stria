@@ -149,6 +149,8 @@ std::string cStringLiteral(std::string_view s)
             out += "\\\\";
         } else if (ch == '"') {
             out += "\\\"";
+        } else if (ch == '?') {
+            out += "\\?";
         } else if (ch == '\n') {
             out += "\\n";
         } else if (ch == '\r') {
@@ -359,7 +361,26 @@ private:
 
     bool passParamByPtr(TypeId ty, ParamMode mode) const
     {
-        return mode == ParamMode::Inout || (mode == ParamMode::In && m_sema.types.isInteriorMut(ty));
+        return isParamPassedByPtr(m_sema.types, ty, mode);
+    }
+
+    bool passParamConstPtr(TypeId ty, ParamMode mode) const
+    {
+        return mode == ParamMode::InBorrow && !m_sema.types.isInteriorMut(ty) && passParamByPtr(ty, mode);
+    }
+
+    void emitParamCType(TypeId ty, ParamMode mode, std::ostringstream& dst, bool allowRestrict) const
+    {
+        if (passParamConstPtr(ty, mode)) {
+            dst << "const ";
+        }
+        dst << cType(ty);
+        if (passParamByPtr(ty, mode)) {
+            dst << '*';
+            if (allowRestrict && mode == ParamMode::Inout && !m_sema.types.isInteriorMut(ty)) {
+                dst << " restrict";
+            }
+        }
     }
 
     static const char* cMemoryOrder(AtomicOrder ord)
@@ -2087,9 +2108,29 @@ private:
         for (TypeId tid : m_sema.types.allFnTypes()) {
             const auto& f = m_sema.types.fnTypeInfo(tid);
             TypeId found = kErrorType;
+            auto paramModesAbiMatch = [&](const FnTypeInfo& a, const FnTypeInfo& b) {
+                if (a.paramModes.size() != b.paramModes.size() || a.paramModes.size() != a.paramTypes.size()) {
+                    return false;
+                }
+                for (size_t i = 0; i < a.paramModes.size(); ++i) {
+                    const ParamMode m1 = a.paramModes[i];
+                    const ParamMode m2 = b.paramModes[i];
+                    if (m1 == m2) {
+                        continue;
+                    }
+                    const bool bothIn = (m1 == ParamMode::In || m1 == ParamMode::InBorrow)
+                        && (m2 == ParamMode::In || m2 == ParamMode::InBorrow);
+                    const TypeId pty = a.paramTypes[i];
+                    if (!bothIn || passParamByPtr(pty, m1) != passParamByPtr(pty, m2)
+                        || passParamConstPtr(pty, m1) != passParamConstPtr(pty, m2)) {
+                        return false;
+                    }
+                }
+                return true;
+            };
             for (TypeId cid : canonFnTypes) {
                 const auto& cf = m_sema.types.fnTypeInfo(cid);
-                if (f.paramTypes == cf.paramTypes && f.paramModes == cf.paramModes && f.retType == cf.retType
+                if (f.paramTypes == cf.paramTypes && paramModesAbiMatch(f, cf) && f.retType == cf.retType
                     && f.needsCaps == cf.needsCaps && f.errorType == cf.errorType) {
                     found = cid;
                     break;
@@ -2169,10 +2210,9 @@ private:
             m_out << "struct " << cType(cid) << " {\n"
                   << "    " << cFnReturnType(fti.retType, fti.errorType) << " (*call)(void* _env";
             for (size_t i = 0; i < fti.paramTypes.size(); ++i) {
-                m_out << ", " << cType(fti.paramTypes[i]);
-                if (i < fti.paramModes.size() && passParamByPtr(fti.paramTypes[i], fti.paramModes[i])) {
-                    m_out << '*';
-                }
+                m_out << ", ";
+                const ParamMode pm = (i < fti.paramModes.size()) ? fti.paramModes[i] : ParamMode::In;
+                emitParamCType(fti.paramTypes[i], pm, m_out, /*allowRestrict=*/false);
             }
             for (CapId capId : fti.needsCaps) {
                 if (capHasHandler(capId)) {
@@ -2219,10 +2259,7 @@ private:
                             if (i > 0) {
                                 m_out << ", ";
                             }
-                            m_out << cType(m.params[i].type);
-                            if (passParamByPtr(m.params[i].type, m.params[i].mode)) {
-                                m_out << '*';
-                            }
+                            emitParamCType(m.params[i].type, m.params[i].mode, m_out, /*allowRestrict=*/false);
                         }
                     }
                     m_out << ");\n";
@@ -3327,13 +3364,7 @@ private:
                 dst << ", ";
             }
             const auto& p = fn.params[i];
-            dst << cType(p.type);
-            if (passParamByPtr(p.type, p.mode)) {
-                dst << '*';
-                if (p.mode == ParamMode::Inout && !m_sema.types.isInteriorMut(p.type)) {
-                    dst << " restrict";
-                }
-            }
+            emitParamCType(p.type, p.mode, dst, /*allowRestrict=*/true);
             dst << ' ' << localCName(p.localId);
             wroteAny = true;
         }
@@ -3358,13 +3389,8 @@ private:
         dst << "STRIA_MAYBE_UNUSED static " << cFnReturnType(lam.returnType, lam.errorType) << " stria_lam_" << lam.id
             << "(void* _raw_env";
         for (const auto& p : lam.params) {
-            dst << ", " << cType(p.type);
-            if (passParamByPtr(p.type, p.mode)) {
-                dst << '*';
-                if (p.mode == ParamMode::Inout && !m_sema.types.isInteriorMut(p.type)) {
-                    dst << " restrict";
-                }
-            }
+            dst << ", ";
+            emitParamCType(p.type, p.mode, dst, /*allowRestrict=*/true);
             dst << ' ' << localCName(p.localId);
         }
         for (CapId cid : lam.needsCaps) {
@@ -3475,13 +3501,8 @@ private:
             const std::string retCty = cFnReturnType(fn.returnType, fn.errorType);
             m_out << "STRIA_MAYBE_UNUSED static " << retCty << " stria_fnwrap_" << fnIdx << "(void* _env";
             for (size_t i = 0; i < fn.params.size(); ++i) {
-                m_out << ", " << cType(fn.params[i].type);
-                if (passParamByPtr(fn.params[i].type, fn.params[i].mode)) {
-                    m_out << '*';
-                    if (fn.params[i].mode == ParamMode::Inout && !m_sema.types.isInteriorMut(fn.params[i].type)) {
-                        m_out << " restrict";
-                    }
-                }
+                m_out << ", ";
+                emitParamCType(fn.params[i].type, fn.params[i].mode, m_out, /*allowRestrict=*/true);
                 m_out << " _p" << i;
             }
             for (CapId cid : fn.needsCaps) {
@@ -3746,7 +3767,8 @@ private:
         auto emitDropOwnedParams = [&](const char* pad) {
             for (size_t pi = fn.params.size(); pi-- > 0;) {
                 const auto& p = fn.params[pi];
-                const bool callerKeepsLinear = (p.mode == ParamMode::In && m_sema.types.isLinear(p.type));
+                const bool callerKeepsLinear =
+                    ((p.mode == ParamMode::In || p.mode == ParamMode::InBorrow) && m_sema.types.isLinear(p.type));
                 if (!passParamByPtr(p.type, p.mode) && !callerKeepsLinear && m_sema.types.needsDrop(p.type)) {
                     m_out << pad << dropFnName(p.type) << "(&" << localCName(p.localId) << ");\n";
                 }
@@ -3782,7 +3804,8 @@ private:
         auto emitDropOwnedParams = [&](const char* pad) {
             for (size_t pi = fn.params.size(); pi-- > 0;) {
                 const auto& p = fn.params[pi];
-                const bool callerKeepsLinear = (p.mode == ParamMode::In && m_sema.types.isLinear(p.type));
+                const bool callerKeepsLinear =
+                    ((p.mode == ParamMode::In || p.mode == ParamMode::InBorrow) && m_sema.types.isLinear(p.type));
                 if (passParamByPtr(p.type, p.mode) || callerKeepsLinear || !m_sema.types.needsDrop(p.type)) {
                     continue;
                 }
@@ -4049,7 +4072,8 @@ private:
 
             for (const auto& p : fn.params) {
                 m_out << "    (void)" << localCName(p.localId) << ";\n";
-                const bool callerKeepsLinear = (p.mode == ParamMode::In && m_sema.types.isLinear(p.type));
+                const bool callerKeepsLinear =
+                    ((p.mode == ParamMode::In || p.mode == ParamMode::InBorrow) && m_sema.types.isLinear(p.type));
                 if (!passParamByPtr(p.type, p.mode) && !callerKeepsLinear && m_sema.types.needsDrop(p.type)) {
                     m_scopes.back().push_back(CleanupItem::makeDropLocal(p.localId, p.type));
                 }
@@ -4153,7 +4177,8 @@ private:
             }
             for (const auto& p : lam.params) {
                 m_out << "    (void)" << localCName(p.localId) << ";\n";
-                const bool callerKeepsLinear = (p.mode == ParamMode::In && m_sema.types.isLinear(p.type));
+                const bool callerKeepsLinear =
+                    ((p.mode == ParamMode::In || p.mode == ParamMode::InBorrow) && m_sema.types.isLinear(p.type));
                 if (!passParamByPtr(p.type, p.mode) && !callerKeepsLinear && m_sema.types.needsDrop(p.type)) {
                     m_scopes.back().push_back(CleanupItem::makeDropLocal(p.localId, p.type));
                 }
@@ -8559,7 +8584,8 @@ private:
                 const NodeId argExpr = m_ast.a[argNode];
                 if (i < method.params.size() && passParamByPtr(method.params[i].type, method.params[i].mode)) {
                     if (method.params[i].mode == ParamMode::Inout || isPlaceExpr(argExpr)) {
-                        const std::string pv = emitPlace(argExpr, out, ind);
+                        const std::string pv =
+                            emitPlace(argExpr, out, ind, /*isReadOnly=*/method.params[i].mode != ParamMode::Inout);
                         if (m_sema.nodeTypes[argExpr] == kNeverType || pv.empty()) {
                             diverged = true;
                             break;
@@ -8582,8 +8608,10 @@ private:
                         args.push_back("&" + hold);
                     }
                 } else {
-                    const bool borrowLinear = (i < method.params.size() && method.params[i].mode == ParamMode::In
-                                               && m_sema.types.isLinear(method.params[i].type));
+                    const bool borrowLinear =
+                        (i < method.params.size()
+                         && (method.params[i].mode == ParamMode::In || method.params[i].mode == ParamMode::InBorrow)
+                         && m_sema.types.isLinear(method.params[i].type));
                     const std::string av =
                         borrowLinear ? emitExpr(argExpr, out, ind) : emitMoveOrExpr(argExpr, out, ind);
                     const TypeId at = m_sema.nodeTypes[argExpr];
@@ -8896,7 +8924,8 @@ private:
                 if (i < fti.paramModes.size() && i < fti.paramTypes.size()
                     && passParamByPtr(fti.paramTypes[i], fti.paramModes[i])) {
                     if (fti.paramModes[i] == ParamMode::Inout || isPlaceExpr(argExpr)) {
-                        const std::string pv = emitPlace(argExpr, out, ind);
+                        const std::string pv =
+                            emitPlace(argExpr, out, ind, /*isReadOnly=*/fti.paramModes[i] != ParamMode::Inout);
                         if (m_sema.nodeTypes[argExpr] == kNeverType || pv.empty()) {
                             diverged = true;
                             break;
@@ -8920,8 +8949,9 @@ private:
                     }
                 } else {
                     const bool borrowLinear =
-                        (i < fti.paramModes.size() && fti.paramModes[i] == ParamMode::In && i < fti.paramTypes.size()
-                         && m_sema.types.isLinear(fti.paramTypes[i]));
+                        (i < fti.paramModes.size()
+                         && (fti.paramModes[i] == ParamMode::In || fti.paramModes[i] == ParamMode::InBorrow)
+                         && i < fti.paramTypes.size() && m_sema.types.isLinear(fti.paramTypes[i]));
                     const std::string av =
                         borrowLinear ? emitExpr(argExpr, out, ind) : emitMoveOrExpr(argExpr, out, ind);
                     const TypeId at = m_sema.nodeTypes[argExpr];
@@ -8998,7 +9028,8 @@ private:
                 const NodeId argExpr = m_ast.a[argNode];
                 if (i < fn.params.size() && passParamByPtr(fn.params[i].type, fn.params[i].mode)) {
                     if (fn.params[i].mode == ParamMode::Inout || isPlaceExpr(argExpr)) {
-                        const std::string pv = emitPlace(argExpr, out, ind);
+                        const std::string pv =
+                            emitPlace(argExpr, out, ind, /*isReadOnly=*/fn.params[i].mode != ParamMode::Inout);
                         if (m_sema.nodeTypes[argExpr] == kNeverType || pv.empty()) {
                             diverged = true;
                             break;
@@ -9021,8 +9052,10 @@ private:
                         args.push_back("&" + hold);
                     }
                 } else {
-                    const bool borrowLinear = (i < fn.params.size() && fn.params[i].mode == ParamMode::In
-                                               && m_sema.types.isLinear(fn.params[i].type));
+                    const bool borrowLinear =
+                        (i < fn.params.size()
+                         && (fn.params[i].mode == ParamMode::In || fn.params[i].mode == ParamMode::InBorrow)
+                         && m_sema.types.isLinear(fn.params[i].type));
                     const std::string av =
                         borrowLinear ? emitExpr(argExpr, out, ind) : emitMoveOrExpr(argExpr, out, ind);
                     const TypeId at = m_sema.nodeTypes[argExpr];

@@ -1,0 +1,153 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+module intern
+
+pub const INVALID_SYM: u32 = 0u32
+
+pub struct StringInterner {
+    data: Vec[u8],
+    offs: Vec[u32],
+    lens: Vec[u32],
+    slots: Vec[u32],
+}
+
+pub fn hash_fnv1a(bytes: view [u8]) -> u64 {
+    var h: u64 = 14695981039346656037u64
+    let n = Slice.len(bytes)
+    for i in 0usize..n {
+        h = h ^ u64.from(bytes[i])
+        h = h *% 1099511628211u64
+    }
+    h
+}
+
+pub fn new() -> StringInterner needs Alloc {
+    var data = Vec.[u8].with_capacity(1024usize)
+    var offs = Vec.[u32].with_capacity(128usize)
+    var lens = Vec.[u32].with_capacity(128usize)
+    var slots = Vec.[u32].with_capacity(256usize)
+    // Entry 0 reserves the invalid symbol sentinel.
+    Vec.push(inout offs, 0u32)
+    Vec.push(inout lens, 0u32)
+    Vec.resize(inout slots, 256usize, INVALID_SYM)
+    StringInterner.{
+        data: move data,
+        offs: move offs,
+        lens: move lens,
+        slots: move slots,
+    }
+}
+
+fn entry_slice(in pool: StringInterner, id: u32) -> Str {
+    let idx = usize.from(id)
+    if idx >= Vec.len(pool.offs) {
+        return ""
+    }
+    let start = usize.from(pool.offs[idx])
+    let len = usize.from(pool.lens[idx])
+    Slice.sub(Vec.as_slice(pool.data), start, start + len)
+}
+
+fn grow(inout pool: StringInterner) needs Alloc {
+    let old_cap = Vec.len(pool.slots)
+    let new_cap = if old_cap == 0usize { 256usize } else { old_cap * 2usize }
+    var next_slots = Vec.[u32].with_capacity(new_cap)
+    Vec.resize(inout next_slots, new_cap, INVALID_SYM)
+    let mask = new_cap - 1usize
+    let total = Vec.len(pool.offs)
+    var id_idx: usize = 1usize
+    loop {
+        if id_idx >= total {
+            break
+        }
+        let id = u32.trunc(id_idx)
+        let s = entry_slice(pool, id)
+        var pos = usize.trunc(hash_fnv1a(s)) & mask
+        loop {
+            if next_slots[pos] == INVALID_SYM {
+                break
+            }
+            pos = (pos + 1usize) & mask
+        }
+        next_slots[pos] = id
+        id_idx = id_idx + 1usize
+    }
+    pool.slots = move next_slots
+}
+
+pub fn intern(inout pool: StringInterner, text: Str) -> u32 needs Alloc {
+    if (Vec.len(pool.offs) * 2usize) >= Vec.len(pool.slots) {
+        grow(inout pool)
+    }
+    let mask = Vec.len(pool.slots) - 1usize
+    var pos = usize.trunc(hash_fnv1a(text)) & mask
+    loop {
+        let existing = pool.slots[pos]
+        if existing == INVALID_SYM {
+            break
+        }
+        if entry_slice(pool, existing) == text {
+            return existing
+        }
+        pos = (pos + 1usize) & mask
+    }
+    let id = u32.trunc(Vec.len(pool.offs))
+    let off = u32.trunc(Vec.len(pool.data))
+    let len = u32.trunc(Slice.len(text))
+    Vec.extend_from_slice(inout pool.data, text)
+    Vec.push(inout pool.offs, off)
+    Vec.push(inout pool.lens, len)
+    pool.slots[pos] = id
+    id
+}
+
+pub fn get(in pool: StringInterner, id: u32) -> Str {
+    entry_slice(pool, id)
+}
+
+pub fn equals_str(in pool: StringInterner, id: u32, text: Str) -> bool {
+    entry_slice(pool, id) == text
+}
+
+pub fn count(in pool: StringInterner) -> u32 {
+    let n = Vec.len(pool.offs)
+    if n > 0usize {
+        u32.trunc(n - 1usize)
+    } else {
+        0u32
+    }
+}
+
+test "interner deduplicates and grows cleanly" {
+    var pool = new()
+    assert(count(pool) == 0u32)
+    assert(get(pool, INVALID_SYM) == "")
+
+    let s1 = intern(inout pool, "alpha")
+    let s2 = intern(inout pool, "beta")
+    let s3 = intern(inout pool, "alpha")
+    assert(s1 != INVALID_SYM)
+    assert(s1 == s3)
+    assert(s1 != s2)
+    assert(get(pool, s1) == "alpha")
+    assert(get(pool, s2) == "beta")
+    assert(equals_str(pool, s2, "beta"))
+    assert(!equals_str(pool, s2, "gamma"))
+
+    // Insert enough symbols to trigger table rehashing.
+    var i: u32 = 0u32
+    loop {
+        if i >= 300u32 {
+            break
+        }
+        let name = String.fmt("sym_{}", i)
+        let id = intern(inout pool, String.as_str(name))
+        assert(equals_str(pool, id, String.as_str(name)))
+        i = i + 1u32
+    }
+    assert(count(pool) == 302u32)
+    assert(intern(inout pool, "alpha") == s1)
+    assert(intern(inout pool, "beta") == s2)
+    assert(get(pool, intern(inout pool, "sym_299")) == "sym_299")
+}

@@ -179,6 +179,7 @@ enum class ClosureKind : uint8_t {
 
 enum class ParamMode : uint8_t {
     In = 0,
+    InBorrow,
     Inout,
     Move,
 };

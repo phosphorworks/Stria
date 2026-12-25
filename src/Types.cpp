@@ -2780,6 +2780,8 @@ std::string TypePool::format(TypeId id, const StringPool& strings) const
                     out += "inout ";
                 } else if (f.paramModes[i] == ParamMode::Move) {
                     out += "move ";
+                } else if (f.paramModes[i] == ParamMode::InBorrow) {
+                    out += "in ";
                 }
             }
             out += format(f.paramTypes[i], strings);

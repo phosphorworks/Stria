@@ -1,0 +1,262 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+module main
+
+import ast
+import diag
+import intern
+import lexer
+import parser
+import source
+import sys/os as os
+import token
+
+fn print_usage() {
+    let _ = os.write_stderr("Usage:\n")
+    let _ = os.write_stderr("  stria_selfhost lex <file.stria> [--json]\n")
+    let _ = os.write_stderr("  stria_selfhost parse <file.stria> [--json]\n")
+    let _ = os.write_stderr("  stria_selfhost check-syntax <file1.stria> [file2.stria ...] [--json]\n")
+}
+
+fn load_source_file(inout sm: source.SourceMap, path: Str, inout diags: diag.DiagBag) -> u32 needs Alloc {
+    let maybe_bytes = os.read_file(path)
+    match move maybe_bytes {
+        .Some(bytes) => source.add_file(inout sm, path, move bytes),
+        .None => {
+            let msg = String.fmt("cannot read file '{}'", path)
+            diag.error(inout diags, "E_IO_READ", source.span_invalid(), String.as_str(msg))
+            source.INVALID_FILE
+        }
+    }
+}
+
+fn run_lex(path: Str, json_mode: bool) -> i32 needs Alloc {
+    var sm = source.new()
+    var strings = intern.new()
+    var diags = diag.new()
+    var tok_count: u64 = 0u64
+
+    let fid = load_source_file(inout sm, path, inout diags)
+    if fid != source.INVALID_FILE {
+        let toks = lexer.lex_file(fid, sm, inout strings, inout diags)
+        tok_count = u64.from(token.count(toks))
+    }
+
+    let ok = !diag.has_errors(diags)
+    var write_ok = true
+    if json_mode {
+        var out = String.with_capacity(256usize)
+        if ok {
+            String.push_str(inout out, "{\"ok\":true,\"file\":")
+        } else {
+            String.push_str(inout out, "{\"ok\":false,\"file\":")
+        }
+        diag.push_json_escaped(inout out, path)
+        String.push_str(inout out, ",\"tokens\":")
+        diag.push_u64_dec(inout out, tok_count)
+        String.push_str(inout out, ",\"diagnostics\":")
+        diag.push_diagnostics_json_array(inout out, diags, sm)
+        String.push_str(inout out, "}\n")
+        write_ok = os.write_stdout(String.as_str(out))
+    } else if ok {
+        let line = String.fmt("lex ok: {} ({} tokens)\n", path, tok_count)
+        write_ok = os.write_stdout(String.as_str(line))
+    } else {
+        let report = diag.render_human(diags, sm)
+        let _ = os.write_stderr(String.as_str(report))
+    }
+
+    if ok and write_ok { 0 } else { 1 }
+}
+
+fn run_parse(path: Str, json_mode: bool) -> i32 needs Alloc {
+    var sm = source.new()
+    var strings = intern.new()
+    var diags = diag.new()
+    var pool = ast.new()
+    var tok_count: u64 = 0u64
+    var decl_count: u64 = 0u64
+
+    let fid = load_source_file(inout sm, path, inout diags)
+    if fid != source.INVALID_FILE {
+        let toks = lexer.lex_file(fid, sm, inout strings, inout diags)
+        tok_count = u64.from(token.count(toks))
+        let root = parser.parse_file(toks, sm, inout strings, inout pool, inout diags)
+        if root != ast.INVALID_NODE {
+            decl_count = u64.from(pool.b[usize.from(root)])
+        }
+    }
+
+    let node_count = u64.from(ast.node_count(pool))
+    let ok = !diag.has_errors(diags)
+    var write_ok = true
+    if json_mode {
+        var out = String.with_capacity(256usize)
+        if ok {
+            String.push_str(inout out, "{\"ok\":true,\"file\":")
+        } else {
+            String.push_str(inout out, "{\"ok\":false,\"file\":")
+        }
+        diag.push_json_escaped(inout out, path)
+        String.push_str(inout out, ",\"tokens\":")
+        diag.push_u64_dec(inout out, tok_count)
+        String.push_str(inout out, ",\"nodes\":")
+        diag.push_u64_dec(inout out, node_count)
+        String.push_str(inout out, ",\"decls\":")
+        diag.push_u64_dec(inout out, decl_count)
+        String.push_str(inout out, ",\"diagnostics\":")
+        diag.push_diagnostics_json_array(inout out, diags, sm)
+        String.push_str(inout out, "}\n")
+        write_ok = os.write_stdout(String.as_str(out))
+    } else if ok {
+        let line = String.fmt("parse ok: {} ({} tokens, {} nodes, {} decls)\n", path, tok_count, node_count, decl_count)
+        write_ok = os.write_stdout(String.as_str(line))
+    } else {
+        let report = diag.render_human(diags, sm)
+        let _ = os.write_stderr(String.as_str(report))
+    }
+
+    if ok and write_ok { 0 } else { 1 }
+}
+
+fn run_check_syntax(args: view [Str], path_indices: view [usize], json_mode: bool) -> i32 needs Alloc {
+    var sm = source.new()
+    var strings = intern.new()
+    var diags = diag.new()
+    var pool = ast.new()
+    var total_files: u64 = 0u64
+    var total_tokens: u64 = 0u64
+    var total_decls: u64 = 0u64
+
+    let n = Slice.len(path_indices)
+    for i in 0usize..n {
+        let p = args[path_indices[i]]
+        total_files = total_files + 1u64
+        let fid = load_source_file(inout sm, p, inout diags)
+        if fid != source.INVALID_FILE {
+            let toks = lexer.lex_file(fid, sm, inout strings, inout diags)
+            total_tokens = total_tokens + u64.from(token.count(toks))
+            let root = parser.parse_file(toks, sm, inout strings, inout pool, inout diags)
+            if root != ast.INVALID_NODE {
+                total_decls = total_decls + u64.from(pool.b[usize.from(root)])
+            }
+        }
+    }
+
+    let total_nodes = u64.from(ast.node_count(pool))
+    let ok = !diag.has_errors(diags)
+    var write_ok = true
+    if json_mode {
+        var out = String.with_capacity(256usize)
+        if ok {
+            String.push_str(inout out, "{\"ok\":true,\"files\":")
+        } else {
+            String.push_str(inout out, "{\"ok\":false,\"files\":")
+        }
+        diag.push_u64_dec(inout out, total_files)
+        String.push_str(inout out, ",\"tokens\":")
+        diag.push_u64_dec(inout out, total_tokens)
+        String.push_str(inout out, ",\"nodes\":")
+        diag.push_u64_dec(inout out, total_nodes)
+        String.push_str(inout out, ",\"decls\":")
+        diag.push_u64_dec(inout out, total_decls)
+        String.push_str(inout out, ",\"diagnostics\":")
+        diag.push_diagnostics_json_array(inout out, diags, sm)
+        String.push_str(inout out, "}\n")
+        write_ok = os.write_stdout(String.as_str(out))
+    } else if ok {
+        let line = String.fmt(
+            "check-syntax ok: {} files, {} tokens, {} nodes, {} decls\n",
+            total_files,
+            total_tokens,
+            total_nodes,
+            total_decls,
+        )
+        write_ok = os.write_stdout(String.as_str(line))
+    } else {
+        let report = diag.render_human(diags, sm)
+        let _ = os.write_stderr(String.as_str(report))
+    }
+
+    if ok and write_ok { 0 } else { 1 }
+}
+
+fn main(args: view [Str]) -> i32 needs Alloc {
+    let argc = Slice.len(args)
+    if argc < 2usize {
+        print_usage()
+        return 1
+    }
+
+    let cmd = args[1usize]
+    var json_mode = false
+    var path_indices = Vec.[usize].new()
+    var i: usize = 2usize
+    loop {
+        if i >= argc {
+            break
+        }
+        let arg = args[i]
+        if arg == "--json" {
+            json_mode = true
+        } else {
+            Vec.push(inout path_indices, i)
+        }
+        i = i + 1usize
+    }
+
+    let path_count = Vec.len(path_indices)
+    if cmd == "lex" {
+        if path_count != 1usize {
+            print_usage()
+            return 1
+        }
+        return run_lex(args[path_indices[0usize]], json_mode)
+    }
+    if cmd == "parse" {
+        if path_count != 1usize {
+            print_usage()
+            return 1
+        }
+        return run_parse(args[path_indices[0usize]], json_mode)
+    }
+    if cmd == "check-syntax" {
+        if path_count == 0usize {
+            print_usage()
+            return 1
+        }
+        return run_check_syntax(args, Vec.as_slice(path_indices), json_mode)
+    }
+
+    print_usage()
+    1
+}
+
+test "frontend pipeline parses valid and rejects malformed input" {
+    var sm = source.new()
+    var strings = intern.new()
+    var diags = diag.new()
+    var pool = ast.new()
+
+    let ok_src = "module app\nfn add(a: i32, b: i32) -> i32 { a + b }\n"
+    let f1 = source.add_file_str(inout sm, "ok.stria", ok_src)
+    let t1 = lexer.lex_file(f1, sm, inout strings, inout diags)
+    let r1 = parser.parse_file(t1, sm, inout strings, inout pool, inout diags)
+    assert(!diag.has_errors(diags))
+    assert(r1 != ast.INVALID_NODE)
+    assert(token.count(t1) > 0u32)
+    assert(ast.node_count(pool) > 0u32)
+
+    let bad_lt_src = "module bad\nfn broken(x: 'a) {}\n"
+    let f2 = source.add_file_str(inout sm, "bad_lt.stria", bad_lt_src)
+    let t2 = lexer.lex_file(f2, sm, inout strings, inout diags)
+    let _ = parser.parse_file(t2, sm, inout strings, inout pool, inout diags)
+    let bad_prec_src = "module bad\nfn prec(a: u32, b: u32, c: u32) -> bool { a & b == c }\n"
+    let f3 = source.add_file_str(inout sm, "bad_prec.stria", bad_prec_src)
+    let t3 = lexer.lex_file(f3, sm, inout strings, inout diags)
+    let _ = parser.parse_file(t3, sm, inout strings, inout pool, inout diags)
+    assert(diag.has_errors(diags))
+    assert(diag.has_code(diags, "E_PRIOR_RUST_LIFETIME"))
+    assert(diag.has_code(diags, "E_PRECEDENCE_MIX"))
+}
