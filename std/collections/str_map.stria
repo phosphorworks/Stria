@@ -1,0 +1,313 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+module std/collections/str_map
+
+import std/hash/wyhash as wyhash
+
+const STATE_EMPTY: u8 = 0u8
+const STATE_OCCUPIED: u8 = 1u8
+const STATE_TOMBSTONE: u8 = 2u8
+const MIN_MAP_CAP: usize = 16usize
+const HASH_SEED: u64 = 0x9E3779B97F4A7C15u64
+
+fn next_pow2_min(n: usize, min_cap: usize) -> usize {
+    var capacity = min_cap
+    loop {
+        if capacity >= n {
+            return capacity
+        }
+        capacity = capacity * 2usize
+    }
+}
+
+fn map_cap_for_items(n: usize) -> usize {
+    if n == 0usize {
+        return 0usize
+    }
+    next_pow2_min(((n * 10usize) / 7usize) + 1usize, MIN_MAP_CAP)
+}
+
+fn needs_rehash(len: usize, tombstones: usize, capacity: usize) -> bool {
+    if capacity == 0usize {
+        return true
+    }
+    ((len + tombstones + 1usize) * 10usize) > (capacity * 7usize)
+}
+
+fn next_rehash_cap(len: usize, capacity: usize) -> usize {
+    if capacity == 0usize {
+        return MIN_MAP_CAP
+    }
+    if (len * 10usize) <= (capacity * 3usize) {
+        return capacity
+    }
+    capacity * 2usize
+}
+
+pub struct StrMap[V: Plain] {
+    states: Vec[u8],
+    hashes: Vec[u64],
+    key_offs: Vec[usize],
+    key_lens: Vec[usize],
+    key_bytes: Vec[u8],
+    live_key_bytes: usize,
+    vals: Vec[Option[V]],
+    len: usize,
+    tombstones: usize,
+    capacity: usize,
+}
+
+// Creates an empty StrMap without allocating storage.
+pub fn new[V: Plain]() -> StrMap[V] {
+    StrMap.[V].{
+        states: Vec.[u8].new(),
+        hashes: Vec.[u64].new(),
+        key_offs: Vec.[usize].new(),
+        key_lens: Vec.[usize].new(),
+        key_bytes: Vec.[u8].new(),
+        live_key_bytes: 0usize,
+        vals: Vec.[Option[V]].new(),
+        len: 0usize,
+        tombstones: 0usize,
+        capacity: 0usize,
+    }
+}
+
+// Creates an empty StrMap sized to hold at least items entries before rehashing.
+pub fn with_capacity[V: Plain](items: usize) -> StrMap[V] needs Alloc {
+    let capacity = map_cap_for_items(items)
+    var m = new.[V]()
+    if capacity > 0usize {
+        Vec.resize(inout m.states, capacity, STATE_EMPTY)
+        Vec.resize(inout m.hashes, capacity, 0u64)
+        Vec.resize(inout m.key_offs, capacity, 0usize)
+        Vec.resize(inout m.key_lens, capacity, 0usize)
+        Vec.resize(inout m.vals, capacity, Option.[V].None)
+        m.capacity = capacity
+    }
+    move m
+}
+
+// Returns the number of live entries in m.
+pub fn len[V: Plain](in m: StrMap[V]) -> usize {
+    m.len
+}
+
+// Returns true when m contains no live entries.
+pub fn is_empty[V: Plain](in m: StrMap[V]) -> bool {
+    m.len == 0usize
+}
+
+// Returns the current slot capacity of m.
+pub fn capacity[V: Plain](in m: StrMap[V]) -> usize {
+    m.capacity
+}
+
+// Removes all entries from m while retaining allocated capacity.
+pub fn clear[V: Plain](inout m: StrMap[V]) {
+    for i in 0usize..m.capacity {
+        m.states[i] = STATE_EMPTY
+        m.vals[i] = Option.[V].None
+    }
+    Vec.clear(inout m.key_bytes)
+    m.live_key_bytes = 0usize
+    m.len = 0usize
+    m.tombstones = 0usize
+}
+
+fn slot_eq[V: Plain](in m: StrMap[V], idx: usize, key: Str) -> bool {
+    let klen = m.key_lens[idx]
+    if klen != Slice.len(key) {
+        return false
+    }
+    let off = m.key_offs[idx]
+    let pool = Vec.as_slice(m.key_bytes)
+    Slice.sub(pool, off, off + klen) == key
+}
+
+fn rehash[V: Plain](inout m: StrMap[V], new_cap: usize) needs Alloc {
+    var new_states = Vec.[u8].with_capacity(new_cap)
+    var new_hashes = Vec.[u64].with_capacity(new_cap)
+    var new_offs = Vec.[usize].with_capacity(new_cap)
+    var new_lens = Vec.[usize].with_capacity(new_cap)
+    var new_vals = Vec.[Option[V]].with_capacity(new_cap)
+    var new_bytes = Vec.[u8].with_capacity(m.live_key_bytes)
+    Vec.resize(inout new_states, new_cap, STATE_EMPTY)
+    Vec.resize(inout new_hashes, new_cap, 0u64)
+    Vec.resize(inout new_offs, new_cap, 0usize)
+    Vec.resize(inout new_lens, new_cap, 0usize)
+    Vec.resize(inout new_vals, new_cap, Option.[V].None)
+
+    let old_pool = Vec.as_slice(m.key_bytes)
+    let mask = new_cap - 1usize
+    var new_live: usize = 0usize
+    for i in 0usize..m.capacity {
+        if m.states[i] == STATE_OCCUPIED {
+            let h = m.hashes[i]
+            let off = m.key_offs[i]
+            let klen = m.key_lens[i]
+            let new_off = Vec.len(new_bytes)
+            Vec.extend_from_slice(inout new_bytes, Slice.sub(old_pool, off, off + klen))
+            new_live = new_live + klen
+            var idx = usize.trunc(h) & mask
+            loop {
+                if new_states[idx] == STATE_EMPTY {
+                    new_states[idx] = STATE_OCCUPIED
+                    new_hashes[idx] = h
+                    new_offs[idx] = new_off
+                    new_lens[idx] = klen
+                    new_vals[idx] = m.vals[i]
+                    break
+                }
+                idx = (idx + 1usize) & mask
+            }
+        }
+    }
+    m.states = move new_states
+    m.hashes = move new_hashes
+    m.key_offs = move new_offs
+    m.key_lens = move new_lens
+    m.key_bytes = move new_bytes
+    m.live_key_bytes = new_live
+    m.vals = move new_vals
+    m.tombstones = 0usize
+    m.capacity = new_cap
+}
+
+// Inserts key and val into m and returns the previous value when key already existed.
+pub fn insert[V: Plain](inout m: StrMap[V], key: Str, val: V) -> Option[V] needs Alloc {
+    if needs_rehash(m.len, m.tombstones, m.capacity) {
+        let new_cap = next_rehash_cap(m.len, m.capacity)
+        rehash(inout m, new_cap)
+    } else if Vec.len(m.key_bytes) > ((m.live_key_bytes * 2usize) + 256usize) {
+        let cur_cap = m.capacity
+        rehash(inout m, cur_cap)
+    }
+    let h = wyhash.hash_bytes(key, HASH_SEED)
+    let mask = m.capacity - 1usize
+    var idx = usize.trunc(h) & mask
+    var first_tomb = m.capacity
+    loop {
+        let st = m.states[idx]
+        if st == STATE_EMPTY {
+            let dst = if first_tomb < m.capacity { first_tomb } else { idx }
+            if first_tomb < m.capacity {
+                m.tombstones = m.tombstones - 1usize
+            }
+            let off = Vec.len(m.key_bytes)
+            let klen = Slice.len(key)
+            Vec.extend_from_slice(inout m.key_bytes, key)
+            m.live_key_bytes = m.live_key_bytes + klen
+            m.states[dst] = STATE_OCCUPIED
+            m.hashes[dst] = h
+            m.key_offs[dst] = off
+            m.key_lens[dst] = klen
+            m.vals[dst] = Option.[V].Some(val)
+            m.len = m.len + 1usize
+            return Option.[V].None
+        }
+        if st == STATE_TOMBSTONE {
+            if first_tomb == m.capacity {
+                first_tomb = idx
+            }
+        } else if (m.hashes[idx] == h) and slot_eq(m, idx, key) {
+            let prev = m.vals[idx]
+            m.vals[idx] = Option.[V].Some(val)
+            return prev
+        }
+        idx = (idx + 1usize) & mask
+    }
+}
+
+// Looks up key in m and returns its value, or None.
+pub fn get[V: Plain](in m: StrMap[V], key: Str) -> Option[V] {
+    if (m.capacity == 0usize) or (m.len == 0usize) {
+        return Option.[V].None
+    }
+    let h = wyhash.hash_bytes(key, HASH_SEED)
+    let mask = m.capacity - 1usize
+    var idx = usize.trunc(h) & mask
+    loop {
+        let st = m.states[idx]
+        if st == STATE_EMPTY {
+            return Option.[V].None
+        }
+        if (st == STATE_OCCUPIED) and (m.hashes[idx] == h) and slot_eq(m, idx, key) {
+            return m.vals[idx]
+        }
+        idx = (idx + 1usize) & mask
+    }
+}
+
+// Returns true when key is present in m.
+pub fn contains[V: Plain](in m: StrMap[V], key: Str) -> bool {
+    match get(m, key) {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+// Removes key from m and returns its previous value, or None.
+pub fn remove[V: Plain](inout m: StrMap[V], key: Str) -> Option[V] {
+    if (m.capacity == 0usize) or (m.len == 0usize) {
+        return Option.[V].None
+    }
+    let h = wyhash.hash_bytes(key, HASH_SEED)
+    let mask = m.capacity - 1usize
+    var idx = usize.trunc(h) & mask
+    loop {
+        let st = m.states[idx]
+        if st == STATE_EMPTY {
+            return Option.[V].None
+        }
+        if (st == STATE_OCCUPIED) and (m.hashes[idx] == h) and slot_eq(m, idx, key) {
+            let prev = m.vals[idx]
+            m.states[idx] = STATE_TOMBSTONE
+            m.vals[idx] = Option.[V].None
+            m.live_key_bytes = m.live_key_bytes - m.key_lens[idx]
+            m.len = m.len - 1usize
+            m.tombstones = m.tombstones + 1usize
+            return prev
+        }
+        idx = (idx + 1usize) & mask
+    }
+}
+
+test "StrMap handles rehash and compacts key_bytes under churn" {
+    var sm = with_capacity.[i32](8usize)
+    let _ = insert(inout sm, "alpha", 1)
+    let _ = insert(inout sm, "beta", 2)
+    let _ = insert(inout sm, "gamma", 3)
+    for i in 0u32..40u32 {
+        let k = String.fmt("key_{}", i)
+        let _ = insert(inout sm, String.as_str(k), i32.trunc(i))
+    }
+    assert(len(sm) == 43usize)
+    match get(sm, "beta") {
+        .Some(v) => assert(v == 2),
+        .None => assert(false),
+    }
+    match remove(inout sm, "beta") {
+        .Some(v) => assert(v == 2),
+        .None => assert(false),
+    }
+    assert(!contains(sm, "beta"))
+    assert(contains(sm, "key_39"))
+
+    // Repeated insert-and-remove churn must compact key_bytes instead of growing unboundedly.
+    var churn = new.[u32]()
+    let _ = insert(inout churn, "anchor_key_stable", 1u32)
+    for step in 0u32..500u32 {
+        let k = String.fmt("ephemeral_churn_key_{}", step)
+        let _ = insert(inout churn, String.as_str(k), step)
+        match remove(inout churn, String.as_str(k)) {
+            .Some(v) => assert(v == step),
+            .None => assert(false),
+        }
+    }
+    assert(len(churn) == 1usize)
+    assert(contains(churn, "anchor_key_stable"))
+    assert(Vec.len(churn.key_bytes) <= ((churn.live_key_bytes * 2usize) + 512usize))
+    assert(capacity(churn) == MIN_MAP_CAP)
+}

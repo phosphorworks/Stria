@@ -1,0 +1,312 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+module std/collections/hash_map
+
+import std/hash/wyhash as wyhash
+
+const STATE_EMPTY: u8 = 0u8
+const STATE_OCCUPIED: u8 = 1u8
+const STATE_TOMBSTONE: u8 = 2u8
+const MIN_MAP_CAP: usize = 16usize
+const HASH_SEED: u64 = 0x9E3779B97F4A7C15u64
+
+fn next_pow2_min(n: usize, min_cap: usize) -> usize {
+    var capacity = min_cap
+    loop {
+        if capacity >= n {
+            return capacity
+        }
+        capacity = capacity * 2usize
+    }
+}
+
+fn map_cap_for_items(n: usize) -> usize {
+    if n == 0usize {
+        return 0usize
+    }
+    next_pow2_min(((n * 10usize) / 7usize) + 1usize, MIN_MAP_CAP)
+}
+
+fn needs_rehash(len: usize, tombstones: usize, capacity: usize) -> bool {
+    if capacity == 0usize {
+        return true
+    }
+    ((len + tombstones + 1usize) * 10usize) > (capacity * 7usize)
+}
+
+fn next_rehash_cap(len: usize, capacity: usize) -> usize {
+    if capacity == 0usize {
+        return MIN_MAP_CAP
+    }
+    if (len * 10usize) <= (capacity * 3usize) {
+        return capacity
+    }
+    capacity * 2usize
+}
+
+pub struct HashMap[K: Plain, V: Plain] {
+    states: Vec[u8],
+    hashes: Vec[u64],
+    keys: Vec[Option[K]],
+    vals: Vec[Option[V]],
+    len: usize,
+    tombstones: usize,
+    capacity: usize,
+}
+
+// Creates an empty generic HashMap without allocating storage.
+pub fn new[K: Plain, V: Plain]() -> HashMap[K, V] {
+    HashMap.[K, V].{
+        states: Vec.[u8].new(),
+        hashes: Vec.[u64].new(),
+        keys: Vec.[Option[K]].new(),
+        vals: Vec.[Option[V]].new(),
+        len: 0usize,
+        tombstones: 0usize,
+        capacity: 0usize,
+    }
+}
+
+// Creates an empty HashMap sized to hold at least items entries before rehashing.
+pub fn with_capacity[K: Plain, V: Plain](items: usize) -> HashMap[K, V] needs Alloc {
+    let capacity = map_cap_for_items(items)
+    var m = new.[K, V]()
+    if capacity > 0usize {
+        Vec.resize(inout m.states, capacity, STATE_EMPTY)
+        Vec.resize(inout m.hashes, capacity, 0u64)
+        Vec.resize(inout m.keys, capacity, Option.[K].None)
+        Vec.resize(inout m.vals, capacity, Option.[V].None)
+        m.capacity = capacity
+    }
+    move m
+}
+
+// Returns the number of live entries in m.
+pub fn len[K: Plain, V: Plain](in m: HashMap[K, V]) -> usize {
+    m.len
+}
+
+// Returns true when m contains no live entries.
+pub fn is_empty[K: Plain, V: Plain](in m: HashMap[K, V]) -> bool {
+    m.len == 0usize
+}
+
+// Returns the current slot capacity of m.
+pub fn capacity[K: Plain, V: Plain](in m: HashMap[K, V]) -> usize {
+    m.capacity
+}
+
+// Removes all entries from m while retaining allocated capacity.
+pub fn clear[K: Plain, V: Plain](inout m: HashMap[K, V]) {
+    for i in 0usize..m.capacity {
+        m.states[i] = STATE_EMPTY
+        m.keys[i] = Option.[K].None
+        m.vals[i] = Option.[V].None
+    }
+    m.len = 0usize
+    m.tombstones = 0usize
+}
+
+fn rehash[K: Plain, V: Plain](inout m: HashMap[K, V], new_cap: usize) needs Alloc {
+    var new_states = Vec.[u8].with_capacity(new_cap)
+    var new_hashes = Vec.[u64].with_capacity(new_cap)
+    var new_keys = Vec.[Option[K]].with_capacity(new_cap)
+    var new_vals = Vec.[Option[V]].with_capacity(new_cap)
+    Vec.resize(inout new_states, new_cap, STATE_EMPTY)
+    Vec.resize(inout new_hashes, new_cap, 0u64)
+    Vec.resize(inout new_keys, new_cap, Option.[K].None)
+    Vec.resize(inout new_vals, new_cap, Option.[V].None)
+
+    let mask = new_cap - 1usize
+    for i in 0usize..m.capacity {
+        if m.states[i] == STATE_OCCUPIED {
+            let h = m.hashes[i]
+            var idx = usize.trunc(h) & mask
+            loop {
+                if new_states[idx] == STATE_EMPTY {
+                    new_states[idx] = STATE_OCCUPIED
+                    new_hashes[idx] = h
+                    new_keys[idx] = m.keys[i]
+                    new_vals[idx] = m.vals[i]
+                    break
+                }
+                idx = (idx + 1usize) & mask
+            }
+        }
+    }
+    m.states = move new_states
+    m.hashes = move new_hashes
+    m.keys = move new_keys
+    m.vals = move new_vals
+    m.tombstones = 0usize
+    m.capacity = new_cap
+}
+
+// Inserts key and val into m using hash_fn and eq_fn, returning any previous value.
+pub fn insert[K: Plain, V: Plain](
+    inout m: HashMap[K, V],
+    key: K,
+    val: V,
+    hash_fn: fn(K) -> u64,
+    eq_fn: fn(K, K) -> bool,
+) -> Option[V] needs Alloc {
+    if needs_rehash(m.len, m.tombstones, m.capacity) {
+        let new_cap = next_rehash_cap(m.len, m.capacity)
+        rehash(inout m, new_cap)
+    }
+    let h = hash_fn(key)
+    let mask = m.capacity - 1usize
+    var idx = usize.trunc(h) & mask
+    var first_tomb = m.capacity
+    loop {
+        let st = m.states[idx]
+        if st == STATE_EMPTY {
+            let dst = if first_tomb < m.capacity { first_tomb } else { idx }
+            if first_tomb < m.capacity {
+                m.tombstones = m.tombstones - 1usize
+            }
+            m.states[dst] = STATE_OCCUPIED
+            m.hashes[dst] = h
+            m.keys[dst] = Option.[K].Some(key)
+            m.vals[dst] = Option.[V].Some(val)
+            m.len = m.len + 1usize
+            return Option.[V].None
+        }
+        if st == STATE_TOMBSTONE {
+            if first_tomb == m.capacity {
+                first_tomb = idx
+            }
+        } else if m.hashes[idx] == h {
+            match m.keys[idx] {
+                .Some(existing) => {
+                    if eq_fn(existing, key) {
+                        let prev = m.vals[idx]
+                        m.vals[idx] = Option.[V].Some(val)
+                        return prev
+                    }
+                }
+                .None => {},
+            }
+        }
+        idx = (idx + 1usize) & mask
+    }
+}
+
+// Looks up key in m using hash_fn and eq_fn, returning its value or None.
+pub fn get[K: Plain, V: Plain](
+    in m: HashMap[K, V],
+    key: K,
+    hash_fn: fn(K) -> u64,
+    eq_fn: fn(K, K) -> bool,
+) -> Option[V] {
+    if (m.capacity == 0usize) or (m.len == 0usize) {
+        return Option.[V].None
+    }
+    let h = hash_fn(key)
+    let mask = m.capacity - 1usize
+    var idx = usize.trunc(h) & mask
+    loop {
+        let st = m.states[idx]
+        if st == STATE_EMPTY {
+            return Option.[V].None
+        }
+        if (st == STATE_OCCUPIED) and (m.hashes[idx] == h) {
+            match m.keys[idx] {
+                .Some(existing) => {
+                    if eq_fn(existing, key) {
+                        return m.vals[idx]
+                    }
+                }
+                .None => {},
+            }
+        }
+        idx = (idx + 1usize) & mask
+    }
+}
+
+// Returns true when key is present in m.
+pub fn contains[K: Plain, V: Plain](
+    in m: HashMap[K, V],
+    key: K,
+    hash_fn: fn(K) -> u64,
+    eq_fn: fn(K, K) -> bool,
+) -> bool {
+    match get(m, key, hash_fn, eq_fn) {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+// Removes key from m using hash_fn and eq_fn, returning its previous value or None.
+pub fn remove[K: Plain, V: Plain](
+    inout m: HashMap[K, V],
+    key: K,
+    hash_fn: fn(K) -> u64,
+    eq_fn: fn(K, K) -> bool,
+) -> Option[V] {
+    if (m.capacity == 0usize) or (m.len == 0usize) {
+        return Option.[V].None
+    }
+    let h = hash_fn(key)
+    let mask = m.capacity - 1usize
+    var idx = usize.trunc(h) & mask
+    loop {
+        let st = m.states[idx]
+        if st == STATE_EMPTY {
+            return Option.[V].None
+        }
+        if (st == STATE_OCCUPIED) and (m.hashes[idx] == h) {
+            match m.keys[idx] {
+                .Some(existing) => {
+                    if eq_fn(existing, key) {
+                        let prev = m.vals[idx]
+                        m.states[idx] = STATE_TOMBSTONE
+                        m.keys[idx] = Option.[K].None
+                        m.vals[idx] = Option.[V].None
+                        m.len = m.len - 1usize
+                        m.tombstones = m.tombstones + 1usize
+                        return prev
+                    }
+                }
+                .None => {},
+            }
+        }
+        idx = (idx + 1usize) & mask
+    }
+}
+
+@flat
+struct PointKey {
+    x: i32,
+    y: i32,
+}
+
+fn hash_point(p: PointKey) -> u64 {
+    let packed = (u64.from(bitcast.[u32](p.x)) << 32u64) | u64.from(bitcast.[u32](p.y))
+    wyhash.hash_u64(packed, HASH_SEED)
+}
+
+fn eq_point(a: PointKey, b: PointKey) -> bool {
+    (a.x == b.x) and (a.y == b.y)
+}
+
+test "generic HashMap works with custom hash and equality functions" {
+    var hm = new.[PointKey, i32]()
+    for x in 0..25 {
+        let p = PointKey.{ x: x, y: x * 2 }
+        let _ = insert(inout hm, p, x + 100, hash_point, eq_point)
+    }
+    assert(len(hm) == 25usize)
+    match get(hm, PointKey.{ x: 12, y: 24 }, hash_point, eq_point) {
+        .Some(v) => assert(v == 112),
+        .None => assert(false),
+    }
+    match remove(inout hm, PointKey.{ x: 12, y: 24 }, hash_point, eq_point) {
+        .Some(v) => assert(v == 112),
+        .None => assert(false),
+    }
+    assert(!contains(hm, PointKey.{ x: 12, y: 24 }, hash_point, eq_point))
+    clear(inout hm)
+    assert(is_empty(hm))
+}

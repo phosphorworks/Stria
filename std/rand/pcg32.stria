@@ -1,0 +1,122 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+module std/rand/pcg32
+
+const PCG32_MULT: u64 = 6364136223846793005u64
+const INV_2POW53: f64 = 1.0 / 9007199254740992.0
+
+@flat
+pub struct Pcg32 {
+    state: u64,
+    inc: u64,
+}
+
+@flat
+struct TestBuf64 {
+    bytes: [u8; 64],
+}
+
+// Initializes a PCG32 generator with a 64-bit seed and stream selector.
+pub fn new(seed: u64, seq: u64) -> Pcg32 {
+    var rng = Pcg32.{ state: 0u64, inc: (seq << 1u64) | 1u64 }
+    let _ = next_u32(inout rng)
+    rng.state = rng.state +% seed
+    let _ = next_u32(inout rng)
+    rng
+}
+
+// Returns the next uniform 32-bit unsigned integer from a PCG32 generator.
+pub fn next_u32(inout rng: Pcg32) -> u32 {
+    let oldstate = rng.state
+    rng.state = (oldstate *% PCG32_MULT) +% rng.inc
+    let xorshifted = u32.trunc(((oldstate >> 18u64) ^ oldstate) >> 27u64)
+    let rot = u32.trunc(oldstate >> 59u64)
+    (xorshifted >> rot) | (xorshifted << ((0u32 -% rot) & 31u32))
+}
+
+// Returns the next uniform 64-bit unsigned integer from a PCG32 generator.
+pub fn next_u64(inout rng: Pcg32) -> u64 {
+    let hi = u64.from(next_u32(inout rng))
+    let lo = u64.from(next_u32(inout rng))
+    (hi << 32u64) | lo
+}
+
+// Returns a uniform f64 in the half-open interval [0.0, 1.0).
+pub fn next_f64(inout rng: Pcg32) -> f64 {
+    f64.from(next_u64(inout rng) >> 11u64) * INV_2POW53
+}
+
+// Returns an unbiased uniform u32 in the half-open interval [0, bound).
+pub fn range_u32(inout rng: Pcg32, bound: u32) -> u32 {
+    assert(bound > 0u32)
+    let threshold = (0u32 -% bound) % bound
+    loop {
+        let r = next_u32(inout rng)
+        if r >= threshold {
+            return r % bound
+        }
+    }
+}
+
+// Returns an unbiased uniform u64 in the half-open interval [0, bound).
+pub fn range_u64(inout rng: Pcg32, bound: u64) -> u64 {
+    assert(bound > 0u64)
+    let threshold = (0u64 -% bound) % bound
+    loop {
+        let r = next_u64(inout rng)
+        if r >= threshold {
+            return r % bound
+        }
+    }
+}
+
+// Fills buf with pseudo-random bytes from a PCG32 generator.
+pub fn fill_bytes(inout rng: Pcg32, inout buf: view mut [u8]) {
+    let n = Slice.len(buf)
+    var pos: usize = 0usize
+    loop {
+        if pos >= n {
+            break
+        }
+        var word = next_u32(inout rng)
+        let rem = n - pos
+        let take = if rem < 4usize { rem } else { 4usize }
+        for i in 0usize..take {
+            buf[pos + i] = u8.trunc(word & 0xFFu32)
+            word = word >> 8u32
+        }
+        pos = pos + take
+    }
+}
+
+test "pcg32 determinism ranges and byte fill" {
+    var a = new(42u64, 54u64)
+    var b = new(42u64, 54u64)
+    var c = new(42u64, 55u64)
+
+    let first = next_u32(inout a)
+    assert(first == 0xA15C02B7u32)
+    assert(first == next_u32(inout b))
+    assert(first != next_u32(inout c))
+
+    for _ in 0u32..128u32 {
+        let f = next_f64(inout a)
+        assert((f >= 0.0) and (f < 1.0))
+        let r32 = range_u32(inout a, 17u32)
+        assert(r32 < 17u32)
+        let r64 = range_u64(inout a, 1000u64)
+        assert(r64 < 1000u64)
+    }
+
+    var buf = TestBuf64.{ ..zeroed }
+    var s = Slice.as_mut(inout buf.bytes)
+    fill_bytes(inout a, inout s)
+    var nonzero = false
+    for i in 0usize..64usize {
+        if buf.bytes[i] != 0u8 {
+            nonzero = true
+        }
+    }
+    assert(nonzero)
+}

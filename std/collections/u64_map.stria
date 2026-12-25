@@ -1,0 +1,265 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+module std/collections/u64_map
+
+import std/hash/wyhash as wyhash
+
+const STATE_EMPTY: u8 = 0u8
+const STATE_OCCUPIED: u8 = 1u8
+const STATE_TOMBSTONE: u8 = 2u8
+const MIN_MAP_CAP: usize = 16usize
+const HASH_SEED: u64 = 0x9E3779B97F4A7C15u64
+
+fn next_pow2_min(n: usize, min_cap: usize) -> usize {
+    var capacity = min_cap
+    loop {
+        if capacity >= n {
+            return capacity
+        }
+        capacity = capacity * 2usize
+    }
+}
+
+fn map_cap_for_items(n: usize) -> usize {
+    if n == 0usize {
+        return 0usize
+    }
+    next_pow2_min(((n * 10usize) / 7usize) + 1usize, MIN_MAP_CAP)
+}
+
+fn needs_rehash(len: usize, tombstones: usize, capacity: usize) -> bool {
+    if capacity == 0usize {
+        return true
+    }
+    ((len + tombstones + 1usize) * 10usize) > (capacity * 7usize)
+}
+
+fn next_rehash_cap(len: usize, capacity: usize) -> usize {
+    if capacity == 0usize {
+        return MIN_MAP_CAP
+    }
+    if (len * 10usize) <= (capacity * 3usize) {
+        return capacity
+    }
+    capacity * 2usize
+}
+
+pub struct U64Map[V: Plain] {
+    states: Vec[u8],
+    keys: Vec[u64],
+    vals: Vec[Option[V]],
+    len: usize,
+    tombstones: usize,
+    capacity: usize,
+}
+
+// Creates an empty U64Map without allocating storage.
+pub fn new[V: Plain]() -> U64Map[V] {
+    U64Map.[V].{
+        states: Vec.[u8].new(),
+        keys: Vec.[u64].new(),
+        vals: Vec.[Option[V]].new(),
+        len: 0usize,
+        tombstones: 0usize,
+        capacity: 0usize,
+    }
+}
+
+// Creates an empty U64Map sized to hold at least items entries before rehashing.
+pub fn with_capacity[V: Plain](items: usize) -> U64Map[V] needs Alloc {
+    let capacity = map_cap_for_items(items)
+    var m = new.[V]()
+    if capacity > 0usize {
+        Vec.resize(inout m.states, capacity, STATE_EMPTY)
+        Vec.resize(inout m.keys, capacity, 0u64)
+        Vec.resize(inout m.vals, capacity, Option.[V].None)
+        m.capacity = capacity
+    }
+    move m
+}
+
+// Returns the number of live entries in m.
+pub fn len[V: Plain](in m: U64Map[V]) -> usize {
+    m.len
+}
+
+// Returns true when m contains no live entries.
+pub fn is_empty[V: Plain](in m: U64Map[V]) -> bool {
+    m.len == 0usize
+}
+
+// Returns the current slot capacity of m.
+pub fn capacity[V: Plain](in m: U64Map[V]) -> usize {
+    m.capacity
+}
+
+// Removes all entries from m while retaining allocated capacity.
+pub fn clear[V: Plain](inout m: U64Map[V]) {
+    for i in 0usize..m.capacity {
+        m.states[i] = STATE_EMPTY
+        m.vals[i] = Option.[V].None
+    }
+    m.len = 0usize
+    m.tombstones = 0usize
+}
+
+fn rehash[V: Plain](inout m: U64Map[V], new_cap: usize) needs Alloc {
+    var new_states = Vec.[u8].with_capacity(new_cap)
+    var new_keys = Vec.[u64].with_capacity(new_cap)
+    var new_vals = Vec.[Option[V]].with_capacity(new_cap)
+    Vec.resize(inout new_states, new_cap, STATE_EMPTY)
+    Vec.resize(inout new_keys, new_cap, 0u64)
+    Vec.resize(inout new_vals, new_cap, Option.[V].None)
+
+    let mask = new_cap - 1usize
+    for i in 0usize..m.capacity {
+        if m.states[i] == STATE_OCCUPIED {
+            let k = m.keys[i]
+            var idx = usize.trunc(wyhash.hash_u64(k, HASH_SEED)) & mask
+            loop {
+                if new_states[idx] == STATE_EMPTY {
+                    new_states[idx] = STATE_OCCUPIED
+                    new_keys[idx] = k
+                    new_vals[idx] = m.vals[i]
+                    break
+                }
+                idx = (idx + 1usize) & mask
+            }
+        }
+    }
+    m.states = move new_states
+    m.keys = move new_keys
+    m.vals = move new_vals
+    m.tombstones = 0usize
+    m.capacity = new_cap
+}
+
+// Inserts key and val into m and returns the previous value when key already existed.
+pub fn insert[V: Plain](inout m: U64Map[V], key: u64, val: V) -> Option[V] needs Alloc {
+    if needs_rehash(m.len, m.tombstones, m.capacity) {
+        let new_cap = next_rehash_cap(m.len, m.capacity)
+        rehash(inout m, new_cap)
+    }
+    let mask = m.capacity - 1usize
+    var idx = usize.trunc(wyhash.hash_u64(key, HASH_SEED)) & mask
+    var first_tomb = m.capacity
+    loop {
+        let st = m.states[idx]
+        if st == STATE_EMPTY {
+            let dst = if first_tomb < m.capacity { first_tomb } else { idx }
+            if first_tomb < m.capacity {
+                m.tombstones = m.tombstones - 1usize
+            }
+            m.states[dst] = STATE_OCCUPIED
+            m.keys[dst] = key
+            m.vals[dst] = Option.[V].Some(val)
+            m.len = m.len + 1usize
+            return Option.[V].None
+        }
+        if st == STATE_TOMBSTONE {
+            if first_tomb == m.capacity {
+                first_tomb = idx
+            }
+        } else if m.keys[idx] == key {
+            let prev = m.vals[idx]
+            m.vals[idx] = Option.[V].Some(val)
+            return prev
+        }
+        idx = (idx + 1usize) & mask
+    }
+}
+
+// Looks up key in m and returns its value, or None.
+pub fn get[V: Plain](in m: U64Map[V], key: u64) -> Option[V] {
+    if (m.capacity == 0usize) or (m.len == 0usize) {
+        return Option.[V].None
+    }
+    let mask = m.capacity - 1usize
+    var idx = usize.trunc(wyhash.hash_u64(key, HASH_SEED)) & mask
+    loop {
+        let st = m.states[idx]
+        if st == STATE_EMPTY {
+            return Option.[V].None
+        }
+        if (st == STATE_OCCUPIED) and (m.keys[idx] == key) {
+            return m.vals[idx]
+        }
+        idx = (idx + 1usize) & mask
+    }
+}
+
+// Returns true when key is present in m.
+pub fn contains[V: Plain](in m: U64Map[V], key: u64) -> bool {
+    match get(m, key) {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+// Removes key from m and returns its previous value, or None.
+pub fn remove[V: Plain](inout m: U64Map[V], key: u64) -> Option[V] {
+    if (m.capacity == 0usize) or (m.len == 0usize) {
+        return Option.[V].None
+    }
+    let mask = m.capacity - 1usize
+    var idx = usize.trunc(wyhash.hash_u64(key, HASH_SEED)) & mask
+    loop {
+        let st = m.states[idx]
+        if st == STATE_EMPTY {
+            return Option.[V].None
+        }
+        if (st == STATE_OCCUPIED) and (m.keys[idx] == key) {
+            let prev = m.vals[idx]
+            m.states[idx] = STATE_TOMBSTONE
+            m.vals[idx] = Option.[V].None
+            m.len = m.len - 1usize
+            m.tombstones = m.tombstones + 1usize
+            return prev
+        }
+        idx = (idx + 1usize) & mask
+    }
+}
+
+test "U64Map handles tombstones and automatic rehash" {
+    var m = new.[i32]()
+    assert(is_empty(m))
+    for i in 0u64..120u64 {
+        let prev = insert(inout m, i * 3u64, i32.trunc(i))
+        match prev {
+            .Some(_) => assert(false),
+            .None => {},
+        }
+    }
+    assert(len(m) == 120usize)
+    assert(capacity(m) >= 128usize)
+
+    // Replacing an existing key returns the previous value.
+    match insert(inout m, 9u64, 777) {
+        .Some(old) => assert(old == 3),
+        .None => assert(false),
+    }
+    match get(m, 9u64) {
+        .Some(v) => assert(v == 777),
+        .None => assert(false),
+    }
+
+    for i in 0u64..60u64 {
+        let rem = remove(inout m, (i * 2u64) * 3u64)
+        match rem {
+            .Some(_) => {},
+            .None => assert(false),
+        }
+    }
+    assert(len(m) == 60usize)
+    assert(!contains(m, 0u64))
+    assert(contains(m, 3u64))
+
+    for i in 0u64..60u64 {
+        let _ = insert(inout m, i + 500u64, i32.trunc(i))
+    }
+    assert(len(m) == 120usize)
+    assert(contains(m, 559u64))
+    clear(inout m)
+    assert(is_empty(m))
+}

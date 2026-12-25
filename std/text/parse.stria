@@ -1,0 +1,472 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+module std/text/parse
+
+import std/fmt as fmt
+
+const BIG_WORDS: usize = 128usize
+const MAX_SIG_DIGITS: u32 = 768u32
+
+pub enum FloatParseError {
+    Empty,
+    InvalidSyntax,
+    Overflow,
+}
+
+@flat
+struct BigUint {
+    words: [u32; 128],
+    len: usize,
+}
+
+// Parses a signed decimal 64-bit integer.
+pub fn parse_i64(s: Str) -> i64 fails fmt.ParseError {
+    fmt.parse_i64(s)?
+}
+
+// Parses an unsigned decimal 64-bit integer.
+pub fn parse_u64(s: Str) -> u64 fails fmt.ParseError {
+    fmt.parse_u64(s)?
+}
+
+fn big_zero() -> BigUint {
+    BigUint.{ ..zeroed }
+}
+
+fn big_from_u32(v: u32) -> BigUint {
+    var b = BigUint.{ ..zeroed }
+    if v != 0u32 {
+        b.words[0usize] = v
+        b.len = 1usize
+    }
+    b
+}
+
+fn big_trim(inout b: BigUint) {
+    loop {
+        if b.len == 0usize {
+            break
+        }
+        if b.words[b.len - 1usize] != 0u32 {
+            break
+        }
+        b.len = b.len - 1usize
+    }
+}
+
+fn big_mul_add_u32(inout b: BigUint, mul: u32, add: u32) {
+    var carry: u64 = u64.from(add)
+    let m64 = u64.from(mul)
+    for i in 0usize..b.len {
+        let prod = (u64.from(b.words[i]) * m64) + carry
+        b.words[i] = u32.trunc(prod & 0xFFFFFFFFu64)
+        carry = prod >> 32u64
+    }
+    if (carry != 0u64) and (b.len < BIG_WORDS) {
+        b.words[b.len] = u32.trunc(carry)
+        b.len = b.len + 1usize
+    }
+    big_trim(inout b)
+}
+
+fn big_mul_pow10(inout b: BigUint, exp10: u32) {
+    var rem = exp10
+    loop {
+        if rem < 9u32 {
+            break
+        }
+        big_mul_add_u32(inout b, 1000000000u32, 0u32)
+        rem = rem - 9u32
+    }
+    var factor: u32 = 1u32
+    for _ in 0u32..rem {
+        factor = factor * 10u32
+    }
+    if factor > 1u32 {
+        big_mul_add_u32(inout b, factor, 0u32)
+    }
+}
+
+fn big_bit_len(in b: BigUint) -> u32 {
+    if b.len == 0usize {
+        return 0u32
+    }
+    var top = b.words[b.len - 1usize]
+    var bits: u32 = 0u32
+    loop {
+        if top == 0u32 {
+            break
+        }
+        top = top >> 1u32
+        bits = bits + 1u32
+    }
+    (u32.trunc(b.len - 1usize) * 32u32) + bits
+}
+
+fn big_shl(inout b: BigUint, shift: u32) {
+    if (b.len == 0usize) or (shift == 0u32) {
+        return
+    }
+    let word_shift = usize.from(shift / 32u32)
+    let bit_shift = shift % 32u32
+    if word_shift >= BIG_WORDS {
+        b = big_zero()
+        return
+    }
+    let old_len = b.len
+    var new_len = old_len + word_shift + (if bit_shift != 0u32 { 1usize } else { 0usize })
+    if new_len > BIG_WORDS {
+        new_len = BIG_WORDS
+    }
+    var i = new_len
+    loop {
+        if i == 0usize {
+            break
+        }
+        i = i - 1usize
+        var v: u32 = 0u32
+        if i >= word_shift {
+            let src_idx = i - word_shift
+            if src_idx < old_len {
+                v = b.words[src_idx] << bit_shift
+            }
+            if (bit_shift != 0u32) and (src_idx > 0usize) and ((src_idx - 1usize) < old_len) {
+                v = v | (b.words[src_idx - 1usize] >> (32u32 - bit_shift))
+            }
+        }
+        b.words[i] = v
+    }
+    b.len = new_len
+    big_trim(inout b)
+}
+
+fn big_shr1(inout b: BigUint) {
+    if b.len == 0usize {
+        return
+    }
+    var carry: u32 = 0u32
+    var i = b.len
+    loop {
+        if i == 0usize {
+            break
+        }
+        i = i - 1usize
+        let w = b.words[i]
+        b.words[i] = (w >> 1u32) | (carry << 31u32)
+        carry = w & 1u32
+    }
+    big_trim(inout b)
+}
+
+fn big_cmp(in a: BigUint, in b: BigUint) -> i32 {
+    if a.len < b.len {
+        return -1
+    }
+    if a.len > b.len {
+        return 1
+    }
+    var i = a.len
+    loop {
+        if i == 0usize {
+            break
+        }
+        i = i - 1usize
+        if a.words[i] < b.words[i] {
+            return -1
+        }
+        if a.words[i] > b.words[i] {
+            return 1
+        }
+    }
+    0
+}
+
+fn big_sub(inout a: BigUint, in b: BigUint) {
+    var borrow: u64 = 0u64
+    for i in 0usize..a.len {
+        let av = u64.from(a.words[i])
+        let bv = if i < b.len { u64.from(b.words[i]) } else { 0u64 }
+        let sub = bv + borrow
+        if av >= sub {
+            a.words[i] = u32.trunc(av - sub)
+            borrow = 0u64
+        } else {
+            a.words[i] = u32.trunc((0x100000000u64 + av) - sub)
+            borrow = 1u64
+        }
+    }
+    big_trim(inout a)
+}
+
+// Parses a decimal floating-point string into an exact IEEE-754 binary64 value.
+pub fn parse_f64(text: Str) -> f64 fails FloatParseError {
+    let end = Slice.len(text)
+    if end == 0usize {
+        fail FloatParseError.Empty
+    }
+
+    var i: usize = 0usize
+    var neg = false
+    if text[i] == '-' {
+        neg = true
+        i = i + 1usize
+    } else if text[i] == '+' {
+        i = i + 1usize
+    }
+    if i >= end {
+        fail FloatParseError.InvalidSyntax
+    }
+
+    let sign_bit: u64 = if neg { 0x8000000000000000u64 } else { 0u64 }
+
+    var num = big_zero()
+    var seen_dot = false
+    var seen_any_digit = false
+    var seen_nonzero = false
+    var sig_digits: u32 = 0u32
+    var exp10: i64 = 0i64
+    var has_sticky = false
+
+    loop {
+        if i >= end {
+            break
+        }
+        let ch = text[i]
+        if ch == '.' {
+            if seen_dot {
+                fail FloatParseError.InvalidSyntax
+            }
+            seen_dot = true
+            i = i + 1usize
+            continue
+        }
+        if (ch == 'e') or (ch == 'E') {
+            if !seen_any_digit {
+                fail FloatParseError.InvalidSyntax
+            }
+            i = i + 1usize
+            var exp_neg = false
+            if (i < end) and (text[i] == '-') {
+                exp_neg = true
+                i = i + 1usize
+            } else if (i < end) and (text[i] == '+') {
+                i = i + 1usize
+            }
+            var seen_exp_digit = false
+            var exp_mag: i64 = 0i64
+            loop {
+                if i >= end {
+                    break
+                }
+                let ec = text[i]
+                if (ec >= '0') and (ec <= '9') {
+                    seen_exp_digit = true
+                    if exp_mag < 1000000000000i64 {
+                        exp_mag = (exp_mag * 10i64) + i64.from(ec - '0')
+                    }
+                    i = i + 1usize
+                } else {
+                    fail FloatParseError.InvalidSyntax
+                }
+            }
+            if !seen_exp_digit {
+                fail FloatParseError.InvalidSyntax
+            }
+            if exp_neg {
+                exp10 = exp10 - exp_mag
+            } else {
+                exp10 = exp10 + exp_mag
+            }
+            break
+        }
+        if (ch >= '0') and (ch <= '9') {
+            seen_any_digit = true
+            let d = u32.from(ch - '0')
+            if (!seen_nonzero) and (d == 0u32) {
+                if seen_dot {
+                    exp10 = exp10 - 1i64
+                }
+            } else {
+                seen_nonzero = true
+                if sig_digits < MAX_SIG_DIGITS {
+                    big_mul_add_u32(inout num, 10u32, d)
+                    sig_digits = sig_digits + 1u32
+                    if seen_dot {
+                        exp10 = exp10 - 1i64
+                    }
+                } else {
+                    if d != 0u32 {
+                        has_sticky = true
+                    }
+                    if !seen_dot {
+                        exp10 = exp10 + 1i64
+                    }
+                }
+            }
+            i = i + 1usize
+        } else {
+            fail FloatParseError.InvalidSyntax
+        }
+    }
+
+    if !seen_any_digit {
+        fail FloatParseError.InvalidSyntax
+    }
+
+    if (!seen_nonzero) or (num.len == 0usize) {
+        return bitcast.[f64](sign_bit)
+    }
+
+    let approx_exp10 = exp10 + i64.from(sig_digits) - 1i64
+    if approx_exp10 > 309i64 {
+        fail FloatParseError.Overflow
+    }
+    if approx_exp10 < -325i64 {
+        return bitcast.[f64](sign_bit)
+    }
+
+    var den = big_from_u32(1u32)
+    if exp10 > 0i64 {
+        big_mul_pow10(inout num, u32.trunc(exp10))
+    } else if exp10 < 0i64 {
+        big_mul_pow10(inout den, u32.trunc(-exp10))
+    }
+
+    let bn = big_bit_len(num)
+    let bd = big_bit_len(den)
+    var exp2 = i64.from(bn) - i64.from(bd)
+    var n_cmp = num
+    var d_cmp = den
+    if exp2 > 0i64 {
+        big_shl(inout d_cmp, u32.trunc(exp2))
+    } else if exp2 < 0i64 {
+        big_shl(inout n_cmp, u32.trunc(-exp2))
+    }
+    if big_cmp(n_cmp, d_cmp) < 0 {
+        exp2 = exp2 - 1i64
+    }
+
+    if exp2 > 1023i64 {
+        fail FloatParseError.Overflow
+    }
+    if exp2 < -1075i64 {
+        return bitcast.[f64](sign_bit)
+    }
+
+    var biased_exp: u64 = 0u64
+    var shift: i64 = 0i64
+    if exp2 >= -1022i64 {
+        biased_exp = u64.trunc(exp2 + 1023i64)
+        shift = 52i64 - exp2
+    } else {
+        biased_exp = 0u64
+        shift = 1074i64
+    }
+
+    if shift > 0i64 {
+        big_shl(inout num, u32.trunc(shift))
+    } else if shift < 0i64 {
+        big_shl(inout den, u32.trunc(-shift))
+    }
+
+    var d_shift = den
+    big_shl(inout d_shift, 52u32)
+    var q: u64 = 0u64
+    var bit: i32 = 52
+    loop {
+        if bit < 0 {
+            break
+        }
+        if big_cmp(num, d_shift) >= 0 {
+            big_sub(inout num, d_shift)
+            q = q | (1u64 << u64.from(bit))
+        }
+        big_shr1(inout d_shift)
+        bit = bit - 1
+    }
+
+    big_shl(inout num, 1u32)
+    let cmp_half = big_cmp(num, den)
+    let round_up = (cmp_half > 0) or ((cmp_half == 0) and (has_sticky or ((q & 1u64) != 0u64)))
+    if round_up {
+        q = q + 1u64
+        if biased_exp == 0u64 {
+            if q == 0x0010000000000000u64 {
+                biased_exp = 1u64
+                q = 0u64
+            }
+        } else if q == 0x0020000000000000u64 {
+            q = q >> 1u64
+            biased_exp = biased_exp + 1u64
+            if biased_exp >= 2047u64 {
+                fail FloatParseError.Overflow
+            }
+        }
+    }
+
+    let mant = q & 0x000FFFFFFFFFFFFFu64
+    let bits = sign_bit | (biased_exp << 52u64) | mant
+    bitcast.[f64](bits)
+}
+
+test "parse_i64 parse_u64 and exact ieee754 parse_f64" {
+    let iv = parse_i64("-77") catch |_| 0i64
+    assert(iv == -77i64)
+    let uv = parse_u64("99") catch |_| 0u64
+    assert(uv == 99u64)
+
+    let f0 = parse_f64("0.0") catch |_| 1.0
+    assert(bitcast.[u64](f0) == 0u64)
+
+    let fn0 = parse_f64("-0.0") catch |_| 1.0
+    assert(bitcast.[u64](fn0) == 0x8000000000000000u64)
+
+    let pi = parse_f64("3.141592653589793") catch |_| 0.0
+    assert(bitcast.[u64](pi) == bitcast.[u64](3.141592653589793))
+
+    let tie_even = parse_f64("1.00000000000000011102230246251565404236316680908203125") catch |_| 0.0
+    assert(bitcast.[u64](tie_even) == 0x3FF0000000000000u64)
+
+    let above_tie = parse_f64("1.000000000000000111022302462515654042363166809082031251") catch |_| 0.0
+    assert(bitcast.[u64](above_tie) == 0x3FF0000000000001u64)
+
+    let min_sub = parse_f64("5e-324") catch |_| 0.0
+    assert(bitcast.[u64](min_sub) == 1u64)
+
+    let sub_mid = parse_f64("1e-310") catch |_| 0.0
+    assert(bitcast.[u64](sub_mid) == bitcast.[u64](1e-310))
+
+    let underflow = parse_f64("-1e-400") catch |_| 1.0
+    assert(bitcast.[u64](underflow) == 0x8000000000000000u64)
+
+    let dbl_max = parse_f64("1.7976931348623157e308") catch |_| 0.0
+    assert(bitcast.[u64](dbl_max) == 0x7FEFFFFFFFFFFFFFu64)
+
+    let ovf1 = parse_f64("1e400") catch |e| match e {
+        .Overflow => -1.0,
+        _ => 0.0,
+    }
+    assert(ovf1 == -1.0)
+
+    let ovf2 = parse_f64("1.7976931348623159e308") catch |e| match e {
+        .Overflow => -2.0,
+        _ => 0.0,
+    }
+    assert(ovf2 == -2.0)
+
+    let err_empty = parse_f64("") catch |e| match e {
+        .Empty => 1.0,
+        _ => 0.0,
+    }
+    assert(err_empty == 1.0)
+
+    let bad_inputs: [Str; 7] = [".", "+", "-", "1e", "1e+", "1.2.3", "12abc"]
+    for i in 0usize..7usize {
+        let code = parse_f64(bad_inputs[i]) catch |e| match e {
+            .InvalidSyntax => 2.0,
+            _ => 0.0,
+        }
+        assert(code == 2.0)
+    }
+}

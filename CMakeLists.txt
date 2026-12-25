@@ -90,6 +90,7 @@ if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING)
         tests/CLibraryEmitTest.cpp
         tests/StdEventMathTest.cpp
         tests/CliWorkflowTest.cpp
+        tests/StdCoreFoundationsTest.cpp
     )
     target_compile_definitions(stria_tests PRIVATE
         STRIA_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"

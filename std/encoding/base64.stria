@@ -1,0 +1,293 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+module std/encoding/base64
+
+pub enum Base64Error {
+    InvalidLength,
+    InvalidChar,
+    InvalidPadding,
+    NonZeroPadBits,
+}
+
+fn b64_encode_impl(data: view [u8], alphabet: Str, padded: bool) -> String needs Alloc {
+    let n = Slice.len(data)
+    let out_cap = ((n + 2usize) / 3usize) * 4usize
+    var out = Vec.[u8].with_capacity(out_cap)
+    var i: usize = 0usize
+    loop {
+        if (i + 3usize) > n {
+            break
+        }
+        let b0 = u32.from(data[i])
+        let b1 = u32.from(data[i + 1usize])
+        let b2 = u32.from(data[i + 2usize])
+        let triple = (b0 << 16u32) | (b1 << 8u32) | b2
+        Vec.push(inout out, alphabet[usize.from((triple >> 18u32) & 0x3Fu32)])
+        Vec.push(inout out, alphabet[usize.from((triple >> 12u32) & 0x3Fu32)])
+        Vec.push(inout out, alphabet[usize.from((triple >> 6u32) & 0x3Fu32)])
+        Vec.push(inout out, alphabet[usize.from(triple & 0x3Fu32)])
+        i = i + 3usize
+    }
+    let rem = n - i
+    if rem == 1usize {
+        let b0 = u32.from(data[i])
+        Vec.push(inout out, alphabet[usize.from((b0 >> 2u32) & 0x3Fu32)])
+        Vec.push(inout out, alphabet[usize.from((b0 & 0x03u32) << 4u32)])
+        if padded {
+            Vec.push(inout out, '=')
+            Vec.push(inout out, '=')
+        }
+    } else if rem == 2usize {
+        let b0 = u32.from(data[i])
+        let b1 = u32.from(data[i + 1usize])
+        Vec.push(inout out, alphabet[usize.from((b0 >> 2u32) & 0x3Fu32)])
+        Vec.push(inout out, alphabet[usize.from(((b0 & 0x03u32) << 4u32) | (b1 >> 4u32))])
+        Vec.push(inout out, alphabet[usize.from((b1 & 0x0Fu32) << 2u32)])
+        if padded {
+            Vec.push(inout out, '=')
+        }
+    }
+    String.from_str(Vec.as_slice(out))
+}
+
+fn b64_decode_sextet(ch: u8, url_safe: bool) -> u32 fails Base64Error {
+    if (ch >= 'A') and (ch <= 'Z') {
+        return u32.from(ch - 'A')
+    }
+    if (ch >= 'a') and (ch <= 'z') {
+        return u32.from(ch - 'a') + 26u32
+    }
+    if (ch >= '0') and (ch <= '9') {
+        return u32.from(ch - '0') + 52u32
+    }
+    if url_safe {
+        if ch == '-' {
+            return 62u32
+        }
+        if ch == '_' {
+            return 63u32
+        }
+    } else {
+        if ch == '+' {
+            return 62u32
+        }
+        if ch == '/' {
+            return 63u32
+        }
+    }
+    fail Base64Error.InvalidChar
+}
+
+// Encodes bytes using standard RFC 4648 Base64 with '=' padding.
+pub fn encode(data: view [u8]) -> String needs Alloc {
+    b64_encode_impl(data, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/", true)
+}
+
+// Encodes bytes using URL-safe RFC 4648 Base64URL without '=' padding.
+pub fn encode_url(data: view [u8]) -> String needs Alloc {
+    b64_encode_impl(data, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_", false)
+}
+
+// Decodes strict standard RFC 4648 Base64, validating padding and trailing zero bits.
+pub fn decode(text: Str) -> Vec[u8] needs Alloc fails Base64Error {
+    let n = Slice.len(text)
+    if (n % 4usize) != 0usize {
+        fail Base64Error.InvalidLength
+    }
+    var out = Vec.[u8].with_capacity((n / 4usize) * 3usize)
+    var i: usize = 0usize
+    loop {
+        if i >= n {
+            break
+        }
+        let c0 = text[i]
+        let c1 = text[i + 1usize]
+        let c2 = text[i + 2usize]
+        let c3 = text[i + 3usize]
+        if (c0 == '=') or (c1 == '=') {
+            fail Base64Error.InvalidPadding
+        }
+        let v0 = b64_decode_sextet(c0, false)?
+        let v1 = b64_decode_sextet(c1, false)?
+        let is_last = (i + 4usize) == n
+        if c2 == '=' {
+            if (!is_last) or (c3 != '=') {
+                fail Base64Error.InvalidPadding
+            }
+            if (v1 & 0x0Fu32) != 0u32 {
+                fail Base64Error.NonZeroPadBits
+            }
+            Vec.push(inout out, u8.trunc((v0 << 2u32) | (v1 >> 4u32)))
+        } else if c3 == '=' {
+            if !is_last {
+                fail Base64Error.InvalidPadding
+            }
+            let v2 = b64_decode_sextet(c2, false)?
+            if (v2 & 0x03u32) != 0u32 {
+                fail Base64Error.NonZeroPadBits
+            }
+            Vec.push(inout out, u8.trunc((v0 << 2u32) | (v1 >> 4u32)))
+            Vec.push(inout out, u8.trunc(((v1 & 0x0Fu32) << 4u32) | (v2 >> 2u32)))
+        } else {
+            let v2 = b64_decode_sextet(c2, false)?
+            let v3 = b64_decode_sextet(c3, false)?
+            let triple = (v0 << 18u32) | (v1 << 12u32) | (v2 << 6u32) | v3
+            Vec.push(inout out, u8.trunc((triple >> 16u32) & 0xFFu32))
+            Vec.push(inout out, u8.trunc((triple >> 8u32) & 0xFFu32))
+            Vec.push(inout out, u8.trunc(triple & 0xFFu32))
+        }
+        i = i + 4usize
+    }
+    move out
+}
+
+// Decodes strict RFC 4648 Base64URL (unpadded or validly padded), checking trailing zero bits.
+pub fn decode_url(text: Str) -> Vec[u8] needs Alloc fails Base64Error {
+    let raw_len = Slice.len(text)
+    if raw_len == 0usize {
+        return Vec.[u8].new()
+    }
+    var eff_len = raw_len
+    if text[raw_len - 1usize] == '=' {
+        if (raw_len % 4usize) != 0usize {
+            fail Base64Error.InvalidPadding
+        }
+        eff_len = raw_len - 1usize
+        if (eff_len > 0usize) and (text[eff_len - 1usize] == '=') {
+            eff_len = eff_len - 1usize
+        }
+    }
+    let rem = eff_len % 4usize
+    if rem == 1usize {
+        fail Base64Error.InvalidLength
+    }
+    var out = Vec.[u8].with_capacity(((eff_len / 4usize) * 3usize) + rem)
+    let full = eff_len - rem
+    var i: usize = 0usize
+    loop {
+        if i >= full {
+            break
+        }
+        let c0 = text[i]
+        let c1 = text[i + 1usize]
+        let c2 = text[i + 2usize]
+        let c3 = text[i + 3usize]
+        if (c0 == '=') or (c1 == '=') or (c2 == '=') or (c3 == '=') {
+            fail Base64Error.InvalidPadding
+        }
+        let v0 = b64_decode_sextet(c0, true)?
+        let v1 = b64_decode_sextet(c1, true)?
+        let v2 = b64_decode_sextet(c2, true)?
+        let v3 = b64_decode_sextet(c3, true)?
+        let triple = (v0 << 18u32) | (v1 << 12u32) | (v2 << 6u32) | v3
+        Vec.push(inout out, u8.trunc((triple >> 16u32) & 0xFFu32))
+        Vec.push(inout out, u8.trunc((triple >> 8u32) & 0xFFu32))
+        Vec.push(inout out, u8.trunc(triple & 0xFFu32))
+        i = i + 4usize
+    }
+    if rem == 2usize {
+        if (text[full] == '=') or (text[full + 1usize] == '=') {
+            fail Base64Error.InvalidPadding
+        }
+        let v0 = b64_decode_sextet(text[full], true)?
+        let v1 = b64_decode_sextet(text[full + 1usize], true)?
+        if (v1 & 0x0Fu32) != 0u32 {
+            fail Base64Error.NonZeroPadBits
+        }
+        Vec.push(inout out, u8.trunc((v0 << 2u32) | (v1 >> 4u32)))
+    } else if rem == 3usize {
+        if (text[full] == '=') or (text[full + 1usize] == '=') or (text[full + 2usize] == '=') {
+            fail Base64Error.InvalidPadding
+        }
+        let v0 = b64_decode_sextet(text[full], true)?
+        let v1 = b64_decode_sextet(text[full + 1usize], true)?
+        let v2 = b64_decode_sextet(text[full + 2usize], true)?
+        if (v2 & 0x03u32) != 0u32 {
+            fail Base64Error.NonZeroPadBits
+        }
+        Vec.push(inout out, u8.trunc((v0 << 2u32) | (v1 >> 4u32)))
+        Vec.push(inout out, u8.trunc(((v1 & 0x0Fu32) << 4u32) | (v2 >> 2u32)))
+    }
+    move out
+}
+
+test "base64 and base64url rfc4648 vectors and negative cases" {
+    let e0 = encode("")
+    assert(String.as_str(e0) == "")
+    let e1 = encode("f")
+    assert(String.as_str(e1) == "Zg==")
+    let e2 = encode("fo")
+    assert(String.as_str(e2) == "Zm8=")
+    let e3 = encode("foo")
+    assert(String.as_str(e3) == "Zm9v")
+    let e4 = encode("foob")
+    assert(String.as_str(e4) == "Zm9vYg==")
+    let e5 = encode("fooba")
+    assert(String.as_str(e5) == "Zm9vYmE=")
+    let e6 = encode("foobar")
+    assert(String.as_str(e6) == "Zm9vYmFy")
+
+    let dec = decode("Zm9vYmFy") catch |_| Vec.[u8].new()
+    assert(Vec.as_slice(dec) == "foobar")
+
+    let dec1 = decode("Zg==") catch |_| Vec.[u8].new()
+    assert(Vec.as_slice(dec1) == "f")
+
+    let dec2 = decode("Zm8=") catch |_| Vec.[u8].new()
+    assert(Vec.as_slice(dec2) == "fo")
+
+    let special: [u8; 3] = [0xFBu8, 0xEFu8, 0xBFu8]
+    let std_s = encode(Slice.as_view(special))
+    let url_s = encode_url(Slice.as_view(special))
+    assert(String.as_str(std_s) == "+++/")
+    assert(String.as_str(url_s) == "---_")
+
+    let url_dec = decode_url(String.as_str(url_s)) catch |_| Vec.[u8].new()
+    assert((Vec.len(url_dec) == 3usize) and (url_dec[0usize] == 0xFBu8) and (url_dec[2usize] == 0xBFu8))
+
+    let unpad = encode_url("fo")
+    assert(String.as_str(unpad) == "Zm8")
+    let unpad_dec = decode_url("Zm8") catch |_| Vec.[u8].new()
+    assert(Vec.as_slice(unpad_dec) == "fo")
+
+    var saw_bad_pad = false
+    let _ = decode("=AAA") catch |e| {
+        match e {
+            .InvalidPadding => { saw_bad_pad = true },
+            _ => {},
+        }
+        Vec.[u8].new()
+    }
+    assert(saw_bad_pad)
+
+    var saw_nonzero = false
+    let _ = decode("Zh==") catch |e| {
+        match e {
+            .NonZeroPadBits => { saw_nonzero = true },
+            _ => {},
+        }
+        Vec.[u8].new()
+    }
+    assert(saw_nonzero)
+
+    var saw_url_bad = false
+    let _ = decode_url("+++/") catch |e| {
+        match e {
+            .InvalidChar => { saw_url_bad = true },
+            _ => {},
+        }
+        Vec.[u8].new()
+    }
+    assert(saw_url_bad)
+
+    var saw_url_nz = false
+    let _ = decode_url("Zh") catch |e| {
+        match e {
+            .NonZeroPadBits => { saw_url_nz = true },
+            _ => {},
+        }
+        Vec.[u8].new()
+    }
+    assert(saw_url_nz)
+}

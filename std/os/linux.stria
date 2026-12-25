@@ -11,6 +11,7 @@ pub const SYS_FSTAT: i64 = 5i64
 pub const SYS_MMAP: i64 = 9i64
 pub const SYS_MUNMAP: i64 = 11i64
 pub const SYS_RT_SIGACTION: i64 = 13i64
+pub const SYS_RT_SIGPROCMASK: i64 = 14i64
 pub const SYS_IOCTL: i64 = 16i64
 pub const SYS_NANOSLEEP: i64 = 35i64
 pub const SYS_GETPID: i64 = 39i64
@@ -22,6 +23,8 @@ pub const SYS_EXIT_GROUP: i64 = 231i64
 pub const SYS_OPENAT: i64 = 257i64
 pub const SYS_NEWFSTATAT: i64 = 262i64
 pub const SYS_READLINKAT: i64 = 267i64
+pub const SYS_SIGNALFD4: i64 = 289i64
+pub const SYS_GETRANDOM: i64 = 318i64
 
 // Open and file descriptor flags for Linux x86-64.
 pub const AT_FDCWD: i32 = -100
@@ -47,7 +50,22 @@ pub const MAP_ANONYMOUS: i32 = 32
 // POSIX clock identifier for monotonic nanoseconds.
 pub const CLOCK_MONOTONIC: i32 = 1
 
+// POSIX signal numbers, sigprocmask operations, and signalfd flags.
+pub const SIGHUP: i32 = 1
+pub const SIGINT: i32 = 2
+pub const SIGTERM: i32 = 15
+pub const SIGWINCH: i32 = 28
+pub const SIG_BLOCK: i32 = 0
+pub const SIG_UNBLOCK: i32 = 1
+pub const SIG_SETMASK: i32 = 2
+pub const SFD_CLOEXEC: i32 = 0x80000
+pub const SFD_NONBLOCK: i32 = 0x800
+
+// Terminal window size ioctl request code.
+pub const TIOCGWINSZ: u64 = 0x5413u64
+
 const EINTR_NEG: i64 = -4i64
+const EAGAIN_NEG: i64 = -11i64
 const EINVAL_NEG: i64 = -22i64
 const ERANGE_NEG: i64 = -34i64
 const PATH_BUF_CAP: usize = 4096usize
@@ -70,6 +88,23 @@ struct PathBuf {
     bytes: [u8; 4096],
 }
 
+@flat @align(8)
+struct SigsetBuf {
+    bytes: [u8; 8],
+}
+
+// Linux x86-64 struct signalfd_siginfo is 128 bytes aligned to 8 bytes.
+// Field offset 0 holds ssi_signo (u32).
+@flat @align(8)
+struct SignalfdSiginfoBuf {
+    bytes: [u8; 128],
+}
+
+@flat
+struct RandTestBuf {
+    bytes: [u8; 32],
+}
+
 fn read_le_u32(buf: view [u8], off: usize) -> u32 {
     u32.from(buf[off]) |
     (u32.from(buf[off + 1usize]) << 8u32) |
@@ -90,6 +125,12 @@ fn write_le_i64(inout buf: view mut [u8], off: usize, v: i64) {
     let u = bitcast.[u64](v)
     for i in 0usize..8usize {
         buf[off + i] = u8.trunc((u >> u64.from(i * 8usize)) & 0xFFu64)
+    }
+}
+
+fn write_le_u64(inout buf: view mut [u8], off: usize, v: u64) {
+    for i in 0usize..8usize {
+        buf[off + i] = u8.trunc((v >> u64.from(i * 8usize)) & 0xFFu64)
     }
 }
 
@@ -388,6 +429,60 @@ pub fn exit_group(code: i32) -> Never {
     }
 }
 
+// Fills buf with random bytes from the kernel CSPRNG and returns the byte count or negative errno.
+pub fn getrandom(inout buf: view mut [u8], flags: u32) -> i64 {
+    let len = i64.trunc(Slice.len(buf))
+    if len == 0i64 {
+        return 0i64
+    }
+    let ptr = Sys.mut_slice_ptr(buf)
+    Sys.syscall3(SYS_GETRANDOM, ptr, len, i64.from(flags))
+}
+
+// Returns the process identifier of the calling process.
+pub fn getpid() -> i32 {
+    i32.trunc(Sys.syscall0(SYS_GETPID))
+}
+
+// Sends signal sig to process pid and returns 0 or a negative error number.
+pub fn kill(pid: i32, sig: i32) -> i32 {
+    i32.trunc(Sys.syscall2(SYS_KILL, i64.from(pid), i64.from(sig)))
+}
+
+// Updates the thread signal mask using how and an 8-byte kernel signal bitmask.
+pub fn rt_sigprocmask(how: i32, set_mask: u64) -> i32 {
+    var mask_buf = SigsetBuf.{ ..zeroed }
+    var mask_mut = Slice.as_mut(inout mask_buf.bytes)
+    write_le_u64(inout mask_mut, 0usize, set_mask)
+    let ptr = Sys.slice_ptr(Slice.as_view(mask_buf.bytes))
+    i32.trunc(Sys.syscall4(SYS_RT_SIGPROCMASK, i64.from(how), ptr, 0i64, 8i64))
+}
+
+// Creates or updates a signalfd for the given 8-byte kernel signal bitmask.
+pub fn signalfd4(fd: i32, mask: u64, flags: i32) -> i32 {
+    var mask_buf = SigsetBuf.{ ..zeroed }
+    var mask_mut = Slice.as_mut(inout mask_buf.bytes)
+    write_le_u64(inout mask_mut, 0usize, mask)
+    let ptr = Sys.slice_ptr(Slice.as_view(mask_buf.bytes))
+    i32.trunc(Sys.syscall4(SYS_SIGNALFD4, i64.from(fd), ptr, 8i64, i64.from(flags)))
+}
+
+// Reads one 128-byte signalfd_siginfo record and returns ssi_signo, 0 on EAGAIN, or negative errno.
+pub fn read_signalfd_signo(sfd: i32) -> i32 {
+    var info = SignalfdSiginfoBuf.{ ..zeroed }
+    let n = read(sfd, Slice.as_mut(inout info.bytes))
+    if n == EAGAIN_NEG {
+        return 0
+    }
+    if n < 0i64 {
+        return i32.trunc(n)
+    }
+    if n < 128i64 {
+        return i32.trunc(EINVAL_NEG)
+    }
+    i32.trunc(read_le_u32(Slice.as_view(info.bytes), 0usize))
+}
+
 test "std os linux wrappers work without libc" {
     let t0 = clock_monotonic_ns()
     assert(nanosleep_ns(1000i64) == 0)
@@ -408,4 +503,30 @@ test "std os linux wrappers work without libc" {
         .Some(_) => assert(false),
         .None => {},
     }
+}
+
+test "getpid and getrandom return valid results" {
+    let pid = getpid()
+    assert(pid > 0)
+
+    var rbuf = RandTestBuf.{ ..zeroed }
+    var empty = Slice.sub(Slice.as_mut(inout rbuf.bytes), 0usize, 0usize)
+    assert(getrandom(inout empty, 0u32) == 0i64)
+
+    var got: i64 = 0i64
+    loop {
+        var rslice = Slice.as_mut(inout rbuf.bytes)
+        got = getrandom(inout rslice, 0u32)
+        if got != EINTR_NEG {
+            break
+        }
+    }
+    assert(got > 0i64)
+    var nonzero = false
+    for i in 0usize..usize.trunc(got) {
+        if rbuf.bytes[i] != 0u8 {
+            nonzero = true
+        }
+    }
+    assert(nonzero)
 }
