@@ -60,11 +60,19 @@ struct HeaderQueryOptions
     std::vector<std::string> defines;
 };
 
+struct IrQueryOptions
+{
+    std::string path;
+    std::string fnName;
+    std::string moduleFilter;
+};
+
 QueryResult querySymbols(const SymbolsQueryOptions& opts);
 QueryResult queryType(const TypeQueryOptions& opts);
 QueryResult queryLayout(const LayoutQueryOptions& opts);
 QueryResult queryCapTrace(const CapTraceQueryOptions& opts);
 QueryResult queryHeader(const HeaderQueryOptions& opts);
+QueryResult queryIr(const IrQueryOptions& opts);
 QueryResult queryCheck(const std::string& path);
 
 } // namespace Stria

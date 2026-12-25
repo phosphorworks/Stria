@@ -8,6 +8,7 @@
 #include "Lexer.h"
 #include "Manifest.h"
 #include "ModuleGraph.h"
+#include "Rvsdg.h"
 #include "Sema.h"
 #include "Source.h"
 #include "Types.h"
@@ -3482,6 +3483,180 @@ QueryResult queryHeader(const HeaderQueryOptions& opts)
                 human << "  #define " << m.name << " \"" << m.strVal << "\"\n";
             }
             json.push_back('}');
+        }
+        json += "]}";
+    }
+
+    json += "]}\n";
+    return QueryResult{true, std::move(json), human.str()};
+}
+
+QueryResult queryIr(const IrQueryOptions& opts)
+{
+    LoadedCheckedProgram lcp;
+    std::string err;
+    if (!loadAndCheckForQuery(opts.path, lcp, err)) {
+        return makeQueryError(err);
+    }
+
+    const RvsdgModule rvsdg = buildAndOptimizeRvsdg(lcp.ast, lcp.strings, lcp.sema);
+
+    std::vector<uint32_t> selected;
+    if (!opts.fnName.empty()) {
+        const QualifiedQuery q = splitQualifiedName(opts.fnName);
+        const std::vector<uint32_t> mods =
+            resolveCandidateModules(lcp.program, lcp.strings, q.modQualifier, opts.moduleFilter);
+        for (uint32_t ri = 0; ri < rvsdg.functions.size(); ++ri) {
+            const auto& rf = rvsdg.functions[ri];
+            if (std::find(mods.begin(), mods.end(), rf.moduleId) == mods.end()) {
+                continue;
+            }
+            if (lcp.strings.view(rf.name) == q.itemName) {
+                selected.push_back(ri);
+            }
+        }
+        if (selected.empty()) {
+            return makeQueryError("function '" + opts.fnName + "' not found");
+        }
+    } else {
+        const std::vector<uint32_t> mods = resolveCandidateModules(lcp.program, lcp.strings, {}, opts.moduleFilter);
+        for (uint32_t ri = 0; ri < rvsdg.functions.size(); ++ri) {
+            const auto& rf = rvsdg.functions[ri];
+            if (rf.moduleId < lcp.program.modules.size() && lcp.program.modules[rf.moduleId].isStd
+                && opts.moduleFilter.empty()) {
+                continue;
+            }
+            if (std::find(mods.begin(), mods.end(), rf.moduleId) == mods.end()) {
+                continue;
+            }
+            selected.push_back(ri);
+        }
+    }
+
+    uint32_t sumCse = 0;
+    uint32_t sumConst = 0;
+    uint32_t sumBce = 0;
+    uint32_t sumDce = 0;
+    for (uint32_t ri : selected) {
+        sumCse += rvsdg.functions[ri].cseEliminated;
+        sumConst += rvsdg.functions[ri].constFolded;
+        sumBce += rvsdg.functions[ri].bceEliminated;
+        sumDce += rvsdg.functions[ri].dceEliminated;
+    }
+
+    std::string json = "{\"ok\":true,\"query\":\"ir\",\"cse_eliminated\":" + std::to_string(sumCse)
+        + ",\"const_folded\":" + std::to_string(sumConst) + ",\"bce_eliminated\":" + std::to_string(sumBce)
+        + ",\"dce_eliminated\":" + std::to_string(sumDce) + ",\"functions\":[";
+    std::ostringstream human;
+
+    const auto& g = rvsdg.graph;
+    for (size_t fi = 0; fi < selected.size(); ++fi) {
+        const auto& rf = rvsdg.functions[selected[fi]];
+        const std::string fnName(lcp.strings.view(rf.name));
+        const std::string modPath =
+            (rf.moduleId < lcp.program.modules.size()) ? lcp.program.modules[rf.moduleId].pathStr : "";
+        if (fi > 0) {
+            json.push_back(',');
+        }
+        json += "{\"name\":";
+        appendJsonString(json, fnName);
+        json += ",\"module\":";
+        appendJsonString(json, modPath);
+        json += ",\"is_kernel\":" + std::string(rf.isKernel ? "true" : "false");
+        if (rf.isKernel && rf.kernelIdx < lcp.sema.kernels.size()) {
+            const auto& ki = lcp.sema.kernels[rf.kernelIdx];
+            json += ",\"workgroup\":[" + std::to_string(ki.wgX) + "," + std::to_string(ki.wgY) + ","
+                + std::to_string(ki.wgZ)
+                + "],\"fp_mode\":" + (ki.fpMode == KernelFpMode::Exact ? "\"exact\"" : "\"fast_gpu\"");
+        }
+        json += ",\"root_region\":" + std::to_string(rf.rootRegion) + ",\"cse_eliminated\":"
+            + std::to_string(rf.cseEliminated) + ",\"const_folded\":" + std::to_string(rf.constFolded)
+            + ",\"bce_eliminated\":" + std::to_string(rf.bceEliminated)
+            + ",\"dce_eliminated\":" + std::to_string(rf.dceEliminated)
+            + ",\"live_nodes\":" + std::to_string(rf.liveNodeCount) + ",\"regions\":[";
+
+        human << (rf.isKernel ? "@kernel " : "fn ") << (modPath.empty() ? fnName : (modPath + "." + fnName))
+              << " (cse=" << rf.cseEliminated << ", const_folded=" << rf.constFolded << ", bce=" << rf.bceEliminated
+              << ", dce=" << rf.dceEliminated << ")\n";
+
+        std::vector<RvsdgRegionId> regOrder;
+        auto collectRegs = [&](auto&& self, RvsdgRegionId reg) -> void {
+            if (reg == kInvalidRvsdgRegion) {
+                return;
+            }
+            regOrder.push_back(reg);
+            for (RvsdgNodeId n = g.regionFirstNode[reg]; n != kInvalidRvsdgNode; n = g.nodeNextInRegion[n]) {
+                if (g.nodeOps[n] == RvsdgOp::Gamma) {
+                    const RvsdgRegionId gr = g.nodeAux[n];
+                    regOrder.push_back(gr);
+                    const uint32_t ss = g.regionSubStart[gr];
+                    const uint32_t sc = g.regionSubCount[gr];
+                    for (uint32_t si = 0; si < sc; ++si) {
+                        self(self, g.subregionPool[ss + si]);
+                    }
+                } else if (g.nodeOps[n] == RvsdgOp::Theta) {
+                    self(self, g.nodeAux[n]);
+                }
+            }
+        };
+        collectRegs(collectRegs, rf.rootRegion);
+
+        for (size_t ri = 0; ri < regOrder.size(); ++ri) {
+            const RvsdgRegionId reg = regOrder[ri];
+            if (ri > 0) {
+                json.push_back(',');
+            }
+            json += "{\"id\":" + std::to_string(reg) + ",\"kind\":";
+            appendJsonString(json, rvsdgRegionKindName(g.regionKinds[reg]));
+            json += ",\"parent\":" + std::to_string(g.regionParents[reg]) + ",\"args\":[";
+            const uint32_t as = g.regionArgStart[reg];
+            const uint32_t ac = g.regionArgCount[reg];
+            for (uint32_t i = 0; i < ac; ++i) {
+                if (i > 0) {
+                    json.push_back(',');
+                }
+                json += std::to_string(g.portPool[as + i]);
+            }
+            json += "],\"results\":[";
+            const uint32_t rs = g.regionResultStart[reg];
+            const uint32_t rc = g.regionResultCount[reg];
+            for (uint32_t i = 0; i < rc; ++i) {
+                if (i > 0) {
+                    json.push_back(',');
+                }
+                json += std::to_string(g.portPool[rs + i]);
+            }
+            json += "],\"nodes\":[";
+            human << "  region r" << reg << " (" << rvsdgRegionKindName(g.regionKinds[reg]) << ")\n";
+            bool firstNode = true;
+            for (RvsdgNodeId n = g.regionFirstNode[reg]; n != kInvalidRvsdgNode; n = g.nodeNextInRegion[n]) {
+                if (!firstNode) {
+                    json.push_back(',');
+                }
+                firstNode = false;
+                const bool proven = (g.nodeFlags[n] & kRvsdgFlagProvenInBounds) != 0;
+                const std::string tyStr = lcp.sema.types.format(g.nodeTypes[n], lcp.strings);
+                json += "{\"id\":" + std::to_string(n) + ",\"op\":";
+                appendJsonString(json, rvsdgOpName(g.nodeOps[n]));
+                json += ",\"type\":";
+                appendJsonString(json, tyStr);
+                json += ",\"inputs\":[";
+                const uint32_t is = g.nodeInputStart[n];
+                const uint32_t ic = g.nodeInputCount[n];
+                for (uint32_t i = 0; i < ic; ++i) {
+                    if (i > 0) {
+                        json.push_back(',');
+                    }
+                    json += std::to_string(g.inputPool[is + i]);
+                }
+                json += "],\"proven_in_bounds\":" + std::string(proven ? "true" : "false") + "}";
+                human << "    n" << n << " = " << rvsdgOpName(g.nodeOps[n]) << " : " << tyStr;
+                if (proven) {
+                    human << " [in_bounds]";
+                }
+                human << "\n";
+            }
+            json += "]}";
         }
         json += "]}";
     }
