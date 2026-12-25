@@ -1,0 +1,428 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+module std/math/trig
+
+import std/math/scalar as scalar
+
+// Internal constants for Cody-Waite range reduction and minimax polynomials.
+const INV_PIO2: f64 = 0.63661977236758134308
+const PIO2_HI: f64 = 1.57079625129699707031
+const PIO2_MID: f64 = 7.54978941586159635335e-8
+const PIO2_LO: f64 = 5.39030285815811896811e-15
+
+const SIN_S1: f64 = -1.66666666666666324348e-1
+const SIN_S2: f64 = 8.33333333332248946124e-3
+const SIN_S3: f64 = -1.98412698298579493134e-4
+const SIN_S4: f64 = 2.75573137070700676789e-6
+const SIN_S5: f64 = -2.50507602534068634195e-8
+const SIN_S6: f64 = 1.58969099521155010221e-10
+
+const COS_C1: f64 = 4.16666666666666019037e-2
+const COS_C2: f64 = -1.38888888888741095749e-3
+const COS_C3: f64 = 2.48015872894767294178e-5
+const COS_C4: f64 = -2.75573143513906633035e-7
+const COS_C5: f64 = 2.08757232129817482790e-9
+const COS_C6: f64 = -1.13596475577881948265e-11
+
+const TAN_PI_12: f64 = 0.26794919243112270647
+const SQRT3_F64: f64 = 1.73205080756887729353
+const FRAC_PI_6: f64 = 0.52359877559829887308
+
+// Full double split of PI/2 for Payne-Hanek fractional scaling.
+const PIO2_FULL_HI: f64 = 1.57079632679489655800
+const PIO2_FULL_LO: f64 = 6.12323399573676603587e-17
+
+// Binary digits of 2/PI after the radix point (1280 bits across 40 u32 words).
+const TWO_OVER_PI_WORDS: [u32; 40] = [
+    0xA2F9836Eu32, 0x4E441529u32, 0xFC2757D1u32, 0xF534DDC0u32,
+    0xDB629599u32, 0x3C439041u32, 0xFE5163ABu32, 0xDEBBC561u32,
+    0xB7246E3Au32, 0x424DD2E0u32, 0x06492EEAu32, 0x09D1921Cu32,
+    0xFE1DEB1Cu32, 0xB129A73Eu32, 0xE88235F5u32, 0x2EBB4484u32,
+    0xE99C7026u32, 0xB45F7E41u32, 0x3991D639u32, 0x835339F4u32,
+    0x9C845F8Bu32, 0xBDF9283Bu32, 0x1FF897FFu32, 0xDE05980Fu32,
+    0xEF2F118Bu32, 0x5A0A6D1Fu32, 0x6D367ECFu32, 0x27CB09B7u32,
+    0x4F463F66u32, 0x9E5FEA2Du32, 0x7527BAC7u32, 0xEBE5F17Bu32,
+    0x3D0739F7u32, 0x8A5292EAu32, 0x6BFB5FB1u32, 0x1F8D5D08u32,
+    0x56033046u32, 0xFC7B6BABu32, 0xF0CFBC20u32, 0x9AF4361Du32,
+]
+
+fn is_nan_f64(x: f64) -> bool {
+    x != x
+}
+
+fn is_inf_f64(x: f64) -> bool {
+    (bitcast.[u64](x) & 0x7FFF_FFFF_FFFF_FFFFu64) == 0x7FF0_0000_0000_0000u64
+}
+
+fn is_neg_f64(x: f64) -> bool {
+    (bitcast.[u64](x) >> 63u64) != 0u64
+}
+
+fn pow2_neg_f64(neg_exp: i32) -> f64 {
+    let biased = u64.from(1023 - neg_exp)
+    bitcast.[f64](biased << 52u64)
+}
+
+fn get_limb_bit(limbs: [u32; 8], bit_idx: i32) -> u64 {
+    if (bit_idx < 0) or (bit_idx >= 256) {
+        return 0u64
+    }
+    let word_idx = usize.from(bit_idx >> 5)
+    let bit_off = u32.trunc(bit_idx & 31)
+    u64.from((limbs[word_idx] >> bit_off) & 1u32)
+}
+
+// Reduces any finite x with |x| > 1e8 into (quadrant, r in [-PI/4, PI/4]) via Payne-Hanek.
+fn payne_hanek_reduce_f64(x: f64) -> (u64, f64) {
+    let bits = bitcast.[u64](x)
+    let sign_neg = (bits >> 63u64) != 0u64
+    let exp_bits = i32.trunc((bits >> 52u64) & 0x7FFu64)
+    let e = exp_bits - 1075
+    let m = (1u64 << 52u64) | (bits & 0x000F_FFFF_FFFF_FFFFu64)
+    let m_lo = m & 0xFFFF_FFFFu64
+    let m_hi = m >> 32u64
+
+    let w0: usize = if e >= 2 { usize.from((e - 2) / 32) } else { 0usize }
+    var limbs: [u32; 8] = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32]
+    for k in 0usize..6usize {
+        let wi = w0 + k
+        let w = if wi < 40usize { u64.from(TWO_OVER_PI_WORDS[wi]) } else { 0u64 }
+        let pos = 5usize - k
+        let p_lo = m_lo * w
+        let p_hi = m_hi * w
+
+        let c0 = u64.from(limbs[pos]) + (p_lo & 0xFFFF_FFFFu64)
+        limbs[pos] = u32.trunc(c0 & 0xFFFF_FFFFu64)
+        let c1 = (c0 >> 32u64) + u64.from(limbs[pos + 1usize]) + (p_lo >> 32u64) + (p_hi & 0xFFFF_FFFFu64)
+        limbs[pos + 1usize] = u32.trunc(c1 & 0xFFFF_FFFFu64)
+        let c2 = (c1 >> 32u64) + u64.from(limbs[pos + 2usize]) + (p_hi >> 32u64)
+        limbs[pos + 2usize] = u32.trunc(c2 & 0xFFFF_FFFFu64)
+
+        var carry = c2 >> 32u64
+        var j = pos + 3usize
+        loop {
+            if (carry == 0u64) or (j >= 8usize) {
+                break
+            }
+            let cj = carry + u64.from(limbs[j])
+            limbs[j] = u32.trunc(cj & 0xFFFF_FFFFu64)
+            carry = cj >> 32u64
+            j = j + 1usize
+        }
+    }
+
+    let bp = (32 * i32.trunc(w0 + 6usize)) - e
+    var q = get_limb_bit(limbs, bp) | (get_limb_bit(limbs, bp + 1) << 1u64)
+
+    var hi64: u64 = 0u64
+    for i in 0..64 {
+        hi64 = (hi64 << 1u64) | get_limb_bit(limbs, bp - 1 - i)
+    }
+    var lo64: u64 = 0u64
+    for i in 0..64 {
+        lo64 = (lo64 << 1u64) | get_limb_bit(limbs, bp - 65 - i)
+    }
+
+    var neg_frac = false
+    if (hi64 >> 63u64) != 0u64 {
+        q = (q + 1u64) & 3u64
+        lo64 = 0u64 -% lo64
+        let borrow: u64 = if lo64 != 0u64 { 1u64 } else { 0u64 }
+        hi64 = (~hi64) +% (1u64 - borrow)
+        neg_frac = true
+    }
+
+    var r = 0.0
+    if (hi64 != 0u64) or (lo64 != 0u64) {
+        var shift: i32 = 0
+        loop {
+            if ((hi64 >> 63u64) != 0u64) or (shift >= 128) {
+                break
+            }
+            hi64 = (hi64 << 1u64) | (lo64 >> 63u64)
+            lo64 = lo64 << 1u64
+            shift = shift + 1
+        }
+        let f_hi = f64.from(hi64 >> 11u64) * pow2_neg_f64(53 + shift)
+        let rem_bits = ((hi64 & 0x7FFu64) << 42u64) | (lo64 >> 22u64)
+        let f_lo = f64.from(rem_bits) * pow2_neg_f64(106 + shift)
+        r = (f_hi * PIO2_FULL_HI) + ((f_hi * PIO2_FULL_LO) + (f_lo * PIO2_FULL_HI))
+        if neg_frac {
+            r = -r
+        }
+    }
+
+    if sign_neg {
+        r = -r
+        q = (4u64 - q) & 3u64
+    }
+    (q, r)
+}
+
+fn sin_kernel_f64(r: f64) -> f64 {
+    let z = r * r
+    let p = SIN_S1 + (z * (SIN_S2 + (z * (SIN_S3 + (z * (SIN_S4 + (z * (SIN_S5 + (z * SIN_S6)))))))))
+    r + (r * z * p)
+}
+
+fn cos_kernel_f64(r: f64) -> f64 {
+    let z = r * r
+    let p = COS_C1 + (z * (COS_C2 + (z * (COS_C3 + (z * (COS_C4 + (z * (COS_C5 + (z * COS_C6)))))))))
+    (1.0 - (0.5 * z)) + (z * z * p)
+}
+
+fn reduce_pio2_f64(x: f64) -> (u64, f64) {
+    if scalar.abs_f64(x) > 1.0e8 {
+        return payne_hanek_reduce_f64(x)
+    }
+    let y = x * INV_PIO2
+    let shifted = if y >= 0.0 { y + 0.5 } else { y - 0.5 }
+    let k = f64.to_i64_sat(shifted)
+    let kd = f64.from(k)
+    let r = ((x - (kd * PIO2_HI)) - (kd * PIO2_MID)) - (kd * PIO2_LO)
+    let q = u64.trunc(k) & 3u64
+    (q, r)
+}
+
+// Computes the sine of x in radians using Cody-Waite or Payne-Hanek reduction and a minimax polynomial.
+pub fn sin_f64(x: f64) -> f64 {
+    if is_nan_f64(x) or is_inf_f64(x) {
+        return 0.0 / 0.0
+    }
+    if x == 0.0 {
+        return x
+    }
+    let (q, r) = reduce_pio2_f64(x)
+    if q == 0u64 {
+        sin_kernel_f64(r)
+    } else if q == 1u64 {
+        cos_kernel_f64(r)
+    } else if q == 2u64 {
+        -sin_kernel_f64(r)
+    } else {
+        -cos_kernel_f64(r)
+    }
+}
+
+// Computes the cosine of x in radians using Cody-Waite or Payne-Hanek reduction and a minimax polynomial.
+pub fn cos_f64(x: f64) -> f64 {
+    if is_nan_f64(x) or is_inf_f64(x) {
+        return 0.0 / 0.0
+    }
+    if x == 0.0 {
+        return 1.0
+    }
+    let (q, r) = reduce_pio2_f64(x)
+    if q == 0u64 {
+        cos_kernel_f64(r)
+    } else if q == 1u64 {
+        -sin_kernel_f64(r)
+    } else if q == 2u64 {
+        -cos_kernel_f64(r)
+    } else {
+        sin_kernel_f64(r)
+    }
+}
+
+// Computes the tangent of x in radians.
+pub fn tan_f64(x: f64) -> f64 {
+    if is_nan_f64(x) or is_inf_f64(x) {
+        return 0.0 / 0.0
+    }
+    if x == 0.0 {
+        return x
+    }
+    let (q, r) = reduce_pio2_f64(x)
+    if (q == 0u64) or (q == 2u64) {
+        sin_kernel_f64(r) / cos_kernel_f64(r)
+    } else {
+        -cos_kernel_f64(r) / sin_kernel_f64(r)
+    }
+}
+
+fn atan_kernel_f64(t: f64) -> f64 {
+    let z = t * t
+    var p = -1.0 / 23.0
+    p = (1.0 / 21.0) + (z * p)
+    p = (-1.0 / 19.0) + (z * p)
+    p = (1.0 / 17.0) + (z * p)
+    p = (-1.0 / 15.0) + (z * p)
+    p = (1.0 / 13.0) + (z * p)
+    p = (-1.0 / 11.0) + (z * p)
+    p = (1.0 / 9.0) + (z * p)
+    p = (-1.0 / 7.0) + (z * p)
+    p = (1.0 / 5.0) + (z * p)
+    p = (-1.0 / 3.0) + (z * p)
+    t + (t * z * p)
+}
+
+// Computes the principal arctangent of x in [-PI/2, PI/2].
+pub fn atan_f64(x: f64) -> f64 {
+    if is_nan_f64(x) {
+        return x
+    }
+    let neg = is_neg_f64(x)
+    if is_inf_f64(x) {
+        return if neg { -scalar.FRAC_PI_2 } else { scalar.FRAC_PI_2 }
+    }
+    let ax = scalar.abs_f64(x)
+    var res = 0.0
+    if ax > 1.0 {
+        let inv = 1.0 / ax
+        if inv > TAN_PI_12 {
+            let t = ((inv * SQRT3_F64) - 1.0) / (SQRT3_F64 + inv)
+            res = scalar.FRAC_PI_2 - (FRAC_PI_6 + atan_kernel_f64(t))
+        } else {
+            res = scalar.FRAC_PI_2 - atan_kernel_f64(inv)
+        }
+    } else if ax > TAN_PI_12 {
+        let t = ((ax * SQRT3_F64) - 1.0) / (SQRT3_F64 + ax)
+        res = FRAC_PI_6 + atan_kernel_f64(t)
+    } else {
+        res = atan_kernel_f64(ax)
+    }
+    if neg { -res } else { res }
+}
+
+// Computes the four-quadrant arctangent of y / x in [-PI, PI].
+pub fn atan2_f64(y: f64, x: f64) -> f64 {
+    if is_nan_f64(y) or is_nan_f64(x) {
+        return 0.0 / 0.0
+    }
+    let y_neg = is_neg_f64(y)
+    let x_neg = is_neg_f64(x)
+    let y_inf = is_inf_f64(y)
+    let x_inf = is_inf_f64(x)
+    if y_inf and x_inf {
+        if x_neg {
+            return if y_neg { -3.0 * scalar.FRAC_PI_4 } else { 3.0 * scalar.FRAC_PI_4 }
+        }
+        return if y_neg { -scalar.FRAC_PI_4 } else { scalar.FRAC_PI_4 }
+    }
+    if y_inf {
+        return if y_neg { -scalar.FRAC_PI_2 } else { scalar.FRAC_PI_2 }
+    }
+    if x_inf {
+        if x_neg {
+            return if y_neg { -scalar.PI } else { scalar.PI }
+        }
+        return if y_neg { -0.0 } else { 0.0 }
+    }
+    if x > 0.0 {
+        return atan_f64(y / x)
+    }
+    if x < 0.0 {
+        let base = atan_f64(y / x)
+        if y_neg {
+            return base - scalar.PI
+        }
+        return base + scalar.PI
+    }
+    if y > 0.0 {
+        return scalar.FRAC_PI_2
+    }
+    if y < 0.0 {
+        return -scalar.FRAC_PI_2
+    }
+    if x_neg {
+        return if y_neg { -scalar.PI } else { scalar.PI }
+    }
+    if y_neg { -0.0 } else { 0.0 }
+}
+
+// Computes the principal arccosine of x in [0, PI].
+pub fn acos_f64(x: f64) -> f64 {
+    if is_nan_f64(x) or (x < -1.0) or (x > 1.0) {
+        return 0.0 / 0.0
+    }
+    let rem = 1.0 - (x * x)
+    let s = if rem > 0.0 { scalar.sqrt_f64(rem) } else { 0.0 }
+    atan2_f64(s, x)
+}
+
+// Single-precision sine helper.
+pub fn sin_f32(x: f32) -> f32 {
+    f32.trunc(sin_f64(f64.from(x)))
+}
+
+// Single-precision cosine helper.
+pub fn cos_f32(x: f32) -> f32 {
+    f32.trunc(cos_f64(f64.from(x)))
+}
+
+// Single-precision tangent helper.
+pub fn tan_f32(x: f32) -> f32 {
+    f32.trunc(tan_f64(f64.from(x)))
+}
+
+test "trig accuracy and edge cases" {
+    let tol = 1.0e-12
+    assert(scalar.approx_eq_f64(sin_f64(0.0), 0.0, tol))
+    assert(scalar.approx_eq_f64(cos_f64(0.0), 1.0, tol))
+    assert(scalar.approx_eq_f64(sin_f64(scalar.FRAC_PI_2), 1.0, tol))
+    assert(scalar.approx_eq_f64(cos_f64(scalar.FRAC_PI_2), 0.0, tol))
+    assert(scalar.approx_eq_f64(sin_f64(scalar.PI), 0.0, tol))
+    assert(scalar.approx_eq_f64(cos_f64(scalar.PI), -1.0, tol))
+    assert(scalar.approx_eq_f64(sin_f64(-scalar.FRAC_PI_2), -1.0, tol))
+    assert(scalar.approx_eq_f64(sin_f64(scalar.FRAC_PI_4), scalar.sqrt_f64(0.5), tol))
+    assert(scalar.approx_eq_f64(cos_f64(scalar.FRAC_PI_4), scalar.sqrt_f64(0.5), tol))
+    assert(scalar.approx_eq_f64(tan_f64(scalar.FRAC_PI_4), 1.0, tol))
+    assert(scalar.approx_eq_f64(tan_f64(-scalar.FRAC_PI_4), -1.0, tol))
+    assert(scalar.approx_eq_f64(sin_f64(1.0), 0.8414709848078965, tol))
+    assert(scalar.approx_eq_f64(cos_f64(1.0), 0.5403023058681398, tol))
+    assert(scalar.approx_eq_f64(tan_f64(1.0), 1.5574077246549023, tol))
+
+    // Large-angle Cody-Waite and Payne-Hanek reduction checks across the full finite domain.
+    assert(scalar.approx_eq_f64(sin_f64(1000.0), 0.8268795405320026, tol))
+    assert(scalar.approx_eq_f64(cos_f64(1000.0), 0.562379076290703, tol))
+    assert(scalar.approx_eq_f64(sin_f64(-100000.0), -0.03574879797201651, tol))
+    assert(scalar.approx_eq_f64(cos_f64(-100000.0), -0.999360807438212, tol))
+
+    let huge_angles: [f64; 5] = [1.0e9, 1.0e20, -1.0e20, 1.0e100, 1.0e300]
+    for i in 0usize..5usize {
+        let a = huge_angles[i]
+        let s = sin_f64(a)
+        let c = cos_f64(a)
+        assert(!is_nan_f64(s) and !is_inf_f64(s))
+        assert(!is_nan_f64(c) and !is_inf_f64(c))
+        assert(scalar.approx_eq_f64((s * s) + (c * c), 1.0, 1.0e-12))
+    }
+    let huge_f32: [f32; 2] = [1.0e20f32, 3.4e38f32]
+    for i in 0usize..2usize {
+        let a = huge_f32[i]
+        let s = sin_f32(a)
+        let c = cos_f32(a)
+        assert((s == s) and (c == c))
+        assert(scalar.approx_eq_f32((s * s) + (c * c), 1.0f32, 1.0e-5f32))
+    }
+
+    // Pythagorean identity across 64 angles.
+    for i in 0..64 {
+        let a = (f64.from(i) * 0.37) - 10.0
+        let s = sin_f64(a)
+        let c = cos_f64(a)
+        assert(scalar.approx_eq_f64((s * s) + (c * c), 1.0, 1.0e-13))
+    }
+
+    // Four-quadrant atan2, signed zero, infinity, and acos checks.
+    assert(scalar.approx_eq_f64(atan2_f64(1.0, 1.0), scalar.FRAC_PI_4, tol))
+    assert(scalar.approx_eq_f64(atan2_f64(1.0, -1.0), 3.0 * scalar.FRAC_PI_4, tol))
+    assert(scalar.approx_eq_f64(atan2_f64(-1.0, -1.0), -3.0 * scalar.FRAC_PI_4, tol))
+    assert(scalar.approx_eq_f64(atan2_f64(-1.0, 1.0), -scalar.FRAC_PI_4, tol))
+    assert(scalar.approx_eq_f64(atan2_f64(1.0, 0.0), scalar.FRAC_PI_2, tol))
+    assert(scalar.approx_eq_f64(atan2_f64(-1.0, 0.0), -scalar.FRAC_PI_2, tol))
+    assert(scalar.approx_eq_f64(atan2_f64(0.0, -1.0), scalar.PI, tol))
+    assert(scalar.approx_eq_f64(atan2_f64(-0.0, -1.0), -scalar.PI, tol))
+    assert(scalar.approx_eq_f64(atan2_f64(3.0, 4.0), 0.6435011087932844, tol))
+    assert(is_neg_f64(atan_f64(-0.0)))
+    let pos_inf = bitcast.[f64](0x7FF0_0000_0000_0000u64)
+    let neg_inf = bitcast.[f64](0xFFF0_0000_0000_0000u64)
+    assert(scalar.approx_eq_f64(atan2_f64(pos_inf, pos_inf), scalar.FRAC_PI_4, tol))
+    assert(scalar.approx_eq_f64(atan2_f64(neg_inf, neg_inf), -3.0 * scalar.FRAC_PI_4, tol))
+    assert(scalar.approx_eq_f64(atan_f64(pos_inf), scalar.FRAC_PI_2, tol))
+    assert(scalar.approx_eq_f64(atan_f64(neg_inf), -scalar.FRAC_PI_2, tol))
+    assert(scalar.approx_eq_f64(acos_f64(0.0), scalar.FRAC_PI_2, tol))
+    assert(scalar.approx_eq_f64(acos_f64(1.0), 0.0, tol))
+    assert(scalar.approx_eq_f64(acos_f64(-1.0), scalar.PI, tol))
+}

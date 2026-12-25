@@ -122,6 +122,7 @@ pub const TGT_SYS_SYSCALL: u8 = 102u8
 pub const TGT_SYS_SLICE_PTR: u8 = 103u8
 pub const TGT_SYS_MUT_SLICE_PTR: u8 = 104u8
 pub const TGT_SYS_CSTR_PTR: u8 = 105u8
+pub const TGT_LINEAR_UNPACK: u8 = 106u8
 
 // Kernel parameter binding kinds.
 pub const KPARAM_GLOBAL_ID_VEC3: u8 = 0u8
@@ -3714,7 +3715,7 @@ fn eval_const_expr(
         return empty_const_val()
     }
 
-    if nk == ast.NODE_IDENT_EXPR {
+    if (nk == ast.NODE_IDENT_EXPR) or ((nk == ast.NODE_TYPE_PATH) and (pool.b[usize.from(expr)] == 0u32)) {
         let sym = pool.names[usize.from(expr)]
         match lookup_active_gen_const(ck, sym) {
             .Some(v) => {
@@ -7698,6 +7699,19 @@ fn check_lambda_expr(
         types.CLOSURE_FN
     }
 
+    var lam_needs = Vec.[u32].new()
+    var lam_needs_copy = Vec.[u32].new()
+    var lam_err_ty = types.TY_ERROR
+    if has_hint_fn {
+        let hnn = Vec.len(ck.out[0usize].types.fn_types[hint_fn_p].needs_caps)
+        for hi in 0usize..hnn {
+            let cid = ck.out[0usize].types.fn_types[hint_fn_p].needs_caps[hi]
+            Vec.push(inout lam_needs, cid)
+            Vec.push(inout lam_needs_copy, cid)
+        }
+        lam_err_ty = ck.out[0usize].types.fn_types[hint_fn_p].error_type
+    }
+
     let fn_ty = types.intern_fn_type(
         inout ck.out[0usize].types,
         types.FnTypeInfo.{
@@ -7705,8 +7719,8 @@ fn check_lambda_expr(
             param_types: move ptypes,
             param_modes: move pmodes,
             ret_type: ret_ty,
-            needs_caps: Vec.[u32].new(),
-            error_type: types.TY_ERROR,
+            needs_caps: move lam_needs,
+            error_type: lam_err_ty,
         },
     )
     let lam_id = u32.trunc(Vec.len(ck.out[0usize].lambdas))
@@ -7718,9 +7732,9 @@ fn check_lambda_expr(
             fn_type: fn_ty,
             params: move params,
             return_type: ret_ty,
-            needs_caps: Vec.[u32].new(),
+            needs_caps: move lam_needs_copy,
             fail_types: Vec.[u32].new(),
-            error_type: types.TY_ERROR,
+            error_type: lam_err_ty,
             captures: Vec.[LambdaCapture].new(),
         },
     )
@@ -7743,6 +7757,7 @@ fn check_call_fn_args_impl(
     sp: source.Span,
     has_prechecked: bool,
     in prechecked_types: Vec[u32],
+    in prechecked_mask: Vec[u8],
     inout strings: intern.StringInterner,
     inout diags: diag.DiagBag,
 ) -> u32 needs Alloc {
@@ -7765,6 +7780,7 @@ fn check_call_fn_args_impl(
     }
 
     var mut_roots = Vec.[u32].new()
+    var direct_mut_lids = Vec.[u32].new()
     var read_roots = Vec.[u32].new()
     var first_view_origin: u32 = 0u32
     var any_temp_origin = false
@@ -7780,7 +7796,7 @@ fn check_call_fn_args_impl(
         let p_ty = ck.out[0usize].fns[fi].params[ai].ty
         let p_mode = ck.out[0usize].fns[fi].params[ai].mode
         let p_name = intern.get(strings, ck.out[0usize].fns[fi].params[ai].name)
-        let use_pre = has_prechecked and (ai < Vec.len(prechecked_types))
+        let use_pre = has_prechecked and (ai < Vec.len(prechecked_types)) and (ai < Vec.len(prechecked_mask)) and (prechecked_mask[ai] != 0u8)
 
         if p_mode == types.PARAM_INOUT {
             if !arg_inout {
@@ -7799,12 +7815,24 @@ fn check_call_fn_args_impl(
                     diag.error(inout diags, "E_SEMA_ALIAS_CONFLICT", ast.span_of(pool, arg_node), String.as_str(msg))
                 }
                 Vec.push(inout mut_roots, lid)
-                let orig = ck.local_origin_root[usize.from(lid)]
-                if (orig > 0u32) and (orig != lid) {
-                    if vec_contains_u32(mut_roots, orig) or vec_contains_u32(read_roots, orig) {
+                Vec.push(inout direct_mut_lids, lid)
+                var cur_orig = ck.local_origin_root[usize.from(lid)]
+                var prev_orig = lid
+                var orig_hops: u32 = 0u32
+                loop {
+                    if (cur_orig == 0u32) or (cur_orig == prev_orig) or (orig_hops >= 64u32) { break }
+                    if vec_contains_u32(mut_roots, cur_orig) or vec_contains_u32(read_roots, cur_orig) {
                         diag.error(inout diags, "E_SEMA_ALIAS_CONFLICT", ast.span_of(pool, arg_node), "conflicting mutable borrow of aliased view owner in the same call")
+                        break
                     }
-                    Vec.push(inout mut_roots, orig)
+                    Vec.push(inout mut_roots, cur_orig)
+                    prev_orig = cur_orig
+                    if usize.from(cur_orig) < Vec.len(ck.local_origin_root) {
+                        cur_orig = ck.local_origin_root[usize.from(cur_orig)]
+                    } else {
+                        break
+                    }
+                    orig_hops = orig_hops + 1u32
                 }
                 if callee_needs_scratch and (ck.local_scratch_region[usize.from(lid)] != 0u32) and
                     (ck.active_scratch_region != 0u32) and (ck.local_scratch_region[usize.from(lid)] != ck.active_scratch_region) and
@@ -7838,12 +7866,23 @@ fn check_call_fn_args_impl(
                     diag.error(inout diags, "E_SEMA_ALIAS_CONFLICT", ast.span_of(pool, arg_node), String.as_str(msg))
                 }
                 Vec.push(inout read_roots, rlid)
-                let orig = ck.local_origin_root[usize.from(rlid)]
-                if (orig > 0u32) and (orig != rlid) {
-                    if vec_contains_u32(mut_roots, orig) {
+                var cur_orig = ck.local_origin_root[usize.from(rlid)]
+                var prev_orig = rlid
+                var orig_hops: u32 = 0u32
+                loop {
+                    if (cur_orig == 0u32) or (cur_orig == prev_orig) or (orig_hops >= 64u32) { break }
+                    if vec_contains_u32(mut_roots, cur_orig) {
                         diag.error(inout diags, "E_SEMA_ALIAS_CONFLICT", ast.span_of(pool, arg_node), "cannot read view while its owner is borrowed 'inout' in the same call")
+                        break
                     }
-                    Vec.push(inout read_roots, orig)
+                    Vec.push(inout read_roots, cur_orig)
+                    prev_orig = cur_orig
+                    if usize.from(cur_orig) < Vec.len(ck.local_origin_root) {
+                        cur_orig = ck.local_origin_root[usize.from(cur_orig)]
+                    } else {
+                        break
+                    }
+                    orig_hops = orig_hops + 1u32
                 }
                 if ret_is_view and (first_view_origin == 0u32) and ((p_mode == types.PARAM_IN_BORROW) or types.is_view(ck.out[0usize].types, at)) {
                     first_view_origin = rlid
@@ -7860,8 +7899,8 @@ fn check_call_fn_args_impl(
     }
 
     // Invalidate views borrowing any inout-mutated argument after the call completes.
-    for mi in 0usize..Vec.len(mut_roots) {
-        invalidate_borrows_of(inout ck, mut_roots[mi], true)
+    for mi in 0usize..Vec.len(direct_mut_lids) {
+        invalidate_borrows_of(inout ck, direct_mut_lids[mi], true)
     }
 
     // Check any trailing extra arguments so errors inside them still report.
@@ -7901,7 +7940,8 @@ fn check_call_fn_args(
     inout diags: diag.DiagBag,
 ) -> u32 needs Alloc {
     let empty_pre = Vec.[u32].new()
-    check_call_fn_args_impl(inout ck, pool, prog, call_expr, fn_idx, in_arg_start, in_arg_count, sp, false, empty_pre, inout strings, inout diags)
+    let empty_mask = Vec.[u8].new()
+    check_call_fn_args_impl(inout ck, pool, prog, call_expr, fn_idx, in_arg_start, in_arg_count, sp, false, empty_pre, empty_mask, inout strings, inout diags)
 }
 
 fn check_fmt_call(
@@ -8183,6 +8223,175 @@ fn instantiate_generic_fn(
     fidx
 }
 
+fn unify_generic_param_type(
+    in ck: Checker,
+    in pool: ast.AstPool,
+    in strings: intern.StringInterner,
+    pty_node: u32,
+    aty: u32,
+    gparams: view [u32],
+    inout rtypes: Vec[u32],
+    inout rconsts: Vec[u64],
+    is_consts: view [u8],
+    depth: u32,
+) {
+    if (pty_node == ast.INVALID_NODE) or (aty == types.TY_ERROR) or (depth >= 64u32) {
+        return
+    }
+    let gp_count = Slice.len(gparams)
+    let pnk = pool.kinds[usize.from(pty_node)]
+    let ak = types.kind_of(ck.out[0usize].types, aty)
+    if pnk == ast.NODE_TYPE_PATH {
+        let psym = pool.names[usize.from(pty_node)]
+        let p_ac = pool.b[usize.from(pty_node)]
+        if p_ac == 0u32 {
+            for gi in 0usize..gp_count {
+                if (is_consts[gi] == 0u8) and (pool.names[usize.from(gparams[gi])] == psym) and (rtypes[gi] == types.TY_ERROR) {
+                    rtypes[gi] = aty
+                }
+            }
+            return
+        }
+        if (intern.equals_str(strings, psym, "Option")) and (p_ac == 1u32) and (ak == types.TK_OPTION) {
+            let sub_n = list_item(pool, pool.a[usize.from(pty_node)], 0u32)
+            let inner_ty = ck.out[0usize].types.options[usize.from(types.payload_of(ck.out[0usize].types, aty))]
+            unify_generic_param_type(ck, pool, strings, sub_n, inner_ty, gparams, inout rtypes, inout rconsts, is_consts, depth + 1u32)
+            return
+        }
+        if (intern.equals_str(strings, psym, "Vec")) and (p_ac == 1u32) and (ak == types.TK_VEC) {
+            let sub_n = list_item(pool, pool.a[usize.from(pty_node)], 0u32)
+            let inner_ty = ck.out[0usize].types.vecs[usize.from(types.payload_of(ck.out[0usize].types, aty))]
+            unify_generic_param_type(ck, pool, strings, sub_n, inner_ty, gparams, inout rtypes, inout rconsts, is_consts, depth + 1u32)
+            return
+        }
+        if ak == types.TK_STRUCT {
+            let sp_idx = usize.from(types.payload_of(ck.out[0usize].types, aty))
+            let ga_len = Vec.len(ck.out[0usize].types.structs[sp_idx].generic_args)
+            if ga_len == usize.from(p_ac) {
+                for ai in 0usize..ga_len {
+                    let sub_n = list_item(pool, pool.a[usize.from(pty_node)], u32.trunc(ai))
+                    let ga = ck.out[0usize].types.structs[sp_idx].generic_args[ai]
+                    if ga.is_const {
+                        if (sub_n != ast.INVALID_NODE) and
+                            (((pool.kinds[usize.from(sub_n)] == ast.NODE_TYPE_PATH) and (pool.b[usize.from(sub_n)] == 0u32)) or
+                             (pool.kinds[usize.from(sub_n)] == ast.NODE_IDENT_EXPR)) {
+                            let csym = pool.names[usize.from(sub_n)]
+                            for gi in 0usize..gp_count {
+                                if (is_consts[gi] != 0u8) and (pool.names[usize.from(gparams[gi])] == csym) and (rtypes[gi] == types.TY_ERROR) {
+                                    rconsts[gi] = ga.const_val
+                                    rtypes[gi] = types.TY_USIZE
+                                }
+                            }
+                        }
+                    } else {
+                        unify_generic_param_type(ck, pool, strings, sub_n, ga.type_val, gparams, inout rtypes, inout rconsts, is_consts, depth + 1u32)
+                    }
+                }
+            }
+            return
+        }
+        if ak == types.TK_ENUM {
+            let ep_idx = usize.from(types.payload_of(ck.out[0usize].types, aty))
+            let ga_len = Vec.len(ck.out[0usize].types.enums[ep_idx].generic_args)
+            if ga_len == usize.from(p_ac) {
+                for ai in 0usize..ga_len {
+                    let sub_n = list_item(pool, pool.a[usize.from(pty_node)], u32.trunc(ai))
+                    let ga = ck.out[0usize].types.enums[ep_idx].generic_args[ai]
+                    if ga.is_const {
+                        if (sub_n != ast.INVALID_NODE) and
+                            (((pool.kinds[usize.from(sub_n)] == ast.NODE_TYPE_PATH) and (pool.b[usize.from(sub_n)] == 0u32)) or
+                             (pool.kinds[usize.from(sub_n)] == ast.NODE_IDENT_EXPR)) {
+                            let csym = pool.names[usize.from(sub_n)]
+                            for gi in 0usize..gp_count {
+                                if (is_consts[gi] != 0u8) and (pool.names[usize.from(gparams[gi])] == csym) and (rtypes[gi] == types.TY_ERROR) {
+                                    rconsts[gi] = ga.const_val
+                                    rtypes[gi] = types.TY_USIZE
+                                }
+                            }
+                        }
+                    } else {
+                        unify_generic_param_type(ck, pool, strings, sub_n, ga.type_val, gparams, inout rtypes, inout rconsts, is_consts, depth + 1u32)
+                    }
+                }
+            }
+            return
+        }
+        if ak == types.TK_DISTINCT {
+            let underlying = ck.out[0usize].types.distincts[usize.from(types.payload_of(ck.out[0usize].types, aty))].underlying
+            unify_generic_param_type(ck, pool, strings, pty_node, underlying, gparams, inout rtypes, inout rconsts, is_consts, depth + 1u32)
+            return
+        }
+    }
+    if pnk == ast.NODE_TYPE_VIEW {
+        let is_slice = (pool.flags[usize.from(pty_node)] & ast.FLAG_SLICE) != 0u32
+        if !is_slice {
+            unify_generic_param_type(ck, pool, strings, pool.a[usize.from(pty_node)], aty, gparams, inout rtypes, inout rconsts, is_consts, depth + 1u32)
+            return
+        }
+        if ak == types.TK_VIEW_SLICE {
+            let elem_ty = ck.out[0usize].types.view_slices[usize.from(types.payload_of(ck.out[0usize].types, aty))].elem
+            unify_generic_param_type(ck, pool, strings, pool.a[usize.from(pty_node)], elem_ty, gparams, inout rtypes, inout rconsts, is_consts, depth + 1u32)
+            return
+        }
+        if ak == types.TK_STR {
+            unify_generic_param_type(ck, pool, strings, pool.a[usize.from(pty_node)], types.TY_U8, gparams, inout rtypes, inout rconsts, is_consts, depth + 1u32)
+            return
+        }
+    }
+    if (pnk == ast.NODE_TYPE_ARRAY) and (ak == types.TK_ARRAY) {
+        let ap_idx = usize.from(types.payload_of(ck.out[0usize].types, aty))
+        let elem_ty = ck.out[0usize].types.arrays[ap_idx].elem
+        let arr_len = ck.out[0usize].types.arrays[ap_idx].length
+        unify_generic_param_type(ck, pool, strings, pool.a[usize.from(pty_node)], elem_ty, gparams, inout rtypes, inout rconsts, is_consts, depth + 1u32)
+        let ln = pool.b[usize.from(pty_node)]
+        if (ln != ast.INVALID_NODE) and
+            (((pool.kinds[usize.from(ln)] == ast.NODE_TYPE_PATH) and (pool.b[usize.from(ln)] == 0u32)) or
+             (pool.kinds[usize.from(ln)] == ast.NODE_IDENT_EXPR)) {
+            let csym = pool.names[usize.from(ln)]
+            for gi in 0usize..gp_count {
+                if (is_consts[gi] != 0u8) and (pool.names[usize.from(gparams[gi])] == csym) and (rtypes[gi] == types.TY_ERROR) {
+                    rconsts[gi] = arr_len
+                    rtypes[gi] = types.TY_USIZE
+                }
+            }
+        }
+        return
+    }
+    if (pnk == ast.NODE_TYPE_TUPLE) and (ak == types.TK_TUPLE) {
+        let tp_idx = usize.from(types.payload_of(ck.out[0usize].types, aty))
+        let p_ec = pool.b[usize.from(pty_node)]
+        let a_ec = Vec.len(ck.out[0usize].types.tuples[tp_idx].elems)
+        if usize.from(p_ec) == a_ec {
+            for ei in 0usize..a_ec {
+                let sub_n = list_item(pool, pool.a[usize.from(pty_node)], u32.trunc(ei))
+                let elem_ty = ck.out[0usize].types.tuples[tp_idx].elems[ei]
+                unify_generic_param_type(ck, pool, strings, sub_n, elem_ty, gparams, inout rtypes, inout rconsts, is_consts, depth + 1u32)
+            }
+        }
+        return
+    }
+    if (pnk == ast.NODE_TYPE_FN) and (ak == types.TK_FN_TYPE) {
+        let fp_idx = usize.from(types.payload_of(ck.out[0usize].types, aty))
+        let fs = pool.a[usize.from(pty_node)]
+        let fc = pool.b[usize.from(pty_node)]
+        var pi: usize = 0usize
+        let fn_pn = Vec.len(ck.out[0usize].types.fn_types[fp_idx].param_types)
+        for fi in 0u32..fc {
+            let item = list_item(pool, fs, fi)
+            if (item == ast.INVALID_NODE) or (pool.kinds[usize.from(item)] != ast.NODE_PARAM) { continue }
+            if pi < fn_pn {
+                let pt = ck.out[0usize].types.fn_types[fp_idx].param_types[pi]
+                unify_generic_param_type(ck, pool, strings, pool.a[usize.from(item)], pt, gparams, inout rtypes, inout rconsts, is_consts, depth + 1u32)
+            }
+            pi = pi + 1usize
+        }
+        let rnode = pool.c[usize.from(pty_node)]
+        if rnode != ast.INVALID_NODE {
+            unify_generic_param_type(ck, pool, strings, rnode, ck.out[0usize].types.fn_types[fp_idx].ret_type, gparams, inout rtypes, inout rconsts, is_consts, depth + 1u32)
+        }
+    }
+}
+
 fn infer_and_call_generic_fn(
     inout ck: Checker,
     in pool: ast.AstPool,
@@ -8241,6 +8450,7 @@ fn infer_and_call_generic_fn(
 
     // Infer any remaining type params from call argument types without double-checking arguments.
     var prechecked_types = Vec.[u32].new()
+    var prechecked_mask = Vec.[u8].new()
     var has_prechecked = false
     if usize.from(explicit_gcount) < gp_count {
         has_prechecked = true
@@ -8248,32 +8458,27 @@ fn infer_and_call_generic_fn(
         for ai in 0usize..min_p {
             let arg_node = list_item(pool, arg_start, u32.trunc(ai))
             let arg_expr = pool.a[usize.from(arg_node)]
+            if (arg_expr != ast.INVALID_NODE) and (pool.kinds[usize.from(arg_expr)] == ast.NODE_LAMBDA_EXPR) {
+                Vec.push(inout prechecked_types, types.TY_ERROR)
+                Vec.push(inout prechecked_mask, 0u8)
+                continue
+            }
             let aty = check_expr(inout ck, pool, prog, arg_expr, types.TY_ERROR, inout strings, inout diags)
             Vec.push(inout prechecked_types, aty)
+            Vec.push(inout prechecked_mask, 1u8)
             let pty_node = pool.a[usize.from(fparams[ai])]
-            if (pty_node != ast.INVALID_NODE) and (pool.kinds[usize.from(pty_node)] == ast.NODE_TYPE_PATH) {
-                let psym = pool.names[usize.from(pty_node)]
-                let p_ac = pool.b[usize.from(pty_node)]
-                if p_ac == 0u32 {
-                    for gi in 0usize..gp_count {
-                        if (pool.names[usize.from(gparams[gi])] == psym) and (rtypes[gi] == types.TY_ERROR) {
-                            rtypes[gi] = aty
-                        }
-                    }
-                } else if (intern.equals_str(strings, psym, "Option")) and (p_ac == 1u32) and
-                    (types.kind_of(ck.out[0usize].types, aty) == types.TK_OPTION) {
-                    let sub_n = list_item(pool, pool.a[usize.from(pty_node)], 0u32)
-                    if (sub_n != ast.INVALID_NODE) and (pool.kinds[usize.from(sub_n)] == ast.NODE_TYPE_PATH) {
-                        let sub_sym = pool.names[usize.from(sub_n)]
-                        let inner_ty = ck.out[0usize].types.options[usize.from(types.payload_of(ck.out[0usize].types, aty))]
-                        for gi in 0usize..gp_count {
-                            if (pool.names[usize.from(gparams[gi])] == sub_sym) and (rtypes[gi] == types.TY_ERROR) {
-                                rtypes[gi] = inner_ty
-                            }
-                        }
-                    }
-                }
-            }
+            unify_generic_param_type(
+                ck,
+                pool,
+                strings,
+                pty_node,
+                aty,
+                Vec.as_slice(gparams),
+                inout rtypes,
+                inout rconsts,
+                Vec.as_slice(is_consts),
+                0u32,
+            )
         }
     }
 
@@ -8305,7 +8510,7 @@ fn infer_and_call_generic_fn(
         inout strings,
         inout diags,
     )
-    check_call_fn_args_impl(inout ck, pool, prog, call_expr, inst_fn, arg_start, arg_count, sp, has_prechecked, prechecked_types, inout strings, inout diags)
+    check_call_fn_args_impl(inout ck, pool, prog, call_expr, inst_fn, arg_start, arg_count, sp, has_prechecked, prechecked_types, prechecked_mask, inout strings, inout diags)
 }
 
 fn check_call_expr(
@@ -8698,7 +8903,10 @@ fn check_call_expr(
                 return check_table_builtin(inout ck, pool, prog, expr, mname, arg_start, arg_count, sp, inout strings, inout diags)
             }
             // SIMD `vec.*`
-            if bname == "vec" {
+            if (bname == "vec") and
+                ((mname == "min") or (mname == "max") or (mname == "abs") or (mname == "dot") or
+                    (mname == "fma") or (mname == "sum") or (mname == "bitmask") or (mname == "select") or
+                    (mname == "store") or (mname == "lane")) {
                 return check_simd_vec_ns_builtin(inout ck, pool, prog, expr, mname, arg_start, arg_count, sp, inout strings, inout diags)
             }
             // Atomic.* / WeakLock.new / Scope.spawn / Task.join / CPtr.* / Kernel.* / Clock.* / Rng.* / Sys.*
@@ -8792,6 +9000,41 @@ fn check_call_expr(
                                 return underlying
                             }
                         }
+                        if (tk == types.TK_STRUCT) and (mname == "unpack") {
+                            let sp_idx = usize.from(types.payload_of(ck.out[0usize].types, tid))
+                            if ck.out[0usize].types.structs[sp_idx].is_linear {
+                                let tname = intern.get(strings, ck.out[0usize].types.structs[sp_idx].name)
+                                let def_mod = ck.out[0usize].types.structs[sp_idx].module_id
+                                if def_mod != ck.cur_mod {
+                                    let msg = String.fmt("cannot unpack linear struct '{}' outside its defining module", tname)
+                                    diag.error(inout diags, "E_SEMA_PRIVATE_UNPACK", sp, String.as_str(msg))
+                                }
+                                if arg_count != 1u32 {
+                                    let msg = String.fmt("'{}.unpack' takes 1 argument", tname)
+                                    diag.error(inout diags, "E_SEMA_CALL_ARITY", sp, String.as_str(msg))
+                                    return types.TY_ERROR
+                                }
+                                let arg_node = list_item(pool, arg_start, 0u32)
+                                let ae = pool.a[usize.from(arg_node)]
+                                let at = check_expr(inout ck, pool, prog, ae, tid, inout strings, inout diags)
+                                check_assignable(ck, tid, at, ast.span_of(pool, ae), "'unpack' argument", strings, inout diags)
+                                consume_value_if_affine(inout ck, pool, ae, strings, inout diags)
+                                let fn_fields = Vec.len(ck.out[0usize].types.structs[sp_idx].fields)
+                                var ret_ty = types.TY_UNIT
+                                if fn_fields == 1usize {
+                                    ret_ty = ck.out[0usize].types.structs[sp_idx].fields[0usize].ty
+                                } else if fn_fields > 1usize {
+                                    var elems = Vec.[u32].with_capacity(fn_fields)
+                                    for fi in 0usize..fn_fields {
+                                        Vec.push(inout elems, ck.out[0usize].types.structs[sp_idx].fields[fi].ty)
+                                    }
+                                    ret_ty = types.intern_tuple(inout ck.out[0usize].types, Vec.as_slice(elems))
+                                }
+                                let out_ty = if at == types.TY_NEVER { types.TY_NEVER } else { ret_ty }
+                                set_node(inout ck, expr, out_ty, TGT_LINEAR_UNPACK, tid)
+                                return out_ty
+                            }
+                        }
                         if tk == types.TK_ENUM {
                             return check_enum_variant_call(inout ck, pool, prog, expr, tid, m_sym, arg_start, arg_count, sp, inout strings, inout diags)
                         }
@@ -8815,6 +9058,41 @@ fn check_call_expr(
                 }
                 set_node(inout ck, expr, bt, TGT_TABLE_NEW, bt)
                 return bt
+            }
+            if (bk == types.TK_STRUCT) and (mname == "unpack") {
+                let sp_idx = usize.from(types.payload_of(ck.out[0usize].types, bt))
+                if ck.out[0usize].types.structs[sp_idx].is_linear {
+                    let tname = intern.get(strings, ck.out[0usize].types.structs[sp_idx].name)
+                    let def_mod = ck.out[0usize].types.structs[sp_idx].module_id
+                    if def_mod != ck.cur_mod {
+                        let msg = String.fmt("cannot unpack linear struct '{}' outside its defining module", tname)
+                        diag.error(inout diags, "E_SEMA_PRIVATE_UNPACK", sp, String.as_str(msg))
+                    }
+                    if arg_count != 1u32 {
+                        let msg = String.fmt("'{}.unpack' takes 1 argument", tname)
+                        diag.error(inout diags, "E_SEMA_CALL_ARITY", sp, String.as_str(msg))
+                        return types.TY_ERROR
+                    }
+                    let arg_node = list_item(pool, arg_start, 0u32)
+                    let ae = pool.a[usize.from(arg_node)]
+                    let at = check_expr(inout ck, pool, prog, ae, bt, inout strings, inout diags)
+                    check_assignable(ck, bt, at, ast.span_of(pool, ae), "'unpack' argument", strings, inout diags)
+                    consume_value_if_affine(inout ck, pool, ae, strings, inout diags)
+                    let fn_fields = Vec.len(ck.out[0usize].types.structs[sp_idx].fields)
+                    var ret_ty = types.TY_UNIT
+                    if fn_fields == 1usize {
+                        ret_ty = ck.out[0usize].types.structs[sp_idx].fields[0usize].ty
+                    } else if fn_fields > 1usize {
+                        var elems = Vec.[u32].with_capacity(fn_fields)
+                        for fi in 0usize..fn_fields {
+                            Vec.push(inout elems, ck.out[0usize].types.structs[sp_idx].fields[fi].ty)
+                        }
+                        ret_ty = types.intern_tuple(inout ck.out[0usize].types, Vec.as_slice(elems))
+                    }
+                    let out_ty = if at == types.TY_NEVER { types.TY_NEVER } else { ret_ty }
+                    set_node(inout ck, expr, out_ty, TGT_LINEAR_UNPACK, bt)
+                    return out_ty
+                }
             }
             if bk == types.TK_CAP_HANDLER {
                 let cid = ck.out[0usize].types.cap_handlers[usize.from(types.payload_of(ck.out[0usize].types, bt))].cap_id

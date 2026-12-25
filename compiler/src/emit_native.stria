@@ -4842,10 +4842,58 @@ fn emit_call_expr(
         return true
     }
 
-    // 5. Distinct wrap/unwrap.
+    // 5. Distinct wrap/unwrap and linear struct unpack.
     if (tk == sema.TGT_DISTINCT_NEW) or (tk == sema.TGT_DISTINCT_RAW) {
         let ae = pool.a[usize.from(list_item(pool, s, 0u32))]
         return emit_move_or_expr(inout em, pool, sr, rm, strings, ae, inout diags)
+    }
+    if tk == sema.TGT_LINEAR_UNPACK {
+        let ae = pool.a[usize.from(list_item(pool, s, 0u32))]
+        if !emit_move_or_expr(inout em, pool, sr, rm, strings, ae, inout diags) { return false }
+        let sp_idx = usize.from(types.payload_of(sr.types, target))
+        let fn_fields = Vec.len(sr.types.structs[sp_idx].fields)
+        if fn_fields == 0usize {
+            return true
+        }
+        let src_ptr_slot = alloc_slot(inout em, 8u64, 8u64)
+        x86_64.mov_mr64(inout em.cb, x86_64.RBP, src_ptr_slot, x86_64.RAX)
+        let sl = types.struct_layout_of(sr.types, target)
+        if fn_fields == 1usize {
+            let ft = sr.types.structs[sp_idx].fields[0usize].ty
+            let foff = i32.trunc(sl.fields[0usize].byte_offset)
+            x86_64.mov_rm64(inout em.cb, x86_64.RSI, x86_64.RBP, src_ptr_slot)
+            if foff != 0 {
+                x86_64.lea_rm64(inout em.cb, x86_64.RSI, x86_64.RSI, foff)
+            }
+            if is_aggregate(sr.types, ft) {
+                let fsz = type_size(sr.types, ft)
+                let out_slot = alloc_slot(inout em, fsz, type_align(sr.types, ft))
+                x86_64.lea_rm64(inout em.cb, x86_64.RDI, x86_64.RBP, out_slot)
+                emit_copy_bytes(inout em, x86_64.RDI, x86_64.RSI, fsz)
+                x86_64.lea_rm64(inout em.cb, x86_64.RAX, x86_64.RBP, out_slot)
+            } else {
+                emit_load_from_addr(inout em, sr.types, ft, x86_64.RSI)
+            }
+            return true
+        }
+        let sz = type_size(sr.types, ty)
+        let out_slot = alloc_slot(inout em, sz, type_align(sr.types, ty))
+        x86_64.lea_rm64(inout em.cb, x86_64.RDI, x86_64.RBP, out_slot)
+        emit_zero_bytes(inout em, x86_64.RDI, sz)
+        for fi in 0usize..fn_fields {
+            let ft = sr.types.structs[sp_idx].fields[fi].ty
+            let fsz = type_size(sr.types, ft)
+            let src_off = i32.trunc(sl.fields[fi].byte_offset)
+            let dst_off = i32.trunc(tuple_elem_offset(sr.types, ty, fi))
+            x86_64.mov_rm64(inout em.cb, x86_64.RSI, x86_64.RBP, src_ptr_slot)
+            if src_off != 0 {
+                x86_64.lea_rm64(inout em.cb, x86_64.RSI, x86_64.RSI, src_off)
+            }
+            x86_64.lea_rm64(inout em.cb, x86_64.RDI, x86_64.RBP, out_slot + dst_off)
+            emit_copy_bytes(inout em, x86_64.RDI, x86_64.RSI, fsz)
+        }
+        x86_64.lea_rm64(inout em.cb, x86_64.RAX, x86_64.RBP, out_slot)
+        return true
     }
 
     // 6. Explicit numeric casts: from, trunc, try_from, to_i*_sat, bitcast.

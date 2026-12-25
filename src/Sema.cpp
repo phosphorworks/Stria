@@ -2845,6 +2845,62 @@ private:
         }
     }
 
+    bool containsMutViewImpl(TypeId tid, std::unordered_set<TypeId>& visited) const
+    {
+        if (tid == kErrorType || !visited.insert(tid).second) {
+            return false;
+        }
+        switch (m_out.types.kindOf(tid)) {
+        case TypeKind::ViewSlice:
+            return m_out.types.viewSliceInfo(tid).isMut
+                || containsMutViewImpl(m_out.types.viewSliceInfo(tid).elem, visited);
+        case TypeKind::Struct:
+            for (const auto& f : m_out.types.structInfo(tid).fields) {
+                if (containsMutViewImpl(f.type, visited)) {
+                    return true;
+                }
+            }
+            return false;
+        case TypeKind::Tuple:
+            for (TypeId e : m_out.types.tupleInfo(tid).elems) {
+                if (containsMutViewImpl(e, visited)) {
+                    return true;
+                }
+            }
+            return false;
+        case TypeKind::Array:
+            return containsMutViewImpl(m_out.types.arrayInfo(tid).elem, visited);
+        case TypeKind::Option:
+            return containsMutViewImpl(m_out.types.optionInfo(tid).inner, visited);
+        case TypeKind::Distinct:
+            return containsMutViewImpl(m_out.types.distinctInfo(tid).underlying, visited);
+        case TypeKind::Enum:
+            for (const auto& v : m_out.types.enumInfo(tid).variants) {
+                for (TypeId pt : v.payloads) {
+                    if (containsMutViewImpl(pt, visited)) {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        case TypeKind::ErrorUnion:
+            for (TypeId v : m_out.types.errorUnionInfo(tid).variants) {
+                if (containsMutViewImpl(v, visited)) {
+                    return true;
+                }
+            }
+            return false;
+        default:
+            return false;
+        }
+    }
+
+    bool containsMutView(TypeId tid) const
+    {
+        std::unordered_set<TypeId> visited;
+        return containsMutViewImpl(tid, visited);
+    }
+
     bool containsAnyView(TypeId tid) const
     {
         std::unordered_set<TypeId> visited;
@@ -2900,8 +2956,7 @@ private:
         if (!trackViews && !trackScratch) {
             return;
         }
-        const bool retIsMutSlice =
-            (m_out.types.kindOf(resTy) == TypeKind::ViewSlice && m_out.types.viewSliceInfo(resTy).isMut);
+        const bool retHasMutView = containsMutView(resTy);
         for (uint32_t i = 0; i < argCount; ++i) {
             const NodeId argNode = listItem(argStart, i);
             const NodeId argExpr = m_ast.a[argNode];
@@ -2915,7 +2970,7 @@ private:
                         || m_out.types.isSimdVec(argTy) || m_out.types.kindOf(argTy) == TypeKind::Id
                         || (m_out.types.kindOf(argTy) == TypeKind::Enum && m_out.types.enumInfo(argTy).isOpenExternC));
                 if (!isByValueScalar) {
-                    const auto origs = collectExprBorrowOrigins(argExpr, /*forceMut=*/retIsMutSlice && argInout,
+                    const auto origs = collectExprBorrowOrigins(argExpr, /*forceMut=*/retHasMutView && argInout,
                                                                 /*forceImmut=*/false);
                     if (!origs.empty()) {
                         auto& dst = m_nodeBorrowOrigins[callId];
@@ -6360,7 +6415,8 @@ private:
             : isExplicitIn                  ? ParamMode::InBorrow
                                             : ParamMode::In;
         const bool byPtr = isInoutParam || (isParam && !isMut && isParamPassedByPtr(m_out.types, type, mode));
-        m_out.locals.push_back(LocalInfo{name, type, sp, isMut, isInoutParam, isParam, byPtr});
+        const bool inBorrow = isParam && !isMut && isExplicitIn;
+        m_out.locals.push_back(LocalInfo{name, type, sp, isMut, isInoutParam, isParam, byPtr, inBorrow});
         m_moved.resize(m_out.locals.size(), false);
         m_moved[id] = false;
         m_localScopeDepth.resize(m_out.locals.size(), 0);
@@ -8419,7 +8475,8 @@ private:
                     m_diags.error("E_SEMA_MOVE_FROM_INOUT", m_ast.spans[expr],
                                   "cannot move out of 'inout' parameter '"
                                       + std::string(m_strings.view(m_out.locals[lid].name)) + "'");
-                } else if ((m_out.types.isLinear(m_out.locals[lid].type) || m_out.locals[lid].isPassedByPtr)
+                } else if ((m_out.types.isLinear(m_out.locals[lid].type) || m_out.locals[lid].isPassedByPtr
+                            || m_out.locals[lid].isInBorrow)
                            && m_out.locals[lid].isParam && !m_out.locals[lid].isMut) {
                     m_diags.error("E_SEMA_MOVE_FROM_IN", m_ast.spans[expr],
                                   "cannot move out of borrowed 'in' parameter '"
@@ -11101,6 +11158,7 @@ private:
         const NodeId placeTarget =
             (m_out.nodeTargetKinds[argExpr] == TargetKind::TableColField) ? m_ast.a[m_ast.a[argExpr]] : argExpr;
         const uint32_t lid = checkMutablePlace(placeTarget);
+        std::unordered_set<uint32_t> lidOriginMutLocals;
         if (lid != 0) {
             if (mutRoots.contains(lid) || readRoots.contains(lid)) {
                 m_diags.error("E_SEMA_ALIAS_CONFLICT", m_ast.spans[argNode],
@@ -11110,7 +11168,8 @@ private:
             mutRoots.insert(lid);
             CallArgTracker lidOrigins{m_out.locals.size(), {}, {}, {}, false};
             expandTrackedOrigins(lid, /*asMut=*/true, lidOrigins);
-            for (uint32_t ml : lidOrigins.mutLocals) {
+            lidOriginMutLocals = std::move(lidOrigins.mutLocals);
+            for (uint32_t ml : lidOriginMutLocals) {
                 if (ml != lid && !argMutLocals.contains(ml)) {
                     if (mutRoots.contains(ml) || readRoots.contains(ml)) {
                         m_diags.error("E_SEMA_ALIAS_CONFLICT", m_ast.spans[argNode],
@@ -11134,7 +11193,7 @@ private:
             }
         }
         for (uint32_t other : argLocals) {
-            if (other == lid || argMutLocals.contains(other)) {
+            if (other == lid || argMutLocals.contains(other) || lidOriginMutLocals.contains(other)) {
                 continue;
             }
             if (mutRoots.contains(other)) {
@@ -11147,7 +11206,7 @@ private:
             mutRoots.insert(ml);
         }
         for (uint32_t other : argLocals) {
-            if (other != lid && !argMutLocals.contains(other)) {
+            if (other != lid && !argMutLocals.contains(other) && !lidOriginMutLocals.contains(other)) {
                 readRoots.insert(other);
             }
         }
@@ -11639,6 +11698,7 @@ private:
                 }
                 const uint32_t lid = checkMutablePlace(argExpr);
                 inoutArgLids[i] = lid;
+                std::unordered_set<uint32_t> lidOriginMutLocals;
                 if (lid != 0) {
                     if (mutRoots.contains(lid) || readRoots.contains(lid)) {
                         m_diags.error("E_SEMA_ALIAS_CONFLICT", m_ast.spans[argNode],
@@ -11648,7 +11708,8 @@ private:
                     mutRoots.insert(lid);
                     CallArgTracker lidOrigins{m_out.locals.size(), {}, {}, {}, false};
                     expandTrackedOrigins(lid, /*asMut=*/true, lidOrigins);
-                    for (uint32_t ml : lidOrigins.mutLocals) {
+                    lidOriginMutLocals = std::move(lidOrigins.mutLocals);
+                    for (uint32_t ml : lidOriginMutLocals) {
                         if (ml != lid && !argMutLocals.contains(ml)) {
                             if (mutRoots.contains(ml) || readRoots.contains(ml)) {
                                 m_diags.error("E_SEMA_ALIAS_CONFLICT", m_ast.spans[argNode],
@@ -11673,7 +11734,7 @@ private:
                     mutRoots.insert(ml);
                 }
                 for (uint32_t rl : argLocals) {
-                    if (rl == lid || argMutLocals.contains(rl)) {
+                    if (rl == lid || argMutLocals.contains(rl) || lidOriginMutLocals.contains(rl)) {
                         continue;
                     }
                     if (mutRoots.contains(rl)) {
@@ -11729,14 +11790,16 @@ private:
                     }
                 }
                 const bool borrowByPtr = !paramIsMove && isParamPassedByPtr(m_out.types, at, inferredMode);
-                if (borrowByPtr && at != kNeverType && at != kErrorType && m_ast.kinds[argExpr] == NodeKind::MoveExpr) {
+                if ((inferredMode == ParamMode::InBorrow || borrowByPtr) && at != kNeverType && at != kErrorType
+                    && m_ast.kinds[argExpr] == NodeKind::MoveExpr) {
                     m_diags.error("E_SEMA_MOVE_INTO_IN", m_ast.spans[argExpr],
                                   "cannot 'move' into borrowed 'in' parameter '"
                                       + std::string(m_strings.view(m_ast.names[pNode])) + "'",
                                   "pass the value directly without `move`");
                 }
                 if (paramIsMove
-                    || (!borrowByPtr && !m_out.types.isPlain(at) && !isCopyableView(at) && !m_out.types.isLinear(at))) {
+                    || (!paramIsExplicitIn && !borrowByPtr && !m_out.types.isPlain(at) && !isCopyableView(at)
+                        && !m_out.types.isLinear(at))) {
                     consumeValueIfAffine(argExpr);
                 }
                 if (paramIsMove && at != kNeverType && at != kErrorType && m_out.types.isLinear(at)) {
@@ -15521,6 +15584,7 @@ private:
                                   "cannot take contiguous 'inout' borrow of strided '@layout(std140)' array");
                 }
                 const uint32_t lid = checkMutablePlace(argExpr);
+                std::unordered_set<uint32_t> lidOriginMutLocals;
                 if (lid != 0) {
                     if (mutRoots.contains(lid) || readRoots.contains(lid)) {
                         m_diags.error("E_SEMA_ALIAS_CONFLICT", m_ast.spans[argNode],
@@ -15531,7 +15595,8 @@ private:
                     // If `lid` itself is a borrowed view/slice, mutating it also mutably borrows its owner(s).
                     CallArgTracker lidOrigins{m_out.locals.size(), {}, {}, {}, false};
                     expandTrackedOrigins(lid, /*asMut=*/true, lidOrigins);
-                    for (uint32_t ml : lidOrigins.mutLocals) {
+                    lidOriginMutLocals = std::move(lidOrigins.mutLocals);
+                    for (uint32_t ml : lidOriginMutLocals) {
                         if (ml != lid && !argMutLocals.contains(ml)) {
                             if (mutRoots.contains(ml) || readRoots.contains(ml)) {
                                 m_diags.error("E_SEMA_ALIAS_CONFLICT", m_ast.spans[argNode],
@@ -15565,7 +15630,7 @@ private:
                     mutRoots.insert(ml);
                 }
                 for (uint32_t other : argLocals) {
-                    if (other == lid || argMutLocals.contains(other)) {
+                    if (other == lid || argMutLocals.contains(other) || lidOriginMutLocals.contains(other)) {
                         continue;
                     }
                     if (mutRoots.contains(other)) {
@@ -15619,7 +15684,8 @@ private:
                     }
                 }
                 const bool borrowByPtr = isInMode && isParamPassedByPtr(m_out.types, param.type, param.mode);
-                if (borrowByPtr && at != kNeverType && at != kErrorType && m_ast.kinds[argExpr] == NodeKind::MoveExpr) {
+                if ((param.mode == ParamMode::InBorrow || borrowByPtr) && at != kNeverType && at != kErrorType
+                    && m_ast.kinds[argExpr] == NodeKind::MoveExpr) {
                     m_diags.error("E_SEMA_MOVE_INTO_IN", m_ast.spans[argExpr],
                                   "cannot 'move' into borrowed 'in' parameter '"
                                       + std::string(m_strings.view(param.name)) + "'",
@@ -15629,8 +15695,8 @@ private:
                     checkTempBorrowedInViewReturn(param, argExpr, at);
                 }
                 if (param.mode == ParamMode::Move
-                    || (!borrowByPtr && !m_out.types.isPlain(param.type) && !isCopyableView(param.type)
-                        && !m_out.types.isLinear(param.type))) {
+                    || (param.mode != ParamMode::InBorrow && !borrowByPtr && !m_out.types.isPlain(param.type)
+                        && !isCopyableView(param.type) && !m_out.types.isLinear(param.type))) {
                     consumeValueIfAffine(argExpr);
                 }
                 if (param.mode == ParamMode::Move && at != kNeverType && at != kErrorType

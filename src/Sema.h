@@ -405,6 +405,7 @@ struct LocalInfo
     bool isInoutParam = false;
     bool isParam = false;
     bool isPassedByPtr = false;
+    bool isInBorrow = false;
 };
 
 enum class AtomicOrder : uint8_t {

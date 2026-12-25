@@ -1,0 +1,592 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+module std/ffi/cnode
+
+// Fixed number of node slots per pinned slab chunk.
+pub const CNODE_CHUNK_CAP: usize = 16usize
+
+// Sentinel index for an empty link or free-list terminator.
+pub const CNODE_NONE_SLOT: u32 = 0xFFFF_FFFFu32
+
+// Generation value at which an exhausted slot retires permanently.
+const CNODE_RETIRED_GEN: u32 = 0xFFFF_FFFFu32
+
+// Generational handle referencing a node in a CNodePool.
+@flat @zero_pad
+pub struct NodeId {
+    slot: u32,
+    gen: u32,
+}
+
+// Returns the invalid null node handle.
+pub fn node_id_null() -> NodeId {
+    NodeId.{ slot: 0u32, gen: 0u32 }
+}
+
+// Reports whether a node handle is the null sentinel.
+pub fn node_id_is_null(id: NodeId) -> bool {
+    id.gen == 0u32
+}
+
+// Intrusive doubly-linked list pointers stored inside each pinned node slot.
+@flat @repr(C)
+pub struct CListLink {
+    prev: u32,
+    next: u32,
+    head_id: u32,
+    linked: bool,
+}
+
+// Intrusive doubly-linked list head matching wl_list semantics.
+@flat @repr(C)
+pub struct CListHead {
+    first: u32,
+    last: u32,
+    count: usize,
+    head_id: u32,
+}
+
+// Initializes an empty intrusive list head with an identifying tag.
+pub fn list_head_new(head_id: u32) -> CListHead {
+    CListHead.{
+        first: CNODE_NONE_SLOT,
+        last: CNODE_NONE_SLOT,
+        count: 0usize,
+        head_id: head_id,
+    }
+}
+
+// Returns the number of nodes currently linked into head.
+pub fn list_len(head: CListHead) -> usize {
+    head.count
+}
+
+// Reports whether head has zero linked nodes.
+pub fn list_is_empty(head: CListHead) -> bool {
+    head.count == 0usize
+}
+
+@flat
+struct CNodeSlot[T: Plain] {
+    link: CListLink,
+    gen: u32,
+    alive: bool,
+    next_free: u32,
+    value: Option[T],
+}
+
+// Pinned slab pool storing intrusive C nodes in fixed-capacity chunks.
+// Growing the pool pushes a new heap chunk without relocating existing chunks.
+pub struct CNodePool[T: Plain] {
+    chunks: Vec[Vec[CNodeSlot[T]]],
+    free_head: u32,
+    live_count: usize,
+    total_slots: usize,
+}
+
+// Linear RAII guard for a registered intrusive listener node.
+// Callers consume every ListenerGuard via guard_release or guard_detach.
+pub linear struct ListenerGuard {
+    id: NodeId,
+    head_id: u32,
+}
+
+fn empty_link() -> CListLink {
+    CListLink.{
+        prev: CNODE_NONE_SLOT,
+        next: CNODE_NONE_SLOT,
+        head_id: 0u32,
+        linked: false,
+    }
+}
+
+fn alloc_pinned_chunk[T: Plain](inout pool: CNodePool[T]) needs Alloc {
+    let base_slot = pool.total_slots
+    assert(base_slot <= (usize.from(CNODE_NONE_SLOT) - CNODE_CHUNK_CAP))
+    var chunk = Vec.[CNodeSlot[T]].with_capacity(CNODE_CHUNK_CAP)
+    for i in 0usize..CNODE_CHUNK_CAP {
+        let next_f = if (i + 1usize) < CNODE_CHUNK_CAP {
+            u32.trunc(base_slot + i + 1usize)
+        } else {
+            pool.free_head
+        }
+        Vec.push(
+            inout chunk,
+            CNodeSlot.[T].{
+                link: empty_link(),
+                gen: 1u32,
+                alive: false,
+                next_free: next_f,
+                value: Option.[T].None,
+            },
+        )
+    }
+    Vec.push(inout pool.chunks, move chunk)
+    pool.free_head = u32.trunc(base_slot)
+    pool.total_slots = base_slot + CNODE_CHUNK_CAP
+}
+
+// Creates an empty CNodePool with zero initial chunks.
+pub fn new[T: Plain]() -> CNodePool[T] needs Alloc {
+    CNodePool.[T].{
+        chunks: Vec.[Vec[CNodeSlot[T]]].new(),
+        free_head: CNODE_NONE_SLOT,
+        live_count: 0usize,
+        total_slots: 0usize,
+    }
+}
+
+// Returns the number of currently live nodes in the pool.
+pub fn len[T: Plain](in pool: CNodePool[T]) -> usize {
+    pool.live_count
+}
+
+// Reports whether the pool has zero live nodes.
+pub fn is_empty[T: Plain](in pool: CNodePool[T]) -> bool {
+    pool.live_count == 0usize
+}
+
+// Returns the number of pinned chunks allocated by the pool.
+pub fn chunk_count[T: Plain](in pool: CNodePool[T]) -> usize {
+    Vec.len(pool.chunks)
+}
+
+// Returns the fixed capacity of chunk chunk_idx.
+pub fn chunk_capacity[T: Plain](in pool: CNodePool[T], chunk_idx: usize) -> usize {
+    assert(chunk_idx < Vec.len(pool.chunks))
+    Vec.capacity(pool.chunks[chunk_idx])
+}
+
+// Reports whether id refers to a live node with a matching generation.
+pub fn is_alive[T: Plain](in pool: CNodePool[T], id: NodeId) -> bool {
+    if id.gen == 0u32 {
+        return false
+    }
+    let idx = usize.from(id.slot)
+    if idx >= pool.total_slots {
+        return false
+    }
+    let ci = idx / CNODE_CHUNK_CAP
+    let li = idx % CNODE_CHUNK_CAP
+    let slot = pool.chunks[ci][li]
+    slot.alive and (slot.gen == id.gen)
+}
+
+// Returns the pinned (chunk_index, local_index) coordinates for a live node.
+pub fn slot_coords[T: Plain](in pool: CNodePool[T], id: NodeId) -> Option[(usize, usize)] {
+    if !is_alive(in pool, id) {
+        return Option.[(usize, usize)].None
+    }
+    let idx = usize.from(id.slot)
+    Option.[(usize, usize)].Some((idx / CNODE_CHUNK_CAP, idx % CNODE_CHUNK_CAP))
+}
+
+// Inserts val into a pinned slot and returns its generational NodeId.
+pub fn insert[T: Plain](inout pool: CNodePool[T], val: T) -> NodeId needs Alloc {
+    if pool.free_head == CNODE_NONE_SLOT {
+        alloc_pinned_chunk(inout pool)
+    }
+    let slot_u32 = pool.free_head
+    let idx = usize.from(slot_u32)
+    let ci = idx / CNODE_CHUNK_CAP
+    let li = idx % CNODE_CHUNK_CAP
+    let next_f = pool.chunks[ci][li].next_free
+    let gen = pool.chunks[ci][li].gen
+    pool.free_head = next_f
+    pool.chunks[ci][li].link = empty_link()
+    pool.chunks[ci][li].alive = true
+    pool.chunks[ci][li].next_free = CNODE_NONE_SLOT
+    pool.chunks[ci][li].value = Option.[T].Some(val)
+    pool.live_count = pool.live_count + 1usize
+    NodeId.{ slot: slot_u32, gen: gen }
+}
+
+// Reads the payload stored in a live node, or returns None for stale handles.
+pub fn get[T: Plain](in pool: CNodePool[T], id: NodeId) -> Option[T] {
+    if !is_alive(in pool, id) {
+        return Option.[T].None
+    }
+    let idx = usize.from(id.slot)
+    let ci = idx / CNODE_CHUNK_CAP
+    let li = idx % CNODE_CHUNK_CAP
+    pool.chunks[ci][li].value
+}
+
+// Updates the payload of a live node and returns true on success.
+pub fn set[T: Plain](inout pool: CNodePool[T], id: NodeId, val: T) -> bool {
+    if !is_alive(in pool, id) {
+        return false
+    }
+    let idx = usize.from(id.slot)
+    let ci = idx / CNODE_CHUNK_CAP
+    let li = idx % CNODE_CHUNK_CAP
+    pool.chunks[ci][li].value = Option.[T].Some(val)
+    true
+}
+
+// Reports whether a live node is currently linked into an intrusive list.
+pub fn list_is_linked[T: Plain](in pool: CNodePool[T], id: NodeId) -> bool {
+    if !is_alive(in pool, id) {
+        return false
+    }
+    let idx = usize.from(id.slot)
+    pool.chunks[idx / CNODE_CHUNK_CAP][idx % CNODE_CHUNK_CAP].link.linked
+}
+
+// Links an unlinked live node at the head of an intrusive doubly-linked list.
+pub fn link_head[T: Plain](inout pool: CNodePool[T], inout head: CListHead, id: NodeId) -> bool {
+    if !is_alive(in pool, id) {
+        return false
+    }
+    let idx = usize.from(id.slot)
+    let ci = idx / CNODE_CHUNK_CAP
+    let li = idx % CNODE_CHUNK_CAP
+    if pool.chunks[ci][li].link.linked {
+        return false
+    }
+    let old_first = head.first
+    pool.chunks[ci][li].link = CListLink.{
+        prev: CNODE_NONE_SLOT,
+        next: old_first,
+        head_id: head.head_id,
+        linked: true,
+    }
+    if old_first != CNODE_NONE_SLOT {
+        let fi = usize.from(old_first)
+        pool.chunks[fi / CNODE_CHUNK_CAP][fi % CNODE_CHUNK_CAP].link.prev = id.slot
+    } else {
+        head.last = id.slot
+    }
+    head.first = id.slot
+    head.count = head.count + 1usize
+    true
+}
+
+// Links an unlinked live node at the tail of an intrusive doubly-linked list.
+pub fn link_tail[T: Plain](inout pool: CNodePool[T], inout head: CListHead, id: NodeId) -> bool {
+    if !is_alive(in pool, id) {
+        return false
+    }
+    let idx = usize.from(id.slot)
+    let ci = idx / CNODE_CHUNK_CAP
+    let li = idx % CNODE_CHUNK_CAP
+    if pool.chunks[ci][li].link.linked {
+        return false
+    }
+    let old_last = head.last
+    pool.chunks[ci][li].link = CListLink.{
+        prev: old_last,
+        next: CNODE_NONE_SLOT,
+        head_id: head.head_id,
+        linked: true,
+    }
+    if old_last != CNODE_NONE_SLOT {
+        let oi = usize.from(old_last)
+        pool.chunks[oi / CNODE_CHUNK_CAP][oi % CNODE_CHUNK_CAP].link.next = id.slot
+    } else {
+        head.first = id.slot
+    }
+    head.last = id.slot
+    head.count = head.count + 1usize
+    true
+}
+
+// Unlinks a live node from head in O(1) time. Stale or unlinked handles return false.
+pub fn unlink[T: Plain](inout pool: CNodePool[T], inout head: CListHead, id: NodeId) -> bool {
+    if !is_alive(in pool, id) {
+        return false
+    }
+    let idx = usize.from(id.slot)
+    let ci = idx / CNODE_CHUNK_CAP
+    let li = idx % CNODE_CHUNK_CAP
+    let lnk = pool.chunks[ci][li].link
+    if (!lnk.linked) or (lnk.head_id != head.head_id) {
+        return false
+    }
+    if lnk.prev != CNODE_NONE_SLOT {
+        let pi = usize.from(lnk.prev)
+        pool.chunks[pi / CNODE_CHUNK_CAP][pi % CNODE_CHUNK_CAP].link.next = lnk.next
+    } else {
+        head.first = lnk.next
+    }
+    if lnk.next != CNODE_NONE_SLOT {
+        let ni = usize.from(lnk.next)
+        pool.chunks[ni / CNODE_CHUNK_CAP][ni % CNODE_CHUNK_CAP].link.prev = lnk.prev
+    } else {
+        head.last = lnk.prev
+    }
+    pool.chunks[ci][li].link = empty_link()
+    head.count = head.count - 1usize
+    true
+}
+
+// Removes an unlinked node from the pool and recycles its slot with a higher generation.
+pub fn remove[T: Plain](inout pool: CNodePool[T], id: NodeId) -> bool {
+    if !is_alive(in pool, id) {
+        return false
+    }
+    let idx = usize.from(id.slot)
+    let ci = idx / CNODE_CHUNK_CAP
+    let li = idx % CNODE_CHUNK_CAP
+    assert(!pool.chunks[ci][li].link.linked)
+    pool.chunks[ci][li].alive = false
+    pool.chunks[ci][li].value = Option.[T].None
+    pool.chunks[ci][li].link = empty_link()
+    if pool.chunks[ci][li].gen < CNODE_RETIRED_GEN {
+        pool.chunks[ci][li].gen = pool.chunks[ci][li].gen + 1u32
+        pool.chunks[ci][li].next_free = pool.free_head
+        pool.free_head = id.slot
+    } else {
+        pool.chunks[ci][li].next_free = CNODE_NONE_SLOT
+    }
+    pool.live_count = pool.live_count - 1usize
+    true
+}
+
+// Unlinks a node from head if linked, then removes it from the pool.
+pub fn unlink_and_remove[T: Plain](inout pool: CNodePool[T], inout head: CListHead, id: NodeId) -> bool {
+    if !is_alive(in pool, id) {
+        return false
+    }
+    let _ = unlink(inout pool, inout head, id)
+    remove(inout pool, id)
+}
+
+// Inserts a node into the pool and links it at the tail of head.
+pub fn insert_linked[T: Plain](inout pool: CNodePool[T], inout head: CListHead, val: T) -> NodeId needs Alloc {
+    let id = insert(inout pool, val)
+    let linked = link_tail(inout pool, inout head, id)
+    assert(linked)
+    id
+}
+
+// Walks all nodes currently linked into head in safe wl_list_for_each_safe order.
+// Callbacks may safely unlink or remove the current node or insert new nodes.
+pub fn list_for_each[T: Plain](
+    inout pool: CNodePool[T],
+    inout head: CListHead,
+    on_node: fn mut(inout CNodePool[T], inout CListHead, NodeId, T) needs Alloc
+) -> usize needs Alloc {
+    var cb = on_node
+    var cur = head.first
+    var visited: usize = 0usize
+    loop {
+        if cur == CNODE_NONE_SLOT {
+            break
+        }
+        let idx = usize.from(cur)
+        let ci = idx / CNODE_CHUNK_CAP
+        let li = idx % CNODE_CHUNK_CAP
+        let slot = pool.chunks[ci][li]
+        assert(slot.alive and slot.link.linked and (slot.link.head_id == head.head_id))
+        let id = NodeId.{ slot: cur, gen: slot.gen }
+        let saved_next = slot.link.next
+        let saved_next_id = if saved_next != CNODE_NONE_SLOT {
+            let ni = usize.from(saved_next)
+            NodeId.{ slot: saved_next, gen: pool.chunks[ni / CNODE_CHUNK_CAP][ni % CNODE_CHUNK_CAP].gen }
+        } else {
+            node_id_null()
+        }
+        match slot.value {
+            .Some(v) => {
+                cb(inout pool, inout head, id, v)
+                visited = visited + 1usize
+            },
+            .None => {},
+        }
+        // If the current node stays linked to head, follow its live next pointer.
+        // Otherwise, if saved_next is still alive and linked to head, resume there.
+        if is_alive(in pool, id) {
+            let post_lnk = pool.chunks[ci][li].link
+            if post_lnk.linked and (post_lnk.head_id == head.head_id) {
+                cur = post_lnk.next
+                continue
+            }
+        }
+        if !node_id_is_null(saved_next_id) and is_alive(in pool, saved_next_id) {
+            let ni = usize.from(saved_next_id.slot)
+            let next_lnk = pool.chunks[ni / CNODE_CHUNK_CAP][ni % CNODE_CHUNK_CAP].link
+            if next_lnk.linked and (next_lnk.head_id == head.head_id) {
+                cur = saved_next_id.slot
+                continue
+            }
+        }
+        break
+    }
+    visited
+}
+
+// Inserts a listener node, links it into head, and returns a linear ListenerGuard.
+pub fn register_listener[T: Plain](
+    inout pool: CNodePool[T],
+    inout head: CListHead,
+    val: T,
+) -> ListenerGuard needs Alloc {
+    let id = insert_linked(inout pool, inout head, val)
+    ListenerGuard.{ id: id, head_id: head.head_id }
+}
+
+// Returns the generational NodeId managed by a ListenerGuard.
+pub fn guard_id(in g: ListenerGuard) -> NodeId {
+    g.id
+}
+
+// Consumes a ListenerGuard, unlinks the node from head if linked, and removes it from pool.
+pub fn guard_release[T: Plain](
+    move g: ListenerGuard,
+    inout pool: CNodePool[T],
+    inout head: CListHead,
+) -> bool {
+    let (id, guard_head_id) = ListenerGuard.unpack(move g)
+    assert(guard_head_id == head.head_id)
+    unlink_and_remove(inout pool, inout head, id)
+}
+
+// Consumes a ListenerGuard for an already-unlinked node and removes it from pool.
+pub fn guard_detach[T: Plain](move g: ListenerGuard, inout pool: CNodePool[T]) -> bool {
+    let (id, _guard_head_id) = ListenerGuard.unpack(move g)
+    remove(inout pool, id)
+}
+
+// ============================================================================
+// Inline unit tests
+// ============================================================================
+
+@flat
+struct SimListener {
+    listener_id: u32,
+    tag: u64,
+}
+
+test "cnode pool pinned chunks pointer stability across growth" {
+    var pool = new.[SimListener]()
+    var head = list_head_new(1u32)
+    assert(is_empty(in pool))
+    assert(list_is_empty(head))
+    assert(!is_alive(in pool, node_id_null()))
+
+    // Insert 4 listeners into the first chunk and record their pinned coordinates.
+    let n0 = insert_linked(inout pool, inout head, SimListener.{ listener_id: 1u32, tag: 10u64 })
+    let n1 = insert_linked(inout pool, inout head, SimListener.{ listener_id: 2u32, tag: 20u64 })
+    let n2 = insert_linked(inout pool, inout head, SimListener.{ listener_id: 3u32, tag: 30u64 })
+    let n3 = insert_linked(inout pool, inout head, SimListener.{ listener_id: 4u32, tag: 40u64 })
+    assert(chunk_count(in pool) == 1usize)
+    assert(chunk_capacity(in pool, 0usize) == CNODE_CHUNK_CAP)
+
+    var c0_chunk: usize = 999usize
+    var c0_local: usize = 999usize
+    match slot_coords(in pool, n0) {
+        .Some(coords) => {
+            c0_chunk = coords.0
+            c0_local = coords.1
+        },
+        .None => assert(false),
+    }
+
+    // Grow the pool across 5 chunks (80 additional nodes) to force outer Vec growth.
+    var extra = Vec.[NodeId].with_capacity(80usize)
+    for i in 0u32..80u32 {
+        let id = insert_linked(
+            inout pool,
+            inout head,
+            SimListener.{ listener_id: 100u32 + i, tag: u64.from(i) },
+        )
+        Vec.push(inout extra, id)
+    }
+    assert(chunk_count(in pool) >= 6usize)
+    assert(len(in pool) == 84usize)
+    assert(list_len(head) == 84usize)
+
+    // Verify chunk 0 keeps its fixed capacity and n0 keeps its exact pinned coordinates.
+    assert(chunk_capacity(in pool, 0usize) == CNODE_CHUNK_CAP)
+    match slot_coords(in pool, n0) {
+        .Some(coords) => {
+            assert(coords.0 == c0_chunk)
+            assert(coords.1 == c0_local)
+        },
+        .None => assert(false),
+    }
+
+    // Remove n1 and verify stale handle rejection and generation bump on slot reuse.
+    assert(unlink_and_remove(inout pool, inout head, n1))
+    assert(!unlink_and_remove(inout pool, inout head, n1))
+    assert(!is_alive(in pool, n1))
+    assert(len(in pool) == 83usize)
+    assert(list_len(head) == 83usize)
+
+    let reused = insert(inout pool, SimListener.{ listener_id: 999u32, tag: 999u64 })
+    assert(reused.slot == n1.slot)
+    assert(reused.gen > n1.gen)
+    assert(!is_alive(in pool, n1))
+    assert(is_alive(in pool, reused))
+    assert(!remove(inout pool, n1))
+    assert(is_alive(in pool, reused))
+    assert(remove(inout pool, reused))
+
+    // Trigger intrusive list traversal across all linked nodes after chunk growth.
+    var trigger_count: usize = 0usize
+    var found_n0 = false
+    var found_n2 = false
+    var found_n3 = false
+    let visited = list_for_each(inout pool, inout head, |inout _p, inout _h, id, item| {
+        trigger_count = trigger_count + 1usize
+        if id == n0 { found_n0 = item.tag == 10u64 }
+        if id == n2 { found_n2 = item.tag == 30u64 }
+        if id == n3 { found_n3 = item.tag == 40u64 }
+    })
+    assert(visited == 83usize)
+    assert(trigger_count == 83usize)
+    assert(found_n0 and found_n2 and found_n3)
+
+    // Unlink and remove all remaining nodes cleanly.
+    assert(unlink_and_remove(inout pool, inout head, n0))
+    assert(unlink_and_remove(inout pool, inout head, n2))
+    assert(unlink_and_remove(inout pool, inout head, n3))
+    let en = Vec.len(extra)
+    for i in 0usize..en {
+        assert(unlink_and_remove(inout pool, inout head, extra[i]))
+    }
+    assert(is_empty(in pool))
+    assert(list_is_empty(head))
+}
+
+test "cnode listener guard defer cleanup and unlink during traversal" {
+    var pool = new.[SimListener]()
+    var head = list_head_new(7u32)
+
+    {
+        let g1 = register_listener(inout pool, inout head, SimListener.{ listener_id: 1u32, tag: 101u64 })
+        defer { let _ = guard_release(move g1, inout pool, inout head) }
+
+        let g2 = register_listener(inout pool, inout head, SimListener.{ listener_id: 2u32, tag: 202u64 })
+        defer { let _ = guard_release(move g2, inout pool, inout head) }
+
+        let g3 = register_listener(inout pool, inout head, SimListener.{ listener_id: 3u32, tag: 303u64 })
+        defer { let _ = guard_release(move g3, inout pool, inout head) }
+
+        assert(len(in pool) == 3usize)
+        assert(list_len(head) == 3usize)
+
+        // Listener 2 unlinks and removes itself during traversal.
+        // Listeners 1 and 3 both fire, and defer release of g2 stays idempotent.
+        var tags = Vec.[u64].new()
+        let seen = list_for_each(inout pool, inout head, |inout p, inout h, id, item| {
+            Vec.push(inout tags, item.tag)
+            if item.listener_id == 2u32 {
+                assert(unlink_and_remove(inout p, inout h, id))
+            }
+        })
+        assert(seen == 3usize)
+        assert(Vec.len(tags) == 3usize)
+        assert(tags[0usize] == 101u64)
+        assert(tags[1usize] == 202u64)
+        assert(tags[2usize] == 303u64)
+        assert(list_len(head) == 2usize)
+        assert(len(in pool) == 2usize)
+    }
+
+    // All ListenerGuards run via defer on block exit, leaving an empty list and pool.
+    assert(list_is_empty(head))
+    assert(is_empty(in pool))
+}
