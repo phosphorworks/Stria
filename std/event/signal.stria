@@ -1,0 +1,293 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+module std/event/signal
+
+// Subscriber table backing generational subscription handles.
+pub table SubSlot {
+    tag: u64,
+}
+
+// Generational subscription handle backed by Table and Id.
+pub type SubId = Id[SubSlot]
+
+// Returns the invalid null subscription handle.
+pub fn sub_id_null() -> SubId {
+    Id.[SubSlot].NULL
+}
+
+// Typed signal storing subscribers in a generational table.
+pub struct Signal[E] {
+    slots: Table[SubSlot],
+    order: Vec[SubId],
+    emitting: u32,
+    marker: Vec[E],
+}
+
+// Compacts dead handles from the signal's dispatch order vector.
+pub fn compact_order[E](inout sig: Signal[E]) needs Alloc {
+    let n = Vec.len(sig.order)
+    if n == 0usize {
+        return
+    }
+    var live = Vec.[SubId].with_capacity(Table.len(sig.slots))
+    for i in 0usize..n {
+        let id = sig.order[i]
+        if Table.is_alive(sig.slots, id) {
+            Vec.push(inout live, id)
+        }
+    }
+    sig.order = move live
+}
+
+// Returns a snapshot of currently active subscription handles in dispatch order.
+pub fn snapshot_live_ids[E](in sig: Signal[E]) -> Vec[SubId] needs Alloc {
+    let n = Vec.len(sig.order)
+    var snap = Vec.[SubId].with_capacity(Table.len(sig.slots))
+    for i in 0usize..n {
+        let id = sig.order[i]
+        if Table.is_alive(sig.slots, id) {
+            Vec.push(inout snap, id)
+        }
+    }
+    snap
+}
+
+// Creates an empty Signal with default capacity.
+pub fn new[E]() -> Signal[E] needs Alloc {
+    Signal.[E].{
+        slots: SubSlot.new(8usize),
+        order: Vec.[SubId].new(),
+        emitting: 0u32,
+        marker: Vec.[E].new(),
+    }
+}
+
+// Creates an empty Signal with reserved subscriber capacity.
+pub fn with_capacity[E](capacity: usize) -> Signal[E] needs Alloc {
+    let table_cap = if capacity > 0usize { capacity } else { 1usize }
+    Signal.[E].{
+        slots: SubSlot.new(table_cap),
+        order: Vec.[SubId].with_capacity(capacity),
+        emitting: 0u32,
+        marker: Vec.[E].new(),
+    }
+}
+
+// Registers a subscriber with a user tag and returns its generational SubId.
+pub fn subscribe[E](inout sig: Signal[E], tag: u64) -> SubId needs Alloc {
+    if (sig.emitting == 0u32) and (Vec.len(sig.order) >= 64usize) and (Vec.len(sig.order) > (Table.len(sig.slots) * 2usize)) {
+        compact_order(inout sig)
+    }
+    let id = Table.insert(inout sig.slots, SubSlot.{ tag: tag })
+    Vec.push(inout sig.order, id)
+    id
+}
+
+// Removes a subscriber by SubId. Stale or null handles return false.
+pub fn unsubscribe[E](inout sig: Signal[E], id: SubId) -> bool {
+    Table.remove(inout sig.slots, id)
+}
+
+// Reports whether a subscription handle is currently active.
+pub fn is_subscribed[E](in sig: Signal[E], id: SubId) -> bool {
+    Table.is_alive(sig.slots, id)
+}
+
+// Returns the tag for a live subscriber, or None for stale handles.
+pub fn tag[E](in sig: Signal[E], id: SubId) -> Option[u64] {
+    match Table.get(sig.slots, id) {
+        .Some(row) => Option.[u64].Some(row.tag),
+        .None => Option.[u64].None,
+    }
+}
+
+// Returns the number of live subscribers.
+pub fn len[E](in sig: Signal[E]) -> usize {
+    Table.len(sig.slots)
+}
+
+// Reports whether the signal has zero live subscribers.
+pub fn is_empty[E](in sig: Signal[E]) -> bool {
+    Table.len(sig.slots) == 0usize
+}
+
+// Removes all live subscribers from the signal.
+pub fn clear[E](inout sig: Signal[E]) {
+    let n = Vec.len(sig.order)
+    for i in 0usize..n {
+        let id = sig.order[i]
+        let _ = Table.remove(inout sig.slots, id)
+    }
+    if sig.emitting == 0u32 {
+        Vec.clear(inout sig.order)
+    }
+}
+
+// Dispatches an event to all subscribers active at the start of emit.
+// Callbacks may safely subscribe, unsubscribe, clear, or emit recursively.
+pub fn emit[E](
+    inout sig: Signal[E],
+    in ev: E,
+    on_event: fn mut(inout Signal[E], SubId, u64, in E) needs Alloc
+) -> usize needs Alloc {
+    var cb = on_event
+    let snap = snapshot_live_ids(in sig)
+    sig.emitting = sig.emitting + 1u32
+    var delivered: usize = 0usize
+    let n = Vec.len(snap)
+    for i in 0usize..n {
+        let id = snap[i]
+        match Table.get(sig.slots, id) {
+            .Some(row) => {
+                cb(inout sig, id, row.tag, in ev)
+                delivered = delivered + 1usize
+            },
+            .None => {},
+        }
+    }
+    sig.emitting = sig.emitting - 1u32
+    if (sig.emitting == 0u32) and (Vec.len(sig.order) > (Table.len(sig.slots) * 2usize)) {
+        compact_order(inout sig)
+    }
+    delivered
+}
+
+// Alias for emit.
+pub fn publish[E](
+    inout sig: Signal[E],
+    in ev: E,
+    on_event: fn mut(inout Signal[E], SubId, u64, in E) needs Alloc
+) -> usize needs Alloc {
+    emit(inout sig, in ev, on_event)
+}
+
+test "signal subscribe emit stale unsubscribe and generation reuse" {
+    var sig = with_capacity.[i32](4usize)
+    assert(is_empty(sig))
+    assert(len(sig) == 0usize)
+    assert(!is_subscribed(sig, sub_id_null()))
+    assert(!unsubscribe(inout sig, sub_id_null()))
+
+    let s1 = subscribe(inout sig, 10u64)
+    let s2 = subscribe(inout sig, 20u64)
+    let s3 = subscribe(inout sig, 30u64)
+    assert(!is_empty(sig))
+    assert(len(sig) == 3usize)
+    assert(is_subscribed(sig, s1))
+    assert(is_subscribed(sig, s2))
+    assert(is_subscribed(sig, s3))
+
+    match tag(sig, s2) {
+        .Some(t) => assert(t == 20u64),
+        .None => assert(false),
+    }
+
+    var sum: i64 = 0i64
+    let n1 = emit(inout sig, 5, |inout _s, _id, sub_tag, ev| {
+        sum = sum + (i64.from(sub_tag) * i64.from(ev))
+    })
+    assert(n1 == 3usize)
+    assert(sum == 300i64)
+
+    // Unsubscribe s2 twice to verify idempotence.
+    assert(unsubscribe(inout sig, s2))
+    assert(!unsubscribe(inout sig, s2))
+    assert(!is_subscribed(sig, s2))
+    assert(len(sig) == 2usize)
+    match tag(sig, s2) {
+        .Some(_) => assert(false),
+        .None => {},
+    }
+
+    // Re-subscribe reuses the freed slot with a higher generation.
+    // The stale s2 handle does not affect the new s4 subscriber.
+    let s4 = subscribe(inout sig, 40u64)
+    assert(s4 != s2)
+    assert(!is_subscribed(sig, s2))
+    assert(is_subscribed(sig, s4))
+    assert(!unsubscribe(inout sig, s2))
+    assert(is_subscribed(sig, s4))
+    assert(len(sig) == 3usize)
+
+    var tag_sum: u64 = 0u64
+    let n2 = publish(inout sig, 1, |inout _s, _id, sub_tag, _ev| {
+        tag_sum = tag_sum + sub_tag
+    })
+    assert(n2 == 3usize)
+    assert(tag_sum == 80u64)
+
+    clear(inout sig)
+    assert(is_empty(sig))
+    assert(len(sig) == 0usize)
+    assert(!is_subscribed(sig, s1))
+    assert(!is_subscribed(sig, s3))
+    assert(!is_subscribed(sig, s4))
+}
+
+test "signal unsubscribe and subscribe during emit" {
+    var sig = new.[i32]()
+    let a = subscribe(inout sig, 1u64)
+    let b = subscribe(inout sig, 2u64)
+    let c = subscribe(inout sig, 3u64)
+    let d = subscribe(inout sig, 4u64)
+
+    // Listener a unsubscribes itself and c, then subscribes e, reusing a freed slot.
+    // Listeners b and d still run. Emit skips listener c. Listener e waits for the next emit.
+    var visited = Vec.[u64].new()
+    var sub_e = sub_id_null()
+    let count1 = emit(inout sig, 7, |inout s, id, sub_tag, ev| {
+        assert(ev == 7)
+        Vec.push(inout visited, sub_tag)
+        if id == a {
+            assert(unsubscribe(inout s, a))
+            assert(unsubscribe(inout s, c))
+            sub_e = subscribe(inout s, 5u64)
+        }
+    })
+    assert(count1 == 3usize)
+    assert(Vec.len(visited) == 3usize)
+    assert(visited[0usize] == 1u64)
+    assert(visited[1usize] == 2u64)
+    assert(visited[2usize] == 4u64)
+    assert(!is_subscribed(sig, a))
+    assert(!is_subscribed(sig, c))
+    assert(is_subscribed(sig, b))
+    assert(is_subscribed(sig, d))
+    assert(is_subscribed(sig, sub_e))
+    assert(len(sig) == 3usize)
+
+    // Next emit delivers to b, d, and e only.
+    var visited2 = Vec.[u64].new()
+    let count2 = emit(inout sig, 9, |inout _s, _id, sub_tag, ev| {
+        assert(ev == 9)
+        Vec.push(inout visited2, sub_tag)
+    })
+    assert(count2 == 3usize)
+    assert(Vec.len(visited2) == 3usize)
+    assert(visited2[0usize] == 2u64)
+    assert(visited2[1usize] == 4u64)
+    assert(visited2[2usize] == 5u64)
+
+    // Clear during emit skips remaining entries cleanly.
+    var cleared_visits: usize = 0usize
+    let count3 = emit(inout sig, 11, |inout s, _id, _tag, _ev| {
+        cleared_visits = cleared_visits + 1usize
+        clear(inout s)
+    })
+    assert(count3 == 1usize)
+    assert(cleared_visits == 1usize)
+    assert(is_empty(sig))
+}
+
+test "signal order compacts during subscribe unsubscribe churn without emit" {
+    var sig = new.[i32]()
+    let anchor = subscribe(inout sig, 1u64)
+    for i in 0u64..200u64 {
+        let tmp = subscribe(inout sig, 100u64 + i)
+        assert(unsubscribe(inout sig, tmp))
+    }
+    assert(len(sig) == 1usize)
+    assert(is_subscribed(sig, anchor))
+    assert(Vec.len(sig.order) <= 65usize)
+}
