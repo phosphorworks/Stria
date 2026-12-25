@@ -97,35 +97,6 @@ inline bool readFileBytes(const std::filesystem::path& path, std::string& out)
     return in.good() || in.eof();
 }
 
-inline bool buildSelfHostBinary(const std::filesystem::path& compilerDir, const std::filesystem::path& cPath,
-                                const std::string& cc, const std::filesystem::path& outBin, std::string& errOut)
-{
-    const auto bridgeDir = compilerDir / "src" / "sys";
-    const auto bridgeC = bridgeDir / "os_bridge.c";
-    std::vector<std::string> args = {
-        cc,
-        "-std=c11",
-        "-Wall",
-        "-Wextra",
-        "-Wpedantic",
-        "-Werror",
-        "-O2",
-        "-I" + bridgeDir.string(),
-        cPath.string(),
-        bridgeC.string(),
-        "-o",
-        outBin.string(),
-        "-lm",
-    };
-    addActiveSanitizerFlags(args);
-    const StriaTest::ProcResult res = StriaTest::runCommand(args);
-    if (res.exitCode != 0 || !res.stderrText.empty()) {
-        errOut = res.stderrText;
-        return false;
-    }
-    return true;
-}
-
 inline bool buildStandaloneProgram(const std::filesystem::path& cPath, const std::string& cc,
                                    const std::filesystem::path& outBin, std::string& errOut)
 {
@@ -140,6 +111,34 @@ inline bool buildStandaloneProgram(const std::filesystem::path& cPath, const std
         return false;
     }
     return true;
+}
+
+inline bool buildSelfHostGen2(const std::filesystem::path& workRoot, const std::filesystem::path& projDir,
+                              const std::string& cc, std::filesystem::path& gen2Out, std::string& errOut)
+{
+    const auto bootC = workRoot / "bootstrap.c";
+    const StriaTest::ProcResult bootEmit =
+        StriaTest::runCommand({STRIA_BIN_PATH, "emit-c", projDir.string(), "-o", bootC.string()});
+    if (bootEmit.exitCode != 0 || !bootEmit.stderrText.empty()) {
+        errOut = "bootstrap emit-c failed: " + bootEmit.stderrText;
+        return false;
+    }
+
+    const auto gen1Bin = workRoot / "stria_gen1";
+    if (!buildStandaloneProgram(bootC, cc, gen1Bin, errOut)) {
+        return false;
+    }
+
+    const auto gen1C = workRoot / "gen1.c";
+    const StriaTest::ProcResult gen1Emit =
+        StriaTest::runCommand({gen1Bin.string(), "emit-c", projDir.string(), "-o", gen1C.string()});
+    if (gen1Emit.exitCode != 0 || !gen1Emit.stderrText.empty()) {
+        errOut = "gen1 emit-c failed: " + gen1Emit.stderrText;
+        return false;
+    }
+
+    gen2Out = workRoot / "stria_gen2";
+    return buildStandaloneProgram(gen1C, cc, gen2Out, errOut);
 }
 
 } // namespace StriaSelfHost

@@ -3,57 +3,260 @@
 
 module sys/os
 
-cimport "os_bridge.h" as c
+import std/os/linux as linux
 
-overlay c "os_bridge.h" {
-    struct StriaOsBuf linear;
-    fn stria_os_read_file_open as read_file_open_c(slice(path_len) path) owns error(null);
-    fn stria_os_buf_len as buf_len_c(in buf);
-    fn stria_os_buf_copy as buf_copy_c(in buf, mut_slice(dst_len) dst);
-    fn stria_os_buf_close as buf_close_c(move buf) releases;
-    fn stria_os_write_stdout as write_stdout_c(slice(len) data) error(nonzero);
-    fn stria_os_write_stderr as write_stderr_c(slice(len) data) error(nonzero);
-    fn stria_os_write_file as write_file_c(slice(path_len) path, slice(data_len) data) error(nonzero);
-    fn stria_os_write_executable_file as write_executable_file_c(slice(path_len) path, slice(data_len) data) error(nonzero);
-    fn stria_os_file_exists as file_exists_c(slice(path_len) path);
-    fn stria_os_is_dir as is_dir_c(slice(path_len) path);
-    fn stria_os_get_env_open as get_env_open_c(slice(name_len) name) owns error(null);
-    fn stria_os_exe_path_open as exe_path_open_c() owns error(null);
-    fn stria_os_cwd_open as cwd_open_c() owns error(null);
-    fn stria_os_parse_f64 as parse_f64_c(slice(len) data);
+const MAX_FILE_BYTES: usize = 268435456usize
+const IO_CHUNK_BYTES: usize = 16384usize
+const BIG_WORDS: usize = 128usize
+const MAX_SIG_DIGITS: u32 = 768u32
+
+@flat
+struct IoChunk {
+    bytes: [u8; 16384],
 }
 
-fn buf_to_string(move handle: StriaOsBuf) -> Option[String] needs Alloc {
-    let n = buf_len_c(handle)
-    var out = Vec.[u8].with_capacity(n)
-    if n > 0usize {
-        Vec.resize(inout out, n, 0u8)
-        let copied = buf_copy_c(handle, Vec.as_mut_slice(inout out))
-        if copied != n {
-            buf_close_c(move handle)
-            return Option.[String].None
+@flat
+struct BigUint {
+    words: [u32; 128],
+    len: usize,
+}
+
+fn big_zero() -> BigUint {
+    BigUint.{ ..zeroed }
+}
+
+fn big_from_u32(v: u32) -> BigUint {
+    var b = BigUint.{ ..zeroed }
+    if v != 0u32 {
+        b.words[0usize] = v
+        b.len = 1usize
+    }
+    b
+}
+
+fn big_trim(inout b: BigUint) {
+    loop {
+        if b.len == 0usize {
+            break
+        }
+        if b.words[b.len - 1usize] != 0u32 {
+            break
+        }
+        b.len = b.len - 1usize
+    }
+}
+
+fn big_mul_add_u32(inout b: BigUint, mul: u32, add: u32) {
+    var carry: u64 = u64.from(add)
+    let m64 = u64.from(mul)
+    for i in 0usize..b.len {
+        let prod = (u64.from(b.words[i]) * m64) + carry
+        b.words[i] = u32.trunc(prod & 0xFFFFFFFFu64)
+        carry = prod >> 32u64
+    }
+    if (carry != 0u64) and (b.len < BIG_WORDS) {
+        b.words[b.len] = u32.trunc(carry)
+        b.len = b.len + 1usize
+    }
+    big_trim(inout b)
+}
+
+fn big_mul_pow10(inout b: BigUint, exp10: u32) {
+    var rem = exp10
+    loop {
+        if rem < 9u32 {
+            break
+        }
+        big_mul_add_u32(inout b, 1000000000u32, 0u32)
+        rem = rem - 9u32
+    }
+    var factor: u32 = 1u32
+    for _ in 0u32..rem {
+        factor = factor * 10u32
+    }
+    if factor > 1u32 {
+        big_mul_add_u32(inout b, factor, 0u32)
+    }
+}
+
+fn big_bit_len(in b: BigUint) -> u32 {
+    if b.len == 0usize {
+        return 0u32
+    }
+    var top = b.words[b.len - 1usize]
+    var bits: u32 = 0u32
+    loop {
+        if top == 0u32 {
+            break
+        }
+        top = top >> 1u32
+        bits = bits + 1u32
+    }
+    (u32.trunc(b.len - 1usize) * 32u32) + bits
+}
+
+fn big_shl(inout b: BigUint, shift: u32) {
+    if (b.len == 0usize) or (shift == 0u32) {
+        return
+    }
+    let word_shift = usize.from(shift / 32u32)
+    let bit_shift = shift % 32u32
+    if word_shift >= BIG_WORDS {
+        b = big_zero()
+        return
+    }
+    let old_len = b.len
+    var new_len = old_len + word_shift + (if bit_shift != 0u32 { 1usize } else { 0usize })
+    if new_len > BIG_WORDS {
+        new_len = BIG_WORDS
+    }
+    var i = new_len
+    loop {
+        if i == 0usize {
+            break
+        }
+        i = i - 1usize
+        var v: u32 = 0u32
+        if i >= word_shift {
+            let src_idx = i - word_shift
+            if src_idx < old_len {
+                v = b.words[src_idx] << bit_shift
+            }
+            if (bit_shift != 0u32) and (src_idx > 0usize) and ((src_idx - 1usize) < old_len) {
+                v = v | (b.words[src_idx - 1usize] >> (32u32 - bit_shift))
+            }
+        }
+        b.words[i] = v
+    }
+    b.len = new_len
+    big_trim(inout b)
+}
+
+fn big_shr1(inout b: BigUint) {
+    if b.len == 0usize {
+        return
+    }
+    var carry: u32 = 0u32
+    var i = b.len
+    loop {
+        if i == 0usize {
+            break
+        }
+        i = i - 1usize
+        let w = b.words[i]
+        b.words[i] = (w >> 1u32) | (carry << 31u32)
+        carry = w & 1u32
+    }
+    big_trim(inout b)
+}
+
+fn big_cmp(in a: BigUint, in b: BigUint) -> i32 {
+    if a.len < b.len {
+        return -1
+    }
+    if a.len > b.len {
+        return 1
+    }
+    var i = a.len
+    loop {
+        if i == 0usize {
+            break
+        }
+        i = i - 1usize
+        if a.words[i] < b.words[i] {
+            return -1
+        }
+        if a.words[i] > b.words[i] {
+            return 1
         }
     }
-    buf_close_c(move handle)
-    let s = String.from_str(Vec.as_slice(out))
-    Option.[String].Some(move s)
+    0
+}
+
+fn big_sub(inout a: BigUint, in b: BigUint) {
+    var borrow: u64 = 0u64
+    for i in 0usize..a.len {
+        let av = u64.from(a.words[i])
+        let bv = if i < b.len { u64.from(b.words[i]) } else { 0u64 }
+        let sub = bv + borrow
+        if av >= sub {
+            a.words[i] = u32.trunc(av - sub)
+            borrow = 0u64
+        } else {
+            a.words[i] = u32.trunc((0x100000000u64 + av) - sub)
+            borrow = 1u64
+        }
+    }
+    big_trim(inout a)
+}
+
+fn write_all_fd(fd: i32, data: view [u8]) -> bool {
+    let total = Slice.len(data)
+    var written: usize = 0usize
+    loop {
+        if written >= total {
+            return true
+        }
+        let chunk = Slice.sub(data, written, total)
+        let n = linux.write(fd, chunk)
+        if n <= 0i64 {
+            return false
+        }
+        written = written + usize.trunc(n)
+    }
 }
 
 pub fn read_file(path: Str) -> Option[Vec[u8]] needs Alloc {
-    let handle = read_file_open_c(path) catch |_| {
+    let fd = linux.openat(linux.AT_FDCWD, path, linux.O_RDONLY | linux.O_CLOEXEC, 0u32)
+    if fd < 0 {
         return Option.[Vec[u8]].None
     }
-    let n = buf_len_c(handle)
-    var out = Vec.[u8].with_capacity(n)
-    if n > 0usize {
-        Vec.resize(inout out, n, 0u8)
-        let copied = buf_copy_c(handle, Vec.as_mut_slice(inout out))
-        if copied != n {
-            buf_close_c(move handle)
+    let st = linux.fstat_size_and_mode(fd)
+    if st.0 < 0i64 {
+        let _ = linux.close(fd)
+        return Option.[Vec[u8]].None
+    }
+    let ftype = st.1 & linux.S_IFMT
+    if ftype == linux.S_IFDIR {
+        let _ = linux.close(fd)
+        return Option.[Vec[u8]].None
+    }
+    var init_cap: usize = 4096usize
+    if (ftype == linux.S_IFREG) and (st.0 >= 0i64) {
+        let fsz = u64.trunc(st.0)
+        if fsz > u64.from(MAX_FILE_BYTES) {
+            let _ = linux.close(fd)
             return Option.[Vec[u8]].None
         }
+        let hinted = usize.trunc(fsz)
+        if hinted > init_cap {
+            init_cap = hinted
+        }
     }
-    buf_close_c(move handle)
+
+    var out = Vec.[u8].with_capacity(init_cap)
+    var chunk = IoChunk.{ ..zeroed }
+    var ok = true
+    loop {
+        let nr = linux.read(fd, Slice.as_mut(inout chunk.bytes))
+        if nr < 0i64 {
+            ok = false
+            break
+        }
+        if nr == 0i64 {
+            break
+        }
+        let got = usize.trunc(nr)
+        if (Vec.len(out) + got) > MAX_FILE_BYTES {
+            ok = false
+            break
+        }
+        Vec.extend_from_slice(inout out, Slice.sub(Slice.as_view(chunk.bytes), 0usize, got))
+    }
+    let _ = linux.close(fd)
+    if !ok {
+        return Option.[Vec[u8]].None
+    }
     Option.[Vec[u8]].Some(move out)
 }
 
@@ -69,67 +272,324 @@ pub fn read_file_string(path: Str) -> Option[String] needs Alloc {
 }
 
 pub fn file_exists(path: Str) -> bool {
-    file_exists_c(path) != 0
+    linux.stat_kind(path) == 1
 }
 
 pub fn is_dir(path: Str) -> bool {
-    is_dir_c(path) != 0
+    linux.stat_kind(path) == 2
 }
 
 pub fn get_env(name: Str) -> Option[String] needs Alloc {
-    let handle = get_env_open_c(name) catch |_| {
-        return Option.[String].None
-    }
-    buf_to_string(move handle)
+    linux.read_env(name)
 }
 
 pub fn exe_path() -> Option[String] needs Alloc {
-    let handle = exe_path_open_c() catch |_| {
-        return Option.[String].None
+    var buf_cap: usize = 512usize
+    loop {
+        var buf = Vec.[u8].with_capacity(buf_cap)
+        Vec.resize(inout buf, buf_cap, 0u8)
+        var s = Vec.as_mut_slice(inout buf)
+        let n = linux.readlink_self(inout s)
+        if n < 0i64 {
+            return Option.[String].None
+        }
+        let nu = usize.trunc(n)
+        if nu < buf_cap {
+            let res = String.from_str(Slice.sub(Vec.as_slice(buf), 0usize, nu))
+            return Option.[String].Some(move res)
+        }
+        if buf_cap >= 65536usize {
+            return Option.[String].None
+        }
+        buf_cap = buf_cap * 2usize
     }
-    buf_to_string(move handle)
 }
 
 pub fn cwd() -> Option[String] needs Alloc {
-    let handle = cwd_open_c() catch |_| {
-        return Option.[String].None
+    var buf_cap: usize = 512usize
+    loop {
+        var buf = Vec.[u8].with_capacity(buf_cap)
+        Vec.resize(inout buf, buf_cap, 0u8)
+        var s = Vec.as_mut_slice(inout buf)
+        let n = linux.getcwd(inout s)
+        if n >= 0i64 {
+            let res = String.from_str(Slice.sub(Vec.as_slice(buf), 0usize, usize.trunc(n)))
+            return Option.[String].Some(move res)
+        }
+        // Retry with a larger buffer only on -ERANGE (-34).
+        if (n != -34i64) or (buf_cap >= 65536usize) {
+            return Option.[String].None
+        }
+        buf_cap = buf_cap * 2usize
     }
-    buf_to_string(move handle)
 }
 
 pub fn write_stdout(data: Str) -> bool {
-    write_stdout_c(data) catch |_| {
-        return false
-    }
-    true
+    write_all_fd(1, data)
 }
 
 pub fn write_stderr(data: Str) -> bool {
-    write_stderr_c(data) catch |_| {
-        return false
-    }
-    true
+    write_all_fd(2, data)
 }
 
 pub fn write_file(path: Str, data: Str) -> bool {
-    write_file_c(path, data) catch |_| {
+    let flags = linux.O_WRONLY | linux.O_CREAT | linux.O_TRUNC | linux.O_CLOEXEC
+    let fd = linux.openat(linux.AT_FDCWD, path, flags, 0x1A4u32) // 0644
+    if fd < 0 {
         return false
     }
-    true
+    let ok = write_all_fd(fd, data)
+    let closed = linux.close(fd) == 0
+    ok and closed
 }
 
 pub fn write_executable_file(path: Str, data: view [u8]) -> bool {
-    write_executable_file_c(path, data) catch |_| {
+    let flags = linux.O_WRONLY | linux.O_CREAT | linux.O_TRUNC | linux.O_CLOEXEC
+    let fd = linux.openat(linux.AT_FDCWD, path, flags, 0x1EDu32) // 0755
+    if fd < 0 {
         return false
     }
-    true
+    var ok = write_all_fd(fd, data)
+    if ok {
+        let st = linux.fstat_size_and_mode(fd)
+        if st.0 < 0i64 {
+            ok = false
+        } else {
+            // Mirror umask-filtered read bits onto execute bits so existing files also become executable.
+            let mode = (st.1 & 0x0FFFu32) | ((st.1 & 0x0124u32) >> 2u32)
+            if linux.fchmod(fd, mode) != 0 {
+                ok = false
+            }
+        }
+    }
+    let closed = linux.close(fd) == 0
+    ok and closed
 }
 
+// Parses a decimal floating-point literal into an exact IEEE-754 binary64 value without libc.
 pub fn parse_f64(text: Str) -> f64 {
-    parse_f64_c(text)
+    var end = Slice.len(text)
+    if end == 0usize {
+        return 0.0
+    }
+    var i: usize = 0usize
+    loop {
+        if i >= end {
+            return 0.0
+        }
+        let ch = text[i]
+        if (ch == ' ') or (ch == '\t') or (ch == '\r') or (ch == '\n') {
+            i = i + 1usize
+        } else {
+            break
+        }
+    }
+
+    var neg = false
+    if text[i] == '-' {
+        neg = true
+        i = i + 1usize
+    } else if text[i] == '+' {
+        i = i + 1usize
+    }
+
+    // Strip optional f32 / f64 type suffix.
+    if (end >= (i + 3usize)) and (text[end - 3usize] == 'f') {
+        let a = text[end - 2usize]
+        let b = text[end - 1usize]
+        if ((a == '3') and (b == '2')) or ((a == '6') and (b == '4')) {
+            end = end - 3usize
+        }
+    }
+
+    let sign_bit: u64 = if neg { 0x8000000000000000u64 } else { 0u64 }
+    let inf_bits: u64 = sign_bit | 0x7FF0000000000000u64
+
+    var num = big_zero()
+    var seen_dot = false
+    var seen_nonzero = false
+    var sig_digits: u32 = 0u32
+    var exp10: i64 = 0i64
+    var has_sticky = false
+
+    loop {
+        if i >= end {
+            break
+        }
+        let ch = text[i]
+        if ch == '_' {
+            i = i + 1usize
+            continue
+        }
+        if ch == '.' {
+            if seen_dot {
+                break
+            }
+            seen_dot = true
+            i = i + 1usize
+            continue
+        }
+        if (ch == 'e') or (ch == 'E') {
+            i = i + 1usize
+            var exp_neg = false
+            if (i < end) and (text[i] == '-') {
+                exp_neg = true
+                i = i + 1usize
+            } else if (i < end) and (text[i] == '+') {
+                i = i + 1usize
+            }
+            var exp_mag: i64 = 0i64
+            loop {
+                if i >= end {
+                    break
+                }
+                let ec = text[i]
+                if ec == '_' {
+                    i = i + 1usize
+                    continue
+                }
+                if (ec >= '0') and (ec <= '9') {
+                    if exp_mag < 1000000i64 {
+                        exp_mag = (exp_mag * 10i64) + i64.from(ec - '0')
+                    }
+                    i = i + 1usize
+                } else {
+                    break
+                }
+            }
+            if exp_neg {
+                exp10 = exp10 - exp_mag
+            } else {
+                exp10 = exp10 + exp_mag
+            }
+            break
+        }
+        if (ch >= '0') and (ch <= '9') {
+            let d = u32.from(ch - '0')
+            if (!seen_nonzero) and (d == 0u32) {
+                if seen_dot {
+                    exp10 = exp10 - 1i64
+                }
+            } else {
+                seen_nonzero = true
+                if sig_digits < MAX_SIG_DIGITS {
+                    big_mul_add_u32(inout num, 10u32, d)
+                    sig_digits = sig_digits + 1u32
+                    if seen_dot {
+                        exp10 = exp10 - 1i64
+                    }
+                } else {
+                    if d != 0u32 {
+                        has_sticky = true
+                    }
+                    if !seen_dot {
+                        exp10 = exp10 + 1i64
+                    }
+                }
+            }
+            i = i + 1usize
+        } else {
+            break
+        }
+    }
+
+    if (!seen_nonzero) or (num.len == 0usize) {
+        return bitcast.[f64](sign_bit)
+    }
+
+    let approx_exp10 = exp10 + i64.from(sig_digits) - 1i64
+    if approx_exp10 > 309i64 {
+        return bitcast.[f64](inf_bits)
+    }
+    if approx_exp10 < -325i64 {
+        return bitcast.[f64](sign_bit)
+    }
+
+    var den = big_from_u32(1u32)
+    if exp10 > 0i64 {
+        big_mul_pow10(inout num, u32.trunc(exp10))
+    } else if exp10 < 0i64 {
+        big_mul_pow10(inout den, u32.trunc(-exp10))
+    }
+
+    let bn = big_bit_len(num)
+    let bd = big_bit_len(den)
+    var exp2 = i64.from(bn) - i64.from(bd)
+    var n_cmp = num
+    var d_cmp = den
+    if exp2 > 0i64 {
+        big_shl(inout d_cmp, u32.trunc(exp2))
+    } else if exp2 < 0i64 {
+        big_shl(inout n_cmp, u32.trunc(-exp2))
+    }
+    if big_cmp(n_cmp, d_cmp) < 0 {
+        exp2 = exp2 - 1i64
+    }
+
+    if exp2 > 1023i64 {
+        return bitcast.[f64](inf_bits)
+    }
+    if exp2 < -1075i64 {
+        return bitcast.[f64](sign_bit)
+    }
+
+    var biased_exp: u64 = 0u64
+    var shift: i64 = 0i64
+    if exp2 >= -1022i64 {
+        biased_exp = u64.trunc(exp2 + 1023i64)
+        shift = 52i64 - exp2
+    } else {
+        biased_exp = 0u64
+        shift = 1074i64
+    }
+
+    if shift > 0i64 {
+        big_shl(inout num, u32.trunc(shift))
+    } else if shift < 0i64 {
+        big_shl(inout den, u32.trunc(-shift))
+    }
+
+    var d_shift = den
+    big_shl(inout d_shift, 52u32)
+    var q: u64 = 0u64
+    var bit: i32 = 52
+    loop {
+        if bit < 0 {
+            break
+        }
+        if big_cmp(num, d_shift) >= 0 {
+            big_sub(inout num, d_shift)
+            q = q | (1u64 << u64.from(bit))
+        }
+        big_shr1(inout d_shift)
+        bit = bit - 1
+    }
+
+    big_shl(inout num, 1u32)
+    let cmp_half = big_cmp(num, den)
+    let round_up = (cmp_half > 0) or ((cmp_half == 0) and (has_sticky or ((q & 1u64) != 0u64)))
+    if round_up {
+        q = q + 1u64
+        if biased_exp == 0u64 {
+            if q == 0x0010000000000000u64 {
+                biased_exp = 1u64
+                q = 0u64
+            }
+        } else if q == 0x0020000000000000u64 {
+            q = q >> 1u64
+            biased_exp = biased_exp + 1u64
+            if biased_exp >= 2047u64 {
+                return bitcast.[f64](inf_bits)
+            }
+        }
+    }
+
+    let mant = q & 0x000FFFFFFFFFFFFFu64
+    let bits = sign_bit | (biased_exp << 52u64) | mant
+    bitcast.[f64](bits)
 }
 
-test "os bridge handles empty writes missing files and env" {
+test "pure stria os layer handles files env cwd exe and exact float parsing" {
     assert(write_stdout(""))
     assert(write_stderr(""))
     assert(!file_exists("/nonexistent_stria_selfhost_probe_path_000"))
@@ -150,7 +610,21 @@ test "os bridge handles empty writes missing files and env" {
         .Some(p) => assert(!String.is_empty(p)),
         .None => assert(false),
     }
+    let self_bin = exe_path()
+    match move self_bin {
+        .Some(p) => assert(!String.is_empty(p)),
+        .None => assert(false),
+    }
+    assert(parse_f64("0.0") == 0.0)
+    assert(bitcast.[u64](parse_f64("-0.0")) == 0x8000000000000000u64)
     assert(parse_f64("1_000.5f32") == 1000.5)
+    assert(parse_f64("3.141592653589793") == 3.141592653589793)
+    assert(parse_f64("-9223372036854775808.0") == -9223372036854775808.0)
     assert(parse_f64("1e-310") > 0.0)
+    assert(bitcast.[u64](parse_f64("1e-310")) == bitcast.[u64](1e-310))
     assert(parse_f64("0.0001e310") == 1.0e306)
+    assert(bitcast.[u64](parse_f64("5e-324")) == 1u64)
+    assert(bitcast.[u64](parse_f64("1.0000000000000001110223024625156540423639")) == 0x3ff0000000000001u64)
+    assert(bitcast.[u64](parse_f64("1.00000000000000011102230246251565404236316680908203125")) == 0x3ff0000000000000u64)
+    assert(bitcast.[u64](parse_f64("1.000000000000000111022302462515654042363166809082031251")) == 0x3ff0000000000001u64)
 }

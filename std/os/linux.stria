@@ -10,9 +10,18 @@ pub const SYS_CLOSE: i64 = 3i64
 pub const SYS_FSTAT: i64 = 5i64
 pub const SYS_MMAP: i64 = 9i64
 pub const SYS_MUNMAP: i64 = 11i64
+pub const SYS_RT_SIGACTION: i64 = 13i64
+pub const SYS_IOCTL: i64 = 16i64
+pub const SYS_NANOSLEEP: i64 = 35i64
+pub const SYS_GETPID: i64 = 39i64
+pub const SYS_KILL: i64 = 62i64
+pub const SYS_GETCWD: i64 = 79i64
+pub const SYS_FCHMOD: i64 = 91i64
 pub const SYS_CLOCK_GETTIME: i64 = 228i64
 pub const SYS_EXIT_GROUP: i64 = 231i64
 pub const SYS_OPENAT: i64 = 257i64
+pub const SYS_NEWFSTATAT: i64 = 262i64
+pub const SYS_READLINKAT: i64 = 267i64
 
 // Open and file descriptor flags for Linux x86-64.
 pub const AT_FDCWD: i32 = -100
@@ -21,7 +30,13 @@ pub const O_WRONLY: i32 = 1
 pub const O_RDWR: i32 = 2
 pub const O_CREAT: i32 = 64
 pub const O_TRUNC: i32 = 512
-pub const O_CLOEXEC: i32 = 524288
+pub const O_NOFOLLOW: i32 = 0x20000
+pub const O_CLOEXEC: i32 = 0x80000
+
+// POSIX file mode type mask and values.
+pub const S_IFMT: u32 = 0xF000u32
+pub const S_IFREG: u32 = 0x8000u32
+pub const S_IFDIR: u32 = 0x4000u32
 
 // Memory mapping protection and visibility flags.
 pub const PROT_READ: i32 = 1
@@ -33,6 +48,66 @@ pub const MAP_ANONYMOUS: i32 = 32
 pub const CLOCK_MONOTONIC: i32 = 1
 
 const EINTR_NEG: i64 = -4i64
+const EINVAL_NEG: i64 = -22i64
+const ERANGE_NEG: i64 = -34i64
+const PATH_BUF_CAP: usize = 4096usize
+const MAX_ENVIRON_BYTES: usize = 16777216usize
+
+@flat @align(8)
+struct TimespecBuf {
+    bytes: [u8; 16],
+}
+
+// Linux x86-64 struct stat is 144 bytes aligned to 8 bytes.
+// Field offsets: st_mode (u32) at 24, st_size (i64) at 48.
+@flat @align(8)
+struct StatBuf {
+    bytes: [u8; 144],
+}
+
+@flat
+struct PathBuf {
+    bytes: [u8; 4096],
+}
+
+fn read_le_u32(buf: view [u8], off: usize) -> u32 {
+    u32.from(buf[off]) |
+    (u32.from(buf[off + 1usize]) << 8u32) |
+    (u32.from(buf[off + 2usize]) << 16u32) |
+    (u32.from(buf[off + 3usize]) << 24u32)
+}
+
+fn read_le_i64(buf: view [u8], off: usize) -> i64 {
+    var acc: u64 = 0u64
+    for i in 0usize..8usize {
+        let b = u64.from(buf[off + i])
+        acc = acc | (b << u64.from(i * 8usize))
+    }
+    bitcast.[i64](acc)
+}
+
+fn write_le_i64(inout buf: view mut [u8], off: usize, v: i64) {
+    let u = bitcast.[u64](v)
+    for i in 0usize..8usize {
+        buf[off + i] = u8.trunc((u >> u64.from(i * 8usize)) & 0xFFu64)
+    }
+}
+
+fn copy_path_nul(path: Str, inout dst: PathBuf) -> bool {
+    let n = Slice.len(path)
+    if (n == 0usize) or (n >= PATH_BUF_CAP) {
+        return false
+    }
+    for i in 0usize..n {
+        let b = path[i]
+        if b == 0u8 {
+            return false
+        }
+        dst.bytes[i] = b
+    }
+    dst.bytes[n] = 0u8
+    true
+}
 
 // Writes bytes to a file descriptor and retries on EINTR.
 pub fn write(fd: i32, data: view [u8]) -> i64 {
@@ -64,9 +139,24 @@ pub fn read(fd: i32, buf: view mut [u8]) -> i64 {
     }
 }
 
-// Opens a path relative to dirfd and retries on EINTR.
+// Opens a NUL-terminated path relative to dirfd and retries on EINTR.
 pub fn openat_cstr(dirfd: i32, path: CStr, flags: i32, mode: u32) -> i32 {
     let ptr = Sys.cstr_ptr(path)
+    loop {
+        let r = Sys.syscall4(SYS_OPENAT, i64.from(dirfd), ptr, i64.from(flags), i64.from(mode))
+        if r != EINTR_NEG {
+            return i32.trunc(r)
+        }
+    }
+}
+
+// Opens a Str path relative to dirfd and retries on EINTR.
+pub fn openat(dirfd: i32, path: Str, flags: i32, mode: u32) -> i32 {
+    var pbuf = PathBuf.{ ..zeroed }
+    if !copy_path_nul(path, inout pbuf) {
+        return i32.trunc(EINVAL_NEG)
+    }
+    let ptr = Sys.slice_ptr(Slice.as_view(pbuf.bytes))
     loop {
         let r = Sys.syscall4(SYS_OPENAT, i64.from(dirfd), ptr, i64.from(flags), i64.from(mode))
         if r != EINTR_NEG {
@@ -80,18 +170,201 @@ pub fn close(fd: i32) -> i32 {
     i32.trunc(Sys.syscall1(SYS_CLOSE, i64.from(fd)))
 }
 
-fn read_le_i64(buf: view [u8], off: usize) -> i64 {
-    var acc: u64 = 0u64
-    for i in 0usize..8usize {
-        let b = u64.from(buf[off + i])
-        acc = acc | (b << u64.from(i * 8usize))
+// Classifies a path as missing (0), regular file (1), directory (2), or other (3).
+pub fn stat_kind(path: Str) -> i32 {
+    var pbuf = PathBuf.{ ..zeroed }
+    if !copy_path_nul(path, inout pbuf) {
+        return 0
     }
-    bitcast.[i64](acc)
+    var st = StatBuf.{ ..zeroed }
+    let p_ptr = Sys.slice_ptr(Slice.as_view(pbuf.bytes))
+    let st_ptr = Sys.mut_slice_ptr(Slice.as_mut(inout st.bytes))
+    var rc: i64 = 0i64
+    loop {
+        rc = Sys.syscall4(SYS_NEWFSTATAT, i64.from(AT_FDCWD), p_ptr, st_ptr, 0i64)
+        if rc != EINTR_NEG {
+            break
+        }
+    }
+    if rc < 0i64 {
+        return 0
+    }
+    let mode = read_le_u32(Slice.as_view(st.bytes), 24usize)
+    let ftype = mode & S_IFMT
+    if ftype == S_IFREG {
+        return 1
+    }
+    if ftype == S_IFDIR {
+        return 2
+    }
+    3
 }
 
-@flat @align(8)
-struct TimespecBuf {
-    bytes: [u8; 16],
+// Reads byte size and POSIX mode from an open file descriptor via fstat.
+pub fn fstat_size_and_mode(fd: i32) -> (i64, u32) {
+    var st = StatBuf.{ ..zeroed }
+    let st_ptr = Sys.mut_slice_ptr(Slice.as_mut(inout st.bytes))
+    var rc: i64 = 0i64
+    loop {
+        rc = Sys.syscall2(SYS_FSTAT, i64.from(fd), st_ptr)
+        if rc != EINTR_NEG {
+            break
+        }
+    }
+    if rc < 0i64 {
+        return (rc, 0u32)
+    }
+    let view_st = Slice.as_view(st.bytes)
+    let mode = read_le_u32(view_st, 24usize)
+    let sz = read_le_i64(view_st, 48usize)
+    (sz, mode)
+}
+
+// Writes the current working directory into buf and returns its byte length without NUL.
+pub fn getcwd(inout buf: view mut [u8]) -> i64 {
+    let len = i64.trunc(Slice.len(buf))
+    if len == 0i64 {
+        return ERANGE_NEG
+    }
+    let ptr = Sys.mut_slice_ptr(buf)
+    let r = Sys.syscall2(SYS_GETCWD, ptr, len)
+    if r <= 0i64 {
+        return r
+    }
+    let last = usize.trunc(r - 1i64)
+    if buf[last] == 0u8 {
+        return r - 1i64
+    }
+    r
+}
+
+// Reads the target path of /proc/self/exe into buf and returns the byte count.
+pub fn readlink_self(inout buf: view mut [u8]) -> i64 {
+    let len = i64.trunc(Slice.len(buf))
+    if len == 0i64 {
+        return EINVAL_NEG
+    }
+    let self_exe: CStr = "/proc/self/exe"
+    let p_ptr = Sys.cstr_ptr(self_exe)
+    let b_ptr = Sys.mut_slice_ptr(buf)
+    loop {
+        let r = Sys.syscall4(SYS_READLINKAT, i64.from(AT_FDCWD), p_ptr, b_ptr, len)
+        if r != EINTR_NEG {
+            return r
+        }
+    }
+}
+
+// Updates permissions on an open file descriptor and retries on EINTR.
+pub fn fchmod(fd: i32, mode: u32) -> i32 {
+    loop {
+        let r = Sys.syscall2(SYS_FCHMOD, i64.from(fd), i64.from(mode))
+        if r != EINTR_NEG {
+            return i32.trunc(r)
+        }
+    }
+}
+
+// Issues an ioctl request with a mutable buffer argument and retries on EINTR.
+pub fn ioctl_buf(fd: i32, req: u64, inout buf: view mut [u8]) -> i64 {
+    let ptr = Sys.mut_slice_ptr(buf)
+    let req_i = bitcast.[i64](req)
+    loop {
+        let r = Sys.syscall3(SYS_IOCTL, i64.from(fd), req_i, ptr)
+        if r != EINTR_NEG {
+            return r
+        }
+    }
+}
+
+// Sleeps for at least ns nanoseconds and retries remaining time on EINTR.
+pub fn nanosleep_ns(ns: i64) -> i32 {
+    if ns <= 0i64 {
+        return 0
+    }
+    var req = TimespecBuf.{ ..zeroed }
+    var rem = TimespecBuf.{ ..zeroed }
+    var req_s0 = Slice.as_mut(inout req.bytes)
+    write_le_i64(inout req_s0, 0usize, ns / 1000000000i64)
+    var req_s1 = Slice.as_mut(inout req.bytes)
+    write_le_i64(inout req_s1, 8usize, ns % 1000000000i64)
+    loop {
+        let r = Sys.syscall2(
+            SYS_NANOSLEEP,
+            Sys.slice_ptr(Slice.as_view(req.bytes)),
+            Sys.mut_slice_ptr(Slice.as_mut(inout rem.bytes)),
+        )
+        if r != EINTR_NEG {
+            return i32.trunc(r)
+        }
+        req = rem
+    }
+}
+
+// Reads an environment variable from /proc/self/environ without libc.
+pub fn read_env(name: Str) -> Option[String] needs Alloc {
+    let nlen = Slice.len(name)
+    if nlen == 0usize {
+        return Option.[String].None
+    }
+    for i in 0usize..nlen {
+        let ch = name[i]
+        if (ch == '=') or (ch == 0u8) {
+            return Option.[String].None
+        }
+    }
+    let env_path: CStr = "/proc/self/environ"
+    let fd = openat_cstr(AT_FDCWD, env_path, O_RDONLY | O_CLOEXEC, 0u32)
+    if fd < 0 {
+        return Option.[String].None
+    }
+    var raw = Vec.[u8].with_capacity(4096usize)
+    var chunk = PathBuf.{ ..zeroed }
+    var ok = true
+    loop {
+        let nr = read(fd, Slice.as_mut(inout chunk.bytes))
+        if nr < 0i64 {
+            ok = false
+            break
+        }
+        if nr == 0i64 {
+            break
+        }
+        let got = usize.trunc(nr)
+        if (Vec.len(raw) + got) > MAX_ENVIRON_BYTES {
+            ok = false
+            break
+        }
+        Vec.extend_from_slice(inout raw, Slice.sub(Slice.as_view(chunk.bytes), 0usize, got))
+    }
+    let _ = close(fd)
+    if !ok {
+        return Option.[String].None
+    }
+    let view_raw = Vec.as_slice(raw)
+    let total = Slice.len(view_raw)
+    var pos: usize = 0usize
+    loop {
+        if pos >= total {
+            break
+        }
+        var end = pos
+        loop {
+            if (end >= total) or (view_raw[end] == 0u8) {
+                break
+            }
+            end = end + 1usize
+        }
+        let entry_len = end - pos
+        if (entry_len > nlen) and (view_raw[pos + nlen] == '=') {
+            if Slice.sub(view_raw, pos, pos + nlen) == name {
+                let val = String.from_str(Slice.sub(view_raw, pos + nlen + 1usize, end))
+                return Option.[String].Some(move val)
+            }
+        }
+        pos = end + 1usize
+    }
+    Option.[String].None
 }
 
 // Returns CLOCK_MONOTONIC time in nanoseconds or a negative error number.
@@ -115,10 +388,24 @@ pub fn exit_group(code: i32) -> Never {
     }
 }
 
-test "std os linux clock and zero-length write" {
+test "std os linux wrappers work without libc" {
     let t0 = clock_monotonic_ns()
+    assert(nanosleep_ns(1000i64) == 0)
     let t1 = clock_monotonic_ns()
     assert(t0 > 0i64)
     assert(t1 >= t0)
     assert(write(1, "") == 0i64)
+    assert(stat_kind("/") == 2)
+    assert(stat_kind("/nonexistent_stria_linux_probe_000") == 0)
+    var buf = PathBuf.{ ..zeroed }
+    var s1 = Slice.as_mut(inout buf.bytes)
+    let cwd_n = getcwd(inout s1)
+    assert(cwd_n > 0i64)
+    var s2 = Slice.as_mut(inout buf.bytes)
+    let exe_n = readlink_self(inout s2)
+    assert(exe_n > 0i64)
+    match read_env("STRIA_NONEXISTENT_LINUX_ENV_000") {
+        .Some(_) => assert(false),
+        .None => {},
+    }
 }

@@ -25,7 +25,7 @@ fn print_usage() {
     let _ = os.write_stderr("  stria_selfhost parse <file.stria> [--json]\n")
     let _ = os.write_stderr("  stria_selfhost check-syntax <file1.stria> [file2.stria ...] [--json]\n")
     let _ = os.write_stderr("  stria_selfhost check <file.stria | dir | stria.toml> [--json]\n")
-    let _ = os.write_stderr("  stria_selfhost emit-c <file.stria | dir | stria.toml> [-o <out.c>]\n")
+    let _ = os.write_stderr("  stria_selfhost emit-c <file.stria | dir | stria.toml> [-o <out.c>] [--lib] [--emit-header <out.h>]\n")
     let _ = os.write_stderr("  stria_selfhost build-native <file.stria | dir | stria.toml> -o <out_exe>\n")
     let _ = os.write_stderr("  stria_selfhost query ir <file.stria | dir | stria.toml> [fn_name] [--json]\n")
 }
@@ -239,7 +239,53 @@ fn run_check(target: Str, json_mode: bool) -> i32 needs Alloc {
     if ok and write_ok { 0 } else { 1 }
 }
 
-fn run_emit_c(target: Str, out_path: Str, has_out_path: bool) -> i32 needs Alloc {
+fn file_path_stem(path: Str) -> Str {
+    let n = Slice.len(path)
+    var base_start: usize = 0usize
+    for i in 0usize..n {
+        if (path[i] == 47u8) or (path[i] == 92u8) {
+            base_start = i + 1usize
+        }
+    }
+    let base = Slice.sub(path, base_start, n)
+    let bn = Slice.len(base)
+    var last_dot = bn
+    for i in 0usize..bn {
+        if base[i] == 46u8 {
+            last_dot = i
+        }
+    }
+    if (last_dot > 0usize) and (last_dot < bn) {
+        return Slice.sub(base, 0usize, last_dot)
+    }
+    base
+}
+
+fn derive_export_prefix(in prog: modules.Program) -> String needs Alloc {
+    if prog.has_manifest and (!String.is_empty(prog.manifest_data.package_name)) {
+        return String.from_str(String.as_str(prog.manifest_data.package_name))
+    }
+    let eid = usize.from(prog.entry_module_id)
+    if eid < Vec.len(prog.modules) {
+        if !String.is_empty(prog.modules[eid].path_str) {
+            return String.from_str(String.as_str(prog.modules[eid].path_str))
+        }
+        let stem = file_path_stem(String.as_str(prog.modules[eid].file_path))
+        if Slice.len(stem) > 0usize {
+            return String.from_str(stem)
+        }
+    }
+    String.from_str("stria_lib")
+}
+
+fn run_emit_c(
+    target: Str,
+    out_path: Str,
+    has_out_path: bool,
+    lib_mode: bool,
+    header_path: Str,
+    has_header_path: bool,
+) -> i32 needs Alloc {
     var sm = source.new()
     var strings = intern.new()
     var diags = diag.new()
@@ -247,11 +293,20 @@ fn run_emit_c(target: Str, out_path: Str, has_out_path: bool) -> i32 needs Alloc
 
     let prog = modules.load_program(target, inout sm, inout strings, inout pool, inout diags)
     var c_code = String.new()
+    var header_code = String.new()
     if (!diag.has_errors(diags)) and (prog.entry_module_id != modules.INVALID_MOD) {
         let sr = sema.check_program(inout pool, prog, inout strings, inout diags)
         if !diag.has_errors(diags) {
             let rm = rvsdg.build_and_optimize(pool, strings, sr)
-            c_code = emit_c.emit_program_c11(pool, strings, sr, rm, sm, inout diags)
+            let prefix = derive_export_prefix(prog)
+            if lib_mode {
+                c_code = emit_c.emit_program_c11_lib(pool, strings, sr, rm, sm, String.as_str(prefix), inout diags)
+            } else {
+                c_code = emit_c.emit_program_c11(pool, strings, sr, rm, sm, inout diags)
+            }
+            if has_header_path and (!diag.has_errors(diags)) {
+                header_code = emit_c.emit_program_c_header(strings, sr, String.as_str(prefix))
+            }
         }
     }
 
@@ -259,6 +314,18 @@ fn run_emit_c(target: Str, out_path: Str, has_out_path: bool) -> i32 needs Alloc
         let report = diag.render_human(diags, sm)
         let _ = os.write_stderr(String.as_str(report))
         return 1
+    }
+    if Vec.len(diags.items) > 0usize {
+        let report = diag.render_human(diags, sm)
+        let _ = os.write_stderr(String.as_str(report))
+    }
+
+    if has_header_path {
+        if !os.write_file(header_path, String.as_str(header_code)) {
+            let msg = String.fmt("error: cannot write header file '{}'\n", header_path)
+            let _ = os.write_stderr(String.as_str(msg))
+            return 1
+        }
     }
 
     if has_out_path {
@@ -295,6 +362,10 @@ fn run_build_native(target: Str, out_path: Str) -> i32 needs Alloc {
         let report = diag.render_human(diags, sm)
         let _ = os.write_stderr(String.as_str(report))
         return 1
+    }
+    if Vec.len(diags.items) > 0usize {
+        let report = diag.render_human(diags, sm)
+        let _ = os.write_stderr(String.as_str(report))
     }
 
     if Vec.len(elf_bytes) == 0usize {
@@ -374,6 +445,9 @@ fn main(args: view [Str]) -> i32 needs Alloc {
         var has_target = false
         var out_path = ""
         var has_out = false
+        var lib_mode = false
+        var header_path = ""
+        var has_header = false
         var i: usize = 2usize
         loop {
             if i >= argc { break }
@@ -386,6 +460,25 @@ fn main(args: view [Str]) -> i32 needs Alloc {
                 out_path = args[i + 1usize]
                 has_out = true
                 i = i + 2usize
+            } else if arg == "--lib" {
+                lib_mode = true
+                i = i + 1usize
+            } else if arg == "--emit-header" {
+                if (i + 1usize) >= argc {
+                    let _ = os.write_stderr("error: missing value for '--emit-header'\n")
+                    return 1
+                }
+                header_path = args[i + 1usize]
+                has_header = true
+                i = i + 2usize
+            } else if (Slice.len(arg) >= 14usize) and (Slice.sub(arg, 0usize, 14usize) == "--emit-header=") {
+                header_path = Slice.sub(arg, 14usize, Slice.len(arg))
+                has_header = true
+                i = i + 1usize
+            } else if (Slice.len(arg) > 0usize) and (arg[0usize] == 45u8) {
+                let msg = String.fmt("error: unknown flag '{}'\n", arg)
+                let _ = os.write_stderr(String.as_str(msg))
+                return 1
             } else if !has_target {
                 target = arg
                 has_target = true
@@ -395,11 +488,19 @@ fn main(args: view [Str]) -> i32 needs Alloc {
                 return 1
             }
         }
+        if has_header and (Slice.len(header_path) == 0usize) {
+            let _ = os.write_stderr("error: '--emit-header' requires a non-empty path\n")
+            return 1
+        }
+        if has_header and (!lib_mode) {
+            let _ = os.write_stderr("error: '--emit-header' requires '--lib'\n")
+            return 1
+        }
         if !has_target {
             print_usage()
             return 1
         }
-        return run_emit_c(target, out_path, has_out)
+        return run_emit_c(target, out_path, has_out, lib_mode, header_path, has_header)
     }
     if cmd == "build-native" {
         var target = ""
@@ -412,12 +513,16 @@ fn main(args: view [Str]) -> i32 needs Alloc {
             let arg = args[i]
             if arg == "-o" {
                 if (i + 1usize) >= argc {
-                    print_usage()
+                    let _ = os.write_stderr("error: missing value for '-o'\n")
                     return 1
                 }
                 out_path = args[i + 1usize]
                 has_out = true
                 i = i + 2usize
+            } else if (Slice.len(arg) > 0usize) and (arg[0usize] == 45u8) {
+                let msg = String.fmt("error: unknown flag '{}'\n", arg)
+                let _ = os.write_stderr(String.as_str(msg))
+                return 1
             } else if !has_target {
                 target = arg
                 has_target = true

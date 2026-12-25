@@ -16,7 +16,9 @@
 
 namespace SelfHostSemaDetail {
 
-using StriaSelfHost::buildSelfHostBinary;
+#if defined(__linux__) && defined(__x86_64__)
+
+using StriaSelfHost::buildStandaloneProgram;
 using StriaSelfHost::copyDirExcludingCache;
 using StriaSelfHost::extractJsonUint;
 using StriaTest::ProcResult;
@@ -234,9 +236,11 @@ TEST(SelfHostSemaTest, InlineUnitTestsPassCleanly)
     const StriaTest::TempDirGuard guard(dir);
 
     const auto projDir = guard.path() / "compiler";
+    const auto stdDir = guard.path() / "std";
     std::string copyErr;
     ASSERT_TRUE(copyDirExcludingCache(std::filesystem::path(STRIA_SOURCE_DIR) / "compiler", projDir, copyErr))
         << copyErr;
+    ASSERT_TRUE(copyDirExcludingCache(std::filesystem::path(STRIA_SOURCE_DIR) / "std", stdDir, copyErr)) << copyErr;
 
     const ProcResult res = runCommand({STRIA_BIN_PATH, "test", projDir.string()});
     ASSERT_EQ(res.exitCode, 0) << "stderr:\n" << res.stderrText << "\nstdout:\n" << res.stdoutText;
@@ -264,9 +268,11 @@ TEST(SelfHostSemaTest, SelfChecksCompilerPackageAndRepoExamplesWithStrictC11AndA
     const StriaTest::TempDirGuard guard(dir);
 
     const auto projDir = guard.path() / "compiler";
+    const auto stdDir = guard.path() / "std";
     std::string copyErr;
     ASSERT_TRUE(copyDirExcludingCache(std::filesystem::path(STRIA_SOURCE_DIR) / "compiler", projDir, copyErr))
         << copyErr;
+    ASSERT_TRUE(copyDirExcludingCache(std::filesystem::path(STRIA_SOURCE_DIR) / "std", stdDir, copyErr)) << copyErr;
 
     const auto cPath = guard.path() / "stria_selfhost.c";
     const ProcResult emitRes = runCommand({STRIA_BIN_PATH, "emit-c", projDir.string(), "-o", cPath.string()});
@@ -289,7 +295,7 @@ TEST(SelfHostSemaTest, SelfChecksCompilerPackageAndRepoExamplesWithStrictC11AndA
         const std::string& cc = compilers[i];
         const auto binPath = guard.path() / ("stria_selfhost_" + std::to_string(i));
         std::string buildErr;
-        if (!buildSelfHostBinary(projDir, cPath, cc, binPath, buildErr)) {
+        if (!buildStandaloneProgram(cPath, cc, binPath, buildErr)) {
             ADD_FAILURE() << cc << ":\n" << buildErr;
             continue;
         }
@@ -325,9 +331,11 @@ TEST(SelfHostSemaTest, RejectsSemanticOwnershipCapabilityAndQuarantineErrors)
     const StriaTest::TempDirGuard guard(dir);
 
     const auto projDir = guard.path() / "compiler";
+    const auto stdDir = guard.path() / "std";
     std::string copyErr;
     ASSERT_TRUE(copyDirExcludingCache(std::filesystem::path(STRIA_SOURCE_DIR) / "compiler", projDir, copyErr))
         << copyErr;
+    ASSERT_TRUE(copyDirExcludingCache(std::filesystem::path(STRIA_SOURCE_DIR) / "std", stdDir, copyErr)) << copyErr;
 
     const auto cPath = guard.path() / "stria_selfhost.c";
     const ProcResult emitRes = runCommand({STRIA_BIN_PATH, "emit-c", projDir.string(), "-o", cPath.string()});
@@ -337,7 +345,7 @@ TEST(SelfHostSemaTest, RejectsSemanticOwnershipCapabilityAndQuarantineErrors)
     ASSERT_FALSE(compilers.empty());
     const auto binPath = guard.path() / "stria_selfhost";
     std::string buildErr;
-    ASSERT_TRUE(buildSelfHostBinary(projDir, cPath, compilers[0], binPath, buildErr)) << buildErr;
+    ASSERT_TRUE(buildStandaloneProgram(cPath, compilers[0], binPath, buildErr)) << buildErr;
 
     struct NegCase
     {
@@ -496,5 +504,7 @@ TEST(SelfHostSemaTest, RejectsSemanticOwnershipCapabilityAndQuarantineErrors)
         }
     }
 }
+
+#endif
 
 } // namespace SelfHostSemaDetail

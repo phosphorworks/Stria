@@ -59,7 +59,6 @@ private:
 
 #if defined(__linux__) && defined(__x86_64__)
 
-using StriaSelfHost::buildSelfHostBinary;
 using StriaSelfHost::copyDirExcludingCache;
 using StriaSelfHost::readFileBytes;
 
@@ -146,28 +145,7 @@ bool buildSelfHostGen2(const std::filesystem::path& workRoot, const std::filesys
         errOut = "no host C compiler detected";
         return false;
     }
-
-    const auto bootC = workRoot / "bootstrap.c";
-    const ProcResult bootEmit = runCommand({STRIA_BIN_PATH, "emit-c", projDir.string(), "-o", bootC.string()});
-    if (bootEmit.exitCode != 0 || !bootEmit.stderrText.empty()) {
-        errOut = "bootstrap emit-c failed: " + bootEmit.stderrText;
-        return false;
-    }
-
-    const auto gen1Bin = workRoot / "stria_gen1";
-    if (!buildSelfHostBinary(projDir, bootC, compilers[0], gen1Bin, errOut)) {
-        return false;
-    }
-
-    const auto gen1C = workRoot / "gen1.c";
-    const ProcResult gen1Emit = runCommand({gen1Bin.string(), "emit-c", projDir.string(), "-o", gen1C.string()});
-    if (gen1Emit.exitCode != 0 || !gen1Emit.stderrText.empty()) {
-        errOut = "gen1 emit-c failed: " + gen1Emit.stderrText;
-        return false;
-    }
-
-    gen2Out = workRoot / "stria_gen2";
-    return buildSelfHostBinary(projDir, gen1C, compilers[0], gen2Out, errOut);
+    return StriaSelfHost::buildSelfHostGen2(workRoot, projDir, compilers[0], gen2Out, errOut);
 }
 
 #endif
@@ -392,6 +370,11 @@ TEST(NativeX86BackendTest, StandaloneNativeElf64ProgramsTrapsSyscallsAndDetermin
     EXPECT_NE(cliExtraArg.exitCode, 0);
     EXPECT_FALSE(cliExtraArg.stderrText.empty());
 
+    const ProcResult cliUnknownFlag =
+        runCommand({gen2Bin.string(), "build-native", "--bogus", helloSrc.string(), "-o", helloExe1.string()});
+    EXPECT_NE(cliUnknownFlag.exitCode, 0);
+    EXPECT_FALSE(cliUnknownFlag.stderrText.empty());
+
     // 4. Verify native backend reports E_EMIT_NATIVE on unsupported constructs.
     struct UnsupportedCase
     {
@@ -416,6 +399,12 @@ TEST(NativeX86BackendTest, StandaloneNativeElf64ProgramsTrapsSyscallsAndDetermin
             "unsup_float_match_pat",
             "module unsup_fmatch\nfn main() -> i32 {\n    let x: f64 = 1.0\n"
             "    match x {\n        1.0 => 1,\n        _ => 0,\n    }\n}\n",
+        },
+        {
+            "unsup_table_bit_uint",
+            "module unsup_table_u7\ntable BadTbl { x: u7 }\n"
+            "fn main() -> i32 needs Alloc {\n    var t = BadTbl.new(2usize)\n"
+            "    let _ = Table.insert(inout t, BadTbl.{ x: 3u7 })\n    0\n}\n",
         },
     };
     for (const auto& uc : unsupportedCases) {
@@ -528,7 +517,38 @@ fn run_defer(inout log: String) needs Alloc {
     String.push_str(inout log, "0")
 }
 
+table EarlyRetItems {
+    val: i32,
+    tag: i32,
+}
+
+fn check_table_each_early_return() -> i32 needs Alloc {
+    var tbl = EarlyRetItems.new(4usize)
+    let note = String.from_str("alive")
+    var kept = Vec.[i32].new()
+    let _ = Table.insert(inout tbl, EarlyRetItems.{ val: 10, tag: 1 })
+    let _ = Table.insert(inout tbl, EarlyRetItems.{ val: 20, tag: 2 })
+    let _ = Table.insert(inout tbl, EarlyRetItems.{ val: 30, tag: 3 })
+    let _ = Table.insert(inout tbl, EarlyRetItems.{ val: 40, tag: 4 })
+    Table.each(in tbl.col.val, |_, v| {
+        let scratch = String.from_str("row")
+        assert(String.len(scratch) == 3usize)
+        if v == 20 {
+            return
+        }
+        Vec.push(inout kept, v)
+    })
+    assert(String.as_str(note) == "alive")
+    assert(Table.len(tbl) == 4usize)
+    assert(Vec.len(kept) == 3usize)
+    assert(kept[0usize] == 10)
+    assert(kept[1usize] == 30)
+    assert(kept[2usize] == 40)
+    kept[0usize] + kept[1usize] + kept[2usize]
+}
+
 fn main(args: view [Str]) -> i32 needs Alloc {
+    assert(check_table_each_early_return() == 80)
     // Recursion and >32-byte first aggregate parameter.
     assert(fib(10) == 55)
     let big = Big48.{ a: 1i64, b: 2i64, c: 3i64, d: 4i64, e: 5i64, f: 6i64 }
@@ -821,6 +841,99 @@ fn main(args: view [Str]) -> i32 needs Alloc {
         const ProcResult tr = runCommand({te.string()});
         EXPECT_NE(tr.exitCode, 0) << tc.name << " expected non-zero trap exit";
         EXPECT_NE(tr.stderrText.find(tc.expectedErr), std::string::npos) << tc.name << " stderr:\n" << tr.stderrText;
+    }
+}
+
+TEST(NativeX86BackendTest, NativeSelfHostingFixedPointAndExamples)
+{
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
+    const auto dir = StriaTest::makeUniqueTempDir("stria_native_selfhost");
+    ASSERT_FALSE(dir.empty());
+    const StriaTest::TempDirGuard guard(dir);
+
+    const auto srcRoot = std::filesystem::path(STRIA_SOURCE_DIR);
+    const auto projDir = guard.path() / "compiler";
+    const auto stdDir = guard.path() / "std";
+    std::string copyErr;
+    ASSERT_TRUE(copyDirExcludingCache(srcRoot / "compiler", projDir, copyErr)) << copyErr;
+    ASSERT_TRUE(copyDirExcludingCache(srcRoot / "std", stdDir, copyErr)) << copyErr;
+
+    std::filesystem::path gen2Bin;
+    std::string buildErr;
+    ASSERT_TRUE(buildSelfHostGen2(guard.path(), projDir, gen2Bin, buildErr)) << buildErr;
+
+    const auto native1 = guard.path() / "stria_native1";
+    const auto native2 = guard.path() / "stria_native2";
+    const auto native3 = guard.path() / "stria_native3";
+    {
+        const ScopedEnvValue emptyPath("PATH", "");
+
+        const ProcResult r1 = runCommand({gen2Bin.string(), "build-native", projDir.string(), "-o", native1.string()});
+        ASSERT_EQ(r1.exitCode, 0) << "stria_native1 build-native stderr:\n" << r1.stderrText;
+        EXPECT_TRUE(r1.stderrText.empty()) << r1.stderrText;
+
+        const ProcResult r2 = runCommand({native1.string(), "build-native", projDir.string(), "-o", native2.string()});
+        ASSERT_EQ(r2.exitCode, 0) << "stria_native2 build-native stderr:\n" << r2.stderrText;
+        EXPECT_TRUE(r2.stderrText.empty()) << r2.stderrText;
+
+        const ProcResult r3 = runCommand({native2.string(), "build-native", projDir.string(), "-o", native3.string()});
+        ASSERT_EQ(r3.exitCode, 0) << "stria_native3 build-native stderr:\n" << r3.stderrText;
+        EXPECT_TRUE(r3.stderrText.empty()) << r3.stderrText;
+    }
+
+    std::string bytes1;
+    std::string bytes2;
+    std::string bytes3;
+    ASSERT_NO_FATAL_FAILURE(verifyStaticX86_64Elf64(native1, bytes1));
+    ASSERT_NO_FATAL_FAILURE(verifyStaticX86_64Elf64(native2, bytes2));
+    ASSERT_NO_FATAL_FAILURE(verifyStaticX86_64Elf64(native3, bytes3));
+    EXPECT_EQ(bytes2.size(), bytes3.size());
+    EXPECT_EQ(bytes2, bytes3);
+
+    // Run native compiler self-check in JSON mode on its own sources.
+    const ProcResult chk = runCommand({native2.string(), "check", "--json", projDir.string()});
+    EXPECT_EQ(chk.exitCode, 0) << "stdout:\n" << chk.stdoutText << "\nstderr:\n" << chk.stderrText;
+    EXPECT_TRUE(chk.stderrText.empty()) << chk.stderrText;
+    EXPECT_NE(chk.stdoutText.find("\"ok\":true"), std::string::npos) << chk.stdoutText;
+    EXPECT_NE(chk.stdoutText.find("\"diagnostics\":[]"), std::string::npos) << chk.stdoutText;
+
+    // Build and execute repo examples natively with PATH cleared.
+    struct ExampleCase
+    {
+        const char* relPath;
+        const char* outName;
+        std::vector<std::string> args;
+        const char* expectedStdout;
+    };
+    const ExampleCase examples[] = {
+        {"hello.stria", "ex_hello", {}, "hello from Stria\n35\n"},
+        {"particles.stria", "ex_particles", {}, "18\n16\n4\n255\n0\n"},
+        {"containers_arena.stria", "ex_containers_arena", {"native"}, "cooled=8,23\n[job-native: count=3 total=55]\n"},
+    };
+    for (const auto& ex : examples) {
+        const auto exSrc = srcRoot / "examples" / ex.relPath;
+        const auto exBin = guard.path() / ex.outName;
+        ProcResult b;
+        {
+            const ScopedEnvValue emptyPath("PATH", "");
+            b = runCommand({native2.string(), "build-native", exSrc.string(), "-o", exBin.string()});
+        }
+        EXPECT_EQ(b.exitCode, 0) << ex.relPath << " stderr:\n" << b.stderrText;
+        EXPECT_TRUE(b.stderrText.empty()) << ex.relPath << " stderr:\n" << b.stderrText;
+        if (b.exitCode != 0) {
+            continue;
+        }
+        std::string exBytes;
+        verifyStaticX86_64Elf64(exBin, exBytes);
+        if (HasFatalFailure()) {
+            continue;
+        }
+        std::vector<std::string> cmd = {exBin.string()};
+        cmd.insert(cmd.end(), ex.args.begin(), ex.args.end());
+        const ProcResult run = runCommand(cmd);
+        EXPECT_EQ(run.exitCode, 0) << ex.relPath << " stderr:\n" << run.stderrText;
+        EXPECT_TRUE(run.stderrText.empty()) << ex.relPath << " stderr:\n" << run.stderrText;
+        EXPECT_EQ(run.stdoutText, ex.expectedStdout) << ex.relPath;
     }
 }
 
