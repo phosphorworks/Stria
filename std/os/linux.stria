@@ -1,0 +1,124 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+module std/os/linux
+
+// Linux x86-64 system call numbers.
+pub const SYS_READ: i64 = 0i64
+pub const SYS_WRITE: i64 = 1i64
+pub const SYS_CLOSE: i64 = 3i64
+pub const SYS_FSTAT: i64 = 5i64
+pub const SYS_MMAP: i64 = 9i64
+pub const SYS_MUNMAP: i64 = 11i64
+pub const SYS_CLOCK_GETTIME: i64 = 228i64
+pub const SYS_EXIT_GROUP: i64 = 231i64
+pub const SYS_OPENAT: i64 = 257i64
+
+// Open and file descriptor flags for Linux x86-64.
+pub const AT_FDCWD: i32 = -100
+pub const O_RDONLY: i32 = 0
+pub const O_WRONLY: i32 = 1
+pub const O_RDWR: i32 = 2
+pub const O_CREAT: i32 = 64
+pub const O_TRUNC: i32 = 512
+pub const O_CLOEXEC: i32 = 524288
+
+// Memory mapping protection and visibility flags.
+pub const PROT_READ: i32 = 1
+pub const PROT_WRITE: i32 = 2
+pub const MAP_PRIVATE: i32 = 2
+pub const MAP_ANONYMOUS: i32 = 32
+
+// POSIX clock identifier for monotonic nanoseconds.
+pub const CLOCK_MONOTONIC: i32 = 1
+
+const EINTR_NEG: i64 = -4i64
+
+// Writes bytes to a file descriptor and retries on EINTR.
+pub fn write(fd: i32, data: view [u8]) -> i64 {
+    let len = i64.trunc(Slice.len(data))
+    if len == 0i64 {
+        return 0i64
+    }
+    let ptr = Sys.slice_ptr(data)
+    loop {
+        let r = Sys.syscall3(SYS_WRITE, i64.from(fd), ptr, len)
+        if r != EINTR_NEG {
+            return r
+        }
+    }
+}
+
+// Reads bytes from a file descriptor into buf and retries on EINTR.
+pub fn read(fd: i32, buf: view mut [u8]) -> i64 {
+    let len = i64.trunc(Slice.len(buf))
+    if len == 0i64 {
+        return 0i64
+    }
+    let ptr = Sys.mut_slice_ptr(buf)
+    loop {
+        let r = Sys.syscall3(SYS_READ, i64.from(fd), ptr, len)
+        if r != EINTR_NEG {
+            return r
+        }
+    }
+}
+
+// Opens a path relative to dirfd and retries on EINTR.
+pub fn openat_cstr(dirfd: i32, path: CStr, flags: i32, mode: u32) -> i32 {
+    let ptr = Sys.cstr_ptr(path)
+    loop {
+        let r = Sys.syscall4(SYS_OPENAT, i64.from(dirfd), ptr, i64.from(flags), i64.from(mode))
+        if r != EINTR_NEG {
+            return i32.trunc(r)
+        }
+    }
+}
+
+// Closes a file descriptor and returns 0 or a negative error number.
+pub fn close(fd: i32) -> i32 {
+    i32.trunc(Sys.syscall1(SYS_CLOSE, i64.from(fd)))
+}
+
+fn read_le_i64(buf: view [u8], off: usize) -> i64 {
+    var acc: u64 = 0u64
+    for i in 0usize..8usize {
+        let b = u64.from(buf[off + i])
+        acc = acc | (b << u64.from(i * 8usize))
+    }
+    bitcast.[i64](acc)
+}
+
+@flat @align(8)
+struct TimespecBuf {
+    bytes: [u8; 16],
+}
+
+// Returns CLOCK_MONOTONIC time in nanoseconds or a negative error number.
+pub fn clock_monotonic_ns() -> i64 {
+    var ts = TimespecBuf.{ ..zeroed }
+    let ptr = Sys.mut_slice_ptr(Slice.as_mut(inout ts.bytes))
+    let rc = Sys.syscall2(SYS_CLOCK_GETTIME, i64.from(CLOCK_MONOTONIC), ptr)
+    if rc < 0i64 {
+        return rc
+    }
+    let view_ts = Slice.as_view(ts.bytes)
+    let sec = read_le_i64(view_ts, 0usize)
+    let nsec = read_le_i64(view_ts, 8usize)
+    (sec *% 1000000000i64) +% nsec
+}
+
+// Terminates all threads in the process with exit code.
+pub fn exit_group(code: i32) -> Never {
+    loop {
+        let _ = Sys.syscall1(SYS_EXIT_GROUP, i64.from(code))
+    }
+}
+
+test "std os linux clock and zero-length write" {
+    let t0 = clock_monotonic_ns()
+    let t1 = clock_monotonic_ns()
+    assert(t0 > 0i64)
+    assert(t1 >= t0)
+    assert(write(1, "") == 0i64)
+}

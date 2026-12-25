@@ -236,6 +236,8 @@ TypeId lookupPrimitiveType(std::string_view name)
 {
     if (name == "bool")
         return kBoolType;
+    if (name == "Never")
+        return kNeverType;
     if (name == "i8")
         return kI8Type;
     if (name == "i16")
@@ -1631,6 +1633,23 @@ private:
         const std::string modName = (modId < m_modules.size()) ? m_modules[modId].pathStr : std::string{};
         m_diags.error("E_SEMA_FFI_QUARANTINE", sp, std::string(construct) + " is forbidden in module '" + modName + "'",
                       "add this module to `[package] ffi_modules` in stria.toml");
+        return false;
+    }
+
+    bool checkSysIntrinsicAccess(uint32_t modId, Span sp, std::string_view construct)
+    {
+        if (modId < m_modules.size()) {
+            const auto& env = m_modules[modId];
+            if (env.isStd && env.pathStr == "std/os/linux") {
+                return true;
+            }
+            if (m_hasManifest && !env.isStd && isFfiAllowedInModule(modId)) {
+                return true;
+            }
+        }
+        const std::string modName = (modId < m_modules.size()) ? m_modules[modId].pathStr : std::string{};
+        m_diags.error("E_SEMA_FFI_QUARANTINE", sp, std::string(construct) + " is forbidden in module '" + modName + "'",
+                      "use `std/os/linux` or add this module to `[package] ffi_modules` in stria.toml");
         return false;
     }
 
@@ -8674,7 +8693,7 @@ private:
                 || sv == "Slice" || sv == "ErrorTrace" || sv == "vec" || sv == "Atomic" || sv == "WeakLock"
                 || sv == "Scope" || sv == "Task" || sv == "CPtr" || sv == "CError" || sv == "CppError" || sv == "Vec"
                 || sv == "String" || sv == "BumpArena" || sv == "TempVec" || sv == "TempStr" || sv == "Id"
-                || sv == "fmt" || sv == "Kernel" || lookupBuiltinCap(sv) != kInvalidCap
+                || sv == "fmt" || sv == "Kernel" || sv == "Sys" || lookupBuiltinCap(sv) != kInvalidCap
                 || resolveBuiltinTypeName(sv) != kErrorType) {
                 m_diags.error("E_SEMA_NOT_A_VALUE", m_ast.spans[id],
                               "'" + std::string(sv) + "' is a type, module or function, not a value");
@@ -14886,6 +14905,88 @@ private:
                         setNode(id, res, ftk, primTarget);
                         return res;
                     }
+                }
+
+                if (qname == "Sys") {
+                    if (m_inKernel) {
+                        m_diags.error("E_SEMA_KERNEL_UNSUPPORTED_CALL", m_ast.spans[id],
+                                      "'Sys." + std::string(mname) + "' is not allowed inside @kernel");
+                    }
+                    (void)checkSysIntrinsicAccess(m_curMod, m_ast.spans[id], "'Sys." + std::string(mname) + "'");
+                    m_out.usesSyscall = true;
+                    for (uint32_t i = 0; i < c; ++i) {
+                        const NodeId arg = listItem(s, i);
+                        if ((m_ast.flags[arg] & kFlagInout) != 0) {
+                            m_diags.error("E_SEMA_INOUT_UNEXPECTED", m_ast.spans[arg],
+                                          "'Sys." + std::string(mname) + "' argument cannot be 'inout'");
+                        }
+                    }
+                    if (mname.size() == 8 && mname.starts_with("syscall") && mname[7] >= '0' && mname[7] <= '6') {
+                        const uint32_t arity = static_cast<uint32_t>(mname[7] - '0');
+                        const uint32_t expectedArgs = arity + 1U;
+                        if (c != expectedArgs) {
+                            m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[id],
+                                          "'Sys." + std::string(mname) + "' takes " + std::to_string(expectedArgs)
+                                              + " arguments");
+                            return kI64Type;
+                        }
+                        bool diverged = false;
+                        for (uint32_t i = 0; i < c; ++i) {
+                            const NodeId arg = listItem(s, i);
+                            const TypeId at = checkExpr(m_ast.a[arg], kI64Type);
+                            if (at == kNeverType) {
+                                diverged = true;
+                            } else {
+                                checkAssignable(kI64Type, at, m_ast.spans[arg], "'Sys." + std::string(mname) + "'");
+                            }
+                        }
+                        const TypeId res = diverged ? kNeverType : kI64Type;
+                        setNode(id, res, TargetKind::SysSyscall, arity);
+                        return res;
+                    }
+                    if (mname == "slice_ptr" || mname == "mut_slice_ptr") {
+                        const bool needMut = (mname == "mut_slice_ptr");
+                        if (c != 1) {
+                            m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[id],
+                                          "'Sys." + std::string(mname) + "' takes 1 argument");
+                            return kI64Type;
+                        }
+                        const NodeId arg = listItem(s, 0);
+                        const TypeId expTy = needMut ? m_out.types.internViewSlice(kU8Type, true) : kStrType;
+                        const TypeId at = checkExpr(m_ast.a[arg], expTy);
+                        if (at != kErrorType && at != kNeverType) {
+                            const bool isStr = (at == kStrType);
+                            const bool isU8Slice = (m_out.types.kindOf(at) == TypeKind::ViewSlice
+                                                    && m_out.types.viewSliceInfo(at).elem == kU8Type);
+                            const bool isMutU8Slice = isU8Slice && m_out.types.viewSliceInfo(at).isMut;
+                            if (needMut ? !isMutU8Slice : (!isStr && !isU8Slice)) {
+                                m_diags.error("E_SEMA_TYPE_MISMATCH", m_ast.spans[arg],
+                                              "'Sys." + std::string(mname) + "' expects "
+                                                  + std::string(needMut ? "`view mut [u8]`" : "`view [u8]`") + ", got '"
+                                                  + m_out.types.format(at, m_strings) + "'");
+                            }
+                        }
+                        const TypeId res = (at == kNeverType) ? kNeverType : kI64Type;
+                        setNode(id, res, needMut ? TargetKind::SysMutSlicePtr : TargetKind::SysSlicePtr, 0);
+                        return res;
+                    }
+                    if (mname == "cstr_ptr") {
+                        if (c != 1) {
+                            m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[id], "'Sys.cstr_ptr' takes 1 argument");
+                            return kI64Type;
+                        }
+                        const NodeId arg = listItem(s, 0);
+                        const TypeId at = checkExpr(m_ast.a[arg], kCStrType);
+                        if (at != kErrorType && at != kNeverType) {
+                            checkAssignable(kCStrType, at, m_ast.spans[arg], "'Sys.cstr_ptr'");
+                        }
+                        const TypeId res = (at == kNeverType) ? kNeverType : kI64Type;
+                        setNode(id, res, TargetKind::SysCStrPtr, 0);
+                        return res;
+                    }
+                    m_diags.error("E_SEMA_UNKNOWN_METHOD", m_ast.spans[id],
+                                  "unknown Sys intrinsic 'Sys." + std::string(mname) + "'");
+                    return kErrorType;
                 }
 
                 if (qname == "CPtr" && mname == "is_null") {

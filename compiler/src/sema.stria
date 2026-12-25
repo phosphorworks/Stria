@@ -118,6 +118,10 @@ pub const TGT_CONST_PARAM: u8 = 98u8
 pub const TGT_SIMD_LANE: u8 = 99u8
 pub const TGT_KERNEL_DISPATCH_CPU: u8 = 100u8
 pub const TGT_KERNEL_SPIRV: u8 = 101u8
+pub const TGT_SYS_SYSCALL: u8 = 102u8
+pub const TGT_SYS_SLICE_PTR: u8 = 103u8
+pub const TGT_SYS_MUT_SLICE_PTR: u8 = 104u8
+pub const TGT_SYS_CSTR_PTR: u8 = 105u8
 
 // Kernel parameter binding kinds.
 pub const KPARAM_GLOBAL_ID_VEC3: u8 = 0u8
@@ -415,6 +419,7 @@ pub struct SemaResult {
     c_error_type: u32,
     entry_module_id: u32,
     entry_main_fn_idx: u32,
+    uses_syscall: bool,
 }
 
 fn empty_const_val() -> ConstVal {
@@ -485,6 +490,7 @@ fn make_sema_result(node_count: usize, entry_mod: u32) -> SemaResult needs Alloc
         c_error_type: types.TY_ERROR,
         entry_module_id: entry_mod,
         entry_main_fn_idx: INVALID_INDEX,
+        uses_syscall: false,
     }
 }
 
@@ -860,6 +866,38 @@ fn check_ffi_quarantine(
         sp,
         String.as_str(msg),
         "add this module to [package] ffi_modules in stria.toml",
+    )
+    false
+}
+
+fn check_sys_intrinsic_access(
+    in prog: modules.Program,
+    mod_id: u32,
+    sp: source.Span,
+    construct: Str,
+    inout diags: diag.DiagBag,
+) -> bool needs Alloc {
+    if usize.from(mod_id) < Vec.len(prog.modules) {
+        let mi = usize.from(mod_id)
+        if prog.modules[mi].is_std and (String.as_str(prog.modules[mi].path_str) == "std/os/linux") {
+            return true
+        }
+        if prog.has_manifest and (!prog.modules[mi].is_std) and prog.modules[mi].package_ffi_allowed {
+            return true
+        }
+    }
+    let mod_name = if usize.from(mod_id) < Vec.len(prog.modules) {
+        String.as_str(prog.modules[usize.from(mod_id)].path_str)
+    } else {
+        ""
+    }
+    let msg = String.fmt("{} is forbidden in module '{}'", construct, mod_name)
+    diag.error_with_hint(
+        inout diags,
+        "E_SEMA_FFI_QUARANTINE",
+        sp,
+        String.as_str(msg),
+        "use std/os/linux or add this module to [package] ffi_modules in stria.toml",
     )
     false
 }
@@ -5903,6 +5941,11 @@ fn check_ident_expr(
     }
 
     let name_str = intern.get(strings, sym)
+    if name_str == "Sys" {
+        diag.error(inout diags, "E_SEMA_NOT_A_VALUE", sp, "'Sys' is a namespace, not a value")
+        set_node_ty(inout ck, expr, types.TY_ERROR)
+        return types.TY_ERROR
+    }
     let bty = resolve_builtin_type_name(inout ck, name_str)
     if bty != types.TY_ERROR {
         set_node(inout ck, expr, bty, TGT_TYPE_NAME, bty)
@@ -8658,9 +8701,10 @@ fn check_call_expr(
             if bname == "vec" {
                 return check_simd_vec_ns_builtin(inout ck, pool, prog, expr, mname, arg_start, arg_count, sp, inout strings, inout diags)
             }
-            // Atomic.* / WeakLock.new / Scope.spawn / Task.join / CPtr.* / Kernel.* / Clock.* / Rng.*
+            // Atomic.* / WeakLock.new / Scope.spawn / Task.join / CPtr.* / Kernel.* / Clock.* / Rng.* / Sys.*
             if (bname == "Atomic") or (bname == "WeakLock") or (bname == "Scope") or (bname == "Task") or
-                (bname == "CPtr") or (bname == "Kernel") or (bname == "ErrorTrace") or (bname == "Clock") or (bname == "Rng") {
+                (bname == "CPtr") or (bname == "Kernel") or (bname == "ErrorTrace") or (bname == "Clock") or
+                (bname == "Rng") or (bname == "Sys") {
                 return check_runtime_ns_builtin(inout ck, pool, prog, expr, bname, mname, arg_start, arg_count, sp, inout strings, inout diags)
             }
 
@@ -9801,6 +9845,94 @@ fn check_runtime_ns_builtin(
         }
         set_node(inout ck, expr, rty, TGT_TASK_JOIN, tt)
         return rty
+    }
+    if bname == "Sys" {
+        let construct = String.fmt("'Sys.{}'", mname)
+        if ck.in_kernel {
+            let kmsg = String.fmt("{} is not allowed inside @kernel", String.as_str(construct))
+            diag.error(inout diags, "E_SEMA_KERNEL_UNSUPPORTED_CALL", sp, String.as_str(kmsg))
+        }
+        let _ = check_sys_intrinsic_access(prog, ck.cur_mod, sp, String.as_str(construct), inout diags)
+        ck.out[0usize].uses_syscall = true
+        for ai in 0u32..arg_count {
+            let arg = list_item(pool, arg_start, ai)
+            if (pool.flags[usize.from(arg)] & ast.FLAG_INOUT) != 0u32 {
+                let imsg = String.fmt("{} argument cannot be 'inout'", String.as_str(construct))
+                diag.error(inout diags, "E_SEMA_INOUT_UNEXPECTED", ast.span_of(pool, arg), String.as_str(imsg))
+            }
+        }
+        if (Slice.len(mname) == 8usize) and (Slice.sub(mname, 0usize, 7usize) == "syscall") {
+            let dig = mname[7usize]
+            if (dig >= '0') and (dig <= '6') {
+                let arity = u32.from(dig - '0')
+                let expected_args = arity + 1u32
+                if arg_count != expected_args {
+                    let msg = String.fmt("'Sys.{}' takes {} arguments", mname, expected_args)
+                    diag.error(inout diags, "E_SEMA_CALL_ARITY", sp, String.as_str(msg))
+                    return types.TY_I64
+                }
+                var diverged = false
+                for ai in 0u32..arg_count {
+                    let arg = list_item(pool, arg_start, ai)
+                    let at = check_expr(inout ck, pool, prog, pool.a[usize.from(arg)], types.TY_I64, inout strings, inout diags)
+                    if at == types.TY_NEVER {
+                        diverged = true
+                    } else {
+                        check_assignable(ck, types.TY_I64, at, ast.span_of(pool, arg), String.as_str(construct), strings, inout diags)
+                    }
+                }
+                let res = if diverged { types.TY_NEVER } else { types.TY_I64 }
+                set_node(inout ck, expr, res, TGT_SYS_SYSCALL, arity)
+                return res
+            }
+        }
+        if (mname == "slice_ptr") or (mname == "mut_slice_ptr") {
+            let need_mut = mname == "mut_slice_ptr"
+            if arg_count != 1u32 {
+                let msg = String.fmt("'Sys.{}' takes 1 argument", mname)
+                diag.error(inout diags, "E_SEMA_CALL_ARITY", sp, String.as_str(msg))
+                return types.TY_I64
+            }
+            let arg = list_item(pool, arg_start, 0u32)
+            let exp_ty = if need_mut {
+                types.intern_view_slice(inout ck.out[0usize].types, types.TY_U8, true)
+            } else {
+                types.TY_STR
+            }
+            let at = check_expr(inout ck, pool, prog, pool.a[usize.from(arg)], exp_ty, inout strings, inout diags)
+            if (at != types.TY_ERROR) and (at != types.TY_NEVER) {
+                let is_str = at == types.TY_STR
+                let is_u8_slice = (types.kind_of(ck.out[0usize].types, at) == types.TK_VIEW_SLICE) and
+                    (ck.out[0usize].types.view_slices[usize.from(types.payload_of(ck.out[0usize].types, at))].elem == types.TY_U8)
+                let is_mut_u8_slice = is_u8_slice and
+                    ck.out[0usize].types.view_slices[usize.from(types.payload_of(ck.out[0usize].types, at))].is_mut
+                if (need_mut and (!is_mut_u8_slice)) or ((!need_mut) and (!is_str) and (!is_u8_slice)) {
+                    let got_s = types.format_type(ck.out[0usize].types, at, strings)
+                    let msg = String.fmt("'Sys.{}' expects byte slice argument, got '{}'", mname, String.as_str(got_s))
+                    diag.error(inout diags, "E_SEMA_TYPE_MISMATCH", ast.span_of(pool, arg), String.as_str(msg))
+                }
+            }
+            let res = if at == types.TY_NEVER { types.TY_NEVER } else { types.TY_I64 }
+            set_node(inout ck, expr, res, if need_mut { TGT_SYS_MUT_SLICE_PTR } else { TGT_SYS_SLICE_PTR }, 0u32)
+            return res
+        }
+        if mname == "cstr_ptr" {
+            if arg_count != 1u32 {
+                diag.error(inout diags, "E_SEMA_CALL_ARITY", sp, "'Sys.cstr_ptr' takes 1 argument")
+                return types.TY_I64
+            }
+            let arg = list_item(pool, arg_start, 0u32)
+            let at = check_expr(inout ck, pool, prog, pool.a[usize.from(arg)], types.TY_CSTR, inout strings, inout diags)
+            if (at != types.TY_ERROR) and (at != types.TY_NEVER) {
+                check_assignable(ck, types.TY_CSTR, at, ast.span_of(pool, arg), "'Sys.cstr_ptr'", strings, inout diags)
+            }
+            let res = if at == types.TY_NEVER { types.TY_NEVER } else { types.TY_I64 }
+            set_node(inout ck, expr, res, TGT_SYS_CSTR_PTR, 0u32)
+            return res
+        }
+        let umsg = String.fmt("unknown Sys intrinsic 'Sys.{}'", mname)
+        diag.error(inout diags, "E_SEMA_UNKNOWN_METHOD", sp, String.as_str(umsg))
+        return types.TY_ERROR
     }
     if bname == "CPtr" {
         if mname == "is_null" {

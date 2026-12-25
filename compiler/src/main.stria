@@ -6,6 +6,7 @@ module main
 import ast
 import diag
 import emit_c
+import emit_native
 import intern
 import lexer
 import modules
@@ -25,6 +26,7 @@ fn print_usage() {
     let _ = os.write_stderr("  stria_selfhost check-syntax <file1.stria> [file2.stria ...] [--json]\n")
     let _ = os.write_stderr("  stria_selfhost check <file.stria | dir | stria.toml> [--json]\n")
     let _ = os.write_stderr("  stria_selfhost emit-c <file.stria | dir | stria.toml> [-o <out.c>]\n")
+    let _ = os.write_stderr("  stria_selfhost build-native <file.stria | dir | stria.toml> -o <out_exe>\n")
     let _ = os.write_stderr("  stria_selfhost query ir <file.stria | dir | stria.toml> [fn_name] [--json]\n")
 }
 
@@ -273,6 +275,41 @@ fn run_emit_c(target: Str, out_path: Str, has_out_path: bool) -> i32 needs Alloc
     0
 }
 
+fn run_build_native(target: Str, out_path: Str) -> i32 needs Alloc {
+    var sm = source.new()
+    var strings = intern.new()
+    var diags = diag.new()
+    var pool = ast.new()
+
+    let prog = modules.load_program(target, inout sm, inout strings, inout pool, inout diags)
+    var elf_bytes = Vec.[u8].new()
+    if (!diag.has_errors(diags)) and (prog.entry_module_id != modules.INVALID_MOD) {
+        let sr = sema.check_program(inout pool, prog, inout strings, inout diags)
+        if !diag.has_errors(diags) {
+            let rm = rvsdg.build_and_optimize(pool, strings, sr)
+            elf_bytes = emit_native.emit_program_native_elf64(pool, strings, sr, rm, inout diags)
+        }
+    }
+
+    if diag.has_errors(diags) {
+        let report = diag.render_human(diags, sm)
+        let _ = os.write_stderr(String.as_str(report))
+        return 1
+    }
+
+    if Vec.len(elf_bytes) == 0usize {
+        let _ = os.write_stderr("error: native emitter produced empty output\n")
+        return 1
+    }
+
+    if !os.write_executable_file(out_path, Vec.as_slice(elf_bytes)) {
+        let msg = String.fmt("error: cannot write executable '{}'\n", out_path)
+        let _ = os.write_stderr(String.as_str(msg))
+        return 1
+    }
+    0
+}
+
 fn run_query_ir(target: Str, filter_fn: Str, json_mode: bool) -> i32 needs Alloc {
     var sm = source.new()
     var strings = intern.new()
@@ -363,6 +400,38 @@ fn main(args: view [Str]) -> i32 needs Alloc {
             return 1
         }
         return run_emit_c(target, out_path, has_out)
+    }
+    if cmd == "build-native" {
+        var target = ""
+        var has_target = false
+        var out_path = ""
+        var has_out = false
+        var i: usize = 2usize
+        loop {
+            if i >= argc { break }
+            let arg = args[i]
+            if arg == "-o" {
+                if (i + 1usize) >= argc {
+                    print_usage()
+                    return 1
+                }
+                out_path = args[i + 1usize]
+                has_out = true
+                i = i + 2usize
+            } else if !has_target {
+                target = arg
+                has_target = true
+                i = i + 1usize
+            } else {
+                print_usage()
+                return 1
+            }
+        }
+        if (!has_target) or (!has_out) {
+            print_usage()
+            return 1
+        }
+        return run_build_native(target, out_path)
     }
     if cmd == "query" {
         if (argc < 4usize) or (args[2usize] != "ir") {

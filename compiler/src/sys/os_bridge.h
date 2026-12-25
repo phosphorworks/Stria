@@ -16,6 +16,7 @@ void stria_os_buf_close(StriaOsBuf* buf);
 int32_t stria_os_write_stdout(const uint8_t* data, size_t len);
 int32_t stria_os_write_stderr(const uint8_t* data, size_t len);
 int32_t stria_os_write_file(const uint8_t* path, size_t path_len, const uint8_t* data, size_t data_len);
+int32_t stria_os_write_executable_file(const uint8_t* path, size_t path_len, const uint8_t* data, size_t data_len);
 
 int32_t stria_os_file_exists(const uint8_t* path, size_t path_len);
 int32_t stria_os_is_dir(const uint8_t* path, size_t path_len);

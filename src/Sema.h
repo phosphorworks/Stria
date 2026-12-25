@@ -142,6 +142,10 @@ enum class TargetKind : uint8_t {
     FloatSqrt,
     KernelDispatchCpu,
     KernelSpirv,
+    SysSyscall,
+    SysSlicePtr,
+    SysMutSlicePtr,
+    SysCStrPtr,
 };
 
 using CapId = uint32_t;
@@ -580,6 +584,7 @@ struct SemaResult
     std::unordered_map<NodeId, TypeId> fallibleErrTypes; // Error type produced by a fallible CallExpr.
     bool usesAtomics = false;
     bool usesConcurrency = false;
+    bool usesSyscall = false;
 
     std::unordered_map<SymId, uint32_t> fnByName;
     std::unordered_map<SymId, TypeId> typeByName;
