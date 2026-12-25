@@ -250,3 +250,123 @@ int32_t stria_os_write_file(const uint8_t* path, size_t path_len, const uint8_t*
     }
     return rc;
 }
+
+static StriaOsBuf* stria_os_buf_from_bytes(const uint8_t* src, size_t len)
+{
+    if (len > 0u && src == NULL) {
+        return NULL;
+    }
+    uint8_t* data = (uint8_t*)malloc(len > 0u ? len : 1u);
+    if (data == NULL) {
+        return NULL;
+    }
+    if (len > 0u) {
+        memcpy(data, src, len);
+    }
+    StriaOsBuf* buf = (StriaOsBuf*)malloc(sizeof(StriaOsBuf));
+    if (buf == NULL) {
+        free(data);
+        return NULL;
+    }
+    buf->data = data;
+    buf->len = len;
+    return buf;
+}
+
+int32_t stria_os_file_exists(const uint8_t* path, size_t path_len)
+{
+    char stack_path[STRIA_OS_STACK_PATH_CAP];
+    int heap_path = 0;
+    char* cpath = stria_os_copy_path(path, path_len, stack_path, &heap_path);
+    if (cpath == NULL) {
+        return 0;
+    }
+    struct stat st;
+    int rc = stat(cpath, &st);
+    if (heap_path) {
+        free(cpath);
+    }
+    return (rc == 0 && S_ISREG(st.st_mode)) ? 1 : 0;
+}
+
+int32_t stria_os_is_dir(const uint8_t* path, size_t path_len)
+{
+    char stack_path[STRIA_OS_STACK_PATH_CAP];
+    int heap_path = 0;
+    char* cpath = stria_os_copy_path(path, path_len, stack_path, &heap_path);
+    if (cpath == NULL) {
+        return 0;
+    }
+    struct stat st;
+    int rc = stat(cpath, &st);
+    if (heap_path) {
+        free(cpath);
+    }
+    return (rc == 0 && S_ISDIR(st.st_mode)) ? 1 : 0;
+}
+
+StriaOsBuf* stria_os_get_env_open(const uint8_t* name, size_t name_len)
+{
+    char stack_name[STRIA_OS_STACK_PATH_CAP];
+    int heap_name = 0;
+    char* cname = stria_os_copy_path(name, name_len, stack_name, &heap_name);
+    if (cname == NULL) {
+        return NULL;
+    }
+    const char* val = getenv(cname);
+    if (heap_name) {
+        free(cname);
+    }
+    if (val == NULL) {
+        return NULL;
+    }
+    return stria_os_buf_from_bytes((const uint8_t*)val, strlen(val));
+}
+
+StriaOsBuf* stria_os_exe_path_open(void)
+{
+    size_t cap = 512u;
+    for (;;) {
+        char* tmp = (char*)malloc(cap);
+        if (tmp == NULL) {
+            return NULL;
+        }
+        ssize_t n = readlink("/proc/self/exe", tmp, cap);
+        if (n < 0) {
+            free(tmp);
+            return NULL;
+        }
+        if ((size_t)n < cap) {
+            StriaOsBuf* buf = stria_os_buf_from_bytes((const uint8_t*)tmp, (size_t)n);
+            free(tmp);
+            return buf;
+        }
+        free(tmp);
+        if (cap >= 65536u) {
+            return NULL;
+        }
+        cap *= 2u;
+    }
+}
+
+StriaOsBuf* stria_os_cwd_open(void)
+{
+    size_t cap = 512u;
+    for (;;) {
+        char* tmp = (char*)malloc(cap);
+        if (tmp == NULL) {
+            return NULL;
+        }
+        if (getcwd(tmp, cap) != NULL) {
+            StriaOsBuf* buf = stria_os_buf_from_bytes((const uint8_t*)tmp, strlen(tmp));
+            free(tmp);
+            return buf;
+        }
+        int err = errno;
+        free(tmp);
+        if (err != ERANGE || cap >= 65536u) {
+            return NULL;
+        }
+        cap *= 2u;
+    }
+}

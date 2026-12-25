@@ -2436,4 +2436,182 @@ fn main() {}
     EXPECT_TRUE(badNul.hasCode("E_SEMA_CSTR_INTERIOR_NUL")) << badNul.diags.renderHuman(badNul.sources);
 }
 
+TEST(ContainersBorrowsTest, RebindingBorrowedViewLocalDoesNotInvalidateSiblingViews)
+{
+    // Rebinding a local Str variable derived from an owning String must not invalidate sibling Str views of the same
+    // owner.
+    {
+        const auto ok = checkContainersBorrowsSource(R"stria(
+module main
+fn f() -> usize needs Alloc {
+    let owned = String.from_str("alpha.path = beta")
+    let line = String.as_str(owned)
+    let key = Slice.sub(line, 0usize, 10usize)
+    let val = Slice.sub(line, 13usize, 17usize)
+    var alias = key
+    alias = Slice.sub(key, 0usize, 5usize)
+    Slice.len(alias) + Slice.len(val)
+}
+)stria");
+        EXPECT_FALSE(ok.diags.hasErrors()) << ok.diags.renderHuman(ok.sources);
+    }
+
+    // Rebinding the owning String itself must still invalidate views borrowed from it.
+    {
+        const auto badOwner = checkContainersBorrowsSource(R"stria(
+module main
+fn f() -> usize needs Alloc {
+    var owned = String.from_str("alpha")
+    let v = String.as_str(owned)
+    owned = String.from_str("beta")
+    Slice.len(v)
+}
+)stria");
+        EXPECT_TRUE(badOwner.hasCode("E_SEMA_ALIAS_CONFLICT")) << badOwner.diags.renderHuman(badOwner.sources);
+    }
+
+    // Mutating through an indexed slice element must still invalidate sibling views of the underlying owner.
+    {
+        const auto badMutElem = checkContainersBorrowsSource(R"stria(
+module main
+struct Buf { data: [u8; 4] }
+fn f() -> u8 {
+    var b = Buf.{ ..zeroed }
+    let r = Slice.as_view(b.data)
+    var w = Slice.as_mut(inout b.data)
+    w[0usize] = 1u8
+    r[0usize]
+}
+)stria");
+        EXPECT_TRUE(badMutElem.hasCode("E_SEMA_ALIAS_CONFLICT")) << badMutElem.diags.renderHuman(badMutElem.sources);
+    }
+
+    // Mutating through a mutable slice derived before an immutable view must still invalidate the view.
+    {
+        const auto badMutAfter = checkContainersBorrowsSource(R"stria(
+module main
+struct Buf { data: [u8; 4] }
+fn f() -> u8 {
+    var b = Buf.{ ..zeroed }
+    var w = Slice.as_mut(inout b.data)
+    let r = Slice.as_view(b.data)
+    w[0usize] = 1u8
+    r[0usize]
+}
+)stria");
+        EXPECT_TRUE(badMutAfter.hasCode("E_SEMA_ALIAS_CONFLICT")) << badMutAfter.diags.renderHuman(badMutAfter.sources);
+    }
+
+    // Mutating through a conditional mutable slice in `for inout` must invalidate sibling views of the owner.
+    {
+        const auto badForInout = checkContainersBorrowsSource(R"stria(
+module main
+struct Buf { data: [u8; 4] }
+fn f() -> u8 {
+    var b = Buf.{ ..zeroed }
+    var w = Slice.as_mut(inout b.data)
+    let r = Slice.as_view(b.data)
+    for inout elem in (if true { w } else { w }) {
+        elem = 99u8
+    }
+    r[0usize]
+}
+)stria");
+        EXPECT_TRUE(badForInout.hasCode("E_SEMA_ALIAS_CONFLICT")) << badForInout.diags.renderHuman(badForInout.sources);
+    }
+
+    // Rebinding a view local inside `defer` must not corrupt outer borrow origins or invalidate sibling views.
+    {
+        const auto okDeferRebind = checkContainersBorrowsSource(R"stria(
+module main
+fn f() -> usize needs Alloc {
+    let owned = String.from_str("alpha.beta")
+    let a = Slice.sub(String.as_str(owned), 0usize, 5usize)
+    let b = Slice.sub(String.as_str(owned), 6usize, 10usize)
+    var alias = a
+    defer {
+        let _ = Slice.len(b)
+    }
+    defer {
+        alias = Slice.sub(a, 0usize, 2usize)
+    }
+    Slice.len(alias) + Slice.len(b)
+}
+)stria");
+        EXPECT_FALSE(okDeferRebind.diags.hasErrors()) << okDeferRebind.diags.renderHuman(okDeferRebind.sources);
+    }
+
+    // Rebinding a view local inside `defer` must not hide a later mutation of its real outer owner.
+    {
+        const auto badDeferOrigin = checkContainersBorrowsSource(R"stria(
+module main
+fn f() -> usize needs Alloc {
+    var owned = String.from_str("alpha")
+    var alias = String.as_str(owned)
+    defer {
+        alias = "static"
+    }
+    owned = String.from_str("beta")
+    Slice.len(alias)
+}
+)stria");
+        EXPECT_TRUE(badDeferOrigin.hasCode("E_SEMA_ALIAS_CONFLICT"))
+            << badDeferOrigin.diags.renderHuman(badDeferOrigin.sources);
+    }
+
+    // A self-reading bare rebind inside `defer` must still detect use-after-move at scope exit.
+    {
+        const auto badDeferSelfMove = checkContainersBorrowsSource(R"stria(
+module main
+fn eat(move s: String) {}
+fn f() needs Alloc {
+    var s = String.from_str("a")
+    defer {
+        s = String.from_str(String.as_str(s))
+    }
+    eat(move s)
+}
+)stria");
+        EXPECT_TRUE(badDeferSelfMove.hasCode("E_SEMA_DEFER_USE_AFTER_MOVE"))
+            << badDeferSelfMove.diags.renderHuman(badDeferSelfMove.sources);
+    }
+
+    // A self-reading view rebind inside `defer` must still detect owner invalidation at scope exit.
+    {
+        const auto badDeferSelfView = checkContainersBorrowsSource(R"stria(
+module main
+fn f() needs Alloc {
+    var owned = String.from_str("alpha")
+    var alias = String.as_str(owned)
+    defer {
+        alias = Slice.sub(alias, 0usize, 2usize)
+    }
+    owned = String.from_str("beta")
+}
+)stria");
+        EXPECT_TRUE(badDeferSelfView.hasCode("E_SEMA_ALIAS_CONFLICT"))
+            << badDeferSelfView.diags.renderHuman(badDeferSelfView.sources);
+    }
+
+    // Rebinding an inout-borrowed local inside a sibling call argument must still trigger an alias conflict.
+    {
+        const auto badCallArgRebind = checkContainersBorrowsSource(R"stria(
+module main
+fn take_pair(inout s: String, n: i32) {
+    let _ = String.len(s)
+    let _ = n
+}
+fn f() needs Alloc {
+    var s = String.from_str("a")
+    take_pair(inout s, {
+        s = String.from_str("b")
+        0
+    })
+}
+)stria");
+        EXPECT_TRUE(badCallArgRebind.hasCode("E_SEMA_ALIAS_CONFLICT"))
+            << badCallArgRebind.diags.renderHuman(badCallArgRebind.sources);
+    }
+}
+
 } // namespace
