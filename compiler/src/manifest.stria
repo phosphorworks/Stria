@@ -1,0 +1,1141 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+module manifest
+
+import diag
+import source
+import sys/os as os
+
+pub struct PathDep {
+    alias: String,
+    path: String,
+}
+
+pub struct DepRule {
+    from: Vec[String],
+    forbid_transitive: Vec[String],
+}
+
+pub struct CHeaderEntry {
+    module_name: String,
+    header: String,
+    include_dirs: Vec[String],
+    defines: Vec[String],
+    pkg_config: Vec[String],
+    link_libs: Vec[String],
+}
+
+pub struct CSourceEntry {
+    module_name: String,
+    files: Vec[String],
+    include_dirs: Vec[String],
+    defines: Vec[String],
+}
+
+pub struct CppHeaderEntry {
+    module_name: String,
+    header: String,
+    std_ver: String,
+    include_dirs: Vec[String],
+    defines: Vec[String],
+    link_libs: Vec[String],
+}
+
+pub struct Manifest {
+    valid: bool,
+    package_name: String,
+    package_version: String,
+    edition: String,
+    src_dir: String,
+    entry: String,
+    ffi_modules: Vec[String],
+    allow_ffi_deps: Vec[String],
+    path_deps: Vec[PathDep],
+    dep_rules: Vec[DepRule],
+    c_headers: Vec[CHeaderEntry],
+    c_sources: Vec[CSourceEntry],
+    cpp_headers: Vec[CppHeaderEntry],
+    root_dir: String,
+    manifest_path: String,
+}
+
+const SEC_ROOT: u8 = 0u8
+const SEC_PACKAGE: u8 = 1u8
+const SEC_DEPENDENCIES: u8 = 2u8
+const SEC_DEP_RULE: u8 = 3u8
+const SEC_C_HEADER: u8 = 4u8
+const SEC_C_SOURCE: u8 = 5u8
+const SEC_CPP_HEADER: u8 = 6u8
+const SEC_TEST: u8 = 7u8
+const SEC_OTHER: u8 = 8u8
+
+pub fn empty() -> Manifest needs Alloc {
+    Manifest.{
+        valid: false,
+        package_name: String.new(),
+        package_version: String.new(),
+        edition: String.new(),
+        src_dir: String.from_str("src"),
+        entry: String.new(),
+        ffi_modules: Vec.[String].new(),
+        allow_ffi_deps: Vec.[String].new(),
+        path_deps: Vec.[PathDep].new(),
+        dep_rules: Vec.[DepRule].new(),
+        c_headers: Vec.[CHeaderEntry].new(),
+        c_sources: Vec.[CSourceEntry].new(),
+        cpp_headers: Vec.[CppHeaderEntry].new(),
+        root_dir: String.new(),
+        manifest_path: String.new(),
+    }
+}
+
+fn is_ws(c: u8) -> bool {
+    (c == ' ') or (c == '\t') or (c == '\r') or (c == '\n')
+}
+
+pub fn trim(s: Str) -> Str {
+    let n = Slice.len(s)
+    var lo: usize = 0usize
+    loop {
+        if (lo >= n) or (!is_ws(s[lo])) {
+            break
+        }
+        lo = lo + 1usize
+    }
+    var hi = n
+    loop {
+        if (hi <= lo) or (!is_ws(s[hi - 1usize])) {
+            break
+        }
+        hi = hi - 1usize
+    }
+    Slice.sub(s, lo, hi)
+}
+
+pub fn starts_with(s: Str, prefix: Str) -> bool {
+    let sn = Slice.len(s)
+    let pn = Slice.len(prefix)
+    if pn > sn {
+        return false
+    }
+    Slice.sub(s, 0usize, pn) == prefix
+}
+
+pub fn ends_with(s: Str, suffix: Str) -> bool {
+    let sn = Slice.len(s)
+    let pn = Slice.len(suffix)
+    if pn > sn {
+        return false
+    }
+    Slice.sub(s, sn - pn, sn) == suffix
+}
+
+pub fn path_parent(p: Str) -> Str {
+    var n = Slice.len(p)
+    loop {
+        if (n <= 1usize) or (p[n - 1usize] != '/') {
+            break
+        }
+        n = n - 1usize
+    }
+    var i = n
+    loop {
+        if i == 0usize {
+            return ""
+        }
+        i = i - 1usize
+        if p[i] == '/' {
+            if i == 0usize {
+                return "/"
+            }
+            return Slice.sub(p, 0usize, i)
+        }
+    }
+    ""
+}
+
+pub fn path_filename(p: Str) -> Str {
+    var n = Slice.len(p)
+    loop {
+        if (n <= 1usize) or (p[n - 1usize] != '/') {
+            break
+        }
+        n = n - 1usize
+    }
+    var i = n
+    loop {
+        if i == 0usize {
+            return Slice.sub(p, 0usize, n)
+        }
+        i = i - 1usize
+        if p[i] == '/' {
+            return Slice.sub(p, i + 1usize, n)
+        }
+    }
+    Slice.sub(p, 0usize, n)
+}
+
+pub fn path_stem(p: Str) -> Str {
+    let fname = path_filename(p)
+    let n = Slice.len(fname)
+    var i = n
+    loop {
+        if i == 0usize {
+            return fname
+        }
+        i = i - 1usize
+        if fname[i] == '.' {
+            if i == 0usize {
+                return fname
+            }
+            return Slice.sub(fname, 0usize, i)
+        }
+    }
+    fname
+}
+
+pub fn path_join(a: Str, b: Str) -> String needs Alloc {
+    if Slice.len(b) == 0usize {
+        return String.from_str(a)
+    }
+    if b[0usize] == '/' {
+        return String.from_str(b)
+    }
+    let an = Slice.len(a)
+    if (an == 0usize) or (a == ".") {
+        return String.from_str(b)
+    }
+    var out = String.with_capacity(an + Slice.len(b) + 1usize)
+    String.push_str(inout out, a)
+    if a[an - 1usize] != '/' {
+        String.push_str(inout out, "/")
+    }
+    String.push_str(inout out, b)
+    out
+}
+
+pub fn path_normalize(p: Str) -> String needs Alloc {
+    let n = Slice.len(p)
+    if n == 0usize {
+        return String.new()
+    }
+    let is_abs = p[0usize] == '/'
+    var segs = Vec.[String].new()
+    var i: usize = 0usize
+    loop {
+        if i >= n {
+            break
+        }
+        loop {
+            if (i >= n) or (p[i] != '/') {
+                break
+            }
+            i = i + 1usize
+        }
+        let start = i
+        loop {
+            if (i >= n) or (p[i] == '/') {
+                break
+            }
+            i = i + 1usize
+        }
+        if i > start {
+            let seg = Slice.sub(p, start, i)
+            if seg == "." {
+                // Skip redundant current-directory segments.
+            } else if seg == ".." {
+                let cnt = Vec.len(segs)
+                if cnt > 0usize {
+                    if String.as_str(segs[cnt - 1usize]) != ".." {
+                        let _ = Vec.pop(inout segs)
+                    } else if !is_abs {
+                        Vec.push(inout segs, String.from_str(".."))
+                    }
+                } else if !is_abs {
+                    Vec.push(inout segs, String.from_str(".."))
+                }
+            } else {
+                Vec.push(inout segs, String.from_str(seg))
+            }
+        }
+    }
+
+    var out = String.with_capacity(n)
+    if is_abs {
+        String.push_str(inout out, "/")
+    }
+    let sc = Vec.len(segs)
+    for k in 0usize..sc {
+        if k > 0usize {
+            String.push_str(inout out, "/")
+        }
+        String.push_str(inout out, String.as_str(segs[k]))
+    }
+    if String.is_empty(out) {
+        return String.from_str(".")
+    }
+    out
+}
+
+pub fn path_abs(p: Str) -> String needs Alloc {
+    if (Slice.len(p) > 0usize) and (p[0usize] == '/') {
+        return path_normalize(p)
+    }
+    let maybe_cwd = os.cwd()
+    match move maybe_cwd {
+        .Some(c) => {
+            let joined = path_join(String.as_str(c), p)
+            path_normalize(String.as_str(joined))
+        }
+        .None => path_normalize(p),
+    }
+}
+
+fn split_slashes(s: Str) -> Vec[String] needs Alloc {
+    var out = Vec.[String].new()
+    let n = Slice.len(s)
+    var start: usize = 0usize
+    var i: usize = 0usize
+    loop {
+        if i >= n {
+            Vec.push(inout out, String.from_str(Slice.sub(s, start, n)))
+            break
+        }
+        if s[i] == '/' {
+            Vec.push(inout out, String.from_str(Slice.sub(s, start, i)))
+            start = i + 1usize
+        }
+        i = i + 1usize
+    }
+    out
+}
+
+pub fn match_module_glob(pattern: Str, mod_path: Str) -> bool needs Alloc {
+    if (Slice.len(pattern) == 0usize) or (Slice.len(mod_path) == 0usize) {
+        return false
+    }
+    let pat = split_slashes(pattern)
+    let path = split_slashes(mod_path)
+    let pn = Vec.len(pat)
+    let mn = Vec.len(path)
+    var pi: usize = 0usize
+    var mi: usize = 0usize
+    var has_star = false
+    var star_pi: usize = 0usize
+    var star_mi: usize = 0usize
+
+    loop {
+        if mi >= mn {
+            break
+        }
+        if (pi < pn) and (String.as_str(pat[pi]) == "**") {
+            has_star = true
+            star_pi = pi
+            pi = pi + 1usize
+            star_mi = mi
+        } else if (pi < pn) and ((String.as_str(pat[pi]) == "*") or (String.as_str(pat[pi]) == String.as_str(path[mi]))) {
+            pi = pi + 1usize
+            mi = mi + 1usize
+        } else if has_star {
+            pi = star_pi + 1usize
+            star_mi = star_mi + 1usize
+            mi = star_mi
+        } else {
+            return false
+        }
+    }
+    loop {
+        if (pi >= pn) or (String.as_str(pat[pi]) != "**") {
+            break
+        }
+        pi = pi + 1usize
+    }
+    pi == pn
+}
+
+fn is_valid_package_name(name: Str) -> bool {
+    let n = Slice.len(name)
+    if (n == 0usize) or (name == ".") or (name == "..") or (name[0usize] == '-') or (name[0usize] == '.') {
+        return false
+    }
+    for i in 0usize..n {
+        let c = name[i]
+        let ok = ((c >= 'a') and (c <= 'z')) or
+            ((c >= 'A') and (c <= 'Z')) or
+            ((c >= '0') and (c <= '9')) or
+            (c == '_') or (c == '-') or (c == '.')
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+fn has_unsafe_path_chars(value: Str) -> bool {
+    let n = Slice.len(value)
+    for i in 0usize..n {
+        let c = value[i]
+        if (c < 0x20u8) or (c == 0x7Fu8) or (c == ';') or (c == '|') or (c == '&') or
+            (c == '$') or (c == '`') or (c == '"') or (c == '\'') or (c == '<') or (c == '>') or (c == '\\') {
+            return true
+        }
+    }
+    false
+}
+
+fn has_traversal_segment(value: Str) -> bool {
+    let n = Slice.len(value)
+    var pos: usize = 0usize
+    loop {
+        var sep = pos
+        loop {
+            if (sep >= n) or (value[sep] == '/') or (value[sep] == '\\') {
+                break
+            }
+            sep = sep + 1usize
+        }
+        if Slice.sub(value, pos, sep) == ".." {
+            return true
+        }
+        if sep >= n {
+            break
+        }
+        pos = sep + 1usize
+    }
+    false
+}
+
+pub fn is_safe_relative_path(value: Str) -> bool {
+    let n = Slice.len(value)
+    if (n == 0usize) or (value[0usize] == '-') or (value[0usize] == '/') or (value[0usize] == '\\') {
+        return false
+    }
+    (!has_unsafe_path_chars(value)) and (!has_traversal_segment(value))
+}
+
+fn strip_comment(line: Str) -> String needs Alloc {
+    let n = Slice.len(line)
+    var out = String.with_capacity(n)
+    var in_str = false
+    var esc = false
+    var i: usize = 0usize
+    loop {
+        if i >= n {
+            break
+        }
+        let c = line[i]
+        if in_str {
+            var b: [u8; 1] = [c]
+            String.push_str(inout out, Slice.as_view(b))
+            if esc {
+                esc = false
+            } else if c == '\\' {
+                esc = true
+            } else if c == '"' {
+                in_str = false
+            }
+        } else {
+            if c == '#' {
+                break
+            }
+            if c == '"' {
+                in_str = true
+            }
+            var b: [u8; 1] = [c]
+            String.push_str(inout out, Slice.as_view(b))
+        }
+        i = i + 1usize
+    }
+    out
+}
+
+fn update_depths(s: Str, inout brackets: i32, inout braces: i32) {
+    let n = Slice.len(s)
+    var in_str = false
+    var esc = false
+    for i in 0usize..n {
+        let c = s[i]
+        if in_str {
+            if esc {
+                esc = false
+            } else if c == '\\' {
+                esc = true
+            } else if c == '"' {
+                in_str = false
+            }
+        } else if c == '"' {
+            in_str = true
+        } else if c == '[' {
+            brackets = brackets + 1
+        } else if c == ']' {
+            brackets = brackets - 1
+        } else if c == '{' {
+            braces = braces + 1
+        } else if c == '}' {
+            braces = braces - 1
+        }
+    }
+}
+
+fn parse_toml_string(raw: Str, inout out: String) -> bool needs Alloc {
+    let s = trim(raw)
+    let n = Slice.len(s)
+    if (n < 2usize) or (s[0usize] != '"') or (s[n - 1usize] != '"') {
+        return false
+    }
+    String.clear(inout out)
+    var i: usize = 1usize
+    let limit = n - 1usize
+    loop {
+        if i >= limit {
+            break
+        }
+        let c = s[i]
+        if c == '\\' {
+            if (i + 1usize) >= limit {
+                return false
+            }
+            i = i + 1usize
+            let nxt = s[i]
+            if nxt == 'n' {
+                String.push_str(inout out, "\n")
+            } else if nxt == 'r' {
+                String.push_str(inout out, "\r")
+            } else if nxt == 't' {
+                String.push_str(inout out, "\t")
+            } else if nxt == '\\' {
+                String.push_str(inout out, "\\")
+            } else if nxt == '"' {
+                String.push_str(inout out, "\"")
+            } else {
+                return false
+            }
+        } else if c == '"' {
+            return false
+        } else {
+            var b: [u8; 1] = [c]
+            String.push_str(inout out, Slice.as_view(b))
+        }
+        i = i + 1usize
+    }
+    true
+}
+
+fn parse_toml_string_array(raw: Str, inout out: Vec[String]) -> bool needs Alloc {
+    let s = trim(raw)
+    let n = Slice.len(s)
+    if (n < 2usize) or (s[0usize] != '[') or (s[n - 1usize] != ']') {
+        return false
+    }
+    let body = Slice.sub(s, 1usize, n - 1usize)
+    let bn = Slice.len(body)
+    Vec.clear(inout out)
+    var pos: usize = 0usize
+    loop {
+        loop {
+            if (pos >= bn) or (!is_ws(body[pos])) {
+                break
+            }
+            pos = pos + 1usize
+        }
+        if pos >= bn {
+            break
+        }
+        if body[pos] != '"' {
+            return false
+        }
+        let start = pos
+        pos = pos + 1usize
+        var esc = false
+        loop {
+            if pos >= bn {
+                return false
+            }
+            let c = body[pos]
+            pos = pos + 1usize
+            if esc {
+                esc = false
+            } else if c == '\\' {
+                esc = true
+            } else if c == '"' {
+                break
+            }
+        }
+        var item = String.new()
+        if !parse_toml_string(Slice.sub(body, start, pos), inout item) {
+            return false
+        }
+        Vec.push(inout out, move item)
+        loop {
+            if (pos >= bn) or (!is_ws(body[pos])) {
+                break
+            }
+            pos = pos + 1usize
+        }
+        if pos < bn {
+            if body[pos] != ',' {
+                return false
+            }
+            pos = pos + 1usize
+        }
+    }
+    true
+}
+
+fn find_byte(s: Str, target: u8, start: usize) -> Option[usize] {
+    let n = Slice.len(s)
+    var i = start
+    loop {
+        if i >= n {
+            break
+        }
+        if s[i] == target {
+            return Option.[usize].Some(i)
+        }
+        i = i + 1usize
+    }
+    Option.[usize].None
+}
+
+fn parse_inline_path_table(raw: Str, inout path_out: String) -> bool needs Alloc {
+    let s = trim(raw)
+    let n = Slice.len(s)
+    if (n < 2usize) or (s[0usize] != '{') or (s[n - 1usize] != '}') {
+        return false
+    }
+    let body = Slice.sub(s, 1usize, n - 1usize)
+    let bn = Slice.len(body)
+    var found = false
+    var pos: usize = 0usize
+    loop {
+        loop {
+            if (pos >= bn) or (!is_ws(body[pos])) {
+                break
+            }
+            pos = pos + 1usize
+        }
+        if pos >= bn {
+            break
+        }
+        let maybe_eq = find_byte(body, '=', pos)
+        var eq: usize = 0usize
+        match maybe_eq {
+            .Some(idx) => { eq = idx }
+            .None => { return false }
+        }
+        let key = trim(Slice.sub(body, pos, eq))
+        pos = eq + 1usize
+        loop {
+            if (pos >= bn) or (!is_ws(body[pos])) {
+                break
+            }
+            pos = pos + 1usize
+        }
+        if (pos >= bn) or (body[pos] != '"') {
+            var bd: i32 = 0
+            var brd: i32 = 0
+            var in_s = false
+            var esc = false
+            loop {
+                if pos >= bn {
+                    break
+                }
+                let c = body[pos]
+                pos = pos + 1usize
+                if in_s {
+                    if esc {
+                        esc = false
+                    } else if c == '\\' {
+                        esc = true
+                    } else if c == '"' {
+                        in_s = false
+                    }
+                } else if c == '"' {
+                    in_s = true
+                } else if c == '[' {
+                    bd = bd + 1
+                } else if c == ']' {
+                    if bd > 0 { bd = bd - 1 }
+                } else if c == '{' {
+                    brd = brd + 1
+                } else if c == '}' {
+                    if brd > 0 { brd = brd - 1 }
+                } else if (c == ',') and (bd == 0) and (brd == 0) {
+                    break
+                }
+            }
+            continue
+        }
+        let vstart = pos
+        pos = pos + 1usize
+        var esc = false
+        loop {
+            if pos >= bn {
+                return false
+            }
+            let c = body[pos]
+            pos = pos + 1usize
+            if esc {
+                esc = false
+            } else if c == '\\' {
+                esc = true
+            } else if c == '"' {
+                break
+            }
+        }
+        var val = String.new()
+        if !parse_toml_string(Slice.sub(body, vstart, pos), inout val) {
+            return false
+        }
+        if key == "path" {
+            path_out = move val
+            found = true
+        }
+        loop {
+            if (pos >= bn) or (!is_ws(body[pos])) {
+                break
+            }
+            pos = pos + 1usize
+        }
+        if pos < bn {
+            if body[pos] != ',' {
+                return false
+            }
+            pos = pos + 1usize
+        }
+    }
+    found
+}
+
+fn manifest_err(inout diags: diag.DiagBag, path: Str, line_no: u32, detail: Str) needs Alloc {
+    let msg = String.fmt("{}:{}: {}", path, line_no, detail)
+    diag.error(inout diags, "E_MANIFEST_PARSE", source.span_invalid(), String.as_str(msg))
+}
+
+pub fn parse_manifest_text(text: Str, path: Str, inout diags: diag.DiagBag) -> Manifest needs Alloc {
+    var m = empty()
+    m.manifest_path = path_normalize(path)
+    m.root_dir = String.from_str(path_parent(String.as_str(m.manifest_path)))
+    if String.is_empty(m.root_dir) {
+        m.root_dir = String.from_str(".")
+    }
+
+    var section: u8 = SEC_ROOT
+    var logical = String.new()
+    var line_no: u32 = 0u32
+    var stmt_start_line: u32 = 0u32
+    var open_brackets: i32 = 0
+    var open_braces: i32 = 0
+    var has_explicit_src_dir = false
+
+    let total = Slice.len(text)
+    var pos: usize = 0usize
+    loop {
+        if pos > total {
+            break
+        }
+        let line_start = pos
+        var line_end = pos
+        loop {
+            if (line_end >= total) or (text[line_end] == '\n') {
+                break
+            }
+            line_end = line_end + 1usize
+        }
+        let at_end = line_end >= total
+        pos = if at_end { total + 1usize } else { line_end + 1usize }
+        line_no = line_no + 1u32
+
+        let raw_line = Slice.sub(text, line_start, line_end)
+        let stripped = strip_comment(raw_line)
+        let trimmed = trim(String.as_str(stripped))
+        if Slice.len(trimmed) == 0usize {
+            continue
+        }
+        if String.is_empty(logical) {
+            stmt_start_line = line_no
+            String.push_str(inout logical, trimmed)
+        } else {
+            String.push_str(inout logical, " ")
+            String.push_str(inout logical, trimmed)
+        }
+        update_depths(trimmed, inout open_brackets, inout open_braces)
+        if (open_brackets > 0) or (open_braces > 0) {
+            continue
+        }
+
+        let owned_line = String.from_str(String.as_str(logical))
+        String.clear(inout logical)
+        open_brackets = 0
+        open_braces = 0
+        let line = trim(String.as_str(owned_line))
+        let ln = Slice.len(line)
+
+        if (ln >= 4usize) and starts_with(line, "[[") and ends_with(line, "]]") {
+            let sec_name = trim(Slice.sub(line, 2usize, ln - 2usize))
+            if sec_name == "dep_rules" {
+                section = SEC_DEP_RULE
+                Vec.push(
+                    inout m.dep_rules,
+                    DepRule.{ from: Vec.[String].new(), forbid_transitive: Vec.[String].new() },
+                )
+            } else if sec_name == "c_headers" {
+                section = SEC_C_HEADER
+                Vec.push(
+                    inout m.c_headers,
+                    CHeaderEntry.{
+                        module_name: String.new(),
+                        header: String.new(),
+                        include_dirs: Vec.[String].new(),
+                        defines: Vec.[String].new(),
+                        pkg_config: Vec.[String].new(),
+                        link_libs: Vec.[String].new(),
+                    },
+                )
+            } else if sec_name == "c_sources" {
+                section = SEC_C_SOURCE
+                Vec.push(
+                    inout m.c_sources,
+                    CSourceEntry.{
+                        module_name: String.new(),
+                        files: Vec.[String].new(),
+                        include_dirs: Vec.[String].new(),
+                        defines: Vec.[String].new(),
+                    },
+                )
+            } else if sec_name == "cpp_headers" {
+                section = SEC_CPP_HEADER
+                Vec.push(
+                    inout m.cpp_headers,
+                    CppHeaderEntry.{
+                        module_name: String.new(),
+                        header: String.new(),
+                        std_ver: String.from_str("c++23"),
+                        include_dirs: Vec.[String].new(),
+                        defines: Vec.[String].new(),
+                        link_libs: Vec.[String].new(),
+                    },
+                )
+            } else {
+                section = SEC_OTHER
+            }
+            continue
+        }
+
+        if (ln >= 2usize) and (line[0usize] == '[') and (line[ln - 1usize] == ']') {
+            let sec_name = trim(Slice.sub(line, 1usize, ln - 1usize))
+            if sec_name == "package" {
+                section = SEC_PACKAGE
+            } else if sec_name == "dependencies" {
+                section = SEC_DEPENDENCIES
+            } else if sec_name == "test" {
+                section = SEC_TEST
+            } else {
+                section = SEC_OTHER
+            }
+            continue
+        }
+
+        let maybe_eq = find_byte(line, '=', 0usize)
+        var eq: usize = 0usize
+        match maybe_eq {
+            .Some(idx) => { eq = idx }
+            .None => {
+                manifest_err(inout diags, path, stmt_start_line, "expected 'key = value' in stria.toml")
+                return m
+            }
+        }
+        let key = trim(Slice.sub(line, 0usize, eq))
+        let val = trim(Slice.sub(line, eq + 1usize, ln))
+
+        if section == SEC_PACKAGE {
+            if key == "name" {
+                var tmp = String.new()
+                if (!parse_toml_string(val, inout tmp)) or (!is_valid_package_name(String.as_str(tmp))) {
+                    manifest_err(inout diags, path, stmt_start_line, "invalid 'package.name'")
+                    return m
+                }
+                m.package_name = move tmp
+            } else if key == "version" {
+                if !parse_toml_string(val, inout m.package_version) {
+                    manifest_err(inout diags, path, stmt_start_line, "expected string for 'package.version'")
+                    return m
+                }
+            } else if key == "edition" {
+                if !parse_toml_string(val, inout m.edition) {
+                    manifest_err(inout diags, path, stmt_start_line, "expected string for 'package.edition'")
+                    return m
+                }
+            } else if key == "src_dir" {
+                if !parse_toml_string(val, inout m.src_dir) {
+                    manifest_err(inout diags, path, stmt_start_line, "expected string for 'package.src_dir'")
+                    return m
+                }
+                has_explicit_src_dir = true
+            } else if key == "entry" {
+                if !parse_toml_string(val, inout m.entry) {
+                    manifest_err(inout diags, path, stmt_start_line, "expected string for 'package.entry'")
+                    return m
+                }
+            } else if key == "ffi_modules" {
+                if !parse_toml_string_array(val, inout m.ffi_modules) {
+                    manifest_err(inout diags, path, stmt_start_line, "expected string array for 'package.ffi_modules'")
+                    return m
+                }
+            } else if key == "allow_ffi_deps" {
+                if !parse_toml_string_array(val, inout m.allow_ffi_deps) {
+                    manifest_err(inout diags, path, stmt_start_line, "expected string array for 'package.allow_ffi_deps'")
+                    return m
+                }
+            }
+        } else if section == SEC_DEPENDENCIES {
+            var dep_alias = key
+            var rel_path = String.new()
+            if ends_with(key, ".path") {
+                dep_alias = trim(Slice.sub(key, 0usize, Slice.len(key) - 5usize))
+                if (Slice.len(dep_alias) == 0usize) or (!parse_toml_string(val, inout rel_path)) {
+                    manifest_err(inout diags, path, stmt_start_line, "expected string for dependency path")
+                    return m
+                }
+            } else if !parse_inline_path_table(val, inout rel_path) {
+                manifest_err(inout diags, path, stmt_start_line, "expected '{ path = \"...\" }' for dependency")
+                return m
+            }
+            let joined = path_join(String.as_str(m.root_dir), String.as_str(rel_path))
+            let norm = path_normalize(String.as_str(joined))
+            Vec.push(inout m.path_deps, PathDep.{ alias: String.from_str(dep_alias), path: move norm })
+        } else if section == SEC_DEP_RULE {
+            let ridx = Vec.len(m.dep_rules) - 1usize
+            if key == "from" {
+                if (Slice.len(val) > 0usize) and (val[0usize] == '[') {
+                    if !parse_toml_string_array(val, inout m.dep_rules[ridx].from) {
+                        manifest_err(inout diags, path, stmt_start_line, "expected string array for 'dep_rules.from'")
+                        return m
+                    }
+                } else {
+                    var single = String.new()
+                    if !parse_toml_string(val, inout single) {
+                        manifest_err(inout diags, path, stmt_start_line, "expected string for 'dep_rules.from'")
+                        return m
+                    }
+                    Vec.clear(inout m.dep_rules[ridx].from)
+                    Vec.push(inout m.dep_rules[ridx].from, move single)
+                }
+            } else if key == "forbid_transitive" {
+                if !parse_toml_string_array(val, inout m.dep_rules[ridx].forbid_transitive) {
+                    manifest_err(inout diags, path, stmt_start_line, "expected string array for 'dep_rules.forbid_transitive'")
+                    return m
+                }
+            }
+        } else if section == SEC_C_HEADER {
+            let hidx = Vec.len(m.c_headers) - 1usize
+            if key == "module" {
+                var tmp = String.new()
+                if (!parse_toml_string(val, inout tmp)) or String.is_empty(tmp) {
+                    manifest_err(inout diags, path, stmt_start_line, "expected non-empty string for 'c_headers.module'")
+                    return m
+                }
+                m.c_headers[hidx].module_name = move tmp
+            } else if key == "header" {
+                var tmp = String.new()
+                if (!parse_toml_string(val, inout tmp)) or (!is_safe_relative_path(String.as_str(tmp))) {
+                    manifest_err(inout diags, path, stmt_start_line, "invalid header path for 'c_headers.header'")
+                    return m
+                }
+                m.c_headers[hidx].header = move tmp
+            } else if key == "include_dirs" {
+                if !parse_toml_string_array(val, inout m.c_headers[hidx].include_dirs) {
+                    manifest_err(inout diags, path, stmt_start_line, "expected string array for 'c_headers.include_dirs'")
+                    return m
+                }
+                let dn = Vec.len(m.c_headers[hidx].include_dirs)
+                for di in 0usize..dn {
+                    if !is_safe_relative_path(String.as_str(m.c_headers[hidx].include_dirs[di])) {
+                        manifest_err(inout diags, path, stmt_start_line, "unsafe include directory in 'c_headers.include_dirs'")
+                        return m
+                    }
+                }
+            } else if key == "defines" {
+                if !parse_toml_string_array(val, inout m.c_headers[hidx].defines) {
+                    manifest_err(inout diags, path, stmt_start_line, "expected string array for 'c_headers.defines'")
+                    return m
+                }
+            } else if key == "pkg_config" {
+                if !parse_toml_string_array(val, inout m.c_headers[hidx].pkg_config) {
+                    manifest_err(inout diags, path, stmt_start_line, "expected string array for 'c_headers.pkg_config'")
+                    return m
+                }
+            } else if key == "link_libs" {
+                if !parse_toml_string_array(val, inout m.c_headers[hidx].link_libs) {
+                    manifest_err(inout diags, path, stmt_start_line, "expected string array for 'c_headers.link_libs'")
+                    return m
+                }
+            }
+        } else if section == SEC_C_SOURCE {
+            let sidx = Vec.len(m.c_sources) - 1usize
+            if key == "module" {
+                var tmp = String.new()
+                if (!parse_toml_string(val, inout tmp)) or String.is_empty(tmp) {
+                    manifest_err(inout diags, path, stmt_start_line, "expected non-empty string for 'c_sources.module'")
+                    return m
+                }
+                m.c_sources[sidx].module_name = move tmp
+            } else if key == "files" {
+                if !parse_toml_string_array(val, inout m.c_sources[sidx].files) {
+                    manifest_err(inout diags, path, stmt_start_line, "expected string array for 'c_sources.files'")
+                    return m
+                }
+                let fn_len = Vec.len(m.c_sources[sidx].files)
+                for fi in 0usize..fn_len {
+                    if !is_safe_relative_path(String.as_str(m.c_sources[sidx].files[fi])) {
+                        manifest_err(inout diags, path, stmt_start_line, "unsafe source path in 'c_sources.files'")
+                        return m
+                    }
+                }
+            } else if key == "include_dirs" {
+                if !parse_toml_string_array(val, inout m.c_sources[sidx].include_dirs) {
+                    manifest_err(inout diags, path, stmt_start_line, "expected string array for 'c_sources.include_dirs'")
+                    return m
+                }
+                let dn = Vec.len(m.c_sources[sidx].include_dirs)
+                for di in 0usize..dn {
+                    if !is_safe_relative_path(String.as_str(m.c_sources[sidx].include_dirs[di])) {
+                        manifest_err(inout diags, path, stmt_start_line, "unsafe include directory in 'c_sources.include_dirs'")
+                        return m
+                    }
+                }
+            } else if key == "defines" {
+                if !parse_toml_string_array(val, inout m.c_sources[sidx].defines) {
+                    manifest_err(inout diags, path, stmt_start_line, "expected string array for 'c_sources.defines'")
+                    return m
+                }
+            }
+        } else if section == SEC_CPP_HEADER {
+            let cidx = Vec.len(m.cpp_headers) - 1usize
+            if key == "module" {
+                var tmp = String.new()
+                if (!parse_toml_string(val, inout tmp)) or String.is_empty(tmp) {
+                    manifest_err(inout diags, path, stmt_start_line, "expected non-empty string for 'cpp_headers.module'")
+                    return m
+                }
+                m.cpp_headers[cidx].module_name = move tmp
+            } else if key == "header" {
+                var tmp = String.new()
+                if (!parse_toml_string(val, inout tmp)) or (!is_safe_relative_path(String.as_str(tmp))) {
+                    manifest_err(inout diags, path, stmt_start_line, "invalid header path for 'cpp_headers.header'")
+                    return m
+                }
+                m.cpp_headers[cidx].header = move tmp
+            } else if key == "std" {
+                if !parse_toml_string(val, inout m.cpp_headers[cidx].std_ver) {
+                    manifest_err(inout diags, path, stmt_start_line, "expected string for 'cpp_headers.std'")
+                    return m
+                }
+            } else if key == "include_dirs" {
+                if !parse_toml_string_array(val, inout m.cpp_headers[cidx].include_dirs) {
+                    manifest_err(inout diags, path, stmt_start_line, "expected string array for 'cpp_headers.include_dirs'")
+                    return m
+                }
+                let dn = Vec.len(m.cpp_headers[cidx].include_dirs)
+                for di in 0usize..dn {
+                    if !is_safe_relative_path(String.as_str(m.cpp_headers[cidx].include_dirs[di])) {
+                        manifest_err(inout diags, path, stmt_start_line, "unsafe include directory in 'cpp_headers.include_dirs'")
+                        return m
+                    }
+                }
+            } else if key == "defines" {
+                if !parse_toml_string_array(val, inout m.cpp_headers[cidx].defines) {
+                    manifest_err(inout diags, path, stmt_start_line, "expected string array for 'cpp_headers.defines'")
+                    return m
+                }
+            } else if key == "link_libs" {
+                if !parse_toml_string_array(val, inout m.cpp_headers[cidx].link_libs) {
+                    manifest_err(inout diags, path, stmt_start_line, "expected string array for 'cpp_headers.link_libs'")
+                    return m
+                }
+            }
+        }
+    }
+
+    if !String.is_empty(logical) {
+        manifest_err(inout diags, path, stmt_start_line, "unclosed '[' or '{' in stria.toml")
+        return m
+    }
+
+    if !has_explicit_src_dir {
+        let src_cand = path_join(String.as_str(m.root_dir), "src")
+        if !os.is_dir(String.as_str(src_cand)) {
+            m.src_dir = String.from_str(".")
+        }
+    }
+    m.valid = true
+    m
+}
+
+pub fn load_manifest(path: Str, inout diags: diag.DiagBag) -> Manifest needs Alloc {
+    let abs_path = path_abs(path)
+    let maybe_text = os.read_file_string(String.as_str(abs_path))
+    match move maybe_text {
+        .Some(text) => parse_manifest_text(String.as_str(text), String.as_str(abs_path), inout diags),
+        .None => {
+            let msg = String.fmt("failed to open manifest '{}'", String.as_str(abs_path))
+            diag.error(inout diags, "E_MANIFEST_OPEN", source.span_invalid(), String.as_str(msg))
+            empty()
+        }
+    }
+}
+
+pub fn find_manifest_upward(start_dir: Str) -> Option[String] needs Alloc {
+    var cur = if Slice.len(start_dir) == 0usize {
+        path_abs(".")
+    } else {
+        path_abs(start_dir)
+    }
+    if !os.is_dir(String.as_str(cur)) {
+        let p = path_parent(String.as_str(cur))
+        cur = String.from_str(p)
+    }
+    loop {
+        if String.is_empty(cur) {
+            break
+        }
+        let cand = path_join(String.as_str(cur), "stria.toml")
+        if os.file_exists(String.as_str(cand)) {
+            return Option.[String].Some(move cand)
+        }
+        let parent = path_parent(String.as_str(cur))
+        if (Slice.len(parent) == 0usize) or (parent == String.as_str(cur)) {
+            break
+        }
+        cur = String.from_str(parent)
+    }
+    Option.[String].None
+}
+
+test "manifest parses package c_headers c_sources dep_rules and globs" {
+    var diags = diag.new()
+    let sample = "[package]\nname = \"stria_selfhost\"\nentry = \"src/main.stria\"\nffi_modules = [\"sys/os\", \"sys/*\"]\n\n[[c_headers]]\nmodule = \"sys/os\"\nheader = \"os_bridge.h\"\ninclude_dirs = [\"src/sys\"]\n\n[[c_sources]]\nmodule = \"sys/os\"\nfiles = [\"src/sys/os_bridge.c\"]\ninclude_dirs = [\"src/sys\"]\n\n[[dep_rules]]\nfrom = [\"core/**\"]\nforbid_transitive = [\"sys/**\"]\n"
+    let m = parse_manifest_text(sample, "/proj/stria.toml", inout diags)
+    assert(m.valid)
+    assert(!diag.has_errors(diags))
+    assert(String.as_str(m.package_name) == "stria_selfhost")
+    assert(String.as_str(m.entry) == "src/main.stria")
+    assert(Vec.len(m.ffi_modules) == 2usize)
+    assert(String.as_str(m.ffi_modules[0usize]) == "sys/os")
+    assert(Vec.len(m.c_headers) == 1usize)
+    assert(String.as_str(m.c_headers[0usize].header) == "os_bridge.h")
+    assert(Vec.len(m.c_sources) == 1usize)
+    assert(Vec.len(m.dep_rules) == 1usize)
+
+    assert(match_module_glob("core/**", "core/math/vec2"))
+    assert(match_module_glob("sys/*", "sys/os"))
+    assert(!match_module_glob("sys/*", "sys/a/b"))
+    assert(match_module_glob("sys/os", "sys/os"))
+
+    let norm = path_normalize("/a/b/../c/./d.stria")
+    assert(String.as_str(norm) == "/a/c/d.stria")
+    assert(path_parent("/a/b/c.stria") == "/a/b")
+    assert(path_filename("/a/b/c.stria") == "c.stria")
+    assert(path_stem("/a/b/c.stria") == "c")
+}

@@ -1,0 +1,875 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+module modules
+
+import ast
+import diag
+import intern
+import lexer
+import manifest
+import parser
+import source
+import sys/os as os
+
+pub const INVALID_MOD: u32 = 4294967295u32
+
+@flat
+pub struct ModuleImport {
+    alias: u32,
+    target_mod: u32,
+    span: source.Span,
+}
+
+pub struct LoadedModule {
+    id: u32,
+    path_str: String,
+    local_path: String,
+    path_sym: u32,
+    file_path: String,
+    package_root: String,
+    file_id: u32,
+    file_root: u32,
+    is_std: bool,
+    package_ffi_allowed: bool,
+    imports: Vec[ModuleImport],
+}
+
+pub struct Program {
+    has_manifest: bool,
+    manifest_data: manifest.Manifest,
+    modules: Vec[LoadedModule],
+    entry_module_id: u32,
+}
+
+pub fn empty_program() -> Program needs Alloc {
+    Program.{
+        has_manifest: false,
+        manifest_data: manifest.empty(),
+        modules: Vec.[LoadedModule].new(),
+        entry_module_id: INVALID_MOD,
+    }
+}
+
+fn is_valid_module_path(p: Str) -> bool {
+    let n = Slice.len(p)
+    if (n == 0usize) or (p[0usize] == '/') or (p[n - 1usize] == '/') {
+        return false
+    }
+    var start: usize = 0usize
+    loop {
+        var slash = start
+        loop {
+            if (slash >= n) or (p[slash] == '/') {
+                break
+            }
+            slash = slash + 1usize
+        }
+        let seg = Slice.sub(p, start, slash)
+        if (Slice.len(seg) == 0usize) or (seg == ".") or (seg == "..") {
+            return false
+        }
+        if slash >= n {
+            break
+        }
+        start = slash + 1usize
+    }
+    true
+}
+
+fn last_segment(p: Str) -> Str {
+    let n = Slice.len(p)
+    var i = n
+    loop {
+        if i == 0usize {
+            return p
+        }
+        i = i - 1usize
+        if p[i] == '/' {
+            return Slice.sub(p, i + 1usize, n)
+        }
+    }
+    p
+}
+
+fn is_path_under_dir(file_path: Str, dir: Str) -> bool needs Alloc {
+    if Slice.len(dir) == 0usize {
+        return false
+    }
+    var prefix = String.from_str(dir)
+    if dir[Slice.len(dir) - 1usize] != '/' {
+        String.push_str(inout prefix, "/")
+    }
+    manifest.starts_with(file_path, String.as_str(prefix))
+}
+
+fn try_std_dir(cand: Str) -> Option[String] needs Alloc {
+    let norm = manifest.path_normalize(cand)
+    let core_path = manifest.path_join(String.as_str(norm), "core.stria")
+    if os.is_dir(String.as_str(norm)) and os.file_exists(String.as_str(core_path)) {
+        return Option.[String].Some(move norm)
+    }
+    Option.[String].None
+}
+
+fn resolve_std_dir(entry_dir: Str) -> String needs Alloc {
+    let env_std = os.get_env("STRIA_STD_DIR")
+    match move env_std {
+        .Some(v) => {
+            if (!String.is_empty(v)) and os.is_dir(String.as_str(v)) {
+                return manifest.path_abs(String.as_str(v))
+            }
+        }
+        .None => {}
+    }
+
+    let exe = os.exe_path()
+    match move exe {
+        .Some(ep) => {
+            let exe_dir = manifest.path_parent(String.as_str(ep))
+            let c1 = manifest.path_join(exe_dir, "../share/stria/std")
+            match try_std_dir(String.as_str(c1)) {
+                .Some(found) => { return found }
+                .None => {}
+            }
+            let c2 = manifest.path_join(exe_dir, "../std")
+            match try_std_dir(String.as_str(c2)) {
+                .Some(found) => { return found }
+                .None => {}
+            }
+            let c3 = manifest.path_join(exe_dir, "../../std")
+            match try_std_dir(String.as_str(c3)) {
+                .Some(found) => { return found }
+                .None => {}
+            }
+            let c4 = manifest.path_join(exe_dir, "std")
+            match try_std_dir(String.as_str(c4)) {
+                .Some(found) => { return found }
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+
+    var cur = manifest.path_abs(entry_dir)
+    var depth: u32 = 0u32
+    loop {
+        if String.is_empty(cur) or (depth >= 8u32) {
+            break
+        }
+        let cand = manifest.path_join(String.as_str(cur), "std")
+        match try_std_dir(String.as_str(cand)) {
+            .Some(found) => { return found }
+            .None => {}
+        }
+        let parent = manifest.path_parent(String.as_str(cur))
+        if (Slice.len(parent) == 0usize) or (parent == String.as_str(cur)) {
+            break
+        }
+        cur = String.from_str(parent)
+        depth = depth + 1u32
+    }
+    String.new()
+}
+
+struct LoaderState {
+    entry_base_dir: String,
+    std_dir: String,
+    loaded_keys: Vec[String],
+    loaded_ids: Vec[u32],
+    loaded_declared: Vec[String],
+    active_keys: Vec[String],
+    active_names: Vec[String],
+}
+
+struct ResolvedImport {
+    found: bool,
+    path: String,
+    is_std: bool,
+    src_root: String,
+    dep_alias: String,
+}
+
+fn resolve_import_file(
+    in st: LoaderState,
+    in prog: Program,
+    mod_path: Str,
+    importer_dir: Str,
+    owner_src_root: Str,
+    owner_dep_alias: Str,
+) -> ResolvedImport needs Alloc {
+    if !is_valid_module_path(mod_path) {
+        return ResolvedImport.{ found: false, path: String.new(), is_std: false, src_root: String.new(), dep_alias: String.new() }
+    }
+    var rel_stria = String.from_str(mod_path)
+    String.push_str(inout rel_stria, ".stria")
+
+    if prog.has_manifest {
+        // Check path dependencies from [dependencies].
+        var slash_idx: usize = Slice.len(mod_path)
+        for i in 0usize..Slice.len(mod_path) {
+            if mod_path[i] == '/' {
+                slash_idx = i
+                break
+            }
+        }
+        let first_seg = Slice.sub(mod_path, 0usize, slash_idx)
+        let has_rest = slash_idx < Slice.len(mod_path)
+        let rest = if has_rest {
+            Slice.sub(mod_path, slash_idx + 1usize, Slice.len(mod_path))
+        } else {
+            ""
+        }
+
+        let dep_n = Vec.len(prog.manifest_data.path_deps)
+        for di in 0usize..dep_n {
+            if String.as_str(prog.manifest_data.path_deps[di].alias) == first_seg {
+                let dep_root = String.as_str(prog.manifest_data.path_deps[di].path)
+                let dep_src_cand = manifest.path_join(dep_root, "src")
+                let dep_src = if os.is_dir(String.as_str(dep_src_cand)) {
+                    move dep_src_cand
+                } else {
+                    String.from_str(dep_root)
+                }
+                if !has_rest {
+                    let c1 = manifest.path_join(String.as_str(dep_src), "lib.stria")
+                    if os.file_exists(String.as_str(c1)) {
+                        return ResolvedImport.{
+                            found: true,
+                            path: manifest.path_normalize(String.as_str(c1)),
+                            is_std: false,
+                            src_root: move dep_src,
+                            dep_alias: String.from_str(first_seg),
+                        }
+                    }
+                    var f2 = String.from_str(first_seg)
+                    String.push_str(inout f2, ".stria")
+                    let c2 = manifest.path_join(String.as_str(dep_src), String.as_str(f2))
+                    if os.file_exists(String.as_str(c2)) {
+                        return ResolvedImport.{
+                            found: true,
+                            path: manifest.path_normalize(String.as_str(c2)),
+                            is_std: false,
+                            src_root: move dep_src,
+                            dep_alias: String.from_str(first_seg),
+                        }
+                    }
+                } else {
+                    var rf = String.from_str(rest)
+                    String.push_str(inout rf, ".stria")
+                    let c1 = manifest.path_join(String.as_str(dep_src), String.as_str(rf))
+                    if os.file_exists(String.as_str(c1)) {
+                        return ResolvedImport.{
+                            found: true,
+                            path: manifest.path_normalize(String.as_str(c1)),
+                            is_std: false,
+                            src_root: move dep_src,
+                            dep_alias: String.from_str(first_seg),
+                        }
+                    }
+                }
+            }
+        }
+
+        // Built-in std/<name> lookup.
+        if manifest.starts_with(mod_path, "std/") and (!String.is_empty(st.std_dir)) {
+            var sub = String.from_str(Slice.sub(mod_path, 4usize, Slice.len(mod_path)))
+            String.push_str(inout sub, ".stria")
+            let c_std = manifest.path_join(String.as_str(st.std_dir), String.as_str(sub))
+            if os.file_exists(String.as_str(c_std)) {
+                return ResolvedImport.{
+                    found: true,
+                    path: manifest.path_normalize(String.as_str(c_std)),
+                    is_std: true,
+                    src_root: String.from_str(String.as_str(st.std_dir)),
+                    dep_alias: String.new(),
+                }
+            }
+        }
+
+        // Owning package source root.
+        let c_src = manifest.path_join(owner_src_root, String.as_str(rel_stria))
+        if os.file_exists(String.as_str(c_src)) {
+            return ResolvedImport.{
+                found: true,
+                path: manifest.path_normalize(String.as_str(c_src)),
+                is_std: false,
+                src_root: String.from_str(owner_src_root),
+                dep_alias: String.from_str(owner_dep_alias),
+            }
+        }
+        let c_root = manifest.path_join(String.as_str(prog.manifest_data.root_dir), String.as_str(rel_stria))
+        if os.file_exists(String.as_str(c_root)) {
+            return ResolvedImport.{
+                found: true,
+                path: manifest.path_normalize(String.as_str(c_root)),
+                is_std: false,
+                src_root: String.from_str(owner_src_root),
+                dep_alias: String.new(),
+            }
+        }
+        return ResolvedImport.{ found: false, path: String.new(), is_std: false, src_root: String.new(), dep_alias: String.new() }
+    }
+
+    // Standalone file std/<name> lookup.
+    if manifest.starts_with(mod_path, "std/") and (!String.is_empty(st.std_dir)) {
+        var sub = String.from_str(Slice.sub(mod_path, 4usize, Slice.len(mod_path)))
+        String.push_str(inout sub, ".stria")
+        let c_std = manifest.path_join(String.as_str(st.std_dir), String.as_str(sub))
+        if os.file_exists(String.as_str(c_std)) {
+            return ResolvedImport.{
+                found: true,
+                path: manifest.path_normalize(String.as_str(c_std)),
+                is_std: true,
+                src_root: String.from_str(String.as_str(st.std_dir)),
+                dep_alias: String.new(),
+            }
+        }
+    }
+
+    if Slice.len(owner_src_root) > 0usize {
+        let c_base = manifest.path_join(owner_src_root, String.as_str(rel_stria))
+        if os.file_exists(String.as_str(c_base)) {
+            return ResolvedImport.{
+                found: true,
+                path: manifest.path_normalize(String.as_str(c_base)),
+                is_std: false,
+                src_root: String.from_str(owner_src_root),
+                dep_alias: String.from_str(owner_dep_alias),
+            }
+        }
+    }
+    let c_entry = manifest.path_join(String.as_str(st.entry_base_dir), String.as_str(rel_stria))
+    if os.file_exists(String.as_str(c_entry)) {
+        return ResolvedImport.{
+            found: true,
+            path: manifest.path_normalize(String.as_str(c_entry)),
+            is_std: false,
+            src_root: String.from_str(String.as_str(st.entry_base_dir)),
+            dep_alias: String.new(),
+        }
+    }
+    let c_local = manifest.path_join(importer_dir, String.as_str(rel_stria))
+    if os.file_exists(String.as_str(c_local)) {
+        return ResolvedImport.{
+            found: true,
+            path: manifest.path_normalize(String.as_str(c_local)),
+            is_std: false,
+            src_root: String.from_str(owner_src_root),
+            dep_alias: String.from_str(owner_dep_alias),
+        }
+    }
+    ResolvedImport.{ found: false, path: String.new(), is_std: false, src_root: String.new(), dep_alias: String.new() }
+}
+
+fn find_loaded_module(in st: LoaderState, key: Str) -> Option[u32] {
+    let n = Vec.len(st.loaded_keys)
+    for i in 0usize..n {
+        if String.as_str(st.loaded_keys[i]) == key {
+            return Option.[u32].Some(st.loaded_ids[i])
+        }
+    }
+    Option.[u32].None
+}
+
+fn find_active_module(in st: LoaderState, key: Str) -> Option[usize] {
+    let n = Vec.len(st.active_keys)
+    for i in 0usize..n {
+        if String.as_str(st.active_keys[i]) == key {
+            return Option.[usize].Some(i)
+        }
+    }
+    Option.[usize].None
+}
+
+fn matches_expected_mod(declared: Str, expected: Str) -> bool {
+    (Slice.len(expected) == 0usize) or (declared == expected)
+}
+
+fn load_recursive(
+    inout st: LoaderState,
+    inout sm: source.SourceMap,
+    inout strings: intern.StringInterner,
+    inout pool: ast.AstPool,
+    inout diags: diag.DiagBag,
+    inout prog: Program,
+    file_path: Str,
+    expected_mod: Str,
+    owner_src_root: Str,
+    owner_dep_alias: Str,
+    is_std: bool,
+    import_span: source.Span,
+) -> Option[u32] needs Alloc {
+    match find_loaded_module(st, file_path) {
+        .Some(cached_id) => {
+            let cached_decl = String.as_str(st.loaded_declared[usize.from(cached_id)])
+            if !matches_expected_mod(cached_decl, expected_mod) {
+                let msg = String.fmt("module declares '{}', expected '{}'", cached_decl, expected_mod)
+                diag.error(inout diags, "E_MOD_NAME_MISMATCH", import_span, String.as_str(msg))
+            }
+            return Option.[u32].Some(cached_id)
+        }
+        .None => {}
+    }
+
+    match find_active_module(st, file_path) {
+        .Some(cycle_idx) => {
+            var chain = String.new()
+            let total_active = Vec.len(st.active_names)
+            var j = cycle_idx
+            loop {
+                if j >= total_active {
+                    break
+                }
+                String.push_str(inout chain, String.as_str(st.active_names[j]))
+                String.push_str(inout chain, " -> ")
+                j = j + 1usize
+            }
+            String.push_str(inout chain, String.as_str(st.active_names[cycle_idx]))
+            let msg = String.fmt("cyclic module import detected: {}", String.as_str(chain))
+            diag.error_with_hint(
+                inout diags,
+                "E_MOD_CYCLE",
+                import_span,
+                String.as_str(msg),
+                "break the cycle by moving shared types into a lower-layer module",
+            )
+            return Option.[u32].None
+        }
+        .None => {}
+    }
+
+    let maybe_bytes = os.read_file(file_path)
+    var fid: u32 = source.INVALID_FILE
+    match move maybe_bytes {
+        .Some(bytes) => {
+            fid = source.add_file(inout sm, file_path, move bytes)
+        }
+        .None => {
+            let msg = String.fmt("cannot open source file '{}'", file_path)
+            diag.error(inout diags, "E_IO_OPEN", import_span, String.as_str(msg))
+            return Option.[u32].None
+        }
+    }
+
+    let errs_before = diag.error_count(diags)
+    let toks = lexer.lex_file(fid, sm, inout strings, inout diags)
+    let file_root = parser.parse_file(toks, sm, inout strings, inout pool, inout diags)
+    if (diag.error_count(diags) > errs_before) or (file_root == ast.INVALID_NODE) or
+        (pool.kinds[usize.from(file_root)] != ast.NODE_FILE) {
+        return Option.[u32].None
+    }
+
+    let decl_sym = pool.names[usize.from(file_root)]
+    let declared_path = if decl_sym != intern.INVALID_SYM {
+        String.from_str(intern.get(strings, decl_sym))
+    } else {
+        String.from_str(manifest.path_stem(file_path))
+    }
+    if !matches_expected_mod(String.as_str(declared_path), expected_mod) {
+        let msg = String.fmt("module declares '{}', expected '{}'", String.as_str(declared_path), expected_mod)
+        diag.error(inout diags, "E_MOD_NAME_MISMATCH", ast.span_of(pool, file_root), String.as_str(msg))
+    }
+
+    let canonical_mod = if Slice.len(expected_mod) == 0usize {
+        String.from_str(String.as_str(declared_path))
+    } else {
+        String.from_str(expected_mod)
+    }
+
+    Vec.push(inout st.active_keys, String.from_str(file_path))
+    Vec.push(inout st.active_names, String.from_str(String.as_str(canonical_mod)))
+
+    var resolved_imports = Vec.[ModuleImport].new()
+    var seen_aliases = Vec.[u32].new()
+
+    let list_start = pool.a[usize.from(file_root)]
+    let list_count = pool.b[usize.from(file_root)]
+    var idx: u32 = 0u32
+    loop {
+        if idx >= list_count {
+            break
+        }
+        let decl = pool.lists[usize.from(list_start + idx)]
+        idx = idx + 1u32
+        if pool.kinds[usize.from(decl)] != ast.NODE_IMPORT_DECL {
+            continue
+        }
+        let target_sym = pool.names[usize.from(decl)]
+        if target_sym == intern.INVALID_SYM {
+            continue
+        }
+        let target_str = String.from_str(intern.get(strings, target_sym))
+        var alias_sym = pool.a[usize.from(decl)]
+        if alias_sym == intern.INVALID_SYM {
+            alias_sym = intern.intern(inout strings, last_segment(String.as_str(target_str)))
+        }
+        var dup = false
+        for si in 0usize..Vec.len(seen_aliases) {
+            if seen_aliases[si] == alias_sym {
+                dup = true
+                break
+            }
+        }
+        if dup {
+            let msg = String.fmt("duplicate import alias '{}'", intern.get(strings, alias_sym))
+            diag.error(inout diags, "E_MOD_DUPLICATE_ALIAS", ast.span_of(pool, decl), String.as_str(msg))
+            continue
+        }
+        Vec.push(inout seen_aliases, alias_sym)
+
+        let imp_dir = manifest.path_parent(file_path)
+        let res = resolve_import_file(st, prog, String.as_str(target_str), imp_dir, owner_src_root, owner_dep_alias)
+        if !res.found {
+            let msg = String.fmt("cannot find module '{}'", String.as_str(target_str))
+            diag.error(inout diags, "E_MOD_NOT_FOUND", ast.span_of(pool, decl), String.as_str(msg))
+            continue
+        }
+
+        let import_span = ast.span_of(pool, decl)
+        let target_mod_opt = load_recursive(
+            inout st,
+            inout sm,
+            inout strings,
+            inout pool,
+            inout diags,
+            inout prog,
+            String.as_str(res.path),
+            String.as_str(target_str),
+            String.as_str(res.src_root),
+            String.as_str(res.dep_alias),
+            res.is_std,
+            import_span,
+        )
+        match target_mod_opt {
+            .Some(tid) => {
+                Vec.push(
+                    inout resolved_imports,
+                    ModuleImport.{ alias: alias_sym, target_mod: tid, span: ast.span_of(pool, decl) },
+                )
+            }
+            .None => {}
+        }
+    }
+
+    let _ = Vec.pop(inout st.active_keys)
+    let _ = Vec.pop(inout st.active_names)
+
+    let my_id = u32.trunc(Vec.len(prog.modules))
+    let path_sym = intern.intern(inout strings, String.as_str(canonical_mod))
+    var pkg_ffi_allowed = true
+    if prog.has_manifest {
+        if is_std {
+            pkg_ffi_allowed = true
+        } else if Slice.len(owner_dep_alias) > 0usize {
+            var dep_allowed = false
+            let dn = Vec.len(prog.manifest_data.allow_ffi_deps)
+            for di in 0usize..dn {
+                if String.as_str(prog.manifest_data.allow_ffi_deps[di]) == owner_dep_alias {
+                    dep_allowed = true
+                    break
+                }
+            }
+            pkg_ffi_allowed = dep_allowed
+        } else {
+            var matched = false
+            let fn_count = Vec.len(prog.manifest_data.ffi_modules)
+            for fi in 0usize..fn_count {
+                let pat = String.as_str(prog.manifest_data.ffi_modules[fi])
+                if manifest.match_module_glob(pat, String.as_str(canonical_mod)) or
+                    manifest.match_module_glob(pat, String.as_str(declared_path)) {
+                    matched = true
+                    break
+                }
+            }
+            pkg_ffi_allowed = matched
+        }
+    } else {
+        pkg_ffi_allowed = true
+    }
+
+    let pkg_root = if prog.has_manifest {
+        String.from_str(String.as_str(prog.manifest_data.root_dir))
+    } else {
+        String.from_str(manifest.path_parent(file_path))
+    }
+
+    Vec.push(inout st.loaded_keys, String.from_str(file_path))
+    Vec.push(inout st.loaded_ids, my_id)
+    Vec.push(inout st.loaded_declared, String.from_str(String.as_str(declared_path)))
+
+    Vec.push(
+        inout prog.modules,
+        LoadedModule.{
+            id: my_id,
+            path_str: move canonical_mod,
+            local_path: move declared_path,
+            path_sym: path_sym,
+            file_path: String.from_str(file_path),
+            package_root: move pkg_root,
+            file_id: fid,
+            file_root: file_root,
+            is_std: is_std,
+            package_ffi_allowed: pkg_ffi_allowed,
+            imports: move resolved_imports,
+        },
+    )
+    Option.[u32].Some(my_id)
+}
+
+fn check_dep_rules(in prog: Program, inout diags: diag.DiagBag) needs Alloc {
+    if !prog.has_manifest {
+        return
+    }
+    let rule_count = Vec.len(prog.manifest_data.dep_rules)
+    if rule_count == 0usize {
+        return
+    }
+    let mod_count = Vec.len(prog.modules)
+    for mi in 0usize..mod_count {
+        let mod_path = String.as_str(prog.modules[mi].path_str)
+        for ri in 0usize..rule_count {
+            var matches_from = false
+            let from_count = Vec.len(prog.manifest_data.dep_rules[ri].from)
+            for fi in 0usize..from_count {
+                if manifest.match_module_glob(String.as_str(prog.manifest_data.dep_rules[ri].from[fi]), mod_path) {
+                    matches_from = true
+                    break
+                }
+            }
+            if !matches_from {
+                continue
+            }
+            let imp_count = Vec.len(prog.modules[mi].imports)
+            for ii in 0usize..imp_count {
+                let direct_target = prog.modules[mi].imports[ii].target_mod
+                let direct_span = prog.modules[mi].imports[ii].span
+                var queue = Vec.[u32].new()
+                var visited = Vec.[u8].new()
+                Vec.resize(inout visited, mod_count, 0u8)
+                Vec.push(inout queue, direct_target)
+                visited[usize.from(direct_target)] = 1u8
+
+                var qhead: usize = 0usize
+                var reported = false
+                loop {
+                    if (qhead >= Vec.len(queue)) or reported {
+                        break
+                    }
+                    let cur_id = queue[qhead]
+                    qhead = qhead + 1usize
+                    let cur_path = String.as_str(prog.modules[usize.from(cur_id)].path_str)
+                    let forbid_count = Vec.len(prog.manifest_data.dep_rules[ri].forbid_transitive)
+                    for pfi in 0usize..forbid_count {
+                        let fpat = String.as_str(prog.manifest_data.dep_rules[ri].forbid_transitive[pfi])
+                        if manifest.match_module_glob(fpat, cur_path) {
+                            let msg = String.fmt(
+                                "module '{}' cannot transitively depend on '{}' (forbidden by [[dep_rules]] pattern '{}')",
+                                mod_path,
+                                cur_path,
+                                fpat,
+                            )
+                            diag.error(inout diags, "E_MOD_DEP_RULE", direct_span, String.as_str(msg))
+                            reported = true
+                            break
+                        }
+                    }
+                    if reported {
+                        break
+                    }
+                    let next_count = Vec.len(prog.modules[usize.from(cur_id)].imports)
+                    for ni in 0usize..next_count {
+                        let nid = prog.modules[usize.from(cur_id)].imports[ni].target_mod
+                        if visited[usize.from(nid)] == 0u8 {
+                            visited[usize.from(nid)] = 1u8
+                            Vec.push(inout queue, nid)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn resolve_default_entry(in m: manifest.Manifest) -> String needs Alloc {
+    if !String.is_empty(m.entry) {
+        return manifest.path_join(String.as_str(m.root_dir), String.as_str(m.entry))
+    }
+    let src_root = manifest.path_join(String.as_str(m.root_dir), String.as_str(m.src_dir))
+    let main_cand = manifest.path_join(String.as_str(src_root), "main.stria")
+    if os.file_exists(String.as_str(main_cand)) {
+        return main_cand
+    }
+    let lib_cand = manifest.path_join(String.as_str(src_root), "lib.stria")
+    if os.file_exists(String.as_str(lib_cand)) {
+        return lib_cand
+    }
+    main_cand
+}
+
+pub fn load_program(
+    entry_input: Str,
+    inout sm: source.SourceMap,
+    inout strings: intern.StringInterner,
+    inout pool: ast.AstPool,
+    inout diags: diag.DiagBag,
+) -> Program needs Alloc {
+    var prog = empty_program()
+    let errs_before = diag.error_count(diags)
+    let abs_input = manifest.path_abs(entry_input)
+    var entry_file = String.from_str(String.as_str(abs_input))
+
+    if os.is_dir(String.as_str(abs_input)) {
+        let mf = manifest.path_join(String.as_str(abs_input), "stria.toml")
+        if !os.file_exists(String.as_str(mf)) {
+            let msg = String.fmt("directory '{}' does not contain stria.toml", entry_input)
+            diag.error(inout diags, "E_IO_OPEN", source.span_invalid(), String.as_str(msg))
+            return prog
+        }
+        let m = manifest.load_manifest(String.as_str(mf), inout diags)
+        if !m.valid {
+            return prog
+        }
+        entry_file = resolve_default_entry(m)
+        prog.has_manifest = true
+        prog.manifest_data = move m
+    } else if manifest.path_filename(String.as_str(abs_input)) == "stria.toml" {
+        let m = manifest.load_manifest(String.as_str(abs_input), inout diags)
+        if !m.valid {
+            return prog
+        }
+        entry_file = resolve_default_entry(m)
+        prog.has_manifest = true
+        prog.manifest_data = move m
+    } else {
+        let parent = manifest.path_parent(String.as_str(abs_input))
+        match manifest.find_manifest_upward(parent) {
+            .Some(mf) => {
+                let m = manifest.load_manifest(String.as_str(mf), inout diags)
+                if !m.valid {
+                    return prog
+                }
+                prog.has_manifest = true
+                prog.manifest_data = move m
+            }
+            .None => {}
+        }
+    }
+
+    let norm_entry = manifest.path_normalize(String.as_str(entry_file))
+    let entry_base = String.from_str(manifest.path_parent(String.as_str(norm_entry)))
+    let std_dir = resolve_std_dir(String.as_str(entry_base))
+
+    var st = LoaderState.{
+        entry_base_dir: String.from_str(String.as_str(entry_base)),
+        std_dir: move std_dir,
+        loaded_keys: Vec.[String].new(),
+        loaded_ids: Vec.[u32].new(),
+        loaded_declared: Vec.[String].new(),
+        active_keys: Vec.[String].new(),
+        active_names: Vec.[String].new(),
+    }
+
+    let root_src_dir = if prog.has_manifest {
+        manifest.path_join(String.as_str(prog.manifest_data.root_dir), String.as_str(prog.manifest_data.src_dir))
+    } else {
+        String.from_str(String.as_str(entry_base))
+    }
+    let entry_is_std = is_path_under_dir(String.as_str(norm_entry), String.as_str(st.std_dir))
+
+    let entry_opt = load_recursive(
+        inout st,
+        inout sm,
+        inout strings,
+        inout pool,
+        inout diags,
+        inout prog,
+        String.as_str(norm_entry),
+        "",
+        String.as_str(root_src_dir),
+        "",
+        entry_is_std,
+        source.span_invalid(),
+    )
+    match entry_opt {
+        .Some(eid) => {
+            prog.entry_module_id = eid
+            check_dep_rules(prog, inout diags)
+        }
+        .None => {}
+    }
+
+    let _ = errs_before
+    prog
+}
+
+pub fn program_from_single_source(
+    path: Str,
+    code: Str,
+    ffi_allowed: bool,
+    inout sm: source.SourceMap,
+    inout strings: intern.StringInterner,
+    inout pool: ast.AstPool,
+    inout diags: diag.DiagBag,
+) -> Program needs Alloc {
+    var prog = empty_program()
+    let fid = source.add_file_str(inout sm, path, code)
+    let toks = lexer.lex_file(fid, sm, inout strings, inout diags)
+    let file_root = parser.parse_file(toks, sm, inout strings, inout pool, inout diags)
+    if (file_root == ast.INVALID_NODE) or (pool.kinds[usize.from(file_root)] != ast.NODE_FILE) {
+        return prog
+    }
+    let decl_sym = pool.names[usize.from(file_root)]
+    let mod_name = if decl_sym != intern.INVALID_SYM {
+        String.from_str(intern.get(strings, decl_sym))
+    } else {
+        String.from_str(manifest.path_stem(path))
+    }
+    let path_sym = intern.intern(inout strings, String.as_str(mod_name))
+    Vec.push(
+        inout prog.modules,
+        LoadedModule.{
+            id: 0u32,
+            path_str: String.from_str(String.as_str(mod_name)),
+            local_path: move mod_name,
+            path_sym: path_sym,
+            file_path: String.from_str(path),
+            package_root: String.from_str("."),
+            file_id: fid,
+            file_root: file_root,
+            is_std: false,
+            package_ffi_allowed: ffi_allowed,
+            imports: Vec.[ModuleImport].new(),
+        },
+    )
+    prog.entry_module_id = 0u32
+    prog
+}
+
+test "module path validation and single source loader" {
+    assert(is_valid_module_path("sys/os"))
+    assert(is_valid_module_path("core/math/vec2"))
+    assert(!is_valid_module_path(""))
+    assert(!is_valid_module_path("/abs"))
+    assert(!is_valid_module_path("a/../b"))
+    assert(last_segment("sys/os") == "os")
+    assert(last_segment("main") == "main")
+
+    var sm = source.new()
+    var strings = intern.new()
+    var pool = ast.new()
+    var diags = diag.new()
+    let prog = program_from_single_source(
+        "demo.stria",
+        "module demo\nfn main() -> i32 { 0 }\n",
+        true,
+        inout sm,
+        inout strings,
+        inout pool,
+        inout diags,
+    )
+    assert(!diag.has_errors(diags))
+    assert(Vec.len(prog.modules) == 1usize)
+    assert(prog.entry_module_id == 0u32)
+    assert(String.as_str(prog.modules[0usize].path_str) == "demo")
+}

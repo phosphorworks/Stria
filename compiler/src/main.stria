@@ -7,16 +7,20 @@ import ast
 import diag
 import intern
 import lexer
+import modules
 import parser
+import sema
 import source
 import sys/os as os
 import token
+import types
 
 fn print_usage() {
     let _ = os.write_stderr("Usage:\n")
     let _ = os.write_stderr("  stria_selfhost lex <file.stria> [--json]\n")
     let _ = os.write_stderr("  stria_selfhost parse <file.stria> [--json]\n")
     let _ = os.write_stderr("  stria_selfhost check-syntax <file1.stria> [file2.stria ...] [--json]\n")
+    let _ = os.write_stderr("  stria_selfhost check <file.stria | dir | stria.toml> [--json]\n")
 }
 
 fn load_source_file(inout sm: source.SourceMap, path: Str, inout diags: diag.DiagBag) -> u32 needs Alloc {
@@ -182,6 +186,52 @@ fn run_check_syntax(args: view [Str], path_indices: view [usize], json_mode: boo
     if ok and write_ok { 0 } else { 1 }
 }
 
+fn run_check(target: Str, json_mode: bool) -> i32 needs Alloc {
+    var sm = source.new()
+    var strings = intern.new()
+    var diags = diag.new()
+    var pool = ast.new()
+    var mod_count: u64 = 0u64
+    var type_count: u64 = 0u64
+    var fn_count: u64 = 0u64
+
+    let prog = modules.load_program(target, inout sm, inout strings, inout pool, inout diags)
+    mod_count = u64.from(Vec.len(prog.modules))
+    if (!diag.has_errors(diags)) and (prog.entry_module_id != modules.INVALID_MOD) {
+        let res = sema.check_program(pool, prog, inout strings, inout diags)
+        type_count = u64.from(types.count(res.types))
+        fn_count = u64.from(Vec.len(res.fns))
+    }
+
+    let ok = !diag.has_errors(diags)
+    var write_ok = true
+    if json_mode {
+        var out = String.with_capacity(256usize)
+        if ok {
+            String.push_str(inout out, "{\"ok\":true,\"modules\":")
+        } else {
+            String.push_str(inout out, "{\"ok\":false,\"modules\":")
+        }
+        diag.push_u64_dec(inout out, mod_count)
+        String.push_str(inout out, ",\"types\":")
+        diag.push_u64_dec(inout out, type_count)
+        String.push_str(inout out, ",\"fns\":")
+        diag.push_u64_dec(inout out, fn_count)
+        String.push_str(inout out, ",\"diagnostics\":")
+        diag.push_diagnostics_json_array(inout out, diags, sm)
+        String.push_str(inout out, "}\n")
+        write_ok = os.write_stdout(String.as_str(out))
+    } else if ok {
+        let line = String.fmt("check ok: {} ({} modules, {} types, {} fns)\n", target, mod_count, type_count, fn_count)
+        write_ok = os.write_stdout(String.as_str(line))
+    } else {
+        let report = diag.render_human(diags, sm)
+        let _ = os.write_stderr(String.as_str(report))
+    }
+
+    if ok and write_ok { 0 } else { 1 }
+}
+
 fn main(args: view [Str]) -> i32 needs Alloc {
     let argc = Slice.len(args)
     if argc < 2usize {
@@ -227,6 +277,13 @@ fn main(args: view [Str]) -> i32 needs Alloc {
             return 1
         }
         return run_check_syntax(args, Vec.as_slice(path_indices), json_mode)
+    }
+    if cmd == "check" {
+        if path_count != 1usize {
+            print_usage()
+            return 1
+        }
+        return run_check(args[path_indices[0usize]], json_mode)
     }
 
     print_usage()

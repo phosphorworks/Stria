@@ -1147,6 +1147,7 @@ private:
         bool isErrOnly = false;
         std::vector<uint32_t> readLocals;
         std::vector<uint32_t> mutLocals;
+        std::vector<uint32_t> rebindLocals;
         std::vector<uint32_t> movedLocals;
     };
 
@@ -1482,8 +1483,10 @@ private:
     struct CallArgTracker
     {
         size_t outerLocalLimit = 0;
-        std::unordered_set<uint32_t> locals;
-        std::unordered_set<uint32_t> mutLocals;
+        std::unordered_set<uint32_t> locals{};
+        std::unordered_set<uint32_t> mutLocals{};
+        std::unordered_set<uint32_t> rebindLocals{};
+        bool isDeferTracker = false;
     };
 
     struct PlaceMutInfo
@@ -1573,6 +1576,7 @@ private:
     std::unordered_map<uint32_t, std::vector<ProjectedCapture>> m_lambdaProjectedCaptures;
     std::unordered_map<uint32_t, std::vector<LambdaCapture>> m_localClosureCaptures;
     bool m_suppressIdentCaptureAndPinCheck = false;
+    bool m_suppressIdentReadTrack = false;
     std::unordered_set<uint32_t> m_coercedFnSet;
     std::unordered_set<CapId> m_activeCaps;
     std::vector<TypeId> m_curFailTypes;
@@ -2340,7 +2344,7 @@ private:
     }
 
     void recordMutatedLocal(uint32_t lid, Span sp = Span{}, uint32_t colIndex = std::numeric_limits<uint32_t>::max(),
-                            std::string_view reason = "mutated")
+                            std::string_view reason = "mutated", bool walkOrigins = true)
     {
         if (lid == 0) {
             return;
@@ -2348,10 +2352,15 @@ private:
         for (auto& tr : m_mutatedTrackers) {
             if (lid < tr.outerLocalLimit) {
                 tr.locals.insert(lid);
+                if (walkOrigins) {
+                    tr.mutLocals.insert(lid);
+                } else {
+                    tr.rebindLocals.insert(lid);
+                }
             }
         }
         invalidateBorrowsForAccess(lid, colIndex, /*isMutAccess=*/true, sp, /*skipBorrowLid=*/lid, reason,
-                                   /*markInvalidations=*/m_deferDepth == 0);
+                                   /*markInvalidations=*/m_deferDepth == 0, walkOrigins);
     }
 
     static bool borrowColsOverlap(uint32_t a, uint32_t b)
@@ -2375,14 +2384,19 @@ private:
     }
 
     void markBorrowsInvalidatedIn(std::vector<BorrowInvalidation>& target, uint32_t ownerLid, uint32_t colIndex,
-                                  bool isMutAccess, Span sp, uint32_t skipBorrowLid, std::string_view reason) const
+                                  bool isMutAccess, Span sp, uint32_t skipBorrowLid, std::string_view reason,
+                                  bool walkOrigins = true) const
     {
         if (ownerLid == 0) {
             return;
         }
         std::vector<std::pair<uint32_t, uint32_t>> affected;
-        std::unordered_set<uint32_t> visited;
-        collectAffectedOwners(ownerLid, colIndex, affected, visited);
+        if (walkOrigins) {
+            std::unordered_set<uint32_t> visited;
+            collectAffectedOwners(ownerLid, colIndex, affected, visited);
+        } else {
+            affected.emplace_back(ownerLid, colIndex);
+        }
         if (target.size() < m_out.locals.size()) {
             target.resize(m_out.locals.size());
         }
@@ -2420,14 +2434,19 @@ private:
     }
 
     void invalidateBorrowsForAccess(uint32_t ownerLid, uint32_t colIndex, bool isMutAccess, Span sp,
-                                    uint32_t skipBorrowLid, std::string_view reason, bool markInvalidations = true)
+                                    uint32_t skipBorrowLid, std::string_view reason, bool markInvalidations = true,
+                                    bool walkOrigins = true)
     {
         if (ownerLid == 0) {
             return;
         }
         std::vector<std::pair<uint32_t, uint32_t>> affected;
-        std::unordered_set<uint32_t> visited;
-        collectAffectedOwners(ownerLid, colIndex, affected, visited);
+        if (walkOrigins) {
+            std::unordered_set<uint32_t> visited;
+            collectAffectedOwners(ownerLid, colIndex, affected, visited);
+        } else {
+            affected.emplace_back(ownerLid, colIndex);
+        }
 
         // Check active lexical pins (e.g. `with Scratch = inout arena`, `for` loops). Runs even inside `defer`.
         for (const auto& pin : m_activePins) {
@@ -2449,7 +2468,8 @@ private:
         }
 
         if (markInvalidations) {
-            markBorrowsInvalidatedIn(m_borrowInvalidated, ownerLid, colIndex, isMutAccess, sp, skipBorrowLid, reason);
+            markBorrowsInvalidatedIn(m_borrowInvalidated, ownerLid, colIndex, isMutAccess, sp, skipBorrowLid, reason,
+                                     walkOrigins);
         }
     }
 
@@ -6450,6 +6470,11 @@ private:
                     markBorrowsInvalidatedIn(simInv, ml, std::numeric_limits<uint32_t>::max(), /*isMutAccess=*/true,
                                              dit->span, /*skipBorrowLid=*/ml, "mutated in defer");
                 }
+                for (uint32_t rl : dit->rebindLocals) {
+                    markBorrowsInvalidatedIn(simInv, rl, std::numeric_limits<uint32_t>::max(), /*isMutAccess=*/true,
+                                             dit->span, /*skipBorrowLid=*/rl, "mutated in defer",
+                                             /*walkOrigins=*/false);
+                }
                 for (uint32_t ml : dit->movedLocals) {
                     markBorrowsInvalidatedIn(simInv, ml, std::numeric_limits<uint32_t>::max(), /*isMutAccess=*/true,
                                              dit->span, /*skipBorrowLid=*/ml, "moved in defer");
@@ -7345,12 +7370,15 @@ private:
             const NodeId lhs = m_ast.a[st];
             const NodeId rhs = m_ast.b[st];
             const bool isBareIdent = (m_ast.kinds[lhs] == NodeKind::IdentExpr);
+            const bool prevSuppressRead = m_suppressIdentReadTrack;
+            m_suppressIdentReadTrack = isBareIdent;
             const TypeId lhsTy = checkExpr(lhs, kErrorType, /*forPlaceWrite=*/true);
+            m_suppressIdentReadTrack = prevSuppressRead;
             const uint32_t rootLocal = checkMutablePlace(lhs);
             const bool lhsRootWasMoved = (rootLocal != 0 && rootLocal < m_moved.size() && m_moved[rootLocal]);
 
             // Runtime evaluates LHS place first, then RHS; forbid mutating/moving a projected LHS root during RHS.
-            m_mutatedTrackers.push_back(CallArgTracker{m_out.locals.size(), {}, {}});
+            m_mutatedTrackers.push_back(CallArgTracker{m_out.locals.size(), {}, {}, {}, false});
             const TypeId rhsHint = (lhsTy == kNeverType) ? kErrorType : lhsTy;
             const TypeId rhsTy = checkExpr(rhs, rhsHint);
             if (lhsTy != kNeverType) {
@@ -7435,10 +7463,13 @@ private:
 
             checkPinnedBorrowConflict(rootLocal, std::numeric_limits<uint32_t>::max(), /*isMut=*/true,
                                       m_ast.spans[lhs]);
-            recordMutatedLocal(rootLocal, m_ast.spans[lhs]);
+            const bool isRefAliasBinding = rootLocal != 0 && rootLocal < m_out.locals.size()
+                && m_out.locals[rootLocal].isInoutParam && !m_out.locals[rootLocal].isParam;
+            recordMutatedLocal(rootLocal, m_ast.spans[lhs], std::numeric_limits<uint32_t>::max(), "mutated",
+                               /*walkOrigins=*/!isBareIdent || isRefAliasBinding);
             recordLambdaCapture(rootLocal, CaptureMode::Inout, m_ast.spans[lhs]);
             if (rhsTy != kNeverType && rootLocal != 0) {
-                if (isBareIdent) {
+                if (isBareIdent && !isRefAliasBinding) {
                     if (const auto bit = m_nodeBorrowOrigins.find(rhs); bit != m_nodeBorrowOrigins.end()) {
                         m_localBorrowOrigins[rootLocal] = bit->second;
                     } else {
@@ -7478,13 +7509,14 @@ private:
             const bool isErrOnly = (m_ast.kinds[st] == NodeKind::ErrDeferStmt);
             const size_t outerLocalLimit = m_out.locals.size();
             const std::vector<bool> savedMoved = m_moved;
+            const auto savedBorrowOrigins = m_localBorrowOrigins;
             const size_t prevLoopFloor = m_deferLoopFloor;
             if (m_deferDepth == 0) {
                 m_deferLoopFloor = m_loops.size();
             }
             ++m_deferDepth;
-            m_callArgTrackers.push_back(CallArgTracker{outerLocalLimit, {}, {}});
-            m_mutatedTrackers.push_back(CallArgTracker{outerLocalLimit, {}, {}});
+            m_callArgTrackers.push_back(CallArgTracker{outerLocalLimit, {}, {}, {}, true});
+            m_mutatedTrackers.push_back(CallArgTracker{outerLocalLimit, {}, {}, {}, false});
             const NodeId expr = m_ast.a[st];
             const TypeId ty = checkExpr(expr, kUnitType);
             if (ty != kErrorType && ty != kNeverType && m_out.types.isLinear(ty)) {
@@ -7498,12 +7530,14 @@ private:
             auto touchedReads = std::move(m_callArgTrackers.back().locals);
             auto touchedMuts = std::move(m_callArgTrackers.back().mutLocals);
             m_callArgTrackers.pop_back();
-            for (uint32_t ml : m_mutatedTrackers.back().locals) {
+            for (uint32_t ml : m_mutatedTrackers.back().mutLocals) {
                 touchedMuts.insert(ml);
             }
+            auto touchedRebinds = std::move(m_mutatedTrackers.back().rebindLocals);
             m_mutatedTrackers.pop_back();
             --m_deferDepth;
             m_deferLoopFloor = prevLoopFloor;
+            m_localBorrowOrigins = savedBorrowOrigins;
 
             DeferEntry entry;
             entry.expr = expr;
@@ -7517,6 +7551,12 @@ private:
             for (uint32_t ml : touchedMuts) {
                 if (std::find(entry.movedLocals.begin(), entry.movedLocals.end(), ml) == entry.movedLocals.end()) {
                     entry.mutLocals.push_back(ml);
+                }
+            }
+            for (uint32_t rl : touchedRebinds) {
+                if (std::find(entry.movedLocals.begin(), entry.movedLocals.end(), rl) == entry.movedLocals.end()
+                    && std::find(entry.mutLocals.begin(), entry.mutLocals.end(), rl) == entry.mutLocals.end()) {
+                    entry.rebindLocals.push_back(rl);
                 }
             }
             for (uint32_t rl : touchedReads) {
@@ -7720,7 +7760,7 @@ private:
             }
 
             if (lockRoot != 0) {
-                m_mutatedTrackers.push_back(CallArgTracker{m_out.locals.size(), {}, {}});
+                m_mutatedTrackers.push_back(CallArgTracker{m_out.locals.size(), {}, {}, {}, false});
             }
             const TypeId fastTy = checkBlock(fastBlock, kUnitType);
 
@@ -7954,6 +7994,17 @@ private:
                                                       m_ast.spans[iter]);
                             recordMutatedLocal(sliceRoot, m_ast.spans[iter]);
                             recordLambdaCapture(sliceRoot, CaptureMode::Inout, m_ast.spans[iter]);
+                        } else {
+                            const auto origins =
+                                collectExprBorrowOrigins(iter, /*forceMut=*/true, /*forceImmut=*/false);
+                            for (const auto& orig : origins) {
+                                if (orig.ownerLocalId != 0) {
+                                    checkPinnedBorrowConflict(orig.ownerLocalId, orig.colIndex, /*isMut=*/true,
+                                                              m_ast.spans[iter]);
+                                    recordMutatedLocal(orig.ownerLocalId, m_ast.spans[iter], orig.colIndex);
+                                    recordLambdaCapture(orig.ownerLocalId, CaptureMode::Inout, m_ast.spans[iter]);
+                                }
+                            }
                         }
                     } else if (elemTy != kErrorType && !m_out.types.isPlain(elemTy)) {
                         m_diags.error("E_SEMA_FOR_NON_PLAIN", m_ast.spans[iter],
@@ -8069,7 +8120,7 @@ private:
                                         {},
                                         false});
             if (iterGuardRoot != 0) {
-                m_mutatedTrackers.push_back(CallArgTracker{m_out.locals.size(), {}, {}});
+                m_mutatedTrackers.push_back(CallArgTracker{m_out.locals.size(), {}, {}, {}, false});
             }
             if (isIndependent) {
                 m_indForStack.push_back(IndependentForFrame{outerLocalLimit, loopIdx, {}, {}});
@@ -8544,7 +8595,18 @@ private:
             const uint32_t lid = lookupLocal(name);
             if (lid != 0) {
                 for (auto& tr : m_callArgTrackers) {
-                    if (lid < tr.outerLocalLimit) {
+                    if (lid >= tr.outerLocalLimit) {
+                        continue;
+                    }
+                    if (m_suppressIdentReadTrack) {
+                        if (tr.isDeferTracker) {
+                            continue;
+                        }
+                        tr.mutLocals.insert(lid);
+                        if (lid < m_out.locals.size() && m_out.locals[lid].isInoutParam && !m_out.locals[lid].isParam) {
+                            expandTrackedOrigins(lid, /*asMut=*/true, tr);
+                        }
+                    } else {
                         tr.locals.insert(lid);
                         expandTrackedOrigins(lid, /*asMut=*/false, tr);
                     }
@@ -9260,7 +9322,7 @@ private:
                                         /*allowTempTableCol=*/true);
             const uint32_t baseRoot = rootLocalOf(base);
             const bool baseWasMoved = (baseRoot != 0 && baseRoot < m_moved.size() && m_moved[baseRoot]);
-            m_mutatedTrackers.push_back(CallArgTracker{m_out.locals.size(), {}, {}});
+            m_mutatedTrackers.push_back(CallArgTracker{m_out.locals.size(), {}, {}, {}, false});
             const TypeId it = checkExpr(idxNode, kUSizeType);
             const auto idxMutated = std::move(m_mutatedTrackers.back().locals);
             m_mutatedTrackers.pop_back();
@@ -10994,8 +11056,8 @@ private:
             m_diags.error("E_SEMA_INOUT_REQUIRED", m_ast.spans[argNode],
                           "first argument to '" + std::string(fnLabel) + "' must be passed as `inout`");
         }
-        m_callArgTrackers.push_back(CallArgTracker{m_out.locals.size(), {}, {}});
-        m_mutatedTrackers.push_back(CallArgTracker{m_out.locals.size(), {}, {}});
+        m_callArgTrackers.push_back(CallArgTracker{m_out.locals.size(), {}, {}, {}, false});
+        m_mutatedTrackers.push_back(CallArgTracker{m_out.locals.size(), {}, {}, {}, false});
         const TypeId dstTy = checkExpr(argExpr, kErrorType);
         const auto argLocals = std::move(m_callArgTrackers.back().locals);
         auto argMutLocals = std::move(m_callArgTrackers.back().mutLocals);
@@ -11027,7 +11089,7 @@ private:
                                   + "' in '" + std::string(fnLabel) + "'");
             }
             mutRoots.insert(lid);
-            CallArgTracker lidOrigins{m_out.locals.size(), {}, {}};
+            CallArgTracker lidOrigins{m_out.locals.size(), {}, {}, {}, false};
             expandTrackedOrigins(lid, /*asMut=*/true, lidOrigins);
             for (uint32_t ml : lidOrigins.mutLocals) {
                 if (ml != lid && !argMutLocals.contains(ml)) {
@@ -11093,8 +11155,8 @@ private:
                           "argument to '" + std::string(fnLabel) + "' must not be marked 'inout'");
         }
         const NodeId argExpr = m_ast.a[argNode];
-        m_callArgTrackers.push_back(CallArgTracker{m_out.locals.size(), {}, {}});
-        m_mutatedTrackers.push_back(CallArgTracker{m_out.locals.size(), {}, {}});
+        m_callArgTrackers.push_back(CallArgTracker{m_out.locals.size(), {}, {}, {}, false});
+        m_mutatedTrackers.push_back(CallArgTracker{m_out.locals.size(), {}, {}, {}, false});
         const TypeId at = checkExpr(argExpr, expected);
         if (const auto boIt = m_nodeBorrowOrigins.find(argExpr); boIt != m_nodeBorrowOrigins.end()) {
             auto& tr = m_callArgTrackers.back();
@@ -11533,7 +11595,7 @@ private:
                 partialFnPtr = &partialFn;
             }
 
-            m_callArgTrackers.push_back(CallArgTracker{m_out.locals.size(), {}, {}});
+            m_callArgTrackers.push_back(CallArgTracker{m_out.locals.size(), {}, {}, {}, false});
             if (paramIsInout) {
                 if (!argInout) {
                     m_diags.error("E_SEMA_INOUT_REQUIRED", m_ast.spans[argNode],
@@ -11565,7 +11627,7 @@ private:
                                           + std::string(m_strings.view(m_out.locals[lid].name)) + "' in the same call");
                     }
                     mutRoots.insert(lid);
-                    CallArgTracker lidOrigins{m_out.locals.size(), {}, {}};
+                    CallArgTracker lidOrigins{m_out.locals.size(), {}, {}, {}, false};
                     expandTrackedOrigins(lid, /*asMut=*/true, lidOrigins);
                     for (uint32_t ml : lidOrigins.mutLocals) {
                         if (ml != lid && !argMutLocals.contains(ml)) {
@@ -12281,6 +12343,8 @@ private:
                             for (const auto& def : m_scopes[d].defers) {
                                 const bool defMuts = std::find(def.mutLocals.begin(), def.mutLocals.end(), pc.localId)
                                         != def.mutLocals.end()
+                                    || std::find(def.rebindLocals.begin(), def.rebindLocals.end(), pc.localId)
+                                        != def.rebindLocals.end()
                                     || std::find(def.movedLocals.begin(), def.movedLocals.end(), pc.localId)
                                         != def.movedLocals.end();
                                 const bool defReads =
@@ -12760,7 +12824,7 @@ private:
             const NodeId rowExpr = m_ast.a[rowArg];
             const TypeId expectedRow =
                 (m_out.types.kindOf(tt) == TypeKind::Table) ? m_out.types.internTableRow(tt) : kErrorType;
-            m_callArgTrackers.push_back(CallArgTracker{m_out.locals.size(), {}, {}});
+            m_callArgTrackers.push_back(CallArgTracker{m_out.locals.size(), {}, {}, {}, false});
             const TypeId rt = checkExpr(rowExpr, expectedRow);
             const auto rowLocals = std::move(m_callArgTrackers.back().locals);
             const auto rowMutLocals = std::move(m_callArgTrackers.back().mutLocals);
@@ -12810,7 +12874,7 @@ private:
 
             const TypeId expectedId =
                 (m_out.types.kindOf(tt) == TypeKind::Table) ? m_out.types.internId(tt) : kErrorType;
-            m_callArgTrackers.push_back(CallArgTracker{m_out.locals.size(), {}, {}});
+            m_callArgTrackers.push_back(CallArgTracker{m_out.locals.size(), {}, {}, {}, false});
             const TypeId it = checkExpr(m_ast.a[idArg], expectedId);
             const auto idLocals = std::move(m_callArgTrackers.back().locals);
             const auto idMutLocals = std::move(m_callArgTrackers.back().mutLocals);
@@ -12846,7 +12910,7 @@ private:
             std::unordered_set<uint32_t> mutRoots;
             std::unordered_set<uint32_t> readRoots;
             const NodeId tblExpr = m_ast.a[tblArg];
-            m_callArgTrackers.push_back(CallArgTracker{m_out.locals.size(), {}, {}});
+            m_callArgTrackers.push_back(CallArgTracker{m_out.locals.size(), {}, {}, {}, false});
             const TypeId tt = checkExpr(tblExpr, kErrorType);
             auto tblTr = std::move(m_callArgTrackers.back());
             m_callArgTrackers.pop_back();
@@ -12887,7 +12951,7 @@ private:
             std::unordered_set<uint32_t> mutRoots;
             std::unordered_set<uint32_t> readRoots;
             const NodeId tblExpr = m_ast.a[tblArg];
-            m_callArgTrackers.push_back(CallArgTracker{m_out.locals.size(), {}, {}});
+            m_callArgTrackers.push_back(CallArgTracker{m_out.locals.size(), {}, {}, {}, false});
             const TypeId tt = checkExpr(tblExpr, kErrorType);
             auto tblTr = std::move(m_callArgTrackers.back());
             m_callArgTrackers.pop_back();
@@ -14144,7 +14208,7 @@ private:
                         const NodeId rowExpr = m_ast.a[rowArg];
                         const TypeId expectedRow =
                             (m_out.types.kindOf(tt) == TypeKind::Table) ? m_out.types.internTableRow(tt) : kErrorType;
-                        m_callArgTrackers.push_back(CallArgTracker{m_out.locals.size(), {}, {}});
+                        m_callArgTrackers.push_back(CallArgTracker{m_out.locals.size(), {}, {}, {}, false});
                         const TypeId rt = checkExpr(rowExpr, expectedRow);
                         const auto rowLocals = std::move(m_callArgTrackers.back().locals);
                         const auto rowMutLocals = std::move(m_callArgTrackers.back().mutLocals);
@@ -15129,7 +15193,7 @@ private:
 
         // 4. Calling a closure value (`f(args)`, `(|| 42)()`, `s.cb(args)`, etc.).
         if (callee != kInvalidNode) {
-            m_callArgTrackers.push_back(CallArgTracker{m_out.locals.size(), {}, {}});
+            m_callArgTrackers.push_back(CallArgTracker{m_out.locals.size(), {}, {}, {}, false});
             const TypeId calleeTy = checkExpr(callee, kErrorType);
             auto calleeTracker = std::move(m_callArgTrackers.back());
             m_callArgTrackers.pop_back();
@@ -15319,7 +15383,7 @@ private:
             const bool argInout = (m_ast.flags[argNode] & kFlagInout) != 0;
             const auto& param = params[i];
 
-            m_callArgTrackers.push_back(CallArgTracker{m_out.locals.size(), {}, {}});
+            m_callArgTrackers.push_back(CallArgTracker{m_out.locals.size(), {}, {}, {}, false});
             auto mergeExprOrigins = [&](NodeId exprNode, CallArgTracker& tr) {
                 if (const auto boIt = m_nodeBorrowOrigins.find(exprNode); boIt != m_nodeBorrowOrigins.end()) {
                     for (const auto& bo : boIt->second) {
@@ -15364,7 +15428,7 @@ private:
                     }
                     mutRoots.insert(lid);
                     // If `lid` itself is a borrowed view/slice, mutating it also mutably borrows its owner(s).
-                    CallArgTracker lidOrigins{m_out.locals.size(), {}, {}};
+                    CallArgTracker lidOrigins{m_out.locals.size(), {}, {}, {}, false};
                     expandTrackedOrigins(lid, /*asMut=*/true, lidOrigins);
                     for (uint32_t ml : lidOrigins.mutLocals) {
                         if (ml != lid && !argMutLocals.contains(ml)) {
