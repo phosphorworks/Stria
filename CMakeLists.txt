@@ -82,6 +82,7 @@ if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING)
         tests/SelfHostSemaTest.cpp
         tests/SelfHostBootstrapTest.cpp
         tests/NativeX86BackendTest.cpp
+        tests/NativeOptimizerTest.cpp
         tests/CLibraryEmitTest.cpp
     )
     target_compile_definitions(stria_tests PRIVATE
