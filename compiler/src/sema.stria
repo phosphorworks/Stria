@@ -7898,7 +7898,7 @@ fn check_call_fn_args_impl(
         }
     }
 
-    // Invalidate views borrowing any inout-mutated argument after the call completes.
+    // Invalidate views borrowing any inout-mutated argument without invalidating the passed view itself.
     for mi in 0usize..Vec.len(direct_mut_lids) {
         invalidate_borrows_of(inout ck, direct_mut_lids[mi], true)
     }
@@ -8392,6 +8392,92 @@ fn unify_generic_param_type(
     }
 }
 
+fn type_node_mentions_unresolved_param(
+    in pool: ast.AstPool,
+    node: u32,
+    in gparams: Vec[u32],
+    in rtypes: Vec[u32],
+    in is_consts: Vec[u8],
+    depth: u32,
+) -> bool {
+    if (node == ast.INVALID_NODE) or (depth >= 64u32) {
+        return false
+    }
+    let nk = pool.kinds[usize.from(node)]
+    let gp_count = Vec.len(gparams)
+
+    if nk == ast.NODE_TYPE_PATH {
+        let sym = pool.names[usize.from(node)]
+        let ac = pool.b[usize.from(node)]
+        if ac == 0u32 {
+            for gi in 0usize..gp_count {
+                if (is_consts[gi] == 0u8) and (pool.names[usize.from(gparams[gi])] == sym) {
+                    return rtypes[gi] == types.TY_ERROR
+                }
+            }
+        }
+        let s = pool.a[usize.from(node)]
+        for i in 0u32..ac {
+            if type_node_mentions_unresolved_param(pool, list_item(pool, s, i), gparams, rtypes, is_consts, depth + 1u32) {
+                return true
+            }
+        }
+        return false
+    }
+
+    if nk == ast.NODE_TYPE_TUPLE {
+        let s = pool.a[usize.from(node)]
+        let c = pool.b[usize.from(node)]
+        for i in 0u32..c {
+            if type_node_mentions_unresolved_param(pool, list_item(pool, s, i), gparams, rtypes, is_consts, depth + 1u32) {
+                return true
+            }
+        }
+        return false
+    }
+
+    if nk == ast.NODE_TYPE_ARRAY {
+        if type_node_mentions_unresolved_param(pool, pool.a[usize.from(node)], gparams, rtypes, is_consts, depth + 1u32) {
+            return true
+        }
+        let len_node = pool.b[usize.from(node)]
+        if len_node != ast.INVALID_NODE {
+            let lk = pool.kinds[usize.from(len_node)]
+            if (lk == ast.NODE_IDENT_EXPR) or (lk == ast.NODE_TYPE_PATH) {
+                let sym = pool.names[usize.from(len_node)]
+                for gi in 0usize..gp_count {
+                    if (is_consts[gi] != 0u8) and (pool.names[usize.from(gparams[gi])] == sym) {
+                        return rtypes[gi] == types.TY_ERROR
+                    }
+                }
+            }
+        }
+        return false
+    }
+
+    if nk == ast.NODE_TYPE_VIEW {
+        return type_node_mentions_unresolved_param(pool, pool.a[usize.from(node)], gparams, rtypes, is_consts, depth + 1u32)
+    }
+
+    if nk == ast.NODE_TYPE_FN {
+        let s = pool.a[usize.from(node)]
+        let c = pool.b[usize.from(node)]
+        for i in 0u32..c {
+            let item = list_item(pool, s, i)
+            if item != ast.INVALID_NODE {
+                let ik = pool.kinds[usize.from(item)]
+                if ((ik == ast.NODE_PARAM) or (ik == ast.NODE_FAILS_ITEM)) and
+                    type_node_mentions_unresolved_param(pool, pool.a[usize.from(item)], gparams, rtypes, is_consts, depth + 1u32) {
+                    return true
+                }
+            }
+        }
+        return type_node_mentions_unresolved_param(pool, pool.c[usize.from(node)], gparams, rtypes, is_consts, depth + 1u32)
+    }
+
+    false
+}
+
 fn infer_and_call_generic_fn(
     inout ck: Checker,
     in pool: ast.AstPool,
@@ -8448,24 +8534,24 @@ fn infer_and_call_generic_fn(
         }
     }
 
-    // Infer any remaining type params from call argument types without double-checking arguments.
+    // Infer remaining type params from non-lambda arguments first so lambdas receive resolved parameter hints.
     var prechecked_types = Vec.[u32].new()
     var prechecked_mask = Vec.[u8].new()
     var has_prechecked = false
     if usize.from(explicit_gcount) < gp_count {
         has_prechecked = true
         let min_p = if usize.from(arg_count) < Vec.len(fparams) { usize.from(arg_count) } else { Vec.len(fparams) }
+        Vec.resize(inout prechecked_types, min_p, types.TY_ERROR)
+        Vec.resize(inout prechecked_mask, min_p, 0u8)
         for ai in 0usize..min_p {
             let arg_node = list_item(pool, arg_start, u32.trunc(ai))
             let arg_expr = pool.a[usize.from(arg_node)]
             if (arg_expr != ast.INVALID_NODE) and (pool.kinds[usize.from(arg_expr)] == ast.NODE_LAMBDA_EXPR) {
-                Vec.push(inout prechecked_types, types.TY_ERROR)
-                Vec.push(inout prechecked_mask, 0u8)
                 continue
             }
             let aty = check_expr(inout ck, pool, prog, arg_expr, types.TY_ERROR, inout strings, inout diags)
-            Vec.push(inout prechecked_types, aty)
-            Vec.push(inout prechecked_mask, 1u8)
+            prechecked_types[ai] = aty
+            prechecked_mask[ai] = 1u8
             let pty_node = pool.a[usize.from(fparams[ai])]
             unify_generic_param_type(
                 ck,
@@ -8479,6 +8565,110 @@ fn infer_and_call_generic_fn(
                 Vec.as_slice(is_consts),
                 0u32,
             )
+        }
+
+        // If any generic param remains unresolved, check lambda arguments with partial hints to infer return types.
+        var any_unresolved = false
+        for gi in 0usize..gp_count {
+            if rtypes[gi] == types.TY_ERROR {
+                any_unresolved = true
+            }
+        }
+        if any_unresolved {
+            let prev_gen_len = Vec.len(ck.gen_names)
+            for gi in 0usize..gp_count {
+                if rtypes[gi] != types.TY_ERROR {
+                    Vec.push(inout ck.gen_names, pool.names[usize.from(gparams[gi])])
+                    Vec.push(inout ck.gen_types, rtypes[gi])
+                    Vec.push(inout ck.gen_is_const, is_consts[gi])
+                    Vec.push(inout ck.gen_const_vals, rconsts[gi])
+                }
+            }
+            for ai in 0usize..min_p {
+                if prechecked_mask[ai] != 0u8 { continue }
+                let arg_node = list_item(pool, arg_start, u32.trunc(ai))
+                let arg_expr = pool.a[usize.from(arg_node)]
+                let pty_node = pool.a[usize.from(fparams[ai])]
+                var partial_hint = types.TY_ERROR
+                if (pty_node != ast.INVALID_NODE) and (pool.kinds[usize.from(pty_node)] == ast.NODE_TYPE_FN) {
+                    let prev_mod = ck.cur_mod
+                    ck.cur_mod = decl_mod
+                    var lptypes = Vec.[u32].new()
+                    var lpmodes = Vec.[u8].new()
+                    let fls = pool.a[usize.from(pty_node)]
+                    let flc = pool.b[usize.from(pty_node)]
+                    var all_params_known = true
+                    for j in 0u32..flc {
+                        let item = list_item(pool, fls, j)
+                        if (item != ast.INVALID_NODE) and (pool.kinds[usize.from(item)] == ast.NODE_PARAM) {
+                            let pt_node = pool.a[usize.from(item)]
+                            var pt = types.TY_ERROR
+                            if type_node_mentions_unresolved_param(pool, pt_node, gparams, rtypes, is_consts, 0u32) {
+                                all_params_known = false
+                            } else {
+                                pt = resolve_type(inout ck, pool, prog, pt_node, inout strings, inout diags)
+                                if pt == types.TY_ERROR { all_params_known = false }
+                            }
+                            Vec.push(inout lptypes, pt)
+                            let pflags = pool.flags[usize.from(item)]
+                            let pm = if (pflags & ast.FLAG_INOUT) != 0u32 {
+                                types.PARAM_INOUT
+                            } else if (pflags & ast.FLAG_MOVE) != 0u32 {
+                                types.PARAM_MOVE
+                            } else if (pflags & ast.FLAG_IN) != 0u32 {
+                                types.PARAM_IN_BORROW
+                            } else {
+                                types.PARAM_IN
+                            }
+                            Vec.push(inout lpmodes, pm)
+                        }
+                    }
+                    ck.cur_mod = prev_mod
+                    if all_params_known {
+                        let pf_fn = pool.flags[usize.from(pty_node)]
+                        let hint_kind = if (pf_fn & ast.FLAG_PAR) != 0u32 {
+                            if (pf_fn & ast.FLAG_ONCE) != 0u32 { types.CLOSURE_PAR_FN_ONCE } else { types.CLOSURE_PAR_FN }
+                        } else if (pf_fn & ast.FLAG_MUT) != 0u32 {
+                            types.CLOSURE_FN_MUT
+                        } else {
+                            types.CLOSURE_FN
+                        }
+                        partial_hint = types.intern_fn_type(
+                            inout ck.out[0usize].types,
+                            types.FnTypeInfo.{
+                                kind: hint_kind,
+                                param_types: move lptypes,
+                                param_modes: move lpmodes,
+                                ret_type: types.TY_ERROR,
+                                needs_caps: Vec.[u32].new(),
+                                error_type: types.TY_ERROR,
+                            },
+                        )
+                    }
+                }
+                let aty = check_expr(inout ck, pool, prog, arg_expr, partial_hint, inout strings, inout diags)
+                prechecked_types[ai] = aty
+                prechecked_mask[ai] = 1u8
+                unify_generic_param_type(
+                    ck,
+                    pool,
+                    strings,
+                    pty_node,
+                    aty,
+                    Vec.as_slice(gparams),
+                    inout rtypes,
+                    inout rconsts,
+                    Vec.as_slice(is_consts),
+                    0u32,
+                )
+            }
+            loop {
+                if Vec.len(ck.gen_names) <= prev_gen_len { break }
+                let _ = Vec.pop(inout ck.gen_names)
+                let _ = Vec.pop(inout ck.gen_types)
+                let _ = Vec.pop(inout ck.gen_is_const)
+                let _ = Vec.pop(inout ck.gen_const_vals)
+            }
         }
     }
 

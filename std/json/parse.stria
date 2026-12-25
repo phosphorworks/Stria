@@ -1,0 +1,444 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+module std/json/parse
+
+import std/json/doc as jdoc
+import std/text/parse as tparse
+import std/text/utf8 as utf8
+
+const MAX_DEPTH: usize = 256usize
+
+pub enum JsonError {
+    UnexpectedEof,
+    UnexpectedToken,
+    InvalidString,
+    InvalidEscape,
+    InvalidNumber,
+    MaxDepthExceeded,
+    TrailingTokens,
+}
+
+@flat
+struct Utf8Scratch {
+    bytes: [u8; 4],
+}
+
+fn is_json_ws(b: u8) -> bool {
+    (b == ' ') or (b == '\t') or (b == '\n') or (b == '\r')
+}
+
+fn skip_ws(input: Str, inout pos: usize) {
+    let n = Slice.len(input)
+    loop {
+        if (pos >= n) or (!is_json_ws(input[pos])) {
+            break
+        }
+        pos = pos + 1usize
+    }
+}
+
+fn parse_hex4(input: Str, pos: usize) -> u32 fails JsonError {
+    if (pos + 4usize) > Slice.len(input) {
+        fail JsonError.InvalidEscape
+    }
+    var acc: u32 = 0u32
+    for i in 0usize..4usize {
+        let ch = input[pos + i]
+        var d: u32 = 0u32
+        if (ch >= '0') and (ch <= '9') {
+            d = u32.from(ch - '0')
+        } else if (ch >= 'a') and (ch <= 'f') {
+            d = u32.from(ch - 'a') + 10u32
+        } else if (ch >= 'A') and (ch <= 'F') {
+            d = u32.from(ch - 'A') + 10u32
+        } else {
+            fail JsonError.InvalidEscape
+        }
+        acc = (acc << 4u32) | d
+    }
+    acc
+}
+
+fn parse_string_raw(input: Str, inout pos: usize) -> Vec[u8] needs Alloc fails JsonError {
+    let n = Slice.len(input)
+    if (pos >= n) or (input[pos] != '"') {
+        fail JsonError.InvalidString
+    }
+    pos = pos + 1usize
+    var out = Vec.[u8].new()
+    loop {
+        if pos >= n {
+            fail JsonError.UnexpectedEof
+        }
+        let ch = input[pos]
+        if ch == '"' {
+            pos = pos + 1usize
+            return move out
+        }
+        if ch < 0x20u8 {
+            fail JsonError.InvalidString
+        }
+        if ch == '\\' {
+            pos = pos + 1usize
+            if pos >= n {
+                fail JsonError.UnexpectedEof
+            }
+            let esc = input[pos]
+            pos = pos + 1usize
+            if esc == '"' {
+                Vec.push(inout out, '"')
+            } else if esc == '\\' {
+                Vec.push(inout out, '\\')
+            } else if esc == '/' {
+                Vec.push(inout out, '/')
+            } else if esc == 'b' {
+                Vec.push(inout out, 0x08u8)
+            } else if esc == 'f' {
+                Vec.push(inout out, 0x0Cu8)
+            } else if esc == 'n' {
+                Vec.push(inout out, '\n')
+            } else if esc == 'r' {
+                Vec.push(inout out, '\r')
+            } else if esc == 't' {
+                Vec.push(inout out, '\t')
+            } else if esc == 'u' {
+                let u1 = parse_hex4(input, pos)?
+                pos = pos + 4usize
+                var cp = u1
+                if (u1 >= 0xDC00u32) and (u1 <= 0xDFFFu32) {
+                    fail JsonError.InvalidEscape
+                }
+                if (u1 >= 0xD800u32) and (u1 <= 0xDBFFu32) {
+                    if ((pos + 6usize) > n) or (input[pos] != '\\') or (input[pos + 1usize] != 'u') {
+                        fail JsonError.InvalidEscape
+                    }
+                    let u2 = parse_hex4(input, pos + 2usize)?
+                    if (u2 < 0xDC00u32) or (u2 > 0xDFFFu32) {
+                        fail JsonError.InvalidEscape
+                    }
+                    pos = pos + 6usize
+                    cp = 0x10000u32 + ((u1 - 0xD800u32) << 10u32) + (u2 - 0xDC00u32)
+                }
+                var enc = Utf8Scratch.{ ..zeroed }
+                var enc_s = Slice.as_mut(inout enc.bytes)
+                let elen = utf8.encode_char(cp, inout enc_s)
+                if elen == 0usize {
+                    fail JsonError.InvalidEscape
+                }
+                Vec.extend_from_slice(inout out, Slice.sub(Slice.as_view(enc.bytes), 0usize, elen))
+            } else {
+                fail JsonError.InvalidEscape
+            }
+        } else if ch <= 0x7Fu8 {
+            Vec.push(inout out, ch)
+            pos = pos + 1usize
+        } else {
+            let dec = utf8.decode_next(input, pos)
+            if !dec.ok {
+                fail JsonError.InvalidString
+            }
+            Vec.extend_from_slice(inout out, Slice.sub(input, pos, pos + dec.len))
+            pos = pos + dec.len
+        }
+    }
+}
+
+fn parse_number_node(inout doc: jdoc.JsonDoc, input: Str, inout pos: usize) -> u32 needs Alloc fails JsonError {
+    let n = Slice.len(input)
+    let start = pos
+    if (pos < n) and (input[pos] == '-') {
+        pos = pos + 1usize
+    }
+    if pos >= n {
+        fail JsonError.InvalidNumber
+    }
+    if input[pos] == '0' {
+        pos = pos + 1usize
+        if (pos < n) and (input[pos] >= '0') and (input[pos] <= '9') {
+            fail JsonError.InvalidNumber
+        }
+    } else if (input[pos] >= '1') and (input[pos] <= '9') {
+        pos = pos + 1usize
+        loop {
+            if (pos >= n) or (input[pos] < '0') or (input[pos] > '9') {
+                break
+            }
+            pos = pos + 1usize
+        }
+    } else {
+        fail JsonError.InvalidNumber
+    }
+
+    if (pos < n) and (input[pos] == '.') {
+        pos = pos + 1usize
+        if (pos >= n) or (input[pos] < '0') or (input[pos] > '9') {
+            fail JsonError.InvalidNumber
+        }
+        loop {
+            if (pos >= n) or (input[pos] < '0') or (input[pos] > '9') {
+                break
+            }
+            pos = pos + 1usize
+        }
+    }
+
+    if (pos < n) and ((input[pos] == 'e') or (input[pos] == 'E')) {
+        pos = pos + 1usize
+        if (pos < n) and ((input[pos] == '+') or (input[pos] == '-')) {
+            pos = pos + 1usize
+        }
+        if (pos >= n) or (input[pos] < '0') or (input[pos] > '9') {
+            fail JsonError.InvalidNumber
+        }
+        loop {
+            if (pos >= n) or (input[pos] < '0') or (input[pos] > '9') {
+                break
+            }
+            pos = pos + 1usize
+        }
+    }
+
+    let slice = Slice.sub(input, start, pos)
+    var ok = true
+    let val = tparse.parse_f64(slice) catch |_| {
+        ok = false
+        0.0
+    }
+    if !ok {
+        fail JsonError.InvalidNumber
+    }
+    jdoc.add_number(inout doc, val)
+}
+
+fn parse_value(inout doc: jdoc.JsonDoc, input: Str, inout pos: usize, depth: usize) -> u32 needs Alloc fails JsonError {
+    if depth > MAX_DEPTH {
+        fail JsonError.MaxDepthExceeded
+    }
+    skip_ws(input, inout pos)
+    let n = Slice.len(input)
+    if pos >= n {
+        fail JsonError.UnexpectedEof
+    }
+    let ch = input[pos]
+    if ch == 'n' {
+        if ((pos + 4usize) <= n) and (Slice.sub(input, pos, pos + 4usize) == "null") {
+            pos = pos + 4usize
+            return jdoc.add_null(inout doc)
+        }
+        fail JsonError.UnexpectedToken
+    }
+    if ch == 't' {
+        if ((pos + 4usize) <= n) and (Slice.sub(input, pos, pos + 4usize) == "true") {
+            pos = pos + 4usize
+            return jdoc.add_bool(inout doc, true)
+        }
+        fail JsonError.UnexpectedToken
+    }
+    if ch == 'f' {
+        if ((pos + 5usize) <= n) and (Slice.sub(input, pos, pos + 5usize) == "false") {
+            pos = pos + 5usize
+            return jdoc.add_bool(inout doc, false)
+        }
+        fail JsonError.UnexpectedToken
+    }
+    if ch == '"' {
+        let bytes = parse_string_raw(input, inout pos)?
+        return jdoc.add_string(inout doc, Vec.as_slice(bytes))
+    }
+    if (ch == '-') or ((ch >= '0') and (ch <= '9')) {
+        return parse_number_node(inout doc, input, inout pos)?
+    }
+    if ch == '[' {
+        if (depth + 1usize) > MAX_DEPTH {
+            fail JsonError.MaxDepthExceeded
+        }
+        pos = pos + 1usize
+        let arr_id = jdoc.add_array(inout doc)
+        skip_ws(input, inout pos)
+        if pos >= n {
+            fail JsonError.UnexpectedEof
+        }
+        if input[pos] == ']' {
+            pos = pos + 1usize
+            return arr_id
+        }
+        loop {
+            let elem_id = parse_value(inout doc, input, inout pos, depth + 1usize)?
+            jdoc.array_push(inout doc, arr_id, elem_id)
+            skip_ws(input, inout pos)
+            if pos >= n {
+                fail JsonError.UnexpectedEof
+            }
+            if input[pos] == ']' {
+                pos = pos + 1usize
+                return arr_id
+            }
+            if input[pos] != ',' {
+                fail JsonError.UnexpectedToken
+            }
+            pos = pos + 1usize
+        }
+    }
+    if ch == '{' {
+        if (depth + 1usize) > MAX_DEPTH {
+            fail JsonError.MaxDepthExceeded
+        }
+        pos = pos + 1usize
+        let obj_id = jdoc.add_object(inout doc)
+        skip_ws(input, inout pos)
+        if pos >= n {
+            fail JsonError.UnexpectedEof
+        }
+        if input[pos] == '}' {
+            pos = pos + 1usize
+            return obj_id
+        }
+        loop {
+            skip_ws(input, inout pos)
+            if pos >= n {
+                fail JsonError.UnexpectedEof
+            }
+            if input[pos] != '"' {
+                fail JsonError.UnexpectedToken
+            }
+            let key_bytes = parse_string_raw(input, inout pos)?
+            skip_ws(input, inout pos)
+            if pos >= n {
+                fail JsonError.UnexpectedEof
+            }
+            if input[pos] != ':' {
+                fail JsonError.UnexpectedToken
+            }
+            pos = pos + 1usize
+            let val_id = parse_value(inout doc, input, inout pos, depth + 1usize)?
+            jdoc.object_set(inout doc, obj_id, Vec.as_slice(key_bytes), val_id)
+            skip_ws(input, inout pos)
+            if pos >= n {
+                fail JsonError.UnexpectedEof
+            }
+            if input[pos] == '}' {
+                pos = pos + 1usize
+                return obj_id
+            }
+            if input[pos] != ',' {
+                fail JsonError.UnexpectedToken
+            }
+            pos = pos + 1usize
+        }
+    }
+    fail JsonError.UnexpectedToken
+}
+
+// Parses an RFC 8259 JSON document into a flat-pool JsonDoc.
+pub fn parse(input: Str) -> jdoc.JsonDoc needs Alloc fails JsonError {
+    var doc = jdoc.new()
+    var pos: usize = 0usize
+    let root_id = parse_value(inout doc, input, inout pos, 0usize)?
+    skip_ws(input, inout pos)
+    if pos != Slice.len(input) {
+        fail JsonError.TrailingTokens
+    }
+    jdoc.set_root(inout doc, root_id)
+    move doc
+}
+
+test "json parse handles escapes surrogate pairs and nested values" {
+    let raw: Str = " { \"name\" : \"stria\\n\\t\\\"ok\\\"\", \"flag\" : true, \"empty\" : null, \"num\" : -12.5e1, \"emoji\" : \"\\uD83D\\uDE00\", \"arr\" : [1, false, \"\\u0041\"] } "
+    let doc = parse(raw) catch |_| jdoc.new()
+    assert(jdoc.root(doc) != jdoc.JSON_NONE)
+    assert(jdoc.node_kind(doc, jdoc.root(doc)) == jdoc.JsonKind.Object)
+    assert(jdoc.object_len(doc, jdoc.root(doc)) == 6usize)
+
+    match jdoc.object_get(doc, jdoc.root(doc), "name") {
+        .Some(id) => match jdoc.as_str(doc, id) {
+            .Some(s) => assert(s == "stria\n\t\"ok\""),
+            .None => assert(false),
+        },
+        .None => assert(false),
+    }
+
+    match jdoc.object_get(doc, jdoc.root(doc), "flag") {
+        .Some(id) => match jdoc.as_bool(doc, id) {
+            .Some(b) => assert(b),
+            .None => assert(false),
+        },
+        .None => assert(false),
+    }
+
+    match jdoc.object_get(doc, jdoc.root(doc), "num") {
+        .Some(id) => match jdoc.as_number(doc, id) {
+            .Some(v) => assert(v == -125.0),
+            .None => assert(false),
+        },
+        .None => assert(false),
+    }
+
+    // Surrogate pair \uD83D\uDE00 decodes to U+1F600 (F0 9F 98 80).
+    match jdoc.object_get(doc, jdoc.root(doc), "emoji") {
+        .Some(id) => match jdoc.as_str(doc, id) {
+            .Some(s) => {
+                assert(Slice.len(s) == 4usize)
+                assert((s[0usize] == 0xF0u8) and (s[1usize] == 0x9Fu8) and (s[2usize] == 0x98u8) and (s[3usize] == 0x80u8))
+            }
+            .None => assert(false),
+        },
+        .None => assert(false),
+    }
+
+    match jdoc.object_get(doc, jdoc.root(doc), "arr") {
+        .Some(aid) => {
+            assert(jdoc.array_len(doc, aid) == 3usize)
+            match jdoc.array_get(doc, aid, 2usize) {
+                .Some(s_id) => match jdoc.as_str(doc, s_id) {
+                    .Some(s) => assert(s == "A"),
+                    .None => assert(false),
+                },
+                .None => assert(false),
+            }
+        }
+        .None => assert(false),
+    }
+}
+
+test "json parse rejects malformed inputs surrogates control chars depth and trailing tokens" {
+    let invalid_cases: [Str; 11] = [
+        "",
+        "{\"a\":1,}",
+        "[1,2,]",
+        "01",
+        "-01",
+        "1.",
+        "1e+",
+        "\"raw\nnewline\"",
+        "\"\\uD800\"",
+        "\"\\uDC00\"",
+        "true false",
+    ]
+    for i in 0usize..11usize {
+        var failed = false
+        let _ = parse(invalid_cases[i]) catch |_| {
+            failed = true
+            jdoc.new()
+        }
+        assert(failed)
+    }
+
+    // Nesting deeper than MAX_DEPTH (256) must fail with MaxDepthExceeded.
+    var deep = Vec.[u8].with_capacity(600usize)
+    for _ in 0usize..260usize {
+        Vec.push(inout deep, '[')
+    }
+    for _ in 0usize..260usize {
+        Vec.push(inout deep, ']')
+    }
+    var saw_depth = false
+    let _ = parse(Vec.as_slice(deep)) catch |e| {
+        match e {
+            .MaxDepthExceeded => { saw_depth = true },
+            _ => {},
+        }
+        jdoc.new()
+    }
+    assert(saw_depth)
+}

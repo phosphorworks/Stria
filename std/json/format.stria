@@ -1,0 +1,641 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+module std/json/format
+
+import std/fmt as fmt
+import std/json/doc as jdoc
+import std/json/parse as jparse
+import std/text/str as str
+
+const FBIG_WORDS: usize = 128usize
+
+@flat
+struct NumScratch32 {
+    bytes: [u8; 32],
+}
+
+@flat
+struct Digits17 {
+    bytes: [u8; 17],
+}
+
+@flat
+struct FloatBigUint {
+    words: [u32; 128],
+    len: usize,
+}
+
+fn append_indent(inout out: Vec[u8], spaces: usize) needs Alloc {
+    for _ in 0usize..spaces {
+        Vec.push(inout out, ' ')
+    }
+}
+
+fn append_escaped_str(inout out: Vec[u8], s: Str) needs Alloc {
+    let hex: Str = "0123456789abcdef"
+    Vec.push(inout out, '"')
+    let n = Slice.len(s)
+    for i in 0usize..n {
+        let ch = s[i]
+        if ch == '"' {
+            Vec.extend_from_slice(inout out, "\\\"")
+        } else if ch == '\\' {
+            Vec.extend_from_slice(inout out, "\\\\")
+        } else if ch == 0x08u8 {
+            Vec.extend_from_slice(inout out, "\\b")
+        } else if ch == 0x0Cu8 {
+            Vec.extend_from_slice(inout out, "\\f")
+        } else if ch == '\n' {
+            Vec.extend_from_slice(inout out, "\\n")
+        } else if ch == '\r' {
+            Vec.extend_from_slice(inout out, "\\r")
+        } else if ch == '\t' {
+            Vec.extend_from_slice(inout out, "\\t")
+        } else if ch < 0x20u8 {
+            Vec.extend_from_slice(inout out, "\\u00")
+            Vec.push(inout out, hex[usize.from(ch >> 4u8)])
+            Vec.push(inout out, hex[usize.from(ch & 0x0Fu8)])
+        } else {
+            Vec.push(inout out, ch)
+        }
+    }
+    Vec.push(inout out, '"')
+}
+
+fn fbig_from_u32(v: u32) -> FloatBigUint {
+    var b = FloatBigUint.{ ..zeroed }
+    if v != 0u32 {
+        b.words[0usize] = v
+        b.len = 1usize
+    }
+    b
+}
+
+fn fbig_from_u64(v: u64) -> FloatBigUint {
+    var b = FloatBigUint.{ ..zeroed }
+    let lo = u32.trunc(v & 0xFFFFFFFFu64)
+    let hi = u32.trunc(v >> 32u64)
+    if hi != 0u32 {
+        b.words[0usize] = lo
+        b.words[1usize] = hi
+        b.len = 2usize
+    } else if lo != 0u32 {
+        b.words[0usize] = lo
+        b.len = 1usize
+    }
+    b
+}
+
+fn fbig_trim(inout b: FloatBigUint) {
+    loop {
+        if b.len == 0usize {
+            break
+        }
+        if b.words[b.len - 1usize] != 0u32 {
+            break
+        }
+        b.len = b.len - 1usize
+    }
+}
+
+fn fbig_mul_add_u32(inout b: FloatBigUint, mul: u32, add: u32) {
+    var carry: u64 = u64.from(add)
+    let m64 = u64.from(mul)
+    for i in 0usize..b.len {
+        let prod = (u64.from(b.words[i]) * m64) + carry
+        b.words[i] = u32.trunc(prod & 0xFFFFFFFFu64)
+        carry = prod >> 32u64
+    }
+    if (carry != 0u64) and (b.len < FBIG_WORDS) {
+        b.words[b.len] = u32.trunc(carry)
+        b.len = b.len + 1usize
+    }
+    fbig_trim(inout b)
+}
+
+fn fbig_mul_pow10(inout b: FloatBigUint, exp10: u32) {
+    var rem = exp10
+    loop {
+        if rem < 9u32 {
+            break
+        }
+        fbig_mul_add_u32(inout b, 1000000000u32, 0u32)
+        rem = rem - 9u32
+    }
+    var factor: u32 = 1u32
+    for _ in 0u32..rem {
+        factor = factor * 10u32
+    }
+    if factor > 1u32 {
+        fbig_mul_add_u32(inout b, factor, 0u32)
+    }
+}
+
+fn fbig_shl(inout b: FloatBigUint, shift: u32) {
+    if (b.len == 0usize) or (shift == 0u32) {
+        return
+    }
+    let word_shift = usize.from(shift / 32u32)
+    let bit_shift = shift % 32u32
+    if word_shift >= FBIG_WORDS {
+        b = FloatBigUint.{ ..zeroed }
+        return
+    }
+    let old_len = b.len
+    var new_len = old_len + word_shift + (if bit_shift != 0u32 { 1usize } else { 0usize })
+    if new_len > FBIG_WORDS {
+        new_len = FBIG_WORDS
+    }
+    var i = new_len
+    loop {
+        if i == 0usize {
+            break
+        }
+        i = i - 1usize
+        var v: u32 = 0u32
+        if i >= word_shift {
+            let src_idx = i - word_shift
+            if src_idx < old_len {
+                v = b.words[src_idx] << bit_shift
+            }
+            if (bit_shift != 0u32) and (src_idx > 0usize) and ((src_idx - 1usize) < old_len) {
+                v = v | (b.words[src_idx - 1usize] >> (32u32 - bit_shift))
+            }
+        }
+        b.words[i] = v
+    }
+    b.len = new_len
+    fbig_trim(inout b)
+}
+
+fn fbig_shr1(inout b: FloatBigUint) {
+    if b.len == 0usize {
+        return
+    }
+    var carry: u32 = 0u32
+    var i = b.len
+    loop {
+        if i == 0usize {
+            break
+        }
+        i = i - 1usize
+        let w = b.words[i]
+        b.words[i] = (w >> 1u32) | (carry << 31u32)
+        carry = w & 1u32
+    }
+    fbig_trim(inout b)
+}
+
+fn fbig_cmp(in a: FloatBigUint, in b: FloatBigUint) -> i32 {
+    if a.len < b.len {
+        return -1
+    }
+    if a.len > b.len {
+        return 1
+    }
+    var i = a.len
+    loop {
+        if i == 0usize {
+            break
+        }
+        i = i - 1usize
+        if a.words[i] < b.words[i] {
+            return -1
+        }
+        if a.words[i] > b.words[i] {
+            return 1
+        }
+    }
+    0
+}
+
+fn fbig_sub(inout a: FloatBigUint, in b: FloatBigUint) {
+    var borrow: u64 = 0u64
+    for i in 0usize..a.len {
+        let av = u64.from(a.words[i])
+        let bv = if i < b.len { u64.from(b.words[i]) } else { 0u64 }
+        let sub = bv + borrow
+        if av >= sub {
+            a.words[i] = u32.trunc(av - sub)
+            borrow = 0u64
+        } else {
+            a.words[i] = u32.trunc((0x100000000u64 + av) - sub)
+            borrow = 1u64
+        }
+    }
+    fbig_trim(inout a)
+}
+
+fn bit_len_u64(v: u64) -> i64 {
+    var cur = v
+    var bits: i64 = 0i64
+    loop {
+        if cur == 0u64 {
+            break
+        }
+        cur = cur >> 1u64
+        bits = bits + 1i64
+    }
+    bits
+}
+
+fn append_u64_decimal(inout out: Vec[u8], n: u64) needs Alloc {
+    var scratch = NumScratch32.{ ..zeroed }
+    var s = Slice.as_mut(inout scratch.bytes)
+    let written = fmt.format_u64(n, inout s)
+    Vec.extend_from_slice(inout out, Slice.sub(Slice.as_view(scratch.bytes), 0usize, written))
+}
+
+fn append_number(inout out: Vec[u8], v: f64) needs Alloc {
+    let bits = bitcast.[u64](v)
+    let neg = (bits >> 63u64) != 0u64
+    let biased_exp = (bits >> 52u64) & 0x7FFu64
+    let frac = bits & 0x000FFFFFFFFFFFFFu64
+
+    if biased_exp == 0x7FFu64 {
+        Vec.extend_from_slice(inout out, "null")
+        return
+    }
+    if (biased_exp == 0u64) and (frac == 0u64) {
+        if neg {
+            Vec.extend_from_slice(inout out, "-0")
+        } else {
+            Vec.push(inout out, '0')
+        }
+        return
+    }
+
+    // Format exact integers in [-(2^53), 2^53] directly without scientific notation or precision loss.
+    if (biased_exp >= 1023u64) and ((biased_exp <= 1075u64) or ((biased_exp == 1076u64) and (frac == 0u64))) {
+        let exp2 = i64.from(biased_exp) - 1023i64
+        let sig = 0x0010000000000000u64 | frac
+        if exp2 == 53i64 {
+            if neg {
+                Vec.push(inout out, '-')
+            }
+            append_u64_decimal(inout out, sig << 1u64)
+            return
+        }
+        let shift = u64.trunc(52i64 - exp2)
+        let frac_mask = (1u64 << shift) - 1u64
+        if (sig & frac_mask) == 0u64 {
+            if neg {
+                Vec.push(inout out, '-')
+            }
+            append_u64_decimal(inout out, sig >> shift)
+            return
+        }
+    }
+
+    // Compute exact 17-significant-digit rounded decimal representation for lossless IEEE-754 round-trip.
+    var m: u64 = 0u64
+    var e: i64 = 0i64
+    if biased_exp == 0u64 {
+        m = frac
+        e = -1074i64
+    } else {
+        m = 0x0010000000000000u64 | frac
+        e = i64.from(biased_exp) - 1075i64
+    }
+
+    let floor_log2 = (bit_len_u64(m) + e) - 1i64
+    var k = (floor_log2 * 1233i64) >> 12i64
+
+    var num = fbig_from_u64(m)
+    var den = fbig_from_u32(1u32)
+    if e > 0i64 {
+        fbig_shl(inout num, u32.trunc(e))
+    } else if e < 0i64 {
+        fbig_shl(inout den, u32.trunc(-e))
+    }
+
+    let p10 = 16i64 - k
+    if p10 > 0i64 {
+        fbig_mul_pow10(inout num, u32.trunc(p10))
+    } else if p10 < 0i64 {
+        fbig_mul_pow10(inout den, u32.trunc(-p10))
+    }
+
+    var ten16_den = den
+    fbig_mul_pow10(inout ten16_den, 16u32)
+    loop {
+        if fbig_cmp(num, ten16_den) >= 0 {
+            break
+        }
+        k = k - 1i64
+        fbig_mul_add_u32(inout num, 10u32, 0u32)
+    }
+
+    var ten17_den = ten16_den
+    fbig_mul_add_u32(inout ten17_den, 10u32, 0u32)
+    loop {
+        if fbig_cmp(num, ten17_den) < 0 {
+            break
+        }
+        k = k + 1i64
+        fbig_mul_add_u32(inout den, 10u32, 0u32)
+        fbig_mul_add_u32(inout ten17_den, 10u32, 0u32)
+    }
+
+    var d_shift = den
+    fbig_shl(inout d_shift, 56u32)
+    var q: u64 = 0u64
+    var bit: i32 = 56
+    loop {
+        if bit < 0 {
+            break
+        }
+        if fbig_cmp(num, d_shift) >= 0 {
+            fbig_sub(inout num, d_shift)
+            q = q | (1u64 << u64.from(bit))
+        }
+        fbig_shr1(inout d_shift)
+        bit = bit - 1
+    }
+
+    fbig_shl(inout num, 1u32)
+    let cmp_half = fbig_cmp(num, den)
+    if (cmp_half > 0) or ((cmp_half == 0) and ((q & 1u64) != 0u64)) {
+        q = q + 1u64
+        if q == 100000000000000000u64 {
+            q = 10000000000000000u64
+            k = k + 1i64
+        }
+    }
+
+    var digs = Digits17.{ ..zeroed }
+    var rem_q = q
+    var di: usize = 17usize
+    loop {
+        if di == 0usize {
+            break
+        }
+        di = di - 1usize
+        digs.bytes[di] = '0' + u8.trunc(rem_q % 10u64)
+        rem_q = rem_q / 10u64
+    }
+
+    var sig_len: usize = 17usize
+    loop {
+        if (sig_len <= 1usize) or (digs.bytes[sig_len - 1usize] != '0') {
+            break
+        }
+        sig_len = sig_len - 1usize
+    }
+
+    if neg {
+        Vec.push(inout out, '-')
+    }
+    if (k >= -4i64) and (k < 17i64) {
+        if k < 0i64 {
+            Vec.extend_from_slice(inout out, "0.")
+            let zeros = usize.trunc((-k) - 1i64)
+            for _ in 0usize..zeros {
+                Vec.push(inout out, '0')
+            }
+            Vec.extend_from_slice(inout out, Slice.sub(Slice.as_view(digs.bytes), 0usize, sig_len))
+        } else {
+            let int_digits = usize.trunc(k) + 1usize
+            if sig_len <= int_digits {
+                Vec.extend_from_slice(inout out, Slice.sub(Slice.as_view(digs.bytes), 0usize, sig_len))
+                for _ in sig_len..int_digits {
+                    Vec.push(inout out, '0')
+                }
+            } else {
+                Vec.extend_from_slice(inout out, Slice.sub(Slice.as_view(digs.bytes), 0usize, int_digits))
+                Vec.push(inout out, '.')
+                Vec.extend_from_slice(inout out, Slice.sub(Slice.as_view(digs.bytes), int_digits, sig_len))
+            }
+        }
+    } else {
+        Vec.push(inout out, digs.bytes[0usize])
+        if sig_len > 1usize {
+            Vec.push(inout out, '.')
+            Vec.extend_from_slice(inout out, Slice.sub(Slice.as_view(digs.bytes), 1usize, sig_len))
+        }
+        Vec.push(inout out, 'e')
+        if k >= 0i64 {
+            Vec.push(inout out, '+')
+            append_u64_decimal(inout out, u64.trunc(k))
+        } else {
+            Vec.push(inout out, '-')
+            append_u64_decimal(inout out, u64.trunc(-k))
+        }
+    }
+}
+
+fn serialize_node(in doc: jdoc.JsonDoc, id: u32, inout out: Vec[u8], pretty: bool, indent_step: usize, level: usize) needs Alloc {
+    if id == jdoc.JSON_NONE {
+        Vec.extend_from_slice(inout out, "null")
+        return
+    }
+    let node = doc.nodes[usize.from(id)]
+    match node.kind {
+        .Null => Vec.extend_from_slice(inout out, "null"),
+        .Bool => {
+            if node.bool_val {
+                Vec.extend_from_slice(inout out, "true")
+            } else {
+                Vec.extend_from_slice(inout out, "false")
+            }
+        }
+        .Number => append_number(inout out, node.num_val),
+        .String => {
+            let s = Slice.sub(Vec.as_slice(doc.strings), node.str_off, node.str_off + node.str_len)
+            append_escaped_str(inout out, s)
+        }
+        .Array => {
+            Vec.push(inout out, '[')
+            if node.count > 0usize {
+                var cur = node.head
+                var first = true
+                loop {
+                    if cur == jdoc.JSON_NONE {
+                        break
+                    }
+                    if !first {
+                        Vec.push(inout out, ',')
+                    }
+                    first = false
+                    if pretty {
+                        Vec.push(inout out, '\n')
+                        append_indent(inout out, (level + 1usize) * indent_step)
+                    }
+                    let item = doc.array_items[usize.from(cur)]
+                    serialize_node(doc, item.val, inout out, pretty, indent_step, level + 1usize)
+                    cur = item.next
+                }
+                if pretty {
+                    Vec.push(inout out, '\n')
+                    append_indent(inout out, level * indent_step)
+                }
+            }
+            Vec.push(inout out, ']')
+        }
+        .Object => {
+            Vec.push(inout out, '{')
+            if node.count > 0usize {
+                var cur = node.head
+                var first = true
+                loop {
+                    if cur == jdoc.JSON_NONE {
+                        break
+                    }
+                    if !first {
+                        Vec.push(inout out, ',')
+                    }
+                    first = false
+                    if pretty {
+                        Vec.push(inout out, '\n')
+                        append_indent(inout out, (level + 1usize) * indent_step)
+                    }
+                    let entry = doc.object_entries[usize.from(cur)]
+                    let key = Slice.sub(Vec.as_slice(doc.strings), entry.key_off, entry.key_off + entry.key_len)
+                    append_escaped_str(inout out, key)
+                    if pretty {
+                        Vec.extend_from_slice(inout out, ": ")
+                    } else {
+                        Vec.push(inout out, ':')
+                    }
+                    serialize_node(doc, entry.val, inout out, pretty, indent_step, level + 1usize)
+                    cur = entry.next
+                }
+                if pretty {
+                    Vec.push(inout out, '\n')
+                    append_indent(inout out, level * indent_step)
+                }
+            }
+            Vec.push(inout out, '}')
+        }
+    }
+}
+
+// Serializes doc into compact RFC 8259 JSON text.
+pub fn to_string(in doc: jdoc.JsonDoc) -> String needs Alloc {
+    var out = Vec.[u8].new()
+    serialize_node(doc, doc.root, inout out, false, 0usize, 0usize)
+    String.from_str(Vec.as_slice(out))
+}
+
+// Serializes doc into pretty-printed JSON text using indent_spaces per nesting level.
+pub fn to_pretty_string(in doc: jdoc.JsonDoc, indent_spaces: usize) -> String needs Alloc {
+    var out = Vec.[u8].new()
+    serialize_node(doc, doc.root, inout out, true, indent_spaces, 0usize)
+    String.from_str(Vec.as_slice(out))
+}
+
+test "json format compact pretty and string escaping round-trip" {
+    let raw: Str = " { \"name\" : \"stria\\n\\t\\\"ok\\\"\", \"flag\" : true, \"empty\" : null, \"num\" : -12.5e1, \"arr\" : [1, false, \"A\"] } "
+    let doc = jparse.parse(raw) catch |_| jdoc.new()
+    let pretty = to_pretty_string(doc, 2usize)
+    assert(str.contains(String.as_str(pretty), "\n  \"name\": "))
+    let doc2 = jparse.parse(String.as_str(pretty)) catch |_| jdoc.new()
+    let c1 = to_string(doc)
+    let c2 = to_string(doc2)
+    assert(String.as_str(c1) == String.as_str(c2))
+
+    var built = jdoc.new()
+    let obj = jdoc.add_object(inout built)
+    let arr = jdoc.add_array(inout built)
+    let v1 = jdoc.add_number(inout built, 42.0)
+    let v2 = jdoc.add_string(inout built, "hi\x01")
+    jdoc.array_push(inout built, arr, v1)
+    jdoc.object_set(inout built, obj, "items", arr)
+    jdoc.array_push(inout built, arr, v2)
+    let v3 = jdoc.add_bool(inout built, false)
+    jdoc.object_set(inout built, obj, "ok", v3)
+    jdoc.set_root(inout built, obj)
+    let out_s = to_string(built)
+    assert(String.as_str(out_s) == "{\"items\":[42,\"hi\\u0001\"],\"ok\":false}")
+}
+
+test "json format preserves large integers and full precision floats across round-trip" {
+    var doc = jdoc.new()
+    let obj = jdoc.add_object(inout doc)
+    let n_mil = jdoc.add_number(inout doc, 1234567.0)
+    let n_ts = jdoc.add_number(inout doc, 1700000000.0)
+    let n_min_safe = jdoc.add_number(inout doc, -9007199254740991.0)
+    let n_pi = jdoc.add_number(inout doc, 3.141592653589793)
+    let n_tiny = jdoc.add_number(inout doc, 1e-300)
+    let n_huge = jdoc.add_number(inout doc, 1e300)
+    let n_sub = jdoc.add_number(inout doc, 5e-324)
+    let n_neg0 = jdoc.add_number(inout doc, bitcast.[f64](0x8000000000000000u64))
+
+    jdoc.object_set(inout doc, obj, "mil", n_mil)
+    jdoc.object_set(inout doc, obj, "ts", n_ts)
+    jdoc.object_set(inout doc, obj, "min_safe", n_min_safe)
+    jdoc.object_set(inout doc, obj, "pi", n_pi)
+    jdoc.object_set(inout doc, obj, "tiny", n_tiny)
+    jdoc.object_set(inout doc, obj, "huge", n_huge)
+    jdoc.object_set(inout doc, obj, "sub", n_sub)
+    jdoc.object_set(inout doc, obj, "neg0", n_neg0)
+    jdoc.set_root(inout doc, obj)
+
+    let encoded = to_string(doc)
+    let enc_str = String.as_str(encoded)
+    assert(str.contains(enc_str, "\"mil\":1234567"))
+    assert(str.contains(enc_str, "\"ts\":1700000000"))
+    assert(str.contains(enc_str, "\"min_safe\":-9007199254740991"))
+
+    let reparsed = jparse.parse(enc_str) catch |_| jdoc.new()
+    let r = jdoc.root(reparsed)
+    assert(r != jdoc.JSON_NONE)
+
+    match jdoc.object_get(reparsed, r, "mil") {
+        .Some(id) => match jdoc.as_number(reparsed, id) {
+            .Some(v) => assert(v == 1234567.0),
+            .None => assert(false),
+        },
+        .None => assert(false),
+    }
+    match jdoc.object_get(reparsed, r, "ts") {
+        .Some(id) => match jdoc.as_number(reparsed, id) {
+            .Some(v) => assert(v == 1700000000.0),
+            .None => assert(false),
+        },
+        .None => assert(false),
+    }
+    match jdoc.object_get(reparsed, r, "min_safe") {
+        .Some(id) => match jdoc.as_number(reparsed, id) {
+            .Some(v) => assert(v == -9007199254740991.0),
+            .None => assert(false),
+        },
+        .None => assert(false),
+    }
+    match jdoc.object_get(reparsed, r, "pi") {
+        .Some(id) => match jdoc.as_number(reparsed, id) {
+            .Some(v) => assert(bitcast.[u64](v) == bitcast.[u64](3.141592653589793)),
+            .None => assert(false),
+        },
+        .None => assert(false),
+    }
+    match jdoc.object_get(reparsed, r, "tiny") {
+        .Some(id) => match jdoc.as_number(reparsed, id) {
+            .Some(v) => assert(bitcast.[u64](v) == bitcast.[u64](1e-300)),
+            .None => assert(false),
+        },
+        .None => assert(false),
+    }
+    match jdoc.object_get(reparsed, r, "huge") {
+        .Some(id) => match jdoc.as_number(reparsed, id) {
+            .Some(v) => assert(bitcast.[u64](v) == bitcast.[u64](1e300)),
+            .None => assert(false),
+        },
+        .None => assert(false),
+    }
+    match jdoc.object_get(reparsed, r, "sub") {
+        .Some(id) => match jdoc.as_number(reparsed, id) {
+            .Some(v) => assert(bitcast.[u64](v) == 1u64),
+            .None => assert(false),
+        },
+        .None => assert(false),
+    }
+    match jdoc.object_get(reparsed, r, "neg0") {
+        .Some(id) => match jdoc.as_number(reparsed, id) {
+            .Some(v) => assert(bitcast.[u64](v) == 0x8000000000000000u64),
+            .None => assert(false),
+        },
+        .None => assert(false),
+    }
+}

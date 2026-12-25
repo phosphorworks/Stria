@@ -1,0 +1,381 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+module std/algo
+
+import std/slice as slice
+
+const INSERTION_THRESHOLD: usize = 16usize
+const SORT_STACK_CAP: usize = 128usize
+
+@flat
+struct SortStack {
+    lo: [usize; 128],
+    hi: [usize; 128],
+    depth: [u32; 128],
+}
+
+fn log2_floor_usize(n: usize) -> u32 {
+    var v = n
+    var bits: u32 = 0u32
+    loop {
+        if v <= 1usize {
+            break
+        }
+        v = v >> 1usize
+        bits = bits + 1u32
+    }
+    bits
+}
+
+fn insertion_sort_range[T: Plain](inout xs: view mut [T], lo: usize, hi: usize, cmp: fn(T, T) -> i32) {
+    if (hi - lo) <= 1usize {
+        return
+    }
+    for i in (lo + 1usize)..hi {
+        let key = xs[i]
+        var j = i
+        loop {
+            if j <= lo {
+                break
+            }
+            if cmp(xs[j - 1usize], key) <= 0 {
+                break
+            }
+            xs[j] = xs[j - 1usize]
+            j = j - 1usize
+        }
+        xs[j] = key
+    }
+}
+
+fn sift_down_range[T: Plain](inout xs: view mut [T], base: usize, start: usize, end: usize, cmp: fn(T, T) -> i32) {
+    var root = start
+    loop {
+        let left = (root * 2usize) + 1usize
+        if left >= end {
+            break
+        }
+        var largest = root
+        if cmp(xs[base + largest], xs[base + left]) < 0 {
+            largest = left
+        }
+        let right = left + 1usize
+        if (right < end) and (cmp(xs[base + largest], xs[base + right]) < 0) {
+            largest = right
+        }
+        if largest == root {
+            break
+        }
+        slice.swap(inout xs, base + root, base + largest)
+        root = largest
+    }
+}
+
+fn heapsort_range[T: Plain](inout xs: view mut [T], lo: usize, hi: usize, cmp: fn(T, T) -> i32) {
+    let n = hi - lo
+    if n <= 1usize {
+        return
+    }
+    var start = n / 2usize
+    loop {
+        if start == 0usize {
+            break
+        }
+        start = start - 1usize
+        sift_down_range(inout xs, lo, start, n, cmp)
+    }
+    var end = n
+    loop {
+        if end <= 1usize {
+            break
+        }
+        end = end - 1usize
+        slice.swap(inout xs, lo, lo + end)
+        sift_down_range(inout xs, lo, 0usize, end, cmp)
+    }
+}
+
+// Sorts xs in place using iterative introsort with guaranteed O(n log n) worst-case time and zero heap allocations.
+pub fn sort_by[T: Plain](inout xs: view mut [T], cmp: fn(T, T) -> i32) {
+    let n = Slice.len(xs)
+    if n <= 1usize {
+        return
+    }
+    var stack = SortStack.{ ..zeroed }
+    var sp: usize = 0usize
+    var lo: usize = 0usize
+    var hi = n
+    var depth = log2_floor_usize(n) * 2u32
+
+    loop {
+        let len = hi - lo
+        if len <= INSERTION_THRESHOLD {
+            insertion_sort_range(inout xs, lo, hi, cmp)
+            if sp == 0usize {
+                break
+            }
+            sp = sp - 1usize
+            lo = stack.lo[sp]
+            hi = stack.hi[sp]
+            depth = stack.depth[sp]
+            continue
+        }
+        if depth == 0u32 {
+            heapsort_range(inout xs, lo, hi, cmp)
+            if sp == 0usize {
+                break
+            }
+            sp = sp - 1usize
+            lo = stack.lo[sp]
+            hi = stack.hi[sp]
+            depth = stack.depth[sp]
+            continue
+        }
+
+        // Order first, middle, and last elements so xs[mid] is the median pivot.
+        let mid = lo + (len / 2usize)
+        let last = hi - 1usize
+        if cmp(xs[mid], xs[lo]) < 0 {
+            slice.swap(inout xs, lo, mid)
+        }
+        if cmp(xs[last], xs[lo]) < 0 {
+            slice.swap(inout xs, lo, last)
+        }
+        if cmp(xs[last], xs[mid]) < 0 {
+            slice.swap(inout xs, mid, last)
+        }
+        let pivot = xs[mid]
+
+        var i = lo
+        var j = last
+        loop {
+            loop {
+                if cmp(xs[i], pivot) >= 0 {
+                    break
+                }
+                i = i + 1usize
+            }
+            loop {
+                if cmp(xs[j], pivot) <= 0 {
+                    break
+                }
+                j = j - 1usize
+            }
+            if i >= j {
+                break
+            }
+            slice.swap(inout xs, i, j)
+            i = i + 1usize
+            j = j - 1usize
+        }
+
+        let split = j + 1usize
+        let next_depth = depth - 1u32
+        let left_len = split - lo
+        let right_len = hi - split
+        // Push the larger partition so stack depth stays bounded by log2(n).
+        if left_len > right_len {
+            if sp < SORT_STACK_CAP {
+                stack.lo[sp] = lo
+                stack.hi[sp] = split
+                stack.depth[sp] = next_depth
+                sp = sp + 1usize
+            } else {
+                heapsort_range(inout xs, lo, split, cmp)
+            }
+            lo = split
+            depth = next_depth
+        } else {
+            if sp < SORT_STACK_CAP {
+                stack.lo[sp] = split
+                stack.hi[sp] = hi
+                stack.depth[sp] = next_depth
+                sp = sp + 1usize
+            } else {
+                heapsort_range(inout xs, split, hi, cmp)
+            }
+            hi = split
+            depth = next_depth
+        }
+    }
+}
+
+fn cmp_i32(a: i32, b: i32) -> i32 {
+    if a < b { -1 } else if a > b { 1 } else { 0 }
+}
+
+fn cmp_i64(a: i64, b: i64) -> i32 {
+    if a < b { -1 } else if a > b { 1 } else { 0 }
+}
+
+fn cmp_u32(a: u32, b: u32) -> i32 {
+    if a < b { -1 } else if a > b { 1 } else { 0 }
+}
+
+fn cmp_u64(a: u64, b: u64) -> i32 {
+    if a < b { -1 } else if a > b { 1 } else { 0 }
+}
+
+fn f64_total_key(x: f64) -> u64 {
+    let bits = bitcast.[u64](x)
+    if (bits >> 63u64) != 0u64 {
+        ~bits
+    } else {
+        bits ^ 0x8000000000000000u64
+    }
+}
+
+fn cmp_f64_total(a: f64, b: f64) -> i32 {
+    let ka = f64_total_key(a)
+    let kb = f64_total_key(b)
+    if ka < kb { -1 } else if ka > kb { 1 } else { 0 }
+}
+
+// Sorts a mutable i32 slice in ascending order.
+pub fn sort_i32(inout xs: view mut [i32]) {
+    sort_by(inout xs, cmp_i32)
+}
+
+// Sorts a mutable i64 slice in ascending order.
+pub fn sort_i64(inout xs: view mut [i64]) {
+    sort_by(inout xs, cmp_i64)
+}
+
+// Sorts a mutable u32 slice in ascending order.
+pub fn sort_u32(inout xs: view mut [u32]) {
+    sort_by(inout xs, cmp_u32)
+}
+
+// Sorts a mutable u64 slice in ascending order.
+pub fn sort_u64(inout xs: view mut [u64]) {
+    sort_by(inout xs, cmp_u64)
+}
+
+// Sorts a mutable f64 slice using IEEE-754 total order so NaNs and signed zeros order deterministically.
+pub fn sort_f64(inout xs: view mut [f64]) {
+    sort_by(inout xs, cmp_f64_total)
+}
+
+// Returns the first index in sorted xs where cmp_to_target(xs[i]) >= 0.
+pub fn lower_bound_by[T: Plain](xs: view [T], cmp_to_target: fn(T) -> i32) -> usize {
+    var lo: usize = 0usize
+    var hi = Slice.len(xs)
+    loop {
+        if lo >= hi {
+            break
+        }
+        let mid = lo + ((hi - lo) / 2usize)
+        if cmp_to_target(xs[mid]) < 0 {
+            lo = mid + 1usize
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+// Returns the first index in sorted xs where cmp_to_target(xs[i]) > 0.
+pub fn upper_bound_by[T: Plain](xs: view [T], cmp_to_target: fn(T) -> i32) -> usize {
+    var lo: usize = 0usize
+    var hi = Slice.len(xs)
+    loop {
+        if lo >= hi {
+            break
+        }
+        let mid = lo + ((hi - lo) / 2usize)
+        if cmp_to_target(xs[mid]) <= 0 {
+            lo = mid + 1usize
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+@flat
+struct I32Buf200 {
+    data: [i32; 200],
+}
+
+test "typed sorts and adversarial inputs" {
+    var a: [i32; 8] = [42, -7, 0, 19, -7, 100, 3, -2147483648]
+    var sa = Slice.as_mut(inout a)
+    sort_i32(inout sa)
+    assert(slice.is_sorted_by(Slice.as_view(sa), cmp_i32))
+    assert(a[0usize] == -2147483648)
+    assert(a[7usize] == 100)
+
+    var b: [i64; 4] = [9i64, -9i64, 0i64, 3i64]
+    var sb = Slice.as_mut(inout b)
+    sort_i64(inout sb)
+    assert((b[0usize] == -9i64) and (b[3usize] == 9i64))
+
+    var c: [u32; 4] = [30u32, 10u32, 40u32, 20u32]
+    var sc = Slice.as_mut(inout c)
+    sort_u32(inout sc)
+    assert((c[0usize] == 10u32) and (c[3usize] == 40u32))
+
+    var d: [u64; 4] = [300u64, 100u64, 400u64, 200u64]
+    var sd = Slice.as_mut(inout d)
+    sort_u64(inout sd)
+    assert((d[0usize] == 100u64) and (d[3usize] == 400u64))
+
+    // Large reverse, all-equal, and pseudo-random arrays trigger introsort partitioning and heapsort paths.
+    var big = I32Buf200.{ ..zeroed }
+    for i in 0usize..200usize {
+        big.data[i] = 200 - i32.trunc(i)
+    }
+    var sbig = Slice.as_mut(inout big.data)
+    sort_i32(inout sbig)
+    assert(slice.is_sorted_by(Slice.as_view(sbig), cmp_i32))
+    assert((big.data[0usize] == 1) and (big.data[199usize] == 200))
+
+    var state: u64 = 0x123456789ABCDEFu64
+    for i in 0usize..200usize {
+        state = (state *% 6364136223846793005u64) +% 1u64
+        big.data[i] = i32.trunc((state >> 32u64) & 0xFFFFu64) - 32768
+    }
+    var sbig2 = Slice.as_mut(inout big.data)
+    sort_i32(inout sbig2)
+    assert(slice.is_sorted_by(Slice.as_view(sbig2), cmp_i32))
+
+    for i in 0usize..200usize {
+        big.data[i] = 7
+    }
+    var sbig3 = Slice.as_mut(inout big.data)
+    sort_i32(inout sbig3)
+    assert(slice.is_sorted_by(Slice.as_view(sbig3), cmp_i32))
+}
+
+test "sort_f64 total order handles NaN Inf and signed zero" {
+    let pos_nan = bitcast.[f64](0x7FF8000000000000u64)
+    let neg_nan = bitcast.[f64](0xFFF8000000000000u64)
+    let pos_inf = bitcast.[f64](0x7FF0000000000000u64)
+    let neg_inf = bitcast.[f64](0xFFF0000000000000u64)
+    let neg_zero = bitcast.[f64](0x8000000000000000u64)
+
+    var fs: [f64; 8] = [1.5, pos_nan, 0.0, neg_inf, -2.5, neg_zero, pos_inf, neg_nan]
+    var sfs = Slice.as_mut(inout fs)
+    sort_f64(inout sfs)
+
+    assert(bitcast.[u64](fs[0usize]) == 0xFFF8000000000000u64)
+    assert(bitcast.[u64](fs[1usize]) == 0xFFF0000000000000u64)
+    assert(fs[2usize] == -2.5)
+    assert(bitcast.[u64](fs[3usize]) == 0x8000000000000000u64)
+    assert(bitcast.[u64](fs[4usize]) == 0u64)
+    assert(fs[5usize] == 1.5)
+    assert(bitcast.[u64](fs[6usize]) == 0x7FF0000000000000u64)
+    assert(bitcast.[u64](fs[7usize]) == 0x7FF8000000000000u64)
+}
+
+test "lower_bound_by and upper_bound_by" {
+    var arr: [i32; 8] = [1, 2, 2, 2, 5, 7, 7, 9]
+    let v = Slice.as_view(arr)
+    assert(lower_bound_by(v, |x| cmp_i32(x, 2)) == 1usize)
+    assert(upper_bound_by(v, |x| cmp_i32(x, 2)) == 4usize)
+    assert(lower_bound_by(v, |x| cmp_i32(x, 4)) == 4usize)
+    assert(upper_bound_by(v, |x| cmp_i32(x, 4)) == 4usize)
+    assert(lower_bound_by(v, |x| cmp_i32(x, 0)) == 0usize)
+    assert(upper_bound_by(v, |x| cmp_i32(x, 9)) == 8usize)
+}

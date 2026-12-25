@@ -1,0 +1,127 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+module std/hash/wyhash
+
+const WY_S0: u64 = 0xA0761D6478BD642Fu64
+const WY_S1: u64 = 0xE7037ED1A0B428DBu64
+const WY_S2: u64 = 0x8EBC6AF09C88C6E3u64
+const WY_S3: u64 = 0x589965CC75374CC3u64
+
+fn mul_u64_wide(a: u64, b: u64) -> (u64, u64) {
+    let a_lo = a & 0xFFFFFFFFu64
+    let a_hi = a >> 32u64
+    let b_lo = b & 0xFFFFFFFFu64
+    let b_hi = b >> 32u64
+
+    let p0 = a_lo *% b_lo
+    let p1 = a_lo *% b_hi
+    let p2 = a_hi *% b_lo
+    let p3 = a_hi *% b_hi
+
+    let mid = (p0 >> 32u64) +% (p1 & 0xFFFFFFFFu64) +% (p2 & 0xFFFFFFFFu64)
+    let lo = (p0 & 0xFFFFFFFFu64) | (mid << 32u64)
+    let hi = p3 +% (p1 >> 32u64) +% (p2 >> 32u64) +% (mid >> 32u64)
+    (lo, hi)
+}
+
+fn wymix(a: u64, b: u64) -> u64 {
+    let p = mul_u64_wide(a, b)
+    p.0 ^ p.1
+}
+
+fn read_le_u32(data: view [u8], off: usize) -> u64 {
+    u64.from(data[off]) |
+    (u64.from(data[off + 1usize]) << 8u64) |
+    (u64.from(data[off + 2usize]) << 16u64) |
+    (u64.from(data[off + 3usize]) << 24u64)
+}
+
+fn read_le_u64(data: view [u8], off: usize) -> u64 {
+    read_le_u32(data, off) | (read_le_u32(data, off + 4usize) << 32u64)
+}
+
+// Computes a fast 64-bit wyhash digest of a byte slice using seed.
+pub fn hash_bytes(data: view [u8], seed: u64) -> u64 {
+    let total = Slice.len(data)
+    var s = seed ^ wymix(seed ^ WY_S0, WY_S1)
+    var a: u64 = 0u64
+    var b: u64 = 0u64
+
+    if total <= 16usize {
+        if total >= 4usize {
+            let half = (total >> 3usize) << 2usize
+            a = (read_le_u32(data, 0usize) << 32u64) | read_le_u32(data, half)
+            b = (read_le_u32(data, total - 4usize) << 32u64) | read_le_u32(data, total - 4usize - half)
+        } else if total > 0usize {
+            a = (u64.from(data[0usize]) << 16u64) |
+                (u64.from(data[total >> 1usize]) << 8u64) |
+                u64.from(data[total - 1usize])
+            b = 0u64
+        }
+    } else {
+        var pos: usize = 0usize
+        var rem = total
+        if rem > 48usize {
+            var see1 = s
+            var see2 = s
+            loop {
+                if rem <= 48usize {
+                    break
+                }
+                s = wymix(read_le_u64(data, pos) ^ WY_S1, read_le_u64(data, pos + 8usize) ^ s)
+                see1 = wymix(read_le_u64(data, pos + 16usize) ^ WY_S2, read_le_u64(data, pos + 24usize) ^ see1)
+                see2 = wymix(read_le_u64(data, pos + 32usize) ^ WY_S3, read_le_u64(data, pos + 40usize) ^ see2)
+                pos = pos + 48usize
+                rem = rem - 48usize
+            }
+            s = s ^ see1 ^ see2
+        }
+        loop {
+            if rem <= 16usize {
+                break
+            }
+            s = wymix(read_le_u64(data, pos) ^ WY_S1, read_le_u64(data, pos + 8usize) ^ s)
+            pos = pos + 16usize
+            rem = rem - 16usize
+        }
+        a = read_le_u64(data, total - 16usize)
+        b = read_le_u64(data, total - 8usize)
+    }
+
+    a = a ^ WY_S1
+    b = b ^ s
+    let p = mul_u64_wide(a, b)
+    wymix(p.0 ^ WY_S0 ^ u64.from(total), p.1 ^ WY_S1)
+}
+
+// Computes a fast 64-bit wyhash mix of a single u64 value and seed.
+pub fn hash_u64(v: u64, seed: u64) -> u64 {
+    let s = seed ^ wymix(seed ^ WY_S0, WY_S1)
+    let p = mul_u64_wide(v ^ WY_S1, s ^ WY_S2)
+    wymix(p.0 ^ WY_S0 ^ 8u64, p.1 ^ WY_S1)
+}
+
+test "wyhash determinism seed sensitivity and length coverage" {
+    let w0 = hash_bytes("", 0u64)
+    let w1 = hash_bytes("a", 0u64)
+    let w3 = hash_bytes("abc", 0u64)
+    let w8 = hash_bytes("abcdefgh", 0u64)
+    let w20 = hash_bytes("01234567890123456789", 0u64)
+    let w60 = hash_bytes("012345678901234567890123456789012345678901234567890123456789", 0u64)
+    let w60_s = hash_bytes("012345678901234567890123456789012345678901234567890123456789", 42u64)
+    assert(w0 == hash_bytes("", 0u64))
+    assert(w0 != w1)
+    assert(w1 != w3)
+    assert(w3 != w8)
+    assert(w8 != w20)
+    assert(w20 != w60)
+    assert(w60 != w60_s)
+
+    let wu1 = hash_u64(1u64, 0u64)
+    let wu2 = hash_u64(2u64, 0u64)
+    let wu1_s = hash_u64(1u64, 99u64)
+    assert(wu1 != wu2)
+    assert(wu1 != wu1_s)
+    assert(wu1 == hash_u64(1u64, 0u64))
+}

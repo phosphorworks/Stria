@@ -1,0 +1,418 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+#include "SelfHostTestHelpers.h"
+#include "TestHelpers.h"
+
+#include <gtest/gtest.h>
+
+#include <filesystem>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace StdCoreFoundationsDetail {
+
+using StriaTest::ProcResult;
+using StriaTest::runCommand;
+
+void compileAndRunStrictC11(const std::filesystem::path& cPath, const std::filesystem::path& workDir,
+                            std::string_view expectedStdout, const std::string& binPrefix)
+{
+    const auto compilers = StriaTest::detectCCompilers();
+    ASSERT_FALSE(compilers.empty()) << "no C compiler found in PATH";
+
+    for (size_t i = 0; i < compilers.size(); ++i) {
+        const auto outBin = workDir / (binPrefix + "_" + std::to_string(i));
+        std::vector<std::string> ccArgs = {
+            compilers[i], "-std=c11", "-Wall", "-Wextra", "-Wpedantic", "-Werror", "-O1",
+        };
+        StriaSelfHost::addActiveSanitizerFlags(ccArgs);
+        ccArgs.push_back(cPath.string());
+        ccArgs.emplace_back("-o");
+        ccArgs.push_back(outBin.string());
+        ccArgs.emplace_back("-lm");
+
+        const ProcResult ccRes = runCommand(ccArgs);
+        EXPECT_EQ(ccRes.exitCode, 0) << compilers[i] << ":\n" << ccRes.stderrText;
+        if (ccRes.exitCode != 0) {
+            continue;
+        }
+        const ProcResult ccRun = runCommand({outBin.string()});
+        EXPECT_EQ(ccRun.exitCode, 0) << compilers[i] << ":\n" << ccRun.stderrText;
+        EXPECT_TRUE(ccRun.stderrText.empty()) << compilers[i] << ":\n" << ccRun.stderrText;
+        EXPECT_EQ(ccRun.stdoutText, expectedStdout) << compilers[i];
+    }
+}
+
+TEST(StdCoreFoundationsTest, NewStdModulesPassStriaTest)
+{
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
+    const auto stdDir = std::filesystem::path(STRIA_SOURCE_DIR) / "std";
+
+    const char* portableModules[] = {
+        "hash/fnv.stria",
+        "hash/wyhash.stria",
+        "hash/crc32.stria",
+        "hash/sha256.stria",
+        "rand/pcg32.stria",
+        "rand/xoshiro256.stria",
+        "collections/u64_map.stria",
+        "collections/u64_set.stria",
+        "collections/str_map.stria",
+        "collections/str_set.stria",
+        "collections/hash_map.stria",
+        "collections/hash_set.stria",
+        "collections/ring_buf.stria",
+        "collections/bit_set.stria",
+        "collections/sparse_set.stria",
+        "slice.stria",
+        "algo.stria",
+        "text/utf8.stria",
+        "text/str.stria",
+        "text/parse.stria",
+        "encoding/hex.stria",
+        "encoding/base64.stria",
+        "encoding/bin.stria",
+        "json/doc.stria",
+        "json/parse.stria",
+        "json/format.stria",
+    };
+    for (const char* mod : portableModules) {
+        SCOPED_TRACE(mod);
+        const ProcResult res = runCommand({STRIA_BIN_PATH, "test", (stdDir / mod).string(), "--no-tests=error"});
+        EXPECT_EQ(res.exitCode, 0) << "stdout:\n" << res.stdoutText << "\nstderr:\n" << res.stderrText;
+        EXPECT_TRUE(res.stderrText.empty()) << res.stderrText;
+        EXPECT_NE(res.stdoutText.find("test result: ok."), std::string::npos) << res.stdoutText;
+        EXPECT_NE(res.stdoutText.find("0 failed"), std::string::npos) << res.stdoutText;
+    }
+
+#if defined(__linux__) && defined(__x86_64__)
+    const char* linuxModules[] = {"os/linux.stria", "rand/entropy.stria"};
+    for (const char* mod : linuxModules) {
+        SCOPED_TRACE(mod);
+        const ProcResult res = runCommand({STRIA_BIN_PATH, "test", (stdDir / mod).string(), "--no-tests=error"});
+        EXPECT_EQ(res.exitCode, 0) << "stdout:\n" << res.stdoutText << "\nstderr:\n" << res.stderrText;
+        EXPECT_TRUE(res.stderrText.empty()) << res.stderrText;
+        EXPECT_NE(res.stdoutText.find("test result: ok."), std::string::npos) << res.stdoutText;
+        EXPECT_NE(res.stdoutText.find("0 failed"), std::string::npos) << res.stdoutText;
+    }
+#endif
+}
+
+TEST(StdCoreFoundationsTest, MultiModuleCompositionRunsCleanlyUnderStrictC11AndSanitizers)
+{
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
+    const auto dir = StriaTest::makeUniqueTempDir("stria_std_core_compose");
+    ASSERT_FALSE(dir.empty());
+    const StriaTest::TempDirGuard guard(dir);
+
+    ASSERT_TRUE(StriaTest::writeTextFile(guard.path() / "stria.toml", R"(
+[package]
+name = "stdcompose"
+version = "0.1.0"
+)"));
+
+    ASSERT_TRUE(StriaTest::writeTextFile(guard.path() / "src/main.stria", R"(
+module main
+
+import std/algo as algo
+import std/collections/bit_set as bit_set
+import std/collections/ring_buf as ring_buf
+import std/collections/sparse_set as sparse_set
+import std/collections/str_map as str_map
+import std/collections/u64_set as u64_set
+import std/encoding/base64 as b64enc
+import std/encoding/bin as bin
+import std/encoding/hex as hex
+import std/hash/sha256 as sha256
+import std/json/doc as jdoc
+import std/json/format as jfmt
+import std/json/parse as jparse
+import std/rand/xoshiro256 as xoshiro
+import std/slice as slice
+import std/text/parse as tparse
+import std/text/str as str
+import std/text/utf8 as utf8
+
+fn main() needs Alloc {
+    // Seed PRNG deterministically, generate values, sort them, and verify binary search.
+    var rng = xoshiro.from_seed(2026u64)
+    var nums = Vec.[u64].with_capacity(16usize)
+    var seen = u64_set.new()
+    var i: usize = 0usize
+    loop {
+        if i >= 16usize {
+            break
+        }
+        let v = xoshiro.range_u64(inout rng, 1000u64)
+        if u64_set.insert(inout seen, v) {
+            Vec.push(inout nums, v)
+            i = i + 1usize
+        }
+    }
+    var ms = Vec.as_mut_slice(inout nums)
+    algo.sort_u64(inout ms)
+    let target = nums[7usize]
+    let sr = slice.binary_search_by(Vec.as_slice(nums), |x| if x < target { -1 } else if x > target { 1 } else { 0 })
+    assert(sr.found and (sr.index == 7usize))
+
+    // Store sorted numbers into a StrMap, BitSet, SparseSet, and RingBuf.
+    var sm = str_map.new.[u64]()
+    var bits = bit_set.with_bits(1024usize)
+    var sparse = sparse_set.new.[u64]()
+    var ring = ring_buf.new.[u64]()
+    for j in 0usize..16usize {
+        let key = String.fmt("k{}", j)
+        let _ = str_map.insert(inout sm, String.as_str(key), nums[j])
+        bit_set.set(inout bits, usize.trunc(nums[j]))
+        let _ = sparse_set.insert(inout sparse, u32.trunc(j), nums[j])
+        ring_buf.push_back(inout ring, nums[j])
+    }
+    assert(bit_set.count_ones(bits) == 16usize)
+    assert(sparse_set.len(sparse) == 16usize)
+    assert(ring_buf.len(ring) == 16usize)
+
+    // Serialize a binary frame, encode it with Base64URL and Hex, hash with SHA-256, and embed in JSON.
+    var bw = bin.writer_new()
+    bin.writer_write_u32_be(inout bw, 16u32)
+    bin.writer_write_u64_le(inout bw, target)
+    let frame = bin.writer_to_vec(bw)
+
+    let b64 = b64enc.encode_url(Vec.as_slice(frame))
+    let decoded = b64enc.decode_url(String.as_str(b64)) catch |_| Vec.[u8].new()
+    var br = bin.reader_new(Vec.as_slice(decoded))
+    let got_count = bin.reader_read_u32_be(inout br) catch |_| 0u32
+    let got_target = bin.reader_read_u64_le(inout br) catch |_| 0u64
+    assert((got_count == 16u32) and (got_target == target))
+
+    let digest = sha256.hash_bytes(Vec.as_slice(frame))
+    let digest_hex = hex.encode(Slice.as_view(digest))
+    assert(utf8.is_valid_utf8(String.as_str(digest_hex)))
+
+    let parsed_cnt = tparse.parse_u64("16") catch |_| 0u64
+    assert(parsed_cnt == 16u64)
+
+    var doc = jdoc.new()
+    let obj = jdoc.add_object(inout doc)
+    let j_b64 = jdoc.add_string(inout doc, String.as_str(b64))
+    let j_sha = jdoc.add_string(inout doc, String.as_str(digest_hex))
+    let j_cnt = jdoc.add_number(inout doc, 16.0)
+    jdoc.object_set(inout doc, obj, "frame", j_b64)
+    jdoc.object_set(inout doc, obj, "sha256", j_sha)
+    jdoc.object_set(inout doc, obj, "count", j_cnt)
+    jdoc.set_root(inout doc, obj)
+
+    let text = jfmt.to_string(doc)
+    let trimmed = str.trim(String.as_str(text))
+    let parsed = jparse.parse(trimmed) catch |_| jdoc.new()
+    match jdoc.object_get(parsed, jdoc.root(parsed), "sha256") {
+        .Some(id) => match jdoc.as_str(parsed, id) {
+            .Some(s) => assert(str.eq_ignore_ascii_case(s, String.as_str(digest_hex))),
+            .None => assert(false),
+        },
+        .None => assert(false),
+    }
+    io.println("compose ok")
+}
+)"));
+
+    const ProcResult runRes = runCommand({STRIA_BIN_PATH, "run", guard.path().string()});
+    ASSERT_EQ(runRes.exitCode, 0) << "stderr:\n" << runRes.stderrText;
+    EXPECT_TRUE(runRes.stderrText.empty()) << runRes.stderrText;
+    EXPECT_EQ(runRes.stdoutText, "compose ok\n");
+
+    const auto cPath = guard.path() / "stdcompose.c";
+    const ProcResult emitRes = runCommand({STRIA_BIN_PATH, "emit-c", guard.path().string(), "-o", cPath.string()});
+    ASSERT_EQ(emitRes.exitCode, 0) << emitRes.stderrText;
+    compileAndRunStrictC11(cPath, guard.path(), "compose ok\n", "stdcompose_cc");
+}
+
+constexpr std::string_view kPositiveViewInoutAndLambdaSrc = R"(
+module pos_reg
+
+view struct Cursor[T: Plain] {
+    data: view [T],
+    pos: usize,
+}
+
+fn step[T: Plain](inout c: Cursor[T]) -> usize {
+    c.pos = c.pos + 1usize
+    c.pos
+}
+
+fn apply[A, B](f: fn(A) -> B) -> i32 {
+    let _ = f
+    1
+}
+
+fn apply_mut[A, B](f: fn mut(A) -> B) -> i32 {
+    let _ = f
+    2
+}
+
+fn main() needs Alloc {
+    var owner = Vec.[u8].new()
+    Vec.push(inout owner, 1u8)
+    Vec.push(inout owner, 2u8)
+    var cur = Cursor.[u8].{ data: Vec.as_slice(owner), pos: 0usize }
+    assert(step(inout cur) == 1usize)
+    assert(step(inout cur) == 2usize)
+
+    assert(apply(|x: i32| x + 1) == 1)
+    var acc = 10
+    assert(apply_mut(|x: i32| {
+        acc = acc + x
+        acc
+    }) == 2)
+}
+)";
+
+constexpr std::string_view kNegativeAliasForwardSrc = R"(
+module neg_fwd
+
+view struct Reader {
+    data: view [u8],
+    pos: usize,
+}
+
+fn touch(inout r: Reader, in owner: Vec[u8]) -> usize {
+    r.pos + Vec.len(owner)
+}
+
+fn main() needs Alloc {
+    var owner = Vec.[u8].new()
+    Vec.push(inout owner, 1u8)
+    var r = Reader.{ data: Vec.as_slice(owner), pos: 0usize }
+    let _ = touch(inout r, owner)
+}
+)";
+
+constexpr std::string_view kNegativeAliasReverseSrc = R"(
+module neg_rev
+
+view struct Reader {
+    data: view [u8],
+    pos: usize,
+}
+
+fn touch_rev(in owner: Vec[u8], inout r: Reader) -> usize {
+    r.pos + Vec.len(owner)
+}
+
+fn main() needs Alloc {
+    var owner = Vec.[u8].new()
+    Vec.push(inout owner, 1u8)
+    var r = Reader.{ data: Vec.as_slice(owner), pos: 0usize }
+    let _ = touch_rev(owner, inout r)
+}
+)";
+
+void checkSemaRegressionsWithCompiler(const std::string& compilerBin, const std::filesystem::path& workDir,
+                                      std::string_view label)
+{
+    SCOPED_TRACE(std::string(label));
+    const auto posFile = workDir / "pos_reg.stria";
+    const auto negFwdFile = workDir / "neg_fwd.stria";
+    const auto negRevFile = workDir / "neg_rev.stria";
+    ASSERT_TRUE(StriaTest::writeTextFile(posFile, kPositiveViewInoutAndLambdaSrc));
+    ASSERT_TRUE(StriaTest::writeTextFile(negFwdFile, kNegativeAliasForwardSrc));
+    ASSERT_TRUE(StriaTest::writeTextFile(negRevFile, kNegativeAliasReverseSrc));
+
+    const ProcResult posRes = runCommand({compilerBin, "check", "--json", posFile.string()});
+    EXPECT_EQ(posRes.exitCode, 0) << posRes.stdoutText << "\n" << posRes.stderrText;
+    EXPECT_NE(posRes.stdoutText.find("\"ok\":true"), std::string::npos) << posRes.stdoutText;
+    EXPECT_NE(posRes.stdoutText.find("\"diagnostics\":[]"), std::string::npos) << posRes.stdoutText;
+
+    const ProcResult negFwd = runCommand({compilerBin, "check", "--json", negFwdFile.string()});
+    EXPECT_NE(negFwd.exitCode, 0) << negFwd.stdoutText;
+    EXPECT_NE(negFwd.stdoutText.find("E_SEMA_ALIAS_CONFLICT"), std::string::npos) << negFwd.stdoutText;
+
+    const ProcResult negRev = runCommand({compilerBin, "check", "--json", negRevFile.string()});
+    EXPECT_NE(negRev.exitCode, 0) << negRev.stdoutText;
+    EXPECT_NE(negRev.stdoutText.find("E_SEMA_ALIAS_CONFLICT"), std::string::npos) << negRev.stdoutText;
+}
+
+TEST(StdCoreFoundationsTest, ViewStructInoutAndGenericLambdaSemaRegressions)
+{
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
+    const auto dir = StriaTest::makeUniqueTempDir("stria_std_sema_regs");
+    ASSERT_FALSE(dir.empty());
+    const StriaTest::TempDirGuard guard(dir);
+
+    checkSemaRegressionsWithCompiler(STRIA_BIN_PATH, guard.path(), "cpp-compiler");
+
+    const ProcResult runPos = runCommand({STRIA_BIN_PATH, "run", (guard.path() / "pos_reg.stria").string()});
+    EXPECT_EQ(runPos.exitCode, 0) << runPos.stderrText;
+    EXPECT_TRUE(runPos.stderrText.empty()) << runPos.stderrText;
+}
+
+#if defined(__linux__) && defined(__x86_64__)
+TEST(StdCoreFoundationsTest, SelfHostGen2TypechecksAllNewStdModules)
+{
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
+    const auto dir = StriaTest::makeUniqueTempDir("stria_std_selfhost_check");
+    ASSERT_FALSE(dir.empty());
+    const StriaTest::TempDirGuard guard(dir);
+
+    const auto projDir = guard.path() / "compiler";
+    const auto stdDir = guard.path() / "std";
+    std::string copyErr;
+    ASSERT_TRUE(
+        StriaSelfHost::copyDirExcludingCache(std::filesystem::path(STRIA_SOURCE_DIR) / "compiler", projDir, copyErr))
+        << copyErr;
+    ASSERT_TRUE(StriaSelfHost::copyDirExcludingCache(std::filesystem::path(STRIA_SOURCE_DIR) / "std", stdDir, copyErr))
+        << copyErr;
+
+    const auto compilers = StriaTest::detectCCompilers();
+    ASSERT_FALSE(compilers.empty());
+
+    std::filesystem::path gen2Bin;
+    std::string buildErr;
+    ASSERT_TRUE(StriaSelfHost::buildSelfHostGen2(guard.path(), projDir, compilers[0], gen2Bin, buildErr)) << buildErr;
+
+    const char* modules[] = {
+        "os/linux.stria",
+        "hash/fnv.stria",
+        "hash/wyhash.stria",
+        "hash/crc32.stria",
+        "hash/sha256.stria",
+        "rand/pcg32.stria",
+        "rand/xoshiro256.stria",
+        "rand/entropy.stria",
+        "collections/u64_map.stria",
+        "collections/u64_set.stria",
+        "collections/str_map.stria",
+        "collections/str_set.stria",
+        "collections/hash_map.stria",
+        "collections/hash_set.stria",
+        "collections/ring_buf.stria",
+        "collections/bit_set.stria",
+        "collections/sparse_set.stria",
+        "slice.stria",
+        "algo.stria",
+        "text/utf8.stria",
+        "text/str.stria",
+        "text/parse.stria",
+        "encoding/hex.stria",
+        "encoding/base64.stria",
+        "encoding/bin.stria",
+        "json/doc.stria",
+        "json/parse.stria",
+        "json/format.stria",
+    };
+    for (const char* mod : modules) {
+        SCOPED_TRACE(mod);
+        const auto modPath = stdDir / mod;
+        const ProcResult res = runCommand({gen2Bin.string(), "check", "--json", modPath.string()});
+        EXPECT_EQ(res.exitCode, 0) << mod << " stdout:\n" << res.stdoutText << "\nstderr:\n" << res.stderrText;
+        EXPECT_TRUE(res.stderrText.empty()) << mod << " stderr:\n" << res.stderrText;
+        EXPECT_NE(res.stdoutText.find("\"ok\":true"), std::string::npos) << mod << ":\n" << res.stdoutText;
+        EXPECT_NE(res.stdoutText.find("\"diagnostics\":[]"), std::string::npos) << mod << ":\n" << res.stdoutText;
+    }
+
+    checkSemaRegressionsWithCompiler(gen2Bin.string(), guard.path() / "sema_regs", "stria-gen2");
+}
+#endif
+
+} // namespace StdCoreFoundationsDetail
