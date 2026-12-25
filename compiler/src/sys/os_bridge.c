@@ -251,6 +251,54 @@ int32_t stria_os_write_file(const uint8_t* path, size_t path_len, const uint8_t*
     return rc;
 }
 
+int32_t stria_os_write_executable_file(const uint8_t* path, size_t path_len, const uint8_t* data, size_t data_len)
+{
+    char stack_path[STRIA_OS_STACK_PATH_CAP];
+    int heap_path = 0;
+    char* cpath = stria_os_copy_path(path, path_len, stack_path, &heap_path);
+    if (cpath == NULL) {
+        return -1;
+    }
+
+    int fd = -1;
+    for (;;) {
+        fd = open(cpath, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0755);
+        if (fd >= 0 || errno != EINTR) {
+            break;
+        }
+    }
+    if (heap_path) {
+        free(cpath);
+    }
+    if (fd < 0) {
+        return -1;
+    }
+
+    int32_t rc = stria_os_write_all(fd, data, data_len);
+    if (rc == 0) {
+        struct stat st;
+        if (fstat(fd, &st) != 0) {
+            rc = -1;
+        } else {
+            // Mirror umask-filtered read bits onto execute bits so existing files also become executable.
+            const mode_t mode = (st.st_mode & 07777u) | ((st.st_mode & 0444u) >> 2u);
+            for (;;) {
+                if (fchmod(fd, mode) == 0) {
+                    break;
+                }
+                if (errno != EINTR) {
+                    rc = -1;
+                    break;
+                }
+            }
+        }
+    }
+    if (close(fd) != 0) {
+        rc = -1;
+    }
+    return rc;
+}
+
 static StriaOsBuf* stria_os_buf_from_bytes(const uint8_t* src, size_t len)
 {
     if (len > 0u && src == NULL) {

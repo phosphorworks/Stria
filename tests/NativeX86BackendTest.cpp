@@ -1,0 +1,829 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+#include "TestHelpers.h"
+
+#include <gtest/gtest.h>
+
+#include <cstdint>
+#include <cstdlib>
+#include <filesystem>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#if defined(__linux__) && defined(__x86_64__)
+#include "SelfHostTestHelpers.h"
+#include <sys/stat.h>
+#endif
+
+namespace NativeX86BackendDetail {
+
+using StriaTest::ProcResult;
+using StriaTest::runCommand;
+
+bool hasJsonDiagCode(std::string_view json, std::string_view code)
+{
+    const std::string needle = "\"code\":\"" + std::string(code) + "\"";
+    return json.find(needle) != std::string_view::npos;
+}
+
+class ScopedEnvValue
+{
+public:
+    ScopedEnvValue(const char* name, const char* value)
+        : m_name(name)
+    {
+        if (const char* cur = std::getenv(m_name.c_str()); cur != nullptr) {
+            m_hadPrev = true;
+            m_prevVal = cur;
+        }
+        ::setenv(m_name.c_str(), value, 1);
+    }
+    ~ScopedEnvValue()
+    {
+        if (m_hadPrev) {
+            ::setenv(m_name.c_str(), m_prevVal.c_str(), 1);
+        } else {
+            ::unsetenv(m_name.c_str());
+        }
+    }
+    ScopedEnvValue(const ScopedEnvValue&) = delete;
+    ScopedEnvValue& operator=(const ScopedEnvValue&) = delete;
+
+private:
+    std::string m_name;
+    std::string m_prevVal;
+    bool m_hadPrev = false;
+};
+
+#if defined(__linux__) && defined(__x86_64__)
+
+using StriaSelfHost::buildSelfHostBinary;
+using StriaSelfHost::copyDirExcludingCache;
+using StriaSelfHost::readFileBytes;
+
+uint16_t readLe16(std::string_view bytes, size_t off)
+{
+    return static_cast<uint16_t>(static_cast<uint8_t>(bytes[off])
+                                 | (static_cast<uint16_t>(static_cast<uint8_t>(bytes[off + 1])) << 8U));
+}
+
+uint32_t readLe32(std::string_view bytes, size_t off)
+{
+    return static_cast<uint32_t>(static_cast<uint8_t>(bytes[off]))
+        | (static_cast<uint32_t>(static_cast<uint8_t>(bytes[off + 1])) << 8U)
+        | (static_cast<uint32_t>(static_cast<uint8_t>(bytes[off + 2])) << 16U)
+        | (static_cast<uint32_t>(static_cast<uint8_t>(bytes[off + 3])) << 24U);
+}
+
+uint64_t readLe64(std::string_view bytes, size_t off)
+{
+    return static_cast<uint64_t>(readLe32(bytes, off)) | (static_cast<uint64_t>(readLe32(bytes, off + 4)) << 32U);
+}
+
+void verifyStaticX86_64Elf64(const std::filesystem::path& exePath, std::string& bytesOut)
+{
+    ASSERT_TRUE(readFileBytes(exePath, bytesOut)) << "cannot read " << exePath;
+    ASSERT_GE(bytesOut.size(), 64U + 56U);
+
+    EXPECT_EQ(static_cast<uint8_t>(bytesOut[0]), 0x7FU);
+    EXPECT_EQ(bytesOut[1], 'E');
+    EXPECT_EQ(bytesOut[2], 'L');
+    EXPECT_EQ(bytesOut[3], 'F');
+    EXPECT_EQ(static_cast<uint8_t>(bytesOut[4]), 2U); // ELFCLASS64
+    EXPECT_EQ(static_cast<uint8_t>(bytesOut[5]), 1U); // ELFDATA2LSB
+    EXPECT_EQ(readLe16(bytesOut, 16), 2U); // ET_EXEC
+    EXPECT_EQ(readLe16(bytesOut, 18), 62U); // EM_X86_64
+
+    const uint64_t eEntry = readLe64(bytesOut, 24);
+    const uint64_t phoff = readLe64(bytesOut, 32);
+    const uint16_t phentsize = readLe16(bytesOut, 54);
+    const uint16_t phnum = readLe16(bytesOut, 56);
+    EXPECT_EQ(phoff, 64ULL);
+    EXPECT_EQ(phentsize, 56U);
+    ASSERT_GE(phnum, 1U);
+    ASSERT_GE(bytesOut.size(), phoff + (static_cast<uint64_t>(phnum) * phentsize));
+
+    uint32_t loadCount = 0;
+    bool entryCovered = false;
+    for (uint16_t i = 0; i < phnum; ++i) {
+        const size_t base = static_cast<size_t>(phoff) + (static_cast<size_t>(i) * phentsize);
+        const uint32_t pType = readLe32(bytesOut, base);
+        const uint32_t pFlags = readLe32(bytesOut, base + 4);
+        const uint64_t pOffset = readLe64(bytesOut, base + 8);
+        const uint64_t pVaddr = readLe64(bytesOut, base + 16);
+        const uint64_t pFilesz = readLe64(bytesOut, base + 32);
+        const uint64_t pMemsz = readLe64(bytesOut, base + 40);
+        EXPECT_NE(pType, 2U) << "unexpected PT_DYNAMIC segment";
+        EXPECT_NE(pType, 3U) << "unexpected PT_INTERP segment";
+        if (pType == 1U) {
+            ++loadCount;
+            EXPECT_EQ(pOffset % 4096ULL, pVaddr % 4096ULL);
+            EXPECT_GE(pMemsz, pFilesz);
+            EXPECT_LE(pOffset, bytesOut.size());
+            if (pOffset <= bytesOut.size()) {
+                EXPECT_LE(pFilesz, bytesOut.size() - pOffset);
+            }
+            if ((pFlags & 1U) != 0U && eEntry >= pVaddr && (eEntry - pVaddr) < pMemsz) {
+                entryCovered = true;
+            }
+        }
+    }
+    EXPECT_GE(loadCount, 1U);
+    EXPECT_TRUE(entryCovered) << "entry point " << eEntry << " is outside executable PT_LOAD segments";
+
+    struct stat st{};
+    ASSERT_EQ(::stat(exePath.c_str(), &st), 0);
+    EXPECT_NE(st.st_mode & S_IXUSR, 0U) << "native output must be directly executable";
+}
+
+bool buildSelfHostGen2(const std::filesystem::path& workRoot, const std::filesystem::path& projDir,
+                       std::filesystem::path& gen2Out, std::string& errOut)
+{
+    const auto compilers = StriaTest::detectCCompilers();
+    if (compilers.empty()) {
+        errOut = "no host C compiler detected";
+        return false;
+    }
+
+    const auto bootC = workRoot / "bootstrap.c";
+    const ProcResult bootEmit = runCommand({STRIA_BIN_PATH, "emit-c", projDir.string(), "-o", bootC.string()});
+    if (bootEmit.exitCode != 0 || !bootEmit.stderrText.empty()) {
+        errOut = "bootstrap emit-c failed: " + bootEmit.stderrText;
+        return false;
+    }
+
+    const auto gen1Bin = workRoot / "stria_gen1";
+    if (!buildSelfHostBinary(projDir, bootC, compilers[0], gen1Bin, errOut)) {
+        return false;
+    }
+
+    const auto gen1C = workRoot / "gen1.c";
+    const ProcResult gen1Emit = runCommand({gen1Bin.string(), "emit-c", projDir.string(), "-o", gen1C.string()});
+    if (gen1Emit.exitCode != 0 || !gen1Emit.stderrText.empty()) {
+        errOut = "gen1 emit-c failed: " + gen1Emit.stderrText;
+        return false;
+    }
+
+    gen2Out = workRoot / "stria_gen2";
+    return buildSelfHostBinary(projDir, gen1C, compilers[0], gen2Out, errOut);
+}
+
+#endif
+
+void verifySysSemaChecks(const std::string& compilerBin, const std::filesystem::path& rootDir)
+{
+    struct SingleFileCase
+    {
+        const char* name;
+        const char* src;
+        const char* diagCode;
+    };
+    const SingleFileCase singleCases[] = {
+        {
+            "bad_sys_syscall0",
+            "module bad_sys_syscall0\nfn main() -> i32 {\n    let _ = Sys.syscall0(39i64)\n    0\n}\n",
+            "E_SEMA_FFI_QUARANTINE",
+        },
+        {
+            "bad_sys_slice_ptr",
+            "module bad_sys_slice_ptr\nfn main() -> i32 {\n    let _ = Sys.slice_ptr(\"hi\")\n    0\n}\n",
+            "E_SEMA_FFI_QUARANTINE",
+        },
+        {
+            "bad_sys_mut_slice_ptr",
+            "module bad_sys_mut_slice_ptr\nfn main() -> i32 {\n"
+            "    var b = [1u8, 2u8]\n    let _ = Sys.mut_slice_ptr(Slice.as_mut(inout b))\n    0\n}\n",
+            "E_SEMA_FFI_QUARANTINE",
+        },
+        {
+            "bad_sys_cstr_ptr",
+            "module bad_sys_cstr_ptr\nfn main() -> i32 {\n    let p: CStr = \"x\"\n"
+            "    let _ = Sys.cstr_ptr(p)\n    0\n}\n",
+            "E_SEMA_FFI_QUARANTINE",
+        },
+        {
+            "spoof_std_linux",
+            "module std/os/linux\nfn main() -> i32 {\n    let _ = Sys.syscall0(39i64)\n    0\n}\n",
+            "E_SEMA_FFI_QUARANTINE",
+        },
+    };
+    for (const auto& sc : singleCases) {
+        const auto p = rootDir / (std::string(sc.name) + ".stria");
+        if (!StriaTest::writeTextFile(p, sc.src)) {
+            ADD_FAILURE() << "cannot write " << p;
+            continue;
+        }
+        const ProcResult chk = runCommand({compilerBin, "check", "--json", p.string()});
+        EXPECT_NE(chk.exitCode, 0) << sc.name << "\nstdout:\n" << chk.stdoutText << "\nstderr:\n" << chk.stderrText;
+        EXPECT_TRUE(chk.stderrText.empty()) << sc.name << " stderr:\n" << chk.stderrText;
+        EXPECT_TRUE(hasJsonDiagCode(chk.stdoutText, sc.diagCode))
+            << sc.name << " expected " << sc.diagCode << "\nstdout:\n"
+            << chk.stdoutText << "\nstderr:\n"
+            << chk.stderrText;
+    }
+
+    // Verify Sys argument validation inside a manifest-allowed ffi module.
+    struct ManifestCase
+    {
+        const char* name;
+        const char* src;
+        const char* diagCode;
+    };
+    const ManifestCase manifestCases[] = {
+        {
+            "mut_slice_rejects_immut",
+            "module app\nfn main() -> i32 {\n    let _ = Sys.mut_slice_ptr(\"readonly\")\n    0\n}\n",
+            "E_SEMA_TYPE_MISMATCH",
+        },
+        {
+            "sys_rejects_inout",
+            "module app\nfn main() -> i32 {\n    var nr: i64 = 39i64\n"
+            "    let _ = Sys.syscall0(inout nr)\n    0\n}\n",
+            "E_SEMA_INOUT_UNEXPECTED",
+        },
+        {
+            "sys_rejects_kernel",
+            "module app\n@kernel\nfn k() -> i64 {\n    Sys.syscall0(39i64)\n}\n"
+            "fn main() -> i32 {\n    0\n}\n",
+            "E_SEMA_KERNEL_UNSUPPORTED_CALL",
+        },
+    };
+    for (const auto& mc : manifestCases) {
+        const auto mdir = rootDir / mc.name;
+        const auto srcDir = mdir / "src";
+        std::error_code ec;
+        std::filesystem::create_directories(srcDir, ec);
+        if (ec) {
+            ADD_FAILURE() << "cannot create " << srcDir;
+            continue;
+        }
+        if (!StriaTest::writeTextFile(mdir / "stria.toml",
+                                      "name = \"sys_check\"\nentry = \"app\"\nffi_modules = [\"app\"]\n")
+            || !StriaTest::writeTextFile(srcDir / "main.stria", mc.src)) {
+            ADD_FAILURE() << "cannot write manifest fixture " << mc.name;
+            continue;
+        }
+        const ProcResult chk = runCommand({compilerBin, "check", "--json", mdir.string()});
+        EXPECT_NE(chk.exitCode, 0) << mc.name << "\nstdout:\n" << chk.stdoutText << "\nstderr:\n" << chk.stderrText;
+        EXPECT_TRUE(chk.stderrText.empty()) << mc.name << " stderr:\n" << chk.stderrText;
+        EXPECT_TRUE(hasJsonDiagCode(chk.stdoutText, mc.diagCode))
+            << mc.name << " expected " << mc.diagCode << "\nstdout:\n"
+            << chk.stdoutText << "\nstderr:\n"
+            << chk.stderrText;
+    }
+
+    // Verify another std module cannot call Sys intrinsics even under a project manifest.
+    const auto stdProbeDir = rootDir / "std_quarantine_probe";
+    const auto fakeStdDir = stdProbeDir / "std";
+    const auto projDir = stdProbeDir / "proj";
+    std::error_code ec;
+    std::filesystem::create_directories(fakeStdDir / "os", ec);
+    std::filesystem::create_directories(projDir / "src", ec);
+    ASSERT_FALSE(ec);
+    ASSERT_TRUE(StriaTest::writeTextFile(fakeStdDir / "os" / "other.stria",
+                                         "module std/os/other\npub fn pid() -> i64 { Sys.syscall0(39i64) }\n"));
+    ASSERT_TRUE(StriaTest::writeTextFile(projDir / "stria.toml",
+                                         "name = \"std_probe\"\nentry = \"app\"\nffi_modules = [\"app\"]\n"));
+    ASSERT_TRUE(StriaTest::writeTextFile(projDir / "src" / "main.stria",
+                                         "module app\nimport std/os/other as other\n"
+                                         "fn main() -> i32 { i32.trunc(other.pid()) }\n"));
+    {
+        const ScopedEnvValue customStd("STRIA_STD_DIR", fakeStdDir.c_str());
+        const ProcResult chk = runCommand({compilerBin, "check", "--json", projDir.string()});
+        EXPECT_NE(chk.exitCode, 0) << "stdout:\n" << chk.stdoutText << "\nstderr:\n" << chk.stderrText;
+        EXPECT_TRUE(chk.stderrText.empty()) << chk.stderrText;
+        EXPECT_TRUE(hasJsonDiagCode(chk.stdoutText, "E_SEMA_FFI_QUARANTINE")) << "stdout:\n"
+                                                                              << chk.stdoutText << "\nstderr:\n"
+                                                                              << chk.stderrText;
+    }
+}
+
+TEST(NativeX86BackendTest, SysIntrinsicsQuarantinedAndStdLinuxPassesUnderC11)
+{
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
+    const auto dir = StriaTest::makeUniqueTempDir("stria_sys_quarantine");
+    ASSERT_FALSE(dir.empty());
+    const StriaTest::TempDirGuard guard(dir);
+
+    verifySysSemaChecks(STRIA_BIN_PATH, guard.path());
+
+#if defined(__linux__) && defined(__x86_64__)
+    // Verify std/os/linux.stria inline unit test passes under the C11 backend as well.
+    const auto stdLinux = std::filesystem::path(STRIA_SOURCE_DIR) / "std" / "os" / "linux.stria";
+    const ProcResult linuxTest = runCommand({STRIA_BIN_PATH, "test", stdLinux.string()});
+    EXPECT_EQ(linuxTest.exitCode, 0) << "stderr:\n" << linuxTest.stderrText << "\nstdout:\n" << linuxTest.stdoutText;
+    EXPECT_TRUE(linuxTest.stderrText.empty()) << linuxTest.stderrText;
+    EXPECT_NE(linuxTest.stdoutText.find("PASS std/os/linux::"), std::string::npos) << linuxTest.stdoutText;
+#endif
+}
+
+#if defined(__linux__) && defined(__x86_64__)
+
+TEST(NativeX86BackendTest, StandaloneNativeElf64ProgramsTrapsSyscallsAndDeterminism)
+{
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
+    const auto dir = StriaTest::makeUniqueTempDir("stria_native_x86_64");
+    ASSERT_FALSE(dir.empty());
+    const StriaTest::TempDirGuard guard(dir);
+
+    const auto projDir = guard.path() / "compiler";
+    const auto stdDir = guard.path() / "std";
+    std::string copyErr;
+    ASSERT_TRUE(copyDirExcludingCache(std::filesystem::path(STRIA_SOURCE_DIR) / "compiler", projDir, copyErr))
+        << copyErr;
+    ASSERT_TRUE(copyDirExcludingCache(std::filesystem::path(STRIA_SOURCE_DIR) / "std", stdDir, copyErr)) << copyErr;
+
+    std::filesystem::path gen2Bin;
+    std::string buildErr;
+    ASSERT_TRUE(buildSelfHostGen2(guard.path(), projDir, gen2Bin, buildErr)) << buildErr;
+
+    // 1. Verify self-hosted compiler enforces all Sys quarantine and Sema checks.
+    const auto selfCheckDir = guard.path() / "self_sys_checks";
+    std::error_code ec;
+    std::filesystem::create_directories(selfCheckDir, ec);
+    ASSERT_FALSE(ec);
+    verifySysSemaChecks(gen2Bin.string(), selfCheckDir);
+
+    // 2. Compile and execute examples/hello.stria natively with PATH cleared, and check determinism.
+    const auto helloSrc = std::filesystem::path(STRIA_SOURCE_DIR) / "examples" / "hello.stria";
+    const auto helloExe1 = guard.path() / "hello_native_1";
+    const auto helloExe2 = guard.path() / "hello_native_2";
+    {
+        const ScopedEnvValue emptyPath("PATH", "");
+        const ProcResult b1 =
+            runCommand({gen2Bin.string(), "build-native", helloSrc.string(), "-o", helloExe1.string()});
+        ASSERT_EQ(b1.exitCode, 0) << "hello build-native stderr:\n" << b1.stderrText;
+        EXPECT_TRUE(b1.stderrText.empty()) << b1.stderrText;
+
+        const ProcResult b2 =
+            runCommand({gen2Bin.string(), "build-native", helloSrc.string(), "-o", helloExe2.string()});
+        ASSERT_EQ(b2.exitCode, 0) << "hello second build-native stderr:\n" << b2.stderrText;
+    }
+
+    std::string helloBytes1;
+    std::string helloBytes2;
+    ASSERT_NO_FATAL_FAILURE(verifyStaticX86_64Elf64(helloExe1, helloBytes1));
+    ASSERT_NO_FATAL_FAILURE(verifyStaticX86_64Elf64(helloExe2, helloBytes2));
+    EXPECT_EQ(helloBytes1, helloBytes2);
+
+    const ProcResult helloDefault = runCommand({helloExe1.string()});
+    EXPECT_EQ(helloDefault.exitCode, 0) << helloDefault.stderrText;
+    EXPECT_TRUE(helloDefault.stderrText.empty()) << helloDefault.stderrText;
+    EXPECT_EQ(helloDefault.stdoutText, "hello from Stria\n35\n");
+
+    const ProcResult helloCustom = runCommand({helloExe1.string(), "Stria"});
+    EXPECT_EQ(helloCustom.exitCode, 0) << helloCustom.stderrText;
+    EXPECT_TRUE(helloCustom.stderrText.empty()) << helloCustom.stderrText;
+    EXPECT_EQ(helloCustom.stdoutText, "Stria\n35\n");
+
+    // 3. Verify build-native CLI rejects invalid arguments cleanly.
+    const ProcResult cliNoOut = runCommand({gen2Bin.string(), "build-native", helloSrc.string()});
+    EXPECT_NE(cliNoOut.exitCode, 0);
+    EXPECT_FALSE(cliNoOut.stderrText.empty());
+
+    const ProcResult cliNoTarget = runCommand({gen2Bin.string(), "build-native", "-o", helloExe1.string()});
+    EXPECT_NE(cliNoTarget.exitCode, 0);
+    EXPECT_FALSE(cliNoTarget.stderrText.empty());
+
+    const ProcResult cliExtraArg =
+        runCommand({gen2Bin.string(), "build-native", helloSrc.string(), helloSrc.string(), "-o", helloExe1.string()});
+    EXPECT_NE(cliExtraArg.exitCode, 0);
+    EXPECT_FALSE(cliExtraArg.stderrText.empty());
+
+    // 4. Verify native backend reports E_EMIT_NATIVE on unsupported constructs.
+    struct UnsupportedCase
+    {
+        const char* name;
+        const char* src;
+    };
+    const UnsupportedCase unsupportedCases[] = {
+        {
+            "unsup_bit_uint",
+            "module unsup_bit_uint\nfn main() -> i32 {\n    let x: u7 = 5u7\n    i32.from(x)\n}\n",
+        },
+        {
+            "unsup_packed_struct",
+            "module unsup_packed\n@packed\nstruct P { a: u8, b: u32 }\n"
+            "fn main() -> i32 {\n    let p = P.{ a: 1u8, b: 2u32 }\n    i32.trunc(p.b)\n}\n",
+        },
+        {
+            "unsup_float_fma",
+            "module unsup_fma\nfn main() -> i32 {\n    f32.to_i32_sat(f32.fma(2.0f32, 3.0f32, 1.0f32))\n}\n",
+        },
+        {
+            "unsup_float_match_pat",
+            "module unsup_fmatch\nfn main() -> i32 {\n    let x: f64 = 1.0\n"
+            "    match x {\n        1.0 => 1,\n        _ => 0,\n    }\n}\n",
+        },
+    };
+    for (const auto& uc : unsupportedCases) {
+        const auto up = guard.path() / (std::string(uc.name) + ".stria");
+        const auto ue = guard.path() / uc.name;
+        if (!StriaTest::writeTextFile(up, uc.src)) {
+            ADD_FAILURE() << "cannot write " << uc.name;
+            continue;
+        }
+        ProcResult bu;
+        {
+            const ScopedEnvValue emptyPath("PATH", "");
+            bu = runCommand({gen2Bin.string(), "build-native", up.string(), "-o", ue.string()});
+        }
+        EXPECT_NE(bu.exitCode, 0) << uc.name << " expected E_EMIT_NATIVE failure";
+        EXPECT_NE(bu.stderrText.find("E_EMIT_NATIVE"), std::string::npos) << uc.name << " stderr:\n" << bu.stderrText;
+    }
+
+    // 5. Compile and execute a comprehensive native program covering features and regression fixes.
+    constexpr std::string_view kFullSrc = R"(module full_native
+
+const WEIGHTS: [i32; 4] = [3, 5, 7, 11]
+
+@flat
+struct Pair {
+    a: i32,
+    b: i32,
+}
+
+@flat
+struct Big48 {
+    a: i64,
+    b: i64,
+    c: i64,
+    d: i64,
+    e: i64,
+    f: i64,
+}
+
+@flat
+@zero_pad
+struct PaddedEq {
+    tag: u8,
+    val: i64,
+    score: f64,
+}
+
+struct NamedBox {
+    name: String,
+    id: i32,
+}
+
+@flat
+struct FmtBuf {
+    data: [u8; 64],
+}
+
+enum Op {
+    Zero,
+    Add(i32, i32),
+    Scale(i32),
+}
+
+fn fib(n: i32) -> i32 {
+    if n <= 1 {
+        n
+    } else {
+        fib(n - 1) + fib(n - 2)
+    }
+}
+
+fn sum_big48(x: Big48, k: i64) -> i64 {
+    x.a + x.b + x.c + x.d + x.e + x.f + k
+}
+
+fn eval_op(op: Op, base: i32) -> i32 {
+    match op {
+        .Zero => 0,
+        .Add(0, y) => y + 100,
+        .Add(x, y) if x > y => (x + y) * 2,
+        .Add(x, y) => x + y,
+        .Scale(k) => base * k,
+    }
+}
+
+fn classify_opt(o: Option[i32]) -> i32 {
+    match o {
+        .Some(0) => 100,
+        .Some(x) => x,
+        .None => -1,
+    }
+}
+
+fn classify_pair(p: (i32, i32)) -> i32 {
+    match p {
+        (1, y) => y + 50,
+        (x, 2) => x + 70,
+        (x, y) => x + y,
+    }
+}
+
+fn bump_pair(inout p: Pair, d: i32) {
+    p.a = p.a + d
+    p.b = p.b - d
+}
+
+fn run_defer(inout log: String) needs Alloc {
+    defer String.push_str(inout log, "1")
+    defer String.push_str(inout log, "2")
+    String.push_str(inout log, "0")
+}
+
+fn main(args: view [Str]) -> i32 needs Alloc {
+    // Recursion and >32-byte first aggregate parameter.
+    assert(fib(10) == 55)
+    let big = Big48.{ a: 1i64, b: 2i64, c: 3i64, d: 4i64, e: 5i64, f: 6i64 }
+    assert(sum_big48(big, 100i64) == 121i64)
+
+    // Checked, wrapping, saturating, div_or, and rem_or arithmetic.
+    let wrap_u8: u8 = 250u8 +% 10u8
+    assert(wrap_u8 == 4u8)
+    let sat_hi: u8 = 220u8 +| 80u8
+    let sat_lo: u8 = 10u8 -| 40u8
+    assert(sat_hi == 255u8)
+    assert(sat_lo == 0u8)
+    let sat_i32_hi: i32 = 2147483640 +| 100
+    let sat_i32_lo: i32 = -2147483640 -| 100
+    assert(sat_i32_hi == 2147483647)
+    assert(sat_i32_lo == -2147483648)
+    assert(div_or(100, 0, 77) == 77)
+    assert(rem_or(100, 0, 13) == 13)
+    assert(div_or(100, 4, 0) == 25)
+
+    // Scalar f32 and f64 SSE2 math, sqrt, to_i64_sat, NaN-aware min/max, and u64 >= 2^63 casts.
+    let r32 = f32.sqrt(16.0f32) + 2.5f32
+    assert(f32.to_i32_sat(r32 * 2.0f32) == 13)
+    assert(f32.to_i64_sat(1234.0f32) == 1234i64)
+    assert(f32.to_i64_sat(1.0e30f32) == 9223372036854775807i64)
+    assert(f32.to_i64_sat(-1.0e30f32) == -9223372036854775807i64 - 1i64)
+    let nan64 = 0.0 / 0.0
+    let nan32 = 0.0f32 / 0.0f32
+    assert(f32.to_i64_sat(nan32) == 0i64)
+    assert(f64.min(nan64, 5.0) == 5.0)
+    assert(f64.min(5.0, nan64) == 5.0)
+    assert(f64.max(nan64, -2.0) == -2.0)
+    assert(f32.min(nan32, 3.0f32) == 3.0f32)
+    assert(f32.max(3.0f32, nan32) == 3.0f32)
+    let r64 = f64.sqrt(25.0) * 3.0 - 1.0
+    assert(f64.to_i32_sat(r64) == 14)
+
+    let hi_u64: u64 = 0xC000000000000000u64
+    let hi_f64: f64 = f64.from(hi_u64)
+    assert(hi_f64 > 0.0)
+    assert(u64.trunc(hi_f64) == hi_u64)
+    let half_u64: u64 = 0x8000000000000000u64
+    let half_f32: f32 = f32.trunc(half_u64)
+    assert(u64.trunc(half_f32) == half_u64)
+
+    // SSE2 128-bit u8x16 saturating add and sub.
+    var raw = [
+        200u8, 250u8, 10u8, 0u8, 50u8, 100u8, 150u8, 255u8,
+        1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8,
+    ]
+    let va = u8x16.load(Slice.as_view(raw), 0usize)
+    let vb = u8x16.splat(20u8)
+    let v_add = va +| vb
+    let v_sub = va -| vb
+    var out_add = [
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    ]
+    var out_sub = [
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    ]
+    u8x16.store(Slice.as_mut(inout out_add), 0usize, v_add)
+    u8x16.store(Slice.as_mut(inout out_sub), 0usize, v_sub)
+    assert(out_add[0usize] == 220u8)
+    assert(out_add[1usize] == 255u8)
+    assert(out_sub[2usize] == 0u8)
+    assert(out_sub[5usize] == 80u8)
+
+    // Structs, zeroed init, field equality with padding and floats, enums, Option, and nested match.
+    var p = Pair.{ a: 10, ..zeroed }
+    bump_pair(inout p, 3)
+    assert((p.a == 13) and (p.b == -3))
+    let pe1 = PaddedEq.{ tag: 7u8, val: 99i64, score: -0.0 }
+    let pe2 = PaddedEq.{ tag: 7u8, val: 99i64, score: 0.0 }
+    let pe_nan = PaddedEq.{ tag: 7u8, val: 99i64, score: nan64 }
+    assert(pe1 == pe2)
+    assert(pe_nan != pe_nan)
+    assert(eval_op(Op.Zero, 5) == 0)
+    assert(eval_op(Op.Add(0, 12), 5) == 112)
+    assert(eval_op(Op.Add(9, 4), 5) == 26)
+    assert(eval_op(Op.Add(2, 7), 5) == 9)
+    assert(eval_op(Op.Scale(6), 5) == 30)
+    assert(classify_opt(Option.Some(0)) == 100)
+    assert(classify_opt(Option.Some(17)) == 17)
+    assert(classify_opt(Option.[i32].None) == -1)
+    assert(classify_pair((1, 8)) == 58)
+    assert(classify_pair((9, 2)) == 79)
+    assert(classify_pair((3, 4)) == 7)
+
+    let opt_some: Option[i32] = Option.Some(42)
+    let opt_none: Option[i32] = Option.[i32].None
+    assert((opt_some ?? 9) == 42)
+    assert((opt_none ?? 9) == 9)
+
+    // Discarded owning field place expression must not double-free on scope exit.
+    let nb = NamedBox.{ name: String.from_str("alive"), id: 1 }
+    nb.name
+    assert(String.as_str(nb.name) == "alive")
+
+    // Temporary String equality and Vec[String].clear.
+    assert(String.fmt("v={}", 42) == String.from_str("v=42"))
+    var words = Vec.[String].new()
+    Vec.push(inout words, String.from_str("alpha"))
+    Vec.push(inout words, String.from_str("beta"))
+    Vec.clear(inout words)
+    assert(Vec.len(words) == 0usize)
+    Vec.push(inout words, String.from_str("gamma"))
+    assert(String.as_str(words[0usize]) == "gamma")
+
+    // Const array in .rodata and inclusive/exclusive for loops.
+    var wsum: i32 = 0
+    for i in 0usize..4usize {
+        wsum = wsum + WEIGHTS[i]
+    }
+    assert(wsum == 26)
+    var inc_sum: i32 = 0
+    for k in 1..=5 {
+        inc_sum = inc_sum + k
+    }
+    assert(inc_sum == 15)
+
+    // Value-bearing loop break.
+    var idx: i32 = 0
+    let found: i32 = loop {
+        idx = idx + 1
+        if idx == 6 {
+            break idx * 7
+        }
+    }
+    assert(found == 42)
+
+    // Defer LIFO ordering with String.
+    var dlog = String.new()
+    run_defer(inout dlog)
+    assert(String.as_str(dlog) == "021")
+
+    // Vec[i64], BumpArena, TempVec, TempStr, and fmt.to.
+    var nums = Vec.[i64].with_capacity(4usize)
+    for j in 0i64..6i64 {
+        Vec.push(inout nums, j * 10i64)
+    }
+    assert(Vec.len(nums) == 6usize)
+    assert(nums[5usize] == 50i64)
+    let popped = Vec.pop(inout nums)
+    assert((popped ?? -1i64) == 50i64)
+
+    var arena = BumpArena.new(4096usize)
+    var scratch_sum: i64 = 0i64
+    with Scratch = inout arena {
+        var tv = TempVec.[i64].with_capacity(4usize)
+        for v in Vec.as_slice(nums) {
+            TempVec.push(inout tv, v + 1i64)
+        }
+        for v in TempVec.as_slice(tv) {
+            scratch_sum = scratch_sum + v
+        }
+        var ts = TempStr.from_str("sum=")
+        let msg = TempStr.fmt("{}{}", TempStr.as_str(ts), scratch_sum)
+        assert(TempStr.as_str(msg) == "sum=105")
+    }
+    assert(scratch_sum == 105i64)
+
+    var fbuf = FmtBuf.{ ..zeroed }
+    var fslice = Slice.as_mut(inout fbuf.data)
+    let arg_tag = if Slice.len(args) > 1usize { args[1usize] } else { "none" }
+    let written = fmt.to(inout fslice, "tag={} fib={} sum={}", arg_tag, fib(8), scratch_sum)
+    match written {
+        .Some(n) => io.println(Slice.sub(Slice.as_view(fbuf.data), 0usize, n)),
+        .None => assert(false),
+    }
+    0
+}
+)";
+    const auto fullPath = guard.path() / "full_native.stria";
+    ASSERT_TRUE(StriaTest::writeTextFile(fullPath, kFullSrc));
+    const auto fullExe = guard.path() / "full_native";
+    {
+        const ScopedEnvValue emptyPath("PATH", "");
+        const ProcResult bf = runCommand({gen2Bin.string(), "build-native", fullPath.string(), "-o", fullExe.string()});
+        ASSERT_EQ(bf.exitCode, 0) << "full_native build-native stderr:\n" << bf.stderrText;
+        EXPECT_TRUE(bf.stderrText.empty()) << bf.stderrText;
+    }
+    std::string fullBytes;
+    ASSERT_NO_FATAL_FAILURE(verifyStaticX86_64Elf64(fullExe, fullBytes));
+    const ProcResult fullRun = runCommand({fullExe.string(), "ok"});
+    EXPECT_EQ(fullRun.exitCode, 0) << fullRun.stderrText;
+    EXPECT_TRUE(fullRun.stderrText.empty()) << fullRun.stderrText;
+    EXPECT_EQ(fullRun.stdoutText, "tag=ok fib=21 sum=105\n");
+
+    // 6. Execute a direct std/os/linux syscall program using openat_cstr, write, read, close, and clock_monotonic_ns.
+    const auto roundtripFile = guard.path() / "syscall_io.txt";
+    const std::string linuxSrc =
+        "module linux_direct\n"
+        "import std/os/linux as linux\n"
+        "fn main() -> i32 {\n"
+        "    let t0 = linux.clock_monotonic_ns()\n"
+        "    let path: CStr = \"" + roundtripFile.string() + "\"\n"
+        "    let wfd = linux.openat_cstr(linux.AT_FDCWD, path, linux.O_WRONLY | linux.O_CREAT | linux.O_TRUNC, 420u32)\n"
+        "    assert(wfd >= 0)\n"
+        "    let payload = \"direct-linux-syscall\"\n"
+        "    let nw = linux.write(wfd, payload)\n"
+        "    assert(nw == 20i64)\n"
+        "    assert(linux.close(wfd) == 0)\n"
+        "    let rfd = linux.openat_cstr(linux.AT_FDCWD, path, linux.O_RDONLY, 0u32)\n"
+        "    assert(rfd >= 0)\n"
+        "    var buf = [\n"
+        "        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,\n"
+        "        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,\n"
+        "        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,\n"
+        "    ]\n"
+        "    let nr = linux.read(rfd, Slice.as_mut(inout buf))\n"
+        "    assert(nr == 20i64)\n"
+        "    assert(linux.close(rfd) == 0)\n"
+        "    let got = Slice.sub(Slice.as_view(buf), 0usize, usize.trunc(nr))\n"
+        "    assert(got == payload)\n"
+        "    let t1 = linux.clock_monotonic_ns()\n"
+        "    assert(t0 > 0i64)\n"
+        "    assert(t1 >= t0)\n"
+        "    let _ = linux.write(1, got)\n"
+        "    let _ = linux.write(1, \"\\n\")\n"
+        "    0\n"
+        "}\n";
+    const auto linuxPath = guard.path() / "linux_direct.stria";
+    ASSERT_TRUE(StriaTest::writeTextFile(linuxPath, linuxSrc));
+    const auto linuxExe = guard.path() / "linux_direct";
+    {
+        const ScopedEnvValue emptyPath("PATH", "");
+        const ProcResult bl =
+            runCommand({gen2Bin.string(), "build-native", linuxPath.string(), "-o", linuxExe.string()});
+        ASSERT_EQ(bl.exitCode, 0) << "linux_direct build-native stderr:\n" << bl.stderrText;
+        EXPECT_TRUE(bl.stderrText.empty()) << bl.stderrText;
+    }
+    std::string linuxBytes;
+    ASSERT_NO_FATAL_FAILURE(verifyStaticX86_64Elf64(linuxExe, linuxBytes));
+    const ProcResult linuxRun = runCommand({linuxExe.string()});
+    EXPECT_EQ(linuxRun.exitCode, 0) << linuxRun.stderrText;
+    EXPECT_TRUE(linuxRun.stderrText.empty()) << linuxRun.stderrText;
+    EXPECT_EQ(linuxRun.stdoutText, "direct-linux-syscall\n");
+
+    // 7. Verify native runtime traps for bounds, overflow, division by zero, and signed minimum division.
+    struct TrapCase
+    {
+        const char* name;
+        const char* src;
+        const char* expectedErr;
+    };
+    const TrapCase trapCases[] = {
+        {
+            "trap_oob",
+            "module trap_oob\nfn read_at(xs: view [i32], i: usize) -> i32 { xs[i] }\n"
+            "fn main() -> i32 {\n    let arr = [1, 2, 3]\n    read_at(Slice.as_view(arr), 5usize)\n}\n",
+            "index out of bounds",
+        },
+        {
+            "trap_overflow",
+            "module trap_ovf\nfn add_checked(a: i32, b: i32) -> i32 { a + b }\n"
+            "fn main() -> i32 {\n    add_checked(2147483647, 1)\n}\n",
+            "integer overflow",
+        },
+        {
+            "trap_div0",
+            "module trap_div0\nfn div_checked(a: i32, b: i32) -> i32 { a / b }\n"
+            "fn main() -> i32 {\n    div_checked(42, 0)\n}\n",
+            "division by zero",
+        },
+        {
+            "trap_div_min",
+            "module trap_div_min\nfn div_checked(a: i32, b: i32) -> i32 { a / b }\n"
+            "fn main() -> i32 {\n    div_checked(-2147483647 - 1, -1)\n}\n",
+            "integer overflow",
+        },
+    };
+    for (const auto& tc : trapCases) {
+        const auto tp = guard.path() / (std::string(tc.name) + ".stria");
+        const auto te = guard.path() / tc.name;
+        if (!StriaTest::writeTextFile(tp, tc.src)) {
+            ADD_FAILURE() << "cannot write " << tc.name;
+            continue;
+        }
+        ProcResult bt;
+        {
+            const ScopedEnvValue emptyPath("PATH", "");
+            bt = runCommand({gen2Bin.string(), "build-native", tp.string(), "-o", te.string()});
+        }
+        EXPECT_EQ(bt.exitCode, 0) << tc.name << " stderr:\n" << bt.stderrText;
+        if (bt.exitCode != 0) {
+            continue;
+        }
+        const ProcResult tr = runCommand({te.string()});
+        EXPECT_NE(tr.exitCode, 0) << tc.name << " expected non-zero trap exit";
+        EXPECT_NE(tr.stderrText.find(tc.expectedErr), std::string::npos) << tc.name << " stderr:\n" << tr.stderrText;
+    }
+}
+
+#endif
+
+} // namespace NativeX86BackendDetail
