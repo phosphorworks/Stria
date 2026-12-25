@@ -129,6 +129,7 @@ void printUsage()
               << "  stria query type <path> <name> [--module <mod>] [--json]\n"
               << "  stria query layout <path> <TypeName> [--module <mod>] [--json]\n"
               << "  stria query cap-trace <path> <fn_name> [--cap <CapName>] [--module <mod>] [--json]\n"
+              << "  stria query ir <path> [fn_name] [--module <mod>] [--json]\n"
               << "  stria query c <path_or_header> [--filter <substr>] [--include-dir <dir>] [--define <K=V>] "
                  "[--json]\n"
               << "  stria query cpp <path_or_header> [--std <c++23|c++20>] [--filter <substr>] [--include-dir <dir>] "
@@ -809,15 +810,17 @@ int main(int argc, char** argv)
             }
         }
         if (argc < 3) {
-            return emitCliError(anyJsonFlag, "expected subcommand (symbols, type, layout, cap-trace, c, cpp)");
+            return emitCliError(anyJsonFlag, "expected subcommand (symbols, type, layout, cap-trace, ir, c, cpp)");
         }
 
         const std::string_view sub = argv[2];
-        if (sub != "symbols" && sub != "type" && sub != "layout" && sub != "cap-trace" && sub != "c" && sub != "cpp") {
+        if (sub != "symbols" && sub != "type" && sub != "layout" && sub != "cap-trace" && sub != "ir" && sub != "c"
+            && sub != "cpp") {
             return emitCliError(anyJsonFlag, "unknown query subcommand '" + std::string(sub) + "'");
         }
 
-        const bool allowModule = (sub == "symbols" || sub == "type" || sub == "layout" || sub == "cap-trace");
+        const bool allowModule =
+            (sub == "symbols" || sub == "type" || sub == "layout" || sub == "cap-trace" || sub == "ir");
         const bool allowFilter = (sub == "symbols" || sub == "c" || sub == "cpp");
         const bool allowCap = (sub == "cap-trace");
         const bool allowStd = (sub == "cpp");
@@ -971,6 +974,13 @@ int main(int argc, char** argv)
             }
             return finishQuery(Stria::queryCapTrace(
                 Stria::CapTraceQueryOptions{positional[0], positional[1], capFilter, moduleFilter}));
+        }
+        if (sub == "ir") {
+            if (positional.empty() || positional.size() > 2) {
+                return emitCliError(anyJsonFlag, "expected: stria query ir <path> [fn_name]");
+            }
+            const std::string fnName = (positional.size() == 2) ? positional[1] : std::string{};
+            return finishQuery(Stria::queryIr(Stria::IrQueryOptions{positional[0], fnName, moduleFilter}));
         }
         if (sub == "c" || sub == "cpp") {
             if (positional.size() != 1) {

@@ -1093,7 +1093,7 @@ TypeLayout layoutOfImpl(const TypePool& pool, TypeId id, std::unordered_set<Type
             return TypeLayout{};
         }
         const uint64_t sz = es * static_cast<uint64_t>(sv.lanes);
-        const uint64_t al = std::min<uint64_t>(sz, 64ULL);
+        const uint64_t al = (sv.lanes == 3U) ? es : std::min<uint64_t>(sz, 64ULL);
         return TypeLayout{sz, al, false, true};
     }
     case TypeKind::I16:
@@ -1910,6 +1910,95 @@ bool TypePool::isGpuLegalType(TypeId id, StructLayoutKind layoutKind, std::strin
         }
     };
     return check(check, id, false);
+}
+
+bool TypePool::isKernelGpuLegalType(TypeId id, std::string* reasonOut) const
+{
+    std::unordered_set<TypeId> active;
+    auto check = [&](auto&& self, TypeId cur) -> bool {
+        if (cur == kErrorType) {
+            return true;
+        }
+        if (!active.insert(cur).second) {
+            return false;
+        }
+        const ScopedVisit guard{active, cur};
+        switch (kindOf(cur)) {
+        case TypeKind::I32:
+        case TypeKind::U32:
+        case TypeKind::F32:
+            return true;
+        case TypeKind::SimdVec: {
+            const auto& sv = simdVecInfo(cur);
+            const TypeKind ek = kindOf(sv.elem);
+            const bool elemOk = (ek == TypeKind::I32 || ek == TypeKind::U32 || ek == TypeKind::F32);
+            const bool lanesOk = (sv.lanes == 2U || sv.lanes == 4U);
+            if (!elemOk || !lanesOk) {
+                if (reasonOut) {
+                    *reasonOut = "GPU kernel types require 2- or 4-lane vectors of i32, u32 or f32";
+                }
+                return false;
+            }
+            return true;
+        }
+        case TypeKind::Distinct:
+            return self(self, distinctInfo(cur).underlying);
+        case TypeKind::Array: {
+            const auto& ai = arrayInfo(cur);
+            if (ai.length == 0) {
+                if (reasonOut) {
+                    *reasonOut = "GPU kernel types forbid zero-length arrays";
+                }
+                return false;
+            }
+            return self(self, ai.elem);
+        }
+        case TypeKind::Struct: {
+            const auto& si = structInfo(cur);
+            if (!si.isFlat || si.layoutKind != StructLayoutKind::Std430 || si.isLinear || si.isView || si.isOpaque
+                || si.isCppOpaque || si.isUnion || si.fields.empty()) {
+                if (reasonOut) {
+                    *reasonOut = "GPU kernel struct types require @flat and @layout(std430)";
+                }
+                return false;
+            }
+            if (!isZeroValid(cur)) {
+                if (reasonOut) {
+                    *reasonOut = "GPU kernel types require ZeroValid fields";
+                }
+                return false;
+            }
+            for (const auto& f : si.fields) {
+                if (!self(self, f.type)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        case TypeKind::Bool:
+            if (reasonOut) {
+                *reasonOut = "GPU kernel types forbid bool";
+            }
+            return false;
+        case TypeKind::USize:
+        case TypeKind::ISize:
+            if (reasonOut) {
+                *reasonOut = "GPU kernel types forbid pointer-sized usize and isize";
+            }
+            return false;
+        case TypeKind::Enum:
+            if (reasonOut) {
+                *reasonOut = "GPU kernel types forbid enum types";
+            }
+            return false;
+        default:
+            if (reasonOut) {
+                *reasonOut = "type is not legal in GPU @kernel buffers or push constants";
+            }
+            return false;
+        }
+    };
+    return check(check, id);
 }
 
 uint64_t TypePool::abiHashOf(TypeId id, const StringPool& strings) const

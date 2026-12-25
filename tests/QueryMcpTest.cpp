@@ -1325,7 +1325,7 @@ TEST(QueryMcpTest, McpInProcessProtocolErrorsSecurityFramingAndAllTools)
         ASSERT_NE(lres, nullptr);
         const JsonValue* tools = getField(*lres, "tools", JsonValue::Kind::Array);
         ASSERT_NE(tools, nullptr);
-        EXPECT_EQ(tools->arrVal.size(), 7U);
+        EXPECT_EQ(tools->arrVal.size(), 8U);
     }
 
     // 2. Protocol errors: -32700, -32600 (non-object, bad id, wrong jsonrpc, missing method), -32601, -32602
@@ -1641,7 +1641,7 @@ TEST(QueryMcpTest, McpStdioSubprocessBothFramingModes)
         ASSERT_NE(listRes, nullptr);
         const JsonValue* tools = getField(*listRes, "tools", JsonValue::Kind::Array);
         ASSERT_NE(tools, nullptr);
-        EXPECT_EQ(tools->arrVal.size(), 7U);
+        EXPECT_EQ(tools->arrVal.size(), 8U);
 
         ASSERT_TRUE(parseJson(lines[2], j3, err)) << err;
         expectIntField(j3, "id", 3);

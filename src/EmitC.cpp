@@ -5,6 +5,8 @@
 
 #include "Lexer.h"
 #include "Manifest.h"
+#include "Rvsdg.h"
+#include "SpirvEmit.h"
 
 #include <algorithm>
 #include <charconv>
@@ -189,12 +191,14 @@ public:
 
     std::string emitProgram()
     {
+        m_rvsdg = buildAndOptimizeRvsdg(m_ast, m_strings, m_sema);
         emitPrelude();
         emitTypeDefs();
         emitDropHelpers();
         emitTableHelpers();
         emitContainerHelpers();
         emitConsts();
+        emitKernelSpirvData();
         emitFnPrototypes();
         emitConcurrencyHelpers();
         emitFnBodies();
@@ -321,6 +325,14 @@ private:
     TypeId m_curErrorType = kErrorType;
     std::string m_curFnName;
     size_t m_cleanupFloor = 0;
+    RvsdgModule m_rvsdg;
+    std::vector<uint32_t> m_kernelSpirvWordCounts;
+    bool m_inKernel = false;
+
+    bool isProvenInBounds(NodeId idxExprNode) const
+    {
+        return idxExprNode != kInvalidNode && m_rvsdg.provenInBoundsAstNodes.contains(idxExprNode);
+    }
 
     NodeId listItem(uint32_t start, uint32_t idx) const
     {
@@ -669,7 +681,7 @@ private:
         if (m_sema.usesConcurrency) {
             m_out << "#include <pthread.h>\n";
         }
-        if (!m_sema.types.allSimdVecTypes().empty()) {
+        if (!m_sema.types.allSimdVecTypes().empty() || !m_sema.kernels.empty()) {
             m_out << "#if defined(__SSE2__)\n"
                   << "#include <emmintrin.h>\n"
                   << "#endif\n";
@@ -1069,6 +1081,18 @@ private:
                       << " && b == -1)) stria_trap(\"integer modulo overflow\"); ";
             }
             m_out << "return (" << s.cty << ")(a % b); }\n";
+            m_out << "STRIA_MAYBE_UNUSED static inline " << s.cty << " stria_div_or_" << s.tag << "(" << s.cty << " a, "
+                  << s.cty << " b, " << s.cty << " fb) { if (b == 0";
+            if (s.isSigned) {
+                m_out << " || (a == " << s.minExpr << " && b == -1)";
+            }
+            m_out << ") return fb; return (" << s.cty << ")(a / b); }\n";
+            m_out << "STRIA_MAYBE_UNUSED static inline " << s.cty << " stria_rem_or_" << s.tag << "(" << s.cty << " a, "
+                  << s.cty << " b, " << s.cty << " fb) { if (b == 0";
+            if (s.isSigned) {
+                m_out << " || (a == " << s.minExpr << " && b == -1)";
+            }
+            m_out << ") return fb; return (" << s.cty << ")(a % b); }\n";
             if (s.isSigned) {
                 m_out << "STRIA_MAYBE_UNUSED static inline " << s.cty << " stria_neg_" << s.tag << "(" << s.cty
                       << " a) { if (STRIA_UNLIKELY(a == " << s.minExpr
@@ -1105,6 +1129,36 @@ private:
                   << mask << "u)); }\n";
             m_out << "STRIA_MAYBE_UNUSED static inline " << s.cty << " stria_shr_" << s.tag << "(" << s.cty
                   << " a, uint64_t sh) { return (" << s.cty << ")(a >> (sh & " << mask << "u)); }\n";
+        }
+
+        if (!m_sema.kernels.empty()) {
+            m_out << "\n#if defined(__SSE2__)\n"
+                  << "STRIA_MAYBE_UNUSED static inline uint64_t stria_fp_exact_enter(void) {\n"
+                  << "    uint32_t saved = _mm_getcsr();\n"
+                  << "    uint32_t exact = (saved & ~0x6000u) | 0x8040u;\n"
+                  << "    _mm_setcsr(exact);\n"
+                  << "    __asm__ __volatile__(\"\" ::: \"memory\");\n"
+                  << "    return (uint64_t)saved;\n"
+                  << "}\n"
+                  << "STRIA_MAYBE_UNUSED static inline void stria_fp_exact_leave(uint64_t saved) {\n"
+                  << "    __asm__ __volatile__(\"\" ::: \"memory\");\n"
+                  << "    _mm_setcsr((uint32_t)saved);\n"
+                  << "}\n"
+                  << "#elif defined(__aarch64__)\n"
+                  << "STRIA_MAYBE_UNUSED static inline uint64_t stria_fp_exact_enter(void) {\n"
+                  << "    uint64_t fpcr = 0;\n"
+                  << "    __asm__ __volatile__(\"mrs %0, fpcr\" : \"=r\"(fpcr) :: \"memory\");\n"
+                  << "    uint64_t exact = (fpcr & ~(3ULL << 22)) | (1ULL << 24);\n"
+                  << "    __asm__ __volatile__(\"msr fpcr, %0\" :: \"r\"(exact) : \"memory\");\n"
+                  << "    return fpcr;\n"
+                  << "}\n"
+                  << "STRIA_MAYBE_UNUSED static inline void stria_fp_exact_leave(uint64_t saved) {\n"
+                  << "    __asm__ __volatile__(\"msr fpcr, %0\" :: \"r\"(saved) : \"memory\");\n"
+                  << "}\n"
+                  << "#else\n"
+                  << "STRIA_MAYBE_UNUSED static inline uint64_t stria_fp_exact_enter(void) { return 0u; }\n"
+                  << "STRIA_MAYBE_UNUSED static inline void stria_fp_exact_leave(uint64_t saved) { (void)saved; }\n"
+                  << "#endif\n";
         }
 
         m_out << "\nSTRIA_MAYBE_UNUSED static inline int32_t stria_f32_to_i32_sat(float x) {\n"
@@ -1527,7 +1581,9 @@ private:
             const char* uty = unsignedCTypeForIntKind(ek);
             const uint32_t bits = elemBitsForSimdKind(ek);
             const uint32_t totalBytes = n * (bits / 8U);
-            const bool hasSse2Sat = (bits == 8U || bits == 16U) && totalBytes >= 16U && (totalBytes % 16U == 0U);
+            const bool isPow2Bytes = (totalBytes > 0U) && ((totalBytes & (totalBytes - 1U)) == 0U);
+            const bool hasSse2Sat =
+                isPow2Bytes && (bits == 8U || bits == 16U) && totalBytes >= 16U && (totalBytes % 16U == 0U);
             const char* signedMaxLit = (bits == 8U) ? "0x7fu"
                 : (bits == 16U)                     ? "0x7fffu"
                 : (bits == 32U)                     ? "0x7fffffffu"
@@ -1538,6 +1594,13 @@ private:
                 m_out << "STRIA_MAYBE_UNUSED static inline " << vt << " " << vt << opName << "(" << vt << " a, " << vt
                       << " b) {\n"
                       << "    " << vt << " r;\n";
+                if (!isPow2Bytes) {
+                    m_out << "    for (size_t i = 0; i < " << n << "u; ++i) { r.v[i] = " << scalarFn << tag
+                          << "(a.v[i], b.v[i]); }\n"
+                          << "    return r;\n"
+                          << "}\n";
+                    return;
+                }
                 if (hasSse2Sat) {
                     const char* sseFn = nullptr;
                     if (bits == 8U) {
@@ -3199,11 +3262,63 @@ private:
         return "0";
     }
 
+    void emitKernelSpirvData()
+    {
+        m_kernelSpirvWordCounts.assign(m_sema.kernels.size(), 0U);
+        if (m_sema.kernels.empty()) {
+            return;
+        }
+        std::unordered_map<uint32_t, uint32_t> fnIdxToRvsdg;
+        for (uint32_t ri = 0; ri < m_rvsdg.functions.size(); ++ri) {
+            fnIdxToRvsdg[m_rvsdg.functions[ri].fnIdx] = ri;
+        }
+        for (uint32_t ki = 0; ki < m_sema.kernels.size(); ++ki) {
+            const auto& kinfo = m_sema.kernels[ki];
+            const auto it = fnIdxToRvsdg.find(kinfo.fnIdx);
+            if (it == fnIdxToRvsdg.end()) {
+                m_diags.error("E_EMIT_SPIRV", m_ast.spans[m_sema.fns[kinfo.fnIdx].declNode],
+                              "failed to locate lowered RVSDG for '@kernel'");
+                continue;
+            }
+            const SpirvEmitResult sr = emitKernelSpirv(m_rvsdg, it->second, m_sema, m_strings);
+            if (!sr.ok || sr.words.empty()) {
+                m_diags.error("E_EMIT_SPIRV", m_ast.spans[m_sema.fns[kinfo.fnIdx].declNode],
+                              sr.error.empty() ? "failed to emit SPIR-V binary for '@kernel'" : sr.error);
+                continue;
+            }
+            m_kernelSpirvWordCounts[ki] = static_cast<uint32_t>(sr.words.size());
+            m_out << "STRIA_MAYBE_UNUSED static const uint32_t stria_kernel_spirv_" << ki << "[" << sr.words.size()
+                  << "] = {\n";
+            for (size_t i = 0; i < sr.words.size(); ++i) {
+                if ((i % 8U) == 0U) {
+                    m_out << "    ";
+                }
+                char hexBuf[16];
+                std::snprintf(hexBuf, sizeof(hexBuf), "0x%08xu", sr.words[i]);
+                m_out << hexBuf;
+                if (i + 1U < sr.words.size()) {
+                    m_out << ',';
+                }
+                if ((i % 8U) == 7U || i + 1U == sr.words.size()) {
+                    m_out << '\n';
+                } else {
+                    m_out << ' ';
+                }
+            }
+            m_out << "};\n\n";
+        }
+    }
+
     void emitFnSignature(uint32_t fnIdx, std::ostringstream& dst, bool isProto)
     {
         const auto& fn = m_sema.fns[fnIdx];
+        const bool isExactKernel = fn.isKernel && fn.kernelIdx < m_sema.kernels.size()
+            && m_sema.kernels[fn.kernelIdx].fpMode == KernelFpMode::Exact;
         if (isProto) {
             dst << "extern ";
+        }
+        if (isExactKernel) {
+            dst << "STRIA_NOINLINE ";
         }
         dst << cFnReturnType(fn.returnType, fn.errorType) << " " << fnCName(fnIdx) << "(";
         bool wroteAny = false;
@@ -3909,6 +4024,7 @@ private:
             m_curReturnType = fn.returnType;
             m_curErrorType = fn.errorType;
             m_curFnName = std::string(m_strings.view(fn.name));
+            m_inKernel = fn.isKernel;
             m_scopes.clear();
             m_loops.clear();
             m_capVarNames.clear();
@@ -3916,6 +4032,16 @@ private:
                 if (capHasHandler(cid)) {
                     m_capVarNames[cid] = "_cap_" + std::to_string(cid);
                 }
+            }
+            const bool isExactKernel = fn.isKernel && fn.kernelIdx < m_sema.kernels.size()
+                && m_sema.kernels[fn.kernelIdx].fpMode == KernelFpMode::Exact;
+            if (isExactKernel) {
+                m_out << "#if defined(__clang__)\n"
+                      << "#pragma STDC FP_CONTRACT OFF\n"
+                      << "#elif defined(__GNUC__)\n"
+                      << "#pragma GCC push_options\n"
+                      << "#pragma GCC optimize(\"fp-contract=off\")\n"
+                      << "#endif\n";
             }
             emitFnSignature(fnIdx, m_out, /*isProto=*/false);
             m_out << " {\n";
@@ -3967,7 +4093,15 @@ private:
             m_out << m_fnEnvDecls.str();
             m_out << bodyCode.str();
             m_scopes.pop_back();
+            m_inKernel = false;
             m_out << "}\n\n";
+            if (isExactKernel) {
+                m_out << "#if defined(__clang__)\n"
+                      << "#pragma STDC FP_CONTRACT DEFAULT\n"
+                      << "#elif defined(__GNUC__)\n"
+                      << "#pragma GCC pop_options\n"
+                      << "#endif\n\n";
+            }
         }
     }
 
@@ -4111,6 +4245,7 @@ private:
             m_out << m_fnEnvDecls.str();
             m_out << bodyCode.str();
             m_scopes.pop_back();
+            m_inKernel = false;
             m_out << "}\n\n";
         }
 
@@ -5258,6 +5393,23 @@ private:
                     out << "(void)" << sTmp << ";\n";
                     return {};
                 }
+                if (m_inKernel) {
+                    const TypeId elemTy = m_sema.types.viewSliceInfo(bt).elem;
+                    const std::string iTmp = freshTmp();
+                    const std::string oobTmp = freshTmp();
+                    const std::string pTmp = freshTmp();
+                    indent(out, ind);
+                    out << "size_t " << iTmp << " = (size_t)(" << idx << ");\n";
+                    indent(out, ind);
+                    out << cType(elemTy) << " " << oobTmp << " = {0};\n";
+                    indent(out, ind);
+                    out << (isReadOnly ? "const " : "") << cType(elemTy) << "* " << pTmp << " = (" << iTmp << " < "
+                        << sTmp << ".len) ? &" << sTmp << ".data[" << iTmp << "] : &" << oobTmp << ";\n";
+                    return "(*" + pTmp + ")";
+                }
+                if (isProvenInBounds(id)) {
+                    return sTmp + ".data[(size_t)(" + idx + ")]";
+                }
                 const std::string iTmp = freshTmp();
                 indent(out, ind);
                 out << "size_t " << iTmp << " = stria_bounds_check(" << idx << ", " << sTmp << ".len);\n";
@@ -5318,6 +5470,23 @@ private:
                 return {};
             }
             const uint64_t len = m_sema.types.arrayInfo(bt).length;
+            if (m_inKernel) {
+                const TypeId elemTy = m_sema.types.arrayInfo(bt).elem;
+                const std::string iTmp = freshTmp();
+                const std::string oobTmp = freshTmp();
+                const std::string pTmp = freshTmp();
+                indent(out, ind);
+                out << "size_t " << iTmp << " = (size_t)(" << idx << ");\n";
+                indent(out, ind);
+                out << cType(elemTy) << " " << oobTmp << " = {0};\n";
+                indent(out, ind);
+                out << (useConst ? "const " : "") << cType(elemTy) << "* " << pTmp << " = (" << iTmp << " < " << len
+                    << "u) ? &" << aPtr << "->data[" << iTmp << "] : &" << oobTmp << ";\n";
+                return "(*" + pTmp + ")";
+            }
+            if (isProvenInBounds(id)) {
+                return aPtr + "->data[(size_t)(" + idx + ")]";
+            }
             const std::string iTmp = freshTmp();
             indent(out, ind);
             out << "size_t " << iTmp << " = stria_bounds_check(" << idx << ", " << len << "u);\n";
@@ -6264,6 +6433,16 @@ private:
                         out << "(void)" << aPtr << ";\n";
                         return {};
                     }
+                    if (m_inKernel) {
+                        const std::string iTmp = freshTmp();
+                        indent(out, ind);
+                        out << "size_t " << iTmp << " = (size_t)(" << idx << ");\n";
+                        return "((" + iTmp + " < " + std::to_string(len) + "u) ? " + aPtr + "->data[" + iTmp + "] : (("
+                            + cType(ty) + "){0}))";
+                    }
+                    if (isProvenInBounds(id)) {
+                        return "(" + aPtr + "->data[(size_t)(" + idx + ")])";
+                    }
                     return "(" + aPtr + "->data[stria_bounds_check(" + idx + ", " + std::to_string(len) + "u)])";
                 }
                 const std::string b = emitExpr(base, out, ind);
@@ -6278,6 +6457,16 @@ private:
                     indent(out, ind);
                     out << "(void)" << cTmp << ";\n";
                     return {};
+                }
+                if (m_inKernel) {
+                    const std::string iTmp = freshTmp();
+                    indent(out, ind);
+                    out << "size_t " << iTmp << " = (size_t)(" << idx << ");\n";
+                    return "((" + iTmp + " < " + std::to_string(len) + "u) ? " + cTmp + ".data[" + iTmp + "] : (("
+                        + cType(ty) + "){0}))";
+                }
+                if (isProvenInBounds(id)) {
+                    return "(" + cTmp + ".data[(size_t)(" + idx + ")])";
                 }
                 return "(" + cTmp + ".data[stria_bounds_check(" + idx + ", " + std::to_string(len) + "u)])";
             }
@@ -6295,7 +6484,20 @@ private:
                 return {};
             }
             if (bt == kStrType) {
+                if (isProvenInBounds(id)) {
+                    return "((uint8_t)" + sTmp + ".data[(size_t)(" + idx + ")])";
+                }
                 return "((uint8_t)" + sTmp + ".data[stria_bounds_check(" + idx + ", " + sTmp + ".len)])";
+            }
+            if (m_inKernel) {
+                const std::string iTmp = freshTmp();
+                indent(out, ind);
+                out << "size_t " << iTmp << " = (size_t)(" << idx << ");\n";
+                return "((" + iTmp + " < " + sTmp + ".len) ? " + sTmp + ".data[" + iTmp + "] : ((" + cType(ty)
+                    + "){0}))";
+            }
+            if (isProvenInBounds(id)) {
+                return "(" + sTmp + ".data[(size_t)(" + idx + ")])";
             }
             return "(" + sTmp + ".data[stria_bounds_check(" + idx + ", " + sTmp + ".len)])";
         }
@@ -6892,6 +7094,184 @@ private:
             indent(out, ind);
             out << "memcpy(" << dst.dataExpr << " + " << offTmp << ", &" << valTmp << ".v[0], (size_t)" << sv.lanes
                 << "u * sizeof(" << cType(sv.elem) << "));\n";
+            return "((stria_unit){0})";
+        }
+        if (tk == TargetKind::BuiltinDivOr || tk == TargetKind::BuiltinRemOr) {
+            const NodeId aExpr = m_ast.a[listItem(s, 0)];
+            const NodeId bExpr = m_ast.a[listItem(s, 1)];
+            const NodeId fExpr = m_ast.a[listItem(s, 2)];
+            const std::string av = emitExpr(aExpr, out, ind);
+            if (m_sema.nodeTypes[aExpr] == kNeverType || av.empty()) {
+                return {};
+            }
+            const std::string bv = emitExpr(bExpr, out, ind);
+            if (m_sema.nodeTypes[bExpr] == kNeverType || bv.empty()) {
+                return {};
+            }
+            const std::string fv = emitExpr(fExpr, out, ind);
+            if (m_sema.nodeTypes[fExpr] == kNeverType || fv.empty()) {
+                return {};
+            }
+            const char* tag = typeShortTag(m_sema.types.kindOf(static_cast<TypeId>(target)));
+            const char* pfx = (tk == TargetKind::BuiltinDivOr) ? "stria_div_or_" : "stria_rem_or_";
+            return std::string(pfx) + tag + "(" + av + ", " + bv + ", " + fv + ")";
+        }
+        if (tk == TargetKind::FloatFma) {
+            const NodeId aExpr = m_ast.a[listItem(s, 0)];
+            const NodeId bExpr = m_ast.a[listItem(s, 1)];
+            const NodeId cExpr = m_ast.a[listItem(s, 2)];
+            const std::string av = emitExpr(aExpr, out, ind);
+            if (m_sema.nodeTypes[aExpr] == kNeverType || av.empty()) {
+                return {};
+            }
+            const std::string bv = emitExpr(bExpr, out, ind);
+            if (m_sema.nodeTypes[bExpr] == kNeverType || bv.empty()) {
+                return {};
+            }
+            const std::string cv = emitExpr(cExpr, out, ind);
+            if (m_sema.nodeTypes[cExpr] == kNeverType || cv.empty()) {
+                return {};
+            }
+            const bool isF32 = (static_cast<TypeId>(target) == kF32Type);
+            return std::string(isF32 ? "fmaf(" : "fma(") + av + ", " + bv + ", " + cv + ")";
+        }
+        if (tk == TargetKind::FloatMin || tk == TargetKind::FloatMax) {
+            const NodeId aExpr = m_ast.a[listItem(s, 0)];
+            const NodeId bExpr = m_ast.a[listItem(s, 1)];
+            const std::string av = emitExpr(aExpr, out, ind);
+            if (m_sema.nodeTypes[aExpr] == kNeverType || av.empty()) {
+                return {};
+            }
+            const std::string bv = emitExpr(bExpr, out, ind);
+            if (m_sema.nodeTypes[bExpr] == kNeverType || bv.empty()) {
+                return {};
+            }
+            const bool isF32 = (static_cast<TypeId>(target) == kF32Type);
+            const char* fn = (tk == TargetKind::FloatMin) ? (isF32 ? "fminf(" : "fmin(") : (isF32 ? "fmaxf(" : "fmax(");
+            return std::string(fn) + av + ", " + bv + ")";
+        }
+        if (tk == TargetKind::FloatSqrt) {
+            const NodeId aExpr = m_ast.a[listItem(s, 0)];
+            const std::string av = emitExpr(aExpr, out, ind);
+            if (m_sema.nodeTypes[aExpr] == kNeverType || av.empty()) {
+                return {};
+            }
+            const bool isF32 = (static_cast<TypeId>(target) == kF32Type);
+            return std::string(isF32 ? "sqrtf(" : "sqrt(") + av + ")";
+        }
+        if (tk == TargetKind::KernelSpirv) {
+            const uint32_t kIdx = target;
+            const uint32_t words = (kIdx < m_kernelSpirvWordCounts.size()) ? m_kernelSpirvWordCounts[kIdx] : 0U;
+            return "((" + cType(ty) + "){ stria_kernel_spirv_" + std::to_string(kIdx) + ", " + std::to_string(words)
+                + "u })";
+        }
+        if (tk == TargetKind::KernelDispatchCpu) {
+            const uint32_t kIdx = target;
+            const auto& ki = m_sema.kernels[kIdx];
+            const auto& fn = m_sema.fns[ki.fnIdx];
+            const NodeId gridExpr = m_ast.a[listItem(s, 1)];
+            const std::string gv = emitExpr(gridExpr, out, ind);
+            if (m_sema.nodeTypes[gridExpr] == kNeverType || gv.empty()) {
+                return {};
+            }
+            const std::string gTmp = freshTmp();
+            indent(out, ind);
+            out << cType(m_sema.nodeTypes[gridExpr]) << " " << gTmp << " = " << gv << ";\n";
+
+            // Evaluate dispatch arguments (push constant and storage buffer slices) once.
+            std::vector<std::string> paramArgExprs(fn.params.size());
+            uint32_t callArgIdx = 2U;
+            for (const auto& b : ki.bindings) {
+                if (b.kind != KernelParamBinding::Kind::PushConstant && b.kind != KernelParamBinding::Kind::StorageRead
+                    && b.kind != KernelParamBinding::Kind::StorageReadWrite) {
+                    continue;
+                }
+                const NodeId argExpr = m_ast.a[listItem(s, callArgIdx++)];
+                const TypeId actualTy = m_sema.nodeTypes[argExpr];
+                const TypeId paramTy = fn.params[b.paramIdx].type;
+                const std::string av = emitExpr(argExpr, out, ind);
+                if (actualTy == kNeverType || av.empty()) {
+                    return {};
+                }
+                const std::string aTmp = freshTmp();
+                indent(out, ind);
+                if (actualTy != paramTy && m_sema.types.kindOf(paramTy) == TypeKind::ViewSlice
+                    && m_sema.types.kindOf(actualTy) == TypeKind::ViewSlice) {
+                    const std::string sTmp = freshTmp();
+                    out << cType(actualTy) << " " << sTmp << " = " << av << ";\n";
+                    indent(out, ind);
+                    out << cType(paramTy) << " " << aTmp << " = ((" << cType(paramTy) << "){ " << sTmp << ".data, "
+                        << sTmp << ".len });\n";
+                } else {
+                    out << cType(paramTy) << " " << aTmp << " = " << av << ";\n";
+                }
+                paramArgExprs[b.paramIdx] = passParamByPtr(paramTy, fn.params[b.paramIdx].mode) ? ("&" + aTmp) : aTmp;
+            }
+
+            const std::string tx = freshTmp();
+            const std::string tyv = freshTmp();
+            const std::string tz = freshTmp();
+            indent(out, ind);
+            out << "uint64_t " << tx << " = (uint64_t)" << gTmp << ".f0 * " << ki.wgX << "ULL;\n";
+            indent(out, ind);
+            out << "uint64_t " << tyv << " = (uint64_t)" << gTmp << ".f1 * " << ki.wgY << "ULL;\n";
+            indent(out, ind);
+            out << "uint64_t " << tz << " = (uint64_t)" << gTmp << ".f2 * " << ki.wgZ << "ULL;\n";
+            indent(out, ind);
+            out << "if (STRIA_UNLIKELY(" << tx << " > UINT32_MAX || " << tyv << " > UINT32_MAX || " << tz
+                << " > UINT32_MAX)) { stria_trap(\"kernel dispatch dimensions exceed u32\"); }\n";
+
+            std::string fpSaved;
+            if (ki.fpMode == KernelFpMode::Exact) {
+                fpSaved = freshTmp();
+                indent(out, ind);
+                out << "uint64_t " << fpSaved << " = stria_fp_exact_enter();\n";
+            }
+
+            const std::string kz = freshTmp();
+            const std::string ky = freshTmp();
+            const std::string kx = freshTmp();
+            indent(out, ind);
+            out << "for (uint64_t " << kz << " = 0; " << kz << " < " << tz << "; ++" << kz << ") {\n";
+            indent(out, ind + 1);
+            out << "for (uint64_t " << ky << " = 0; " << ky << " < " << tyv << "; ++" << ky << ") {\n";
+            indent(out, ind + 2);
+            out << "for (uint64_t " << kx << " = 0; " << kx << " < " << tx << "; ++" << kx << ") {\n";
+
+            if (ki.hasGlobalId) {
+                const TypeId gidTy = fn.params[ki.globalIdParamIdx].type;
+                const std::string gidTmp = freshTmp();
+                indent(out, ind + 3);
+                if (ki.globalIdIsVec3) {
+                    out << cType(gidTy) << " " << gidTmp << " = { .v = { (uint32_t)" << kx << ", (uint32_t)" << ky
+                        << ", (uint32_t)" << kz << " } };\n";
+                } else {
+                    out << "uint32_t " << gidTmp << " = (uint32_t)" << kx << ";\n";
+                }
+                paramArgExprs[ki.globalIdParamIdx] = gidTmp;
+            }
+
+            indent(out, ind + 3);
+            out << fnCName(ki.fnIdx) << "(";
+            for (size_t pi = 0; pi < paramArgExprs.size(); ++pi) {
+                if (pi > 0) {
+                    out << ", ";
+                }
+                out << paramArgExprs[pi];
+            }
+            out << ");\n";
+
+            indent(out, ind + 2);
+            out << "}\n";
+            indent(out, ind + 1);
+            out << "}\n";
+            indent(out, ind);
+            out << "}\n";
+
+            if (ki.fpMode == KernelFpMode::Exact) {
+                indent(out, ind);
+                out << "stria_fp_exact_leave(" << fpSaved << ");\n";
+            }
             return "((stria_unit){0})";
         }
         if (tk == TargetKind::SimdMin || tk == TargetKind::SimdMax || tk == TargetKind::SimdDot) {

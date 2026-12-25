@@ -38,6 +38,8 @@ add_library(stria_core STATIC
     src/CIndex.cpp
     src/Types.cpp
     src/Sema.cpp
+    src/Rvsdg.cpp
+    src/SpirvEmit.cpp
     src/EmitC.cpp
     src/Query.cpp
     src/McpServer.cpp
@@ -75,6 +77,7 @@ if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING)
         tests/CImportOverlayTest.cpp
         tests/QueryMcpTest.cpp
         tests/ContainersBorrowsTest.cpp
+        tests/KernelRvsdgTest.cpp
     )
     target_compile_definitions(stria_tests PRIVATE
         STRIA_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"

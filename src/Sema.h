@@ -134,6 +134,14 @@ enum class TargetKind : uint8_t {
     FmtString,
     FmtTempStr,
     FmtTo,
+    BuiltinDivOr,
+    BuiltinRemOr,
+    FloatFma,
+    FloatMin,
+    FloatMax,
+    FloatSqrt,
+    KernelDispatchCpu,
+    KernelSpirv,
 };
 
 using CapId = uint32_t;
@@ -249,6 +257,43 @@ struct TestDeclInfo
     bool isStd = false;
 };
 
+enum class KernelFpMode : uint8_t {
+    Exact = 0,
+    FastGpu,
+};
+
+struct KernelParamBinding
+{
+    enum class Kind : uint8_t {
+        GlobalIdVec3 = 0,
+        GlobalIdU32,
+        PushConstant,
+        StorageRead,
+        StorageReadWrite,
+    };
+    Kind kind = Kind::StorageRead;
+    uint32_t paramIdx = 0;
+    uint32_t bindingIdx = 0;
+    TypeId elemType = kErrorType;
+};
+
+struct KernelInfo
+{
+    uint32_t fnIdx = 0;
+    uint32_t wgX = 64;
+    uint32_t wgY = 1;
+    uint32_t wgZ = 1;
+    KernelFpMode fpMode = KernelFpMode::Exact;
+    bool hasGlobalId = false;
+    bool globalIdIsVec3 = false;
+    uint32_t globalIdParamIdx = 0;
+    bool hasPushConstant = false;
+    uint32_t pushParamIdx = 0;
+    TypeId pushType = kErrorType;
+    uint64_t pushSizeBytes = 0;
+    std::vector<KernelParamBinding> bindings;
+};
+
 struct FnDeclInfo
 {
     SymId name = kInvalidSym;
@@ -269,6 +314,8 @@ struct FnDeclInfo
     uint32_t cppBridgeIdx = 0;
     bool isOverlayWrapper = false;
     uint32_t overlayWrapperIdx = 0;
+    bool isKernel = false;
+    uint32_t kernelIdx = 0;
     std::string externSymbol;
     std::string externLinkLib;
 };
@@ -491,6 +538,7 @@ struct SemaResult
     std::vector<WeakStmtInfo> weakStmts; // Indexed by nodeTargets on WeakStmt nodes.
     std::vector<TableEachInfo> tableEaches; // Indexed by nodeTargets for TableEach / TableParEach.
     std::vector<FmtCallInfo> fmtCalls; // Indexed by nodeTargets for FmtString / FmtTempStr / FmtTo.
+    std::vector<KernelInfo> kernels; // Indexed by FnDeclInfo::kernelIdx and KernelDispatchCpu/KernelSpirv nodeTargets.
     std::vector<TestDeclInfo> tests;
     std::vector<std::string> externLinkLibs;
     std::vector<std::string> cIncludeHeaders;

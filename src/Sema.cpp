@@ -729,10 +729,17 @@ public:
                         break;
                     }
                     const bool hasExtern = hasAttr(decl, "extern");
+                    const bool hasKernel = hasAttr(decl, "kernel");
                     if (hasGenParams(decl)) {
                         if (hasExtern) {
                             m_diags.error("E_SEMA_EXTERN_INVALID", m_ast.spans[decl],
                                           "'@extern(\"C\")' function '" + std::string(m_strings.view(name))
+                                              + "' cannot have generic parameters");
+                            break;
+                        }
+                        if (hasKernel) {
+                            m_diags.error("E_SEMA_KERNEL_INVALID", m_ast.spans[decl],
+                                          "'@kernel' function '" + std::string(m_strings.view(name))
                                               + "' cannot have generic parameters");
                             break;
                         }
@@ -761,7 +768,7 @@ public:
                         }
                         FnParamInfo pi;
                         pi.name = m_ast.names[item];
-                        pi.type = resolveType(m_ast.a[item]);
+                        pi.type = hasKernel ? resolveKernelParamType(m_ast.a[item]) : resolveType(m_ast.a[item]);
                         const uint32_t pf = m_ast.flags[item];
                         if ((pf & kFlagInout) != 0) {
                             pi.mode = ParamMode::Inout;
@@ -776,6 +783,16 @@ public:
                     resolveFnEffects(decl, fn.needsCaps, fn.failTypes, fn.errorType);
                     if (hasExtern) {
                         validateAndPopulateExternFn(decl, fn, modId);
+                    }
+                    const auto fnIdx = static_cast<uint32_t>(m_out.fns.size());
+                    if (hasKernel) {
+                        if (hasExtern) {
+                            m_diags.error("E_SEMA_KERNEL_INVALID", m_ast.spans[decl],
+                                          "'@kernel' function '" + std::string(m_strings.view(name))
+                                              + "' cannot use '@extern'");
+                        } else {
+                            validateAndPopulateKernelFn(decl, fn, fnIdx);
+                        }
                     }
                     if (modId == m_entryMod && m_strings.view(name) == "main" && fn.hasBody) {
                         bool paramsOk = fn.params.empty();
@@ -804,7 +821,6 @@ public:
                             }
                         }
                     }
-                    const auto fnIdx = static_cast<uint32_t>(m_out.fns.size());
                     if (modId == m_entryMod && m_strings.view(name) == "main" && fn.hasBody) {
                         m_out.entryMainFnIdx = fnIdx;
                     }
@@ -1020,6 +1036,9 @@ public:
         if (m_out.types.count() > typesAfterResolution) {
             checkTypeCycles(typesAfterResolution);
         }
+
+        // Verify no @kernel function reaches a recursive call cycle.
+        checkKernelCallGraphRecursion();
     }
 
 private:
@@ -1554,6 +1573,8 @@ private:
     std::vector<TypeId> m_curFailTypes;
     TypeId m_curErrorType = kErrorType;
     uint32_t m_curFnIdx = std::numeric_limits<uint32_t>::max();
+    bool m_inKernel = false;
+    std::unordered_set<NodeId> m_activeKernelPushDecls;
     uint32_t m_deferDepth = 0;
     size_t m_deferLoopFloor = 0;
     size_t m_fnScopeFloor = 0;
@@ -3198,6 +3219,791 @@ private:
             return kErrorType;
         }
         return m_out.types.internSimdVec(elem, static_cast<uint32_t>(lanes));
+    }
+
+    TypeId resolveKernelParamType(NodeId typeNode)
+    {
+        if (typeNode != kInvalidNode && m_ast.kinds[typeNode] == NodeKind::TypePath
+            && m_strings.view(m_ast.names[typeNode]) == "vec" && m_ast.b[typeNode] == 2) {
+            const uint32_t argStart = m_ast.a[typeNode];
+            const TypeId elem = resolveType(listItem(argStart, 0));
+            uint64_t lanes = 0;
+            if (elem == kU32Type && evalConstGenericArg(listItem(argStart, 1), lanes) && lanes == 3ULL) {
+                const TypeId vt = m_out.types.internSimdVec(kU32Type, 3U);
+                setNode(typeNode, vt);
+                return vt;
+            }
+        }
+        return resolveType(typeNode);
+    }
+
+    void validateAndPopulateKernelFn(NodeId decl, FnDeclInfo& fn, uint32_t fnIdx)
+    {
+        const std::string fnName(m_strings.view(fn.name));
+        if (!fn.hasBody) {
+            m_diags.error("E_SEMA_KERNEL_INVALID", m_ast.spans[decl],
+                          "'@kernel' function '" + fnName + "' requires a body");
+        }
+        if (fn.returnType != kUnitType && fn.returnType != kErrorType) {
+            m_diags.error("E_SEMA_KERNEL_SIGNATURE", m_ast.spans[decl],
+                          "'@kernel' function '" + fnName + "' must return '()', got '"
+                              + m_out.types.format(fn.returnType, m_strings) + "'");
+        }
+        if (!fn.needsCaps.empty()) {
+            m_diags.error("E_SEMA_KERNEL_CAP", m_ast.spans[decl],
+                          "'@kernel' function '" + fnName + "' forbids capability requirements");
+        }
+        if (!fn.failTypes.empty()) {
+            m_diags.error("E_SEMA_KERNEL_FAILS", m_ast.spans[decl],
+                          "'@kernel' function '" + fnName + "' forbids 'fails' clauses");
+        }
+
+        KernelInfo ki;
+        ki.fnIdx = fnIdx;
+        ki.wgX = 64U;
+        ki.wgY = 1U;
+        ki.wgZ = 1U;
+        ki.fpMode = KernelFpMode::Exact;
+
+        bool seenWg = false;
+        bool seenFp = false;
+        const uint32_t s = m_ast.a[decl];
+        const uint32_t c = m_ast.b[decl];
+        for (uint32_t i = 0; i < c; ++i) {
+            const NodeId item = listItem(s, i);
+            if (m_ast.kinds[item] != NodeKind::Attr || m_strings.view(m_ast.names[item]) != "kernel") {
+                continue;
+            }
+            const uint32_t as = m_ast.a[item];
+            const uint32_t ac = m_ast.b[item];
+            for (uint32_t j = 0; j < ac; ++j) {
+                const NodeId arg = listItem(as, j);
+                if (arg == kInvalidNode || m_ast.kinds[arg] != NodeKind::AttrArg) {
+                    continue;
+                }
+                const SymId keySym = m_ast.names[arg];
+                const NodeId valNode = m_ast.a[arg];
+                if (keySym == kInvalidSym) {
+                    m_diags.error("E_SEMA_KERNEL_ATTR", m_ast.spans[arg],
+                                  "'@kernel' expects named arguments 'wg = (x, y, z)' or 'fp = .exact | .fast_gpu'");
+                    continue;
+                }
+                const std::string_view key = m_strings.view(keySym);
+                if (key == "wg") {
+                    if (seenWg) {
+                        m_diags.error("E_SEMA_KERNEL_ATTR", m_ast.spans[arg],
+                                      "duplicate 'wg' argument in '@kernel' attribute");
+                        continue;
+                    }
+                    seenWg = true;
+                    if (valNode == kInvalidNode || m_ast.kinds[valNode] != NodeKind::TupleExpr
+                        || m_ast.b[valNode] != 3U) {
+                        m_diags.error("E_SEMA_KERNEL_WORKGROUP", m_ast.spans[arg],
+                                      "'@kernel' workgroup 'wg' requires a 3-tuple of positive u32 constants");
+                        continue;
+                    }
+                    uint64_t dims[3] = {0, 0, 0};
+                    bool dimsOk = true;
+                    const uint32_t ts = m_ast.a[valNode];
+                    for (uint32_t d = 0; d < 3U; ++d) {
+                        const NodeId dn = listItem(ts, d);
+                        if (!evalConstGenericArg(dn, dims[d]) || dims[d] == 0ULL
+                            || dims[d] > static_cast<uint64_t>(std::numeric_limits<uint32_t>::max())) {
+                            dimsOk = false;
+                            break;
+                        }
+                    }
+                    if (!dimsOk) {
+                        m_diags.error("E_SEMA_KERNEL_WORKGROUP", m_ast.spans[arg],
+                                      "'@kernel' workgroup dimensions must be positive u32 constants");
+                        continue;
+                    }
+                    if (dims[0] > 1024ULL || dims[1] > 1024ULL || dims[2] > 1024ULL
+                        || (dims[0] * dims[1] * dims[2]) > 1024ULL) {
+                        m_diags.error("E_SEMA_KERNEL_WORKGROUP", m_ast.spans[arg],
+                                      "'@kernel' workgroup size wx * wy * wz cannot exceed 1024");
+                        continue;
+                    }
+                    ki.wgX = static_cast<uint32_t>(dims[0]);
+                    ki.wgY = static_cast<uint32_t>(dims[1]);
+                    ki.wgZ = static_cast<uint32_t>(dims[2]);
+                } else if (key == "fp") {
+                    if (seenFp) {
+                        m_diags.error("E_SEMA_KERNEL_ATTR", m_ast.spans[arg],
+                                      "duplicate 'fp' argument in '@kernel' attribute");
+                        continue;
+                    }
+                    seenFp = true;
+                    if (valNode == kInvalidNode || m_ast.kinds[valNode] != NodeKind::DotVariantExpr) {
+                        m_diags.error("E_SEMA_KERNEL_ATTR", m_ast.spans[arg],
+                                      "'@kernel' 'fp' mode must be '.exact' or '.fast_gpu'");
+                        continue;
+                    }
+                    const std::string_view mode = m_strings.view(m_ast.names[valNode]);
+                    if (mode == "exact") {
+                        ki.fpMode = KernelFpMode::Exact;
+                    } else if (mode == "fast_gpu") {
+                        ki.fpMode = KernelFpMode::FastGpu;
+                    } else {
+                        m_diags.error("E_SEMA_KERNEL_ATTR", m_ast.spans[arg],
+                                      "unknown '@kernel' 'fp' mode '." + std::string(mode)
+                                          + "', expected '.exact' or '.fast_gpu'");
+                    }
+                } else {
+                    m_diags.error("E_SEMA_KERNEL_ATTR", m_ast.spans[arg],
+                                  "unknown '@kernel' argument '" + std::string(key) + "'");
+                }
+            }
+        }
+
+        uint32_t paramIdx = 0;
+        uint32_t nextBinding = 0;
+        for (uint32_t i = 0; i < c; ++i) {
+            const NodeId item = listItem(s, i);
+            if (m_ast.kinds[item] != NodeKind::Param) {
+                continue;
+            }
+            const auto& p = fn.params[paramIdx];
+            const Span pSpan = m_ast.spans[item];
+            if (p.mode != ParamMode::In) {
+                m_diags.error("E_SEMA_KERNEL_PARAM", pSpan,
+                              "'@kernel' parameter '" + std::string(m_strings.view(p.name))
+                                  + "' must use default 'in' mode",
+                              "use 'view mut [T]' for writable storage buffers");
+            }
+            const TypeId pt = p.type;
+            if (pt != kErrorType) {
+                const TypeKind pk = m_out.types.kindOf(pt);
+                const bool isGidVec3 = (pk == TypeKind::SimdVec && m_out.types.simdVecInfo(pt).elem == kU32Type
+                                        && m_out.types.simdVecInfo(pt).lanes == 3U);
+                if (isGidVec3 || pt == kU32Type) {
+                    if (ki.hasGlobalId) {
+                        m_diags.error("E_SEMA_KERNEL_PARAM", pSpan,
+                                      "'@kernel' function '" + fnName + "' allows at most one invocation ID parameter");
+                    } else {
+                        ki.hasGlobalId = true;
+                        ki.globalIdIsVec3 = isGidVec3;
+                        ki.globalIdParamIdx = paramIdx;
+                        ki.bindings.push_back(KernelParamBinding{isGidVec3 ? KernelParamBinding::Kind::GlobalIdVec3
+                                                                           : KernelParamBinding::Kind::GlobalIdU32,
+                                                                 paramIdx, 0, pt});
+                    }
+                } else if (pk == TypeKind::ViewSlice) {
+                    const auto& vs = m_out.types.viewSliceInfo(pt);
+                    std::string reason;
+                    if (!m_out.types.isZeroValid(vs.elem) || !m_out.types.isKernelGpuLegalType(vs.elem, &reason)) {
+                        if (reason.empty()) {
+                            reason = "element type must satisfy ZeroValid and std430 GPU layout";
+                        }
+                        m_diags.error("E_SEMA_KERNEL_BUFFER_TYPE", pSpan,
+                                      "invalid '@kernel' storage buffer element type '"
+                                          + m_out.types.format(vs.elem, m_strings) + "': " + reason);
+                    }
+                    ki.bindings.push_back(KernelParamBinding{vs.isMut ? KernelParamBinding::Kind::StorageReadWrite
+                                                                      : KernelParamBinding::Kind::StorageRead,
+                                                             paramIdx, nextBinding++, vs.elem});
+                } else if (pk == TypeKind::Struct) {
+                    if (ki.hasPushConstant) {
+                        m_diags.error("E_SEMA_KERNEL_PARAM", pSpan,
+                                      "'@kernel' function '" + fnName + "' allows at most one push constant parameter");
+                    } else {
+                        std::string reason;
+                        const bool legal = m_out.types.isZeroValid(pt) && m_out.types.isKernelGpuLegalType(pt, &reason);
+                        if (!legal) {
+                            if (reason.empty()) {
+                                reason = "push constant must be a ZeroValid @flat @layout(std430) struct";
+                            }
+                            m_diags.error("E_SEMA_KERNEL_PUSH_TYPE", pSpan,
+                                          "invalid '@kernel' push constant type '" + m_out.types.format(pt, m_strings)
+                                              + "': " + reason);
+                        } else {
+                            const TypeLayout lay = m_out.types.layoutOf(pt);
+                            if (!lay.valid || lay.size > 128ULL) {
+                                m_diags.error("E_SEMA_KERNEL_PUSH_SIZE", pSpan,
+                                              "'@kernel' push constant '" + m_out.types.format(pt, m_strings)
+                                                  + "' size (" + std::to_string(lay.size)
+                                                  + " bytes) exceeds 128-byte limit");
+                            }
+                            ki.pushSizeBytes = lay.size;
+                        }
+                        ki.hasPushConstant = true;
+                        ki.pushParamIdx = paramIdx;
+                        ki.pushType = pt;
+                        ki.bindings.push_back(
+                            KernelParamBinding{KernelParamBinding::Kind::PushConstant, paramIdx, 0, pt});
+                    }
+                } else {
+                    m_diags.error("E_SEMA_KERNEL_PARAM", pSpan,
+                                  "unsupported '@kernel' parameter type '" + m_out.types.format(pt, m_strings) + "'",
+                                  "use 'vec[u32, 3]' or 'u32' for gid, a @flat @layout(std430) push struct, or "
+                                  "'view [T]' / 'view mut [T]' buffers");
+                }
+            }
+            ++paramIdx;
+        }
+
+        if (nextBinding == 0U) {
+            m_diags.error("E_SEMA_KERNEL_SIGNATURE", m_ast.spans[decl],
+                          "'@kernel' function '" + fnName
+                              + "' requires at least one storage buffer slice ('view [T]' or 'view mut [T]')");
+        }
+
+        fn.isKernel = true;
+        fn.kernelIdx = static_cast<uint32_t>(m_out.kernels.size());
+        m_out.kernels.push_back(std::move(ki));
+    }
+
+    uint32_t resolveKernelExprFnIdx(NodeId expr, bool reportErrors)
+    {
+        if (expr == kInvalidNode) {
+            return std::numeric_limits<uint32_t>::max();
+        }
+        if (m_ast.kinds[expr] == NodeKind::IdentExpr) {
+            const SymId sym = m_ast.names[expr];
+            if (const auto fit = curMod().fnByName.find(sym); fit != curMod().fnByName.end()) {
+                const uint32_t fnIdx = fit->second;
+                if (!m_out.fns[fnIdx].isKernel) {
+                    if (reportErrors) {
+                        m_diags.error("E_SEMA_KERNEL_EXPECTED", m_ast.spans[expr],
+                                      "function '" + std::string(m_strings.view(sym)) + "' is not a '@kernel'");
+                    }
+                    return std::numeric_limits<uint32_t>::max();
+                }
+                setNode(expr, kUnitType, TargetKind::Fn, fnIdx);
+                return fnIdx;
+            }
+        } else if (m_ast.kinds[expr] == NodeKind::FieldExpr) {
+            const NodeId base = m_ast.a[expr];
+            if (base != kInvalidNode && m_ast.kinds[base] == NodeKind::IdentExpr) {
+                if (const auto ait = curMod().importAliasToModId.find(m_ast.names[base]);
+                    ait != curMod().importAliasToModId.end()) {
+                    const uint32_t targetMod = ait->second;
+                    const auto& targetEnv = m_modules[targetMod];
+                    setNode(base, kUnitType, TargetKind::ModuleAlias, targetMod);
+                    const SymId fname = m_ast.names[expr];
+                    if (const auto fit = targetEnv.fnByName.find(fname); fit != targetEnv.fnByName.end()) {
+                        const uint32_t fnIdx = fit->second;
+                        if (targetMod != m_curMod && !m_out.fns[fnIdx].isPub) {
+                            if (reportErrors) {
+                                m_diags.error("E_SEMA_PRIVATE_ITEM", m_ast.spans[expr],
+                                              "kernel '" + std::string(m_strings.view(fname)) + "' in module '"
+                                                  + targetEnv.pathStr + "' is private");
+                            }
+                        }
+                        if (!m_out.fns[fnIdx].isKernel) {
+                            if (reportErrors) {
+                                m_diags.error("E_SEMA_KERNEL_EXPECTED", m_ast.spans[expr],
+                                              "function '" + std::string(m_strings.view(fname))
+                                                  + "' is not a '@kernel'");
+                            }
+                            return std::numeric_limits<uint32_t>::max();
+                        }
+                        setNode(expr, kUnitType, TargetKind::Fn, fnIdx);
+                        return fnIdx;
+                    }
+                }
+            }
+        }
+        if (reportErrors) {
+            m_diags.error("E_SEMA_KERNEL_EXPECTED", m_ast.spans[expr], "expected a '@kernel' function name");
+        }
+        return std::numeric_limits<uint32_t>::max();
+    }
+
+    TypeId resolveKernelPushType(NodeId spanNode, uint32_t argStart, uint32_t argCount, bool reportErrors)
+    {
+        if (argCount != 1U) {
+            if (reportErrors) {
+                m_diags.error("E_SEMA_GENERIC_ARITY", m_ast.spans[spanNode],
+                              "'Kernel.Push[k]' requires 1 kernel name argument");
+            }
+            return kErrorType;
+        }
+        const NodeId argNode = listItem(argStart, 0);
+        if (argNode == kInvalidNode
+            || (m_ast.kinds[argNode] != NodeKind::TypePath && m_ast.kinds[argNode] != NodeKind::IdentExpr)) {
+            if (reportErrors) {
+                m_diags.error("E_SEMA_KERNEL_EXPECTED", m_ast.spans[spanNode],
+                              "'Kernel.Push[k]' requires a '@kernel' function name");
+            }
+            return kErrorType;
+        }
+        const std::string_view raw = m_strings.view(m_ast.names[argNode]);
+        uint32_t targetMod = m_curMod;
+        std::string_view fnNameStr = raw;
+        if (const size_t dot = raw.find('.'); dot != std::string_view::npos) {
+            const std::string_view alias = raw.substr(0, dot);
+            fnNameStr = raw.substr(dot + 1);
+            const SymId asym = m_strings.intern(alias);
+            const auto ait = curMod().importAliasToModId.find(asym);
+            if (ait == curMod().importAliasToModId.end()) {
+                if (reportErrors) {
+                    m_diags.error("E_SEMA_KERNEL_EXPECTED", m_ast.spans[argNode],
+                                  "unknown module alias '" + std::string(alias) + "' in 'Kernel.Push'");
+                }
+                return kErrorType;
+            }
+            targetMod = ait->second;
+        }
+        const SymId fnSym = m_strings.intern(fnNameStr);
+        const auto& targetEnv = m_modules[targetMod];
+        if (const auto fit = targetEnv.fnByName.find(fnSym); fit != targetEnv.fnByName.end()) {
+            const auto& fn = m_out.fns[fit->second];
+            if (targetMod != m_curMod && !fn.isPub && reportErrors) {
+                m_diags.error("E_SEMA_PRIVATE_ITEM", m_ast.spans[argNode],
+                              "kernel '" + std::string(fnNameStr) + "' in module '" + targetEnv.pathStr
+                                  + "' is private");
+            }
+            if (!fn.isKernel) {
+                if (reportErrors) {
+                    m_diags.error("E_SEMA_KERNEL_EXPECTED", m_ast.spans[argNode],
+                                  "function '" + std::string(fnNameStr) + "' is not a '@kernel'");
+                }
+                return kErrorType;
+            }
+            const auto& ki = m_out.kernels[fn.kernelIdx];
+            if (!ki.hasPushConstant || ki.pushType == kErrorType) {
+                if (reportErrors) {
+                    m_diags.error("E_SEMA_KERNEL_NO_PUSH", m_ast.spans[spanNode],
+                                  "'@kernel' function '" + std::string(fnNameStr) + "' has no push constant parameter");
+                }
+                return kErrorType;
+            }
+            return ki.pushType;
+        }
+        // Fallback for type aliases or signatures declared before the @kernel in source order.
+        for (NodeId decl : targetEnv.topDecls) {
+            if (m_ast.kinds[decl] != NodeKind::FnDecl || m_ast.names[decl] != fnSym) {
+                continue;
+            }
+            if (targetMod != m_curMod && (m_ast.flags[decl] & kFlagPub) == 0 && reportErrors) {
+                m_diags.error("E_SEMA_PRIVATE_ITEM", m_ast.spans[argNode],
+                              "kernel '" + std::string(fnNameStr) + "' in module '" + targetEnv.pathStr
+                                  + "' is private");
+            }
+            if (!hasAttr(decl, "kernel")) {
+                if (reportErrors) {
+                    m_diags.error("E_SEMA_KERNEL_EXPECTED", m_ast.spans[argNode],
+                                  "function '" + std::string(fnNameStr) + "' is not a '@kernel'");
+                }
+                return kErrorType;
+            }
+            if (!m_activeKernelPushDecls.insert(decl).second) {
+                if (reportErrors) {
+                    m_diags.error("E_SEMA_KERNEL_PUSH_TYPE", m_ast.spans[spanNode],
+                                  "cyclic 'Kernel.Push' reference involving '@kernel' function '"
+                                      + std::string(fnNameStr) + "'");
+                }
+                return kErrorType;
+            }
+            struct ActivePushGuard
+            {
+                std::unordered_set<NodeId>& set;
+                NodeId key;
+                ~ActivePushGuard()
+                {
+                    set.erase(key);
+                }
+            } guard{m_activeKernelPushDecls, decl};
+            const uint32_t savedMod = m_curMod;
+            m_curMod = targetMod;
+            const uint32_t ps = m_ast.a[decl];
+            const uint32_t pc = m_ast.b[decl];
+            TypeId foundPush = kErrorType;
+            for (uint32_t i = 0; i < pc; ++i) {
+                const NodeId item = listItem(ps, i);
+                if (m_ast.kinds[item] != NodeKind::Param) {
+                    continue;
+                }
+                const TypeId pt = resolveKernelParamType(m_ast.a[item]);
+                if (pt != kErrorType && m_out.types.kindOf(pt) == TypeKind::Struct) {
+                    foundPush = pt;
+                    break;
+                }
+            }
+            m_curMod = savedMod;
+            if (foundPush == kErrorType && reportErrors) {
+                m_diags.error("E_SEMA_KERNEL_NO_PUSH", m_ast.spans[spanNode],
+                              "'@kernel' function '" + std::string(fnNameStr) + "' has no push constant parameter");
+            }
+            return foundPush;
+        }
+        if (reportErrors) {
+            m_diags.error("E_SEMA_KERNEL_EXPECTED", m_ast.spans[argNode],
+                          "unknown '@kernel' function '" + std::string(fnNameStr) + "'");
+        }
+        return kErrorType;
+    }
+
+    void checkKernelCallGraphRecursion()
+    {
+        if (m_out.kernels.empty()) {
+            return;
+        }
+        const size_t fnCount = m_out.fns.size();
+        std::vector<std::vector<std::pair<uint32_t, Span>>> adj(fnCount);
+        auto collectCalls = [&](auto&& self, uint32_t ownerFn, NodeId n) -> void {
+            if (n == kInvalidNode || n >= m_ast.kinds.size()) {
+                return;
+            }
+            if (m_ast.kinds[n] == NodeKind::CallExpr && m_out.nodeTargetKinds[n] == TargetKind::Fn) {
+                const uint32_t calleeFn = m_out.nodeTargets[n];
+                if (calleeFn < fnCount) {
+                    adj[ownerFn].emplace_back(calleeFn, m_ast.spans[n]);
+                }
+            }
+            const NodeKind k = m_ast.kinds[n];
+            switch (k) {
+            case NodeKind::Block:
+            case NodeKind::TupleExpr:
+            case NodeKind::ArrayExpr:
+            case NodeKind::CallExpr: {
+                if (k == NodeKind::CallExpr) {
+                    self(self, ownerFn, m_ast.c[n]);
+                }
+                const uint32_t s = m_ast.a[n];
+                const uint32_t c = m_ast.b[n];
+                for (uint32_t i = 0; i < c; ++i) {
+                    self(self, ownerFn, listItem(s, i));
+                }
+                break;
+            }
+            case NodeKind::CallArg:
+            case NodeKind::ExprStmt:
+            case NodeKind::ReturnStmt:
+            case NodeKind::BreakStmt:
+            case NodeKind::UnaryExpr:
+            case NodeKind::MoveExpr:
+            case NodeKind::FieldExpr:
+            case NodeKind::TupleIndexExpr:
+            case NodeKind::TryExpr:
+            case NodeKind::FailExpr:
+            case NodeKind::FieldInit:
+                self(self, ownerFn, m_ast.a[n]);
+                break;
+            case NodeKind::LetStmt:
+                self(self, ownerFn, m_ast.c[n]);
+                break;
+            case NodeKind::VarStmt:
+                self(self, ownerFn, m_ast.b[n]);
+                break;
+            case NodeKind::AssignStmt:
+            case NodeKind::BinaryExpr:
+            case NodeKind::RangeExpr:
+            case NodeKind::CoalesceExpr:
+            case NodeKind::IndexExpr:
+                self(self, ownerFn, m_ast.a[n]);
+                self(self, ownerFn, m_ast.b[n]);
+                break;
+            case NodeKind::IfExpr:
+            case NodeKind::ForStmt:
+                self(self, ownerFn, m_ast.a[n]);
+                self(self, ownerFn, m_ast.b[n]);
+                self(self, ownerFn, m_ast.c[n]);
+                break;
+            case NodeKind::LoopExpr:
+                self(self, ownerFn, m_ast.a[n]);
+                break;
+            case NodeKind::MatchExpr: {
+                self(self, ownerFn, m_ast.c[n]);
+                const uint32_t s = m_ast.a[n];
+                const uint32_t c = m_ast.b[n];
+                for (uint32_t i = 0; i < c; ++i) {
+                    const NodeId arm = listItem(s, i);
+                    self(self, ownerFn, m_ast.b[arm]);
+                    self(self, ownerFn, m_ast.c[arm]);
+                }
+                break;
+            }
+            case NodeKind::StructLitExpr: {
+                const uint32_t s = m_ast.a[n];
+                const uint32_t c = m_ast.b[n];
+                for (uint32_t i = 0; i < c; ++i) {
+                    self(self, ownerFn, m_ast.a[listItem(s, i)]);
+                }
+                break;
+            }
+            default:
+                break;
+            }
+        };
+        for (uint32_t fi = 0; fi < fnCount; ++fi) {
+            if (m_out.fns[fi].hasBody && m_out.fns[fi].declNode != kInvalidNode) {
+                collectCalls(collectCalls, fi, m_ast.d[m_out.fns[fi].declNode]);
+            }
+        }
+        for (const auto& ki : m_out.kernels) {
+            std::vector<uint8_t> color(fnCount, 0);
+            auto dfs = [&](auto&& self, uint32_t u) -> void {
+                color[u] = 1;
+                for (const auto& [v, sp] : adj[u]) {
+                    if (color[v] == 1) {
+                        m_diags.error("E_SEMA_KERNEL_RECURSION", sp,
+                                      "'@kernel' function '" + std::string(m_strings.view(m_out.fns[ki.fnIdx].name))
+                                          + "' forbids recursion");
+                    } else if (color[v] == 0) {
+                        self(self, v);
+                    }
+                }
+                color[u] = 2;
+            };
+            dfs(dfs, ki.fnIdx);
+        }
+    }
+
+    TypeId checkDivOrRemOrCall(NodeId id, bool isRem, uint32_t argStart, uint32_t argCount, TypeId expected)
+    {
+        const char* fnName = isRem ? "rem_or" : "div_or";
+        if (argCount != 3U) {
+            m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[id],
+                          "'" + std::string(fnName) + "' takes 3 arguments (a, b, fallback)");
+            for (uint32_t i = 0; i < argCount; ++i) {
+                (void)checkExpr(m_ast.a[listItem(argStart, i)], kErrorType);
+            }
+            return kErrorType;
+        }
+        const NodeId aArg = listItem(argStart, 0);
+        const NodeId bArg = listItem(argStart, 1);
+        const NodeId fArg = listItem(argStart, 2);
+        const NodeId aExpr = m_ast.a[aArg];
+        const NodeId bExpr = m_ast.a[bArg];
+        const NodeId fExpr = m_ast.a[fArg];
+        const bool aUntyped = isUnsuffixedIntLit(aExpr);
+        const bool bUntyped = isUnsuffixedIntLit(bExpr);
+        const bool fUntyped = isUnsuffixedIntLit(fExpr);
+        TypeId hint = (expected != kErrorType && m_out.types.isInt(expected)) ? expected : kErrorType;
+        TypeId at = kErrorType;
+        TypeId bt = kErrorType;
+        TypeId ft = kErrorType;
+        if (!aUntyped) {
+            at = checkExpr(aExpr, hint);
+            const TypeId h2 = (at != kErrorType && at != kNeverType) ? at : hint;
+            bt = checkExpr(bExpr, h2);
+            ft = checkExpr(fExpr, h2);
+        } else if (!bUntyped) {
+            bt = checkExpr(bExpr, hint);
+            const TypeId h2 = (bt != kErrorType && bt != kNeverType) ? bt : hint;
+            at = checkExpr(aExpr, h2);
+            ft = checkExpr(fExpr, h2);
+        } else if (!fUntyped) {
+            ft = checkExpr(fExpr, hint);
+            const TypeId h2 = (ft != kErrorType && ft != kNeverType) ? ft : hint;
+            at = checkExpr(aExpr, h2);
+            bt = checkExpr(bExpr, h2);
+        } else {
+            at = checkExpr(aExpr, hint);
+            const TypeId h2 = (at != kErrorType && at != kNeverType) ? at : hint;
+            bt = checkExpr(bExpr, h2);
+            ft = checkExpr(fExpr, h2);
+        }
+        if (at == kNeverType || bt == kNeverType || ft == kNeverType) {
+            setNode(id, kNeverType, isRem ? TargetKind::BuiltinRemOr : TargetKind::BuiltinDivOr, kErrorType);
+            return kNeverType;
+        }
+        const TypeId ty = (at != kErrorType) ? at : ((bt != kErrorType) ? bt : ft);
+        if (ty == kErrorType) {
+            return kErrorType;
+        }
+        if (!m_out.types.isInt(ty)) {
+            m_diags.error("E_SEMA_TYPE_MISMATCH", m_ast.spans[id],
+                          "'" + std::string(fnName) + "' requires integer operands, got '"
+                              + m_out.types.format(ty, m_strings) + "'");
+            return kErrorType;
+        }
+        checkAssignable(ty, bt, m_ast.spans[bArg], std::string("'") + fnName + "' divisor");
+        checkAssignable(ty, ft, m_ast.spans[fArg], std::string("'") + fnName + "' fallback");
+        setNode(id, ty, isRem ? TargetKind::BuiltinRemOr : TargetKind::BuiltinDivOr, ty);
+        return ty;
+    }
+
+    bool isKernelLocalTypeAllowed(TypeId ty) const
+    {
+        if (ty == kErrorType || ty == kNeverType || ty == kUnitType || ty == kBoolType || ty == kU32Type
+            || ty == kI32Type || ty == kF32Type || ty == kUSizeType) {
+            return true;
+        }
+        const TypeKind k = m_out.types.kindOf(ty);
+        if (k == TypeKind::Distinct) {
+            return isKernelLocalTypeAllowed(m_out.types.distinctInfo(ty).underlying);
+        }
+        if (k == TypeKind::SimdVec) {
+            const auto& sv = m_out.types.simdVecInfo(ty);
+            if (sv.elem == kU32Type && sv.lanes == 3U) {
+                return true;
+            }
+            return m_out.types.isKernelGpuLegalType(ty);
+        }
+        if (k == TypeKind::ViewSlice) {
+            const TypeId elem = m_out.types.viewSliceInfo(ty).elem;
+            return m_out.types.isZeroValid(elem) && m_out.types.isKernelGpuLegalType(elem);
+        }
+        if (k == TypeKind::Array || k == TypeKind::Struct) {
+            return m_out.types.isZeroValid(ty) && m_out.types.isKernelGpuLegalType(ty);
+        }
+        return false;
+    }
+
+    void checkKernelLocalType(TypeId ty, Span sp)
+    {
+        if (!m_inKernel || isKernelLocalTypeAllowed(ty)) {
+            return;
+        }
+        m_diags.error("E_SEMA_KERNEL_ILLEGAL_TYPE", sp,
+                      "'@kernel' functions forbid local type '" + m_out.types.format(ty, m_strings) + "'");
+    }
+
+    static bool isKernelAllowedCallTarget(TargetKind tk)
+    {
+        switch (tk) {
+        case TargetKind::None:
+        case TargetKind::SliceLen:
+        case TargetKind::BuiltinDivOr:
+        case TargetKind::BuiltinRemOr:
+        case TargetKind::FloatFma:
+        case TargetKind::FloatMin:
+        case TargetKind::FloatMax:
+        case TargetKind::FloatSqrt:
+        case TargetKind::SimdNew:
+        case TargetKind::SimdSplat:
+        case TargetKind::SimdMin:
+        case TargetKind::SimdMax:
+        case TargetKind::SimdAbs:
+        case TargetKind::SimdDot:
+        case TargetKind::SimdFma:
+        case TargetKind::SimdSum:
+        case TargetKind::BuiltinCastFrom:
+        case TargetKind::BuiltinCastTrunc:
+        case TargetKind::BuiltinCastSat:
+        case TargetKind::BuiltinBitcast:
+        case TargetKind::BuiltinSizeOf:
+        case TargetKind::BuiltinAlignOf:
+        case TargetKind::BuiltinOffsetOf:
+        case TargetKind::BuiltinStaticAssert:
+        case TargetKind::DistinctNew:
+        case TargetKind::DistinctRaw:
+            return true;
+        default:
+            return false;
+        }
+    }
+
+    void validateKernelCallResult(NodeId id, TypeId resTy)
+    {
+        const TargetKind tk = m_out.nodeTargetKinds[id];
+        if (!isKernelAllowedCallTarget(tk)) {
+            m_diags.error("E_SEMA_KERNEL_UNSUPPORTED_CALL", m_ast.spans[id],
+                          "'@kernel' functions forbid this function or builtin call");
+            return;
+        }
+        if (tk != TargetKind::None) {
+            checkKernelLocalType(resTy, m_ast.spans[id]);
+        }
+    }
+
+    TypeId checkKernelDispatchCpuCall(NodeId id, uint32_t argStart, uint32_t argCount)
+    {
+        if (argCount < 3U) {
+            m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[id],
+                          "'Kernel.dispatch_cpu' requires kernel, grid tuple '(gx, gy, gz)' and buffer arguments");
+            for (uint32_t i = 0; i < argCount; ++i) {
+                (void)checkExpr(m_ast.a[listItem(argStart, i)], kErrorType);
+            }
+            return kUnitType;
+        }
+        const NodeId kArg = listItem(argStart, 0);
+        if ((m_ast.flags[kArg] & kFlagInout) != 0) {
+            m_diags.error("E_SEMA_INOUT_UNEXPECTED", m_ast.spans[kArg],
+                          "kernel argument to 'Kernel.dispatch_cpu' must not be marked 'inout'");
+        }
+        const uint32_t fnIdx = resolveKernelExprFnIdx(m_ast.a[kArg], /*reportErrors=*/true);
+        const TypeId gridTy = m_out.types.internTuple({kU32Type, kU32Type, kU32Type});
+        const NodeId gridArg = listItem(argStart, 1);
+        std::unordered_set<uint32_t> mutRoots;
+        std::unordered_set<uint32_t> readRoots;
+        const TypeId actualGridTy = checkTrackedValueArg(gridArg, gridTy, "Kernel.dispatch_cpu", mutRoots, readRoots);
+        checkAssignable(gridTy, actualGridTy, m_ast.spans[gridArg], "'Kernel.dispatch_cpu' grid dimensions");
+        if (fnIdx == std::numeric_limits<uint32_t>::max()) {
+            for (uint32_t i = 2U; i < argCount; ++i) {
+                (void)checkExpr(m_ast.a[listItem(argStart, i)], kErrorType);
+            }
+            return kUnitType;
+        }
+        const uint32_t kIdx = m_out.fns[fnIdx].kernelIdx;
+        const KernelInfo ki = m_out.kernels[kIdx];
+        const auto fnParams = m_out.fns[fnIdx].params;
+        std::vector<KernelParamBinding> expectedBinds;
+        for (const auto& b : ki.bindings) {
+            if (b.kind == KernelParamBinding::Kind::PushConstant || b.kind == KernelParamBinding::Kind::StorageRead
+                || b.kind == KernelParamBinding::Kind::StorageReadWrite) {
+                expectedBinds.push_back(b);
+            }
+        }
+        const uint32_t expectedTotal = 2U + static_cast<uint32_t>(expectedBinds.size());
+        if (argCount != expectedTotal) {
+            m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[id],
+                          "'Kernel.dispatch_cpu' expects " + std::to_string(expectedTotal) + " arguments for kernel '"
+                              + std::string(m_strings.view(m_out.fns[fnIdx].name)) + "', got "
+                              + std::to_string(argCount));
+            for (uint32_t i = 2U; i < argCount; ++i) {
+                (void)checkExpr(m_ast.a[listItem(argStart, i)], kErrorType);
+            }
+            return kUnitType;
+        }
+        bool diverged = (actualGridTy == kNeverType);
+        for (size_t bi = 0; bi < expectedBinds.size(); ++bi) {
+            const NodeId argNode = listItem(argStart, 2U + static_cast<uint32_t>(bi));
+            const NodeId argExpr = m_ast.a[argNode];
+            const TypeId paramTy = fnParams[expectedBinds[bi].paramIdx].type;
+            const auto prevMut = mutRoots;
+            const auto prevRead = readRoots;
+            const size_t errsBefore = m_diags.diagnostics().size();
+            const TypeId at = checkTrackedValueArg(argNode, paramTy, "Kernel.dispatch_cpu", mutRoots, readRoots);
+            if (at == kNeverType) {
+                diverged = true;
+            }
+            if (expectedBinds[bi].kind == KernelParamBinding::Kind::StorageReadWrite) {
+                const uint32_t sliceRoot = rootLocalOf(argExpr);
+                if (sliceRoot != 0 && m_out.types.kindOf(m_out.locals[sliceRoot].type) == TypeKind::ViewSlice) {
+                    const bool hadConflict = (m_diags.diagnostics().size() > errsBefore);
+                    if (!hadConflict && (prevMut.contains(sliceRoot) || prevRead.contains(sliceRoot))) {
+                        m_diags.error("E_SEMA_ALIAS_CONFLICT", m_ast.spans[argNode],
+                                      "conflicting mutable slice '"
+                                          + std::string(m_strings.view(m_out.locals[sliceRoot].name))
+                                          + "' in 'Kernel.dispatch_cpu'");
+                    }
+                    readRoots.erase(sliceRoot);
+                    mutRoots.insert(sliceRoot);
+                }
+            }
+            checkAssignable(paramTy, at, m_ast.spans[argNode], "'Kernel.dispatch_cpu' argument");
+        }
+        const TypeId res = diverged ? kNeverType : kUnitType;
+        setNode(id, res, TargetKind::KernelDispatchCpu, kIdx);
+        return res;
+    }
+
+    TypeId checkKernelSpirvCall(NodeId id, uint32_t argStart, uint32_t argCount)
+    {
+        const TypeId retTy = m_out.types.internViewSlice(kU32Type, /*isMut=*/false);
+        if (argCount != 1U) {
+            m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[id], "'Kernel.spirv' takes 1 kernel argument");
+            for (uint32_t i = 0; i < argCount; ++i) {
+                (void)checkExpr(m_ast.a[listItem(argStart, i)], kErrorType);
+            }
+            return retTy;
+        }
+        const NodeId kArg = listItem(argStart, 0);
+        if ((m_ast.flags[kArg] & kFlagInout) != 0) {
+            m_diags.error("E_SEMA_INOUT_UNEXPECTED", m_ast.spans[kArg],
+                          "kernel argument to 'Kernel.spirv' must not be marked 'inout'");
+        }
+        const uint32_t fnIdx = resolveKernelExprFnIdx(m_ast.a[kArg], /*reportErrors=*/true);
+        if (fnIdx == std::numeric_limits<uint32_t>::max()) {
+            return retTy;
+        }
+        const uint32_t kIdx = m_out.fns[fnIdx].kernelIdx;
+        setNode(id, retTy, TargetKind::KernelSpirv, kIdx);
+        return retTy;
     }
 
     void parseStructLayoutAttrs(NodeId decl, StructInfo& info, bool reportErrors)
@@ -5792,6 +6598,11 @@ private:
                 setNode(node, prim);
                 return prim;
             }
+            if (name == "Kernel.Push") {
+                const TypeId pt = resolveKernelPushType(node, argStart, argCount, /*reportErrors=*/true);
+                setNode(node, pt, TargetKind::TypeName, pt);
+                return pt;
+            }
             if (name == "vec") {
                 const TypeId vt = resolveSimdVecType(node, argStart, argCount, /*reportErrors=*/true);
                 setNode(node, vt);
@@ -6188,6 +6999,7 @@ private:
     void checkFnBody(uint32_t fnIdx)
     {
         m_curFnIdx = fnIdx;
+        m_inKernel = m_out.fns[fnIdx].isKernel;
         m_curReturnType = m_out.fns[fnIdx].returnType;
         m_curFailTypes = m_out.fns[fnIdx].failTypes;
         m_curErrorType = m_out.fns[fnIdx].errorType;
@@ -6248,6 +7060,7 @@ private:
         }
         popScope(m_ast.spans[body], /*checkNormalExit=*/bodyTy != kNeverType);
         m_curFnIdx = std::numeric_limits<uint32_t>::max();
+        m_inKernel = false;
         m_curFailTypes.clear();
         m_curErrorType = kErrorType;
         m_activeCaps.clear();
@@ -6423,6 +7236,9 @@ private:
                 checkAssignable(annot, initTy, m_ast.spans[init], "'let' binding");
             }
             const TypeId bindTy = (annot != kErrorType) ? annot : initTy;
+            if (m_inKernel) {
+                checkKernelLocalType(bindTy, m_ast.spans[st]);
+            }
             consumeValueIfAffine(init);
             bindPattern(pat, bindTy, false);
             if (const auto bit = m_nodeBorrowOrigins.find(init); bit != m_nodeBorrowOrigins.end()) {
@@ -6454,6 +7270,9 @@ private:
                 checkAssignable(annot, initTy, m_ast.spans[init], "'var' binding");
             }
             const TypeId bindTy = (annot != kErrorType) ? annot : initTy;
+            if (m_inKernel) {
+                checkKernelLocalType(bindTy, m_ast.spans[st]);
+            }
             consumeValueIfAffine(init);
             const uint32_t lid = addLocal(name, bindTy, m_ast.spans[st], true, false, false);
             if (const auto bit = m_nodeBorrowOrigins.find(init); bit != m_nodeBorrowOrigins.end()) {
@@ -6603,6 +7422,10 @@ private:
         }
         case NodeKind::DeferStmt:
         case NodeKind::ErrDeferStmt: {
+            if (m_inKernel) {
+                m_diags.error("E_SEMA_KERNEL_UNSUPPORTED", m_ast.spans[st],
+                              "'@kernel' functions forbid 'defer' and 'errdefer' statements");
+            }
             const bool isErrOnly = (m_ast.kinds[st] == NodeKind::ErrDeferStmt);
             const size_t outerLocalLimit = m_out.locals.size();
             const std::vector<bool> savedMoved = m_moved;
@@ -6661,6 +7484,10 @@ private:
             return kUnitType;
         }
         case NodeKind::WithStmt: {
+            if (m_inKernel) {
+                m_diags.error("E_SEMA_KERNEL_UNSUPPORTED", m_ast.spans[st],
+                              "'@kernel' functions forbid 'with' capability blocks");
+            }
             const uint32_t bs = m_ast.a[st];
             const uint32_t bc = m_ast.b[st];
             const NodeId body = m_ast.c[st];
@@ -6773,6 +7600,10 @@ private:
             return resTy;
         }
         case NodeKind::ScopeStmt: {
+            if (m_inKernel) {
+                m_diags.error("E_SEMA_KERNEL_UNSUPPORTED", m_ast.spans[st],
+                              "'@kernel' functions forbid 'scope' blocks");
+            }
             checkNeedsSatisfied({kCapTasks}, m_ast.spans[st], "scope");
             m_out.usesConcurrency = true;
             const SymId handleName = m_ast.names[st];
@@ -6805,6 +7636,10 @@ private:
             return resTy;
         }
         case NodeKind::WeakStmt: {
+            if (m_inKernel) {
+                m_diags.error("E_SEMA_KERNEL_UNSUPPORTED", m_ast.spans[st],
+                              "'@kernel' functions forbid 'weak_section' blocks");
+            }
             m_out.usesConcurrency = true;
             const SymId dataName = m_ast.names[st];
             const NodeId lockExpr = m_ast.a[st];
@@ -7016,6 +7851,9 @@ private:
             uint32_t iterInoutGuardRoot = 0;
             if (iter != kInvalidNode && m_ast.kinds[iter] == NodeKind::RangeExpr) {
                 elemTy = checkRangeExpr(iter);
+                if (m_inKernel) {
+                    checkKernelLocalType(elemTy, m_ast.spans[iter]);
+                }
                 if (elemTy == kNeverType) {
                     iterDiverged = true;
                 }
@@ -7023,6 +7861,10 @@ private:
                     m_diags.error("E_SEMA_NOT_ITERABLE", m_ast.spans[iter], "'for inout' cannot iterate over a range");
                 }
             } else {
+                if (m_inKernel) {
+                    m_diags.error("E_SEMA_KERNEL_UNSUPPORTED", m_ast.spans[st],
+                                  "'@kernel' functions forbid non-range 'for' loops");
+                }
                 const TypeId iterTy = checkExpr(iter, kErrorType);
                 if (iterTy == kNeverType) {
                     iterDiverged = true;
@@ -7698,6 +8540,13 @@ private:
             if ((allowFnValue || m_out.types.kindOf(expected) == TypeKind::FnType)
                 && curMod().fnByName.contains(name)) {
                 const uint32_t fnIdx = curMod().fnByName.at(name);
+                if (m_out.fns[fnIdx].isKernel) {
+                    m_diags.error("E_SEMA_KERNEL_DIRECT_CALL", m_ast.spans[id],
+                                  "cannot use '@kernel' function '" + std::string(m_strings.view(name))
+                                      + "' as a function value",
+                                  "invoke kernels through Kernel.dispatch_cpu or inspect SPIR-V via Kernel.spirv");
+                    return kErrorType;
+                }
                 if (!m_out.fns[fnIdx].hasBody && !m_out.fns[fnIdx].isExternC) {
                     m_diags.error("E_SEMA_EXTERN_FN_UNSUPPORTED", m_ast.spans[id],
                                   "function '" + std::string(m_strings.view(name)) + "' has no body");
@@ -7715,7 +8564,8 @@ private:
                 || sv == "Slice" || sv == "ErrorTrace" || sv == "vec" || sv == "Atomic" || sv == "WeakLock"
                 || sv == "Scope" || sv == "Task" || sv == "CPtr" || sv == "CError" || sv == "CppError" || sv == "Vec"
                 || sv == "String" || sv == "BumpArena" || sv == "TempVec" || sv == "TempStr" || sv == "Id"
-                || sv == "fmt" || lookupBuiltinCap(sv) != kInvalidCap || resolveBuiltinTypeName(sv) != kErrorType) {
+                || sv == "fmt" || sv == "Kernel" || lookupBuiltinCap(sv) != kInvalidCap
+                || resolveBuiltinTypeName(sv) != kErrorType) {
                 m_diags.error("E_SEMA_NOT_A_VALUE", m_ast.spans[id],
                               "'" + std::string(sv) + "' is a type, module or function, not a value");
                 return kErrorType;
@@ -7784,6 +8634,15 @@ private:
                                   "trapping unary '-' is forbidden on integer SIMD vector '"
                                       + m_out.types.format(ot, m_strings) + "'",
                                   "use wrapping `-%` or saturating `-|` subtraction from a zero vector");
+                    return kErrorType;
+                }
+                const bool isNegIntLit = (m_ast.kinds[operand] == NodeKind::LiteralExpr
+                                          && static_cast<TokenKind>(m_ast.c[operand]) == TokenKind::IntLit);
+                if (m_inKernel && m_out.types.isSignedInt(ot) && !isNegIntLit) {
+                    m_diags.error("E_SEMA_KERNEL_TRAPPING_OP", m_ast.spans[id],
+                                  "'@kernel' functions forbid trapping unary '-' on integer '"
+                                      + m_out.types.format(ot, m_strings) + "'",
+                                  "use '0 -% x' or '0 -| x' instead");
                     return kErrorType;
                 }
                 if (!m_out.types.isSignedInt(ot) && !m_out.types.isFloat(ot)) {
@@ -8298,8 +9157,13 @@ private:
             setNode(id, tid);
             return tid;
         }
-        case NodeKind::StructLitExpr:
-            return checkStructLit(id, expected);
+        case NodeKind::StructLitExpr: {
+            const TypeId stTy = checkStructLit(id, expected);
+            if (m_inKernel) {
+                checkKernelLocalType(stTy, m_ast.spans[id]);
+            }
+            return stTy;
+        }
         case NodeKind::FieldExpr:
             return checkFieldExpr(id, expected, forPlaceWrite, allowTableColAccess, allowTempTableCol, allowFnValue);
         case NodeKind::TupleIndexExpr: {
@@ -8360,7 +9224,9 @@ private:
                               "cannot mutate '" + std::string(m_strings.view(m_out.locals[baseRoot].name))
                                   + "' while indexing it");
             }
-            checkAssignable(kUSizeType, it, m_ast.spans[idxNode], "index expression");
+            if (!(m_inKernel && it == kU32Type)) {
+                checkAssignable(kUSizeType, it, m_ast.spans[idxNode], "index expression");
+            }
             if (bt == kNeverType) {
                 setNode(id, kNeverType);
                 return kNeverType;
@@ -8401,11 +9267,20 @@ private:
             }
             return elemTy;
         }
-        case NodeKind::CallExpr:
-            return checkCallExpr(id, expected, allowFallible);
+        case NodeKind::CallExpr: {
+            const TypeId resTy = checkCallExpr(id, expected, allowFallible);
+            if (m_inKernel) {
+                validateKernelCallResult(id, resTy);
+            }
+            return resTy;
+        }
         case NodeKind::LambdaExpr:
             return checkLambdaExpr(id, expected, partialFnHint);
         case NodeKind::TrustExpr: {
+            if (m_inKernel) {
+                m_diags.error("E_SEMA_KERNEL_UNSUPPORTED", m_ast.spans[id],
+                              "'@kernel' functions forbid 'trust' blocks");
+            }
             const SymId reasonSym = m_ast.names[id];
             std::string reason;
             bool reasonValid = (reasonSym != kInvalidSym && unquoteStringLit(m_strings.view(reasonSym), reason));
@@ -8647,6 +9522,14 @@ private:
                                   "ordered comparison requires numeric operands, got '"
                                       + m_out.types.format(checkTy, m_strings) + "'");
                 }
+            } else if (m_inKernel && m_out.types.isInt(checkTy)
+                       && (op == TokenKind::Plus || op == TokenKind::Minus || op == TokenKind::Star
+                           || op == TokenKind::Slash || op == TokenKind::Percent)) {
+                m_diags.error("E_SEMA_KERNEL_TRAPPING_OP", m_ast.spans[id],
+                              "'@kernel' functions forbid trapping integer operator '" + std::string(tokenKindName(op))
+                                  + "'",
+                              "use wrapping '+%', '-%', '*%', saturating '+|', '-|', 'div_or' or 'rem_or'");
+                return kErrorType;
             } else if (isBit || isWrapOrSat || op == TokenKind::Percent) {
                 const bool isBitflagsEnum = (isBit && m_out.types.kindOf(checkTy) == TypeKind::Enum
                                              && m_out.types.enumInfo(checkTy).isBitflags);
@@ -8865,6 +9748,10 @@ private:
 
     TypeId checkLambdaExpr(NodeId id, TypeId expected, const FnTypeInfo* partialHint)
     {
+        if (m_inKernel) {
+            m_diags.error("E_SEMA_KERNEL_CLOSURE", m_ast.spans[id], "'@kernel' functions forbid closures");
+            return kErrorType;
+        }
         const uint32_t lf = m_ast.flags[id];
         if ((lf & kFlagOwn) != 0) {
             m_diags.error("E_SEMA_UNSUPPORTED", m_ast.spans[id], "escaping 'own' heap closures are not yet supported");
@@ -9284,6 +10171,13 @@ private:
         const NodeId base = m_ast.c[id];
         const uint32_t argStart = m_ast.a[id];
         const uint32_t argCount = m_ast.b[id];
+        if (base != kInvalidNode && m_ast.kinds[base] == NodeKind::FieldExpr) {
+            const NodeId q = m_ast.a[base];
+            if (q != kInvalidNode && m_ast.kinds[q] == NodeKind::IdentExpr && m_strings.view(m_ast.names[q]) == "Kernel"
+                && m_strings.view(m_ast.names[base]) == "Push") {
+                return resolveKernelPushType(id, argStart, argCount, reportErrors);
+            }
+        }
         if (base != kInvalidNode && m_ast.kinds[base] == NodeKind::IdentExpr) {
             const SymId bsym = m_ast.names[base];
             const std::string_view bname = m_strings.view(bsym);
@@ -9804,6 +10698,12 @@ private:
                 if ((allowFnValue || m_out.types.kindOf(expected) == TypeKind::FnType)
                     && targetEnv.fnByName.contains(field)) {
                     const uint32_t fnIdx = targetEnv.fnByName.at(field);
+                    if (m_out.fns[fnIdx].isKernel) {
+                        m_diags.error("E_SEMA_KERNEL_DIRECT_CALL", m_ast.spans[id],
+                                      "cannot use '@kernel' function '" + std::string(fname) + "' as a function value",
+                                      "invoke kernels through Kernel.dispatch_cpu or inspect SPIR-V via Kernel.spirv");
+                        return kErrorType;
+                    }
                     if (targetModId != m_curMod && !m_out.fns[fnIdx].isPub) {
                         m_diags.error("E_SEMA_PRIVATE_ITEM", m_ast.spans[id],
                                       "function '" + std::string(fname) + "' in module '" + targetEnv.pathStr
@@ -12955,6 +13855,9 @@ private:
             && lookupLocal(m_ast.names[callee]) == 0) {
             const SymId name = m_ast.names[callee];
             const std::string_view sv = m_strings.view(name);
+            if (sv == "div_or" || sv == "rem_or") {
+                return checkDivOrRemOrCall(id, sv == "rem_or", s, c, expected);
+            }
             if (sv == "assert") {
                 if (c != 1) {
                     m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[id], "'assert' takes 1 argument");
@@ -12979,6 +13882,20 @@ private:
             }
             if (const auto fit = curMod().fnByName.find(name); fit != curMod().fnByName.end()) {
                 const uint32_t fnIdx = fit->second;
+                if (m_out.fns[fnIdx].isKernel) {
+                    if (m_inKernel && fnIdx == m_curFnIdx) {
+                        m_diags.error("E_SEMA_KERNEL_RECURSION", m_ast.spans[callee],
+                                      "'@kernel' function '" + std::string(sv) + "' forbids recursion");
+                    } else {
+                        m_diags.error("E_SEMA_KERNEL_DIRECT_CALL", m_ast.spans[callee],
+                                      "cannot call '@kernel' function '" + std::string(sv) + "' directly",
+                                      "invoke kernels through Kernel.dispatch_cpu or inspect SPIR-V via Kernel.spirv");
+                    }
+                    for (uint32_t i = 0; i < c; ++i) {
+                        (void)checkExpr(m_ast.a[listItem(s, i)], kErrorType);
+                    }
+                    return kErrorType;
+                }
                 const bool hasBody = m_out.fns[fnIdx].hasBody;
                 const bool isExternC = m_out.fns[fnIdx].isExternC;
                 const TypeId retTy = m_out.fns[fnIdx].returnType;
@@ -12986,6 +13903,21 @@ private:
                 const std::vector<CapId> needsCaps = m_out.fns[fnIdx].needsCaps;
                 const std::vector<TypeId> failTypes = m_out.fns[fnIdx].failTypes;
                 const TypeId errTy = m_out.fns[fnIdx].errorType;
+                if (m_inKernel) {
+                    if (isExternC || m_out.fns[fnIdx].isCppBridge) {
+                        m_diags.error("E_SEMA_KERNEL_UNSUPPORTED", m_ast.spans[callee],
+                                      "cannot call extern function '" + std::string(sv) + "' inside '@kernel'");
+                    }
+                    if (!needsCaps.empty()) {
+                        m_diags.error("E_SEMA_KERNEL_CAP", m_ast.spans[id],
+                                      "cannot call capability-requiring function '" + std::string(sv)
+                                          + "' inside '@kernel'");
+                    }
+                    if (!failTypes.empty()) {
+                        m_diags.error("E_SEMA_KERNEL_FAILS", m_ast.spans[id],
+                                      "cannot call fallible function '" + std::string(sv) + "' inside '@kernel'");
+                    }
+                }
                 if (!hasBody && !isExternC) {
                     m_diags.error("E_SEMA_EXTERN_FN_UNSUPPORTED", m_ast.spans[callee],
                                   "function '" + std::string(sv) + "' has no body");
@@ -13207,6 +14139,14 @@ private:
                     return checkTaskJoinCall(id, s, c, allowFallible);
                 }
 
+                if (qname == "Kernel") {
+                    if (mname == "dispatch_cpu") {
+                        return checkKernelDispatchCpuCall(id, s, c);
+                    }
+                    if (mname == "spirv") {
+                        return checkKernelSpirvCall(id, s, c);
+                    }
+                }
                 if (qname == "Slice") {
                     if (mname == "len") {
                         if (c != 1) {
@@ -13782,6 +14722,37 @@ private:
                         setNode(id, res, TargetKind::BuiltinCastSat, dst);
                         return res;
                     }
+                    if ((primTarget == kF32Type || primTarget == kF64Type)
+                        && (mname == "fma" || mname == "min" || mname == "max" || mname == "sqrt")) {
+                        const uint32_t wantArity = (mname == "fma") ? 3U : ((mname == "sqrt") ? 1U : 2U);
+                        if (c != wantArity) {
+                            m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[id],
+                                          "'" + std::string(qname) + "." + std::string(mname) + "' takes "
+                                              + std::to_string(wantArity)
+                                              + (wantArity == 1U ? " argument" : " arguments"));
+                            for (uint32_t i = 0; i < c; ++i) {
+                                (void)checkExpr(m_ast.a[listItem(s, i)], primTarget);
+                            }
+                            return primTarget;
+                        }
+                        bool diverged = false;
+                        for (uint32_t i = 0; i < wantArity; ++i) {
+                            const NodeId arg = listItem(s, i);
+                            const TypeId at = checkExpr(m_ast.a[arg], primTarget);
+                            if (at == kNeverType) {
+                                diverged = true;
+                            }
+                            checkAssignable(primTarget, at, m_ast.spans[arg],
+                                            "'" + std::string(qname) + "." + std::string(mname) + "' argument");
+                        }
+                        const TargetKind ftk = (mname == "fma") ? TargetKind::FloatFma
+                            : (mname == "min")                  ? TargetKind::FloatMin
+                            : (mname == "max")                  ? TargetKind::FloatMax
+                                                                : TargetKind::FloatSqrt;
+                        const TypeId res = diverged ? kNeverType : primTarget;
+                        setNode(id, res, ftk, primTarget);
+                        return res;
+                    }
                 }
 
                 if (qname == "CPtr" && mname == "is_null") {
@@ -13833,6 +14804,16 @@ private:
                     setNode(qual, kUnitType, TargetKind::ModuleAlias, targetModId);
                     if (const auto fit = targetEnv.fnByName.find(member); fit != targetEnv.fnByName.end()) {
                         const uint32_t fnIdx = fit->second;
+                        if (m_out.fns[fnIdx].isKernel) {
+                            m_diags.error("E_SEMA_KERNEL_DIRECT_CALL", m_ast.spans[callee],
+                                          "cannot call '@kernel' function '" + std::string(mname) + "' directly",
+                                          "invoke kernels through Kernel.dispatch_cpu or inspect SPIR-V via "
+                                          "Kernel.spirv");
+                            for (uint32_t i = 0; i < c; ++i) {
+                                (void)checkExpr(m_ast.a[listItem(s, i)], kErrorType);
+                            }
+                            return kErrorType;
+                        }
                         const bool isPub = m_out.fns[fnIdx].isPub;
                         const bool hasBody = m_out.fns[fnIdx].hasBody;
                         const bool isExternC = m_out.fns[fnIdx].isExternC;
@@ -13841,6 +14822,23 @@ private:
                         const std::vector<CapId> needsCaps = m_out.fns[fnIdx].needsCaps;
                         const std::vector<TypeId> failTypes = m_out.fns[fnIdx].failTypes;
                         const TypeId errTy = m_out.fns[fnIdx].errorType;
+                        if (m_inKernel) {
+                            if (isExternC || m_out.fns[fnIdx].isCppBridge) {
+                                m_diags.error("E_SEMA_KERNEL_UNSUPPORTED", m_ast.spans[callee],
+                                              "cannot call extern function '" + std::string(mname)
+                                                  + "' inside '@kernel'");
+                            }
+                            if (!needsCaps.empty()) {
+                                m_diags.error("E_SEMA_KERNEL_CAP", m_ast.spans[id],
+                                              "cannot call capability-requiring function '" + std::string(mname)
+                                                  + "' inside '@kernel'");
+                            }
+                            if (!failTypes.empty()) {
+                                m_diags.error("E_SEMA_KERNEL_FAILS", m_ast.spans[id],
+                                              "cannot call fallible function '" + std::string(mname)
+                                                  + "' inside '@kernel'");
+                            }
+                        }
                         if (targetModId != m_curMod && !isPub) {
                             m_diags.error("E_SEMA_PRIVATE_ITEM", m_ast.spans[callee],
                                           "function '" + std::string(mname) + "' in module '" + targetEnv.pathStr

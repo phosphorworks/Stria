@@ -385,6 +385,7 @@ public:
     StructLayout structLayoutOf(TypeId id) const;
     uint64_t packedBitWidthOf(TypeId id) const;
     bool isGpuLegalType(TypeId id, StructLayoutKind layoutKind, std::string* reasonOut = nullptr) const;
+    bool isKernelGpuLegalType(TypeId id, std::string* reasonOut = nullptr) const;
     uint64_t abiHashOf(TypeId id, const StringPool& strings) const;
     bool satisfiesBound(TypeId id, std::string_view boundName) const;
 
