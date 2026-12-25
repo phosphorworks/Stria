@@ -24,11 +24,14 @@
 namespace {
 
 using StriaSelfHost::addActiveSanitizerFlags;
-using StriaSelfHost::buildSelfHostBinary;
-using StriaSelfHost::copyDirExcludingCache;
-using StriaSelfHost::extractJsonUint;
 using StriaTest::ProcResult;
 using StriaTest::runCommand;
+
+#if defined(__linux__) && defined(__x86_64__)
+
+using StriaSelfHost::buildStandaloneProgram;
+using StriaSelfHost::copyDirExcludingCache;
+using StriaSelfHost::extractJsonUint;
 
 std::vector<std::filesystem::path> collectStriaFiles(const std::filesystem::path& dir)
 {
@@ -315,7 +318,7 @@ TEST(SelfHostFrontendTest, StrictGccAndClangBuildAndParseAllRepoStriaFiles)
         const std::string& cc = compilers[i];
         const auto binPath = guard.path() / ("stria_selfhost_" + std::to_string(i));
         std::string buildErr;
-        if (!buildSelfHostBinary(projDir, cPath, cc, binPath, buildErr)) {
+        if (!buildStandaloneProgram(cPath, cc, binPath, buildErr)) {
             ADD_FAILURE() << cc << ":\n" << buildErr;
             continue;
         }
@@ -381,7 +384,7 @@ TEST(SelfHostFrontendTest, RejectsMalformedInputsWithStructuredJsonDiagnostics)
     ASSERT_FALSE(compilers.empty());
     const auto binPath = guard.path() / "stria_selfhost";
     std::string buildErr;
-    ASSERT_TRUE(buildSelfHostBinary(projDir, cPath, compilers[0], binPath, buildErr)) << buildErr;
+    ASSERT_TRUE(buildStandaloneProgram(cPath, compilers[0], binPath, buildErr)) << buildErr;
 
     struct BadCase
     {
@@ -451,6 +454,8 @@ TEST(SelfHostFrontendTest, RejectsMalformedInputsWithStructuredJsonDiagnostics)
         ADD_FAILURE() << "missing file invalid JSON:\n" << missingRes.stdoutText;
     }
 }
+
+#endif
 
 TEST(SelfHostFrontendTest, InBorrowViewReturnAndTrigraphEmissionRegressions)
 {

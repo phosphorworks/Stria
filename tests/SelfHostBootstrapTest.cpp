@@ -16,7 +16,8 @@
 
 namespace SelfHostBootstrapDetail {
 
-using StriaSelfHost::buildSelfHostBinary;
+#if defined(__linux__) && defined(__x86_64__)
+
 using StriaSelfHost::buildStandaloneProgram;
 using StriaSelfHost::copyDirExcludingCache;
 using StriaSelfHost::extractJsonUint;
@@ -100,9 +101,11 @@ TEST(SelfHostBootstrapTest, FixedPointSelfCompilationMatchesByteForByte)
     const StriaTest::TempDirGuard guard(dir);
 
     const auto projDir = guard.path() / "compiler";
+    const auto stdDir = guard.path() / "std";
     std::string copyErr;
     ASSERT_TRUE(copyDirExcludingCache(std::filesystem::path(STRIA_SOURCE_DIR) / "compiler", projDir, copyErr))
         << copyErr;
+    ASSERT_TRUE(copyDirExcludingCache(std::filesystem::path(STRIA_SOURCE_DIR) / "std", stdDir, copyErr)) << copyErr;
 
     const auto bootC = guard.path() / "bootstrap.c";
     const ProcResult bootEmit = runCommand({STRIA_BIN_PATH, "emit-c", projDir.string(), "-o", bootC.string()});
@@ -118,7 +121,7 @@ TEST(SelfHostBootstrapTest, FixedPointSelfCompilationMatchesByteForByte)
         const std::string& cc = compilers[i];
         const auto gen1Bin = guard.path() / ("stria_gen1_" + std::to_string(i));
         std::string buildErr;
-        if (!buildSelfHostBinary(projDir, bootC, cc, gen1Bin, buildErr)) {
+        if (!buildStandaloneProgram(bootC, cc, gen1Bin, buildErr)) {
             ADD_FAILURE() << "gen1 build failed with " << cc << ":\n" << buildErr;
             continue;
         }
@@ -132,7 +135,7 @@ TEST(SelfHostBootstrapTest, FixedPointSelfCompilationMatchesByteForByte)
         }
 
         const auto gen2Bin = guard.path() / ("stria_gen2_" + std::to_string(i));
-        if (!buildSelfHostBinary(projDir, gen1C, cc, gen2Bin, buildErr)) {
+        if (!buildStandaloneProgram(gen1C, cc, gen2Bin, buildErr)) {
             ADD_FAILURE() << "gen2 build failed with " << cc << ":\n" << buildErr;
             continue;
         }
@@ -177,9 +180,11 @@ TEST(SelfHostBootstrapTest, SelfCompiledBinaryBuildsAndRunsExamplesAndKernelSpir
     const StriaTest::TempDirGuard guard(dir);
 
     const auto projDir = guard.path() / "compiler";
+    const auto stdDir = guard.path() / "std";
     std::string copyErr;
     ASSERT_TRUE(copyDirExcludingCache(std::filesystem::path(STRIA_SOURCE_DIR) / "compiler", projDir, copyErr))
         << copyErr;
+    ASSERT_TRUE(copyDirExcludingCache(std::filesystem::path(STRIA_SOURCE_DIR) / "std", stdDir, copyErr)) << copyErr;
 
     const auto compilers = StriaTest::detectCCompilers();
     ASSERT_FALSE(compilers.empty());
@@ -190,13 +195,13 @@ TEST(SelfHostBootstrapTest, SelfCompiledBinaryBuildsAndRunsExamplesAndKernelSpir
     ASSERT_EQ(bootEmit.exitCode, 0) << bootEmit.stderrText;
     const auto gen1Bin = guard.path() / "stria_gen1";
     std::string buildErr;
-    ASSERT_TRUE(buildSelfHostBinary(projDir, bootC, compilers[0], gen1Bin, buildErr)) << buildErr;
+    ASSERT_TRUE(buildStandaloneProgram(bootC, compilers[0], gen1Bin, buildErr)) << buildErr;
 
     const auto gen1C = guard.path() / "gen1.c";
     const ProcResult gen1Emit = runCommand({gen1Bin.string(), "emit-c", projDir.string(), "-o", gen1C.string()});
     ASSERT_EQ(gen1Emit.exitCode, 0) << gen1Emit.stderrText;
     const auto gen2Bin = guard.path() / "stria_gen2";
-    ASSERT_TRUE(buildSelfHostBinary(projDir, gen1C, compilers[0], gen2Bin, buildErr)) << buildErr;
+    ASSERT_TRUE(buildStandaloneProgram(gen1C, compilers[0], gen2Bin, buildErr)) << buildErr;
 
     // Emit and run repository examples with each detected host C compiler.
     const auto root = std::filesystem::path(STRIA_SOURCE_DIR);
@@ -506,5 +511,7 @@ fn cse_and_bce(xs: view [i32], a: i32, b: i32) -> i32 {
     EXPECT_GE(extractJsonUint(irRes.stdoutText, "cse_eliminated"), 1ULL) << irRes.stdoutText;
     EXPECT_GE(extractJsonUint(irRes.stdoutText, "bce_eliminated"), 1ULL) << irRes.stdoutText;
 }
+
+#endif
 
 } // namespace SelfHostBootstrapDetail

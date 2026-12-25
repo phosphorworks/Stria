@@ -507,6 +507,8 @@ struct Emitter {
     kernel_spirv_word_counts: Vec[u32],
     coerced_fn_values: Vec[u32],
     in_kernel: bool,
+    library_mode: bool,
+    export_prefix: String,
 }
 
 fn new_emitter() -> Emitter needs Alloc {
@@ -529,6 +531,8 @@ fn new_emitter() -> Emitter needs Alloc {
         kernel_spirv_word_counts: Vec.[u32].new(),
         coerced_fn_values: Vec.[u32].new(),
         in_kernel: false,
+        library_mode: false,
+        export_prefix: String.new(),
     }
 }
 
@@ -3311,7 +3315,24 @@ fn format_signed_const_literal(in tp: types.TypePool, val: i64, ty: u32) -> Stri
     String.fmt("{}", val)
 }
 
+fn is_f64_finite(val: f64) -> bool {
+    let bits = bitcast.[u64](val)
+    (bits & 0x7FF0000000000000u64) != 0x7FF0000000000000u64
+}
+
 fn format_float_const_literal(val: f64, ty: u32) -> String needs Alloc {
+    let bits = bitcast.[u64](val)
+    if (bits & 0x7FF0000000000000u64) == 0x7FF0000000000000u64 {
+        if (bits & 0x000FFFFFFFFFFFFFu64) != 0u64 {
+            if ty == types.TY_F32 { return String.from_str("((float)NAN)") }
+            return String.from_str("((double)NAN)")
+        }
+        let is_neg = (bits & 0x8000000000000000u64) != 0u64
+        if ty == types.TY_F32 {
+            return String.from_str(if is_neg { "((float)(-INFINITY))" } else { "((float)INFINITY)" })
+        }
+        return String.from_str(if is_neg { "((double)(-INFINITY))" } else { "((double)INFINITY)" })
+    }
     var s = String.fmt("{}", val)
     let sv = String.as_str(s)
     if (!str_contains_byte(sv, 46u8)) and (!str_contains_byte(sv, 101u8)) and (!str_contains_byte(sv, 69u8)) {
@@ -3740,10 +3761,12 @@ fn emit_kernel_spirv_data(
 // Function Prototypes, Overlay Wrappers, and Main Entrypoint
 // ============================================================================
 
-fn emit_fn_signature(in sr: sema.SemaResult, in strings: intern.StringInterner, fn_idx: u32, is_proto: bool, inout dst: String) needs Alloc {
+fn emit_fn_signature(in sr: sema.SemaResult, in strings: intern.StringInterner, fn_idx: u32, is_proto: bool, library_mode: bool, inout dst: String) needs Alloc {
     let fi = usize.from(fn_idx)
     let is_exact_kernel = sr.fns[fi].is_kernel and (usize.from(sr.fns[fi].kernel_idx) < Vec.len(sr.kernels)) and (!sr.kernels[usize.from(sr.fns[fi].kernel_idx)].is_fast_gpu)
-    if is_proto {
+    if library_mode {
+        String.push_str(inout dst, "STRIA_MAYBE_UNUSED static ")
+    } else if is_proto {
         String.push_str(inout dst, "extern ")
     }
     if is_exact_kernel {
@@ -3838,7 +3861,8 @@ fn emit_fn_prototypes(inout em: Emitter, in sr: sema.SemaResult, in strings: int
             continue
         }
         if !sr.fns[fi].has_body { continue }
-        emit_fn_signature(sr, strings, u32.trunc(fi), true, inout em.out)
+        let is_lib = em.library_mode
+        emit_fn_signature(sr, strings, u32.trunc(fi), true, is_lib, inout em.out)
         String.push_str(inout em.out, ";\n")
     }
     for li in 0usize..Vec.len(sr.lambdas) {
@@ -3905,7 +3929,8 @@ fn emit_overlay_wrapper_body(inout em: Emitter, in sr: sema.SemaResult, in strin
     let fi = usize.from(fn_idx)
     let wi = usize.from(sr.fns[fi].overlay_wrapper_idx)
     let tfi = usize.from(sr.c_overlay_infos[wi].target_fn_idx)
-    emit_fn_signature(sr, strings, fn_idx, false, inout em.out)
+    let is_lib = em.library_mode
+    emit_fn_signature(sr, strings, fn_idx, false, is_lib, inout em.out)
     String.push_str(inout em.out, " {\n")
     for pi in 0usize..Vec.len(sr.fns[fi].params) {
         let pnm = param_c_name(sr, strings, sr.fns[fi].params[pi].local_id, pi)
@@ -8891,7 +8916,8 @@ fn emit_fn_bodies(
         if is_exact_kernel {
             String.push_str(inout em.out, "#if defined(__clang__)\n#pragma STDC FP_CONTRACT OFF\n#elif defined(__GNUC__)\n#pragma GCC push_options\n#pragma GCC optimize(\"fp-contract=off\")\n#endif\n")
         }
-        emit_fn_signature(sr, strings, u32.trunc(fi), false, inout em.out)
+        let is_lib = em.library_mode
+        emit_fn_signature(sr, strings, u32.trunc(fi), false, is_lib, inout em.out)
         String.push_str(inout em.out, " {\n")
         push_scope(inout em)
         for pi in 0usize..Vec.len(sr.fns[fi].params) {
@@ -9078,6 +9104,791 @@ fn emit_lambda_bodies(
     }
 }
 
+// ============================================================================
+// C / C++23 Library Export and Header Emission
+// ============================================================================
+
+fn sanitize_c_export_prefix(raw: Str) -> String needs Alloc {
+    let n = Slice.len(raw)
+    var tmp = Vec.[u8].with_capacity(n)
+    var prev_us = false
+    for i in 0usize..n {
+        let c = raw[i]
+        let is_alnum = ((c >= 97u8) and (c <= 122u8)) or ((c >= 65u8) and (c <= 90u8)) or ((c >= 48u8) and (c <= 57u8))
+        if is_alnum {
+            Vec.push(inout tmp, c)
+            prev_us = false
+        } else if !prev_us {
+            Vec.push(inout tmp, 95u8)
+            prev_us = true
+        }
+    }
+    var end = Vec.len(tmp)
+    loop {
+        if (end == 0usize) or (tmp[end - 1usize] != 95u8) { break }
+        end = end - 1usize
+    }
+    var start: usize = 0usize
+    var had_leading_us = false
+    loop {
+        if (start >= end) or (tmp[start] != 95u8) { break }
+        had_leading_us = true
+        start = start + 1usize
+    }
+    if start >= end {
+        return String.from_str("stria_lib")
+    }
+    let core_len = end - start
+    let first_is_digit = (tmp[start] >= 48u8) and (tmp[start] <= 57u8)
+    var out = String.with_capacity(core_len + 6usize)
+    if had_leading_us or first_is_digit {
+        String.push_str(inout out, "stria_")
+    }
+    let tmp_view = Vec.as_slice(tmp)
+    String.push_str(inout out, Slice.sub(tmp_view, start, end))
+    out
+}
+
+fn c_export_header_guard(prefix: Str) -> String needs Alloc {
+    let n = Slice.len(prefix)
+    var out = String.with_capacity(n + 8usize)
+    String.push_str(inout out, "STRIA_")
+    for i in 0usize..n {
+        let c = prefix[i]
+        let up = if (c >= 97u8) and (c <= 122u8) { c - 32u8 } else { c }
+        let b = [up]
+        String.push_str(inout out, Slice.as_view(b))
+    }
+    String.push_str(inout out, "_H")
+    out
+}
+
+fn is_c_cpp_keyword(s: Str) -> bool {
+    (s == "alignas") or (s == "alignof") or (s == "and") or (s == "and_eq") or (s == "asm") or (s == "auto") or
+        (s == "bitand") or (s == "bitor") or (s == "bool") or (s == "break") or (s == "case") or (s == "catch") or
+        (s == "char") or (s == "char16_t") or (s == "char32_t") or (s == "char8_t") or (s == "class") or
+        (s == "co_await") or (s == "co_return") or (s == "co_yield") or (s == "compl") or (s == "concept") or
+        (s == "const") or (s == "const_cast") or (s == "consteval") or (s == "constexpr") or (s == "constinit") or
+        (s == "continue") or (s == "decltype") or (s == "default") or (s == "delete") or (s == "do") or
+        (s == "double") or (s == "dynamic_cast") or (s == "else") or (s == "enum") or (s == "explicit") or
+        (s == "export") or (s == "extern") or (s == "false") or (s == "final") or (s == "float") or (s == "for") or
+        (s == "friend") or (s == "goto") or (s == "if") or (s == "inline") or (s == "int") or (s == "long") or
+        (s == "mutable") or (s == "namespace") or (s == "new") or (s == "noexcept") or (s == "not") or
+        (s == "not_eq") or (s == "nullptr") or (s == "operator") or (s == "or") or (s == "or_eq") or
+        (s == "override") or (s == "private") or (s == "protected") or (s == "public") or (s == "register") or
+        (s == "reinterpret_cast") or (s == "requires") or (s == "restrict") or (s == "return") or (s == "short") or
+        (s == "signed") or (s == "sizeof") or (s == "static") or (s == "static_assert") or (s == "static_cast") or
+        (s == "struct") or (s == "switch") or (s == "template") or (s == "this") or (s == "thread_local") or
+        (s == "throw") or (s == "true") or (s == "try") or (s == "typedef") or (s == "typeid") or
+        (s == "typename") or (s == "union") or (s == "unsigned") or (s == "using") or (s == "virtual") or
+        (s == "void") or (s == "volatile") or (s == "wchar_t") or (s == "while") or (s == "xor") or (s == "xor_eq")
+}
+
+fn escape_c_api_ident(raw: Str) -> String needs Alloc {
+    let n = Slice.len(raw)
+    if n == 0usize {
+        return String.from_str("arg")
+    }
+    if (n >= 7usize) and (Slice.sub(raw, 0usize, 7usize) == "_stria_") {
+        return String.fmt("p{}", raw)
+    }
+    if is_c_cpp_keyword(raw) {
+        return String.fmt("{}_", raw)
+    }
+    String.from_str(raw)
+}
+
+struct CApiParamNames {
+    primary: String,
+    secondary: String,
+}
+
+fn vec_contains_str(in items: Vec[String], needle: Str) -> bool {
+    for i in 0usize..Vec.len(items) {
+        if String.as_str(items[i]) == needle { return true }
+    }
+    false
+}
+
+fn alloc_unique_param_name(base: Str, inout used: Vec[String]) -> String needs Alloc {
+    if !vec_contains_str(used, base) {
+        Vec.push(inout used, String.from_str(base))
+        return String.from_str(base)
+    }
+    let bn = Slice.len(base)
+    let sep = if (bn > 0usize) and (base[bn - 1usize] == 95u8) { "" } else { "_" }
+    var n: u32 = 1u32
+    loop {
+        let cand = String.fmt("{}{}{}", base, sep, n)
+        if !vec_contains_str(used, String.as_str(cand)) {
+            Vec.push(inout used, String.from_str(String.as_str(cand)))
+            return cand
+        }
+        n = n + 1u32
+    }
+}
+
+fn compute_c_api_param_names(
+    in sr: sema.SemaResult,
+    in strings: intern.StringInterner,
+    fi: usize,
+) -> Vec[CApiParamNames] needs Alloc {
+    let pn = Vec.len(sr.fns[fi].params)
+    var res = Vec.[CApiParamNames].with_capacity(pn)
+    var used = Vec.[String].new()
+    for pi in 0usize..pn {
+        let p = sr.fns[fi].params[pi]
+        let raw = if (p.name != intern.INVALID_SYM) and (Slice.len(intern.get(strings, p.name)) > 0usize) {
+            String.from_str(intern.get(strings, p.name))
+        } else {
+            String.fmt("arg_{}", pi)
+        }
+        let base = escape_c_api_ident(String.as_str(raw))
+        let k = types.kind_of(sr.types, p.ty)
+        if (k == types.TK_STR) or (k == types.TK_VIEW_SLICE) {
+            let ptr_base = String.fmt("{}_ptr", String.as_str(base))
+            let len_base = String.fmt("{}_len", String.as_str(base))
+            let p1 = alloc_unique_param_name(String.as_str(ptr_base), inout used)
+            let p2 = alloc_unique_param_name(String.as_str(len_base), inout used)
+            Vec.push(inout res, CApiParamNames.{ primary: move p1, secondary: move p2 })
+        } else {
+            let p1 = alloc_unique_param_name(String.as_str(base), inout used)
+            Vec.push(inout res, CApiParamNames.{ primary: move p1, secondary: String.new() })
+        }
+    }
+    res
+}
+
+fn is_c_api_scalar_type(in tp: types.TypePool, tid: u32) -> bool {
+    let k = types.kind_of(tp, tid)
+    (k == types.TK_BOOL) or (k == types.TK_I8) or (k == types.TK_I16) or (k == types.TK_I32) or (k == types.TK_I64) or
+        (k == types.TK_ISIZE) or (k == types.TK_U8) or (k == types.TK_U16) or (k == types.TK_U32) or
+        (k == types.TK_U64) or (k == types.TK_USIZE) or (k == types.TK_F32) or (k == types.TK_F64)
+}
+
+fn is_c_api_struct_candidate(in sr: sema.SemaResult, tid: u32) -> bool {
+    if types.kind_of(sr.types, tid) != types.TK_STRUCT { return false }
+    let p = usize.from(types.payload_of(sr.types, tid))
+    let is_mod = (sr.types.structs[p].decl_node != ast.INVALID_NODE) and (sr.types.structs[p].module_id == sr.entry_module_id)
+    if (!is_mod) or (!sr.types.structs[p].is_pub) or sr.types.structs[p].is_generic_inst or sr.types.structs[p].is_extern_c or
+        sr.types.structs[p].is_union or sr.types.structs[p].is_opaque or sr.types.structs[p].is_linear or
+        sr.types.structs[p].is_view or sr.types.structs[p].is_thread_confined {
+        return false
+    }
+    let lk = sr.types.structs[p].layout_kind
+    if (lk != types.LAYOUT_DEFAULT) and (lk != types.LAYOUT_REPR_C) { return false }
+    if sr.types.structs[p].explicit_align != 0u64 { return false }
+    sr.types.structs[p].is_flat or types.is_plain(sr.types, tid)
+}
+
+fn is_c_api_distinct_candidate(in sr: sema.SemaResult, tid: u32) -> bool {
+    if types.kind_of(sr.types, tid) != types.TK_DISTINCT { return false }
+    let p = usize.from(types.payload_of(sr.types, tid))
+    (sr.types.distincts[p].decl_node != ast.INVALID_NODE) and (sr.types.distincts[p].module_id == sr.entry_module_id) and sr.types.distincts[p].is_pub and (!sr.types.distincts[p].is_generic_inst)
+}
+
+fn is_c_api_value_type_rec(in sr: sema.SemaResult, tid: u32, allow_array: bool, depth: u32) -> bool {
+    if depth >= 64u32 { return false }
+    if is_c_api_scalar_type(sr.types, tid) { return true }
+    let k = types.kind_of(sr.types, tid)
+    if k == types.TK_ARRAY {
+        if !allow_array { return false }
+        let p = usize.from(types.payload_of(sr.types, tid))
+        if sr.types.arrays[p].length == 0u64 { return false }
+        return is_c_api_value_type_rec(sr, sr.types.arrays[p].elem, true, depth + 1u32)
+    }
+    if k == types.TK_DISTINCT {
+        if !is_c_api_distinct_candidate(sr, tid) { return false }
+        let p = usize.from(types.payload_of(sr.types, tid))
+        return is_c_api_value_type_rec(sr, sr.types.distincts[p].underlying, false, depth + 1u32)
+    }
+    if k == types.TK_STRUCT {
+        if !is_c_api_struct_candidate(sr, tid) { return false }
+        let p = usize.from(types.payload_of(sr.types, tid))
+        for i in 0usize..Vec.len(sr.types.structs[p].fields) {
+            if !is_c_api_value_type_rec(sr, sr.types.structs[p].fields[i].ty, true, depth + 1u32) {
+                return false
+            }
+        }
+        return true
+    }
+    false
+}
+
+fn slice_contains_u32(xs: view [u32], val: u32) -> bool {
+    for i in 0usize..Slice.len(xs) {
+        if xs[i] == val { return true }
+    }
+    false
+}
+
+fn visit_c_api_type(
+    in sr: sema.SemaResult,
+    tid: u32,
+    eligible: view [u32],
+    inout visited: Vec[u32],
+    inout ordered: Vec[u32],
+) needs Alloc {
+    if slice_contains_u32(Vec.as_slice(visited), tid) { return }
+    Vec.push(inout visited, tid)
+    let k = types.kind_of(sr.types, tid)
+    if k == types.TK_DISTINCT {
+        let p = usize.from(types.payload_of(sr.types, tid))
+        var dep = sr.types.distincts[p].underlying
+        loop {
+            if types.kind_of(sr.types, dep) != types.TK_ARRAY { break }
+            dep = sr.types.arrays[usize.from(types.payload_of(sr.types, dep))].elem
+        }
+        if slice_contains_u32(eligible, dep) {
+            visit_c_api_type(sr, dep, eligible, inout visited, inout ordered)
+        }
+    } else if k == types.TK_STRUCT {
+        let p = usize.from(types.payload_of(sr.types, tid))
+        for i in 0usize..Vec.len(sr.types.structs[p].fields) {
+            var dep = sr.types.structs[p].fields[i].ty
+            loop {
+                if types.kind_of(sr.types, dep) != types.TK_ARRAY { break }
+                dep = sr.types.arrays[usize.from(types.payload_of(sr.types, dep))].elem
+            }
+            if slice_contains_u32(eligible, dep) {
+                visit_c_api_type(sr, dep, eligible, inout visited, inout ordered)
+            }
+        }
+    }
+    Vec.push(inout ordered, tid)
+}
+
+fn collect_c_api_exported_types(in sr: sema.SemaResult) -> Vec[u32] needs Alloc {
+    var cands = Vec.[u32].new()
+    for i in 0usize..Vec.len(sr.types.distinct_types) {
+        let tid = sr.types.distinct_types[i]
+        if is_c_api_value_type_rec(sr, tid, false, 0u32) {
+            Vec.push(inout cands, tid)
+        }
+    }
+    for i in 0usize..Vec.len(sr.types.struct_types) {
+        let tid = sr.types.struct_types[i]
+        if is_c_api_value_type_rec(sr, tid, false, 0u32) {
+            Vec.push(inout cands, tid)
+        }
+    }
+    // Insertion sort candidates by TypeId for deterministic output.
+    let cn = Vec.len(cands)
+    for i in 1usize..cn {
+        let key = cands[i]
+        var j = i
+        loop {
+            if (j == 0usize) or (cands[j - 1usize] <= key) { break }
+            cands[j] = cands[j - 1usize]
+            j = j - 1usize
+        }
+        cands[j] = key
+    }
+    var visited = Vec.[u32].new()
+    var ordered = Vec.[u32].new()
+    for i in 0usize..cn {
+        visit_c_api_type(sr, cands[i], Vec.as_slice(cands), inout visited, inout ordered)
+    }
+    ordered
+}
+
+fn c_api_type_name(
+    in sr: sema.SemaResult,
+    in strings: intern.StringInterner,
+    tid: u32,
+    prefix: Str,
+    exported: view [u32],
+) -> String needs Alloc {
+    if is_c_api_scalar_type(sr.types, tid) {
+        return c_type(sr.types, strings, tid)
+    }
+    let k = types.kind_of(sr.types, tid)
+    if (k == types.TK_DISTINCT) and slice_contains_u32(exported, tid) {
+        let p = usize.from(types.payload_of(sr.types, tid))
+        return String.fmt("{}_{}", prefix, intern.get(strings, sr.types.distincts[p].name))
+    }
+    if (k == types.TK_STRUCT) and slice_contains_u32(exported, tid) {
+        let p = usize.from(types.payload_of(sr.types, tid))
+        return String.fmt("{}_{}", prefix, intern.get(strings, sr.types.structs[p].name))
+    }
+    c_type(sr.types, strings, tid)
+}
+
+fn emit_c_api_field_decl(
+    inout dst: String,
+    in sr: sema.SemaResult,
+    in strings: intern.StringInterner,
+    tid: u32,
+    field_name: Str,
+    prefix: Str,
+    exported: view [u32],
+) needs Alloc {
+    var dims = Vec.[u64].new()
+    var base = tid
+    loop {
+        if types.kind_of(sr.types, base) != types.TK_ARRAY { break }
+        let p = usize.from(types.payload_of(sr.types, base))
+        Vec.push(inout dims, sr.types.arrays[p].length)
+        base = sr.types.arrays[p].elem
+    }
+    let bt = c_api_type_name(sr, strings, base, prefix, exported)
+    String.push_str(inout dst, String.as_str(bt))
+    String.push_str(inout dst, " ")
+    String.push_str(inout dst, field_name)
+    for i in 0usize..Vec.len(dims) {
+        String.push_str(inout dst, "[")
+        append_u64_dec(inout dst, dims[i])
+        String.push_str(inout dst, "]")
+    }
+}
+
+fn compute_c_api_struct_field_names(
+    in sr: sema.SemaResult,
+    in strings: intern.StringInterner,
+    struct_idx: usize,
+) -> Vec[String] needs Alloc {
+    let fn_cnt = Vec.len(sr.types.structs[struct_idx].fields)
+    var res = Vec.[String].with_capacity(fn_cnt)
+    var used = Vec.[String].new()
+    for fi in 0usize..fn_cnt {
+        let esc = escape_c_api_ident(intern.get(strings, sr.types.structs[struct_idx].fields[fi].name))
+        let uniq = alloc_unique_param_name(String.as_str(esc), inout used)
+        Vec.push(inout res, move uniq)
+    }
+    res
+}
+
+fn emit_c_api_type_decls(
+    inout dst: String,
+    in sr: sema.SemaResult,
+    in strings: intern.StringInterner,
+    prefix: Str,
+    exported: view [u32],
+) needs Alloc {
+    for i in 0usize..Slice.len(exported) {
+        let tid = exported[i]
+        let k = types.kind_of(sr.types, tid)
+        if k == types.TK_DISTINCT {
+            let p = usize.from(types.payload_of(sr.types, tid))
+            let cname = String.fmt("{}_{}", prefix, intern.get(strings, sr.types.distincts[p].name))
+            String.push_str(inout dst, "typedef ")
+            emit_c_api_field_decl(inout dst, sr, strings, sr.types.distincts[p].underlying, String.as_str(cname), prefix, exported)
+            String.push_str(inout dst, ";\n\n")
+        } else if k == types.TK_STRUCT {
+            let p = usize.from(types.payload_of(sr.types, tid))
+            let cname = String.fmt("{}_{}", prefix, intern.get(strings, sr.types.structs[p].name))
+            push_owned(inout dst, String.fmt("typedef struct {} {{\n", String.as_str(cname)))
+            let fn_cnt = Vec.len(sr.types.structs[p].fields)
+            if fn_cnt == 0usize {
+                String.push_str(inout dst, "    uint8_t _empty;\n")
+            } else {
+                let fnames = compute_c_api_struct_field_names(sr, strings, p)
+                for fi in 0usize..fn_cnt {
+                    String.push_str(inout dst, "    ")
+                    emit_c_api_field_decl(inout dst, sr, strings, sr.types.structs[p].fields[fi].ty, String.as_str(fnames[fi]), prefix, exported)
+                    String.push_str(inout dst, ";\n")
+                }
+            }
+            push_owned(inout dst, String.fmt("}} {};\n\n", String.as_str(cname)))
+        }
+    }
+}
+
+fn emit_c_api_const_decls(
+    inout dst: String,
+    in sr: sema.SemaResult,
+    in strings: intern.StringInterner,
+    prefix: Str,
+    exported: view [u32],
+) needs Alloc {
+    var emitted_any = false
+    for ci in 0usize..Vec.len(sr.consts) {
+        if (sr.consts[ci].module_id != sr.entry_module_id) or (!sr.consts[ci].is_pub) or sr.consts[ci].is_synthetic {
+            continue
+        }
+        let vi = usize.from(sr.consts[ci].val_idx)
+        if vi >= Vec.len(sr.const_vals) { continue }
+        let cv = sr.const_vals[vi]
+        if cv.kind == sema.CV_INVALID { continue }
+        let cty = sr.consts[ci].ty
+        var raw_ty = cty
+        loop {
+            if types.kind_of(sr.types, raw_ty) != types.TK_DISTINCT { break }
+            raw_ty = sr.types.distincts[usize.from(types.payload_of(sr.types, raw_ty))].underlying
+        }
+        if !is_c_api_scalar_type(sr.types, raw_ty) { continue }
+        if (types.kind_of(sr.types, cty) == types.TK_DISTINCT) and (!slice_contains_u32(exported, cty)) { continue }
+        let cast_ty = c_api_type_name(sr, strings, cty, prefix, exported)
+        let mname = String.fmt("{}_{}", prefix, intern.get(strings, sr.consts[ci].name))
+        if cv.kind == sema.CV_BOOL {
+            let bstr = if cv.bool_val { "true" } else { "false" }
+            push_owned(inout dst, String.fmt("#define {} (({}){})\n", String.as_str(mname), String.as_str(cast_ty), bstr))
+            emitted_any = true
+        } else if cv.kind == sema.CV_SIGNED {
+            let lit = format_signed_const_literal(sr.types, cv.signed_val, raw_ty)
+            if cty == raw_ty {
+                push_owned(inout dst, String.fmt("#define {} {}\n", String.as_str(mname), String.as_str(lit)))
+            } else {
+                push_owned(inout dst, String.fmt("#define {} (({}){})\n", String.as_str(mname), String.as_str(cast_ty), String.as_str(lit)))
+            }
+            emitted_any = true
+        } else if cv.kind == sema.CV_UNSIGNED {
+            push_owned(inout dst, String.fmt("#define {} (({}){}ULL)\n", String.as_str(mname), String.as_str(cast_ty), cv.unsigned_val))
+            emitted_any = true
+        } else if cv.kind == sema.CV_FLOAT {
+            if !is_f64_finite(cv.float_val) { continue }
+            let lit = format_float_const_literal(cv.float_val, raw_ty)
+            if cty == raw_ty {
+                push_owned(inout dst, String.fmt("#define {} {}\n", String.as_str(mname), String.as_str(lit)))
+            } else {
+                push_owned(inout dst, String.fmt("#define {} (({}){})\n", String.as_str(mname), String.as_str(cast_ty), String.as_str(lit)))
+            }
+            emitted_any = true
+        }
+    }
+    if emitted_any {
+        String.push_str(inout dst, "\n")
+    }
+}
+
+fn is_c_api_param_eligible(in sr: sema.SemaResult, p: sema.FnParamInfo, exported: view [u32]) -> bool {
+    let k = types.kind_of(sr.types, p.ty)
+    if k == types.TK_STR {
+        return (p.mode == types.PARAM_IN) or (p.mode == types.PARAM_IN_BORROW)
+    }
+    if k == types.TK_VIEW_SLICE {
+        if (p.mode != types.PARAM_IN) and (p.mode != types.PARAM_IN_BORROW) { return false }
+        let elem = sr.types.view_slices[usize.from(types.payload_of(sr.types, p.ty))].elem
+        return is_c_api_scalar_type(sr.types, elem) or slice_contains_u32(exported, elem)
+    }
+    if is_c_api_scalar_type(sr.types, p.ty) or slice_contains_u32(exported, p.ty) {
+        return (p.mode == types.PARAM_IN) or (p.mode == types.PARAM_IN_BORROW) or (p.mode == types.PARAM_INOUT)
+    }
+    false
+}
+
+fn is_c_api_fn_eligible(in sr: sema.SemaResult, fi: usize, exported: view [u32]) -> bool {
+    if (sr.fns[fi].module_id != sr.entry_module_id) or (!sr.fns[fi].is_pub) or (!sr.fns[fi].has_body) or
+        sr.fns[fi].is_generic_inst or sr.fns[fi].is_extern_c or sr.fns[fi].is_kernel or
+        (sr.fns[fi].error_type != types.TY_ERROR) {
+        return false
+    }
+    for ci in 0usize..Vec.len(sr.fns[fi].needs_caps) {
+        let cid = sr.fns[fi].needs_caps[ci]
+        if cap_has_handler(sr, cid) and (cid != sema.CAP_CLOCK) and (cid != sema.CAP_RNG) {
+            return false
+        }
+    }
+    let rty = sr.fns[fi].return_type
+    if (rty != types.TY_UNIT) and (!is_c_api_scalar_type(sr.types, rty)) and (!slice_contains_u32(exported, rty)) {
+        return false
+    }
+    for pi in 0usize..Vec.len(sr.fns[fi].params) {
+        if !is_c_api_param_eligible(sr, sr.fns[fi].params[pi], exported) {
+            return false
+        }
+    }
+    true
+}
+
+fn emit_c_api_fn_sig(
+    inout dst: String,
+    in sr: sema.SemaResult,
+    in strings: intern.StringInterner,
+    fi: usize,
+    prefix: Str,
+    exported: view [u32],
+    in pnames: Vec[CApiParamNames],
+) needs Alloc {
+    if sr.fns[fi].return_type == types.TY_UNIT {
+        String.push_str(inout dst, "void")
+    } else {
+        let rt = c_api_type_name(sr, strings, sr.fns[fi].return_type, prefix, exported)
+        String.push_str(inout dst, String.as_str(rt))
+    }
+    push_owned(inout dst, String.fmt(" {}_{}(", prefix, intern.get(strings, sr.fns[fi].name)))
+    let pn = Vec.len(sr.fns[fi].params)
+    if pn == 0usize {
+        String.push_str(inout dst, "void")
+    } else {
+        for pi in 0usize..pn {
+            if pi > 0usize { String.push_str(inout dst, ", ") }
+            let p = sr.fns[fi].params[pi]
+            let p1 = String.as_str(pnames[pi].primary)
+            let p2 = String.as_str(pnames[pi].secondary)
+            let k = types.kind_of(sr.types, p.ty)
+            if k == types.TK_STR {
+                push_owned(inout dst, String.fmt("const char* {}, size_t {}", p1, p2))
+            } else if k == types.TK_VIEW_SLICE {
+                let vs = sr.types.view_slices[usize.from(types.payload_of(sr.types, p.ty))]
+                let ec = c_api_type_name(sr, strings, vs.elem, prefix, exported)
+                if !vs.is_mut { String.push_str(inout dst, "const ") }
+                push_owned(inout dst, String.fmt("{}* {}, size_t {}", String.as_str(ec), p1, p2))
+            } else if p.mode == types.PARAM_INOUT {
+                let pt = c_api_type_name(sr, strings, p.ty, prefix, exported)
+                push_owned(inout dst, String.fmt("{}* {}", String.as_str(pt), p1))
+            } else if (p.mode == types.PARAM_IN_BORROW) and (k == types.TK_STRUCT) {
+                let pt = c_api_type_name(sr, strings, p.ty, prefix, exported)
+                push_owned(inout dst, String.fmt("const {}* {}", String.as_str(pt), p1))
+            } else {
+                let pt = c_api_type_name(sr, strings, p.ty, prefix, exported)
+                push_owned(inout dst, String.fmt("{} {}", String.as_str(pt), p1))
+            }
+        }
+    }
+    String.push_str(inout dst, ")")
+}
+
+fn emit_c_api_indent(inout dst: String, level: u32) needs Alloc {
+    for _ in 0u32..level {
+        String.push_str(inout dst, "    ")
+    }
+}
+
+fn emit_c_api_assign_conv(
+    inout dst: String,
+    in sr: sema.SemaResult,
+    tid: u32,
+    dst_expr: Str,
+    src_expr: Str,
+    to_internal: bool,
+    depth: u32,
+    exported: view [u32],
+) needs Alloc {
+    if types.kind_of(sr.types, tid) == types.TK_ARRAY {
+        let ai = sr.types.arrays[usize.from(types.payload_of(sr.types, tid))]
+        let ivar = String.fmt("_stria_i{}", depth)
+        emit_c_api_indent(inout dst, depth + 1u32)
+        push_owned(inout dst, String.fmt("for (size_t {} = 0u; {} < {}u; ++{}) {{\n", String.as_str(ivar), String.as_str(ivar), ai.length, String.as_str(ivar)))
+        let next_dst = if to_internal {
+            String.fmt("{}.data[{}]", dst_expr, String.as_str(ivar))
+        } else {
+            String.fmt("{}[{}]", dst_expr, String.as_str(ivar))
+        }
+        let next_src = if to_internal {
+            String.fmt("{}[{}]", src_expr, String.as_str(ivar))
+        } else {
+            String.fmt("{}.data[{}]", src_expr, String.as_str(ivar))
+        }
+        emit_c_api_assign_conv(inout dst, sr, ai.elem, String.as_str(next_dst), String.as_str(next_src), to_internal, depth + 1u32, exported)
+        emit_c_api_indent(inout dst, depth + 1u32)
+        String.push_str(inout dst, "}\n")
+        return
+    }
+    emit_c_api_indent(inout dst, depth + 1u32)
+    if slice_contains_u32(exported, tid) {
+        let dir = if to_internal { "from_" } else { "to_" }
+        push_owned(inout dst, String.fmt("{} = stria_clib_{}{}({});\n", dst_expr, dir, tid, src_expr))
+    } else {
+        push_owned(inout dst, String.fmt("{} = {};\n", dst_expr, src_expr))
+    }
+}
+
+fn emit_c_api_converters(
+    inout dst: String,
+    in sr: sema.SemaResult,
+    in strings: intern.StringInterner,
+    prefix: Str,
+    exported: view [u32],
+) needs Alloc {
+    for i in 0usize..Slice.len(exported) {
+        let tid = exported[i]
+        let pub_ty = c_api_type_name(sr, strings, tid, prefix, exported)
+        let int_ty = c_type(sr.types, strings, tid)
+        let k = types.kind_of(sr.types, tid)
+        if k == types.TK_DISTINCT {
+            let und = sr.types.distincts[usize.from(types.payload_of(sr.types, tid))].underlying
+            push_owned(inout dst, String.fmt("STRIA_MAYBE_UNUSED static inline {} stria_clib_from_{}({} _src) {{\n    {} _dst;\n    memset(&_dst, 0, sizeof(_dst));\n", String.as_str(int_ty), tid, String.as_str(pub_ty), String.as_str(int_ty)))
+            emit_c_api_assign_conv(inout dst, sr, und, "_dst.v", "_src", true, 0u32, exported)
+            String.push_str(inout dst, "    return _dst;\n}\n")
+            push_owned(inout dst, String.fmt("STRIA_MAYBE_UNUSED static inline {} stria_clib_to_{}({} _src) {{\n    {} _dst;\n    memset(&_dst, 0, sizeof(_dst));\n", String.as_str(pub_ty), tid, String.as_str(int_ty), String.as_str(pub_ty)))
+            emit_c_api_assign_conv(inout dst, sr, und, "_dst", "_src.v", false, 0u32, exported)
+            String.push_str(inout dst, "    return _dst;\n}\n\n")
+        } else if k == types.TK_STRUCT {
+            let p = usize.from(types.payload_of(sr.types, tid))
+            let fn_cnt = Vec.len(sr.types.structs[p].fields)
+            let fnames = compute_c_api_struct_field_names(sr, strings, p)
+            push_owned(inout dst, String.fmt("STRIA_MAYBE_UNUSED static inline {} stria_clib_from_{}({} _src) {{\n    {} _dst;\n    memset(&_dst, 0, sizeof(_dst));\n", String.as_str(int_ty), tid, String.as_str(pub_ty), String.as_str(int_ty)))
+            if fn_cnt == 0usize {
+                String.push_str(inout dst, "    (void)_src;\n")
+            } else {
+                for fi in 0usize..fn_cnt {
+                    let fnm = intern.get(strings, sr.types.structs[p].fields[fi].name)
+                    let df = String.fmt("_dst.f_{}", fnm)
+                    let sf = String.fmt("_src.{}", String.as_str(fnames[fi]))
+                    emit_c_api_assign_conv(inout dst, sr, sr.types.structs[p].fields[fi].ty, String.as_str(df), String.as_str(sf), true, 0u32, exported)
+                }
+            }
+            String.push_str(inout dst, "    return _dst;\n}\n")
+            push_owned(inout dst, String.fmt("STRIA_MAYBE_UNUSED static inline {} stria_clib_to_{}({} _src) {{\n    {} _dst;\n    memset(&_dst, 0, sizeof(_dst));\n", String.as_str(pub_ty), tid, String.as_str(int_ty), String.as_str(pub_ty)))
+            if fn_cnt == 0usize {
+                String.push_str(inout dst, "    (void)_src;\n")
+            } else {
+                for fi in 0usize..fn_cnt {
+                    let fnm = intern.get(strings, sr.types.structs[p].fields[fi].name)
+                    let df = String.fmt("_dst.{}", String.as_str(fnames[fi]))
+                    let sf = String.fmt("_src.f_{}", fnm)
+                    emit_c_api_assign_conv(inout dst, sr, sr.types.structs[p].fields[fi].ty, String.as_str(df), String.as_str(sf), false, 0u32, exported)
+                }
+            }
+            String.push_str(inout dst, "    return _dst;\n}\n\n")
+        }
+    }
+}
+
+fn emit_c_library_exports(
+    inout em: Emitter,
+    in pool: ast.AstPool,
+    in sr: sema.SemaResult,
+    in strings: intern.StringInterner,
+    inout diags: diag.DiagBag,
+) needs Alloc {
+    let prefix = sanitize_c_export_prefix(String.as_str(em.export_prefix))
+    let exported = collect_c_api_exported_types(sr)
+
+    String.push_str(inout em.out, "#if defined(_WIN32)\n#define STRIA_LIB_EXPORT __declspec(dllexport)\n#elif defined(__GNUC__) || defined(__clang__)\n#define STRIA_LIB_EXPORT __attribute__((visibility(\"default\")))\n#else\n#define STRIA_LIB_EXPORT\n#endif\n\n")
+    emit_c_api_type_decls(inout em.out, sr, strings, String.as_str(prefix), Vec.as_slice(exported))
+    emit_c_api_converters(inout em.out, sr, strings, String.as_str(prefix), Vec.as_slice(exported))
+
+    for fi in 0usize..Vec.len(sr.fns) {
+        if !is_c_api_fn_eligible(sr, fi, Vec.as_slice(exported)) {
+            if (sr.fns[fi].module_id == sr.entry_module_id) and sr.fns[fi].is_pub and sr.fns[fi].has_body and
+                (!sr.fns[fi].is_generic_inst) and (!sr.fns[fi].is_extern_c) and (!sr.fns[fi].is_kernel) {
+                let sp = ast.span_of(pool, sr.fns[fi].decl_node)
+                let msg = String.fmt("skipping public function '{}' because its signature is not C-ABI compatible", intern.get(strings, sr.fns[fi].name))
+                diag.warning(inout diags, "W_CLIB_SKIPPED_FN", sp, String.as_str(msg))
+            }
+            continue
+        }
+        let pnames = compute_c_api_param_names(sr, strings, fi)
+        String.push_str(inout em.out, "STRIA_LIB_EXPORT ")
+        emit_c_api_fn_sig(inout em.out, sr, strings, fi, String.as_str(prefix), Vec.as_slice(exported), pnames)
+        String.push_str(inout em.out, " {\n")
+
+        var call_args = Vec.[String].new()
+        var epilogue = String.new()
+        for pi in 0usize..Vec.len(sr.fns[fi].params) {
+            let p = sr.fns[fi].params[pi]
+            let p1 = String.as_str(pnames[pi].primary)
+            let p2 = String.as_str(pnames[pi].secondary)
+            let arg_var = String.fmt("_stria_arg_{}", pi)
+            let k = types.kind_of(sr.types, p.ty)
+            if k == types.TK_STR {
+                push_owned(inout em.out, String.fmt("    if (STRIA_UNLIKELY({} > 0u && !{})) {{ stria_trap(\"null slice pointer\"); }}\n", p2, p1))
+                push_owned(inout em.out, String.fmt("    stria_str {} = {{ {} ? {} : \"\", {} }};\n", String.as_str(arg_var), p1, p1, p2))
+                Vec.push(inout call_args, move arg_var)
+            } else if k == types.TK_VIEW_SLICE {
+                let vs = sr.types.view_slices[usize.from(types.payload_of(sr.types, p.ty))]
+                let sct = c_type(sr.types, strings, p.ty)
+                push_owned(inout em.out, String.fmt("    if (STRIA_UNLIKELY({} > 0u && !{})) {{ stria_trap(\"null slice pointer\"); }}\n", p2, p1))
+                if is_c_api_scalar_type(sr.types, vs.elem) {
+                    push_owned(inout em.out, String.fmt("    {} {} = {{ {}, {} }};\n", String.as_str(sct), String.as_str(arg_var), p1, p2))
+                } else {
+                    let buf_var = String.fmt("_stria_buf_{}", pi)
+                    let int_elem = c_type(sr.types, strings, vs.elem)
+                    push_owned(inout em.out, String.fmt("    {}* {} = NULL;\n    if ({} > 0u) {{\n", String.as_str(int_elem), String.as_str(buf_var), p2))
+                    push_owned(inout em.out, String.fmt("        {} = ({}*)malloc(stria_checked_mul_size({}, sizeof({})));\n", String.as_str(buf_var), String.as_str(int_elem), p2, String.as_str(int_elem)))
+                    push_owned(inout em.out, String.fmt("        if (STRIA_UNLIKELY(!{})) {{ stria_trap(\"out of memory\"); }}\n", String.as_str(buf_var)))
+                    push_owned(inout em.out, String.fmt("        for (size_t _stria_k = 0u; _stria_k < {}; ++_stria_k) {{ {}[_stria_k] = stria_clib_from_{}({}[_stria_k]); }}\n    }}\n", p2, String.as_str(buf_var), vs.elem, p1))
+                    push_owned(inout em.out, String.fmt("    {} {} = {{ {}, {} }};\n", String.as_str(sct), String.as_str(arg_var), String.as_str(buf_var), p2))
+                    if vs.is_mut {
+                        push_owned(inout epilogue, String.fmt("    for (size_t _stria_k = 0u; _stria_k < {}; ++_stria_k) {{ {}[_stria_k] = stria_clib_to_{}({}[_stria_k]); }}\n", p2, p1, vs.elem, String.as_str(buf_var)))
+                    }
+                    push_owned(inout epilogue, String.fmt("    free({});\n", String.as_str(buf_var)))
+                }
+                Vec.push(inout call_args, move arg_var)
+            } else if p.mode == types.PARAM_INOUT {
+                push_owned(inout em.out, String.fmt("    if (STRIA_UNLIKELY(!{})) {{ stria_trap(\"null pointer argument\"); }}\n", p1))
+                if is_c_api_scalar_type(sr.types, p.ty) {
+                    Vec.push(inout call_args, String.from_str(p1))
+                } else {
+                    let ict = c_type(sr.types, strings, p.ty)
+                    push_owned(inout em.out, String.fmt("    {} {} = stria_clib_from_{}(*{});\n", String.as_str(ict), String.as_str(arg_var), p.ty, p1))
+                    push_owned(inout epilogue, String.fmt("    *{} = stria_clib_to_{}({});\n", p1, p.ty, String.as_str(arg_var)))
+                    Vec.push(inout call_args, String.fmt("&{}", String.as_str(arg_var)))
+                }
+            } else if (p.mode == types.PARAM_IN_BORROW) and (k == types.TK_STRUCT) {
+                let ict = c_type(sr.types, strings, p.ty)
+                push_owned(inout em.out, String.fmt("    if (STRIA_UNLIKELY(!{})) {{ stria_trap(\"null pointer argument\"); }}\n", p1))
+                push_owned(inout em.out, String.fmt("    {} {} = stria_clib_from_{}(*{});\n", String.as_str(ict), String.as_str(arg_var), p.ty, p1))
+                if pass_param_by_ptr(sr.types, p.ty, p.mode) {
+                    Vec.push(inout call_args, String.fmt("&{}", String.as_str(arg_var)))
+                } else {
+                    Vec.push(inout call_args, move arg_var)
+                }
+            } else if is_c_api_scalar_type(sr.types, p.ty) {
+                Vec.push(inout call_args, String.from_str(p1))
+            } else {
+                let ict = c_type(sr.types, strings, p.ty)
+                push_owned(inout em.out, String.fmt("    {} {} = stria_clib_from_{}({});\n", String.as_str(ict), String.as_str(arg_var), p.ty, p1))
+                if pass_param_by_ptr(sr.types, p.ty, p.mode) {
+                    Vec.push(inout call_args, String.fmt("&{}", String.as_str(arg_var)))
+                } else {
+                    Vec.push(inout call_args, move arg_var)
+                }
+            }
+        }
+        for ci in 0usize..Vec.len(sr.fns[fi].needs_caps) {
+            let cid = sr.fns[fi].needs_caps[ci]
+            if !cap_has_handler(sr, cid) { continue }
+            if cid == sema.CAP_CLOCK {
+                Vec.push(inout call_args, String.from_str("&stria_default_clock"))
+            } else if cid == sema.CAP_RNG {
+                Vec.push(inout call_args, String.from_str("&stria_default_rng"))
+            }
+        }
+
+        let fnm = fn_c_name(sr, strings, u32.trunc(fi))
+        var call_expr = String.fmt("{}(", String.as_str(fnm))
+        for ai in 0usize..Vec.len(call_args) {
+            if ai > 0usize { String.push_str(inout call_expr, ", ") }
+            String.push_str(inout call_expr, String.as_str(call_args[ai]))
+        }
+        String.push_str(inout call_expr, ")")
+
+        let rty = sr.fns[fi].return_type
+        if rty == types.TY_UNIT {
+            push_owned(inout em.out, String.fmt("    {};\n", String.as_str(call_expr)))
+            String.push_str(inout em.out, String.as_str(epilogue))
+        } else if is_c_api_scalar_type(sr.types, rty) {
+            let rct = c_api_type_name(sr, strings, rty, String.as_str(prefix), Vec.as_slice(exported))
+            push_owned(inout em.out, String.fmt("    {} _stria_ret = {};\n", String.as_str(rct), String.as_str(call_expr)))
+            String.push_str(inout em.out, String.as_str(epilogue))
+            String.push_str(inout em.out, "    return _stria_ret;\n")
+        } else {
+            let irct = c_type(sr.types, strings, rty)
+            let prct = c_api_type_name(sr, strings, rty, String.as_str(prefix), Vec.as_slice(exported))
+            push_owned(inout em.out, String.fmt("    {} _stria_raw_ret = {};\n", String.as_str(irct), String.as_str(call_expr)))
+            push_owned(inout em.out, String.fmt("    {} _stria_ret = stria_clib_to_{}(_stria_raw_ret);\n", String.as_str(prct), rty))
+            String.push_str(inout em.out, String.as_str(epilogue))
+            String.push_str(inout em.out, "    return _stria_ret;\n")
+        }
+        String.push_str(inout em.out, "}\n\n")
+    }
+}
+
+pub fn emit_program_c_header(
+    in strings: intern.StringInterner,
+    in sr: sema.SemaResult,
+    export_prefix: Str,
+) -> String needs Alloc {
+    let prefix = sanitize_c_export_prefix(export_prefix)
+    let guard = c_export_header_guard(String.as_str(prefix))
+    let exported = collect_c_api_exported_types(sr)
+    var hdr = String.with_capacity(1024usize)
+    push_owned(inout hdr, String.fmt("/* Generated by Stria compiler. Do not edit. */\n#pragma once\n#ifndef {}\n#define {}\n\n#include <stdbool.h>\n#include <stddef.h>\n#include <stdint.h>\n\n#ifdef __cplusplus\nextern \"C\" {{\n#endif\n\n", String.as_str(guard), String.as_str(guard)))
+    emit_c_api_type_decls(inout hdr, sr, strings, String.as_str(prefix), Vec.as_slice(exported))
+    emit_c_api_const_decls(inout hdr, sr, strings, String.as_str(prefix), Vec.as_slice(exported))
+    for fi in 0usize..Vec.len(sr.fns) {
+        if !is_c_api_fn_eligible(sr, fi, Vec.as_slice(exported)) { continue }
+        let pnames = compute_c_api_param_names(sr, strings, fi)
+        emit_c_api_fn_sig(inout hdr, sr, strings, fi, String.as_str(prefix), Vec.as_slice(exported), pnames)
+        String.push_str(inout hdr, ";\n")
+    }
+    push_owned(inout hdr, String.fmt("\n#ifdef __cplusplus\n}}\n#endif\n\n#endif /* {} */\n", String.as_str(guard)))
+    hdr
+}
+
 pub fn emit_program_c11(
     in pool: ast.AstPool,
     in strings: intern.StringInterner,
@@ -9099,6 +9910,33 @@ pub fn emit_program_c11(
     emit_fn_bodies(inout em, pool, sr, rm, sm, strings, inout diags)
     emit_lambda_bodies(inout em, pool, sr, rm, sm, strings, inout diags)
     emit_main_wrapper(inout em, sr, strings)
+    String.from_str(String.as_str(em.out))
+}
+
+pub fn emit_program_c11_lib(
+    in pool: ast.AstPool,
+    in strings: intern.StringInterner,
+    in sr: sema.SemaResult,
+    in rm: rvsdg.RvsdgModule,
+    in sm: source.SourceMap,
+    export_prefix: Str,
+    inout diags: diag.DiagBag,
+) -> String needs Alloc {
+    var em = new_emitter()
+    em.library_mode = true
+    em.export_prefix = String.from_str(export_prefix)
+    analyze_program_metadata(inout em, pool, sr)
+    emit_prelude(inout em, sr)
+    emit_type_defs(inout em, sr, strings)
+    emit_drop_helpers(inout em, sr, strings)
+    emit_table_helpers(inout em, sr, strings)
+    emit_container_helpers(inout em, sr, strings)
+    emit_consts(inout em, pool, sr, strings)
+    emit_kernel_spirv_data(inout em, pool, sr, rm, strings, inout diags)
+    emit_fn_prototypes(inout em, sr, strings)
+    emit_fn_bodies(inout em, pool, sr, rm, sm, strings, inout diags)
+    emit_lambda_bodies(inout em, pool, sr, rm, sm, strings, inout diags)
+    emit_c_library_exports(inout em, pool, sr, strings, inout diags)
     String.from_str(String.as_str(em.out))
 }
 
