@@ -1,0 +1,236 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+module source
+
+pub const INVALID_FILE: u32 = 0u32
+
+@flat
+pub struct Span {
+    file_id: u32,
+    off: u32,
+    len: u32,
+}
+
+@flat
+pub struct LineCol {
+    line: u32,
+    col: u32,
+}
+
+pub struct SourceFile {
+    path: String,
+    content: Vec[u8],
+    line_starts: Vec[u32],
+}
+
+pub struct SourceMap {
+    files: Vec[SourceFile],
+}
+
+pub fn span_invalid() -> Span {
+    Span.{ file_id: INVALID_FILE, off: 0u32, len: 0u32 }
+}
+
+pub fn span_new(file_id: u32, off: u32, len: u32) -> Span {
+    Span.{ file_id: file_id, off: off, len: len }
+}
+
+pub fn span_merge(a: Span, b: Span) -> Span {
+    if a.file_id == INVALID_FILE {
+        return b
+    }
+    if (b.file_id == INVALID_FILE) or (a.file_id != b.file_id) {
+        return a
+    }
+    let start_off = if a.off <= b.off { a.off } else { b.off }
+    let a_end = u64.from(a.off) + u64.from(a.len)
+    let b_end = u64.from(b.off) + u64.from(b.len)
+    let end = if b_end > a_end { b_end } else { a_end }
+    let start = u64.from(start_off)
+    let merged_len = if end >= start { u32.trunc(end - start) } else { 0u32 }
+    Span.{ file_id: a.file_id, off: start_off, len: merged_len }
+}
+
+pub fn new() -> SourceMap needs Alloc {
+    var files = Vec.[SourceFile].with_capacity(4usize)
+    var sentinel_starts = Vec.[u32].with_capacity(1usize)
+    Vec.push(inout sentinel_starts, 0u32)
+    let sentinel = SourceFile.{
+        path: String.from_str("<invalid>"),
+        content: Vec.[u8].new(),
+        line_starts: move sentinel_starts,
+    }
+    Vec.push(inout files, move sentinel)
+    SourceMap.{ files: move files }
+}
+
+pub fn add_file(inout sm: SourceMap, path: Str, move content: Vec[u8]) -> u32 needs Alloc {
+    let n = Vec.len(content)
+    var starts = Vec.[u32].with_capacity(64usize)
+    Vec.push(inout starts, 0u32)
+    for i in 0usize..n {
+        if content[i] == '\n' {
+            Vec.push(inout starts, u32.trunc(i + 1usize))
+        }
+    }
+    let id = u32.trunc(Vec.len(sm.files))
+    let sf = SourceFile.{
+        path: String.from_str(path),
+        content: move content,
+        line_starts: move starts,
+    }
+    Vec.push(inout sm.files, move sf)
+    id
+}
+
+pub fn add_file_str(inout sm: SourceMap, path: Str, content: Str) -> u32 needs Alloc {
+    var bytes = Vec.[u8].with_capacity(Slice.len(content))
+    Vec.extend_from_slice(inout bytes, content)
+    add_file(inout sm, path, move bytes)
+}
+
+pub fn file_count(in sm: SourceMap) -> u32 {
+    let n = Vec.len(sm.files)
+    if n > 0usize {
+        u32.trunc(n - 1usize)
+    } else {
+        0u32
+    }
+}
+
+pub fn valid_file(in sm: SourceMap, file_id: u32) -> bool {
+    (file_id != INVALID_FILE) and (usize.from(file_id) < Vec.len(sm.files))
+}
+
+pub fn file_path(in sm: SourceMap, file_id: u32) -> Str {
+    if !valid_file(sm, file_id) {
+        return "<unknown>"
+    }
+    String.as_str(sm.files[usize.from(file_id)].path)
+}
+
+pub fn file_bytes(in sm: SourceMap, file_id: u32) -> view [u8] {
+    if !valid_file(sm, file_id) {
+        return ""
+    }
+    Vec.as_slice(sm.files[usize.from(file_id)].content)
+}
+
+pub fn file_len(in sm: SourceMap, file_id: u32) -> u32 {
+    if !valid_file(sm, file_id) {
+        return 0u32
+    }
+    u32.trunc(Vec.len(sm.files[usize.from(file_id)].content))
+}
+
+pub fn byte_at(in sm: SourceMap, file_id: u32, off: u32) -> u8 {
+    if !valid_file(sm, file_id) {
+        return 0u8
+    }
+    let idx = usize.from(file_id)
+    let pos = usize.from(off)
+    if pos >= Vec.len(sm.files[idx].content) {
+        return 0u8
+    }
+    sm.files[idx].content[pos]
+}
+
+pub fn slice(in sm: SourceMap, sp: Span) -> Str {
+    if !valid_file(sm, sp.file_id) {
+        return ""
+    }
+    let bytes = Vec.as_slice(sm.files[usize.from(sp.file_id)].content)
+    let total = Slice.len(bytes)
+    let start = usize.from(sp.off)
+    if start >= total {
+        return ""
+    }
+    let avail = total - start
+    let req = usize.from(sp.len)
+    let take = if req < avail { req } else { avail }
+    Slice.sub(bytes, start, start + take)
+}
+
+pub fn line_col(in sm: SourceMap, sp: Span) -> LineCol {
+    if !valid_file(sm, sp.file_id) {
+        return LineCol.{ line: 1u32, col: 1u32 }
+    }
+    let idx = usize.from(sp.file_id)
+    let count = Vec.len(sm.files[idx].line_starts)
+    if count == 0usize {
+        return LineCol.{ line: 1u32, col: 1u32 }
+    }
+    var lo: usize = 0usize
+    var hi: usize = count
+    loop {
+        if lo >= hi {
+            break
+        }
+        let mid = lo + ((hi - lo) / 2usize)
+        if sm.files[idx].line_starts[mid] <= sp.off {
+            lo = mid + 1usize
+        } else {
+            hi = mid
+        }
+    }
+    let line_idx = if lo > 0usize { lo - 1usize } else { 0usize }
+    let line_start = sm.files[idx].line_starts[line_idx]
+    let col = if sp.off >= line_start { (sp.off - line_start) + 1u32 } else { 1u32 }
+    LineCol.{ line: u32.trunc(line_idx) + 1u32, col: col }
+}
+
+pub fn line_text(in sm: SourceMap, file_id: u32, line: u32) -> Str {
+    if (!valid_file(sm, file_id)) or (line == 0u32) {
+        return ""
+    }
+    let fidx = usize.from(file_id)
+    let lidx = usize.from(line - 1u32)
+    let lcount = Vec.len(sm.files[fidx].line_starts)
+    if lidx >= lcount {
+        return ""
+    }
+    let bytes = Vec.as_slice(sm.files[fidx].content)
+    let start = usize.from(sm.files[fidx].line_starts[lidx])
+    var end = if (lidx + 1usize) < lcount {
+        usize.from(sm.files[fidx].line_starts[lidx + 1usize])
+    } else {
+        Slice.len(bytes)
+    }
+    loop {
+        if end <= start {
+            break
+        }
+        let ch = bytes[end - 1usize]
+        if (ch == '\n') or (ch == '\r') {
+            end = end - 1usize
+        } else {
+            break
+        }
+    }
+    Slice.sub(bytes, start, end)
+}
+
+test "source map line col and slicing" {
+    var sm = new()
+    assert(file_count(sm) == 0u32)
+    let fid = add_file_str(inout sm, "demo.stria", "module demo\r\nfn main() {\n    let x = 1\n}\n")
+    assert(fid == 1u32)
+    assert(file_count(sm) == 1u32)
+    assert(file_path(sm, fid) == "demo.stria")
+
+    let lc1 = line_col(sm, span_new(fid, 0u32, 6u32))
+    assert((lc1.line == 1u32) and (lc1.col == 1u32))
+    assert(slice(sm, span_new(fid, 0u32, 6u32)) == "module")
+    assert(line_text(sm, fid, 1u32) == "module demo")
+
+    let lc2 = line_col(sm, span_new(fid, 13u32, 2u32))
+    assert((lc2.line == 2u32) and (lc2.col == 1u32))
+    assert(slice(sm, span_new(fid, 13u32, 2u32)) == "fn")
+    assert(line_text(sm, fid, 2u32) == "fn main() {")
+
+    let lc3 = line_col(sm, span_new(fid, 29u32, 3u32))
+    assert((lc3.line == 3u32) and (lc3.col == 5u32))
+    assert(slice(sm, span_new(fid, 29u32, 3u32)) == "let")
+    assert(line_text(sm, fid, 3u32) == "    let x = 1")
+}

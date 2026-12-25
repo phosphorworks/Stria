@@ -774,6 +774,8 @@ public:
                             pi.mode = ParamMode::Inout;
                         } else if ((pf & kFlagMove) != 0) {
                             pi.mode = ParamMode::Move;
+                        } else if ((pf & kFlagIn) != 0) {
+                            pi.mode = ParamMode::InBorrow;
                         } else {
                             pi.mode = ParamMode::In;
                         }
@@ -798,7 +800,8 @@ public:
                         bool paramsOk = fn.params.empty();
                         if (fn.params.size() == 1) {
                             const auto& p0 = fn.params[0];
-                            paramsOk = (p0.mode == ParamMode::In && m_out.types.kindOf(p0.type) == TypeKind::ViewSlice
+                            paramsOk = ((p0.mode == ParamMode::In || p0.mode == ParamMode::InBorrow)
+                                        && m_out.types.kindOf(p0.type) == TypeKind::ViewSlice
                                         && !m_out.types.viewSliceInfo(p0.type).isMut
                                         && m_out.types.viewSliceInfo(p0.type).elem == kStrType);
                         }
@@ -880,6 +883,8 @@ public:
                                 pi.mode = ParamMode::Inout;
                             } else if ((pf & kFlagMove) != 0) {
                                 pi.mode = ParamMode::Move;
+                            } else if ((pf & kFlagIn) != 0) {
+                                pi.mode = ParamMode::InBorrow;
                             } else {
                                 pi.mode = ParamMode::In;
                             }
@@ -2547,8 +2552,18 @@ private:
         }
         const uint32_t root = rootLocalOf(expr);
         if (root != 0) {
-            const bool isMut = forceMut ? true : (forceImmut ? false : false);
-            out.push_back(BorrowOrigin{root, std::numeric_limits<uint32_t>::max(), isMut});
+            const TypeId rootTy = (root < m_out.locals.size()) ? m_out.locals[root].type : kErrorType;
+            const TypeKind rk = (rootTy != kErrorType) ? m_out.types.kindOf(rootTy) : TypeKind::Error;
+            const bool isMutSlice = (rk == TypeKind::ViewSlice && m_out.types.viewSliceInfo(rootTy).isMut);
+            const bool isParamLocal = (root < m_out.locals.size()) && m_out.locals[root].isParam;
+            const bool isPureViewLocal = !isParamLocal && !isMutSlice
+                && (rk == TypeKind::Str || rk == TypeKind::ViewSlice || rk == TypeKind::CStr
+                    || (rk == TypeKind::Struct && m_out.types.structInfo(rootTy).isView))
+                && !containsTempArena(rootTy) && !m_out.types.needsDrop(rootTy);
+            if (!isPureViewLocal) {
+                const bool isMut = forceMut ? true : (forceImmut ? false : false);
+                out.push_back(BorrowOrigin{root, std::numeric_limits<uint32_t>::max(), isMut});
+            }
             if (const auto lit = m_localBorrowOrigins.find(root); lit != m_localBorrowOrigins.end()) {
                 for (auto orig : lit->second) {
                     if (forceMut) {
@@ -3365,7 +3380,7 @@ private:
             }
             const auto& p = fn.params[paramIdx];
             const Span pSpan = m_ast.spans[item];
-            if (p.mode != ParamMode::In) {
+            if (p.mode != ParamMode::In && p.mode != ParamMode::InBorrow) {
                 m_diags.error("E_SEMA_KERNEL_PARAM", pSpan,
                               "'@kernel' parameter '" + std::string(m_strings.view(p.name))
                                   + "' must use default 'in' mode",
@@ -4723,6 +4738,8 @@ private:
                 pi.mode = ParamMode::Inout;
             } else if ((pf & kFlagMove) != 0) {
                 pi.mode = ParamMode::Move;
+            } else if ((pf & kFlagIn) != 0) {
+                pi.mode = ParamMode::InBorrow;
             } else {
                 pi.mode = ParamMode::In;
             }
@@ -6295,10 +6312,15 @@ private:
                       "constant initializer must be a compile-time constant expression");
     }
 
-    uint32_t addLocal(SymId name, TypeId type, Span sp, bool isMut, bool isInoutParam, bool isParam)
+    uint32_t addLocal(SymId name, TypeId type, Span sp, bool isMut, bool isInoutParam, bool isParam,
+                      bool isExplicitIn = false)
     {
         const auto id = static_cast<uint32_t>(m_out.locals.size());
-        const bool byPtr = isInoutParam || (isParam && !isMut && m_out.types.isInteriorMut(type));
+        const ParamMode mode = isInoutParam ? ParamMode::Inout
+            : (!isParam || isMut)           ? ParamMode::Move
+            : isExplicitIn                  ? ParamMode::InBorrow
+                                            : ParamMode::In;
+        const bool byPtr = isInoutParam || (isParam && !isMut && isParamPassedByPtr(m_out.types, type, mode));
         m_out.locals.push_back(LocalInfo{name, type, sp, isMut, isInoutParam, isParam, byPtr});
         m_moved.resize(m_out.locals.size(), false);
         m_moved[id] = false;
@@ -6911,6 +6933,8 @@ private:
                     mode = ParamMode::Inout;
                 } else if ((pf & kFlagMove) != 0) {
                     mode = ParamMode::Move;
+                } else if ((pf & kFlagIn) != 0) {
+                    mode = ParamMode::InBorrow;
                 }
                 if (pty != kErrorType && containsScopeOrTask(pty)) {
                     m_diags.error("E_SEMA_VIEW_ESCAPE", m_ast.spans[item],
@@ -6938,6 +6962,30 @@ private:
         }
     }
 
+    bool paramModesAbiCompatible(TypeId ty, ParamMode a, ParamMode b) const
+    {
+        if (a == b) {
+            return true;
+        }
+        const bool bothIn =
+            (a == ParamMode::In || a == ParamMode::InBorrow) && (b == ParamMode::In || b == ParamMode::InBorrow);
+        return bothIn && isParamPassedByPtr(m_out.types, ty, a) == isParamPassedByPtr(m_out.types, ty, b);
+    }
+
+    bool paramModeListsAbiCompatible(const std::vector<TypeId>& paramTypes, const std::vector<ParamMode>& a,
+                                     const std::vector<ParamMode>& b) const
+    {
+        if (a.size() != b.size() || a.size() != paramTypes.size()) {
+            return false;
+        }
+        for (size_t i = 0; i < a.size(); ++i) {
+            if (!paramModesAbiCompatible(paramTypes[i], a[i], b[i])) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     bool typesCompatible(TypeId expected, TypeId actual) const
     {
         if (expected == kErrorType || actual == kErrorType) {
@@ -6953,8 +7001,8 @@ private:
             const auto& exp = m_out.types.fnTypeInfo(expected);
             const auto& act = m_out.types.fnTypeInfo(actual);
             return canCoerceClosureKind(act.kind, exp.kind) && act.paramTypes == exp.paramTypes
-                && act.paramModes == exp.paramModes && act.retType == exp.retType && act.needsCaps == exp.needsCaps
-                && act.errorType == exp.errorType;
+                && paramModeListsAbiCompatible(act.paramTypes, act.paramModes, exp.paramModes)
+                && act.retType == exp.retType && act.needsCaps == exp.needsCaps && act.errorType == exp.errorType;
         }
         if (m_out.types.kindOf(expected) == TypeKind::CPtr && m_out.types.kindOf(actual) == TypeKind::CPtr) {
             const auto& exp = m_out.types.cPtrInfo(expected);
@@ -7044,7 +7092,8 @@ private:
             }
             auto& p = m_out.fns[fnIdx].params[pIdx++];
             const bool isMut = (p.mode == ParamMode::Inout || p.mode == ParamMode::Move);
-            const uint32_t lid = addLocal(p.name, p.type, m_ast.spans[item], isMut, p.mode == ParamMode::Inout, true);
+            const uint32_t lid = addLocal(p.name, p.type, m_ast.spans[item], isMut, p.mode == ParamMode::Inout, true,
+                                          p.mode == ParamMode::InBorrow);
             if (m_activeScratchRegion != 0 && containsTempArena(p.type) && lid < m_localScratchRegion.size()) {
                 m_localScratchRegion[lid] = m_activeScratchRegion;
             }
@@ -8300,8 +8349,7 @@ private:
                     m_diags.error("E_SEMA_MOVE_FROM_INOUT", m_ast.spans[expr],
                                   "cannot move out of 'inout' parameter '"
                                       + std::string(m_strings.view(m_out.locals[lid].name)) + "'");
-                } else if ((m_out.types.isLinear(m_out.locals[lid].type)
-                            || m_out.types.isInteriorMut(m_out.locals[lid].type))
+                } else if ((m_out.types.isLinear(m_out.locals[lid].type) || m_out.locals[lid].isPassedByPtr)
                            && m_out.locals[lid].isParam && !m_out.locals[lid].isMut) {
                     m_diags.error("E_SEMA_MOVE_FROM_IN", m_ast.spans[expr],
                                   "cannot move out of borrowed 'in' parameter '"
@@ -9707,6 +9755,8 @@ private:
                 mode = ParamMode::Inout;
             } else if ((pf & kFlagMove) != 0) {
                 mode = ParamMode::Move;
+            } else if ((pf & kFlagIn) != 0) {
+                mode = ParamMode::InBorrow;
             }
             info.paramTypes.push_back(pty);
             info.paramModes.push_back(mode);
@@ -9824,7 +9874,7 @@ private:
             } else if ((pf & kFlagMove) != 0) {
                 mode = ParamMode::Move;
             } else if ((pf & kFlagIn) != 0) {
-                mode = ParamMode::In;
+                mode = ParamMode::InBorrow;
             } else if (hasExpFn && i < expCopy.paramModes.size()) {
                 mode = expCopy.paramModes[i];
             }
@@ -9922,8 +9972,9 @@ private:
         pushScope();
         for (size_t i = 0; i < paramNodes.size(); ++i) {
             const bool isMut = (lamParams[i].mode == ParamMode::Inout || lamParams[i].mode == ParamMode::Move);
-            const uint32_t lid = addLocal(lamParams[i].name, lamParams[i].type, m_ast.spans[paramNodes[i]], isMut,
-                                          lamParams[i].mode == ParamMode::Inout, true);
+            const uint32_t lid =
+                addLocal(lamParams[i].name, lamParams[i].type, m_ast.spans[paramNodes[i]], isMut,
+                         lamParams[i].mode == ParamMode::Inout, true, lamParams[i].mode == ParamMode::InBorrow);
             lamParams[i].localId = lid;
             setNode(paramNodes[i], lamParams[i].type, TargetKind::Local, lid);
         }
@@ -10405,7 +10456,7 @@ private:
                                   + "' requires " + std::to_string(method->params.size()));
             } else {
                 for (size_t pi = 0; pi < fn.params.size(); ++pi) {
-                    if (fn.params[pi].mode != method->params[pi].mode
+                    if (!paramModesAbiCompatible(method->params[pi].type, fn.params[pi].mode, method->params[pi].mode)
                         || !typesCompatible(method->params[pi].type, fn.params[pi].type)) {
                         m_diags.error("E_SEMA_CAP_HANDLER_SIG", m_ast.spans[valNode],
                                       "parameter " + std::to_string(pi + 1) + " of handler '"
@@ -11311,7 +11362,8 @@ private:
         checkNeedsSatisfied({capId}, m_ast.spans[callId], cap.nameStr + "." + std::string(mname));
         const CapMethodInfo method = cap.methods[methodIdx];
         const bool argDiverged = checkCallArguments(callId, method.params, s, c, nullptr, nullptr,
-                                                    /*calleeNeedsScratch=*/capId == kCapScratch);
+                                                    /*calleeNeedsScratch=*/capId == kCapScratch,
+                                                    /*returnsView=*/containsAnyView(method.returnType));
         if (!method.failTypes.empty()) {
             if (!allowFallible) {
                 m_diags.error("E_SEMA_UNHANDLED_FAIL", m_ast.spans[callId],
@@ -11414,7 +11466,8 @@ private:
             const bool calleeNeedsScratch =
                 std::find(needsCaps.begin(), needsCaps.end(), kCapScratch) != needsCaps.end();
             const bool argDiverged =
-                checkCallArguments(callId, params, argStart, argCount, nullptr, nullptr, calleeNeedsScratch);
+                checkCallArguments(callId, params, argStart, argCount, nullptr, nullptr, calleeNeedsScratch,
+                                   /*returnsView=*/containsAnyView(retTy));
             const TypeId res = argDiverged ? kNeverType : retTy;
             setNode(callId, res, TargetKind::Fn, fnIdx);
             propagateCallResultBorrowsAndScratch(callId, res, argStart, argCount, calleeNeedsScratch);
@@ -11583,6 +11636,9 @@ private:
                     readRoots.insert(rl);
                 }
                 const bool paramIsMove = (m_ast.flags[pNode] & kFlagMove) != 0;
+                const bool paramIsExplicitIn = (m_ast.flags[pNode] & kFlagIn) != 0;
+                const ParamMode inferredMode =
+                    paramIsMove ? ParamMode::Move : (paramIsExplicitIn ? ParamMode::InBorrow : ParamMode::In);
                 if (!paramIsMove && at != kNeverType && at != kErrorType && m_out.types.isLinear(at)) {
                     if (m_ast.kinds[argExpr] == NodeKind::MoveExpr || !inspectPlaceMutability(argExpr).isPlace) {
                         m_diags.error("E_SEMA_LINEAR_DISCARD", m_ast.spans[argExpr],
@@ -11591,7 +11647,15 @@ private:
                                       "bind the linear value to a variable before borrowing it");
                     }
                 }
-                if (paramIsMove || (!m_out.types.isPlain(at) && !isCopyableView(at) && !m_out.types.isLinear(at))) {
+                const bool borrowByPtr = !paramIsMove && isParamPassedByPtr(m_out.types, at, inferredMode);
+                if (borrowByPtr && at != kNeverType && at != kErrorType && m_ast.kinds[argExpr] == NodeKind::MoveExpr) {
+                    m_diags.error("E_SEMA_MOVE_INTO_IN", m_ast.spans[argExpr],
+                                  "cannot 'move' into borrowed 'in' parameter '"
+                                      + std::string(m_strings.view(m_ast.names[pNode])) + "'",
+                                  "pass the value directly without `move`");
+                }
+                if (paramIsMove
+                    || (!borrowByPtr && !m_out.types.isPlain(at) && !isCopyableView(at) && !m_out.types.isLinear(at))) {
                     consumeValueIfAffine(argExpr);
                 }
                 if (paramIsMove && at != kNeverType && at != kErrorType && m_out.types.isLinear(at)) {
@@ -11698,6 +11762,9 @@ private:
             } else {
                 checkAssignable(params[i].type, argTypes[i], m_ast.spans[argNode],
                                 "argument '" + std::string(m_strings.view(params[i].name)) + "'");
+                if (containsAnyView(retTy)) {
+                    checkTempBorrowedInViewReturn(params[i], m_ast.a[argNode], argTypes[i]);
+                }
             }
         }
         setNode(calleeNode, retTy, TargetKind::Fn, fnIdx);
@@ -12448,7 +12515,8 @@ private:
             if (m_out.types.kindOf(lamTy) == TypeKind::FnType) {
                 const auto& actFti = m_out.types.fnTypeInfo(lamTy);
                 const bool sigOk = canCoerceClosureKind(actFti.kind, expFti.kind)
-                    && actFti.paramTypes == expFti.paramTypes && actFti.paramModes == expFti.paramModes
+                    && actFti.paramTypes == expFti.paramTypes
+                    && paramModeListsAbiCompatible(actFti.paramTypes, actFti.paramModes, expFti.paramModes)
                     && actFti.retType == kUnitType && actFti.errorType == kErrorType;
                 if (!sigOk) {
                     checkAssignable(expFnTy, lamTy, m_ast.spans[lamExpr], "'Table." + std::string(mname) + "' closure");
@@ -13934,7 +14002,8 @@ private:
                 setNode(callee, retTy, TargetKind::Fn, fnIdx);
                 const bool calleeNeedsScratch =
                     std::find(needsCaps.begin(), needsCaps.end(), kCapScratch) != needsCaps.end();
-                const bool argDiverged = checkCallArguments(id, params, s, c, nullptr, nullptr, calleeNeedsScratch);
+                const bool argDiverged = checkCallArguments(id, params, s, c, nullptr, nullptr, calleeNeedsScratch,
+                                                            /*returnsView=*/containsAnyView(retTy));
                 const TypeId res = argDiverged ? kNeverType : retTy;
                 setNode(id, res, TargetKind::Fn, fnIdx);
                 propagateCallResultBorrowsAndScratch(id, res, s, c, calleeNeedsScratch);
@@ -14862,7 +14931,8 @@ private:
                         const bool calleeNeedsScratch =
                             std::find(needsCaps.begin(), needsCaps.end(), kCapScratch) != needsCaps.end();
                         const bool argDiverged =
-                            checkCallArguments(id, params, s, c, nullptr, nullptr, calleeNeedsScratch);
+                            checkCallArguments(id, params, s, c, nullptr, nullptr, calleeNeedsScratch,
+                                               /*returnsView=*/containsAnyView(retTy));
                         const TypeId res = argDiverged ? kNeverType : retTy;
                         setNode(id, res, TargetKind::Fn, fnIdx);
                         propagateCallResultBorrowsAndScratch(id, res, s, c, calleeNeedsScratch);
@@ -15132,7 +15202,8 @@ private:
                     closureNeedsScratch = true;
                 }
                 const bool argDiverged =
-                    checkCallArguments(id, callParams, s, c, &initMutRoots, &initReadRoots, closureNeedsScratch);
+                    checkCallArguments(id, callParams, s, c, &initMutRoots, &initReadRoots, closureNeedsScratch,
+                                       /*returnsView=*/containsAnyView(fti.retType));
                 const TypeId res = argDiverged ? kNeverType : fti.retType;
                 setNode(id, res, TargetKind::ClosureCall, calleeTy);
                 propagateCallResultBorrowsAndScratch(id, res, s, c, closureNeedsScratch, callee);
@@ -15204,10 +15275,26 @@ private:
         return kErrorType;
     }
 
+    void checkTempBorrowedInViewReturn(const FnParamInfo& param, NodeId argExpr, TypeId argTy)
+    {
+        if (argTy == kNeverType || argTy == kErrorType) {
+            return;
+        }
+        if (param.mode == ParamMode::Inout || !isParamPassedByPtr(m_out.types, param.type, param.mode)) {
+            return;
+        }
+        if (!inspectPlaceMutability(argExpr).isPlace && !isConstPlace(argExpr)) {
+            m_diags.error("E_SEMA_TEMP_TABLE_SLICE", m_ast.spans[argExpr],
+                          "cannot return a view borrowing temporary argument for 'in' parameter '"
+                              + std::string(m_strings.view(param.name)) + "'",
+                          "bind the value to a local variable before passing it");
+        }
+    }
+
     bool checkCallArguments(NodeId callId, const std::vector<FnParamInfo>& params, uint32_t argStart, uint32_t argCount,
                             const std::unordered_set<uint32_t>* initialMutRoots = nullptr,
                             const std::unordered_set<uint32_t>* initialReadRoots = nullptr,
-                            bool calleeNeedsScratch = false)
+                            bool calleeNeedsScratch = false, bool returnsView = false)
     {
         if (argCount != params.size()) {
             m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[callId],
@@ -15357,8 +15444,8 @@ private:
                     readRoots.insert(usedLid);
                 }
                 checkAssignable(param.type, at, m_ast.spans[argExpr], "call argument");
-                if (param.mode == ParamMode::In && at != kNeverType && at != kErrorType
-                    && m_out.types.isLinear(param.type)) {
+                const bool isInMode = (param.mode == ParamMode::In || param.mode == ParamMode::InBorrow);
+                if (isInMode && at != kNeverType && at != kErrorType && m_out.types.isLinear(param.type)) {
                     if (m_ast.kinds[argExpr] == NodeKind::MoveExpr || !inspectPlaceMutability(argExpr).isPlace) {
                         m_diags.error("E_SEMA_LINEAR_DISCARD", m_ast.spans[argExpr],
                                       "cannot pass a temporary or moved linear value to borrowed 'in' parameter '"
@@ -15366,16 +15453,18 @@ private:
                                       "bind the linear value to a variable before borrowing it");
                     }
                 }
-                const bool borrowInteriorMut = (param.mode == ParamMode::In && m_out.types.isInteriorMut(param.type));
-                if (borrowInteriorMut && at != kNeverType && at != kErrorType
-                    && m_ast.kinds[argExpr] == NodeKind::MoveExpr) {
+                const bool borrowByPtr = isInMode && isParamPassedByPtr(m_out.types, param.type, param.mode);
+                if (borrowByPtr && at != kNeverType && at != kErrorType && m_ast.kinds[argExpr] == NodeKind::MoveExpr) {
                     m_diags.error("E_SEMA_MOVE_INTO_IN", m_ast.spans[argExpr],
                                   "cannot 'move' into borrowed 'in' parameter '"
                                       + std::string(m_strings.view(param.name)) + "'",
                                   "pass the value directly without `move`");
                 }
+                if (returnsView) {
+                    checkTempBorrowedInViewReturn(param, argExpr, at);
+                }
                 if (param.mode == ParamMode::Move
-                    || (!borrowInteriorMut && !m_out.types.isPlain(param.type) && !isCopyableView(param.type)
+                    || (!borrowByPtr && !m_out.types.isPlain(param.type) && !isCopyableView(param.type)
                         && !m_out.types.isLinear(param.type))) {
                     consumeValueIfAffine(argExpr);
                 }

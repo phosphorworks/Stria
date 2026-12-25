@@ -163,6 +163,24 @@ struct FnParamInfo
     uint32_t localId = 0;
 };
 
+// Returns true when a parameter passes by pointer in C11 and keeps ownership in the caller.
+inline bool isParamPassedByPtr(const TypePool& types, TypeId ty, ParamMode mode)
+{
+    if (mode == ParamMode::Inout) {
+        return true;
+    }
+    if (ty == kErrorType || ty == kNeverType) {
+        return false;
+    }
+    if (mode == ParamMode::In) {
+        return types.isInteriorMut(ty);
+    }
+    if (mode == ParamMode::InBorrow) {
+        return types.isInteriorMut(ty) || (types.needsDrop(ty) && !types.isLinear(ty));
+    }
+    return false;
+}
+
 struct CapMethodInfo
 {
     SymId name = kInvalidSym;

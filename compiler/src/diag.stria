@@ -1,0 +1,347 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+module diag
+
+import source
+
+pub const SEV_ERROR: u8 = 0u8
+pub const SEV_WARNING: u8 = 1u8
+pub const SEV_NOTE: u8 = 2u8
+
+pub struct Diag {
+    code: String,
+    severity: u8,
+    span: source.Span,
+    message: String,
+    hint: String,
+}
+
+pub struct DiagBag {
+    items: Vec[Diag],
+    error_count: u32,
+}
+
+struct DigitBuf {
+    data: [u8; 32],
+}
+
+pub fn new() -> DiagBag needs Alloc {
+    DiagBag.{
+        items: Vec.[Diag].new(),
+        error_count: 0u32,
+    }
+}
+
+pub fn emit(
+    inout bag: DiagBag,
+    severity: u8,
+    code: Str,
+    sp: source.Span,
+    message: Str,
+    hint: Str,
+) needs Alloc {
+    if severity == SEV_ERROR {
+        bag.error_count = bag.error_count + 1u32
+    }
+    let d = Diag.{
+        code: String.from_str(code),
+        severity: severity,
+        span: sp,
+        message: String.from_str(message),
+        hint: String.from_str(hint),
+    }
+    Vec.push(inout bag.items, move d)
+}
+
+pub fn error(inout bag: DiagBag, code: Str, sp: source.Span, message: Str) needs Alloc {
+    emit(inout bag, SEV_ERROR, code, sp, message, "")
+}
+
+pub fn error_with_hint(
+    inout bag: DiagBag,
+    code: Str,
+    sp: source.Span,
+    message: Str,
+    hint: Str,
+) needs Alloc {
+    emit(inout bag, SEV_ERROR, code, sp, message, hint)
+}
+
+pub fn warning(inout bag: DiagBag, code: Str, sp: source.Span, message: Str) needs Alloc {
+    emit(inout bag, SEV_WARNING, code, sp, message, "")
+}
+
+pub fn has_errors(in bag: DiagBag) -> bool {
+    bag.error_count > 0u32
+}
+
+pub fn error_count(in bag: DiagBag) -> u32 {
+    bag.error_count
+}
+
+pub fn len(in bag: DiagBag) -> u32 {
+    u32.trunc(Vec.len(bag.items))
+}
+
+pub fn has_code(in bag: DiagBag, code: Str) -> bool {
+    let n = Vec.len(bag.items)
+    for i in 0usize..n {
+        if String.as_str(bag.items[i].code) == code {
+            return true
+        }
+    }
+    false
+}
+
+pub fn clear(inout bag: DiagBag) {
+    Vec.clear(inout bag.items)
+    bag.error_count = 0u32
+}
+
+fn severity_name(sev: u8) -> Str {
+    if sev == SEV_WARNING {
+        return "warning"
+    }
+    if sev == SEV_NOTE {
+        return "note"
+    }
+    "error"
+}
+
+pub fn push_u64_dec(inout out: String, n: u64) needs Alloc {
+    if n == 0u64 {
+        String.push_str(inout out, "0")
+        return
+    }
+    var rev = DigitBuf.{ ..zeroed }
+    var fwd = DigitBuf.{ ..zeroed }
+    var count: usize = 0usize
+    var v = n
+    loop {
+        if v == 0u64 {
+            break
+        }
+        let d = u8.trunc(v % 10u64)
+        rev.data[count] = '0' + d
+        count = count + 1usize
+        v = v / 10u64
+    }
+    for i in 0usize..count {
+        fwd.data[i] = rev.data[(count - 1usize) - i]
+    }
+    String.push_str(inout out, Slice.sub(Slice.as_view(fwd.data), 0usize, count))
+}
+
+pub fn push_u32_dec(inout out: String, n: u32) needs Alloc {
+    push_u64_dec(inout out, u64.from(n))
+}
+
+fn push_byte(inout out: String, b: u8) needs Alloc {
+    var one: [u8; 1] = [b]
+    String.push_str(inout out, Slice.as_view(one))
+}
+
+fn hex_nibble(v: u8) -> u8 {
+    let lo = v & 0x0Fu8
+    if lo < 10u8 {
+        '0' + lo
+    } else {
+        'a' + (lo - 10u8)
+    }
+}
+
+pub fn push_json_escaped(inout out: String, text: Str) needs Alloc {
+    String.push_str(inout out, "\"")
+    let n = Slice.len(text)
+    var run_start: usize = 0usize
+    var i: usize = 0usize
+    loop {
+        if i >= n {
+            break
+        }
+        let c = text[i]
+        let needs_escape = (c == '"') or (c == '\\') or (c < 0x20u8)
+        if needs_escape {
+            if i > run_start {
+                String.push_str(inout out, Slice.sub(text, run_start, i))
+            }
+            if c == '"' {
+                String.push_str(inout out, "\\\"")
+            } else if c == '\\' {
+                String.push_str(inout out, "\\\\")
+            } else if c == 0x08u8 {
+                String.push_str(inout out, "\\b")
+            } else if c == 0x0Cu8 {
+                String.push_str(inout out, "\\f")
+            } else if c == '\n' {
+                String.push_str(inout out, "\\n")
+            } else if c == '\r' {
+                String.push_str(inout out, "\\r")
+            } else if c == '\t' {
+                String.push_str(inout out, "\\t")
+            } else {
+                var esc: [u8; 6] = ['\\', 'u', '0', '0', hex_nibble(c >> 4u8), hex_nibble(c)]
+                String.push_str(inout out, Slice.as_view(esc))
+            }
+            run_start = i + 1usize
+        }
+        i = i + 1usize
+    }
+    if n > run_start {
+        String.push_str(inout out, Slice.sub(text, run_start, n))
+    }
+    String.push_str(inout out, "\"")
+}
+
+fn push_repeat_byte(inout out: String, b: u8, count: u32) needs Alloc {
+    var i: u32 = 0u32
+    loop {
+        if i >= count {
+            break
+        }
+        push_byte(inout out, b)
+        i = i + 1u32
+    }
+}
+
+pub fn render_human(in bag: DiagBag, in sm: source.SourceMap) -> String needs Alloc {
+    var out = String.with_capacity(256usize)
+    let n = Vec.len(bag.items)
+    for i in 0usize..n {
+        let has_file = source.valid_file(sm, bag.items[i].span.file_id)
+        let lc = if has_file {
+            source.line_col(sm, bag.items[i].span)
+        } else {
+            source.LineCol.{ line: 1u32, col: 1u32 }
+        }
+        let path = if has_file {
+            source.file_path(sm, bag.items[i].span.file_id)
+        } else {
+            "<unknown>"
+        }
+        String.push_str(inout out, path)
+        String.push_str(inout out, ":")
+        push_u32_dec(inout out, lc.line)
+        String.push_str(inout out, ":")
+        push_u32_dec(inout out, lc.col)
+        String.push_str(inout out, ": ")
+        String.push_str(inout out, severity_name(bag.items[i].severity))
+        String.push_str(inout out, "[")
+        String.push_str(inout out, String.as_str(bag.items[i].code))
+        String.push_str(inout out, "]: ")
+        String.push_str(inout out, String.as_str(bag.items[i].message))
+        String.push_str(inout out, "\n")
+        if has_file {
+            let line = source.line_text(sm, bag.items[i].span.file_id, lc.line)
+            let col_zero = if lc.col > 0u32 { lc.col - 1u32 } else { 0u32 }
+            let line_len = u32.trunc(Slice.len(line))
+            let rem = if col_zero < line_len { line_len - col_zero } else { 1u32 }
+            let raw_len = if bag.items[i].span.len > 0u32 { bag.items[i].span.len } else { 1u32 }
+            let clamped = if raw_len < rem { raw_len } else { rem }
+            let caret_len = if clamped > 0u32 { clamped } else { 1u32 }
+            String.push_str(inout out, "  ")
+            String.push_str(inout out, line)
+            String.push_str(inout out, "\n  ")
+            push_repeat_byte(inout out, ' ', col_zero)
+            push_repeat_byte(inout out, '^', caret_len)
+            String.push_str(inout out, "\n")
+        }
+        if !String.is_empty(bag.items[i].hint) {
+            String.push_str(inout out, "  hint: ")
+            String.push_str(inout out, String.as_str(bag.items[i].hint))
+            String.push_str(inout out, "\n")
+        }
+    }
+    out
+}
+
+pub fn push_diagnostics_json_array(inout out: String, in bag: DiagBag, in sm: source.SourceMap) needs Alloc {
+    String.push_str(inout out, "[")
+    let n = Vec.len(bag.items)
+    for i in 0usize..n {
+        if i > 0usize {
+            String.push_str(inout out, ",")
+        }
+        let sp = bag.items[i].span
+        let has_file = source.valid_file(sm, sp.file_id)
+        let lc = if has_file {
+            source.line_col(sm, sp)
+        } else {
+            source.LineCol.{ line: 1u32, col: 1u32 }
+        }
+        let path = if has_file {
+            source.file_path(sm, sp.file_id)
+        } else {
+            "<unknown>"
+        }
+        let byte_end = u64.from(sp.off) + u64.from(sp.len)
+        String.push_str(inout out, "{\"code\":")
+        push_json_escaped(inout out, String.as_str(bag.items[i].code))
+        String.push_str(inout out, ",\"severity\":")
+        push_json_escaped(inout out, severity_name(bag.items[i].severity))
+        String.push_str(inout out, ",\"span\":{\"file\":")
+        push_json_escaped(inout out, path)
+        String.push_str(inout out, ",\"line\":")
+        push_u32_dec(inout out, lc.line)
+        String.push_str(inout out, ",\"col\":")
+        push_u32_dec(inout out, lc.col)
+        String.push_str(inout out, ",\"byte_start\":")
+        push_u32_dec(inout out, sp.off)
+        String.push_str(inout out, ",\"byte_end\":")
+        push_u64_dec(inout out, byte_end)
+        String.push_str(inout out, "},\"message\":")
+        push_json_escaped(inout out, String.as_str(bag.items[i].message))
+        if !String.is_empty(bag.items[i].hint) {
+            String.push_str(inout out, ",\"hint\":")
+            push_json_escaped(inout out, String.as_str(bag.items[i].hint))
+        }
+        String.push_str(inout out, ",\"fixes\":[]}")
+    }
+    String.push_str(inout out, "]")
+}
+
+pub fn render_json(in bag: DiagBag, in sm: source.SourceMap) -> String needs Alloc {
+    var out = String.with_capacity(256usize)
+    if has_errors(bag) {
+        String.push_str(inout out, "{\"ok\":false,\"diagnostics\":")
+    } else {
+        String.push_str(inout out, "{\"ok\":true,\"diagnostics\":")
+    }
+    push_diagnostics_json_array(inout out, bag, sm)
+    String.push_str(inout out, "}\n")
+    out
+}
+
+test "diagnostic bag and json escaping" {
+    var sm = source.new()
+    let fid = source.add_file_str(inout sm, "bad.stria", "module bad\nlet x = \"hi\"\n")
+    var bag = new()
+    assert(!has_errors(bag))
+    warning(inout bag, "W_TEST", source.span_new(fid, 0u32, 6u32), "sample warning")
+    assert(!has_errors(bag))
+    assert(has_code(bag, "W_TEST"))
+
+    error_with_hint(
+        inout bag,
+        "E_TEST",
+        source.span_new(fid, 11u32, 3u32),
+        "bad \"quote\" and \\slash\nline2",
+        "fix it",
+    )
+    assert(has_errors(bag))
+    assert(error_count(bag) == 1u32)
+    assert(len(bag) == 2u32)
+    assert(has_code(bag, "E_TEST"))
+
+    let json = render_json(bag, sm)
+    let js = String.as_str(json)
+    assert(Slice.len(js) > 40usize)
+
+    var esc = String.new()
+    push_json_escaped(inout esc, "a\"b\\c\nd\te\x01")
+    assert(String.as_str(esc) == "\"a\\\"b\\\\c\\nd\\te\\u0001\"")
+
+    let human = render_human(bag, sm)
+    assert(String.len(human) > 20usize)
+}
