@@ -370,3 +370,42 @@ StriaOsBuf* stria_os_cwd_open(void)
         cap *= 2u;
     }
 }
+
+double stria_os_parse_f64(const uint8_t* data, size_t len)
+{
+    if (data == NULL || len == 0u) {
+        return 0.0;
+    }
+    char stack_buf[256];
+    char* buf = stack_buf;
+    int heap = 0;
+    if (len >= sizeof(stack_buf)) {
+        if (len == SIZE_MAX) {
+            return 0.0;
+        }
+        buf = (char*)malloc(len + 1u);
+        if (buf == NULL) {
+            return 0.0;
+        }
+        heap = 1;
+    }
+    size_t out = 0u;
+    for (size_t i = 0u; i < len; ++i) {
+        const uint8_t b = data[i];
+        if (b == (uint8_t)'_') {
+            continue;
+        }
+        buf[out++] = (char)b;
+    }
+    if (out >= 3u && buf[out - 3u] == 'f'
+        && ((buf[out - 2u] == '3' && buf[out - 1u] == '2') || (buf[out - 2u] == '6' && buf[out - 1u] == '4'))) {
+        out -= 3u;
+    }
+    buf[out] = '\0';
+    char* end = NULL;
+    const double val = strtod(buf, &end);
+    if (heap) {
+        free(buf);
+    }
+    return val;
+}

@@ -6,6 +6,7 @@
 #include "Lexer.h"
 #include "Parser.h"
 #include "Sema.h"
+#include "SelfHostTestHelpers.h"
 #include "Source.h"
 #include "TestHelpers.h"
 
@@ -22,44 +23,12 @@
 
 namespace {
 
+using StriaSelfHost::addActiveSanitizerFlags;
+using StriaSelfHost::buildSelfHostBinary;
+using StriaSelfHost::copyDirExcludingCache;
+using StriaSelfHost::extractJsonUint;
 using StriaTest::ProcResult;
 using StriaTest::runCommand;
-
-void copyDirExcludingCache(const std::filesystem::path& src, const std::filesystem::path& dst)
-{
-    std::error_code ec;
-    std::filesystem::create_directories(dst, ec);
-    ASSERT_FALSE(ec) << ec.message();
-    for (const auto& entry : std::filesystem::recursive_directory_iterator(src, ec)) {
-        ASSERT_FALSE(ec) << ec.message();
-        const auto rel = std::filesystem::relative(entry.path(), src, ec);
-        ASSERT_FALSE(ec) << ec.message();
-        if (rel.begin() != rel.end() && *rel.begin() == ".stria-cache") {
-            continue;
-        }
-        const auto target = dst / rel;
-        if (entry.is_directory()) {
-            std::filesystem::create_directories(target, ec);
-        } else if (entry.is_regular_file()) {
-            std::filesystem::create_directories(target.parent_path(), ec);
-            std::filesystem::copy_file(entry.path(), target, std::filesystem::copy_options::overwrite_existing, ec);
-        }
-        ASSERT_FALSE(ec) << ec.message();
-    }
-}
-
-void addActiveSanitizerFlags([[maybe_unused]] std::vector<std::string>& args)
-{
-#if defined(__SANITIZE_ADDRESS__)
-    args.emplace_back("-fsanitize=address,undefined");
-    args.emplace_back("-fno-sanitize-recover=all");
-#elif defined(__has_feature)
-#if __has_feature(address_sanitizer)
-    args.emplace_back("-fsanitize=address,undefined");
-    args.emplace_back("-fno-sanitize-recover=all");
-#endif
-#endif
-}
 
 std::vector<std::filesystem::path> collectStriaFiles(const std::filesystem::path& dir)
 {
@@ -282,50 +251,6 @@ bool isValidJson(std::string_view text)
     return checker.parseAll();
 }
 
-uint64_t extractJsonUint(std::string_view json, std::string_view key)
-{
-    const std::string needle = "\"" + std::string(key) + "\":";
-    const size_t pos = json.find(needle);
-    if (pos == std::string_view::npos) {
-        return 0;
-    }
-    size_t i = pos + needle.size();
-    uint64_t val = 0;
-    while (i < json.size() && std::isdigit(static_cast<unsigned char>(json[i]))) {
-        val = (val * 10ULL) + static_cast<uint64_t>(json[i] - '0');
-        ++i;
-    }
-    return val;
-}
-
-bool buildSelfHostBinary(const std::filesystem::path& compilerDir, const std::filesystem::path& cPath,
-                         const std::string& cc, const std::filesystem::path& outBin, std::string& errOut)
-{
-    const auto bridgeDir = compilerDir / "src" / "sys";
-    const auto bridgeC = bridgeDir / "os_bridge.c";
-    std::vector<std::string> args = {
-        cc,
-        "-std=c11",
-        "-Wall",
-        "-Wextra",
-        "-Wpedantic",
-        "-Werror",
-        "-O2",
-        "-I" + bridgeDir.string(),
-        cPath.string(),
-        bridgeC.string(),
-        "-o",
-        outBin.string(),
-    };
-    addActiveSanitizerFlags(args);
-    const ProcResult r = runCommand(args);
-    if (r.exitCode != 0) {
-        errOut = r.stderrText;
-        return false;
-    }
-    return true;
-}
-
 TEST(SelfHostFrontendTest, InlineUnitTestsPassCleanly)
 {
     const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
@@ -334,7 +259,9 @@ TEST(SelfHostFrontendTest, InlineUnitTestsPassCleanly)
     const StriaTest::TempDirGuard guard(dir);
 
     const auto projDir = guard.path() / "compiler";
-    ASSERT_NO_FATAL_FAILURE(copyDirExcludingCache(std::filesystem::path(STRIA_SOURCE_DIR) / "compiler", projDir));
+    std::string copyErr;
+    ASSERT_TRUE(copyDirExcludingCache(std::filesystem::path(STRIA_SOURCE_DIR) / "compiler", projDir, copyErr))
+        << copyErr;
 
     const ProcResult res = runCommand({STRIA_BIN_PATH, "test", projDir.string()});
     ASSERT_EQ(res.exitCode, 0) << "stderr:\n" << res.stderrText << "\nstdout:\n" << res.stdoutText;
@@ -358,7 +285,9 @@ TEST(SelfHostFrontendTest, StrictGccAndClangBuildAndParseAllRepoStriaFiles)
     const StriaTest::TempDirGuard guard(dir);
 
     const auto projDir = guard.path() / "compiler";
-    ASSERT_NO_FATAL_FAILURE(copyDirExcludingCache(std::filesystem::path(STRIA_SOURCE_DIR) / "compiler", projDir));
+    std::string copyErr;
+    ASSERT_TRUE(copyDirExcludingCache(std::filesystem::path(STRIA_SOURCE_DIR) / "compiler", projDir, copyErr))
+        << copyErr;
 
     const auto cPath = guard.path() / "stria_selfhost.c";
     const ProcResult emitRes = runCommand({STRIA_BIN_PATH, "emit-c", projDir.string(), "-o", cPath.string()});
@@ -440,7 +369,9 @@ TEST(SelfHostFrontendTest, RejectsMalformedInputsWithStructuredJsonDiagnostics)
     const StriaTest::TempDirGuard guard(dir);
 
     const auto projDir = guard.path() / "compiler";
-    ASSERT_NO_FATAL_FAILURE(copyDirExcludingCache(std::filesystem::path(STRIA_SOURCE_DIR) / "compiler", projDir));
+    std::string copyErr;
+    ASSERT_TRUE(copyDirExcludingCache(std::filesystem::path(STRIA_SOURCE_DIR) / "compiler", projDir, copyErr))
+        << copyErr;
 
     const auto cPath = guard.path() / "stria_selfhost.c";
     const ProcResult emitRes = runCommand({STRIA_BIN_PATH, "emit-c", projDir.string(), "-o", cPath.string()});
@@ -471,7 +402,10 @@ TEST(SelfHostFrontendTest, RejectsMalformedInputsWithStructuredJsonDiagnostics)
 
     for (const auto& tc : cases) {
         const auto filePath = guard.path() / tc.name;
-        ASSERT_TRUE(StriaTest::writeTextFile(filePath, tc.source));
+        if (!StriaTest::writeTextFile(filePath, tc.source)) {
+            ADD_FAILURE() << "failed to write " << tc.name;
+            continue;
+        }
         const ProcResult r = runCommand({binPath.string(), "parse", filePath.string(), "--json"});
         EXPECT_NE(r.exitCode, 0) << tc.name << " stdout:\n" << r.stdoutText;
         EXPECT_TRUE(r.stderrText.empty()) << tc.name << " stderr:\n" << r.stderrText;
@@ -490,17 +424,20 @@ TEST(SelfHostFrontendTest, RejectsMalformedInputsWithStructuredJsonDiagnostics)
     // Verify mixed `&&` and `||` reports all three diagnostics.
     {
         const auto mixPath = guard.path() / "logic_mix.stria";
-        ASSERT_TRUE(
-            StriaTest::writeTextFile(mixPath, "module bad\nfn f(a: bool, b: bool, c: bool) -> bool { a && b || c }\n"));
-        const ProcResult r = runCommand({binPath.string(), "parse", mixPath.string(), "--json"});
-        EXPECT_NE(r.exitCode, 0) << "stdout:\n" << r.stdoutText << "\nstderr:\n" << r.stderrText;
-        EXPECT_TRUE(r.stderrText.empty()) << r.stderrText;
-        if (isValidJson(r.stdoutText)) {
-            EXPECT_NE(r.stdoutText.find("\"code\":\"E_PRIOR_LOGICAL_AND\""), std::string::npos) << r.stdoutText;
-            EXPECT_NE(r.stdoutText.find("\"code\":\"E_PRIOR_LOGICAL_OR\""), std::string::npos) << r.stdoutText;
-            EXPECT_NE(r.stdoutText.find("\"code\":\"E_PRECEDENCE_MIX\""), std::string::npos) << r.stdoutText;
+        if (!StriaTest::writeTextFile(mixPath,
+                                      "module bad\nfn f(a: bool, b: bool, c: bool) -> bool { a && b || c }\n")) {
+            ADD_FAILURE() << "failed to write logic_mix.stria";
         } else {
-            ADD_FAILURE() << "logic_mix invalid JSON:\n" << r.stdoutText;
+            const ProcResult r = runCommand({binPath.string(), "parse", mixPath.string(), "--json"});
+            EXPECT_NE(r.exitCode, 0) << "stdout:\n" << r.stdoutText << "\nstderr:\n" << r.stderrText;
+            EXPECT_TRUE(r.stderrText.empty()) << r.stderrText;
+            if (isValidJson(r.stdoutText)) {
+                EXPECT_NE(r.stdoutText.find("\"code\":\"E_PRIOR_LOGICAL_AND\""), std::string::npos) << r.stdoutText;
+                EXPECT_NE(r.stdoutText.find("\"code\":\"E_PRIOR_LOGICAL_OR\""), std::string::npos) << r.stdoutText;
+                EXPECT_NE(r.stdoutText.find("\"code\":\"E_PRECEDENCE_MIX\""), std::string::npos) << r.stdoutText;
+            } else {
+                ADD_FAILURE() << "logic_mix invalid JSON:\n" << r.stdoutText;
+            }
         }
     }
 

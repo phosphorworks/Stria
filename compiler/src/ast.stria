@@ -233,6 +233,100 @@ pub fn node_count(in pool: AstPool) -> u32 {
     }
 }
 
+const MAX_CLONE_DEPTH: u32 = 512u32
+
+fn clone_node_list_depth(inout pool: AstPool, start: u32, count: u32, depth: u32) -> NodeList needs Alloc {
+    if (count == 0u32) or (depth >= MAX_CLONE_DEPTH) {
+        return NodeList.{ start: 0u32, count: 0u32 }
+    }
+    var cloned = Vec.[u32].with_capacity(usize.from(count))
+    let total = Vec.len(pool.lists)
+    for i in 0u32..count {
+        let pos = usize.from(start) + usize.from(i)
+        if pos >= total {
+            break
+        }
+        let orig = pool.lists[pos]
+        Vec.push(inout cloned, clone_subtree_depth(inout pool, orig, depth + 1u32))
+    }
+    add_list(inout pool, Vec.as_slice(cloned))
+}
+
+fn clone_subtree_depth(inout pool: AstPool, root: u32, depth: u32) -> u32 needs Alloc {
+    let idx = usize.from(root)
+    if (root == INVALID_NODE) or (idx >= Vec.len(pool.kinds)) or (depth >= MAX_CLONE_DEPTH) {
+        return INVALID_NODE
+    }
+
+    let kind = pool.kinds[idx]
+    let sp = span_of(pool, root)
+    let name = pool.names[idx]
+    let flag_bits = pool.flags[idx]
+    var fa = pool.a[idx]
+    var fb = pool.b[idx]
+    var fc = pool.c[idx]
+    var fd = pool.extra[idx]
+
+    let has_list_ab = (kind == NODE_FILE) or (kind == NODE_BLOCK) or (kind == NODE_TUPLE_EXPR) or
+        (kind == NODE_ARRAY_EXPR) or (kind == NODE_TYPE_TUPLE) or (kind == NODE_PATTERN_TUPLE) or
+        (kind == NODE_OVERLAY_DECL) or (kind == NODE_CAP_DECL) or (kind == NODE_CAPSET_DECL) or
+        (kind == NODE_ATTR) or (kind == NODE_VARIANT) or (kind == NODE_STRUCT_DECL) or
+        (kind == NODE_TABLE_DECL) or (kind == NODE_ENUM_DECL)
+    let has_list_ab_cd = (kind == NODE_FN_DECL) or (kind == NODE_LAMBDA_EXPR)
+    let has_list_ab_c = (kind == NODE_GEN_PARAM) or (kind == NODE_TYPE_DECL) or (kind == NODE_WITH_STMT) or
+        (kind == NODE_TYPE_FN) or (kind == NODE_CALL_EXPR) or (kind == NODE_STRUCT_LIT_EXPR) or
+        (kind == NODE_GENERIC_APPLY_EXPR) or (kind == NODE_TYPE_PATH) or (kind == NODE_PATTERN_PATH) or
+        (kind == NODE_PATTERN_DOT_VARIANT) or (kind == NODE_MATCH_EXPR)
+    let has_abc = (kind == NODE_MATCH_ARM) or (kind == NODE_IF_EXPR) or (kind == NODE_FOR_STMT) or
+        (kind == NODE_WEAK_STMT) or (kind == NODE_LET_STMT)
+    let has_ab = (kind == NODE_VAR_STMT) or (kind == NODE_CATCH_EXPR) or (kind == NODE_BINARY_EXPR) or
+        (kind == NODE_RANGE_EXPR) or (kind == NODE_ASSIGN_STMT) or (kind == NODE_COALESCE_EXPR) or
+        (kind == NODE_INDEX_EXPR) or (kind == NODE_TYPE_ARRAY) or (kind == NODE_CONST_DECL)
+    let has_a = (kind == NODE_UNARY_EXPR) or (kind == NODE_MOVE_EXPR) or (kind == NODE_FAIL_EXPR) or
+        (kind == NODE_TRY_EXPR) or (kind == NODE_DEFER_STMT) or (kind == NODE_ERRDEFER_STMT) or
+        (kind == NODE_RETURN_STMT) or (kind == NODE_BREAK_STMT) or (kind == NODE_EXPR_STMT) or
+        (kind == NODE_LOOP_EXPR) or (kind == NODE_TRUST_EXPR) or (kind == NODE_SCOPE_STMT) or
+        (kind == NODE_TEST_DECL) or (kind == NODE_STATIC_ASSERT_DECL) or (kind == NODE_CALL_ARG) or
+        (kind == NODE_FIELD_DECL) or (kind == NODE_COL_DECL) or (kind == NODE_PARAM) or
+        (kind == NODE_TYPE_VIEW) or (kind == NODE_FIELD_EXPR) or (kind == NODE_TUPLE_INDEX_EXPR) or
+        (kind == NODE_FIELD_INIT) or (kind == NODE_CAP_BIND) or (kind == NODE_CONTRACT) or
+        (kind == NODE_ATTR_ARG) or (kind == NODE_FAILS_ITEM)
+
+    let next_depth = depth + 1u32
+    if has_list_ab {
+        let nl = clone_node_list_depth(inout pool, fa, fb, next_depth)
+        fa = nl.start
+        fb = nl.count
+    } else if has_list_ab_cd {
+        let nl = clone_node_list_depth(inout pool, fa, fb, next_depth)
+        fa = nl.start
+        fb = nl.count
+        fc = clone_subtree_depth(inout pool, fc, next_depth)
+        fd = clone_subtree_depth(inout pool, fd, next_depth)
+    } else if has_list_ab_c {
+        let nl = clone_node_list_depth(inout pool, fa, fb, next_depth)
+        fa = nl.start
+        fb = nl.count
+        fc = clone_subtree_depth(inout pool, fc, next_depth)
+    } else if has_abc {
+        fa = clone_subtree_depth(inout pool, fa, next_depth)
+        fb = clone_subtree_depth(inout pool, fb, next_depth)
+        fc = clone_subtree_depth(inout pool, fc, next_depth)
+    } else if has_ab {
+        fa = clone_subtree_depth(inout pool, fa, next_depth)
+        fb = clone_subtree_depth(inout pool, fb, next_depth)
+    } else if has_a {
+        fa = clone_subtree_depth(inout pool, fa, next_depth)
+    }
+
+    add(inout pool, kind, sp, name, flag_bits, fa, fb, fc, fd)
+}
+
+// Clones an AST subtree so each generic function instantiation owns distinct node ids.
+pub fn clone_subtree(inout pool: AstPool, root: u32) -> u32 needs Alloc {
+    clone_subtree_depth(inout pool, root, 0u32)
+}
+
 test "ast pool stores SoA nodes and node lists" {
     var pool = new()
     assert(node_count(pool) == 0u32)
@@ -248,4 +342,13 @@ test "ast pool stores SoA nodes and node lists" {
     let list = add_list(inout pool, Vec.as_slice(ids))
     assert((list.start == 0u32) and (list.count == 1u32))
     assert(pool.lists[0usize] == n1)
+
+    let blk = add(inout pool, NODE_BLOCK, sp, intern.INVALID_SYM, 0u32, list.start, list.count, 0u32, 0u32)
+    let blk_copy = clone_subtree(inout pool, blk)
+    assert(blk_copy != blk)
+    assert(pool.kinds[usize.from(blk_copy)] == NODE_BLOCK)
+    assert(pool.b[usize.from(blk_copy)] == 1u32)
+    let child_copy = pool.lists[usize.from(pool.a[usize.from(blk_copy)])]
+    assert(child_copy != n1)
+    assert(pool.names[usize.from(child_copy)] == 7u32)
 }

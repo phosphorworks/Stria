@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Phosphor Works Team
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include "SelfHostTestHelpers.h"
 #include "TestHelpers.h"
 
 #include <gtest/gtest.h>
@@ -15,44 +16,11 @@
 
 namespace SelfHostSemaDetail {
 
+using StriaSelfHost::buildSelfHostBinary;
+using StriaSelfHost::copyDirExcludingCache;
+using StriaSelfHost::extractJsonUint;
 using StriaTest::ProcResult;
 using StriaTest::runCommand;
-
-void copyDirExcludingCache(const std::filesystem::path& src, const std::filesystem::path& dst)
-{
-    std::error_code ec;
-    std::filesystem::create_directories(dst, ec);
-    ASSERT_FALSE(ec) << ec.message();
-    for (const auto& entry : std::filesystem::recursive_directory_iterator(src, ec)) {
-        ASSERT_FALSE(ec) << ec.message();
-        const auto rel = std::filesystem::relative(entry.path(), src, ec);
-        ASSERT_FALSE(ec) << ec.message();
-        if (rel.begin() != rel.end() && *rel.begin() == ".stria-cache") {
-            continue;
-        }
-        const auto target = dst / rel;
-        if (entry.is_directory()) {
-            std::filesystem::create_directories(target, ec);
-        } else if (entry.is_regular_file()) {
-            std::filesystem::create_directories(target.parent_path(), ec);
-            std::filesystem::copy_file(entry.path(), target, std::filesystem::copy_options::overwrite_existing, ec);
-        }
-        ASSERT_FALSE(ec) << ec.message();
-    }
-}
-
-void addActiveSanitizerFlags([[maybe_unused]] std::vector<std::string>& args)
-{
-#if defined(__SANITIZE_ADDRESS__)
-    args.emplace_back("-fsanitize=address,undefined");
-    args.emplace_back("-fno-sanitize-recover=all");
-#elif defined(__has_feature)
-#if __has_feature(address_sanitizer)
-    args.emplace_back("-fsanitize=address,undefined");
-    args.emplace_back("-fno-sanitize-recover=all");
-#endif
-#endif
-}
 
 class JsonValidator
 {
@@ -258,50 +226,6 @@ bool isValidJson(std::string_view text)
     return validator.parseAll();
 }
 
-uint64_t extractJsonUint(std::string_view json, std::string_view key)
-{
-    const std::string needle = "\"" + std::string(key) + "\":";
-    const size_t pos = json.find(needle);
-    if (pos == std::string_view::npos) {
-        return 0;
-    }
-    size_t i = pos + needle.size();
-    uint64_t val = 0;
-    while (i < json.size() && std::isdigit(static_cast<unsigned char>(json[i]))) {
-        val = (val * 10ULL) + static_cast<uint64_t>(json[i] - '0');
-        ++i;
-    }
-    return val;
-}
-
-bool buildSelfHostBinary(const std::filesystem::path& compilerDir, const std::filesystem::path& cPath,
-                         const std::string& cc, const std::filesystem::path& outBin, std::string& errOut)
-{
-    const auto bridgeDir = compilerDir / "src" / "sys";
-    const auto bridgeC = bridgeDir / "os_bridge.c";
-    std::vector<std::string> args = {
-        cc,
-        "-std=c11",
-        "-Wall",
-        "-Wextra",
-        "-Wpedantic",
-        "-Werror",
-        "-O2",
-        "-I" + bridgeDir.string(),
-        cPath.string(),
-        bridgeC.string(),
-        "-o",
-        outBin.string(),
-    };
-    addActiveSanitizerFlags(args);
-    const ProcResult r = runCommand(args);
-    if (r.exitCode != 0) {
-        errOut = r.stderrText;
-        return false;
-    }
-    return true;
-}
-
 TEST(SelfHostSemaTest, InlineUnitTestsPassCleanly)
 {
     const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
@@ -310,7 +234,9 @@ TEST(SelfHostSemaTest, InlineUnitTestsPassCleanly)
     const StriaTest::TempDirGuard guard(dir);
 
     const auto projDir = guard.path() / "compiler";
-    ASSERT_NO_FATAL_FAILURE(copyDirExcludingCache(std::filesystem::path(STRIA_SOURCE_DIR) / "compiler", projDir));
+    std::string copyErr;
+    ASSERT_TRUE(copyDirExcludingCache(std::filesystem::path(STRIA_SOURCE_DIR) / "compiler", projDir, copyErr))
+        << copyErr;
 
     const ProcResult res = runCommand({STRIA_BIN_PATH, "test", projDir.string()});
     ASSERT_EQ(res.exitCode, 0) << "stderr:\n" << res.stderrText << "\nstdout:\n" << res.stdoutText;
@@ -338,7 +264,9 @@ TEST(SelfHostSemaTest, SelfChecksCompilerPackageAndRepoExamplesWithStrictC11AndA
     const StriaTest::TempDirGuard guard(dir);
 
     const auto projDir = guard.path() / "compiler";
-    ASSERT_NO_FATAL_FAILURE(copyDirExcludingCache(std::filesystem::path(STRIA_SOURCE_DIR) / "compiler", projDir));
+    std::string copyErr;
+    ASSERT_TRUE(copyDirExcludingCache(std::filesystem::path(STRIA_SOURCE_DIR) / "compiler", projDir, copyErr))
+        << copyErr;
 
     const auto cPath = guard.path() / "stria_selfhost.c";
     const ProcResult emitRes = runCommand({STRIA_BIN_PATH, "emit-c", projDir.string(), "-o", cPath.string()});
@@ -397,7 +325,9 @@ TEST(SelfHostSemaTest, RejectsSemanticOwnershipCapabilityAndQuarantineErrors)
     const StriaTest::TempDirGuard guard(dir);
 
     const auto projDir = guard.path() / "compiler";
-    ASSERT_NO_FATAL_FAILURE(copyDirExcludingCache(std::filesystem::path(STRIA_SOURCE_DIR) / "compiler", projDir));
+    std::string copyErr;
+    ASSERT_TRUE(copyDirExcludingCache(std::filesystem::path(STRIA_SOURCE_DIR) / "compiler", projDir, copyErr))
+        << copyErr;
 
     const auto cPath = guard.path() / "stria_selfhost.c";
     const ProcResult emitRes = runCommand({STRIA_BIN_PATH, "emit-c", projDir.string(), "-o", cPath.string()});
