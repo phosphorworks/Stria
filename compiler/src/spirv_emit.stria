@@ -280,6 +280,7 @@ struct SpirvState {
     sec_annot: Vec[u32],
     sec_types: Vec[u32],
     fn_vars: Vec[u32],
+    fn_entry_hoisted: Vec[u32],
     fn_body: Vec[u32],
 
     glsl_ext_id: u32,
@@ -306,6 +307,7 @@ struct SpirvState {
     const_f32_cache: U64Map,
     const_comp_cache: U64Map,
     const_null_cache: U64Map,
+    array_len_cache: U64Map,
     const_true_id: u32,
     const_false_id: u32,
 
@@ -345,6 +347,7 @@ fn new_state(local_count: usize, node_count: usize) -> SpirvState needs Alloc {
         sec_annot: Vec.[u32].new(),
         sec_types: Vec.[u32].new(),
         fn_vars: Vec.[u32].new(),
+        fn_entry_hoisted: Vec.[u32].new(),
         fn_body: Vec.[u32].new(),
         glsl_ext_id: 0u32,
         void_ty: 0u32,
@@ -368,6 +371,7 @@ fn new_state(local_count: usize, node_count: usize) -> SpirvState needs Alloc {
         const_f32_cache: new_u64_map(),
         const_comp_cache: new_u64_map(),
         const_null_cache: new_u64_map(),
+        array_len_cache: new_u64_map(),
         const_true_id: 0u32,
         const_false_id: 0u32,
         ssbo_by_local: move ssbo_loc,
@@ -390,6 +394,19 @@ fn fail_spv(inout st: SpirvState, msg: Str) needs Alloc {
         st.has_error = true
         st.error = String.from_str(msg)
     }
+}
+
+// Hoists OpArrayLength into the function entry block and caches the result ID per storage buffer.
+fn get_hoisted_array_length(inout st: SpirvState, sb: SsboBinding) -> u32 needs Alloc {
+    match map_find(st.array_len_cache, u64.from(sb.var_id)) {
+        .Some(cached) => { return cached }
+        .None => {}
+    }
+    let u32_ty = get_u32_ty(inout st)
+    let len_id = next_id(inout st)
+    emit_4(inout st.fn_entry_hoisted, OP_ARRAY_LENGTH, u32_ty, len_id, sb.var_id, 0u32)
+    map_set(inout st.array_len_cache, u64.from(sb.var_id), len_id)
+    len_id
 }
 
 fn unwrap_distinct(in tp: types.TypePool, start: u32) -> u32 {
@@ -660,10 +677,7 @@ fn emit_load_push_struct(inout st: SpirvState, in tp: types.TypePool, in strings
     let sidx = usize.from(types.payload_of(tp, push_ty))
     let struct_spv = get_value_ty(inout st, tp, strings, push_ty)
     let fcount = Vec.len(tp.structs[sidx].fields)
-    var loaded = Vec.[u32].with_capacity(2usize + fcount)
-    let out_id = next_id(inout st)
-    Vec.push(inout loaded, struct_spv)
-    Vec.push(inout loaded, out_id)
+    var loaded = Vec.[u32].with_capacity(fcount)
     let push_var = st.push_var_id
     for fi in 0usize..fcount {
         let fspv = get_value_ty(inout st, tp, strings, tp.structs[sidx].fields[fi].ty)
@@ -675,7 +689,12 @@ fn emit_load_push_struct(inout st: SpirvState, in tp: types.TypePool, in strings
         emit_3(inout st.fn_body, OP_LOAD, fspv, val_id, ptr_id)
         Vec.push(inout loaded, val_id)
     }
-    emit_inst(inout st.fn_body, OP_COMPOSITE_CONSTRUCT, Vec.as_slice(loaded))
+    let out_id = next_id(inout st)
+    var ops = Vec.[u32].with_capacity(2usize + fcount)
+    Vec.push(inout ops, struct_spv)
+    Vec.push(inout ops, out_id)
+    Vec.extend_from_slice(inout ops, Vec.as_slice(loaded))
+    emit_inst(inout st.fn_body, OP_COMPOSITE_CONSTRUCT, Vec.as_slice(ops))
     out_id
 }
 
@@ -918,9 +937,7 @@ fn emit_node(
             fail_spv(inout st, "Slice.len inside '@kernel' requires a storage buffer slice")
             return
         }
-        let u32_ty = get_u32_ty(inout st)
-        let id = next_id(inout st)
-        emit_4(inout st.fn_body, OP_ARRAY_LENGTH, u32_ty, id, sb.var_id, 0u32)
+        let id = get_hoisted_array_length(inout st, sb)
         st.node_spv_id[ni] = id
         return
     }
@@ -930,10 +947,8 @@ fn emit_node(
         let idx_id = ensure_u32_index(inout st, g, sr.types, idx_node)
         let sb = st.ssbo_by_node[usize.from(base_node)]
         if sb.valid {
-            let u32_ty = get_u32_ty(inout st)
             let bool_ty = get_bool_ty(inout st)
-            let len_id = next_id(inout st)
-            emit_4(inout st.fn_body, OP_ARRAY_LENGTH, u32_ty, len_id, sb.var_id, 0u32)
+            let len_id = get_hoisted_array_length(inout st, sb)
             let inb_id = next_id(inout st)
             emit_4(inout st.fn_body, OP_U_LESS_THAN, bool_ty, inb_id, idx_id, len_id)
 
@@ -945,8 +960,8 @@ fn emit_node(
 
             emit_1(inout st.fn_body, OP_LABEL, then_lbl)
             let ptr_elem = get_ptr_ty(inout st, STORAGE_BUFFER, sb.elem_spv_ty)
-            let zero_u = get_const_u32(inout st, 0u32)
             let ptr_id = next_id(inout st)
+            let zero_u = get_const_u32(inout st, 0u32)
             emit_5(inout st.fn_body, OP_ACCESS_CHAIN, ptr_elem, ptr_id, sb.var_id, zero_u, idx_id)
             let loaded_id = next_id(inout st)
             emit_3(inout st.fn_body, OP_LOAD, sb.elem_spv_ty, loaded_id, ptr_id)
@@ -1018,10 +1033,8 @@ fn emit_node(
         let fp_count = g.node_aux2[ni]
         let sb = st.ssbo_by_node[usize.from(base_node)]
         if sb.valid {
-            let u32_ty = get_u32_ty(inout st)
             let bool_ty = get_bool_ty(inout st)
-            let len_id = next_id(inout st)
-            emit_4(inout st.fn_body, OP_ARRAY_LENGTH, u32_ty, len_id, sb.var_id, 0u32)
+            let len_id = get_hoisted_array_length(inout st, sb)
             let inb_id = next_id(inout st)
             emit_4(inout st.fn_body, OP_U_LESS_THAN, bool_ty, inb_id, idx_id, len_id)
 
@@ -1118,10 +1131,8 @@ fn emit_node(
                 let outer_sb = st.ssbo_by_node[usize.from(outer_base)]
                 if outer_sb.valid {
                     let outer_idx_id = ensure_u32_index(inout st, g, sr.types, outer_idx_node)
-                    let u32_ty = get_u32_ty(inout st)
                     let bool_ty = get_bool_ty(inout st)
-                    let len_id = next_id(inout st)
-                    emit_4(inout st.fn_body, OP_ARRAY_LENGTH, u32_ty, len_id, outer_sb.var_id, 0u32)
+                    let len_id = get_hoisted_array_length(inout st, outer_sb)
                     let inb_outer = next_id(inout st)
                     emit_4(inout st.fn_body, OP_U_LESS_THAN, bool_ty, inb_outer, outer_idx_id, len_id)
                     let inner_len_c = get_const_u32(inout st, u32.trunc(ai.length))
@@ -1569,8 +1580,8 @@ fn emit_node(
         let arg_ty = unwrap_distinct(sr.types, g.node_types[usize.from(ln)])
         let a = get_node_val(inout st, ln)
         let b = get_node_val(inout st, rn)
-        let bool_ty = get_bool_ty(inout st)
         let id = next_id(inout st)
+        let bool_ty = get_bool_ty(inout st)
         var spv_op = OP_U_LESS_THAN
         if types.is_float(sr.types, arg_ty) {
             if op == rvsdg.OP_LT { spv_op = OP_F_ORD_LESS_THAN }
@@ -2154,6 +2165,7 @@ pub fn emit_kernel_spirv(
     emit_4(inout w, OP_FUNCTION, st.void_ty, st.main_fn_id, 0u32, st.fn_void_ty)
     emit_1(inout w, OP_LABEL, entry_lbl)
     Vec.extend_from_slice(inout w, Vec.as_slice(st.fn_vars))
+    Vec.extend_from_slice(inout w, Vec.as_slice(st.fn_entry_hoisted))
     Vec.extend_from_slice(inout w, Vec.as_slice(st.fn_body))
     emit_0(inout w, OP_FUNCTION_END)
 

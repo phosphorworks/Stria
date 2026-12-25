@@ -370,6 +370,7 @@ public:
         emitInst(w, kOpFunction, {m_voidTy, m_mainFnId, 0U, m_fnVoidTy});
         emitInst(w, kOpLabel, {entryLbl});
         append(m_fnVars);
+        append(m_fnEntryHoisted);
         append(m_fnBody);
         emitInst(w, kOpFunctionEnd, {});
 
@@ -410,6 +411,7 @@ private:
     std::vector<uint32_t> m_secAnnot;
     std::vector<uint32_t> m_secTypes;
     std::vector<uint32_t> m_fnVars;
+    std::vector<uint32_t> m_fnEntryHoisted;
     std::vector<uint32_t> m_fnBody;
 
     uint32_t m_glslExtId = 0;
@@ -436,6 +438,7 @@ private:
     std::unordered_map<uint32_t, uint32_t> m_constF32Cache;
     std::unordered_map<uint64_t, uint32_t> m_constCompositeCache;
     std::unordered_map<uint32_t, uint32_t> m_constNullCache;
+    std::unordered_map<uint32_t, uint32_t> m_arrayLengthCache;
     uint32_t m_constTrueId = 0;
     uint32_t m_constFalseId = 0;
 
@@ -457,6 +460,19 @@ private:
             m_error = std::move(msg);
         }
         return false;
+    }
+
+    // Hoists OpArrayLength into the function entry block and caches the result ID per storage buffer.
+    uint32_t getHoistedArrayLength(const SsboBinding& sb)
+    {
+        if (const auto it = m_arrayLengthCache.find(sb.varId); it != m_arrayLengthCache.end()) {
+            return it->second;
+        }
+        const uint32_t u32Ty = getU32Type();
+        const uint32_t lenId = nextId();
+        emitInst(m_fnEntryHoisted, kOpArrayLength, {u32Ty, lenId, sb.varId, 0U});
+        m_arrayLengthCache.emplace(sb.varId, lenId);
+        return lenId;
     }
 
     uint32_t getBoolType()
@@ -965,10 +981,7 @@ private:
                 fail("Slice.len inside '@kernel' requires a storage buffer slice");
                 return;
             }
-            const uint32_t u32Ty = getU32Type();
-            const uint32_t id = nextId();
-            emitInst(m_fnBody, kOpArrayLength, {u32Ty, id, sb.varId, 0U});
-            m_nodeSpvId[n] = id;
+            m_nodeSpvId[n] = getHoistedArrayLength(sb);
             return;
         }
         case RvsdgOp::IndexLoad: {
@@ -978,10 +991,8 @@ private:
             SsboBinding sb;
             if (findSsbo(baseNode, sb)) {
                 // Return a zeroed value when the index reaches or exceeds the buffer length.
-                const uint32_t u32Ty = getU32Type();
                 const uint32_t boolTy = getBoolType();
-                const uint32_t lenId = nextId();
-                emitInst(m_fnBody, kOpArrayLength, {u32Ty, lenId, sb.varId, 0U});
+                const uint32_t lenId = getHoistedArrayLength(sb);
                 const uint32_t inbId = nextId();
                 emitInst(m_fnBody, kOpULessThan, {boolTy, inbId, idxId, lenId});
 
@@ -1068,10 +1079,8 @@ private:
             SsboBinding sb;
             if (findSsbo(baseNode, sb)) {
                 // Skip the store when the index reaches or exceeds the buffer length.
-                const uint32_t u32Ty = getU32Type();
                 const uint32_t boolTy = getBoolType();
-                const uint32_t lenId = nextId();
-                emitInst(m_fnBody, kOpArrayLength, {u32Ty, lenId, sb.varId, 0U});
+                const uint32_t lenId = getHoistedArrayLength(sb);
                 const uint32_t inbId = nextId();
                 emitInst(m_fnBody, kOpULessThan, {boolTy, inbId, idxId, lenId});
 
@@ -1152,10 +1161,8 @@ private:
                     SsboBinding outerSb;
                     if (findSsbo(outerBase, outerSb)) {
                         const uint32_t outerIdxId = ensureU32Index(outerIdxNode);
-                        const uint32_t u32Ty = getU32Type();
                         const uint32_t boolTy = getBoolType();
-                        const uint32_t lenId = nextId();
-                        emitInst(m_fnBody, kOpArrayLength, {u32Ty, lenId, outerSb.varId, 0U});
+                        const uint32_t lenId = getHoistedArrayLength(outerSb);
                         const uint32_t inbOuter = nextId();
                         emitInst(m_fnBody, kOpULessThan, {boolTy, inbOuter, outerIdxId, lenId});
                         const uint32_t inbInner = nextId();

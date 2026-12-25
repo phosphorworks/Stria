@@ -1603,6 +1603,9 @@ public:
         , m_types(types)
         , m_exactFp(exactFp)
         , m_repl(graph.nodeOps.size(), kInvalidRvsdgNode)
+        , m_knownZero(graph.nodeOps.size(), 0ULL)
+        , m_knownOne(graph.nodeOps.size(), 0ULL)
+        , m_minSignBits(graph.nodeOps.size(), 1U)
     {
     }
 
@@ -1617,6 +1620,9 @@ private:
     const TypePool& m_types;
     bool m_exactFp = false;
     std::vector<RvsdgNodeId> m_repl;
+    std::vector<uint64_t> m_knownZero;
+    std::vector<uint64_t> m_knownOne;
+    std::vector<uint32_t> m_minSignBits;
 
     RvsdgNodeId resolve(RvsdgNodeId n) const
     {
@@ -2049,6 +2055,525 @@ private:
         m_graph.nodeFlags[n] = kRvsdgFlagPure;
     }
 
+    static uint32_t countLeadingSetBitsInWidth(uint64_t val, uint32_t bits)
+    {
+        uint32_t count = 0U;
+        for (uint32_t i = bits; i > 0U; --i) {
+            if (((val >> (i - 1U)) & 1ULL) == 0ULL) {
+                break;
+            }
+            ++count;
+        }
+        return count;
+    }
+
+    static uint64_t knownZeroAboveMax(uint64_t maxVal, uint32_t bits)
+    {
+        const uint64_t mask = maskForBits(bits);
+        const uint64_t v = maxVal & mask;
+        if (v == 0ULL) {
+            return mask;
+        }
+        for (uint32_t highest = bits; highest > 0U; --highest) {
+            if (((v >> (highest - 1U)) & 1ULL) != 0ULL) {
+                const uint64_t keep = maskForBits(highest);
+                return mask & (~keep);
+            }
+        }
+        return mask;
+    }
+
+    static bool isPowerOfTwoGt1(uint64_t v)
+    {
+        return v > 1ULL && (v & (v - 1ULL)) == 0ULL;
+    }
+
+    static uint32_t ctzU64(uint64_t v)
+    {
+        if (v == 0ULL) {
+            return 0U;
+        }
+        return static_cast<uint32_t>(std::countr_zero(v));
+    }
+
+    static uint64_t topKMask(uint32_t bits, uint32_t k)
+    {
+        const uint64_t mask = maskForBits(bits);
+        if (k == 0U) {
+            return 0ULL;
+        }
+        if (k >= bits) {
+            return mask;
+        }
+        return mask & (~(mask >> k));
+    }
+
+    RvsdgNodeId insertConstIntBefore(RvsdgRegionId reg, RvsdgNodeId beforeNode, TypeId ty, Span sp, uint64_t val,
+                                     bool isSigned,
+                                     std::vector<std::unordered_map<GvnKey, RvsdgNodeId, GvnKeyHash>>& scopes)
+    {
+        GvnKey key;
+        key.op = RvsdgOp::ConstInt;
+        key.type = ty;
+        key.imm = val;
+        for (auto it = scopes.rbegin(); it != scopes.rend(); ++it) {
+            if (const auto fit = it->find(key); fit != it->end()) {
+                return fit->second;
+            }
+        }
+
+        const auto id = static_cast<RvsdgNodeId>(m_graph.nodeOps.size());
+        const auto inStart = static_cast<uint32_t>(m_graph.inputPool.size());
+        const uint8_t flags = static_cast<uint8_t>(kRvsdgFlagPure | (isSigned ? kRvsdgFlagSigned : 0U));
+        m_graph.nodeOps.push_back(RvsdgOp::ConstInt);
+        m_graph.nodeTypes.push_back(ty);
+        m_graph.nodeSpans.push_back(sp);
+        m_graph.nodeAstIds.push_back(kInvalidNode);
+        m_graph.nodeRegions.push_back(reg);
+        m_graph.nodeInputStart.push_back(inStart);
+        m_graph.nodeInputCount.push_back(0U);
+        m_graph.nodeImmU64.push_back(val);
+        m_graph.nodeAux.push_back(0U);
+        m_graph.nodeAux2.push_back(0U);
+        m_graph.nodeFlags.push_back(flags);
+        m_graph.nodeNextInRegion.push_back(beforeNode);
+
+        const RvsdgNodeId prev = m_graph.nodePrevInRegion[beforeNode];
+        m_graph.nodePrevInRegion.push_back(prev);
+        m_graph.nodePrevInRegion[beforeNode] = id;
+        if (prev != kInvalidRvsdgNode) {
+            m_graph.nodeNextInRegion[prev] = id;
+        } else {
+            m_graph.regionFirstNode[reg] = id;
+        }
+
+        m_repl.push_back(kInvalidRvsdgNode);
+        m_knownZero.push_back(0ULL);
+        m_knownOne.push_back(0ULL);
+        m_minSignBits.push_back(1U);
+        scopes.back().emplace(std::move(key), id);
+        return id;
+    }
+
+    void updateKnownBits(RvsdgNodeId n)
+    {
+        if (n >= m_knownZero.size()) {
+            return;
+        }
+        const TypeId ty = m_graph.nodeTypes[n];
+        if (!m_types.isInt(ty)) {
+            return;
+        }
+        const uint32_t bits = intBitWidth(m_types, ty);
+        if (bits == 0U) {
+            return;
+        }
+        const uint64_t mask = maskForBits(bits);
+        const bool isSigned = m_types.isSignedInt(ty);
+        const RvsdgOp op = m_graph.nodeOps[n];
+        if (op == RvsdgOp::RegionArg) {
+            return;
+        }
+        const uint32_t is = m_graph.nodeInputStart[n];
+        const uint32_t ic = m_graph.nodeInputCount[n];
+
+        uint64_t kz = 0ULL;
+        uint64_t ko = 0ULL;
+        uint32_t sb = 1U;
+
+        if (op == RvsdgOp::ConstInt) {
+            const uint64_t u = m_graph.nodeImmU64[n] & mask;
+            kz = (~u) & mask;
+            ko = u;
+        } else if (op == RvsdgOp::BitAnd && ic == 2U) {
+            const RvsdgNodeId a = m_graph.inputPool[is];
+            const RvsdgNodeId b = m_graph.inputPool[is + 1U];
+            kz = (m_knownZero[a] | m_knownZero[b]) & mask;
+            ko = (m_knownOne[a] & m_knownOne[b]) & mask;
+        } else if (op == RvsdgOp::BitOr && ic == 2U) {
+            const RvsdgNodeId a = m_graph.inputPool[is];
+            const RvsdgNodeId b = m_graph.inputPool[is + 1U];
+            kz = (m_knownZero[a] & m_knownZero[b]) & mask;
+            ko = (m_knownOne[a] | m_knownOne[b]) & mask;
+        } else if (op == RvsdgOp::BitXor && ic == 2U) {
+            const RvsdgNodeId a = m_graph.inputPool[is];
+            const RvsdgNodeId b = m_graph.inputPool[is + 1U];
+            kz = ((m_knownZero[a] & m_knownZero[b]) | (m_knownOne[a] & m_knownOne[b])) & mask;
+            ko = ((m_knownZero[a] & m_knownOne[b]) | (m_knownOne[a] & m_knownZero[b])) & mask;
+        } else if (op == RvsdgOp::Shl && ic == 2U) {
+            const RvsdgNodeId a = m_graph.inputPool[is];
+            const RvsdgNodeId b = m_graph.inputPool[is + 1U];
+            if (m_graph.nodeOps[b] == RvsdgOp::ConstInt) {
+                const uint32_t sh = static_cast<uint32_t>(m_graph.nodeImmU64[b]) & (bits - 1U);
+                const uint64_t lowM = (sh == 0U) ? 0ULL : ((1ULL << sh) - 1ULL);
+                kz = ((m_knownZero[a] << sh) | lowM) & mask;
+                ko = (m_knownOne[a] << sh) & mask;
+            }
+        } else if (op == RvsdgOp::Shr && ic == 2U) {
+            const RvsdgNodeId a = m_graph.inputPool[is];
+            const RvsdgNodeId b = m_graph.inputPool[is + 1U];
+            if (m_graph.nodeOps[b] == RvsdgOp::ConstInt) {
+                const uint32_t sh = static_cast<uint32_t>(m_graph.nodeImmU64[b]) & (bits - 1U);
+                const uint64_t hiM = topKMask(bits, sh);
+                if (!isSigned) {
+                    kz = ((m_knownZero[a] >> sh) | hiM) & mask;
+                    ko = (m_knownOne[a] >> sh) & mask;
+                } else {
+                    const uint64_t sbit = 1ULL << (bits - 1U);
+                    const uint64_t fillZ = ((m_knownZero[a] & sbit) != 0ULL) ? hiM : 0ULL;
+                    const uint64_t fillO = ((m_knownOne[a] & sbit) != 0ULL) ? hiM : 0ULL;
+                    kz = ((m_knownZero[a] >> sh) | fillZ) & mask;
+                    ko = ((m_knownOne[a] >> sh) | fillO) & mask;
+                    sb = std::min(bits, m_minSignBits[a] + sh);
+                }
+            }
+        } else if (op == RvsdgOp::CastFrom && ic == 1U) {
+            const RvsdgNodeId a = m_graph.inputPool[is];
+            const TypeId srcTy = m_graph.nodeTypes[a];
+            if (m_types.isInt(srcTy)) {
+                const uint32_t srcBits = intBitWidth(m_types, srcTy);
+                if (srcBits > 0U && srcBits < bits) {
+                    const uint64_t srcMask = maskForBits(srcBits);
+                    const uint64_t hiM = mask & (~srcMask);
+                    if (!m_types.isSignedInt(srcTy)) {
+                        kz = (m_knownZero[a] & srcMask) | hiM;
+                        ko = m_knownOne[a] & srcMask;
+                    } else {
+                        const uint64_t sbit = 1ULL << (srcBits - 1U);
+                        const uint64_t fillZ = ((m_knownZero[a] & sbit) != 0ULL) ? hiM : 0ULL;
+                        const uint64_t fillO = ((m_knownOne[a] & sbit) != 0ULL) ? hiM : 0ULL;
+                        kz = (m_knownZero[a] & srcMask) | fillZ;
+                        ko = (m_knownOne[a] & srcMask) | fillO;
+                        sb = std::min(bits, (bits - srcBits) + m_minSignBits[a]);
+                    }
+                }
+            }
+        } else if (!isSigned && (op == RvsdgOp::Div || op == RvsdgOp::DivOr) && ic >= 2U) {
+            const RvsdgNodeId b = m_graph.inputPool[is + 1U];
+            if (m_graph.nodeOps[b] == RvsdgOp::ConstInt) {
+                const uint64_t c = m_graph.nodeImmU64[b] & mask;
+                if (c > 0ULL) {
+                    kz = knownZeroAboveMax(mask / c, bits);
+                }
+            }
+        } else if (!isSigned && (op == RvsdgOp::Rem || op == RvsdgOp::RemOr) && ic >= 2U) {
+            const RvsdgNodeId b = m_graph.inputPool[is + 1U];
+            if (m_graph.nodeOps[b] == RvsdgOp::ConstInt) {
+                const uint64_t c = m_graph.nodeImmU64[b] & mask;
+                if (c > 0ULL) {
+                    kz = knownZeroAboveMax(c - 1ULL, bits);
+                }
+            }
+        }
+
+        const uint32_t lz = countLeadingSetBitsInWidth(kz, bits);
+        const uint32_t lo = countLeadingSetBitsInWidth(ko, bits);
+        sb = std::max(sb, std::max(lz, lo));
+        if (sb == 0U) {
+            sb = 1U;
+        }
+        sb = std::min(sb, bits);
+
+        m_knownZero[n] = kz;
+        m_knownOne[n] = ko;
+        m_minSignBits[n] = sb;
+    }
+
+    void seedThetaKnownBits(RvsdgRegionId thetaReg)
+    {
+        if (m_graph.regionLoopIsCounted[thetaReg] == 0) {
+            return;
+        }
+        const RvsdgNodeId startN = m_graph.regionLoopStart[thetaReg];
+        const RvsdgNodeId endN = m_graph.regionLoopEnd[thetaReg];
+        const RvsdgNodeId varN = m_graph.regionLoopVarNode[thetaReg];
+        if (startN == kInvalidRvsdgNode || endN == kInvalidRvsdgNode || varN == kInvalidRvsdgNode) {
+            return;
+        }
+        if (m_graph.nodeOps[startN] != RvsdgOp::ConstInt || m_graph.nodeOps[endN] != RvsdgOp::ConstInt) {
+            return;
+        }
+        const TypeId ty = m_graph.nodeTypes[varN];
+        if (!m_types.isInt(ty)) {
+            return;
+        }
+        const uint32_t bits = intBitWidth(m_types, ty);
+        if (bits == 0U) {
+            return;
+        }
+        const uint64_t mask = maskForBits(bits);
+        const bool inc = (m_graph.regionLoopInclusive[thetaReg] != 0);
+        if (!m_types.isSignedInt(ty)) {
+            const uint64_t su = m_graph.nodeImmU64[startN] & mask;
+            const uint64_t eu = m_graph.nodeImmU64[endN] & mask;
+            if (su > eu) {
+                return;
+            }
+            const uint64_t maxV = inc ? eu : ((eu > 0ULL) ? (eu - 1ULL) : 0ULL);
+            const uint64_t kz = knownZeroAboveMax(maxV, bits);
+            m_knownZero[varN] = kz;
+            const uint32_t lz = countLeadingSetBitsInWidth(kz, bits);
+            m_minSignBits[varN] = std::max(1U, lz);
+        } else {
+            const int64_t ss = signExtend(m_graph.nodeImmU64[startN], bits);
+            const int64_t es = signExtend(m_graph.nodeImmU64[endN], bits);
+            if (ss < 0 || es < ss) {
+                return;
+            }
+            const int64_t maxS = inc ? es : ((es > 0) ? (es - 1) : 0);
+            const uint64_t kz = knownZeroAboveMax(static_cast<uint64_t>(maxS), bits);
+            m_knownZero[varN] = kz;
+            const uint32_t lz = countLeadingSetBitsInWidth(kz, bits);
+            m_minSignBits[varN] = std::max(1U, lz);
+        }
+    }
+
+    uint8_t replaceNodeWith(RvsdgNodeId cur, RvsdgNodeId target)
+    {
+        m_repl[cur] = target;
+        m_graph.nodeFlags[cur] |= kRvsdgFlagDead;
+        m_graph.unlinkNode(cur);
+        return 2U;
+    }
+
+    // Applies host-neutral algebraic, bit, shift-roundtrip, and power-of-two strength-reduction rewrites.
+    // Returns 0 for no change, 1 for in-place mutation, or 2 when replaced with an existing node.
+    uint8_t trySimplifyAlgebraic(RvsdgRegionId reg, RvsdgNodeId n,
+                                 std::vector<std::unordered_map<GvnKey, RvsdgNodeId, GvnKeyHash>>& scopes)
+    {
+        const RvsdgOp op = m_graph.nodeOps[n];
+        if (isConstOp(op) || (m_graph.nodeFlags[n] & kRvsdgFlagPure) == 0) {
+            return 0U;
+        }
+        const TypeId ty = m_graph.nodeTypes[n];
+        if (!m_types.isInt(ty)) {
+            return 0U;
+        }
+        const uint32_t bits = intBitWidth(m_types, ty);
+        if (bits == 0U) {
+            return 0U;
+        }
+        const uint64_t mask = maskForBits(bits);
+        const bool isSigned = m_types.isSignedInt(ty);
+        const uint32_t is = m_graph.nodeInputStart[n];
+        const uint32_t ic = m_graph.nodeInputCount[n];
+        if (ic != 2U && ic != 3U) {
+            return 0U;
+        }
+
+        const RvsdgNodeId lhs = m_graph.inputPool[is];
+        const RvsdgNodeId rhs = m_graph.inputPool[is + 1U];
+        const bool lhsConst = (m_graph.nodeOps[lhs] == RvsdgOp::ConstInt);
+        const bool rhsConst = (m_graph.nodeOps[rhs] == RvsdgOp::ConstInt);
+        const uint64_t lc = lhsConst ? (m_graph.nodeImmU64[lhs] & mask) : 0ULL;
+        const uint64_t rc = rhsConst ? (m_graph.nodeImmU64[rhs] & mask) : 0ULL;
+        const Span sp = m_graph.nodeSpans[n];
+
+        if (op == RvsdgOp::Div || op == RvsdgOp::DivOr) {
+            if (rhsConst && rc == 1ULL) {
+                return replaceNodeWith(n, lhs);
+            }
+            if (!isSigned && rhsConst && isPowerOfTwoGt1(rc)) {
+                const uint32_t k = ctzU64(rc);
+                const RvsdgNodeId cnode = insertConstIntBefore(reg, n, ty, sp, k, false, scopes);
+                updateKnownBits(cnode);
+                m_graph.nodeOps[n] = RvsdgOp::Shr;
+                m_graph.nodeInputCount[n] = 2U;
+                m_graph.inputPool[is] = lhs;
+                m_graph.inputPool[is + 1U] = cnode;
+                m_graph.nodeFlags[n] = kRvsdgFlagPure;
+                return 1U;
+            }
+            return 0U;
+        }
+        if (op == RvsdgOp::Rem || op == RvsdgOp::RemOr) {
+            if (rhsConst && rc == 1ULL) {
+                mutateToConstInt(n, 0ULL, isSigned);
+                return 1U;
+            }
+            if (!isSigned && rhsConst && isPowerOfTwoGt1(rc)) {
+                const uint64_t maskVal = (rc - 1ULL) & mask;
+                const RvsdgNodeId cnode = insertConstIntBefore(reg, n, ty, sp, maskVal, false, scopes);
+                updateKnownBits(cnode);
+                m_graph.nodeOps[n] = RvsdgOp::BitAnd;
+                m_graph.nodeInputCount[n] = 2U;
+                m_graph.inputPool[is] = lhs;
+                m_graph.inputPool[is + 1U] = cnode;
+                m_graph.nodeFlags[n] = kRvsdgFlagPure;
+                return 1U;
+            }
+            return 0U;
+        }
+
+        if (ic != 2U) {
+            return 0U;
+        }
+
+        if (op == RvsdgOp::Add || op == RvsdgOp::WrapAdd || op == RvsdgOp::SatAdd) {
+            if (rhsConst && rc == 0ULL) {
+                return replaceNodeWith(n, lhs);
+            }
+            if (lhsConst && lc == 0ULL) {
+                return replaceNodeWith(n, rhs);
+            }
+            if (op == RvsdgOp::SatAdd && !isSigned) {
+                if ((rhsConst && rc == mask) || (lhsConst && lc == mask)) {
+                    mutateToConstInt(n, mask, false);
+                    return 1U;
+                }
+            }
+            return 0U;
+        }
+
+        if (op == RvsdgOp::Sub || op == RvsdgOp::WrapSub || op == RvsdgOp::SatSub) {
+            if (rhsConst && rc == 0ULL) {
+                return replaceNodeWith(n, lhs);
+            }
+            if (lhs == rhs) {
+                mutateToConstInt(n, 0ULL, isSigned);
+                return 1U;
+            }
+            if (op == RvsdgOp::SatSub && !isSigned && lhsConst && lc == 0ULL) {
+                mutateToConstInt(n, 0ULL, false);
+                return 1U;
+            }
+            return 0U;
+        }
+
+        if (op == RvsdgOp::Mul || op == RvsdgOp::WrapMul) {
+            if ((rhsConst && rc == 0ULL) || (lhsConst && lc == 0ULL)) {
+                mutateToConstInt(n, 0ULL, isSigned);
+                return 1U;
+            }
+            if (rhsConst && rc == 1ULL) {
+                return replaceNodeWith(n, lhs);
+            }
+            if (lhsConst && lc == 1ULL) {
+                return replaceNodeWith(n, rhs);
+            }
+            if (!isSigned) {
+                if (rhsConst && isPowerOfTwoGt1(rc)) {
+                    const uint32_t k = ctzU64(rc);
+                    const uint64_t topM = topKMask(bits, k);
+                    if (op == RvsdgOp::WrapMul || (m_knownZero[lhs] & topM) == topM) {
+                        const RvsdgNodeId cnode = insertConstIntBefore(reg, n, ty, sp, k, false, scopes);
+                        updateKnownBits(cnode);
+                        m_graph.nodeOps[n] = RvsdgOp::Shl;
+                        m_graph.inputPool[is] = lhs;
+                        m_graph.inputPool[is + 1U] = cnode;
+                        m_graph.nodeFlags[n] = kRvsdgFlagPure;
+                        return 1U;
+                    }
+                }
+                if (lhsConst && isPowerOfTwoGt1(lc)) {
+                    const uint32_t k = ctzU64(lc);
+                    const uint64_t topM = topKMask(bits, k);
+                    if (op == RvsdgOp::WrapMul || (m_knownZero[rhs] & topM) == topM) {
+                        const RvsdgNodeId cnode = insertConstIntBefore(reg, n, ty, sp, k, false, scopes);
+                        updateKnownBits(cnode);
+                        m_graph.nodeOps[n] = RvsdgOp::Shl;
+                        m_graph.inputPool[is] = rhs;
+                        m_graph.inputPool[is + 1U] = cnode;
+                        m_graph.nodeFlags[n] = kRvsdgFlagPure;
+                        return 1U;
+                    }
+                }
+            }
+            return 0U;
+        }
+
+        if (op == RvsdgOp::BitAnd) {
+            if ((rhsConst && rc == 0ULL) || (lhsConst && lc == 0ULL)) {
+                mutateToConstInt(n, 0ULL, isSigned);
+                return 1U;
+            }
+            if (rhsConst && rc == mask) {
+                return replaceNodeWith(n, lhs);
+            }
+            if (lhsConst && lc == mask) {
+                return replaceNodeWith(n, rhs);
+            }
+            if (lhs == rhs) {
+                return replaceNodeWith(n, lhs);
+            }
+            return 0U;
+        }
+
+        if (op == RvsdgOp::BitOr) {
+            if (rhsConst && rc == 0ULL) {
+                return replaceNodeWith(n, lhs);
+            }
+            if (lhsConst && lc == 0ULL) {
+                return replaceNodeWith(n, rhs);
+            }
+            if ((rhsConst && rc == mask) || (lhsConst && lc == mask)) {
+                mutateToConstInt(n, mask, isSigned);
+                return 1U;
+            }
+            if (lhs == rhs) {
+                return replaceNodeWith(n, lhs);
+            }
+            return 0U;
+        }
+
+        if (op == RvsdgOp::BitXor) {
+            if (rhsConst && rc == 0ULL) {
+                return replaceNodeWith(n, lhs);
+            }
+            if (lhsConst && lc == 0ULL) {
+                return replaceNodeWith(n, rhs);
+            }
+            if (lhs == rhs) {
+                mutateToConstInt(n, 0ULL, isSigned);
+                return 1U;
+            }
+            return 0U;
+        }
+
+        if (op == RvsdgOp::Shl) {
+            if (rhsConst && (rc & (bits - 1U)) == 0ULL) {
+                return replaceNodeWith(n, lhs);
+            }
+            if (lhsConst && lc == 0ULL) {
+                mutateToConstInt(n, 0ULL, isSigned);
+                return 1U;
+            }
+            return 0U;
+        }
+
+        if (op == RvsdgOp::Shr) {
+            if (rhsConst && (rc & (bits - 1U)) == 0ULL) {
+                return replaceNodeWith(n, lhs);
+            }
+            if (lhsConst && lc == 0ULL) {
+                mutateToConstInt(n, 0ULL, isSigned);
+                return 1U;
+            }
+            if (rhsConst && m_graph.nodeOps[lhs] == RvsdgOp::Shl && m_graph.nodeInputCount[lhs] == 2U) {
+                const uint32_t lis = m_graph.nodeInputStart[lhs];
+                const RvsdgNodeId innerX = m_graph.inputPool[lis];
+                const RvsdgNodeId innerSh = m_graph.inputPool[lis + 1U];
+                if (m_graph.nodeOps[innerSh] == RvsdgOp::ConstInt && m_graph.nodeTypes[innerX] == ty) {
+                    const uint32_t k0 = static_cast<uint32_t>(m_graph.nodeImmU64[innerSh]) & (bits - 1U);
+                    const uint32_t k1 = static_cast<uint32_t>(rc) & (bits - 1U);
+                    if (k0 == k1 && k0 > 0U) {
+                        if (!isSigned) {
+                            const uint64_t topM = topKMask(bits, k0);
+                            if ((m_knownZero[innerX] & topM) == topM) {
+                                return replaceNodeWith(n, innerX);
+                            }
+                        } else if (m_minSignBits[innerX] >= (k0 + 1U)) {
+                            return replaceNodeWith(n, innerX);
+                        }
+                    }
+                }
+            }
+            return 0U;
+        }
+
+        return 0U;
+    }
+
     void visitRegion(RvsdgRegionId reg, std::vector<std::unordered_map<GvnKey, RvsdgNodeId, GvnKeyHash>>& scopes,
                      uint32_t& cseEliminated, uint32_t& constFolded)
     {
@@ -2078,16 +2603,28 @@ private:
             if (op == RvsdgOp::Theta) {
                 const RvsdgRegionId thetaReg = m_graph.nodeAux[cur];
                 rewriteRegionPorts(thetaReg);
+                seedThetaKnownBits(thetaReg);
                 visitRegion(thetaReg, scopes, cseEliminated, constFolded);
                 cur = next;
                 continue;
             }
 
-            // 2. Constant folding for pure simple nodes.
+            // 2. Constant folding and algebraic rewrites for pure simple nodes.
             const bool wasConst = isConstOp(op);
             if (!wasConst && tryFoldConstant(cur)) {
                 ++constFolded;
+            } else if (!wasConst) {
+                const uint8_t simp = trySimplifyAlgebraic(reg, cur, scopes);
+                if (simp == 2U) {
+                    ++constFolded;
+                    cur = next;
+                    continue;
+                }
+                if (simp == 1U) {
+                    ++constFolded;
+                }
             }
+            updateKnownBits(cur);
 
             // 3. Region-scoped GVN / CSE for pure simple nodes (excluding RegionArg).
             const RvsdgOp curOp = m_graph.nodeOps[cur];
