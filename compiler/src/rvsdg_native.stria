@@ -1,0 +1,2292 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+module rvsdg_native
+
+import ast
+import sema
+import types
+import x86_64
+
+// Sentinel indicating no physical GP or XMM register is assigned.
+pub const REG_NONE: u8 = 0xFFu8
+
+// Reserved .bss layout (144 bytes total):
+//   [0..71]   segregated slab allocator state (7 free lists + slab_cur + slab_end)
+//   [72..79]  AT_PAGESZ (default 4096 when absent)
+//   [80..87]  AT_HWCAP
+//   [88..95]  AT_HWCAP2
+//   [96..103] AT_SYSINFO_EHDR (vDSO ELF64 base address)
+//   [104..111] __vdso_clock_gettime function pointer (0 -> raw syscall fallback)
+//   [112..119] __vdso_gettimeofday function pointer (0 -> raw syscall fallback)
+//   [120..127] __vdso_getcpu function pointer (0 -> raw syscall fallback)
+//   [128..143] reserved alignment padding (Linux __vdso_getrandom uses a 5-arg opaque-state ABI incompatible with 3-arg SYS_getrandom)
+pub const BSS_SLAB_BYTES: u64 = 72u64
+pub const BSS_AUXV_PAGESZ_OFF: u32 = 72u32
+pub const BSS_AUXV_HWCAP_OFF: u32 = 80u32
+pub const BSS_AUXV_HWCAP2_OFF: u32 = 88u32
+pub const BSS_AUXV_VDSO_EHDR_OFF: u32 = 96u32
+pub const BSS_VDSO_CLOCK_GETTIME_OFF: u32 = 104u32
+pub const BSS_VDSO_GETTIMEOFDAY_OFF: u32 = 112u32
+pub const BSS_VDSO_GETCPU_OFF: u32 = 120u32
+pub const BSS_TOTAL_SIZE: u64 = 144u64
+
+// Linux ELF auxiliary vector keys.
+const AUXV_AT_NULL: u64 = 0u64
+const AUXV_AT_PAGESZ: u64 = 6u64
+const AUXV_AT_HWCAP: u64 = 16u64
+const AUXV_AT_HWCAP2: u64 = 26u64
+const AUXV_AT_SYSINFO_EHDR: u64 = 33u64
+
+// Linux x86-64 syscall numbers accelerated via vDSO.
+pub const SYS_NR_GETTIMEOFDAY: u64 = 96u64
+pub const SYS_NR_CLOCK_GETTIME: u64 = 228u64
+pub const SYS_NR_GETCPU: u64 = 309u64
+
+// SROA local replacement kinds.
+pub const SROA_NONE: u8 = 0u8
+pub const SROA_SLICE: u8 = 1u8
+pub const SROA_STRUCT: u8 = 2u8
+pub const SROA_REF_VIEW: u8 = 3u8
+
+// Maximum fields promoted for a flat scalar struct under SROA.
+pub const SROA_MAX_FIELDS: usize = 4usize
+
+// ============================================================================
+// AST / Sema Helper Utilities
+// ============================================================================
+
+fn list_item(in pool: ast.AstPool, start: u32, idx: u32) -> u32 {
+    let pos = usize.from(start) + usize.from(idx)
+    if pos < Vec.len(pool.lists) { pool.lists[pos] } else { ast.INVALID_NODE }
+}
+
+fn node_ty(in sr: sema.SemaResult, id: u32) -> u32 {
+    let i = usize.from(id)
+    if i < Vec.len(sr.node_types) { sr.node_types[i] } else { types.TY_ERROR }
+}
+
+fn node_tk(in sr: sema.SemaResult, id: u32) -> u8 {
+    let i = usize.from(id)
+    if i < Vec.len(sr.node_target_kinds) { sr.node_target_kinds[i] } else { sema.TGT_NONE }
+}
+
+fn node_tgt(in sr: sema.SemaResult, id: u32) -> u32 {
+    let i = usize.from(id)
+    if i < Vec.len(sr.node_targets) { sr.node_targets[i] } else { 0u32 }
+}
+
+fn unwrap_distinct(in pool: types.TypePool, ty: u32) -> u32 {
+    var cur = ty
+    for _ in 0u32..16u32 {
+        if types.kind_of(pool, cur) == types.TK_DISTINCT {
+            cur = pool.distincts[usize.from(types.payload_of(pool, cur))].underlying
+        } else {
+            break
+        }
+    }
+    cur
+}
+
+fn enum_has_payload(in pool: types.TypePool, ty: u32) -> bool {
+    let u = unwrap_distinct(pool, ty)
+    if types.kind_of(pool, u) != types.TK_ENUM {
+        return false
+    }
+    let ep = usize.from(types.payload_of(pool, u))
+    let vn = Vec.len(pool.enums[ep].variants)
+    for i in 0usize..vn {
+        if Vec.len(pool.enums[ep].variants[i].payloads) > 0usize {
+            return true
+        }
+    }
+    false
+}
+
+fn is_scalar_gp_ty(in pool: types.TypePool, ty: u32) -> bool {
+    let u = unwrap_distinct(pool, ty)
+    let k = types.kind_of(pool, u)
+    if (k == types.TK_BOOL) or (k == types.TK_I8) or (k == types.TK_I16) or (k == types.TK_I32) or
+        (k == types.TK_I64) or (k == types.TK_ISIZE) or (k == types.TK_U8) or (k == types.TK_U16) or
+        (k == types.TK_U32) or (k == types.TK_U64) or (k == types.TK_USIZE) or (k == types.TK_CSTR) or
+        (k == types.TK_CPTR) {
+        return true
+    }
+    (k == types.TK_ENUM) and (!enum_has_payload(pool, u))
+}
+
+fn is_scalar_float_ty(in pool: types.TypePool, ty: u32) -> bool {
+    let k = types.kind_of(pool, unwrap_distinct(pool, ty))
+    (k == types.TK_F32) or (k == types.TK_F64)
+}
+
+fn is_simd_128_ty(in pool: types.TypePool, ty: u32) -> bool {
+    let u = unwrap_distinct(pool, ty)
+    if types.kind_of(pool, u) != types.TK_SIMD_VEC {
+        return false
+    }
+    let sv = pool.simd_vecs[usize.from(types.payload_of(pool, u))]
+    let es = types.simd_elem_size(types.kind_of(pool, sv.elem))
+    (es * u64.from(sv.lanes)) == 16u64
+}
+
+fn is_unit_or_never_ty(in pool: types.TypePool, ty: u32) -> bool {
+    let k = types.kind_of(pool, unwrap_distinct(pool, ty))
+    (k == types.TK_UNIT) or (k == types.TK_NEVER) or (k == types.TK_ERROR) or (k == types.TK_ERROR_TRACE)
+}
+
+fn is_aggregate_ty(in pool: types.TypePool, ty: u32) -> bool {
+    if is_unit_or_never_ty(pool, ty) or is_scalar_gp_ty(pool, ty) or is_scalar_float_ty(pool, ty) or is_simd_128_ty(pool, ty) {
+        return false
+    }
+    true
+}
+
+pub fn is_slice_sroa_type(in pool: types.TypePool, ty: u32) -> bool {
+    let k = types.kind_of(pool, unwrap_distinct(pool, ty))
+    (k == types.TK_VIEW_SLICE) or (k == types.TK_STR)
+}
+
+pub fn is_struct_sroa_type(in pool: types.TypePool, ty: u32) -> bool {
+    let u = unwrap_distinct(pool, ty)
+    if types.kind_of(pool, u) != types.TK_STRUCT {
+        return false
+    }
+    if types.needs_drop(pool, u) {
+        return false
+    }
+    let sp = usize.from(types.payload_of(pool, u))
+    if pool.structs[sp].is_union or pool.structs[sp].is_opaque {
+        return false
+    }
+    let fn_n = Vec.len(pool.structs[sp].fields)
+    if (fn_n == 0usize) or (fn_n > SROA_MAX_FIELDS) {
+        return false
+    }
+    for i in 0usize..fn_n {
+        if !is_scalar_gp_ty(pool, pool.structs[sp].fields[i].ty) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn struct_field_index_by_sym(in pool: types.TypePool, struct_ty: u32, fsym: u32) -> Option[usize] {
+    let u = unwrap_distinct(pool, struct_ty)
+    if types.kind_of(pool, u) != types.TK_STRUCT {
+        return Option.[usize].None
+    }
+    let sp = usize.from(types.payload_of(pool, u))
+    let fn_n = Vec.len(pool.structs[sp].fields)
+    for i in 0usize..fn_n {
+        if pool.structs[sp].fields[i].name == fsym {
+            return Option.[usize].Some(i)
+        }
+    }
+    Option.[usize].None
+}
+
+// ============================================================================
+// 1. Dead-Function Stripping (Call-Graph Reachability)
+// ============================================================================
+
+fn mark_fn_reachable(
+    in sr: sema.SemaResult,
+    fidx: usize,
+    inout reachable: Vec[u8],
+    inout worklist: Vec[usize],
+) needs Alloc {
+    if fidx >= Vec.len(reachable) {
+        return
+    }
+    if reachable[fidx] != 0u8 {
+        return
+    }
+    if (!sr.fns[fidx].has_body) or sr.fns[fidx].is_extern_c or sr.fns[fidx].is_overlay_wrapper or sr.fns[fidx].is_kernel {
+        return
+    }
+    reachable[fidx] = 1u8
+    Vec.push(inout worklist, fidx)
+}
+
+pub struct Reachability {
+    fns: Vec[u8],
+    lambdas: Vec[u8],
+}
+
+fn reach_walk_expr(
+    in pool: ast.AstPool,
+    in sr: sema.SemaResult,
+    id: u32,
+    inout reachable: Vec[u8],
+    inout reachable_lambdas: Vec[u8],
+    inout worklist: Vec[usize],
+) needs Alloc {
+    if id == ast.INVALID_NODE { return }
+    let idx = usize.from(id)
+    let nk = pool.kinds[idx]
+    let tk = node_tk(sr, id)
+    let tgt = node_tgt(sr, id)
+
+    if (tk == sema.TGT_FN) or (tk == sema.TGT_FN_VALUE) {
+        mark_fn_reachable(sr, usize.from(tgt), inout reachable, inout worklist)
+    } else if tk == sema.TGT_LAMBDA {
+        let li = usize.from(tgt)
+        if (li < Vec.len(sr.lambdas)) and (li < Vec.len(reachable_lambdas)) and (reachable_lambdas[li] == 0u8) {
+            reachable_lambdas[li] = 1u8
+            let lbody = pool.extra[usize.from(sr.lambdas[li].expr_node)]
+            if lbody != ast.INVALID_NODE {
+                if pool.kinds[usize.from(lbody)] == ast.NODE_BLOCK {
+                    reach_walk_block(pool, sr, lbody, inout reachable, inout reachable_lambdas, inout worklist)
+                } else {
+                    reach_walk_expr(pool, sr, lbody, inout reachable, inout reachable_lambdas, inout worklist)
+                }
+            }
+        }
+    } else if tk == sema.TGT_TABLE_EACH {
+        let ti = usize.from(tgt)
+        if ti < Vec.len(sr.table_eaches) {
+            reach_walk_expr(pool, sr, sr.table_eaches[ti].table_expr, inout reachable, inout reachable_lambdas, inout worklist)
+            reach_walk_expr(pool, sr, sr.table_eaches[ti].lambda_expr, inout reachable, inout reachable_lambdas, inout worklist)
+        }
+    }
+
+    if (nk == ast.NODE_LITERAL_EXPR) or (nk == ast.NODE_IDENT_EXPR) or (nk == ast.NODE_DOT_VARIANT_EXPR) {
+        return
+    }
+    if (nk == ast.NODE_UNARY_EXPR) or (nk == ast.NODE_MOVE_EXPR) or (nk == ast.NODE_FIELD_EXPR) or
+        (nk == ast.NODE_TUPLE_INDEX_EXPR) or (nk == ast.NODE_TRY_EXPR) or (nk == ast.NODE_FAIL_EXPR) {
+        reach_walk_expr(pool, sr, pool.a[idx], inout reachable, inout reachable_lambdas, inout worklist)
+        return
+    }
+    if (nk == ast.NODE_BINARY_EXPR) or (nk == ast.NODE_COALESCE_EXPR) or (nk == ast.NODE_RANGE_EXPR) or
+        (nk == ast.NODE_INDEX_EXPR) or (nk == ast.NODE_CATCH_EXPR) {
+        reach_walk_expr(pool, sr, pool.a[idx], inout reachable, inout reachable_lambdas, inout worklist)
+        reach_walk_expr(pool, sr, pool.b[idx], inout reachable, inout reachable_lambdas, inout worklist)
+        return
+    }
+    if nk == ast.NODE_TRUST_EXPR {
+        reach_walk_block(pool, sr, pool.a[idx], inout reachable, inout reachable_lambdas, inout worklist)
+        return
+    }
+    if nk == ast.NODE_BLOCK {
+        reach_walk_block(pool, sr, id, inout reachable, inout reachable_lambdas, inout worklist)
+        return
+    }
+    if nk == ast.NODE_LOOP_EXPR {
+        reach_walk_block(pool, sr, pool.a[idx], inout reachable, inout reachable_lambdas, inout worklist)
+        return
+    }
+    if nk == ast.NODE_IF_EXPR {
+        reach_walk_expr(pool, sr, pool.a[idx], inout reachable, inout reachable_lambdas, inout worklist)
+        reach_walk_block(pool, sr, pool.b[idx], inout reachable, inout reachable_lambdas, inout worklist)
+        let en = pool.c[idx]
+        if en != ast.INVALID_NODE {
+            if pool.kinds[usize.from(en)] == ast.NODE_BLOCK {
+                reach_walk_block(pool, sr, en, inout reachable, inout reachable_lambdas, inout worklist)
+            } else {
+                reach_walk_expr(pool, sr, en, inout reachable, inout reachable_lambdas, inout worklist)
+            }
+        }
+        return
+    }
+    if nk == ast.NODE_MATCH_EXPR {
+        reach_walk_expr(pool, sr, pool.c[idx], inout reachable, inout reachable_lambdas, inout worklist)
+        let as_ = pool.a[idx]
+        let ac = pool.b[idx]
+        for ai in 0u32..ac {
+            let arm = list_item(pool, as_, ai)
+            reach_walk_expr(pool, sr, pool.b[usize.from(arm)], inout reachable, inout reachable_lambdas, inout worklist)
+            let body = pool.c[usize.from(arm)]
+            if body != ast.INVALID_NODE {
+                if pool.kinds[usize.from(body)] == ast.NODE_BLOCK {
+                    reach_walk_block(pool, sr, body, inout reachable, inout reachable_lambdas, inout worklist)
+                } else {
+                    reach_walk_expr(pool, sr, body, inout reachable, inout reachable_lambdas, inout worklist)
+                }
+            }
+        }
+        return
+    }
+    if nk == ast.NODE_STRUCT_LIT_EXPR {
+        let fs = pool.a[idx]
+        let fc = pool.b[idx]
+        for fi in 0u32..fc {
+            let finit = list_item(pool, fs, fi)
+            reach_walk_expr(pool, sr, pool.a[usize.from(finit)], inout reachable, inout reachable_lambdas, inout worklist)
+        }
+        return
+    }
+    if (nk == ast.NODE_TUPLE_EXPR) or (nk == ast.NODE_ARRAY_EXPR) {
+        let es = pool.a[idx]
+        let ec = pool.b[idx]
+        for ei in 0u32..ec {
+            reach_walk_expr(pool, sr, list_item(pool, es, ei), inout reachable, inout reachable_lambdas, inout worklist)
+        }
+        return
+    }
+    if nk == ast.NODE_CALL_EXPR {
+        reach_walk_expr(pool, sr, pool.c[idx], inout reachable, inout reachable_lambdas, inout worklist)
+        let s = pool.a[idx]
+        let c = pool.b[idx]
+        for ai in 0u32..c {
+            let arg = list_item(pool, s, ai)
+            reach_walk_expr(pool, sr, pool.a[usize.from(arg)], inout reachable, inout reachable_lambdas, inout worklist)
+        }
+        return
+    }
+    if nk == ast.NODE_GENERIC_APPLY_EXPR {
+        reach_walk_expr(pool, sr, pool.c[idx], inout reachable, inout reachable_lambdas, inout worklist)
+        return
+    }
+    if nk == ast.NODE_LAMBDA_EXPR {
+        if tk != sema.TGT_LAMBDA {
+            let lbody = pool.extra[idx]
+            if lbody != ast.INVALID_NODE {
+                if pool.kinds[usize.from(lbody)] == ast.NODE_BLOCK {
+                    reach_walk_block(pool, sr, lbody, inout reachable, inout reachable_lambdas, inout worklist)
+                } else {
+                    reach_walk_expr(pool, sr, lbody, inout reachable, inout reachable_lambdas, inout worklist)
+                }
+            }
+        }
+    }
+}
+
+fn reach_walk_block(
+    in pool: ast.AstPool,
+    in sr: sema.SemaResult,
+    blk: u32,
+    inout reachable: Vec[u8],
+    inout reachable_lambdas: Vec[u8],
+    inout worklist: Vec[usize],
+) needs Alloc {
+    if blk == ast.INVALID_NODE { return }
+    let bi = usize.from(blk)
+    let st_s = pool.a[bi]
+    let st_c = pool.b[bi]
+    for i in 0u32..st_c {
+        let st = list_item(pool, st_s, i)
+        let si = usize.from(st)
+        let k = pool.kinds[si]
+        if k == ast.NODE_LET_STMT {
+            reach_walk_expr(pool, sr, pool.c[si], inout reachable, inout reachable_lambdas, inout worklist)
+        } else if k == ast.NODE_VAR_STMT {
+            reach_walk_expr(pool, sr, pool.b[si], inout reachable, inout reachable_lambdas, inout worklist)
+        } else if k == ast.NODE_ASSIGN_STMT {
+            reach_walk_expr(pool, sr, pool.a[si], inout reachable, inout reachable_lambdas, inout worklist)
+            reach_walk_expr(pool, sr, pool.b[si], inout reachable, inout reachable_lambdas, inout worklist)
+        } else if k == ast.NODE_FOR_STMT {
+            reach_walk_expr(pool, sr, pool.b[si], inout reachable, inout reachable_lambdas, inout worklist)
+            reach_walk_block(pool, sr, pool.c[si], inout reachable, inout reachable_lambdas, inout worklist)
+        } else if k == ast.NODE_WITH_STMT {
+            let bs = pool.a[si]
+            let bc = pool.b[si]
+            for bi2 in 0u32..bc {
+                let bind = list_item(pool, bs, bi2)
+                reach_walk_expr(pool, sr, pool.a[usize.from(bind)], inout reachable, inout reachable_lambdas, inout worklist)
+            }
+            reach_walk_block(pool, sr, pool.c[si], inout reachable, inout reachable_lambdas, inout worklist)
+        } else if (k == ast.NODE_RETURN_STMT) or (k == ast.NODE_BREAK_STMT) or (k == ast.NODE_EXPR_STMT) or
+            (k == ast.NODE_DEFER_STMT) or (k == ast.NODE_ERRDEFER_STMT) {
+            reach_walk_expr(pool, sr, pool.a[si], inout reachable, inout reachable_lambdas, inout worklist)
+        } else if (k == ast.NODE_SCOPE_STMT) or (k == ast.NODE_WEAK_STMT) {
+            reach_walk_block(pool, sr, pool.a[si], inout reachable, inout reachable_lambdas, inout worklist)
+            reach_walk_block(pool, sr, pool.b[si], inout reachable, inout reachable_lambdas, inout worklist)
+        } else if k == ast.NODE_BLOCK {
+            reach_walk_block(pool, sr, st, inout reachable, inout reachable_lambdas, inout worklist)
+        }
+    }
+}
+
+// Computes reachability of all functions and lambdas starting from the program entry main().
+pub fn compute_reachability(
+    in pool: ast.AstPool,
+    in sr: sema.SemaResult,
+) -> Reachability needs Alloc {
+    let fn_count = Vec.len(sr.fns)
+    let lam_count = Vec.len(sr.lambdas)
+    var reachable = Vec.[u8].with_capacity(fn_count)
+    Vec.resize(inout reachable, fn_count, 0u8)
+    var reachable_lambdas = Vec.[u8].with_capacity(lam_count)
+    Vec.resize(inout reachable_lambdas, lam_count, 0u8)
+    var worklist = Vec.[usize].with_capacity(32usize)
+
+    if sr.entry_main_fn_idx != sema.INVALID_INDEX {
+        mark_fn_reachable(sr, usize.from(sr.entry_main_fn_idx), inout reachable, inout worklist)
+    }
+
+    var cursor: usize = 0usize
+    loop {
+        if cursor >= Vec.len(worklist) {
+            break
+        }
+        let fi = worklist[cursor]
+        cursor = cursor + 1usize
+        let decl = sr.fns[fi].decl_node
+        let body = pool.extra[usize.from(decl)]
+        reach_walk_block(pool, sr, body, inout reachable, inout reachable_lambdas, inout worklist)
+    }
+    Reachability.{ fns: move reachable, lambdas: move reachable_lambdas }
+}
+
+// ============================================================================
+// 2. Parallel-Move (pmove) Cycle-Safe ABI & Phi Bridge
+// ============================================================================
+
+@flat
+pub struct RegMove {
+    dst: u8,
+    src: u8,
+    is_xmm: bool,
+    width: u8, // 4 = f32, 8 = f64/gp64, 16 = simd128
+}
+
+fn emit_single_reg_move(inout cb: x86_64.CodeBuf, mv: RegMove) needs Alloc {
+    if mv.dst == mv.src {
+        return
+    }
+    if mv.is_xmm {
+        if mv.width == 4u8 {
+            x86_64.movss_xx(inout cb, mv.dst, mv.src)
+        } else if mv.width == 8u8 {
+            x86_64.movsd_xx(inout cb, mv.dst, mv.src)
+        } else {
+            x86_64.movdqu_xx(inout cb, mv.dst, mv.src)
+        }
+    } else {
+        x86_64.mov_rr64(inout cb, mv.dst, mv.src)
+    }
+}
+
+// Lowers a set of simultaneous register-to-register moves without clobbering live sources,
+// breaking permutation cycles with scratch_gp / scratch_xmm instead of stack spills.
+pub fn emit_parallel_moves(
+    inout cb: x86_64.CodeBuf,
+    in moves: Vec[RegMove],
+    scratch_gp: u8,
+    scratch_xmm: u8,
+) needs Alloc {
+    var pending = Vec.[RegMove].with_capacity(Vec.len(moves))
+    let total = Vec.len(moves)
+    for i in 0usize..total {
+        let m = moves[i]
+        if m.dst != m.src {
+            Vec.push(inout pending, m)
+        }
+    }
+
+    loop {
+        let n = Vec.len(pending)
+        if n == 0usize {
+            break
+        }
+
+        // Find any move whose destination is not read as a source by another pending move.
+        var ready_idx = n
+        for i in 0usize..n {
+            let cand = pending[i]
+            var blocked = false
+            for j in 0usize..n {
+                if (j != i) and (pending[j].is_xmm == cand.is_xmm) and (pending[j].src == cand.dst) {
+                    blocked = true
+                    break
+                }
+            }
+            if !blocked {
+                ready_idx = i
+                break
+            }
+        }
+
+        if ready_idx < n {
+            let mv = pending[ready_idx]
+            emit_single_reg_move(inout cb, mv)
+            let last = n - 1usize
+            pending[ready_idx] = pending[last]
+            let _ = Vec.pop(inout pending)
+            continue
+        }
+
+        // All remaining moves form disjoint cycles. Break the cycle at pending[0] with scratch.
+        // Preserve the full 128-bit XMM register when breaking a mixed-width XMM cycle.
+        let head = pending[0usize]
+        let scr = if head.is_xmm { scratch_xmm } else { scratch_gp }
+        let save_width: u8 = if head.is_xmm { 16u8 } else { 8u8 }
+        emit_single_reg_move(
+            inout cb,
+            RegMove.{ dst: scr, src: head.dst, is_xmm: head.is_xmm, width: save_width },
+        )
+        for j in 0usize..n {
+            if (pending[j].is_xmm == head.is_xmm) and (pending[j].src == head.dst) {
+                pending[j].src = scr
+            }
+        }
+    }
+}
+
+// ============================================================================
+// 3. Extended Inlining Analysis (Supporting inout Scalar/Struct Params & 2-Level Calls)
+// ============================================================================
+
+pub fn is_inline_pure_builtin(tk: u8) -> bool {
+    (tk == sema.TGT_BUILTIN_SIZE_OF) or (tk == sema.TGT_BUILTIN_ALIGN_OF) or
+        (tk == sema.TGT_BUILTIN_OFFSET_OF) or (tk == sema.TGT_BUILTIN_ABI_HASH) or
+        (tk == sema.TGT_BUILTIN_ASSERT) or (tk == sema.TGT_DISTINCT_NEW) or
+        (tk == sema.TGT_DISTINCT_RAW) or (tk == sema.TGT_BUILTIN_CAST_FROM) or
+        (tk == sema.TGT_BUILTIN_CAST_TRUNC) or (tk == sema.TGT_BUILTIN_CAST_SAT) or
+        (tk == sema.TGT_BUILTIN_BITCAST) or (tk == sema.TGT_FLOAT_OP) or
+        (tk == sema.TGT_SIMD_OP) or (tk == sema.TGT_SLICE_LEN) or
+        (tk == sema.TGT_VEC_LEN) or (tk == sema.TGT_STRING_LEN) or
+        (tk == sema.TGT_TEMP_VEC_LEN) or (tk == sema.TGT_TEMP_STR_LEN) or
+        (tk == sema.TGT_VEC_CAPACITY) or (tk == sema.TGT_VEC_IS_EMPTY) or
+        (tk == sema.TGT_STRING_IS_EMPTY) or (tk == sema.TGT_TABLE_LEN) or
+        (tk == sema.TGT_SYS_SLICE_PTR) or (tk == sema.TGT_SYS_MUT_SLICE_PTR) or
+        (tk == sema.TGT_SYS_CSTR_PTR)
+}
+
+pub fn is_inline_len_or_ptr(tk: u8) -> bool {
+    (tk == sema.TGT_SLICE_LEN) or (tk == sema.TGT_VEC_LEN) or (tk == sema.TGT_STRING_LEN) or
+        (tk == sema.TGT_TEMP_VEC_LEN) or (tk == sema.TGT_TEMP_STR_LEN) or
+        (tk == sema.TGT_VEC_CAPACITY) or (tk == sema.TGT_VEC_IS_EMPTY) or
+        (tk == sema.TGT_STRING_IS_EMPTY) or (tk == sema.TGT_TABLE_LEN) or
+        (tk == sema.TGT_SYS_SLICE_PTR) or (tk == sema.TGT_SYS_MUT_SLICE_PTR) or
+        (tk == sema.TGT_SYS_CSTR_PTR)
+}
+
+fn scan_ext_inline_expr(
+    in pool: ast.AstPool,
+    in sr: sema.SemaResult,
+    in prev_cands: Vec[u8],
+    self_fi: usize,
+    id: u32,
+    allow_agg_root: bool,
+    inout budget: u32,
+) -> bool {
+    if id == ast.INVALID_NODE { return true }
+    if budget == 0u32 { return false }
+    budget = budget - 1u32
+    let idx = usize.from(id)
+    let nk = pool.kinds[idx]
+    let ty = unwrap_distinct(sr.types, node_ty(sr, id))
+    if types.needs_drop(sr.types, ty) { return false }
+    if (!allow_agg_root) and is_aggregate_ty(sr.types, ty) { return false }
+
+    if (nk == ast.NODE_LITERAL_EXPR) or (nk == ast.NODE_IDENT_EXPR) or (nk == ast.NODE_DOT_VARIANT_EXPR) {
+        return true
+    }
+    if (nk == ast.NODE_UNARY_EXPR) or (nk == ast.NODE_MOVE_EXPR) {
+        return scan_ext_inline_expr(pool, sr, prev_cands, self_fi, pool.a[idx], false, inout budget)
+    }
+    if nk == ast.NODE_FIELD_EXPR {
+        let base = pool.a[idx]
+        if (base != ast.INVALID_NODE) and (pool.kinds[usize.from(base)] == ast.NODE_IDENT_EXPR) and
+            (node_tk(sr, base) == sema.TGT_LOCAL) {
+            let bty = unwrap_distinct(sr.types, node_ty(sr, base))
+            return is_struct_sroa_type(sr.types, bty)
+        }
+        return false
+    }
+    if nk == ast.NODE_BINARY_EXPR {
+        let lty = unwrap_distinct(sr.types, node_ty(sr, pool.a[idx]))
+        if is_aggregate_ty(sr.types, lty) { return false }
+        return scan_ext_inline_expr(pool, sr, prev_cands, self_fi, pool.a[idx], false, inout budget) and
+            scan_ext_inline_expr(pool, sr, prev_cands, self_fi, pool.b[idx], false, inout budget)
+    }
+    if nk == ast.NODE_BLOCK {
+        return scan_ext_inline_block(pool, sr, prev_cands, self_fi, id, inout budget)
+    }
+    if nk == ast.NODE_IF_EXPR {
+        if !scan_ext_inline_expr(pool, sr, prev_cands, self_fi, pool.a[idx], false, inout budget) { return false }
+        if !scan_ext_inline_block(pool, sr, prev_cands, self_fi, pool.b[idx], inout budget) { return false }
+        let en = pool.c[idx]
+        if en != ast.INVALID_NODE {
+            if pool.kinds[usize.from(en)] == ast.NODE_BLOCK {
+                return scan_ext_inline_block(pool, sr, prev_cands, self_fi, en, inout budget)
+            }
+            return scan_ext_inline_expr(pool, sr, prev_cands, self_fi, en, false, inout budget)
+        }
+        return true
+    }
+    if nk == ast.NODE_CALL_EXPR {
+        let tk = node_tk(sr, id)
+        if tk == sema.TGT_FN {
+            let callee = usize.from(node_tgt(sr, id))
+            if (callee == self_fi) or (callee >= Vec.len(prev_cands)) or (prev_cands[callee] == 0u8) {
+                return false
+            }
+            let s = pool.a[idx]
+            let c = pool.b[idx]
+            for ai in 0u32..c {
+                let arg = list_item(pool, s, ai)
+                let ae = pool.a[usize.from(arg)]
+                let is_io = (pool.flags[usize.from(arg)] & ast.FLAG_INOUT) != 0u32
+                if is_io {
+                    if (ae == ast.INVALID_NODE) or (pool.kinds[usize.from(ae)] != ast.NODE_IDENT_EXPR) or
+                        (node_tk(sr, ae) != sema.TGT_LOCAL) {
+                        return false
+                    }
+                }
+                if !scan_ext_inline_expr(pool, sr, prev_cands, self_fi, ae, is_io, inout budget) {
+                    return false
+                }
+            }
+            return true
+        }
+        if !is_inline_pure_builtin(tk) {
+            return false
+        }
+        if tk == sema.TGT_BUILTIN_BITCAST {
+            if is_aggregate_ty(sr.types, ty) { return false }
+            if pool.b[idx] > 0u32 {
+                let b_ae = pool.a[usize.from(list_item(pool, pool.a[idx], 0u32))]
+                if is_aggregate_ty(sr.types, unwrap_distinct(sr.types, node_ty(sr, b_ae))) {
+                    return false
+                }
+            }
+        }
+        let allow_arg_agg = is_inline_len_or_ptr(tk)
+        let s = pool.a[idx]
+        let c = pool.b[idx]
+        for ai in 0u32..c {
+            let arg = list_item(pool, s, ai)
+            if (pool.flags[usize.from(arg)] & ast.FLAG_INOUT) != 0u32 { return false }
+            if !scan_ext_inline_expr(pool, sr, prev_cands, self_fi, pool.a[usize.from(arg)], allow_arg_agg, inout budget) {
+                return false
+            }
+        }
+        return true
+    }
+    false
+}
+
+fn scan_ext_inline_block(
+    in pool: ast.AstPool,
+    in sr: sema.SemaResult,
+    in prev_cands: Vec[u8],
+    self_fi: usize,
+    blk: u32,
+    inout budget: u32,
+) -> bool {
+    if blk == ast.INVALID_NODE { return true }
+    let bi = usize.from(blk)
+    let st_s = pool.a[bi]
+    let st_c = pool.b[bi]
+    for i in 0u32..st_c {
+        if budget == 0u32 { return false }
+        budget = budget - 1u32
+        let st = list_item(pool, st_s, i)
+        let si = usize.from(st)
+        let k = pool.kinds[si]
+        if k == ast.NODE_LET_STMT {
+            let pat = pool.a[si]
+            if (pat == ast.INVALID_NODE) or (node_tk(sr, pat) != sema.TGT_LOCAL) { return false }
+            let pty = unwrap_distinct(sr.types, node_ty(sr, pat))
+            if is_aggregate_ty(sr.types, pty) or types.needs_drop(sr.types, pty) { return false }
+            if !scan_ext_inline_expr(pool, sr, prev_cands, self_fi, pool.c[si], false, inout budget) { return false }
+        } else if k == ast.NODE_VAR_STMT {
+            let lid = node_tgt(sr, st)
+            let vty = unwrap_distinct(sr.types, sr.locals[usize.from(lid)].ty)
+            if is_aggregate_ty(sr.types, vty) or types.needs_drop(sr.types, vty) { return false }
+            if !scan_ext_inline_expr(pool, sr, prev_cands, self_fi, pool.b[si], false, inout budget) { return false }
+        } else if k == ast.NODE_ASSIGN_STMT {
+            let lhs = pool.a[si]
+            let lk = pool.kinds[usize.from(lhs)]
+            var lhs_ok = false
+            if (lk == ast.NODE_IDENT_EXPR) and (node_tk(sr, lhs) == sema.TGT_LOCAL) {
+                lhs_ok = !is_aggregate_ty(sr.types, node_ty(sr, lhs))
+            } else if lk == ast.NODE_FIELD_EXPR {
+                let base = pool.a[usize.from(lhs)]
+                if (base != ast.INVALID_NODE) and (pool.kinds[usize.from(base)] == ast.NODE_IDENT_EXPR) and
+                    (node_tk(sr, base) == sema.TGT_LOCAL) {
+                    lhs_ok = is_struct_sroa_type(sr.types, node_ty(sr, base))
+                }
+            }
+            if !lhs_ok { return false }
+            if !scan_ext_inline_expr(pool, sr, prev_cands, self_fi, pool.b[si], false, inout budget) { return false }
+        } else if (k == ast.NODE_RETURN_STMT) or (k == ast.NODE_EXPR_STMT) {
+            if !scan_ext_inline_expr(pool, sr, prev_cands, self_fi, pool.a[si], false, inout budget) { return false }
+        } else {
+            return false
+        }
+    }
+    true
+}
+
+// Computes inlineable functions (including small helpers taking inout scalar/small-struct params
+// and calling other inline candidates, such as rotl64 + xoshiro_next).
+// Encoding: 0 = not inlineable, 1 = pure scalar-value leaf, 2 = extended (inout struct/scalar or 2-level).
+pub fn compute_extended_inline_candidates(
+    in pool: ast.AstPool,
+    in sr: sema.SemaResult,
+) -> Vec[u8] needs Alloc {
+    let fn_count = Vec.len(sr.fns)
+    var out = Vec.[u8].with_capacity(fn_count)
+    Vec.resize(inout out, fn_count, 0u8)
+
+    for _ in 0u32..2u32 {
+        var next = Vec.[u8].with_capacity(fn_count)
+        Vec.extend_from_slice(inout next, Vec.as_slice(out))
+        for fi in 0usize..fn_count {
+            if fi == usize.from(sr.entry_main_fn_idx) { continue }
+            if (!sr.fns[fi].has_body) or sr.fns[fi].is_extern_c or sr.fns[fi].is_overlay_wrapper or sr.fns[fi].is_kernel or sr.fns[fi].is_tailcall {
+                continue
+            }
+            if (Vec.len(sr.fns[fi].needs_caps) != 0usize) or (sr.fns[fi].error_type != types.TY_ERROR) {
+                continue
+            }
+            let ret_ty = unwrap_distinct(sr.types, sr.fns[fi].return_type)
+            if is_aggregate_ty(sr.types, ret_ty) or types.needs_drop(sr.types, ret_ty) { continue }
+            let pcount = Vec.len(sr.fns[fi].params)
+            if pcount > 4usize { continue }
+
+            var params_ok = true
+            var has_ptr_param = false
+            for pi in 0usize..pcount {
+                let param = sr.fns[fi].params[pi]
+                let pty = unwrap_distinct(sr.types, param.ty)
+                if types.needs_drop(sr.types, pty) {
+                    params_ok = false
+                    break
+                }
+                let by_ptr = types.is_param_passed_by_ptr(sr.types, pty, param.mode)
+                if by_ptr {
+                    has_ptr_param = true
+                    if (!is_scalar_gp_ty(sr.types, pty)) and (!is_struct_sroa_type(sr.types, pty)) {
+                        params_ok = false
+                        break
+                    }
+                } else if is_aggregate_ty(sr.types, pty) {
+                    params_ok = false
+                    break
+                }
+            }
+            if !params_ok { continue }
+
+            let body = pool.extra[usize.from(sr.fns[fi].decl_node)]
+            var budget: u32 = 64u32
+            if scan_ext_inline_block(pool, sr, out, fi, body, inout budget) {
+                next[fi] = if has_ptr_param { 2u8 } else { 1u8 }
+            }
+        }
+        out = move next
+    }
+    out
+}
+
+// ============================================================================
+// 4. SROA (Scalar Replacement of Aggregates) Analysis
+// ============================================================================
+
+pub struct SroaAnalysis {
+    local_kind: Vec[u8],
+    field_count: Vec[u8],
+    virtual_base: Vec[u32],
+    total_virtuals: u32,
+}
+
+fn is_readonly_view_slice_ty(in pool: types.TypePool, ty: u32) -> bool {
+    let u = unwrap_distinct(pool, ty)
+    let k = types.kind_of(pool, u)
+    if k == types.TK_STR {
+        return true
+    }
+    if k == types.TK_VIEW_SLICE {
+        let vp = usize.from(types.payload_of(pool, u))
+        return !pool.view_slices[vp].is_mut
+    }
+    false
+}
+
+fn is_slice_descriptor_readonly_call(tk: u8) -> bool {
+    (tk == sema.TGT_SLICE_LEN) or (tk == sema.TGT_SLICE_AS_VIEW) or (tk == sema.TGT_SLICE_AS_MUT) or
+        (tk == sema.TGT_SLICE_SUB) or (tk == sema.TGT_SLICE_COPY) or (tk == sema.TGT_SLICE_COPY_AT) or
+        (tk == sema.TGT_SLICE_FILL) or (tk == sema.TGT_SIMD_OP) or (tk == sema.TGT_SYS_SLICE_PTR) or
+        (tk == sema.TGT_SYS_MUT_SLICE_PTR)
+}
+
+fn sroa_disqualify(inout kinds: Vec[u8], lid: u32) {
+    let li = usize.from(lid)
+    if (lid != 0u32) and (li < Vec.len(kinds)) {
+        kinds[li] = SROA_NONE
+    }
+}
+
+fn sroa_disqualify_structs_and_views(inout kinds: Vec[u8]) {
+    let n = Vec.len(kinds)
+    for i in 0usize..n {
+        if (kinds[i] == SROA_STRUCT) or (kinds[i] == SROA_REF_VIEW) {
+            kinds[i] = SROA_NONE
+        }
+    }
+}
+
+fn sroa_disqualify_all(inout kinds: Vec[u8]) {
+    let n = Vec.len(kinds)
+    for i in 0usize..n {
+        kinds[i] = SROA_NONE
+    }
+}
+
+fn sroa_place_root_local(in pool: ast.AstPool, in sr: sema.SemaResult, id: u32) -> u32 {
+    var cur = id
+    for _ in 0u32..32u32 {
+        if cur == ast.INVALID_NODE { return 0u32 }
+        let ci = usize.from(cur)
+        let nk = pool.kinds[ci]
+        if nk == ast.NODE_IDENT_EXPR {
+            return if node_tk(sr, cur) == sema.TGT_LOCAL { node_tgt(sr, cur) } else { 0u32 }
+        }
+        if (nk == ast.NODE_FIELD_EXPR) or (nk == ast.NODE_INDEX_EXPR) or
+            (nk == ast.NODE_TUPLE_INDEX_EXPR) or (nk == ast.NODE_MOVE_EXPR) {
+            cur = pool.a[ci]
+        } else {
+            return 0u32
+        }
+    }
+    0u32
+}
+
+fn sroa_disqualify_all_locals_in_expr(in pool: ast.AstPool, in sr: sema.SemaResult, id: u32, inout kinds: Vec[u8]) {
+    if id == ast.INVALID_NODE { return }
+    let idx = usize.from(id)
+    let nk = pool.kinds[idx]
+    if nk == ast.NODE_IDENT_EXPR {
+        if node_tk(sr, id) == sema.TGT_LOCAL {
+            sroa_disqualify(inout kinds, node_tgt(sr, id))
+        }
+        return
+    }
+    if (nk == ast.NODE_LITERAL_EXPR) or (nk == ast.NODE_DOT_VARIANT_EXPR) { return }
+    if (nk == ast.NODE_UNARY_EXPR) or (nk == ast.NODE_MOVE_EXPR) or (nk == ast.NODE_FIELD_EXPR) or
+        (nk == ast.NODE_TUPLE_INDEX_EXPR) or (nk == ast.NODE_TRY_EXPR) or (nk == ast.NODE_FAIL_EXPR) {
+        sroa_disqualify_all_locals_in_expr(pool, sr, pool.a[idx], inout kinds)
+        return
+    }
+    if (nk == ast.NODE_BINARY_EXPR) or (nk == ast.NODE_COALESCE_EXPR) or (nk == ast.NODE_RANGE_EXPR) or
+        (nk == ast.NODE_INDEX_EXPR) or (nk == ast.NODE_CATCH_EXPR) {
+        sroa_disqualify_all_locals_in_expr(pool, sr, pool.a[idx], inout kinds)
+        sroa_disqualify_all_locals_in_expr(pool, sr, pool.b[idx], inout kinds)
+        return
+    }
+    if (nk == ast.NODE_TRUST_EXPR) or (nk == ast.NODE_LOOP_EXPR) {
+        sroa_disqualify_all_locals_in_block(pool, sr, pool.a[idx], inout kinds)
+        return
+    }
+    if nk == ast.NODE_BLOCK {
+        sroa_disqualify_all_locals_in_block(pool, sr, id, inout kinds)
+        return
+    }
+    if nk == ast.NODE_IF_EXPR {
+        sroa_disqualify_all_locals_in_expr(pool, sr, pool.a[idx], inout kinds)
+        sroa_disqualify_all_locals_in_block(pool, sr, pool.b[idx], inout kinds)
+        let en = pool.c[idx]
+        if en != ast.INVALID_NODE {
+            if pool.kinds[usize.from(en)] == ast.NODE_BLOCK {
+                sroa_disqualify_all_locals_in_block(pool, sr, en, inout kinds)
+            } else {
+                sroa_disqualify_all_locals_in_expr(pool, sr, en, inout kinds)
+            }
+        }
+        return
+    }
+    if nk == ast.NODE_MATCH_EXPR {
+        sroa_disqualify_all_locals_in_expr(pool, sr, pool.c[idx], inout kinds)
+        let as_ = pool.a[idx]
+        let ac = pool.b[idx]
+        for ai in 0u32..ac {
+            let arm = list_item(pool, as_, ai)
+            sroa_disqualify_all_locals_in_expr(pool, sr, pool.b[usize.from(arm)], inout kinds)
+            let body = pool.c[usize.from(arm)]
+            if body != ast.INVALID_NODE {
+                if pool.kinds[usize.from(body)] == ast.NODE_BLOCK {
+                    sroa_disqualify_all_locals_in_block(pool, sr, body, inout kinds)
+                } else {
+                    sroa_disqualify_all_locals_in_expr(pool, sr, body, inout kinds)
+                }
+            }
+        }
+        return
+    }
+    if nk == ast.NODE_STRUCT_LIT_EXPR {
+        let fs = pool.a[idx]
+        let fc = pool.b[idx]
+        for fi in 0u32..fc {
+            let finit = list_item(pool, fs, fi)
+            sroa_disqualify_all_locals_in_expr(pool, sr, pool.a[usize.from(finit)], inout kinds)
+        }
+        return
+    }
+    if (nk == ast.NODE_TUPLE_EXPR) or (nk == ast.NODE_ARRAY_EXPR) {
+        let es = pool.a[idx]
+        let ec = pool.b[idx]
+        for ei in 0u32..ec {
+            sroa_disqualify_all_locals_in_expr(pool, sr, list_item(pool, es, ei), inout kinds)
+        }
+        return
+    }
+    if nk == ast.NODE_GENERIC_APPLY_EXPR {
+        sroa_disqualify_all_locals_in_expr(pool, sr, pool.c[idx], inout kinds)
+        return
+    }
+    if nk == ast.NODE_LAMBDA_EXPR {
+        let lbody = pool.extra[idx]
+        if lbody != ast.INVALID_NODE {
+            if pool.kinds[usize.from(lbody)] == ast.NODE_BLOCK {
+                sroa_disqualify_all_locals_in_block(pool, sr, lbody, inout kinds)
+            } else {
+                sroa_disqualify_all_locals_in_expr(pool, sr, lbody, inout kinds)
+            }
+        }
+        return
+    }
+    if nk == ast.NODE_CALL_EXPR {
+        sroa_disqualify_all_locals_in_expr(pool, sr, pool.c[idx], inout kinds)
+        let s = pool.a[idx]
+        let c = pool.b[idx]
+        for ai in 0u32..c {
+            let arg = list_item(pool, s, ai)
+            sroa_disqualify_all_locals_in_expr(pool, sr, pool.a[usize.from(arg)], inout kinds)
+        }
+        return
+    }
+    sroa_disqualify_all(inout kinds)
+}
+
+fn sroa_disqualify_all_locals_in_block(in pool: ast.AstPool, in sr: sema.SemaResult, blk: u32, inout kinds: Vec[u8]) {
+    if blk == ast.INVALID_NODE { return }
+    let bi = usize.from(blk)
+    let st_s = pool.a[bi]
+    let st_c = pool.b[bi]
+    for i in 0u32..st_c {
+        let st = list_item(pool, st_s, i)
+        let si = usize.from(st)
+        let k = pool.kinds[si]
+        if k == ast.NODE_LET_STMT {
+            sroa_disqualify_all_locals_in_expr(pool, sr, pool.c[si], inout kinds)
+        } else if k == ast.NODE_VAR_STMT {
+            sroa_disqualify_all_locals_in_expr(pool, sr, pool.b[si], inout kinds)
+        } else if k == ast.NODE_ASSIGN_STMT {
+            sroa_disqualify_all_locals_in_expr(pool, sr, pool.a[si], inout kinds)
+            sroa_disqualify_all_locals_in_expr(pool, sr, pool.b[si], inout kinds)
+        } else if k == ast.NODE_FOR_STMT {
+            sroa_disqualify_all_locals_in_expr(pool, sr, pool.b[si], inout kinds)
+            sroa_disqualify_all_locals_in_block(pool, sr, pool.c[si], inout kinds)
+        } else if k == ast.NODE_WITH_STMT {
+            let bs = pool.a[si]
+            let bc = pool.b[si]
+            for bi2 in 0u32..bc {
+                let bind = list_item(pool, bs, bi2)
+                sroa_disqualify_all_locals_in_expr(pool, sr, pool.a[usize.from(bind)], inout kinds)
+            }
+            sroa_disqualify_all_locals_in_block(pool, sr, pool.c[si], inout kinds)
+        } else if (k == ast.NODE_RETURN_STMT) or (k == ast.NODE_BREAK_STMT) or (k == ast.NODE_EXPR_STMT) or
+            (k == ast.NODE_DEFER_STMT) or (k == ast.NODE_ERRDEFER_STMT) {
+            sroa_disqualify_all_locals_in_expr(pool, sr, pool.a[si], inout kinds)
+        } else if (k == ast.NODE_SCOPE_STMT) or (k == ast.NODE_WEAK_STMT) {
+            sroa_disqualify_all_locals_in_block(pool, sr, pool.a[si], inout kinds)
+            sroa_disqualify_all_locals_in_block(pool, sr, pool.b[si], inout kinds)
+        } else if k == ast.NODE_BLOCK {
+            sroa_disqualify_all_locals_in_block(pool, sr, st, inout kinds)
+        } else if k != ast.NODE_CONTINUE_STMT {
+            sroa_disqualify_all(inout kinds)
+        }
+    }
+}
+
+fn sroa_scan_expr(
+    in pool: ast.AstPool,
+    in sr: sema.SemaResult,
+    in inline_cands: Vec[u8],
+    in ro_param_slice: Vec[u8],
+    cur_fn: usize,
+    id: u32,
+    inout kinds: Vec[u8],
+) {
+    if id == ast.INVALID_NODE { return }
+    let idx = usize.from(id)
+    let nk = pool.kinds[idx]
+
+    // Direct reference to a local outside allowed SROA contexts:
+    // - SROA_SLICE can be materialized read-only anywhere.
+    // - SROA_STRUCT and SROA_REF_VIEW must only be used via allowed parent nodes (handled before recursing).
+    if nk == ast.NODE_IDENT_EXPR {
+        if node_tk(sr, id) == sema.TGT_LOCAL {
+            let lid = node_tgt(sr, id)
+            let li = usize.from(lid)
+            if (lid != 0u32) and (li < Vec.len(kinds)) {
+                if (kinds[li] == SROA_STRUCT) or (kinds[li] == SROA_REF_VIEW) {
+                    kinds[li] = SROA_NONE
+                }
+            }
+        }
+        return
+    }
+    if (nk == ast.NODE_LITERAL_EXPR) or (nk == ast.NODE_DOT_VARIANT_EXPR) {
+        return
+    }
+    if nk == ast.NODE_FIELD_EXPR {
+        let base = pool.a[idx]
+        if (base != ast.INVALID_NODE) and (pool.kinds[usize.from(base)] == ast.NODE_IDENT_EXPR) and
+            (node_tk(sr, base) == sema.TGT_LOCAL) {
+            let lid = node_tgt(sr, base)
+            let li = usize.from(lid)
+            if (lid != 0u32) and (li < Vec.len(kinds)) {
+                if (kinds[li] == SROA_STRUCT) or (kinds[li] == SROA_REF_VIEW) {
+                    // Direct field read is valid for SROA_STRUCT and SROA_REF_VIEW.
+                    return
+                }
+            }
+        }
+        sroa_scan_expr(pool, sr, inline_cands, ro_param_slice, cur_fn, base, inout kinds)
+        return
+    }
+    if (nk == ast.NODE_UNARY_EXPR) or (nk == ast.NODE_MOVE_EXPR) or (nk == ast.NODE_TUPLE_INDEX_EXPR) or
+        (nk == ast.NODE_TRY_EXPR) or (nk == ast.NODE_FAIL_EXPR) {
+        sroa_scan_expr(pool, sr, inline_cands, ro_param_slice, cur_fn, pool.a[idx], inout kinds)
+        return
+    }
+    if (nk == ast.NODE_BINARY_EXPR) or (nk == ast.NODE_COALESCE_EXPR) or (nk == ast.NODE_RANGE_EXPR) or
+        (nk == ast.NODE_CATCH_EXPR) {
+        sroa_scan_expr(pool, sr, inline_cands, ro_param_slice, cur_fn, pool.a[idx], inout kinds)
+        sroa_scan_expr(pool, sr, inline_cands, ro_param_slice, cur_fn, pool.b[idx], inout kinds)
+        return
+    }
+    if nk == ast.NODE_INDEX_EXPR {
+        // Indexing a slice only reads its ptr and len.
+        sroa_scan_expr(pool, sr, inline_cands, ro_param_slice, cur_fn, pool.a[idx], inout kinds)
+        sroa_scan_expr(pool, sr, inline_cands, ro_param_slice, cur_fn, pool.b[idx], inout kinds)
+        return
+    }
+    if nk == ast.NODE_TRUST_EXPR {
+        sroa_scan_block(pool, sr, inline_cands, ro_param_slice, cur_fn, pool.a[idx], inout kinds)
+        return
+    }
+    if nk == ast.NODE_BLOCK {
+        sroa_scan_block(pool, sr, inline_cands, ro_param_slice, cur_fn, id, inout kinds)
+        return
+    }
+    if nk == ast.NODE_LOOP_EXPR {
+        sroa_scan_block(pool, sr, inline_cands, ro_param_slice, cur_fn, pool.a[idx], inout kinds)
+        return
+    }
+    if nk == ast.NODE_IF_EXPR {
+        sroa_scan_expr(pool, sr, inline_cands, ro_param_slice, cur_fn, pool.a[idx], inout kinds)
+        sroa_scan_block(pool, sr, inline_cands, ro_param_slice, cur_fn, pool.b[idx], inout kinds)
+        let en = pool.c[idx]
+        if en != ast.INVALID_NODE {
+            if pool.kinds[usize.from(en)] == ast.NODE_BLOCK {
+                sroa_scan_block(pool, sr, inline_cands, ro_param_slice, cur_fn, en, inout kinds)
+            } else {
+                sroa_scan_expr(pool, sr, inline_cands, ro_param_slice, cur_fn, en, inout kinds)
+            }
+        }
+        return
+    }
+    if nk == ast.NODE_MATCH_EXPR {
+        sroa_scan_expr(pool, sr, inline_cands, ro_param_slice, cur_fn, pool.c[idx], inout kinds)
+        let as_ = pool.a[idx]
+        let ac = pool.b[idx]
+        for ai in 0u32..ac {
+            let arm = list_item(pool, as_, ai)
+            sroa_scan_expr(pool, sr, inline_cands, ro_param_slice, cur_fn, pool.b[usize.from(arm)], inout kinds)
+            let body = pool.c[usize.from(arm)]
+            if body != ast.INVALID_NODE {
+                if pool.kinds[usize.from(body)] == ast.NODE_BLOCK {
+                    sroa_scan_block(pool, sr, inline_cands, ro_param_slice, cur_fn, body, inout kinds)
+                } else {
+                    sroa_scan_expr(pool, sr, inline_cands, ro_param_slice, cur_fn, body, inout kinds)
+                }
+            }
+        }
+        return
+    }
+    if nk == ast.NODE_STRUCT_LIT_EXPR {
+        let fs = pool.a[idx]
+        let fc = pool.b[idx]
+        for fi in 0u32..fc {
+            let finit = list_item(pool, fs, fi)
+            sroa_scan_expr(pool, sr, inline_cands, ro_param_slice, cur_fn, pool.a[usize.from(finit)], inout kinds)
+        }
+        return
+    }
+    if (nk == ast.NODE_TUPLE_EXPR) or (nk == ast.NODE_ARRAY_EXPR) {
+        let es = pool.a[idx]
+        let ec = pool.b[idx]
+        for ei in 0u32..ec {
+            sroa_scan_expr(pool, sr, inline_cands, ro_param_slice, cur_fn, list_item(pool, es, ei), inout kinds)
+        }
+        return
+    }
+    if nk == ast.NODE_GENERIC_APPLY_EXPR {
+        sroa_scan_expr(pool, sr, inline_cands, ro_param_slice, cur_fn, pool.c[idx], inout kinds)
+        return
+    }
+    if nk == ast.NODE_LAMBDA_EXPR {
+        // Closures capture outer locals by stack address, so disqualify every local referenced inside the lambda body.
+        let lbody = pool.extra[idx]
+        if lbody != ast.INVALID_NODE {
+            if pool.kinds[usize.from(lbody)] == ast.NODE_BLOCK {
+                sroa_disqualify_all_locals_in_block(pool, sr, lbody, inout kinds)
+            } else {
+                sroa_disqualify_all_locals_in_expr(pool, sr, lbody, inout kinds)
+            }
+        }
+        return
+    }
+    if nk == ast.NODE_CALL_EXPR {
+        sroa_scan_expr(pool, sr, inline_cands, ro_param_slice, cur_fn, pool.c[idx], inout kinds)
+        let tk = node_tk(sr, id)
+        let tgt = node_tgt(sr, id)
+        let s = pool.a[idx]
+        let c = pool.b[idx]
+        let is_inlined_fn = (tk == sema.TGT_FN) and (usize.from(tgt) != cur_fn) and
+            (usize.from(tgt) < Vec.len(inline_cands)) and (inline_cands[usize.from(tgt)] != 0u8)
+        let fn_pcount = if (tk == sema.TGT_FN) and (usize.from(tgt) < Vec.len(sr.fns)) {
+            Vec.len(sr.fns[usize.from(tgt)].params)
+        } else {
+            0usize
+        }
+        for ai in 0u32..c {
+            let arg = list_item(pool, s, ai)
+            let ae = pool.a[usize.from(arg)]
+            var is_ptr_arg = (pool.flags[usize.from(arg)] & ast.FLAG_INOUT) != 0u32
+            if (tk == sema.TGT_FN) and (usize.from(ai) < fn_pcount) {
+                let param = sr.fns[usize.from(tgt)].params[usize.from(ai)]
+                let pty = unwrap_distinct(sr.types, param.ty)
+                if types.is_param_passed_by_ptr(sr.types, pty, param.mode) {
+                    is_ptr_arg = true
+                }
+            }
+            if is_ptr_arg {
+                if (ae != ast.INVALID_NODE) and (pool.kinds[usize.from(ae)] == ast.NODE_IDENT_EXPR) and
+                    (node_tk(sr, ae) == sema.TGT_LOCAL) {
+                    let lid = node_tgt(sr, ae)
+                    let li = usize.from(lid)
+                    if (lid != 0u32) and (li < Vec.len(kinds)) {
+                        if (kinds[li] == SROA_SLICE) and is_slice_descriptor_readonly_call(tk) {
+                            continue
+                        }
+                        if (kinds[li] == SROA_STRUCT) and is_inlined_fn {
+                            continue
+                        }
+                        sroa_disqualify(inout kinds, lid)
+                        continue
+                    }
+                }
+                let root = sroa_place_root_local(pool, sr, ae)
+                if root != 0u32 {
+                    sroa_disqualify(inout kinds, root)
+                }
+                sroa_scan_expr(pool, sr, inline_cands, ro_param_slice, cur_fn, ae, inout kinds)
+            } else {
+                // Allow Slice.as_view(ref_view.field) where ref_view is SROA_REF_VIEW.
+                sroa_scan_expr(pool, sr, inline_cands, ro_param_slice, cur_fn, ae, inout kinds)
+            }
+        }
+        if tk == sema.TGT_TABLE_EACH {
+            let ti = usize.from(tgt)
+            if ti < Vec.len(sr.table_eaches) {
+                sroa_scan_expr(pool, sr, inline_cands, ro_param_slice, cur_fn, sr.table_eaches[ti].table_expr, inout kinds)
+                let lam = sr.table_eaches[ti].lambda_expr
+                if (lam != ast.INVALID_NODE) and (node_tk(sr, lam) == sema.TGT_LAMBDA) {
+                    let lbody = pool.extra[usize.from(sr.lambdas[usize.from(node_tgt(sr, lam))].expr_node)]
+                    if lbody != ast.INVALID_NODE {
+                        if pool.kinds[usize.from(lbody)] == ast.NODE_BLOCK {
+                            sroa_scan_block(pool, sr, inline_cands, ro_param_slice, cur_fn, lbody, inout kinds)
+                        } else {
+                            sroa_scan_expr(pool, sr, inline_cands, ro_param_slice, cur_fn, lbody, inout kinds)
+                        }
+                    }
+                }
+            }
+        }
+        return
+    }
+    // Fail closed on any unhandled expression node kind.
+    sroa_disqualify_structs_and_views(inout kinds)
+}
+
+fn sroa_scan_block(
+    in pool: ast.AstPool,
+    in sr: sema.SemaResult,
+    in inline_cands: Vec[u8],
+    in ro_param_slice: Vec[u8],
+    cur_fn: usize,
+    blk: u32,
+    inout kinds: Vec[u8],
+) {
+    if blk == ast.INVALID_NODE { return }
+    let bi = usize.from(blk)
+    let st_s = pool.a[bi]
+    let st_c = pool.b[bi]
+    for i in 0u32..st_c {
+        let st = list_item(pool, st_s, i)
+        let si = usize.from(st)
+        let k = pool.kinds[si]
+        if k == ast.NODE_LET_STMT {
+            let pat = pool.a[si]
+            let init = pool.c[si]
+            if (pat != ast.INVALID_NODE) and (node_tk(sr, pat) == sema.TGT_LOCAL) {
+                let lid = node_tgt(sr, pat)
+                let li = usize.from(lid)
+                let pty = unwrap_distinct(sr.types, sr.locals[li].ty)
+                if (!sr.locals[li].is_passed_by_ptr) and (!sr.locals[li].is_inout_param) {
+                    if is_slice_sroa_type(sr.types, pty) {
+                        kinds[li] = SROA_SLICE
+                    } else if is_struct_sroa_type(sr.types, pty) {
+                        kinds[li] = SROA_STRUCT
+                    } else if (!sr.locals[li].is_mut) and is_aggregate_ty(sr.types, pty) and
+                        (!types.needs_drop(sr.types, pty)) and (init != ast.INVALID_NODE) and
+                        (pool.kinds[usize.from(init)] == ast.NODE_INDEX_EXPR) {
+                        // Allow SROA_REF_VIEW only when base is an immutable read-only view/Str parameter
+                        // or a compile-time constant array/slice in .rodata.
+                        let base_n = pool.a[usize.from(init)]
+                        let base_is_ro_param = (base_n != ast.INVALID_NODE) and
+                            (pool.kinds[usize.from(base_n)] == ast.NODE_IDENT_EXPR) and
+                            (node_tk(sr, base_n) == sema.TGT_LOCAL) and
+                            (usize.from(node_tgt(sr, base_n)) < Vec.len(ro_param_slice)) and
+                            (ro_param_slice[usize.from(node_tgt(sr, base_n))] != 0u8)
+                        let base_is_ro_const = (base_n != ast.INVALID_NODE) and
+                            ((pool.kinds[usize.from(base_n)] == ast.NODE_IDENT_EXPR) or
+                             (pool.kinds[usize.from(base_n)] == ast.NODE_FIELD_EXPR)) and
+                            (node_tk(sr, base_n) == sema.TGT_CONST)
+                        if base_is_ro_param or base_is_ro_const {
+                            kinds[li] = SROA_REF_VIEW
+                        }
+                    }
+                }
+            }
+            // Allow copying from an SROA_STRUCT local directly in a let/var init.
+            let init_is_struct_local = (init != ast.INVALID_NODE) and
+                (pool.kinds[usize.from(init)] == ast.NODE_IDENT_EXPR) and
+                (node_tk(sr, init) == sema.TGT_LOCAL) and
+                (kinds[usize.from(node_tgt(sr, init))] == SROA_STRUCT)
+            if !init_is_struct_local {
+                sroa_scan_expr(pool, sr, inline_cands, ro_param_slice, cur_fn, init, inout kinds)
+            }
+        } else if k == ast.NODE_VAR_STMT {
+            let lid = node_tgt(sr, st)
+            let li = usize.from(lid)
+            let vty = unwrap_distinct(sr.types, sr.locals[li].ty)
+            if (!sr.locals[li].is_passed_by_ptr) and (!sr.locals[li].is_inout_param) {
+                if is_slice_sroa_type(sr.types, vty) {
+                    kinds[li] = SROA_SLICE
+                } else if is_struct_sroa_type(sr.types, vty) {
+                    kinds[li] = SROA_STRUCT
+                }
+            }
+            let init = pool.b[si]
+            let init_is_struct_local = (init != ast.INVALID_NODE) and
+                (pool.kinds[usize.from(init)] == ast.NODE_IDENT_EXPR) and
+                (node_tk(sr, init) == sema.TGT_LOCAL) and
+                (kinds[usize.from(node_tgt(sr, init))] == SROA_STRUCT)
+            if !init_is_struct_local {
+                sroa_scan_expr(pool, sr, inline_cands, ro_param_slice, cur_fn, init, inout kinds)
+            }
+        } else if k == ast.NODE_ASSIGN_STMT {
+            let lhs = pool.a[si]
+            let rhs = pool.b[si]
+            let lk = pool.kinds[usize.from(lhs)]
+            // Allow:
+            //   sroa_slice = expr
+            //   sroa_struct = expr (or dst = sroa_struct)
+            //   sroa_struct.field = expr
+            //   sroa_slice[idx] = expr
+            let lhs_is_sroa_local = (lk == ast.NODE_IDENT_EXPR) and (node_tk(sr, lhs) == sema.TGT_LOCAL) and
+                ((kinds[usize.from(node_tgt(sr, lhs))] == SROA_SLICE) or
+                 (kinds[usize.from(node_tgt(sr, lhs))] == SROA_STRUCT))
+            let lhs_is_sroa_field = (lk == ast.NODE_FIELD_EXPR) and
+                (pool.a[usize.from(lhs)] != ast.INVALID_NODE) and
+                (pool.kinds[usize.from(pool.a[usize.from(lhs)])] == ast.NODE_IDENT_EXPR) and
+                (node_tk(sr, pool.a[usize.from(lhs)]) == sema.TGT_LOCAL) and
+                (kinds[usize.from(node_tgt(sr, pool.a[usize.from(lhs)]))] == SROA_STRUCT)
+            let rhs_is_sroa_struct = (rhs != ast.INVALID_NODE) and
+                (pool.kinds[usize.from(rhs)] == ast.NODE_IDENT_EXPR) and
+                (node_tk(sr, rhs) == sema.TGT_LOCAL) and
+                (kinds[usize.from(node_tgt(sr, rhs))] == SROA_STRUCT)
+            if (!lhs_is_sroa_local) and (!lhs_is_sroa_field) {
+                sroa_scan_expr(pool, sr, inline_cands, ro_param_slice, cur_fn, lhs, inout kinds)
+            }
+            if !rhs_is_sroa_struct {
+                sroa_scan_expr(pool, sr, inline_cands, ro_param_slice, cur_fn, rhs, inout kinds)
+            }
+        } else if k == ast.NODE_FOR_STMT {
+            sroa_scan_expr(pool, sr, inline_cands, ro_param_slice, cur_fn, pool.b[si], inout kinds)
+            sroa_scan_block(pool, sr, inline_cands, ro_param_slice, cur_fn, pool.c[si], inout kinds)
+        } else if k == ast.NODE_WITH_STMT {
+            let bs = pool.a[si]
+            let bc = pool.b[si]
+            for bi2 in 0u32..bc {
+                let bind = list_item(pool, bs, bi2)
+                sroa_scan_expr(pool, sr, inline_cands, ro_param_slice, cur_fn, pool.a[usize.from(bind)], inout kinds)
+            }
+            sroa_scan_block(pool, sr, inline_cands, ro_param_slice, cur_fn, pool.c[si], inout kinds)
+        } else if (k == ast.NODE_RETURN_STMT) or (k == ast.NODE_BREAK_STMT) or (k == ast.NODE_EXPR_STMT) or
+            (k == ast.NODE_DEFER_STMT) or (k == ast.NODE_ERRDEFER_STMT) {
+            sroa_scan_expr(pool, sr, inline_cands, ro_param_slice, cur_fn, pool.a[si], inout kinds)
+        } else if (k == ast.NODE_SCOPE_STMT) or (k == ast.NODE_WEAK_STMT) {
+            sroa_scan_block(pool, sr, inline_cands, ro_param_slice, cur_fn, pool.a[si], inout kinds)
+            sroa_scan_block(pool, sr, inline_cands, ro_param_slice, cur_fn, pool.b[si], inout kinds)
+        } else if k == ast.NODE_CONTINUE_STMT {
+            // No subexpressions.
+        } else if k == ast.NODE_BLOCK {
+            sroa_scan_block(pool, sr, inline_cands, ro_param_slice, cur_fn, st, inout kinds)
+        } else {
+            sroa_disqualify_structs_and_views(inout kinds)
+        }
+    }
+}
+
+// Identifies non-escaping slice locals ({ptr, len}), small flat scalar structs (<= 4 fields),
+// and immutable aggregate element references eligible for SROA.
+pub fn analyze_function_sroa(
+    in pool: ast.AstPool,
+    in sr: sema.SemaResult,
+    in inline_cands: Vec[u8],
+    fidx: usize,
+) -> SroaAnalysis needs Alloc {
+    let local_count = Vec.len(sr.locals)
+    var kinds = Vec.[u8].with_capacity(local_count)
+    Vec.resize(inout kinds, local_count, SROA_NONE)
+    var ro_param_slice = Vec.[u8].with_capacity(local_count)
+    Vec.resize(inout ro_param_slice, local_count, 0u8)
+
+    // Seed eligible by-value slice and small flat struct parameters.
+    // Skip parameter SROA for @tailcall functions because TCO overwrites parameter slots directly.
+    if !sr.fns[fidx].is_tailcall {
+        let pcount = Vec.len(sr.fns[fidx].params)
+        for pi in 0usize..pcount {
+            let param = sr.fns[fidx].params[pi]
+            let lid = param.local_id
+            let li = usize.from(lid)
+            let pty = unwrap_distinct(sr.types, param.ty)
+            let by_ptr = types.is_param_passed_by_ptr(sr.types, pty, param.mode)
+            if (!sr.locals[li].is_mut) and (!sr.locals[li].is_inout_param) and is_readonly_view_slice_ty(sr.types, pty) {
+                ro_param_slice[li] = 1u8
+            }
+            if !by_ptr {
+                if is_slice_sroa_type(sr.types, pty) {
+                    kinds[li] = SROA_SLICE
+                } else if is_struct_sroa_type(sr.types, pty) {
+                    kinds[li] = SROA_STRUCT
+                }
+            }
+        }
+    }
+
+    let decl = sr.fns[fidx].decl_node
+    let body = pool.extra[usize.from(decl)]
+    sroa_scan_block(pool, sr, inline_cands, ro_param_slice, fidx, body, inout kinds)
+
+    var fcounts = Vec.[u8].with_capacity(local_count)
+    Vec.resize(inout fcounts, local_count, 0u8)
+    var vbase = Vec.[u32].with_capacity(local_count)
+    Vec.resize(inout vbase, local_count, 0u32)
+    var next_v: u32 = u32.trunc(local_count)
+
+    for li in 0usize..local_count {
+        let k = kinds[li]
+        if k == SROA_SLICE {
+            fcounts[li] = 2u8
+            vbase[li] = next_v
+            next_v = next_v + 2u32
+        } else if k == SROA_STRUCT {
+            let u = unwrap_distinct(sr.types, sr.locals[li].ty)
+            let sp = usize.from(types.payload_of(sr.types, u))
+            let fn_n = u8.trunc(Vec.len(sr.types.structs[sp].fields))
+            fcounts[li] = fn_n
+            vbase[li] = next_v
+            next_v = next_v + u32.from(fn_n)
+        } else if k == SROA_REF_VIEW {
+            fcounts[li] = 1u8
+            vbase[li] = next_v
+            next_v = next_v + 1u32
+        }
+    }
+
+    SroaAnalysis.{
+        local_kind: move kinds,
+        field_count: move fcounts,
+        virtual_base: move vbase,
+        total_virtuals: next_v - u32.trunc(local_count),
+    }
+}
+
+// ============================================================================
+// 5. Provably-Safe Window & Slice-Length BCE Fact Tracker (Fail-Closed)
+// ============================================================================
+
+// Represents a mathematically proven non-overflowing bound:
+//   kind == 0 (BCE_WINDOW):    idx_lid + window_k <= len(slice_lid)
+//   kind == 1 (BCE_EXACT_LEN): len(slice_lid) == idx_lid
+//   kind == 2 (BCE_GE_LOCAL):  idx_lid >= slice_lid (unsigned)
+pub const BCE_WINDOW: u8 = 0u8
+pub const BCE_EXACT_LEN: u8 = 1u8
+pub const BCE_GE_LOCAL: u8 = 2u8
+
+@flat
+pub struct BceFact {
+    idx_lid: u32,
+    slice_lid: u32,
+    window_k: u64,
+    kind: u8,
+}
+
+pub struct BceState {
+    facts: Vec[BceFact],
+    len_alias_var: Vec[u32],   // immutable local holding Slice.len(slice_lid)
+    len_alias_slice: Vec[u32], // corresponding slice_lid
+    min_len_slice: Vec[u32],   // slice_lid known to satisfy len(slice_lid) >= min_len_val
+    min_len_val: Vec[u64],
+}
+
+pub fn new_bce_state() -> BceState needs Alloc {
+    BceState.{
+        facts: Vec.[BceFact].with_capacity(16usize),
+        len_alias_var: Vec.[u32].with_capacity(8usize),
+        len_alias_slice: Vec.[u32].with_capacity(8usize),
+        min_len_slice: Vec.[u32].with_capacity(8usize),
+        min_len_val: Vec.[u64].with_capacity(8usize),
+    }
+}
+
+pub fn bce_clear(inout st: BceState) {
+    Vec.clear(inout st.facts)
+    Vec.clear(inout st.len_alias_var)
+    Vec.clear(inout st.len_alias_slice)
+    Vec.clear(inout st.min_len_slice)
+    Vec.clear(inout st.min_len_val)
+}
+
+@flat
+pub struct BceMark {
+    facts_len: usize,
+    alias_len: usize,
+    min_len: usize,
+}
+
+pub fn bce_mark(in st: BceState) -> BceMark {
+    BceMark.{
+        facts_len: Vec.len(st.facts),
+        alias_len: Vec.len(st.len_alias_var),
+        min_len: Vec.len(st.min_len_slice),
+    }
+}
+
+pub fn bce_restore(inout st: BceState, m: BceMark) {
+    loop {
+        if Vec.len(st.facts) <= m.facts_len { break }
+        let _ = Vec.pop(inout st.facts)
+    }
+    loop {
+        if Vec.len(st.len_alias_var) <= m.alias_len { break }
+        let _ = Vec.pop(inout st.len_alias_var)
+        let _ = Vec.pop(inout st.len_alias_slice)
+    }
+    loop {
+        if Vec.len(st.min_len_slice) <= m.min_len { break }
+        let _ = Vec.pop(inout st.min_len_slice)
+        let _ = Vec.pop(inout st.min_len_val)
+    }
+}
+
+pub fn bce_record_len_alias(inout st: BceState, var_lid: u32, slice_lid: u32) needs Alloc {
+    if (var_lid == 0u32) or (slice_lid == 0u32) { return }
+    Vec.push(inout st.len_alias_var, var_lid)
+    Vec.push(inout st.len_alias_slice, slice_lid)
+}
+
+pub fn bce_resolve_len_alias(in st: BceState, var_lid: u32) -> u32 {
+    var i = Vec.len(st.len_alias_var)
+    loop {
+        if i == 0usize { break }
+        i = i - 1usize
+        if st.len_alias_var[i] == var_lid {
+            return st.len_alias_slice[i]
+        }
+    }
+    0u32
+}
+
+pub fn bce_record_min_len(inout st: BceState, slice_lid: u32, min_k: u64) needs Alloc {
+    if (slice_lid == 0u32) or (min_k == 0u64) { return }
+    Vec.push(inout st.min_len_slice, slice_lid)
+    Vec.push(inout st.min_len_val, min_k)
+}
+
+pub fn bce_has_min_len(in st: BceState, slice_lid: u32, need_k: u64) -> bool {
+    let n = Vec.len(st.min_len_slice)
+    for i in 0usize..n {
+        if (st.min_len_slice[i] == slice_lid) and (st.min_len_val[i] >= need_k) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn bce_record_window(inout st: BceState, idx_lid: u32, slice_lid: u32, window_k: u64) needs Alloc {
+    if (idx_lid == 0u32) or (slice_lid == 0u32) or (window_k == 0u64) { return }
+    Vec.push(
+        inout st.facts,
+        BceFact.{ idx_lid: idx_lid, slice_lid: slice_lid, window_k: window_k, kind: BCE_WINDOW },
+    )
+}
+
+pub fn bce_record_exact_len(inout st: BceState, slice_lid: u32, len_var_lid: u32) needs Alloc {
+    if (slice_lid == 0u32) or (len_var_lid == 0u32) { return }
+    Vec.push(
+        inout st.facts,
+        BceFact.{ idx_lid: len_var_lid, slice_lid: slice_lid, window_k: 0u64, kind: BCE_EXACT_LEN },
+    )
+}
+
+pub fn bce_record_ge_local(inout st: BceState, lhs_lid: u32, rhs_lid: u32) needs Alloc {
+    if (lhs_lid == 0u32) or (rhs_lid == 0u32) { return }
+    Vec.push(
+        inout st.facts,
+        BceFact.{ idx_lid: lhs_lid, slice_lid: rhs_lid, window_k: 0u64, kind: BCE_GE_LOCAL },
+    )
+}
+
+// Removes all facts and aliases referencing a mutated local (fail-closed soundness).
+pub fn bce_invalidate_local(inout st: BceState, lid: u32) {
+    if lid == 0u32 { return }
+    var i: usize = 0usize
+    loop {
+        if i >= Vec.len(st.facts) { break }
+        let f = st.facts[i]
+        if (f.idx_lid == lid) or (f.slice_lid == lid) {
+            let last = Vec.len(st.facts) - 1usize
+            st.facts[i] = st.facts[last]
+            let _ = Vec.pop(inout st.facts)
+        } else {
+            i = i + 1usize
+        }
+    }
+    var ai: usize = 0usize
+    loop {
+        if ai >= Vec.len(st.len_alias_var) { break }
+        if (st.len_alias_var[ai] == lid) or (st.len_alias_slice[ai] == lid) {
+            let last = Vec.len(st.len_alias_var) - 1usize
+            st.len_alias_var[ai] = st.len_alias_var[last]
+            st.len_alias_slice[ai] = st.len_alias_slice[last]
+            let _ = Vec.pop(inout st.len_alias_var)
+            let _ = Vec.pop(inout st.len_alias_slice)
+        } else {
+            ai = ai + 1usize
+        }
+    }
+    var mi: usize = 0usize
+    loop {
+        if mi >= Vec.len(st.min_len_slice) { break }
+        if st.min_len_slice[mi] == lid {
+            let last = Vec.len(st.min_len_slice) - 1usize
+            st.min_len_slice[mi] = st.min_len_slice[last]
+            st.min_len_val[mi] = st.min_len_val[last]
+            let _ = Vec.pop(inout st.min_len_slice)
+            let _ = Vec.pop(inout st.min_len_val)
+        } else {
+            mi = mi + 1usize
+        }
+    }
+}
+
+// Returns true when slice_lid[idx_lid + offset .. idx_lid + offset + width) is proven in-bounds.
+pub fn bce_is_window_proven(in st: BceState, slice_lid: u32, idx_lid: u32, offset: u64, width: u64) -> bool {
+    if (slice_lid == 0u32) or (idx_lid == 0u32) or (width == 0u64) {
+        return false
+    }
+    if offset > (0xFFFFFFFFFFFFFFFFu64 - width) {
+        return false
+    }
+    let need = offset + width
+    let n = Vec.len(st.facts)
+    for i in 0usize..n {
+        let f = st.facts[i]
+        if (f.kind == BCE_WINDOW) and (f.slice_lid == slice_lid) and (f.idx_lid == idx_lid) and (f.window_k >= need) {
+            return true
+        }
+    }
+    false
+}
+
+// Returns true when len(slice_lid) is proven equal to len_var_lid (for 0..len_var_lid loops).
+pub fn bce_is_exact_len_match(in st: BceState, slice_lid: u32, len_var_lid: u32) -> bool {
+    if (slice_lid == 0u32) or (len_var_lid == 0u32) {
+        return false
+    }
+    let n = Vec.len(st.facts)
+    for i in 0usize..n {
+        let f = st.facts[i]
+        if (f.kind == BCE_EXACT_LEN) and (f.slice_lid == slice_lid) and (f.idx_lid == len_var_lid) {
+            return true
+        }
+    }
+    false
+}
+
+// Returns true when unsigned lhs_lid >= rhs_lid is proven in the current scope.
+pub fn bce_is_ge_local(in st: BceState, lhs_lid: u32, rhs_lid: u32) -> bool {
+    if (lhs_lid == 0u32) or (rhs_lid == 0u32) {
+        return false
+    }
+    let n = Vec.len(st.facts)
+    for i in 0usize..n {
+        let f = st.facts[i]
+        if (f.kind == BCE_GE_LOCAL) and (f.idx_lid == lhs_lid) and (f.slice_lid == rhs_lid) {
+            return true
+        }
+    }
+    false
+}
+
+// ============================================================================
+// 6. Scaled-Index LEA Strength Reduction
+// ============================================================================
+
+// Emits lea dst, [base + idx * elem_size + disp] using SIB and multi-LEA strength reduction.
+// Fails closed if dst == base for non-SIB strides where the intermediate step overwrites dst.
+pub fn emit_scaled_index_lea(inout cb: x86_64.CodeBuf, dst: u8, base: u8, idx: u8, elem_size: u64, disp: i32) needs Alloc {
+    if (elem_size == 1u64) or (elem_size == 2u64) or (elem_size == 4u64) or (elem_size == 8u64) {
+        x86_64.lea_rm64_sib(inout cb, dst, base, idx, u8.trunc(elem_size), disp)
+        return
+    }
+    if dst == base {
+        cb.has_error = true
+        return
+    }
+    // 24-byte stride (e.g. Vec / String): dst = idx * 3, then dst = base + dst * 8 + disp (2 LEAs, no imul).
+    if elem_size == 24u64 {
+        x86_64.lea_rm64_sib(inout cb, dst, idx, idx, 2u8, 0)
+        x86_64.lea_rm64_sib(inout cb, dst, base, dst, 8u8, disp)
+        return
+    }
+    if elem_size == 12u64 {
+        x86_64.lea_rm64_sib(inout cb, dst, idx, idx, 2u8, 0)
+        x86_64.lea_rm64_sib(inout cb, dst, base, dst, 4u8, disp)
+        return
+    }
+    if elem_size == 16u64 {
+        if dst != idx {
+            x86_64.mov_rr64(inout cb, dst, idx)
+        }
+        x86_64.shl_ri64(inout cb, dst, 4u8)
+        x86_64.lea_rm64_sib(inout cb, dst, base, dst, 1u8, disp)
+        return
+    }
+    if elem_size == 32u64 {
+        if dst != idx {
+            x86_64.mov_rr64(inout cb, dst, idx)
+        }
+        x86_64.shl_ri64(inout cb, dst, 5u8)
+        x86_64.lea_rm64_sib(inout cb, dst, base, dst, 1u8, disp)
+        return
+    }
+    x86_64.imul_rri64(inout cb, dst, idx, i32.trunc(elem_size))
+    if disp == 0 {
+        x86_64.add_rr64(inout cb, dst, base)
+    } else {
+        x86_64.lea_rm64_sib(inout cb, dst, base, dst, 1u8, disp)
+    }
+}
+
+// ============================================================================
+// 7. Linux ELF auxv Capture & Full vDSO Dynamic Symbol Resolver
+// ============================================================================
+
+// Captures AT_PAGESZ (6), AT_HWCAP (16), AT_HWCAP2 (26), and AT_SYSINFO_EHDR (33)
+// from the initial Linux x86-64 process stack (R12 = argc, R13 = argv), then invokes
+// vdso_init_lbl(rdi = ehdr) when AT_SYSINFO_EHDR is non-zero. Preserves R12, R13, R15, RBP.
+pub fn emit_auxv_capture_in_start(inout cb: x86_64.CodeBuf, vdso_init_lbl: u32) needs Alloc {
+    let env_loop = x86_64.new_label(inout cb)
+    let aux_loop = x86_64.new_label(inout cb)
+    let aux_done = x86_64.new_label(inout cb)
+    let chk_hwcap = x86_64.new_label(inout cb)
+    let chk_hwcap2 = x86_64.new_label(inout cb)
+    let chk_vdso = x86_64.new_label(inout cb)
+    let aux_next = x86_64.new_label(inout cb)
+    let has_pagesz = x86_64.new_label(inout cb)
+    let skip_vdso = x86_64.new_label(inout cb)
+
+    // rbx = &argv[argc + 1] = envp[0].
+    x86_64.lea_rm64_sib(inout cb, x86_64.RBX, x86_64.R13, x86_64.R12, 8u8, 8)
+    x86_64.mov_ri32(inout cb, x86_64.RCX, 4096u32) // safety cap on envp scan
+    x86_64.bind_label(inout cb, env_loop)
+    x86_64.test_rr64(inout cb, x86_64.RCX, x86_64.RCX)
+    x86_64.jcc_label(inout cb, x86_64.CC_E, aux_done)
+    x86_64.dec_r64(inout cb, x86_64.RCX)
+    x86_64.mov_rm64(inout cb, x86_64.RAX, x86_64.RBX, 0)
+    x86_64.add_ri64(inout cb, x86_64.RBX, 8)
+    x86_64.test_rr64(inout cb, x86_64.RAX, x86_64.RAX)
+    x86_64.jcc_label(inout cb, x86_64.CC_NE, env_loop)
+
+    // rbx now points to auxv[0] ({ a_type: u64, a_val: u64 }). r9 = .bss base.
+    x86_64.lea_rip_rw(inout cb, x86_64.R9, 0u32)
+    x86_64.mov_ri32(inout cb, x86_64.RCX, 512u32) // safety cap on auxv entries
+    x86_64.bind_label(inout cb, aux_loop)
+    x86_64.test_rr64(inout cb, x86_64.RCX, x86_64.RCX)
+    x86_64.jcc_label(inout cb, x86_64.CC_E, aux_done)
+    x86_64.dec_r64(inout cb, x86_64.RCX)
+    x86_64.mov_rm64(inout cb, x86_64.RAX, x86_64.RBX, 0)
+    x86_64.test_rr64(inout cb, x86_64.RAX, x86_64.RAX) // AT_NULL == 0
+    x86_64.jcc_label(inout cb, x86_64.CC_E, aux_done)
+    x86_64.mov_rm64(inout cb, x86_64.RDX, x86_64.RBX, 8)
+
+    x86_64.cmp_ri64(inout cb, x86_64.RAX, i32.trunc(AUXV_AT_PAGESZ))
+    x86_64.jcc_label(inout cb, x86_64.CC_NE, chk_hwcap)
+    x86_64.mov_mr64(inout cb, x86_64.R9, i32.trunc(BSS_AUXV_PAGESZ_OFF), x86_64.RDX)
+    x86_64.jmp_label(inout cb, aux_next)
+
+    x86_64.bind_label(inout cb, chk_hwcap)
+    x86_64.cmp_ri64(inout cb, x86_64.RAX, i32.trunc(AUXV_AT_HWCAP))
+    x86_64.jcc_label(inout cb, x86_64.CC_NE, chk_hwcap2)
+    x86_64.mov_mr64(inout cb, x86_64.R9, i32.trunc(BSS_AUXV_HWCAP_OFF), x86_64.RDX)
+    x86_64.jmp_label(inout cb, aux_next)
+
+    x86_64.bind_label(inout cb, chk_hwcap2)
+    x86_64.cmp_ri64(inout cb, x86_64.RAX, i32.trunc(AUXV_AT_HWCAP2))
+    x86_64.jcc_label(inout cb, x86_64.CC_NE, chk_vdso)
+    x86_64.mov_mr64(inout cb, x86_64.R9, i32.trunc(BSS_AUXV_HWCAP2_OFF), x86_64.RDX)
+    x86_64.jmp_label(inout cb, aux_next)
+
+    x86_64.bind_label(inout cb, chk_vdso)
+    x86_64.cmp_ri64(inout cb, x86_64.RAX, i32.trunc(AUXV_AT_SYSINFO_EHDR))
+    x86_64.jcc_label(inout cb, x86_64.CC_NE, aux_next)
+    x86_64.mov_mr64(inout cb, x86_64.R9, i32.trunc(BSS_AUXV_VDSO_EHDR_OFF), x86_64.RDX)
+
+    x86_64.bind_label(inout cb, aux_next)
+    x86_64.add_ri64(inout cb, x86_64.RBX, 16)
+    x86_64.jmp_label(inout cb, aux_loop)
+
+    x86_64.bind_label(inout cb, aux_done)
+    // Default AT_PAGESZ to 4096 if absent.
+    x86_64.lea_rip_rw(inout cb, x86_64.R9, 0u32)
+    x86_64.mov_rm64(inout cb, x86_64.RAX, x86_64.R9, i32.trunc(BSS_AUXV_PAGESZ_OFF))
+    x86_64.test_rr64(inout cb, x86_64.RAX, x86_64.RAX)
+    x86_64.jcc_label(inout cb, x86_64.CC_NE, has_pagesz)
+    x86_64.mov_ri32(inout cb, x86_64.RAX, 4096u32)
+    x86_64.mov_mr64(inout cb, x86_64.R9, i32.trunc(BSS_AUXV_PAGESZ_OFF), x86_64.RAX)
+
+    x86_64.bind_label(inout cb, has_pagesz)
+    x86_64.mov_rm64(inout cb, x86_64.RDI, x86_64.R9, i32.trunc(BSS_AUXV_VDSO_EHDR_OFF))
+    x86_64.test_rr64(inout cb, x86_64.RDI, x86_64.RDI)
+    x86_64.jcc_label(inout cb, x86_64.CC_E, skip_vdso)
+    x86_64.call_label(inout cb, vdso_init_lbl)
+    x86_64.bind_label(inout cb, skip_vdso)
+}
+
+fn emit_vdso_match_sym_clean(
+    inout cb: x86_64.CodeBuf,
+    ro_sym_off: u32,
+    sym_len_with_nul: u32,
+    bss_slot_off: u32,
+    next_chk_lbl: u32,
+    sym_next_lbl: u32,
+) needs Alloc {
+    let cmp_loop = x86_64.new_label(inout cb)
+    let matched_lbl = x86_64.new_label(inout cb)
+    // RDI = strtab + st_name, RDX = strsz - st_name, R10 = load_bias + st_value.
+    x86_64.cmp_ri64(inout cb, x86_64.RDX, i32.trunc(sym_len_with_nul))
+    x86_64.jcc_label(inout cb, x86_64.CC_B, next_chk_lbl)
+    x86_64.lea_rip_rodata(inout cb, x86_64.RSI, ro_sym_off)
+    x86_64.xor_rr32(inout cb, x86_64.RCX, x86_64.RCX)
+    x86_64.bind_label(inout cb, cmp_loop)
+    x86_64.cmp_ri64(inout cb, x86_64.RCX, i32.trunc(sym_len_with_nul))
+    x86_64.jcc_label(inout cb, x86_64.CC_AE, matched_lbl)
+    x86_64.movzx_r64_m8_sib(inout cb, x86_64.RAX, x86_64.RDI, x86_64.RCX, 1u8, 0)
+    x86_64.movzx_r64_m8_sib(inout cb, x86_64.R8, x86_64.RSI, x86_64.RCX, 1u8, 0)
+    x86_64.cmp_rr32(inout cb, x86_64.RAX, x86_64.R8)
+    x86_64.jcc_label(inout cb, x86_64.CC_NE, next_chk_lbl)
+    x86_64.inc_r64(inout cb, x86_64.RCX)
+    x86_64.jmp_label(inout cb, cmp_loop)
+    x86_64.bind_label(inout cb, matched_lbl)
+    x86_64.lea_rip_rw(inout cb, x86_64.R9, 0u32)
+    x86_64.mov_mr64(inout cb, x86_64.R9, i32.trunc(bss_slot_off), x86_64.R10)
+    x86_64.jmp_label(inout cb, sym_next_lbl)
+}
+
+// Emits rt_vdso_init(rdi = ehdr): parses the Linux x86-64 vDSO ELF64 PT_DYNAMIC section
+// with full bounds checks and resolves __vdso_clock_gettime, __vdso_gettimeofday,
+// and __vdso_getcpu into .bss (leaving 0 on any failure for raw syscall fallback).
+pub fn emit_vdso_init_stub(
+    inout cb: x86_64.CodeBuf,
+    vdso_init_lbl: u32,
+    ro_clk_off: u32,
+    ro_gtod_off: u32,
+    ro_getcpu_off: u32,
+) needs Alloc {
+    let done_lbl = x86_64.new_label(inout cb)
+    let ph_loop = x86_64.new_label(inout cb)
+    let ph_not_load = x86_64.new_label(inout cb)
+    let ph_next = x86_64.new_label(inout cb)
+    let ph_done = x86_64.new_label(inout cb)
+    let dyn_loop = x86_64.new_label(inout cb)
+    let dyn_done = x86_64.new_label(inout cb)
+    let dyn_chk_strtab = x86_64.new_label(inout cb)
+    let dyn_chk_symtab = x86_64.new_label(inout cb)
+    let dyn_chk_strsz = x86_64.new_label(inout cb)
+    let dyn_chk_syment = x86_64.new_label(inout cb)
+    let dyn_chk_gnuhash = x86_64.new_label(inout cb)
+    let dyn_next = x86_64.new_label(inout cb)
+    let try_gnuhash = x86_64.new_label(inout cb)
+    let gn_bkt_loop = x86_64.new_label(inout cb)
+    let gn_bkt_next = x86_64.new_label(inout cb)
+    let gn_bkt_done = x86_64.new_label(inout cb)
+    let gn_chain_loop = x86_64.new_label(inout cb)
+    let have_nsyms = x86_64.new_label(inout cb)
+    let nsyms_capped = x86_64.new_label(inout cb)
+    let sym_loop = x86_64.new_label(inout cb)
+    let sym_next = x86_64.new_label(inout cb)
+    let chk_gtod = x86_64.new_label(inout cb)
+    let chk_getcpu = x86_64.new_label(inout cb)
+
+    // Stack frame has 5 callee-saved pushes (40 bytes) plus rbp (8) and ret (8) for 56 bytes.
+    // Subtracting 72 bytes from rsp yields 16-byte alignment.
+    // Local slots (relative to rbp, below 5 pushes at -8..-40):
+    //   -48: load_bias
+    //   -56: dt_hash
+    //   -64: dt_gnu_hash
+    //   -72: strtab_addr
+    //   -80: symtab_addr
+    //   -88: strsz
+    //   -96: syment
+    //   -104: nsyms
+    x86_64.bind_label(inout cb, vdso_init_lbl)
+    x86_64.push_r(inout cb, x86_64.RBP)
+    x86_64.mov_rr64(inout cb, x86_64.RBP, x86_64.RSP)
+    x86_64.push_r(inout cb, x86_64.RBX)
+    x86_64.push_r(inout cb, x86_64.R12)
+    x86_64.push_r(inout cb, x86_64.R13)
+    x86_64.push_r(inout cb, x86_64.R14)
+    x86_64.push_r(inout cb, x86_64.R15)
+    x86_64.sub_ri64(inout cb, x86_64.RSP, 72)
+
+    // R12 = ehdr. Validate \x7fELF, ELFCLASS64 (2), ELFDATA2LSB (1).
+    x86_64.mov_rr64(inout cb, x86_64.R12, x86_64.RDI)
+    x86_64.test_rr64(inout cb, x86_64.R12, x86_64.R12)
+    x86_64.jcc_label(inout cb, x86_64.CC_E, done_lbl)
+    x86_64.mov_rm32(inout cb, x86_64.RAX, x86_64.R12, 0)
+    x86_64.mov_ri32(inout cb, x86_64.RCX, 0x464C457Fu32)
+    x86_64.cmp_rr32(inout cb, x86_64.RAX, x86_64.RCX)
+    x86_64.jcc_label(inout cb, x86_64.CC_NE, done_lbl)
+    x86_64.movzx_r64_m8(inout cb, x86_64.RAX, x86_64.R12, 4)
+    x86_64.cmp_ri64(inout cb, x86_64.RAX, 2) // ELFCLASS64
+    x86_64.jcc_label(inout cb, x86_64.CC_NE, done_lbl)
+    x86_64.movzx_r64_m8(inout cb, x86_64.RAX, x86_64.R12, 5)
+    x86_64.cmp_ri64(inout cb, x86_64.RAX, 1) // ELFDATA2LSB
+    x86_64.jcc_label(inout cb, x86_64.CC_NE, done_lbl)
+
+    // Validate e_phoff != 0, e_phentsize == 56, 1 <= e_phnum <= 64.
+    x86_64.mov_rm64(inout cb, x86_64.R13, x86_64.R12, 32) // e_phoff
+    x86_64.test_rr64(inout cb, x86_64.R13, x86_64.R13)
+    x86_64.jcc_label(inout cb, x86_64.CC_E, done_lbl)
+    x86_64.movzx_r64_m16(inout cb, x86_64.RAX, x86_64.R12, 54) // e_phentsize
+    x86_64.cmp_ri64(inout cb, x86_64.RAX, 56)
+    x86_64.jcc_label(inout cb, x86_64.CC_NE, done_lbl)
+    x86_64.movzx_r64_m16(inout cb, x86_64.R14, x86_64.R12, 56) // e_phnum
+    x86_64.test_rr64(inout cb, x86_64.R14, x86_64.R14)
+    x86_64.jcc_label(inout cb, x86_64.CC_E, done_lbl)
+    x86_64.cmp_ri64(inout cb, x86_64.R14, 64)
+    x86_64.jcc_label(inout cb, x86_64.CC_A, done_lbl)
+
+    // Scan program headers: R13 = phdr ptr, R14 = remaining count.
+    // R15 = has_load (0/1), RBX = dyn_vaddr (0 = none), [rbp-48] = load_bias.
+    x86_64.add_rr64(inout cb, x86_64.R13, x86_64.R12)
+    x86_64.xor_rr32(inout cb, x86_64.R15, x86_64.R15)
+    x86_64.xor_rr32(inout cb, x86_64.RBX, x86_64.RBX)
+    x86_64.mov_mr64(inout cb, x86_64.RBP, -48, x86_64.R12) // default bias = ehdr
+
+    x86_64.bind_label(inout cb, ph_loop)
+    x86_64.test_rr64(inout cb, x86_64.R14, x86_64.R14)
+    x86_64.jcc_label(inout cb, x86_64.CC_E, ph_done)
+    x86_64.mov_rm32(inout cb, x86_64.RAX, x86_64.R13, 0) // p_type
+    x86_64.cmp_ri64(inout cb, x86_64.RAX, 1) // PT_LOAD
+    x86_64.jcc_label(inout cb, x86_64.CC_NE, ph_not_load)
+    x86_64.test_rr64(inout cb, x86_64.R15, x86_64.R15)
+    x86_64.jcc_label(inout cb, x86_64.CC_NE, ph_next)
+    x86_64.mov_rm64(inout cb, x86_64.RCX, x86_64.R13, 8) // p_offset
+    x86_64.test_rr64(inout cb, x86_64.RCX, x86_64.RCX)
+    x86_64.jcc_label(inout cb, x86_64.CC_NE, ph_next)
+    // load_bias = ehdr - p_vaddr
+    x86_64.mov_rr64(inout cb, x86_64.RDX, x86_64.R12)
+    x86_64.mov_rm64(inout cb, x86_64.RCX, x86_64.R13, 16) // p_vaddr
+    x86_64.sub_rr64(inout cb, x86_64.RDX, x86_64.RCX)
+    x86_64.mov_mr64(inout cb, x86_64.RBP, -48, x86_64.RDX)
+    x86_64.mov_ri32(inout cb, x86_64.R15, 1u32)
+    x86_64.jmp_label(inout cb, ph_next)
+
+    x86_64.bind_label(inout cb, ph_not_load)
+    x86_64.cmp_ri64(inout cb, x86_64.RAX, 2) // PT_DYNAMIC
+    x86_64.jcc_label(inout cb, x86_64.CC_NE, ph_next)
+    x86_64.mov_rm64(inout cb, x86_64.RBX, x86_64.R13, 16) // p_vaddr of PT_DYNAMIC
+
+    x86_64.bind_label(inout cb, ph_next)
+    x86_64.add_ri64(inout cb, x86_64.R13, 56)
+    x86_64.dec_r64(inout cb, x86_64.R14)
+    x86_64.jmp_label(inout cb, ph_loop)
+
+    x86_64.bind_label(inout cb, ph_done)
+    x86_64.test_rr64(inout cb, x86_64.R15, x86_64.R15)
+    x86_64.jcc_label(inout cb, x86_64.CC_E, done_lbl)
+    x86_64.test_rr64(inout cb, x86_64.RBX, x86_64.RBX)
+    x86_64.jcc_label(inout cb, x86_64.CC_E, done_lbl)
+
+    // Zero dynamic table slots.
+    x86_64.xor_rr32(inout cb, x86_64.RAX, x86_64.RAX)
+    x86_64.mov_mr64(inout cb, x86_64.RBP, -56, x86_64.RAX) // dt_hash
+    x86_64.mov_mr64(inout cb, x86_64.RBP, -64, x86_64.RAX) // dt_gnu_hash
+    x86_64.mov_mr64(inout cb, x86_64.RBP, -72, x86_64.RAX) // strtab
+    x86_64.mov_mr64(inout cb, x86_64.RBP, -80, x86_64.RAX) // symtab
+    x86_64.mov_mr64(inout cb, x86_64.RBP, -88, x86_64.RAX) // strsz
+    x86_64.mov_mr64(inout cb, x86_64.RBP, -96, x86_64.RAX) // syment
+
+    // R13 = load_bias + dyn_vaddr, R14 = max 256 Elf64_Dyn entries, R15 = load_bias.
+    x86_64.mov_rm64(inout cb, x86_64.R15, x86_64.RBP, -48)
+    x86_64.mov_rr64(inout cb, x86_64.R13, x86_64.R15)
+    x86_64.add_rr64(inout cb, x86_64.R13, x86_64.RBX)
+    x86_64.mov_ri32(inout cb, x86_64.R14, 256u32)
+
+    x86_64.bind_label(inout cb, dyn_loop)
+    x86_64.test_rr64(inout cb, x86_64.R14, x86_64.R14)
+    x86_64.jcc_label(inout cb, x86_64.CC_E, dyn_done)
+    x86_64.mov_rm64(inout cb, x86_64.RAX, x86_64.R13, 0) // d_tag
+    x86_64.test_rr64(inout cb, x86_64.RAX, x86_64.RAX) // DT_NULL == 0
+    x86_64.jcc_label(inout cb, x86_64.CC_E, dyn_done)
+    x86_64.mov_rm64(inout cb, x86_64.RDX, x86_64.R13, 8) // d_val
+
+    x86_64.cmp_ri64(inout cb, x86_64.RAX, 4) // DT_HASH
+    x86_64.jcc_label(inout cb, x86_64.CC_NE, dyn_chk_strtab)
+    x86_64.test_rr64(inout cb, x86_64.RDX, x86_64.RDX)
+    x86_64.jcc_label(inout cb, x86_64.CC_E, dyn_next)
+    x86_64.add_rr64(inout cb, x86_64.RDX, x86_64.R15)
+    x86_64.mov_mr64(inout cb, x86_64.RBP, -56, x86_64.RDX)
+    x86_64.jmp_label(inout cb, dyn_next)
+
+    x86_64.bind_label(inout cb, dyn_chk_strtab)
+    x86_64.cmp_ri64(inout cb, x86_64.RAX, 5) // DT_STRTAB
+    x86_64.jcc_label(inout cb, x86_64.CC_NE, dyn_chk_symtab)
+    x86_64.test_rr64(inout cb, x86_64.RDX, x86_64.RDX)
+    x86_64.jcc_label(inout cb, x86_64.CC_E, dyn_next)
+    x86_64.add_rr64(inout cb, x86_64.RDX, x86_64.R15)
+    x86_64.mov_mr64(inout cb, x86_64.RBP, -72, x86_64.RDX)
+    x86_64.jmp_label(inout cb, dyn_next)
+
+    x86_64.bind_label(inout cb, dyn_chk_symtab)
+    x86_64.cmp_ri64(inout cb, x86_64.RAX, 6) // DT_SYMTAB
+    x86_64.jcc_label(inout cb, x86_64.CC_NE, dyn_chk_strsz)
+    x86_64.test_rr64(inout cb, x86_64.RDX, x86_64.RDX)
+    x86_64.jcc_label(inout cb, x86_64.CC_E, dyn_next)
+    x86_64.add_rr64(inout cb, x86_64.RDX, x86_64.R15)
+    x86_64.mov_mr64(inout cb, x86_64.RBP, -80, x86_64.RDX)
+    x86_64.jmp_label(inout cb, dyn_next)
+
+    x86_64.bind_label(inout cb, dyn_chk_strsz)
+    x86_64.cmp_ri64(inout cb, x86_64.RAX, 10) // DT_STRSZ
+    x86_64.jcc_label(inout cb, x86_64.CC_NE, dyn_chk_syment)
+    x86_64.mov_mr64(inout cb, x86_64.RBP, -88, x86_64.RDX)
+    x86_64.jmp_label(inout cb, dyn_next)
+
+    x86_64.bind_label(inout cb, dyn_chk_syment)
+    x86_64.cmp_ri64(inout cb, x86_64.RAX, 11) // DT_SYMENT
+    x86_64.jcc_label(inout cb, x86_64.CC_NE, dyn_chk_gnuhash)
+    x86_64.mov_mr64(inout cb, x86_64.RBP, -96, x86_64.RDX)
+    x86_64.jmp_label(inout cb, dyn_next)
+
+    x86_64.bind_label(inout cb, dyn_chk_gnuhash)
+    x86_64.mov_ri32(inout cb, x86_64.RCX, 0x6FFFFEF5u32) // DT_GNU_HASH
+    x86_64.cmp_rr64(inout cb, x86_64.RAX, x86_64.RCX)
+    x86_64.jcc_label(inout cb, x86_64.CC_NE, dyn_next)
+    x86_64.test_rr64(inout cb, x86_64.RDX, x86_64.RDX)
+    x86_64.jcc_label(inout cb, x86_64.CC_E, dyn_next)
+    x86_64.add_rr64(inout cb, x86_64.RDX, x86_64.R15)
+    x86_64.mov_mr64(inout cb, x86_64.RBP, -64, x86_64.RDX)
+
+    x86_64.bind_label(inout cb, dyn_next)
+    x86_64.add_ri64(inout cb, x86_64.R13, 16)
+    x86_64.dec_r64(inout cb, x86_64.R14)
+    x86_64.jmp_label(inout cb, dyn_loop)
+
+    x86_64.bind_label(inout cb, dyn_done)
+    // Require strtab != 0, symtab != 0, strsz != 0, syment == 24.
+    x86_64.mov_rm64(inout cb, x86_64.RAX, x86_64.RBP, -72)
+    x86_64.test_rr64(inout cb, x86_64.RAX, x86_64.RAX)
+    x86_64.jcc_label(inout cb, x86_64.CC_E, done_lbl)
+    x86_64.mov_rm64(inout cb, x86_64.RAX, x86_64.RBP, -80)
+    x86_64.test_rr64(inout cb, x86_64.RAX, x86_64.RAX)
+    x86_64.jcc_label(inout cb, x86_64.CC_E, done_lbl)
+    x86_64.mov_rm64(inout cb, x86_64.RAX, x86_64.RBP, -88)
+    x86_64.test_rr64(inout cb, x86_64.RAX, x86_64.RAX)
+    x86_64.jcc_label(inout cb, x86_64.CC_E, done_lbl)
+    x86_64.mov_rm64(inout cb, x86_64.RAX, x86_64.RBP, -96)
+    x86_64.cmp_ri64(inout cb, x86_64.RAX, 24)
+    x86_64.jcc_label(inout cb, x86_64.CC_NE, done_lbl)
+
+    // Determine nsyms from DT_HASH (preferred) or DT_GNU_HASH.
+    x86_64.mov_rm64(inout cb, x86_64.RAX, x86_64.RBP, -56) // dt_hash
+    x86_64.test_rr64(inout cb, x86_64.RAX, x86_64.RAX)
+    x86_64.jcc_label(inout cb, x86_64.CC_E, try_gnuhash)
+    x86_64.mov_rm32(inout cb, x86_64.RAX, x86_64.RAX, 4) // nchain
+    x86_64.jmp_label(inout cb, have_nsyms)
+
+    x86_64.bind_label(inout cb, try_gnuhash)
+    x86_64.mov_rm64(inout cb, x86_64.R13, x86_64.RBP, -64) // dt_gnu_hash
+    x86_64.test_rr64(inout cb, x86_64.R13, x86_64.R13)
+    x86_64.jcc_label(inout cb, x86_64.CC_E, done_lbl)
+    x86_64.mov_rm32(inout cb, x86_64.RCX, x86_64.R13, 0) // nbuckets
+    x86_64.mov_rm32(inout cb, x86_64.RDX, x86_64.R13, 4) // symoffset
+    x86_64.mov_rm32(inout cb, x86_64.R8, x86_64.R13, 8) // bloom_size
+    x86_64.test_rr64(inout cb, x86_64.RCX, x86_64.RCX)
+    x86_64.jcc_label(inout cb, x86_64.CC_E, done_lbl)
+    x86_64.cmp_ri64(inout cb, x86_64.RCX, 1024)
+    x86_64.jcc_label(inout cb, x86_64.CC_A, done_lbl)
+    x86_64.cmp_ri64(inout cb, x86_64.R8, 1024)
+    x86_64.jcc_label(inout cb, x86_64.CC_A, done_lbl)
+    // R9 = buckets = dt_gnu_hash + 16 + bloom_size * 8.
+    x86_64.lea_rm64_sib(inout cb, x86_64.R9, x86_64.R13, x86_64.R8, 8u8, 16)
+    x86_64.xor_rr32(inout cb, x86_64.RAX, x86_64.RAX) // max_sym
+    x86_64.xor_rr32(inout cb, x86_64.R10, x86_64.R10) // bi
+    x86_64.bind_label(inout cb, gn_bkt_loop)
+    x86_64.cmp_rr64(inout cb, x86_64.R10, x86_64.RCX)
+    x86_64.jcc_label(inout cb, x86_64.CC_AE, gn_bkt_done)
+    x86_64.lea_rm64_sib(inout cb, x86_64.R11, x86_64.R9, x86_64.R10, 4u8, 0)
+    x86_64.mov_rm32(inout cb, x86_64.R11, x86_64.R11, 0)
+    x86_64.cmp_rr64(inout cb, x86_64.R11, x86_64.RAX)
+    x86_64.jcc_label(inout cb, x86_64.CC_BE, gn_bkt_next)
+    x86_64.mov_rr64(inout cb, x86_64.RAX, x86_64.R11)
+    x86_64.bind_label(inout cb, gn_bkt_next)
+    x86_64.inc_r64(inout cb, x86_64.R10)
+    x86_64.jmp_label(inout cb, gn_bkt_loop)
+
+    x86_64.bind_label(inout cb, gn_bkt_done)
+    x86_64.cmp_rr64(inout cb, x86_64.RAX, x86_64.RDX)
+    x86_64.jcc_label(inout cb, x86_64.CC_B, done_lbl)
+    // Set R9 to chains = buckets + nbuckets * 4.
+    // Walk from (max_sym - symoffset) until (chain & 1) != 0.
+    x86_64.lea_rm64_sib(inout cb, x86_64.R9, x86_64.R9, x86_64.RCX, 4u8, 0)
+    x86_64.mov_rr64(inout cb, x86_64.R10, x86_64.RAX)
+    x86_64.sub_rr64(inout cb, x86_64.R10, x86_64.RDX)
+    x86_64.mov_ri32(inout cb, x86_64.R14, 1024u32)
+    x86_64.bind_label(inout cb, gn_chain_loop)
+    x86_64.test_rr64(inout cb, x86_64.R14, x86_64.R14)
+    x86_64.jcc_label(inout cb, x86_64.CC_E, done_lbl)
+    x86_64.dec_r64(inout cb, x86_64.R14)
+    x86_64.lea_rm64_sib(inout cb, x86_64.R11, x86_64.R9, x86_64.R10, 4u8, 0)
+    x86_64.mov_rm32(inout cb, x86_64.R11, x86_64.R11, 0)
+    x86_64.inc_r64(inout cb, x86_64.RAX)
+    x86_64.inc_r64(inout cb, x86_64.R10)
+    x86_64.and_ri64(inout cb, x86_64.R11, 1)
+    x86_64.jcc_label(inout cb, x86_64.CC_E, gn_chain_loop)
+
+    x86_64.bind_label(inout cb, have_nsyms)
+    x86_64.test_rr64(inout cb, x86_64.RAX, x86_64.RAX)
+    x86_64.jcc_label(inout cb, x86_64.CC_E, done_lbl)
+    x86_64.cmp_ri64(inout cb, x86_64.RAX, 1024)
+    x86_64.jcc_label(inout cb, x86_64.CC_BE, nsyms_capped)
+    x86_64.mov_ri32(inout cb, x86_64.RAX, 1024u32)
+    x86_64.bind_label(inout cb, nsyms_capped)
+    x86_64.mov_mr64(inout cb, x86_64.RBP, -104, x86_64.RAX)
+
+    // Iterate symtab[0..nsyms-1]:
+    //   RBX = sym_idx, R13 = current Elf64_Sym ptr, R14 = strtab, R15 = load_bias.
+    x86_64.xor_rr32(inout cb, x86_64.RBX, x86_64.RBX)
+    x86_64.mov_rm64(inout cb, x86_64.R13, x86_64.RBP, -80) // symtab
+    x86_64.mov_rm64(inout cb, x86_64.R14, x86_64.RBP, -72) // strtab
+    x86_64.mov_rm64(inout cb, x86_64.R15, x86_64.RBP, -48) // load_bias
+
+    x86_64.bind_label(inout cb, sym_loop)
+    x86_64.mov_rm64(inout cb, x86_64.RAX, x86_64.RBP, -104)
+    x86_64.cmp_rr64(inout cb, x86_64.RBX, x86_64.RAX)
+    x86_64.jcc_label(inout cb, x86_64.CC_AE, done_lbl)
+
+    // Validate st_shndx != 0, ST_BIND != 0 (STB_GLOBAL/STB_WEAK), (st_info & 0xF) == 2 (STT_FUNC), st_value != 0, st_name < strsz.
+    x86_64.movzx_r64_m16(inout cb, x86_64.RAX, x86_64.R13, 6) // st_shndx
+    x86_64.test_rr32(inout cb, x86_64.RAX, x86_64.RAX)
+    x86_64.jcc_label(inout cb, x86_64.CC_E, sym_next)
+    x86_64.movzx_r64_m8(inout cb, x86_64.RAX, x86_64.R13, 4) // st_info
+    x86_64.mov_rr64(inout cb, x86_64.RCX, x86_64.RAX)
+    x86_64.and_ri64(inout cb, x86_64.RCX, 0xF0)
+    x86_64.test_rr32(inout cb, x86_64.RCX, x86_64.RCX)
+    x86_64.jcc_label(inout cb, x86_64.CC_E, sym_next)
+    x86_64.and_ri64(inout cb, x86_64.RAX, 15)
+    x86_64.cmp_ri64(inout cb, x86_64.RAX, 2) // STT_FUNC
+    x86_64.jcc_label(inout cb, x86_64.CC_NE, sym_next)
+    x86_64.mov_rm64(inout cb, x86_64.R10, x86_64.R13, 8) // st_value
+    x86_64.test_rr64(inout cb, x86_64.R10, x86_64.R10)
+    x86_64.jcc_label(inout cb, x86_64.CC_E, sym_next)
+    x86_64.add_rr64(inout cb, x86_64.R10, x86_64.R15) // resolved fn addr = load_bias + st_value
+
+    x86_64.mov_rm32(inout cb, x86_64.RCX, x86_64.R13, 0) // st_name
+    x86_64.mov_rm64(inout cb, x86_64.RDX, x86_64.RBP, -88) // strsz
+    x86_64.cmp_rr64(inout cb, x86_64.RCX, x86_64.RDX)
+    x86_64.jcc_label(inout cb, x86_64.CC_AE, sym_next)
+    x86_64.sub_rr64(inout cb, x86_64.RDX, x86_64.RCX) // RDX = strsz - st_name
+    x86_64.mov_rr64(inout cb, x86_64.RDI, x86_64.R14)
+    x86_64.add_rr64(inout cb, x86_64.RDI, x86_64.RCX) // RDI = strtab + st_name
+
+    // 1. "__vdso_clock_gettime\0" (21 bytes)
+    emit_vdso_match_sym_clean(inout cb, ro_clk_off, 21u32, BSS_VDSO_CLOCK_GETTIME_OFF, chk_gtod, sym_next)
+    // 2. "__vdso_gettimeofday\0" (20 bytes)
+    x86_64.bind_label(inout cb, chk_gtod)
+    emit_vdso_match_sym_clean(inout cb, ro_gtod_off, 20u32, BSS_VDSO_GETTIMEOFDAY_OFF, chk_getcpu, sym_next)
+    // 3. "__vdso_getcpu\0" (14 bytes)
+    x86_64.bind_label(inout cb, chk_getcpu)
+    emit_vdso_match_sym_clean(inout cb, ro_getcpu_off, 14u32, BSS_VDSO_GETCPU_OFF, sym_next, sym_next)
+
+    x86_64.bind_label(inout cb, sym_next)
+    x86_64.add_ri64(inout cb, x86_64.R13, 24)
+    x86_64.inc_r64(inout cb, x86_64.RBX)
+    x86_64.jmp_label(inout cb, sym_loop)
+
+    x86_64.bind_label(inout cb, done_lbl)
+    x86_64.lea_rm64(inout cb, x86_64.RSP, x86_64.RBP, -40)
+    x86_64.pop_r(inout cb, x86_64.R15)
+    x86_64.pop_r(inout cb, x86_64.R14)
+    x86_64.pop_r(inout cb, x86_64.R13)
+    x86_64.pop_r(inout cb, x86_64.R12)
+    x86_64.pop_r(inout cb, x86_64.RBX)
+    x86_64.pop_r(inout cb, x86_64.RBP)
+    x86_64.ret(inout cb)
+}
+
+// Emits a vDSO-accelerated dispatch with transparent raw-syscall fallback when the
+// syscall number matches a cached user-space vDSO entry point with identical ABI.
+pub fn emit_vdso_syscall_dispatch(inout cb: x86_64.CodeBuf, nr: u64, arg_count: u32) -> bool needs Alloc {
+    var bss_off: u32 = 0u32
+    if (nr == SYS_NR_CLOCK_GETTIME) and (arg_count == 3u32) {
+        bss_off = BSS_VDSO_CLOCK_GETTIME_OFF
+    } else if (nr == SYS_NR_GETTIMEOFDAY) and (arg_count == 3u32) {
+        bss_off = BSS_VDSO_GETTIMEOFDAY_OFF
+    } else if (nr == SYS_NR_GETCPU) and (arg_count == 4u32) {
+        bss_off = BSS_VDSO_GETCPU_OFF
+    } else {
+        return false
+    }
+
+    let raw_lbl = x86_64.new_label(inout cb)
+    let done_lbl = x86_64.new_label(inout cb)
+    x86_64.lea_rip_rw(inout cb, x86_64.R11, 0u32)
+    x86_64.mov_rm64(inout cb, x86_64.R11, x86_64.R11, i32.trunc(bss_off))
+    x86_64.test_rr64(inout cb, x86_64.R11, x86_64.R11)
+    x86_64.jcc_label(inout cb, x86_64.CC_E, raw_lbl)
+    x86_64.call_r(inout cb, x86_64.R11)
+    // vDSO entry points return C int (32-bit). Sign-extend -errno to 64-bit i64.
+    x86_64.movsx_r64_r32(inout cb, x86_64.RAX, x86_64.RAX)
+    x86_64.jmp_label(inout cb, done_lbl)
+    x86_64.bind_label(inout cb, raw_lbl)
+    x86_64.mov_ri32(inout cb, x86_64.RAX, u32.trunc(nr))
+    x86_64.syscall(inout cb)
+    x86_64.bind_label(inout cb, done_lbl)
+    true
+}
+
+// ============================================================================
+// Inline Unit Tests
+// ============================================================================
+
+test "parallel move solver handles DAGs, 2-cycles, 3-cycles, and XMM moves" {
+    // 1. Identity moves emit zero bytes.
+    var cb0 = x86_64.new_buf()
+    var id_moves = Vec.[RegMove].new()
+    Vec.push(inout id_moves, RegMove.{ dst: x86_64.RDI, src: x86_64.RDI, is_xmm: false, width: 8u8 })
+    Vec.push(inout id_moves, RegMove.{ dst: x86_64.XMM0, src: x86_64.XMM0, is_xmm: true, width: 16u8 })
+    emit_parallel_moves(inout cb0, id_moves, x86_64.R11, x86_64.XMM3)
+    assert(Vec.len(cb0.bytes) == 0usize)
+
+    // 2. Chain RAX <- RBX, RBX <- RCX emits 2 GP movs (6 bytes total).
+    var cb1 = x86_64.new_buf()
+    var chain = Vec.[RegMove].new()
+    Vec.push(inout chain, RegMove.{ dst: x86_64.RBX, src: x86_64.RCX, is_xmm: false, width: 8u8 })
+    Vec.push(inout chain, RegMove.{ dst: x86_64.RAX, src: x86_64.RBX, is_xmm: false, width: 8u8 })
+    emit_parallel_moves(inout cb1, chain, x86_64.R11, x86_64.XMM3)
+    assert(Vec.len(cb1.bytes) == 6usize)
+    // First emitted move must be RAX <- RBX (48 89 D8), then RBX <- RCX (48 89 CB).
+    assert((cb1.bytes[0usize] == 0x48u8) and (cb1.bytes[1usize] == 0x89u8) and (cb1.bytes[2usize] == 0xD8u8))
+    assert((cb1.bytes[3usize] == 0x48u8) and (cb1.bytes[4usize] == 0x89u8) and (cb1.bytes[5usize] == 0xCBu8))
+
+    // 3. 2-cycle swap RDI <-> RSI breaks cycle via R11 (3 mov instructions, 9 bytes).
+    var cb2 = x86_64.new_buf()
+    var swap = Vec.[RegMove].new()
+    Vec.push(inout swap, RegMove.{ dst: x86_64.RDI, src: x86_64.RSI, is_xmm: false, width: 8u8 })
+    Vec.push(inout swap, RegMove.{ dst: x86_64.RSI, src: x86_64.RDI, is_xmm: false, width: 8u8 })
+    emit_parallel_moves(inout cb2, swap, x86_64.R11, x86_64.XMM3)
+    assert(Vec.len(cb2.bytes) == 9usize)
+
+    // 4. 3-cycle GP rotation RDI <- RSI <- RDX <- RDI breaks cycle via R11 (4 movs, 12 bytes).
+    var cb3 = x86_64.new_buf()
+    var rot3 = Vec.[RegMove].new()
+    Vec.push(inout rot3, RegMove.{ dst: x86_64.RDI, src: x86_64.RSI, is_xmm: false, width: 8u8 })
+    Vec.push(inout rot3, RegMove.{ dst: x86_64.RSI, src: x86_64.RDX, is_xmm: false, width: 8u8 })
+    Vec.push(inout rot3, RegMove.{ dst: x86_64.RDX, src: x86_64.RDI, is_xmm: false, width: 8u8 })
+    emit_parallel_moves(inout cb3, rot3, x86_64.R11, x86_64.XMM3)
+    assert(Vec.len(cb3.bytes) == 12usize)
+
+    // 5. Mixed-width XMM 2-cycle swap (f32 + 128-bit) preserves full 128-bit register in scratch (movdqu = F3 0F 6F).
+    var cb4 = x86_64.new_buf()
+    var xswap = Vec.[RegMove].new()
+    Vec.push(inout xswap, RegMove.{ dst: x86_64.XMM0, src: x86_64.XMM1, is_xmm: true, width: 4u8 })
+    Vec.push(inout xswap, RegMove.{ dst: x86_64.XMM1, src: x86_64.XMM0, is_xmm: true, width: 16u8 })
+    emit_parallel_moves(inout cb4, xswap, x86_64.R11, x86_64.XMM3)
+    assert(Vec.len(cb4.bytes) == 12usize)
+    assert((cb4.bytes[0usize] == 0xF3u8) and (cb4.bytes[1usize] == 0x0Fu8) and (cb4.bytes[2usize] == 0x6Fu8))
+}
+
+test "bce window proofs and fail-closed invalidation" {
+    var st = new_bce_state()
+    bce_record_len_alias(inout st, 10u32, 2u32)
+    assert(bce_resolve_len_alias(st, 10u32) == 2u32)
+    bce_record_min_len(inout st, 2u32, 16u64)
+    assert(bce_has_min_len(st, 2u32, 16u64))
+    assert(!bce_has_min_len(st, 2u32, 17u64))
+
+    bce_record_window(inout st, 5u32, 2u32, 3u64)
+    assert(bce_is_window_proven(st, 2u32, 5u32, 0u64, 1u64))
+    assert(bce_is_window_proven(st, 2u32, 5u32, 2u64, 1u64))
+    assert(!bce_is_window_proven(st, 2u32, 5u32, 3u64, 1u64))
+    assert(!bce_is_window_proven(st, 2u32, 5u32, 0u64, 4u64))
+    assert(!bce_is_window_proven(st, 2u32, 5u32, 0xFFFFFFFFFFFFFFFFu64, 1u64))
+
+    bce_record_exact_len(inout st, 7u32, 8u32)
+    assert(bce_is_exact_len_match(st, 7u32, 8u32))
+
+    // Mutating index local 5 invalidates window proof for 5, leaving slice 7 intact.
+    bce_invalidate_local(inout st, 5u32)
+    assert(!bce_is_window_proven(st, 2u32, 5u32, 0u64, 1u64))
+    assert(bce_is_exact_len_match(st, 7u32, 8u32))
+}
+
+test "scaled index lea safety and vdso dispatch encode cleanly" {
+    // Valid stride-24 LEA with distinct dst/base succeeds.
+    var cb_ok = x86_64.new_buf()
+    emit_scaled_index_lea(inout cb_ok, x86_64.RCX, x86_64.RAX, x86_64.RCX, 24u64, 0)
+    assert(!cb_ok.has_error)
+
+    // Non-SIB stride with dst == base fails closed.
+    var cb_bad = x86_64.new_buf()
+    emit_scaled_index_lea(inout cb_bad, x86_64.RAX, x86_64.RAX, x86_64.RCX, 24u64, 0)
+    assert(cb_bad.has_error)
+
+    var cb = x86_64.new_buf()
+    let v_lbl = x86_64.new_label(inout cb)
+    emit_auxv_capture_in_start(inout cb, v_lbl)
+    emit_vdso_init_stub(inout cb, v_lbl, 0u32, 24u32, 48u32)
+    let disp_start = Vec.len(cb.bytes)
+    assert(emit_vdso_syscall_dispatch(inout cb, SYS_NR_CLOCK_GETTIME, 3u32))
+    // Verify call r11 (41 FF D3) is followed by movsx rax, eax (48 63 C0).
+    var found_sign_ext = false
+    var p = disp_start
+    loop {
+        if (p + 6usize) > Vec.len(cb.bytes) { break }
+        if (cb.bytes[p] == 0x41u8) and (cb.bytes[p + 1usize] == 0xFFu8) and (cb.bytes[p + 2usize] == 0xD3u8) and
+            (cb.bytes[p + 3usize] == 0x48u8) and (cb.bytes[p + 4usize] == 0x63u8) and (cb.bytes[p + 5usize] == 0xC0u8) {
+            found_sign_ext = true
+            break
+        }
+        p = p + 1usize
+    }
+    assert(found_sign_ext)
+    assert(emit_vdso_syscall_dispatch(inout cb, SYS_NR_GETTIMEOFDAY, 3u32))
+    assert(emit_vdso_syscall_dispatch(inout cb, SYS_NR_GETCPU, 4u32))
+    assert(!emit_vdso_syscall_dispatch(inout cb, 1u64, 4u32))
+    assert(x86_64.patch_labels(inout cb))
+}
