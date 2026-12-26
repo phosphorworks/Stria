@@ -2086,4 +2086,164 @@ TEST(NativeTargetsTest, SelfHostGen2ParityAcrossAllNewTargets)
 }
 #endif
 
+TEST(NativeTargetsTest, WasmTailCallAnnotationEmitsReturnCallAndFailsClosed)
+{
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
+    const auto dir = StriaTest::makeUniqueTempDir("stria_target_wasm_tailcall_attr");
+    ASSERT_FALSE(dir.empty());
+    const StriaTest::TempDirGuard guard(dir);
+
+    constexpr const char* kAnnotatedTailCallSrc = R"(
+module tc_wasm
+
+@tailcall
+pub fn sum_tc(n: i64, acc: i64) -> i64 {
+    if n <= 0i64 {
+        return acc
+    }
+    sum_tc(n - 1i64, acc + n)
+}
+
+@tailcall
+pub fn sum_tc_frame(n: i64, acc: i64) -> i64 {
+    let scratch: [i64; 4] = [1i64, 2i64, 3i64, 4i64]
+    if n <= 0i64 {
+        return acc + scratch[0usize] - 1i64
+    }
+    return sum_tc_frame(n - 1i64, acc + n)
+}
+
+pub fn main() -> i32 {
+    let a = sum_tc(1000000i64, 0i64)
+    let b = sum_tc_frame(1000000i64, 0i64)
+    if (a == 500000500000i64) and (b == 500000500000i64) {
+        return 42
+    }
+    1
+}
+)";
+
+    constexpr const char* kSretTailCallFailSrc = R"(
+module tc_sret_fail
+
+struct Pair {
+    a: i32,
+    b: i32,
+}
+
+@tailcall
+pub fn rec_pair(n: i32, acc: i32) -> Pair {
+    if n <= 0 {
+        return Pair.{ a: acc, b: 1 }
+    }
+    rec_pair(n - 1, acc + n)
+}
+
+pub fn main() -> i32 {
+    let p = rec_pair(10, 0)
+    p.a
+}
+)";
+
+    constexpr const char* kFramePtrTailCallFailSrc = R"(
+module tc_frame_ptr_fail
+
+struct Boxed {
+    v: i32,
+}
+
+@tailcall
+pub fn rec_boxed(n: i32, b: Boxed) -> i32 {
+    let arr: [i32; 4] = [1, 2, 3, 4]
+    if n <= 0 {
+        return b.v + arr[0usize]
+    }
+    rec_boxed(n - 1, Boxed.{ v: b.v + 1 })
+}
+
+pub fn main() -> i32 {
+    rec_boxed(10, Boxed.{ v: 0 })
+}
+)";
+
+    const auto okSrc = guard.path() / "tc_ok.stria";
+    const auto sretSrc = guard.path() / "tc_sret.stria";
+    const auto fptrSrc = guard.path() / "tc_fptr.stria";
+    ASSERT_TRUE(StriaTest::writeTextFile(okSrc, kAnnotatedTailCallSrc));
+    ASSERT_TRUE(StriaTest::writeTextFile(sretSrc, kSretTailCallFailSrc));
+    ASSERT_TRUE(StriaTest::writeTextFile(fptrSrc, kFramePtrTailCallFailSrc));
+
+    auto verifyCompiler = [&](const std::string& compilerBin, const std::string& tag) {
+        for (const bool isMem64 : {false, true}) {
+            const std::string target = isMem64 ? "wasm64" : "wasm32";
+            SCOPED_TRACE(tag + "_" + target);
+
+            const auto okWasm = guard.path() / (tag + "_" + target + "_ok.wasm");
+            const ProcResult rOk =
+                runCommand({compilerBin, "build-native", okSrc.string(), "--target", target, "-o", okWasm.string()});
+            EXPECT_EQ(rOk.exitCode, 0) << rOk.stderrText;
+            EXPECT_TRUE(rOk.stderrText.empty()) << rOk.stderrText;
+
+            if (rOk.exitCode == 0) {
+                std::string okBytes;
+                verifyWasmBinaryStructure(okWasm, okBytes, {"memory", "main", "sum_tc", "sum_tc_frame"}, isMem64);
+                if (!okBytes.empty()) {
+                    EXPECT_TRUE(bytesContainSeq(extractWasmFunctionBody(okBytes, 0U), {0x12U, 0x00U}))
+                        << "expected return_call 0 in @tailcall sum_tc";
+                    EXPECT_TRUE(bytesContainSeq(extractWasmFunctionBody(okBytes, 1U), {0x12U, 0x01U}))
+                        << "expected return_call 1 in @tailcall sum_tc_frame";
+                }
+
+                if (StriaTest::hasExecutableInPath("node")) {
+                    const auto runnerJs = guard.path() / (tag + "_" + target + "_run.mjs");
+                    const bool wroteJs = StriaTest::writeTextFile(runnerJs, R"(
+import fs from 'node:fs';
+const bytes = fs.readFileSync(process.argv[2]);
+const { instance } = await WebAssembly.instantiate(bytes, {});
+const ex = instance.exports;
+if (ex.sum_tc(1000000n, 0n) !== 500000500000n) { process.exit(2); }
+if (ex.sum_tc_frame(1000000n, 0n) !== 500000500000n) { process.exit(3); }
+if (ex.main() !== 42) { process.exit(4); }
+console.log('TC_WASM_OK');
+)");
+                    EXPECT_TRUE(wroteJs);
+                    if (wroteJs) {
+                        const ProcResult rNode = runCommand({"node", runnerJs.string(), okWasm.string()});
+                        EXPECT_EQ(rNode.exitCode, 0) << rNode.stdoutText << "\n" << rNode.stderrText;
+                        if (rNode.exitCode == 0) {
+                            EXPECT_NE(rNode.stdoutText.find("TC_WASM_OK"), std::string::npos);
+                        }
+                    }
+                }
+            }
+
+            // Negative fail-closed #1: @tailcall with aggregate return (hidden sret) must fail closed.
+            const auto badSret = guard.path() / (tag + "_" + target + "_sret.wasm");
+            const ProcResult rSret =
+                runCommand({compilerBin, "build-native", sretSrc.string(), "--target", target, "-o", badSret.string()});
+            EXPECT_NE(rSret.exitCode, 0) << "expected fail-closed error for @tailcall sret in " << target;
+            EXPECT_NE(rSret.stderrText.find("return_call"), std::string::npos) << rSret.stderrText;
+            EXPECT_FALSE(std::filesystem::exists(badSret));
+
+            // Negative fail-closed #2: @tailcall with shadow-stack frame + aggregate parameter must fail closed.
+            const auto badFptr = guard.path() / (tag + "_" + target + "_fptr.wasm");
+            const ProcResult rFptr =
+                runCommand({compilerBin, "build-native", fptrSrc.string(), "--target", target, "-o", badFptr.string()});
+            EXPECT_NE(rFptr.exitCode, 0) << "expected fail-closed error for @tailcall frame+agg in " << target;
+            EXPECT_NE(rFptr.stderrText.find("return_call"), std::string::npos) << rFptr.stderrText;
+            EXPECT_FALSE(std::filesystem::exists(badFptr));
+        }
+    };
+
+    verifyCompiler(STRIA_BIN_PATH, "bootstrap");
+
+#if defined(__linux__) && defined(__x86_64__)
+    const auto compilers = StriaTest::detectCCompilers();
+    ASSERT_FALSE(compilers.empty());
+    const auto selfHost = StriaTest::ensureSelfHostGen2(compilers[0]);
+    ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
+    verifyCompiler(selfHost->gen2.string(), "gen2");
+#endif
+}
+
 } // namespace NativeTargetsDetail

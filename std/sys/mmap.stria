@@ -29,6 +29,7 @@ pub struct MemFd {
 pub struct Mapping {
     addr: u64,
     len: usize,
+    prot: i32,
 }
 
 @flat
@@ -109,7 +110,7 @@ impl Mapping {
         if rc < 0 {
             fail -rc
         }
-        Mapping.{ addr: addr, len: len }
+        Mapping.{ addr: addr, len: len, prot: prot }
     }
 
     // Maps len bytes from file descriptor fd at offset with protection prot and visibility flags.
@@ -121,11 +122,11 @@ impl Mapping {
         if rc < 0 {
             fail -rc
         }
-        Mapping.{ addr: addr, len: len }
+        Mapping.{ addr: addr, len: len, prot: prot }
     }
 
     // Updates memory protection flags for mapping m via mprotect.
-    pub fn protect(in m: Mapping, prot: i32) fails i32 {
+    pub fn protect(inout m: Mapping, prot: i32) fails i32 {
         if (m.addr == 0u64) or (m.len == 0usize) {
             fail linux.EINVAL
         }
@@ -133,57 +134,60 @@ impl Mapping {
         if rc < 0 {
             fail -rc
         }
+        m.prot = prot
     }
 
     // Reads one byte at bounds-checked offset off in mapping m.
     pub fn read_byte(in m: Mapping, off: usize) -> u8 {
-        assert((m.addr != 0u64) and (off < m.len))
+        assert((m.addr != 0u64) and (off < m.len) and ((m.prot & PROT_READ) != 0))
         var b = OneByteBuf.{ ..zeroed }
         var bm = Slice.as_mut(inout b.bytes)
-        let nr = linux.mem_read(m.addr +% u64.from(off), inout bm)
-        assert(nr == 1i64)
+        let nr = Sys.raw_copy_from(inout bm, m.addr +% u64.from(off), 1usize)
+        assert(nr == 1usize)
         b.bytes[0usize]
     }
 
     // Writes one byte v at bounds-checked offset off in mapping m.
     pub fn write_byte(inout m: Mapping, off: usize, v: u8) {
-        assert((m.addr != 0u64) and (off < m.len))
+        assert((m.addr != 0u64) and (off < m.len) and ((m.prot & PROT_WRITE) != 0))
         var b = OneByteBuf.{ ..zeroed }
         b.bytes[0usize] = v
-        let nw = linux.mem_write(m.addr +% u64.from(off), Slice.as_view(b.bytes))
-        assert(nw == 1i64)
+        let nw = Sys.raw_copy_to(m.addr +% u64.from(off), Slice.as_view(b.bytes), 1usize)
+        assert(nw == 1usize)
     }
 
     // Copies bytes from src into mapping m starting at bounds-checked offset off.
     pub fn copy_in(inout m: Mapping, off: usize, src: view [u8]) {
         let n = Slice.len(src)
-        assert((m.addr != 0u64) and (off <= m.len) and (n <= (m.len - off)))
+        assert((m.addr != 0u64) and (off <= m.len) and (n <= (m.len - off)) and ((m.prot & PROT_WRITE) != 0))
         if n == 0usize {
             return
         }
-        let nw = linux.mem_write(m.addr +% u64.from(off), src)
-        assert(nw == i64.trunc(n))
+        let nw = Sys.raw_copy_to(m.addr +% u64.from(off), src, n)
+        assert(nw == n)
     }
 
     // Copies bytes from mapping m starting at bounds-checked offset off into dst.
     pub fn copy_out(in m: Mapping, off: usize, inout dst: view mut [u8]) {
         let n = Slice.len(dst)
-        assert((m.addr != 0u64) and (off <= m.len) and (n <= (m.len - off)))
+        assert((m.addr != 0u64) and (off <= m.len) and (n <= (m.len - off)) and ((m.prot & PROT_READ) != 0))
         if n == 0usize {
             return
         }
-        let nr = linux.mem_read(m.addr +% u64.from(off), inout dst)
-        assert(nr == i64.trunc(n))
+        let nr = Sys.raw_copy_from(inout dst, m.addr +% u64.from(off), n)
+        assert(nr == n)
     }
 
-    // Unmaps mapping m and clears its address and length.
+    // Unmaps mapping m and clears its address, length, and protection mask.
     pub fn unmap(inout m: Mapping) -> i32 {
         if (m.addr == 0u64) or (m.len == 0usize) {
+            m.prot = PROT_NONE
             return 0
         }
         let rc = linux.munmap(m.addr, m.len)
         m.addr = 0u64
         m.len = 0usize
+        m.prot = PROT_NONE
         rc
     }
 }
@@ -205,7 +209,7 @@ test "memfd shared mapping anonymous mapping protect and error checks work" {
 
     var fm = Mapping.map_file(mfd.fd, 4096usize, PROT_READ | PROT_WRITE, MAP_SHARED, 0i64) catch |_| {
         assert(false)
-        Mapping.{ addr: 0u64, len: 0usize }
+        Mapping.{ addr: 0u64, len: 0usize, prot: PROT_NONE }
     }
     Mapping.write_byte(inout fm, 0usize, 0x5Au8)
     assert(Mapping.read_byte(in fm, 0usize) == 0x5Au8)
@@ -259,7 +263,7 @@ test "memfd shared mapping anonymous mapping protect and error checks work" {
 
     // protect after unmap fails with EINVAL.
     var prot_unmapped = false
-    let _ = (Mapping.protect(in fm, PROT_READ) catch |e| {
+    let _ = (Mapping.protect(inout fm, PROT_READ) catch |e| {
         assert(e == linux.EINVAL)
         prot_unmapped = true
     })
@@ -321,7 +325,7 @@ test "memfd shared mapping anonymous mapping protect and error checks work" {
     let _ = (Mapping.map_anonymous(0usize, PROT_READ) catch |e| {
         assert(e == linux.EINVAL)
         anon_zero = true
-        Mapping.{ addr: 0u64, len: 0usize }
+        Mapping.{ addr: 0u64, len: 0usize, prot: PROT_NONE }
     })
     assert(anon_zero)
 
@@ -329,18 +333,19 @@ test "memfd shared mapping anonymous mapping protect and error checks work" {
     let _ = (Mapping.map_file(-1, 4096usize, PROT_READ, MAP_SHARED, 0i64) catch |e| {
         assert(e == linux.EINVAL)
         file_bad = true
-        Mapping.{ addr: 0u64, len: 0usize }
+        Mapping.{ addr: 0u64, len: 0usize, prot: PROT_NONE }
     })
     assert(file_bad)
 
     var am = Mapping.map_anonymous(4096usize, PROT_READ | PROT_WRITE) catch |_| {
         assert(false)
-        Mapping.{ addr: 0u64, len: 0usize }
+        Mapping.{ addr: 0u64, len: 0usize, prot: PROT_NONE }
     }
     Mapping.copy_in(inout am, 128usize, "anon-data")
-    let _ = (Mapping.protect(in am, PROT_READ) catch |_| {
+    let _ = (Mapping.protect(inout am, PROT_READ) catch |_| {
         assert(false)
     })
+    assert(am.prot == PROT_READ)
     var anon_out = TestReadBuf.{ ..zeroed }
     var anon_s = Slice.sub(Slice.as_mut(inout anon_out.bytes), 0usize, 9usize)
     Mapping.copy_out(in am, 128usize, inout anon_s)

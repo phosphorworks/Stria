@@ -85,6 +85,14 @@ struct RuntimeLabels {
     trap_scratch: u32,
     trap_unreachable: u32,
     trap_range: u32,
+    trap_sys_addr: u32,
+    raw_copy: u32,
+    sig_flag_handler: u32,
+    sig_flag_restorer: u32,
+    sig_flag_install: u32,
+    sig_flag_check: u32,
+    sig_flag_take: u32,
+    sig_flag_restore: u32,
     alloc: u32,
     free: u32,
     realloc: u32,
@@ -2444,20 +2452,6 @@ fn vec_contains_u32_n(in v: Vec[u32], x: u32) -> bool {
     false
 }
 
-fn emit_lea_rip_label(inout cb: x86_64.CodeBuf, dst: u8, lbl: u32) needs Alloc {
-    let rex: u8 = 0x48u8 | (if (dst & 8u8) != 0u8 { 4u8 } else { 0u8 })
-    Vec.push(inout cb.bytes, rex)
-    Vec.push(inout cb.bytes, 0x8Du8)
-    Vec.push(inout cb.bytes, ((dst & 7u8) << 3u8) | 5u8)
-    let patch_off = x86_64.pos(cb)
-    Vec.push(inout cb.bytes, 0u8)
-    Vec.push(inout cb.bytes, 0u8)
-    Vec.push(inout cb.bytes, 0u8)
-    Vec.push(inout cb.bytes, 0u8)
-    let next_ip = x86_64.pos(cb)
-    Vec.push(inout cb.fixups, x86_64.LabelFixup.{ patch_offset: patch_off, next_ip_offset: next_ip, label_id: lbl })
-}
-
 fn result_layout_align(in tpool: types.TypePool, ok_ty: u32, err_ty: u32) -> u64 needs Alloc {
     var al: u64 = 1u64
     if !is_unit_or_never(tpool, ok_ty) {
@@ -4166,6 +4160,215 @@ fn emit_trap_stub(inout em: NativeEmitter, lbl: u32, msg: Str) needs Alloc {
     x86_64.jmp_label(inout em.cb, rt.trap_common)
 }
 
+fn emit_sys_runtime_stubs(inout em: NativeEmitter) needs Alloc {
+    let rt = em.rt
+    emit_trap_stub(inout em, rt.trap_sys_addr, "stria trap: invalid raw address\n")
+
+    // rt_raw_copy(rdi=dst, rsi=src, rdx=len, rcx=bound_len) -> rax=copied_len (0 on null/OOB/wrap).
+    x86_64.bind_label(inout em.cb, rt.raw_copy)
+    let rc_zero = x86_64.new_label(inout em.cb)
+    let rc_fwd = x86_64.new_label(inout em.cb)
+    let rc_bwd = x86_64.new_label(inout em.cb)
+    let rc_done = x86_64.new_label(inout em.cb)
+    x86_64.test_rr64(inout em.cb, x86_64.RDX, x86_64.RDX)
+    x86_64.jcc_label(inout em.cb, x86_64.CC_E, rc_zero)
+    x86_64.test_rr64(inout em.cb, x86_64.RDI, x86_64.RDI)
+    x86_64.jcc_label(inout em.cb, x86_64.CC_E, rc_zero)
+    x86_64.test_rr64(inout em.cb, x86_64.RSI, x86_64.RSI)
+    x86_64.jcc_label(inout em.cb, x86_64.CC_E, rc_zero)
+    x86_64.cmp_rr64(inout em.cb, x86_64.RDX, x86_64.RCX)
+    x86_64.jcc_label(inout em.cb, x86_64.CC_A, rc_zero)
+    x86_64.mov_rr64(inout em.cb, x86_64.RAX, x86_64.RDI)
+    x86_64.add_rr64(inout em.cb, x86_64.RAX, x86_64.RDX)
+    x86_64.jcc_label(inout em.cb, x86_64.CC_B, rc_zero)
+    x86_64.mov_rr64(inout em.cb, x86_64.RAX, x86_64.RSI)
+    x86_64.add_rr64(inout em.cb, x86_64.RAX, x86_64.RDX)
+    x86_64.jcc_label(inout em.cb, x86_64.CC_B, rc_zero)
+    x86_64.mov_rr64(inout em.cb, x86_64.RAX, x86_64.RDX)
+    x86_64.cmp_rr64(inout em.cb, x86_64.RDI, x86_64.RSI)
+    x86_64.jcc_label(inout em.cb, x86_64.CC_E, rc_done)
+    x86_64.jcc_label(inout em.cb, x86_64.CC_B, rc_fwd)
+    x86_64.lea_rm64_sib(inout em.cb, x86_64.R8, x86_64.RSI, x86_64.RDX, 1u8, 0)
+    x86_64.cmp_rr64(inout em.cb, x86_64.RDI, x86_64.R8)
+    x86_64.jcc_label(inout em.cb, x86_64.CC_AE, rc_fwd)
+    x86_64.mov_rr64(inout em.cb, x86_64.RCX, x86_64.RDX)
+    x86_64.bind_label(inout em.cb, rc_bwd)
+    x86_64.dec_r64(inout em.cb, x86_64.RCX)
+    x86_64.movzx_r64_m8_sib(inout em.cb, x86_64.R9, x86_64.RSI, x86_64.RCX, 1u8, 0)
+    x86_64.mov_mr8_sib(inout em.cb, x86_64.RDI, x86_64.RCX, 1u8, 0, x86_64.R9)
+    x86_64.test_rr64(inout em.cb, x86_64.RCX, x86_64.RCX)
+    x86_64.jcc_label(inout em.cb, x86_64.CC_NE, rc_bwd)
+    x86_64.ret(inout em.cb)
+    x86_64.bind_label(inout em.cb, rc_fwd)
+    x86_64.mov_rr64(inout em.cb, x86_64.RCX, x86_64.RDX)
+    x86_64.cld(inout em.cb)
+    x86_64.rep_movsb(inout em.cb)
+    x86_64.bind_label(inout em.cb, rc_done)
+    x86_64.ret(inout em.cb)
+    x86_64.bind_label(inout em.cb, rc_zero)
+    x86_64.xor_rr32(inout em.cb, x86_64.RAX, x86_64.RAX)
+    x86_64.ret(inout em.cb)
+
+    // Static async-signal-safe handler: sets .bss stria_sig_flags[signum] = 1 and returns to SA_RESTORER.
+    x86_64.bind_label(inout em.cb, rt.sig_flag_handler)
+    let sh_done = x86_64.new_label(inout em.cb)
+    x86_64.cmp_ri32(inout em.cb, x86_64.RDI, 1)
+    x86_64.jcc_label(inout em.cb, x86_64.CC_L, sh_done)
+    x86_64.cmp_ri32(inout em.cb, x86_64.RDI, 64)
+    x86_64.jcc_label(inout em.cb, x86_64.CC_GE, sh_done)
+    x86_64.movsx_r64_r32(inout em.cb, x86_64.RCX, x86_64.RDI)
+    x86_64.lea_rip_rw(inout em.cb, x86_64.RAX, rvsdg_native.BSS_SIG_FLAGS_OFF)
+    x86_64.lea_rm64_sib(inout em.cb, x86_64.RAX, x86_64.RAX, x86_64.RCX, 4u8, 0)
+    x86_64.mov_ri32(inout em.cb, x86_64.RDX, 1u32)
+    x86_64.mov_mr32(inout em.cb, x86_64.RAX, 0, x86_64.RDX)
+    x86_64.bind_label(inout em.cb, sh_done)
+    x86_64.ret(inout em.cb)
+
+    // 7-byte SA_RESTORER trampoline: mov eax, 15 (SYS_rt_sigreturn); syscall.
+    x86_64.bind_label(inout em.cb, rt.sig_flag_restorer)
+    x86_64.mov_ri32(inout em.cb, x86_64.RAX, 15u32)
+    x86_64.syscall(inout em.cb)
+
+    // rt_sig_flag_install(edi=signum) -> eax (0, -EINVAL, -EBUSY, or -errno).
+    x86_64.bind_label(inout em.cb, rt.sig_flag_install)
+    let si_einval = x86_64.new_label(inout em.cb)
+    let si_ebusy = x86_64.new_label(inout em.cb)
+    let si_done = x86_64.new_label(inout em.cb)
+    x86_64.cmp_ri32(inout em.cb, x86_64.RDI, 1)
+    x86_64.jcc_label(inout em.cb, x86_64.CC_L, si_einval)
+    x86_64.cmp_ri32(inout em.cb, x86_64.RDI, 64)
+    x86_64.jcc_label(inout em.cb, x86_64.CC_GE, si_einval)
+    x86_64.cmp_ri32(inout em.cb, x86_64.RDI, 9)
+    x86_64.jcc_label(inout em.cb, x86_64.CC_E, si_einval)
+    x86_64.cmp_ri32(inout em.cb, x86_64.RDI, 19)
+    x86_64.jcc_label(inout em.cb, x86_64.CC_E, si_einval)
+    x86_64.movsx_r64_r32(inout em.cb, x86_64.RCX, x86_64.RDI)
+    // Atomically claim active[signum] (0 -> 1). Reject duplicate install with -EBUSY (-16).
+    x86_64.lea_rip_rw(inout em.cb, x86_64.R8, rvsdg_native.BSS_SIG_ACTIVE_OFF)
+    x86_64.lea_rm64_sib(inout em.cb, x86_64.R8, x86_64.R8, x86_64.RCX, 4u8, 0)
+    x86_64.mov_ri32(inout em.cb, x86_64.RAX, 1u32)
+    x86_64.xchg_rm32(inout em.cb, x86_64.RAX, x86_64.R8, 0)
+    x86_64.test_rr32(inout em.cb, x86_64.RAX, x86_64.RAX)
+    x86_64.jcc_label(inout em.cb, x86_64.CC_NE, si_ebusy)
+    x86_64.lea_rip_rw(inout em.cb, x86_64.RAX, rvsdg_native.BSS_SIG_FLAGS_OFF)
+    x86_64.lea_rm64_sib(inout em.cb, x86_64.RAX, x86_64.RAX, x86_64.RCX, 4u8, 0)
+    x86_64.xor_rr32(inout em.cb, x86_64.RDX, x86_64.RDX)
+    x86_64.mov_mr32(inout em.cb, x86_64.RAX, 0, x86_64.RDX)
+    x86_64.sub_ri64(inout em.cb, x86_64.RSP, 40)
+    x86_64.mov_mr64(inout em.cb, x86_64.RSP, 32, x86_64.R8)
+    x86_64.lea_rip_label(inout em.cb, x86_64.RAX, rt.sig_flag_handler)
+    x86_64.mov_mr64(inout em.cb, x86_64.RSP, 0, x86_64.RAX)
+    x86_64.mov_ri32(inout em.cb, x86_64.RAX, 0x04000000u32) // SA_RESTORER
+    x86_64.mov_mr64(inout em.cb, x86_64.RSP, 8, x86_64.RAX)
+    x86_64.lea_rip_label(inout em.cb, x86_64.RAX, rt.sig_flag_restorer)
+    x86_64.mov_mr64(inout em.cb, x86_64.RSP, 16, x86_64.RAX)
+    x86_64.xor_rr32(inout em.cb, x86_64.RAX, x86_64.RAX)
+    x86_64.mov_mr64(inout em.cb, x86_64.RSP, 24, x86_64.RAX)
+    x86_64.movsx_r64_r32(inout em.cb, x86_64.RDI, x86_64.RDI)
+    x86_64.mov_rr64(inout em.cb, x86_64.RSI, x86_64.RSP)
+    x86_64.xor_rr32(inout em.cb, x86_64.RDX, x86_64.RDX)
+    x86_64.mov_ri32(inout em.cb, x86_64.R10, 8u32)
+    x86_64.mov_ri32(inout em.cb, x86_64.RAX, 13u32) // SYS_rt_sigaction
+    x86_64.syscall(inout em.cb)
+    x86_64.cmp_ri64(inout em.cb, x86_64.RAX, 0)
+    x86_64.jcc_label(inout em.cb, x86_64.CC_GE, si_done)
+    // Roll back active[signum] if rt_sigaction failed.
+    x86_64.mov_rm64(inout em.cb, x86_64.R8, x86_64.RSP, 32)
+    x86_64.xor_rr32(inout em.cb, x86_64.RDX, x86_64.RDX)
+    x86_64.mov_mr32(inout em.cb, x86_64.R8, 0, x86_64.RDX)
+    x86_64.bind_label(inout em.cb, si_done)
+    x86_64.add_ri64(inout em.cb, x86_64.RSP, 40)
+    x86_64.ret(inout em.cb)
+    x86_64.bind_label(inout em.cb, si_ebusy)
+    x86_64.mov_ri64(inout em.cb, x86_64.RAX, bitcast.[u64](-16i64))
+    x86_64.ret(inout em.cb)
+    x86_64.bind_label(inout em.cb, si_einval)
+    x86_64.mov_ri64(inout em.cb, x86_64.RAX, bitcast.[u64](-22i64))
+    x86_64.ret(inout em.cb)
+
+    // rt_sig_flag_check(edi=signum) -> eax (0 or 1), zero syscalls.
+    x86_64.bind_label(inout em.cb, rt.sig_flag_check)
+    let sc_zero = x86_64.new_label(inout em.cb)
+    x86_64.cmp_ri32(inout em.cb, x86_64.RDI, 1)
+    x86_64.jcc_label(inout em.cb, x86_64.CC_L, sc_zero)
+    x86_64.cmp_ri32(inout em.cb, x86_64.RDI, 64)
+    x86_64.jcc_label(inout em.cb, x86_64.CC_GE, sc_zero)
+    x86_64.movsx_r64_r32(inout em.cb, x86_64.RCX, x86_64.RDI)
+    x86_64.lea_rip_rw(inout em.cb, x86_64.RAX, rvsdg_native.BSS_SIG_FLAGS_OFF)
+    x86_64.lea_rm64_sib(inout em.cb, x86_64.RAX, x86_64.RAX, x86_64.RCX, 4u8, 0)
+    x86_64.mov_rm32(inout em.cb, x86_64.RAX, x86_64.RAX, 0)
+    x86_64.test_rr32(inout em.cb, x86_64.RAX, x86_64.RAX)
+    x86_64.setcc(inout em.cb, x86_64.CC_NE, x86_64.RAX)
+    x86_64.movzx_r64_r8(inout em.cb, x86_64.RAX, x86_64.RAX)
+    x86_64.ret(inout em.cb)
+    x86_64.bind_label(inout em.cb, sc_zero)
+    x86_64.xor_rr32(inout em.cb, x86_64.RAX, x86_64.RAX)
+    x86_64.ret(inout em.cb)
+
+    // rt_sig_flag_take(edi=signum) -> eax (0 or 1), atomic xchg with 0, zero syscalls.
+    x86_64.bind_label(inout em.cb, rt.sig_flag_take)
+    let st_zero = x86_64.new_label(inout em.cb)
+    x86_64.cmp_ri32(inout em.cb, x86_64.RDI, 1)
+    x86_64.jcc_label(inout em.cb, x86_64.CC_L, st_zero)
+    x86_64.cmp_ri32(inout em.cb, x86_64.RDI, 64)
+    x86_64.jcc_label(inout em.cb, x86_64.CC_GE, st_zero)
+    x86_64.movsx_r64_r32(inout em.cb, x86_64.RCX, x86_64.RDI)
+    x86_64.lea_rip_rw(inout em.cb, x86_64.RDX, rvsdg_native.BSS_SIG_FLAGS_OFF)
+    x86_64.lea_rm64_sib(inout em.cb, x86_64.RDX, x86_64.RDX, x86_64.RCX, 4u8, 0)
+    x86_64.xor_rr32(inout em.cb, x86_64.RAX, x86_64.RAX)
+    x86_64.xchg_rm32(inout em.cb, x86_64.RAX, x86_64.RDX, 0)
+    x86_64.test_rr32(inout em.cb, x86_64.RAX, x86_64.RAX)
+    x86_64.setcc(inout em.cb, x86_64.CC_NE, x86_64.RAX)
+    x86_64.movzx_r64_r8(inout em.cb, x86_64.RAX, x86_64.RAX)
+    x86_64.ret(inout em.cb)
+    x86_64.bind_label(inout em.cb, st_zero)
+    x86_64.xor_rr32(inout em.cb, x86_64.RAX, x86_64.RAX)
+    x86_64.ret(inout em.cb)
+
+    // rt_sig_flag_restore(edi=signum) -> eax (0 or -errno), restores SIG_DFL, clears flag, and releases active slot.
+    x86_64.bind_label(inout em.cb, rt.sig_flag_restore)
+    let sr_einval = x86_64.new_label(inout em.cb)
+    let sr_done = x86_64.new_label(inout em.cb)
+    x86_64.cmp_ri32(inout em.cb, x86_64.RDI, 1)
+    x86_64.jcc_label(inout em.cb, x86_64.CC_L, sr_einval)
+    x86_64.cmp_ri32(inout em.cb, x86_64.RDI, 64)
+    x86_64.jcc_label(inout em.cb, x86_64.CC_GE, sr_einval)
+    x86_64.cmp_ri32(inout em.cb, x86_64.RDI, 9)
+    x86_64.jcc_label(inout em.cb, x86_64.CC_E, sr_einval)
+    x86_64.cmp_ri32(inout em.cb, x86_64.RDI, 19)
+    x86_64.jcc_label(inout em.cb, x86_64.CC_E, sr_einval)
+    x86_64.sub_ri64(inout em.cb, x86_64.RSP, 40)
+    x86_64.mov_mr64(inout em.cb, x86_64.RSP, 32, x86_64.RDI)
+    x86_64.xor_rr32(inout em.cb, x86_64.RAX, x86_64.RAX)
+    x86_64.mov_mr64(inout em.cb, x86_64.RSP, 0, x86_64.RAX)
+    x86_64.mov_mr64(inout em.cb, x86_64.RSP, 8, x86_64.RAX)
+    x86_64.mov_mr64(inout em.cb, x86_64.RSP, 16, x86_64.RAX)
+    x86_64.mov_mr64(inout em.cb, x86_64.RSP, 24, x86_64.RAX)
+    x86_64.movsx_r64_r32(inout em.cb, x86_64.RDI, x86_64.RDI)
+    x86_64.mov_rr64(inout em.cb, x86_64.RSI, x86_64.RSP)
+    x86_64.xor_rr32(inout em.cb, x86_64.RDX, x86_64.RDX)
+    x86_64.mov_ri32(inout em.cb, x86_64.R10, 8u32)
+    x86_64.mov_ri32(inout em.cb, x86_64.RAX, 13u32) // SYS_rt_sigaction
+    x86_64.syscall(inout em.cb)
+    x86_64.cmp_ri64(inout em.cb, x86_64.RAX, 0)
+    x86_64.jcc_label(inout em.cb, x86_64.CC_L, sr_done)
+    x86_64.mov_rm64(inout em.cb, x86_64.RCX, x86_64.RSP, 32)
+    x86_64.movsx_r64_r32(inout em.cb, x86_64.RCX, x86_64.RCX)
+    x86_64.xor_rr32(inout em.cb, x86_64.RSI, x86_64.RSI)
+    x86_64.lea_rip_rw(inout em.cb, x86_64.RDX, rvsdg_native.BSS_SIG_FLAGS_OFF)
+    x86_64.lea_rm64_sib(inout em.cb, x86_64.RDX, x86_64.RDX, x86_64.RCX, 4u8, 0)
+    x86_64.mov_mr32(inout em.cb, x86_64.RDX, 0, x86_64.RSI)
+    x86_64.lea_rip_rw(inout em.cb, x86_64.RDX, rvsdg_native.BSS_SIG_ACTIVE_OFF)
+    x86_64.lea_rm64_sib(inout em.cb, x86_64.RDX, x86_64.RDX, x86_64.RCX, 4u8, 0)
+    x86_64.mov_mr32(inout em.cb, x86_64.RDX, 0, x86_64.RSI)
+    x86_64.bind_label(inout em.cb, sr_done)
+    x86_64.add_ri64(inout em.cb, x86_64.RSP, 40)
+    x86_64.ret(inout em.cb)
+    x86_64.bind_label(inout em.cb, sr_einval)
+    x86_64.mov_ri64(inout em.cb, x86_64.RAX, bitcast.[u64](-22i64))
+    x86_64.ret(inout em.cb)
+}
+
 fn emit_runtime_stubs(inout em: NativeEmitter, in sr: sema.SemaResult) needs Alloc {
     let rt = em.rt
     // 1. _start entry stub.
@@ -4289,6 +4492,7 @@ fn emit_runtime_stubs(inout em: NativeEmitter, in sr: sema.SemaResult) needs All
     emit_trap_stub(inout em, rt.trap_scratch, "stria trap: scratch arena overflow\n")
     emit_trap_stub(inout em, rt.trap_unreachable, "stria trap: unreachable\n")
     emit_trap_stub(inout em, rt.trap_range, "stria trap: slice range invalid\n")
+    emit_sys_runtime_stubs(inout em)
 
     // 4. rt_alloc(rdi=size) -> rax=ptr.
     // Header at [base+0]=block_size_or_total, [base+8]=requested_size, returns base+16.
@@ -8289,6 +8493,150 @@ fn emit_call_expr_inner(
         let ae = pool.a[usize.from(list_item(pool, s, 0u32))]
         return emit_expr(inout em, pool, sr, rm, strings, ae, inout diags)
     }
+    if tk == sema.TGT_SYS_ATOMIC_LOAD_U32_ACQ {
+        let ae = pool.a[usize.from(list_item(pool, s, 0u32))]
+        if !emit_expr(inout em, pool, sr, rm, strings, ae, inout diags) { return false }
+        x86_64.mov_rr64(inout em.cb, x86_64.RDI, x86_64.RAX)
+        x86_64.test_rr64(inout em.cb, x86_64.RDI, x86_64.RDI)
+        x86_64.jcc_label(inout em.cb, x86_64.CC_E, rt.trap_sys_addr)
+        x86_64.and_ri64(inout em.cb, x86_64.RAX, 3)
+        x86_64.jcc_label(inout em.cb, x86_64.CC_NE, rt.trap_sys_addr)
+        x86_64.mov_rm32(inout em.cb, x86_64.RAX, x86_64.RDI, 0)
+        return true
+    }
+    if tk == sema.TGT_SYS_ATOMIC_STORE_U32_REL {
+        let a0 = pool.a[usize.from(list_item(pool, s, 0u32))]
+        let a1 = pool.a[usize.from(list_item(pool, s, 1u32))]
+        if !emit_expr(inout em, pool, sr, rm, strings, a0, inout diags) { return false }
+        let s_addr = alloc_slot(inout em, 8u64, 8u64)
+        x86_64.mov_mr64(inout em.cb, x86_64.RBP, s_addr, x86_64.RAX)
+        if !emit_expr(inout em, pool, sr, rm, strings, a1, inout diags) { return false }
+        x86_64.mov_rr32(inout em.cb, x86_64.RSI, x86_64.RAX)
+        x86_64.mov_rm64(inout em.cb, x86_64.RDI, x86_64.RBP, s_addr)
+        x86_64.test_rr64(inout em.cb, x86_64.RDI, x86_64.RDI)
+        x86_64.jcc_label(inout em.cb, x86_64.CC_E, rt.trap_sys_addr)
+        x86_64.mov_rr64(inout em.cb, x86_64.RAX, x86_64.RDI)
+        x86_64.and_ri64(inout em.cb, x86_64.RAX, 3)
+        x86_64.jcc_label(inout em.cb, x86_64.CC_NE, rt.trap_sys_addr)
+        x86_64.mov_mr32(inout em.cb, x86_64.RDI, 0, x86_64.RSI)
+        return true
+    }
+    if tk == sema.TGT_SYS_RAW_COPY_FROM {
+        let a0 = pool.a[usize.from(list_item(pool, s, 0u32))]
+        let a1 = pool.a[usize.from(list_item(pool, s, 1u32))]
+        let a2 = pool.a[usize.from(list_item(pool, s, 2u32))]
+        if !emit_slice_to_rax_rdx(inout em, pool, sr, rm, strings, a0, inout diags) { return false }
+        let s_ptr = alloc_slot(inout em, 8u64, 8u64)
+        let s_blen = alloc_slot(inout em, 8u64, 8u64)
+        let s_src = alloc_slot(inout em, 8u64, 8u64)
+        x86_64.mov_mr64(inout em.cb, x86_64.RBP, s_ptr, x86_64.RAX)
+        x86_64.mov_mr64(inout em.cb, x86_64.RBP, s_blen, x86_64.RDX)
+        if !emit_expr(inout em, pool, sr, rm, strings, a1, inout diags) { return false }
+        x86_64.mov_mr64(inout em.cb, x86_64.RBP, s_src, x86_64.RAX)
+        if !emit_expr(inout em, pool, sr, rm, strings, a2, inout diags) { return false }
+        x86_64.mov_rr64(inout em.cb, x86_64.RDX, x86_64.RAX)
+        x86_64.mov_rm64(inout em.cb, x86_64.RDI, x86_64.RBP, s_ptr)
+        x86_64.mov_rm64(inout em.cb, x86_64.RSI, x86_64.RBP, s_src)
+        x86_64.mov_rm64(inout em.cb, x86_64.RCX, x86_64.RBP, s_blen)
+        x86_64.call_label(inout em.cb, rt.raw_copy)
+        return true
+    }
+    if tk == sema.TGT_SYS_RAW_COPY_TO {
+        let a0 = pool.a[usize.from(list_item(pool, s, 0u32))]
+        let a1 = pool.a[usize.from(list_item(pool, s, 1u32))]
+        let a2 = pool.a[usize.from(list_item(pool, s, 2u32))]
+        if !emit_expr(inout em, pool, sr, rm, strings, a0, inout diags) { return false }
+        let s_dst = alloc_slot(inout em, 8u64, 8u64)
+        let s_src = alloc_slot(inout em, 8u64, 8u64)
+        let s_blen = alloc_slot(inout em, 8u64, 8u64)
+        x86_64.mov_mr64(inout em.cb, x86_64.RBP, s_dst, x86_64.RAX)
+        if !emit_slice_to_rax_rdx(inout em, pool, sr, rm, strings, a1, inout diags) { return false }
+        x86_64.mov_mr64(inout em.cb, x86_64.RBP, s_src, x86_64.RAX)
+        x86_64.mov_mr64(inout em.cb, x86_64.RBP, s_blen, x86_64.RDX)
+        if !emit_expr(inout em, pool, sr, rm, strings, a2, inout diags) { return false }
+        x86_64.mov_rr64(inout em.cb, x86_64.RDX, x86_64.RAX)
+        x86_64.mov_rm64(inout em.cb, x86_64.RDI, x86_64.RBP, s_dst)
+        x86_64.mov_rm64(inout em.cb, x86_64.RSI, x86_64.RBP, s_src)
+        x86_64.mov_rm64(inout em.cb, x86_64.RCX, x86_64.RBP, s_blen)
+        x86_64.call_label(inout em.cb, rt.raw_copy)
+        return true
+    }
+    if (tk == sema.TGT_SYS_SIGNAL_FLAG_INSTALL) or (tk == sema.TGT_SYS_SIGNAL_FLAG_CHECK) or
+        (tk == sema.TGT_SYS_SIGNAL_FLAG_TAKE) or (tk == sema.TGT_SYS_SIGNAL_FLAG_RESTORE) {
+        let ae = pool.a[usize.from(list_item(pool, s, 0u32))]
+        if !emit_expr(inout em, pool, sr, rm, strings, ae, inout diags) { return false }
+        x86_64.mov_rr32(inout em.cb, x86_64.RDI, x86_64.RAX)
+        let lbl = if tk == sema.TGT_SYS_SIGNAL_FLAG_INSTALL {
+            rt.sig_flag_install
+        } else if tk == sema.TGT_SYS_SIGNAL_FLAG_CHECK {
+            rt.sig_flag_check
+        } else if tk == sema.TGT_SYS_SIGNAL_FLAG_TAKE {
+            rt.sig_flag_take
+        } else {
+            rt.sig_flag_restore
+        }
+        x86_64.call_label(inout em.cb, lbl)
+        return true
+    }
+    if tk == sema.TGT_ATOMIC_OP {
+        let mname = callee_method_name(pool, strings, id)
+        let elem_ty = sr.types.atomics[usize.from(types.payload_of(sr.types, target))]
+        let esz = type_size(sr.types, elem_ty)
+        let eal = type_align(sr.types, elem_ty)
+        if (mname == "new") and (c >= 1u32) {
+            let a0 = pool.a[usize.from(list_item(pool, s, 0u32))]
+            if !emit_expr(inout em, pool, sr, rm, strings, a0, inout diags) { return false }
+            let slot = alloc_slot(inout em, esz, eal)
+            emit_store_scalar_gp(inout em, sr.types, elem_ty, x86_64.RBP, slot, x86_64.RAX)
+            x86_64.lea_rm64(inout em.cb, x86_64.RAX, x86_64.RBP, slot)
+            return true
+        }
+        if (mname == "load") and (c >= 1u32) {
+            let a0 = pool.a[usize.from(list_item(pool, s, 0u32))]
+            if !emit_expr(inout em, pool, sr, rm, strings, a0, inout diags) { return false }
+            emit_load_scalar_gp(inout em, sr.types, elem_ty, x86_64.RAX, x86_64.RAX, 0)
+            return true
+        }
+        if (mname == "store") and (c >= 2u32) {
+            let a0 = pool.a[usize.from(list_item(pool, s, 0u32))]
+            let a1 = pool.a[usize.from(list_item(pool, s, 1u32))]
+            if !emit_expr(inout em, pool, sr, rm, strings, a0, inout diags) { return false }
+            let s_ptr = alloc_slot(inout em, 8u64, 8u64)
+            x86_64.mov_mr64(inout em.cb, x86_64.RBP, s_ptr, x86_64.RAX)
+            if !emit_expr(inout em, pool, sr, rm, strings, a1, inout diags) { return false }
+            x86_64.mov_rm64(inout em.cb, x86_64.RDI, x86_64.RBP, s_ptr)
+            if esz == 1u64 {
+                x86_64.xchg_rm8(inout em.cb, x86_64.RAX, x86_64.RDI, 0)
+            } else if esz == 2u64 {
+                x86_64.xchg_rm16(inout em.cb, x86_64.RAX, x86_64.RDI, 0)
+            } else if esz == 4u64 {
+                x86_64.xchg_rm32(inout em.cb, x86_64.RAX, x86_64.RDI, 0)
+            } else {
+                x86_64.xchg_rm64(inout em.cb, x86_64.RAX, x86_64.RDI, 0)
+            }
+            return true
+        }
+        if (mname == "swap") and (c >= 2u32) and ((esz == 1u64) or (esz == 2u64) or (esz == 4u64) or (esz == 8u64)) {
+            let a0 = pool.a[usize.from(list_item(pool, s, 0u32))]
+            let a1 = pool.a[usize.from(list_item(pool, s, 1u32))]
+            if !emit_expr(inout em, pool, sr, rm, strings, a0, inout diags) { return false }
+            let s_ptr = alloc_slot(inout em, 8u64, 8u64)
+            x86_64.mov_mr64(inout em.cb, x86_64.RBP, s_ptr, x86_64.RAX)
+            if !emit_expr(inout em, pool, sr, rm, strings, a1, inout diags) { return false }
+            x86_64.mov_rm64(inout em.cb, x86_64.RDI, x86_64.RBP, s_ptr)
+            if esz == 1u64 {
+                x86_64.xchg_rm8(inout em.cb, x86_64.RAX, x86_64.RDI, 0)
+            } else if esz == 2u64 {
+                x86_64.xchg_rm16(inout em.cb, x86_64.RAX, x86_64.RDI, 0)
+            } else if esz == 4u64 {
+                x86_64.xchg_rm32(inout em.cb, x86_64.RAX, x86_64.RDI, 0)
+            } else {
+                x86_64.xchg_rm64(inout em.cb, x86_64.RAX, x86_64.RDI, 0)
+            }
+            emit_normalize_int_rax(inout em, sr.types, elem_ty)
+            return true
+        }
+    }
 
     // 2. I/O builtins: io.println / io.print / io.eprintln.
     if (tk == sema.TGT_BUILTIN_PRINTLN) or (tk == sema.TGT_BUILTIN_PRINT) or (tk == sema.TGT_BUILTIN_EPRINTLN) {
@@ -11582,7 +11930,7 @@ fn emit_expr(
             }
             let slot = alloc_slot(inout em, 16u64, 8u64)
             let flbl = em.fn_labels[fidx]
-            emit_lea_rip_label(inout em.cb, x86_64.RAX, flbl)
+            x86_64.lea_rip_label(inout em.cb, x86_64.RAX, flbl)
             x86_64.mov_mr64(inout em.cb, x86_64.RBP, slot, x86_64.RAX)
             x86_64.xor_rr32(inout em.cb, x86_64.RAX, x86_64.RAX)
             x86_64.mov_mr64(inout em.cb, x86_64.RBP, slot + 8, x86_64.RAX)
@@ -11618,7 +11966,7 @@ fn emit_expr(
             }
             let slot = alloc_slot(inout em, 16u64, 8u64)
             let flbl = em.fn_labels[fidx]
-            emit_lea_rip_label(inout em.cb, x86_64.RAX, flbl)
+            x86_64.lea_rip_label(inout em.cb, x86_64.RAX, flbl)
             x86_64.mov_mr64(inout em.cb, x86_64.RBP, slot, x86_64.RAX)
             x86_64.xor_rr32(inout em.cb, x86_64.RAX, x86_64.RAX)
             x86_64.mov_mr64(inout em.cb, x86_64.RBP, slot + 8, x86_64.RAX)
@@ -11670,7 +12018,7 @@ fn emit_expr(
             }
             let slot = alloc_slot(inout em, 16u64, 8u64)
             let flbl = em.fn_labels[fidx]
-            emit_lea_rip_label(inout em.cb, x86_64.RAX, flbl)
+            x86_64.lea_rip_label(inout em.cb, x86_64.RAX, flbl)
             x86_64.mov_mr64(inout em.cb, x86_64.RBP, slot, x86_64.RAX)
             x86_64.xor_rr32(inout em.cb, x86_64.RAX, x86_64.RAX)
             x86_64.mov_mr64(inout em.cb, x86_64.RBP, slot + 8, x86_64.RAX)
@@ -12474,7 +12822,7 @@ fn emit_expr(
         }
         let clos_slot = alloc_slot(inout em, 16u64, 8u64)
         let llbl = em.lam_labels[lam_id]
-        emit_lea_rip_label(inout em.cb, x86_64.RAX, llbl)
+        x86_64.lea_rip_label(inout em.cb, x86_64.RAX, llbl)
         x86_64.mov_mr64(inout em.cb, x86_64.RBP, clos_slot, x86_64.RAX)
         if cap_n > 0usize {
             x86_64.lea_rm64(inout em.cb, x86_64.RAX, x86_64.RBP, env_slot)
@@ -15433,6 +15781,14 @@ pub fn emit_program_native_elf64(
         trap_scratch: x86_64.new_label(inout cb),
         trap_unreachable: x86_64.new_label(inout cb),
         trap_range: x86_64.new_label(inout cb),
+        trap_sys_addr: x86_64.new_label(inout cb),
+        raw_copy: x86_64.new_label(inout cb),
+        sig_flag_handler: x86_64.new_label(inout cb),
+        sig_flag_restorer: x86_64.new_label(inout cb),
+        sig_flag_install: x86_64.new_label(inout cb),
+        sig_flag_check: x86_64.new_label(inout cb),
+        sig_flag_take: x86_64.new_label(inout cb),
+        sig_flag_restore: x86_64.new_label(inout cb),
         alloc: x86_64.new_label(inout cb),
         free: x86_64.new_label(inout cb),
         realloc: x86_64.new_label(inout cb),
@@ -15636,7 +15992,7 @@ pub fn emit_program_native_elf64(
     let empty_data = ""
     var rodata_copy = Vec.[u8].with_capacity(Vec.len(em.rodata))
     Vec.extend_from_slice(inout rodata_copy, Vec.as_slice(em.rodata))
-    // Reserve .bss for slab allocator state, ELF auxv values, and cached vDSO function pointers.
+    // Reserve .bss for slab allocator state, ELF auxv/vDSO state, and signal flag/active tables.
     match elf64.build_executable(inout em.cb, 0u32, Vec.as_slice(rodata_copy), empty_data, rvsdg_native.BSS_TOTAL_SIZE) {
         .Some(img) => img,
         .None => {

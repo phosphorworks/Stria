@@ -51,6 +51,7 @@ struct WasmEmitter {
     fp_local: u32,
     ret_tmp_local: u32,
     has_sret: bool,
+    cur_fn_is_tailcall: bool,
     cur_ret_ty: u32,
     block_depth: u32,
     loops: Vec[WasmLoopInfo],
@@ -987,6 +988,19 @@ fn try_emit_tail_call(
         return 0u8
     }
     if !can_emit_tail_call(em, sr, cur) {
+        let cidx = usize.from(cur)
+        if em.cur_fn_is_tailcall and (cidx < Vec.len(sr.node_is_tailcall)) and (sr.node_is_tailcall[cidx] != 0u8) {
+            em.failed = true
+            let tgt = usize.from(sr.node_targets[cidx])
+            if em.has_sret or ((tgt < Vec.len(em.fn_has_sret)) and (em.fn_has_sret[tgt] != 0u8)) {
+                diag.error(inout diags, diag_code(em), ast.span_of(pool, cur), "'@tailcall' function returning an aggregate (hidden sret) cannot emit Wasm return_call")
+            } else if em.frame_bytes > 0u32 {
+                diag.error(inout diags, diag_code(em), ast.span_of(pool, cur), "'@tailcall' function with a shadow-stack frame and pointer or aggregate parameter cannot emit Wasm return_call")
+            } else {
+                diag.error(inout diags, diag_code(em), ast.span_of(pool, cur), "'@tailcall' recursive call cannot emit Wasm return_call")
+            }
+            return 2u8
+        }
         return 0u8
     }
     let idx = usize.from(cur)
@@ -2669,6 +2683,11 @@ fn emit_call(
     inout diags: diag.DiagBag,
 ) -> bool needs Alloc {
     let idx = usize.from(id)
+    if em.cur_fn_is_tailcall and (idx < Vec.len(sr.node_is_tailcall)) and (sr.node_is_tailcall[idx] != 0u8) {
+        em.failed = true
+        diag.error(inout diags, diag_code(em), ast.span_of(pool, id), "'@tailcall' recursive call cannot emit Wasm return_call")
+        return false
+    }
     let tk = sr.node_target_kinds[idx]
     let target = sr.node_targets[idx]
     let s = pool.a[idx]
@@ -3325,6 +3344,7 @@ fn emit_program_wasm(
         fp_local: 0u32,
         ret_tmp_local: 0u32,
         has_sret: false,
+        cur_fn_is_tailcall: false,
         cur_ret_ty: types.TY_UNIT,
         block_depth: 0u32,
         loops: Vec.[WasmLoopInfo].new(),
@@ -3412,6 +3432,7 @@ fn emit_program_wasm(
         em.frame_bytes = 0u32
         em.block_depth = 0u32
         em.has_sret = em.fn_has_sret[fi] != 0u8
+        em.cur_fn_is_tailcall = sr.fns[fi].is_tailcall
         em.cur_ret_ty = unwrap_distinct(sr.types, sr.fns[fi].return_type)
 
         var pidx: u32 = if em.has_sret { 1u32 } else { 0u32 }

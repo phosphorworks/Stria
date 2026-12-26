@@ -147,6 +147,49 @@ void verifySysSemaChecks(const std::string& compilerBin, const std::filesystem::
             "module std/os/linux\nfn main() -> i32 {\n    let _ = Sys.syscall0(39i64)\n    0\n}\n",
             "E_SEMA_FFI_QUARANTINE",
         },
+        {
+            "bad_sys_atomic_load",
+            "module bad_sys_atomic_load\nfn main() -> i32 {\n    let _ = Sys.atomic_load_u32_acq(4u64)\n    0\n}\n",
+            "E_SEMA_FFI_QUARANTINE",
+        },
+        {
+            "bad_sys_atomic_store",
+            "module bad_sys_atomic_store\nfn main() -> i32 {\n    Sys.atomic_store_u32_rel(4u64, 1u32)\n    0\n}\n",
+            "E_SEMA_FFI_QUARANTINE",
+        },
+        {
+            "bad_sys_raw_copy_from",
+            "module bad_sys_raw_copy_from\nfn main() -> i32 {\n"
+            "    var b = [0u8, 0u8]\n    var s = Slice.as_mut(inout b)\n"
+            "    let _ = Sys.raw_copy_from(inout s, 4u64, 1usize)\n    0\n}\n",
+            "E_SEMA_FFI_QUARANTINE",
+        },
+        {
+            "bad_sys_raw_copy_to",
+            "module bad_sys_raw_copy_to\nfn main() -> i32 {\n"
+            "    let _ = Sys.raw_copy_to(4u64, \"a\", 1usize)\n    0\n}\n",
+            "E_SEMA_FFI_QUARANTINE",
+        },
+        {
+            "bad_sys_sig_install",
+            "module bad_sys_sig_install\nfn main() -> i32 {\n    let _ = Sys.signal_flag_install(10)\n    0\n}\n",
+            "E_SEMA_FFI_QUARANTINE",
+        },
+        {
+            "bad_sys_sig_check",
+            "module bad_sys_sig_check\nfn main() -> i32 {\n    let _ = Sys.signal_flag_check(10)\n    0\n}\n",
+            "E_SEMA_FFI_QUARANTINE",
+        },
+        {
+            "bad_sys_sig_take",
+            "module bad_sys_sig_take\nfn main() -> i32 {\n    let _ = Sys.signal_flag_take(10)\n    0\n}\n",
+            "E_SEMA_FFI_QUARANTINE",
+        },
+        {
+            "bad_sys_sig_restore",
+            "module bad_sys_sig_restore\nfn main() -> i32 {\n    let _ = Sys.signal_flag_restore(10)\n    0\n}\n",
+            "E_SEMA_FFI_QUARANTINE",
+        },
     };
     for (const auto& sc : singleCases) {
         const auto p = rootDir / (std::string(sc.name) + ".stria");
@@ -185,6 +228,33 @@ void verifySysSemaChecks(const std::string& compilerBin, const std::filesystem::
         {
             "sys_rejects_kernel",
             "module app\n@kernel\nfn k() -> i64 {\n    Sys.syscall0(39i64)\n}\n"
+            "fn main() -> i32 {\n    0\n}\n",
+            "E_SEMA_KERNEL_UNSUPPORTED_CALL",
+        },
+        {
+            "raw_copy_from_requires_inout",
+            "module app\nfn main() -> i32 {\n"
+            "    var b = [0u8, 0u8]\n    let s = Slice.as_mut(inout b)\n"
+            "    let _ = Sys.raw_copy_from(s, 4u64, 1usize)\n    0\n}\n",
+            "E_SEMA_INOUT_REQUIRED",
+        },
+        {
+            "raw_copy_from_rejects_immut_slice",
+            "module app\nfn main() -> i32 {\n"
+            "    var s: Str = \"ab\"\n"
+            "    let _ = Sys.raw_copy_from(inout s, 4u64, 1usize)\n    0\n}\n",
+            "E_SEMA_TYPE_MISMATCH",
+        },
+        {
+            "raw_copy_to_rejects_inout",
+            "module app\nfn main() -> i32 {\n"
+            "    var dst: u64 = 4u64\n"
+            "    let _ = Sys.raw_copy_to(inout dst, \"a\", 1usize)\n    0\n}\n",
+            "E_SEMA_INOUT_UNEXPECTED",
+        },
+        {
+            "sys_atomic_load_rejects_kernel",
+            "module app\n@kernel\nfn k() -> u32 {\n    Sys.atomic_load_u32_acq(4u64)\n}\n"
             "fn main() -> i32 {\n    0\n}\n",
             "E_SEMA_KERNEL_UNSUPPORTED_CALL",
         },
@@ -890,6 +960,207 @@ TEST(NativeX86BackendTest, NativeSelfHostingFixedPointAndExamples)
         EXPECT_EQ(run.exitCode, 0) << ex.relPath << " stderr:\n" << run.stderrText;
         EXPECT_TRUE(run.stderrText.empty()) << ex.relPath << " stderr:\n" << run.stderrText;
         EXPECT_EQ(run.stdoutText, ex.expectedStdout) << ex.relPath;
+    }
+}
+
+TEST(NativeX86BackendTest, SysAtomicsRawCopyAndSignalFlagsC11AndNative)
+{
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
+    const auto dir = StriaTest::makeUniqueTempDir("stria_sys_intrinsics_e2e");
+    ASSERT_FALSE(dir.empty());
+    const StriaTest::TempDirGuard guard(dir);
+
+    const auto okProj = guard.path() / "ok_proj";
+    ASSERT_TRUE(StriaTest::writeTextFile(okProj / "stria.toml", R"(
+[package]
+name = "sys_intrinsics_ok"
+entry = "src/main.stria"
+ffi_modules = ["app"]
+)"));
+    ASSERT_TRUE(StriaTest::writeTextFile(okProj / "src/main.stria", R"(
+module app
+
+import std/os/linux as linux
+
+@flat @align(8)
+struct AlignedBuf {
+    bytes: [u8; 32],
+}
+
+fn main() {
+    var backing = AlignedBuf.{ ..zeroed }
+    let base_i64 = Sys.mut_slice_ptr(Slice.as_mut(inout backing.bytes))
+    let base = bitcast.[u64](base_i64)
+    assert((base != 0u64) and ((base & 3u64) == 0u64))
+
+    // 1. Acquire/release raw-address u32 atomics.
+    Sys.atomic_store_u32_rel(base, 0x1234_5678u32)
+    assert(Sys.atomic_load_u32_acq(base) == 0x1234_5678u32)
+    Sys.atomic_store_u32_rel(base +% 4u64, 0xDEAD_BEEFu32)
+    assert(Sys.atomic_load_u32_acq(base +% 4u64) == 0xDEAD_BEEFu32)
+
+    // 2. Userspace raw_copy_to and raw_copy_from plus boundary rejections.
+    assert(Sys.raw_copy_to(base +% 8u64, "hello-sys!", 10usize) == 10usize)
+    var out = AlignedBuf.{ ..zeroed }
+    var out_s = Slice.sub(Slice.as_mut(inout out.bytes), 0usize, 10usize)
+    assert(Sys.raw_copy_from(inout out_s, base +% 8u64, 10usize) == 10usize)
+    assert(Slice.sub(Slice.as_view(out.bytes), 0usize, 10usize) == "hello-sys!")
+
+    // Overlapping copy inside the same buffer (dst > src).
+    assert(Sys.raw_copy_to(base +% 10u64, Slice.sub(Slice.as_view(backing.bytes), 8usize, 14usize), 6usize) == 6usize)
+    var ov = AlignedBuf.{ ..zeroed }
+    var ov_s = Slice.sub(Slice.as_mut(inout ov.bytes), 0usize, 6usize)
+    assert(Sys.raw_copy_from(inout ov_s, base +% 10u64, 6usize) == 6usize)
+    assert(Slice.sub(Slice.as_view(ov.bytes), 0usize, 6usize) == "hello-")
+
+    // Zero length, null address, OOB length, and address wraparound return 0 without faulting.
+    var out_s2 = Slice.sub(Slice.as_mut(inout out.bytes), 0usize, 10usize)
+    assert(Sys.raw_copy_from(inout out_s2, 0u64, 0usize) == 0usize)
+    assert(Sys.raw_copy_to(0u64, "abc", 0usize) == 0usize)
+    assert(Sys.raw_copy_from(inout out_s2, 0u64, 4usize) == 0usize)
+    assert(Sys.raw_copy_to(0u64, "abc", 3usize) == 0usize)
+    assert(Sys.raw_copy_from(inout out_s2, base, 11usize) == 0usize)
+    assert(Sys.raw_copy_to(base, "abc", 4usize) == 0usize)
+    assert(Sys.raw_copy_from(inout out_s2, 0xFFFF_FFFF_FFFF_FFFEu64, 4usize) == 0usize)
+    assert(Sys.raw_copy_to(0xFFFF_FFFF_FFFF_FFFEu64, "abcd", 4usize) == 0usize)
+
+    // 3. Signed/narrow Atomic.swap sign-extension and 1/2-byte seq_cst store/swap.
+    let ai32 = Atomic.new(-1i32)
+    let prev32: i32 = Atomic.swap(ai32, 7i32, .acq_rel)
+    assert(prev32 == -1i32)
+    assert(i64.from(prev32) == -1i64)
+    assert(Atomic.load(ai32, .acquire) == 7i32)
+
+    let ai8 = Atomic.new(-5i8)
+    let prev8: i8 = Atomic.swap(ai8, 12i8, .acq_rel)
+    assert(prev8 == -5i8)
+    assert(i64.from(prev8) == -5i64)
+    Atomic.store(ai8, -120i8, .seq_cst)
+    assert(Atomic.load(ai8, .acquire) == -120i8)
+
+    let ai16 = Atomic.new(-1000i16)
+    let prev16: i16 = Atomic.swap(ai16, 42i16, .acq_rel)
+    assert(prev16 == -1000i16)
+    assert(i64.from(prev16) == -1000i64)
+    Atomic.store(ai16, -2000i16, .seq_cst)
+    assert(Atomic.load(ai16, .acquire) == -2000i16)
+
+    // 4. Signal flag intrinsics: invalid rejection, EBUSY duplicate ownership, kill, check, take, restore.
+    assert(Sys.signal_flag_install(0) == -22)
+    assert(Sys.signal_flag_install(9) == -22)
+    assert(Sys.signal_flag_install(19) == -22)
+    assert(Sys.signal_flag_install(64) == -22)
+    assert(!Sys.signal_flag_check(0))
+    assert(!Sys.signal_flag_take(64))
+    assert(Sys.signal_flag_restore(9) == -22)
+
+    assert(Sys.signal_flag_install(linux.SIGUSR1) == 0)
+    assert(!Sys.signal_flag_check(linux.SIGUSR1))
+    assert(linux.kill(linux.getpid(), linux.SIGUSR1) == 0)
+    assert(Sys.signal_flag_check(linux.SIGUSR1))
+    // Duplicate install while active returns -EBUSY (-16) without clearing pending flag.
+    assert(Sys.signal_flag_install(linux.SIGUSR1) == -16)
+    assert(Sys.signal_flag_check(linux.SIGUSR1))
+    assert(Sys.signal_flag_take(linux.SIGUSR1))
+    assert(!Sys.signal_flag_check(linux.SIGUSR1))
+    assert(Sys.signal_flag_restore(linux.SIGUSR1) == 0)
+    // Re-install succeeds after restore releases ownership.
+    assert(Sys.signal_flag_install(linux.SIGUSR1) == 0)
+    assert(Sys.signal_flag_restore(linux.SIGUSR1) == 0)
+
+    io.println("sys-intrinsics-ok")
+}
+)"));
+
+    const auto c11Bin = guard.path() / "sys_ok_c11";
+    const ProcResult bC11 = runCommand({STRIA_BIN_PATH, "build", okProj.string(), "-o", c11Bin.string()});
+    ASSERT_EQ(bC11.exitCode, 0) << bC11.stderrText;
+    EXPECT_TRUE(bC11.stderrText.empty()) << bC11.stderrText;
+    const ProcResult rC11 = runCommand({c11Bin.string()});
+    ASSERT_EQ(rC11.exitCode, 0) << rC11.stderrText;
+    EXPECT_TRUE(rC11.stderrText.empty()) << rC11.stderrText;
+    EXPECT_EQ(rC11.stdoutText, "sys-intrinsics-ok\n");
+
+    const auto selfHost = StriaTest::ensureSelfHostNative();
+    ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
+    const auto nativeBin = guard.path() / "sys_ok_native";
+    {
+        const ScopedEnvValue customStd("STRIA_STD_DIR", selfHost->stdDir.c_str());
+        const ScopedEnvValue emptyPath("PATH", "");
+        const ProcResult bNat =
+            runCommand({selfHost->native.string(), "build-native", okProj.string(), "-o", nativeBin.string()});
+        ASSERT_EQ(bNat.exitCode, 0) << bNat.stderrText;
+        EXPECT_TRUE(bNat.stderrText.empty()) << bNat.stderrText;
+    }
+    const ProcResult rNat = runCommand({nativeBin.string()});
+    ASSERT_EQ(rNat.exitCode, 0) << rNat.stderrText;
+    EXPECT_TRUE(rNat.stderrText.empty()) << rNat.stderrText;
+    EXPECT_EQ(rNat.stdoutText, "sys-intrinsics-ok\n");
+
+    // Verify null and unaligned addresses trap cleanly in both C11 and native x86-64.
+    struct TrapCase
+    {
+        const char* name;
+        const char* body;
+    };
+    const TrapCase trapCases[] = {
+        {"trap_load_null", "let _ = Sys.atomic_load_u32_acq(0u64)"},
+        {"trap_load_unaligned", "let _ = Sys.atomic_load_u32_acq(base +% 1u64)"},
+        {"trap_store_null", "Sys.atomic_store_u32_rel(0u64, 1u32)"},
+        {"trap_store_unaligned", "Sys.atomic_store_u32_rel(base +% 2u64, 1u32)"},
+    };
+    for (const auto& tc : trapCases) {
+        SCOPED_TRACE(tc.name);
+        const auto tProj = guard.path() / tc.name;
+        const bool wroteToml = StriaTest::writeTextFile(tProj / "stria.toml", R"(
+[package]
+name = "sys_trap"
+entry = "src/main.stria"
+ffi_modules = ["app"]
+)");
+        EXPECT_TRUE(wroteToml);
+        if (!wroteToml) {
+            continue;
+        }
+        const std::string src = std::string(R"(
+module app
+@flat @align(8)
+struct Buf { bytes: [u8; 16], }
+fn main() {
+    var b = Buf.{ ..zeroed }
+    let base = bitcast.[u64](Sys.mut_slice_ptr(Slice.as_mut(inout b.bytes)))
+    )") + tc.body
+            + "\n}\n";
+        const bool wroteSrc = StriaTest::writeTextFile(tProj / "src/main.stria", src);
+        EXPECT_TRUE(wroteSrc);
+        if (!wroteSrc) {
+            continue;
+        }
+
+        const auto tcC11 = guard.path() / (std::string(tc.name) + "_c11");
+        const ProcResult bc = runCommand({STRIA_BIN_PATH, "build", tProj.string(), "-o", tcC11.string()});
+        EXPECT_EQ(bc.exitCode, 0) << bc.stderrText;
+        EXPECT_TRUE(bc.stderrText.empty()) << bc.stderrText;
+        if (bc.exitCode == 0) {
+            const ProcResult rc = runCommand({tcC11.string()});
+            EXPECT_NE(rc.exitCode, 0) << tc.name << " expected C11 trap";
+            EXPECT_NE(rc.stderrText.find("stria trap:"), std::string::npos) << rc.stderrText;
+        }
+
+        const auto tcNat = guard.path() / (std::string(tc.name) + "_native");
+        ProcResult bn;
+        {
+            const ScopedEnvValue customStd("STRIA_STD_DIR", selfHost->stdDir.c_str());
+            const ScopedEnvValue emptyPath("PATH", "");
+            bn = runCommand({selfHost->native.string(), "build-native", tProj.string(), "-o", tcNat.string()});
+        }
+        EXPECT_EQ(bn.exitCode, 0) << bn.stderrText;
+        EXPECT_TRUE(bn.stderrText.empty()) << bn.stderrText;
+        if (bn.exitCode == 0) {
+            const ProcResult rn = runCommand({tcNat.string()});
+            EXPECT_NE(rn.exitCode, 0) << tc.name << " expected native trap";
+            EXPECT_NE(rn.stderrText.find("stria trap:"), std::string::npos) << rn.stderrText;
+        }
     }
 }
 

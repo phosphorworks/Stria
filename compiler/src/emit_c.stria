@@ -1767,6 +1767,7 @@ fn emit_prelude(inout em: Emitter, in sr: sema.SemaResult) needs Alloc {
     if sr.uses_syscall {
         String.push_str(inout em.out, "#if defined(__linux__)\n")
         String.push_str(inout em.out, "#include <errno.h>\n")
+        String.push_str(inout em.out, "#include <signal.h>\n")
         String.push_str(inout em.out, "#include <sys/syscall.h>\n")
         String.push_str(inout em.out, "#include <unistd.h>\n")
         String.push_str(inout em.out, "#endif\n")
@@ -1834,7 +1835,18 @@ fn emit_prelude(inout em: Emitter, in sr: sema.SemaResult) needs Alloc {
     String.push_str(inout em.out, "    abort();\n}\n\n")
 
     if sr.uses_syscall {
+        String.push_str(inout em.out, "STRIA_MAYBE_UNUSED static inline uint32_t stria_sys_atomic_load_u32_acq(uint64_t addr) {\n    if (STRIA_UNLIKELY(addr == 0u || (addr & 3u) != 0u || addr > (uint64_t)UINTPTR_MAX)) { stria_trap(\"Sys.atomic_load_u32_acq: null or unaligned address\"); }\n    return __atomic_load_n((const volatile uint32_t*)(uintptr_t)addr, __ATOMIC_ACQUIRE);\n}\n")
+        String.push_str(inout em.out, "STRIA_MAYBE_UNUSED static inline void stria_sys_atomic_store_u32_rel(uint64_t addr, uint32_t val) {\n    if (STRIA_UNLIKELY(addr == 0u || (addr & 3u) != 0u || addr > (uint64_t)UINTPTR_MAX)) { stria_trap(\"Sys.atomic_store_u32_rel: null or unaligned address\"); }\n    __atomic_store_n((volatile uint32_t*)(uintptr_t)addr, val, __ATOMIC_RELEASE);\n}\n")
+        String.push_str(inout em.out, "STRIA_MAYBE_UNUSED static inline size_t stria_sys_raw_copy_from(void* dst_data, size_t dst_len, uint64_t src_addr, size_t len) {\n    if (len == 0u) { return 0u; }\n    if (src_addr == 0u || dst_data == NULL || len > dst_len || src_addr > (uint64_t)UINTPTR_MAX || (uint64_t)len > (uint64_t)UINTPTR_MAX - src_addr) { return 0u; }\n    memmove(dst_data, (const void*)(uintptr_t)src_addr, len);\n    return len;\n}\n")
+        String.push_str(inout em.out, "STRIA_MAYBE_UNUSED static inline size_t stria_sys_raw_copy_to(uint64_t dst_addr, const void* src_data, size_t src_len, size_t len) {\n    if (len == 0u) { return 0u; }\n    if (dst_addr == 0u || src_data == NULL || len > src_len || dst_addr > (uint64_t)UINTPTR_MAX || (uint64_t)len > (uint64_t)UINTPTR_MAX - dst_addr) { return 0u; }\n    memmove((void*)(uintptr_t)dst_addr, src_data, len);\n    return len;\n}\n")
         String.push_str(inout em.out, "#if defined(__linux__)\n")
+        String.push_str(inout em.out, "static volatile sig_atomic_t stria_sig_flags[64];\n")
+        String.push_str(inout em.out, "static uint32_t stria_sig_active[64];\n")
+        String.push_str(inout em.out, "STRIA_MAYBE_UNUSED static void stria_sig_flag_handler(int sig) {\n    if (sig > 0 && sig < 64) { __atomic_store_n(&stria_sig_flags[sig], 1, __ATOMIC_RELEASE); }\n}\n")
+        String.push_str(inout em.out, "STRIA_MAYBE_UNUSED static int32_t stria_sys_signal_flag_install(int32_t signum) {\n    if (signum < 1 || signum >= 64 || signum == 9 || signum == 19) { return -EINVAL; }\n    uint32_t expected = 0u;\n    if (!__atomic_compare_exchange_n(&stria_sig_active[signum], &expected, 1u, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) { return -EBUSY; }\n    __atomic_store_n(&stria_sig_flags[signum], 0, __ATOMIC_RELEASE);\n    struct sigaction sa; memset(&sa, 0, sizeof(sa));\n    sa.sa_handler = stria_sig_flag_handler; sigemptyset(&sa.sa_mask); sa.sa_flags = 0;\n    if (sigaction(signum, &sa, NULL) != 0) { int32_t err = -errno; __atomic_store_n(&stria_sig_active[signum], 0u, __ATOMIC_RELEASE); return err; }\n    return 0;\n}\n")
+        String.push_str(inout em.out, "STRIA_MAYBE_UNUSED static bool stria_sys_signal_flag_check(int32_t signum) {\n    if (signum < 1 || signum >= 64) { return false; }\n    return __atomic_load_n(&stria_sig_flags[signum], __ATOMIC_ACQUIRE) != 0;\n}\n")
+        String.push_str(inout em.out, "STRIA_MAYBE_UNUSED static bool stria_sys_signal_flag_take(int32_t signum) {\n    if (signum < 1 || signum >= 64) { return false; }\n    return __atomic_exchange_n(&stria_sig_flags[signum], 0, __ATOMIC_ACQ_REL) != 0;\n}\n")
+        String.push_str(inout em.out, "STRIA_MAYBE_UNUSED static int32_t stria_sys_signal_flag_restore(int32_t signum) {\n    if (signum < 1 || signum >= 64 || signum == 9 || signum == 19) { return -EINVAL; }\n    struct sigaction sa; memset(&sa, 0, sizeof(sa));\n    sa.sa_handler = SIG_DFL; sigemptyset(&sa.sa_mask); sa.sa_flags = 0;\n    if (sigaction(signum, &sa, NULL) != 0) { return -errno; }\n    __atomic_store_n(&stria_sig_flags[signum], 0, __ATOMIC_RELEASE);\n    __atomic_store_n(&stria_sig_active[signum], 0u, __ATOMIC_RELEASE);\n    return 0;\n}\n")
         String.push_str(inout em.out, "STRIA_MAYBE_UNUSED static int64_t stria_sys_syscall0(int64_t nr) {\n    errno = 0; long r = syscall((long)nr);\n    return (r == -1L && errno != 0) ? -(int64_t)errno : (int64_t)r;\n}\n")
         String.push_str(inout em.out, "STRIA_MAYBE_UNUSED static int64_t stria_sys_syscall1(int64_t nr, int64_t a0) {\n    errno = 0; long r = syscall((long)nr, (long)a0);\n    return (r == -1L && errno != 0) ? -(int64_t)errno : (int64_t)r;\n}\n")
         String.push_str(inout em.out, "STRIA_MAYBE_UNUSED static int64_t stria_sys_syscall2(int64_t nr, int64_t a0, int64_t a1) {\n    errno = 0; long r = syscall((long)nr, (long)a0, (long)a1);\n    return (r == -1L && errno != 0) ? -(int64_t)errno : (int64_t)r;\n}\n")
@@ -1843,6 +1855,10 @@ fn emit_prelude(inout em: Emitter, in sr: sema.SemaResult) needs Alloc {
         String.push_str(inout em.out, "STRIA_MAYBE_UNUSED static int64_t stria_sys_syscall5(int64_t nr, int64_t a0, int64_t a1, int64_t a2, int64_t a3, int64_t a4) {\n    errno = 0; long r = syscall((long)nr, (long)a0, (long)a1, (long)a2, (long)a3, (long)a4);\n    return (r == -1L && errno != 0) ? -(int64_t)errno : (int64_t)r;\n}\n")
         String.push_str(inout em.out, "STRIA_MAYBE_UNUSED static int64_t stria_sys_syscall6(int64_t nr, int64_t a0, int64_t a1, int64_t a2, int64_t a3, int64_t a4, int64_t a5) {\n    errno = 0; long r = syscall((long)nr, (long)a0, (long)a1, (long)a2, (long)a3, (long)a4, (long)a5);\n    return (r == -1L && errno != 0) ? -(int64_t)errno : (int64_t)r;\n}\n")
         String.push_str(inout em.out, "#else\n")
+        String.push_str(inout em.out, "STRIA_MAYBE_UNUSED static int32_t stria_sys_signal_flag_install(int32_t signum) { (void)signum; stria_trap(\"Sys.signal_flag requires Linux\"); }\n")
+        String.push_str(inout em.out, "STRIA_MAYBE_UNUSED static bool stria_sys_signal_flag_check(int32_t signum) { (void)signum; stria_trap(\"Sys.signal_flag requires Linux\"); }\n")
+        String.push_str(inout em.out, "STRIA_MAYBE_UNUSED static bool stria_sys_signal_flag_take(int32_t signum) { (void)signum; stria_trap(\"Sys.signal_flag requires Linux\"); }\n")
+        String.push_str(inout em.out, "STRIA_MAYBE_UNUSED static int32_t stria_sys_signal_flag_restore(int32_t signum) { (void)signum; stria_trap(\"Sys.signal_flag requires Linux\"); }\n")
         String.push_str(inout em.out, "STRIA_MAYBE_UNUSED static int64_t stria_sys_syscall0(int64_t nr) { (void)nr; stria_trap(\"Sys.syscall requires Linux\"); }\n")
         String.push_str(inout em.out, "STRIA_MAYBE_UNUSED static int64_t stria_sys_syscall1(int64_t nr, int64_t a0) { (void)nr; (void)a0; stria_trap(\"Sys.syscall requires Linux\"); }\n")
         String.push_str(inout em.out, "STRIA_MAYBE_UNUSED static int64_t stria_sys_syscall2(int64_t nr, int64_t a0, int64_t a1) { (void)nr; (void)a0; (void)a1; stria_trap(\"Sys.syscall requires Linux\"); }\n")
@@ -8611,6 +8627,100 @@ fn emit_call_expr(
         let av = emit_expr(inout em, pool, sr, rm, sm, strings, arg_expr, inout dst, ind, inout diags)
         if (node_ty(sr, arg_expr) == types.TY_NEVER) or String.is_empty(av) { return String.new() }
         return String.fmt("((int64_t)(uintptr_t)({}))", String.as_str(av))
+    }
+    if tk == sema.TGT_SYS_ATOMIC_LOAD_U32_ACQ {
+        let arg_expr = pool.a[usize.from(list_item(pool, s, 0u32))]
+        let av = emit_expr(inout em, pool, sr, rm, sm, strings, arg_expr, inout dst, ind, inout diags)
+        if (node_ty(sr, arg_expr) == types.TY_NEVER) or String.is_empty(av) { return String.new() }
+        return String.fmt("stria_sys_atomic_load_u32_acq((uint64_t)({}))", String.as_str(av))
+    }
+    if tk == sema.TGT_SYS_ATOMIC_STORE_U32_REL {
+        let arg0_expr = pool.a[usize.from(list_item(pool, s, 0u32))]
+        let arg1_expr = pool.a[usize.from(list_item(pool, s, 1u32))]
+        let av0 = emit_expr(inout em, pool, sr, rm, sm, strings, arg0_expr, inout dst, ind, inout diags)
+        if (node_ty(sr, arg0_expr) == types.TY_NEVER) or String.is_empty(av0) { return String.new() }
+        let addr_tmp = fresh_tmp(inout em)
+        push_indent(inout dst, ind)
+        push_owned(inout dst, String.fmt("uint64_t {} = (uint64_t)({});\n", String.as_str(addr_tmp), String.as_str(av0)))
+        let av1 = emit_expr(inout em, pool, sr, rm, sm, strings, arg1_expr, inout dst, ind, inout diags)
+        if (node_ty(sr, arg1_expr) == types.TY_NEVER) or String.is_empty(av1) {
+            push_indent(inout dst, ind)
+            push_owned(inout dst, String.fmt("(void){};\n", String.as_str(addr_tmp)))
+            return String.new()
+        }
+        push_indent(inout dst, ind)
+        push_owned(inout dst, String.fmt("stria_sys_atomic_store_u32_rel({}, (uint32_t)({}));\n", String.as_str(addr_tmp), String.as_str(av1)))
+        return String.from_str("((stria_unit){0})")
+    }
+    if tk == sema.TGT_SYS_RAW_COPY_FROM {
+        let arg0_expr = pool.a[usize.from(list_item(pool, s, 0u32))]
+        let arg1_expr = pool.a[usize.from(list_item(pool, s, 1u32))]
+        let arg2_expr = pool.a[usize.from(list_item(pool, s, 2u32))]
+        let av0 = emit_expr(inout em, pool, sr, rm, sm, strings, arg0_expr, inout dst, ind, inout diags)
+        if (node_ty(sr, arg0_expr) == types.TY_NEVER) or String.is_empty(av0) { return String.new() }
+        let dst_tmp = fresh_tmp(inout em)
+        let ct0 = c_type(sr.types, strings, node_ty(sr, arg0_expr))
+        push_indent(inout dst, ind)
+        push_owned(inout dst, String.fmt("{} {} = {};\n", String.as_str(ct0), String.as_str(dst_tmp), String.as_str(av0)))
+        let av1 = emit_expr(inout em, pool, sr, rm, sm, strings, arg1_expr, inout dst, ind, inout diags)
+        if (node_ty(sr, arg1_expr) == types.TY_NEVER) or String.is_empty(av1) {
+            push_indent(inout dst, ind)
+            push_owned(inout dst, String.fmt("(void){};\n", String.as_str(dst_tmp)))
+            return String.new()
+        }
+        let src_tmp = fresh_tmp(inout em)
+        push_indent(inout dst, ind)
+        push_owned(inout dst, String.fmt("uint64_t {} = (uint64_t)({});\n", String.as_str(src_tmp), String.as_str(av1)))
+        let av2 = emit_expr(inout em, pool, sr, rm, sm, strings, arg2_expr, inout dst, ind, inout diags)
+        if (node_ty(sr, arg2_expr) == types.TY_NEVER) or String.is_empty(av2) {
+            push_indent(inout dst, ind)
+            push_owned(inout dst, String.fmt("(void){}; (void){};\n", String.as_str(dst_tmp), String.as_str(src_tmp)))
+            return String.new()
+        }
+        return String.fmt("stria_sys_raw_copy_from({}.data, {}.len, {}, (size_t)({}))", String.as_str(dst_tmp), String.as_str(dst_tmp), String.as_str(src_tmp), String.as_str(av2))
+    }
+    if tk == sema.TGT_SYS_RAW_COPY_TO {
+        let arg0_expr = pool.a[usize.from(list_item(pool, s, 0u32))]
+        let arg1_expr = pool.a[usize.from(list_item(pool, s, 1u32))]
+        let arg2_expr = pool.a[usize.from(list_item(pool, s, 2u32))]
+        let av0 = emit_expr(inout em, pool, sr, rm, sm, strings, arg0_expr, inout dst, ind, inout diags)
+        if (node_ty(sr, arg0_expr) == types.TY_NEVER) or String.is_empty(av0) { return String.new() }
+        let dst_tmp = fresh_tmp(inout em)
+        push_indent(inout dst, ind)
+        push_owned(inout dst, String.fmt("uint64_t {} = (uint64_t)({});\n", String.as_str(dst_tmp), String.as_str(av0)))
+        let av1 = emit_expr(inout em, pool, sr, rm, sm, strings, arg1_expr, inout dst, ind, inout diags)
+        if (node_ty(sr, arg1_expr) == types.TY_NEVER) or String.is_empty(av1) {
+            push_indent(inout dst, ind)
+            push_owned(inout dst, String.fmt("(void){};\n", String.as_str(dst_tmp)))
+            return String.new()
+        }
+        let src_tmp = fresh_tmp(inout em)
+        let ct1 = c_type(sr.types, strings, node_ty(sr, arg1_expr))
+        push_indent(inout dst, ind)
+        push_owned(inout dst, String.fmt("{} {} = {};\n", String.as_str(ct1), String.as_str(src_tmp), String.as_str(av1)))
+        let av2 = emit_expr(inout em, pool, sr, rm, sm, strings, arg2_expr, inout dst, ind, inout diags)
+        if (node_ty(sr, arg2_expr) == types.TY_NEVER) or String.is_empty(av2) {
+            push_indent(inout dst, ind)
+            push_owned(inout dst, String.fmt("(void){}; (void){};\n", String.as_str(dst_tmp), String.as_str(src_tmp)))
+            return String.new()
+        }
+        return String.fmt("stria_sys_raw_copy_to({}, {}.data, {}.len, (size_t)({}))", String.as_str(dst_tmp), String.as_str(src_tmp), String.as_str(src_tmp), String.as_str(av2))
+    }
+    if (tk == sema.TGT_SYS_SIGNAL_FLAG_INSTALL) or (tk == sema.TGT_SYS_SIGNAL_FLAG_CHECK) or
+        (tk == sema.TGT_SYS_SIGNAL_FLAG_TAKE) or (tk == sema.TGT_SYS_SIGNAL_FLAG_RESTORE) {
+        let arg_expr = pool.a[usize.from(list_item(pool, s, 0u32))]
+        let av = emit_expr(inout em, pool, sr, rm, sm, strings, arg_expr, inout dst, ind, inout diags)
+        if (node_ty(sr, arg_expr) == types.TY_NEVER) or String.is_empty(av) { return String.new() }
+        let cfn = if tk == sema.TGT_SYS_SIGNAL_FLAG_INSTALL {
+            "stria_sys_signal_flag_install"
+        } else if tk == sema.TGT_SYS_SIGNAL_FLAG_CHECK {
+            "stria_sys_signal_flag_check"
+        } else if tk == sema.TGT_SYS_SIGNAL_FLAG_TAKE {
+            "stria_sys_signal_flag_take"
+        } else {
+            "stria_sys_signal_flag_restore"
+        }
+        return String.fmt("{}((int32_t)({}))", cfn, String.as_str(av))
     }
     if tk == sema.TGT_CPTR_OP {
         let mname = callee_method_name(pool, strings, id)

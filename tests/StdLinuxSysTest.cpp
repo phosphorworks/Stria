@@ -429,7 +429,7 @@ fn main() needs Alloc {
     }
     var mp = mmap.Mapping.map_file(mfd.fd, 4096usize, mmap.PROT_READ | mmap.PROT_WRITE, mmap.MAP_SHARED, 0i64) catch |_| {
         assert(false)
-        mmap.Mapping.{ addr: 0u64, len: 0usize }
+        mmap.Mapping.{ addr: 0u64, len: 0usize, prot: mmap.PROT_NONE }
     }
     mmap.Mapping.copy_in(inout mp, 0usize, "mapped!")
     var mb = SmallBuf.{ ..zeroed }
@@ -477,9 +477,9 @@ TEST(StdLinuxSysTest, SelfHostGen2TypechecksAllNewStdLinuxSysModules)
     ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
 
     const char* modules[] = {
-        "os/linux.stria",       "os/posix.stria",  "sys/epoll.stria", "sys/io_uring.stria",
-        "sys/timer_heap.stria", "sys/watch.stria", "sys/mmap.stria",  "sys/flock.stria",
-        "sys/dirs.stria",       "sys/cpu.stria",   "sys/term.stria",
+        "os/linux.stria",     "os/posix.stria",       "os/signals.stria", "sys/epoll.stria",
+        "sys/io_uring.stria", "sys/timer_heap.stria", "sys/watch.stria",  "sys/mmap.stria",
+        "sys/flock.stria",    "sys/dirs.stria",       "sys/cpu.stria",    "sys/term.stria",
     };
     for (const char* mod : modules) {
         SCOPED_TRACE(mod);
@@ -489,6 +489,337 @@ TEST(StdLinuxSysTest, SelfHostGen2TypechecksAllNewStdLinuxSysModules)
         EXPECT_TRUE(res.stderrText.empty()) << mod << " stderr:\n" << res.stderrText;
         EXPECT_NE(res.stdoutText.find("\"ok\":true"), std::string::npos) << mod << ":\n" << res.stdoutText;
         EXPECT_NE(res.stdoutText.find("\"diagnostics\":[]"), std::string::npos) << mod << ":\n" << res.stdoutText;
+    }
+}
+
+size_t countOccurrences(std::string_view haystack, std::string_view needle)
+{
+    if (needle.empty()) {
+        return 0U;
+    }
+    size_t count = 0U;
+    size_t pos = 0U;
+    while ((pos = haystack.find(needle, pos)) != std::string_view::npos) {
+        ++count;
+        pos += needle.size();
+    }
+    return count;
+}
+
+TEST(StdLinuxSysTest, IoUringAndMmapZeroProcessVmSyscallsC11AndNative)
+{
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
+    const auto dir = StriaTest::makeUniqueTempDir("stria_userspace_uring_mmap");
+    ASSERT_FALSE(dir.empty());
+    const StriaTest::TempDirGuard guard(dir);
+
+    ASSERT_TRUE(StriaTest::writeTextFile(guard.path() / "stria.toml", R"(
+[package]
+name = "uring_mmap_userspace"
+version = "0.1.0"
+)"));
+
+    ASSERT_TRUE(StriaTest::writeTextFile(guard.path() / "src/main.stria", R"(
+module main
+
+import std/os/linux as linux
+import std/sys/io_uring as uring
+import std/sys/mmap as mmap
+
+@flat
+struct CopyBuf {
+    bytes: [u8; 32],
+}
+
+fn main() {
+    // 1. std/sys/mmap userspace copy_in, copy_out, read_byte, write_byte, protect.
+    var mfd = mmap.MemFd.create("userspace_mmap", 4096usize) catch |_| {
+        assert(false)
+        mmap.MemFd.{ fd: -1, size: 0usize }
+    }
+    var fm = mmap.Mapping.map_file(mfd.fd, 4096usize, mmap.PROT_READ | mmap.PROT_WRITE, mmap.MAP_SHARED, 0i64) catch |_| {
+        assert(false)
+        mmap.Mapping.{ addr: 0u64, len: 0usize, prot: mmap.PROT_NONE }
+    }
+    mmap.Mapping.write_byte(inout fm, 0usize, 0xA5u8)
+    assert(mmap.Mapping.read_byte(in fm, 0usize) == 0xA5u8)
+    mmap.Mapping.copy_in(inout fm, 16usize, "userspace-copy-ok")
+    var out = CopyBuf.{ ..zeroed }
+    var out_s = Slice.sub(Slice.as_mut(inout out.bytes), 0usize, 17usize)
+    mmap.Mapping.copy_out(in fm, 16usize, inout out_s)
+    assert(Slice.sub(Slice.as_view(out.bytes), 0usize, 17usize) == "userspace-copy-ok")
+    let _ = (mmap.Mapping.protect(inout fm, mmap.PROT_READ) catch |_| {
+        assert(false)
+    })
+    assert(mmap.Mapping.read_byte(in fm, 0usize) == 0xA5u8)
+    assert(mmap.Mapping.unmap(inout fm) == 0)
+    assert(mmap.MemFd.close(inout mfd) == 0)
+
+    var am = mmap.Mapping.map_anonymous(4096usize, mmap.PROT_READ | mmap.PROT_WRITE) catch |_| {
+        assert(false)
+        mmap.Mapping.{ addr: 0u64, len: 0usize, prot: mmap.PROT_NONE }
+    }
+    mmap.Mapping.copy_in(inout am, 64usize, "anon-zero-vm-rw")
+    var aout = CopyBuf.{ ..zeroed }
+    var aout_s = Slice.sub(Slice.as_mut(inout aout.bytes), 0usize, 15usize)
+    mmap.Mapping.copy_out(in am, 64usize, inout aout_s)
+    assert(Slice.sub(Slice.as_view(aout.bytes), 0usize, 15usize) == "anon-zero-vm-rw")
+    assert(mmap.Mapping.unmap(inout am) == 0)
+
+    // 2. std/sys/io_uring userspace ring head/tail atomics and SQE/CQE copies.
+    var restricted = false
+    var ring = uring.IoUring.new(8u32) catch |e| {
+        if (e == linux.ENOSYS) or (e == linux.EPERM) {
+            restricted = true
+        } else {
+            assert(false)
+        }
+        uring.IoUring.{
+            fd: -1,
+            sq_ring_ptr: 0u64,
+            sq_ring_size: 0usize,
+            cq_ring_ptr: 0u64,
+            cq_ring_size: 0usize,
+            single_mmap: false,
+            sqes_ptr: 0u64,
+            sqes_size: 0usize,
+            sq_entries: 0u32,
+            cq_entries: 0u32,
+            sq_head_off: 0u32,
+            sq_tail_off: 0u32,
+            sq_mask: 0u32,
+            sq_array_off: 0u32,
+            cq_head_off: 0u32,
+            cq_tail_off: 0u32,
+            cq_mask: 0u32,
+            cq_cqes_off: 0u32,
+            sq_pending: 0u32,
+        }
+    }
+    if !restricted {
+        let _ = (uring.IoUring.submit_nop(inout ring, 0x101u64) catch |_| { assert(false) })
+        let _ = (uring.IoUring.submit_nop(inout ring, 0x202u64) catch |_| { assert(false) })
+        let _ = (uring.IoUring.submit_nop(inout ring, 0x303u64) catch |_| { assert(false) })
+        let sub = uring.IoUring.submit_and_wait(inout ring, 3u32) catch |_| {
+            assert(false)
+            0u32
+        }
+        assert(sub == 3u32)
+        var sum: u64 = 0u64
+        for _ in 0..3 {
+            match uring.IoUring.pop_cqe(inout ring) {
+                .Some(c) => {
+                    assert(c.res == 0)
+                    sum = sum +% c.user_data
+                }
+                .None => assert(false),
+            }
+        }
+        assert(sum == (0x101u64 +% 0x202u64 +% 0x303u64))
+    }
+    assert(uring.IoUring.close(inout ring) == 0)
+    io.println("uring-mmap-userspace-ok")
+}
+)"));
+
+    const auto c11Bin = guard.path() / "uring_mmap_c11";
+    const ProcResult bC11 = runCommand({STRIA_BIN_PATH, "build", guard.path().string(), "-o", c11Bin.string()});
+    ASSERT_EQ(bC11.exitCode, 0) << bC11.stderrText;
+    EXPECT_TRUE(bC11.stderrText.empty()) << bC11.stderrText;
+
+    const ProcResult rC11 = runCommand({c11Bin.string()});
+    ASSERT_EQ(rC11.exitCode, 0) << rC11.stderrText;
+    EXPECT_TRUE(rC11.stderrText.empty()) << rC11.stderrText;
+    EXPECT_EQ(rC11.stdoutText, "uring-mmap-userspace-ok\n");
+
+    const auto selfHost = StriaTest::ensureSelfHostNative();
+    ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
+    const auto nativeBin = guard.path() / "uring_mmap_native";
+    {
+        const StriaTest::ScopedSetEnv setStd("STRIA_STD_DIR", selfHost->stdDir.string());
+        const StriaTest::ScopedSetEnv emptyPath("PATH", "");
+        const ProcResult bNat =
+            runCommand({selfHost->native.string(), "build-native", guard.path().string(), "-o", nativeBin.string()});
+        ASSERT_EQ(bNat.exitCode, 0) << bNat.stderrText;
+        EXPECT_TRUE(bNat.stderrText.empty()) << bNat.stderrText;
+    }
+
+    const ProcResult rNat = runCommand({nativeBin.string()});
+    ASSERT_EQ(rNat.exitCode, 0) << rNat.stderrText;
+    EXPECT_TRUE(rNat.stderrText.empty()) << rNat.stderrText;
+    EXPECT_EQ(rNat.stdoutText, "uring-mmap-userspace-ok\n");
+
+    if (StriaTest::hasExecutableInPath("strace")) {
+        for (const auto& bin : {c11Bin, nativeBin}) {
+            SCOPED_TRACE(bin.filename().string());
+            const ProcResult tr =
+                runCommand({"strace", "-e", "trace=process_vm_readv,process_vm_writev", "-f", bin.string()});
+            EXPECT_EQ(tr.exitCode, 0) << "stdout:\n" << tr.stdoutText << "\nstderr:\n" << tr.stderrText;
+            if (tr.exitCode == 0) {
+                EXPECT_EQ(tr.stdoutText, "uring-mmap-userspace-ok\n");
+                EXPECT_EQ(tr.stderrText.find("process_vm_readv"), std::string::npos) << tr.stderrText;
+                EXPECT_EQ(tr.stderrText.find("process_vm_writev"), std::string::npos) << tr.stderrText;
+            }
+        }
+    }
+}
+
+TEST(StdLinuxSysTest, SignalFlagZeroPollingSyscallsC11AndNative)
+{
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
+    const auto dir = StriaTest::makeUniqueTempDir("stria_userspace_sigflag");
+    ASSERT_FALSE(dir.empty());
+    const StriaTest::TempDirGuard guard(dir);
+
+    ASSERT_TRUE(StriaTest::writeTextFile(guard.path() / "stria.toml", R"(
+[package]
+name = "sigflag_userspace"
+version = "0.1.0"
+)"));
+
+    ASSERT_TRUE(StriaTest::writeTextFile(guard.path() / "src/main.stria", R"(
+module main
+
+import std/os/errno as errno
+import std/os/linux as linux
+import std/os/signals as signals
+
+fn main() {
+    var bad_zero = false
+    let _ = (signals.SignalFlag.install(0) catch |e| {
+        assert(e == errno.EINVAL)
+        bad_zero = true
+        signals.SignalFlag.new()
+    })
+    assert(bad_zero)
+
+    var bad_kill = false
+    let _ = (signals.SignalFlag.install(signals.SIGKILL) catch |e| {
+        assert(e == errno.EINVAL)
+        bad_kill = true
+        signals.SignalFlag.new()
+    })
+    assert(bad_kill)
+
+    var bad_stop = false
+    let _ = (signals.SignalFlag.install(signals.SIGSTOP) catch |e| {
+        assert(e == errno.EINVAL)
+        bad_stop = true
+        signals.SignalFlag.new()
+    })
+    assert(bad_stop)
+
+    var bad_high = false
+    let _ = (signals.SignalFlag.install(64) catch |e| {
+        assert(e == errno.EINVAL)
+        bad_high = true
+        signals.SignalFlag.new()
+    })
+    assert(bad_high)
+
+    var usr1 = signals.SignalFlag.install(signals.SIGUSR1) catch |_| {
+        assert(false)
+        signals.SignalFlag.new()
+    }
+    var dup_busy = false
+    let _ = (signals.SignalFlag.install(signals.SIGUSR1) catch |e| {
+        assert(e == errno.EBUSY)
+        dup_busy = true
+        signals.SignalFlag.new()
+    })
+    assert(dup_busy)
+
+    signals.SignalFlag.set(in usr1)
+    assert(signals.SignalFlag.is_set(in usr1))
+    assert(signals.SignalFlag.take(in usr1))
+    assert(!signals.SignalFlag.is_set(in usr1))
+
+    var winch = signals.SignalFlag.install(signals.SIGWINCH) catch |_| {
+        assert(false)
+        signals.SignalFlag.new()
+    }
+
+    // Hot-loop polling must remain pure userspace with zero syscalls.
+    for _ in 0..2000 {
+        assert(!signals.SignalFlag.is_set(in usr1))
+        assert(!signals.SignalFlag.take(in usr1))
+        assert(!signals.SignalFlag.is_set(in winch))
+    }
+
+    let pid = linux.getpid()
+    assert(linux.kill(pid, signals.SIGUSR1) == 0)
+    assert(signals.SignalFlag.is_set(in usr1))
+    assert(signals.SignalFlag.take(in usr1))
+    assert(!signals.SignalFlag.is_set(in usr1))
+    assert(!signals.SignalFlag.take(in usr1))
+
+    assert(linux.kill(pid, signals.SIGWINCH) == 0)
+    assert(signals.SignalFlag.is_set(in winch))
+    assert(signals.SignalFlag.take(in winch))
+    assert(!signals.SignalFlag.is_set(in winch))
+
+    for _ in 0..2000 {
+        assert(!signals.SignalFlag.is_set(in usr1))
+        assert(!signals.SignalFlag.is_set(in winch))
+    }
+
+    assert(signals.SignalFlag.restore(inout usr1) == 0)
+    assert(signals.SignalFlag.restore(inout usr1) == 0)
+    var usr1_re = signals.SignalFlag.install(signals.SIGUSR1) catch |_| {
+        assert(false)
+        signals.SignalFlag.new()
+    }
+    assert(signals.SignalFlag.restore(inout usr1_re) == 0)
+    assert(signals.SignalFlag.restore(inout winch) == 0)
+    io.println("sigflag-userspace-ok")
+}
+)"));
+
+    const auto c11Bin = guard.path() / "sigflag_c11";
+    const ProcResult bC11 = runCommand({STRIA_BIN_PATH, "build", guard.path().string(), "-o", c11Bin.string()});
+    ASSERT_EQ(bC11.exitCode, 0) << bC11.stderrText;
+    EXPECT_TRUE(bC11.stderrText.empty()) << bC11.stderrText;
+
+    const ProcResult rC11 = runCommand({c11Bin.string()});
+    ASSERT_EQ(rC11.exitCode, 0) << rC11.stderrText;
+    EXPECT_TRUE(rC11.stderrText.empty()) << rC11.stderrText;
+    EXPECT_EQ(rC11.stdoutText, "sigflag-userspace-ok\n");
+
+    const auto selfHost = StriaTest::ensureSelfHostNative();
+    ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
+    const auto nativeBin = guard.path() / "sigflag_native";
+    {
+        const StriaTest::ScopedSetEnv setStd("STRIA_STD_DIR", selfHost->stdDir.string());
+        const StriaTest::ScopedSetEnv emptyPath("PATH", "");
+        const ProcResult bNat =
+            runCommand({selfHost->native.string(), "build-native", guard.path().string(), "-o", nativeBin.string()});
+        ASSERT_EQ(bNat.exitCode, 0) << bNat.stderrText;
+        EXPECT_TRUE(bNat.stderrText.empty()) << bNat.stderrText;
+    }
+
+    const ProcResult rNat = runCommand({nativeBin.string()});
+    ASSERT_EQ(rNat.exitCode, 0) << rNat.stderrText;
+    EXPECT_TRUE(rNat.stderrText.empty()) << rNat.stderrText;
+    EXPECT_EQ(rNat.stdoutText, "sigflag-userspace-ok\n");
+
+    if (StriaTest::hasExecutableInPath("strace")) {
+        const ProcResult trC11 =
+            runCommand({"strace", "-e", "trace=signalfd,signalfd4,rt_sigaction,read", c11Bin.string()});
+        ASSERT_EQ(trC11.exitCode, 0) << "stdout:\n" << trC11.stdoutText << "\nstderr:\n" << trC11.stderrText;
+        EXPECT_EQ(trC11.stdoutText, "sigflag-userspace-ok\n");
+        EXPECT_EQ(trC11.stderrText.find("signalfd"), std::string::npos) << trC11.stderrText;
+        EXPECT_NE(trC11.stderrText.find("rt_sigaction(SIGUSR1"), std::string::npos) << trC11.stderrText;
+        EXPECT_NE(trC11.stderrText.find("rt_sigaction(SIGWINCH"), std::string::npos) << trC11.stderrText;
+        EXPECT_LT(countOccurrences(trC11.stderrText, "read("), 50U) << trC11.stderrText;
+
+        const ProcResult trNat =
+            runCommand({"strace", "-e", "trace=signalfd,signalfd4,rt_sigaction,read", nativeBin.string()});
+        ASSERT_EQ(trNat.exitCode, 0) << "stdout:\n" << trNat.stdoutText << "\nstderr:\n" << trNat.stderrText;
+        EXPECT_EQ(trNat.stdoutText, "sigflag-userspace-ok\n");
+        EXPECT_EQ(trNat.stderrText.find("signalfd"), std::string::npos) << trNat.stderrText;
+        EXPECT_EQ(trNat.stderrText.find("read("), std::string::npos) << trNat.stderrText;
+        EXPECT_NE(trNat.stderrText.find("rt_sigaction(SIGUSR1"), std::string::npos) << trNat.stderrText;
+        EXPECT_NE(trNat.stderrText.find("rt_sigaction(SIGWINCH"), std::string::npos) << trNat.stderrText;
     }
 }
 #endif
