@@ -7,19 +7,15 @@
 #include <gtest/gtest.h>
 
 #include <cctype>
-#include <cstdint>
 #include <filesystem>
 #include <string>
 #include <string_view>
-#include <system_error>
 #include <vector>
 
 namespace SelfHostSemaDetail {
 
 #if defined(__linux__) && defined(__x86_64__)
 
-using StriaSelfHost::buildStandaloneProgram;
-using StriaSelfHost::copyDirExcludingCache;
 using StriaSelfHost::extractJsonUint;
 using StriaTest::ProcResult;
 using StriaTest::runCommand;
@@ -228,61 +224,13 @@ bool isValidJson(std::string_view text)
     return validator.parseAll();
 }
 
-TEST(SelfHostSemaTest, InlineUnitTestsPassCleanly)
-{
-    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
-    const auto dir = StriaTest::makeUniqueTempDir("stria_selfhost_sema_unit");
-    ASSERT_FALSE(dir.empty());
-    const StriaTest::TempDirGuard guard(dir);
-
-    const auto projDir = guard.path() / "compiler";
-    const auto stdDir = guard.path() / "std";
-    std::string copyErr;
-    ASSERT_TRUE(copyDirExcludingCache(std::filesystem::path(STRIA_SOURCE_DIR) / "compiler", projDir, copyErr))
-        << copyErr;
-    ASSERT_TRUE(copyDirExcludingCache(std::filesystem::path(STRIA_SOURCE_DIR) / "std", stdDir, copyErr)) << copyErr;
-
-    const ProcResult res = runCommand({STRIA_BIN_PATH, "test", projDir.string()});
-    ASSERT_EQ(res.exitCode, 0) << "stderr:\n" << res.stderrText << "\nstdout:\n" << res.stdoutText;
-    EXPECT_TRUE(res.stderrText.empty()) << res.stderrText;
-    EXPECT_NE(res.stdoutText.find("PASS intern::"), std::string::npos) << res.stdoutText;
-    EXPECT_NE(res.stdoutText.find("PASS source::"), std::string::npos) << res.stdoutText;
-    EXPECT_NE(res.stdoutText.find("PASS diag::"), std::string::npos) << res.stdoutText;
-    EXPECT_NE(res.stdoutText.find("PASS lexer::"), std::string::npos) << res.stdoutText;
-    EXPECT_NE(res.stdoutText.find("PASS parser::"), std::string::npos) << res.stdoutText;
-    EXPECT_NE(res.stdoutText.find("PASS ast::"), std::string::npos) << res.stdoutText;
-    EXPECT_NE(res.stdoutText.find("PASS sys/os::"), std::string::npos) << res.stdoutText;
-    EXPECT_NE(res.stdoutText.find("PASS manifest::"), std::string::npos) << res.stdoutText;
-    EXPECT_NE(res.stdoutText.find("PASS modules::"), std::string::npos) << res.stdoutText;
-    EXPECT_NE(res.stdoutText.find("PASS types::"), std::string::npos) << res.stdoutText;
-    EXPECT_NE(res.stdoutText.find("PASS sema::"), std::string::npos) << res.stdoutText;
-    EXPECT_NE(res.stdoutText.find("PASS main::"), std::string::npos) << res.stdoutText;
-    EXPECT_NE(res.stdoutText.find("0 failed"), std::string::npos) << res.stdoutText;
-}
-
 TEST(SelfHostSemaTest, SelfChecksCompilerPackageAndRepoExamplesWithStrictC11AndAsan)
 {
     const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
-    const auto dir = StriaTest::makeUniqueTempDir("stria_selfhost_sema_check");
-    ASSERT_FALSE(dir.empty());
-    const StriaTest::TempDirGuard guard(dir);
-
-    const auto projDir = guard.path() / "compiler";
-    const auto stdDir = guard.path() / "std";
-    std::string copyErr;
-    ASSERT_TRUE(copyDirExcludingCache(std::filesystem::path(STRIA_SOURCE_DIR) / "compiler", projDir, copyErr))
-        << copyErr;
-    ASSERT_TRUE(copyDirExcludingCache(std::filesystem::path(STRIA_SOURCE_DIR) / "std", stdDir, copyErr)) << copyErr;
-
-    const auto cPath = guard.path() / "stria_selfhost.c";
-    const ProcResult emitRes = runCommand({STRIA_BIN_PATH, "emit-c", projDir.string(), "-o", cPath.string()});
-    ASSERT_EQ(emitRes.exitCode, 0) << emitRes.stderrText;
-    EXPECT_TRUE(emitRes.stderrText.empty()) << emitRes.stderrText;
-    ASSERT_TRUE(std::filesystem::exists(cPath));
 
     const auto root = std::filesystem::path(STRIA_SOURCE_DIR);
     const std::vector<std::filesystem::path> targets = {
-        projDir,
+        root / "compiler",
         root / "examples" / "hello.stria",
         root / "examples" / "particles.stria",
         root / "examples" / "containers_arena.stria",
@@ -291,14 +239,13 @@ TEST(SelfHostSemaTest, SelfChecksCompilerPackageAndRepoExamplesWithStrictC11AndA
     const auto compilers = StriaTest::detectCCompilers();
     ASSERT_FALSE(compilers.empty());
 
-    for (size_t i = 0; i < compilers.size(); ++i) {
-        const std::string& cc = compilers[i];
-        const auto binPath = guard.path() / ("stria_selfhost_" + std::to_string(i));
-        std::string buildErr;
-        if (!buildStandaloneProgram(cPath, cc, binPath, buildErr)) {
-            ADD_FAILURE() << cc << ":\n" << buildErr;
+    for (const std::string& cc : compilers) {
+        const auto selfHost = StriaTest::ensureSelfHostGen2(cc);
+        if (!selfHost.has_value()) {
+            ADD_FAILURE() << cc << ":\n" << selfHost.error();
             continue;
         }
+        const std::filesystem::path& binPath = selfHost->gen2;
 
         for (size_t ti = 0; ti < targets.size(); ++ti) {
             const ProcResult checkRes = runCommand({binPath.string(), "check", targets[ti].string(), "--json"});
@@ -330,22 +277,11 @@ TEST(SelfHostSemaTest, RejectsSemanticOwnershipCapabilityAndQuarantineErrors)
     ASSERT_FALSE(dir.empty());
     const StriaTest::TempDirGuard guard(dir);
 
-    const auto projDir = guard.path() / "compiler";
-    const auto stdDir = guard.path() / "std";
-    std::string copyErr;
-    ASSERT_TRUE(copyDirExcludingCache(std::filesystem::path(STRIA_SOURCE_DIR) / "compiler", projDir, copyErr))
-        << copyErr;
-    ASSERT_TRUE(copyDirExcludingCache(std::filesystem::path(STRIA_SOURCE_DIR) / "std", stdDir, copyErr)) << copyErr;
-
-    const auto cPath = guard.path() / "stria_selfhost.c";
-    const ProcResult emitRes = runCommand({STRIA_BIN_PATH, "emit-c", projDir.string(), "-o", cPath.string()});
-    ASSERT_EQ(emitRes.exitCode, 0) << emitRes.stderrText;
-
     const auto compilers = StriaTest::detectCCompilers();
     ASSERT_FALSE(compilers.empty());
-    const auto binPath = guard.path() / "stria_selfhost";
-    std::string buildErr;
-    ASSERT_TRUE(buildStandaloneProgram(cPath, compilers[0], binPath, buildErr)) << buildErr;
+    const auto selfHost = StriaTest::ensureSelfHostGen2(compilers[0]);
+    ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
+    const std::filesystem::path& binPath = selfHost->gen2;
 
     struct NegCase
     {

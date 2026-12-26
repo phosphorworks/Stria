@@ -103,23 +103,15 @@ TEST(SelfHostBootstrapTest, InlineUnitTestsPassCleanly)
 
 TEST(SelfHostBootstrapTest, FixedPointSelfCompilationMatchesByteForByte)
 {
-    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
+    const std::filesystem::path sourceRoot(STRIA_SOURCE_DIR);
+    const StriaTest::ScopedSetEnv pinStdDir("STRIA_STD_DIR", (sourceRoot / "std").string());
     const auto dir = StriaTest::makeUniqueTempDir("stria_selfhost_fixedpoint");
     ASSERT_FALSE(dir.empty());
     const StriaTest::TempDirGuard guard(dir);
 
     const auto projDir = guard.path() / "compiler";
-    const auto stdDir = guard.path() / "std";
     std::string copyErr;
-    ASSERT_TRUE(copyDirExcludingCache(std::filesystem::path(STRIA_SOURCE_DIR) / "compiler", projDir, copyErr))
-        << copyErr;
-    ASSERT_TRUE(copyDirExcludingCache(std::filesystem::path(STRIA_SOURCE_DIR) / "std", stdDir, copyErr)) << copyErr;
-
-    const auto bootC = guard.path() / "bootstrap.c";
-    const ProcResult bootEmit = runCommand({STRIA_BIN_PATH, "emit-c", projDir.string(), "-o", bootC.string()});
-    ASSERT_EQ(bootEmit.exitCode, 0) << bootEmit.stderrText;
-    EXPECT_TRUE(bootEmit.stderrText.empty()) << bootEmit.stderrText;
-    ASSERT_TRUE(std::filesystem::exists(bootC));
+    ASSERT_TRUE(copyDirExcludingCache(sourceRoot / "compiler", projDir, copyErr)) << copyErr;
 
     const auto compilers = StriaTest::detectCCompilers();
     ASSERT_FALSE(compilers.empty());
@@ -127,24 +119,19 @@ TEST(SelfHostBootstrapTest, FixedPointSelfCompilationMatchesByteForByte)
     std::string refGen1Bytes;
     for (size_t i = 0; i < compilers.size(); ++i) {
         const std::string& cc = compilers[i];
-        const auto gen1Bin = guard.path() / ("stria_gen1_" + std::to_string(i));
-        std::string buildErr;
-        if (!buildStandaloneProgram(bootC, cc, gen1Bin, buildErr)) {
-            ADD_FAILURE() << "gen1 build failed with " << cc << ":\n" << buildErr;
+        const auto selfHost = StriaTest::ensureSelfHostGen2(cc);
+        if (!selfHost.has_value()) {
+            ADD_FAILURE() << "self-host bootstrap failed with " << cc << ":\n" << selfHost.error();
             continue;
         }
+        const std::filesystem::path& gen1Bin = selfHost->gen1;
+        const std::filesystem::path& gen2Bin = selfHost->gen2;
 
         const auto gen1C = guard.path() / ("gen1_" + std::to_string(i) + ".c");
         const ProcResult gen1Emit = runCommand({gen1Bin.string(), "emit-c", projDir.string(), "-o", gen1C.string()});
         EXPECT_EQ(gen1Emit.exitCode, 0) << cc << " gen1 emit-c stderr:\n" << gen1Emit.stderrText;
         EXPECT_TRUE(gen1Emit.stderrText.empty()) << cc << " gen1 emit-c stderr:\n" << gen1Emit.stderrText;
         if (gen1Emit.exitCode != 0) {
-            continue;
-        }
-
-        const auto gen2Bin = guard.path() / ("stria_gen2_" + std::to_string(i));
-        if (!buildStandaloneProgram(gen1C, cc, gen2Bin, buildErr)) {
-            ADD_FAILURE() << "gen2 build failed with " << cc << ":\n" << buildErr;
             continue;
         }
 
