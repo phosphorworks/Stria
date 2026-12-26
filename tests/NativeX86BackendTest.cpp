@@ -21,41 +21,13 @@ namespace NativeX86BackendDetail {
 
 using StriaTest::ProcResult;
 using StriaTest::runCommand;
+using ScopedEnvValue = StriaTest::ScopedSetEnv;
 
 bool hasJsonDiagCode(std::string_view json, std::string_view code)
 {
     const std::string needle = "\"code\":\"" + std::string(code) + "\"";
     return json.find(needle) != std::string_view::npos;
 }
-
-class ScopedEnvValue
-{
-public:
-    ScopedEnvValue(const char* name, const char* value)
-        : m_name(name)
-    {
-        if (const char* cur = std::getenv(m_name.c_str()); cur != nullptr) {
-            m_hadPrev = true;
-            m_prevVal = cur;
-        }
-        ::setenv(m_name.c_str(), value, 1);
-    }
-    ~ScopedEnvValue()
-    {
-        if (m_hadPrev) {
-            ::setenv(m_name.c_str(), m_prevVal.c_str(), 1);
-        } else {
-            ::unsetenv(m_name.c_str());
-        }
-    }
-    ScopedEnvValue(const ScopedEnvValue&) = delete;
-    ScopedEnvValue& operator=(const ScopedEnvValue&) = delete;
-
-private:
-    std::string m_name;
-    std::string m_prevVal;
-    bool m_hadPrev = false;
-};
 
 #if defined(__linux__) && defined(__x86_64__)
 
@@ -135,17 +107,6 @@ void verifyStaticX86_64Elf64(const std::filesystem::path& exePath, std::string& 
     struct stat st{};
     ASSERT_EQ(::stat(exePath.c_str(), &st), 0);
     EXPECT_NE(st.st_mode & S_IXUSR, 0U) << "native output must be directly executable";
-}
-
-bool buildSelfHostGen2(const std::filesystem::path& workRoot, const std::filesystem::path& projDir,
-                       std::filesystem::path& gen2Out, std::string& errOut)
-{
-    const auto compilers = StriaTest::detectCCompilers();
-    if (compilers.empty()) {
-        errOut = "no host C compiler detected";
-        return false;
-    }
-    return StriaSelfHost::buildSelfHostGen2(workRoot, projDir, compilers[0], gen2Out, errOut);
 }
 
 #endif
@@ -306,16 +267,9 @@ TEST(NativeX86BackendTest, StandaloneNativeElf64ProgramsTrapsSyscallsAndDetermin
     ASSERT_FALSE(dir.empty());
     const StriaTest::TempDirGuard guard(dir);
 
-    const auto projDir = guard.path() / "compiler";
-    const auto stdDir = guard.path() / "std";
-    std::string copyErr;
-    ASSERT_TRUE(copyDirExcludingCache(std::filesystem::path(STRIA_SOURCE_DIR) / "compiler", projDir, copyErr))
-        << copyErr;
-    ASSERT_TRUE(copyDirExcludingCache(std::filesystem::path(STRIA_SOURCE_DIR) / "std", stdDir, copyErr)) << copyErr;
-
-    std::filesystem::path gen2Bin;
-    std::string buildErr;
-    ASSERT_TRUE(buildSelfHostGen2(guard.path(), projDir, gen2Bin, buildErr)) << buildErr;
+    const auto selfHost = StriaTest::ensureSelfHostGen2();
+    ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
+    const std::filesystem::path& gen2Bin = selfHost->gen2;
 
     // 1. Verify self-hosted compiler enforces all Sys quarantine and Sema checks.
     const auto selfCheckDir = guard.path() / "self_sys_checks";
@@ -858,9 +812,9 @@ TEST(NativeX86BackendTest, NativeSelfHostingFixedPointAndExamples)
     ASSERT_TRUE(copyDirExcludingCache(srcRoot / "compiler", projDir, copyErr)) << copyErr;
     ASSERT_TRUE(copyDirExcludingCache(srcRoot / "std", stdDir, copyErr)) << copyErr;
 
-    std::filesystem::path gen2Bin;
-    std::string buildErr;
-    ASSERT_TRUE(buildSelfHostGen2(guard.path(), projDir, gen2Bin, buildErr)) << buildErr;
+    const auto selfHost = StriaTest::ensureSelfHostGen2();
+    ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
+    const std::filesystem::path& gen2Bin = selfHost->gen2;
 
     const auto native1 = guard.path() / "stria_native1";
     const auto native2 = guard.path() / "stria_native2";
@@ -887,8 +841,10 @@ TEST(NativeX86BackendTest, NativeSelfHostingFixedPointAndExamples)
     ASSERT_NO_FATAL_FAILURE(verifyStaticX86_64Elf64(native1, bytes1));
     ASSERT_NO_FATAL_FAILURE(verifyStaticX86_64Elf64(native2, bytes2));
     ASSERT_NO_FATAL_FAILURE(verifyStaticX86_64Elf64(native3, bytes3));
+    EXPECT_EQ(bytes1.size(), bytes2.size());
+    EXPECT_EQ(bytes1, bytes2) << "stria_native1 and stria_native2 differ";
     EXPECT_EQ(bytes2.size(), bytes3.size());
-    EXPECT_EQ(bytes2, bytes3);
+    EXPECT_EQ(bytes2, bytes3) << "stria_native2 and stria_native3 differ";
 
     // Run native compiler self-check in JSON mode on its own sources.
     const ProcResult chk = runCommand({native2.string(), "check", "--json", projDir.string()});

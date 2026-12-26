@@ -198,34 +198,7 @@ void validateSpirvWithVulkan11(const std::vector<uint32_t>& words, const char* l
 
 #if defined(__linux__) && defined(__x86_64__)
 
-class ScopedEnvValue
-{
-public:
-    ScopedEnvValue(const char* name, const char* value)
-        : m_name(name)
-    {
-        if (const char* cur = std::getenv(m_name.c_str()); cur != nullptr) {
-            m_hadPrev = true;
-            m_prevVal = cur;
-        }
-        ::setenv(m_name.c_str(), value, 1);
-    }
-    ~ScopedEnvValue()
-    {
-        if (m_hadPrev) {
-            ::setenv(m_name.c_str(), m_prevVal.c_str(), 1);
-        } else {
-            ::unsetenv(m_name.c_str());
-        }
-    }
-    ScopedEnvValue(const ScopedEnvValue&) = delete;
-    ScopedEnvValue& operator=(const ScopedEnvValue&) = delete;
-
-private:
-    std::string m_name;
-    std::string m_prevVal;
-    bool m_hadPrev = false;
-};
+using ScopedEnvValue = StriaTest::ScopedSetEnv;
 
 // Counts actual stack-frame memory accesses ([rbp-disp]) while excluding lea address calculations.
 uint32_t countRbpMemoryAccesses(std::string_view disasm)
@@ -530,18 +503,9 @@ fn main() -> i32 {
     ASSERT_NO_FATAL_FAILURE(validateSpirvWithVulkan11(spv.words, "cpp_hoisted_loop_slice_len"));
 
 #if defined(__linux__) && defined(__x86_64__)
-    const auto srcRoot = std::filesystem::path(STRIA_SOURCE_DIR);
-    const auto projDir = guard.path() / "compiler";
-    const auto stdDir = guard.path() / "std";
-    std::string copyErr;
-    ASSERT_TRUE(StriaSelfHost::copyDirExcludingCache(srcRoot / "compiler", projDir, copyErr)) << copyErr;
-    ASSERT_TRUE(StriaSelfHost::copyDirExcludingCache(srcRoot / "std", stdDir, copyErr)) << copyErr;
-
-    const auto compilers = StriaTest::detectCCompilers();
-    ASSERT_FALSE(compilers.empty());
-    std::filesystem::path gen2Bin;
-    std::string buildErr;
-    ASSERT_TRUE(StriaSelfHost::buildSelfHostGen2(guard.path(), projDir, compilers[0], gen2Bin, buildErr)) << buildErr;
+    const auto selfHost = StriaTest::ensureSelfHostGen2();
+    ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
+    const std::filesystem::path& gen2Bin = selfHost->gen2;
 
     const auto kernelPath = guard.path() / "hoist_kernel.stria";
     const auto emittedCPath = guard.path() / "hoist_kernel.c";
@@ -574,41 +538,11 @@ TEST(NativeOptimizerTest, NativeVsC11ParityTortureAndRegallocVerification)
     ASSERT_FALSE(dir.empty());
     const StriaTest::TempDirGuard guard(dir);
 
-    const auto srcRoot = std::filesystem::path(STRIA_SOURCE_DIR);
-    const auto projDir = guard.path() / "compiler";
-    const auto stdDir = guard.path() / "std";
-    std::string copyErr;
-    ASSERT_TRUE(StriaSelfHost::copyDirExcludingCache(srcRoot / "compiler", projDir, copyErr)) << copyErr;
-    ASSERT_TRUE(StriaSelfHost::copyDirExcludingCache(srcRoot / "std", stdDir, copyErr)) << copyErr;
-
     const auto compilers = StriaTest::detectCCompilers();
     ASSERT_FALSE(compilers.empty());
-    std::filesystem::path gen2Bin;
-    std::string buildErr;
-    ASSERT_TRUE(StriaSelfHost::buildSelfHostGen2(guard.path(), projDir, compilers[0], gen2Bin, buildErr)) << buildErr;
-
-    // Verify that stria_native1, stria_native2, and stria_native3 match byte-for-byte with an empty PATH.
-    const auto native1 = guard.path() / "stria_native1";
-    const auto native2 = guard.path() / "stria_native2";
-    const auto native3 = guard.path() / "stria_native3";
-    {
-        const ScopedEnvValue emptyPath("PATH", "");
-        const ProcResult r1 = runCommand({gen2Bin.string(), "build-native", projDir.string(), "-o", native1.string()});
-        ASSERT_EQ(r1.exitCode, 0) << "stria_native1 failed:\n" << r1.stderrText;
-        const ProcResult r2 = runCommand({native1.string(), "build-native", projDir.string(), "-o", native2.string()});
-        ASSERT_EQ(r2.exitCode, 0) << "stria_native2 failed:\n" << r2.stderrText;
-        const ProcResult r3 = runCommand({native2.string(), "build-native", projDir.string(), "-o", native3.string()});
-        ASSERT_EQ(r3.exitCode, 0) << "stria_native3 failed:\n" << r3.stderrText;
-    }
-
-    std::string bytes1;
-    std::string bytes2;
-    std::string bytes3;
-    ASSERT_TRUE(StriaSelfHost::readFileBytes(native1, bytes1));
-    ASSERT_TRUE(StriaSelfHost::readFileBytes(native2, bytes2));
-    ASSERT_TRUE(StriaSelfHost::readFileBytes(native3, bytes3));
-    EXPECT_EQ(bytes1, bytes2) << "stria_native1 and stria_native2 differ";
-    EXPECT_EQ(bytes2, bytes3) << "stria_native2 and stria_native3 differ";
+    const auto selfHost = StriaTest::ensureSelfHostNative(compilers[0]);
+    ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
+    const std::filesystem::path& native2 = selfHost->native;
 
     // Comprehensive native-vs-C11 parity torture program.
     constexpr std::string_view kTortureSrc = R"(
