@@ -142,6 +142,8 @@ TokenKind classifyKeyword(std::string_view s)
             return TokenKind::KwTrue;
         if (s == "race")
             return TokenKind::KwRace;
+        if (s == "impl")
+            return TokenKind::KwImpl;
         return TokenKind::Ident;
     case 5:
         if (s == "table")
@@ -168,6 +170,8 @@ TokenKind classifyKeyword(std::string_view s)
             return TokenKind::KwCatch;
         if (s == "false")
             return TokenKind::KwFalse;
+        if (s == "trait")
+            return TokenKind::KwTrait;
         return TokenKind::Ident;
     case 6:
         if (s == "module")
@@ -375,6 +379,10 @@ const char* tokenKindName(TokenKind kind)
         return "'cap'";
     case TokenKind::KwCapset:
         return "'capset'";
+    case TokenKind::KwTrait:
+        return "'trait'";
+    case TokenKind::KwImpl:
+        return "'impl'";
     case TokenKind::KwConst:
         return "'const'";
     case TokenKind::KwTest:

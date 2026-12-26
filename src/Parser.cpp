@@ -414,14 +414,6 @@ private:
             flagBits |= kFlagPub;
         }
 
-        if (checkIdentText("impl")) {
-            emitPrior("E_PRIOR_TRAIT_IMPL", curSpan(), "Stria has no 'impl' blocks or traits",
-                      "define plain module functions `fn op(inout x: T)` in the type's defining module",
-                      "replace 'impl' block with plain module functions");
-            advance();
-            skipBalancedBraces();
-            return m_ast.add(NodeKind::ErrorNode, mergeSpans(start, prevSpan()));
-        }
         if (checkIdentText("async") && checkNext(TokenKind::KwFn)) {
             emitPrior("E_PRIOR_ASYNC", curSpan(), "Stria has no 'async fn'",
                       "use structured concurrency (`scope |s|` / `Table.par_each`) and channels",
@@ -479,6 +471,10 @@ private:
             return parseCapDecl(flagBits, attrs);
         case TokenKind::KwCapset:
             return parseCapsetDecl(flagBits, attrs);
+        case TokenKind::KwTrait:
+            return parseTraitDecl(flagBits, attrs);
+        case TokenKind::KwImpl:
+            return parseImplDecl(flagBits, attrs);
         case TokenKind::KwConst:
             return parseConstDecl(flagBits);
         case TokenKind::KwTest:
@@ -493,25 +489,6 @@ private:
                   std::string("expected top-level declaration, found ") + tokenKindName(peek()));
         advance();
         return m_ast.add(NodeKind::ErrorNode, mergeSpans(start, prevSpan()));
-    }
-
-    void skipBalancedBraces()
-    {
-        while (!atEof() && !check(TokenKind::LBrace)) {
-            advance();
-        }
-        if (!match(TokenKind::LBrace)) {
-            return;
-        }
-        uint32_t depth = 1;
-        while (!atEof() && depth > 0) {
-            if (check(TokenKind::LBrace)) {
-                ++depth;
-            } else if (check(TokenKind::RBrace)) {
-                --depth;
-            }
-            advance();
-        }
     }
 
     std::vector<NodeId> parseGenParams()
@@ -543,8 +520,8 @@ private:
                 const SymId name = expectIdent("as generic parameter name");
                 if (match(TokenKind::Colon)) {
                     do {
-                        const Span bStart = curSpan();
-                        const SymId bName = expectIdent("as generic bound");
+                        Span bStart{};
+                        const SymId bName = parseQualifiedPath(bStart);
                         if (bName == kInvalidSym) {
                             break;
                         }
@@ -835,6 +812,73 @@ private:
         } while (match(TokenKind::Comma));
         const NodeList list = m_ast.addList(members);
         return m_ast.add(NodeKind::CapsetDecl, mergeSpans(start, prevSpan()), name, flagBits, list.start, list.count);
+    }
+
+    NodeId parseTraitDecl(uint32_t flagBits, const std::vector<NodeId>& attrs)
+    {
+        const Span start = curSpan();
+        expect(TokenKind::KwTrait, "at trait declaration");
+        const SymId name = expectIdent("as trait name");
+        std::vector<NodeId> items = attrs;
+        if (expect(TokenKind::LBrace, "opening trait body")) {
+            while (!check(TokenKind::RBrace) && !atEof()) {
+                const auto mAttrs = parseAttrs();
+                uint32_t mFlags = 0;
+                if (match(TokenKind::KwPub)) {
+                    mFlags |= kFlagPub;
+                }
+                if (check(TokenKind::KwFn)) {
+                    items.push_back(parseFnDecl(mFlags, false, mAttrs));
+                } else {
+                    errorHere("E_PARSE_EXPECTED_FN", "expected method signature inside 'trait'");
+                    if (!check(TokenKind::RBrace) && !atEof()) {
+                        advance();
+                    }
+                }
+            }
+            expect(TokenKind::RBrace, "closing trait body");
+        }
+        const NodeList list = m_ast.addList(items);
+        return m_ast.add(NodeKind::TraitDecl, mergeSpans(start, prevSpan()), name, flagBits, list.start, list.count);
+    }
+
+    NodeId parseImplDecl(uint32_t flagBits, const std::vector<NodeId>& attrs)
+    {
+        const Span start = curSpan();
+        expect(TokenKind::KwImpl, "at impl declaration");
+        std::vector<NodeId> items = attrs;
+        const auto genParams = parseGenParams();
+        items.insert(items.end(), genParams.begin(), genParams.end());
+
+        const NodeId firstType = parseType(false);
+        NodeId traitNode = kInvalidNode;
+        NodeId targetType = firstType;
+        if (match(TokenKind::KwFor)) {
+            traitNode = firstType;
+            targetType = parseType(false);
+        }
+
+        if (expect(TokenKind::LBrace, "opening impl body")) {
+            while (!check(TokenKind::RBrace) && !atEof()) {
+                const auto mAttrs = parseAttrs();
+                uint32_t mFlags = 0;
+                if (match(TokenKind::KwPub)) {
+                    mFlags |= kFlagPub;
+                }
+                if (check(TokenKind::KwFn)) {
+                    items.push_back(parseFnDecl(mFlags, true, mAttrs));
+                } else {
+                    errorHere("E_PARSE_EXPECTED_FN", "expected method declaration inside 'impl'");
+                    if (!check(TokenKind::RBrace) && !atEof()) {
+                        advance();
+                    }
+                }
+            }
+            expect(TokenKind::RBrace, "closing impl body");
+        }
+        const NodeList list = m_ast.addList(items);
+        return m_ast.add(NodeKind::ImplDecl, mergeSpans(start, prevSpan()), kInvalidSym, flagBits, list.start,
+                         list.count, targetType, traitNode);
     }
 
     NodeId parseConstDecl(uint32_t flagBits)

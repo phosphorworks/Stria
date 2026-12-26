@@ -80,9 +80,16 @@ TEST(StdCoreFoundationsTest, NewStdModulesPassStriaTest)
     };
     for (const char* mod : portableModules) {
         SCOPED_TRACE(mod);
-        const ProcResult res = runCommand({STRIA_BIN_PATH, "test", (stdDir / mod).string(), "--no-tests=error"});
+        std::string stem(mod);
+        if (stem.size() > 6 && stem.compare(stem.size() - 6, 6, ".stria") == 0) {
+            stem.resize(stem.size() - 6);
+        }
+        const std::string modFilter = "std/" + stem + "::";
+        const ProcResult res =
+            runCommand({STRIA_BIN_PATH, "test", (stdDir / mod).string(), "--filter", modFilter, "--no-tests=error"});
         EXPECT_EQ(res.exitCode, 0) << "stdout:\n" << res.stdoutText << "\nstderr:\n" << res.stderrText;
         EXPECT_TRUE(res.stderrText.empty()) << res.stderrText;
+        EXPECT_NE(res.stdoutText.find("PASS " + modFilter), std::string::npos) << res.stdoutText;
         EXPECT_NE(res.stdoutText.find("test result: ok."), std::string::npos) << res.stdoutText;
         EXPECT_NE(res.stdoutText.find("0 failed"), std::string::npos) << res.stdoutText;
     }
@@ -91,9 +98,16 @@ TEST(StdCoreFoundationsTest, NewStdModulesPassStriaTest)
     const char* linuxModules[] = {"os/linux.stria", "rand/entropy.stria"};
     for (const char* mod : linuxModules) {
         SCOPED_TRACE(mod);
-        const ProcResult res = runCommand({STRIA_BIN_PATH, "test", (stdDir / mod).string(), "--no-tests=error"});
+        std::string stem(mod);
+        if (stem.size() > 6 && stem.compare(stem.size() - 6, 6, ".stria") == 0) {
+            stem.resize(stem.size() - 6);
+        }
+        const std::string modFilter = "std/" + stem + "::";
+        const ProcResult res =
+            runCommand({STRIA_BIN_PATH, "test", (stdDir / mod).string(), "--filter", modFilter, "--no-tests=error"});
         EXPECT_EQ(res.exitCode, 0) << "stdout:\n" << res.stdoutText << "\nstderr:\n" << res.stderrText;
         EXPECT_TRUE(res.stderrText.empty()) << res.stderrText;
+        EXPECT_NE(res.stdoutText.find("PASS " + modFilter), std::string::npos) << res.stdoutText;
         EXPECT_NE(res.stdoutText.find("test result: ok."), std::string::npos) << res.stdoutText;
         EXPECT_NE(res.stdoutText.find("0 failed"), std::string::npos) << res.stdoutText;
     }

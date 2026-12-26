@@ -512,6 +512,10 @@ private:
             return "stria_m" + std::to_string(fn.moduleId) + "_gfn_" + std::to_string(fnIdx) + "_"
                 + std::string(m_strings.view(fn.name));
         }
+        if (fn.isImplMethod) {
+            return "stria_m" + std::to_string(fn.moduleId) + "_ifn_" + std::to_string(fnIdx) + "_"
+                + std::string(m_strings.view(fn.name));
+        }
         return "stria_m" + std::to_string(fn.moduleId) + "_fn_" + std::string(m_strings.view(fn.name));
     }
 
@@ -5270,8 +5274,8 @@ private:
 
     bool isCApiFnEligible(const FnDeclInfo& fn, const std::unordered_set<TypeId>& exportedSet) const
     {
-        if (fn.moduleId != m_sema.entryModuleId || !fn.isPub || !fn.hasBody || fn.isGenericInst || fn.isExternC
-            || fn.isKernel || fn.errorType != kErrorType) {
+        if (fn.moduleId != m_sema.entryModuleId || !fn.isPub || !fn.hasBody || fn.isGenericInst || fn.isImplMethod
+            || fn.isExternC || fn.isKernel || fn.errorType != kErrorType) {
             return false;
         }
         for (CapId cid : fn.needsCaps) {
@@ -5455,8 +5459,8 @@ private:
         for (uint32_t fnIdx = 0; fnIdx < m_sema.fns.size(); ++fnIdx) {
             const auto& fn = m_sema.fns[fnIdx];
             if (!isCApiFnEligible(fn, exportedSet)) {
-                if (fn.moduleId == m_sema.entryModuleId && fn.isPub && fn.hasBody && !fn.isGenericInst && !fn.isExternC
-                    && !fn.isKernel) {
+                if (fn.moduleId == m_sema.entryModuleId && fn.isPub && fn.hasBody && !fn.isGenericInst
+                    && !fn.isImplMethod && !fn.isExternC && !fn.isKernel) {
                     Diagnostic w;
                     w.code = "W_CLIB_SKIPPED_FN";
                     w.severity = Severity::Warning;

@@ -101,6 +101,10 @@ const char* nodeKindName(NodeKind kind)
         return "CapDecl";
     case NodeKind::CapsetDecl:
         return "CapsetDecl";
+    case NodeKind::TraitDecl:
+        return "TraitDecl";
+    case NodeKind::ImplDecl:
+        return "ImplDecl";
     case NodeKind::ConstDecl:
         return "ConstDecl";
     case NodeKind::TestDecl:
@@ -293,6 +297,7 @@ void dumpNode(const AstPool& ast, NodeId id, const StringPool& strings, std::ost
     case NodeKind::OverlayDecl:
     case NodeKind::CapDecl:
     case NodeKind::CapsetDecl:
+    case NodeKind::TraitDecl:
     case NodeKind::Attr:
     case NodeKind::Variant:
     case NodeKind::StructDecl:
@@ -301,6 +306,7 @@ void dumpNode(const AstPool& ast, NodeId id, const StringPool& strings, std::ost
         dumpList(ast.a[id], ast.b[id]);
         break;
     case NodeKind::FnDecl:
+    case NodeKind::ImplDecl:
         dumpList(ast.a[id], ast.b[id]);
         dumpNode(ast, ast.c[id], strings, out, depth + 1);
         dumpNode(ast, ast.d[id], strings, out, depth + 1);
@@ -446,6 +452,7 @@ NodeId cloneSubtree(AstPool& ast, NodeId root)
     case NodeKind::OverlayDecl:
     case NodeKind::CapDecl:
     case NodeKind::CapsetDecl:
+    case NodeKind::TraitDecl:
     case NodeKind::Attr:
     case NodeKind::Variant:
     case NodeKind::StructDecl:
@@ -458,6 +465,7 @@ NodeId cloneSubtree(AstPool& ast, NodeId root)
         break;
     }
     case NodeKind::FnDecl:
+    case NodeKind::ImplDecl:
     case NodeKind::LambdaExpr: {
         const NodeList nl = cloneList(fa, fb);
         fa = nl.start;

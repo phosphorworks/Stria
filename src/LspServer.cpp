@@ -575,6 +575,8 @@ int nodePriority(NodeKind k)
     case NodeKind::TypeDecl:
     case NodeKind::CapDecl:
     case NodeKind::CapsetDecl:
+    case NodeKind::TraitDecl:
+    case NodeKind::ImplDecl:
     case NodeKind::ConstDecl:
     case NodeKind::VarStmt:
     case NodeKind::LetStmt:
@@ -1220,6 +1222,18 @@ private:
             }
         }
 
+        if (kind == NodeKind::TraitDecl) {
+            for (const auto& tr : doc.sema.traits) {
+                if (tr.declNode == nid) {
+                    const Span nameSp = declNameSpan(doc, nid, tr.nameStr);
+                    setMarkdown((tr.isPub ? "pub trait " : "trait ") + tr.nameStr, nameSp);
+                    out.defSpan = nameSp;
+                    out.hasDef = (nameSp.file != kInvalidFile);
+                    return out;
+                }
+            }
+        }
+
         if (kind == NodeKind::ConstDecl) {
             for (const auto& ci : doc.sema.consts) {
                 if (ci.declNode == nid) {
@@ -1485,6 +1499,29 @@ private:
                 if (doc.ast.names[decl] != kInvalidSym) {
                     name = std::string(doc.strings.view(doc.ast.names[decl]));
                 }
+            } else if (dk == NodeKind::TraitDecl) {
+                lspKind = 11; // Interface
+                if (doc.ast.names[decl] != kInvalidSym) {
+                    name = std::string(doc.strings.view(doc.ast.names[decl]));
+                }
+                hasChildren = true;
+                childKind = NodeKind::FnDecl;
+                childLspKind = 6; // Method
+            } else if (dk == NodeKind::ImplDecl) {
+                lspKind = 23; // Struct
+                const NodeId targetNode = doc.ast.c[decl];
+                const NodeId traitNode = doc.ast.d[decl];
+                const std::string targetName = (targetNode != kInvalidNode && doc.ast.names[targetNode] != kInvalidSym)
+                    ? std::string(doc.strings.view(doc.ast.names[targetNode]))
+                    : std::string("type");
+                if (traitNode != kInvalidNode && doc.ast.names[traitNode] != kInvalidSym) {
+                    name = "impl " + std::string(doc.strings.view(doc.ast.names[traitNode])) + " for " + targetName;
+                } else {
+                    name = "impl " + targetName;
+                }
+                hasChildren = true;
+                childKind = NodeKind::FnDecl;
+                childLspKind = 6; // Method
             } else if (dk == NodeKind::ConstDecl) {
                 lspKind = 14; // Constant
                 if (doc.ast.names[decl] != kInvalidSym) {
@@ -1636,7 +1673,7 @@ private:
                     if (doc.strings.view(imp.alias) == dotBase) {
                         const uint32_t tgtMod = imp.targetModuleId;
                         for (const auto& fn : doc.sema.fns) {
-                            if (fn.moduleId == tgtMod && fn.isPub && !fn.isGenericInst) {
+                            if (fn.moduleId == tgtMod && fn.isPub && !fn.isGenericInst && !fn.isImplMethod) {
                                 addItem(std::string(doc.strings.view(fn.name)), 3,
                                         formatFnSig(fn, doc.sema, doc.strings));
                             }
@@ -1722,7 +1759,8 @@ private:
                         }
                     }
                     for (const auto& fn : doc.sema.fns) {
-                        if (fn.moduleId == doc.targetModuleId && !fn.isGenericInst && fn.name != kInvalidSym) {
+                        if (fn.moduleId == doc.targetModuleId && !fn.isGenericInst && !fn.isImplMethod
+                            && fn.name != kInvalidSym) {
                             addItem(std::string(doc.strings.view(fn.name)), 3, formatFnSig(fn, doc.sema, doc.strings));
                         }
                     }
