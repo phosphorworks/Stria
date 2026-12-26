@@ -1,0 +1,334 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+module std/compress/gzip
+
+import std/compress/deflate as deflate
+import std/encoding/bin as bin
+import std/hash/crc32 as crc32
+
+const GZIP_ID1: u8 = 0x1Fu8
+const GZIP_ID2: u8 = 0x8Bu8
+const GZIP_CM_DEFLATE: u8 = 0x08u8
+const FLG_FHCRC: u8 = 0x02u8
+const FLG_FEXTRA: u8 = 0x04u8
+const FLG_FNAME: u8 = 0x08u8
+const FLG_FCOMMENT: u8 = 0x10u8
+const FLG_RESERVED: u8 = 0xE0u8
+
+pub enum GzipError {
+    InvalidHeader,
+    UnsupportedMethod,
+    InvalidFlags,
+    UnexpectedEof,
+    Crc32Mismatch,
+    SizeMismatch,
+    DeflateFailed,
+    OutputLimitExceeded,
+}
+
+fn push_u32_le(inout out: Vec[u8], v: u32) needs Alloc {
+    Vec.push(inout out, u8.trunc(v & 0xFFu32))
+    Vec.push(inout out, u8.trunc((v >> 8u32) & 0xFFu32))
+    Vec.push(inout out, u8.trunc((v >> 16u32) & 0xFFu32))
+    Vec.push(inout out, u8.trunc((v >> 24u32) & 0xFFu32))
+}
+
+// Compresses bytes into a single RFC 1952 gzip member.
+pub fn compress(data: view [u8]) -> Vec[u8] needs Alloc {
+    let deflated = deflate.deflate(data)
+    let crc = crc32.ieee(data)
+    let isize = u32.trunc(Slice.len(data))
+    var out = Vec.[u8].with_capacity(10usize + Vec.len(deflated) + 8usize)
+    Vec.push(inout out, GZIP_ID1)
+    Vec.push(inout out, GZIP_ID2)
+    Vec.push(inout out, GZIP_CM_DEFLATE)
+    Vec.push(inout out, 0x00u8)
+    Vec.push(inout out, 0x00u8)
+    Vec.push(inout out, 0x00u8)
+    Vec.push(inout out, 0x00u8)
+    Vec.push(inout out, 0x00u8)
+    Vec.push(inout out, 0x00u8)
+    Vec.push(inout out, 0xFFu8)
+    Vec.extend_from_slice(inout out, Vec.as_slice(deflated))
+    push_u32_le(inout out, crc)
+    push_u32_le(inout out, isize)
+    move out
+}
+
+fn map_deflate_err(e: deflate.DeflateError) -> GzipError {
+    match e {
+        .OutputLimitExceeded => GzipError.OutputLimitExceeded,
+        .UnexpectedEof => GzipError.UnexpectedEof,
+        _ => GzipError.DeflateFailed,
+    }
+}
+
+fn skip_cstr(data: view [u8], inout pos: usize) fails GzipError {
+    let n = Slice.len(data)
+    loop {
+        if pos >= n {
+            fail GzipError.UnexpectedEof
+        }
+        let b = data[pos]
+        pos = pos + 1usize
+        if b == 0u8 {
+            return
+        }
+    }
+}
+
+// Decompresses one or more concatenated RFC 1952 gzip members up to max_out bytes.
+pub fn decompress_limited(data: view [u8], max_out: usize) -> Vec[u8] needs Alloc fails GzipError {
+    let n = Slice.len(data)
+    if n == 0usize {
+        fail GzipError.UnexpectedEof
+    }
+    var out = Vec.[u8].new()
+    var pos: usize = 0usize
+
+    loop {
+        if pos >= n {
+            break
+        }
+        let member_start = pos
+        if (n - pos) < 10usize {
+            fail GzipError.UnexpectedEof
+        }
+        if (data[pos] != GZIP_ID1) or (data[pos + 1usize] != GZIP_ID2) {
+            fail GzipError.InvalidHeader
+        }
+        if data[pos + 2usize] != GZIP_CM_DEFLATE {
+            fail GzipError.UnsupportedMethod
+        }
+        let flg = data[pos + 3usize]
+        if (flg & FLG_RESERVED) != 0u8 {
+            fail GzipError.InvalidFlags
+        }
+        pos = pos + 10usize
+
+        if (flg & FLG_FEXTRA) != 0u8 {
+            if (n - pos) < 2usize {
+                fail GzipError.UnexpectedEof
+            }
+            let xlen = usize.from(bin.read_u16_le(data, pos))
+            pos = pos + 2usize
+            if (n - pos) < xlen {
+                fail GzipError.UnexpectedEof
+            }
+            pos = pos + xlen
+        }
+        if (flg & FLG_FNAME) != 0u8 {
+            skip_cstr(data, inout pos)?
+        }
+        if (flg & FLG_FCOMMENT) != 0u8 {
+            skip_cstr(data, inout pos)?
+        }
+        if (flg & FLG_FHCRC) != 0u8 {
+            if (n - pos) < 2usize {
+                fail GzipError.UnexpectedEof
+            }
+            let hdr_crc = crc32.ieee(Slice.sub(data, member_start, pos)) & 0xFFFFu32
+            let want_hcrc = u32.from(bin.read_u16_le(data, pos))
+            pos = pos + 2usize
+            if hdr_crc != want_hcrc {
+                fail GzipError.Crc32Mismatch
+            }
+        }
+
+        let rem_out = max_out - Vec.len(out)
+        let body = Slice.sub(data, pos, n)
+        var member_out = Vec.[u8].new()
+        let consumed = (deflate.inflate_into_limited(body, inout member_out, rem_out) catch |e| {
+            fail map_deflate_err(e)
+        })
+        pos = pos + consumed
+
+        if (n - pos) < 8usize {
+            fail GzipError.UnexpectedEof
+        }
+        let want_crc = bin.read_u32_le(data, pos)
+        let want_isize = bin.read_u32_le(data, pos + 4usize)
+        pos = pos + 8usize
+
+        let got_crc = crc32.ieee(Vec.as_slice(member_out))
+        if got_crc != want_crc {
+            fail GzipError.Crc32Mismatch
+        }
+        let got_isize = u32.trunc(Vec.len(member_out))
+        if got_isize != want_isize {
+            fail GzipError.SizeMismatch
+        }
+        Vec.extend_from_slice(inout out, Vec.as_slice(member_out))
+    }
+
+    move out
+}
+
+// Decompresses one or more concatenated RFC 1952 gzip members with the default 64 MiB limit.
+pub fn decompress(data: view [u8]) -> Vec[u8] needs Alloc fails GzipError {
+    decompress_limited(data, deflate.DEFAULT_MAX_OUTPUT)?
+}
+
+fn bytes_eq(a: view [u8], b: view [u8]) -> bool {
+    let n = Slice.len(a)
+    if n != Slice.len(b) {
+        return false
+    }
+    for i in 0usize..n {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+test "gzip round-trip header flags concatenated members and error checks" {
+    // Round-trip empty and repetitive payloads.
+    let g_empty = compress("")
+    let d_empty = decompress(Vec.as_slice(g_empty)) catch |_| {
+        assert(false)
+        Vec.[u8].new()
+    }
+    assert(Vec.len(d_empty) == 0usize)
+
+    var rep = Vec.[u8].with_capacity(2048usize)
+    for _ in 0usize..64usize {
+        Vec.extend_from_slice(inout rep, "gzip payload compression check! ")
+    }
+    let g_rep = compress(Vec.as_slice(rep))
+    assert(Vec.len(g_rep) < 200usize)
+    let d_rep = decompress(Vec.as_slice(g_rep)) catch |_| {
+        assert(false)
+        Vec.[u8].new()
+    }
+    assert(bytes_eq(Vec.as_slice(d_rep), Vec.as_slice(rep)))
+
+    // Real RFC 1952 gzip member with FHCRC + FNAME ("hello.txt") + FCOMMENT ("stria test").
+    let gz_vec: [u8; 92] = [
+        31u8, 139u8, 8u8, 26u8, 0u8, 0u8, 0u8, 0u8, 0u8, 3u8, 104u8, 101u8, 108u8, 108u8, 111u8,
+        46u8, 116u8, 120u8, 116u8, 0u8, 115u8, 116u8, 114u8, 105u8, 97u8, 32u8, 116u8, 101u8, 115u8,
+        116u8, 0u8, 250u8, 62u8, 243u8, 72u8, 205u8, 201u8, 201u8, 87u8, 72u8, 43u8, 202u8, 207u8,
+        85u8, 8u8, 114u8, 115u8, 86u8, 48u8, 180u8, 52u8, 53u8, 82u8, 72u8, 175u8, 202u8, 44u8, 80u8,
+        40u8, 207u8, 44u8, 201u8, 80u8, 112u8, 243u8, 115u8, 244u8, 117u8, 85u8, 72u8, 204u8, 75u8,
+        81u8, 112u8, 115u8, 246u8, 247u8, 245u8, 117u8, 245u8, 11u8, 81u8, 4u8, 0u8, 92u8, 113u8,
+        212u8, 102u8, 49u8, 0u8, 0u8, 0u8,
+    ]
+    let d_vec = decompress(Slice.as_view(gz_vec)) catch |_| {
+        assert(false)
+        Vec.[u8].new()
+    }
+    assert(bytes_eq(Vec.as_slice(d_vec), "Hello from RFC 1952 gzip with FNAME and FCOMMENT!"))
+
+    // Concatenated gzip members.
+    let m1 = compress("part-one:")
+    let m2 = compress("part-two")
+    var concat = Vec.[u8].with_capacity(Vec.len(m1) + Vec.len(m2))
+    Vec.extend_from_slice(inout concat, Vec.as_slice(m1))
+    Vec.extend_from_slice(inout concat, Vec.as_slice(m2))
+    let d_concat = decompress(Vec.as_slice(concat)) catch |_| {
+        assert(false)
+        Vec.[u8].new()
+    }
+    assert(bytes_eq(Vec.as_slice(d_concat), "part-one:part-two"))
+
+    // CRC32 mismatch check.
+    var bad_crc = Vec.[u8].new()
+    Vec.extend_from_slice(inout bad_crc, Vec.as_slice(m1))
+    let blen = Vec.len(bad_crc)
+    bad_crc[blen - 8usize] = bad_crc[blen - 8usize] ^ 0xFFu8
+    var saw_crc = false
+    let _ = decompress(Vec.as_slice(bad_crc)) catch |e| {
+        match e {
+            .Crc32Mismatch => { saw_crc = true },
+            _ => assert(false),
+        }
+        Vec.[u8].new()
+    }
+    assert(saw_crc)
+
+    // ISIZE mismatch check.
+    var bad_size = Vec.[u8].new()
+    Vec.extend_from_slice(inout bad_size, Vec.as_slice(m1))
+    bad_size[blen - 1usize] = bad_size[blen - 1usize] ^ 1u8
+    var saw_size = false
+    let _ = decompress(Vec.as_slice(bad_size)) catch |e| {
+        match e {
+            .SizeMismatch => { saw_size = true },
+            _ => assert(false),
+        }
+        Vec.[u8].new()
+    }
+    assert(saw_size)
+
+    // Reserved flag rejection.
+    var bad_flg = Vec.[u8].new()
+    Vec.extend_from_slice(inout bad_flg, Vec.as_slice(m1))
+    bad_flg[3usize] = 0x20u8
+    var saw_flg = false
+    let _ = decompress(Vec.as_slice(bad_flg)) catch |e| {
+        match e {
+            .InvalidFlags => { saw_flg = true },
+            _ => assert(false),
+        }
+        Vec.[u8].new()
+    }
+    assert(saw_flg)
+
+    // OutputLimitExceeded check (single member and cumulative across concatenated members).
+    var saw_lim = false
+    let _ = decompress_limited(Vec.as_slice(concat), 8usize) catch |e| {
+        match e {
+            .OutputLimitExceeded => { saw_lim = true },
+            _ => assert(false),
+        }
+        Vec.[u8].new()
+    }
+    assert(saw_lim)
+
+    var saw_cum_lim = false
+    let _ = decompress_limited(Vec.as_slice(concat), 12usize) catch |e| {
+        match e {
+            .OutputLimitExceeded => { saw_cum_lim = true },
+            _ => assert(false),
+        }
+        Vec.[u8].new()
+    }
+    assert(saw_cum_lim)
+
+    // Trailing garbage after a valid gzip member is rejected.
+    var trailing_bad = Vec.[u8].new()
+    Vec.extend_from_slice(inout trailing_bad, Vec.as_slice(m1))
+    Vec.extend_from_slice(inout trailing_bad, "0123456789")
+    var saw_trail_hdr = false
+    let _ = decompress(Vec.as_slice(trailing_bad)) catch |e| {
+        match e {
+            .InvalidHeader => { saw_trail_hdr = true },
+            _ => assert(false),
+        }
+        Vec.[u8].new()
+    }
+    assert(saw_trail_hdr)
+
+    // FEXTRA optional header field handling.
+    var with_extra = Vec.[u8].new()
+    Vec.push(inout with_extra, GZIP_ID1)
+    Vec.push(inout with_extra, GZIP_ID2)
+    Vec.push(inout with_extra, GZIP_CM_DEFLATE)
+    Vec.push(inout with_extra, FLG_FEXTRA)
+    for _ in 0usize..6usize {
+        Vec.push(inout with_extra, 0u8)
+    }
+    Vec.push(inout with_extra, 4u8)
+    Vec.push(inout with_extra, 0u8)
+    Vec.extend_from_slice(inout with_extra, "XTRA")
+    let raw_ex = deflate.deflate("extra-ok")
+    Vec.extend_from_slice(inout with_extra, Vec.as_slice(raw_ex))
+    push_u32_le(inout with_extra, crc32.ieee("extra-ok"))
+    push_u32_le(inout with_extra, 8u32)
+    let d_extra = decompress(Vec.as_slice(with_extra)) catch |_| {
+        assert(false)
+        Vec.[u8].new()
+    }
+    assert(bytes_eq(Vec.as_slice(d_extra), "extra-ok"))
+}
