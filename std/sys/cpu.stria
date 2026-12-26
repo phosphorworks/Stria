@@ -1,0 +1,214 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+module std/sys/cpu
+
+// Targets Linux x86-64 via std/os/linux.
+
+import std/os/linux as linux
+
+const MAX_CPUINFO_BYTES: usize = 4194304usize
+const X86_HWCAP_SSE2_BIT: u64 = 1u64 << 26u64
+
+// Runtime CPU ISA feature flags and logical core count.
+@flat
+pub struct Features {
+    sse2: bool,
+    sse4_2: bool,
+    avx: bool,
+    avx2: bool,
+    fma: bool,
+    popcnt: bool,
+    aes: bool,
+    neon: bool,
+    sve: bool,
+    logical_cores: u32,
+}
+
+@flat
+struct CpuReadBuf {
+    bytes: [u8; 4096],
+}
+
+fn is_ascii_space(b: u8) -> bool {
+    (b == ' ') or (b == '\t') or (b == '\r')
+}
+
+fn trim_ascii(s: Str) -> Str {
+    let n = Slice.len(s)
+    var start: usize = 0usize
+    loop {
+        if (start >= n) or (!is_ascii_space(s[start])) {
+            break
+        }
+        start = start + 1usize
+    }
+    var end = n
+    loop {
+        if (end <= start) or (!is_ascii_space(s[end - 1usize])) {
+            break
+        }
+        end = end - 1usize
+    }
+    Slice.sub(s, start, end)
+}
+
+fn apply_flag_tokens(val: Str, inout out: Features) {
+    let n = Slice.len(val)
+    var pos: usize = 0usize
+    loop {
+        loop {
+            if (pos >= n) or (!is_ascii_space(val[pos])) {
+                break
+            }
+            pos = pos + 1usize
+        }
+        if pos >= n {
+            break
+        }
+        let start = pos
+        loop {
+            if (pos >= n) or is_ascii_space(val[pos]) {
+                break
+            }
+            pos = pos + 1usize
+        }
+        let tok = Slice.sub(val, start, pos)
+        if tok == "sse2" {
+            out.sse2 = true
+        } else if tok == "sse4_2" {
+            out.sse4_2 = true
+        } else if tok == "avx" {
+            out.avx = true
+        } else if tok == "avx2" {
+            out.avx2 = true
+        } else if tok == "fma" {
+            out.fma = true
+        } else if tok == "popcnt" {
+            out.popcnt = true
+        } else if tok == "aes" {
+            out.aes = true
+        } else if (tok == "asimd") or (tok == "neon") {
+            out.neon = true
+        } else if tok == "sve" {
+            out.sve = true
+        }
+    }
+}
+
+// Parses x86-64 or ARM64 /proc/cpuinfo text into a Features summary.
+pub fn parse_cpuinfo(text: Str) -> Features {
+    var out = Features.{
+        sse2: false,
+        sse4_2: false,
+        avx: false,
+        avx2: false,
+        fma: false,
+        popcnt: false,
+        aes: false,
+        neon: false,
+        sve: false,
+        logical_cores: 0u32,
+    }
+    let n = Slice.len(text)
+    var pos: usize = 0usize
+    loop {
+        if pos >= n {
+            break
+        }
+        let line_start = pos
+        loop {
+            if (pos >= n) or (text[pos] == '\n') {
+                break
+            }
+            pos = pos + 1usize
+        }
+        let line = Slice.sub(text, line_start, pos)
+        if pos < n {
+            pos = pos + 1usize
+        }
+        let llen = Slice.len(line)
+        var colon: usize = llen
+        for i in 0usize..llen {
+            if line[i] == ':' {
+                colon = i
+                break
+            }
+        }
+        if colon >= llen {
+            continue
+        }
+        let key = trim_ascii(Slice.sub(line, 0usize, colon))
+        let val = Slice.sub(line, colon + 1usize, llen)
+        if key == "processor" {
+            out.logical_cores = out.logical_cores +% 1u32
+        } else if (key == "flags") or (key == "Features") {
+            apply_flag_tokens(val, inout out)
+        }
+    }
+    out
+}
+
+// Detects host CPU features from /proc/cpuinfo with /proc/self/auxv fallback.
+pub fn detect() -> Features needs Alloc {
+    var raw = Vec.[u8].with_capacity(8192usize)
+    let fd = linux.openat(linux.AT_FDCWD, "/proc/cpuinfo", linux.O_RDONLY | linux.O_CLOEXEC, 0u32)
+    if fd >= 0 {
+        var chunk = CpuReadBuf.{ ..zeroed }
+        loop {
+            let nr = linux.read(fd, Slice.as_mut(inout chunk.bytes))
+            if nr <= 0i64 {
+                break
+            }
+            let got = usize.trunc(nr)
+            if (Vec.len(raw) + got) > MAX_CPUINFO_BYTES {
+                break
+            }
+            Vec.extend_from_slice(inout raw, Slice.sub(Slice.as_view(chunk.bytes), 0usize, got))
+        }
+        let _ = linux.close(fd)
+    }
+    var feats = parse_cpuinfo(Vec.as_slice(raw))
+    if !feats.sse2 {
+        match linux.auxv_get(linux.AT_HWCAP) {
+            .Some(hwcap) => {
+                if (hwcap & X86_HWCAP_SSE2_BIT) != 0u64 {
+                    feats.sse2 = true
+                }
+            }
+            .None => {},
+        }
+    }
+    if feats.logical_cores == 0u32 {
+        feats.logical_cores = 1u32
+    }
+    feats
+}
+
+test "portable parse_cpuinfo decodes x86_64 and aarch64 features" {
+    let x86_sample =
+        "processor\t: 0\nvendor_id\t: AuthenticAMD\nflags\t\t: fpu sse2 sse4_2 popcnt aes avx avx2 fma\n\nprocessor\t: 1\nflags\t\t: fpu sse2\n"
+    let x86 = parse_cpuinfo(x86_sample)
+    assert(x86.logical_cores == 2u32)
+    assert(x86.sse2 and x86.sse4_2 and x86.avx and x86.avx2 and x86.fma and x86.popcnt and x86.aes)
+    assert((!x86.neon) and (!x86.sve))
+
+    // Non-matching superstring tokens must not trigger shorter flag names.
+    let tricky = "processor : 0\nflags : vaes avx512f sse4_1\n"
+    let tf = parse_cpuinfo(tricky)
+    assert(tf.logical_cores == 1u32)
+    assert((!tf.aes) and (!tf.avx) and (!tf.avx2) and (!tf.sse4_2))
+
+    let arm_sample =
+        "processor\t: 0\nFeatures\t: fp asimd evtstrm aes pmull sve\n\nprocessor\t: 1\nprocessor\t: 2\nprocessor\t: 3\n"
+    let arm = parse_cpuinfo(arm_sample)
+    assert(arm.logical_cores == 4u32)
+    assert(arm.neon and arm.sve and arm.aes)
+    assert((!arm.sse2) and (!arm.avx2))
+}
+
+test "linux detect reports host logical cores and sse2" {
+    let live = detect()
+    assert(live.logical_cores >= 1u32)
+    assert(live.sse2)
+}

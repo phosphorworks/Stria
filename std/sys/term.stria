@@ -1,0 +1,308 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+module std/sys/term
+
+// Targets Linux x86-64 via std/os/linux.
+
+import std/os/linux as linux
+
+// Linux x86-64 termios input flags (c_iflag).
+pub const IGNBRK: u32 = 0x1u32
+pub const BRKINT: u32 = 0x2u32
+pub const PARMRK: u32 = 0x8u32
+pub const ISTRIP: u32 = 0x20u32
+pub const INLCR: u32 = 0x40u32
+pub const IGNCR: u32 = 0x80u32
+pub const ICRNL: u32 = 0x100u32
+pub const IXON: u32 = 0x400u32
+
+// Linux x86-64 termios output flags (c_oflag).
+pub const OPOST: u32 = 0x1u32
+
+// Linux x86-64 termios control flags (c_cflag).
+pub const CSIZE: u32 = 0x30u32
+pub const PARENB: u32 = 0x100u32
+pub const CS8: u32 = 0x30u32
+
+// Linux x86-64 termios local flags (c_lflag).
+pub const ISIG: u32 = 0x1u32
+pub const ICANON: u32 = 0x2u32
+pub const ECHO: u32 = 0x8u32
+pub const ECHONL: u32 = 0x40u32
+pub const IEXTEN: u32 = 0x8000u32
+
+// Linux x86-64 termios control character indices (c_cc).
+pub const VTIME: usize = 5usize
+pub const VMIN: usize = 6usize
+
+const KERNEL_NCCS: usize = 19usize
+
+// Terminal window dimensions decoded from struct winsize via TIOCGWINSZ.
+@flat
+pub struct WindowSize {
+    rows: u16,
+    cols: u16,
+    xpixel: u16,
+    ypixel: u16,
+}
+
+// Terminal mode settings matching Linux x86-64 kernel struct termios (36 bytes, NCCS=19).
+@flat
+pub struct Termios {
+    c_iflag: u32,
+    c_oflag: u32,
+    c_cflag: u32,
+    c_lflag: u32,
+    c_line: u8,
+    c_cc: [u8; 19],
+}
+
+@flat @align(2)
+struct WinsizeBuf {
+    bytes: [u8; 8],
+}
+
+// Linux x86-64 kernel struct termios buffer for TCGETS/TCSETS ioctl (36 bytes).
+@flat @align(4)
+struct TermiosBuf {
+    bytes: [u8; 36],
+}
+
+fn read_le_u16(buf: view [u8], off: usize) -> u16 {
+    u16.from(buf[off]) | (u16.from(buf[off + 1usize]) << 8u16)
+}
+
+fn read_le_u32(buf: view [u8], off: usize) -> u32 {
+    u32.from(buf[off]) |
+    (u32.from(buf[off + 1usize]) << 8u32) |
+    (u32.from(buf[off + 2usize]) << 16u32) |
+    (u32.from(buf[off + 3usize]) << 24u32)
+}
+
+fn write_le_u32(inout buf: view mut [u8], off: usize, v: u32) {
+    buf[off] = u8.trunc(v & 0xFFu32)
+    buf[off + 1usize] = u8.trunc((v >> 8u32) & 0xFFu32)
+    buf[off + 2usize] = u8.trunc((v >> 16u32) & 0xFFu32)
+    buf[off + 3usize] = u8.trunc((v >> 24u32) & 0xFFu32)
+}
+
+fn pack_termios(in t: Termios, inout buf: TermiosBuf) {
+    var m = Slice.as_mut(inout buf.bytes)
+    write_le_u32(inout m, 0usize, t.c_iflag)
+    write_le_u32(inout m, 4usize, t.c_oflag)
+    write_le_u32(inout m, 8usize, t.c_cflag)
+    write_le_u32(inout m, 12usize, t.c_lflag)
+    m[16usize] = t.c_line
+    for i in 0usize..KERNEL_NCCS {
+        m[17usize + i] = t.c_cc[i]
+    }
+}
+
+// Reports whether file descriptor fd refers to a terminal device via TCGETS.
+pub fn is_tty(fd: i32) -> bool {
+    if fd < 0 {
+        return false
+    }
+    var buf = TermiosBuf.{ ..zeroed }
+    var m = Slice.as_mut(inout buf.bytes)
+    linux.tcgets(fd, inout m) == 0
+}
+
+// Queries terminal window dimensions on fd via TIOCGWINSZ.
+pub fn window_size(fd: i32) -> WindowSize fails i32 {
+    if fd < 0 {
+        fail linux.EBADF
+    }
+    var ws = WinsizeBuf.{ ..zeroed }
+    var m = Slice.as_mut(inout ws.bytes)
+    let rc = linux.ioctl_buf(fd, linux.TIOCGWINSZ, inout m)
+    if rc < 0i64 {
+        fail i32.trunc(-rc)
+    }
+    let v = Slice.as_view(ws.bytes)
+    WindowSize.{
+        rows: read_le_u16(v, 0usize),
+        cols: read_le_u16(v, 2usize),
+        xpixel: read_le_u16(v, 4usize),
+        ypixel: read_le_u16(v, 6usize),
+    }
+}
+
+// Reads terminal attributes from fd via TCGETS.
+pub fn get_termios(fd: i32) -> Termios fails i32 {
+    if fd < 0 {
+        fail linux.EBADF
+    }
+    var buf = TermiosBuf.{ ..zeroed }
+    var m = Slice.as_mut(inout buf.bytes)
+    let rc = linux.tcgets(fd, inout m)
+    if rc < 0 {
+        fail -rc
+    }
+    let v = Slice.as_view(buf.bytes)
+    var out = Termios.{ ..zeroed }
+    out.c_iflag = read_le_u32(v, 0usize)
+    out.c_oflag = read_le_u32(v, 4usize)
+    out.c_cflag = read_le_u32(v, 8usize)
+    out.c_lflag = read_le_u32(v, 12usize)
+    out.c_line = v[16usize]
+    for i in 0usize..KERNEL_NCCS {
+        out.c_cc[i] = v[17usize + i]
+    }
+    out
+}
+
+// Applies terminal attributes immediately to fd via TCSETS.
+pub fn set_termios(fd: i32, in t: Termios) fails i32 {
+    if fd < 0 {
+        fail linux.EBADF
+    }
+    var buf = TermiosBuf.{ ..zeroed }
+    pack_termios(in t, inout buf)
+    let rc = linux.tcsets(fd, linux.TCSETS, Slice.as_view(buf.bytes))
+    if rc < 0 {
+        fail -rc
+    }
+}
+
+// Applies terminal attributes to fd after draining pending output via TCSETSW.
+pub fn set_termios_drain(fd: i32, in t: Termios) fails i32 {
+    if fd < 0 {
+        fail linux.EBADF
+    }
+    var buf = TermiosBuf.{ ..zeroed }
+    pack_termios(in t, inout buf)
+    let rc = linux.tcsets(fd, linux.TCSETSW, Slice.as_view(buf.bytes))
+    if rc < 0 {
+        fail -rc
+    }
+}
+
+// Applies terminal attributes to fd after flushing unread input via TCSETSF.
+pub fn set_termios_flush(fd: i32, in t: Termios) fails i32 {
+    if fd < 0 {
+        fail linux.EBADF
+    }
+    var buf = TermiosBuf.{ ..zeroed }
+    pack_termios(in t, inout buf)
+    let rc = linux.tcsets(fd, linux.TCSETSF, Slice.as_view(buf.bytes))
+    if rc < 0 {
+        fail -rc
+    }
+}
+
+// Returns a copy of t configured for raw terminal mode (cfmakeraw semantics).
+pub fn make_raw(t: Termios) -> Termios {
+    var out = t
+    out.c_iflag = out.c_iflag & ~(IGNBRK | BRKINT | PARMRK | ISTRIP | INLCR | IGNCR | ICRNL | IXON)
+    out.c_oflag = out.c_oflag & ~OPOST
+    out.c_lflag = out.c_lflag & ~(ECHO | ECHONL | ICANON | ISIG | IEXTEN)
+    out.c_cflag = (out.c_cflag & ~(CSIZE | PARENB)) | CS8
+    out.c_cc[VMIN] = 1u8
+    out.c_cc[VTIME] = 0u8
+    out
+}
+
+test "portable make_raw clears cooked flags and sets raw control characters" {
+    var cooked = Termios.{ ..zeroed }
+    cooked.c_iflag = IGNBRK | BRKINT | PARMRK | ISTRIP | INLCR | IGNCR | ICRNL | IXON | 0x2000u32
+    cooked.c_oflag = OPOST | 0x40u32
+    cooked.c_cflag = PARENB | 0x80u32
+    cooked.c_lflag = ICANON | ECHO | ECHONL | ISIG | IEXTEN | 0x400u32
+    cooked.c_cc[VMIN] = 0u8
+    cooked.c_cc[VTIME] = 5u8
+
+    let raw = make_raw(cooked)
+    assert((raw.c_iflag & (IGNBRK | BRKINT | PARMRK | ISTRIP | INLCR | IGNCR | ICRNL | IXON)) == 0u32)
+    assert((raw.c_iflag & 0x2000u32) == 0x2000u32)
+    assert((raw.c_oflag & OPOST) == 0u32)
+    assert((raw.c_oflag & 0x40u32) == 0x40u32)
+    assert((raw.c_lflag & (ICANON | ECHO | ECHONL | ISIG | IEXTEN)) == 0u32)
+    assert((raw.c_lflag & 0x400u32) == 0x400u32)
+    assert((raw.c_cflag & PARENB) == 0u32)
+    assert((raw.c_cflag & CSIZE) == CS8)
+    assert((raw.c_cflag & 0x80u32) == 0x80u32)
+    assert(raw.c_cc[VMIN] == 1u8)
+    assert(raw.c_cc[VTIME] == 0u8)
+}
+
+test "linux term rejects non-tty pipes and negative file descriptors" {
+    let (p_rc, rfd, wfd) = linux.pipe2(linux.O_CLOEXEC)
+    assert(p_rc == 0)
+    assert(!is_tty(rfd))
+    assert(!is_tty(wfd))
+    assert(!is_tty(-1))
+
+    let dummy = Termios.{ ..zeroed }
+
+    var ws_enotty = false
+    let _ = (window_size(rfd) catch |e| {
+        assert(e == linux.ENOTTY)
+        ws_enotty = true
+        WindowSize.{ rows: 0u16, cols: 0u16, xpixel: 0u16, ypixel: 0u16 }
+    })
+    assert(ws_enotty)
+
+    var tc_enotty = false
+    let _ = (get_termios(rfd) catch |e| {
+        assert(e == linux.ENOTTY)
+        tc_enotty = true
+        dummy
+    })
+    assert(tc_enotty)
+
+    var set_enotty = false
+    let _ = (set_termios(rfd, in dummy) catch |e| {
+        assert(e == linux.ENOTTY)
+        set_enotty = true
+    })
+    assert(set_enotty)
+
+    var drain_enotty = false
+    let _ = (set_termios_drain(rfd, in dummy) catch |e| {
+        assert(e == linux.ENOTTY)
+        drain_enotty = true
+    })
+    assert(drain_enotty)
+
+    var flush_enotty = false
+    let _ = (set_termios_flush(rfd, in dummy) catch |e| {
+        assert(e == linux.ENOTTY)
+        flush_enotty = true
+    })
+    assert(flush_enotty)
+
+    // Negative descriptors fail with EBADF across all term operations.
+    var ws_ebadf = false
+    let _ = (window_size(-1) catch |e| {
+        assert(e == linux.EBADF)
+        ws_ebadf = true
+        WindowSize.{ rows: 0u16, cols: 0u16, xpixel: 0u16, ypixel: 0u16 }
+    })
+    assert(ws_ebadf)
+
+    var set_ebadf = false
+    let _ = (set_termios(-1, in dummy) catch |e| {
+        assert(e == linux.EBADF)
+        set_ebadf = true
+    })
+    assert(set_ebadf)
+
+    var drain_ebadf = false
+    let _ = (set_termios_drain(-1, in dummy) catch |e| {
+        assert(e == linux.EBADF)
+        drain_ebadf = true
+    })
+    assert(drain_ebadf)
+
+    var flush_ebadf = false
+    let _ = (set_termios_flush(-1, in dummy) catch |e| {
+        assert(e == linux.EBADF)
+        flush_ebadf = true
+    })
+    assert(flush_ebadf)
+
+    assert(linux.close(rfd) == 0)
+    assert(linux.close(wfd) == 0)
+}

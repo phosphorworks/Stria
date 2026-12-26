@@ -1,0 +1,268 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+module std/os/posix
+
+// Targets Linux x86-64 via std/os/linux.
+
+import std/os/linux as linux
+
+// POSIX file open flags.
+pub const O_RDONLY: i32 = linux.O_RDONLY
+pub const O_WRONLY: i32 = linux.O_WRONLY
+pub const O_RDWR: i32 = linux.O_RDWR
+pub const O_CREAT: i32 = linux.O_CREAT
+pub const O_TRUNC: i32 = linux.O_TRUNC
+pub const O_APPEND: i32 = linux.O_APPEND
+pub const O_NONBLOCK: i32 = linux.O_NONBLOCK
+pub const O_CLOEXEC: i32 = linux.O_CLOEXEC
+
+// POSIX signal numbers.
+pub const SIGHUP: i32 = linux.SIGHUP
+pub const SIGINT: i32 = linux.SIGINT
+pub const SIGKILL: i32 = linux.SIGKILL
+pub const SIGUSR1: i32 = linux.SIGUSR1
+pub const SIGUSR2: i32 = linux.SIGUSR2
+pub const SIGPIPE: i32 = linux.SIGPIPE
+pub const SIGALRM: i32 = linux.SIGALRM
+pub const SIGTERM: i32 = linux.SIGTERM
+pub const SIGCHLD: i32 = linux.SIGCHLD
+
+// Terminal row and column counts reported by TIOCGWINSZ.
+@flat
+pub struct TtySize {
+    rows: u16,
+    cols: u16,
+}
+
+@flat @align(2)
+struct WinsizeBuf {
+    bytes: [u8; 8],
+}
+
+// Linux x86-64 kernel struct termios probe buffer for TCGETS (36 bytes).
+@flat @align(4)
+struct TermiosProbeBuf {
+    bytes: [u8; 36],
+}
+
+@flat
+struct PipeTestBuf {
+    bytes: [u8; 16],
+}
+
+fn read_le_u16(buf: view [u8], off: usize) -> u16 {
+    u16.from(buf[off]) | (u16.from(buf[off + 1usize]) << 8u16)
+}
+
+// Writes all bytes of data to fd, looping on partial writes and EINTR.
+pub fn write_all(fd: i32, data: view [u8]) fails i32 {
+    if fd < 0 {
+        fail linux.EBADF
+    }
+    let total = Slice.len(data)
+    var off: usize = 0usize
+    loop {
+        if off >= total {
+            break
+        }
+        let nw = linux.write(fd, Slice.sub(data, off, total))
+        if nw < 0i64 {
+            fail i32.trunc(-nw)
+        }
+        if nw == 0i64 {
+            fail linux.EIO
+        }
+        off = off + usize.trunc(nw)
+    }
+}
+
+// Reads bytes from fd into buf with EINTR retry and returns the byte count (0 on EOF).
+pub fn read_retry(fd: i32, inout buf: view mut [u8]) -> usize fails i32 {
+    if fd < 0 {
+        fail linux.EBADF
+    }
+    let nr = linux.read_mut(fd, inout buf)
+    if nr < 0i64 {
+        fail i32.trunc(-nr)
+    }
+    usize.trunc(nr)
+}
+
+// Opens path relative to the current working directory with flags and mode.
+pub fn open_file(path: Str, flags: i32, mode: u32) -> i32 fails i32 {
+    let fd = linux.openat(linux.AT_FDCWD, path, flags, mode)
+    if fd < 0 {
+        fail -fd
+    }
+    fd
+}
+
+// Closes fd if non-negative and returns 0 or a negative error number.
+pub fn close_fd(fd: i32) -> i32 {
+    if fd < 0 {
+        return 0
+    }
+    linux.close(fd)
+}
+
+// Returns CLOCK_MONOTONIC time in nanoseconds.
+pub fn monotonic_ns() -> i64 {
+    linux.clock_monotonic_ns()
+}
+
+// Returns CLOCK_REALTIME time in nanoseconds since the Unix epoch.
+pub fn realtime_ns() -> i64 {
+    linux.clock_realtime_ns()
+}
+
+// Sleeps for at least ns nanoseconds, retrying remaining time on EINTR.
+pub fn sleep_ns(ns: i64) fails i32 {
+    let rc = linux.nanosleep_ns(ns)
+    if rc < 0 {
+        fail -rc
+    }
+}
+
+// Returns the calling process identifier.
+pub fn getpid() -> i32 {
+    linux.getpid()
+}
+
+// Sends signal sig to process pid.
+pub fn send_signal(pid: i32, sig: i32) fails i32 {
+    let rc = linux.kill(pid, sig)
+    if rc < 0 {
+        fail -rc
+    }
+}
+
+// Reports whether fd refers to a terminal device.
+pub fn is_tty(fd: i32) -> bool {
+    if fd < 0 {
+        return false
+    }
+    var probe = TermiosProbeBuf.{ ..zeroed }
+    var m = Slice.as_mut(inout probe.bytes)
+    linux.tcgets(fd, inout m) == 0
+}
+
+// Queries terminal dimensions for fd via TIOCGWINSZ.
+pub fn tty_size(fd: i32) -> TtySize fails i32 {
+    if fd < 0 {
+        fail linux.EBADF
+    }
+    var ws = WinsizeBuf.{ ..zeroed }
+    var m = Slice.as_mut(inout ws.bytes)
+    let rc = linux.ioctl_buf(fd, linux.TIOCGWINSZ, inout m)
+    if rc < 0i64 {
+        fail i32.trunc(-rc)
+    }
+    let v = Slice.as_view(ws.bytes)
+    TtySize.{
+        rows: read_le_u16(v, 0usize),
+        cols: read_le_u16(v, 2usize),
+    }
+}
+
+test "posix facade covers io clocks sleep signals open_file tty and error paths" {
+    let pid = getpid()
+    assert(pid > 0)
+    let _ = (send_signal(pid, 0) catch |_| {
+        assert(false)
+    })
+
+    let t0 = monotonic_ns()
+    let rt = realtime_ns()
+    assert(t0 > 0i64)
+    assert(rt > 1577836800000000000i64)
+    let _ = (sleep_ns(1000i64) catch |_| {
+        assert(false)
+    })
+    assert(monotonic_ns() >= t0)
+
+    let devnull = open_file("/dev/null", O_RDONLY | O_CLOEXEC, 0u32) catch |_| {
+        assert(false)
+        -1
+    }
+    assert(devnull >= 0)
+    var nb = PipeTestBuf.{ ..zeroed }
+    var nbs = Slice.as_mut(inout nb.bytes)
+    let n0 = read_retry(devnull, inout nbs) catch |_| {
+        assert(false)
+        1usize
+    }
+    assert(n0 == 0usize)
+    assert(close_fd(devnull) == 0)
+    assert(close_fd(-1) == 0)
+
+    // Negative descriptor and bad path error handling.
+    var bad_w = false
+    let _ = (write_all(-1, "x") catch |e| {
+        assert(e == linux.EBADF)
+        bad_w = true
+    })
+    assert(bad_w)
+
+    var bad_r = false
+    let _ = (read_retry(-1, inout nbs) catch |e| {
+        assert(e == linux.EBADF)
+        bad_r = true
+        0usize
+    })
+    assert(bad_r)
+
+    var bad_open = false
+    let _ = (open_file("/nonexistent_stria_posix_probe_000", O_RDONLY | O_CLOEXEC, 0u32) catch |e| {
+        assert(e == linux.ENOENT)
+        bad_open = true
+        -1
+    })
+    assert(bad_open)
+
+    var nul_path = Vec.[u8].new()
+    Vec.push(inout nul_path, '/')
+    Vec.push(inout nul_path, 0u8)
+    var bad_nul = false
+    let _ = (open_file(Vec.as_slice(nul_path), O_RDONLY | O_CLOEXEC, 0u32) catch |e| {
+        assert(e == linux.EINVAL)
+        bad_nul = true
+        -1
+    })
+    assert(bad_nul)
+
+    assert(!is_tty(-1))
+    var bad_tty = false
+    let _ = (tty_size(-1) catch |e| {
+        assert(e == linux.EBADF)
+        bad_tty = true
+        TtySize.{ rows: 0u16, cols: 0u16 }
+    })
+    assert(bad_tty)
+
+    let (p_rc, rfd, wfd) = linux.pipe2(linux.O_CLOEXEC)
+    assert(p_rc == 0)
+    let _ = (write_all(wfd, "posix-ok") catch |_| {
+        assert(false)
+    })
+    var pb = PipeTestBuf.{ ..zeroed }
+    var pbs = Slice.sub(Slice.as_mut(inout pb.bytes), 0usize, 8usize)
+    let nr = read_retry(rfd, inout pbs) catch |_| {
+        assert(false)
+        0usize
+    }
+    assert(nr == 8usize)
+    assert(Slice.sub(Slice.as_view(pb.bytes), 0usize, 8usize) == "posix-ok")
+
+    assert(!is_tty(rfd))
+    var not_tty = false
+    let _ = (tty_size(rfd) catch |e| {
+        assert(e == linux.ENOTTY)
+        not_tty = true
+        TtySize.{ rows: 0u16, cols: 0u16 }
+    })
+    assert(not_tty)
+
+    assert(close_fd(rfd) == 0)
+    assert(close_fd(wfd) == 0)
+}

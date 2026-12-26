@@ -1,0 +1,243 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+module std/sys/epoll
+
+// Targets Linux x86-64 via std/os/linux.
+
+import std/os/linux as linux
+
+pub const EPOLLIN: u32 = linux.EPOLLIN
+pub const EPOLLOUT: u32 = linux.EPOLLOUT
+pub const EPOLLERR: u32 = linux.EPOLLERR
+pub const EPOLLHUP: u32 = linux.EPOLLHUP
+pub const EPOLLRDHUP: u32 = linux.EPOLLRDHUP
+pub const EPOLLET: u32 = linux.EPOLLET
+pub const EPOLLONESHOT: u32 = linux.EPOLLONESHOT
+
+const EPOLL_EVENT_BYTES: usize = 12usize
+const MAX_WAIT_EVENTS: usize = 65536usize
+
+// Ready event decoded from the packed 12-byte Linux x86-64 struct epoll_event.
+@flat
+pub struct Event {
+    events: u32,
+    data: u64,
+}
+
+// Handle to a Linux epoll instance created with EPOLL_CLOEXEC.
+@flat
+pub struct Epoll {
+    fd: i32,
+}
+
+@flat
+struct DrainBuf {
+    bytes: [u8; 16],
+}
+
+fn read_le_u32(buf: view [u8], off: usize) -> u32 {
+    u32.from(buf[off]) |
+    (u32.from(buf[off + 1usize]) << 8u32) |
+    (u32.from(buf[off + 2usize]) << 16u32) |
+    (u32.from(buf[off + 3usize]) << 24u32)
+}
+
+fn read_le_u64(buf: view [u8], off: usize) -> u64 {
+    var acc: u64 = 0u64
+    for i in 0usize..8usize {
+        acc = acc | (u64.from(buf[off + i]) << u64.from(i * 8usize))
+    }
+    acc
+}
+
+// Creates a new epoll instance with EPOLL_CLOEXEC.
+pub fn new() -> Epoll fails i32 {
+    let fd = linux.epoll_create1(linux.EPOLL_CLOEXEC)
+    if fd < 0 {
+        fail -fd
+    }
+    Epoll.{ fd: fd }
+}
+
+// Registers fd with interest mask events and caller-supplied data token.
+pub fn add(in ep: Epoll, fd: i32, events: u32, data: u64) fails i32 {
+    if ep.fd < 0 {
+        fail linux.EBADF
+    }
+    let rc = linux.epoll_ctl(ep.fd, linux.EPOLL_CTL_ADD, fd, events, data)
+    if rc < 0 {
+        fail -rc
+    }
+}
+
+// Updates interest mask events and data token for registered fd.
+pub fn modify(in ep: Epoll, fd: i32, events: u32, data: u64) fails i32 {
+    if ep.fd < 0 {
+        fail linux.EBADF
+    }
+    let rc = linux.epoll_ctl(ep.fd, linux.EPOLL_CTL_MOD, fd, events, data)
+    if rc < 0 {
+        fail -rc
+    }
+}
+
+// Removes fd from epoll instance ep.
+pub fn remove(in ep: Epoll, fd: i32) fails i32 {
+    if ep.fd < 0 {
+        fail linux.EBADF
+    }
+    let rc = linux.epoll_ctl(ep.fd, linux.EPOLL_CTL_DEL, fd, 0u32, 0u64)
+    if rc < 0 {
+        fail -rc
+    }
+}
+
+// Waits up to timeout_ms milliseconds for at most max_events ready events.
+pub fn wait(in ep: Epoll, max_events: usize, timeout_ms: i32) -> Vec[Event] needs Alloc fails i32 {
+    if ep.fd < 0 {
+        fail linux.EBADF
+    }
+    if (max_events == 0usize) or (max_events > MAX_WAIT_EVENTS) {
+        fail linux.EINVAL
+    }
+    var raw = Vec.[u8].new()
+    Vec.resize(inout raw, max_events * EPOLL_EVENT_BYTES, 0u8)
+    var raw_m = Vec.as_mut_slice(inout raw)
+    let n = linux.epoll_wait(ep.fd, inout raw_m, i32.trunc(max_events), timeout_ms)
+    if n < 0 {
+        fail -n
+    }
+    let count = usize.from(u32.trunc(n))
+    let raw_v = Vec.as_slice(raw)
+    var out = Vec.[Event].with_capacity(count)
+    for i in 0usize..count {
+        let base = i * EPOLL_EVENT_BYTES
+        let ev_mask = read_le_u32(raw_v, base)
+        let ev_data = read_le_u64(raw_v, base + 4usize)
+        Vec.push(inout out, Event.{ events: ev_mask, data: ev_data })
+    }
+    move out
+}
+
+// Closes epoll instance ep and marks its descriptor invalid.
+pub fn close(inout ep: Epoll) -> i32 {
+    if ep.fd < 0 {
+        return 0
+    }
+    let rc = linux.close(ep.fd)
+    ep.fd = -1
+    rc
+}
+
+test "epoll monitors pipe readiness modify removal and error boundaries" {
+    let (p_rc, rfd, wfd) = linux.pipe2(linux.O_CLOEXEC | linux.O_NONBLOCK)
+    assert(p_rc == 0)
+
+    var ep = new() catch |_| {
+        assert(false)
+        Epoll.{ fd: -1 }
+    }
+    let token: u64 = 0x1122_3344_5566_7788u64
+    let _ = (add(in ep, rfd, EPOLLIN, token) catch |_| {
+        assert(false)
+    })
+
+    // Duplicate add fails with EEXIST.
+    var dup_err = false
+    let _ = (add(in ep, rfd, EPOLLIN, token) catch |e| {
+        assert(e == linux.EEXIST)
+        dup_err = true
+    })
+    assert(dup_err)
+
+    // Invalid max_events bounds fail with EINVAL.
+    var zero_err = false
+    let _ = (wait(in ep, 0usize, 0) catch |e| {
+        assert(e == linux.EINVAL)
+        zero_err = true
+        Vec.[Event].new()
+    })
+    assert(zero_err)
+
+    var over_err = false
+    let _ = (wait(in ep, MAX_WAIT_EVENTS + 1usize, 0) catch |e| {
+        assert(e == linux.EINVAL)
+        over_err = true
+        Vec.[Event].new()
+    })
+    assert(over_err)
+
+    // Pipe is empty, so 0ms timeout returns no events.
+    let empty_evs = wait(in ep, 8usize, 0) catch |_| {
+        assert(false)
+        Vec.[Event].new()
+    }
+    assert(Vec.is_empty(empty_evs))
+
+    // Writing to the pipe triggers EPOLLIN with the exact data token.
+    assert(linux.write(wfd, "ping") == 4i64)
+    let ready = wait(in ep, 8usize, 1000) catch |_| {
+        assert(false)
+        Vec.[Event].new()
+    }
+    assert(Vec.len(ready) == 1usize)
+    assert((ready[0usize].events & EPOLLIN) != 0u32)
+    assert(ready[0usize].data == token)
+
+    // Modify the data token and verify wait delivers the updated token.
+    let token2: u64 = 0xCAFE_BABE_0000_0042u64
+    let _ = (modify(in ep, rfd, EPOLLIN, token2) catch |_| {
+        assert(false)
+    })
+    let ready2 = wait(in ep, 8usize, 1000) catch |_| {
+        assert(false)
+        Vec.[Event].new()
+    }
+    assert(Vec.len(ready2) == 1usize)
+    assert(ready2[0usize].data == token2)
+
+    // Drain pipe bytes and verify 0ms wait returns empty again.
+    var dbuf = DrainBuf.{ ..zeroed }
+    var dslice = Slice.as_mut(inout dbuf.bytes)
+    assert(linux.read_mut(rfd, inout dslice) == 4i64)
+    let drained = wait(in ep, 8usize, 0) catch |_| {
+        assert(false)
+        Vec.[Event].new()
+    }
+    assert(Vec.is_empty(drained))
+
+    let _ = (remove(in ep, rfd) catch |_| {
+        assert(false)
+    })
+
+    // Removing an unregistered descriptor fails with ENOENT.
+    var rm_missing = false
+    let _ = (remove(in ep, rfd) catch |e| {
+        assert(e == linux.ENOENT)
+        rm_missing = true
+    })
+    assert(rm_missing)
+
+    assert(close(inout ep) == 0)
+    assert(close(inout ep) == 0)
+
+    // Operations on a closed epoll handle fail with EBADF.
+    var closed_add = false
+    let _ = (add(in ep, rfd, EPOLLIN, 1u64) catch |e| {
+        assert(e == linux.EBADF)
+        closed_add = true
+    })
+    assert(closed_add)
+
+    var closed_wait = false
+    let _ = (wait(in ep, 4usize, 0) catch |e| {
+        assert(e == linux.EBADF)
+        closed_wait = true
+        Vec.[Event].new()
+    })
+    assert(closed_wait)
+
+    assert(linux.close(rfd) == 0)
+    assert(linux.close(wfd) == 0)
+}

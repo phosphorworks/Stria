@@ -1,0 +1,226 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+module std/sys/flock
+
+// Targets Linux x86-64 via std/os/linux.
+
+import std/os/linux as linux
+
+// Advisory flock handle bound to an open file descriptor.
+@flat
+pub struct FileLock {
+    fd: i32,
+    locked: bool,
+}
+
+@flat
+struct RandSeedBuf {
+    bytes: [u8; 8],
+}
+
+// Acquires a blocking exclusive advisory lock on fd.
+pub fn lock_exclusive(fd: i32) fails i32 {
+    if fd < 0 {
+        fail linux.EBADF
+    }
+    let rc = linux.flock(fd, linux.LOCK_EX)
+    if rc < 0 {
+        fail -rc
+    }
+}
+
+// Attempts to acquire an exclusive advisory lock on fd without blocking.
+// Returns false when another open file description holds a conflicting lock.
+pub fn try_lock_exclusive(fd: i32) -> bool fails i32 {
+    if fd < 0 {
+        fail linux.EBADF
+    }
+    let rc = linux.flock(fd, linux.LOCK_EX | linux.LOCK_NB)
+    if rc == 0 {
+        return true
+    }
+    if (rc == -linux.EWOULDBLOCK) or (rc == -linux.EAGAIN) {
+        return false
+    }
+    fail -rc
+}
+
+// Acquires a blocking shared advisory lock on fd.
+pub fn lock_shared(fd: i32) fails i32 {
+    if fd < 0 {
+        fail linux.EBADF
+    }
+    let rc = linux.flock(fd, linux.LOCK_SH)
+    if rc < 0 {
+        fail -rc
+    }
+}
+
+// Attempts to acquire a shared advisory lock on fd without blocking.
+// Returns false when another open file description holds an exclusive lock.
+pub fn try_lock_shared(fd: i32) -> bool fails i32 {
+    if fd < 0 {
+        fail linux.EBADF
+    }
+    let rc = linux.flock(fd, linux.LOCK_SH | linux.LOCK_NB)
+    if rc == 0 {
+        return true
+    }
+    if (rc == -linux.EWOULDBLOCK) or (rc == -linux.EAGAIN) {
+        return false
+    }
+    fail -rc
+}
+
+// Releases any advisory flock held by fd.
+pub fn unlock(fd: i32) fails i32 {
+    if fd < 0 {
+        fail linux.EBADF
+    }
+    let rc = linux.flock(fd, linux.LOCK_UN)
+    if rc < 0 {
+        fail -rc
+    }
+}
+
+// Acquires a blocking exclusive lock and returns a FileLock handle.
+pub fn acquire_exclusive(fd: i32) -> FileLock fails i32 {
+    lock_exclusive(fd)?
+    FileLock.{ fd: fd, locked: true }
+}
+
+// Acquires a blocking shared lock and returns a FileLock handle.
+pub fn acquire_shared(fd: i32) -> FileLock fails i32 {
+    lock_shared(fd)?
+    FileLock.{ fd: fd, locked: true }
+}
+
+// Releases the advisory lock held by lk if still active.
+pub fn release(inout lk: FileLock) fails i32 {
+    if !lk.locked {
+        return
+    }
+    unlock(lk.fd)?
+    lk.locked = false
+}
+
+fn make_flock_test_dir() -> String needs Alloc {
+    let base = match linux.read_env("TMPDIR") {
+        .Some(v) => if String.len(v) > 0usize { move v } else { String.from_str("/tmp") },
+        .None => String.from_str("/tmp"),
+    }
+    var seed = RandSeedBuf.{ ..zeroed }
+    var sm = Slice.as_mut(inout seed.bytes)
+    let _ = linux.getrandom(inout sm, 0u32)
+    var r: u64 = 0u64
+    for i in 0usize..8usize {
+        r = (r << 8u64) | u64.from(seed.bytes[i])
+    }
+    r = r ^ bitcast.[u64](linux.clock_monotonic_ns())
+    let dir = String.fmt("{}/stria_flock_{}_{}", String.as_str(base), i64.from(linux.getpid()), r)
+    assert(linux.mkdirat(linux.AT_FDCWD, String.as_str(dir), 448u32) == 0)
+    move dir
+}
+
+test "flock enforces exclusive shared locking double release and EBADF errors" {
+    let dir = make_flock_test_dir()
+    let dir_s = String.as_str(dir)
+    let fpath = String.fmt("{}/lockfile", dir_s)
+    let fpath_s = String.as_str(fpath)
+
+    let flags = linux.O_RDWR | linux.O_CREAT | linux.O_CLOEXEC
+    let fd1 = linux.openat(linux.AT_FDCWD, fpath_s, flags, 384u32)
+    assert(fd1 >= 0)
+    let fd2 = linux.openat(linux.AT_FDCWD, fpath_s, linux.O_RDWR | linux.O_CLOEXEC, 0u32)
+    assert(fd2 >= 0)
+
+    let _ = (lock_exclusive(fd1) catch |_| {
+        assert(false)
+    })
+
+    // Conflicting exclusive and shared attempts on fd2 return false immediately.
+    let ex2 = try_lock_exclusive(fd2) catch |_| {
+        assert(false)
+        true
+    }
+    assert(!ex2)
+    let sh2 = try_lock_shared(fd2) catch |_| {
+        assert(false)
+        true
+    }
+    assert(!sh2)
+
+    // Unlocking fd1 allows fd2 to acquire the exclusive lock.
+    let _ = (unlock(fd1) catch |_| {
+        assert(false)
+    })
+    let ex2_after = try_lock_exclusive(fd2) catch |_| {
+        assert(false)
+        false
+    }
+    assert(ex2_after)
+    let _ = (unlock(fd2) catch |_| {
+        assert(false)
+    })
+
+    // Shared locks can coexist across both open file descriptions.
+    var lk1 = acquire_shared(fd1) catch |_| {
+        assert(false)
+        FileLock.{ fd: -1, locked: false }
+    }
+    let sh2_ok = try_lock_shared(fd2) catch |_| {
+        assert(false)
+        false
+    }
+    assert(sh2_ok)
+    let _ = (release(inout lk1) catch |_| {
+        assert(false)
+    })
+    // Second release on an already released handle is a no-op.
+    let _ = (release(inout lk1) catch |_| {
+        assert(false)
+    })
+    let _ = (unlock(fd2) catch |_| {
+        assert(false)
+    })
+
+    // Negative descriptors fail with EBADF.
+    var neg_err = false
+    let _ = (lock_exclusive(-1) catch |e| {
+        assert(e == linux.EBADF)
+        neg_err = true
+    })
+    assert(neg_err)
+
+    var neg_try = false
+    let _ = (try_lock_exclusive(-1) catch |e| {
+        assert(e == linux.EBADF)
+        neg_try = true
+        false
+    })
+    assert(neg_try)
+
+    assert(linux.close(fd2) == 0)
+    assert(linux.close(fd1) == 0)
+
+    // Closed descriptors fail with EBADF rather than returning false.
+    var closed_ex = false
+    let _ = (try_lock_exclusive(fd2) catch |e| {
+        assert(e == linux.EBADF)
+        closed_ex = true
+        false
+    })
+    assert(closed_ex)
+
+    var closed_sh = false
+    let _ = (try_lock_shared(fd2) catch |e| {
+        assert(e == linux.EBADF)
+        closed_sh = true
+        false
+    })
+    assert(closed_sh)
+
+    assert(linux.unlinkat(linux.AT_FDCWD, fpath_s, 0) == 0)
+    assert(linux.unlinkat(linux.AT_FDCWD, dir_s, linux.AT_REMOVEDIR) == 0)
+}
