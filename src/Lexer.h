@@ -60,6 +60,8 @@ enum class TokenKind : uint16_t {
     KwDistinct,
     KwCap,
     KwCapset,
+    KwTrait,
+    KwImpl,
     KwConst,
     KwTest,
     KwOverlay,

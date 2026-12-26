@@ -383,6 +383,7 @@ public:
 
     void checkProgram(const Program& program)
     {
+        m_selfSym = m_strings.intern("Self");
         m_out.entryModuleId = program.entryModuleId;
         m_entryMod = program.entryModuleId;
         m_hasManifest = program.manifest.has_value();
@@ -518,7 +519,8 @@ public:
                     const std::string_view sv = m_strings.view(name);
                     if (lookupBuiltinCap(sv) != kInvalidCap || curMod().capByName.contains(name)
                         || curMod().capsetByName.contains(name) || curMod().typeByName.contains(name)
-                        || curMod().pendingAliases.contains(name) || curMod().genericTypes.contains(name)) {
+                        || curMod().pendingAliases.contains(name) || curMod().genericTypes.contains(name)
+                        || curMod().traitByName.contains(name)) {
                         m_diags.error("E_SEMA_DUPLICATE_DECL", m_ast.spans[decl],
                                       "duplicate capability or type '" + std::string(sv) + "'");
                         break;
@@ -546,7 +548,7 @@ public:
                     const SymId name = m_ast.names[decl];
                     const std::string_view sv = m_strings.view(name);
                     if (lookupBuiltinCap(sv) != kInvalidCap || curMod().capByName.contains(name)
-                        || curMod().capsetByName.contains(name)) {
+                        || curMod().capsetByName.contains(name) || curMod().traitByName.contains(name)) {
                         m_diags.error("E_SEMA_DUPLICATE_DECL", m_ast.spans[decl],
                                       "duplicate capability or capset '" + std::string(sv) + "'");
                         break;
@@ -554,6 +556,31 @@ public:
                     m_modules[modId].capsetByName[name] = decl;
                     m_modules[modId].capsetSymByStr[sv] = name;
                     m_modules[modId].capsetIsPub[name] = isPub;
+                    break;
+                }
+                case NodeKind::TraitDecl: {
+                    const SymId name = m_ast.names[decl];
+                    const std::string_view sv = m_strings.view(name);
+                    if (isKnownBoundName(sv) || lookupBuiltinCap(sv) != kInvalidCap
+                        || curMod().traitByName.contains(name) || curMod().capByName.contains(name)
+                        || curMod().capsetByName.contains(name) || curMod().typeByName.contains(name)
+                        || curMod().pendingAliases.contains(name) || curMod().genericTypes.contains(name)) {
+                        m_diags.error("E_SEMA_DUPLICATE_DECL", m_ast.spans[decl],
+                                      "duplicate trait, capability, or type '" + std::string(sv) + "'");
+                        break;
+                    }
+                    const TraitId tid = static_cast<TraitId>(m_out.traits.size());
+                    TraitInfo info;
+                    info.id = tid;
+                    info.name = name;
+                    info.nameStr = std::string(sv);
+                    info.declNode = decl;
+                    info.moduleId = modId;
+                    info.isPub = isPub;
+                    m_out.traits.push_back(std::move(info));
+                    m_modules[modId].traitByName[name] = tid;
+                    m_modules[modId].traitSymByStr[sv] = name;
+                    m_modules[modId].traitIsPub[name] = isPub;
                     break;
                 }
                 default:
@@ -933,20 +960,53 @@ public:
                     m_out.tests.push_back(std::move(ti));
                     break;
                 }
+                case NodeKind::TraitDecl: {
+                    processTraitDeclSignatures(modId, decl);
+                    break;
+                }
                 default:
                     break;
                 }
             }
         }
 
-        // Validate const generic parameter declared types across all generic templates.
+        // Validate const generic parameter declared types and resolve trait bounds across all generic templates.
         for (uint32_t modId = 0; modId < m_modules.size(); ++modId) {
             m_curMod = modId;
-            for (const auto& [sym, tmpl] : m_modules[modId].genericTypes) {
+            for (auto& [sym, tmpl] : m_modules[modId].genericTypes) {
                 validateConstGenParamTypes(tmpl);
+                resolveTemplateBounds(tmpl);
             }
-            for (const auto& [sym, tmpl] : m_modules[modId].genericFns) {
+            for (auto& [sym, tmpl] : m_modules[modId].genericFns) {
                 validateConstGenParamTypes(tmpl);
+                resolveTemplateBounds(tmpl);
+            }
+        }
+
+        // Process all inherent and trait `impl` blocks after types, traits, and capabilities are resolved.
+        processImplDecls(realModCount);
+
+        // Definition-time check of `T.method(...)` calls inside all generic functions and generic impl methods.
+        for (uint32_t modId = 0; modId < m_modules.size(); ++modId) {
+            m_curMod = modId;
+            for (const auto& [sym, tmpl] : m_modules[modId].genericFns) {
+                checkGenericBodyBoundMethods(tmpl);
+            }
+        }
+        for (const auto& imp : m_inherentImpls) {
+            m_curMod = imp.moduleId;
+            for (const auto& m : imp.methods) {
+                if (m.isGeneric) {
+                    checkGenericBodyBoundMethods(m.tmpl);
+                }
+            }
+        }
+        for (const auto& imp : m_traitImpls) {
+            m_curMod = imp.moduleId;
+            for (const auto& m : imp.methods) {
+                if (m.isGeneric) {
+                    checkGenericBodyBoundMethods(m.tmpl);
+                }
             }
         }
 
@@ -1014,7 +1074,14 @@ public:
                 continue;
             }
             m_curMod = m_out.fns[fnIdx].moduleId;
+            const TypeId prevSelf = m_selfType;
+            if (const auto sit = m_fnSelfTypes.find(fnIdx); sit != m_fnSelfTypes.end()) {
+                m_selfType = sit->second;
+            } else {
+                m_selfType = kErrorType;
+            }
             checkFnBody(fnIdx);
+            m_selfType = prevSelf;
         }
 
         for (uint32_t testIdx = 0; testIdx < m_out.tests.size(); ++testIdx) {
@@ -1027,17 +1094,23 @@ public:
             const PendingGenericFn item = m_pendingGenericFnBodies[i];
             const uint32_t prevMod = m_curMod;
             const uint32_t prevDepth = m_instDepth;
+            const TypeId prevSelf = m_selfType;
             auto prevTypes = std::move(m_typeParamSubst);
             auto prevConsts = std::move(m_constParamSubst);
+            auto prevBounds = std::move(m_curGenParamBounds);
             m_curMod = item.moduleId;
             m_instDepth = item.depth;
+            m_selfType = item.selfType;
             m_typeParamSubst = item.typeSubst;
             m_constParamSubst = item.constSubst;
+            m_curGenParamBounds = item.paramTraitBounds;
             checkFnBody(item.fnIdx);
             m_curMod = prevMod;
             m_instDepth = prevDepth;
+            m_selfType = prevSelf;
             m_typeParamSubst = std::move(prevTypes);
             m_constParamSubst = std::move(prevConsts);
+            m_curGenParamBounds = std::move(prevBounds);
         }
 
         // Re-check value-type cycles when body checking or monomorphization creates new nominal types.
@@ -1058,6 +1131,7 @@ private:
         bool isErr = false;
         NodeId constOrDefaultType = kInvalidNode;
         std::vector<SymId> bounds;
+        std::vector<TraitId> traitBounds;
         Span span{};
     };
 
@@ -1066,6 +1140,9 @@ private:
         NodeId declNode = kInvalidNode;
         uint32_t moduleId = 0;
         bool isPub = false;
+        bool isImplMethod = false;
+        NodeId selfTypeNode = kInvalidNode;
+        uint32_t implParamCount = 0;
         std::vector<GenParamInfo> params;
     };
 
@@ -1091,8 +1168,72 @@ private:
         uint32_t fnIdx = 0;
         uint32_t moduleId = 0;
         uint32_t depth = 0;
+        TypeId selfType = kErrorType;
         std::unordered_map<SymId, TypeId> typeSubst;
         std::unordered_map<SymId, uint64_t> constSubst;
+        std::unordered_map<SymId, std::vector<TraitId>> paramTraitBounds;
+    };
+
+    struct TypePattern
+    {
+        enum class Kind : uint8_t {
+            Invalid = 0,
+            None,
+            Concrete,
+            ParamVar,
+            ConstVal,
+            ConstVar,
+            GenericApp,
+        };
+        enum class CtorKind : uint8_t {
+            UserDecl = 0,
+            Option,
+            Vec,
+            TempVec,
+            Atomic,
+            WeakLock,
+            CPtr,
+            Id,
+            SimdVec,
+            Array,
+            Tuple,
+            ViewSlice,
+            FnType,
+        };
+        Kind kind = Kind::Invalid;
+        TypeId concreteType = kErrorType;
+        uint32_t paramIdx = 0;
+        uint64_t constVal = 0;
+        CtorKind ctorKind = CtorKind::UserDecl;
+        NodeId declNode = kInvalidNode;
+        bool flagBit = false;
+        ClosureKind closureKind = ClosureKind::Fn;
+        std::vector<ParamMode> fnParamModes;
+        std::vector<CapId> fnNeedsCaps;
+        std::vector<TypePattern> args;
+    };
+
+    struct ImplMethodEntry
+    {
+        SymId name = kInvalidSym;
+        NodeId declNode = kInvalidNode;
+        bool isPub = false;
+        uint32_t concreteFnIdx = std::numeric_limits<uint32_t>::max();
+        bool isGeneric = false;
+        GenericTemplate tmpl;
+    };
+
+    struct ImplEntry
+    {
+        NodeId declNode = kInvalidNode;
+        uint32_t moduleId = 0;
+        TraitId traitId = kInvalidTrait;
+        bool isGeneric = false;
+        NodeId targetTypeNode = kInvalidNode;
+        TypeId concreteTargetType = kErrorType;
+        TypePattern targetPattern;
+        GenericTemplate implTmpl;
+        std::vector<ImplMethodEntry> methods;
     };
 
     struct ModuleEnv
@@ -1131,6 +1272,9 @@ private:
         std::unordered_map<SymId, bool> capsetIsPub;
         std::unordered_map<SymId, std::vector<CapId>> resolvedCapsets;
         std::unordered_set<SymId> resolvingCapsets;
+        std::unordered_map<SymId, TraitId> traitByName;
+        std::unordered_map<std::string_view, SymId> traitSymByStr;
+        std::unordered_map<SymId, bool> traitIsPub;
         std::unordered_map<SymId, uint32_t> importAliasToModId;
         std::unordered_map<std::string_view, uint32_t> importAliasByStr;
     };
@@ -1458,6 +1602,13 @@ private:
     std::vector<std::string> m_ffiModules;
     std::unordered_map<SymId, TypeId> m_typeParamSubst;
     std::unordered_map<SymId, uint64_t> m_constParamSubst;
+    std::unordered_map<SymId, std::vector<TraitId>> m_curGenParamBounds;
+    TypeId m_selfType = kErrorType;
+    SymId m_selfSym = kInvalidSym;
+    std::vector<ImplEntry> m_inherentImpls;
+    std::vector<ImplEntry> m_traitImpls;
+    std::unordered_map<uint32_t, TypeId> m_fnSelfTypes;
+    uint32_t m_traitCheckDepth = 0;
     std::map<InstKey, TypeId> m_genericTypeInsts;
     std::set<InstKey> m_resolvingGenericAliases;
     std::map<InstKey, uint32_t> m_genericFnInsts;
@@ -4435,7 +4586,8 @@ private:
     {
         if (curMod().typeByName.contains(name) || curMod().pendingAliases.contains(name)
             || curMod().genericTypes.contains(name) || curMod().capByName.contains(name)
-            || curMod().capsetByName.contains(name) || lookupBuiltinCap(m_strings.view(name)) != kInvalidCap) {
+            || curMod().capsetByName.contains(name) || curMod().traitByName.contains(name)
+            || lookupBuiltinCap(m_strings.view(name)) != kInvalidCap) {
             m_diags.error("E_SEMA_DUPLICATE_TYPE", sp, "duplicate type '" + std::string(m_strings.view(name)) + "'");
             return true;
         }
@@ -4487,6 +4639,1963 @@ private:
             || b == "Send" || b == "Share";
     }
 
+    TraitId resolveTraitByPath(uint32_t modId, std::string_view path, Span sp, bool reportErrors = true)
+    {
+        if (modId >= m_modules.size()) {
+            return kInvalidTrait;
+        }
+        const size_t dot = path.find('.');
+        if (dot == std::string_view::npos) {
+            const auto& env = m_modules[modId];
+            if (const auto sit = env.traitSymByStr.find(path); sit != env.traitSymByStr.end()) {
+                return env.traitByName.at(sit->second);
+            }
+            return kInvalidTrait;
+        }
+        const std::string_view alias = path.substr(0, dot);
+        const std::string_view tname = path.substr(dot + 1);
+        if (tname.find('.') != std::string_view::npos) {
+            return kInvalidTrait;
+        }
+        const auto& env = m_modules[modId];
+        const auto ait = env.importAliasByStr.find(alias);
+        if (ait == env.importAliasByStr.end()) {
+            return kInvalidTrait;
+        }
+        const uint32_t targetModId = ait->second;
+        const auto& targetEnv = m_modules[targetModId];
+        const auto sit = targetEnv.traitSymByStr.find(tname);
+        if (sit == targetEnv.traitSymByStr.end()) {
+            return kInvalidTrait;
+        }
+        const SymId tsym = sit->second;
+        if (targetModId != modId && !targetEnv.traitIsPub.at(tsym)) {
+            if (reportErrors) {
+                m_diags.error("E_SEMA_PRIVATE_ITEM", sp,
+                              "trait '" + std::string(tname) + "' in module '" + targetEnv.pathStr + "' is private",
+                              "mark the declaration `pub` to export it");
+            }
+        }
+        return targetEnv.traitByName.at(tsym);
+    }
+
+    void resolveTemplateBounds(GenericTemplate& tmpl)
+    {
+        for (auto& gp : tmpl.params) {
+            if (gp.isConst) {
+                continue;
+            }
+            gp.traitBounds.clear();
+            for (SymId bSym : gp.bounds) {
+                const std::string_view bName = m_strings.view(bSym);
+                if (isKnownBoundName(bName)) {
+                    continue;
+                }
+                const TraitId tid = resolveTraitByPath(tmpl.moduleId, bName, gp.span, /*reportErrors=*/true);
+                if (tid == kInvalidTrait) {
+                    m_diags.error("E_SEMA_UNKNOWN_BOUND", gp.span,
+                                  "unknown generic bound '" + std::string(bName) + "'");
+                    continue;
+                }
+                if (std::find(gp.traitBounds.begin(), gp.traitBounds.end(), tid) == gp.traitBounds.end()) {
+                    gp.traitBounds.push_back(tid);
+                }
+            }
+        }
+    }
+
+    TypePattern typeToPattern(TypeId tid) const
+    {
+        TypePattern p;
+        if (tid == kErrorType) {
+            p.kind = TypePattern::Kind::Invalid;
+            return p;
+        }
+        switch (m_out.types.kindOf(tid)) {
+        case TypeKind::Struct: {
+            const auto& si = m_out.types.structInfo(tid);
+            if (si.isGenericInst && si.declNode != kInvalidNode) {
+                p.kind = TypePattern::Kind::GenericApp;
+                p.ctorKind = TypePattern::CtorKind::UserDecl;
+                p.declNode = si.declNode;
+                for (const auto& ga : si.genericArgs) {
+                    if (ga.isConst) {
+                        TypePattern cp;
+                        cp.kind = TypePattern::Kind::ConstVal;
+                        cp.constVal = ga.constVal;
+                        p.args.push_back(std::move(cp));
+                    } else {
+                        p.args.push_back(typeToPattern(ga.typeVal));
+                    }
+                }
+                return p;
+            }
+            break;
+        }
+        case TypeKind::Enum: {
+            const auto& ei = m_out.types.enumInfo(tid);
+            if (ei.isGenericInst && ei.declNode != kInvalidNode) {
+                p.kind = TypePattern::Kind::GenericApp;
+                p.ctorKind = TypePattern::CtorKind::UserDecl;
+                p.declNode = ei.declNode;
+                for (const auto& ga : ei.genericArgs) {
+                    if (ga.isConst) {
+                        TypePattern cp;
+                        cp.kind = TypePattern::Kind::ConstVal;
+                        cp.constVal = ga.constVal;
+                        p.args.push_back(std::move(cp));
+                    } else {
+                        p.args.push_back(typeToPattern(ga.typeVal));
+                    }
+                }
+                return p;
+            }
+            break;
+        }
+        case TypeKind::Distinct: {
+            const auto& di = m_out.types.distinctInfo(tid);
+            if (di.isGenericInst && di.declNode != kInvalidNode) {
+                p.kind = TypePattern::Kind::GenericApp;
+                p.ctorKind = TypePattern::CtorKind::UserDecl;
+                p.declNode = di.declNode;
+                for (const auto& ga : di.genericArgs) {
+                    if (ga.isConst) {
+                        TypePattern cp;
+                        cp.kind = TypePattern::Kind::ConstVal;
+                        cp.constVal = ga.constVal;
+                        p.args.push_back(std::move(cp));
+                    } else {
+                        p.args.push_back(typeToPattern(ga.typeVal));
+                    }
+                }
+                return p;
+            }
+            break;
+        }
+        case TypeKind::Option:
+            p.kind = TypePattern::Kind::GenericApp;
+            p.ctorKind = TypePattern::CtorKind::Option;
+            p.args.push_back(typeToPattern(m_out.types.optionInfo(tid).inner));
+            return p;
+        case TypeKind::Vec:
+            p.kind = TypePattern::Kind::GenericApp;
+            p.ctorKind = TypePattern::CtorKind::Vec;
+            p.args.push_back(typeToPattern(m_out.types.vecInfo(tid).elem));
+            return p;
+        case TypeKind::TempVec:
+            p.kind = TypePattern::Kind::GenericApp;
+            p.ctorKind = TypePattern::CtorKind::TempVec;
+            p.args.push_back(typeToPattern(m_out.types.tempVecInfo(tid).elem));
+            return p;
+        case TypeKind::Atomic:
+            p.kind = TypePattern::Kind::GenericApp;
+            p.ctorKind = TypePattern::CtorKind::Atomic;
+            p.args.push_back(typeToPattern(m_out.types.atomicInfo(tid).elem));
+            return p;
+        case TypeKind::WeakLock:
+            p.kind = TypePattern::Kind::GenericApp;
+            p.ctorKind = TypePattern::CtorKind::WeakLock;
+            p.args.push_back(typeToPattern(m_out.types.weakLockInfo(tid).inner));
+            return p;
+        case TypeKind::CPtr:
+            p.kind = TypePattern::Kind::GenericApp;
+            p.ctorKind = TypePattern::CtorKind::CPtr;
+            p.flagBit = m_out.types.cPtrInfo(tid).isMut;
+            p.args.push_back(typeToPattern(m_out.types.cPtrInfo(tid).pointee));
+            return p;
+        case TypeKind::Id:
+            p.kind = TypePattern::Kind::GenericApp;
+            p.ctorKind = TypePattern::CtorKind::Id;
+            p.args.push_back(typeToPattern(m_out.types.idInfo(tid).tableType));
+            return p;
+        case TypeKind::SimdVec: {
+            const auto& sv = m_out.types.simdVecInfo(tid);
+            p.kind = TypePattern::Kind::GenericApp;
+            p.ctorKind = TypePattern::CtorKind::SimdVec;
+            p.args.push_back(typeToPattern(sv.elem));
+            TypePattern lp;
+            lp.kind = TypePattern::Kind::ConstVal;
+            lp.constVal = sv.lanes;
+            p.args.push_back(std::move(lp));
+            return p;
+        }
+        case TypeKind::Array: {
+            const auto& ai = m_out.types.arrayInfo(tid);
+            p.kind = TypePattern::Kind::GenericApp;
+            p.ctorKind = TypePattern::CtorKind::Array;
+            p.args.push_back(typeToPattern(ai.elem));
+            TypePattern lp;
+            lp.kind = TypePattern::Kind::ConstVal;
+            lp.constVal = ai.length;
+            p.args.push_back(std::move(lp));
+            return p;
+        }
+        case TypeKind::Tuple: {
+            const auto& ti = m_out.types.tupleInfo(tid);
+            p.kind = TypePattern::Kind::GenericApp;
+            p.ctorKind = TypePattern::CtorKind::Tuple;
+            for (TypeId e : ti.elems) {
+                p.args.push_back(typeToPattern(e));
+            }
+            return p;
+        }
+        case TypeKind::ViewSlice: {
+            const auto& vi = m_out.types.viewSliceInfo(tid);
+            if (!vi.isMut && vi.elem == kU8Type) {
+                p.kind = TypePattern::Kind::Concrete;
+                p.concreteType = kStrType;
+                return p;
+            }
+            p.kind = TypePattern::Kind::GenericApp;
+            p.ctorKind = TypePattern::CtorKind::ViewSlice;
+            p.flagBit = vi.isMut;
+            p.args.push_back(typeToPattern(vi.elem));
+            return p;
+        }
+        case TypeKind::FnType: {
+            const auto& fti = m_out.types.fnTypeInfo(tid);
+            p.kind = TypePattern::Kind::GenericApp;
+            p.ctorKind = TypePattern::CtorKind::FnType;
+            p.closureKind = fti.kind;
+            p.fnParamModes = fti.paramModes;
+            p.fnNeedsCaps = fti.needsCaps;
+            std::sort(p.fnNeedsCaps.begin(), p.fnNeedsCaps.end());
+            p.fnNeedsCaps.erase(std::unique(p.fnNeedsCaps.begin(), p.fnNeedsCaps.end()), p.fnNeedsCaps.end());
+            for (TypeId pt : fti.paramTypes) {
+                p.args.push_back(typeToPattern(pt));
+            }
+            p.args.push_back(typeToPattern(fti.retType));
+            if (fti.errorType == kErrorType) {
+                TypePattern noErr;
+                noErr.kind = TypePattern::Kind::None;
+                p.args.push_back(std::move(noErr));
+            } else {
+                p.args.push_back(typeToPattern(fti.errorType));
+            }
+            return p;
+        }
+        case TypeKind::ErrorUnion: {
+            const auto& eu = m_out.types.errorUnionInfo(tid);
+            p.kind = TypePattern::Kind::GenericApp;
+            p.ctorKind = TypePattern::CtorKind::Tuple;
+            for (TypeId v : eu.variants) {
+                p.args.push_back(typeToPattern(v));
+            }
+            return p;
+        }
+        default:
+            break;
+        }
+        p.kind = TypePattern::Kind::Concrete;
+        p.concreteType = tid;
+        return p;
+    }
+
+    TypePattern buildConstPattern(NodeId argNode, uint32_t modId, const std::vector<GenParamInfo>& genParams,
+                                  bool reportErrors)
+    {
+        TypePattern p;
+        if (argNode == kInvalidNode) {
+            return p;
+        }
+        const uint32_t prevMod = m_curMod;
+        m_curMod = modId;
+        if (m_ast.kinds[argNode] == NodeKind::TypePath && m_ast.b[argNode] == 0) {
+            const SymId sym = m_ast.names[argNode];
+            for (uint32_t i = 0; i < genParams.size(); ++i) {
+                if (genParams[i].isConst && genParams[i].name == sym) {
+                    m_curMod = prevMod;
+                    p.kind = TypePattern::Kind::ConstVar;
+                    p.paramIdx = i;
+                    return p;
+                }
+            }
+        }
+        if (m_ast.kinds[argNode] == NodeKind::IdentExpr) {
+            const SymId sym = m_ast.names[argNode];
+            for (uint32_t i = 0; i < genParams.size(); ++i) {
+                if (genParams[i].isConst && genParams[i].name == sym) {
+                    m_curMod = prevMod;
+                    p.kind = TypePattern::Kind::ConstVar;
+                    p.paramIdx = i;
+                    return p;
+                }
+            }
+        }
+        uint64_t val = 0;
+        if (evalConstGenericArg(argNode, val)) {
+            m_curMod = prevMod;
+            p.kind = TypePattern::Kind::ConstVal;
+            p.constVal = val;
+            return p;
+        }
+        m_curMod = prevMod;
+        if (reportErrors) {
+            m_diags.error("E_SEMA_CONST_GENERIC_ARG", m_ast.spans[argNode],
+                          "const generic argument must be a non-negative integer constant or const generic parameter");
+        }
+        return p;
+    }
+
+    static TypePattern substPattern(const TypePattern& pat, const std::vector<TypePattern>& argPats)
+    {
+        if ((pat.kind == TypePattern::Kind::ParamVar || pat.kind == TypePattern::Kind::ConstVar)
+            && pat.paramIdx < argPats.size()) {
+            return argPats[pat.paramIdx];
+        }
+        TypePattern out = pat;
+        for (auto& a : out.args) {
+            a = substPattern(a, argPats);
+        }
+        if (out.kind == TypePattern::Kind::GenericApp && out.ctorKind == TypePattern::CtorKind::ViewSlice
+            && !out.flagBit && out.args.size() == 1 && out.args[0].kind == TypePattern::Kind::Concrete
+            && out.args[0].concreteType == kU8Type) {
+            TypePattern strPat;
+            strPat.kind = TypePattern::Kind::Concrete;
+            strPat.concreteType = kStrType;
+            return strPat;
+        }
+        return out;
+    }
+
+    TypePattern buildTypePattern(NodeId node, uint32_t modId, const std::vector<GenParamInfo>& genParams,
+                                 const TypePattern* selfPat, bool reportErrors, uint32_t depth = 0)
+    {
+        TypePattern out;
+        if (depth >= 32) {
+            return out;
+        }
+        if (node == kInvalidNode) {
+            out.kind = TypePattern::Kind::Concrete;
+            out.concreteType = kUnitType;
+            return out;
+        }
+        const uint32_t prevMod = m_curMod;
+        m_curMod = modId;
+        auto finish = [&](TypePattern res) {
+            m_curMod = prevMod;
+            return res;
+        };
+
+        switch (m_ast.kinds[node]) {
+        case NodeKind::TypePath: {
+            const SymId sym = m_ast.names[node];
+            const std::string_view name = m_strings.view(sym);
+            const uint32_t argStart = m_ast.a[node];
+            const uint32_t argCount = m_ast.b[node];
+            if (sym == m_selfSym && selfPat != nullptr) {
+                if (argCount > 0 && reportErrors) {
+                    m_diags.error("E_SEMA_GENERIC_ARITY", m_ast.spans[node], "'Self' takes no generic arguments");
+                }
+                return finish(*selfPat);
+            }
+            for (uint32_t i = 0; i < genParams.size(); ++i) {
+                if (!genParams[i].isConst && genParams[i].name == sym) {
+                    if (argCount > 0 && reportErrors) {
+                        m_diags.error("E_SEMA_GENERIC_ARITY", m_ast.spans[node],
+                                      "type parameter '" + std::string(name) + "' takes no generic arguments");
+                    }
+                    out.kind = TypePattern::Kind::ParamVar;
+                    out.paramIdx = i;
+                    return finish(out);
+                }
+            }
+            if (const TypeId prim = resolveBuiltinTypeName(name); prim != kErrorType) {
+                if (argCount > 0 && reportErrors) {
+                    m_diags.error("E_SEMA_GENERIC_ARITY", m_ast.spans[node],
+                                  "primitive type '" + std::string(name) + "' takes no generic arguments");
+                }
+                return finish(typeToPattern(prim));
+            }
+            auto buildUnaryBuiltin = [&](TypePattern::CtorKind ck, bool isMut = false) -> TypePattern {
+                if (argCount != 1) {
+                    if (reportErrors) {
+                        m_diags.error("E_SEMA_GENERIC_ARITY", m_ast.spans[node],
+                                      "'" + std::string(name) + "' requires 1 type argument");
+                    }
+                    return TypePattern{};
+                }
+                TypePattern gp;
+                gp.kind = TypePattern::Kind::GenericApp;
+                gp.ctorKind = ck;
+                gp.flagBit = isMut;
+                gp.args.push_back(
+                    buildTypePattern(listItem(argStart, 0), modId, genParams, selfPat, reportErrors, depth + 1));
+                return gp;
+            };
+            if (name == "Option") {
+                return finish(buildUnaryBuiltin(TypePattern::CtorKind::Option));
+            }
+            if (name == "Vec") {
+                return finish(buildUnaryBuiltin(TypePattern::CtorKind::Vec));
+            }
+            if (name == "TempVec") {
+                return finish(buildUnaryBuiltin(TypePattern::CtorKind::TempVec));
+            }
+            if (name == "Atomic") {
+                return finish(buildUnaryBuiltin(TypePattern::CtorKind::Atomic));
+            }
+            if (name == "WeakLock") {
+                return finish(buildUnaryBuiltin(TypePattern::CtorKind::WeakLock));
+            }
+            if (name == "Id") {
+                return finish(buildUnaryBuiltin(TypePattern::CtorKind::Id));
+            }
+            if (name == "CPtr") {
+                const bool isMut = (argCount == 1) && ((m_ast.flags[listItem(argStart, 0)] & kFlagTypeArgMut) != 0);
+                return finish(buildUnaryBuiltin(TypePattern::CtorKind::CPtr, isMut));
+            }
+            if (name == "vec") {
+                if (argCount != 2) {
+                    if (reportErrors) {
+                        m_diags.error("E_SEMA_GENERIC_ARITY", m_ast.spans[node],
+                                      "'vec' requires 2 generic arguments: `vec[T, lanes]`");
+                    }
+                    return finish(TypePattern{});
+                }
+                TypePattern gp;
+                gp.kind = TypePattern::Kind::GenericApp;
+                gp.ctorKind = TypePattern::CtorKind::SimdVec;
+                gp.args.push_back(
+                    buildTypePattern(listItem(argStart, 0), modId, genParams, selfPat, reportErrors, depth + 1));
+                gp.args.push_back(buildConstPattern(listItem(argStart, 1), modId, genParams, reportErrors));
+                return finish(gp);
+            }
+            if (name == "ScopeHandle") {
+                return finish(typeToPattern(kScopeHandleType));
+            }
+            if (name == "CError") {
+                return finish(typeToPattern(m_out.cErrorType));
+            }
+            if (name == "CppError") {
+                return finish(typeToPattern(m_out.cppErrorType));
+            }
+
+            // Look up local or imported generic type template or concrete type.
+            const GenericTemplate* tmpl = nullptr;
+            TypeId concreteTy = kErrorType;
+            const size_t dot = name.find('.');
+            if (dot != std::string_view::npos) {
+                const std::string_view alias = name.substr(0, dot);
+                const std::string_view tname = name.substr(dot + 1);
+                if (const auto ait = m_modules[modId].importAliasByStr.find(alias);
+                    ait != m_modules[modId].importAliasByStr.end()) {
+                    const uint32_t targetMod = ait->second;
+                    tmpl = lookupGenericTypeTemplate(targetMod, tname, m_ast.spans[node], /*reportMissing=*/false);
+                    if (tmpl == nullptr) {
+                        if (reportErrors) {
+                            concreteTy = lookupImportedType(targetMod, tname, m_ast.spans[node]);
+                        } else {
+                            const auto& tenv = m_modules[targetMod];
+                            if (const auto sit = tenv.typeSymByStr.find(tname); sit != tenv.typeSymByStr.end()) {
+                                concreteTy = tenv.typeByName.at(sit->second);
+                            }
+                        }
+                    }
+                } else if (reportErrors) {
+                    m_diags.error("E_SEMA_UNKNOWN_TYPE", m_ast.spans[node],
+                                  "unknown module alias '" + std::string(alias) + "' in type '" + std::string(name)
+                                      + "'");
+                    return finish(TypePattern{});
+                }
+            } else {
+                const auto& env = m_modules[modId];
+                if (const auto git = env.genericTypes.find(sym); git != env.genericTypes.end()) {
+                    tmpl = &git->second;
+                } else if (const auto tit = env.typeByName.find(sym); tit != env.typeByName.end()) {
+                    concreteTy = tit->second;
+                } else if (env.pendingAliases.contains(sym)) {
+                    concreteTy = resolveAliasInModule(modId, sym);
+                } else if (reportErrors) {
+                    m_diags.error("E_SEMA_UNKNOWN_TYPE", m_ast.spans[node], "unknown type '" + std::string(name) + "'");
+                    return finish(TypePattern{});
+                }
+            }
+
+            if (tmpl != nullptr) {
+                if (argCount > tmpl->params.size()) {
+                    if (reportErrors) {
+                        m_diags.error("E_SEMA_GENERIC_ARITY", m_ast.spans[node],
+                                      "expected at most " + std::to_string(tmpl->params.size())
+                                          + " generic arguments, got " + std::to_string(argCount));
+                    }
+                    return finish(TypePattern{});
+                }
+                std::vector<TypePattern> argPats;
+                argPats.reserve(tmpl->params.size());
+                for (size_t i = 0; i < tmpl->params.size(); ++i) {
+                    const auto& gp = tmpl->params[i];
+                    if (i < argCount) {
+                        const NodeId aNode = listItem(argStart, static_cast<uint32_t>(i));
+                        if (gp.isConst) {
+                            argPats.push_back(buildConstPattern(aNode, modId, genParams, reportErrors));
+                        } else {
+                            argPats.push_back(
+                                buildTypePattern(aNode, modId, genParams, selfPat, reportErrors, depth + 1));
+                        }
+                    } else if (!gp.isConst && gp.constOrDefaultType != kInvalidNode) {
+                        // Resolve default type argument in template's module.
+                        argPats.push_back(buildTypePattern(gp.constOrDefaultType, tmpl->moduleId, {}, nullptr,
+                                                           reportErrors, depth + 1));
+                    } else {
+                        if (reportErrors) {
+                            m_diags.error("E_SEMA_GENERIC_ARITY", m_ast.spans[node],
+                                          "missing generic argument for '" + std::string(m_strings.view(gp.name))
+                                              + "'");
+                        }
+                        return finish(TypePattern{});
+                    }
+                }
+                // Expand non-distinct generic type aliases structurally at the pattern level.
+                if (m_ast.kinds[tmpl->declNode] == NodeKind::TypeDecl
+                    && (m_ast.flags[tmpl->declNode] & kFlagDistinct) == 0) {
+                    const NodeId rhsNode = m_ast.c[tmpl->declNode];
+                    const TypePattern rhsPat =
+                        buildTypePattern(rhsNode, tmpl->moduleId, tmpl->params, nullptr, reportErrors, depth + 1);
+                    return finish(substPattern(rhsPat, argPats));
+                }
+                TypePattern gp;
+                gp.kind = TypePattern::Kind::GenericApp;
+                gp.ctorKind = TypePattern::CtorKind::UserDecl;
+                gp.declNode = tmpl->declNode;
+                gp.args = std::move(argPats);
+                return finish(gp);
+            }
+
+            if (concreteTy != kErrorType) {
+                if (argCount > 0 && reportErrors) {
+                    m_diags.error("E_SEMA_GENERIC_ARITY", m_ast.spans[node],
+                                  "type '" + std::string(name) + "' takes no generic arguments");
+                }
+                return finish(typeToPattern(concreteTy));
+            }
+            return finish(TypePattern{});
+        }
+        case NodeKind::TypeView: {
+            const uint32_t f = m_ast.flags[node];
+            const bool isMut = (f & kFlagMut) != 0;
+            const bool isSlice = (f & kFlagSlice) != 0;
+            const TypePattern inner =
+                buildTypePattern(m_ast.a[node], modId, genParams, selfPat, reportErrors, depth + 1);
+            if (!isSlice) {
+                return finish(inner);
+            }
+            if (!isMut && inner.kind == TypePattern::Kind::Concrete && inner.concreteType == kU8Type) {
+                out.kind = TypePattern::Kind::Concrete;
+                out.concreteType = kStrType;
+                return finish(out);
+            }
+            out.kind = TypePattern::Kind::GenericApp;
+            out.ctorKind = TypePattern::CtorKind::ViewSlice;
+            out.flagBit = isMut;
+            out.args.push_back(inner);
+            return finish(out);
+        }
+        case NodeKind::TypeArray: {
+            out.kind = TypePattern::Kind::GenericApp;
+            out.ctorKind = TypePattern::CtorKind::Array;
+            out.args.push_back(buildTypePattern(m_ast.a[node], modId, genParams, selfPat, reportErrors, depth + 1));
+            out.args.push_back(buildConstPattern(m_ast.b[node], modId, genParams, reportErrors));
+            return finish(out);
+        }
+        case NodeKind::TypeTuple: {
+            const uint32_t s = m_ast.a[node];
+            const uint32_t c = m_ast.b[node];
+            if (c == 0) {
+                out.kind = TypePattern::Kind::Concrete;
+                out.concreteType = kUnitType;
+                return finish(out);
+            }
+            out.kind = TypePattern::Kind::GenericApp;
+            out.ctorKind = TypePattern::CtorKind::Tuple;
+            for (uint32_t i = 0; i < c; ++i) {
+                out.args.push_back(
+                    buildTypePattern(listItem(s, i), modId, genParams, selfPat, reportErrors, depth + 1));
+            }
+            return finish(out);
+        }
+        case NodeKind::TypeFn: {
+            const uint32_t f = m_ast.flags[node];
+            ClosureKind ck = ClosureKind::Fn;
+            if ((f & kFlagOwn) != 0) {
+                ck = ((f & kFlagOnce) != 0) ? ClosureKind::OwnFnOnce
+                    : ((f & kFlagMut) != 0) ? ClosureKind::OwnFnMut
+                                            : ClosureKind::OwnFn;
+            } else if ((f & kFlagPar) != 0) {
+                ck = ((f & kFlagOnce) != 0) ? ClosureKind::ParFnOnce : ClosureKind::ParFn;
+            } else if ((f & kFlagMut) != 0) {
+                ck = ClosureKind::FnMut;
+            }
+            out.kind = TypePattern::Kind::GenericApp;
+            out.ctorKind = TypePattern::CtorKind::FnType;
+            out.closureKind = ck;
+            const uint32_t s = m_ast.a[node];
+            const uint32_t c = m_ast.b[node];
+            std::vector<TypePattern> failPats;
+            for (uint32_t i = 0; i < c; ++i) {
+                const NodeId item = listItem(s, i);
+                if (item == kInvalidNode) {
+                    continue;
+                }
+                if (m_ast.kinds[item] == NodeKind::Param) {
+                    const uint32_t pf = m_ast.flags[item];
+                    ParamMode pm = ParamMode::In;
+                    if ((pf & kFlagInout) != 0) {
+                        pm = ParamMode::Inout;
+                    } else if ((pf & kFlagMove) != 0) {
+                        pm = ParamMode::Move;
+                    } else if ((pf & kFlagIn) != 0) {
+                        pm = ParamMode::InBorrow;
+                    }
+                    out.fnParamModes.push_back(pm);
+                    out.args.push_back(
+                        buildTypePattern(m_ast.a[item], modId, genParams, selfPat, reportErrors, depth + 1));
+                } else if (m_ast.kinds[item] == NodeKind::NeedsItem) {
+                    resolveNeedsPath(m_strings.view(m_ast.names[item]), m_ast.spans[item], out.fnNeedsCaps);
+                } else if (m_ast.kinds[item] == NodeKind::FailsItem) {
+                    failPats.push_back(
+                        buildTypePattern(m_ast.a[item], modId, genParams, selfPat, reportErrors, depth + 1));
+                }
+            }
+            std::sort(out.fnNeedsCaps.begin(), out.fnNeedsCaps.end());
+            out.fnNeedsCaps.erase(std::unique(out.fnNeedsCaps.begin(), out.fnNeedsCaps.end()), out.fnNeedsCaps.end());
+            out.args.push_back(buildTypePattern(m_ast.c[node], modId, genParams, selfPat, reportErrors, depth + 1));
+            if (failPats.empty()) {
+                TypePattern noErr;
+                noErr.kind = TypePattern::Kind::None;
+                out.args.push_back(std::move(noErr));
+            } else if (failPats.size() == 1) {
+                out.args.push_back(std::move(failPats[0]));
+            } else {
+                TypePattern eu;
+                eu.kind = TypePattern::Kind::GenericApp;
+                eu.ctorKind = TypePattern::CtorKind::Tuple;
+                eu.args = std::move(failPats);
+                out.args.push_back(std::move(eu));
+            }
+            return finish(out);
+        }
+        default:
+            return finish(TypePattern{});
+        }
+    }
+
+    static bool patternContainsAnyVar(const TypePattern& p)
+    {
+        if (p.kind == TypePattern::Kind::ParamVar || p.kind == TypePattern::Kind::ConstVar) {
+            return true;
+        }
+        for (const auto& a : p.args) {
+            if (patternContainsAnyVar(a)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    static bool patternMentionsParam(const TypePattern& p, uint32_t paramIdx)
+    {
+        if ((p.kind == TypePattern::Kind::ParamVar || p.kind == TypePattern::Kind::ConstVar)
+            && p.paramIdx == paramIdx) {
+            return true;
+        }
+        for (const auto& a : p.args) {
+            if (patternMentionsParam(a, paramIdx)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    static bool patternsEqual(const TypePattern& a, const TypePattern& b)
+    {
+        if (a.kind == TypePattern::Kind::Invalid && b.kind == TypePattern::Kind::Invalid) {
+            return true;
+        }
+        if (a.kind == TypePattern::Kind::Invalid || b.kind == TypePattern::Kind::Invalid) {
+            return false;
+        }
+        if (a.kind != b.kind) {
+            return false;
+        }
+        switch (a.kind) {
+        case TypePattern::Kind::None:
+            return true;
+        case TypePattern::Kind::Concrete:
+            return a.concreteType == b.concreteType;
+        case TypePattern::Kind::ParamVar:
+        case TypePattern::Kind::ConstVar:
+            return a.paramIdx == b.paramIdx;
+        case TypePattern::Kind::ConstVal:
+            return a.constVal == b.constVal;
+        case TypePattern::Kind::GenericApp:
+            if (a.ctorKind != b.ctorKind || a.declNode != b.declNode || a.flagBit != b.flagBit
+                || a.closureKind != b.closureKind || a.fnParamModes != b.fnParamModes || a.fnNeedsCaps != b.fnNeedsCaps
+                || a.args.size() != b.args.size()) {
+                return false;
+            }
+            for (size_t i = 0; i < a.args.size(); ++i) {
+                if (!patternsEqual(a.args[i], b.args[i])) {
+                    return false;
+                }
+            }
+            return true;
+        case TypePattern::Kind::Invalid:
+            return true;
+        }
+        return false;
+    }
+
+    static bool patternsUnify(const TypePattern& lhs, const TypePattern& rhs)
+    {
+        using VarKey = std::pair<uint8_t, uint32_t>;
+        using Term = std::pair<uint8_t, const TypePattern*>;
+        std::map<VarKey, Term> subst;
+
+        auto deref = [&](Term t) -> Term {
+            for (int steps = 0; steps < 64; ++steps) {
+                if (t.second->kind != TypePattern::Kind::ParamVar && t.second->kind != TypePattern::Kind::ConstVar) {
+                    return t;
+                }
+                const auto it = subst.find(VarKey{t.first, t.second->paramIdx});
+                if (it == subst.end()) {
+                    return t;
+                }
+                t = it->second;
+            }
+            return t;
+        };
+
+        auto occurs = [&](auto& self, VarKey v, Term t) -> bool {
+            t = deref(t);
+            if (t.second->kind == TypePattern::Kind::ParamVar || t.second->kind == TypePattern::Kind::ConstVar) {
+                return t.first == v.first && t.second->paramIdx == v.second;
+            }
+            for (const auto& child : t.second->args) {
+                if (self(self, v, Term{t.first, &child})) {
+                    return true;
+                }
+            }
+            return false;
+        };
+
+        auto unify = [&](auto& self, Term a, Term b) -> bool {
+            a = deref(a);
+            b = deref(b);
+            if (a.second->kind == TypePattern::Kind::Invalid || b.second->kind == TypePattern::Kind::Invalid) {
+                return false;
+            }
+            const bool aIsVar =
+                (a.second->kind == TypePattern::Kind::ParamVar || a.second->kind == TypePattern::Kind::ConstVar);
+            const bool bIsVar =
+                (b.second->kind == TypePattern::Kind::ParamVar || b.second->kind == TypePattern::Kind::ConstVar);
+            if (aIsVar && bIsVar && a.first == b.first && a.second->paramIdx == b.second->paramIdx) {
+                return true;
+            }
+            if (aIsVar) {
+                if (b.second->kind == TypePattern::Kind::None) {
+                    return false;
+                }
+                const bool aIsConst = (a.second->kind == TypePattern::Kind::ConstVar);
+                const bool bIsConst =
+                    (b.second->kind == TypePattern::Kind::ConstVar || b.second->kind == TypePattern::Kind::ConstVal);
+                if (aIsConst != bIsConst) {
+                    return false;
+                }
+                const VarKey vk{a.first, a.second->paramIdx};
+                if (occurs(occurs, vk, b)) {
+                    return false;
+                }
+                subst[vk] = b;
+                return true;
+            }
+            if (bIsVar) {
+                if (a.second->kind == TypePattern::Kind::None) {
+                    return false;
+                }
+                const bool bIsConst = (b.second->kind == TypePattern::Kind::ConstVar);
+                const bool aIsConst =
+                    (a.second->kind == TypePattern::Kind::ConstVar || a.second->kind == TypePattern::Kind::ConstVal);
+                if (aIsConst != bIsConst) {
+                    return false;
+                }
+                const VarKey vk{b.first, b.second->paramIdx};
+                if (occurs(occurs, vk, a)) {
+                    return false;
+                }
+                subst[vk] = a;
+                return true;
+            }
+            if (a.second->kind != b.second->kind) {
+                return false;
+            }
+            switch (a.second->kind) {
+            case TypePattern::Kind::None:
+                return true;
+            case TypePattern::Kind::Concrete:
+                return a.second->concreteType == b.second->concreteType;
+            case TypePattern::Kind::ConstVal:
+                return a.second->constVal == b.second->constVal;
+            case TypePattern::Kind::GenericApp:
+                if (a.second->ctorKind != b.second->ctorKind || a.second->declNode != b.second->declNode
+                    || a.second->flagBit != b.second->flagBit || a.second->closureKind != b.second->closureKind
+                    || a.second->fnParamModes != b.second->fnParamModes
+                    || a.second->fnNeedsCaps != b.second->fnNeedsCaps
+                    || a.second->args.size() != b.second->args.size()) {
+                    return false;
+                }
+                for (size_t i = 0; i < a.second->args.size(); ++i) {
+                    if (!self(self, Term{a.first, &a.second->args[i]}, Term{b.first, &b.second->args[i]})) {
+                        return false;
+                    }
+                }
+                return true;
+            default:
+                return false;
+            }
+        };
+
+        return unify(unify, Term{0, &lhs}, Term{1, &rhs});
+    }
+
+    bool matchPatternToConcreteImpl(const TypePattern& pat, TypeId concreteTy,
+                                    std::unordered_map<uint32_t, TypeId>& boundTypes,
+                                    std::unordered_map<uint32_t, uint64_t>& boundConsts) const
+    {
+        if (pat.kind == TypePattern::Kind::Invalid || concreteTy == kErrorType) {
+            return false;
+        }
+        if (pat.kind == TypePattern::Kind::ParamVar) {
+            if (const auto it = boundTypes.find(pat.paramIdx); it != boundTypes.end()) {
+                return it->second == concreteTy;
+            }
+            boundTypes[pat.paramIdx] = concreteTy;
+            return true;
+        }
+        if (pat.kind == TypePattern::Kind::Concrete) {
+            return pat.concreteType == concreteTy;
+        }
+        if (pat.kind != TypePattern::Kind::GenericApp) {
+            return false;
+        }
+        auto matchConst = [&](const TypePattern& cp, uint64_t val) -> bool {
+            if (cp.kind == TypePattern::Kind::ConstVal) {
+                return cp.constVal == val;
+            }
+            if (cp.kind == TypePattern::Kind::ConstVar) {
+                if (const auto it = boundConsts.find(cp.paramIdx); it != boundConsts.end()) {
+                    return it->second == val;
+                }
+                boundConsts[cp.paramIdx] = val;
+                return true;
+            }
+            return false;
+        };
+        const TypeKind tk = m_out.types.kindOf(concreteTy);
+        switch (pat.ctorKind) {
+        case TypePattern::CtorKind::UserDecl: {
+            const std::vector<GenericArgDisplay>* gargs = nullptr;
+            NodeId decl = kInvalidNode;
+            if (tk == TypeKind::Struct && m_out.types.structInfo(concreteTy).isGenericInst) {
+                decl = m_out.types.structInfo(concreteTy).declNode;
+                gargs = &m_out.types.structInfo(concreteTy).genericArgs;
+            } else if (tk == TypeKind::Enum && m_out.types.enumInfo(concreteTy).isGenericInst) {
+                decl = m_out.types.enumInfo(concreteTy).declNode;
+                gargs = &m_out.types.enumInfo(concreteTy).genericArgs;
+            } else if (tk == TypeKind::Distinct && m_out.types.distinctInfo(concreteTy).isGenericInst) {
+                decl = m_out.types.distinctInfo(concreteTy).declNode;
+                gargs = &m_out.types.distinctInfo(concreteTy).genericArgs;
+            }
+            if (decl != pat.declNode || gargs == nullptr || gargs->size() != pat.args.size()) {
+                return false;
+            }
+            for (size_t i = 0; i < gargs->size(); ++i) {
+                if ((*gargs)[i].isConst) {
+                    if (!matchConst(pat.args[i], (*gargs)[i].constVal)) {
+                        return false;
+                    }
+                } else {
+                    if (!matchPatternToConcreteImpl(pat.args[i], (*gargs)[i].typeVal, boundTypes, boundConsts)) {
+                        return false;
+                    }
+                }
+            }
+            return true;
+        }
+        case TypePattern::CtorKind::Option:
+            return tk == TypeKind::Option && pat.args.size() == 1
+                && matchPatternToConcreteImpl(pat.args[0], m_out.types.optionInfo(concreteTy).inner, boundTypes,
+                                              boundConsts);
+        case TypePattern::CtorKind::Vec:
+            return tk == TypeKind::Vec && pat.args.size() == 1
+                && matchPatternToConcreteImpl(pat.args[0], m_out.types.vecInfo(concreteTy).elem, boundTypes,
+                                              boundConsts);
+        case TypePattern::CtorKind::TempVec:
+            return tk == TypeKind::TempVec && pat.args.size() == 1
+                && matchPatternToConcreteImpl(pat.args[0], m_out.types.tempVecInfo(concreteTy).elem, boundTypes,
+                                              boundConsts);
+        case TypePattern::CtorKind::Atomic:
+            return tk == TypeKind::Atomic && pat.args.size() == 1
+                && matchPatternToConcreteImpl(pat.args[0], m_out.types.atomicInfo(concreteTy).elem, boundTypes,
+                                              boundConsts);
+        case TypePattern::CtorKind::WeakLock:
+            return tk == TypeKind::WeakLock && pat.args.size() == 1
+                && matchPatternToConcreteImpl(pat.args[0], m_out.types.weakLockInfo(concreteTy).inner, boundTypes,
+                                              boundConsts);
+        case TypePattern::CtorKind::CPtr:
+            return tk == TypeKind::CPtr && m_out.types.cPtrInfo(concreteTy).isMut == pat.flagBit && pat.args.size() == 1
+                && matchPatternToConcreteImpl(pat.args[0], m_out.types.cPtrInfo(concreteTy).pointee, boundTypes,
+                                              boundConsts);
+        case TypePattern::CtorKind::Id:
+            return tk == TypeKind::Id && pat.args.size() == 1
+                && matchPatternToConcreteImpl(pat.args[0], m_out.types.idInfo(concreteTy).tableType, boundTypes,
+                                              boundConsts);
+        case TypePattern::CtorKind::SimdVec:
+            return tk == TypeKind::SimdVec && pat.args.size() == 2
+                && matchPatternToConcreteImpl(pat.args[0], m_out.types.simdVecInfo(concreteTy).elem, boundTypes,
+                                              boundConsts)
+                && matchConst(pat.args[1], m_out.types.simdVecInfo(concreteTy).lanes);
+        case TypePattern::CtorKind::Array:
+            return tk == TypeKind::Array && pat.args.size() == 2
+                && matchPatternToConcreteImpl(pat.args[0], m_out.types.arrayInfo(concreteTy).elem, boundTypes,
+                                              boundConsts)
+                && matchConst(pat.args[1], m_out.types.arrayInfo(concreteTy).length);
+        case TypePattern::CtorKind::Tuple: {
+            if (tk != TypeKind::Tuple) {
+                return false;
+            }
+            const auto& elems = m_out.types.tupleInfo(concreteTy).elems;
+            if (elems.size() != pat.args.size()) {
+                return false;
+            }
+            for (size_t i = 0; i < elems.size(); ++i) {
+                if (!matchPatternToConcreteImpl(pat.args[i], elems[i], boundTypes, boundConsts)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        case TypePattern::CtorKind::ViewSlice:
+            if (tk == TypeKind::Str && !pat.flagBit && pat.args.size() == 1) {
+                return matchPatternToConcreteImpl(pat.args[0], kU8Type, boundTypes, boundConsts);
+            }
+            return tk == TypeKind::ViewSlice && m_out.types.viewSliceInfo(concreteTy).isMut == pat.flagBit
+                && pat.args.size() == 1
+                && matchPatternToConcreteImpl(pat.args[0], m_out.types.viewSliceInfo(concreteTy).elem, boundTypes,
+                                              boundConsts);
+        case TypePattern::CtorKind::FnType: {
+            if (tk != TypeKind::FnType) {
+                return false;
+            }
+            const auto& fti = m_out.types.fnTypeInfo(concreteTy);
+            if (fti.kind != pat.closureKind || fti.paramModes != pat.fnParamModes) {
+                return false;
+            }
+            std::vector<CapId> fCaps = fti.needsCaps;
+            std::sort(fCaps.begin(), fCaps.end());
+            fCaps.erase(std::unique(fCaps.begin(), fCaps.end()), fCaps.end());
+            if (fCaps != pat.fnNeedsCaps) {
+                return false;
+            }
+            if (pat.args.size() != fti.paramTypes.size() + 2) {
+                return false;
+            }
+            for (size_t i = 0; i < fti.paramTypes.size(); ++i) {
+                if (!matchPatternToConcreteImpl(pat.args[i], fti.paramTypes[i], boundTypes, boundConsts)) {
+                    return false;
+                }
+            }
+            if (!matchPatternToConcreteImpl(pat.args[fti.paramTypes.size()], fti.retType, boundTypes, boundConsts)) {
+                return false;
+            }
+            const auto& errPat = pat.args[fti.paramTypes.size() + 1];
+            if (fti.errorType == kErrorType) {
+                return errPat.kind == TypePattern::Kind::None;
+            }
+            if (errPat.kind == TypePattern::Kind::None) {
+                return false;
+            }
+            if (m_out.types.kindOf(fti.errorType) == TypeKind::ErrorUnion
+                && errPat.kind == TypePattern::Kind::GenericApp && errPat.ctorKind == TypePattern::CtorKind::Tuple) {
+                const auto& variants = m_out.types.errorUnionInfo(fti.errorType).variants;
+                if (variants.size() != errPat.args.size()) {
+                    return false;
+                }
+                for (size_t i = 0; i < variants.size(); ++i) {
+                    if (!matchPatternToConcreteImpl(errPat.args[i], variants[i], boundTypes, boundConsts)) {
+                        return false;
+                    }
+                }
+                return true;
+            }
+            return matchPatternToConcreteImpl(errPat, fti.errorType, boundTypes, boundConsts);
+        }
+        }
+        return false;
+    }
+
+    bool matchPatternToConcrete(const TypePattern& pat, TypeId concreteTy, const std::vector<GenParamInfo>& genParams,
+                                std::vector<TypeId>& typeArgsOut, std::vector<uint64_t>& constArgsOut) const
+    {
+        std::unordered_map<uint32_t, TypeId> boundTypes;
+        std::unordered_map<uint32_t, uint64_t> boundConsts;
+        if (!matchPatternToConcreteImpl(pat, concreteTy, boundTypes, boundConsts)) {
+            return false;
+        }
+        typeArgsOut.clear();
+        constArgsOut.clear();
+        for (uint32_t i = 0; i < genParams.size(); ++i) {
+            if (genParams[i].isConst) {
+                const auto it = boundConsts.find(i);
+                if (it == boundConsts.end()) {
+                    return false;
+                }
+                constArgsOut.push_back(it->second);
+            } else {
+                const auto it = boundTypes.find(i);
+                if (it == boundTypes.end()) {
+                    return false;
+                }
+                typeArgsOut.push_back(it->second);
+            }
+        }
+        return true;
+    }
+
+    bool satisfiesTemplateBoundsQuiet(const GenericTemplate& tmpl, const std::vector<TypeId>& typeArgs)
+    {
+        size_t ti = 0;
+        for (const auto& gp : tmpl.params) {
+            if (gp.isConst) {
+                continue;
+            }
+            if (ti >= typeArgs.size()) {
+                return false;
+            }
+            const TypeId argTy = typeArgs[ti++];
+            if (argTy == kErrorType) {
+                return false;
+            }
+            if (gp.isLinear) {
+                if (m_out.types.isView(argTy)) {
+                    return false;
+                }
+            } else if (!m_out.types.isAffine(argTy)) {
+                return false;
+            }
+            for (SymId bSym : gp.bounds) {
+                const std::string_view bName = m_strings.view(bSym);
+                if (isKnownBoundName(bName) && !m_out.types.satisfiesBound(argTy, bName)) {
+                    return false;
+                }
+            }
+            for (TraitId tid : gp.traitBounds) {
+                if (!satisfiesTrait(argTy, tid)) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    bool satisfiesTrait(TypeId ty, TraitId traitId, uint32_t* matchedImplIdxOut = nullptr,
+                        std::vector<TypeId>* matchedTypeArgsOut = nullptr,
+                        std::vector<uint64_t>* matchedConstArgsOut = nullptr)
+    {
+        if (ty == kErrorType || traitId == kInvalidTrait || traitId >= m_out.traits.size()) {
+            return false;
+        }
+        if (m_traitCheckDepth >= kMaxInstDepth) {
+            return false;
+        }
+        ++m_traitCheckDepth;
+        for (uint32_t i = 0; i < m_traitImpls.size(); ++i) {
+            const auto& imp = m_traitImpls[i];
+            if (imp.traitId != traitId) {
+                continue;
+            }
+            if (!imp.isGeneric) {
+                if (imp.concreteTargetType == ty) {
+                    if (matchedImplIdxOut != nullptr) {
+                        *matchedImplIdxOut = i;
+                    }
+                    if (matchedTypeArgsOut != nullptr) {
+                        matchedTypeArgsOut->clear();
+                    }
+                    if (matchedConstArgsOut != nullptr) {
+                        matchedConstArgsOut->clear();
+                    }
+                    --m_traitCheckDepth;
+                    return true;
+                }
+            } else {
+                std::vector<TypeId> tArgs;
+                std::vector<uint64_t> cArgs;
+                if (matchPatternToConcrete(imp.targetPattern, ty, imp.implTmpl.params, tArgs, cArgs)
+                    && satisfiesTemplateBoundsQuiet(imp.implTmpl, tArgs)) {
+                    if (matchedImplIdxOut != nullptr) {
+                        *matchedImplIdxOut = i;
+                    }
+                    if (matchedTypeArgsOut != nullptr) {
+                        *matchedTypeArgsOut = std::move(tArgs);
+                    }
+                    if (matchedConstArgsOut != nullptr) {
+                        *matchedConstArgsOut = std::move(cArgs);
+                    }
+                    --m_traitCheckDepth;
+                    return true;
+                }
+            }
+        }
+        --m_traitCheckDepth;
+        return false;
+    }
+
+    void processTraitDeclSignatures(uint32_t modId, NodeId decl)
+    {
+        const SymId tname = m_ast.names[decl];
+        const auto tit = m_modules[modId].traitByName.find(tname);
+        if (tit == m_modules[modId].traitByName.end()) {
+            return;
+        }
+        const TraitId tid = tit->second;
+        if (m_out.traits[tid].declNode != decl) {
+            return;
+        }
+        const std::string traitNameStr = m_out.traits[tid].nameStr;
+        const uint32_t s = m_ast.a[decl];
+        const uint32_t c = m_ast.b[decl];
+        std::unordered_set<SymId> seenMethods;
+        TypePattern selfPlaceholder;
+        selfPlaceholder.kind = TypePattern::Kind::ParamVar;
+        selfPlaceholder.paramIdx = 0;
+
+        for (uint32_t i = 0; i < c; ++i) {
+            const NodeId item = listItem(s, i);
+            if (item == kInvalidNode || m_ast.kinds[item] != NodeKind::FnDecl) {
+                continue;
+            }
+            const SymId mname = m_ast.names[item];
+            if (!seenMethods.insert(mname).second) {
+                m_diags.error("E_SEMA_DUPLICATE_METHOD", m_ast.spans[item],
+                              "duplicate method '" + std::string(m_strings.view(mname)) + "' in trait '" + traitNameStr
+                                  + "'");
+                continue;
+            }
+            if (hasGenParams(item)) {
+                m_diags.error("E_SEMA_TRAIT_GENERIC_METHOD", m_ast.spans[item],
+                              "trait method '" + traitNameStr + "." + std::string(m_strings.view(mname))
+                                  + "' cannot declare method-level generic parameters");
+            }
+            TraitMethodInfo mi;
+            mi.name = mname;
+            mi.nameStr = std::string(m_strings.view(mname));
+            mi.declNode = item;
+            mi.retTypeNode = m_ast.c[item];
+
+            const uint32_t ps = m_ast.a[item];
+            const uint32_t pc = m_ast.b[item];
+            for (uint32_t j = 0; j < pc; ++j) {
+                const NodeId pItem = listItem(ps, j);
+                if (pItem == kInvalidNode) {
+                    continue;
+                }
+                if (m_ast.kinds[pItem] == NodeKind::Param) {
+                    TraitMethodParamSig psg;
+                    psg.name = m_ast.names[pItem];
+                    psg.typeNode = m_ast.a[pItem];
+                    const uint32_t pf = m_ast.flags[pItem];
+                    if ((pf & kFlagInout) != 0) {
+                        psg.mode = ParamMode::Inout;
+                    } else if ((pf & kFlagMove) != 0) {
+                        psg.mode = ParamMode::Move;
+                    } else if ((pf & kFlagIn) != 0) {
+                        psg.mode = ParamMode::InBorrow;
+                    } else {
+                        psg.mode = ParamMode::In;
+                    }
+                    // Validate parameter type with Self placeholder.
+                    (void)buildTypePattern(psg.typeNode, modId, {}, &selfPlaceholder, /*reportErrors=*/true);
+                    mi.params.push_back(psg);
+                } else if (m_ast.kinds[pItem] == NodeKind::NeedsItem) {
+                    resolveNeedsPath(m_strings.view(m_ast.names[pItem]), m_ast.spans[pItem], mi.needsCaps);
+                } else if (m_ast.kinds[pItem] == NodeKind::FailsItem) {
+                    const NodeId errNode = m_ast.a[pItem];
+                    (void)buildTypePattern(errNode, modId, {}, &selfPlaceholder, /*reportErrors=*/true);
+                    mi.failTypeNodes.push_back(errNode);
+                }
+            }
+            std::sort(mi.needsCaps.begin(), mi.needsCaps.end());
+            mi.needsCaps.erase(std::unique(mi.needsCaps.begin(), mi.needsCaps.end()), mi.needsCaps.end());
+            if (mi.retTypeNode != kInvalidNode) {
+                (void)buildTypePattern(mi.retTypeNode, modId, {}, &selfPlaceholder, /*reportErrors=*/true);
+            }
+            m_out.traits[tid].methods.push_back(std::move(mi));
+        }
+    }
+
+    void processImplDecls(uint32_t realModCount)
+    {
+        for (uint32_t modId = 0; modId < realModCount; ++modId) {
+            m_curMod = modId;
+            for (NodeId decl : m_modules[modId].topDecls) {
+                if (m_ast.kinds[decl] != NodeKind::ImplDecl) {
+                    continue;
+                }
+                const NodeId targetNode = m_ast.c[decl];
+                const NodeId traitNode = m_ast.d[decl];
+
+                ImplEntry entry;
+                entry.declNode = decl;
+                entry.moduleId = modId;
+                entry.targetTypeNode = targetNode;
+                entry.implTmpl = extractGenericTemplate(decl, modId, /*isPub=*/true);
+                entry.isGeneric = !entry.implTmpl.params.empty();
+                if (entry.isGeneric) {
+                    validateConstGenParamTypes(entry.implTmpl);
+                    resolveTemplateBounds(entry.implTmpl);
+                }
+
+                // Reject blanket impls: `impl[T] Trait for T` or `impl[T] T`.
+                if (entry.isGeneric && targetNode != kInvalidNode && m_ast.kinds[targetNode] == NodeKind::TypePath
+                    && m_ast.b[targetNode] == 0) {
+                    const SymId tsym = m_ast.names[targetNode];
+                    for (const auto& gp : entry.implTmpl.params) {
+                        if (!gp.isConst && gp.name == tsym) {
+                            m_diags.error("E_SEMA_BLANKET_IMPL", m_ast.spans[targetNode],
+                                          "blanket 'impl' for bare generic parameter '"
+                                              + std::string(m_strings.view(tsym)) + "' is forbidden",
+                                          "implement the trait for a concrete nominal type or type constructor");
+                            goto next_impl;
+                        }
+                    }
+                }
+
+                // Resolve target type pattern.
+                if (!entry.isGeneric) {
+                    entry.concreteTargetType = resolveType(targetNode);
+                    if (entry.concreteTargetType == kErrorType) {
+                        continue;
+                    }
+                    entry.targetPattern = typeToPattern(entry.concreteTargetType);
+                } else {
+                    entry.targetPattern =
+                        buildTypePattern(targetNode, modId, entry.implTmpl.params, nullptr, /*reportErrors=*/true);
+                    if (entry.targetPattern.kind == TypePattern::Kind::Invalid) {
+                        continue;
+                    }
+                    if (entry.targetPattern.kind == TypePattern::Kind::ParamVar) {
+                        m_diags.error("E_SEMA_BLANKET_IMPL", m_ast.spans[targetNode],
+                                      "blanket 'impl' for bare generic parameter is forbidden");
+                        continue;
+                    }
+                    bool missingConstraint = false;
+                    for (uint32_t pi = 0; pi < entry.implTmpl.params.size(); ++pi) {
+                        if (!patternMentionsParam(entry.targetPattern, pi)) {
+                            m_diags.error("E_SEMA_UNCONSTRAINED_IMPL_PARAM", entry.implTmpl.params[pi].span,
+                                          "generic parameter '"
+                                              + std::string(m_strings.view(entry.implTmpl.params[pi].name))
+                                              + "' is not constrained by the 'impl' target type");
+                            missingConstraint = true;
+                        }
+                    }
+                    if (missingConstraint) {
+                        continue;
+                    }
+                }
+
+                // Resolve trait if this is a trait impl.
+                if (traitNode != kInvalidNode) {
+                    if (m_ast.kinds[traitNode] != NodeKind::TypePath || m_ast.b[traitNode] != 0) {
+                        m_diags.error("E_SEMA_UNKNOWN_TRAIT", m_ast.spans[traitNode],
+                                      "expected a trait name before 'for' in 'impl'");
+                        continue;
+                    }
+                    const std::string_view traitPath = m_strings.view(m_ast.names[traitNode]);
+                    const TraitId tid = resolveTraitByPath(modId, traitPath, m_ast.spans[traitNode],
+                                                           /*reportErrors=*/true);
+                    if (tid == kInvalidTrait) {
+                        m_diags.error("E_SEMA_UNKNOWN_TRAIT", m_ast.spans[traitNode],
+                                      "unknown trait '" + std::string(traitPath) + "'");
+                        continue;
+                    }
+                    entry.traitId = tid;
+
+                    // Reject duplicate or overlapping impls for the same trait under strict coherence.
+                    bool overlapped = false;
+                    for (const auto& existing : m_traitImpls) {
+                        if (existing.traitId == tid && patternsUnify(existing.targetPattern, entry.targetPattern)) {
+                            m_diags.error("E_SEMA_OVERLAPPING_IMPL", m_ast.spans[decl],
+                                          "duplicate or overlapping implementation of trait '"
+                                              + m_out.traits[tid].nameStr + "' for target type");
+                            overlapped = true;
+                            break;
+                        }
+                    }
+                    if (overlapped) {
+                        continue;
+                    }
+                }
+
+                // Collect methods inside the impl block.
+                {
+                    const uint32_t s = m_ast.a[decl];
+                    const uint32_t c = m_ast.b[decl];
+                    std::unordered_set<SymId> seenMethods;
+                    for (uint32_t i = 0; i < c; ++i) {
+                        const NodeId item = listItem(s, i);
+                        if (item == kInvalidNode || m_ast.kinds[item] != NodeKind::FnDecl) {
+                            continue;
+                        }
+                        const SymId mname = m_ast.names[item];
+                        if (!seenMethods.insert(mname).second) {
+                            m_diags.error("E_SEMA_DUPLICATE_METHOD", m_ast.spans[item],
+                                          "duplicate method '" + std::string(m_strings.view(mname))
+                                              + "' in 'impl' block");
+                            continue;
+                        }
+                        if (hasAttr(item, "extern") || hasAttr(item, "kernel")) {
+                            m_diags.error("E_SEMA_IMPL_ATTR_UNSUPPORTED", m_ast.spans[item],
+                                          "method '" + std::string(m_strings.view(mname))
+                                              + "' inside 'impl' cannot use '@extern' or '@kernel'");
+                            continue;
+                        }
+
+                        // Inherent impl duplicate method check across overlapping inherent impl blocks.
+                        if (entry.traitId == kInvalidTrait) {
+                            bool dupAcross = false;
+                            for (const auto& prevImp : m_inherentImpls) {
+                                if (!patternsUnify(prevImp.targetPattern, entry.targetPattern)) {
+                                    continue;
+                                }
+                                for (const auto& pm : prevImp.methods) {
+                                    if (pm.name == mname) {
+                                        m_diags.error("E_SEMA_DUPLICATE_METHOD", m_ast.spans[item],
+                                                      "duplicate inherent method '" + std::string(m_strings.view(mname))
+                                                          + "' for overlapping target type");
+                                        dupAcross = true;
+                                        break;
+                                    }
+                                }
+                                if (dupAcross) {
+                                    break;
+                                }
+                            }
+                            if (dupAcross) {
+                                continue;
+                            }
+                        }
+
+                        const bool methodIsPub =
+                            (entry.traitId != kInvalidTrait) || ((m_ast.flags[item] & kFlagPub) != 0);
+                        const bool methodHasGen = hasGenParams(item);
+
+                        ImplMethodEntry me;
+                        me.name = mname;
+                        me.declNode = item;
+                        me.isPub = methodIsPub;
+                        me.isGeneric = entry.isGeneric || methodHasGen;
+
+                        if (!me.isGeneric) {
+                            const TypeId prevSelf = m_selfType;
+                            m_selfType = entry.concreteTargetType;
+                            FnDeclInfo fn;
+                            fn.name = mname;
+                            fn.declNode = item;
+                            fn.moduleId = modId;
+                            fn.isPub = methodIsPub;
+                            fn.hasBody = m_ast.d[item] != kInvalidNode;
+                            fn.isImplMethod = true;
+                            fn.returnType = (m_ast.c[item] != kInvalidNode) ? resolveType(m_ast.c[item]) : kUnitType;
+
+                            const uint32_t ps = m_ast.a[item];
+                            const uint32_t pc = m_ast.b[item];
+                            for (uint32_t j = 0; j < pc; ++j) {
+                                const NodeId pItem = listItem(ps, j);
+                                if (pItem == kInvalidNode || m_ast.kinds[pItem] != NodeKind::Param) {
+                                    continue;
+                                }
+                                FnParamInfo pi;
+                                pi.name = m_ast.names[pItem];
+                                pi.type = resolveType(m_ast.a[pItem]);
+                                const uint32_t pf = m_ast.flags[pItem];
+                                if ((pf & kFlagInout) != 0) {
+                                    pi.mode = ParamMode::Inout;
+                                } else if ((pf & kFlagMove) != 0) {
+                                    pi.mode = ParamMode::Move;
+                                } else if ((pf & kFlagIn) != 0) {
+                                    pi.mode = ParamMode::InBorrow;
+                                } else {
+                                    pi.mode = ParamMode::In;
+                                }
+                                setNode(pItem, pi.type);
+                                fn.params.push_back(pi);
+                            }
+                            resolveFnEffects(item, fn.needsCaps, fn.failTypes, fn.errorType);
+                            m_selfType = prevSelf;
+
+                            const auto fnIdx = static_cast<uint32_t>(m_out.fns.size());
+                            const TypeId retTy = fn.returnType;
+                            m_out.fns.push_back(std::move(fn));
+                            setNode(item, retTy, TargetKind::Fn, fnIdx);
+                            m_fnSelfTypes[fnIdx] = entry.concreteTargetType;
+                            me.concreteFnIdx = fnIdx;
+                        } else {
+                            GenericTemplate mTmpl = extractGenericTemplate(item, modId, methodIsPub);
+                            if (methodHasGen) {
+                                validateConstGenParamTypes(mTmpl);
+                                resolveTemplateBounds(mTmpl);
+                            }
+                            // Combine impl generic parameters followed by method generic parameters.
+                            GenericTemplate combined;
+                            combined.declNode = item;
+                            combined.moduleId = modId;
+                            combined.isPub = methodIsPub;
+                            combined.isImplMethod = true;
+                            combined.selfTypeNode = targetNode;
+                            combined.implParamCount = static_cast<uint32_t>(entry.implTmpl.params.size());
+                            combined.params = entry.implTmpl.params;
+                            for (const auto& mp : mTmpl.params) {
+                                bool dup = false;
+                                for (const auto& ip : combined.params) {
+                                    if (ip.name == mp.name) {
+                                        m_diags.error("E_SEMA_DUPLICATE_GEN_PARAM", mp.span,
+                                                      "method generic parameter '"
+                                                          + std::string(m_strings.view(mp.name))
+                                                          + "' shadows enclosing 'impl' generic parameter");
+                                        dup = true;
+                                        break;
+                                    }
+                                }
+                                if (!dup) {
+                                    combined.params.push_back(mp);
+                                }
+                            }
+                            me.tmpl = std::move(combined);
+                        }
+                        entry.methods.push_back(std::move(me));
+                    }
+                }
+
+                // If this is a trait impl, verify completeness and exact signature parity.
+                if (entry.traitId != kInvalidTrait) {
+                    const auto& trait = m_out.traits[entry.traitId];
+                    // 1. Reject extra methods not in trait.
+                    for (const auto& me : entry.methods) {
+                        bool inTrait = false;
+                        for (const auto& tm : trait.methods) {
+                            if (tm.name == me.name) {
+                                inTrait = true;
+                                break;
+                            }
+                        }
+                        if (!inTrait) {
+                            m_diags.error("E_SEMA_TRAIT_EXTRA_METHOD", m_ast.spans[me.declNode],
+                                          "method '" + std::string(m_strings.view(me.name))
+                                              + "' is not declared by trait '" + trait.nameStr + "'");
+                        }
+                    }
+
+                    // 2. Check every required trait method is present with an exact matching signature.
+                    for (const auto& tm : trait.methods) {
+                        const ImplMethodEntry* implM = nullptr;
+                        for (const auto& me : entry.methods) {
+                            if (me.name == tm.name) {
+                                implM = &me;
+                                break;
+                            }
+                        }
+                        if (implM == nullptr) {
+                            m_diags.error("E_SEMA_TRAIT_MISSING_METHOD", m_ast.spans[decl],
+                                          "implementation of trait '" + trait.nameStr + "' is missing method '"
+                                              + tm.nameStr + "'");
+                            continue;
+                        }
+                        const NodeId implFnNode = implM->declNode;
+                        if (hasGenParams(implFnNode)) {
+                            m_diags.error("E_SEMA_TRAIT_SIG_MISMATCH", m_ast.spans[implFnNode],
+                                          "method '" + tm.nameStr + "' in impl of trait '" + trait.nameStr
+                                              + "' cannot declare extra generic parameters");
+                            continue;
+                        }
+
+                        // Collect impl method parameters, needs, and fails.
+                        std::vector<TraitMethodParamSig> implParams;
+                        std::vector<CapId> implNeeds;
+                        std::vector<NodeId> implFailNodes;
+                        const uint32_t ps = m_ast.a[implFnNode];
+                        const uint32_t pc = m_ast.b[implFnNode];
+                        for (uint32_t j = 0; j < pc; ++j) {
+                            const NodeId pItem = listItem(ps, j);
+                            if (pItem == kInvalidNode) {
+                                continue;
+                            }
+                            if (m_ast.kinds[pItem] == NodeKind::Param) {
+                                TraitMethodParamSig psg;
+                                psg.name = m_ast.names[pItem];
+                                psg.typeNode = m_ast.a[pItem];
+                                const uint32_t pf = m_ast.flags[pItem];
+                                if ((pf & kFlagInout) != 0) {
+                                    psg.mode = ParamMode::Inout;
+                                } else if ((pf & kFlagMove) != 0) {
+                                    psg.mode = ParamMode::Move;
+                                } else if ((pf & kFlagIn) != 0) {
+                                    psg.mode = ParamMode::InBorrow;
+                                } else {
+                                    psg.mode = ParamMode::In;
+                                }
+                                implParams.push_back(psg);
+                            } else if (m_ast.kinds[pItem] == NodeKind::NeedsItem) {
+                                resolveNeedsPath(m_strings.view(m_ast.names[pItem]), m_ast.spans[pItem], implNeeds);
+                            } else if (m_ast.kinds[pItem] == NodeKind::FailsItem) {
+                                implFailNodes.push_back(m_ast.a[pItem]);
+                            }
+                        }
+                        std::sort(implNeeds.begin(), implNeeds.end());
+                        implNeeds.erase(std::unique(implNeeds.begin(), implNeeds.end()), implNeeds.end());
+
+                        if (implParams.size() != tm.params.size()) {
+                            m_diags.error("E_SEMA_TRAIT_SIG_MISMATCH", m_ast.spans[implFnNode],
+                                          "method '" + tm.nameStr + "' in impl of trait '" + trait.nameStr + "' has "
+                                              + std::to_string(implParams.size()) + " parameters, expected "
+                                              + std::to_string(tm.params.size()));
+                            continue;
+                        }
+                        for (size_t j = 0; j < tm.params.size(); ++j) {
+                            if (implParams[j].mode != tm.params[j].mode) {
+                                m_diags.error("E_SEMA_TRAIT_SIG_MISMATCH", m_ast.spans[implFnNode],
+                                              "parameter " + std::to_string(j + 1) + " of method '" + tm.nameStr
+                                                  + "' in impl of trait '" + trait.nameStr
+                                                  + "' has mismatched passing mode");
+                            }
+                            const TypePattern expPat = buildTypePattern(tm.params[j].typeNode, trait.moduleId, {},
+                                                                        &entry.targetPattern, /*reportErrors=*/false);
+                            const TypePattern gotPat =
+                                buildTypePattern(implParams[j].typeNode, modId, entry.implTmpl.params,
+                                                 &entry.targetPattern, /*reportErrors=*/entry.isGeneric);
+                            if (!patternsEqual(expPat, gotPat)) {
+                                m_diags.error("E_SEMA_TRAIT_SIG_MISMATCH", m_ast.spans[implFnNode],
+                                              "parameter " + std::to_string(j + 1) + " of method '" + tm.nameStr
+                                                  + "' in impl of trait '" + trait.nameStr
+                                                  + "' does not match the trait signature");
+                            }
+                        }
+                        const TypePattern expRet = buildTypePattern(tm.retTypeNode, trait.moduleId, {},
+                                                                    &entry.targetPattern, /*reportErrors=*/false);
+                        const TypePattern gotRet =
+                            buildTypePattern(m_ast.c[implFnNode], modId, entry.implTmpl.params, &entry.targetPattern,
+                                             /*reportErrors=*/entry.isGeneric);
+                        if (!patternsEqual(expRet, gotRet)) {
+                            m_diags.error("E_SEMA_TRAIT_SIG_MISMATCH", m_ast.spans[implFnNode],
+                                          "return type of method '" + tm.nameStr + "' in impl of trait '"
+                                              + trait.nameStr + "' does not match the trait signature");
+                        }
+                        if (implNeeds != tm.needsCaps) {
+                            m_diags.error("E_SEMA_TRAIT_SIG_MISMATCH", m_ast.spans[implFnNode],
+                                          "'needs' clause of method '" + tm.nameStr + "' in impl of trait '"
+                                              + trait.nameStr + "' does not match the trait signature");
+                        }
+                        std::vector<TypePattern> expFails;
+                        for (NodeId efNode : tm.failTypeNodes) {
+                            TypePattern p = buildTypePattern(efNode, trait.moduleId, {}, &entry.targetPattern, false);
+                            bool dup = false;
+                            for (const auto& existing : expFails) {
+                                if (patternsEqual(existing, p)) {
+                                    dup = true;
+                                    break;
+                                }
+                            }
+                            if (!dup) {
+                                expFails.push_back(std::move(p));
+                            }
+                        }
+                        std::vector<TypePattern> gotFails;
+                        for (NodeId gfNode : implFailNodes) {
+                            TypePattern p = buildTypePattern(gfNode, modId, entry.implTmpl.params, &entry.targetPattern,
+                                                             /*reportErrors=*/entry.isGeneric);
+                            bool dup = false;
+                            for (const auto& existing : gotFails) {
+                                if (patternsEqual(existing, p)) {
+                                    dup = true;
+                                    break;
+                                }
+                            }
+                            if (!dup) {
+                                gotFails.push_back(std::move(p));
+                            }
+                        }
+                        bool failsMatch = (expFails.size() == gotFails.size());
+                        if (failsMatch) {
+                            for (const auto& ef : expFails) {
+                                bool found = false;
+                                for (const auto& gf : gotFails) {
+                                    if (patternsEqual(ef, gf)) {
+                                        found = true;
+                                        break;
+                                    }
+                                }
+                                if (!found) {
+                                    failsMatch = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if (failsMatch) {
+                            for (const auto& gf : gotFails) {
+                                bool found = false;
+                                for (const auto& ef : expFails) {
+                                    if (patternsEqual(ef, gf)) {
+                                        found = true;
+                                        break;
+                                    }
+                                }
+                                if (!found) {
+                                    failsMatch = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if (!failsMatch) {
+                            m_diags.error("E_SEMA_TRAIT_SIG_MISMATCH", m_ast.spans[implFnNode],
+                                          "'fails' clause of method '" + tm.nameStr + "' in impl of trait '"
+                                              + trait.nameStr + "' does not match the trait signature");
+                        }
+                    }
+
+                    m_traitImpls.push_back(std::move(entry));
+                } else {
+                    m_inherentImpls.push_back(std::move(entry));
+                }
+            next_impl:;
+            }
+        }
+    }
+
+    void checkGenericBodyBoundMethods(const GenericTemplate& tmpl)
+    {
+        const NodeId body = m_ast.d[tmpl.declNode];
+        if (body == kInvalidNode) {
+            return;
+        }
+        std::unordered_map<SymId, const GenParamInfo*> paramMap;
+        for (const auto& gp : tmpl.params) {
+            if (!gp.isConst) {
+                paramMap[gp.name] = &gp;
+            }
+        }
+        if (paramMap.empty()) {
+            return;
+        }
+        std::vector<std::unordered_set<SymId>> localScopes;
+        localScopes.emplace_back();
+        std::unordered_set<CapId> availCaps;
+        bool enclosingHasFails = false;
+        const uint32_t prevMod = m_curMod;
+        m_curMod = tmpl.moduleId;
+        const uint32_t ps = m_ast.a[tmpl.declNode];
+        const uint32_t pc = m_ast.b[tmpl.declNode];
+        for (uint32_t i = 0; i < pc; ++i) {
+            const NodeId item = listItem(ps, i);
+            if (item == kInvalidNode) {
+                continue;
+            }
+            if (m_ast.kinds[item] == NodeKind::Param) {
+                localScopes.back().insert(m_ast.names[item]);
+            } else if (m_ast.kinds[item] == NodeKind::NeedsItem) {
+                std::vector<CapId> resolved;
+                resolveNeedsPath(m_strings.view(m_ast.names[item]), m_ast.spans[item], resolved);
+                for (CapId cid : resolved) {
+                    availCaps.insert(cid);
+                }
+            } else if (m_ast.kinds[item] == NodeKind::FailsItem) {
+                enclosingHasFails = true;
+            }
+        }
+        auto isShadowed = [&](SymId sym) {
+            for (const auto& sc : localScopes) {
+                if (sc.contains(sym)) {
+                    return true;
+                }
+            }
+            return false;
+        };
+        auto collectPatNames = [&](auto& self, NodeId pat) -> void {
+            if (pat == kInvalidNode || pat >= m_ast.kinds.size()) {
+                return;
+            }
+            switch (m_ast.kinds[pat]) {
+            case NodeKind::PatternPath:
+                if (m_ast.b[pat] == 0 && m_strings.view(m_ast.names[pat]).find('.') == std::string_view::npos) {
+                    localScopes.back().insert(m_ast.names[pat]);
+                } else {
+                    for (uint32_t i = 0; i < m_ast.b[pat]; ++i) {
+                        self(self, listItem(m_ast.a[pat], i));
+                    }
+                }
+                break;
+            case NodeKind::PatternDotVariant:
+            case NodeKind::PatternTuple:
+                for (uint32_t i = 0; i < m_ast.b[pat]; ++i) {
+                    self(self, listItem(m_ast.a[pat], i));
+                }
+                break;
+            default:
+                break;
+            }
+        };
+        enum class FallibleCtx : uint8_t {
+            None = 0,
+            Try = 1,
+            Catch = 2,
+        };
+        auto walk = [&](auto& self, NodeId n, FallibleCtx fctx, bool hasFails) -> void {
+            if (n == kInvalidNode || n >= m_ast.kinds.size()) {
+                return;
+            }
+            switch (m_ast.kinds[n]) {
+            case NodeKind::Block:
+                localScopes.emplace_back();
+                for (uint32_t i = 0; i < m_ast.b[n]; ++i) {
+                    self(self, listItem(m_ast.a[n], i), FallibleCtx::None, hasFails);
+                }
+                localScopes.pop_back();
+                return;
+            case NodeKind::LetStmt:
+                self(self, m_ast.c[n], FallibleCtx::None, hasFails);
+                collectPatNames(collectPatNames, m_ast.a[n]);
+                return;
+            case NodeKind::VarStmt:
+                self(self, m_ast.b[n], FallibleCtx::None, hasFails);
+                localScopes.back().insert(m_ast.names[n]);
+                return;
+            case NodeKind::ForStmt:
+                self(self, m_ast.b[n], FallibleCtx::None, hasFails);
+                localScopes.emplace_back();
+                collectPatNames(collectPatNames, m_ast.a[n]);
+                self(self, m_ast.c[n], FallibleCtx::None, hasFails);
+                localScopes.pop_back();
+                return;
+            case NodeKind::MatchArm:
+                localScopes.emplace_back();
+                collectPatNames(collectPatNames, m_ast.a[n]);
+                self(self, m_ast.b[n], FallibleCtx::None, hasFails);
+                self(self, m_ast.c[n], FallibleCtx::None, hasFails);
+                localScopes.pop_back();
+                return;
+            case NodeKind::LambdaExpr: {
+                localScopes.emplace_back();
+                bool lambdaHasFails = false;
+                for (uint32_t i = 0; i < m_ast.b[n]; ++i) {
+                    const NodeId item = listItem(m_ast.a[n], i);
+                    if (item == kInvalidNode) {
+                        continue;
+                    }
+                    if (m_ast.kinds[item] == NodeKind::Param) {
+                        localScopes.back().insert(m_ast.names[item]);
+                    } else if (m_ast.kinds[item] == NodeKind::FailsItem) {
+                        lambdaHasFails = true;
+                    }
+                }
+                self(self, m_ast.d[n], FallibleCtx::None, lambdaHasFails);
+                localScopes.pop_back();
+                return;
+            }
+            case NodeKind::CallExpr: {
+                const NodeId callee = m_ast.c[n];
+                NodeId fieldNode = kInvalidNode;
+                bool hasExplicitMethodGenArgs = false;
+                if (callee != kInvalidNode && m_ast.kinds[callee] == NodeKind::FieldExpr) {
+                    fieldNode = callee;
+                } else if (callee != kInvalidNode && m_ast.kinds[callee] == NodeKind::GenericApplyExpr
+                           && m_ast.c[callee] != kInvalidNode && m_ast.kinds[m_ast.c[callee]] == NodeKind::FieldExpr) {
+                    fieldNode = m_ast.c[callee];
+                    hasExplicitMethodGenArgs = true;
+                }
+                if (fieldNode != kInvalidNode) {
+                    const NodeId qual = m_ast.a[fieldNode];
+                    if (qual != kInvalidNode && m_ast.kinds[qual] == NodeKind::IdentExpr) {
+                        const SymId qsym = m_ast.names[qual];
+                        if (qsym != m_selfSym && !isShadowed(qsym)) {
+                            if (const auto pit = paramMap.find(qsym); pit != paramMap.end()) {
+                                const SymId msym = m_ast.names[fieldNode];
+                                const std::string_view mname = m_strings.view(msym);
+                                const GenParamInfo* gp = pit->second;
+                                std::vector<std::pair<TraitId, const TraitMethodInfo*>> matches;
+                                for (TraitId tid : gp->traitBounds) {
+                                    for (const auto& tm : m_out.traits[tid].methods) {
+                                        if (tm.name == msym) {
+                                            matches.emplace_back(tid, &tm);
+                                        }
+                                    }
+                                }
+                                if (matches.empty()) {
+                                    m_diags.error("E_SEMA_UNKNOWN_BOUND_METHOD", m_ast.spans[fieldNode],
+                                                  "generic parameter '" + std::string(m_strings.view(qsym))
+                                                      + "' has no trait bound declaring method '" + std::string(mname)
+                                                      + "'");
+                                } else if (matches.size() > 1) {
+                                    m_diags.error("E_SEMA_AMBIGUOUS_TRAIT_METHOD", m_ast.spans[fieldNode],
+                                                  "method '" + std::string(mname) + "' on generic parameter '"
+                                                      + std::string(m_strings.view(qsym))
+                                                      + "' is ambiguous across trait bounds '"
+                                                      + m_out.traits[matches[0].first].nameStr + "' and '"
+                                                      + m_out.traits[matches[1].first].nameStr + "'");
+                                } else {
+                                    const TraitMethodInfo* tm = matches[0].second;
+                                    if (hasExplicitMethodGenArgs) {
+                                        m_diags.error("E_SEMA_GENERIC_ARITY", m_ast.spans[callee],
+                                                      "trait method '" + m_out.traits[matches[0].first].nameStr + "."
+                                                          + std::string(mname) + "' takes no generic arguments");
+                                    }
+                                    const uint32_t argCount = m_ast.b[n];
+                                    if (argCount != tm->params.size()) {
+                                        m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[n],
+                                                      "trait method '" + m_out.traits[matches[0].first].nameStr + "."
+                                                          + std::string(mname) + "' expects "
+                                                          + std::to_string(tm->params.size()) + " arguments, got "
+                                                          + std::to_string(argCount));
+                                    } else {
+                                        for (uint32_t ai = 0; ai < argCount; ++ai) {
+                                            const NodeId argNode = listItem(m_ast.a[n], ai);
+                                            const NodeId argExpr = m_ast.a[argNode];
+                                            const bool hasInout = (m_ast.flags[argNode] & kFlagInout) != 0;
+                                            const bool needInout = (tm->params[ai].mode == ParamMode::Inout);
+                                            if (needInout && !hasInout) {
+                                                m_diags.error("E_SEMA_INOUT_REQUIRED", m_ast.spans[argNode],
+                                                              "argument " + std::to_string(ai + 1) + " of '"
+                                                                  + std::string(mname) + "' must be passed as `inout`");
+                                            } else if (!needInout && hasInout) {
+                                                m_diags.error("E_SEMA_INOUT_UNEXPECTED", m_ast.spans[argNode],
+                                                              "argument " + std::to_string(ai + 1) + " of '"
+                                                                  + std::string(mname)
+                                                                  + "' cannot be passed as `inout`");
+                                            }
+                                            if (tm->params[ai].mode == ParamMode::InBorrow && argExpr != kInvalidNode
+                                                && m_ast.kinds[argExpr] == NodeKind::MoveExpr) {
+                                                m_diags.error("E_SEMA_MOVE_INTO_IN", m_ast.spans[argExpr],
+                                                              "cannot 'move' into borrowed 'in' parameter of '"
+                                                                  + std::string(mname) + "'");
+                                            }
+                                        }
+                                    }
+                                    for (CapId reqCap : tm->needsCaps) {
+                                        if (!availCaps.contains(reqCap)) {
+                                            m_diags.error("E_SEMA_MISSING_CAP", m_ast.spans[n],
+                                                          "call to trait method '" + std::string(mname)
+                                                              + "' requires capability '" + m_out.caps[reqCap].nameStr
+                                                              + "'");
+                                        }
+                                    }
+                                    if (!tm->failTypeNodes.empty()) {
+                                        if (fctx == FallibleCtx::None) {
+                                            m_diags.error("E_SEMA_UNHANDLED_FAIL", m_ast.spans[n],
+                                                          "call to fallible trait method '" + std::string(mname)
+                                                              + "' must be handled with `?` or `catch`");
+                                        } else if (fctx == FallibleCtx::Try && !hasFails) {
+                                            m_diags.error("E_SEMA_UNHANDLED_ERROR", m_ast.spans[n],
+                                                          "propagating error from fallible trait method '"
+                                                              + std::string(mname)
+                                                              + "' with `?` requires a `fails` clause");
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                self(self, callee, FallibleCtx::None, hasFails);
+                for (uint32_t i = 0; i < m_ast.b[n]; ++i) {
+                    self(self, listItem(m_ast.a[n], i), FallibleCtx::None, hasFails);
+                }
+                return;
+            }
+            case NodeKind::TupleExpr:
+            case NodeKind::ArrayExpr:
+            case NodeKind::RaceExpr:
+                for (uint32_t i = 0; i < m_ast.b[n]; ++i) {
+                    self(self, listItem(m_ast.a[n], i), FallibleCtx::None, hasFails);
+                }
+                return;
+            case NodeKind::StructLitExpr:
+            case NodeKind::GenericApplyExpr:
+            case NodeKind::MatchExpr:
+                self(self, m_ast.c[n], FallibleCtx::None, hasFails);
+                for (uint32_t i = 0; i < m_ast.b[n]; ++i) {
+                    self(self, listItem(m_ast.a[n], i), FallibleCtx::None, hasFails);
+                }
+                return;
+            case NodeKind::WithStmt: {
+                std::vector<CapId> addedCaps;
+                for (uint32_t i = 0; i < m_ast.b[n]; ++i) {
+                    const NodeId bind = listItem(m_ast.a[n], i);
+                    self(self, bind, FallibleCtx::None, hasFails);
+                    if (bind != kInvalidNode && m_ast.kinds[bind] == NodeKind::CapBind) {
+                        const CapId cid = lookupCapByPath(m_strings.view(m_ast.names[bind]), m_ast.spans[bind],
+                                                          /*reportUnknown=*/false);
+                        if (cid != kInvalidCap && !availCaps.contains(cid)) {
+                            availCaps.insert(cid);
+                            addedCaps.push_back(cid);
+                        }
+                    }
+                }
+                self(self, m_ast.c[n], FallibleCtx::None, hasFails);
+                for (CapId cid : addedCaps) {
+                    availCaps.erase(cid);
+                }
+                return;
+            }
+            case NodeKind::IfExpr:
+            case NodeKind::WeakStmt:
+                self(self, m_ast.a[n], FallibleCtx::None, hasFails);
+                self(self, m_ast.b[n], FallibleCtx::None, hasFails);
+                self(self, m_ast.c[n], FallibleCtx::None, hasFails);
+                return;
+            case NodeKind::TryExpr:
+                self(self, m_ast.a[n], FallibleCtx::Try, hasFails);
+                return;
+            case NodeKind::CatchExpr:
+                self(self, m_ast.a[n], FallibleCtx::Catch, hasFails);
+                localScopes.emplace_back();
+                if (m_ast.names[n] != kInvalidSym) {
+                    localScopes.back().insert(m_ast.names[n]);
+                }
+                self(self, m_ast.b[n], FallibleCtx::None, hasFails);
+                localScopes.pop_back();
+                return;
+            case NodeKind::BinaryExpr:
+            case NodeKind::RangeExpr:
+            case NodeKind::AssignStmt:
+            case NodeKind::CoalesceExpr:
+            case NodeKind::IndexExpr:
+                self(self, m_ast.a[n], FallibleCtx::None, hasFails);
+                self(self, m_ast.b[n], FallibleCtx::None, hasFails);
+                return;
+            case NodeKind::UnaryExpr:
+            case NodeKind::MoveExpr:
+            case NodeKind::FailExpr:
+            case NodeKind::DeferStmt:
+            case NodeKind::ErrDeferStmt:
+            case NodeKind::ReturnStmt:
+            case NodeKind::BreakStmt:
+            case NodeKind::ExprStmt:
+            case NodeKind::LoopExpr:
+            case NodeKind::TrustExpr:
+            case NodeKind::ScopeStmt:
+            case NodeKind::CallArg:
+            case NodeKind::FieldExpr:
+            case NodeKind::TupleIndexExpr:
+            case NodeKind::FieldInit:
+            case NodeKind::CapBind:
+                self(self, m_ast.a[n], FallibleCtx::None, hasFails);
+                return;
+            default:
+                return;
+            }
+        };
+        walk(walk, body, FallibleCtx::None, enclosingHasFails);
+        m_curMod = prevMod;
+    }
+
     void checkGenParamBounds(const GenericTemplate& tmpl, const std::vector<TypeId>& typeArgs, Span useSpan)
     {
         size_t ti = 0;
@@ -4516,15 +6625,24 @@ private:
             }
             for (SymId bSym : gp.bounds) {
                 const std::string_view bName = m_strings.view(bSym);
-                if (!isKnownBoundName(bName)) {
-                    m_diags.error("E_SEMA_UNKNOWN_BOUND", gp.span,
-                                  "unknown generic bound '" + std::string(bName) + "'");
+                if (isKnownBoundName(bName)) {
+                    if (!m_out.types.satisfiesBound(argTy, bName)) {
+                        m_diags.error("E_SEMA_BOUND_VIOLATION", useSpan,
+                                      "type '" + m_out.types.format(argTy, m_strings) + "' does not satisfy bound '"
+                                          + std::string(bName) + "' for generic parameter '"
+                                          + std::string(m_strings.view(gp.name)) + "'");
+                    }
                     continue;
                 }
-                if (!m_out.types.satisfiesBound(argTy, bName)) {
+                const TraitId tid = resolveTraitByPath(tmpl.moduleId, bName, gp.span, /*reportErrors=*/false);
+                if (tid == kInvalidTrait) {
+                    // Skip unresolved bounds already reported at definition time.
+                    continue;
+                }
+                if (!satisfiesTrait(argTy, tid)) {
                     m_diags.error("E_SEMA_BOUND_VIOLATION", useSpan,
-                                  "type '" + m_out.types.format(argTy, m_strings) + "' does not satisfy bound '"
-                                      + std::string(bName) + "' for generic parameter '"
+                                  "type '" + m_out.types.format(argTy, m_strings) + "' does not implement trait '"
+                                      + m_out.traits[tid].nameStr + "' required by generic parameter '"
                                       + std::string(m_strings.view(gp.name)) + "'");
                 }
             }
@@ -4784,19 +6902,32 @@ private:
             return std::numeric_limits<uint32_t>::max();
         }
 
+        std::unordered_map<SymId, TypeId> implTypeSubst;
+        std::unordered_map<SymId, uint64_t> implConstSubst;
         std::unordered_map<SymId, TypeId> newTypeSubst;
         std::unordered_map<SymId, uint64_t> newConstSubst;
+        std::unordered_map<SymId, std::vector<TraitId>> newParamTraitBounds;
         size_t ti = 0;
         size_t ci = 0;
-        for (const auto& gp : tmpl.params) {
+        for (size_t idx = 0; idx < tmpl.params.size(); ++idx) {
+            const auto& gp = tmpl.params[idx];
             if (gp.isConst) {
                 if (ci < constArgs.size()) {
-                    newConstSubst[gp.name] = constArgs[ci++];
+                    const uint64_t cv = constArgs[ci++];
+                    newConstSubst[gp.name] = cv;
+                    if (idx < tmpl.implParamCount) {
+                        implConstSubst[gp.name] = cv;
+                    }
                 }
             } else {
                 if (ti < typeArgs.size()) {
-                    newTypeSubst[gp.name] = typeArgs[ti++];
+                    const TypeId tv = typeArgs[ti++];
+                    newTypeSubst[gp.name] = tv;
+                    if (idx < tmpl.implParamCount) {
+                        implTypeSubst[gp.name] = tv;
+                    }
                 }
+                newParamTraitBounds[gp.name] = gp.traitBounds;
             }
         }
 
@@ -4804,12 +6935,21 @@ private:
         ensureNodeCapacity();
 
         const uint32_t prevMod = m_curMod;
+        const TypeId prevSelf = m_selfType;
         auto prevTypes = std::move(m_typeParamSubst);
         auto prevConsts = std::move(m_constParamSubst);
         m_curMod = tmpl.moduleId;
+        ++m_instDepth;
+
+        TypeId resolvedSelf = kErrorType;
+        if (tmpl.selfTypeNode != kInvalidNode) {
+            m_typeParamSubst = implTypeSubst;
+            m_constParamSubst = implConstSubst;
+            resolvedSelf = resolveType(tmpl.selfTypeNode);
+        }
         m_typeParamSubst = newTypeSubst;
         m_constParamSubst = newConstSubst;
-        ++m_instDepth;
+        m_selfType = resolvedSelf;
 
         FnDeclInfo fn;
         fn.name = m_ast.names[clonedDecl];
@@ -4818,6 +6958,7 @@ private:
         fn.isPub = tmpl.isPub;
         fn.hasBody = m_ast.d[clonedDecl] != kInvalidNode;
         fn.isGenericInst = true;
+        fn.isImplMethod = tmpl.isImplMethod;
         fn.returnType = (m_ast.c[clonedDecl] != kInvalidNode) ? resolveType(m_ast.c[clonedDecl]) : kUnitType;
         if (fn.returnType != kErrorType && containsNonEscapingView(fn.returnType)) {
             m_diags.error("E_SEMA_VIEW_ESCAPE", useSpan,
@@ -4858,6 +6999,7 @@ private:
 
         --m_instDepth;
         m_curMod = prevMod;
+        m_selfType = prevSelf;
         m_typeParamSubst = std::move(prevTypes);
         m_constParamSubst = std::move(prevConsts);
 
@@ -4867,8 +7009,9 @@ private:
         setNode(clonedDecl, retTy, TargetKind::Fn, fnIdx);
         m_genericFnInsts[key] = fnIdx;
         if (m_out.fns[fnIdx].hasBody) {
-            m_pendingGenericFnBodies.push_back(PendingGenericFn{fnIdx, tmpl.moduleId, m_instDepth + 1,
-                                                                std::move(newTypeSubst), std::move(newConstSubst)});
+            m_pendingGenericFnBodies.push_back(PendingGenericFn{fnIdx, tmpl.moduleId, m_instDepth + 1, resolvedSelf,
+                                                                std::move(newTypeSubst), std::move(newConstSubst),
+                                                                std::move(newParamTraitBounds)});
         }
         return fnIdx;
     }
@@ -4900,6 +7043,10 @@ private:
         switch (m_ast.kinds[patNode]) {
         case NodeKind::TypePath: {
             const SymId sym = m_ast.names[patNode];
+            if (sym == m_selfSym && tmpl.selfTypeNode != kInvalidNode && patNode != tmpl.selfTypeNode) {
+                unifyPatternType(tmpl.selfTypeNode, actualTy, tmpl, inferredTypes, inferredConsts);
+                return;
+            }
             const uint32_t ac = m_ast.b[patNode];
             if (ac == 0 && isTypeParam(sym)) {
                 if (!inferredTypes.contains(sym)) {
@@ -6712,6 +8859,13 @@ private:
             const std::string_view name = m_strings.view(sym);
             const uint32_t argStart = m_ast.a[node];
             const uint32_t argCount = m_ast.b[node];
+            if (m_selfType != kErrorType && sym == m_selfSym) {
+                if (argCount > 0) {
+                    m_diags.error("E_SEMA_GENERIC_ARITY", m_ast.spans[node], "'Self' takes no generic arguments");
+                }
+                setNode(node, m_selfType, TargetKind::TypeName, m_selfType);
+                return m_selfType;
+            }
             if (const auto tpit = m_typeParamSubst.find(sym); tpit != m_typeParamSubst.end()) {
                 if (argCount > 0) {
                     m_diags.error("E_SEMA_GENERIC_ARITY", m_ast.spans[node],
@@ -10792,6 +12946,9 @@ private:
             } else if (psv == "CppError") {
                 ty = m_out.cppErrorType;
                 setNode(pathNode, ty, TargetKind::TypeName, ty);
+            } else if (m_selfType != kErrorType && psym == m_selfSym) {
+                ty = m_selfType;
+                setNode(pathNode, ty, TargetKind::TypeName, ty);
             } else if (const auto tpit = m_typeParamSubst.find(psym); tpit != m_typeParamSubst.end()) {
                 ty = tpit->second;
                 setNode(pathNode, ty, TargetKind::TypeName, ty);
@@ -11066,11 +13223,25 @@ private:
             }
         }
 
-        // Enum unit variant: `MyEnum.Variant` or `alias.MyEnum.Variant`
+        // Enum unit variant, Option.None, or Id.NULL: `MyEnum.Variant`, `Self.Variant`, `Self.None`, `Self.NULL`.
         TypeId enumTargetTy = kErrorType;
         if (base != kInvalidNode && m_ast.kinds[base] == NodeKind::IdentExpr && lookupLocal(m_ast.names[base]) == 0) {
-            const auto tit = curMod().typeByName.find(m_ast.names[base]);
-            if (tit != curMod().typeByName.end() && m_out.types.kindOf(tit->second) == TypeKind::Enum) {
+            if (m_selfType != kErrorType && m_ast.names[base] == m_selfSym) {
+                const TypeKind sk = m_out.types.kindOf(m_selfType);
+                if (sk == TypeKind::Enum) {
+                    enumTargetTy = m_selfType;
+                    setNode(base, enumTargetTy, TargetKind::TypeName, enumTargetTy);
+                } else if (sk == TypeKind::Option && fname == "None") {
+                    setNode(base, m_selfType, TargetKind::TypeName, m_selfType);
+                    setNode(id, m_selfType, TargetKind::OptionNone, m_selfType);
+                    return m_selfType;
+                } else if (sk == TypeKind::Id && fname == "NULL") {
+                    setNode(base, m_selfType, TargetKind::TypeName, m_selfType);
+                    setNode(id, m_selfType, TargetKind::IdNull, m_selfType);
+                    return m_selfType;
+                }
+            } else if (const auto tit = curMod().typeByName.find(m_ast.names[base]);
+                       tit != curMod().typeByName.end() && m_out.types.kindOf(tit->second) == TypeKind::Enum) {
                 enumTargetTy = tit->second;
                 setNode(base, enumTargetTy, TargetKind::TypeName, enumTargetTy);
             }
@@ -11694,21 +13865,74 @@ private:
 
     TypeId checkGenericFnCall(NodeId callId, NodeId calleeNode, const GenericTemplate& tmpl, uint32_t argStart,
                               uint32_t argCount, TypeId expected, bool hasExplicitArgs, uint32_t genArgStart,
-                              uint32_t genArgCount, bool allowFallible)
+                              uint32_t genArgCount, bool allowFallible,
+                              const std::vector<TypeId>* preImplTypeArgs = nullptr,
+                              const std::vector<uint64_t>* preImplConstArgs = nullptr, bool skipVisibilityCheck = false)
     {
         const SymId fnName = m_ast.names[tmpl.declNode];
-        if (tmpl.moduleId != m_curMod && !tmpl.isPub) {
+        if (!skipVisibilityCheck && tmpl.moduleId != m_curMod && !tmpl.isPub) {
             m_diags.error("E_SEMA_PRIVATE_ITEM", m_ast.spans[calleeNode],
                           "function '" + std::string(m_strings.view(fnName)) + "' in module '"
                               + m_modules[tmpl.moduleId].pathStr + "' is private",
                           "mark the declaration `pub` to export it");
         }
 
-        if (hasExplicitArgs) {
+        const bool hasPartialMethodArgs =
+            hasExplicitArgs && preImplTypeArgs == nullptr && preImplConstArgs == nullptr && tmpl.implParamCount > 0;
+        if (hasExplicitArgs && !hasPartialMethodArgs) {
             std::vector<TypeId> tArgs;
             std::vector<uint64_t> cArgs;
             std::vector<GenericArgDisplay> disp;
-            if (!resolveGenericArgList(tmpl, genArgStart, genArgCount, m_ast.spans[calleeNode], tArgs, cArgs, disp)) {
+            if (preImplTypeArgs != nullptr || preImplConstArgs != nullptr) {
+                tArgs = preImplTypeArgs ? *preImplTypeArgs : std::vector<TypeId>{};
+                cArgs = preImplConstArgs ? *preImplConstArgs : std::vector<uint64_t>{};
+                const size_t methodParamCount =
+                    (tmpl.implParamCount <= tmpl.params.size()) ? (tmpl.params.size() - tmpl.implParamCount) : 0;
+                if (genArgCount > methodParamCount) {
+                    m_diags.error("E_SEMA_GENERIC_ARITY", m_ast.spans[calleeNode],
+                                  "expected at most " + std::to_string(methodParamCount)
+                                      + " method generic arguments, got " + std::to_string(genArgCount));
+                    for (uint32_t i = 0; i < argCount; ++i) {
+                        (void)checkExpr(m_ast.a[listItem(argStart, i)], kErrorType);
+                    }
+                    return kErrorType;
+                }
+                bool ok = true;
+                for (size_t i = 0; i < methodParamCount; ++i) {
+                    const auto& gp = tmpl.params[tmpl.implParamCount + i];
+                    if (i < genArgCount) {
+                        const NodeId argNode = listItem(genArgStart, static_cast<uint32_t>(i));
+                        if (gp.isConst) {
+                            uint64_t val = 0;
+                            if (!evalConstGenericArg(argNode, val)) {
+                                m_diags.error("E_SEMA_CONST_GENERIC_ARG", m_ast.spans[argNode],
+                                              "const generic argument for '" + std::string(m_strings.view(gp.name))
+                                                  + "' must be a non-negative integer constant");
+                                ok = false;
+                            }
+                            cArgs.push_back(val);
+                        } else {
+                            const TypeId ty = resolveType(argNode);
+                            if (ty == kErrorType) {
+                                ok = false;
+                            }
+                            tArgs.push_back(ty);
+                        }
+                    } else {
+                        m_diags.error("E_SEMA_GENERIC_ARITY", m_ast.spans[calleeNode],
+                                      "missing generic argument for '" + std::string(m_strings.view(gp.name)) + "'");
+                        ok = false;
+                    }
+                }
+                checkGenParamBounds(tmpl, tArgs, m_ast.spans[calleeNode]);
+                if (!ok) {
+                    for (uint32_t i = 0; i < argCount; ++i) {
+                        (void)checkExpr(m_ast.a[listItem(argStart, i)], kErrorType);
+                    }
+                    return kErrorType;
+                }
+            } else if (!resolveGenericArgList(tmpl, genArgStart, genArgCount, m_ast.spans[calleeNode], tArgs, cArgs,
+                                              disp)) {
                 for (uint32_t i = 0; i < argCount; ++i) {
                     (void)checkExpr(m_ast.a[listItem(argStart, i)], kErrorType);
                 }
@@ -11777,6 +14001,51 @@ private:
         const size_t linTempMark = m_liveLinearTempScopes.size();
         std::unordered_map<SymId, TypeId> inferredTypes;
         std::unordered_map<SymId, uint64_t> inferredConsts;
+        if (preImplTypeArgs != nullptr || preImplConstArgs != nullptr) {
+            size_t ti = 0;
+            size_t ci = 0;
+            for (size_t i = 0; i < tmpl.implParamCount && i < tmpl.params.size(); ++i) {
+                const auto& gp = tmpl.params[i];
+                if (gp.isConst) {
+                    if (preImplConstArgs != nullptr && ci < preImplConstArgs->size()) {
+                        inferredConsts[gp.name] = (*preImplConstArgs)[ci++];
+                    }
+                } else {
+                    if (preImplTypeArgs != nullptr && ti < preImplTypeArgs->size()) {
+                        inferredTypes[gp.name] = (*preImplTypeArgs)[ti++];
+                    }
+                }
+            }
+        }
+        if (hasPartialMethodArgs) {
+            const size_t methodParamCount =
+                (tmpl.implParamCount <= tmpl.params.size()) ? (tmpl.params.size() - tmpl.implParamCount) : 0;
+            if (genArgCount > methodParamCount) {
+                m_diags.error("E_SEMA_GENERIC_ARITY", m_ast.spans[calleeNode],
+                              "expected at most " + std::to_string(methodParamCount) + " method generic arguments, got "
+                                  + std::to_string(genArgCount));
+            }
+            const size_t bindCount = std::min(static_cast<size_t>(genArgCount), methodParamCount);
+            for (size_t i = 0; i < bindCount; ++i) {
+                const auto& gp = tmpl.params[tmpl.implParamCount + i];
+                const NodeId argNode = listItem(genArgStart, static_cast<uint32_t>(i));
+                if (gp.isConst) {
+                    uint64_t val = 0;
+                    if (evalConstGenericArg(argNode, val)) {
+                        inferredConsts[gp.name] = val;
+                    } else {
+                        m_diags.error("E_SEMA_CONST_GENERIC_ARG", m_ast.spans[argNode],
+                                      "const generic argument for '" + std::string(m_strings.view(gp.name))
+                                          + "' must be a non-negative integer constant");
+                    }
+                } else {
+                    const TypeId ty = resolveType(argNode);
+                    if (ty != kErrorType) {
+                        inferredTypes[gp.name] = ty;
+                    }
+                }
+            }
+        }
         if (m_ast.c[tmpl.declNode] != kInvalidNode && expected != kErrorType) {
             unifyPatternType(m_ast.c[tmpl.declNode], expected, tmpl, inferredTypes, inferredConsts);
         }
@@ -14247,6 +16516,571 @@ private:
         return kErrorType;
     }
 
+    static bool isBuiltinStringMethod(std::string_view m)
+    {
+        return m == "fmt" || m == "new" || m == "with_capacity" || m == "from_str" || m == "push_str" || m == "as_str"
+            || m == "as_bytes" || m == "len" || m == "is_empty" || m == "clear";
+    }
+
+    static bool isBuiltinVecMethod(std::string_view m)
+    {
+        return m == "new" || m == "with_capacity" || m == "push" || m == "pop" || m == "len" || m == "capacity"
+            || m == "is_empty" || m == "clear" || m == "reserve" || m == "resize" || m == "extend_from_slice"
+            || m == "as_slice" || m == "as_mut_slice";
+    }
+
+    static bool isBuiltinTempVecMethod(std::string_view m)
+    {
+        return m == "new" || m == "with_capacity" || m == "push" || m == "len" || m == "as_slice"
+            || m == "as_mut_slice";
+    }
+
+    static bool isBuiltinTempStrMethod(std::string_view m)
+    {
+        return m == "fmt" || m == "new" || m == "from_str" || m == "push_str" || m == "as_str" || m == "len";
+    }
+
+    static bool isBuiltinBumpArenaMethod(std::string_view m)
+    {
+        return m == "new" || m == "reset";
+    }
+
+    bool enumHasVariantNamed(TypeId enumTy, SymId vname) const
+    {
+        if (m_out.types.kindOf(enumTy) != TypeKind::Enum) {
+            return false;
+        }
+        for (const auto& v : m_out.types.enumInfo(enumTy).variants) {
+            if (v.name == vname) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    TypeId invokeConcreteFnCall(NodeId callId, NodeId calleeNode, uint32_t fnIdx, uint32_t s, uint32_t c,
+                                bool allowFallible, bool checkVisibility)
+    {
+        const std::string_view mname = m_strings.view(m_out.fns[fnIdx].name);
+        const uint32_t targetModId = m_out.fns[fnIdx].moduleId;
+        const bool isPub = m_out.fns[fnIdx].isPub;
+        const bool hasBody = m_out.fns[fnIdx].hasBody;
+        const bool isExternC = m_out.fns[fnIdx].isExternC;
+        const TypeId retTy = m_out.fns[fnIdx].returnType;
+        const std::vector<FnParamInfo> params = m_out.fns[fnIdx].params;
+        const std::vector<CapId> needsCaps = m_out.fns[fnIdx].needsCaps;
+        const std::vector<TypeId> failTypes = m_out.fns[fnIdx].failTypes;
+        const TypeId errTy = m_out.fns[fnIdx].errorType;
+        if (m_inKernel) {
+            if (isExternC || m_out.fns[fnIdx].isCppBridge) {
+                m_diags.error("E_SEMA_KERNEL_UNSUPPORTED", m_ast.spans[calleeNode],
+                              "cannot call extern function '" + std::string(mname) + "' inside '@kernel'");
+            }
+            if (!needsCaps.empty()) {
+                m_diags.error("E_SEMA_KERNEL_CAP", m_ast.spans[callId],
+                              "cannot call capability-requiring function '" + std::string(mname)
+                                  + "' inside '@kernel'");
+            }
+            if (!failTypes.empty()) {
+                m_diags.error("E_SEMA_KERNEL_FAILS", m_ast.spans[callId],
+                              "cannot call fallible function '" + std::string(mname) + "' inside '@kernel'");
+            }
+        }
+        if (checkVisibility && targetModId != m_curMod && !isPub) {
+            m_diags.error("E_SEMA_PRIVATE_ITEM", m_ast.spans[calleeNode],
+                          "method '" + std::string(mname) + "' in module '" + m_modules[targetModId].pathStr
+                              + "' is private",
+                          "mark the method `pub` to export it");
+        }
+        if (!hasBody && !isExternC) {
+            m_diags.error("E_SEMA_EXTERN_FN_UNSUPPORTED", m_ast.spans[calleeNode],
+                          "function '" + std::string(mname) + "' has no body");
+        }
+        checkNeedsSatisfied(needsCaps, m_ast.spans[callId], mname);
+        if (!failTypes.empty()) {
+            if (!allowFallible) {
+                m_diags.error("E_SEMA_UNHANDLED_FAIL", m_ast.spans[callId],
+                              "call to fallible function '" + std::string(mname)
+                                  + "' must be handled with `?` or `catch`");
+            }
+            m_out.fallibleErrTypes[callId] = errTy;
+        }
+        setNode(calleeNode, retTy, TargetKind::Fn, fnIdx);
+        const bool calleeNeedsScratch = std::find(needsCaps.begin(), needsCaps.end(), kCapScratch) != needsCaps.end();
+        const bool argDiverged = checkCallArguments(callId, params, s, c, nullptr, nullptr, calleeNeedsScratch,
+                                                    /*returnsView=*/containsAnyView(retTy));
+        const TypeId res = argDiverged ? kNeverType : retTy;
+        setNode(callId, res, TargetKind::Fn, fnIdx);
+        propagateCallResultBorrowsAndScratch(callId, res, s, c, calleeNeedsScratch);
+        return res;
+    }
+
+    TypeId checkTypeParamTraitMethodCall(NodeId callId, NodeId calleeNode, SymId paramSym, SymId member, uint32_t s,
+                                         uint32_t c, bool allowFallible)
+    {
+        const std::string_view mname = m_strings.view(member);
+        const auto bit = m_curGenParamBounds.find(paramSym);
+        const auto tit = m_typeParamSubst.find(paramSym);
+        if (bit == m_curGenParamBounds.end() || tit == m_typeParamSubst.end()) {
+            return kErrorType;
+        }
+        const TypeId concreteTy = tit->second;
+        std::vector<TraitId> matchingTraits;
+        for (TraitId tid : bit->second) {
+            for (const auto& tm : m_out.traits[tid].methods) {
+                if (tm.name == member) {
+                    matchingTraits.push_back(tid);
+                    break;
+                }
+            }
+        }
+        if (matchingTraits.empty()) {
+            m_diags.error("E_SEMA_UNKNOWN_BOUND_METHOD", m_ast.spans[calleeNode],
+                          "generic parameter '" + std::string(m_strings.view(paramSym))
+                              + "' has no trait bound declaring method '" + std::string(mname) + "'");
+            for (uint32_t i = 0; i < c; ++i) {
+                (void)checkExpr(m_ast.a[listItem(s, i)], kErrorType);
+            }
+            return kErrorType;
+        }
+        if (matchingTraits.size() > 1) {
+            m_diags.error("E_SEMA_AMBIGUOUS_TRAIT_METHOD", m_ast.spans[calleeNode],
+                          "method '" + std::string(mname) + "' on generic parameter '"
+                              + std::string(m_strings.view(paramSym)) + "' is ambiguous across trait bounds '"
+                              + m_out.traits[matchingTraits[0]].nameStr + "' and '"
+                              + m_out.traits[matchingTraits[1]].nameStr + "'");
+            for (uint32_t i = 0; i < c; ++i) {
+                (void)checkExpr(m_ast.a[listItem(s, i)], kErrorType);
+            }
+            return kErrorType;
+        }
+        const TraitId tid = matchingTraits[0];
+        uint32_t matchedImplIdx = 0;
+        std::vector<TypeId> implTypeArgs;
+        std::vector<uint64_t> implConstArgs;
+        if (!satisfiesTrait(concreteTy, tid, &matchedImplIdx, &implTypeArgs, &implConstArgs)) {
+            m_diags.error("E_SEMA_BOUND_VIOLATION", m_ast.spans[calleeNode],
+                          "type '" + m_out.types.format(concreteTy, m_strings) + "' does not implement trait '"
+                              + m_out.traits[tid].nameStr + "'");
+            for (uint32_t i = 0; i < c; ++i) {
+                (void)checkExpr(m_ast.a[listItem(s, i)], kErrorType);
+            }
+            return kErrorType;
+        }
+        const auto& imp = m_traitImpls[matchedImplIdx];
+        for (const auto& me : imp.methods) {
+            if (me.name != member) {
+                continue;
+            }
+            if (!me.isGeneric) {
+                return invokeConcreteFnCall(callId, calleeNode, me.concreteFnIdx, s, c, allowFallible,
+                                            /*checkVisibility=*/false);
+            }
+            const uint32_t fnIdx = instantiateGenericFn(me.tmpl, implTypeArgs, implConstArgs, m_ast.spans[calleeNode]);
+            if (fnIdx == std::numeric_limits<uint32_t>::max()) {
+                for (uint32_t i = 0; i < c; ++i) {
+                    (void)checkExpr(m_ast.a[listItem(s, i)], kErrorType);
+                }
+                return kErrorType;
+            }
+            return invokeConcreteFnCall(callId, calleeNode, fnIdx, s, c, allowFallible, /*checkVisibility=*/false);
+        }
+        m_diags.error("E_SEMA_UNKNOWN_METHOD", m_ast.spans[calleeNode],
+                      "impl of trait '" + m_out.traits[tid].nameStr + "' is missing method '" + std::string(mname)
+                          + "'");
+        return kErrorType;
+    }
+
+    TypeId checkConcreteTypeMethodCall(NodeId callId, NodeId calleeNode, TypeId targetTy, SymId member, uint32_t s,
+                                       uint32_t c, TypeId expected, bool hasMethodGenArgs, uint32_t methodGenStart,
+                                       uint32_t methodGenCount, bool allowFallible, bool reportNotFound)
+    {
+        const std::string_view mname = m_strings.view(member);
+        // 1. Search inherent impl blocks for targetTy.
+        for (const auto& imp : m_inherentImpls) {
+            std::vector<TypeId> implTypeArgs;
+            std::vector<uint64_t> implConstArgs;
+            bool matched = false;
+            if (!imp.isGeneric) {
+                matched = (imp.concreteTargetType == targetTy);
+            } else {
+                matched = matchPatternToConcrete(imp.targetPattern, targetTy, imp.implTmpl.params, implTypeArgs,
+                                                 implConstArgs);
+            }
+            if (!matched) {
+                continue;
+            }
+            for (const auto& me : imp.methods) {
+                if (me.name != member) {
+                    continue;
+                }
+                if (imp.isGeneric && (!me.isGeneric || me.tmpl.params.size() == me.tmpl.implParamCount)) {
+                    checkGenParamBounds(imp.implTmpl, implTypeArgs, m_ast.spans[calleeNode]);
+                }
+                if (!me.isGeneric) {
+                    if (hasMethodGenArgs) {
+                        m_diags.error("E_SEMA_GENERIC_ARITY", m_ast.spans[calleeNode],
+                                      "method '" + std::string(mname) + "' takes no generic arguments");
+                    }
+                    return invokeConcreteFnCall(callId, calleeNode, me.concreteFnIdx, s, c, allowFallible,
+                                                /*checkVisibility=*/true);
+                }
+                if (imp.moduleId != m_curMod && !me.isPub) {
+                    m_diags.error("E_SEMA_PRIVATE_ITEM", m_ast.spans[calleeNode],
+                                  "method '" + std::string(mname) + "' in module '" + m_modules[imp.moduleId].pathStr
+                                      + "' is private",
+                                  "mark the method `pub` to export it");
+                }
+                const bool methodHasOwnParams = (me.tmpl.params.size() > me.tmpl.implParamCount);
+                if (!methodHasOwnParams) {
+                    if (hasMethodGenArgs) {
+                        m_diags.error("E_SEMA_GENERIC_ARITY", m_ast.spans[calleeNode],
+                                      "method '" + std::string(mname) + "' takes no generic arguments");
+                    }
+                    const uint32_t fnIdx =
+                        instantiateGenericFn(me.tmpl, implTypeArgs, implConstArgs, m_ast.spans[calleeNode]);
+                    if (fnIdx == std::numeric_limits<uint32_t>::max()) {
+                        for (uint32_t i = 0; i < c; ++i) {
+                            (void)checkExpr(m_ast.a[listItem(s, i)], kErrorType);
+                        }
+                        return kErrorType;
+                    }
+                    return invokeConcreteFnCall(callId, calleeNode, fnIdx, s, c, allowFallible,
+                                                /*checkVisibility=*/false);
+                }
+                return checkGenericFnCall(callId, calleeNode, me.tmpl, s, c, expected, hasMethodGenArgs, methodGenStart,
+                                          methodGenCount, allowFallible, &implTypeArgs, &implConstArgs,
+                                          /*skipVisibilityCheck=*/true);
+            }
+        }
+
+        // 2. Search visible trait impl blocks for targetTy.
+        struct TraitMatch
+        {
+            uint32_t implIdx = 0;
+            uint32_t methodIdx = 0;
+            std::vector<TypeId> typeArgs;
+            std::vector<uint64_t> constArgs;
+            bool isPrivateTrait = false;
+        };
+        std::vector<TraitMatch> visibleMatches;
+        std::vector<TraitMatch> privateMatches;
+        for (uint32_t ii = 0; ii < m_traitImpls.size(); ++ii) {
+            const auto& imp = m_traitImpls[ii];
+            uint32_t miFound = std::numeric_limits<uint32_t>::max();
+            for (uint32_t mi = 0; mi < imp.methods.size(); ++mi) {
+                if (imp.methods[mi].name == member) {
+                    miFound = mi;
+                    break;
+                }
+            }
+            if (miFound == std::numeric_limits<uint32_t>::max()) {
+                continue;
+            }
+            std::vector<TypeId> tArgs;
+            std::vector<uint64_t> cArgs;
+            bool matched = false;
+            if (!imp.isGeneric) {
+                matched = (imp.concreteTargetType == targetTy);
+            } else {
+                matched = matchPatternToConcrete(imp.targetPattern, targetTy, imp.implTmpl.params, tArgs, cArgs)
+                    && satisfiesTemplateBoundsQuiet(imp.implTmpl, tArgs);
+            }
+            if (!matched) {
+                continue;
+            }
+            const auto& tr = m_out.traits[imp.traitId];
+            TraitMatch tm{ii, miFound, std::move(tArgs), std::move(cArgs), tr.moduleId != m_curMod && !tr.isPub};
+            if (tm.isPrivateTrait) {
+                privateMatches.push_back(std::move(tm));
+            } else {
+                visibleMatches.push_back(std::move(tm));
+            }
+        }
+
+        if (visibleMatches.size() > 1) {
+            const auto& tr0 = m_out.traits[m_traitImpls[visibleMatches[0].implIdx].traitId];
+            const auto& tr1 = m_out.traits[m_traitImpls[visibleMatches[1].implIdx].traitId];
+            m_diags.error("E_SEMA_AMBIGUOUS_TRAIT_METHOD", m_ast.spans[calleeNode],
+                          "method '" + std::string(mname) + "' on type '" + m_out.types.format(targetTy, m_strings)
+                              + "' is ambiguous across traits '" + tr0.nameStr + "' and '" + tr1.nameStr + "'");
+            for (uint32_t i = 0; i < c; ++i) {
+                (void)checkExpr(m_ast.a[listItem(s, i)], kErrorType);
+            }
+            return kErrorType;
+        }
+        if (visibleMatches.size() == 1) {
+            const auto& m = visibleMatches[0];
+            const auto& imp = m_traitImpls[m.implIdx];
+            const auto& me = imp.methods[m.methodIdx];
+            if (hasMethodGenArgs) {
+                m_diags.error("E_SEMA_GENERIC_ARITY", m_ast.spans[calleeNode],
+                              "trait method '" + std::string(mname) + "' takes no generic arguments");
+            }
+            if (!me.isGeneric) {
+                return invokeConcreteFnCall(callId, calleeNode, me.concreteFnIdx, s, c, allowFallible,
+                                            /*checkVisibility=*/false);
+            }
+            const uint32_t fnIdx = instantiateGenericFn(me.tmpl, m.typeArgs, m.constArgs, m_ast.spans[calleeNode]);
+            if (fnIdx == std::numeric_limits<uint32_t>::max()) {
+                for (uint32_t i = 0; i < c; ++i) {
+                    (void)checkExpr(m_ast.a[listItem(s, i)], kErrorType);
+                }
+                return kErrorType;
+            }
+            return invokeConcreteFnCall(callId, calleeNode, fnIdx, s, c, allowFallible, /*checkVisibility=*/false);
+        }
+        if (!privateMatches.empty()) {
+            const auto& tr = m_out.traits[m_traitImpls[privateMatches[0].implIdx].traitId];
+            m_diags.error("E_SEMA_PRIVATE_ITEM", m_ast.spans[calleeNode],
+                          "trait '" + tr.nameStr + "' in module '" + m_modules[tr.moduleId].pathStr + "' is private",
+                          "mark the trait `pub` to export it");
+            for (uint32_t i = 0; i < c; ++i) {
+                (void)checkExpr(m_ast.a[listItem(s, i)], kErrorType);
+            }
+            return kErrorType;
+        }
+
+        if (reportNotFound) {
+            m_diags.error("E_SEMA_UNKNOWN_METHOD", m_ast.spans[calleeNode],
+                          "type '" + m_out.types.format(targetTy, m_strings) + "' has no method '" + std::string(mname)
+                              + "'");
+            for (uint32_t i = 0; i < c; ++i) {
+                (void)checkExpr(m_ast.a[listItem(s, i)], kErrorType);
+            }
+        }
+        return kErrorType;
+    }
+
+    TypeId peekPureExprType(NodeId expr, uint32_t depth = 0) const
+    {
+        if (expr == kInvalidNode || depth >= 16) {
+            return kErrorType;
+        }
+        switch (m_ast.kinds[expr]) {
+        case NodeKind::IdentExpr: {
+            const uint32_t lid = lookupLocal(m_ast.names[expr]);
+            return (lid != 0 && lid < m_out.locals.size()) ? m_out.locals[lid].type : kErrorType;
+        }
+        case NodeKind::MoveExpr:
+            return peekPureExprType(m_ast.a[expr], depth + 1);
+        case NodeKind::FieldExpr: {
+            const TypeId baseTy = peekPureExprType(m_ast.a[expr], depth + 1);
+            if (baseTy == kErrorType || m_out.types.kindOf(baseTy) != TypeKind::Struct) {
+                return kErrorType;
+            }
+            const SymId fname = m_ast.names[expr];
+            for (const auto& f : m_out.types.structInfo(baseTy).fields) {
+                if (f.name == fname) {
+                    return f.type;
+                }
+            }
+            return kErrorType;
+        }
+        case NodeKind::IndexExpr: {
+            const TypeId baseTy = peekPureExprType(m_ast.a[expr], depth + 1);
+            if (baseTy == kErrorType) {
+                return kErrorType;
+            }
+            const TypeKind bk = m_out.types.kindOf(baseTy);
+            if (bk == TypeKind::Array) {
+                return m_out.types.arrayInfo(baseTy).elem;
+            }
+            if (bk == TypeKind::ViewSlice) {
+                return m_out.types.viewSliceInfo(baseTy).elem;
+            }
+            if (bk == TypeKind::Vec) {
+                return m_out.types.vecInfo(baseTy).elem;
+            }
+            return kErrorType;
+        }
+        default:
+            return kErrorType;
+        }
+    }
+
+    TypeId checkGenericTypeMethodCall(NodeId callId, NodeId calleeNode, NodeId genericDeclNode,
+                                      std::string_view typeLabel, SymId member, uint32_t s, uint32_t c, TypeId expected,
+                                      bool allowFallible, bool hasMethodGenArgs = false, uint32_t methodGenStart = 0,
+                                      uint32_t methodGenCount = 0)
+    {
+        const std::string_view mname = m_strings.view(member);
+        struct Candidate
+        {
+            const ImplEntry* imp = nullptr;
+            const ImplMethodEntry* me = nullptr;
+        };
+        auto collectMatches = [&](const std::vector<ImplEntry>& pool, bool checkTraitVis,
+                                  std::vector<Candidate>& visibleOut, std::vector<Candidate>& privateOut) {
+            for (const auto& imp : pool) {
+                if (imp.targetPattern.kind != TypePattern::Kind::GenericApp
+                    || imp.targetPattern.ctorKind != TypePattern::CtorKind::UserDecl
+                    || imp.targetPattern.declNode != genericDeclNode) {
+                    continue;
+                }
+                for (const auto& me : imp.methods) {
+                    if (me.name != member) {
+                        continue;
+                    }
+                    if (checkTraitVis) {
+                        const auto& tr = m_out.traits[imp.traitId];
+                        if (tr.moduleId != m_curMod && !tr.isPub) {
+                            privateOut.push_back(Candidate{&imp, &me});
+                        } else {
+                            visibleOut.push_back(Candidate{&imp, &me});
+                        }
+                    } else {
+                        visibleOut.push_back(Candidate{&imp, &me});
+                    }
+                    break;
+                }
+            }
+        };
+
+        auto narrowCandidates = [&](const std::vector<Candidate>& cands) -> std::vector<Candidate> {
+            if (cands.size() <= 1) {
+                return cands;
+            }
+            std::vector<TypeId> peekedArgs(c, kErrorType);
+            for (uint32_t i = 0; i < c; ++i) {
+                peekedArgs[i] = peekPureExprType(m_ast.a[listItem(s, i)]);
+            }
+            std::vector<Candidate> narrowed;
+            for (const auto& cand : cands) {
+                const ImplEntry& imp = *cand.imp;
+                const NodeId fnDecl = cand.me->declNode;
+                bool consistent = true;
+                bool sawConstraint = false;
+                uint32_t pIdx = 0;
+                const uint32_t ps = m_ast.a[fnDecl];
+                const uint32_t pc = m_ast.b[fnDecl];
+                for (uint32_t i = 0; i < pc && pIdx < c; ++i) {
+                    const NodeId pit = listItem(ps, i);
+                    if (pit == kInvalidNode || m_ast.kinds[pit] != NodeKind::Param) {
+                        continue;
+                    }
+                    const NodeId ptyNode = m_ast.a[pit];
+                    const TypeId argTy = peekedArgs[pIdx++];
+                    if (argTy != kErrorType && ptyNode != kInvalidNode && m_ast.kinds[ptyNode] == NodeKind::TypePath
+                        && m_ast.b[ptyNode] == 0 && m_ast.names[ptyNode] == m_selfSym) {
+                        sawConstraint = true;
+                        if (!imp.isGeneric) {
+                            if (imp.concreteTargetType != argTy) {
+                                consistent = false;
+                                break;
+                            }
+                        } else {
+                            std::vector<TypeId> tArgs;
+                            std::vector<uint64_t> cArgs;
+                            if (!matchPatternToConcrete(imp.targetPattern, argTy, imp.implTmpl.params, tArgs, cArgs)
+                                || !satisfiesTemplateBoundsQuiet(imp.implTmpl, tArgs)) {
+                                consistent = false;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if (consistent && !sawConstraint && expected != kErrorType && m_ast.c[fnDecl] != kInvalidNode
+                    && m_ast.kinds[m_ast.c[fnDecl]] == NodeKind::TypePath && m_ast.b[m_ast.c[fnDecl]] == 0
+                    && m_ast.names[m_ast.c[fnDecl]] == m_selfSym) {
+                    if (!imp.isGeneric) {
+                        if (imp.concreteTargetType != expected) {
+                            consistent = false;
+                        }
+                    } else {
+                        std::vector<TypeId> tArgs;
+                        std::vector<uint64_t> cArgs;
+                        if (!matchPatternToConcrete(imp.targetPattern, expected, imp.implTmpl.params, tArgs, cArgs)
+                            || !satisfiesTemplateBoundsQuiet(imp.implTmpl, tArgs)) {
+                            consistent = false;
+                        }
+                    }
+                }
+                if (consistent) {
+                    narrowed.push_back(cand);
+                }
+            }
+            return narrowed.empty() ? cands : narrowed;
+        };
+
+        std::vector<Candidate> inherentMatches;
+        std::vector<Candidate> unusedPriv;
+        collectMatches(m_inherentImpls, false, inherentMatches, unusedPriv);
+        if (!inherentMatches.empty()) {
+            const auto narrowed = narrowCandidates(inherentMatches);
+            if (narrowed.size() > 1) {
+                m_diags.error("E_SEMA_AMBIGUOUS_METHOD", m_ast.spans[calleeNode],
+                              "method '" + std::string(mname) + "' on generic type '" + std::string(typeLabel)
+                                  + "' matches multiple specialized impl blocks",
+                              "specify the concrete generic arguments as `" + std::string(typeLabel) + ".[...]."
+                                  + std::string(mname) + "(...)`");
+                for (uint32_t i = 0; i < c; ++i) {
+                    (void)checkExpr(m_ast.a[listItem(s, i)], kErrorType);
+                }
+                return kErrorType;
+            }
+            const ImplEntry* matchedImpl = narrowed[0].imp;
+            const ImplMethodEntry* matchedMethod = narrowed[0].me;
+            if (!matchedMethod->isGeneric) {
+                if (hasMethodGenArgs) {
+                    m_diags.error("E_SEMA_GENERIC_ARITY", m_ast.spans[calleeNode],
+                                  "method '" + std::string(mname) + "' takes no generic arguments");
+                }
+                return invokeConcreteFnCall(callId, calleeNode, matchedMethod->concreteFnIdx, s, c, allowFallible,
+                                            /*checkVisibility=*/true);
+            }
+            return checkGenericFnCall(callId, calleeNode, matchedMethod->tmpl, s, c, expected, hasMethodGenArgs,
+                                      methodGenStart, methodGenCount, allowFallible, nullptr, nullptr,
+                                      /*skipVisibilityCheck=*/matchedImpl->traitId != kInvalidTrait);
+        }
+
+        std::vector<Candidate> visibleTraitMatches;
+        std::vector<Candidate> privateTraitMatches;
+        collectMatches(m_traitImpls, true, visibleTraitMatches, privateTraitMatches);
+        if (!visibleTraitMatches.empty()) {
+            const auto narrowed = narrowCandidates(visibleTraitMatches);
+            if (narrowed.size() > 1) {
+                const auto& tr0 = m_out.traits[narrowed[0].imp->traitId];
+                const auto& tr1 = m_out.traits[narrowed[1].imp->traitId];
+                m_diags.error("E_SEMA_AMBIGUOUS_TRAIT_METHOD", m_ast.spans[calleeNode],
+                              "method '" + std::string(mname) + "' on type '" + std::string(typeLabel)
+                                  + "' is ambiguous across traits '" + tr0.nameStr + "' and '" + tr1.nameStr + "'");
+                for (uint32_t i = 0; i < c; ++i) {
+                    (void)checkExpr(m_ast.a[listItem(s, i)], kErrorType);
+                }
+                return kErrorType;
+            }
+            const ImplMethodEntry* matchedMethod = narrowed[0].me;
+            if (hasMethodGenArgs) {
+                m_diags.error("E_SEMA_GENERIC_ARITY", m_ast.spans[calleeNode],
+                              "trait method '" + std::string(mname) + "' takes no generic arguments");
+            }
+            if (!matchedMethod->isGeneric) {
+                return invokeConcreteFnCall(callId, calleeNode, matchedMethod->concreteFnIdx, s, c, allowFallible,
+                                            /*checkVisibility=*/false);
+            }
+            return checkGenericFnCall(callId, calleeNode, matchedMethod->tmpl, s, c, expected, false, 0, 0,
+                                      allowFallible, nullptr, nullptr, /*skipVisibilityCheck=*/true);
+        }
+        if (!privateTraitMatches.empty()) {
+            const auto& tr = m_out.traits[privateTraitMatches[0].imp->traitId];
+            m_diags.error("E_SEMA_PRIVATE_ITEM", m_ast.spans[calleeNode],
+                          "trait '" + tr.nameStr + "' in module '" + m_modules[tr.moduleId].pathStr + "' is private",
+                          "mark the trait `pub` to export it");
+            for (uint32_t i = 0; i < c; ++i) {
+                (void)checkExpr(m_ast.a[listItem(s, i)], kErrorType);
+            }
+            return kErrorType;
+        }
+
+        m_diags.error("E_SEMA_UNKNOWN_METHOD", m_ast.spans[calleeNode],
+                      "type '" + std::string(typeLabel) + "' has no method '" + std::string(mname) + "'");
+        for (uint32_t i = 0; i < c; ++i) {
+            (void)checkExpr(m_ast.a[listItem(s, i)], kErrorType);
+        }
+        return kErrorType;
+    }
+
     TypeId checkCallExpr(NodeId id, TypeId expected, bool allowFallible = false)
     {
         const NodeId callee = m_ast.c[id];
@@ -14486,6 +17320,73 @@ private:
                                                       /*hasExplicitArgs=*/true, gs, gc, allowFallible);
                         }
                     }
+                    // `T.method.[...](args)`, `Type.method.[U](args)` or `Self.method.[U](args)`
+                    if (lookupLocal(m_ast.names[modNode]) == 0) {
+                        const SymId qsym = m_ast.names[modNode];
+                        if (qsym != m_selfSym && m_curGenParamBounds.contains(qsym)) {
+                            m_diags.error("E_SEMA_GENERIC_ARITY", m_ast.spans[callee],
+                                          "trait method '" + std::string(m_strings.view(m_ast.names[gBase]))
+                                              + "' takes no generic arguments");
+                            return checkTypeParamTraitMethodCall(id, gBase, qsym, m_ast.names[gBase], s, c,
+                                                                 allowFallible);
+                        }
+                        TypeId targetTy = kErrorType;
+                        if (m_selfType != kErrorType && qsym == m_selfSym) {
+                            targetTy = m_selfType;
+                        } else if (const auto tit = curMod().typeByName.find(qsym); tit != curMod().typeByName.end()) {
+                            targetTy = tit->second;
+                        } else {
+                            targetTy = resolveBuiltinTypeName(m_strings.view(qsym));
+                        }
+                        if (targetTy != kErrorType) {
+                            setNode(modNode, targetTy, TargetKind::TypeName, targetTy);
+                            return checkConcreteTypeMethodCall(id, callee, targetTy, m_ast.names[gBase], s, c, expected,
+                                                               /*hasMethodGenArgs=*/true, gs, gc, allowFallible,
+                                                               /*reportNotFound=*/true);
+                        }
+                        if (const auto git = curMod().genericTypes.find(qsym); git != curMod().genericTypes.end()) {
+                            return checkGenericTypeMethodCall(id, callee, git->second.declNode, m_strings.view(qsym),
+                                                              m_ast.names[gBase], s, c, expected, allowFallible,
+                                                              /*hasMethodGenArgs=*/true, gs, gc);
+                        }
+                    }
+                } else if (modNode != kInvalidNode && m_ast.kinds[modNode] == NodeKind::FieldExpr) {
+                    // `alias.Type.method.[U](args)`
+                    const NodeId aliasNode = m_ast.a[modNode];
+                    if (aliasNode != kInvalidNode && m_ast.kinds[aliasNode] == NodeKind::IdentExpr
+                        && lookupLocal(m_ast.names[aliasNode]) == 0) {
+                        if (const auto ait = curMod().importAliasToModId.find(m_ast.names[aliasNode]);
+                            ait != curMod().importAliasToModId.end()) {
+                            setNode(aliasNode, kUnitType, TargetKind::ModuleAlias, ait->second);
+                            const std::string_view tname = m_strings.view(m_ast.names[modNode]);
+                            if (const GenericTemplate* gtmpl = lookupGenericTypeTemplate(
+                                    ait->second, tname, m_ast.spans[modNode], /*reportMissing=*/false)) {
+                                return checkGenericTypeMethodCall(id, callee, gtmpl->declNode, tname,
+                                                                  m_ast.names[gBase], s, c, expected, allowFallible,
+                                                                  /*hasMethodGenArgs=*/true, gs, gc);
+                            }
+                            const TypeId nt = lookupImportedType(ait->second, tname, m_ast.spans[modNode]);
+                            if (nt != kErrorType) {
+                                setNode(modNode, nt, TargetKind::TypeName, nt);
+                                return checkConcreteTypeMethodCall(id, callee, nt, m_ast.names[gBase], s, c, expected,
+                                                                   /*hasMethodGenArgs=*/true, gs, gc, allowFallible,
+                                                                   /*reportNotFound=*/true);
+                            }
+                        }
+                    }
+                } else if (modNode != kInvalidNode && m_ast.kinds[modNode] == NodeKind::GenericApplyExpr) {
+                    // `Type.[T].method.[U](args)` or `alias.Type.[T].method.[U](args)`
+                    const TypeId nt = resolveGenericTypeApply(modNode, /*reportErrors=*/true);
+                    setNode(modNode, nt, TargetKind::TypeName, nt);
+                    if (nt == kErrorType) {
+                        for (uint32_t i = 0; i < c; ++i) {
+                            (void)checkExpr(m_ast.a[listItem(s, i)], kErrorType);
+                        }
+                        return kErrorType;
+                    }
+                    return checkConcreteTypeMethodCall(id, callee, nt, m_ast.names[gBase], s, c, expected,
+                                                       /*hasMethodGenArgs=*/true, gs, gc, allowFallible,
+                                                       /*reportNotFound=*/true);
                 }
             }
         }
@@ -14627,9 +17528,95 @@ private:
             const SymId member = m_ast.names[callee];
             const std::string_view mname = m_strings.view(member);
 
-            if (qual != kInvalidNode && m_ast.kinds[qual] == NodeKind::IdentExpr) {
+            if (qual != kInvalidNode && m_ast.kinds[qual] == NodeKind::IdentExpr
+                && lookupLocal(m_ast.names[qual]) == 0) {
                 const SymId qsym = m_ast.names[qual];
                 const std::string_view qname = m_strings.view(qsym);
+
+                // Generic type parameter trait method call: `T.method(...)` (strictly bound-checked).
+                if (qsym != m_selfSym && m_curGenParamBounds.contains(qsym)) {
+                    return checkTypeParamTraitMethodCall(id, callee, qsym, member, s, c, allowFallible);
+                }
+
+                // `Self.method(...)` inside an `impl` block.
+                if (m_selfType != kErrorType && qsym == m_selfSym) {
+                    const TypeId nt = m_selfType;
+                    setNode(qual, nt, TargetKind::TypeName, nt);
+                    const TypeKind nk = m_out.types.kindOf(nt);
+                    if (nk == TypeKind::String && isBuiltinStringMethod(mname)) {
+                        return checkStringCall(id, mname, s, c);
+                    }
+                    if (nk == TypeKind::TempStr && isBuiltinTempStrMethod(mname)) {
+                        return checkTempStrCall(id, mname, s, c);
+                    }
+                    if (nk == TypeKind::BumpArena && isBuiltinBumpArenaMethod(mname)) {
+                        return checkBumpArenaCall(id, mname, s, c);
+                    }
+                    if (nk == TypeKind::Vec && isBuiltinVecMethod(mname)) {
+                        return checkVecCall(id, nt, mname, s, c, expected);
+                    }
+                    if (nk == TypeKind::TempVec && isBuiltinTempVecMethod(mname)) {
+                        return checkTempVecCall(id, nt, mname, s, c, expected);
+                    }
+                    if (nk == TypeKind::Option && mname == "Some") {
+                        if (c != 1) {
+                            m_diags.error("E_SEMA_VARIANT_ARITY", m_ast.spans[id], "'Option.Some' takes 1 argument");
+                            return kErrorType;
+                        }
+                        const TypeId inner = m_out.types.optionInfo(nt).inner;
+                        const NodeId val = m_ast.a[listItem(s, 0)];
+                        const TypeId vt = checkExpr(val, inner);
+                        checkAssignable(inner, vt, m_ast.spans[val], "Option.Some payload");
+                        consumeValueIfAffine(val);
+                        const TypeId res = (vt == kNeverType) ? kNeverType : nt;
+                        setNode(id, res, TargetKind::OptionSome, nt);
+                        setNodeClosureDepth(id, nodeClosureDepth(val));
+                        appendNodeBorrowOrigins(id, val);
+                        mergeNodeScratchRegion(id, nodeScratchRegion(val));
+                        return res;
+                    }
+                    if (nk == TypeKind::Table && mname == "new") {
+                        if (c != 1) {
+                            m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[id], "'Self.new' takes 1 capacity argument");
+                            return nt;
+                        }
+                        const NodeId capArg = listItem(s, 0);
+                        const TypeId ct = checkExpr(m_ast.a[capArg], kUSizeType);
+                        checkAssignable(kUSizeType, ct, m_ast.spans[capArg], "table initial capacity");
+                        const TypeId res = (ct == kNeverType) ? kNeverType : nt;
+                        setNode(id, res, TargetKind::TableNew, nt);
+                        return res;
+                    }
+                    if (nk == TypeKind::Atomic && mname == "new") {
+                        return checkAtomicNewCall(id, nt, s, c, expected);
+                    }
+                    if (nk == TypeKind::WeakLock && mname == "new") {
+                        return checkWeakLockNewCall(id, nt, s, c, expected);
+                    }
+                    if (nk == TypeKind::SimdVec) {
+                        if (mname == "new" || mname == "splat") {
+                            return checkSimdCtorCall(id, nt, "Self", mname, s, c);
+                        }
+                        if (mname == "load") {
+                            return checkSimdLoadCall(id, nt, "Self", s, c);
+                        }
+                        if (mname == "store") {
+                            return checkSimdStoreCall(id, nt, "Self", s, c);
+                        }
+                    }
+                    if (nk == TypeKind::Struct && m_out.types.structInfo(nt).isLinear && mname == "unpack") {
+                        return checkLinearUnpackCall(id, nt, s, c);
+                    }
+                    if (nk == TypeKind::Enum && enumHasVariantNamed(nt, member)) {
+                        return checkEnumVariantCall(id, nt, member, s, c);
+                    }
+                    if (nk == TypeKind::Distinct && (mname == "new" || mname == "raw")) {
+                        return checkDistinctCall(id, nt, mname, s, c);
+                    }
+                    return checkConcreteTypeMethodCall(id, callee, nt, member, s, c, expected,
+                                                       /*hasMethodGenArgs=*/false, 0, 0, allowFallible,
+                                                       /*reportNotFound=*/true);
+                }
 
                 if (qname == "io" && (mname == "println" || mname == "print")) {
                     if (c != 1) {
@@ -14748,19 +17735,19 @@ private:
                     }
                 }
 
-                if (qname == "Vec") {
+                if (qname == "Vec" && isBuiltinVecMethod(mname)) {
                     return checkVecCall(id, kErrorType, mname, s, c, expected);
                 }
-                if (qname == "String") {
+                if (qname == "String" && isBuiltinStringMethod(mname)) {
                     return checkStringCall(id, mname, s, c);
                 }
-                if (qname == "BumpArena") {
+                if (qname == "BumpArena" && isBuiltinBumpArenaMethod(mname)) {
                     return checkBumpArenaCall(id, mname, s, c);
                 }
-                if (qname == "TempVec") {
+                if (qname == "TempVec" && isBuiltinTempVecMethod(mname)) {
                     return checkTempVecCall(id, kErrorType, mname, s, c, expected);
                 }
-                if (qname == "TempStr") {
+                if (qname == "TempStr" && isBuiltinTempStrMethod(mname)) {
                     return checkTempStrCall(id, mname, s, c);
                 }
                 if (qname == "fmt" && mname == "to") {
@@ -15641,10 +18628,10 @@ private:
                         && mname == "unpack") {
                         return checkLinearUnpackCall(id, nt, s, c);
                     }
-                    if (m_out.types.kindOf(nt) == TypeKind::Enum) {
+                    if (m_out.types.kindOf(nt) == TypeKind::Enum && enumHasVariantNamed(nt, member)) {
                         return checkEnumVariantCall(id, nt, member, s, c);
                     }
-                    if (m_out.types.kindOf(nt) == TypeKind::Distinct) {
+                    if (m_out.types.kindOf(nt) == TypeKind::Distinct && (mname == "new" || mname == "raw")) {
                         return checkDistinctCall(id, nt, mname, s, c);
                     }
                     if (m_out.types.kindOf(nt) == TypeKind::SimdVec) {
@@ -15658,13 +18645,27 @@ private:
                             return checkSimdStoreCall(id, nt, qname, s, c);
                         }
                     }
+                    return checkConcreteTypeMethodCall(id, callee, nt, member, s, c, expected,
+                                                       /*hasMethodGenArgs=*/false, 0, 0, allowFallible,
+                                                       /*reportNotFound=*/true);
+                }
+                if (const auto git = curMod().genericTypes.find(qsym); git != curMod().genericTypes.end()) {
+                    return checkGenericTypeMethodCall(id, callee, git->second.declNode, qname, member, s, c, expected,
+                                                      allowFallible);
+                }
+                if (primTarget != kErrorType) {
+                    setNode(qual, primTarget, TargetKind::TypeName, primTarget);
+                    return checkConcreteTypeMethodCall(id, callee, primTarget, member, s, c, expected,
+                                                       /*hasMethodGenArgs=*/false, 0, 0, allowFallible,
+                                                       /*reportNotFound=*/true);
                 }
             } else if (qual != kInvalidNode && m_ast.kinds[qual] == NodeKind::FieldExpr) {
                 // Imported type/capability constructor or method call:
                 // `alias.Cap.method(...)`, `alias.Table.new(cap)`, `alias.Enum.Variant(...)`,
-                // `alias.Distinct.new/raw(...)`, `alias.LinStruct.unpack(...)`
+                // `alias.Distinct.new/raw(...)`, `alias.LinStruct.unpack(...)`, `alias.Type.method(...)`
                 const NodeId modNode = m_ast.a[qual];
-                if (modNode != kInvalidNode && m_ast.kinds[modNode] == NodeKind::IdentExpr) {
+                if (modNode != kInvalidNode && m_ast.kinds[modNode] == NodeKind::IdentExpr
+                    && lookupLocal(m_ast.names[modNode]) == 0) {
                     if (const auto ait = curMod().importAliasToModId.find(m_ast.names[modNode]);
                         ait != curMod().importAliasToModId.end()) {
                         setNode(modNode, kUnitType, TargetKind::ModuleAlias, ait->second);
@@ -15679,6 +18680,11 @@ private:
                             }
                             return checkCapMethodCall(id, targetEnv.capByName.at(csit->second), mname, s, c,
                                                       allowFallible);
+                        }
+                        if (const GenericTemplate* gtmpl = lookupGenericTypeTemplate(
+                                ait->second, tname, m_ast.spans[qual], /*reportMissing=*/false)) {
+                            return checkGenericTypeMethodCall(id, callee, gtmpl->declNode, tname, member, s, c,
+                                                              expected, allowFallible);
                         }
                         const TypeId nt = lookupImportedType(ait->second, tname, m_ast.spans[qual]);
                         setNode(qual, nt, TargetKind::TypeName, nt);
@@ -15705,10 +18711,10 @@ private:
                             && mname == "unpack") {
                             return checkLinearUnpackCall(id, nt, s, c);
                         }
-                        if (m_out.types.kindOf(nt) == TypeKind::Enum) {
+                        if (m_out.types.kindOf(nt) == TypeKind::Enum && enumHasVariantNamed(nt, member)) {
                             return checkEnumVariantCall(id, nt, member, s, c);
                         }
-                        if (m_out.types.kindOf(nt) == TypeKind::Distinct) {
+                        if (m_out.types.kindOf(nt) == TypeKind::Distinct && (mname == "new" || mname == "raw")) {
                             return checkDistinctCall(id, nt, mname, s, c);
                         }
                         if (m_out.types.kindOf(nt) == TypeKind::SimdVec) {
@@ -15722,11 +18728,14 @@ private:
                                 return checkSimdStoreCall(id, nt, tname, s, c);
                             }
                         }
+                        return checkConcreteTypeMethodCall(id, callee, nt, member, s, c, expected,
+                                                           /*hasMethodGenArgs=*/false, 0, 0, allowFallible,
+                                                           /*reportNotFound=*/true);
                     }
                 }
             } else if (qual != kInvalidNode && m_ast.kinds[qual] == NodeKind::GenericApplyExpr) {
-                // Generic type constructor call: `Option.[T].Some(x)`, `Maybe.[T].Just(x)`, `mod.Maybe.[T].Just(x)`,
-                // `Wrap.[T].new(x)`, `LinBox.[T].unpack(x)`.
+                // Generic type constructor or method call: `Option.[T].Some(x)`, `Maybe.[T].Just(x)`,
+                // `mod.Maybe.[T].Just(x)`, `Wrap.[T].new(x)`, `LinBox.[T].unpack(x)`, `Box.[i32].get(b)`.
                 const TypeId nt = resolveGenericTypeApply(qual, /*reportErrors=*/true);
                 setNode(qual, nt, TargetKind::TypeName, nt);
                 if (nt == kErrorType) {
@@ -15756,10 +18765,10 @@ private:
                     && mname == "unpack") {
                     return checkLinearUnpackCall(id, nt, s, c);
                 }
-                if (m_out.types.kindOf(nt) == TypeKind::Enum) {
+                if (m_out.types.kindOf(nt) == TypeKind::Enum && enumHasVariantNamed(nt, member)) {
                     return checkEnumVariantCall(id, nt, member, s, c);
                 }
-                if (m_out.types.kindOf(nt) == TypeKind::Distinct) {
+                if (m_out.types.kindOf(nt) == TypeKind::Distinct && (mname == "new" || mname == "raw")) {
                     return checkDistinctCall(id, nt, mname, s, c);
                 }
                 if (m_out.types.kindOf(nt) == TypeKind::SimdVec) {
@@ -15780,12 +18789,15 @@ private:
                 if (m_out.types.kindOf(nt) == TypeKind::WeakLock && mname == "new") {
                     return checkWeakLockNewCall(id, nt, s, c, expected);
                 }
-                if (m_out.types.kindOf(nt) == TypeKind::Vec) {
+                if (m_out.types.kindOf(nt) == TypeKind::Vec && isBuiltinVecMethod(mname)) {
                     return checkVecCall(id, nt, mname, s, c, expected);
                 }
-                if (m_out.types.kindOf(nt) == TypeKind::TempVec) {
+                if (m_out.types.kindOf(nt) == TypeKind::TempVec && isBuiltinTempVecMethod(mname)) {
                     return checkTempVecCall(id, nt, mname, s, c, expected);
                 }
+                return checkConcreteTypeMethodCall(id, callee, nt, member, s, c, expected,
+                                                   /*hasMethodGenArgs=*/false, 0, 0, allowFallible,
+                                                   /*reportNotFound=*/true);
             }
         }
 
@@ -16431,7 +19443,7 @@ private:
                 const std::string_view qpart = text.substr(0, dot);
                 const std::string_view vpart = text.substr(dot + 1);
                 if (m_out.types.kindOf(scrutTy) == TypeKind::Option) {
-                    if (qpart != "Option") {
+                    if (qpart != "Option" && !(m_selfType == scrutTy && qpart == "Self")) {
                         m_diags.error("E_SEMA_PATTERN_MISMATCH", m_ast.spans[pat],
                                       "pattern '" + std::string(text) + "' does not match '"
                                           + m_out.types.format(scrutTy, m_strings) + "'");
@@ -16443,7 +19455,9 @@ private:
                 if (m_out.types.kindOf(scrutTy) == TypeKind::Enum) {
                     const auto& ei = m_out.types.enumInfo(scrutTy);
                     TypeId patEnumTy = kErrorType;
-                    if (const size_t qdot = qpart.find('.'); qdot != std::string_view::npos) {
+                    if (m_selfType != kErrorType && qpart == "Self") {
+                        patEnumTy = m_selfType;
+                    } else if (const size_t qdot = qpart.find('.'); qdot != std::string_view::npos) {
                         const std::string_view alias = qpart.substr(0, qdot);
                         const std::string_view ename = qpart.substr(qdot + 1);
                         if (const auto ait = curMod().importAliasByStr.find(alias);

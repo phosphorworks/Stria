@@ -1,18 +1,18 @@
 <!-- SPDX-FileCopyrightText: 2026 Phosphor Works Team -->
 <!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 
-# Stria v0.3 language specification
+# Stria v0.4 language specification
 
-This page defines the complete Stria v0.3 syntax, type system, ownership rules, concurrency rules, FFI boundary and
+This page defines the complete Stria v0.4 syntax, type system, ownership rules, concurrency rules, FFI boundary and
 manifest schema for compiler implementers and coding agents. The compiler implements lexing, SoA AST construction,
-strict LL(2) parsing, semantic and ownership checking, C11 and C++23 bridge emission, JSON diagnostics and compiler
-queries. Features not listed here (macros, traits, `impl` blocks, value dot-methods, `&mut`, `'a` lifetimes,
-`async`/`await`, implicit casts, overloading and `null`) do not exist.
+strict LL(2) parsing, semantic and ownership checking, static monomorphized traits and `impl` blocks, C11 and C++23
+bridge emission, JSON diagnostics and compiler queries. Features not listed here (macros, value dot-methods, `&mut`,
+`'a` lifetimes, `async`/`await`, implicit casts, overloading and `null`) do not exist.
 
 ## 1. Lexical rules, strict LL(2) grammar and precedence
 
 - Each UTF-8 `.stria` file defines one module with `/` paths (`sys/vulkan`). Imports are acyclic with no headers, no preprocessor and no `*` globs. Comments use `//`.
-- Reserved keywords: `module`, `import`, `cimport`, `cppimport`, `as`, `pub`, `fn`, `struct`, `table`, `enum`, `type`, `distinct`, `cap`, `capset`, `const`, `test`, `overlay`, `view`, `linear`, `cold`, `in`, `inout`, `move`, `mut`, `par`, `own`, `once`, `err`, `needs`, `fails`, `requires`, `ensures`, `let`, `var`, `if`, `else`, `match`, `for`, `independent`, `loop`, `break`, `continue`, `return`, `fail`, `defer`, `errdefer`, `with`, `scope`, `weak_section`, `upgrade`, `trust`, `catch`, `and`, `or`, `true`, `false`, `zeroed`. Contextual keywords in `overlay`: `c`, `cpp`, `dispatch`.
+- Reserved keywords: `module`, `import`, `cimport`, `cppimport`, `as`, `pub`, `fn`, `struct`, `table`, `enum`, `type`, `distinct`, `trait`, `impl`, `cap`, `capset`, `const`, `test`, `overlay`, `view`, `linear`, `cold`, `in`, `inout`, `move`, `mut`, `par`, `own`, `once`, `err`, `needs`, `fails`, `requires`, `ensures`, `let`, `var`, `if`, `else`, `match`, `for`, `independent`, `loop`, `break`, `continue`, `return`, `fail`, `defer`, `errdefer`, `with`, `scope`, `weak_section`, `upgrade`, `trust`, `catch`, `and`, `or`, `true`, `false`, `zeroed`. Contextual keywords: `Self` inside `trait` and `impl` blocks, and `c`, `cpp`, `dispatch` in `overlay`.
 - Adjacent `|` lexes as two `|` tokens, never `||`.
 - A newline terminates a statement unless the previous line ended in an infix operator, `,`, `(`, `[` or `{`. The keywords `return`, `fail`, `break` and `continue` never cross a newline to their operand.
 - Grouping uses `(T)` and `(e)`. A 1-tuple requires a trailing comma `(T,)` or `(e,)`. Unit is `()`.
@@ -38,7 +38,8 @@ import_decl  = "import" mod_path [ "as" IDENT ]
 
 top_decl     = { attr } [ "pub" ]
                ( fn_decl | struct_decl | table_decl | enum_decl | type_decl
-               | cap_decl | capset_decl | const_decl | overlay_decl | test_decl ) ;
+               | trait_decl | impl_decl | cap_decl | capset_decl | const_decl
+               | overlay_decl | test_decl ) ;
 attr         = "@" IDENT [ "(" [ attr_arg { "," attr_arg } [ "," ] ] ")" ] ;
 attr_arg     = [ IDENT "=" ] expr ;
 
@@ -48,7 +49,7 @@ fn_decl      = fn_sig block ;
 gen_params   = "[" gen_param { "," gen_param } [ "," ] "]" ;
 gen_param    = [ "err" | "linear" ] IDENT [ ":" bound { "+" bound } ] [ "=" type ]
              | "const" IDENT ":" type ;
-bound        = IDENT ;
+bound        = path ;
 param_list   = param { "," param } [ "," ] ;
 param        = [ "in" | "inout" | "move" ] IDENT ":" type ;
 needs_clause = "needs" path { "," path } ;
@@ -64,6 +65,9 @@ enum_decl    = [ "linear" ] "enum" IDENT [ gen_params ] [ ":" IDENT ]
                "{" [ variant { "," variant } [ "," ] ] "}" ;
 variant      = IDENT [ "(" type { "," type } [ "," ] ")" ] ;
 type_decl    = "type" IDENT [ gen_params ] "=" [ "distinct" ] type ;
+trait_decl   = "trait" IDENT "{" { { attr } [ "pub" ] fn_sig } "}" ;
+impl_decl    = "impl" [ gen_params ] ( path "for" type | type )
+               "{" { { attr } [ "pub" ] fn_decl } "}" ;
 cap_decl     = [ "par" ] "cap" IDENT "{" { { attr } [ "mut" ] fn_sig } "}" ;
 capset_decl  = "capset" IDENT "=" path { "," path } ;
 const_decl   = "const" IDENT ":" type "=" expr ;
@@ -219,6 +223,7 @@ table Surface {
 | `own fn once(...)` | Yes | `HeapDrop`. Owned `!linear` captures, `move`-callable once (`Thread.spawn`). Explicit `needs`. |
 
 - **Generics and `const`:** Definition-checked `[T, const N: usize, err E = Never]` with default `T: Affine` (`!view` and `!linear`). Built-in bounds: `Plain`, `BitValid`, `ZeroValid`, `ArenaSafe`, `Send`, `Share`, `Flat`. `@flat @zero_pad` derives `==` and `hash`. Pure terminating `const` supports `size_of.[T]()`, `align_of.[T]()`, `offset_of.[T, field]()`, `static_assert(cond)` and lookup tables.
+- **Static traits and type-qualified `impl` blocks:** `trait Name { fn m(...) -> ... }` declares nominal static bounds with `Self`, `in`/`inout`/`move`, `view`, `needs` and `fails`. Inherent `impl Type { fn ... }` and trait `impl Trait for Type { fn ... }` blocks (including generic `impl[T: Bound, ...]`) resolve through explicit type-qualified calls (`Type.method(inout x, ...)`, `Type.[Args].method(...)`, `mod.Type.method(...)` and `T.method(...)`). Value dot-methods (`x.method(...)`) do not exist. Strict nominal coherence rejects duplicate or overlapping `impl Trait for Type` blocks, blanket `impl[T] Trait for T` blocks, signature mismatches and calls to undeclared bound methods on `T`. All dispatch monomorphizes statically with zero vtables and zero boxing. `std/traits` exports `Eq`, `Ord`, `Hash`, `Numeric` and `Float` with primitive and `String` implementations.
 - **`@kernel` GPU compute shaders:** Barrier-free in v0. `@kernel(wg = (64, 1, 1), fp = .exact)` emits `NoContraction`, `SignedZeroInfNanPreserve 32`, `RoundingModeRTE 32` and `DenormFlushToZero 32` (with MXCSR/FPCR save/restore in `dispatch_cpu`). It gives bit-exact `+`, `-`, `*`, `fma`, `NMin`, `NMax` and integer/bit ops on non-subnormal inputs, plus Vulkan-spec `/` (`<=2.5 ULP`) and `sqrt` (`<=3 ULP`). `fp = .fast_gpu` uses ULP-tolerance tests. Integer ops require `+%`, `+|`, `div_or` and `rem_or`. GPU buffers and push constants require `ZeroValid` GPU-legal types (`@layout(std430)` for storage slices, banning `bool`, `usize` and closed enums, returning `zeroed` on OOB read and no-op on OOB write). `Kernel.dispatch_cpu` runs deterministically on one thread. `Kernel.spirv(k)` returns `view [u32]`, and `Kernel.Push[k]` gives the `@flat @layout(std430)` push struct (`<= 128B` default). `--gpu-guard` exits only at workgroup-uniform points.
 - **Target models:** `target.has(.avx2)` and `gpu.limit(.max_wg)` fold to constants in `native` and `baseline` builds, and read an init-filled struct in `dynamic` builds.
 

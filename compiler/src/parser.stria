@@ -295,30 +295,6 @@ fn parse_qualified_path(
     SymSpan.{ sym: sym, span: source.span_merge(start, prev_span(st, tokens)) }
 }
 
-fn skip_balanced_braces(inout st: ParserState, in tokens: token.TokenPool) {
-    loop {
-        if at_eof(st, tokens) or check(st, tokens, token.TOK_LBRACE) {
-            break
-        }
-        let _ = advance(inout st, tokens)
-    }
-    if !match_tok(inout st, tokens, token.TOK_LBRACE) {
-        return
-    }
-    var depth: u32 = 1u32
-    loop {
-        if at_eof(st, tokens) or (depth == 0u32) {
-            break
-        }
-        if check(st, tokens, token.TOK_LBRACE) {
-            depth = depth + 1u32
-        } else if check(st, tokens, token.TOK_RBRACE) {
-            depth = depth - 1u32
-        }
-        let _ = advance(inout st, tokens)
-    }
-}
-
 fn parse_import_decl(
     inout st: ParserState,
     in tokens: token.TokenPool,
@@ -478,12 +454,11 @@ fn parse_gen_params(
             var bounds = Vec.[u32].new()
             if match_tok(inout st, tokens, token.TOK_COLON) {
                 loop {
-                    let b_start = cur_span(st, tokens)
-                    let b_name = expect_ident(inout st, tokens, inout diags, "as generic bound")
-                    if b_name == intern.INVALID_SYM {
+                    let bp = parse_qualified_path(inout st, tokens, inout strings, inout diags)
+                    if bp.sym == intern.INVALID_SYM {
                         break
                     }
-                    let b_node = ast.add(inout pool, ast.NODE_BOUND, b_start, b_name, 0u32, 0u32, 0u32, 0u32, 0u32)
+                    let b_node = ast.add(inout pool, ast.NODE_BOUND, bp.span, bp.sym, 0u32, 0u32, 0u32, 0u32, 0u32)
                     Vec.push(inout bounds, b_node)
                     if !match_tok(inout st, tokens, token.TOK_PLUS) {
                         break
@@ -1010,6 +985,139 @@ fn parse_cap_decl(
     )
 }
 
+fn parse_trait_decl(
+    inout st: ParserState,
+    in tokens: token.TokenPool,
+    in sm: source.SourceMap,
+    inout strings: intern.StringInterner,
+    inout pool: ast.AstPool,
+    inout diags: diag.DiagBag,
+    flag_bits: u32,
+    attrs: view [u32],
+) -> u32 needs Alloc {
+    let start = cur_span(st, tokens)
+    let _ = expect_tok(inout st, tokens, inout diags, token.TOK_KW_TRAIT, "at trait declaration")
+    let name = expect_ident(inout st, tokens, inout diags, "as trait name")
+
+    var items = Vec.[u32].new()
+    Vec.extend_from_slice(inout items, attrs)
+    if expect_tok(inout st, tokens, inout diags, token.TOK_LBRACE, "opening trait body") {
+        loop {
+            if check(st, tokens, token.TOK_RBRACE) or at_eof(st, tokens) {
+                break
+            }
+            let m_attrs = parse_attrs(inout st, tokens, sm, inout strings, inout pool, inout diags)
+            var m_flags: u32 = 0u32
+            if match_tok(inout st, tokens, token.TOK_KW_PUB) {
+                m_flags = m_flags | ast.FLAG_PUB
+            }
+            if check(st, tokens, token.TOK_KW_FN) {
+                let sig = parse_fn_decl(
+                    inout st,
+                    tokens,
+                    sm,
+                    inout strings,
+                    inout pool,
+                    inout diags,
+                    m_flags,
+                    false,
+                    Vec.as_slice(m_attrs),
+                )
+                Vec.push(inout items, sig)
+            } else {
+                error_here(st, tokens, inout diags, "E_PARSE_EXPECTED_FN", "expected method signature inside 'trait'")
+                if (!check(st, tokens, token.TOK_RBRACE)) and (!at_eof(st, tokens)) {
+                    let _ = advance(inout st, tokens)
+                }
+            }
+        }
+        let _ = expect_tok(inout st, tokens, inout diags, token.TOK_RBRACE, "closing trait body")
+    }
+    let list = ast.add_list(inout pool, Vec.as_slice(items))
+    ast.add(
+        inout pool,
+        ast.NODE_TRAIT_DECL,
+        source.span_merge(start, prev_span(st, tokens)),
+        name,
+        flag_bits,
+        list.start,
+        list.count,
+        0u32,
+        0u32,
+    )
+}
+
+fn parse_impl_decl(
+    inout st: ParserState,
+    in tokens: token.TokenPool,
+    in sm: source.SourceMap,
+    inout strings: intern.StringInterner,
+    inout pool: ast.AstPool,
+    inout diags: diag.DiagBag,
+    flag_bits: u32,
+    attrs: view [u32],
+) -> u32 needs Alloc {
+    let start = cur_span(st, tokens)
+    let _ = expect_tok(inout st, tokens, inout diags, token.TOK_KW_IMPL, "at impl declaration")
+    var items = Vec.[u32].new()
+    Vec.extend_from_slice(inout items, attrs)
+    let gen_params = parse_gen_params(inout st, tokens, sm, inout strings, inout pool, inout diags)
+    Vec.extend_from_slice(inout items, Vec.as_slice(gen_params))
+
+    let first_type = parse_type(inout st, tokens, sm, inout strings, inout pool, inout diags, false)
+    var trait_node: u32 = ast.INVALID_NODE
+    var target_type: u32 = first_type
+    if match_tok(inout st, tokens, token.TOK_KW_FOR) {
+        trait_node = first_type
+        target_type = parse_type(inout st, tokens, sm, inout strings, inout pool, inout diags, false)
+    }
+
+    if expect_tok(inout st, tokens, inout diags, token.TOK_LBRACE, "opening impl body") {
+        loop {
+            if check(st, tokens, token.TOK_RBRACE) or at_eof(st, tokens) {
+                break
+            }
+            let m_attrs = parse_attrs(inout st, tokens, sm, inout strings, inout pool, inout diags)
+            var m_flags: u32 = 0u32
+            if match_tok(inout st, tokens, token.TOK_KW_PUB) {
+                m_flags = m_flags | ast.FLAG_PUB
+            }
+            if check(st, tokens, token.TOK_KW_FN) {
+                let mfn = parse_fn_decl(
+                    inout st,
+                    tokens,
+                    sm,
+                    inout strings,
+                    inout pool,
+                    inout diags,
+                    m_flags,
+                    true,
+                    Vec.as_slice(m_attrs),
+                )
+                Vec.push(inout items, mfn)
+            } else {
+                error_here(st, tokens, inout diags, "E_PARSE_EXPECTED_FN", "expected method declaration inside 'impl'")
+                if (!check(st, tokens, token.TOK_RBRACE)) and (!at_eof(st, tokens)) {
+                    let _ = advance(inout st, tokens)
+                }
+            }
+        }
+        let _ = expect_tok(inout st, tokens, inout diags, token.TOK_RBRACE, "closing impl body")
+    }
+    let list = ast.add_list(inout pool, Vec.as_slice(items))
+    ast.add(
+        inout pool,
+        ast.NODE_IMPL_DECL,
+        source.span_merge(start, prev_span(st, tokens)),
+        intern.INVALID_SYM,
+        flag_bits,
+        list.start,
+        list.count,
+        target_type,
+        trait_node,
+    )
+}
+
 fn parse_capset_decl(
     inout st: ParserState,
     in tokens: token.TokenPool,
@@ -1235,29 +1343,6 @@ fn parse_top_decl(
         flag_bits = flag_bits | ast.FLAG_PUB
     }
 
-    if check_ident_text(st, tokens, strings, "impl", 0u32) {
-        diag.error_with_hint(
-            inout diags,
-            "E_PRIOR_TRAIT_IMPL",
-            cur_span(st, tokens),
-            "Stria has no 'impl' blocks or traits",
-            "define plain module functions in the type's defining module",
-        )
-        let _ = advance(inout st, tokens)
-        skip_balanced_braces(inout st, tokens)
-        return ast.add(
-            inout pool,
-            ast.NODE_ERROR,
-            source.span_merge(start, prev_span(st, tokens)),
-            intern.INVALID_SYM,
-            0u32,
-            0u32,
-            0u32,
-            0u32,
-            0u32,
-        )
-    }
-
     if check_ident_text(st, tokens, strings, "async", 0u32) and check_next(st, tokens, token.TOK_KW_FN) {
         diag.error_with_hint(
             inout diags,
@@ -1331,6 +1416,12 @@ fn parse_top_decl(
     }
     if k == token.TOK_KW_CAPSET {
         return parse_capset_decl(inout st, tokens, inout strings, inout pool, inout diags, flag_bits, Vec.as_slice(attrs))
+    }
+    if k == token.TOK_KW_TRAIT {
+        return parse_trait_decl(inout st, tokens, sm, inout strings, inout pool, inout diags, flag_bits, Vec.as_slice(attrs))
+    }
+    if k == token.TOK_KW_IMPL {
+        return parse_impl_decl(inout st, tokens, sm, inout strings, inout pool, inout diags, flag_bits, Vec.as_slice(attrs))
     }
     if k == token.TOK_KW_CONST {
         return parse_const_decl(inout st, tokens, sm, inout strings, inout pool, inout diags, flag_bits)

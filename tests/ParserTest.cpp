@@ -460,7 +460,6 @@ TEST(ParserTest, EmitsPriorAwareDiagnostics)
     const Case cases[] = {
         {"module t\nfn f(x: &mut u32) {}", "E_PRIOR_RUST_AMP_MUT"},
         {"module t\nfn f(c: bool) { while c { break } }", "E_PRIOR_WHILE_LOOP"},
-        {"module t\nimpl Foo { fn bar() {} }", "E_PRIOR_TRAIT_IMPL"},
         {"module t\nfn f() { unsafe { 1 } }", "E_PRIOR_UNSAFE"},
     };
     for (const auto& tc : cases) {
@@ -471,6 +470,57 @@ TEST(ParserTest, EmitsPriorAwareDiagnostics)
             EXPECT_EQ(res.diags.diagnostics()[0].code, tc.expectedCode);
         }
     }
+}
+
+TEST(ParserTest, ParsesTraitAndImplDeclsAndRecoversFromInvalidMembers)
+{
+    const std::string validSrc = R"stria(
+module t
+
+pub trait Printable {
+    pub fn show(in self: Self) -> i32
+}
+
+@flat
+pub struct Item[T: Plain] {
+    val: T,
+}
+
+impl[T: Plain + Printable] Printable for Item[T] {
+    pub fn show(in self: Self) -> i32 {
+        T.show(in self.val)
+    }
+}
+)stria";
+    const auto res = parseSource(validSrc);
+    EXPECT_FALSE(res.diags.hasErrors()) << res.diags.renderHuman(res.sources);
+    const std::string dump = dumpAst(res.ast, res.root, res.strings);
+    EXPECT_NE(dump.find("TraitDecl"), std::string::npos) << dump;
+    EXPECT_NE(dump.find("ImplDecl"), std::string::npos) << dump;
+
+    bool sawTrait = false;
+    bool sawImpl = false;
+    for (size_t i = 0; i < res.ast.kinds.size(); ++i) {
+        if (res.ast.kinds[i] == NodeKind::TraitDecl) {
+            sawTrait = true;
+        }
+        if (res.ast.kinds[i] == NodeKind::ImplDecl) {
+            sawImpl = true;
+        }
+    }
+    EXPECT_TRUE(sawTrait);
+    EXPECT_TRUE(sawImpl);
+
+    const auto badImpl = parseSource("module t\nimpl Foo { let x = 1\n fn ok() {} }\n");
+    EXPECT_TRUE(badImpl.diags.hasErrors());
+    bool sawExpectedFn = false;
+    for (const auto& d : badImpl.diags.diagnostics()) {
+        if (d.code == "E_PARSE_EXPECTED_FN") {
+            sawExpectedFn = true;
+            break;
+        }
+    }
+    EXPECT_TRUE(sawExpectedFn) << badImpl.diags.renderHuman(badImpl.sources);
 }
 
 } // namespace

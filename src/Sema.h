@@ -151,6 +151,8 @@ enum class TargetKind : uint8_t {
 };
 
 using CapId = uint32_t;
+using TraitId = uint32_t;
+inline constexpr TraitId kInvalidTrait = std::numeric_limits<TraitId>::max();
 inline constexpr CapId kCapAlloc = 0;
 inline constexpr CapId kCapScratch = 1;
 inline constexpr CapId kCapTasks = 2;
@@ -221,6 +223,35 @@ struct CapsetDeclInfo
     uint32_t moduleId = 0;
     bool isPub = false;
     std::vector<CapId> caps;
+};
+
+struct TraitMethodParamSig
+{
+    SymId name = kInvalidSym;
+    ParamMode mode = ParamMode::In;
+    NodeId typeNode = kInvalidNode;
+};
+
+struct TraitMethodInfo
+{
+    SymId name = kInvalidSym;
+    std::string nameStr;
+    NodeId declNode = kInvalidNode;
+    std::vector<TraitMethodParamSig> params;
+    NodeId retTypeNode = kInvalidNode;
+    std::vector<CapId> needsCaps;
+    std::vector<NodeId> failTypeNodes;
+};
+
+struct TraitInfo
+{
+    TraitId id = 0;
+    SymId name = kInvalidSym;
+    std::string nameStr;
+    NodeId declNode = kInvalidNode;
+    uint32_t moduleId = 0;
+    bool isPub = false;
+    std::vector<TraitMethodInfo> methods;
 };
 
 struct TypeAliasInfo
@@ -331,6 +362,7 @@ struct FnDeclInfo
     bool isPub = false;
     bool hasBody = false;
     bool isGenericInst = false;
+    bool isImplMethod = false;
     bool isExternC = false;
     bool isFromHeader = false;
     bool isVariadic = false;
@@ -567,6 +599,7 @@ struct SemaResult
     std::vector<uint64_t> constBuiltinValues; // Indexed by nodeTargets for offset_of / abi_hash.
     std::vector<CapInfo> caps; // Built-in caps 0..7 followed by user-defined caps.
     std::vector<CapsetDeclInfo> capsets;
+    std::vector<TraitInfo> traits;
     std::vector<TypeAliasInfo> typeAliases;
     std::vector<CapCallInfo> capCalls; // Indexed by nodeTargets when TargetKind::CapCall.
     std::vector<CatchInfo> catches; // Indexed by nodeTargets on CatchExpr nodes.

@@ -1450,7 +1450,7 @@ QueryResult querySymbols(const SymbolsQueryOptions& opts)
         std::vector<uint32_t> fns;
         for (uint32_t fi = 0; fi < lcp.sema.fns.size(); ++fi) {
             const auto& fn = lcp.sema.fns[fi];
-            if (fn.moduleId != modId || fn.isGenericInst || fn.isFromHeader) {
+            if (fn.moduleId != modId || fn.isGenericInst || fn.isFromHeader || fn.isImplMethod) {
                 continue;
             }
             const std::string_view fnName = lcp.strings.view(fn.name);
@@ -2033,7 +2033,7 @@ QueryResult queryType(const TypeQueryOptions& opts)
     // 2. Functions.
     for (uint32_t modId : mods) {
         for (const auto& fn : lcp.sema.fns) {
-            if (fn.moduleId != modId || fn.isGenericInst || fn.isFromHeader) {
+            if (fn.moduleId != modId || fn.isGenericInst || fn.isFromHeader || fn.isImplMethod) {
                 continue;
             }
             if (lcp.strings.view(fn.name) != q.itemName) {
@@ -2779,7 +2779,7 @@ QueryResult queryCapTrace(const CapTraceQueryOptions& opts)
     for (uint32_t modId : mods) {
         for (uint32_t fi = 0; fi < lcp.sema.fns.size(); ++fi) {
             const auto& fn = lcp.sema.fns[fi];
-            if (fn.moduleId != modId || fn.isGenericInst || fn.isFromHeader) {
+            if (fn.moduleId != modId || fn.isGenericInst || fn.isFromHeader || fn.isImplMethod) {
                 continue;
             }
             if (lcp.strings.view(fn.name) == q.itemName) {

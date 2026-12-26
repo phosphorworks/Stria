@@ -48,6 +48,8 @@ enum class NodeKind : uint16_t {
     TypeDecl,
     CapDecl,
     CapsetDecl,
+    TraitDecl,
+    ImplDecl,
     ConstDecl,
     TestDecl,
     OverlayDecl,
