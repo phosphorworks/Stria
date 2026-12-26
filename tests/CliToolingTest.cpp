@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Phosphor Works Team
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include "Formatter.h"
 #include "Lockfile.h"
 #include "LspServer.h"
 #include "McpServer.h"
@@ -1251,4 +1252,246 @@ pub fn triple(n: i32) -> i32 {
     const auto abruptProc = runWithStdin({STRIA_BIN_PATH, "lsp"}, abruptWire);
     EXPECT_EQ(abruptProc.exitCode, 1) << abruptProc.stderrText;
 #endif
+}
+
+TEST(CliToolingTest, FormatterMultiOpenerLogicContinuationAndLspParity)
+{
+    using namespace CliToolingDetail;
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
+
+    // 1. Multiple openers on one line add one indent step, while distinct lines add one step each.
+    const std::string multiOpenerInput =
+        "module fmt_multi\n"
+        "\n"
+        "fn demo(inout v: Vec[Item], x: i32) -> i32 {\n"
+        "  Vec.push(inout v, Item.{\n"
+        "          a: x,\n"
+        "      b: 1,\n"
+        "  })\n"
+        "  let _ = (do_work() catch |e| {\n"
+        "      match e {\n"
+        "          .Err => {\n"
+        "              log(e)\n"
+        "          }\n"
+        "          _ => {},\n"
+        "      }\n"
+        "  })\n"
+        "  foo(\n"
+        "  bar(\n"
+        "      1,\n"
+        "  ),\n"
+        "  )\n"
+        "  0\n"
+        "}\n";
+
+    const std::string multiOpenerExpected =
+        "module fmt_multi\n"
+        "\n"
+        "fn demo(inout v: Vec[Item], x: i32) -> i32 {\n"
+        "    Vec.push(inout v, Item.{\n"
+        "        a: x,\n"
+        "        b: 1,\n"
+        "    })\n"
+        "    let _ = (do_work() catch |e| {\n"
+        "        match e {\n"
+        "            .Err => {\n"
+        "                log(e)\n"
+        "            }\n"
+        "            _ => {},\n"
+        "        }\n"
+        "    })\n"
+        "    foo(\n"
+        "        bar(\n"
+        "            1,\n"
+        "        ),\n"
+        "    )\n"
+        "    0\n"
+        "}\n";
+
+    std::string formatted;
+    std::string err;
+    ASSERT_TRUE(Stria::formatStriaSource(multiOpenerInput, formatted, err)) << err;
+    EXPECT_EQ(formatted, multiOpenerExpected);
+
+    std::string formattedAgain;
+    ASSERT_TRUE(Stria::formatStriaSource(formatted, formattedAgain, err)) << err;
+    EXPECT_EQ(formattedAgain, multiOpenerExpected);
+
+    // 2. Trailing `and` / `or` indents continuation lines by one step (including chained continuations
+    //    and intervening comments) and returns to base indent on the following statement.
+    const std::string logicInput =
+        "module fmt_logic\n"
+        "\n"
+        "fn check(a: bool, b: bool, c: bool, d: bool) -> bool {\n"
+        "  let ok = a and\n"
+        "  b\n"
+        "  let also = a or\n"
+        "      // explain middle term\n"
+        "  b or\n"
+        "          c\n"
+        "  if a and\n"
+        "  b and\n"
+        "      c or\n"
+        "  d {\n"
+        "  return ok and also\n"
+        "  }\n"
+        "  false\n"
+        "}\n";
+
+    const std::string logicExpected =
+        "module fmt_logic\n"
+        "\n"
+        "fn check(a: bool, b: bool, c: bool, d: bool) -> bool {\n"
+        "    let ok = a and\n"
+        "        b\n"
+        "    let also = a or\n"
+        "        // explain middle term\n"
+        "        b or\n"
+        "        c\n"
+        "    if a and\n"
+        "        b and\n"
+        "        c or\n"
+        "        d {\n"
+        "        return ok and also\n"
+        "    }\n"
+        "    false\n"
+        "}\n";
+
+    ASSERT_TRUE(Stria::formatStriaSource(logicInput, formatted, err)) << err;
+    EXPECT_EQ(formatted, logicExpected);
+
+    ASSERT_TRUE(Stria::formatStriaSource(formatted, formattedAgain, err)) << err;
+    EXPECT_EQ(formattedAgain, logicExpected);
+
+    // 3. An opener with trailing `and` or `or` adds one indent step.
+    //    Also cover close-reopen lines, blank lines in chains, leading closers after `and`, and extra closers.
+    const std::string edgeInput =
+        "module fmt_edge\n"
+        "\n"
+        "fn edge(a: bool, b: bool, c: bool) -> bool {\n"
+        "  assert(a and\n"
+        "  b and\n"
+        "          c)\n"
+        "  if (a and\n"
+        "  b) or\n"
+        "  c {\n"
+        "  return true\n"
+        "  } else {\n"
+        "  let keep = a and\n"
+        "\n"
+        "  b\n"
+        "  let grouped = (\n"
+        "  a and\n"
+        "  )\n"
+        "  return keep\n"
+        "  }\n"
+        "}\n"
+        "  }})\n"
+        "  let after = 1\n";
+
+    const std::string edgeExpected =
+        "module fmt_edge\n"
+        "\n"
+        "fn edge(a: bool, b: bool, c: bool) -> bool {\n"
+        "    assert(a and\n"
+        "        b and\n"
+        "        c)\n"
+        "    if (a and\n"
+        "        b) or\n"
+        "        c {\n"
+        "        return true\n"
+        "    } else {\n"
+        "        let keep = a and\n"
+        "\n"
+        "            b\n"
+        "        let grouped = (\n"
+        "            a and\n"
+        "        )\n"
+        "        return keep\n"
+        "    }\n"
+        "}\n"
+        "}})\n"
+        "let after = 1\n";
+
+    ASSERT_TRUE(Stria::formatStriaSource(edgeInput, formatted, err)) << err;
+    EXPECT_EQ(formatted, edgeExpected);
+
+    ASSERT_TRUE(Stria::formatStriaSource(formatted, formattedAgain, err)) << err;
+    EXPECT_EQ(formattedAgain, edgeExpected);
+
+    // 4. `stria lsp` textDocument/formatting matches `formatStriaSource` and is idempotent.
+    const auto root = StriaTest::makeUniqueTempDir("stria_lsp_fmt_indent");
+    ASSERT_FALSE(root.empty());
+    const StriaTest::TempDirGuard guard(root);
+    const std::string docUri = Stria::encodeFileUri(guard.path() / "indent.stria");
+
+    const std::string lspInput =
+        "module lsp_fmt\n"
+        "\n"
+        "fn f(a: bool, b: bool) -> bool {\n"
+        "  push(Box.{\n"
+        "          v: 1,\n"
+        "  })\n"
+        "  if a and\n"
+        "  b {\n"
+        "      return true\n"
+        "  }\n"
+        "  false\n"
+        "}\n";
+
+    const std::string lspExpected =
+        "module lsp_fmt\n"
+        "\n"
+        "fn f(a: bool, b: bool) -> bool {\n"
+        "    push(Box.{\n"
+        "        v: 1,\n"
+        "    })\n"
+        "    if a and\n"
+        "        b {\n"
+        "        return true\n"
+        "    }\n"
+        "    false\n"
+        "}\n";
+
+    auto makeJsonStr = [](std::string_view s) {
+        std::string out;
+        Stria::appendJsonString(out, s);
+        return out;
+    };
+
+    std::string wire;
+    wire += frameLsp(R"({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}})");
+    wire += frameLsp(R"({"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":)"
+                     + makeJsonStr(docUri) + R"(,"languageId":"stria","version":1,"text":)" + makeJsonStr(lspInput)
+                     + R"(}}})");
+    wire += frameLsp(R"({"jsonrpc":"2.0","id":2,"method":"textDocument/formatting","params":{"textDocument":{"uri":)"
+                     + makeJsonStr(docUri) + R"(},"options":{"tabSize":4,"insertSpaces":true}}})");
+    wire += frameLsp(R"({"jsonrpc":"2.0","method":"textDocument/didChange","params":{"textDocument":{"uri":)"
+                     + makeJsonStr(docUri) + R"(,"version":2},"contentChanges":[{"text":)" + makeJsonStr(lspExpected)
+                     + R"(}]}})");
+    wire += frameLsp(R"({"jsonrpc":"2.0","id":3,"method":"textDocument/formatting","params":{"textDocument":{"uri":)"
+                     + makeJsonStr(docUri) + R"(},"options":{"tabSize":4,"insertSpaces":true}}})");
+    wire += frameLsp(R"({"jsonrpc":"2.0","id":4,"method":"shutdown"})");
+    wire += frameLsp(R"({"jsonrpc":"2.0","method":"exit"})");
+
+    std::istringstream iss(wire);
+    std::ostringstream oss;
+    EXPECT_EQ(Stria::runLspServer(iss, oss), 0);
+
+    std::vector<JsonValue> msgs;
+    std::string decodeErr;
+    ASSERT_TRUE(decodeLspFrames(oss.str(), msgs, decodeErr)) << decodeErr;
+
+    const JsonValue* fmtEdits = findPath(findResponseById(msgs, 2), {"result"});
+    ASSERT_NE(fmtEdits, nullptr);
+    ASSERT_EQ(fmtEdits->kind, JsonValue::Kind::Array);
+    ASSERT_EQ(fmtEdits->arrVal.size(), 1U);
+    const JsonValue* fmtNewText = findPath(&fmtEdits->arrVal[0], {"newText"});
+    ASSERT_NE(fmtNewText, nullptr);
+    EXPECT_EQ(fmtNewText->strVal, lspExpected);
+
+    const JsonValue* idempotentEdits = findPath(findResponseById(msgs, 3), {"result"});
+    ASSERT_NE(idempotentEdits, nullptr);
+    ASSERT_EQ(idempotentEdits->kind, JsonValue::Kind::Array);
+    EXPECT_TRUE(idempotentEdits->arrVal.empty());
 }

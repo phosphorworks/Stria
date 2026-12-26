@@ -8,7 +8,9 @@
 #include "Source.h"
 
 #include <algorithm>
+#include <optional>
 #include <set>
+#include <span>
 #include <system_error>
 
 namespace Stria {
@@ -23,6 +25,22 @@ bool isOpenDelim(TokenKind kind)
 bool isCloseDelim(TokenKind kind)
 {
     return kind == TokenKind::RBrace || kind == TokenKind::RParen || kind == TokenKind::RBracket;
+}
+
+bool isTrailingLogicOp(TokenKind kind)
+{
+    return kind == TokenKind::KwAnd || kind == TokenKind::KwOr;
+}
+
+size_t countDistinctSorted(std::span<const size_t> values)
+{
+    size_t distinct = 0;
+    for (size_t i = 0; i < values.size(); ++i) {
+        if (i == 0U || values[i] != values[i - 1U]) {
+            ++distinct;
+        }
+    }
+    return distinct;
 }
 
 std::string normalizeLineEndings(std::string_view input)
@@ -124,7 +142,8 @@ bool formatStriaSource(std::string_view input, std::string& outFormatted, std::s
     }
 
     outFormatted.reserve(normalized.size() + 16U);
-    int depth = 0;
+    std::vector<size_t> openLines;
+    std::optional<size_t> logicChainStartLine;
     bool emittedAny = false;
     int pendingBlankLines = 0;
 
@@ -145,7 +164,7 @@ bool formatStriaSource(std::string_view input, std::string& outFormatted, std::s
         }
 
         const auto& toks = lineTokens[li];
-        int leadingCloses = 0;
+        size_t leadingCloses = 0;
         for (TokenKind kind : toks) {
             if (FormatterDetail::isCloseDelim(kind)) {
                 ++leadingCloses;
@@ -154,19 +173,35 @@ bool formatStriaSource(std::string_view input, std::string& outFormatted, std::s
             }
         }
 
-        const int indentLevel = std::max(0, depth - leadingCloses);
-        outFormatted.append(static_cast<size_t>(indentLevel) * 4U, ' ');
+        const size_t remainingOpen = (leadingCloses < openLines.size()) ? (openLines.size() - leadingCloses) : 0U;
+        const std::span<const size_t> activeOpen(openLines.data(), remainingOpen);
+        size_t indentLevel = FormatterDetail::countDistinctSorted(activeOpen);
+        if (leadingCloses == 0U && logicChainStartLine.has_value()
+            && !std::binary_search(activeOpen.begin(), activeOpen.end(), *logicChainStartLine)) {
+            ++indentLevel;
+        }
+
+        outFormatted.append(indentLevel * 4U, ' ');
         outFormatted.append(trimmed);
         outFormatted.push_back('\n');
         emittedAny = true;
 
         for (TokenKind kind : toks) {
             if (FormatterDetail::isOpenDelim(kind)) {
-                ++depth;
+                openLines.push_back(li);
             } else if (FormatterDetail::isCloseDelim(kind)) {
-                if (depth > 0) {
-                    --depth;
+                if (!openLines.empty()) {
+                    openLines.pop_back();
                 }
+            }
+        }
+        if (!toks.empty()) {
+            if (FormatterDetail::isTrailingLogicOp(toks.back())) {
+                if (!logicChainStartLine.has_value()) {
+                    logicChainStartLine = li;
+                }
+            } else {
+                logicChainStartLine.reset();
             }
         }
     }
