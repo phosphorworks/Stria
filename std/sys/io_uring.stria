@@ -1,0 +1,507 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+module std/sys/io_uring
+
+// Targets Linux x86-64 via std/os/linux.
+// Supports synchronous non-SQPOLL operation only until raw-address atomic acquire/release intrinsics exist in Sys.
+
+import std/os/linux as linux
+
+const SQE_BYTES: usize = 64usize
+const CQE_BYTES: usize = 16usize
+
+// Completion queue entry decoded from Linux x86-64 struct io_uring_cqe.
+@flat
+pub struct Cqe {
+    user_data: u64,
+    res: i32,
+    flags: u32,
+}
+
+// Handle to a Linux io_uring instance and its mapped SQ, CQ, and SQE rings.
+@flat
+pub struct IoUring {
+    fd: i32,
+    sq_ring_ptr: u64,
+    sq_ring_size: usize,
+    cq_ring_ptr: u64,
+    cq_ring_size: usize,
+    single_mmap: bool,
+    sqes_ptr: u64,
+    sqes_size: usize,
+    sq_entries: u32,
+    cq_entries: u32,
+    sq_head_off: u32,
+    sq_tail_off: u32,
+    sq_mask: u32,
+    sq_array_off: u32,
+    cq_head_off: u32,
+    cq_tail_off: u32,
+    cq_mask: u32,
+    cq_cqes_off: u32,
+    sq_pending: u32,
+}
+
+@flat @align(8)
+struct ParamsBuf {
+    bytes: [u8; 120],
+}
+
+@flat @align(8)
+struct SqeBuf {
+    bytes: [u8; 64],
+}
+
+@flat @align(8)
+struct CqeBuf {
+    bytes: [u8; 16],
+}
+
+fn read_le_u32(buf: view [u8], off: usize) -> u32 {
+    u32.from(buf[off]) |
+    (u32.from(buf[off + 1usize]) << 8u32) |
+    (u32.from(buf[off + 2usize]) << 16u32) |
+    (u32.from(buf[off + 3usize]) << 24u32)
+}
+
+fn read_le_i32(buf: view [u8], off: usize) -> i32 {
+    bitcast.[i32](read_le_u32(buf, off))
+}
+
+fn read_le_u64(buf: view [u8], off: usize) -> u64 {
+    var acc: u64 = 0u64
+    for i in 0usize..8usize {
+        acc = acc | (u64.from(buf[off + i]) << u64.from(i * 8usize))
+    }
+    acc
+}
+
+fn write_le_u64(inout buf: view mut [u8], off: usize, v: u64) {
+    for i in 0usize..8usize {
+        buf[off + i] = u8.trunc((v >> u64.from(i * 8usize)) & 0xFFu64)
+    }
+}
+
+fn empty_ring() -> IoUring {
+    IoUring.{
+        fd: -1,
+        sq_ring_ptr: 0u64,
+        sq_ring_size: 0usize,
+        cq_ring_ptr: 0u64,
+        cq_ring_size: 0usize,
+        single_mmap: false,
+        sqes_ptr: 0u64,
+        sqes_size: 0usize,
+        sq_entries: 0u32,
+        cq_entries: 0u32,
+        sq_head_off: 0u32,
+        sq_tail_off: 0u32,
+        sq_mask: 0u32,
+        sq_array_off: 0u32,
+        cq_head_off: 0u32,
+        cq_tail_off: 0u32,
+        cq_mask: 0u32,
+        cq_cqes_off: 0u32,
+        sq_pending: 0u32,
+    }
+}
+
+fn cleanup_partial_setup(
+    fd: i32,
+    sq_ptr: u64,
+    sq_sz: usize,
+    cq_ptr: u64,
+    cq_sz: usize,
+    single_mmap: bool,
+    sqes_ptr: u64,
+    sqes_sz: usize,
+) {
+    if sqes_ptr != 0u64 {
+        let _ = linux.munmap(sqes_ptr, sqes_sz)
+    }
+    if (!single_mmap) and (cq_ptr != 0u64) {
+        let _ = linux.munmap(cq_ptr, cq_sz)
+    }
+    if sq_ptr != 0u64 {
+        let _ = linux.munmap(sq_ptr, sq_sz)
+    }
+    if fd >= 0 {
+        let _ = linux.close(fd)
+    }
+}
+
+// Creates a synchronous non-SQPOLL io_uring instance with at least entries submission slots.
+pub fn new(entries: u32) -> IoUring fails i32 {
+    if entries == 0u32 {
+        fail linux.EINVAL
+    }
+    var params = ParamsBuf.{ ..zeroed }
+    var pm = Slice.as_mut(inout params.bytes)
+    let fd = linux.io_uring_setup(entries, inout pm)
+    if fd < 0 {
+        fail -fd
+    }
+
+    let pv = Slice.as_view(params.bytes)
+    let sq_entries = read_le_u32(pv, 0usize)
+    let cq_entries = read_le_u32(pv, 4usize)
+    let features = read_le_u32(pv, 20usize)
+    let sq_head_off = read_le_u32(pv, 40usize)
+    let sq_tail_off = read_le_u32(pv, 44usize)
+    let sq_mask_off = read_le_u32(pv, 48usize)
+    let sq_array_off = read_le_u32(pv, 64usize)
+    let cq_head_off = read_le_u32(pv, 80usize)
+    let cq_tail_off = read_le_u32(pv, 84usize)
+    let cq_mask_off = read_le_u32(pv, 88usize)
+    let cq_cqes_off = read_le_u32(pv, 100usize)
+
+    var sq_sz = usize.from(sq_array_off) + (usize.from(sq_entries) * 4usize)
+    let cq_sz = usize.from(cq_cqes_off) + (usize.from(cq_entries) * CQE_BYTES)
+    let single_mmap = (features & linux.IORING_FEAT_SINGLE_MMAP) != 0u32
+    if single_mmap and (cq_sz > sq_sz) {
+        sq_sz = cq_sz
+    }
+
+    let prot = linux.PROT_READ | linux.PROT_WRITE
+    let flags = linux.MAP_SHARED | linux.MAP_POPULATE
+    let (sq_rc, sq_ptr) = linux.mmap(0u64, sq_sz, prot, flags, fd, linux.IORING_OFF_SQ_RING)
+    if sq_rc < 0 {
+        cleanup_partial_setup(fd, 0u64, 0usize, 0u64, 0usize, single_mmap, 0u64, 0usize)
+        fail -sq_rc
+    }
+
+    var cq_ptr = sq_ptr
+    var cq_map_sz = sq_sz
+    if !single_mmap {
+        let (cq_rc, mapped_cq) = linux.mmap(0u64, cq_sz, prot, flags, fd, linux.IORING_OFF_CQ_RING)
+        if cq_rc < 0 {
+            cleanup_partial_setup(fd, sq_ptr, sq_sz, 0u64, 0usize, false, 0u64, 0usize)
+            fail -cq_rc
+        }
+        cq_ptr = mapped_cq
+        cq_map_sz = cq_sz
+    }
+
+    let sqes_sz = usize.from(sq_entries) * SQE_BYTES
+    let (sqes_rc, sqes_ptr) = linux.mmap(0u64, sqes_sz, prot, flags, fd, linux.IORING_OFF_SQES)
+    if sqes_rc < 0 {
+        cleanup_partial_setup(fd, sq_ptr, sq_sz, cq_ptr, cq_map_sz, single_mmap, 0u64, 0usize)
+        fail -sqes_rc
+    }
+
+    let (sm_rc, sq_mask) = linux.mem_read_u32(sq_ptr +% u64.from(sq_mask_off))
+    if sm_rc < 0 {
+        cleanup_partial_setup(fd, sq_ptr, sq_sz, cq_ptr, cq_map_sz, single_mmap, sqes_ptr, sqes_sz)
+        fail -sm_rc
+    }
+
+    let (cm_rc, cq_mask) = linux.mem_read_u32(cq_ptr +% u64.from(cq_mask_off))
+    if cm_rc < 0 {
+        cleanup_partial_setup(fd, sq_ptr, sq_sz, cq_ptr, cq_map_sz, single_mmap, sqes_ptr, sqes_sz)
+        fail -cm_rc
+    }
+
+    // Initialize identity sq_array[i] = i once for the ring lifetime.
+    for i in 0u32..sq_entries {
+        let arr_addr = sq_ptr +% u64.from(sq_array_off) +% (u64.from(i) * 4u64)
+        let w_arr = linux.mem_write_u32(arr_addr, i)
+        if w_arr < 0 {
+            cleanup_partial_setup(fd, sq_ptr, sq_sz, cq_ptr, cq_map_sz, single_mmap, sqes_ptr, sqes_sz)
+            fail -w_arr
+        }
+    }
+
+    IoUring.{
+        fd: fd,
+        sq_ring_ptr: sq_ptr,
+        sq_ring_size: sq_sz,
+        cq_ring_ptr: cq_ptr,
+        cq_ring_size: cq_map_sz,
+        single_mmap: single_mmap,
+        sqes_ptr: sqes_ptr,
+        sqes_size: sqes_sz,
+        sq_entries: sq_entries,
+        cq_entries: cq_entries,
+        sq_head_off: sq_head_off,
+        sq_tail_off: sq_tail_off,
+        sq_mask: sq_mask,
+        sq_array_off: sq_array_off,
+        cq_head_off: cq_head_off,
+        cq_tail_off: cq_tail_off,
+        cq_mask: cq_mask,
+        cq_cqes_off: cq_cqes_off,
+        sq_pending: 0u32,
+    }
+}
+
+// Enqueues a NOP submission queue entry tagged with user_data.
+pub fn submit_nop(inout ring: IoUring, user_data: u64) fails i32 {
+    if ring.fd < 0 {
+        fail linux.EBADF
+    }
+    let (h_rc, sq_head) = linux.mem_read_u32(ring.sq_ring_ptr +% u64.from(ring.sq_head_off))
+    if h_rc < 0 {
+        fail -h_rc
+    }
+    let (t_rc, sq_tail) = linux.mem_read_u32(ring.sq_ring_ptr +% u64.from(ring.sq_tail_off))
+    if t_rc < 0 {
+        fail -t_rc
+    }
+    if (sq_tail -% sq_head) >= ring.sq_entries {
+        fail linux.EAGAIN
+    }
+
+    let slot = sq_tail & ring.sq_mask
+    var sqe = SqeBuf.{ ..zeroed }
+    var sqe_m = Slice.as_mut(inout sqe.bytes)
+    sqe_m[0usize] = linux.IORING_OP_NOP
+    write_le_u64(inout sqe_m, 32usize, user_data)
+
+    let sqe_addr = ring.sqes_ptr +% (u64.from(slot) * u64.from(SQE_BYTES))
+    let w_sqe = linux.mem_write(sqe_addr, Slice.as_view(sqe.bytes))
+    if w_sqe < 0i64 {
+        fail i32.trunc(-w_sqe)
+    }
+    if w_sqe != i64.trunc(SQE_BYTES) {
+        fail linux.EFAULT
+    }
+
+    let w_tail = linux.mem_write_u32(ring.sq_ring_ptr +% u64.from(ring.sq_tail_off), sq_tail +% 1u32)
+    if w_tail < 0 {
+        fail -w_tail
+    }
+    ring.sq_pending = ring.sq_pending +% 1u32
+}
+
+// Submits all queued SQEs and waits until at least min_complete completions are available.
+pub fn submit_and_wait(inout ring: IoUring, min_complete: u32) -> u32 fails i32 {
+    if ring.fd < 0 {
+        fail linux.EBADF
+    }
+    if min_complete > ring.cq_entries {
+        fail linux.EINVAL
+    }
+    var total_submitted: u32 = 0u32
+    loop {
+        let (ch_rc, cq_head) = linux.mem_read_u32(ring.cq_ring_ptr +% u64.from(ring.cq_head_off))
+        if ch_rc < 0 {
+            fail -ch_rc
+        }
+        let (ct_rc, cq_tail) = linux.mem_read_u32(ring.cq_ring_ptr +% u64.from(ring.cq_tail_off))
+        if ct_rc < 0 {
+            fail -ct_rc
+        }
+        let avail = cq_tail -% cq_head
+        let need_wait = (min_complete > 0u32) and (avail < min_complete)
+        if (ring.sq_pending == 0u32) and (!need_wait) {
+            break
+        }
+        let wait_target = if need_wait { min_complete } else { 0u32 }
+        let flags = if need_wait { linux.IORING_ENTER_GETEVENTS } else { 0u32 }
+        let rc = linux.io_uring_enter(ring.fd, ring.sq_pending, wait_target, flags)
+        if rc < 0 {
+            fail -rc
+        }
+        let submitted = u32.trunc(rc)
+        total_submitted = total_submitted +% submitted
+        if submitted >= ring.sq_pending {
+            ring.sq_pending = 0u32
+        } else {
+            ring.sq_pending = ring.sq_pending - submitted
+        }
+        if (submitted == 0u32) and (!need_wait) {
+            break
+        }
+    }
+    total_submitted
+}
+
+// Pops the next completion queue entry, or returns None when the CQ ring is empty.
+pub fn pop_cqe(inout ring: IoUring) -> Option[Cqe] {
+    if ring.fd < 0 {
+        return Option.[Cqe].None
+    }
+    let (h_rc, cq_head) = linux.mem_read_u32(ring.cq_ring_ptr +% u64.from(ring.cq_head_off))
+    if h_rc < 0 {
+        return Option.[Cqe].None
+    }
+    let (t_rc, cq_tail) = linux.mem_read_u32(ring.cq_ring_ptr +% u64.from(ring.cq_tail_off))
+    if t_rc < 0 {
+        return Option.[Cqe].None
+    }
+    if cq_head == cq_tail {
+        return Option.[Cqe].None
+    }
+
+    let slot = cq_head & ring.cq_mask
+    let cqe_addr = ring.cq_ring_ptr +% u64.from(ring.cq_cqes_off) +% (u64.from(slot) * u64.from(CQE_BYTES))
+    var raw = CqeBuf.{ ..zeroed }
+    var raw_m = Slice.as_mut(inout raw.bytes)
+    let nr = linux.mem_read(cqe_addr, inout raw_m)
+    if nr != i64.trunc(CQE_BYTES) {
+        return Option.[Cqe].None
+    }
+
+    let rv = Slice.as_view(raw.bytes)
+    let cqe = Cqe.{
+        user_data: read_le_u64(rv, 0usize),
+        res: read_le_i32(rv, 8usize),
+        flags: read_le_u32(rv, 12usize),
+    }
+    let _ = linux.mem_write_u32(ring.cq_ring_ptr +% u64.from(ring.cq_head_off), cq_head +% 1u32)
+    Option.[Cqe].Some(cqe)
+}
+
+// Unmaps all io_uring rings and closes the ring file descriptor.
+pub fn close(inout ring: IoUring) -> i32 {
+    if ring.sqes_ptr != 0u64 {
+        let _ = linux.munmap(ring.sqes_ptr, ring.sqes_size)
+        ring.sqes_ptr = 0u64
+        ring.sqes_size = 0usize
+    }
+    if (!ring.single_mmap) and (ring.cq_ring_ptr != 0u64) {
+        let _ = linux.munmap(ring.cq_ring_ptr, ring.cq_ring_size)
+        ring.cq_ring_ptr = 0u64
+        ring.cq_ring_size = 0usize
+    }
+    if ring.sq_ring_ptr != 0u64 {
+        let _ = linux.munmap(ring.sq_ring_ptr, ring.sq_ring_size)
+        ring.sq_ring_ptr = 0u64
+        ring.sq_ring_size = 0usize
+        ring.cq_ring_ptr = 0u64
+        ring.cq_ring_size = 0usize
+    }
+    ring.sq_pending = 0u32
+    if ring.fd < 0 {
+        return 0
+    }
+    let rc = linux.close(ring.fd)
+    ring.fd = -1
+    rc
+}
+
+test "io_uring submits nop completions validates arguments and handles restricted kernels" {
+    var zero_rejected = false
+    let _ = (new(0u32) catch |e| {
+        assert(e == linux.EINVAL)
+        zero_rejected = true
+        empty_ring()
+    })
+    assert(zero_rejected)
+
+    var restricted = false
+    var ring = new(8u32) catch |e| {
+        if (e == linux.ENOSYS) or (e == linux.EPERM) {
+            restricted = true
+        } else {
+            assert(false)
+        }
+        empty_ring()
+    }
+    if restricted {
+        assert(close(inout ring) == 0)
+        return
+    }
+
+    // min_complete exceeding cq_entries must fail with EINVAL.
+    var over_wait = false
+    let too_many = ring.cq_entries +% 1u32
+    let _ = (submit_and_wait(inout ring, too_many) catch |e| {
+        assert(e == linux.EINVAL)
+        over_wait = true
+        0u32
+    })
+    assert(over_wait)
+
+    let u1: u64 = 0xAA00_0001u64
+    let u2: u64 = 0xBB00_0002u64
+    let _ = (submit_nop(inout ring, u1) catch |_| {
+        assert(false)
+    })
+    let _ = (submit_nop(inout ring, u2) catch |_| {
+        assert(false)
+    })
+    let submitted = submit_and_wait(inout ring, 2u32) catch |_| {
+        assert(false)
+        0u32
+    }
+    assert(submitted == 2u32)
+
+    var seen1 = false
+    var seen2 = false
+    for _ in 0..2 {
+        match pop_cqe(inout ring) {
+            .Some(c) => {
+                assert(c.res == 0)
+                if c.user_data == u1 {
+                    seen1 = true
+                } else if c.user_data == u2 {
+                    seen2 = true
+                } else {
+                    assert(false)
+                }
+            }
+            .None => assert(false),
+        }
+    }
+    assert(seen1 and seen2)
+    match pop_cqe(inout ring) {
+        .Some(_) => assert(false),
+        .None => {},
+    }
+
+    // Leave 1 CQE unpopped (avail == 1), then submit 1 more and wait for total min_complete == 2.
+    let u3: u64 = 0xCC00_0003u64
+    let u4: u64 = 0xDD00_0004u64
+    let _ = (submit_nop(inout ring, u3) catch |_| {
+        assert(false)
+    })
+    let sub3 = submit_and_wait(inout ring, 1u32) catch |_| {
+        assert(false)
+        0u32
+    }
+    assert(sub3 == 1u32)
+    let _ = (submit_nop(inout ring, u4) catch |_| {
+        assert(false)
+    })
+    let sub4 = submit_and_wait(inout ring, 2u32) catch |_| {
+        assert(false)
+        0u32
+    }
+    assert(sub4 == 1u32)
+
+    var seen3 = false
+    var seen4 = false
+    for _ in 0..2 {
+        match pop_cqe(inout ring) {
+            .Some(c) => {
+                assert(c.res == 0)
+                if c.user_data == u3 {
+                    seen3 = true
+                } else if c.user_data == u4 {
+                    seen4 = true
+                } else {
+                    assert(false)
+                }
+            }
+            .None => assert(false),
+        }
+    }
+    assert(seen3 and seen4)
+    match pop_cqe(inout ring) {
+        .Some(_) => assert(false),
+        .None => {},
+    }
+
+    assert(close(inout ring) == 0)
+    assert(close(inout ring) == 0)
+
+    // Operations after close must fail with EBADF.
+    var closed_nop = false
+    let _ = (submit_nop(inout ring, 1u64) catch |e| {
+        assert(e == linux.EBADF)
+        closed_nop = true
+    })
+    assert(closed_nop)
+}
