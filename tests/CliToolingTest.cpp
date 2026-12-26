@@ -1109,19 +1109,26 @@ pub fn triple(n: i32) -> i32 {
 
     // Verify initialize response (id=1).
     const JsonValue* initResp = findResponseById(msgs, 1);
-    const JsonValue* syncCap = findPath(initResp, {"result", "capabilities", "textDocumentSync"});
+    const JsonValue* syncOpenClose = findPath(initResp, {"result", "capabilities", "textDocumentSync", "openClose"});
+    const JsonValue* syncChange = findPath(initResp, {"result", "capabilities", "textDocumentSync", "change"});
+    const JsonValue* syncSaveIncludeText =
+        findPath(initResp, {"result", "capabilities", "textDocumentSync", "save", "includeText"});
     const JsonValue* hoverCap = findPath(initResp, {"result", "capabilities", "hoverProvider"});
     const JsonValue* defCap = findPath(initResp, {"result", "capabilities", "definitionProvider"});
     const JsonValue* symCap = findPath(initResp, {"result", "capabilities", "documentSymbolProvider"});
     const JsonValue* compCap = findPath(initResp, {"result", "capabilities", "completionProvider"});
     const JsonValue* fmtCap = findPath(initResp, {"result", "capabilities", "documentFormattingProvider"});
-    ASSERT_NE(syncCap, nullptr);
+    ASSERT_NE(syncOpenClose, nullptr);
+    ASSERT_NE(syncChange, nullptr);
+    ASSERT_NE(syncSaveIncludeText, nullptr);
     ASSERT_NE(hoverCap, nullptr);
     ASSERT_NE(defCap, nullptr);
     ASSERT_NE(symCap, nullptr);
     ASSERT_NE(compCap, nullptr);
     ASSERT_NE(fmtCap, nullptr);
-    EXPECT_EQ(syncCap->intVal, 1);
+    EXPECT_TRUE(syncOpenClose->boolVal);
+    EXPECT_EQ(syncChange->intVal, 1);
+    EXPECT_TRUE(syncSaveIncludeText->boolVal);
     EXPECT_TRUE(hoverCap->boolVal);
     EXPECT_TRUE(defCap->boolVal);
     EXPECT_TRUE(symCap->boolVal);

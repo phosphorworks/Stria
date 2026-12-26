@@ -8,6 +8,7 @@
 
 #include <cstdint>
 #include <deque>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -176,6 +177,7 @@ struct TokenPool
     uint32_t count() const;
 };
 
+std::span<const std::string_view> allKeywords();
 const char* tokenKindName(TokenKind kind);
 bool decodeByteLit(std::string_view raw, uint8_t& out);
 bool unquoteStringLit(std::string_view raw, std::string& out);

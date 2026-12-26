@@ -102,6 +102,7 @@ if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING)
         tests/StdCliTestingTest.cpp
         tests/CliWorkflowTest.cpp
         tests/CliToolingTest.cpp
+        tests/LspServerTest.cpp
         tests/StdCoreFoundationsTest.cpp
         tests/StdSysFoundationsTest.cpp
         tests/StdCompressUuidTest.cpp

@@ -3,8 +3,10 @@
 
 #include "Lexer.h"
 
+#include <array>
 #include <cassert>
 #include <cstdio>
+#include <utility>
 
 namespace Stria {
 
@@ -74,159 +76,154 @@ SuffixKind classifyNumSuffix(std::string_view s)
     return SuffixKind::Invalid;
 }
 
+struct KeywordEntry
+{
+    std::string_view text;
+    TokenKind kind;
+};
+
+// Canonical reserved keyword table sorted by (length, text).
+// Both `classifyKeyword()` and `allKeywords()` derive directly from this array.
+constexpr std::array<KeywordEntry, 60> kKeywordEntries = {{
+    {"as", TokenKind::KwAs},
+    {"fn", TokenKind::KwFn},
+    {"if", TokenKind::KwIf},
+    {"in", TokenKind::KwIn},
+    {"or", TokenKind::KwOr},
+    {"and", TokenKind::KwAnd},
+    {"cap", TokenKind::KwCap},
+    {"err", TokenKind::KwErr},
+    {"for", TokenKind::KwFor},
+    {"let", TokenKind::KwLet},
+    {"mut", TokenKind::KwMut},
+    {"own", TokenKind::KwOwn},
+    {"par", TokenKind::KwPar},
+    {"pub", TokenKind::KwPub},
+    {"var", TokenKind::KwVar},
+    {"cold", TokenKind::KwCold},
+    {"else", TokenKind::KwElse},
+    {"enum", TokenKind::KwEnum},
+    {"fail", TokenKind::KwFail},
+    {"impl", TokenKind::KwImpl},
+    {"loop", TokenKind::KwLoop},
+    {"move", TokenKind::KwMove},
+    {"once", TokenKind::KwOnce},
+    {"race", TokenKind::KwRace},
+    {"test", TokenKind::KwTest},
+    {"true", TokenKind::KwTrue},
+    {"type", TokenKind::KwType},
+    {"view", TokenKind::KwView},
+    {"with", TokenKind::KwWith},
+    {"break", TokenKind::KwBreak},
+    {"catch", TokenKind::KwCatch},
+    {"const", TokenKind::KwConst},
+    {"defer", TokenKind::KwDefer},
+    {"fails", TokenKind::KwFails},
+    {"false", TokenKind::KwFalse},
+    {"inout", TokenKind::KwInout},
+    {"match", TokenKind::KwMatch},
+    {"needs", TokenKind::KwNeeds},
+    {"scope", TokenKind::KwScope},
+    {"table", TokenKind::KwTable},
+    {"trait", TokenKind::KwTrait},
+    {"trust", TokenKind::KwTrust},
+    {"capset", TokenKind::KwCapset},
+    {"import", TokenKind::KwImport},
+    {"linear", TokenKind::KwLinear},
+    {"module", TokenKind::KwModule},
+    {"return", TokenKind::KwReturn},
+    {"struct", TokenKind::KwStruct},
+    {"zeroed", TokenKind::KwZeroed},
+    {"cimport", TokenKind::KwCImport},
+    {"ensures", TokenKind::KwEnsures},
+    {"overlay", TokenKind::KwOverlay},
+    {"upgrade", TokenKind::KwUpgrade},
+    {"continue", TokenKind::KwContinue},
+    {"distinct", TokenKind::KwDistinct},
+    {"errdefer", TokenKind::KwErrDefer},
+    {"requires", TokenKind::KwRequires},
+    {"cppimport", TokenKind::KwCppImport},
+    {"independent", TokenKind::KwIndependent},
+    {"weak_section", TokenKind::KwWeakSection},
+}};
+
+constexpr size_t kMaxKeywordLen = 12;
+
+consteval bool validateKeywordEntries()
+{
+    for (size_t i = 0; i < kKeywordEntries.size(); ++i) {
+        if (kKeywordEntries[i].text.size() < 2U || kKeywordEntries[i].text.size() > kMaxKeywordLen) {
+            return false;
+        }
+        if (i > 0U) {
+            const auto prev = kKeywordEntries[i - 1U].text;
+            const auto cur = kKeywordEntries[i].text;
+            if (prev.size() > cur.size() || (prev.size() == cur.size() && prev >= cur)) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+static_assert(validateKeywordEntries(), "kKeywordEntries must be strictly ordered by (length, text)");
+
+consteval std::array<std::string_view, kKeywordEntries.size()> makeKeywordTexts()
+{
+    std::array<std::string_view, kKeywordEntries.size()> out{};
+    for (size_t i = 0; i < kKeywordEntries.size(); ++i) {
+        out[i] = kKeywordEntries[i].text;
+    }
+    return out;
+}
+
+constexpr auto kKeywordTexts = makeKeywordTexts();
+
+consteval std::array<std::pair<size_t, size_t>, kMaxKeywordLen + 1U> makeKeywordLenRanges()
+{
+    std::array<std::pair<size_t, size_t>, kMaxKeywordLen + 1U> ranges{};
+    for (size_t len = 0; len <= kMaxKeywordLen; ++len) {
+        size_t first = kKeywordEntries.size();
+        size_t last = kKeywordEntries.size();
+        for (size_t i = 0; i < kKeywordEntries.size(); ++i) {
+            if (kKeywordEntries[i].text.size() == len) {
+                if (first == kKeywordEntries.size()) {
+                    first = i;
+                }
+                last = i + 1U;
+            }
+        }
+        ranges[len] = (first == kKeywordEntries.size()) ? std::pair<size_t, size_t>{0U, 0U}
+                                                        : std::pair<size_t, size_t>{first, last};
+    }
+    return ranges;
+}
+
+constexpr auto kKeywordLenRanges = makeKeywordLenRanges();
+
 TokenKind classifyKeyword(std::string_view s)
 {
-    switch (s.size()) {
-    case 1:
-        if (s == "_")
-            return TokenKind::Underscore;
-        return TokenKind::Ident;
-    case 2:
-        if (s == "as")
-            return TokenKind::KwAs;
-        if (s == "fn")
-            return TokenKind::KwFn;
-        if (s == "in")
-            return TokenKind::KwIn;
-        if (s == "if")
-            return TokenKind::KwIf;
-        if (s == "or")
-            return TokenKind::KwOr;
-        return TokenKind::Ident;
-    case 3:
-        if (s == "pub")
-            return TokenKind::KwPub;
-        if (s == "cap")
-            return TokenKind::KwCap;
-        if (s == "mut")
-            return TokenKind::KwMut;
-        if (s == "par")
-            return TokenKind::KwPar;
-        if (s == "own")
-            return TokenKind::KwOwn;
-        if (s == "err")
-            return TokenKind::KwErr;
-        if (s == "let")
-            return TokenKind::KwLet;
-        if (s == "var")
-            return TokenKind::KwVar;
-        if (s == "for")
-            return TokenKind::KwFor;
-        if (s == "and")
-            return TokenKind::KwAnd;
-        return TokenKind::Ident;
-    case 4:
-        if (s == "enum")
-            return TokenKind::KwEnum;
-        if (s == "type")
-            return TokenKind::KwType;
-        if (s == "test")
-            return TokenKind::KwTest;
-        if (s == "view")
-            return TokenKind::KwView;
-        if (s == "cold")
-            return TokenKind::KwCold;
-        if (s == "move")
-            return TokenKind::KwMove;
-        if (s == "once")
-            return TokenKind::KwOnce;
-        if (s == "else")
-            return TokenKind::KwElse;
-        if (s == "loop")
-            return TokenKind::KwLoop;
-        if (s == "fail")
-            return TokenKind::KwFail;
-        if (s == "with")
-            return TokenKind::KwWith;
-        if (s == "true")
-            return TokenKind::KwTrue;
-        if (s == "race")
-            return TokenKind::KwRace;
-        if (s == "impl")
-            return TokenKind::KwImpl;
-        return TokenKind::Ident;
-    case 5:
-        if (s == "table")
-            return TokenKind::KwTable;
-        if (s == "const")
-            return TokenKind::KwConst;
-        if (s == "inout")
-            return TokenKind::KwInout;
-        if (s == "needs")
-            return TokenKind::KwNeeds;
-        if (s == "fails")
-            return TokenKind::KwFails;
-        if (s == "match")
-            return TokenKind::KwMatch;
-        if (s == "break")
-            return TokenKind::KwBreak;
-        if (s == "defer")
-            return TokenKind::KwDefer;
-        if (s == "scope")
-            return TokenKind::KwScope;
-        if (s == "trust")
-            return TokenKind::KwTrust;
-        if (s == "catch")
-            return TokenKind::KwCatch;
-        if (s == "false")
-            return TokenKind::KwFalse;
-        if (s == "trait")
-            return TokenKind::KwTrait;
-        return TokenKind::Ident;
-    case 6:
-        if (s == "module")
-            return TokenKind::KwModule;
-        if (s == "import")
-            return TokenKind::KwImport;
-        if (s == "struct")
-            return TokenKind::KwStruct;
-        if (s == "capset")
-            return TokenKind::KwCapset;
-        if (s == "linear")
-            return TokenKind::KwLinear;
-        if (s == "return")
-            return TokenKind::KwReturn;
-        if (s == "zeroed")
-            return TokenKind::KwZeroed;
-        return TokenKind::Ident;
-    case 7:
-        if (s == "cimport")
-            return TokenKind::KwCImport;
-        if (s == "overlay")
-            return TokenKind::KwOverlay;
-        if (s == "ensures")
-            return TokenKind::KwEnsures;
-        if (s == "upgrade")
-            return TokenKind::KwUpgrade;
-        return TokenKind::Ident;
-    case 8:
-        if (s == "distinct")
-            return TokenKind::KwDistinct;
-        if (s == "requires")
-            return TokenKind::KwRequires;
-        if (s == "continue")
-            return TokenKind::KwContinue;
-        if (s == "errdefer")
-            return TokenKind::KwErrDefer;
-        return TokenKind::Ident;
-    case 9:
-        if (s == "cppimport")
-            return TokenKind::KwCppImport;
-        return TokenKind::Ident;
-    case 11:
-        if (s == "independent")
-            return TokenKind::KwIndependent;
-        return TokenKind::Ident;
-    case 12:
-        if (s == "weak_section")
-            return TokenKind::KwWeakSection;
-        return TokenKind::Ident;
-    default:
+    if (s.size() == 1U) {
+        return (s[0] == '_') ? TokenKind::Underscore : TokenKind::Ident;
+    }
+    if (s.size() > kMaxKeywordLen) {
         return TokenKind::Ident;
     }
+    const auto [lo, hi] = kKeywordLenRanges[s.size()];
+    for (size_t i = lo; i < hi; ++i) {
+        if (kKeywordEntries[i].text == s) {
+            return kKeywordEntries[i].kind;
+        }
+    }
+    return TokenKind::Ident;
 }
 
 } // namespace
+
+std::span<const std::string_view> allKeywords()
+{
+    return kKeywordTexts;
+}
 
 StringPool::StringPool()
 {
