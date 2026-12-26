@@ -1,0 +1,1626 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+module std/url
+
+import std/encoding/percent as percent
+import std/text/str as str
+import std/text/utf8 as utf8
+import std/unicode/case as ucase
+
+const PUNY_BASE: u32 = 36u32
+const PUNY_TMIN: u32 = 1u32
+const PUNY_TMAX: u32 = 26u32
+const PUNY_SKEW: u32 = 38u32
+const PUNY_DAMP: u32 = 700u32
+const PUNY_INITIAL_BIAS: u32 = 72u32
+const PUNY_INITIAL_N: u32 = 128u32
+const MAX_U32: u32 = 0xFFFFFFFFu32
+const MAX_LABEL_LEN: usize = 63usize
+const MAX_DOMAIN_LEN: usize = 253usize
+
+pub enum UrlError {
+    InvalidScheme,
+    InvalidHost,
+    InvalidPort,
+    InvalidPunycode,
+    InvalidPath,
+    InvalidPercent,
+    InvalidInput,
+}
+
+pub struct Url {
+    scheme: String,
+    has_authority: bool,
+    username: String,
+    password: String,
+    host: String,
+    has_port: bool,
+    port: u16,
+    path: String,
+    has_query: bool,
+    query: String,
+    has_fragment: bool,
+    fragment: String,
+}
+
+pub struct QueryParam {
+    key: String,
+    value: String,
+}
+
+@flat
+struct Utf8Buf4 {
+    bytes: [u8; 4],
+}
+
+@flat
+struct PathSpan {
+    start: usize,
+    end: usize,
+}
+
+fn is_ascii_alpha(b: u8) -> bool {
+    ((b >= 'a') and (b <= 'z')) or ((b >= 'A') and (b <= 'Z'))
+}
+
+fn is_ascii_digit(b: u8) -> bool {
+    (b >= '0') and (b <= '9')
+}
+
+fn is_ascii_hex(b: u8) -> bool {
+    is_ascii_digit(b) or ((b >= 'a') and (b <= 'f')) or ((b >= 'A') and (b <= 'F'))
+}
+
+fn ascii_lower_byte(b: u8) -> u8 {
+    if (b >= 'A') and (b <= 'Z') {
+        b + 32u8
+    } else {
+        b
+    }
+}
+
+fn is_scheme_char(b: u8) -> bool {
+    is_ascii_alpha(b) or is_ascii_digit(b) or (b == '+') or (b == '-') or (b == '.')
+}
+
+fn is_special_scheme(scheme: Str) -> bool {
+    (scheme == "http") or (scheme == "https") or (scheme == "ws") or (scheme == "wss") or (scheme == "ftp")
+}
+
+// Returns the default port for known URL schemes, or 0 for unknown schemes.
+pub fn default_port(scheme: Str) -> u16 {
+    if (scheme == "http") or (scheme == "ws") {
+        return 80u16
+    }
+    if (scheme == "https") or (scheme == "wss") {
+        return 443u16
+    }
+    if scheme == "ftp" {
+        return 21u16
+    }
+    0u16
+}
+
+// Returns the explicit port of u, or its scheme default port when none is set.
+pub fn effective_port(in u: Url) -> u16 {
+    if u.has_port {
+        return u.port
+    }
+    default_port(String.as_str(u.scheme))
+}
+
+fn punycode_adapt(delta0: u32, numpoints: u32, firsttime: bool) -> u32 {
+    var delta = if firsttime { delta0 / PUNY_DAMP } else { delta0 / 2u32 }
+    delta = delta + (delta / numpoints)
+    var k: u32 = 0u32
+    let limit = ((PUNY_BASE - PUNY_TMIN) * PUNY_TMAX) / 2u32
+    loop {
+        if delta <= limit {
+            break
+        }
+        delta = delta / (PUNY_BASE - PUNY_TMIN)
+        k = k + PUNY_BASE
+    }
+    k + (((PUNY_BASE - PUNY_TMIN + 1u32) * delta) / (delta + PUNY_SKEW))
+}
+
+fn punycode_encode_digit(d: u32) -> u8 {
+    if d < 26u32 {
+        'a' + u8.trunc(d)
+    } else {
+        '0' + u8.trunc(d - 26u32)
+    }
+}
+
+fn punycode_decode_digit(b: u8) -> u32 fails UrlError {
+    if (b >= 'a') and (b <= 'z') {
+        return u32.from(b - 'a')
+    }
+    if (b >= 'A') and (b <= 'Z') {
+        return u32.from(b - 'A')
+    }
+    if (b >= '0') and (b <= '9') {
+        return u32.from(b - '0') + 26u32
+    }
+    fail UrlError.InvalidPunycode
+}
+
+// Encodes a UTF-8 label into RFC 3492 Punycode with strict overflow and 63-byte length checks.
+pub fn punycode_encode(label: Str) -> String needs Alloc fails UrlError {
+    let slen = Slice.len(label)
+    var cps = Vec.[u32].with_capacity(slen)
+    var pos: usize = 0usize
+    loop {
+        if pos >= slen {
+            break
+        }
+        let dec = utf8.decode_next(label, pos)
+        if !dec.ok {
+            fail UrlError.InvalidPunycode
+        }
+        Vec.push(inout cps, dec.codepoint)
+        pos = pos + dec.len
+    }
+
+    let input_len = Vec.len(cps)
+    var out = Vec.[u8].with_capacity(slen + 16usize)
+    for i in 0usize..input_len {
+        let cp = cps[i]
+        if cp < 128u32 {
+            Vec.push(inout out, u8.trunc(cp))
+        }
+    }
+
+    let basic_len = Vec.len(out)
+    var h = basic_len
+    if basic_len > 0usize {
+        Vec.push(inout out, '-')
+    }
+
+    var n: u32 = PUNY_INITIAL_N
+    var delta: u32 = 0u32
+    var bias: u32 = PUNY_INITIAL_BIAS
+
+    loop {
+        if h >= input_len {
+            break
+        }
+        var m: u32 = MAX_U32
+        for i in 0usize..input_len {
+            let cp = cps[i]
+            if (cp >= n) and (cp < m) {
+                m = cp
+            }
+        }
+        let hp1 = u32.trunc(h + 1usize)
+        if (m - n) > ((MAX_U32 - delta) / hp1) {
+            fail UrlError.InvalidPunycode
+        }
+        delta = delta + ((m - n) * hp1)
+        n = m
+
+        for i in 0usize..input_len {
+            let cp = cps[i]
+            if cp < n {
+                if delta == MAX_U32 {
+                    fail UrlError.InvalidPunycode
+                }
+                delta = delta + 1u32
+            } else if cp == n {
+                var q = delta
+                var k: u32 = PUNY_BASE
+                loop {
+                    let t = if k <= bias {
+                        PUNY_TMIN
+                    } else if k >= (bias + PUNY_TMAX) {
+                        PUNY_TMAX
+                    } else {
+                        k - bias
+                    }
+                    if q < t {
+                        break
+                    }
+                    let base_minus_t = PUNY_BASE - t
+                    let digit = t + ((q - t) % base_minus_t)
+                    Vec.push(inout out, punycode_encode_digit(digit))
+                    if Vec.len(out) > MAX_LABEL_LEN {
+                        fail UrlError.InvalidPunycode
+                    }
+                    q = (q - t) / base_minus_t
+                    k = k + PUNY_BASE
+                }
+                Vec.push(inout out, punycode_encode_digit(q))
+                if Vec.len(out) > MAX_LABEL_LEN {
+                    fail UrlError.InvalidPunycode
+                }
+                bias = punycode_adapt(delta, u32.trunc(h + 1usize), h == basic_len)
+                delta = 0u32
+                h = h + 1usize
+            }
+        }
+
+        if (delta == MAX_U32) or (n == MAX_U32) {
+            fail UrlError.InvalidPunycode
+        }
+        delta = delta + 1u32
+        n = n + 1u32
+    }
+
+    if Vec.len(out) > MAX_LABEL_LEN {
+        fail UrlError.InvalidPunycode
+    }
+    String.from_str(Vec.as_slice(out))
+}
+
+fn push_utf8_cp(inout out: Vec[u8], cp: u32) needs Alloc fails UrlError {
+    var scratch = Utf8Buf4.{ ..zeroed }
+    var mut_s = Slice.as_mut(inout scratch.bytes)
+    let written = utf8.encode_char(cp, inout mut_s)
+    if written == 0usize {
+        fail UrlError.InvalidPunycode
+    }
+    Vec.extend_from_slice(inout out, Slice.sub(Slice.as_view(scratch.bytes), 0usize, written))
+}
+
+// Decodes an RFC 3492 Punycode ASCII string into a UTF-8 label with strict overflow checks.
+pub fn punycode_decode(ascii: Str) -> String needs Alloc fails UrlError {
+    let slen = Slice.len(ascii)
+    if slen > MAX_LABEL_LEN {
+        fail UrlError.InvalidPunycode
+    }
+    var has_delim = false
+    var delim: usize = 0usize
+    for idx in 0usize..slen {
+        let b = ascii[idx]
+        if b >= 0x80u8 {
+            fail UrlError.InvalidPunycode
+        }
+        if b == '-' {
+            has_delim = true
+            delim = idx
+        }
+    }
+
+    var output = Vec.[u32].with_capacity(slen)
+    var pos: usize = 0usize
+    if has_delim {
+        for j in 0usize..delim {
+            Vec.push(inout output, u32.from(ascii[j]))
+        }
+        pos = delim + 1usize
+    }
+
+    var n: u32 = PUNY_INITIAL_N
+    var i: u32 = 0u32
+    var bias: u32 = PUNY_INITIAL_BIAS
+
+    loop {
+        if pos >= slen {
+            break
+        }
+        let oldi = i
+        var w: u32 = 1u32
+        var k: u32 = PUNY_BASE
+        loop {
+            if pos >= slen {
+                fail UrlError.InvalidPunycode
+            }
+            let digit = punycode_decode_digit(ascii[pos])?
+            pos = pos + 1usize
+            if digit > ((MAX_U32 - i) / w) {
+                fail UrlError.InvalidPunycode
+            }
+            i = i + (digit * w)
+            let t = if k <= bias {
+                PUNY_TMIN
+            } else if k >= (bias + PUNY_TMAX) {
+                PUNY_TMAX
+            } else {
+                k - bias
+            }
+            if digit < t {
+                break
+            }
+            let base_minus_t = PUNY_BASE - t
+            if w > (MAX_U32 / base_minus_t) {
+                fail UrlError.InvalidPunycode
+            }
+            w = w * base_minus_t
+            k = k + PUNY_BASE
+        }
+
+        let out_len_p1 = u32.trunc(Vec.len(output) + 1usize)
+        bias = punycode_adapt(i - oldi, out_len_p1, oldi == 0u32)
+        let inc = i / out_len_p1
+        if inc > (0x10FFFFu32 - n) {
+            fail UrlError.InvalidPunycode
+        }
+        n = n + inc
+        if (n >= 0xD800u32) and (n <= 0xDFFFu32) {
+            fail UrlError.InvalidPunycode
+        }
+        i = i % out_len_p1
+
+        let insert_at = usize.from(i)
+        let cur_len = Vec.len(output)
+        Vec.push(inout output, 0u32)
+        var sh = cur_len
+        loop {
+            if sh <= insert_at {
+                break
+            }
+            output[sh] = output[sh - 1usize]
+            sh = sh - 1usize
+        }
+        output[insert_at] = n
+
+        if i == MAX_U32 {
+            fail UrlError.InvalidPunycode
+        }
+        i = i + 1u32
+    }
+
+    var utf8_out = Vec.[u8].with_capacity(Vec.len(output) * 2usize)
+    let out_count = Vec.len(output)
+    for j in 0usize..out_count {
+        push_utf8_cp(inout utf8_out, output[j])?
+    }
+    String.from_str(Vec.as_slice(utf8_out))
+}
+
+fn is_ldh_ascii_byte(b: u8) -> bool {
+    ((b >= 'a') and (b <= 'z')) or ((b >= '0') and (b <= '9')) or (b == '-')
+}
+
+fn has_non_ascii(s: Str) -> bool {
+    let n = Slice.len(s)
+    for i in 0usize..n {
+        if s[i] >= 0x80u8 {
+            return true
+        }
+    }
+    false
+}
+
+fn validate_ascii_label(label: Str) fails UrlError {
+    let n = Slice.len(label)
+    if (n == 0usize) or (n > MAX_LABEL_LEN) {
+        fail UrlError.InvalidHost
+    }
+    if (label[0usize] == '-') or (label[n - 1usize] == '-') {
+        fail UrlError.InvalidHost
+    }
+    for i in 0usize..n {
+        if !is_ldh_ascii_byte(label[i]) {
+            fail UrlError.InvalidHost
+        }
+    }
+}
+
+fn validate_unicode_label_chars(label: Str) fails UrlError {
+    let n = Slice.len(label)
+    if n == 0usize {
+        fail UrlError.InvalidHost
+    }
+    if (label[0usize] == '-') or (label[n - 1usize] == '-') {
+        fail UrlError.InvalidHost
+    }
+    for i in 0usize..n {
+        let b = label[i]
+        if b < 0x80u8 {
+            if !is_ldh_ascii_byte(b) {
+                fail UrlError.InvalidHost
+            }
+        }
+    }
+}
+
+fn normalize_domain_dots(domain: Str) -> String needs Alloc fails UrlError {
+    let n = Slice.len(domain)
+    var out = Vec.[u8].with_capacity(n)
+    var pos: usize = 0usize
+    loop {
+        if pos >= n {
+            break
+        }
+        let dec = utf8.decode_next(domain, pos)
+        if !dec.ok {
+            fail UrlError.InvalidHost
+        }
+        // Map IDNA dot equivalents (U+3002, U+FF0E, U+FF61) to ASCII '.'.
+        if (dec.codepoint == 0x3002u32) or (dec.codepoint == 0xFF0Eu32) or (dec.codepoint == 0xFF61u32) {
+            Vec.push(inout out, '.')
+        } else {
+            let lowered = ucase.to_lower_char(dec.codepoint)
+            push_utf8_cp(inout out, lowered) catch |_| {
+                fail UrlError.InvalidHost
+            }
+        }
+        pos = pos + dec.len
+    }
+    String.from_str(Vec.as_slice(out))
+}
+
+// Converts an internationalized domain name to its lowercase ASCII A-label representation.
+pub fn idna_to_ascii(domain: Str) -> String needs Alloc fails UrlError {
+    if Slice.len(domain) == 0usize {
+        fail UrlError.InvalidHost
+    }
+    let norm_str = normalize_domain_dots(domain)?
+    let norm = String.as_str(norm_str)
+    let n = Slice.len(norm)
+    let has_trailing_dot = (n > 0usize) and (norm[n - 1usize] == '.')
+    let eff_len = if has_trailing_dot { n - 1usize } else { n }
+    if eff_len == 0usize {
+        fail UrlError.InvalidHost
+    }
+
+    var out = String.with_capacity(eff_len + 16usize)
+    var pos: usize = 0usize
+    var first = true
+    loop {
+        var end = pos
+        loop {
+            if (end >= eff_len) or (norm[end] == '.') {
+                break
+            }
+            end = end + 1usize
+        }
+        let label = Slice.sub(norm, pos, end)
+        if Slice.len(label) == 0usize {
+            fail UrlError.InvalidHost
+        }
+        if !first {
+            String.push_str(inout out, ".")
+        }
+        first = false
+
+        if has_non_ascii(label) {
+            validate_unicode_label_chars(label)?
+            let puny = punycode_encode(label)?
+            let puny_s = String.as_str(puny)
+            if (4usize + Slice.len(puny_s)) > MAX_LABEL_LEN {
+                fail UrlError.InvalidPunycode
+            }
+            String.push_str(inout out, "xn--")
+            String.push_str(inout out, puny_s)
+        } else {
+            validate_ascii_label(label)?
+            if str.starts_with(label, "xn--") {
+                let tail = Slice.sub(label, 4usize, Slice.len(label))
+                if Slice.len(tail) == 0usize {
+                    fail UrlError.InvalidPunycode
+                }
+                let dec = punycode_decode(tail)?
+                let dec_s = String.as_str(dec)
+                if !has_non_ascii(dec_s) {
+                    fail UrlError.InvalidPunycode
+                }
+                let dec_norm = normalize_domain_dots(dec_s)?
+                if String.as_str(dec_norm) != dec_s {
+                    fail UrlError.InvalidPunycode
+                }
+                validate_unicode_label_chars(dec_s)?
+                let reenc = punycode_encode(dec_s)?
+                if String.as_str(reenc) != tail {
+                    fail UrlError.InvalidPunycode
+                }
+            }
+            String.push_str(inout out, label)
+        }
+
+        if end >= eff_len {
+            break
+        }
+        pos = end + 1usize
+    }
+
+    if String.len(out) > MAX_DOMAIN_LEN {
+        fail UrlError.InvalidHost
+    }
+    if has_trailing_dot {
+        String.push_str(inout out, ".")
+    }
+    move out
+}
+
+// Converts an ASCII or mixed domain name with xn-- A-labels back into UTF-8 Unicode labels.
+pub fn idna_to_unicode(domain: Str) -> String needs Alloc fails UrlError {
+    if Slice.len(domain) == 0usize {
+        fail UrlError.InvalidHost
+    }
+    let norm_str = normalize_domain_dots(domain)?
+    let norm = String.as_str(norm_str)
+    let n = Slice.len(norm)
+    let has_trailing_dot = (n > 0usize) and (norm[n - 1usize] == '.')
+    let eff_len = if has_trailing_dot { n - 1usize } else { n }
+    if eff_len == 0usize {
+        fail UrlError.InvalidHost
+    }
+
+    var out = String.with_capacity(eff_len)
+    var ascii_len: usize = 0usize
+    var pos: usize = 0usize
+    var first = true
+    loop {
+        var end = pos
+        loop {
+            if (end >= eff_len) or (norm[end] == '.') {
+                break
+            }
+            end = end + 1usize
+        }
+        let label = Slice.sub(norm, pos, end)
+        if Slice.len(label) == 0usize {
+            fail UrlError.InvalidHost
+        }
+        if !first {
+            String.push_str(inout out, ".")
+            ascii_len = ascii_len + 1usize
+            if ascii_len > MAX_DOMAIN_LEN {
+                fail UrlError.InvalidHost
+            }
+        }
+        first = false
+
+        if str.starts_with(label, "xn--") {
+            validate_ascii_label(label)?
+            let tail = Slice.sub(label, 4usize, Slice.len(label))
+            if Slice.len(tail) == 0usize {
+                fail UrlError.InvalidPunycode
+            }
+            let dec = punycode_decode(tail)?
+            let dec_s = String.as_str(dec)
+            if !has_non_ascii(dec_s) {
+                fail UrlError.InvalidPunycode
+            }
+            let dec_norm = normalize_domain_dots(dec_s)?
+            if String.as_str(dec_norm) != dec_s {
+                fail UrlError.InvalidPunycode
+            }
+            validate_unicode_label_chars(dec_s)?
+            let reenc = punycode_encode(dec_s)?
+            if String.as_str(reenc) != tail {
+                fail UrlError.InvalidPunycode
+            }
+            ascii_len = ascii_len + Slice.len(label)
+            if ascii_len > MAX_DOMAIN_LEN {
+                fail UrlError.InvalidHost
+            }
+            String.push_str(inout out, dec_s)
+        } else {
+            if !has_non_ascii(label) {
+                validate_ascii_label(label)?
+                ascii_len = ascii_len + Slice.len(label)
+            } else {
+                validate_unicode_label_chars(label)?
+                let puny = punycode_encode(label)?
+                let alen = 4usize + String.len(puny)
+                if alen > MAX_LABEL_LEN {
+                    fail UrlError.InvalidPunycode
+                }
+                ascii_len = ascii_len + alen
+            }
+            if ascii_len > MAX_DOMAIN_LEN {
+                fail UrlError.InvalidHost
+            }
+            String.push_str(inout out, label)
+        }
+
+        if end >= eff_len {
+            break
+        }
+        pos = end + 1usize
+    }
+
+    if has_trailing_dot {
+        String.push_str(inout out, ".")
+    }
+    move out
+}
+
+fn parse_ipv4_tail(s: Str) -> bool {
+    let n = Slice.len(s)
+    var part: usize = 0usize
+    var pos: usize = 0usize
+    loop {
+        var end = pos
+        loop {
+            if (end >= n) or (s[end] == '.') {
+                break
+            }
+            end = end + 1usize
+        }
+        let dlen = end - pos
+        if (dlen == 0usize) or (dlen > 3usize) {
+            return false
+        }
+        if (dlen > 1usize) and (s[pos] == '0') {
+            return false
+        }
+        var acc: u32 = 0u32
+        for i in pos..end {
+            if !is_ascii_digit(s[i]) {
+                return false
+            }
+            acc = (acc * 10u32) + u32.from(s[i] - '0')
+        }
+        if acc > 255u32 {
+            return false
+        }
+        part = part + 1usize
+        if end >= n {
+            break
+        }
+        if part >= 4usize {
+            return false
+        }
+        pos = end + 1usize
+    }
+    part == 4usize
+}
+
+fn validate_and_lower_ipv6(inner: Str) -> String needs Alloc fails UrlError {
+    let n = Slice.len(inner)
+    if (n < 2usize) or (n > 45usize) {
+        fail UrlError.InvalidHost
+    }
+    var groups: usize = 0usize
+    var seen_compress = false
+    var pos: usize = 0usize
+
+    if (inner[0usize] == ':') {
+        if (n < 2usize) or (inner[1usize] != ':') {
+            fail UrlError.InvalidHost
+        }
+        seen_compress = true
+        pos = 2usize
+    }
+
+    loop {
+        if pos >= n {
+            break
+        }
+        var end = pos
+        var saw_dot = false
+        loop {
+            if (end >= n) or (inner[end] == ':') {
+                break
+            }
+            if inner[end] == '.' {
+                saw_dot = true
+            }
+            end = end + 1usize
+        }
+        if saw_dot {
+            // Embedded IPv4 address must appear at the end of the IPv6 literal.
+            if (end != n) or (!parse_ipv4_tail(Slice.sub(inner, pos, n))) {
+                fail UrlError.InvalidHost
+            }
+            groups = groups + 2usize
+            pos = n
+            break
+        }
+        let glen = end - pos
+        if (glen == 0usize) or (glen > 4usize) {
+            fail UrlError.InvalidHost
+        }
+        for i in pos..end {
+            if !is_ascii_hex(inner[i]) {
+                fail UrlError.InvalidHost
+            }
+        }
+        groups = groups + 1usize
+        if end >= n {
+            break
+        }
+        // Check for "::" after this group.
+        if (end + 1usize) >= n {
+            fail UrlError.InvalidHost
+        }
+        if inner[end + 1usize] == ':' {
+            if seen_compress {
+                fail UrlError.InvalidHost
+            }
+            seen_compress = true
+            pos = end + 2usize
+            if (pos < n) and (inner[pos] == ':') {
+                fail UrlError.InvalidHost
+            }
+        } else {
+            pos = end + 1usize
+        }
+    }
+
+    if seen_compress {
+        if groups >= 8usize {
+            fail UrlError.InvalidHost
+        }
+    } else if groups != 8usize {
+        fail UrlError.InvalidHost
+    }
+
+    var out = Vec.[u8].with_capacity(n + 2usize)
+    Vec.push(inout out, '[')
+    for i in 0usize..n {
+        Vec.push(inout out, ascii_lower_byte(inner[i]))
+    }
+    Vec.push(inout out, ']')
+    String.from_str(Vec.as_slice(out))
+}
+
+fn parse_port_str(s: Str) -> u16 fails UrlError {
+    let n = Slice.len(s)
+    if n == 0usize {
+        fail UrlError.InvalidPort
+    }
+    var acc: u32 = 0u32
+    for i in 0usize..n {
+        let b = s[i]
+        if !is_ascii_digit(b) {
+            fail UrlError.InvalidPort
+        }
+        acc = (acc * 10u32) + u32.from(b - '0')
+        if acc > 65535u32 {
+            fail UrlError.InvalidPort
+        }
+    }
+    u16.trunc(acc)
+}
+
+fn normalize_path(path: Str) -> String needs Alloc {
+    let n = Slice.len(path)
+    if n == 0usize {
+        return String.new()
+    }
+    let is_abs = path[0usize] == '/'
+    var stack = Vec.[PathSpan].new()
+    var pos: usize = if is_abs { 1usize } else { 0usize }
+    var trailing_slash = false
+
+    loop {
+        var end = pos
+        loop {
+            if (end >= n) or (path[end] == '/') {
+                break
+            }
+            end = end + 1usize
+        }
+        let seg = Slice.sub(path, pos, end)
+        let at_end = end == n
+        if seg == "." {
+            if at_end {
+                trailing_slash = true
+            }
+        } else if seg == ".." {
+            let cur_len = Vec.len(stack)
+            var can_pop = false
+            if cur_len > 0usize {
+                let top = stack[cur_len - 1usize]
+                if Slice.sub(path, top.start, top.end) != ".." {
+                    can_pop = true
+                }
+            }
+            if can_pop {
+                let _ = Vec.pop(inout stack)
+                if at_end {
+                    trailing_slash = true
+                }
+            } else if !is_abs {
+                Vec.push(inout stack, PathSpan.{ start: pos, end: end })
+                trailing_slash = false
+            } else if at_end {
+                trailing_slash = true
+            }
+        } else if at_end and (Slice.len(seg) == 0usize) {
+            trailing_slash = true
+        } else {
+            Vec.push(inout stack, PathSpan.{ start: pos, end: end })
+            trailing_slash = false
+        }
+        if at_end {
+            break
+        }
+        pos = end + 1usize
+    }
+
+    var out = String.with_capacity(n)
+    if is_abs {
+        String.push_str(inout out, "/")
+    }
+    let count = Vec.len(stack)
+    for i in 0usize..count {
+        if i > 0usize {
+            String.push_str(inout out, "/")
+        }
+        let sp = stack[i]
+        String.push_str(inout out, Slice.sub(path, sp.start, sp.end))
+    }
+    if trailing_slash and (count > 0usize) {
+        String.push_str(inout out, "/")
+    }
+    move out
+}
+
+fn validate_raw_input(raw: Str) fails UrlError {
+    if !utf8.is_valid_utf8(raw) {
+        fail UrlError.InvalidInput
+    }
+    let n = Slice.len(raw)
+    for i in 0usize..n {
+        let b = raw[i]
+        if (b < 0x20u8) or (b == 0x7Fu8) {
+            fail UrlError.InvalidInput
+        }
+    }
+}
+
+fn find_byte(s: Str, target: u8) -> Option[usize] {
+    let n = Slice.len(s)
+    for i in 0usize..n {
+        if s[i] == target {
+            return Option.[usize].Some(i)
+        }
+    }
+    Option.[usize].None
+}
+
+fn rfind_byte(s: Str, target: u8) -> Option[usize] {
+    let n = Slice.len(s)
+    if n == 0usize {
+        return Option.[usize].None
+    }
+    var i = n - 1usize
+    loop {
+        if s[i] == target {
+            return Option.[usize].Some(i)
+        }
+        if i == 0usize {
+            break
+        }
+        i = i - 1usize
+    }
+    Option.[usize].None
+}
+
+fn parse_scheme_prefix(raw: Str) -> Option[usize] {
+    let n = Slice.len(raw)
+    if (n == 0usize) or (!is_ascii_alpha(raw[0usize])) {
+        return Option.[usize].None
+    }
+    for i in 1usize..n {
+        let b = raw[i]
+        if b == ':' {
+            return Option.[usize].Some(i)
+        }
+        if !is_scheme_char(b) {
+            return Option.[usize].None
+        }
+    }
+    Option.[usize].None
+}
+
+// Parses an absolute URL with scheme lowercasing, IDNA host conversion, IPv6 brackets, and dot-segment normalization.
+pub fn parse(raw: Str) -> Url needs Alloc fails UrlError {
+    validate_raw_input(raw)?
+    let n = Slice.len(raw)
+    let colon = match parse_scheme_prefix(raw) {
+        .Some(idx) => idx,
+        .None => {
+            fail UrlError.InvalidScheme
+        }
+    }
+
+    let scheme = str.to_ascii_lower(Slice.sub(raw, 0usize, colon))
+    let scheme_s = String.as_str(scheme)
+    let special = is_special_scheme(scheme_s)
+
+    var rest = Slice.sub(raw, colon + 1usize, n)
+    var has_fragment = false
+    var fragment = String.new()
+    match find_byte(rest, '#') {
+        .Some(hidx) => {
+            has_fragment = true
+            fragment = String.from_str(Slice.sub(rest, hidx + 1usize, Slice.len(rest)))
+            rest = Slice.sub(rest, 0usize, hidx)
+        }
+        .None => {},
+    }
+
+    var has_query = false
+    var query = String.new()
+    match find_byte(rest, '?') {
+        .Some(qidx) => {
+            has_query = true
+            query = String.from_str(Slice.sub(rest, qidx + 1usize, Slice.len(rest)))
+            rest = Slice.sub(rest, 0usize, qidx)
+        }
+        .None => {},
+    }
+
+    var has_authority = false
+    var username = String.new()
+    var password = String.new()
+    var host = String.new()
+    var has_port = false
+    var port: u16 = 0u16
+    var raw_path: Str = rest
+
+    if str.starts_with(rest, "//") {
+        has_authority = true
+        let after_slashes = Slice.sub(rest, 2usize, Slice.len(rest))
+        let auth_end = match find_byte(after_slashes, '/') {
+            .Some(sidx) => sidx,
+            .None => Slice.len(after_slashes),
+        }
+        let authority = Slice.sub(after_slashes, 0usize, auth_end)
+        raw_path = Slice.sub(after_slashes, auth_end, Slice.len(after_slashes))
+
+        var hostport = authority
+        match rfind_byte(authority, '@') {
+            .Some(at_idx) => {
+                let userinfo = Slice.sub(authority, 0usize, at_idx)
+                hostport = Slice.sub(authority, at_idx + 1usize, Slice.len(authority))
+                match find_byte(userinfo, ':') {
+                    .Some(cidx) => {
+                        username = String.from_str(Slice.sub(userinfo, 0usize, cidx))
+                        password = String.from_str(Slice.sub(userinfo, cidx + 1usize, Slice.len(userinfo)))
+                    }
+                    .None => {
+                        username = String.from_str(userinfo)
+                    }
+                }
+            }
+            .None => {},
+        }
+
+        let hp_len = Slice.len(hostport)
+        if hp_len == 0usize {
+            if special {
+                fail UrlError.InvalidHost
+            }
+        } else if hostport[0usize] == '[' {
+            let rb = match find_byte(hostport, ']') {
+                .Some(idx) => idx,
+                .None => {
+                    fail UrlError.InvalidHost
+                }
+            }
+            host = validate_and_lower_ipv6(Slice.sub(hostport, 1usize, rb))?
+            let after_rb = rb + 1usize
+            if after_rb < hp_len {
+                if hostport[after_rb] != ':' {
+                    fail UrlError.InvalidHost
+                }
+                let pstr = Slice.sub(hostport, after_rb + 1usize, hp_len)
+                if Slice.len(pstr) > 0usize {
+                    let parsed_port = parse_port_str(pstr)?
+                    let def_p = default_port(scheme_s)
+                    if (def_p == 0u16) or (parsed_port != def_p) {
+                        has_port = true
+                        port = parsed_port
+                    }
+                }
+            }
+        } else {
+            match find_byte(hostport, ':') {
+                .Some(pcolon) => {
+                    let hpart = Slice.sub(hostport, 0usize, pcolon)
+                    let pstr = Slice.sub(hostport, pcolon + 1usize, hp_len)
+                    if Slice.len(hpart) == 0usize {
+                        fail UrlError.InvalidHost
+                    }
+                    host = idna_to_ascii(hpart)?
+                    if Slice.len(pstr) > 0usize {
+                        let parsed_port = parse_port_str(pstr)?
+                        let def_p = default_port(scheme_s)
+                        if (def_p == 0u16) or (parsed_port != def_p) {
+                            has_port = true
+                            port = parsed_port
+                        }
+                    }
+                }
+                .None => {
+                    host = idna_to_ascii(hostport)?
+                }
+            }
+        }
+    } else if special {
+        fail UrlError.InvalidHost
+    }
+
+    var norm_path = normalize_path(raw_path)
+    if special and (String.len(norm_path) == 0usize) {
+        norm_path = String.from_str("/")
+    }
+
+    Url.{
+        scheme: move scheme,
+        has_authority: has_authority,
+        username: move username,
+        password: move password,
+        host: move host,
+        has_port: has_port,
+        port: port,
+        path: move norm_path,
+        has_query: has_query,
+        query: move query,
+        has_fragment: has_fragment,
+        fragment: move fragment,
+    }
+}
+
+// Resolves a relative or absolute URL reference rel against base.
+pub fn resolve(in base: Url, rel: Str) -> Url needs Alloc fails UrlError {
+    validate_raw_input(rel)?
+
+    // Full URL with an explicit scheme overrides base completely.
+    match parse_scheme_prefix(rel) {
+        .Some(_) => {
+            return parse(rel)?
+        }
+        .None => {},
+    }
+
+    // Scheme-relative URL ("//host/path") inherits only the base scheme.
+    if str.starts_with(rel, "//") {
+        var combined = String.with_capacity(String.len(base.scheme) + 1usize + Slice.len(rel))
+        String.push_str(inout combined, String.as_str(base.scheme))
+        String.push_str(inout combined, ":")
+        String.push_str(inout combined, rel)
+        return parse(String.as_str(combined))?
+    }
+
+    var rest = rel
+    var has_fragment = false
+    var fragment = String.new()
+    match find_byte(rest, '#') {
+        .Some(hidx) => {
+            has_fragment = true
+            fragment = String.from_str(Slice.sub(rest, hidx + 1usize, Slice.len(rest)))
+            rest = Slice.sub(rest, 0usize, hidx)
+        }
+        .None => {},
+    }
+
+    var has_query = false
+    var query = String.new()
+    match find_byte(rest, '?') {
+        .Some(qidx) => {
+            has_query = true
+            query = String.from_str(Slice.sub(rest, qidx + 1usize, Slice.len(rest)))
+            rest = Slice.sub(rest, 0usize, qidx)
+        }
+        .None => {},
+    }
+
+    var out_path = String.new()
+    if Slice.len(rest) == 0usize {
+        out_path = String.from_str(String.as_str(base.path))
+        if !has_query {
+            has_query = base.has_query
+            query = String.from_str(String.as_str(base.query))
+        }
+    } else if rest[0usize] == '/' {
+        out_path = normalize_path(rest)
+    } else {
+        let base_p = String.as_str(base.path)
+        var merged = String.with_capacity(Slice.len(base_p) + Slice.len(rest) + 1usize)
+        if (base.has_authority or (String.len(base.host) > 0usize)) and (Slice.len(base_p) == 0usize) {
+            String.push_str(inout merged, "/")
+            String.push_str(inout merged, rest)
+        } else {
+            match rfind_byte(base_p, '/') {
+                .Some(last_slash) => {
+                    String.push_str(inout merged, Slice.sub(base_p, 0usize, last_slash + 1usize))
+                    String.push_str(inout merged, rest)
+                }
+                .None => {
+                    String.push_str(inout merged, rest)
+                }
+            }
+        }
+        out_path = normalize_path(String.as_str(merged))
+    }
+
+    Url.{
+        scheme: String.from_str(String.as_str(base.scheme)),
+        has_authority: base.has_authority,
+        username: String.from_str(String.as_str(base.username)),
+        password: String.from_str(String.as_str(base.password)),
+        host: String.from_str(String.as_str(base.host)),
+        has_port: base.has_port,
+        port: base.port,
+        path: move out_path,
+        has_query: has_query,
+        query: move query,
+        has_fragment: has_fragment,
+        fragment: move fragment,
+    }
+}
+
+// Formats u into its canonical string representation.
+pub fn format(in u: Url) -> String needs Alloc {
+    let scheme_s = String.as_str(u.scheme)
+    var out = String.with_capacity(64usize)
+    String.push_str(inout out, scheme_s)
+    String.push_str(inout out, ":")
+
+    let has_auth = u.has_authority or
+        (String.len(u.host) > 0usize) or
+        (String.len(u.username) > 0usize) or
+        (String.len(u.password) > 0usize) or
+        u.has_port or
+        is_special_scheme(scheme_s)
+
+    if has_auth {
+        String.push_str(inout out, "//")
+        if (String.len(u.username) > 0usize) or (String.len(u.password) > 0usize) {
+            String.push_str(inout out, String.as_str(u.username))
+            if String.len(u.password) > 0usize {
+                String.push_str(inout out, ":")
+                String.push_str(inout out, String.as_str(u.password))
+            }
+            String.push_str(inout out, "@")
+        }
+        String.push_str(inout out, String.as_str(u.host))
+        if u.has_port {
+            let def_p = default_port(scheme_s)
+            if (def_p == 0u16) or (u.port != def_p) {
+                let ps = String.fmt(":{}", u64.from(u.port))
+                String.push_str(inout out, String.as_str(ps))
+            }
+        }
+    }
+
+    String.push_str(inout out, String.as_str(u.path))
+    if u.has_query {
+        String.push_str(inout out, "?")
+        String.push_str(inout out, String.as_str(u.query))
+    }
+    if u.has_fragment {
+        String.push_str(inout out, "#")
+        String.push_str(inout out, String.as_str(u.fragment))
+    }
+    move out
+}
+
+// Parses an application/x-www-form-urlencoded query string into decoded key-value pairs.
+pub fn parse_query(q: Str) -> Vec[QueryParam] needs Alloc fails UrlError {
+    var out = Vec.[QueryParam].new()
+    var s = q
+    if (Slice.len(s) > 0usize) and (s[0usize] == '?') {
+        s = Slice.sub(s, 1usize, Slice.len(s))
+    }
+    let n = Slice.len(s)
+    if n == 0usize {
+        return move out
+    }
+    var pos: usize = 0usize
+    loop {
+        var end = pos
+        loop {
+            if (end >= n) or (s[end] == '&') {
+                break
+            }
+            end = end + 1usize
+        }
+        if end > pos {
+            let part = Slice.sub(s, pos, end)
+            match find_byte(part, '=') {
+                .Some(eq) => {
+                    let k = percent.decode_query(Slice.sub(part, 0usize, eq)) catch |_| {
+                        fail UrlError.InvalidPercent
+                    }
+                    let v = percent.decode_query(Slice.sub(part, eq + 1usize, Slice.len(part))) catch |_| {
+                        fail UrlError.InvalidPercent
+                    }
+                    Vec.push(inout out, QueryParam.{ key: move k, value: move v })
+                }
+                .None => {
+                    let k = percent.decode_query(part) catch |_| {
+                        fail UrlError.InvalidPercent
+                    }
+                    Vec.push(inout out, QueryParam.{ key: move k, value: String.new() })
+                }
+            }
+        }
+        if end >= n {
+            break
+        }
+        pos = end + 1usize
+    }
+    move out
+}
+
+// Serializes query parameters using application/x-www-form-urlencoded encoding.
+pub fn format_query(in params: Vec[QueryParam]) -> String needs Alloc {
+    let n = Vec.len(params)
+    var out = String.new()
+    for i in 0usize..n {
+        if i > 0usize {
+            String.push_str(inout out, "&")
+        }
+        let ek = percent.encode_query(String.as_str(params[i].key))
+        let ev = percent.encode_query(String.as_str(params[i].value))
+        String.push_str(inout out, String.as_str(ek))
+        String.push_str(inout out, "=")
+        String.push_str(inout out, String.as_str(ev))
+    }
+    move out
+}
+
+fn empty_url_test() -> Url {
+    Url.{
+        scheme: String.new(),
+        has_authority: false,
+        username: String.new(),
+        password: String.new(),
+        host: String.new(),
+        has_port: false,
+        port: 0u16,
+        path: String.new(),
+        has_query: false,
+        query: String.new(),
+        has_fragment: false,
+        fragment: String.new(),
+    }
+}
+
+test "punycode rfc3492 vectors idna ipv6 resolution path normalization and query roundtrip" {
+    // RFC 3492 Punycode test vectors across Latin, CJK, Greek, and Arabic labels.
+    let muenchen: [u8; 8] = [0x6Du8, 0xC3u8, 0xBCu8, 0x6Eu8, 0x63u8, 0x68u8, 0x65u8, 0x6Eu8]
+    let p_muenchen = punycode_encode(Slice.as_view(muenchen)) catch |_| {
+        assert(false)
+        String.new()
+    }
+    assert(String.as_str(p_muenchen) == "mnchen-3ya")
+    let d_muenchen = punycode_decode("mnchen-3ya") catch |_| {
+        assert(false)
+        String.new()
+    }
+    assert(String.as_str(d_muenchen) == Slice.as_view(muenchen))
+
+    let buecher: [u8; 7] = [0x62u8, 0xC3u8, 0xBCu8, 0x63u8, 0x68u8, 0x65u8, 0x72u8]
+    let p_buecher = punycode_encode(Slice.as_view(buecher)) catch |_| {
+        assert(false)
+        String.new()
+    }
+    assert(String.as_str(p_buecher) == "bcher-kva")
+    let d_buecher = punycode_decode("bcher-kva") catch |_| {
+        assert(false)
+        String.new()
+    }
+    assert(String.as_str(d_buecher) == Slice.as_view(buecher))
+
+    let nihongo: [u8; 9] = [0xE6u8, 0x97u8, 0xA5u8, 0xE6u8, 0x9Cu8, 0xACu8, 0xE8u8, 0xAAu8, 0x9Eu8]
+    let p_nihongo = punycode_encode(Slice.as_view(nihongo)) catch |_| {
+        assert(false)
+        String.new()
+    }
+    assert(String.as_str(p_nihongo) == "wgv71a119e")
+    let d_nihongo = punycode_decode("wgv71a119e") catch |_| {
+        assert(false)
+        String.new()
+    }
+    assert(String.as_str(d_nihongo) == Slice.as_view(nihongo))
+
+    let ellada: [u8; 12] = [0xCEu8, 0xB5u8, 0xCEu8, 0xBBu8, 0xCEu8, 0xBBu8, 0xCEu8, 0xACu8, 0xCEu8, 0xB4u8, 0xCEu8, 0xB1u8]
+    let p_ellada = punycode_encode(Slice.as_view(ellada)) catch |_| {
+        assert(false)
+        String.new()
+    }
+    assert(String.as_str(p_ellada) == "hxakic4aa")
+    let d_ellada = punycode_decode("hxakic4aa") catch |_| {
+        assert(false)
+        String.new()
+    }
+    assert(String.as_str(d_ellada) == Slice.as_view(ellada))
+
+    let misr: [u8; 6] = [0xD9u8, 0x85u8, 0xD8u8, 0xB5u8, 0xD8u8, 0xB1u8]
+    let p_misr = punycode_encode(Slice.as_view(misr)) catch |_| {
+        assert(false)
+        String.new()
+    }
+    assert(String.as_str(p_misr) == "wgbh1c")
+    let d_misr = punycode_decode("wgbh1c") catch |_| {
+        assert(false)
+        String.new()
+    }
+    assert(String.as_str(d_misr) == Slice.as_view(misr))
+
+    // Punycode overflow, surrogate, out-of-range, and length rejection.
+    var saw_ovf = false
+    let _ = punycode_decode("9999999999") catch |e| {
+        match e {
+            .InvalidPunycode => { saw_ovf = true },
+            _ => {},
+        }
+        String.new()
+    }
+    assert(saw_ovf)
+
+    var saw_surr = false
+    let _ = punycode_decode("ib9b") catch |e| {
+        match e {
+            .InvalidPunycode => { saw_surr = true },
+            _ => {},
+        }
+        String.new()
+    }
+    assert(saw_surr)
+
+    var saw_oor = false
+    let _ = punycode_decode("en32g") catch |e| {
+        match e {
+            .InvalidPunycode => { saw_oor = true },
+            _ => {},
+        }
+        String.new()
+    }
+    assert(saw_oor)
+
+    var saw_too_long = false
+    let _ = punycode_decode("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa") catch |e| {
+        match e {
+            .InvalidPunycode => { saw_too_long = true },
+            _ => {},
+        }
+        String.new()
+    }
+    assert(saw_too_long)
+
+    // IDNA to_ascii and to_unicode round-trip and malformed A-label rejections.
+    let muenchen_de: [u8; 11] = [0x6Du8, 0xC3u8, 0xBCu8, 0x6Eu8, 0x63u8, 0x68u8, 0x65u8, 0x6Eu8, 0x2Eu8, 0x64u8, 0x65u8]
+    let ascii_dom = idna_to_ascii(Slice.as_view(muenchen_de)) catch |_| {
+        assert(false)
+        String.new()
+    }
+    assert(String.as_str(ascii_dom) == "xn--mnchen-3ya.de")
+    let uni_dom = idna_to_unicode("xn--mnchen-3ya.de") catch |_| {
+        assert(false)
+        String.new()
+    }
+    assert(String.as_str(uni_dom) == Slice.as_view(muenchen_de))
+
+    // Reject all-ASCII punycode A-label, trailing hyphen, invalid chars, and oversized domains.
+    var saw_ascii_alabel = false
+    let _ = idna_to_ascii("xn--abc-.de") catch |e| {
+        match e {
+            .InvalidHost => { saw_ascii_alabel = true },
+            .InvalidPunycode => { saw_ascii_alabel = true },
+            _ => {},
+        }
+        String.new()
+    }
+    assert(saw_ascii_alabel)
+
+    var saw_bad_uni_alabel = false
+    let _ = idna_to_unicode("xn--bad_char.de") catch |e| {
+        match e {
+            .InvalidHost => { saw_bad_uni_alabel = true },
+            _ => {},
+        }
+        String.new()
+    }
+    assert(saw_bad_uni_alabel)
+
+    var saw_noncanon_alabel = false
+    let _ = idna_to_ascii("xn---tda.de") catch |e| {
+        match e {
+            .InvalidPunycode => { saw_noncanon_alabel = true },
+            _ => {},
+        }
+        String.new()
+    }
+    assert(saw_noncanon_alabel)
+
+    var saw_noncanon_uni = false
+    let _ = idna_to_unicode("xn---tda.de") catch |e| {
+        match e {
+            .InvalidPunycode => { saw_noncanon_uni = true },
+            _ => {},
+        }
+        String.new()
+    }
+    assert(saw_noncanon_uni)
+
+    // Reject A-labels encoding IDNA dot equivalents (U+3002) or uppercase Unicode (U+00DC).
+    var saw_dot_smuggle_ascii = false
+    let _ = idna_to_ascii("xn--ab-r13a.de") catch |e| {
+        match e {
+            .InvalidPunycode => { saw_dot_smuggle_ascii = true },
+            _ => {},
+        }
+        String.new()
+    }
+    assert(saw_dot_smuggle_ascii)
+
+    var saw_dot_smuggle_uni = false
+    let _ = idna_to_unicode("xn--ab-r13a.de") catch |e| {
+        match e {
+            .InvalidPunycode => { saw_dot_smuggle_uni = true },
+            _ => {},
+        }
+        String.new()
+    }
+    assert(saw_dot_smuggle_uni)
+
+    var saw_upper_uni_ascii = false
+    let _ = idna_to_ascii("xn--mnchen-psa.de") catch |e| {
+        match e {
+            .InvalidPunycode => { saw_upper_uni_ascii = true },
+            _ => {},
+        }
+        String.new()
+    }
+    assert(saw_upper_uni_ascii)
+
+    var saw_upper_uni_dec = false
+    let _ = idna_to_unicode("xn--mnchen-psa.de") catch |e| {
+        match e {
+            .InvalidPunycode => { saw_upper_uni_dec = true },
+            _ => {},
+        }
+        String.new()
+    }
+    assert(saw_upper_uni_dec)
+
+    // Valid Unicode domain > 253 UTF-8 bytes whose ASCII A-label form is <= 253 bytes round-trips cleanly.
+    let cjk_char: [u8; 3] = [0xE6u8, 0x97u8, 0xA5u8]
+    var long_uni_dom = String.new()
+    for grp in 0usize..6usize {
+        if grp > 0usize {
+            String.push_str(inout long_uni_dom, ".")
+        }
+        for _ in 0usize..15usize {
+            String.push_str(inout long_uni_dom, Slice.as_view(cjk_char))
+        }
+    }
+    assert(String.len(long_uni_dom) == 275usize)
+    let long_uni_ascii = idna_to_ascii(String.as_str(long_uni_dom)) catch |_| {
+        assert(false)
+        String.new()
+    }
+    assert(String.len(long_uni_ascii) == 131usize)
+    let long_uni_rt1 = idna_to_unicode(String.as_str(long_uni_dom)) catch |_| {
+        assert(false)
+        String.new()
+    }
+    assert(String.as_str(long_uni_rt1) == String.as_str(long_uni_dom))
+    let long_uni_rt2 = idna_to_unicode(String.as_str(long_uni_ascii)) catch |_| {
+        assert(false)
+        String.new()
+    }
+    assert(String.as_str(long_uni_rt2) == String.as_str(long_uni_dom))
+
+    var long_dom = String.new()
+    for _ in 0usize..26usize {
+        if String.len(long_dom) > 0usize {
+            String.push_str(inout long_dom, ".")
+        }
+        String.push_str(inout long_dom, "abcdefghij")
+    }
+    var saw_dom_too_long = false
+    let _ = idna_to_unicode(String.as_str(long_dom)) catch |e| {
+        match e {
+            .InvalidHost => { saw_dom_too_long = true },
+            _ => {},
+        }
+        String.new()
+    }
+    assert(saw_dom_too_long)
+
+    // Relative dot-segment preservation for non-absolute paths.
+    let np1 = normalize_path("../..")
+    assert(String.as_str(np1) == "../..")
+    let np2 = normalize_path("../../a")
+    assert(String.as_str(np2) == "../../a")
+    let np3 = normalize_path("../a/..")
+    assert(String.as_str(np3) == "../")
+
+    // URL parsing with Unicode host, userinfo, port, dot segments, query, and fragment.
+    var raw_u = String.from_str("HTTPS://alice:secret@")
+    String.push_str(inout raw_u, Slice.as_view(muenchen_de))
+    String.push_str(inout raw_u, ":8443/a/b/c/./../../g?x=1&y=2#top")
+    let u = parse(String.as_str(raw_u)) catch |_| {
+        assert(false)
+        empty_url_test()
+    }
+    assert(String.as_str(u.scheme) == "https")
+    assert(String.as_str(u.username) == "alice")
+    assert(String.as_str(u.password) == "secret")
+    assert(String.as_str(u.host) == "xn--mnchen-3ya.de")
+    assert(u.has_port and (u.port == 8443u16))
+    assert(effective_port(in u) == 8443u16)
+    assert(String.as_str(u.path) == "/a/g")
+    assert(u.has_query and (String.as_str(u.query) == "x=1&y=2"))
+    assert(u.has_fragment and (String.as_str(u.fragment) == "top"))
+    let fmt_u = format(in u)
+    assert(String.as_str(fmt_u) == "https://alice:secret@xn--mnchen-3ya.de:8443/a/g?x=1&y=2#top")
+
+    // IPv6 host literal, leading-zero ports, and empty-authority file URL round-trip.
+    let v6 = parse("http://[::1]:8080/api/../v1/status") catch |_| {
+        assert(false)
+        empty_url_test()
+    }
+    assert(String.as_str(v6.host) == "[::1]")
+    assert(v6.has_port and (v6.port == 8080u16))
+    assert(String.as_str(v6.path) == "/v1/status")
+    let fmt_v6 = format(in v6)
+    assert(String.as_str(fmt_v6) == "http://[::1]:8080/v1/status")
+
+    let lz_port = parse("http://example.com:000080/ok") catch |_| {
+        assert(false)
+        empty_url_test()
+    }
+    assert(!lz_port.has_port)
+    assert(effective_port(in lz_port) == 80u16)
+
+    let file_u = parse("file:///etc/hosts") catch |_| {
+        assert(false)
+        empty_url_test()
+    }
+    assert(file_u.has_authority and (String.len(file_u.host) == 0usize))
+    let fmt_file = format(in file_u)
+    assert(String.as_str(fmt_file) == "file:///etc/hosts")
+
+    let ws_def = parse("wss://example.com:443") catch |_| {
+        assert(false)
+        empty_url_test()
+    }
+    assert(!ws_def.has_port)
+    assert(effective_port(in ws_def) == 443u16)
+    let fmt_ws = format(in ws_def)
+    assert(String.as_str(fmt_ws) == "wss://example.com/")
+
+    // Relative URL resolution.
+    let base = parse("https://example.com/dir/sub/page.html?old=1#h") catch |_| {
+        assert(false)
+        empty_url_test()
+    }
+    let r1 = resolve(in base, "../other.html?k=v") catch |_| {
+        assert(false)
+        empty_url_test()
+    }
+    let fmt_r1 = format(in r1)
+    assert(String.as_str(fmt_r1) == "https://example.com/dir/other.html?k=v")
+
+    let r2 = resolve(in base, "//cdn.example.com/app.js") catch |_| {
+        assert(false)
+        empty_url_test()
+    }
+    let fmt_r2 = format(in r2)
+    assert(String.as_str(fmt_r2) == "https://cdn.example.com/app.js")
+
+    let r3 = resolve(in base, "#section2") catch |_| {
+        assert(false)
+        empty_url_test()
+    }
+    let fmt_r3 = format(in r3)
+    assert(String.as_str(fmt_r3) == "https://example.com/dir/sub/page.html?old=1#section2")
+
+    // Query parameter parse and format round-trip.
+    let params = parse_query("?name=hello+world&tag=a%2Fb&flag") catch |_| {
+        assert(false)
+        Vec.[QueryParam].new()
+    }
+    assert(Vec.len(params) == 3usize)
+    assert((String.as_str(params[0usize].key) == "name") and (String.as_str(params[0usize].value) == "hello world"))
+    assert((String.as_str(params[1usize].key) == "tag") and (String.as_str(params[1usize].value) == "a/b"))
+    assert((String.as_str(params[2usize].key) == "flag") and (String.as_str(params[2usize].value) == ""))
+    let q_rt = format_query(in params)
+    assert(String.as_str(q_rt) == "name=hello+world&tag=a%2Fb&flag=")
+
+    // Invalid URL rejections.
+    var saw_bad_port = false
+    let _ = parse("http://example.com:99999/") catch |e| {
+        match e {
+            .InvalidPort => { saw_bad_port = true },
+            _ => {},
+        }
+        empty_url_test()
+    }
+    assert(saw_bad_port)
+}

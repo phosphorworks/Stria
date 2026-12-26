@@ -1,0 +1,1043 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+module std/dns
+
+// Wire encoding and decoding are portable. The query_udp helper targets Linux x86-64 via std/net/udp.
+
+import std/net/addr as addr
+import std/net/udp as udp
+import std/text/str as str
+
+pub const TYPE_A: u16 = 1u16
+pub const TYPE_NS: u16 = 2u16
+pub const TYPE_CNAME: u16 = 5u16
+pub const TYPE_SOA: u16 = 6u16
+pub const TYPE_PTR: u16 = 12u16
+pub const TYPE_MX: u16 = 15u16
+pub const TYPE_TXT: u16 = 16u16
+pub const TYPE_AAAA: u16 = 28u16
+pub const TYPE_SRV: u16 = 33u16
+pub const CLASS_IN: u16 = 1u16
+
+const MAX_DNS_NAME_WIRE: usize = 255usize
+const MAX_DNS_LABEL: usize = 63usize
+const MAX_COMPRESSION_JUMPS: usize = 128usize
+const DNS_HEADER_LEN: usize = 12usize
+
+pub enum DnsError {
+    InvalidName,
+    NameTooLong,
+    LabelTooLong,
+    TruncatedPacket,
+    CompressionLoop,
+    InvalidHeader,
+    ResponseMismatch,
+    NetworkError,
+}
+
+pub enum RCode {
+    NoError,
+    FormatError,
+    ServerFailure,
+    NameError,
+    NotImplemented,
+    Refused,
+    Other,
+}
+
+@flat
+pub struct Header {
+    id: u16,
+    is_response: bool,
+    opcode: u8,
+    authoritative: bool,
+    truncated: bool,
+    recursion_desired: bool,
+    recursion_available: bool,
+    rcode: RCode,
+    qd_count: u16,
+    an_count: u16,
+    ns_count: u16,
+    ar_count: u16,
+}
+
+pub struct Question {
+    name: String,
+    qtype: u16,
+    qclass: u16,
+}
+
+pub struct Record {
+    name: String,
+    rtype: u16,
+    rclass: u16,
+    ttl: u32,
+    rdata: Vec[u8],
+}
+
+pub struct Message {
+    header: Header,
+    questions: Vec[Question],
+    answers: Vec[Record],
+    authorities: Vec[Record],
+    additionals: Vec[Record],
+}
+
+@flat
+struct DnsUdpBuf {
+    bytes: [u8; 4096],
+}
+
+fn rcode_to_u8(rc: RCode) -> u8 {
+    match rc {
+        .NoError => 0u8,
+        .FormatError => 1u8,
+        .ServerFailure => 2u8,
+        .NameError => 3u8,
+        .NotImplemented => 4u8,
+        .Refused => 5u8,
+        .Other => 6u8,
+    }
+}
+
+fn rcode_from_u8(v: u8) -> RCode {
+    if v == 0u8 {
+        return RCode.NoError
+    }
+    if v == 1u8 {
+        return RCode.FormatError
+    }
+    if v == 2u8 {
+        return RCode.ServerFailure
+    }
+    if v == 3u8 {
+        return RCode.NameError
+    }
+    if v == 4u8 {
+        return RCode.NotImplemented
+    }
+    if v == 5u8 {
+        return RCode.Refused
+    }
+    RCode.Other
+}
+
+fn push_u16_be(inout out: Vec[u8], v: u16) needs Alloc {
+    Vec.push(inout out, u8.trunc((v >> 8u16) & 0xFFu16))
+    Vec.push(inout out, u8.trunc(v & 0xFFu16))
+}
+
+fn push_u32_be(inout out: Vec[u8], v: u32) needs Alloc {
+    Vec.push(inout out, u8.trunc((v >> 24u32) & 0xFFu32))
+    Vec.push(inout out, u8.trunc((v >> 16u32) & 0xFFu32))
+    Vec.push(inout out, u8.trunc((v >> 8u32) & 0xFFu32))
+    Vec.push(inout out, u8.trunc(v & 0xFFu32))
+}
+
+fn read_u16_be(pkt: view [u8], off: usize) -> u16 fails DnsError {
+    if (off + 2usize) > Slice.len(pkt) {
+        fail DnsError.TruncatedPacket
+    }
+    (u16.from(pkt[off]) << 8u16) | u16.from(pkt[off + 1usize])
+}
+
+fn read_u32_be(pkt: view [u8], off: usize) -> u32 fails DnsError {
+    if (off + 4usize) > Slice.len(pkt) {
+        fail DnsError.TruncatedPacket
+    }
+    (u32.from(pkt[off]) << 24u32) |
+    (u32.from(pkt[off + 1usize]) << 16u32) |
+    (u32.from(pkt[off + 2usize]) << 8u32) |
+    u32.from(pkt[off + 3usize])
+}
+
+fn vec_contains_usize(in xs: Vec[usize], target: usize) -> bool {
+    let n = Vec.len(xs)
+    for i in 0usize..n {
+        if xs[i] == target {
+            return true
+        }
+    }
+    false
+}
+
+// Encodes a DNS domain name into RFC 1035 wire labels terminated by a zero byte.
+pub fn encode_name(name: Str) -> Vec[u8] needs Alloc fails DnsError {
+    let raw_len = Slice.len(name)
+    var out = Vec.[u8].with_capacity(raw_len + 2usize)
+    if (raw_len == 0usize) or (name == ".") {
+        Vec.push(inout out, 0u8)
+        return move out
+    }
+    let eff_len = if name[raw_len - 1usize] == '.' { raw_len - 1usize } else { raw_len }
+    if eff_len == 0usize {
+        fail DnsError.InvalidName
+    }
+
+    var pos: usize = 0usize
+    loop {
+        var end = pos
+        loop {
+            if (end >= eff_len) or (name[end] == '.') {
+                break
+            }
+            end = end + 1usize
+        }
+        let llen = end - pos
+        if llen == 0usize {
+            fail DnsError.InvalidName
+        }
+        if llen > MAX_DNS_LABEL {
+            fail DnsError.LabelTooLong
+        }
+        for i in pos..end {
+            let b = name[i]
+            if (b < 0x21u8) or (b > 0x7Eu8) {
+                fail DnsError.InvalidName
+            }
+        }
+        if (Vec.len(out) + 1usize + llen + 1usize) > MAX_DNS_NAME_WIRE {
+            fail DnsError.NameTooLong
+        }
+        Vec.push(inout out, u8.trunc(llen))
+        Vec.extend_from_slice(inout out, Slice.sub(name, pos, end))
+        if end >= eff_len {
+            break
+        }
+        pos = end + 1usize
+    }
+
+    Vec.push(inout out, 0u8)
+    move out
+}
+
+// Decodes an RFC 1035 wire domain name at offset with strict compression loop and bounds checks.
+pub fn decode_name(pkt: view [u8], offset: usize) -> (String, usize) needs Alloc fails DnsError {
+    let pkt_len = Slice.len(pkt)
+    if offset >= pkt_len {
+        fail DnsError.TruncatedPacket
+    }
+
+    var out = Vec.[u8].with_capacity(64usize)
+    var visited = Vec.[usize].with_capacity(16usize)
+    var pos = offset
+    var end_pos = offset
+    var jumped = false
+    var jumps: usize = 0usize
+    var wire_len: usize = 0usize
+
+    loop {
+        if pos >= pkt_len {
+            fail DnsError.TruncatedPacket
+        }
+        let len_byte = pkt[pos]
+        if len_byte == 0u8 {
+            wire_len = wire_len + 1usize
+            if wire_len > MAX_DNS_NAME_WIRE {
+                fail DnsError.NameTooLong
+            }
+            if !jumped {
+                end_pos = pos + 1usize
+            }
+            break
+        }
+
+        let top2 = len_byte & 0xC0u8
+        if top2 == 0xC0u8 {
+            if (pos + 1usize) >= pkt_len {
+                fail DnsError.TruncatedPacket
+            }
+            let ptr = (usize.from(len_byte & 0x3Fu8) << 8usize) | usize.from(pkt[pos + 1usize])
+            if ptr >= pkt_len {
+                fail DnsError.TruncatedPacket
+            }
+            if !jumped {
+                end_pos = pos + 2usize
+                jumped = true
+            }
+            if (ptr == pos) or vec_contains_usize(in visited, ptr) {
+                fail DnsError.CompressionLoop
+            }
+            jumps = jumps + 1usize
+            if jumps > MAX_COMPRESSION_JUMPS {
+                fail DnsError.CompressionLoop
+            }
+            Vec.push(inout visited, pos)
+            pos = ptr
+        } else if top2 != 0u8 {
+            fail DnsError.InvalidName
+        } else {
+            let llen = usize.from(len_byte)
+            if llen > MAX_DNS_LABEL {
+                fail DnsError.LabelTooLong
+            }
+            if (pos + 1usize + llen) > pkt_len {
+                fail DnsError.TruncatedPacket
+            }
+            wire_len = wire_len + 1usize + llen
+            if wire_len > MAX_DNS_NAME_WIRE {
+                fail DnsError.NameTooLong
+            }
+            if vec_contains_usize(in visited, pos) {
+                fail DnsError.CompressionLoop
+            }
+            Vec.push(inout visited, pos)
+            for i in (pos + 1usize)..(pos + 1usize + llen) {
+                let b = pkt[i]
+                if (b == '.') or (b < 0x21u8) or (b > 0x7Eu8) {
+                    fail DnsError.InvalidName
+                }
+            }
+            if Vec.len(out) > 0usize {
+                Vec.push(inout out, '.')
+            }
+            Vec.extend_from_slice(inout out, Slice.sub(pkt, pos + 1usize, pos + 1usize + llen))
+            pos = pos + 1usize + llen
+        }
+    }
+
+    (String.from_str(Vec.as_slice(out)), end_pos)
+}
+
+fn encode_records_into(inout out: Vec[u8], in records: Vec[Record]) needs Alloc fails DnsError {
+    let n = Vec.len(records)
+    for i in 0usize..n {
+        let name_wire = encode_name(String.as_str(records[i].name))?
+        Vec.extend_from_slice(inout out, Vec.as_slice(name_wire))
+        push_u16_be(inout out, records[i].rtype)
+        push_u16_be(inout out, records[i].rclass)
+        push_u32_be(inout out, records[i].ttl)
+        let rlen = Vec.len(records[i].rdata)
+        if rlen > 65535usize {
+            fail DnsError.InvalidHeader
+        }
+        push_u16_be(inout out, u16.trunc(rlen))
+        Vec.extend_from_slice(inout out, Vec.as_slice(records[i].rdata))
+    }
+}
+
+// Encodes a complete RFC 1035 DNS message into wire bytes.
+pub fn encode_message(in msg: Message) -> Vec[u8] needs Alloc fails DnsError {
+    let qd_len = Vec.len(msg.questions)
+    let an_len = Vec.len(msg.answers)
+    let ns_len = Vec.len(msg.authorities)
+    let ar_len = Vec.len(msg.additionals)
+    if (qd_len > 65535usize) or (an_len > 65535usize) or (ns_len > 65535usize) or (ar_len > 65535usize) {
+        fail DnsError.InvalidHeader
+    }
+    if msg.header.opcode > 15u8 {
+        fail DnsError.InvalidHeader
+    }
+
+    var flags: u16 = 0u16
+    if msg.header.is_response {
+        flags = flags | 0x8000u16
+    }
+    flags = flags | (u16.from(msg.header.opcode & 0x0Fu8) << 11u16)
+    if msg.header.authoritative {
+        flags = flags | 0x0400u16
+    }
+    if msg.header.truncated {
+        flags = flags | 0x0200u16
+    }
+    if msg.header.recursion_desired {
+        flags = flags | 0x0100u16
+    }
+    if msg.header.recursion_available {
+        flags = flags | 0x0080u16
+    }
+    flags = flags | u16.from(rcode_to_u8(msg.header.rcode) & 0x0Fu8)
+
+    var out = Vec.[u8].with_capacity(64usize)
+    push_u16_be(inout out, msg.header.id)
+    push_u16_be(inout out, flags)
+    push_u16_be(inout out, u16.trunc(qd_len))
+    push_u16_be(inout out, u16.trunc(an_len))
+    push_u16_be(inout out, u16.trunc(ns_len))
+    push_u16_be(inout out, u16.trunc(ar_len))
+
+    for i in 0usize..qd_len {
+        let name_wire = encode_name(String.as_str(msg.questions[i].name))?
+        Vec.extend_from_slice(inout out, Vec.as_slice(name_wire))
+        push_u16_be(inout out, msg.questions[i].qtype)
+        push_u16_be(inout out, msg.questions[i].qclass)
+    }
+
+    encode_records_into(inout out, in msg.answers)?
+    encode_records_into(inout out, in msg.authorities)?
+    encode_records_into(inout out, in msg.additionals)?
+    move out
+}
+
+// Encodes a standard recursive IN-class DNS query packet for name and qtype.
+pub fn encode_query(id: u16, name: Str, qtype: u16) -> Vec[u8] needs Alloc fails DnsError {
+    var qs = Vec.[Question].with_capacity(1usize)
+    Vec.push(inout qs, Question.{
+        name: String.from_str(name),
+        qtype: qtype,
+        qclass: CLASS_IN,
+    })
+    let msg = Message.{
+        header: Header.{
+            id: id,
+            is_response: false,
+            opcode: 0u8,
+            authoritative: false,
+            truncated: false,
+            recursion_desired: true,
+            recursion_available: false,
+            rcode: RCode.NoError,
+            qd_count: 1u16,
+            an_count: 0u16,
+            ns_count: 0u16,
+            ar_count: 0u16,
+        },
+        questions: move qs,
+        answers: Vec.[Record].new(),
+        authorities: Vec.[Record].new(),
+        additionals: Vec.[Record].new(),
+    }
+    encode_message(in msg)?
+}
+
+fn decode_rr_section(pkt: view [u8], start: usize, count: usize) -> (Vec[Record], usize) needs Alloc fails DnsError {
+    let pkt_len = Slice.len(pkt)
+    if count > ((pkt_len - start) / 11usize) {
+        fail DnsError.TruncatedPacket
+    }
+    var out = Vec.[Record].with_capacity(count)
+    var pos = start
+    for _ in 0usize..count {
+        let (rname, next_pos) = decode_name(pkt, pos)?
+        pos = next_pos
+        if (pos + 10usize) > pkt_len {
+            fail DnsError.TruncatedPacket
+        }
+        let rtype = read_u16_be(pkt, pos)?
+        let rclass = read_u16_be(pkt, pos + 2usize)?
+        let ttl = read_u32_be(pkt, pos + 4usize)?
+        let rdlength = usize.from(read_u16_be(pkt, pos + 8usize)?)
+        pos = pos + 10usize
+        if rdlength > (pkt_len - pos) {
+            fail DnsError.TruncatedPacket
+        }
+        var rdata = Vec.[u8].with_capacity(rdlength)
+        Vec.extend_from_slice(inout rdata, Slice.sub(pkt, pos, pos + rdlength))
+        pos = pos + rdlength
+        Vec.push(inout out, Record.{
+            name: move rname,
+            rtype: rtype,
+            rclass: rclass,
+            ttl: ttl,
+            rdata: move rdata,
+        })
+    }
+    (move out, pos)
+}
+
+// Decodes an RFC 1035 DNS wire packet, validating header counts, names, and RR bounds.
+pub fn decode_message(pkt: view [u8]) -> Message needs Alloc fails DnsError {
+    let pkt_len = Slice.len(pkt)
+    if pkt_len < DNS_HEADER_LEN {
+        fail DnsError.TruncatedPacket
+    }
+    let id = read_u16_be(pkt, 0usize)?
+    let flags = read_u16_be(pkt, 2usize)?
+    let qd_count = read_u16_be(pkt, 4usize)?
+    let an_count = read_u16_be(pkt, 6usize)?
+    let ns_count = read_u16_be(pkt, 8usize)?
+    let ar_count = read_u16_be(pkt, 10usize)?
+
+    let header = Header.{
+        id: id,
+        is_response: (flags & 0x8000u16) != 0u16,
+        opcode: u8.trunc((flags >> 11u16) & 0x0Fu16),
+        authoritative: (flags & 0x0400u16) != 0u16,
+        truncated: (flags & 0x0200u16) != 0u16,
+        recursion_desired: (flags & 0x0100u16) != 0u16,
+        recursion_available: (flags & 0x0080u16) != 0u16,
+        rcode: rcode_from_u8(u8.trunc(flags & 0x0Fu16)),
+        qd_count: qd_count,
+        an_count: an_count,
+        ns_count: ns_count,
+        ar_count: ar_count,
+    }
+
+    var pos: usize = DNS_HEADER_LEN
+    let qd_n = usize.from(qd_count)
+    if qd_n > ((pkt_len - pos) / 5usize) {
+        fail DnsError.TruncatedPacket
+    }
+    var questions = Vec.[Question].with_capacity(qd_n)
+    for _ in 0usize..qd_n {
+        let (qname, next_pos) = decode_name(pkt, pos)?
+        pos = next_pos
+        if (pos + 4usize) > pkt_len {
+            fail DnsError.TruncatedPacket
+        }
+        let qtype = read_u16_be(pkt, pos)?
+        let qclass = read_u16_be(pkt, pos + 2usize)?
+        pos = pos + 4usize
+        Vec.push(inout questions, Question.{
+            name: move qname,
+            qtype: qtype,
+            qclass: qclass,
+        })
+    }
+
+    let (answers, pos1) = decode_rr_section(pkt, pos, usize.from(an_count))?
+    let (authorities, pos2) = decode_rr_section(pkt, pos1, usize.from(ns_count))?
+    let (additionals, _) = decode_rr_section(pkt, pos2, usize.from(ar_count))?
+
+    Message.{
+        header: header,
+        questions: move questions,
+        answers: move answers,
+        authorities: move authorities,
+        additionals: move additionals,
+    }
+}
+
+// Extracts an IPv4 address from a TYPE_A record with 4 bytes of RDATA.
+pub fn record_as_ipv4(in rec: Record) -> Option[addr.IpV4] {
+    if (rec.rtype != TYPE_A) or (Vec.len(rec.rdata) != 4usize) {
+        return Option.[addr.IpV4].None
+    }
+    Option.[addr.IpV4].Some(addr.ipv4(
+        rec.rdata[0usize],
+        rec.rdata[1usize],
+        rec.rdata[2usize],
+        rec.rdata[3usize],
+    ))
+}
+
+// Extracts and concatenates RFC 1035 character-strings from a TYPE_TXT record.
+// Returns an empty string for non-TXT records and stops if a length byte exceeds remaining RDATA.
+pub fn record_as_txt(in rec: Record) -> String needs Alloc {
+    if rec.rtype != TYPE_TXT {
+        return String.new()
+    }
+    let n = Vec.len(rec.rdata)
+    var out = Vec.[u8].with_capacity(n)
+    var pos: usize = 0usize
+    loop {
+        if pos >= n {
+            break
+        }
+        let seg_len = usize.from(rec.rdata[pos])
+        pos = pos + 1usize
+        if seg_len > (n - pos) {
+            break
+        }
+        Vec.extend_from_slice(inout out, Slice.sub(Vec.as_slice(rec.rdata), pos, pos + seg_len))
+        pos = pos + seg_len
+    }
+    String.from_str(Vec.as_slice(out))
+}
+
+fn strip_trailing_dot(s: Str) -> Str {
+    let n = Slice.len(s)
+    if (n > 0usize) and (s[n - 1usize] == '.') {
+        Slice.sub(s, 0usize, n - 1usize)
+    } else {
+        s
+    }
+}
+
+// Sends a UDP DNS query to server and verifies source address, QR=1, ID, and echoed question.
+pub fn query_udp(server: addr.SocketAddrV4, id: u16, name: Str, qtype: u16) -> Message needs Alloc fails DnsError {
+    let pkt = encode_query(id, name, qtype)?
+    var sock = udp.bind(addr.socket_addr(addr.unspecified(), 0u16)) catch |_| {
+        fail DnsError.NetworkError
+    }
+    let sent = udp.send_to(in sock, Vec.as_slice(pkt), server) catch |_| {
+        let _ = udp.close(inout sock)
+        fail DnsError.NetworkError
+    }
+    if sent != Vec.len(pkt) {
+        let _ = udp.close(inout sock)
+        fail DnsError.NetworkError
+    }
+
+    var rbuf = DnsUdpBuf.{ ..zeroed }
+    var nr: usize = 0usize
+    var retries: usize = 0usize
+    let want_ip = addr.to_u32_be(server.ip)
+    loop {
+        var rslice = Slice.as_mut(inout rbuf.bytes)
+        let (got, peer) = udp.recv_from(in sock, inout rslice) catch |_| {
+            let _ = udp.close(inout sock)
+            fail DnsError.NetworkError
+        }
+        if (addr.to_u32_be(peer.ip) == want_ip) and (peer.port == server.port) {
+            nr = got
+            break
+        }
+        if retries >= 4usize {
+            let _ = udp.close(inout sock)
+            fail DnsError.ResponseMismatch
+        }
+        retries = retries + 1usize
+    }
+    let _ = udp.close(inout sock)
+
+    let resp = decode_message(Slice.sub(Slice.as_view(rbuf.bytes), 0usize, nr))?
+    if (resp.header.id != id) or (!resp.header.is_response) {
+        fail DnsError.ResponseMismatch
+    }
+    if Vec.len(resp.questions) > 0usize {
+        let got_name = strip_trailing_dot(String.as_str(resp.questions[0usize].name))
+        let want_name = strip_trailing_dot(name)
+        if (resp.questions[0usize].qtype != qtype) or
+            (resp.questions[0usize].qclass != CLASS_IN) or
+            (!str.eq_ignore_ascii_case(got_name, want_name))
+        {
+            fail DnsError.ResponseMismatch
+        }
+    }
+    move resp
+}
+
+fn empty_dns_message() -> Message {
+    Message.{
+        header: Header.{
+            id: 0u16,
+            is_response: false,
+            opcode: 0u8,
+            authoritative: false,
+            truncated: false,
+            recursion_desired: false,
+            recursion_available: false,
+            rcode: RCode.NoError,
+            qd_count: 0u16,
+            an_count: 0u16,
+            ns_count: 0u16,
+            ar_count: 0u16,
+        },
+        questions: Vec.[Question].new(),
+        answers: Vec.[Record].new(),
+        authorities: Vec.[Record].new(),
+        additionals: Vec.[Record].new(),
+    }
+}
+
+test "dns wire codec compression pointers loop rejection record types and loopback udp resolver" {
+    // Query wire encode and decode round-trip.
+    let qwire = encode_query(0xBEEFu16, "api.example.com", TYPE_A) catch |_| {
+        assert(false)
+        Vec.[u8].new()
+    }
+    let qmsg = decode_message(Vec.as_slice(qwire)) catch |_| {
+        assert(false)
+        empty_dns_message()
+    }
+    assert(qmsg.header.id == 0xBEEFu16)
+    assert(!qmsg.header.is_response)
+    assert(qmsg.header.recursion_desired)
+    assert(Vec.len(qmsg.questions) == 1usize)
+    assert(String.as_str(qmsg.questions[0usize].name) == "api.example.com")
+    assert((qmsg.questions[0usize].qtype == TYPE_A) and (qmsg.questions[0usize].qclass == CLASS_IN))
+
+    // Valid compressed pointer name in a synthetic DNS packet.
+    // Header (12 bytes) + "example.com" at offset 12 + "www" + pointer 0xC0 0x0C at offset 25.
+    var comp_pkt = Vec.[u8].new()
+    for _ in 0usize..12usize {
+        Vec.push(inout comp_pkt, 0u8)
+    }
+    let base_wire = encode_name("example.com") catch |_| {
+        assert(false)
+        Vec.[u8].new()
+    }
+    Vec.extend_from_slice(inout comp_pkt, Vec.as_slice(base_wire))
+    let ptr_off = Vec.len(comp_pkt)
+    Vec.push(inout comp_pkt, 3u8)
+    Vec.extend_from_slice(inout comp_pkt, "www")
+    Vec.push(inout comp_pkt, 0xC0u8)
+    Vec.push(inout comp_pkt, 0x0Cu8)
+    let (decoded_comp, end_off) = decode_name(Vec.as_slice(comp_pkt), ptr_off) catch |_| {
+        assert(false)
+        (String.new(), 0usize)
+    }
+    assert(String.as_str(decoded_comp) == "www.example.com")
+    assert(end_off == (ptr_off + 6usize))
+
+    // Self-pointer compression loop (0xC0 0x0C at offset 12) must fail with CompressionLoop.
+    var loop_pkt = Vec.[u8].new()
+    for _ in 0usize..12usize {
+        Vec.push(inout loop_pkt, 0u8)
+    }
+    Vec.push(inout loop_pkt, 0xC0u8)
+    Vec.push(inout loop_pkt, 0x0Cu8)
+    var saw_loop = false
+    let _ = decode_name(Vec.as_slice(loop_pkt), 12usize) catch |e| {
+        match e {
+            .CompressionLoop => { saw_loop = true },
+            _ => {},
+        }
+        (String.new(), 0usize)
+    }
+    assert(saw_loop)
+
+    // Mutual two-node compression loop (12 -> 14 -> 12).
+    var loop2_pkt = Vec.[u8].new()
+    for _ in 0usize..12usize {
+        Vec.push(inout loop2_pkt, 0u8)
+    }
+    Vec.push(inout loop2_pkt, 0xC0u8)
+    Vec.push(inout loop2_pkt, 0x0Eu8)
+    Vec.push(inout loop2_pkt, 0xC0u8)
+    Vec.push(inout loop2_pkt, 0x0Cu8)
+    var saw_loop2 = false
+    let _ = decode_name(Vec.as_slice(loop2_pkt), 12usize) catch |e| {
+        match e {
+            .CompressionLoop => { saw_loop2 = true },
+            _ => {},
+        }
+        (String.new(), 0usize)
+    }
+    assert(saw_loop2)
+
+    // Label longer than 63 bytes fails with LabelTooLong.
+    var saw_label_long = false
+    let _ = encode_name("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.com") catch |e| {
+        match e {
+            .LabelTooLong => { saw_label_long = true },
+            _ => {},
+        }
+        Vec.[u8].new()
+    }
+    assert(saw_label_long)
+
+    // A, AAAA, TXT, and CNAME records round-trip cleanly.
+    var answers = Vec.[Record].new()
+    var a_data = Vec.[u8].new()
+    Vec.push(inout a_data, 127u8)
+    Vec.push(inout a_data, 0u8)
+    Vec.push(inout a_data, 0u8)
+    Vec.push(inout a_data, 1u8)
+    Vec.push(inout answers, Record.{
+        name: String.from_str("svc.local"),
+        rtype: TYPE_A,
+        rclass: CLASS_IN,
+        ttl: 60u32,
+        rdata: move a_data,
+    })
+
+    var aaaa_data = Vec.[u8].new()
+    for _ in 0usize..15usize {
+        Vec.push(inout aaaa_data, 0u8)
+    }
+    Vec.push(inout aaaa_data, 1u8)
+    Vec.push(inout answers, Record.{
+        name: String.from_str("svc.local"),
+        rtype: TYPE_AAAA,
+        rclass: CLASS_IN,
+        ttl: 60u32,
+        rdata: move aaaa_data,
+    })
+
+    var txt_data = Vec.[u8].new()
+    Vec.push(inout txt_data, 5u8)
+    Vec.extend_from_slice(inout txt_data, "hello")
+    Vec.push(inout txt_data, 6u8)
+    Vec.extend_from_slice(inout txt_data, "-stria")
+    Vec.push(inout answers, Record.{
+        name: String.from_str("svc.local"),
+        rtype: TYPE_TXT,
+        rclass: CLASS_IN,
+        ttl: 120u32,
+        rdata: move txt_data,
+    })
+
+    let cname_wire = encode_name("target.local") catch |_| {
+        assert(false)
+        Vec.[u8].new()
+    }
+    Vec.push(inout answers, Record.{
+        name: String.from_str("alias.local"),
+        rtype: TYPE_CNAME,
+        rclass: CLASS_IN,
+        ttl: 300u32,
+        rdata: move cname_wire,
+    })
+
+    let full_msg = Message.{
+        header: Header.{
+            id: 0x1122u16,
+            is_response: true,
+            opcode: 0u8,
+            authoritative: true,
+            truncated: false,
+            recursion_desired: true,
+            recursion_available: true,
+            rcode: RCode.NoError,
+            qd_count: 0u16,
+            an_count: 4u16,
+            ns_count: 0u16,
+            ar_count: 0u16,
+        },
+        questions: Vec.[Question].new(),
+        answers: move answers,
+        authorities: Vec.[Record].new(),
+        additionals: Vec.[Record].new(),
+    }
+    let full_wire = encode_message(in full_msg) catch |_| {
+        assert(false)
+        Vec.[u8].new()
+    }
+    let full_dec = decode_message(Vec.as_slice(full_wire)) catch |_| {
+        assert(false)
+        empty_dns_message()
+    }
+    assert(Vec.len(full_dec.answers) == 4usize)
+    match record_as_ipv4(in full_dec.answers[0usize]) {
+        .Some(ip) => assert((ip.a == 127u8) and (ip.d == 1u8)),
+        .None => assert(false),
+    }
+    assert((full_dec.answers[1usize].rtype == TYPE_AAAA) and (Vec.len(full_dec.answers[1usize].rdata) == 16usize))
+    let txt_val = record_as_txt(in full_dec.answers[2usize])
+    assert(String.as_str(txt_val) == "hello-stria")
+    let (cname_target, _) = decode_name(Vec.as_slice(full_dec.answers[3usize].rdata), 0usize) catch |_| {
+        assert(false)
+        (String.new(), 0usize)
+    }
+    assert(String.as_str(cname_target) == "target.local")
+
+    // Hermetic loopback UDP mock DNS server test.
+    var srv = udp.bind(addr.localhost(0u16)) catch |_| {
+        assert(false)
+        udp.UdpSocket.{ fd: -1 }
+    }
+    let srv_port = udp.local_port(in srv) catch |_| {
+        assert(false)
+        0u16
+    }
+    assert(srv_port > 0u16)
+
+    scope |sc| {
+        let server_task = Scope.spawn(inout sc, par || {
+            var sbuf = DnsUdpBuf.{ ..zeroed }
+            var sslice = Slice.as_mut(inout sbuf.bytes)
+            let (nr, peer) = udp.recv_from(in srv, inout sslice) catch |_| {
+                assert(false)
+                (0usize, addr.localhost(0u16))
+            }
+            let req = decode_message(Slice.sub(Slice.as_view(sbuf.bytes), 0usize, nr)) catch |_| {
+                assert(false)
+                empty_dns_message()
+            }
+            assert(req.header.id == 0x4242u16)
+            assert(Vec.len(req.questions) == 1usize)
+            assert(String.as_str(req.questions[0usize].name) == "service.local")
+
+            var r_qs = Vec.[Question].new()
+            Vec.push(inout r_qs, Question.{
+                name: String.from_str("service.local"),
+                qtype: TYPE_A,
+                qclass: CLASS_IN,
+            })
+            var r_ans = Vec.[Record].new()
+            var ip_bytes = Vec.[u8].new()
+            Vec.push(inout ip_bytes, 127u8)
+            Vec.push(inout ip_bytes, 0u8)
+            Vec.push(inout ip_bytes, 0u8)
+            Vec.push(inout ip_bytes, 42u8)
+            Vec.push(inout r_ans, Record.{
+                name: String.from_str("service.local"),
+                rtype: TYPE_A,
+                rclass: CLASS_IN,
+                ttl: 30u32,
+                rdata: move ip_bytes,
+            })
+            let reply = Message.{
+                header: Header.{
+                    id: req.header.id,
+                    is_response: true,
+                    opcode: 0u8,
+                    authoritative: true,
+                    truncated: false,
+                    recursion_desired: true,
+                    recursion_available: true,
+                    rcode: RCode.NoError,
+                    qd_count: 1u16,
+                    an_count: 1u16,
+                    ns_count: 0u16,
+                    ar_count: 0u16,
+                },
+                questions: move r_qs,
+                answers: move r_ans,
+                authorities: Vec.[Record].new(),
+                additionals: Vec.[Record].new(),
+            }
+            let reply_wire = encode_message(in reply) catch |_| {
+                assert(false)
+                Vec.[u8].new()
+            }
+            let _ = udp.send_to(in srv, Vec.as_slice(reply_wire), peer) catch |_| {
+                assert(false)
+                0usize
+            }
+        })
+
+        let client_resp = query_udp(addr.localhost(srv_port), 0x4242u16, "service.local", TYPE_A) catch |_| {
+            assert(false)
+            empty_dns_message()
+        }
+        assert(client_resp.header.id == 0x4242u16)
+        assert(client_resp.header.is_response)
+        assert(Vec.len(client_resp.answers) == 1usize)
+        match record_as_ipv4(in client_resp.answers[0usize]) {
+            .Some(ip) => assert((ip.a == 127u8) and (ip.b == 0u8) and (ip.c == 0u8) and (ip.d == 42u8)),
+            .None => assert(false),
+        }
+        Task.join(move server_task)
+    }
+
+    assert(udp.close(inout srv) == 0)
+
+    // Non-TXT record returns empty string from record_as_txt.
+    let non_txt = record_as_txt(in full_dec.answers[0usize])
+    assert(String.len(non_txt) == 0usize)
+
+    // Reserved label bits (0x40 and 0x80) fail with InvalidName.
+    let res40: [u8; 2] = [0x40u8, 0x00u8]
+    var saw_res40 = false
+    let _ = decode_name(Slice.as_view(res40), 0usize) catch |e| {
+        match e {
+            .InvalidName => { saw_res40 = true },
+            _ => {},
+        }
+        (String.new(), 0usize)
+    }
+    assert(saw_res40)
+
+    let res80: [u8; 2] = [0x80u8, 0x00u8]
+    var saw_res80 = false
+    let _ = decode_name(Slice.as_view(res80), 0usize) catch |e| {
+        match e {
+            .InvalidName => { saw_res80 = true },
+            _ => {},
+        }
+        (String.new(), 0usize)
+    }
+    assert(saw_res80)
+
+    // Decoded label containing '.' or control byte fails with InvalidName.
+    let dot_lbl: [u8; 5] = [3u8, 'a', '.', 'b', 0u8]
+    var saw_dot_lbl = false
+    let _ = decode_name(Slice.as_view(dot_lbl), 0usize) catch |e| {
+        match e {
+            .InvalidName => { saw_dot_lbl = true },
+            _ => {},
+        }
+        (String.new(), 0usize)
+    }
+    assert(saw_dot_lbl)
+
+    let ctl_lbl: [u8; 4] = [2u8, 'a', 0x0Au8, 0u8]
+    var saw_ctl_lbl = false
+    let _ = decode_name(Slice.as_view(ctl_lbl), 0usize) catch |e| {
+        match e {
+            .InvalidName => { saw_ctl_lbl = true },
+            _ => {},
+        }
+        (String.new(), 0usize)
+    }
+    assert(saw_ctl_lbl)
+
+    // Inflated answer count in header fails with TruncatedPacket.
+    let inflated_hdr: [u8; 12] = [
+        0x12u8, 0x34u8, 0x81u8, 0x80u8, 0x00u8, 0x00u8, 0x00u8, 0x64u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    ]
+    var saw_inflated = false
+    let _ = decode_message(Slice.as_view(inflated_hdr)) catch |e| {
+        match e {
+            .TruncatedPacket => { saw_inflated = true },
+            _ => {},
+        }
+        empty_dns_message()
+    }
+    assert(saw_inflated)
+
+    // Verify that query_udp ignores spoofed peer datagrams and rejects mismatched questions.
+    var srv2 = udp.bind(addr.localhost(0u16)) catch |_| {
+        assert(false)
+        udp.UdpSocket.{ fd: -1 }
+    }
+    var spoof = udp.bind(addr.localhost(0u16)) catch |_| {
+        assert(false)
+        udp.UdpSocket.{ fd: -1 }
+    }
+    let srv2_port = udp.local_port(in srv2) catch |_| {
+        assert(false)
+        0u16
+    }
+
+    scope |sc| {
+        let srv2_task = Scope.spawn(inout sc, par || {
+            var sbuf = DnsUdpBuf.{ ..zeroed }
+            var sslice = Slice.as_mut(inout sbuf.bytes)
+            let (nr, peer) = udp.recv_from(in srv2, inout sslice) catch |_| {
+                assert(false)
+                (0usize, addr.localhost(0u16))
+            }
+            let req = decode_message(Slice.sub(Slice.as_view(sbuf.bytes), 0usize, nr)) catch |_| {
+                assert(false)
+                empty_dns_message()
+            }
+            // First send a spoofed datagram from a different port, then the mismatched-question reply.
+            let _ = udp.send_to(in spoof, "spoofed", peer) catch |_| {
+                assert(false)
+                0usize
+            }
+            var bad_qs = Vec.[Question].new()
+            Vec.push(inout bad_qs, Question.{
+                name: String.from_str("evil.local"),
+                qtype: TYPE_A,
+                qclass: CLASS_IN,
+            })
+            let bad_reply = Message.{
+                header: Header.{
+                    id: req.header.id,
+                    is_response: true,
+                    opcode: 0u8,
+                    authoritative: true,
+                    truncated: false,
+                    recursion_desired: true,
+                    recursion_available: true,
+                    rcode: RCode.NoError,
+                    qd_count: 1u16,
+                    an_count: 0u16,
+                    ns_count: 0u16,
+                    ar_count: 0u16,
+                },
+                questions: move bad_qs,
+                answers: Vec.[Record].new(),
+                authorities: Vec.[Record].new(),
+                additionals: Vec.[Record].new(),
+            }
+            let bad_wire = encode_message(in bad_reply) catch |_| {
+                assert(false)
+                Vec.[u8].new()
+            }
+            let _ = udp.send_to(in srv2, Vec.as_slice(bad_wire), peer) catch |_| {
+                assert(false)
+                0usize
+            }
+        })
+
+        var saw_q_mismatch = false
+        let _ = query_udp(addr.localhost(srv2_port), 0x5566u16, "good.local", TYPE_A) catch |e| {
+            match e {
+                .ResponseMismatch => { saw_q_mismatch = true },
+                _ => {},
+            }
+            empty_dns_message()
+        }
+        assert(saw_q_mismatch)
+        Task.join(move srv2_task)
+    }
+    assert(udp.close(inout spoof) == 0)
+    assert(udp.close(inout srv2) == 0)
+}

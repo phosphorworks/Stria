@@ -1,0 +1,1063 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+module std/ws
+
+import std/encoding/base64 as base64
+import std/text/str as str
+import std/text/utf8 as utf8
+
+pub const OP_CONT: u8 = 0u8
+pub const OP_TEXT: u8 = 1u8
+pub const OP_BINARY: u8 = 2u8
+pub const OP_CLOSE: u8 = 8u8
+pub const OP_PING: u8 = 9u8
+pub const OP_PONG: u8 = 10u8
+
+const WS_GUID: Str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+const B64_STD: Str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+
+pub enum WsError {
+    InvalidOpcode,
+    InvalidControlFrame,
+    InvalidMask,
+    InvalidUtf8,
+    TruncatedFrame,
+    PayloadTooLarge,
+    InvalidHandshake,
+}
+
+pub struct Frame {
+    fin: bool,
+    opcode: u8,
+    masked: bool,
+    mask_key: [u8; 4],
+    payload: Vec[u8],
+}
+
+pub struct DecodedFrame {
+    frame: Frame,
+    consumed: usize,
+}
+
+@flat
+struct Sha1State {
+    h: [u32; 5],
+    buf: [u8; 64],
+    buf_len: usize,
+    total_bytes: u64,
+}
+
+@flat
+struct Sha1Schedule {
+    w: [u32; 80],
+}
+
+@flat
+struct Sha1Digest {
+    bytes: [u8; 20],
+}
+
+@flat
+struct AcceptBuf28 {
+    bytes: [u8; 28],
+}
+
+fn rotl32(x: u32, n: u32) -> u32 {
+    (x << n) | (x >> (32u32 - n))
+}
+
+fn sha1_read_be_u32(block: [u8; 64], off: usize) -> u32 {
+    (u32.from(block[off]) << 24u32) |
+    (u32.from(block[off + 1usize]) << 16u32) |
+    (u32.from(block[off + 2usize]) << 8u32) |
+    u32.from(block[off + 3usize])
+}
+
+fn sha1_compress(inout st: Sha1State, block: [u8; 64]) {
+    var sched = Sha1Schedule.{ ..zeroed }
+    for i in 0usize..16usize {
+        sched.w[i] = sha1_read_be_u32(block, i * 4usize)
+    }
+    for i in 16usize..80usize {
+        let x = sched.w[i - 3usize] ^ sched.w[i - 8usize] ^ sched.w[i - 14usize] ^ sched.w[i - 16usize]
+        sched.w[i] = rotl32(x, 1u32)
+    }
+
+    var a = st.h[0usize]
+    var b = st.h[1usize]
+    var c = st.h[2usize]
+    var d = st.h[3usize]
+    var e = st.h[4usize]
+
+    for i in 0usize..80usize {
+        var f: u32 = 0u32
+        var k: u32 = 0u32
+        if i < 20usize {
+            f = (b & c) | ((~b) & d)
+            k = 0x5A827999u32
+        } else if i < 40usize {
+            f = b ^ c ^ d
+            k = 0x6ED9EBA1u32
+        } else if i < 60usize {
+            f = (b & c) | (b & d) | (c & d)
+            k = 0x8F1BBCDCu32
+        } else {
+            f = b ^ c ^ d
+            k = 0xCA62C1D6u32
+        }
+        let temp = rotl32(a, 5u32) +% f +% e +% k +% sched.w[i]
+        e = d
+        d = c
+        c = rotl32(b, 30u32)
+        b = a
+        a = temp
+    }
+
+    st.h[0usize] = st.h[0usize] +% a
+    st.h[1usize] = st.h[1usize] +% b
+    st.h[2usize] = st.h[2usize] +% c
+    st.h[3usize] = st.h[3usize] +% d
+    st.h[4usize] = st.h[4usize] +% e
+}
+
+fn sha1_new() -> Sha1State {
+    var st = Sha1State.{ ..zeroed }
+    st.h[0usize] = 0x67452301u32
+    st.h[1usize] = 0xEFCDAB89u32
+    st.h[2usize] = 0x98BADCFEu32
+    st.h[3usize] = 0x10325476u32
+    st.h[4usize] = 0xC3D2E1F0u32
+    st
+}
+
+fn sha1_update(inout st: Sha1State, data: view [u8]) {
+    let n = Slice.len(data)
+    st.total_bytes = st.total_bytes +% u64.from(n)
+    var pos: usize = 0usize
+    loop {
+        if pos >= n {
+            break
+        }
+        let space = 64usize - st.buf_len
+        let rem = n - pos
+        let take = if rem < space { rem } else { space }
+        for i in 0usize..take {
+            st.buf[st.buf_len + i] = data[pos + i]
+        }
+        st.buf_len = st.buf_len + take
+        pos = pos + take
+        if st.buf_len == 64usize {
+            let block = st.buf
+            sha1_compress(inout st, block)
+            st.buf_len = 0usize
+        }
+    }
+}
+
+fn sha1_finish(inout st: Sha1State) -> [u8; 20] {
+    var cur = st
+    let bit_len = cur.total_bytes *% 8u64
+    cur.buf[cur.buf_len] = 0x80u8
+    cur.buf_len = cur.buf_len + 1usize
+
+    if cur.buf_len > 56usize {
+        for i in cur.buf_len..64usize {
+            cur.buf[i] = 0u8
+        }
+        let block = cur.buf
+        sha1_compress(inout cur, block)
+        cur.buf_len = 0usize
+    }
+
+    for i in cur.buf_len..56usize {
+        cur.buf[i] = 0u8
+    }
+    for i in 0usize..8usize {
+        let shift = u64.from((7usize - i) * 8usize)
+        cur.buf[56usize + i] = u8.trunc((bit_len >> shift) & 0xFFu64)
+    }
+    let final_block = cur.buf
+    sha1_compress(inout cur, final_block)
+
+    var out = Sha1Digest.{ ..zeroed }
+    for i in 0usize..5usize {
+        let w = cur.h[i]
+        out.bytes[i * 4usize] = u8.trunc((w >> 24u32) & 0xFFu32)
+        out.bytes[(i * 4usize) + 1usize] = u8.trunc((w >> 16u32) & 0xFFu32)
+        out.bytes[(i * 4usize) + 2usize] = u8.trunc((w >> 8u32) & 0xFFu32)
+        out.bytes[(i * 4usize) + 3usize] = u8.trunc(w & 0xFFu32)
+    }
+    out.bytes
+}
+
+fn sha1_accept_digest(client_key: Str) -> [u8; 20] {
+    var st = sha1_new()
+    sha1_update(inout st, client_key)
+    sha1_update(inout st, WS_GUID)
+    sha1_finish(inout st)
+}
+
+fn encode_accept_28(digest: [u8; 20]) -> AcceptBuf28 {
+    var out = AcceptBuf28.{ ..zeroed }
+    var o: usize = 0usize
+    var i: usize = 0usize
+    loop {
+        if i >= 18usize {
+            break
+        }
+        let t = (u32.from(digest[i]) << 16u32) | (u32.from(digest[i + 1usize]) << 8u32) | u32.from(digest[i + 2usize])
+        out.bytes[o] = B64_STD[usize.from((t >> 18u32) & 0x3Fu32)]
+        out.bytes[o + 1usize] = B64_STD[usize.from((t >> 12u32) & 0x3Fu32)]
+        out.bytes[o + 2usize] = B64_STD[usize.from((t >> 6u32) & 0x3Fu32)]
+        out.bytes[o + 3usize] = B64_STD[usize.from(t & 0x3Fu32)]
+        i = i + 3usize
+        o = o + 4usize
+    }
+    let b0 = u32.from(digest[18usize])
+    let b1 = u32.from(digest[19usize])
+    out.bytes[24usize] = B64_STD[usize.from((b0 >> 2u32) & 0x3Fu32)]
+    out.bytes[25usize] = B64_STD[usize.from(((b0 & 0x03u32) << 4u32) | (b1 >> 4u32))]
+    out.bytes[26usize] = B64_STD[usize.from((b1 & 0x0Fu32) << 2u32)]
+    out.bytes[27usize] = '='
+    out
+}
+
+// Computes the RFC 6455 Sec-WebSocket-Accept header value from client_key.
+pub fn compute_accept_key(client_key: Str) -> String needs Alloc {
+    let digest = sha1_accept_digest(client_key)
+    base64.encode(Slice.as_view(digest))
+}
+
+fn validate_handshake_token_str(s: Str) fails WsError {
+    let n = Slice.len(s)
+    if n == 0usize {
+        fail WsError.InvalidHandshake
+    }
+    for i in 0usize..n {
+        let b = s[i]
+        if (b < 0x21u8) or (b >= 0x7Fu8) {
+            fail WsError.InvalidHandshake
+        }
+    }
+}
+
+fn validate_client_key(client_key: Str) needs Alloc fails WsError {
+    validate_handshake_token_str(client_key)?
+    let decoded = base64.decode(client_key) catch |_| {
+        fail WsError.InvalidHandshake
+    }
+    if Vec.len(decoded) != 16usize {
+        fail WsError.InvalidHandshake
+    }
+}
+
+// Builds an RFC 6455 HTTP/1.1 WebSocket client upgrade request after strict input validation.
+pub fn build_handshake_request(host: Str, path: Str, key: Str) -> String needs Alloc fails WsError {
+    validate_handshake_token_str(host)?
+    validate_handshake_token_str(path)?
+    if path[0usize] != '/' {
+        fail WsError.InvalidHandshake
+    }
+    validate_client_key(key)?
+    var out = String.with_capacity(160usize + Slice.len(host) + Slice.len(path) + Slice.len(key))
+    String.push_str(inout out, "GET ")
+    String.push_str(inout out, path)
+    String.push_str(inout out, " HTTP/1.1\r\nHost: ")
+    String.push_str(inout out, host)
+    String.push_str(inout out, "\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: ")
+    String.push_str(inout out, key)
+    String.push_str(inout out, "\r\nSec-WebSocket-Version: 13\r\n\r\n")
+    move out
+}
+
+// Builds an RFC 6455 HTTP/1.1 101 Switching Protocols server handshake response.
+pub fn build_handshake_response(client_key: Str) -> String needs Alloc fails WsError {
+    validate_client_key(client_key)?
+    let accept = compute_accept_key(client_key)
+    var out = String.with_capacity(160usize)
+    String.push_str(inout out, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ")
+    String.push_str(inout out, String.as_str(accept))
+    String.push_str(inout out, "\r\n\r\n")
+    move out
+}
+
+fn trim_ows(s: Str) -> Str {
+    let n = Slice.len(s)
+    var start: usize = 0usize
+    loop {
+        if (start >= n) or ((s[start] != ' ') and (s[start] != '\t')) {
+            break
+        }
+        start = start + 1usize
+    }
+    var end = n
+    loop {
+        if (end <= start) or ((s[end - 1usize] != ' ') and (s[end - 1usize] != '\t')) {
+            break
+        }
+        end = end - 1usize
+    }
+    Slice.sub(s, start, end)
+}
+
+fn token_list_contains_ci(s: Str, target: Str) -> bool {
+    let n = Slice.len(s)
+    var pos: usize = 0usize
+    loop {
+        if pos >= n {
+            break
+        }
+        var end = pos
+        loop {
+            if (end >= n) or (s[end] == ',') {
+                break
+            }
+            end = end + 1usize
+        }
+        let tok = trim_ows(Slice.sub(s, pos, end))
+        if str.eq_ignore_ascii_case(tok, target) {
+            return true
+        }
+        if end >= n {
+            break
+        }
+        pos = end + 1usize
+    }
+    false
+}
+
+fn has_crlf_or_nul(s: Str) -> bool {
+    let n = Slice.len(s)
+    for i in 0usize..n {
+        let b = s[i]
+        if (b == '\r') or (b == '\n') or (b == 0u8) {
+            return true
+        }
+    }
+    false
+}
+
+fn is_http_tchar(b: u8) -> bool {
+    if ((b >= '0') and (b <= '9')) or ((b >= 'A') and (b <= 'Z')) or ((b >= 'a') and (b <= 'z')) {
+        return true
+    }
+    (b == '!') or (b == '#') or (b == '$') or (b == '%') or (b == '&') or
+        (b == '\'') or (b == '*') or (b == '+') or (b == '-') or (b == '.') or
+        (b == '^') or (b == '_') or (b == '`') or (b == '|') or (b == '~')
+}
+
+fn is_valid_http_header_name(name: Str) -> bool {
+    let n = Slice.len(name)
+    if n == 0usize {
+        return false
+    }
+    for i in 0usize..n {
+        if !is_http_tchar(name[i]) {
+            return false
+        }
+    }
+    true
+}
+
+fn is_valid_http_header_value(val: Str) -> bool {
+    let n = Slice.len(val)
+    for i in 0usize..n {
+        let b = val[i]
+        if ((b < 0x20u8) and (b != '\t')) or (b == 0x7Fu8) {
+            return false
+        }
+    }
+    true
+}
+
+// Verifies an RFC 6455 server 101 handshake response against client_key without allocating.
+pub fn verify_handshake_response(resp_raw: Str, client_key: Str) -> bool {
+    let hdr_end = match str.find(resp_raw, "\r\n\r\n") {
+        .Some(idx) => idx,
+        .None => {
+            return false
+        }
+    }
+    let first_crlf = match str.find(Slice.sub(resp_raw, 0usize, hdr_end + 2usize), "\r\n") {
+        .Some(idx) => idx,
+        .None => {
+            return false
+        }
+    }
+    let status_line = Slice.sub(resp_raw, 0usize, first_crlf)
+    if has_crlf_or_nul(status_line) {
+        return false
+    }
+    if (!str.starts_with(status_line, "HTTP/1.1 101 ")) and (status_line != "HTTP/1.1 101") {
+        return false
+    }
+
+    let expected_buf = encode_accept_28(sha1_accept_digest(client_key))
+    let expected = Slice.as_view(expected_buf.bytes)
+
+    var saw_upgrade = false
+    var saw_connection = false
+    var saw_accept = false
+    var pos = first_crlf + 2usize
+
+    loop {
+        if pos >= hdr_end {
+            break
+        }
+        let rem = Slice.sub(resp_raw, pos, hdr_end)
+        let line_len = match str.find(rem, "\r\n") {
+            .Some(rel) => rel,
+            .None => Slice.len(rem),
+        }
+        let line = Slice.sub(resp_raw, pos, pos + line_len)
+        if has_crlf_or_nul(line) {
+            return false
+        }
+        var colon: usize = Slice.len(line)
+        for i in 0usize..Slice.len(line) {
+            if line[i] == ':' {
+                colon = i
+                break
+            }
+        }
+        if colon == Slice.len(line) {
+            return false
+        }
+        let name = Slice.sub(line, 0usize, colon)
+        if !is_valid_http_header_name(name) {
+            return false
+        }
+        let val = trim_ows(Slice.sub(line, colon + 1usize, Slice.len(line)))
+        if !is_valid_http_header_value(val) {
+            return false
+        }
+        if str.eq_ignore_ascii_case(name, "Upgrade") {
+            if !str.eq_ignore_ascii_case(val, "websocket") {
+                return false
+            }
+            saw_upgrade = true
+        } else if str.eq_ignore_ascii_case(name, "Connection") {
+            if token_list_contains_ci(val, "upgrade") {
+                saw_connection = true
+            }
+        } else if str.eq_ignore_ascii_case(name, "Sec-WebSocket-Accept") {
+            if saw_accept or (val != expected) {
+                return false
+            }
+            saw_accept = true
+        }
+        if (pos + line_len) >= hdr_end {
+            break
+        }
+        pos = pos + line_len + 2usize
+    }
+
+    saw_upgrade and saw_connection and saw_accept
+}
+
+fn is_valid_opcode(op: u8) -> bool {
+    (op == OP_CONT) or (op == OP_TEXT) or (op == OP_BINARY) or (op == OP_CLOSE) or (op == OP_PING) or (op == OP_PONG)
+}
+
+fn is_control_opcode(op: u8) -> bool {
+    (op & 0x08u8) != 0u8
+}
+
+// Encodes a WebSocket frame into RFC 6455 binary wire format with optional XOR masking.
+pub fn encode_frame(in f: Frame) -> Vec[u8] needs Alloc fails WsError {
+    if !is_valid_opcode(f.opcode) {
+        fail WsError.InvalidOpcode
+    }
+    let plen = Vec.len(f.payload)
+    if is_control_opcode(f.opcode) {
+        if (!f.fin) or (plen > 125usize) {
+            fail WsError.InvalidControlFrame
+        }
+    }
+    if (f.opcode == OP_CLOSE) and (plen == 1usize) {
+        fail WsError.InvalidControlFrame
+    }
+
+    let plen_u64 = u64.from(plen)
+    if (plen_u64 & 0x8000000000000000u64) != 0u64 {
+        fail WsError.PayloadTooLarge
+    }
+
+    var out = Vec.[u8].with_capacity(plen + 14usize)
+    let b0 = (if f.fin { 0x80u8 } else { 0u8 }) | (f.opcode & 0x0Fu8)
+    Vec.push(inout out, b0)
+
+    let mask_bit = if f.masked { 0x80u8 } else { 0u8 }
+    if plen <= 125usize {
+        Vec.push(inout out, mask_bit | u8.trunc(plen))
+    } else if plen <= 65535usize {
+        Vec.push(inout out, mask_bit | 126u8)
+        Vec.push(inout out, u8.trunc((plen >> 8usize) & 0xFFusize))
+        Vec.push(inout out, u8.trunc(plen & 0xFFusize))
+    } else {
+        Vec.push(inout out, mask_bit | 127u8)
+        for i in 0usize..8usize {
+            let shift = u64.from((7usize - i) * 8usize)
+            Vec.push(inout out, u8.trunc((plen_u64 >> shift) & 0xFFu64))
+        }
+    }
+
+    if f.masked {
+        for i in 0usize..4usize {
+            Vec.push(inout out, f.mask_key[i])
+        }
+        for i in 0usize..plen {
+            Vec.push(inout out, f.payload[i] ^ f.mask_key[i & 3usize])
+        }
+    } else if plen > 0usize {
+        Vec.extend_from_slice(inout out, Vec.as_slice(f.payload))
+    }
+    move out
+}
+
+fn is_valid_close_code(code: u16) -> bool {
+    ((code >= 1000u16) and (code <= 1003u16)) or
+        ((code >= 1007u16) and (code <= 1014u16)) or
+        ((code >= 3000u16) and (code <= 4999u16))
+}
+
+fn decode_frame_impl(
+    data: view [u8],
+    max_payload: usize,
+    enforce_mask: bool,
+    require_masked: bool,
+) -> DecodedFrame needs Alloc fails WsError {
+    let n = Slice.len(data)
+    if n < 2usize {
+        fail WsError.TruncatedFrame
+    }
+    let b0 = data[0usize]
+    let b1 = data[1usize]
+    if (b0 & 0x70u8) != 0u8 {
+        fail WsError.InvalidOpcode
+    }
+    let fin = (b0 & 0x80u8) != 0u8
+    let opcode = b0 & 0x0Fu8
+    if !is_valid_opcode(opcode) {
+        fail WsError.InvalidOpcode
+    }
+    let masked = (b1 & 0x80u8) != 0u8
+    if enforce_mask and (masked != require_masked) {
+        fail WsError.InvalidMask
+    }
+    let len7 = b1 & 0x7Fu8
+
+    var pos: usize = 2usize
+    var plen_u64: u64 = 0u64
+    if len7 <= 125u8 {
+        plen_u64 = u64.from(len7)
+    } else if len7 == 126u8 {
+        if (pos + 2usize) > n {
+            fail WsError.TruncatedFrame
+        }
+        plen_u64 = (u64.from(data[pos]) << 8u64) | u64.from(data[pos + 1usize])
+        if plen_u64 < 126u64 {
+            fail WsError.InvalidControlFrame
+        }
+        pos = pos + 2usize
+    } else {
+        if (pos + 8usize) > n {
+            fail WsError.TruncatedFrame
+        }
+        if (data[pos] & 0x80u8) != 0u8 {
+            fail WsError.PayloadTooLarge
+        }
+        for i in 0usize..8usize {
+            plen_u64 = (plen_u64 << 8u64) | u64.from(data[pos + i])
+        }
+        if plen_u64 < 65536u64 {
+            fail WsError.InvalidControlFrame
+        }
+        pos = pos + 8usize
+    }
+
+    if is_control_opcode(opcode) {
+        if (!fin) or (plen_u64 > 125u64) {
+            fail WsError.InvalidControlFrame
+        }
+    }
+    if (opcode == OP_CLOSE) and (plen_u64 == 1u64) {
+        fail WsError.InvalidControlFrame
+    }
+    if plen_u64 > u64.from(max_payload) {
+        fail WsError.PayloadTooLarge
+    }
+
+    let plen = usize.trunc(plen_u64)
+    var mask_key: [u8; 4] = [0u8, 0u8, 0u8, 0u8]
+    if masked {
+        if (pos + 4usize) > n {
+            fail WsError.TruncatedFrame
+        }
+        for i in 0usize..4usize {
+            mask_key[i] = data[pos + i]
+        }
+        pos = pos + 4usize
+    }
+
+    if plen > (n - pos) {
+        fail WsError.TruncatedFrame
+    }
+
+    var payload = Vec.[u8].with_capacity(plen)
+    if masked {
+        for i in 0usize..plen {
+            Vec.push(inout payload, data[pos + i] ^ mask_key[i & 3usize])
+        }
+    } else if plen > 0usize {
+        Vec.extend_from_slice(inout payload, Slice.sub(data, pos, pos + plen))
+    }
+
+    if (opcode == OP_TEXT) and fin {
+        if !utf8.is_valid_utf8(Vec.as_slice(payload)) {
+            fail WsError.InvalidUtf8
+        }
+    }
+    if (opcode == OP_CLOSE) and (plen >= 2usize) {
+        let code = (u16.from(payload[0usize]) << 8u16) | u16.from(payload[1usize])
+        if !is_valid_close_code(code) {
+            fail WsError.InvalidControlFrame
+        }
+        let reason = Slice.sub(Vec.as_slice(payload), 2usize, plen)
+        if !utf8.is_valid_utf8(reason) {
+            fail WsError.InvalidUtf8
+        }
+    }
+
+    DecodedFrame.{
+        frame: Frame.{
+            fin: fin,
+            opcode: opcode,
+            masked: masked,
+            mask_key: mask_key,
+            payload: move payload,
+        },
+        consumed: pos + plen,
+    }
+}
+
+// Decodes one RFC 6455 WebSocket frame from data, validating RSV bits, control limits, length, close codes, and UTF-8.
+pub fn decode_frame(data: view [u8], max_payload: usize) -> DecodedFrame needs Alloc fails WsError {
+    decode_frame_impl(data, max_payload, false, false)?
+}
+
+// Decodes one WebSocket frame while enforcing the RFC 6455 masking bit requirement.
+pub fn decode_frame_with_mask(
+    data: view [u8],
+    max_payload: usize,
+    require_masked: bool,
+) -> DecodedFrame needs Alloc fails WsError {
+    decode_frame_impl(data, max_payload, true, require_masked)?
+}
+
+// Decodes a client-to-server WebSocket frame that must be masked per RFC 6455 section 5.1.
+pub fn decode_client_frame(data: view [u8], max_payload: usize) -> DecodedFrame needs Alloc fails WsError {
+    decode_frame_impl(data, max_payload, true, true)?
+}
+
+// Decodes a server-to-client WebSocket frame that must be unmasked per RFC 6455 section 5.1.
+pub fn decode_server_frame(data: view [u8], max_payload: usize) -> DecodedFrame needs Alloc fails WsError {
+    decode_frame_impl(data, max_payload, true, false)?
+}
+
+// Returns the frame payload as a validated UTF-8 string slice.
+pub fn payload_as_str(in f: Frame) -> Str fails WsError {
+    let s = Vec.as_slice(f.payload)
+    if !utf8.is_valid_utf8(s) {
+        fail WsError.InvalidUtf8
+    }
+    s
+}
+
+// Extracts the big-endian 16-bit status code from a close frame, or None when absent.
+pub fn close_code(in f: Frame) -> Option[u16] {
+    if (f.opcode != OP_CLOSE) or (Vec.len(f.payload) < 2usize) {
+        return Option.[u16].None
+    }
+    Option.[u16].Some((u16.from(f.payload[0usize]) << 8u16) | u16.from(f.payload[1usize]))
+}
+
+// Constructs a final UTF-8 text WebSocket frame.
+pub fn text_frame(text: Str, masked: bool, mask_key: [u8; 4]) -> Frame needs Alloc {
+    var payload = Vec.[u8].with_capacity(Slice.len(text))
+    Vec.extend_from_slice(inout payload, text)
+    Frame.{
+        fin: true,
+        opcode: OP_TEXT,
+        masked: masked,
+        mask_key: mask_key,
+        payload: move payload,
+    }
+}
+
+// Constructs a final binary WebSocket frame.
+pub fn binary_frame(data: view [u8], masked: bool, mask_key: [u8; 4]) -> Frame needs Alloc {
+    var payload = Vec.[u8].with_capacity(Slice.len(data))
+    Vec.extend_from_slice(inout payload, data)
+    Frame.{
+        fin: true,
+        opcode: OP_BINARY,
+        masked: masked,
+        mask_key: mask_key,
+        payload: move payload,
+    }
+}
+
+// Constructs a WebSocket ping control frame.
+pub fn ping_frame(data: view [u8], masked: bool, mask_key: [u8; 4]) -> Frame needs Alloc {
+    var payload = Vec.[u8].with_capacity(Slice.len(data))
+    Vec.extend_from_slice(inout payload, data)
+    Frame.{
+        fin: true,
+        opcode: OP_PING,
+        masked: masked,
+        mask_key: mask_key,
+        payload: move payload,
+    }
+}
+
+// Constructs a WebSocket pong control frame.
+pub fn pong_frame(data: view [u8], masked: bool, mask_key: [u8; 4]) -> Frame needs Alloc {
+    var payload = Vec.[u8].with_capacity(Slice.len(data))
+    Vec.extend_from_slice(inout payload, data)
+    Frame.{
+        fin: true,
+        opcode: OP_PONG,
+        masked: masked,
+        mask_key: mask_key,
+        payload: move payload,
+    }
+}
+
+// Constructs an unmasked WebSocket close frame with a 16-bit status code and UTF-8 reason.
+pub fn close_frame(code: u16, reason: Str) -> Frame needs Alloc {
+    var payload = Vec.[u8].with_capacity(2usize + Slice.len(reason))
+    Vec.push(inout payload, u8.trunc((code >> 8u16) & 0xFFu16))
+    Vec.push(inout payload, u8.trunc(code & 0xFFu16))
+    Vec.extend_from_slice(inout payload, reason)
+    Frame.{
+        fin: true,
+        opcode: OP_CLOSE,
+        masked: false,
+        mask_key: [0u8, 0u8, 0u8, 0u8],
+        payload: move payload,
+    }
+}
+
+fn empty_decoded() -> DecodedFrame {
+    DecodedFrame.{
+        frame: Frame.{
+            fin: false,
+            opcode: 0u8,
+            masked: false,
+            mask_key: [0u8, 0u8, 0u8, 0u8],
+            payload: Vec.[u8].new(),
+        },
+        consumed: 0usize,
+    }
+}
+
+test "websocket rfc6455 accept key handshake masking lengths control limits and close codes" {
+    // RFC 6455 Section 1.3 official Sec-WebSocket-Accept test vector.
+    let key: Str = "dGhlIHNhbXBsZSBub25jZQ=="
+    let accept = compute_accept_key(key)
+    assert(String.as_str(accept) == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=")
+
+    let req = build_handshake_request("server.example.com", "/chat", key) catch |_| {
+        assert(false)
+        String.new()
+    }
+    assert(str.contains(String.as_str(req), "GET /chat HTTP/1.1\r\n"))
+    assert(str.contains(String.as_str(req), "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ=="))
+    assert(str.contains(String.as_str(req), "Sec-WebSocket-Version: 13"))
+
+    let resp = build_handshake_response(key) catch |_| {
+        assert(false)
+        String.new()
+    }
+    assert(verify_handshake_response(String.as_str(resp), key))
+    assert(!verify_handshake_response(String.as_str(resp), "AAAAAAAAAAAAAAAAAAAAAA=="))
+
+    // Handshake CRLF injection, bad path, invalid client_key, and malformed response rejections.
+    var saw_req_inj = false
+    let _ = build_handshake_request("host\r\nX-Evil: 1", "/chat", key) catch |e| {
+        match e {
+            .InvalidHandshake => { saw_req_inj = true },
+            _ => {},
+        }
+        String.new()
+    }
+    assert(saw_req_inj)
+
+    var saw_bad_path = false
+    let _ = build_handshake_request("server.example.com", "chat", key) catch |e| {
+        match e {
+            .InvalidHandshake => { saw_bad_path = true },
+            _ => {},
+        }
+        String.new()
+    }
+    assert(saw_bad_path)
+
+    var saw_bad_req_key = false
+    let _ = build_handshake_request("server.example.com", "/chat", "Zm9v") catch |e| {
+        match e {
+            .InvalidHandshake => { saw_bad_req_key = true },
+            _ => {},
+        }
+        String.new()
+    }
+    assert(saw_bad_req_key)
+
+    var saw_bad_key = false
+    let _ = build_handshake_response("Zm9v") catch |e| {
+        match e {
+            .InvalidHandshake => { saw_bad_key = true },
+            _ => {},
+        }
+        String.new()
+    }
+    assert(saw_bad_key)
+
+    assert(!verify_handshake_response(
+        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: h2c\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n",
+        key,
+    ))
+    assert(!verify_handshake_response(
+        "HTTP/1.1 101 Switching Protocols\r\nBad Header: 1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n",
+        key,
+    ))
+
+    // Unmasked text frame round-trip and RFC 6455 masking enforcement.
+    let zero_mask: [u8; 4] = [0u8, 0u8, 0u8, 0u8]
+    let f_txt = text_frame("Hello, WebSocket!", false, zero_mask)
+    let w_txt = encode_frame(in f_txt) catch |_| {
+        assert(false)
+        Vec.[u8].new()
+    }
+    let d_txt = decode_server_frame(Vec.as_slice(w_txt), 1024usize) catch |_| {
+        assert(false)
+        empty_decoded()
+    }
+    assert(d_txt.consumed == Vec.len(w_txt))
+    assert(d_txt.frame.fin and (d_txt.frame.opcode == OP_TEXT) and (!d_txt.frame.masked))
+    let txt_s = payload_as_str(in d_txt.frame) catch |_| {
+        assert(false)
+        ""
+    }
+    assert(txt_s == "Hello, WebSocket!")
+
+    var saw_unmasked_client = false
+    let _ = decode_client_frame(Vec.as_slice(w_txt), 1024usize) catch |e| {
+        match e {
+            .InvalidMask => { saw_unmasked_client = true },
+            _ => {},
+        }
+        empty_decoded()
+    }
+    assert(saw_unmasked_client)
+
+    // Masked text frame matches RFC 6455 Section 5.7 example ("Hello" with mask 37 fa 21 3d).
+    let rfc_mask: [u8; 4] = [0x37u8, 0xFAu8, 0x21u8, 0x3Du8]
+    let f_masked = text_frame("Hello", true, rfc_mask)
+    let w_masked = encode_frame(in f_masked) catch |_| {
+        assert(false)
+        Vec.[u8].new()
+    }
+    let expected_masked: [u8; 11] = [
+        0x81u8, 0x85u8, 0x37u8, 0xFAu8, 0x21u8, 0x3Du8, 0x7Fu8, 0x9Fu8, 0x4Du8, 0x51u8, 0x58u8,
+    ]
+    assert(Vec.as_slice(w_masked) == Slice.as_view(expected_masked))
+    let d_masked = decode_client_frame(Vec.as_slice(w_masked), 1024usize) catch |_| {
+        assert(false)
+        empty_decoded()
+    }
+    assert(d_masked.frame.masked and (Vec.as_slice(d_masked.frame.payload) == "Hello"))
+
+    var saw_masked_server = false
+    let _ = decode_server_frame(Vec.as_slice(w_masked), 1024usize) catch |e| {
+        match e {
+            .InvalidMask => { saw_masked_server = true },
+            _ => {},
+        }
+        empty_decoded()
+    }
+    assert(saw_masked_server)
+
+    // 16-bit extended payload length (126 bytes).
+    var buf126 = Vec.[u8].with_capacity(126usize)
+    for i in 0usize..126usize {
+        Vec.push(inout buf126, u8.trunc(i & 0xFFusize))
+    }
+    let f126 = binary_frame(Vec.as_slice(buf126), true, [0x12u8, 0x34u8, 0x56u8, 0x78u8])
+    let w126 = encode_frame(in f126) catch |_| {
+        assert(false)
+        Vec.[u8].new()
+    }
+    assert((w126[1usize] & 0x7Fu8) == 126u8)
+    let d126 = decode_frame(Vec.as_slice(w126), 1024usize) catch |_| {
+        assert(false)
+        empty_decoded()
+    }
+    assert(Vec.len(d126.frame.payload) == 126usize)
+    assert(Vec.as_slice(d126.frame.payload) == Vec.as_slice(buf126))
+
+    // 64-bit extended payload length (65536 bytes).
+    var buf64k = Vec.[u8].with_capacity(65536usize)
+    for i in 0usize..65536usize {
+        Vec.push(inout buf64k, u8.trunc((i * 7usize) & 0xFFusize))
+    }
+    let f64k = binary_frame(Vec.as_slice(buf64k), false, zero_mask)
+    let w64k = encode_frame(in f64k) catch |_| {
+        assert(false)
+        Vec.[u8].new()
+    }
+    assert((w64k[1usize] & 0x7Fu8) == 127u8)
+    let d64k = decode_frame(Vec.as_slice(w64k), 70000usize) catch |_| {
+        assert(false)
+        empty_decoded()
+    }
+    assert(Vec.len(d64k.frame.payload) == 65536usize)
+    assert((d64k.frame.payload[0usize] == 0u8) and (d64k.frame.payload[65535usize] == u8.trunc((65535usize * 7usize) & 0xFFusize)))
+
+    // PayloadTooLarge, RSV bits, unknown opcode, non-minimal length, 64-bit MSB-set, and 1-byte close rejections.
+    var saw_too_large = false
+    let _ = decode_frame(Vec.as_slice(w126), 100usize) catch |e| {
+        match e {
+            .PayloadTooLarge => { saw_too_large = true },
+            _ => {},
+        }
+        empty_decoded()
+    }
+    assert(saw_too_large)
+
+    let bad_rsv: [u8; 2] = [0xC1u8, 0x00u8]
+    var saw_rsv = false
+    let _ = decode_frame(Slice.as_view(bad_rsv), 1024usize) catch |e| {
+        match e {
+            .InvalidOpcode => { saw_rsv = true },
+            _ => {},
+        }
+        empty_decoded()
+    }
+    assert(saw_rsv)
+
+    let bad_op: [u8; 2] = [0x83u8, 0x00u8]
+    var saw_bad_op = false
+    let _ = decode_frame(Slice.as_view(bad_op), 1024usize) catch |e| {
+        match e {
+            .InvalidOpcode => { saw_bad_op = true },
+            _ => {},
+        }
+        empty_decoded()
+    }
+    assert(saw_bad_op)
+
+    let non_min16: [u8; 4] = [0x82u8, 126u8, 0x00u8, 100u8]
+    var saw_non_min = false
+    let _ = decode_frame(Slice.as_view(non_min16), 1024usize) catch |e| {
+        match e {
+            .InvalidControlFrame => { saw_non_min = true },
+            _ => {},
+        }
+        empty_decoded()
+    }
+    assert(saw_non_min)
+
+    let msb64: [u8; 10] = [0x82u8, 127u8, 0x80u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    var saw_msb64 = false
+    let _ = decode_frame(Slice.as_view(msb64), 1024usize) catch |e| {
+        match e {
+            .PayloadTooLarge => { saw_msb64 = true },
+            _ => {},
+        }
+        empty_decoded()
+    }
+    assert(saw_msb64)
+
+    let close_1b: [u8; 3] = [0x88u8, 0x01u8, 0x00u8]
+    var saw_close_1b = false
+    let _ = decode_frame(Slice.as_view(close_1b), 1024usize) catch |e| {
+        match e {
+            .InvalidControlFrame => { saw_close_1b = true },
+            _ => {},
+        }
+        empty_decoded()
+    }
+    assert(saw_close_1b)
+
+    // Fragmented control frame and >125B control frame rejections.
+    let bad_frag_ping: [u8; 2] = [0x09u8, 0x00u8]
+    var saw_frag_ctrl = false
+    let _ = decode_frame(Slice.as_view(bad_frag_ping), 1024usize) catch |e| {
+        match e {
+            .InvalidControlFrame => { saw_frag_ctrl = true },
+            _ => {},
+        }
+        empty_decoded()
+    }
+    assert(saw_frag_ctrl)
+
+    let big_ping = ping_frame(Vec.as_slice(buf126), false, zero_mask)
+    var saw_big_ctrl = false
+    let _ = encode_frame(in big_ping) catch |e| {
+        match e {
+            .InvalidControlFrame => { saw_big_ctrl = true },
+            _ => {},
+        }
+        Vec.[u8].new()
+    }
+    assert(saw_big_ctrl)
+
+    // Close frame status code validation (RFC 6455 section 7.4.1) and reason round-trip.
+    let f_close = close_frame(1000u16, "normal closure")
+    let w_close = encode_frame(in f_close) catch |_| {
+        assert(false)
+        Vec.[u8].new()
+    }
+    let d_close = decode_frame(Vec.as_slice(w_close), 1024usize) catch |_| {
+        assert(false)
+        empty_decoded()
+    }
+    match close_code(in d_close.frame) {
+        .Some(code) => assert(code == 1000u16),
+        .None => assert(false),
+    }
+    assert(Slice.sub(Vec.as_slice(d_close.frame.payload), 2usize, Vec.len(d_close.frame.payload)) == "normal closure")
+
+    let bad_codes: [u16; 6] = [999u16, 1004u16, 1005u16, 1006u16, 1015u16, 5000u16]
+    for i in 0usize..6usize {
+        let fc = close_frame(bad_codes[i], "")
+        let wc = encode_frame(in fc) catch |_| {
+            assert(false)
+            Vec.[u8].new()
+        }
+        var saw_bad_code = false
+        let _ = decode_frame(Vec.as_slice(wc), 1024usize) catch |e| {
+            match e {
+                .InvalidControlFrame => { saw_bad_code = true },
+                _ => {},
+            }
+            empty_decoded()
+        }
+        assert(saw_bad_code)
+    }
+
+    // Ping/pong helpers.
+    let f_pong = pong_frame("hb", false, zero_mask)
+    let w_pong = encode_frame(in f_pong) catch |_| {
+        assert(false)
+        Vec.[u8].new()
+    }
+    let d_pong = decode_frame(Vec.as_slice(w_pong), 128usize) catch |_| {
+        assert(false)
+        empty_decoded()
+    }
+    assert((d_pong.frame.opcode == OP_PONG) and (Vec.as_slice(d_pong.frame.payload) == "hb"))
+}
