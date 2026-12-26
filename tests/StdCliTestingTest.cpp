@@ -38,40 +38,40 @@ import std/cli/complete as complete
 import std/testing/asserts as asserts
 
 fn main() -> i32 needs Alloc {
-    var spec = cli.new("stria-demo", "Demo tool for CLI and testing modules")
-    cli.set_version(inout spec, "1.0.0")
-    cli.add_flag(inout spec, "verbose", 'v', "Enable verbose output")
-    cli.add_option(inout spec, "output", 'o', "FILE", "out.bin", false, "Output file path")
-    cli.add_option(inout spec, "target", 't', "ARCH", "", true, "Target architecture")
-    cli.add_subcommand(inout spec, "build", "Build project targets")
-    assert(cli.add_subcommand_flag(inout spec, "build", "release", 'r', "Optimize binary"))
+    var spec = cli.Spec.new("stria-demo", "Demo tool for CLI and testing modules")
+    cli.Spec.set_version(inout spec, "1.0.0")
+    cli.Spec.add_flag(inout spec, "verbose", 'v', "Enable verbose output")
+    cli.Spec.add_option(inout spec, "output", 'o', "FILE", "out.bin", false, "Output file path")
+    cli.Spec.add_option(inout spec, "target", 't', "ARCH", "", true, "Target architecture")
+    cli.Spec.add_subcommand(inout spec, "build", "Build project targets")
+    assert(cli.Spec.add_subcommand_flag(inout spec, "build", "release", 'r', "Optimize binary"))
 
     let args: [Str; 7] = ["-v", "build", "--release", "--target=x86_64", "-o", "app.elf", "src/main.stria"]
-    let m = cli.parse(in spec, Slice.as_view(args)) catch |_| {
+    let m = cli.Spec.parse(in spec, Slice.as_view(args)) catch |_| {
         return 1
     }
 
-    assert(cli.has_flag(in m, "verbose"))
-    assert(cli.has_flag(in m, "release"))
-    match cli.subcommand(in m) {
+    assert(cli.Matches.has_flag(in m, "verbose"))
+    assert(cli.Matches.has_flag(in m, "release"))
+    match cli.Matches.subcommand(in m) {
         .Some(sc) => asserts.assert_eq_str("build", sc),
         .None => { return 2 },
     }
-    match cli.get_option(in m, "target") {
+    match cli.Matches.get_option(in m, "target") {
         .Some(v) => asserts.assert_eq_str("x86_64", v),
         .None => { return 3 },
     }
-    match cli.get_option(in m, "output") {
+    match cli.Matches.get_option(in m, "output") {
         .Some(v) => asserts.assert_eq_str("app.elf", v),
         .None => { return 4 },
     }
-    asserts.assert_eq_u64(1u64, u64.from(cli.positional_len(in m)))
-    match cli.positional_at(in m, 0usize) {
+    asserts.assert_eq_u64(1u64, u64.from(cli.Matches.positional_len(in m)))
+    match cli.Matches.positional_at(in m, 0usize) {
         .Some(p) => asserts.assert_eq_str("src/main.stria", p),
         .None => { return 5 },
     }
 
-    let help = cli.format_help(in spec)
+    let help = cli.Spec.format_help(in spec)
     asserts.assert_contains_str(String.as_str(help), "stria-demo 1.0.0")
     asserts.assert_contains_str(String.as_str(help), "--target <ARCH>")
 
@@ -86,6 +86,9 @@ fn main() -> i32 needs Alloc {
     asserts.assert_eq_bytes(Slice.as_view(raw), Slice.as_view(raw))
     asserts.assert_eq_i64(-7i64, -7i64)
     asserts.assert_near_f64(1.25, 1.25001, 1.0e-3)
+    asserts.assert_eq.[i64](-7i64, -7i64)
+    asserts.assert_ne.[i64](-7i64, 7i64)
+    asserts.assert_near.[f32](1.25f32, 1.2501f32, 1.0e-2f32)
 
     io.println("ok")
     0
@@ -105,6 +108,7 @@ TEST(StdCliTestingTest, InlineTestsPassForCliAndAsserts)
             continue;
         }
         EXPECT_TRUE(res.stderrText.empty()) << res.stderrText;
+        EXPECT_NE(res.stdoutText.find(std::string("PASS ") + mod.testFilter), std::string::npos) << res.stdoutText;
         EXPECT_NE(res.stdoutText.find("test result: ok."), std::string::npos) << res.stdoutText;
         EXPECT_NE(res.stdoutText.find("0 failed"), std::string::npos) << res.stdoutText;
     }
@@ -162,13 +166,13 @@ import std/cli/parser as cli
 import std/cli/complete as complete
 
 fn main() -> i32 needs Alloc {
-    var spec = cli.new("evil\n$(echo PWNED) `id` 'q' \"d\" \\", "Adversarial spec")
-    cli.set_version(inout spec, "1.0.0")
-    cli.add_flag(inout spec, "host", 'h', "Shadow -h only")
-    cli.add_option(inout spec, "opt$(echo PWNED)", ')', "VAL", "", false, "Quote ' and \\")
-    cli.add_option(inout spec, "trail\\", '$', "PATH", "", false, "Trailing backslash\\")
-    cli.add_subcommand(inout spec, "sub; $(echo PWNED) 'q' `id`", "Adversarial subcommand")
-    assert(cli.add_subcommand_option(inout spec, "sub; $(echo PWNED) 'q' `id`", "glob*", '*', "F", "", false, "Star"))
+    var spec = cli.Spec.new("evil\n$(echo PWNED) `id` 'q' \"d\" \\", "Adversarial spec")
+    cli.Spec.set_version(inout spec, "1.0.0")
+    cli.Spec.add_flag(inout spec, "host", 'h', "Shadow -h only")
+    cli.Spec.add_option(inout spec, "opt$(echo PWNED)", ')', "VAL", "", false, "Quote ' and \\")
+    cli.Spec.add_option(inout spec, "trail\\", '$', "PATH", "", false, "Trailing backslash\\")
+    cli.Spec.add_subcommand(inout spec, "sub; $(echo PWNED) 'q' `id`", "Adversarial subcommand")
+    assert(cli.Spec.add_subcommand_option(inout spec, "sub; $(echo PWNED) 'q' `id`", "glob*", '*', "F", "", false, "Star"))
     let script = complete.bash(in spec)
     io.print(String.as_str(script))
     0

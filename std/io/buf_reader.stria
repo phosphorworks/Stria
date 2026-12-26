@@ -23,30 +23,6 @@ struct TestBuf16 {
     bytes: [u8; 16],
 }
 
-// Creates a BufReader over fd with the default 8192-byte internal buffer.
-pub fn new(fd: i32) -> BufReader needs Alloc {
-    with_capacity(fd, DEFAULT_BUF_CAP)
-}
-
-// Creates a BufReader over fd with an internal buffer of at least 1 byte.
-pub fn with_capacity(fd: i32, capacity: usize) -> BufReader needs Alloc {
-    let actual = if capacity == 0usize { 1usize } else { capacity }
-    var buf = Vec.[u8].new()
-    Vec.resize(inout buf, actual, 0u8)
-    BufReader.{
-        fd: fd,
-        buf: move buf,
-        pos: 0usize,
-        filled: 0usize,
-        capacity: actual,
-    }
-}
-
-// Returns the internal buffer capacity of r in bytes.
-pub fn capacity(in r: BufReader) -> usize {
-    r.capacity
-}
-
 fn fill_buf(inout r: BufReader) -> usize fails i32 {
     if r.pos < r.filled {
         return r.filled - r.pos
@@ -62,71 +38,97 @@ fn fill_buf(inout r: BufReader) -> usize fails i32 {
     r.filled
 }
 
-// Reads up to Slice.len(dst) bytes into dst and returns the number of bytes read (0 on EOF).
-pub fn read(inout r: BufReader, inout dst: view mut [u8]) -> usize fails i32 {
-    let want = Slice.len(dst)
-    if want == 0usize {
-        return 0usize
+impl BufReader {
+    // Creates a BufReader over fd with the default 8192-byte internal buffer.
+    pub fn new(fd: i32) -> BufReader needs Alloc {
+        BufReader.with_capacity(fd, DEFAULT_BUF_CAP)
     }
-    let avail = fill_buf(inout r)?
-    if avail == 0usize {
-        return 0usize
-    }
-    let take = if avail < want { avail } else { want }
-    let src = Slice.sub(Vec.as_slice(r.buf), r.pos, r.pos + take)
-    for i in 0usize..take {
-        dst[i] = src[i]
-    }
-    r.pos = r.pos + take
-    take
-}
 
-// Reads bytes up to and including the next newline or EOF. Returns None at EOF.
-// Line length is unbounded up to available memory. Callers handling untrusted input should bound reads with read().
-pub fn read_line(inout r: BufReader) -> Option[String] needs Alloc fails i32 {
-    var line = Vec.[u8].new()
-    loop {
+    // Creates a BufReader over fd with an internal buffer of at least 1 byte.
+    pub fn with_capacity(fd: i32, capacity: usize) -> BufReader needs Alloc {
+        let actual = if capacity == 0usize { 1usize } else { capacity }
+        var buf = Vec.[u8].new()
+        Vec.resize(inout buf, actual, 0u8)
+        BufReader.{
+            fd: fd,
+            buf: move buf,
+            pos: 0usize,
+            filled: 0usize,
+            capacity: actual,
+        }
+    }
+
+    // Returns the internal buffer capacity of r in bytes.
+    pub fn capacity(in r: BufReader) -> usize {
+        r.capacity
+    }
+
+    // Reads up to Slice.len(dst) bytes into dst and returns the number of bytes read (0 on EOF).
+    pub fn read(inout r: BufReader, inout dst: view mut [u8]) -> usize fails i32 {
+        let want = Slice.len(dst)
+        if want == 0usize {
+            return 0usize
+        }
         let avail = fill_buf(inout r)?
         if avail == 0usize {
-            if Vec.len(line) == 0usize {
-                return Option.[String].None
-            }
-            return Option.[String].Some(String.from_str(Vec.as_slice(line)))
+            return 0usize
         }
-        let view_buf = Vec.as_slice(r.buf)
-        var scan = r.pos
-        var found_nl = false
+        let take = if avail < want { avail } else { want }
+        let src = Slice.sub(Vec.as_slice(r.buf), r.pos, r.pos + take)
+        for i in 0usize..take {
+            dst[i] = src[i]
+        }
+        r.pos = r.pos + take
+        take
+    }
+
+    // Reads bytes up to and including the next newline or EOF. Returns None at EOF.
+    // Line length is unbounded up to available memory. Callers handling untrusted input should bound reads with read().
+    pub fn read_line(inout r: BufReader) -> Option[String] needs Alloc fails i32 {
+        var line = Vec.[u8].new()
         loop {
-            if scan >= r.filled {
-                break
+            let avail = fill_buf(inout r)?
+            if avail == 0usize {
+                if Vec.len(line) == 0usize {
+                    return Option.[String].None
+                }
+                return Option.[String].Some(String.from_str(Vec.as_slice(line)))
             }
-            if view_buf[scan] == '\n' {
+            let view_buf = Vec.as_slice(r.buf)
+            var scan = r.pos
+            var found_nl = false
+            loop {
+                if scan >= r.filled {
+                    break
+                }
+                if view_buf[scan] == '\n' {
+                    scan = scan + 1usize
+                    found_nl = true
+                    break
+                }
                 scan = scan + 1usize
-                found_nl = true
+            }
+            Vec.extend_from_slice(inout line, Slice.sub(view_buf, r.pos, scan))
+            r.pos = scan
+            if found_nl {
+                return Option.[String].Some(String.from_str(Vec.as_slice(line)))
+            }
+        }
+    }
+
+    // Reads all remaining bytes from r until EOF.
+    pub fn read_to_end(inout r: BufReader) -> Vec[u8] needs Alloc fails i32 {
+        var out = Vec.[u8].new()
+        loop {
+            let avail = fill_buf(inout r)?
+            if avail == 0usize {
                 break
             }
-            scan = scan + 1usize
+            Vec.extend_from_slice(inout out, Slice.sub(Vec.as_slice(r.buf), r.pos, r.filled))
+            r.pos = r.filled
         }
-        Vec.extend_from_slice(inout line, Slice.sub(view_buf, r.pos, scan))
-        r.pos = scan
-        if found_nl {
-            return Option.[String].Some(String.from_str(Vec.as_slice(line)))
-        }
+        move out
     }
-}
-
-// Reads all remaining bytes from r until EOF.
-pub fn read_to_end(inout r: BufReader) -> Vec[u8] needs Alloc fails i32 {
-    var out = Vec.[u8].new()
-    loop {
-        let avail = fill_buf(inout r)?
-        if avail == 0usize {
-            break
-        }
-        Vec.extend_from_slice(inout out, Slice.sub(Vec.as_slice(r.buf), r.pos, r.filled))
-        r.pos = r.filled
-    }
-    move out
 }
 
 test "buf_reader read read_line and read_to_end over a pipe" {
@@ -136,8 +138,8 @@ test "buf_reader read read_line and read_to_end over a pipe" {
     assert(linux.write(wfd, payload) == i64.trunc(Slice.len(payload)))
     assert(linux.close(wfd) == 0)
 
-    var r = with_capacity(rfd, 4usize)
-    let l1 = read_line(inout r) catch |_| {
+    var r = BufReader.with_capacity(rfd, 4usize)
+    let l1 = BufReader.read_line(inout r) catch |_| {
         assert(false)
         Option.[String].None
     }
@@ -148,12 +150,12 @@ test "buf_reader read read_line and read_to_end over a pipe" {
 
     var small = TestBuf16.{ ..zeroed }
     var dst = Slice.sub(Slice.as_mut(inout small.bytes), 0usize, 5usize)
-    let got = read(inout r, inout dst) catch |_| {
+    let got = BufReader.read(inout r, inout dst) catch |_| {
         assert(false)
         0usize
     }
     assert(got > 0usize)
-    let rest = read_to_end(inout r) catch |_| {
+    let rest = BufReader.read_to_end(inout r) catch |_| {
         assert(false)
         Vec.[u8].new()
     }
@@ -162,7 +164,7 @@ test "buf_reader read read_line and read_to_end over a pipe" {
     Vec.extend_from_slice(inout combined, Vec.as_slice(rest))
     assert(Vec.as_slice(combined) == "beta line\ngamma")
 
-    let eof_line = read_line(inout r) catch |_| {
+    let eof_line = BufReader.read_line(inout r) catch |_| {
         assert(false)
         Option.[String].Some(String.new())
     }

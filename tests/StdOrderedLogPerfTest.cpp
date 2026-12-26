@@ -40,51 +40,51 @@ import std/perf as perf
 
 fn main() -> i32 needs Alloc, Clock {
     // BitFlags operations.
-    let f_read = bit_flags.from_bits(1u64 << 0u32)
-    let f_write = bit_flags.from_bits(1u64 << 1u32)
-    let f_exec = bit_flags.from_bits(1u64 << 2u32)
-    var perms = bit_flags.empty()
-    bit_flags.insert(inout perms, f_read)
-    bit_flags.insert(inout perms, f_write)
-    assert(bit_flags.has(perms, f_read))
-    assert(bit_flags.contains(perms, f_write))
-    assert(!bit_flags.has(perms, f_exec))
-    assert(bit_flags.count_ones(perms) == 2u32)
+    let f_read = bit_flags.BitFlags.from_bits(1u64 << 0u32)
+    let f_write = bit_flags.BitFlags.from_bits(1u64 << 1u32)
+    let f_exec = bit_flags.BitFlags.from_bits(1u64 << 2u32)
+    var perms = bit_flags.BitFlags.empty()
+    bit_flags.BitFlags.insert(inout perms, f_read)
+    bit_flags.BitFlags.insert(inout perms, f_write)
+    assert(bit_flags.BitFlags.has(perms, f_read))
+    assert(bit_flags.BitFlags.contains(perms, f_write))
+    assert(!bit_flags.BitFlags.has(perms, f_exec))
+    assert(bit_flags.BitFlags.count_ones(perms) == 2u32)
 
     // SmallVec inline storage and spill transition.
-    var sv = small_vec.new.[u64, 4]()
+    var sv = small_vec.SmallVec.[u64, 4].new()
     for i in 0u64..4u64 {
-        small_vec.push(inout sv, i * 10u64)
+        small_vec.SmallVec.push(inout sv, i * 10u64)
     }
-    assert(!small_vec.is_spilled(in sv))
-    small_vec.push(inout sv, 40u64)
-    assert(small_vec.is_spilled(in sv))
-    assert(small_vec.len(in sv) == 5usize)
+    assert(!small_vec.SmallVec.is_spilled(in sv))
+    small_vec.SmallVec.push(inout sv, 40u64)
+    assert(small_vec.SmallVec.is_spilled(in sv))
+    assert(small_vec.SmallVec.len(in sv) == 5usize)
 
     // BinaryHeap priority queue and Floyd heapify.
-    var heap = binary_heap.from_slice(small_vec.as_slice(in sv), binary_heap.cmp_u64)
-    match binary_heap.replace_top(inout heap, 25u64, binary_heap.cmp_u64) {
+    var heap = binary_heap.BinaryHeap.[u64].from_slice(small_vec.SmallVec.as_slice(in sv))
+    match binary_heap.BinaryHeap.replace_top(inout heap, 25u64) {
         .Some(top) => assert(top == 40u64),
         .None => assert(false),
     }
-    match binary_heap.pop(inout heap, binary_heap.cmp_u64) {
+    match binary_heap.BinaryHeap.pop(inout heap) {
         .Some(top) => assert(top == 30u64),
         .None => assert(false),
     }
 
     // BTreeMap and BTreeSet ordered operations across splits and merges.
-    var map: btree_map.U64BTreeMap[u64] = btree_map.new.[u64, u64]()
-    var set = btree_set.new.[u64]()
+    var map: btree_map.U64BTreeMap[u64] = btree_map.BTreeMap.[u64, u64].new()
+    var set = btree_set.BTreeSet.[u64].new()
     for i in 0u64..64u64 {
         let k = (i * 19u64) % 64u64
-        let _ = btree_map.insert(inout map, k, k * 2u64, btree_map.cmp_u64)
-        assert(btree_set.insert(inout set, k, btree_map.cmp_u64))
+        let _ = btree_map.BTreeMap.insert(inout map, k, k * 2u64)
+        assert(btree_set.BTreeSet.insert(inout set, k))
     }
-    assert(btree_map.len(in map) == 64usize)
-    assert(btree_set.len(in set) == 64usize)
+    assert(btree_map.BTreeMap.len(in map) == 64usize)
+    assert(btree_set.BTreeSet.len(in set) == 64usize)
 
     var range_sum: u64 = 0u64
-    btree_map.range_each(in map, 10u64, 15u64, btree_map.cmp_u64, |k, v| {
+    btree_map.BTreeMap.range_each(in map, 10u64, 15u64, |k, v| {
         assert(v == (k * 2u64))
         range_sum = range_sum + k
     })
@@ -92,21 +92,21 @@ fn main() -> i32 needs Alloc, Clock {
 
     for i in 0u64..32u64 {
         let key = i * 2u64
-        match btree_map.remove(inout map, key, btree_map.cmp_u64) {
+        match btree_map.BTreeMap.remove(inout map, key) {
             .Some(v) => assert(v == (key * 2u64)),
             .None => assert(false),
         }
-        assert(btree_set.remove(inout set, key, btree_map.cmp_u64))
+        assert(btree_set.BTreeSet.remove(inout set, key))
     }
-    assert(btree_map.len(in map) == 32usize)
-    assert(btree_set.len(in set) == 32usize)
+    assert(btree_map.BTreeMap.len(in map) == 32usize)
+    assert(btree_set.BTreeSet.len(in set) == 32usize)
 
     // Structured logger with hermetic in-memory capture.
-    var logger = log.with_capture(log.Level.Info)
-    log.debug(inout logger, "bench", "filtered out")
-    log.info(inout logger, "bench", "starting run")
-    assert(log.captured_len(in logger) == 1usize)
-    match log.captured_at(in logger, 0usize) {
+    var logger = log.Logger.with_capture(log.Level.Info)
+    log.Logger.debug(inout logger, "bench", "filtered out")
+    log.Logger.info(inout logger, "bench", "starting run")
+    assert(log.Logger.captured_len(in logger) == 1usize)
+    match log.Logger.captured_at(in logger, 0usize) {
         .Some(rec) => assert(rec == "[INFO] bench: starting run"),
         .None => assert(false),
     }
@@ -204,9 +204,9 @@ import std/log as log
 import std/perf as perf
 
 fn main() -> i32 needs Alloc {
-    var logger = log.new(log.Level.Warn)
-    log.info(inout logger, "boot", "hidden")
-    log.warn(inout logger, "boot", "stderr ok")
+    var logger = log.Logger.new(log.Level.Warn)
+    log.Logger.info(inout logger, "boot", "hidden")
+    log.Logger.warn(inout logger, "boot", "stderr ok")
     let t0 = perf.monotonic_clock_ns()
     assert(t0 > 0u64)
     let st = perf.run_samples(1u32, 3u32, 2u64, perf.monotonic_clock_ns, || {

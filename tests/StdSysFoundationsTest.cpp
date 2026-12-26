@@ -105,6 +105,7 @@ TEST(StdSysFoundationsTest, NewStdSysModulesPassStriaTest)
             runCommand({STRIA_BIN_PATH, "test", (stdDir / mod).string(), "--filter", modFilter, "--no-tests=error"});
         EXPECT_EQ(res.exitCode, 0) << "stdout:\n" << res.stdoutText << "\nstderr:\n" << res.stderrText;
         EXPECT_TRUE(res.stderrText.empty()) << res.stderrText;
+        EXPECT_NE(res.stdoutText.find("PASS " + modFilter), std::string::npos) << res.stdoutText;
         EXPECT_NE(res.stdoutText.find("test result: ok."), std::string::npos) << res.stdoutText;
         EXPECT_NE(res.stdoutText.find("0 failed"), std::string::npos) << res.stdoutText;
     }
@@ -123,6 +124,7 @@ TEST(StdSysFoundationsTest, NewStdSysModulesPassStriaTest)
             runCommand({STRIA_BIN_PATH, "test", (stdDir / mod).string(), "--filter", modFilter, "--no-tests=error"});
         EXPECT_EQ(res.exitCode, 0) << "stdout:\n" << res.stdoutText << "\nstderr:\n" << res.stderrText;
         EXPECT_TRUE(res.stderrText.empty()) << res.stderrText;
+        EXPECT_NE(res.stdoutText.find("PASS " + modFilter), std::string::npos) << res.stdoutText;
         EXPECT_NE(res.stdoutText.find("test result: ok."), std::string::npos) << res.stdoutText;
         EXPECT_NE(res.stdoutText.find("0 failed"), std::string::npos) << res.stdoutText;
     }
@@ -175,14 +177,14 @@ struct SmallBuf {
 }
 
 fn main() needs Alloc, Tasks {
-    let t0 = instant.now()
+    let t0 = instant.Instant.now()
 
     // TempDir + Path + FsOps + Buffered I/O.
-    let td = temp_dir.new("stria_sys_e2e") catch |_| {
+    let td = temp_dir.TempDir.new("stria_sys_e2e") catch |_| {
         assert(false)
         return
     }
-    let sub_dir = temp_dir.join(in td, "sub")
+    let sub_dir = temp_dir.TempDir.join(in td, "sub")
     let _ = (fs.mkdir_all(String.as_str(sub_dir)) catch |_| {
         assert(false)
     })
@@ -200,20 +202,20 @@ fn main() needs Alloc, Tasks {
         420u32,
     )
     assert(wfd >= 0)
-    var bw = bwriter.with_capacity(wfd, 16usize)
-    let _ = (bwriter.write_str(inout bw, "line1\nline2\n") catch |_| {
+    var bw = bwriter.BufWriter.with_capacity(wfd, 16usize)
+    let _ = (bwriter.BufWriter.write_str(inout bw, "line1\nline2\n") catch |_| {
         assert(false)
         0usize
     })
-    let _ = (bwriter.flush(inout bw) catch |_| {
+    let _ = (bwriter.BufWriter.flush(inout bw) catch |_| {
         assert(false)
     })
     assert(linux.close(wfd) == 0)
 
     let rfd = linux.openat(linux.AT_FDCWD, String.as_str(norm_file), linux.O_RDONLY | linux.O_CLOEXEC, 0u32)
     assert(rfd >= 0)
-    var br = breader.with_capacity(rfd, 8usize)
-    let first_line = breader.read_line(inout br) catch |_| {
+    var br = breader.BufReader.with_capacity(rfd, 8usize)
+    let first_line = breader.BufReader.read_line(inout br) catch |_| {
         assert(false)
         Option.[String].None
     }
@@ -221,7 +223,7 @@ fn main() needs Alloc, Tasks {
         .Some(s) => assert(String.as_str(s) == "line1\n"),
         .None => assert(false),
     }
-    let rest = breader.read_to_end(inout br) catch |_| {
+    let rest = breader.BufReader.read_to_end(inout br) catch |_| {
         assert(false)
         Vec.[u8].new()
     }
@@ -234,10 +236,10 @@ fn main() needs Alloc, Tasks {
         String.new()
     }
     assert(String.len(cur) > 0usize)
-    var c = cmd.new("/bin/sh")
-    cmd.arg(inout c, "-c")
-    cmd.arg(inout c, "printf 'stria-sys\\n'")
-    let out = cmd.output(in c) catch |_| {
+    var c = cmd.Command.new("/bin/sh")
+    cmd.Command.arg(inout c, "-c")
+    cmd.Command.arg(inout c, "printf 'stria-sys\\n'")
+    let out = cmd.Command.output(in c) catch |_| {
         assert(false)
         cmd.Output.{ exit_code: -1, stdout: Vec.[u8].new(), stderr: Vec.[u8].new() }
     }
@@ -245,43 +247,43 @@ fn main() needs Alloc, Tasks {
     assert(Vec.as_slice(out.stdout) == "stria-sys\n")
 
     // Sync primitives across scoped tasks.
-    let hits = atomic.u64_new(0u64)
-    let acc = mutex.new.[i64](0i64)
-    let ch = chan.bounded.[i64](4usize)
-    let group = wg.new()
-    wg.add(in group, 2i64)
+    let hits = atomic.AtomicU64.new(0u64)
+    let acc = mutex.Mutex.[i64].new(0i64)
+    let ch = chan.Channel.[i64].bounded(4usize)
+    let group = wg.WaitGroup.new()
+    wg.WaitGroup.add(in group, 2i64)
 
     scope |s| {
         let _ = Scope.spawn(inout s, par || {
-            let _ = atomic.u64_fetch_add(in hits, 1u64)
-            let _ = mutex.with_lock(in acc, |inout v| {
+            let _ = atomic.AtomicU64.fetch_add(in hits, 1u64)
+            let _ = mutex.Mutex.with_lock(in acc, |inout v| {
                 v = v + 10i64
                 v
             })
-            let _ = (chan.send(in ch, 21i64) catch |_| {
+            let _ = (chan.Channel.send(in ch, 21i64) catch |_| {
                 assert(false)
             })
-            wg.done(in group)
+            wg.WaitGroup.done(in group)
         })
         let _ = Scope.spawn(inout s, par || {
-            let _ = atomic.u64_fetch_add(in hits, 1u64)
-            let _ = mutex.with_lock(in acc, |inout v| {
+            let _ = atomic.AtomicU64.fetch_add(in hits, 1u64)
+            let _ = mutex.Mutex.with_lock(in acc, |inout v| {
                 v = v + 12i64
                 v
             })
-            let _ = (chan.send(in ch, 21i64) catch |_| {
+            let _ = (chan.Channel.send(in ch, 21i64) catch |_| {
                 assert(false)
             })
-            wg.done(in group)
+            wg.WaitGroup.done(in group)
         })
-        wg.wait(in group)
-        chan.close(in ch)
+        wg.WaitGroup.wait(in group)
+        chan.Channel.close(in ch)
     }
-    assert(atomic.u64_load(in hits) == 2u64)
-    assert(mutex.get(in acc) == 22i64)
+    assert(atomic.AtomicU64.load(in hits) == 2u64)
+    assert(mutex.Mutex.get(in acc) == 22i64)
     var ch_sum: i64 = 0i64
     loop {
-        match chan.recv(in ch) {
+        match chan.Channel.recv(in ch) {
             .Some(v) => {
                 ch_sum = ch_sum + v
             }
@@ -293,55 +295,55 @@ fn main() needs Alloc, Tasks {
     assert(ch_sum == 42i64)
 
     // Loopback TCP + UDP + Unix domain sockets.
-    var u1 = udp.bind(addr.localhost(0u16)) catch |_| {
+    var u1 = udp.UdpSocket.bind(addr.SocketAddrV4.localhost(0u16)) catch |_| {
         assert(false)
         udp.UdpSocket.{ fd: -1 }
     }
-    let u1_port = udp.local_port(in u1) catch |_| {
+    let u1_port = udp.UdpSocket.local_port(in u1) catch |_| {
         assert(false)
         0u16
     }
-    let _ = (udp.send_to(in u1, "hi", addr.localhost(u1_port)) catch |_| {
+    let _ = (udp.UdpSocket.send_to(in u1, "hi", addr.SocketAddrV4.localhost(u1_port)) catch |_| {
         assert(false)
         0usize
     })
     var ubuf = SmallBuf.{ ..zeroed }
     var us = Slice.as_mut(inout ubuf.bytes)
-    let (unr, _) = udp.recv_from(in u1, inout us) catch |_| {
+    let (unr, _) = udp.UdpSocket.recv_from(in u1, inout us) catch |_| {
         assert(false)
-        (0usize, addr.localhost(0u16))
+        (0usize, addr.SocketAddrV4.localhost(0u16))
     }
     assert(unr == 2usize)
-    assert(udp.close(inout u1) == 0)
+    assert(udp.UdpSocket.close(inout u1) == 0)
 
-    var tlis = tcp.bind(addr.localhost(0u16)) catch |_| {
+    var tlis = tcp.TcpListener.bind(addr.SocketAddrV4.localhost(0u16)) catch |_| {
         assert(false)
         tcp.TcpListener.{ fd: -1 }
     }
-    let tport = tcp.local_port(in tlis) catch |_| {
+    let tport = tcp.TcpListener.local_port(in tlis) catch |_| {
         assert(false)
         0u16
     }
-    let sock_p = temp_dir.join(in td, "e2e.sock")
-    var ulis = unix.bind(String.as_str(sock_p)) catch |_| {
+    let sock_p = temp_dir.TempDir.join(in td, "e2e.sock")
+    var ulis = unix.UnixListener.bind(String.as_str(sock_p)) catch |_| {
         assert(false)
         unix.UnixListener.{ fd: -1 }
     }
 
     scope |s| {
         let _ = Scope.spawn(inout s, par || {
-            let (conn0, _) = tcp.accept(in tlis) catch |_| {
+            let (conn0, _) = tcp.TcpListener.accept(in tlis) catch |_| {
                 assert(false)
-                (tcp.TcpStream.{ fd: -1 }, addr.localhost(0u16))
+                (tcp.TcpStream.{ fd: -1 }, addr.SocketAddrV4.localhost(0u16))
             }
             var conn = conn0
-            let _ = (tcp.write_all(in conn, "ok") catch |_| {
+            let _ = (tcp.TcpStream.write_all(in conn, "ok") catch |_| {
                 assert(false)
             })
-            assert(tcp.close(inout conn) == 0)
+            assert(tcp.TcpStream.close(inout conn) == 0)
         })
         let _ = Scope.spawn(inout s, par || {
-            var cli = tcp.connect(addr.localhost(tport)) catch |_| {
+            var cli = tcp.TcpStream.connect(addr.SocketAddrV4.localhost(tport)) catch |_| {
                 assert(false)
                 tcp.TcpStream.{ fd: -1 }
             }
@@ -352,7 +354,7 @@ fn main() needs Alloc, Tasks {
                     break
                 }
                 var ts = Slice.sub(Slice.as_mut(inout tb.bytes), got, 2usize)
-                let nr = tcp.read(in cli, inout ts) catch |_| {
+                let nr = tcp.TcpStream.read(in cli, inout ts) catch |_| {
                     assert(false)
                     0usize
                 }
@@ -363,20 +365,20 @@ fn main() needs Alloc, Tasks {
             }
             assert(got == 2usize)
             assert(Slice.sub(Slice.as_view(tb.bytes), 0usize, 2usize) == "ok")
-            assert(tcp.close(inout cli) == 0)
+            assert(tcp.TcpStream.close(inout cli) == 0)
         })
         let _ = Scope.spawn(inout s, par || {
-            var conn = unix.accept(in ulis) catch |_| {
+            var conn = unix.UnixListener.accept(in ulis) catch |_| {
                 assert(false)
                 unix.UnixStream.{ fd: -1 }
             }
-            let _ = (unix.write_all(in conn, "ux") catch |_| {
+            let _ = (unix.UnixStream.write_all(in conn, "ux") catch |_| {
                 assert(false)
             })
-            assert(unix.close(inout conn) == 0)
+            assert(unix.UnixStream.close(inout conn) == 0)
         })
         let _ = Scope.spawn(inout s, par || {
-            var cli = unix.connect(String.as_str(sock_p)) catch |_| {
+            var cli = unix.UnixStream.connect(String.as_str(sock_p)) catch |_| {
                 assert(false)
                 unix.UnixStream.{ fd: -1 }
             }
@@ -387,7 +389,7 @@ fn main() needs Alloc, Tasks {
                     break
                 }
                 var uxs = Slice.sub(Slice.as_mut(inout ub.bytes), got, 2usize)
-                let nr = unix.read(in cli, inout uxs) catch |_| {
+                let nr = unix.UnixStream.read(in cli, inout uxs) catch |_| {
                     assert(false)
                     0usize
                 }
@@ -398,15 +400,15 @@ fn main() needs Alloc, Tasks {
             }
             assert(got == 2usize)
             assert(Slice.sub(Slice.as_view(ub.bytes), 0usize, 2usize) == "ux")
-            assert(unix.close(inout cli) == 0)
+            assert(unix.UnixStream.close(inout cli) == 0)
         })
     }
-    assert(tcp.close_listener(inout tlis) == 0)
-    assert(unix.close_listener(inout ulis) == 0)
+    assert(tcp.TcpListener.close(inout tlis) == 0)
+    assert(unix.UnixListener.close(inout ulis) == 0)
 
-    temp_dir.cleanup(move td)
-    let el = instant.elapsed(t0)
-    assert(duration.as_nanos(el) < 60000000000u64)
+    temp_dir.TempDir.cleanup(move td)
+    let el = instant.Instant.elapsed(t0)
+    assert(duration.Duration.as_nanos(el) < 60000000000u64)
     io.println("sys compose ok")
 }
 )"));

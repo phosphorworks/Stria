@@ -224,631 +224,637 @@ fn set_flag_value(inout m: Matches, idx: usize, val: Str) needs Alloc {
     m.flag_present[idx] = true
 }
 
-// Creates a new CLI specification with a command name and description.
-pub fn new(name: Str, about: Str) -> Spec needs Alloc {
-    Spec.{
-        name: String.from_str(name),
-        about: String.from_str(about),
-        version: String.new(),
-        flags: Vec.[FlagSpec].new(),
-        subcmds: Vec.[SubcmdSpec].new(),
-    }
-}
-
-// Sets the command version string and enables --version and -V handling.
-pub fn set_version(inout s: Spec, version: Str) needs Alloc {
-    String.clear(inout s.version)
-    String.push_str(inout s.version, version)
-}
-
-// Adds a global boolean flag to the specification.
-// Ignores empty specs or duplicates in the global scope.
-pub fn add_flag(inout s: Spec, long_name: Str, short_ch: u8, help: Str) needs Alloc {
-    if flag_spec_is_empty(long_name, short_ch) or has_flag_conflict(in s, long_name, short_ch, false, 0usize) {
-        return
-    }
-    let f = FlagSpec.{
-        long_name: String.from_str(long_name),
-        short_ch: short_ch,
-        takes_value: false,
-        val_name: String.new(),
-        default_val: String.new(),
-        has_default: false,
-        required: false,
-        help: String.from_str(help),
-        has_subcmd: false,
-        subcmd_idx: 0usize,
-    }
-    Vec.push(inout s.flags, move f)
-}
-
-// Adds a global value-taking option to the specification.
-// An empty default_val means no default value. Ignores empty or duplicate specs.
-pub fn add_option(
-    inout s: Spec,
-    long_name: Str,
-    short_ch: u8,
-    val_name: Str,
-    default_val: Str,
-    required: bool,
-    help: Str,
-) needs Alloc {
-    if flag_spec_is_empty(long_name, short_ch) or has_flag_conflict(in s, long_name, short_ch, false, 0usize) {
-        return
-    }
-    let has_def = Slice.len(default_val) > 0usize
-    let f = FlagSpec.{
-        long_name: String.from_str(long_name),
-        short_ch: short_ch,
-        takes_value: true,
-        val_name: String.from_str(val_name),
-        default_val: String.from_str(default_val),
-        has_default: has_def,
-        required: required,
-        help: String.from_str(help),
-        has_subcmd: false,
-        subcmd_idx: 0usize,
-    }
-    Vec.push(inout s.flags, move f)
-}
-
-// Adds a subcommand to the specification.
-// Ignores empty or duplicate subcommand names.
-pub fn add_subcommand(inout s: Spec, name: Str, about: Str) needs Alloc {
-    if Slice.len(name) == 0usize {
-        return
-    }
-    match find_subcmd_index(in s, name) {
-        .Some(_) => { return },
-        .None => {},
-    }
-    let sub = SubcmdSpec.{
-        name: String.from_str(name),
-        about: String.from_str(about),
-        flag_indices: Vec.[usize].new(),
-    }
-    Vec.push(inout s.subcmds, move sub)
-}
-
-// Adds a boolean flag scoped to a named subcommand.
-// Returns false if the subcommand does not exist or if the flag is empty or duplicate.
-pub fn add_subcommand_flag(
-    inout s: Spec,
-    subcmd_name: Str,
-    long_name: Str,
-    short_ch: u8,
-    help: Str,
-) -> bool needs Alloc {
-    if flag_spec_is_empty(long_name, short_ch) {
-        return false
-    }
-    match find_subcmd_index(in s, subcmd_name) {
-        .Some(sc_idx) => {
-            if has_flag_conflict(in s, long_name, short_ch, true, sc_idx) {
-                return false
-            }
-            let flag_idx = Vec.len(s.flags)
-            let f = FlagSpec.{
-                long_name: String.from_str(long_name),
-                short_ch: short_ch,
-                takes_value: false,
-                val_name: String.new(),
-                default_val: String.new(),
-                has_default: false,
-                required: false,
-                help: String.from_str(help),
-                has_subcmd: true,
-                subcmd_idx: sc_idx,
-            }
-            Vec.push(inout s.flags, move f)
-            Vec.push(inout s.subcmds[sc_idx].flag_indices, flag_idx)
-            true
-        },
-        .None => false,
-    }
-}
-
-// Adds a value-taking option scoped to a named subcommand.
-// Returns false if the subcommand does not exist or if the option is empty or duplicate.
-pub fn add_subcommand_option(
-    inout s: Spec,
-    subcmd_name: Str,
-    long_name: Str,
-    short_ch: u8,
-    val_name: Str,
-    default_val: Str,
-    required: bool,
-    help: Str,
-) -> bool needs Alloc {
-    if flag_spec_is_empty(long_name, short_ch) {
-        return false
-    }
-    match find_subcmd_index(in s, subcmd_name) {
-        .Some(sc_idx) => {
-            if has_flag_conflict(in s, long_name, short_ch, true, sc_idx) {
-                return false
-            }
-            let flag_idx = Vec.len(s.flags)
-            let has_def = Slice.len(default_val) > 0usize
-            let f = FlagSpec.{
-                long_name: String.from_str(long_name),
-                short_ch: short_ch,
-                takes_value: true,
-                val_name: String.from_str(val_name),
-                default_val: String.from_str(default_val),
-                has_default: has_def,
-                required: required,
-                help: String.from_str(help),
-                has_subcmd: true,
-                subcmd_idx: sc_idx,
-            }
-            Vec.push(inout s.flags, move f)
-            Vec.push(inout s.subcmds[sc_idx].flag_indices, flag_idx)
-            true
-        },
-        .None => false,
-    }
-}
-
-// Parses command-line arguments against the specification.
-pub fn parse(in s: Spec, args: view [Str]) -> Matches needs Alloc fails ParseError {
-    let flag_count = Vec.len(s.flags)
-    var m = Matches.{
-        flag_names: Vec.[String].with_capacity(flag_count),
-        flag_present: Vec.[bool].with_capacity(flag_count),
-        flag_is_subcmd: Vec.[bool].with_capacity(flag_count),
-        flag_val_idx: Vec.[usize].with_capacity(flag_count),
-        values: Vec.[String].new(),
-        positionals: Vec.[String].new(),
-        subcmd: String.new(),
-        has_subcmd: false,
-        help_requested: false,
-        version_requested: false,
-    }
-
-    for k in 0usize..flag_count {
-        if String.len(s.flags[k].long_name) > 0usize {
-            Vec.push(inout m.flag_names, String.from_str(String.as_str(s.flags[k].long_name)))
-        } else if s.flags[k].short_ch != 0u8 {
-            var short_name = String.with_capacity(1usize)
-            push_byte(inout short_name, s.flags[k].short_ch)
-            Vec.push(inout m.flag_names, move short_name)
-        } else {
-            Vec.push(inout m.flag_names, String.new())
+impl Spec {
+    // Creates a new CLI specification with a command name and description.
+    pub fn new(name: Str, about: Str) -> Spec needs Alloc {
+        Spec.{
+            name: String.from_str(name),
+            about: String.from_str(about),
+            version: String.new(),
+            flags: Vec.[FlagSpec].new(),
+            subcmds: Vec.[SubcmdSpec].new(),
         }
-        Vec.push(inout m.flag_present, false)
-        Vec.push(inout m.flag_is_subcmd, s.flags[k].has_subcmd)
-        Vec.push(inout m.flag_val_idx, 0usize)
     }
 
-    let has_version = String.len(s.version) > 0usize
-    let argc = Slice.len(args)
-    var i: usize = 0usize
-    var after_sep = false
-    var matched_subcmd_idx: usize = 0usize
+    // Sets the command version string and enables --version and -V handling.
+    pub fn set_version(inout s: Spec, version: Str) needs Alloc {
+        String.clear(inout s.version)
+        String.push_str(inout s.version, version)
+    }
 
-    loop {
-        if i >= argc {
-            break
+    // Adds a global boolean flag to the specification.
+    // Ignores empty specs or duplicates in the global scope.
+    pub fn add_flag(inout s: Spec, long_name: Str, short_ch: u8, help: Str) needs Alloc {
+        if flag_spec_is_empty(long_name, short_ch) or has_flag_conflict(in s, long_name, short_ch, false, 0usize) {
+            return
         }
-        let arg = args[i]
-        let alen = Slice.len(arg)
+        let f = FlagSpec.{
+            long_name: String.from_str(long_name),
+            short_ch: short_ch,
+            takes_value: false,
+            val_name: String.new(),
+            default_val: String.new(),
+            has_default: false,
+            required: false,
+            help: String.from_str(help),
+            has_subcmd: false,
+            subcmd_idx: 0usize,
+        }
+        Vec.push(inout s.flags, move f)
+    }
 
-        if after_sep {
-            Vec.push(inout m.positionals, String.from_str(arg))
-            i = i + 1usize
-            continue
+    // Adds a global value-taking option to the specification.
+    // An empty default_val means no default value. Ignores empty or duplicate specs.
+    pub fn add_option(
+        inout s: Spec,
+        long_name: Str,
+        short_ch: u8,
+        val_name: Str,
+        default_val: Str,
+        required: bool,
+        help: Str,
+    ) needs Alloc {
+        if flag_spec_is_empty(long_name, short_ch) or has_flag_conflict(in s, long_name, short_ch, false, 0usize) {
+            return
+        }
+        let has_def = Slice.len(default_val) > 0usize
+        let f = FlagSpec.{
+            long_name: String.from_str(long_name),
+            short_ch: short_ch,
+            takes_value: true,
+            val_name: String.from_str(val_name),
+            default_val: String.from_str(default_val),
+            has_default: has_def,
+            required: required,
+            help: String.from_str(help),
+            has_subcmd: false,
+            subcmd_idx: 0usize,
+        }
+        Vec.push(inout s.flags, move f)
+    }
+
+    // Adds a subcommand to the specification.
+    // Ignores empty or duplicate subcommand names.
+    pub fn add_subcommand(inout s: Spec, name: Str, about: Str) needs Alloc {
+        if Slice.len(name) == 0usize {
+            return
+        }
+        match find_subcmd_index(in s, name) {
+            .Some(_) => { return },
+            .None => {},
+        }
+        let sub = SubcmdSpec.{
+            name: String.from_str(name),
+            about: String.from_str(about),
+            flag_indices: Vec.[usize].new(),
+        }
+        Vec.push(inout s.subcmds, move sub)
+    }
+
+    // Adds a boolean flag scoped to a named subcommand.
+    // Returns false if the subcommand does not exist or if the flag is empty or duplicate.
+    pub fn add_subcommand_flag(
+        inout s: Spec,
+        subcmd_name: Str,
+        long_name: Str,
+        short_ch: u8,
+        help: Str,
+    ) -> bool needs Alloc {
+        if flag_spec_is_empty(long_name, short_ch) {
+            return false
+        }
+        match find_subcmd_index(in s, subcmd_name) {
+            .Some(sc_idx) => {
+                if has_flag_conflict(in s, long_name, short_ch, true, sc_idx) {
+                    return false
+                }
+                let flag_idx = Vec.len(s.flags)
+                let f = FlagSpec.{
+                    long_name: String.from_str(long_name),
+                    short_ch: short_ch,
+                    takes_value: false,
+                    val_name: String.new(),
+                    default_val: String.new(),
+                    has_default: false,
+                    required: false,
+                    help: String.from_str(help),
+                    has_subcmd: true,
+                    subcmd_idx: sc_idx,
+                }
+                Vec.push(inout s.flags, move f)
+                Vec.push(inout s.subcmds[sc_idx].flag_indices, flag_idx)
+                true
+            },
+            .None => false,
+        }
+    }
+
+    // Adds a value-taking option scoped to a named subcommand.
+    // Returns false if the subcommand does not exist or if the option is empty or duplicate.
+    pub fn add_subcommand_option(
+        inout s: Spec,
+        subcmd_name: Str,
+        long_name: Str,
+        short_ch: u8,
+        val_name: Str,
+        default_val: Str,
+        required: bool,
+        help: Str,
+    ) -> bool needs Alloc {
+        if flag_spec_is_empty(long_name, short_ch) {
+            return false
+        }
+        match find_subcmd_index(in s, subcmd_name) {
+            .Some(sc_idx) => {
+                if has_flag_conflict(in s, long_name, short_ch, true, sc_idx) {
+                    return false
+                }
+                let flag_idx = Vec.len(s.flags)
+                let has_def = Slice.len(default_val) > 0usize
+                let f = FlagSpec.{
+                    long_name: String.from_str(long_name),
+                    short_ch: short_ch,
+                    takes_value: true,
+                    val_name: String.from_str(val_name),
+                    default_val: String.from_str(default_val),
+                    has_default: has_def,
+                    required: required,
+                    help: String.from_str(help),
+                    has_subcmd: true,
+                    subcmd_idx: sc_idx,
+                }
+                Vec.push(inout s.flags, move f)
+                Vec.push(inout s.subcmds[sc_idx].flag_indices, flag_idx)
+                true
+            },
+            .None => false,
+        }
+    }
+
+    // Parses command-line arguments against the specification.
+    pub fn parse(in s: Spec, args: view [Str]) -> Matches needs Alloc fails ParseError {
+        let flag_count = Vec.len(s.flags)
+        var m = Matches.{
+            flag_names: Vec.[String].with_capacity(flag_count),
+            flag_present: Vec.[bool].with_capacity(flag_count),
+            flag_is_subcmd: Vec.[bool].with_capacity(flag_count),
+            flag_val_idx: Vec.[usize].with_capacity(flag_count),
+            values: Vec.[String].new(),
+            positionals: Vec.[String].new(),
+            subcmd: String.new(),
+            has_subcmd: false,
+            help_requested: false,
+            version_requested: false,
         }
 
-        if arg == "--" {
-            after_sep = true
-            i = i + 1usize
-            continue
+        for k in 0usize..flag_count {
+            if String.len(s.flags[k].long_name) > 0usize {
+                Vec.push(inout m.flag_names, String.from_str(String.as_str(s.flags[k].long_name)))
+            } else if s.flags[k].short_ch != 0u8 {
+                var short_name = String.with_capacity(1usize)
+                push_byte(inout short_name, s.flags[k].short_ch)
+                Vec.push(inout m.flag_names, move short_name)
+            } else {
+                Vec.push(inout m.flag_names, String.new())
+            }
+            Vec.push(inout m.flag_present, false)
+            Vec.push(inout m.flag_is_subcmd, s.flags[k].has_subcmd)
+            Vec.push(inout m.flag_val_idx, 0usize)
         }
 
-        // Long flag or option: --flag, --opt=val, --opt val.
-        if (alen > 2usize) and (arg[0usize] == '-') and (arg[1usize] == '-') {
-            let body = Slice.sub(arg, 2usize, alen)
-            match find_byte(body, '=') {
-                .Some(eq_pos) => {
-                    let name = Slice.sub(body, 0usize, eq_pos)
-                    let val = Slice.sub(body, eq_pos + 1usize, Slice.len(body))
-                    match find_flag_by_long(in s, name, m.has_subcmd, matched_subcmd_idx) {
-                        .Some(idx) => {
-                            if !s.flags[idx].takes_value {
-                                let msg = String.fmt("flag '--{}' does not accept a value", name)
-                                fail make_error(ErrorKind.UnexpectedValue, arg, String.as_str(msg))
-                            }
-                            set_flag_value(inout m, idx, val)
-                        },
-                        .None => {
-                            if (name == "help") or (has_version and (name == "version")) {
-                                let msg = String.fmt("flag '--{}' does not accept a value", name)
-                                fail make_error(ErrorKind.UnexpectedValue, arg, String.as_str(msg))
-                            }
-                            let msg = String.fmt("unknown flag '--{}'", name)
-                            fail make_error(ErrorKind.UnknownFlag, arg, String.as_str(msg))
-                        },
-                    }
-                },
-                .None => {
-                    match find_flag_by_long(in s, body, m.has_subcmd, matched_subcmd_idx) {
-                        .Some(idx) => {
-                            if s.flags[idx].takes_value {
-                                if (i + 1usize) >= argc {
-                                    let msg = String.fmt("option '--{}' requires a value", body)
-                                    fail make_error(ErrorKind.MissingValue, arg, String.as_str(msg))
+        let has_version = String.len(s.version) > 0usize
+        let argc = Slice.len(args)
+        var i: usize = 0usize
+        var after_sep = false
+        var matched_subcmd_idx: usize = 0usize
+
+        loop {
+            if i >= argc {
+                break
+            }
+            let arg = args[i]
+            let alen = Slice.len(arg)
+
+            if after_sep {
+                Vec.push(inout m.positionals, String.from_str(arg))
+                i = i + 1usize
+                continue
+            }
+
+            if arg == "--" {
+                after_sep = true
+                i = i + 1usize
+                continue
+            }
+
+            // Long flag or option: --flag, --opt=val, --opt val.
+            if (alen > 2usize) and (arg[0usize] == '-') and (arg[1usize] == '-') {
+                let body = Slice.sub(arg, 2usize, alen)
+                match find_byte(body, '=') {
+                    .Some(eq_pos) => {
+                        let name = Slice.sub(body, 0usize, eq_pos)
+                        let val = Slice.sub(body, eq_pos + 1usize, Slice.len(body))
+                        match find_flag_by_long(in s, name, m.has_subcmd, matched_subcmd_idx) {
+                            .Some(idx) => {
+                                if !s.flags[idx].takes_value {
+                                    let msg = String.fmt("flag '--{}' does not accept a value", name)
+                                    fail make_error(ErrorKind.UnexpectedValue, arg, String.as_str(msg))
                                 }
-                                i = i + 1usize
-                                set_flag_value(inout m, idx, args[i])
-                            } else {
-                                m.flag_present[idx] = true
-                            }
-                        },
-                        .None => {
-                            if body == "help" {
-                                m.help_requested = true
-                            } else if has_version and (body == "version") {
-                                m.version_requested = true
-                            } else {
-                                let msg = String.fmt("unknown flag '--{}'", body)
+                                set_flag_value(inout m, idx, val)
+                            },
+                            .None => {
+                                if (name == "help") or (has_version and (name == "version")) {
+                                    let msg = String.fmt("flag '--{}' does not accept a value", name)
+                                    fail make_error(ErrorKind.UnexpectedValue, arg, String.as_str(msg))
+                                }
+                                let msg = String.fmt("unknown flag '--{}'", name)
                                 fail make_error(ErrorKind.UnknownFlag, arg, String.as_str(msg))
-                            }
-                        },
-                    }
-                },
-            }
-            i = i + 1usize
-            continue
-        }
-
-        // Short flag or option: -s, -s val, -s=val, -abc, -oval.
-        if (alen >= 2usize) and (arg[0usize] == '-') {
-            if (alen > 2usize) and (arg[2usize] == '=') {
-                let ch = arg[1usize]
-                let val = Slice.sub(arg, 3usize, alen)
-                match find_flag_by_short(in s, ch, m.has_subcmd, matched_subcmd_idx) {
-                    .Some(idx) => {
-                        if !s.flags[idx].takes_value {
-                            var flag_str = String.with_capacity(2usize)
-                            String.push_str(inout flag_str, "-")
-                            push_byte(inout flag_str, ch)
-                            let msg = String.fmt("flag '{}' does not accept a value", String.as_str(flag_str))
-                            fail make_error(ErrorKind.UnexpectedValue, arg, String.as_str(msg))
+                            },
                         }
-                        set_flag_value(inout m, idx, val)
                     },
                     .None => {
-                        var flag_str = String.with_capacity(2usize)
-                        String.push_str(inout flag_str, "-")
-                        push_byte(inout flag_str, ch)
-                        if (ch == 'h') or (has_version and (ch == 'V')) {
-                            let msg = String.fmt("flag '{}' does not accept a value", String.as_str(flag_str))
-                            fail make_error(ErrorKind.UnexpectedValue, arg, String.as_str(msg))
+                        match find_flag_by_long(in s, body, m.has_subcmd, matched_subcmd_idx) {
+                            .Some(idx) => {
+                                if s.flags[idx].takes_value {
+                                    if (i + 1usize) >= argc {
+                                        let msg = String.fmt("option '--{}' requires a value", body)
+                                        fail make_error(ErrorKind.MissingValue, arg, String.as_str(msg))
+                                    }
+                                    i = i + 1usize
+                                    set_flag_value(inout m, idx, args[i])
+                                } else {
+                                    m.flag_present[idx] = true
+                                }
+                            },
+                            .None => {
+                                if body == "help" {
+                                    m.help_requested = true
+                                } else if has_version and (body == "version") {
+                                    m.version_requested = true
+                                } else {
+                                    let msg = String.fmt("unknown flag '--{}'", body)
+                                    fail make_error(ErrorKind.UnknownFlag, arg, String.as_str(msg))
+                                }
+                            },
                         }
-                        let msg = String.fmt("unknown flag '{}'", String.as_str(flag_str))
-                        fail make_error(ErrorKind.UnknownFlag, arg, String.as_str(msg))
                     },
                 }
                 i = i + 1usize
                 continue
             }
 
-            var j: usize = 1usize
-            loop {
-                if j >= alen {
-                    break
-                }
-                let ch = arg[j]
-                match find_flag_by_short(in s, ch, m.has_subcmd, matched_subcmd_idx) {
-                    .Some(idx) => {
-                        if s.flags[idx].takes_value {
-                            if (j + 1usize) < alen {
-                                let rest = Slice.sub(arg, j + 1usize, alen)
-                                set_flag_value(inout m, idx, rest)
-                                break
-                            }
-                            if (i + 1usize) >= argc {
+            // Short flag or option: -s, -s val, -s=val, -abc, -oval.
+            if (alen >= 2usize) and (arg[0usize] == '-') {
+                if (alen > 2usize) and (arg[2usize] == '=') {
+                    let ch = arg[1usize]
+                    let val = Slice.sub(arg, 3usize, alen)
+                    match find_flag_by_short(in s, ch, m.has_subcmd, matched_subcmd_idx) {
+                        .Some(idx) => {
+                            if !s.flags[idx].takes_value {
                                 var flag_str = String.with_capacity(2usize)
                                 String.push_str(inout flag_str, "-")
                                 push_byte(inout flag_str, ch)
-                                let msg = String.fmt("option '{}' requires a value", String.as_str(flag_str))
-                                fail make_error(ErrorKind.MissingValue, String.as_str(flag_str), String.as_str(msg))
+                                let msg = String.fmt("flag '{}' does not accept a value", String.as_str(flag_str))
+                                fail make_error(ErrorKind.UnexpectedValue, arg, String.as_str(msg))
                             }
-                            i = i + 1usize
-                            set_flag_value(inout m, idx, args[i])
-                            break
-                        } else {
-                            m.flag_present[idx] = true
-                        }
-                    },
-                    .None => {
-                        if ch == 'h' {
-                            m.help_requested = true
-                        } else if has_version and (ch == 'V') {
-                            m.version_requested = true
-                        } else {
+                            set_flag_value(inout m, idx, val)
+                        },
+                        .None => {
                             var flag_str = String.with_capacity(2usize)
                             String.push_str(inout flag_str, "-")
                             push_byte(inout flag_str, ch)
+                            if (ch == 'h') or (has_version and (ch == 'V')) {
+                                let msg = String.fmt("flag '{}' does not accept a value", String.as_str(flag_str))
+                                fail make_error(ErrorKind.UnexpectedValue, arg, String.as_str(msg))
+                            }
                             let msg = String.fmt("unknown flag '{}'", String.as_str(flag_str))
-                            fail make_error(ErrorKind.UnknownFlag, String.as_str(flag_str), String.as_str(msg))
-                        }
-                    },
-                }
-                j = j + 1usize
-            }
-            i = i + 1usize
-            continue
-        }
-
-        // First non-flag token matches a subcommand when one exists.
-        if (!m.has_subcmd) and (Vec.len(s.subcmds) > 0usize) and (Vec.len(m.positionals) == 0usize) {
-            match find_subcmd_index(in s, arg) {
-                .Some(sc_idx) => {
-                    m.has_subcmd = true
-                    matched_subcmd_idx = sc_idx
-                    String.push_str(inout m.subcmd, arg)
+                            fail make_error(ErrorKind.UnknownFlag, arg, String.as_str(msg))
+                        },
+                    }
                     i = i + 1usize
                     continue
-                },
-                .None => {},
+                }
+
+                var j: usize = 1usize
+                loop {
+                    if j >= alen {
+                        break
+                    }
+                    let ch = arg[j]
+                    match find_flag_by_short(in s, ch, m.has_subcmd, matched_subcmd_idx) {
+                        .Some(idx) => {
+                            if s.flags[idx].takes_value {
+                                if (j + 1usize) < alen {
+                                    let rest = Slice.sub(arg, j + 1usize, alen)
+                                    set_flag_value(inout m, idx, rest)
+                                    break
+                                }
+                                if (i + 1usize) >= argc {
+                                    var flag_str = String.with_capacity(2usize)
+                                    String.push_str(inout flag_str, "-")
+                                    push_byte(inout flag_str, ch)
+                                    let msg = String.fmt("option '{}' requires a value", String.as_str(flag_str))
+                                    fail make_error(ErrorKind.MissingValue, String.as_str(flag_str), String.as_str(msg))
+                                }
+                                i = i + 1usize
+                                set_flag_value(inout m, idx, args[i])
+                                break
+                            } else {
+                                m.flag_present[idx] = true
+                            }
+                        },
+                        .None => {
+                            if ch == 'h' {
+                                m.help_requested = true
+                            } else if has_version and (ch == 'V') {
+                                m.version_requested = true
+                            } else {
+                                var flag_str = String.with_capacity(2usize)
+                                String.push_str(inout flag_str, "-")
+                                push_byte(inout flag_str, ch)
+                                let msg = String.fmt("unknown flag '{}'", String.as_str(flag_str))
+                                fail make_error(ErrorKind.UnknownFlag, String.as_str(flag_str), String.as_str(msg))
+                            }
+                        },
+                    }
+                    j = j + 1usize
+                }
+                i = i + 1usize
+                continue
             }
+
+            // First non-flag token matches a subcommand when one exists.
+            if (!m.has_subcmd) and (Vec.len(s.subcmds) > 0usize) and (Vec.len(m.positionals) == 0usize) {
+                match find_subcmd_index(in s, arg) {
+                    .Some(sc_idx) => {
+                        m.has_subcmd = true
+                        matched_subcmd_idx = sc_idx
+                        String.push_str(inout m.subcmd, arg)
+                        i = i + 1usize
+                        continue
+                    },
+                    .None => {},
+                }
+            }
+
+            Vec.push(inout m.positionals, String.from_str(arg))
+            i = i + 1usize
         }
 
-        Vec.push(inout m.positionals, String.from_str(arg))
-        i = i + 1usize
-    }
-
-    // Apply defaults only for active flags so inactive subcommand defaults stay hidden.
-    for k in 0usize..flag_count {
-        let active = (!s.flags[k].has_subcmd) or (m.has_subcmd and (s.flags[k].subcmd_idx == matched_subcmd_idx))
-        if active and s.flags[k].takes_value and s.flags[k].has_default and (m.flag_val_idx[k] == 0usize) {
-            Vec.push(inout m.values, String.from_str(String.as_str(s.flags[k].default_val)))
-            m.flag_val_idx[k] = Vec.len(m.values)
-        }
-    }
-
-    // Validate required options unless the arguments request help or version.
-    if (!m.help_requested) and (!m.version_requested) {
+        // Apply defaults only for active flags so inactive subcommand defaults stay hidden.
         for k in 0usize..flag_count {
             let active = (!s.flags[k].has_subcmd) or (m.has_subcmd and (s.flags[k].subcmd_idx == matched_subcmd_idx))
-            if active and s.flags[k].required and (m.flag_val_idx[k] == 0usize) {
-                let disp = flag_display_name(in s.flags[k])
-                let msg = String.fmt("missing required option '{}'", String.as_str(disp))
-                fail make_error(ErrorKind.MissingRequired, String.as_str(disp), String.as_str(msg))
+            if active and s.flags[k].takes_value and s.flags[k].has_default and (m.flag_val_idx[k] == 0usize) {
+                Vec.push(inout m.values, String.from_str(String.as_str(s.flags[k].default_val)))
+                m.flag_val_idx[k] = Vec.len(m.values)
             }
         }
-    }
 
-    move m
-}
-
-// Parses a process argv slice by skipping argv[0] when present.
-pub fn parse_argv(in s: Spec, argv: view [Str]) -> Matches needs Alloc fails ParseError {
-    let n = Slice.len(argv)
-    let rest = if n <= 1usize {
-        Slice.sub(argv, 0usize, 0usize)
-    } else {
-        Slice.sub(argv, 1usize, n)
-    }
-    parse(in s, rest) catch |e| {
-        fail move e
-    }
-}
-
-// Reports whether the command line explicitly passes a flag or option.
-pub fn has_flag(in m: Matches, name: Str) -> bool {
-    let n = Vec.len(m.flag_names)
-    for i in 0usize..n {
-        if String.as_str(m.flag_names[i]) == name {
-            if m.flag_present[i] {
-                return true
-            }
-        }
-    }
-    false
-}
-
-// Returns the parsed or default value of an option, or None when unset.
-pub fn get_option(in m: Matches, name: Str) -> Option[Str] {
-    let n = Vec.len(m.flag_names)
-    // Prefer explicit subcommand, then explicit global, then default subcommand, then default global.
-    var best_rank: u8 = 0u8
-    var best_vidx: usize = 0usize
-    for i in 0usize..n {
-        if String.as_str(m.flag_names[i]) == name {
-            let vidx = m.flag_val_idx[i]
-            if vidx > 0usize {
-                var rank: u8 = 1u8
-                if m.flag_present[i] and m.flag_is_subcmd[i] {
-                    rank = 4u8
-                } else if m.flag_present[i] {
-                    rank = 3u8
-                } else if m.flag_is_subcmd[i] {
-                    rank = 2u8
-                }
-                if rank > best_rank {
-                    best_rank = rank
-                    best_vidx = vidx
+        // Validate required options unless the arguments request help or version.
+        if (!m.help_requested) and (!m.version_requested) {
+            for k in 0usize..flag_count {
+                let active = (!s.flags[k].has_subcmd) or (m.has_subcmd and (s.flags[k].subcmd_idx == matched_subcmd_idx))
+                if active and s.flags[k].required and (m.flag_val_idx[k] == 0usize) {
+                    let disp = flag_display_name(in s.flags[k])
+                    let msg = String.fmt("missing required option '{}'", String.as_str(disp))
+                    fail make_error(ErrorKind.MissingRequired, String.as_str(disp), String.as_str(msg))
                 }
             }
         }
-    }
-    if best_vidx > 0usize {
-        return Option.[Str].Some(String.as_str(m.values[best_vidx - 1usize]))
-    }
-    Option.[Str].None
-}
 
-// Returns the number of positional arguments captured during parsing.
-pub fn positional_len(in m: Matches) -> usize {
-    Vec.len(m.positionals)
-}
-
-// Returns the positional argument at idx, or None when out of bounds.
-pub fn positional_at(in m: Matches, idx: usize) -> Option[Str] {
-    if idx >= Vec.len(m.positionals) {
-        return Option.[Str].None
-    }
-    Option.[Str].Some(String.as_str(m.positionals[idx]))
-}
-
-// Returns the matched subcommand name, or None when no subcommand matches.
-pub fn subcommand(in m: Matches) -> Option[Str] {
-    if !m.has_subcmd {
-        return Option.[Str].None
-    }
-    Option.[Str].Some(String.as_str(m.subcmd))
-}
-
-// Reports whether the arguments request -h or --help.
-pub fn help_requested(in m: Matches) -> bool {
-    m.help_requested
-}
-
-// Reports whether the arguments request -V or --version.
-pub fn version_requested(in m: Matches) -> bool {
-    m.version_requested
-}
-
-// Returns the human-readable error message from a ParseError.
-pub fn format_error(in e: ParseError) -> Str {
-    String.as_str(e.message)
-}
-
-// Formats aligned --help text for the specification.
-pub fn format_help(in s: Spec) -> String needs Alloc {
-    var out = String.with_capacity(512usize)
-    String.push_str(inout out, String.as_str(s.name))
-    if String.len(s.version) > 0usize {
-        String.push_str(inout out, " ")
-        String.push_str(inout out, String.as_str(s.version))
-    }
-    String.push_str(inout out, "\n")
-    if String.len(s.about) > 0usize {
-        String.push_str(inout out, String.as_str(s.about))
-        String.push_str(inout out, "\n")
+        move m
     }
 
-    String.push_str(inout out, "\nUsage: ")
-    String.push_str(inout out, String.as_str(s.name))
-    String.push_str(inout out, " [OPTIONS]")
-    if Vec.len(s.subcmds) > 0usize {
-        String.push_str(inout out, " [COMMAND]")
-    }
-    String.push_str(inout out, "\n")
-
-    // Compute option column labels and maximum width for clean alignment.
-    let flag_count = Vec.len(s.flags)
-    var left_cols = Vec.[String].new()
-    var right_cols = Vec.[String].new()
-    var max_left: usize = 0usize
-
-    for i in 0usize..flag_count {
-        if (!s.flags[i].has_subcmd) and (!flag_spec_is_empty(String.as_str(s.flags[i].long_name), s.flags[i].short_ch)) {
-            let left = format_flag_left(in s.flags[i])
-            let llen = String.len(left)
-            if llen > max_left {
-                max_left = llen
-            }
-            var desc = String.from_str(String.as_str(s.flags[i].help))
-            if s.flags[i].has_default {
-                if String.len(desc) > 0usize {
-                    String.push_str(inout desc, " ")
-                }
-                String.push_str(inout desc, "[default: ")
-                String.push_str(inout desc, String.as_str(s.flags[i].default_val))
-                String.push_str(inout desc, "]")
-            }
-            if s.flags[i].required {
-                if String.len(desc) > 0usize {
-                    String.push_str(inout desc, " ")
-                }
-                String.push_str(inout desc, "[required]")
-            }
-            Vec.push(inout left_cols, move left)
-            Vec.push(inout right_cols, move desc)
-        }
-    }
-
-    let show_h = !has_global_short(in s, 'h')
-    let show_help = !has_global_long(in s, "help")
-    if show_h or show_help {
-        let help_label: Str = if show_h and show_help {
-            "  -h, --help"
-        } else if show_h {
-            "  -h"
+    // Parses a process argv slice by skipping argv[0] when present.
+    pub fn parse_argv(in s: Spec, argv: view [Str]) -> Matches needs Alloc fails ParseError {
+        let n = Slice.len(argv)
+        let rest = if n <= 1usize {
+            Slice.sub(argv, 0usize, 0usize)
         } else {
-            "      --help"
+            Slice.sub(argv, 1usize, n)
         }
-        let help_left = String.from_str(help_label)
-        if String.len(help_left) > max_left {
-            max_left = String.len(help_left)
-        }
-        Vec.push(inout left_cols, move help_left)
-        Vec.push(inout right_cols, String.from_str("Print help information"))
-    }
-
-    if String.len(s.version) > 0usize {
-        let show_v = !has_global_short(in s, 'V')
-        let show_ver = !has_global_long(in s, "version")
-        if show_v or show_ver {
-            let ver_label: Str = if show_v and show_ver {
-                "  -V, --version"
-            } else if show_v {
-                "  -V"
-            } else {
-                "      --version"
-            }
-            let ver_left = String.from_str(ver_label)
-            if String.len(ver_left) > max_left {
-                max_left = String.len(ver_left)
-            }
-            Vec.push(inout left_cols, move ver_left)
-            Vec.push(inout right_cols, String.from_str("Print version information"))
+        Spec.parse(in s, rest) catch |e| {
+            fail move e
         }
     }
 
-    String.push_str(inout out, "\nOptions:\n")
-    let row_count = Vec.len(left_cols)
-    let pad_col = max_left + 2usize
-    for i in 0usize..row_count {
-        let lstr = String.as_str(left_cols[i])
-        let rstr = String.as_str(right_cols[i])
-        String.push_str(inout out, lstr)
-        if Slice.len(rstr) > 0usize {
-            push_spaces(inout out, pad_col - Slice.len(lstr))
-            String.push_str(inout out, rstr)
+    // Formats aligned --help text for the specification.
+    pub fn format_help(in s: Spec) -> String needs Alloc {
+        var out = String.with_capacity(512usize)
+        String.push_str(inout out, String.as_str(s.name))
+        if String.len(s.version) > 0usize {
+            String.push_str(inout out, " ")
+            String.push_str(inout out, String.as_str(s.version))
         }
         String.push_str(inout out, "\n")
-    }
+        if String.len(s.about) > 0usize {
+            String.push_str(inout out, String.as_str(s.about))
+            String.push_str(inout out, "\n")
+        }
 
-    let sub_count = Vec.len(s.subcmds)
-    if sub_count > 0usize {
-        var max_sub: usize = 0usize
-        for i in 0usize..sub_count {
-            let slen = String.len(s.subcmds[i].name) + 2usize
-            if slen > max_sub {
-                max_sub = slen
+        String.push_str(inout out, "\nUsage: ")
+        String.push_str(inout out, String.as_str(s.name))
+        String.push_str(inout out, " [OPTIONS]")
+        if Vec.len(s.subcmds) > 0usize {
+            String.push_str(inout out, " [COMMAND]")
+        }
+        String.push_str(inout out, "\n")
+
+        // Compute option column labels and maximum width for clean alignment.
+        let flag_count = Vec.len(s.flags)
+        var left_cols = Vec.[String].new()
+        var right_cols = Vec.[String].new()
+        var max_left: usize = 0usize
+
+        for i in 0usize..flag_count {
+            if (!s.flags[i].has_subcmd) and (!flag_spec_is_empty(String.as_str(s.flags[i].long_name), s.flags[i].short_ch)) {
+                let left = format_flag_left(in s.flags[i])
+                let llen = String.len(left)
+                if llen > max_left {
+                    max_left = llen
+                }
+                var desc = String.from_str(String.as_str(s.flags[i].help))
+                if s.flags[i].has_default {
+                    if String.len(desc) > 0usize {
+                        String.push_str(inout desc, " ")
+                    }
+                    String.push_str(inout desc, "[default: ")
+                    String.push_str(inout desc, String.as_str(s.flags[i].default_val))
+                    String.push_str(inout desc, "]")
+                }
+                if s.flags[i].required {
+                    if String.len(desc) > 0usize {
+                        String.push_str(inout desc, " ")
+                    }
+                    String.push_str(inout desc, "[required]")
+                }
+                Vec.push(inout left_cols, move left)
+                Vec.push(inout right_cols, move desc)
             }
         }
-        let sub_pad = max_sub + 2usize
-        String.push_str(inout out, "\nCommands:\n")
-        for i in 0usize..sub_count {
-            let sname = String.as_str(s.subcmds[i].name)
-            let sabout = String.as_str(s.subcmds[i].about)
-            String.push_str(inout out, "  ")
-            String.push_str(inout out, sname)
-            if Slice.len(sabout) > 0usize {
-                push_spaces(inout out, sub_pad - (Slice.len(sname) + 2usize))
-                String.push_str(inout out, sabout)
+
+        let show_h = !has_global_short(in s, 'h')
+        let show_help = !has_global_long(in s, "help")
+        if show_h or show_help {
+            let help_label: Str = if show_h and show_help {
+                "  -h, --help"
+            } else if show_h {
+                "  -h"
+            } else {
+                "      --help"
+            }
+            let help_left = String.from_str(help_label)
+            if String.len(help_left) > max_left {
+                max_left = String.len(help_left)
+            }
+            Vec.push(inout left_cols, move help_left)
+            Vec.push(inout right_cols, String.from_str("Print help information"))
+        }
+
+        if String.len(s.version) > 0usize {
+            let show_v = !has_global_short(in s, 'V')
+            let show_ver = !has_global_long(in s, "version")
+            if show_v or show_ver {
+                let ver_label: Str = if show_v and show_ver {
+                    "  -V, --version"
+                } else if show_v {
+                    "  -V"
+                } else {
+                    "      --version"
+                }
+                let ver_left = String.from_str(ver_label)
+                if String.len(ver_left) > max_left {
+                    max_left = String.len(ver_left)
+                }
+                Vec.push(inout left_cols, move ver_left)
+                Vec.push(inout right_cols, String.from_str("Print version information"))
+            }
+        }
+
+        String.push_str(inout out, "\nOptions:\n")
+        let row_count = Vec.len(left_cols)
+        let pad_col = max_left + 2usize
+        for i in 0usize..row_count {
+            let lstr = String.as_str(left_cols[i])
+            let rstr = String.as_str(right_cols[i])
+            String.push_str(inout out, lstr)
+            if Slice.len(rstr) > 0usize {
+                push_spaces(inout out, pad_col - Slice.len(lstr))
+                String.push_str(inout out, rstr)
             }
             String.push_str(inout out, "\n")
         }
+
+        let sub_count = Vec.len(s.subcmds)
+        if sub_count > 0usize {
+            var max_sub: usize = 0usize
+            for i in 0usize..sub_count {
+                let slen = String.len(s.subcmds[i].name) + 2usize
+                if slen > max_sub {
+                    max_sub = slen
+                }
+            }
+            let sub_pad = max_sub + 2usize
+            String.push_str(inout out, "\nCommands:\n")
+            for i in 0usize..sub_count {
+                let sname = String.as_str(s.subcmds[i].name)
+                let sabout = String.as_str(s.subcmds[i].about)
+                String.push_str(inout out, "  ")
+                String.push_str(inout out, sname)
+                if Slice.len(sabout) > 0usize {
+                    push_spaces(inout out, sub_pad - (Slice.len(sname) + 2usize))
+                    String.push_str(inout out, sabout)
+                }
+                String.push_str(inout out, "\n")
+            }
+        }
+
+        move out
+    }
+}
+
+impl Matches {
+    // Reports whether the command line explicitly passes a flag or option.
+    pub fn has_flag(in m: Matches, name: Str) -> bool {
+        let n = Vec.len(m.flag_names)
+        for i in 0usize..n {
+            if String.as_str(m.flag_names[i]) == name {
+                if m.flag_present[i] {
+                    return true
+                }
+            }
+        }
+        false
     }
 
-    move out
+    // Returns the parsed or default value of an option, or None when unset.
+    pub fn get_option(in m: Matches, name: Str) -> Option[Str] {
+        let n = Vec.len(m.flag_names)
+        // Prefer explicit subcommand, then explicit global, then default subcommand, then default global.
+        var best_rank: u8 = 0u8
+        var best_vidx: usize = 0usize
+        for i in 0usize..n {
+            if String.as_str(m.flag_names[i]) == name {
+                let vidx = m.flag_val_idx[i]
+                if vidx > 0usize {
+                    var rank: u8 = 1u8
+                    if m.flag_present[i] and m.flag_is_subcmd[i] {
+                        rank = 4u8
+                    } else if m.flag_present[i] {
+                        rank = 3u8
+                    } else if m.flag_is_subcmd[i] {
+                        rank = 2u8
+                    }
+                    if rank > best_rank {
+                        best_rank = rank
+                        best_vidx = vidx
+                    }
+                }
+            }
+        }
+        if best_vidx > 0usize {
+            return Option.[Str].Some(String.as_str(m.values[best_vidx - 1usize]))
+        }
+        Option.[Str].None
+    }
+
+    // Returns the number of positional arguments captured during parsing.
+    pub fn positional_len(in m: Matches) -> usize {
+        Vec.len(m.positionals)
+    }
+
+    // Returns the positional argument at idx, or None when out of bounds.
+    pub fn positional_at(in m: Matches, idx: usize) -> Option[Str] {
+        if idx >= Vec.len(m.positionals) {
+            return Option.[Str].None
+        }
+        Option.[Str].Some(String.as_str(m.positionals[idx]))
+    }
+
+    // Returns the matched subcommand name, or None when no subcommand matches.
+    pub fn subcommand(in m: Matches) -> Option[Str] {
+        if !m.has_subcmd {
+            return Option.[Str].None
+        }
+        Option.[Str].Some(String.as_str(m.subcmd))
+    }
+
+    // Reports whether the arguments request -h or --help.
+    pub fn help_requested(in m: Matches) -> bool {
+        m.help_requested
+    }
+
+    // Reports whether the arguments request -V or --version.
+    pub fn version_requested(in m: Matches) -> bool {
+        m.version_requested
+    }
+}
+
+impl ParseError {
+    // Returns the human-readable error message from a ParseError.
+    pub fn format(in e: ParseError) -> Str {
+        String.as_str(e.message)
+    }
 }
 
 fn str_contains(haystack: Str, needle: Str) -> bool {
@@ -870,159 +876,159 @@ fn str_contains(haystack: Str, needle: Str) -> bool {
 }
 
 test "parse boolean flags options short forms and defaults" {
-    var spec = new("demo", "Demo command line tool")
-    set_version(inout spec, "1.2.3")
-    add_flag(inout spec, "verbose", 'v', "Enable verbose logging")
-    add_flag(inout spec, "quiet", 'q', "Suppress output")
-    add_option(inout spec, "output", 'o', "FILE", "out.bin", false, "Output file path")
-    add_option(inout spec, "jobs", 'j', "N", "4", false, "Parallel worker count")
-    add_option(inout spec, "config", 0u8, "PATH", "", false, "Optional config path")
+    var spec = Spec.new("demo", "Demo command line tool")
+    Spec.set_version(inout spec, "1.2.3")
+    Spec.add_flag(inout spec, "verbose", 'v', "Enable verbose logging")
+    Spec.add_flag(inout spec, "quiet", 'q', "Suppress output")
+    Spec.add_option(inout spec, "output", 'o', "FILE", "out.bin", false, "Output file path")
+    Spec.add_option(inout spec, "jobs", 'j', "N", "4", false, "Parallel worker count")
+    Spec.add_option(inout spec, "config", 0u8, "PATH", "", false, "Optional config path")
 
     // Long flag, --opt=val, short option with space, and positional arguments.
     let argv1: [Str; 6] = ["--verbose", "--output=app.elf", "-j", "8", "src/main.stria", "extra.stria"]
-    let m1 = parse(in spec, Slice.as_view(argv1)) catch |_| {
+    let m1 = Spec.parse(in spec, Slice.as_view(argv1)) catch |_| {
         assert(false)
         return
     }
-    assert(has_flag(in m1, "verbose"))
-    assert(!has_flag(in m1, "quiet"))
-    assert(!help_requested(in m1))
-    assert(!version_requested(in m1))
-    match get_option(in m1, "output") {
+    assert(Matches.has_flag(in m1, "verbose"))
+    assert(!Matches.has_flag(in m1, "quiet"))
+    assert(!Matches.help_requested(in m1))
+    assert(!Matches.version_requested(in m1))
+    match Matches.get_option(in m1, "output") {
         .Some(v) => assert(v == "app.elf"),
         .None => assert(false),
     }
-    match get_option(in m1, "jobs") {
+    match Matches.get_option(in m1, "jobs") {
         .Some(v) => assert(v == "8"),
         .None => assert(false),
     }
-    match get_option(in m1, "config") {
+    match Matches.get_option(in m1, "config") {
         .Some(_) => assert(false),
         .None => {},
     }
-    assert(positional_len(in m1) == 2usize)
-    match positional_at(in m1, 0usize) {
+    assert(Matches.positional_len(in m1) == 2usize)
+    match Matches.positional_at(in m1, 0usize) {
         .Some(v) => assert(v == "src/main.stria"),
         .None => assert(false),
     }
-    match positional_at(in m1, 1usize) {
+    match Matches.positional_at(in m1, 1usize) {
         .Some(v) => assert(v == "extra.stria"),
         .None => assert(false),
     }
-    match positional_at(in m1, 2usize) {
+    match Matches.positional_at(in m1, 2usize) {
         .Some(_) => assert(false),
         .None => {},
     }
 
     // Defaults apply when arguments omit options, and bundled short flags plus --opt val work.
     let argv2: [Str; 4] = ["-vq", "--config", "/etc/demo.toml", "-j12"]
-    let m2 = parse(in spec, Slice.as_view(argv2)) catch |_| {
+    let m2 = Spec.parse(in spec, Slice.as_view(argv2)) catch |_| {
         assert(false)
         return
     }
-    assert(has_flag(in m2, "verbose"))
-    assert(has_flag(in m2, "quiet"))
-    assert(!has_flag(in m2, "output"))
-    match get_option(in m2, "output") {
+    assert(Matches.has_flag(in m2, "verbose"))
+    assert(Matches.has_flag(in m2, "quiet"))
+    assert(!Matches.has_flag(in m2, "output"))
+    match Matches.get_option(in m2, "output") {
         .Some(v) => assert(v == "out.bin"),
         .None => assert(false),
     }
-    match get_option(in m2, "config") {
+    match Matches.get_option(in m2, "config") {
         .Some(v) => assert(v == "/etc/demo.toml"),
         .None => assert(false),
     }
-    match get_option(in m2, "jobs") {
+    match Matches.get_option(in m2, "jobs") {
         .Some(v) => assert(v == "12"),
         .None => assert(false),
     }
 }
 
 test "parse double dash separator and subcommands" {
-    var spec = new("forge", "Project manager")
-    add_flag(inout spec, "verbose", 'v', "Verbose output")
-    add_subcommand(inout spec, "build", "Compile project targets")
-    add_subcommand(inout spec, "test", "Run project tests")
-    assert(add_subcommand_flag(inout spec, "build", "release", 'r', "Build in release mode"))
-    assert(add_subcommand_option(inout spec, "test", "filter", 'f', "PAT", "", false, "Filter tests"))
-    assert(add_subcommand_option(inout spec, "test", "runner", 0u8, "NAME", "default", false, "Test runner"))
-    assert(!add_subcommand_flag(inout spec, "missing", "x", 0u8, "Unused"))
+    var spec = Spec.new("forge", "Project manager")
+    Spec.add_flag(inout spec, "verbose", 'v', "Verbose output")
+    Spec.add_subcommand(inout spec, "build", "Compile project targets")
+    Spec.add_subcommand(inout spec, "test", "Run project tests")
+    assert(Spec.add_subcommand_flag(inout spec, "build", "release", 'r', "Build in release mode"))
+    assert(Spec.add_subcommand_option(inout spec, "test", "filter", 'f', "PAT", "", false, "Filter tests"))
+    assert(Spec.add_subcommand_option(inout spec, "test", "runner", 0u8, "NAME", "default", false, "Test runner"))
+    assert(!Spec.add_subcommand_flag(inout spec, "missing", "x", 0u8, "Unused"))
 
     let argv1: [Str; 5] = ["-v", "build", "--release", "--", "--not-a-flag"]
-    let m1 = parse(in spec, Slice.as_view(argv1)) catch |_| {
+    let m1 = Spec.parse(in spec, Slice.as_view(argv1)) catch |_| {
         assert(false)
         return
     }
-    assert(has_flag(in m1, "verbose"))
-    assert(has_flag(in m1, "release"))
-    match subcommand(in m1) {
+    assert(Matches.has_flag(in m1, "verbose"))
+    assert(Matches.has_flag(in m1, "release"))
+    match Matches.subcommand(in m1) {
         .Some(sc) => assert(sc == "build"),
         .None => assert(false),
     }
-    match get_option(in m1, "runner") {
+    match Matches.get_option(in m1, "runner") {
         .Some(_) => assert(false),
         .None => {},
     }
-    assert(positional_len(in m1) == 1usize)
-    match positional_at(in m1, 0usize) {
+    assert(Matches.positional_len(in m1) == 1usize)
+    match Matches.positional_at(in m1, 0usize) {
         .Some(p) => assert(p == "--not-a-flag"),
         .None => assert(false),
     }
 
     // Subcommand name after -- stays a positional argument.
     let argv2: [Str; 3] = ["--", "build", "-v"]
-    let m2 = parse(in spec, Slice.as_view(argv2)) catch |_| {
+    let m2 = Spec.parse(in spec, Slice.as_view(argv2)) catch |_| {
         assert(false)
         return
     }
-    match subcommand(in m2) {
+    match Matches.subcommand(in m2) {
         .Some(_) => assert(false),
         .None => {},
     }
-    assert(positional_len(in m2) == 2usize)
-    match positional_at(in m2, 0usize) {
+    assert(Matches.positional_len(in m2) == 2usize)
+    match Matches.positional_at(in m2, 0usize) {
         .Some(p) => assert(p == "build"),
         .None => assert(false),
     }
-    match positional_at(in m2, 1usize) {
+    match Matches.positional_at(in m2, 1usize) {
         .Some(p) => assert(p == "-v"),
         .None => assert(false),
     }
 
     // parse_argv skips argv[0].
     let raw_argv: [Str; 4] = ["forge", "test", "-f=unit", "suite_a"]
-    let m3 = parse_argv(in spec, Slice.as_view(raw_argv)) catch |_| {
+    let m3 = Spec.parse_argv(in spec, Slice.as_view(raw_argv)) catch |_| {
         assert(false)
         return
     }
-    match subcommand(in m3) {
+    match Matches.subcommand(in m3) {
         .Some(sc) => assert(sc == "test"),
         .None => assert(false),
     }
-    match get_option(in m3, "filter") {
+    match Matches.get_option(in m3, "filter") {
         .Some(v) => assert(v == "unit"),
         .None => assert(false),
     }
-    match get_option(in m3, "runner") {
+    match Matches.get_option(in m3, "runner") {
         .Some(v) => assert(v == "default"),
         .None => assert(false),
     }
-    assert(positional_len(in m3) == 1usize)
+    assert(Matches.positional_len(in m3) == 1usize)
 }
 
 test "parse errors help version and format_help" {
-    var spec = new("stria-tool", "Builds and verifies projects")
-    set_version(inout spec, "0.4.0")
-    add_flag(inout spec, "verbose", 'v', "Print detailed logs")
-    add_option(inout spec, "input", 'i', "FILE", "", true, "Input source file")
-    add_option(inout spec, "mode", 0u8, "MODE", "debug", false, "Build mode")
-    add_subcommand(inout spec, "check", "Check source files")
+    var spec = Spec.new("stria-tool", "Builds and verifies projects")
+    Spec.set_version(inout spec, "0.4.0")
+    Spec.add_flag(inout spec, "verbose", 'v', "Print detailed logs")
+    Spec.add_option(inout spec, "input", 'i', "FILE", "", true, "Input source file")
+    Spec.add_option(inout spec, "mode", 0u8, "MODE", "debug", false, "Build mode")
+    Spec.add_subcommand(inout spec, "check", "Check source files")
 
     // Missing required option fails cleanly.
     let empty_argv: [Str; 1] = ["-v"]
     var saw_missing_req = false
-    let _ = parse(in spec, Slice.as_view(empty_argv)) catch |e| {
+    let _ = Spec.parse(in spec, Slice.as_view(empty_argv)) catch |e| {
         assert(e.kind == ErrorKind.MissingRequired)
-        assert(str_contains(format_error(in e), "--input"))
+        assert(str_contains(ParseError.format(in e), "--input"))
         saw_missing_req = true
         Matches.{
             flag_names: Vec.[String].new(),
@@ -1041,26 +1047,26 @@ test "parse errors help version and format_help" {
 
     // --help and -h bypass required option validation.
     let help_argv: [Str; 1] = ["--help"]
-    let mh = parse(in spec, Slice.as_view(help_argv)) catch |_| {
+    let mh = Spec.parse(in spec, Slice.as_view(help_argv)) catch |_| {
         assert(false)
         return
     }
-    assert(help_requested(in mh))
-    assert(!version_requested(in mh))
+    assert(Matches.help_requested(in mh))
+    assert(!Matches.version_requested(in mh))
 
     let ver_argv: [Str; 1] = ["-V"]
-    let mv = parse(in spec, Slice.as_view(ver_argv)) catch |_| {
+    let mv = Spec.parse(in spec, Slice.as_view(ver_argv)) catch |_| {
         assert(false)
         return
     }
-    assert(version_requested(in mv))
+    assert(Matches.version_requested(in mv))
 
     // Unknown flag produces UnknownFlag error.
     let bad_flag: [Str; 3] = ["-i", "a.stria", "--bogus"]
     var saw_unknown = false
-    let _ = parse(in spec, Slice.as_view(bad_flag)) catch |e| {
+    let _ = Spec.parse(in spec, Slice.as_view(bad_flag)) catch |e| {
         assert(e.kind == ErrorKind.UnknownFlag)
-        assert(str_contains(format_error(in e), "--bogus"))
+        assert(str_contains(ParseError.format(in e), "--bogus"))
         saw_unknown = true
         Matches.{
             flag_names: Vec.[String].new(),
@@ -1080,9 +1086,9 @@ test "parse errors help version and format_help" {
     // Missing value for option produces MissingValue error.
     let no_val: [Str; 1] = ["--input"]
     var saw_missing_val = false
-    let _ = parse(in spec, Slice.as_view(no_val)) catch |e| {
+    let _ = Spec.parse(in spec, Slice.as_view(no_val)) catch |e| {
         assert(e.kind == ErrorKind.MissingValue)
-        assert(str_contains(format_error(in e), "--input"))
+        assert(str_contains(ParseError.format(in e), "--input"))
         saw_missing_val = true
         Matches.{
             flag_names: Vec.[String].new(),
@@ -1102,9 +1108,9 @@ test "parse errors help version and format_help" {
     // Passing a value to a boolean flag produces UnexpectedValue error.
     let bad_bool: [Str; 3] = ["-i", "a.stria", "--verbose=yes"]
     var saw_unexpected = false
-    let _ = parse(in spec, Slice.as_view(bad_bool)) catch |e| {
+    let _ = Spec.parse(in spec, Slice.as_view(bad_bool)) catch |e| {
         assert(e.kind == ErrorKind.UnexpectedValue)
-        assert(str_contains(format_error(in e), "--verbose"))
+        assert(str_contains(ParseError.format(in e), "--verbose"))
         saw_unexpected = true
         Matches.{
             flag_names: Vec.[String].new(),
@@ -1122,7 +1128,7 @@ test "parse errors help version and format_help" {
     assert(saw_unexpected)
 
     // Help output includes usage, flags, defaults, required tags, and subcommands.
-    let help = format_help(in spec)
+    let help = Spec.format_help(in spec)
     let h = String.as_str(help)
     assert(str_contains(h, "stria-tool 0.4.0"))
     assert(str_contains(h, "Usage: stria-tool [OPTIONS] [COMMAND]"))
@@ -1153,69 +1159,69 @@ fn empty_matches() -> Matches needs Alloc {
 }
 
 test "parse edge cases partial shadowing duplicates and dash positional" {
-    var spec = new("edge", "Edge case tests")
-    set_version(inout spec, "3.0.0")
+    var spec = Spec.new("edge", "Edge case tests")
+    Spec.set_version(inout spec, "3.0.0")
     // Registration helpers ignore empty flag specs and empty subcommands.
-    add_flag(inout spec, "", 0u8, "Ignored empty flag")
-    add_option(inout spec, "", 0u8, "X", "", true, "Ignored empty option")
-    add_subcommand(inout spec, "", "Ignored empty subcommand")
+    Spec.add_flag(inout spec, "", 0u8, "Ignored empty flag")
+    Spec.add_option(inout spec, "", 0u8, "X", "", true, "Ignored empty option")
+    Spec.add_subcommand(inout spec, "", "Ignored empty subcommand")
 
     // Partially shadow -h and -V while leaving --help and --version active.
-    add_option(inout spec, "host", 'h', "HOST", "localhost", false, "Target host")
-    add_flag(inout spec, "verify", 'V', "Verify signatures")
+    Spec.add_option(inout spec, "host", 'h', "HOST", "localhost", false, "Target host")
+    Spec.add_flag(inout spec, "verify", 'V', "Verify signatures")
 
     // Registration helpers ignore duplicate flags and required options so the first wins.
-    add_option(inout spec, "host", 'H', "DUP", "", true, "Duplicate long name")
-    add_option(inout spec, "other", 'h', "DUP", "", true, "Duplicate short char")
-    add_subcommand(inout spec, "run", "Run task")
-    add_subcommand(inout spec, "run", "Duplicate run")
-    assert(!add_subcommand_flag(inout spec, "run", "", 0u8, "Empty subcommand flag"))
-    assert(add_subcommand_flag(inout spec, "run", "dry", 'd', "Dry run"))
-    assert(!add_subcommand_flag(inout spec, "run", "dry", 'x', "Duplicate subcommand flag"))
+    Spec.add_option(inout spec, "host", 'H', "DUP", "", true, "Duplicate long name")
+    Spec.add_option(inout spec, "other", 'h', "DUP", "", true, "Duplicate short char")
+    Spec.add_subcommand(inout spec, "run", "Run task")
+    Spec.add_subcommand(inout spec, "run", "Duplicate run")
+    assert(!Spec.add_subcommand_flag(inout spec, "run", "", 0u8, "Empty subcommand flag"))
+    assert(Spec.add_subcommand_flag(inout spec, "run", "dry", 'd', "Dry run"))
+    assert(!Spec.add_subcommand_flag(inout spec, "run", "dry", 'x', "Duplicate subcommand flag"))
     assert(Vec.len(spec.subcmds) == 1usize)
 
     // Single dash is a positional argument.
     let dash_args: [Str; 2] = ["-V", "-"]
-    let m_dash = parse(in spec, Slice.as_view(dash_args)) catch |_| {
+    let m_dash = Spec.parse(in spec, Slice.as_view(dash_args)) catch |_| {
         assert(false)
         return
     }
-    assert(has_flag(in m_dash, "verify"))
-    assert(!version_requested(in m_dash))
-    assert(positional_len(in m_dash) == 1usize)
-    match positional_at(in m_dash, 0usize) {
+    assert(Matches.has_flag(in m_dash, "verify"))
+    assert(!Matches.version_requested(in m_dash))
+    assert(Matches.positional_len(in m_dash) == 1usize)
+    match Matches.positional_at(in m_dash, 0usize) {
         .Some(p) => assert(p == "-"),
         .None => assert(false),
     }
 
     // Empty and single-element parse_argv succeed cleanly.
     let one_argv: [Str; 1] = ["edge"]
-    let m_empty = parse_argv(in spec, Slice.sub(Slice.as_view(one_argv), 0usize, 0usize)) catch |_| {
+    let m_empty = Spec.parse_argv(in spec, Slice.sub(Slice.as_view(one_argv), 0usize, 0usize)) catch |_| {
         assert(false)
         return
     }
-    assert(positional_len(in m_empty) == 0usize)
-    let m_prog = parse_argv(in spec, Slice.as_view(one_argv)) catch |_| {
+    assert(Matches.positional_len(in m_empty) == 0usize)
+    let m_prog = Spec.parse_argv(in spec, Slice.as_view(one_argv)) catch |_| {
         assert(false)
         return
     }
-    assert(positional_len(in m_prog) == 0usize)
+    assert(Matches.positional_len(in m_prog) == 0usize)
 
     // Unshadowed --help and --version still work and appear in format_help without -h/-V.
     let help_only: [Str; 1] = ["--help"]
-    let mh = parse(in spec, Slice.as_view(help_only)) catch |_| {
+    let mh = Spec.parse(in spec, Slice.as_view(help_only)) catch |_| {
         assert(false)
         return
     }
-    assert(help_requested(in mh))
+    assert(Matches.help_requested(in mh))
     let ver_only: [Str; 1] = ["--version"]
-    let mv = parse(in spec, Slice.as_view(ver_only)) catch |_| {
+    let mv = Spec.parse(in spec, Slice.as_view(ver_only)) catch |_| {
         assert(false)
         return
     }
-    assert(version_requested(in mv))
+    assert(Matches.version_requested(in mv))
 
-    let help_text = format_help(in spec)
+    let help_text = Spec.format_help(in spec)
     let hs = String.as_str(help_text)
     assert(str_contains(hs, "      --help"))
     assert(!str_contains(hs, "-h, --help"))
@@ -1223,13 +1229,13 @@ test "parse edge cases partial shadowing duplicates and dash positional" {
     assert(!str_contains(hs, "-V, --version"))
 
     // Built-in --help=1, --version=1, -h=1, and -V=1 fail with UnexpectedValue.
-    var spec2 = new("plain", "Plain built-ins")
-    set_version(inout spec2, "1.0.0")
+    var spec2 = Spec.new("plain", "Plain built-ins")
+    Spec.set_version(inout spec2, "1.0.0")
     let eq_cases: [Str; 4] = ["--help=1", "-h=1", "--version=1", "-V=1"]
     for idx in 0usize..4usize {
         let one_case: [Str; 1] = [eq_cases[idx]]
         var saw_err = false
-        let _ = parse(in spec2, Slice.as_view(one_case)) catch |e| {
+        let _ = Spec.parse(in spec2, Slice.as_view(one_case)) catch |e| {
             assert(e.kind == ErrorKind.UnexpectedValue)
             saw_err = true
             empty_matches()

@@ -273,7 +273,7 @@ fn main() needs Alloc {
     var cooked = term.Termios.{ ..zeroed }
     cooked.c_lflag = term.ICANON | term.ECHO | term.ISIG
     cooked.c_oflag = term.OPOST
-    let raw = term.make_raw(cooked)
+    let raw = term.Termios.make_raw(cooked)
     assert((raw.c_lflag & (term.ICANON | term.ECHO | term.ISIG)) == 0u32)
     assert((raw.c_oflag & term.OPOST) == 0u32)
 
@@ -286,17 +286,17 @@ fn main() needs Alloc {
     assert(ws_failed)
 
     // Epoll readiness over the pipe.
-    var ep = epoll.new() catch |_| {
+    var ep = epoll.Epoll.new() catch |_| {
         assert(false)
         epoll.Epoll.{ fd: -1 }
     }
-    let _ = (epoll.add(in ep, rfd, epoll.EPOLLIN, 42u64) catch |_| {
+    let _ = (epoll.Epoll.add(in ep, rfd, epoll.EPOLLIN, 42u64) catch |_| {
         assert(false)
     })
     let _ = (posix.write_all(wfd, "wake") catch |_| {
         assert(false)
     })
-    let evs = epoll.wait(in ep, 4usize, 1000) catch |_| {
+    let evs = epoll.Epoll.wait(in ep, 4usize, 1000) catch |_| {
         assert(false)
         Vec.[epoll.Event].new()
     }
@@ -309,13 +309,13 @@ fn main() needs Alloc {
     }
     assert(pr == 4usize)
     assert(Slice.sub(Slice.as_view(pb.bytes), 0usize, 4usize) == "wake")
-    assert(epoll.close(inout ep) == 0)
+    assert(epoll.Epoll.close(inout ep) == 0)
     assert(posix.close_fd(rfd) == 0)
     assert(posix.close_fd(wfd) == 0)
 
     // io_uring NOP submission (cleanly tolerant of restricted seccomp kernels).
     var ring_restricted = false
-    var ring = uring.new(8u32) catch |e| {
+    var ring = uring.IoUring.new(8u32) catch |e| {
         if (e == linux.ENOSYS) or (e == linux.EPERM) {
             ring_restricted = true
         } else {
@@ -344,60 +344,60 @@ fn main() needs Alloc {
         }
     }
     if !ring_restricted {
-        let _ = (uring.submit_nop(inout ring, 777u64) catch |_| {
+        let _ = (uring.IoUring.submit_nop(inout ring, 777u64) catch |_| {
             assert(false)
         })
-        let sub = uring.submit_and_wait(inout ring, 1u32) catch |_| {
+        let sub = uring.IoUring.submit_and_wait(inout ring, 1u32) catch |_| {
             assert(false)
             0u32
         }
         assert(sub == 1u32)
-        match uring.pop_cqe(inout ring) {
+        match uring.IoUring.pop_cqe(inout ring) {
             .Some(cqe) => assert((cqe.user_data == 777u64) and (cqe.res == 0)),
             .None => assert(false),
         }
     }
-    assert(uring.close(inout ring) == 0)
+    assert(uring.IoUring.close(inout ring) == 0)
 
     // TimerHeap scheduling and lazy cancellation.
-    var th = timer_heap.new()
-    let tid1 = timer_heap.schedule(inout th, 200u64, 1u64)
-    let tid2 = timer_heap.schedule(inout th, 100u64, 2u64)
-    assert(timer_heap.cancel(inout th, tid2))
-    match timer_heap.time_until_next_ns(in th, 150u64) {
+    var th = timer_heap.TimerHeap.new()
+    let tid1 = timer_heap.TimerHeap.schedule(inout th, 200u64, 1u64)
+    let tid2 = timer_heap.TimerHeap.schedule(inout th, 100u64, 2u64)
+    assert(timer_heap.TimerHeap.cancel(inout th, tid2))
+    match timer_heap.TimerHeap.time_until_next_ns(in th, 150u64) {
         .Some(rem) => assert(rem == 50u64),
         .None => assert(false),
     }
-    match timer_heap.poll_expired(inout th, 200u64) {
+    match timer_heap.TimerHeap.poll_expired(inout th, 200u64) {
         .Some(entry) => assert((entry.id == tid1) and (entry.tag == 1u64)),
         .None => assert(false),
     }
-    assert(timer_heap.is_empty(in th))
+    assert(timer_heap.TimerHeap.is_empty(in th))
 
     // Watch + flock inside isolated TempDir.
-    let td = temp_dir.new("stria_lsys_e2e") catch |_| {
+    let td = temp_dir.TempDir.new("stria_lsys_e2e") catch |_| {
         assert(false)
         return
     }
-    var w = watch.new() catch |_| {
+    var w = watch.Watcher.new() catch |_| {
         assert(false)
         watch.Watcher.{ fd: -1 }
     }
-    let wd = watch.add(in w, temp_dir.path(in td), watch.IN_CREATE) catch |_| {
+    let wd = watch.Watcher.add(in w, temp_dir.TempDir.path(in td), watch.IN_CREATE) catch |_| {
         assert(false)
         -1
     }
-    let fpath = temp_dir.join(in td, "item.dat")
+    let fpath = temp_dir.TempDir.join(in td, "item.dat")
     let _ = (fs.write_file(String.as_str(fpath), "lock") catch |_| {
         assert(false)
     })
-    let wevs = watch.poll_events(in w) catch |_| {
+    let wevs = watch.Watcher.poll_events(in w) catch |_| {
         assert(false)
         Vec.[watch.Event].new()
     }
     assert(Vec.len(wevs) >= 1usize)
-    assert(watch.remove(in w, wd) == 0)
-    assert(watch.close(inout w) == 0)
+    assert(watch.Watcher.remove(in w, wd) == 0)
+    assert(watch.Watcher.close(inout w) == 0)
 
     let lfd1 = posix.open_file(String.as_str(fpath), posix.O_RDWR | posix.O_CLOEXEC, 0u32) catch |_| {
         assert(false)
@@ -420,28 +420,28 @@ fn main() needs Alloc {
     })
     assert(posix.close_fd(lfd2) == 0)
     assert(posix.close_fd(lfd1) == 0)
-    temp_dir.cleanup(move td)
+    temp_dir.TempDir.cleanup(move td)
 
     // MemFd + shared mapping.
-    var mfd = mmap.create_memfd("e2e_memfd", 4096usize) catch |_| {
+    var mfd = mmap.MemFd.create("e2e_memfd", 4096usize) catch |_| {
         assert(false)
         mmap.MemFd.{ fd: -1, size: 0usize }
     }
-    var mp = mmap.map_file(mfd.fd, 4096usize, mmap.PROT_READ | mmap.PROT_WRITE, mmap.MAP_SHARED, 0i64) catch |_| {
+    var mp = mmap.Mapping.map_file(mfd.fd, 4096usize, mmap.PROT_READ | mmap.PROT_WRITE, mmap.MAP_SHARED, 0i64) catch |_| {
         assert(false)
         mmap.Mapping.{ addr: 0u64, len: 0usize }
     }
-    mmap.copy_in(inout mp, 0usize, "mapped!")
+    mmap.Mapping.copy_in(inout mp, 0usize, "mapped!")
     var mb = SmallBuf.{ ..zeroed }
     var mbs = Slice.sub(Slice.as_mut(inout mb.bytes), 0usize, 7usize)
-    let mr = mmap.read_at(in mfd, 0i64, inout mbs) catch |_| {
+    let mr = mmap.MemFd.read_at(in mfd, 0i64, inout mbs) catch |_| {
         assert(false)
         0usize
     }
     assert(mr == 7usize)
     assert(Slice.sub(Slice.as_view(mb.bytes), 0usize, 7usize) == "mapped!")
-    assert(mmap.unmap(inout mp) == 0)
-    assert(mmap.close_memfd(inout mfd) == 0)
+    assert(mmap.Mapping.unmap(inout mp) == 0)
+    assert(mmap.MemFd.close(inout mfd) == 0)
 
     // XDG dirs + CPU detection.
     match dirs.resolve_xdg(Option.[Str].Some("rel/ignore"), Option.[Str].Some("/home/u"), ".config") {

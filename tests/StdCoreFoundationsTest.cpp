@@ -151,77 +151,92 @@ import std/text/utf8 as utf8
 
 fn main() needs Alloc {
     // Seed PRNG deterministically, generate values, sort them, and verify binary search.
-    var rng = xoshiro.from_seed(2026u64)
+    var rng = xoshiro.Xoshiro256.from_seed(2026u64)
     var nums = Vec.[u64].with_capacity(16usize)
-    var seen = u64_set.new()
+    var seen = u64_set.U64Set.new()
     var i: usize = 0usize
     loop {
         if i >= 16usize {
             break
         }
-        let v = xoshiro.range_u64(inout rng, 1000u64)
-        if u64_set.insert(inout seen, v) {
+        let v = xoshiro.Xoshiro256.range_u64(inout rng, 1000u64)
+        if u64_set.U64Set.insert(inout seen, v) {
             Vec.push(inout nums, v)
             i = i + 1usize
         }
     }
     var ms = Vec.as_mut_slice(inout nums)
-    algo.sort_u64(inout ms)
+    algo.sort(inout ms)
     let target = nums[7usize]
-    let sr = slice.binary_search_by(Vec.as_slice(nums), |x| if x < target { -1 } else if x > target { 1 } else { 0 })
+    let sr = slice.binary_search(Vec.as_slice(nums), target)
     assert(sr.found and (sr.index == 7usize))
 
     // Store sorted numbers into a StrMap, BitSet, SparseSet, and RingBuf.
-    var sm = str_map.new.[u64]()
-    var bits = bit_set.with_bits(1024usize)
-    var sparse = sparse_set.new.[u64]()
-    var ring = ring_buf.new.[u64]()
+    var sm = str_map.StrMap.[u64].new()
+    var bits = bit_set.BitSet.with_bits(1024usize)
+    var sparse = sparse_set.SparseSet.[u64].new()
+    var ring = ring_buf.RingBuf.[u64].new()
     for j in 0usize..16usize {
         let key = String.fmt("k{}", j)
-        let _ = str_map.insert(inout sm, String.as_str(key), nums[j])
-        bit_set.set(inout bits, usize.trunc(nums[j]))
-        let _ = sparse_set.insert(inout sparse, u32.trunc(j), nums[j])
-        ring_buf.push_back(inout ring, nums[j])
+        let _ = str_map.StrMap.insert(inout sm, String.as_str(key), nums[j])
+        bit_set.BitSet.set(inout bits, usize.trunc(nums[j]))
+        let _ = sparse_set.SparseSet.insert(inout sparse, u32.trunc(j), nums[j])
+        ring_buf.RingBuf.push_back(inout ring, nums[j])
     }
-    assert(bit_set.count_ones(bits) == 16usize)
-    assert(sparse_set.len(sparse) == 16usize)
-    assert(ring_buf.len(ring) == 16usize)
+    assert(bit_set.BitSet.count_ones(bits) == 16usize)
+    assert(sparse_set.SparseSet.len(sparse) == 16usize)
+    assert(ring_buf.RingBuf.len(ring) == 16usize)
 
     // Serialize a binary frame, encode it with Base64URL and Hex, hash with SHA-256, and embed in JSON.
-    var bw = bin.writer_new()
-    bin.writer_write_u32_be(inout bw, 16u32)
-    bin.writer_write_u64_le(inout bw, target)
-    let frame = bin.writer_to_vec(bw)
+    var bw = bin.BinWriter.new()
+    bin.BinWriter.write_u32_be(inout bw, 16u32)
+    bin.BinWriter.write_u64_le(inout bw, target)
+    let frame = bin.BinWriter.to_vec(bw)
 
     let b64 = b64enc.encode_url(Vec.as_slice(frame))
-    let decoded = b64enc.decode_url(String.as_str(b64)) catch |_| Vec.[u8].new()
-    var br = bin.reader_new(Vec.as_slice(decoded))
-    let got_count = bin.reader_read_u32_be(inout br) catch |_| 0u32
-    let got_target = bin.reader_read_u64_le(inout br) catch |_| 0u64
+    let decoded = b64enc.decode_url(String.as_str(b64)) catch |_| {
+        assert(false)
+        Vec.[u8].new()
+    }
+    var br = bin.BinReader.new(Vec.as_slice(decoded))
+    let got_count = bin.BinReader.read_u32_be(inout br) catch |_| {
+        assert(false)
+        0u32
+    }
+    let got_target = bin.BinReader.read_u64_le(inout br) catch |_| {
+        assert(false)
+        0u64
+    }
     assert((got_count == 16u32) and (got_target == target))
 
     let digest = sha256.hash_bytes(Vec.as_slice(frame))
     let digest_hex = hex.encode(Slice.as_view(digest))
     assert(utf8.is_valid_utf8(String.as_str(digest_hex)))
 
-    let parsed_cnt = tparse.parse_u64("16") catch |_| 0u64
+    let parsed_cnt = tparse.parse_u64("16") catch |_| {
+        assert(false)
+        0u64
+    }
     assert(parsed_cnt == 16u64)
 
-    var doc = jdoc.new()
-    let obj = jdoc.add_object(inout doc)
-    let j_b64 = jdoc.add_string(inout doc, String.as_str(b64))
-    let j_sha = jdoc.add_string(inout doc, String.as_str(digest_hex))
-    let j_cnt = jdoc.add_number(inout doc, 16.0)
-    jdoc.object_set(inout doc, obj, "frame", j_b64)
-    jdoc.object_set(inout doc, obj, "sha256", j_sha)
-    jdoc.object_set(inout doc, obj, "count", j_cnt)
-    jdoc.set_root(inout doc, obj)
+    var doc = jdoc.JsonDoc.new()
+    let obj = jdoc.JsonDoc.add_object(inout doc)
+    let j_b64 = jdoc.JsonDoc.add_string(inout doc, String.as_str(b64))
+    let j_sha = jdoc.JsonDoc.add_string(inout doc, String.as_str(digest_hex))
+    let j_cnt = jdoc.JsonDoc.add_number(inout doc, 16.0)
+    jdoc.JsonDoc.object_set(inout doc, obj, "frame", j_b64)
+    jdoc.JsonDoc.object_set(inout doc, obj, "sha256", j_sha)
+    jdoc.JsonDoc.object_set(inout doc, obj, "count", j_cnt)
+    jdoc.JsonDoc.set_root(inout doc, obj)
 
     let text = jfmt.to_string(doc)
     let trimmed = str.trim(String.as_str(text))
-    let parsed = jparse.parse(trimmed) catch |_| jdoc.new()
-    match jdoc.object_get(parsed, jdoc.root(parsed), "sha256") {
-        .Some(id) => match jdoc.as_str(parsed, id) {
+    let parsed = jparse.parse(trimmed) catch |_| {
+        assert(false)
+        jdoc.JsonDoc.new()
+    }
+    match jdoc.JsonDoc.object_get(parsed, jdoc.JsonDoc.root(parsed), "sha256") {
+        .Some(id) => match jdoc.JsonDoc.as_str(parsed, id) {
             .Some(s) => assert(str.eq_ignore_ascii_case(s, String.as_str(digest_hex))),
             .None => assert(false),
         },

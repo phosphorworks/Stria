@@ -30,42 +30,6 @@ struct PipeChunkBuf {
     bytes: [u8; 4096],
 }
 
-// Creates a Command configured to run program with no extra arguments.
-pub fn new(program: Str) -> Command needs Alloc {
-    Command.{
-        program: String.from_str(program),
-        args: Vec.[String].new(),
-        envs: Vec.[EnvPair].new(),
-        work_dir: String.new(),
-    }
-}
-
-// Appends a single argument to command c.
-pub fn arg(inout c: Command, a: Str) needs Alloc {
-    Vec.push(inout c.args, String.from_str(a))
-}
-
-// Appends multiple arguments to command c.
-pub fn args(inout c: Command, xs: view [Str]) needs Alloc {
-    let n = Slice.len(xs)
-    for i in 0usize..n {
-        Vec.push(inout c.args, String.from_str(xs[i]))
-    }
-}
-
-// Sets or overrides environment variable k with value v for command c.
-pub fn env(inout c: Command, k: Str, v: Str) needs Alloc {
-    Vec.push(inout c.envs, EnvPair.{
-        key: String.from_str(k),
-        val: String.from_str(v),
-    })
-}
-
-// Sets the working directory for command c.
-pub fn cwd(inout c: Command, dir: Str) needs Alloc {
-    c.work_dir = String.from_str(dir)
-}
-
 fn has_byte(s: Str, target: u8) -> bool {
     let n = Slice.len(s)
     for i in 0usize..n {
@@ -189,144 +153,182 @@ fn decode_wait_status(wstatus: i32) -> i32 {
     128 + sig
 }
 
-// Executes command c, captures stdout and stderr without pipe deadlock, and waits for exit.
-pub fn output(in c: Command) -> Output needs Alloc fails i32 {
-    validate_command(in c)?
-    let argv_nul = build_argv_nul(in c)
-    let envp_nul = build_envp_nul(in c)
-    let cwd_str = String.as_str(c.work_dir)
-
-    let (o_rc, out_r, out_w) = linux.pipe2(linux.O_CLOEXEC)
-    if o_rc < 0 {
-        fail -o_rc
+impl Command {
+    // Creates a Command configured to run program with no extra arguments.
+    pub fn new(program: Str) -> Command needs Alloc {
+        Command.{
+            program: String.from_str(program),
+            args: Vec.[String].new(),
+            envs: Vec.[EnvPair].new(),
+            work_dir: String.new(),
+        }
     }
-    let (e_rc, err_r, err_w) = linux.pipe2(linux.O_CLOEXEC)
-    if e_rc < 0 {
-        let _ = linux.close(out_r)
+
+    // Appends a single argument to command c.
+    pub fn arg(inout c: Command, a: Str) needs Alloc {
+        Vec.push(inout c.args, String.from_str(a))
+    }
+
+    // Appends multiple arguments to command c.
+    pub fn args(inout c: Command, xs: view [Str]) needs Alloc {
+        let n = Slice.len(xs)
+        for i in 0usize..n {
+            Vec.push(inout c.args, String.from_str(xs[i]))
+        }
+    }
+
+    // Sets or overrides environment variable k with value v for command c.
+    pub fn env(inout c: Command, k: Str, v: Str) needs Alloc {
+        Vec.push(inout c.envs, EnvPair.{
+            key: String.from_str(k),
+            val: String.from_str(v),
+        })
+    }
+
+    // Sets the working directory for command c.
+    pub fn cwd(inout c: Command, dir: Str) needs Alloc {
+        c.work_dir = String.from_str(dir)
+    }
+
+    // Executes command c, captures stdout and stderr without pipe deadlock, and waits for exit.
+    pub fn output(in c: Command) -> Output needs Alloc fails i32 {
+        validate_command(in c)?
+        let argv_nul = build_argv_nul(in c)
+        let envp_nul = build_envp_nul(in c)
+        let cwd_str = String.as_str(c.work_dir)
+
+        let (o_rc, out_r, out_w) = linux.pipe2(linux.O_CLOEXEC)
+        if o_rc < 0 {
+            fail -o_rc
+        }
+        let (e_rc, err_r, err_w) = linux.pipe2(linux.O_CLOEXEC)
+        if e_rc < 0 {
+            let _ = linux.close(out_r)
+            let _ = linux.close(out_w)
+            fail -e_rc
+        }
+
+        let (pid, spawn_err) = linux.spawn_exec(
+            String.as_str(c.program),
+            Vec.as_slice(argv_nul),
+            Vec.as_slice(envp_nul),
+            cwd_str,
+            -1,
+            out_w,
+            err_w,
+        )
         let _ = linux.close(out_w)
-        fail -e_rc
-    }
-
-    let (pid, spawn_err) = linux.spawn_exec(
-        String.as_str(c.program),
-        Vec.as_slice(argv_nul),
-        Vec.as_slice(envp_nul),
-        cwd_str,
-        -1,
-        out_w,
-        err_w,
-    )
-    let _ = linux.close(out_w)
-    let _ = linux.close(err_w)
-    if pid < 0 {
-        let _ = linux.close(out_r)
-        let _ = linux.close(err_r)
-        fail spawn_err
-    }
-
-    var stdout_buf = Vec.[u8].new()
-    var stderr_buf = Vec.[u8].new()
-    var chunk = PipeChunkBuf.{ ..zeroed }
-    var fd_out = out_r
-    var fd_err = err_r
-    let ready_mask = linux.POLLIN | linux.POLLHUP | linux.POLLERR | linux.POLLNVAL
-
-    loop {
-        if (fd_out < 0) and (fd_err < 0) {
-            break
+        let _ = linux.close(err_w)
+        if pid < 0 {
+            let _ = linux.close(out_r)
+            let _ = linux.close(err_r)
+            fail spawn_err
         }
-        let ev0 = if fd_out >= 0 { linux.POLLIN } else { 0 }
-        let ev1 = if fd_err >= 0 { linux.POLLIN } else { 0 }
-        let (prc, rev0, rev1) = linux.poll2(fd_out, ev0, fd_err, ev1, -1)
-        if prc < 0 {
-            if fd_out >= 0 {
-                let _ = linux.close(fd_out)
+
+        var stdout_buf = Vec.[u8].new()
+        var stderr_buf = Vec.[u8].new()
+        var chunk = PipeChunkBuf.{ ..zeroed }
+        var fd_out = out_r
+        var fd_err = err_r
+        let ready_mask = linux.POLLIN | linux.POLLHUP | linux.POLLERR | linux.POLLNVAL
+
+        loop {
+            if (fd_out < 0) and (fd_err < 0) {
+                break
             }
-            if fd_err >= 0 {
-                let _ = linux.close(fd_err)
+            let ev0 = if fd_out >= 0 { linux.POLLIN } else { 0 }
+            let ev1 = if fd_err >= 0 { linux.POLLIN } else { 0 }
+            let (prc, rev0, rev1) = linux.poll2(fd_out, ev0, fd_err, ev1, -1)
+            if prc < 0 {
+                if fd_out >= 0 {
+                    let _ = linux.close(fd_out)
+                }
+                if fd_err >= 0 {
+                    let _ = linux.close(fd_err)
+                }
+                let _ = linux.wait4(pid, 0)
+                fail -prc
             }
-            let _ = linux.wait4(pid, 0)
-            fail -prc
-        }
-        if (fd_out >= 0) and ((rev0 & ready_mask) != 0) {
-            let nr = linux.read(fd_out, Slice.as_mut(inout chunk.bytes))
-            if nr > 0i64 {
-                Vec.extend_from_slice(inout stdout_buf, Slice.sub(Slice.as_view(chunk.bytes), 0usize, usize.trunc(nr)))
-            } else {
-                let _ = linux.close(fd_out)
-                fd_out = -1
+            if (fd_out >= 0) and ((rev0 & ready_mask) != 0) {
+                let nr = linux.read(fd_out, Slice.as_mut(inout chunk.bytes))
+                if nr > 0i64 {
+                    Vec.extend_from_slice(inout stdout_buf, Slice.sub(Slice.as_view(chunk.bytes), 0usize, usize.trunc(nr)))
+                } else {
+                    let _ = linux.close(fd_out)
+                    fd_out = -1
+                }
+            }
+            if (fd_err >= 0) and ((rev1 & ready_mask) != 0) {
+                let nr = linux.read(fd_err, Slice.as_mut(inout chunk.bytes))
+                if nr > 0i64 {
+                    Vec.extend_from_slice(inout stderr_buf, Slice.sub(Slice.as_view(chunk.bytes), 0usize, usize.trunc(nr)))
+                } else {
+                    let _ = linux.close(fd_err)
+                    fd_err = -1
+                }
             }
         }
-        if (fd_err >= 0) and ((rev1 & ready_mask) != 0) {
-            let nr = linux.read(fd_err, Slice.as_mut(inout chunk.bytes))
-            if nr > 0i64 {
-                Vec.extend_from_slice(inout stderr_buf, Slice.sub(Slice.as_view(chunk.bytes), 0usize, usize.trunc(nr)))
-            } else {
-                let _ = linux.close(fd_err)
-                fd_err = -1
-            }
+
+        let (wrc, wstatus) = linux.wait4(pid, 0)
+        if wrc < 0 {
+            fail -wrc
+        }
+        Output.{
+            exit_code: decode_wait_status(wstatus),
+            stdout: move stdout_buf,
+            stderr: move stderr_buf,
         }
     }
 
-    let (wrc, wstatus) = linux.wait4(pid, 0)
-    if wrc < 0 {
-        fail -wrc
+    // Executes command c inheriting standard streams and returns its exit code.
+    pub fn status(in c: Command) -> i32 needs Alloc fails i32 {
+        validate_command(in c)?
+        let argv_nul = build_argv_nul(in c)
+        let envp_nul = build_envp_nul(in c)
+        let cwd_str = String.as_str(c.work_dir)
+        let (pid, spawn_err) = linux.spawn_exec(
+            String.as_str(c.program),
+            Vec.as_slice(argv_nul),
+            Vec.as_slice(envp_nul),
+            cwd_str,
+            -1,
+            -1,
+            -1,
+        )
+        if pid < 0 {
+            fail spawn_err
+        }
+        let (wrc, wstatus) = linux.wait4(pid, 0)
+        if wrc < 0 {
+            fail -wrc
+        }
+        decode_wait_status(wstatus)
     }
-    Output.{
-        exit_code: decode_wait_status(wstatus),
-        stdout: move stdout_buf,
-        stderr: move stderr_buf,
-    }
-}
-
-// Executes command c inheriting standard streams and returns its exit code.
-pub fn status(in c: Command) -> i32 needs Alloc fails i32 {
-    validate_command(in c)?
-    let argv_nul = build_argv_nul(in c)
-    let envp_nul = build_envp_nul(in c)
-    let cwd_str = String.as_str(c.work_dir)
-    let (pid, spawn_err) = linux.spawn_exec(
-        String.as_str(c.program),
-        Vec.as_slice(argv_nul),
-        Vec.as_slice(envp_nul),
-        cwd_str,
-        -1,
-        -1,
-        -1,
-    )
-    if pid < 0 {
-        fail spawn_err
-    }
-    let (wrc, wstatus) = linux.wait4(pid, 0)
-    if wrc < 0 {
-        fail -wrc
-    }
-    decode_wait_status(wstatus)
 }
 
 test "command status and output run sh exit codes echo env cwd and validation" {
-    var cmd_true = new("/bin/sh")
-    arg(inout cmd_true, "-c")
-    arg(inout cmd_true, "exit 0")
-    let st_true = status(in cmd_true) catch |_| {
+    var cmd_true = Command.new("/bin/sh")
+    Command.arg(inout cmd_true, "-c")
+    Command.arg(inout cmd_true, "exit 0")
+    let st_true = Command.status(in cmd_true) catch |_| {
         assert(false)
         -1
     }
     assert(st_true == 0)
 
-    var cmd_false = new("/bin/sh")
-    arg(inout cmd_false, "-c")
-    arg(inout cmd_false, "exit 1")
-    let st_false = status(in cmd_false) catch |_| {
+    var cmd_false = Command.new("/bin/sh")
+    Command.arg(inout cmd_false, "-c")
+    Command.arg(inout cmd_false, "exit 1")
+    let st_false = Command.status(in cmd_false) catch |_| {
         assert(false)
         0
     }
     assert(st_false == 1)
 
-    var cmd_echo = new("/bin/sh")
+    var cmd_echo = Command.new("/bin/sh")
     let extra: [Str; 2] = ["-c", "printf '%s %s\\n' hello stria"]
-    args(inout cmd_echo, Slice.as_view(extra))
-    let res_echo = output(in cmd_echo) catch |_| {
+    Command.args(inout cmd_echo, Slice.as_view(extra))
+    let res_echo = Command.output(in cmd_echo) catch |_| {
         assert(false)
         Output.{ exit_code: -1, stdout: Vec.[u8].new(), stderr: Vec.[u8].new() }
     }
@@ -334,12 +336,12 @@ test "command status and output run sh exit codes echo env cwd and validation" {
     assert(Vec.as_slice(res_echo.stdout) == "hello stria\n")
     assert(Vec.len(res_echo.stderr) == 0usize)
 
-    var cmd_sh = new("/bin/sh")
-    arg(inout cmd_sh, "-c")
-    arg(inout cmd_sh, "printf '%s|%s' \"$STRIA_CMD_ENV\" \"$(pwd)\"; printf 'errline' >&2")
-    env(inout cmd_sh, "STRIA_CMD_ENV", "ok42")
-    cwd(inout cmd_sh, "/tmp")
-    let res_sh = output(in cmd_sh) catch |_| {
+    var cmd_sh = Command.new("/bin/sh")
+    Command.arg(inout cmd_sh, "-c")
+    Command.arg(inout cmd_sh, "printf '%s|%s' \"$STRIA_CMD_ENV\" \"$(pwd)\"; printf 'errline' >&2")
+    Command.env(inout cmd_sh, "STRIA_CMD_ENV", "ok42")
+    Command.cwd(inout cmd_sh, "/tmp")
+    let res_sh = Command.output(in cmd_sh) catch |_| {
         assert(false)
         Output.{ exit_code: -1, stdout: Vec.[u8].new(), stderr: Vec.[u8].new() }
     }
@@ -347,8 +349,8 @@ test "command status and output run sh exit codes echo env cwd and validation" {
     assert(Vec.as_slice(res_sh.stdout) == "ok42|/tmp")
     assert(Vec.as_slice(res_sh.stderr) == "errline")
 
-    let cmd_missing = new("/nonexistent_stria_command_xyz")
-    let missing_err = status(in cmd_missing) catch |e| {
+    let cmd_missing = Command.new("/nonexistent_stria_command_xyz")
+    let missing_err = Command.status(in cmd_missing) catch |e| {
         assert(e == linux.ENOENT)
         -99
     }
@@ -359,25 +361,25 @@ test "command status and output run sh exit codes echo env cwd and validation" {
     Vec.push(inout bad_arg_bytes, 'a')
     Vec.push(inout bad_arg_bytes, 0u8)
     Vec.push(inout bad_arg_bytes, 'b')
-    var cmd_bad_arg = new("/bin/sh")
-    arg(inout cmd_bad_arg, Vec.as_slice(bad_arg_bytes))
-    let arg_err = status(in cmd_bad_arg) catch |e| {
+    var cmd_bad_arg = Command.new("/bin/sh")
+    Command.arg(inout cmd_bad_arg, Vec.as_slice(bad_arg_bytes))
+    let arg_err = Command.status(in cmd_bad_arg) catch |e| {
         assert(e == linux.EINVAL)
         -88
     }
     assert(arg_err == -88)
 
-    var cmd_bad_env = new("/bin/sh")
-    env(inout cmd_bad_env, "BAD=KEY", "v")
-    let env_err = status(in cmd_bad_env) catch |e| {
+    var cmd_bad_env = Command.new("/bin/sh")
+    Command.env(inout cmd_bad_env, "BAD=KEY", "v")
+    let env_err = Command.status(in cmd_bad_env) catch |e| {
         assert(e == linux.EINVAL)
         -77
     }
     assert(env_err == -77)
 
-    var cmd_empty_env = new("/bin/sh")
-    env(inout cmd_empty_env, "", "v")
-    let empty_env_err = status(in cmd_empty_env) catch |e| {
+    var cmd_empty_env = Command.new("/bin/sh")
+    Command.env(inout cmd_empty_env, "", "v")
+    let empty_env_err = Command.status(in cmd_empty_env) catch |e| {
         assert(e == linux.EINVAL)
         -66
     }

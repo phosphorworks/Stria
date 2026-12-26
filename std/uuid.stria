@@ -5,8 +5,12 @@ module std/uuid
 
 // RFC 9562 UUID helpers. Functions new_v4 and new_v7 target Linux x86-64 via std/rand/entropy and std/time/instant.
 
+import std/hash/wyhash as wyhash
 import std/rand/entropy as entropy
 import std/time/instant as instant
+import std/traits as traits
+
+const UUID_HASH_SEED: u64 = 0x9E3779B97F4A7C15u64
 
 pub enum UuidError {
     InvalidLength,
@@ -30,99 +34,6 @@ struct Buf10 {
     bytes: [u8; 10],
 }
 
-// Returns the RFC 9562 Nil UUID (all bits zero).
-pub fn nil() -> Uuid {
-    Uuid.{ ..zeroed }
-}
-
-// Returns the RFC 9562 Max UUID (all bits one).
-pub fn max() -> Uuid {
-    var u = Uuid.{ ..zeroed }
-    for i in 0usize..16usize {
-        u.bytes[i] = 0xFFu8
-    }
-    u
-}
-
-// Constructs a UUID directly from 16 raw bytes.
-pub fn from_bytes(bytes: [u8; 16]) -> Uuid {
-    Uuid.{ bytes: bytes }
-}
-
-// Returns the 16 raw bytes of u.
-pub fn as_bytes(u: Uuid) -> [u8; 16] {
-    u.bytes
-}
-
-// Returns true when a and b hold identical bytes.
-pub fn eq(a: Uuid, b: Uuid) -> bool {
-    for i in 0usize..16usize {
-        if a.bytes[i] != b.bytes[i] {
-            return false
-        }
-    }
-    true
-}
-
-// Compares a and b lexicographically by unsigned byte order, returning -1, 0, or 1.
-pub fn cmp(a: Uuid, b: Uuid) -> i32 {
-    for i in 0usize..16usize {
-        if a.bytes[i] < b.bytes[i] {
-            return -1
-        }
-        if a.bytes[i] > b.bytes[i] {
-            return 1
-        }
-    }
-    0
-}
-
-// Returns the 4-bit UUID version field from byte 6.
-pub fn version(u: Uuid) -> u8 {
-    (u.bytes[6usize] >> 4u8) & 0x0Fu8
-}
-
-// Returns the RFC 9562 variant code: 0 (NCS), 2 (RFC 9562), 6 (Microsoft), or 7 (Future).
-pub fn variant(u: Uuid) -> u8 {
-    let b = u.bytes[8usize]
-    if (b & 0x80u8) == 0u8 {
-        return 0u8
-    }
-    if (b & 0xC0u8) == 0x80u8 {
-        return 2u8
-    }
-    if (b & 0xE0u8) == 0xC0u8 {
-        return 6u8
-    }
-    7u8
-}
-
-// Builds a version 4 UUID from 16 random bytes, setting RFC 9562 version and variant bits.
-pub fn from_v4_bytes(rand16: [u8; 16]) -> Uuid {
-    var u = Uuid.{ bytes: rand16 }
-    u.bytes[6usize] = (u.bytes[6usize] & 0x0Fu8) | 0x40u8
-    u.bytes[8usize] = (u.bytes[8usize] & 0x3Fu8) | 0x80u8
-    u
-}
-
-// Builds a version 7 UUID from a 48-bit Unix millisecond timestamp and 10 random bytes.
-pub fn from_v7_parts(unix_ms: u64, rand10: [u8; 10]) -> Uuid {
-    var u = Uuid.{ ..zeroed }
-    u.bytes[0usize] = u8.trunc((unix_ms >> 40u64) & 0xFFu64)
-    u.bytes[1usize] = u8.trunc((unix_ms >> 32u64) & 0xFFu64)
-    u.bytes[2usize] = u8.trunc((unix_ms >> 24u64) & 0xFFu64)
-    u.bytes[3usize] = u8.trunc((unix_ms >> 16u64) & 0xFFu64)
-    u.bytes[4usize] = u8.trunc((unix_ms >> 8u64) & 0xFFu64)
-    u.bytes[5usize] = u8.trunc(unix_ms & 0xFFu64)
-    u.bytes[6usize] = 0x70u8 | (rand10[0usize] & 0x0Fu8)
-    u.bytes[7usize] = rand10[1usize]
-    u.bytes[8usize] = 0x80u8 | (rand10[2usize] & 0x3Fu8)
-    for i in 0usize..7usize {
-        u.bytes[9usize + i] = rand10[3usize + i]
-    }
-    u
-}
-
 fn hex_nibble(ch: u8) -> u8 fails UuidError {
     if (ch >= '0') and (ch <= '9') {
         return ch - '0'
@@ -142,169 +53,273 @@ fn parse_hex_byte(s: Str, off: usize) -> u8 fails UuidError {
     (hi << 4u8) | lo
 }
 
-// Parses a canonical 36-character hyphenated hexadecimal UUID string.
-pub fn parse(s: Str) -> Uuid fails UuidError {
-    if Slice.len(s) != 36usize {
-        fail UuidError.InvalidLength
+impl Uuid {
+    // Returns the RFC 9562 Nil UUID (all bits zero).
+    pub fn nil() -> Self {
+        Self.{ ..zeroed }
     }
-    if (s[8usize] != '-') or (s[13usize] != '-') or (s[18usize] != '-') or (s[23usize] != '-') {
-        fail UuidError.InvalidHyphen
-    }
-    var u = Uuid.{ ..zeroed }
-    u.bytes[0usize] = parse_hex_byte(s, 0usize)?
-    u.bytes[1usize] = parse_hex_byte(s, 2usize)?
-    u.bytes[2usize] = parse_hex_byte(s, 4usize)?
-    u.bytes[3usize] = parse_hex_byte(s, 6usize)?
-    u.bytes[4usize] = parse_hex_byte(s, 9usize)?
-    u.bytes[5usize] = parse_hex_byte(s, 11usize)?
-    u.bytes[6usize] = parse_hex_byte(s, 14usize)?
-    u.bytes[7usize] = parse_hex_byte(s, 16usize)?
-    u.bytes[8usize] = parse_hex_byte(s, 19usize)?
-    u.bytes[9usize] = parse_hex_byte(s, 21usize)?
-    u.bytes[10usize] = parse_hex_byte(s, 24usize)?
-    u.bytes[11usize] = parse_hex_byte(s, 26usize)?
-    u.bytes[12usize] = parse_hex_byte(s, 28usize)?
-    u.bytes[13usize] = parse_hex_byte(s, 30usize)?
-    u.bytes[14usize] = parse_hex_byte(s, 32usize)?
-    u.bytes[15usize] = parse_hex_byte(s, 34usize)?
-    u
-}
 
-// Formats u as a lowercase canonical 8-4-4-4-12 UUID string.
-pub fn format(u: Uuid) -> String needs Alloc {
-    let digits = "0123456789abcdef"
-    var buf = Vec.[u8].with_capacity(36usize)
-    for i in 0usize..16usize {
-        if (i == 4usize) or (i == 6usize) or (i == 8usize) or (i == 10usize) {
-            Vec.push(inout buf, '-')
+    // Returns the RFC 9562 Max UUID (all bits one).
+    pub fn max() -> Self {
+        var u = Self.{ ..zeroed }
+        for i in 0usize..16usize {
+            u.bytes[i] = 0xFFu8
         }
-        let b = u.bytes[i]
-        Vec.push(inout buf, digits[usize.from(b >> 4u8)])
-        Vec.push(inout buf, digits[usize.from(b & 0x0Fu8)])
+        u
     }
-    String.from_str(Vec.as_slice(buf))
+
+    // Constructs a UUID directly from 16 raw bytes.
+    pub fn from_bytes(bytes: [u8; 16]) -> Self {
+        Self.{ bytes: bytes }
+    }
+
+    // Returns the 16 raw bytes of u.
+    pub fn as_bytes(u: Self) -> [u8; 16] {
+        u.bytes
+    }
+
+    // Returns the 4-bit UUID version field from byte 6.
+    pub fn version(u: Self) -> u8 {
+        (u.bytes[6usize] >> 4u8) & 0x0Fu8
+    }
+
+    // Returns the RFC 9562 variant code: 0 (NCS), 2 (RFC 9562), 6 (Microsoft), or 7 (Future).
+    pub fn variant(u: Self) -> u8 {
+        let b = u.bytes[8usize]
+        if (b & 0x80u8) == 0u8 {
+            return 0u8
+        }
+        if (b & 0xC0u8) == 0x80u8 {
+            return 2u8
+        }
+        if (b & 0xE0u8) == 0xC0u8 {
+            return 6u8
+        }
+        7u8
+    }
+
+    // Builds a version 4 UUID from 16 random bytes, setting RFC 9562 version and variant bits.
+    pub fn from_v4_bytes(rand16: [u8; 16]) -> Self {
+        var u = Self.{ bytes: rand16 }
+        u.bytes[6usize] = (u.bytes[6usize] & 0x0Fu8) | 0x40u8
+        u.bytes[8usize] = (u.bytes[8usize] & 0x3Fu8) | 0x80u8
+        u
+    }
+
+    // Builds a version 7 UUID from a 48-bit Unix millisecond timestamp and 10 random bytes.
+    pub fn from_v7_parts(unix_ms: u64, rand10: [u8; 10]) -> Self {
+        var u = Self.{ ..zeroed }
+        u.bytes[0usize] = u8.trunc((unix_ms >> 40u64) & 0xFFu64)
+        u.bytes[1usize] = u8.trunc((unix_ms >> 32u64) & 0xFFu64)
+        u.bytes[2usize] = u8.trunc((unix_ms >> 24u64) & 0xFFu64)
+        u.bytes[3usize] = u8.trunc((unix_ms >> 16u64) & 0xFFu64)
+        u.bytes[4usize] = u8.trunc((unix_ms >> 8u64) & 0xFFu64)
+        u.bytes[5usize] = u8.trunc(unix_ms & 0xFFu64)
+        u.bytes[6usize] = 0x70u8 | (rand10[0usize] & 0x0Fu8)
+        u.bytes[7usize] = rand10[1usize]
+        u.bytes[8usize] = 0x80u8 | (rand10[2usize] & 0x3Fu8)
+        for i in 0usize..7usize {
+            u.bytes[9usize + i] = rand10[3usize + i]
+        }
+        u
+    }
+
+    // Parses a canonical 36-character hyphenated hexadecimal UUID string.
+    pub fn parse(s: Str) -> Self fails UuidError {
+        if Slice.len(s) != 36usize {
+            fail UuidError.InvalidLength
+        }
+        if (s[8usize] != '-') or (s[13usize] != '-') or (s[18usize] != '-') or (s[23usize] != '-') {
+            fail UuidError.InvalidHyphen
+        }
+        var u = Self.{ ..zeroed }
+        u.bytes[0usize] = parse_hex_byte(s, 0usize)?
+        u.bytes[1usize] = parse_hex_byte(s, 2usize)?
+        u.bytes[2usize] = parse_hex_byte(s, 4usize)?
+        u.bytes[3usize] = parse_hex_byte(s, 6usize)?
+        u.bytes[4usize] = parse_hex_byte(s, 9usize)?
+        u.bytes[5usize] = parse_hex_byte(s, 11usize)?
+        u.bytes[6usize] = parse_hex_byte(s, 14usize)?
+        u.bytes[7usize] = parse_hex_byte(s, 16usize)?
+        u.bytes[8usize] = parse_hex_byte(s, 19usize)?
+        u.bytes[9usize] = parse_hex_byte(s, 21usize)?
+        u.bytes[10usize] = parse_hex_byte(s, 24usize)?
+        u.bytes[11usize] = parse_hex_byte(s, 26usize)?
+        u.bytes[12usize] = parse_hex_byte(s, 28usize)?
+        u.bytes[13usize] = parse_hex_byte(s, 30usize)?
+        u.bytes[14usize] = parse_hex_byte(s, 32usize)?
+        u.bytes[15usize] = parse_hex_byte(s, 34usize)?
+        u
+    }
+
+    // Formats u as a lowercase canonical 8-4-4-4-12 UUID string.
+    pub fn format(u: Self) -> String needs Alloc {
+        let digits = "0123456789abcdef"
+        var buf = Vec.[u8].with_capacity(36usize)
+        for i in 0usize..16usize {
+            if (i == 4usize) or (i == 6usize) or (i == 8usize) or (i == 10usize) {
+                Vec.push(inout buf, '-')
+            }
+            let b = u.bytes[i]
+            Vec.push(inout buf, digits[usize.from(b >> 4u8)])
+            Vec.push(inout buf, digits[usize.from(b & 0x0Fu8)])
+        }
+        String.from_str(Vec.as_slice(buf))
+    }
+
+    // Generates a random RFC 9562 version 4 UUID using operating system entropy.
+    pub fn new_v4() -> Self fails UuidError {
+        var raw = Buf16.{ ..zeroed }
+        var ms = Slice.as_mut(inout raw.bytes)
+        if !entropy.fill(inout ms) {
+            fail UuidError.EntropyFailed
+        }
+        Self.from_v4_bytes(raw.bytes)
+    }
+
+    // Generates a time-ordered RFC 9562 version 7 UUID using CLOCK_REALTIME and OS entropy.
+    pub fn new_v7() -> Self fails UuidError {
+        let ns = instant.unix_epoch_ns()
+        let ms = if ns > 0i64 { u64.trunc(ns / 1000000i64) } else { 0u64 }
+        var raw = Buf10.{ ..zeroed }
+        var s = Slice.as_mut(inout raw.bytes)
+        if !entropy.fill(inout s) {
+            fail UuidError.EntropyFailed
+        }
+        Self.from_v7_parts(ms, raw.bytes)
+    }
 }
 
-// Generates a random RFC 9562 version 4 UUID using operating system entropy.
-pub fn new_v4() -> Uuid fails UuidError {
-    var raw = Buf16.{ ..zeroed }
-    var ms = Slice.as_mut(inout raw.bytes)
-    if !entropy.fill(inout ms) {
-        fail UuidError.EntropyFailed
+impl traits.Eq for Uuid {
+    pub fn eq(in a: Self, in b: Self) -> bool {
+        for i in 0usize..16usize {
+            if a.bytes[i] != b.bytes[i] {
+                return false
+            }
+        }
+        true
     }
-    from_v4_bytes(raw.bytes)
 }
 
-// Generates a time-ordered RFC 9562 version 7 UUID using CLOCK_REALTIME and OS entropy.
-pub fn new_v7() -> Uuid fails UuidError {
-    let ns = instant.unix_epoch_ns()
-    let ms = if ns > 0i64 { u64.trunc(ns / 1000000i64) } else { 0u64 }
-    var raw = Buf10.{ ..zeroed }
-    var s = Slice.as_mut(inout raw.bytes)
-    if !entropy.fill(inout s) {
-        fail UuidError.EntropyFailed
+impl traits.Ord for Uuid {
+    pub fn cmp(in a: Self, in b: Self) -> i32 {
+        for i in 0usize..16usize {
+            if a.bytes[i] < b.bytes[i] {
+                return -1
+            }
+            if a.bytes[i] > b.bytes[i] {
+                return 1
+            }
+        }
+        0
     }
-    from_v7_parts(ms, raw.bytes)
+}
+
+impl traits.Hash for Uuid {
+    pub fn hash(in v: Self) -> u64 {
+        wyhash.hash_bytes(Slice.as_view(v.bytes), UUID_HASH_SEED)
+    }
 }
 
 test "uuid nil max v4 v7 parse format ordering and validation" {
-    let z = nil()
-    let m = max()
-    let z_str = format(z)
-    let m_str = format(m)
+    let z = Uuid.nil()
+    let m = Uuid.max()
+    let z_str = Uuid.format(z)
+    let m_str = Uuid.format(m)
     assert(String.as_str(z_str) == "00000000-0000-0000-0000-000000000000")
     assert(String.as_str(m_str) == "ffffffff-ffff-ffff-ffff-ffffffffffff")
-    assert(eq(z, nil()))
-    assert(!eq(z, m))
-    assert(cmp(z, m) < 0)
-    assert(cmp(m, z) > 0)
-    assert(cmp(z, z) == 0)
+    assert(Uuid.eq(in z, in Uuid.nil()))
+    assert(!Uuid.eq(in z, in m))
+    assert(Uuid.cmp(in z, in m) < 0)
+    assert(Uuid.cmp(in m, in z) > 0)
+    assert(Uuid.cmp(in z, in z) == 0)
+    assert(Uuid.hash(in z) == Uuid.hash(in Uuid.nil()))
 
     // Verify deterministic v4 version bits (0x40) and variant bits (0x80).
     let r16: [u8; 16] = [
         0x12u8, 0x34u8, 0x56u8, 0x78u8, 0x9Au8, 0xBCu8, 0xFFu8, 0x01u8,
         0xFFu8, 0x02u8, 0x33u8, 0x44u8, 0x55u8, 0x66u8, 0x77u8, 0x88u8,
     ]
-    let u4 = from_v4_bytes(r16)
-    let b4 = as_bytes(u4)
+    let u4 = Uuid.from_v4_bytes(r16)
+    let b4 = Uuid.as_bytes(u4)
     assert((b4[6usize] & 0xF0u8) == 0x40u8)
     assert((b4[8usize] & 0xC0u8) == 0x80u8)
-    assert(version(u4) == 4u8)
-    assert(variant(u4) == 2u8)
-    let f4 = format(u4)
-    let p4 = parse(String.as_str(f4)) catch |_| {
+    assert(Uuid.version(u4) == 4u8)
+    assert(Uuid.variant(u4) == 2u8)
+    let f4 = Uuid.format(u4)
+    let p4 = Uuid.parse(String.as_str(f4)) catch |_| {
         assert(false)
-        nil()
+        Uuid.nil()
     }
-    assert(eq(u4, p4))
+    assert(Uuid.eq(in u4, in p4))
 
     // Verify deterministic v7 48-bit timestamp ordering and version and variant bits.
     let r10: [u8; 10] = [0xFAu8, 0x11u8, 0xFBu8, 0x22u8, 0x33u8, 0x44u8, 0x55u8, 0x66u8, 0x77u8, 0x88u8]
-    let u7_a = from_v7_parts(0x017F22E279B0u64, r10)
-    let u7_b = from_v7_parts(0x017F22E279B1u64, r10)
-    let b7 = as_bytes(u7_a)
+    let u7_a = Uuid.from_v7_parts(0x017F22E279B0u64, r10)
+    let u7_b = Uuid.from_v7_parts(0x017F22E279B1u64, r10)
+    let b7 = Uuid.as_bytes(u7_a)
     assert((b7[6usize] & 0xF0u8) == 0x70u8)
     assert((b7[8usize] & 0xC0u8) == 0x80u8)
-    assert(version(u7_a) == 7u8)
-    assert(variant(u7_a) == 2u8)
-    assert(cmp(u7_a, u7_b) < 0)
-    let f7_a = format(u7_a)
+    assert(Uuid.version(u7_a) == 7u8)
+    assert(Uuid.variant(u7_a) == 2u8)
+    assert(Uuid.cmp(in u7_a, in u7_b) < 0)
+    let f7_a = Uuid.format(u7_a)
     assert(String.as_str(f7_a) == "017f22e2-79b0-7a11-bb22-334455667788")
 
     // Case-insensitive parse round-trip.
-    let upper = parse("017F22E2-79B0-7A11-BB22-334455667788") catch |_| {
+    let upper = Uuid.parse("017F22E2-79B0-7A11-BB22-334455667788") catch |_| {
         assert(false)
-        nil()
+        Uuid.nil()
     }
-    assert(eq(upper, u7_a))
+    assert(Uuid.eq(in upper, in u7_a))
 
     // Invalid parse inputs.
     var saw_len = false
-    let _ = parse("017f22e2-79b0") catch |e| {
+    let _ = Uuid.parse("017f22e2-79b0") catch |e| {
         match e {
             .InvalidLength => { saw_len = true },
             _ => assert(false),
         }
-        nil()
+        Uuid.nil()
     }
     assert(saw_len)
 
     var saw_hyph = false
-    let _ = parse("017f22e2_79b0-7a11-bb22-334455667788") catch |e| {
+    let _ = Uuid.parse("017f22e2_79b0-7a11-bb22-334455667788") catch |e| {
         match e {
             .InvalidHyphen => { saw_hyph = true },
             _ => assert(false),
         }
-        nil()
+        Uuid.nil()
     }
     assert(saw_hyph)
 
     var saw_hex = false
-    let _ = parse("017f22e2-79b0-7a11-bb22-3344556677zz") catch |e| {
+    let _ = Uuid.parse("017f22e2-79b0-7a11-bb22-3344556677zz") catch |e| {
         match e {
             .InvalidHex => { saw_hex = true },
             _ => assert(false),
         }
-        nil()
+        Uuid.nil()
     }
     assert(saw_hex)
 
     // Live OS-backed v4 and v7 generation.
-    let live4_a = new_v4() catch |_| {
+    let live4_a = Uuid.new_v4() catch |_| {
         assert(false)
-        nil()
+        Uuid.nil()
     }
-    let live4_b = new_v4() catch |_| {
+    let live4_b = Uuid.new_v4() catch |_| {
         assert(false)
-        nil()
+        Uuid.nil()
     }
-    assert((version(live4_a) == 4u8) and (variant(live4_a) == 2u8))
-    assert(!eq(live4_a, live4_b))
+    assert((Uuid.version(live4_a) == 4u8) and (Uuid.variant(live4_a) == 2u8))
+    assert(!Uuid.eq(in live4_a, in live4_b))
 
-    let live7 = new_v7() catch |_| {
+    let live7 = Uuid.new_v7() catch |_| {
         assert(false)
-        nil()
+        Uuid.nil()
     }
-    assert((version(live7) == 7u8) and (variant(live7) == 2u8))
-    assert(cmp(live7, nil()) > 0)
+    assert((Uuid.version(live7) == 7u8) and (Uuid.variant(live7) == 2u8))
+    assert(Uuid.cmp(in live7, in Uuid.nil()) > 0)
 }

@@ -360,6 +360,9 @@ import std/collections/btree_map as btree_map
 import std/math/vec as vec
 import std/math/mat as mat
 import std/math/scalar as scalar
+import std/time/duration as duration
+import std/net/addr as addr
+import std/bigint as bigint
 
 @flat
 struct UserKey {
@@ -447,24 +450,49 @@ fn main() -> i32 needs Alloc {
     }
     assert(!btree_map.BTreeMap.contains(bt, k2))
 
-    // std/math type-qualified impls and trait-bounded generic helpers.
-    let v2 = vec.Vec2.add(vec.Vec2.new(1.0f32, 2.0f32), vec.Vec2.new(3.0f32, 4.0f32))
-    assert(scalar.approx_eq_f32(vec.Vec2.dot(v2, vec.Vec2.new(1.0f32, 1.0f32)), 10.0f32, 1.0e-5f32))
-    let c3 = vec.Vec3.cross(vec.Vec3.new(1.0f32, 0.0f32, 0.0f32), vec.Vec3.new(0.0f32, 1.0f32, 0.0f32))
-    assert(scalar.approx_eq_f32(c3.z, 1.0f32, 1.0e-5f32))
-    let m4 = mat.Mat4.mul(mat.Mat4.identity(), mat.mat4_translate(vec.Vec3.new(5.0f32, -2.0f32, 1.0f32)))
-    let p4 = mat.Mat4.mul_vec(m4, vec.Vec4.new(1.0f32, 2.0f32, 3.0f32, 1.0f32))
-    assert(scalar.approx_eq_f32(p4.x, 6.0f32, 1.0e-5f32))
-    assert(scalar.approx_eq_f32(p4.y, 0.0f32, 1.0e-5f32))
-    assert(scalar.approx_eq_f32(p4.z, 4.0f32, 1.0e-5f32))
+    // std/math generic Vec/Mat impls, Eq/Hash impls, and trait-bounded scalar helpers.
+    let v2 = vec.Vec2.add(vec.Vec2.[f32].new(1.0f32, 2.0f32), vec.Vec2.[f32].new(3.0f32, 4.0f32))
+    assert(scalar.approx_eq.[f32](vec.Vec2.dot(v2, vec.Vec2.[f32].new(1.0f32, 1.0f32)), 10.0f32, 1.0e-5f32))
+    let v2d = vec.Vec2d.add(vec.Vec2d.new(1.5, 2.5), vec.Vec2d.new(0.5, 1.5))
+    assert(vec.Vec2d.eq(in v2d, in vec.Vec2d.new(2.0, 4.0)))
+    let v2i = vec.Vec2i.add(vec.Vec2i.new(3, 4), vec.Vec2i.new(-1, 6))
+    assert(vec.Vec2i.eq(in v2i, in vec.Vec2i.new(2, 10)))
+    assert(vec.Vec2i.hash(in v2i) == vec.Vec2i.hash(in vec.Vec2i.new(2, 10)))
+    var vn = vec.VecN.[f64, 3usize].filled(2.0)
+    vec.VecN.set(inout vn, 1usize, 5.0)
+    assert(scalar.approx_eq.[f64](vec.VecN.dot(vn, vec.VecN.[f64, 3usize].filled(1.0)), 9.0, 1.0e-12))
+
+    let c3 = vec.Vec3.cross(vec.Vec3.[f32].new(1.0f32, 0.0f32, 0.0f32), vec.Vec3.[f32].new(0.0f32, 1.0f32, 0.0f32))
+    assert(scalar.approx_eq.[f32](c3.z, 1.0f32, 1.0e-5f32))
+    let m4 = mat.Mat4.mul(mat.Mat4.[f32].identity(), mat.Mat4.[f32].translate(vec.Vec3.[f32].new(5.0f32, -2.0f32, 1.0f32)))
+    let p4 = mat.Mat4.mul_vec(m4, vec.Vec4.[f32].new(1.0f32, 2.0f32, 3.0f32, 1.0f32))
+    assert(scalar.approx_eq.[f32](p4.x, 6.0f32, 1.0e-5f32))
+    assert(scalar.approx_eq.[f32](p4.y, 0.0f32, 1.0e-5f32))
+    assert(scalar.approx_eq.[f32](p4.z, 4.0f32, 1.0e-5f32))
+    let m4d = mat.Mat4d.translate(vec.Vec3d.new(10.0, 20.0, 30.0))
+    assert(mat.Mat4d.eq(in m4d, in mat.Mat4d.mul(mat.Mat4d.identity(), m4d)))
 
     var mg = mat.Mat.[f64, 2usize, 2usize].{ ..zeroed }
     mat.Mat.set(inout mg, 0usize, 1usize, 9.5)
-    assert(scalar.approx_eq_f64(mat.Mat.get(mg, 0usize, 1usize), 9.5, 1.0e-12))
+    assert(scalar.approx_eq.[f64](mat.Mat.get(mg, 0usize, 1usize), 9.5, 1.0e-12))
 
-    assert(scalar.approx_eq_f64(scalar.lerp.[f64](10.0, 20.0, 0.25), 12.5, 1.0e-12))
+    assert(scalar.approx_eq.[f64](scalar.lerp.[f64](10.0, 20.0, 0.25), 12.5, 1.0e-12))
     assert(scalar.clamp_ord.[i32](15, 0, 10) == 10)
-    assert(scalar.approx_eq_f32(scalar.hypot.[f32](3.0f32, 4.0f32), 5.0f32, 1.0e-5f32))
+    assert(scalar.approx_eq.[f32](scalar.hypot.[f32](3.0f32, 4.0f32), 5.0f32, 1.0e-5f32))
+
+    // std/time/duration, std/net/addr, and std/bigint trait impls.
+    let d1 = duration.Duration.from_millis(250u64)
+    let d2 = duration.Duration.from_secs(1u64)
+    assert(duration.Duration.cmp(in d1, in d2) < 0)
+    assert(duration.Duration.eq(in d1, in duration.Duration.from_micros(250000u64)))
+    let sa1 = addr.SocketAddrV4.localhost(8080u16)
+    let sa2 = addr.SocketAddrV4.new(addr.IpV4.loopback(), 8080u16)
+    assert(addr.SocketAddrV4.eq(in sa1, in sa2))
+    assert(addr.SocketAddrV4.hash(in sa1) == addr.SocketAddrV4.hash(in sa2))
+    let bi1 = bigint.BigInt.from_i64(-15i64)
+    let bi2 = bigint.BigInt.from_i64(27i64)
+    assert(bigint.BigInt.cmp(in bi1, in bi2) < 0)
+    assert(bigint.BigInt.eq(in bigint.BigInt.add(in bi1, in bi2), in bigint.BigInt.from_i64(12i64)))
 
     io.println("stdlib-ok")
     0
@@ -1411,9 +1439,18 @@ TEST(TraitsImplTest, StdTraitsUnitTestsPass)
         "collections/hash_map.stria",
         "collections/hash_set.stria",
         "collections/btree_map.stria",
+        "collections/btree_set.stria",
+        "collections/binary_heap.stria",
         "math/scalar.stria",
+        "math/trig.stria",
         "math/vec.stria",
+        "math/quat.stria",
+        "math/geom.stria",
         "math/mat.stria",
+        "time/duration.stria",
+        "net/addr.stria",
+        "bigint.stria",
+        "url.stria",
     };
     for (const char* mod : stdModules) {
         SCOPED_TRACE(mod);
@@ -1430,6 +1467,7 @@ TEST(TraitsImplTest, StdTraitsUnitTestsPass)
         }
         EXPECT_TRUE(res.stderrText.empty()) << res.stderrText;
         EXPECT_NE(res.stdoutText.find("PASS " + modFilter), std::string::npos) << res.stdoutText;
+        EXPECT_NE(res.stdoutText.find("test result: ok."), std::string::npos) << res.stdoutText;
         EXPECT_NE(res.stdoutText.find("0 failed"), std::string::npos) << res.stdoutText;
     }
 }
@@ -1667,6 +1705,8 @@ import std/traits as traits
 import std/math/vec as vec
 import std/math/mat as mat
 import std/math/scalar as scalar
+import std/time/duration as duration
+import std/net/addr as addr
 
 @flat
 struct UserKey {
@@ -1724,23 +1764,27 @@ fn main() -> i32 needs Alloc {
     assert(UserKey.hash(in k1) == UserKey.hash(in k2))
     assert(UserKey.cmp(in k1, in k3) < 0)
 
-    let v2 = vec.Vec2.add(vec.Vec2.new(1.0f32, 2.0f32), vec.Vec2.new(3.0f32, 4.0f32))
-    assert(scalar.approx_eq_f32(vec.Vec2.dot(v2, vec.Vec2.new(1.0f32, 1.0f32)), 10.0f32, 1.0e-5f32))
-    let c3 = vec.Vec3.cross(vec.Vec3.new(1.0f32, 0.0f32, 0.0f32), vec.Vec3.new(0.0f32, 1.0f32, 0.0f32))
-    assert(scalar.approx_eq_f32(c3.z, 1.0f32, 1.0e-5f32))
-    let m4 = mat.Mat4.mul(mat.Mat4.identity(), mat.mat4_translate(vec.Vec3.new(5.0f32, -2.0f32, 1.0f32)))
-    let p4 = mat.Mat4.mul_vec(m4, vec.Vec4.new(1.0f32, 2.0f32, 3.0f32, 1.0f32))
-    assert(scalar.approx_eq_f32(p4.x, 6.0f32, 1.0e-5f32))
-    assert(scalar.approx_eq_f32(p4.y, 0.0f32, 1.0e-5f32))
-    assert(scalar.approx_eq_f32(p4.z, 4.0f32, 1.0e-5f32))
+    let v2 = vec.Vec2.add(vec.Vec2.[f32].new(1.0f32, 2.0f32), vec.Vec2.[f32].new(3.0f32, 4.0f32))
+    assert(scalar.approx_eq.[f32](vec.Vec2.dot(v2, vec.Vec2.[f32].new(1.0f32, 1.0f32)), 10.0f32, 1.0e-5f32))
+    let v2i = vec.Vec2i.add(vec.Vec2i.new(3, 4), vec.Vec2i.new(-1, 6))
+    assert(vec.Vec2i.eq(in v2i, in vec.Vec2i.new(2, 10)))
+    let c3 = vec.Vec3.cross(vec.Vec3.[f32].new(1.0f32, 0.0f32, 0.0f32), vec.Vec3.[f32].new(0.0f32, 1.0f32, 0.0f32))
+    assert(scalar.approx_eq.[f32](c3.z, 1.0f32, 1.0e-5f32))
+    let m4 = mat.Mat4.mul(mat.Mat4.[f32].identity(), mat.Mat4.[f32].translate(vec.Vec3.[f32].new(5.0f32, -2.0f32, 1.0f32)))
+    let p4 = mat.Mat4.mul_vec(m4, vec.Vec4.[f32].new(1.0f32, 2.0f32, 3.0f32, 1.0f32))
+    assert(scalar.approx_eq.[f32](p4.x, 6.0f32, 1.0e-5f32))
+    assert(scalar.approx_eq.[f32](p4.y, 0.0f32, 1.0e-5f32))
+    assert(scalar.approx_eq.[f32](p4.z, 4.0f32, 1.0e-5f32))
 
     var mg = mat.Mat.[f64, 2usize, 2usize].{ ..zeroed }
     mat.Mat.set(inout mg, 0usize, 1usize, 9.5)
-    assert(scalar.approx_eq_f64(mat.Mat.get(mg, 0usize, 1usize), 9.5, 1.0e-12))
+    assert(scalar.approx_eq.[f64](mat.Mat.get(mg, 0usize, 1usize), 9.5, 1.0e-12))
 
-    assert(scalar.approx_eq_f64(scalar.lerp.[f64](10.0, 20.0, 0.25), 12.5, 1.0e-12))
+    assert(scalar.approx_eq.[f64](scalar.lerp.[f64](10.0, 20.0, 0.25), 12.5, 1.0e-12))
     assert(scalar.clamp_ord.[i32](15, 0, 10) == 10)
-    assert(scalar.approx_eq_f32(scalar.hypot.[f32](3.0f32, 4.0f32), 5.0f32, 1.0e-5f32))
+    assert(scalar.approx_eq.[f32](scalar.hypot.[f32](3.0f32, 4.0f32), 5.0f32, 1.0e-5f32))
+    assert(duration.Duration.cmp(in duration.Duration.from_millis(50u64), in duration.Duration.from_secs(1u64)) < 0)
+    assert(addr.SocketAddrV4.eq(in addr.SocketAddrV4.localhost(80u16), in addr.SocketAddrV4.new(addr.IpV4.loopback(), 80u16)))
 
     io.println("native-stdlib-ok")
     0

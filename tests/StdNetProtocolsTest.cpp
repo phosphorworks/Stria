@@ -126,15 +126,15 @@ fn main() needs Alloc, Tasks {
     String.push_str(inout raw_url, Slice.as_view(muenchen_de))
     String.push_str(inout raw_url, "/v1/./docs/../chat?room=core+net")
 
-    let base_u = url.parse(String.as_str(raw_url)) catch |_| {
+    let base_u = url.Url.parse(String.as_str(raw_url)) catch |_| {
         assert(false)
         empty_url()
     }
     assert(String.as_str(base_u.host) == "xn--mnchen-3ya.de")
     assert(String.as_str(base_u.path) == "/v1/chat")
-    assert(url.effective_port(in base_u) == 443u16)
+    assert(url.Url.effective_port(in base_u) == 443u16)
 
-    let rel_u = url.resolve(in base_u, "../ws/stream") catch |_| {
+    let rel_u = url.Url.resolve(in base_u, "../ws/stream") catch |_| {
         assert(false)
         empty_url()
     }
@@ -147,25 +147,25 @@ fn main() needs Alloc, Tasks {
     assert((String.as_str(qparams[0usize].key) == "room") and (String.as_str(qparams[0usize].value) == "core net"))
 
     // Loopback DNS mock server resolving the IDNA A-label host to 127.0.0.1.
-    var dns_srv = udp.bind(addr.localhost(0u16)) catch |_| {
+    var dns_srv = udp.UdpSocket.bind(addr.SocketAddrV4.localhost(0u16)) catch |_| {
         assert(false)
         udp.UdpSocket.{ fd: -1 }
     }
-    let dns_port = udp.local_port(in dns_srv) catch |_| {
+    let dns_port = udp.UdpSocket.local_port(in dns_srv) catch |_| {
         assert(false)
         0u16
     }
 
-    var resolved_ip = addr.unspecified()
+    var resolved_ip = addr.IpV4.unspecified()
     scope |sc| {
         let dns_task = Scope.spawn(inout sc, par || {
             var dbuf = DnsBuf.{ ..zeroed }
             var dslice = Slice.as_mut(inout dbuf.bytes)
-            let (nr, peer) = udp.recv_from(in dns_srv, inout dslice) catch |_| {
+            let (nr, peer) = udp.UdpSocket.recv_from(in dns_srv, inout dslice) catch |_| {
                 assert(false)
-                (0usize, addr.localhost(0u16))
+                (0usize, addr.SocketAddrV4.localhost(0u16))
             }
-            let q = dns.decode_message(Slice.sub(Slice.as_view(dbuf.bytes), 0usize, nr)) catch |_| {
+            let q = dns.Message.decode(Slice.sub(Slice.as_view(dbuf.bytes), 0usize, nr)) catch |_| {
                 assert(false)
                 empty_dns()
             }
@@ -211,36 +211,36 @@ fn main() needs Alloc, Tasks {
                 authorities: Vec.[dns.Record].new(),
                 additionals: Vec.[dns.Record].new(),
             }
-            let wire = dns.encode_message(in reply) catch |_| {
+            let wire = dns.Message.encode(in reply) catch |_| {
                 assert(false)
                 Vec.[u8].new()
             }
-            let _ = udp.send_to(in dns_srv, Vec.as_slice(wire), peer) catch |_| {
+            let _ = udp.UdpSocket.send_to(in dns_srv, Vec.as_slice(wire), peer) catch |_| {
                 assert(false)
                 0usize
             }
         })
 
-        let resp = dns.query_udp(addr.localhost(dns_port), 0x7788u16, String.as_str(base_u.host), dns.TYPE_A) catch |_| {
+        let resp = dns.Message.query_udp(addr.SocketAddrV4.localhost(dns_port), 0x7788u16, String.as_str(base_u.host), dns.TYPE_A) catch |_| {
             assert(false)
             empty_dns()
         }
         assert(Vec.len(resp.answers) == 1usize)
-        match dns.record_as_ipv4(in resp.answers[0usize]) {
+        match dns.Record.as_ipv4(in resp.answers[0usize]) {
             .Some(ip) => { resolved_ip = ip },
             .None => assert(false),
         }
         Task.join(move dns_task)
     }
-    assert(udp.close(inout dns_srv) == 0)
-    assert(addr.to_u32_be(resolved_ip) == 0x7F000001u32)
+    assert(udp.UdpSocket.close(inout dns_srv) == 0)
+    assert(addr.IpV4.to_u32_be(resolved_ip) == 0x7F000001u32)
 
     // Loopback HTTP/1.1 server exchanging a WebSocket upgrade handshake.
-    var http_lis = tcp.bind(addr.socket_addr(resolved_ip, 0u16)) catch |_| {
+    var http_lis = tcp.TcpListener.bind(addr.SocketAddrV4.new(resolved_ip, 0u16)) catch |_| {
         assert(false)
         tcp.TcpListener.{ fd: -1 }
     }
-    let http_port = tcp.local_port(in http_lis) catch |_| {
+    let http_port = tcp.TcpListener.local_port(in http_lis) catch |_| {
         assert(false)
         0u16
     }
@@ -248,12 +248,12 @@ fn main() needs Alloc, Tasks {
     let ws_key: Str = "dGhlIHNhbXBsZSBub25jZQ=="
     scope |sc| {
         let srv_task = Scope.spawn(inout sc, par || {
-            let (conn0, _) = tcp.accept(in http_lis) catch |_| {
+            let (conn0, _) = tcp.TcpListener.accept(in http_lis) catch |_| {
                 assert(false)
-                (tcp.TcpStream.{ fd: -1 }, addr.localhost(0u16))
+                (tcp.TcpStream.{ fd: -1 }, addr.SocketAddrV4.localhost(0u16))
             }
             var conn = conn0
-            let req = http.read_request(in conn, 4096usize) catch |_| {
+            let req = http.Request.read(in conn, 4096usize) catch |_| {
                 assert(false)
                 empty_req()
             }
@@ -277,8 +277,8 @@ fn main() needs Alloc, Tasks {
                 headers: move rh,
                 body: Vec.[u8].new(),
             }
-            http.write_response(in conn, in resp) catch |_| { assert(false) }
-            assert(tcp.close(inout conn) == 0)
+            http.Response.write(in conn, in resp) catch |_| { assert(false) }
+            assert(tcp.TcpStream.close(inout conn) == 0)
         })
 
         var ch = Vec.[http.Header].new()
@@ -294,28 +294,28 @@ fn main() needs Alloc, Tasks {
             headers: move ch,
             body: Vec.[u8].new(),
         }
-        let cresp = http.send_request(addr.socket_addr(resolved_ip, http_port), in creq, 4096usize) catch |_| {
+        let cresp = http.Request.send(addr.SocketAddrV4.new(resolved_ip, http_port), in creq, 4096usize) catch |_| {
             assert(false)
             empty_resp()
         }
         assert(cresp.status == 101u16)
-        let raw_resp_wire = http.format_response(in cresp) catch |_| {
+        let raw_resp_wire = http.Response.format(in cresp) catch |_| {
             assert(false)
             Vec.[u8].new()
         }
         assert(ws.verify_handshake_response(Vec.as_slice(raw_resp_wire), ws_key))
         Task.join(move srv_task)
     }
-    assert(tcp.close_listener(inout http_lis) == 0)
+    assert(tcp.TcpListener.close(inout http_lis) == 0)
 
     // WebSocket masked text frame round-trip.
     let mask_k: [u8; 4] = [0x37u8, 0xFAu8, 0x21u8, 0x3Du8]
-    let f = ws.text_frame("net-protocols-ok", true, mask_k)
-    let wire_f = ws.encode_frame(in f) catch |_| {
+    let f = ws.Frame.text("net-protocols-ok", true, mask_k)
+    let wire_f = ws.Frame.encode(in f) catch |_| {
         assert(false)
         Vec.[u8].new()
     }
-    let dec_f = ws.decode_client_frame(Vec.as_slice(wire_f), 1024usize) catch |_| {
+    let dec_f = ws.Frame.decode_client(Vec.as_slice(wire_f), 1024usize) catch |_| {
         assert(false)
         ws.DecodedFrame.{
             frame: ws.Frame.{
@@ -328,7 +328,7 @@ fn main() needs Alloc, Tasks {
             consumed: 0usize,
         }
     }
-    let dec_text = ws.payload_as_str(in dec_f.frame) catch |_| {
+    let dec_text = ws.Frame.payload_as_str(in dec_f.frame) catch |_| {
         assert(false)
         ""
     }

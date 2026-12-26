@@ -80,17 +80,17 @@ fn main() -> i32 needs Alloc {
     assert(ct.eq_bytes(Slice.as_view(shared_a), Slice.as_view(shared_b)))
 
     // Wrap shared secret in Secret32 and verify redaction and unwrap.
-    var sec_shared = secret.from_bytes(shared_a)
-    let sec_other = secret.from_bytes(shared_b)
-    assert(secret.eq_ct(in sec_shared, in sec_other))
-    let red = secret.redacted_new.[secret.Secret32](move sec_other)
-    assert(secret.redacted_format.[secret.Secret32](in red) == "[REDACTED]")
-    var unwrapped = secret.redacted_into_inner.[secret.Secret32](move red)
-    assert(secret.eq_ct(in sec_shared, in unwrapped))
-    secret.zeroize_and_clear(inout unwrapped)
+    var sec_shared = secret.Secret32.from_bytes(shared_a)
+    let sec_other = secret.Secret32.from_bytes(shared_b)
+    assert(secret.Secret32.eq_ct(in sec_shared, in sec_other))
+    let red = secret.Redacted.[secret.Secret32].new(move sec_other)
+    assert(secret.Redacted.[secret.Secret32].format(in red) == "[REDACTED]")
+    var unwrapped = secret.Redacted.[secret.Secret32].into_inner(move red)
+    assert(secret.Secret32.eq_ct(in sec_shared, in unwrapped))
+    secret.Secret32.zeroize_and_clear(inout unwrapped)
 
     // 2. Derive 64 bytes of key material (two 32-byte AEAD keys) with HKDF-SHA256.
-    let shared_exposed = secret.expose(in sec_shared)
+    let shared_exposed = secret.Secret32.expose(in sec_shared)
     let okm = hkdf.derive("stria-crypto-salt", Slice.as_view(shared_exposed), "aead-session-keys", 64usize) catch |_| {
         assert(false)
         Vec.[u8].new()
@@ -155,7 +155,7 @@ fn main() -> i32 needs Alloc {
     assert(!ed25519.verify(ed_pub, Slice.as_view(tampered), sig))
 
     // Zeroize secret material before exiting.
-    secret.zeroize_and_clear(inout sec_shared)
+    secret.Secret32.zeroize_and_clear(inout sec_shared)
     var k_cc_mut = Slice.as_mut(inout k_chacha.bytes)
     var k_aes_mut = Slice.as_mut(inout k_aes.bytes)
     ct.zeroize(inout k_cc_mut)
