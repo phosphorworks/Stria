@@ -98,6 +98,7 @@ if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING)
         tests/CliToolingTest.cpp
         tests/StdCoreFoundationsTest.cpp
         tests/StdSysFoundationsTest.cpp
+        tests/StdCompressUuidTest.cpp
         tests/StdOrderedLogPerfTest.cpp
         tests/StdUnicodeTomlBigintTest.cpp
         tests/StdOsRaceTest.cpp
