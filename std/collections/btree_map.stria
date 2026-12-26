@@ -1,0 +1,1034 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+module std/collections/btree_map
+
+// Minimum degree t = 4: non-root nodes hold 3..7 keys and up to 8 children.
+const MIN_DEGREE: usize = 4usize
+const MIN_KEYS: usize = 3usize
+const MAX_KEYS: usize = 7usize
+const NO_NODE: u32 = 0u32
+
+// Comparator helper returning -1, 0, or 1 for i32 keys.
+pub fn cmp_i32(a: i32, b: i32) -> i32 {
+    if a < b { -1 } else if a > b { 1 } else { 0 }
+}
+
+// Comparator helper returning -1, 0, or 1 for i64 keys.
+pub fn cmp_i64(a: i64, b: i64) -> i32 {
+    if a < b { -1 } else if a > b { 1 } else { 0 }
+}
+
+// Comparator helper returning -1, 0, or 1 for u64 keys.
+pub fn cmp_u64(a: u64, b: u64) -> i32 {
+    if a < b { -1 } else if a > b { 1 } else { 0 }
+}
+
+// Comparator helper returning -1, 0, or 1 for usize keys.
+pub fn cmp_usize(a: usize, b: usize) -> i32 {
+    if a < b { -1 } else if a > b { 1 } else { 0 }
+}
+
+struct BTreeNode[K: Plain, V: Plain] {
+    keys: [Option[K]; 7],
+    vals: [Option[V]; 7],
+    children: [u32; 8],
+    next_free: u32,
+    len: u8,
+    is_leaf: bool,
+}
+
+@flat
+struct WalkStack {
+    nodes: [u32; 64],
+    slots: [u8; 64],
+    top: usize,
+}
+
+// Ordered map backed by a flat node pool with an intrusive free list.
+pub struct BTreeMap[K: Plain, V: Plain] {
+    nodes: Vec[BTreeNode[K, V]],
+    root: u32,
+    free_head: u32,
+    count: usize,
+}
+
+// Convenience alias for an ordered map keyed by u64.
+pub type U64BTreeMap[V: Plain] = BTreeMap[u64, V]
+
+fn unwrap_opt[T: Plain](opt: Option[T]) -> T {
+    match opt {
+        .Some(v) => v,
+        .None => {
+            assert(false)
+            loop {}
+        },
+    }
+}
+
+fn node_index(h: u32) -> usize {
+    assert(h != NO_NODE)
+    usize.from(h - 1u32)
+}
+
+fn alloc_node[K: Plain, V: Plain](inout m: BTreeMap[K, V], is_leaf: bool) -> u32 needs Alloc {
+    let blank = BTreeNode.[K, V].{ is_leaf: is_leaf, ..zeroed }
+    if m.free_head != NO_NODE {
+        let h = m.free_head
+        let idx = node_index(h)
+        m.free_head = m.nodes[idx].next_free
+        m.nodes[idx] = blank
+        return h
+    }
+    assert(Vec.len(m.nodes) < 0xFFFF_FFFFusize)
+    Vec.push(inout m.nodes, blank)
+    u32.trunc(Vec.len(m.nodes))
+}
+
+fn free_node[K: Plain, V: Plain](inout m: BTreeMap[K, V], h: u32) {
+    let idx = node_index(h)
+    var blank = BTreeNode.[K, V].{ is_leaf: true, ..zeroed }
+    blank.next_free = m.free_head
+    m.nodes[idx] = blank
+    m.free_head = h
+}
+
+// Splits full child y = parent.children[child_idx] (7 keys) into two 3-key nodes.
+fn split_child[K: Plain, V: Plain](inout m: BTreeMap[K, V], parent: u32, child_idx: usize) needs Alloc {
+    let p_idx = node_index(parent)
+    let y_h = m.nodes[p_idx].children[child_idx]
+    let y_idx = node_index(y_h)
+    let y_leaf = m.nodes[y_idx].is_leaf
+
+    let z_h = alloc_node(inout m, y_leaf)
+    let z_idx = node_index(z_h)
+
+    // Move upper 3 keys and values from y to z.
+    for j in 0usize..MIN_KEYS {
+        m.nodes[z_idx].keys[j] = m.nodes[y_idx].keys[j + MIN_DEGREE]
+        m.nodes[z_idx].vals[j] = m.nodes[y_idx].vals[j + MIN_DEGREE]
+        m.nodes[y_idx].keys[j + MIN_DEGREE] = Option.[K].None
+        m.nodes[y_idx].vals[j + MIN_DEGREE] = Option.[V].None
+    }
+    if !y_leaf {
+        for j in 0usize..MIN_DEGREE {
+            m.nodes[z_idx].children[j] = m.nodes[y_idx].children[j + MIN_DEGREE]
+            m.nodes[y_idx].children[j + MIN_DEGREE] = NO_NODE
+        }
+    }
+    m.nodes[z_idx].len = u8.trunc(MIN_KEYS)
+
+    let med_k = m.nodes[y_idx].keys[MIN_KEYS]
+    let med_v = m.nodes[y_idx].vals[MIN_KEYS]
+    m.nodes[y_idx].keys[MIN_KEYS] = Option.[K].None
+    m.nodes[y_idx].vals[MIN_KEYS] = Option.[V].None
+    m.nodes[y_idx].len = u8.trunc(MIN_KEYS)
+
+    // Make room in parent for z and the promoted median entry.
+    let p_len = usize.from(m.nodes[p_idx].len)
+    var j = p_len
+    loop {
+        if j <= child_idx {
+            break
+        }
+        m.nodes[p_idx].children[j + 1usize] = m.nodes[p_idx].children[j]
+        j = j - 1usize
+    }
+    m.nodes[p_idx].children[child_idx + 1usize] = z_h
+
+    var k = p_len
+    loop {
+        if k <= child_idx {
+            break
+        }
+        m.nodes[p_idx].keys[k] = m.nodes[p_idx].keys[k - 1usize]
+        m.nodes[p_idx].vals[k] = m.nodes[p_idx].vals[k - 1usize]
+        k = k - 1usize
+    }
+    m.nodes[p_idx].keys[child_idx] = med_k
+    m.nodes[p_idx].vals[child_idx] = med_v
+    m.nodes[p_idx].len = u8.trunc(p_len + 1usize)
+}
+
+fn shift_left_leaf[K: Plain, V: Plain](inout m: BTreeMap[K, V], n_idx: usize, pos: usize) {
+    let n_len = usize.from(m.nodes[n_idx].len)
+    var i = pos
+    loop {
+        if (i + 1usize) >= n_len {
+            break
+        }
+        m.nodes[n_idx].keys[i] = m.nodes[n_idx].keys[i + 1usize]
+        m.nodes[n_idx].vals[i] = m.nodes[n_idx].vals[i + 1usize]
+        i = i + 1usize
+    }
+    m.nodes[n_idx].keys[n_len - 1usize] = Option.[K].None
+    m.nodes[n_idx].vals[n_len - 1usize] = Option.[V].None
+    m.nodes[n_idx].len = u8.trunc(n_len - 1usize)
+}
+
+fn subtree_max[K: Plain, V: Plain](in m: BTreeMap[K, V], start: u32) -> (K, V) {
+    var cur = start
+    loop {
+        let idx = node_index(cur)
+        let n_len = usize.from(m.nodes[idx].len)
+        if m.nodes[idx].is_leaf {
+            let k = unwrap_opt(m.nodes[idx].keys[n_len - 1usize])
+            let v = unwrap_opt(m.nodes[idx].vals[n_len - 1usize])
+            return (k, v)
+        }
+        cur = m.nodes[idx].children[n_len]
+    }
+}
+
+fn subtree_min[K: Plain, V: Plain](in m: BTreeMap[K, V], start: u32) -> (K, V) {
+    var cur = start
+    loop {
+        let idx = node_index(cur)
+        if m.nodes[idx].is_leaf {
+            let k = unwrap_opt(m.nodes[idx].keys[0usize])
+            let v = unwrap_opt(m.nodes[idx].vals[0usize])
+            return (k, v)
+        }
+        cur = m.nodes[idx].children[0usize]
+    }
+}
+
+fn borrow_from_prev[K: Plain, V: Plain](inout m: BTreeMap[K, V], parent: u32, child_idx: usize) {
+    let p_idx = node_index(parent)
+    let c_h = m.nodes[p_idx].children[child_idx]
+    let s_h = m.nodes[p_idx].children[child_idx - 1usize]
+    let c_idx = node_index(c_h)
+    let s_idx = node_index(s_h)
+
+    let c_len = usize.from(m.nodes[c_idx].len)
+    let s_len = usize.from(m.nodes[s_idx].len)
+
+    // Shift child keys and values right by 1.
+    var i = c_len
+    loop {
+        if i == 0usize {
+            break
+        }
+        m.nodes[c_idx].keys[i] = m.nodes[c_idx].keys[i - 1usize]
+        m.nodes[c_idx].vals[i] = m.nodes[c_idx].vals[i - 1usize]
+        i = i - 1usize
+    }
+    if !m.nodes[c_idx].is_leaf {
+        var j = c_len + 1usize
+        loop {
+            if j == 0usize {
+                break
+            }
+            m.nodes[c_idx].children[j] = m.nodes[c_idx].children[j - 1usize]
+            j = j - 1usize
+        }
+        m.nodes[c_idx].children[0usize] = m.nodes[s_idx].children[s_len]
+        m.nodes[s_idx].children[s_len] = NO_NODE
+    }
+
+    m.nodes[c_idx].keys[0usize] = m.nodes[p_idx].keys[child_idx - 1usize]
+    m.nodes[c_idx].vals[0usize] = m.nodes[p_idx].vals[child_idx - 1usize]
+    m.nodes[p_idx].keys[child_idx - 1usize] = m.nodes[s_idx].keys[s_len - 1usize]
+    m.nodes[p_idx].vals[child_idx - 1usize] = m.nodes[s_idx].vals[s_len - 1usize]
+    m.nodes[s_idx].keys[s_len - 1usize] = Option.[K].None
+    m.nodes[s_idx].vals[s_len - 1usize] = Option.[V].None
+    m.nodes[c_idx].len = u8.trunc(c_len + 1usize)
+    m.nodes[s_idx].len = u8.trunc(s_len - 1usize)
+}
+
+fn borrow_from_next[K: Plain, V: Plain](inout m: BTreeMap[K, V], parent: u32, child_idx: usize) {
+    let p_idx = node_index(parent)
+    let c_h = m.nodes[p_idx].children[child_idx]
+    let s_h = m.nodes[p_idx].children[child_idx + 1usize]
+    let c_idx = node_index(c_h)
+    let s_idx = node_index(s_h)
+
+    let c_len = usize.from(m.nodes[c_idx].len)
+    let s_len = usize.from(m.nodes[s_idx].len)
+
+    m.nodes[c_idx].keys[c_len] = m.nodes[p_idx].keys[child_idx]
+    m.nodes[c_idx].vals[c_len] = m.nodes[p_idx].vals[child_idx]
+    if !m.nodes[c_idx].is_leaf {
+        m.nodes[c_idx].children[c_len + 1usize] = m.nodes[s_idx].children[0usize]
+    }
+    m.nodes[p_idx].keys[child_idx] = m.nodes[s_idx].keys[0usize]
+    m.nodes[p_idx].vals[child_idx] = m.nodes[s_idx].vals[0usize]
+
+    var i: usize = 0usize
+    loop {
+        if (i + 1usize) >= s_len {
+            break
+        }
+        m.nodes[s_idx].keys[i] = m.nodes[s_idx].keys[i + 1usize]
+        m.nodes[s_idx].vals[i] = m.nodes[s_idx].vals[i + 1usize]
+        i = i + 1usize
+    }
+    m.nodes[s_idx].keys[s_len - 1usize] = Option.[K].None
+    m.nodes[s_idx].vals[s_len - 1usize] = Option.[V].None
+
+    if !m.nodes[s_idx].is_leaf {
+        var j: usize = 0usize
+        loop {
+            if j >= s_len {
+                break
+            }
+            m.nodes[s_idx].children[j] = m.nodes[s_idx].children[j + 1usize]
+            j = j + 1usize
+        }
+        m.nodes[s_idx].children[s_len] = NO_NODE
+    }
+
+    m.nodes[c_idx].len = u8.trunc(c_len + 1usize)
+    m.nodes[s_idx].len = u8.trunc(s_len - 1usize)
+}
+
+// Merges parent.children[idx], parent.keys[idx], and parent.children[idx + 1] into children[idx].
+fn merge_children[K: Plain, V: Plain](inout m: BTreeMap[K, V], parent: u32, idx: usize) {
+    let p_idx = node_index(parent)
+    let left_h = m.nodes[p_idx].children[idx]
+    let right_h = m.nodes[p_idx].children[idx + 1usize]
+    let l_idx = node_index(left_h)
+    let r_idx = node_index(right_h)
+
+    let l_len = usize.from(m.nodes[l_idx].len)
+    let r_len = usize.from(m.nodes[r_idx].len)
+    let p_len = usize.from(m.nodes[p_idx].len)
+
+    m.nodes[l_idx].keys[l_len] = m.nodes[p_idx].keys[idx]
+    m.nodes[l_idx].vals[l_len] = m.nodes[p_idx].vals[idx]
+
+    for j in 0usize..r_len {
+        m.nodes[l_idx].keys[l_len + 1usize + j] = m.nodes[r_idx].keys[j]
+        m.nodes[l_idx].vals[l_len + 1usize + j] = m.nodes[r_idx].vals[j]
+    }
+    if !m.nodes[l_idx].is_leaf {
+        for j in 0usize..(r_len + 1usize) {
+            m.nodes[l_idx].children[l_len + 1usize + j] = m.nodes[r_idx].children[j]
+        }
+    }
+    m.nodes[l_idx].len = u8.trunc(l_len + 1usize + r_len)
+
+    var k = idx
+    loop {
+        if (k + 1usize) >= p_len {
+            break
+        }
+        m.nodes[p_idx].keys[k] = m.nodes[p_idx].keys[k + 1usize]
+        m.nodes[p_idx].vals[k] = m.nodes[p_idx].vals[k + 1usize]
+        k = k + 1usize
+    }
+    m.nodes[p_idx].keys[p_len - 1usize] = Option.[K].None
+    m.nodes[p_idx].vals[p_len - 1usize] = Option.[V].None
+
+    var c = idx + 1usize
+    loop {
+        if c >= p_len {
+            break
+        }
+        m.nodes[p_idx].children[c] = m.nodes[p_idx].children[c + 1usize]
+        c = c + 1usize
+    }
+    m.nodes[p_idx].children[p_len] = NO_NODE
+    m.nodes[p_idx].len = u8.trunc(p_len - 1usize)
+
+    free_node(inout m, right_h)
+}
+
+fn fill_child[K: Plain, V: Plain](inout m: BTreeMap[K, V], parent: u32, idx: usize) {
+    let p_idx = node_index(parent)
+    let p_len = usize.from(m.nodes[p_idx].len)
+    if idx > 0usize {
+        let prev_h = m.nodes[p_idx].children[idx - 1usize]
+        if usize.from(m.nodes[node_index(prev_h)].len) >= MIN_DEGREE {
+            borrow_from_prev(inout m, parent, idx)
+            return
+        }
+    }
+    if idx < p_len {
+        let next_h = m.nodes[p_idx].children[idx + 1usize]
+        if usize.from(m.nodes[node_index(next_h)].len) >= MIN_DEGREE {
+            borrow_from_next(inout m, parent, idx)
+            return
+        }
+    }
+    if idx < p_len {
+        merge_children(inout m, parent, idx)
+    } else {
+        merge_children(inout m, parent, idx - 1usize)
+    }
+}
+
+// Creates an empty BTreeMap with zero initial allocation.
+pub fn new[K: Plain, V: Plain]() -> BTreeMap[K, V] {
+    BTreeMap.[K, V].{
+        nodes: Vec.[BTreeNode[K, V]].new(),
+        root: NO_NODE,
+        free_head: NO_NODE,
+        count: 0usize,
+    }
+}
+
+// Returns the number of key-value pairs stored in m.
+pub fn len[K: Plain, V: Plain](in m: BTreeMap[K, V]) -> usize {
+    m.count
+}
+
+// Reports whether m contains zero entries.
+pub fn is_empty[K: Plain, V: Plain](in m: BTreeMap[K, V]) -> bool {
+    m.count == 0usize
+}
+
+// Removes all entries and resets the node pool while keeping vector capacity.
+pub fn clear[K: Plain, V: Plain](inout m: BTreeMap[K, V]) {
+    Vec.clear(inout m.nodes)
+    m.root = NO_NODE
+    m.free_head = NO_NODE
+    m.count = 0usize
+}
+
+// Looks up key in m and returns its value, or None if absent.
+pub fn get[K: Plain, V: Plain](in m: BTreeMap[K, V], key: K, cmp: fn(K, K) -> i32) -> Option[V] {
+    var cur = m.root
+    loop {
+        if cur == NO_NODE {
+            return Option.[V].None
+        }
+        let idx = node_index(cur)
+        let n_len = usize.from(m.nodes[idx].len)
+        var i: usize = 0usize
+        loop {
+            if i >= n_len {
+                break
+            }
+            let c = cmp(key, unwrap_opt(m.nodes[idx].keys[i]))
+            if c == 0 {
+                return m.nodes[idx].vals[i]
+            }
+            if c < 0 {
+                break
+            }
+            i = i + 1usize
+        }
+        if m.nodes[idx].is_leaf {
+            return Option.[V].None
+        }
+        cur = m.nodes[idx].children[i]
+    }
+}
+
+// Reports whether key exists in m.
+pub fn contains[K: Plain, V: Plain](in m: BTreeMap[K, V], key: K, cmp: fn(K, K) -> i32) -> bool {
+    match get(in m, key, cmp) {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+// Inserts key and val into m. If key exists, returns the previous value.
+pub fn insert[K: Plain, V: Plain](
+    inout m: BTreeMap[K, V],
+    key: K,
+    val: V,
+    cmp: fn(K, K) -> i32,
+) -> Option[V] needs Alloc {
+    // Update in place if key is already present without splitting any nodes.
+    var probe = m.root
+    loop {
+        if probe == NO_NODE {
+            break
+        }
+        let p_idx = node_index(probe)
+        let n_len = usize.from(m.nodes[p_idx].len)
+        var i: usize = 0usize
+        loop {
+            if i >= n_len {
+                break
+            }
+            let c = cmp(key, unwrap_opt(m.nodes[p_idx].keys[i]))
+            if c == 0 {
+                let prev = m.nodes[p_idx].vals[i]
+                m.nodes[p_idx].vals[i] = Option.[V].Some(val)
+                return prev
+            }
+            if c < 0 {
+                break
+            }
+            i = i + 1usize
+        }
+        if m.nodes[p_idx].is_leaf {
+            break
+        }
+        probe = m.nodes[p_idx].children[i]
+    }
+
+    // When key is absent, allocate the root or split a full root, then insert top-down.
+    m.count = m.count + 1usize
+    if m.root == NO_NODE {
+        let r_h = alloc_node(inout m, true)
+        let r_idx = node_index(r_h)
+        m.nodes[r_idx].keys[0usize] = Option.[K].Some(key)
+        m.nodes[r_idx].vals[0usize] = Option.[V].Some(val)
+        m.nodes[r_idx].len = 1u8
+        m.root = r_h
+        return Option.[V].None
+    }
+    if usize.from(m.nodes[node_index(m.root)].len) == MAX_KEYS {
+        let old_root = m.root
+        let new_root = alloc_node(inout m, false)
+        m.nodes[node_index(new_root)].children[0usize] = old_root
+        m.root = new_root
+        split_child(inout m, new_root, 0usize)
+    }
+
+    var cur = m.root
+    loop {
+        let c_idx = node_index(cur)
+        let n_len = usize.from(m.nodes[c_idx].len)
+        var pos: usize = 0usize
+        loop {
+            if pos >= n_len {
+                break
+            }
+            if cmp(key, unwrap_opt(m.nodes[c_idx].keys[pos])) < 0 {
+                break
+            }
+            pos = pos + 1usize
+        }
+        if m.nodes[c_idx].is_leaf {
+            var j = n_len
+            loop {
+                if j <= pos {
+                    break
+                }
+                m.nodes[c_idx].keys[j] = m.nodes[c_idx].keys[j - 1usize]
+                m.nodes[c_idx].vals[j] = m.nodes[c_idx].vals[j - 1usize]
+                j = j - 1usize
+            }
+            m.nodes[c_idx].keys[pos] = Option.[K].Some(key)
+            m.nodes[c_idx].vals[pos] = Option.[V].Some(val)
+            m.nodes[c_idx].len = u8.trunc(n_len + 1usize)
+            return Option.[V].None
+        }
+        let child_h = m.nodes[c_idx].children[pos]
+        if usize.from(m.nodes[node_index(child_h)].len) == MAX_KEYS {
+            split_child(inout m, cur, pos)
+            if cmp(key, unwrap_opt(m.nodes[c_idx].keys[pos])) > 0 {
+                pos = pos + 1usize
+            }
+        }
+        cur = m.nodes[c_idx].children[pos]
+    }
+}
+
+fn remove_iter[K: Plain, V: Plain](
+    inout m: BTreeMap[K, V],
+    start: u32,
+    key: K,
+    cmp: fn(K, K) -> i32,
+) -> Option[V] {
+    var cur = start
+    var target_key = key
+    var saved_val: Option[V] = Option.[V].None
+    var replacing = false
+    loop {
+        let ni = node_index(cur)
+        let n_len = usize.from(m.nodes[ni].len)
+        var i: usize = 0usize
+        loop {
+            if i >= n_len {
+                break
+            }
+            if cmp(unwrap_opt(m.nodes[ni].keys[i]), target_key) >= 0 {
+                break
+            }
+            i = i + 1usize
+        }
+        if (i < n_len) and (cmp(unwrap_opt(m.nodes[ni].keys[i]), target_key) == 0) {
+            if m.nodes[ni].is_leaf {
+                let leaf_val = m.nodes[ni].vals[i]
+                shift_left_leaf(inout m, ni, i)
+                if replacing {
+                    return saved_val
+                }
+                return leaf_val
+            }
+            let left_h = m.nodes[ni].children[i]
+            let right_h = m.nodes[ni].children[i + 1usize]
+            if usize.from(m.nodes[node_index(left_h)].len) >= MIN_DEGREE {
+                let (pk, pv) = subtree_max(in m, left_h)
+                if !replacing {
+                    saved_val = m.nodes[ni].vals[i]
+                    replacing = true
+                }
+                m.nodes[ni].keys[i] = Option.[K].Some(pk)
+                m.nodes[ni].vals[i] = Option.[V].Some(pv)
+                cur = left_h
+                target_key = pk
+                continue
+            }
+            if usize.from(m.nodes[node_index(right_h)].len) >= MIN_DEGREE {
+                let (sk, sv) = subtree_min(in m, right_h)
+                if !replacing {
+                    saved_val = m.nodes[ni].vals[i]
+                    replacing = true
+                }
+                m.nodes[ni].keys[i] = Option.[K].Some(sk)
+                m.nodes[ni].vals[i] = Option.[V].Some(sv)
+                cur = right_h
+                target_key = sk
+                continue
+            }
+            merge_children(inout m, cur, i)
+            cur = left_h
+            continue
+        }
+        if m.nodes[ni].is_leaf {
+            assert(!replacing)
+            return Option.[V].None
+        }
+        let is_last = i == n_len
+        let child_h = m.nodes[ni].children[i]
+        if usize.from(m.nodes[node_index(child_h)].len) < MIN_DEGREE {
+            fill_child(inout m, cur, i)
+        }
+        let updated_len = usize.from(m.nodes[ni].len)
+        if is_last and (i > updated_len) {
+            cur = m.nodes[ni].children[i - 1usize]
+        } else {
+            cur = m.nodes[ni].children[i]
+        }
+    }
+}
+
+// Removes key from m, rebalancing underflowing nodes, and returns the removed value.
+pub fn remove[K: Plain, V: Plain](
+    inout m: BTreeMap[K, V],
+    key: K,
+    cmp: fn(K, K) -> i32,
+) -> Option[V] {
+    let root_h = m.root
+    if root_h == NO_NODE {
+        return Option.[V].None
+    }
+    let removed = remove_iter(inout m, root_h, key, cmp)
+    match removed {
+        .Some(_) => {
+            m.count = m.count - 1usize
+        },
+        .None => {},
+    }
+    if (m.root != NO_NODE) and (m.nodes[node_index(m.root)].len == 0u8) {
+        let old_root = m.root
+        let old_idx = node_index(old_root)
+        if m.nodes[old_idx].is_leaf {
+            m.root = NO_NODE
+        } else {
+            m.root = m.nodes[old_idx].children[0usize]
+        }
+        free_node(inout m, old_root)
+    }
+    removed
+}
+
+// Returns the smallest key in m, or None if empty.
+pub fn min_key[K: Plain, V: Plain](in m: BTreeMap[K, V]) -> Option[K] {
+    if m.root == NO_NODE {
+        return Option.[K].None
+    }
+    let (k, _v) = subtree_min(in m, m.root)
+    Option.[K].Some(k)
+}
+
+// Returns the largest key in m, or None if empty.
+pub fn max_key[K: Plain, V: Plain](in m: BTreeMap[K, V]) -> Option[K] {
+    if m.root == NO_NODE {
+        return Option.[K].None
+    }
+    let (k, _v) = subtree_max(in m, m.root)
+    Option.[K].Some(k)
+}
+
+// Visits every entry in ascending key order.
+pub fn each[K: Plain, V: Plain](in m: BTreeMap[K, V], f: fn mut(K, V) needs Alloc) needs Alloc {
+    var cb = f
+    if m.root == NO_NODE {
+        return
+    }
+    var st = WalkStack.{ ..zeroed }
+    st.nodes[0usize] = m.root
+    st.slots[0usize] = 0u8
+    st.top = 1usize
+    loop {
+        if st.top == 0usize {
+            break
+        }
+        let sp = st.top - 1usize
+        let h = st.nodes[sp]
+        let slot = st.slots[sp]
+        let idx = node_index(h)
+        let n_len = usize.from(m.nodes[idx].len)
+        if m.nodes[idx].is_leaf {
+            let s_idx = usize.from(slot)
+            if s_idx < n_len {
+                st.slots[sp] = slot + 1u8
+                cb(unwrap_opt(m.nodes[idx].keys[s_idx]), unwrap_opt(m.nodes[idx].vals[s_idx]))
+            } else {
+                st.top = sp
+            }
+        } else {
+            let k_idx = usize.from(slot >> 1u8)
+            if (slot & 1u8) == 0u8 {
+                st.slots[sp] = slot + 1u8
+                let child = m.nodes[idx].children[k_idx]
+                if child != NO_NODE {
+                    assert(st.top < 64usize)
+                    st.nodes[st.top] = child
+                    st.slots[st.top] = 0u8
+                    st.top = st.top + 1usize
+                }
+            } else {
+                if k_idx < n_len {
+                    st.slots[sp] = slot + 1u8
+                    cb(unwrap_opt(m.nodes[idx].keys[k_idx]), unwrap_opt(m.nodes[idx].vals[k_idx]))
+                } else {
+                    st.top = sp
+                }
+            }
+        }
+    }
+}
+
+// Visits all entries with keys in the inclusive range [lo, hi] in ascending order.
+pub fn range_each[K: Plain, V: Plain](
+    in m: BTreeMap[K, V],
+    lo: K,
+    hi: K,
+    cmp: fn(K, K) -> i32,
+    f: fn mut(K, V) needs Alloc
+) needs Alloc {
+    var cb = f
+    if (m.root == NO_NODE) or (cmp(lo, hi) > 0) {
+        return
+    }
+    var st = WalkStack.{ ..zeroed }
+    st.nodes[0usize] = m.root
+    st.slots[0usize] = 0u8
+    st.top = 1usize
+    loop {
+        if st.top == 0usize {
+            break
+        }
+        let sp = st.top - 1usize
+        let h = st.nodes[sp]
+        let slot = st.slots[sp]
+        let idx = node_index(h)
+        let n_len = usize.from(m.nodes[idx].len)
+        if m.nodes[idx].is_leaf {
+            let s_idx = usize.from(slot)
+            if s_idx >= n_len {
+                st.top = sp
+            } else {
+                let k = unwrap_opt(m.nodes[idx].keys[s_idx])
+                if cmp(k, hi) > 0 {
+                    st.top = sp
+                } else {
+                    st.slots[sp] = slot + 1u8
+                    if cmp(k, lo) >= 0 {
+                        cb(k, unwrap_opt(m.nodes[idx].vals[s_idx]))
+                    }
+                }
+            }
+        } else {
+            let k_idx = usize.from(slot >> 1u8)
+            if (slot & 1u8) == 0u8 {
+                if (k_idx > 0usize) and (cmp(hi, unwrap_opt(m.nodes[idx].keys[k_idx - 1usize])) <= 0) {
+                    st.top = sp
+                } else {
+                    st.slots[sp] = slot + 1u8
+                    let can_overlap_lo = (k_idx == n_len) or (cmp(lo, unwrap_opt(m.nodes[idx].keys[k_idx])) < 0)
+                    if can_overlap_lo {
+                        let child = m.nodes[idx].children[k_idx]
+                        if child != NO_NODE {
+                            assert(st.top < 64usize)
+                            st.nodes[st.top] = child
+                            st.slots[st.top] = 0u8
+                            st.top = st.top + 1usize
+                        }
+                    }
+                }
+            } else {
+                if k_idx >= n_len {
+                    st.top = sp
+                } else {
+                    let k = unwrap_opt(m.nodes[idx].keys[k_idx])
+                    if cmp(k, hi) > 0 {
+                        st.top = sp
+                    } else {
+                        st.slots[sp] = slot + 1u8
+                        if cmp(k, lo) >= 0 {
+                            cb(k, unwrap_opt(m.nodes[idx].vals[k_idx]))
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn verify_tree_invariants[K: Plain, V: Plain](in m: BTreeMap[K, V], cmp: fn(K, K) -> i32) {
+    if m.root == NO_NODE {
+        assert(m.count == 0usize)
+        return
+    }
+    var st_nodes: [u32; 64] = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+                               0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+                               0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+                               0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+                               0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+                               0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+                               0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+                               0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32]
+    var st_depth: [u8; 64] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+                              0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+                              0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+                              0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+                              0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+                              0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+                              0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+                              0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    st_nodes[0usize] = m.root
+    st_depth[0usize] = 0u8
+    var top: usize = 1usize
+    var expected_leaf_depth: i32 = -1
+    var total_keys: usize = 0usize
+
+    loop {
+        if top == 0usize {
+            break
+        }
+        top = top - 1usize
+        let h = st_nodes[top]
+        let d = st_depth[top]
+        let idx = node_index(h)
+        let n_len = usize.from(m.nodes[idx].len)
+
+        if h == m.root {
+            assert((n_len >= 1usize) and (n_len <= MAX_KEYS))
+        } else {
+            assert((n_len >= MIN_KEYS) and (n_len <= MAX_KEYS))
+        }
+        for i in 1usize..n_len {
+            assert(cmp(unwrap_opt(m.nodes[idx].keys[i - 1usize]), unwrap_opt(m.nodes[idx].keys[i])) < 0)
+        }
+        total_keys = total_keys + n_len
+        if m.nodes[idx].is_leaf {
+            let di = i32.from(d)
+            if expected_leaf_depth < 0 {
+                expected_leaf_depth = di
+            } else {
+                assert(di == expected_leaf_depth)
+            }
+        } else {
+            for c in 0usize..(n_len + 1usize) {
+                let ch = m.nodes[idx].children[c]
+                assert(ch != NO_NODE)
+                assert(top < 64usize)
+                st_nodes[top] = ch
+                st_depth[top] = d + 1u8
+                top = top + 1usize
+            }
+        }
+    }
+    assert(total_keys == m.count)
+}
+
+test "btree map ascending descending and pseudo-random insert delete" {
+    // 1. Ascending inserts across 240 keys, updates, min/max, range_each, and full delete.
+    var asc = new.[i64, i64]()
+    assert(is_empty(in asc))
+    assert(len(in asc) == 0usize)
+    match min_key(in asc) {
+        .Some(_) => assert(false),
+        .None => {},
+    }
+    match max_key(in asc) {
+        .Some(_) => assert(false),
+        .None => {},
+    }
+
+    for i in 0i64..240i64 {
+        match insert(inout asc, i, i * 10i64, cmp_i64) {
+            .Some(_) => assert(false),
+            .None => {},
+        }
+    }
+    assert(len(in asc) == 240usize)
+    verify_tree_invariants(in asc, cmp_i64)
+    match min_key(in asc) {
+        .Some(k) => assert(k == 0i64),
+        .None => assert(false),
+    }
+    match max_key(in asc) {
+        .Some(k) => assert(k == 239i64),
+        .None => assert(false),
+    }
+
+    // Overwrite an existing key and verify previous value returns without growing len.
+    match insert(inout asc, 120i64, 9999i64, cmp_i64) {
+        .Some(old) => assert(old == 1200i64),
+        .None => assert(false),
+    }
+    assert(len(in asc) == 240usize)
+    match get(in asc, 120i64, cmp_i64) {
+        .Some(v) => assert(v == 9999i64),
+        .None => assert(false),
+    }
+    assert(contains(in asc, 239i64, cmp_i64))
+    assert(!contains(in asc, 240i64, cmp_i64))
+
+    // Verify full sorted traversal order.
+    var prev_k: i64 = -1i64
+    var seen_asc: usize = 0usize
+    each(in asc, |k, _v| {
+        assert(k > prev_k)
+        prev_k = k
+        seen_asc = seen_asc + 1usize
+    })
+    assert(seen_asc == 240usize)
+
+    // Verify inclusive range_each pruning over [50, 75].
+    var range_keys = Vec.[i64].new()
+    range_each(in asc, 50i64, 75i64, cmp_i64, |k, _v| {
+        Vec.push(inout range_keys, k)
+    })
+    assert(Vec.len(range_keys) == 26usize)
+    for j in 0usize..26usize {
+        assert(range_keys[j] == (50i64 + i64.from(j)))
+    }
+
+    // Empty and inverted ranges yield zero visits.
+    var empty_visits: usize = 0usize
+    range_each(in asc, 90i64, 80i64, cmp_i64, |_k, _v| {
+        empty_visits = empty_visits + 1usize
+    })
+    assert(empty_visits == 0usize)
+
+    // Delete all even keys first, then all odd keys, checking invariants periodically.
+    for i in 0i64..120i64 {
+        let key = i * 2i64
+        let expected_val = if key == 120i64 { 9999i64 } else { key * 10i64 }
+        match remove(inout asc, key, cmp_i64) {
+            .Some(v) => assert(v == expected_val),
+            .None => assert(false),
+        }
+    }
+    assert(len(in asc) == 120usize)
+    verify_tree_invariants(in asc, cmp_i64)
+
+    // Removing an already deleted key returns None and keeps invariants intact.
+    match remove(inout asc, 120i64, cmp_i64) {
+        .Some(_) => assert(false),
+        .None => {},
+    }
+    verify_tree_invariants(in asc, cmp_i64)
+
+    for i in 0i64..120i64 {
+        let key = (i * 2i64) + 1i64
+        match remove(inout asc, key, cmp_i64) {
+            .Some(v) => assert(v == (key * 10i64)),
+            .None => assert(false),
+        }
+    }
+    assert(is_empty(in asc))
+    verify_tree_invariants(in asc, cmp_i64)
+
+    // 2. Descending inserts and reverse-order deletes across 220 keys.
+    var desc: U64BTreeMap[u64] = new.[u64, u64]()
+    var k_desc: u64 = 220u64
+    loop {
+        if k_desc == 0u64 {
+            break
+        }
+        k_desc = k_desc - 1u64
+        let _ = insert(inout desc, k_desc, k_desc + 1u64, cmp_u64)
+    }
+    assert(len(in desc) == 220usize)
+    verify_tree_invariants(in desc, cmp_u64)
+    for j in 0u64..220u64 {
+        match remove(inout desc, j, cmp_u64) {
+            .Some(v) => assert(v == (j + 1u64)),
+            .None => assert(false),
+        }
+    }
+    assert(is_empty(in desc))
+    verify_tree_invariants(in desc, cmp_u64)
+
+    // 3. Pseudo-random permutation insert and delete across 251 keys (prime modulus).
+    var prng = new.[u64, u64]()
+    for i in 0u64..251u64 {
+        let k = (i * 97u64) % 251u64
+        let _ = insert(inout prng, k, k * 3u64, cmp_u64)
+    }
+    assert(len(in prng) == 251usize)
+    verify_tree_invariants(in prng, cmp_u64)
+
+    var sorted_ok: u64 = 0u64
+    each(in prng, |k, v| {
+        assert(k == sorted_ok)
+        assert(v == (sorted_ok * 3u64))
+        sorted_ok = sorted_ok + 1u64
+    })
+    assert(sorted_ok == 251u64)
+
+    // Delete 200 keys in a different pseudo-random permutation to exercise borrows and merges.
+    for i in 0u64..200u64 {
+        let k = (i * 53u64) % 251u64
+        match remove(inout prng, k, cmp_u64) {
+            .Some(v) => assert(v == (k * 3u64)),
+            .None => assert(false),
+        }
+        if (i % 25u64) == 0u64 {
+            verify_tree_invariants(in prng, cmp_u64)
+        }
+    }
+    assert(len(in prng) == 51usize)
+    verify_tree_invariants(in prng, cmp_u64)
+
+    // Re-insert into reused free-list slots and clear.
+    for i in 0u64..50u64 {
+        let k = (i * 53u64) % 251u64
+        let _ = insert(inout prng, k, k * 5u64, cmp_u64)
+    }
+    assert(len(in prng) == 101usize)
+    verify_tree_invariants(in prng, cmp_u64)
+
+    clear(inout prng)
+    assert(is_empty(in prng))
+    assert(len(in prng) == 0usize)
+
+    // 4. Single-key root insert, remove, and reinsert.
+    var single = new.[u64, u64]()
+    assert(is_empty(in single))
+    match insert(inout single, 7u64, 70u64, cmp_u64) {
+        .Some(_) => assert(false),
+        .None => {},
+    }
+    assert(len(in single) == 1usize)
+    verify_tree_invariants(in single, cmp_u64)
+    match remove(inout single, 7u64, cmp_u64) {
+        .Some(v) => assert(v == 70u64),
+        .None => assert(false),
+    }
+    assert(is_empty(in single))
+    verify_tree_invariants(in single, cmp_u64)
+    match insert(inout single, 9u64, 90u64, cmp_u64) {
+        .Some(_) => assert(false),
+        .None => {},
+    }
+    assert(len(in single) == 1usize)
+    match get(in single, 9u64, cmp_u64) {
+        .Some(v) => assert(v == 90u64),
+        .None => assert(false),
+    }
+    verify_tree_invariants(in single, cmp_u64)
+}

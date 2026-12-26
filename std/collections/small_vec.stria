@@ -1,0 +1,294 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+module std/collections/small_vec
+
+// Stack-backed vector storing up to N elements inline before spilling to a heap Vec.
+pub struct SmallVec[T: Plain + ZeroValid, const N: usize] {
+    inline_buf: [T; N],
+    inline_len: usize,
+    heap: Vec[T],
+    on_heap: bool,
+}
+
+// Creates an empty SmallVec with inline capacity N and zero heap allocation.
+pub fn new[T: Plain + ZeroValid, const N: usize]() -> SmallVec[T, N] {
+    SmallVec.[T, N].{
+        inline_len: 0usize,
+        heap: Vec.[T].new(),
+        on_heap: false,
+        ..zeroed
+    }
+}
+
+// Returns the number of elements stored in sv.
+pub fn len[T: Plain + ZeroValid, const N: usize](in sv: SmallVec[T, N]) -> usize {
+    if sv.on_heap {
+        Vec.len(sv.heap)
+    } else {
+        sv.inline_len
+    }
+}
+
+// Reports whether sv contains zero elements.
+pub fn is_empty[T: Plain + ZeroValid, const N: usize](in sv: SmallVec[T, N]) -> bool {
+    len(in sv) == 0usize
+}
+
+// Returns the current element capacity without reallocation.
+pub fn capacity[T: Plain + ZeroValid, const N: usize](in sv: SmallVec[T, N]) -> usize {
+    if sv.on_heap {
+        Vec.capacity(sv.heap)
+    } else {
+        N
+    }
+}
+
+// Reports whether sv has spilled its storage to the heap.
+pub fn is_spilled[T: Plain + ZeroValid, const N: usize](in sv: SmallVec[T, N]) -> bool {
+    sv.on_heap
+}
+
+// Appends val to sv, spilling inline elements to the heap if length exceeds N.
+pub fn push[T: Plain + ZeroValid, const N: usize](inout sv: SmallVec[T, N], val: T) needs Alloc {
+    if sv.on_heap {
+        Vec.push(inout sv.heap, val)
+        return
+    }
+    let inline_cap: usize = N
+    if sv.inline_len < inline_cap {
+        sv.inline_buf[sv.inline_len] = val
+        sv.inline_len = sv.inline_len + 1usize
+        return
+    }
+    let cur_len = sv.inline_len
+    let target_cap = if cur_len >= 4usize { cur_len +| cur_len } else { cur_len +| 4usize }
+    var h = Vec.[T].with_capacity(target_cap)
+    for i in 0usize..cur_len {
+        Vec.push(inout h, sv.inline_buf[i])
+    }
+    Vec.push(inout h, val)
+    sv.heap = move h
+    sv.inline_len = 0usize
+    sv.on_heap = true
+}
+
+// Removes and returns the last element, or None if sv is empty.
+pub fn pop[T: Plain + ZeroValid, const N: usize](inout sv: SmallVec[T, N]) -> Option[T] {
+    if sv.on_heap {
+        return Vec.pop(inout sv.heap)
+    }
+    if sv.inline_len == 0usize {
+        return Option.[T].None
+    }
+    sv.inline_len = sv.inline_len - 1usize
+    Option.[T].Some(sv.inline_buf[sv.inline_len])
+}
+
+// Returns the element at idx, or None if idx is out of bounds.
+pub fn get[T: Plain + ZeroValid, const N: usize](in sv: SmallVec[T, N], idx: usize) -> Option[T] {
+    if sv.on_heap {
+        if idx < Vec.len(sv.heap) {
+            return Option.[T].Some(sv.heap[idx])
+        }
+        return Option.[T].None
+    }
+    if idx < sv.inline_len {
+        return Option.[T].Some(sv.inline_buf[idx])
+    }
+    Option.[T].None
+}
+
+// Overwrites the element at idx with val. Traps if idx is out of bounds.
+pub fn set[T: Plain + ZeroValid, const N: usize](inout sv: SmallVec[T, N], idx: usize, val: T) {
+    if sv.on_heap {
+        assert(idx < Vec.len(sv.heap))
+        sv.heap[idx] = val
+        return
+    }
+    assert(idx < sv.inline_len)
+    sv.inline_buf[idx] = val
+}
+
+// Returns an immutable slice view of all elements in sv.
+pub fn as_slice[T: Plain + ZeroValid, const N: usize](in sv: SmallVec[T, N]) -> view [T] {
+    if sv.on_heap {
+        Vec.as_slice(sv.heap)
+    } else {
+        Slice.sub(Slice.as_view(sv.inline_buf), 0usize, sv.inline_len)
+    }
+}
+
+// Returns a mutable slice view of all elements in sv.
+pub fn as_mut_slice[T: Plain + ZeroValid, const N: usize](inout sv: SmallVec[T, N]) -> view mut [T] {
+    if sv.on_heap {
+        Vec.as_mut_slice(inout sv.heap)
+    } else {
+        let n = sv.inline_len
+        Slice.sub(Slice.as_mut(inout sv.inline_buf), 0usize, n)
+    }
+}
+
+// Removes all elements from sv while keeping its active storage buffer.
+pub fn clear[T: Plain + ZeroValid, const N: usize](inout sv: SmallVec[T, N]) {
+    if sv.on_heap {
+        Vec.clear(inout sv.heap)
+    } else {
+        sv.inline_len = 0usize
+    }
+}
+
+// Appends every element of src to sv, spilling to the heap if needed.
+pub fn extend_from_slice[T: Plain + ZeroValid, const N: usize](
+    inout sv: SmallVec[T, N],
+    src: view [T],
+) needs Alloc {
+    let add = Slice.len(src)
+    if add == 0usize {
+        return
+    }
+    if sv.on_heap {
+        Vec.extend_from_slice(inout sv.heap, src)
+        return
+    }
+    let inline_cap: usize = N
+    let total = sv.inline_len + add
+    if total <= inline_cap {
+        for i in 0usize..add {
+            sv.inline_buf[sv.inline_len + i] = src[i]
+        }
+        sv.inline_len = total
+        return
+    }
+    var target_cap = if inline_cap >= 4usize { inline_cap +| inline_cap } else { 4usize }
+    if target_cap < total {
+        target_cap = total
+    }
+    var h = Vec.[T].with_capacity(target_cap)
+    for i in 0usize..sv.inline_len {
+        Vec.push(inout h, sv.inline_buf[i])
+    }
+    Vec.extend_from_slice(inout h, src)
+    sv.heap = move h
+    sv.inline_len = 0usize
+    sv.on_heap = true
+}
+
+test "small vec inline storage spill transition and slices" {
+    var sv = new.[i32, 4]()
+    assert(is_empty(in sv))
+    assert(len(in sv) == 0usize)
+    assert(capacity(in sv) == 4usize)
+    assert(!is_spilled(in sv))
+    match pop(inout sv) {
+        .Some(_) => assert(false),
+        .None => {},
+    }
+
+    // Fill inline buffer up to exact capacity N = 4 without spilling.
+    push(inout sv, 10)
+    push(inout sv, 20)
+    push(inout sv, 30)
+    push(inout sv, 40)
+    assert(!is_spilled(in sv))
+    assert(len(in sv) == 4usize)
+    assert(capacity(in sv) == 4usize)
+
+    match get(in sv, 2usize) {
+        .Some(v) => assert(v == 30),
+        .None => assert(false),
+    }
+    match get(in sv, 4usize) {
+        .Some(_) => assert(false),
+        .None => {},
+    }
+
+    set(inout sv, 1usize, 25)
+    {
+        let s = as_slice(in sv)
+        assert(Slice.len(s) == 4usize)
+        assert((s[0usize] == 10) and (s[1usize] == 25) and (s[2usize] == 30) and (s[3usize] == 40))
+    }
+    {
+        var ms = as_mut_slice(inout sv)
+        ms[0usize] = 15
+    }
+    match get(in sv, 0usize) {
+        .Some(v) => assert(v == 15),
+        .None => assert(false),
+    }
+
+    // Pop and re-push while still inline.
+    match pop(inout sv) {
+        .Some(v) => assert(v == 40),
+        .None => assert(false),
+    }
+    assert(!is_spilled(in sv))
+    assert(len(in sv) == 3usize)
+    push(inout sv, 45)
+    assert(!is_spilled(in sv))
+    assert(len(in sv) == 4usize)
+
+    // Pushing the 5th element spills seamlessly to the heap.
+    push(inout sv, 50)
+    assert(is_spilled(in sv))
+    assert(len(in sv) == 5usize)
+    assert(capacity(in sv) >= 5usize)
+    {
+        let s = as_slice(in sv)
+        assert(Slice.len(s) == 5usize)
+        assert((s[0usize] == 15) and (s[1usize] == 25) and (s[2usize] == 30) and (s[3usize] == 45) and (s[4usize] == 50))
+    }
+
+    // Mutable slice and set after spill.
+    set(inout sv, 4usize, 55)
+    {
+        var ms = as_mut_slice(inout sv)
+        ms[2usize] = 35
+    }
+    match pop(inout sv) {
+        .Some(v) => assert(v == 55),
+        .None => assert(false),
+    }
+    assert(len(in sv) == 4usize)
+
+    clear(inout sv)
+    assert(is_empty(in sv))
+    assert(len(in sv) == 0usize)
+
+    // Extend inline without spilling, then extend past N to trigger spill.
+    var sv2 = new.[i32, 4]()
+    let pair: [i32; 2] = [1, 2]
+    extend_from_slice(inout sv2, Slice.as_view(pair))
+    assert(!is_spilled(in sv2))
+    assert(len(in sv2) == 2usize)
+
+    let more: [i32; 4] = [3, 4, 5, 6]
+    extend_from_slice(inout sv2, Slice.as_view(more))
+    assert(is_spilled(in sv2))
+    assert(len(in sv2) == 6usize)
+    let view2 = as_slice(in sv2)
+    for i in 0usize..6usize {
+        assert(view2[i] == i32.trunc(i + 1usize))
+    }
+
+    // Zero inline capacity (N == 0) starts empty inline and spills on first push or extend.
+    var sv0 = new.[i32, 0]()
+    assert(is_empty(in sv0))
+    assert(capacity(in sv0) == 0usize)
+    assert(!is_spilled(in sv0))
+    assert(Slice.len(as_slice(in sv0)) == 0usize)
+    push(inout sv0, 99)
+    assert(is_spilled(in sv0))
+    assert(len(in sv0) == 1usize)
+    match pop(inout sv0) {
+        .Some(v) => assert(v == 99),
+        .None => assert(false),
+    }
+    assert(is_empty(in sv0))
+
+    var sv0_ext = new.[i32, 0]()
+    extend_from_slice(inout sv0_ext, Slice.as_view(pair))
+    assert(is_spilled(in sv0_ext))
+    assert(len(in sv0_ext) == 2usize)
+}
