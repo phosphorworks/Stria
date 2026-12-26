@@ -1,0 +1,66 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+#pragma once
+
+#include "Manifest.h"
+
+#include <cstdint>
+#include <expected>
+#include <filesystem>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+namespace Stria {
+
+struct LockPackage
+{
+    std::string name;
+    std::string source;
+    std::string digest;
+};
+
+struct Lockfile
+{
+    uint32_t version = 1;
+    std::vector<LockPackage> packages;
+};
+
+struct LockError
+{
+    std::string code;
+    std::string message;
+};
+
+// Compute a FIPS 180-4 SHA-256 digest encoded as 64 lowercase hexadecimal characters.
+std::string sha256Hex(std::string_view data);
+
+// Compute a deterministic SHA-256 digest ("sha256:<hex>") over a dependency's stria.toml and sorted .stria files.
+std::expected<std::string, LockError> computeDependencyDigest(const std::filesystem::path& depDir);
+
+// Build a deterministic lockfile from a loaded project manifest and its local dependencies.
+std::expected<Lockfile, LockError> buildLockfile(const Manifest& manifest);
+
+// Serialize a lockfile to its deterministic TOML representation.
+std::string formatLockfile(const Lockfile& lockfile);
+
+// Parse a stria.lock file from text or from a filesystem path.
+std::expected<Lockfile, LockError> parseLockfile(std::string_view text, std::string_view displayPath = "stria.lock");
+std::expected<Lockfile, LockError> loadLockfile(const std::filesystem::path& path);
+
+// Write stria.lock atomically using a temporary file in the same directory and rename.
+std::expected<void, LockError> writeLockfileAtomic(const std::filesystem::path& path, const Lockfile& lockfile);
+
+// Verify that stria.lock exists and matches every declared local dependency.
+// Dependencies present in depOverrides must exist as local directories and skip lockfile digest comparison.
+std::expected<void, LockError>
+verifyLockfileOffline(const Manifest& manifest,
+                      const std::unordered_map<std::string, std::filesystem::path>& depOverrides = {});
+
+// Parse and validate a CLI `--override <name>=<path>` argument.
+std::expected<std::pair<std::string, std::filesystem::path>, LockError> parseDepOverrideArg(std::string_view arg);
+
+} // namespace Stria

@@ -364,6 +364,50 @@ private:
     RvsdgModule m_rvsdg;
     std::vector<uint32_t> m_kernelSpirvWordCounts;
     bool m_inKernel = false;
+    FileId m_lastLineFile = kInvalidFile;
+    uint32_t m_lastLineNo = 0;
+
+    void resetLineDirectiveState()
+    {
+        m_lastLineFile = kInvalidFile;
+        m_lastLineNo = 0;
+    }
+
+    void emitLineDirective(Span sp, std::ostringstream& out)
+    {
+        if (!m_opts.emitLineDirectives || m_sources == nullptr || sp.file == kInvalidFile
+            || sp.file > m_sources->fileCount()) {
+            return;
+        }
+        const LineCol lc = m_sources->lineCol(sp);
+        if (lc.line == 0 || (sp.file == m_lastLineFile && lc.line == m_lastLineNo)) {
+            return;
+        }
+        const std::string& path = m_sources->file(sp.file).path;
+        if (path.empty()) {
+            return;
+        }
+        m_lastLineFile = sp.file;
+        m_lastLineNo = lc.line;
+        out << "#line " << lc.line << " \"";
+        for (char ch : path) {
+            const unsigned char uch = static_cast<unsigned char>(ch);
+            if (ch == '\\') {
+                out << "\\\\";
+            } else if (ch == '"') {
+                out << "\\\"";
+            } else if (ch == '?') {
+                out << "\\?";
+            } else if (uch < 0x20U || uch == 0x7FU) {
+                char oct[8];
+                std::snprintf(oct, sizeof(oct), "\\%03o", static_cast<unsigned>(uch));
+                out << oct;
+            } else {
+                out << ch;
+            }
+        }
+        out << "\"\n";
+    }
 
     bool isProvenInBounds(NodeId idxExprNode) const
     {
@@ -4181,6 +4225,10 @@ private:
                       << "#pragma GCC optimize(\"fp-contract=off\")\n"
                       << "#endif\n";
             }
+            resetLineDirectiveState();
+            if (fn.declNode != kInvalidNode && fn.declNode < m_ast.spans.size()) {
+                emitLineDirective(m_ast.spans[fn.declNode], m_out);
+            }
             emitFnSignature(fnIdx, m_out, /*isProto=*/false);
             m_out << " {\n";
             m_scopes.emplace_back();
@@ -4204,6 +4252,7 @@ private:
             m_fnEnvDecls.clear();
             const NodeId body = m_ast.d[fn.declNode];
             const bool returnsVal = (fn.returnType != kUnitType && fn.returnType != kNeverType);
+            resetLineDirectiveState();
             const std::string tail = emitBlock(body, returnsVal, bodyCode, 1);
 
             if (fn.errorType != kErrorType) {
@@ -4268,6 +4317,10 @@ private:
                 }
             }
 
+            resetLineDirectiveState();
+            if (lam.exprNode != kInvalidNode && lam.exprNode < m_ast.spans.size()) {
+                emitLineDirective(m_ast.spans[lam.exprNode], m_out);
+            }
             emitLambdaSignature(lam, m_out);
             m_out << " {\n";
             m_out << "    stria_env_" << lam.id << "* _env = (stria_env_" << lam.id << "*)_raw_env;\n";
@@ -4309,6 +4362,7 @@ private:
             m_fnEnvDecls.clear();
             const NodeId body = m_ast.d[lam.exprNode];
             const bool returnsVal = (lam.returnType != kUnitType && lam.returnType != kNeverType);
+            resetLineDirectiveState();
             const std::string tail = (m_ast.kinds[body] == NodeKind::Block) ? emitBlock(body, returnsVal, bodyCode, 1)
                                                                             : emitMoveOrExpr(body, bodyCode, 1);
 
@@ -4372,12 +4426,17 @@ private:
                 m_capVarNames[kCapRng] = "(&stria_default_rng)";
             }
 
+            resetLineDirectiveState();
+            if (ti.declNode != kInvalidNode && ti.declNode < m_ast.spans.size()) {
+                emitLineDirective(m_ast.spans[ti.declNode], m_out);
+            }
             m_out << "static void stria_test_" << idx << "(void) {\n";
             m_scopes.emplace_back();
             std::ostringstream bodyCode;
             m_fnEnvDecls.str("");
             m_fnEnvDecls.clear();
             const NodeId body = m_ast.a[ti.declNode];
+            resetLineDirectiveState();
             (void)emitBlock(body, false, bodyCode, 1);
             if (m_sema.nodeTypes[body] != kNeverType) {
                 emitCleanupsRange(bodyCode, 0, 1, /*isErrorExit=*/false);
@@ -5529,6 +5588,9 @@ private:
 
     std::string emitStmt(NodeId st, bool wantValue, std::ostringstream& out, uint32_t ind)
     {
+        if (st != kInvalidNode && st < m_ast.spans.size()) {
+            emitLineDirective(m_ast.spans[st], out);
+        }
         switch (m_ast.kinds[st]) {
         case NodeKind::LetStmt: {
             const NodeId pat = m_ast.a[st];

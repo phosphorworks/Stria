@@ -36,6 +36,8 @@ add_library(stria_core STATIC
     src/Parser.cpp
     src/Formatter.cpp
     src/Linter.cpp
+    src/Lockfile.cpp
+    src/LspServer.cpp
     src/Manifest.cpp
     src/ModuleGraph.cpp
     src/CIndex.cpp
@@ -91,6 +93,7 @@ if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING)
         tests/StdEventMathTest.cpp
         tests/StdCliTestingTest.cpp
         tests/CliWorkflowTest.cpp
+        tests/CliToolingTest.cpp
         tests/StdCoreFoundationsTest.cpp
         tests/StdSysFoundationsTest.cpp
     )

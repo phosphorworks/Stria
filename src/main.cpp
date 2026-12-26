@@ -8,6 +8,8 @@
 #include "Formatter.h"
 #include "Lexer.h"
 #include "Linter.h"
+#include "Lockfile.h"
+#include "LspServer.h"
 #include "McpServer.h"
 #include "ModuleGraph.h"
 #include "Parser.h"
@@ -895,14 +897,20 @@ void writeIncrementalCheckCache(const std::filesystem::path& cacheFile, const In
 void printUsage()
 {
     std::cout << "Usage:\n"
-              << "  stria check [--incremental] [--cache-dir <dir>] [--json] <file.stria | dir | stria.toml>...\n"
-              << "  stria emit-c <file.stria | dir | stria.toml> [-o <out.c>] [--lib] [--emit-header <out.h>]\n"
+              << "  stria check [--incremental] [--offline] [--override <name>=<path>] [--cache-dir <dir>] [--json] "
+                 "<file.stria | dir | stria.toml>...\n"
+              << "  stria emit-c <file.stria | dir | stria.toml> [-o <out.c>] [--lib] [--emit-header <out.h>] "
+                 "[--symbols] [--offline] [--override <name>=<path>]\n"
               << "  stria build <file.stria | dir | stria.toml> [-o <output>] [--emit <exe|staticlib|cdylib>] "
-                 "[--emit-header <out.h>] [--cc <compiler>] [--cache-dir <dir>] [--keep-c]\n"
-              << "  stria run <file.stria | dir | stria.toml> [--cc <compiler>] [--cache-dir <dir>] [-- <args>...]\n"
+                 "[--emit-header <out.h>] [--cc <compiler>] [--cache-dir <dir>] [--keep-c] [--symbols] [--offline] "
+                 "[--override <name>=<path>]\n"
+              << "  stria run <file.stria | dir | stria.toml> [--cc <compiler>] [--cache-dir <dir>] [--symbols] "
+                 "[--offline] [--override <name>=<path>] [-- <args>...]\n"
               << "  stria test <file.stria | dir | stria.toml> [--filter <substr>] [--list] [--failed] [--slowest <N>] "
                  "[--seed <u64>] [--seeds <N>] [--fuzz <N>] [--replay <last|seed|path>] [--cache-dir <dir>] "
-                 "[--no-tests=error|ok|warn] [--cc <compiler>] [--json]\n"
+                 "[--no-tests=error|ok|warn] [--cc <compiler>] [--symbols] [--offline] [--override <name>=<path>] "
+                 "[--json]\n"
+              << "  stria lock [project_dir] [--offline]\n"
               << "  stria new <dir> [--lib] [--name <pkg>]\n"
               << "  stria fmt [--check] <file.stria | dir>...\n"
               << "  stria lint [--fix] [--dry-run] [--json] <file.stria | dir>...\n"
@@ -915,6 +923,7 @@ void printUsage()
                  "[--json]\n"
               << "  stria query cpp <path_or_header> [--std <c++23|c++20>] [--filter <substr>] [--include-dir <dir>] "
                  "[--define <K=V>] [--json]\n"
+              << "  stria lsp\n"
               << "  stria mcp\n"
               << "  stria dump-ast <file.stria>\n"
               << "  stria --version\n";
@@ -1002,7 +1011,8 @@ enum class EmitKind : uint8_t {
 
 bool compileAndLinkProgram(const std::string& cc, const std::filesystem::path& cPath,
                            const std::filesystem::path& binPath, const std::filesystem::path& tmpDir,
-                           const NativeBuildInfo& info, std::string& errOut, EmitKind emitKind = EmitKind::Exe)
+                           const NativeBuildInfo& info, std::string& errOut, EmitKind emitKind = EmitKind::Exe,
+                           bool debugSymbols = false)
 {
     std::vector<std::string> objFiles;
     const bool needsPic = (emitKind != EmitKind::Exe);
@@ -1015,6 +1025,9 @@ bool compileAndLinkProgram(const std::string& cc, const std::filesystem::path& c
         const auto& cs = info.cSources[i];
         const auto objPath = tmpDir / ("csrc_" + std::to_string(i) + ".o");
         std::vector<std::string> args = {cc, "-std=c11", "-O2", "-Wall", "-Wextra"};
+        if (debugSymbols) {
+            args.emplace_back("-g");
+        }
         if (needsPic) {
             args.emplace_back("-fPIC");
         }
@@ -1063,6 +1076,9 @@ bool compileAndLinkProgram(const std::string& cc, const std::filesystem::path& c
         std::vector<std::string> args = {
             cxx, "-std=" + (info.cppStd.empty() ? std::string("c++23") : info.cppStd), "-O2", "-Wall", "-Wextra",
         };
+        if (debugSymbols) {
+            args.emplace_back("-g");
+        }
         if (needsPic) {
             args.emplace_back("-fPIC");
         }
@@ -1112,6 +1128,9 @@ bool compileAndLinkProgram(const std::string& cc, const std::filesystem::path& c
         std::vector<std::string> ccArgs = {
             cc, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror=implicit-function-declaration",
         };
+        if (debugSymbols) {
+            ccArgs.emplace_back("-g");
+        }
         if (needsPthread) {
             ccArgs.emplace_back("-pthread");
         }
@@ -1134,6 +1153,9 @@ bool compileAndLinkProgram(const std::string& cc, const std::filesystem::path& c
         std::vector<std::string> ccArgs = {
             cc, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror=implicit-function-declaration",
         };
+        if (debugSymbols) {
+            ccArgs.emplace_back("-g");
+        }
         if (needsPic) {
             ccArgs.emplace_back("-fPIC");
         }
@@ -1169,6 +1191,9 @@ bool compileAndLinkProgram(const std::string& cc, const std::filesystem::path& c
     }
 
     std::vector<std::string> linkArgs = {hasCpp ? cxx : cc};
+    if (debugSymbols) {
+        linkArgs.emplace_back("-g");
+    }
     if (emitKind == EmitKind::Cdylib) {
         linkArgs.emplace_back("-shared");
     }
@@ -1184,11 +1209,12 @@ bool compileAndLinkProgram(const std::string& cc, const std::filesystem::path& c
 
 bool compileToC(const std::string& path, Stria::SourceManager& sources, Stria::StringPool& strings,
                 Stria::DiagSink& diags, std::string& outC, std::string& defaultOutName, NativeBuildInfo& outBuildInfo,
-                bool libraryMode = false, std::string* outHeader = nullptr)
+                bool libraryMode = false, std::string* outHeader = nullptr, const Stria::LoadOptions& loadOpts = {},
+                bool emitLineDirectives = false)
 {
     Stria::AstPool ast;
     Stria::Program program;
-    if (!Stria::loadProgram(path, sources, strings, ast, diags, program)) {
+    if (!Stria::loadProgram(path, sources, strings, ast, diags, program, loadOpts)) {
         return false;
     }
     std::string exportPrefix;
@@ -1211,6 +1237,7 @@ bool compileToC(const std::string& path, Stria::SourceManager& sources, Stria::S
     Stria::EmitOptions emitOpts;
     emitOpts.libraryMode = libraryMode;
     emitOpts.exportPrefix = exportPrefix;
+    emitOpts.emitLineDirectives = emitLineDirectives;
     outC = Stria::emitProgramC11(ast, strings, sema, diags, &sources, emitOpts);
     if (diags.hasErrors()) {
         return false;
@@ -1243,6 +1270,7 @@ int main(int argc, char** argv)
     if (cmd == "check") {
         bool jsonMode = false;
         bool incremental = false;
+        Stria::LoadOptions loadOpts;
         std::string cacheDirArg;
         std::vector<std::string> files;
         Stria::SourceManager sources;
@@ -1255,6 +1283,26 @@ int main(int argc, char** argv)
                 jsonMode = true;
             } else if (arg == "--incremental") {
                 incremental = true;
+            } else if (arg == "--offline") {
+                loadOpts.offline = true;
+            } else if (arg == "--override") {
+                if (i + 1 >= argc) {
+                    diags.error("E_CLI_MISSING_VALUE", Stria::Span{}, "missing value for '--override'");
+                } else {
+                    auto parsed = Stria::parseDepOverrideArg(argv[++i]);
+                    if (!parsed) {
+                        diags.error(parsed.error().code, Stria::Span{}, parsed.error().message);
+                    } else {
+                        loadOpts.depOverrides[parsed->first] = parsed->second;
+                    }
+                }
+            } else if (arg.starts_with("--override=")) {
+                auto parsed = Stria::parseDepOverrideArg(arg.substr(11));
+                if (!parsed) {
+                    diags.error(parsed.error().code, Stria::Span{}, parsed.error().message);
+                } else {
+                    loadOpts.depOverrides[parsed->first] = parsed->second;
+                }
             } else if (arg == "--cache-dir") {
                 if (i + 1 >= argc) {
                     diags.error("E_CLI_MISSING_VALUE", Stria::Span{}, "missing value for '--cache-dir'");
@@ -1287,7 +1335,7 @@ int main(int argc, char** argv)
                 const size_t diagsBefore = diags.diagnostics().size();
                 Stria::AstPool ast;
                 Stria::Program program;
-                if (!Stria::loadProgram(path, sources, strings, ast, diags, program)) {
+                if (!Stria::loadProgram(path, sources, strings, ast, diags, program, loadOpts)) {
                     continue;
                 }
                 bool inputHasErr = false;
@@ -1369,6 +1417,8 @@ int main(int argc, char** argv)
         std::string emitHeaderPath;
         bool emitHeaderFlag = false;
         bool libMode = false;
+        bool symbols = false;
+        Stria::LoadOptions loadOpts;
         for (int i = 2; i < argc; ++i) {
             const std::string_view arg = argv[i];
             if (arg == "-o") {
@@ -1385,6 +1435,28 @@ int main(int argc, char** argv)
                 emitCppPath = argv[++i];
             } else if (arg == "--lib") {
                 libMode = true;
+            } else if (arg == "--symbols") {
+                symbols = true;
+            } else if (arg == "--offline") {
+                loadOpts.offline = true;
+            } else if (arg == "--override") {
+                if (i + 1 >= argc) {
+                    std::cerr << "stria emit-c: missing value for '--override'\n";
+                    return 1;
+                }
+                auto parsed = Stria::parseDepOverrideArg(argv[++i]);
+                if (!parsed) {
+                    std::cerr << "stria emit-c: " << parsed.error().message << '\n';
+                    return 1;
+                }
+                loadOpts.depOverrides[parsed->first] = parsed->second;
+            } else if (arg.starts_with("--override=")) {
+                auto parsed = Stria::parseDepOverrideArg(arg.substr(11));
+                if (!parsed) {
+                    std::cerr << "stria emit-c: " << parsed.error().message << '\n';
+                    return 1;
+                }
+                loadOpts.depOverrides[parsed->first] = parsed->second;
             } else if (arg == "--emit-header") {
                 if (i + 1 >= argc) {
                     std::cerr << "stria emit-c: missing value for '--emit-header'\n";
@@ -1425,7 +1497,7 @@ int main(int argc, char** argv)
         std::string defaultOutName;
         NativeBuildInfo buildInfo;
         if (!compileToC(inputPath, sources, strings, diags, cCode, defaultOutName, buildInfo, libMode,
-                        emitHeaderPath.empty() ? nullptr : &headerCode)) {
+                        emitHeaderPath.empty() ? nullptr : &headerCode, loadOpts, symbols)) {
             std::cerr << diags.renderHuman(sources);
             return 1;
         }
@@ -1471,6 +1543,8 @@ int main(int argc, char** argv)
         std::string cacheDirArg;
         EmitKind emitKind = EmitKind::Exe;
         bool keepC = false;
+        bool symbols = false;
+        Stria::LoadOptions loadOpts;
         std::vector<std::string> runArgs;
 
         auto parseEmitKind = [&](std::string_view mode) -> bool {
@@ -1543,6 +1617,28 @@ int main(int argc, char** argv)
                 cacheDirArg = std::string(arg.substr(12));
             } else if (!isRun && arg == "--keep-c") {
                 keepC = true;
+            } else if (arg == "--symbols") {
+                symbols = true;
+            } else if (arg == "--offline") {
+                loadOpts.offline = true;
+            } else if (arg == "--override") {
+                if (i + 1 >= argc) {
+                    std::cerr << "stria " << cmd << ": missing value for '--override'\n";
+                    return 1;
+                }
+                auto parsed = Stria::parseDepOverrideArg(argv[++i]);
+                if (!parsed) {
+                    std::cerr << "stria " << cmd << ": " << parsed.error().message << '\n';
+                    return 1;
+                }
+                loadOpts.depOverrides[parsed->first] = parsed->second;
+            } else if (arg.starts_with("--override=")) {
+                auto parsed = Stria::parseDepOverrideArg(arg.substr(11));
+                if (!parsed) {
+                    std::cerr << "stria " << cmd << ": " << parsed.error().message << '\n';
+                    return 1;
+                }
+                loadOpts.depOverrides[parsed->first] = parsed->second;
             } else if (arg.starts_with("-")) {
                 std::cerr << "stria " << cmd << ": unknown flag '" << arg << "'\n";
                 return 1;
@@ -1579,7 +1675,7 @@ int main(int argc, char** argv)
         std::string defaultOutName;
         NativeBuildInfo buildInfo;
         if (!compileToC(inputPath, sources, strings, diags, cCode, defaultOutName, buildInfo, libraryMode,
-                        emitHeaderPath.empty() ? nullptr : &headerCode)) {
+                        emitHeaderPath.empty() ? nullptr : &headerCode, loadOpts, symbols)) {
             std::cerr << diags.renderHuman(sources);
             return 1;
         }
@@ -1626,7 +1722,7 @@ int main(int argc, char** argv)
             }
         }
 
-        if (!compileAndLinkProgram(cc, cPath, binPath, tmpDir, buildInfo, err, emitKind)) {
+        if (!compileAndLinkProgram(cc, cPath, binPath, tmpDir, buildInfo, err, emitKind, symbols)) {
             if (!err.empty()) {
                 std::cerr << "stria " << cmd << ": " << err << '\n';
             }
@@ -1688,6 +1784,8 @@ int main(int argc, char** argv)
         bool hasFuzzCli = false;
         std::string replayArg;
         bool hasReplayCli = false;
+        bool symbols = false;
+        Stria::LoadOptions loadOpts;
 
         Stria::SourceManager sources;
         Stria::StringPool strings;
@@ -1793,6 +1891,28 @@ int main(int argc, char** argv)
             } else if (arg.starts_with("--replay=")) {
                 replayArg = std::string(arg.substr(9));
                 hasReplayCli = true;
+            } else if (arg == "--symbols") {
+                symbols = true;
+            } else if (arg == "--offline") {
+                loadOpts.offline = true;
+            } else if (arg == "--override") {
+                if (i + 1 >= argc) {
+                    diags.error("E_CLI_MISSING_VALUE", Stria::Span{}, "missing value for '--override'");
+                } else {
+                    auto parsed = Stria::parseDepOverrideArg(argv[++i]);
+                    if (!parsed) {
+                        diags.error(parsed.error().code, Stria::Span{}, parsed.error().message);
+                    } else {
+                        loadOpts.depOverrides[parsed->first] = parsed->second;
+                    }
+                }
+            } else if (arg.starts_with("--override=")) {
+                auto parsed = Stria::parseDepOverrideArg(arg.substr(11));
+                if (!parsed) {
+                    diags.error(parsed.error().code, Stria::Span{}, parsed.error().message);
+                } else {
+                    loadOpts.depOverrides[parsed->first] = parsed->second;
+                }
             } else if (arg.starts_with("-")) {
                 diags.error("E_CLI_UNKNOWN_FLAG", Stria::Span{}, "unknown flag '" + std::string(arg) + "'");
             } else if (inputPath.empty()) {
@@ -1867,7 +1987,7 @@ int main(int argc, char** argv)
         Stria::AstPool ast;
         Stria::Program program;
         if (!diags.hasErrors()) {
-            (void)Stria::loadProgram(inputPath, sources, strings, ast, diags, program);
+            (void)Stria::loadProgram(inputPath, sources, strings, ast, diags, program, loadOpts);
         }
 
         auto renderTestErrors = [&]() -> int {
@@ -2010,6 +2130,7 @@ int main(int argc, char** argv)
         Stria::EmitOptions opts;
         opts.testRunner = true;
         opts.selectedTestIndices = selected;
+        opts.emitLineDirectives = symbols;
         const std::string cCode = Stria::emitProgramC11(ast, strings, sema, diags, &sources, opts);
         if (diags.hasErrors()) {
             return renderTestErrors();
@@ -2034,7 +2155,7 @@ int main(int argc, char** argv)
         }
 
         const NativeBuildInfo buildInfo = NativeBuildInfo::fromSema(sema);
-        if (!compileAndLinkProgram(cc, cPath, binPath, tmpDir, buildInfo, err)) {
+        if (!compileAndLinkProgram(cc, cPath, binPath, tmpDir, buildInfo, err, EmitKind::Exe, symbols)) {
             if (!err.empty()) {
                 std::cerr << "stria test: " << err << '\n';
             }
@@ -2712,6 +2833,88 @@ int main(int argc, char** argv)
         }
 
         return emitCliError(anyJsonFlag, "unknown query subcommand '" + std::string(sub) + "'");
+    }
+
+    if (cmd == "lock") {
+        std::string targetArg;
+        bool offline = false;
+
+        for (int i = 2; i < argc; ++i) {
+            const std::string_view arg = argv[i];
+            if (arg == "--offline") {
+                offline = true;
+            } else if (arg.starts_with("-")) {
+                std::cerr << "stria lock: unknown flag '" << arg << "'\n";
+                return 1;
+            } else if (targetArg.empty()) {
+                targetArg = std::string(arg);
+            } else {
+                std::cerr << "stria lock: unexpected extra argument '" << arg << "'\n";
+                return 1;
+            }
+        }
+
+        const std::filesystem::path inputPath =
+            targetArg.empty() ? std::filesystem::path(".") : std::filesystem::path(targetArg);
+        std::error_code ec;
+        if (!targetArg.empty() && (!std::filesystem::exists(inputPath, ec) || ec)) {
+            std::cerr << "stria lock: path does not exist: '" << targetArg << "'\n";
+            return 1;
+        }
+        std::filesystem::path manifestPath;
+        if (std::filesystem::is_directory(inputPath, ec) && !ec) {
+            manifestPath = inputPath / "stria.toml";
+        } else if (inputPath.filename() == "stria.toml") {
+            manifestPath = inputPath;
+        } else {
+            const auto found = Stria::findManifestUpward(inputPath);
+            if (found) {
+                manifestPath = *found;
+            }
+        }
+
+        if (manifestPath.empty() || !std::filesystem::is_regular_file(manifestPath, ec) || ec) {
+            std::cerr << "stria lock: no stria.toml found for '" << inputPath.string() << "'\n";
+            return 1;
+        }
+
+        Stria::SourceManager sources;
+        Stria::DiagSink diags;
+        Stria::Manifest manifest;
+        if (!Stria::loadManifest(manifestPath, manifest, diags)) {
+            std::cerr << diags.renderHuman(sources);
+            return 1;
+        }
+
+        const auto lockPath = manifest.rootDir / "stria.lock";
+        if (offline) {
+            if (auto verify = Stria::verifyLockfileOffline(manifest); !verify) {
+                std::cerr << "stria lock: " << verify.error().code << ": " << verify.error().message << '\n';
+                return 1;
+            }
+            std::cout << "verified " << lockPath.string() << '\n';
+            return 0;
+        }
+
+        auto lock = Stria::buildLockfile(manifest);
+        if (!lock) {
+            std::cerr << "stria lock: " << lock.error().code << ": " << lock.error().message << '\n';
+            return 1;
+        }
+        if (auto written = Stria::writeLockfileAtomic(lockPath, *lock); !written) {
+            std::cerr << "stria lock: " << written.error().code << ": " << written.error().message << '\n';
+            return 1;
+        }
+        std::cout << "wrote " << lockPath.string() << " (" << lock->packages.size() << " packages)\n";
+        return 0;
+    }
+
+    if (cmd == "lsp") {
+        if (argc > 2) {
+            std::cerr << "stria lsp: unexpected argument '" << argv[2] << "'\n";
+            return 1;
+        }
+        return Stria::runLspServer(std::cin, std::cout);
     }
 
     if (cmd == "mcp") {

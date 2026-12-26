@@ -13,9 +13,17 @@
 #include <filesystem>
 #include <optional>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace Stria {
+
+struct LoadOptions
+{
+    std::unordered_map<std::string, std::filesystem::path> depOverrides;
+    bool offline = false;
+    std::unordered_map<std::string, std::string> fileOverlays;
+};
 
 struct ModuleImport
 {
@@ -58,6 +66,6 @@ struct Program
 // Load an entry `.stria` file (or project directory containing `stria.toml`) and recursively load all
 // transitive `import` dependencies into one shared `AstPool`, checking for import cycles and `[[dep_rules]]`.
 bool loadProgram(const std::filesystem::path& entryInput, SourceManager& sources, StringPool& strings, AstPool& ast,
-                 DiagSink& diags, Program& out);
+                 DiagSink& diags, Program& out, const LoadOptions& opts = {});
 
 } // namespace Stria
