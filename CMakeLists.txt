@@ -46,6 +46,10 @@ add_library(stria_core STATIC
     src/Rvsdg.cpp
     src/SpirvEmit.cpp
     src/EmitC.cpp
+    src/ObjectFormats.cpp
+    src/EmitAarch64.cpp
+    src/EmitWasm32.cpp
+    src/EmitNative.cpp
     src/Query.cpp
     src/McpServer.cpp
 )
@@ -89,6 +93,7 @@ if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING)
         tests/SelfHostSemaTest.cpp
         tests/SelfHostBootstrapTest.cpp
         tests/NativeX86BackendTest.cpp
+        tests/NativeTargetsTest.cpp
         tests/NativeOptimizerTest.cpp
         tests/NativeTortureTest.cpp
         tests/CLibraryEmitTest.cpp

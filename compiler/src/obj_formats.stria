@@ -1,0 +1,1164 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+module obj_formats
+
+pub const ARCH_X86_64: u8 = 0u8
+pub const ARCH_AARCH64: u8 = 1u8
+
+pub struct ObjSymbol {
+    name: String,
+    offset: u32,
+    is_global: bool,
+}
+
+@flat
+pub struct X86RodataFixup {
+    patch_offset: u32,
+    next_ip_offset: u32,
+    rodata_offset: u32,
+}
+
+@flat
+pub struct Arm64RodataFixup {
+    adrp_offset: u32,
+    add_offset: u32,
+    rodata_offset: u32,
+}
+
+pub struct MachinePayload {
+    arch: u8,
+    text: Vec[u8],
+    rodata: Vec[u8],
+    data: Vec[u8],
+    bss_size: u64,
+    entry_offset: u32,
+    symbols: Vec[ObjSymbol],
+    x86_rodata_fixups: Vec[X86RodataFixup],
+    arm64_rodata_fixups: Vec[Arm64RodataFixup],
+}
+
+fn checked_align_up(v: u64, align: u64) -> Option[u64] {
+    if align <= 1u64 {
+        return Option.[u64].Some(v)
+    }
+    let rem = v % align
+    if rem == 0u64 {
+        return Option.[u64].Some(v)
+    }
+    let pad = align - rem
+    if v > (0xFFFFFFFFFFFFFFFFu64 - pad) {
+        return Option.[u64].None
+    }
+    Option.[u64].Some(v + pad)
+}
+
+fn align_up(v: u64, align: u64) -> u64 {
+    if align <= 1u64 {
+        return v
+    }
+    let rem = v % align
+    if rem == 0u64 { v } else { v + (align - rem) }
+}
+
+fn fits_u32(v: u64) -> bool {
+    v <= 0xFFFFFFFFu64
+}
+
+fn validate_arch_fixups(in payload: MachinePayload) -> bool {
+    if (payload.arch == ARCH_X86_64) and (Vec.len(payload.arm64_rodata_fixups) > 0usize) {
+        return false
+    }
+    if (payload.arch == ARCH_AARCH64) and (Vec.len(payload.x86_rodata_fixups) > 0usize) {
+        return false
+    }
+    true
+}
+
+fn push_macho_reloc(
+    inout relocs: Vec[u8],
+    r_address: u32,
+    r_symbolnum: u32,
+    pcrel: bool,
+    r_length: u8,
+    is_extern: bool,
+    r_type: u8,
+) needs Alloc {
+    push_u32_le(inout relocs, r_address)
+    var bits = r_symbolnum & 0x00FFFFFFu32
+    if pcrel { bits = bits | (1u32 << 24u32) }
+    bits = bits | ((u32.from(r_length) & 3u32) << 25u32)
+    if is_extern { bits = bits | (1u32 << 27u32) }
+    bits = bits | ((u32.from(r_type) & 0xFu32) << 28u32)
+    push_u32_le(inout relocs, bits)
+}
+
+fn push_u16_le(inout out: Vec[u8], v: u16) needs Alloc {
+    Vec.push(inout out, u8.trunc(v & 0xFFu16))
+    Vec.push(inout out, u8.trunc((v >> 8u16) & 0xFFu16))
+}
+
+fn push_u32_le(inout out: Vec[u8], v: u32) needs Alloc {
+    Vec.push(inout out, u8.trunc(v & 0xFFu32))
+    Vec.push(inout out, u8.trunc((v >> 8u32) & 0xFFu32))
+    Vec.push(inout out, u8.trunc((v >> 16u32) & 0xFFu32))
+    Vec.push(inout out, u8.trunc((v >> 24u32) & 0xFFu32))
+}
+
+fn push_u64_le(inout out: Vec[u8], v: u64) needs Alloc {
+    push_u32_le(inout out, u32.trunc(v & 0xFFFFFFFFu64))
+    push_u32_le(inout out, u32.trunc((v >> 32u64) & 0xFFFFFFFFu64))
+}
+
+fn push_fixed_name(inout out: Vec[u8], s: Str, width: usize) needs Alloc {
+    let n = Slice.len(s)
+    for i in 0usize..width {
+        if i < n {
+            Vec.push(inout out, s[i])
+        } else {
+            Vec.push(inout out, 0u8)
+        }
+    }
+}
+
+fn pad_to(inout out: Vec[u8], target_len: usize) needs Alloc {
+    loop {
+        if Vec.len(out) >= target_len {
+            break
+        }
+        Vec.push(inout out, 0u8)
+    }
+}
+
+fn read_u32_le(bytes: view [u8], off: usize) -> u32 {
+    u32.from(bytes[off]) |
+    (u32.from(bytes[off + 1usize]) << 8u32) |
+    (u32.from(bytes[off + 2usize]) << 16u32) |
+    (u32.from(bytes[off + 3usize]) << 24u32)
+}
+
+fn patch_u32_le(inout buf: Vec[u8], off: usize, v: u32) {
+    buf[off] = u8.trunc(v & 0xFFu32)
+    buf[off + 1usize] = u8.trunc((v >> 8u32) & 0xFFu32)
+    buf[off + 2usize] = u8.trunc((v >> 16u32) & 0xFFu32)
+    buf[off + 3usize] = u8.trunc((v >> 24u32) & 0xFFu32)
+}
+
+fn copy_bytes(src: view [u8]) -> Vec[u8] needs Alloc {
+    var dst = Vec.[u8].with_capacity(Slice.len(src))
+    Vec.extend_from_slice(inout dst, src)
+    dst
+}
+
+fn patch_x86_rodata(
+    inout text: Vec[u8],
+    fixups: view [X86RodataFixup],
+    text_vaddr: u64,
+    rodata_vaddr: u64,
+    rodata_size: u64,
+) -> bool {
+    let tlen = u64.from(Vec.len(text))
+    let n = Slice.len(fixups)
+    for i in 0usize..n {
+        let fx = fixups[i]
+        if (rodata_size == 0u64) or (u64.from(fx.rodata_offset) > rodata_size) or
+            ((u64.from(fx.patch_offset) + 4u64) > tlen) or (u64.from(fx.next_ip_offset) > tlen) {
+            return false
+        }
+        let target_va = rodata_vaddr + u64.from(fx.rodata_offset)
+        let next_va = text_vaddr + u64.from(fx.next_ip_offset)
+        let disp = i64.trunc(target_va) - i64.trunc(next_va)
+        if (disp < -2147483648i64) or (disp > 2147483647i64) {
+            return false
+        }
+        patch_u32_le(inout text, usize.from(fx.patch_offset), bitcast.[u32](i32.trunc(disp)))
+    }
+    true
+}
+
+fn patch_arm64_rodata(
+    inout text: Vec[u8],
+    fixups: view [Arm64RodataFixup],
+    text_vaddr: u64,
+    rodata_vaddr: u64,
+    rodata_size: u64,
+) -> bool {
+    let tlen = u64.from(Vec.len(text))
+    let n = Slice.len(fixups)
+    for i in 0usize..n {
+        let fx = fixups[i]
+        if (rodata_size == 0u64) or (u64.from(fx.rodata_offset) > rodata_size) or
+            ((fx.adrp_offset & 3u32) != 0u32) or ((fx.add_offset & 3u32) != 0u32) or
+            ((u64.from(fx.adrp_offset) + 4u64) > tlen) or ((u64.from(fx.add_offset) + 4u64) > tlen) {
+            return false
+        }
+        let pc_va = text_vaddr + u64.from(fx.adrp_offset)
+        let target_va = rodata_vaddr + u64.from(fx.rodata_offset)
+        let pc_page = pc_va & (~0xFFFu64)
+        let tgt_page = target_va & (~0xFFFu64)
+        let page_delta = (i64.trunc(tgt_page) - i64.trunc(pc_page)) >> 12i64
+        if (page_delta < -1048576i64) or (page_delta >= 1048576i64) {
+            return false
+        }
+        let imm = u32.trunc(bitcast.[u64](page_delta))
+        let immlo = imm & 3u32
+        let immhi = (imm >> 2u32) & 0x7FFFFu32
+        let adrp_word = read_u32_le(Vec.as_slice(text), usize.from(fx.adrp_offset))
+        patch_u32_le(inout text, usize.from(fx.adrp_offset), (adrp_word & 0x9F00001Fu32) | (immlo << 29u32) | (immhi << 5u32))
+
+        let page_off = u32.trunc(target_va & 0xFFFu64)
+        let add_word = read_u32_le(Vec.as_slice(text), usize.from(fx.add_offset))
+        patch_u32_le(inout text, usize.from(fx.add_offset), (add_word & 0xFFC003FFu32) | (page_off << 10u32))
+    }
+    true
+}
+
+fn push_phdr(
+    inout out: Vec[u8],
+    p_type: u32,
+    p_flags: u32,
+    p_offset: u64,
+    p_vaddr: u64,
+    p_filesz: u64,
+    p_memsz: u64,
+    p_align: u64,
+) needs Alloc {
+    push_u32_le(inout out, p_type)
+    push_u32_le(inout out, p_flags)
+    push_u64_le(inout out, p_offset)
+    push_u64_le(inout out, p_vaddr)
+    push_u64_le(inout out, p_vaddr)
+    push_u64_le(inout out, p_filesz)
+    push_u64_le(inout out, p_memsz)
+    push_u64_le(inout out, p_align)
+}
+
+pub fn build_elf64_executable(in payload: MachinePayload) -> Option[Vec[u8]] needs Alloc {
+    if !validate_arch_fixups(payload) {
+        return Option.[Vec[u8]].None
+    }
+    let text_len = u64.from(Vec.len(payload.text))
+    if (text_len == 0u64) or (u64.from(payload.entry_offset) >= text_len) {
+        return Option.[Vec[u8]].None
+    }
+
+    let base_vaddr: u64 = 0x400000u64
+    let page_size: u64 = if payload.arch == ARCH_AARCH64 { 0x10000u64 } else { 0x1000u64 }
+    let ehdr_size: u64 = 64u64
+    let phdr_size: u64 = 56u64
+
+    let rodata_len = u64.from(Vec.len(payload.rodata))
+    let data_len = u64.from(Vec.len(payload.data))
+    if data_len > (0xFFFFFFFFFFFFFFFFu64 - payload.bss_size) {
+        return Option.[Vec[u8]].None
+    }
+    let has_rodata = rodata_len > 0u64
+    let has_rw = (data_len > 0u64) or (payload.bss_size > 0u64)
+
+    var phnum: u16 = 1u16
+    if has_rodata { phnum = phnum + 1u16 }
+    if has_rw { phnum = phnum + 1u16 }
+
+    let headers_end = ehdr_size + (u64.from(phnum) * phdr_size)
+    let text_file_off = align_up(headers_end, 16u64)
+    let text_vaddr = base_vaddr + text_file_off
+    let entry_vaddr = text_vaddr + u64.from(payload.entry_offset)
+    let seg0_end = text_file_off + text_len
+
+    var rodata_file_off: u64 = 0u64
+    var rodata_vaddr: u64 = 0u64
+    var prev_end = seg0_end
+    if has_rodata {
+        match checked_align_up(seg0_end, page_size) {
+            .Some(v) => { rodata_file_off = v }
+            .None => { return Option.[Vec[u8]].None }
+        }
+        rodata_vaddr = base_vaddr + rodata_file_off
+        prev_end = rodata_file_off + rodata_len
+    }
+
+    var rw_file_off: u64 = 0u64
+    match checked_align_up(prev_end, page_size) {
+        .Some(v) => { rw_file_off = v }
+        .None => { return Option.[Vec[u8]].None }
+    }
+    let rw_vaddr = base_vaddr + rw_file_off
+
+    var text = copy_bytes(Vec.as_slice(payload.text))
+    if payload.arch == ARCH_AARCH64 {
+        if !patch_arm64_rodata(inout text, Vec.as_slice(payload.arm64_rodata_fixups), text_vaddr, rodata_vaddr, rodata_len) {
+            return Option.[Vec[u8]].None
+        }
+    } else {
+        if !patch_x86_rodata(inout text, Vec.as_slice(payload.x86_rodata_fixups), text_vaddr, rodata_vaddr, rodata_len) {
+            return Option.[Vec[u8]].None
+        }
+    }
+
+    let total_size = if has_rw {
+        rw_file_off + data_len
+    } else if has_rodata {
+        rodata_file_off + rodata_len
+    } else {
+        seg0_end
+    }
+
+    var out = Vec.[u8].with_capacity(usize.trunc(total_size))
+    Vec.push(inout out, 0x7Fu8)
+    Vec.push(inout out, 'E')
+    Vec.push(inout out, 'L')
+    Vec.push(inout out, 'F')
+    Vec.push(inout out, 2u8) // ELFCLASS64
+    Vec.push(inout out, 1u8) // ELFDATA2LSB
+    Vec.push(inout out, 1u8) // EV_CURRENT
+    Vec.push(inout out, 0u8)
+    for _ in 0usize..8usize {
+        Vec.push(inout out, 0u8)
+    }
+    push_u16_le(inout out, 2u16) // ET_EXEC
+    let machine: u16 = if payload.arch == ARCH_AARCH64 { 183u16 } else { 62u16 }
+    push_u16_le(inout out, machine)
+    push_u32_le(inout out, 1u32)
+    push_u64_le(inout out, entry_vaddr)
+    push_u64_le(inout out, ehdr_size)
+    push_u64_le(inout out, 0u64)
+    push_u32_le(inout out, 0u32)
+    push_u16_le(inout out, 64u16)
+    push_u16_le(inout out, 56u16)
+    push_u16_le(inout out, phnum)
+    push_u16_le(inout out, 0u16)
+    push_u16_le(inout out, 0u16)
+    push_u16_le(inout out, 0u16)
+
+    push_phdr(inout out, 1u32, 5u32, 0u64, base_vaddr, seg0_end, seg0_end, page_size)
+    if has_rodata {
+        push_phdr(inout out, 1u32, 4u32, rodata_file_off, rodata_vaddr, rodata_len, rodata_len, page_size)
+    }
+    if has_rw {
+        push_phdr(inout out, 1u32, 6u32, rw_file_off, rw_vaddr, data_len, data_len + payload.bss_size, page_size)
+    }
+
+    pad_to(inout out, usize.trunc(text_file_off))
+    Vec.extend_from_slice(inout out, Vec.as_slice(text))
+    if has_rodata {
+        pad_to(inout out, usize.trunc(rodata_file_off))
+        Vec.extend_from_slice(inout out, Vec.as_slice(payload.rodata))
+    }
+    if has_rw {
+        pad_to(inout out, usize.trunc(rw_file_off))
+        if data_len > 0u64 {
+            Vec.extend_from_slice(inout out, Vec.as_slice(payload.data))
+        }
+    }
+    Option.[Vec[u8]].Some(move out)
+}
+
+pub fn build_pe32plus_executable(in payload: MachinePayload) -> Option[Vec[u8]] needs Alloc {
+    if (payload.arch != ARCH_X86_64) or (!validate_arch_fixups(payload)) {
+        return Option.[Vec[u8]].None
+    }
+    if (Vec.len(payload.data) > 0usize) or (payload.bss_size > 0u64) {
+        return Option.[Vec[u8]].None
+    }
+    let text_len = u64.from(Vec.len(payload.text))
+    if (text_len == 0u64) or (u64.from(payload.entry_offset) >= text_len) or (!fits_u32(text_len)) {
+        return Option.[Vec[u8]].None
+    }
+
+    let image_base: u64 = 0x140000000u64
+    let sec_align: u32 = 0x1000u32
+    let file_align: u32 = 0x0200u32
+    let pe_off: u32 = 0x80u32
+    let opt_hdr_size: u16 = 240u16
+
+    let rodata_len = u64.from(Vec.len(payload.rodata))
+    if !fits_u32(rodata_len) {
+        return Option.[Vec[u8]].None
+    }
+    let has_rdata = rodata_len > 0u64
+    let num_sections: u16 = if has_rdata { 2u16 } else { 1u16 }
+    let headers_end = u64.from(pe_off) + 4u64 + 20u64 + u64.from(opt_hdr_size) + (u64.from(num_sections) * 40u64)
+    let size_of_headers = u32.trunc(align_up(headers_end, u64.from(file_align)))
+
+    let text_rva = sec_align
+    let text_vsize = u32.trunc(text_len)
+    let text_raw_size_64 = align_up(text_len, u64.from(file_align))
+    if !fits_u32(text_raw_size_64) {
+        return Option.[Vec[u8]].None
+    }
+    let text_raw_size = u32.trunc(text_raw_size_64)
+    let text_raw_off = size_of_headers
+
+    var rdata_rva: u32 = 0u32
+    var rdata_vsize: u32 = 0u32
+    var rdata_raw_size: u32 = 0u32
+    var rdata_raw_off: u32 = 0u32
+    var last_end_rva = u64.from(text_rva) + u64.from(text_vsize)
+    var last_raw_end = u64.from(text_raw_off) + u64.from(text_raw_size)
+    if has_rdata {
+        let rdata_rva_64 = align_up(last_end_rva, u64.from(sec_align))
+        let rdata_raw_size_64 = align_up(rodata_len, u64.from(file_align))
+        if (!fits_u32(rdata_rva_64)) or (!fits_u32(rdata_raw_size_64)) or (!fits_u32(last_raw_end)) {
+            return Option.[Vec[u8]].None
+        }
+        rdata_rva = u32.trunc(rdata_rva_64)
+        rdata_vsize = u32.trunc(rodata_len)
+        rdata_raw_size = u32.trunc(rdata_raw_size_64)
+        rdata_raw_off = u32.trunc(last_raw_end)
+        last_end_rva = u64.from(rdata_rva) + u64.from(rdata_vsize)
+        last_raw_end = u64.from(rdata_raw_off) + u64.from(rdata_raw_size)
+    }
+
+    let size_of_image_64 = align_up(last_end_rva, u64.from(sec_align))
+    if (size_of_image_64 >= 0x80000000u64) or (!fits_u32(last_raw_end)) {
+        return Option.[Vec[u8]].None
+    }
+    let size_of_image = u32.trunc(size_of_image_64)
+
+    var text = copy_bytes(Vec.as_slice(payload.text))
+    if !patch_x86_rodata(
+        inout text,
+        Vec.as_slice(payload.x86_rodata_fixups),
+        image_base + u64.from(text_rva),
+        image_base + u64.from(rdata_rva),
+        rodata_len,
+    ) {
+        return Option.[Vec[u8]].None
+    }
+
+    let total_size = if has_rdata {
+        usize.from(rdata_raw_off + rdata_raw_size)
+    } else {
+        usize.from(text_raw_off + text_raw_size)
+    }
+    var out = Vec.[u8].with_capacity(total_size)
+
+    // DOS header + e_lfanew = 0x80.
+    push_u16_le(inout out, 0x5A4Du16)
+    pad_to(inout out, 0x3Cusize)
+    push_u32_le(inout out, pe_off)
+    pad_to(inout out, usize.from(pe_off))
+
+    // PE\0\0 signature.
+    Vec.push(inout out, 'P')
+    Vec.push(inout out, 'E')
+    Vec.push(inout out, 0u8)
+    Vec.push(inout out, 0u8)
+
+    // COFF File Header (20 bytes).
+    push_u16_le(inout out, 0x8664u16) // IMAGE_FILE_MACHINE_AMD64
+    push_u16_le(inout out, num_sections)
+    push_u32_le(inout out, 0u32)
+    push_u32_le(inout out, 0u32)
+    push_u32_le(inout out, 0u32)
+    push_u16_le(inout out, opt_hdr_size)
+    push_u16_le(inout out, 0x0022u16)
+
+    // Optional Header PE32+ (240 bytes).
+    push_u16_le(inout out, 0x020Bu16) // PE32+
+    Vec.push(inout out, 14u8)
+    Vec.push(inout out, 0u8)
+    push_u32_le(inout out, text_raw_size)
+    push_u32_le(inout out, rdata_raw_size)
+    push_u32_le(inout out, 0u32)
+    push_u32_le(inout out, text_rva + payload.entry_offset)
+    push_u32_le(inout out, text_rva)
+    push_u64_le(inout out, image_base)
+    push_u32_le(inout out, sec_align)
+    push_u32_le(inout out, file_align)
+    push_u16_le(inout out, 6u16)
+    push_u16_le(inout out, 0u16)
+    push_u16_le(inout out, 0u16)
+    push_u16_le(inout out, 0u16)
+    push_u16_le(inout out, 6u16)
+    push_u16_le(inout out, 0u16)
+    push_u32_le(inout out, 0u32)
+    push_u32_le(inout out, size_of_image)
+    push_u32_le(inout out, size_of_headers)
+    push_u32_le(inout out, 0u32)
+    push_u16_le(inout out, 3u16) // IMAGE_SUBSYSTEM_WINDOWS_CUI
+    push_u16_le(inout out, 0x8160u16)
+    push_u64_le(inout out, 0x100000u64)
+    push_u64_le(inout out, 0x1000u64)
+    push_u64_le(inout out, 0x100000u64)
+    push_u64_le(inout out, 0x1000u64)
+    push_u32_le(inout out, 0u32)
+    push_u32_le(inout out, 16u32)
+    for _ in 0usize..16usize {
+        push_u64_le(inout out, 0u64)
+    }
+
+    // .text section header.
+    push_fixed_name(inout out, ".text", 8usize)
+    push_u32_le(inout out, text_vsize)
+    push_u32_le(inout out, text_rva)
+    push_u32_le(inout out, text_raw_size)
+    push_u32_le(inout out, text_raw_off)
+    push_u32_le(inout out, 0u32)
+    push_u32_le(inout out, 0u32)
+    push_u16_le(inout out, 0u16)
+    push_u16_le(inout out, 0u16)
+    push_u32_le(inout out, 0x60000020u32)
+
+    if has_rdata {
+        push_fixed_name(inout out, ".rdata", 8usize)
+        push_u32_le(inout out, rdata_vsize)
+        push_u32_le(inout out, rdata_rva)
+        push_u32_le(inout out, rdata_raw_size)
+        push_u32_le(inout out, rdata_raw_off)
+        push_u32_le(inout out, 0u32)
+        push_u32_le(inout out, 0u32)
+        push_u16_le(inout out, 0u16)
+        push_u16_le(inout out, 0u16)
+        push_u32_le(inout out, 0x40000040u32)
+    }
+
+    pad_to(inout out, usize.from(text_raw_off))
+    Vec.extend_from_slice(inout out, Vec.as_slice(text))
+    pad_to(inout out, usize.from(text_raw_off + text_raw_size))
+    if has_rdata {
+        pad_to(inout out, usize.from(rdata_raw_off))
+        Vec.extend_from_slice(inout out, Vec.as_slice(payload.rodata))
+        pad_to(inout out, usize.from(rdata_raw_off + rdata_raw_size))
+    }
+
+    Option.[Vec[u8]].Some(move out)
+}
+
+fn push_coff_symbol(
+    inout symtab: Vec[u8],
+    inout strtab: Vec[u8],
+    name: Str,
+    value: u32,
+    section_num: u16,
+    sym_type: u16,
+    storage_class: u8,
+) needs Alloc {
+    let n = Slice.len(name)
+    if n <= 8usize {
+        push_fixed_name(inout symtab, name, 8usize)
+    } else {
+        let str_off = u32.trunc(Vec.len(strtab))
+        Vec.extend_from_slice(inout strtab, name)
+        Vec.push(inout strtab, 0u8)
+        push_u32_le(inout symtab, 0u32)
+        push_u32_le(inout symtab, str_off)
+    }
+    push_u32_le(inout symtab, value)
+    push_u16_le(inout symtab, section_num)
+    push_u16_le(inout symtab, sym_type)
+    Vec.push(inout symtab, storage_class)
+    Vec.push(inout symtab, 0u8)
+}
+
+pub fn build_coff_object(in payload: MachinePayload) -> Option[Vec[u8]] needs Alloc {
+    if (payload.arch != ARCH_X86_64) or (!validate_arch_fixups(payload)) {
+        return Option.[Vec[u8]].None
+    }
+    if (Vec.len(payload.data) > 0usize) or (payload.bss_size > 0u64) {
+        return Option.[Vec[u8]].None
+    }
+    let text_len = Vec.len(payload.text)
+    if (text_len == 0usize) or (!fits_u32(u64.from(text_len))) {
+        return Option.[Vec[u8]].None
+    }
+    let nrel = Vec.len(payload.x86_rodata_fixups)
+    if nrel > 65535usize {
+        return Option.[Vec[u8]].None
+    }
+    let has_rdata = Vec.len(payload.rodata) > 0usize
+    if (nrel > 0usize) and (!has_rdata) {
+        return Option.[Vec[u8]].None
+    }
+
+    let num_sections: u16 = if has_rdata { 2u16 } else { 1u16 }
+    let text_raw_off: u32 = 20u32 + (u32.from(num_sections) * 40u32)
+    let text_raw_size = u32.trunc(text_len)
+
+    var text = copy_bytes(Vec.as_slice(payload.text))
+    var rel_types = Vec.[u16].with_capacity(nrel)
+    for i in 0usize..nrel {
+        let fx = payload.x86_rodata_fixups[i]
+        let p_end = u64.from(fx.patch_offset) + 4u64
+        if (usize.from(fx.rodata_offset) > Vec.len(payload.rodata)) or (p_end > u64.from(text_len)) or
+            (u64.from(fx.next_ip_offset) > u64.from(text_len)) or (u64.from(fx.next_ip_offset) < p_end) {
+            return Option.[Vec[u8]].None
+        }
+        let delta = u64.from(fx.next_ip_offset) - p_end
+        if delta > 5u64 {
+            return Option.[Vec[u8]].None
+        }
+        Vec.push(inout rel_types, 0x0004u16 + u16.trunc(delta))
+        patch_u32_le(inout text, usize.from(fx.patch_offset), fx.rodata_offset)
+    }
+
+    let text_reloc_off = if nrel > 0usize { text_raw_off + text_raw_size } else { 0u32 }
+    let after_text = u64.from(text_raw_off) + u64.from(text_raw_size) + (u64.from(nrel) * 10u64)
+    let rdata_raw_off_64 = if has_rdata { align_up(after_text, 16u64) } else { 0u64 }
+    let rodata_len_64 = u64.from(Vec.len(payload.rodata))
+    if (!fits_u32(rdata_raw_off_64)) or (!fits_u32(rodata_len_64)) {
+        return Option.[Vec[u8]].None
+    }
+    let rdata_raw_off = u32.trunc(rdata_raw_off_64)
+    let rdata_raw_size = u32.trunc(rodata_len_64)
+    let before_sym = if has_rdata { rdata_raw_off_64 + rodata_len_64 } else { after_text }
+    let symtab_off_64 = align_up(before_sym, 4u64)
+    if !fits_u32(symtab_off_64) {
+        return Option.[Vec[u8]].None
+    }
+    let symtab_off = u32.trunc(symtab_off_64)
+
+    var strtab = Vec.[u8].with_capacity(64usize)
+    push_u32_le(inout strtab, 4u32)
+
+    let sec_sym_count: u32 = if has_rdata { 2u32 } else { 1u32 }
+    let sym_count = sec_sym_count + u32.trunc(Vec.len(payload.symbols))
+    var symtab = Vec.[u8].with_capacity(usize.from(sym_count) * 18usize)
+
+    push_coff_symbol(inout symtab, inout strtab, ".text", 0u32, 1u16, 0u16, 3u8)
+    if has_rdata {
+        push_coff_symbol(inout symtab, inout strtab, ".rdata", 0u32, 2u16, 0u16, 3u8)
+    }
+    let nsyms = Vec.len(payload.symbols)
+    for i in 0usize..nsyms {
+        if (usize.from(payload.symbols[i].offset) > text_len) or (!fits_u32(u64.from(Vec.len(strtab)))) {
+            return Option.[Vec[u8]].None
+        }
+        let sc: u8 = if payload.symbols[i].is_global { 2u8 } else { 3u8 }
+        push_coff_symbol(inout symtab, inout strtab, String.as_str(payload.symbols[i].name), payload.symbols[i].offset, 1u16, 0x0020u16, sc)
+    }
+    if !fits_u32(u64.from(Vec.len(strtab))) {
+        return Option.[Vec[u8]].None
+    }
+    let strtab_len = u32.trunc(Vec.len(strtab))
+    patch_u32_le(inout strtab, 0usize, strtab_len)
+
+    var out = Vec.[u8].with_capacity(usize.from(symtab_off) + Vec.len(symtab) + Vec.len(strtab))
+    push_u16_le(inout out, 0x8664u16)
+    push_u16_le(inout out, num_sections)
+    push_u32_le(inout out, 0u32)
+    push_u32_le(inout out, symtab_off)
+    push_u32_le(inout out, sym_count)
+    push_u16_le(inout out, 0u16)
+    push_u16_le(inout out, 0u16)
+
+    // .text section header.
+    push_fixed_name(inout out, ".text", 8usize)
+    push_u32_le(inout out, 0u32)
+    push_u32_le(inout out, 0u32)
+    push_u32_le(inout out, text_raw_size)
+    push_u32_le(inout out, text_raw_off)
+    push_u32_le(inout out, text_reloc_off)
+    push_u32_le(inout out, 0u32)
+    push_u16_le(inout out, u16.trunc(nrel))
+    push_u16_le(inout out, 0u16)
+    push_u32_le(inout out, 0x60500020u32)
+
+    if has_rdata {
+        push_fixed_name(inout out, ".rdata", 8usize)
+        push_u32_le(inout out, 0u32)
+        push_u32_le(inout out, 0u32)
+        push_u32_le(inout out, rdata_raw_size)
+        push_u32_le(inout out, rdata_raw_off)
+        push_u32_le(inout out, 0u32)
+        push_u32_le(inout out, 0u32)
+        push_u16_le(inout out, 0u16)
+        push_u16_le(inout out, 0u16)
+        push_u32_le(inout out, 0x40500040u32)
+    }
+
+    pad_to(inout out, usize.from(text_raw_off))
+    Vec.extend_from_slice(inout out, Vec.as_slice(text))
+    for i in 0usize..nrel {
+        let fx = payload.x86_rodata_fixups[i]
+        push_u32_le(inout out, fx.patch_offset)
+        push_u32_le(inout out, 1u32)
+        push_u16_le(inout out, rel_types[i])
+    }
+    if has_rdata {
+        pad_to(inout out, usize.from(rdata_raw_off))
+        Vec.extend_from_slice(inout out, Vec.as_slice(payload.rodata))
+    }
+    pad_to(inout out, usize.from(symtab_off))
+    Vec.extend_from_slice(inout out, Vec.as_slice(symtab))
+    Vec.extend_from_slice(inout out, Vec.as_slice(strtab))
+
+    Option.[Vec[u8]].Some(move out)
+}
+
+pub fn build_macho64_executable(in payload: MachinePayload) -> Option[Vec[u8]] needs Alloc {
+    if !validate_arch_fixups(payload) {
+        return Option.[Vec[u8]].None
+    }
+    if (Vec.len(payload.data) > 0usize) or (payload.bss_size > 0u64) {
+        return Option.[Vec[u8]].None
+    }
+    let text_len = u64.from(Vec.len(payload.text))
+    if (text_len == 0u64) or (u64.from(payload.entry_offset) >= text_len) {
+        return Option.[Vec[u8]].None
+    }
+
+    let is_arm64 = payload.arch == ARCH_AARCH64
+    let page_size: u64 = if is_arm64 { 0x4000u64 } else { 0x1000u64 }
+    let text_base: u64 = 0x100000000u64
+    let rodata_len = u64.from(Vec.len(payload.rodata))
+    let has_rodata = rodata_len > 0u64
+    let nsects: u32 = if has_rodata { 2u32 } else { 1u32 }
+
+    let dyld_path = "/usr/lib/dyld"
+    let libsys_path = "/usr/lib/libSystem.B.dylib"
+    let pagezero_sz: u32 = 72u32
+    let text_cmd_sz: u32 = 72u32 + (nsects * 80u32)
+    let dylinker_sz: u32 = u32.trunc(align_up(12u64 + u64.from(Slice.len(dyld_path)) + 1u64, 8u64))
+    let dylib_sz: u32 = u32.trunc(align_up(24u64 + u64.from(Slice.len(libsys_path)) + 1u64, 8u64))
+    let main_cmd_sz: u32 = 24u32
+    let sizeofcmds = pagezero_sz + text_cmd_sz + dylinker_sz + dylib_sz + main_cmd_sz
+    let text_file_off = u32.trunc(align_up(32u64 + u64.from(sizeofcmds), 16u64))
+    let text_vmaddr = text_base + u64.from(text_file_off)
+    let text_end = u64.from(text_file_off) + text_len
+
+    var rodata_file_off: u32 = 0u32
+    var rodata_vmaddr: u64 = 0u64
+    var content_end = text_end
+    if has_rodata {
+        let ro_off_64 = align_up(text_end, 16u64)
+        if !fits_u32(ro_off_64) {
+            return Option.[Vec[u8]].None
+        }
+        rodata_file_off = u32.trunc(ro_off_64)
+        rodata_vmaddr = text_base + u64.from(rodata_file_off)
+        content_end = u64.from(rodata_file_off) + rodata_len
+    }
+    let text_seg_size = align_up(content_end, page_size)
+
+    var text = copy_bytes(Vec.as_slice(payload.text))
+    if is_arm64 {
+        if !patch_arm64_rodata(inout text, Vec.as_slice(payload.arm64_rodata_fixups), text_vmaddr, rodata_vmaddr, rodata_len) {
+            return Option.[Vec[u8]].None
+        }
+    } else {
+        if !patch_x86_rodata(inout text, Vec.as_slice(payload.x86_rodata_fixups), text_vmaddr, rodata_vmaddr, rodata_len) {
+            return Option.[Vec[u8]].None
+        }
+    }
+
+    var out = Vec.[u8].with_capacity(usize.trunc(text_seg_size))
+    // mach_header_64
+    push_u32_le(inout out, 0xFEEDFACFu32)
+    push_u32_le(inout out, if is_arm64 { 0x0100000Cu32 } else { 0x01000007u32 })
+    push_u32_le(inout out, if is_arm64 { 0u32 } else { 3u32 })
+    push_u32_le(inout out, 2u32) // MH_EXECUTE
+    push_u32_le(inout out, 5u32) // ncmds
+    push_u32_le(inout out, sizeofcmds)
+    push_u32_le(inout out, 0x00200085u32) // MH_NOUNDEFS | MH_DYLDLINK | MH_TWOLEVEL | MH_PIE
+    push_u32_le(inout out, 0u32)
+
+    // LC_SEGMENT_64 __PAGEZERO
+    push_u32_le(inout out, 0x19u32)
+    push_u32_le(inout out, pagezero_sz)
+    push_fixed_name(inout out, "__PAGEZERO", 16usize)
+    push_u64_le(inout out, 0u64)
+    push_u64_le(inout out, text_base)
+    push_u64_le(inout out, 0u64)
+    push_u64_le(inout out, 0u64)
+    push_u32_le(inout out, 0u32)
+    push_u32_le(inout out, 0u32)
+    push_u32_le(inout out, 0u32)
+    push_u32_le(inout out, 0u32)
+
+    // LC_SEGMENT_64 __TEXT
+    push_u32_le(inout out, 0x19u32)
+    push_u32_le(inout out, text_cmd_sz)
+    push_fixed_name(inout out, "__TEXT", 16usize)
+    push_u64_le(inout out, text_base)
+    push_u64_le(inout out, text_seg_size)
+    push_u64_le(inout out, 0u64)
+    push_u64_le(inout out, text_seg_size)
+    push_u32_le(inout out, 5u32)
+    push_u32_le(inout out, 5u32)
+    push_u32_le(inout out, nsects)
+    push_u32_le(inout out, 0u32)
+
+    // __TEXT,__text
+    push_fixed_name(inout out, "__text", 16usize)
+    push_fixed_name(inout out, "__TEXT", 16usize)
+    push_u64_le(inout out, text_vmaddr)
+    push_u64_le(inout out, text_len)
+    push_u32_le(inout out, text_file_off)
+    push_u32_le(inout out, if is_arm64 { 2u32 } else { 4u32 })
+    push_u32_le(inout out, 0u32)
+    push_u32_le(inout out, 0u32)
+    push_u32_le(inout out, 0x80000400u32)
+    push_u32_le(inout out, 0u32)
+    push_u32_le(inout out, 0u32)
+    push_u32_le(inout out, 0u32)
+
+    if has_rodata {
+        push_fixed_name(inout out, "__const", 16usize)
+        push_fixed_name(inout out, "__TEXT", 16usize)
+        push_u64_le(inout out, rodata_vmaddr)
+        push_u64_le(inout out, rodata_len)
+        push_u32_le(inout out, rodata_file_off)
+        push_u32_le(inout out, 4u32)
+        push_u32_le(inout out, 0u32)
+        push_u32_le(inout out, 0u32)
+        push_u32_le(inout out, 0u32)
+        push_u32_le(inout out, 0u32)
+        push_u32_le(inout out, 0u32)
+        push_u32_le(inout out, 0u32)
+    }
+
+    // LC_LOAD_DYLINKER
+    let dylinker_start = Vec.len(out)
+    push_u32_le(inout out, 0x0Eu32)
+    push_u32_le(inout out, dylinker_sz)
+    push_u32_le(inout out, 12u32)
+    Vec.extend_from_slice(inout out, dyld_path)
+    Vec.push(inout out, 0u8)
+    pad_to(inout out, dylinker_start + usize.from(dylinker_sz))
+
+    // LC_LOAD_DYLIB (/usr/lib/libSystem.B.dylib)
+    let dylib_start = Vec.len(out)
+    push_u32_le(inout out, 0x0Cu32)
+    push_u32_le(inout out, dylib_sz)
+    push_u32_le(inout out, 24u32)
+    push_u32_le(inout out, 2u32)
+    push_u32_le(inout out, 0x00010000u32)
+    push_u32_le(inout out, 0x00010000u32)
+    Vec.extend_from_slice(inout out, libsys_path)
+    Vec.push(inout out, 0u8)
+    pad_to(inout out, dylib_start + usize.from(dylib_sz))
+
+    // LC_MAIN
+    push_u32_le(inout out, 0x80000028u32)
+    push_u32_le(inout out, main_cmd_sz)
+    push_u64_le(inout out, u64.from(text_file_off) + u64.from(payload.entry_offset))
+    push_u64_le(inout out, 0u64)
+
+    pad_to(inout out, usize.from(text_file_off))
+    Vec.extend_from_slice(inout out, Vec.as_slice(text))
+    if has_rodata {
+        pad_to(inout out, usize.from(rodata_file_off))
+        Vec.extend_from_slice(inout out, Vec.as_slice(payload.rodata))
+    }
+    pad_to(inout out, usize.trunc(text_seg_size))
+
+    Option.[Vec[u8]].Some(move out)
+}
+
+pub fn build_macho64_object(in payload: MachinePayload) -> Option[Vec[u8]] needs Alloc {
+    if !validate_arch_fixups(payload) {
+        return Option.[Vec[u8]].None
+    }
+    if (Vec.len(payload.data) > 0usize) or (payload.bss_size > 0u64) {
+        return Option.[Vec[u8]].None
+    }
+    let text_len = u64.from(Vec.len(payload.text))
+    if (text_len == 0u64) or (!fits_u32(text_len)) {
+        return Option.[Vec[u8]].None
+    }
+
+    let is_arm64 = payload.arch == ARCH_AARCH64
+    let rodata_len = u64.from(Vec.len(payload.rodata))
+    let has_rodata = rodata_len > 0u64
+    let nsects: u32 = if has_rodata { 2u32 } else { 1u32 }
+
+    let seg_cmd_sz: u32 = 72u32 + (nsects * 80u32)
+    let sym_cmd_sz: u32 = 24u32
+    let sizeofcmds = seg_cmd_sz + sym_cmd_sz
+    let text_file_off = u32.trunc(align_up(32u64 + u64.from(sizeofcmds), 16u64))
+
+    var rodata_file_off: u32 = 0u32
+    var rodata_vmaddr: u64 = 0u64
+    var seg_end = u64.from(text_file_off) + text_len
+    if has_rodata {
+        let ro_off_64 = align_up(seg_end, 16u64)
+        if !fits_u32(ro_off_64) {
+            return Option.[Vec[u8]].None
+        }
+        rodata_file_off = u32.trunc(ro_off_64)
+        rodata_vmaddr = u64.from(rodata_file_off - text_file_off)
+        seg_end = u64.from(rodata_file_off) + rodata_len
+    }
+    let seg_file_size = seg_end - u64.from(text_file_off)
+
+    var strtab = Vec.[u8].with_capacity(64usize)
+    Vec.push(inout strtab, 0u8)
+    let nsyms_in = Vec.len(payload.symbols)
+    let need_arm64_rodata_sym = is_arm64 and (Vec.len(payload.arm64_rodata_fixups) > 0usize)
+    var symtab = Vec.[u8].with_capacity((nsyms_in + 1usize) * 16usize)
+    var nsyms: u32 = 0u32
+    for i in 0usize..nsyms_in {
+        if u64.from(payload.symbols[i].offset) > text_len {
+            return Option.[Vec[u8]].None
+        }
+        if !fits_u32(u64.from(Vec.len(strtab))) {
+            return Option.[Vec[u8]].None
+        }
+        let strx = u32.trunc(Vec.len(strtab))
+        Vec.push(inout strtab, 95u8) // '_'
+        Vec.extend_from_slice(inout strtab, String.as_str(payload.symbols[i].name))
+        Vec.push(inout strtab, 0u8)
+        if !fits_u32(u64.from(Vec.len(strtab))) {
+            return Option.[Vec[u8]].None
+        }
+
+        push_u32_le(inout symtab, strx)
+        Vec.push(inout symtab, if payload.symbols[i].is_global { 0x0Fu8 } else { 0x0Eu8 })
+        Vec.push(inout symtab, 1u8)
+        push_u16_le(inout symtab, 0u16)
+        push_u64_le(inout symtab, u64.from(payload.symbols[i].offset))
+        nsyms = nsyms + 1u32
+    }
+
+    var rodata_sym_idx: u32 = 0u32
+    if need_arm64_rodata_sym {
+        if !has_rodata {
+            return Option.[Vec[u8]].None
+        }
+        rodata_sym_idx = nsyms
+        if !fits_u32(u64.from(Vec.len(strtab))) {
+            return Option.[Vec[u8]].None
+        }
+        let strx = u32.trunc(Vec.len(strtab))
+        Vec.extend_from_slice(inout strtab, "L_stria_rodata")
+        Vec.push(inout strtab, 0u8)
+        if !fits_u32(u64.from(Vec.len(strtab))) {
+            return Option.[Vec[u8]].None
+        }
+        push_u32_le(inout symtab, strx)
+        Vec.push(inout symtab, 0x0Eu8) // N_SECT local
+        Vec.push(inout symtab, 2u8) // __const
+        push_u16_le(inout symtab, 0u16)
+        push_u64_le(inout symtab, rodata_vmaddr)
+        nsyms = nsyms + 1u32
+    }
+
+    var text = copy_bytes(Vec.as_slice(payload.text))
+    var text_relocs = Vec.[u8].new()
+    var nreloc: u32 = 0u32
+    if is_arm64 {
+        let nf = Vec.len(payload.arm64_rodata_fixups)
+        for i in 0usize..nf {
+            let fx = payload.arm64_rodata_fixups[i]
+            if (!has_rodata) or (u64.from(fx.rodata_offset) > rodata_len) or
+                ((fx.adrp_offset & 3u32) != 0u32) or ((fx.add_offset & 3u32) != 0u32) or
+                ((u64.from(fx.adrp_offset) + 4u64) > text_len) or ((u64.from(fx.add_offset) + 4u64) > text_len) or
+                (fx.rodata_offset >= 8388608u32) {
+                return Option.[Vec[u8]].None
+            }
+            let adrp_word = read_u32_le(Vec.as_slice(text), usize.from(fx.adrp_offset))
+            patch_u32_le(inout text, usize.from(fx.adrp_offset), adrp_word & 0x9F00001Fu32)
+            let add_word = read_u32_le(Vec.as_slice(text), usize.from(fx.add_offset))
+            patch_u32_le(inout text, usize.from(fx.add_offset), add_word & 0xFFC003FFu32)
+
+            if fx.rodata_offset != 0u32 {
+                push_macho_reloc(inout text_relocs, fx.adrp_offset, fx.rodata_offset, false, 2u8, false, 10u8)
+                nreloc = nreloc + 1u32
+            }
+            push_macho_reloc(inout text_relocs, fx.adrp_offset, rodata_sym_idx, true, 2u8, true, 3u8)
+            nreloc = nreloc + 1u32
+            if fx.rodata_offset != 0u32 {
+                push_macho_reloc(inout text_relocs, fx.add_offset, fx.rodata_offset, false, 2u8, false, 10u8)
+                nreloc = nreloc + 1u32
+            }
+            push_macho_reloc(inout text_relocs, fx.add_offset, rodata_sym_idx, false, 2u8, true, 4u8)
+            nreloc = nreloc + 1u32
+        }
+    } else {
+        if !patch_x86_rodata(inout text, Vec.as_slice(payload.x86_rodata_fixups), 0u64, rodata_vmaddr, rodata_len) {
+            return Option.[Vec[u8]].None
+        }
+        let nf = Vec.len(payload.x86_rodata_fixups)
+        for i in 0usize..nf {
+            let fx = payload.x86_rodata_fixups[i]
+            let p_end = u64.from(fx.patch_offset) + 4u64
+            if u64.from(fx.next_ip_offset) < p_end {
+                return Option.[Vec[u8]].None
+            }
+            let delta = u64.from(fx.next_ip_offset) - p_end
+            var rtype: u8 = 1u8
+            if delta == 0u64 { rtype = 1u8 }
+            else if delta == 1u64 { rtype = 6u8 }
+            else if delta == 2u64 { rtype = 7u8 }
+            else if delta == 4u64 { rtype = 8u8 }
+            else { return Option.[Vec[u8]].None }
+            push_macho_reloc(inout text_relocs, fx.patch_offset, 2u32, true, 2u8, false, rtype)
+            nreloc = nreloc + 1u32
+        }
+    }
+
+    var reloff: u32 = 0u32
+    var after_relocs = seg_end
+    if nreloc > 0u32 {
+        let reloff_64 = align_up(seg_end, 4u64)
+        if !fits_u32(reloff_64) {
+            return Option.[Vec[u8]].None
+        }
+        reloff = u32.trunc(reloff_64)
+        after_relocs = reloff_64 + u64.from(Vec.len(text_relocs))
+    }
+
+    let symoff_64 = align_up(after_relocs, 8u64)
+    let stroff_64 = symoff_64 + u64.from(Vec.len(symtab))
+    let strsize_64 = align_up(u64.from(Vec.len(strtab)), 4u64)
+    if (!fits_u32(symoff_64)) or (!fits_u32(stroff_64)) or (!fits_u32(strsize_64)) {
+        return Option.[Vec[u8]].None
+    }
+    let symoff = u32.trunc(symoff_64)
+    let stroff = u32.trunc(stroff_64)
+    let strsize = u32.trunc(strsize_64)
+    pad_to(inout strtab, usize.from(strsize))
+
+    var out = Vec.[u8].with_capacity(usize.from(stroff) + Vec.len(strtab))
+    push_u32_le(inout out, 0xFEEDFACFu32)
+    push_u32_le(inout out, if is_arm64 { 0x0100000Cu32 } else { 0x01000007u32 })
+    push_u32_le(inout out, if is_arm64 { 0u32 } else { 3u32 })
+    push_u32_le(inout out, 1u32) // MH_OBJECT
+    push_u32_le(inout out, 2u32) // LC_SEGMENT_64, LC_SYMTAB
+    push_u32_le(inout out, sizeofcmds)
+    push_u32_le(inout out, 0u32) // flags = 0 (no MH_SUBSECTIONS_VIA_SYMBOLS)
+    push_u32_le(inout out, 0u32)
+
+    push_u32_le(inout out, 0x19u32)
+    push_u32_le(inout out, seg_cmd_sz)
+    push_fixed_name(inout out, "", 16usize)
+    push_u64_le(inout out, 0u64)
+    push_u64_le(inout out, seg_file_size)
+    push_u64_le(inout out, u64.from(text_file_off))
+    push_u64_le(inout out, seg_file_size)
+    push_u32_le(inout out, 7u32)
+    push_u32_le(inout out, 7u32)
+    push_u32_le(inout out, nsects)
+    push_u32_le(inout out, 0u32)
+
+    push_fixed_name(inout out, "__text", 16usize)
+    push_fixed_name(inout out, "__TEXT", 16usize)
+    push_u64_le(inout out, 0u64)
+    push_u64_le(inout out, text_len)
+    push_u32_le(inout out, text_file_off)
+    push_u32_le(inout out, if is_arm64 { 2u32 } else { 4u32 })
+    push_u32_le(inout out, reloff)
+    push_u32_le(inout out, nreloc)
+    push_u32_le(inout out, 0x80000400u32)
+    push_u32_le(inout out, 0u32)
+    push_u32_le(inout out, 0u32)
+    push_u32_le(inout out, 0u32)
+
+    if has_rodata {
+        push_fixed_name(inout out, "__const", 16usize)
+        push_fixed_name(inout out, "__TEXT", 16usize)
+        push_u64_le(inout out, rodata_vmaddr)
+        push_u64_le(inout out, rodata_len)
+        push_u32_le(inout out, rodata_file_off)
+        push_u32_le(inout out, 4u32)
+        push_u32_le(inout out, 0u32)
+        push_u32_le(inout out, 0u32)
+        push_u32_le(inout out, 0u32)
+        push_u32_le(inout out, 0u32)
+        push_u32_le(inout out, 0u32)
+        push_u32_le(inout out, 0u32)
+    }
+
+    push_u32_le(inout out, 0x02u32) // LC_SYMTAB
+    push_u32_le(inout out, sym_cmd_sz)
+    push_u32_le(inout out, symoff)
+    push_u32_le(inout out, nsyms)
+    push_u32_le(inout out, stroff)
+    push_u32_le(inout out, strsize)
+
+    pad_to(inout out, usize.from(text_file_off))
+    Vec.extend_from_slice(inout out, Vec.as_slice(text))
+    if has_rodata {
+        pad_to(inout out, usize.from(rodata_file_off))
+        Vec.extend_from_slice(inout out, Vec.as_slice(payload.rodata))
+    }
+    if nreloc > 0u32 {
+        pad_to(inout out, usize.from(reloff))
+        Vec.extend_from_slice(inout out, Vec.as_slice(text_relocs))
+    }
+    pad_to(inout out, usize.from(symoff))
+    Vec.extend_from_slice(inout out, Vec.as_slice(symtab))
+    Vec.extend_from_slice(inout out, Vec.as_slice(strtab))
+
+    Option.[Vec[u8]].Some(move out)
+}
+
+test "obj_formats builds valid PE32+, COFF, Mach-O 64, and AArch64 ELF64 images" {
+    var x64_text = Vec.[u8].new()
+    Vec.push(inout x64_text, 0xB8u8) // mov eax, 42
+    Vec.push(inout x64_text, 42u8)
+    Vec.push(inout x64_text, 0u8)
+    Vec.push(inout x64_text, 0u8)
+    Vec.push(inout x64_text, 0u8)
+    Vec.push(inout x64_text, 0xC3u8) // ret
+
+    var syms = Vec.[ObjSymbol].new()
+    Vec.push(inout syms, ObjSymbol.{ name: String.from_str("main"), offset: 0u32, is_global: true })
+
+    let x64_payload = MachinePayload.{
+        arch: ARCH_X86_64,
+        text: move x64_text,
+        rodata: Vec.[u8].new(),
+        data: Vec.[u8].new(),
+        bss_size: 0u64,
+        entry_offset: 0u32,
+        symbols: move syms,
+        x86_rodata_fixups: Vec.[X86RodataFixup].new(),
+        arm64_rodata_fixups: Vec.[Arm64RodataFixup].new(),
+    }
+
+    match build_pe32plus_executable(x64_payload) {
+        .Some(pe) => {
+            assert((pe[0usize] == 'M') and (pe[1usize] == 'Z'))
+            assert((pe[0x80usize] == 'P') and (pe[0x81usize] == 'E'))
+        }
+        .None => assert(false),
+    }
+
+    match build_coff_object(x64_payload) {
+        .Some(obj) => {
+            assert((obj[0usize] == 0x64u8) and (obj[1usize] == 0x86u8))
+        }
+        .None => assert(false),
+    }
+
+    match build_macho64_executable(x64_payload) {
+        .Some(macho) => {
+            assert(read_u32_le(Vec.as_slice(macho), 0usize) == 0xFEEDFACFu32)
+            assert(read_u32_le(Vec.as_slice(macho), 4usize) == 0x01000007u32)
+        }
+        .None => assert(false),
+    }
+
+    match build_macho64_object(x64_payload) {
+        .Some(mobj) => {
+            assert(read_u32_le(Vec.as_slice(mobj), 0usize) == 0xFEEDFACFu32)
+            assert(read_u32_le(Vec.as_slice(mobj), 12usize) == 1u32)
+        }
+        .None => assert(false),
+    }
+
+    var arm_text = Vec.[u8].new()
+    push_u32_le(inout arm_text, 0xD2800540u32) // movz x0, #42
+    push_u32_le(inout arm_text, 0xD65F03C0u32) // ret
+    var arm_syms = Vec.[ObjSymbol].new()
+    Vec.push(inout arm_syms, ObjSymbol.{ name: String.from_str("main"), offset: 0u32, is_global: true })
+    let arm_payload = MachinePayload.{
+        arch: ARCH_AARCH64,
+        text: move arm_text,
+        rodata: Vec.[u8].new(),
+        data: Vec.[u8].new(),
+        bss_size: 0u64,
+        entry_offset: 0u32,
+        symbols: move arm_syms,
+        x86_rodata_fixups: Vec.[X86RodataFixup].new(),
+        arm64_rodata_fixups: Vec.[Arm64RodataFixup].new(),
+    }
+    match build_elf64_executable(arm_payload) {
+        .Some(elf) => {
+            assert((elf[0usize] == 0x7Fu8) and (elf[1usize] == 'E') and (elf[18usize] == 183u8))
+        }
+        .None => assert(false),
+    }
+}

@@ -1,0 +1,2437 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+module emit_wasm32
+
+import ast
+import diag
+import intern
+import modules
+import sema
+import source
+import sys/os as os
+import token
+import types
+
+const VAL_I32: u8 = 0x7Fu8
+const VAL_I64: u8 = 0x7Eu8
+const VAL_F32: u8 = 0x7Du8
+const VAL_F64: u8 = 0x7Cu8
+const BLOCK_VOID: u8 = 0x40u8
+const INVALID_IDX: u32 = 0xFFFFFFFFu32
+
+struct WasmSig {
+    params: Vec[u8],
+    results: Vec[u8],
+}
+
+@flat
+struct WasmLoopInfo {
+    label: u32,
+    break_depth: u32,
+    cont_depth: u32,
+}
+
+struct WasmEmitter {
+    wasm_fn_idx: Vec[u32],
+    fn_has_sret: Vec[u8],
+    data_seg: Vec[u8],
+
+    code: Vec[u8],
+    extra_locals: Vec[u8],
+    num_params: u32,
+    local_wasm_idx: Vec[u32],
+    local_mem_off: Vec[u32],
+    local_is_ptr_param: Vec[u8],
+    addr_taken: Vec[u8],
+    expr_mem_off: Vec[u32],
+    frame_bytes: u32,
+    fp_local: u32,
+    ret_tmp_local: u32,
+    has_sret: bool,
+    cur_ret_ty: u32,
+    block_depth: u32,
+    loops: Vec[WasmLoopInfo],
+    failed: bool,
+}
+
+fn align_up_u32(v: u32, a: u32) -> u32 {
+    if a <= 1u32 { return v }
+    let rem = v % a
+    if rem == 0u32 { v } else { v + (a - rem) }
+}
+
+fn write_uleb128(inout out: Vec[u8], v: u64) needs Alloc {
+    var val = v
+    loop {
+        var b = u8.trunc(val & 0x7Fu64)
+        val = val >> 7u64
+        if val != 0u64 {
+            b = b | 0x80u8
+        }
+        Vec.push(inout out, b)
+        if val == 0u64 {
+            break
+        }
+    }
+}
+
+fn write_sleb128(inout out: Vec[u8], v: i64) needs Alloc {
+    var val = v
+    loop {
+        var b = u8.trunc(bitcast.[u64](val) & 0x7Fu64)
+        val = val >> 7i64
+        let sign_bit = (b & 0x40u8) != 0u8
+        if ((val == 0i64) and (!sign_bit)) or ((val == -1i64) and sign_bit) {
+            Vec.push(inout out, b)
+            break
+        }
+        Vec.push(inout out, b | 0x80u8)
+    }
+}
+
+fn write_f32_le(inout out: Vec[u8], v: f32) needs Alloc {
+    let bits = bitcast.[u32](v)
+    Vec.push(inout out, u8.trunc(bits & 0xFFu32))
+    Vec.push(inout out, u8.trunc((bits >> 8u32) & 0xFFu32))
+    Vec.push(inout out, u8.trunc((bits >> 16u32) & 0xFFu32))
+    Vec.push(inout out, u8.trunc((bits >> 24u32) & 0xFFu32))
+}
+
+fn write_f64_le(inout out: Vec[u8], v: f64) needs Alloc {
+    let bits = bitcast.[u64](v)
+    for i in 0u64..8u64 {
+        Vec.push(inout out, u8.trunc((bits >> (i * 8u64)) & 0xFFu64))
+    }
+}
+
+fn write_name(inout out: Vec[u8], s: Str) needs Alloc {
+    write_uleb128(inout out, u64.from(Slice.len(s)))
+    Vec.extend_from_slice(inout out, s)
+}
+
+fn write_section(inout mod_bytes: Vec[u8], sec_id: u8, payload: view [u8]) needs Alloc {
+    Vec.push(inout mod_bytes, sec_id)
+    write_uleb128(inout mod_bytes, u64.from(Slice.len(payload)))
+    Vec.extend_from_slice(inout mod_bytes, payload)
+}
+
+fn unwrap_distinct(in pool: types.TypePool, ty: u32) -> u32 {
+    var cur = ty
+    for _ in 0u32..16u32 {
+        if types.kind_of(pool, cur) == types.TK_DISTINCT {
+            cur = pool.distincts[usize.from(types.payload_of(pool, cur))].underlying
+        } else {
+            break
+        }
+    }
+    cur
+}
+
+fn is_unit_or_never(in pool: types.TypePool, ty: u32) -> bool {
+    let k = types.kind_of(pool, unwrap_distinct(pool, ty))
+    (k == types.TK_UNIT) or (k == types.TK_NEVER) or (k == types.TK_ERROR)
+}
+
+fn is_float(in pool: types.TypePool, ty: u32) -> bool {
+    let k = types.kind_of(pool, unwrap_distinct(pool, ty))
+    (k == types.TK_F32) or (k == types.TK_F64)
+}
+
+fn is_scalar_gp(in pool: types.TypePool, ty: u32) -> bool {
+    let k = types.kind_of(pool, unwrap_distinct(pool, ty))
+    (k == types.TK_BOOL) or (k == types.TK_I8) or (k == types.TK_I16) or (k == types.TK_I32) or
+    (k == types.TK_I64) or (k == types.TK_ISIZE) or (k == types.TK_U8) or (k == types.TK_U16) or
+    (k == types.TK_U32) or (k == types.TK_U64) or (k == types.TK_USIZE) or (k == types.TK_CPTR) or
+    (k == types.TK_CSTR)
+}
+
+fn is_aggregate(in pool: types.TypePool, ty: u32) -> bool {
+    let k = types.kind_of(pool, unwrap_distinct(pool, ty))
+    (k == types.TK_STRUCT) or (k == types.TK_ARRAY) or (k == types.TK_TUPLE)
+}
+
+fn wasm_val_type(in pool: types.TypePool, ty: u32) -> u8 {
+    let u = unwrap_distinct(pool, ty)
+    let k = types.kind_of(pool, u)
+    if (k == types.TK_BOOL) or (k == types.TK_I8) or (k == types.TK_I16) or (k == types.TK_I32) or
+        (k == types.TK_ISIZE) or (k == types.TK_U8) or (k == types.TK_U16) or (k == types.TK_U32) or
+        (k == types.TK_USIZE) or (k == types.TK_CPTR) or (k == types.TK_CSTR) {
+        return VAL_I32
+    }
+    if k == types.TK_ENUM {
+        let ep = usize.from(types.payload_of(pool, u))
+        let nv = Vec.len(pool.enums[ep].variants)
+        for vi in 0usize..nv {
+            if Vec.len(pool.enums[ep].variants[vi].payloads) > 0usize {
+                return 0u8
+            }
+        }
+        return VAL_I32
+    }
+    if (k == types.TK_I64) or (k == types.TK_U64) { return VAL_I64 }
+    if k == types.TK_F32 { return VAL_F32 }
+    if k == types.TK_F64 { return VAL_F64 }
+    0u8
+}
+
+struct WasmStructLayout {
+    size: u32,
+    align: u32,
+    field_offsets: Vec[u32],
+}
+
+fn compute_struct_layout(in pool: types.TypePool, u: u32) -> WasmStructLayout needs Alloc {
+    let sp = usize.from(types.payload_of(pool, u))
+    let nf = Vec.len(pool.structs[sp].fields)
+    var offs = Vec.[u32].with_capacity(nf)
+    var off: u32 = 0u32
+    var max_al: u32 = 1u32
+    for i in 0usize..nf {
+        let fty = pool.structs[sp].fields[i].ty
+        let al = mem_type_align(pool, fty)
+        let sz = mem_type_size(pool, fty)
+        if al > max_al { max_al = al }
+        off = align_up_u32(off, al)
+        Vec.push(inout offs, off)
+        off = off + sz
+    }
+    var total = align_up_u32(off, max_al)
+    if total == 0u32 { total = 1u32 }
+    WasmStructLayout.{ size: total, align: max_al, field_offsets: move offs }
+}
+
+fn mem_type_size(in pool: types.TypePool, ty: u32) -> u32 needs Alloc {
+    let u = unwrap_distinct(pool, ty)
+    let k = types.kind_of(pool, u)
+    if (k == types.TK_BOOL) or (k == types.TK_I8) or (k == types.TK_U8) { return 1u32 }
+    if (k == types.TK_I16) or (k == types.TK_U16) { return 2u32 }
+    if (k == types.TK_I64) or (k == types.TK_U64) or (k == types.TK_F64) { return 8u32 }
+    if k == types.TK_ARRAY {
+        let ai = pool.arrays[usize.from(types.payload_of(pool, u))]
+        return u32.trunc(ai.length) * mem_type_size(pool, ai.elem)
+    }
+    if k == types.TK_STRUCT {
+        let sl = compute_struct_layout(pool, u)
+        return sl.size
+    }
+    if k == types.TK_TUPLE {
+        let tp = usize.from(types.payload_of(pool, u))
+        let ne = Vec.len(pool.tuples[tp].elems)
+        var off: u32 = 0u32
+        var max_al: u32 = 1u32
+        for i in 0usize..ne {
+            let ety = pool.tuples[tp].elems[i]
+            let al = mem_type_align(pool, ety)
+            if al > max_al { max_al = al }
+            off = align_up_u32(off, al) + mem_type_size(pool, ety)
+        }
+        let total = align_up_u32(off, max_al)
+        return if total == 0u32 { 1u32 } else { total }
+    }
+    4u32
+}
+
+fn mem_type_align(in pool: types.TypePool, ty: u32) -> u32 needs Alloc {
+    let u = unwrap_distinct(pool, ty)
+    let k = types.kind_of(pool, u)
+    if (k == types.TK_BOOL) or (k == types.TK_I8) or (k == types.TK_U8) { return 1u32 }
+    if (k == types.TK_I16) or (k == types.TK_U16) { return 2u32 }
+    if (k == types.TK_I64) or (k == types.TK_U64) or (k == types.TK_F64) { return 8u32 }
+    if k == types.TK_ARRAY {
+        let ai = pool.arrays[usize.from(types.payload_of(pool, u))]
+        return mem_type_align(pool, ai.elem)
+    }
+    if k == types.TK_STRUCT {
+        let sl = compute_struct_layout(pool, u)
+        return sl.align
+    }
+    if k == types.TK_TUPLE {
+        let tp = usize.from(types.payload_of(pool, u))
+        let ne = Vec.len(pool.tuples[tp].elems)
+        var max_al: u32 = 1u32
+        for i in 0usize..ne {
+            let al = mem_type_align(pool, pool.tuples[tp].elems[i])
+            if al > max_al { max_al = al }
+        }
+        return max_al
+    }
+    4u32
+}
+
+fn parse_u64_lit(raw: Str) -> u64 {
+    let n = Slice.len(raw)
+    var base: u64 = 10u64
+    var start: usize = 0usize
+    if (n >= 2usize) and (raw[0usize] == '0') {
+        if (raw[1usize] == 'x') or (raw[1usize] == 'X') {
+            base = 16u64
+            start = 2usize
+        }
+        else if (raw[1usize] == 'b') or (raw[1usize] == 'B') {
+            base = 2u64
+            start = 2usize
+        }
+        else if (raw[1usize] == 'o') or (raw[1usize] == 'O') {
+            base = 8u64
+            start = 2usize
+        }
+    }
+    var acc: u64 = 0u64
+    var i = start
+    loop {
+        if i >= n { break }
+        let c = raw[i]
+        i = i + 1usize
+        if c == 95u8 { continue }
+        var d: u64 = 99u64
+        if (c >= 48u8) and (c <= 57u8) { d = u64.from(c - 48u8) }
+        else if (base == 16u64) and (c >= 97u8) and (c <= 102u8) { d = u64.from(c - 87u8) }
+        else if (base == 16u64) and (c >= 65u8) and (c <= 70u8) { d = u64.from(c - 55u8) }
+        else { break }
+        if d >= base { break }
+        acc = (acc *% base) +% d
+    }
+    acc
+}
+
+fn w_op(inout em: WasmEmitter, b: u8) needs Alloc {
+    Vec.push(inout em.code, b)
+}
+
+fn w_op_uleb(inout em: WasmEmitter, b: u8, v: u64) needs Alloc {
+    Vec.push(inout em.code, b)
+    write_uleb128(inout em.code, v)
+}
+
+fn w_i32_const(inout em: WasmEmitter, v: i32) needs Alloc {
+    Vec.push(inout em.code, 0x41u8)
+    write_sleb128(inout em.code, i64.from(v))
+}
+
+fn w_i64_const(inout em: WasmEmitter, v: i64) needs Alloc {
+    Vec.push(inout em.code, 0x42u8)
+    write_sleb128(inout em.code, v)
+}
+
+fn w_local_get(inout em: WasmEmitter, idx: u32) needs Alloc {
+    w_op_uleb(inout em, 0x20u8, u64.from(idx))
+}
+
+fn w_local_set(inout em: WasmEmitter, idx: u32) needs Alloc {
+    w_op_uleb(inout em, 0x21u8, u64.from(idx))
+}
+
+fn w_local_tee(inout em: WasmEmitter, idx: u32) needs Alloc {
+    w_op_uleb(inout em, 0x22u8, u64.from(idx))
+}
+
+fn w_global_get(inout em: WasmEmitter, idx: u32) needs Alloc {
+    w_op_uleb(inout em, 0x23u8, u64.from(idx))
+}
+
+fn w_global_set(inout em: WasmEmitter, idx: u32) needs Alloc {
+    w_op_uleb(inout em, 0x24u8, u64.from(idx))
+}
+
+fn w_mem_op(inout em: WasmEmitter, opc: u8, align_log2: u32, off: u32) needs Alloc {
+    Vec.push(inout em.code, opc)
+    write_uleb128(inout em.code, u64.from(align_log2))
+    write_uleb128(inout em.code, u64.from(off))
+}
+
+fn alloc_local(inout em: WasmEmitter, vt: u8) -> u32 needs Alloc {
+    let idx = em.num_params + u32.trunc(Vec.len(em.extra_locals))
+    Vec.push(inout em.extra_locals, vt)
+    idx
+}
+
+fn alloc_frame_slot(inout em: WasmEmitter, sz: u32, al: u32) -> u32 {
+    let a = if al < 4u32 { 4u32 } else { al }
+    let off = align_up_u32(em.frame_bytes, a)
+    let s = if sz < 4u32 { 4u32 } else { sz }
+    em.frame_bytes = off + s
+    off
+}
+
+fn emit_load_typed(inout em: WasmEmitter, in tpool: types.TypePool, sp: source.Span, ty: u32, off: u32, inout diags: diag.DiagBag) -> bool needs Alloc {
+    let k = types.kind_of(tpool, unwrap_distinct(tpool, ty))
+    if (k == types.TK_BOOL) or (k == types.TK_U8) {
+        w_mem_op(inout em, 0x2Du8, 0u32, off)
+        return true
+    }
+    if k == types.TK_I8 {
+        w_mem_op(inout em, 0x2Cu8, 0u32, off)
+        return true
+    }
+    if k == types.TK_U16 {
+        w_mem_op(inout em, 0x2Fu8, 1u32, off)
+        return true
+    }
+    if k == types.TK_I16 {
+        w_mem_op(inout em, 0x2Eu8, 1u32, off)
+        return true
+    }
+    if (k == types.TK_I32) or (k == types.TK_U32) or (k == types.TK_ISIZE) or (k == types.TK_USIZE) or
+        (k == types.TK_ENUM) or (k == types.TK_CPTR) or (k == types.TK_CSTR) {
+        w_mem_op(inout em, 0x28u8, 2u32, off)
+        return true
+    }
+    if (k == types.TK_I64) or (k == types.TK_U64) {
+        w_mem_op(inout em, 0x29u8, 3u32, off)
+        return true
+    }
+    if k == types.TK_F32 {
+        w_mem_op(inout em, 0x2Au8, 2u32, off)
+        return true
+    }
+    if k == types.TK_F64 {
+        w_mem_op(inout em, 0x2Bu8, 3u32, off)
+        return true
+    }
+    em.failed = true
+    diag.error(inout diags, "E_EMIT_WASM32", sp, "unsupported memory load type in wasm32")
+    false
+}
+
+fn emit_store_typed(inout em: WasmEmitter, in tpool: types.TypePool, sp: source.Span, ty: u32, off: u32, inout diags: diag.DiagBag) -> bool needs Alloc {
+    let k = types.kind_of(tpool, unwrap_distinct(tpool, ty))
+    if (k == types.TK_BOOL) or (k == types.TK_U8) or (k == types.TK_I8) {
+        w_mem_op(inout em, 0x3Au8, 0u32, off)
+        return true
+    }
+    if (k == types.TK_U16) or (k == types.TK_I16) {
+        w_mem_op(inout em, 0x3Bu8, 1u32, off)
+        return true
+    }
+    if (k == types.TK_I32) or (k == types.TK_U32) or (k == types.TK_ISIZE) or (k == types.TK_USIZE) or
+        (k == types.TK_ENUM) or (k == types.TK_CPTR) or (k == types.TK_CSTR) {
+        w_mem_op(inout em, 0x36u8, 2u32, off)
+        return true
+    }
+    if (k == types.TK_I64) or (k == types.TK_U64) {
+        w_mem_op(inout em, 0x37u8, 3u32, off)
+        return true
+    }
+    if k == types.TK_F32 {
+        w_mem_op(inout em, 0x38u8, 2u32, off)
+        return true
+    }
+    if k == types.TK_F64 {
+        w_mem_op(inout em, 0x39u8, 3u32, off)
+        return true
+    }
+    em.failed = true
+    diag.error(inout diags, "E_EMIT_WASM32", sp, "unsupported memory store type in wasm32")
+    false
+}
+
+fn emit_narrow(inout em: WasmEmitter, in tpool: types.TypePool, ty: u32) needs Alloc {
+    let k = types.kind_of(tpool, unwrap_distinct(tpool, ty))
+    if k == types.TK_U8 {
+        w_i32_const(inout em, 255)
+        w_op(inout em, 0x71u8)
+    } else if k == types.TK_U16 {
+        w_i32_const(inout em, 65535)
+        w_op(inout em, 0x71u8)
+    } else if k == types.TK_I8 {
+        w_i32_const(inout em, 24)
+        w_op(inout em, 0x74u8)
+        w_i32_const(inout em, 24)
+        w_op(inout em, 0x75u8)
+    } else if k == types.TK_I16 {
+        w_i32_const(inout em, 16)
+        w_op(inout em, 0x74u8)
+        w_i32_const(inout em, 16)
+        w_op(inout em, 0x75u8)
+    } else if k == types.TK_BOOL {
+        w_i32_const(inout em, 0)
+        w_op(inout em, 0x47u8)
+    }
+}
+
+fn emit_memcpy_const(inout em: WasmEmitter, dst_l: u32, src_l: u32, nbytes: u32) needs Alloc {
+    var off: u32 = 0u32
+    loop {
+        if (off + 8u32) > nbytes { break }
+        w_local_get(inout em, dst_l)
+        w_local_get(inout em, src_l)
+        w_mem_op(inout em, 0x29u8, 0u32, off)
+        w_mem_op(inout em, 0x37u8, 0u32, off)
+        off = off + 8u32
+    }
+    loop {
+        if (off + 4u32) > nbytes { break }
+        w_local_get(inout em, dst_l)
+        w_local_get(inout em, src_l)
+        w_mem_op(inout em, 0x28u8, 0u32, off)
+        w_mem_op(inout em, 0x36u8, 0u32, off)
+        off = off + 4u32
+    }
+    loop {
+        if off >= nbytes { break }
+        w_local_get(inout em, dst_l)
+        w_local_get(inout em, src_l)
+        w_mem_op(inout em, 0x2Du8, 0u32, off)
+        w_mem_op(inout em, 0x3Au8, 0u32, off)
+        off = off + 1u32
+    }
+}
+
+fn emit_memzero_const(inout em: WasmEmitter, dst_l: u32, nbytes: u32) needs Alloc {
+    var off: u32 = 0u32
+    loop {
+        if (off + 4u32) > nbytes { break }
+        w_local_get(inout em, dst_l)
+        w_i32_const(inout em, 0)
+        w_mem_op(inout em, 0x36u8, 0u32, off)
+        off = off + 4u32
+    }
+    loop {
+        if off >= nbytes { break }
+        w_local_get(inout em, dst_l)
+        w_i32_const(inout em, 0)
+        w_mem_op(inout em, 0x3Au8, 0u32, off)
+        off = off + 1u32
+    }
+}
+
+fn scan_addr_taken(inout em: WasmEmitter, in pool: ast.AstPool, in sr: sema.SemaResult, id: u32) {
+    if (id == ast.INVALID_NODE) or (usize.from(id) >= Vec.len(pool.kinds)) { return }
+    let idx = usize.from(id)
+    let k = pool.kinds[idx]
+    if k == ast.NODE_CALL_EXPR {
+        scan_addr_taken(inout em, pool, sr, pool.c[idx])
+        let s = pool.a[idx]
+        let c = pool.b[idx]
+        for i in 0u32..c {
+            let arg_node = pool.lists[usize.from(s + i)]
+            let arg_expr = pool.a[usize.from(arg_node)]
+            if ((pool.flags[usize.from(arg_node)] & ast.FLAG_INOUT) != 0u32) and (arg_expr != ast.INVALID_NODE) and
+                (pool.kinds[usize.from(arg_expr)] == ast.NODE_IDENT_EXPR) and
+                (sr.node_target_kinds[usize.from(arg_expr)] == sema.TGT_LOCAL) {
+                let lid = usize.from(sr.node_targets[usize.from(arg_expr)])
+                if lid < Vec.len(em.addr_taken) { em.addr_taken[lid] = 1u8 }
+            }
+            scan_addr_taken(inout em, pool, sr, arg_expr)
+        }
+        return
+    }
+    if (k == ast.NODE_BLOCK) or (k == ast.NODE_ARRAY_EXPR) or (k == ast.NODE_TUPLE_EXPR) {
+        let s = pool.a[idx]
+        let c = pool.b[idx]
+        for i in 0u32..c { scan_addr_taken(inout em, pool, sr, pool.lists[usize.from(s + i)]) }
+        return
+    }
+    if k == ast.NODE_STRUCT_LIT_EXPR {
+        scan_addr_taken(inout em, pool, sr, pool.c[idx])
+        let s = pool.a[idx]
+        let c = pool.b[idx]
+        for i in 0u32..c { scan_addr_taken(inout em, pool, sr, pool.a[usize.from(pool.lists[usize.from(s + i)])]) }
+        return
+    }
+    if (k == ast.NODE_LET_STMT) or (k == ast.NODE_IF_EXPR) or (k == ast.NODE_FOR_STMT) {
+        scan_addr_taken(inout em, pool, sr, pool.a[idx])
+        scan_addr_taken(inout em, pool, sr, pool.b[idx])
+        scan_addr_taken(inout em, pool, sr, pool.c[idx])
+        return
+    }
+    if (k == ast.NODE_VAR_STMT) or (k == ast.NODE_ASSIGN_STMT) or (k == ast.NODE_BINARY_EXPR) or
+        (k == ast.NODE_RANGE_EXPR) or (k == ast.NODE_INDEX_EXPR) {
+        scan_addr_taken(inout em, pool, sr, pool.a[idx])
+        scan_addr_taken(inout em, pool, sr, pool.b[idx])
+        return
+    }
+    if (k == ast.NODE_LOOP_EXPR) or (k == ast.NODE_RETURN_STMT) or (k == ast.NODE_EXPR_STMT) or
+        (k == ast.NODE_UNARY_EXPR) or (k == ast.NODE_MOVE_EXPR) or (k == ast.NODE_FIELD_EXPR) {
+        scan_addr_taken(inout em, pool, sr, pool.a[idx])
+    }
+}
+
+fn register_local(inout em: WasmEmitter, in sr: sema.SemaResult, lid: usize) needs Alloc {
+    if (lid == 0usize) or (lid >= Vec.len(sr.locals)) { return }
+    if (em.local_wasm_idx[lid] != INVALID_IDX) or (em.local_mem_off[lid] != INVALID_IDX) { return }
+    let ty = unwrap_distinct(sr.types, sr.locals[lid].ty)
+    if is_aggregate(sr.types, ty) or (em.addr_taken[lid] != 0u8) {
+        let sl = alloc_frame_slot(inout em, mem_type_size(sr.types, ty), mem_type_align(sr.types, ty))
+        em.local_mem_off[lid] = sl
+    } else {
+        let vt = wasm_val_type(sr.types, ty)
+        if vt != 0u8 {
+            let lidx = alloc_local(inout em, vt)
+            em.local_wasm_idx[lid] = lidx
+        }
+    }
+}
+
+fn collect_decls(inout em: WasmEmitter, in pool: ast.AstPool, in sr: sema.SemaResult, id: u32) needs Alloc {
+    if (id == ast.INVALID_NODE) or (usize.from(id) >= Vec.len(pool.kinds)) { return }
+    let idx = usize.from(id)
+    let k = pool.kinds[idx]
+    if k == ast.NODE_VAR_STMT {
+        register_local(inout em, sr, usize.from(sr.node_targets[idx]))
+        collect_decls(inout em, pool, sr, pool.b[idx])
+        return
+    }
+    if k == ast.NODE_LET_STMT {
+        let pat = pool.a[idx]
+        if (pat != ast.INVALID_NODE) and (pool.kinds[usize.from(pat)] == ast.NODE_PATTERN_PATH) and
+            (sr.node_target_kinds[usize.from(pat)] == sema.TGT_LOCAL) {
+            register_local(inout em, sr, usize.from(sr.node_targets[usize.from(pat)]))
+        }
+        collect_decls(inout em, pool, sr, pool.c[idx])
+        return
+    }
+    if k == ast.NODE_FOR_STMT {
+        let pat = pool.a[idx]
+        if (pat != ast.INVALID_NODE) and (pool.kinds[usize.from(pat)] == ast.NODE_PATTERN_PATH) and
+            (sr.node_target_kinds[usize.from(pat)] == sema.TGT_LOCAL) {
+            register_local(inout em, sr, usize.from(sr.node_targets[usize.from(pat)]))
+        }
+        collect_decls(inout em, pool, sr, pool.b[idx])
+        collect_decls(inout em, pool, sr, pool.c[idx])
+        return
+    }
+    if (k == ast.NODE_STRUCT_LIT_EXPR) or (k == ast.NODE_ARRAY_EXPR) {
+        let ty = unwrap_distinct(sr.types, sr.node_types[idx])
+        let sl = alloc_frame_slot(inout em, mem_type_size(sr.types, ty), mem_type_align(sr.types, ty))
+        em.expr_mem_off[idx] = sl
+    }
+    if k == ast.NODE_CALL_EXPR {
+        let ty = unwrap_distinct(sr.types, sr.node_types[idx])
+        if is_aggregate(sr.types, ty) {
+            let sl = alloc_frame_slot(inout em, mem_type_size(sr.types, ty), mem_type_align(sr.types, ty))
+            em.expr_mem_off[idx] = sl
+        }
+        collect_decls(inout em, pool, sr, pool.c[idx])
+        let s = pool.a[idx]
+        let c = pool.b[idx]
+        for i in 0u32..c { collect_decls(inout em, pool, sr, pool.a[usize.from(pool.lists[usize.from(s + i)])]) }
+        return
+    }
+    if (k == ast.NODE_BLOCK) or (k == ast.NODE_ARRAY_EXPR) or (k == ast.NODE_TUPLE_EXPR) {
+        let s = pool.a[idx]
+        let c = pool.b[idx]
+        for i in 0u32..c { collect_decls(inout em, pool, sr, pool.lists[usize.from(s + i)]) }
+        return
+    }
+    if k == ast.NODE_STRUCT_LIT_EXPR {
+        collect_decls(inout em, pool, sr, pool.c[idx])
+        let s = pool.a[idx]
+        let c = pool.b[idx]
+        for i in 0u32..c { collect_decls(inout em, pool, sr, pool.a[usize.from(pool.lists[usize.from(s + i)])]) }
+        return
+    }
+    if k == ast.NODE_IF_EXPR {
+        collect_decls(inout em, pool, sr, pool.a[idx])
+        collect_decls(inout em, pool, sr, pool.b[idx])
+        collect_decls(inout em, pool, sr, pool.c[idx])
+        return
+    }
+    if (k == ast.NODE_ASSIGN_STMT) or (k == ast.NODE_BINARY_EXPR) or (k == ast.NODE_RANGE_EXPR) or (k == ast.NODE_INDEX_EXPR) {
+        collect_decls(inout em, pool, sr, pool.a[idx])
+        collect_decls(inout em, pool, sr, pool.b[idx])
+        return
+    }
+    if (k == ast.NODE_LOOP_EXPR) or (k == ast.NODE_RETURN_STMT) or (k == ast.NODE_EXPR_STMT) or
+        (k == ast.NODE_UNARY_EXPR) or (k == ast.NODE_MOVE_EXPR) or (k == ast.NODE_FIELD_EXPR) {
+        collect_decls(inout em, pool, sr, pool.a[idx])
+    }
+}
+
+fn emit_restore_sp(inout em: WasmEmitter) needs Alloc {
+    let fb = em.frame_bytes
+    if fb > 0u32 {
+        let fp = em.fp_local
+        w_local_get(inout em, fp)
+        w_i32_const(inout em, i32.trunc(fb))
+        w_op(inout em, 0x6Au8)
+        w_global_set(inout em, 0u32)
+    }
+}
+
+fn emit_addr(
+    inout em: WasmEmitter,
+    in pool: ast.AstPool,
+    in sr: sema.SemaResult,
+    in strings: intern.StringInterner,
+    id: u32,
+    inout diags: diag.DiagBag,
+) -> bool needs Alloc {
+    let idx = usize.from(id)
+    let k = pool.kinds[idx]
+    if (k == ast.NODE_IDENT_EXPR) and (sr.node_target_kinds[idx] == sema.TGT_LOCAL) {
+        let lid = usize.from(sr.node_targets[idx])
+        let moff = em.local_mem_off[lid]
+        if moff != INVALID_IDX {
+            let fp = em.fp_local
+            w_local_get(inout em, fp)
+            if moff > 0u32 {
+                w_i32_const(inout em, i32.trunc(moff))
+                w_op(inout em, 0x6Au8)
+            }
+            return true
+        }
+        let lidx = em.local_wasm_idx[lid]
+        if (lidx != INVALID_IDX) and (em.local_is_ptr_param[lid] != 0u8) {
+            w_local_get(inout em, lidx)
+            return true
+        }
+        em.failed = true
+        diag.error(inout diags, "E_EMIT_WASM32", ast.span_of(pool, id), "cannot take memory address of scalar local")
+        return false
+    }
+    if k == ast.NODE_FIELD_EXPR {
+        let base = pool.a[idx]
+        let bty = unwrap_distinct(sr.types, sr.node_types[usize.from(base)])
+        if types.kind_of(sr.types, bty) != types.TK_STRUCT {
+            em.failed = true
+            diag.error(inout diags, "E_EMIT_WASM32", ast.span_of(pool, id), "unsupported field address in wasm32")
+            return false
+        }
+        if !emit_addr(inout em, pool, sr, strings, base, inout diags) { return false }
+        let sp = usize.from(types.payload_of(sr.types, bty))
+        let sl = compute_struct_layout(sr.types, bty)
+        let fname = pool.names[idx]
+        let nf = Vec.len(sr.types.structs[sp].fields)
+        for fi in 0usize..nf {
+            if sr.types.structs[sp].fields[fi].name == fname {
+                let off = sl.field_offsets[fi]
+                if off > 0u32 {
+                    w_i32_const(inout em, i32.trunc(off))
+                    w_op(inout em, 0x6Au8)
+                }
+                return true
+            }
+        }
+        em.failed = true
+        diag.error(inout diags, "E_EMIT_WASM32", ast.span_of(pool, id), "field not found in wasm32 struct")
+        return false
+    }
+    if k == ast.NODE_INDEX_EXPR {
+        let base = pool.a[idx]
+        let idx_node = pool.b[idx]
+        let bty = unwrap_distinct(sr.types, sr.node_types[usize.from(base)])
+        if types.kind_of(sr.types, bty) != types.TK_ARRAY {
+            em.failed = true
+            diag.error(inout diags, "E_EMIT_WASM32", ast.span_of(pool, id), "unsupported index base in wasm32")
+            return false
+        }
+        let ai = sr.types.arrays[usize.from(types.payload_of(sr.types, bty))]
+        if !emit_addr(inout em, pool, sr, strings, base, inout diags) { return false }
+        if !emit_expr(inout em, pool, sr, strings, idx_node, true, inout diags) { return false }
+        let idx_l = alloc_local(inout em, VAL_I32)
+        if wasm_val_type(sr.types, sr.node_types[usize.from(idx_node)]) == VAL_I64 {
+            let idx64 = alloc_local(inout em, VAL_I64)
+            w_local_tee(inout em, idx64)
+            w_i64_const(inout em, bitcast.[i64](ai.length))
+            w_op(inout em, 0x5Au8)
+            w_op(inout em, 0x04u8)
+            w_op(inout em, BLOCK_VOID)
+            w_op(inout em, 0x00u8)
+            w_op(inout em, 0x0Bu8)
+            w_local_get(inout em, idx64)
+            w_op(inout em, 0xA7u8)
+            w_local_set(inout em, idx_l)
+        } else {
+            w_local_tee(inout em, idx_l)
+            w_i32_const(inout em, bitcast.[i32](u32.trunc(ai.length)))
+            w_op(inout em, 0x4Fu8)
+            w_op(inout em, 0x04u8)
+            w_op(inout em, BLOCK_VOID)
+            w_op(inout em, 0x00u8)
+            w_op(inout em, 0x0Bu8)
+        }
+        w_local_get(inout em, idx_l)
+        let esz = mem_type_size(sr.types, ai.elem)
+        if esz != 1u32 {
+            w_i32_const(inout em, i32.trunc(esz))
+            w_op(inout em, 0x6Cu8)
+        }
+        w_op(inout em, 0x6Au8)
+        return true
+    }
+    if is_aggregate(sr.types, sr.node_types[idx]) {
+        return emit_expr(inout em, pool, sr, strings, id, true, inout diags)
+    }
+    em.failed = true
+    diag.error(inout diags, "E_EMIT_WASM32", ast.span_of(pool, id), "unsupported address expr in wasm32")
+    false
+}
+
+fn emit_init_local(
+    inout em: WasmEmitter,
+    in pool: ast.AstPool,
+    in sr: sema.SemaResult,
+    in strings: intern.StringInterner,
+    lid: usize,
+    init: u32,
+    inout diags: diag.DiagBag,
+) -> bool needs Alloc {
+    let ty = unwrap_distinct(sr.types, sr.locals[lid].ty)
+    let moff = em.local_mem_off[lid]
+    if is_aggregate(sr.types, ty) {
+        let dst_t = alloc_local(inout em, VAL_I32)
+        let src_t = alloc_local(inout em, VAL_I32)
+        let fp = em.fp_local
+        w_local_get(inout em, fp)
+        if moff > 0u32 {
+            w_i32_const(inout em, i32.trunc(moff))
+            w_op(inout em, 0x6Au8)
+        }
+        w_local_set(inout em, dst_t)
+        if !emit_expr(inout em, pool, sr, strings, init, true, inout diags) { return false }
+        w_local_set(inout em, src_t)
+        emit_memcpy_const(inout em, dst_t, src_t, mem_type_size(sr.types, ty))
+        return true
+    }
+    if moff != INVALID_IDX {
+        let fp = em.fp_local
+        w_local_get(inout em, fp)
+        if moff > 0u32 {
+            w_i32_const(inout em, i32.trunc(moff))
+            w_op(inout em, 0x6Au8)
+        }
+        if !emit_expr(inout em, pool, sr, strings, init, true, inout diags) { return false }
+        return emit_store_typed(inout em, sr.types, ast.span_of(pool, init), ty, 0u32, inout diags)
+    }
+    let widx = em.local_wasm_idx[lid]
+    if widx == INVALID_IDX {
+        em.failed = true
+        diag.error(inout diags, "E_EMIT_WASM32", ast.span_of(pool, init), "unsupported local type in wasm32")
+        return false
+    }
+    if !emit_expr(inout em, pool, sr, strings, init, true, inout diags) { return false }
+    w_local_set(inout em, widx)
+    true
+}
+
+fn emit_stmt(
+    inout em: WasmEmitter,
+    in pool: ast.AstPool,
+    in sr: sema.SemaResult,
+    in strings: intern.StringInterner,
+    st: u32,
+    want_val: bool,
+    inout diags: diag.DiagBag,
+) -> bool needs Alloc {
+    if st == ast.INVALID_NODE { return true }
+    let idx = usize.from(st)
+    let k = pool.kinds[idx]
+    if k == ast.NODE_LET_STMT {
+        let pat = pool.a[idx]
+        let init = pool.c[idx]
+        if pool.kinds[usize.from(pat)] == ast.NODE_PATTERN_WILD {
+            return emit_expr(inout em, pool, sr, strings, init, false, inout diags)
+        }
+        if (pool.kinds[usize.from(pat)] != ast.NODE_PATTERN_PATH) or (sr.node_target_kinds[usize.from(pat)] != sema.TGT_LOCAL) {
+            em.failed = true
+            diag.error(inout diags, "E_EMIT_WASM32", ast.span_of(pool, st), "unsupported let pattern in wasm32")
+            return false
+        }
+        return emit_init_local(inout em, pool, sr, strings, usize.from(sr.node_targets[usize.from(pat)]), init, inout diags)
+    }
+    if k == ast.NODE_VAR_STMT {
+        return emit_init_local(inout em, pool, sr, strings, usize.from(sr.node_targets[idx]), pool.b[idx], inout diags)
+    }
+    if k == ast.NODE_ASSIGN_STMT {
+        let lhs = pool.a[idx]
+        let rhs = pool.b[idx]
+        let lhs_ty = unwrap_distinct(sr.types, sr.node_types[usize.from(lhs)])
+        if (pool.kinds[usize.from(lhs)] == ast.NODE_IDENT_EXPR) and (sr.node_target_kinds[usize.from(lhs)] == sema.TGT_LOCAL) {
+            let lid = usize.from(sr.node_targets[usize.from(lhs)])
+            let widx = em.local_wasm_idx[lid]
+            if (widx != INVALID_IDX) and (em.local_is_ptr_param[lid] == 0u8) {
+                if !emit_expr(inout em, pool, sr, strings, rhs, true, inout diags) { return false }
+                w_local_set(inout em, widx)
+                return true
+            }
+        }
+        if is_aggregate(sr.types, lhs_ty) {
+            let dst_t = alloc_local(inout em, VAL_I32)
+            let src_t = alloc_local(inout em, VAL_I32)
+            if !emit_addr(inout em, pool, sr, strings, lhs, inout diags) { return false }
+            w_local_set(inout em, dst_t)
+            if !emit_expr(inout em, pool, sr, strings, rhs, true, inout diags) { return false }
+            w_local_set(inout em, src_t)
+            emit_memcpy_const(inout em, dst_t, src_t, mem_type_size(sr.types, lhs_ty))
+            return true
+        }
+        if !emit_addr(inout em, pool, sr, strings, lhs, inout diags) { return false }
+        if !emit_expr(inout em, pool, sr, strings, rhs, true, inout diags) { return false }
+        return emit_store_typed(inout em, sr.types, ast.span_of(pool, st), lhs_ty, 0u32, inout diags)
+    }
+    if k == ast.NODE_RETURN_STMT {
+        let val = pool.a[idx]
+        if em.has_sret {
+            if val != ast.INVALID_NODE {
+                let src_t = alloc_local(inout em, VAL_I32)
+                if !emit_expr(inout em, pool, sr, strings, val, true, inout diags) { return false }
+                w_local_set(inout em, src_t)
+                let rsz = mem_type_size(sr.types, em.cur_ret_ty)
+                emit_memcpy_const(inout em, 0u32, src_t, rsz)
+            }
+            emit_restore_sp(inout em)
+            w_op(inout em, 0x0Fu8)
+            return true
+        }
+        if (val != ast.INVALID_NODE) and (!is_unit_or_never(sr.types, em.cur_ret_ty)) {
+            if !emit_expr(inout em, pool, sr, strings, val, true, inout diags) { return false }
+            if em.frame_bytes > 0u32 {
+                let rt_l = em.ret_tmp_local
+                w_local_set(inout em, rt_l)
+                emit_restore_sp(inout em)
+                w_local_get(inout em, rt_l)
+            }
+        } else {
+            if val != ast.INVALID_NODE {
+                if !emit_expr(inout em, pool, sr, strings, val, false, inout diags) { return false }
+            }
+            emit_restore_sp(inout em)
+        }
+        w_op(inout em, 0x0Fu8)
+        return true
+    }
+    if k == ast.NODE_BREAK_STMT {
+        let ln = Vec.len(em.loops)
+        if ln == 0usize {
+            em.failed = true
+            diag.error(inout diags, "E_EMIT_WASM32", ast.span_of(pool, st), "break outside loop")
+            return false
+        }
+        let lbl = pool.names[idx]
+        var target_d = em.loops[ln - 1usize].break_depth
+        if lbl != intern.INVALID_SYM {
+            var li = ln
+            loop {
+                if li == 0usize { break }
+                li = li - 1usize
+                if em.loops[li].label == lbl {
+                    target_d = em.loops[li].break_depth
+                    break
+                }
+            }
+        }
+        let rel_d = u64.from(em.block_depth - target_d)
+        w_op_uleb(inout em, 0x0Cu8, rel_d)
+        return true
+    }
+    if k == ast.NODE_CONTINUE_STMT {
+        let ln = Vec.len(em.loops)
+        if ln == 0usize {
+            em.failed = true
+            diag.error(inout diags, "E_EMIT_WASM32", ast.span_of(pool, st), "continue outside loop")
+            return false
+        }
+        let lbl = pool.names[idx]
+        var target_d = em.loops[ln - 1usize].cont_depth
+        if lbl != intern.INVALID_SYM {
+            var li = ln
+            loop {
+                if li == 0usize { break }
+                li = li - 1usize
+                if em.loops[li].label == lbl {
+                    target_d = em.loops[li].cont_depth
+                    break
+                }
+            }
+        }
+        let rel_d = u64.from(em.block_depth - target_d)
+        w_op_uleb(inout em, 0x0Cu8, rel_d)
+        return true
+    }
+    if k == ast.NODE_FOR_STMT {
+        let pat = pool.a[idx]
+        let iter = pool.b[idx]
+        let body = pool.c[idx]
+        if (iter == ast.INVALID_NODE) or (pool.kinds[usize.from(iter)] != ast.NODE_RANGE_EXPR) {
+            em.failed = true
+            diag.error(inout diags, "E_EMIT_WASM32", ast.span_of(pool, st), "wasm32 for loop requires a range expression")
+            return false
+        }
+        let inc = (pool.flags[usize.from(iter)] & ast.FLAG_INCLUSIVE) != 0u32
+        let elem_ty = unwrap_distinct(sr.types, sr.node_types[usize.from(iter)])
+        let vt = wasm_val_type(sr.types, elem_ty)
+        if vt == 0u8 {
+            em.failed = true
+            diag.error(inout diags, "E_EMIT_WASM32", ast.span_of(pool, st), "unsupported for-loop range element type in wasm32")
+            return false
+        }
+        let is64 = vt == VAL_I64
+        let sgn = types.is_signed_int(sr.types, elem_ty)
+        let cur_l = alloc_local(inout em, vt)
+        let end_l = alloc_local(inout em, vt)
+        if !emit_expr(inout em, pool, sr, strings, pool.a[usize.from(iter)], true, inout diags) { return false }
+        w_local_set(inout em, cur_l)
+        if !emit_expr(inout em, pool, sr, strings, pool.b[usize.from(iter)], true, inout diags) { return false }
+        w_local_set(inout em, end_l)
+
+        var loop_lid: usize = 0usize
+        if (pat != ast.INVALID_NODE) and (pool.kinds[usize.from(pat)] != ast.NODE_PATTERN_WILD) {
+            if (pool.kinds[usize.from(pat)] != ast.NODE_PATTERN_PATH) or (sr.node_target_kinds[usize.from(pat)] != sema.TGT_LOCAL) {
+                em.failed = true
+                diag.error(inout diags, "E_EMIT_WASM32", ast.span_of(pool, st), "unsupported for-loop pattern in wasm32")
+                return false
+            }
+            loop_lid = usize.from(sr.node_targets[usize.from(pat)])
+        }
+
+        w_op(inout em, 0x02u8)
+        w_op(inout em, BLOCK_VOID)
+        em.block_depth = em.block_depth + 1u32
+        let brk_d = em.block_depth
+
+        w_op(inout em, 0x03u8)
+        w_op(inout em, BLOCK_VOID)
+        em.block_depth = em.block_depth + 1u32
+
+        w_local_get(inout em, cur_l)
+        w_local_get(inout em, end_l)
+        if is64 {
+            let cmp_op: u8 = if inc { if sgn { 0x55u8 } else { 0x56u8 } } else { if sgn { 0x59u8 } else { 0x5Au8 } }
+            w_op(inout em, cmp_op)
+        } else {
+            let cmp_op: u8 = if inc { if sgn { 0x4Au8 } else { 0x4Bu8 } } else { if sgn { 0x4Eu8 } else { 0x4Fu8 } }
+            w_op(inout em, cmp_op)
+        }
+        w_op_uleb(inout em, 0x0Du8, 1u64)
+
+        if loop_lid != 0usize {
+            let moff = em.local_mem_off[loop_lid]
+            if moff != INVALID_IDX {
+                let fp_for = em.fp_local
+                w_local_get(inout em, fp_for)
+                if moff > 0u32 {
+                    w_i32_const(inout em, i32.trunc(moff))
+                    w_op(inout em, 0x6Au8)
+                }
+                w_local_get(inout em, cur_l)
+                if !emit_store_typed(inout em, sr.types, ast.span_of(pool, st), elem_ty, 0u32, inout diags) { return false }
+            } else {
+                let user_l = em.local_wasm_idx[loop_lid]
+                if user_l == INVALID_IDX {
+                    em.failed = true
+                    diag.error(inout diags, "E_EMIT_WASM32", ast.span_of(pool, st), "unknown for-loop variable in wasm32")
+                    return false
+                }
+                w_local_get(inout em, cur_l)
+                w_local_set(inout em, user_l)
+            }
+        }
+
+        w_op(inout em, 0x02u8)
+        w_op(inout em, BLOCK_VOID)
+        em.block_depth = em.block_depth + 1u32
+        let cont_d = em.block_depth
+
+        Vec.push(inout em.loops, WasmLoopInfo.{ label: pool.names[idx], break_depth: brk_d, cont_depth: cont_d })
+        let ok = emit_expr(inout em, pool, sr, strings, body, false, inout diags)
+        let _ = Vec.pop(inout em.loops)
+        if !ok { return false }
+
+        w_op(inout em, 0x0Bu8)
+        em.block_depth = em.block_depth - 1u32
+
+        if inc {
+            w_local_get(inout em, cur_l)
+            w_local_get(inout em, end_l)
+            w_op(inout em, if is64 { 0x51u8 } else { 0x46u8 })
+            w_op_uleb(inout em, 0x0Du8, 1u64)
+        }
+        w_local_get(inout em, cur_l)
+        if is64 {
+            w_i64_const(inout em, 1i64)
+            w_op(inout em, 0x7Cu8)
+        }
+        else {
+            w_i32_const(inout em, 1)
+            w_op(inout em, 0x6Au8)
+        }
+        w_local_set(inout em, cur_l)
+        w_op_uleb(inout em, 0x0Cu8, 0u64)
+
+        w_op(inout em, 0x0Bu8)
+        em.block_depth = em.block_depth - 1u32
+        w_op(inout em, 0x0Bu8)
+        em.block_depth = em.block_depth - 1u32
+        return true
+    }
+    if k == ast.NODE_EXPR_STMT {
+        return emit_expr(inout em, pool, sr, strings, pool.a[idx], want_val, inout diags)
+    }
+    em.failed = true
+    diag.error(inout diags, "E_EMIT_WASM32", ast.span_of(pool, st), "unsupported statement in wasm32")
+    false
+}
+
+fn emit_block(
+    inout em: WasmEmitter,
+    in pool: ast.AstPool,
+    in sr: sema.SemaResult,
+    in strings: intern.StringInterner,
+    id: u32,
+    want_val: bool,
+    inout diags: diag.DiagBag,
+) -> bool needs Alloc {
+    let idx = usize.from(id)
+    let s = pool.a[idx]
+    let c = pool.b[idx]
+    for i in 0u32..c {
+        let st = pool.lists[usize.from(s + i)]
+        let is_last = (i + 1u32) == c
+        if !emit_stmt(inout em, pool, sr, strings, st, want_val and is_last, inout diags) { return false }
+    }
+    true
+}
+
+fn emit_expr(
+    inout em: WasmEmitter,
+    in pool: ast.AstPool,
+    in sr: sema.SemaResult,
+    in strings: intern.StringInterner,
+    id: u32,
+    want_val: bool,
+    inout diags: diag.DiagBag,
+) -> bool needs Alloc {
+    if id == ast.INVALID_NODE { return true }
+    let idx = usize.from(id)
+    let k = pool.kinds[idx]
+    let ty = unwrap_distinct(sr.types, sr.node_types[idx])
+    let produces_val = !is_unit_or_never(sr.types, ty)
+
+    if k == ast.NODE_BLOCK { return emit_block(inout em, pool, sr, strings, id, want_val, inout diags) }
+    if k == ast.NODE_MOVE_EXPR { return emit_expr(inout em, pool, sr, strings, pool.a[idx], want_val, inout diags) }
+    if k == ast.NODE_IF_EXPR {
+        if !emit_expr(inout em, pool, sr, strings, pool.a[idx], true, inout diags) { return false }
+        let has_else = pool.c[idx] != ast.INVALID_NODE
+        let has_val = want_val and has_else and produces_val
+        let bt: u8 = if has_val {
+            if is_aggregate(sr.types, ty) { VAL_I32 } else { wasm_val_type(sr.types, ty) }
+        } else {
+            BLOCK_VOID
+        }
+        w_op(inout em, 0x04u8)
+        w_op(inout em, bt)
+        em.block_depth = em.block_depth + 1u32
+        if !emit_expr(inout em, pool, sr, strings, pool.b[idx], has_val, inout diags) { return false }
+        if has_else {
+            w_op(inout em, 0x05u8)
+            if !emit_expr(inout em, pool, sr, strings, pool.c[idx], has_val, inout diags) { return false }
+        }
+        w_op(inout em, 0x0Bu8)
+        em.block_depth = em.block_depth - 1u32
+        if types.kind_of(sr.types, ty) == types.TK_NEVER {
+            w_op(inout em, 0x00u8)
+        }
+        return true
+    }
+    if k == ast.NODE_LOOP_EXPR {
+        w_op(inout em, 0x02u8)
+        w_op(inout em, BLOCK_VOID)
+        em.block_depth = em.block_depth + 1u32
+        let brk_d = em.block_depth
+        w_op(inout em, 0x03u8)
+        w_op(inout em, BLOCK_VOID)
+        em.block_depth = em.block_depth + 1u32
+        let cont_d = em.block_depth
+        Vec.push(inout em.loops, WasmLoopInfo.{ label: pool.names[idx], break_depth: brk_d, cont_depth: cont_d })
+        let ok = emit_expr(inout em, pool, sr, strings, pool.a[idx], false, inout diags)
+        let _ = Vec.pop(inout em.loops)
+        if !ok { return false }
+        w_op_uleb(inout em, 0x0Cu8, 0u64)
+        w_op(inout em, 0x0Bu8)
+        em.block_depth = em.block_depth - 1u32
+        w_op(inout em, 0x0Bu8)
+        em.block_depth = em.block_depth - 1u32
+        if types.kind_of(sr.types, ty) == types.TK_NEVER {
+            w_op(inout em, 0x00u8)
+        }
+        return true
+    }
+
+    var ok = false
+    if k == ast.NODE_LITERAL_EXPR {
+        let tk = u8.trunc(pool.c[idx])
+        let raw = intern.get(strings, pool.names[idx])
+        if tk == token.TOK_KW_TRUE {
+            w_i32_const(inout em, 1)
+            ok = true
+        }
+        else if tk == token.TOK_KW_FALSE {
+            w_i32_const(inout em, 0)
+            ok = true
+        }
+        else if tk == token.TOK_INT_LIT {
+            let v = parse_u64_lit(raw)
+            if wasm_val_type(sr.types, ty) == VAL_I64 { w_i64_const(inout em, bitcast.[i64](v)) }
+            else { w_i32_const(inout em, bitcast.[i32](u32.trunc(v))) }
+            ok = true
+        } else if tk == token.TOK_FLOAT_LIT {
+            let dv = os.parse_f64(raw)
+            if types.kind_of(sr.types, ty) == types.TK_F32 {
+                w_op(inout em, 0x43u8)
+                write_f32_le(inout em.code, f32.trunc(dv))
+            } else {
+                w_op(inout em, 0x44u8)
+                write_f64_le(inout em.code, dv)
+            }
+            ok = true
+        } else if tk == token.TOK_STRING_LIT {
+            em.failed = true
+            diag.error(inout diags, "E_EMIT_WASM32", ast.span_of(pool, id), "string literals are not supported in wasm32")
+            return false
+        }
+    } else if k == ast.NODE_IDENT_EXPR {
+        let tk = sr.node_target_kinds[idx]
+        let tgt = sr.node_targets[idx]
+        if tk == sema.TGT_LOCAL {
+            let lid = usize.from(tgt)
+            if is_aggregate(sr.types, ty) {
+                ok = emit_addr(inout em, pool, sr, strings, id, inout diags)
+            } else if em.local_mem_off[lid] != INVALID_IDX {
+                ok = emit_addr(inout em, pool, sr, strings, id, inout diags)
+                if ok { ok = emit_load_typed(inout em, sr.types, ast.span_of(pool, id), ty, 0u32, inout diags) }
+            } else {
+                let widx = em.local_wasm_idx[lid]
+                if widx == INVALID_IDX {
+                    em.failed = true
+                    diag.error(inout diags, "E_EMIT_WASM32", ast.span_of(pool, id), "unknown local in wasm32")
+                    return false
+                }
+                w_local_get(inout em, widx)
+                if em.local_is_ptr_param[lid] != 0u8 {
+                    ok = emit_load_typed(inout em, sr.types, ast.span_of(pool, id), ty, 0u32, inout diags)
+                } else {
+                    ok = true
+                }
+            }
+        } else if tk == sema.TGT_CONST {
+            let cv = sr.const_vals[usize.from(sr.consts[usize.from(tgt)].val_idx)]
+            if cv.kind == sema.CV_BOOL { w_i32_const(inout em, if cv.bool_val { 1 } else {
+                0 })
+                ok = true
+            }
+            else if cv.kind == sema.CV_SIGNED {
+                if wasm_val_type(sr.types, ty) == VAL_I64 { w_i64_const(inout em, cv.signed_val) }
+                else { w_i32_const(inout em, i32.trunc(cv.signed_val)) }
+                ok = true
+            } else if cv.kind == sema.CV_UNSIGNED {
+                if wasm_val_type(sr.types, ty) == VAL_I64 { w_i64_const(inout em, bitcast.[i64](cv.unsigned_val)) }
+                else { w_i32_const(inout em, bitcast.[i32](u32.trunc(cv.unsigned_val))) }
+                ok = true
+            } else if cv.kind == sema.CV_FLOAT {
+                if types.kind_of(sr.types, ty) == types.TK_F32 {
+                    w_op(inout em, 0x43u8)
+                    write_f32_le(inout em.code, f32.trunc(cv.float_val))
+                }
+                else {
+                    w_op(inout em, 0x44u8)
+                    write_f64_le(inout em.code, cv.float_val)
+                }
+                ok = true
+            }
+        } else if tk == sema.TGT_CONST_PARAM {
+            w_i32_const(inout em, i32.trunc(sr.const_param_values[usize.from(tgt)]))
+            ok = true
+        }
+    } else if k == ast.NODE_UNARY_EXPR {
+        let op = u8.trunc(pool.c[idx])
+        let inner = pool.a[idx]
+        if (op == token.TOK_MINUS) and (inner != ast.INVALID_NODE) and (pool.kinds[usize.from(inner)] == ast.NODE_LITERAL_EXPR) and
+            (u8.trunc(pool.c[usize.from(inner)]) == token.TOK_INT_LIT) and types.is_signed_int(sr.types, ty) {
+            let mag = parse_u64_lit(intern.get(strings, pool.names[usize.from(inner)]))
+            if wasm_val_type(sr.types, ty) == VAL_I64 { w_i64_const(inout em, bitcast.[i64](0u64 -% mag)) }
+            else { w_i32_const(inout em, bitcast.[i32](u32.trunc(0u64 -% mag))) }
+            ok = true
+        } else if op == token.TOK_MINUS {
+            if is_float(sr.types, ty) {
+                ok = emit_expr(inout em, pool, sr, strings, inner, true, inout diags)
+                if ok { w_op(inout em, if types.kind_of(sr.types, ty) == types.TK_F32 { 0x8Cu8 } else { 0x9Au8 }) }
+            } else if wasm_val_type(sr.types, ty) == VAL_I64 {
+                ok = emit_expr(inout em, pool, sr, strings, inner, true, inout diags)
+                if ok {
+                    let vloc = alloc_local(inout em, VAL_I64)
+                    w_local_tee(inout em, vloc)
+                    if types.is_signed_int(sr.types, ty) {
+                        w_i64_const(inout em, bitcast.[i64](0x8000000000000000u64))
+                        w_op(inout em, 0x51u8) // i64.eq
+                        w_op(inout em, 0x04u8)
+                        w_op(inout em, BLOCK_VOID)
+                        w_op(inout em, 0x00u8)
+                        w_op(inout em, 0x0Bu8)
+                    } else {
+                        w_op(inout em, 0x1Au8)
+                    }
+                    w_i64_const(inout em, 0i64)
+                    w_local_get(inout em, vloc)
+                    w_op(inout em, 0x7Du8)
+                }
+            } else {
+                ok = emit_expr(inout em, pool, sr, strings, inner, true, inout diags)
+                if ok {
+                    let vloc = alloc_local(inout em, VAL_I32)
+                    w_local_tee(inout em, vloc)
+                    if types.is_signed_int(sr.types, ty) {
+                        let dk = types.kind_of(sr.types, unwrap_distinct(sr.types, ty))
+                        var min_v: i32 = bitcast.[i32](0x80000000u32)
+                        if dk == types.TK_I8 { min_v = -128 }
+                        else if dk == types.TK_I16 { min_v = -32768 }
+                        w_i32_const(inout em, min_v)
+                        w_op(inout em, 0x46u8) // i32.eq
+                        w_op(inout em, 0x04u8)
+                        w_op(inout em, BLOCK_VOID)
+                        w_op(inout em, 0x00u8)
+                        w_op(inout em, 0x0Bu8)
+                    } else {
+                        w_op(inout em, 0x1Au8)
+                    }
+                    w_i32_const(inout em, 0)
+                    w_local_get(inout em, vloc)
+                    w_op(inout em, 0x6Bu8)
+                    emit_narrow(inout em, sr.types, ty)
+                }
+            }
+        } else if op == token.TOK_BANG {
+            ok = emit_expr(inout em, pool, sr, strings, inner, true, inout diags)
+            if ok { w_op(inout em, 0x45u8) }
+        } else if op == token.TOK_TILDE {
+            ok = emit_expr(inout em, pool, sr, strings, inner, true, inout diags)
+            if ok {
+                if wasm_val_type(sr.types, ty) == VAL_I64 {
+                    w_i64_const(inout em, -1i64)
+                    w_op(inout em, 0x85u8)
+                }
+                else {
+                    w_i32_const(inout em, -1)
+                    w_op(inout em, 0x73u8)
+                    emit_narrow(inout em, sr.types, ty)
+                }
+            }
+        }
+    } else if k == ast.NODE_BINARY_EXPR {
+        ok = emit_binary(inout em, pool, sr, strings, id, ty, inout diags)
+    } else if k == ast.NODE_CALL_EXPR {
+        ok = emit_call(inout em, pool, sr, strings, id, ty, inout diags)
+    } else if (k == ast.NODE_FIELD_EXPR) or (k == ast.NODE_INDEX_EXPR) {
+        ok = emit_addr(inout em, pool, sr, strings, id, inout diags)
+        if ok and (!is_aggregate(sr.types, ty)) {
+            ok = emit_load_typed(inout em, sr.types, ast.span_of(pool, id), ty, 0u32, inout diags)
+        }
+    } else if k == ast.NODE_STRUCT_LIT_EXPR {
+        if types.kind_of(sr.types, ty) != types.TK_STRUCT {
+            em.failed = true
+            diag.error(inout diags, "E_EMIT_WASM32", ast.span_of(pool, id), "unsupported struct literal type in wasm32")
+            return false
+        }
+        let base_t = alloc_local(inout em, VAL_I32)
+        let off = em.expr_mem_off[idx]
+        let fp_lit = em.fp_local
+        w_local_get(inout em, fp_lit)
+        if off > 0u32 {
+            w_i32_const(inout em, i32.trunc(off))
+            w_op(inout em, 0x6Au8)
+        }
+        w_local_set(inout em, base_t)
+        emit_memzero_const(inout em, base_t, mem_type_size(sr.types, ty))
+        let sp = usize.from(types.payload_of(sr.types, ty))
+        let sl = compute_struct_layout(sr.types, ty)
+        let s = pool.a[idx]
+        let c = pool.b[idx]
+        let nf = Vec.len(sr.types.structs[sp].fields)
+        ok = true
+        for i in 0u32..c {
+            let fi_node = pool.lists[usize.from(s + i)]
+            let fname = pool.names[usize.from(fi_node)]
+            let fval = pool.a[usize.from(fi_node)]
+            for fk in 0usize..nf {
+                if sr.types.structs[sp].fields[fk].name == fname {
+                    let foff = sl.field_offsets[fk]
+                    let fty = sr.types.structs[sp].fields[fk].ty
+                    if is_aggregate(sr.types, fty) {
+                        let dst_t = alloc_local(inout em, VAL_I32)
+                        let src_t = alloc_local(inout em, VAL_I32)
+                        w_local_get(inout em, base_t)
+                        if foff > 0u32 {
+                            w_i32_const(inout em, i32.trunc(foff))
+                            w_op(inout em, 0x6Au8)
+                        }
+                        w_local_set(inout em, dst_t)
+                        if !emit_expr(inout em, pool, sr, strings, fval, true, inout diags) { return false }
+                        w_local_set(inout em, src_t)
+                        emit_memcpy_const(inout em, dst_t, src_t, mem_type_size(sr.types, fty))
+                    } else {
+                        w_local_get(inout em, base_t)
+                        if !emit_expr(inout em, pool, sr, strings, fval, true, inout diags) { return false }
+                        if !emit_store_typed(inout em, sr.types, ast.span_of(pool, fi_node), fty, foff, inout diags) { return false }
+                    }
+                    break
+                }
+            }
+        }
+        w_local_get(inout em, base_t)
+    } else if k == ast.NODE_ARRAY_EXPR {
+        let base_t = alloc_local(inout em, VAL_I32)
+        let off = em.expr_mem_off[idx]
+        let fp_lit = em.fp_local
+        w_local_get(inout em, fp_lit)
+        if off > 0u32 {
+            w_i32_const(inout em, i32.trunc(off))
+            w_op(inout em, 0x6Au8)
+        }
+        w_local_set(inout em, base_t)
+        let ai = sr.types.arrays[usize.from(types.payload_of(sr.types, ty))]
+        let esz = mem_type_size(sr.types, ai.elem)
+        let s = pool.a[idx]
+        let c = pool.b[idx]
+        ok = true
+        for i in 0u32..c {
+            let e = pool.lists[usize.from(s + i)]
+            let eoff = i * esz
+            if is_aggregate(sr.types, ai.elem) {
+                let dst_t = alloc_local(inout em, VAL_I32)
+                let src_t = alloc_local(inout em, VAL_I32)
+                w_local_get(inout em, base_t)
+                if eoff > 0u32 {
+                    w_i32_const(inout em, i32.trunc(eoff))
+                    w_op(inout em, 0x6Au8)
+                }
+                w_local_set(inout em, dst_t)
+                if !emit_expr(inout em, pool, sr, strings, e, true, inout diags) { return false }
+                w_local_set(inout em, src_t)
+                emit_memcpy_const(inout em, dst_t, src_t, esz)
+            } else {
+                w_local_get(inout em, base_t)
+                if !emit_expr(inout em, pool, sr, strings, e, true, inout diags) { return false }
+                if !emit_store_typed(inout em, sr.types, ast.span_of(pool, e), ai.elem, eoff, inout diags) { return false }
+            }
+        }
+        w_local_get(inout em, base_t)
+    }
+
+    if !ok {
+        if !em.failed {
+            em.failed = true
+            diag.error(inout diags, "E_EMIT_WASM32", ast.span_of(pool, id), "unsupported expression in wasm32")
+        }
+        return false
+    }
+    if produces_val and (!want_val) {
+        w_op(inout em, 0x1Au8) // drop
+    }
+    true
+}
+
+fn emit_binary(
+    inout em: WasmEmitter,
+    in pool: ast.AstPool,
+    in sr: sema.SemaResult,
+    in strings: intern.StringInterner,
+    id: u32,
+    ty: u32,
+    inout diags: diag.DiagBag,
+) -> bool needs Alloc {
+    let idx = usize.from(id)
+    let op = u8.trunc(pool.c[idx])
+    let lhs = pool.a[idx]
+    let rhs = pool.b[idx]
+    let lt = unwrap_distinct(sr.types, sr.node_types[usize.from(lhs)])
+
+    if (op == token.TOK_KW_AND) or (op == token.TOK_KW_OR) {
+        if !emit_expr(inout em, pool, sr, strings, lhs, true, inout diags) { return false }
+        w_op(inout em, 0x04u8)
+        w_op(inout em, VAL_I32)
+        em.block_depth = em.block_depth + 1u32
+        if op == token.TOK_KW_AND {
+            if !emit_expr(inout em, pool, sr, strings, rhs, true, inout diags) { return false }
+            w_op(inout em, 0x05u8)
+            w_i32_const(inout em, 0)
+        } else {
+            w_i32_const(inout em, 1)
+            w_op(inout em, 0x05u8)
+            if !emit_expr(inout em, pool, sr, strings, rhs, true, inout diags) { return false }
+        }
+        w_op(inout em, 0x0Bu8)
+        em.block_depth = em.block_depth - 1u32
+        return true
+    }
+
+    if !emit_expr(inout em, pool, sr, strings, lhs, true, inout diags) { return false }
+    if !emit_expr(inout em, pool, sr, strings, rhs, true, inout diags) { return false }
+
+    let vt = wasm_val_type(sr.types, lt)
+    let sgn = types.is_signed_int(sr.types, lt)
+
+    if vt == VAL_F32 {
+        if op == token.TOK_PLUS {
+            w_op(inout em, 0x92u8)
+            return true
+        }
+        if op == token.TOK_MINUS {
+            w_op(inout em, 0x93u8)
+            return true
+        }
+        if op == token.TOK_STAR {
+            w_op(inout em, 0x94u8)
+            return true
+        }
+        if op == token.TOK_SLASH {
+            w_op(inout em, 0x95u8)
+            return true
+        }
+        if op == token.TOK_EQ_EQ {
+            w_op(inout em, 0x5Bu8)
+            return true
+        }
+        if op == token.TOK_BANG_EQ {
+            w_op(inout em, 0x5Cu8)
+            return true
+        }
+        if op == token.TOK_LT {
+            w_op(inout em, 0x5Du8)
+            return true
+        }
+        if op == token.TOK_GT {
+            w_op(inout em, 0x5Eu8)
+            return true
+        }
+        if op == token.TOK_LT_EQ {
+            w_op(inout em, 0x5Fu8)
+            return true
+        }
+        if op == token.TOK_GT_EQ {
+            w_op(inout em, 0x60u8)
+            return true
+        }
+        return false
+    }
+    if vt == VAL_F64 {
+        if op == token.TOK_PLUS {
+            w_op(inout em, 0xA0u8)
+            return true
+        }
+        if op == token.TOK_MINUS {
+            w_op(inout em, 0xA1u8)
+            return true
+        }
+        if op == token.TOK_STAR {
+            w_op(inout em, 0xA2u8)
+            return true
+        }
+        if op == token.TOK_SLASH {
+            w_op(inout em, 0xA3u8)
+            return true
+        }
+        if op == token.TOK_EQ_EQ {
+            w_op(inout em, 0x61u8)
+            return true
+        }
+        if op == token.TOK_BANG_EQ {
+            w_op(inout em, 0x62u8)
+            return true
+        }
+        if op == token.TOK_LT {
+            w_op(inout em, 0x63u8)
+            return true
+        }
+        if op == token.TOK_GT {
+            w_op(inout em, 0x64u8)
+            return true
+        }
+        if op == token.TOK_LT_EQ {
+            w_op(inout em, 0x65u8)
+            return true
+        }
+        if op == token.TOK_GT_EQ {
+            w_op(inout em, 0x66u8)
+            return true
+        }
+        return false
+    }
+    if vt == VAL_I64 {
+        if (op == token.TOK_PLUS) or (op == token.TOK_MINUS) or (op == token.TOK_STAR) {
+            let b_loc = alloc_local(inout em, VAL_I64)
+            let a_loc = alloc_local(inout em, VAL_I64)
+            let r_loc = alloc_local(inout em, VAL_I64)
+            w_local_set(inout em, b_loc)
+            w_local_set(inout em, a_loc)
+            if op == token.TOK_PLUS {
+                w_local_get(inout em, a_loc)
+                w_local_get(inout em, b_loc)
+                w_op(inout em, 0x7Cu8)
+                w_local_tee(inout em, r_loc)
+                if sgn {
+                    w_local_get(inout em, a_loc)
+                    w_op(inout em, 0x85u8)
+                    w_local_get(inout em, r_loc)
+                    w_local_get(inout em, b_loc)
+                    w_op(inout em, 0x85u8)
+                    w_op(inout em, 0x83u8)
+                    w_i64_const(inout em, 0i64)
+                    w_op(inout em, 0x53u8)
+                } else {
+                    w_local_get(inout em, a_loc)
+                    w_op(inout em, 0x54u8)
+                }
+                w_op(inout em, 0x04u8)
+                w_op(inout em, BLOCK_VOID)
+                w_op(inout em, 0x00u8)
+                w_op(inout em, 0x0Bu8)
+                w_local_get(inout em, r_loc)
+                return true
+            }
+            if op == token.TOK_MINUS {
+                if !sgn {
+                    w_local_get(inout em, a_loc)
+                    w_local_get(inout em, b_loc)
+                    w_op(inout em, 0x54u8)
+                    w_op(inout em, 0x04u8)
+                    w_op(inout em, BLOCK_VOID)
+                    w_op(inout em, 0x00u8)
+                    w_op(inout em, 0x0Bu8)
+                    w_local_get(inout em, a_loc)
+                    w_local_get(inout em, b_loc)
+                    w_op(inout em, 0x7Du8)
+                    return true
+                }
+                w_local_get(inout em, a_loc)
+                w_local_get(inout em, b_loc)
+                w_op(inout em, 0x7Du8)
+                w_local_tee(inout em, r_loc)
+                w_local_get(inout em, a_loc)
+                w_op(inout em, 0x85u8)
+                w_local_get(inout em, a_loc)
+                w_local_get(inout em, b_loc)
+                w_op(inout em, 0x85u8)
+                w_op(inout em, 0x83u8)
+                w_i64_const(inout em, 0i64)
+                w_op(inout em, 0x53u8)
+                w_op(inout em, 0x04u8)
+                w_op(inout em, BLOCK_VOID)
+                w_op(inout em, 0x00u8)
+                w_op(inout em, 0x0Bu8)
+                w_local_get(inout em, r_loc)
+                return true
+            }
+            w_local_get(inout em, a_loc)
+            w_local_get(inout em, b_loc)
+            w_op(inout em, 0x7Eu8)
+            w_local_set(inout em, r_loc)
+            w_local_get(inout em, a_loc)
+            w_i64_const(inout em, 0i64)
+            w_op(inout em, 0x52u8)
+            w_op(inout em, 0x04u8)
+            w_op(inout em, BLOCK_VOID)
+            if sgn {
+                w_local_get(inout em, a_loc)
+                w_i64_const(inout em, -1i64)
+                w_op(inout em, 0x51u8)
+                w_local_get(inout em, b_loc)
+                w_i64_const(inout em, bitcast.[i64](0x8000000000000000u64))
+                w_op(inout em, 0x51u8)
+                w_op(inout em, 0x71u8)
+                w_op(inout em, 0x04u8)
+                w_op(inout em, BLOCK_VOID)
+                w_op(inout em, 0x00u8)
+                w_op(inout em, 0x0Bu8)
+            }
+            w_local_get(inout em, r_loc)
+            w_local_get(inout em, a_loc)
+            w_op(inout em, if sgn { 0x7Fu8 } else { 0x80u8 })
+            w_local_get(inout em, b_loc)
+            w_op(inout em, 0x52u8)
+            w_op(inout em, 0x04u8)
+            w_op(inout em, BLOCK_VOID)
+            w_op(inout em, 0x00u8)
+            w_op(inout em, 0x0Bu8)
+            w_op(inout em, 0x0Bu8)
+            w_local_get(inout em, r_loc)
+            return true
+        }
+        if op == token.TOK_PLUS_PERCENT {
+            w_op(inout em, 0x7Cu8)
+            return true
+        }
+        if op == token.TOK_MINUS_PERCENT {
+            w_op(inout em, 0x7Du8)
+            return true
+        }
+        if op == token.TOK_STAR_PERCENT {
+            w_op(inout em, 0x7Eu8)
+            return true
+        }
+        if op == token.TOK_SLASH { w_op(inout em, if sgn { 0x7Fu8 } else {
+            0x80u8 })
+            return true
+        }
+        if op == token.TOK_PERCENT { w_op(inout em, if sgn { 0x81u8 } else {
+            0x82u8 })
+            return true
+        }
+        if op == token.TOK_AMP {
+            w_op(inout em, 0x83u8)
+            return true
+        }
+        if op == token.TOK_PIPE {
+            w_op(inout em, 0x84u8)
+            return true
+        }
+        if op == token.TOK_CARET {
+            w_op(inout em, 0x85u8)
+            return true
+        }
+        if op == token.TOK_SHL {
+            w_op(inout em, 0x86u8)
+            return true
+        }
+        if op == token.TOK_SHR { w_op(inout em, if sgn { 0x87u8 } else {
+            0x88u8 })
+            return true
+        }
+        if op == token.TOK_EQ_EQ {
+            w_op(inout em, 0x51u8)
+            return true
+        }
+        if op == token.TOK_BANG_EQ {
+            w_op(inout em, 0x52u8)
+            return true
+        }
+        if op == token.TOK_LT { w_op(inout em, if sgn { 0x53u8 } else {
+            0x54u8 })
+            return true
+        }
+        if op == token.TOK_GT { w_op(inout em, if sgn { 0x55u8 } else {
+            0x56u8 })
+            return true
+        }
+        if op == token.TOK_LT_EQ { w_op(inout em, if sgn { 0x57u8 } else {
+            0x58u8 })
+            return true
+        }
+        if op == token.TOK_GT_EQ { w_op(inout em, if sgn { 0x59u8 } else {
+            0x5Au8 })
+            return true
+        }
+        return false
+    }
+    if vt == VAL_I32 {
+        if (op == token.TOK_PLUS) or (op == token.TOK_MINUS) or (op == token.TOK_STAR) {
+            let b_loc = alloc_local(inout em, VAL_I32)
+            let a_loc = alloc_local(inout em, VAL_I32)
+            let r64 = alloc_local(inout em, VAL_I64)
+            w_local_set(inout em, b_loc)
+            w_local_set(inout em, a_loc)
+            w_local_get(inout em, a_loc)
+            w_op(inout em, if sgn { 0xACu8 } else { 0xADu8 })
+            w_local_get(inout em, b_loc)
+            w_op(inout em, if sgn { 0xACu8 } else { 0xADu8 })
+            if op == token.TOK_PLUS { w_op(inout em, 0x7Cu8) }
+            else if op == token.TOK_MINUS { w_op(inout em, 0x7Du8) }
+            else { w_op(inout em, 0x7Eu8) }
+            w_local_tee(inout em, r64)
+            let ltk = types.kind_of(sr.types, lt)
+            if sgn {
+                var lo: i64 = -2147483648i64
+                var hi: i64 = 2147483647i64
+                if ltk == types.TK_I8 {
+                    lo = -128i64
+                    hi = 127i64
+                } else if ltk == types.TK_I16 {
+                    lo = -32768i64
+                    hi = 32767i64
+                }
+                w_i64_const(inout em, lo)
+                w_op(inout em, 0x53u8)
+                w_local_get(inout em, r64)
+                w_i64_const(inout em, hi)
+                w_op(inout em, 0x55u8)
+                w_op(inout em, 0x72u8)
+            } else {
+                var hi: u64 = 0xFFFFFFFFu64
+                if ltk == types.TK_U8 { hi = 0xFFu64 }
+                else if ltk == types.TK_U16 { hi = 0xFFFFu64 }
+                w_i64_const(inout em, bitcast.[i64](hi))
+                w_op(inout em, 0x56u8)
+            }
+            w_op(inout em, 0x04u8)
+            w_op(inout em, BLOCK_VOID)
+            w_op(inout em, 0x00u8)
+            w_op(inout em, 0x0Bu8)
+            w_local_get(inout em, r64)
+            w_op(inout em, 0xA7u8)
+            return true
+        }
+        var is_cmp = false
+        if op == token.TOK_PLUS_PERCENT { w_op(inout em, 0x6Au8) }
+        else if op == token.TOK_MINUS_PERCENT { w_op(inout em, 0x6Bu8) }
+        else if op == token.TOK_STAR_PERCENT { w_op(inout em, 0x6Cu8) }
+        else if op == token.TOK_SLASH {
+            w_op(inout em, if sgn { 0x6Du8 } else { 0x6Eu8 })
+            if sgn {
+                let ltk = types.kind_of(sr.types, lt)
+                if (ltk == types.TK_I8) or (ltk == types.TK_I16) {
+                    let qloc = alloc_local(inout em, VAL_I32)
+                    w_local_tee(inout em, qloc)
+                    w_i32_const(inout em, if ltk == types.TK_I8 { 127 } else { 32767 })
+                    w_op(inout em, 0x4Au8) // i32.gt_s
+                    w_op(inout em, 0x04u8)
+                    w_op(inout em, BLOCK_VOID)
+                    w_op(inout em, 0x00u8)
+                    w_op(inout em, 0x0Bu8)
+                    w_local_get(inout em, qloc)
+                }
+            }
+        }
+        else if op == token.TOK_PERCENT { w_op(inout em, if sgn { 0x6Fu8 } else { 0x70u8 }) }
+        else if op == token.TOK_AMP { w_op(inout em, 0x71u8) }
+        else if op == token.TOK_PIPE { w_op(inout em, 0x72u8) }
+        else if op == token.TOK_CARET { w_op(inout em, 0x73u8) }
+        else if op == token.TOK_SHL { w_op(inout em, 0x74u8) }
+        else if op == token.TOK_SHR { w_op(inout em, if sgn { 0x75u8 } else { 0x76u8 }) }
+        else if op == token.TOK_EQ_EQ {
+            w_op(inout em, 0x46u8)
+            is_cmp = true
+        }
+        else if op == token.TOK_BANG_EQ {
+            w_op(inout em, 0x47u8)
+            is_cmp = true
+        }
+        else if op == token.TOK_LT { w_op(inout em, if sgn { 0x48u8 } else {
+            0x49u8 })
+            is_cmp = true
+        }
+        else if op == token.TOK_GT { w_op(inout em, if sgn { 0x4Au8 } else {
+            0x4Bu8 })
+            is_cmp = true
+        }
+        else if op == token.TOK_LT_EQ { w_op(inout em, if sgn { 0x4Cu8 } else {
+            0x4Du8 })
+            is_cmp = true
+        }
+        else if op == token.TOK_GT_EQ { w_op(inout em, if sgn { 0x4Eu8 } else {
+            0x4Fu8 })
+            is_cmp = true
+        }
+        else { return false }
+        if !is_cmp { emit_narrow(inout em, sr.types, ty) }
+        return true
+    }
+    false
+}
+
+fn emit_call(
+    inout em: WasmEmitter,
+    in pool: ast.AstPool,
+    in sr: sema.SemaResult,
+    in strings: intern.StringInterner,
+    id: u32,
+    ty: u32,
+    inout diags: diag.DiagBag,
+) -> bool needs Alloc {
+    let idx = usize.from(id)
+    let tk = sr.node_target_kinds[idx]
+    let target = sr.node_targets[idx]
+    let s = pool.a[idx]
+    let c = pool.b[idx]
+
+    if tk == sema.TGT_BUILTIN_ASSERT {
+        if c >= 1u32 {
+            if !emit_expr(inout em, pool, sr, strings, pool.a[usize.from(pool.lists[usize.from(s)])], true, inout diags) { return false }
+            w_op(inout em, 0x45u8)
+            w_op(inout em, 0x04u8)
+            w_op(inout em, BLOCK_VOID)
+            w_op(inout em, 0x00u8)
+            w_op(inout em, 0x0Bu8)
+        }
+        return true
+    }
+
+    if (tk == sema.TGT_BUILTIN_CAST_FROM) or (tk == sema.TGT_BUILTIN_CAST_TRUNC) or
+        (tk == sema.TGT_BUILTIN_CAST_SAT) or (tk == sema.TGT_BUILTIN_BITCAST) {
+        let ae = pool.a[usize.from(pool.lists[usize.from(s)])]
+        let src_ty = unwrap_distinct(sr.types, sr.node_types[usize.from(ae)])
+        if !emit_expr(inout em, pool, sr, strings, ae, true, inout diags) { return false }
+        let svt = wasm_val_type(sr.types, src_ty)
+        let dvt = wasm_val_type(sr.types, ty)
+        if tk == sema.TGT_BUILTIN_BITCAST {
+            if (svt == VAL_F32) and (dvt == VAL_I32) { w_op(inout em, 0xBCu8) }
+            else if (svt == VAL_F64) and (dvt == VAL_I64) { w_op(inout em, 0xBDu8) }
+            else if (svt == VAL_I32) and (dvt == VAL_F32) { w_op(inout em, 0xBEu8) }
+            else if (svt == VAL_I64) and (dvt == VAL_F64) { w_op(inout em, 0xBFu8) }
+            return true
+        }
+        let ss = types.is_signed_int(sr.types, src_ty)
+        let ds = types.is_signed_int(sr.types, ty)
+        if tk == sema.TGT_BUILTIN_CAST_SAT {
+            let dtk = types.kind_of(sr.types, ty)
+            if (svt == VAL_F32) or (svt == VAL_F64) {
+                let is_f64 = svt == VAL_F64
+                if dvt == VAL_I64 {
+                    let sub: u64 = if is_f64 { if ds { 6u64 } else { 7u64 } } else { if ds { 4u64 } else { 5u64 } }
+                    w_op_uleb(inout em, 0xFCu8, sub)
+                    return true
+                }
+                let sub: u64 = if is_f64 { if ds { 2u64 } else { 3u64 } } else { if ds { 0u64 } else { 1u64 } }
+                w_op_uleb(inout em, 0xFCu8, sub)
+                if (dtk == types.TK_I8) or (dtk == types.TK_I16) {
+                    let lo: i32 = if dtk == types.TK_I8 { -128 } else { -32768 }
+                    let hi: i32 = if dtk == types.TK_I8 { 127 } else { 32767 }
+                    let vloc = alloc_local(inout em, VAL_I32)
+                    w_local_tee(inout em, vloc)
+                    w_i32_const(inout em, lo)
+                    w_op(inout em, 0x48u8)
+                    w_op(inout em, 0x04u8)
+                    w_op(inout em, VAL_I32)
+                    w_i32_const(inout em, lo)
+                    w_op(inout em, 0x05u8)
+                    w_local_get(inout em, vloc)
+                    w_i32_const(inout em, hi)
+                    w_op(inout em, 0x4Au8)
+                    w_op(inout em, 0x04u8)
+                    w_op(inout em, VAL_I32)
+                    w_i32_const(inout em, hi)
+                    w_op(inout em, 0x05u8)
+                    w_local_get(inout em, vloc)
+                    w_op(inout em, 0x0Bu8)
+                    w_op(inout em, 0x0Bu8)
+                } else if (dtk == types.TK_U8) or (dtk == types.TK_U16) {
+                    let hi: i32 = if dtk == types.TK_U8 { 255 } else { 65535 }
+                    let vloc = alloc_local(inout em, VAL_I32)
+                    w_local_tee(inout em, vloc)
+                    w_i32_const(inout em, hi)
+                    w_op(inout em, 0x4Bu8)
+                    w_op(inout em, 0x04u8)
+                    w_op(inout em, VAL_I32)
+                    w_i32_const(inout em, hi)
+                    w_op(inout em, 0x05u8)
+                    w_local_get(inout em, vloc)
+                    w_op(inout em, 0x0Bu8)
+                }
+                return true
+            }
+            if svt == VAL_I32 {
+                w_op(inout em, if ss { 0xACu8 } else { 0xADu8 })
+            }
+            let v64 = alloc_local(inout em, VAL_I64)
+            w_local_set(inout em, v64)
+            if dvt == VAL_I64 {
+                if ss and (!ds) {
+                    w_local_get(inout em, v64)
+                    w_i64_const(inout em, 0i64)
+                    w_op(inout em, 0x53u8)
+                    w_op(inout em, 0x04u8)
+                    w_op(inout em, VAL_I64)
+                    w_i64_const(inout em, 0i64)
+                    w_op(inout em, 0x05u8)
+                    w_local_get(inout em, v64)
+                    w_op(inout em, 0x0Bu8)
+                } else if (!ss) and ds {
+                    w_local_get(inout em, v64)
+                    w_i64_const(inout em, 9223372036854775807i64)
+                    w_op(inout em, 0x56u8)
+                    w_op(inout em, 0x04u8)
+                    w_op(inout em, VAL_I64)
+                    w_i64_const(inout em, 9223372036854775807i64)
+                    w_op(inout em, 0x05u8)
+                    w_local_get(inout em, v64)
+                    w_op(inout em, 0x0Bu8)
+                } else {
+                    w_local_get(inout em, v64)
+                }
+                return true
+            }
+            if ds {
+                var lo: i64 = -2147483648i64
+                var hi: i64 = 2147483647i64
+                if dtk == types.TK_I8 {
+                    lo = -128i64
+                    hi = 127i64
+                } else if dtk == types.TK_I16 {
+                    lo = -32768i64
+                    hi = 32767i64
+                }
+                if !ss {
+                    w_local_get(inout em, v64)
+                    w_i64_const(inout em, hi)
+                    w_op(inout em, 0x56u8)
+                    w_op(inout em, 0x04u8)
+                    w_op(inout em, VAL_I32)
+                    w_i32_const(inout em, i32.trunc(hi))
+                    w_op(inout em, 0x05u8)
+                    w_local_get(inout em, v64)
+                    w_op(inout em, 0xA7u8)
+                    w_op(inout em, 0x0Bu8)
+                } else {
+                    w_local_get(inout em, v64)
+                    w_i64_const(inout em, lo)
+                    w_op(inout em, 0x53u8)
+                    w_op(inout em, 0x04u8)
+                    w_op(inout em, VAL_I32)
+                    w_i32_const(inout em, i32.trunc(lo))
+                    w_op(inout em, 0x05u8)
+                    w_local_get(inout em, v64)
+                    w_i64_const(inout em, hi)
+                    w_op(inout em, 0x55u8)
+                    w_op(inout em, 0x04u8)
+                    w_op(inout em, VAL_I32)
+                    w_i32_const(inout em, i32.trunc(hi))
+                    w_op(inout em, 0x05u8)
+                    w_local_get(inout em, v64)
+                    w_op(inout em, 0xA7u8)
+                    w_op(inout em, 0x0Bu8)
+                    w_op(inout em, 0x0Bu8)
+                }
+                return true
+            }
+            var hi: u64 = 0xFFFFFFFFu64
+            if dtk == types.TK_U8 { hi = 0xFFu64 }
+            else if dtk == types.TK_U16 { hi = 0xFFFFu64 }
+            let hi_i32 = bitcast.[i32](u32.trunc(hi))
+            if ss {
+                w_local_get(inout em, v64)
+                w_i64_const(inout em, 0i64)
+                w_op(inout em, 0x53u8)
+                w_op(inout em, 0x04u8)
+                w_op(inout em, VAL_I32)
+                w_i32_const(inout em, 0)
+                w_op(inout em, 0x05u8)
+                w_local_get(inout em, v64)
+                w_i64_const(inout em, bitcast.[i64](hi))
+                w_op(inout em, 0x56u8)
+                w_op(inout em, 0x04u8)
+                w_op(inout em, VAL_I32)
+                w_i32_const(inout em, hi_i32)
+                w_op(inout em, 0x05u8)
+                w_local_get(inout em, v64)
+                w_op(inout em, 0xA7u8)
+                w_op(inout em, 0x0Bu8)
+                w_op(inout em, 0x0Bu8)
+            } else {
+                w_local_get(inout em, v64)
+                w_i64_const(inout em, bitcast.[i64](hi))
+                w_op(inout em, 0x56u8)
+                w_op(inout em, 0x04u8)
+                w_op(inout em, VAL_I32)
+                w_i32_const(inout em, hi_i32)
+                w_op(inout em, 0x05u8)
+                w_local_get(inout em, v64)
+                w_op(inout em, 0xA7u8)
+                w_op(inout em, 0x0Bu8)
+            }
+            return true
+        }
+        if (svt == VAL_I32) and (dvt == VAL_I64) { w_op(inout em, if ss { 0xACu8 } else { 0xADu8 }) }
+        else if (svt == VAL_I64) and (dvt == VAL_I32) {
+            w_op(inout em, 0xA7u8)
+            emit_narrow(inout em, sr.types, ty)
+        }
+        else if (svt == VAL_I32) and (dvt == VAL_F32) { w_op(inout em, if ss { 0xB2u8 } else { 0xB3u8 }) }
+        else if (svt == VAL_I64) and (dvt == VAL_F32) { w_op(inout em, if ss { 0xB4u8 } else { 0xB5u8 }) }
+        else if (svt == VAL_I32) and (dvt == VAL_F64) { w_op(inout em, if ss { 0xB7u8 } else { 0xB8u8 }) }
+        else if (svt == VAL_I64) and (dvt == VAL_F64) { w_op(inout em, if ss { 0xB9u8 } else { 0xBAu8 }) }
+        else if (svt == VAL_F32) and (dvt == VAL_F64) { w_op(inout em, 0xBBu8) }
+        else if (svt == VAL_F64) and (dvt == VAL_F32) { w_op(inout em, 0xB6u8) }
+        else if (svt == VAL_F32) and (dvt == VAL_I32) { w_op(inout em, if ds { 0xA8u8 } else {
+            0xA9u8 })
+            emit_narrow(inout em, sr.types, ty)
+        }
+        else if (svt == VAL_F64) and (dvt == VAL_I32) { w_op(inout em, if ds { 0xAAu8 } else {
+            0xABu8 })
+            emit_narrow(inout em, sr.types, ty)
+        }
+        else if (svt == VAL_F32) and (dvt == VAL_I64) { w_op(inout em, if ds { 0xAEu8 } else { 0xAFu8 }) }
+        else if (svt == VAL_F64) and (dvt == VAL_I64) { w_op(inout em, if ds { 0xB0u8 } else { 0xB1u8 }) }
+        else if (svt == VAL_I32) and (dvt == VAL_I32) { emit_narrow(inout em, sr.types, ty) }
+        return true
+    }
+
+    if (tk == sema.TGT_FN) and (usize.from(target) < Vec.len(sr.fns)) {
+        let ci = usize.from(target)
+        let widx = em.wasm_fn_idx[ci]
+        if widx == INVALID_IDX { return false }
+        let csret = em.fn_has_sret[ci] != 0u8
+        let sret_off = em.expr_mem_off[idx]
+        if csret {
+            let fp_c = em.fp_local
+            w_local_get(inout em, fp_c)
+            if sret_off > 0u32 {
+                w_i32_const(inout em, i32.trunc(sret_off))
+                w_op(inout em, 0x6Au8)
+            }
+        }
+        for i in 0u32..c {
+            let ae = pool.a[usize.from(pool.lists[usize.from(s + i)])]
+            let by_ptr = (usize.from(i) < Vec.len(sr.fns[ci].params)) and
+                ((sr.fns[ci].params[usize.from(i)].mode == types.PARAM_INOUT) or
+                 is_aggregate(sr.types, sr.fns[ci].params[usize.from(i)].ty))
+            if by_ptr {
+                if !emit_addr(inout em, pool, sr, strings, ae, inout diags) { return false }
+            } else {
+                if !emit_expr(inout em, pool, sr, strings, ae, true, inout diags) { return false }
+            }
+        }
+        w_op_uleb(inout em, 0x10u8, u64.from(widx))
+        if csret {
+            let fp_c2 = em.fp_local
+            w_local_get(inout em, fp_c2)
+            if sret_off > 0u32 {
+                w_i32_const(inout em, i32.trunc(sret_off))
+                w_op(inout em, 0x6Au8)
+            }
+        }
+        return true
+    }
+    false
+}
+
+fn sig_eq(in a: WasmSig, in b: WasmSig) -> bool {
+    if (Vec.len(a.params) != Vec.len(b.params)) or (Vec.len(a.results) != Vec.len(b.results)) {
+        return false
+    }
+    let pn = Vec.len(a.params)
+    for i in 0usize..pn { if a.params[i] != b.params[i] { return false } }
+    let rn = Vec.len(a.results)
+    for i in 0usize..rn { if a.results[i] != b.results[i] { return false } }
+    true
+}
+
+pub fn emit_program_wasm32(
+    in pool: ast.AstPool,
+    in strings: intern.StringInterner,
+    in sr: sema.SemaResult,
+    inout diags: diag.DiagBag,
+) -> Vec[u8] needs Alloc {
+    let fn_count = Vec.len(sr.fns)
+    let local_count = Vec.len(sr.locals)
+    let node_count = Vec.len(pool.kinds)
+
+    var em = WasmEmitter.{
+        wasm_fn_idx: Vec.[u32].with_capacity(fn_count),
+        fn_has_sret: Vec.[u8].with_capacity(fn_count),
+        data_seg: Vec.[u8].new(),
+        code: Vec.[u8].with_capacity(256usize),
+        extra_locals: Vec.[u8].with_capacity(32usize),
+        num_params: 0u32,
+        local_wasm_idx: Vec.[u32].with_capacity(local_count),
+        local_mem_off: Vec.[u32].with_capacity(local_count),
+        local_is_ptr_param: Vec.[u8].with_capacity(local_count),
+        addr_taken: Vec.[u8].with_capacity(local_count),
+        expr_mem_off: Vec.[u32].with_capacity(node_count),
+        frame_bytes: 0u32,
+        fp_local: 0u32,
+        ret_tmp_local: 0u32,
+        has_sret: false,
+        cur_ret_ty: types.TY_UNIT,
+        block_depth: 0u32,
+        loops: Vec.[WasmLoopInfo].new(),
+        failed: false,
+    }
+    Vec.resize(inout em.wasm_fn_idx, fn_count, INVALID_IDX)
+    Vec.resize(inout em.fn_has_sret, fn_count, 0u8)
+    Vec.resize(inout em.local_wasm_idx, local_count, INVALID_IDX)
+    Vec.resize(inout em.local_mem_off, local_count, INVALID_IDX)
+    Vec.resize(inout em.local_is_ptr_param, local_count, 0u8)
+    Vec.resize(inout em.addr_taken, local_count, 0u8)
+    Vec.resize(inout em.expr_mem_off, node_count, 0u32)
+
+    var emitted_fns = Vec.[usize].new()
+    for fi in 0usize..fn_count {
+        if !sr.fns[fi].has_body { continue }
+        if sr.fns[fi].is_extern_c or sr.fns[fi].is_overlay_wrapper or sr.fns[fi].is_kernel {
+            diag.error(inout diags, "E_EMIT_WASM32", ast.span_of(pool, sr.fns[fi].decl_node), "unsupported function kind in wasm32")
+            return Vec.[u8].new()
+        }
+        em.wasm_fn_idx[fi] = u32.trunc(Vec.len(emitted_fns))
+        em.fn_has_sret[fi] = if is_aggregate(sr.types, sr.fns[fi].return_type) { 1u8 } else { 0u8 }
+        Vec.push(inout emitted_fns, fi)
+    }
+
+    let ef_count = Vec.len(emitted_fns)
+    if ef_count == 0usize {
+        diag.error(inout diags, "E_EMIT_WASM32", source.span_invalid(), "no functions to emit for wasm32")
+        return Vec.[u8].new()
+    }
+
+    var sigs = Vec.[WasmSig].new()
+    var fn_type_indices = Vec.[u32].with_capacity(ef_count)
+    for ei in 0usize..ef_count {
+        let fi = emitted_fns[ei]
+        var params = Vec.[u8].new()
+        var results = Vec.[u8].new()
+        if em.fn_has_sret[fi] != 0u8 { Vec.push(inout params, VAL_I32) }
+        let pn = Vec.len(sr.fns[fi].params)
+        for pi in 0usize..pn {
+            let p = sr.fns[fi].params[pi]
+            if (p.mode == types.PARAM_INOUT) or is_aggregate(sr.types, p.ty) {
+                Vec.push(inout params, VAL_I32)
+            } else {
+                let vt = wasm_val_type(sr.types, p.ty)
+                if vt == 0u8 {
+                    diag.error(inout diags, "E_EMIT_WASM32", ast.span_of(pool, sr.fns[fi].decl_node), "unsupported wasm32 param type")
+                    return Vec.[u8].new()
+                }
+                Vec.push(inout params, vt)
+            }
+        }
+        if (em.fn_has_sret[fi] == 0u8) and (!is_unit_or_never(sr.types, sr.fns[fi].return_type)) {
+            let rt = wasm_val_type(sr.types, sr.fns[fi].return_type)
+            if rt == 0u8 {
+                diag.error(inout diags, "E_EMIT_WASM32", ast.span_of(pool, sr.fns[fi].decl_node), "unsupported wasm32 return type")
+                return Vec.[u8].new()
+            }
+            Vec.push(inout results, rt)
+        }
+        let sig = WasmSig.{ params: move params, results: move results }
+        var found_idx = INVALID_IDX
+        let sn = Vec.len(sigs)
+        for si in 0usize..sn {
+            if sig_eq(sigs[si], sig) {
+                found_idx = u32.trunc(si)
+                break
+            }
+        }
+        if found_idx == INVALID_IDX {
+            found_idx = u32.trunc(Vec.len(sigs))
+            Vec.push(inout sigs, move sig)
+        }
+        Vec.push(inout fn_type_indices, found_idx)
+    }
+
+    var code_sec = Vec.[u8].with_capacity(512usize)
+    write_uleb128(inout code_sec, u64.from(ef_count))
+
+    for ei in 0usize..ef_count {
+        let fi = emitted_fns[ei]
+        Vec.clear(inout em.code)
+        Vec.clear(inout em.extra_locals)
+        Vec.clear(inout em.loops)
+        em.frame_bytes = 0u32
+        em.block_depth = 0u32
+        em.has_sret = em.fn_has_sret[fi] != 0u8
+        em.cur_ret_ty = unwrap_distinct(sr.types, sr.fns[fi].return_type)
+
+        var pidx: u32 = if em.has_sret { 1u32 } else { 0u32 }
+        let pn = Vec.len(sr.fns[fi].params)
+        em.num_params = pidx + u32.trunc(pn)
+        for pi in 0usize..pn {
+            let p = sr.fns[fi].params[pi]
+            let lid = usize.from(p.local_id)
+            em.local_wasm_idx[lid] = pidx
+            em.local_is_ptr_param[lid] = if (p.mode == types.PARAM_INOUT) or is_aggregate(sr.types, p.ty) { 1u8 } else { 0u8 }
+            pidx = pidx + 1u32
+        }
+
+        let body_node = pool.extra[usize.from(sr.fns[fi].decl_node)]
+        scan_addr_taken(inout em, pool, sr, body_node)
+        collect_decls(inout em, pool, sr, body_node)
+        em.frame_bytes = align_up_u32(em.frame_bytes, 16u32)
+        let fb = em.frame_bytes
+        if fb > 0u32 {
+            let fpl = alloc_local(inout em, VAL_I32)
+            em.fp_local = fpl
+        }
+        if (!em.has_sret) and (!is_unit_or_never(sr.types, em.cur_ret_ty)) and (fb > 0u32) {
+            let rvt = wasm_val_type(sr.types, em.cur_ret_ty)
+            let rtl = alloc_local(inout em, rvt)
+            em.ret_tmp_local = rtl
+        }
+
+        if fb > 0u32 {
+            let fpl = em.fp_local
+            w_global_get(inout em, 0u32)
+            w_i32_const(inout em, i32.trunc(fb))
+            w_op(inout em, 0x49u8) // i32.lt_u underflow check
+            w_op(inout em, 0x04u8)
+            w_op(inout em, BLOCK_VOID)
+            w_op(inout em, 0x00u8)
+            w_op(inout em, 0x0Bu8)
+
+            w_global_get(inout em, 0u32)
+            w_i32_const(inout em, i32.trunc(fb))
+            w_op(inout em, 0x6Bu8)
+            w_local_tee(inout em, fpl)
+            w_global_get(inout em, 1u32) // $stack_floor
+            w_op(inout em, 0x49u8) // i32.lt_u stack overflow check
+            w_op(inout em, 0x04u8)
+            w_op(inout em, BLOCK_VOID)
+            w_op(inout em, 0x00u8)
+            w_op(inout em, 0x0Bu8)
+
+            w_local_get(inout em, fpl)
+            w_global_set(inout em, 0u32)
+        }
+
+        let want_ret = !is_unit_or_never(sr.types, em.cur_ret_ty)
+        if !emit_expr(inout em, pool, sr, strings, body_node, want_ret, inout diags) {
+            return Vec.[u8].new()
+        }
+        if sr.node_types[usize.from(body_node)] == types.TY_NEVER {
+            w_op(inout em, 0x00u8)
+        } else {
+            if em.has_sret {
+                let src_t = alloc_local(inout em, VAL_I32)
+                w_local_set(inout em, src_t)
+                let rsz = mem_type_size(sr.types, em.cur_ret_ty)
+                emit_memcpy_const(inout em, 0u32, src_t, rsz)
+                emit_restore_sp(inout em)
+            } else if want_ret {
+                if fb > 0u32 {
+                    let rtl = em.ret_tmp_local
+                    w_local_set(inout em, rtl)
+                    emit_restore_sp(inout em)
+                    w_local_get(inout em, rtl)
+                }
+            } else {
+                emit_restore_sp(inout em)
+            }
+        }
+        w_op(inout em, 0x0Bu8)
+
+        var body_bytes = Vec.[u8].with_capacity(Vec.len(em.code) + 32usize)
+        let eln = Vec.len(em.extra_locals)
+        write_uleb128(inout body_bytes, u64.from(eln))
+        for li in 0usize..eln {
+            write_uleb128(inout body_bytes, 1u64)
+            Vec.push(inout body_bytes, em.extra_locals[li])
+        }
+        Vec.extend_from_slice(inout body_bytes, Vec.as_slice(em.code))
+
+        write_uleb128(inout code_sec, u64.from(Vec.len(body_bytes)))
+        Vec.extend_from_slice(inout code_sec, Vec.as_slice(body_bytes))
+    }
+
+    if em.failed or diag.has_errors(diags) {
+        return Vec.[u8].new()
+    }
+
+    var out = Vec.[u8].with_capacity(1024usize)
+    Vec.push(inout out, 0x00u8)
+    Vec.push(inout out, 0x61u8)
+    Vec.push(inout out, 0x73u8)
+    Vec.push(inout out, 0x6Du8)
+    Vec.push(inout out, 0x01u8)
+    Vec.push(inout out, 0x00u8)
+    Vec.push(inout out, 0x00u8)
+    Vec.push(inout out, 0x00u8)
+
+    // Section 1: Type
+    var type_sec = Vec.[u8].new()
+    let sn = Vec.len(sigs)
+    write_uleb128(inout type_sec, u64.from(sn))
+    for si in 0usize..sn {
+        Vec.push(inout type_sec, 0x60u8)
+        write_uleb128(inout type_sec, u64.from(Vec.len(sigs[si].params)))
+        Vec.extend_from_slice(inout type_sec, Vec.as_slice(sigs[si].params))
+        write_uleb128(inout type_sec, u64.from(Vec.len(sigs[si].results)))
+        Vec.extend_from_slice(inout type_sec, Vec.as_slice(sigs[si].results))
+    }
+    write_section(inout out, 1u8, Vec.as_slice(type_sec))
+
+    // Section 3: Function
+    var fn_sec = Vec.[u8].new()
+    write_uleb128(inout fn_sec, u64.from(ef_count))
+    for ei in 0usize..ef_count { write_uleb128(inout fn_sec, u64.from(fn_type_indices[ei])) }
+    write_section(inout out, 3u8, Vec.as_slice(fn_sec))
+
+    // Dynamic memory & shadow stack sizing.
+    let stack_floor = align_up_u32(1024u32 + u32.trunc(Vec.len(em.data_seg)), 16u32)
+    let min_bytes = stack_floor + 65536u32
+    var pages = (min_bytes + 65535u32) / 65536u32
+    if pages < 2u32 { pages = 2u32 }
+    let init_sp = pages * 65536u32
+
+    // Section 5: Memory
+    var mem_sec = Vec.[u8].new()
+    write_uleb128(inout mem_sec, 1u64)
+    Vec.push(inout mem_sec, 0x00u8)
+    write_uleb128(inout mem_sec, u64.from(pages))
+    write_section(inout out, 5u8, Vec.as_slice(mem_sec))
+
+    // Section 6: Global (0: mutable $sp, 1: immutable $stack_floor)
+    var glob_sec = Vec.[u8].new()
+    write_uleb128(inout glob_sec, 2u64)
+    Vec.push(inout glob_sec, VAL_I32)
+    Vec.push(inout glob_sec, 0x01u8)
+    Vec.push(inout glob_sec, 0x41u8)
+    write_sleb128(inout glob_sec, i64.from(bitcast.[i32](init_sp)))
+    Vec.push(inout glob_sec, 0x0Bu8)
+
+    Vec.push(inout glob_sec, VAL_I32)
+    Vec.push(inout glob_sec, 0x00u8)
+    Vec.push(inout glob_sec, 0x41u8)
+    write_sleb128(inout glob_sec, i64.from(bitcast.[i32](stack_floor)))
+    Vec.push(inout glob_sec, 0x0Bu8)
+    write_section(inout out, 6u8, Vec.as_slice(glob_sec))
+
+    // Section 7: Export
+    var exp_names = Vec.[String].new()
+    var exp_kinds = Vec.[u8].new()
+    var exp_idxs = Vec.[u32].new()
+    Vec.push(inout exp_names, String.from_str("memory"))
+    Vec.push(inout exp_kinds, 0x02u8)
+    Vec.push(inout exp_idxs, 0u32)
+    for ei in 0usize..ef_count {
+        let fi = emitted_fns[ei]
+        let is_main = (sr.entry_main_fn_idx != sema.INVALID_INDEX) and (fi == usize.from(sr.entry_main_fn_idx))
+        if sr.fns[fi].is_pub or is_main {
+            let nm = intern.get(strings, sr.fns[fi].name)
+            var dup = false
+            let en = Vec.len(exp_names)
+            for k in 0usize..en {
+                if String.as_str(exp_names[k]) == nm {
+                    dup = true
+                    break
+                }
+            }
+            if !dup {
+                Vec.push(inout exp_names, String.from_str(nm))
+                Vec.push(inout exp_kinds, 0x00u8)
+                Vec.push(inout exp_idxs, em.wasm_fn_idx[fi])
+            }
+        }
+    }
+    var exp_sec = Vec.[u8].new()
+    let en = Vec.len(exp_names)
+    write_uleb128(inout exp_sec, u64.from(en))
+    for i in 0usize..en {
+        write_name(inout exp_sec, String.as_str(exp_names[i]))
+        Vec.push(inout exp_sec, exp_kinds[i])
+        write_uleb128(inout exp_sec, u64.from(exp_idxs[i]))
+    }
+    write_section(inout out, 7u8, Vec.as_slice(exp_sec))
+
+    // Section 10: Code
+    write_section(inout out, 10u8, Vec.as_slice(code_sec))
+
+    // Section 11: Data (when non-empty)
+    if Vec.len(em.data_seg) > 0usize {
+        var data_sec = Vec.[u8].new()
+        write_uleb128(inout data_sec, 1u64)
+        Vec.push(inout data_sec, 0x00u8)
+        Vec.push(inout data_sec, 0x41u8)
+        write_sleb128(inout data_sec, 1024i64)
+        Vec.push(inout data_sec, 0x0Bu8)
+        write_uleb128(inout data_sec, u64.from(Vec.len(em.data_seg)))
+        Vec.extend_from_slice(inout data_sec, Vec.as_slice(em.data_seg))
+        write_section(inout out, 11u8, Vec.as_slice(data_sec))
+    }
+
+    out
+}
+
+test "emit_wasm32 emits valid WebAssembly 1.0 header and sections" {
+    var sm = source.new()
+    var strings = intern.new()
+    var diags = diag.new()
+    var pool = ast.new()
+
+    let src = "module wtest\npub fn add(a: i32, b: i32) -> i32 { a + b }\nfn main() -> i32 { add(19, 23) }\n"
+    let prog = modules.program_from_single_source("wtest.stria", src, false, inout sm, inout strings, inout pool, inout diags)
+    assert(!diag.has_errors(diags))
+    let sr = sema.check_program(inout pool, prog, inout strings, inout diags)
+    assert(!diag.has_errors(diags))
+    let wasm = emit_program_wasm32(pool, strings, sr, inout diags)
+    assert(!diag.has_errors(diags))
+    assert(Vec.len(wasm) > 24usize)
+    assert((wasm[0usize] == 0x00u8) and (wasm[1usize] == 0x61u8) and (wasm[2usize] == 0x73u8) and (wasm[3usize] == 0x6Du8))
+    assert(wasm[4usize] == 0x01u8)
+}

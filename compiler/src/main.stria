@@ -5,11 +5,14 @@ module main
 
 import ast
 import diag
+import emit_aarch64
 import emit_c
 import emit_native
+import emit_wasm32
 import intern
 import lexer
 import modules
+import obj_formats
 import parser
 import rvsdg
 import sema
@@ -26,7 +29,7 @@ fn print_usage() {
     let _ = os.write_stderr("  stria_selfhost check-syntax <file1.stria> [file2.stria ...] [--json]\n")
     let _ = os.write_stderr("  stria_selfhost check <file.stria | dir | stria.toml> [--json]\n")
     let _ = os.write_stderr("  stria_selfhost emit-c <file.stria | dir | stria.toml> [-o <out.c>] [--lib] [--emit-header <out.h>]\n")
-    let _ = os.write_stderr("  stria_selfhost build-native <file.stria | dir | stria.toml> -o <out_exe>\n")
+    let _ = os.write_stderr("  stria_selfhost build-native <file.stria | dir | stria.toml> -o <out_exe> [--target <target>] [--emit-obj]\n")
     let _ = os.write_stderr("  stria_selfhost query ir <file.stria | dir | stria.toml> [fn_name] [--json]\n")
 }
 
@@ -342,19 +345,90 @@ fn run_emit_c(
     0
 }
 
-fn run_build_native(target: Str, out_path: Str) -> i32 needs Alloc {
+fn is_valid_native_target(t: Str) -> bool {
+    (t == "x86_64-linux-elf") or (t == "aarch64-linux-elf") or (t == "wasm32") or
+    (t == "x86_64-windows-pe") or (t == "x86_64-windows-coff") or
+    (t == "aarch64-macos-macho") or (t == "x86_64-macos-macho")
+}
+
+fn target_is_executable(t: Str, emit_obj: bool) -> bool {
+    if emit_obj { return false }
+    (t == "x86_64-linux-elf") or (t == "aarch64-linux-elf") or
+    (t == "x86_64-windows-pe") or (t == "aarch64-macos-macho") or (t == "x86_64-macos-macho")
+}
+
+fn run_build_native(target: Str, out_path: Str, target_triple: Str, emit_obj: bool) -> i32 needs Alloc {
+    if !is_valid_native_target(target_triple) {
+        let msg = String.fmt(
+            "error: unknown target '{}' (supported: x86_64-linux-elf, aarch64-linux-elf, wasm32, x86_64-windows-pe, x86_64-windows-coff, aarch64-macos-macho, x86_64-macos-macho)\n",
+            target_triple,
+        )
+        let _ = os.write_stderr(String.as_str(msg))
+        return 1
+    }
+    if emit_obj and ((target_triple == "x86_64-linux-elf") or (target_triple == "aarch64-linux-elf") or (target_triple == "wasm32")) {
+        let msg = String.fmt("error: target '{}' does not support '--emit-obj'\n", target_triple)
+        let _ = os.write_stderr(String.as_str(msg))
+        return 1
+    }
+
     var sm = source.new()
     var strings = intern.new()
     var diags = diag.new()
     var pool = ast.new()
 
     let prog = modules.load_program(target, inout sm, inout strings, inout pool, inout diags)
-    var elf_bytes = Vec.[u8].new()
+    var out_bytes = Vec.[u8].new()
     if (!diag.has_errors(diags)) and (prog.entry_module_id != modules.INVALID_MOD) {
         let sr = sema.check_program(inout pool, prog, inout strings, inout diags)
         if !diag.has_errors(diags) {
-            let rm = rvsdg.build_and_optimize(pool, strings, sr)
-            elf_bytes = emit_native.emit_program_native_elf64(pool, strings, sr, rm, inout diags)
+            if target_triple == "x86_64-linux-elf" {
+                let rm = rvsdg.build_and_optimize(pool, strings, sr)
+                out_bytes = emit_native.emit_program_native_elf64(pool, strings, sr, rm, inout diags)
+            } else if target_triple == "aarch64-linux-elf" {
+                out_bytes = emit_aarch64.emit_program_aarch64_elf64(pool, strings, sr, inout diags)
+            } else if target_triple == "wasm32" {
+                out_bytes = emit_wasm32.emit_program_wasm32(pool, strings, sr, inout diags)
+            } else if target_triple == "aarch64-macos-macho" {
+                match emit_aarch64.emit_program_aarch64_payload(pool, strings, sr, false, emit_obj, inout diags) {
+                    .Some(payload) => {
+                        let built = if emit_obj {
+                            obj_formats.build_macho64_object(payload)
+                        } else {
+                            obj_formats.build_macho64_executable(payload)
+                        }
+                        match move built {
+                            .Some(b) => { out_bytes = move b }
+                            .None => {
+                                diag.error(inout diags, "E_EMIT_NATIVE", source.span_invalid(), "cannot encode Mach-O 64 ARM64 image")
+                            }
+                        }
+                    }
+                    .None => {}
+                }
+            } else if (target_triple == "x86_64-windows-pe") or (target_triple == "x86_64-windows-coff") or (target_triple == "x86_64-macos-macho") {
+                let want_obj = emit_obj or (target_triple == "x86_64-windows-coff")
+                let is_win64 = (target_triple == "x86_64-windows-pe") or (target_triple == "x86_64-windows-coff")
+                let win_entry = (target_triple == "x86_64-windows-pe") and (!want_obj)
+                match emit_native.emit_program_x86_64_container_payload(pool, strings, sr, is_win64, win_entry, inout diags) {
+                    .Some(payload) => {
+                        let built = if target_triple == "x86_64-macos-macho" {
+                            if want_obj { obj_formats.build_macho64_object(payload) } else { obj_formats.build_macho64_executable(payload) }
+                        } else if want_obj {
+                            obj_formats.build_coff_object(payload)
+                        } else {
+                            obj_formats.build_pe32plus_executable(payload)
+                        }
+                        match move built {
+                            .Some(b) => { out_bytes = move b }
+                            .None => {
+                                diag.error(inout diags, "E_EMIT_NATIVE", source.span_invalid(), "cannot encode target binary image")
+                            }
+                        }
+                    }
+                    .None => {}
+                }
+            }
         }
     }
 
@@ -368,13 +442,18 @@ fn run_build_native(target: Str, out_path: Str) -> i32 needs Alloc {
         let _ = os.write_stderr(String.as_str(report))
     }
 
-    if Vec.len(elf_bytes) == 0usize {
+    if Vec.len(out_bytes) == 0usize {
         let _ = os.write_stderr("error: native emitter produced empty output\n")
         return 1
     }
 
-    if !os.write_executable_file(out_path, Vec.as_slice(elf_bytes)) {
-        let msg = String.fmt("error: cannot write executable '{}'\n", out_path)
+    let write_ok = if target_is_executable(target_triple, emit_obj) {
+        os.write_executable_file(out_path, Vec.as_slice(out_bytes))
+    } else {
+        os.write_file(out_path, Vec.as_slice(out_bytes))
+    }
+    if !write_ok {
+        let msg = String.fmt("error: cannot write output '{}'\n", out_path)
         let _ = os.write_stderr(String.as_str(msg))
         return 1
     }
@@ -507,6 +586,8 @@ fn main(args: view [Str]) -> i32 needs Alloc {
         var has_target = false
         var out_path = ""
         var has_out = false
+        var target_triple = "x86_64-linux-elf"
+        var emit_obj = false
         var i: usize = 2usize
         loop {
             if i >= argc { break }
@@ -519,6 +600,19 @@ fn main(args: view [Str]) -> i32 needs Alloc {
                 out_path = args[i + 1usize]
                 has_out = true
                 i = i + 2usize
+            } else if arg == "--target" {
+                if (i + 1usize) >= argc {
+                    let _ = os.write_stderr("error: missing value for '--target'\n")
+                    return 1
+                }
+                target_triple = args[i + 1usize]
+                i = i + 2usize
+            } else if (Slice.len(arg) >= 9usize) and (Slice.sub(arg, 0usize, 9usize) == "--target=") {
+                target_triple = Slice.sub(arg, 9usize, Slice.len(arg))
+                i = i + 1usize
+            } else if arg == "--emit-obj" {
+                emit_obj = true
+                i = i + 1usize
             } else if (Slice.len(arg) > 0usize) and (arg[0usize] == 45u8) {
                 let msg = String.fmt("error: unknown flag '{}'\n", arg)
                 let _ = os.write_stderr(String.as_str(msg))
@@ -536,7 +630,7 @@ fn main(args: view [Str]) -> i32 needs Alloc {
             print_usage()
             return 1
         }
-        return run_build_native(target, out_path)
+        return run_build_native(target, out_path, target_triple, emit_obj)
     }
     if cmd == "query" {
         if (argc < 4usize) or (args[2usize] != "ir") {

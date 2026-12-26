@@ -8,6 +8,7 @@ import diag
 import elf64
 import intern
 import modules
+import obj_formats
 import rvsdg
 import sema
 import source
@@ -10543,6 +10544,2098 @@ pub fn emit_program_native_elf64(
             Vec.[u8].new()
         }
     }
+}
+
+// ============================================================================
+// Standalone x86-64 Container Emitter (Win64 PE32+/COFF and SysV macOS Mach-O)
+// ============================================================================
+
+@flat
+struct CxLoop {
+    label: u32,
+    break_lbl: u32,
+    cont_lbl: u32,
+    pushed_bytes: u32,
+}
+
+struct CxEmitter {
+    cb: x86_64.CodeBuf,
+    rodata: Vec[u8],
+    fn_labels: Vec[u32],
+    local_slots: Vec[i32],
+    local_is_ptr: Vec[u8],
+    expr_slots: Vec[i32],
+    frame_bytes: u32,
+    pushed_bytes: u32,
+    epilogue_lbl: u32,
+    sret_slot: i32,
+    has_sret: bool,
+    is_win64: bool,
+    is_entry_main: bool,
+    cur_ret_ty: u32,
+    loops: Vec[CxLoop],
+    failed: bool,
+}
+
+fn cx_align_up(v: u32, a: u32) -> u32 {
+    if a <= 1u32 { return v }
+    let rem = v % a
+    if rem == 0u32 { v } else { v + (a - rem) }
+}
+
+fn cx_unwrap(in ts: types.TypePool, ty: u32) -> u32 {
+    var u = ty
+    for _ in 0u32..16u32 {
+        if types.kind_of(ts, u) == types.TK_DISTINCT {
+            u = ts.distincts[usize.from(types.payload_of(ts, u))].underlying
+        } else {
+            break
+        }
+    }
+    u
+}
+
+fn cx_is_unit_or_never(in ts: types.TypePool, ty: u32) -> bool {
+    let k = types.kind_of(ts, cx_unwrap(ts, ty))
+    (k == types.TK_UNIT) or (k == types.TK_NEVER)
+}
+
+fn cx_is_float(in ts: types.TypePool, ty: u32) -> bool {
+    let k = types.kind_of(ts, cx_unwrap(ts, ty))
+    (k == types.TK_F32) or (k == types.TK_F64)
+}
+
+fn cx_is_int64(in ts: types.TypePool, ty: u32) -> bool {
+    let k = types.kind_of(ts, cx_unwrap(ts, ty))
+    (k == types.TK_I64) or (k == types.TK_U64) or (k == types.TK_ISIZE) or (k == types.TK_USIZE) or
+    (k == types.TK_CPTR) or (k == types.TK_CSTR)
+}
+
+fn cx_is_aggregate(in ts: types.TypePool, ty: u32) -> bool {
+    let k = types.kind_of(ts, cx_unwrap(ts, ty))
+    (k == types.TK_STRUCT) or (k == types.TK_ARRAY) or (k == types.TK_TUPLE) or (k == types.TK_STR)
+}
+
+fn cx_is_supported_type(in ts: types.TypePool, ty: u32) -> bool {
+    let u = cx_unwrap(ts, ty)
+    let k = types.kind_of(ts, u)
+    if (k == types.TK_UNIT) or (k == types.TK_NEVER) or (k == types.TK_BOOL) or
+        (k == types.TK_I8) or (k == types.TK_I16) or (k == types.TK_I32) or (k == types.TK_I64) or (k == types.TK_ISIZE) or
+        (k == types.TK_U8) or (k == types.TK_U16) or (k == types.TK_U32) or (k == types.TK_U64) or (k == types.TK_USIZE) or
+        (k == types.TK_F32) or (k == types.TK_F64) or (k == types.TK_CPTR) or (k == types.TK_CSTR) or
+        (k == types.TK_STRUCT) or (k == types.TK_ARRAY) or (k == types.TK_TUPLE) or (k == types.TK_STR) {
+        return true
+    }
+    if k == types.TK_ENUM {
+        let ep = usize.from(types.payload_of(ts, u))
+        let nv = Vec.len(ts.enums[ep].variants)
+        for vi in 0usize..nv {
+            if Vec.len(ts.enums[ep].variants[vi].payloads) > 0usize {
+                return false
+            }
+        }
+        return true
+    }
+    false
+}
+
+fn cx_type_size(in ts: types.TypePool, ty: u32) -> u32 needs Alloc {
+    let u = cx_unwrap(ts, ty)
+    if cx_is_unit_or_never(ts, u) { return 0u32 }
+    let lay = types.layout_of(ts, u)
+    if lay.valid and (lay.size > 0u64) { u32.trunc(lay.size) } else { 8u32 }
+}
+
+fn cx_alloc_slot(inout cx: CxEmitter, sz: u32) -> i32 {
+    let want = if sz < 8u32 { 8u32 } else { sz }
+    cx.frame_bytes = cx_align_up(cx.frame_bytes + want, 8u32)
+    0 - i32.trunc(cx.frame_bytes)
+}
+
+fn cx_push_aligned(inout cx: CxEmitter, reg: u8) needs Alloc {
+    x86_64.sub_ri64(inout cx.cb, x86_64.RSP, 16)
+    x86_64.mov_mr64(inout cx.cb, x86_64.RSP, 0, reg)
+    cx.pushed_bytes = cx.pushed_bytes + 16u32
+}
+
+fn cx_pop_aligned(inout cx: CxEmitter, reg: u8) needs Alloc {
+    x86_64.mov_rm64(inout cx.cb, reg, x86_64.RSP, 0)
+    x86_64.add_ri64(inout cx.cb, x86_64.RSP, 16)
+    if cx.pushed_bytes >= 16u32 { cx.pushed_bytes = cx.pushed_bytes - 16u32 }
+}
+
+fn cx_push_xmm_aligned(inout cx: CxEmitter, xmm: u8, is64: bool) needs Alloc {
+    x86_64.sub_ri64(inout cx.cb, x86_64.RSP, 16)
+    if is64 {
+        x86_64.movsd_mx(inout cx.cb, x86_64.RSP, 0, xmm)
+    } else {
+        x86_64.movss_mx(inout cx.cb, x86_64.RSP, 0, xmm)
+    }
+    cx.pushed_bytes = cx.pushed_bytes + 16u32
+}
+
+fn cx_pop_xmm_aligned(inout cx: CxEmitter, xmm: u8, is64: bool) needs Alloc {
+    if is64 {
+        x86_64.movsd_xm(inout cx.cb, xmm, x86_64.RSP, 0)
+    } else {
+        x86_64.movss_xm(inout cx.cb, xmm, x86_64.RSP, 0)
+    }
+    x86_64.add_ri64(inout cx.cb, x86_64.RSP, 16)
+    if cx.pushed_bytes >= 16u32 { cx.pushed_bytes = cx.pushed_bytes - 16u32 }
+}
+
+fn cx_add_rodata(inout cx: CxEmitter, s: Str) -> u32 needs Alloc {
+    let off = u32.trunc(Vec.len(cx.rodata))
+    let n = Slice.len(s)
+    for i in 0usize..n {
+        Vec.push(inout cx.rodata, s[i])
+    }
+    Vec.push(inout cx.rodata, 0u8)
+    off
+}
+
+fn cx_parse_u64(raw: Str) -> u64 {
+    let n = Slice.len(raw)
+    var i: usize = 0usize
+    var base: u64 = 10u64
+    if (n >= 2usize) and (raw[0usize] == '0') {
+        if (raw[1usize] == 'x') or (raw[1usize] == 'X') {
+            base = 16u64
+            i = 2usize
+        } else if (raw[1usize] == 'b') or (raw[1usize] == 'B') {
+            base = 2u64
+            i = 2usize
+        } else if (raw[1usize] == 'o') or (raw[1usize] == 'O') {
+            base = 8u64
+            i = 2usize
+        }
+    }
+    var acc: u64 = 0u64
+    loop {
+        if i >= n { break }
+        let c = raw[i]
+        if c == '_' {
+            i = i + 1usize
+            continue
+        }
+        if (c == 'i') or (c == 'u') { break }
+        var d: u64 = 0u64
+        if (c >= '0') and (c <= '9') { d = u64.from(c - '0') }
+        else if (base == 16u64) and (c >= 'a') and (c <= 'f') { d = u64.from(10u8 + (c - 'a')) }
+        else if (base == 16u64) and (c >= 'A') and (c <= 'F') { d = u64.from(10u8 + (c - 'A')) }
+        else { break }
+        acc = (acc *% base) +% d
+        i = i + 1usize
+    }
+    acc
+}
+
+fn cx_hex_nibble(c: u8) -> u8 {
+    if (c >= '0') and (c <= '9') { return c - '0' }
+    if (c >= 'a') and (c <= 'f') { return 10u8 + (c - 'a') }
+    if (c >= 'A') and (c <= 'F') { return 10u8 + (c - 'A') }
+    255u8
+}
+
+fn cx_unquote_str(raw: Str) -> String needs Alloc {
+    let n = Slice.len(raw)
+    var out = String.with_capacity(n)
+    if (n < 2usize) or (raw[0usize] != '"') or (raw[n - 1usize] != '"') {
+        String.push_str(inout out, raw)
+        return out
+    }
+    var i: usize = 1usize
+    let end = n - 1usize
+    loop {
+        if i >= end { break }
+        let c = raw[i]
+        if (c == '\\') and ((i + 1usize) < end) {
+            i = i + 1usize
+            let e = raw[i]
+            if e == 'n' { String.push_str(inout out, "\n") }
+            else if e == 'r' { String.push_str(inout out, "\r") }
+            else if e == 't' { String.push_str(inout out, "\t") }
+            else if e == '0' {
+                var nul = [0u8]
+                String.push_str(inout out, Slice.as_view(nul))
+            }
+            else if e == '\\' { String.push_str(inout out, "\\") }
+            else if e == '"' { String.push_str(inout out, "\"") }
+            else if e == 39u8 { String.push_str(inout out, "'") }
+            else if (e == 'x') and ((i + 2usize) < end) {
+                let hi = cx_hex_nibble(raw[i + 1usize])
+                let lo = cx_hex_nibble(raw[i + 2usize])
+                if (hi <= 15u8) and (lo <= 15u8) {
+                    var xb = [(hi << 4u8) | lo]
+                    String.push_str(inout out, Slice.as_view(xb))
+                    i = i + 2usize
+                } else {
+                    var b = [e]
+                    String.push_str(inout out, Slice.as_view(b))
+                }
+            }
+            else {
+                var b = [e]
+                String.push_str(inout out, Slice.as_view(b))
+            }
+        } else {
+            var b = [c]
+            String.push_str(inout out, Slice.as_view(b))
+        }
+        i = i + 1usize
+    }
+    out
+}
+
+fn cx_gp_arg_reg(is_win64: bool, idx: usize) -> u8 {
+    if is_win64 {
+        if idx == 0usize { return x86_64.RCX }
+        if idx == 1usize { return x86_64.RDX }
+        if idx == 2usize { return x86_64.R8 }
+        return x86_64.R9
+    }
+    if idx == 0usize { return x86_64.RDI }
+    if idx == 1usize { return x86_64.RSI }
+    if idx == 2usize { return x86_64.RDX }
+    if idx == 3usize { return x86_64.RCX }
+    if idx == 4usize { return x86_64.R8 }
+    x86_64.R9
+}
+
+fn cx_fp_arg_reg(idx: usize) -> u8 {
+    if idx == 0usize { return x86_64.XMM0 }
+    if idx == 1usize { return x86_64.XMM1 }
+    if idx == 2usize { return x86_64.XMM2 }
+    if idx == 3usize { return x86_64.XMM3 }
+    if idx == 4usize { return x86_64.XMM4 }
+    x86_64.XMM5
+}
+
+fn cx_emit_narrow(inout cx: CxEmitter, in ts: types.TypePool, ty: u32) needs Alloc {
+    let k = types.kind_of(ts, cx_unwrap(ts, ty))
+    if k == types.TK_I8 { x86_64.movsx_r64_r8(inout cx.cb, x86_64.RAX, x86_64.RAX) }
+    else if k == types.TK_U8 { x86_64.movzx_r64_r8(inout cx.cb, x86_64.RAX, x86_64.RAX) }
+    else if k == types.TK_I16 { x86_64.movsx_r64_r16(inout cx.cb, x86_64.RAX, x86_64.RAX) }
+    else if k == types.TK_U16 { x86_64.movzx_r64_r16(inout cx.cb, x86_64.RAX, x86_64.RAX) }
+    else if k == types.TK_I32 { x86_64.movsx_r64_r32(inout cx.cb, x86_64.RAX, x86_64.RAX) }
+    else if (k == types.TK_U32) or (k == types.TK_ENUM) { x86_64.mov_rr32(inout cx.cb, x86_64.RAX, x86_64.RAX) }
+    else if k == types.TK_BOOL {
+        x86_64.test_rr32(inout cx.cb, x86_64.RAX, x86_64.RAX)
+        x86_64.setcc(inout cx.cb, x86_64.CC_NE, x86_64.RAX)
+        x86_64.movzx_r64_r8(inout cx.cb, x86_64.RAX, x86_64.RAX)
+    }
+}
+
+fn cx_load_typed(inout cx: CxEmitter, in ts: types.TypePool, base: u8, disp: i32, ty: u32) needs Alloc {
+    let u = cx_unwrap(ts, ty)
+    if cx_is_float(ts, u) {
+        if types.kind_of(ts, u) == types.TK_F32 {
+            x86_64.movss_xm(inout cx.cb, x86_64.XMM0, base, disp)
+        } else {
+            x86_64.movsd_xm(inout cx.cb, x86_64.XMM0, base, disp)
+        }
+        return
+    }
+    let sz = cx_type_size(ts, u)
+    let sgn = types.is_signed_int(ts, u)
+    if sz == 1u32 {
+        if sgn { x86_64.movsx_r64_m8(inout cx.cb, x86_64.RAX, base, disp) }
+        else { x86_64.movzx_r64_m8(inout cx.cb, x86_64.RAX, base, disp) }
+    } else if sz == 2u32 {
+        if sgn { x86_64.movsx_r64_m16(inout cx.cb, x86_64.RAX, base, disp) }
+        else { x86_64.movzx_r64_m16(inout cx.cb, x86_64.RAX, base, disp) }
+    } else if sz == 4u32 {
+        if sgn { x86_64.movsx_r64_m32(inout cx.cb, x86_64.RAX, base, disp) }
+        else { x86_64.mov_rm32(inout cx.cb, x86_64.RAX, base, disp) }
+    } else {
+        x86_64.mov_rm64(inout cx.cb, x86_64.RAX, base, disp)
+    }
+}
+
+fn cx_store_typed(inout cx: CxEmitter, in ts: types.TypePool, base: u8, disp: i32, ty: u32) needs Alloc {
+    let u = cx_unwrap(ts, ty)
+    if cx_is_float(ts, u) {
+        if types.kind_of(ts, u) == types.TK_F32 {
+            x86_64.movss_mx(inout cx.cb, base, disp, x86_64.XMM0)
+        } else {
+            x86_64.movsd_mx(inout cx.cb, base, disp, x86_64.XMM0)
+        }
+        return
+    }
+    let sz = cx_type_size(ts, u)
+    if sz == 1u32 { x86_64.mov_mr8(inout cx.cb, base, disp, x86_64.RAX) }
+    else if sz == 2u32 { x86_64.mov_mr16(inout cx.cb, base, disp, x86_64.RAX) }
+    else if sz == 4u32 { x86_64.mov_mr32(inout cx.cb, base, disp, x86_64.RAX) }
+    else { x86_64.mov_mr64(inout cx.cb, base, disp, x86_64.RAX) }
+}
+
+// Copies bytes from [src] to [dst] using only caller-saved R10/R11/RCX/RDX (never touches RDI/RSI on Win64).
+fn cx_memcpy_const(inout cx: CxEmitter, dst: u8, src: u8, bytes: u32) needs Alloc {
+    if bytes == 0u32 { return }
+    x86_64.mov_rr64(inout cx.cb, x86_64.R10, dst)
+    x86_64.mov_rr64(inout cx.cb, x86_64.R11, src)
+    let words = bytes / 8u32
+    let rem = bytes % 8u32
+    if words > 0u32 {
+        x86_64.mov_ri64(inout cx.cb, x86_64.RCX, u64.from(words))
+        let lp = x86_64.new_label(inout cx.cb)
+        x86_64.bind_label(inout cx.cb, lp)
+        x86_64.mov_rm64(inout cx.cb, x86_64.RDX, x86_64.R11, 0)
+        x86_64.mov_mr64(inout cx.cb, x86_64.R10, 0, x86_64.RDX)
+        x86_64.add_ri64(inout cx.cb, x86_64.R11, 8)
+        x86_64.add_ri64(inout cx.cb, x86_64.R10, 8)
+        x86_64.dec_r64(inout cx.cb, x86_64.RCX)
+        x86_64.jcc_label(inout cx.cb, x86_64.CC_NE, lp)
+    }
+    var off: i32 = 0
+    for _ in 0u32..rem {
+        x86_64.movzx_r64_m8(inout cx.cb, x86_64.RDX, x86_64.R11, off)
+        x86_64.mov_mr8(inout cx.cb, x86_64.R10, off, x86_64.RDX)
+        off = off + 1
+    }
+}
+
+fn cx_memzero_const(inout cx: CxEmitter, dst: u8, bytes: u32) needs Alloc {
+    if bytes == 0u32 { return }
+    x86_64.mov_rr64(inout cx.cb, x86_64.R10, dst)
+    x86_64.xor_rr32(inout cx.cb, x86_64.RDX, x86_64.RDX)
+    let words = bytes / 8u32
+    let rem = bytes % 8u32
+    if words > 0u32 {
+        x86_64.mov_ri64(inout cx.cb, x86_64.RCX, u64.from(words))
+        let lp = x86_64.new_label(inout cx.cb)
+        x86_64.bind_label(inout cx.cb, lp)
+        x86_64.mov_mr64(inout cx.cb, x86_64.R10, 0, x86_64.RDX)
+        x86_64.add_ri64(inout cx.cb, x86_64.R10, 8)
+        x86_64.dec_r64(inout cx.cb, x86_64.RCX)
+        x86_64.jcc_label(inout cx.cb, x86_64.CC_NE, lp)
+    }
+    var off: i32 = 0
+    for _ in 0u32..rem {
+        x86_64.mov_mr8(inout cx.cb, x86_64.R10, off, x86_64.RDX)
+        off = off + 1
+    }
+}
+
+fn cx_collect_pat(inout cx: CxEmitter, in pool: ast.AstPool, in sr: sema.SemaResult, pat: u32) needs Alloc {
+    if (pat == ast.INVALID_NODE) or (usize.from(pat) >= Vec.len(pool.kinds)) { return }
+    let idx = usize.from(pat)
+    if (pool.kinds[idx] == ast.NODE_PATTERN_PATH) and (sr.node_target_kinds[idx] == sema.TGT_LOCAL) {
+        let lid = usize.from(sr.node_targets[idx])
+        if (lid < Vec.len(sr.locals)) and (cx.local_slots[lid] == 0) {
+            let sl = cx_alloc_slot(inout cx, cx_type_size(sr.types, sr.locals[lid].ty))
+            cx.local_slots[lid] = sl
+            cx.local_is_ptr[lid] = 0u8
+        }
+    }
+}
+
+fn cx_collect_locals(inout cx: CxEmitter, in pool: ast.AstPool, in sr: sema.SemaResult, id: u32) needs Alloc {
+    if (id == ast.INVALID_NODE) or (usize.from(id) >= Vec.len(pool.kinds)) { return }
+    let idx = usize.from(id)
+    let k = pool.kinds[idx]
+    if k == ast.NODE_VAR_STMT {
+        let lid = usize.from(sr.node_targets[idx])
+        if (lid < Vec.len(sr.locals)) and (cx.local_slots[lid] == 0) {
+            let sl = cx_alloc_slot(inout cx, cx_type_size(sr.types, sr.locals[lid].ty))
+            cx.local_slots[lid] = sl
+            cx.local_is_ptr[lid] = 0u8
+        }
+        cx_collect_locals(inout cx, pool, sr, pool.b[idx])
+        return
+    }
+    if k == ast.NODE_LET_STMT {
+        cx_collect_pat(inout cx, pool, sr, pool.a[idx])
+        cx_collect_locals(inout cx, pool, sr, pool.c[idx])
+        return
+    }
+    if k == ast.NODE_FOR_STMT {
+        let fsl = cx_alloc_slot(inout cx, 16u32)
+        cx.expr_slots[idx] = fsl
+        cx_collect_pat(inout cx, pool, sr, pool.a[idx])
+        cx_collect_locals(inout cx, pool, sr, pool.b[idx])
+        cx_collect_locals(inout cx, pool, sr, pool.c[idx])
+        return
+    }
+    if k == ast.NODE_IF_EXPR {
+        cx_collect_locals(inout cx, pool, sr, pool.a[idx])
+        cx_collect_locals(inout cx, pool, sr, pool.b[idx])
+        cx_collect_locals(inout cx, pool, sr, pool.c[idx])
+        return
+    }
+    if k == ast.NODE_LITERAL_EXPR {
+        if u8.trunc(pool.c[idx]) == token.TOK_STRING_LIT {
+            let ssl = cx_alloc_slot(inout cx, 16u32)
+            cx.expr_slots[idx] = ssl
+        }
+        return
+    }
+    if (k == ast.NODE_STRUCT_LIT_EXPR) or (k == ast.NODE_ARRAY_EXPR) or (k == ast.NODE_TUPLE_EXPR) {
+        let ty = sr.node_types[idx]
+        if cx_is_aggregate(sr.types, ty) {
+            let sl = cx_alloc_slot(inout cx, cx_type_size(sr.types, ty))
+            cx.expr_slots[idx] = sl
+        }
+        let st = pool.a[idx]
+        let cnt = pool.b[idx]
+        for i in 0u32..cnt {
+            let ch = pool.lists[usize.from(st + i)]
+            if k == ast.NODE_STRUCT_LIT_EXPR {
+                cx_collect_locals(inout cx, pool, sr, pool.a[usize.from(ch)])
+            } else {
+                cx_collect_locals(inout cx, pool, sr, ch)
+            }
+        }
+        if k == ast.NODE_STRUCT_LIT_EXPR {
+            cx_collect_locals(inout cx, pool, sr, pool.c[idx])
+        }
+        return
+    }
+    if k == ast.NODE_BLOCK {
+        let st = pool.a[idx]
+        let cnt = pool.b[idx]
+        for i in 0u32..cnt {
+            cx_collect_locals(inout cx, pool, sr, pool.lists[usize.from(st + i)])
+        }
+        return
+    }
+    if k == ast.NODE_CALL_EXPR {
+        let rty = sr.node_types[idx]
+        if cx_is_aggregate(sr.types, rty) {
+            let rsl = cx_alloc_slot(inout cx, cx_type_size(sr.types, rty))
+            cx.expr_slots[idx] = rsl
+        }
+        cx_collect_locals(inout cx, pool, sr, pool.c[idx])
+        let st = pool.a[idx]
+        let cnt = pool.b[idx]
+        for i in 0u32..cnt {
+            let arg = pool.lists[usize.from(st + i)]
+            cx_collect_locals(inout cx, pool, sr, pool.a[usize.from(arg)])
+        }
+        return
+    }
+    if (k == ast.NODE_LOOP_EXPR) or (k == ast.NODE_RETURN_STMT) or (k == ast.NODE_BREAK_STMT) or
+        (k == ast.NODE_EXPR_STMT) or (k == ast.NODE_UNARY_EXPR) or (k == ast.NODE_MOVE_EXPR) or
+        (k == ast.NODE_FIELD_EXPR) or (k == ast.NODE_TUPLE_INDEX_EXPR) {
+        cx_collect_locals(inout cx, pool, sr, pool.a[idx])
+        return
+    }
+    if (k == ast.NODE_ASSIGN_STMT) or (k == ast.NODE_BINARY_EXPR) or (k == ast.NODE_RANGE_EXPR) or (k == ast.NODE_INDEX_EXPR) {
+        cx_collect_locals(inout cx, pool, sr, pool.a[idx])
+        cx_collect_locals(inout cx, pool, sr, pool.b[idx])
+        return
+    }
+}
+
+fn cx_emit_place_addr(
+    inout cx: CxEmitter,
+    in pool: ast.AstPool,
+    in sr: sema.SemaResult,
+    in strings: intern.StringInterner,
+    id: u32,
+    dst: u8,
+    inout diags: diag.DiagBag,
+) -> bool needs Alloc {
+    let idx = usize.from(id)
+    let k = pool.kinds[idx]
+    if (k == ast.NODE_IDENT_EXPR) and (sr.node_target_kinds[idx] == sema.TGT_LOCAL) {
+        let lid = usize.from(sr.node_targets[idx])
+        let slot = cx.local_slots[lid]
+        if cx.local_is_ptr[lid] != 0u8 {
+            x86_64.mov_rm64(inout cx.cb, dst, x86_64.RBP, slot)
+        } else {
+            x86_64.lea_rm64(inout cx.cb, dst, x86_64.RBP, slot)
+        }
+        return true
+    }
+    if k == ast.NODE_FIELD_EXPR {
+        let base = pool.a[idx]
+        let bty = cx_unwrap(sr.types, sr.node_types[usize.from(base)])
+        if types.kind_of(sr.types, bty) != types.TK_STRUCT {
+            cx.failed = true
+            diag.error(inout diags, "E_EMIT_NATIVE", ast.span_of(pool, id), "unsupported field base in x86-64 container emitter")
+            return false
+        }
+        if !cx_emit_place_addr(inout cx, pool, sr, strings, base, dst, inout diags) { return false }
+        let sp = usize.from(types.payload_of(sr.types, bty))
+        let sl = types.struct_layout_of(sr.types, bty)
+        let fname = pool.names[idx]
+        let nf = Vec.len(sr.types.structs[sp].fields)
+        for fi in 0usize..nf {
+            if sr.types.structs[sp].fields[fi].name == fname {
+                let foff = u32.trunc(sl.fields[fi].byte_offset)
+                if foff > 0u32 {
+                    x86_64.add_ri64(inout cx.cb, dst, i32.trunc(foff))
+                }
+                return true
+            }
+        }
+        cx.failed = true
+        diag.error(inout diags, "E_EMIT_NATIVE", ast.span_of(pool, id), "struct field not found in x86-64 container emitter")
+        return false
+    }
+    if k == ast.NODE_TUPLE_INDEX_EXPR {
+        let base = pool.a[idx]
+        if !cx_emit_place_addr(inout cx, pool, sr, strings, base, dst, inout diags) { return false }
+        let tidx = usize.from(pool.c[idx])
+        let bty = cx_unwrap(sr.types, sr.node_types[usize.from(base)])
+        let tp = usize.from(types.payload_of(sr.types, bty))
+        var off: u32 = 0u32
+        for i in 0usize..tidx {
+            let et = sr.types.tuples[tp].elems[i]
+            let lay = types.layout_of(sr.types, et)
+            let ea = if lay.valid and (lay.align > 0u64) { u32.trunc(lay.align) } else { 8u32 }
+            off = cx_align_up(off, ea) + cx_type_size(sr.types, et)
+        }
+        let ft = sr.types.tuples[tp].elems[tidx]
+        let flay = types.layout_of(sr.types, ft)
+        let fa = if flay.valid and (flay.align > 0u64) { u32.trunc(flay.align) } else { 8u32 }
+        off = cx_align_up(off, fa)
+        if off > 0u32 {
+            x86_64.add_ri64(inout cx.cb, dst, i32.trunc(off))
+        }
+        return true
+    }
+    if k == ast.NODE_INDEX_EXPR {
+        let base = pool.a[idx]
+        let bty = cx_unwrap(sr.types, sr.node_types[usize.from(base)])
+        if types.kind_of(sr.types, bty) != types.TK_ARRAY {
+            cx.failed = true
+            diag.error(inout diags, "E_EMIT_NATIVE", ast.span_of(pool, id), "unsupported index target in x86-64 container emitter")
+            return false
+        }
+        let arr = sr.types.arrays[usize.from(types.payload_of(sr.types, bty))]
+        let esz = cx_type_size(sr.types, arr.elem)
+        if !cx_emit_place_addr(inout cx, pool, sr, strings, base, x86_64.RAX, inout diags) { return false }
+        cx_push_aligned(inout cx, x86_64.RAX)
+        if !cx_emit_expr(inout cx, pool, sr, strings, pool.b[idx], true, inout diags) { return false }
+        let ity = cx_unwrap(sr.types, sr.node_types[usize.from(pool.b[idx])])
+        if !cx_is_int64(sr.types, ity) {
+            if types.is_signed_int(sr.types, ity) { x86_64.movsx_r64_r32(inout cx.cb, x86_64.RAX, x86_64.RAX) }
+            else { x86_64.mov_rr32(inout cx.cb, x86_64.RAX, x86_64.RAX) }
+        }
+        let ok_lbl = x86_64.new_label(inout cx.cb)
+        x86_64.mov_ri64(inout cx.cb, x86_64.R11, arr.length)
+        x86_64.cmp_rr64(inout cx.cb, x86_64.RAX, x86_64.R11)
+        x86_64.jcc_label(inout cx.cb, x86_64.CC_B, ok_lbl)
+        x86_64.ud2(inout cx.cb)
+        x86_64.bind_label(inout cx.cb, ok_lbl)
+        x86_64.mov_ri64(inout cx.cb, x86_64.R11, u64.from(esz))
+        x86_64.imul_rr64(inout cx.cb, x86_64.RAX, x86_64.R11)
+        cx_pop_aligned(inout cx, dst)
+        x86_64.add_rr64(inout cx.cb, dst, x86_64.RAX)
+        return true
+    }
+    let expr_ty = cx_unwrap(sr.types, sr.node_types[idx])
+    if cx_is_aggregate(sr.types, expr_ty) {
+        if !cx_emit_expr(inout cx, pool, sr, strings, id, true, inout diags) { return false }
+        if dst != x86_64.RAX {
+            x86_64.mov_rr64(inout cx.cb, dst, x86_64.RAX)
+        }
+        return true
+    }
+    cx.failed = true
+    diag.error(inout diags, "E_EMIT_NATIVE", ast.span_of(pool, id), "unsupported lvalue in x86-64 container emitter")
+    false
+}
+
+fn cx_emit_trap_overflow(inout cx: CxEmitter, is_unsigned: bool) needs Alloc {
+    let ok = x86_64.new_label(inout cx.cb)
+    x86_64.jcc_label(inout cx.cb, if is_unsigned { x86_64.CC_AE } else { x86_64.CC_NO }, ok)
+    x86_64.ud2(inout cx.cb)
+    x86_64.bind_label(inout cx.cb, ok)
+}
+
+fn cx_check_narrow_range(inout cx: CxEmitter, in ts: types.TypePool, ty: u32) needs Alloc {
+    let k = types.kind_of(ts, cx_unwrap(ts, ty))
+    if (k != types.TK_I8) and (k != types.TK_U8) and (k != types.TK_I16) and (k != types.TK_U16) {
+        return
+    }
+    let ok = x86_64.new_label(inout cx.cb)
+    if k == types.TK_U8 {
+        x86_64.cmp_ri64(inout cx.cb, x86_64.RAX, 255)
+        x86_64.jcc_label(inout cx.cb, x86_64.CC_BE, ok)
+    } else if k == types.TK_U16 {
+        x86_64.cmp_ri64(inout cx.cb, x86_64.RAX, 65535)
+        x86_64.jcc_label(inout cx.cb, x86_64.CC_BE, ok)
+    } else if k == types.TK_I8 {
+        x86_64.cmp_ri64(inout cx.cb, x86_64.RAX, -128)
+        let bad = x86_64.new_label(inout cx.cb)
+        x86_64.jcc_label(inout cx.cb, x86_64.CC_L, bad)
+        x86_64.cmp_ri64(inout cx.cb, x86_64.RAX, 127)
+        x86_64.jcc_label(inout cx.cb, x86_64.CC_LE, ok)
+        x86_64.bind_label(inout cx.cb, bad)
+    } else {
+        x86_64.cmp_ri64(inout cx.cb, x86_64.RAX, -32768)
+        let bad = x86_64.new_label(inout cx.cb)
+        x86_64.jcc_label(inout cx.cb, x86_64.CC_L, bad)
+        x86_64.cmp_ri64(inout cx.cb, x86_64.RAX, 32767)
+        x86_64.jcc_label(inout cx.cb, x86_64.CC_LE, ok)
+        x86_64.bind_label(inout cx.cb, bad)
+    }
+    x86_64.ud2(inout cx.cb)
+    x86_64.bind_label(inout cx.cb, ok)
+}
+
+fn cx_emit_binary(
+    inout cx: CxEmitter,
+    in pool: ast.AstPool,
+    in sr: sema.SemaResult,
+    in strings: intern.StringInterner,
+    id: u32,
+    inout diags: diag.DiagBag,
+) -> bool needs Alloc {
+    let idx = usize.from(id)
+    let op = u8.trunc(pool.c[idx])
+    let lhs = pool.a[idx]
+    let rhs = pool.b[idx]
+    let lty = cx_unwrap(sr.types, sr.node_types[usize.from(lhs)])
+    let rty = cx_unwrap(sr.types, sr.node_types[idx])
+
+    if op == token.TOK_KW_AND {
+        if !cx_emit_expr(inout cx, pool, sr, strings, lhs, true, inout diags) { return false }
+        let false_lbl = x86_64.new_label(inout cx.cb)
+        let end_lbl = x86_64.new_label(inout cx.cb)
+        x86_64.test_rr32(inout cx.cb, x86_64.RAX, x86_64.RAX)
+        x86_64.jcc_label(inout cx.cb, x86_64.CC_E, false_lbl)
+        if !cx_emit_expr(inout cx, pool, sr, strings, rhs, true, inout diags) { return false }
+        x86_64.jmp_label(inout cx.cb, end_lbl)
+        x86_64.bind_label(inout cx.cb, false_lbl)
+        x86_64.xor_rr32(inout cx.cb, x86_64.RAX, x86_64.RAX)
+        x86_64.bind_label(inout cx.cb, end_lbl)
+        return true
+    }
+    if op == token.TOK_KW_OR {
+        if !cx_emit_expr(inout cx, pool, sr, strings, lhs, true, inout diags) { return false }
+        let true_lbl = x86_64.new_label(inout cx.cb)
+        let end_lbl = x86_64.new_label(inout cx.cb)
+        x86_64.test_rr32(inout cx.cb, x86_64.RAX, x86_64.RAX)
+        x86_64.jcc_label(inout cx.cb, x86_64.CC_NE, true_lbl)
+        if !cx_emit_expr(inout cx, pool, sr, strings, rhs, true, inout diags) { return false }
+        x86_64.jmp_label(inout cx.cb, end_lbl)
+        x86_64.bind_label(inout cx.cb, true_lbl)
+        x86_64.mov_ri32(inout cx.cb, x86_64.RAX, 1u32)
+        x86_64.bind_label(inout cx.cb, end_lbl)
+        return true
+    }
+
+    if cx_is_float(sr.types, lty) {
+        let is64 = types.kind_of(sr.types, lty) == types.TK_F64
+        if !cx_emit_expr(inout cx, pool, sr, strings, lhs, true, inout diags) { return false }
+        cx_push_xmm_aligned(inout cx, x86_64.XMM0, is64)
+        if !cx_emit_expr(inout cx, pool, sr, strings, rhs, true, inout diags) { return false }
+        if is64 { x86_64.movsd_xx(inout cx.cb, x86_64.XMM1, x86_64.XMM0) }
+        else { x86_64.movss_xx(inout cx.cb, x86_64.XMM1, x86_64.XMM0) }
+        cx_pop_xmm_aligned(inout cx, x86_64.XMM0, is64)
+
+        if op == token.TOK_PLUS {
+            if is64 { x86_64.addsd(inout cx.cb, x86_64.XMM0, x86_64.XMM1) } else { x86_64.addss(inout cx.cb, x86_64.XMM0, x86_64.XMM1) }
+            return true
+        }
+        if op == token.TOK_MINUS {
+            if is64 { x86_64.subsd(inout cx.cb, x86_64.XMM0, x86_64.XMM1) } else { x86_64.subss(inout cx.cb, x86_64.XMM0, x86_64.XMM1) }
+            return true
+        }
+        if op == token.TOK_STAR {
+            if is64 { x86_64.mulsd(inout cx.cb, x86_64.XMM0, x86_64.XMM1) } else { x86_64.mulss(inout cx.cb, x86_64.XMM0, x86_64.XMM1) }
+            return true
+        }
+        if op == token.TOK_SLASH {
+            if is64 { x86_64.divsd(inout cx.cb, x86_64.XMM0, x86_64.XMM1) } else { x86_64.divss(inout cx.cb, x86_64.XMM0, x86_64.XMM1) }
+            return true
+        }
+        // NaN-safe float comparisons: == uses E & NP, != uses NE | P, < / <= swap operands and use A / AE.
+        if (op == token.TOK_EQ_EQ) or (op == token.TOK_BANG_EQ) {
+            if is64 { x86_64.ucomisd(inout cx.cb, x86_64.XMM0, x86_64.XMM1) } else { x86_64.ucomiss(inout cx.cb, x86_64.XMM0, x86_64.XMM1) }
+            if op == token.TOK_EQ_EQ {
+                x86_64.setcc(inout cx.cb, x86_64.CC_E, x86_64.RAX)
+                x86_64.setcc(inout cx.cb, x86_64.CC_NP, x86_64.RCX)
+                x86_64.movzx_r64_r8(inout cx.cb, x86_64.RAX, x86_64.RAX)
+                x86_64.movzx_r64_r8(inout cx.cb, x86_64.RCX, x86_64.RCX)
+                x86_64.and_rr64(inout cx.cb, x86_64.RAX, x86_64.RCX)
+            } else {
+                x86_64.setcc(inout cx.cb, x86_64.CC_NE, x86_64.RAX)
+                x86_64.setcc(inout cx.cb, x86_64.CC_P, x86_64.RCX)
+                x86_64.movzx_r64_r8(inout cx.cb, x86_64.RAX, x86_64.RAX)
+                x86_64.movzx_r64_r8(inout cx.cb, x86_64.RCX, x86_64.RCX)
+                x86_64.or_rr64(inout cx.cb, x86_64.RAX, x86_64.RCX)
+            }
+            return true
+        }
+        if (op == token.TOK_LT) or (op == token.TOK_LT_EQ) {
+            if is64 { x86_64.ucomisd(inout cx.cb, x86_64.XMM1, x86_64.XMM0) } else { x86_64.ucomiss(inout cx.cb, x86_64.XMM1, x86_64.XMM0) }
+            x86_64.setcc(inout cx.cb, if op == token.TOK_LT { x86_64.CC_A } else { x86_64.CC_AE }, x86_64.RAX)
+            x86_64.movzx_r64_r8(inout cx.cb, x86_64.RAX, x86_64.RAX)
+            return true
+        }
+        if (op == token.TOK_GT) or (op == token.TOK_GT_EQ) {
+            if is64 { x86_64.ucomisd(inout cx.cb, x86_64.XMM0, x86_64.XMM1) } else { x86_64.ucomiss(inout cx.cb, x86_64.XMM0, x86_64.XMM1) }
+            x86_64.setcc(inout cx.cb, if op == token.TOK_GT { x86_64.CC_A } else { x86_64.CC_AE }, x86_64.RAX)
+            x86_64.movzx_r64_r8(inout cx.cb, x86_64.RAX, x86_64.RAX)
+            return true
+        }
+        cx.failed = true
+        diag.error(inout diags, "E_EMIT_NATIVE", ast.span_of(pool, id), "unsupported float binary operator")
+        return false
+    }
+
+    if !cx_emit_expr(inout cx, pool, sr, strings, lhs, true, inout diags) { return false }
+    cx_push_aligned(inout cx, x86_64.RAX)
+    if !cx_emit_expr(inout cx, pool, sr, strings, rhs, true, inout diags) { return false }
+    x86_64.mov_rr64(inout cx.cb, x86_64.RCX, x86_64.RAX)
+    cx_pop_aligned(inout cx, x86_64.RAX)
+
+    let is64 = cx_is_int64(sr.types, lty)
+    let sgn = types.is_signed_int(sr.types, lty)
+    let narrow_int = (cx_type_size(sr.types, lty) < 4u32)
+
+    if op == token.TOK_PLUS {
+        if is64 { x86_64.add_rr64(inout cx.cb, x86_64.RAX, x86_64.RCX) } else { x86_64.add_rr32(inout cx.cb, x86_64.RAX, x86_64.RCX) }
+        cx_emit_trap_overflow(inout cx, (!sgn) and (!narrow_int))
+        if narrow_int {
+            if sgn { x86_64.movsx_r64_r32(inout cx.cb, x86_64.RAX, x86_64.RAX) }
+            cx_check_narrow_range(inout cx, sr.types, rty)
+        }
+        cx_emit_narrow(inout cx, sr.types, rty)
+        return true
+    }
+    if op == token.TOK_PLUS_PERCENT {
+        if is64 { x86_64.add_rr64(inout cx.cb, x86_64.RAX, x86_64.RCX) } else { x86_64.add_rr32(inout cx.cb, x86_64.RAX, x86_64.RCX) }
+        cx_emit_narrow(inout cx, sr.types, rty)
+        return true
+    }
+    if op == token.TOK_MINUS {
+        if is64 { x86_64.sub_rr64(inout cx.cb, x86_64.RAX, x86_64.RCX) } else { x86_64.sub_rr32(inout cx.cb, x86_64.RAX, x86_64.RCX) }
+        cx_emit_trap_overflow(inout cx, (!sgn) and (!narrow_int))
+        if narrow_int {
+            if sgn { x86_64.movsx_r64_r32(inout cx.cb, x86_64.RAX, x86_64.RAX) }
+            cx_check_narrow_range(inout cx, sr.types, rty)
+        }
+        cx_emit_narrow(inout cx, sr.types, rty)
+        return true
+    }
+    if op == token.TOK_MINUS_PERCENT {
+        if is64 { x86_64.sub_rr64(inout cx.cb, x86_64.RAX, x86_64.RCX) } else { x86_64.sub_rr32(inout cx.cb, x86_64.RAX, x86_64.RCX) }
+        cx_emit_narrow(inout cx, sr.types, rty)
+        return true
+    }
+    if op == token.TOK_STAR {
+        if sgn {
+            if is64 { x86_64.imul_rr64(inout cx.cb, x86_64.RAX, x86_64.RCX) } else { x86_64.imul_rr32(inout cx.cb, x86_64.RAX, x86_64.RCX) }
+            cx_emit_trap_overflow(inout cx, false)
+            if narrow_int {
+                x86_64.movsx_r64_r32(inout cx.cb, x86_64.RAX, x86_64.RAX)
+                cx_check_narrow_range(inout cx, sr.types, rty)
+            }
+        } else {
+            if is64 { x86_64.mul_r64(inout cx.cb, x86_64.RCX) } else { x86_64.mul_r32(inout cx.cb, x86_64.RCX) }
+            cx_emit_trap_overflow(inout cx, false)
+            if narrow_int {
+                cx_check_narrow_range(inout cx, sr.types, rty)
+            }
+        }
+        cx_emit_narrow(inout cx, sr.types, rty)
+        return true
+    }
+    if op == token.TOK_STAR_PERCENT {
+        if is64 { x86_64.imul_rr64(inout cx.cb, x86_64.RAX, x86_64.RCX) } else { x86_64.imul_rr32(inout cx.cb, x86_64.RAX, x86_64.RCX) }
+        cx_emit_narrow(inout cx, sr.types, rty)
+        return true
+    }
+    if (op == token.TOK_SLASH) or (op == token.TOK_PERCENT) {
+        let nz = x86_64.new_label(inout cx.cb)
+        if is64 { x86_64.test_rr64(inout cx.cb, x86_64.RCX, x86_64.RCX) } else { x86_64.test_rr32(inout cx.cb, x86_64.RCX, x86_64.RCX) }
+        x86_64.jcc_label(inout cx.cb, x86_64.CC_NE, nz)
+        x86_64.ud2(inout cx.cb)
+        x86_64.bind_label(inout cx.cb, nz)
+        if sgn {
+            let safe_div = x86_64.new_label(inout cx.cb)
+            if is64 { x86_64.cmp_ri64(inout cx.cb, x86_64.RCX, -1) } else { x86_64.cmp_ri32(inout cx.cb, x86_64.RCX, -1) }
+            x86_64.jcc_label(inout cx.cb, x86_64.CC_NE, safe_div)
+            if is64 {
+                x86_64.mov_ri64(inout cx.cb, x86_64.R11, 0x8000000000000000u64)
+                x86_64.cmp_rr64(inout cx.cb, x86_64.RAX, x86_64.R11)
+            } else {
+                x86_64.mov_ri32(inout cx.cb, x86_64.R11, 0x80000000u32)
+                x86_64.cmp_rr32(inout cx.cb, x86_64.RAX, x86_64.R11)
+            }
+            x86_64.jcc_label(inout cx.cb, x86_64.CC_NE, safe_div)
+            x86_64.ud2(inout cx.cb)
+            x86_64.bind_label(inout cx.cb, safe_div)
+            if is64 {
+                x86_64.cqo(inout cx.cb)
+                x86_64.idiv_r64(inout cx.cb, x86_64.RCX)
+            } else {
+                x86_64.cdq(inout cx.cb)
+                x86_64.idiv_r32(inout cx.cb, x86_64.RCX)
+            }
+        } else {
+            x86_64.xor_rr32(inout cx.cb, x86_64.RDX, x86_64.RDX)
+            if is64 { x86_64.div_r64(inout cx.cb, x86_64.RCX) }
+            else { x86_64.div_r32(inout cx.cb, x86_64.RCX) }
+        }
+        if op == token.TOK_PERCENT {
+            x86_64.mov_rr64(inout cx.cb, x86_64.RAX, x86_64.RDX)
+        } else if sgn and narrow_int {
+            x86_64.movsx_r64_r32(inout cx.cb, x86_64.RAX, x86_64.RAX)
+            cx_check_narrow_range(inout cx, sr.types, rty)
+        }
+        cx_emit_narrow(inout cx, sr.types, rty)
+        return true
+    }
+    if op == token.TOK_AMP {
+        x86_64.and_rr64(inout cx.cb, x86_64.RAX, x86_64.RCX)
+        cx_emit_narrow(inout cx, sr.types, rty)
+        return true
+    }
+    if op == token.TOK_PIPE {
+        x86_64.or_rr64(inout cx.cb, x86_64.RAX, x86_64.RCX)
+        cx_emit_narrow(inout cx, sr.types, rty)
+        return true
+    }
+    if op == token.TOK_CARET {
+        x86_64.xor_rr64(inout cx.cb, x86_64.RAX, x86_64.RCX)
+        cx_emit_narrow(inout cx, sr.types, rty)
+        return true
+    }
+    if op == token.TOK_SHL {
+        if is64 { x86_64.shl_cl64(inout cx.cb, x86_64.RAX) } else { x86_64.shl_cl32(inout cx.cb, x86_64.RAX) }
+        cx_emit_narrow(inout cx, sr.types, rty)
+        return true
+    }
+    if op == token.TOK_SHR {
+        if sgn {
+            if is64 { x86_64.sar_cl64(inout cx.cb, x86_64.RAX) } else { x86_64.sar_cl32(inout cx.cb, x86_64.RAX) }
+        } else {
+            if is64 { x86_64.shr_cl64(inout cx.cb, x86_64.RAX) } else { x86_64.shr_cl32(inout cx.cb, x86_64.RAX) }
+        }
+        cx_emit_narrow(inout cx, sr.types, rty)
+        return true
+    }
+
+    if is64 { x86_64.cmp_rr64(inout cx.cb, x86_64.RAX, x86_64.RCX) }
+    else { x86_64.cmp_rr32(inout cx.cb, x86_64.RAX, x86_64.RCX) }
+
+    var cc = x86_64.CC_E
+    if op == token.TOK_EQ_EQ { cc = x86_64.CC_E }
+    else if op == token.TOK_BANG_EQ { cc = x86_64.CC_NE }
+    else if op == token.TOK_LT { cc = if sgn { x86_64.CC_L } else { x86_64.CC_B } }
+    else if op == token.TOK_LT_EQ { cc = if sgn { x86_64.CC_LE } else { x86_64.CC_BE } }
+    else if op == token.TOK_GT { cc = if sgn { x86_64.CC_G } else { x86_64.CC_A } }
+    else if op == token.TOK_GT_EQ { cc = if sgn { x86_64.CC_GE } else { x86_64.CC_AE } }
+    else {
+        cx.failed = true
+        diag.error(inout diags, "E_EMIT_NATIVE", ast.span_of(pool, id), "unsupported binary operator")
+        return false
+    }
+    x86_64.setcc(inout cx.cb, cc, x86_64.RAX)
+    x86_64.movzx_r64_r8(inout cx.cb, x86_64.RAX, x86_64.RAX)
+    true
+}
+
+fn cx_emit_call(
+    inout cx: CxEmitter,
+    in pool: ast.AstPool,
+    in sr: sema.SemaResult,
+    in strings: intern.StringInterner,
+    id: u32,
+    ty: u32,
+    inout diags: diag.DiagBag,
+) -> bool needs Alloc {
+    let idx = usize.from(id)
+    let tk = sr.node_target_kinds[idx]
+    let target = sr.node_targets[idx]
+    let st = pool.a[idx]
+    let cnt = pool.b[idx]
+
+    if (tk == sema.TGT_BUILTIN_CAST_FROM) or (tk == sema.TGT_BUILTIN_CAST_TRUNC) or
+        (tk == sema.TGT_BUILTIN_CAST_SAT) or (tk == sema.TGT_BUILTIN_BITCAST) {
+        if cnt != 1u32 {
+            cx.failed = true
+            diag.error(inout diags, "E_EMIT_NATIVE", ast.span_of(pool, id), "cast requires one argument")
+            return false
+        }
+        let arg = pool.a[usize.from(pool.lists[usize.from(st)])]
+        let src_ty = cx_unwrap(sr.types, sr.node_types[usize.from(arg)])
+        let dst_ty = cx_unwrap(sr.types, ty)
+        if !cx_emit_expr(inout cx, pool, sr, strings, arg, true, inout diags) { return false }
+
+        let sk = types.kind_of(sr.types, src_ty)
+        let dk = types.kind_of(sr.types, dst_ty)
+        let sf = cx_is_float(sr.types, src_ty)
+        let df = cx_is_float(sr.types, dst_ty)
+
+        if tk == sema.TGT_BUILTIN_BITCAST {
+            if sf and (!df) {
+                if sk == types.TK_F32 { x86_64.movd_rx(inout cx.cb, x86_64.RAX, x86_64.XMM0) }
+                else { x86_64.movq_rx(inout cx.cb, x86_64.RAX, x86_64.XMM0) }
+            } else if (!sf) and df {
+                if dk == types.TK_F32 { x86_64.movd_xr(inout cx.cb, x86_64.XMM0, x86_64.RAX) }
+                else { x86_64.movq_xr(inout cx.cb, x86_64.XMM0, x86_64.RAX) }
+            }
+            return true
+        }
+        if sf and df {
+            if (sk == types.TK_F32) and (dk == types.TK_F64) { x86_64.cvtss2sd(inout cx.cb, x86_64.XMM0, x86_64.XMM0) }
+            else if (sk == types.TK_F64) and (dk == types.TK_F32) { x86_64.cvtsd2ss(inout cx.cb, x86_64.XMM0, x86_64.XMM0) }
+            return true
+        }
+        if (!sf) and df {
+            let ss = types.is_signed_int(sr.types, src_ty)
+            if !cx_is_int64(sr.types, src_ty) {
+                if ss { x86_64.movsx_r64_r32(inout cx.cb, x86_64.RAX, x86_64.RAX) }
+                else { x86_64.mov_rr32(inout cx.cb, x86_64.RAX, x86_64.RAX) }
+            }
+            if (!ss) and cx_is_int64(sr.types, src_ty) {
+                let big = x86_64.new_label(inout cx.cb)
+                let done = x86_64.new_label(inout cx.cb)
+                x86_64.test_rr64(inout cx.cb, x86_64.RAX, x86_64.RAX)
+                x86_64.jcc_label(inout cx.cb, x86_64.CC_S, big)
+                if dk == types.TK_F64 { x86_64.cvtsi2sd_r64(inout cx.cb, x86_64.XMM0, x86_64.RAX) }
+                else { x86_64.cvtsi2ss_r64(inout cx.cb, x86_64.XMM0, x86_64.RAX) }
+                x86_64.jmp_label(inout cx.cb, done)
+                x86_64.bind_label(inout cx.cb, big)
+                x86_64.mov_rr64(inout cx.cb, x86_64.R10, x86_64.RAX)
+                x86_64.and_ri64(inout cx.cb, x86_64.R10, 1)
+                x86_64.shr_ri64(inout cx.cb, x86_64.RAX, 1u8)
+                x86_64.or_rr64(inout cx.cb, x86_64.RAX, x86_64.R10)
+                if dk == types.TK_F64 {
+                    x86_64.cvtsi2sd_r64(inout cx.cb, x86_64.XMM0, x86_64.RAX)
+                    x86_64.addsd(inout cx.cb, x86_64.XMM0, x86_64.XMM0)
+                } else {
+                    x86_64.cvtsi2ss_r64(inout cx.cb, x86_64.XMM0, x86_64.RAX)
+                    x86_64.addss(inout cx.cb, x86_64.XMM0, x86_64.XMM0)
+                }
+                x86_64.bind_label(inout cx.cb, done)
+            } else {
+                if dk == types.TK_F64 { x86_64.cvtsi2sd_r64(inout cx.cb, x86_64.XMM0, x86_64.RAX) }
+                else { x86_64.cvtsi2ss_r64(inout cx.cb, x86_64.XMM0, x86_64.RAX) }
+            }
+            return true
+        }
+        if sf and (!df) {
+            let src64 = sk == types.TK_F64
+            let ds = types.is_signed_int(sr.types, dst_ty)
+            if tk == sema.TGT_BUILTIN_CAST_SAT {
+                let nan_lbl = x86_64.new_label(inout cx.cb)
+                let done_lbl = x86_64.new_label(inout cx.cb)
+                if src64 { x86_64.ucomisd(inout cx.cb, x86_64.XMM0, x86_64.XMM0) }
+                else { x86_64.ucomiss(inout cx.cb, x86_64.XMM0, x86_64.XMM0) }
+                x86_64.jcc_label(inout cx.cb, x86_64.CC_P, nan_lbl)
+                if ds {
+                    var lo_f: f64 = -9223372036854775808.0
+                    var hi_f: f64 = 9223372036854775808.0
+                    var lo_i: u64 = 0x8000000000000000u64
+                    var hi_i: u64 = 0x7FFFFFFFFFFFFFFFu64
+                    if dk == types.TK_I8 {
+                        lo_f = -128.0
+                        hi_f = 128.0
+                        lo_i = bitcast.[u64](-128i64)
+                        hi_i = 127u64
+                    } else if dk == types.TK_I16 {
+                        lo_f = -32768.0
+                        hi_f = 32768.0
+                        lo_i = bitcast.[u64](-32768i64)
+                        hi_i = 32767u64
+                    } else if dk == types.TK_I32 {
+                        lo_f = -2147483648.0
+                        hi_f = 2147483648.0
+                        lo_i = bitcast.[u64](-2147483648i64)
+                        hi_i = 2147483647u64
+                    }
+                    let lo_lbl = x86_64.new_label(inout cx.cb)
+                    let hi_lbl = x86_64.new_label(inout cx.cb)
+                    if src64 {
+                        x86_64.mov_ri64(inout cx.cb, x86_64.R10, bitcast.[u64](lo_f))
+                        x86_64.movq_xr(inout cx.cb, x86_64.XMM1, x86_64.R10)
+                        x86_64.ucomisd(inout cx.cb, x86_64.XMM1, x86_64.XMM0)
+                    } else {
+                        x86_64.mov_ri32(inout cx.cb, x86_64.R10, bitcast.[u32](f32.trunc(lo_f)))
+                        x86_64.movd_xr(inout cx.cb, x86_64.XMM1, x86_64.R10)
+                        x86_64.ucomiss(inout cx.cb, x86_64.XMM1, x86_64.XMM0)
+                    }
+                    x86_64.jcc_label(inout cx.cb, x86_64.CC_AE, lo_lbl)
+                    if src64 {
+                        x86_64.mov_ri64(inout cx.cb, x86_64.R10, bitcast.[u64](hi_f))
+                        x86_64.movq_xr(inout cx.cb, x86_64.XMM1, x86_64.R10)
+                        x86_64.ucomisd(inout cx.cb, x86_64.XMM0, x86_64.XMM1)
+                    } else {
+                        x86_64.mov_ri32(inout cx.cb, x86_64.R10, bitcast.[u32](f32.trunc(hi_f)))
+                        x86_64.movd_xr(inout cx.cb, x86_64.XMM1, x86_64.R10)
+                        x86_64.ucomiss(inout cx.cb, x86_64.XMM0, x86_64.XMM1)
+                    }
+                    x86_64.jcc_label(inout cx.cb, x86_64.CC_AE, hi_lbl)
+                    if src64 { x86_64.cvttsd2si_r64(inout cx.cb, x86_64.RAX, x86_64.XMM0) }
+                    else { x86_64.cvttss2si_r64(inout cx.cb, x86_64.RAX, x86_64.XMM0) }
+                    x86_64.jmp_label(inout cx.cb, done_lbl)
+                    x86_64.bind_label(inout cx.cb, lo_lbl)
+                    x86_64.mov_ri64(inout cx.cb, x86_64.RAX, lo_i)
+                    x86_64.jmp_label(inout cx.cb, done_lbl)
+                    x86_64.bind_label(inout cx.cb, hi_lbl)
+                    x86_64.mov_ri64(inout cx.cb, x86_64.RAX, hi_i)
+                    x86_64.jmp_label(inout cx.cb, done_lbl)
+                } else {
+                    var hi_f: f64 = 18446744073709551616.0
+                    var hi_i: u64 = 0xFFFFFFFFFFFFFFFFu64
+                    if dk == types.TK_U8 {
+                        hi_f = 256.0
+                        hi_i = 255u64
+                    } else if dk == types.TK_U16 {
+                        hi_f = 65536.0
+                        hi_i = 65535u64
+                    } else if dk == types.TK_U32 {
+                        hi_f = 4294967296.0
+                        hi_i = 4294967295u64
+                    }
+                    let hi_lbl = x86_64.new_label(inout cx.cb)
+                    x86_64.xor_rr32(inout cx.cb, x86_64.R10, x86_64.R10)
+                    if src64 {
+                        x86_64.movq_xr(inout cx.cb, x86_64.XMM1, x86_64.R10)
+                        x86_64.ucomisd(inout cx.cb, x86_64.XMM1, x86_64.XMM0)
+                    } else {
+                        x86_64.movd_xr(inout cx.cb, x86_64.XMM1, x86_64.R10)
+                        x86_64.ucomiss(inout cx.cb, x86_64.XMM1, x86_64.XMM0)
+                    }
+                    x86_64.jcc_label(inout cx.cb, x86_64.CC_A, nan_lbl)
+                    if src64 {
+                        x86_64.mov_ri64(inout cx.cb, x86_64.R10, bitcast.[u64](hi_f))
+                        x86_64.movq_xr(inout cx.cb, x86_64.XMM1, x86_64.R10)
+                        x86_64.ucomisd(inout cx.cb, x86_64.XMM0, x86_64.XMM1)
+                    } else {
+                        x86_64.mov_ri32(inout cx.cb, x86_64.R10, bitcast.[u32](f32.trunc(hi_f)))
+                        x86_64.movd_xr(inout cx.cb, x86_64.XMM1, x86_64.R10)
+                        x86_64.ucomiss(inout cx.cb, x86_64.XMM0, x86_64.XMM1)
+                    }
+                    x86_64.jcc_label(inout cx.cb, x86_64.CC_AE, hi_lbl)
+                    if cx_is_int64(sr.types, dst_ty) {
+                        let big = x86_64.new_label(inout cx.cb)
+                        if src64 {
+                            x86_64.mov_ri64(inout cx.cb, x86_64.R10, 0x43E0000000000000u64)
+                            x86_64.movq_xr(inout cx.cb, x86_64.XMM1, x86_64.R10)
+                            x86_64.ucomisd(inout cx.cb, x86_64.XMM0, x86_64.XMM1)
+                        } else {
+                            x86_64.mov_ri32(inout cx.cb, x86_64.R10, 0x5F000000u32)
+                            x86_64.movd_xr(inout cx.cb, x86_64.XMM1, x86_64.R10)
+                            x86_64.ucomiss(inout cx.cb, x86_64.XMM0, x86_64.XMM1)
+                        }
+                        x86_64.jcc_label(inout cx.cb, x86_64.CC_AE, big)
+                        if src64 { x86_64.cvttsd2si_r64(inout cx.cb, x86_64.RAX, x86_64.XMM0) }
+                        else { x86_64.cvttss2si_r64(inout cx.cb, x86_64.RAX, x86_64.XMM0) }
+                        x86_64.jmp_label(inout cx.cb, done_lbl)
+                        x86_64.bind_label(inout cx.cb, big)
+                        if src64 {
+                            x86_64.subsd(inout cx.cb, x86_64.XMM0, x86_64.XMM1)
+                            x86_64.cvttsd2si_r64(inout cx.cb, x86_64.RAX, x86_64.XMM0)
+                        } else {
+                            x86_64.subss(inout cx.cb, x86_64.XMM0, x86_64.XMM1)
+                            x86_64.cvttss2si_r64(inout cx.cb, x86_64.RAX, x86_64.XMM0)
+                        }
+                        x86_64.mov_ri64(inout cx.cb, x86_64.R10, 0x8000000000000000u64)
+                        x86_64.or_rr64(inout cx.cb, x86_64.RAX, x86_64.R10)
+                        x86_64.jmp_label(inout cx.cb, done_lbl)
+                    } else {
+                        if src64 { x86_64.cvttsd2si_r64(inout cx.cb, x86_64.RAX, x86_64.XMM0) }
+                        else { x86_64.cvttss2si_r64(inout cx.cb, x86_64.RAX, x86_64.XMM0) }
+                        x86_64.jmp_label(inout cx.cb, done_lbl)
+                    }
+                    x86_64.bind_label(inout cx.cb, hi_lbl)
+                    x86_64.mov_ri64(inout cx.cb, x86_64.RAX, hi_i)
+                    x86_64.jmp_label(inout cx.cb, done_lbl)
+                }
+                x86_64.bind_label(inout cx.cb, nan_lbl)
+                x86_64.xor_rr32(inout cx.cb, x86_64.RAX, x86_64.RAX)
+                x86_64.bind_label(inout cx.cb, done_lbl)
+                cx_emit_narrow(inout cx, sr.types, dst_ty)
+                return true
+            }
+            if ds {
+                if cx_is_int64(sr.types, dst_ty) {
+                    if src64 { x86_64.cvttsd2si_r64(inout cx.cb, x86_64.RAX, x86_64.XMM0) }
+                    else { x86_64.cvttss2si_r64(inout cx.cb, x86_64.RAX, x86_64.XMM0) }
+                } else {
+                    if src64 { x86_64.cvttsd2si_r32(inout cx.cb, x86_64.RAX, x86_64.XMM0) }
+                    else { x86_64.cvttss2si_r32(inout cx.cb, x86_64.RAX, x86_64.XMM0) }
+                }
+            } else if !cx_is_int64(sr.types, dst_ty) {
+                if src64 { x86_64.cvttsd2si_r64(inout cx.cb, x86_64.RAX, x86_64.XMM0) }
+                else { x86_64.cvttss2si_r64(inout cx.cb, x86_64.RAX, x86_64.XMM0) }
+            } else {
+                let big = x86_64.new_label(inout cx.cb)
+                let done = x86_64.new_label(inout cx.cb)
+                if src64 {
+                    x86_64.mov_ri64(inout cx.cb, x86_64.R10, 0x43E0000000000000u64)
+                    x86_64.movq_xr(inout cx.cb, x86_64.XMM1, x86_64.R10)
+                    x86_64.ucomisd(inout cx.cb, x86_64.XMM0, x86_64.XMM1)
+                } else {
+                    x86_64.mov_ri32(inout cx.cb, x86_64.R10, 0x5F000000u32)
+                    x86_64.movd_xr(inout cx.cb, x86_64.XMM1, x86_64.R10)
+                    x86_64.ucomiss(inout cx.cb, x86_64.XMM0, x86_64.XMM1)
+                }
+                x86_64.jcc_label(inout cx.cb, x86_64.CC_AE, big)
+                if src64 { x86_64.cvttsd2si_r64(inout cx.cb, x86_64.RAX, x86_64.XMM0) }
+                else { x86_64.cvttss2si_r64(inout cx.cb, x86_64.RAX, x86_64.XMM0) }
+                x86_64.jmp_label(inout cx.cb, done)
+                x86_64.bind_label(inout cx.cb, big)
+                if src64 {
+                    x86_64.subsd(inout cx.cb, x86_64.XMM0, x86_64.XMM1)
+                    x86_64.cvttsd2si_r64(inout cx.cb, x86_64.RAX, x86_64.XMM0)
+                } else {
+                    x86_64.subss(inout cx.cb, x86_64.XMM0, x86_64.XMM1)
+                    x86_64.cvttss2si_r64(inout cx.cb, x86_64.RAX, x86_64.XMM0)
+                }
+                x86_64.mov_ri64(inout cx.cb, x86_64.R10, 0x8000000000000000u64)
+                x86_64.or_rr64(inout cx.cb, x86_64.RAX, x86_64.R10)
+                x86_64.bind_label(inout cx.cb, done)
+            }
+            cx_emit_narrow(inout cx, sr.types, dst_ty)
+            return true
+        }
+        // Integer to integer cast.
+        let ss = types.is_signed_int(sr.types, src_ty)
+        let ds = types.is_signed_int(sr.types, dst_ty)
+        if !cx_is_int64(sr.types, src_ty) {
+            if ss { x86_64.movsx_r64_r32(inout cx.cb, x86_64.RAX, x86_64.RAX) }
+            else { x86_64.mov_rr32(inout cx.cb, x86_64.RAX, x86_64.RAX) }
+        }
+        if tk == sema.TGT_BUILTIN_CAST_SAT {
+            if ds {
+                var lo_i: u64 = 0x8000000000000000u64
+                var hi_i: u64 = 0x7FFFFFFFFFFFFFFFu64
+                if dk == types.TK_I8 {
+                    lo_i = bitcast.[u64](-128i64)
+                    hi_i = 127u64
+                } else if dk == types.TK_I16 {
+                    lo_i = bitcast.[u64](-32768i64)
+                    hi_i = 32767u64
+                } else if dk == types.TK_I32 {
+                    lo_i = bitcast.[u64](-2147483648i64)
+                    hi_i = 2147483647u64
+                }
+                if !ss {
+                    x86_64.mov_ri64(inout cx.cb, x86_64.R10, hi_i)
+                    x86_64.cmp_rr64(inout cx.cb, x86_64.RAX, x86_64.R10)
+                    x86_64.cmovcc64(inout cx.cb, x86_64.CC_A, x86_64.RAX, x86_64.R10)
+                } else if (dk != types.TK_I64) and (dk != types.TK_ISIZE) {
+                    x86_64.mov_ri64(inout cx.cb, x86_64.R10, lo_i)
+                    x86_64.cmp_rr64(inout cx.cb, x86_64.RAX, x86_64.R10)
+                    x86_64.cmovcc64(inout cx.cb, x86_64.CC_L, x86_64.RAX, x86_64.R10)
+                    x86_64.mov_ri64(inout cx.cb, x86_64.R10, hi_i)
+                    x86_64.cmp_rr64(inout cx.cb, x86_64.RAX, x86_64.R10)
+                    x86_64.cmovcc64(inout cx.cb, x86_64.CC_G, x86_64.RAX, x86_64.R10)
+                }
+            } else {
+                var hi_i: u64 = 0xFFFFFFFFFFFFFFFFu64
+                if dk == types.TK_U8 { hi_i = 255u64 }
+                else if dk == types.TK_U16 { hi_i = 65535u64 }
+                else if dk == types.TK_U32 { hi_i = 4294967295u64 }
+                if ss {
+                    x86_64.xor_rr32(inout cx.cb, x86_64.R10, x86_64.R10)
+                    x86_64.test_rr64(inout cx.cb, x86_64.RAX, x86_64.RAX)
+                    x86_64.cmovcc64(inout cx.cb, x86_64.CC_S, x86_64.RAX, x86_64.R10)
+                }
+                if (dk != types.TK_U64) and (dk != types.TK_USIZE) {
+                    x86_64.mov_ri64(inout cx.cb, x86_64.R10, hi_i)
+                    x86_64.cmp_rr64(inout cx.cb, x86_64.RAX, x86_64.R10)
+                    x86_64.cmovcc64(inout cx.cb, x86_64.CC_A, x86_64.RAX, x86_64.R10)
+                }
+            }
+        }
+        cx_emit_narrow(inout cx, sr.types, dst_ty)
+        return true
+    }
+
+    if (tk == sema.TGT_DISTINCT_NEW) or (tk == sema.TGT_DISTINCT_RAW) {
+        if cnt != 1u32 {
+            cx.failed = true
+            diag.error(inout diags, "E_EMIT_NATIVE", ast.span_of(pool, id), "distinct conversion requires one argument")
+            return false
+        }
+        let arg = pool.a[usize.from(pool.lists[usize.from(st)])]
+        return cx_emit_expr(inout cx, pool, sr, strings, arg, true, inout diags)
+    }
+
+    if tk == sema.TGT_BUILTIN_ASSERT {
+        if cnt < 1u32 {
+            cx.failed = true
+            diag.error(inout diags, "E_EMIT_NATIVE", ast.span_of(pool, id), "assert requires a condition argument")
+            return false
+        }
+        let cond_expr = pool.a[usize.from(pool.lists[usize.from(st)])]
+        if !cx_emit_expr(inout cx, pool, sr, strings, cond_expr, true, inout diags) { return false }
+        let ok_lbl = x86_64.new_label(inout cx.cb)
+        x86_64.test_rr32(inout cx.cb, x86_64.RAX, x86_64.RAX)
+        x86_64.jcc_label(inout cx.cb, x86_64.CC_NE, ok_lbl)
+        x86_64.ud2(inout cx.cb)
+        x86_64.bind_label(inout cx.cb, ok_lbl)
+        return true
+    }
+
+    if (tk != sema.TGT_FN) or (usize.from(target) >= Vec.len(sr.fns)) {
+        cx.failed = true
+        diag.error(inout diags, "E_EMIT_NATIVE", ast.span_of(pool, id), "unsupported call target on non-Linux x86-64 target")
+        return false
+    }
+
+    let fn_idx = usize.from(target)
+    let need_sret = cx_is_aggregate(sr.types, ty)
+    let max_args: usize = if cx.is_win64 { 4usize } else { 6usize }
+
+    var arg_kinds = Vec.[u8].with_capacity(usize.from(cnt))
+    var gp_cnt: usize = if need_sret { 1usize } else { 0usize }
+    var fp_cnt: usize = 0usize
+
+    for i in 0u32..cnt {
+        let arg = pool.lists[usize.from(st + i)]
+        let expr_id = pool.a[usize.from(arg)]
+        let pm = sr.fns[fn_idx].params[usize.from(i)].mode
+        let pty = cx_unwrap(sr.types, sr.fns[fn_idx].params[usize.from(i)].ty)
+        let by_ptr = (pm == types.PARAM_INOUT) or cx_is_aggregate(sr.types, pty)
+        if (!by_ptr) and cx_is_float(sr.types, pty) {
+            if !cx_emit_expr(inout cx, pool, sr, strings, expr_id, true, inout diags) { return false }
+            let is64 = types.kind_of(sr.types, pty) == types.TK_F64
+            cx_push_xmm_aligned(inout cx, x86_64.XMM0, is64)
+            Vec.push(inout arg_kinds, if is64 { 2u8 } else { 1u8 })
+            fp_cnt = fp_cnt + 1usize
+        } else {
+            if pm == types.PARAM_INOUT {
+                if !cx_emit_place_addr(inout cx, pool, sr, strings, expr_id, x86_64.RAX, inout diags) { return false }
+            } else {
+                if !cx_emit_expr(inout cx, pool, sr, strings, expr_id, true, inout diags) { return false }
+            }
+            cx_push_aligned(inout cx, x86_64.RAX)
+            Vec.push(inout arg_kinds, 0u8)
+            gp_cnt = gp_cnt + 1usize
+        }
+    }
+
+    if cx.is_win64 {
+        let total_slots = (if need_sret { 1usize } else { 0usize }) + usize.from(cnt)
+        if total_slots > 4usize {
+            cx.failed = true
+            diag.error(inout diags, "E_EMIT_NATIVE", ast.span_of(pool, id), "more than 4 arguments not supported in Win64 container emitter")
+            return false
+        }
+    } else if (gp_cnt > max_args) or (fp_cnt > max_args) {
+        cx.failed = true
+        diag.error(inout diags, "E_EMIT_NATIVE", ast.span_of(pool, id), "more than 6 register arguments not supported in x86-64 container emitter")
+        return false
+    }
+
+    // Pop arguments in reverse order into ABI parameter registers.
+    var gp_pos = gp_cnt
+    var fp_pos = fp_cnt
+    var i = usize.from(cnt)
+    loop {
+        if i == 0usize { break }
+        i = i - 1usize
+        let ak = arg_kinds[i]
+        if cx.is_win64 {
+            let slot_idx = i + (if need_sret { 1usize } else { 0usize })
+            if ak == 0u8 {
+                cx_pop_aligned(inout cx, cx_gp_arg_reg(true, slot_idx))
+            } else {
+                cx_pop_xmm_aligned(inout cx, cx_fp_arg_reg(slot_idx), ak == 2u8)
+            }
+        } else {
+            if ak == 0u8 {
+                gp_pos = gp_pos - 1usize
+                cx_pop_aligned(inout cx, cx_gp_arg_reg(false, gp_pos))
+            } else {
+                fp_pos = fp_pos - 1usize
+                cx_pop_xmm_aligned(inout cx, cx_fp_arg_reg(fp_pos), ak == 2u8)
+            }
+        }
+    }
+
+    if need_sret {
+        let sret_off = cx.expr_slots[idx]
+        let sret_reg = cx_gp_arg_reg(cx.is_win64, 0usize)
+        x86_64.lea_rm64(inout cx.cb, sret_reg, x86_64.RBP, sret_off)
+    }
+
+    let flbl = cx.fn_labels[fn_idx]
+    if cx.is_win64 {
+        x86_64.sub_ri64(inout cx.cb, x86_64.RSP, 32)
+        x86_64.call_label(inout cx.cb, flbl)
+        x86_64.add_ri64(inout cx.cb, x86_64.RSP, 32)
+    } else {
+        x86_64.call_label(inout cx.cb, flbl)
+    }
+    if need_sret {
+        let sret_off = cx.expr_slots[idx]
+        x86_64.lea_rm64(inout cx.cb, x86_64.RAX, x86_64.RBP, sret_off)
+    }
+    true
+}
+
+fn cx_emit_stmt(
+    inout cx: CxEmitter,
+    in pool: ast.AstPool,
+    in sr: sema.SemaResult,
+    in strings: intern.StringInterner,
+    st: u32,
+    want_val: bool,
+    inout diags: diag.DiagBag,
+) -> bool needs Alloc {
+    if st == ast.INVALID_NODE { return true }
+    let idx = usize.from(st)
+    let k = pool.kinds[idx]
+    if k == ast.NODE_EXPR_STMT {
+        return cx_emit_expr(inout cx, pool, sr, strings, pool.a[idx], want_val, inout diags)
+    }
+    if k == ast.NODE_LET_STMT {
+        let pat = pool.a[idx]
+        let init = pool.c[idx]
+        if pool.kinds[usize.from(pat)] == ast.NODE_PATTERN_WILD {
+            return cx_emit_expr(inout cx, pool, sr, strings, init, false, inout diags)
+        }
+        if (pool.kinds[usize.from(pat)] != ast.NODE_PATTERN_PATH) or (sr.node_target_kinds[usize.from(pat)] != sema.TGT_LOCAL) {
+            cx.failed = true
+            diag.error(inout diags, "E_EMIT_NATIVE", ast.span_of(pool, st), "unsupported let pattern in x86-64 container emitter")
+            return false
+        }
+        let lid = usize.from(sr.node_targets[usize.from(pat)])
+        let ty = sr.locals[lid].ty
+        if !cx_emit_expr(inout cx, pool, sr, strings, init, true, inout diags) { return false }
+        let slot = cx.local_slots[lid]
+        if cx_is_aggregate(sr.types, ty) {
+            x86_64.lea_rm64(inout cx.cb, x86_64.R8, x86_64.RBP, slot)
+            cx_memcpy_const(inout cx, x86_64.R8, x86_64.RAX, cx_type_size(sr.types, ty))
+        } else {
+            cx_store_typed(inout cx, sr.types, x86_64.RBP, slot, ty)
+        }
+        return true
+    }
+    if k == ast.NODE_VAR_STMT {
+        let lid = usize.from(sr.node_targets[idx])
+        let ty = sr.locals[lid].ty
+        if !cx_emit_expr(inout cx, pool, sr, strings, pool.b[idx], true, inout diags) { return false }
+        let slot = cx.local_slots[lid]
+        if cx_is_aggregate(sr.types, ty) {
+            x86_64.lea_rm64(inout cx.cb, x86_64.R8, x86_64.RBP, slot)
+            cx_memcpy_const(inout cx, x86_64.R8, x86_64.RAX, cx_type_size(sr.types, ty))
+        } else {
+            cx_store_typed(inout cx, sr.types, x86_64.RBP, slot, ty)
+        }
+        return true
+    }
+    if k == ast.NODE_ASSIGN_STMT {
+        let lhs = pool.a[idx]
+        let rhs = pool.b[idx]
+        let lty = sr.node_types[usize.from(lhs)]
+        if !cx_emit_place_addr(inout cx, pool, sr, strings, lhs, x86_64.RAX, inout diags) { return false }
+        cx_push_aligned(inout cx, x86_64.RAX)
+        if !cx_emit_expr(inout cx, pool, sr, strings, rhs, true, inout diags) { return false }
+        cx_pop_aligned(inout cx, x86_64.R8)
+        if cx_is_aggregate(sr.types, lty) {
+            cx_memcpy_const(inout cx, x86_64.R8, x86_64.RAX, cx_type_size(sr.types, lty))
+        } else {
+            cx_store_typed(inout cx, sr.types, x86_64.R8, 0, lty)
+        }
+        return true
+    }
+    if k == ast.NODE_RETURN_STMT {
+        let val = pool.a[idx]
+        if val != ast.INVALID_NODE {
+            let need_rv = !cx_is_unit_or_never(sr.types, cx.cur_ret_ty)
+            if !cx_emit_expr(inout cx, pool, sr, strings, val, need_rv, inout diags) { return false }
+            if cx.has_sret {
+                let sslot = cx.sret_slot
+                let rty = cx.cur_ret_ty
+                x86_64.mov_rm64(inout cx.cb, x86_64.R8, x86_64.RBP, sslot)
+                cx_memcpy_const(inout cx, x86_64.R8, x86_64.RAX, cx_type_size(sr.types, rty))
+                x86_64.mov_rm64(inout cx.cb, x86_64.RAX, x86_64.RBP, sslot)
+            }
+        }
+        if cx.is_entry_main and cx_is_unit_or_never(sr.types, cx.cur_ret_ty) {
+            x86_64.xor_rr32(inout cx.cb, x86_64.RAX, x86_64.RAX)
+        }
+        let epi = cx.epilogue_lbl
+        x86_64.jmp_label(inout cx.cb, epi)
+        return true
+    }
+    if k == ast.NODE_BREAK_STMT {
+        let ln = Vec.len(cx.loops)
+        if ln == 0usize {
+            cx.failed = true
+            diag.error(inout diags, "E_EMIT_NATIVE", ast.span_of(pool, st), "break outside loop")
+            return false
+        }
+        let lbl = pool.names[idx]
+        var blbl = cx.loops[ln - 1usize].break_lbl
+        var bpb = cx.loops[ln - 1usize].pushed_bytes
+        if lbl != intern.INVALID_SYM {
+            var li = ln
+            loop {
+                if li == 0usize { break }
+                li = li - 1usize
+                if cx.loops[li].label == lbl {
+                    blbl = cx.loops[li].break_lbl
+                    bpb = cx.loops[li].pushed_bytes
+                    break
+                }
+            }
+        }
+        let cur_pb = cx.pushed_bytes
+        if cur_pb > bpb {
+            x86_64.add_ri64(inout cx.cb, x86_64.RSP, i32.trunc(cur_pb - bpb))
+        }
+        x86_64.jmp_label(inout cx.cb, blbl)
+        return true
+    }
+    if k == ast.NODE_CONTINUE_STMT {
+        let ln = Vec.len(cx.loops)
+        if ln == 0usize {
+            cx.failed = true
+            diag.error(inout diags, "E_EMIT_NATIVE", ast.span_of(pool, st), "continue outside loop")
+            return false
+        }
+        let lbl = pool.names[idx]
+        var clbl = cx.loops[ln - 1usize].cont_lbl
+        var cpb = cx.loops[ln - 1usize].pushed_bytes
+        if lbl != intern.INVALID_SYM {
+            var li = ln
+            loop {
+                if li == 0usize { break }
+                li = li - 1usize
+                if cx.loops[li].label == lbl {
+                    clbl = cx.loops[li].cont_lbl
+                    cpb = cx.loops[li].pushed_bytes
+                    break
+                }
+            }
+        }
+        let cur_pb = cx.pushed_bytes
+        if cur_pb > cpb {
+            x86_64.add_ri64(inout cx.cb, x86_64.RSP, i32.trunc(cur_pb - cpb))
+        }
+        x86_64.jmp_label(inout cx.cb, clbl)
+        return true
+    }
+    if k == ast.NODE_FOR_STMT {
+        let pat = pool.a[idx]
+        let iter = pool.b[idx]
+        let body = pool.c[idx]
+        if (iter == ast.INVALID_NODE) or (pool.kinds[usize.from(iter)] != ast.NODE_RANGE_EXPR) {
+            cx.failed = true
+            diag.error(inout diags, "E_EMIT_NATIVE", ast.span_of(pool, st), "for loop requires range")
+            return false
+        }
+        let inc = (pool.flags[usize.from(iter)] & ast.FLAG_INCLUSIVE) != 0u32
+        let elem_ty = cx_unwrap(sr.types, sr.node_types[usize.from(iter)])
+        let is64 = cx_is_int64(sr.types, elem_ty)
+        let sgn = types.is_signed_int(sr.types, elem_ty)
+        let fslot = cx.expr_slots[idx]
+
+        if !cx_emit_expr(inout cx, pool, sr, strings, pool.a[usize.from(iter)], true, inout diags) { return false }
+        x86_64.mov_mr64(inout cx.cb, x86_64.RBP, fslot, x86_64.RAX)
+        if !cx_emit_expr(inout cx, pool, sr, strings, pool.b[usize.from(iter)], true, inout diags) { return false }
+        x86_64.mov_mr64(inout cx.cb, x86_64.RBP, fslot + 8, x86_64.RAX)
+
+        var loop_lid: usize = 0usize
+        if (pat != ast.INVALID_NODE) and (pool.kinds[usize.from(pat)] != ast.NODE_PATTERN_WILD) {
+            if (pool.kinds[usize.from(pat)] != ast.NODE_PATTERN_PATH) or (sr.node_target_kinds[usize.from(pat)] != sema.TGT_LOCAL) {
+                cx.failed = true
+                diag.error(inout diags, "E_EMIT_NATIVE", ast.span_of(pool, st), "unsupported for-loop pattern")
+                return false
+            }
+            loop_lid = usize.from(sr.node_targets[usize.from(pat)])
+        }
+
+        let head = x86_64.new_label(inout cx.cb)
+        let step = x86_64.new_label(inout cx.cb)
+        let done = x86_64.new_label(inout cx.cb)
+        x86_64.bind_label(inout cx.cb, head)
+        x86_64.mov_rm64(inout cx.cb, x86_64.RAX, x86_64.RBP, fslot)
+        x86_64.mov_rm64(inout cx.cb, x86_64.RCX, x86_64.RBP, fslot + 8)
+        if is64 { x86_64.cmp_rr64(inout cx.cb, x86_64.RAX, x86_64.RCX) }
+        else { x86_64.cmp_rr32(inout cx.cb, x86_64.RAX, x86_64.RCX) }
+        let exit_cc = if inc {
+            if sgn { x86_64.CC_G } else { x86_64.CC_A }
+        } else {
+            if sgn { x86_64.CC_GE } else { x86_64.CC_AE }
+        }
+        x86_64.jcc_label(inout cx.cb, exit_cc, done)
+        if loop_lid > 0usize {
+            let lslot = cx.local_slots[loop_lid]
+            cx_store_typed(inout cx, sr.types, x86_64.RBP, lslot, sr.locals[loop_lid].ty)
+        }
+        let for_pb = cx.pushed_bytes
+        Vec.push(inout cx.loops, CxLoop.{ label: pool.names[idx], break_lbl: done, cont_lbl: step, pushed_bytes: for_pb })
+        let ok = cx_emit_expr(inout cx, pool, sr, strings, body, false, inout diags)
+        let _ = Vec.pop(inout cx.loops)
+        if !ok { return false }
+        x86_64.bind_label(inout cx.cb, step)
+        x86_64.mov_rm64(inout cx.cb, x86_64.RAX, x86_64.RBP, fslot)
+        if inc {
+            x86_64.mov_rm64(inout cx.cb, x86_64.RCX, x86_64.RBP, fslot + 8)
+            if is64 { x86_64.cmp_rr64(inout cx.cb, x86_64.RAX, x86_64.RCX) }
+            else { x86_64.cmp_rr32(inout cx.cb, x86_64.RAX, x86_64.RCX) }
+            x86_64.jcc_label(inout cx.cb, x86_64.CC_E, done)
+        }
+        if is64 { x86_64.inc_r64(inout cx.cb, x86_64.RAX) } else { x86_64.inc_r32(inout cx.cb, x86_64.RAX) }
+        x86_64.mov_mr64(inout cx.cb, x86_64.RBP, fslot, x86_64.RAX)
+        x86_64.jmp_label(inout cx.cb, head)
+        x86_64.bind_label(inout cx.cb, done)
+        return true
+    }
+    cx.failed = true
+    diag.error(inout diags, "E_EMIT_NATIVE", ast.span_of(pool, st), "unsupported statement in x86-64 container emitter")
+    false
+}
+
+fn cx_emit_expr(
+    inout cx: CxEmitter,
+    in pool: ast.AstPool,
+    in sr: sema.SemaResult,
+    in strings: intern.StringInterner,
+    id: u32,
+    want_val: bool,
+    inout diags: diag.DiagBag,
+) -> bool needs Alloc {
+    if id == ast.INVALID_NODE { return true }
+    let idx = usize.from(id)
+    let k = pool.kinds[idx]
+    let ty = cx_unwrap(sr.types, sr.node_types[idx])
+
+    if k == ast.NODE_BLOCK {
+        let st = pool.a[idx]
+        let cnt = pool.b[idx]
+        for i in 0u32..cnt {
+            let is_last = (i + 1u32) == cnt
+            let ch = pool.lists[usize.from(st + i)]
+            let ck = pool.kinds[usize.from(ch)]
+            if (ck == ast.NODE_LET_STMT) or (ck == ast.NODE_VAR_STMT) or (ck == ast.NODE_ASSIGN_STMT) or
+                (ck == ast.NODE_RETURN_STMT) or (ck == ast.NODE_BREAK_STMT) or (ck == ast.NODE_CONTINUE_STMT) or
+                (ck == ast.NODE_FOR_STMT) or (ck == ast.NODE_EXPR_STMT) {
+                if !cx_emit_stmt(inout cx, pool, sr, strings, ch, want_val and is_last, inout diags) { return false }
+            } else {
+                if !cx_emit_expr(inout cx, pool, sr, strings, ch, want_val and is_last, inout diags) { return false }
+            }
+        }
+        return true
+    }
+    if k == ast.NODE_MOVE_EXPR {
+        return cx_emit_expr(inout cx, pool, sr, strings, pool.a[idx], want_val, inout diags)
+    }
+    if k == ast.NODE_LITERAL_EXPR {
+        let tk = u8.trunc(pool.c[idx])
+        let raw = intern.get(strings, pool.names[idx])
+        if tk == token.TOK_KW_TRUE {
+            x86_64.mov_ri32(inout cx.cb, x86_64.RAX, 1u32)
+            return true
+        }
+        if tk == token.TOK_KW_FALSE {
+            x86_64.xor_rr32(inout cx.cb, x86_64.RAX, x86_64.RAX)
+            return true
+        }
+        if tk == token.TOK_INT_LIT {
+            x86_64.mov_ri64(inout cx.cb, x86_64.RAX, cx_parse_u64(raw))
+            return true
+        }
+        if tk == token.TOK_FLOAT_LIT {
+            let dv = os.parse_f64(raw)
+            if types.kind_of(sr.types, ty) == types.TK_F32 {
+                x86_64.mov_ri32(inout cx.cb, x86_64.RAX, bitcast.[u32](f32.trunc(dv)))
+                x86_64.movd_xr(inout cx.cb, x86_64.XMM0, x86_64.RAX)
+            } else {
+                x86_64.mov_ri64(inout cx.cb, x86_64.RAX, bitcast.[u64](dv))
+                x86_64.movq_xr(inout cx.cb, x86_64.XMM0, x86_64.RAX)
+            }
+            return true
+        }
+        if tk == token.TOK_STRING_LIT {
+            let dec = cx_unquote_str(raw)
+            let ro_off = cx_add_rodata(inout cx, String.as_str(dec))
+            let ssl = cx.expr_slots[idx]
+            x86_64.lea_rip_rodata(inout cx.cb, x86_64.R10, ro_off)
+            x86_64.mov_ri64(inout cx.cb, x86_64.R11, u64.from(String.len(dec)))
+            x86_64.mov_mr64(inout cx.cb, x86_64.RBP, ssl, x86_64.R10)
+            x86_64.mov_mr64(inout cx.cb, x86_64.RBP, ssl + 8, x86_64.R11)
+            x86_64.lea_rm64(inout cx.cb, x86_64.RAX, x86_64.RBP, ssl)
+            return true
+        }
+        cx.failed = true
+        diag.error(inout diags, "E_EMIT_NATIVE", ast.span_of(pool, id), "unsupported literal in x86-64 container emitter")
+        return false
+    }
+    if k == ast.NODE_IDENT_EXPR {
+        let tk = sr.node_target_kinds[idx]
+        let tgt = sr.node_targets[idx]
+        if tk == sema.TGT_LOCAL {
+            let lid = usize.from(tgt)
+            let slot = cx.local_slots[lid]
+            if cx.local_is_ptr[lid] != 0u8 {
+                x86_64.mov_rm64(inout cx.cb, x86_64.R8, x86_64.RBP, slot)
+                if cx_is_aggregate(sr.types, ty) {
+                    x86_64.mov_rr64(inout cx.cb, x86_64.RAX, x86_64.R8)
+                } else {
+                    cx_load_typed(inout cx, sr.types, x86_64.R8, 0, ty)
+                }
+            } else {
+                if cx_is_aggregate(sr.types, ty) {
+                    x86_64.lea_rm64(inout cx.cb, x86_64.RAX, x86_64.RBP, slot)
+                } else {
+                    cx_load_typed(inout cx, sr.types, x86_64.RBP, slot, ty)
+                }
+            }
+            return true
+        }
+        if tk == sema.TGT_CONST {
+            let cv = sr.const_vals[usize.from(sr.consts[usize.from(tgt)].val_idx)]
+            if cv.kind == sema.CV_SIGNED {
+                x86_64.mov_ri64(inout cx.cb, x86_64.RAX, bitcast.[u64](cv.signed_val))
+                return true
+            }
+            if cv.kind == sema.CV_UNSIGNED {
+                x86_64.mov_ri64(inout cx.cb, x86_64.RAX, cv.unsigned_val)
+                return true
+            }
+            if cv.kind == sema.CV_BOOL {
+                x86_64.mov_ri32(inout cx.cb, x86_64.RAX, if cv.bool_val { 1u32 } else { 0u32 })
+                return true
+            }
+            if cv.kind == sema.CV_FLOAT {
+                if types.kind_of(sr.types, ty) == types.TK_F32 {
+                    x86_64.mov_ri32(inout cx.cb, x86_64.RAX, bitcast.[u32](f32.trunc(cv.float_val)))
+                    x86_64.movd_xr(inout cx.cb, x86_64.XMM0, x86_64.RAX)
+                } else {
+                    x86_64.mov_ri64(inout cx.cb, x86_64.RAX, bitcast.[u64](cv.float_val))
+                    x86_64.movq_xr(inout cx.cb, x86_64.XMM0, x86_64.RAX)
+                }
+                return true
+            }
+        }
+        if tk == sema.TGT_CONST_PARAM {
+            x86_64.mov_ri64(inout cx.cb, x86_64.RAX, sr.const_param_values[usize.from(tgt)])
+            return true
+        }
+        cx.failed = true
+        diag.error(inout diags, "E_EMIT_NATIVE", ast.span_of(pool, id), "unsupported ident in x86-64 container emitter")
+        return false
+    }
+    if k == ast.NODE_UNARY_EXPR {
+        let op = u8.trunc(pool.c[idx])
+        let inner = pool.a[idx]
+        if (op == token.TOK_MINUS) and (inner != ast.INVALID_NODE) and (pool.kinds[usize.from(inner)] == ast.NODE_LITERAL_EXPR) and
+            (u8.trunc(pool.c[usize.from(inner)]) == token.TOK_INT_LIT) and types.is_signed_int(sr.types, ty) {
+            let mag = cx_parse_u64(intern.get(strings, pool.names[usize.from(inner)]))
+            x86_64.mov_ri64(inout cx.cb, x86_64.RAX, 0u64 -% mag)
+            return true
+        }
+        if !cx_emit_expr(inout cx, pool, sr, strings, inner, true, inout diags) { return false }
+        if op == token.TOK_MINUS {
+            if cx_is_float(sr.types, ty) {
+                if types.kind_of(sr.types, ty) == types.TK_F32 {
+                    x86_64.movd_rx(inout cx.cb, x86_64.RAX, x86_64.XMM0)
+                    x86_64.mov_ri32(inout cx.cb, x86_64.R10, 0x80000000u32)
+                    x86_64.xor_rr32(inout cx.cb, x86_64.RAX, x86_64.R10)
+                    x86_64.movd_xr(inout cx.cb, x86_64.XMM0, x86_64.RAX)
+                } else {
+                    x86_64.movq_rx(inout cx.cb, x86_64.RAX, x86_64.XMM0)
+                    x86_64.mov_ri64(inout cx.cb, x86_64.R10, 0x8000000000000000u64)
+                    x86_64.xor_rr64(inout cx.cb, x86_64.RAX, x86_64.R10)
+                    x86_64.movq_xr(inout cx.cb, x86_64.XMM0, x86_64.RAX)
+                }
+            } else if types.is_signed_int(sr.types, ty) {
+                if cx_is_int64(sr.types, ty) { x86_64.neg_r64(inout cx.cb, x86_64.RAX) }
+                else { x86_64.neg_r32(inout cx.cb, x86_64.RAX) }
+                cx_emit_trap_overflow(inout cx, false)
+                if cx_type_size(sr.types, ty) < 4u32 {
+                    x86_64.movsx_r64_r32(inout cx.cb, x86_64.RAX, x86_64.RAX)
+                    cx_check_narrow_range(inout cx, sr.types, ty)
+                }
+                cx_emit_narrow(inout cx, sr.types, ty)
+            } else {
+                if cx_is_int64(sr.types, ty) { x86_64.neg_r64(inout cx.cb, x86_64.RAX) }
+                else { x86_64.neg_r32(inout cx.cb, x86_64.RAX) }
+                cx_emit_narrow(inout cx, sr.types, ty)
+            }
+            return true
+        }
+        if op == token.TOK_BANG {
+            x86_64.test_rr32(inout cx.cb, x86_64.RAX, x86_64.RAX)
+            x86_64.setcc(inout cx.cb, x86_64.CC_E, x86_64.RAX)
+            x86_64.movzx_r64_r8(inout cx.cb, x86_64.RAX, x86_64.RAX)
+            return true
+        }
+        if op == token.TOK_TILDE {
+            x86_64.not_r64(inout cx.cb, x86_64.RAX)
+            cx_emit_narrow(inout cx, sr.types, ty)
+            return true
+        }
+        cx.failed = true
+        diag.error(inout diags, "E_EMIT_NATIVE", ast.span_of(pool, id), "unsupported unary op in x86-64 container emitter")
+        return false
+    }
+    if k == ast.NODE_BINARY_EXPR {
+        return cx_emit_binary(inout cx, pool, sr, strings, id, inout diags)
+    }
+    if k == ast.NODE_IF_EXPR {
+        if !cx_emit_expr(inout cx, pool, sr, strings, pool.a[idx], true, inout diags) { return false }
+        let else_lbl = x86_64.new_label(inout cx.cb)
+        let end_lbl = x86_64.new_label(inout cx.cb)
+        x86_64.test_rr32(inout cx.cb, x86_64.RAX, x86_64.RAX)
+        x86_64.jcc_label(inout cx.cb, x86_64.CC_E, else_lbl)
+        if !cx_emit_expr(inout cx, pool, sr, strings, pool.b[idx], want_val, inout diags) { return false }
+        if pool.c[idx] != ast.INVALID_NODE {
+            x86_64.jmp_label(inout cx.cb, end_lbl)
+            x86_64.bind_label(inout cx.cb, else_lbl)
+            if !cx_emit_expr(inout cx, pool, sr, strings, pool.c[idx], want_val, inout diags) { return false }
+            x86_64.bind_label(inout cx.cb, end_lbl)
+        } else {
+            x86_64.bind_label(inout cx.cb, else_lbl)
+        }
+        return true
+    }
+    if k == ast.NODE_LOOP_EXPR {
+        let top = x86_64.new_label(inout cx.cb)
+        let brk = x86_64.new_label(inout cx.cb)
+        x86_64.bind_label(inout cx.cb, top)
+        let lp_pb = cx.pushed_bytes
+        Vec.push(inout cx.loops, CxLoop.{ label: pool.names[idx], break_lbl: brk, cont_lbl: top, pushed_bytes: lp_pb })
+        let ok = cx_emit_expr(inout cx, pool, sr, strings, pool.a[idx], false, inout diags)
+        let _ = Vec.pop(inout cx.loops)
+        if !ok { return false }
+        x86_64.jmp_label(inout cx.cb, top)
+        x86_64.bind_label(inout cx.cb, brk)
+        return true
+    }
+    if k == ast.NODE_CALL_EXPR {
+        return cx_emit_call(inout cx, pool, sr, strings, id, ty, inout diags)
+    }
+    if (k == ast.NODE_FIELD_EXPR) or (k == ast.NODE_TUPLE_INDEX_EXPR) or (k == ast.NODE_INDEX_EXPR) {
+        if !cx_emit_place_addr(inout cx, pool, sr, strings, id, x86_64.R8, inout diags) { return false }
+        if cx_is_aggregate(sr.types, ty) {
+            x86_64.mov_rr64(inout cx.cb, x86_64.RAX, x86_64.R8)
+        } else {
+            cx_load_typed(inout cx, sr.types, x86_64.R8, 0, ty)
+        }
+        return true
+    }
+    if k == ast.NODE_STRUCT_LIT_EXPR {
+        if types.kind_of(sr.types, ty) != types.TK_STRUCT {
+            cx.failed = true
+            diag.error(inout diags, "E_EMIT_NATIVE", ast.span_of(pool, id), "unsupported struct literal type in x86-64 container emitter")
+            return false
+        }
+        let slot = cx.expr_slots[idx]
+        let sz = cx_type_size(sr.types, ty)
+        x86_64.lea_rm64(inout cx.cb, x86_64.R8, x86_64.RBP, slot)
+        cx_memzero_const(inout cx, x86_64.R8, sz)
+        let sp = usize.from(types.payload_of(sr.types, ty))
+        let sl = types.struct_layout_of(sr.types, ty)
+        let ls = pool.a[idx]
+        let lc = pool.b[idx]
+        let nf = Vec.len(sr.types.structs[sp].fields)
+        for i in 0u32..lc {
+            let fi_node = pool.lists[usize.from(ls + i)]
+            let fname = pool.names[usize.from(fi_node)]
+            let fval = pool.a[usize.from(fi_node)]
+            for fk in 0usize..nf {
+                if sr.types.structs[sp].fields[fk].name == fname {
+                    if !cx_emit_expr(inout cx, pool, sr, strings, fval, true, inout diags) { return false }
+                    let foff = u32.trunc(sl.fields[fk].byte_offset)
+                    let fdisp = slot + i32.trunc(foff)
+                    let fty = sr.types.structs[sp].fields[fk].ty
+                    if cx_is_aggregate(sr.types, fty) {
+                        x86_64.lea_rm64(inout cx.cb, x86_64.R8, x86_64.RBP, fdisp)
+                        cx_memcpy_const(inout cx, x86_64.R8, x86_64.RAX, cx_type_size(sr.types, fty))
+                    } else {
+                        cx_store_typed(inout cx, sr.types, x86_64.RBP, fdisp, fty)
+                    }
+                    break
+                }
+            }
+        }
+        x86_64.lea_rm64(inout cx.cb, x86_64.RAX, x86_64.RBP, slot)
+        return true
+    }
+    if k == ast.NODE_ARRAY_EXPR {
+        let slot = cx.expr_slots[idx]
+        let arr = sr.types.arrays[usize.from(types.payload_of(sr.types, ty))]
+        let esz = cx_type_size(sr.types, arr.elem)
+        let ls = pool.a[idx]
+        let lc = pool.b[idx]
+        for i in 0u32..lc {
+            let elem = pool.lists[usize.from(ls + i)]
+            if !cx_emit_expr(inout cx, pool, sr, strings, elem, true, inout diags) { return false }
+            let edisp = slot + i32.trunc(i * esz)
+            if cx_is_aggregate(sr.types, arr.elem) {
+                x86_64.lea_rm64(inout cx.cb, x86_64.R8, x86_64.RBP, edisp)
+                cx_memcpy_const(inout cx, x86_64.R8, x86_64.RAX, esz)
+            } else {
+                cx_store_typed(inout cx, sr.types, x86_64.RBP, edisp, arr.elem)
+            }
+        }
+        x86_64.lea_rm64(inout cx.cb, x86_64.RAX, x86_64.RBP, slot)
+        return true
+    }
+
+    cx.failed = true
+    diag.error(inout diags, "E_EMIT_NATIVE", ast.span_of(pool, id), "unsupported expression in x86-64 container emitter")
+    false
+}
+
+fn cx_emit_function(
+    inout cx: CxEmitter,
+    in pool: ast.AstPool,
+    in sr: sema.SemaResult,
+    in strings: intern.StringInterner,
+    fi: usize,
+    inout diags: diag.DiagBag,
+) -> bool needs Alloc {
+    let pcnt = Vec.len(sr.fns[fi].params)
+    let ret_ty = cx_unwrap(sr.types, sr.fns[fi].return_type)
+    let decl_node = sr.fns[fi].decl_node
+    if !cx_is_supported_type(sr.types, ret_ty) {
+        cx.failed = true
+        diag.error(inout diags, "E_EMIT_NATIVE", ast.span_of(pool, decl_node), "unsupported return type in x86-64 container emitter")
+        return false
+    }
+    let need_sret = cx_is_aggregate(sr.types, ret_ty)
+    let is_main = (sr.entry_main_fn_idx != sema.INVALID_INDEX) and (fi == usize.from(sr.entry_main_fn_idx))
+
+    if cx.is_win64 {
+        let total_slots = pcnt + (if need_sret { 1usize } else { 0usize })
+        if total_slots > 4usize {
+            cx.failed = true
+            diag.error(inout diags, "E_EMIT_NATIVE", ast.span_of(pool, decl_node), "more than 4 parameters not supported in Win64 container emitter")
+            return false
+        }
+    } else if pcnt > 6usize {
+        cx.failed = true
+        diag.error(inout diags, "E_EMIT_NATIVE", ast.span_of(pool, decl_node), "more than 6 parameters not supported in x86-64 container emitter")
+        return false
+    }
+
+    let flbl = cx.fn_labels[fi]
+    x86_64.bind_label(inout cx.cb, flbl)
+    cx.frame_bytes = 0u32
+    cx.pushed_bytes = 0u32
+    cx.has_sret = need_sret
+    cx.sret_slot = 0
+    cx.is_entry_main = is_main
+    cx.cur_ret_ty = ret_ty
+    let new_epi = x86_64.new_label(inout cx.cb)
+    cx.epilogue_lbl = new_epi
+
+    if need_sret {
+        let ss = cx_alloc_slot(inout cx, 8u32)
+        cx.sret_slot = ss
+    }
+
+    var gp_cnt: usize = if need_sret { 1usize } else { 0usize }
+    var fp_cnt: usize = 0usize
+    for i in 0usize..pcnt {
+        let p = sr.fns[fi].params[i]
+        let lid = usize.from(p.local_id)
+        let pty = cx_unwrap(sr.types, p.ty)
+        if !cx_is_supported_type(sr.types, pty) {
+            cx.failed = true
+            diag.error(inout diags, "E_EMIT_NATIVE", ast.span_of(pool, decl_node), "unsupported parameter type in x86-64 container emitter")
+            return false
+        }
+        let by_ptr = (p.mode == types.PARAM_INOUT) or cx_is_aggregate(sr.types, pty)
+        if by_ptr {
+            let sl = cx_alloc_slot(inout cx, 8u32)
+            cx.local_slots[lid] = sl
+            cx.local_is_ptr[lid] = 1u8
+            gp_cnt = gp_cnt + 1usize
+        } else {
+            let sl = cx_alloc_slot(inout cx, cx_type_size(sr.types, pty))
+            cx.local_slots[lid] = sl
+            cx.local_is_ptr[lid] = 0u8
+            if cx_is_float(sr.types, pty) { fp_cnt = fp_cnt + 1usize } else { gp_cnt = gp_cnt + 1usize }
+        }
+    }
+    if (!cx.is_win64) and ((gp_cnt > 6usize) or (fp_cnt > 6usize)) {
+        cx.failed = true
+        diag.error(inout diags, "E_EMIT_NATIVE", ast.span_of(pool, decl_node), "too many register parameters in x86-64 container emitter")
+        return false
+    }
+
+    let body = pool.extra[usize.from(decl_node)]
+    cx_collect_locals(inout cx, pool, sr, body)
+    let frame_sz = cx_align_up(cx.frame_bytes, 16u32)
+
+    // Prologue: push rbp; mov rbp, rsp; sub rsp, frame_sz (keeps RSP 16-byte aligned).
+    x86_64.push_r(inout cx.cb, x86_64.RBP)
+    x86_64.mov_rr64(inout cx.cb, x86_64.RBP, x86_64.RSP)
+    if frame_sz > 0u32 {
+        x86_64.sub_ri64(inout cx.cb, x86_64.RSP, i32.trunc(frame_sz))
+    }
+
+    if need_sret {
+        let sslot = cx.sret_slot
+        let sreg = cx_gp_arg_reg(cx.is_win64, 0usize)
+        x86_64.mov_mr64(inout cx.cb, x86_64.RBP, sslot, sreg)
+    }
+
+    var gp_idx: usize = if need_sret { 1usize } else { 0usize }
+    var fp_idx: usize = 0usize
+    for i in 0usize..pcnt {
+        let p = sr.fns[fi].params[i]
+        let lid = usize.from(p.local_id)
+        let pty = cx_unwrap(sr.types, p.ty)
+        let slot = cx.local_slots[lid]
+        let by_ptr = cx.local_is_ptr[lid] != 0u8
+        if cx.is_win64 {
+            let wslot = i + (if need_sret { 1usize } else { 0usize })
+            if (!by_ptr) and cx_is_float(sr.types, pty) {
+                let xreg = cx_fp_arg_reg(wslot)
+                if types.kind_of(sr.types, pty) == types.TK_F32 { x86_64.movss_mx(inout cx.cb, x86_64.RBP, slot, xreg) }
+                else { x86_64.movsd_mx(inout cx.cb, x86_64.RBP, slot, xreg) }
+            } else {
+                x86_64.mov_mr64(inout cx.cb, x86_64.RBP, slot, cx_gp_arg_reg(true, wslot))
+            }
+        } else {
+            if (!by_ptr) and cx_is_float(sr.types, pty) {
+                let xreg = cx_fp_arg_reg(fp_idx)
+                fp_idx = fp_idx + 1usize
+                if types.kind_of(sr.types, pty) == types.TK_F32 { x86_64.movss_mx(inout cx.cb, x86_64.RBP, slot, xreg) }
+                else { x86_64.movsd_mx(inout cx.cb, x86_64.RBP, slot, xreg) }
+            } else {
+                let greg = cx_gp_arg_reg(false, gp_idx)
+                gp_idx = gp_idx + 1usize
+                x86_64.mov_mr64(inout cx.cb, x86_64.RBP, slot, greg)
+            }
+        }
+    }
+
+    let need_rv = !cx_is_unit_or_never(sr.types, ret_ty)
+    if !cx_emit_expr(inout cx, pool, sr, strings, body, need_rv, inout diags) { return false }
+
+    if need_sret {
+        let sslot = cx.sret_slot
+        x86_64.mov_rm64(inout cx.cb, x86_64.R8, x86_64.RBP, sslot)
+        cx_memcpy_const(inout cx, x86_64.R8, x86_64.RAX, cx_type_size(sr.types, ret_ty))
+        x86_64.mov_rm64(inout cx.cb, x86_64.RAX, x86_64.RBP, sslot)
+    } else if is_main and cx_is_unit_or_never(sr.types, ret_ty) {
+        x86_64.xor_rr32(inout cx.cb, x86_64.RAX, x86_64.RAX)
+    }
+
+    let epi = cx.epilogue_lbl
+    x86_64.bind_label(inout cx.cb, epi)
+    x86_64.mov_rr64(inout cx.cb, x86_64.RSP, x86_64.RBP)
+    x86_64.pop_r(inout cx.cb, x86_64.RBP)
+    x86_64.ret(inout cx.cb)
+    true
+}
+
+// Emits standalone x86-64 machine code payload for Win64 PE32+/COFF and SysV macOS Mach-O 64 containers.
+pub fn emit_program_x86_64_container_payload(
+    in pool: ast.AstPool,
+    in strings: intern.StringInterner,
+    in sr: sema.SemaResult,
+    is_win64: bool,
+    emit_win_entry: bool,
+    inout diags: diag.DiagBag,
+) -> Option[obj_formats.MachinePayload] needs Alloc {
+    var cb = x86_64.new_buf()
+    let fn_count = Vec.len(sr.fns)
+    var fn_labels = Vec.[u32].with_capacity(fn_count)
+    for _ in 0usize..fn_count {
+        Vec.push(inout fn_labels, x86_64.new_label(inout cb))
+    }
+
+    let local_count = Vec.len(sr.locals)
+    var local_slots = Vec.[i32].with_capacity(local_count)
+    Vec.resize(inout local_slots, local_count, 0)
+    var local_is_ptr = Vec.[u8].with_capacity(local_count)
+    Vec.resize(inout local_is_ptr, local_count, 0u8)
+    let node_count = Vec.len(pool.kinds)
+    var expr_slots = Vec.[i32].with_capacity(node_count)
+    Vec.resize(inout expr_slots, node_count, 0)
+
+    var cx = CxEmitter.{
+        cb: move cb,
+        rodata: Vec.[u8].with_capacity(128usize),
+        fn_labels: move fn_labels,
+        local_slots: move local_slots,
+        local_is_ptr: move local_is_ptr,
+        expr_slots: move expr_slots,
+        frame_bytes: 0u32,
+        pushed_bytes: 0u32,
+        epilogue_lbl: 0u32,
+        sret_slot: 0,
+        has_sret: false,
+        is_win64: is_win64,
+        is_entry_main: false,
+        cur_ret_ty: types.TY_UNIT,
+        loops: Vec.[CxLoop].new(),
+        failed: false,
+    }
+
+    var entry_offset: u32 = 0u32
+    if emit_win_entry {
+        x86_64.sub_ri64(inout cx.cb, x86_64.RSP, 40)
+        if (sr.entry_main_fn_idx != sema.INVALID_INDEX) and (usize.from(sr.entry_main_fn_idx) < fn_count) {
+            let main_lbl = cx.fn_labels[usize.from(sr.entry_main_fn_idx)]
+            x86_64.call_label(inout cx.cb, main_lbl)
+        } else {
+            x86_64.xor_rr32(inout cx.cb, x86_64.RAX, x86_64.RAX)
+        }
+        x86_64.add_ri64(inout cx.cb, x86_64.RSP, 40)
+        x86_64.ret(inout cx.cb)
+    }
+
+    var symbols = Vec.[obj_formats.ObjSymbol].new()
+    for fi in 0usize..fn_count {
+        if !sr.fns[fi].has_body { continue }
+        if sr.fns[fi].is_extern_c or sr.fns[fi].is_overlay_wrapper or sr.fns[fi].is_kernel {
+            diag.error(inout diags, "E_EMIT_NATIVE", ast.span_of(pool, sr.fns[fi].decl_node), "extern, kernel, or overlay function is not supported on this x86-64 container target")
+            return Option.[obj_formats.MachinePayload].None
+        }
+        let fn_off = x86_64.pos(cx.cb)
+        if !cx_emit_function(inout cx, pool, sr, strings, fi, inout diags) {
+            return Option.[obj_formats.MachinePayload].None
+        }
+        let is_main = (sr.entry_main_fn_idx != sema.INVALID_INDEX) and (fi == usize.from(sr.entry_main_fn_idx))
+        if sr.fns[fi].is_pub or is_main {
+            let fn_name = intern.get(strings, sr.fns[fi].name)
+            Vec.push(inout symbols, obj_formats.ObjSymbol.{ name: String.from_str(fn_name), offset: fn_off, is_global: true })
+        }
+        if (!emit_win_entry) and is_main {
+            entry_offset = fn_off
+        }
+    }
+
+    if cx.failed or diag.has_errors(diags) {
+        return Option.[obj_formats.MachinePayload].None
+    }
+    if !x86_64.patch_labels(inout cx.cb) {
+        diag.error(inout diags, "E_EMIT_NATIVE", source.span_invalid(), "cannot resolve internal branch labels")
+        return Option.[obj_formats.MachinePayload].None
+    }
+
+    var ro_fixups = Vec.[obj_formats.X86RodataFixup].with_capacity(Vec.len(cx.cb.rodata_fixups))
+    let rfn = Vec.len(cx.cb.rodata_fixups)
+    for i in 0usize..rfn {
+        let fx = cx.cb.rodata_fixups[i]
+        Vec.push(inout ro_fixups, obj_formats.X86RodataFixup.{
+            patch_offset: fx.patch_offset,
+            next_ip_offset: fx.next_ip_offset,
+            rodata_offset: fx.rodata_offset,
+        })
+    }
+
+    var text_copy = Vec.[u8].with_capacity(Vec.len(cx.cb.bytes))
+    Vec.extend_from_slice(inout text_copy, Vec.as_slice(cx.cb.bytes))
+    var rodata_copy = Vec.[u8].with_capacity(Vec.len(cx.rodata))
+    Vec.extend_from_slice(inout rodata_copy, Vec.as_slice(cx.rodata))
+
+    Option.[obj_formats.MachinePayload].Some(obj_formats.MachinePayload.{
+        arch: obj_formats.ARCH_X86_64,
+        text: move text_copy,
+        rodata: move rodata_copy,
+        data: Vec.[u8].new(),
+        bss_size: 0u64,
+        entry_offset: entry_offset,
+        symbols: move symbols,
+        x86_rodata_fixups: move ro_fixups,
+        arm64_rodata_fixups: Vec.[obj_formats.Arm64RodataFixup].new(),
+    })
 }
 
 test "emit_native compiles minimal program to valid ELF64 bytes" {
