@@ -1,0 +1,337 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+module std/perf
+
+import std/os/linux as linux
+
+// Summary statistics produced by a micro-benchmark run.
+@flat
+pub struct BenchStats {
+    iters: u64,
+    total_ns: u64,
+    min_ns: u64,
+    max_ns: u64,
+    mean_ns: f64,
+    median_ns: u64,
+    p95_ns: u64,
+    ops_per_sec: f64,
+}
+
+// Best-effort pure-Stria optimization barrier for a u64 value.
+// Uses a local seq_cst atomic load until a dedicated compiler barrier intrinsic exists.
+pub fn black_box_u64(v: u64) -> u64 {
+    let cell = Atomic.[u64].new(v)
+    Atomic.load(cell, .seq_cst)
+}
+
+// Best-effort pure-Stria optimization barrier for an f64 value.
+// Uses a local seq_cst atomic load until a dedicated compiler barrier intrinsic exists.
+pub fn black_box_f64(v: f64) -> f64 {
+    bitcast.[f64](black_box_u64(bitcast.[u64](v)))
+}
+
+// Reads the Linux x86-64 monotonic clock in nanoseconds. Returns 0 on error, and traps on non-Linux targets.
+pub fn monotonic_clock_ns() -> u64 {
+    let raw = linux.clock_monotonic_ns()
+    if raw <= 0i64 {
+        return 0u64
+    }
+    u64.from(raw)
+}
+
+fn sift_down_u64(inout data: Vec[u64], start: usize, end: usize) {
+    let half = end / 2usize
+    var root = start
+    loop {
+        if root >= half {
+            break
+        }
+        let left = (root * 2usize) + 1usize
+        var largest = root
+        if data[left] > data[largest] {
+            largest = left
+        }
+        let right = left + 1usize
+        if (right < end) and (data[right] > data[largest]) {
+            largest = right
+        }
+        if largest == root {
+            break
+        }
+        let tmp = data[root]
+        data[root] = data[largest]
+        data[largest] = tmp
+        root = largest
+    }
+}
+
+fn sort_u64_in_place(inout data: Vec[u64]) {
+    let n = Vec.len(data)
+    if n < 2usize {
+        return
+    }
+    var start = n / 2usize
+    loop {
+        if start == 0usize {
+            break
+        }
+        start = start - 1usize
+        sift_down_u64(inout data, start, n)
+    }
+    var end = n
+    loop {
+        if end <= 1usize {
+            break
+        }
+        end = end - 1usize
+        let tmp = data[0usize]
+        data[0usize] = data[end]
+        data[end] = tmp
+        sift_down_u64(inout data, 0usize, end)
+    }
+}
+
+fn stats_from_sorted(
+    in sorted: Vec[u64],
+    total_iters: u64,
+    total_ns: u64,
+) -> BenchStats {
+    let n = Vec.len(sorted)
+    if (n == 0usize) or (total_iters == 0u64) {
+        return BenchStats.{ ..zeroed }
+    }
+    let min_v = sorted[0usize]
+    let max_v = sorted[n - 1usize]
+    let mid = n / 2usize
+    let median_v = if (n % 2usize) == 1usize {
+        sorted[mid]
+    } else {
+        let lo = sorted[mid - 1usize]
+        let hi = sorted[mid]
+        lo + ((hi - lo) / 2u64)
+    }
+    let q = n / 100usize
+    let r = n % 100usize
+    let p95_rank = (q * 95usize) + (((r * 95usize) + 99usize) / 100usize)
+    var p95_idx = if p95_rank > 0usize { p95_rank - 1usize } else { 0usize }
+    if p95_idx >= n {
+        p95_idx = n - 1usize
+    }
+    let p95_v = sorted[p95_idx]
+    let mean_v = f64.from(total_ns) / f64.from(total_iters)
+    let ops = if mean_v > 0.0 { 1000000000.0 / mean_v } else { 0.0 }
+    BenchStats.{
+        iters: total_iters,
+        total_ns: total_ns,
+        min_ns: min_v,
+        max_ns: max_v,
+        mean_ns: mean_v,
+        median_ns: median_v,
+        p95_ns: p95_v,
+        ops_per_sec: ops,
+    }
+}
+
+// Computes benchmark summary statistics from a slice of per-iteration durations in nanoseconds.
+pub fn compute_stats(samples_ns: view [u64]) -> BenchStats needs Alloc {
+    let n = Slice.len(samples_ns)
+    if n == 0usize {
+        return BenchStats.{ ..zeroed }
+    }
+    var sorted = Vec.[u64].with_capacity(n)
+    Vec.extend_from_slice(inout sorted, samples_ns)
+    var total_ns: u64 = 0u64
+    for i in 0usize..n {
+        total_ns = total_ns +| sorted[i]
+    }
+    sort_u64_in_place(inout sorted)
+    stats_from_sorted(in sorted, u64.from(n), total_ns)
+}
+
+// Runs warmup and measured samples using a caller-supplied nanosecond clock.
+pub fn run_samples(
+    warmup: u32,
+    samples: u32,
+    inner_iters: u64,
+    clock_ns: fn mut() -> u64,
+    body: fn mut() needs Alloc
+) -> BenchStats needs Alloc {
+    var clk = clock_ns
+    var work = body
+    if samples == 0u32 {
+        return BenchStats.{ ..zeroed }
+    }
+    let eff_inner = if inner_iters > 0u64 { inner_iters } else { 1u64 }
+
+    for _w in 0u32..warmup {
+        for _i in 0u64..eff_inner {
+            work()
+        }
+    }
+
+    var per_iter_ns = Vec.[u64].with_capacity(usize.from(samples))
+    var total_ns: u64 = 0u64
+    for _s in 0u32..samples {
+        let t0 = clk()
+        for _i in 0u64..eff_inner {
+            work()
+        }
+        let t1 = clk()
+        let elapsed = if t1 >= t0 { t1 - t0 } else { 0u64 }
+        total_ns = total_ns +| elapsed
+        Vec.push(inout per_iter_ns, elapsed / eff_inner)
+    }
+    sort_u64_in_place(inout per_iter_ns)
+    let total_iters = u64.from(samples) * eff_inner
+    stats_from_sorted(in per_iter_ns, total_iters, total_ns)
+}
+
+// Runs warmup and measured samples using the portable Clock capability.
+pub fn run(
+    warmup: u32,
+    samples: u32,
+    inner_iters: u64,
+    body: fn mut() needs Alloc
+) -> BenchStats needs Clock, Alloc {
+    var work = body
+    if samples == 0u32 {
+        return BenchStats.{ ..zeroed }
+    }
+    let eff_inner = if inner_iters > 0u64 { inner_iters } else { 1u64 }
+
+    for _w in 0u32..warmup {
+        for _i in 0u64..eff_inner {
+            work()
+        }
+    }
+
+    var per_iter_ns = Vec.[u64].with_capacity(usize.from(samples))
+    var total_ns: u64 = 0u64
+    for _s in 0u32..samples {
+        let t0 = Clock.now_ns()
+        for _i in 0u64..eff_inner {
+            work()
+        }
+        let t1 = Clock.now_ns()
+        let elapsed = if t1 >= t0 { t1 - t0 } else { 0u64 }
+        total_ns = total_ns +| elapsed
+        Vec.push(inout per_iter_ns, elapsed / eff_inner)
+    }
+    sort_u64_in_place(inout per_iter_ns)
+    let total_iters = u64.from(samples) * eff_inner
+    stats_from_sorted(in per_iter_ns, total_iters, total_ns)
+}
+
+// Formats a single-line human-readable benchmark summary.
+pub fn format_summary(name: Str, stats: BenchStats) -> String needs Alloc {
+    String.fmt(
+        "{}: iters={} min={}ns median={}ns p95={}ns max={}ns mean={}ns ops/s={}",
+        name,
+        stats.iters,
+        stats.min_ns,
+        stats.median_ns,
+        stats.p95_ns,
+        stats.max_ns,
+        stats.mean_ns,
+        stats.ops_per_sec,
+    )
+}
+
+test "perf stats black_box summary and deterministic run_samples" {
+    assert(black_box_u64(0u64) == 0u64)
+    assert(black_box_u64(0xCAFE_BABE_1234_5678u64) == 0xCAFE_BABE_1234_5678u64)
+    assert(black_box_f64(-12.5) == -12.5)
+
+    // Empty sample slice returns all zeroes.
+    var empty_vec = Vec.[u64].new()
+    let empty_stats = compute_stats(Vec.as_slice(empty_vec))
+    assert((empty_stats.iters == 0u64) and (empty_stats.total_ns == 0u64) and (empty_stats.ops_per_sec == 0.0))
+
+    // 20 unsorted samples: values 10..200 step 10.
+    // Sorted: [10, 20, ..., 100, 110, ..., 190, 200].
+    // min = 10, max = 200, median = (100+110)/2 = 105, p95 = index 18 -> 190, total = 2100, mean = 105.0.
+    let raw: [u64; 20] = [
+        140u64, 30u64, 200u64, 10u64, 90u64, 180u64, 50u64, 120u64, 70u64, 160u64,
+        20u64, 110u64, 190u64, 40u64, 80u64, 150u64, 60u64, 130u64, 170u64, 100u64,
+    ]
+    let st = compute_stats(Slice.as_view(raw))
+    assert(st.iters == 20u64)
+    assert(st.total_ns == 2100u64)
+    assert(st.min_ns == 10u64)
+    assert(st.max_ns == 200u64)
+    assert(st.median_ns == 105u64)
+    assert(st.p95_ns == 190u64)
+    assert((st.mean_ns > 104.999) and (st.mean_ns < 105.001))
+    assert((st.ops_per_sec > 9523800.0) and (st.ops_per_sec < 9523820.0))
+
+    // Odd count median check: [100, 300, 200] -> median 200.
+    let odd: [u64; 3] = [100u64, 300u64, 200u64]
+    let odd_st = compute_stats(Slice.as_view(odd))
+    assert(odd_st.median_ns == 200u64)
+    assert(odd_st.p95_ns == 300u64)
+
+    // Deterministic fake clock tests warmup + measurement iteration counts and inner_iters scaling.
+    var fake_ns: u64 = 1000u64
+    var calls: u64 = 0u64
+    let run_st = run_samples(
+        2u32,
+        4u32,
+        5u64,
+        || {
+            let cur = fake_ns
+            fake_ns = fake_ns + 500u64
+            cur
+        },
+        || {
+            calls = calls + 1u64
+            let _ = black_box_u64(calls)
+        },
+    )
+    // Total body calls = (2 warmup + 4 samples) * 5 inner_iters = 30.
+    assert(calls == 30u64)
+    assert(run_st.iters == 20u64)
+    // Each measured sample takes 500ns across 5 inner_iters (100ns per iteration).
+    assert(run_st.total_ns == 2000u64)
+    assert(run_st.min_ns == 100u64)
+    assert(run_st.median_ns == 100u64)
+    assert(run_st.p95_ns == 100u64)
+    assert(run_st.max_ns == 100u64)
+    assert((run_st.mean_ns > 99.999) and (run_st.mean_ns < 100.001))
+    assert((run_st.ops_per_sec > 9999990.0) and (run_st.ops_per_sec < 10000010.0))
+
+    let summary = format_summary("fake_bench", run_st)
+    let sum_str = String.as_str(summary)
+    assert(Slice.len(sum_str) > 30usize)
+    assert(Slice.sub(sum_str, 0usize, 19usize) == "fake_bench: iters=2")
+
+    // Single-sample and saturating-sum u64::MAX slices.
+    let single: [u64; 1] = [42u64]
+    let single_st = compute_stats(Slice.as_view(single))
+    assert((single_st.iters == 1u64) and (single_st.min_ns == 42u64) and (single_st.median_ns == 42u64) and (single_st.p95_ns == 42u64) and (single_st.max_ns == 42u64))
+
+    let max_u64: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+    let huge: [u64; 2] = [max_u64, max_u64]
+    let huge_st = compute_stats(Slice.as_view(huge))
+    assert((huge_st.iters == 2u64) and (huge_st.total_ns == max_u64) and (huge_st.median_ns == max_u64))
+
+    // Zero samples returns immediately without running warmup.
+    var zero_calls: u64 = 0u64
+    let zero_st = run_samples(
+        3u32,
+        0u32,
+        4u64,
+        || 0u64,
+        || { zero_calls = zero_calls + 1u64 },
+    )
+    assert((zero_calls == 0u64) and (zero_st.iters == 0u64) and (zero_st.total_ns == 0u64))
+
+    // Portable Clock.now_ns() run smoke test.
+    var live_acc: u64 = 0u64
+    let live_st = run(1u32, 3u32, 4u64, || {
+        live_acc = live_acc +% 1u64
+        let _ = black_box_u64(live_acc)
+    })
+    assert(live_acc == 16u64)
+    assert(live_st.iters == 12u64)
+}
