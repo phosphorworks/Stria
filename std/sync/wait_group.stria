@@ -1,0 +1,160 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+module std/sync/wait_group
+
+// Targets Linux x86-64 via std/os/linux.
+
+import std/os/linux as linux
+
+const SPIN_LIMIT: u32 = 32u32
+const BACKOFF_SLEEP_NS: i64 = 50000i64
+const I64_MAX: i64 = 9223372036854775807i64
+const I64_MIN: i64 = -9223372036854775808i64
+
+pub struct WaitGroup {
+    pending: Atomic[i64],
+}
+
+// Reusable barrier packing generation (high 32 bits) and arrived count (low 32 bits) in one atomic word.
+pub struct Barrier {
+    parties: u32,
+    state: Atomic[u64],
+}
+
+fn backoff_step(inout spins: u32) {
+    if spins < SPIN_LIMIT {
+        spins = spins + 1u32
+        let _ = linux.sched_yield()
+    } else {
+        let _ = linux.nanosleep_ns(BACKOFF_SLEEP_NS)
+    }
+}
+
+// Creates a WaitGroup with an initial count of zero.
+pub fn new() -> WaitGroup {
+    WaitGroup.{ pending: Atomic.[i64].new(0i64) }
+}
+
+// Adds delta to the WaitGroup counter, checking against overflow and negative totals.
+pub fn add(in wg: WaitGroup, delta: i64) {
+    loop {
+        let cur = Atomic.load(wg.pending, .acquire)
+        if delta > 0i64 {
+            assert(cur <= (I64_MAX - delta))
+        } else if delta < 0i64 {
+            assert((delta > I64_MIN) and (cur >= -delta))
+        }
+        let next = cur + delta
+        assert(next >= 0i64)
+        if Atomic.compare_exchange(wg.pending, cur, next, .acq_rel, .acquire) {
+            return
+        }
+    }
+}
+
+// Decrements the WaitGroup counter by one.
+pub fn done(in wg: WaitGroup) {
+    let prev = Atomic.fetch_sub(wg.pending, 1i64, .acq_rel)
+    assert(prev >= 1i64)
+}
+
+// Returns the current pending count of wg.
+pub fn count(in wg: WaitGroup) -> i64 {
+    Atomic.load(wg.pending, .acquire)
+}
+
+// Blocks until the WaitGroup counter reaches zero.
+pub fn wait(in wg: WaitGroup) {
+    var spins: u32 = 0u32
+    loop {
+        if Atomic.load(wg.pending, .acquire) <= 0i64 {
+            return
+        }
+        backoff_step(inout spins)
+    }
+}
+
+// Creates a reusable Barrier for parties threads (clamped to at least 1).
+pub fn barrier_new(parties: u32) -> Barrier {
+    let actual = if parties == 0u32 { 1u32 } else { parties }
+    Barrier.{
+        parties: actual,
+        state: Atomic.[u64].new(0u64),
+    }
+}
+
+// Waits until all parties reach the barrier. Returns true for the single leader thread per wave.
+pub fn barrier_wait(in b: Barrier) -> bool {
+    if b.parties <= 1u32 {
+        return true
+    }
+    let target = u64.from(b.parties)
+    var my_gen: u64 = 0u64
+    loop {
+        let cur = Atomic.load(b.state, .acquire)
+        let gen = cur >> 32u64
+        let cnt = cur & 0xFFFFFFFFu64
+        if (cnt + 1u64) == target {
+            let next_gen = (gen +% 1u64) & 0xFFFFFFFFu64
+            let next = next_gen << 32u64
+            if Atomic.compare_exchange(b.state, cur, next, .acq_rel, .acquire) {
+                return true
+            }
+        } else {
+            let next = (gen << 32u64) | (cnt + 1u64)
+            if Atomic.compare_exchange(b.state, cur, next, .acq_rel, .acquire) {
+                my_gen = gen
+                break
+            }
+        }
+    }
+    var spins: u32 = 0u32
+    loop {
+        if (Atomic.load(b.state, .acquire) >> 32u64) != my_gen {
+            return false
+        }
+        backoff_step(inout spins)
+    }
+}
+
+test "wait_group and reusable barrier coordinate scoped tasks" {
+    let wg = new()
+    let completed = Atomic.[i64].new(0i64)
+    add(in wg, 4i64)
+
+    scope |s| {
+        for _ in 0..4 {
+            let _ = Scope.spawn(inout s, par || {
+                let _ = Atomic.fetch_add(completed, 1i64, .acq_rel)
+                done(in wg)
+            })
+        }
+        wait(in wg)
+        assert(Atomic.load(completed, .acquire) == 4i64)
+    }
+    assert(count(in wg) == 0i64)
+
+    let bar = barrier_new(3u32)
+    let leaders = Atomic.[u32].new(0u32)
+    let step1 = Atomic.[u32].new(0u32)
+    let step2 = Atomic.[u32].new(0u32)
+
+    scope |s| {
+        for _ in 0..3 {
+            let _ = Scope.spawn(inout s, par || {
+                let _ = Atomic.fetch_add(step1, 1u32, .acq_rel)
+                if barrier_wait(in bar) {
+                    let _ = Atomic.fetch_add(leaders, 1u32, .acq_rel)
+                }
+                assert(Atomic.load(step1, .acquire) == 3u32)
+                let _ = Atomic.fetch_add(step2, 1u32, .acq_rel)
+                if barrier_wait(in bar) {
+                    let _ = Atomic.fetch_add(leaders, 1u32, .acq_rel)
+                }
+                assert(Atomic.load(step2, .acquire) == 3u32)
+            })
+        }
+    }
+    assert(Atomic.load(leaders, .seq_cst) == 2u32)
+}

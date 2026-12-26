@@ -1,0 +1,350 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+module std/fs/path
+
+@flat
+struct Span {
+    start: usize,
+    end: usize,
+}
+
+// Returns true when p begins with a POSIX root slash.
+pub fn is_absolute(p: Str) -> bool {
+    (Slice.len(p) > 0usize) and (p[0usize] == '/')
+}
+
+// Joins base and rel using POSIX path rules.
+pub fn join(base: Str, rel: Str) -> String needs Alloc {
+    let blen = Slice.len(base)
+    let rlen = Slice.len(rel)
+    if rlen == 0usize {
+        return String.from_str(base)
+    }
+    if (blen == 0usize) or is_absolute(rel) {
+        return String.from_str(rel)
+    }
+    var out = String.with_capacity(blen + rlen + 1usize)
+    String.push_str(inout out, base)
+    if base[blen - 1usize] != '/' {
+        String.push_str(inout out, "/")
+    }
+    String.push_str(inout out, rel)
+    move out
+}
+
+// Normalizes POSIX path p by collapsing slashes and resolving dot segments lexically.
+pub fn normalize(p: Str) -> String needs Alloc {
+    let n = Slice.len(p)
+    if n == 0usize {
+        return String.from_str(".")
+    }
+    let abs = is_absolute(p)
+    var stack = Vec.[Span].new()
+    var i: usize = 0usize
+    loop {
+        loop {
+            if (i >= n) or (p[i] != '/') {
+                break
+            }
+            i = i + 1usize
+        }
+        if i >= n {
+            break
+        }
+        let seg_start = i
+        loop {
+            if (i >= n) or (p[i] == '/') {
+                break
+            }
+            i = i + 1usize
+        }
+        let seg = Slice.sub(p, seg_start, i)
+        if seg == "." {
+            continue
+        }
+        if seg == ".." {
+            let slen = Vec.len(stack)
+            if slen > 0usize {
+                let top = stack[slen - 1usize]
+                let top_str = Slice.sub(p, top.start, top.end)
+                if top_str != ".." {
+                    let _ = Vec.pop(inout stack)
+                    continue
+                }
+            }
+            if !abs {
+                Vec.push(inout stack, Span.{ start: seg_start, end: i })
+            }
+        } else {
+            Vec.push(inout stack, Span.{ start: seg_start, end: i })
+        }
+    }
+    let count = Vec.len(stack)
+    if count == 0usize {
+        if abs {
+            return String.from_str("/")
+        }
+        return String.from_str(".")
+    }
+    var out = String.with_capacity(n)
+    if abs {
+        String.push_str(inout out, "/")
+    }
+    for k in 0usize..count {
+        if k > 0usize {
+            String.push_str(inout out, "/")
+        }
+        let sp = stack[k]
+        String.push_str(inout out, Slice.sub(p, sp.start, sp.end))
+    }
+    move out
+}
+
+fn trim_trailing_slashes(p: Str) -> usize {
+    var end = Slice.len(p)
+    loop {
+        if (end <= 1usize) or (p[end - 1usize] != '/') {
+            break
+        }
+        end = end - 1usize
+    }
+    end
+}
+
+// Returns the parent directory slice of p, or None when p is empty, root, or a single relative name.
+pub fn parent(p: Str) -> Option[Str] {
+    let n = Slice.len(p)
+    if n == 0usize {
+        return Option.[Str].None
+    }
+    let end = trim_trailing_slashes(p)
+    if (end == 1usize) and (p[0usize] == '/') {
+        return Option.[Str].None
+    }
+    var i = end
+    loop {
+        if i == 0usize {
+            return Option.[Str].None
+        }
+        i = i - 1usize
+        if p[i] == '/' {
+            break
+        }
+    }
+    var par_end = i
+    loop {
+        if (par_end <= 1usize) or (p[par_end - 1usize] != '/') {
+            break
+        }
+        par_end = par_end - 1usize
+    }
+    if par_end == 0usize {
+        return Option.[Str].Some(Slice.sub(p, 0usize, 1usize))
+    }
+    Option.[Str].Some(Slice.sub(p, 0usize, par_end))
+}
+
+fn file_name_span(p: Str) -> Option[Span] {
+    let n = Slice.len(p)
+    if n == 0usize {
+        return Option.[Span].None
+    }
+    let end = trim_trailing_slashes(p)
+    if (end == 1usize) and (p[0usize] == '/') {
+        return Option.[Span].None
+    }
+    var start = end
+    loop {
+        if start == 0usize {
+            break
+        }
+        if p[start - 1usize] == '/' {
+            break
+        }
+        start = start - 1usize
+    }
+    let name = Slice.sub(p, start, end)
+    if (name == ".") or (name == "..") {
+        return Option.[Span].None
+    }
+    Option.[Span].Some(Span.{ start: start, end: end })
+}
+
+// Returns the final path component of p, or None for root, empty, or dot components.
+pub fn file_name(p: Str) -> Option[Str] {
+    match file_name_span(p) {
+        .Some(sp) => Option.[Str].Some(Slice.sub(p, sp.start, sp.end)),
+        .None => Option.[Str].None,
+    }
+}
+
+fn find_ext_dot(name: Str) -> Option[usize] {
+    let n = Slice.len(name)
+    if n <= 1usize {
+        return Option.[usize].None
+    }
+    var i = n
+    loop {
+        if i <= 1usize {
+            break
+        }
+        i = i - 1usize
+        if name[i] == '.' {
+            return Option.[usize].Some(i)
+        }
+    }
+    Option.[usize].None
+}
+
+// Returns the final component of p without its last extension, preserving leading dots.
+pub fn file_stem(p: Str) -> Option[Str] {
+    match file_name_span(p) {
+        .None => Option.[Str].None,
+        .Some(sp) => match find_ext_dot(Slice.sub(p, sp.start, sp.end)) {
+            .Some(dot) => Option.[Str].Some(Slice.sub(p, sp.start, sp.start + dot)),
+            .None => Option.[Str].Some(Slice.sub(p, sp.start, sp.end)),
+        },
+    }
+}
+
+// Returns the extension of the final component of p without the leading dot, or None.
+pub fn extension(p: Str) -> Option[Str] {
+    match file_name_span(p) {
+        .None => Option.[Str].None,
+        .Some(sp) => match find_ext_dot(Slice.sub(p, sp.start, sp.end)) {
+            .Some(dot) => Option.[Str].Some(Slice.sub(p, sp.start + dot + 1usize, sp.end)),
+            .None => Option.[Str].None,
+        },
+    }
+}
+
+// Returns p with its final component extension replaced by ext, or removed when ext is empty.
+pub fn with_extension(p: Str, ext: Str) -> String needs Alloc {
+    let name = match file_name(p) {
+        .Some(nm) => nm,
+        .None => {
+            return String.from_str(p)
+        }
+    }
+    let stem = match find_ext_dot(name) {
+        .Some(dot) => Slice.sub(name, 0usize, dot),
+        .None => name,
+    }
+    let end = trim_trailing_slashes(p)
+    let prefix_len = end - Slice.len(name)
+    let ext_len = Slice.len(ext)
+    var out = String.with_capacity(prefix_len + Slice.len(stem) + ext_len + 1usize)
+    if prefix_len > 0usize {
+        String.push_str(inout out, Slice.sub(p, 0usize, prefix_len))
+    }
+    String.push_str(inout out, stem)
+    if ext_len > 0usize {
+        String.push_str(inout out, ".")
+        String.push_str(inout out, ext)
+    }
+    move out
+}
+
+test "path join normalize and absolute checks" {
+    assert(is_absolute("/"))
+    assert(is_absolute("/usr/bin"))
+    assert(!is_absolute("usr/bin"))
+    assert(!is_absolute(""))
+
+    let j1 = join("/usr/local", "bin")
+    assert(String.as_str(j1) == "/usr/local/bin")
+    let j2 = join("/usr/local/", "bin")
+    assert(String.as_str(j2) == "/usr/local/bin")
+    let j3 = join("/usr/local", "/etc/hosts")
+    assert(String.as_str(j3) == "/etc/hosts")
+    let j4 = join("", "rel/path")
+    assert(String.as_str(j4) == "rel/path")
+    let j5 = join("/tmp", "")
+    assert(String.as_str(j5) == "/tmp")
+
+    let n1 = normalize("/a/b/../c/./d//")
+    assert(String.as_str(n1) == "/a/c/d")
+    let n2 = normalize("/../../a")
+    assert(String.as_str(n2) == "/a")
+    let n3 = normalize("a/../../b")
+    assert(String.as_str(n3) == "../b")
+    let n4 = normalize("a/b/../..")
+    assert(String.as_str(n4) == ".")
+    let n5 = normalize("///")
+    assert(String.as_str(n5) == "/")
+    let n6 = normalize("")
+    assert(String.as_str(n6) == ".")
+}
+
+test "path parent file_name stem extension and with_extension" {
+    match parent("/a/b/c.txt") {
+        .Some(v) => assert(v == "/a/b"),
+        .None => assert(false),
+    }
+    match parent("/a/b/") {
+        .Some(v) => assert(v == "/a"),
+        .None => assert(false),
+    }
+    match parent("/a") {
+        .Some(v) => assert(v == "/"),
+        .None => assert(false),
+    }
+    match parent("/") {
+        .Some(_) => assert(false),
+        .None => {},
+    }
+    match parent("single") {
+        .Some(_) => assert(false),
+        .None => {},
+    }
+    match parent("rel/file.stria") {
+        .Some(v) => assert(v == "rel"),
+        .None => assert(false),
+    }
+
+    match file_name("/a/b/archive.tar.gz") {
+        .Some(v) => assert(v == "archive.tar.gz"),
+        .None => assert(false),
+    }
+    match file_name("/a/b/") {
+        .Some(v) => assert(v == "b"),
+        .None => assert(false),
+    }
+    match file_name("/") {
+        .Some(_) => assert(false),
+        .None => {},
+    }
+    match file_name("/a/..") {
+        .Some(_) => assert(false),
+        .None => {},
+    }
+
+    match file_stem("/a/archive.tar.gz") {
+        .Some(v) => assert(v == "archive.tar"),
+        .None => assert(false),
+    }
+    match extension("/a/archive.tar.gz") {
+        .Some(v) => assert(v == "gz"),
+        .None => assert(false),
+    }
+    match file_stem("/home/.bashrc") {
+        .Some(v) => assert(v == ".bashrc"),
+        .None => assert(false),
+    }
+    match extension("/home/.bashrc") {
+        .Some(_) => assert(false),
+        .None => {},
+    }
+
+    let w1 = with_extension("/a/b/main.c", "stria")
+    assert(String.as_str(w1) == "/a/b/main.stria")
+    let w2 = with_extension("/a/b/main", "o")
+    assert(String.as_str(w2) == "/a/b/main.o")
+    let w3 = with_extension("/a/b/main.c", "")
+    assert(String.as_str(w3) == "/a/b/main")
+    let w4 = with_extension("/home/.bashrc", "bak")
+    assert(String.as_str(w4) == "/home/.bashrc.bak")
+    let w5 = with_extension("/", "txt")
+    assert(String.as_str(w5) == "/")
+}

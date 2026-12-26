@@ -1,0 +1,283 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+module std/sync/channel
+
+// Targets Linux x86-64 via std/os/linux.
+
+import std/os/linux as linux
+
+pub enum SendError {
+    Full,
+    Closed,
+}
+
+pub enum RecvError {
+    Empty,
+    Closed,
+}
+
+struct ChannelState[T: Send] {
+    inbox: Vec[T],
+    outbox: Vec[T],
+    capacity: usize,
+    closed: bool,
+}
+
+pub struct Channel[T: Send] {
+    state: WeakLock[ChannelState[T]],
+}
+
+const SPIN_LIMIT: u32 = 32u32
+const BACKOFF_SLEEP_NS: i64 = 50000i64
+
+// Creates a bounded FIFO channel with capacity at least 1.
+pub fn bounded[T: Send](capacity: usize) -> Channel[T] needs Alloc {
+    let actual = if capacity == 0usize { 1usize } else { capacity }
+    let st = ChannelState.[T].{
+        inbox: Vec.[T].with_capacity(actual),
+        outbox: Vec.[T].with_capacity(actual),
+        capacity: actual,
+        closed: false,
+    }
+    Channel.[T].{ state: WeakLock.[ChannelState[T]].new(move st) }
+}
+
+fn backoff_step(inout spins: u32) {
+    if spins < SPIN_LIMIT {
+        spins = spins + 1u32
+        let _ = linux.sched_yield()
+    } else {
+        let _ = linux.nanosleep_ns(BACKOFF_SLEEP_NS)
+    }
+}
+
+// Attempts to send val into ch without blocking, failing with Full or Closed.
+pub fn try_send[T: Send](in ch: Channel[T], move val: T) needs Alloc fails SendError {
+    var slot = Vec.[T].with_capacity(1usize)
+    Vec.push(inout slot, move val)
+    var status: i32 = 0
+    weak_section(ch.state) {
+    } upgrade |inout st| {
+        if st.closed {
+            status = 2
+        } else if (Vec.len(st.inbox) + Vec.len(st.outbox)) >= st.capacity {
+            status = 1
+        } else {
+            match Vec.pop(inout slot) {
+                .Some(item) => {
+                    Vec.push(inout st.inbox, move item)
+                    status = 0
+                }
+                .None => {
+                    status = 2
+                }
+            }
+        }
+    }
+    if status == 1 {
+        fail SendError.Full
+    }
+    if status == 2 {
+        fail SendError.Closed
+    }
+}
+
+// Sends val into ch, waiting while the channel is full, or failing when closed.
+pub fn send[T: Send](in ch: Channel[T], move val: T) needs Alloc fails SendError {
+    var slot = Vec.[T].with_capacity(1usize)
+    Vec.push(inout slot, move val)
+    var spins: u32 = 0u32
+    loop {
+        var status: i32 = 0
+        weak_section(ch.state) {
+        } upgrade |inout st| {
+            if st.closed {
+                status = 2
+            } else if (Vec.len(st.inbox) + Vec.len(st.outbox)) >= st.capacity {
+                status = 1
+            } else {
+                match Vec.pop(inout slot) {
+                    .Some(item) => {
+                        Vec.push(inout st.inbox, move item)
+                        status = 0
+                    }
+                    .None => {
+                        status = 2
+                    }
+                }
+            }
+        }
+        if status == 0 {
+            return
+        }
+        if status == 2 {
+            fail SendError.Closed
+        }
+        backoff_step(inout spins)
+    }
+}
+
+fn refill_outbox[T: Send](inout st: ChannelState[T]) needs Alloc {
+    if Vec.len(st.outbox) > 0usize {
+        return
+    }
+    loop {
+        match Vec.pop(inout st.inbox) {
+            .Some(item) => Vec.push(inout st.outbox, move item),
+            .None => {
+                break
+            }
+        }
+    }
+}
+
+// Attempts to receive one item from ch without blocking, failing with Empty or Closed.
+pub fn try_recv[T: Send](in ch: Channel[T]) -> T needs Alloc fails RecvError {
+    var out = Option.[T].None
+    var is_closed_now = false
+    weak_section(ch.state) {
+    } upgrade |inout st| {
+        refill_outbox(inout st)
+        out = Vec.pop(inout st.outbox)
+        is_closed_now = st.closed
+    }
+    match move out {
+        .Some(item) => move item,
+        .None => {
+            if is_closed_now {
+                fail RecvError.Closed
+            }
+            fail RecvError.Empty
+        }
+    }
+}
+
+// Receives the next item from ch, waiting until an item arrives or returning None when closed and drained.
+pub fn recv[T: Send](in ch: Channel[T]) -> Option[T] needs Alloc {
+    var spins: u32 = 0u32
+    loop {
+        var out = Option.[T].None
+        var is_closed_now = false
+        weak_section(ch.state) {
+        } upgrade |inout st| {
+            refill_outbox(inout st)
+            out = Vec.pop(inout st.outbox)
+            is_closed_now = st.closed
+        }
+        match move out {
+            .Some(item) => {
+                return Option.[T].Some(move item)
+            }
+            .None => {
+                if is_closed_now {
+                    return Option.[T].None
+                }
+            }
+        }
+        backoff_step(inout spins)
+    }
+}
+
+// Closes ch so future sends fail and receivers drain remaining items before seeing None.
+pub fn close[T: Send](in ch: Channel[T]) {
+    weak_section(ch.state) {
+    } upgrade |inout st| {
+        st.closed = true
+    }
+}
+
+// Returns true when ch is closed.
+pub fn is_closed[T: Send](in ch: Channel[T]) -> bool {
+    var res = false
+    weak_section(ch.state) {
+    } upgrade |inout st| {
+        res = st.closed
+    }
+    res
+}
+
+// Returns the number of queued items currently buffered in ch.
+pub fn len[T: Send](in ch: Channel[T]) -> usize {
+    var res: usize = 0usize
+    weak_section(ch.state) {
+    } upgrade |inout st| {
+        res = Vec.len(st.inbox) + Vec.len(st.outbox)
+    }
+    res
+}
+
+test "bounded channel transfers values and affine strings across scoped tasks" {
+    let ch = bounded.[i64](4usize)
+    let sum = Atomic.[i64].new(0i64)
+
+    scope |s| {
+        let producer = Scope.spawn(inout s, par || {
+            for i in 1i64..41i64 {
+                let _ = (send(in ch, i) catch |_| {
+                    assert(false)
+                })
+            }
+            close(in ch)
+        })
+        let c1 = Scope.spawn(inout s, par || {
+            loop {
+                match recv(in ch) {
+                    .Some(v) => {
+                        let _ = Atomic.fetch_add(sum, v, .acq_rel)
+                    }
+                    .None => {
+                        break
+                    }
+                }
+            }
+        })
+        let c2 = Scope.spawn(inout s, par || {
+            loop {
+                match recv(in ch) {
+                    .Some(v) => {
+                        let _ = Atomic.fetch_add(sum, v, .acq_rel)
+                    }
+                    .None => {
+                        break
+                    }
+                }
+            }
+        })
+        Task.join(move producer)
+        Task.join(move c1)
+        Task.join(move c2)
+    }
+
+    assert(is_closed(in ch))
+    assert(len(in ch) == 0usize)
+    // Sum of 1..=40 is 820.
+    assert(Atomic.load(sum, .seq_cst) == 820i64)
+
+    // Verify FIFO order and affine String ownership without leaks.
+    let sch = bounded.[String](2usize)
+    let _ = (try_send(in sch, String.from_str("first")) catch |_| {
+        assert(false)
+    })
+    let _ = (try_send(in sch, String.from_str("second")) catch |_| {
+        assert(false)
+    })
+    let full_hit = (try_send(in sch, String.from_str("third")) catch |e| {
+        match e {
+            .Full => {},
+            .Closed => assert(false),
+        }
+    })
+    let _ = full_hit
+    let a = try_recv(in sch) catch |_| {
+        assert(false)
+        String.new()
+    }
+    let b = try_recv(in sch) catch |_| {
+        assert(false)
+        String.new()
+    }
+    assert(String.as_str(a) == "first")
+    assert(String.as_str(b) == "second")
+    close(in sch)
+}

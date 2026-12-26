@@ -1,0 +1,147 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+module std/testing/temp_dir
+
+// Targets Linux x86-64 via std/os/linux.
+
+import std/fs/ops as ops
+import std/fs/path as fs_path
+import std/os/linux as linux
+
+pub struct TempDir {
+    dir_path: String,
+}
+
+@flat
+struct RandBytes8 {
+    bytes: [u8; 8],
+}
+
+const TEMP_DIR_MODE: u32 = 448u32
+const MAX_ATTEMPTS: usize = 32usize
+
+fn random_u64() -> u64 {
+    var rb = RandBytes8.{ ..zeroed }
+    var filled: usize = 0usize
+    loop {
+        if filled >= 8usize {
+            break
+        }
+        var s = Slice.sub(Slice.as_mut(inout rb.bytes), filled, 8usize)
+        let nr = linux.getrandom(inout s, 0u32)
+        if nr <= 0i64 {
+            break
+        }
+        filled = filled + usize.trunc(nr)
+    }
+    var v: u64 = 0u64
+    for i in 0usize..8usize {
+        v = (v << 8u64) | u64.from(rb.bytes[i])
+    }
+    if filled < 8usize {
+        v = v ^ bitcast.[u64](linux.clock_monotonic_ns())
+    }
+    v
+}
+
+fn is_valid_prefix(prefix: Str) -> bool {
+    if (prefix == ".") or (prefix == "..") {
+        return false
+    }
+    let n = Slice.len(prefix)
+    for i in 0usize..n {
+        let ch = prefix[i]
+        if (ch == '/') or (ch == 0u8) {
+            return false
+        }
+    }
+    true
+}
+
+// Creates a unique temporary directory with the given prefix and mode 0700.
+pub fn new(prefix: Str) -> TempDir needs Alloc fails i32 {
+    if !is_valid_prefix(prefix) {
+        fail linux.EINVAL
+    }
+    let base = match linux.read_env("TMPDIR") {
+        .Some(v) => if String.len(v) > 0usize { move v } else { String.from_str("/tmp") },
+        .None => String.from_str("/tmp"),
+    }
+    let clean_prefix = if Slice.len(prefix) > 0usize { prefix } else { "stria_tmp" }
+    let pid = i64.from(linux.getpid())
+    for attempt in 0usize..MAX_ATTEMPTS {
+        let salt = random_u64() ^ u64.from(attempt)
+        let leaf = String.fmt("{}_{}_{}", clean_prefix, pid, salt)
+        let candidate = fs_path.join(String.as_str(base), String.as_str(leaf))
+        let rc = linux.mkdirat(linux.AT_FDCWD, String.as_str(candidate), TEMP_DIR_MODE)
+        if rc == 0 {
+            return TempDir.{ dir_path: move candidate }
+        }
+        if rc != -linux.EEXIST {
+            fail -rc
+        }
+    }
+    fail linux.EEXIST
+}
+
+// Returns the directory path as a borrowed Str.
+pub fn path(in d: TempDir) -> Str {
+    String.as_str(d.dir_path)
+}
+
+// Joins relative path rel under temporary directory d.
+pub fn join(in d: TempDir, rel: Str) -> String needs Alloc {
+    fs_path.join(String.as_str(d.dir_path), rel)
+}
+
+// Recursively removes the temporary directory and consumes d.
+pub fn cleanup(move d: TempDir) needs Alloc {
+    let _ = (ops.remove_dir_all(String.as_str(d.dir_path)) catch |_| {})
+}
+
+test "temp_dir creates isolated directory and cleans up recursively" {
+    let td = new("stria_td_test") catch |_| {
+        assert(false)
+        TempDir.{ dir_path: String.new() }
+    }
+    let p_copy = String.from_str(path(td))
+    assert(ops.is_dir(String.as_str(p_copy)))
+
+    let sub = join(td, "nested/file.txt")
+    let sub_parent = join(td, "nested")
+    let _ = (ops.mkdir_all(String.as_str(sub_parent)) catch |_| {
+        assert(false)
+    })
+    let _ = (ops.write_file(String.as_str(sub), "temp data") catch |_| {
+        assert(false)
+    })
+    assert(ops.is_file(String.as_str(sub)))
+
+    cleanup(move td)
+    assert(!ops.exists(String.as_str(p_copy)))
+
+    var bad_slash = false
+    let _ = (new("bad/prefix") catch |e| {
+        assert(e == linux.EINVAL)
+        bad_slash = true
+        TempDir.{ dir_path: String.new() }
+    })
+    assert(bad_slash)
+
+    var bad_dotdot = false
+    let _ = (new("..") catch |e| {
+        assert(e == linux.EINVAL)
+        bad_dotdot = true
+        TempDir.{ dir_path: String.new() }
+    })
+    assert(bad_dotdot)
+
+    var bad_dot = false
+    let _ = (new(".") catch |e| {
+        assert(e == linux.EINVAL)
+        bad_dot = true
+        TempDir.{ dir_path: String.new() }
+    })
+    assert(bad_dot)
+}

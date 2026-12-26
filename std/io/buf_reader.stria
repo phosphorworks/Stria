@@ -1,0 +1,174 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+module std/io/buf_reader
+
+// Targets Linux x86-64 via std/os/linux.
+// Assumes a blocking file descriptor. Non-blocking descriptors fail with EAGAIN on empty reads.
+
+import std/os/linux as linux
+
+const DEFAULT_BUF_CAP: usize = 8192usize
+
+pub struct BufReader {
+    fd: i32,
+    buf: Vec[u8],
+    pos: usize,
+    filled: usize,
+    capacity: usize,
+}
+
+@flat
+struct TestBuf16 {
+    bytes: [u8; 16],
+}
+
+// Creates a BufReader over fd with the default 8192-byte internal buffer.
+pub fn new(fd: i32) -> BufReader needs Alloc {
+    with_capacity(fd, DEFAULT_BUF_CAP)
+}
+
+// Creates a BufReader over fd with an internal buffer of at least 1 byte.
+pub fn with_capacity(fd: i32, capacity: usize) -> BufReader needs Alloc {
+    let actual = if capacity == 0usize { 1usize } else { capacity }
+    var buf = Vec.[u8].new()
+    Vec.resize(inout buf, actual, 0u8)
+    BufReader.{
+        fd: fd,
+        buf: move buf,
+        pos: 0usize,
+        filled: 0usize,
+        capacity: actual,
+    }
+}
+
+// Returns the internal buffer capacity of r in bytes.
+pub fn capacity(in r: BufReader) -> usize {
+    r.capacity
+}
+
+fn fill_buf(inout r: BufReader) -> usize fails i32 {
+    if r.pos < r.filled {
+        return r.filled - r.pos
+    }
+    r.pos = 0usize
+    r.filled = 0usize
+    let fd = r.fd
+    let nr = linux.read(fd, Vec.as_mut_slice(inout r.buf))
+    if nr < 0i64 {
+        fail i32.trunc(-nr)
+    }
+    r.filled = usize.trunc(nr)
+    r.filled
+}
+
+// Reads up to Slice.len(dst) bytes into dst and returns the number of bytes read (0 on EOF).
+pub fn read(inout r: BufReader, inout dst: view mut [u8]) -> usize fails i32 {
+    let want = Slice.len(dst)
+    if want == 0usize {
+        return 0usize
+    }
+    let avail = fill_buf(inout r)?
+    if avail == 0usize {
+        return 0usize
+    }
+    let take = if avail < want { avail } else { want }
+    let src = Slice.sub(Vec.as_slice(r.buf), r.pos, r.pos + take)
+    for i in 0usize..take {
+        dst[i] = src[i]
+    }
+    r.pos = r.pos + take
+    take
+}
+
+// Reads bytes up to and including the next newline or EOF. Returns None at EOF.
+// Line length is unbounded up to available memory. Callers handling untrusted input should bound reads with read().
+pub fn read_line(inout r: BufReader) -> Option[String] needs Alloc fails i32 {
+    var line = Vec.[u8].new()
+    loop {
+        let avail = fill_buf(inout r)?
+        if avail == 0usize {
+            if Vec.len(line) == 0usize {
+                return Option.[String].None
+            }
+            return Option.[String].Some(String.from_str(Vec.as_slice(line)))
+        }
+        let view_buf = Vec.as_slice(r.buf)
+        var scan = r.pos
+        var found_nl = false
+        loop {
+            if scan >= r.filled {
+                break
+            }
+            if view_buf[scan] == '\n' {
+                scan = scan + 1usize
+                found_nl = true
+                break
+            }
+            scan = scan + 1usize
+        }
+        Vec.extend_from_slice(inout line, Slice.sub(view_buf, r.pos, scan))
+        r.pos = scan
+        if found_nl {
+            return Option.[String].Some(String.from_str(Vec.as_slice(line)))
+        }
+    }
+}
+
+// Reads all remaining bytes from r until EOF.
+pub fn read_to_end(inout r: BufReader) -> Vec[u8] needs Alloc fails i32 {
+    var out = Vec.[u8].new()
+    loop {
+        let avail = fill_buf(inout r)?
+        if avail == 0usize {
+            break
+        }
+        Vec.extend_from_slice(inout out, Slice.sub(Vec.as_slice(r.buf), r.pos, r.filled))
+        r.pos = r.filled
+    }
+    move out
+}
+
+test "buf_reader read read_line and read_to_end over a pipe" {
+    let (rc, rfd, wfd) = linux.pipe2(linux.O_CLOEXEC)
+    assert(rc == 0)
+    let payload: Str = "alpha\nbeta line\ngamma"
+    assert(linux.write(wfd, payload) == i64.trunc(Slice.len(payload)))
+    assert(linux.close(wfd) == 0)
+
+    var r = with_capacity(rfd, 4usize)
+    let l1 = read_line(inout r) catch |_| {
+        assert(false)
+        Option.[String].None
+    }
+    match move l1 {
+        .Some(s) => assert(String.as_str(s) == "alpha\n"),
+        .None => assert(false),
+    }
+
+    var small = TestBuf16.{ ..zeroed }
+    var dst = Slice.sub(Slice.as_mut(inout small.bytes), 0usize, 5usize)
+    let got = read(inout r, inout dst) catch |_| {
+        assert(false)
+        0usize
+    }
+    assert(got > 0usize)
+    let rest = read_to_end(inout r) catch |_| {
+        assert(false)
+        Vec.[u8].new()
+    }
+    var combined = Vec.[u8].new()
+    Vec.extend_from_slice(inout combined, Slice.sub(Slice.as_view(small.bytes), 0usize, got))
+    Vec.extend_from_slice(inout combined, Vec.as_slice(rest))
+    assert(Vec.as_slice(combined) == "beta line\ngamma")
+
+    let eof_line = read_line(inout r) catch |_| {
+        assert(false)
+        Option.[String].Some(String.new())
+    }
+    match move eof_line {
+        .Some(_) => assert(false),
+        .None => {},
+    }
+    assert(linux.close(rfd) == 0)
+}
