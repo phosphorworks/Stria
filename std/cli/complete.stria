@@ -1,0 +1,824 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+module std/cli/complete
+
+import std/cli/parser as parser
+
+fn push_byte(inout out: String, b: u8) needs Alloc {
+    var one: [u8; 1] = [b]
+    String.push_str(inout out, Slice.as_view(one))
+}
+
+fn is_ident_byte(b: u8) -> bool {
+    let is_lower = (b >= 'a') and (b <= 'z')
+    let is_upper = (b >= 'A') and (b <= 'Z')
+    let is_digit = (b >= '0') and (b <= '9')
+    is_lower or is_upper or is_digit or (b == '_')
+}
+
+fn is_control_byte(b: u8) -> bool {
+    (b < 0x20u8) or (b == 0x7Fu8)
+}
+
+fn is_safe_shell_word(s: Str) -> bool {
+    let n = Slice.len(s)
+    if n == 0usize {
+        return false
+    }
+    for i in 0usize..n {
+        let b = s[i]
+        let ok = is_ident_byte(b) or (b == '-') or (b == '.') or (b == '/') or (b == '+') or (b == '@')
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+fn flag_is_empty(in f: parser.FlagSpec) -> bool {
+    (f.short_ch == 0u8) and (String.len(f.long_name) == 0usize)
+}
+
+fn sanitize_ident(name: Str) -> String needs Alloc {
+    let n = Slice.len(name)
+    if n == 0usize {
+        return String.from_str("cmd")
+    }
+    var out = String.with_capacity(n)
+    for i in 0usize..n {
+        let b = name[i]
+        if is_ident_byte(b) {
+            push_byte(inout out, b)
+        } else {
+            push_byte(inout out, '_')
+        }
+    }
+    move out
+}
+
+// Appends text sanitized for a single-line shell comment.
+fn push_comment_safe(inout out: String, s: Str) needs Alloc {
+    let n = Slice.len(s)
+    for i in 0usize..n {
+        let b = s[i]
+        if is_control_byte(b) {
+            push_byte(inout out, ' ')
+        } else {
+            push_byte(inout out, b)
+        }
+    }
+}
+
+// Appends a single safe command word for the zsh #compdef header.
+fn push_compdef_word(inout out: String, s: Str) needs Alloc {
+    let n = Slice.len(s)
+    if n == 0usize {
+        String.push_str(inout out, "cmd")
+        return
+    }
+    for i in 0usize..n {
+        let b = s[i]
+        if (b <= 0x20u8) or (b == 0x7Fu8) {
+            push_byte(inout out, '_')
+        } else {
+            push_byte(inout out, b)
+        }
+    }
+}
+
+// Appends a POSIX single-quoted word when unsafe characters are present.
+fn push_shell_word(inout out: String, s: Str) needs Alloc {
+    if is_safe_shell_word(s) {
+        String.push_str(inout out, s)
+        return
+    }
+    String.push_str(inout out, "'")
+    let n = Slice.len(s)
+    for i in 0usize..n {
+        let b = s[i]
+        if b == '\'' {
+            String.push_str(inout out, "'\\''")
+        } else {
+            push_byte(inout out, b)
+        }
+    }
+    String.push_str(inout out, "'")
+}
+
+fn push_bash_short_token(inout out: String, ch: u8) needs Alloc {
+    var tok: [u8; 2] = ['-', ch]
+    push_shell_word(inout out, Slice.as_view(tok))
+}
+
+fn push_bash_long_token(inout out: String, long_name: Str) needs Alloc {
+    var tok = String.with_capacity(2usize + Slice.len(long_name))
+    String.push_str(inout tok, "--")
+    String.push_str(inout tok, long_name)
+    push_shell_word(inout out, String.as_str(tok))
+}
+
+// Appends text escaped for a single-quoted zsh _arguments option name.
+fn push_zsh_opt_escaped(inout out: String, s: Str) needs Alloc {
+    let n = Slice.len(s)
+    for i in 0usize..n {
+        let b = s[i]
+        if b == '\'' {
+            String.push_str(inout out, "'\\''")
+        } else if (b == '\\') or (b == '(') or (b == ')') or (b == '[') or (b == ']') or (b == ':') or (b == '$') or (b == '`') {
+            push_byte(inout out, '\\')
+            push_byte(inout out, b)
+        } else if is_control_byte(b) {
+            push_byte(inout out, ' ')
+        } else {
+            push_byte(inout out, b)
+        }
+    }
+}
+
+fn push_zsh_short_opt_escaped(inout out: String, ch: u8) needs Alloc {
+    var tok: [u8; 2] = ['-', ch]
+    push_zsh_opt_escaped(inout out, Slice.as_view(tok))
+}
+
+// Appends text escaped for a single-quoted zsh _arguments description.
+fn push_zsh_desc_escaped(inout out: String, s: Str) needs Alloc {
+    let n = Slice.len(s)
+    for i in 0usize..n {
+        let b = s[i]
+        if b == '\'' {
+            String.push_str(inout out, "'\\''")
+        } else if (b == '\\') or (b == '[') or (b == ']') or (b == ':') or (b == '$') or (b == '`') {
+            push_byte(inout out, '\\')
+            push_byte(inout out, b)
+        } else if is_control_byte(b) {
+            push_byte(inout out, ' ')
+        } else {
+            push_byte(inout out, b)
+        }
+    }
+}
+
+// Appends text escaped for a single-quoted zsh _describe command entry.
+fn push_zsh_cmd_desc_escaped(inout out: String, s: Str) needs Alloc {
+    let n = Slice.len(s)
+    for i in 0usize..n {
+        let b = s[i]
+        if b == '\'' {
+            String.push_str(inout out, "'\\''")
+        } else if (b == '\\') or (b == ':') {
+            push_byte(inout out, '\\')
+            push_byte(inout out, b)
+        } else if is_control_byte(b) {
+            push_byte(inout out, ' ')
+        } else {
+            push_byte(inout out, b)
+        }
+    }
+}
+
+// Appends text escaped for a fish single-quoted string.
+fn push_fish_sq_escaped(inout out: String, s: Str) needs Alloc {
+    let n = Slice.len(s)
+    for i in 0usize..n {
+        let b = s[i]
+        if b == '\\' {
+            String.push_str(inout out, "\\\\")
+        } else if b == '\'' {
+            String.push_str(inout out, "\\'")
+        } else if is_control_byte(b) {
+            push_byte(inout out, ' ')
+        } else {
+            push_byte(inout out, b)
+        }
+    }
+}
+
+// Appends a fish single-quoted word with backslashes and quotes escaped.
+fn push_fish_word(inout out: String, s: Str) needs Alloc {
+    String.push_str(inout out, "'")
+    push_fish_sq_escaped(inout out, s)
+    String.push_str(inout out, "'")
+}
+
+fn spec_has_global_long(in s: parser.Spec, name: Str) -> bool {
+    let n = Vec.len(s.flags)
+    for i in 0usize..n {
+        if (!s.flags[i].has_subcmd) and (String.as_str(s.flags[i].long_name) == name) {
+            return true
+        }
+    }
+    false
+}
+
+fn spec_has_global_short(in s: parser.Spec, ch: u8) -> bool {
+    let n = Vec.len(s.flags)
+    for i in 0usize..n {
+        if (!s.flags[i].has_subcmd) and (s.flags[i].short_ch == ch) {
+            return true
+        }
+    }
+    false
+}
+
+fn push_bash_flag_array_items(inout dst: String, in f: parser.FlagSpec, inout first: bool) needs Alloc {
+    if flag_is_empty(in f) {
+        return
+    }
+    if f.short_ch != 0u8 {
+        if !first {
+            String.push_str(inout dst, " ")
+        }
+        push_bash_short_token(inout dst, f.short_ch)
+        first = false
+    }
+    if String.len(f.long_name) > 0usize {
+        if !first {
+            String.push_str(inout dst, " ")
+        }
+        push_bash_long_token(inout dst, String.as_str(f.long_name))
+        first = false
+    }
+}
+
+fn push_bash_value_case_pattern(inout out: String, in f: parser.FlagSpec) needs Alloc {
+    let has_short = f.short_ch != 0u8
+    let has_long = String.len(f.long_name) > 0usize
+    if has_short {
+        push_bash_short_token(inout out, f.short_ch)
+    }
+    if has_short and has_long {
+        String.push_str(inout out, "|")
+    }
+    if has_long {
+        push_bash_long_token(inout out, String.as_str(f.long_name))
+    }
+}
+
+// Generates a bash completion script for the given CLI specification.
+pub fn bash(in s: parser.Spec) -> String needs Alloc {
+    let cmd_name = String.as_str(s.name)
+    let ident = sanitize_ident(cmd_name)
+    let ident_str = String.as_str(ident)
+
+    var out = String.with_capacity(1024usize)
+    String.push_str(inout out, "# Bash completion script for ")
+    push_comment_safe(inout out, cmd_name)
+    String.push_str(inout out, "\n_")
+    String.push_str(inout out, ident_str)
+    String.push_str(inout out, "_completions() {\n")
+    String.push_str(inout out, "    local cur prev w\n")
+    String.push_str(inout out, "    cur=\"${COMP_WORDS[COMP_CWORD]}\"\n")
+    String.push_str(inout out, "    prev=\"\"\n")
+    String.push_str(inout out, "    if [[ ${COMP_CWORD} -gt 0 ]]; then\n")
+    String.push_str(inout out, "        prev=\"${COMP_WORDS[COMP_CWORD-1]}\"\n")
+    String.push_str(inout out, "    fi\n")
+
+    // Collect global options as a bash array of safely quoted literals.
+    var global_opts = String.new()
+    var first_opt = true
+    let flag_count = Vec.len(s.flags)
+    for i in 0usize..flag_count {
+        if !s.flags[i].has_subcmd {
+            push_bash_flag_array_items(inout global_opts, in s.flags[i], inout first_opt)
+        }
+    }
+    if !spec_has_global_short(in s, 'h') {
+        if !first_opt {
+            String.push_str(inout global_opts, " ")
+        }
+        String.push_str(inout global_opts, "-h")
+        first_opt = false
+    }
+    if !spec_has_global_long(in s, "help") {
+        if !first_opt {
+            String.push_str(inout global_opts, " ")
+        }
+        String.push_str(inout global_opts, "--help")
+        first_opt = false
+    }
+    if String.len(s.version) > 0usize {
+        if !spec_has_global_short(in s, 'V') {
+            if !first_opt {
+                String.push_str(inout global_opts, " ")
+            }
+            String.push_str(inout global_opts, "-V")
+            first_opt = false
+        }
+        if !spec_has_global_long(in s, "version") {
+            if !first_opt {
+                String.push_str(inout global_opts, " ")
+            }
+            String.push_str(inout global_opts, "--version")
+            first_opt = false
+        }
+    }
+
+    String.push_str(inout out, "    local -a global_opts=(")
+    String.push_str(inout out, String.as_str(global_opts))
+    String.push_str(inout out, ")\n")
+
+    let sub_count = Vec.len(s.subcmds)
+    if sub_count > 0usize {
+        var sub_words = String.new()
+        for i in 0usize..sub_count {
+            if i > 0usize {
+                String.push_str(inout sub_words, " ")
+            }
+            push_shell_word(inout sub_words, String.as_str(s.subcmds[i].name))
+        }
+        String.push_str(inout out, "    local -a subcmds=(")
+        String.push_str(inout out, String.as_str(sub_words))
+        String.push_str(inout out, ")\n")
+
+        // Resolve the active subcommand before inspecting value-taking options.
+        String.push_str(inout out, "    local active_cmd=\"\"\n")
+        String.push_str(inout out, "    local idx\n")
+        String.push_str(inout out, "    for (( idx = 1; idx < COMP_CWORD; idx++ )); do\n")
+        String.push_str(inout out, "        case \"${COMP_WORDS[idx]}\" in\n")
+        for i in 0usize..sub_count {
+            String.push_str(inout out, "            ")
+            push_shell_word(inout out, String.as_str(s.subcmds[i].name))
+            String.push_str(inout out, ")\n")
+            String.push_str(inout out, "                active_cmd=\"${COMP_WORDS[idx]}\"\n")
+            String.push_str(inout out, "                break\n")
+            String.push_str(inout out, "                ;;\n")
+        }
+        String.push_str(inout out, "        esac\n")
+        String.push_str(inout out, "    done\n")
+    }
+
+    // Complete file arguments after global value-taking options.
+    var has_global_val_opts = false
+    for i in 0usize..flag_count {
+        if (!s.flags[i].has_subcmd) and s.flags[i].takes_value and (!flag_is_empty(in s.flags[i])) {
+            has_global_val_opts = true
+            break
+        }
+    }
+    if has_global_val_opts {
+        String.push_str(inout out, "    case \"${prev}\" in\n")
+        for i in 0usize..flag_count {
+            if (!s.flags[i].has_subcmd) and s.flags[i].takes_value and (!flag_is_empty(in s.flags[i])) {
+                String.push_str(inout out, "        ")
+                push_bash_value_case_pattern(inout out, in s.flags[i])
+                String.push_str(inout out, ")\n")
+                String.push_str(inout out, "            mapfile -t COMPREPLY < <(compgen -f -- \"${cur}\")\n")
+                String.push_str(inout out, "            return 0\n")
+                String.push_str(inout out, "            ;;\n")
+            }
+        }
+        String.push_str(inout out, "    esac\n")
+    }
+
+    // Handle active subcommand completion when the spec defines subcommands.
+    if sub_count > 0usize {
+        var has_sub_val_opts = false
+        for i in 0usize..flag_count {
+            if s.flags[i].has_subcmd and s.flags[i].takes_value and (!flag_is_empty(in s.flags[i])) {
+                has_sub_val_opts = true
+                break
+            }
+        }
+        if has_sub_val_opts {
+            String.push_str(inout out, "    if [[ -n \"${active_cmd}\" ]]; then\n")
+            String.push_str(inout out, "        case \"${active_cmd}\" in\n")
+            for i in 0usize..sub_count {
+                let fi_len = Vec.len(s.subcmds[i].flag_indices)
+                var sc_has_val = false
+                for j in 0usize..fi_len {
+                    let fidx = s.subcmds[i].flag_indices[j]
+                    if s.flags[fidx].takes_value and (!flag_is_empty(in s.flags[fidx])) {
+                        sc_has_val = true
+                        break
+                    }
+                }
+                if sc_has_val {
+                    String.push_str(inout out, "            ")
+                    push_shell_word(inout out, String.as_str(s.subcmds[i].name))
+                    String.push_str(inout out, ")\n")
+                    String.push_str(inout out, "                case \"${prev}\" in\n")
+                    for j in 0usize..fi_len {
+                        let fidx = s.subcmds[i].flag_indices[j]
+                        if s.flags[fidx].takes_value and (!flag_is_empty(in s.flags[fidx])) {
+                            String.push_str(inout out, "                    ")
+                            push_bash_value_case_pattern(inout out, in s.flags[fidx])
+                            String.push_str(inout out, ")\n")
+                            String.push_str(inout out, "                        mapfile -t COMPREPLY < <(compgen -f -- \"${cur}\")\n")
+                            String.push_str(inout out, "                        return 0\n")
+                            String.push_str(inout out, "                        ;;\n")
+                        }
+                    }
+                    String.push_str(inout out, "                esac\n")
+                    String.push_str(inout out, "                ;;\n")
+                }
+            }
+            String.push_str(inout out, "        esac\n")
+            String.push_str(inout out, "    fi\n")
+        }
+
+        String.push_str(inout out, "    local -a candidates=()\n")
+        String.push_str(inout out, "    if [[ -n \"${active_cmd}\" ]]; then\n")
+        String.push_str(inout out, "        local -a sub_opts=()\n")
+        String.push_str(inout out, "        case \"${active_cmd}\" in\n")
+        for i in 0usize..sub_count {
+            var sc_opts = String.new()
+            var sc_first = true
+            let fi_len = Vec.len(s.subcmds[i].flag_indices)
+            for j in 0usize..fi_len {
+                let fidx = s.subcmds[i].flag_indices[j]
+                push_bash_flag_array_items(inout sc_opts, in s.flags[fidx], inout sc_first)
+            }
+            String.push_str(inout out, "            ")
+            push_shell_word(inout out, String.as_str(s.subcmds[i].name))
+            String.push_str(inout out, ")\n")
+            if String.len(sc_opts) > 0usize {
+                String.push_str(inout out, "                sub_opts=(")
+                String.push_str(inout out, String.as_str(sc_opts))
+                String.push_str(inout out, ")\n")
+            }
+            String.push_str(inout out, "                ;;\n")
+        }
+        String.push_str(inout out, "        esac\n")
+        String.push_str(inout out, "        candidates=(\"${sub_opts[@]}\" \"${global_opts[@]}\")\n")
+        String.push_str(inout out, "    elif [[ \"${cur}\" == -* ]]; then\n")
+        String.push_str(inout out, "        candidates=(\"${global_opts[@]}\")\n")
+        String.push_str(inout out, "    else\n")
+        String.push_str(inout out, "        candidates=(\"${subcmds[@]}\" \"${global_opts[@]}\")\n")
+        String.push_str(inout out, "    fi\n")
+    } else {
+        String.push_str(inout out, "    local -a candidates=(\"${global_opts[@]}\")\n")
+    }
+
+    String.push_str(inout out, "    COMPREPLY=()\n")
+    String.push_str(inout out, "    for w in \"${candidates[@]}\"; do\n")
+    String.push_str(inout out, "        if [[ \"${w}\" == \"${cur}\"* ]]; then\n")
+    String.push_str(inout out, "            COMPREPLY+=(\"${w}\")\n")
+    String.push_str(inout out, "        fi\n")
+    String.push_str(inout out, "    done\n")
+    String.push_str(inout out, "    return 0\n")
+    String.push_str(inout out, "}\n")
+    String.push_str(inout out, "complete -F _")
+    String.push_str(inout out, ident_str)
+    String.push_str(inout out, "_completions ")
+    push_shell_word(inout out, cmd_name)
+    String.push_str(inout out, "\n")
+
+    move out
+}
+
+fn push_zsh_flag_spec(inout out: String, in f: parser.FlagSpec) needs Alloc {
+    if flag_is_empty(in f) {
+        return
+    }
+    let has_short = f.short_ch != 0u8
+    let has_long = String.len(f.long_name) > 0usize
+    if has_short and has_long {
+        String.push_str(inout out, "'(")
+        push_zsh_short_opt_escaped(inout out, f.short_ch)
+        String.push_str(inout out, " --")
+        push_zsh_opt_escaped(inout out, String.as_str(f.long_name))
+        String.push_str(inout out, ")'{'")
+        push_zsh_short_opt_escaped(inout out, f.short_ch)
+        String.push_str(inout out, "','--")
+        push_zsh_opt_escaped(inout out, String.as_str(f.long_name))
+        String.push_str(inout out, "'}'[")
+        push_zsh_desc_escaped(inout out, String.as_str(f.help))
+        String.push_str(inout out, "]")
+    } else if has_short {
+        String.push_str(inout out, "'")
+        push_zsh_short_opt_escaped(inout out, f.short_ch)
+        String.push_str(inout out, "[")
+        push_zsh_desc_escaped(inout out, String.as_str(f.help))
+        String.push_str(inout out, "]")
+    } else {
+        String.push_str(inout out, "'--")
+        push_zsh_opt_escaped(inout out, String.as_str(f.long_name))
+        String.push_str(inout out, "[")
+        push_zsh_desc_escaped(inout out, String.as_str(f.help))
+        String.push_str(inout out, "]")
+    }
+    if f.takes_value {
+        String.push_str(inout out, ":")
+        if String.len(f.val_name) > 0usize {
+            push_zsh_desc_escaped(inout out, String.as_str(f.val_name))
+        } else {
+            String.push_str(inout out, "VALUE")
+        }
+        String.push_str(inout out, ":_files")
+    }
+    String.push_str(inout out, "'")
+}
+
+fn push_zsh_global_flags(inout out: String, in s: parser.Spec, indent: Str) needs Alloc {
+    let flag_count = Vec.len(s.flags)
+    for i in 0usize..flag_count {
+        if (!s.flags[i].has_subcmd) and (!flag_is_empty(in s.flags[i])) {
+            String.push_str(inout out, indent)
+            push_zsh_flag_spec(inout out, in s.flags[i])
+            String.push_str(inout out, " \\\n")
+        }
+    }
+    let show_h = !spec_has_global_short(in s, 'h')
+    let show_help = !spec_has_global_long(in s, "help")
+    if show_h and show_help {
+        String.push_str(inout out, indent)
+        String.push_str(inout out, "'(-h --help)'{'-h','--help'}'[Print help information]' \\\n")
+    } else if show_h {
+        String.push_str(inout out, indent)
+        String.push_str(inout out, "'-h[Print help information]' \\\n")
+    } else if show_help {
+        String.push_str(inout out, indent)
+        String.push_str(inout out, "'--help[Print help information]' \\\n")
+    }
+    if String.len(s.version) > 0usize {
+        let show_v = !spec_has_global_short(in s, 'V')
+        let show_ver = !spec_has_global_long(in s, "version")
+        if show_v and show_ver {
+            String.push_str(inout out, indent)
+            String.push_str(inout out, "'(-V --version)'{'-V','--version'}'[Print version information]' \\\n")
+        } else if show_v {
+            String.push_str(inout out, indent)
+            String.push_str(inout out, "'-V[Print version information]' \\\n")
+        } else if show_ver {
+            String.push_str(inout out, indent)
+            String.push_str(inout out, "'--version[Print version information]' \\\n")
+        }
+    }
+}
+
+// Generates a zsh completion script for the given CLI specification.
+pub fn zsh(in s: parser.Spec) -> String needs Alloc {
+    let cmd_name = String.as_str(s.name)
+    let ident = sanitize_ident(cmd_name)
+    let ident_str = String.as_str(ident)
+    let sub_count = Vec.len(s.subcmds)
+
+    var out = String.with_capacity(1024usize)
+    String.push_str(inout out, "#compdef ")
+    push_compdef_word(inout out, cmd_name)
+    String.push_str(inout out, "\n\n_")
+    String.push_str(inout out, ident_str)
+    String.push_str(inout out, "() {\n")
+    String.push_str(inout out, "    local context state state_descr line\n")
+    String.push_str(inout out, "    typeset -A opt_args\n")
+
+    if sub_count > 0usize {
+        String.push_str(inout out, "    local -a commands\n")
+        String.push_str(inout out, "    commands=(\n")
+        for i in 0usize..sub_count {
+            String.push_str(inout out, "        '")
+            push_zsh_cmd_desc_escaped(inout out, String.as_str(s.subcmds[i].name))
+            String.push_str(inout out, ":")
+            push_zsh_cmd_desc_escaped(inout out, String.as_str(s.subcmds[i].about))
+            String.push_str(inout out, "'\n")
+        }
+        String.push_str(inout out, "    )\n")
+    }
+
+    String.push_str(inout out, "    _arguments -C \\\n")
+    push_zsh_global_flags(inout out, in s, "        ")
+
+    if sub_count > 0usize {
+        String.push_str(inout out, "        '1: :->cmds' \\\n")
+        String.push_str(inout out, "        '*::arg:->args'\n")
+        String.push_str(inout out, "    case \"$state\" in\n")
+        String.push_str(inout out, "        cmds)\n")
+        String.push_str(inout out, "            _describe 'command' commands\n")
+        String.push_str(inout out, "            ;;\n")
+        String.push_str(inout out, "        args)\n")
+        String.push_str(inout out, "            case \"$line[1]\" in\n")
+        for i in 0usize..sub_count {
+            let fi_len = Vec.len(s.subcmds[i].flag_indices)
+            String.push_str(inout out, "                ")
+            push_shell_word(inout out, String.as_str(s.subcmds[i].name))
+            String.push_str(inout out, ")\n")
+            String.push_str(inout out, "                    _arguments \\\n")
+            push_zsh_global_flags(inout out, in s, "                        ")
+            for j in 0usize..fi_len {
+                let fidx = s.subcmds[i].flag_indices[j]
+                if !flag_is_empty(in s.flags[fidx]) {
+                    String.push_str(inout out, "                        ")
+                    push_zsh_flag_spec(inout out, in s.flags[fidx])
+                    String.push_str(inout out, " \\\n")
+                }
+            }
+            String.push_str(inout out, "                        '*:file:_files'\n")
+            String.push_str(inout out, "                    ;;\n")
+        }
+        String.push_str(inout out, "            esac\n")
+        String.push_str(inout out, "            ;;\n")
+        String.push_str(inout out, "    esac\n")
+    } else {
+        String.push_str(inout out, "        '*:file:_files'\n")
+    }
+
+    String.push_str(inout out, "}\n\n_")
+    String.push_str(inout out, ident_str)
+    String.push_str(inout out, " \"$@\"\n")
+
+    move out
+}
+
+fn push_fish_flag_line(inout out: String, cmd_name: Str, subcmd_cond: Str, in f: parser.FlagSpec) needs Alloc {
+    if flag_is_empty(in f) {
+        return
+    }
+    String.push_str(inout out, "complete -c ")
+    push_fish_word(inout out, cmd_name)
+    if Slice.len(subcmd_cond) > 0usize {
+        var inner_cond = String.with_capacity(32usize + Slice.len(subcmd_cond))
+        String.push_str(inout inner_cond, "__fish_seen_subcommand_from ")
+        push_fish_word(inout inner_cond, subcmd_cond)
+        String.push_str(inout out, " -n ")
+        push_fish_word(inout out, String.as_str(inner_cond))
+    }
+    if f.short_ch != 0u8 {
+        var short_buf: [u8; 1] = [f.short_ch]
+        String.push_str(inout out, " -s ")
+        push_fish_word(inout out, Slice.as_view(short_buf))
+    }
+    if String.len(f.long_name) > 0usize {
+        String.push_str(inout out, " -l ")
+        push_fish_word(inout out, String.as_str(f.long_name))
+    }
+    if f.takes_value {
+        String.push_str(inout out, " -r")
+    }
+    if String.len(f.help) > 0usize {
+        String.push_str(inout out, " -d ")
+        push_fish_word(inout out, String.as_str(f.help))
+    }
+    String.push_str(inout out, "\n")
+}
+
+// Generates a fish completion script for the given CLI specification.
+pub fn fish(in s: parser.Spec) -> String needs Alloc {
+    let cmd_name = String.as_str(s.name)
+    let flag_count = Vec.len(s.flags)
+    let sub_count = Vec.len(s.subcmds)
+
+    var out = String.with_capacity(1024usize)
+    String.push_str(inout out, "# Fish completion script for ")
+    push_comment_safe(inout out, cmd_name)
+    String.push_str(inout out, "\n")
+
+    for i in 0usize..flag_count {
+        if !s.flags[i].has_subcmd {
+            push_fish_flag_line(inout out, cmd_name, "", in s.flags[i])
+        }
+    }
+
+    let show_h = !spec_has_global_short(in s, 'h')
+    let show_help = !spec_has_global_long(in s, "help")
+    if show_h or show_help {
+        String.push_str(inout out, "complete -c ")
+        push_fish_word(inout out, cmd_name)
+        if show_h {
+            String.push_str(inout out, " -s 'h'")
+        }
+        if show_help {
+            String.push_str(inout out, " -l 'help'")
+        }
+        String.push_str(inout out, " -d 'Print help information'\n")
+    }
+
+    if String.len(s.version) > 0usize {
+        let show_v = !spec_has_global_short(in s, 'V')
+        let show_ver = !spec_has_global_long(in s, "version")
+        if show_v or show_ver {
+            String.push_str(inout out, "complete -c ")
+            push_fish_word(inout out, cmd_name)
+            if show_v {
+                String.push_str(inout out, " -s 'V'")
+            }
+            if show_ver {
+                String.push_str(inout out, " -l 'version'")
+            }
+            String.push_str(inout out, " -d 'Print version information'\n")
+        }
+    }
+
+    for i in 0usize..sub_count {
+        let sname = String.as_str(s.subcmds[i].name)
+        let sabout = String.as_str(s.subcmds[i].about)
+        String.push_str(inout out, "complete -c ")
+        push_fish_word(inout out, cmd_name)
+        String.push_str(inout out, " -f -n '__fish_use_subcommand' -a ")
+        push_fish_word(inout out, sname)
+        if Slice.len(sabout) > 0usize {
+            String.push_str(inout out, " -d ")
+            push_fish_word(inout out, sabout)
+        }
+        String.push_str(inout out, "\n")
+
+        let fi_len = Vec.len(s.subcmds[i].flag_indices)
+        for j in 0usize..fi_len {
+            let fidx = s.subcmds[i].flag_indices[j]
+            push_fish_flag_line(inout out, cmd_name, sname, in s.flags[fidx])
+        }
+    }
+
+    move out
+}
+
+fn str_contains(haystack: Str, needle: Str) -> bool {
+    let hlen = Slice.len(haystack)
+    let nlen = Slice.len(needle)
+    if nlen == 0usize {
+        return true
+    }
+    if nlen > hlen {
+        return false
+    }
+    let limit = (hlen - nlen) + 1usize
+    for i in 0usize..limit {
+        if Slice.sub(haystack, i, i + nlen) == needle {
+            return true
+        }
+    }
+    false
+}
+
+test "bash zsh and fish completions include flags subcommands and escaping" {
+    var spec = parser.new("my-cli", "Sample tool")
+    parser.set_version(inout spec, "2.0.0")
+    parser.add_flag(inout spec, "verbose", 'v', "Print user's [debug]: $HOME logs")
+    parser.add_option(inout spec, "output", 'o', "FILE", "", false, "Write path\\file")
+    parser.add_subcommand(inout spec, "build", "Compile target: fast's mode")
+    parser.add_subcommand(inout spec, "test", "Run unit tests")
+    assert(parser.add_subcommand_flag(inout spec, "build", "release", 'r', "Optimize output"))
+
+    let b_script = bash(in spec)
+    let b = String.as_str(b_script)
+    assert(str_contains(b, "_my_cli_completions()"))
+    assert(str_contains(b, "complete -F _my_cli_completions my-cli"))
+    assert(str_contains(b, "local -a global_opts=(-v --verbose -o --output -h --help -V --version)"))
+    assert(str_contains(b, "local -a subcmds=(build test)"))
+    assert(str_contains(b, "mapfile -t COMPREPLY < <(compgen -f -- \"${cur}\")"))
+    assert(!str_contains(b, "compgen -W"))
+    assert(str_contains(b, "-o|--output)"))
+    assert(str_contains(b, "sub_opts=(-r --release)"))
+
+    let z_script = zsh(in spec)
+    let z = String.as_str(z_script)
+    assert(str_contains(z, "#compdef my-cli"))
+    assert(str_contains(z, "_arguments -C"))
+    assert(str_contains(z, "'(-v --verbose)'{'-v','--verbose'}"))
+    assert(str_contains(z, "user'\\''s \\[debug\\]\\: \\$HOME logs"))
+    assert(str_contains(z, "path\\\\file"))
+    assert(str_contains(z, ":FILE:_files"))
+    assert(str_contains(z, "'build:Compile target\\: fast'\\''s mode'"))
+    assert(str_contains(z, "'(-r --release)'{'-r','--release'}'[Optimize output]'"))
+    // Subcommand with zero scoped flags still emits a case arm with global flags.
+    assert(str_contains(z, "                test)\n                    _arguments \\\n"))
+    assert(str_contains(z, "_my_cli \"$@\""))
+
+    let f_script = fish(in spec)
+    let f = String.as_str(f_script)
+    assert(str_contains(f, "complete -c 'my-cli' -s 'v' -l 'verbose' -d 'Print user\\'s [debug]: $HOME logs'"))
+    assert(str_contains(f, "complete -c 'my-cli' -s 'o' -l 'output' -r -d 'Write path\\\\file'"))
+    assert(str_contains(f, "complete -c 'my-cli' -s 'h' -l 'help'"))
+    assert(str_contains(f, "complete -c 'my-cli' -s 'V' -l 'version'"))
+    assert(str_contains(f, "complete -c 'my-cli' -f -n '__fish_use_subcommand' -a 'build' -d 'Compile target: fast\\'s mode'"))
+    assert(str_contains(f, "complete -c 'my-cli' -n '__fish_seen_subcommand_from \\'build\\'' -s 'r' -l 'release' -d 'Optimize output'"))
+}
+
+test "completions handle partial help shadowing and adversarial inputs safely" {
+    var spec = parser.new("bad\nname $(id)", "Adversarial")
+    parser.set_version(inout spec, "1.0.0")
+    // Partially shadow -h and -V so only --help and --version remain built-in.
+    parser.add_option(inout spec, "host", 'h', "HOST", "", false, "Host name")
+    parser.add_flag(inout spec, "verify", 'V', "Verify")
+    parser.add_option(inout spec, "evil$(x)", ')', "VAL", "", false, "Quote ' and \\")
+    parser.add_subcommand(inout spec, "sub; echo 'pwn'", "Subcommand")
+    assert(parser.add_subcommand_option(inout spec, "sub; echo 'pwn'", "arg", '*', "F", "", false, "Star opt"))
+
+    let b_script = bash(in spec)
+    let b = String.as_str(b_script)
+    assert(str_contains(b, "# Bash completion script for bad name $(id)\n"))
+    assert(str_contains(b, "'-)' '--evil$(x)' --help --version)"))
+    assert(str_contains(b, "'-)'|'--evil$(x)')"))
+    assert(str_contains(b, "'-*'|--arg)"))
+    assert(str_contains(b, "'sub; echo '\\''pwn'\\'''"))
+
+    let z_script = zsh(in spec)
+    let z = String.as_str(z_script)
+    assert(str_contains(z, "#compdef bad_name_$(id)\n"))
+    assert(str_contains(z, "'--help[Print help information]'"))
+    assert(!str_contains(z, "'-h','--help'"))
+    assert(str_contains(z, "'--version[Print version information]'"))
+    assert(!str_contains(z, "'-V','--version'"))
+    assert(str_contains(z, "{'-\\)','--evil\\$\\(x\\)'}"))
+
+    let f_script = fish(in spec)
+    let f = String.as_str(f_script)
+    assert(str_contains(f, "# Fish completion script for bad name $(id)\n"))
+    assert(str_contains(f, "complete -c 'bad name $(id)' -l 'help' -d 'Print help information'\n"))
+    assert(!str_contains(f, "-s 'h' -l 'help'"))
+    assert(str_contains(f, "complete -c 'bad name $(id)' -l 'version' -d 'Print version information'\n"))
+    assert(!str_contains(f, "-s 'V' -l 'version'"))
+    assert(str_contains(f, "-n '__fish_seen_subcommand_from \\'sub; echo \\\\\\'pwn\\\\\\'\\''"))
+    assert(str_contains(f, "-s ')'"))
+    assert(str_contains(f, "-s '*'"))
+}
