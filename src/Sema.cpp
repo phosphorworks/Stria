@@ -1972,7 +1972,9 @@ private:
     {
         if (modId < m_modules.size()) {
             const auto& env = m_modules[modId];
-            if (env.isStd && env.pathStr == "std/os/linux") {
+            if (env.isStd
+                && (env.pathStr == "std/os/linux" || env.pathStr == "std/os/signals"
+                    || env.pathStr == "std/sys/io_uring" || env.pathStr == "std/sys/mmap")) {
                 return true;
             }
             if (m_hasManifest && !env.isStd && isFfiAllowedInModule(modId)) {
@@ -19080,8 +19082,12 @@ private:
                     }
                     (void)checkSysIntrinsicAccess(m_curMod, m_ast.spans[id], "'Sys." + std::string(mname) + "'");
                     m_out.usesSyscall = true;
+                    const bool allowFirstInout = (mname == "raw_copy_from");
                     for (uint32_t i = 0; i < c; ++i) {
                         const NodeId arg = listItem(s, i);
+                        if (allowFirstInout && i == 0) {
+                            continue;
+                        }
                         if ((m_ast.flags[arg] & kFlagInout) != 0) {
                             m_diags.error("E_SEMA_INOUT_UNEXPECTED", m_ast.spans[arg],
                                           "'Sys." + std::string(mname) + "' argument cannot be 'inout'");
@@ -19148,6 +19154,139 @@ private:
                         }
                         const TypeId res = (at == kNeverType) ? kNeverType : kI64Type;
                         setNode(id, res, TargetKind::SysCStrPtr, 0);
+                        return res;
+                    }
+                    if (mname == "atomic_load_u32_acq") {
+                        if (c != 1) {
+                            m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[id],
+                                          "'Sys.atomic_load_u32_acq' takes 1 argument");
+                            return kU32Type;
+                        }
+                        const NodeId arg = listItem(s, 0);
+                        const TypeId at = checkExpr(m_ast.a[arg], kU64Type);
+                        if (at != kErrorType && at != kNeverType) {
+                            checkAssignable(kU64Type, at, m_ast.spans[arg], "'Sys.atomic_load_u32_acq'");
+                        }
+                        const TypeId res = (at == kNeverType) ? kNeverType : kU32Type;
+                        setNode(id, res, TargetKind::SysAtomicLoadU32Acq, 0);
+                        return res;
+                    }
+                    if (mname == "atomic_store_u32_rel") {
+                        if (c != 2) {
+                            m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[id],
+                                          "'Sys.atomic_store_u32_rel' takes 2 arguments");
+                            return kUnitType;
+                        }
+                        const NodeId arg0 = listItem(s, 0);
+                        const NodeId arg1 = listItem(s, 1);
+                        const TypeId at0 = checkExpr(m_ast.a[arg0], kU64Type);
+                        const TypeId at1 = checkExpr(m_ast.a[arg1], kU32Type);
+                        if (at0 != kErrorType && at0 != kNeverType) {
+                            checkAssignable(kU64Type, at0, m_ast.spans[arg0], "'Sys.atomic_store_u32_rel'");
+                        }
+                        if (at1 != kErrorType && at1 != kNeverType) {
+                            checkAssignable(kU32Type, at1, m_ast.spans[arg1], "'Sys.atomic_store_u32_rel'");
+                        }
+                        const TypeId res = (at0 == kNeverType || at1 == kNeverType) ? kNeverType : kUnitType;
+                        setNode(id, res, TargetKind::SysAtomicStoreU32Rel, 0);
+                        return res;
+                    }
+                    if (mname == "raw_copy_from") {
+                        if (c != 3) {
+                            m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[id],
+                                          "'Sys.raw_copy_from' takes 3 arguments");
+                            return kUSizeType;
+                        }
+                        const NodeId arg0 = listItem(s, 0);
+                        if ((m_ast.flags[arg0] & kFlagInout) == 0) {
+                            m_diags.error("E_SEMA_INOUT_REQUIRED", m_ast.spans[arg0],
+                                          "first argument to 'Sys.raw_copy_from' must be passed as `inout`");
+                        }
+                        const NodeId dstExpr = m_ast.a[arg0];
+                        const TypeId mutU8Slice = m_out.types.internViewSlice(kU8Type, true);
+                        const TypeId at0 = checkExpr(dstExpr, mutU8Slice);
+                        const uint32_t lid = checkMutablePlace(dstExpr);
+                        checkPinnedBorrowConflict(lid, std::numeric_limits<uint32_t>::max(), /*isMut=*/true,
+                                                  m_ast.spans[arg0]);
+                        recordMutatedLocal(lid, m_ast.spans[arg0]);
+                        recordLambdaCapture(lid, CaptureMode::Inout, m_ast.spans[arg0]);
+                        if (at0 != kErrorType && at0 != kNeverType) {
+                            const bool isMutU8 = (m_out.types.kindOf(at0) == TypeKind::ViewSlice
+                                                  && m_out.types.viewSliceInfo(at0).elem == kU8Type
+                                                  && m_out.types.viewSliceInfo(at0).isMut);
+                            if (!isMutU8) {
+                                m_diags.error("E_SEMA_TYPE_MISMATCH", m_ast.spans[arg0],
+                                              "'Sys.raw_copy_from' expects `view mut [u8]`, got '"
+                                                  + m_out.types.format(at0, m_strings) + "'");
+                            }
+                        }
+                        const NodeId arg1 = listItem(s, 1);
+                        const NodeId arg2 = listItem(s, 2);
+                        const TypeId at1 = checkExpr(m_ast.a[arg1], kU64Type);
+                        const TypeId at2 = checkExpr(m_ast.a[arg2], kUSizeType);
+                        if (at1 != kErrorType && at1 != kNeverType) {
+                            checkAssignable(kU64Type, at1, m_ast.spans[arg1], "'Sys.raw_copy_from'");
+                        }
+                        if (at2 != kErrorType && at2 != kNeverType) {
+                            checkAssignable(kUSizeType, at2, m_ast.spans[arg2], "'Sys.raw_copy_from'");
+                        }
+                        const TypeId res =
+                            (at0 == kNeverType || at1 == kNeverType || at2 == kNeverType) ? kNeverType : kUSizeType;
+                        setNode(id, res, TargetKind::SysRawCopyFrom, 0);
+                        return res;
+                    }
+                    if (mname == "raw_copy_to") {
+                        if (c != 3) {
+                            m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[id], "'Sys.raw_copy_to' takes 3 arguments");
+                            return kUSizeType;
+                        }
+                        const NodeId arg0 = listItem(s, 0);
+                        const NodeId arg1 = listItem(s, 1);
+                        const NodeId arg2 = listItem(s, 2);
+                        const TypeId at0 = checkExpr(m_ast.a[arg0], kU64Type);
+                        const TypeId at1 = checkExpr(m_ast.a[arg1], kStrType);
+                        const TypeId at2 = checkExpr(m_ast.a[arg2], kUSizeType);
+                        if (at0 != kErrorType && at0 != kNeverType) {
+                            checkAssignable(kU64Type, at0, m_ast.spans[arg0], "'Sys.raw_copy_to'");
+                        }
+                        if (at1 != kErrorType && at1 != kNeverType) {
+                            const bool isStr = (at1 == kStrType);
+                            const bool isU8Slice = (m_out.types.kindOf(at1) == TypeKind::ViewSlice
+                                                    && m_out.types.viewSliceInfo(at1).elem == kU8Type);
+                            if (!isStr && !isU8Slice) {
+                                m_diags.error("E_SEMA_TYPE_MISMATCH", m_ast.spans[arg1],
+                                              "'Sys.raw_copy_to' expects `view [u8]`, got '"
+                                                  + m_out.types.format(at1, m_strings) + "'");
+                            }
+                        }
+                        if (at2 != kErrorType && at2 != kNeverType) {
+                            checkAssignable(kUSizeType, at2, m_ast.spans[arg2], "'Sys.raw_copy_to'");
+                        }
+                        const TypeId res =
+                            (at0 == kNeverType || at1 == kNeverType || at2 == kNeverType) ? kNeverType : kUSizeType;
+                        setNode(id, res, TargetKind::SysRawCopyTo, 0);
+                        return res;
+                    }
+                    if (mname == "signal_flag_install" || mname == "signal_flag_check" || mname == "signal_flag_take"
+                        || mname == "signal_flag_restore") {
+                        const bool returnsBool = (mname == "signal_flag_check" || mname == "signal_flag_take");
+                        const TypeId retTy = returnsBool ? kBoolType : kI32Type;
+                        if (c != 1) {
+                            m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[id],
+                                          "'Sys." + std::string(mname) + "' takes 1 argument");
+                            return retTy;
+                        }
+                        const NodeId arg = listItem(s, 0);
+                        const TypeId at = checkExpr(m_ast.a[arg], kI32Type);
+                        if (at != kErrorType && at != kNeverType) {
+                            checkAssignable(kI32Type, at, m_ast.spans[arg], "'Sys." + std::string(mname) + "'");
+                        }
+                        const TypeId res = (at == kNeverType) ? kNeverType : retTy;
+                        const TargetKind stk = (mname == "signal_flag_install") ? TargetKind::SysSignalFlagInstall
+                            : (mname == "signal_flag_check")                    ? TargetKind::SysSignalFlagCheck
+                            : (mname == "signal_flag_take")                     ? TargetKind::SysSignalFlagTake
+                                                                                : TargetKind::SysSignalFlagRestore;
+                        setNode(id, res, stk, 0);
                         return res;
                     }
                     m_diags.error("E_SEMA_UNKNOWN_METHOD", m_ast.spans[id],

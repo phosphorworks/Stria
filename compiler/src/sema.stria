@@ -123,6 +123,14 @@ pub const TGT_SYS_SLICE_PTR: u8 = 103u8
 pub const TGT_SYS_MUT_SLICE_PTR: u8 = 104u8
 pub const TGT_SYS_CSTR_PTR: u8 = 105u8
 pub const TGT_LINEAR_UNPACK: u8 = 106u8
+pub const TGT_SYS_ATOMIC_LOAD_U32_ACQ: u8 = 107u8
+pub const TGT_SYS_ATOMIC_STORE_U32_REL: u8 = 108u8
+pub const TGT_SYS_RAW_COPY_FROM: u8 = 109u8
+pub const TGT_SYS_RAW_COPY_TO: u8 = 110u8
+pub const TGT_SYS_SIGNAL_FLAG_INSTALL: u8 = 111u8
+pub const TGT_SYS_SIGNAL_FLAG_CHECK: u8 = 112u8
+pub const TGT_SYS_SIGNAL_FLAG_TAKE: u8 = 113u8
+pub const TGT_SYS_SIGNAL_FLAG_RESTORE: u8 = 114u8
 
 // Kernel parameter binding kinds.
 pub const KPARAM_GLOBAL_ID_VEC3: u8 = 0u8
@@ -1094,7 +1102,9 @@ fn check_sys_intrinsic_access(
 ) -> bool needs Alloc {
     if usize.from(mod_id) < Vec.len(prog.modules) {
         let mi = usize.from(mod_id)
-        if prog.modules[mi].is_std and (String.as_str(prog.modules[mi].path_str) == "std/os/linux") {
+        let ps = String.as_str(prog.modules[mi].path_str)
+        if prog.modules[mi].is_std and
+            ((ps == "std/os/linux") or (ps == "std/os/signals") or (ps == "std/sys/io_uring") or (ps == "std/sys/mmap")) {
             return true
         }
         if prog.has_manifest and (!prog.modules[mi].is_std) and prog.modules[mi].package_ffi_allowed {
@@ -12419,7 +12429,11 @@ fn check_runtime_ns_builtin(
         }
         let _ = check_sys_intrinsic_access(prog, ck.cur_mod, sp, String.as_str(construct), inout diags)
         ck.out[0usize].uses_syscall = true
+        let allow_first_inout = mname == "raw_copy_from"
         for ai in 0u32..arg_count {
+            if allow_first_inout and (ai == 0u32) {
+                continue
+            }
             let arg = list_item(pool, arg_start, ai)
             if (pool.flags[usize.from(arg)] & ast.FLAG_INOUT) != 0u32 {
                 let imsg = String.fmt("{} argument cannot be 'inout'", String.as_str(construct))
@@ -12493,6 +12507,142 @@ fn check_runtime_ns_builtin(
             }
             let res = if at == types.TY_NEVER { types.TY_NEVER } else { types.TY_I64 }
             set_node(inout ck, expr, res, TGT_SYS_CSTR_PTR, 0u32)
+            return res
+        }
+        if mname == "atomic_load_u32_acq" {
+            if arg_count != 1u32 {
+                diag.error(inout diags, "E_SEMA_CALL_ARITY", sp, "'Sys.atomic_load_u32_acq' takes 1 argument")
+                return types.TY_U32
+            }
+            let arg = list_item(pool, arg_start, 0u32)
+            let at = check_expr(inout ck, pool, prog, pool.a[usize.from(arg)], types.TY_U64, inout strings, inout diags)
+            if (at != types.TY_ERROR) and (at != types.TY_NEVER) {
+                check_assignable(ck, types.TY_U64, at, ast.span_of(pool, arg), "'Sys.atomic_load_u32_acq'", strings, inout diags)
+            }
+            let res = if at == types.TY_NEVER { types.TY_NEVER } else { types.TY_U32 }
+            set_node(inout ck, expr, res, TGT_SYS_ATOMIC_LOAD_U32_ACQ, 0u32)
+            return res
+        }
+        if mname == "atomic_store_u32_rel" {
+            if arg_count != 2u32 {
+                diag.error(inout diags, "E_SEMA_CALL_ARITY", sp, "'Sys.atomic_store_u32_rel' takes 2 arguments")
+                return types.TY_UNIT
+            }
+            let arg0 = list_item(pool, arg_start, 0u32)
+            let arg1 = list_item(pool, arg_start, 1u32)
+            let at0 = check_expr(inout ck, pool, prog, pool.a[usize.from(arg0)], types.TY_U64, inout strings, inout diags)
+            let at1 = check_expr(inout ck, pool, prog, pool.a[usize.from(arg1)], types.TY_U32, inout strings, inout diags)
+            if (at0 != types.TY_ERROR) and (at0 != types.TY_NEVER) {
+                check_assignable(ck, types.TY_U64, at0, ast.span_of(pool, arg0), "'Sys.atomic_store_u32_rel'", strings, inout diags)
+            }
+            if (at1 != types.TY_ERROR) and (at1 != types.TY_NEVER) {
+                check_assignable(ck, types.TY_U32, at1, ast.span_of(pool, arg1), "'Sys.atomic_store_u32_rel'", strings, inout diags)
+            }
+            let res = if (at0 == types.TY_NEVER) or (at1 == types.TY_NEVER) { types.TY_NEVER } else { types.TY_UNIT }
+            set_node(inout ck, expr, res, TGT_SYS_ATOMIC_STORE_U32_REL, 0u32)
+            return res
+        }
+        if mname == "raw_copy_from" {
+            if arg_count != 3u32 {
+                diag.error(inout diags, "E_SEMA_CALL_ARITY", sp, "'Sys.raw_copy_from' takes 3 arguments")
+                return types.TY_USIZE
+            }
+            let arg0 = list_item(pool, arg_start, 0u32)
+            if (pool.flags[usize.from(arg0)] & ast.FLAG_INOUT) == 0u32 {
+                diag.error(inout diags, "E_SEMA_INOUT_REQUIRED", ast.span_of(pool, arg0), "first argument to 'Sys.raw_copy_from' must be passed as `inout`")
+            }
+            let dst_expr = pool.a[usize.from(arg0)]
+            let mut_u8_slice = types.intern_view_slice(inout ck.out[0usize].types, types.TY_U8, true)
+            let at0 = check_expr(inout ck, pool, prog, dst_expr, mut_u8_slice, inout strings, inout diags)
+            let dlid = check_mutable_place(ck, pool, dst_expr, strings, inout diags)
+            invalidate_borrows_of(inout ck, dlid, true)
+            if (at0 != types.TY_ERROR) and (at0 != types.TY_NEVER) {
+                let is_mut_u8 = (types.kind_of(ck.out[0usize].types, at0) == types.TK_VIEW_SLICE) and
+                    (ck.out[0usize].types.view_slices[usize.from(types.payload_of(ck.out[0usize].types, at0))].elem == types.TY_U8) and
+                    ck.out[0usize].types.view_slices[usize.from(types.payload_of(ck.out[0usize].types, at0))].is_mut
+                if !is_mut_u8 {
+                    let got_s = types.format_type(ck.out[0usize].types, at0, strings)
+                    let msg = String.fmt("'Sys.raw_copy_from' expects `view mut [u8]`, got '{}'", String.as_str(got_s))
+                    diag.error(inout diags, "E_SEMA_TYPE_MISMATCH", ast.span_of(pool, arg0), String.as_str(msg))
+                }
+            }
+            let arg1 = list_item(pool, arg_start, 1u32)
+            let arg2 = list_item(pool, arg_start, 2u32)
+            let at1 = check_expr(inout ck, pool, prog, pool.a[usize.from(arg1)], types.TY_U64, inout strings, inout diags)
+            let at2 = check_expr(inout ck, pool, prog, pool.a[usize.from(arg2)], types.TY_USIZE, inout strings, inout diags)
+            if (at1 != types.TY_ERROR) and (at1 != types.TY_NEVER) {
+                check_assignable(ck, types.TY_U64, at1, ast.span_of(pool, arg1), "'Sys.raw_copy_from'", strings, inout diags)
+            }
+            if (at2 != types.TY_ERROR) and (at2 != types.TY_NEVER) {
+                check_assignable(ck, types.TY_USIZE, at2, ast.span_of(pool, arg2), "'Sys.raw_copy_from'", strings, inout diags)
+            }
+            let res = if (at0 == types.TY_NEVER) or (at1 == types.TY_NEVER) or (at2 == types.TY_NEVER) {
+                types.TY_NEVER
+            } else {
+                types.TY_USIZE
+            }
+            set_node(inout ck, expr, res, TGT_SYS_RAW_COPY_FROM, 0u32)
+            return res
+        }
+        if mname == "raw_copy_to" {
+            if arg_count != 3u32 {
+                diag.error(inout diags, "E_SEMA_CALL_ARITY", sp, "'Sys.raw_copy_to' takes 3 arguments")
+                return types.TY_USIZE
+            }
+            let arg0 = list_item(pool, arg_start, 0u32)
+            let arg1 = list_item(pool, arg_start, 1u32)
+            let arg2 = list_item(pool, arg_start, 2u32)
+            let at0 = check_expr(inout ck, pool, prog, pool.a[usize.from(arg0)], types.TY_U64, inout strings, inout diags)
+            let at1 = check_expr(inout ck, pool, prog, pool.a[usize.from(arg1)], types.TY_STR, inout strings, inout diags)
+            let at2 = check_expr(inout ck, pool, prog, pool.a[usize.from(arg2)], types.TY_USIZE, inout strings, inout diags)
+            if (at0 != types.TY_ERROR) and (at0 != types.TY_NEVER) {
+                check_assignable(ck, types.TY_U64, at0, ast.span_of(pool, arg0), "'Sys.raw_copy_to'", strings, inout diags)
+            }
+            if (at1 != types.TY_ERROR) and (at1 != types.TY_NEVER) {
+                let is_str = at1 == types.TY_STR
+                let is_u8_slice = (types.kind_of(ck.out[0usize].types, at1) == types.TK_VIEW_SLICE) and
+                    (ck.out[0usize].types.view_slices[usize.from(types.payload_of(ck.out[0usize].types, at1))].elem == types.TY_U8)
+                if (!is_str) and (!is_u8_slice) {
+                    let got_s = types.format_type(ck.out[0usize].types, at1, strings)
+                    let msg = String.fmt("'Sys.raw_copy_to' expects `view [u8]`, got '{}'", String.as_str(got_s))
+                    diag.error(inout diags, "E_SEMA_TYPE_MISMATCH", ast.span_of(pool, arg1), String.as_str(msg))
+                }
+            }
+            if (at2 != types.TY_ERROR) and (at2 != types.TY_NEVER) {
+                check_assignable(ck, types.TY_USIZE, at2, ast.span_of(pool, arg2), "'Sys.raw_copy_to'", strings, inout diags)
+            }
+            let res = if (at0 == types.TY_NEVER) or (at1 == types.TY_NEVER) or (at2 == types.TY_NEVER) {
+                types.TY_NEVER
+            } else {
+                types.TY_USIZE
+            }
+            set_node(inout ck, expr, res, TGT_SYS_RAW_COPY_TO, 0u32)
+            return res
+        }
+        if (mname == "signal_flag_install") or (mname == "signal_flag_check") or (mname == "signal_flag_take") or (mname == "signal_flag_restore") {
+            let returns_bool = (mname == "signal_flag_check") or (mname == "signal_flag_take")
+            let ret_ty = if returns_bool { types.TY_BOOL } else { types.TY_I32 }
+            if arg_count != 1u32 {
+                let msg = String.fmt("'Sys.{}' takes 1 argument", mname)
+                diag.error(inout diags, "E_SEMA_CALL_ARITY", sp, String.as_str(msg))
+                return ret_ty
+            }
+            let arg = list_item(pool, arg_start, 0u32)
+            let at = check_expr(inout ck, pool, prog, pool.a[usize.from(arg)], types.TY_I32, inout strings, inout diags)
+            if (at != types.TY_ERROR) and (at != types.TY_NEVER) {
+                check_assignable(ck, types.TY_I32, at, ast.span_of(pool, arg), String.as_str(construct), strings, inout diags)
+            }
+            let res = if at == types.TY_NEVER { types.TY_NEVER } else { ret_ty }
+            let stk = if mname == "signal_flag_install" {
+                TGT_SYS_SIGNAL_FLAG_INSTALL
+            } else if mname == "signal_flag_check" {
+                TGT_SYS_SIGNAL_FLAG_CHECK
+            } else if mname == "signal_flag_take" {
+                TGT_SYS_SIGNAL_FLAG_TAKE
+            } else {
+                TGT_SYS_SIGNAL_FLAG_RESTORE
+            }
+            set_node(inout ck, expr, res, stk, 0u32)
             return res
         }
         let umsg = String.fmt("unknown Sys intrinsic 'Sys.{}'", mname)

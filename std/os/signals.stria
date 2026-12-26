@@ -30,9 +30,10 @@ pub const SIGSTOP: i32 = 19
 pub const SIGTSTP: i32 = 20
 pub const SIGWINCH: i32 = 28
 
-// Async-signal-safe atomic flag for coordinating signal receipt across threads.
+// Async-signal-safe atomic flag for coordinating signal receipt across threads or via rt_sigaction.
 pub struct SignalFlag {
     raw: Atomic[u32],
+    signum: i32,
 }
 
 // Non-blocking signalfd watcher owning a blocked signal mask and file descriptor.
@@ -43,9 +44,18 @@ pub struct SignalWatcher {
 }
 
 impl SignalFlag {
-    // Creates a cleared SignalFlag.
+    // Creates a cleared manual SignalFlag.
     pub fn new() -> SignalFlag {
-        SignalFlag.{ raw: Atomic.new(0u32) }
+        SignalFlag.{ raw: Atomic.new(0u32), signum: 0 }
+    }
+
+    // Installs an async-signal-safe rt_sigaction handler for sig and returns a zero-syscall polling flag.
+    pub fn install(sig: i32) -> SignalFlag fails i32 {
+        let rc = Sys.signal_flag_install(sig)
+        if rc < 0 {
+            fail errno.from_syscall(i64.from(rc))
+        }
+        SignalFlag.{ raw: Atomic.new(0u32), signum: sig }
     }
 
     // Marks flag as set using release ordering.
@@ -53,19 +63,45 @@ impl SignalFlag {
         Atomic.store(flag.raw, 1u32, .release)
     }
 
-    // Returns true when flag is currently set.
+    // Returns true when flag is currently set (zero syscalls).
     pub fn is_set(in flag: SignalFlag) -> bool {
+        if flag.signum > 0 {
+            return Sys.signal_flag_check(flag.signum) or (Atomic.load(flag.raw, .acquire) != 0u32)
+        }
         Atomic.load(flag.raw, .acquire) != 0u32
     }
 
-    // Atomically clears flag and returns its previous state.
+    // Atomically clears flag and returns its previous state (zero syscalls).
     pub fn take(in flag: SignalFlag) -> bool {
+        if flag.signum > 0 {
+            let k = Sys.signal_flag_take(flag.signum)
+            let m = Atomic.swap(flag.raw, 0u32, .acq_rel) != 0u32
+            return k or m
+        }
         Atomic.swap(flag.raw, 0u32, .acq_rel) != 0u32
     }
 
     // Clears flag without returning its previous state.
     pub fn clear(in flag: SignalFlag) {
+        if flag.signum > 0 {
+            let _ = Sys.signal_flag_take(flag.signum)
+            Atomic.store(flag.raw, 0u32, .release)
+            return
+        }
         Atomic.store(flag.raw, 0u32, .release)
+    }
+
+    // Restores SIG_DFL for an installed signal flag and clears its pending state.
+    pub fn restore(inout flag: SignalFlag) -> i32 {
+        Atomic.store(flag.raw, 0u32, .release)
+        if flag.signum <= 0 {
+            return 0
+        }
+        let rc = Sys.signal_flag_restore(flag.signum)
+        if rc == 0 {
+            flag.signum = 0
+        }
+        rc
     }
 }
 
@@ -307,4 +343,85 @@ test "signal flag bit name zero watcher and self-sent SIGHUP delivery" {
     SignalWatcher.close(inout w)
     assert(w.sfd == -1)
     assert(w.mask == 0u64)
+
+    // Installed SignalFlag rejects invalid and uncatchable signals with EINVAL.
+    var bad_zero = false
+    let _ = (SignalFlag.install(0) catch |e| {
+        assert(e == errno.EINVAL)
+        bad_zero = true
+        SignalFlag.new()
+    })
+    assert(bad_zero)
+
+    var bad_kill = false
+    let _ = (SignalFlag.install(SIGKILL) catch |e| {
+        assert(e == errno.EINVAL)
+        bad_kill = true
+        SignalFlag.new()
+    })
+    assert(bad_kill)
+
+    var bad_stop = false
+    let _ = (SignalFlag.install(SIGSTOP) catch |e| {
+        assert(e == errno.EINVAL)
+        bad_stop = true
+        SignalFlag.new()
+    })
+    assert(bad_stop)
+
+    var bad_high = false
+    let _ = (SignalFlag.install(64) catch |e| {
+        assert(e == errno.EINVAL)
+        bad_high = true
+        SignalFlag.new()
+    })
+    assert(bad_high)
+
+    // Installed SignalFlag catches SIGUSR1 and SIGWINCH via userspace atomic flag with zero polling syscalls.
+    var usr1_flag = SignalFlag.install(SIGUSR1) catch |_| {
+        assert(false)
+        SignalFlag.new()
+    }
+    // Duplicate install on an active signal must fail with EBUSY without clobbering the active handler.
+    var dup_busy = false
+    let _ = (SignalFlag.install(SIGUSR1) catch |e| {
+        assert(e == errno.EBUSY)
+        dup_busy = true
+        SignalFlag.new()
+    })
+    assert(dup_busy)
+
+    assert(!SignalFlag.is_set(in usr1_flag))
+    assert(!SignalFlag.take(in usr1_flag))
+    // Manual set/is_set/take/clear work alongside an installed signal handler.
+    SignalFlag.set(in usr1_flag)
+    assert(SignalFlag.is_set(in usr1_flag))
+    assert(SignalFlag.take(in usr1_flag))
+    assert(!SignalFlag.is_set(in usr1_flag))
+
+    assert(linux.kill(pid, SIGUSR1) == 0)
+    assert(SignalFlag.is_set(in usr1_flag))
+    assert(SignalFlag.take(in usr1_flag))
+    assert(!SignalFlag.is_set(in usr1_flag))
+    assert(!SignalFlag.take(in usr1_flag))
+    assert(SignalFlag.restore(inout usr1_flag) == 0)
+    assert(SignalFlag.restore(inout usr1_flag) == 0)
+
+    // Re-installing after restore must succeed.
+    var usr1_again = SignalFlag.install(SIGUSR1) catch |_| {
+        assert(false)
+        SignalFlag.new()
+    }
+    assert(SignalFlag.restore(inout usr1_again) == 0)
+
+    var winch_flag = SignalFlag.install(SIGWINCH) catch |_| {
+        assert(false)
+        SignalFlag.new()
+    }
+    assert(!SignalFlag.is_set(in winch_flag))
+    assert(linux.kill(pid, SIGWINCH) == 0)
+    assert(SignalFlag.is_set(in winch_flag))
+    assert(SignalFlag.take(in winch_flag))
+    assert(!SignalFlag.is_set(in winch_flag))
+    assert(SignalFlag.restore(inout winch_flag) == 0)
 }

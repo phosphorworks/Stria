@@ -149,6 +149,14 @@ enum class TargetKind : uint8_t {
     SysSlicePtr,
     SysMutSlicePtr,
     SysCStrPtr,
+    SysAtomicLoadU32Acq,
+    SysAtomicStoreU32Rel,
+    SysRawCopyFrom,
+    SysRawCopyTo,
+    SysSignalFlagInstall,
+    SysSignalFlagCheck,
+    SysSignalFlagTake,
+    SysSignalFlagRestore,
 };
 
 using CapId = uint32_t;

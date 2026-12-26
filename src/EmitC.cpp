@@ -796,6 +796,7 @@ private:
         if (m_sema.usesSyscall) {
             m_out << "#if defined(__linux__)\n"
                   << "#include <errno.h>\n"
+                  << "#include <signal.h>\n"
                   << "#include <sys/syscall.h>\n"
                   << "#include <unistd.h>\n"
                   << "#endif\n";
@@ -889,7 +890,83 @@ private:
                   << "}\n\n";
         }
         if (m_sema.usesSyscall) {
-            m_out << "#if defined(__linux__)\n"
+            m_out << "STRIA_MAYBE_UNUSED static inline uint32_t stria_sys_atomic_load_u32_acq(uint64_t addr) {\n"
+                  << "    if (STRIA_UNLIKELY(addr == 0u || (addr & 3u) != 0u || addr > (uint64_t)UINTPTR_MAX)) {\n"
+                  << "        stria_trap(\"Sys.atomic_load_u32_acq: null or unaligned address\");\n"
+                  << "    }\n"
+                  << "    return __atomic_load_n((const volatile uint32_t*)(uintptr_t)addr, __ATOMIC_ACQUIRE);\n"
+                  << "}\n"
+                  << "STRIA_MAYBE_UNUSED static inline void stria_sys_atomic_store_u32_rel(uint64_t addr, uint32_t "
+                     "val) {\n"
+                  << "    if (STRIA_UNLIKELY(addr == 0u || (addr & 3u) != 0u || addr > (uint64_t)UINTPTR_MAX)) {\n"
+                  << "        stria_trap(\"Sys.atomic_store_u32_rel: null or unaligned address\");\n"
+                  << "    }\n"
+                  << "    __atomic_store_n((volatile uint32_t*)(uintptr_t)addr, val, __ATOMIC_RELEASE);\n"
+                  << "}\n"
+                  << "STRIA_MAYBE_UNUSED static inline size_t stria_sys_raw_copy_from(void* dst_data, size_t "
+                     "dst_len, uint64_t src_addr, size_t len) {\n"
+                  << "    if (len == 0u) { return 0u; }\n"
+                  << "    if (src_addr == 0u || dst_data == NULL || len > dst_len || src_addr > (uint64_t)UINTPTR_MAX "
+                     "|| (uint64_t)len > (uint64_t)UINTPTR_MAX - src_addr) { return 0u; }\n"
+                  << "    memmove(dst_data, (const void*)(uintptr_t)src_addr, len);\n"
+                  << "    return len;\n"
+                  << "}\n"
+                  << "STRIA_MAYBE_UNUSED static inline size_t stria_sys_raw_copy_to(uint64_t dst_addr, const void* "
+                     "src_data, size_t src_len, size_t len) {\n"
+                  << "    if (len == 0u) { return 0u; }\n"
+                  << "    if (dst_addr == 0u || src_data == NULL || len > src_len || dst_addr > (uint64_t)UINTPTR_MAX "
+                     "|| (uint64_t)len > (uint64_t)UINTPTR_MAX - dst_addr) { return 0u; }\n"
+                  << "    memmove((void*)(uintptr_t)dst_addr, src_data, len);\n"
+                  << "    return len;\n"
+                  << "}\n"
+                  << "#if defined(__linux__)\n"
+                  << "static volatile sig_atomic_t stria_sig_flags[64];\n"
+                  << "static uint32_t stria_sig_active[64];\n"
+                  << "STRIA_MAYBE_UNUSED static void stria_sig_flag_handler(int sig) {\n"
+                  << "    if (sig > 0 && sig < 64) {\n"
+                  << "        __atomic_store_n(&stria_sig_flags[sig], 1, __ATOMIC_RELEASE);\n"
+                  << "    }\n"
+                  << "}\n"
+                  << "STRIA_MAYBE_UNUSED static int32_t stria_sys_signal_flag_install(int32_t signum) {\n"
+                  << "    if (signum < 1 || signum >= 64 || signum == 9 || signum == 19) { return -EINVAL; }\n"
+                  << "    uint32_t expected = 0u;\n"
+                  << "    if (!__atomic_compare_exchange_n(&stria_sig_active[signum], &expected, 1u, false, "
+                     "__ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {\n"
+                  << "        return -EBUSY;\n"
+                  << "    }\n"
+                  << "    __atomic_store_n(&stria_sig_flags[signum], 0, __ATOMIC_RELEASE);\n"
+                  << "    struct sigaction sa;\n"
+                  << "    memset(&sa, 0, sizeof(sa));\n"
+                  << "    sa.sa_handler = stria_sig_flag_handler;\n"
+                  << "    sigemptyset(&sa.sa_mask);\n"
+                  << "    sa.sa_flags = 0;\n"
+                  << "    if (sigaction(signum, &sa, NULL) != 0) {\n"
+                  << "        int32_t err = -errno;\n"
+                  << "        __atomic_store_n(&stria_sig_active[signum], 0u, __ATOMIC_RELEASE);\n"
+                  << "        return err;\n"
+                  << "    }\n"
+                  << "    return 0;\n"
+                  << "}\n"
+                  << "STRIA_MAYBE_UNUSED static bool stria_sys_signal_flag_check(int32_t signum) {\n"
+                  << "    if (signum < 1 || signum >= 64) { return false; }\n"
+                  << "    return __atomic_load_n(&stria_sig_flags[signum], __ATOMIC_ACQUIRE) != 0;\n"
+                  << "}\n"
+                  << "STRIA_MAYBE_UNUSED static bool stria_sys_signal_flag_take(int32_t signum) {\n"
+                  << "    if (signum < 1 || signum >= 64) { return false; }\n"
+                  << "    return __atomic_exchange_n(&stria_sig_flags[signum], 0, __ATOMIC_ACQ_REL) != 0;\n"
+                  << "}\n"
+                  << "STRIA_MAYBE_UNUSED static int32_t stria_sys_signal_flag_restore(int32_t signum) {\n"
+                  << "    if (signum < 1 || signum >= 64 || signum == 9 || signum == 19) { return -EINVAL; }\n"
+                  << "    struct sigaction sa;\n"
+                  << "    memset(&sa, 0, sizeof(sa));\n"
+                  << "    sa.sa_handler = SIG_DFL;\n"
+                  << "    sigemptyset(&sa.sa_mask);\n"
+                  << "    sa.sa_flags = 0;\n"
+                  << "    if (sigaction(signum, &sa, NULL) != 0) { return -errno; }\n"
+                  << "    __atomic_store_n(&stria_sig_flags[signum], 0, __ATOMIC_RELEASE);\n"
+                  << "    __atomic_store_n(&stria_sig_active[signum], 0u, __ATOMIC_RELEASE);\n"
+                  << "    return 0;\n"
+                  << "}\n"
                   << "STRIA_MAYBE_UNUSED static int64_t stria_sys_syscall0(int64_t nr) {\n"
                   << "    errno = 0; long r = syscall((long)nr);\n"
                   << "    return (r == -1L && errno != 0) ? -(int64_t)errno : (int64_t)r;\n"
@@ -924,6 +1001,14 @@ private:
                   << "    return (r == -1L && errno != 0) ? -(int64_t)errno : (int64_t)r;\n"
                   << "}\n"
                   << "#else\n"
+                  << "STRIA_MAYBE_UNUSED static int32_t stria_sys_signal_flag_install(int32_t signum) { (void)signum; "
+                     "stria_trap(\"Sys.signal_flag requires Linux\"); }\n"
+                  << "STRIA_MAYBE_UNUSED static bool stria_sys_signal_flag_check(int32_t signum) { (void)signum; "
+                     "stria_trap(\"Sys.signal_flag requires Linux\"); }\n"
+                  << "STRIA_MAYBE_UNUSED static bool stria_sys_signal_flag_take(int32_t signum) { (void)signum; "
+                     "stria_trap(\"Sys.signal_flag requires Linux\"); }\n"
+                  << "STRIA_MAYBE_UNUSED static int32_t stria_sys_signal_flag_restore(int32_t signum) { (void)signum; "
+                     "stria_trap(\"Sys.signal_flag requires Linux\"); }\n"
                   << "STRIA_MAYBE_UNUSED static int64_t stria_sys_syscall0(int64_t nr) { (void)nr; "
                      "stria_trap(\"Sys.syscall requires Linux\"); }\n"
                   << "STRIA_MAYBE_UNUSED static int64_t stria_sys_syscall1(int64_t nr, int64_t a0) { (void)nr; "
@@ -9984,6 +10069,105 @@ private:
                 return {};
             }
             return "((int64_t)(uintptr_t)(" + av + "))";
+        }
+        if (tk == TargetKind::SysAtomicLoadU32Acq) {
+            const NodeId argExpr = m_ast.a[listItem(s, 0)];
+            const std::string av = emitExpr(argExpr, out, ind);
+            if (m_sema.nodeTypes[argExpr] == kNeverType || av.empty()) {
+                return {};
+            }
+            return "stria_sys_atomic_load_u32_acq((uint64_t)(" + av + "))";
+        }
+        if (tk == TargetKind::SysAtomicStoreU32Rel) {
+            const NodeId arg0Expr = m_ast.a[listItem(s, 0)];
+            const NodeId arg1Expr = m_ast.a[listItem(s, 1)];
+            const std::string av0 = emitExpr(arg0Expr, out, ind);
+            if (m_sema.nodeTypes[arg0Expr] == kNeverType || av0.empty()) {
+                return {};
+            }
+            const std::string addrTmp = freshTmp();
+            indent(out, ind);
+            out << "uint64_t " << addrTmp << " = (uint64_t)(" << av0 << ");\n";
+            const std::string av1 = emitExpr(arg1Expr, out, ind);
+            if (m_sema.nodeTypes[arg1Expr] == kNeverType || av1.empty()) {
+                indent(out, ind);
+                out << "(void)" << addrTmp << ";\n";
+                return {};
+            }
+            indent(out, ind);
+            out << "stria_sys_atomic_store_u32_rel(" << addrTmp << ", (uint32_t)(" << av1 << "));\n";
+            return "((stria_unit){0})";
+        }
+        if (tk == TargetKind::SysRawCopyFrom) {
+            const NodeId arg0Expr = m_ast.a[listItem(s, 0)];
+            const NodeId arg1Expr = m_ast.a[listItem(s, 1)];
+            const NodeId arg2Expr = m_ast.a[listItem(s, 2)];
+            const std::string av0 = emitExpr(arg0Expr, out, ind);
+            if (m_sema.nodeTypes[arg0Expr] == kNeverType || av0.empty()) {
+                return {};
+            }
+            const std::string dstTmp = freshTmp();
+            indent(out, ind);
+            out << cType(m_sema.nodeTypes[arg0Expr]) << " " << dstTmp << " = " << av0 << ";\n";
+            const std::string av1 = emitExpr(arg1Expr, out, ind);
+            if (m_sema.nodeTypes[arg1Expr] == kNeverType || av1.empty()) {
+                indent(out, ind);
+                out << "(void)" << dstTmp << ";\n";
+                return {};
+            }
+            const std::string srcTmp = freshTmp();
+            indent(out, ind);
+            out << "uint64_t " << srcTmp << " = (uint64_t)(" << av1 << ");\n";
+            const std::string av2 = emitExpr(arg2Expr, out, ind);
+            if (m_sema.nodeTypes[arg2Expr] == kNeverType || av2.empty()) {
+                indent(out, ind);
+                out << "(void)" << dstTmp << "; (void)" << srcTmp << ";\n";
+                return {};
+            }
+            return "stria_sys_raw_copy_from(" + dstTmp + ".data, " + dstTmp + ".len, " + srcTmp + ", (size_t)(" + av2
+                + "))";
+        }
+        if (tk == TargetKind::SysRawCopyTo) {
+            const NodeId arg0Expr = m_ast.a[listItem(s, 0)];
+            const NodeId arg1Expr = m_ast.a[listItem(s, 1)];
+            const NodeId arg2Expr = m_ast.a[listItem(s, 2)];
+            const std::string av0 = emitExpr(arg0Expr, out, ind);
+            if (m_sema.nodeTypes[arg0Expr] == kNeverType || av0.empty()) {
+                return {};
+            }
+            const std::string dstTmp = freshTmp();
+            indent(out, ind);
+            out << "uint64_t " << dstTmp << " = (uint64_t)(" << av0 << ");\n";
+            const std::string av1 = emitExpr(arg1Expr, out, ind);
+            if (m_sema.nodeTypes[arg1Expr] == kNeverType || av1.empty()) {
+                indent(out, ind);
+                out << "(void)" << dstTmp << ";\n";
+                return {};
+            }
+            const std::string srcTmp = freshTmp();
+            indent(out, ind);
+            out << cType(m_sema.nodeTypes[arg1Expr]) << " " << srcTmp << " = " << av1 << ";\n";
+            const std::string av2 = emitExpr(arg2Expr, out, ind);
+            if (m_sema.nodeTypes[arg2Expr] == kNeverType || av2.empty()) {
+                indent(out, ind);
+                out << "(void)" << dstTmp << "; (void)" << srcTmp << ";\n";
+                return {};
+            }
+            return "stria_sys_raw_copy_to(" + dstTmp + ", " + srcTmp + ".data, " + srcTmp + ".len, (size_t)(" + av2
+                + "))";
+        }
+        if (tk == TargetKind::SysSignalFlagInstall || tk == TargetKind::SysSignalFlagCheck
+            || tk == TargetKind::SysSignalFlagTake || tk == TargetKind::SysSignalFlagRestore) {
+            const NodeId argExpr = m_ast.a[listItem(s, 0)];
+            const std::string av = emitExpr(argExpr, out, ind);
+            if (m_sema.nodeTypes[argExpr] == kNeverType || av.empty()) {
+                return {};
+            }
+            const char* fn = (tk == TargetKind::SysSignalFlagInstall) ? "stria_sys_signal_flag_install"
+                : (tk == TargetKind::SysSignalFlagCheck)              ? "stria_sys_signal_flag_check"
+                : (tk == TargetKind::SysSignalFlagTake)               ? "stria_sys_signal_flag_take"
+                                                                      : "stria_sys_signal_flag_restore";
+            return std::string(fn) + "((int32_t)(" + av + "))";
         }
         if (tk == TargetKind::CPtrNull) {
             return "((" + cType(static_cast<TypeId>(target)) + ")NULL)";

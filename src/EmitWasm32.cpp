@@ -370,6 +370,7 @@ private:
     uint32_t m_fpLocal = 0;
     uint32_t m_retTmpLocal = 0;
     bool m_hasSret = false;
+    bool m_curFnIsTailCall = false;
     TypeId m_curRetTy = kUnitType;
     uint32_t m_blockDepth = 0;
     std::vector<LoopDepthInfo> m_loops;
@@ -1160,6 +1161,7 @@ private:
         m_frameBytes = 0U;
         m_blockDepth = 0U;
         m_hasSret = m_fnHasSret[fi];
+        m_curFnIsTailCall = fn.isTailCall;
         m_curRetTy = unwrapDistinct(fn.returnType);
 
         uint32_t paramIdx = m_hasSret ? 1U : 0U;
@@ -2576,6 +2578,11 @@ private:
 
     bool emitCall(NodeId id, TypeId ty)
     {
+        if (m_curFnIsTailCall && m_sema.tailCallNodes.contains(id)) {
+            fail(m_ast.spans[id],
+                 std::string("'@tailcall' recursive call cannot emit Wasm return_call in ") + targetTag());
+            return false;
+        }
         const TargetKind tk = m_sema.nodeTargetKinds[id];
         const uint32_t target = m_sema.nodeTargets[id];
         const uint32_t argStart = m_ast.a[id];
@@ -3119,6 +3126,24 @@ private:
         }
         size_t calleeIdx = 0U;
         if (!canEmitTailCall(cur, calleeIdx)) {
+            if (m_curFnIsTailCall && m_sema.tailCallNodes.contains(cur)) {
+                const uint32_t tgt = m_sema.nodeTargets[cur];
+                if (m_hasSret || (tgt < m_fnHasSret.size() && m_fnHasSret[tgt])) {
+                    fail(m_ast.spans[cur],
+                         std::string("'@tailcall' function returning an aggregate (hidden sret) cannot emit Wasm "
+                                     "return_call in ")
+                             + targetTag());
+                } else if (m_frameBytes > 0U) {
+                    fail(m_ast.spans[cur],
+                         std::string("'@tailcall' function with a shadow-stack frame and pointer or aggregate "
+                                     "parameter cannot emit Wasm return_call in ")
+                             + targetTag());
+                } else {
+                    fail(m_ast.spans[cur],
+                         std::string("'@tailcall' recursive call cannot emit Wasm return_call in ") + targetTag());
+                }
+                return false;
+            }
             return true;
         }
         const auto& callee = m_sema.fns[calleeIdx];
