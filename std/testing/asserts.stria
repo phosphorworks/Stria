@@ -1,0 +1,668 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+module std/testing/asserts
+
+fn hex_digit(nibble: u8) -> u8 {
+    let lo = nibble & 0x0Fu8
+    if lo < 10u8 {
+        '0' + lo
+    } else {
+        'a' + (lo - 10u8)
+    }
+}
+
+fn push_hex_byte(inout out: String, b: u8) needs Alloc {
+    var buf: [u8; 4] = ['0', 'x', hex_digit(b >> 4u32), hex_digit(b)]
+    String.push_str(inout out, Slice.as_view(buf))
+}
+
+fn push_hex_window(inout out: String, data: view [u8], center: usize) needs Alloc {
+    let n = Slice.len(data)
+    if n == 0usize {
+        String.push_str(inout out, "<empty>")
+        return
+    }
+    let start = if center > 2usize { center - 2usize } else { 0usize }
+    let end_cand = start + 8usize
+    let end = if end_cand < n { end_cand } else { n }
+    for i in start..end {
+        if i > start {
+            String.push_str(inout out, " ")
+        }
+        push_hex_byte(inout out, data[i])
+    }
+}
+
+fn push_escaped_line(inout out: String, s: Str) needs Alloc {
+    let n = Slice.len(s)
+    var run_start: usize = 0usize
+    for i in 0usize..n {
+        let b = s[i]
+        let needs_esc = (b == '\r') or (b == '\t') or (b == '\\') or (b == '"') or (b < 0x20u8) or (b == 0x7Fu8)
+        if needs_esc {
+            if i > run_start {
+                String.push_str(inout out, Slice.sub(s, run_start, i))
+            }
+            if b == '\r' {
+                String.push_str(inout out, "\\r")
+            } else if b == '\t' {
+                String.push_str(inout out, "\\t")
+            } else if b == '\\' {
+                String.push_str(inout out, "\\\\")
+            } else if b == '"' {
+                String.push_str(inout out, "\\\"")
+            } else {
+                var esc: [u8; 4] = ['\\', 'x', hex_digit(b >> 4u32), hex_digit(b)]
+                String.push_str(inout out, Slice.as_view(esc))
+            }
+            run_start = i + 1usize
+        }
+    }
+    if run_start < n {
+        String.push_str(inout out, Slice.sub(s, run_start, n))
+    }
+}
+
+fn line_slice_at(s: Str, offset: usize) -> Str {
+    let n = Slice.len(s)
+    if n == 0usize {
+        return ""
+    }
+    let clamped = if offset < n { offset } else { n }
+    var start = clamped
+    loop {
+        if start == 0usize {
+            break
+        }
+        if s[start - 1usize] == '\n' {
+            break
+        }
+        start = start - 1usize
+    }
+    var end = clamped
+    loop {
+        if end >= n {
+            break
+        }
+        if s[end] == '\n' {
+            break
+        }
+        end = end + 1usize
+    }
+    let line_len = end - start
+    if line_len <= 80usize {
+        return Slice.sub(s, start, end)
+    }
+    var win_start = if (clamped > start) and ((clamped - start) > 32usize) {
+        clamped - 32usize
+    } else {
+        start
+    }
+    loop {
+        if (win_start >= end) or ((s[win_start] & 0xC0u8) != 0x80u8) {
+            break
+        }
+        win_start = win_start + 1usize
+    }
+    let win_end_cand = win_start + 80usize
+    var win_end = if win_end_cand < end { win_end_cand } else { end }
+    if win_end < end {
+        loop {
+            if (win_end <= win_start) or ((s[win_end] & 0xC0u8) != 0x80u8) {
+                break
+            }
+            win_end = win_end - 1usize
+        }
+    }
+    Slice.sub(s, win_start, win_end)
+}
+
+fn is_f64_nan(v: f64) -> bool {
+    let bits = bitcast.[u64](v)
+    ((bits & 0x7FF0000000000000u64) == 0x7FF0000000000000u64) and ((bits & 0x000FFFFFFFFFFFFFu64) != 0u64)
+}
+
+fn is_f64_inf(v: f64) -> bool {
+    let bits = bitcast.[u64](v)
+    ((bits & 0x7FF0000000000000u64) == 0x7FF0000000000000u64) and ((bits & 0x000FFFFFFFFFFFFFu64) == 0u64)
+}
+
+fn is_f64_neg(v: f64) -> bool {
+    (bitcast.[u64](v) & 0x8000000000000000u64) != 0u64
+}
+
+fn format_f64_label(v: f64) -> String needs Alloc {
+    if is_f64_nan(v) {
+        return String.from_str("NaN")
+    }
+    if is_f64_inf(v) {
+        return String.from_str(if is_f64_neg(v) { "-Inf" } else { "+Inf" })
+    }
+    String.fmt("{}", v)
+}
+
+// Reports whether haystack contains needle as a contiguous substring.
+pub fn contains_str(haystack: Str, needle: Str) -> bool {
+    let hlen = Slice.len(haystack)
+    let nlen = Slice.len(needle)
+    if nlen == 0usize {
+        return true
+    }
+    if nlen > hlen {
+        return false
+    }
+    let limit = (hlen - nlen) + 1usize
+    for i in 0usize..limit {
+        if Slice.sub(haystack, i, i + nlen) == needle {
+            return true
+        }
+    }
+    false
+}
+
+// Compares two strings and returns a structured diff message on mismatch.
+pub fn diff_str(expected: Str, actual: Str) -> Option[String] needs Alloc {
+    if expected == actual {
+        return Option.[String].None
+    }
+    let elen = Slice.len(expected)
+    let alen = Slice.len(actual)
+    let min_len = if elen < alen { elen } else { alen }
+
+    var off: usize = 0usize
+    var line: usize = 1usize
+    var col: usize = 1usize
+    loop {
+        if off >= min_len {
+            break
+        }
+        if expected[off] != actual[off] {
+            break
+        }
+        if expected[off] == '\n' {
+            line = line + 1usize
+            col = 1usize
+        } else {
+            col = col + 1usize
+        }
+        off = off + 1usize
+    }
+
+    let exp_line = line_slice_at(expected, off)
+    let act_line = line_slice_at(actual, off)
+    var msg = String.fmt(
+        "string mismatch at line {}, col {} (byte offset {}): expected len {}, actual len {}\n",
+        line,
+        col,
+        off,
+        elen,
+        alen,
+    )
+    String.push_str(inout msg, "  expected: \"")
+    push_escaped_line(inout msg, exp_line)
+    String.push_str(inout msg, "\"\n  actual:   \"")
+    push_escaped_line(inout msg, act_line)
+    String.push_str(inout msg, "\"")
+    Option.[String].Some(move msg)
+}
+
+// Compares two byte slices and returns a structured hex diff on mismatch.
+pub fn diff_bytes(expected: view [u8], actual: view [u8]) -> Option[String] needs Alloc {
+    let elen = Slice.len(expected)
+    let alen = Slice.len(actual)
+    let min_len = if elen < alen { elen } else { alen }
+
+    var off: usize = 0usize
+    var found_diff = false
+    loop {
+        if off >= min_len {
+            break
+        }
+        if expected[off] != actual[off] {
+            found_diff = true
+            break
+        }
+        off = off + 1usize
+    }
+    if (!found_diff) and (elen == alen) {
+        return Option.[String].None
+    }
+
+    var msg = String.fmt(
+        "byte slice mismatch at offset {} (expected len {}, actual len {}): expected ",
+        off,
+        elen,
+        alen,
+    )
+    if off < elen {
+        push_hex_byte(inout msg, expected[off])
+    } else {
+        String.push_str(inout msg, "<end>")
+    }
+    String.push_str(inout msg, ", actual ")
+    if off < alen {
+        push_hex_byte(inout msg, actual[off])
+    } else {
+        String.push_str(inout msg, "<end>")
+    }
+    String.push_str(inout msg, "\n  expected window: [")
+    push_hex_window(inout msg, expected, off)
+    String.push_str(inout msg, "]\n  actual window:   [")
+    push_hex_window(inout msg, actual, off)
+    String.push_str(inout msg, "]")
+    Option.[String].Some(move msg)
+}
+
+// Compares two i64 values and returns a formatted diff on mismatch.
+pub fn diff_i64(expected: i64, actual: i64) -> Option[String] needs Alloc {
+    if expected == actual {
+        return Option.[String].None
+    }
+    let exp_u = u64.trunc(expected)
+    let act_u = u64.trunc(actual)
+    if actual > expected {
+        let delta = act_u -% exp_u
+        let msg = String.fmt("i64 mismatch: expected {}, actual {} (diff +{})", expected, actual, delta)
+        return Option.[String].Some(move msg)
+    }
+    let delta = exp_u -% act_u
+    let msg = String.fmt("i64 mismatch: expected {}, actual {} (diff -{})", expected, actual, delta)
+    Option.[String].Some(move msg)
+}
+
+// Compares two u64 values and returns a formatted diff on mismatch.
+pub fn diff_u64(expected: u64, actual: u64) -> Option[String] needs Alloc {
+    if expected == actual {
+        return Option.[String].None
+    }
+    if actual > expected {
+        let delta = actual - expected
+        let msg = String.fmt("u64 mismatch: expected {}, actual {} (diff +{})", expected, actual, delta)
+        return Option.[String].Some(move msg)
+    }
+    let delta = expected - actual
+    let msg = String.fmt("u64 mismatch: expected {}, actual {} (diff -{})", expected, actual, delta)
+    Option.[String].Some(move msg)
+}
+
+// Compares two f64 values within a finite non-negative tolerance, handling NaN and Inf.
+pub fn diff_f64_near(expected: f64, actual: f64, tol: f64) -> Option[String] needs Alloc {
+    if is_f64_nan(tol) or is_f64_inf(tol) or (tol < 0.0) {
+        let tol_s = format_f64_label(tol)
+        let msg = String.fmt("f64 near check failed: invalid tolerance {}", String.as_str(tol_s))
+        return Option.[String].Some(move msg)
+    }
+
+    if is_f64_nan(expected) or is_f64_nan(actual) {
+        let exp_s = format_f64_label(expected)
+        let act_s = format_f64_label(actual)
+        let msg = String.fmt(
+            "f64 near mismatch: expected {}, actual {} (NaN is not comparable)",
+            String.as_str(exp_s),
+            String.as_str(act_s),
+        )
+        return Option.[String].Some(move msg)
+    }
+
+    if is_f64_inf(expected) or is_f64_inf(actual) {
+        if expected == actual {
+            return Option.[String].None
+        }
+        let exp_s = format_f64_label(expected)
+        let act_s = format_f64_label(actual)
+        let tol_s = format_f64_label(tol)
+        let msg = String.fmt(
+            "f64 near mismatch: expected {}, actual {} (infinity mismatch, tol {})",
+            String.as_str(exp_s),
+            String.as_str(act_s),
+            String.as_str(tol_s),
+        )
+        return Option.[String].Some(move msg)
+    }
+
+    let delta = if actual >= expected { actual - expected } else { expected - actual }
+    if delta <= tol {
+        return Option.[String].None
+    }
+    let exp_s = format_f64_label(expected)
+    let act_s = format_f64_label(actual)
+    let delta_s = format_f64_label(delta)
+    let tol_s = format_f64_label(tol)
+    let msg = String.fmt(
+        "f64 near mismatch: expected {}, actual {} (delta {} > tol {})",
+        String.as_str(exp_s),
+        String.as_str(act_s),
+        String.as_str(delta_s),
+        String.as_str(tol_s),
+    )
+    Option.[String].Some(move msg)
+}
+
+// Checks whether haystack contains needle and returns a diff message on failure.
+pub fn diff_contains_str(haystack: Str, needle: Str) -> Option[String] needs Alloc {
+    if contains_str(haystack, needle) {
+        return Option.[String].None
+    }
+    let msg = String.fmt("substring mismatch: expected \"{}\" to contain \"{}\"", haystack, needle)
+    Option.[String].Some(move msg)
+}
+
+// Traps with a formatted diff when expected and actual strings differ.
+pub fn assert_eq_str(expected: Str, actual: Str) needs Alloc {
+    var failed = false
+    match diff_str(expected, actual) {
+        .Some(msg) => {
+            io.println(String.as_str(msg))
+            failed = true
+        },
+        .None => {},
+    }
+    assert(!failed)
+}
+
+// Traps with a formatted hex diff when expected and actual byte slices differ.
+pub fn assert_eq_bytes(expected: view [u8], actual: view [u8]) needs Alloc {
+    var failed = false
+    match diff_bytes(expected, actual) {
+        .Some(msg) => {
+            io.println(String.as_str(msg))
+            failed = true
+        },
+        .None => {},
+    }
+    assert(!failed)
+}
+
+// Traps with a formatted diff when expected and actual i64 values differ.
+pub fn assert_eq_i64(expected: i64, actual: i64) needs Alloc {
+    var failed = false
+    match diff_i64(expected, actual) {
+        .Some(msg) => {
+            io.println(String.as_str(msg))
+            failed = true
+        },
+        .None => {},
+    }
+    assert(!failed)
+}
+
+// Traps with a formatted diff when expected and actual u64 values differ.
+pub fn assert_eq_u64(expected: u64, actual: u64) needs Alloc {
+    var failed = false
+    match diff_u64(expected, actual) {
+        .Some(msg) => {
+            io.println(String.as_str(msg))
+            failed = true
+        },
+        .None => {},
+    }
+    assert(!failed)
+}
+
+// Traps with a formatted diff when actual is not within tol of expected.
+pub fn assert_near_f64(expected: f64, actual: f64, tol: f64) needs Alloc {
+    var failed = false
+    match diff_f64_near(expected, actual, tol) {
+        .Some(msg) => {
+            io.println(String.as_str(msg))
+            failed = true
+        },
+        .None => {},
+    }
+    assert(!failed)
+}
+
+// Traps with a formatted message when haystack does not contain needle.
+pub fn assert_contains_str(haystack: Str, needle: Str) needs Alloc {
+    var failed = false
+    match diff_contains_str(haystack, needle) {
+        .Some(msg) => {
+            io.println(String.as_str(msg))
+            failed = true
+        },
+        .None => {},
+    }
+    assert(!failed)
+}
+
+test "diff_str reports line column offset and length differences" {
+    match diff_str("hello\nworld", "hello\nworld") {
+        .Some(_) => assert(false),
+        .None => {},
+    }
+
+    match diff_str("alpha\nbeta\ngamma", "alpha\nbetX\ngamma") {
+        .Some(msg) => {
+            let s = String.as_str(msg)
+            assert(contains_str(s, "line 2, col 4"))
+            assert(contains_str(s, "byte offset 9"))
+            assert(contains_str(s, "expected: \"beta\""))
+            assert(contains_str(s, "actual:   \"betX\""))
+        },
+        .None => assert(false),
+    }
+
+    match diff_str("short", "short-extra") {
+        .Some(msg) => {
+            let s = String.as_str(msg)
+            assert(contains_str(s, "line 1, col 6"))
+            assert(contains_str(s, "expected len 5, actual len 11"))
+        },
+        .None => assert(false),
+    }
+}
+
+test "diff_bytes reports offset hex values and length mismatch" {
+    let a: [u8; 4] = [0x01u8, 0x23u8, 0xABu8, 0xCDu8]
+    let b: [u8; 4] = [0x01u8, 0x23u8, 0xEFu8, 0xCDu8]
+    let c: [u8; 2] = [0x01u8, 0x23u8]
+
+    match diff_bytes(Slice.as_view(a), Slice.as_view(a)) {
+        .Some(_) => assert(false),
+        .None => {},
+    }
+
+    match diff_bytes(Slice.as_view(a), Slice.as_view(b)) {
+        .Some(msg) => {
+            let s = String.as_str(msg)
+            assert(contains_str(s, "offset 2"))
+            assert(contains_str(s, "expected 0xab, actual 0xef"))
+            assert(contains_str(s, "expected len 4, actual len 4"))
+        },
+        .None => assert(false),
+    }
+
+    match diff_bytes(Slice.as_view(a), Slice.as_view(c)) {
+        .Some(msg) => {
+            let s = String.as_str(msg)
+            assert(contains_str(s, "offset 2"))
+            assert(contains_str(s, "expected 0xab, actual <end>"))
+            assert(contains_str(s, "expected len 4, actual len 2"))
+        },
+        .None => assert(false),
+    }
+}
+
+test "diff_i64 and diff_u64 handle boundaries without overflow" {
+    match diff_i64(-42i64, -42i64) {
+        .Some(_) => assert(false),
+        .None => {},
+    }
+    match diff_i64(-9223372036854775808i64, 9223372036854775807i64) {
+        .Some(msg) => {
+            let s = String.as_str(msg)
+            assert(contains_str(s, "diff +18446744073709551615"))
+        },
+        .None => assert(false),
+    }
+    match diff_i64(10i64, -5i64) {
+        .Some(msg) => {
+            let s = String.as_str(msg)
+            assert(contains_str(s, "diff -15"))
+        },
+        .None => assert(false),
+    }
+
+    match diff_u64(99u64, 99u64) {
+        .Some(_) => assert(false),
+        .None => {},
+    }
+    match diff_u64(100u64, 142u64) {
+        .Some(msg) => {
+            assert(contains_str(String.as_str(msg), "diff +42"))
+        },
+        .None => assert(false),
+    }
+    match diff_u64(18446744073709551615u64, 0u64) {
+        .Some(msg) => {
+            assert(contains_str(String.as_str(msg), "diff -18446744073709551615"))
+        },
+        .None => assert(false),
+    }
+}
+
+test "diff_f64_near handles tolerances NaN and infinities" {
+    let nan = bitcast.[f64](0x7FF8000000000000u64)
+    let pos_inf = bitcast.[f64](0x7FF0000000000000u64)
+    let neg_inf = bitcast.[f64](0xFFF0000000000000u64)
+
+    match diff_f64_near(3.14159, 3.14160, 0.001) {
+        .Some(_) => assert(false),
+        .None => {},
+    }
+    match diff_f64_near(1.0, 2.0, 0.5) {
+        .Some(msg) => assert(contains_str(String.as_str(msg), "delta")),
+        .None => assert(false),
+    }
+
+    // NaN never matches, even against NaN.
+    match diff_f64_near(nan, nan, 1.0) {
+        .Some(msg) => assert(contains_str(String.as_str(msg), "NaN")),
+        .None => assert(false),
+    }
+    match diff_f64_near(1.0, nan, 1.0) {
+        .Some(msg) => assert(contains_str(String.as_str(msg), "NaN")),
+        .None => assert(false),
+    }
+
+    // Matching signed infinities pass. Mismatched infinities fail.
+    match diff_f64_near(pos_inf, pos_inf, 0.0) {
+        .Some(_) => assert(false),
+        .None => {},
+    }
+    match diff_f64_near(neg_inf, neg_inf, 0.0) {
+        .Some(_) => assert(false),
+        .None => {},
+    }
+    match diff_f64_near(-0.0, 0.0, 0.0) {
+        .Some(_) => assert(false),
+        .None => {},
+    }
+    match diff_f64_near(pos_inf, neg_inf, 1000.0) {
+        .Some(msg) => assert(contains_str(String.as_str(msg), "infinity mismatch")),
+        .None => assert(false),
+    }
+    match diff_f64_near(pos_inf, 1.0, 1000.0) {
+        .Some(msg) => assert(contains_str(String.as_str(msg), "infinity mismatch")),
+        .None => assert(false),
+    }
+
+    // Negative, NaN, or infinite tolerance fails explicitly.
+    match diff_f64_near(1.0, 1.0, -0.1) {
+        .Some(msg) => assert(contains_str(String.as_str(msg), "invalid tolerance")),
+        .None => assert(false),
+    }
+    match diff_f64_near(1.0, 1.0, nan) {
+        .Some(msg) => assert(contains_str(String.as_str(msg), "invalid tolerance")),
+        .None => assert(false),
+    }
+    match diff_f64_near(1.0, 2.0, pos_inf) {
+        .Some(msg) => assert(contains_str(String.as_str(msg), "invalid tolerance")),
+        .None => assert(false),
+    }
+}
+
+fn is_valid_utf8(s: Str) -> bool {
+    let n = Slice.len(s)
+    var i: usize = 0usize
+    loop {
+        if i >= n {
+            break
+        }
+        let b = s[i]
+        if b < 0x80u8 {
+            i = i + 1usize
+        } else if (b & 0xE0u8) == 0xC0u8 {
+            if ((i + 1usize) >= n) or ((s[i + 1usize] & 0xC0u8) != 0x80u8) {
+                return false
+            }
+            i = i + 2usize
+        } else if (b & 0xF0u8) == 0xE0u8 {
+            if ((i + 2usize) >= n) or ((s[i + 1usize] & 0xC0u8) != 0x80u8) or ((s[i + 2usize] & 0xC0u8) != 0x80u8) {
+                return false
+            }
+            i = i + 3usize
+        } else if (b & 0xF8u8) == 0xF0u8 {
+            if ((i + 3usize) >= n) or ((s[i + 1usize] & 0xC0u8) != 0x80u8) or ((s[i + 2usize] & 0xC0u8) != 0x80u8) or ((s[i + 3usize] & 0xC0u8) != 0x80u8) {
+                return false
+            }
+            i = i + 4usize
+        } else {
+            return false
+        }
+    }
+    true
+}
+
+test "diff_str escapes CRLF and preserves UTF-8 boundaries on long lines" {
+    match diff_str("alpha\r\nbeta", "alpha\nbeta") {
+        .Some(msg) => {
+            let s = String.as_str(msg)
+            assert(contains_str(s, "expected: \"alpha\\r\""))
+            assert(contains_str(s, "actual:   \"alpha\""))
+        },
+        .None => assert(false),
+    }
+
+    // Build > 120-byte UTF-8 lines with 4-byte emoji sequences straddling window edges.
+    var exp_long = String.new()
+    var act_long = String.new()
+    String.push_str(inout exp_long, "a")
+    String.push_str(inout act_long, "a")
+    for _ in 0usize..15usize {
+        String.push_str(inout exp_long, "\xF0\x9F\x98\x80")
+        String.push_str(inout act_long, "\xF0\x9F\x98\x80")
+    }
+    String.push_str(inout exp_long, "X")
+    String.push_str(inout act_long, "Y")
+    for _ in 0usize..18usize {
+        String.push_str(inout exp_long, "\xF0\x9F\x98\x80")
+        String.push_str(inout act_long, "\xF0\x9F\x98\x80")
+    }
+
+    match diff_str(String.as_str(exp_long), String.as_str(act_long)) {
+        .Some(msg) => {
+            let s = String.as_str(msg)
+            assert(is_valid_utf8(s))
+            assert(contains_str(s, "X"))
+            assert(contains_str(s, "Y"))
+        },
+        .None => assert(false),
+    }
+}
+
+test "assert wrappers pass on matching inputs" {
+    assert_eq_str("stria", "stria")
+    let raw: [u8; 3] = [10u8, 20u8, 30u8]
+    assert_eq_bytes(Slice.as_view(raw), Slice.as_view(raw))
+    assert_eq_i64(-123456i64, -123456i64)
+    assert_eq_u64(987654u64, 987654u64)
+    assert_near_f64(2.5, 2.500001, 1.0e-4)
+    assert_contains_str("hello stria stdlib", "stria")
+
+    match diff_contains_str("hello world", "missing") {
+        .Some(msg) => assert(contains_str(String.as_str(msg), "missing")),
+        .None => assert(false),
+    }
+}

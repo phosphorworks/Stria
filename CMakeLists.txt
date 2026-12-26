@@ -89,6 +89,7 @@ if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING)
         tests/NativeOptimizerTest.cpp
         tests/CLibraryEmitTest.cpp
         tests/StdEventMathTest.cpp
+        tests/StdCliTestingTest.cpp
         tests/CliWorkflowTest.cpp
         tests/StdCoreFoundationsTest.cpp
     )
