@@ -1,0 +1,1055 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+module std/bigint
+
+const MAX_LIMBS: usize = 1048576usize
+
+pub enum BigIntError {
+    InvalidDigit,
+    EmptyInput,
+    DivisionByZero,
+    NegativeShift,
+    ShiftOverflow,
+}
+
+// Arbitrary-precision unsigned integer stored as normalized little-endian base-2^32 limbs.
+pub struct BigUint {
+    limbs: Vec[u32],
+}
+
+// Arbitrary-precision signed integer with canonical zero (neg is always false when mag is zero).
+pub struct BigInt {
+    neg: bool,
+    mag: BigUint,
+}
+
+fn normalize(inout a: BigUint) {
+    loop {
+        let n = Vec.len(a.limbs)
+        if n == 0usize {
+            break
+        }
+        if a.limbs[n - 1usize] != 0u32 {
+            break
+        }
+        let _ = Vec.pop(inout a.limbs)
+    }
+}
+
+fn clone_uint(in a: BigUint) -> BigUint needs Alloc {
+    let n = Vec.len(a.limbs)
+    var out = Vec.[u32].with_capacity(n)
+    Vec.extend_from_slice(inout out, Vec.as_slice(a.limbs))
+    BigUint.{ limbs: move out }
+}
+
+// Returns the unsigned integer 0.
+pub fn zero() -> BigUint {
+    BigUint.{ limbs: Vec.[u32].new() }
+}
+
+// Returns the unsigned integer 1.
+pub fn one() -> BigUint needs Alloc {
+    var limbs = Vec.[u32].with_capacity(1usize)
+    Vec.push(inout limbs, 1u32)
+    BigUint.{ limbs: move limbs }
+}
+
+// Constructs a BigUint from a 64-bit unsigned integer.
+pub fn from_u64(v: u64) -> BigUint needs Alloc {
+    if v == 0u64 {
+        return zero()
+    }
+    let lo = u32.trunc(v & 0xFFFFFFFFu64)
+    let hi = u32.trunc(v >> 32u64)
+    var limbs = Vec.[u32].with_capacity(2usize)
+    Vec.push(inout limbs, lo)
+    if hi != 0u32 {
+        Vec.push(inout limbs, hi)
+    }
+    BigUint.{ limbs: move limbs }
+}
+
+fn mul_add_u32_in_place(inout a: BigUint, mul_v: u32, add_v: u32) needs Alloc {
+    let m64 = u64.from(mul_v)
+    var carry = u64.from(add_v)
+    let n = Vec.len(a.limbs)
+    for i in 0usize..n {
+        let prod = (u64.from(a.limbs[i]) * m64) + carry
+        a.limbs[i] = u32.trunc(prod & 0xFFFFFFFFu64)
+        carry = prod >> 32u64
+    }
+    if carry != 0u64 {
+        Vec.push(inout a.limbs, u32.trunc(carry))
+    }
+    normalize(inout a)
+}
+
+fn div_rem_u32_in_place(inout a: BigUint, d: u32) -> u32 {
+    let d64 = u64.from(d)
+    var rem: u64 = 0u64
+    var i = Vec.len(a.limbs)
+    loop {
+        if i == 0usize {
+            break
+        }
+        i = i - 1usize
+        let cur = (rem << 32u64) | u64.from(a.limbs[i])
+        a.limbs[i] = u32.trunc(cur / d64)
+        rem = cur % d64
+    }
+    normalize(inout a)
+    u32.trunc(rem)
+}
+
+// Parses an unsigned base-10 integer string into a BigUint.
+pub fn from_str(s: Str) -> BigUint needs Alloc fails BigIntError {
+    let n = Slice.len(s)
+    if n == 0usize {
+        fail BigIntError.EmptyInput
+    }
+    var out = zero()
+    var chunk: u32 = 0u32
+    var chunk_pow: u32 = 1u32
+    for i in 0usize..n {
+        let ch = s[i]
+        if (ch < '0') or (ch > '9') {
+            fail BigIntError.InvalidDigit
+        }
+        chunk = (chunk * 10u32) + u32.from(ch - '0')
+        chunk_pow = chunk_pow * 10u32
+        if chunk_pow == 1000000000u32 {
+            mul_add_u32_in_place(inout out, chunk_pow, chunk)
+            chunk = 0u32
+            chunk_pow = 1u32
+        }
+    }
+    if chunk_pow > 1u32 {
+        mul_add_u32_in_place(inout out, chunk_pow, chunk)
+    }
+    move out
+}
+
+// Parses an unsigned hexadecimal string (with optional "0x" or "0X" prefix) into a BigUint.
+pub fn from_hex(s: Str) -> BigUint needs Alloc fails BigIntError {
+    let n = Slice.len(s)
+    var start: usize = 0usize
+    if (n >= 2usize) and (s[0usize] == '0') and ((s[1usize] == 'x') or (s[1usize] == 'X')) {
+        start = 2usize
+    }
+    if start >= n {
+        fail BigIntError.EmptyInput
+    }
+    let hex_len = n - start
+    var out = BigUint.{ limbs: Vec.[u32].with_capacity((hex_len + 7usize) / 8usize) }
+    var pos = n
+    loop {
+        if pos <= start {
+            break
+        }
+        var limb: u32 = 0u32
+        var shift: u32 = 0u32
+        var k: usize = 0usize
+        loop {
+            if (k >= 8usize) or (pos <= start) {
+                break
+            }
+            pos = pos - 1usize
+            let ch = s[pos]
+            var d: u32 = 0u32
+            if (ch >= '0') and (ch <= '9') {
+                d = u32.from(ch - '0')
+            } else if (ch >= 'a') and (ch <= 'f') {
+                d = u32.from(ch - 'a') + 10u32
+            } else if (ch >= 'A') and (ch <= 'F') {
+                d = u32.from(ch - 'A') + 10u32
+            } else {
+                fail BigIntError.InvalidDigit
+            }
+            limb = limb | (d << shift)
+            shift = shift + 4u32
+            k = k + 1usize
+        }
+        Vec.push(inout out.limbs, limb)
+    }
+    normalize(inout out)
+    move out
+}
+
+// Formats a BigUint as a base-10 decimal string.
+pub fn to_str(in a: BigUint) -> String needs Alloc {
+    if is_zero(a) {
+        return String.from_str("0")
+    }
+    var cur = clone_uint(a)
+    var chunks = Vec.[u32].new()
+    loop {
+        if is_zero(in cur) {
+            break
+        }
+        Vec.push(inout chunks, div_rem_u32_in_place(inout cur, 1000000000u32))
+    }
+    let ccount = Vec.len(chunks)
+    var out = Vec.[u8].with_capacity(ccount * 9usize)
+
+    // Top chunk without leading zeros.
+    var top = chunks[ccount - 1usize]
+    var top_buf: [u8; 10] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    var tlen: usize = 0usize
+    loop {
+        if top == 0u32 {
+            break
+        }
+        top_buf[tlen] = '0' + u8.trunc(top % 10u32)
+        top = top / 10u32
+        tlen = tlen + 1usize
+    }
+    var ti = tlen
+    loop {
+        if ti == 0usize {
+            break
+        }
+        ti = ti - 1usize
+        Vec.push(inout out, top_buf[ti])
+    }
+
+    // Remaining chunks formatted as exact 9-digit zero-padded groups.
+    var ci = ccount - 1usize
+    loop {
+        if ci == 0usize {
+            break
+        }
+        ci = ci - 1usize
+        var v = chunks[ci]
+        var grp: [u8; 9] = ['0', '0', '0', '0', '0', '0', '0', '0', '0']
+        var gi: usize = 9usize
+        loop {
+            if gi == 0usize {
+                break
+            }
+            gi = gi - 1usize
+            grp[gi] = '0' + u8.trunc(v % 10u32)
+            v = v / 10u32
+        }
+        for k in 0usize..9usize {
+            Vec.push(inout out, grp[k])
+        }
+    }
+    String.from_str(Vec.as_slice(out))
+}
+
+// Formats a BigUint as a lowercase hexadecimal string without a "0x" prefix.
+pub fn to_hex(in a: BigUint) -> String needs Alloc {
+    if is_zero(a) {
+        return String.from_str("0")
+    }
+    let hex: Str = "0123456789abcdef"
+    let n = Vec.len(a.limbs)
+    var out = Vec.[u8].with_capacity(n * 8usize)
+
+    let top = a.limbs[n - 1usize]
+    var started = false
+    var shift: i32 = 28
+    loop {
+        if shift < 0 {
+            break
+        }
+        let nib = usize.from((top >> u32.trunc(shift)) & 0xFu32)
+        if started or (nib != 0usize) {
+            started = true
+            Vec.push(inout out, hex[nib])
+        }
+        shift = shift - 4
+    }
+
+    var idx = n - 1usize
+    loop {
+        if idx == 0usize {
+            break
+        }
+        idx = idx - 1usize
+        let w = a.limbs[idx]
+        var s: i32 = 28
+        loop {
+            if s < 0 {
+                break
+            }
+            let nib = usize.from((w >> u32.trunc(s)) & 0xFu32)
+            Vec.push(inout out, hex[nib])
+            s = s - 4
+        }
+    }
+    String.from_str(Vec.as_slice(out))
+}
+
+// Returns true when a equals 0.
+pub fn is_zero(in a: BigUint) -> bool {
+    Vec.len(a.limbs) == 0usize
+}
+
+// Returns the minimum number of bits needed to represent a (0 for zero).
+pub fn bit_len(in a: BigUint) -> usize {
+    let n = Vec.len(a.limbs)
+    if n == 0usize {
+        return 0usize
+    }
+    var top = a.limbs[n - 1usize]
+    var bits: usize = 0usize
+    loop {
+        if top == 0u32 {
+            break
+        }
+        top = top >> 1u32
+        bits = bits + 1usize
+    }
+    ((n - 1usize) * 32usize) + bits
+}
+
+// Compares a and b, returning -1 when a < b, 0 when a == b, and 1 when a > b.
+pub fn cmp(in a: BigUint, in b: BigUint) -> i32 {
+    let na = Vec.len(a.limbs)
+    let nb = Vec.len(b.limbs)
+    if na < nb {
+        return -1
+    }
+    if na > nb {
+        return 1
+    }
+    var i = na
+    loop {
+        if i == 0usize {
+            break
+        }
+        i = i - 1usize
+        if a.limbs[i] < b.limbs[i] {
+            return -1
+        }
+        if a.limbs[i] > b.limbs[i] {
+            return 1
+        }
+    }
+    0
+}
+
+// Returns true when a and b represent the same unsigned integer.
+pub fn eq(in a: BigUint, in b: BigUint) -> bool {
+    cmp(a, b) == 0
+}
+
+// Adds two BigUint values and returns their exact sum.
+pub fn add(in a: BigUint, in b: BigUint) -> BigUint needs Alloc {
+    let na = Vec.len(a.limbs)
+    let nb = Vec.len(b.limbs)
+    let max_n = if na > nb { na } else { nb }
+    var out = Vec.[u32].with_capacity(max_n + 1usize)
+    var carry: u64 = 0u64
+    for i in 0usize..max_n {
+        let av = if i < na { u64.from(a.limbs[i]) } else { 0u64 }
+        let bv = if i < nb { u64.from(b.limbs[i]) } else { 0u64 }
+        let sum = av + bv + carry
+        Vec.push(inout out, u32.trunc(sum & 0xFFFFFFFFu64))
+        carry = sum >> 32u64
+    }
+    if carry != 0u64 {
+        Vec.push(inout out, u32.trunc(carry))
+    }
+    BigUint.{ limbs: move out }
+}
+
+fn sub_unchecked(in a: BigUint, in b: BigUint) -> BigUint needs Alloc {
+    let na = Vec.len(a.limbs)
+    let nb = Vec.len(b.limbs)
+    var out = Vec.[u32].with_capacity(na)
+    var borrow: u64 = 0u64
+    for i in 0usize..na {
+        let av = u64.from(a.limbs[i])
+        let bv = if i < nb { u64.from(b.limbs[i]) } else { 0u64 }
+        let sub = bv + borrow
+        if av >= sub {
+            Vec.push(inout out, u32.trunc(av - sub))
+            borrow = 0u64
+        } else {
+            Vec.push(inout out, u32.trunc((0x100000000u64 + av) - sub))
+            borrow = 1u64
+        }
+    }
+    var res = BigUint.{ limbs: move out }
+    normalize(inout res)
+    move res
+}
+
+fn sub_in_place(inout a: BigUint, in b: BigUint) {
+    let na = Vec.len(a.limbs)
+    let nb = Vec.len(b.limbs)
+    var borrow: u64 = 0u64
+    for i in 0usize..na {
+        let av = u64.from(a.limbs[i])
+        let bv = if i < nb { u64.from(b.limbs[i]) } else { 0u64 }
+        let sub = bv + borrow
+        if av >= sub {
+            a.limbs[i] = u32.trunc(av - sub)
+            borrow = 0u64
+        } else {
+            a.limbs[i] = u32.trunc((0x100000000u64 + av) - sub)
+            borrow = 1u64
+        }
+    }
+    normalize(inout a)
+}
+
+// Subtracts b from a, saturating at 0 when a < b.
+pub fn sub_sat(in a: BigUint, in b: BigUint) -> BigUint needs Alloc {
+    if cmp(a, b) <= 0 {
+        return zero()
+    }
+    sub_unchecked(a, b)
+}
+
+// Subtracts b from a, returning None when a < b.
+pub fn checked_sub(in a: BigUint, in b: BigUint) -> Option[BigUint] needs Alloc {
+    if cmp(a, b) < 0 {
+        return Option.[BigUint].None
+    }
+    Option.[BigUint].Some(sub_unchecked(a, b))
+}
+
+// Multiplies two BigUint values and returns their exact product.
+pub fn mul(in a: BigUint, in b: BigUint) -> BigUint needs Alloc {
+    let na = Vec.len(a.limbs)
+    let nb = Vec.len(b.limbs)
+    if (na == 0usize) or (nb == 0usize) {
+        return zero()
+    }
+    var limbs = Vec.[u32].new()
+    Vec.resize(inout limbs, na + nb, 0u32)
+    for i in 0usize..na {
+        let av = u64.from(a.limbs[i])
+        var carry: u64 = 0u64
+        for j in 0usize..nb {
+            let idx = i + j
+            let acc = u64.from(limbs[idx]) + (av * u64.from(b.limbs[j])) + carry
+            limbs[idx] = u32.trunc(acc & 0xFFFFFFFFu64)
+            carry = acc >> 32u64
+        }
+        var k = i + nb
+        loop {
+            if carry == 0u64 {
+                break
+            }
+            let sum = u64.from(limbs[k]) + carry
+            limbs[k] = u32.trunc(sum & 0xFFFFFFFFu64)
+            carry = sum >> 32u64
+            k = k + 1usize
+        }
+    }
+    var out = BigUint.{ limbs: move limbs }
+    normalize(inout out)
+    move out
+}
+
+fn shl1_or_bit_in_place(inout r: BigUint, low_bit: u32) needs Alloc {
+    let n = Vec.len(r.limbs)
+    var carry = low_bit
+    for i in 0usize..n {
+        let w = r.limbs[i]
+        r.limbs[i] = (w << 1u32) | carry
+        carry = w >> 31u32
+    }
+    if carry != 0u32 {
+        Vec.push(inout r.limbs, carry)
+    }
+}
+
+// Divides a by b, returning (quotient, remainder), or failing with DivisionByZero when b is 0.
+pub fn div_rem(in a: BigUint, in b: BigUint) -> (BigUint, BigUint) needs Alloc fails BigIntError {
+    if is_zero(b) {
+        fail BigIntError.DivisionByZero
+    }
+    let ord = cmp(a, b)
+    if ord < 0 {
+        return (zero(), clone_uint(a))
+    }
+    if ord == 0 {
+        return (one(), zero())
+    }
+    if Vec.len(b.limbs) == 1usize {
+        var q = clone_uint(a)
+        let r_u32 = div_rem_u32_in_place(inout q, b.limbs[0usize])
+        return (move q, from_u64(u64.from(r_u32)))
+    }
+
+    let na = Vec.len(a.limbs)
+    var q_limbs = Vec.[u32].new()
+    Vec.resize(inout q_limbs, na, 0u32)
+    var q = BigUint.{ limbs: move q_limbs }
+    var r = BigUint.{ limbs: Vec.[u32].with_capacity(Vec.len(b.limbs) + 1usize) }
+
+    var bit = bit_len(a)
+    loop {
+        if bit == 0usize {
+            break
+        }
+        bit = bit - 1usize
+        let a_bit = (a.limbs[bit / 32usize] >> u32.trunc(bit % 32usize)) & 1u32
+        shl1_or_bit_in_place(inout r, a_bit)
+        if cmp(in r, b) >= 0 {
+            sub_in_place(inout r, b)
+            let q_idx = bit / 32usize
+            let q_off = u32.trunc(bit % 32usize)
+            q.limbs[q_idx] = q.limbs[q_idx] | (1u32 << q_off)
+        }
+    }
+    normalize(inout q)
+    normalize(inout r)
+    (move q, move r)
+}
+
+// Shifts a left by bits positions, failing with NegativeShift when bits < 0 or ShiftOverflow on excessive size.
+pub fn shl(in a: BigUint, bits: i32) -> BigUint needs Alloc fails BigIntError {
+    if bits < 0 {
+        fail BigIntError.NegativeShift
+    }
+    if is_zero(a) or (bits == 0) {
+        return clone_uint(a)
+    }
+    let shift = usize.from(bits)
+    let word_shift = shift / 32usize
+    let bit_shift = u32.trunc(shift % 32usize)
+    let na = Vec.len(a.limbs)
+    let extra: usize = if bit_shift != 0u32 { 1usize } else { 0usize }
+    if (word_shift > MAX_LIMBS) or (na > MAX_LIMBS) or ((MAX_LIMBS - word_shift) < (na + extra)) {
+        fail BigIntError.ShiftOverflow
+    }
+    var out = Vec.[u32].with_capacity(na + word_shift + extra)
+    for _ in 0usize..word_shift {
+        Vec.push(inout out, 0u32)
+    }
+    if bit_shift == 0u32 {
+        Vec.extend_from_slice(inout out, Vec.as_slice(a.limbs))
+    } else {
+        var carry: u32 = 0u32
+        let inv = 32u32 - bit_shift
+        for i in 0usize..na {
+            let w = a.limbs[i]
+            Vec.push(inout out, (w << bit_shift) | carry)
+            carry = w >> inv
+        }
+        if carry != 0u32 {
+            Vec.push(inout out, carry)
+        }
+    }
+    var res = BigUint.{ limbs: move out }
+    normalize(inout res)
+    move res
+}
+
+// Shifts a right by bits positions, failing with NegativeShift when bits < 0.
+pub fn shr(in a: BigUint, bits: i32) -> BigUint needs Alloc fails BigIntError {
+    if bits < 0 {
+        fail BigIntError.NegativeShift
+    }
+    if is_zero(a) or (bits == 0) {
+        return clone_uint(a)
+    }
+    let shift = usize.from(bits)
+    let word_shift = shift / 32usize
+    let bit_shift = u32.trunc(shift % 32usize)
+    let na = Vec.len(a.limbs)
+    if word_shift >= na {
+        return zero()
+    }
+    let rem_len = na - word_shift
+    var out = Vec.[u32].with_capacity(rem_len)
+    if bit_shift == 0u32 {
+        for i in word_shift..na {
+            Vec.push(inout out, a.limbs[i])
+        }
+    } else {
+        let inv = 32u32 - bit_shift
+        for i in word_shift..na {
+            let lo = a.limbs[i] >> bit_shift
+            let hi = if (i + 1usize) < na { a.limbs[i + 1usize] << inv } else { 0u32 }
+            Vec.push(inout out, lo | hi)
+        }
+    }
+    var res = BigUint.{ limbs: move out }
+    normalize(inout res)
+    move res
+}
+
+// Computes the bitwise AND of a and b.
+pub fn bit_and(in a: BigUint, in b: BigUint) -> BigUint needs Alloc {
+    let na = Vec.len(a.limbs)
+    let nb = Vec.len(b.limbs)
+    let n = if na < nb { na } else { nb }
+    var out = Vec.[u32].with_capacity(n)
+    for i in 0usize..n {
+        Vec.push(inout out, a.limbs[i] & b.limbs[i])
+    }
+    var res = BigUint.{ limbs: move out }
+    normalize(inout res)
+    move res
+}
+
+// Computes the bitwise OR of a and b.
+pub fn bit_or(in a: BigUint, in b: BigUint) -> BigUint needs Alloc {
+    let na = Vec.len(a.limbs)
+    let nb = Vec.len(b.limbs)
+    let n = if na > nb { na } else { nb }
+    var out = Vec.[u32].with_capacity(n)
+    for i in 0usize..n {
+        let av = if i < na { a.limbs[i] } else { 0u32 }
+        let bv = if i < nb { b.limbs[i] } else { 0u32 }
+        Vec.push(inout out, av | bv)
+    }
+    var res = BigUint.{ limbs: move out }
+    normalize(inout res)
+    move res
+}
+
+// Computes the bitwise XOR of a and b.
+pub fn bit_xor(in a: BigUint, in b: BigUint) -> BigUint needs Alloc {
+    let na = Vec.len(a.limbs)
+    let nb = Vec.len(b.limbs)
+    let n = if na > nb { na } else { nb }
+    var out = Vec.[u32].with_capacity(n)
+    for i in 0usize..n {
+        let av = if i < na { a.limbs[i] } else { 0u32 }
+        let bv = if i < nb { b.limbs[i] } else { 0u32 }
+        Vec.push(inout out, av ^ bv)
+    }
+    var res = BigUint.{ limbs: move out }
+    normalize(inout res)
+    move res
+}
+
+// Raises base to the unsigned 32-bit power exp using square-and-multiply.
+pub fn pow(in base: BigUint, exp: u32) -> BigUint needs Alloc {
+    var res = one()
+    var cur = clone_uint(base)
+    var e = exp
+    loop {
+        if e == 0u32 {
+            break
+        }
+        if (e & 1u32) != 0u32 {
+            let next_res = mul(in res, in cur)
+            res = move next_res
+        }
+        e = e >> 1u32
+        if e != 0u32 {
+            let next_cur = mul(in cur, in cur)
+            cur = move next_cur
+        }
+    }
+    move res
+}
+
+// Computes the greatest common divisor of a and b using the Euclidean algorithm.
+pub fn gcd(in a: BigUint, in b: BigUint) -> BigUint needs Alloc {
+    var x = clone_uint(a)
+    var y = clone_uint(b)
+    loop {
+        if is_zero(in y) {
+            break
+        }
+        let (_, r) = div_rem(in x, in y) catch |_| (zero(), zero())
+        x = move y
+        y = move r
+    }
+    move x
+}
+
+// Computes (base^exp) mod modulus using square-and-multiply, failing with DivisionByZero when modulus is 0.
+pub fn mod_pow(in base: BigUint, in exp: BigUint, in modulus: BigUint) -> BigUint needs Alloc fails BigIntError {
+    if is_zero(modulus) {
+        fail BigIntError.DivisionByZero
+    }
+    if (Vec.len(modulus.limbs) == 1usize) and (modulus.limbs[0usize] == 1u32) {
+        return zero()
+    }
+    let (_, bmod) = div_rem(base, modulus)?
+    var cur = move bmod
+    var res = one()
+    let ebits = bit_len(exp)
+    for bit in 0usize..ebits {
+        let w = exp.limbs[bit / 32usize]
+        if ((w >> u32.trunc(bit % 32usize)) & 1u32) != 0u32 {
+            let prod = mul(in res, in cur)
+            let (_, next_res) = div_rem(in prod, modulus)?
+            res = move next_res
+        }
+        if (bit + 1usize) < ebits {
+            let sq = mul(in cur, in cur)
+            let (_, next_cur) = div_rem(in sq, modulus)?
+            cur = move next_cur
+        }
+    }
+    move res
+}
+
+fn make_signed(neg: bool, move mag: BigUint) -> BigInt {
+    let is_z = is_zero(in mag)
+    BigInt.{ neg: if is_z { false } else { neg }, mag: move mag }
+}
+
+// Returns the signed integer 0.
+pub fn i_zero() -> BigInt {
+    BigInt.{ neg: false, mag: zero() }
+}
+
+// Constructs a BigInt from a signed 64-bit integer.
+pub fn i_from_i64(v: i64) -> BigInt needs Alloc {
+    if v >= 0i64 {
+        return make_signed(false, from_u64(u64.from(v)))
+    }
+    let mag_u64: u64 = 0u64 -% u64.trunc(v)
+    make_signed(true, from_u64(mag_u64))
+}
+
+// Parses a signed base-10 integer string into a BigInt, canonicalizing -0 to 0.
+pub fn i_from_str(s: Str) -> BigInt needs Alloc fails BigIntError {
+    let n = Slice.len(s)
+    if n == 0usize {
+        fail BigIntError.EmptyInput
+    }
+    var neg = false
+    var start: usize = 0usize
+    if s[0usize] == '-' {
+        neg = true
+        start = 1usize
+    } else if s[0usize] == '+' {
+        start = 1usize
+    }
+    if start >= n {
+        fail BigIntError.EmptyInput
+    }
+    let mag = from_str(Slice.sub(s, start, n))?
+    make_signed(neg, move mag)
+}
+
+// Formats a BigInt as a signed base-10 decimal string.
+pub fn i_to_str(in a: BigInt) -> String needs Alloc {
+    let mag_s = to_str(in a.mag)
+    if a.neg and (!is_zero(in a.mag)) {
+        var out = String.with_capacity(String.len(mag_s) + 1usize)
+        String.push_str(inout out, "-")
+        String.push_str(inout out, String.as_str(mag_s))
+        return move out
+    }
+    move mag_s
+}
+
+// Returns true when a equals 0.
+pub fn i_is_zero(in a: BigInt) -> bool {
+    is_zero(in a.mag)
+}
+
+// Returns true when a is strictly negative.
+pub fn i_is_neg(in a: BigInt) -> bool {
+    a.neg and (!is_zero(in a.mag))
+}
+
+// Returns -a, keeping 0 non-negative.
+pub fn i_neg(in a: BigInt) -> BigInt needs Alloc {
+    make_signed(!a.neg, clone_uint(in a.mag))
+}
+
+// Returns |a|.
+pub fn i_abs(in a: BigInt) -> BigInt needs Alloc {
+    make_signed(false, clone_uint(in a.mag))
+}
+
+// Compares signed BigInt values a and b, returning -1, 0, or 1.
+pub fn i_cmp(in a: BigInt, in b: BigInt) -> i32 {
+    let an = i_is_neg(a)
+    let bn = i_is_neg(b)
+    if an and (!bn) {
+        return -1
+    }
+    if (!an) and bn {
+        return 1
+    }
+    let ord = cmp(in a.mag, in b.mag)
+    if an {
+        -ord
+    } else {
+        ord
+    }
+}
+
+// Returns true when signed BigInt values a and b are equal.
+pub fn i_eq(in a: BigInt, in b: BigInt) -> bool {
+    i_cmp(a, b) == 0
+}
+
+fn add_signed_parts(a_neg: bool, in a_mag: BigUint, b_neg: bool, in b_mag: BigUint) -> BigInt needs Alloc {
+    if a_neg == b_neg {
+        return make_signed(a_neg, add(a_mag, b_mag))
+    }
+    let ord = cmp(a_mag, b_mag)
+    if ord == 0 {
+        return i_zero()
+    }
+    if ord > 0 {
+        return make_signed(a_neg, sub_unchecked(a_mag, b_mag))
+    }
+    make_signed(b_neg, sub_unchecked(b_mag, a_mag))
+}
+
+// Adds two signed BigInt values.
+pub fn i_add(in a: BigInt, in b: BigInt) -> BigInt needs Alloc {
+    add_signed_parts(a.neg, in a.mag, b.neg, in b.mag)
+}
+
+// Subtracts signed BigInt b from a.
+pub fn i_sub(in a: BigInt, in b: BigInt) -> BigInt needs Alloc {
+    add_signed_parts(a.neg, in a.mag, !b.neg, in b.mag)
+}
+
+// Multiplies two signed BigInt values.
+pub fn i_mul(in a: BigInt, in b: BigInt) -> BigInt needs Alloc {
+    make_signed(a.neg != b.neg, mul(in a.mag, in b.mag))
+}
+
+// Divides signed BigInt a by b using truncation toward zero, returning (quotient, remainder).
+pub fn i_div_rem(in a: BigInt, in b: BigInt) -> (BigInt, BigInt) needs Alloc fails BigIntError {
+    let (q_mag, r_mag) = div_rem(in a.mag, in b.mag)?
+    let q = make_signed(a.neg != b.neg, move q_mag)
+    let r = make_signed(a.neg, move r_mag)
+    (move q, move r)
+}
+
+test "bigint 256-bit arithmetic shifts bitwise gcd rsa mod_pow signed ops and errors" {
+    // 2^128 decimal and hexadecimal round-trip.
+    let one_u = one()
+    let pow128 = shl(in one_u, 128) catch |_| {
+        assert(false)
+        zero()
+    }
+    assert(bit_len(in pow128) == 129usize)
+    let dec128 = to_str(in pow128)
+    let hex128 = to_hex(in pow128)
+    assert(String.as_str(dec128) == "340282366920938463463374607431768211456")
+    assert(String.as_str(hex128) == "100000000000000000000000000000000")
+
+    let back_dec = from_str(String.as_str(dec128)) catch |_| {
+        assert(false)
+        zero()
+    }
+    let back_hex = from_hex("0x100000000000000000000000000000000") catch |_| {
+        assert(false)
+        zero()
+    }
+    assert(eq(in pow128, in back_dec))
+    assert(eq(in pow128, in back_hex))
+
+    // 256-bit multiplication, division identity a == q * b + r, and shifts.
+    let two = from_u64(2u64)
+    let p256 = pow(in two, 256u32)
+    let shifted_back = shr(in p256, 128) catch |_| {
+        assert(false)
+        zero()
+    }
+    assert(eq(in shifted_back, in pow128))
+
+    let big_a = from_hex("0xdeadbeefcafebabe0123456789abcdef112233445566778899aabbccddeeff01") catch |_| {
+        assert(false)
+        zero()
+    }
+    let big_b = from_hex("0x123456789abcdef0fedcba9876543211") catch |_| {
+        assert(false)
+        zero()
+    }
+    let (q, r) = div_rem(in big_a, in big_b) catch |_| {
+        assert(false)
+        (zero(), zero())
+    }
+    assert(cmp(in r, in big_b) < 0)
+    let qb = mul(in q, in big_b)
+    let recon = add(in qb, in r)
+    assert(eq(in recon, in big_a))
+
+    // Bitwise and checked/saturating subtraction.
+    let x = from_hex("0xFF00FF00FF00FF00") catch |_| {
+        assert(false)
+        zero()
+    }
+    let y = from_hex("0x0FF00FF00FF00FF0") catch |_| {
+        assert(false)
+        zero()
+    }
+    let x_and = bit_and(in x, in y)
+    let x_or = bit_or(in x, in y)
+    let x_xor = bit_xor(in x, in y)
+    let s_and = to_hex(in x_and)
+    let s_or = to_hex(in x_or)
+    let s_xor = to_hex(in x_xor)
+    assert(String.as_str(s_and) == "f000f000f000f00")
+    assert(String.as_str(s_or) == "fff0fff0fff0fff0")
+    assert(String.as_str(s_xor) == "f0f0f0f0f0f0f0f0")
+    let sat = sub_sat(in y, in x)
+    assert(is_zero(in sat))
+    match checked_sub(in y, in x) {
+        .Some(_) => assert(false),
+        .None => {},
+    }
+
+    // GCD check.
+    let g1 = from_str("107100000000000000000000000000000") catch |_| {
+        assert(false)
+        zero()
+    }
+    let g2 = from_str("46200000000000000000000000000000") catch |_| {
+        assert(false)
+        zero()
+    }
+    let g = gcd(in g1, in g2)
+    let gs = to_str(in g)
+    assert(String.as_str(gs) == "2100000000000000000000000000000")
+
+    // RSA-style 128-bit modular exponentiation round-trip.
+    let rsa_n = from_str("340282366920938460843936948965011886881") catch |_| {
+        assert(false)
+        zero()
+    }
+    let rsa_e = from_u64(65537u64)
+    let rsa_d = from_str("196442361873243903843228745541797845217") catch |_| {
+        assert(false)
+        zero()
+    }
+    let rsa_msg = from_hex("0x123456789abcdef0fedcba9876543210") catch |_| {
+        assert(false)
+        zero()
+    }
+    let rsa_ct = mod_pow(in rsa_msg, in rsa_e, in rsa_n) catch |_| {
+        assert(false)
+        zero()
+    }
+    let rsa_ct_hex = to_hex(in rsa_ct)
+    assert(String.as_str(rsa_ct_hex) == "9e32160a33814cac35096026303ce73")
+    let rsa_pt = mod_pow(in rsa_ct, in rsa_d, in rsa_n) catch |_| {
+        assert(false)
+        zero()
+    }
+    assert(eq(in rsa_pt, in rsa_msg))
+
+    // Signed BigInt combinations across all 4 sign pairs and canonical -0.
+    let neg_zero = i_from_str("-0") catch |_| {
+        assert(false)
+        i_from_i64(1i64)
+    }
+    assert(i_is_zero(in neg_zero))
+    assert(!i_is_neg(in neg_zero))
+    let nz_s = i_to_str(in neg_zero)
+    assert(String.as_str(nz_s) == "0")
+
+    let imin = i_from_i64(-9223372036854775808i64)
+    let imin_s = i_to_str(in imin)
+    assert(String.as_str(imin_s) == "-9223372036854775808")
+
+    let p7 = i_from_i64(7i64)
+    let n7 = i_from_i64(-7i64)
+    let p3 = i_from_i64(3i64)
+    let n3 = i_from_i64(-3i64)
+
+    let a_pp = i_add(in p7, in p3)
+    let a_pn = i_add(in p7, in n3)
+    let a_np = i_add(in n7, in p3)
+    let a_nn = i_add(in n7, in n3)
+    let s_nn = i_sub(in n7, in n3)
+    let m_nn = i_mul(in n7, in n3)
+    let m_np = i_mul(in n7, in p3)
+    let s_pp = i_to_str(in a_pp)
+    let s_pn = i_to_str(in a_pn)
+    let s_np = i_to_str(in a_np)
+    let s_nn_add = i_to_str(in a_nn)
+    let s_nn_sub = i_to_str(in s_nn)
+    let s_m_nn = i_to_str(in m_nn)
+    let s_m_np = i_to_str(in m_np)
+    assert(String.as_str(s_pp) == "10")
+    assert(String.as_str(s_pn) == "4")
+    assert(String.as_str(s_np) == "-4")
+    assert(String.as_str(s_nn_add) == "-10")
+    assert(String.as_str(s_nn_sub) == "-4")
+    assert(String.as_str(s_m_nn) == "21")
+    assert(String.as_str(s_m_np) == "-21")
+
+    let (iq1, ir1) = i_div_rem(in n7, in p3) catch |_| {
+        assert(false)
+        (i_zero(), i_zero())
+    }
+    let sq1 = i_to_str(in iq1)
+    let sr1 = i_to_str(in ir1)
+    assert(String.as_str(sq1) == "-2")
+    assert(String.as_str(sr1) == "-1")
+    let (iq2, ir2) = i_div_rem(in p7, in n3) catch |_| {
+        assert(false)
+        (i_zero(), i_zero())
+    }
+    let sq2 = i_to_str(in iq2)
+    let sr2 = i_to_str(in ir2)
+    assert(String.as_str(sq2) == "-2")
+    assert(String.as_str(sr2) == "1")
+    let (iq3, ir3) = i_div_rem(in n7, in n3) catch |_| {
+        assert(false)
+        (i_zero(), i_zero())
+    }
+    let sq3 = i_to_str(in iq3)
+    let sr3 = i_to_str(in ir3)
+    assert(String.as_str(sq3) == "2")
+    assert(String.as_str(sr3) == "-1")
+
+    // Verifies DivisionByZero, InvalidDigit, EmptyInput, NegativeShift, and ShiftOverflow errors.
+    let zero_u = zero()
+    var saw_div0 = false
+    let _ = div_rem(in one_u, in zero_u) catch |e| {
+        match e {
+            .DivisionByZero => { saw_div0 = true },
+            _ => {},
+        }
+        (zero(), zero())
+    }
+    assert(saw_div0)
+
+    var saw_bad_dig = false
+    let _ = from_str("12x3") catch |e| {
+        match e {
+            .InvalidDigit => { saw_bad_dig = true },
+            _ => {},
+        }
+        zero()
+    }
+    assert(saw_bad_dig)
+
+    var saw_empty = false
+    let _ = i_from_str("-") catch |e| {
+        match e {
+            .EmptyInput => { saw_empty = true },
+            _ => {},
+        }
+        i_zero()
+    }
+    assert(saw_empty)
+
+    var saw_neg_sh = false
+    let _ = shl(in one_u, -1) catch |e| {
+        match e {
+            .NegativeShift => { saw_neg_sh = true },
+            _ => {},
+        }
+        zero()
+    }
+    assert(saw_neg_sh)
+
+    var saw_ovf_sh = false
+    let _ = shl(in one_u, 2147483647) catch |e| {
+        match e {
+            .ShiftOverflow => { saw_ovf_sh = true },
+            _ => {},
+        }
+        zero()
+    }
+    assert(saw_ovf_sh)
+}

@@ -1,0 +1,2076 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+module std/toml
+
+import std/fmt as fmt
+import std/json/doc as jdoc
+import std/json/format as jfmt
+import std/text/parse as tparse
+import std/text/utf8 as utf8
+
+pub const TOML_NONE: u32 = 0xFFFFFFFFu32
+
+const MAX_DEPTH: usize = 128usize
+
+const TBL_IMPLICIT: u8 = 0u8
+const TBL_EXPLICIT: u8 = 1u8
+const TBL_INLINE: u8 = 2u8
+const TBL_DOTTED: u8 = 3u8
+
+pub enum ValKind {
+    Bool,
+    Int,
+    Float,
+    String,
+    Array,
+    Table,
+}
+
+pub enum TomlError {
+    UnexpectedEof,
+    UnexpectedToken,
+    InvalidKey,
+    InvalidString,
+    InvalidEscape,
+    InvalidNumber,
+    DuplicateKey,
+    TableRedefinition,
+    MaxDepthExceeded,
+    CapacityExceeded,
+    InvalidUtf8,
+}
+
+@flat
+struct TomlNode {
+    kind: ValKind,
+    bool_val: bool,
+    int_val: i64,
+    float_val: f64,
+    str_off: usize,
+    str_len: usize,
+    head: u32,
+    tail: u32,
+    count: usize,
+    table_state: u8,
+    arr_is_aot: bool,
+}
+
+@flat
+struct TomlArrayItem {
+    val: u32,
+    next: u32,
+}
+
+@flat
+struct TomlTableEntry {
+    key_off: usize,
+    key_len: usize,
+    val: u32,
+    next: u32,
+}
+
+@flat
+struct KeySeg {
+    off: usize,
+    len: usize,
+}
+
+@flat
+struct Utf8Scratch4 {
+    bytes: [u8; 4],
+}
+
+@flat
+struct NumScratch32 {
+    bytes: [u8; 32],
+}
+
+pub struct TomlDoc {
+    nodes: Vec[TomlNode],
+    strings: Vec[u8],
+    array_items: Vec[TomlArrayItem],
+    table_entries: Vec[TomlTableEntry],
+    root: u32,
+}
+
+fn doc_new() -> TomlDoc needs Alloc {
+    var doc = TomlDoc.{
+        nodes: Vec.[TomlNode].new(),
+        strings: Vec.[u8].new(),
+        array_items: Vec.[TomlArrayItem].new(),
+        table_entries: Vec.[TomlTableEntry].new(),
+        root: TOML_NONE,
+    }
+    Vec.push(inout doc.nodes, TomlNode.{
+        kind: ValKind.Table,
+        bool_val: false,
+        int_val: 0i64,
+        float_val: 0.0,
+        str_off: 0usize,
+        str_len: 0usize,
+        head: TOML_NONE,
+        tail: TOML_NONE,
+        count: 0usize,
+        table_state: TBL_EXPLICIT,
+        arr_is_aot: false,
+    })
+    doc.root = 0u32
+    move doc
+}
+
+fn push_node(inout doc: TomlDoc, node: TomlNode) -> u32 needs Alloc fails TomlError {
+    let n = Vec.len(doc.nodes)
+    if n >= usize.from(TOML_NONE) {
+        fail TomlError.CapacityExceeded
+    }
+    let id = u32.trunc(n)
+    Vec.push(inout doc.nodes, node)
+    id
+}
+
+fn store_bytes(inout doc: TomlDoc, s: Str) -> (usize, usize) needs Alloc {
+    let off = Vec.len(doc.strings)
+    let len = Slice.len(s)
+    Vec.extend_from_slice(inout doc.strings, s)
+    (off, len)
+}
+
+fn add_bool(inout doc: TomlDoc, v: bool) -> u32 needs Alloc fails TomlError {
+    push_node(inout doc, TomlNode.{
+        kind: ValKind.Bool,
+        bool_val: v,
+        int_val: 0i64,
+        float_val: 0.0,
+        str_off: 0usize,
+        str_len: 0usize,
+        head: TOML_NONE,
+        tail: TOML_NONE,
+        count: 0usize,
+        table_state: 0u8,
+        arr_is_aot: false,
+    })?
+}
+
+fn add_int(inout doc: TomlDoc, v: i64) -> u32 needs Alloc fails TomlError {
+    push_node(inout doc, TomlNode.{
+        kind: ValKind.Int,
+        bool_val: false,
+        int_val: v,
+        float_val: 0.0,
+        str_off: 0usize,
+        str_len: 0usize,
+        head: TOML_NONE,
+        tail: TOML_NONE,
+        count: 0usize,
+        table_state: 0u8,
+        arr_is_aot: false,
+    })?
+}
+
+fn add_float(inout doc: TomlDoc, v: f64) -> u32 needs Alloc fails TomlError {
+    push_node(inout doc, TomlNode.{
+        kind: ValKind.Float,
+        bool_val: false,
+        int_val: 0i64,
+        float_val: v,
+        str_off: 0usize,
+        str_len: 0usize,
+        head: TOML_NONE,
+        tail: TOML_NONE,
+        count: 0usize,
+        table_state: 0u8,
+        arr_is_aot: false,
+    })?
+}
+
+fn add_string(inout doc: TomlDoc, s: Str) -> u32 needs Alloc fails TomlError {
+    let loc = store_bytes(inout doc, s)
+    push_node(inout doc, TomlNode.{
+        kind: ValKind.String,
+        bool_val: false,
+        int_val: 0i64,
+        float_val: 0.0,
+        str_off: loc.0,
+        str_len: loc.1,
+        head: TOML_NONE,
+        tail: TOML_NONE,
+        count: 0usize,
+        table_state: 0u8,
+        arr_is_aot: false,
+    })?
+}
+
+fn add_array(inout doc: TomlDoc, is_aot: bool) -> u32 needs Alloc fails TomlError {
+    push_node(inout doc, TomlNode.{
+        kind: ValKind.Array,
+        bool_val: false,
+        int_val: 0i64,
+        float_val: 0.0,
+        str_off: 0usize,
+        str_len: 0usize,
+        head: TOML_NONE,
+        tail: TOML_NONE,
+        count: 0usize,
+        table_state: 0u8,
+        arr_is_aot: is_aot,
+    })?
+}
+
+fn add_table(inout doc: TomlDoc, state: u8) -> u32 needs Alloc fails TomlError {
+    push_node(inout doc, TomlNode.{
+        kind: ValKind.Table,
+        bool_val: false,
+        int_val: 0i64,
+        float_val: 0.0,
+        str_off: 0usize,
+        str_len: 0usize,
+        head: TOML_NONE,
+        tail: TOML_NONE,
+        count: 0usize,
+        table_state: state,
+        arr_is_aot: false,
+    })?
+}
+
+fn array_push(inout doc: TomlDoc, arr_id: u32, elem_id: u32) needs Alloc fails TomlError {
+    let n_items = Vec.len(doc.array_items)
+    if n_items >= usize.from(TOML_NONE) {
+        fail TomlError.CapacityExceeded
+    }
+    let idx = usize.from(arr_id)
+    let item_idx = u32.trunc(n_items)
+    Vec.push(inout doc.array_items, TomlArrayItem.{ val: elem_id, next: TOML_NONE })
+    let prev_tail = doc.nodes[idx].tail
+    if prev_tail == TOML_NONE {
+        doc.nodes[idx].head = item_idx
+    } else {
+        doc.array_items[usize.from(prev_tail)].next = item_idx
+    }
+    doc.nodes[idx].tail = item_idx
+    doc.nodes[idx].count = doc.nodes[idx].count + 1usize
+}
+
+fn entry_key_slice(in doc: TomlDoc, entry: TomlTableEntry) -> Str {
+    Slice.sub(Vec.as_slice(doc.strings), entry.key_off, entry.key_off + entry.key_len)
+}
+
+fn table_insert_new(inout doc: TomlDoc, table_id: u32, key: Str, val_id: u32) needs Alloc fails TomlError {
+    match get_key(doc, table_id, key) {
+        .Some(_) => {
+            fail TomlError.DuplicateKey
+        }
+        .None => {}
+    }
+    let n_entries = Vec.len(doc.table_entries)
+    if n_entries >= usize.from(TOML_NONE) {
+        fail TomlError.CapacityExceeded
+    }
+    let idx = usize.from(table_id)
+    let loc = store_bytes(inout doc, key)
+    let entry_idx = u32.trunc(n_entries)
+    Vec.push(inout doc.table_entries, TomlTableEntry.{
+        key_off: loc.0,
+        key_len: loc.1,
+        val: val_id,
+        next: TOML_NONE,
+    })
+    let prev_tail = doc.nodes[idx].tail
+    if prev_tail == TOML_NONE {
+        doc.nodes[idx].head = entry_idx
+    } else {
+        doc.table_entries[usize.from(prev_tail)].next = entry_idx
+    }
+    doc.nodes[idx].tail = entry_idx
+    doc.nodes[idx].count = doc.nodes[idx].count + 1usize
+}
+
+// Returns the root table node identifier of doc.
+pub fn root(in doc: TomlDoc) -> u32 {
+    doc.root
+}
+
+// Returns the ValKind of node id.
+pub fn kind(in doc: TomlDoc, id: u32) -> ValKind {
+    doc.nodes[usize.from(id)].kind
+}
+
+// Looks up key in table node table_id and returns its value node identifier, or None.
+pub fn get_key(in doc: TomlDoc, table_id: u32, key: Str) -> Option[u32] {
+    let idx = usize.from(table_id)
+    if (idx >= Vec.len(doc.nodes)) or (doc.nodes[idx].kind != ValKind.Table) {
+        return Option.[u32].None
+    }
+    var cur = doc.nodes[idx].head
+    loop {
+        if cur == TOML_NONE {
+            return Option.[u32].None
+        }
+        let entry = doc.table_entries[usize.from(cur)]
+        if entry_key_slice(doc, entry) == key {
+            return Option.[u32].Some(entry.val)
+        }
+        cur = entry.next
+    }
+}
+
+// Looks up a dot-separated key path starting from the root table of doc.
+pub fn get_path(in doc: TomlDoc, path: Str) -> Option[u32] {
+    let n = Slice.len(path)
+    if (n == 0usize) or (doc.root == TOML_NONE) {
+        return Option.[u32].None
+    }
+    var cur = doc.root
+    var start: usize = 0usize
+    loop {
+        var end = start
+        loop {
+            if (end >= n) or (path[end] == '.') {
+                break
+            }
+            end = end + 1usize
+        }
+        let seg = Slice.sub(path, start, end)
+        match get_key(doc, cur, seg) {
+            .Some(next_id) => {
+                cur = next_id
+            }
+            .None => {
+                return Option.[u32].None
+            }
+        }
+        if end >= n {
+            return Option.[u32].Some(cur)
+        }
+        start = end + 1usize
+    }
+}
+
+// Extracts the boolean value of node id, or None when id is not a Bool.
+pub fn as_bool(in doc: TomlDoc, id: u32) -> Option[bool] {
+    let idx = usize.from(id)
+    if (idx >= Vec.len(doc.nodes)) or (doc.nodes[idx].kind != ValKind.Bool) {
+        return Option.[bool].None
+    }
+    Option.[bool].Some(doc.nodes[idx].bool_val)
+}
+
+// Extracts the signed 64-bit integer value of node id, or None when id is not an Int.
+pub fn as_i64(in doc: TomlDoc, id: u32) -> Option[i64] {
+    let idx = usize.from(id)
+    if (idx >= Vec.len(doc.nodes)) or (doc.nodes[idx].kind != ValKind.Int) {
+        return Option.[i64].None
+    }
+    Option.[i64].Some(doc.nodes[idx].int_val)
+}
+
+// Extracts the 64-bit floating-point value of node id, or None when id is not a Float.
+pub fn as_f64(in doc: TomlDoc, id: u32) -> Option[f64] {
+    let idx = usize.from(id)
+    if (idx >= Vec.len(doc.nodes)) or (doc.nodes[idx].kind != ValKind.Float) {
+        return Option.[f64].None
+    }
+    Option.[f64].Some(doc.nodes[idx].float_val)
+}
+
+// Borrows the UTF-8 string value of node id, or None when id is not a String.
+pub fn as_str(in doc: TomlDoc, id: u32) -> Option[Str] {
+    let idx = usize.from(id)
+    if (idx >= Vec.len(doc.nodes)) or (doc.nodes[idx].kind != ValKind.String) {
+        return Option.[Str].None
+    }
+    let off = doc.nodes[idx].str_off
+    let len = doc.nodes[idx].str_len
+    Option.[Str].Some(Slice.sub(Vec.as_slice(doc.strings), off, off + len))
+}
+
+// Returns the element count of array node arr_id.
+pub fn array_len(in doc: TomlDoc, arr_id: u32) -> usize {
+    let idx = usize.from(arr_id)
+    if (idx >= Vec.len(doc.nodes)) or (doc.nodes[idx].kind != ValKind.Array) {
+        return 0usize
+    }
+    doc.nodes[idx].count
+}
+
+// Returns the node identifier at index elem_idx of array node arr_id, or None.
+pub fn array_get(in doc: TomlDoc, arr_id: u32, elem_idx: usize) -> Option[u32] {
+    let idx = usize.from(arr_id)
+    if (idx >= Vec.len(doc.nodes)) or (doc.nodes[idx].kind != ValKind.Array) {
+        return Option.[u32].None
+    }
+    if elem_idx >= doc.nodes[idx].count {
+        return Option.[u32].None
+    }
+    var cur = doc.nodes[idx].head
+    var pos: usize = 0usize
+    loop {
+        if cur == TOML_NONE {
+            return Option.[u32].None
+        }
+        if pos == elem_idx {
+            return Option.[u32].Some(doc.array_items[usize.from(cur)].val)
+        }
+        cur = doc.array_items[usize.from(cur)].next
+        pos = pos + 1usize
+    }
+}
+
+// Returns the number of key-value entries in table node table_id.
+pub fn table_len(in doc: TomlDoc, table_id: u32) -> usize {
+    let idx = usize.from(table_id)
+    if (idx >= Vec.len(doc.nodes)) or (doc.nodes[idx].kind != ValKind.Table) {
+        return 0usize
+    }
+    doc.nodes[idx].count
+}
+
+// Returns the key string at entry index idx of table node table_id, or None.
+pub fn table_key_at(in doc: TomlDoc, table_id: u32, idx: usize) -> Option[Str] {
+    let tidx = usize.from(table_id)
+    if (tidx >= Vec.len(doc.nodes)) or (doc.nodes[tidx].kind != ValKind.Table) {
+        return Option.[Str].None
+    }
+    if idx >= doc.nodes[tidx].count {
+        return Option.[Str].None
+    }
+    var cur = doc.nodes[tidx].head
+    var pos: usize = 0usize
+    loop {
+        if cur == TOML_NONE {
+            return Option.[Str].None
+        }
+        if pos == idx {
+            return Option.[Str].Some(entry_key_slice(doc, doc.table_entries[usize.from(cur)]))
+        }
+        cur = doc.table_entries[usize.from(cur)].next
+        pos = pos + 1usize
+    }
+}
+
+// Returns the value node identifier at entry index idx of table node table_id, or None.
+pub fn table_val_at(in doc: TomlDoc, table_id: u32, idx: usize) -> Option[u32] {
+    let tidx = usize.from(table_id)
+    if (tidx >= Vec.len(doc.nodes)) or (doc.nodes[tidx].kind != ValKind.Table) {
+        return Option.[u32].None
+    }
+    if idx >= doc.nodes[tidx].count {
+        return Option.[u32].None
+    }
+    var cur = doc.nodes[tidx].head
+    var pos: usize = 0usize
+    loop {
+        if cur == TOML_NONE {
+            return Option.[u32].None
+        }
+        if pos == idx {
+            return Option.[u32].Some(doc.table_entries[usize.from(cur)].val)
+        }
+        cur = doc.table_entries[usize.from(cur)].next
+        pos = pos + 1usize
+    }
+}
+
+fn is_ws(b: u8) -> bool {
+    (b == ' ') or (b == '\t')
+}
+
+fn is_bare_key_char(b: u8) -> bool {
+    if ((b >= 'A') and (b <= 'Z')) or ((b >= 'a') and (b <= 'z')) or ((b >= '0') and (b <= '9')) {
+        return true
+    }
+    (b == '-') or (b == '_')
+}
+
+fn is_bad_ctrl(b: u8) -> bool {
+    ((b < 0x20u8) and (b != '\t')) or (b == 0x7Fu8)
+}
+
+fn is_token_delim(b: u8) -> bool {
+    (b == ' ') or (b == '\t') or (b == '\r') or (b == '\n') or (b == '#') or (b == ',') or (b == ']') or (b == '}')
+}
+
+fn skip_ws(src: Str, inout pos: usize) {
+    let n = Slice.len(src)
+    loop {
+        if (pos >= n) or (!is_ws(src[pos])) {
+            break
+        }
+        pos = pos + 1usize
+    }
+}
+
+fn skip_comment(src: Str, inout pos: usize) fails TomlError {
+    let n = Slice.len(src)
+    if (pos < n) and (src[pos] == '#') {
+        pos = pos + 1usize
+        loop {
+            if pos >= n {
+                break
+            }
+            let ch = src[pos]
+            if ch == '\n' {
+                break
+            }
+            if ch == '\r' {
+                if ((pos + 1usize) < n) and (src[pos + 1usize] == '\n') {
+                    break
+                }
+                fail TomlError.UnexpectedToken
+            }
+            if is_bad_ctrl(ch) {
+                fail TomlError.UnexpectedToken
+            }
+            pos = pos + 1usize
+        }
+    }
+}
+
+fn skip_ws_and_newlines(src: Str, inout pos: usize) fails TomlError {
+    let n = Slice.len(src)
+    loop {
+        skip_ws(src, inout pos)
+        if pos >= n {
+            break
+        }
+        let ch = src[pos]
+        if ch == '#' {
+            skip_comment(src, inout pos)?
+        } else if ch == '\n' {
+            pos = pos + 1usize
+        } else if ch == '\r' {
+            if ((pos + 1usize) < n) and (src[pos + 1usize] == '\n') {
+                pos = pos + 2usize
+            } else {
+                fail TomlError.UnexpectedToken
+            }
+        } else {
+            break
+        }
+    }
+}
+
+fn expect_eol_or_eof(src: Str, inout pos: usize) fails TomlError {
+    skip_ws(src, inout pos)
+    skip_comment(src, inout pos)?
+    let n = Slice.len(src)
+    if pos >= n {
+        return
+    }
+    if src[pos] == '\n' {
+        pos = pos + 1usize
+        return
+    }
+    if (src[pos] == '\r') and ((pos + 1usize) < n) and (src[pos + 1usize] == '\n') {
+        pos = pos + 2usize
+        return
+    }
+    fail TomlError.UnexpectedToken
+}
+
+fn parse_hex_n(src: Str, pos: usize, count: usize) -> u32 fails TomlError {
+    if (pos + count) > Slice.len(src) {
+        fail TomlError.InvalidEscape
+    }
+    var acc: u32 = 0u32
+    for i in 0usize..count {
+        let ch = src[pos + i]
+        var d: u32 = 0u32
+        if (ch >= '0') and (ch <= '9') {
+            d = u32.from(ch - '0')
+        } else if (ch >= 'a') and (ch <= 'f') {
+            d = u32.from(ch - 'a') + 10u32
+        } else if (ch >= 'A') and (ch <= 'F') {
+            d = u32.from(ch - 'A') + 10u32
+        } else {
+            fail TomlError.InvalidEscape
+        }
+        acc = (acc << 4u32) | d
+    }
+    acc
+}
+
+fn push_escaped_cp(inout out: Vec[u8], cp: u32) needs Alloc fails TomlError {
+    if ((cp >= 0xD800u32) and (cp <= 0xDFFFu32)) or (cp > 0x10FFFFu32) {
+        fail TomlError.InvalidEscape
+    }
+    var scratch = Utf8Scratch4.{ ..zeroed }
+    var ms = Slice.as_mut(inout scratch.bytes)
+    let w = utf8.encode_char(cp, inout ms)
+    if w == 0usize {
+        fail TomlError.InvalidEscape
+    }
+    Vec.extend_from_slice(inout out, Slice.sub(Slice.as_view(scratch.bytes), 0usize, w))
+}
+
+fn parse_escape_seq(src: Str, inout pos: usize, inout out: Vec[u8]) needs Alloc fails TomlError {
+    let n = Slice.len(src)
+    if pos >= n {
+        fail TomlError.UnexpectedEof
+    }
+    let esc = src[pos]
+    pos = pos + 1usize
+    if esc == 'b' {
+        Vec.push(inout out, 0x08u8)
+    } else if esc == 't' {
+        Vec.push(inout out, '\t')
+    } else if esc == 'n' {
+        Vec.push(inout out, '\n')
+    } else if esc == 'f' {
+        Vec.push(inout out, 0x0Cu8)
+    } else if esc == 'r' {
+        Vec.push(inout out, '\r')
+    } else if esc == '"' {
+        Vec.push(inout out, '"')
+    } else if esc == '\\' {
+        Vec.push(inout out, '\\')
+    } else if esc == 'u' {
+        let cp = parse_hex_n(src, pos, 4usize)?
+        pos = pos + 4usize
+        push_escaped_cp(inout out, cp)?
+    } else if esc == 'U' {
+        let cp = parse_hex_n(src, pos, 8usize)?
+        pos = pos + 8usize
+        push_escaped_cp(inout out, cp)?
+    } else {
+        fail TomlError.InvalidEscape
+    }
+}
+
+fn parse_basic_string(src: Str, inout pos: usize) -> Vec[u8] needs Alloc fails TomlError {
+    let n = Slice.len(src)
+    if (pos >= n) or (src[pos] != '"') {
+        fail TomlError.InvalidString
+    }
+    pos = pos + 1usize
+    var out = Vec.[u8].new()
+    loop {
+        if pos >= n {
+            fail TomlError.UnexpectedEof
+        }
+        let ch = src[pos]
+        if ch == '"' {
+            pos = pos + 1usize
+            return move out
+        }
+        if (ch == '\n') or (ch == '\r') or is_bad_ctrl(ch) {
+            fail TomlError.InvalidString
+        }
+        if ch == '\\' {
+            pos = pos + 1usize
+            parse_escape_seq(src, inout pos, inout out)?
+        } else {
+            Vec.push(inout out, ch)
+            pos = pos + 1usize
+        }
+    }
+}
+
+fn parse_ml_basic_string(src: Str, inout pos: usize) -> Vec[u8] needs Alloc fails TomlError {
+    let n = Slice.len(src)
+    pos = pos + 3usize
+    if pos < n {
+        if src[pos] == '\n' {
+            pos = pos + 1usize
+        } else if (src[pos] == '\r') and ((pos + 1usize) < n) and (src[pos + 1usize] == '\n') {
+            pos = pos + 2usize
+        }
+    }
+    var out = Vec.[u8].new()
+    loop {
+        if pos >= n {
+            fail TomlError.UnexpectedEof
+        }
+        let ch = src[pos]
+        if ch == '"' {
+            var qcount: usize = 0usize
+            loop {
+                if ((pos + qcount) >= n) or (src[pos + qcount] != '"') {
+                    break
+                }
+                qcount = qcount + 1usize
+            }
+            if qcount >= 6usize {
+                fail TomlError.InvalidString
+            }
+            if qcount >= 3usize {
+                let extra = qcount - 3usize
+                for _ in 0usize..extra {
+                    Vec.push(inout out, '"')
+                }
+                pos = pos + qcount
+                return move out
+            }
+            for _ in 0usize..qcount {
+                Vec.push(inout out, '"')
+            }
+            pos = pos + qcount
+        } else if ch == '\\' {
+            var look = pos + 1usize
+            loop {
+                if (look >= n) or (!is_ws(src[look])) {
+                    break
+                }
+                look = look + 1usize
+            }
+            let is_line_trim = (look < n) and (
+                (src[look] == '\n') or
+                ((src[look] == '\r') and ((look + 1usize) < n) and (src[look + 1usize] == '\n'))
+            )
+            if is_line_trim {
+                pos = look
+                loop {
+                    if pos >= n {
+                        break
+                    }
+                    let wc = src[pos]
+                    if is_ws(wc) or (wc == '\n') {
+                        pos = pos + 1usize
+                    } else if (wc == '\r') and ((pos + 1usize) < n) and (src[pos + 1usize] == '\n') {
+                        pos = pos + 2usize
+                    } else {
+                        break
+                    }
+                }
+            } else {
+                pos = pos + 1usize
+                parse_escape_seq(src, inout pos, inout out)?
+            }
+        } else if ch == '\n' {
+            Vec.push(inout out, '\n')
+            pos = pos + 1usize
+        } else if ch == '\r' {
+            if ((pos + 1usize) < n) and (src[pos + 1usize] == '\n') {
+                Vec.push(inout out, '\r')
+                Vec.push(inout out, '\n')
+                pos = pos + 2usize
+            } else {
+                fail TomlError.InvalidString
+            }
+        } else if is_bad_ctrl(ch) {
+            fail TomlError.InvalidString
+        } else {
+            Vec.push(inout out, ch)
+            pos = pos + 1usize
+        }
+    }
+}
+
+fn parse_literal_string(src: Str, inout pos: usize) -> Vec[u8] needs Alloc fails TomlError {
+    let n = Slice.len(src)
+    if (pos >= n) or (src[pos] != '\'') {
+        fail TomlError.InvalidString
+    }
+    pos = pos + 1usize
+    var out = Vec.[u8].new()
+    loop {
+        if pos >= n {
+            fail TomlError.UnexpectedEof
+        }
+        let ch = src[pos]
+        if ch == '\'' {
+            pos = pos + 1usize
+            return move out
+        }
+        if (ch == '\n') or (ch == '\r') or is_bad_ctrl(ch) {
+            fail TomlError.InvalidString
+        }
+        Vec.push(inout out, ch)
+        pos = pos + 1usize
+    }
+}
+
+fn parse_ml_literal_string(src: Str, inout pos: usize) -> Vec[u8] needs Alloc fails TomlError {
+    let n = Slice.len(src)
+    pos = pos + 3usize
+    if pos < n {
+        if src[pos] == '\n' {
+            pos = pos + 1usize
+        } else if (src[pos] == '\r') and ((pos + 1usize) < n) and (src[pos + 1usize] == '\n') {
+            pos = pos + 2usize
+        }
+    }
+    var out = Vec.[u8].new()
+    loop {
+        if pos >= n {
+            fail TomlError.UnexpectedEof
+        }
+        let ch = src[pos]
+        if ch == '\'' {
+            var qcount: usize = 0usize
+            loop {
+                if ((pos + qcount) >= n) or (src[pos + qcount] != '\'') {
+                    break
+                }
+                qcount = qcount + 1usize
+            }
+            if qcount >= 6usize {
+                fail TomlError.InvalidString
+            }
+            if qcount >= 3usize {
+                let extra = qcount - 3usize
+                for _ in 0usize..extra {
+                    Vec.push(inout out, '\'')
+                }
+                pos = pos + qcount
+                return move out
+            }
+            for _ in 0usize..qcount {
+                Vec.push(inout out, '\'')
+            }
+            pos = pos + qcount
+        } else if ch == '\n' {
+            Vec.push(inout out, '\n')
+            pos = pos + 1usize
+        } else if ch == '\r' {
+            if ((pos + 1usize) < n) and (src[pos + 1usize] == '\n') {
+                Vec.push(inout out, '\r')
+                Vec.push(inout out, '\n')
+                pos = pos + 2usize
+            } else {
+                fail TomlError.InvalidString
+            }
+        } else if is_bad_ctrl(ch) {
+            fail TomlError.InvalidString
+        } else {
+            Vec.push(inout out, ch)
+            pos = pos + 1usize
+        }
+    }
+}
+
+fn parse_single_key(src: Str, inout pos: usize, inout buf: Vec[u8]) -> KeySeg needs Alloc fails TomlError {
+    skip_ws(src, inout pos)
+    let n = Slice.len(src)
+    if pos >= n {
+        fail TomlError.InvalidKey
+    }
+    let off = Vec.len(buf)
+    let ch = src[pos]
+    if ch == '"' {
+        if ((pos + 2usize) < n) and (src[pos + 1usize] == '"') and (src[pos + 2usize] == '"') {
+            fail TomlError.InvalidKey
+        }
+        let decoded = parse_basic_string(src, inout pos)?
+        Vec.extend_from_slice(inout buf, Vec.as_slice(decoded))
+        return KeySeg.{ off: off, len: Vec.len(decoded) }
+    }
+    if ch == '\'' {
+        if ((pos + 2usize) < n) and (src[pos + 1usize] == '\'') and (src[pos + 2usize] == '\'') {
+            fail TomlError.InvalidKey
+        }
+        let decoded = parse_literal_string(src, inout pos)?
+        Vec.extend_from_slice(inout buf, Vec.as_slice(decoded))
+        return KeySeg.{ off: off, len: Vec.len(decoded) }
+    }
+    if !is_bare_key_char(ch) {
+        fail TomlError.InvalidKey
+    }
+    let start = pos
+    loop {
+        if (pos >= n) or (!is_bare_key_char(src[pos])) {
+            break
+        }
+        pos = pos + 1usize
+    }
+    let raw = Slice.sub(src, start, pos)
+    Vec.extend_from_slice(inout buf, raw)
+    KeySeg.{ off: off, len: pos - start }
+}
+
+fn parse_key_path(src: Str, inout pos: usize, inout buf: Vec[u8]) -> Vec[KeySeg] needs Alloc fails TomlError {
+    var segs = Vec.[KeySeg].new()
+    let first = parse_single_key(src, inout pos, inout buf)?
+    Vec.push(inout segs, first)
+    let n = Slice.len(src)
+    loop {
+        skip_ws(src, inout pos)
+        if (pos >= n) or (src[pos] != '.') {
+            break
+        }
+        if Vec.len(segs) >= MAX_DEPTH {
+            fail TomlError.MaxDepthExceeded
+        }
+        pos = pos + 1usize
+        let seg = parse_single_key(src, inout pos, inout buf)?
+        Vec.push(inout segs, seg)
+    }
+    move segs
+}
+
+fn parse_radix_int(tok: Str, radix: u64) -> i64 fails TomlError {
+    let n = Slice.len(tok)
+    if n <= 2usize {
+        fail TomlError.InvalidNumber
+    }
+    var acc: u64 = 0u64
+    var prev_underscore = true
+    var seen_digit = false
+    for i in 2usize..n {
+        let ch = tok[i]
+        if ch == '_' {
+            if prev_underscore or ((i + 1usize) >= n) {
+                fail TomlError.InvalidNumber
+            }
+            prev_underscore = true
+            continue
+        }
+        prev_underscore = false
+        var d: u64 = 99u64
+        if (ch >= '0') and (ch <= '9') {
+            d = u64.from(ch - '0')
+        } else if (ch >= 'a') and (ch <= 'f') {
+            d = u64.from(ch - 'a') + 10u64
+        } else if (ch >= 'A') and (ch <= 'F') {
+            d = u64.from(ch - 'A') + 10u64
+        }
+        if d >= radix {
+            fail TomlError.InvalidNumber
+        }
+        seen_digit = true
+        let max_i64: u64 = 9223372036854775807u64
+        if acc > ((max_i64 - d) / radix) {
+            fail TomlError.InvalidNumber
+        }
+        acc = (acc * radix) + d
+    }
+    if !seen_digit {
+        fail TomlError.InvalidNumber
+    }
+    i64.from(acc)
+}
+
+fn parse_decimal_int(tok: Str) -> i64 fails TomlError {
+    let n = Slice.len(tok)
+    if n == 0usize {
+        fail TomlError.InvalidNumber
+    }
+    var i: usize = 0usize
+    var neg = false
+    if tok[0usize] == '-' {
+        neg = true
+        i = 1usize
+    } else if tok[0usize] == '+' {
+        i = 1usize
+    }
+    if i >= n {
+        fail TomlError.InvalidNumber
+    }
+    if tok[i] == '0' {
+        if (i + 1usize) != n {
+            fail TomlError.InvalidNumber
+        }
+        return 0i64
+    }
+    var acc: u64 = 0u64
+    var prev_underscore = true
+    var seen_digit = false
+    let limit: u64 = if neg { 9223372036854775808u64 } else { 9223372036854775807u64 }
+    loop {
+        if i >= n {
+            break
+        }
+        let ch = tok[i]
+        if ch == '_' {
+            if prev_underscore or ((i + 1usize) >= n) {
+                fail TomlError.InvalidNumber
+            }
+            prev_underscore = true
+            i = i + 1usize
+            continue
+        }
+        if (ch < '0') or (ch > '9') {
+            fail TomlError.InvalidNumber
+        }
+        prev_underscore = false
+        seen_digit = true
+        let d = u64.from(ch - '0')
+        if acc > ((limit - d) / 10u64) {
+            fail TomlError.InvalidNumber
+        }
+        acc = (acc * 10u64) + d
+        i = i + 1usize
+    }
+    if !seen_digit {
+        fail TomlError.InvalidNumber
+    }
+    if neg {
+        if acc == 9223372036854775808u64 {
+            return -9223372036854775808i64
+        }
+        return -i64.from(acc)
+    }
+    i64.from(acc)
+}
+
+fn parse_toml_float(tok: Str) -> f64 needs Alloc fails TomlError {
+    if (tok == "inf") or (tok == "+inf") {
+        return bitcast.[f64](0x7FF0000000000000u64)
+    }
+    if tok == "-inf" {
+        return bitcast.[f64](0xFFF0000000000000u64)
+    }
+    if (tok == "nan") or (tok == "+nan") {
+        return bitcast.[f64](0x7FF8000000000000u64)
+    }
+    if tok == "-nan" {
+        return bitcast.[f64](0xFFF8000000000000u64)
+    }
+    let n = Slice.len(tok)
+    var clean = Vec.[u8].with_capacity(n)
+    var i: usize = 0usize
+    if (i < n) and ((tok[i] == '+') or (tok[i] == '-')) {
+        Vec.push(inout clean, tok[i])
+        i = i + 1usize
+    }
+    if (i >= n) or (tok[i] < '0') or (tok[i] > '9') {
+        fail TomlError.InvalidNumber
+    }
+    // Rejects multi-digit integer parts that start with a leading zero.
+    if tok[i] == '0' {
+        Vec.push(inout clean, '0')
+        i = i + 1usize
+        if (i < n) and (tok[i] != '.') and (tok[i] != 'e') and (tok[i] != 'E') {
+            fail TomlError.InvalidNumber
+        }
+    } else {
+        var prev_us = false
+        loop {
+            if i >= n {
+                break
+            }
+            let ch = tok[i]
+            if (ch >= '0') and (ch <= '9') {
+                Vec.push(inout clean, ch)
+                prev_us = false
+                i = i + 1usize
+            } else if ch == '_' {
+                if prev_us or ((i + 1usize) >= n) or (tok[i + 1usize] < '0') or (tok[i + 1usize] > '9') {
+                    fail TomlError.InvalidNumber
+                }
+                prev_us = true
+                i = i + 1usize
+            } else {
+                break
+            }
+        }
+    }
+    var has_frac_or_exp = false
+    if (i < n) and (tok[i] == '.') {
+        has_frac_or_exp = true
+        Vec.push(inout clean, '.')
+        i = i + 1usize
+        if (i >= n) or (tok[i] < '0') or (tok[i] > '9') {
+            fail TomlError.InvalidNumber
+        }
+        var prev_us = false
+        loop {
+            if i >= n {
+                break
+            }
+            let ch = tok[i]
+            if (ch >= '0') and (ch <= '9') {
+                Vec.push(inout clean, ch)
+                prev_us = false
+                i = i + 1usize
+            } else if ch == '_' {
+                if prev_us or ((i + 1usize) >= n) or (tok[i + 1usize] < '0') or (tok[i + 1usize] > '9') {
+                    fail TomlError.InvalidNumber
+                }
+                prev_us = true
+                i = i + 1usize
+            } else {
+                break
+            }
+        }
+    }
+    if (i < n) and ((tok[i] == 'e') or (tok[i] == 'E')) {
+        has_frac_or_exp = true
+        Vec.push(inout clean, tok[i])
+        i = i + 1usize
+        if (i < n) and ((tok[i] == '+') or (tok[i] == '-')) {
+            Vec.push(inout clean, tok[i])
+            i = i + 1usize
+        }
+        if (i >= n) or (tok[i] < '0') or (tok[i] > '9') {
+            fail TomlError.InvalidNumber
+        }
+        var prev_us = false
+        loop {
+            if i >= n {
+                break
+            }
+            let ch = tok[i]
+            if (ch >= '0') and (ch <= '9') {
+                Vec.push(inout clean, ch)
+                prev_us = false
+                i = i + 1usize
+            } else if ch == '_' {
+                if prev_us or ((i + 1usize) >= n) or (tok[i + 1usize] < '0') or (tok[i + 1usize] > '9') {
+                    fail TomlError.InvalidNumber
+                }
+                prev_us = true
+                i = i + 1usize
+            } else {
+                break
+            }
+        }
+    }
+    if (i != n) or (!has_frac_or_exp) {
+        fail TomlError.InvalidNumber
+    }
+    var ok = true
+    let val = tparse.parse_f64(Vec.as_slice(clean)) catch |_| {
+        ok = false
+        0.0
+    }
+    if !ok {
+        fail TomlError.InvalidNumber
+    }
+    val
+}
+
+fn parse_number_or_bool(inout doc: TomlDoc, src: Str, inout pos: usize) -> u32 needs Alloc fails TomlError {
+    let n = Slice.len(src)
+    let start = pos
+    loop {
+        if (pos >= n) or is_token_delim(src[pos]) {
+            break
+        }
+        pos = pos + 1usize
+    }
+    let tok = Slice.sub(src, start, pos)
+    let tlen = Slice.len(tok)
+    if tlen == 0usize {
+        fail TomlError.UnexpectedToken
+    }
+    if tok == "true" {
+        return add_bool(inout doc, true)?
+    }
+    if tok == "false" {
+        return add_bool(inout doc, false)?
+    }
+    if (tok == "inf") or (tok == "+inf") or (tok == "-inf") or (tok == "nan") or (tok == "+nan") or (tok == "-nan") {
+        let fv = parse_toml_float(tok)?
+        return add_float(inout doc, fv)?
+    }
+    if (tlen >= 2usize) and (tok[0usize] == '0') {
+        if tok[1usize] == 'x' {
+            return add_int(inout doc, parse_radix_int(tok, 16u64)?)?
+        }
+        if tok[1usize] == 'o' {
+            return add_int(inout doc, parse_radix_int(tok, 8u64)?)?
+        }
+        if tok[1usize] == 'b' {
+            return add_int(inout doc, parse_radix_int(tok, 2u64)?)?
+        }
+    }
+    var is_float = false
+    for i in 0usize..tlen {
+        let ch = tok[i]
+        if (ch == '.') or (ch == 'e') or (ch == 'E') {
+            is_float = true
+            break
+        }
+    }
+    if is_float {
+        let fv = parse_toml_float(tok)?
+        return add_float(inout doc, fv)?
+    }
+    let iv = parse_decimal_int(tok)?
+    add_int(inout doc, iv)?
+}
+
+fn resolve_dotted_parent(inout doc: TomlDoc, base_table: u32, base_depth: usize, in segs: Vec[KeySeg], in key_buf: Vec[u8]) -> u32 needs Alloc fails TomlError {
+    let seg_count = Vec.len(segs)
+    if (base_depth > MAX_DEPTH) or (seg_count > (MAX_DEPTH - base_depth)) {
+        fail TomlError.MaxDepthExceeded
+    }
+    var cur = base_table
+    if seg_count <= 1usize {
+        return cur
+    }
+    let last_parent = seg_count - 1usize
+    for i in 0usize..last_parent {
+        let seg = segs[i]
+        let name = Slice.sub(Vec.as_slice(key_buf), seg.off, seg.off + seg.len)
+        match get_key(doc, cur, name) {
+            .Some(existing) => {
+                let idx = usize.from(existing)
+                let node = doc.nodes[idx]
+                if (node.kind != ValKind.Table) or ((node.table_state != TBL_DOTTED) and (node.table_state != TBL_IMPLICIT)) {
+                    fail TomlError.TableRedefinition
+                }
+                if node.table_state == TBL_IMPLICIT {
+                    doc.nodes[idx].table_state = TBL_DOTTED
+                }
+                cur = existing
+            }
+            .None => {
+                let sub = add_table(inout doc, TBL_DOTTED)?
+                table_insert_new(inout doc, cur, name, sub)?
+                cur = sub
+            }
+        }
+    }
+    cur
+}
+
+fn parse_value(inout doc: TomlDoc, src: Str, inout pos: usize, depth: usize) -> u32 needs Alloc fails TomlError {
+    if depth > MAX_DEPTH {
+        fail TomlError.MaxDepthExceeded
+    }
+    skip_ws(src, inout pos)
+    let n = Slice.len(src)
+    if pos >= n {
+        fail TomlError.UnexpectedEof
+    }
+    let ch = src[pos]
+    if ch == '"' {
+        if ((pos + 2usize) < n) and (src[pos + 1usize] == '"') and (src[pos + 2usize] == '"') {
+            let bytes = parse_ml_basic_string(src, inout pos)?
+            return add_string(inout doc, Vec.as_slice(bytes))?
+        }
+        let bytes = parse_basic_string(src, inout pos)?
+        return add_string(inout doc, Vec.as_slice(bytes))?
+    }
+    if ch == '\'' {
+        if ((pos + 2usize) < n) and (src[pos + 1usize] == '\'') and (src[pos + 2usize] == '\'') {
+            let bytes = parse_ml_literal_string(src, inout pos)?
+            return add_string(inout doc, Vec.as_slice(bytes))?
+        }
+        let bytes = parse_literal_string(src, inout pos)?
+        return add_string(inout doc, Vec.as_slice(bytes))?
+    }
+    if ch == '[' {
+        if (depth + 1usize) > MAX_DEPTH {
+            fail TomlError.MaxDepthExceeded
+        }
+        pos = pos + 1usize
+        let arr_id = add_array(inout doc, false)?
+        loop {
+            skip_ws_and_newlines(src, inout pos)?
+            if pos >= n {
+                fail TomlError.UnexpectedEof
+            }
+            if src[pos] == ']' {
+                pos = pos + 1usize
+                return arr_id
+            }
+            let elem_id = parse_value(inout doc, src, inout pos, depth + 1usize)?
+            array_push(inout doc, arr_id, elem_id)?
+            skip_ws_and_newlines(src, inout pos)?
+            if pos >= n {
+                fail TomlError.UnexpectedEof
+            }
+            if src[pos] == ']' {
+                pos = pos + 1usize
+                return arr_id
+            }
+            if src[pos] != ',' {
+                fail TomlError.UnexpectedToken
+            }
+            pos = pos + 1usize
+        }
+    }
+    if ch == '{' {
+        if (depth + 1usize) > MAX_DEPTH {
+            fail TomlError.MaxDepthExceeded
+        }
+        pos = pos + 1usize
+        let tbl_id = add_table(inout doc, TBL_INLINE)?
+        skip_ws(src, inout pos)
+        if pos >= n {
+            fail TomlError.UnexpectedEof
+        }
+        if src[pos] == '}' {
+            pos = pos + 1usize
+            return tbl_id
+        }
+        loop {
+            skip_ws(src, inout pos)
+            if pos >= n {
+                fail TomlError.UnexpectedEof
+            }
+            var key_buf = Vec.[u8].new()
+            let segs = parse_key_path(src, inout pos, inout key_buf)?
+            skip_ws(src, inout pos)
+            if (pos >= n) or (src[pos] != '=') {
+                fail TomlError.UnexpectedToken
+            }
+            pos = pos + 1usize
+            let parent_tbl = resolve_dotted_parent(inout doc, tbl_id, depth, in segs, in key_buf)?
+            let last_seg = segs[Vec.len(segs) - 1usize]
+            let final_key = Slice.sub(Vec.as_slice(key_buf), last_seg.off, last_seg.off + last_seg.len)
+            let val_id = parse_value(inout doc, src, inout pos, depth + Vec.len(segs))?
+            table_insert_new(inout doc, parent_tbl, final_key, val_id)?
+            skip_ws(src, inout pos)
+            if pos >= n {
+                fail TomlError.UnexpectedEof
+            }
+            if src[pos] == '}' {
+                pos = pos + 1usize
+                return tbl_id
+            }
+            if src[pos] != ',' {
+                fail TomlError.UnexpectedToken
+            }
+            pos = pos + 1usize
+            skip_ws(src, inout pos)
+            if (pos >= n) or (src[pos] == '}') {
+                fail TomlError.UnexpectedToken
+            }
+        }
+    }
+    parse_number_or_bool(inout doc, src, inout pos)?
+}
+
+fn resolve_header_parent(inout doc: TomlDoc, in segs: Vec[KeySeg], in key_buf: Vec[u8]) -> u32 needs Alloc fails TomlError {
+    let seg_count = Vec.len(segs)
+    if seg_count > MAX_DEPTH {
+        fail TomlError.MaxDepthExceeded
+    }
+    var cur = doc.root
+    if seg_count <= 1usize {
+        return cur
+    }
+    let last_parent = seg_count - 1usize
+    for i in 0usize..last_parent {
+        let seg = segs[i]
+        let name = Slice.sub(Vec.as_slice(key_buf), seg.off, seg.off + seg.len)
+        match get_key(doc, cur, name) {
+            .Some(existing) => {
+                let node = doc.nodes[usize.from(existing)]
+                if node.kind == ValKind.Table {
+                    if node.table_state == TBL_INLINE {
+                        fail TomlError.TableRedefinition
+                    }
+                    cur = existing
+                } else if (node.kind == ValKind.Array) and node.arr_is_aot {
+                    if node.tail == TOML_NONE {
+                        fail TomlError.TableRedefinition
+                    }
+                    cur = doc.array_items[usize.from(node.tail)].val
+                } else {
+                    fail TomlError.TableRedefinition
+                }
+            }
+            .None => {
+                let sub = add_table(inout doc, TBL_IMPLICIT)?
+                table_insert_new(inout doc, cur, name, sub)?
+                cur = sub
+            }
+        }
+    }
+    cur
+}
+
+// Parses a TOML v1.0 document into a flat-pool TomlDoc.
+pub fn parse(src: Str) -> TomlDoc needs Alloc fails TomlError {
+    if !utf8.is_valid_utf8(src) {
+        fail TomlError.InvalidUtf8
+    }
+    var doc = doc_new()
+    var cur_table = doc.root
+    var cur_table_depth: usize = 0usize
+    let n = Slice.len(src)
+    var pos: usize = 0usize
+
+    loop {
+        skip_ws_and_newlines(src, inout pos)?
+        if pos >= n {
+            break
+        }
+        if src[pos] == '[' {
+            let is_aot = ((pos + 1usize) < n) and (src[pos + 1usize] == '[')
+            if is_aot {
+                pos = pos + 2usize
+            } else {
+                pos = pos + 1usize
+            }
+            var key_buf = Vec.[u8].new()
+            let segs = parse_key_path(src, inout pos, inout key_buf)?
+            skip_ws(src, inout pos)
+            if is_aot {
+                if ((pos + 1usize) >= n) or (src[pos] != ']') or (src[pos + 1usize] != ']') {
+                    fail TomlError.UnexpectedToken
+                }
+                pos = pos + 2usize
+            } else {
+                if (pos >= n) or (src[pos] != ']') {
+                    fail TomlError.UnexpectedToken
+                }
+                pos = pos + 1usize
+            }
+            expect_eol_or_eof(src, inout pos)?
+
+            let parent = resolve_header_parent(inout doc, in segs, in key_buf)?
+            let last_seg = segs[Vec.len(segs) - 1usize]
+            let final_key = Slice.sub(Vec.as_slice(key_buf), last_seg.off, last_seg.off + last_seg.len)
+
+            if is_aot {
+                match get_key(doc, parent, final_key) {
+                    .Some(existing) => {
+                        let node = doc.nodes[usize.from(existing)]
+                        if (node.kind != ValKind.Array) or (!node.arr_is_aot) {
+                            fail TomlError.TableRedefinition
+                        }
+                        let elem_tbl = add_table(inout doc, TBL_EXPLICIT)?
+                        array_push(inout doc, existing, elem_tbl)?
+                        cur_table = elem_tbl
+                        cur_table_depth = Vec.len(segs)
+                    }
+                    .None => {
+                        let arr_id = add_array(inout doc, true)?
+                        let elem_tbl = add_table(inout doc, TBL_EXPLICIT)?
+                        array_push(inout doc, arr_id, elem_tbl)?
+                        table_insert_new(inout doc, parent, final_key, arr_id)?
+                        cur_table = elem_tbl
+                        cur_table_depth = Vec.len(segs)
+                    }
+                }
+            } else {
+                match get_key(doc, parent, final_key) {
+                    .Some(existing) => {
+                        let idx = usize.from(existing)
+                        if (doc.nodes[idx].kind != ValKind.Table) or (doc.nodes[idx].table_state != TBL_IMPLICIT) {
+                            fail TomlError.TableRedefinition
+                        }
+                        doc.nodes[idx].table_state = TBL_EXPLICIT
+                        cur_table = existing
+                        cur_table_depth = Vec.len(segs)
+                    }
+                    .None => {
+                        let new_tbl = add_table(inout doc, TBL_EXPLICIT)?
+                        table_insert_new(inout doc, parent, final_key, new_tbl)?
+                        cur_table = new_tbl
+                        cur_table_depth = Vec.len(segs)
+                    }
+                }
+            }
+        } else {
+            var key_buf = Vec.[u8].new()
+            let segs = parse_key_path(src, inout pos, inout key_buf)?
+            skip_ws(src, inout pos)
+            if (pos >= n) or (src[pos] != '=') {
+                fail TomlError.UnexpectedToken
+            }
+            pos = pos + 1usize
+            let parent_tbl = resolve_dotted_parent(inout doc, cur_table, cur_table_depth, in segs, in key_buf)?
+            let last_seg = segs[Vec.len(segs) - 1usize]
+            let final_key = Slice.sub(Vec.as_slice(key_buf), last_seg.off, last_seg.off + last_seg.len)
+            let val_id = parse_value(inout doc, src, inout pos, cur_table_depth + Vec.len(segs))?
+            table_insert_new(inout doc, parent_tbl, final_key, val_id)?
+            expect_eol_or_eof(src, inout pos)?
+        }
+    }
+    move doc
+}
+
+fn cmp_str_lex(a: Str, b: Str) -> i32 {
+    let na = Slice.len(a)
+    let nb = Slice.len(b)
+    let lim = if na < nb { na } else { nb }
+    for i in 0usize..lim {
+        if a[i] < b[i] {
+            return -1
+        }
+        if a[i] > b[i] {
+            return 1
+        }
+    }
+    if na < nb {
+        return -1
+    }
+    if na > nb {
+        return 1
+    }
+    0
+}
+
+fn sorted_table_entries(in doc: TomlDoc, table_id: u32) -> Vec[u32] needs Alloc {
+    let tidx = usize.from(table_id)
+    var entries = Vec.[u32].with_capacity(doc.nodes[tidx].count)
+    var cur = doc.nodes[tidx].head
+    loop {
+        if cur == TOML_NONE {
+            break
+        }
+        Vec.push(inout entries, cur)
+        cur = doc.table_entries[usize.from(cur)].next
+    }
+    let n = Vec.len(entries)
+    var gap = n / 2usize
+    loop {
+        if gap == 0usize {
+            break
+        }
+        for i in gap..n {
+            let key_idx = entries[i]
+            let key_str = entry_key_slice(doc, doc.table_entries[usize.from(key_idx)])
+            var j = i
+            loop {
+                if j < gap {
+                    break
+                }
+                let prev_idx = entries[j - gap]
+                let prev_str = entry_key_slice(doc, doc.table_entries[usize.from(prev_idx)])
+                if cmp_str_lex(prev_str, key_str) <= 0 {
+                    break
+                }
+                entries[j] = prev_idx
+                j = j - gap
+            }
+            entries[j] = key_idx
+        }
+        gap = gap / 2usize
+    }
+    move entries
+}
+
+fn can_be_bare_key(s: Str) -> bool {
+    let n = Slice.len(s)
+    if n == 0usize {
+        return false
+    }
+    for i in 0usize..n {
+        if !is_bare_key_char(s[i]) {
+            return false
+        }
+    }
+    true
+}
+
+fn append_escaped_str(inout out: Vec[u8], s: Str) needs Alloc {
+    let hex: Str = "0123456789abcdef"
+    Vec.push(inout out, '"')
+    let n = Slice.len(s)
+    for i in 0usize..n {
+        let ch = s[i]
+        if ch == '"' {
+            Vec.extend_from_slice(inout out, "\\\"")
+        } else if ch == '\\' {
+            Vec.extend_from_slice(inout out, "\\\\")
+        } else if ch == 0x08u8 {
+            Vec.extend_from_slice(inout out, "\\b")
+        } else if ch == 0x0Cu8 {
+            Vec.extend_from_slice(inout out, "\\f")
+        } else if ch == '\n' {
+            Vec.extend_from_slice(inout out, "\\n")
+        } else if ch == '\r' {
+            Vec.extend_from_slice(inout out, "\\r")
+        } else if ch == '\t' {
+            Vec.extend_from_slice(inout out, "\\t")
+        } else if (ch < 0x20u8) or (ch == 0x7Fu8) {
+            Vec.extend_from_slice(inout out, "\\u00")
+            Vec.push(inout out, hex[usize.from(ch >> 4u8)])
+            Vec.push(inout out, hex[usize.from(ch & 0x0Fu8)])
+        } else {
+            Vec.push(inout out, ch)
+        }
+    }
+    Vec.push(inout out, '"')
+}
+
+fn append_toml_key(inout out: Vec[u8], key: Str) needs Alloc {
+    if can_be_bare_key(key) {
+        Vec.extend_from_slice(inout out, key)
+    } else {
+        append_escaped_str(inout out, key)
+    }
+}
+
+fn append_i64(inout out: Vec[u8], v: i64) needs Alloc {
+    var scratch = NumScratch32.{ ..zeroed }
+    var ms = Slice.as_mut(inout scratch.bytes)
+    let w = fmt.format_i64(v, inout ms)
+    Vec.extend_from_slice(inout out, Slice.sub(Slice.as_view(scratch.bytes), 0usize, w))
+}
+
+fn append_f64(inout out: Vec[u8], v: f64) needs Alloc {
+    let bits = bitcast.[u64](v)
+    let neg = (bits >> 63u64) != 0u64
+    let exp = (bits >> 52u64) & 0x7FFu64
+    let frac = bits & 0x000FFFFFFFFFFFFFu64
+    if exp == 0x7FFu64 {
+        if frac != 0u64 {
+            if neg {
+                Vec.extend_from_slice(inout out, "-nan")
+            } else {
+                Vec.extend_from_slice(inout out, "nan")
+            }
+        } else if neg {
+            Vec.extend_from_slice(inout out, "-inf")
+        } else {
+            Vec.extend_from_slice(inout out, "inf")
+        }
+        return
+    }
+    var tmp = jdoc.new()
+    let nid = jdoc.add_number(inout tmp, v)
+    jdoc.set_root(inout tmp, nid)
+    let formatted = jfmt.to_string(tmp)
+    let fs = String.as_str(formatted)
+    Vec.extend_from_slice(inout out, fs)
+    var has_marker = false
+    for i in 0usize..Slice.len(fs) {
+        if (fs[i] == '.') or (fs[i] == 'e') or (fs[i] == 'E') {
+            has_marker = true
+            break
+        }
+    }
+    if !has_marker {
+        Vec.extend_from_slice(inout out, ".0")
+    }
+}
+
+fn is_array_of_tables(in doc: TomlDoc, arr_id: u32) -> bool {
+    let node = doc.nodes[usize.from(arr_id)]
+    if (node.kind != ValKind.Array) or (node.count == 0usize) {
+        return false
+    }
+    var cur = node.head
+    loop {
+        if cur == TOML_NONE {
+            break
+        }
+        let item = doc.array_items[usize.from(cur)]
+        if doc.nodes[usize.from(item.val)].kind != ValKind.Table {
+            return false
+        }
+        cur = item.next
+    }
+    true
+}
+
+fn format_inline_value(in doc: TomlDoc, id: u32, inout out: Vec[u8]) needs Alloc {
+    let node = doc.nodes[usize.from(id)]
+    match node.kind {
+        .Bool => {
+            if node.bool_val {
+                Vec.extend_from_slice(inout out, "true")
+            } else {
+                Vec.extend_from_slice(inout out, "false")
+            }
+        }
+        .Int => append_i64(inout out, node.int_val),
+        .Float => append_f64(inout out, node.float_val),
+        .String => {
+            let s = Slice.sub(Vec.as_slice(doc.strings), node.str_off, node.str_off + node.str_len)
+            append_escaped_str(inout out, s)
+        }
+        .Array => {
+            Vec.push(inout out, '[')
+            var cur = node.head
+            var first = true
+            loop {
+                if cur == TOML_NONE {
+                    break
+                }
+                if !first {
+                    Vec.extend_from_slice(inout out, ", ")
+                }
+                first = false
+                let item = doc.array_items[usize.from(cur)]
+                format_inline_value(doc, item.val, inout out)
+                cur = item.next
+            }
+            Vec.push(inout out, ']')
+        }
+        .Table => {
+            Vec.push(inout out, '{')
+            let entries = sorted_table_entries(doc, id)
+            let count = Vec.len(entries)
+            if count > 0usize {
+                Vec.push(inout out, ' ')
+                for i in 0usize..count {
+                    if i > 0usize {
+                        Vec.extend_from_slice(inout out, ", ")
+                    }
+                    let entry = doc.table_entries[usize.from(entries[i])]
+                    append_toml_key(inout out, entry_key_slice(doc, entry))
+                    Vec.extend_from_slice(inout out, " = ")
+                    format_inline_value(doc, entry.val, inout out)
+                }
+                Vec.push(inout out, ' ')
+            }
+            Vec.push(inout out, '}')
+        }
+    }
+}
+
+fn build_child_path(prefix: Str, key: Str) -> Vec[u8] needs Alloc {
+    var path = Vec.[u8].with_capacity(Slice.len(prefix) + Slice.len(key) + 4usize)
+    if Slice.len(prefix) > 0usize {
+        Vec.extend_from_slice(inout path, prefix)
+        Vec.push(inout path, '.')
+    }
+    append_toml_key(inout path, key)
+    move path
+}
+
+fn format_table_body(in doc: TomlDoc, table_id: u32, prefix: Str, inout out: Vec[u8]) needs Alloc {
+    let entries = sorted_table_entries(doc, table_id)
+    let count = Vec.len(entries)
+
+    // Emit direct scalar and non-table-array entries first.
+    for i in 0usize..count {
+        let entry = doc.table_entries[usize.from(entries[i])]
+        let val_node = doc.nodes[usize.from(entry.val)]
+        let is_sub = (val_node.kind == ValKind.Table) or is_array_of_tables(doc, entry.val)
+        if !is_sub {
+            append_toml_key(inout out, entry_key_slice(doc, entry))
+            Vec.extend_from_slice(inout out, " = ")
+            format_inline_value(doc, entry.val, inout out)
+            Vec.push(inout out, '\n')
+        }
+    }
+
+    // Emit child tables and arrays of tables in sorted key order.
+    for i in 0usize..count {
+        let entry = doc.table_entries[usize.from(entries[i])]
+        let val_node = doc.nodes[usize.from(entry.val)]
+        let key_str = entry_key_slice(doc, entry)
+        if val_node.kind == ValKind.Table {
+            let child_path = build_child_path(prefix, key_str)
+            if Vec.len(out) > 0usize {
+                Vec.push(inout out, '\n')
+            }
+            Vec.push(inout out, '[')
+            Vec.extend_from_slice(inout out, Vec.as_slice(child_path))
+            Vec.extend_from_slice(inout out, "]\n")
+            format_table_body(doc, entry.val, Vec.as_slice(child_path), inout out)
+        } else if is_array_of_tables(doc, entry.val) {
+            let child_path = build_child_path(prefix, key_str)
+            var cur = val_node.head
+            loop {
+                if cur == TOML_NONE {
+                    break
+                }
+                let item = doc.array_items[usize.from(cur)]
+                if Vec.len(out) > 0usize {
+                    Vec.push(inout out, '\n')
+                }
+                Vec.extend_from_slice(inout out, "[[")
+                Vec.extend_from_slice(inout out, Vec.as_slice(child_path))
+                Vec.extend_from_slice(inout out, "]]\n")
+                format_table_body(doc, item.val, Vec.as_slice(child_path), inout out)
+                cur = item.next
+            }
+        }
+    }
+}
+
+// Serializes doc into deterministic TOML v1.0 text with sorted keys.
+pub fn format(in doc: TomlDoc) -> String needs Alloc {
+    var out = Vec.[u8].new()
+    if doc.root != TOML_NONE {
+        format_table_body(doc, doc.root, "", inout out)
+    }
+    String.from_str(Vec.as_slice(out))
+}
+
+test "toml parse covers tables dotted keys aot inline tables strings numbers and round-trip" {
+    var sample = String.new()
+    String.push_str(inout sample, "# config comment\n")
+    String.push_str(inout sample, "title = \"Stria\\tConfig\\n\\u0041\\U0001F600\"\n")
+    String.push_str(inout sample, "literal = 'C:\\Users\\raw'\n")
+    String.push_str(inout sample, "ml_basic = \"\"\"\nline1 \\\n   line2 \"quoted\"\"\"\"\n")
+    String.push_str(inout sample, "ml_lit = '''\nno \\escapes here'''\n")
+    String.push_str(inout sample, "dec = -1_000\n")
+    String.push_str(inout sample, "hex = 0xdead_beef\n")
+    String.push_str(inout sample, "oct = 0o755\n")
+    String.push_str(inout sample, "bin = 0b1010_0101\n")
+    String.push_str(inout sample, "flt = 3.141592653589793\n")
+    String.push_str(inout sample, "whole_flt = 42.0\n")
+    String.push_str(inout sample, "inf_v = inf\n")
+    String.push_str(inout sample, "flag = true\n")
+    String.push_str(inout sample, "nums = [\n  1, # first\n  2,\n  3,\n]\n")
+    String.push_str(inout sample, "point = { x = 10, y = 20 }\n")
+    String.push_str(inout sample, "nested.leaf = \"ok\"\n")
+    String.push_str(inout sample, "\n")
+    String.push_str(inout sample, "[server.http]\n")
+    String.push_str(inout sample, "port = 8080\n")
+    String.push_str(inout sample, "\"host name\" = \"localhost\"\n")
+    String.push_str(inout sample, "\n")
+    String.push_str(inout sample, "[[items]]\n")
+    String.push_str(inout sample, "name = \"alpha\"\n")
+    String.push_str(inout sample, "\n")
+    String.push_str(inout sample, "[[items]]\n")
+    String.push_str(inout sample, "name = \"beta\"\n")
+
+    let doc = parse(String.as_str(sample)) catch |_| {
+        assert(false)
+        doc_new()
+    }
+    assert(kind(doc, root(doc)) == ValKind.Table)
+    assert(table_len(doc, root(doc)) == 17usize)
+    match table_key_at(doc, root(doc), 0usize) {
+        .Some(k) => assert(k == "title"),
+        .None => assert(false),
+    }
+    match table_val_at(doc, root(doc), 0usize) {
+        .Some(vid) => assert(kind(doc, vid) == ValKind.String),
+        .None => assert(false),
+    }
+
+    match get_path(doc, "dec") {
+        .Some(id) => match as_i64(doc, id) {
+            .Some(v) => assert(v == -1000i64),
+            .None => assert(false),
+        },
+        .None => assert(false),
+    }
+    match get_path(doc, "hex") {
+        .Some(id) => match as_i64(doc, id) {
+            .Some(v) => assert(v == 0xDEADBEEFi64),
+            .None => assert(false),
+        },
+        .None => assert(false),
+    }
+    match get_path(doc, "oct") {
+        .Some(id) => match as_i64(doc, id) {
+            .Some(v) => assert(v == 493i64),
+            .None => assert(false),
+        },
+        .None => assert(false),
+    }
+    match get_path(doc, "bin") {
+        .Some(id) => match as_i64(doc, id) {
+            .Some(v) => assert(v == 165i64),
+            .None => assert(false),
+        },
+        .None => assert(false),
+    }
+    match get_path(doc, "ml_basic") {
+        .Some(id) => match as_str(doc, id) {
+            .Some(s) => assert(s == "line1 line2 \"quoted\""),
+            .None => assert(false),
+        },
+        .None => assert(false),
+    }
+    match get_path(doc, "ml_lit") {
+        .Some(id) => match as_str(doc, id) {
+            .Some(s) => assert(s == "no \\escapes here"),
+            .None => assert(false),
+        },
+        .None => assert(false),
+    }
+    match get_path(doc, "nested.leaf") {
+        .Some(id) => match as_str(doc, id) {
+            .Some(s) => assert(s == "ok"),
+            .None => assert(false),
+        },
+        .None => assert(false),
+    }
+    match get_path(doc, "server.http.port") {
+        .Some(id) => match as_i64(doc, id) {
+            .Some(v) => assert(v == 8080i64),
+            .None => assert(false),
+        },
+        .None => assert(false),
+    }
+    match get_path(doc, "point.x") {
+        .Some(id) => match as_i64(doc, id) {
+            .Some(v) => assert(v == 10i64),
+            .None => assert(false),
+        },
+        .None => assert(false),
+    }
+    match get_path(doc, "items") {
+        .Some(aid) => {
+            assert(array_len(doc, aid) == 2usize)
+            match array_get(doc, aid, 1usize) {
+                .Some(t1) => match get_key(doc, t1, "name") {
+                    .Some(nid) => match as_str(doc, nid) {
+                        .Some(s) => assert(s == "beta"),
+                        .None => assert(false),
+                    },
+                    .None => assert(false),
+                },
+                .None => assert(false),
+            }
+        }
+        .None => assert(false),
+    }
+
+    // Format -> reparse -> format produces identical canonical output.
+    let fmt1 = format(doc)
+    let doc2 = parse(String.as_str(fmt1)) catch |_| {
+        assert(false)
+        doc_new()
+    }
+    let fmt2 = format(doc2)
+    assert(String.as_str(fmt1) == String.as_str(fmt2))
+
+    match get_path(doc2, "whole_flt") {
+        .Some(id) => {
+            assert(kind(doc2, id) == ValKind.Float)
+            match as_f64(doc2, id) {
+                .Some(v) => assert(v == 42.0),
+                .None => assert(false),
+            }
+        }
+        .None => assert(false),
+    }
+    match get_path(doc2, "flt") {
+        .Some(id) => match as_f64(doc2, id) {
+            .Some(v) => assert(bitcast.[u64](v) == bitcast.[u64](3.141592653589793)),
+            .None => assert(false),
+        },
+        .None => assert(false),
+    }
+}
+
+test "toml parse rejects duplicate keys table redefinitions invalid numbers and depth limit" {
+    var saw_dup = false
+    let _ = parse("a = 1\na = 2\n") catch |e| {
+        match e {
+            .DuplicateKey => { saw_dup = true },
+            _ => {},
+        }
+        doc_new()
+    }
+    assert(saw_dup)
+
+    var saw_redef1 = false
+    let _ = parse("[a]\nx = 1\n[a]\ny = 2\n") catch |e| {
+        match e {
+            .TableRedefinition => { saw_redef1 = true },
+            _ => {},
+        }
+        doc_new()
+    }
+    assert(saw_redef1)
+
+    var saw_redef2 = false
+    let _ = parse("a.b = 1\n[a]\nc = 2\n") catch |e| {
+        match e {
+            .TableRedefinition => { saw_redef2 = true },
+            _ => {},
+        }
+        doc_new()
+    }
+    assert(saw_redef2)
+
+    var saw_redef3 = false
+    let _ = parse("a = { x = 1 }\n[a.y]\nz = 2\n") catch |e| {
+        match e {
+            .TableRedefinition => { saw_redef3 = true },
+            _ => {},
+        }
+        doc_new()
+    }
+    assert(saw_redef3)
+
+    var saw_redef4 = false
+    let _ = parse("[a.b.c]\nx = 1\n[a]\nb.d = 2\n[a.b]\ne = 3\n") catch |e| {
+        match e {
+            .TableRedefinition => { saw_redef4 = true },
+            _ => {},
+        }
+        doc_new()
+    }
+    assert(saw_redef4)
+
+    let bad_nums: [Str; 5] = ["x = 01\n", "x = 1.\n", "x = .5\n", "x = 1__2\n", "x = +0x10\n"]
+    for i in 0usize..5usize {
+        var failed = false
+        let _ = parse(bad_nums[i]) catch |_| {
+            failed = true
+            doc_new()
+        }
+        assert(failed)
+    }
+
+    var deep = Vec.[u8].with_capacity(300usize)
+    Vec.extend_from_slice(inout deep, "a = ")
+    for _ in 0usize..140usize {
+        Vec.push(inout deep, '[')
+    }
+    for _ in 0usize..140usize {
+        Vec.push(inout deep, ']')
+    }
+    var saw_depth = false
+    let _ = parse(Vec.as_slice(deep)) catch |e| {
+        match e {
+            .MaxDepthExceeded => { saw_depth = true },
+            _ => {},
+        }
+        doc_new()
+    }
+    assert(saw_depth)
+
+    // Deep dotted key past MAX_DEPTH fails with MaxDepthExceeded.
+    var deep_dotted = Vec.[u8].new()
+    for i in 0usize..130usize {
+        if i > 0usize {
+            Vec.push(inout deep_dotted, '.')
+        }
+        Vec.push(inout deep_dotted, 'k')
+    }
+    Vec.extend_from_slice(inout deep_dotted, " = 1\n")
+    var saw_dotted_depth = false
+    let _ = parse(Vec.as_slice(deep_dotted)) catch |e| {
+        match e {
+            .MaxDepthExceeded => { saw_dotted_depth = true },
+            _ => {},
+        }
+        doc_new()
+    }
+    assert(saw_dotted_depth)
+
+    // Deep table header past MAX_DEPTH fails with MaxDepthExceeded.
+    var deep_hdr = Vec.[u8].new()
+    Vec.push(inout deep_hdr, '[')
+    for i in 0usize..130usize {
+        if i > 0usize {
+            Vec.push(inout deep_hdr, '.')
+        }
+        Vec.push(inout deep_hdr, 't')
+    }
+    Vec.extend_from_slice(inout deep_hdr, "]\nx = 1\n")
+    var saw_hdr_depth = false
+    let _ = parse(Vec.as_slice(deep_hdr)) catch |e| {
+        match e {
+            .MaxDepthExceeded => { saw_hdr_depth = true },
+            _ => {},
+        }
+        doc_new()
+    }
+    assert(saw_hdr_depth)
+
+    // Combined table header + dotted key + nested array past MAX_DEPTH fails with MaxDepthExceeded.
+    var combined = Vec.[u8].new()
+    Vec.push(inout combined, '[')
+    for i in 0usize..60usize {
+        if i > 0usize {
+            Vec.push(inout combined, '.')
+        }
+        Vec.push(inout combined, 'h')
+    }
+    Vec.extend_from_slice(inout combined, "]\n")
+    for i in 0usize..60usize {
+        if i > 0usize {
+            Vec.push(inout combined, '.')
+        }
+        Vec.push(inout combined, 'd')
+    }
+    Vec.extend_from_slice(inout combined, " = ")
+    for _ in 0usize..12usize {
+        Vec.push(inout combined, '[')
+    }
+    for _ in 0usize..12usize {
+        Vec.push(inout combined, ']')
+    }
+    Vec.push(inout combined, '\n')
+    var saw_comb_depth = false
+    let _ = parse(Vec.as_slice(combined)) catch |e| {
+        match e {
+            .MaxDepthExceeded => { saw_comb_depth = true },
+            _ => {},
+        }
+        doc_new()
+    }
+    assert(saw_comb_depth)
+}
