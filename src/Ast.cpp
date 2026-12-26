@@ -221,6 +221,12 @@ const char* nodeKindName(NodeKind kind)
         return "PatPath";
     case NodeKind::PatternTuple:
         return "PatTuple";
+    case NodeKind::PatternStruct:
+        return "PatStruct";
+    case NodeKind::PatternField:
+        return "PatField";
+    case NodeKind::PatternOr:
+        return "PatOr";
     }
     return "Unknown";
 }
@@ -272,6 +278,7 @@ void dumpNode(const AstPool& ast, NodeId id, const StringPool& strings, std::ost
         flag(kFlagCpp, "cpp");
         flag(kFlagSlice, "slice");
         flag(kFlagNeg, "neg");
+        flag(kFlagRest, "..");
         out << ']';
     }
     out << '\n';
@@ -294,6 +301,8 @@ void dumpNode(const AstPool& ast, NodeId id, const StringPool& strings, std::ost
     case NodeKind::RaceExpr:
     case NodeKind::TypeTuple:
     case NodeKind::PatternTuple:
+    case NodeKind::PatternStruct:
+    case NodeKind::PatternOr:
     case NodeKind::OverlayDecl:
     case NodeKind::CapDecl:
     case NodeKind::CapsetDecl:
@@ -392,6 +401,7 @@ void dumpNode(const AstPool& ast, NodeId id, const StringPool& strings, std::ost
     case NodeKind::Contract:
     case NodeKind::AttrArg:
     case NodeKind::FailsItem:
+    case NodeKind::PatternField:
         dumpNode(ast, ast.a[id], strings, out, depth + 1);
         break;
     default:
@@ -449,6 +459,8 @@ NodeId cloneSubtree(AstPool& ast, NodeId root)
     case NodeKind::RaceExpr:
     case NodeKind::TypeTuple:
     case NodeKind::PatternTuple:
+    case NodeKind::PatternStruct:
+    case NodeKind::PatternOr:
     case NodeKind::OverlayDecl:
     case NodeKind::CapDecl:
     case NodeKind::CapsetDecl:
@@ -546,7 +558,8 @@ NodeId cloneSubtree(AstPool& ast, NodeId root)
     case NodeKind::CapBind:
     case NodeKind::Contract:
     case NodeKind::AttrArg:
-    case NodeKind::FailsItem: {
+    case NodeKind::FailsItem:
+    case NodeKind::PatternField: {
         // UnaryExpr stores TokenKind in c; leave fc untouched.
         fa = cloneSubtree(ast, fa);
         break;

@@ -532,6 +532,8 @@ const char* tokenKindName(TokenKind kind)
         return "'&'";
     case TokenKind::Pipe:
         return "'|'";
+    case TokenKind::PipeGt:
+        return "'|>'";
     case TokenKind::Caret:
         return "'^'";
     case TokenKind::Shl:
@@ -892,7 +894,11 @@ TokenPool lexFile(FileId fileId, const SourceManager& sources, StringPool& strin
             emit(TokenKind::Amp, 1);
             break;
         case '|':
-            emit(TokenKind::Pipe, 1);
+            if (peek(1) == '>') {
+                emit(TokenKind::PipeGt, 2);
+            } else {
+                emit(TokenKind::Pipe, 1);
+            }
             break;
         case '/':
             emit(TokenKind::Slash, 1);

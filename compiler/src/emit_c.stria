@@ -1051,11 +1051,22 @@ fn collect_pattern_locals(in pool: ast.AstPool, in sr: sema.SemaResult, pat: u32
         }
         return
     }
-    if pk == ast.NODE_PATTERN_TUPLE {
+    if (pk == ast.NODE_PATTERN_TUPLE) or (pk == ast.NODE_PATTERN_OR) {
         let s = pool.a[usize.from(pat)]
         let c = pool.b[usize.from(pat)]
         for i in 0u32..c {
             collect_pattern_locals(pool, sr, list_item(pool, s, i), inout inner_locals)
+        }
+        return
+    }
+    if pk == ast.NODE_PATTERN_STRUCT {
+        let s = pool.a[usize.from(pat)]
+        let c = pool.b[usize.from(pat)]
+        for i in 0u32..c {
+            let fp = list_item(pool, s, i)
+            if fp != ast.INVALID_NODE {
+                collect_pattern_locals(pool, sr, pool.a[usize.from(fp)], inout inner_locals)
+            }
         }
     }
 }
@@ -2736,7 +2747,8 @@ fn fn_types_abi_match(in tp: types.TypePool, a_id: u32, b_id: u32) -> bool {
         if m1 != m2 {
             let both_in = ((m1 == types.PARAM_IN) or (m1 == types.PARAM_IN_BORROW)) and ((m2 == types.PARAM_IN) or (m2 == types.PARAM_IN_BORROW))
             let pty = tp.fn_types[ap].param_types[i]
-            if (!both_in) or (pass_param_by_ptr(tp, pty, m1) != pass_param_by_ptr(tp, pty, m2)) or (pass_param_const_ptr(tp, pty, m1) != pass_param_const_ptr(tp, pty, m2)) {
+            let plain_in_move = types.is_plain(tp, pty) and ((m1 == types.PARAM_IN) or (m1 == types.PARAM_MOVE)) and ((m2 == types.PARAM_IN) or (m2 == types.PARAM_MOVE))
+            if ((!both_in) and (!plain_in_move)) or (pass_param_by_ptr(tp, pty, m1) != pass_param_by_ptr(tp, pty, m2)) or (pass_param_const_ptr(tp, pty, m1) != pass_param_const_ptr(tp, pty, m2)) {
                 return false
             }
         }
@@ -4547,6 +4559,42 @@ fn emit_bind_pattern(
             let f_val = String.fmt("{}.f{}", String.as_str(tmp), i)
             emit_bind_pattern(inout em, pool, sr, strings, list_item(pool, s, i), String.as_str(f_val), sr.types.tuples[tp_idx].elems[usize.from(i)], inout dst, ind, own_values)
         }
+        return
+    }
+    if pk == ast.NODE_PATTERN_STRUCT {
+        let tmp = fresh_tmp(inout em)
+        let ct = c_type(sr.types, strings, ty)
+        push_indent(inout dst, ind)
+        push_owned(inout dst, String.fmt("{} {} = {};\n", String.as_str(ct), String.as_str(tmp), val))
+        push_indent(inout dst, ind)
+        push_owned(inout dst, String.fmt("(void){};\n", String.as_str(tmp)))
+        let s = pool.a[usize.from(pat)]
+        let c = pool.b[usize.from(pat)]
+        let sp_idx = usize.from(types.payload_of(sr.types, ty))
+        let fn_cnt = Vec.len(sr.types.structs[sp_idx].fields)
+        let pfx = struct_field_prefix(sr.types, ty)
+        var bound = Vec.[u8].new()
+        Vec.resize(inout bound, fn_cnt, 0u8)
+        for i in 0u32..c {
+            let fp = list_item(pool, s, i)
+            if fp == ast.INVALID_NODE { continue }
+            let fidx = usize.from(node_tgt(sr, fp))
+            if fidx < fn_cnt {
+                bound[fidx] = 1u8
+                let fnm = intern.get(strings, sr.types.structs[sp_idx].fields[fidx].name)
+                let f_val = String.fmt("{}.{}{}", String.as_str(tmp), pfx, fnm)
+                emit_bind_pattern(inout em, pool, sr, strings, pool.a[usize.from(fp)], String.as_str(f_val), sr.types.structs[sp_idx].fields[fidx].ty, inout dst, ind, own_values)
+            }
+        }
+        if own_values {
+            for j in 0usize..fn_cnt {
+                if (bound[j] == 0u8) and types.needs_drop(sr.types, sr.types.structs[sp_idx].fields[j].ty) {
+                    let fnm = intern.get(strings, sr.types.structs[sp_idx].fields[j].name)
+                    let f_val = String.fmt("{}.{}{}", String.as_str(tmp), pfx, fnm)
+                    emit_drop_call(sr.types, inout dst, String.as_str(f_val), sr.types.structs[sp_idx].fields[j].ty, ind)
+                }
+            }
+        }
     }
 }
 
@@ -4612,7 +4660,7 @@ fn emit_block(
         let st = list_item(pool, s, i)
         let is_last = (i + 1u32) == c
         result = emit_stmt(inout em, pool, sr, rm, sm, strings, st, is_last and want_value, inout dst, ind, inout diags)
-        if node_ty(sr, st) == types.TY_NEVER {
+        if (node_ty(sr, st) == types.TY_NEVER) or String.is_empty(result) {
             terminated = true
             break
         }
@@ -5206,12 +5254,13 @@ fn emit_stmt(
             let rt = fresh_tmp(inout em)
             if (val_node != ast.INVALID_NODE) and (em.cur_return_type != types.TY_UNIT) and (em.cur_return_type != types.TY_NEVER) {
                 let v = emit_move_or_expr(inout em, pool, sr, rm, sm, strings, val_node, inout dst, ind, inout diags)
-                if node_ty(sr, val_node) == types.TY_NEVER { return String.new() }
+                if (node_ty(sr, val_node) == types.TY_NEVER) or String.is_empty(v) { return String.new() }
                 push_indent(inout dst, ind)
                 push_owned(inout dst, String.fmt("{} {}; {}.is_err = false; {}.u.ok = {};\n", String.as_str(res_ty), String.as_str(rt), String.as_str(rt), String.as_str(rt), String.as_str(v)))
             } else {
                 if val_node != ast.INVALID_NODE {
                     let v = emit_move_or_expr(inout em, pool, sr, rm, sm, strings, val_node, inout dst, ind, inout diags)
+                    if (node_ty(sr, val_node) == types.TY_NEVER) or String.is_empty(v) { return String.new() }
                     emit_discard_value(inout em, sr.types, strings, inout dst, String.as_str(v), node_ty(sr, val_node), ind)
                 }
                 push_indent(inout dst, ind)
@@ -5224,7 +5273,7 @@ fn emit_stmt(
         }
         if (val_node != ast.INVALID_NODE) and (em.cur_return_type != types.TY_UNIT) and (em.cur_return_type != types.TY_NEVER) {
             let v = emit_move_or_expr(inout em, pool, sr, rm, sm, strings, val_node, inout dst, ind, inout diags)
-            if node_ty(sr, val_node) == types.TY_NEVER { return String.new() }
+            if (node_ty(sr, val_node) == types.TY_NEVER) or String.is_empty(v) { return String.new() }
             let rt = fresh_tmp(inout em)
             let rct = c_type(sr.types, strings, em.cur_return_type)
             push_indent(inout dst, ind)
@@ -5235,6 +5284,7 @@ fn emit_stmt(
         } else {
             if val_node != ast.INVALID_NODE {
                 let v = emit_move_or_expr(inout em, pool, sr, rm, sm, strings, val_node, inout dst, ind, inout diags)
+                if (node_ty(sr, val_node) == types.TY_NEVER) or String.is_empty(v) { return String.new() }
                 emit_discard_value(inout em, sr.types, strings, inout dst, String.as_str(v), node_ty(sr, val_node), ind)
             }
             emit_cleanups_range(inout em, pool, sr, rm, sm, strings, inout dst, 0usize, ind, false, inout diags)
@@ -5534,11 +5584,73 @@ fn emit_move_or_expr(
 // Expressions, Binary Ops, and Match Emission
 // ============================================================================
 
-fn emit_pattern_condition(in pool: ast.AstPool, in sr: sema.SemaResult, in strings: intern.StringInterner, pat: u32, scrut: Str, st: u32) -> String needs Alloc {
-    if pat == ast.INVALID_NODE { return String.from_str("false") }
+fn emit_match_pattern_sub_seq(
+    inout em: Emitter,
+    in pool: ast.AstPool,
+    in sr: sema.SemaResult,
+    in strings: intern.StringInterner,
+    in sub_pats: Vec[u32],
+    in sub_scruts: Vec[String],
+    in sub_tys: Vec[u32],
+    idx: usize,
+    matched_var: Str,
+    do_bind: bool,
+    inout dst: String,
+    ind: u32,
+) needs Alloc {
+    if idx >= Vec.len(sub_pats) {
+        push_indent(inout dst, ind)
+        push_owned(inout dst, String.fmt("{} = true;\n", matched_var))
+        return
+    }
+    let ok_tmp = fresh_tmp(inout em)
+    push_indent(inout dst, ind)
+    push_owned(inout dst, String.fmt("bool {} = false;\n", String.as_str(ok_tmp)))
+    emit_match_pattern_test(inout em, pool, sr, strings, sub_pats[idx], String.as_str(sub_scruts[idx]), sub_tys[idx], String.as_str(ok_tmp), do_bind, inout dst, ind)
+    push_indent(inout dst, ind)
+    push_owned(inout dst, String.fmt("if ({}) {{\n", String.as_str(ok_tmp)))
+    emit_match_pattern_sub_seq(inout em, pool, sr, strings, sub_pats, sub_scruts, sub_tys, idx + 1usize, matched_var, do_bind, inout dst, ind + 1u32)
+    push_indent(inout dst, ind)
+    String.push_str(inout dst, "}\n")
+}
+
+fn emit_match_pattern_test(
+    inout em: Emitter,
+    in pool: ast.AstPool,
+    in sr: sema.SemaResult,
+    in strings: intern.StringInterner,
+    pat: u32,
+    scrut: Str,
+    st: u32,
+    matched_var: Str,
+    do_bind: bool,
+    inout dst: String,
+    ind: u32,
+) needs Alloc {
+    if pat == ast.INVALID_NODE { return }
     let pi = usize.from(pat)
     let pk = pool.kinds[pi]
-    if pk == ast.NODE_PATTERN_WILD { return String.from_str("true") }
+    if pk == ast.NODE_PATTERN_WILD {
+        push_indent(inout dst, ind)
+        push_owned(inout dst, String.fmt("{} = true;\n", matched_var))
+        return
+    }
+    if pk == ast.NODE_PATTERN_OR {
+        let s = pool.a[pi]
+        let c = pool.b[pi]
+        for i in 0u32..c {
+            if i == 0u32 {
+                emit_match_pattern_test(inout em, pool, sr, strings, list_item(pool, s, i), scrut, st, matched_var, do_bind, inout dst, ind)
+            } else {
+                push_indent(inout dst, ind)
+                push_owned(inout dst, String.fmt("if (!{}) {{\n", matched_var))
+                emit_match_pattern_test(inout em, pool, sr, strings, list_item(pool, s, i), scrut, st, matched_var, do_bind, inout dst, ind + 1u32)
+                push_indent(inout dst, ind)
+                String.push_str(inout dst, "}\n")
+            }
+        }
+        return
+    }
     if pk == ast.NODE_PATTERN_LIT {
         let tk = u8.trunc(pool.c[pi])
         let pat_ty = node_ty(sr, pat)
@@ -5552,88 +5664,135 @@ fn emit_pattern_condition(in pool: ast.AstPool, in sr: sema.SemaResult, in strin
         } else {
             emit_literal(pool, sr, strings, pat, pat_ty)
         }
+        push_indent(inout dst, ind)
         if st == types.TY_STR {
-            return String.fmt("stria_str_eq({}, {})", scrut, String.as_str(full_lit))
+            push_owned(inout dst, String.fmt("{} = stria_str_eq({}, {});\n", matched_var, scrut, String.as_str(full_lit)))
+        } else {
+            push_owned(inout dst, String.fmt("{} = ({} == {});\n", matched_var, scrut, String.as_str(full_lit)))
         }
-        return String.fmt("{} == {}", scrut, String.as_str(full_lit))
+        return
+    }
+    if pk == ast.NODE_PATTERN_TUPLE {
+        let s = pool.a[pi]
+        let c = pool.b[pi]
+        let tp_idx = usize.from(types.payload_of(sr.types, st))
+        var sub_pats = Vec.[u32].with_capacity(usize.from(c))
+        var sub_scruts = Vec.[String].with_capacity(usize.from(c))
+        var sub_tys = Vec.[u32].with_capacity(usize.from(c))
+        for i in 0u32..c {
+            Vec.push(inout sub_pats, list_item(pool, s, i))
+            Vec.push(inout sub_scruts, String.fmt("{}.f{}", scrut, i))
+            Vec.push(inout sub_tys, sr.types.tuples[tp_idx].elems[usize.from(i)])
+        }
+        emit_match_pattern_sub_seq(inout em, pool, sr, strings, sub_pats, sub_scruts, sub_tys, 0usize, matched_var, do_bind, inout dst, ind)
+        return
+    }
+    if pk == ast.NODE_PATTERN_STRUCT {
+        let s = pool.a[pi]
+        let c = pool.b[pi]
+        let sp_idx = usize.from(types.payload_of(sr.types, st))
+        let fn_cnt = Vec.len(sr.types.structs[sp_idx].fields)
+        let pfx = struct_field_prefix(sr.types, st)
+        var sub_pats = Vec.[u32].with_capacity(usize.from(c))
+        var sub_scruts = Vec.[String].with_capacity(usize.from(c))
+        var sub_tys = Vec.[u32].with_capacity(usize.from(c))
+        for i in 0u32..c {
+            let fp = list_item(pool, s, i)
+            if fp == ast.INVALID_NODE { continue }
+            let fidx = usize.from(node_tgt(sr, fp))
+            if fidx < fn_cnt {
+                let fnm = intern.get(strings, sr.types.structs[sp_idx].fields[fidx].name)
+                Vec.push(inout sub_pats, pool.a[usize.from(fp)])
+                Vec.push(inout sub_scruts, String.fmt("{}.{}{}", scrut, pfx, fnm))
+                Vec.push(inout sub_tys, sr.types.structs[sp_idx].fields[fidx].ty)
+            }
+        }
+        emit_match_pattern_sub_seq(inout em, pool, sr, strings, sub_pats, sub_scruts, sub_tys, 0usize, matched_var, do_bind, inout dst, ind)
+        return
     }
     if (pk == ast.NODE_PATTERN_DOT_VARIANT) or (pk == ast.NODE_PATTERN_PATH) {
         let tk = node_tk(sr, pat)
-        if tk == sema.TGT_LOCAL { return String.from_str("true") }
-        if tk == sema.TGT_OPTION_SOME { return String.fmt("{}.has_value", scrut) }
-        if tk == sema.TGT_OPTION_NONE { return String.fmt("!{}.has_value", scrut) }
+        if tk == sema.TGT_LOCAL {
+            if do_bind {
+                let lid = node_tgt(sr, pat)
+                let lnm = local_c_name(sr, strings, lid)
+                push_indent(inout dst, ind)
+                push_owned(inout dst, String.fmt("{} = {};\n", String.as_str(lnm), scrut))
+            }
+            push_indent(inout dst, ind)
+            push_owned(inout dst, String.fmt("{} = true;\n", matched_var))
+            return
+        }
+        if tk == sema.TGT_OPTION_NONE {
+            push_indent(inout dst, ind)
+            push_owned(inout dst, String.fmt("{} = !({}.has_value);\n", matched_var, scrut))
+            return
+        }
+        if tk == sema.TGT_OPTION_SOME {
+            push_indent(inout dst, ind)
+            push_owned(inout dst, String.fmt("if ({}.has_value) {{\n", scrut))
+            if pool.b[pi] == 1u32 {
+                let inner = sr.types.options[usize.from(types.payload_of(sr.types, st))]
+                let sv = String.fmt("{}.value", scrut)
+                emit_match_pattern_test(inout em, pool, sr, strings, list_item(pool, pool.a[pi], 0u32), String.as_str(sv), inner, matched_var, do_bind, inout dst, ind + 1u32)
+            } else {
+                push_indent(inout dst, ind + 1u32)
+                push_owned(inout dst, String.fmt("{} = true;\n", matched_var))
+            }
+            push_indent(inout dst, ind)
+            String.push_str(inout dst, "}\n")
+            return
+        }
         if tk == sema.TGT_ENUM_VARIANT {
             let vidx = node_tgt(sr, pat)
-            if types.kind_of(sr.types, st) == types.TK_ENUM {
+            let sk = types.kind_of(sr.types, st)
+            if sk == types.TK_ENUM {
                 let ep = usize.from(types.payload_of(sr.types, st))
                 if sr.types.enums[ep].is_open_extern_c {
                     let val = sr.types.enums[ep].variants[usize.from(vidx)].value
-                    return String.fmt("((int64_t)({}) == {}LL)", scrut, val)
+                    push_indent(inout dst, ind)
+                    push_owned(inout dst, String.fmt("{} = ((int64_t)({}) == {}LL);\n", matched_var, scrut, val))
+                    return
                 }
+                push_indent(inout dst, ind)
+                push_owned(inout dst, String.fmt("if ({}.tag == {}u) {{\n", scrut, vidx))
+                let vi = usize.from(vidx)
+                let pn = Vec.len(sr.types.enums[ep].variants[vi].payloads)
+                let bc = usize.from(pool.b[pi])
+                let n = if bc < pn { bc } else { pn }
+                var sub_pats = Vec.[u32].with_capacity(n)
+                var sub_scruts = Vec.[String].with_capacity(n)
+                var sub_tys = Vec.[u32].with_capacity(n)
+                for j in 0usize..n {
+                    Vec.push(inout sub_pats, list_item(pool, pool.a[pi], u32.trunc(j)))
+                    Vec.push(inout sub_scruts, String.fmt("{}.u.v{}.p{}", scrut, vidx, j))
+                    Vec.push(inout sub_tys, sr.types.enums[ep].variants[vi].payloads[j])
+                }
+                emit_match_pattern_sub_seq(inout em, pool, sr, strings, sub_pats, sub_scruts, sub_tys, 0usize, matched_var, do_bind, inout dst, ind + 1u32)
+                push_indent(inout dst, ind)
+                String.push_str(inout dst, "}\n")
+                return
             }
-            return String.fmt("{}.tag == {}u", scrut, vidx)
-        }
-    }
-    String.from_str("false")
-}
-
-fn emit_match_pattern_bindings(
-    inout em: Emitter,
-    in pool: ast.AstPool,
-    in sr: sema.SemaResult,
-    in strings: intern.StringInterner,
-    pat: u32,
-    scrut: Str,
-    st: u32,
-    inout dst: String,
-    ind: u32,
-    own_values: bool,
-) needs Alloc {
-    if pat == ast.INVALID_NODE { return }
-    let pi = usize.from(pat)
-    if pool.kinds[pi] == ast.NODE_PATTERN_WILD {
-        if own_values and types.needs_drop(sr.types, st) {
-            emit_drop_call(sr.types, inout dst, scrut, st, ind)
-        }
-        return
-    }
-    let tk = node_tk(sr, pat)
-    if tk == sema.TGT_LOCAL {
-        emit_bind_pattern(inout em, pool, sr, strings, pat, scrut, st, inout dst, ind, own_values)
-        return
-    }
-    if (tk == sema.TGT_OPTION_SOME) and (pool.b[pi] == 1u32) {
-        let inner = sr.types.options[usize.from(types.payload_of(sr.types, st))]
-        let sv = String.fmt("{}.value", scrut)
-        emit_bind_pattern(inout em, pool, sr, strings, list_item(pool, pool.a[pi], 0u32), String.as_str(sv), inner, inout dst, ind, own_values)
-        return
-    }
-    if tk == sema.TGT_ENUM_VARIANT {
-        let vidx = node_tgt(sr, pat)
-        if types.kind_of(sr.types, st) == types.TK_ENUM {
-            let ep = usize.from(types.payload_of(sr.types, st))
-            let vi = usize.from(vidx)
-            let pn = Vec.len(sr.types.enums[ep].variants[vi].payloads)
-            let bc = usize.from(pool.b[pi])
-            let n = if bc < pn { bc } else { pn }
-            for j in 0usize..n {
-                let fld = String.fmt("{}.u.v{}.p{}", scrut, vidx, j)
-                emit_bind_pattern(inout em, pool, sr, strings, list_item(pool, pool.a[pi], u32.trunc(j)), String.as_str(fld), sr.types.enums[ep].variants[vi].payloads[j], inout dst, ind, own_values)
-            }
-        } else if types.kind_of(sr.types, st) == types.TK_ERROR_UNION {
-            let ep = usize.from(types.payload_of(sr.types, st))
-            let vty = sr.types.error_unions[ep].variants[usize.from(vidx)]
-            let fld = String.fmt("{}.u.v{}", scrut, vidx)
-            if pool.b[pi] == 1u32 {
-                emit_bind_pattern(inout em, pool, sr, strings, list_item(pool, pool.a[pi], 0u32), String.as_str(fld), vty, inout dst, ind, own_values)
-            } else if own_values and types.needs_drop(sr.types, vty) {
-                emit_drop_call(sr.types, inout dst, String.as_str(fld), vty, ind)
+            if sk == types.TK_ERROR_UNION {
+                let ep = usize.from(types.payload_of(sr.types, st))
+                let vty = sr.types.error_unions[ep].variants[usize.from(vidx)]
+                push_indent(inout dst, ind)
+                push_owned(inout dst, String.fmt("if ({}.tag == {}u) {{\n", scrut, vidx))
+                if pool.b[pi] == 1u32 {
+                    let fld = String.fmt("{}.u.v{}", scrut, vidx)
+                    emit_match_pattern_test(inout em, pool, sr, strings, list_item(pool, pool.a[pi], 0u32), String.as_str(fld), vty, matched_var, do_bind, inout dst, ind + 1u32)
+                } else {
+                    push_indent(inout dst, ind + 1u32)
+                    push_owned(inout dst, String.fmt("{} = true;\n", matched_var))
+                }
+                push_indent(inout dst, ind)
+                String.push_str(inout dst, "}\n")
             }
         }
     }
 }
 
-fn emit_commit_match_pattern_ownership(
+fn emit_drop_discarded_in_matched_pattern(
     inout em: Emitter,
     in pool: ast.AstPool,
     in sr: sema.SemaResult,
@@ -5644,45 +5803,108 @@ fn emit_commit_match_pattern_ownership(
     inout dst: String,
     ind: u32,
 ) needs Alloc {
-    if pat == ast.INVALID_NODE { return }
+    if (pat == ast.INVALID_NODE) or (!types.needs_drop(sr.types, st)) { return }
     let pi = usize.from(pat)
-    if pool.kinds[pi] == ast.NODE_PATTERN_WILD {
-        if types.needs_drop(sr.types, st) {
-            emit_drop_call(sr.types, inout dst, scrut, st, ind)
+    let pk = pool.kinds[pi]
+    if (pk == ast.NODE_PATTERN_WILD) or (pk == ast.NODE_PATTERN_LIT) {
+        emit_drop_call(sr.types, inout dst, scrut, st, ind)
+        return
+    }
+    if pk == ast.NODE_PATTERN_OR {
+        let s = pool.a[pi]
+        let c = pool.b[pi]
+        let done_tmp = fresh_tmp(inout em)
+        push_indent(inout dst, ind)
+        push_owned(inout dst, String.fmt("bool {} = false;\n", String.as_str(done_tmp)))
+        for i in 0u32..c {
+            let alt = list_item(pool, s, i)
+            let ok_tmp = fresh_tmp(inout em)
+            push_indent(inout dst, ind)
+            push_owned(inout dst, String.fmt("if (!{}) {{\n", String.as_str(done_tmp)))
+            push_indent(inout dst, ind + 1u32)
+            push_owned(inout dst, String.fmt("bool {} = false;\n", String.as_str(ok_tmp)))
+            emit_match_pattern_test(inout em, pool, sr, strings, alt, scrut, st, String.as_str(ok_tmp), false, inout dst, ind + 1u32)
+            push_indent(inout dst, ind + 1u32)
+            push_owned(inout dst, String.fmt("if ({}) {{\n", String.as_str(ok_tmp)))
+            push_indent(inout dst, ind + 2u32)
+            push_owned(inout dst, String.fmt("{} = true;\n", String.as_str(done_tmp)))
+            emit_drop_discarded_in_matched_pattern(inout em, pool, sr, strings, alt, scrut, st, inout dst, ind + 2u32)
+            push_indent(inout dst, ind + 1u32)
+            String.push_str(inout dst, "}\n")
+            push_indent(inout dst, ind)
+            String.push_str(inout dst, "}\n")
         }
         return
     }
-    let tk = node_tk(sr, pat)
-    if tk == sema.TGT_LOCAL {
-        emit_commit_pattern_ownership(inout em, pool, sr, strings, pat, scrut, st, inout dst, ind)
+    if pk == ast.NODE_PATTERN_TUPLE {
+        let s = pool.a[pi]
+        let c = pool.b[pi]
+        let tp_idx = usize.from(types.payload_of(sr.types, st))
+        for i in 0u32..c {
+            let fld = String.fmt("{}.f{}", scrut, i)
+            emit_drop_discarded_in_matched_pattern(inout em, pool, sr, strings, list_item(pool, s, i), String.as_str(fld), sr.types.tuples[tp_idx].elems[usize.from(i)], inout dst, ind)
+        }
         return
     }
-    if (tk == sema.TGT_OPTION_SOME) and (pool.b[pi] == 1u32) {
-        let inner = sr.types.options[usize.from(types.payload_of(sr.types, st))]
-        let sv = String.fmt("{}.value", scrut)
-        emit_commit_pattern_ownership(inout em, pool, sr, strings, list_item(pool, pool.a[pi], 0u32), String.as_str(sv), inner, inout dst, ind)
-        return
-    }
-    if tk == sema.TGT_ENUM_VARIANT {
-        let vidx = node_tgt(sr, pat)
-        if types.kind_of(sr.types, st) == types.TK_ENUM {
-            let ep = usize.from(types.payload_of(sr.types, st))
-            let vi = usize.from(vidx)
-            let pn = Vec.len(sr.types.enums[ep].variants[vi].payloads)
-            let bc = usize.from(pool.b[pi])
-            let n = if bc < pn { bc } else { pn }
-            for j in 0usize..n {
-                let fld = String.fmt("{}.u.v{}.p{}", scrut, vidx, j)
-                emit_commit_pattern_ownership(inout em, pool, sr, strings, list_item(pool, pool.a[pi], u32.trunc(j)), String.as_str(fld), sr.types.enums[ep].variants[vi].payloads[j], inout dst, ind)
+    if pk == ast.NODE_PATTERN_STRUCT {
+        let s = pool.a[pi]
+        let c = pool.b[pi]
+        let sp_idx = usize.from(types.payload_of(sr.types, st))
+        let fn_cnt = Vec.len(sr.types.structs[sp_idx].fields)
+        let pfx = struct_field_prefix(sr.types, st)
+        var listed = Vec.[u8].new()
+        Vec.resize(inout listed, fn_cnt, 0u8)
+        for i in 0u32..c {
+            let fp = list_item(pool, s, i)
+            if fp == ast.INVALID_NODE { continue }
+            let fidx = usize.from(node_tgt(sr, fp))
+            if fidx < fn_cnt {
+                listed[fidx] = 1u8
+                let fnm = intern.get(strings, sr.types.structs[sp_idx].fields[fidx].name)
+                let fld = String.fmt("{}.{}{}", scrut, pfx, fnm)
+                emit_drop_discarded_in_matched_pattern(inout em, pool, sr, strings, pool.a[usize.from(fp)], String.as_str(fld), sr.types.structs[sp_idx].fields[fidx].ty, inout dst, ind)
             }
-        } else if types.kind_of(sr.types, st) == types.TK_ERROR_UNION {
-            let ep = usize.from(types.payload_of(sr.types, st))
-            let vty = sr.types.error_unions[ep].variants[usize.from(vidx)]
-            let fld = String.fmt("{}.u.v{}", scrut, vidx)
-            if pool.b[pi] == 1u32 {
-                emit_commit_pattern_ownership(inout em, pool, sr, strings, list_item(pool, pool.a[pi], 0u32), String.as_str(fld), vty, inout dst, ind)
-            } else if types.needs_drop(sr.types, vty) {
-                emit_drop_call(sr.types, inout dst, String.as_str(fld), vty, ind)
+        }
+        for j in 0usize..fn_cnt {
+            if (listed[j] == 0u8) and types.needs_drop(sr.types, sr.types.structs[sp_idx].fields[j].ty) {
+                let fnm = intern.get(strings, sr.types.structs[sp_idx].fields[j].name)
+                let fld = String.fmt("{}.{}{}", scrut, pfx, fnm)
+                emit_drop_call(sr.types, inout dst, String.as_str(fld), sr.types.structs[sp_idx].fields[j].ty, ind)
+            }
+        }
+        return
+    }
+    if (pk == ast.NODE_PATTERN_DOT_VARIANT) or (pk == ast.NODE_PATTERN_PATH) {
+        let tk = node_tk(sr, pat)
+        if (tk == sema.TGT_LOCAL) or (tk == sema.TGT_OPTION_NONE) { return }
+        if (tk == sema.TGT_OPTION_SOME) and (pool.b[pi] == 1u32) {
+            let inner = sr.types.options[usize.from(types.payload_of(sr.types, st))]
+            let sv = String.fmt("{}.value", scrut)
+            emit_drop_discarded_in_matched_pattern(inout em, pool, sr, strings, list_item(pool, pool.a[pi], 0u32), String.as_str(sv), inner, inout dst, ind)
+            return
+        }
+        if tk == sema.TGT_ENUM_VARIANT {
+            let vidx = node_tgt(sr, pat)
+            let sk = types.kind_of(sr.types, st)
+            if sk == types.TK_ENUM {
+                let ep = usize.from(types.payload_of(sr.types, st))
+                let vi = usize.from(vidx)
+                let pn = Vec.len(sr.types.enums[ep].variants[vi].payloads)
+                let bc = usize.from(pool.b[pi])
+                let n = if bc < pn { bc } else { pn }
+                for j in 0usize..n {
+                    let fld = String.fmt("{}.u.v{}.p{}", scrut, vidx, j)
+                    emit_drop_discarded_in_matched_pattern(inout em, pool, sr, strings, list_item(pool, pool.a[pi], u32.trunc(j)), String.as_str(fld), sr.types.enums[ep].variants[vi].payloads[j], inout dst, ind)
+                }
+            } else if sk == types.TK_ERROR_UNION {
+                let ep = usize.from(types.payload_of(sr.types, st))
+                let vty = sr.types.error_unions[ep].variants[usize.from(vidx)]
+                let fld = String.fmt("{}.u.v{}", scrut, vidx)
+                if pool.b[pi] == 1u32 {
+                    emit_drop_discarded_in_matched_pattern(inout em, pool, sr, strings, list_item(pool, pool.a[pi], 0u32), String.as_str(fld), vty, inout dst, ind)
+                } else if types.needs_drop(sr.types, vty) {
+                    emit_drop_call(sr.types, inout dst, String.as_str(fld), vty, ind)
+                }
             }
         }
     }
@@ -5726,7 +5948,7 @@ fn emit_match_expr(
         res_tmp = fresh_tmp(inout em)
         let rct = c_type(sr.types, strings, res_ty)
         push_indent(inout dst, ind)
-        push_owned(inout dst, String.fmt("{} {} = {{0}};\n", String.as_str(rct), String.as_str(res_tmp)))
+        push_owned(inout dst, String.fmt("STRIA_MAYBE_UNUSED {} {} = {{0}};\n", String.as_str(rct), String.as_str(res_tmp)))
     }
     let end_lbl = fresh_label(inout em, "mend")
     var used_end = false
@@ -5739,64 +5961,96 @@ fn emit_match_expr(
         let pat = pool.a[ai]
         let guard = pool.b[ai]
         let body = pool.c[ai]
-        let cond = emit_pattern_condition(pool, sr, strings, pat, String.as_str(scrut_tmp), st)
-        let cond_tmp = fresh_tmp(inout em)
+
         push_indent(inout dst, ind)
-        push_owned(inout dst, String.fmt("bool {} = {};\n", String.as_str(cond_tmp), String.as_str(cond)))
-        push_indent(inout dst, ind)
-        push_owned(inout dst, String.fmt("if ({}) {{\n", String.as_str(cond_tmp)))
+        String.push_str(inout dst, "{\n")
+        var arm_locals = Vec.[u32].new()
+        collect_pattern_locals(pool, sr, pat, inout arm_locals)
+        for li in 0usize..Vec.len(arm_locals) {
+            let lid = arm_locals[li]
+            let lty = sr.locals[usize.from(lid)].ty
+            let lct = c_type(sr.types, strings, lty)
+            let lnm = local_c_name(sr, strings, lid)
+            push_indent(inout dst, ind + 1u32)
+            push_owned(inout dst, String.fmt("{} {} = {{0}};\n", String.as_str(lct), String.as_str(lnm)))
+            push_indent(inout dst, ind + 1u32)
+            push_owned(inout dst, String.fmt("(void){};\n", String.as_str(lnm)))
+        }
+
+        let match_tmp = fresh_tmp(inout em)
+        push_indent(inout dst, ind + 1u32)
+        push_owned(inout dst, String.fmt("bool {} = false;\n", String.as_str(match_tmp)))
+        emit_match_pattern_test(inout em, pool, sr, strings, pat, String.as_str(scrut_tmp), st, String.as_str(match_tmp), true, inout dst, ind + 1u32)
+        push_indent(inout dst, ind + 1u32)
+        push_owned(inout dst, String.fmt("if ({}) {{\n", String.as_str(match_tmp)))
+
         if guard != ast.INVALID_NODE {
-            emit_match_pattern_bindings(inout em, pool, sr, strings, pat, String.as_str(scrut_tmp), st, inout dst, ind + 1u32, false)
-            let gv = emit_expr(inout em, pool, sr, rm, sm, strings, guard, inout dst, ind + 1u32, inout diags)
+            let gv = emit_expr(inout em, pool, sr, rm, sm, strings, guard, inout dst, ind + 2u32, inout diags)
             if (node_ty(sr, guard) != types.TY_NEVER) and (!String.is_empty(gv)) {
                 let guard_tmp = fresh_tmp(inout em)
-                push_indent(inout dst, ind + 1u32)
+                push_indent(inout dst, ind + 2u32)
                 push_owned(inout dst, String.fmt("bool {} = {};\n", String.as_str(guard_tmp), String.as_str(gv)))
-                push_indent(inout dst, ind + 1u32)
+                push_indent(inout dst, ind + 2u32)
                 push_owned(inout dst, String.fmt("if ({}) {{\n", String.as_str(guard_tmp)))
                 push_scope(inout em)
                 let arm_depth = Vec.len(em.scopes) - 1usize
-                emit_commit_match_pattern_ownership(inout em, pool, sr, strings, pat, String.as_str(scrut_tmp), st, inout dst, ind + 2u32)
+                for li in 0usize..Vec.len(arm_locals) {
+                    let lid = arm_locals[li]
+                    let lty = sr.locals[usize.from(lid)].ty
+                    if types.needs_drop(sr.types, lty) {
+                        push_cleanup(inout em, make_drop_local(lid, lty))
+                    }
+                }
+                emit_drop_discarded_in_matched_pattern(inout em, pool, sr, strings, pat, String.as_str(scrut_tmp), st, inout dst, ind + 3u32)
                 if scrut_needs_drop {
-                    push_indent(inout dst, ind + 2u32)
+                    push_indent(inout dst, ind + 3u32)
                     push_owned(inout dst, String.fmt("{} = ({}){{0}};\n", String.as_str(scrut_tmp), String.as_str(sct)))
                 }
-                let bv = emit_move_or_expr(inout em, pool, sr, rm, sm, strings, body, inout dst, ind + 2u32, inout diags)
+                let bv = emit_move_or_expr(inout em, pool, sr, rm, sm, strings, body, inout dst, ind + 3u32, inout diags)
                 if (node_ty(sr, body) != types.TY_NEVER) and (!String.is_empty(bv)) {
                     if has_value {
-                        push_indent(inout dst, ind + 2u32)
+                        push_indent(inout dst, ind + 3u32)
                         push_owned(inout dst, String.fmt("{} = {};\n", String.as_str(res_tmp), String.as_str(bv)))
                     }
-                    emit_cleanups_range(inout em, pool, sr, rm, sm, strings, inout dst, arm_depth, ind + 2u32, false, inout diags)
-                    push_indent(inout dst, ind + 2u32)
+                    emit_cleanups_range(inout em, pool, sr, rm, sm, strings, inout dst, arm_depth, ind + 3u32, false, inout diags)
+                    push_indent(inout dst, ind + 3u32)
                     push_owned(inout dst, String.fmt("goto {};\n", String.as_str(end_lbl)))
                     used_end = true
                 }
                 pop_scope(inout em)
-                push_indent(inout dst, ind + 1u32)
+                push_indent(inout dst, ind + 2u32)
                 String.push_str(inout dst, "}\n")
             }
         } else {
             push_scope(inout em)
             let arm_depth = Vec.len(em.scopes) - 1usize
-            emit_match_pattern_bindings(inout em, pool, sr, strings, pat, String.as_str(scrut_tmp), st, inout dst, ind + 1u32, true)
+            for li in 0usize..Vec.len(arm_locals) {
+                let lid = arm_locals[li]
+                let lty = sr.locals[usize.from(lid)].ty
+                if types.needs_drop(sr.types, lty) {
+                    push_cleanup(inout em, make_drop_local(lid, lty))
+                }
+            }
+            emit_drop_discarded_in_matched_pattern(inout em, pool, sr, strings, pat, String.as_str(scrut_tmp), st, inout dst, ind + 2u32)
             if scrut_needs_drop {
-                push_indent(inout dst, ind + 1u32)
+                push_indent(inout dst, ind + 2u32)
                 push_owned(inout dst, String.fmt("{} = ({}){{0}};\n", String.as_str(scrut_tmp), String.as_str(sct)))
             }
-            let bv = emit_move_or_expr(inout em, pool, sr, rm, sm, strings, body, inout dst, ind + 1u32, inout diags)
+            let bv = emit_move_or_expr(inout em, pool, sr, rm, sm, strings, body, inout dst, ind + 2u32, inout diags)
             if (node_ty(sr, body) != types.TY_NEVER) and (!String.is_empty(bv)) {
                 if has_value {
-                    push_indent(inout dst, ind + 1u32)
+                    push_indent(inout dst, ind + 2u32)
                     push_owned(inout dst, String.fmt("{} = {};\n", String.as_str(res_tmp), String.as_str(bv)))
                 }
-                emit_cleanups_range(inout em, pool, sr, rm, sm, strings, inout dst, arm_depth, ind + 1u32, false, inout diags)
-                push_indent(inout dst, ind + 1u32)
+                emit_cleanups_range(inout em, pool, sr, rm, sm, strings, inout dst, arm_depth, ind + 2u32, false, inout diags)
+                push_indent(inout dst, ind + 2u32)
                 push_owned(inout dst, String.fmt("goto {};\n", String.as_str(end_lbl)))
                 used_end = true
             }
             pop_scope(inout em)
         }
+        push_indent(inout dst, ind + 1u32)
+        String.push_str(inout dst, "}\n")
         push_indent(inout dst, ind)
         String.push_str(inout dst, "}\n")
     }
@@ -6155,7 +6409,12 @@ fn emit_expr(
             callee_err_ty = sr.node_fallible_err[usize.from(inner)]
         }
         if callee_err_ty == types.TY_ERROR {
-            callee_err_ty = em.cur_error_type
+            let res_val = emit_move_or_expr(inout em, pool, sr, rm, sm, strings, inner, inout dst, ind, inout diags)
+            if String.is_empty(res_val) or (node_ty(sr, inner) == types.TY_NEVER) { return String.new() }
+            if (ty == types.TY_UNIT) or (ty == types.TY_NEVER) {
+                return String.from_str("((stria_unit){0})")
+            }
+            return res_val
         }
         let res_val = emit_expr(inout em, pool, sr, rm, sm, strings, inner, inout dst, ind, inout diags)
         if String.is_empty(res_val) or (node_ty(sr, inner) == types.TY_NEVER) { return String.new() }
@@ -6301,7 +6560,7 @@ fn emit_expr(
             res_tmp = fresh_tmp(inout em)
             let ct = c_type(sr.types, strings, ty)
             push_indent(inout dst, ind)
-            push_owned(inout dst, String.fmt("{} {} = {{0}};\n", String.as_str(ct), String.as_str(res_tmp)))
+            push_owned(inout dst, String.fmt("STRIA_MAYBE_UNUSED {} {} = {{0}};\n", String.as_str(ct), String.as_str(res_tmp)))
         }
         let cond_tmp = fresh_tmp(inout em)
         push_indent(inout dst, ind)
@@ -6309,7 +6568,7 @@ fn emit_expr(
         push_indent(inout dst, ind)
         push_owned(inout dst, String.fmt("if ({}) {{\n", String.as_str(cond_tmp)))
         let tv = emit_block(inout em, pool, sr, rm, sm, strings, then_node, has_value, inout dst, ind + 1u32, inout diags)
-        if has_value and (node_ty(sr, then_node) != types.TY_NEVER) {
+        if has_value and (node_ty(sr, then_node) != types.TY_NEVER) and (!String.is_empty(tv)) {
             push_indent(inout dst, ind + 1u32)
             push_owned(inout dst, String.fmt("{} = {};\n", String.as_str(res_tmp), String.as_str(tv)))
         }
@@ -6321,7 +6580,7 @@ fn emit_expr(
             } else {
                 emit_move_or_expr(inout em, pool, sr, rm, sm, strings, else_node, inout dst, ind + 1u32, inout diags)
             }
-            if has_value and (node_ty(sr, else_node) != types.TY_NEVER) {
+            if has_value and (node_ty(sr, else_node) != types.TY_NEVER) and (!String.is_empty(ev)) {
                 push_indent(inout dst, ind + 1u32)
                 push_owned(inout dst, String.fmt("{} = {};\n", String.as_str(res_tmp), String.as_str(ev)))
             }
@@ -6340,7 +6599,7 @@ fn emit_expr(
             res_tmp = fresh_tmp(inout em)
             let rct = c_type(sr.types, strings, ty)
             push_indent(inout dst, ind)
-            push_owned(inout dst, String.fmt("{} {};\n", String.as_str(rct), String.as_str(res_tmp)))
+            push_owned(inout dst, String.fmt("STRIA_MAYBE_UNUSED {} {} = {{0}};\n", String.as_str(rct), String.as_str(res_tmp)))
         }
         var loop_body = String.with_capacity(256usize)
         let sdepth = Vec.len(em.scopes)
@@ -8927,6 +9186,76 @@ fn emit_call_expr(
     if tk == sema.TGT_FN {
         let fi = usize.from(target)
         let pn = Vec.len(sr.fns[fi].params)
+        if (idx < Vec.len(sr.node_is_tailcall)) and (sr.node_is_tailcall[idx] != 0u8) {
+            var next_tmps = Vec.[String].with_capacity(usize.from(c))
+            push_scope(inout em)
+            var diverged_tc = false
+            for i in 0u32..c {
+                let iu = usize.from(i)
+                let arg_expr = pool.a[usize.from(list_item(pool, s, i))]
+                if iu >= pn {
+                    Vec.push(inout next_tmps, String.new())
+                    continue
+                }
+                let pty = sr.fns[fi].params[iu].ty
+                let pm = sr.fns[fi].params[iu].mode
+                if pass_param_by_ptr(sr.types, pty, pm) {
+                    let pv = emit_place(inout em, pool, sr, rm, sm, strings, arg_expr, inout dst, ind, pm != types.PARAM_INOUT, inout diags)
+                    if (node_ty(sr, arg_expr) == types.TY_NEVER) or String.is_empty(pv) {
+                        diverged_tc = true
+                        break
+                    }
+                    let hold = fresh_tmp(inout em)
+                    let pct = c_type(sr.types, strings, pty)
+                    let q = if pass_param_const_ptr(sr.types, pty, pm) { "const " } else { "" }
+                    push_indent(inout dst, ind)
+                    push_owned(inout dst, String.fmt("{}{}* {} = &({});\n", q, String.as_str(pct), String.as_str(hold), String.as_str(pv)))
+                    Vec.push(inout next_tmps, move hold)
+                } else if (pty == types.TY_UNIT) or (pty == types.TY_NEVER) {
+                    let av = emit_move_or_expr(inout em, pool, sr, rm, sm, strings, arg_expr, inout dst, ind, inout diags)
+                    let at = node_ty(sr, arg_expr)
+                    if (at == types.TY_NEVER) or String.is_empty(av) {
+                        diverged_tc = true
+                        break
+                    }
+                    emit_discard_value(inout em, sr.types, strings, inout dst, String.as_str(av), at, ind)
+                    Vec.push(inout next_tmps, String.new())
+                } else {
+                    let borrow_lin = ((pm == types.PARAM_IN) or (pm == types.PARAM_IN_BORROW)) and types.is_linear(sr.types, pty)
+                    let av = if borrow_lin {
+                        emit_expr(inout em, pool, sr, rm, sm, strings, arg_expr, inout dst, ind, inout diags)
+                    } else {
+                        emit_move_or_expr(inout em, pool, sr, rm, sm, strings, arg_expr, inout dst, ind, inout diags)
+                    }
+                    let at = node_ty(sr, arg_expr)
+                    if (at == types.TY_NEVER) or String.is_empty(av) {
+                        diverged_tc = true
+                        break
+                    }
+                    let hold = fresh_tmp(inout em)
+                    let pct = c_type(sr.types, strings, pty)
+                    push_indent(inout dst, ind)
+                    push_owned(inout dst, String.fmt("{} {} = {};\n", String.as_str(pct), String.as_str(hold), String.as_str(av)))
+                    if (!borrow_lin) and types.needs_drop(sr.types, pty) {
+                        push_cleanup(inout em, make_drop_tmp(String.as_str(hold), pty))
+                    }
+                    Vec.push(inout next_tmps, move hold)
+                }
+            }
+            pop_scope(inout em)
+            if diverged_tc { return String.new() }
+            emit_cleanups_range(inout em, pool, sr, rm, sm, strings, inout dst, 0usize, ind, false, inout diags)
+            for i in 0usize..Vec.len(next_tmps) {
+                if (i < pn) and (!String.is_empty(next_tmps[i])) {
+                    let pnm = param_c_name(sr, strings, sr.fns[fi].params[i].local_id, i)
+                    push_indent(inout dst, ind)
+                    push_owned(inout dst, String.fmt("{} = {};\n", String.as_str(pnm), String.as_str(next_tmps[i])))
+                }
+            }
+            push_indent(inout dst, ind)
+            String.push_str(inout dst, "goto stria_tco_entry;\n")
+            return String.new()
+        }
         push_scope(inout em)
         var args = Vec.[String].with_capacity(usize.from(c) + Vec.len(sr.fns[fi].needs_caps))
         var post_names = Vec.[String].new()
@@ -9110,11 +9439,14 @@ fn emit_fn_bodies(
 
         var body_code = String.with_capacity(512usize)
         String.clear(inout em.fn_env_decls)
+        if sr.fns[fi].is_tailcall {
+            String.push_str(inout body_code, "stria_tco_entry:;\n")
+        }
         let body = pool.extra[usize.from(sr.fns[fi].decl_node)]
         let returns_val = (ret_ty != types.TY_UNIT) and (ret_ty != types.TY_NEVER)
         let tail = emit_block(inout em, pool, sr, rm, sm, strings, body, returns_val, inout body_code, 1u32, inout diags)
         if err_ty != types.TY_ERROR {
-            if node_ty(sr, body) != types.TY_NEVER {
+            if (node_ty(sr, body) != types.TY_NEVER) and (!String.is_empty(tail)) {
                 let res_tmp = fresh_tmp(inout em)
                 let rct = result_c_type(ret_ty, err_ty)
                 push_owned(inout body_code, String.fmt("    {} {};\n    {}.is_err = false;\n", String.as_str(rct), String.as_str(res_tmp), String.as_str(res_tmp)))
@@ -9127,14 +9459,14 @@ fn emit_fn_bodies(
                 push_owned(inout body_code, String.fmt("    return {};\n", String.as_str(res_tmp)))
             }
         } else if returns_val {
-            if node_ty(sr, body) != types.TY_NEVER {
+            if (node_ty(sr, body) != types.TY_NEVER) and (!String.is_empty(tail)) {
                 let ret_tmp = fresh_tmp(inout em)
                 let rct = c_type(sr.types, strings, ret_ty)
                 push_owned(inout body_code, String.fmt("    {} {} = {};\n", String.as_str(rct), String.as_str(ret_tmp), String.as_str(tail)))
                 emit_cleanups_range(inout em, pool, sr, rm, sm, strings, inout body_code, 0usize, 1u32, false, inout diags)
                 push_owned(inout body_code, String.fmt("    return {};\n", String.as_str(ret_tmp)))
             }
-        } else if node_ty(sr, body) != types.TY_NEVER {
+        } else if (node_ty(sr, body) != types.TY_NEVER) and (!String.is_empty(tail)) {
             emit_cleanups_range(inout em, pool, sr, rm, sm, strings, inout body_code, 0usize, 1u32, false, inout diags)
         }
         let fn_env_copy = String.from_str(String.as_str(em.fn_env_decls))

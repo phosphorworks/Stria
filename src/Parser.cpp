@@ -17,6 +17,7 @@ enum class PrecFamily : uint8_t {
     Add,
     Bitwise,
     Range,
+    Pipe,
     Cmp,
     And,
     Or,
@@ -24,7 +25,7 @@ enum class PrecFamily : uint8_t {
 
 struct BinOpInfo
 {
-    uint8_t prec = 0; // higher binds tighter (levels 3..8 inverted: Mul=6 .. Logical=1)
+    uint8_t prec = 0; // higher binds tighter (Mul=7 .. Logical=1)
     PrecFamily family = PrecFamily::None;
 };
 
@@ -35,23 +36,25 @@ BinOpInfo binOpInfo(TokenKind k)
     case TokenKind::Slash:
     case TokenKind::Percent:
     case TokenKind::StarPercent:
-        return {6, PrecFamily::Mul};
+        return {7, PrecFamily::Mul};
     case TokenKind::Plus:
     case TokenKind::Minus:
     case TokenKind::PlusPercent:
     case TokenKind::MinusPercent:
     case TokenKind::PlusPipe:
     case TokenKind::MinusPipe:
-        return {5, PrecFamily::Add};
+        return {6, PrecFamily::Add};
     case TokenKind::Amp:
     case TokenKind::Pipe:
     case TokenKind::Caret:
     case TokenKind::Shl:
     case TokenKind::Shr:
-        return {4, PrecFamily::Bitwise};
+        return {5, PrecFamily::Bitwise};
     case TokenKind::DotDot:
     case TokenKind::DotDotEq:
-        return {3, PrecFamily::Range};
+        return {4, PrecFamily::Range};
+    case TokenKind::PipeGt:
+        return {3, PrecFamily::Pipe};
     case TokenKind::EqEq:
     case TokenKind::BangEq:
     case TokenKind::Lt:
@@ -89,6 +92,11 @@ bool familiesConflict(PrecFamily parent, PrecFamily child)
         return true;
     }
     if (parent == PrecFamily::Range && child == PrecFamily::Range) {
+        return true;
+    }
+    if (parent == PrecFamily::Pipe
+        && (child == PrecFamily::Mul || child == PrecFamily::Add || child == PrecFamily::Bitwise
+            || child == PrecFamily::Range)) {
         return true;
     }
     return false;
@@ -628,9 +636,15 @@ private:
             return;
         }
         do {
-            Span sp{};
-            const SymId capPath = parseQualifiedPath(sp);
-            out.push_back(m_ast.add(NodeKind::NeedsItem, sp, capPath));
+            if (check(TokenKind::DotDot)) {
+                const Span sp = curSpan();
+                advance();
+                out.push_back(m_ast.add(NodeKind::NeedsItem, sp, kInvalidSym, kFlagRest));
+            } else {
+                Span sp{};
+                const SymId capPath = parseQualifiedPath(sp);
+                out.push_back(m_ast.add(NodeKind::NeedsItem, sp, capPath));
+            }
         } while (match(TokenKind::Comma));
     }
 
@@ -640,9 +654,15 @@ private:
             return;
         }
         do {
-            const Span start = curSpan();
-            const NodeId errTy = parseType(false);
-            out.push_back(m_ast.add(NodeKind::FailsItem, mergeSpans(start, prevSpan()), kInvalidSym, 0, errTy));
+            if (check(TokenKind::DotDot)) {
+                const Span sp = curSpan();
+                advance();
+                out.push_back(m_ast.add(NodeKind::FailsItem, sp, kInvalidSym, kFlagRest, kInvalidNode));
+            } else {
+                const Span start = curSpan();
+                const NodeId errTy = parseType(false);
+                out.push_back(m_ast.add(NodeKind::FailsItem, mergeSpans(start, prevSpan()), kInvalidSym, 0, errTy));
+            }
         } while (match(TokenKind::Pipe));
     }
 
@@ -1474,13 +1494,19 @@ private:
         PrecFamily curFamily = PrecFamily::None;
 
         while (true) {
-            if (stmtTerminatedByNewline()) {
-                break;
-            }
             const TokenKind op = peek();
             const BinOpInfo info = binOpInfo(op);
             if (info.prec == 0 || info.prec < minPrec) {
                 break;
+            }
+            if (stmtTerminatedByNewline() && op != TokenKind::PipeGt) {
+                break;
+            }
+            if (op == TokenKind::PipeGt) {
+                advance();
+                lhs = parsePipeRhs(lhs);
+                curFamily = PrecFamily::Pipe;
+                continue;
             }
             if (familiesConflict(parentFamily, info.family) || familiesConflict(curFamily, info.family)) {
                 errorHere("E_PRECEDENCE_MIX",
@@ -1499,6 +1525,75 @@ private:
             curFamily = info.family;
         }
         return lhs;
+    }
+
+    NodeId parsePipeRhs(NodeId lhs)
+    {
+        bool isParenBase = false;
+        uint32_t trailingTryCount = 0;
+        NodeId rhs = parsePostfix(false, /*allowPipePlaceholder=*/true, &isParenBase, &trailingTryCount);
+        std::vector<NodeId> tryWrappers;
+        NodeId core = rhs;
+        for (uint32_t ti = 0; ti < trailingTryCount && core != kInvalidNode && m_ast.kinds[core] == NodeKind::TryExpr;
+             ++ti) {
+            tryWrappers.push_back(core);
+            core = m_ast.a[core];
+        }
+
+        NodeId resultCore = kInvalidNode;
+        if (!isParenBase && core != kInvalidNode && m_ast.kinds[core] == NodeKind::CallExpr) {
+            const uint32_t argStart = m_ast.a[core];
+            const uint32_t argCount = m_ast.b[core];
+            uint32_t placeholderCount = 0;
+            uint32_t firstPlaceholderIdx = 0;
+            for (uint32_t i = 0; i < argCount; ++i) {
+                const NodeId argNode = m_ast.listPool[argStart + i];
+                if (argNode != kInvalidNode && (m_ast.flags[argNode] & kFlagRest) != 0) {
+                    if (placeholderCount == 0) {
+                        firstPlaceholderIdx = i;
+                    } else {
+                        m_diags.error("E_PARSE_PIPE_MULTI_PLACEHOLDER", m_ast.spans[argNode],
+                                      "pipe call cannot contain more than one '_' placeholder");
+                        m_ast.a[argNode] = m_ast.add(NodeKind::ErrorNode, m_ast.spans[argNode]);
+                        m_ast.flags[argNode] &= ~kFlagRest;
+                    }
+                    ++placeholderCount;
+                }
+            }
+            if (placeholderCount > 0) {
+                const NodeId phArg = m_ast.listPool[argStart + firstPlaceholderIdx];
+                m_ast.a[phArg] = lhs;
+                m_ast.flags[phArg] &= ~kFlagRest;
+                m_ast.spans[core] = mergeSpans(m_ast.spans[lhs], m_ast.spans[core]);
+                resultCore = core;
+            } else {
+                std::vector<NodeId> newArgs;
+                newArgs.reserve(argCount + 1);
+                newArgs.push_back(m_ast.add(NodeKind::CallArg, m_ast.spans[lhs], kInvalidSym, 0, lhs));
+                for (uint32_t i = 0; i < argCount; ++i) {
+                    newArgs.push_back(m_ast.listPool[argStart + i]);
+                }
+                const NodeList list = m_ast.addList(newArgs);
+                m_ast.a[core] = list.start;
+                m_ast.b[core] = list.count;
+                m_ast.spans[core] = mergeSpans(m_ast.spans[lhs], m_ast.spans[core]);
+                resultCore = core;
+            }
+        } else {
+            const NodeId argNode = m_ast.add(NodeKind::CallArg, m_ast.spans[lhs], kInvalidSym, 0, lhs);
+            const NodeList list = m_ast.addList({argNode});
+            resultCore = m_ast.add(NodeKind::CallExpr, mergeSpans(m_ast.spans[lhs], m_ast.spans[core]), kInvalidSym, 0,
+                                   list.start, list.count, core);
+        }
+
+        NodeId wrapped = resultCore;
+        for (size_t i = tryWrappers.size(); i-- > 0;) {
+            const NodeId tn = tryWrappers[i];
+            m_ast.a[tn] = wrapped;
+            m_ast.spans[tn] = mergeSpans(m_ast.spans[lhs], m_ast.spans[tn]);
+            wrapped = tn;
+        }
+        return wrapped;
     }
 
     NodeId parseUnaryExpr(bool disallowLeadingBlock)
@@ -1526,9 +1621,31 @@ private:
         return parsePostfix(disallowLeadingBlock);
     }
 
-    NodeId parsePostfix(bool disallowLeadingBlock)
+    NodeId parsePostfix(bool disallowLeadingBlock, bool allowPipePlaceholder = false, bool* outParenBase = nullptr,
+                        uint32_t* outTrailingTryCount = nullptr)
     {
+        const bool startedWithParen = check(TokenKind::LParen);
         NodeId expr = parsePrimary(disallowLeadingBlock);
+        bool isParenBase = startedWithParen;
+        uint32_t trailingTryCount = 0;
+        NodeId innerPlaceholderCall = kInvalidNode;
+        auto sanitizeInnerPlaceholder = [&]() {
+            if (innerPlaceholderCall == kInvalidNode) {
+                return;
+            }
+            const uint32_t as = m_ast.a[innerPlaceholderCall];
+            const uint32_t ac = m_ast.b[innerPlaceholderCall];
+            for (uint32_t i = 0; i < ac; ++i) {
+                const NodeId argNode = m_ast.listPool[as + i];
+                if (argNode != kInvalidNode && (m_ast.flags[argNode] & kFlagRest) != 0) {
+                    m_diags.error("E_PARSE_PIPE_PLACEHOLDER_POS", m_ast.spans[argNode],
+                                  "pipe placeholder '_' is only allowed in the final call of a pipe stage");
+                    m_ast.a[argNode] = m_ast.add(NodeKind::ErrorNode, m_ast.spans[argNode]);
+                    m_ast.flags[argNode] &= ~kFlagRest;
+                }
+            }
+            innerPlaceholderCall = kInvalidNode;
+        };
 
         while (true) {
             if (stmtTerminatedByNewline()) {
@@ -1536,15 +1653,21 @@ private:
             }
             if (check(TokenKind::Dot)) {
                 if (checkNext(TokenKind::Ident)) {
+                    sanitizeInnerPlaceholder();
                     advance();
                     const SymId field = m_tokens.syms[advance()];
                     expr = m_ast.add(NodeKind::FieldExpr, mergeSpans(m_ast.spans[expr], prevSpan()), field, 0, expr);
+                    isParenBase = false;
+                    trailingTryCount = 0;
                     continue;
                 }
                 if (checkNext(TokenKind::IntLit)) {
+                    sanitizeInnerPlaceholder();
                     advance();
                     const SymId idx = m_tokens.syms[advance()];
                     expr = m_ast.add(NodeKind::TupleIndexExpr, mergeSpans(m_ast.spans[expr], prevSpan()), idx, 0, expr);
+                    isParenBase = false;
+                    trailingTryCount = 0;
                     continue;
                 }
                 if (checkNext(TokenKind::FloatLit)) {
@@ -1552,6 +1675,7 @@ private:
                     std::string_view lhsIdx;
                     std::string_view rhsIdx;
                     if (isSimpleDecimalPair(fltText, lhsIdx, rhsIdx)) {
+                        sanitizeInnerPlaceholder();
                         advance();
                         const Span fltSpan = m_tokens.spanOf(advance());
                         const Span firstSpan{fltSpan.file, fltSpan.offset, static_cast<uint32_t>(lhsIdx.size())};
@@ -1561,10 +1685,13 @@ private:
                                          m_strings.intern(lhsIdx), 0, expr);
                         expr = m_ast.add(NodeKind::TupleIndexExpr, mergeSpans(m_ast.spans[expr], secondSpan),
                                          m_strings.intern(rhsIdx), 0, expr);
+                        isParenBase = false;
+                        trailingTryCount = 0;
                         continue;
                     }
                 }
                 if (checkNext(TokenKind::LBracket)) {
+                    sanitizeInnerPlaceholder();
                     advance();
                     advance();
                     ++m_groupDepth;
@@ -1583,9 +1710,12 @@ private:
                     const NodeList list = m_ast.addList(targs);
                     expr = m_ast.add(NodeKind::GenericApplyExpr, mergeSpans(m_ast.spans[expr], prevSpan()), kInvalidSym,
                                      0, list.start, list.count, expr);
+                    isParenBase = false;
+                    trailingTryCount = 0;
                     continue;
                 }
                 if (checkNext(TokenKind::LBrace)) {
+                    sanitizeInnerPlaceholder();
                     advance();
                     advance();
                     ++m_groupDepth;
@@ -1622,22 +1752,29 @@ private:
                     const NodeList list = m_ast.addList(inits);
                     expr = m_ast.add(NodeKind::StructLitExpr, mergeSpans(m_ast.spans[expr], prevSpan()), kInvalidSym,
                                      sf, list.start, list.count, expr);
+                    isParenBase = false;
+                    trailingTryCount = 0;
                     continue;
                 }
                 break;
             }
             if (match(TokenKind::LBracket)) {
+                sanitizeInnerPlaceholder();
                 ++m_groupDepth;
                 const NodeId idx = parseExpr(false);
                 --m_groupDepth;
                 expect(TokenKind::RBracket, "closing index expression");
                 expr = m_ast.add(NodeKind::IndexExpr, mergeSpans(m_ast.spans[expr], prevSpan()), kInvalidSym, 0, expr,
                                  idx);
+                isParenBase = false;
+                trailingTryCount = 0;
                 continue;
             }
             if (match(TokenKind::LParen)) {
+                sanitizeInnerPlaceholder();
                 ++m_groupDepth;
                 std::vector<NodeId> args;
+                bool thisCallPlaceholder = false;
                 while (!check(TokenKind::RParen) && !atEof()) {
                     const Span aStart = curSpan();
                     uint32_t af = 0;
@@ -1646,26 +1783,55 @@ private:
                     } else if (match(TokenKind::KwInout)) {
                         af |= kFlagInout;
                     }
-                    const NodeId val = parseExpr(false);
-                    args.push_back(m_ast.add(NodeKind::CallArg, mergeSpans(aStart, prevSpan()), kInvalidSym, af, val));
+                    if (allowPipePlaceholder && check(TokenKind::Underscore)
+                        && (checkNext(TokenKind::Comma) || checkNext(TokenKind::RParen))) {
+                        const Span uSpan = curSpan();
+                        advance();
+                        if ((af & kFlagInout) != 0) {
+                            m_diags.error("E_PARSE_PIPE_INOUT_PLACEHOLDER", mergeSpans(aStart, uSpan),
+                                          "cannot pass pipe placeholder '_' as 'inout'",
+                                          "call the function directly with explicit `inout`");
+                            af &= ~kFlagInout;
+                        }
+                        args.push_back(m_ast.add(NodeKind::CallArg, mergeSpans(aStart, uSpan), kInvalidSym,
+                                                 af | kFlagRest, kInvalidNode));
+                        thisCallPlaceholder = true;
+                    } else {
+                        const NodeId val = parseExpr(false);
+                        args.push_back(
+                            m_ast.add(NodeKind::CallArg, mergeSpans(aStart, prevSpan()), kInvalidSym, af, val));
+                    }
                     if (!match(TokenKind::Comma)) {
                         break;
                     }
                 }
                 --m_groupDepth;
                 expect(TokenKind::RParen, "closing call arguments");
+                sanitizeInnerPlaceholder();
                 const NodeList list = m_ast.addList(args);
                 expr = m_ast.add(NodeKind::CallExpr, mergeSpans(m_ast.spans[expr], prevSpan()), kInvalidSym, 0,
                                  list.start, list.count, expr);
+                if (thisCallPlaceholder) {
+                    innerPlaceholderCall = expr;
+                }
+                isParenBase = false;
+                trailingTryCount = 0;
                 continue;
             }
             if (match(TokenKind::Question)) {
                 expr = m_ast.add(NodeKind::TryExpr, mergeSpans(m_ast.spans[expr], prevSpan()), kInvalidSym, 0, expr);
+                ++trailingTryCount;
                 continue;
             }
             break;
         }
 
+        if (outParenBase != nullptr) {
+            *outParenBase = isParenBase;
+        }
+        if (outTrailingTryCount != nullptr) {
+            *outTrailingTryCount = trailingTryCount;
+        }
         return expr;
     }
 
@@ -1842,6 +2008,22 @@ private:
 
     NodeId parsePattern()
     {
+        const NodeId first = parsePatternAtom();
+        if (!check(TokenKind::Pipe)) {
+            return first;
+        }
+        std::vector<NodeId> alts;
+        alts.push_back(first);
+        while (match(TokenKind::Pipe)) {
+            alts.push_back(parsePatternAtom());
+        }
+        const NodeList list = m_ast.addList(alts);
+        return m_ast.add(NodeKind::PatternOr, mergeSpans(m_ast.spans[first], prevSpan()), kInvalidSym, 0, list.start,
+                         list.count);
+    }
+
+    NodeId parsePatternAtom()
+    {
         const Span start = curSpan();
         if (match(TokenKind::Underscore)) {
             return m_ast.add(NodeKind::PatternWild, start);
@@ -1899,6 +2081,38 @@ private:
         if (check(TokenKind::Ident)) {
             Span sp{};
             const SymId p = parseQualifiedPath(sp);
+            if (match(TokenKind::LBrace)) {
+                ++m_groupDepth;
+                uint32_t sf = 0;
+                std::vector<NodeId> fields;
+                while (!check(TokenKind::RBrace) && !atEof()) {
+                    if (match(TokenKind::DotDot)) {
+                        sf |= kFlagRest;
+                        match(TokenKind::Comma);
+                        break;
+                    }
+                    const Span fStart = curSpan();
+                    const SymId fName = expectIdent("as struct pattern field name");
+                    if (fName == kInvalidSym) {
+                        break;
+                    }
+                    NodeId subPat = kInvalidNode;
+                    if (match(TokenKind::Colon)) {
+                        subPat = parsePattern();
+                    } else {
+                        subPat = m_ast.add(NodeKind::PatternPath, fStart, fName);
+                    }
+                    fields.push_back(
+                        m_ast.add(NodeKind::PatternField, mergeSpans(fStart, prevSpan()), fName, 0, subPat));
+                    if (!match(TokenKind::Comma)) {
+                        break;
+                    }
+                }
+                --m_groupDepth;
+                expect(TokenKind::RBrace, "closing struct pattern");
+                const NodeList list = m_ast.addList(fields);
+                return m_ast.add(NodeKind::PatternStruct, mergeSpans(sp, prevSpan()), p, sf, list.start, list.count);
+            }
             std::vector<NodeId> subs;
             if (match(TokenKind::LParen)) {
                 ++m_groupDepth;

@@ -140,6 +140,7 @@ enum class TokenKind : uint16_t {
     MinusPipe,
     Amp,
     Pipe, // Always single '|'. Adjacent "||" lexes as two Pipe tokens.
+    PipeGt, // '|>' left-to-right dataflow pipe operator.
     Caret,
     Shl,
     Shr,

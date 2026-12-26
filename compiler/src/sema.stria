@@ -210,6 +210,7 @@ pub struct FnInfo {
     overlay_wrapper_idx: u32,
     is_kernel: bool,
     kernel_idx: u32,
+    is_tailcall: bool,
     extern_symbol: String,
 }
 
@@ -485,6 +486,7 @@ pub struct SemaResult {
     node_target_kinds: Vec[u8],
     node_targets: Vec[u32],
     node_fallible_err: Vec[u32],
+    node_is_tailcall: Vec[u8],
 
     const_vals: Vec[ConstVal],
     const_strs: Vec[String],
@@ -560,6 +562,7 @@ fn make_sema_result(node_count: usize, entry_mod: u32) -> SemaResult needs Alloc
         node_target_kinds: move node_target_kinds,
         node_targets: move node_targets,
         node_fallible_err: Vec.[u32].new(),
+        node_is_tailcall: Vec.[u8].new(),
         const_vals: move const_vals,
         const_strs: Vec.[String].new(),
         const_elems: Vec.[u32].new(),
@@ -661,12 +664,18 @@ struct CHeaderData {
     macro_const_ids: Vec[u32],
 }
 
+struct PolyEffectArg {
+    needs_caps: Vec[u32],
+    error_type: u32,
+}
+
 struct PendingGenFn {
     fn_idx: u32,
     decl_node: u32,
     module_id: u32,
     self_type: u32,
     inst_depth: u32,
+    has_poly_fails: bool,
     param_names: Vec[u32],
     param_types: Vec[u32],
     param_is_const: Vec[u8],
@@ -679,6 +688,7 @@ struct GenInstCache {
     decl_node: u32,
     arg_types: Vec[u32],
     arg_consts: Vec[u64],
+    effect_args: Vec[PolyEffectArg],
     result_id: u32,
 }
 
@@ -763,6 +773,19 @@ struct Checker {
     node_origin_is_temp: Vec[u8],
     node_scratch_region: Vec[u32],
     node_fallible_err: Vec[u32],
+    node_is_tailcall: Vec[u8],
+    node_poly_infallible_call: Vec[u8],
+
+    // Effect polymorphism and fallible call tracking.
+    in_poly_fails_fn: bool,
+    poly_fails_param_lids: Vec[u32],
+    allow_fallible_call: bool,
+    poly_fails_hint: bool,
+    infer_lambda_fails: bool,
+    inferred_lambda_fails: Vec[u32],
+    poly_param_effects: Vec[PolyEffectArg],
+    poly_param_cursor: usize,
+    in_poly_sig_resolve: bool,
 
     // Constant evaluation and type alias cycle tracking.
     const_eval_state: Vec[u8],
@@ -840,6 +863,10 @@ fn new_checker(node_count: usize, mod_count: usize, entry_mod: u32, inout string
     Vec.resize(inout node_scratch_region, node_count, 0u32)
     var node_fallible_err = Vec.[u32].with_capacity(node_count)
     Vec.resize(inout node_fallible_err, node_count, types.TY_ERROR)
+    var node_is_tailcall = Vec.[u8].with_capacity(node_count)
+    Vec.resize(inout node_is_tailcall, node_count, 0u8)
+    var node_poly_infallible_call = Vec.[u8].with_capacity(node_count)
+    Vec.resize(inout node_poly_infallible_call, node_count, 0u8)
 
     let self_sym = intern.intern(inout strings, "Self")
     var pat_nodes = Vec.[PatNode].with_capacity(64usize)
@@ -944,6 +971,17 @@ fn new_checker(node_count: usize, mod_count: usize, entry_mod: u32, inout string
         node_origin_is_temp: move node_origin_is_temp,
         node_scratch_region: move node_scratch_region,
         node_fallible_err: move node_fallible_err,
+        node_is_tailcall: move node_is_tailcall,
+        node_poly_infallible_call: move node_poly_infallible_call,
+        in_poly_fails_fn: false,
+        poly_fails_param_lids: Vec.[u32].new(),
+        allow_fallible_call: false,
+        poly_fails_hint: false,
+        infer_lambda_fails: false,
+        inferred_lambda_fails: Vec.[u32].new(),
+        poly_param_effects: Vec.[PolyEffectArg].new(),
+        poly_param_cursor: 0usize,
+        in_poly_sig_resolve: false,
         const_eval_state: Vec.[u8].new(),
         alias_resolve_state: Vec.[u8].new(),
     }
@@ -960,6 +998,8 @@ fn ensure_node_slots(inout ck: Checker, node: u32) needs Alloc {
         Vec.resize(inout ck.node_origin_is_temp, new_len, 0u8)
         Vec.resize(inout ck.node_scratch_region, new_len, 0u32)
         Vec.resize(inout ck.node_fallible_err, new_len, types.TY_ERROR)
+        Vec.resize(inout ck.node_is_tailcall, new_len, 0u8)
+        Vec.resize(inout ck.node_poly_infallible_call, new_len, 0u8)
     }
 }
 
@@ -1089,7 +1129,13 @@ fn param_modes_abi_compat(in pool: types.TypePool, ty: u32, a: u8, b: u8) -> boo
     if a == b { return true }
     let both_in = ((a == types.PARAM_IN) or (a == types.PARAM_IN_BORROW)) and
         ((b == types.PARAM_IN) or (b == types.PARAM_IN_BORROW))
-    both_in and (types.is_param_passed_by_ptr(pool, ty, a) == types.is_param_passed_by_ptr(pool, ty, b))
+    if both_in and (types.is_param_passed_by_ptr(pool, ty, a) == types.is_param_passed_by_ptr(pool, ty, b)) {
+        return true
+    }
+    let plain_in_move = types.is_plain(pool, ty) and
+        ((a == types.PARAM_IN) or (a == types.PARAM_MOVE)) and
+        ((b == types.PARAM_IN) or (b == types.PARAM_MOVE))
+    plain_in_move and (types.is_param_passed_by_ptr(pool, ty, a) == types.is_param_passed_by_ptr(pool, ty, b))
 }
 
 fn types_compatible(in pool: types.TypePool, expected: u32, actual: u32) -> bool {
@@ -1112,6 +1158,19 @@ fn types_compatible(in pool: types.TypePool, expected: u32, actual: u32) -> bool
             if !param_modes_abi_compat(pool, pt, pool.fn_types[ap].param_modes[i], pool.fn_types[ep].param_modes[i]) {
                 return false
             }
+        }
+        let acn = Vec.len(pool.fn_types[ap].needs_caps)
+        let ecn = Vec.len(pool.fn_types[ep].needs_caps)
+        for ci in 0usize..acn {
+            let cid = pool.fn_types[ap].needs_caps[ci]
+            var found_c = false
+            for ej in 0usize..ecn {
+                if pool.fn_types[ep].needs_caps[ej] == cid {
+                    found_c = true
+                    break
+                }
+            }
+            if !found_c { return false }
         }
         return true
     }
@@ -2272,6 +2331,7 @@ fn parse_c_header_into(
                                 overlay_wrapper_idx: INVALID_INDEX,
                                 is_kernel: false,
                                 kernel_idx: INVALID_INDEX,
+                                is_tailcall: false,
                                 extern_symbol: String.from_str(fn_name_str),
                             },
                         )
@@ -2674,6 +2734,7 @@ fn process_overlay_c(
                     overlay_wrapper_idx: wrap_info_idx,
                     is_kernel: false,
                     kernel_idx: INVALID_INDEX,
+                    is_tailcall: false,
                     extern_symbol: String.from_str(cname),
                 },
             )
@@ -3177,7 +3238,7 @@ fn instantiate_generic_type(
         res_ty = types.add_struct(inout ck.out[0usize].types, move si)
         Vec.push(
             inout ck.gen_type_cache,
-            GenInstCache.{ decl_node: decl, arg_types: move resolved_types, arg_consts: move resolved_consts, result_id: res_ty },
+            GenInstCache.{ decl_node: decl, arg_types: move resolved_types, arg_consts: move resolved_consts, effect_args: Vec.[PolyEffectArg].new(), result_id: res_ty },
         )
         let sp_idx = usize.from(types.payload_of(ck.out[0usize].types, res_ty))
         for i in 0u32..lc {
@@ -3200,7 +3261,7 @@ fn instantiate_generic_type(
         res_ty = types.add_enum(inout ck.out[0usize].types, move ei)
         Vec.push(
             inout ck.gen_type_cache,
-            GenInstCache.{ decl_node: decl, arg_types: move resolved_types, arg_consts: move resolved_consts, result_id: res_ty },
+            GenInstCache.{ decl_node: decl, arg_types: move resolved_types, arg_consts: move resolved_consts, effect_args: Vec.[PolyEffectArg].new(), result_id: res_ty },
         )
         let ep_idx = usize.from(types.payload_of(ck.out[0usize].types, res_ty))
         for i in 0u32..lc {
@@ -3245,7 +3306,7 @@ fn instantiate_generic_type(
         }
         Vec.push(
             inout ck.gen_type_cache,
-            GenInstCache.{ decl_node: decl, arg_types: move resolved_types, arg_consts: move resolved_consts, result_id: res_ty },
+            GenInstCache.{ decl_node: decl, arg_types: move resolved_types, arg_consts: move resolved_consts, effect_args: Vec.[PolyEffectArg].new(), result_id: res_ty },
         )
     }
 
@@ -3371,7 +3432,30 @@ fn resolve_type(
         }
         var needs_caps = Vec.[u32].new()
         var fail_types = Vec.[u32].new()
-        let err_ty = resolve_fn_effects(inout ck, pool, prog, node, inout needs_caps, inout fail_types, inout strings, inout diags)
+        var err_ty = resolve_fn_effects(inout ck, pool, prog, node, inout needs_caps, inout fail_types, inout strings, inout diags)
+        let has_rest_needs = node_has_rest_needs(pool, node)
+        let has_rest_fails = node_has_rest_fails(pool, node)
+        if has_rest_needs or has_rest_fails {
+            if ck.in_poly_sig_resolve and (ck.poly_param_cursor < Vec.len(ck.poly_param_effects)) {
+                let cidx = ck.poly_param_cursor
+                ck.poly_param_cursor = cidx + 1usize
+                if has_rest_needs {
+                    let cn = Vec.len(ck.poly_param_effects[cidx].needs_caps)
+                    for ci in 0usize..cn {
+                        let cid = ck.poly_param_effects[cidx].needs_caps[ci]
+                        if !vec_contains_u32(needs_caps, cid) {
+                            Vec.push(inout needs_caps, cid)
+                        }
+                    }
+                }
+                if has_rest_fails and (ck.poly_param_effects[cidx].error_type != types.TY_ERROR) {
+                    append_error_variants(ck.out[0usize].types, ck.poly_param_effects[cidx].error_type, inout fail_types)
+                    if Vec.len(fail_types) > 0usize {
+                        err_ty = types.intern_error_union(inout ck.out[0usize].types, Vec.as_slice(fail_types))
+                    }
+                }
+            }
+        }
         let tid = types.intern_fn_type(
             inout ck.out[0usize].types,
             types.FnTypeInfo.{
@@ -3725,6 +3809,178 @@ fn resolve_cap_by_path(
     false
 }
 
+fn node_has_rest_needs(in pool: ast.AstPool, node: u32) -> bool {
+    if node == ast.INVALID_NODE { return false }
+    let s = pool.a[usize.from(node)]
+    let c = pool.b[usize.from(node)]
+    for i in 0u32..c {
+        let item = list_item(pool, s, i)
+        if (item != ast.INVALID_NODE) and (pool.kinds[usize.from(item)] == ast.NODE_NEEDS_ITEM) and
+            ((pool.flags[usize.from(item)] & ast.FLAG_REST) != 0u32) {
+            return true
+        }
+    }
+    false
+}
+
+fn node_has_rest_fails(in pool: ast.AstPool, node: u32) -> bool {
+    if node == ast.INVALID_NODE { return false }
+    let s = pool.a[usize.from(node)]
+    let c = pool.b[usize.from(node)]
+    for i in 0u32..c {
+        let item = list_item(pool, s, i)
+        if (item != ast.INVALID_NODE) and (pool.kinds[usize.from(item)] == ast.NODE_FAILS_ITEM) and
+            ((pool.flags[usize.from(item)] & ast.FLAG_REST) != 0u32) {
+            return true
+        }
+    }
+    false
+}
+
+fn fn_decl_has_poly_effects(in pool: ast.AstPool, decl: u32) -> bool {
+    if decl == ast.INVALID_NODE { return false }
+    if node_has_rest_needs(pool, decl) or node_has_rest_fails(pool, decl) {
+        return true
+    }
+    let s = pool.a[usize.from(decl)]
+    let c = pool.b[usize.from(decl)]
+    for i in 0u32..c {
+        let item = list_item(pool, s, i)
+        if (item != ast.INVALID_NODE) and (pool.kinds[usize.from(item)] == ast.NODE_PARAM) {
+            let pt = pool.a[usize.from(item)]
+            if (pt != ast.INVALID_NODE) and (pool.kinds[usize.from(pt)] == ast.NODE_TYPE_FN) {
+                if node_has_rest_needs(pool, pt) or node_has_rest_fails(pool, pt) {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+fn copy_effect_args(in src: Vec[PolyEffectArg]) -> Vec[PolyEffectArg] needs Alloc {
+    var out = Vec.[PolyEffectArg].with_capacity(Vec.len(src))
+    for i in 0usize..Vec.len(src) {
+        Vec.push(
+            inout out,
+            PolyEffectArg.{
+                needs_caps: copy_vec_u32(src[i].needs_caps),
+                error_type: src[i].error_type,
+            },
+        )
+    }
+    out
+}
+
+fn sort_vec_u32(inout v: Vec[u32]) {
+    let n = Vec.len(v)
+    if n <= 1usize { return }
+    for i in 1usize..n {
+        let key = v[i]
+        var j = i
+        loop {
+            if j == 0usize { break }
+            if v[j - 1usize] <= key { break }
+            v[j] = v[j - 1usize]
+            j = j - 1usize
+        }
+        v[j] = key
+    }
+}
+
+fn effect_args_equal(in a: Vec[PolyEffectArg], in b: Vec[PolyEffectArg]) -> bool {
+    let n = Vec.len(a)
+    if n != Vec.len(b) { return false }
+    for i in 0usize..n {
+        if a[i].error_type != b[i].error_type { return false }
+        let cn = Vec.len(a[i].needs_caps)
+        if cn != Vec.len(b[i].needs_caps) { return false }
+        for j in 0usize..cn {
+            if a[i].needs_caps[j] != b[i].needs_caps[j] { return false }
+        }
+    }
+    true
+}
+
+fn append_error_variants(in tp: types.TypePool, err_ty: u32, inout out: Vec[u32]) needs Alloc {
+    if (err_ty == types.TY_ERROR) or (err_ty == types.TY_NEVER) { return }
+    if types.kind_of(tp, err_ty) == types.TK_ERROR_UNION {
+        let eup = usize.from(types.payload_of(tp, err_ty))
+        let vn = Vec.len(tp.error_unions[eup].variants)
+        for i in 0usize..vn {
+            let v = tp.error_unions[eup].variants[i]
+            if !vec_contains_u32(out, v) {
+                Vec.push(inout out, v)
+            }
+        }
+    } else if !vec_contains_u32(out, err_ty) {
+        Vec.push(inout out, err_ty)
+    }
+}
+
+fn error_type_allowed(in tp: types.TypePool, err_ty: u32, in allowed: Vec[u32]) -> bool {
+    if err_ty == types.TY_ERROR { return true }
+    if types.kind_of(tp, err_ty) == types.TK_ERROR_UNION {
+        let eup = usize.from(types.payload_of(tp, err_ty))
+        let vn = Vec.len(tp.error_unions[eup].variants)
+        for i in 0usize..vn {
+            let v = tp.error_unions[eup].variants[i]
+            var found = false
+            for j in 0usize..Vec.len(allowed) {
+                if types_compatible(tp, allowed[j], v) {
+                    found = true
+                    break
+                }
+            }
+            if !found { return false }
+        }
+        return true
+    }
+    for j in 0usize..Vec.len(allowed) {
+        if types_compatible(tp, allowed[j], err_ty) { return true }
+    }
+    false
+}
+
+fn validate_tailcall_attr(
+    in pool: ast.AstPool,
+    decl: u32,
+    in strings: intern.StringInterner,
+    inout diags: diag.DiagBag,
+) -> bool needs Alloc {
+    if decl == ast.INVALID_NODE { return false }
+    var tc_attr = ast.INVALID_NODE
+    var has_extern = false
+    var has_kernel = false
+    let ls = pool.a[usize.from(decl)]
+    let lc = pool.b[usize.from(decl)]
+    for ai in 0u32..lc {
+        let item = list_item(pool, ls, ai)
+        if (item == ast.INVALID_NODE) or (pool.kinds[usize.from(item)] != ast.NODE_ATTR) { continue }
+        let aname = intern.get(strings, pool.names[usize.from(item)])
+        if aname == "tailcall" {
+            if tc_attr == ast.INVALID_NODE {
+                tc_attr = item
+            }
+        } else if aname == "extern" {
+            has_extern = true
+        } else if aname == "kernel" {
+            has_kernel = true
+        }
+    }
+    if tc_attr == ast.INVALID_NODE {
+        return false
+    }
+    if pool.b[usize.from(tc_attr)] != 0u32 {
+        diag.error(inout diags, "E_SEMA_TAILCALL_INVALID", ast.span_of(pool, tc_attr), "'@tailcall' takes no arguments")
+    }
+    if has_extern or has_kernel or (pool.extra[usize.from(decl)] == ast.INVALID_NODE) {
+        diag.error(inout diags, "E_SEMA_TAILCALL_INVALID", ast.span_of(pool, tc_attr), "'@tailcall' requires a normal Stria function with a body")
+        return false
+    }
+    true
+}
+
 fn resolve_fn_effects(
     inout ck: Checker,
     in pool: ast.AstPool,
@@ -3742,15 +3998,28 @@ fn resolve_fn_effects(
         if item == ast.INVALID_NODE { continue }
         let ik = pool.kinds[usize.from(item)]
         if ik == ast.NODE_NEEDS_ITEM {
+            if (pool.flags[usize.from(item)] & ast.FLAG_REST) != 0u32 {
+                if !ck.in_poly_sig_resolve {
+                    diag.error(inout diags, "E_SEMA_POLY_EFFECT_INVALID", ast.span_of(pool, item), "'needs ..' is only allowed on effect-polymorphic function signatures")
+                }
+                continue
+            }
             let _ = resolve_cap_by_path(ck, prog, pool.names[usize.from(item)], ast.span_of(pool, item), inout strings, inout diags, inout needs_out)
         } else if ik == ast.NODE_FAILS_ITEM {
+            if (pool.flags[usize.from(item)] & ast.FLAG_REST) != 0u32 {
+                if !ck.in_poly_sig_resolve {
+                    diag.error(inout diags, "E_SEMA_POLY_EFFECT_INVALID", ast.span_of(pool, item), "'fails ..' is only allowed on effect-polymorphic function signatures")
+                }
+                continue
+            }
             let ety = resolve_type(inout ck, pool, prog, pool.a[usize.from(item)], inout strings, inout diags)
             if (ety != types.TY_ERROR) and (!types.is_affine(ck.out[0usize].types, ety)) {
                 diag.error(inout diags, "E_SEMA_INVALID_ERROR_TYPE", ast.span_of(pool, item), "error type must be affine (non-view and non-linear)")
             }
-            Vec.push(inout fails_out, ety)
+            append_error_variants(ck.out[0usize].types, ety, inout fails_out)
         }
     }
+    sort_vec_u32(inout needs_out)
     if Vec.len(fails_out) == 0usize {
         return types.TY_ERROR
     }
@@ -4715,7 +4984,7 @@ fn register_module_decls(
             Vec.push(inout ck.envs[m].const_names, name_sym)
             Vec.push(inout ck.envs[m].const_ids, cid)
         } else if dk == ast.NODE_FN_DECL {
-            if has_gen_params(pool, decl) {
+            if has_gen_params(pool, decl) or fn_decl_has_poly_effects(pool, decl) {
                 Vec.push(
                     inout ck.envs[m].generic_fns,
                     GenericDeclEntry.{ name: name_sym, decl_node: decl, module_id: mod_id, is_pub: is_pub },
@@ -4743,6 +5012,7 @@ fn register_module_decls(
                         else if an == "kernel" { is_kernel = true }
                     }
                 }
+                let is_tailcall = validate_tailcall_attr(pool, decl, strings, inout diags)
                 var kidx = INVALID_INDEX
                 if is_kernel {
                     kidx = u32.trunc(Vec.len(ck.out[0usize].kernels))
@@ -4786,6 +5056,7 @@ fn register_module_decls(
                         overlay_wrapper_idx: INVALID_INDEX,
                         is_kernel: is_kernel,
                         kernel_idx: kidx,
+                        is_tailcall: is_tailcall,
                         extern_symbol: String.from_str(intern.get(strings, name_sym)),
                     },
                 )
@@ -5475,9 +5746,78 @@ fn vec_contains_u32(in v: Vec[u32], val: u32) -> bool {
 // Pattern Binding and Statement Checking
 // ============================================================================
 
+fn resolve_pattern_struct_type(
+    in ck: Checker,
+    in pool: ast.AstPool,
+    in prog: modules.Program,
+    pat: u32,
+    expected_ty: u32,
+    inout strings: intern.StringInterner,
+    inout diags: diag.DiagBag,
+) -> u32 needs Alloc {
+    if types.kind_of(ck.out[0usize].types, expected_ty) != types.TK_STRUCT {
+        return types.TY_ERROR
+    }
+    let sp = ast.span_of(pool, pat)
+    let pat_sym = pool.names[usize.from(pat)]
+    let pcopy = String.from_str(intern.get(strings, pat_sym))
+    let pstr = String.as_str(pcopy)
+    let sp_idx = usize.from(types.payload_of(ck.out[0usize].types, expected_ty))
+    let exp_decl = ck.out[0usize].types.structs[sp_idx].decl_node
+    if (ck.self_type != types.TY_ERROR) and (pstr == "Self") {
+        return ck.self_type
+    }
+    match find_dot_pos(pstr) {
+        .Some(dot) => {
+            let alias_s = Slice.sub(pstr, 0usize, dot)
+            let sname_s = Slice.sub(pstr, dot + 1usize, Slice.len(pstr))
+            let asym = intern.intern(inout strings, alias_s)
+            let ssym = intern.intern(inout strings, sname_s)
+            match find_import_target(prog, ck.cur_mod, asym) {
+                .Some(tm) => {
+                    let tmi = usize.from(tm)
+                    if tmi < Vec.len(ck.envs) {
+                        for gi in 0usize..Vec.len(ck.envs[tmi].generic_types) {
+                            if ck.envs[tmi].generic_types[gi].name == ssym {
+                                let gpub = ck.envs[tmi].generic_types[gi].is_pub
+                                let _ = check_pub_visibility(ck, tm, gpub, "type", sname_s, sp, inout diags)
+                                if ck.envs[tmi].generic_types[gi].decl_node == exp_decl {
+                                    return expected_ty
+                                }
+                                return types.TY_ERROR
+                            }
+                        }
+                    }
+                    match lookup_named_type_in_mod(ck, tm, ssym, sp, strings, inout diags) {
+                        .Some(rt) => { return rt }
+                        .None => { return types.TY_ERROR }
+                    }
+                }
+                .None => { return types.TY_ERROR }
+            }
+        }
+        .None => {}
+    }
+    let cmi = usize.from(ck.cur_mod)
+    if cmi < Vec.len(ck.envs) {
+        for gi in 0usize..Vec.len(ck.envs[cmi].generic_types) {
+            if ck.envs[cmi].generic_types[gi].name == pat_sym {
+                if ck.envs[cmi].generic_types[gi].decl_node == exp_decl {
+                    return expected_ty
+                }
+            }
+        }
+    }
+    match lookup_named_type_in_mod(ck, ck.cur_mod, pat_sym, sp, strings, inout diags) {
+        .Some(rt) => rt,
+        .None => types.TY_ERROR,
+    }
+}
+
 fn bind_pattern(
     inout ck: Checker,
     in pool: ast.AstPool,
+    in prog: modules.Program,
     pat: u32,
     ty: u32,
     is_mut: bool,
@@ -5491,6 +5831,9 @@ fn bind_pattern(
     let pk = pool.kinds[usize.from(pat)]
     let sp = ast.span_of(pool, pat)
     if pk == ast.NODE_PATTERN_WILD {
+        if (ty != types.TY_ERROR) and (ty != types.TY_NEVER) and types.is_linear(ck.out[0usize].types, ty) {
+            diag.error(inout diags, "E_SEMA_LINEAR_DISCARD", sp, "cannot discard a linear value with wildcard '_'")
+        }
         set_node_ty(inout ck, pat, ty)
         return
     }
@@ -5518,13 +5861,77 @@ fn bind_pattern(
             }
             for i in 0usize..en {
                 let et = ck.out[0usize].types.tuples[tp].elems[i]
-                bind_pattern(inout ck, pool, list_item(pool, s, u32.trunc(i)), et, is_mut, origin_root, origin_is_param, scratch_reg, inout strings, inout diags)
+                bind_pattern(inout ck, pool, prog, list_item(pool, s, u32.trunc(i)), et, is_mut, origin_root, origin_is_param, scratch_reg, inout strings, inout diags)
             }
             set_node_ty(inout ck, pat, ty)
             return
         }
         if ty != types.TY_ERROR {
             diag.error(inout diags, "E_SEMA_PATTERN_MISMATCH", sp, "tuple pattern requires a tuple type")
+        }
+        return
+    }
+    if pk == ast.NODE_PATTERN_STRUCT {
+        let s = pool.a[usize.from(pat)]
+        let c = pool.b[usize.from(pat)]
+        let has_rest = (pool.flags[usize.from(pat)] & ast.FLAG_REST) != 0u32
+        if types.kind_of(ck.out[0usize].types, ty) == types.TK_STRUCT {
+            let sp_idx = usize.from(types.payload_of(ck.out[0usize].types, ty))
+            let sname_copy = String.from_str(intern.get(strings, ck.out[0usize].types.structs[sp_idx].name))
+            let sname = String.as_str(sname_copy)
+            let pat_ty = resolve_pattern_struct_type(ck, pool, prog, pat, ty, inout strings, inout diags)
+            if pat_ty != ty {
+                let pcopy = String.from_str(intern.get(strings, pool.names[usize.from(pat)]))
+                let msg = String.fmt("struct pattern '{}' does not match struct type '{}'", String.as_str(pcopy), sname)
+                diag.error(inout diags, "E_SEMA_PATTERN_MISMATCH", sp, String.as_str(msg))
+                set_node_ty(inout ck, pat, ty)
+                return
+            }
+            let fn_cnt = Vec.len(ck.out[0usize].types.structs[sp_idx].fields)
+            var seen = Vec.[u8].new()
+            Vec.resize(inout seen, fn_cnt, 0u8)
+            for i in 0u32..c {
+                let fp = list_item(pool, s, i)
+                if fp == ast.INVALID_NODE { continue }
+                let fsym = pool.names[usize.from(fp)]
+                var fidx = INVALID_INDEX
+                for j in 0usize..fn_cnt {
+                    if ck.out[0usize].types.structs[sp_idx].fields[j].name == fsym {
+                        fidx = u32.trunc(j)
+                        break
+                    }
+                }
+                if fidx == INVALID_INDEX {
+                    let msg = String.fmt("struct '{}' has no field '{}'", sname, intern.get(strings, fsym))
+                    diag.error(inout diags, "E_SEMA_UNKNOWN_FIELD", ast.span_of(pool, fp), String.as_str(msg))
+                    continue
+                }
+                if seen[usize.from(fidx)] != 0u8 {
+                    let msg = String.fmt("duplicate field '{}' in struct pattern", intern.get(strings, fsym))
+                    diag.error(inout diags, "E_SEMA_DUP_FIELD", ast.span_of(pool, fp), String.as_str(msg))
+                    continue
+                }
+                seen[usize.from(fidx)] = 1u8
+                let fty = ck.out[0usize].types.structs[sp_idx].fields[usize.from(fidx)].ty
+                set_node(inout ck, fp, fty, TGT_NONE, fidx)
+                bind_pattern(inout ck, pool, prog, pool.a[usize.from(fp)], fty, is_mut, origin_root, origin_is_param, scratch_reg, inout strings, inout diags)
+            }
+            for j in 0usize..fn_cnt {
+                if seen[j] != 0u8 { continue }
+                let fty = ck.out[0usize].types.structs[sp_idx].fields[j].ty
+                if !has_rest {
+                    let msg = String.fmt("struct pattern '{}' omits field '{}'", sname, intern.get(strings, ck.out[0usize].types.structs[sp_idx].fields[j].name))
+                    diag.error(inout diags, "E_SEMA_PATTERN_MISMATCH", sp, String.as_str(msg))
+                } else if types.is_linear(ck.out[0usize].types, fty) {
+                    let msg = String.fmt("cannot discard linear field '{}' with '..'", intern.get(strings, ck.out[0usize].types.structs[sp_idx].fields[j].name))
+                    diag.error(inout diags, "E_SEMA_LINEAR_DISCARD", sp, String.as_str(msg))
+                }
+            }
+            set_node_ty(inout ck, pat, ty)
+            return
+        }
+        if ty != types.TY_ERROR {
+            diag.error(inout diags, "E_SEMA_PATTERN_MISMATCH", sp, "struct pattern requires a struct type")
         }
         return
     }
@@ -5631,7 +6038,7 @@ fn check_stmt(
             }
             sreg = ck.node_scratch_region[usize.from(init)]
         }
-        bind_pattern(inout ck, pool, pat, final_ty, false, orig_root, orig_is_param, sreg, inout strings, inout diags)
+        bind_pattern(inout ck, pool, prog, pat, final_ty, false, orig_root, orig_is_param, sreg, inout strings, inout diags)
         set_node_ty(inout ck, stmt, types.TY_UNIT)
         return if init_ty == types.TY_NEVER { types.TY_NEVER } else { types.TY_UNIT }
     }
@@ -5948,7 +6355,7 @@ fn check_stmt(
         let outer_limit = Vec.len(ck.out[0usize].locals)
         let before_moved = copy_vec_u8(ck.local_moved)
         push_scope(inout ck)
-        bind_pattern(inout ck, pool, pat, elem_ty, is_inout, 0u32, false, 0u32, inout strings, inout diags)
+        bind_pattern(inout ck, pool, prog, pat, elem_ty, is_inout, 0u32, false, 0u32, inout strings, inout diags)
         if is_inout and (pat != ast.INVALID_NODE) and (usize.from(pat) < Vec.len(ck.out[0usize].node_target_kinds)) and
             (ck.out[0usize].node_target_kinds[usize.from(pat)] == TGT_LOCAL) {
             let flid = ck.out[0usize].node_targets[usize.from(pat)]
@@ -6266,27 +6673,144 @@ fn check_ident_expr(
     types.TY_ERROR
 }
 
-fn check_match_pattern(
+struct PatBindList {
+    names: Vec[u32],
+    types: Vec[u32],
+    lids: Vec[u32],
+}
+
+fn pat_bind_find(in bl: PatBindList, sym: u32) -> Option[usize] {
+    for i in 0usize..Vec.len(bl.names) {
+        if bl.names[i] == sym {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+fn check_match_pattern_rec(
     inout ck: Checker,
     in pool: ast.AstPool,
     in prog: modules.Program,
     pat: u32,
     scrut_ty: u32,
+    reuse_locals: bool,
+    in ref_binds: PatBindList,
+    inout cur_binds: PatBindList,
     inout strings: intern.StringInterner,
     inout diags: diag.DiagBag,
-    inout saw_wild: bool,
-    inout saw_true: bool,
-    inout saw_false: bool,
-    inout saw_some: bool,
-    inout saw_none: bool,
-    inout covered_variants: Vec[u8],
 ) needs Alloc {
     if pat == ast.INVALID_NODE { return }
     let pk = pool.kinds[usize.from(pat)]
     let sp = ast.span_of(pool, pat)
 
     if pk == ast.NODE_PATTERN_WILD {
-        saw_wild = true
+        if (scrut_ty != types.TY_ERROR) and (scrut_ty != types.TY_NEVER) and types.is_linear(ck.out[0usize].types, scrut_ty) {
+            diag.error(inout diags, "E_SEMA_LINEAR_DISCARD", sp, "cannot discard a linear value with wildcard '_'")
+        }
+        set_node_ty(inout ck, pat, scrut_ty)
+        return
+    }
+
+    if pk == ast.NODE_PATTERN_OR {
+        let s = pool.a[usize.from(pat)]
+        let c = pool.b[usize.from(pat)]
+        if c == 0u32 {
+            set_node_ty(inout ck, pat, scrut_ty)
+            return
+        }
+        let base_n = Vec.len(cur_binds.names)
+        var first_binds = PatBindList.{
+            names: Vec.[u32].new(),
+            types: Vec.[u32].new(),
+            lids: Vec.[u32].new(),
+        }
+        for i in 0usize..base_n {
+            Vec.push(inout first_binds.names, cur_binds.names[i])
+            Vec.push(inout first_binds.types, cur_binds.types[i])
+            Vec.push(inout first_binds.lids, cur_binds.lids[i])
+        }
+        let alt0 = list_item(pool, s, 0u32)
+        check_match_pattern_rec(inout ck, pool, prog, alt0, scrut_ty, reuse_locals, ref_binds, inout first_binds, inout strings, inout diags)
+
+        var branch0_only = PatBindList.{
+            names: Vec.[u32].new(),
+            types: Vec.[u32].new(),
+            lids: Vec.[u32].new(),
+        }
+        for i in base_n..Vec.len(first_binds.names) {
+            Vec.push(inout branch0_only.names, first_binds.names[i])
+            Vec.push(inout branch0_only.types, first_binds.types[i])
+            Vec.push(inout branch0_only.lids, first_binds.lids[i])
+        }
+
+        for ai in 1u32..c {
+            let alt = list_item(pool, s, ai)
+            var alt_binds = PatBindList.{
+                names: Vec.[u32].new(),
+                types: Vec.[u32].new(),
+                lids: Vec.[u32].new(),
+            }
+            for i in 0usize..base_n {
+                Vec.push(inout alt_binds.names, cur_binds.names[i])
+                Vec.push(inout alt_binds.types, cur_binds.types[i])
+                Vec.push(inout alt_binds.lids, cur_binds.lids[i])
+            }
+            var lookup_ref = PatBindList.{
+                names: Vec.[u32].new(),
+                types: Vec.[u32].new(),
+                lids: Vec.[u32].new(),
+            }
+            for i in 0usize..Vec.len(ref_binds.names) {
+                Vec.push(inout lookup_ref.names, ref_binds.names[i])
+                Vec.push(inout lookup_ref.types, ref_binds.types[i])
+                Vec.push(inout lookup_ref.lids, ref_binds.lids[i])
+            }
+            for i in 0usize..Vec.len(branch0_only.names) {
+                Vec.push(inout lookup_ref.names, branch0_only.names[i])
+                Vec.push(inout lookup_ref.types, branch0_only.types[i])
+                Vec.push(inout lookup_ref.lids, branch0_only.lids[i])
+            }
+            check_match_pattern_rec(inout ck, pool, prog, alt, scrut_ty, true, lookup_ref, inout alt_binds, inout strings, inout diags)
+
+            // Verify every binding in branch 0 exists in alt with matching type.
+            for bi in 0usize..Vec.len(branch0_only.names) {
+                let bsym = branch0_only.names[bi]
+                let bty = branch0_only.types[bi]
+                var found_alt = false
+                for aj in base_n..Vec.len(alt_binds.names) {
+                    if alt_binds.names[aj] == bsym {
+                        found_alt = true
+                        if (bty != types.TY_ERROR) and (alt_binds.types[aj] != types.TY_ERROR) and (!types_compatible(ck.out[0usize].types, bty, alt_binds.types[aj])) {
+                            let msg = String.fmt("or-pattern binding '{}' has mismatched types across alternatives", intern.get(strings, bsym))
+                            diag.error(inout diags, "E_SEMA_OR_PATTERN_TYPE_MISMATCH", ast.span_of(pool, alt), String.as_str(msg))
+                        }
+                        break
+                    }
+                }
+                if !found_alt {
+                    let msg = String.fmt("or-pattern alternative is missing binding '{}'", intern.get(strings, bsym))
+                    diag.error(inout diags, "E_SEMA_OR_PATTERN_BIND_MISMATCH", ast.span_of(pool, alt), String.as_str(msg))
+                }
+            }
+            // Verify alt introduces no extra bindings not in branch 0.
+            for aj in base_n..Vec.len(alt_binds.names) {
+                let asym = alt_binds.names[aj]
+                match pat_bind_find(branch0_only, asym) {
+                    .Some(_) => {}
+                    .None => {
+                        let msg = String.fmt("or-pattern alternative binds '{}' which is not bound in all alternatives", intern.get(strings, asym))
+                        diag.error(inout diags, "E_SEMA_OR_PATTERN_BIND_MISMATCH", ast.span_of(pool, alt), String.as_str(msg))
+                    }
+                }
+            }
+        }
+
+        for i in 0usize..Vec.len(branch0_only.names) {
+            Vec.push(inout cur_binds.names, branch0_only.names[i])
+            Vec.push(inout cur_binds.types, branch0_only.types[i])
+            Vec.push(inout cur_binds.lids, branch0_only.lids[i])
+        }
         set_node_ty(inout ck, pat, scrut_ty)
         return
     }
@@ -6295,13 +6819,11 @@ fn check_match_pattern(
         let tk = u8.trunc(pool.c[usize.from(pat)])
         if tk == token.TOK_KW_TRUE {
             check_assignable(ck, scrut_ty, types.TY_BOOL, sp, "match pattern", strings, inout diags)
-            saw_true = true
             set_node_ty(inout ck, pat, types.TY_BOOL)
             return
         }
         if tk == token.TOK_KW_FALSE {
             check_assignable(ck, scrut_ty, types.TY_BOOL, sp, "match pattern", strings, inout diags)
-            saw_false = true
             set_node_ty(inout ck, pat, types.TY_BOOL)
             return
         }
@@ -6333,6 +6855,94 @@ fn check_match_pattern(
         return
     }
 
+    if pk == ast.NODE_PATTERN_TUPLE {
+        let s = pool.a[usize.from(pat)]
+        let c = pool.b[usize.from(pat)]
+        if types.kind_of(ck.out[0usize].types, scrut_ty) == types.TK_TUPLE {
+            let tp = usize.from(types.payload_of(ck.out[0usize].types, scrut_ty))
+            let en = Vec.len(ck.out[0usize].types.tuples[tp].elems)
+            if usize.from(c) != en {
+                diag.error(inout diags, "E_SEMA_PATTERN_ARITY", sp, "tuple pattern arity does not match tuple type")
+                return
+            }
+            for i in 0usize..en {
+                let et = ck.out[0usize].types.tuples[tp].elems[i]
+                check_match_pattern_rec(inout ck, pool, prog, list_item(pool, s, u32.trunc(i)), et, reuse_locals, ref_binds, inout cur_binds, inout strings, inout diags)
+            }
+            set_node_ty(inout ck, pat, scrut_ty)
+            return
+        }
+        if scrut_ty != types.TY_ERROR {
+            diag.error(inout diags, "E_SEMA_PATTERN_MISMATCH", sp, "tuple pattern requires a tuple type")
+        }
+        return
+    }
+
+    if pk == ast.NODE_PATTERN_STRUCT {
+        let s = pool.a[usize.from(pat)]
+        let c = pool.b[usize.from(pat)]
+        let has_rest = (pool.flags[usize.from(pat)] & ast.FLAG_REST) != 0u32
+        if types.kind_of(ck.out[0usize].types, scrut_ty) == types.TK_STRUCT {
+            let sp_idx = usize.from(types.payload_of(ck.out[0usize].types, scrut_ty))
+            let sname_copy = String.from_str(intern.get(strings, ck.out[0usize].types.structs[sp_idx].name))
+            let sname = String.as_str(sname_copy)
+            let pat_ty = resolve_pattern_struct_type(ck, pool, prog, pat, scrut_ty, inout strings, inout diags)
+            if pat_ty != scrut_ty {
+                let pcopy = String.from_str(intern.get(strings, pool.names[usize.from(pat)]))
+                let msg = String.fmt("struct pattern '{}' does not match struct type '{}'", String.as_str(pcopy), sname)
+                diag.error(inout diags, "E_SEMA_PATTERN_MISMATCH", sp, String.as_str(msg))
+                set_node_ty(inout ck, pat, scrut_ty)
+                return
+            }
+            let fn_cnt = Vec.len(ck.out[0usize].types.structs[sp_idx].fields)
+            var seen = Vec.[u8].new()
+            Vec.resize(inout seen, fn_cnt, 0u8)
+            for i in 0u32..c {
+                let fp = list_item(pool, s, i)
+                if fp == ast.INVALID_NODE { continue }
+                let fsym = pool.names[usize.from(fp)]
+                var fidx = INVALID_INDEX
+                for j in 0usize..fn_cnt {
+                    if ck.out[0usize].types.structs[sp_idx].fields[j].name == fsym {
+                        fidx = u32.trunc(j)
+                        break
+                    }
+                }
+                if fidx == INVALID_INDEX {
+                    let msg = String.fmt("struct '{}' has no field '{}'", sname, intern.get(strings, fsym))
+                    diag.error(inout diags, "E_SEMA_UNKNOWN_FIELD", ast.span_of(pool, fp), String.as_str(msg))
+                    continue
+                }
+                if seen[usize.from(fidx)] != 0u8 {
+                    let msg = String.fmt("duplicate field '{}' in struct pattern", intern.get(strings, fsym))
+                    diag.error(inout diags, "E_SEMA_DUP_FIELD", ast.span_of(pool, fp), String.as_str(msg))
+                    continue
+                }
+                seen[usize.from(fidx)] = 1u8
+                let fty = ck.out[0usize].types.structs[sp_idx].fields[usize.from(fidx)].ty
+                set_node(inout ck, fp, fty, TGT_NONE, fidx)
+                check_match_pattern_rec(inout ck, pool, prog, pool.a[usize.from(fp)], fty, reuse_locals, ref_binds, inout cur_binds, inout strings, inout diags)
+            }
+            for j in 0usize..fn_cnt {
+                if seen[j] != 0u8 { continue }
+                let fty = ck.out[0usize].types.structs[sp_idx].fields[j].ty
+                if !has_rest {
+                    let msg = String.fmt("struct pattern '{}' omits field '{}'", sname, intern.get(strings, ck.out[0usize].types.structs[sp_idx].fields[j].name))
+                    diag.error(inout diags, "E_SEMA_PATTERN_MISMATCH", sp, String.as_str(msg))
+                } else if types.is_linear(ck.out[0usize].types, fty) {
+                    let msg = String.fmt("cannot discard linear field '{}' with '..'", intern.get(strings, ck.out[0usize].types.structs[sp_idx].fields[j].name))
+                    diag.error(inout diags, "E_SEMA_LINEAR_DISCARD", sp, String.as_str(msg))
+                }
+            }
+            set_node_ty(inout ck, pat, scrut_ty)
+            return
+        }
+        if scrut_ty != types.TY_ERROR {
+            diag.error(inout diags, "E_SEMA_PATTERN_MISMATCH", sp, "struct pattern requires a struct type")
+        }
+        return
+    }
+
     if pk == ast.NODE_PATTERN_DOT_VARIANT {
         let vname = pool.names[usize.from(pat)]
         let vstr = intern.get(strings, vname)
@@ -6343,17 +6953,15 @@ fn check_match_pattern(
         if sk == types.TK_OPTION {
             let inner = ck.out[0usize].types.options[usize.from(types.payload_of(ck.out[0usize].types, scrut_ty))]
             if vstr == "Some" {
-                saw_some = true
                 if sub_c != 1u32 {
                     diag.error(inout diags, "E_SEMA_PATTERN_ARITY", sp, "'.Some' pattern expects 1 binding")
                 } else {
-                    bind_pattern(inout ck, pool, list_item(pool, sub_s, 0u32), inner, false, 0u32, false, 0u32, inout strings, inout diags)
+                    check_match_pattern_rec(inout ck, pool, prog, list_item(pool, sub_s, 0u32), inner, reuse_locals, ref_binds, inout cur_binds, inout strings, inout diags)
                 }
                 set_node(inout ck, pat, scrut_ty, TGT_OPTION_SOME, 0u32)
                 return
             }
             if vstr == "None" {
-                saw_none = true
                 if sub_c != 0u32 {
                     diag.error(inout diags, "E_SEMA_PATTERN_ARITY", sp, "'.None' pattern takes no payload")
                 }
@@ -6370,16 +6978,13 @@ fn check_match_pattern(
             let vn = Vec.len(ck.out[0usize].types.enums[ep].variants)
             for vi in 0usize..vn {
                 if ck.out[0usize].types.enums[ep].variants[vi].name == vname {
-                    if vi < Vec.len(covered_variants) {
-                        covered_variants[vi] = 1u8
-                    }
                     let pn = Vec.len(ck.out[0usize].types.enums[ep].variants[vi].payloads)
                     if usize.from(sub_c) != pn {
                         diag.error(inout diags, "E_SEMA_PATTERN_ARITY", sp, "variant pattern arity mismatch")
                     } else {
                         for pj in 0usize..pn {
                             let pt = ck.out[0usize].types.enums[ep].variants[vi].payloads[pj]
-                            bind_pattern(inout ck, pool, list_item(pool, sub_s, u32.trunc(pj)), pt, false, 0u32, false, 0u32, inout strings, inout diags)
+                            check_match_pattern_rec(inout ck, pool, prog, list_item(pool, sub_s, u32.trunc(pj)), pt, reuse_locals, ref_binds, inout cur_binds, inout strings, inout diags)
                         }
                     }
                     set_node(inout ck, pat, scrut_ty, TGT_ENUM_VARIANT, u32.trunc(vi))
@@ -6400,7 +7005,13 @@ fn check_match_pattern(
                     let ep = usize.from(types.payload_of(ck.out[0usize].types, vt))
                     for ej in 0usize..Vec.len(ck.out[0usize].types.enums[ep].variants) {
                         if ck.out[0usize].types.enums[ep].variants[ej].name == vname {
-                            if vi < Vec.len(covered_variants) { covered_variants[vi] = 1u8 }
+                            let pn = Vec.len(ck.out[0usize].types.enums[ep].variants[ej].payloads)
+                            if usize.from(sub_c) == pn {
+                                for pj in 0usize..pn {
+                                    let pt = ck.out[0usize].types.enums[ep].variants[ej].payloads[pj]
+                                    check_match_pattern_rec(inout ck, pool, prog, list_item(pool, sub_s, u32.trunc(pj)), pt, reuse_locals, ref_binds, inout cur_binds, inout strings, inout diags)
+                                }
+                            }
                             set_node(inout ck, pat, vt, TGT_ENUM_VARIANT, u32.trunc(ej))
                             return
                         }
@@ -6416,6 +7027,67 @@ fn check_match_pattern(
         let pstr = String.as_str(pcopy)
         let sub_s = pool.a[usize.from(pat)]
         let sub_c = pool.b[usize.from(pat)]
+        if types.kind_of(ck.out[0usize].types, scrut_ty) == types.TK_ERROR_UNION {
+            var match_err_ty = resolve_builtin_type_name(inout ck, pstr)
+            if match_err_ty == types.TY_ERROR {
+                match find_dot_pos(pstr) {
+                    .Some(dot) => {
+                        let alias_s = Slice.sub(pstr, 0usize, dot)
+                        let tname_s = Slice.sub(pstr, dot + 1usize, Slice.len(pstr))
+                        let asym = intern.intern(inout strings, alias_s)
+                        let tsym = intern.intern(inout strings, tname_s)
+                        match find_import_target(prog, ck.cur_mod, asym) {
+                            .Some(tm) => {
+                                match lookup_named_type_in_mod(ck, tm, tsym, sp, strings, inout diags) {
+                                    .Some(rt) => { match_err_ty = rt }
+                                    .None => {}
+                                }
+                            }
+                            .None => {}
+                        }
+                    }
+                    .None => {
+                        match lookup_named_type_in_mod(ck, ck.cur_mod, pool.names[usize.from(pat)], sp, strings, inout diags) {
+                            .Some(rt) => { match_err_ty = rt }
+                            .None => {}
+                        }
+                    }
+                }
+            }
+            if match_err_ty != types.TY_ERROR {
+                let eup = usize.from(types.payload_of(ck.out[0usize].types, scrut_ty))
+                let vn = Vec.len(ck.out[0usize].types.error_unions[eup].variants)
+                var found_vi = INVALID_INDEX
+                for vi in 0usize..vn {
+                    if ck.out[0usize].types.error_unions[eup].variants[vi] == match_err_ty {
+                        found_vi = u32.trunc(vi)
+                        break
+                    }
+                }
+                if found_vi == INVALID_INDEX {
+                    let msg = String.fmt("error type '{}' is not a member of error union", pstr)
+                    diag.error(inout diags, "E_SEMA_PATTERN_MISMATCH", sp, String.as_str(msg))
+                    return
+                }
+                if sub_c > 1u32 {
+                    diag.error(inout diags, "E_SEMA_PATTERN_ARITY", sp, "error union pattern takes at most 1 binding")
+                } else if sub_c == 1u32 {
+                    check_match_pattern_rec(inout ck, pool, prog, list_item(pool, sub_s, 0u32), match_err_ty, reuse_locals, ref_binds, inout cur_binds, inout strings, inout diags)
+                }
+                set_node(inout ck, pat, scrut_ty, TGT_ENUM_VARIANT, found_vi)
+                return
+            }
+            var has_dot = false
+            match find_dot_pos(pstr) {
+                .Some(_) => { has_dot = true }
+                .None => {}
+            }
+            if (sub_c > 0u32) or has_dot {
+                let msg = String.fmt("unknown error type pattern '{}'", pstr)
+                diag.error(inout diags, "E_SEMA_UNKNOWN_TYPE", sp, String.as_str(msg))
+                return
+            }
+        }
         match find_dot_pos(pstr) {
             .Some(dot) => {
                 let rhs = Slice.sub(pstr, dot + 1usize, Slice.len(pstr))
@@ -6426,12 +7098,13 @@ fn check_match_pattern(
                     let vn = Vec.len(ck.out[0usize].types.enums[ep].variants)
                     for vi in 0usize..vn {
                         if ck.out[0usize].types.enums[ep].variants[vi].name == rhs_sym {
-                            if vi < Vec.len(covered_variants) { covered_variants[vi] = 1u8 }
                             let pn = Vec.len(ck.out[0usize].types.enums[ep].variants[vi].payloads)
-                            for pj in 0usize..pn {
-                                if pj < usize.from(sub_c) {
+                            if usize.from(sub_c) != pn {
+                                diag.error(inout diags, "E_SEMA_PATTERN_ARITY", sp, "variant pattern arity mismatch")
+                            } else {
+                                for pj in 0usize..pn {
                                     let pt = ck.out[0usize].types.enums[ep].variants[vi].payloads[pj]
-                                    bind_pattern(inout ck, pool, list_item(pool, sub_s, u32.trunc(pj)), pt, false, 0u32, false, 0u32, inout strings, inout diags)
+                                    check_match_pattern_rec(inout ck, pool, prog, list_item(pool, sub_s, u32.trunc(pj)), pt, reuse_locals, ref_binds, inout cur_binds, inout strings, inout diags)
                                 }
                             }
                             set_node(inout ck, pat, scrut_ty, TGT_ENUM_VARIANT, u32.trunc(vi))
@@ -6440,35 +7113,385 @@ fn check_match_pattern(
                     }
                 } else if sk == types.TK_OPTION {
                     if rhs == "Some" {
-                        saw_some = true
                         let inner = ck.out[0usize].types.options[usize.from(types.payload_of(ck.out[0usize].types, scrut_ty))]
-                        if sub_c == 1u32 {
-                            bind_pattern(inout ck, pool, list_item(pool, sub_s, 0u32), inner, false, 0u32, false, 0u32, inout strings, inout diags)
+                        if sub_c != 1u32 {
+                            diag.error(inout diags, "E_SEMA_PATTERN_ARITY", sp, "'Some' pattern expects 1 binding")
+                        } else {
+                            check_match_pattern_rec(inout ck, pool, prog, list_item(pool, sub_s, 0u32), inner, reuse_locals, ref_binds, inout cur_binds, inout strings, inout diags)
                         }
+                        set_node(inout ck, pat, scrut_ty, TGT_OPTION_SOME, 0u32)
                         return
                     }
                     if rhs == "None" {
-                        saw_none = true
+                        if sub_c != 0u32 {
+                            diag.error(inout diags, "E_SEMA_PATTERN_ARITY", sp, "'None' pattern takes no payload")
+                        }
+                        set_node(inout ck, pat, scrut_ty, TGT_OPTION_NONE, 0u32)
                         return
                     }
                 }
             }
             .None => {
                 // Single identifier pattern binds the scrutinee (irrefutable catch-all).
-                if sub_c == 0u32 {
-                    saw_wild = true
-                    bind_pattern(inout ck, pool, pat, scrut_ty, false, 0u32, false, 0u32, inout strings, inout diags)
+                if (sub_c == 0u32) and (pstr != "_") {
+                    let sym = pool.names[usize.from(pat)]
+                    match pat_bind_find(cur_binds, sym) {
+                        .Some(_) => {
+                            let msg = String.fmt("duplicate binding '{}' in pattern", pstr)
+                            diag.error(inout diags, "E_SEMA_DUP_PATTERN_BIND", sp, String.as_str(msg))
+                            set_node_ty(inout ck, pat, scrut_ty)
+                            return
+                        }
+                        .None => {}
+                    }
+                    var lid: u32 = 0u32
+                    if reuse_locals {
+                        match pat_bind_find(ref_binds, sym) {
+                            .Some(ri) => { lid = ref_binds.lids[ri] }
+                            .None => {
+                                lid = add_local(inout ck, sym, scrut_ty, sp, false, false, false, false)
+                            }
+                        }
+                    } else {
+                        lid = add_local(inout ck, sym, scrut_ty, sp, false, false, false, false)
+                    }
+                    Vec.push(inout cur_binds.names, sym)
+                    Vec.push(inout cur_binds.types, scrut_ty)
+                    Vec.push(inout cur_binds.lids, lid)
+                    set_node(inout ck, pat, scrut_ty, TGT_LOCAL, lid)
                     return
                 }
             }
         }
         return
     }
+}
 
-    if pk == ast.NODE_PATTERN_TUPLE {
-        saw_wild = true
-        bind_pattern(inout ck, pool, pat, scrut_ty, false, 0u32, false, 0u32, inout strings, inout diags)
+// Maranget pattern-matrix exhaustiveness helpers (INVALID_NODE represents wildcard).
+fn pat_is_wild_cell(in ck: Checker, in pool: ast.AstPool, pat: u32) -> bool {
+    if pat == ast.INVALID_NODE { return true }
+    let pk = pool.kinds[usize.from(pat)]
+    if pk == ast.NODE_PATTERN_WILD { return true }
+    if (pk == ast.NODE_PATTERN_PATH) and (usize.from(pat) < Vec.len(ck.out[0usize].node_target_kinds)) {
+        if ck.out[0usize].node_target_kinds[usize.from(pat)] == TGT_LOCAL {
+            return true
+        }
     }
+    false
+}
+
+fn expand_or_rows(
+    in pool: ast.AstPool,
+    in rows: Vec[Vec[u32]],
+) -> Vec[Vec[u32]] needs Alloc {
+    var out = Vec.[Vec[u32]].new()
+    for ri in 0usize..Vec.len(rows) {
+        let rn = Vec.len(rows[ri])
+        if rn == 0usize {
+            Vec.push(inout out, Vec.[u32].new())
+            continue
+        }
+        let p0 = rows[ri][0usize]
+        if (p0 != ast.INVALID_NODE) and (pool.kinds[usize.from(p0)] == ast.NODE_PATTERN_OR) {
+            let os = pool.a[usize.from(p0)]
+            let oc = pool.b[usize.from(p0)]
+            var tmp = Vec.[Vec[u32]].new()
+            for ai in 0u32..oc {
+                var r = Vec.[u32].with_capacity(rn)
+                Vec.push(inout r, list_item(pool, os, ai))
+                for ci in 1usize..rn {
+                    Vec.push(inout r, rows[ri][ci])
+                }
+                Vec.push(inout tmp, move r)
+            }
+            let flat = expand_or_rows(pool, tmp)
+            for fi in 0usize..Vec.len(flat) {
+                var r2 = Vec.[u32].with_capacity(Vec.len(flat[fi]))
+                for ci in 0usize..Vec.len(flat[fi]) {
+                    Vec.push(inout r2, flat[fi][ci])
+                }
+                Vec.push(inout out, move r2)
+            }
+        } else {
+            var r = Vec.[u32].with_capacity(rn)
+            for ci in 0usize..rn {
+                Vec.push(inout r, rows[ri][ci])
+            }
+            Vec.push(inout out, move r)
+        }
+    }
+    out
+}
+
+fn is_pattern_matrix_missing_witness(
+    in ck: Checker,
+    in pool: ast.AstPool,
+    in rows_in: Vec[Vec[u32]],
+    in col_types: Vec[u32],
+    depth: u32,
+) -> bool needs Alloc {
+    if depth >= 48u32 { return true }
+    if Vec.len(rows_in) == 0usize { return true }
+    let ncols = Vec.len(col_types)
+    if ncols == 0usize { return false }
+
+    let rows = expand_or_rows(pool, rows_in)
+    if Vec.len(rows) == 0usize { return true }
+    var any_non_wild = false
+    for ri in 0usize..Vec.len(rows) {
+        if !pat_is_wild_cell(ck, pool, rows[ri][0usize]) {
+            any_non_wild = true
+            break
+        }
+    }
+    if !any_non_wild {
+        var rest_rows = Vec.[Vec[u32]].with_capacity(Vec.len(rows))
+        for ri in 0usize..Vec.len(rows) {
+            var nr = Vec.[u32].with_capacity(ncols - 1usize)
+            for ci in 1usize..ncols { Vec.push(inout nr, rows[ri][ci]) }
+            Vec.push(inout rest_rows, move nr)
+        }
+        var rest_cols = Vec.[u32].with_capacity(ncols - 1usize)
+        for ci in 1usize..ncols { Vec.push(inout rest_cols, col_types[ci]) }
+        return is_pattern_matrix_missing_witness(ck, pool, rest_rows, rest_cols, depth + 1u32)
+    }
+    let ty0 = col_types[0usize]
+    if (ty0 == types.TY_ERROR) or (ty0 == types.TY_NEVER) { return false }
+    let k0 = types.kind_of(ck.out[0usize].types, ty0)
+
+    if k0 == types.TK_BOOL {
+        // Test true (0) and false (1).
+        for bi in 0u32..2u32 {
+            let want_tok = if bi == 0u32 { token.TOK_KW_TRUE } else { token.TOK_KW_FALSE }
+            var spec_rows = Vec.[Vec[u32]].new()
+            for ri in 0usize..Vec.len(rows) {
+                let p0 = rows[ri][0usize]
+                var matches_c = false
+                if pat_is_wild_cell(ck, pool, p0) {
+                    matches_c = true
+                } else if (pool.kinds[usize.from(p0)] == ast.NODE_PATTERN_LIT) and (u8.trunc(pool.c[usize.from(p0)]) == want_tok) {
+                    matches_c = true
+                }
+                if matches_c {
+                    var nr = Vec.[u32].with_capacity(ncols - 1usize)
+                    for ci in 1usize..ncols { Vec.push(inout nr, rows[ri][ci]) }
+                    Vec.push(inout spec_rows, move nr)
+                }
+            }
+            var next_cols = Vec.[u32].with_capacity(ncols - 1usize)
+            for ci in 1usize..ncols { Vec.push(inout next_cols, col_types[ci]) }
+            if is_pattern_matrix_missing_witness(ck, pool, spec_rows, next_cols, depth + 1u32) {
+                return true
+            }
+        }
+        return false
+    }
+
+    if k0 == types.TK_OPTION {
+        let inner = ck.out[0usize].types.options[usize.from(types.payload_of(ck.out[0usize].types, ty0))]
+        // None branch.
+        var none_rows = Vec.[Vec[u32]].new()
+        for ri in 0usize..Vec.len(rows) {
+            let p0 = rows[ri][0usize]
+            let is_w = pat_is_wild_cell(ck, pool, p0)
+            let is_n = (!is_w) and (usize.from(p0) < Vec.len(ck.out[0usize].node_target_kinds)) and (ck.out[0usize].node_target_kinds[usize.from(p0)] == TGT_OPTION_NONE)
+            if is_w or is_n {
+                var nr = Vec.[u32].with_capacity(ncols - 1usize)
+                for ci in 1usize..ncols { Vec.push(inout nr, rows[ri][ci]) }
+                Vec.push(inout none_rows, move nr)
+            }
+        }
+        var none_cols = Vec.[u32].with_capacity(ncols - 1usize)
+        for ci in 1usize..ncols { Vec.push(inout none_cols, col_types[ci]) }
+        if is_pattern_matrix_missing_witness(ck, pool, none_rows, none_cols, depth + 1u32) {
+            return true
+        }
+        // Some(inner) branch.
+        var some_rows = Vec.[Vec[u32]].new()
+        for ri in 0usize..Vec.len(rows) {
+            let p0 = rows[ri][0usize]
+            let is_w = pat_is_wild_cell(ck, pool, p0)
+            let is_s = (!is_w) and (usize.from(p0) < Vec.len(ck.out[0usize].node_target_kinds)) and (ck.out[0usize].node_target_kinds[usize.from(p0)] == TGT_OPTION_SOME)
+            if is_w or is_s {
+                var nr = Vec.[u32].with_capacity(ncols)
+                if is_s and (pool.b[usize.from(p0)] == 1u32) {
+                    Vec.push(inout nr, list_item(pool, pool.a[usize.from(p0)], 0u32))
+                } else {
+                    Vec.push(inout nr, ast.INVALID_NODE)
+                }
+                for ci in 1usize..ncols { Vec.push(inout nr, rows[ri][ci]) }
+                Vec.push(inout some_rows, move nr)
+            }
+        }
+        var some_cols = Vec.[u32].with_capacity(ncols)
+        Vec.push(inout some_cols, inner)
+        for ci in 1usize..ncols { Vec.push(inout some_cols, col_types[ci]) }
+        return is_pattern_matrix_missing_witness(ck, pool, some_rows, some_cols, depth + 1u32)
+    }
+
+    if k0 == types.TK_ENUM {
+        let ep = usize.from(types.payload_of(ck.out[0usize].types, ty0))
+        if ck.out[0usize].types.enums[ep].is_open_extern_c {
+            // An open enum requires a wildcard row.
+            var def_rows = Vec.[Vec[u32]].new()
+            for ri in 0usize..Vec.len(rows) {
+                if pat_is_wild_cell(ck, pool, rows[ri][0usize]) {
+                    var nr = Vec.[u32].with_capacity(ncols - 1usize)
+                    for ci in 1usize..ncols { Vec.push(inout nr, rows[ri][ci]) }
+                    Vec.push(inout def_rows, move nr)
+                }
+            }
+            var def_cols = Vec.[u32].with_capacity(ncols - 1usize)
+            for ci in 1usize..ncols { Vec.push(inout def_cols, col_types[ci]) }
+            return is_pattern_matrix_missing_witness(ck, pool, def_rows, def_cols, depth + 1u32)
+        }
+        let vn = Vec.len(ck.out[0usize].types.enums[ep].variants)
+        for vi in 0usize..vn {
+            let pn = Vec.len(ck.out[0usize].types.enums[ep].variants[vi].payloads)
+            var spec_rows = Vec.[Vec[u32]].new()
+            for ri in 0usize..Vec.len(rows) {
+                let p0 = rows[ri][0usize]
+                let is_w = pat_is_wild_cell(ck, pool, p0)
+                let is_v = (!is_w) and (usize.from(p0) < Vec.len(ck.out[0usize].node_target_kinds)) and
+                    (ck.out[0usize].node_target_kinds[usize.from(p0)] == TGT_ENUM_VARIANT) and
+                    (ck.out[0usize].node_targets[usize.from(p0)] == u32.trunc(vi))
+                if is_w or is_v {
+                    var nr = Vec.[u32].with_capacity(pn + ncols - 1usize)
+                    for pi in 0usize..pn {
+                        if is_v and (pi < usize.from(pool.b[usize.from(p0)])) {
+                            Vec.push(inout nr, list_item(pool, pool.a[usize.from(p0)], u32.trunc(pi)))
+                        } else {
+                            Vec.push(inout nr, ast.INVALID_NODE)
+                        }
+                    }
+                    for ci in 1usize..ncols { Vec.push(inout nr, rows[ri][ci]) }
+                    Vec.push(inout spec_rows, move nr)
+                }
+            }
+            var next_cols = Vec.[u32].with_capacity(pn + ncols - 1usize)
+            for pi in 0usize..pn {
+                Vec.push(inout next_cols, ck.out[0usize].types.enums[ep].variants[vi].payloads[pi])
+            }
+            for ci in 1usize..ncols { Vec.push(inout next_cols, col_types[ci]) }
+            if is_pattern_matrix_missing_witness(ck, pool, spec_rows, next_cols, depth + 1u32) {
+                return true
+            }
+        }
+        return false
+    }
+
+    if k0 == types.TK_TUPLE {
+        let tp = usize.from(types.payload_of(ck.out[0usize].types, ty0))
+        let en = Vec.len(ck.out[0usize].types.tuples[tp].elems)
+        var spec_rows = Vec.[Vec[u32]].new()
+        for ri in 0usize..Vec.len(rows) {
+            let p0 = rows[ri][0usize]
+            let is_w = pat_is_wild_cell(ck, pool, p0)
+            let is_t = (!is_w) and (pool.kinds[usize.from(p0)] == ast.NODE_PATTERN_TUPLE)
+            if is_w or is_t {
+                var nr = Vec.[u32].with_capacity(en + ncols - 1usize)
+                for ei in 0usize..en {
+                    if is_t and (ei < usize.from(pool.b[usize.from(p0)])) {
+                        Vec.push(inout nr, list_item(pool, pool.a[usize.from(p0)], u32.trunc(ei)))
+                    } else {
+                        Vec.push(inout nr, ast.INVALID_NODE)
+                    }
+                }
+                for ci in 1usize..ncols { Vec.push(inout nr, rows[ri][ci]) }
+                Vec.push(inout spec_rows, move nr)
+            }
+        }
+        var next_cols = Vec.[u32].with_capacity(en + ncols - 1usize)
+        for ei in 0usize..en {
+            Vec.push(inout next_cols, ck.out[0usize].types.tuples[tp].elems[ei])
+        }
+        for ci in 1usize..ncols { Vec.push(inout next_cols, col_types[ci]) }
+        return is_pattern_matrix_missing_witness(ck, pool, spec_rows, next_cols, depth + 1u32)
+    }
+
+    if k0 == types.TK_STRUCT {
+        let sp_idx = usize.from(types.payload_of(ck.out[0usize].types, ty0))
+        let fn_cnt = Vec.len(ck.out[0usize].types.structs[sp_idx].fields)
+        var spec_rows = Vec.[Vec[u32]].new()
+        for ri in 0usize..Vec.len(rows) {
+            let p0 = rows[ri][0usize]
+            let is_w = pat_is_wild_cell(ck, pool, p0)
+            let is_s = (!is_w) and (pool.kinds[usize.from(p0)] == ast.NODE_PATTERN_STRUCT)
+            if is_w or is_s {
+                var nr = Vec.[u32].with_capacity(fn_cnt + ncols - 1usize)
+                for fi in 0usize..fn_cnt {
+                    var sub = ast.INVALID_NODE
+                    if is_s {
+                        let fs = pool.a[usize.from(p0)]
+                        let fc = pool.b[usize.from(p0)]
+                        for k in 0u32..fc {
+                            let fp = list_item(pool, fs, k)
+                            if (fp != ast.INVALID_NODE) and (usize.from(fp) < Vec.len(ck.out[0usize].node_targets)) and
+                                (ck.out[0usize].node_targets[usize.from(fp)] == u32.trunc(fi)) {
+                                sub = pool.a[usize.from(fp)]
+                                break
+                            }
+                        }
+                    }
+                    Vec.push(inout nr, sub)
+                }
+                for ci in 1usize..ncols { Vec.push(inout nr, rows[ri][ci]) }
+                Vec.push(inout spec_rows, move nr)
+            }
+        }
+        var next_cols = Vec.[u32].with_capacity(fn_cnt + ncols - 1usize)
+        for fi in 0usize..fn_cnt {
+            Vec.push(inout next_cols, ck.out[0usize].types.structs[sp_idx].fields[fi].ty)
+        }
+        for ci in 1usize..ncols { Vec.push(inout next_cols, col_types[ci]) }
+        return is_pattern_matrix_missing_witness(ck, pool, spec_rows, next_cols, depth + 1u32)
+    }
+
+    if k0 == types.TK_ERROR_UNION {
+        let eup = usize.from(types.payload_of(ck.out[0usize].types, ty0))
+        let vn = Vec.len(ck.out[0usize].types.error_unions[eup].variants)
+        for vi in 0usize..vn {
+            let vty = ck.out[0usize].types.error_unions[eup].variants[vi]
+            var spec_rows = Vec.[Vec[u32]].new()
+            for ri in 0usize..Vec.len(rows) {
+                let p0 = rows[ri][0usize]
+                let is_w = pat_is_wild_cell(ck, pool, p0)
+                let is_v = (!is_w) and (usize.from(p0) < Vec.len(ck.out[0usize].node_target_kinds)) and
+                    (ck.out[0usize].node_target_kinds[usize.from(p0)] == TGT_ENUM_VARIANT) and
+                    (ck.out[0usize].node_targets[usize.from(p0)] == u32.trunc(vi))
+                if is_w or is_v {
+                    var nr = Vec.[u32].with_capacity(ncols)
+                    if is_v and (pool.b[usize.from(p0)] >= 1u32) {
+                        Vec.push(inout nr, list_item(pool, pool.a[usize.from(p0)], 0u32))
+                    } else {
+                        Vec.push(inout nr, ast.INVALID_NODE)
+                    }
+                    for ci in 1usize..ncols { Vec.push(inout nr, rows[ri][ci]) }
+                    Vec.push(inout spec_rows, move nr)
+                }
+            }
+            var next_cols = Vec.[u32].with_capacity(ncols)
+            Vec.push(inout next_cols, vty)
+            for ci in 1usize..ncols { Vec.push(inout next_cols, col_types[ci]) }
+            if is_pattern_matrix_missing_witness(ck, pool, spec_rows, next_cols, depth + 1u32) {
+                return true
+            }
+        }
+        return false
+    }
+
+    // Infinite domains (integers, strings, floats) require a wildcard row in column 0.
+    var def_rows = Vec.[Vec[u32]].new()
+    for ri in 0usize..Vec.len(rows) {
+        if pat_is_wild_cell(ck, pool, rows[ri][0usize]) {
+            var nr = Vec.[u32].with_capacity(ncols - 1usize)
+            for ci in 1usize..ncols { Vec.push(inout nr, rows[ri][ci]) }
+            Vec.push(inout def_rows, move nr)
+        }
+    }
+    var def_cols = Vec.[u32].with_capacity(ncols - 1usize)
+    for ci in 1usize..ncols { Vec.push(inout def_cols, col_types[ci]) }
+    is_pattern_matrix_missing_witness(ck, pool, def_rows, def_cols, depth + 1u32)
 }
 
 fn check_match_expr(
@@ -6490,20 +7513,8 @@ fn check_match_expr(
     let arm_start = pool.a[usize.from(expr)]
     let arm_count = pool.b[usize.from(expr)]
 
-    var saw_wild = false
-    var saw_true = false
-    var saw_false = false
-    var saw_some = false
-    var saw_none = false
-    var covered = Vec.[u8].new()
+    var unguarded_rows = Vec.[Vec[u32]].new()
     let sk = types.kind_of(ck.out[0usize].types, scrut_ty)
-    if sk == types.TK_ENUM {
-        let ep = usize.from(types.payload_of(ck.out[0usize].types, scrut_ty))
-        Vec.resize(inout covered, Vec.len(ck.out[0usize].types.enums[ep].variants), 0u8)
-    } else if sk == types.TK_ERROR_UNION {
-        let eup = usize.from(types.payload_of(ck.out[0usize].types, scrut_ty))
-        Vec.resize(inout covered, Vec.len(ck.out[0usize].types.error_unions[eup].variants), 0u8)
-    }
 
     let base_moved = copy_vec_u8(ck.local_moved)
     let base_lin = copy_vec_u8(ck.local_linear_consumed)
@@ -6527,44 +7538,55 @@ fn check_match_expr(
         restore_inv_state(inout ck, base_inv)
         push_scope(inout ck)
 
-        var arm_wild = false
-        var arm_true = false
-        var arm_false = false
-        var arm_some = false
-        var arm_none = false
-        var arm_cov = copy_vec_u8(covered)
-        check_match_pattern(
+        let empty_ref = PatBindList.{
+            names: Vec.[u32].new(),
+            types: Vec.[u32].new(),
+            lids: Vec.[u32].new(),
+        }
+        var cur_binds = PatBindList.{
+            names: Vec.[u32].new(),
+            types: Vec.[u32].new(),
+            lids: Vec.[u32].new(),
+        }
+        check_match_pattern_rec(
             inout ck,
             pool,
             prog,
             pat,
             scrut_ty,
+            false,
+            empty_ref,
+            inout cur_binds,
             inout strings,
             inout diags,
-            inout arm_wild,
-            inout arm_true,
-            inout arm_false,
-            inout arm_some,
-            inout arm_none,
-            inout arm_cov,
         )
+        var guard_diverged = false
         if guard != ast.INVALID_NODE {
+            let guard_pre_moved = copy_vec_u8(ck.local_moved)
+            let guard_pre_lin = copy_vec_u8(ck.local_linear_consumed)
             let gt = check_expr(inout ck, pool, prog, guard, types.TY_BOOL, inout strings, inout diags)
             check_assignable(ck, types.TY_BOOL, gt, ast.span_of(pool, guard), "match guard", strings, inout diags)
-        } else {
-            if arm_wild { saw_wild = true }
-            if arm_true { saw_true = true }
-            if arm_false { saw_false = true }
-            if arm_some { saw_some = true }
-            if arm_none { saw_none = true }
-            for ci in 0usize..Vec.len(covered) {
-                if arm_cov[ci] != 0u8 { covered[ci] = 1u8 }
+            let gm_n = Vec.len(guard_pre_moved)
+            for gli in 0usize..gm_n {
+                if ((ck.local_moved[gli] != 0u8) and (guard_pre_moved[gli] == 0u8)) or
+                    ((ck.local_linear_consumed[gli] != 0u8) and (guard_pre_lin[gli] == 0u8)) {
+                    diag.error(inout diags, "E_SEMA_MOVE_IN_GUARD", ast.span_of(pool, guard), "cannot move or consume an affine or linear value inside a match guard")
+                    break
+                }
             }
+            if gt == types.TY_NEVER {
+                guard_diverged = true
+            }
+        } else {
+            var row = Vec.[u32].with_capacity(1usize)
+            Vec.push(inout row, pat)
+            Vec.push(inout unguarded_rows, move row)
         }
 
         let arm_hint = if have_res { res_ty } else { hint }
         let bty = check_expr(inout ck, pool, prog, body, arm_hint, inout strings, inout diags)
-        if bty != types.TY_NEVER {
+        let arm_diverged = guard_diverged or (bty == types.TY_NEVER)
+        if !arm_diverged {
             all_diverged = false
             if !have_res {
                 res_ty = bty
@@ -6577,9 +7599,9 @@ fn check_match_expr(
             }
             merge_node_origin(inout ck, expr, body)
         }
-        pop_scope(inout ck, bty != types.TY_NEVER, strings, inout diags)
+        pop_scope(inout ck, !arm_diverged, strings, inout diags)
 
-        if bty != types.TY_NEVER {
+        if !arm_diverged {
             let bn = Vec.len(base_moved)
             if first_normal_arm {
                 for li in 0usize..bn {
@@ -6615,30 +7637,16 @@ fn check_match_expr(
         restore_inv_state(inout ck, base_inv)
     }
 
-    // Check exhaustiveness.
-    if (scrut_ty != types.TY_ERROR) and (!saw_wild) {
-        if scrut_ty == types.TY_BOOL {
-            if (!saw_true) or (!saw_false) {
-                diag.error(inout diags, "E_SEMA_NON_EXHAUSTIVE_MATCH", sp, "non-exhaustive match on 'bool'")
-            }
-        } else if sk == types.TK_OPTION {
-            if (!saw_some) or (!saw_none) {
-                diag.error(inout diags, "E_SEMA_NON_EXHAUSTIVE_MATCH", sp, "non-exhaustive match on 'Option'")
-            }
-        } else if sk == types.TK_ENUM {
-            let ep = usize.from(types.payload_of(ck.out[0usize].types, scrut_ty))
-            if ck.out[0usize].types.enums[ep].is_open_extern_c {
+    // Check exhaustiveness via Maranget pattern matrix (guarded arms are excluded).
+    if scrut_ty != types.TY_ERROR {
+        var cols = Vec.[u32].with_capacity(1usize)
+        Vec.push(inout cols, scrut_ty)
+        if is_pattern_matrix_missing_witness(ck, pool, unguarded_rows, cols, 0u32) {
+            if (sk == types.TK_ENUM) and ck.out[0usize].types.enums[usize.from(types.payload_of(ck.out[0usize].types, scrut_ty))].is_open_extern_c {
                 diag.error(inout diags, "E_SEMA_OPEN_ENUM_WILDCARD", sp, "match on open extern(c) enum requires a '_' wildcard arm")
             } else {
-                for ci in 0usize..Vec.len(covered) {
-                    if covered[ci] == 0u8 {
-                        diag.error(inout diags, "E_SEMA_NON_EXHAUSTIVE_MATCH", sp, "non-exhaustive match on enum")
-                        break
-                    }
-                }
+                diag.error(inout diags, "E_SEMA_NON_EXHAUSTIVE_MATCH", sp, "non-exhaustive match expression")
             }
-        } else if types.is_int(ck.out[0usize].types, scrut_ty) or (scrut_ty == types.TY_STR) {
-            diag.error(inout diags, "E_SEMA_NON_EXHAUSTIVE_MATCH", sp, "match requires a '_' wildcard arm")
         }
     }
 
@@ -6665,6 +7673,8 @@ fn check_expr(
     if expr == ast.INVALID_NODE {
         return types.TY_ERROR
     }
+    let allow_fall = ck.allow_fallible_call
+    ck.allow_fallible_call = false
     let nk = pool.kinds[usize.from(expr)]
     let sp = ast.span_of(pool, expr)
 
@@ -6685,7 +7695,12 @@ fn check_expr(
         return check_match_expr(inout ck, pool, prog, expr, hint, inout strings, inout diags)
     }
     if nk == ast.NODE_CALL_EXPR {
-        return check_call_expr(inout ck, pool, prog, expr, hint, inout strings, inout diags)
+        let ct = check_call_expr(inout ck, pool, prog, expr, hint, inout strings, inout diags)
+        if (!allow_fall) and (usize.from(expr) < Vec.len(ck.node_fallible_err)) and
+            (ck.node_fallible_err[usize.from(expr)] != types.TY_ERROR) {
+            diag.error(inout diags, "E_SEMA_UNHANDLED_FAIL", sp, "fallible call must be handled with '?' or 'catch'")
+        }
+        return ct
     }
 
     if nk == ast.NODE_DOT_VARIANT_EXPR {
@@ -7080,17 +8095,28 @@ fn check_expr(
         let val = pool.a[usize.from(expr)]
         let err_hint = if Vec.len(ck.cur_fail_types) == 1usize { ck.cur_fail_types[0usize] } else { types.TY_ERROR }
         let vt = check_expr(inout ck, pool, prog, val, err_hint, inout strings, inout diags)
-        if Vec.len(ck.cur_fail_types) == 0usize {
-            diag.error(inout diags, "E_SEMA_FAIL_IN_INFALLIBLE", sp, "'fail' used in function without a 'fails' clause")
-        } else if vt != types.TY_ERROR {
-            var matched = false
-            for i in 0usize..Vec.len(ck.cur_fail_types) {
-                if types_compatible(ck.out[0usize].types, ck.cur_fail_types[i], vt) {
-                    matched = true
-                    break
+        if ck.infer_lambda_fails {
+            if (vt != types.TY_ERROR) and (vt != types.TY_NEVER) {
+                if !types.is_affine(ck.out[0usize].types, vt) {
+                    diag.error(inout diags, "E_SEMA_INVALID_ERROR_TYPE", ast.span_of(pool, val), "error type must be affine (non-view and non-linear)")
+                } else {
+                    var tmp_errs = Vec.[u32].new()
+                    append_error_variants(ck.out[0usize].types, vt, inout tmp_errs)
+                    for ei in 0usize..Vec.len(tmp_errs) {
+                        let ev = tmp_errs[ei]
+                        if !vec_contains_u32(ck.inferred_lambda_fails, ev) {
+                            Vec.push(inout ck.inferred_lambda_fails, ev)
+                        }
+                        if !vec_contains_u32(ck.cur_fail_types, ev) {
+                            Vec.push(inout ck.cur_fail_types, ev)
+                        }
+                    }
                 }
             }
-            if !matched {
+        } else if Vec.len(ck.cur_fail_types) == 0usize {
+            diag.error(inout diags, "E_SEMA_FAIL_IN_INFALLIBLE", sp, "'fail' used in function without a 'fails' clause")
+        } else if vt != types.TY_ERROR {
+            if !error_type_allowed(ck.out[0usize].types, vt, ck.cur_fail_types) {
                 diag.error(inout diags, "E_SEMA_UNHANDLED_FAIL", sp, "failed error type is not declared in 'fails' clause")
             }
         }
@@ -7105,12 +8131,34 @@ fn check_expr(
             return types.TY_ERROR
         }
         let inner = pool.a[usize.from(expr)]
+        let prev_allow_fall = ck.allow_fallible_call
+        ck.allow_fallible_call = true
         let it = check_expr(inout ck, pool, prog, inner, hint, inout strings, inout diags)
+        ck.allow_fallible_call = prev_allow_fall
         let err_ty = if usize.from(inner) < Vec.len(ck.node_fallible_err) { ck.node_fallible_err[usize.from(inner)] } else { types.TY_ERROR }
         if err_ty == types.TY_ERROR {
+            if (usize.from(inner) < Vec.len(ck.node_poly_infallible_call)) and
+                (ck.node_poly_infallible_call[usize.from(inner)] != 0u8) {
+                set_node(inout ck, expr, it, TGT_NONE, types.TY_ERROR)
+                return it
+            }
             diag.error(inout diags, "E_SEMA_TRY_NON_FALLIBLE", sp, "'?' requires a fallible expression")
+        } else if ck.infer_lambda_fails {
+            var tmp_errs = Vec.[u32].new()
+            append_error_variants(ck.out[0usize].types, err_ty, inout tmp_errs)
+            for ei in 0usize..Vec.len(tmp_errs) {
+                let ev = tmp_errs[ei]
+                if !vec_contains_u32(ck.inferred_lambda_fails, ev) {
+                    Vec.push(inout ck.inferred_lambda_fails, ev)
+                }
+                if !vec_contains_u32(ck.cur_fail_types, ev) {
+                    Vec.push(inout ck.cur_fail_types, ev)
+                }
+            }
         } else if Vec.len(ck.cur_fail_types) == 0usize {
             diag.error(inout diags, "E_SEMA_UNHANDLED_ERROR", sp, "'?' requires an enclosing 'fails' clause")
+        } else if !error_type_allowed(ck.out[0usize].types, err_ty, ck.cur_fail_types) {
+            diag.error(inout diags, "E_SEMA_UNHANDLED_ERROR", sp, "propagated error type is not declared in 'fails' clause")
         }
         set_node(inout ck, expr, it, TGT_NONE, err_ty)
         return it
@@ -7121,7 +8169,10 @@ fn check_expr(
         let handler = pool.b[usize.from(expr)]
         let err_sym = pool.names[usize.from(expr)]
         let trace_sym = pool.c[usize.from(expr)]
+        let prev_allow_fall = ck.allow_fallible_call
+        ck.allow_fallible_call = true
         let lt = check_expr(inout ck, pool, prog, lhs, hint, inout strings, inout diags)
+        ck.allow_fallible_call = prev_allow_fall
         let err_ty = if usize.from(lhs) < Vec.len(ck.node_fallible_err) { ck.node_fallible_err[usize.from(lhs)] } else { types.TY_ERROR }
         if err_ty == types.TY_ERROR {
             diag.error(inout diags, "E_SEMA_CATCH_NON_FALLIBLE", sp, "'catch' requires a fallible left expression")
@@ -8043,14 +9094,78 @@ fn check_lambda_expr(
         types.TY_ERROR
     }
 
+    var has_explicit_needs = false
+    var has_explicit_fails = false
+    for i in 0u32..lc {
+        let item = list_item(pool, ls, i)
+        if item == ast.INVALID_NODE { continue }
+        let ik = pool.kinds[usize.from(item)]
+        if ik == ast.NODE_NEEDS_ITEM { has_explicit_needs = true }
+        else if ik == ast.NODE_FAILS_ITEM { has_explicit_fails = true }
+    }
+
+    var lam_needs = Vec.[u32].new()
+    var lam_fail_types = Vec.[u32].new()
+    var lam_err_ty = types.TY_ERROR
+    if has_explicit_needs or has_explicit_fails {
+        lam_err_ty = resolve_fn_effects(inout ck, pool, prog, expr, inout lam_needs, inout lam_fail_types, inout strings, inout diags)
+    }
+    if (!has_explicit_needs) and has_hint_fn {
+        let hnn = Vec.len(ck.out[0usize].types.fn_types[hint_fn_p].needs_caps)
+        for hi in 0usize..hnn {
+            Vec.push(inout lam_needs, ck.out[0usize].types.fn_types[hint_fn_p].needs_caps[hi])
+        }
+    }
+    if (!has_explicit_fails) and has_hint_fn and (ck.out[0usize].types.fn_types[hint_fn_p].error_type != types.TY_ERROR) {
+        lam_err_ty = ck.out[0usize].types.fn_types[hint_fn_p].error_type
+        append_error_variants(ck.out[0usize].types, lam_err_ty, inout lam_fail_types)
+    }
+
     let prev_ret = ck.cur_return_type
+    let prev_fails = copy_vec_u32(ck.cur_fail_types)
+    let prev_err = ck.cur_error_type
+    let prev_caps = copy_vec_u32(ck.active_caps)
+    let prev_poly_fn = ck.in_poly_fails_fn
+    let prev_poly_hint = ck.poly_fails_hint
+    let prev_infer_fails = ck.infer_lambda_fails
+    let prev_inferred = copy_vec_u32(ck.inferred_lambda_fails)
+
     ck.cur_return_type = if r_hint != types.TY_ERROR { r_hint } else { types.TY_UNIT }
+    ck.cur_fail_types = copy_vec_u32(lam_fail_types)
+    ck.cur_error_type = lam_err_ty
+    ck.in_poly_fails_fn = false
+    ck.poly_fails_hint = false
+    ck.infer_lambda_fails = (!has_explicit_fails) and prev_poly_hint
+    Vec.clear(inout ck.inferred_lambda_fails)
+    for ni in 0usize..Vec.len(lam_needs) {
+        if !vec_contains_u32(ck.active_caps, lam_needs[ni]) {
+            Vec.push(inout ck.active_caps, lam_needs[ni])
+        }
+    }
+
     let body_ty = check_expr(inout ck, pool, prog, body, r_hint, inout strings, inout diags)
     if (r_hint != types.TY_ERROR) and (r_hint != types.TY_UNIT) and (body_ty != types.TY_NEVER) {
         check_assignable(ck, r_hint, body_ty, ast.span_of(pool, body), "lambda return", strings, inout diags)
     }
     let ret_ty = if r_hint != types.TY_ERROR { r_hint } else { body_ty }
+
+    if ck.infer_lambda_fails and (Vec.len(ck.inferred_lambda_fails) > 0usize) {
+        for fi in 0usize..Vec.len(ck.inferred_lambda_fails) {
+            append_error_variants(ck.out[0usize].types, ck.inferred_lambda_fails[fi], inout lam_fail_types)
+        }
+        if Vec.len(lam_fail_types) > 0usize {
+            lam_err_ty = types.intern_error_union(inout ck.out[0usize].types, Vec.as_slice(lam_fail_types))
+        }
+    }
+
     ck.cur_return_type = prev_ret
+    ck.cur_fail_types = move prev_fails
+    ck.cur_error_type = prev_err
+    ck.active_caps = move prev_caps
+    ck.in_poly_fails_fn = prev_poly_fn
+    ck.poly_fails_hint = prev_poly_hint
+    ck.infer_lambda_fails = prev_infer_fails
+    ck.inferred_lambda_fails = move prev_inferred
     pop_scope(inout ck, body_ty != types.TY_NEVER, strings, inout diags)
 
     var ckind = if (lf & ast.FLAG_PAR) != 0u32 {
@@ -8067,18 +9182,7 @@ fn check_lambda_expr(
         types.CLOSURE_FN
     }
 
-    var lam_needs = Vec.[u32].new()
-    var lam_needs_copy = Vec.[u32].new()
-    var lam_err_ty = types.TY_ERROR
-    if has_hint_fn {
-        let hnn = Vec.len(ck.out[0usize].types.fn_types[hint_fn_p].needs_caps)
-        for hi in 0usize..hnn {
-            let cid = ck.out[0usize].types.fn_types[hint_fn_p].needs_caps[hi]
-            Vec.push(inout lam_needs, cid)
-            Vec.push(inout lam_needs_copy, cid)
-        }
-        lam_err_ty = ck.out[0usize].types.fn_types[hint_fn_p].error_type
-    }
+    let lam_needs_copy = copy_vec_u32(lam_needs)
 
     let fn_ty = types.intern_fn_type(
         inout ck.out[0usize].types,
@@ -8101,7 +9205,7 @@ fn check_lambda_expr(
             params: move params,
             return_type: ret_ty,
             needs_caps: move lam_needs_copy,
-            fail_types: Vec.[u32].new(),
+            fail_types: move lam_fail_types,
             error_type: lam_err_ty,
             captures: Vec.[LambdaCapture].new(),
         },
@@ -8287,7 +9391,11 @@ fn check_call_fn_args_impl(
 
     set_node(inout ck, call_expr, ret_ty, TGT_FN, fn_idx)
     ensure_node_slots(inout ck, call_expr)
-    ck.node_fallible_err[usize.from(call_expr)] = ck.out[0usize].fns[fi].error_type
+    let fn_err_ty = ck.out[0usize].fns[fi].error_type
+    ck.node_fallible_err[usize.from(call_expr)] = fn_err_ty
+    if ck.in_poly_fails_fn and (fn_err_ty == types.TY_ERROR) and node_has_rest_fails(pool, ck.out[0usize].fns[fi].decl_node) {
+        ck.node_poly_infallible_call[usize.from(call_expr)] = 1u8
+    }
     if ret_is_view {
         ck.node_origin_root[usize.from(call_expr)] = first_view_origin
         if any_temp_origin { ck.node_origin_is_temp[usize.from(call_expr)] = 1u8 }
@@ -8439,6 +9547,7 @@ fn instantiate_generic_fn(
     resolved_types: view [u32],
     resolved_consts: view [u64],
     is_consts: view [u8],
+    in effect_args: Vec[PolyEffectArg],
     sp: source.Span,
     inout strings: intern.StringInterner,
     inout diags: diag.DiagBag,
@@ -8456,7 +9565,8 @@ fn instantiate_generic_fn(
 
     // Check cache first.
     for ci in 0usize..Vec.len(ck.gen_fn_cache) {
-        if (ck.gen_fn_cache[ci].decl_node == decl) and (Vec.len(ck.gen_fn_cache[ci].arg_types) == gp_count) {
+        if (ck.gen_fn_cache[ci].decl_node == decl) and (Vec.len(ck.gen_fn_cache[ci].arg_types) == gp_count) and
+            effect_args_equal(ck.gen_fn_cache[ci].effect_args, effect_args) {
             var same = true
             for j in 0usize..gp_count {
                 if (ck.gen_fn_cache[ci].arg_types[j] != resolved_types[j]) or
@@ -8486,7 +9596,14 @@ fn instantiate_generic_fn(
 
     let prev_mod = ck.cur_mod
     let prev_gen_len = Vec.len(ck.gen_names)
+    let prev_poly_sig = ck.in_poly_sig_resolve
+    let prev_poly_eff = copy_effect_args(ck.poly_param_effects)
+    let prev_poly_cur = ck.poly_param_cursor
     ck.cur_mod = decl_mod
+    ck.in_poly_sig_resolve = fn_decl_has_poly_effects(pool, decl)
+    ck.poly_param_effects = copy_effect_args(effect_args)
+    ck.poly_param_cursor = 0usize
+
     var pnames = Vec.[u32].with_capacity(gp_count)
     var ptypes_copy = Vec.[u32].with_capacity(gp_count)
     var pis_const_copy = Vec.[u8].with_capacity(gp_count)
@@ -8529,7 +9646,29 @@ fn instantiate_generic_fn(
     }
     var needs_caps = Vec.[u32].new()
     var fail_types = Vec.[u32].new()
-    let ety = resolve_fn_effects(inout ck, pool, prog, decl, inout needs_caps, inout fail_types, inout strings, inout diags)
+    var ety = resolve_fn_effects(inout ck, pool, prog, decl, inout needs_caps, inout fail_types, inout strings, inout diags)
+    if node_has_rest_needs(pool, decl) {
+        for ei in 0usize..Vec.len(effect_args) {
+            for ci in 0usize..Vec.len(effect_args[ei].needs_caps) {
+                let cid = effect_args[ei].needs_caps[ci]
+                if !vec_contains_u32(needs_caps, cid) {
+                    Vec.push(inout needs_caps, cid)
+                }
+            }
+        }
+        sort_vec_u32(inout needs_caps)
+    }
+    let has_poly_fails = node_has_rest_fails(pool, decl)
+    if has_poly_fails {
+        for ei in 0usize..Vec.len(effect_args) {
+            if effect_args[ei].error_type != types.TY_ERROR {
+                append_error_variants(ck.out[0usize].types, effect_args[ei].error_type, inout fail_types)
+            }
+        }
+        if Vec.len(fail_types) > 0usize {
+            ety = types.intern_error_union(inout ck.out[0usize].types, Vec.as_slice(fail_types))
+        }
+    }
 
     loop {
         if Vec.len(ck.gen_names) <= prev_gen_len { break }
@@ -8541,10 +9680,14 @@ fn instantiate_generic_fn(
         let _ = Vec.pop(inout ck.gen_gp_mods)
     }
     ck.cur_mod = prev_mod
+    ck.in_poly_sig_resolve = prev_poly_sig
+    ck.poly_param_effects = move prev_poly_eff
+    ck.poly_param_cursor = prev_poly_cur
 
     let fidx = u32.trunc(Vec.len(ck.out[0usize].fns))
     let is_pub = (pool.flags[usize.from(decl)] & ast.FLAG_PUB) != 0u32
     let has_body = pool.extra[usize.from(decl)] != ast.INVALID_NODE
+    let is_tailcall = validate_tailcall_attr(pool, decl, strings, inout diags)
     Vec.push(
         inout ck.out[0usize].fns,
         FnInfo.{
@@ -8566,6 +9709,7 @@ fn instantiate_generic_fn(
             overlay_wrapper_idx: INVALID_INDEX,
             is_kernel: false,
             kernel_idx: INVALID_INDEX,
+            is_tailcall: is_tailcall,
             extern_symbol: String.new(),
         },
     )
@@ -8574,9 +9718,10 @@ fn instantiate_generic_fn(
     Vec.extend_from_slice(inout cache_types, resolved_types)
     var cache_consts = Vec.[u64].with_capacity(gp_count)
     Vec.extend_from_slice(inout cache_consts, resolved_consts)
+    let cache_eff = copy_effect_args(effect_args)
     Vec.push(
         inout ck.gen_fn_cache,
-        GenInstCache.{ decl_node: decl, arg_types: move cache_types, arg_consts: move cache_consts, result_id: fidx },
+        GenInstCache.{ decl_node: decl, arg_types: move cache_types, arg_consts: move cache_consts, effect_args: move cache_eff, result_id: fidx },
     )
     if has_body {
         let next_depth = ck.inst_depth + 1u32
@@ -8588,6 +9733,7 @@ fn instantiate_generic_fn(
                 module_id: decl_mod,
                 self_type: types.TY_ERROR,
                 inst_depth: next_depth,
+                has_poly_fails: has_poly_fails,
                 param_names: move pnames,
                 param_types: move ptypes_copy,
                 param_is_const: move pis_const_copy,
@@ -8916,13 +10062,14 @@ fn infer_and_call_generic_fn(
         }
     }
 
-    // Infer remaining type params from non-lambda arguments first so lambdas receive resolved parameter hints.
+    // Infer remaining type params (and concrete lambda effects for effect-poly fns).
+    let has_poly_eff = fn_decl_has_poly_effects(pool, decl)
     var prechecked_types = Vec.[u32].new()
     var prechecked_mask = Vec.[u8].new()
     var has_prechecked = false
-    if usize.from(explicit_gcount) < gp_count {
+    let min_p = if usize.from(arg_count) < Vec.len(fparams) { usize.from(arg_count) } else { Vec.len(fparams) }
+    if (usize.from(explicit_gcount) < gp_count) or has_poly_eff {
         has_prechecked = true
-        let min_p = if usize.from(arg_count) < Vec.len(fparams) { usize.from(arg_count) } else { Vec.len(fparams) }
         Vec.resize(inout prechecked_types, min_p, types.TY_ERROR)
         Vec.resize(inout prechecked_mask, min_p, 0u8)
         for ai in 0usize..min_p {
@@ -8950,8 +10097,8 @@ fn infer_and_call_generic_fn(
             )
         }
 
-        // If any generic param remains unresolved, check lambda arguments with partial hints to infer return types.
-        var any_unresolved = false
+        // Check lambda arguments with partial hints so return types and concrete effects are resolved.
+        var any_unresolved = has_poly_eff
         for gi in 0usize..gp_count {
             if rtypes[gi] == types.TY_ERROR {
                 any_unresolved = true
@@ -8975,9 +10122,12 @@ fn infer_and_call_generic_fn(
                 let arg_expr = pool.a[usize.from(arg_node)]
                 let pty_node = pool.a[usize.from(fparams[ai])]
                 var partial_hint = types.TY_ERROR
+                var lam_poly_fails = false
                 if (pty_node != ast.INVALID_NODE) and (pool.kinds[usize.from(pty_node)] == ast.NODE_TYPE_FN) {
                     let prev_mod = ck.cur_mod
+                    let prev_psig = ck.in_poly_sig_resolve
                     ck.cur_mod = decl_mod
+                    ck.in_poly_sig_resolve = true
                     var lptypes = Vec.[u32].new()
                     var lpmodes = Vec.[u8].new()
                     let fls = pool.a[usize.from(pty_node)]
@@ -9008,6 +10158,16 @@ fn infer_and_call_generic_fn(
                             Vec.push(inout lpmodes, pm)
                         }
                     }
+                    var hret = types.TY_ERROR
+                    let ret_n = pool.c[usize.from(pty_node)]
+                    if (ret_n != ast.INVALID_NODE) and (!type_node_mentions_unresolved_param(pool, ret_n, gparams, rtypes, is_consts, 0u32)) {
+                        hret = resolve_type(inout ck, pool, prog, ret_n, inout strings, inout diags)
+                    }
+                    var hneeds = Vec.[u32].new()
+                    var hfails = Vec.[u32].new()
+                    let herr = resolve_fn_effects(inout ck, pool, prog, pty_node, inout hneeds, inout hfails, inout strings, inout diags)
+                    lam_poly_fails = node_has_rest_fails(pool, pty_node)
+                    ck.in_poly_sig_resolve = prev_psig
                     ck.cur_mod = prev_mod
                     if all_params_known {
                         let pf_fn = pool.flags[usize.from(pty_node)]
@@ -9024,14 +10184,17 @@ fn infer_and_call_generic_fn(
                                 kind: hint_kind,
                                 param_types: move lptypes,
                                 param_modes: move lpmodes,
-                                ret_type: types.TY_ERROR,
-                                needs_caps: Vec.[u32].new(),
-                                error_type: types.TY_ERROR,
+                                ret_type: hret,
+                                needs_caps: move hneeds,
+                                error_type: herr,
                             },
                         )
                     }
                 }
+                let prev_pfh = ck.poly_fails_hint
+                ck.poly_fails_hint = lam_poly_fails
                 let aty = check_expr(inout ck, pool, prog, arg_expr, partial_hint, inout strings, inout diags)
+                ck.poly_fails_hint = prev_pfh
                 prechecked_types[ai] = aty
                 prechecked_mask[ai] = 1u8
                 unify_generic_param_type(
@@ -9047,6 +10210,25 @@ fn infer_and_call_generic_fn(
                     Vec.as_slice(is_consts),
                     0u32,
                 )
+                loop {
+                    if Vec.len(ck.gen_names) <= prev_gen_len { break }
+                    let _ = Vec.pop(inout ck.gen_names)
+                    let _ = Vec.pop(inout ck.gen_types)
+                    let _ = Vec.pop(inout ck.gen_is_const)
+                    let _ = Vec.pop(inout ck.gen_const_vals)
+                    let _ = Vec.pop(inout ck.gen_gp_nodes)
+                    let _ = Vec.pop(inout ck.gen_gp_mods)
+                }
+                for gi in 0usize..gp_count {
+                    if rtypes[gi] != types.TY_ERROR {
+                        Vec.push(inout ck.gen_names, pool.names[usize.from(gparams[gi])])
+                        Vec.push(inout ck.gen_types, rtypes[gi])
+                        Vec.push(inout ck.gen_is_const, is_consts[gi])
+                        Vec.push(inout ck.gen_const_vals, rconsts[gi])
+                        Vec.push(inout ck.gen_gp_nodes, gparams[gi])
+                        Vec.push(inout ck.gen_gp_mods, decl_mod)
+                    }
+                }
             }
             loop {
                 if Vec.len(ck.gen_names) <= prev_gen_len { break }
@@ -9056,6 +10238,33 @@ fn infer_and_call_generic_fn(
                 let _ = Vec.pop(inout ck.gen_const_vals)
                 let _ = Vec.pop(inout ck.gen_gp_nodes)
                 let _ = Vec.pop(inout ck.gen_gp_mods)
+            }
+        }
+    }
+
+    // Collect concrete PolyEffectArg for each effect-polymorphic function parameter.
+    var effect_args = Vec.[PolyEffectArg].new()
+    if has_poly_eff {
+        for ai in 0usize..Vec.len(fparams) {
+            let pty_node = pool.a[usize.from(fparams[ai])]
+            if (pty_node != ast.INVALID_NODE) and (pool.kinds[usize.from(pty_node)] == ast.NODE_TYPE_FN) and
+                (node_has_rest_needs(pool, pty_node) or node_has_rest_fails(pool, pty_node)) {
+                var pcaps = Vec.[u32].new()
+                var perr = types.TY_ERROR
+                if has_prechecked and (ai < Vec.len(prechecked_types)) and (prechecked_mask[ai] != 0u8) {
+                    let aty = prechecked_types[ai]
+                    if types.kind_of(ck.out[0usize].types, aty) == types.TK_FN_TYPE {
+                        let fp = usize.from(types.payload_of(ck.out[0usize].types, aty))
+                        if node_has_rest_needs(pool, pty_node) {
+                            pcaps = copy_vec_u32(ck.out[0usize].types.fn_types[fp].needs_caps)
+                            sort_vec_u32(inout pcaps)
+                        }
+                        if node_has_rest_fails(pool, pty_node) {
+                            perr = ck.out[0usize].types.fn_types[fp].error_type
+                        }
+                    }
+                }
+                Vec.push(inout effect_args, PolyEffectArg.{ needs_caps: move pcaps, error_type: perr })
             }
         }
     }
@@ -9084,6 +10293,7 @@ fn infer_and_call_generic_fn(
         Vec.as_slice(rtypes),
         Vec.as_slice(rconsts),
         Vec.as_slice(is_consts),
+        effect_args,
         sp,
         inout strings,
         inout diags,
@@ -10072,6 +11282,75 @@ fn check_call_expr(
     }
 
     // Evaluate callee expression as a callable FnType or closure value.
+    if ck_kind == ast.NODE_LAMBDA_EXPR {
+        var pre_types = Vec.[u32].new()
+        var pre_modes = Vec.[u8].new()
+        var pre_mask = Vec.[u8].new()
+        var arg_inouts = Vec.[u8].new()
+        for ai in 0u32..arg_count {
+            let an = list_item(pool, arg_start, ai)
+            let ae = pool.a[usize.from(an)]
+            let is_io = (pool.flags[usize.from(an)] & ast.FLAG_INOUT) != 0u32
+            let at = check_expr(inout ck, pool, prog, ae, types.TY_ERROR, inout strings, inout diags)
+            Vec.push(inout pre_types, at)
+            Vec.push(inout pre_modes, if is_io { types.PARAM_INOUT } else { types.PARAM_IN })
+            Vec.push(inout pre_mask, 1u8)
+            Vec.push(inout arg_inouts, if is_io { 1u8 } else { 0u8 })
+        }
+        let lam_hint = types.intern_fn_type(
+            inout ck.out[0usize].types,
+            types.FnTypeInfo.{
+                kind: types.CLOSURE_FN_MUT,
+                param_types: move pre_types,
+                param_modes: move pre_modes,
+                ret_type: hint,
+                needs_caps: Vec.[u32].new(),
+                error_type: types.TY_ERROR,
+            },
+        )
+        let cty = check_expr(inout ck, pool, prog, callee, lam_hint, inout strings, inout diags)
+        if types.kind_of(ck.out[0usize].types, cty) != types.TK_FN_TYPE {
+            return types.TY_ERROR
+        }
+        let fp = usize.from(types.payload_of(ck.out[0usize].types, cty))
+        let need_n = Vec.len(ck.out[0usize].types.fn_types[fp].needs_caps)
+        for ni in 0usize..need_n {
+            let cid = ck.out[0usize].types.fn_types[fp].needs_caps[ni]
+            require_cap(inout ck, cid, sp, "closure call", inout diags)
+        }
+        let pn = Vec.len(ck.out[0usize].types.fn_types[fp].param_types)
+        if usize.from(arg_count) != pn {
+            diag.error(inout diags, "E_SEMA_CALL_ARITY", sp, "closure call argument count mismatch")
+        }
+        let mn = if usize.from(arg_count) < pn { usize.from(arg_count) } else { pn }
+        for ai in 0usize..mn {
+            let an = list_item(pool, arg_start, u32.trunc(ai))
+            let ae = pool.a[usize.from(an)]
+            let pt = ck.out[0usize].types.fn_types[fp].param_types[ai]
+            let pm = ck.out[0usize].types.fn_types[fp].param_modes[ai]
+            let at = ck.out[0usize].node_types[usize.from(ae)]
+            if pm == types.PARAM_INOUT {
+                if arg_inouts[ai] == 0u8 {
+                    diag.error(inout diags, "E_SEMA_INOUT_REQUIRED", ast.span_of(pool, an), "argument for 'inout' closure parameter must be prefixed with 'inout'")
+                }
+                check_inout_assignable(ck, pt, at, ast.span_of(pool, ae), "closure argument", strings, inout diags)
+            } else {
+                if arg_inouts[ai] != 0u8 {
+                    diag.error(inout diags, "E_SEMA_INOUT_UNEXPECTED", ast.span_of(pool, an), "closure parameter is not 'inout'")
+                }
+                check_assignable(ck, pt, at, ast.span_of(pool, ae), "closure argument", strings, inout diags)
+                if (pm == types.PARAM_MOVE) or ((pm == types.PARAM_IN) and (!types.is_param_passed_by_ptr(ck.out[0usize].types, pt, pm))) {
+                    consume_value_if_affine(inout ck, pool, ae, strings, inout diags)
+                }
+            }
+        }
+        let rty = ck.out[0usize].types.fn_types[fp].ret_type
+        set_node(inout ck, expr, rty, TGT_CLOSURE_CALL, cty)
+        ensure_node_slots(inout ck, expr)
+        ck.node_fallible_err[usize.from(expr)] = ck.out[0usize].types.fn_types[fp].error_type
+        let _ = pre_mask
+        return rty
+    }
     let cty = check_expr(inout ck, pool, prog, callee, types.TY_ERROR, inout strings, inout diags)
     check_closure_call(inout ck, pool, prog, expr, callee, cty, arg_start, arg_count, sp, inout strings, inout diags)
 }
@@ -10096,6 +11375,11 @@ fn check_closure_call(
         return types.TY_ERROR
     }
     let fp = usize.from(types.payload_of(ck.out[0usize].types, fty))
+    let need_n = Vec.len(ck.out[0usize].types.fn_types[fp].needs_caps)
+    for ni in 0usize..need_n {
+        let cid = ck.out[0usize].types.fn_types[fp].needs_caps[ni]
+        require_cap(inout ck, cid, sp, "closure call", inout diags)
+    }
     let ckind = ck.out[0usize].types.fn_types[fp].kind
     if (ckind == types.CLOSURE_FN_MUT) or (ckind == types.CLOSURE_OWN_FN_MUT) {
         let pm = inspect_place(ck, pool, callee)
@@ -10111,19 +11395,33 @@ fn check_closure_call(
     for ai in 0usize..mn {
         let an = list_item(pool, arg_start, u32.trunc(ai))
         let ae = pool.a[usize.from(an)]
+        let arg_io = (pool.flags[usize.from(an)] & ast.FLAG_INOUT) != 0u32
         let pt = ck.out[0usize].types.fn_types[fp].param_types[ai]
         let pm = ck.out[0usize].types.fn_types[fp].param_modes[ai]
         let at = check_expr(inout ck, pool, prog, ae, pt, inout strings, inout diags)
         if pm == types.PARAM_INOUT {
+            if !arg_io {
+                diag.error(inout diags, "E_SEMA_INOUT_REQUIRED", ast.span_of(pool, an), "argument for 'inout' closure parameter must be prefixed with 'inout'")
+            }
             check_inout_assignable(ck, pt, at, ast.span_of(pool, ae), "closure argument", strings, inout diags)
         } else {
+            if arg_io {
+                diag.error(inout diags, "E_SEMA_INOUT_UNEXPECTED", ast.span_of(pool, an), "closure parameter is not 'inout'")
+            }
             check_assignable(ck, pt, at, ast.span_of(pool, ae), "closure argument", strings, inout diags)
         }
     }
     let rty = ck.out[0usize].types.fn_types[fp].ret_type
+    let cerr_ty = ck.out[0usize].types.fn_types[fp].error_type
     set_node(inout ck, expr, rty, TGT_CLOSURE_CALL, fty)
     ensure_node_slots(inout ck, expr)
-    ck.node_fallible_err[usize.from(expr)] = ck.out[0usize].types.fn_types[fp].error_type
+    ck.node_fallible_err[usize.from(expr)] = cerr_ty
+    if cerr_ty == types.TY_ERROR {
+        let crl = root_local_of_expr(ck, pool, callee)
+        if (crl != 0u32) and vec_contains_u32(ck.poly_fails_param_lids, crl) {
+            ck.node_poly_infallible_call[usize.from(expr)] = 1u8
+        }
+    }
     rty
 }
 
@@ -11297,6 +12595,245 @@ fn check_runtime_ns_builtin(
 // Function Body, Test Body, and Top-Level Program Checking
 // ============================================================================
 
+fn is_const_place_expr(in ck: Checker, in pool: ast.AstPool, expr: u32) -> bool {
+    var cur = expr
+    var hops: u32 = 0u32
+    loop {
+        if (cur == ast.INVALID_NODE) or (hops >= 64u32) { return false }
+        hops = hops + 1u32
+        let ci = usize.from(cur)
+        if (ci < Vec.len(ck.out[0usize].node_target_kinds)) and (ck.out[0usize].node_target_kinds[ci] == TGT_CONST) {
+            return true
+        }
+        let nk = pool.kinds[ci]
+        if (nk == ast.NODE_FIELD_EXPR) or (nk == ast.NODE_TUPLE_INDEX_EXPR) or (nk == ast.NODE_INDEX_EXPR) {
+            cur = pool.a[ci]
+            continue
+        }
+        return false
+    }
+}
+
+fn check_tailcall_arg_safety(
+    in ck: Checker,
+    in pool: ast.AstPool,
+    fn_idx: u32,
+    call_expr: u32,
+    in borrowed_param_lids: Vec[u32],
+    inout diags: diag.DiagBag,
+) needs Alloc {
+    let fi = usize.from(fn_idx)
+    let arg_s = pool.a[usize.from(call_expr)]
+    let arg_c = pool.b[usize.from(call_expr)]
+    let pn = Vec.len(ck.out[0usize].fns[fi].params)
+    let mn = if usize.from(arg_c) < pn { usize.from(arg_c) } else { pn }
+    for ai in 0usize..mn {
+        let arg_node = list_item(pool, arg_s, u32.trunc(ai))
+        if arg_node == ast.INVALID_NODE { continue }
+        let ae = pool.a[usize.from(arg_node)]
+        let pmode = ck.out[0usize].fns[fi].params[ai].mode
+        let pty = ck.out[0usize].fns[fi].params[ai].ty
+        if types.is_param_passed_by_ptr(ck.out[0usize].types, pty, pmode) {
+            let pinfo = inspect_place(ck, pool, ae)
+            if (!pinfo.is_place) and (!is_const_place_expr(ck, pool, ae)) {
+                diag.error(inout diags, "E_SEMA_TAILCALL_LOCAL_BORROW", ast.span_of(pool, arg_node), "tail call argument cannot borrow a temporary value that is dropped before the jump")
+            } else {
+                let rlid = root_local_of_expr(ck, pool, ae)
+                if (rlid != 0u32) and (!vec_contains_u32(borrowed_param_lids, rlid)) {
+                    diag.error(inout diags, "E_SEMA_TAILCALL_LOCAL_BORROW", ast.span_of(pool, arg_node), "tail call argument cannot borrow a local variable that is dropped before the jump")
+                }
+            }
+        }
+        if types.is_view(ck.out[0usize].types, pty) {
+            let aei = usize.from(ae)
+            if (aei < Vec.len(ck.node_origin_is_temp)) and (ck.node_origin_is_temp[aei] != 0u8) {
+                diag.error(inout diags, "E_SEMA_TAILCALL_LOCAL_BORROW", ast.span_of(pool, arg_node), "tail call 'view' argument cannot borrow from a temporary value that is dropped before the jump")
+            } else {
+                let orig = if aei < Vec.len(ck.node_origin_root) { ck.node_origin_root[aei] } else { 0u32 }
+                let rlid = if orig != 0u32 { orig } else { root_local_of_expr(ck, pool, ae) }
+                if (rlid != 0u32) and (!vec_contains_u32(borrowed_param_lids, rlid)) {
+                    diag.error(inout diags, "E_SEMA_TAILCALL_LOCAL_BORROW", ast.span_of(pool, arg_node), "tail call 'view' argument cannot borrow from a local variable that is dropped before the jump")
+                }
+            }
+        }
+    }
+}
+
+fn verify_tailcall_walk(
+    inout ck: Checker,
+    in pool: ast.AstPool,
+    n: u32,
+    fn_idx: u32,
+    in_tail: bool,
+    in_disallowed: bool,
+    in param_lids: Vec[u32],
+    inout found_self_tail: bool,
+    in strings: intern.StringInterner,
+    inout diags: diag.DiagBag,
+) needs Alloc {
+    if (n == ast.INVALID_NODE) or (usize.from(n) >= Vec.len(pool.kinds)) { return }
+    let nk = pool.kinds[usize.from(n)]
+    if nk == ast.NODE_BLOCK {
+        let s = pool.a[usize.from(n)]
+        let c = pool.b[usize.from(n)]
+        for i in 0u32..c {
+            let st = list_item(pool, s, i)
+            if st == ast.INVALID_NODE { continue }
+            let is_last = (i + 1u32) == c
+            let sk = pool.kinds[usize.from(st)]
+            let st_tail = is_last and in_tail and ((sk == ast.NODE_EXPR_STMT) or (sk == ast.NODE_RETURN_STMT))
+            verify_tailcall_walk(inout ck, pool, st, fn_idx, st_tail, in_disallowed, param_lids, inout found_self_tail, strings, inout diags)
+        }
+        return
+    }
+    if nk == ast.NODE_EXPR_STMT {
+        verify_tailcall_walk(inout ck, pool, pool.a[usize.from(n)], fn_idx, in_tail, in_disallowed, param_lids, inout found_self_tail, strings, inout diags)
+        return
+    }
+    if nk == ast.NODE_RETURN_STMT {
+        verify_tailcall_walk(inout ck, pool, pool.a[usize.from(n)], fn_idx, !in_disallowed, in_disallowed, param_lids, inout found_self_tail, strings, inout diags)
+        return
+    }
+    if nk == ast.NODE_IF_EXPR {
+        verify_tailcall_walk(inout ck, pool, pool.a[usize.from(n)], fn_idx, false, in_disallowed, param_lids, inout found_self_tail, strings, inout diags)
+        verify_tailcall_walk(inout ck, pool, pool.b[usize.from(n)], fn_idx, in_tail, in_disallowed, param_lids, inout found_self_tail, strings, inout diags)
+        verify_tailcall_walk(inout ck, pool, pool.c[usize.from(n)], fn_idx, in_tail, in_disallowed, param_lids, inout found_self_tail, strings, inout diags)
+        return
+    }
+    if nk == ast.NODE_MATCH_EXPR {
+        verify_tailcall_walk(inout ck, pool, pool.c[usize.from(n)], fn_idx, false, in_disallowed, param_lids, inout found_self_tail, strings, inout diags)
+        let s = pool.a[usize.from(n)]
+        let c = pool.b[usize.from(n)]
+        for i in 0u32..c {
+            let arm = list_item(pool, s, i)
+            if arm == ast.INVALID_NODE { continue }
+            verify_tailcall_walk(inout ck, pool, pool.b[usize.from(arm)], fn_idx, false, in_disallowed, param_lids, inout found_self_tail, strings, inout diags)
+            verify_tailcall_walk(inout ck, pool, pool.c[usize.from(arm)], fn_idx, in_tail, in_disallowed, param_lids, inout found_self_tail, strings, inout diags)
+        }
+        return
+    }
+    if nk == ast.NODE_CATCH_EXPR {
+        verify_tailcall_walk(inout ck, pool, pool.a[usize.from(n)], fn_idx, false, true, param_lids, inout found_self_tail, strings, inout diags)
+        verify_tailcall_walk(inout ck, pool, pool.b[usize.from(n)], fn_idx, in_tail, in_disallowed, param_lids, inout found_self_tail, strings, inout diags)
+        return
+    }
+    if nk == ast.NODE_TRY_EXPR {
+        verify_tailcall_walk(inout ck, pool, pool.a[usize.from(n)], fn_idx, false, true, param_lids, inout found_self_tail, strings, inout diags)
+        return
+    }
+    if nk == ast.NODE_WITH_STMT {
+        let s = pool.a[usize.from(n)]
+        let c = pool.b[usize.from(n)]
+        for i in 0u32..c {
+            let bind = list_item(pool, s, i)
+            if bind != ast.INVALID_NODE {
+                verify_tailcall_walk(inout ck, pool, pool.a[usize.from(bind)], fn_idx, false, true, param_lids, inout found_self_tail, strings, inout diags)
+            }
+        }
+        verify_tailcall_walk(inout ck, pool, pool.c[usize.from(n)], fn_idx, false, true, param_lids, inout found_self_tail, strings, inout diags)
+        return
+    }
+    if (nk == ast.NODE_SCOPE_STMT) or (nk == ast.NODE_DEFER_STMT) or (nk == ast.NODE_ERRDEFER_STMT) {
+        verify_tailcall_walk(inout ck, pool, pool.a[usize.from(n)], fn_idx, false, true, param_lids, inout found_self_tail, strings, inout diags)
+        return
+    }
+    if nk == ast.NODE_WEAK_STMT {
+        verify_tailcall_walk(inout ck, pool, pool.a[usize.from(n)], fn_idx, false, true, param_lids, inout found_self_tail, strings, inout diags)
+        verify_tailcall_walk(inout ck, pool, pool.b[usize.from(n)], fn_idx, false, true, param_lids, inout found_self_tail, strings, inout diags)
+        verify_tailcall_walk(inout ck, pool, pool.c[usize.from(n)], fn_idx, false, true, param_lids, inout found_self_tail, strings, inout diags)
+        return
+    }
+    if nk == ast.NODE_LAMBDA_EXPR {
+        verify_tailcall_walk(inout ck, pool, pool.extra[usize.from(n)], fn_idx, false, true, param_lids, inout found_self_tail, strings, inout diags)
+        return
+    }
+    if nk == ast.NODE_CALL_EXPR {
+        verify_tailcall_walk(inout ck, pool, pool.c[usize.from(n)], fn_idx, false, in_disallowed, param_lids, inout found_self_tail, strings, inout diags)
+        let s = pool.a[usize.from(n)]
+        let c = pool.b[usize.from(n)]
+        for i in 0u32..c {
+            let arg = list_item(pool, s, i)
+            if arg != ast.INVALID_NODE {
+                verify_tailcall_walk(inout ck, pool, pool.a[usize.from(arg)], fn_idx, false, in_disallowed, param_lids, inout found_self_tail, strings, inout diags)
+            }
+        }
+        if (usize.from(n) < Vec.len(ck.out[0usize].node_target_kinds)) and
+            (ck.out[0usize].node_target_kinds[usize.from(n)] == TGT_FN) and
+            (ck.out[0usize].node_targets[usize.from(n)] == fn_idx) {
+            if (!in_tail) or in_disallowed {
+                let fn_name = intern.get(strings, ck.out[0usize].fns[usize.from(fn_idx)].name)
+                let msg = String.fmt("recursive self-call inside '@tailcall' function '{}' is not in tail position", fn_name)
+                diag.error(inout diags, "E_SEMA_TAILCALL_NOT_IN_TAIL_POS", ast.span_of(pool, n), String.as_str(msg))
+            } else {
+                check_tailcall_arg_safety(ck, pool, fn_idx, n, param_lids, inout diags)
+                ensure_node_slots(inout ck, n)
+                ck.node_is_tailcall[usize.from(n)] = 1u8
+                found_self_tail = true
+            }
+        }
+        return
+    }
+    if nk == ast.NODE_LET_STMT {
+        verify_tailcall_walk(inout ck, pool, pool.c[usize.from(n)], fn_idx, false, in_disallowed, param_lids, inout found_self_tail, strings, inout diags)
+        return
+    }
+    if nk == ast.NODE_VAR_STMT {
+        verify_tailcall_walk(inout ck, pool, pool.b[usize.from(n)], fn_idx, false, in_disallowed, param_lids, inout found_self_tail, strings, inout diags)
+        return
+    }
+    if nk == ast.NODE_FOR_STMT {
+        verify_tailcall_walk(inout ck, pool, pool.b[usize.from(n)], fn_idx, false, in_disallowed, param_lids, inout found_self_tail, strings, inout diags)
+        verify_tailcall_walk(inout ck, pool, pool.c[usize.from(n)], fn_idx, false, in_disallowed, param_lids, inout found_self_tail, strings, inout diags)
+        return
+    }
+    if (nk == ast.NODE_LOOP_EXPR) or (nk == ast.NODE_TRUST_EXPR) or (nk == ast.NODE_BREAK_STMT) or
+        (nk == ast.NODE_UNARY_EXPR) or (nk == ast.NODE_MOVE_EXPR) or (nk == ast.NODE_FAIL_EXPR) or
+        (nk == ast.NODE_FIELD_EXPR) or (nk == ast.NODE_TUPLE_INDEX_EXPR) or (nk == ast.NODE_FIELD_INIT) {
+        verify_tailcall_walk(inout ck, pool, pool.a[usize.from(n)], fn_idx, false, in_disallowed, param_lids, inout found_self_tail, strings, inout diags)
+        return
+    }
+    if (nk == ast.NODE_ASSIGN_STMT) or (nk == ast.NODE_BINARY_EXPR) or (nk == ast.NODE_RANGE_EXPR) or
+        (nk == ast.NODE_COALESCE_EXPR) or (nk == ast.NODE_INDEX_EXPR) {
+        verify_tailcall_walk(inout ck, pool, pool.a[usize.from(n)], fn_idx, false, in_disallowed, param_lids, inout found_self_tail, strings, inout diags)
+        verify_tailcall_walk(inout ck, pool, pool.b[usize.from(n)], fn_idx, false, in_disallowed, param_lids, inout found_self_tail, strings, inout diags)
+        return
+    }
+    if (nk == ast.NODE_TUPLE_EXPR) or (nk == ast.NODE_ARRAY_EXPR) or (nk == ast.NODE_STRUCT_LIT_EXPR) {
+        let s = pool.a[usize.from(n)]
+        let c = pool.b[usize.from(n)]
+        for i in 0u32..c {
+            verify_tailcall_walk(inout ck, pool, list_item(pool, s, i), fn_idx, false, in_disallowed, param_lids, inout found_self_tail, strings, inout diags)
+        }
+    }
+}
+
+fn verify_tailcall_body(
+    inout ck: Checker,
+    in pool: ast.AstPool,
+    fn_idx: u32,
+    body: u32,
+    in strings: intern.StringInterner,
+    inout diags: diag.DiagBag,
+) needs Alloc {
+    let fi = usize.from(fn_idx)
+    var borrowed_param_lids = Vec.[u32].new()
+    for pi in 0usize..Vec.len(ck.out[0usize].fns[fi].params) {
+        let lid = ck.out[0usize].fns[fi].params[pi].local_id
+        let pmode = ck.out[0usize].fns[fi].params[pi].mode
+        let pty = ck.out[0usize].fns[fi].params[pi].ty
+        if (lid != 0u32) and (types.is_param_passed_by_ptr(ck.out[0usize].types, pty, pmode) or types.is_view(ck.out[0usize].types, pty)) {
+            Vec.push(inout borrowed_param_lids, lid)
+        }
+    }
+    var found_self_tail = false
+    verify_tailcall_walk(inout ck, pool, body, fn_idx, true, false, borrowed_param_lids, inout found_self_tail, strings, inout diags)
+    if !found_self_tail {
+        let fn_name = intern.get(strings, ck.out[0usize].fns[fi].name)
+        let msg = String.fmt("'@tailcall' function '{}' contains no recursive self-tail-call", fn_name)
+        diag.error(inout diags, "E_SEMA_TAILCALL_NOT_RECURSIVE", ast.span_of(pool, ck.out[0usize].fns[fi].decl_node), String.as_str(msg))
+    }
+}
+
 fn check_fn_body(
     inout ck: Checker,
     in pool: ast.AstPool,
@@ -11329,6 +12866,7 @@ fn check_fn_body(
     Vec.clear(inout ck.defer_moved_spans)
     Vec.clear(inout ck.defer_lin_scopes)
     Vec.clear(inout ck.defer_lin_locals)
+    Vec.clear(inout ck.poly_fails_param_lids)
 
     push_scope(inout ck)
     let decl = ck.out[0usize].fns[fi].decl_node
@@ -11358,6 +12896,11 @@ fn check_fn_body(
         }
         ck.out[0usize].fns[fi].params[p_idx].local_id = lid
         set_node(inout ck, item, pty, TGT_LOCAL, lid)
+        let pty_node = pool.a[usize.from(item)]
+        if (pty_node != ast.INVALID_NODE) and (pool.kinds[usize.from(pty_node)] == ast.NODE_TYPE_FN) and
+            node_has_rest_fails(pool, pty_node) {
+            Vec.push(inout ck.poly_fails_param_lids, lid)
+        }
         p_idx = p_idx + 1usize
     }
 
@@ -11367,6 +12910,9 @@ fn check_fn_body(
     if (ck.cur_return_type != types.TY_UNIT) and (body_ty != types.TY_NEVER) {
         check_assignable(ck, ck.cur_return_type, body_ty, ast.span_of(pool, body), "function return", strings, inout diags)
         check_returned_view_escape(ck, pool, body, body_ty, ast.span_of(pool, body), strings, inout diags)
+    }
+    if ck.out[0usize].fns[fi].is_tailcall {
+        verify_tailcall_body(inout ck, pool, fn_idx, body, strings, inout diags)
     }
     pop_scope(inout ck, body_ty != types.TY_NEVER, strings, inout diags)
     ck.cur_fn_idx = INVALID_INDEX
@@ -11404,6 +12950,7 @@ fn check_test_body(
     Vec.clear(inout ck.defer_moved_spans)
     Vec.clear(inout ck.defer_lin_scopes)
     Vec.clear(inout ck.defer_lin_locals)
+    Vec.clear(inout ck.poly_fails_param_lids)
 
     let decl = ck.out[0usize].tests[test_idx].decl_node
     let body = pool.a[usize.from(decl)]
@@ -13226,7 +14773,7 @@ fn process_all_impls(
 
                 let m_is_pub = (trait_id != INVALID_INDEX) or ((pool.flags[usize.from(item)] & ast.FLAG_PUB) != 0u32)
                 let m_has_gen = has_gen_params(pool, item)
-                let m_is_gen = is_gen or m_has_gen
+                let m_is_gen = is_gen or m_has_gen or fn_decl_has_poly_effects(pool, item)
 
                 if !m_is_gen {
                     let prev_self = ck.self_type
@@ -13257,6 +14804,7 @@ fn process_all_impls(
 
                     let fidx = u32.trunc(Vec.len(ck.out[0usize].fns))
                     let has_body = pool.extra[usize.from(item)] != ast.INVALID_NODE
+                    let m_is_tc = validate_tailcall_attr(pool, item, strings, inout diags)
                     Vec.push(
                         inout ck.out[0usize].fns,
                         FnInfo.{
@@ -13278,6 +14826,7 @@ fn process_all_impls(
                             overlay_wrapper_idx: INVALID_INDEX,
                             is_kernel: false,
                             kernel_idx: INVALID_INDEX,
+                            is_tailcall: m_is_tc,
                             extern_symbol: String.new(),
                         },
                     )
@@ -13862,13 +15411,15 @@ fn instantiate_generic_impl_method(
     resolved_types: view [u32],
     resolved_consts: view [u64],
     is_consts: view [u8],
+    in effect_args: Vec[PolyEffectArg],
     sp: source.Span,
     inout strings: intern.StringInterner,
     inout diags: diag.DiagBag,
 ) -> u32 needs Alloc {
     let gp_count = Slice.len(gparams)
     for ci in 0usize..Vec.len(ck.gen_fn_cache) {
-        if (ck.gen_fn_cache[ci].decl_node == decl) and (Vec.len(ck.gen_fn_cache[ci].arg_types) == gp_count) {
+        if (ck.gen_fn_cache[ci].decl_node == decl) and (Vec.len(ck.gen_fn_cache[ci].arg_types) == gp_count) and
+            effect_args_equal(ck.gen_fn_cache[ci].effect_args, effect_args) {
             var same = true
             for j in 0usize..gp_count {
                 if (ck.gen_fn_cache[ci].arg_types[j] != resolved_types[j]) or
@@ -13897,7 +15448,13 @@ fn instantiate_generic_impl_method(
     let prev_mod = ck.cur_mod
     let prev_self = ck.self_type
     let prev_gen_len = Vec.len(ck.gen_names)
+    let prev_poly_sig = ck.in_poly_sig_resolve
+    let prev_poly_eff = copy_effect_args(ck.poly_param_effects)
+    let prev_poly_cur = ck.poly_param_cursor
     ck.cur_mod = decl_mod
+    ck.in_poly_sig_resolve = fn_decl_has_poly_effects(pool, decl)
+    ck.poly_param_effects = copy_effect_args(effect_args)
+    ck.poly_param_cursor = 0usize
 
     var pnames = Vec.[u32].with_capacity(gp_count)
     var ptypes_copy = Vec.[u32].with_capacity(gp_count)
@@ -13964,7 +15521,29 @@ fn instantiate_generic_impl_method(
     }
     var needs_caps = Vec.[u32].new()
     var fail_types = Vec.[u32].new()
-    let ety = resolve_fn_effects(inout ck, pool, prog, decl, inout needs_caps, inout fail_types, inout strings, inout diags)
+    var ety = resolve_fn_effects(inout ck, pool, prog, decl, inout needs_caps, inout fail_types, inout strings, inout diags)
+    if node_has_rest_needs(pool, decl) {
+        for ei in 0usize..Vec.len(effect_args) {
+            for ci in 0usize..Vec.len(effect_args[ei].needs_caps) {
+                let cid = effect_args[ei].needs_caps[ci]
+                if !vec_contains_u32(needs_caps, cid) {
+                    Vec.push(inout needs_caps, cid)
+                }
+            }
+        }
+        sort_vec_u32(inout needs_caps)
+    }
+    let has_poly_fails = node_has_rest_fails(pool, decl)
+    if has_poly_fails {
+        for ei in 0usize..Vec.len(effect_args) {
+            if effect_args[ei].error_type != types.TY_ERROR {
+                append_error_variants(ck.out[0usize].types, effect_args[ei].error_type, inout fail_types)
+            }
+        }
+        if Vec.len(fail_types) > 0usize {
+            ety = types.intern_error_union(inout ck.out[0usize].types, Vec.as_slice(fail_types))
+        }
+    }
 
     loop {
         if Vec.len(ck.gen_names) <= prev_gen_len { break }
@@ -13977,9 +15556,13 @@ fn instantiate_generic_impl_method(
     }
     ck.cur_mod = prev_mod
     ck.self_type = prev_self
+    ck.in_poly_sig_resolve = prev_poly_sig
+    ck.poly_param_effects = move prev_poly_eff
+    ck.poly_param_cursor = prev_poly_cur
 
     let fidx = u32.trunc(Vec.len(ck.out[0usize].fns))
     let has_body = pool.extra[usize.from(decl)] != ast.INVALID_NODE
+    let m_is_tc = validate_tailcall_attr(pool, decl, strings, inout diags)
     Vec.push(
         inout ck.out[0usize].fns,
         FnInfo.{
@@ -14001,6 +15584,7 @@ fn instantiate_generic_impl_method(
             overlay_wrapper_idx: INVALID_INDEX,
             is_kernel: false,
             kernel_idx: INVALID_INDEX,
+            is_tailcall: m_is_tc,
             extern_symbol: String.new(),
         },
     )
@@ -14011,7 +15595,7 @@ fn instantiate_generic_impl_method(
     Vec.extend_from_slice(inout cache_consts, resolved_consts)
     Vec.push(
         inout ck.gen_fn_cache,
-        GenInstCache.{ decl_node: decl, arg_types: move cache_types, arg_consts: move cache_consts, result_id: fidx },
+        GenInstCache.{ decl_node: decl, arg_types: move cache_types, arg_consts: move cache_consts, effect_args: copy_effect_args(effect_args), result_id: fidx },
     )
     if has_body {
         let next_depth = ck.inst_depth + 1u32
@@ -14023,6 +15607,7 @@ fn instantiate_generic_impl_method(
                 module_id: decl_mod,
                 self_type: resolved_self,
                 inst_depth: next_depth,
+                has_poly_fails: has_poly_fails,
                 param_names: move pnames,
                 param_types: move ptypes_copy,
                 param_is_const: move pis_const_copy,
@@ -14131,6 +15716,7 @@ fn infer_and_call_generic_impl_method(
         }
     }
 
+    let has_poly_eff = fn_decl_has_poly_effects(pool, decl)
     var need_infer = false
     for i in 0usize..gp_count {
         if rtypes[i] == types.TY_ERROR { need_infer = true }
@@ -14139,9 +15725,9 @@ fn infer_and_call_generic_impl_method(
     var prechecked_types = Vec.[u32].new()
     var prechecked_mask = Vec.[u8].new()
     var has_prechecked = false
-    if need_infer {
+    let min_p = if usize.from(arg_count) < Vec.len(fparams) { usize.from(arg_count) } else { Vec.len(fparams) }
+    if need_infer or has_poly_eff {
         has_prechecked = true
-        let min_p = if usize.from(arg_count) < Vec.len(fparams) { usize.from(arg_count) } else { Vec.len(fparams) }
         Vec.resize(inout prechecked_types, min_p, types.TY_ERROR)
         Vec.resize(inout prechecked_mask, min_p, 0u8)
         for ai in 0usize..min_p {
@@ -14155,9 +15741,181 @@ fn infer_and_call_generic_impl_method(
             prechecked_mask[ai] = 1u8
             unify_impl_param_type(ck, pool, strings, pool.a[usize.from(fparams[ai])], self_type_node, aty, gparams, inout rtypes, inout rconsts, Vec.as_slice(is_consts))
         }
+        var any_unresolved = has_poly_eff
+        for gi in 0usize..gp_count {
+            if rtypes[gi] == types.TY_ERROR { any_unresolved = true }
+        }
+        if any_unresolved {
+            let prev_gen_len = Vec.len(ck.gen_names)
+            let prev_self_m = ck.self_type
+            for gi in 0usize..gp_count {
+                if rtypes[gi] != types.TY_ERROR {
+                    Vec.push(inout ck.gen_names, pool.names[usize.from(gparams[gi])])
+                    Vec.push(inout ck.gen_types, rtypes[gi])
+                    Vec.push(inout ck.gen_is_const, is_consts[gi])
+                    Vec.push(inout ck.gen_const_vals, rconsts[gi])
+                    Vec.push(inout ck.gen_gp_nodes, gparams[gi])
+                    Vec.push(inout ck.gen_gp_mods, decl_mod)
+                }
+            }
+            if self_type_node != ast.INVALID_NODE {
+                var r_impl_ok = true
+                let ip_n = if usize.from(impl_param_count) <= gp_count { usize.from(impl_param_count) } else { gp_count }
+                for gi in 0usize..ip_n {
+                    if rtypes[gi] == types.TY_ERROR { r_impl_ok = false }
+                }
+                if r_impl_ok {
+                    let prev_m_self = ck.cur_mod
+                    ck.cur_mod = decl_mod
+                    let rself_m = resolve_type(inout ck, pool, prog, self_type_node, inout strings, inout diags)
+                    ck.self_type = rself_m
+                    ck.cur_mod = prev_m_self
+                }
+            }
+            var gparams_vec = Vec.[u32].with_capacity(gp_count)
+            Vec.extend_from_slice(inout gparams_vec, gparams)
+            for ai in 0usize..min_p {
+                if prechecked_mask[ai] != 0u8 { continue }
+                let arg_node = list_item(pool, arg_start, u32.trunc(ai))
+                let arg_expr = pool.a[usize.from(arg_node)]
+                let pty_node = pool.a[usize.from(fparams[ai])]
+                var partial_hint = types.TY_ERROR
+                var lam_poly_fails = false
+                if (pty_node != ast.INVALID_NODE) and (pool.kinds[usize.from(pty_node)] == ast.NODE_TYPE_FN) {
+                    let prev_mod = ck.cur_mod
+                    let prev_psig = ck.in_poly_sig_resolve
+                    ck.cur_mod = decl_mod
+                    ck.in_poly_sig_resolve = true
+                    var lptypes = Vec.[u32].new()
+                    var lpmodes = Vec.[u8].new()
+                    let fls = pool.a[usize.from(pty_node)]
+                    let flc = pool.b[usize.from(pty_node)]
+                    var all_params_known = true
+                    for j in 0u32..flc {
+                        let item = list_item(pool, fls, j)
+                        if (item != ast.INVALID_NODE) and (pool.kinds[usize.from(item)] == ast.NODE_PARAM) {
+                            let pt_node = pool.a[usize.from(item)]
+                            var pt = types.TY_ERROR
+                            if type_node_mentions_unresolved_param(pool, pt_node, gparams_vec, rtypes, is_consts, 0u32) {
+                                all_params_known = false
+                            } else {
+                                pt = resolve_type(inout ck, pool, prog, pt_node, inout strings, inout diags)
+                                if pt == types.TY_ERROR { all_params_known = false }
+                            }
+                            Vec.push(inout lptypes, pt)
+                            let pflags = pool.flags[usize.from(item)]
+                            let pm = if (pflags & ast.FLAG_INOUT) != 0u32 {
+                                types.PARAM_INOUT
+                            } else if (pflags & ast.FLAG_MOVE) != 0u32 {
+                                types.PARAM_MOVE
+                            } else if (pflags & ast.FLAG_IN) != 0u32 {
+                                types.PARAM_IN_BORROW
+                            } else {
+                                types.PARAM_IN
+                            }
+                            Vec.push(inout lpmodes, pm)
+                        }
+                    }
+                    var hret = types.TY_ERROR
+                    let ret_n = pool.c[usize.from(pty_node)]
+                    if (ret_n != ast.INVALID_NODE) and (!type_node_mentions_unresolved_param(pool, ret_n, gparams_vec, rtypes, is_consts, 0u32)) {
+                        hret = resolve_type(inout ck, pool, prog, ret_n, inout strings, inout diags)
+                    }
+                    var hneeds = Vec.[u32].new()
+                    var hfails = Vec.[u32].new()
+                    let herr = resolve_fn_effects(inout ck, pool, prog, pty_node, inout hneeds, inout hfails, inout strings, inout diags)
+                    lam_poly_fails = node_has_rest_fails(pool, pty_node)
+                    ck.in_poly_sig_resolve = prev_psig
+                    ck.cur_mod = prev_mod
+                    if all_params_known {
+                        let pf_fn = pool.flags[usize.from(pty_node)]
+                        let hint_kind = if (pf_fn & ast.FLAG_PAR) != 0u32 {
+                            if (pf_fn & ast.FLAG_ONCE) != 0u32 { types.CLOSURE_PAR_FN_ONCE } else { types.CLOSURE_PAR_FN }
+                        } else if (pf_fn & ast.FLAG_MUT) != 0u32 {
+                            types.CLOSURE_FN_MUT
+                        } else {
+                            types.CLOSURE_FN
+                        }
+                        partial_hint = types.intern_fn_type(
+                            inout ck.out[0usize].types,
+                            types.FnTypeInfo.{
+                                kind: hint_kind,
+                                param_types: move lptypes,
+                                param_modes: move lpmodes,
+                                ret_type: hret,
+                                needs_caps: move hneeds,
+                                error_type: herr,
+                            },
+                        )
+                    }
+                }
+                let prev_pfh = ck.poly_fails_hint
+                ck.poly_fails_hint = lam_poly_fails
+                let aty = check_expr(inout ck, pool, prog, arg_expr, partial_hint, inout strings, inout diags)
+                ck.poly_fails_hint = prev_pfh
+                prechecked_types[ai] = aty
+                prechecked_mask[ai] = 1u8
+                unify_impl_param_type(ck, pool, strings, pty_node, self_type_node, aty, gparams, inout rtypes, inout rconsts, Vec.as_slice(is_consts))
+                loop {
+                    if Vec.len(ck.gen_names) <= prev_gen_len { break }
+                    let _ = Vec.pop(inout ck.gen_names)
+                    let _ = Vec.pop(inout ck.gen_types)
+                    let _ = Vec.pop(inout ck.gen_is_const)
+                    let _ = Vec.pop(inout ck.gen_const_vals)
+                    let _ = Vec.pop(inout ck.gen_gp_nodes)
+                    let _ = Vec.pop(inout ck.gen_gp_mods)
+                }
+                for gi in 0usize..gp_count {
+                    if rtypes[gi] != types.TY_ERROR {
+                        Vec.push(inout ck.gen_names, pool.names[usize.from(gparams[gi])])
+                        Vec.push(inout ck.gen_types, rtypes[gi])
+                        Vec.push(inout ck.gen_is_const, is_consts[gi])
+                        Vec.push(inout ck.gen_const_vals, rconsts[gi])
+                        Vec.push(inout ck.gen_gp_nodes, gparams[gi])
+                        Vec.push(inout ck.gen_gp_mods, decl_mod)
+                    }
+                }
+            }
+            loop {
+                if Vec.len(ck.gen_names) <= prev_gen_len { break }
+                let _ = Vec.pop(inout ck.gen_names)
+                let _ = Vec.pop(inout ck.gen_types)
+                let _ = Vec.pop(inout ck.gen_is_const)
+                let _ = Vec.pop(inout ck.gen_const_vals)
+                let _ = Vec.pop(inout ck.gen_gp_nodes)
+                let _ = Vec.pop(inout ck.gen_gp_mods)
+            }
+            ck.self_type = prev_self_m
+        }
     }
     if need_infer and (hint != types.TY_ERROR) and (pool.c[usize.from(decl)] != ast.INVALID_NODE) {
         unify_impl_param_type(ck, pool, strings, pool.c[usize.from(decl)], self_type_node, hint, gparams, inout rtypes, inout rconsts, Vec.as_slice(is_consts))
+    }
+
+    var effect_args = Vec.[PolyEffectArg].new()
+    if has_poly_eff {
+        for ai in 0usize..Vec.len(fparams) {
+            let pty_node = pool.a[usize.from(fparams[ai])]
+            if (pty_node != ast.INVALID_NODE) and (pool.kinds[usize.from(pty_node)] == ast.NODE_TYPE_FN) and
+                (node_has_rest_needs(pool, pty_node) or node_has_rest_fails(pool, pty_node)) {
+                var pcaps = Vec.[u32].new()
+                var perr = types.TY_ERROR
+                if has_prechecked and (ai < Vec.len(prechecked_types)) and (prechecked_mask[ai] != 0u8) {
+                    let aty = prechecked_types[ai]
+                    if types.kind_of(ck.out[0usize].types, aty) == types.TK_FN_TYPE {
+                        let fp = usize.from(types.payload_of(ck.out[0usize].types, aty))
+                        if node_has_rest_needs(pool, pty_node) {
+                            pcaps = copy_vec_u32(ck.out[0usize].types.fn_types[fp].needs_caps)
+                            sort_vec_u32(inout pcaps)
+                        }
+                        if node_has_rest_fails(pool, pty_node) {
+                            perr = ck.out[0usize].types.fn_types[fp].error_type
+                        }
+                    }
+                }
+                Vec.push(inout effect_args, PolyEffectArg.{ needs_caps: move pcaps, error_type: perr })
+            }
+        }
     }
 
     for i in 0usize..gp_count {
@@ -14180,6 +15938,7 @@ fn infer_and_call_generic_impl_method(
         Vec.as_slice(rtypes),
         Vec.as_slice(rconsts),
         Vec.as_slice(is_consts),
+        effect_args,
         sp,
         inout strings,
         inout diags,
@@ -14255,7 +16014,8 @@ fn check_type_param_trait_method_call(
         let mdecl = ck.trait_impls[ii].methods[mi].decl_node
         let stnode = ck.trait_impls[ii].methods[mi].self_type_node
         let gp_copy = copy_vec_u32(ck.trait_impls[ii].methods[mi].gen_param_nodes)
-        let fidx = instantiate_generic_impl_method(inout ck, pool, prog, mdecl, imod, Vec.as_slice(gp_copy), u32.trunc(Vec.len(gp_copy)), stnode, true, Vec.as_slice(impl_types), Vec.as_slice(impl_consts), Vec.as_slice(impl_is_consts), sp, inout strings, inout diags)
+        let empty_eff = Vec.[PolyEffectArg].new()
+        let fidx = instantiate_generic_impl_method(inout ck, pool, prog, mdecl, imod, Vec.as_slice(gp_copy), u32.trunc(Vec.len(gp_copy)), stnode, true, Vec.as_slice(impl_types), Vec.as_slice(impl_consts), Vec.as_slice(impl_is_consts), empty_eff, sp, inout strings, inout diags)
         return check_call_fn_args(inout ck, pool, prog, call_expr, fidx, arg_start, arg_count, sp, inout strings, inout diags)
     }
     diag.error(inout diags, "E_SEMA_UNKNOWN_METHOD", sp, "trait impl is missing method")
@@ -14312,11 +16072,12 @@ fn check_concrete_type_method_call(
             let stnode = ck.inherent_impls[ii].methods[mi].self_type_node
             let ip_count = ck.inherent_impls[ii].methods[mi].impl_param_count
             let gp_copy = copy_vec_u32(ck.inherent_impls[ii].methods[mi].gen_param_nodes)
-            if Vec.len(gp_copy) == usize.from(ip_count) {
+            if (Vec.len(gp_copy) == usize.from(ip_count)) and (!fn_decl_has_poly_effects(pool, mdecl)) {
                 if has_method_gargs {
                     diag.error(inout diags, "E_SEMA_GENERIC_ARITY", ast.span_of(pool, callee), "method takes no generic arguments")
                 }
-                let fidx = instantiate_generic_impl_method(inout ck, pool, prog, mdecl, imod, Vec.as_slice(gp_copy), ip_count, stnode, m_pub, Vec.as_slice(t_args), Vec.as_slice(c_args), Vec.as_slice(ic_args), sp, inout strings, inout diags)
+                let empty_eff = Vec.[PolyEffectArg].new()
+                let fidx = instantiate_generic_impl_method(inout ck, pool, prog, mdecl, imod, Vec.as_slice(gp_copy), ip_count, stnode, m_pub, Vec.as_slice(t_args), Vec.as_slice(c_args), Vec.as_slice(ic_args), empty_eff, sp, inout strings, inout diags)
                 return check_call_fn_args(inout ck, pool, prog, call_expr, fidx, arg_start, arg_count, sp, inout strings, inout diags)
             }
             return infer_and_call_generic_impl_method(inout ck, pool, prog, call_expr, mdecl, imod, Vec.as_slice(gp_copy), ip_count, stnode, m_pub, true, Vec.as_slice(t_args), Vec.as_slice(c_args), Vec.as_slice(ic_args), has_method_gargs, method_gstart, method_gcount, arg_start, arg_count, hint, sp, inout strings, inout diags)
@@ -14386,7 +16147,11 @@ fn check_concrete_type_method_call(
         var c_args = Vec.[u64].new()
         var ic_args = Vec.[u8].new()
         let _ = pat_match_concrete(ck, pool, tpat, target_ty, Vec.as_slice(imp_gp), inout t_args, inout c_args, inout ic_args)
-        let fidx = instantiate_generic_impl_method(inout ck, pool, prog, mdecl, imod, Vec.as_slice(m_gp), u32.trunc(Vec.len(m_gp)), stnode, true, Vec.as_slice(t_args), Vec.as_slice(c_args), Vec.as_slice(ic_args), sp, inout strings, inout diags)
+        if fn_decl_has_poly_effects(pool, mdecl) {
+            return infer_and_call_generic_impl_method(inout ck, pool, prog, call_expr, mdecl, imod, Vec.as_slice(m_gp), u32.trunc(Vec.len(m_gp)), stnode, true, true, Vec.as_slice(t_args), Vec.as_slice(c_args), Vec.as_slice(ic_args), false, 0u32, 0u32, arg_start, arg_count, hint, sp, inout strings, inout diags)
+        }
+        let empty_eff = Vec.[PolyEffectArg].new()
+        let fidx = instantiate_generic_impl_method(inout ck, pool, prog, mdecl, imod, Vec.as_slice(m_gp), u32.trunc(Vec.len(m_gp)), stnode, true, Vec.as_slice(t_args), Vec.as_slice(c_args), Vec.as_slice(ic_args), empty_eff, sp, inout strings, inout diags)
         return check_call_fn_args(inout ck, pool, prog, call_expr, fidx, arg_start, arg_count, sp, inout strings, inout diags)
     }
     if priv_count > 0usize {
@@ -14788,8 +16553,10 @@ pub fn check_program(
         let prev_gen_len = Vec.len(ck.gen_names)
         let prev_self = ck.self_type
         let prev_depth = ck.inst_depth
+        let prev_poly_fn = ck.in_poly_fails_fn
         ck.self_type = ck.pending_gen_fns[gi].self_type
         ck.inst_depth = ck.pending_gen_fns[gi].inst_depth
+        ck.in_poly_fails_fn = ck.pending_gen_fns[gi].has_poly_fails
         let pn = Vec.len(ck.pending_gen_fns[gi].param_names)
         for k in 0usize..pn {
             let gname = ck.pending_gen_fns[gi].param_names[k]
@@ -14808,6 +16575,7 @@ pub fn check_program(
         check_fn_body(inout ck, pool, prog, fn_idx, inout strings, inout diags)
         ck.self_type = prev_self
         ck.inst_depth = prev_depth
+        ck.in_poly_fails_fn = prev_poly_fn
         loop {
             if Vec.len(ck.gen_names) <= prev_gen_len { break }
             let _ = Vec.pop(inout ck.gen_names)
@@ -14821,6 +16589,7 @@ pub fn check_program(
     }
 
     ck.out[0usize].node_fallible_err = copy_vec_u32(ck.node_fallible_err)
+    ck.out[0usize].node_is_tailcall = copy_vec_u8(ck.node_is_tailcall)
     match Vec.pop(inout ck.out) {
         .Some(res) => res,
         .None => make_sema_result(0usize, 0u32),

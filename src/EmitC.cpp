@@ -364,6 +364,7 @@ private:
     RvsdgModule m_rvsdg;
     std::vector<uint32_t> m_kernelSpirvWordCounts;
     bool m_inKernel = false;
+    uint32_t m_curTailCallFnIdx = std::numeric_limits<uint32_t>::max();
     FileId m_lastLineFile = kInvalidFile;
     uint32_t m_lastLineNo = 0;
 
@@ -2302,7 +2303,9 @@ private:
                     const bool bothIn = (m1 == ParamMode::In || m1 == ParamMode::InBorrow)
                         && (m2 == ParamMode::In || m2 == ParamMode::InBorrow);
                     const TypeId pty = a.paramTypes[i];
-                    if (!bothIn || passParamByPtr(pty, m1) != passParamByPtr(pty, m2)
+                    const bool plainInMove = m_sema.types.isPlain(pty) && (m1 == ParamMode::In || m1 == ParamMode::Move)
+                        && (m2 == ParamMode::In || m2 == ParamMode::Move);
+                    if ((!bothIn && !plainInMove) || passParamByPtr(pty, m1) != passParamByPtr(pty, m2)
                         || passParamConstPtr(pty, m1) != passParamConstPtr(pty, m2)) {
                         return false;
                     }
@@ -4322,6 +4325,7 @@ private:
             m_curErrorType = fn.errorType;
             m_curFnName = std::string(m_strings.view(fn.name));
             m_inKernel = fn.isKernel;
+            m_curTailCallFnIdx = fn.isTailCall ? fnIdx : std::numeric_limits<uint32_t>::max();
             m_scopes.clear();
             m_loops.clear();
             m_capVarNames.clear();
@@ -4367,11 +4371,14 @@ private:
             m_fnEnvDecls.clear();
             const NodeId body = m_ast.d[fn.declNode];
             const bool returnsVal = (fn.returnType != kUnitType && fn.returnType != kNeverType);
+            if (fn.isTailCall) {
+                bodyCode << "stria_tco_entry:;\n";
+            }
             resetLineDirectiveState();
             const std::string tail = emitBlock(body, returnsVal, bodyCode, 1);
 
             if (fn.errorType != kErrorType) {
-                if (m_sema.nodeTypes[body] != kNeverType) {
+                if (m_sema.nodeTypes[body] != kNeverType && (!returnsVal || !tail.empty())) {
                     const std::string resTmp = freshTmp();
                     bodyCode << "    " << resultCType(fn.returnType, fn.errorType) << " " << resTmp << ";\n"
                              << "    " << resTmp << ".is_err = false;\n";
@@ -4384,19 +4391,20 @@ private:
                     bodyCode << "    return " << resTmp << ";\n";
                 }
             } else if (returnsVal) {
-                if (m_sema.nodeTypes[body] != kNeverType) {
+                if (m_sema.nodeTypes[body] != kNeverType && !tail.empty()) {
                     const std::string retTmp = freshTmp();
                     bodyCode << "    " << cType(fn.returnType) << " " << retTmp << " = " << tail << ";\n";
                     emitCleanupsRange(bodyCode, 0, 1, /*isErrorExit=*/false);
                     bodyCode << "    return " << retTmp << ";\n";
                 }
-            } else if (m_sema.nodeTypes[body] != kNeverType) {
+            } else if (m_sema.nodeTypes[body] != kNeverType && !tail.empty()) {
                 emitCleanupsRange(bodyCode, 0, 1, /*isErrorExit=*/false);
             }
             m_out << m_fnEnvDecls.str();
             m_out << bodyCode.str();
             m_scopes.pop_back();
             m_inKernel = false;
+            m_curTailCallFnIdx = std::numeric_limits<uint32_t>::max();
             m_out << "}\n\n";
             if (isExactKernel) {
                 m_out << "#if defined(__clang__)\n"
@@ -5683,7 +5691,7 @@ private:
             const NodeId st = listItem(s, i);
             const bool isLast = (i + 1 == c);
             result = emitStmt(st, isLast && wantValue, out, ind);
-            if (m_sema.nodeTypes[st] == kNeverType) {
+            if (m_sema.nodeTypes[st] == kNeverType || result.empty()) {
                 terminated = true;
                 break;
             }
@@ -6025,7 +6033,7 @@ private:
                 const std::string rt = freshTmp();
                 if (valNode != kInvalidNode && m_curReturnType != kUnitType && m_curReturnType != kNeverType) {
                     const std::string v = emitMoveOrExpr(valNode, out, ind);
-                    if (m_sema.nodeTypes[valNode] == kNeverType) {
+                    if (m_sema.nodeTypes[valNode] == kNeverType || v.empty()) {
                         return {};
                     }
                     indent(out, ind);
@@ -6033,6 +6041,9 @@ private:
                 } else {
                     if (valNode != kInvalidNode) {
                         const std::string v = emitMoveOrExpr(valNode, out, ind);
+                        if (v.empty()) {
+                            return {};
+                        }
                         emitDiscardValue(out, v, m_sema.nodeTypes[valNode], ind);
                     }
                     indent(out, ind);
@@ -6046,7 +6057,7 @@ private:
             }
             if (valNode != kInvalidNode && m_curReturnType != kUnitType && m_curReturnType != kNeverType) {
                 const std::string v = emitMoveOrExpr(valNode, out, ind);
-                if (m_sema.nodeTypes[valNode] == kNeverType) {
+                if (m_sema.nodeTypes[valNode] == kNeverType || v.empty()) {
                     return {};
                 }
                 const std::string rt = freshTmp();
@@ -6058,6 +6069,9 @@ private:
             } else {
                 if (valNode != kInvalidNode) {
                     const std::string v = emitMoveOrExpr(valNode, out, ind);
+                    if (v.empty()) {
+                        return {};
+                    }
                     emitDiscardValue(out, v, m_sema.nodeTypes[valNode], ind);
                 }
                 emitCleanupsRange(out, 0, ind, /*isErrorExit=*/false);
@@ -6091,6 +6105,9 @@ private:
             const NodeId expr = m_ast.a[st];
             const TypeId ety = m_sema.nodeTypes[expr];
             const std::string e = emitMoveOrExpr(expr, out, ind);
+            if (e.empty()) {
+                return {};
+            }
             if (!wantValue) {
                 emitDiscardValue(out, e, ety, ind);
                 return "((stria_unit){0})";
@@ -6353,6 +6370,36 @@ private:
             const auto& elems = m_sema.types.tupleInfo(ty).elems;
             for (uint32_t i = 0; i < c; ++i) {
                 emitBindPattern(listItem(s, i), tmp + ".f" + std::to_string(i), elems[i], out, ind, ownValues);
+            }
+            break;
+        }
+        case NodeKind::PatternStruct: {
+            const std::string tmp = freshTmp();
+            indent(out, ind);
+            out << cType(ty) << " " << tmp << " = " << val << ";\n";
+            indent(out, ind);
+            out << "(void)" << tmp << ";\n";
+            const uint32_t s = m_ast.a[pat];
+            const uint32_t c = m_ast.b[pat];
+            const auto& fields = m_sema.types.structInfo(ty).fields;
+            const std::string pfx(structFieldPrefix(ty));
+            std::vector<bool> bound(fields.size(), false);
+            for (uint32_t i = 0; i < c; ++i) {
+                const NodeId fp = listItem(s, i);
+                const uint32_t fidx = m_sema.nodeTargets[fp];
+                if (fidx < fields.size()) {
+                    bound[fidx] = true;
+                    const std::string fExpr = tmp + "." + pfx + std::string(m_strings.view(fields[fidx].name));
+                    emitBindPattern(m_ast.a[fp], fExpr, fields[fidx].type, out, ind, ownValues);
+                }
+            }
+            if (ownValues) {
+                for (uint32_t j = 0; j < fields.size(); ++j) {
+                    if (!bound[j] && m_sema.types.needsDrop(fields[j].type)) {
+                        emitDropCall(out, tmp + "." + pfx + std::string(m_strings.view(fields[j].name)), fields[j].type,
+                                     ind);
+                    }
+                }
             }
             break;
         }
@@ -6940,6 +6987,9 @@ private:
         case NodeKind::TryExpr: {
             const NodeId inner = m_ast.a[id];
             const TypeId calleeErrTy = static_cast<TypeId>(m_sema.nodeTargets[id]);
+            if (calleeErrTy == kErrorType) {
+                return emitMoveOrExpr(inner, out, ind);
+            }
             const std::string resVal = emitExpr(inner, out, ind);
             if (resVal.empty() || m_sema.nodeTypes[inner] == kNeverType) {
                 return {};
@@ -7072,7 +7122,7 @@ private:
             if (hasValue) {
                 resTmp = freshTmp();
                 indent(out, ind);
-                out << cType(ty) << " " << resTmp << ";\n";
+                out << "STRIA_MAYBE_UNUSED " << cType(ty) << " " << resTmp << " = {0};\n";
             }
             const std::string condTmp = freshTmp();
             indent(out, ind);
@@ -7080,23 +7130,29 @@ private:
             indent(out, ind);
             out << "if (" << condTmp << ") {\n";
             const std::string tv = emitBlock(m_ast.b[id], hasValue, out, ind + 1);
-            if (hasValue && m_sema.nodeTypes[m_ast.b[id]] != kNeverType) {
+            const bool thenProduces = (m_sema.nodeTypes[m_ast.b[id]] != kNeverType && !tv.empty());
+            if (hasValue && thenProduces) {
                 indent(out, ind + 1);
                 out << resTmp << " = " << tv << ";\n";
             }
+            bool elseProduces = (m_ast.c[id] == kInvalidNode);
             if (m_ast.c[id] != kInvalidNode) {
                 indent(out, ind);
                 out << "} else {\n";
                 const NodeId en = m_ast.c[id];
                 const std::string ev = (m_ast.kinds[en] == NodeKind::Block) ? emitBlock(en, hasValue, out, ind + 1)
                                                                             : emitMoveOrExpr(en, out, ind + 1);
-                if (hasValue && m_sema.nodeTypes[en] != kNeverType) {
+                elseProduces = (m_sema.nodeTypes[en] != kNeverType && !ev.empty());
+                if (hasValue && elseProduces) {
                     indent(out, ind + 1);
                     out << resTmp << " = " << ev << ";\n";
                 }
             }
             indent(out, ind);
             out << "}\n";
+            if (!thenProduces && !elseProduces) {
+                return {};
+            }
             return hasValue ? resTmp : "((stria_unit){0})";
         }
         case NodeKind::LoopExpr: {
@@ -10437,6 +10493,67 @@ private:
             return tmp;
         }
         if (tk == TargetKind::Fn) {
+            if (target == m_curTailCallFnIdx && m_sema.tailCallNodes.contains(id)) {
+                const auto& fn = m_sema.fns[target];
+                std::vector<std::string> nextVals(fn.params.size());
+                m_scopes.emplace_back();
+                bool diverged = false;
+                for (uint32_t i = 0; i < c && i < fn.params.size(); ++i) {
+                    const NodeId argNode = listItem(s, i);
+                    const NodeId argExpr = m_ast.a[argNode];
+                    const auto& p = fn.params[i];
+                    if (passParamByPtr(p.type, p.mode)) {
+                        const std::string pv = emitPlace(argExpr, out, ind, /*isReadOnly=*/p.mode != ParamMode::Inout);
+                        if (m_sema.nodeTypes[argExpr] == kNeverType || pv.empty()) {
+                            diverged = true;
+                            break;
+                        }
+                        const std::string tmp = freshTmp();
+                        indent(out, ind);
+                        out << (passParamConstPtr(p.type, p.mode) ? "const " : "") << cType(p.type) << "* " << tmp
+                            << " = &(" << pv << ");\n";
+                        nextVals[i] = tmp;
+                    } else if (p.type == kUnitType || p.type == kNeverType) {
+                        const std::string av = emitMoveOrExpr(argExpr, out, ind);
+                        if (m_sema.nodeTypes[argExpr] == kNeverType || av.empty()) {
+                            diverged = true;
+                            break;
+                        }
+                        emitDiscardValue(out, av, m_sema.nodeTypes[argExpr], ind);
+                    } else {
+                        const bool borrowLinear = ((p.mode == ParamMode::In || p.mode == ParamMode::InBorrow)
+                                                   && m_sema.types.isLinear(p.type));
+                        const std::string av =
+                            borrowLinear ? emitExpr(argExpr, out, ind) : emitMoveOrExpr(argExpr, out, ind);
+                        if (m_sema.nodeTypes[argExpr] == kNeverType || av.empty()) {
+                            diverged = true;
+                            break;
+                        }
+                        const std::string tmp = freshTmp();
+                        indent(out, ind);
+                        out << cType(p.type) << " " << tmp << " = " << av << ";\n";
+                        if (!borrowLinear && m_sema.types.needsDrop(p.type)) {
+                            m_scopes.back().push_back(CleanupItem::makeDropTmp(tmp, p.type));
+                        }
+                        nextVals[i] = tmp;
+                    }
+                }
+                m_scopes.pop_back();
+                if (diverged) {
+                    return {};
+                }
+                // Run all active defers and local/param drops before overwriting parameters and looping.
+                emitCleanupsRange(out, 0, ind, /*isErrorExit=*/false);
+                for (size_t i = 0; i < fn.params.size(); ++i) {
+                    if (!nextVals[i].empty()) {
+                        indent(out, ind);
+                        out << localCName(fn.params[i].localId) << " = " << nextVals[i] << ";\n";
+                    }
+                }
+                indent(out, ind);
+                out << "goto stria_tco_entry;\n";
+                return {};
+            }
             const auto& fn = m_sema.fns[target];
             m_scopes.emplace_back();
             std::vector<std::string> args;
@@ -10545,6 +10662,326 @@ private:
         return "((stria_unit){0})";
     }
 
+    void collectPatternLocals(NodeId pat, std::vector<std::pair<uint32_t, TypeId>>& outLocals,
+                              std::unordered_set<uint32_t>& seen) const
+    {
+        if (pat == kInvalidNode) {
+            return;
+        }
+        switch (m_ast.kinds[pat]) {
+        case NodeKind::PatternPath:
+            if (m_sema.nodeTargetKinds[pat] == TargetKind::Local) {
+                const uint32_t lid = m_sema.nodeTargets[pat];
+                if (lid != 0 && seen.insert(lid).second) {
+                    outLocals.emplace_back(lid, m_sema.locals[lid].type);
+                }
+            } else {
+                for (uint32_t i = 0; i < m_ast.b[pat]; ++i) {
+                    collectPatternLocals(listItem(m_ast.a[pat], i), outLocals, seen);
+                }
+            }
+            break;
+        case NodeKind::PatternDotVariant:
+        case NodeKind::PatternTuple:
+        case NodeKind::PatternStruct:
+        case NodeKind::PatternOr:
+            for (uint32_t i = 0; i < m_ast.b[pat]; ++i) {
+                collectPatternLocals(listItem(m_ast.a[pat], i), outLocals, seen);
+            }
+            break;
+        case NodeKind::PatternField:
+            collectPatternLocals(m_ast.a[pat], outLocals, seen);
+            break;
+        default:
+            break;
+        }
+    }
+
+    void emitMatchPatternTest(NodeId pat, const std::string& scrut, TypeId st, const std::string& matchedVar,
+                              bool doBind, std::ostringstream& out, uint32_t ind)
+    {
+        if (pat == kInvalidNode) {
+            return;
+        }
+        auto emitSubSeq = [&](auto& self, const std::vector<std::tuple<NodeId, std::string, TypeId>>& subs, size_t idx,
+                              uint32_t curInd) -> void {
+            if (idx >= subs.size()) {
+                indent(out, curInd);
+                out << matchedVar << " = true;\n";
+                return;
+            }
+            const auto& [subPat, subExpr, subTy] = subs[idx];
+            const std::string subFlag = freshTmp();
+            indent(out, curInd);
+            out << "bool " << subFlag << " = false;\n";
+            emitMatchPatternTest(subPat, subExpr, subTy, subFlag, doBind, out, curInd);
+            indent(out, curInd);
+            out << "if (" << subFlag << ") {\n";
+            self(self, subs, idx + 1, curInd + 1);
+            indent(out, curInd);
+            out << "}\n";
+        };
+
+        switch (m_ast.kinds[pat]) {
+        case NodeKind::PatternWild:
+            indent(out, ind);
+            out << matchedVar << " = true;\n";
+            return;
+        case NodeKind::PatternLit: {
+            const auto tk = static_cast<TokenKind>(m_ast.c[pat]);
+            const TypeId patTy = m_sema.nodeTypes[pat];
+            std::string fullLit;
+            if ((m_ast.flags[pat] & kFlagNeg) != 0) {
+                if (tk == TokenKind::IntLit && m_sema.types.isSignedInt(patTy)) {
+                    fullLit = emitSignedNegIntLiteral(m_strings.view(m_ast.names[pat]), patTy);
+                } else {
+                    fullLit = "(-" + emitLiteral(pat, patTy) + ")";
+                }
+            } else {
+                fullLit = emitLiteral(pat, patTy);
+            }
+            indent(out, ind);
+            if (st == kStrType) {
+                out << matchedVar << " = stria_str_eq(" << scrut << ", " << fullLit << ");\n";
+            } else {
+                out << matchedVar << " = (" << scrut << " == " << fullLit << ");\n";
+            }
+            return;
+        }
+        case NodeKind::PatternOr: {
+            const uint32_t s = m_ast.a[pat];
+            const uint32_t c = m_ast.b[pat];
+            for (uint32_t i = 0; i < c; ++i) {
+                const NodeId alt = listItem(s, i);
+                if (i == 0) {
+                    emitMatchPatternTest(alt, scrut, st, matchedVar, doBind, out, ind);
+                } else {
+                    indent(out, ind);
+                    out << "if (!" << matchedVar << ") {\n";
+                    emitMatchPatternTest(alt, scrut, st, matchedVar, doBind, out, ind + 1);
+                    indent(out, ind);
+                    out << "}\n";
+                }
+            }
+            return;
+        }
+        case NodeKind::PatternTuple: {
+            const uint32_t s = m_ast.a[pat];
+            const uint32_t c = m_ast.b[pat];
+            const auto& elems = m_sema.types.tupleInfo(st).elems;
+            std::vector<std::tuple<NodeId, std::string, TypeId>> subs;
+            subs.reserve(c);
+            for (uint32_t i = 0; i < c && i < elems.size(); ++i) {
+                subs.emplace_back(listItem(s, i), scrut + ".f" + std::to_string(i), elems[i]);
+            }
+            emitSubSeq(emitSubSeq, subs, 0, ind);
+            return;
+        }
+        case NodeKind::PatternStruct: {
+            const uint32_t s = m_ast.a[pat];
+            const uint32_t c = m_ast.b[pat];
+            const auto& fields = m_sema.types.structInfo(st).fields;
+            const std::string pfx(structFieldPrefix(st));
+            std::vector<std::tuple<NodeId, std::string, TypeId>> subs;
+            subs.reserve(c);
+            for (uint32_t i = 0; i < c; ++i) {
+                const NodeId fp = listItem(s, i);
+                const uint32_t fidx = m_sema.nodeTargets[fp];
+                if (fidx < fields.size()) {
+                    subs.emplace_back(m_ast.a[fp], scrut + "." + pfx + std::string(m_strings.view(fields[fidx].name)),
+                                      fields[fidx].type);
+                }
+            }
+            emitSubSeq(emitSubSeq, subs, 0, ind);
+            return;
+        }
+        case NodeKind::PatternDotVariant:
+        case NodeKind::PatternPath: {
+            const TargetKind tk = m_sema.nodeTargetKinds[pat];
+            if (tk == TargetKind::Local) {
+                if (doBind) {
+                    const uint32_t lid = m_sema.nodeTargets[pat];
+                    indent(out, ind);
+                    out << localCName(lid) << " = " << scrut << ";\n";
+                }
+                indent(out, ind);
+                out << matchedVar << " = true;\n";
+                return;
+            }
+            if (tk == TargetKind::OptionNone) {
+                indent(out, ind);
+                out << matchedVar << " = (!" << scrut << ".has_value);\n";
+                return;
+            }
+            if (tk == TargetKind::OptionSome) {
+                indent(out, ind);
+                out << "if (" << scrut << ".has_value) {\n";
+                if (m_ast.b[pat] == 1) {
+                    const TypeId inner = m_sema.types.optionInfo(st).inner;
+                    emitMatchPatternTest(listItem(m_ast.a[pat], 0), scrut + ".value", inner, matchedVar, doBind, out,
+                                         ind + 1);
+                } else {
+                    indent(out, ind + 1);
+                    out << matchedVar << " = true;\n";
+                }
+                indent(out, ind);
+                out << "}\n";
+                return;
+            }
+            if (tk == TargetKind::EnumVariant) {
+                const uint32_t vIdx = m_sema.nodeTargets[pat];
+                if (m_sema.types.kindOf(st) == TypeKind::Enum && m_sema.types.enumInfo(st).isOpenExternC) {
+                    const int64_t val = m_sema.types.enumInfo(st).variants[vIdx].value;
+                    indent(out, ind);
+                    out << matchedVar << " = ((int64_t)(" << scrut << ") == " << val << "LL);\n";
+                    return;
+                }
+                indent(out, ind);
+                out << "if (" << scrut << ".tag == " << vIdx << "u) {\n";
+                const auto& payloads = m_sema.types.enumInfo(st).variants[vIdx].payloads;
+                const uint32_t n = std::min(m_ast.b[pat], static_cast<uint32_t>(payloads.size()));
+                std::vector<std::tuple<NodeId, std::string, TypeId>> subs;
+                subs.reserve(n);
+                for (uint32_t j = 0; j < n; ++j) {
+                    subs.emplace_back(listItem(m_ast.a[pat], j),
+                                      scrut + ".u.v" + std::to_string(vIdx) + ".p" + std::to_string(j), payloads[j]);
+                }
+                emitSubSeq(emitSubSeq, subs, 0, ind + 1);
+                indent(out, ind);
+                out << "}\n";
+                return;
+            }
+            if (tk == TargetKind::ErrorUnionVariant) {
+                const uint32_t vIdx = m_sema.nodeTargets[pat];
+                const TypeId varTy = m_sema.types.errorUnionInfo(st).variants[vIdx];
+                indent(out, ind);
+                out << "if (" << scrut << ".tag == " << vIdx << "u) {\n";
+                if (m_ast.b[pat] == 1) {
+                    emitMatchPatternTest(listItem(m_ast.a[pat], 0), scrut + ".u.v" + std::to_string(vIdx), varTy,
+                                         matchedVar, doBind, out, ind + 1);
+                } else {
+                    indent(out, ind + 1);
+                    out << matchedVar << " = true;\n";
+                }
+                indent(out, ind);
+                out << "}\n";
+                return;
+            }
+            return;
+        }
+        default:
+            return;
+        }
+    }
+
+    void emitDropDiscardedInMatchedPattern(NodeId pat, const std::string& scrut, TypeId st, std::ostringstream& out,
+                                           uint32_t ind)
+    {
+        if (pat == kInvalidNode || !m_sema.types.needsDrop(st)) {
+            return;
+        }
+        switch (m_ast.kinds[pat]) {
+        case NodeKind::PatternWild:
+            emitDropCall(out, scrut, st, ind);
+            return;
+        case NodeKind::PatternOr: {
+            const uint32_t s = m_ast.a[pat];
+            const uint32_t c = m_ast.b[pat];
+            const std::string doneFlag = freshTmp();
+            indent(out, ind);
+            out << "bool " << doneFlag << " = false;\n";
+            for (uint32_t i = 0; i < c; ++i) {
+                const NodeId alt = listItem(s, i);
+                indent(out, ind);
+                out << "if (!" << doneFlag << ") {\n";
+                const std::string altFlag = freshTmp();
+                indent(out, ind + 1);
+                out << "bool " << altFlag << " = false;\n";
+                emitMatchPatternTest(alt, scrut, st, altFlag, /*doBind=*/false, out, ind + 1);
+                indent(out, ind + 1);
+                out << "if (" << altFlag << ") {\n";
+                emitDropDiscardedInMatchedPattern(alt, scrut, st, out, ind + 2);
+                indent(out, ind + 2);
+                out << doneFlag << " = true;\n";
+                indent(out, ind + 1);
+                out << "}\n";
+                indent(out, ind);
+                out << "}\n";
+            }
+            return;
+        }
+        case NodeKind::PatternTuple: {
+            const uint32_t s = m_ast.a[pat];
+            const uint32_t c = m_ast.b[pat];
+            const auto& elems = m_sema.types.tupleInfo(st).elems;
+            for (uint32_t i = 0; i < c && i < elems.size(); ++i) {
+                emitDropDiscardedInMatchedPattern(listItem(s, i), scrut + ".f" + std::to_string(i), elems[i], out, ind);
+            }
+            return;
+        }
+        case NodeKind::PatternStruct: {
+            const uint32_t s = m_ast.a[pat];
+            const uint32_t c = m_ast.b[pat];
+            const auto& fields = m_sema.types.structInfo(st).fields;
+            const std::string pfx(structFieldPrefix(st));
+            std::vector<bool> listed(fields.size(), false);
+            for (uint32_t i = 0; i < c; ++i) {
+                const NodeId fp = listItem(s, i);
+                const uint32_t fidx = m_sema.nodeTargets[fp];
+                if (fidx < fields.size()) {
+                    listed[fidx] = true;
+                    emitDropDiscardedInMatchedPattern(
+                        m_ast.a[fp], scrut + "." + pfx + std::string(m_strings.view(fields[fidx].name)),
+                        fields[fidx].type, out, ind);
+                }
+            }
+            for (uint32_t j = 0; j < fields.size(); ++j) {
+                if (!listed[j] && m_sema.types.needsDrop(fields[j].type)) {
+                    emitDropCall(out, scrut + "." + pfx + std::string(m_strings.view(fields[j].name)), fields[j].type,
+                                 ind);
+                }
+            }
+            return;
+        }
+        case NodeKind::PatternDotVariant:
+        case NodeKind::PatternPath: {
+            const TargetKind tk = m_sema.nodeTargetKinds[pat];
+            if (tk == TargetKind::Local || tk == TargetKind::OptionNone) {
+                return;
+            }
+            if (tk == TargetKind::OptionSome && m_ast.b[pat] == 1) {
+                const TypeId inner = m_sema.types.optionInfo(st).inner;
+                emitDropDiscardedInMatchedPattern(listItem(m_ast.a[pat], 0), scrut + ".value", inner, out, ind);
+                return;
+            }
+            if (tk == TargetKind::EnumVariant) {
+                const uint32_t vIdx = m_sema.nodeTargets[pat];
+                const auto& payloads = m_sema.types.enumInfo(st).variants[vIdx].payloads;
+                const uint32_t n = std::min(m_ast.b[pat], static_cast<uint32_t>(payloads.size()));
+                for (uint32_t j = 0; j < n; ++j) {
+                    emitDropDiscardedInMatchedPattern(listItem(m_ast.a[pat], j),
+                                                      scrut + ".u.v" + std::to_string(vIdx) + ".p" + std::to_string(j),
+                                                      payloads[j], out, ind);
+                }
+                return;
+            }
+            if (tk == TargetKind::ErrorUnionVariant) {
+                const uint32_t vIdx = m_sema.nodeTargets[pat];
+                const TypeId varTy = m_sema.types.errorUnionInfo(st).variants[vIdx];
+                const std::string field = scrut + ".u.v" + std::to_string(vIdx);
+                if (m_ast.b[pat] == 1) {
+                    emitDropDiscardedInMatchedPattern(listItem(m_ast.a[pat], 0), field, varTy, out, ind);
+                } else if (m_sema.types.needsDrop(varTy)) {
+                    emitDropCall(out, field, varTy, ind);
+                }
+            }
+            return;
+        }
+        default:
+            return;
+        }
+    }
+
     std::string emitMatchExpr(NodeId id, std::ostringstream& out, uint32_t ind)
     {
         const NodeId scrut = m_ast.c[id];
@@ -10562,8 +10999,8 @@ private:
         indent(out, ind);
         out << "(void)" << scrutTmp << ";\n";
 
-        // Match-level scope owns `scrutTmp` while guards are evaluated; once an arm commits ownership
-        // (or drops it for `_`), `scrutTmp` is zeroed so any subsequent cleanup is a safe no-op.
+        // The match-level scope owns `scrutTmp` during guard evaluation. After an arm commits
+        // ownership (or drops it for `_`), zeroing `scrutTmp` makes any later cleanup a no-op.
         const bool scrutNeedsDrop = m_sema.types.needsDrop(st);
         m_scopes.emplace_back();
         if (scrutNeedsDrop) {
@@ -10574,7 +11011,7 @@ private:
         if (hasValue) {
             resTmp = freshTmp();
             indent(out, ind);
-            out << cType(resTy) << " " << resTmp << ";\n";
+            out << "STRIA_MAYBE_UNUSED " << cType(resTy) << " " << resTmp << " = {0};\n";
         }
         const std::string endLbl = freshLabel("mend");
         bool usedEnd = false;
@@ -10587,62 +11024,68 @@ private:
             const NodeId guard = m_ast.b[arm];
             const NodeId body = m_ast.c[arm];
 
-            const std::string cond = emitPatternCondition(pat, scrutTmp, st);
+            std::vector<std::pair<uint32_t, TypeId>> armLocals;
+            std::unordered_set<uint32_t> seenLocals;
+            collectPatternLocals(pat, armLocals, seenLocals);
+
+            indent(out, ind);
+            out << "{\n";
+            for (const auto& [lid, lty] : armLocals) {
+                indent(out, ind + 1);
+                out << cType(lty) << " " << localCName(lid) << " = {0};\n";
+                indent(out, ind + 1);
+                out << "(void)" << localCName(lid) << ";\n";
+            }
             const std::string condTmp = freshTmp();
-            indent(out, ind);
-            out << "bool " << condTmp << " = " << cond << ";\n";
-            indent(out, ind);
+            indent(out, ind + 1);
+            out << "bool " << condTmp << " = false;\n";
+            emitMatchPatternTest(pat, scrutTmp, st, condTmp, /*doBind=*/true, out, ind + 1);
+            indent(out, ind + 1);
             out << "if (" << condTmp << ") {\n";
-            if (guard != kInvalidNode) {
-                emitMatchPatternBindings(pat, scrutTmp, st, out, ind + 1, /*ownValues=*/false);
-                const std::string gv = emitExpr(guard, out, ind + 1);
-                if (m_sema.nodeTypes[guard] != kNeverType && !gv.empty()) {
-                    const std::string guardTmp = freshTmp();
-                    indent(out, ind + 1);
-                    out << "bool " << guardTmp << " = " << gv << ";\n";
-                    indent(out, ind + 1);
-                    out << "if (" << guardTmp << ") {\n";
-                    m_scopes.emplace_back();
-                    emitCommitMatchPatternOwnership(pat, scrutTmp, st, out, ind + 2);
-                    if (scrutNeedsDrop) {
-                        indent(out, ind + 2);
-                        out << scrutTmp << " = (" << cType(st) << "){0};\n";
-                    }
-                    const std::string bv = emitMoveOrExpr(body, out, ind + 2);
-                    if (m_sema.nodeTypes[body] != kNeverType && !bv.empty()) {
-                        if (hasValue) {
-                            indent(out, ind + 2);
-                            out << resTmp << " = " << bv << ";\n";
-                        }
-                        emitCleanupsRange(out, m_scopes.size() - 1, ind + 2);
-                        indent(out, ind + 2);
-                        out << "goto " << endLbl << ";\n";
-                        usedEnd = true;
-                    }
-                    m_scopes.pop_back();
-                    indent(out, ind + 1);
-                    out << "}\n";
-                }
-            } else {
+
+            auto emitArmCommitAndBody = [&](uint32_t commitInd) {
                 m_scopes.emplace_back();
-                emitMatchPatternBindings(pat, scrutTmp, st, out, ind + 1, /*ownValues=*/true);
+                for (const auto& [lid, lty] : armLocals) {
+                    if (m_sema.types.needsDrop(lty)) {
+                        m_scopes.back().push_back(CleanupItem::makeDropLocal(lid, lty));
+                    }
+                }
                 if (scrutNeedsDrop) {
-                    indent(out, ind + 1);
+                    emitDropDiscardedInMatchedPattern(pat, scrutTmp, st, out, commitInd);
+                    indent(out, commitInd);
                     out << scrutTmp << " = (" << cType(st) << "){0};\n";
                 }
-                const std::string bv = emitMoveOrExpr(body, out, ind + 1);
+                const std::string bv = emitMoveOrExpr(body, out, commitInd);
                 if (m_sema.nodeTypes[body] != kNeverType && !bv.empty()) {
                     if (hasValue) {
-                        indent(out, ind + 1);
+                        indent(out, commitInd);
                         out << resTmp << " = " << bv << ";\n";
                     }
-                    emitCleanupsRange(out, m_scopes.size() - 1, ind + 1);
-                    indent(out, ind + 1);
+                    emitCleanupsRange(out, m_scopes.size() - 1, commitInd);
+                    indent(out, commitInd);
                     out << "goto " << endLbl << ";\n";
                     usedEnd = true;
                 }
                 m_scopes.pop_back();
+            };
+
+            if (guard != kInvalidNode) {
+                const std::string gv = emitExpr(guard, out, ind + 2);
+                if (m_sema.nodeTypes[guard] != kNeverType && !gv.empty()) {
+                    const std::string guardTmp = freshTmp();
+                    indent(out, ind + 2);
+                    out << "bool " << guardTmp << " = " << gv << ";\n";
+                    indent(out, ind + 2);
+                    out << "if (" << guardTmp << ") {\n";
+                    emitArmCommitAndBody(ind + 3);
+                    indent(out, ind + 2);
+                    out << "}\n";
+                }
+            } else {
+                emitArmCommitAndBody(ind + 2);
             }
+            indent(out, ind + 1);
+            out << "}\n";
             indent(out, ind);
             out << "}\n";
         }
@@ -10652,152 +11095,9 @@ private:
         if (usedEnd) {
             indent(out, ind);
             out << endLbl << ":;\n";
+            return hasValue ? resTmp : "((stria_unit){0})";
         }
-        return hasValue ? resTmp : "((stria_unit){0})";
-    }
-
-    std::string emitPatternCondition(NodeId pat, const std::string& scrut, TypeId st) const
-    {
-        if (pat == kInvalidNode) {
-            return "false";
-        }
-        switch (m_ast.kinds[pat]) {
-        case NodeKind::PatternWild:
-            return "true";
-        case NodeKind::PatternLit: {
-            const auto tk = static_cast<TokenKind>(m_ast.c[pat]);
-            const TypeId patTy = m_sema.nodeTypes[pat];
-            std::string fullLit;
-            if ((m_ast.flags[pat] & kFlagNeg) != 0) {
-                if (tk == TokenKind::IntLit && m_sema.types.isSignedInt(patTy)) {
-                    fullLit = emitSignedNegIntLiteral(m_strings.view(m_ast.names[pat]), patTy);
-                } else {
-                    fullLit = "(-" + emitLiteral(pat, patTy) + ")";
-                }
-            } else {
-                fullLit = emitLiteral(pat, patTy);
-            }
-            if (st == kStrType) {
-                return "stria_str_eq(" + scrut + ", " + fullLit + ")";
-            }
-            return scrut + " == " + fullLit;
-        }
-        case NodeKind::PatternDotVariant:
-        case NodeKind::PatternPath: {
-            const TargetKind tk = m_sema.nodeTargetKinds[pat];
-            if (tk == TargetKind::Local) {
-                return "true";
-            }
-            if (tk == TargetKind::OptionSome) {
-                return scrut + ".has_value";
-            }
-            if (tk == TargetKind::OptionNone) {
-                return "!" + scrut + ".has_value";
-            }
-            if (tk == TargetKind::EnumVariant) {
-                if (m_sema.types.kindOf(st) == TypeKind::Enum && m_sema.types.enumInfo(st).isOpenExternC) {
-                    const uint32_t vIdx = m_sema.nodeTargets[pat];
-                    const int64_t val = m_sema.types.enumInfo(st).variants[vIdx].value;
-                    return "((int64_t)(" + scrut + ") == " + std::to_string(val) + "LL)";
-                }
-                return scrut + ".tag == " + std::to_string(m_sema.nodeTargets[pat]) + "u";
-            }
-            if (tk == TargetKind::ErrorUnionVariant) {
-                return scrut + ".tag == " + std::to_string(m_sema.nodeTargets[pat]) + "u";
-            }
-            return "false";
-        }
-        default:
-            return "false";
-        }
-    }
-
-    void emitMatchPatternBindings(NodeId pat, const std::string& scrut, TypeId st, std::ostringstream& out,
-                                  uint32_t ind, bool ownValues)
-    {
-        if (pat == kInvalidNode) {
-            return;
-        }
-        if (m_ast.kinds[pat] == NodeKind::PatternWild) {
-            if (ownValues && m_sema.types.needsDrop(st)) {
-                emitDropCall(out, scrut, st, ind);
-            }
-            return;
-        }
-        const TargetKind tk = m_sema.nodeTargetKinds[pat];
-        if (tk == TargetKind::Local) {
-            emitBindPattern(pat, scrut, st, out, ind, ownValues);
-            return;
-        }
-        if (tk == TargetKind::OptionSome && m_ast.b[pat] == 1) {
-            const TypeId inner = m_sema.types.optionInfo(st).inner;
-            emitBindPattern(listItem(m_ast.a[pat], 0), scrut + ".value", inner, out, ind, ownValues);
-            return;
-        }
-        if (tk == TargetKind::EnumVariant) {
-            const uint32_t vIdx = m_sema.nodeTargets[pat];
-            const auto& payloads = m_sema.types.enumInfo(st).variants[vIdx].payloads;
-            const uint32_t n = std::min(m_ast.b[pat], static_cast<uint32_t>(payloads.size()));
-            for (uint32_t j = 0; j < n; ++j) {
-                const std::string field = scrut + ".u.v" + std::to_string(vIdx) + ".p" + std::to_string(j);
-                emitBindPattern(listItem(m_ast.a[pat], j), field, payloads[j], out, ind, ownValues);
-            }
-            return;
-        }
-        if (tk == TargetKind::ErrorUnionVariant) {
-            const uint32_t vIdx = m_sema.nodeTargets[pat];
-            const TypeId varTy = m_sema.types.errorUnionInfo(st).variants[vIdx];
-            const std::string field = scrut + ".u.v" + std::to_string(vIdx);
-            if (m_ast.b[pat] == 1) {
-                emitBindPattern(listItem(m_ast.a[pat], 0), field, varTy, out, ind, ownValues);
-            } else if (ownValues && m_sema.types.needsDrop(varTy)) {
-                emitDropCall(out, field, varTy, ind);
-            }
-        }
-    }
-
-    void emitCommitMatchPatternOwnership(NodeId pat, const std::string& scrut, TypeId st, std::ostringstream& out,
-                                         uint32_t ind)
-    {
-        if (pat == kInvalidNode) {
-            return;
-        }
-        if (m_ast.kinds[pat] == NodeKind::PatternWild) {
-            if (m_sema.types.needsDrop(st)) {
-                emitDropCall(out, scrut, st, ind);
-            }
-            return;
-        }
-        const TargetKind tk = m_sema.nodeTargetKinds[pat];
-        if (tk == TargetKind::Local) {
-            emitCommitPatternOwnership(pat, scrut, st, out, ind);
-            return;
-        }
-        if (tk == TargetKind::OptionSome && m_ast.b[pat] == 1) {
-            const TypeId inner = m_sema.types.optionInfo(st).inner;
-            emitCommitPatternOwnership(listItem(m_ast.a[pat], 0), scrut + ".value", inner, out, ind);
-            return;
-        }
-        if (tk == TargetKind::EnumVariant) {
-            const uint32_t vIdx = m_sema.nodeTargets[pat];
-            const auto& payloads = m_sema.types.enumInfo(st).variants[vIdx].payloads;
-            const uint32_t n = std::min(m_ast.b[pat], static_cast<uint32_t>(payloads.size()));
-            for (uint32_t j = 0; j < n; ++j) {
-                const std::string field = scrut + ".u.v" + std::to_string(vIdx) + ".p" + std::to_string(j);
-                emitCommitPatternOwnership(listItem(m_ast.a[pat], j), field, payloads[j], out, ind);
-            }
-            return;
-        }
-        if (tk == TargetKind::ErrorUnionVariant) {
-            const uint32_t vIdx = m_sema.nodeTargets[pat];
-            const TypeId varTy = m_sema.types.errorUnionInfo(st).variants[vIdx];
-            const std::string field = scrut + ".u.v" + std::to_string(vIdx);
-            if (m_ast.b[pat] == 1) {
-                emitCommitPatternOwnership(listItem(m_ast.a[pat], 0), field, varTy, out, ind);
-            } else if (m_sema.types.needsDrop(varTy)) {
-                emitDropCall(out, field, varTy, ind);
-            }
-        }
+        return {};
     }
 
     void emitTracePush(Span sp, std::ostringstream& out, uint32_t ind)
