@@ -177,6 +177,8 @@ const char* nodeKindName(NodeKind kind)
         return "LoopExpr";
     case NodeKind::TrustExpr:
         return "TrustExpr";
+    case NodeKind::RaceExpr:
+        return "RaceExpr";
     case NodeKind::LiteralExpr:
         return "Literal";
     case NodeKind::IdentExpr:
@@ -285,6 +287,7 @@ void dumpNode(const AstPool& ast, NodeId id, const StringPool& strings, std::ost
     case NodeKind::Block:
     case NodeKind::TupleExpr:
     case NodeKind::ArrayExpr:
+    case NodeKind::RaceExpr:
     case NodeKind::TypeTuple:
     case NodeKind::PatternTuple:
     case NodeKind::OverlayDecl:
@@ -437,6 +440,7 @@ NodeId cloneSubtree(AstPool& ast, NodeId root)
     case NodeKind::Block:
     case NodeKind::TupleExpr:
     case NodeKind::ArrayExpr:
+    case NodeKind::RaceExpr:
     case NodeKind::TypeTuple:
     case NodeKind::PatternTuple:
     case NodeKind::OverlayDecl:

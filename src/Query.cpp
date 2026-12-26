@@ -1164,6 +1164,11 @@ private:
             walk(m_ast.a[id], /*isAssignLhs=*/false);
             return;
         }
+        case NodeKind::RaceExpr: {
+            recordDirect(kCapTasks, "race", sp);
+            walkList(m_ast.a[id], m_ast.b[id]);
+            return;
+        }
         case NodeKind::AssignStmt: {
             walk(m_ast.a[id], /*isAssignLhs=*/true);
             walk(m_ast.b[id], /*isAssignLhs=*/false);

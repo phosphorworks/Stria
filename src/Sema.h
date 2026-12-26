@@ -86,6 +86,8 @@ enum class TargetKind : uint8_t {
     AtomicCompareExchange,
     WeakLockNew,
     ScopeSpawn,
+    ScopeCancel,
+    ScopeCancelled,
     TaskJoin,
     TableEach,
     TableParEach,
@@ -437,6 +439,20 @@ struct ScopeSpawnInfo
     uint32_t directLambdaId = std::numeric_limits<uint32_t>::max();
 };
 
+struct RaceBranchInfo
+{
+    TypeId fnType = kErrorType;
+    NodeId rawLambdaExpr = kInvalidNode;
+    uint32_t directLambdaId = std::numeric_limits<uint32_t>::max();
+    bool takesScopeHandle = false;
+};
+
+struct RaceExprInfo
+{
+    TypeId resultType = kUnitType;
+    std::vector<RaceBranchInfo> branches;
+};
+
 struct WeakStmtInfo
 {
     TypeId weakLockType = kErrorType;
@@ -558,6 +574,7 @@ struct SemaResult
     std::vector<AtomicOpInfo> atomicOps; // Indexed by nodeTargets for Atomic* ops.
     std::vector<ScopeStmtInfo> scopeStmts; // Indexed by nodeTargets on ScopeStmt nodes.
     std::vector<ScopeSpawnInfo> scopeSpawns; // Indexed by nodeTargets when TargetKind::ScopeSpawn.
+    std::vector<RaceExprInfo> raceExprs; // Indexed by nodeTargets on RaceExpr nodes.
     std::vector<WeakStmtInfo> weakStmts; // Indexed by nodeTargets on WeakStmt nodes.
     std::vector<TableEachInfo> tableEaches; // Indexed by nodeTargets for TableEach / TableParEach.
     std::vector<FmtCallInfo> fmtCalls; // Indexed by nodeTargets for FmtString / FmtTempStr / FmtTo.

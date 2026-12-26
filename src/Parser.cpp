@@ -1680,6 +1680,22 @@ private:
             const NodeId body = parseBlock();
             return m_ast.add(NodeKind::TrustExpr, mergeSpans(start, prevSpan()), reason, 0, body);
         }
+        case TokenKind::KwRace: {
+            advance();
+            expect(TokenKind::LBrace, "after 'race'");
+            ++m_groupDepth;
+            std::vector<NodeId> branches;
+            while (!check(TokenKind::RBrace) && !atEof()) {
+                branches.push_back(parseExpr(false));
+                if (!match(TokenKind::Comma)) {
+                    break;
+                }
+            }
+            --m_groupDepth;
+            expect(TokenKind::RBrace, "closing 'race' block");
+            const NodeList list = m_ast.addList(branches);
+            return m_ast.add(NodeKind::RaceExpr, mergeSpans(start, prevSpan()), kInvalidSym, 0, list.start, list.count);
+        }
         case TokenKind::LParen: {
             advance();
             ++m_groupDepth;

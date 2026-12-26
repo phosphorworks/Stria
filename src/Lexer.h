@@ -94,6 +94,7 @@ enum class TokenKind : uint16_t {
     KwErrDefer,
     KwWith,
     KwScope,
+    KwRace,
     KwWeakSection,
     KwUpgrade,
     KwTrust,

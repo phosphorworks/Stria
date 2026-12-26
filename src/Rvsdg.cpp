@@ -659,6 +659,7 @@ private:
         case NodeKind::Block:
         case NodeKind::TupleExpr:
         case NodeKind::ArrayExpr:
+        case NodeKind::RaceExpr:
         case NodeKind::CallExpr: {
             if (k == NodeKind::CallExpr) {
                 collectMutatedLocals(m_ast.c[n]);

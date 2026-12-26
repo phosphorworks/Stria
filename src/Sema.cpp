@@ -1534,6 +1534,8 @@ private:
     struct LambdaCaptureFrame
     {
         size_t outerLocalLimit = 0;
+        size_t creationScopeDepth = 0;
+        size_t minScopeDepth = 0;
         ClosureKind kind = ClosureKind::Fn;
         bool kindIsInferred = false;
         bool hasParPrefix = false;
@@ -1586,6 +1588,7 @@ private:
     TypeId m_curErrorType = kErrorType;
     uint32_t m_curFnIdx = std::numeric_limits<uint32_t>::max();
     bool m_inKernel = false;
+    bool m_allowScopeHandleLambdaParam = false;
     std::unordered_set<NodeId> m_activeKernelPushDecls;
     uint32_t m_deferDepth = 0;
     size_t m_deferLoopFloor = 0;
@@ -1660,6 +1663,8 @@ private:
             return false;
         }
         switch (m_out.types.kindOf(tid)) {
+        case TypeKind::CapHandler:
+            return true;
         case TypeKind::FnType: {
             const ClosureKind ck = m_out.types.fnTypeInfo(tid).kind;
             return ck == ClosureKind::Fn || ck == ClosureKind::FnMut || ck == ClosureKind::ParFn
@@ -1725,6 +1730,8 @@ private:
         case TypeKind::Task:
         case TypeKind::TempVec:
         case TypeKind::TempStr:
+            return true;
+        case TypeKind::CapHandler:
             return true;
         case TypeKind::FnType: {
             const ClosureKind ck = m_out.types.fnTypeInfo(tid).kind;
@@ -3767,6 +3774,7 @@ private:
             case NodeKind::Block:
             case NodeKind::TupleExpr:
             case NodeKind::ArrayExpr:
+            case NodeKind::RaceExpr:
             case NodeKind::CallExpr: {
                 if (k == NodeKind::CallExpr) {
                     self(self, ownerFn, m_ast.c[n]);
@@ -7714,6 +7722,37 @@ private:
                 }
                 checkAssignable(expectedHandler, valTy, m_ast.spans[valNode],
                                 "'with " + m_out.caps[cid].nameStr + "' capability binding");
+                if (const auto bit = m_nodeBorrowOrigins.find(valNode); bit != m_nodeBorrowOrigins.end()) {
+                    const std::string pinCtx = "'with " + m_out.caps[cid].nameStr + "'";
+                    std::unordered_set<uint32_t> pinnedMut;
+                    std::unordered_set<uint32_t> pinnedRead;
+                    for (const auto& orig : bit->second) {
+                        std::vector<std::pair<uint32_t, uint32_t>> owners;
+                        std::unordered_set<uint32_t> vis;
+                        collectAffectedOwners(orig.ownerLocalId, orig.colIndex, owners, vis);
+                        for (const auto& [oLid, oCol] : owners) {
+                            if (oLid == 0) {
+                                continue;
+                            }
+                            const bool isMutPin = orig.isMut;
+                            if (isMutPin) {
+                                if (!pinnedMut.insert(oLid).second) {
+                                    continue;
+                                }
+                            } else {
+                                if (pinnedMut.contains(oLid) || !pinnedRead.insert(oLid).second) {
+                                    continue;
+                                }
+                            }
+                            checkPinnedBorrowConflict(oLid, oCol, isMutPin, m_ast.spans[valNode]);
+                            if (isMutPin) {
+                                recordMutatedLocal(oLid, m_ast.spans[valNode], oCol, "borrowed by " + pinCtx);
+                            }
+                            m_activePins.push_back(ActivePin{oLid, isMutPin, pinCtx, 0});
+                            ++pushedPins;
+                        }
+                    }
+                }
                 setNode(bind, expectedHandler, TargetKind::CapHandlerLit, cid);
                 boundCaps.push_back(cid);
             }
@@ -7785,6 +7824,11 @@ private:
                 m_diags.error("E_SEMA_VIEW_ESCAPE", m_ast.spans[body],
                               "'scope' block cannot return 'ScopeHandle' or 'Task' value of type '"
                                   + m_out.types.format(bodyTy, m_strings) + "'");
+            }
+            if (isTail && bodyTy != kErrorType && bodyTy != kNeverType && containsNonEscapingFn(bodyTy)
+                && nodeClosureDepth(body) >= scopeBlockDepth) {
+                m_diags.error("E_SEMA_VIEW_ESCAPE", m_ast.spans[body],
+                              "non-escaping closure cannot escape its enclosing 'scope' block");
             }
 
             m_scopeBlocks.pop_back();
@@ -9505,6 +9549,8 @@ private:
             mergeNodeScratchRegion(id, nodeScratchRegion(m_ast.a[id]));
             return bodyTy;
         }
+        case NodeKind::RaceExpr:
+            return checkRaceExpr(id, expected);
         case NodeKind::GenericApplyExpr: {
             if (allowFnValue || m_out.types.kindOf(expected) == TypeKind::FnType) {
                 bool matchedGenericFn = false;
@@ -10031,7 +10077,8 @@ private:
                               "cannot infer type for closure parameter '" + std::string(m_strings.view(pname)) + "'",
                               "annotate the parameter type or provide an expected closure type");
             }
-            if (pty != kErrorType && containsScopeOrTask(pty)) {
+            if (pty != kErrorType && containsScopeOrTask(pty)
+                && !(m_allowScopeHandleLambdaParam && pty == kScopeHandleType && paramNodes.size() == 1)) {
                 m_diags.error("E_SEMA_VIEW_ESCAPE", m_ast.spans[pNode],
                               "closure parameter '" + std::string(m_strings.view(pname))
                                   + "' cannot contain 'ScopeHandle' or 'Task' type '"
@@ -10046,6 +10093,7 @@ private:
             paramModes.push_back(mode);
         }
 
+        m_allowScopeHandleLambdaParam = false;
         const bool hasExplicitRet = (m_ast.c[id] != kInvalidNode);
         TypeId retHint = hasExplicitRet ? resolveType(m_ast.c[id]) : (hasExpFn ? expCopy.retType : kErrorType);
 
@@ -10099,6 +10147,7 @@ private:
 
         LambdaCaptureFrame initFrame;
         initFrame.outerLocalLimit = outerLocalLimit;
+        initFrame.creationScopeDepth = m_scopes.size();
         initFrame.kind = kind;
         initFrame.kindIsInferred = kindIsInferred;
         initFrame.hasParPrefix = hasPar;
@@ -10265,10 +10314,12 @@ private:
         for (CapId cid : frame.capturedCapOrder) {
             const auto& cap = m_out.caps[cid];
             if ((!cap.isPar || cap.hasMutMethod)
-                && (frame.kind == ClosureKind::Fn || frame.kind == ClosureKind::ParFn)) {
+                && (frame.kind == ClosureKind::Fn || frame.kind == ClosureKind::ParFn
+                    || frame.kind == ClosureKind::ParFnOnce)) {
                 m_diags.error("E_SEMA_CLOSURE_MUT_CAP", frame.capFirstSpan[cid],
-                              "immutable closure cannot capture non-Share or mutable capability '" + cap.nameStr + "'",
-                              "use `fn mut` or `par fn once`");
+                              "immutable or parallel closure cannot capture non-Share or mutable capability '"
+                                  + cap.nameStr + "'",
+                              "use `fn mut` or declare a `par cap`");
             }
         }
         if (frame.kind == ClosureKind::ParFn || frame.kind == ClosureKind::ParFnOnce) {
@@ -10312,7 +10363,7 @@ private:
         fti.errorType = lamErrTy;
         const TypeId fnTy = m_out.types.internFnType(std::move(fti));
 
-        size_t maxCapDepth = 0;
+        size_t maxCapDepth = frame.minScopeDepth;
         uint32_t lamScratchRegion = 0;
         for (const auto& cap : finalCaptures) {
             if (cap.mode != CaptureMode::Move && cap.localId < m_localScopeDepth.size()) {
@@ -10525,6 +10576,7 @@ private:
         const uint32_t s = m_ast.a[id];
         const uint32_t c = m_ast.b[id];
         std::unordered_set<std::string> provided;
+        size_t maxClosureDepth = 0;
         for (uint32_t i = 0; i < c; ++i) {
             const NodeId fi = listItem(s, i);
             const std::string fname(m_strings.view(m_ast.names[fi]));
@@ -10549,8 +10601,10 @@ private:
             uint32_t fnIdx = std::numeric_limits<uint32_t>::max();
             if (valNode != kInvalidNode && m_ast.kinds[valNode] == NodeKind::IdentExpr) {
                 const SymId fnSym = m_ast.names[valNode];
-                if (const auto fit = curMod().fnByName.find(fnSym); fit != curMod().fnByName.end()) {
-                    fnIdx = fit->second;
+                if (lookupLocal(fnSym) == 0) {
+                    if (const auto fit = curMod().fnByName.find(fnSym); fit != curMod().fnByName.end()) {
+                        fnIdx = fit->second;
+                    }
                 }
             } else if (valNode != kInvalidNode && m_ast.kinds[valNode] == NodeKind::FieldExpr) {
                 const NodeId modNode = m_ast.a[valNode];
@@ -10573,49 +10627,131 @@ private:
                     }
                 }
             }
-            if (fnIdx == std::numeric_limits<uint32_t>::max()) {
-                m_diags.error("E_SEMA_CAP_HANDLER", m_ast.spans[valNode],
-                              "handler for '" + cap.nameStr + "." + fname + "' must be a concrete function name");
+            if (fnIdx != std::numeric_limits<uint32_t>::max()) {
+                const auto& fn = m_out.fns[fnIdx];
+                if (!fn.hasBody) {
+                    m_diags.error("E_SEMA_EXTERN_FN_UNSUPPORTED", m_ast.spans[valNode],
+                                  "capability handler function '" + std::string(m_strings.view(fn.name))
+                                      + "' has no body");
+                }
+                if (!fn.needsCaps.empty()) {
+                    m_diags.error("E_SEMA_CAP_HANDLER_NEEDS", m_ast.spans[valNode],
+                                  "capability handler function '" + std::string(m_strings.view(fn.name))
+                                      + "' cannot declare additional 'needs' capabilities");
+                }
+                if (fn.params.size() != method->params.size()) {
+                    m_diags.error("E_SEMA_CAP_HANDLER_SIG", m_ast.spans[valNode],
+                                  "handler '" + std::string(m_strings.view(fn.name)) + "' expects "
+                                      + std::to_string(fn.params.size()) + " parameters, but '" + cap.nameStr + "."
+                                      + fname + "' requires " + std::to_string(method->params.size()));
+                } else {
+                    for (size_t pi = 0; pi < fn.params.size(); ++pi) {
+                        if (!paramModesAbiCompatible(method->params[pi].type, fn.params[pi].mode,
+                                                     method->params[pi].mode)
+                            || !typesCompatible(method->params[pi].type, fn.params[pi].type)) {
+                            m_diags.error("E_SEMA_CAP_HANDLER_SIG", m_ast.spans[valNode],
+                                          "parameter " + std::to_string(pi + 1) + " of handler '"
+                                              + std::string(m_strings.view(fn.name)) + "' does not match '"
+                                              + cap.nameStr + "." + fname + "'");
+                        }
+                    }
+                }
+                if (!typesCompatible(method->returnType, fn.returnType)) {
+                    m_diags.error("E_SEMA_CAP_HANDLER_SIG", m_ast.spans[valNode],
+                                  "return type of handler '" + std::string(m_strings.view(fn.name))
+                                      + "' does not match '" + cap.nameStr + "." + fname + "'");
+                }
+                if (fn.failTypes != method->failTypes) {
+                    m_diags.error("E_SEMA_CAP_HANDLER_SIG", m_ast.spans[valNode],
+                                  "'fails' clause of handler '" + std::string(m_strings.view(fn.name))
+                                      + "' does not match '" + cap.nameStr + "." + fname + "'");
+                }
+                recordCoercedFnValue(fnIdx);
+                setNode(valNode, fn.returnType, TargetKind::Fn, fnIdx);
+                setNode(fi, fn.returnType, TargetKind::Fn, fnIdx);
                 continue;
             }
-            const auto& fn = m_out.fns[fnIdx];
-            if (!fn.hasBody) {
-                m_diags.error("E_SEMA_EXTERN_FN_UNSUPPORTED", m_ast.spans[valNode],
-                              "capability handler function '" + std::string(m_strings.view(fn.name)) + "' has no body");
+
+            FnTypeInfo hint;
+            hint.kind = cap.isPar ? ClosureKind::ParFn : (method->isMut ? ClosureKind::FnMut : ClosureKind::Fn);
+            for (const auto& p : method->params) {
+                hint.paramTypes.push_back(p.type);
+                hint.paramModes.push_back(p.mode);
             }
-            if (!fn.needsCaps.empty()) {
+            hint.retType = method->returnType;
+            hint.errorType = method->errorType;
+            const bool isLam = (valNode != kInvalidNode && m_ast.kinds[valNode] == NodeKind::LambdaExpr);
+            if (cap.isPar && isLam && (m_ast.flags[valNode] & kFlagPar) == 0) {
+                m_diags.error("E_SEMA_CAP_HANDLER_SIG", m_ast.spans[valNode],
+                              "handler for 'par cap' method '" + cap.nameStr + "." + fname
+                                  + "' must be a `par` closure",
+                              "prefix the closure with `par`");
+            }
+            const TypeId valTy = isLam ? checkExpr(valNode, kErrorType, false, false, false, false, false, &hint)
+                                       : checkExpr(valNode, kErrorType);
+            if (valTy == kErrorType || valTy == kNeverType) {
+                continue;
+            }
+            if (m_out.types.kindOf(valTy) != TypeKind::FnType) {
+                m_diags.error("E_SEMA_CAP_HANDLER", m_ast.spans[valNode],
+                              "handler for '" + cap.nameStr + "." + fname
+                                  + "' must be a concrete function name or closure");
+                continue;
+            }
+            const FnTypeInfo fti = m_out.types.fnTypeInfo(valTy);
+            if (cap.isPar) {
+                if (fti.kind != ClosureKind::ParFn) {
+                    m_diags.error("E_SEMA_CAP_HANDLER_SIG", m_ast.spans[valNode],
+                                  "handler for 'par cap' method '" + cap.nameStr + "." + fname
+                                      + "' must be a `par fn` closure");
+                }
+            } else if (method->isMut) {
+                if (fti.kind == ClosureKind::ParFnOnce || fti.kind == ClosureKind::OwnFnOnce) {
+                    m_diags.error("E_SEMA_CAP_HANDLER_SIG", m_ast.spans[valNode],
+                                  "single-shot closure cannot implement capability method '" + cap.nameStr + "." + fname
+                                      + "'");
+                }
+            } else {
+                if (fti.kind != ClosureKind::Fn && fti.kind != ClosureKind::ParFn && fti.kind != ClosureKind::OwnFn) {
+                    m_diags.error("E_SEMA_CAP_HANDLER_SIG", m_ast.spans[valNode],
+                                  "immutable capability method '" + cap.nameStr + "." + fname
+                                      + "' cannot use a mutable or single-shot closure");
+                }
+            }
+            if (!fti.needsCaps.empty()) {
                 m_diags.error("E_SEMA_CAP_HANDLER_NEEDS", m_ast.spans[valNode],
-                              "capability handler function '" + std::string(m_strings.view(fn.name))
+                              "capability handler closure for '" + cap.nameStr + "." + fname
                                   + "' cannot declare additional 'needs' capabilities");
             }
-            if (fn.params.size() != method->params.size()) {
+            if (fti.paramTypes.size() != method->params.size()) {
                 m_diags.error("E_SEMA_CAP_HANDLER_SIG", m_ast.spans[valNode],
-                              "handler '" + std::string(m_strings.view(fn.name)) + "' expects "
-                                  + std::to_string(fn.params.size()) + " parameters, but '" + cap.nameStr + "." + fname
-                                  + "' requires " + std::to_string(method->params.size()));
+                              "handler closure expects " + std::to_string(fti.paramTypes.size()) + " parameters, but '"
+                                  + cap.nameStr + "." + fname + "' requires " + std::to_string(method->params.size()));
             } else {
-                for (size_t pi = 0; pi < fn.params.size(); ++pi) {
-                    if (!paramModesAbiCompatible(method->params[pi].type, fn.params[pi].mode, method->params[pi].mode)
-                        || !typesCompatible(method->params[pi].type, fn.params[pi].type)) {
+                for (size_t pi = 0; pi < fti.paramTypes.size(); ++pi) {
+                    const ParamMode fpm = (pi < fti.paramModes.size()) ? fti.paramModes[pi] : ParamMode::In;
+                    if (!paramModesAbiCompatible(method->params[pi].type, fpm, method->params[pi].mode)
+                        || !typesCompatible(method->params[pi].type, fti.paramTypes[pi])) {
                         m_diags.error("E_SEMA_CAP_HANDLER_SIG", m_ast.spans[valNode],
-                                      "parameter " + std::to_string(pi + 1) + " of handler '"
-                                          + std::string(m_strings.view(fn.name)) + "' does not match '" + cap.nameStr
-                                          + "." + fname + "'");
+                                      "parameter " + std::to_string(pi + 1) + " of handler closure does not match '"
+                                          + cap.nameStr + "." + fname + "'");
                     }
                 }
             }
-            if (!typesCompatible(method->returnType, fn.returnType)) {
+            if (!typesCompatible(method->returnType, fti.retType)) {
                 m_diags.error("E_SEMA_CAP_HANDLER_SIG", m_ast.spans[valNode],
-                              "return type of handler '" + std::string(m_strings.view(fn.name)) + "' does not match '"
-                                  + cap.nameStr + "." + fname + "'");
+                              "return type of handler closure does not match '" + cap.nameStr + "." + fname + "'");
             }
-            if (fn.failTypes != method->failTypes) {
+            const bool errMatch = (method->errorType == kErrorType && fti.errorType == kErrorType)
+                || (method->errorType != kErrorType && fti.errorType != kErrorType
+                    && typesCompatible(method->errorType, fti.errorType));
+            if (!errMatch) {
                 m_diags.error("E_SEMA_CAP_HANDLER_SIG", m_ast.spans[valNode],
-                              "'fails' clause of handler '" + std::string(m_strings.view(fn.name))
-                                  + "' does not match '" + cap.nameStr + "." + fname + "'");
+                              "'fails' clause of handler closure does not match '" + cap.nameStr + "." + fname + "'");
             }
-            setNode(valNode, fn.returnType, TargetKind::Fn, fnIdx);
-            setNode(fi, fn.returnType, TargetKind::Fn, fnIdx);
+            maxClosureDepth = std::max(maxClosureDepth, nodeClosureDepth(valNode));
+            appendNodeBorrowOrigins(id, valNode);
+            setNode(fi, valTy);
         }
         for (const auto& m : cap.methods) {
             if (!provided.contains(m.nameStr)) {
@@ -10624,6 +10760,7 @@ private:
             }
         }
         setNode(id, cap.handlerType, TargetKind::CapHandlerLit, capId);
+        setNodeClosureDepth(id, maxClosureDepth);
         return cap.handlerType;
     }
 
@@ -12306,7 +12443,7 @@ private:
         m_forbiddenCapStack.push_back(ForbiddenCapFrame{{kCapBlocking, kCapScratch, kCapRng},
                                                         "E_SEMA_TASK_FORBIDDEN_CAP",
                                                         "inside a spawned task",
-                                                        /*forbidMutUserCaps=*/false});
+                                                        /*forbidMutUserCaps=*/true});
         const TypeId fnTy = isDirectLambda ? checkExpr(rawFnExpr, kErrorType, false, false, false, false, false, &hint)
                                            : checkExpr(fnExpr, kErrorType);
         if (isDirectLambda && rawFnExpr != fnExpr) {
@@ -12343,7 +12480,8 @@ private:
             m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[fnArg], "'Scope.spawn' task closure must take 0 parameters");
         }
         for (CapId cid : fti.needsCaps) {
-            if (cid == kCapBlocking || cid == kCapScratch || cid == kCapRng) {
+            if (cid == kCapBlocking || cid == kCapScratch || cid == kCapRng
+                || (cid < m_out.caps.size() && (!m_out.caps[cid].isPar || m_out.caps[cid].hasMutMethod))) {
                 m_diags.error("E_SEMA_TASK_FORBIDDEN_CAP", m_ast.spans[fnArg],
                               "capability '" + m_out.caps[cid].nameStr + "' is forbidden inside a spawned task");
             }
@@ -12455,6 +12593,293 @@ private:
         m_out.scopeSpawns.push_back(ScopeSpawnInfo{handleLid, taskTy, fnTy, rawFnExpr, directLamId});
         setNode(id, taskTy, TargetKind::ScopeSpawn, spawnIdx);
         return taskTy;
+    }
+
+    TypeId checkScopeCancelCall(NodeId id, uint32_t s, uint32_t c)
+    {
+        m_out.usesConcurrency = true;
+        m_out.usesAtomics = true;
+        if (c != 1) {
+            m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[id],
+                          "'Scope.cancel' takes 1 argument: `Scope.cancel(in s)`");
+            return kUnitType;
+        }
+        const NodeId argNode = listItem(s, 0);
+        if ((m_ast.flags[argNode] & kFlagInout) != 0) {
+            m_diags.error("E_SEMA_INOUT_UNEXPECTED", m_ast.spans[argNode],
+                          "'Scope.cancel' borrows the handle as `in`, not `inout`");
+        }
+        const NodeId argExpr = m_ast.a[argNode];
+        if (argExpr != kInvalidNode && m_ast.kinds[argExpr] == NodeKind::MoveExpr) {
+            m_diags.error("E_SEMA_MOVE_INTO_IN", m_ast.spans[argExpr],
+                          "cannot 'move' ScopeHandle into 'Scope.cancel' because it borrows the handle");
+        }
+        const TypeId argTy = checkExpr(argExpr, kScopeHandleType);
+        if (argTy == kNeverType) {
+            setNode(id, kNeverType);
+            return kNeverType;
+        }
+        if (argTy != kErrorType && argTy != kScopeHandleType) {
+            m_diags.error("E_SEMA_TYPE_MISMATCH", m_ast.spans[argNode],
+                          "'Scope.cancel' expects 'ScopeHandle', got '" + m_out.types.format(argTy, m_strings) + "'");
+        }
+        setNode(id, kUnitType, TargetKind::ScopeCancel, 0);
+        return kUnitType;
+    }
+
+    TypeId checkScopeCancelledCall(NodeId id, uint32_t s, uint32_t c)
+    {
+        m_out.usesConcurrency = true;
+        m_out.usesAtomics = true;
+        if (c != 1) {
+            m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[id],
+                          "'Scope.cancelled' takes 1 argument: `Scope.cancelled(in s)`");
+            return kBoolType;
+        }
+        const NodeId argNode = listItem(s, 0);
+        if ((m_ast.flags[argNode] & kFlagInout) != 0) {
+            m_diags.error("E_SEMA_INOUT_UNEXPECTED", m_ast.spans[argNode],
+                          "'Scope.cancelled' borrows the handle as `in`, not `inout`");
+        }
+        const NodeId argExpr = m_ast.a[argNode];
+        if (argExpr != kInvalidNode && m_ast.kinds[argExpr] == NodeKind::MoveExpr) {
+            m_diags.error("E_SEMA_MOVE_INTO_IN", m_ast.spans[argExpr],
+                          "cannot 'move' ScopeHandle into 'Scope.cancelled' because it borrows the handle");
+        }
+        const TypeId argTy = checkExpr(argExpr, kScopeHandleType);
+        if (argTy == kNeverType) {
+            setNode(id, kNeverType);
+            return kNeverType;
+        }
+        if (argTy != kErrorType && argTy != kScopeHandleType) {
+            m_diags.error("E_SEMA_TYPE_MISMATCH", m_ast.spans[argNode],
+                          "'Scope.cancelled' expects 'ScopeHandle', got '" + m_out.types.format(argTy, m_strings)
+                              + "'");
+        }
+        setNode(id, kBoolType, TargetKind::ScopeCancelled, 0);
+        return kBoolType;
+    }
+
+    TypeId checkRaceExpr(NodeId id, TypeId expected)
+    {
+        if (m_inKernel) {
+            m_diags.error("E_SEMA_KERNEL_UNSUPPORTED", m_ast.spans[id],
+                          "'@kernel' functions forbid 'race' expressions");
+        }
+        if (m_scopeBlocks.empty()) {
+            m_diags.error("E_SEMA_RACE_OUTSIDE_SCOPE", m_ast.spans[id],
+                          "'race' expression must appear inside an enclosing 'scope' block",
+                          "wrap 'race { ... }' inside `scope |s| { ... }`");
+        } else if (!m_lambdaStack.empty()) {
+            const size_t enclosingDepth = m_scopeBlocks.back().scopeBlockDepth;
+            for (auto& lf : m_lambdaStack) {
+                if (enclosingDepth <= lf.creationScopeDepth) {
+                    lf.minScopeDepth = std::max(lf.minScopeDepth, enclosingDepth);
+                }
+            }
+        }
+        checkNeedsSatisfied({kCapTasks}, m_ast.spans[id], "race");
+        m_out.usesConcurrency = true;
+        m_out.usesAtomics = true;
+
+        const uint32_t s = m_ast.a[id];
+        const uint32_t c = m_ast.b[id];
+        if (c < 2) {
+            m_diags.error("E_SEMA_RACE_BRANCHES", m_ast.spans[id], "'race' requires at least 2 branches");
+        }
+
+        RaceExprInfo info;
+        const TypeId expectedHint = (expected != kErrorType && expected != kNeverType) ? expected : kErrorType;
+        TypeId inferredTy = kErrorType;
+        bool allNever = (c > 0);
+        std::vector<PinnedBorrow> racePins;
+
+        for (uint32_t i = 0; i < c; ++i) {
+            const NodeId branchNode = listItem(s, i);
+            NodeId rawBranch = branchNode;
+            while (rawBranch != kInvalidNode && m_ast.kinds[rawBranch] == NodeKind::MoveExpr) {
+                rawBranch = m_ast.a[rawBranch];
+            }
+            const bool isDirectLambda = (rawBranch != kInvalidNode && m_ast.kinds[rawBranch] == NodeKind::LambdaExpr);
+            if (!isDirectLambda) {
+                m_diags.error("E_SEMA_RACE_BRANCH_LAMBDA", m_ast.spans[branchNode],
+                              "'race' branch must be a direct `par || { ... }` or `par |r| { ... }` closure");
+                (void)checkExpr(branchNode, kErrorType);
+                allNever = false;
+                continue;
+            }
+            if ((m_ast.flags[rawBranch] & kFlagPar) == 0) {
+                m_diags.error("E_SEMA_TYPE_MISMATCH", m_ast.spans[rawBranch], "'race' branch requires a `par` closure",
+                              "prefix the branch closure with `par`");
+            }
+            std::vector<NodeId> pNodes;
+            for (uint32_t pi = 0; pi < m_ast.b[rawBranch]; ++pi) {
+                const NodeId item = listItem(m_ast.a[rawBranch], pi);
+                if (item != kInvalidNode && m_ast.kinds[item] == NodeKind::Param) {
+                    pNodes.push_back(item);
+                }
+            }
+            if (pNodes.size() > 1) {
+                m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[rawBranch],
+                              "'race' branch closure takes 0 or 1 parameters (optional 'ScopeHandle')");
+            } else if (pNodes.size() == 1 && (m_ast.flags[pNodes[0]] & (kFlagInout | kFlagMove)) != 0) {
+                m_diags.error("E_SEMA_TYPE_MISMATCH", m_ast.spans[pNodes[0]],
+                              "'race' branch scope handle parameter must be passed `in`, not `inout` or `move`");
+            }
+
+            FnTypeInfo hint;
+            hint.kind = ClosureKind::ParFnOnce;
+            if (pNodes.size() == 1) {
+                hint.paramTypes.push_back(kScopeHandleType);
+                hint.paramModes.push_back(ParamMode::In);
+            }
+            hint.retType = (inferredTy != kErrorType) ? inferredTy : expectedHint;
+
+            m_forbiddenCapStack.push_back(ForbiddenCapFrame{{kCapBlocking, kCapScratch, kCapRng},
+                                                            "E_SEMA_TASK_FORBIDDEN_CAP",
+                                                            "inside a 'race' branch",
+                                                            /*forbidMutUserCaps=*/true});
+            const bool savedAllowScopeParam = m_allowScopeHandleLambdaParam;
+            m_allowScopeHandleLambdaParam = (pNodes.size() == 1);
+            const TypeId fnTy = checkExpr(rawBranch, kErrorType, false, false, false, false, false, &hint);
+            m_allowScopeHandleLambdaParam = savedAllowScopeParam;
+            m_forbiddenCapStack.pop_back();
+
+            if (rawBranch != branchNode) {
+                setNode(branchNode, fnTy);
+            }
+            if (fnTy == kErrorType || fnTy == kNeverType || m_out.types.kindOf(fnTy) != TypeKind::FnType) {
+                allNever = false;
+                continue;
+            }
+            const FnTypeInfo fti = m_out.types.fnTypeInfo(fnTy);
+            for (CapId cid : fti.needsCaps) {
+                if (cid == kCapBlocking || cid == kCapScratch || cid == kCapRng
+                    || (cid < m_out.caps.size() && (!m_out.caps[cid].isPar || m_out.caps[cid].hasMutMethod))) {
+                    m_diags.error("E_SEMA_TASK_FORBIDDEN_CAP", m_ast.spans[branchNode],
+                                  "capability '" + m_out.caps[cid].nameStr + "' is forbidden inside a 'race' branch");
+                }
+            }
+            checkNeedsSatisfied(fti.needsCaps, m_ast.spans[branchNode], "race");
+            if (fti.errorType != kErrorType) {
+                m_diags.error("E_SEMA_RACE_FALLIBLE", m_ast.spans[rawBranch], "'race' branch cannot declare 'fails'",
+                              "handle errors inside the branch");
+            }
+            if (fti.retType != kNeverType) {
+                allNever = false;
+            }
+            if (fti.retType != kErrorType && fti.retType != kNeverType) {
+                if (inferredTy == kErrorType) {
+                    inferredTy = fti.retType;
+                    if (expectedHint != kErrorType && !typesCompatible(expectedHint, inferredTy)) {
+                        checkAssignable(expectedHint, inferredTy, m_ast.spans[rawBranch], "'race' branch return value");
+                    }
+                } else if (!typesCompatible(inferredTy, fti.retType)) {
+                    m_diags.error("E_SEMA_TYPE_MISMATCH", m_ast.spans[rawBranch],
+                                  "'race' branch return type '" + m_out.types.format(fti.retType, m_strings)
+                                      + "' does not match previous branch type '"
+                                      + m_out.types.format(inferredTy, m_strings) + "'");
+                }
+            }
+
+            uint32_t directLamId = std::numeric_limits<uint32_t>::max();
+            if (m_out.nodeTargetKinds[rawBranch] == TargetKind::Lambda) {
+                directLamId = m_out.nodeTargets[rawBranch];
+                std::vector<PinnedBorrow> branchAccesses;
+                auto addExpandedAccess = [&](uint32_t rootLid, uint32_t colIndex, bool isExcl, Span sp) {
+                    std::vector<std::tuple<uint32_t, uint32_t, bool>> worklist;
+                    std::set<std::tuple<uint32_t, uint32_t, bool>> seen;
+                    auto enqueue = [&](uint32_t lid, uint32_t col, bool excl) {
+                        if (lid != 0 && seen.insert({lid, col, excl}).second) {
+                            worklist.emplace_back(lid, col, excl);
+                        }
+                    };
+                    enqueue(rootLid, colIndex, isExcl);
+                    for (size_t wi = 0; wi < worklist.size(); ++wi) {
+                        const auto [curLid, curCol, curExcl] = worklist[wi];
+                        branchAccesses.push_back(PinnedBorrow{curLid, curCol, curExcl, sp});
+                        if (const auto bit = m_localBorrowOrigins.find(curLid); bit != m_localBorrowOrigins.end()) {
+                            for (const auto& bo : bit->second) {
+                                const uint32_t effCol =
+                                    (curCol == std::numeric_limits<uint32_t>::max()) ? bo.colIndex : curCol;
+                                enqueue(bo.ownerLocalId, effCol, curExcl || bo.isMut);
+                            }
+                        }
+                        if (const auto cit = m_localClosureCaptures.find(curLid); cit != m_localClosureCaptures.end()) {
+                            for (const auto& cc : cit->second) {
+                                const bool ccExcl =
+                                    curExcl || (cc.mode == CaptureMode::Inout || cc.mode == CaptureMode::Move);
+                                enqueue(cc.localId, std::numeric_limits<uint32_t>::max(), ccExcl);
+                            }
+                        }
+                    }
+                };
+                std::unordered_set<uint32_t> coveredLocals;
+                if (const auto pit = m_lambdaProjectedCaptures.find(directLamId);
+                    pit != m_lambdaProjectedCaptures.end()) {
+                    for (const auto& pc : pit->second) {
+                        const bool isExcl = (pc.mode == CaptureMode::Inout || pc.mode == CaptureMode::Move);
+                        addExpandedAccess(pc.localId, pc.colIndex, isExcl, pc.span);
+                        coveredLocals.insert(pc.localId);
+                    }
+                }
+                const auto& lam = m_out.lambdas[directLamId];
+                for (const auto& cap : lam.captures) {
+                    if (!coveredLocals.contains(cap.localId)) {
+                        const bool isExcl = (cap.mode == CaptureMode::Inout || cap.mode == CaptureMode::Move);
+                        addExpandedAccess(cap.localId, std::numeric_limits<uint32_t>::max(), isExcl,
+                                          m_ast.spans[rawBranch]);
+                    }
+                }
+                for (const auto& acc : branchAccesses) {
+                    for (const auto& pin : racePins) {
+                        if (pin.localId != acc.localId) {
+                            continue;
+                        }
+                        if (!pin.isInout && !acc.isInout) {
+                            continue;
+                        }
+                        if (pin.colIndex != std::numeric_limits<uint32_t>::max()
+                            && acc.colIndex != std::numeric_limits<uint32_t>::max() && pin.colIndex != acc.colIndex) {
+                            continue;
+                        }
+                        m_diags.error("E_SEMA_ALIAS_CONFLICT", acc.span,
+                                      "'race' branch capture of '"
+                                          + std::string(m_strings.view(m_out.locals[acc.localId].name))
+                                          + "' conflicts with another branch in the same 'race'");
+                        break;
+                    }
+                }
+                for (const auto& acc : branchAccesses) {
+                    racePins.push_back(acc);
+                }
+            }
+
+            info.branches.push_back(RaceBranchInfo{fnTy, rawBranch, directLamId, pNodes.size() == 1});
+        }
+
+        TypeId resTy = kErrorType;
+        if (c >= 2) {
+            if (allNever) {
+                resTy = kNeverType;
+            } else if (inferredTy != kErrorType) {
+                resTy = inferredTy;
+            } else if (expectedHint != kErrorType) {
+                resTy = expectedHint;
+            }
+        }
+        if (resTy != kErrorType && resTy != kNeverType
+            && (m_out.types.isView(resTy) || m_out.types.isLinear(resTy) || !m_out.types.isSend(resTy))) {
+            m_diags.error("E_SEMA_NOT_SEND", m_ast.spans[id],
+                          "'race' result type '" + m_out.types.format(resTy, m_strings)
+                              + "' must be a non-view, non-linear Send type");
+        }
+        info.resultType = resTy;
+        const auto raceIdx = static_cast<uint32_t>(m_out.raceExprs.size());
+        m_out.raceExprs.push_back(std::move(info));
+        setNode(id, resTy);
+        m_out.nodeTargets[id] = raceIdx;
+        return resTy;
     }
 
     TypeId checkTaskJoinCall(NodeId id, uint32_t s, uint32_t c, bool allowFallible)
@@ -14348,8 +14773,16 @@ private:
                 if (qname == "WeakLock" && mname == "new") {
                     return checkWeakLockNewCall(id, kErrorType, s, c, expected);
                 }
-                if (qname == "Scope" && mname == "spawn") {
-                    return checkScopeSpawnCall(id, s, c);
+                if (qname == "Scope") {
+                    if (mname == "spawn") {
+                        return checkScopeSpawnCall(id, s, c);
+                    }
+                    if (mname == "cancel") {
+                        return checkScopeCancelCall(id, s, c);
+                    }
+                    if (mname == "cancelled") {
+                        return checkScopeCancelledCall(id, s, c);
+                    }
                 }
                 if (qname == "Task" && mname == "join") {
                     return checkTaskJoinCall(id, s, c, allowFallible);

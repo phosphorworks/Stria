@@ -1,0 +1,306 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+module std/os/signals
+
+// Targets Linux x86-64 via std/os/linux.
+
+import std/os/errno as errno
+import std/os/linux as linux
+
+// Linux x86-64 signal numbers.
+pub const SIGHUP: i32 = 1
+pub const SIGINT: i32 = 2
+pub const SIGQUIT: i32 = 3
+pub const SIGILL: i32 = 4
+pub const SIGTRAP: i32 = 5
+pub const SIGABRT: i32 = 6
+pub const SIGBUS: i32 = 7
+pub const SIGFPE: i32 = 8
+pub const SIGKILL: i32 = 9
+pub const SIGUSR1: i32 = 10
+pub const SIGSEGV: i32 = 11
+pub const SIGUSR2: i32 = 12
+pub const SIGPIPE: i32 = 13
+pub const SIGALRM: i32 = 14
+pub const SIGTERM: i32 = 15
+pub const SIGCHLD: i32 = 17
+pub const SIGCONT: i32 = 18
+pub const SIGSTOP: i32 = 19
+pub const SIGTSTP: i32 = 20
+pub const SIGWINCH: i32 = 28
+
+// Async-signal-safe atomic flag for coordinating signal receipt across threads.
+pub struct SignalFlag {
+    raw: Atomic[u32],
+}
+
+// Non-blocking signalfd watcher owning a blocked signal mask and file descriptor.
+@flat
+pub struct SignalWatcher {
+    sfd: i32,
+    mask: u64,
+}
+
+// Creates a cleared SignalFlag.
+pub fn flag_new() -> SignalFlag {
+    SignalFlag.{ raw: Atomic.new(0u32) }
+}
+
+// Marks flag as set using release ordering.
+pub fn flag_set(in flag: SignalFlag) {
+    Atomic.store(flag.raw, 1u32, .release)
+}
+
+// Returns true when flag is currently set.
+pub fn flag_is_set(in flag: SignalFlag) -> bool {
+    Atomic.load(flag.raw, .acquire) != 0u32
+}
+
+// Atomically clears flag and returns its previous state.
+pub fn flag_take(in flag: SignalFlag) -> bool {
+    Atomic.swap(flag.raw, 0u32, .acq_rel) != 0u32
+}
+
+// Clears flag without returning its previous state.
+pub fn flag_clear(in flag: SignalFlag) {
+    Atomic.store(flag.raw, 0u32, .release)
+}
+
+// Converts signal number sig (1..=64) to its kernel sigset bit, or 0 if out of range.
+pub fn bit(sig: i32) -> u64 {
+    if (sig < 1) or (sig > 64) {
+        return 0u64
+    }
+    1u64 << u64.from(sig - 1)
+}
+
+// Returns the symbolic POSIX name of signal number sig.
+pub fn name(sig: i32) -> Str {
+    if sig == SIGHUP {
+        return "SIGHUP"
+    }
+    if sig == SIGINT {
+        return "SIGINT"
+    }
+    if sig == SIGQUIT {
+        return "SIGQUIT"
+    }
+    if sig == SIGILL {
+        return "SIGILL"
+    }
+    if sig == SIGTRAP {
+        return "SIGTRAP"
+    }
+    if sig == SIGABRT {
+        return "SIGABRT"
+    }
+    if sig == SIGBUS {
+        return "SIGBUS"
+    }
+    if sig == SIGFPE {
+        return "SIGFPE"
+    }
+    if sig == SIGKILL {
+        return "SIGKILL"
+    }
+    if sig == SIGUSR1 {
+        return "SIGUSR1"
+    }
+    if sig == SIGSEGV {
+        return "SIGSEGV"
+    }
+    if sig == SIGUSR2 {
+        return "SIGUSR2"
+    }
+    if sig == SIGPIPE {
+        return "SIGPIPE"
+    }
+    if sig == SIGALRM {
+        return "SIGALRM"
+    }
+    if sig == SIGTERM {
+        return "SIGTERM"
+    }
+    if sig == SIGCHLD {
+        return "SIGCHLD"
+    }
+    if sig == SIGCONT {
+        return "SIGCONT"
+    }
+    if sig == SIGSTOP {
+        return "SIGSTOP"
+    }
+    if sig == SIGTSTP {
+        return "SIGTSTP"
+    }
+    if sig == SIGWINCH {
+        return "SIGWINCH"
+    }
+    "SIGUNKNOWN"
+}
+
+// Returns the standard termination, reload, and window-resize signal bitmask.
+pub fn standard_mask() -> u64 {
+    bit(SIGHUP) | bit(SIGINT) | bit(SIGTERM) | bit(SIGWINCH)
+}
+
+// Blocks mask on the calling thread and opens a non-blocking signalfd watcher.
+pub fn watch(mask: u64) -> SignalWatcher fails i32 {
+    if mask == 0u64 {
+        fail errno.EINVAL
+    }
+    let brc = linux.rt_sigprocmask(linux.SIG_BLOCK, mask)
+    if brc < 0 {
+        fail errno.from_syscall(i64.from(brc))
+    }
+    let sfd = linux.signalfd4(-1, mask, linux.SFD_CLOEXEC | linux.SFD_NONBLOCK)
+    if sfd < 0 {
+        let _ = linux.rt_sigprocmask(linux.SIG_UNBLOCK, mask)
+        fail errno.from_syscall(i64.from(sfd))
+    }
+    SignalWatcher.{ sfd: sfd, mask: mask }
+}
+
+// Watches SIGHUP, SIGINT, SIGTERM, and SIGWINCH via signalfd.
+pub fn watch_standard() -> SignalWatcher fails i32 {
+    watch(standard_mask())?
+}
+
+// Reads one pending signal from w without blocking, or returns None when empty or inactive.
+pub fn poll_signal(inout w: SignalWatcher) -> Option[i32] {
+    if (w.mask == 0u64) or (w.sfd < 0) {
+        return Option.[i32].None
+    }
+    let sig = linux.read_signalfd_signo(w.sfd)
+    if sig > 0 {
+        return Option.[i32].Some(sig)
+    }
+    Option.[i32].None
+}
+
+// Drains all pending signals from w, sets flag when any arrive, and returns the drained count.
+pub fn drain_into(inout w: SignalWatcher, in flag: SignalFlag) -> i32 {
+    if (w.mask == 0u64) or (w.sfd < 0) {
+        return 0
+    }
+    var count: i32 = 0
+    loop {
+        match poll_signal(inout w) {
+            .Some(_) => {
+                flag_set(in flag)
+                count = count + 1
+            }
+            .None => {
+                break
+            }
+        }
+    }
+    count
+}
+
+// Closes w's signalfd and unblocks its signal mask when active.
+pub fn close(inout w: SignalWatcher) {
+    if (w.mask == 0u64) or (w.sfd < 0) {
+        w.sfd = -1
+        w.mask = 0u64
+        return
+    }
+    let sfd = w.sfd
+    let mask = w.mask
+    w.sfd = -1
+    w.mask = 0u64
+    let _ = linux.close(sfd)
+    let _ = linux.rt_sigprocmask(linux.SIG_UNBLOCK, mask)
+}
+
+// Closes w safely and re-raises sig against the current process.
+pub fn close_and_reraise(inout w: SignalWatcher, sig: i32) {
+    close(inout w)
+    if (sig >= 1) and (sig <= 64) {
+        let _ = linux.kill(linux.getpid(), sig)
+    }
+}
+
+test "signal flag bit name zero watcher and self-sent SIGHUP delivery" {
+    assert(bit(0) == 0u64)
+    assert(bit(-1) == 0u64)
+    assert(bit(65) == 0u64)
+    assert(bit(SIGHUP) == 1u64)
+    assert(bit(SIGINT) == 2u64)
+    assert(bit(SIGTERM) == (1u64 << 14u64))
+    assert((standard_mask() & bit(SIGHUP)) != 0u64)
+    assert((standard_mask() & bit(SIGINT)) != 0u64)
+    assert((standard_mask() & bit(SIGTERM)) != 0u64)
+    assert((standard_mask() & bit(SIGWINCH)) != 0u64)
+
+    assert(name(SIGHUP) == "SIGHUP")
+    assert(name(SIGINT) == "SIGINT")
+    assert(name(SIGTERM) == "SIGTERM")
+    assert(name(SIGWINCH) == "SIGWINCH")
+    assert(name(999) == "SIGUNKNOWN")
+
+    // SignalFlag updates across scoped worker threads.
+    let flag = flag_new()
+    assert(!flag_is_set(in flag))
+    scope |s| {
+        let t = Scope.spawn(inout s, par || {
+            flag_set(in flag)
+        })
+        Task.join(move t)
+    }
+    assert(flag_is_set(in flag))
+    assert(flag_take(in flag))
+    assert(!flag_is_set(in flag))
+    flag_set(in flag)
+    flag_clear(in flag)
+    assert(!flag_is_set(in flag))
+
+    // Zero-initialized SignalWatcher must never touch fd 0.
+    var zero_w = SignalWatcher.{ ..zeroed }
+    match poll_signal(inout zero_w) {
+        .Some(_) => assert(false),
+        .None => {},
+    }
+    assert(drain_into(inout zero_w, in flag) == 0)
+    assert(!flag_is_set(in flag))
+    close(inout zero_w)
+    assert(zero_w.sfd == -1)
+    assert(zero_w.mask == 0u64)
+
+    // Invalid empty mask fails with EINVAL.
+    var empty_rejected = false
+    let _ = (watch(0u64) catch |e| {
+        assert(e == errno.EINVAL)
+        empty_rejected = true
+        SignalWatcher.{ sfd: -1, mask: 0u64 }
+    })
+    assert(empty_rejected)
+
+    // Block SIGHUP, deliver to self, poll via poll_signal, then deliver again and drain_into.
+    var w = watch(bit(SIGHUP)) catch |_| {
+        assert(false)
+        SignalWatcher.{ sfd: -1, mask: 0u64 }
+    }
+    let pid = linux.getpid()
+    assert(linux.kill(pid, SIGHUP) == 0)
+    match poll_signal(inout w) {
+        .Some(sig) => assert(sig == SIGHUP),
+        .None => assert(false),
+    }
+    match poll_signal(inout w) {
+        .Some(_) => assert(false),
+        .None => {},
+    }
+
+    assert(linux.kill(pid, SIGHUP) == 0)
+    let drained = drain_into(inout w, in flag)
+    assert(drained >= 1)
+    assert(flag_take(in flag))
+    // Drain again before unblocking so no pending SIGHUP can terminate the test process.
+    let _ = drain_into(inout w, in flag)
+    flag_clear(in flag)
+    close(inout w)
+    assert(w.sfd == -1)
+    assert(w.mask == 0u64)
+}
