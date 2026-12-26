@@ -1,0 +1,2765 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+module emit_aarch64
+
+import ast
+import diag
+import intern
+import modules
+import obj_formats
+import sema
+import source
+import sys/os as os
+import token
+import types
+
+const X0: u8 = 0u8
+const X1: u8 = 1u8
+const X2: u8 = 2u8
+const X8: u8 = 8u8
+const X9: u8 = 9u8
+const X10: u8 = 10u8
+const X11: u8 = 11u8
+const X12: u8 = 12u8
+const X13: u8 = 13u8
+const X14: u8 = 14u8
+const X15: u8 = 15u8
+const X16: u8 = 16u8
+const X17: u8 = 17u8
+const FP: u8 = 29u8
+const LR: u8 = 30u8
+const SP: u8 = 31u8
+const XZR: u8 = 31u8
+
+const V0: u8 = 0u8
+const V1: u8 = 1u8
+const V2: u8 = 2u8
+
+const COND_EQ: u8 = 0x0u8
+const COND_NE: u8 = 0x1u8
+const COND_CS: u8 = 0x2u8
+const COND_CC: u8 = 0x3u8
+const COND_VS: u8 = 0x6u8
+const COND_VC: u8 = 0x7u8
+const COND_HI: u8 = 0x8u8
+const COND_LS: u8 = 0x9u8
+const COND_GE: u8 = 0xAu8
+const COND_LT: u8 = 0xBu8
+const COND_GT: u8 = 0xCu8
+const COND_LE: u8 = 0xDu8
+
+const INVALID_POS: u32 = 0xFFFFFFFFu32
+const BR_B26: u8 = 0u8
+const BR_BL26: u8 = 1u8
+const BR_BCOND19: u8 = 2u8
+const BR_CBZ19: u8 = 3u8
+const BR_CBNZ19: u8 = 4u8
+
+@flat
+struct ArmBranchFixup {
+    insn_offset: u32,
+    label_id: u32,
+    kind: u8,
+}
+
+@flat
+struct LoopTarget {
+    label: u32,
+    break_lbl: u32,
+    cont_lbl: u32,
+    pushed_bytes: u32,
+}
+
+struct Aarch64Emitter {
+    bytes: Vec[u8],
+    labels: Vec[u32],
+    branch_fixups: Vec[ArmBranchFixup],
+    rodata_fixups: Vec[obj_formats.Arm64RodataFixup],
+    rodata: Vec[u8],
+    fn_labels: Vec[u32],
+    local_offs: Vec[u32],
+    local_is_ptr: Vec[u8],
+    expr_slots: Vec[u32],
+    frame_bytes: u32,
+    pushed_bytes: u32,
+    epilogue_lbl: u32,
+    sret_slot: u32,
+    has_sret: bool,
+    is_entry_main: bool,
+    allow_linux_syscalls: bool,
+    cur_ret_ty: u32,
+    loops: Vec[LoopTarget],
+    has_encode_error: bool,
+    failed: bool,
+}
+
+fn align_up_u32(v: u32, a: u32) -> u32 {
+    if a <= 1u32 { return v }
+    let rem = v % a
+    if rem == 0u32 { v } else { v + (a - rem) }
+}
+
+fn emit32(inout em: Aarch64Emitter, insn: u32) needs Alloc {
+    Vec.push(inout em.bytes, u8.trunc(insn & 0xFFu32))
+    Vec.push(inout em.bytes, u8.trunc((insn >> 8u32) & 0xFFu32))
+    Vec.push(inout em.bytes, u8.trunc((insn >> 16u32) & 0xFFu32))
+    Vec.push(inout em.bytes, u8.trunc((insn >> 24u32) & 0xFFu32))
+}
+
+fn read32(in em: Aarch64Emitter, off: u32) -> u32 {
+    let i = usize.from(off)
+    u32.from(em.bytes[i]) |
+    (u32.from(em.bytes[i + 1usize]) << 8u32) |
+    (u32.from(em.bytes[i + 2usize]) << 16u32) |
+    (u32.from(em.bytes[i + 3usize]) << 24u32)
+}
+
+fn patch32(inout em: Aarch64Emitter, off: u32, insn: u32) {
+    let i = usize.from(off)
+    em.bytes[i] = u8.trunc(insn & 0xFFu32)
+    em.bytes[i + 1usize] = u8.trunc((insn >> 8u32) & 0xFFu32)
+    em.bytes[i + 2usize] = u8.trunc((insn >> 16u32) & 0xFFu32)
+    em.bytes[i + 3usize] = u8.trunc((insn >> 24u32) & 0xFFu32)
+}
+
+fn pos(in em: Aarch64Emitter) -> u32 {
+    u32.trunc(Vec.len(em.bytes))
+}
+
+fn new_label(inout em: Aarch64Emitter) -> u32 needs Alloc {
+    let id = u32.trunc(Vec.len(em.labels))
+    Vec.push(inout em.labels, INVALID_POS)
+    id
+}
+
+fn bind_label(inout em: Aarch64Emitter, lbl: u32) {
+    let idx = usize.from(lbl)
+    if idx < Vec.len(em.labels) {
+        em.labels[idx] = pos(em)
+    }
+}
+
+fn a64_add_reg(inout em: Aarch64Emitter, rd: u8, rn: u8, rm: u8, is64: bool) needs Alloc {
+    let base: u32 = if is64 { 0x8B000000u32 } else { 0x0B000000u32 }
+    emit32(inout em, base | (u32.from(rm) << 16u32) | (u32.from(rn) << 5u32) | u32.from(rd))
+}
+
+fn a64_adds_reg(inout em: Aarch64Emitter, rd: u8, rn: u8, rm: u8, is64: bool) needs Alloc {
+    let base: u32 = if is64 { 0xAB000000u32 } else { 0x2B000000u32 }
+    emit32(inout em, base | (u32.from(rm) << 16u32) | (u32.from(rn) << 5u32) | u32.from(rd))
+}
+
+fn a64_add_imm12(inout em: Aarch64Emitter, rd: u8, rn: u8, imm12: u16, is64: bool) needs Alloc {
+    if imm12 > 4095u16 {
+        em.has_encode_error = true
+        return
+    }
+    let base: u32 = if is64 { 0x91000000u32 } else { 0x11000000u32 }
+    emit32(inout em, base | (u32.from(imm12 & 0xFFFu16) << 10u32) | (u32.from(rn) << 5u32) | u32.from(rd))
+}
+
+fn a64_sub_reg(inout em: Aarch64Emitter, rd: u8, rn: u8, rm: u8, is64: bool) needs Alloc {
+    let base: u32 = if is64 { 0xCB000000u32 } else { 0x4B000000u32 }
+    emit32(inout em, base | (u32.from(rm) << 16u32) | (u32.from(rn) << 5u32) | u32.from(rd))
+}
+
+fn a64_subs_reg(inout em: Aarch64Emitter, rd: u8, rn: u8, rm: u8, is64: bool) needs Alloc {
+    let base: u32 = if is64 { 0xEB000000u32 } else { 0x6B000000u32 }
+    emit32(inout em, base | (u32.from(rm) << 16u32) | (u32.from(rn) << 5u32) | u32.from(rd))
+}
+
+fn a64_smull(inout em: Aarch64Emitter, rd: u8, rn: u8, rm: u8) needs Alloc {
+    emit32(inout em, 0x9B207C00u32 | (u32.from(rm) << 16u32) | (u32.from(rn) << 5u32) | u32.from(rd))
+}
+
+fn a64_umull(inout em: Aarch64Emitter, rd: u8, rn: u8, rm: u8) needs Alloc {
+    emit32(inout em, 0x9BA07C00u32 | (u32.from(rm) << 16u32) | (u32.from(rn) << 5u32) | u32.from(rd))
+}
+
+fn a64_smulh(inout em: Aarch64Emitter, rd: u8, rn: u8, rm: u8) needs Alloc {
+    emit32(inout em, 0x9B407C00u32 | (u32.from(rm) << 16u32) | (u32.from(rn) << 5u32) | u32.from(rd))
+}
+
+fn a64_umulh(inout em: Aarch64Emitter, rd: u8, rn: u8, rm: u8) needs Alloc {
+    emit32(inout em, 0x9BC07C00u32 | (u32.from(rm) << 16u32) | (u32.from(rn) << 5u32) | u32.from(rd))
+}
+
+fn a64_asr_imm63(inout em: Aarch64Emitter, rd: u8, rn: u8) needs Alloc {
+    emit32(inout em, 0x937FFC00u32 | (u32.from(rn) << 5u32) | u32.from(rd))
+}
+
+fn a64_lsr_imm32(inout em: Aarch64Emitter, rd: u8, rn: u8) needs Alloc {
+    emit32(inout em, 0xD360FC00u32 | (u32.from(rn) << 5u32) | u32.from(rd))
+}
+
+fn a64_csel(inout em: Aarch64Emitter, rd: u8, rn: u8, rm: u8, cond: u8, is64: bool) needs Alloc {
+    let base: u32 = if is64 { 0x9A800000u32 } else { 0x1A800000u32 }
+    emit32(inout em, base | (u32.from(rm) << 16u32) | (u32.from(cond & 0xFu8) << 12u32) | (u32.from(rn) << 5u32) | u32.from(rd))
+}
+
+fn a64_sub_imm12(inout em: Aarch64Emitter, rd: u8, rn: u8, imm12: u16, is64: bool) needs Alloc {
+    if imm12 > 4095u16 {
+        em.has_encode_error = true
+        return
+    }
+    let base: u32 = if is64 { 0xD1000000u32 } else { 0x51000000u32 }
+    emit32(inout em, base | (u32.from(imm12 & 0xFFFu16) << 10u32) | (u32.from(rn) << 5u32) | u32.from(rd))
+}
+
+fn a64_mul_reg(inout em: Aarch64Emitter, rd: u8, rn: u8, rm: u8, is64: bool) needs Alloc {
+    let base: u32 = if is64 { 0x9B007C00u32 } else { 0x1B007C00u32 }
+    emit32(inout em, base | (u32.from(rm) << 16u32) | (u32.from(rn) << 5u32) | u32.from(rd))
+}
+
+fn a64_msub_reg(inout em: Aarch64Emitter, rd: u8, rn: u8, rm: u8, ra: u8, is64: bool) needs Alloc {
+    let base: u32 = if is64 { 0x9B008000u32 } else { 0x1B008000u32 }
+    emit32(inout em, base | (u32.from(rm) << 16u32) | (u32.from(ra) << 10u32) | (u32.from(rn) << 5u32) | u32.from(rd))
+}
+
+fn a64_sdiv_reg(inout em: Aarch64Emitter, rd: u8, rn: u8, rm: u8, is64: bool) needs Alloc {
+    let base: u32 = if is64 { 0x9AC00C00u32 } else { 0x1AC00C00u32 }
+    emit32(inout em, base | (u32.from(rm) << 16u32) | (u32.from(rn) << 5u32) | u32.from(rd))
+}
+
+fn a64_udiv_reg(inout em: Aarch64Emitter, rd: u8, rn: u8, rm: u8, is64: bool) needs Alloc {
+    let base: u32 = if is64 { 0x9AC00800u32 } else { 0x1AC00800u32 }
+    emit32(inout em, base | (u32.from(rm) << 16u32) | (u32.from(rn) << 5u32) | u32.from(rd))
+}
+
+fn a64_and_reg(inout em: Aarch64Emitter, rd: u8, rn: u8, rm: u8, is64: bool) needs Alloc {
+    let base: u32 = if is64 { 0x8A000000u32 } else { 0x0A000000u32 }
+    emit32(inout em, base | (u32.from(rm) << 16u32) | (u32.from(rn) << 5u32) | u32.from(rd))
+}
+
+fn a64_orr_reg(inout em: Aarch64Emitter, rd: u8, rn: u8, rm: u8, is64: bool) needs Alloc {
+    let base: u32 = if is64 { 0xAA000000u32 } else { 0x2A000000u32 }
+    emit32(inout em, base | (u32.from(rm) << 16u32) | (u32.from(rn) << 5u32) | u32.from(rd))
+}
+
+fn a64_eor_reg(inout em: Aarch64Emitter, rd: u8, rn: u8, rm: u8, is64: bool) needs Alloc {
+    let base: u32 = if is64 { 0xCA000000u32 } else { 0x4A000000u32 }
+    emit32(inout em, base | (u32.from(rm) << 16u32) | (u32.from(rn) << 5u32) | u32.from(rd))
+}
+
+fn a64_mvn_reg(inout em: Aarch64Emitter, rd: u8, rm: u8, is64: bool) needs Alloc {
+    let base: u32 = if is64 { 0xAA2003E0u32 } else { 0x2A2003E0u32 }
+    emit32(inout em, base | (u32.from(rm) << 16u32) | u32.from(rd))
+}
+
+fn a64_lsl_reg(inout em: Aarch64Emitter, rd: u8, rn: u8, rm: u8, is64: bool) needs Alloc {
+    let base: u32 = if is64 { 0x9AC02000u32 } else { 0x1AC02000u32 }
+    emit32(inout em, base | (u32.from(rm) << 16u32) | (u32.from(rn) << 5u32) | u32.from(rd))
+}
+
+fn a64_lsr_reg(inout em: Aarch64Emitter, rd: u8, rn: u8, rm: u8, is64: bool) needs Alloc {
+    let base: u32 = if is64 { 0x9AC02400u32 } else { 0x1AC02400u32 }
+    emit32(inout em, base | (u32.from(rm) << 16u32) | (u32.from(rn) << 5u32) | u32.from(rd))
+}
+
+fn a64_asr_reg(inout em: Aarch64Emitter, rd: u8, rn: u8, rm: u8, is64: bool) needs Alloc {
+    let base: u32 = if is64 { 0x9AC02800u32 } else { 0x1AC02800u32 }
+    emit32(inout em, base | (u32.from(rm) << 16u32) | (u32.from(rn) << 5u32) | u32.from(rd))
+}
+
+fn a64_cmp_reg(inout em: Aarch64Emitter, rn: u8, rm: u8, is64: bool) needs Alloc {
+    let base: u32 = if is64 { 0xEB00001Fu32 } else { 0x6B00001Fu32 }
+    emit32(inout em, base | (u32.from(rm) << 16u32) | (u32.from(rn) << 5u32))
+}
+
+fn a64_cmp_imm12(inout em: Aarch64Emitter, rn: u8, imm12: u16, is64: bool) needs Alloc {
+    if imm12 > 4095u16 {
+        em.has_encode_error = true
+        return
+    }
+    let base: u32 = if is64 { 0xF100001Fu32 } else { 0x7100001Fu32 }
+    emit32(inout em, base | (u32.from(imm12 & 0xFFFu16) << 10u32) | (u32.from(rn) << 5u32))
+}
+
+fn a64_cset(inout em: Aarch64Emitter, rd: u8, cond: u8) needs Alloc {
+    let inv = u32.from(cond ^ 1u8) & 0xFu32
+    emit32(inout em, 0x1A9F07E0u32 | (inv << 12u32) | u32.from(rd))
+}
+
+fn a64_mov_reg(inout em: Aarch64Emitter, rd: u8, rm: u8, is64: bool) needs Alloc {
+    if (rd == SP) or (rm == SP) {
+        a64_add_imm12(inout em, rd, rm, 0u16, true)
+    } else {
+        a64_orr_reg(inout em, rd, XZR, rm, is64)
+    }
+}
+
+fn a64_sxtw(inout em: Aarch64Emitter, rd: u8, rn: u8) needs Alloc {
+    emit32(inout em, 0x93407C00u32 | (u32.from(rn) << 5u32) | u32.from(rd))
+}
+
+fn a64_sxtb(inout em: Aarch64Emitter, rd: u8, rn: u8) needs Alloc {
+    emit32(inout em, 0x93401C00u32 | (u32.from(rn) << 5u32) | u32.from(rd))
+}
+
+fn a64_sxth(inout em: Aarch64Emitter, rd: u8, rn: u8) needs Alloc {
+    emit32(inout em, 0x93403C00u32 | (u32.from(rn) << 5u32) | u32.from(rd))
+}
+
+fn a64_uxtb(inout em: Aarch64Emitter, rd: u8, rn: u8) needs Alloc {
+    emit32(inout em, 0x53001C00u32 | (u32.from(rn) << 5u32) | u32.from(rd))
+}
+
+fn a64_uxth(inout em: Aarch64Emitter, rd: u8, rn: u8) needs Alloc {
+    emit32(inout em, 0x53003C00u32 | (u32.from(rn) << 5u32) | u32.from(rd))
+}
+
+fn a64_movz(inout em: Aarch64Emitter, rd: u8, imm16: u16, hw: u8, is64: bool) needs Alloc {
+    let base: u32 = if is64 { 0xD2800000u32 } else { 0x52800000u32 }
+    emit32(inout em, base | (u32.from(hw & 3u8) << 21u32) | (u32.from(imm16) << 5u32) | u32.from(rd))
+}
+
+fn a64_movk(inout em: Aarch64Emitter, rd: u8, imm16: u16, hw: u8, is64: bool) needs Alloc {
+    let base: u32 = if is64 { 0xF2800000u32 } else { 0x72800000u32 }
+    emit32(inout em, base | (u32.from(hw & 3u8) << 21u32) | (u32.from(imm16) << 5u32) | u32.from(rd))
+}
+
+fn a64_mov_imm64(inout em: Aarch64Emitter, rd: u8, val: u64) needs Alloc {
+    a64_movz(inout em, rd, u16.trunc(val & 0xFFFFu64), 0u8, true)
+    let p1 = u16.trunc((val >> 16u64) & 0xFFFFu64)
+    if p1 != 0u16 { a64_movk(inout em, rd, p1, 1u8, true) }
+    let p2 = u16.trunc((val >> 32u64) & 0xFFFFu64)
+    if p2 != 0u16 { a64_movk(inout em, rd, p2, 2u8, true) }
+    let p3 = u16.trunc((val >> 48u64) & 0xFFFFu64)
+    if p3 != 0u16 { a64_movk(inout em, rd, p3, 3u8, true) }
+}
+
+fn a64_adrp_add_rodata(inout em: Aarch64Emitter, rd: u8, ro_off: u32) needs Alloc {
+    let adrp_off = pos(em)
+    emit32(inout em, 0x90000000u32 | u32.from(rd))
+    let add_off = pos(em)
+    a64_add_imm12(inout em, rd, rd, 0u16, true)
+    Vec.push(inout em.rodata_fixups, obj_formats.Arm64RodataFixup.{ adrp_offset: adrp_off, add_offset: add_off, rodata_offset: ro_off })
+}
+
+fn a64_b(inout em: Aarch64Emitter, lbl: u32) needs Alloc {
+    let off = pos(em)
+    Vec.push(inout em.branch_fixups, ArmBranchFixup.{ insn_offset: off, label_id: lbl, kind: BR_B26 })
+    emit32(inout em, 0x14000000u32)
+}
+
+fn a64_bl(inout em: Aarch64Emitter, lbl: u32) needs Alloc {
+    let off = pos(em)
+    Vec.push(inout em.branch_fixups, ArmBranchFixup.{ insn_offset: off, label_id: lbl, kind: BR_BL26 })
+    emit32(inout em, 0x94000000u32)
+}
+
+fn a64_bcond(inout em: Aarch64Emitter, cond: u8, lbl: u32) needs Alloc {
+    let off = pos(em)
+    Vec.push(inout em.branch_fixups, ArmBranchFixup.{ insn_offset: off, label_id: lbl, kind: BR_BCOND19 })
+    emit32(inout em, 0x54000000u32 | u32.from(cond & 0xFu8))
+}
+
+fn a64_cbz(inout em: Aarch64Emitter, rt: u8, lbl: u32, is64: bool) needs Alloc {
+    let off = pos(em)
+    Vec.push(inout em.branch_fixups, ArmBranchFixup.{ insn_offset: off, label_id: lbl, kind: BR_CBZ19 })
+    let base: u32 = if is64 { 0xB4000000u32 } else { 0x34000000u32 }
+    emit32(inout em, base | u32.from(rt))
+}
+
+fn a64_cbnz(inout em: Aarch64Emitter, rt: u8, lbl: u32, is64: bool) needs Alloc {
+    let off = pos(em)
+    Vec.push(inout em.branch_fixups, ArmBranchFixup.{ insn_offset: off, label_id: lbl, kind: BR_CBNZ19 })
+    let base: u32 = if is64 { 0xB5000000u32 } else { 0x35000000u32 }
+    emit32(inout em, base | u32.from(rt))
+}
+
+fn a64_ret(inout em: Aarch64Emitter) needs Alloc {
+    emit32(inout em, 0xD65F03C0u32)
+}
+
+fn a64_svc0(inout em: Aarch64Emitter) needs Alloc {
+    emit32(inout em, 0xD4000001u32)
+}
+
+fn a64_brk0(inout em: Aarch64Emitter) needs Alloc {
+    emit32(inout em, 0xD4200000u32)
+}
+
+fn a64_stp_pre(inout em: Aarch64Emitter, rt1: u8, rt2: u8, rn: u8, byte_off: i32) needs Alloc {
+    if ((byte_off & 7) != 0) or (byte_off < -512) or (byte_off > 504) {
+        em.has_encode_error = true
+        return
+    }
+    let imm7 = bitcast.[u32](byte_off / 8) & 0x7Fu32
+    emit32(inout em, 0xA9800000u32 | (imm7 << 15u32) | (u32.from(rt2) << 10u32) | (u32.from(rn) << 5u32) | u32.from(rt1))
+}
+
+fn a64_ldp_post(inout em: Aarch64Emitter, rt1: u8, rt2: u8, rn: u8, byte_off: i32) needs Alloc {
+    if ((byte_off & 7) != 0) or (byte_off < -512) or (byte_off > 504) {
+        em.has_encode_error = true
+        return
+    }
+    let imm7 = bitcast.[u32](byte_off / 8) & 0x7Fu32
+    emit32(inout em, 0xA8C00000u32 | (imm7 << 15u32) | (u32.from(rt2) << 10u32) | (u32.from(rn) << 5u32) | u32.from(rt1))
+}
+
+fn a64_ldr64(inout em: Aarch64Emitter, rt: u8, rn: u8, off: u32) needs Alloc {
+    if ((off & 7u32) != 0u32) or ((off >> 3u32) > 4095u32) {
+        em.has_encode_error = true
+        return
+    }
+    emit32(inout em, 0xF9400000u32 | (((off >> 3u32) & 0xFFFu32) << 10u32) | (u32.from(rn) << 5u32) | u32.from(rt))
+}
+
+fn a64_str64(inout em: Aarch64Emitter, rt: u8, rn: u8, off: u32) needs Alloc {
+    if ((off & 7u32) != 0u32) or ((off >> 3u32) > 4095u32) {
+        em.has_encode_error = true
+        return
+    }
+    emit32(inout em, 0xF9000000u32 | (((off >> 3u32) & 0xFFFu32) << 10u32) | (u32.from(rn) << 5u32) | u32.from(rt))
+}
+
+fn a64_ldr32(inout em: Aarch64Emitter, rt: u8, rn: u8, off: u32) needs Alloc {
+    if ((off & 3u32) != 0u32) or ((off >> 2u32) > 4095u32) {
+        em.has_encode_error = true
+        return
+    }
+    emit32(inout em, 0xB9400000u32 | (((off >> 2u32) & 0xFFFu32) << 10u32) | (u32.from(rn) << 5u32) | u32.from(rt))
+}
+
+fn a64_str32(inout em: Aarch64Emitter, rt: u8, rn: u8, off: u32) needs Alloc {
+    if ((off & 3u32) != 0u32) or ((off >> 2u32) > 4095u32) {
+        em.has_encode_error = true
+        return
+    }
+    emit32(inout em, 0xB9000000u32 | (((off >> 2u32) & 0xFFFu32) << 10u32) | (u32.from(rn) << 5u32) | u32.from(rt))
+}
+
+fn a64_ldr16(inout em: Aarch64Emitter, rt: u8, rn: u8, off: u32) needs Alloc {
+    if ((off & 1u32) != 0u32) or ((off >> 1u32) > 4095u32) {
+        em.has_encode_error = true
+        return
+    }
+    emit32(inout em, 0x79400000u32 | (((off >> 1u32) & 0xFFFu32) << 10u32) | (u32.from(rn) << 5u32) | u32.from(rt))
+}
+
+fn a64_str16(inout em: Aarch64Emitter, rt: u8, rn: u8, off: u32) needs Alloc {
+    if ((off & 1u32) != 0u32) or ((off >> 1u32) > 4095u32) {
+        em.has_encode_error = true
+        return
+    }
+    emit32(inout em, 0x79000000u32 | (((off >> 1u32) & 0xFFFu32) << 10u32) | (u32.from(rn) << 5u32) | u32.from(rt))
+}
+
+fn a64_ldr8(inout em: Aarch64Emitter, rt: u8, rn: u8, off: u32) needs Alloc {
+    if off > 4095u32 {
+        em.has_encode_error = true
+        return
+    }
+    emit32(inout em, 0x39400000u32 | ((off & 0xFFFu32) << 10u32) | (u32.from(rn) << 5u32) | u32.from(rt))
+}
+
+fn a64_str8(inout em: Aarch64Emitter, rt: u8, rn: u8, off: u32) needs Alloc {
+    if off > 4095u32 {
+        em.has_encode_error = true
+        return
+    }
+    emit32(inout em, 0x39000000u32 | ((off & 0xFFFu32) << 10u32) | (u32.from(rn) << 5u32) | u32.from(rt))
+}
+
+fn a64_ldr_s(inout em: Aarch64Emitter, vt: u8, rn: u8, off: u32) needs Alloc {
+    if ((off & 3u32) != 0u32) or ((off >> 2u32) > 4095u32) {
+        em.has_encode_error = true
+        return
+    }
+    emit32(inout em, 0xBD400000u32 | (((off >> 2u32) & 0xFFFu32) << 10u32) | (u32.from(rn) << 5u32) | u32.from(vt))
+}
+
+fn a64_str_s(inout em: Aarch64Emitter, vt: u8, rn: u8, off: u32) needs Alloc {
+    if ((off & 3u32) != 0u32) or ((off >> 2u32) > 4095u32) {
+        em.has_encode_error = true
+        return
+    }
+    emit32(inout em, 0xBD000000u32 | (((off >> 2u32) & 0xFFFu32) << 10u32) | (u32.from(rn) << 5u32) | u32.from(vt))
+}
+
+fn a64_ldr_d(inout em: Aarch64Emitter, vt: u8, rn: u8, off: u32) needs Alloc {
+    if ((off & 7u32) != 0u32) or ((off >> 3u32) > 4095u32) {
+        em.has_encode_error = true
+        return
+    }
+    emit32(inout em, 0xFD400000u32 | (((off >> 3u32) & 0xFFFu32) << 10u32) | (u32.from(rn) << 5u32) | u32.from(vt))
+}
+
+fn a64_str_d(inout em: Aarch64Emitter, vt: u8, rn: u8, off: u32) needs Alloc {
+    if ((off & 7u32) != 0u32) or ((off >> 3u32) > 4095u32) {
+        em.has_encode_error = true
+        return
+    }
+    emit32(inout em, 0xFD000000u32 | (((off >> 3u32) & 0xFFFu32) << 10u32) | (u32.from(rn) << 5u32) | u32.from(vt))
+}
+
+fn a64_ldr_q(inout em: Aarch64Emitter, vt: u8, rn: u8, off: u32) needs Alloc {
+    if ((off & 15u32) != 0u32) or ((off >> 4u32) > 4095u32) {
+        em.has_encode_error = true
+        return
+    }
+    emit32(inout em, 0x3DC00000u32 | (((off >> 4u32) & 0xFFFu32) << 10u32) | (u32.from(rn) << 5u32) | u32.from(vt))
+}
+
+fn a64_str_q(inout em: Aarch64Emitter, vt: u8, rn: u8, off: u32) needs Alloc {
+    if ((off & 15u32) != 0u32) or ((off >> 4u32) > 4095u32) {
+        em.has_encode_error = true
+        return
+    }
+    emit32(inout em, 0x3D800000u32 | (((off >> 4u32) & 0xFFFu32) << 10u32) | (u32.from(rn) << 5u32) | u32.from(vt))
+}
+
+fn a64_fp_bin(inout em: Aarch64Emitter, base: u32, vd: u8, vn: u8, vm: u8, is64: bool) needs Alloc {
+    let tbit: u32 = if is64 { 1u32 << 22u32 } else { 0u32 }
+    emit32(inout em, base | tbit | (u32.from(vm) << 16u32) | (u32.from(vn) << 5u32) | u32.from(vd))
+}
+
+fn a64_fneg(inout em: Aarch64Emitter, vd: u8, vn: u8, is64: bool) needs Alloc {
+    let tbit: u32 = if is64 { 1u32 << 22u32 } else { 0u32 }
+    emit32(inout em, 0x1E214000u32 | tbit | (u32.from(vn) << 5u32) | u32.from(vd))
+}
+
+fn a64_fcmp(inout em: Aarch64Emitter, vn: u8, vm: u8, is64: bool) needs Alloc {
+    let tbit: u32 = if is64 { 1u32 << 22u32 } else { 0u32 }
+    emit32(inout em, 0x1E202000u32 | tbit | (u32.from(vm) << 16u32) | (u32.from(vn) << 5u32))
+}
+
+fn a64_fmov_to_s(inout em: Aarch64Emitter, vd: u8, rn: u8) needs Alloc {
+    emit32(inout em, 0x1E270000u32 | (u32.from(rn) << 5u32) | u32.from(vd))
+}
+
+fn a64_fmov_to_d(inout em: Aarch64Emitter, vd: u8, rn: u8) needs Alloc {
+    emit32(inout em, 0x9E670000u32 | (u32.from(rn) << 5u32) | u32.from(vd))
+}
+
+fn a64_fmov_from_s(inout em: Aarch64Emitter, rd: u8, vn: u8) needs Alloc {
+    emit32(inout em, 0x1E260000u32 | (u32.from(vn) << 5u32) | u32.from(rd))
+}
+
+fn a64_fmov_from_d(inout em: Aarch64Emitter, rd: u8, vn: u8) needs Alloc {
+    emit32(inout em, 0x9E660000u32 | (u32.from(vn) << 5u32) | u32.from(rd))
+}
+
+fn a64_scvtf(inout em: Aarch64Emitter, vd: u8, rn: u8, gp64: bool, fp64: bool) needs Alloc {
+    let sf: u32 = if gp64 { 1u32 << 31u32 } else { 0u32 }
+    let tb: u32 = if fp64 { 1u32 << 22u32 } else { 0u32 }
+    emit32(inout em, 0x1E220000u32 | sf | tb | (u32.from(rn) << 5u32) | u32.from(vd))
+}
+
+fn a64_ucvtf(inout em: Aarch64Emitter, vd: u8, rn: u8, gp64: bool, fp64: bool) needs Alloc {
+    let sf: u32 = if gp64 { 1u32 << 31u32 } else { 0u32 }
+    let tb: u32 = if fp64 { 1u32 << 22u32 } else { 0u32 }
+    emit32(inout em, 0x1E230000u32 | sf | tb | (u32.from(rn) << 5u32) | u32.from(vd))
+}
+
+fn a64_fcvtzs(inout em: Aarch64Emitter, rd: u8, vn: u8, gp64: bool, fp64: bool) needs Alloc {
+    let sf: u32 = if gp64 { 1u32 << 31u32 } else { 0u32 }
+    let tb: u32 = if fp64 { 1u32 << 22u32 } else { 0u32 }
+    emit32(inout em, 0x1E380000u32 | sf | tb | (u32.from(vn) << 5u32) | u32.from(rd))
+}
+
+fn a64_fcvtzu(inout em: Aarch64Emitter, rd: u8, vn: u8, gp64: bool, fp64: bool) needs Alloc {
+    let sf: u32 = if gp64 { 1u32 << 31u32 } else { 0u32 }
+    let tb: u32 = if fp64 { 1u32 << 22u32 } else { 0u32 }
+    emit32(inout em, 0x1E390000u32 | sf | tb | (u32.from(vn) << 5u32) | u32.from(rd))
+}
+
+fn a64_neon_bin(inout em: Aarch64Emitter, base: u32, vd: u8, vn: u8, vm: u8) needs Alloc {
+    emit32(inout em, base | (u32.from(vm) << 16u32) | (u32.from(vn) << 5u32) | u32.from(vd))
+}
+
+fn push_gp(inout em: Aarch64Emitter, rt: u8) needs Alloc {
+    a64_sub_imm12(inout em, SP, SP, 16u16, true)
+    a64_str64(inout em, rt, SP, 0u32)
+    em.pushed_bytes = em.pushed_bytes + 16u32
+}
+
+fn pop_gp(inout em: Aarch64Emitter, rt: u8) needs Alloc {
+    a64_ldr64(inout em, rt, SP, 0u32)
+    a64_add_imm12(inout em, SP, SP, 16u16, true)
+    if em.pushed_bytes >= 16u32 { em.pushed_bytes = em.pushed_bytes - 16u32 }
+}
+
+fn push_q(inout em: Aarch64Emitter, vt: u8) needs Alloc {
+    a64_sub_imm12(inout em, SP, SP, 16u16, true)
+    a64_str_q(inout em, vt, SP, 0u32)
+    em.pushed_bytes = em.pushed_bytes + 16u32
+}
+
+fn pop_q(inout em: Aarch64Emitter, vt: u8) needs Alloc {
+    a64_ldr_q(inout em, vt, SP, 0u32)
+    a64_add_imm12(inout em, SP, SP, 16u16, true)
+    if em.pushed_bytes >= 16u32 { em.pushed_bytes = em.pushed_bytes - 16u32 }
+}
+
+fn sub_sp(inout em: Aarch64Emitter, amount: u32) needs Alloc {
+    var rem = amount
+    loop {
+        if rem == 0u32 { break }
+        let step: u32 = if rem > 4080u32 { 4080u32 } else { rem }
+        a64_sub_imm12(inout em, SP, SP, u16.trunc(step), true)
+        rem = rem - step
+    }
+}
+
+fn add_sp(inout em: Aarch64Emitter, amount: u32) needs Alloc {
+    var rem = amount
+    loop {
+        if rem == 0u32 { break }
+        let step: u32 = if rem > 4080u32 { 4080u32 } else { rem }
+        a64_add_imm12(inout em, SP, SP, u16.trunc(step), true)
+        rem = rem - step
+    }
+}
+
+fn compute_fp_addr(inout em: Aarch64Emitter, dst: u8, neg_off: u32) needs Alloc {
+    if neg_off <= 4095u32 {
+        a64_sub_imm12(inout em, dst, FP, u16.trunc(neg_off), true)
+    } else {
+        a64_mov_imm64(inout em, dst, u64.from(neg_off))
+        a64_sub_reg(inout em, dst, FP, dst, true)
+    }
+}
+
+fn unwrap_distinct(in pool: types.TypePool, ty: u32) -> u32 {
+    var cur = ty
+    for _ in 0u32..16u32 {
+        if types.kind_of(pool, cur) == types.TK_DISTINCT {
+            cur = pool.distincts[usize.from(types.payload_of(pool, cur))].underlying
+        } else {
+            break
+        }
+    }
+    cur
+}
+
+fn is_unit_or_never(in pool: types.TypePool, ty: u32) -> bool {
+    let k = types.kind_of(pool, unwrap_distinct(pool, ty))
+    (k == types.TK_UNIT) or (k == types.TK_NEVER) or (k == types.TK_ERROR)
+}
+
+fn is_float(in pool: types.TypePool, ty: u32) -> bool {
+    let k = types.kind_of(pool, unwrap_distinct(pool, ty))
+    (k == types.TK_F32) or (k == types.TK_F64)
+}
+
+fn is_simd_128(in pool: types.TypePool, ty: u32) -> bool {
+    let u = unwrap_distinct(pool, ty)
+    if types.kind_of(pool, u) != types.TK_SIMD_VEC { return false }
+    let sv = pool.simd_vecs[usize.from(types.payload_of(pool, u))]
+    let es = types.simd_elem_size(types.kind_of(pool, sv.elem))
+    (es * u64.from(sv.lanes)) == 16u64
+}
+
+fn is_scalar_gp(in pool: types.TypePool, ty: u32) -> bool {
+    let u = unwrap_distinct(pool, ty)
+    let k = types.kind_of(pool, u)
+    if (k == types.TK_BOOL) or (k == types.TK_I8) or (k == types.TK_I16) or (k == types.TK_I32) or
+        (k == types.TK_I64) or (k == types.TK_ISIZE) or (k == types.TK_U8) or (k == types.TK_U16) or
+        (k == types.TK_U32) or (k == types.TK_U64) or (k == types.TK_USIZE) or (k == types.TK_CPTR) or
+        (k == types.TK_CSTR) {
+        return true
+    }
+    if k == types.TK_ENUM {
+        let ep = usize.from(types.payload_of(pool, u))
+        let nv = Vec.len(pool.enums[ep].variants)
+        for vi in 0usize..nv {
+            if Vec.len(pool.enums[ep].variants[vi].payloads) > 0usize {
+                return false
+            }
+        }
+        return true
+    }
+    false
+}
+
+fn is_aggregate(in pool: types.TypePool, ty: u32) -> bool {
+    (!is_unit_or_never(pool, ty)) and (!is_scalar_gp(pool, ty)) and (!is_float(pool, ty)) and (!is_simd_128(pool, ty))
+}
+
+fn is_int64(in pool: types.TypePool, ty: u32) -> bool {
+    let k = types.kind_of(pool, unwrap_distinct(pool, ty))
+    (k == types.TK_I64) or (k == types.TK_U64) or (k == types.TK_ISIZE) or (k == types.TK_USIZE) or
+    (k == types.TK_CPTR) or (k == types.TK_CSTR)
+}
+
+fn type_size_u32(in pool: types.TypePool, ty: u32) -> u32 needs Alloc {
+    let u = unwrap_distinct(pool, ty)
+    if is_unit_or_never(pool, u) { return 0u32 }
+    let lay = types.layout_of(pool, u)
+    if lay.valid and (lay.size > 0u64) { u32.trunc(lay.size) } else { 8u32 }
+}
+
+fn type_align_u32(in pool: types.TypePool, ty: u32) -> u32 needs Alloc {
+    let u = unwrap_distinct(pool, ty)
+    let lay = types.layout_of(pool, u)
+    if lay.valid and (lay.align > 0u64) { u32.trunc(lay.align) } else { 8u32 }
+}
+
+fn alloc_slot(inout em: Aarch64Emitter, sz: u32, al: u32) -> u32 {
+    let s = if sz < 8u32 { 8u32 } else { sz }
+    let a = if al < 16u32 { 16u32 } else { al }
+    em.frame_bytes = align_up_u32(em.frame_bytes + s, a)
+    em.frame_bytes
+}
+
+fn add_rodata_str(inout em: Aarch64Emitter, s: Str) -> u32 needs Alloc {
+    let off = u32.trunc(Vec.len(em.rodata))
+    Vec.extend_from_slice(inout em.rodata, s)
+    Vec.push(inout em.rodata, 0u8)
+    off
+}
+
+fn parse_u64_lit(raw: Str) -> u64 {
+    let n = Slice.len(raw)
+    var base: u64 = 10u64
+    var start: usize = 0usize
+    if (n >= 2usize) and (raw[0usize] == '0') {
+        if (raw[1usize] == 'x') or (raw[1usize] == 'X') {
+            base = 16u64
+            start = 2usize
+        } else if (raw[1usize] == 'b') or (raw[1usize] == 'B') {
+            base = 2u64
+            start = 2usize
+        } else if (raw[1usize] == 'o') or (raw[1usize] == 'O') {
+            base = 8u64
+            start = 2usize
+        }
+    }
+    var acc: u64 = 0u64
+    var i = start
+    loop {
+        if i >= n { break }
+        let c = raw[i]
+        i = i + 1usize
+        if c == 95u8 { continue }
+        var d: u64 = 99u64
+        if (c >= 48u8) and (c <= 57u8) {
+            d = u64.from(c - 48u8)
+        } else if (base == 16u64) and (c >= 97u8) and (c <= 102u8) {
+            d = u64.from(c - 87u8)
+        } else if (base == 16u64) and (c >= 65u8) and (c <= 70u8) {
+            d = u64.from(c - 55u8)
+        } else {
+            break
+        }
+        if d >= base { break }
+        acc = (acc *% base) +% d
+    }
+    acc
+}
+
+fn hex_nibble(c: u8) -> u8 {
+    if (c >= '0') and (c <= '9') { return c - '0' }
+    if (c >= 'a') and (c <= 'f') { return 10u8 + (c - 'a') }
+    if (c >= 'A') and (c <= 'F') { return 10u8 + (c - 'A') }
+    255u8
+}
+
+fn unquote_str(raw: Str) -> String needs Alloc {
+    let n = Slice.len(raw)
+    var out = String.with_capacity(n)
+    if n < 2usize { return out }
+    var i: usize = 1usize
+    loop {
+        if (i + 1usize) >= n { break }
+        let c = raw[i]
+        if (c == 92u8) and ((i + 2usize) < n) {
+            let e = raw[i + 1usize]
+            i = i + 2usize
+            if e == 'n' { String.push_str(inout out, "\n") }
+            else if e == 'r' { String.push_str(inout out, "\r") }
+            else if e == 't' { String.push_str(inout out, "\t") }
+            else if e == '0' {
+                var nul = [0u8]
+                String.push_str(inout out, Slice.as_view(nul))
+            }
+            else if e == '\\' { String.push_str(inout out, "\\") }
+            else if e == '"' { String.push_str(inout out, "\"") }
+            else if e == 39u8 { String.push_str(inout out, "'") }
+            else if (e == 'x') and ((i + 2usize) < n) {
+                let hi = hex_nibble(raw[i])
+                let lo = hex_nibble(raw[i + 1usize])
+                if (hi <= 15u8) and (lo <= 15u8) {
+                    var xb = [(hi << 4u8) | lo]
+                    String.push_str(inout out, Slice.as_view(xb))
+                    i = i + 2usize
+                } else {
+                    var b = [e]
+                    String.push_str(inout out, Slice.as_view(b))
+                }
+            }
+            else {
+                var b = [e]
+                String.push_str(inout out, Slice.as_view(b))
+            }
+        } else {
+            var b = [c]
+            String.push_str(inout out, Slice.as_view(b))
+            i = i + 1usize
+        }
+    }
+    out
+}
+
+fn callee_method_name(in pool: ast.AstPool, in strings: intern.StringInterner, call_id: u32) -> Str {
+    let callee = pool.c[usize.from(call_id)]
+    if callee == ast.INVALID_NODE { return "" }
+    let ck = pool.kinds[usize.from(callee)]
+    if ck == ast.NODE_FIELD_EXPR {
+        return intern.get(strings, pool.names[usize.from(callee)])
+    }
+    if ck == ast.NODE_GENERIC_APPLY_EXPR {
+        let inner = pool.c[usize.from(callee)]
+        if (inner != ast.INVALID_NODE) and (pool.kinds[usize.from(inner)] == ast.NODE_FIELD_EXPR) {
+            return intern.get(strings, pool.names[usize.from(inner)])
+        }
+    }
+    ""
+}
+
+fn load_typed(inout em: Aarch64Emitter, in tpool: types.TypePool, addr_reg: u8, ty: u32) needs Alloc {
+    let u = unwrap_distinct(tpool, ty)
+    if is_simd_128(tpool, u) {
+        a64_ldr_q(inout em, V0, addr_reg, 0u32)
+        return
+    }
+    if is_float(tpool, u) {
+        if types.kind_of(tpool, u) == types.TK_F32 {
+            a64_ldr_s(inout em, V0, addr_reg, 0u32)
+        } else {
+            a64_ldr_d(inout em, V0, addr_reg, 0u32)
+        }
+        return
+    }
+    let sz = type_size_u32(tpool, u)
+    let sgn = types.is_signed_int(tpool, u)
+    if sz == 1u32 {
+        a64_ldr8(inout em, X0, addr_reg, 0u32)
+        if sgn { a64_sxtb(inout em, X0, X0) }
+    } else if sz == 2u32 {
+        a64_ldr16(inout em, X0, addr_reg, 0u32)
+        if sgn { a64_sxth(inout em, X0, X0) }
+    } else if sz == 4u32 {
+        a64_ldr32(inout em, X0, addr_reg, 0u32)
+        if sgn { a64_sxtw(inout em, X0, X0) }
+    } else {
+        a64_ldr64(inout em, X0, addr_reg, 0u32)
+    }
+}
+
+fn store_typed(inout em: Aarch64Emitter, in tpool: types.TypePool, addr_reg: u8, ty: u32) needs Alloc {
+    let u = unwrap_distinct(tpool, ty)
+    if is_simd_128(tpool, u) {
+        a64_str_q(inout em, V0, addr_reg, 0u32)
+        return
+    }
+    if is_float(tpool, u) {
+        if types.kind_of(tpool, u) == types.TK_F32 {
+            a64_str_s(inout em, V0, addr_reg, 0u32)
+        } else {
+            a64_str_d(inout em, V0, addr_reg, 0u32)
+        }
+        return
+    }
+    let sz = type_size_u32(tpool, u)
+    if sz == 1u32 {
+        a64_str8(inout em, X0, addr_reg, 0u32)
+    } else if sz == 2u32 {
+        a64_str16(inout em, X0, addr_reg, 0u32)
+    } else if sz == 4u32 {
+        a64_str32(inout em, X0, addr_reg, 0u32)
+    } else {
+        a64_str64(inout em, X0, addr_reg, 0u32)
+    }
+}
+
+fn emit_memcpy_const(inout em: Aarch64Emitter, dst_reg: u8, src_reg: u8, nbytes: u32) needs Alloc {
+    if nbytes == 0u32 { return }
+    a64_mov_reg(inout em, X13, dst_reg, true)
+    a64_mov_reg(inout em, X12, src_reg, true)
+    let qwords = nbytes / 8u32
+    if qwords >= 4u32 {
+        a64_mov_imm64(inout em, X11, u64.from(qwords))
+        let loop_lbl = new_label(inout em)
+        bind_label(inout em, loop_lbl)
+        a64_ldr64(inout em, X14, X12, 0u32)
+        a64_str64(inout em, X14, X13, 0u32)
+        a64_add_imm12(inout em, X12, X12, 8u16, true)
+        a64_add_imm12(inout em, X13, X13, 8u16, true)
+        a64_sub_imm12(inout em, X11, X11, 1u16, true)
+        a64_cbnz(inout em, X11, loop_lbl, true)
+    } else {
+        for _ in 0u32..qwords {
+            a64_ldr64(inout em, X14, X12, 0u32)
+            a64_str64(inout em, X14, X13, 0u32)
+            a64_add_imm12(inout em, X12, X12, 8u16, true)
+            a64_add_imm12(inout em, X13, X13, 8u16, true)
+        }
+    }
+    var rem = nbytes % 8u32
+    if rem >= 4u32 {
+        a64_ldr32(inout em, X14, X12, 0u32)
+        a64_str32(inout em, X14, X13, 0u32)
+        a64_add_imm12(inout em, X12, X12, 4u16, true)
+        a64_add_imm12(inout em, X13, X13, 4u16, true)
+        rem = rem - 4u32
+    }
+    loop {
+        if rem == 0u32 { break }
+        a64_ldr8(inout em, X14, X12, 0u32)
+        a64_str8(inout em, X14, X13, 0u32)
+        a64_add_imm12(inout em, X12, X12, 1u16, true)
+        a64_add_imm12(inout em, X13, X13, 1u16, true)
+        rem = rem - 1u32
+    }
+}
+
+fn emit_memzero_const(inout em: Aarch64Emitter, dst_reg: u8, nbytes: u32) needs Alloc {
+    if nbytes == 0u32 { return }
+    a64_mov_reg(inout em, X13, dst_reg, true)
+    a64_movz(inout em, X14, 0u16, 0u8, true)
+    let qwords = nbytes / 8u32
+    if qwords >= 4u32 {
+        a64_mov_imm64(inout em, X11, u64.from(qwords))
+        let loop_lbl = new_label(inout em)
+        bind_label(inout em, loop_lbl)
+        a64_str64(inout em, X14, X13, 0u32)
+        a64_add_imm12(inout em, X13, X13, 8u16, true)
+        a64_sub_imm12(inout em, X11, X11, 1u16, true)
+        a64_cbnz(inout em, X11, loop_lbl, true)
+    } else {
+        for _ in 0u32..qwords {
+            a64_str64(inout em, X14, X13, 0u32)
+            a64_add_imm12(inout em, X13, X13, 8u16, true)
+        }
+    }
+    var rem = nbytes % 8u32
+    if rem >= 4u32 {
+        a64_str32(inout em, X14, X13, 0u32)
+        a64_add_imm12(inout em, X13, X13, 4u16, true)
+        rem = rem - 4u32
+    }
+    loop {
+        if rem == 0u32 { break }
+        a64_str8(inout em, X14, X13, 0u32)
+        a64_add_imm12(inout em, X13, X13, 1u16, true)
+        rem = rem - 1u32
+    }
+}
+
+fn emit_narrow_scalar(inout em: Aarch64Emitter, in tpool: types.TypePool, ty: u32) needs Alloc {
+    let dk = types.kind_of(tpool, unwrap_distinct(tpool, ty))
+    if dk == types.TK_I8 { a64_sxtb(inout em, X0, X0) }
+    else if dk == types.TK_I16 { a64_sxth(inout em, X0, X0) }
+    else if dk == types.TK_U8 { a64_uxtb(inout em, X0, X0) }
+    else if dk == types.TK_U16 { a64_uxth(inout em, X0, X0) }
+    else if dk == types.TK_BOOL {
+        a64_cmp_imm12(inout em, X0, 0u16, false)
+        a64_cset(inout em, X0, COND_NE)
+    }
+}
+
+fn emit_narrow_range_check(inout em: Aarch64Emitter, in tpool: types.TypePool, ty: u32) needs Alloc {
+    let dk = types.kind_of(tpool, unwrap_distinct(tpool, ty))
+    if (dk != types.TK_I8) and (dk != types.TK_U8) and (dk != types.TK_I16) and (dk != types.TK_U16) {
+        return
+    }
+    let ok_lbl = new_label(inout em)
+    if dk == types.TK_I8 {
+        a64_sxtb(inout em, X10, X0)
+    } else if dk == types.TK_U8 {
+        a64_uxtb(inout em, X10, X0)
+    } else if dk == types.TK_I16 {
+        a64_sxth(inout em, X10, X0)
+    } else {
+        a64_uxth(inout em, X10, X0)
+    }
+    a64_cmp_reg(inout em, X0, X10, false)
+    a64_bcond(inout em, COND_EQ, ok_lbl)
+    a64_brk0(inout em)
+    bind_label(inout em, ok_lbl)
+}
+
+fn collect_locals(inout em: Aarch64Emitter, in pool: ast.AstPool, in sr: sema.SemaResult, id: u32) needs Alloc {
+    if (id == ast.INVALID_NODE) or (usize.from(id) >= Vec.len(pool.kinds)) { return }
+    let idx = usize.from(id)
+    let k = pool.kinds[idx]
+    if k == ast.NODE_VAR_STMT {
+        let lid = usize.from(sr.node_targets[idx])
+        if (lid > 0usize) and (lid < Vec.len(em.local_offs)) and (em.local_offs[lid] == 0u32) {
+            let ty = sr.locals[lid].ty
+            let sl = alloc_slot(inout em, type_size_u32(sr.types, ty), type_align_u32(sr.types, ty))
+            em.local_offs[lid] = sl
+            em.local_is_ptr[lid] = 0u8
+        }
+        collect_locals(inout em, pool, sr, pool.b[idx])
+        return
+    }
+    if k == ast.NODE_LET_STMT {
+        let pat = pool.a[idx]
+        if (pat != ast.INVALID_NODE) and (pool.kinds[usize.from(pat)] == ast.NODE_PATTERN_PATH) and
+            (sr.node_target_kinds[usize.from(pat)] == sema.TGT_LOCAL) {
+            let lid = usize.from(sr.node_targets[usize.from(pat)])
+            if (lid > 0usize) and (lid < Vec.len(em.local_offs)) and (em.local_offs[lid] == 0u32) {
+                let ty = sr.locals[lid].ty
+                let sl = alloc_slot(inout em, type_size_u32(sr.types, ty), type_align_u32(sr.types, ty))
+                em.local_offs[lid] = sl
+                em.local_is_ptr[lid] = 0u8
+            }
+        }
+        collect_locals(inout em, pool, sr, pool.c[idx])
+        return
+    }
+    if k == ast.NODE_FOR_STMT {
+        let fsl = alloc_slot(inout em, 16u32, 16u32)
+        em.expr_slots[idx] = fsl
+        let pat = pool.a[idx]
+        if (pat != ast.INVALID_NODE) and (pool.kinds[usize.from(pat)] == ast.NODE_PATTERN_PATH) and
+            (sr.node_target_kinds[usize.from(pat)] == sema.TGT_LOCAL) {
+            let lid = usize.from(sr.node_targets[usize.from(pat)])
+            if (lid > 0usize) and (lid < Vec.len(em.local_offs)) and (em.local_offs[lid] == 0u32) {
+                let ty = sr.locals[lid].ty
+                let sl = alloc_slot(inout em, type_size_u32(sr.types, ty), type_align_u32(sr.types, ty))
+                em.local_offs[lid] = sl
+                em.local_is_ptr[lid] = 0u8
+            }
+        }
+        collect_locals(inout em, pool, sr, pool.b[idx])
+        collect_locals(inout em, pool, sr, pool.c[idx])
+        return
+    }
+    if (k == ast.NODE_LITERAL_EXPR) and (u8.trunc(pool.c[idx]) == token.TOK_STRING_LIT) {
+        let ssl = alloc_slot(inout em, 16u32, 16u32)
+        em.expr_slots[idx] = ssl
+        return
+    }
+    if (k == ast.NODE_STRUCT_LIT_EXPR) or (k == ast.NODE_ARRAY_EXPR) {
+        let ty = unwrap_distinct(sr.types, sr.node_types[idx])
+        let sl = alloc_slot(inout em, type_size_u32(sr.types, ty), 16u32)
+        em.expr_slots[idx] = sl
+    }
+    if (k == ast.NODE_CALL_EXPR) and (sr.node_target_kinds[idx] == sema.TGT_FN) {
+        let rty = unwrap_distinct(sr.types, sr.node_types[idx])
+        if is_aggregate(sr.types, rty) {
+            let rsl = alloc_slot(inout em, type_size_u32(sr.types, rty), 16u32)
+            em.expr_slots[idx] = rsl
+        }
+    }
+    if (k == ast.NODE_BLOCK) or (k == ast.NODE_ARRAY_EXPR) or (k == ast.NODE_TUPLE_EXPR) {
+        let s = pool.a[idx]
+        let c = pool.b[idx]
+        for i in 0u32..c {
+            collect_locals(inout em, pool, sr, pool.lists[usize.from(s + i)])
+        }
+        return
+    }
+    if (k == ast.NODE_CALL_EXPR) or (k == ast.NODE_STRUCT_LIT_EXPR) {
+        collect_locals(inout em, pool, sr, pool.c[idx])
+        let s = pool.a[idx]
+        let c = pool.b[idx]
+        for i in 0u32..c {
+            let item = pool.lists[usize.from(s + i)]
+            collect_locals(inout em, pool, sr, pool.a[usize.from(item)])
+        }
+        return
+    }
+    if k == ast.NODE_IF_EXPR {
+        collect_locals(inout em, pool, sr, pool.a[idx])
+        collect_locals(inout em, pool, sr, pool.b[idx])
+        collect_locals(inout em, pool, sr, pool.c[idx])
+        return
+    }
+    if (k == ast.NODE_ASSIGN_STMT) or (k == ast.NODE_BINARY_EXPR) or (k == ast.NODE_RANGE_EXPR) or (k == ast.NODE_INDEX_EXPR) {
+        collect_locals(inout em, pool, sr, pool.a[idx])
+        collect_locals(inout em, pool, sr, pool.b[idx])
+        return
+    }
+    if (k == ast.NODE_LOOP_EXPR) or (k == ast.NODE_RETURN_STMT) or (k == ast.NODE_EXPR_STMT) or
+        (k == ast.NODE_UNARY_EXPR) or (k == ast.NODE_MOVE_EXPR) or (k == ast.NODE_FIELD_EXPR) {
+        collect_locals(inout em, pool, sr, pool.a[idx])
+    }
+}
+
+fn emit_place_addr(
+    inout em: Aarch64Emitter,
+    in pool: ast.AstPool,
+    in sr: sema.SemaResult,
+    in strings: intern.StringInterner,
+    id: u32,
+    dst_reg: u8,
+    inout diags: diag.DiagBag,
+) -> bool needs Alloc {
+    let idx = usize.from(id)
+    let k = pool.kinds[idx]
+    if (k == ast.NODE_IDENT_EXPR) and (sr.node_target_kinds[idx] == sema.TGT_LOCAL) {
+        let lid = usize.from(sr.node_targets[idx])
+        let loff = em.local_offs[lid]
+        compute_fp_addr(inout em, dst_reg, loff)
+        if em.local_is_ptr[lid] != 0u8 {
+            a64_ldr64(inout em, dst_reg, dst_reg, 0u32)
+        }
+        return true
+    }
+    if k == ast.NODE_FIELD_EXPR {
+        let base = pool.a[idx]
+        let bty = unwrap_distinct(sr.types, sr.node_types[usize.from(base)])
+        if types.kind_of(sr.types, bty) != types.TK_STRUCT {
+            em.failed = true
+            diag.error(inout diags, "E_EMIT_AARCH64", ast.span_of(pool, id), "unsupported field base in AArch64")
+            return false
+        }
+        if !emit_place_addr(inout em, pool, sr, strings, base, dst_reg, inout diags) { return false }
+        let sp = usize.from(types.payload_of(sr.types, bty))
+        let sl = types.struct_layout_of(sr.types, bty)
+        let fname = pool.names[idx]
+        let nf = Vec.len(sr.types.structs[sp].fields)
+        for fi in 0usize..nf {
+            if sr.types.structs[sp].fields[fi].name == fname {
+                let off = u32.trunc(sl.fields[fi].byte_offset)
+                if off > 0u32 {
+                    if off <= 4095u32 {
+                        a64_add_imm12(inout em, dst_reg, dst_reg, u16.trunc(off), true)
+                    } else {
+                        a64_mov_imm64(inout em, X17, u64.from(off))
+                        a64_add_reg(inout em, dst_reg, dst_reg, X17, true)
+                    }
+                }
+                return true
+            }
+        }
+        em.failed = true
+        diag.error(inout diags, "E_EMIT_AARCH64", ast.span_of(pool, id), "struct field not found in AArch64")
+        return false
+    }
+    if k == ast.NODE_INDEX_EXPR {
+        let base = pool.a[idx]
+        let idx_node = pool.b[idx]
+        let bty = unwrap_distinct(sr.types, sr.node_types[usize.from(base)])
+        if types.kind_of(sr.types, bty) != types.TK_ARRAY {
+            em.failed = true
+            diag.error(inout diags, "E_EMIT_AARCH64", ast.span_of(pool, id), "unsupported index base in AArch64")
+            return false
+        }
+        if !emit_place_addr(inout em, pool, sr, strings, base, X9, inout diags) { return false }
+        push_gp(inout em, X9)
+        if !emit_expr(inout em, pool, sr, strings, idx_node, true, inout diags) { return false }
+        pop_gp(inout em, X9)
+        let ai = sr.types.arrays[usize.from(types.payload_of(sr.types, bty))]
+        let esz = type_size_u32(sr.types, ai.elem)
+        a64_mov_imm64(inout em, X10, ai.length)
+        a64_cmp_reg(inout em, X0, X10, true)
+        let ok_lbl = new_label(inout em)
+        a64_bcond(inout em, COND_CC, ok_lbl)
+        a64_brk0(inout em)
+        bind_label(inout em, ok_lbl)
+        a64_mov_imm64(inout em, X10, u64.from(esz))
+        a64_mul_reg(inout em, X0, X0, X10, true)
+        a64_add_reg(inout em, dst_reg, X9, X0, true)
+        return true
+    }
+    em.failed = true
+    diag.error(inout diags, "E_EMIT_AARCH64", ast.span_of(pool, id), "unsupported lvalue in AArch64")
+    false
+}
+
+fn emit_stmt(
+    inout em: Aarch64Emitter,
+    in pool: ast.AstPool,
+    in sr: sema.SemaResult,
+    in strings: intern.StringInterner,
+    st: u32,
+    want_val: bool,
+    inout diags: diag.DiagBag,
+) -> bool needs Alloc {
+    if st == ast.INVALID_NODE { return true }
+    let idx = usize.from(st)
+    let k = pool.kinds[idx]
+    if k == ast.NODE_LET_STMT {
+        let pat = pool.a[idx]
+        let init = pool.c[idx]
+        if pool.kinds[usize.from(pat)] == ast.NODE_PATTERN_WILD {
+            return emit_expr(inout em, pool, sr, strings, init, false, inout diags)
+        }
+        if (pool.kinds[usize.from(pat)] != ast.NODE_PATTERN_PATH) or (sr.node_target_kinds[usize.from(pat)] != sema.TGT_LOCAL) {
+            em.failed = true
+            diag.error(inout diags, "E_EMIT_AARCH64", ast.span_of(pool, st), "unsupported let pattern in AArch64")
+            return false
+        }
+        let lid = usize.from(sr.node_targets[usize.from(pat)])
+        let ty = sr.locals[lid].ty
+        if !emit_expr(inout em, pool, sr, strings, init, true, inout diags) { return false }
+        let loff = em.local_offs[lid]
+        compute_fp_addr(inout em, X16, loff)
+        if is_aggregate(sr.types, ty) {
+            emit_memcpy_const(inout em, X16, X0, type_size_u32(sr.types, ty))
+        } else {
+            store_typed(inout em, sr.types, X16, ty)
+        }
+        return true
+    }
+    if k == ast.NODE_VAR_STMT {
+        let lid = usize.from(sr.node_targets[idx])
+        let ty = sr.locals[lid].ty
+        if !emit_expr(inout em, pool, sr, strings, pool.b[idx], true, inout diags) { return false }
+        let loff = em.local_offs[lid]
+        compute_fp_addr(inout em, X16, loff)
+        if is_aggregate(sr.types, ty) {
+            emit_memcpy_const(inout em, X16, X0, type_size_u32(sr.types, ty))
+        } else {
+            store_typed(inout em, sr.types, X16, ty)
+        }
+        return true
+    }
+    if k == ast.NODE_ASSIGN_STMT {
+        let lhs = pool.a[idx]
+        let rhs = pool.b[idx]
+        let lhs_ty = sr.node_types[usize.from(lhs)]
+        if !emit_place_addr(inout em, pool, sr, strings, lhs, X9, inout diags) { return false }
+        push_gp(inout em, X9)
+        if !emit_expr(inout em, pool, sr, strings, rhs, true, inout diags) { return false }
+        pop_gp(inout em, X16)
+        if is_aggregate(sr.types, lhs_ty) {
+            emit_memcpy_const(inout em, X16, X0, type_size_u32(sr.types, lhs_ty))
+        } else {
+            store_typed(inout em, sr.types, X16, lhs_ty)
+        }
+        return true
+    }
+    if k == ast.NODE_RETURN_STMT {
+        let val = pool.a[idx]
+        if val != ast.INVALID_NODE {
+            let need_rv = !is_unit_or_never(sr.types, em.cur_ret_ty)
+            if !emit_expr(inout em, pool, sr, strings, val, need_rv, inout diags) {
+                return false
+            }
+            if em.has_sret {
+                let sslot = em.sret_slot
+                let rty = em.cur_ret_ty
+                compute_fp_addr(inout em, X16, sslot)
+                a64_ldr64(inout em, X16, X16, 0u32)
+                emit_memcpy_const(inout em, X16, X0, type_size_u32(sr.types, rty))
+                a64_mov_reg(inout em, X0, X16, true)
+            }
+        }
+        if em.is_entry_main and is_unit_or_never(sr.types, em.cur_ret_ty) {
+            a64_movz(inout em, X0, 0u16, 0u8, true)
+        }
+        let epi = em.epilogue_lbl
+        a64_b(inout em, epi)
+        return true
+    }
+    if k == ast.NODE_BREAK_STMT {
+        let ln = Vec.len(em.loops)
+        if ln == 0usize {
+            em.failed = true
+            diag.error(inout diags, "E_EMIT_AARCH64", ast.span_of(pool, st), "break outside loop")
+            return false
+        }
+        let lbl = pool.names[idx]
+        var blbl = em.loops[ln - 1usize].break_lbl
+        var bpb = em.loops[ln - 1usize].pushed_bytes
+        if lbl != intern.INVALID_SYM {
+            var li = ln
+            loop {
+                if li == 0usize { break }
+                li = li - 1usize
+                if em.loops[li].label == lbl {
+                    blbl = em.loops[li].break_lbl
+                    bpb = em.loops[li].pushed_bytes
+                    break
+                }
+            }
+        }
+        let cur_pb = em.pushed_bytes
+        if cur_pb > bpb {
+            add_sp(inout em, cur_pb - bpb)
+        }
+        a64_b(inout em, blbl)
+        return true
+    }
+    if k == ast.NODE_CONTINUE_STMT {
+        let ln = Vec.len(em.loops)
+        if ln == 0usize {
+            em.failed = true
+            diag.error(inout diags, "E_EMIT_AARCH64", ast.span_of(pool, st), "continue outside loop")
+            return false
+        }
+        let lbl = pool.names[idx]
+        var clbl = em.loops[ln - 1usize].cont_lbl
+        var cpb = em.loops[ln - 1usize].pushed_bytes
+        if lbl != intern.INVALID_SYM {
+            var li = ln
+            loop {
+                if li == 0usize { break }
+                li = li - 1usize
+                if em.loops[li].label == lbl {
+                    clbl = em.loops[li].cont_lbl
+                    cpb = em.loops[li].pushed_bytes
+                    break
+                }
+            }
+        }
+        let cur_pb = em.pushed_bytes
+        if cur_pb > cpb {
+            add_sp(inout em, cur_pb - cpb)
+        }
+        a64_b(inout em, clbl)
+        return true
+    }
+    if k == ast.NODE_FOR_STMT {
+        let pat = pool.a[idx]
+        let iter = pool.b[idx]
+        let body = pool.c[idx]
+        if (iter == ast.INVALID_NODE) or (pool.kinds[usize.from(iter)] != ast.NODE_RANGE_EXPR) {
+            em.failed = true
+            diag.error(inout diags, "E_EMIT_AARCH64", ast.span_of(pool, st), "for loop requires range in AArch64")
+            return false
+        }
+        let inc = (pool.flags[usize.from(iter)] & ast.FLAG_INCLUSIVE) != 0u32
+        let elem_ty = unwrap_distinct(sr.types, sr.node_types[usize.from(iter)])
+        let is64 = is_int64(sr.types, elem_ty)
+        let sgn = types.is_signed_int(sr.types, elem_ty)
+        let fslot = em.expr_slots[idx]
+        if !emit_expr(inout em, pool, sr, strings, pool.a[usize.from(iter)], true, inout diags) { return false }
+        compute_fp_addr(inout em, X15, fslot)
+        a64_str64(inout em, X0, X15, 0u32)
+        if !emit_expr(inout em, pool, sr, strings, pool.b[usize.from(iter)], true, inout diags) { return false }
+        compute_fp_addr(inout em, X15, fslot)
+        a64_str64(inout em, X0, X15, 8u32)
+
+        var loop_lid: usize = 0usize
+        if (pat != ast.INVALID_NODE) and (pool.kinds[usize.from(pat)] != ast.NODE_PATTERN_WILD) {
+            if (pool.kinds[usize.from(pat)] != ast.NODE_PATTERN_PATH) or (sr.node_target_kinds[usize.from(pat)] != sema.TGT_LOCAL) {
+                em.failed = true
+                diag.error(inout diags, "E_EMIT_AARCH64", ast.span_of(pool, st), "unsupported for-loop pattern in AArch64")
+                return false
+            }
+            loop_lid = usize.from(sr.node_targets[usize.from(pat)])
+        }
+
+        let top_lbl = new_label(inout em)
+        let cont_lbl = new_label(inout em)
+        let brk_lbl = new_label(inout em)
+        bind_label(inout em, top_lbl)
+        compute_fp_addr(inout em, X15, fslot)
+        a64_ldr64(inout em, X9, X15, 0u32)
+        a64_ldr64(inout em, X10, X15, 8u32)
+        a64_cmp_reg(inout em, X9, X10, is64)
+        let exit_cond = if inc {
+            if sgn { COND_GT } else { COND_HI }
+        } else {
+            if sgn { COND_GE } else { COND_CS }
+        }
+        a64_bcond(inout em, exit_cond, brk_lbl)
+        if loop_lid != 0usize {
+            let lloff = em.local_offs[loop_lid]
+            compute_fp_addr(inout em, X16, lloff)
+            a64_mov_reg(inout em, X0, X9, true)
+            store_typed(inout em, sr.types, X16, elem_ty)
+        }
+        let for_pb = em.pushed_bytes
+        Vec.push(inout em.loops, LoopTarget.{ label: pool.names[idx], break_lbl: brk_lbl, cont_lbl: cont_lbl, pushed_bytes: for_pb })
+        let ok = emit_expr(inout em, pool, sr, strings, body, false, inout diags)
+        let _ = Vec.pop(inout em.loops)
+        if !ok { return false }
+        bind_label(inout em, cont_lbl)
+        compute_fp_addr(inout em, X15, fslot)
+        a64_ldr64(inout em, X9, X15, 0u32)
+        if inc {
+            a64_ldr64(inout em, X10, X15, 8u32)
+            a64_cmp_reg(inout em, X9, X10, is64)
+            a64_bcond(inout em, COND_EQ, brk_lbl)
+        }
+        a64_add_imm12(inout em, X9, X9, 1u16, is64)
+        a64_str64(inout em, X9, X15, 0u32)
+        a64_b(inout em, top_lbl)
+        bind_label(inout em, brk_lbl)
+        return true
+    }
+    if k == ast.NODE_EXPR_STMT {
+        return emit_expr(inout em, pool, sr, strings, pool.a[idx], want_val, inout diags)
+    }
+    em.failed = true
+    diag.error(inout diags, "E_EMIT_AARCH64", ast.span_of(pool, st), "unsupported statement in AArch64")
+    false
+}
+
+fn emit_block(
+    inout em: Aarch64Emitter,
+    in pool: ast.AstPool,
+    in sr: sema.SemaResult,
+    in strings: intern.StringInterner,
+    id: u32,
+    want_val: bool,
+    inout diags: diag.DiagBag,
+) -> bool needs Alloc {
+    let idx = usize.from(id)
+    let s = pool.a[idx]
+    let c = pool.b[idx]
+    for i in 0u32..c {
+        let st = pool.lists[usize.from(s + i)]
+        let is_last = (i + 1u32) == c
+        if !emit_stmt(inout em, pool, sr, strings, st, want_val and is_last, inout diags) {
+            return false
+        }
+    }
+    true
+}
+
+fn emit_expr(
+    inout em: Aarch64Emitter,
+    in pool: ast.AstPool,
+    in sr: sema.SemaResult,
+    in strings: intern.StringInterner,
+    id: u32,
+    want_val: bool,
+    inout diags: diag.DiagBag,
+) -> bool needs Alloc {
+    if id == ast.INVALID_NODE { return true }
+    let idx = usize.from(id)
+    let k = pool.kinds[idx]
+    let ty = unwrap_distinct(sr.types, sr.node_types[idx])
+
+    if k == ast.NODE_BLOCK {
+        return emit_block(inout em, pool, sr, strings, id, want_val, inout diags)
+    }
+    if k == ast.NODE_MOVE_EXPR {
+        return emit_expr(inout em, pool, sr, strings, pool.a[idx], want_val, inout diags)
+    }
+    if k == ast.NODE_LITERAL_EXPR {
+        let tk = u8.trunc(pool.c[idx])
+        let raw = intern.get(strings, pool.names[idx])
+        if tk == token.TOK_KW_TRUE {
+            a64_movz(inout em, X0, 1u16, 0u8, true)
+            return true
+        }
+        if tk == token.TOK_KW_FALSE {
+            a64_movz(inout em, X0, 0u16, 0u8, true)
+            return true
+        }
+        if tk == token.TOK_INT_LIT {
+            a64_mov_imm64(inout em, X0, parse_u64_lit(raw))
+            return true
+        }
+        if tk == token.TOK_FLOAT_LIT {
+            let dv = os.parse_f64(raw)
+            if types.kind_of(sr.types, ty) == types.TK_F32 {
+                let fv = f32.trunc(dv)
+                a64_mov_imm64(inout em, X9, u64.from(bitcast.[u32](fv)))
+                a64_fmov_to_s(inout em, V0, X9)
+            } else {
+                a64_mov_imm64(inout em, X9, bitcast.[u64](dv))
+                a64_fmov_to_d(inout em, V0, X9)
+            }
+            return true
+        }
+        if tk == token.TOK_STRING_LIT {
+            let dec = unquote_str(raw)
+            let ro_off = add_rodata_str(inout em, String.as_str(dec))
+            let ssl = em.expr_slots[idx]
+            compute_fp_addr(inout em, X16, ssl)
+            a64_adrp_add_rodata(inout em, X9, ro_off)
+            a64_mov_imm64(inout em, X10, u64.from(String.len(dec)))
+            a64_str64(inout em, X9, X16, 0u32)
+            a64_str64(inout em, X10, X16, 8u32)
+            a64_mov_reg(inout em, X0, X16, true)
+            return true
+        }
+        em.failed = true
+        diag.error(inout diags, "E_EMIT_AARCH64", ast.span_of(pool, id), "unsupported literal in AArch64")
+        return false
+    }
+    if k == ast.NODE_IDENT_EXPR {
+        let tk = sr.node_target_kinds[idx]
+        let tgt = sr.node_targets[idx]
+        if tk == sema.TGT_LOCAL {
+            let lid = usize.from(tgt)
+            let loff = em.local_offs[lid]
+            compute_fp_addr(inout em, X16, loff)
+            if em.local_is_ptr[lid] != 0u8 {
+                a64_ldr64(inout em, X16, X16, 0u32)
+            }
+            if is_aggregate(sr.types, ty) {
+                a64_mov_reg(inout em, X0, X16, true)
+            } else {
+                load_typed(inout em, sr.types, X16, ty)
+            }
+            return true
+        }
+        if tk == sema.TGT_CONST {
+            let cv = sr.const_vals[usize.from(sr.consts[usize.from(tgt)].val_idx)]
+            if cv.kind == sema.CV_SIGNED {
+                a64_mov_imm64(inout em, X0, bitcast.[u64](cv.signed_val))
+                return true
+            }
+            if cv.kind == sema.CV_UNSIGNED {
+                a64_mov_imm64(inout em, X0, cv.unsigned_val)
+                return true
+            }
+            if cv.kind == sema.CV_BOOL {
+                a64_movz(inout em, X0, if cv.bool_val { 1u16 } else { 0u16 }, 0u8, true)
+                return true
+            }
+            if cv.kind == sema.CV_FLOAT {
+                if types.kind_of(sr.types, ty) == types.TK_F32 {
+                    a64_mov_imm64(inout em, X9, u64.from(bitcast.[u32](f32.trunc(cv.float_val))))
+                    a64_fmov_to_s(inout em, V0, X9)
+                } else {
+                    a64_mov_imm64(inout em, X9, bitcast.[u64](cv.float_val))
+                    a64_fmov_to_d(inout em, V0, X9)
+                }
+                return true
+            }
+        }
+        if tk == sema.TGT_CONST_PARAM {
+            a64_mov_imm64(inout em, X0, sr.const_param_values[usize.from(tgt)])
+            return true
+        }
+        em.failed = true
+        diag.error(inout diags, "E_EMIT_AARCH64", ast.span_of(pool, id), "unsupported ident in AArch64")
+        return false
+    }
+    if k == ast.NODE_UNARY_EXPR {
+        let op = u8.trunc(pool.c[idx])
+        let inner = pool.a[idx]
+        if (op == token.TOK_MINUS) and (inner != ast.INVALID_NODE) and (pool.kinds[usize.from(inner)] == ast.NODE_LITERAL_EXPR) and
+            (u8.trunc(pool.c[usize.from(inner)]) == token.TOK_INT_LIT) and types.is_signed_int(sr.types, ty) {
+            let mag = parse_u64_lit(intern.get(strings, pool.names[usize.from(inner)]))
+            a64_mov_imm64(inout em, X0, 0u64 -% mag)
+            return true
+        }
+        if !emit_expr(inout em, pool, sr, strings, inner, true, inout diags) { return false }
+        if op == token.TOK_MINUS {
+            if is_float(sr.types, ty) {
+                a64_fneg(inout em, V0, V0, types.kind_of(sr.types, ty) == types.TK_F64)
+            } else if types.is_signed_int(sr.types, ty) {
+                let is64 = is_int64(sr.types, ty)
+                let ok_lbl = new_label(inout em)
+                a64_subs_reg(inout em, X0, XZR, X0, is64)
+                a64_bcond(inout em, COND_VC, ok_lbl)
+                a64_brk0(inout em)
+                bind_label(inout em, ok_lbl)
+                emit_narrow_range_check(inout em, sr.types, ty)
+                emit_narrow_scalar(inout em, sr.types, ty)
+            } else {
+                a64_sub_reg(inout em, X0, XZR, X0, is_int64(sr.types, ty))
+                emit_narrow_scalar(inout em, sr.types, ty)
+            }
+            return true
+        }
+        if op == token.TOK_BANG {
+            a64_cmp_imm12(inout em, X0, 0u16, false)
+            a64_cset(inout em, X0, COND_EQ)
+            return true
+        }
+        if op == token.TOK_TILDE {
+            a64_mvn_reg(inout em, X0, X0, is_int64(sr.types, ty))
+            emit_narrow_scalar(inout em, sr.types, ty)
+            return true
+        }
+        em.failed = true
+        diag.error(inout diags, "E_EMIT_AARCH64", ast.span_of(pool, id), "unsupported unary op in AArch64")
+        return false
+    }
+    if k == ast.NODE_BINARY_EXPR {
+        return emit_binary(inout em, pool, sr, strings, id, inout diags)
+    }
+    if k == ast.NODE_IF_EXPR {
+        if !emit_expr(inout em, pool, sr, strings, pool.a[idx], true, inout diags) { return false }
+        let else_lbl = new_label(inout em)
+        let end_lbl = new_label(inout em)
+        a64_cbz(inout em, X0, else_lbl, false)
+        if !emit_expr(inout em, pool, sr, strings, pool.b[idx], want_val, inout diags) { return false }
+        if pool.c[idx] != ast.INVALID_NODE {
+            a64_b(inout em, end_lbl)
+            bind_label(inout em, else_lbl)
+            if !emit_expr(inout em, pool, sr, strings, pool.c[idx], want_val, inout diags) { return false }
+            bind_label(inout em, end_lbl)
+        } else {
+            bind_label(inout em, else_lbl)
+        }
+        return true
+    }
+    if k == ast.NODE_LOOP_EXPR {
+        let top_lbl = new_label(inout em)
+        let brk_lbl = new_label(inout em)
+        bind_label(inout em, top_lbl)
+        let lp_pb = em.pushed_bytes
+        Vec.push(inout em.loops, LoopTarget.{ label: pool.names[idx], break_lbl: brk_lbl, cont_lbl: top_lbl, pushed_bytes: lp_pb })
+        let ok = emit_expr(inout em, pool, sr, strings, pool.a[idx], false, inout diags)
+        let _ = Vec.pop(inout em.loops)
+        if !ok { return false }
+        a64_b(inout em, top_lbl)
+        bind_label(inout em, brk_lbl)
+        return true
+    }
+    if k == ast.NODE_CALL_EXPR {
+        return emit_call(inout em, pool, sr, strings, id, ty, inout diags)
+    }
+    if k == ast.NODE_FIELD_EXPR {
+        let base = pool.a[idx]
+        if sr.node_target_kinds[idx] == sema.TGT_SIMD_LANE {
+            let lane = u8.trunc(sr.node_targets[idx])
+            let vty = unwrap_distinct(sr.types, sr.node_types[usize.from(base)])
+            if !emit_expr(inout em, pool, sr, strings, base, true, inout diags) { return false }
+            let sv = sr.types.simd_vecs[usize.from(types.payload_of(sr.types, vty))]
+            let ek = types.kind_of(sr.types, unwrap_distinct(sr.types, sv.elem))
+            if ek == types.TK_F32 {
+                let imm5 = ((u32.from(lane) & 3u32) << 3u32) | 4u32
+                emit32(inout em, 0x5E000400u32 | (imm5 << 16u32) | (u32.from(V0) << 5u32) | u32.from(V0))
+                return true
+            }
+            if ek == types.TK_F64 {
+                let imm5 = ((u32.from(lane) & 1u32) << 4u32) | 8u32
+                emit32(inout em, 0x5E000400u32 | (imm5 << 16u32) | (u32.from(V0) << 5u32) | u32.from(V0))
+                return true
+            }
+            if (ek == types.TK_I32) or (ek == types.TK_U32) {
+                let imm5 = ((u32.from(lane) & 3u32) << 3u32) | 4u32
+                emit32(inout em, 0x0E003C00u32 | (imm5 << 16u32) | (u32.from(V0) << 5u32) | u32.from(X0))
+                if ek == types.TK_I32 { a64_sxtw(inout em, X0, X0) }
+                return true
+            }
+            if (ek == types.TK_U8) or (ek == types.TK_I8) {
+                let imm5 = ((u32.from(lane) & 15u32) << 1u32) | 1u32
+                emit32(inout em, 0x0E003C00u32 | (imm5 << 16u32) | (u32.from(V0) << 5u32) | u32.from(X0))
+                if ek == types.TK_I8 { a64_sxtb(inout em, X0, X0) }
+                return true
+            }
+        }
+        if !emit_place_addr(inout em, pool, sr, strings, id, X16, inout diags) { return false }
+        if is_aggregate(sr.types, ty) {
+            a64_mov_reg(inout em, X0, X16, true)
+        } else {
+            load_typed(inout em, sr.types, X16, ty)
+        }
+        return true
+    }
+    if k == ast.NODE_INDEX_EXPR {
+        let base = pool.a[idx]
+        let idx_node = pool.b[idx]
+        let bty = unwrap_distinct(sr.types, sr.node_types[usize.from(base)])
+        if is_simd_128(sr.types, bty) {
+            if !emit_expr(inout em, pool, sr, strings, base, true, inout diags) { return false }
+            push_q(inout em, V0)
+            if !emit_expr(inout em, pool, sr, strings, idx_node, true, inout diags) { return false }
+            let sv = sr.types.simd_vecs[usize.from(types.payload_of(sr.types, bty))]
+            let esz = type_size_u32(sr.types, sv.elem)
+            a64_mov_imm64(inout em, X10, u64.from(sv.lanes))
+            a64_cmp_reg(inout em, X0, X10, true)
+            let ok_lbl = new_label(inout em)
+            a64_bcond(inout em, COND_CC, ok_lbl)
+            a64_brk0(inout em)
+            bind_label(inout em, ok_lbl)
+            a64_mov_imm64(inout em, X10, u64.from(esz))
+            a64_mul_reg(inout em, X0, X0, X10, true)
+            a64_mov_reg(inout em, X16, SP, true)
+            a64_add_reg(inout em, X16, X16, X0, true)
+            load_typed(inout em, sr.types, X16, sv.elem)
+            a64_add_imm12(inout em, SP, SP, 16u16, true)
+            if em.pushed_bytes >= 16u32 { em.pushed_bytes = em.pushed_bytes - 16u32 }
+            return true
+        }
+        if !emit_place_addr(inout em, pool, sr, strings, id, X16, inout diags) { return false }
+        if is_aggregate(sr.types, ty) {
+            a64_mov_reg(inout em, X0, X16, true)
+        } else {
+            load_typed(inout em, sr.types, X16, ty)
+        }
+        return true
+    }
+    if k == ast.NODE_STRUCT_LIT_EXPR {
+        if types.kind_of(sr.types, ty) != types.TK_STRUCT {
+            em.failed = true
+            diag.error(inout diags, "E_EMIT_AARCH64", ast.span_of(pool, id), "unsupported struct literal type in AArch64")
+            return false
+        }
+        let tmp_slot = em.expr_slots[idx]
+        let sz = align_up_u32(type_size_u32(sr.types, ty), 16u32)
+        compute_fp_addr(inout em, X15, tmp_slot)
+        emit_memzero_const(inout em, X15, sz)
+        let sp = usize.from(types.payload_of(sr.types, ty))
+        let sl = types.struct_layout_of(sr.types, ty)
+        let s = pool.a[idx]
+        let c = pool.b[idx]
+        let nf = Vec.len(sr.types.structs[sp].fields)
+        for i in 0u32..c {
+            let fi_node = pool.lists[usize.from(s + i)]
+            let fname = pool.names[usize.from(fi_node)]
+            let fval = pool.a[usize.from(fi_node)]
+            for fk in 0usize..nf {
+                if sr.types.structs[sp].fields[fk].name == fname {
+                    if !emit_expr(inout em, pool, sr, strings, fval, true, inout diags) { return false }
+                    compute_fp_addr(inout em, X16, tmp_slot)
+                    let foff = u32.trunc(sl.fields[fk].byte_offset)
+                    if foff > 0u32 {
+                        if foff <= 4095u32 {
+                            a64_add_imm12(inout em, X16, X16, u16.trunc(foff), true)
+                        } else {
+                            a64_mov_imm64(inout em, X17, u64.from(foff))
+                            a64_add_reg(inout em, X16, X16, X17, true)
+                        }
+                    }
+                    let fty = sr.types.structs[sp].fields[fk].ty
+                    if is_aggregate(sr.types, fty) {
+                        emit_memcpy_const(inout em, X16, X0, type_size_u32(sr.types, fty))
+                    } else {
+                        store_typed(inout em, sr.types, X16, fty)
+                    }
+                    break
+                }
+            }
+        }
+        compute_fp_addr(inout em, X0, tmp_slot)
+        return true
+    }
+    if k == ast.NODE_ARRAY_EXPR {
+        let tmp_slot = em.expr_slots[idx]
+        let ai = sr.types.arrays[usize.from(types.payload_of(sr.types, ty))]
+        let esz = type_size_u32(sr.types, ai.elem)
+        let s = pool.a[idx]
+        let c = pool.b[idx]
+        for i in 0u32..c {
+            if !emit_expr(inout em, pool, sr, strings, pool.lists[usize.from(s + i)], true, inout diags) { return false }
+            compute_fp_addr(inout em, X16, tmp_slot)
+            let off = i * esz
+            if off > 0u32 {
+                if off <= 4095u32 {
+                    a64_add_imm12(inout em, X16, X16, u16.trunc(off), true)
+                } else {
+                    a64_mov_imm64(inout em, X17, u64.from(off))
+                    a64_add_reg(inout em, X16, X16, X17, true)
+                }
+            }
+            if is_aggregate(sr.types, ai.elem) {
+                emit_memcpy_const(inout em, X16, X0, esz)
+            } else {
+                store_typed(inout em, sr.types, X16, ai.elem)
+            }
+        }
+        compute_fp_addr(inout em, X0, tmp_slot)
+        return true
+    }
+
+    em.failed = true
+    diag.error(inout diags, "E_EMIT_AARCH64", ast.span_of(pool, id), "unsupported expression in AArch64")
+    false
+}
+
+fn emit_binary(
+    inout em: Aarch64Emitter,
+    in pool: ast.AstPool,
+    in sr: sema.SemaResult,
+    in strings: intern.StringInterner,
+    id: u32,
+    inout diags: diag.DiagBag,
+) -> bool needs Alloc {
+    let idx = usize.from(id)
+    let op = u8.trunc(pool.c[idx])
+    let lhs = pool.a[idx]
+    let rhs = pool.b[idx]
+    let lt = unwrap_distinct(sr.types, sr.node_types[usize.from(lhs)])
+    let rt = unwrap_distinct(sr.types, sr.node_types[usize.from(rhs)])
+
+    if (op == token.TOK_KW_AND) or (op == token.TOK_KW_OR) {
+        if !emit_expr(inout em, pool, sr, strings, lhs, true, inout diags) { return false }
+        let skip = new_label(inout em)
+        if op == token.TOK_KW_AND { a64_cbz(inout em, X0, skip, false) } else { a64_cbnz(inout em, X0, skip, false) }
+        if !emit_expr(inout em, pool, sr, strings, rhs, true, inout diags) { return false }
+        bind_label(inout em, skip)
+        return true
+    }
+
+    if is_simd_128(sr.types, lt) and is_simd_128(sr.types, rt) {
+        let sv = sr.types.simd_vecs[usize.from(types.payload_of(sr.types, lt))]
+        let ek = types.kind_of(sr.types, unwrap_distinct(sr.types, sv.elem))
+        if !emit_expr(inout em, pool, sr, strings, lhs, true, inout diags) { return false }
+        push_q(inout em, V0)
+        if !emit_expr(inout em, pool, sr, strings, rhs, true, inout diags) { return false }
+        pop_q(inout em, V1)
+        if (ek == types.TK_F32) and (sv.lanes == 4u32) {
+            if op == token.TOK_PLUS {
+                a64_neon_bin(inout em, 0x4E20D400u32, V0, V1, V0)
+                return true
+            }
+            if op == token.TOK_MINUS {
+                a64_neon_bin(inout em, 0x4EA0D400u32, V0, V1, V0)
+                return true
+            }
+            if op == token.TOK_STAR {
+                a64_neon_bin(inout em, 0x6E20DC00u32, V0, V1, V0)
+                return true
+            }
+            if op == token.TOK_SLASH {
+                a64_neon_bin(inout em, 0x6E20FC00u32, V0, V1, V0)
+                return true
+            }
+        } else if (ek == types.TK_F64) and (sv.lanes == 2u32) {
+            if op == token.TOK_PLUS {
+                a64_neon_bin(inout em, 0x4E60D400u32, V0, V1, V0)
+                return true
+            }
+            if op == token.TOK_MINUS {
+                a64_neon_bin(inout em, 0x4EE0D400u32, V0, V1, V0)
+                return true
+            }
+            if op == token.TOK_STAR {
+                a64_neon_bin(inout em, 0x6E60DC00u32, V0, V1, V0)
+                return true
+            }
+            if op == token.TOK_SLASH {
+                a64_neon_bin(inout em, 0x6E60FC00u32, V0, V1, V0)
+                return true
+            }
+        } else if ((ek == types.TK_I32) or (ek == types.TK_U32)) and (sv.lanes == 4u32) {
+            if (op == token.TOK_PLUS) or (op == token.TOK_PLUS_PERCENT) {
+                a64_neon_bin(inout em, 0x4EA08400u32, V0, V1, V0)
+                return true
+            }
+            if (op == token.TOK_MINUS) or (op == token.TOK_MINUS_PERCENT) {
+                a64_neon_bin(inout em, 0x6EA08400u32, V0, V1, V0)
+                return true
+            }
+            if (op == token.TOK_STAR) or (op == token.TOK_STAR_PERCENT) {
+                a64_neon_bin(inout em, 0x4EA09C00u32, V0, V1, V0)
+                return true
+            }
+            if op == token.TOK_AMP {
+                a64_neon_bin(inout em, 0x4E201C00u32, V0, V1, V0)
+                return true
+            }
+            if op == token.TOK_PIPE {
+                a64_neon_bin(inout em, 0x4EA01C00u32, V0, V1, V0)
+                return true
+            }
+            if op == token.TOK_CARET {
+                a64_neon_bin(inout em, 0x6E201C00u32, V0, V1, V0)
+                return true
+            }
+        } else if ((ek == types.TK_U8) or (ek == types.TK_I8)) and (sv.lanes == 16u32) {
+            if (op == token.TOK_PLUS) or (op == token.TOK_PLUS_PERCENT) {
+                a64_neon_bin(inout em, 0x4E208400u32, V0, V1, V0)
+                return true
+            }
+            if (op == token.TOK_MINUS) or (op == token.TOK_MINUS_PERCENT) {
+                a64_neon_bin(inout em, 0x6E208400u32, V0, V1, V0)
+                return true
+            }
+            if op == token.TOK_AMP {
+                a64_neon_bin(inout em, 0x4E201C00u32, V0, V1, V0)
+                return true
+            }
+            if op == token.TOK_PIPE {
+                a64_neon_bin(inout em, 0x4EA01C00u32, V0, V1, V0)
+                return true
+            }
+            if op == token.TOK_CARET {
+                a64_neon_bin(inout em, 0x6E201C00u32, V0, V1, V0)
+                return true
+            }
+        }
+        em.failed = true
+        diag.error(inout diags, "E_EMIT_AARCH64", ast.span_of(pool, id), "unsupported NEON binary op")
+        return false
+    }
+
+    if is_float(sr.types, lt) {
+        let is64 = types.kind_of(sr.types, lt) == types.TK_F64
+        if !emit_expr(inout em, pool, sr, strings, lhs, true, inout diags) { return false }
+        push_q(inout em, V0)
+        if !emit_expr(inout em, pool, sr, strings, rhs, true, inout diags) { return false }
+        pop_q(inout em, V1)
+        if op == token.TOK_PLUS {
+            a64_fp_bin(inout em, 0x1E202800u32, V0, V1, V0, is64)
+            return true
+        }
+        if op == token.TOK_MINUS {
+            a64_fp_bin(inout em, 0x1E203800u32, V0, V1, V0, is64)
+            return true
+        }
+        if op == token.TOK_STAR {
+            a64_fp_bin(inout em, 0x1E200800u32, V0, V1, V0, is64)
+            return true
+        }
+        if op == token.TOK_SLASH {
+            a64_fp_bin(inout em, 0x1E201800u32, V0, V1, V0, is64)
+            return true
+        }
+        a64_fcmp(inout em, V1, V0, is64)
+        if op == token.TOK_EQ_EQ {
+            a64_cset(inout em, X0, COND_EQ)
+            return true
+        }
+        if op == token.TOK_BANG_EQ {
+            a64_cset(inout em, X0, COND_NE)
+            return true
+        }
+        if op == token.TOK_LT {
+            a64_cset(inout em, X0, COND_CC)
+            return true
+        }
+        if op == token.TOK_LT_EQ {
+            a64_cset(inout em, X0, COND_LS)
+            return true
+        }
+        if op == token.TOK_GT {
+            a64_cset(inout em, X0, COND_GT)
+            return true
+        }
+        if op == token.TOK_GT_EQ {
+            a64_cset(inout em, X0, COND_GE)
+            return true
+        }
+        em.failed = true
+        diag.error(inout diags, "E_EMIT_AARCH64", ast.span_of(pool, id), "unsupported float op in AArch64")
+        return false
+    }
+
+    let is64 = is_int64(sr.types, lt)
+    let sgn = types.is_signed_int(sr.types, lt)
+    let ltk = types.kind_of(sr.types, lt)
+    if !emit_expr(inout em, pool, sr, strings, lhs, true, inout diags) { return false }
+    push_gp(inout em, X0)
+    if !emit_expr(inout em, pool, sr, strings, rhs, true, inout diags) { return false }
+    pop_gp(inout em, X9)
+
+    if op == token.TOK_PLUS {
+        a64_adds_reg(inout em, X0, X9, X0, is64)
+        let ok_lbl = new_label(inout em)
+        a64_bcond(inout em, if sgn { COND_VC } else { COND_CC }, ok_lbl)
+        a64_brk0(inout em)
+        bind_label(inout em, ok_lbl)
+        if (ltk == types.TK_I8) or (ltk == types.TK_I16) {
+            let lo: u64 = if ltk == types.TK_I8 { bitcast.[u64](-128i64) } else { bitcast.[u64](-32768i64) }
+            let hi: u64 = if ltk == types.TK_I8 { 127u64 } else { 32767u64 }
+            let trap_l = new_label(inout em)
+            let nok_l = new_label(inout em)
+            a64_sxtw(inout em, X11, X0)
+            a64_mov_imm64(inout em, X12, lo)
+            a64_cmp_reg(inout em, X11, X12, true)
+            a64_bcond(inout em, COND_LT, trap_l)
+            a64_mov_imm64(inout em, X12, hi)
+            a64_cmp_reg(inout em, X11, X12, true)
+            a64_bcond(inout em, COND_LE, nok_l)
+            bind_label(inout em, trap_l)
+            a64_brk0(inout em)
+            bind_label(inout em, nok_l)
+        } else if (ltk == types.TK_U8) or (ltk == types.TK_U16) {
+            let hi: u64 = if ltk == types.TK_U8 { 255u64 } else { 65535u64 }
+            let nok_l = new_label(inout em)
+            a64_mov_imm64(inout em, X12, hi)
+            a64_cmp_reg(inout em, X0, X12, false)
+            a64_bcond(inout em, COND_LS, nok_l)
+            a64_brk0(inout em)
+            bind_label(inout em, nok_l)
+        }
+        emit_narrow_scalar(inout em, sr.types, lt)
+        return true
+    }
+    if op == token.TOK_PLUS_PERCENT {
+        a64_add_reg(inout em, X0, X9, X0, is64)
+        emit_narrow_scalar(inout em, sr.types, lt)
+        return true
+    }
+    if op == token.TOK_MINUS {
+        a64_subs_reg(inout em, X0, X9, X0, is64)
+        let ok_lbl = new_label(inout em)
+        a64_bcond(inout em, if sgn { COND_VC } else { COND_CS }, ok_lbl)
+        a64_brk0(inout em)
+        bind_label(inout em, ok_lbl)
+        if (ltk == types.TK_I8) or (ltk == types.TK_I16) {
+            let lo: u64 = if ltk == types.TK_I8 { bitcast.[u64](-128i64) } else { bitcast.[u64](-32768i64) }
+            let hi: u64 = if ltk == types.TK_I8 { 127u64 } else { 32767u64 }
+            let trap_l = new_label(inout em)
+            let nok_l = new_label(inout em)
+            a64_sxtw(inout em, X11, X0)
+            a64_mov_imm64(inout em, X12, lo)
+            a64_cmp_reg(inout em, X11, X12, true)
+            a64_bcond(inout em, COND_LT, trap_l)
+            a64_mov_imm64(inout em, X12, hi)
+            a64_cmp_reg(inout em, X11, X12, true)
+            a64_bcond(inout em, COND_LE, nok_l)
+            bind_label(inout em, trap_l)
+            a64_brk0(inout em)
+            bind_label(inout em, nok_l)
+        } else if (ltk == types.TK_U8) or (ltk == types.TK_U16) {
+            let hi: u64 = if ltk == types.TK_U8 { 255u64 } else { 65535u64 }
+            let nok_l = new_label(inout em)
+            a64_mov_imm64(inout em, X12, hi)
+            a64_cmp_reg(inout em, X0, X12, false)
+            a64_bcond(inout em, COND_LS, nok_l)
+            a64_brk0(inout em)
+            bind_label(inout em, nok_l)
+        }
+        emit_narrow_scalar(inout em, sr.types, lt)
+        return true
+    }
+    if op == token.TOK_MINUS_PERCENT {
+        a64_sub_reg(inout em, X0, X9, X0, is64)
+        emit_narrow_scalar(inout em, sr.types, lt)
+        return true
+    }
+    if op == token.TOK_STAR {
+        let ok_lbl = new_label(inout em)
+        if (!is64) and sgn {
+            a64_smull(inout em, X0, X9, X0)
+            a64_sxtw(inout em, X10, X0)
+            a64_cmp_reg(inout em, X0, X10, true)
+            a64_bcond(inout em, COND_EQ, ok_lbl)
+            a64_brk0(inout em)
+            bind_label(inout em, ok_lbl)
+        } else if (!is64) and (!sgn) {
+            a64_umull(inout em, X0, X9, X0)
+            a64_lsr_imm32(inout em, X10, X0)
+            a64_cbz(inout em, X10, ok_lbl, true)
+            a64_brk0(inout em)
+            bind_label(inout em, ok_lbl)
+        } else if sgn {
+            a64_mul_reg(inout em, X11, X9, X0, true)
+            a64_smulh(inout em, X10, X9, X0)
+            a64_asr_imm63(inout em, X12, X11)
+            a64_cmp_reg(inout em, X10, X12, true)
+            a64_bcond(inout em, COND_EQ, ok_lbl)
+            a64_brk0(inout em)
+            bind_label(inout em, ok_lbl)
+            a64_mov_reg(inout em, X0, X11, true)
+        } else {
+            a64_mul_reg(inout em, X11, X9, X0, true)
+            a64_umulh(inout em, X10, X9, X0)
+            a64_cbz(inout em, X10, ok_lbl, true)
+            a64_brk0(inout em)
+            bind_label(inout em, ok_lbl)
+            a64_mov_reg(inout em, X0, X11, true)
+        }
+        emit_narrow_range_check(inout em, sr.types, lt)
+        emit_narrow_scalar(inout em, sr.types, lt)
+        return true
+    }
+    if op == token.TOK_STAR_PERCENT {
+        a64_mul_reg(inout em, X0, X9, X0, is64)
+        emit_narrow_scalar(inout em, sr.types, lt)
+        return true
+    }
+    if (op == token.TOK_SLASH) or (op == token.TOK_PERCENT) {
+        let nz_lbl = new_label(inout em)
+        a64_cbnz(inout em, X0, nz_lbl, is64)
+        a64_brk0(inout em)
+        bind_label(inout em, nz_lbl)
+        if sgn {
+            let div_ok = new_label(inout em)
+            a64_mov_imm64(inout em, X11, bitcast.[u64](-1i64))
+            a64_cmp_reg(inout em, X0, X11, is64)
+            a64_bcond(inout em, COND_NE, div_ok)
+            a64_mov_imm64(inout em, X11, if is64 { 0x8000000000000000u64 } else { 0x80000000u64 })
+            a64_cmp_reg(inout em, X9, X11, is64)
+            a64_bcond(inout em, COND_NE, div_ok)
+            a64_brk0(inout em)
+            bind_label(inout em, div_ok)
+        }
+        if op == token.TOK_SLASH {
+            if sgn {
+                a64_sdiv_reg(inout em, X0, X9, X0, is64)
+                emit_narrow_range_check(inout em, sr.types, lt)
+            } else {
+                a64_udiv_reg(inout em, X0, X9, X0, is64)
+            }
+        } else {
+            if sgn { a64_sdiv_reg(inout em, X10, X9, X0, is64) } else { a64_udiv_reg(inout em, X10, X9, X0, is64) }
+            a64_msub_reg(inout em, X0, X10, X0, X9, is64)
+        }
+        emit_narrow_scalar(inout em, sr.types, lt)
+        return true
+    }
+    if op == token.TOK_AMP {
+        a64_and_reg(inout em, X0, X9, X0, is64)
+        emit_narrow_scalar(inout em, sr.types, lt)
+        return true
+    }
+    if op == token.TOK_PIPE {
+        a64_orr_reg(inout em, X0, X9, X0, is64)
+        emit_narrow_scalar(inout em, sr.types, lt)
+        return true
+    }
+    if op == token.TOK_CARET {
+        a64_eor_reg(inout em, X0, X9, X0, is64)
+        emit_narrow_scalar(inout em, sr.types, lt)
+        return true
+    }
+    if op == token.TOK_SHL {
+        a64_lsl_reg(inout em, X0, X9, X0, is64)
+        emit_narrow_scalar(inout em, sr.types, lt)
+        return true
+    }
+    if op == token.TOK_SHR {
+        if sgn { a64_asr_reg(inout em, X0, X9, X0, is64) } else { a64_lsr_reg(inout em, X0, X9, X0, is64) }
+        emit_narrow_scalar(inout em, sr.types, lt)
+        return true
+    }
+    a64_cmp_reg(inout em, X9, X0, is64)
+    if op == token.TOK_EQ_EQ {
+        a64_cset(inout em, X0, COND_EQ)
+        return true
+    }
+    if op == token.TOK_BANG_EQ {
+        a64_cset(inout em, X0, COND_NE)
+        return true
+    }
+    if op == token.TOK_LT { a64_cset(inout em, X0, if sgn { COND_LT } else {
+        COND_CC })
+        return true
+    }
+    if op == token.TOK_LT_EQ { a64_cset(inout em, X0, if sgn { COND_LE } else {
+        COND_LS })
+        return true
+    }
+    if op == token.TOK_GT { a64_cset(inout em, X0, if sgn { COND_GT } else {
+        COND_HI })
+        return true
+    }
+    if op == token.TOK_GT_EQ { a64_cset(inout em, X0, if sgn { COND_GE } else {
+        COND_CS })
+        return true
+    }
+    em.failed = true
+    diag.error(inout diags, "E_EMIT_AARCH64", ast.span_of(pool, id), "unsupported binary op in AArch64")
+    false
+}
+
+fn emit_call(
+    inout em: Aarch64Emitter,
+    in pool: ast.AstPool,
+    in sr: sema.SemaResult,
+    in strings: intern.StringInterner,
+    id: u32,
+    ty: u32,
+    inout diags: diag.DiagBag,
+) -> bool needs Alloc {
+    let idx = usize.from(id)
+    let tk = sr.node_target_kinds[idx]
+    let target = sr.node_targets[idx]
+    let s = pool.a[idx]
+    let c = pool.b[idx]
+
+    if tk == sema.TGT_BUILTIN_ASSERT {
+        if c >= 1u32 {
+            let cond = pool.a[usize.from(pool.lists[usize.from(s)])]
+            if !emit_expr(inout em, pool, sr, strings, cond, true, inout diags) { return false }
+            let ok_lbl = new_label(inout em)
+            a64_cbnz(inout em, X0, ok_lbl, false)
+            a64_brk0(inout em)
+            bind_label(inout em, ok_lbl)
+        }
+        return true
+    }
+
+    if (tk == sema.TGT_BUILTIN_PRINT) or (tk == sema.TGT_BUILTIN_PRINTLN) {
+        if !em.allow_linux_syscalls {
+            em.failed = true
+            diag.error(inout diags, "E_EMIT_AARCH64", ast.span_of(pool, id), "AArch64 print/println is only supported on Linux ELF executables")
+            return false
+        }
+        if c == 1u32 {
+            let ae = pool.a[usize.from(pool.lists[usize.from(s)])]
+            if (pool.kinds[usize.from(ae)] == ast.NODE_LITERAL_EXPR) and (u8.trunc(pool.c[usize.from(ae)]) == token.TOK_STRING_LIT) {
+                var dec = unquote_str(intern.get(strings, pool.names[usize.from(ae)]))
+                if tk == sema.TGT_BUILTIN_PRINTLN { String.push_str(inout dec, "\n") }
+                let ro_off = add_rodata_str(inout em, String.as_str(dec))
+                a64_movz(inout em, X0, 1u16, 0u8, true)
+                a64_adrp_add_rodata(inout em, X1, ro_off)
+                a64_mov_imm64(inout em, X2, u64.from(String.len(dec)))
+                a64_movz(inout em, X8, 64u16, 0u8, true)
+                a64_svc0(inout em)
+                return true
+            }
+        }
+        em.failed = true
+        diag.error(inout diags, "E_EMIT_AARCH64", ast.span_of(pool, id), "AArch64 print supports string literals")
+        return false
+    }
+
+    if (tk == sema.TGT_BUILTIN_CAST_FROM) or (tk == sema.TGT_BUILTIN_CAST_TRUNC) or
+        (tk == sema.TGT_BUILTIN_CAST_SAT) or (tk == sema.TGT_BUILTIN_BITCAST) {
+        let ae = pool.a[usize.from(pool.lists[usize.from(s)])]
+        let src_ty = unwrap_distinct(sr.types, sr.node_types[usize.from(ae)])
+        if !emit_expr(inout em, pool, sr, strings, ae, true, inout diags) { return false }
+        let src_fp = is_float(sr.types, src_ty)
+        let dst_fp = is_float(sr.types, ty)
+        let src_fp64 = types.kind_of(sr.types, src_ty) == types.TK_F64
+        let dst_fp64 = types.kind_of(sr.types, ty) == types.TK_F64
+        let dk = types.kind_of(sr.types, ty)
+        if tk == sema.TGT_BUILTIN_BITCAST {
+            if src_fp and (!dst_fp) {
+                if src_fp64 { a64_fmov_from_d(inout em, X0, V0) } else { a64_fmov_from_s(inout em, X0, V0) }
+            } else if (!src_fp) and dst_fp {
+                if dst_fp64 { a64_fmov_to_d(inout em, V0, X0) } else { a64_fmov_to_s(inout em, V0, X0) }
+            }
+            return true
+        }
+        if (!src_fp) and dst_fp {
+            if types.is_signed_int(sr.types, src_ty) {
+                a64_scvtf(inout em, V0, X0, is_int64(sr.types, src_ty), dst_fp64)
+            } else {
+                a64_ucvtf(inout em, V0, X0, is_int64(sr.types, src_ty), dst_fp64)
+            }
+            return true
+        }
+        if src_fp and (!dst_fp) {
+            if types.is_signed_int(sr.types, ty) {
+                a64_fcvtzs(inout em, X0, V0, is_int64(sr.types, ty), src_fp64)
+                if (tk == sema.TGT_BUILTIN_CAST_SAT) and ((dk == types.TK_I8) or (dk == types.TK_I16)) {
+                    let lo: u64 = if dk == types.TK_I8 { bitcast.[u64](-128i64) } else { bitcast.[u64](-32768i64) }
+                    let hi: u64 = if dk == types.TK_I8 { 127u64 } else { 32767u64 }
+                    a64_sxtw(inout em, X0, X0)
+                    a64_mov_imm64(inout em, X10, lo)
+                    a64_cmp_reg(inout em, X0, X10, true)
+                    a64_csel(inout em, X0, X10, X0, COND_LT, true)
+                    a64_mov_imm64(inout em, X10, hi)
+                    a64_cmp_reg(inout em, X0, X10, true)
+                    a64_csel(inout em, X0, X10, X0, COND_GT, true)
+                }
+            } else {
+                a64_fcvtzu(inout em, X0, V0, is_int64(sr.types, ty), src_fp64)
+                if (tk == sema.TGT_BUILTIN_CAST_SAT) and ((dk == types.TK_U8) or (dk == types.TK_U16)) {
+                    let hi: u64 = if dk == types.TK_U8 { 255u64 } else { 65535u64 }
+                    a64_mov_imm64(inout em, X10, hi)
+                    a64_cmp_reg(inout em, X0, X10, true)
+                    a64_csel(inout em, X0, X10, X0, COND_HI, true)
+                }
+            }
+            emit_narrow_scalar(inout em, sr.types, ty)
+            return true
+        }
+        if src_fp and dst_fp {
+            if (!src_fp64) and dst_fp64 { emit32(inout em, 0x1E22C000u32) }
+            else if src_fp64 and (!dst_fp64) { emit32(inout em, 0x1E624000u32) }
+            return true
+        }
+        if tk == sema.TGT_BUILTIN_CAST_SAT {
+            let ss = types.is_signed_int(sr.types, src_ty)
+            let ds = types.is_signed_int(sr.types, ty)
+            if !is_int64(sr.types, src_ty) {
+                if ss { a64_sxtw(inout em, X0, X0) } else { a64_mov_reg(inout em, X0, X0, false) }
+            }
+            if ds {
+                var lo: u64 = 0x8000000000000000u64
+                var hi: u64 = 0x7FFFFFFFFFFFFFFFu64
+                if dk == types.TK_I8 {
+                    lo = bitcast.[u64](-128i64)
+                    hi = 127u64
+                } else if dk == types.TK_I16 {
+                    lo = bitcast.[u64](-32768i64)
+                    hi = 32767u64
+                } else if dk == types.TK_I32 {
+                    lo = bitcast.[u64](-2147483648i64)
+                    hi = 2147483647u64
+                }
+                if !ss {
+                    a64_mov_imm64(inout em, X10, hi)
+                    a64_cmp_reg(inout em, X0, X10, true)
+                    a64_csel(inout em, X0, X10, X0, COND_HI, true)
+                } else if (dk != types.TK_I64) and (dk != types.TK_ISIZE) {
+                    a64_mov_imm64(inout em, X10, lo)
+                    a64_cmp_reg(inout em, X0, X10, true)
+                    a64_csel(inout em, X0, X10, X0, COND_LT, true)
+                    a64_mov_imm64(inout em, X10, hi)
+                    a64_cmp_reg(inout em, X0, X10, true)
+                    a64_csel(inout em, X0, X10, X0, COND_GT, true)
+                }
+            } else {
+                var hi: u64 = 0xFFFFFFFFFFFFFFFFu64
+                if dk == types.TK_U8 { hi = 0xFFu64 }
+                else if dk == types.TK_U16 { hi = 0xFFFFu64 }
+                else if dk == types.TK_U32 { hi = 0xFFFFFFFFu64 }
+                if ss {
+                    a64_cmp_imm12(inout em, X0, 0u16, true)
+                    a64_csel(inout em, X0, XZR, X0, COND_LT, true)
+                }
+                if hi != 0xFFFFFFFFFFFFFFFFu64 {
+                    a64_mov_imm64(inout em, X10, hi)
+                    a64_cmp_reg(inout em, X0, X10, true)
+                    a64_csel(inout em, X0, X10, X0, COND_HI, true)
+                }
+            }
+            emit_narrow_scalar(inout em, sr.types, ty)
+            return true
+        }
+        if dk == types.TK_I8 { a64_sxtb(inout em, X0, X0) }
+        else if dk == types.TK_I16 { a64_sxth(inout em, X0, X0) }
+        else if dk == types.TK_U8 { a64_uxtb(inout em, X0, X0) }
+        else if dk == types.TK_U16 { a64_uxth(inout em, X0, X0) }
+        else if dk == types.TK_U32 { a64_mov_reg(inout em, X0, X0, false) }
+        else if dk == types.TK_I32 { a64_sxtw(inout em, X0, X0) }
+        else if ((dk == types.TK_I64) or (dk == types.TK_ISIZE)) and types.is_signed_int(sr.types, src_ty) and (!is_int64(sr.types, src_ty)) {
+            a64_sxtw(inout em, X0, X0)
+        } else if ((dk == types.TK_U64) or (dk == types.TK_USIZE)) and (!types.is_signed_int(sr.types, src_ty)) and (!is_int64(sr.types, src_ty)) {
+            a64_mov_reg(inout em, X0, X0, false)
+        }
+        return true
+    }
+
+    if tk == sema.TGT_SIMD_OP {
+        let mname = callee_method_name(pool, strings, id)
+        let sv = sr.types.simd_vecs[usize.from(types.payload_of(sr.types, target))]
+        let ek = types.kind_of(sr.types, unwrap_distinct(sr.types, sv.elem))
+        if mname == "splat" {
+            let ae = pool.a[usize.from(pool.lists[usize.from(s)])]
+            if !emit_expr(inout em, pool, sr, strings, ae, true, inout diags) { return false }
+            if (ek == types.TK_F32) and (sv.lanes == 4u32) {
+                emit32(inout em, 0x4E040400u32 | (u32.from(V0) << 5u32) | u32.from(V0))
+                return true
+            }
+            if (ek == types.TK_F64) and (sv.lanes == 2u32) {
+                emit32(inout em, 0x4E080400u32 | (u32.from(V0) << 5u32) | u32.from(V0))
+                return true
+            }
+            if ((ek == types.TK_I32) or (ek == types.TK_U32)) and (sv.lanes == 4u32) {
+                emit32(inout em, 0x4E040C00u32 | (u32.from(X0) << 5u32) | u32.from(V0))
+                return true
+            }
+            if ((ek == types.TK_U8) or (ek == types.TK_I8)) and (sv.lanes == 16u32) {
+                emit32(inout em, 0x4E010C00u32 | (u32.from(X0) << 5u32) | u32.from(V0))
+                return true
+            }
+        }
+        if mname == "new" {
+            a64_sub_imm12(inout em, SP, SP, 16u16, true)
+            em.pushed_bytes = em.pushed_bytes + 16u32
+            a64_movz(inout em, X9, 0u16, 0u8, true)
+            a64_str64(inout em, X9, SP, 0u32)
+            a64_str64(inout em, X9, SP, 8u32)
+            for li in 0u32..c {
+                let ae = pool.a[usize.from(pool.lists[usize.from(s + li)])]
+                if !emit_expr(inout em, pool, sr, strings, ae, true, inout diags) { return false }
+                a64_ldr_q(inout em, V2, SP, 0u32)
+                if (ek == types.TK_F32) and (sv.lanes == 4u32) {
+                    let imm5 = ((li & 3u32) << 3u32) | 4u32
+                    emit32(inout em, 0x6E000400u32 | (imm5 << 16u32) | (u32.from(V0) << 5u32) | u32.from(V2))
+                } else if (ek == types.TK_F64) and (sv.lanes == 2u32) {
+                    let imm5 = ((li & 1u32) << 4u32) | 8u32
+                    emit32(inout em, 0x6E000400u32 | (imm5 << 16u32) | (u32.from(V0) << 5u32) | u32.from(V2))
+                } else if ((ek == types.TK_I32) or (ek == types.TK_U32)) and (sv.lanes == 4u32) {
+                    let imm5 = ((li & 3u32) << 3u32) | 4u32
+                    emit32(inout em, 0x4E001C00u32 | (imm5 << 16u32) | (u32.from(X0) << 5u32) | u32.from(V2))
+                } else if ((ek == types.TK_U8) or (ek == types.TK_I8)) and (sv.lanes == 16u32) {
+                    let imm5 = ((li & 15u32) << 1u32) | 1u32
+                    emit32(inout em, 0x4E001C00u32 | (imm5 << 16u32) | (u32.from(X0) << 5u32) | u32.from(V2))
+                } else {
+                    em.failed = true
+                    diag.error(inout diags, "E_EMIT_AARCH64", ast.span_of(pool, id), "unsupported NEON vec.new element type")
+                    return false
+                }
+                a64_str_q(inout em, V2, SP, 0u32)
+            }
+            a64_ldr_q(inout em, V0, SP, 0u32)
+            a64_add_imm12(inout em, SP, SP, 16u16, true)
+            if em.pushed_bytes >= 16u32 { em.pushed_bytes = em.pushed_bytes - 16u32 }
+            return true
+        }
+        if mname == "load" {
+            let src_e = pool.a[usize.from(pool.lists[usize.from(s)])]
+            let off_e = pool.a[usize.from(pool.lists[usize.from(s + 1u32)])]
+            let src_ty = unwrap_distinct(sr.types, sr.node_types[usize.from(src_e)])
+            if !emit_place_addr(inout em, pool, sr, strings, src_e, X9, inout diags) { return false }
+            push_gp(inout em, X9)
+            if !emit_expr(inout em, pool, sr, strings, off_e, true, inout diags) { return false }
+            pop_gp(inout em, X9)
+            if types.kind_of(sr.types, src_ty) == types.TK_ARRAY {
+                let ai = sr.types.arrays[usize.from(types.payload_of(sr.types, src_ty))]
+                if u64.from(sv.lanes) > ai.length {
+                    emit32(inout em, 0xD4200020u32) // brk #1
+                } else {
+                    let ok_lbl = new_label(inout em)
+                    a64_mov_imm64(inout em, X10, ai.length - u64.from(sv.lanes))
+                    a64_cmp_reg(inout em, X0, X10, true)
+                    a64_bcond(inout em, COND_LS, ok_lbl)
+                    emit32(inout em, 0xD4200020u32) // brk #1
+                    bind_label(inout em, ok_lbl)
+                }
+            }
+            a64_mov_imm64(inout em, X10, u64.from(type_size_u32(sr.types, sv.elem)))
+            a64_mul_reg(inout em, X0, X0, X10, true)
+            a64_add_reg(inout em, X16, X9, X0, true)
+            a64_ldr_q(inout em, V0, X16, 0u32)
+            return true
+        }
+        if mname == "store" {
+            let dst_e = pool.a[usize.from(pool.lists[usize.from(s)])]
+            let off_e = pool.a[usize.from(pool.lists[usize.from(s + 1u32)])]
+            let val_e = pool.a[usize.from(pool.lists[usize.from(s + 2u32)])]
+            let dst_ty = unwrap_distinct(sr.types, sr.node_types[usize.from(dst_e)])
+            if !emit_place_addr(inout em, pool, sr, strings, dst_e, X9, inout diags) { return false }
+            push_gp(inout em, X9)
+            if !emit_expr(inout em, pool, sr, strings, off_e, true, inout diags) { return false }
+            push_gp(inout em, X0)
+            if !emit_expr(inout em, pool, sr, strings, val_e, true, inout diags) { return false }
+            pop_gp(inout em, X10)
+            pop_gp(inout em, X9)
+            if types.kind_of(sr.types, dst_ty) == types.TK_ARRAY {
+                let ai = sr.types.arrays[usize.from(types.payload_of(sr.types, dst_ty))]
+                if u64.from(sv.lanes) > ai.length {
+                    emit32(inout em, 0xD4200020u32) // brk #1
+                } else {
+                    let ok_lbl = new_label(inout em)
+                    a64_mov_imm64(inout em, X11, ai.length - u64.from(sv.lanes))
+                    a64_cmp_reg(inout em, X10, X11, true)
+                    a64_bcond(inout em, COND_LS, ok_lbl)
+                    emit32(inout em, 0xD4200020u32) // brk #1
+                    bind_label(inout em, ok_lbl)
+                }
+            }
+            a64_mov_imm64(inout em, X11, u64.from(type_size_u32(sr.types, sv.elem)))
+            a64_mul_reg(inout em, X10, X10, X11, true)
+            a64_add_reg(inout em, X16, X9, X10, true)
+            a64_str_q(inout em, V0, X16, 0u32)
+            return true
+        }
+        em.failed = true
+        diag.error(inout diags, "E_EMIT_AARCH64", ast.span_of(pool, id), "unsupported NEON SIMD intrinsic")
+        return false
+    }
+
+    if (tk == sema.TGT_FN) and (usize.from(target) < Vec.len(sr.fns)) {
+        if c > 8u32 {
+            em.failed = true
+            diag.error(inout diags, "E_EMIT_AARCH64", ast.span_of(pool, id), "AArch64 backend supports up to 8 call arguments")
+            return false
+        }
+        let callee_idx = usize.from(target)
+        var arg_is_fp = Vec.[u8].with_capacity(usize.from(c))
+        var gp_cnt: u8 = 0u8
+        var fp_cnt: u8 = 0u8
+        for i in 0u32..c {
+            let ae = pool.a[usize.from(pool.lists[usize.from(s + i)])]
+            let is_inout = (usize.from(i) < Vec.len(sr.fns[callee_idx].params)) and
+                (sr.fns[callee_idx].params[usize.from(i)].mode == types.PARAM_INOUT)
+            let by_ptr = is_inout or ((usize.from(i) < Vec.len(sr.fns[callee_idx].params)) and
+                is_aggregate(sr.types, sr.fns[callee_idx].params[usize.from(i)].ty))
+            if by_ptr {
+                if is_inout {
+                    if !emit_place_addr(inout em, pool, sr, strings, ae, X0, inout diags) { return false }
+                } else {
+                    if !emit_expr(inout em, pool, sr, strings, ae, true, inout diags) { return false }
+                }
+                push_gp(inout em, X0)
+                Vec.push(inout arg_is_fp, 0u8)
+                gp_cnt = gp_cnt + 1u8
+            } else {
+                let aty = unwrap_distinct(sr.types, sr.node_types[usize.from(ae)])
+                if !emit_expr(inout em, pool, sr, strings, ae, true, inout diags) { return false }
+                if is_float(sr.types, aty) or is_simd_128(sr.types, aty) {
+                    push_q(inout em, V0)
+                    Vec.push(inout arg_is_fp, 1u8)
+                    fp_cnt = fp_cnt + 1u8
+                } else {
+                    push_gp(inout em, X0)
+                    Vec.push(inout arg_is_fp, 0u8)
+                    gp_cnt = gp_cnt + 1u8
+                }
+            }
+        }
+        if (gp_cnt > 8u8) or (fp_cnt > 8u8) {
+            em.failed = true
+            diag.error(inout diags, "E_EMIT_AARCH64", ast.span_of(pool, id), "AArch64 backend supports up to 8 GP and 8 FP call arguments")
+            return false
+        }
+        var rev = Vec.len(arg_is_fp)
+        loop {
+            if rev == 0usize { break }
+            rev = rev - 1usize
+            if arg_is_fp[rev] != 0u8 {
+                fp_cnt = fp_cnt - 1u8
+                pop_q(inout em, fp_cnt)
+            } else {
+                gp_cnt = gp_cnt - 1u8
+                pop_gp(inout em, gp_cnt)
+            }
+        }
+        if is_aggregate(sr.types, sr.fns[callee_idx].return_type) {
+            let rslot = em.expr_slots[idx]
+            compute_fp_addr(inout em, X8, rslot)
+        }
+        let callee_lbl = em.fn_labels[callee_idx]
+        a64_bl(inout em, callee_lbl)
+        return true
+    }
+
+    em.failed = true
+    diag.error(inout diags, "E_EMIT_AARCH64", ast.span_of(pool, id), "unsupported call target in AArch64")
+    false
+}
+
+fn patch_branches(inout em: Aarch64Emitter) -> bool {
+    if em.has_encode_error { return false }
+    let n = Vec.len(em.branch_fixups)
+    for i in 0usize..n {
+        let fx = em.branch_fixups[i]
+        let li = usize.from(fx.label_id)
+        if li >= Vec.len(em.labels) { return false }
+        let tgt = em.labels[li]
+        if tgt == INVALID_POS { return false }
+        let diff_bytes = i64.from(tgt) - i64.from(fx.insn_offset)
+        if (diff_bytes & 3i64) != 0i64 { return false }
+        let diff_insns = diff_bytes / 4i64
+        var word = read32(em, fx.insn_offset)
+        if (fx.kind == BR_B26) or (fx.kind == BR_BL26) {
+            if (diff_insns < -33554432i64) or (diff_insns >= 33554432i64) { return false }
+            word = (word & 0xFC000000u32) | (u32.trunc(bitcast.[u64](diff_insns)) & 0x03FFFFFFu32)
+        } else {
+            if (diff_insns < -262144i64) or (diff_insns >= 262144i64) { return false }
+            word = (word & 0xFF00001Fu32) | ((u32.trunc(bitcast.[u64](diff_insns)) & 0x7FFFFu32) << 5u32)
+        }
+        patch32(inout em, fx.insn_offset, word)
+    }
+    true
+}
+
+pub fn emit_program_aarch64_payload(
+    in pool: ast.AstPool,
+    in strings: intern.StringInterner,
+    in sr: sema.SemaResult,
+    emit_linux_start: bool,
+    emit_obj_only: bool,
+    inout diags: diag.DiagBag,
+) -> Option[obj_formats.MachinePayload] needs Alloc {
+    let fn_count = Vec.len(sr.fns)
+    let local_count = Vec.len(sr.locals)
+    let node_count = Vec.len(pool.kinds)
+
+    var em = Aarch64Emitter.{
+        bytes: Vec.[u8].with_capacity(1024usize),
+        labels: Vec.[u32].with_capacity(64usize),
+        branch_fixups: Vec.[ArmBranchFixup].with_capacity(64usize),
+        rodata_fixups: Vec.[obj_formats.Arm64RodataFixup].with_capacity(16usize),
+        rodata: Vec.[u8].with_capacity(128usize),
+        fn_labels: Vec.[u32].with_capacity(fn_count),
+        local_offs: Vec.[u32].with_capacity(local_count),
+        local_is_ptr: Vec.[u8].with_capacity(local_count),
+        expr_slots: Vec.[u32].with_capacity(node_count),
+        frame_bytes: 0u32,
+        pushed_bytes: 0u32,
+        epilogue_lbl: 0u32,
+        sret_slot: 0u32,
+        has_sret: false,
+        is_entry_main: false,
+        allow_linux_syscalls: emit_linux_start and (!emit_obj_only),
+        cur_ret_ty: types.TY_UNIT,
+        loops: Vec.[LoopTarget].new(),
+        has_encode_error: false,
+        failed: false,
+    }
+    Vec.resize(inout em.local_offs, local_count, 0u32)
+    Vec.resize(inout em.local_is_ptr, local_count, 0u8)
+    Vec.resize(inout em.expr_slots, node_count, 0u32)
+
+    for _ in 0usize..fn_count {
+        let lbl = new_label(inout em)
+        Vec.push(inout em.fn_labels, lbl)
+    }
+
+    var entry_offset: u32 = 0u32
+    if emit_linux_start and (!emit_obj_only) {
+        if (sr.entry_main_fn_idx != sema.INVALID_INDEX) and (usize.from(sr.entry_main_fn_idx) < fn_count) {
+            let main_i = usize.from(sr.entry_main_fn_idx)
+            let main_lbl = em.fn_labels[main_i]
+            a64_bl(inout em, main_lbl)
+            if is_unit_or_never(sr.types, sr.fns[main_i].return_type) {
+                a64_movz(inout em, X0, 0u16, 0u8, true)
+            }
+        } else {
+            a64_movz(inout em, X0, 0u16, 0u8, true)
+        }
+        a64_movz(inout em, X8, 94u16, 0u8, true) // SYS_exit_group
+        a64_svc0(inout em)
+    }
+
+    var symbols = Vec.[obj_formats.ObjSymbol].new()
+    for fi in 0usize..fn_count {
+        if !sr.fns[fi].has_body { continue }
+        if sr.fns[fi].is_extern_c or sr.fns[fi].is_overlay_wrapper or sr.fns[fi].is_kernel {
+            diag.error(inout diags, "E_EMIT_AARCH64", ast.span_of(pool, sr.fns[fi].decl_node), "unsupported function kind in AArch64")
+            return Option.[obj_formats.MachinePayload].None
+        }
+        let pcount = Vec.len(sr.fns[fi].params)
+        if pcount > 8usize {
+            diag.error(inout diags, "E_EMIT_AARCH64", ast.span_of(pool, sr.fns[fi].decl_node), "too many params for AArch64")
+            return Option.[obj_formats.MachinePayload].None
+        }
+
+        em.frame_bytes = 0u32
+        em.pushed_bytes = 0u32
+        em.cur_ret_ty = unwrap_distinct(sr.types, sr.fns[fi].return_type)
+        em.has_sret = is_aggregate(sr.types, em.cur_ret_ty)
+        em.sret_slot = 0u32
+        let is_main = (sr.entry_main_fn_idx != sema.INVALID_INDEX) and (fi == usize.from(sr.entry_main_fn_idx))
+        em.is_entry_main = is_main
+        let epi_lbl = new_label(inout em)
+        em.epilogue_lbl = epi_lbl
+        Vec.clear(inout em.loops)
+
+        if em.has_sret {
+            let sslot = alloc_slot(inout em, 8u32, 16u32)
+            em.sret_slot = sslot
+        }
+
+        for pi in 0usize..pcount {
+            let p = sr.fns[fi].params[pi]
+            let lid = usize.from(p.local_id)
+            let by_ptr = (p.mode == types.PARAM_INOUT) or is_aggregate(sr.types, p.ty)
+            em.local_is_ptr[lid] = if by_ptr { 1u8 } else { 0u8 }
+            if by_ptr {
+                let sl = alloc_slot(inout em, 8u32, 16u32)
+                em.local_offs[lid] = sl
+            } else {
+                let sl = alloc_slot(inout em, type_size_u32(sr.types, p.ty), type_align_u32(sr.types, p.ty))
+                em.local_offs[lid] = sl
+            }
+        }
+        let body = pool.extra[usize.from(sr.fns[fi].decl_node)]
+        collect_locals(inout em, pool, sr, body)
+        em.frame_bytes = align_up_u32(em.frame_bytes, 16u32)
+
+        let fn_lbl = em.fn_labels[fi]
+        bind_label(inout em, fn_lbl)
+        let fn_pos = em.labels[usize.from(fn_lbl)]
+        if sr.fns[fi].is_pub or is_main {
+            let fname = intern.get(strings, sr.fns[fi].name)
+            Vec.push(inout symbols, obj_formats.ObjSymbol.{ name: String.from_str(fname), offset: fn_pos, is_global: true })
+        }
+        if (!emit_linux_start) and is_main {
+            entry_offset = fn_pos
+        }
+
+        a64_stp_pre(inout em, FP, LR, SP, -16)
+        a64_mov_reg(inout em, FP, SP, true)
+        let fb = em.frame_bytes
+        if fb > 0u32 {
+            sub_sp(inout em, fb)
+        }
+        if em.has_sret {
+            let sslot = em.sret_slot
+            compute_fp_addr(inout em, X16, sslot)
+            a64_str64(inout em, X8, X16, 0u32)
+        }
+
+        var next_gp: u8 = 0u8
+        var next_fp: u8 = 0u8
+        for pi in 0usize..pcount {
+            let p = sr.fns[fi].params[pi]
+            let lid = usize.from(p.local_id)
+            let ploff = em.local_offs[lid]
+            compute_fp_addr(inout em, X16, ploff)
+            if em.local_is_ptr[lid] != 0u8 {
+                a64_str64(inout em, next_gp, X16, 0u32)
+                next_gp = next_gp + 1u8
+            } else if is_simd_128(sr.types, p.ty) {
+                a64_str_q(inout em, next_fp, X16, 0u32)
+                next_fp = next_fp + 1u8
+            } else if is_float(sr.types, p.ty) {
+                if types.kind_of(sr.types, unwrap_distinct(sr.types, p.ty)) == types.TK_F32 {
+                    a64_str_s(inout em, next_fp, X16, 0u32)
+                } else {
+                    a64_str_d(inout em, next_fp, X16, 0u32)
+                }
+                next_fp = next_fp + 1u8
+            } else {
+                let sz = type_size_u32(sr.types, p.ty)
+                if sz == 1u32 { a64_str8(inout em, next_gp, X16, 0u32) }
+                else if sz == 2u32 { a64_str16(inout em, next_gp, X16, 0u32) }
+                else if sz == 4u32 { a64_str32(inout em, next_gp, X16, 0u32) }
+                else { a64_str64(inout em, next_gp, X16, 0u32) }
+                next_gp = next_gp + 1u8
+            }
+        }
+
+        let want_fn_ret = !is_unit_or_never(sr.types, em.cur_ret_ty)
+        if !emit_expr(inout em, pool, sr, strings, body, want_fn_ret, inout diags) {
+            return Option.[obj_formats.MachinePayload].None
+        }
+        if em.has_sret and (sr.node_types[usize.from(body)] != types.TY_NEVER) {
+            let sslot = em.sret_slot
+            let rty = em.cur_ret_ty
+            compute_fp_addr(inout em, X16, sslot)
+            a64_ldr64(inout em, X16, X16, 0u32)
+            emit_memcpy_const(inout em, X16, X0, type_size_u32(sr.types, rty))
+            a64_mov_reg(inout em, X0, X16, true)
+        } else if is_main and is_unit_or_never(sr.types, em.cur_ret_ty) {
+            a64_movz(inout em, X0, 0u16, 0u8, true)
+        }
+
+        let end_epi = em.epilogue_lbl
+        bind_label(inout em, end_epi)
+        a64_mov_reg(inout em, SP, FP, true)
+        a64_ldp_post(inout em, FP, LR, SP, 16)
+        a64_ret(inout em)
+    }
+
+    if em.failed or diag.has_errors(diags) {
+        return Option.[obj_formats.MachinePayload].None
+    }
+    if !patch_branches(inout em) {
+        diag.error(inout diags, "E_EMIT_AARCH64", source.span_invalid(), "cannot patch AArch64 branch labels")
+        return Option.[obj_formats.MachinePayload].None
+    }
+
+    var text_copy = Vec.[u8].with_capacity(Vec.len(em.bytes))
+    Vec.extend_from_slice(inout text_copy, Vec.as_slice(em.bytes))
+    var rodata_copy = Vec.[u8].with_capacity(Vec.len(em.rodata))
+    Vec.extend_from_slice(inout rodata_copy, Vec.as_slice(em.rodata))
+    var rfx_copy = Vec.[obj_formats.Arm64RodataFixup].with_capacity(Vec.len(em.rodata_fixups))
+    let rfn = Vec.len(em.rodata_fixups)
+    for i in 0usize..rfn {
+        Vec.push(inout rfx_copy, em.rodata_fixups[i])
+    }
+
+    Option.[obj_formats.MachinePayload].Some(obj_formats.MachinePayload.{
+        arch: obj_formats.ARCH_AARCH64,
+        text: move text_copy,
+        rodata: move rodata_copy,
+        data: Vec.[u8].new(),
+        bss_size: 0u64,
+        entry_offset: entry_offset,
+        symbols: move symbols,
+        x86_rodata_fixups: Vec.[obj_formats.X86RodataFixup].new(),
+        arm64_rodata_fixups: move rfx_copy,
+    })
+}
+
+pub fn emit_program_aarch64_elf64(
+    in pool: ast.AstPool,
+    in strings: intern.StringInterner,
+    in sr: sema.SemaResult,
+    inout diags: diag.DiagBag,
+) -> Vec[u8] needs Alloc {
+    match emit_program_aarch64_payload(pool, strings, sr, true, false, inout diags) {
+        .Some(payload) => {
+            match obj_formats.build_elf64_executable(payload) {
+                .Some(img) => img,
+                .None => {
+                    diag.error(inout diags, "E_EMIT_AARCH64", source.span_invalid(), "cannot build AArch64 ELF64 image")
+                    Vec.[u8].new()
+                }
+            }
+        }
+        .None => Vec.[u8].new(),
+    }
+}
+
+test "emit_aarch64 compiles NEON and scalar program to ELF64 EM_AARCH64" {
+    var sm = source.new()
+    var strings = intern.new()
+    var diags = diag.new()
+    var pool = ast.new()
+
+    let src = "module arm_test\npub fn neon_add(a: f32x4, b: f32x4) -> f32x4 { a + b }\nfn main() -> i32 {\n    let x = f32x4.splat(2.0f32)\n    let y = f32x4.splat(3.0f32)\n    let z = neon_add(x, y)\n    i32.trunc(z.x)\n}\n"
+    let prog = modules.program_from_single_source("arm_test.stria", src, false, inout sm, inout strings, inout pool, inout diags)
+    assert(!diag.has_errors(diags))
+    let sr = sema.check_program(inout pool, prog, inout strings, inout diags)
+    assert(!diag.has_errors(diags))
+    let elf = emit_program_aarch64_elf64(pool, strings, sr, inout diags)
+    assert(!diag.has_errors(diags))
+    assert(Vec.len(elf) >= 128usize)
+    assert((elf[0usize] == 0x7Fu8) and (elf[1usize] == 'E') and (elf[18usize] == 183u8))
+}

@@ -93,6 +93,9 @@ TEST(SelfHostBootstrapTest, InlineUnitTestsPassCleanly)
     EXPECT_NE(res.stdoutText.find("PASS x86_64::"), std::string::npos) << res.stdoutText;
     EXPECT_NE(res.stdoutText.find("PASS elf64::"), std::string::npos) << res.stdoutText;
     EXPECT_NE(res.stdoutText.find("PASS emit_native::"), std::string::npos) << res.stdoutText;
+    EXPECT_NE(res.stdoutText.find("PASS obj_formats::"), std::string::npos) << res.stdoutText;
+    EXPECT_NE(res.stdoutText.find("PASS emit_aarch64::"), std::string::npos) << res.stdoutText;
+    EXPECT_NE(res.stdoutText.find("PASS emit_wasm32::"), std::string::npos) << res.stdoutText;
     EXPECT_NE(res.stdoutText.find("PASS main::"), std::string::npos) << res.stdoutText;
     EXPECT_NE(res.stdoutText.find("0 failed"), std::string::npos) << res.stdoutText;
 }

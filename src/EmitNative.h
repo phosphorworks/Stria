@@ -1,0 +1,43 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+#pragma once
+
+#include "Ast.h"
+#include "Diag.h"
+#include "Lexer.h"
+#include "Sema.h"
+
+#include <cstdint>
+#include <expected>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace Stria {
+
+enum class NativeTarget : uint8_t {
+    X86_64LinuxElf = 0,
+    Aarch64LinuxElf,
+    Wasm32,
+    X86_64WindowsPe,
+    X86_64WindowsCoff,
+    Aarch64MacosMacho,
+    X86_64MacosMacho,
+};
+
+struct NativeEmitOptions
+{
+    NativeTarget target = NativeTarget::X86_64LinuxElf;
+    bool emitObj = false;
+};
+
+std::expected<NativeTarget, std::string> parseNativeTarget(std::string_view name);
+std::string_view nativeTargetName(NativeTarget target);
+bool isExecutableOutput(NativeTarget target, bool emitObj);
+
+std::expected<std::vector<uint8_t>, std::string> emitProgramNative(const AstPool& ast, const StringPool& strings,
+                                                                   const SemaResult& sema, DiagSink& diags,
+                                                                   const NativeEmitOptions& opts = {});
+
+} // namespace Stria

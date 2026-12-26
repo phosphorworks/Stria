@@ -5,6 +5,7 @@
 #include "CacheDir.h"
 #include "Diag.h"
 #include "EmitC.h"
+#include "EmitNative.h"
 #include "Formatter.h"
 #include "Lexer.h"
 #include "Linter.h"
@@ -901,9 +902,11 @@ void printUsage()
                  "<file.stria | dir | stria.toml>...\n"
               << "  stria emit-c <file.stria | dir | stria.toml> [-o <out.c>] [--lib] [--emit-header <out.h>] "
                  "[--symbols] [--offline] [--override <name>=<path>]\n"
-              << "  stria build <file.stria | dir | stria.toml> [-o <output>] [--emit <exe|staticlib|cdylib>] "
-                 "[--emit-header <out.h>] [--cc <compiler>] [--cache-dir <dir>] [--keep-c] [--symbols] [--offline] "
-                 "[--override <name>=<path>]\n"
+              << "  stria build <file.stria | dir | stria.toml> [-o <output>] [--target <target>] [--emit-obj] "
+                 "[--emit <exe|staticlib|cdylib>] [--emit-header <out.h>] [--cc <compiler>] [--cache-dir <dir>] "
+                 "[--keep-c] [--symbols] [--offline] [--override <name>=<path>]\n"
+              << "  stria build-native <file.stria | dir | stria.toml> -o <output> [--target <target>] [--emit-obj] "
+                 "[--offline] [--override <name>=<path>]\n"
               << "  stria run <file.stria | dir | stria.toml> [--cc <compiler>] [--cache-dir <dir>] [--symbols] "
                  "[--offline] [--override <name>=<path>] [-- <args>...]\n"
               << "  stria test <file.stria | dir | stria.toml> [--filter <substr>] [--list] [--failed] [--slowest <N>] "
@@ -1248,6 +1251,96 @@ bool compileToC(const std::string& path, Stria::SourceManager& sources, Stria::S
     return true;
 }
 
+bool writeBinaryOutputFile(const std::filesystem::path& outPath, const std::vector<uint8_t>& bytes, bool executable,
+                           std::string& errOut)
+{
+    const std::string_view view(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+    if (!writeFileText(outPath, view, errOut)) {
+        return false;
+    }
+    if (executable) {
+        std::error_code ec;
+        std::filesystem::permissions(outPath,
+                                     std::filesystem::perms::owner_all | std::filesystem::perms::group_read
+                                         | std::filesystem::perms::group_exec | std::filesystem::perms::others_read
+                                         | std::filesystem::perms::others_exec,
+                                     std::filesystem::perm_options::replace, ec);
+        if (ec) {
+            errOut = "failed to mark '" + outPath.string() + "' executable: " + ec.message();
+            return false;
+        }
+    }
+    return true;
+}
+
+int runNativeEmitBuild(std::string_view cmdLabel, const std::string& inputPath, const std::string& outputPath,
+                       Stria::NativeTarget target, bool emitObj, const Stria::LoadOptions& loadOpts)
+{
+    Stria::SourceManager sources;
+    Stria::StringPool strings;
+    Stria::DiagSink diags;
+    Stria::AstPool ast;
+    Stria::Program program;
+    if (!Stria::loadProgram(inputPath, sources, strings, ast, diags, program, loadOpts)) {
+        std::cerr << diags.renderHuman(sources);
+        return 1;
+    }
+    const Stria::SemaResult sema = Stria::checkProgram(ast, program, strings, diags);
+    if (diags.hasErrors()) {
+        std::cerr << diags.renderHuman(sources);
+        return 1;
+    }
+
+    Stria::NativeEmitOptions opts;
+    opts.target = target;
+    opts.emitObj = emitObj;
+    auto emitted = Stria::emitProgramNative(ast, strings, sema, diags, opts);
+    if (!emitted) {
+        if (!diags.diagnostics().empty()) {
+            std::cerr << diags.renderHuman(sources);
+        }
+        if (!diags.hasErrors()) {
+            std::cerr << "stria " << cmdLabel << ": " << emitted.error() << '\n';
+        }
+        return 1;
+    }
+    if (!diags.diagnostics().empty()) {
+        std::cerr << diags.renderHuman(sources);
+    }
+
+    std::filesystem::path binPath = outputPath;
+    if (binPath.empty()) {
+        std::string stem;
+        if (program.manifest && !program.manifest->packageName.empty()) {
+            stem = program.manifest->packageName;
+        } else {
+            stem = std::filesystem::path(inputPath).stem().string();
+        }
+        if (!isSafeOutputStem(stem)) {
+            stem = "a.out";
+        }
+        if (target == Stria::NativeTarget::Wasm32) {
+            binPath = stem + ".wasm";
+        } else if (target == Stria::NativeTarget::X86_64WindowsCoff
+                   || (target == Stria::NativeTarget::X86_64WindowsPe && emitObj)) {
+            binPath = stem + ".obj";
+        } else if (target == Stria::NativeTarget::X86_64WindowsPe) {
+            binPath = stem + ".exe";
+        } else if (emitObj) {
+            binPath = stem + ".o";
+        } else {
+            binPath = stem;
+        }
+    }
+
+    std::string ioErr;
+    if (!writeBinaryOutputFile(binPath, *emitted, Stria::isExecutableOutput(target, emitObj), ioErr)) {
+        std::cerr << "stria " << cmdLabel << ": " << ioErr << '\n';
+        return 1;
+    }
+    return 0;
+}
+
 } // namespace
 
 int main(int argc, char** argv)
@@ -1533,13 +1626,88 @@ int main(int argc, char** argv)
         return 0;
     }
 
+    if (cmd == "build-native") {
+        std::string inputPath;
+        std::string outputPath;
+        std::string targetArg = "x86_64-linux-elf";
+        bool emitObj = false;
+        Stria::LoadOptions loadOpts;
+
+        for (int i = 2; i < argc; ++i) {
+            const std::string_view arg = argv[i];
+            if (arg == "-o") {
+                if (i + 1 >= argc) {
+                    std::cerr << "stria build-native: missing value for '-o'\n";
+                    return 1;
+                }
+                outputPath = argv[++i];
+            } else if (arg == "--target") {
+                if (i + 1 >= argc) {
+                    std::cerr << "stria build-native: missing value for '--target'\n";
+                    return 1;
+                }
+                targetArg = argv[++i];
+            } else if (arg.starts_with("--target=")) {
+                targetArg = std::string(arg.substr(9));
+            } else if (arg == "--emit-obj") {
+                emitObj = true;
+            } else if (arg == "--offline") {
+                loadOpts.offline = true;
+            } else if (arg == "--override") {
+                if (i + 1 >= argc) {
+                    std::cerr << "stria build-native: missing value for '--override'\n";
+                    return 1;
+                }
+                auto parsed = Stria::parseDepOverrideArg(argv[++i]);
+                if (!parsed) {
+                    std::cerr << "stria build-native: " << parsed.error().message << '\n';
+                    return 1;
+                }
+                loadOpts.depOverrides[parsed->first] = parsed->second;
+            } else if (arg.starts_with("--override=")) {
+                auto parsed = Stria::parseDepOverrideArg(arg.substr(11));
+                if (!parsed) {
+                    std::cerr << "stria build-native: " << parsed.error().message << '\n';
+                    return 1;
+                }
+                loadOpts.depOverrides[parsed->first] = parsed->second;
+            } else if (arg.starts_with("-")) {
+                std::cerr << "stria build-native: unknown flag '" << arg << "'\n";
+                return 1;
+            } else if (inputPath.empty()) {
+                inputPath = std::string(arg);
+            } else {
+                std::cerr << "stria build-native: unexpected extra argument '" << arg << "'\n";
+                return 1;
+            }
+        }
+        if (inputPath.empty()) {
+            std::cerr << "stria build-native: expected <file.stria | dir | stria.toml>\n";
+            return 1;
+        }
+        if (outputPath.empty()) {
+            std::cerr << "stria build-native: expected '-o <output>'\n";
+            return 1;
+        }
+        auto parsedTarget = Stria::parseNativeTarget(targetArg);
+        if (!parsedTarget) {
+            std::cerr << "stria build-native: " << parsedTarget.error() << '\n';
+            return 1;
+        }
+        return runNativeEmitBuild("build-native", inputPath, outputPath, *parsedTarget, emitObj, loadOpts);
+    }
+
     if (cmd == "build" || cmd == "run") {
         const bool isRun = (cmd == "run");
         std::string inputPath;
         std::string outputPath;
+        std::string targetArg;
+        bool hasTargetFlag = false;
+        bool emitObj = false;
         std::string emitHeaderPath;
         bool emitHeaderFlag = false;
         std::string cc = "cc";
+        bool ccFlag = false;
         std::string cacheDirArg;
         EmitKind emitKind = EmitKind::Exe;
         bool keepC = false;
@@ -1579,6 +1747,18 @@ int main(int argc, char** argv)
                     return 1;
                 }
                 outputPath = argv[++i];
+            } else if (!isRun && arg == "--target") {
+                if (i + 1 >= argc) {
+                    std::cerr << "stria " << cmd << ": missing value for '--target'\n";
+                    return 1;
+                }
+                hasTargetFlag = true;
+                targetArg = argv[++i];
+            } else if (!isRun && arg.starts_with("--target=")) {
+                hasTargetFlag = true;
+                targetArg = std::string(arg.substr(9));
+            } else if (!isRun && arg == "--emit-obj") {
+                emitObj = true;
             } else if (!isRun && arg == "--emit") {
                 if (i + 1 >= argc) {
                     std::cerr << "stria " << cmd << ": missing value for '--emit'\n";
@@ -1606,6 +1786,7 @@ int main(int argc, char** argv)
                     std::cerr << "stria " << cmd << ": missing value for '--cc'\n";
                     return 1;
                 }
+                ccFlag = true;
                 cc = argv[++i];
             } else if (arg == "--cache-dir") {
                 if (i + 1 >= argc) {
@@ -1665,6 +1846,22 @@ int main(int argc, char** argv)
         const auto projRoot = Stria::resolveProjectRoot(inputPath);
         const auto cacheDir = Stria::resolveProjectCacheDir(projRoot, cacheDirArg);
         const Stria::ScopedCacheDirOverride cacheScope(cacheDir);
+
+        if (!isRun && (hasTargetFlag || emitObj)) {
+            if (emitKind != EmitKind::Exe || emitHeaderFlag || ccFlag || keepC || symbols) {
+                std::cerr << "stria " << cmd
+                          << ": C-backend flags (--emit staticlib/cdylib, --emit-header, --cc, --keep-c, --symbols) "
+                             "cannot be combined with --target or --emit-obj\n";
+                return 1;
+            }
+            const std::string useTarget = hasTargetFlag ? targetArg : std::string("x86_64-linux-elf");
+            auto parsedTarget = Stria::parseNativeTarget(useTarget);
+            if (!parsedTarget) {
+                std::cerr << "stria " << cmd << ": " << parsedTarget.error() << '\n';
+                return 1;
+            }
+            return runNativeEmitBuild(cmd, inputPath, outputPath, *parsedTarget, emitObj, loadOpts);
+        }
 
         const bool libraryMode = (emitKind != EmitKind::Exe);
         Stria::SourceManager sources;
