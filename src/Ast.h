@@ -92,6 +92,7 @@ enum class NodeKind : uint16_t {
     MatchArm,
     LoopExpr,
     TrustExpr,
+    RaceExpr,
     LiteralExpr,
     IdentExpr,
     DotVariantExpr,

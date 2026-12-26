@@ -1,0 +1,1253 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+module std/os/memfs
+
+import std/fs/path as path
+
+const DEFAULT_FILE_MODE: u32 = 420u32
+const DEFAULT_DIR_MODE: u32 = 493u32
+const DEFAULT_LINK_MODE: u32 = 511u32
+const MAX_PATH_LEN: usize = 4096usize
+const MAX_SYMLINK_DEPTH: usize = 40usize
+
+pub enum FsError {
+    NotFound,
+    PermissionDenied,
+    AlreadyExists,
+    NotADirectory,
+    IsADirectory,
+    DirectoryNotEmpty,
+    InvalidInput,
+    NameTooLong,
+    TooManyLinks,
+}
+
+pub enum FileKind {
+    Regular,
+    Directory,
+    Symlink,
+}
+
+@flat
+pub struct Metadata {
+    kind: FileKind,
+    size: u64,
+    mode: u32,
+    mtime_ns: i64,
+}
+
+struct Entry {
+    alive: bool,
+    path: String,
+    kind: FileKind,
+    data: Vec[u8],
+    mode: u32,
+    mtime_ns: i64,
+}
+
+// Portable in-memory filesystem storing normalized rooted paths.
+pub struct MemFs {
+    entries: Vec[Entry],
+    live_count: usize,
+    clock_tick: i64,
+}
+
+// Capability interface for hermetic filesystem operations via `with`.
+pub cap Fs {
+    fn read_file(p: Str) -> Vec[u8] fails FsError
+    fn read_to_string(p: Str) -> String fails FsError
+    fn write_file(p: Str, data: view [u8]) fails FsError
+    fn append_file(p: Str, data: view [u8]) fails FsError
+    fn exists(p: Str) -> bool
+    fn is_file(p: Str) -> bool
+    fn is_dir(p: Str) -> bool
+    fn stat(p: Str) -> Metadata fails FsError
+    fn lstat(p: Str) -> Metadata fails FsError
+    fn mkdir(p: Str) fails FsError
+    fn mkdir_all(p: Str) fails FsError
+    fn read_dir(p: Str) -> Vec[String] fails FsError
+    fn remove_file(p: Str) fails FsError
+    fn remove_dir(p: Str) fails FsError
+    fn remove_dir_all(p: Str) fails FsError
+    fn rename(from: Str, to: Str) fails FsError
+    fn symlink(target: Str, linkpath: Str) fails FsError
+}
+
+// Creates an empty in-memory filesystem with an implicit root directory "/".
+pub fn new() -> MemFs needs Alloc {
+    MemFs.{
+        entries: Vec.[Entry].new(),
+        live_count: 0usize,
+        clock_tick: 0i64,
+    }
+}
+
+fn validate_raw_path(p: Str) fails FsError {
+    let n = Slice.len(p)
+    if n == 0usize {
+        fail FsError.InvalidInput
+    }
+    if n > MAX_PATH_LEN {
+        fail FsError.NameTooLong
+    }
+    for i in 0usize..n {
+        if p[i] == 0u8 {
+            fail FsError.InvalidInput
+        }
+    }
+}
+
+fn strip_trailing_slashes(p: Str) -> Str {
+    let n = Slice.len(p)
+    if n <= 1usize {
+        return p
+    }
+    var end = n
+    loop {
+        if (end <= 1usize) or (p[end - 1usize] != '/') {
+            break
+        }
+        end = end - 1usize
+    }
+    Slice.sub(p, 0usize, end)
+}
+
+fn canon_path(raw: Str) -> String needs Alloc fails FsError {
+    validate_raw_path(raw)?
+    let rooted = if path.is_absolute(raw) {
+        String.from_str(raw)
+    } else {
+        path.join("/", raw)
+    }
+    let norm = path.normalize(String.as_str(rooted))
+    if String.len(norm) > MAX_PATH_LEN {
+        fail FsError.NameTooLong
+    }
+    move norm
+}
+
+fn find_entry(in fs: MemFs, norm: Str) -> Option[usize] {
+    let n = Vec.len(fs.entries)
+    for i in 0usize..n {
+        if fs.entries[i].alive and (String.as_str(fs.entries[i].path) == norm) {
+            return Option.[usize].Some(i)
+        }
+    }
+    Option.[usize].None
+}
+
+fn join_norm_seg(base: Str, seg: Str) -> String needs Alloc {
+    if base == "/" {
+        var out = String.with_capacity(1usize + Slice.len(seg))
+        String.push_str(inout out, "/")
+        String.push_str(inout out, seg)
+        return move out
+    }
+    path.join(base, seg)
+}
+
+fn is_descendant_of(candidate: Str, dir: Str) -> bool {
+    let clen = Slice.len(candidate)
+    let dlen = Slice.len(dir)
+    if dir == "/" {
+        return (clen > 1usize) and (candidate[0usize] == '/')
+    }
+    if clen <= (dlen + 1usize) {
+        return false
+    }
+    if Slice.sub(candidate, 0usize, dlen) != dir {
+        return false
+    }
+    candidate[dlen] == '/'
+}
+
+fn next_tick(inout fs: MemFs) -> i64 {
+    fs.clock_tick = fs.clock_tick + 1i64
+    fs.clock_tick
+}
+
+fn clone_bytes(src: view [u8]) -> Vec[u8] needs Alloc {
+    var out = Vec.[u8].with_capacity(Slice.len(src))
+    Vec.extend_from_slice(inout out, src)
+    move out
+}
+
+fn insert_entry(inout fs: MemFs, move p: String, kind: FileKind, move data: Vec[u8], mode: u32) needs Alloc {
+    let ts = next_tick(inout fs)
+    let n = Vec.len(fs.entries)
+    for i in 0usize..n {
+        if !fs.entries[i].alive {
+            fs.entries[i].alive = true
+            fs.entries[i].path = move p
+            fs.entries[i].kind = kind
+            fs.entries[i].data = move data
+            fs.entries[i].mode = mode
+            fs.entries[i].mtime_ns = ts
+            fs.live_count = fs.live_count + 1usize
+            return
+        }
+    }
+    Vec.push(
+        inout fs.entries,
+        Entry.{
+            alive: true,
+            path: move p,
+            kind: kind,
+            data: move data,
+            mode: mode,
+            mtime_ns: ts,
+        },
+    )
+    fs.live_count = fs.live_count + 1usize
+}
+
+fn delete_entry_at(inout fs: MemFs, idx: usize) {
+    if fs.entries[idx].alive {
+        fs.entries[idx].alive = false
+        String.clear(inout fs.entries[idx].path)
+        Vec.clear(inout fs.entries[idx].data)
+        fs.live_count = fs.live_count - 1usize
+    }
+}
+
+fn resolve_path(in fs: MemFs, raw: Str, follow_final: bool) -> String needs Alloc fails FsError {
+    var current = canon_path(raw)?
+    var hops: usize = 0usize
+    loop {
+        let cur_s = String.as_str(current)
+        if cur_s == "/" {
+            return move current
+        }
+        let n = Slice.len(cur_s)
+        var pos: usize = 1usize
+        var prefix = String.from_str("/")
+        var restarted = false
+        loop {
+            if pos >= n {
+                break
+            }
+            var end = pos
+            loop {
+                if (end >= n) or (cur_s[end] == '/') {
+                    break
+                }
+                end = end + 1usize
+            }
+            let seg = Slice.sub(cur_s, pos, end)
+            let is_last = end >= n
+            let next_p = join_norm_seg(String.as_str(prefix), seg)
+            match find_entry(in fs, String.as_str(next_p)) {
+                .Some(idx) => {
+                    match fs.entries[idx].kind {
+                        .Symlink => {
+                            if !is_last or follow_final {
+                                hops = hops + 1usize
+                                if hops > MAX_SYMLINK_DEPTH {
+                                    fail FsError.TooManyLinks
+                                }
+                                let target_s = Vec.as_slice(fs.entries[idx].data)
+                                let base_expanded = if path.is_absolute(target_s) {
+                                    String.from_str(target_s)
+                                } else {
+                                    path.join(String.as_str(prefix), target_s)
+                                }
+                                let rebuilt = if is_last {
+                                    move base_expanded
+                                } else {
+                                    let rest = Slice.sub(cur_s, end + 1usize, n)
+                                    path.join(String.as_str(base_expanded), rest)
+                                }
+                                current = canon_path(String.as_str(rebuilt))?
+                                restarted = true
+                                break
+                            }
+                            prefix = move next_p
+                        }
+                        .Regular => {
+                            if !is_last {
+                                fail FsError.NotADirectory
+                            }
+                            prefix = move next_p
+                        }
+                        .Directory => {
+                            prefix = move next_p
+                        }
+                    }
+                }
+                .None => {
+                    prefix = move next_p
+                }
+            }
+            if is_last {
+                break
+            }
+            pos = end + 1usize
+        }
+        if !restarted {
+            return move prefix
+        }
+    }
+}
+
+fn require_parent_dir(in fs: MemFs, resolved: Str) fails FsError {
+    if resolved == "/" {
+        return
+    }
+    match path.parent(resolved) {
+        .None => {},
+        .Some(parent_dir) => {
+            if parent_dir == "/" {
+                return
+            }
+            match find_entry(in fs, parent_dir) {
+                .None => fail FsError.NotFound,
+                .Some(idx) => {
+                    match fs.entries[idx].kind {
+                        .Directory => {},
+                        _ => fail FsError.NotADirectory,
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn metadata_for_entry(in fs: MemFs, idx: usize) -> Metadata {
+    let k = fs.entries[idx].kind
+    let sz = match k {
+        .Directory => 0u64,
+        _ => u64.from(Vec.len(fs.entries[idx].data)),
+    }
+    Metadata.{
+        kind: k,
+        size: sz,
+        mode: fs.entries[idx].mode,
+        mtime_ns: fs.entries[idx].mtime_ns,
+    }
+}
+
+// Queries metadata for p, following symbolic links.
+pub fn stat(in fs: MemFs, p: Str) -> Metadata needs Alloc fails FsError {
+    let resolved = resolve_path(in fs, p, true)?
+    let rs = String.as_str(resolved)
+    if rs == "/" {
+        return Metadata.{
+            kind: FileKind.Directory,
+            size: 0u64,
+            mode: DEFAULT_DIR_MODE,
+            mtime_ns: 0i64,
+        }
+    }
+    match find_entry(in fs, rs) {
+        .Some(idx) => metadata_for_entry(in fs, idx),
+        .None => fail FsError.NotFound,
+    }
+}
+
+// Queries metadata for p without following a final symbolic link.
+pub fn lstat(in fs: MemFs, p: Str) -> Metadata needs Alloc fails FsError {
+    validate_raw_path(p)?
+    let clean = strip_trailing_slashes(p)
+    let resolved = resolve_path(in fs, clean, false)?
+    let rs = String.as_str(resolved)
+    if rs == "/" {
+        return Metadata.{
+            kind: FileKind.Directory,
+            size: 0u64,
+            mode: DEFAULT_DIR_MODE,
+            mtime_ns: 0i64,
+        }
+    }
+    match find_entry(in fs, rs) {
+        .Some(idx) => metadata_for_entry(in fs, idx),
+        .None => fail FsError.NotFound,
+    }
+}
+
+// Returns true when p resolves to an existing entry.
+pub fn exists(in fs: MemFs, p: Str) -> bool needs Alloc {
+    var ok = true
+    let _ = (stat(in fs, p) catch |_| {
+        ok = false
+        Metadata.{ kind: FileKind.Regular, size: 0u64, mode: 0u32, mtime_ns: 0i64 }
+    })
+    ok
+}
+
+// Returns true when p resolves to a regular file.
+pub fn is_file(in fs: MemFs, p: Str) -> bool needs Alloc {
+    var ok = true
+    let meta = stat(in fs, p) catch |_| {
+        ok = false
+        Metadata.{ kind: FileKind.Directory, size: 0u64, mode: 0u32, mtime_ns: 0i64 }
+    }
+    if !ok {
+        return false
+    }
+    match meta.kind {
+        .Regular => true,
+        _ => false,
+    }
+}
+
+// Returns true when p resolves to a directory.
+pub fn is_dir(in fs: MemFs, p: Str) -> bool needs Alloc {
+    var ok = true
+    let meta = stat(in fs, p) catch |_| {
+        ok = false
+        Metadata.{ kind: FileKind.Regular, size: 0u64, mode: 0u32, mtime_ns: 0i64 }
+    }
+    if !ok {
+        return false
+    }
+    match meta.kind {
+        .Directory => true,
+        _ => false,
+    }
+}
+
+// Creates or overwrites regular file p with data.
+pub fn write_file(inout fs: MemFs, p: Str, data: view [u8]) needs Alloc fails FsError {
+    let resolved = resolve_path(in fs, p, true)?
+    let rs = String.as_str(resolved)
+    if rs == "/" {
+        fail FsError.IsADirectory
+    }
+    require_parent_dir(in fs, rs)?
+    match find_entry(in fs, rs) {
+        .Some(idx) => {
+            match fs.entries[idx].kind {
+                .Directory => fail FsError.IsADirectory,
+                .Regular => {
+                    let ts = next_tick(inout fs)
+                    fs.entries[idx].data = clone_bytes(data)
+                    fs.entries[idx].mtime_ns = ts
+                }
+                .Symlink => fail FsError.InvalidInput,
+            }
+        }
+        .None => {
+            insert_entry(inout fs, move resolved, FileKind.Regular, clone_bytes(data), DEFAULT_FILE_MODE)
+        }
+    }
+}
+
+// Creates regular file p or appends data to its existing bytes.
+pub fn append_file(inout fs: MemFs, p: Str, data: view [u8]) needs Alloc fails FsError {
+    let resolved = resolve_path(in fs, p, true)?
+    let rs = String.as_str(resolved)
+    if rs == "/" {
+        fail FsError.IsADirectory
+    }
+    require_parent_dir(in fs, rs)?
+    match find_entry(in fs, rs) {
+        .Some(idx) => {
+            match fs.entries[idx].kind {
+                .Directory => fail FsError.IsADirectory,
+                .Regular => {
+                    let ts = next_tick(inout fs)
+                    Vec.extend_from_slice(inout fs.entries[idx].data, data)
+                    fs.entries[idx].mtime_ns = ts
+                }
+                .Symlink => fail FsError.InvalidInput,
+            }
+        }
+        .None => {
+            insert_entry(inout fs, move resolved, FileKind.Regular, clone_bytes(data), DEFAULT_FILE_MODE)
+        }
+    }
+}
+
+// Reads the complete byte contents of regular file p.
+pub fn read_file(in fs: MemFs, p: Str) -> Vec[u8] needs Alloc fails FsError {
+    let resolved = resolve_path(in fs, p, true)?
+    let rs = String.as_str(resolved)
+    if rs == "/" {
+        fail FsError.IsADirectory
+    }
+    match find_entry(in fs, rs) {
+        .None => fail FsError.NotFound,
+        .Some(idx) => {
+            match fs.entries[idx].kind {
+                .Directory => fail FsError.IsADirectory,
+                .Regular => clone_bytes(Vec.as_slice(fs.entries[idx].data)),
+                .Symlink => fail FsError.NotFound,
+            }
+        }
+    }
+}
+
+// Reads the complete contents of regular file p as a String.
+pub fn read_to_string(in fs: MemFs, p: Str) -> String needs Alloc fails FsError {
+    let bytes = read_file(in fs, p)?
+    String.from_str(Vec.as_slice(bytes))
+}
+
+// Creates a single directory at p.
+pub fn mkdir(inout fs: MemFs, p: Str) needs Alloc fails FsError {
+    validate_raw_path(p)?
+    let clean = strip_trailing_slashes(p)
+    let resolved = resolve_path(in fs, clean, false)?
+    let rs = String.as_str(resolved)
+    if rs == "/" {
+        fail FsError.AlreadyExists
+    }
+    require_parent_dir(in fs, rs)?
+    match find_entry(in fs, rs) {
+        .Some(_) => fail FsError.AlreadyExists,
+        .None => {
+            insert_entry(inout fs, move resolved, FileKind.Directory, Vec.[u8].new(), DEFAULT_DIR_MODE)
+        }
+    }
+}
+
+// Creates directory p and all missing parent directories.
+pub fn mkdir_all(inout fs: MemFs, p: Str) needs Alloc fails FsError {
+    let norm = canon_path(p)?
+    let ns = String.as_str(norm)
+    if ns == "/" {
+        return
+    }
+    let len = Slice.len(ns)
+    var pos: usize = 1usize
+    var prefix = String.from_str("/")
+    loop {
+        if pos >= len {
+            break
+        }
+        var end = pos
+        loop {
+            if (end >= len) or (ns[end] == '/') {
+                break
+            }
+            end = end + 1usize
+        }
+        let seg = Slice.sub(ns, pos, end)
+        let next_p = join_norm_seg(String.as_str(prefix), seg)
+        let resolved = resolve_path(in fs, String.as_str(next_p), true)?
+        let rs = String.as_str(resolved)
+        if rs != "/" {
+            match find_entry(in fs, rs) {
+                .Some(idx) => {
+                    match fs.entries[idx].kind {
+                        .Directory => {},
+                        _ => fail FsError.NotADirectory,
+                    }
+                }
+                .None => {
+                    require_parent_dir(in fs, rs)?
+                    insert_entry(inout fs, String.from_str(rs), FileKind.Directory, Vec.[u8].new(), DEFAULT_DIR_MODE)
+                }
+            }
+        }
+        prefix = move resolved
+        if end >= len {
+            break
+        }
+        pos = end + 1usize
+    }
+}
+
+// Lists the immediate child names inside directory p.
+pub fn read_dir(in fs: MemFs, p: Str) -> Vec[String] needs Alloc fails FsError {
+    let resolved = resolve_path(in fs, p, true)?
+    let rs = String.as_str(resolved)
+    if rs != "/" {
+        match find_entry(in fs, rs) {
+            .None => fail FsError.NotFound,
+            .Some(idx) => {
+                match fs.entries[idx].kind {
+                    .Directory => {},
+                    _ => fail FsError.NotADirectory,
+                }
+            }
+        }
+    }
+    var out = Vec.[String].new()
+    let n = Vec.len(fs.entries)
+    for i in 0usize..n {
+        if !fs.entries[i].alive {
+            continue
+        }
+        let ep = String.as_str(fs.entries[i].path)
+        match path.parent(ep) {
+            .Some(parent_dir) => {
+                if parent_dir == rs {
+                    match path.file_name(ep) {
+                        .Some(nm) => Vec.push(inout out, String.from_str(nm)),
+                        .None => {},
+                    }
+                }
+            }
+            .None => {},
+        }
+    }
+    move out
+}
+
+// Removes a regular file or symbolic link at p without following symlinks.
+pub fn remove_file(inout fs: MemFs, p: Str) needs Alloc fails FsError {
+    validate_raw_path(p)?
+    let clean = strip_trailing_slashes(p)
+    let resolved = resolve_path(in fs, clean, false)?
+    let rs = String.as_str(resolved)
+    if rs == "/" {
+        fail FsError.IsADirectory
+    }
+    match find_entry(in fs, rs) {
+        .None => fail FsError.NotFound,
+        .Some(idx) => {
+            match fs.entries[idx].kind {
+                .Directory => fail FsError.IsADirectory,
+                _ => delete_entry_at(inout fs, idx),
+            }
+        }
+    }
+}
+
+fn dir_has_children(in fs: MemFs, dir_path: Str) -> bool {
+    let n = Vec.len(fs.entries)
+    for i in 0usize..n {
+        if fs.entries[i].alive and is_descendant_of(String.as_str(fs.entries[i].path), dir_path) {
+            return true
+        }
+    }
+    false
+}
+
+// Removes an empty directory at p.
+pub fn remove_dir(inout fs: MemFs, p: Str) needs Alloc fails FsError {
+    validate_raw_path(p)?
+    let clean = strip_trailing_slashes(p)
+    let resolved = resolve_path(in fs, clean, false)?
+    let rs = String.as_str(resolved)
+    if rs == "/" {
+        fail FsError.PermissionDenied
+    }
+    match find_entry(in fs, rs) {
+        .None => fail FsError.NotFound,
+        .Some(idx) => {
+            match fs.entries[idx].kind {
+                .Directory => {
+                    if dir_has_children(in fs, rs) {
+                        fail FsError.DirectoryNotEmpty
+                    }
+                    delete_entry_at(inout fs, idx)
+                }
+                _ => fail FsError.NotADirectory,
+            }
+        }
+    }
+}
+
+// Removes a file, symbolic link, or directory subtree at p without following symlinks.
+pub fn remove_dir_all(inout fs: MemFs, p: Str) needs Alloc fails FsError {
+    validate_raw_path(p)?
+    let clean = strip_trailing_slashes(p)
+    let resolved = resolve_path(in fs, clean, false)?
+    let rs = String.as_str(resolved)
+    if rs == "/" {
+        fail FsError.PermissionDenied
+    }
+    match find_entry(in fs, rs) {
+        .None => fail FsError.NotFound,
+        .Some(idx) => {
+            match fs.entries[idx].kind {
+                .Directory => {
+                    let n = Vec.len(fs.entries)
+                    for i in 0usize..n {
+                        if fs.entries[i].alive and is_descendant_of(String.as_str(fs.entries[i].path), rs) {
+                            delete_entry_at(inout fs, i)
+                        }
+                    }
+                    delete_entry_at(inout fs, idx)
+                }
+                _ => delete_entry_at(inout fs, idx),
+            }
+        }
+    }
+}
+
+// Renames or moves a file, symbolic link, or directory subtree from `from` to `to`.
+pub fn rename(inout fs: MemFs, from: Str, to: Str) needs Alloc fails FsError {
+    validate_raw_path(from)?
+    validate_raw_path(to)?
+    let clean_from = strip_trailing_slashes(from)
+    let clean_to = strip_trailing_slashes(to)
+    let src_path = resolve_path(in fs, clean_from, false)?
+    let dst_path = resolve_path(in fs, clean_to, false)?
+    let src_s = String.as_str(src_path)
+    let dst_s = String.as_str(dst_path)
+    if (src_s == "/") or (dst_s == "/") {
+        fail FsError.InvalidInput
+    }
+    let src_idx = match find_entry(in fs, src_s) {
+        .Some(i) => i,
+        .None => fail FsError.NotFound,
+    }
+    if src_s == dst_s {
+        return
+    }
+    require_parent_dir(in fs, dst_s)?
+    let src_is_dir = match fs.entries[src_idx].kind {
+        .Directory => true,
+        _ => false,
+    }
+    if src_is_dir and is_descendant_of(dst_s, src_s) {
+        fail FsError.InvalidInput
+    }
+    match find_entry(in fs, dst_s) {
+        .Some(dst_idx) => {
+            let dst_is_dir = match fs.entries[dst_idx].kind {
+                .Directory => true,
+                _ => false,
+            }
+            if src_is_dir and !dst_is_dir {
+                fail FsError.NotADirectory
+            }
+            if !src_is_dir and dst_is_dir {
+                fail FsError.IsADirectory
+            }
+            if dst_is_dir and dir_has_children(in fs, dst_s) {
+                fail FsError.DirectoryNotEmpty
+            }
+            delete_entry_at(inout fs, dst_idx)
+        }
+        .None => {},
+    }
+    if src_is_dir {
+        let slen = Slice.len(src_s)
+        let n = Vec.len(fs.entries)
+        for i in 0usize..n {
+            if fs.entries[i].alive and is_descendant_of(String.as_str(fs.entries[i].path), src_s) {
+                let old_p = String.as_str(fs.entries[i].path)
+                let suffix = Slice.sub(old_p, slen, Slice.len(old_p))
+                var moved = String.with_capacity(Slice.len(dst_s) + Slice.len(suffix))
+                String.push_str(inout moved, dst_s)
+                String.push_str(inout moved, suffix)
+                fs.entries[i].path = move moved
+            }
+        }
+    }
+    let ts = next_tick(inout fs)
+    fs.entries[src_idx].path = move dst_path
+    fs.entries[src_idx].mtime_ns = ts
+}
+
+// Creates a symbolic link at linkpath storing target without validating whether target exists.
+pub fn symlink(inout fs: MemFs, target: Str, linkpath: Str) needs Alloc fails FsError {
+    validate_raw_path(target)?
+    validate_raw_path(linkpath)?
+    let clean = strip_trailing_slashes(linkpath)
+    let resolved = resolve_path(in fs, clean, false)?
+    let rs = String.as_str(resolved)
+    if rs == "/" {
+        fail FsError.AlreadyExists
+    }
+    require_parent_dir(in fs, rs)?
+    match find_entry(in fs, rs) {
+        .Some(_) => fail FsError.AlreadyExists,
+        .None => {
+            insert_entry(inout fs, move resolved, FileKind.Symlink, clone_bytes(target), DEFAULT_LINK_MODE)
+        }
+    }
+}
+
+// Returns the number of live entries stored in fs, excluding the implicit root "/".
+pub fn entry_count(in fs: MemFs) -> usize {
+    fs.live_count
+}
+
+// Removes all user entries from fs while preserving the implicit root "/".
+pub fn clear(inout fs: MemFs) {
+    Vec.clear(inout fs.entries)
+    fs.live_count = 0usize
+}
+
+// Executes f with the Fs capability hermetically bound to shared MemFs.
+pub fn with_fs[R](in shared: WeakLock[MemFs], f: fn mut() -> R needs Fs) -> R needs Alloc {
+    var cb = f
+    with Fs = Fs.{
+        read_file: |p| fails FsError {
+            var out = Vec.[u8].new()
+            var fail_opt = Option.[FsError].None
+            weak_section(shared) {
+            } upgrade |inout m| {
+                let r = read_file(in m, p) catch |e| {
+                    fail_opt = Option.[FsError].Some(e)
+                    Vec.[u8].new()
+                }
+                out = move r
+            }
+            match fail_opt {
+                .Some(e) => fail e,
+                .None => move out,
+            }
+        },
+        read_to_string: |p| fails FsError {
+            var out = String.new()
+            var fail_opt = Option.[FsError].None
+            weak_section(shared) {
+            } upgrade |inout m| {
+                let r = read_to_string(in m, p) catch |e| {
+                    fail_opt = Option.[FsError].Some(e)
+                    String.new()
+                }
+                out = move r
+            }
+            match fail_opt {
+                .Some(e) => fail e,
+                .None => move out,
+            }
+        },
+        write_file: |p, d| fails FsError {
+            var fail_opt = Option.[FsError].None
+            weak_section(shared) {
+            } upgrade |inout m| {
+                let _ = (write_file(inout m, p, d) catch |e| {
+                    fail_opt = Option.[FsError].Some(e)
+                })
+            }
+            match fail_opt {
+                .Some(e) => fail e,
+                .None => {},
+            }
+        },
+        append_file: |p, d| fails FsError {
+            var fail_opt = Option.[FsError].None
+            weak_section(shared) {
+            } upgrade |inout m| {
+                let _ = (append_file(inout m, p, d) catch |e| {
+                    fail_opt = Option.[FsError].Some(e)
+                })
+            }
+            match fail_opt {
+                .Some(e) => fail e,
+                .None => {},
+            }
+        },
+        exists: |p| {
+            var ok = false
+            weak_section(shared) {
+            } upgrade |inout m| {
+                ok = exists(in m, p)
+            }
+            ok
+        },
+        is_file: |p| {
+            var ok = false
+            weak_section(shared) {
+            } upgrade |inout m| {
+                ok = is_file(in m, p)
+            }
+            ok
+        },
+        is_dir: |p| {
+            var ok = false
+            weak_section(shared) {
+            } upgrade |inout m| {
+                ok = is_dir(in m, p)
+            }
+            ok
+        },
+        stat: |p| fails FsError {
+            var meta = Metadata.{ kind: FileKind.Regular, size: 0u64, mode: 0u32, mtime_ns: 0i64 }
+            var fail_opt = Option.[FsError].None
+            weak_section(shared) {
+            } upgrade |inout m| {
+                meta = stat(in m, p) catch |e| {
+                    fail_opt = Option.[FsError].Some(e)
+                    Metadata.{ kind: FileKind.Regular, size: 0u64, mode: 0u32, mtime_ns: 0i64 }
+                }
+            }
+            match fail_opt {
+                .Some(e) => fail e,
+                .None => meta,
+            }
+        },
+        lstat: |p| fails FsError {
+            var meta = Metadata.{ kind: FileKind.Regular, size: 0u64, mode: 0u32, mtime_ns: 0i64 }
+            var fail_opt = Option.[FsError].None
+            weak_section(shared) {
+            } upgrade |inout m| {
+                meta = lstat(in m, p) catch |e| {
+                    fail_opt = Option.[FsError].Some(e)
+                    Metadata.{ kind: FileKind.Regular, size: 0u64, mode: 0u32, mtime_ns: 0i64 }
+                }
+            }
+            match fail_opt {
+                .Some(e) => fail e,
+                .None => meta,
+            }
+        },
+        mkdir: |p| fails FsError {
+            var fail_opt = Option.[FsError].None
+            weak_section(shared) {
+            } upgrade |inout m| {
+                let _ = (mkdir(inout m, p) catch |e| {
+                    fail_opt = Option.[FsError].Some(e)
+                })
+            }
+            match fail_opt {
+                .Some(e) => fail e,
+                .None => {},
+            }
+        },
+        mkdir_all: |p| fails FsError {
+            var fail_opt = Option.[FsError].None
+            weak_section(shared) {
+            } upgrade |inout m| {
+                let _ = (mkdir_all(inout m, p) catch |e| {
+                    fail_opt = Option.[FsError].Some(e)
+                })
+            }
+            match fail_opt {
+                .Some(e) => fail e,
+                .None => {},
+            }
+        },
+        read_dir: |p| fails FsError {
+            var out = Vec.[String].new()
+            var fail_opt = Option.[FsError].None
+            weak_section(shared) {
+            } upgrade |inout m| {
+                let r = read_dir(in m, p) catch |e| {
+                    fail_opt = Option.[FsError].Some(e)
+                    Vec.[String].new()
+                }
+                out = move r
+            }
+            match fail_opt {
+                .Some(e) => fail e,
+                .None => move out,
+            }
+        },
+        remove_file: |p| fails FsError {
+            var fail_opt = Option.[FsError].None
+            weak_section(shared) {
+            } upgrade |inout m| {
+                let _ = (remove_file(inout m, p) catch |e| {
+                    fail_opt = Option.[FsError].Some(e)
+                })
+            }
+            match fail_opt {
+                .Some(e) => fail e,
+                .None => {},
+            }
+        },
+        remove_dir: |p| fails FsError {
+            var fail_opt = Option.[FsError].None
+            weak_section(shared) {
+            } upgrade |inout m| {
+                let _ = (remove_dir(inout m, p) catch |e| {
+                    fail_opt = Option.[FsError].Some(e)
+                })
+            }
+            match fail_opt {
+                .Some(e) => fail e,
+                .None => {},
+            }
+        },
+        remove_dir_all: |p| fails FsError {
+            var fail_opt = Option.[FsError].None
+            weak_section(shared) {
+            } upgrade |inout m| {
+                let _ = (remove_dir_all(inout m, p) catch |e| {
+                    fail_opt = Option.[FsError].Some(e)
+                })
+            }
+            match fail_opt {
+                .Some(e) => fail e,
+                .None => {},
+            }
+        },
+        rename: |from, to| fails FsError {
+            var fail_opt = Option.[FsError].None
+            weak_section(shared) {
+            } upgrade |inout m| {
+                let _ = (rename(inout m, from, to) catch |e| {
+                    fail_opt = Option.[FsError].Some(e)
+                })
+            }
+            match fail_opt {
+                .Some(e) => fail e,
+                .None => {},
+            }
+        },
+        symlink: |target, linkpath| fails FsError {
+            var fail_opt = Option.[FsError].None
+            weak_section(shared) {
+            } upgrade |inout m| {
+                let _ = (symlink(inout m, target, linkpath) catch |e| {
+                    fail_opt = Option.[FsError].Some(e)
+                })
+            }
+            match fail_opt {
+                .Some(e) => fail e,
+                .None => {},
+            }
+        },
+    } {
+        cb()
+    }
+}
+
+fn write_and_load_via_cap(path_s: Str, body: Str) -> String needs Fs fails FsError {
+    Fs.mkdir_all("/app/cfg")?
+    Fs.write_file(path_s, body)?
+    Fs.append_file(path_s, "!")?
+    Fs.read_to_string(path_s)?
+}
+
+test "memfs operations symlinks errors and hermetic with capability handler" {
+    var fs = new()
+    assert(entry_count(in fs) == 0usize)
+    assert(exists(in fs, "/"))
+    assert(is_dir(in fs, "/"))
+    assert(!is_file(in fs, "/"))
+
+    let _ = (mkdir_all(inout fs, "/work/a/b/") catch |_| {
+        assert(false)
+    })
+    assert(is_dir(in fs, "/work"))
+    assert(is_dir(in fs, "/work/a"))
+    assert(is_dir(in fs, "/work/a/b"))
+    assert(entry_count(in fs) == 3usize)
+
+    let _ = (write_file(inout fs, "/work/a/../a/b/hello.txt", "hello") catch |_| {
+        assert(false)
+    })
+    let _ = (append_file(inout fs, "/work/a/b/hello.txt", " world") catch |_| {
+        assert(false)
+    })
+    assert(is_file(in fs, "/work/a/b/hello.txt"))
+    let content = read_to_string(in fs, "/work/a/b/hello.txt") catch |_| {
+        assert(false)
+        String.new()
+    }
+    assert(String.as_str(content) == "hello world")
+
+    let raw = read_file(in fs, "/work/a/b/hello.txt") catch |_| {
+        assert(false)
+        Vec.[u8].new()
+    }
+    assert(Vec.as_slice(raw) == "hello world")
+
+    let st = stat(in fs, "/work/a/b/hello.txt") catch |_| {
+        assert(false)
+        Metadata.{ kind: FileKind.Directory, size: 0u64, mode: 0u32, mtime_ns: 0i64 }
+    }
+    assert(st.size == 11u64)
+    match st.kind {
+        .Regular => {},
+        _ => assert(false),
+    }
+
+    // Directory listing and rename (including subtree rename).
+    let _ = (rename(inout fs, "/work/a/b/hello.txt", "/work/a/b/moved.txt") catch |_| {
+        assert(false)
+    })
+    assert(!exists(in fs, "/work/a/b/hello.txt"))
+    assert(is_file(in fs, "/work/a/b/moved.txt"))
+
+    let _ = (rename(inout fs, "/work/a", "/work/a2") catch |_| {
+        assert(false)
+    })
+    assert(is_file(in fs, "/work/a2/b/moved.txt"))
+
+    let names = read_dir(in fs, "/work/a2/b") catch |_| {
+        assert(false)
+        Vec.[String].new()
+    }
+    assert(Vec.len(names) == 1usize)
+    assert(String.as_str(names[0usize]) == "moved.txt")
+
+    // Symlink creation, stat vs lstat, and symlink-safe remove_dir_all.
+    let _ = (mkdir(inout fs, "/target_dir") catch |_| {
+        assert(false)
+    })
+    let _ = (write_file(inout fs, "/target_dir/keep.txt", "safe") catch |_| {
+        assert(false)
+    })
+    let _ = (symlink(inout fs, "/target_dir", "/dir_link") catch |_| {
+        assert(false)
+    })
+    let lst = lstat(in fs, "/dir_link") catch |_| {
+        assert(false)
+        Metadata.{ kind: FileKind.Regular, size: 0u64, mode: 0u32, mtime_ns: 0i64 }
+    }
+    match lst.kind {
+        .Symlink => {},
+        _ => assert(false),
+    }
+    let fst = stat(in fs, "/dir_link") catch |_| {
+        assert(false)
+        Metadata.{ kind: FileKind.Regular, size: 0u64, mode: 0u32, mtime_ns: 0i64 }
+    }
+    match fst.kind {
+        .Directory => {},
+        _ => assert(false),
+    }
+    assert(is_file(in fs, "/dir_link/keep.txt"))
+
+    // remove_dir_all on a symlink (even with trailing slash) removes only the symlink.
+    let _ = (remove_dir_all(inout fs, "/dir_link/") catch |_| {
+        assert(false)
+    })
+    assert(!exists(in fs, "/dir_link"))
+    assert(is_file(in fs, "/target_dir/keep.txt"))
+
+    // Symlink inside a removed directory tree does not delete its external target.
+    let _ = (mkdir(inout fs, "/outer") catch |_| {
+        assert(false)
+    })
+    let _ = (symlink(inout fs, "/target_dir", "/outer/inner_link") catch |_| {
+        assert(false)
+    })
+    let _ = (remove_dir_all(inout fs, "/outer") catch |_| {
+        assert(false)
+    })
+    assert(!exists(in fs, "/outer"))
+    assert(is_file(in fs, "/target_dir/keep.txt"))
+
+    // Symlink loop detection.
+    let _ = (symlink(inout fs, "/loop_b", "/loop_a") catch |_| {
+        assert(false)
+    })
+    let _ = (symlink(inout fs, "/loop_a", "/loop_b") catch |_| {
+        assert(false)
+    })
+    var loop_err = false
+    let _ = (stat(in fs, "/loop_a") catch |e| {
+        match e {
+            .TooManyLinks => {
+                loop_err = true
+            }
+            _ => assert(false),
+        }
+        Metadata.{ kind: FileKind.Regular, size: 0u64, mode: 0u32, mtime_ns: 0i64 }
+    })
+    assert(loop_err)
+
+    // Verify error handling for non-empty directories, invalid targets, root protection, and dangling symlinks.
+    var non_empty = false
+    let _ = (remove_dir(inout fs, "/target_dir") catch |e| {
+        match e {
+            .DirectoryNotEmpty => {
+                non_empty = true
+            }
+            _ => assert(false),
+        }
+    })
+    assert(non_empty)
+
+    var is_dir_err = false
+    let _ = (read_file(in fs, "/target_dir") catch |e| {
+        match e {
+            .IsADirectory => {
+                is_dir_err = true
+            }
+            _ => assert(false),
+        }
+        Vec.[u8].new()
+    })
+    assert(is_dir_err)
+
+    var rm_file_on_dir = false
+    let _ = (remove_file(inout fs, "/target_dir") catch |e| {
+        match e {
+            .IsADirectory => {
+                rm_file_on_dir = true
+            }
+            _ => assert(false),
+        }
+    })
+    assert(rm_file_on_dir)
+
+    var missing_parent = false
+    let _ = (write_file(inout fs, "/no_such_dir/file.txt", "x") catch |e| {
+        match e {
+            .NotFound => {
+                missing_parent = true
+            }
+            _ => assert(false),
+        }
+    })
+    assert(missing_parent)
+
+    var rm_root_denied = false
+    let _ = (remove_dir(inout fs, "/") catch |e| {
+        match e {
+            .PermissionDenied => {
+                rm_root_denied = true
+            }
+            _ => assert(false),
+        }
+    })
+    assert(rm_root_denied)
+
+    var rename_root_invalid = false
+    let _ = (rename(inout fs, "/", "/moved_root") catch |e| {
+        match e {
+            .InvalidInput => {
+                rename_root_invalid = true
+            }
+            _ => assert(false),
+        }
+    })
+    assert(rename_root_invalid)
+
+    var rename_desc_invalid = false
+    let _ = (rename(inout fs, "/target_dir", "/target_dir/child") catch |e| {
+        match e {
+            .InvalidInput => {
+                rename_desc_invalid = true
+            }
+            _ => assert(false),
+        }
+    })
+    assert(rename_desc_invalid)
+
+    let _ = (symlink(inout fs, "/missing_base/leaf", "/dangling_dir") catch |_| {
+        assert(false)
+    })
+    var dangling_mkdir_failed = false
+    let _ = (mkdir_all(inout fs, "/dangling_dir/sub") catch |e| {
+        match e {
+            .NotFound => {
+                dangling_mkdir_failed = true
+            }
+            _ => assert(false),
+        }
+    })
+    assert(dangling_mkdir_failed)
+    assert(!exists(in fs, "/missing_base/leaf"))
+
+    let _ = (remove_file(inout fs, "/target_dir/keep.txt") catch |_| {
+        assert(false)
+    })
+    let _ = (remove_dir(inout fs, "/target_dir") catch |_| {
+        assert(false)
+    })
+    assert(!exists(in fs, "/target_dir"))
+
+    clear(inout fs)
+    assert(entry_count(in fs) == 0usize)
+    assert(is_dir(in fs, "/"))
+
+    // Hermetic `with Fs = ...` capability handler via with_fs.
+    let shared = WeakLock.new(new())
+    let loaded = with_fs(in shared, || {
+        write_and_load_via_cap("/app/cfg/mode.txt", "hermetic") catch |_| {
+            assert(false)
+            String.new()
+        }
+    })
+    assert(String.as_str(loaded) == "hermetic!")
+    weak_section(shared) {
+    } upgrade |inout m| {
+        assert(is_file(in m, "/app/cfg/mode.txt"))
+        assert(entry_count(in m) == 3usize)
+    }
+}

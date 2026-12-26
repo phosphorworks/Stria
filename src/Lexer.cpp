@@ -140,6 +140,8 @@ TokenKind classifyKeyword(std::string_view s)
             return TokenKind::KwWith;
         if (s == "true")
             return TokenKind::KwTrue;
+        if (s == "race")
+            return TokenKind::KwRace;
         return TokenKind::Ident;
     case 5:
         if (s == "table")
@@ -441,6 +443,8 @@ const char* tokenKindName(TokenKind kind)
         return "'with'";
     case TokenKind::KwScope:
         return "'scope'";
+    case TokenKind::KwRace:
+        return "'race'";
     case TokenKind::KwWeakSection:
         return "'weak_section'";
     case TokenKind::KwUpgrade:

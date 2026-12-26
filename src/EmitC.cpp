@@ -782,7 +782,7 @@ private:
             m_out << "#include <errno.h>\n"
                   << "#include <setjmp.h>\n";
         }
-        if (m_sema.usesAtomics) {
+        if (m_sema.usesAtomics || m_sema.usesConcurrency) {
             m_out << "#include <stdatomic.h>\n";
         }
         if (m_sema.usesConcurrency) {
@@ -856,6 +856,14 @@ private:
               << "    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;\n"
               << "    z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;\n"
               << "    return z ^ (z >> 31);\n"
+              << "}\n"
+              << "STRIA_MAYBE_UNUSED static uint64_t stria_default_clock_now_ns_cap(void* _env) {\n"
+              << "    (void)_env;\n"
+              << "    return stria_default_clock_now_ns();\n"
+              << "}\n"
+              << "STRIA_MAYBE_UNUSED static uint64_t stria_default_rng_next_u64_cap(void* _env) {\n"
+              << "    (void)_env;\n"
+              << "    return stria_default_rng_next_u64();\n"
               << "}\n\n";
         if (m_opts.testRunner) {
             m_out << "static jmp_buf stria_test_jmp;\n"
@@ -931,15 +939,34 @@ private:
                   << "#endif\n\n";
         }
         if (m_sema.usesConcurrency) {
-            m_out << "typedef struct stria_scope_node stria_scope_node;\n"
+            m_out << "typedef struct stria_cancel_node stria_cancel_node;\n"
+                  << "struct stria_cancel_node {\n"
+                  << "    _Atomic bool cancelled;\n"
+                  << "    const stria_cancel_node* parent;\n"
+                  << "};\n"
+                  << "STRIA_MAYBE_UNUSED static _Thread_local const stria_cancel_node* stria_tls_cancel = NULL;\n"
+                  << "STRIA_MAYBE_UNUSED static inline void stria_scope_cancel(stria_cancel_node* c) {\n"
+                  << "    if (c) { atomic_store_explicit(&c->cancelled, true, memory_order_release); }\n"
+                  << "}\n"
+                  << "STRIA_MAYBE_UNUSED static inline bool stria_scope_is_cancelled(const stria_cancel_node* c) {\n"
+                  << "    while (c) {\n"
+                  << "        if (atomic_load_explicit(&c->cancelled, memory_order_acquire)) { return true; }\n"
+                  << "        c = c->parent;\n"
+                  << "    }\n"
+                  << "    return false;\n"
+                  << "}\n"
+                  << "typedef struct stria_scope_node stria_scope_node;\n"
                   << "struct stria_scope_node {\n"
                   << "    pthread_t thread;\n"
                   << "    stria_scope_node* next;\n"
                   << "    void (*cleanup)(stria_scope_node* node, bool drop_result);\n"
+                  << "    const stria_cancel_node* parent_cancel;\n"
                   << "    bool joined;\n"
                   << "};\n"
                   << "typedef struct stria_scope {\n"
                   << "    stria_scope_node* head;\n"
+                  << "    stria_cancel_node* cancel;\n"
+                  << "    const stria_cancel_node* prev_cancel;\n"
                   << "} stria_scope;\n"
                   << "STRIA_MAYBE_UNUSED static inline void stria_scope_finish(stria_scope* sc) {\n"
                   << "    if (!sc) return;\n"
@@ -957,6 +984,8 @@ private:
                   << "        free(cur);\n"
                   << "        cur = next;\n"
                   << "    }\n"
+                  << "    stria_tls_cancel = sc->prev_cancel;\n"
+                  << "    (void)stria_tls_cancel;\n"
                   << "}\n\n";
         }
         m_out << "STRIA_MAYBE_UNUSED static inline void stria_assert(bool cond) {\n"
@@ -2399,29 +2428,25 @@ private:
                 m_out << "    uint8_t _empty;\n";
             } else {
                 for (const auto& m : cap.methods) {
-                    m_out << "    " << cFnReturnType(m.returnType, m.errorType) << " (*m_" << m.nameStr << ")(";
-                    if (m.params.empty()) {
-                        m_out << "void";
-                    } else {
-                        for (size_t i = 0; i < m.params.size(); ++i) {
-                            if (i > 0) {
-                                m_out << ", ";
-                            }
-                            emitParamCType(m.params[i].type, m.params[i].mode, m_out, /*allowRestrict=*/false);
-                        }
+                    m_out << "    " << cFnReturnType(m.returnType, m.errorType) << " (*m_" << m.nameStr
+                          << ")(void* _env";
+                    for (size_t i = 0; i < m.params.size(); ++i) {
+                        m_out << ", ";
+                        emitParamCType(m.params[i].type, m.params[i].mode, m_out, /*allowRestrict=*/false);
                     }
-                    m_out << ");\n";
+                    m_out << ");\n"
+                          << "    void* m_" << m.nameStr << "_env;\n";
                 }
             }
             m_out << "};\n\n";
         }
         if (capHasHandler(kCapClock)) {
             m_out << "STRIA_MAYBE_UNUSED static const " << capCType(kCapClock)
-                  << " stria_default_clock = { stria_default_clock_now_ns };\n";
+                  << " stria_default_clock = { stria_default_clock_now_ns_cap, NULL };\n";
         }
         if (capHasHandler(kCapRng)) {
             m_out << "STRIA_MAYBE_UNUSED static const " << capCType(kCapRng)
-                  << " stria_default_rng = { stria_default_rng_next_u64 };\n\n";
+                  << " stria_default_rng = { stria_default_rng_next_u64_cap, NULL };\n\n";
         }
 
         // Emit lifted closure environment structs.
@@ -3725,7 +3750,10 @@ private:
             m_out << "};\n"
                   << "STRIA_MAYBE_UNUSED static void* stria_task_trampoline_" << tid << "(void* _arg) {\n"
                   << "    stria_task_node_" << tid << "* _n = (stria_task_node_" << tid << "*)_arg;\n"
+                  << "    const stria_cancel_node* _prev = stria_tls_cancel;\n"
+                  << "    stria_tls_cancel = _n->base.parent_cancel;\n"
                   << "    _n->run(_n);\n"
+                  << "    stria_tls_cancel = _prev;\n"
                   << "    return NULL;\n"
                   << "}\n"
                   << "STRIA_MAYBE_UNUSED static void stria_task_cleanup_" << tid
@@ -3863,6 +3891,89 @@ private:
                   << "    }\n"
                   << "    return NULL;\n"
                   << "}\n\n";
+        }
+
+        for (size_t raceIdx = 0; raceIdx < m_sema.raceExprs.size(); ++raceIdx) {
+            const auto& ri = m_sema.raceExprs[raceIdx];
+            const bool hasResult =
+                (ri.resultType != kUnitType && ri.resultType != kNeverType && ri.resultType != kErrorType);
+            m_out << "typedef struct stria_race_shared_" << raceIdx << " {\n"
+                  << "    stria_cancel_node cancel;\n"
+                  << "    _Atomic bool winner_claimed;\n";
+            if (hasResult) {
+                m_out << "    " << cType(ri.resultType) << " result;\n";
+            }
+            m_out << "} stria_race_shared_" << raceIdx << ";\n";
+
+            for (size_t bi = 0; bi < ri.branches.size(); ++bi) {
+                const auto& br = ri.branches[bi];
+                if (br.directLambdaId == std::numeric_limits<uint32_t>::max() || br.fnType == kErrorType) {
+                    continue;
+                }
+                const auto& fti = m_sema.types.fnTypeInfo(br.fnType);
+                const auto& lam = m_sema.lambdas[br.directLambdaId];
+                m_out << "typedef struct stria_race_ctx_" << raceIdx << "_" << bi << " {\n"
+                      << "    stria_race_shared_" << raceIdx << "* shared;\n"
+                      << "    stria_env_" << br.directLambdaId << " env;\n";
+                for (CapId cid : fti.needsCaps) {
+                    if (capHasHandler(cid)) {
+                        m_out << "    " << capPtrCType(cid) << " cap_" << cid << ";\n";
+                    }
+                }
+                m_out << "} stria_race_ctx_" << raceIdx << "_" << bi << ";\n";
+                if (lambdaHasDropMove(lam)) {
+                    m_out << "STRIA_MAYBE_UNUSED static void stria_race_ctx_drop_" << raceIdx << "_" << bi
+                          << "(stria_race_ctx_" << raceIdx << "_" << bi << "* _c) {\n"
+                          << "    stria_env_drop_" << br.directLambdaId << "(&_c->env);\n"
+                          << "}\n";
+                }
+                m_out << "STRIA_MAYBE_UNUSED static void* stria_race_worker_" << raceIdx << "_" << bi
+                      << "(void* _arg) {\n"
+                      << "    stria_race_ctx_" << raceIdx << "_" << bi << "* _c = (stria_race_ctx_" << raceIdx << "_"
+                      << bi << "*)_arg;\n"
+                      << "    stria_race_shared_" << raceIdx << "* _sh = _c->shared;\n"
+                      << "    const stria_cancel_node* _prev = stria_tls_cancel;\n"
+                      << "    stria_tls_cancel = &_sh->cancel;\n";
+                if (br.takesScopeHandle) {
+                    m_out << "    stria_scope _rscope = { NULL, &_sh->cancel, _prev };\n";
+                }
+                const bool branchReturnsVal = (hasResult && fti.retType != kNeverType && fti.retType != kUnitType);
+                m_out << "    ";
+                if (branchReturnsVal) {
+                    m_out << cType(ri.resultType) << " _val = ";
+                }
+                m_out << "stria_lam_" << br.directLambdaId << "(&_c->env";
+                if (br.takesScopeHandle) {
+                    m_out << ", _rscope";
+                }
+                for (CapId cid : fti.needsCaps) {
+                    if (capHasHandler(cid)) {
+                        m_out << ", _c->cap_" << cid;
+                    }
+                }
+                m_out << ");\n";
+                if (fti.retType != kNeverType) {
+                    m_out << "    bool _exp = false;\n"
+                          << "    if (atomic_compare_exchange_strong_explicit(&_sh->winner_claimed, &_exp, true, "
+                             "memory_order_acq_rel, memory_order_acquire)) {\n";
+                    if (branchReturnsVal) {
+                        m_out << "        _sh->result = _val;\n";
+                    }
+                    m_out << "        stria_scope_cancel(&_sh->cancel);\n"
+                          << "    } else {\n";
+                    if (branchReturnsVal) {
+                        if (m_sema.types.needsDrop(ri.resultType)) {
+                            m_out << "        " << dropFnName(ri.resultType) << "(&_val);\n";
+                        } else {
+                            m_out << "        (void)_val;\n";
+                        }
+                    }
+                    m_out << "    }\n";
+                }
+                m_out << "    stria_tls_cancel = _prev;\n"
+                      << "    return NULL;\n"
+                      << "}\n\n";
+            }
         }
     }
 
@@ -4378,6 +4489,8 @@ private:
                     }
                     emitCleanupsRange(bodyCode, 0, 1, /*isErrorExit=*/false);
                     bodyCode << "    return " << resTmp << ";\n";
+                } else {
+                    bodyCode << "    stria_trap(\"unreachable\");\n";
                 }
             } else if (returnsVal) {
                 if (m_sema.nodeTypes[body] != kNeverType) {
@@ -4385,6 +4498,8 @@ private:
                     bodyCode << "    " << cType(lam.returnType) << " " << retTmp << " = " << tail << ";\n";
                     emitCleanupsRange(bodyCode, 0, 1, /*isErrorExit=*/false);
                     bodyCode << "    return " << retTmp << ";\n";
+                } else {
+                    bodyCode << "    stria_trap(\"unreachable\");\n";
                 }
             } else if (m_sema.nodeTypes[body] != kNeverType) {
                 if (m_ast.kinds[body] != NodeKind::Block) {
@@ -5781,8 +5896,17 @@ private:
             indent(out, ind);
             out << "{\n";
             const std::string scName = localCName(si.handleLocalId);
+            const std::string cnName = freshTmp();
             indent(out, ind + 1);
-            out << "stria_scope " << scName << " = { NULL };\n";
+            out << "stria_cancel_node " << cnName << ";\n";
+            indent(out, ind + 1);
+            out << "atomic_init(&" << cnName << ".cancelled, false);\n";
+            indent(out, ind + 1);
+            out << cnName << ".parent = stria_tls_cancel;\n";
+            indent(out, ind + 1);
+            out << "stria_scope " << scName << " = { NULL, &" << cnName << ", stria_tls_cancel };\n";
+            indent(out, ind + 1);
+            out << "stria_tls_cancel = &" << cnName << ";\n";
             indent(out, ind + 1);
             out << "(void)" << scName << ";\n";
             m_scopes.emplace_back();
@@ -7090,10 +7214,35 @@ private:
                 const auto& cap = m_sema.caps[cid];
                 const uint32_t s = m_ast.a[id];
                 const uint32_t c = m_ast.b[id];
-                std::unordered_map<std::string, uint32_t> methodFns;
+                struct CapMethodSlot
+                {
+                    std::string fnPtr;
+                    std::string envPtr;
+                };
+                std::unordered_map<std::string, CapMethodSlot> methodSlots;
+                bool diverged = false;
                 for (uint32_t i = 0; i < c; ++i) {
                     const NodeId fi = listItem(s, i);
-                    methodFns[std::string(m_strings.view(m_ast.names[fi]))] = m_sema.nodeTargets[fi];
+                    const std::string fname(m_strings.view(m_ast.names[fi]));
+                    if (m_sema.nodeTargetKinds[fi] == TargetKind::Fn) {
+                        methodSlots[fname] =
+                            CapMethodSlot{"stria_fnwrap_" + std::to_string(m_sema.nodeTargets[fi]), "NULL"};
+                    } else {
+                        const NodeId valNode = m_ast.a[fi];
+                        const std::string fv = emitExpr(valNode, out, ind);
+                        const TypeId ft = m_sema.nodeTypes[valNode];
+                        if (ft == kNeverType || fv.empty()) {
+                            diverged = true;
+                            break;
+                        }
+                        const std::string fnTmp = freshTmp();
+                        indent(out, ind);
+                        out << cType(ft) << " " << fnTmp << " = " << fv << ";\n";
+                        methodSlots[fname] = CapMethodSlot{fnTmp + ".call", fnTmp + ".env"};
+                    }
+                }
+                if (diverged) {
+                    return {};
                 }
                 const std::string tmp = freshTmp();
                 indent(out, ind);
@@ -7105,7 +7254,8 @@ private:
                         if (i > 0) {
                             out << ", ";
                         }
-                        out << fnCName(methodFns[cap.methods[i].nameStr]);
+                        const auto& slot = methodSlots[cap.methods[i].nameStr];
+                        out << slot.fnPtr << ", " << slot.envPtr;
                     }
                 }
                 out << " };\n";
@@ -7636,6 +7786,151 @@ private:
         }
         case NodeKind::TrustExpr:
             return emitBlock(m_ast.a[id], ty != kUnitType && ty != kNeverType, out, ind);
+        case NodeKind::RaceExpr: {
+            const uint32_t raceIdx = m_sema.nodeTargets[id];
+            const auto& ri = m_sema.raceExprs[raceIdx];
+            const bool hasResult =
+                (ri.resultType != kUnitType && ri.resultType != kNeverType && ri.resultType != kErrorType);
+            std::string resTmp;
+            if (hasResult) {
+                resTmp = freshTmp();
+                indent(out, ind);
+                out << cType(ri.resultType) << " " << resTmp << ";\n";
+                indent(out, ind);
+                out << "memset(&" << resTmp << ", 0, sizeof(" << resTmp << "));\n";
+            }
+            indent(out, ind);
+            out << "{\n";
+            const std::string shVar = freshTmp();
+            indent(out, ind + 1);
+            out << "stria_race_shared_" << raceIdx << " " << shVar << ";\n";
+            indent(out, ind + 1);
+            out << "memset(&" << shVar << ", 0, sizeof(" << shVar << "));\n";
+            indent(out, ind + 1);
+            out << "atomic_init(&" << shVar << ".cancel.cancelled, false);\n";
+            indent(out, ind + 1);
+            out << shVar << ".cancel.parent = stria_tls_cancel;\n";
+            indent(out, ind + 1);
+            out << "atomic_init(&" << shVar << ".winner_claimed, false);\n";
+
+            std::vector<std::string> ctxVars;
+            ctxVars.reserve(ri.branches.size());
+            for (size_t bi = 0; bi < ri.branches.size(); ++bi) {
+                const auto& br = ri.branches[bi];
+                const auto& fti = m_sema.types.fnTypeInfo(br.fnType);
+                const auto& lam = m_sema.lambdas[br.directLambdaId];
+                const bool hasDropMove = lambdaHasDropMove(lam);
+                const std::string cVar = freshTmp();
+                ctxVars.push_back(cVar);
+                indent(out, ind + 1);
+                out << "stria_race_ctx_" << raceIdx << "_" << bi << " " << cVar << ";\n";
+                indent(out, ind + 1);
+                out << "memset(&" << cVar << ", 0, sizeof(" << cVar << "));\n";
+                indent(out, ind + 1);
+                out << cVar << ".shared = &" << shVar << ";\n";
+                if (hasDropMove) {
+                    indent(out, ind + 1);
+                    out << cVar << ".env._consumed = true;\n";
+                }
+                for (const auto& cap : lam.captures) {
+                    const TypeId cty = m_sema.locals[cap.localId].type;
+                    const std::string ref = localRef(cap.localId);
+                    if (cap.mode == CaptureMode::In || cap.mode == CaptureMode::Inout) {
+                        indent(out, ind + 1);
+                        out << cVar << ".env.c_" << cap.localId << " = &(" << ref << ");\n";
+                    } else {
+                        indent(out, ind + 1);
+                        out << cVar << ".env.c_" << cap.localId << " = " << ref << ";\n";
+                        if (m_sema.types.needsDrop(cty)) {
+                            indent(out, ind + 1);
+                            out << "memset(&(" << ref << "), 0, sizeof(" << ref << "));\n";
+                        }
+                    }
+                }
+                for (CapId cid : lam.capturedCaps) {
+                    if (capHasHandler(cid)) {
+                        indent(out, ind + 1);
+                        out << cVar << ".env.cap_" << cid << " = " << m_capVarNames.at(cid) << ";\n";
+                    }
+                }
+                if (hasDropMove) {
+                    indent(out, ind + 1);
+                    out << cVar << ".env._consumed = false;\n";
+                }
+                for (CapId cid : fti.needsCaps) {
+                    if (capHasHandler(cid)) {
+                        indent(out, ind + 1);
+                        out << cVar << ".cap_" << cid << " = " << m_capVarNames.at(cid) << ";\n";
+                    }
+                }
+            }
+
+            const std::string thArr = freshTmp();
+            const std::string stArr = freshTmp();
+            const size_t nBr = ri.branches.size();
+            indent(out, ind + 1);
+            out << "pthread_t " << thArr << "[" << nBr << "];\n";
+            indent(out, ind + 1);
+            out << "bool " << stArr << "[" << nBr << "] = { false };\n";
+            indent(out, ind + 1);
+            out << "bool " << thArr << "_ok = true;\n";
+            for (size_t bi = 0; bi < nBr; ++bi) {
+                indent(out, ind + 1);
+                out << "if (" << thArr << "_ok) {\n";
+                indent(out, ind + 2);
+                out << "if (pthread_create(&" << thArr << "[" << bi << "], NULL, stria_race_worker_" << raceIdx << "_"
+                    << bi << ", &" << ctxVars[bi] << ") == 0) {\n";
+                indent(out, ind + 3);
+                out << stArr << "[" << bi << "] = true;\n";
+                indent(out, ind + 2);
+                out << "} else {\n";
+                indent(out, ind + 3);
+                out << thArr << "_ok = false;\n";
+                indent(out, ind + 3);
+                out << "stria_scope_cancel(&" << shVar << ".cancel);\n";
+                indent(out, ind + 2);
+                out << "}\n";
+                indent(out, ind + 1);
+                out << "}\n";
+            }
+            indent(out, ind + 1);
+            out << "for (size_t _rj = 0; _rj < " << nBr << "u; ++_rj) {\n";
+            indent(out, ind + 2);
+            out << "if (" << stArr << "[_rj]) { pthread_join(" << thArr << "[_rj], NULL); }\n";
+            indent(out, ind + 1);
+            out << "}\n";
+            for (size_t bi = 0; bi < nBr; ++bi) {
+                const auto& lam = m_sema.lambdas[ri.branches[bi].directLambdaId];
+                if (lambdaHasDropMove(lam)) {
+                    indent(out, ind + 1);
+                    out << "stria_race_ctx_drop_" << raceIdx << "_" << bi << "(&" << ctxVars[bi] << ");\n";
+                }
+            }
+            indent(out, ind + 1);
+            out << "if (!" << thArr << "_ok) {\n";
+            if (hasResult && m_sema.types.needsDrop(ri.resultType)) {
+                indent(out, ind + 2);
+                out << "if (atomic_load_explicit(&" << shVar << ".winner_claimed, memory_order_acquire)) { "
+                    << dropFnName(ri.resultType) << "(&" << shVar << ".result); }\n";
+            }
+            indent(out, ind + 2);
+            out << "stria_trap(\"race thread creation failed\");\n";
+            indent(out, ind + 1);
+            out << "}\n";
+            if (hasResult) {
+                indent(out, ind + 1);
+                out << resTmp << " = " << shVar << ".result;\n";
+            } else if (ri.resultType == kNeverType) {
+                indent(out, ind + 1);
+                out << "stria_trap(\"race never completed\");\n";
+            }
+            indent(out, ind);
+            out << "}\n";
+            if (ri.resultType == kNeverType) {
+                return {};
+            }
+            return hasResult ? resTmp : "((stria_unit){0})";
+        }
         case NodeKind::GenericApplyExpr:
             if (m_sema.nodeTargetKinds[id] == TargetKind::FnValue) {
                 return "((" + cType(ty) + "){ stria_fnwrap_" + std::to_string(m_sema.nodeTargets[id]) + ", NULL })";
@@ -9409,6 +9704,8 @@ private:
             indent(out, ind);
             out << nodeVar << "->base.cleanup = stria_task_cleanup_" << sp.taskType << ";\n";
             indent(out, ind);
+            out << nodeVar << "->base.parent_cancel = " << scPtr << "->cancel;\n";
+            indent(out, ind);
             out << nodeVar << "->base.joined = false;\n";
             indent(out, ind);
             out << "if (pthread_create(&" << nodeVar << "->base.thread, NULL, stria_task_trampoline_" << sp.taskType
@@ -9423,6 +9720,24 @@ private:
             indent(out, ind);
             out << scPtr << "->head = &" << nodeVar << "->base;\n";
             return "((" + cType(sp.taskType) + "){ " + nodeVar + " })";
+        }
+        if (tk == TargetKind::ScopeCancel) {
+            const NodeId argExpr = m_ast.a[listItem(s, 0)];
+            const std::string scVal = emitExpr(argExpr, out, ind);
+            if (m_sema.nodeTypes[argExpr] == kNeverType || scVal.empty()) {
+                return {};
+            }
+            indent(out, ind);
+            out << "stria_scope_cancel((" << scVal << ").cancel);\n";
+            return "((stria_unit){0})";
+        }
+        if (tk == TargetKind::ScopeCancelled) {
+            const NodeId argExpr = m_ast.a[listItem(s, 0)];
+            const std::string scVal = emitExpr(argExpr, out, ind);
+            if (m_sema.nodeTypes[argExpr] == kNeverType || scVal.empty()) {
+                return {};
+            }
+            return "stria_scope_is_cancelled((" + scVal + ").cancel)";
         }
         if (tk == TargetKind::TaskJoin) {
             const TypeId taskTy = static_cast<TypeId>(target);
@@ -9742,11 +10057,9 @@ private:
                 return {};
             }
             const std::string capPtr = m_capVarNames.at(cc.capId);
-            std::string call = capPtr + "->m_" + method.nameStr + "(";
+            std::string call = capPtr + "->m_" + method.nameStr + "(" + capPtr + "->m_" + method.nameStr + "_env";
             for (size_t i = 0; i < args.size(); ++i) {
-                if (i > 0) {
-                    call += ", ";
-                }
+                call += ", ";
                 call += args[i];
             }
             call += ")";
