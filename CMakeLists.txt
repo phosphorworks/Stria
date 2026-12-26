@@ -90,6 +90,7 @@ if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING)
         tests/SelfHostBootstrapTest.cpp
         tests/NativeX86BackendTest.cpp
         tests/NativeOptimizerTest.cpp
+        tests/NativeTortureTest.cpp
         tests/CLibraryEmitTest.cpp
         tests/StdEventMathTest.cpp
         tests/StdCliTestingTest.cpp

@@ -347,6 +347,8 @@ public:
             emitInst(m_fnBody, kOpReturn, {});
         }
 
+        optimizeFunctionBody();
+
         // 8. Assemble final SPIR-V binary word stream in mandatory section order.
         std::vector<uint32_t>& w = res.words;
         w.push_back(kSpvMagic);
@@ -460,6 +462,379 @@ private:
             m_error = std::move(msg);
         }
         return false;
+    }
+
+    static bool isSpvPureCseOp(uint16_t op)
+    {
+        switch (op) {
+        case kOpExtInst:
+        case kOpAccessChain:
+        case kOpArrayLength:
+        case kOpCompositeConstruct:
+        case kOpCompositeExtract:
+        case kOpConvertFToU:
+        case kOpConvertFToS:
+        case kOpConvertSToF:
+        case kOpConvertUToF:
+        case kOpBitcast:
+        case kOpSNegate:
+        case kOpFNegate:
+        case kOpIAdd:
+        case kOpFAdd:
+        case kOpISub:
+        case kOpFSub:
+        case kOpIMul:
+        case kOpFMul:
+        case kOpUDiv:
+        case kOpSDiv:
+        case kOpFDiv:
+        case kOpUMod:
+        case kOpSRem:
+        case kOpVectorTimesScalar:
+        case kOpDot:
+        case kOpAny:
+        case kOpAll:
+        case kOpIsNan:
+        case kOpLogicalEqual:
+        case kOpLogicalNotEqual:
+        case kOpLogicalOr:
+        case kOpLogicalAnd:
+        case kOpLogicalNot:
+        case kOpSelect:
+        case kOpIEqual:
+        case kOpINotEqual:
+        case kOpUGreaterThan:
+        case kOpSGreaterThan:
+        case kOpUGreaterThanEqual:
+        case kOpSGreaterThanEqual:
+        case kOpULessThan:
+        case kOpSLessThan:
+        case kOpULessThanEqual:
+        case kOpSLessThanEqual:
+        case kOpFOrdEqual:
+        case kOpFUnordNotEqual:
+        case kOpFOrdLessThan:
+        case kOpFOrdGreaterThan:
+        case kOpFOrdLessThanEqual:
+        case kOpFOrdGreaterThanEqual:
+        case kOpShiftRightLogical:
+        case kOpShiftRightArithmetic:
+        case kOpShiftLeftLogical:
+        case kOpBitwiseOr:
+        case kOpBitwiseXor:
+        case kOpBitwiseAnd:
+        case kOpNot:
+            return true;
+        default:
+            return false;
+        }
+    }
+
+    static bool isSpvCommutativeBinaryOp(uint16_t op)
+    {
+        switch (op) {
+        case kOpIAdd:
+        case kOpFAdd:
+        case kOpIMul:
+        case kOpFMul:
+        case kOpDot:
+        case kOpLogicalEqual:
+        case kOpLogicalNotEqual:
+        case kOpLogicalOr:
+        case kOpLogicalAnd:
+        case kOpIEqual:
+        case kOpINotEqual:
+        case kOpFOrdEqual:
+        case kOpFUnordNotEqual:
+        case kOpBitwiseOr:
+        case kOpBitwiseXor:
+        case kOpBitwiseAnd:
+            return true;
+        default:
+            return false;
+        }
+    }
+
+    static bool spvHasResultId(uint16_t op)
+    {
+        return op == kOpLoad || op == kOpPhi || isSpvPureCseOp(op);
+    }
+
+    static bool spvOperandIsId(uint16_t op, uint32_t opIdx)
+    {
+        switch (op) {
+        case kOpLabel:
+        case kOpReturn:
+        case kOpUnreachable:
+            return false;
+        case kOpBranch:
+            return opIdx == 0U;
+        case kOpBranchConditional:
+            return opIdx <= 2U;
+        case kOpSelectionMerge:
+            return opIdx == 0U;
+        case kOpLoopMerge:
+            return opIdx <= 1U;
+        case kOpStore:
+            return opIdx <= 1U;
+        case kOpLoad:
+            return opIdx == 2U;
+        case kOpCompositeExtract:
+        case kOpArrayLength:
+            return opIdx == 2U;
+        case kOpExtInst:
+            return opIdx == 2U || opIdx >= 4U;
+        default:
+            return opIdx >= 2U;
+        }
+    }
+
+    void optimizeFunctionBody()
+    {
+        std::vector<uint32_t> words;
+        words.reserve(m_fnEntryHoisted.size() + m_fnBody.size());
+        words.insert(words.end(), m_fnEntryHoisted.begin(), m_fnEntryHoisted.end());
+        words.insert(words.end(), m_fnBody.begin(), m_fnBody.end());
+        if (words.empty()) {
+            return;
+        }
+
+        std::vector<uint32_t> instStart;
+        std::vector<uint32_t> instCount;
+        {
+            size_t pos = 0U;
+            while (pos < words.size()) {
+                const uint32_t wc = words[pos] >> 16U;
+                if (wc == 0U || pos + wc > words.size()) {
+                    return;
+                }
+                instStart.push_back(static_cast<uint32_t>(pos));
+                instCount.push_back(wc);
+                pos += wc;
+            }
+        }
+        const size_t nInst = instStart.size();
+        const size_t idBound = static_cast<size_t>(m_nextId);
+
+        std::vector<uint8_t> hasNoContraction(idBound, 0U);
+        {
+            size_t pos = 0U;
+            while (pos < m_secAnnot.size()) {
+                const uint32_t hdr = m_secAnnot[pos];
+                const uint32_t wc = hdr >> 16U;
+                const uint16_t op = static_cast<uint16_t>(hdr & 0xFFFFU);
+                if (wc == 0U || pos + wc > m_secAnnot.size()) {
+                    break;
+                }
+                if (op == kOpDecorate && wc >= 3U && m_secAnnot[pos + 2U] == kDecNoContraction) {
+                    const uint32_t tid = m_secAnnot[pos + 1U];
+                    if (tid < idBound) {
+                        hasNoContraction[tid] = 1U;
+                    }
+                }
+                pos += wc;
+            }
+        }
+
+        // Run entry-dominated and block-scoped CSE over pure value instructions.
+        std::vector<uint32_t> repl(idBound, 0U);
+        for (size_t i = 0U; i < idBound; ++i) {
+            repl[i] = static_cast<uint32_t>(i);
+        }
+        std::vector<uint8_t> eliminated(idBound, 0U);
+        std::vector<uint8_t> instDead(nInst, 0U);
+        std::vector<size_t> entryCse;
+        std::vector<size_t> blockCse;
+        bool inEntryBlock = true;
+
+        auto instMatches = [&](size_t a, size_t b) -> bool {
+            const uint32_t sa = instStart[a];
+            const uint32_t sb = instStart[b];
+            const uint32_t wc = instCount[a];
+            if (wc != instCount[b] || words[sa] != words[sb]) {
+                return false;
+            }
+            if (words[sa + 1U] != words[sb + 1U]) {
+                return false;
+            }
+            const uint32_t ra = words[sa + 2U];
+            const uint32_t rb = words[sb + 2U];
+            if (ra < idBound && rb < idBound && hasNoContraction[ra] != hasNoContraction[rb]) {
+                return false;
+            }
+            const uint16_t op = static_cast<uint16_t>(words[sa] & 0xFFFFU);
+            if (wc == 5U && isSpvCommutativeBinaryOp(op)) {
+                const uint32_t a0 = words[sa + 3U];
+                const uint32_t a1 = words[sa + 4U];
+                const uint32_t b0 = words[sb + 3U];
+                const uint32_t b1 = words[sb + 4U];
+                return (a0 == b0 && a1 == b1) || (a0 == b1 && a1 == b0);
+            }
+            for (uint32_t k = 3U; k < wc; ++k) {
+                if (words[sa + k] != words[sb + k]) {
+                    return false;
+                }
+            }
+            return true;
+        };
+
+        for (size_t ii = 0U; ii < nInst; ++ii) {
+            const uint32_t st = instStart[ii];
+            const uint32_t wc = instCount[ii];
+            const uint16_t op = static_cast<uint16_t>(words[st] & 0xFFFFU);
+            if (op == kOpLabel) {
+                inEntryBlock = false;
+                blockCse.clear();
+                continue;
+            }
+            for (uint32_t opIdx = 0U; opIdx + 1U < wc; ++opIdx) {
+                if (spvOperandIsId(op, opIdx)) {
+                    const uint32_t curId = words[st + 1U + opIdx];
+                    if (curId < idBound) {
+                        words[st + 1U + opIdx] = repl[curId];
+                    }
+                }
+            }
+            if (isSpvPureCseOp(op) && wc >= 3U) {
+                const uint32_t resId = words[st + 2U];
+                uint32_t foundId = 0U;
+                for (size_t prev : entryCse) {
+                    if (instMatches(prev, ii)) {
+                        foundId = words[instStart[prev] + 2U];
+                        break;
+                    }
+                }
+                if (foundId == 0U && !inEntryBlock) {
+                    for (size_t prev : blockCse) {
+                        if (instMatches(prev, ii)) {
+                            foundId = words[instStart[prev] + 2U];
+                            break;
+                        }
+                    }
+                }
+                if (foundId != 0U) {
+                    if (resId < idBound) {
+                        repl[resId] = foundId;
+                        eliminated[resId] = 1U;
+                    }
+                    instDead[ii] = 1U;
+                } else if (inEntryBlock) {
+                    entryCse.push_back(ii);
+                } else {
+                    blockCse.push_back(ii);
+                }
+            }
+        }
+
+        // Resolve OpPhi operands whose back-edge definitions were replaced later in the function.
+        for (size_t ii = 0U; ii < nInst; ++ii) {
+            if (instDead[ii] != 0U) {
+                continue;
+            }
+            const uint32_t st = instStart[ii];
+            const uint32_t wc = instCount[ii];
+            const uint16_t op = static_cast<uint16_t>(words[st] & 0xFFFFU);
+            if (op != kOpPhi) {
+                continue;
+            }
+            for (uint32_t opIdx = 2U; opIdx + 1U < wc; ++opIdx) {
+                const uint32_t curId = words[st + 1U + opIdx];
+                if (curId < idBound) {
+                    words[st + 1U + opIdx] = repl[curId];
+                }
+            }
+        }
+
+        // Run backward DCE over pure value instructions and unused phis.
+        std::vector<uint32_t> defInst(idBound, 0U);
+        std::vector<uint8_t> instLive(nInst, 0U);
+        std::vector<size_t> worklist;
+        worklist.reserve(nInst);
+        for (size_t ii = 0U; ii < nInst; ++ii) {
+            if (instDead[ii] != 0U) {
+                continue;
+            }
+            const uint32_t st = instStart[ii];
+            const uint32_t wc = instCount[ii];
+            const uint16_t op = static_cast<uint16_t>(words[st] & 0xFFFFU);
+            if (spvHasResultId(op) && wc >= 3U) {
+                const uint32_t resId = words[st + 2U];
+                if (resId < idBound) {
+                    defInst[resId] = static_cast<uint32_t>(ii + 1U);
+                }
+            }
+            if (!isSpvPureCseOp(op) && op != kOpPhi) {
+                instLive[ii] = 1U;
+                worklist.push_back(ii);
+            }
+        }
+        while (!worklist.empty()) {
+            const size_t ii = worklist.back();
+            worklist.pop_back();
+            const uint32_t st = instStart[ii];
+            const uint32_t wc = instCount[ii];
+            const uint16_t op = static_cast<uint16_t>(words[st] & 0xFFFFU);
+            for (uint32_t opIdx = 0U; opIdx + 1U < wc; ++opIdx) {
+                if (spvOperandIsId(op, opIdx)) {
+                    const uint32_t useId = words[st + 1U + opIdx];
+                    if (useId < idBound && defInst[useId] != 0U) {
+                        const size_t di = static_cast<size_t>(defInst[useId] - 1U);
+                        if (instLive[di] == 0U) {
+                            instLive[di] = 1U;
+                            worklist.push_back(di);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Rebuild m_fnEntryHoisted (folded into m_fnBody) and prune dead annotations.
+        m_fnEntryHoisted.clear();
+        m_fnBody.clear();
+        m_fnBody.reserve(words.size());
+        for (size_t ii = 0U; ii < nInst; ++ii) {
+            const uint32_t st = instStart[ii];
+            const uint32_t wc = instCount[ii];
+            const uint16_t op = static_cast<uint16_t>(words[st] & 0xFFFFU);
+            if (instDead[ii] != 0U || instLive[ii] == 0U) {
+                if (spvHasResultId(op) && wc >= 3U) {
+                    const uint32_t resId = words[st + 2U];
+                    if (resId < idBound) {
+                        eliminated[resId] = 1U;
+                    }
+                }
+                continue;
+            }
+            m_fnBody.insert(m_fnBody.end(), words.begin() + static_cast<std::ptrdiff_t>(st),
+                            words.begin() + static_cast<std::ptrdiff_t>(st + wc));
+        }
+
+        std::vector<uint32_t> cleanAnnot;
+        cleanAnnot.reserve(m_secAnnot.size());
+        {
+            size_t pos = 0U;
+            while (pos < m_secAnnot.size()) {
+                const uint32_t hdr = m_secAnnot[pos];
+                const uint32_t wc = hdr >> 16U;
+                const uint16_t op = static_cast<uint16_t>(hdr & 0xFFFFU);
+                if (wc == 0U || pos + wc > m_secAnnot.size()) {
+                    break;
+                }
+                bool dropAnnot = false;
+                if (op == kOpDecorate && wc >= 2U) {
+                    const uint32_t tid = m_secAnnot[pos + 1U];
+                    if (tid < idBound && eliminated[tid] != 0U) {
+                        dropAnnot = true;
+                    }
+                }
+                if (!dropAnnot) {
+                    cleanAnnot.insert(cleanAnnot.end(), m_secAnnot.begin() + static_cast<std::ptrdiff_t>(pos),
+                                      m_secAnnot.begin() + static_cast<std::ptrdiff_t>(pos + wc));
+                }
+                pos += wc;
+            }
+        }
+        m_secAnnot = std::move(cleanAnnot);
     }
 
     // Hoists OpArrayLength into the function entry block and caches the result ID per storage buffer.

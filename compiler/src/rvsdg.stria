@@ -2550,6 +2550,42 @@ fn gvn_update_known_bits(inout st: GvnState, in g: RvsdgGraph, in tp: types.Type
                 }
             }
         }
+    } else if (op == OP_BIT_NOT) and (ic == 1u32) {
+        let a = usize.from(g.input_pool[is_])
+        kz = st.known_one[a] & mask
+        ko = st.known_zero[a] & mask
+    } else if (op == OP_CAST_TRUNC) and (ic == 1u32) {
+        let a = usize.from(g.input_pool[is_])
+        let src_ty = g.node_types[a]
+        if types.is_int(tp, src_ty) {
+            kz = st.known_zero[a] & mask
+            ko = st.known_one[a] & mask
+        }
+    } else if (!is_signed) and ((op == OP_ADD) or (op == OP_WRAP_ADD)) and (ic == 2u32) {
+        let a = usize.from(g.input_pool[is_])
+        let b = usize.from(g.input_pool[is_ + 1usize])
+        let u_max_a = (~st.known_zero[a]) & mask
+        let u_max_b = (~st.known_zero[b]) & mask
+        if u_max_a <= (mask - u_max_b) {
+            kz = known_zero_above_max(u_max_a + u_max_b, bits)
+            if (u_max_a & u_max_b) == 0u64 {
+                ko = (st.known_one[a] | st.known_one[b]) & mask
+            }
+        }
+    } else if (!is_signed) and (op == OP_SAT_ADD) and (ic == 2u32) {
+        let a = usize.from(g.input_pool[is_])
+        let b = usize.from(g.input_pool[is_ + 1usize])
+        let u_max_a = (~st.known_zero[a]) & mask
+        let u_max_b = (~st.known_zero[b]) & mask
+        let sum_max = if u_max_a > (mask - u_max_b) { mask } else { u_max_a + u_max_b }
+        kz = known_zero_above_max(sum_max, bits)
+    } else if (!is_signed) and (op == OP_SAT_SUB) and (ic == 2u32) {
+        let a = usize.from(g.input_pool[is_])
+        let b = usize.from(g.input_pool[is_ + 1usize])
+        let u_max_a = (~st.known_zero[a]) & mask
+        let u_min_b = st.known_one[b] & mask
+        let diff_max = if u_max_a >= u_min_b { u_max_a - u_min_b } else { 0u64 }
+        kz = known_zero_above_max(diff_max, bits)
     } else if (!is_signed) and ((op == OP_DIV) or (op == OP_DIV_OR)) and (ic >= 2u32) {
         let b = usize.from(g.input_pool[is_ + 1usize])
         if g.node_ops[b] == OP_CONST_INT {
@@ -2641,6 +2677,132 @@ fn try_simplify_algebraic(
         return 0u8
     }
     let ty = g.node_types[ni]
+    let is_ = usize.from(g.node_input_start[ni])
+    let ic = g.node_input_count[ni]
+
+    // Boolean unary/binary identities and integer comparison folding.
+    if ty == types.TY_BOOL {
+        if (op == OP_NOT) and (ic == 1u32) {
+            let a = g.input_pool[is_]
+            let ai = usize.from(a)
+            if (g.node_ops[ai] == OP_NOT) and (g.node_input_count[ai] == 1u32) {
+                let inner = g.input_pool[usize.from(g.node_input_start[ai])]
+                return replace_node_with(inout st, inout g, n, inner)
+            }
+            return 0u8
+        }
+        if ((op == OP_LOG_AND) or (op == OP_LOG_OR)) and (ic == 2u32) {
+            let lhs = g.input_pool[is_]
+            let rhs = g.input_pool[is_ + 1usize]
+            let li = usize.from(lhs)
+            let ri = usize.from(rhs)
+            let lhs_const = g.node_ops[li] == OP_CONST_BOOL
+            let rhs_const = g.node_ops[ri] == OP_CONST_BOOL
+            let lb = lhs_const and (g.node_imm_u64[li] != 0u64)
+            let rb = rhs_const and (g.node_imm_u64[ri] != 0u64)
+            if lhs == rhs {
+                return replace_node_with(inout st, inout g, n, lhs)
+            }
+            if op == OP_LOG_AND {
+                if (lhs_const and (!lb)) or (rhs_const and (!rb)) {
+                    mutate_to_const_bool(inout g, n, false)
+                    return 1u8
+                }
+                if lhs_const and lb {
+                    return replace_node_with(inout st, inout g, n, rhs)
+                }
+                if rhs_const and rb {
+                    return replace_node_with(inout st, inout g, n, lhs)
+                }
+            } else {
+                if (lhs_const and lb) or (rhs_const and rb) {
+                    mutate_to_const_bool(inout g, n, true)
+                    return 1u8
+                }
+                if lhs_const and (!lb) {
+                    return replace_node_with(inout st, inout g, n, rhs)
+                }
+                if rhs_const and (!rb) {
+                    return replace_node_with(inout st, inout g, n, lhs)
+                }
+            }
+            return 0u8
+        }
+        if ((op == OP_EQ) or (op == OP_NE) or (op == OP_LT) or (op == OP_LE) or (op == OP_GT) or (op == OP_GE)) and
+            (ic == 2u32) {
+            let lhs = g.input_pool[is_]
+            let rhs = g.input_pool[is_ + 1usize]
+            let li = usize.from(lhs)
+            let ri = usize.from(rhs)
+            let arg_ty = g.node_types[li]
+            if (arg_ty == g.node_types[ri]) and (types.is_int(tp, arg_ty) or (arg_ty == types.TY_BOOL)) {
+                if lhs == rhs {
+                    let res = (op == OP_EQ) or (op == OP_LE) or (op == OP_GE)
+                    mutate_to_const_bool(inout g, n, res)
+                    return 1u8
+                }
+                if types.is_int(tp, arg_ty) {
+                    let abits = int_bit_width(tp, arg_ty)
+                    if abits > 0u32 {
+                        let amask = mask_for_bits(abits)
+                        let lkz = st.known_zero[li] & amask
+                        let lko = st.known_one[li] & amask
+                        let rkz = st.known_zero[ri] & amask
+                        let rko = st.known_one[ri] & amask
+                        if ((op == OP_EQ) or (op == OP_NE)) and (((lkz & rko) | (lko & rkz)) != 0u64) {
+                            mutate_to_const_bool(inout g, n, op == OP_NE)
+                            return 1u8
+                        }
+                        if !types.is_signed_int(tp, arg_ty) {
+                            let l_min = lko
+                            let l_max = (~lkz) & amask
+                            let r_min = rko
+                            let r_max = (~rkz) & amask
+                            if op == OP_LT {
+                                if l_max < r_min {
+                                    mutate_to_const_bool(inout g, n, true)
+                                    return 1u8
+                                }
+                                if l_min >= r_max {
+                                    mutate_to_const_bool(inout g, n, false)
+                                    return 1u8
+                                }
+                            } else if op == OP_LE {
+                                if l_max <= r_min {
+                                    mutate_to_const_bool(inout g, n, true)
+                                    return 1u8
+                                }
+                                if l_min > r_max {
+                                    mutate_to_const_bool(inout g, n, false)
+                                    return 1u8
+                                }
+                            } else if op == OP_GT {
+                                if l_min > r_max {
+                                    mutate_to_const_bool(inout g, n, true)
+                                    return 1u8
+                                }
+                                if l_max <= r_min {
+                                    mutate_to_const_bool(inout g, n, false)
+                                    return 1u8
+                                }
+                            } else if op == OP_GE {
+                                if l_min >= r_max {
+                                    mutate_to_const_bool(inout g, n, true)
+                                    return 1u8
+                                }
+                                if l_max < r_min {
+                                    mutate_to_const_bool(inout g, n, false)
+                                    return 1u8
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return 0u8
+    }
+
     if !types.is_int(tp, ty) {
         return 0u8
     }
@@ -2650,8 +2812,16 @@ fn try_simplify_algebraic(
     }
     let mask = mask_for_bits(bits)
     let is_signed = types.is_signed_int(tp, ty)
-    let is_ = usize.from(g.node_input_start[ni])
-    let ic = g.node_input_count[ni]
+
+    if (op == OP_BIT_NOT) and (ic == 1u32) {
+        let a = g.input_pool[is_]
+        let ai = usize.from(a)
+        if (g.node_ops[ai] == OP_BIT_NOT) and (g.node_input_count[ai] == 1u32) {
+            let inner = g.input_pool[usize.from(g.node_input_start[ai])]
+            return replace_node_with(inout st, inout g, n, inner)
+        }
+        return 0u8
+    }
     if (ic != 2u32) and (ic != 3u32) {
         return 0u8
     }
@@ -2720,6 +2890,24 @@ fn try_simplify_algebraic(
                 mutate_to_const_int(inout g, n, mask, false)
                 return 1u8
             }
+            let u_max_l = (~st.known_zero[lhs_i]) & mask
+            let u_max_r = (~st.known_zero[rhs_i]) & mask
+            if u_max_l <= (mask - u_max_r) {
+                g.node_ops[ni] = OP_WRAP_ADD
+                return 1u8
+            }
+        }
+        if op == OP_WRAP_ADD {
+            if (g.node_ops[lhs_i] == OP_WRAP_SUB) and (g.node_input_count[lhs_i] == 2u32) and
+                (g.input_pool[usize.from(g.node_input_start[lhs_i]) + 1usize] == rhs) {
+                let inner = g.input_pool[usize.from(g.node_input_start[lhs_i])]
+                return replace_node_with(inout st, inout g, n, inner)
+            }
+            if (g.node_ops[rhs_i] == OP_WRAP_SUB) and (g.node_input_count[rhs_i] == 2u32) and
+                (g.input_pool[usize.from(g.node_input_start[rhs_i]) + 1usize] == lhs) {
+                let inner = g.input_pool[usize.from(g.node_input_start[rhs_i])]
+                return replace_node_with(inout st, inout g, n, inner)
+            }
         }
         return 0u8
     }
@@ -2733,9 +2921,28 @@ fn try_simplify_algebraic(
             mutate_to_const_int(inout g, n, 0u64, is_signed)
             return 1u8
         }
-        if (op == OP_SAT_SUB) and (!is_signed) and lhs_const and (lc == 0u64) {
-            mutate_to_const_int(inout g, n, 0u64, false)
-            return 1u8
+        if (op == OP_SAT_SUB) and (!is_signed) {
+            if lhs_const and (lc == 0u64) {
+                mutate_to_const_int(inout g, n, 0u64, false)
+                return 1u8
+            }
+            let u_min_l = st.known_one[lhs_i] & mask
+            let u_max_r = (~st.known_zero[rhs_i]) & mask
+            if u_min_l >= u_max_r {
+                g.node_ops[ni] = OP_WRAP_SUB
+                return 1u8
+            }
+        }
+        if (op == OP_WRAP_SUB) and (g.node_ops[lhs_i] == OP_WRAP_ADD) and (g.node_input_count[lhs_i] == 2u32) {
+            let lis = usize.from(g.node_input_start[lhs_i])
+            if g.input_pool[lis + 1usize] == rhs {
+                let inner = g.input_pool[lis]
+                return replace_node_with(inout st, inout g, n, inner)
+            }
+            if g.input_pool[lis] == rhs {
+                let inner = g.input_pool[lis + 1usize]
+                return replace_node_with(inout st, inout g, n, inner)
+            }
         }
         return 0u8
     }
@@ -2752,32 +2959,30 @@ fn try_simplify_algebraic(
         if lhs_const and (lc == 1u64) {
             return replace_node_with(inout st, inout g, n, rhs)
         }
-        if !is_signed {
-            if rhs_const and is_power_of_two_gt1(rc) {
-                let k = ctz_u64(rc)
-                let top_m = top_k_mask(bits, k)
-                if (op == OP_WRAP_MUL) or ((st.known_zero[lhs_i] & top_m) == top_m) {
-                    let cnode = insert_const_int_before(inout st, inout g, reg, n, ty, sp, u64.from(k), false)
-                    gvn_update_known_bits(inout st, g, tp, cnode)
-                    g.node_ops[ni] = OP_SHL
-                    g.input_pool[is_] = lhs
-                    g.input_pool[is_ + 1usize] = cnode
-                    g.node_flags[ni] = FLAG_PURE
-                    return 1u8
-                }
+        if rhs_const and is_power_of_two_gt1(rc) {
+            let k = ctz_u64(rc)
+            let top_m = top_k_mask(bits, k)
+            if (op == OP_WRAP_MUL) or ((!is_signed) and ((st.known_zero[lhs_i] & top_m) == top_m)) {
+                let cnode = insert_const_int_before(inout st, inout g, reg, n, ty, sp, u64.from(k), is_signed)
+                gvn_update_known_bits(inout st, g, tp, cnode)
+                g.node_ops[ni] = OP_SHL
+                g.input_pool[is_] = lhs
+                g.input_pool[is_ + 1usize] = cnode
+                g.node_flags[ni] = FLAG_PURE | (if is_signed { FLAG_SIGNED } else { 0u8 })
+                return 1u8
             }
-            if lhs_const and is_power_of_two_gt1(lc) {
-                let k = ctz_u64(lc)
-                let top_m = top_k_mask(bits, k)
-                if (op == OP_WRAP_MUL) or ((st.known_zero[rhs_i] & top_m) == top_m) {
-                    let cnode = insert_const_int_before(inout st, inout g, reg, n, ty, sp, u64.from(k), false)
-                    gvn_update_known_bits(inout st, g, tp, cnode)
-                    g.node_ops[ni] = OP_SHL
-                    g.input_pool[is_] = rhs
-                    g.input_pool[is_ + 1usize] = cnode
-                    g.node_flags[ni] = FLAG_PURE
-                    return 1u8
-                }
+        }
+        if lhs_const and is_power_of_two_gt1(lc) {
+            let k = ctz_u64(lc)
+            let top_m = top_k_mask(bits, k)
+            if (op == OP_WRAP_MUL) or ((!is_signed) and ((st.known_zero[rhs_i] & top_m) == top_m)) {
+                let cnode = insert_const_int_before(inout st, inout g, reg, n, ty, sp, u64.from(k), is_signed)
+                gvn_update_known_bits(inout st, g, tp, cnode)
+                g.node_ops[ni] = OP_SHL
+                g.input_pool[is_] = rhs
+                g.input_pool[is_ + 1usize] = cnode
+                g.node_flags[ni] = FLAG_PURE | (if is_signed { FLAG_SIGNED } else { 0u8 })
+                return 1u8
             }
         }
         return 0u8
@@ -2798,6 +3003,16 @@ fn try_simplify_algebraic(
         if lhs == rhs {
             return replace_node_with(inout st, inout g, n, lhs)
         }
+        if ((st.known_zero[lhs_i] | st.known_zero[rhs_i]) & mask) == mask {
+            mutate_to_const_int(inout g, n, 0u64, is_signed)
+            return 1u8
+        }
+        if rhs_const and ((st.known_zero[lhs_i] & ((~rc) & mask)) == ((~rc) & mask)) {
+            return replace_node_with(inout st, inout g, n, lhs)
+        }
+        if lhs_const and ((st.known_zero[rhs_i] & ((~lc) & mask)) == ((~lc) & mask)) {
+            return replace_node_with(inout st, inout g, n, rhs)
+        }
         return 0u8
     }
 
@@ -2816,6 +3031,16 @@ fn try_simplify_algebraic(
         if lhs == rhs {
             return replace_node_with(inout st, inout g, n, lhs)
         }
+        if ((st.known_one[lhs_i] | st.known_one[rhs_i]) & mask) == mask {
+            mutate_to_const_int(inout g, n, mask, is_signed)
+            return 1u8
+        }
+        if rhs_const and ((st.known_one[lhs_i] & rc) == rc) {
+            return replace_node_with(inout st, inout g, n, lhs)
+        }
+        if lhs_const and ((st.known_one[rhs_i] & lc) == lc) {
+            return replace_node_with(inout st, inout g, n, rhs)
+        }
         return 0u8
     }
 
@@ -2831,6 +3056,28 @@ fn try_simplify_algebraic(
             mutate_to_const_int(inout g, n, 0u64, is_signed)
             return 1u8
         }
+        if (g.node_ops[lhs_i] == OP_BIT_XOR) and (g.node_input_count[lhs_i] == 2u32) {
+            let lis = usize.from(g.node_input_start[lhs_i])
+            if g.input_pool[lis + 1usize] == rhs {
+                let inner = g.input_pool[lis]
+                return replace_node_with(inout st, inout g, n, inner)
+            }
+            if g.input_pool[lis] == rhs {
+                let inner = g.input_pool[lis + 1usize]
+                return replace_node_with(inout st, inout g, n, inner)
+            }
+        }
+        if (g.node_ops[rhs_i] == OP_BIT_XOR) and (g.node_input_count[rhs_i] == 2u32) {
+            let ris = usize.from(g.node_input_start[rhs_i])
+            if g.input_pool[ris + 1usize] == lhs {
+                let inner = g.input_pool[ris]
+                return replace_node_with(inout st, inout g, n, inner)
+            }
+            if g.input_pool[ris] == lhs {
+                let inner = g.input_pool[ris + 1usize]
+                return replace_node_with(inout st, inout g, n, inner)
+            }
+        }
         return 0u8
     }
 
@@ -2843,6 +3090,27 @@ fn try_simplify_algebraic(
             mutate_to_const_int(inout g, n, 0u64, is_signed)
             return 1u8
         }
+        if rhs_const and (g.node_ops[lhs_i] == OP_SHL) and (g.node_input_count[lhs_i] == 2u32) {
+            let lis = usize.from(g.node_input_start[lhs_i])
+            let inner_x = g.input_pool[lis]
+            let inner_sh = g.input_pool[lis + 1usize]
+            let xi = usize.from(inner_x)
+            let shi = usize.from(inner_sh)
+            if (g.node_ops[shi] == OP_CONST_INT) and (g.node_types[xi] == ty) {
+                let k0 = u32.trunc(g.node_imm_u64[shi] & u64.from(bits - 1u32))
+                let k1 = u32.trunc(rc & u64.from(bits - 1u32))
+                let ksum = k0 + k1
+                if ksum >= bits {
+                    mutate_to_const_int(inout g, n, 0u64, is_signed)
+                    return 1u8
+                }
+                let cnode = insert_const_int_before(inout st, inout g, reg, n, ty, sp, u64.from(ksum), is_signed)
+                gvn_update_known_bits(inout st, g, tp, cnode)
+                g.input_pool[is_] = inner_x
+                g.input_pool[is_ + 1usize] = cnode
+                return 1u8
+            }
+        }
         return 0u8
     }
 
@@ -2854,6 +3122,29 @@ fn try_simplify_algebraic(
         if lhs_const and (lc == 0u64) {
             mutate_to_const_int(inout g, n, 0u64, is_signed)
             return 1u8
+        }
+        if rhs_const and (g.node_ops[lhs_i] == OP_SHR) and (g.node_input_count[lhs_i] == 2u32) {
+            let lis = usize.from(g.node_input_start[lhs_i])
+            let inner_x = g.input_pool[lis]
+            let inner_sh = g.input_pool[lis + 1usize]
+            let xi = usize.from(inner_x)
+            let shi = usize.from(inner_sh)
+            if (g.node_ops[shi] == OP_CONST_INT) and (g.node_types[xi] == ty) {
+                let k0 = u32.trunc(g.node_imm_u64[shi] & u64.from(bits - 1u32))
+                let k1 = u32.trunc(rc & u64.from(bits - 1u32))
+                let ksum = k0 + k1
+                if (!is_signed) and (ksum >= bits) {
+                    mutate_to_const_int(inout g, n, 0u64, false)
+                    return 1u8
+                }
+                if ksum < bits {
+                    let cnode = insert_const_int_before(inout st, inout g, reg, n, ty, sp, u64.from(ksum), is_signed)
+                    gvn_update_known_bits(inout st, g, tp, cnode)
+                    g.input_pool[is_] = inner_x
+                    g.input_pool[is_ + 1usize] = cnode
+                    return 1u8
+                }
+            }
         }
         if rhs_const and (g.node_ops[lhs_i] == OP_SHL) and (g.node_input_count[lhs_i] == 2u32) {
             let lis = usize.from(g.node_input_start[lhs_i])
