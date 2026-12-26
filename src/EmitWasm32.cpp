@@ -23,6 +23,7 @@ constexpr uint8_t kValI32 = 0x7FU;
 constexpr uint8_t kValI64 = 0x7EU;
 constexpr uint8_t kValF32 = 0x7DU;
 constexpr uint8_t kValF64 = 0x7CU;
+constexpr uint8_t kValV128 = 0x7BU;
 constexpr uint8_t kBlockVoid = 0x40U;
 
 void writeUleb128(std::vector<uint8_t>& out, uint64_t val)
@@ -104,11 +105,13 @@ struct WasmFuncSig
 class Wasm32Emitter
 {
 public:
-    Wasm32Emitter(const AstPool& ast, const StringPool& strings, const SemaResult& sema, DiagSink& diags)
+    Wasm32Emitter(const AstPool& ast, const StringPool& strings, const SemaResult& sema, DiagSink& diags,
+                  bool isMemory64 = false)
         : m_ast(ast)
         , m_strings(strings)
         , m_sema(sema)
         , m_diags(diags)
+        , m_isMemory64(isMemory64)
     {
     }
 
@@ -125,7 +128,8 @@ public:
                 continue;
             }
             if (fn.isExternC || fn.isOverlayWrapper || fn.isKernel || fn.isCppBridge) {
-                fail(m_ast.spans[fn.declNode], "wasm32 backend does not support extern/kernel/C++ bridge functions");
+                fail(m_ast.spans[fn.declNode],
+                     std::string(targetTag()) + " backend does not support extern/kernel/C++ bridge functions");
                 return std::unexpected(m_errorMsg);
             }
             m_wasmFnIndex[fi] = static_cast<uint32_t>(emittedFns.size());
@@ -134,7 +138,7 @@ public:
         }
 
         if (emittedFns.empty()) {
-            fail(Span{}, "no functions with bodies to emit for wasm32");
+            fail(Span{}, std::string("no functions with bodies to emit for ") + targetTag());
             return std::unexpected(m_errorMsg);
         }
 
@@ -158,15 +162,16 @@ public:
             const auto& fn = m_sema.fns[fi];
             WasmFuncSig sig;
             if (m_fnHasSret[fi]) {
-                sig.params.push_back(kValI32); // hidden sret pointer
+                sig.params.push_back(ptrValType()); // hidden sret pointer
             }
             for (const auto& p : fn.params) {
                 if (p.mode == ParamMode::Inout || isAggregate(p.type)) {
-                    sig.params.push_back(kValI32);
+                    sig.params.push_back(ptrValType());
                 } else {
                     const uint8_t vt = wasmValType(p.type);
                     if (vt == 0U) {
-                        fail(m_ast.spans[fn.declNode], "unsupported parameter type in wasm32 backend");
+                        fail(m_ast.spans[fn.declNode],
+                             std::string("unsupported parameter type in ") + targetTag() + " backend");
                         return std::unexpected(m_errorMsg);
                     }
                     sig.params.push_back(vt);
@@ -175,7 +180,8 @@ public:
             if (!m_fnHasSret[fi] && !isUnitOrNever(fn.returnType)) {
                 const uint8_t rt = wasmValType(fn.returnType);
                 if (rt == 0U) {
-                    fail(m_ast.spans[fn.declNode], "unsupported return type in wasm32 backend");
+                    fail(m_ast.spans[fn.declNode],
+                         std::string("unsupported return type in ") + targetTag() + " backend");
                     return std::unexpected(m_errorMsg);
                 }
                 sig.results.push_back(rt);
@@ -198,7 +204,7 @@ public:
             return std::unexpected(m_errorMsg);
         }
 
-        // Assemble WebAssembly 1.0 binary module.
+        // Assemble WebAssembly binary module (format version 1).
         std::vector<uint8_t> mod;
         // Header: \0asm + version 1
         mod.push_back(0x00U);
@@ -241,29 +247,33 @@ public:
         const uint32_t pages = std::max<uint32_t>(2U, (minBytes + 65535U) / 65536U);
         const uint32_t initialSp = pages * 65536U;
 
-        // Section 5: Memory section.
+        // Section 5: Memory section (bit 2 = 0x04 enables Wasm 3.0 memory64).
         {
             std::vector<uint8_t> sec;
             writeUleb128(sec, 1U);
-            sec.push_back(0x00U); // limits: min only
+            sec.push_back(m_isMemory64 ? 0x04U : 0x00U); // limits: min only (+ memory64 flag when enabled)
             writeUleb128(sec, pages);
             writeSection(mod, 5U, sec);
         }
 
-        // Section 6: Global section (global 0: mutable i32 $sp, global 1: immutable i32 $stack_floor).
+        // Section 6: Global section (global 0: mutable ptr $sp, global 1: immutable ptr $stack_floor).
         {
             std::vector<uint8_t> sec;
             writeUleb128(sec, 2U);
-            sec.push_back(kValI32);
+            sec.push_back(ptrValType());
             sec.push_back(0x01U); // mutable
-            sec.push_back(0x41U); // i32.const
-            writeSleb128(sec, static_cast<int32_t>(initialSp));
+            sec.push_back(m_isMemory64 ? 0x42U : 0x41U); // i64.const or i32.const
+            writeSleb128(sec,
+                         m_isMemory64 ? static_cast<int64_t>(initialSp)
+                                      : static_cast<int64_t>(static_cast<int32_t>(initialSp)));
             sec.push_back(0x0BU); // end
 
-            sec.push_back(kValI32);
+            sec.push_back(ptrValType());
             sec.push_back(0x00U); // immutable
-            sec.push_back(0x41U); // i32.const
-            writeSleb128(sec, static_cast<int32_t>(stackFloor));
+            sec.push_back(m_isMemory64 ? 0x42U : 0x41U); // i64.const or i32.const
+            writeSleb128(sec,
+                         m_isMemory64 ? static_cast<int64_t>(stackFloor)
+                                      : static_cast<int64_t>(static_cast<int32_t>(stackFloor)));
             sec.push_back(0x0BU); // end
             writeSection(mod, 6U, sec);
         }
@@ -318,7 +328,7 @@ public:
             std::vector<uint8_t> sec;
             writeUleb128(sec, 1U); // 1 active data segment
             sec.push_back(0x00U); // memory index 0
-            sec.push_back(0x41U); // i32.const 1024
+            sec.push_back(m_isMemory64 ? 0x42U : 0x41U); // i64.const or i32.const 1024
             writeSleb128(sec, 1024);
             sec.push_back(0x0BU); // end offset expr
             writeUleb128(sec, m_dataSeg.size());
@@ -341,6 +351,7 @@ private:
     const StringPool& m_strings;
     const SemaResult& m_sema;
     DiagSink& m_diags;
+    bool m_isMemory64 = false;
 
     std::vector<uint32_t> m_wasmFnIndex;
     std::vector<bool> m_fnHasSret;
@@ -350,10 +361,10 @@ private:
     std::vector<uint8_t> m_code;
     std::vector<uint8_t> m_extraLocalTypes;
     uint32_t m_numParams = 0;
-    std::unordered_map<uint32_t, uint32_t> m_localWasmIdx; // scalar localId -> Wasm local index
+    std::unordered_map<uint32_t, uint32_t> m_localWasmIdx; // scalar or v128 localId -> Wasm local index
     std::unordered_map<uint32_t, uint32_t> m_localMemOff; // stack-allocated localId -> offset from $fp
-    std::unordered_map<uint32_t, bool> m_localIsPtrParam; // localId -> true if Wasm local holds i32 ptr
-    std::unordered_set<uint32_t> m_addrTakenLocals; // scalar locals passed by inout
+    std::unordered_map<uint32_t, bool> m_localIsPtrParam; // localId -> true if Wasm local holds ptr
+    std::unordered_set<uint32_t> m_addrTakenLocals; // locals passed by inout
     std::unordered_map<NodeId, uint32_t> m_exprMemOff; // temp aggregate expr -> offset from $fp
     uint32_t m_frameBytes = 0;
     uint32_t m_fpLocal = 0;
@@ -366,12 +377,27 @@ private:
     bool m_failed = false;
     std::string m_errorMsg;
 
+    const char* targetTag() const
+    {
+        return m_isMemory64 ? "wasm64" : "wasm32";
+    }
+
+    uint8_t ptrValType() const
+    {
+        return m_isMemory64 ? kValI64 : kValI32;
+    }
+
+    uint32_t ptrSize() const
+    {
+        return m_isMemory64 ? 8U : 4U;
+    }
+
     void fail(Span sp, std::string msg)
     {
         if (!m_failed) {
             m_failed = true;
             m_errorMsg = msg;
-            m_diags.error("E_EMIT_WASM32", sp, std::move(msg));
+            m_diags.error(m_isMemory64 ? "E_EMIT_WASM64" : "E_EMIT_WASM32", sp, std::move(msg));
         }
     }
 
@@ -433,10 +459,44 @@ private:
         }
     }
 
+    bool isSimd128(TypeId ty) const
+    {
+        const TypeId u = unwrapDistinct(ty);
+        if (m_sema.types.kindOf(u) != TypeKind::SimdVec) {
+            return false;
+        }
+        const auto& sv = m_sema.types.simdVecInfo(u);
+        const TypeKind ek = m_sema.types.kindOf(unwrapDistinct(sv.elem));
+        uint32_t elemBytes = 0U;
+        switch (ek) {
+        case TypeKind::I8:
+        case TypeKind::U8:
+            elemBytes = 1U;
+            break;
+        case TypeKind::I16:
+        case TypeKind::U16:
+            elemBytes = 2U;
+            break;
+        case TypeKind::I32:
+        case TypeKind::U32:
+        case TypeKind::F32:
+            elemBytes = 4U;
+            break;
+        case TypeKind::I64:
+        case TypeKind::U64:
+        case TypeKind::F64:
+            elemBytes = 8U;
+            break;
+        default:
+            return false;
+        }
+        return (elemBytes * sv.lanes) == 16U;
+    }
+
     bool isAggregate(TypeId ty) const
     {
         const TypeId u = unwrapDistinct(ty);
-        if (isUnitOrNever(u) || isScalarGp(u) || isFloat(u)) {
+        if (isUnitOrNever(u) || isScalarGp(u) || isFloat(u) || isSimd128(u)) {
             return false;
         }
         const TypeKind k = m_sema.types.kindOf(u);
@@ -446,20 +506,24 @@ private:
     uint8_t wasmValType(TypeId ty) const
     {
         const TypeId u = unwrapDistinct(ty);
+        if (isSimd128(u)) {
+            return kValV128;
+        }
         const TypeKind k = m_sema.types.kindOf(u);
         switch (k) {
         case TypeKind::Bool:
         case TypeKind::I8:
         case TypeKind::I16:
         case TypeKind::I32:
-        case TypeKind::ISize:
         case TypeKind::U8:
         case TypeKind::U16:
         case TypeKind::U32:
+            return kValI32;
+        case TypeKind::ISize:
         case TypeKind::USize:
         case TypeKind::CPtr:
         case TypeKind::CStr:
-            return kValI32;
+            return ptrValType();
         case TypeKind::Enum: {
             const auto& ei = m_sema.types.enumInfo(u);
             for (const auto& v : ei.variants) {
@@ -509,6 +573,9 @@ private:
     uint32_t memTypeSize(TypeId ty) const
     {
         const TypeId u = unwrapDistinct(ty);
+        if (isSimd128(u)) {
+            return 16U;
+        }
         const TypeKind k = m_sema.types.kindOf(u);
         switch (k) {
         case TypeKind::Bool:
@@ -520,13 +587,14 @@ private:
             return 2U;
         case TypeKind::I32:
         case TypeKind::U32:
-        case TypeKind::ISize:
-        case TypeKind::USize:
         case TypeKind::F32:
         case TypeKind::Enum:
+            return 4U;
+        case TypeKind::ISize:
+        case TypeKind::USize:
         case TypeKind::CPtr:
         case TypeKind::CStr:
-            return 4U;
+            return ptrSize();
         case TypeKind::I64:
         case TypeKind::U64:
         case TypeKind::F64:
@@ -556,6 +624,9 @@ private:
     uint32_t memTypeAlign(TypeId ty) const
     {
         const TypeId u = unwrapDistinct(ty);
+        if (isSimd128(u)) {
+            return 16U;
+        }
         const TypeKind k = m_sema.types.kindOf(u);
         switch (k) {
         case TypeKind::Bool:
@@ -565,6 +636,11 @@ private:
         case TypeKind::I16:
         case TypeKind::U16:
             return 2U;
+        case TypeKind::ISize:
+        case TypeKind::USize:
+        case TypeKind::CPtr:
+        case TypeKind::CStr:
+            return ptrSize();
         case TypeKind::I64:
         case TypeKind::U64:
         case TypeKind::F64:
@@ -669,9 +745,80 @@ private:
         writeUleb128(m_code, offset);
     }
 
+    void ptrConst(uint64_t v)
+    {
+        if (m_isMemory64) {
+            i64Const(static_cast<int64_t>(v));
+        } else {
+            i32Const(static_cast<int32_t>(static_cast<uint32_t>(v)));
+        }
+    }
+
+    void ptrAdd()
+    {
+        op(m_isMemory64 ? 0x7CU : 0x6AU);
+    }
+
+    void ptrSub()
+    {
+        op(m_isMemory64 ? 0x7DU : 0x6BU);
+    }
+
+    void ptrMul()
+    {
+        op(m_isMemory64 ? 0x7EU : 0x6CU);
+    }
+
+    void ptrLtU()
+    {
+        op(m_isMemory64 ? 0x54U : 0x49U);
+    }
+
+    void ptrGeU()
+    {
+        op(m_isMemory64 ? 0x5AU : 0x4FU);
+    }
+
+    void ptrGtU()
+    {
+        op(m_isMemory64 ? 0x56U : 0x4BU);
+    }
+
+    void opSimd(uint32_t subOp)
+    {
+        op(0xFDU);
+        writeUleb128(m_code, subOp);
+    }
+
+    void opSimdLane(uint32_t subOp, uint8_t lane)
+    {
+        opSimd(subOp);
+        op(lane);
+    }
+
+    void opSimdMem(uint32_t subOp, uint32_t alignLog2, uint32_t offset = 0U)
+    {
+        opSimd(subOp);
+        writeUleb128(m_code, alignLog2);
+        writeUleb128(m_code, offset);
+    }
+
+    void v128ConstZero()
+    {
+        opSimd(12U); // v128.const
+        for (uint32_t i = 0; i < 16U; ++i) {
+            op(0x00U);
+        }
+    }
+
     bool emitLoadTyped(Span sp, TypeId ty, uint32_t offset = 0U)
     {
-        const TypeKind k = m_sema.types.kindOf(unwrapDistinct(ty));
+        const TypeId u = unwrapDistinct(ty);
+        if (isSimd128(u)) {
+            opSimdMem(0x00U, 4U, offset); // v128.load
+            return true;
+        }
+        const TypeKind k = m_sema.types.kindOf(u);
         switch (k) {
         case TypeKind::Bool:
         case TypeKind::U8:
@@ -688,12 +835,18 @@ private:
             return true;
         case TypeKind::I32:
         case TypeKind::U32:
+        case TypeKind::Enum:
+            memOp(0x28U, 2U, offset); // i32.load
+            return true;
         case TypeKind::ISize:
         case TypeKind::USize:
-        case TypeKind::Enum:
         case TypeKind::CPtr:
         case TypeKind::CStr:
-            memOp(0x28U, 2U, offset); // i32.load
+            if (m_isMemory64) {
+                memOp(0x29U, 3U, offset); // i64.load
+            } else {
+                memOp(0x28U, 2U, offset); // i32.load
+            }
             return true;
         case TypeKind::I64:
         case TypeKind::U64:
@@ -706,14 +859,19 @@ private:
             memOp(0x2BU, 3U, offset); // f64.load
             return true;
         default:
-            fail(sp, "unsupported memory load type in wasm32");
+            fail(sp, std::string("unsupported memory load type in ") + targetTag());
             return false;
         }
     }
 
     bool emitStoreTyped(Span sp, TypeId ty, uint32_t offset = 0U)
     {
-        const TypeKind k = m_sema.types.kindOf(unwrapDistinct(ty));
+        const TypeId u = unwrapDistinct(ty);
+        if (isSimd128(u)) {
+            opSimdMem(0x0BU, 4U, offset); // v128.store
+            return true;
+        }
+        const TypeKind k = m_sema.types.kindOf(u);
         switch (k) {
         case TypeKind::Bool:
         case TypeKind::U8:
@@ -726,12 +884,18 @@ private:
             return true;
         case TypeKind::I32:
         case TypeKind::U32:
+        case TypeKind::Enum:
+            memOp(0x36U, 2U, offset); // i32.store
+            return true;
         case TypeKind::ISize:
         case TypeKind::USize:
-        case TypeKind::Enum:
         case TypeKind::CPtr:
         case TypeKind::CStr:
-            memOp(0x36U, 2U, offset); // i32.store
+            if (m_isMemory64) {
+                memOp(0x37U, 3U, offset); // i64.store
+            } else {
+                memOp(0x36U, 2U, offset); // i32.store
+            }
             return true;
         case TypeKind::I64:
         case TypeKind::U64:
@@ -744,7 +908,7 @@ private:
             memOp(0x39U, 3U, offset); // f64.store
             return true;
         default:
-            fail(sp, "unsupported memory store type in wasm32");
+            fail(sp, std::string("unsupported memory store type in ") + targetTag());
             return false;
         }
     }
@@ -759,15 +923,9 @@ private:
             i32Const(0xFFFF);
             op(0x71U);
         } else if (k == TypeKind::I8) {
-            i32Const(24);
-            op(0x74U); // i32.shl
-            i32Const(24);
-            op(0x75U); // i32.shr_s
+            op(0xC0U); // i32.extend8_s (Wasm 2.0 sign-extension)
         } else if (k == TypeKind::I16) {
-            i32Const(16);
-            op(0x74U);
-            i32Const(16);
-            op(0x75U);
+            op(0xC1U); // i32.extend16_s (Wasm 2.0 sign-extension)
         } else if (k == TypeKind::Bool) {
             i32Const(0);
             op(0x47U); // i32.ne
@@ -776,45 +934,31 @@ private:
 
     void emitMemcpyConst(uint32_t dstLocal, uint32_t srcLocal, uint32_t bytes)
     {
-        uint32_t off = 0U;
-        while (off + 8U <= bytes) {
-            localGet(dstLocal);
-            localGet(srcLocal);
-            memOp(0x29U, 0U, off);
-            memOp(0x37U, 0U, off);
-            off += 8U;
+        if (bytes == 0U) {
+            return;
         }
-        while (off + 4U <= bytes) {
-            localGet(dstLocal);
-            localGet(srcLocal);
-            memOp(0x28U, 0U, off);
-            memOp(0x36U, 0U, off);
-            off += 4U;
-        }
-        while (off < bytes) {
-            localGet(dstLocal);
-            localGet(srcLocal);
-            memOp(0x2DU, 0U, off);
-            memOp(0x3AU, 0U, off);
-            off += 1U;
-        }
+        // Emit Wasm 2.0 memory.copy (dst, src, len).
+        localGet(dstLocal);
+        localGet(srcLocal);
+        ptrConst(bytes);
+        op(0xFCU);
+        writeUleb128(m_code, 10U);
+        op(0x00U); // destination memory 0
+        op(0x00U); // source memory 0
     }
 
     void emitMemzeroConst(uint32_t dstLocal, uint32_t bytes)
     {
-        uint32_t off = 0U;
-        while (off + 4U <= bytes) {
-            localGet(dstLocal);
-            i32Const(0);
-            memOp(0x36U, 0U, off);
-            off += 4U;
+        if (bytes == 0U) {
+            return;
         }
-        while (off < bytes) {
-            localGet(dstLocal);
-            i32Const(0);
-            memOp(0x3AU, 0U, off);
-            off += 1U;
-        }
+        // Emit Wasm 2.0 memory.fill (dst, val, len).
+        localGet(dstLocal);
+        i32Const(0);
+        ptrConst(bytes);
+        op(0xFCU);
+        writeUleb128(m_code, 11U);
+        op(0x00U); // memory 0
     }
 
     void collectBodyDecls(NodeId id)
@@ -996,8 +1140,8 @@ private:
     {
         if (m_frameBytes > 0U) {
             localGet(m_fpLocal);
-            i32Const(static_cast<int32_t>(m_frameBytes));
-            op(0x6AU); // i32.add
+            ptrConst(m_frameBytes);
+            ptrAdd();
             globalSet(0U);
         }
     }
@@ -1034,7 +1178,7 @@ private:
 
         m_frameBytes = alignUpU32(m_frameBytes, 16U);
         if (m_frameBytes > 0U) {
-            m_fpLocal = allocLocal(kValI32);
+            m_fpLocal = allocLocal(ptrValType());
         }
         if (!m_hasSret && !isUnitOrNever(m_curRetTy) && m_frameBytes > 0U) {
             m_retTmpLocal = allocLocal(wasmValType(m_curRetTy));
@@ -1043,19 +1187,19 @@ private:
         // Prologue: allocate shadow stack frame in linear memory with underflow & stack-floor guard.
         if (m_frameBytes > 0U) {
             globalGet(0U);
-            i32Const(static_cast<int32_t>(m_frameBytes));
-            op(0x49U); // i32.lt_u (old_sp < frameBytes => underflow)
+            ptrConst(m_frameBytes);
+            ptrLtU(); // old_sp < frameBytes => underflow
             op(0x04U);
             op(kBlockVoid);
             op(0x00U); // unreachable
             op(0x0BU);
 
             globalGet(0U);
-            i32Const(static_cast<int32_t>(m_frameBytes));
-            op(0x6BU); // i32.sub
+            ptrConst(m_frameBytes);
+            ptrSub();
             localTee(m_fpLocal);
             globalGet(1U); // $stack_floor
-            op(0x49U); // i32.lt_u (new_sp < stackFloor => stack overflow)
+            ptrLtU(); // new_sp < stackFloor => stack overflow
             op(0x04U);
             op(kBlockVoid);
             op(0x00U); // unreachable
@@ -1066,7 +1210,7 @@ private:
         }
 
         const bool wantRetVal = !isUnitOrNever(m_curRetTy);
-        if (!emitExpr(body, wantRetVal)) {
+        if (!emitExpr(body, wantRetVal, /*inTailPos=*/true)) {
             return false;
         }
 
@@ -1076,7 +1220,7 @@ private:
             op(0x00U); // unreachable (satisfies Wasm stack polymorphism after void if/else returns)
         } else {
             if (m_hasSret) {
-                const uint32_t srcTmp = allocLocal(kValI32);
+                const uint32_t srcTmp = allocLocal(ptrValType());
                 localSet(srcTmp);
                 emitMemcpyConst(0U, srcTmp, memTypeSize(m_curRetTy));
                 emitRestoreSp();
@@ -1127,8 +1271,8 @@ private:
             if (auto it = m_localMemOff.find(lid); it != m_localMemOff.end()) {
                 localGet(m_fpLocal);
                 if (it->second > 0U) {
-                    i32Const(static_cast<int32_t>(it->second));
-                    op(0x6AU);
+                    ptrConst(it->second);
+                    ptrAdd();
                 }
                 return true;
             }
@@ -1136,14 +1280,14 @@ private:
                 localGet(it->second);
                 return true;
             }
-            fail(m_ast.spans[id], "cannot take linear-memory address of scalar local in wasm32");
+            fail(m_ast.spans[id], std::string("cannot take linear-memory address of scalar local in ") + targetTag());
             return false;
         }
         if (k == NodeKind::FieldExpr) {
             const NodeId base = m_ast.a[id];
             const TypeId baseTy = unwrapDistinct(m_sema.nodeTypes[base]);
             if (m_sema.types.kindOf(baseTy) != TypeKind::Struct) {
-                fail(m_ast.spans[id], "unsupported field address in wasm32");
+                fail(m_ast.spans[id], std::string("unsupported field address in ") + targetTag());
                 return false;
             }
             if (!emitAddr(base)) {
@@ -1155,13 +1299,13 @@ private:
                 if (si.fields[i].name == m_ast.names[id]) {
                     const uint32_t off = sl.fieldOffsets[i];
                     if (off > 0U) {
-                        i32Const(static_cast<int32_t>(off));
-                        op(0x6AU);
+                        ptrConst(off);
+                        ptrAdd();
                     }
                     return true;
                 }
             }
-            fail(m_ast.spans[id], "field not found in wasm32 struct");
+            fail(m_ast.spans[id], std::string("field not found in ") + targetTag() + " struct");
             return false;
         }
         if (k == NodeKind::IndexExpr) {
@@ -1169,7 +1313,7 @@ private:
             const NodeId idxNode = m_ast.b[id];
             const TypeId baseTy = unwrapDistinct(m_sema.nodeTypes[base]);
             if (m_sema.types.kindOf(baseTy) != TypeKind::Array) {
-                fail(m_ast.spans[id], "unsupported index base in wasm32");
+                fail(m_ast.spans[id], std::string("unsupported index base in ") + targetTag());
                 return false;
             }
             const auto& ai = m_sema.types.arrayInfo(baseTy);
@@ -1180,8 +1324,20 @@ private:
                 return false;
             }
             const TypeId idxTy = unwrapDistinct(m_sema.nodeTypes[idxNode]);
-            const uint32_t idxLocal = allocLocal(kValI32);
-            if (wasmValType(idxTy) == kValI64) {
+            const uint8_t idxVt = wasmValType(idxTy);
+            const uint32_t idxPtr = allocLocal(ptrValType());
+            if (m_isMemory64) {
+                if (idxVt == kValI32) {
+                    op(isSigned(idxTy) ? 0xACU : 0xADU); // i64.extend_i32_s / _u
+                }
+                localTee(idxPtr);
+                i64Const(static_cast<int64_t>(ai.length));
+                op(0x5AU); // i64.ge_u
+                op(0x04U);
+                op(kBlockVoid);
+                op(0x00U); // unreachable
+                op(0x0BU);
+            } else if (idxVt == kValI64) {
                 const uint32_t idx64 = allocLocal(kValI64);
                 localTee(idx64);
                 i64Const(static_cast<int64_t>(ai.length));
@@ -1192,9 +1348,9 @@ private:
                 op(0x0BU);
                 localGet(idx64);
                 op(0xA7U); // i32.wrap_i64
-                localSet(idxLocal);
+                localSet(idxPtr);
             } else {
-                localTee(idxLocal);
+                localTee(idxPtr);
                 i32Const(static_cast<int32_t>(static_cast<uint32_t>(ai.length)));
                 op(0x4FU); // i32.ge_u
                 op(0x04U);
@@ -1202,24 +1358,24 @@ private:
                 op(0x00U); // unreachable
                 op(0x0BU);
             }
-            localGet(idxLocal);
+            localGet(idxPtr);
             const uint32_t elemSz = memTypeSize(ai.elem);
             if (elemSz != 1U) {
-                i32Const(static_cast<int32_t>(elemSz));
-                op(0x6CU); // i32.mul
+                ptrConst(elemSz);
+                ptrMul();
             }
-            op(0x6AU); // i32.add
+            ptrAdd();
             return true;
         }
-        // Rvalue aggregate expression already returns an i32 address.
+        // Rvalue aggregate expression already returns a linear-memory address.
         if (isAggregate(m_sema.nodeTypes[id])) {
             return emitExpr(id, true);
         }
-        fail(m_ast.spans[id], "unsupported address expression in wasm32");
+        fail(m_ast.spans[id], std::string("unsupported address expression in ") + targetTag());
         return false;
     }
 
-    bool emitStmt(NodeId st, bool wantValue)
+    bool emitStmt(NodeId st, bool wantValue, bool inTailPos = false)
     {
         if (st == kInvalidNode) {
             return true;
@@ -1232,7 +1388,7 @@ private:
                 return emitExpr(init, false);
             }
             if (m_ast.kinds[pat] != NodeKind::PatternPath || m_sema.nodeTargetKinds[pat] != TargetKind::Local) {
-                fail(m_ast.spans[st], "unsupported let pattern in wasm32");
+                fail(m_ast.spans[st], std::string("unsupported let pattern in ") + targetTag());
                 return false;
             }
             return emitInitLocal(m_sema.nodeTargets[pat], init);
@@ -1244,6 +1400,102 @@ private:
             const NodeId lhs = m_ast.a[st];
             const NodeId rhs = m_ast.b[st];
             const TypeId lhsTy = unwrapDistinct(m_sema.nodeTypes[lhs]);
+            if (m_ast.kinds[lhs] == NodeKind::FieldExpr && m_sema.nodeTargetKinds[lhs] == TargetKind::SimdLane) {
+                const NodeId base = m_ast.a[lhs];
+                const TypeId vecTy = unwrapDistinct(m_sema.nodeTypes[base]);
+                if (!isSimd128(vecTy)) {
+                    fail(m_ast.spans[st], std::string("unsupported SIMD lane type in ") + targetTag());
+                    return false;
+                }
+                const auto& sv = m_sema.types.simdVecInfo(vecTy);
+                const uint8_t lane = static_cast<uint8_t>(m_sema.nodeTargets[lhs]);
+                if (m_ast.kinds[base] == NodeKind::IdentExpr && m_sema.nodeTargetKinds[base] == TargetKind::Local) {
+                    const uint32_t lid = m_sema.nodeTargets[base];
+                    if (m_localWasmIdx.contains(lid) && !m_localIsPtrParam[lid]) {
+                        const uint32_t valTmp = allocLocal(wasmValType(sv.elem));
+                        if (!emitExpr(rhs, true)) {
+                            return false;
+                        }
+                        localSet(valTmp);
+                        localGet(m_localWasmIdx[lid]);
+                        localGet(valTmp);
+                        if (!emitSimdReplaceLane(m_ast.spans[st], vecTy, lane)) {
+                            return false;
+                        }
+                        localSet(m_localWasmIdx[lid]);
+                        return true;
+                    }
+                }
+                const uint32_t addrTmp = allocLocal(ptrValType());
+                const uint32_t valTmp = allocLocal(wasmValType(sv.elem));
+                if (!emitAddr(base)) {
+                    return false;
+                }
+                localSet(addrTmp);
+                if (!emitExpr(rhs, true)) {
+                    return false;
+                }
+                localSet(valTmp);
+                localGet(addrTmp);
+                localGet(addrTmp);
+                opSimdMem(0x00U, 4U, 0U); // v128.load
+                localGet(valTmp);
+                if (!emitSimdReplaceLane(m_ast.spans[st], vecTy, lane)) {
+                    return false;
+                }
+                opSimdMem(0x0BU, 4U, 0U); // v128.store
+                return true;
+            }
+            if (m_ast.kinds[lhs] == NodeKind::IndexExpr && isSimd128(unwrapDistinct(m_sema.nodeTypes[m_ast.a[lhs]]))) {
+                const NodeId base = m_ast.a[lhs];
+                const NodeId idxNode = m_ast.b[lhs];
+                const TypeId vecTy = unwrapDistinct(m_sema.nodeTypes[base]);
+                const auto& sv = m_sema.types.simdVecInfo(vecTy);
+                if (m_ast.kinds[base] == NodeKind::IdentExpr && m_sema.nodeTargetKinds[base] == TargetKind::Local) {
+                    const uint32_t lid = m_sema.nodeTargets[base];
+                    if (m_localWasmIdx.contains(lid) && !m_localIsPtrParam[lid]) {
+                        uint32_t idxI32 = 0U;
+                        if (!emitSimdLaneBoundsCheck(idxNode, sv.lanes, idxI32)) {
+                            return false;
+                        }
+                        const uint32_t valTmp = allocLocal(wasmValType(sv.elem));
+                        if (!emitExpr(rhs, true)) {
+                            return false;
+                        }
+                        localSet(valTmp);
+                        if (!emitSimdReplaceDynamic(m_ast.spans[st], m_localWasmIdx[lid], idxI32, valTmp, vecTy, 0U,
+                                                    sv.lanes)) {
+                            return false;
+                        }
+                        localSet(m_localWasmIdx[lid]);
+                        return true;
+                    }
+                }
+                const uint32_t addrTmp = allocLocal(ptrValType());
+                const uint32_t vecTmp = allocLocal(kValV128);
+                if (!emitAddr(base)) {
+                    return false;
+                }
+                localSet(addrTmp);
+                uint32_t idxI32 = 0U;
+                if (!emitSimdLaneBoundsCheck(idxNode, sv.lanes, idxI32)) {
+                    return false;
+                }
+                const uint32_t valTmp = allocLocal(wasmValType(sv.elem));
+                if (!emitExpr(rhs, true)) {
+                    return false;
+                }
+                localSet(valTmp);
+                localGet(addrTmp);
+                localGet(addrTmp);
+                opSimdMem(0x00U, 4U, 0U);
+                localSet(vecTmp);
+                if (!emitSimdReplaceDynamic(m_ast.spans[st], vecTmp, idxI32, valTmp, vecTy, 0U, sv.lanes)) {
+                    return false;
+                }
+                opSimdMem(0x0BU, 4U, 0U);
+                return true;
+            }
             if (m_ast.kinds[lhs] == NodeKind::IdentExpr && m_sema.nodeTargetKinds[lhs] == TargetKind::Local) {
                 const uint32_t lid = m_sema.nodeTargets[lhs];
                 if (m_localWasmIdx.contains(lid) && !m_localIsPtrParam[lid]) {
@@ -1255,8 +1507,8 @@ private:
                 }
             }
             if (isAggregate(lhsTy)) {
-                const uint32_t dstTmp = allocLocal(kValI32);
-                const uint32_t srcTmp = allocLocal(kValI32);
+                const uint32_t dstTmp = allocLocal(ptrValType());
+                const uint32_t srcTmp = allocLocal(ptrValType());
                 if (!emitAddr(lhs)) {
                     return false;
                 }
@@ -1278,9 +1530,18 @@ private:
         }
         case NodeKind::ReturnStmt: {
             const NodeId val = m_ast.a[st];
+            if (val != kInvalidNode) {
+                bool emittedTail = false;
+                if (!tryEmitTailCall(val, emittedTail)) {
+                    return false;
+                }
+                if (emittedTail) {
+                    return true;
+                }
+            }
             if (m_hasSret) {
                 if (val != kInvalidNode) {
-                    const uint32_t srcTmp = allocLocal(kValI32);
+                    const uint32_t srcTmp = allocLocal(ptrValType());
                     if (!emitExpr(val, true)) {
                         return false;
                     }
@@ -1292,7 +1553,7 @@ private:
                 return true;
             }
             if (val != kInvalidNode && !isUnitOrNever(m_curRetTy)) {
-                if (!emitExpr(val, true)) {
+                if (!emitExpr(val, true, /*inTailPos=*/true)) {
                     return false;
                 }
                 if (m_frameBytes > 0U) {
@@ -1302,7 +1563,7 @@ private:
                 }
             } else {
                 if (val != kInvalidNode) {
-                    if (!emitExpr(val, false)) {
+                    if (!emitExpr(val, false, /*inTailPos=*/true)) {
                         return false;
                     }
                 }
@@ -1350,9 +1611,9 @@ private:
         case NodeKind::ForStmt:
             return emitForStmt(st);
         case NodeKind::ExprStmt:
-            return emitExpr(m_ast.a[st], wantValue);
+            return emitExpr(m_ast.a[st], wantValue, inTailPos);
         default:
-            fail(m_ast.spans[st], "unsupported statement in wasm32");
+            fail(m_ast.spans[st], std::string("unsupported statement in ") + targetTag());
             return false;
         }
     }
@@ -1361,12 +1622,12 @@ private:
     {
         const TypeId ty = unwrapDistinct(m_sema.locals[lid].type);
         if (isAggregate(ty)) {
-            const uint32_t dstTmp = allocLocal(kValI32);
-            const uint32_t srcTmp = allocLocal(kValI32);
+            const uint32_t dstTmp = allocLocal(ptrValType());
+            const uint32_t srcTmp = allocLocal(ptrValType());
             localGet(m_fpLocal);
             if (m_localMemOff[lid] > 0U) {
-                i32Const(static_cast<int32_t>(m_localMemOff[lid]));
-                op(0x6AU);
+                ptrConst(m_localMemOff[lid]);
+                ptrAdd();
             }
             localSet(dstTmp);
             if (!emitExpr(init, true)) {
@@ -1379,8 +1640,8 @@ private:
         if (auto it = m_localMemOff.find(lid); it != m_localMemOff.end()) {
             localGet(m_fpLocal);
             if (it->second > 0U) {
-                i32Const(static_cast<int32_t>(it->second));
-                op(0x6AU);
+                ptrConst(it->second);
+                ptrAdd();
             }
             if (!emitExpr(init, true)) {
                 return false;
@@ -1389,7 +1650,7 @@ private:
         }
         auto lit = m_localWasmIdx.find(lid);
         if (lit == m_localWasmIdx.end()) {
-            fail(m_ast.spans[init], "unsupported local type in wasm32");
+            fail(m_ast.spans[init], std::string("unsupported local type in ") + targetTag());
             return false;
         }
         if (!emitExpr(init, true)) {
@@ -1405,14 +1666,14 @@ private:
         const NodeId iter = m_ast.b[st];
         const NodeId body = m_ast.c[st];
         if (iter == kInvalidNode || m_ast.kinds[iter] != NodeKind::RangeExpr) {
-            fail(m_ast.spans[st], "wasm32 for loop requires a range expression");
+            fail(m_ast.spans[st], std::string(targetTag()) + " for loop requires a range expression");
             return false;
         }
         const bool inclusive = (m_ast.flags[iter] & kFlagInclusive) != 0U;
         const TypeId elemTy = unwrapDistinct(m_sema.nodeTypes[iter]);
         const uint8_t vt = wasmValType(elemTy);
         if (vt == 0U) {
-            fail(m_ast.spans[st], "unsupported for-loop range element type in wasm32");
+            fail(m_ast.spans[st], std::string("unsupported for-loop range element type in ") + targetTag());
             return false;
         }
         const bool is64 = (vt == kValI64);
@@ -1432,7 +1693,7 @@ private:
         uint32_t loopLid = 0U;
         if (pat != kInvalidNode && m_ast.kinds[pat] != NodeKind::PatternWild) {
             if (m_ast.kinds[pat] != NodeKind::PatternPath || m_sema.nodeTargetKinds[pat] != TargetKind::Local) {
-                fail(m_ast.spans[st], "unsupported for-loop pattern in wasm32");
+                fail(m_ast.spans[st], std::string("unsupported for-loop pattern in ") + targetTag());
                 return false;
             }
             loopLid = m_sema.nodeTargets[pat];
@@ -1463,8 +1724,8 @@ private:
             if (auto mit = m_localMemOff.find(loopLid); mit != m_localMemOff.end()) {
                 localGet(m_fpLocal);
                 if (mit->second > 0U) {
-                    i32Const(static_cast<int32_t>(mit->second));
-                    op(0x6AU);
+                    ptrConst(mit->second);
+                    ptrAdd();
                 }
                 localGet(curLocal);
                 if (!emitStoreTyped(m_ast.spans[st], elemTy, 0U)) {
@@ -1474,7 +1735,7 @@ private:
                 localGet(curLocal);
                 localSet(wit->second);
             } else {
-                fail(m_ast.spans[st], "unknown for-loop variable in wasm32");
+                fail(m_ast.spans[st], std::string("unknown for-loop variable in ") + targetTag());
                 return false;
             }
         }
@@ -1521,21 +1782,21 @@ private:
         return true;
     }
 
-    bool emitBlock(NodeId id, bool wantValue)
+    bool emitBlock(NodeId id, bool wantValue, bool inTailPos = false)
     {
         const uint32_t s = m_ast.a[id];
         const uint32_t c = m_ast.b[id];
         for (uint32_t i = 0; i < c; ++i) {
             const NodeId st = m_ast.listPool[s + i];
             const bool isLast = (i + 1U == c);
-            if (!emitStmt(st, wantValue && isLast)) {
+            if (!emitStmt(st, wantValue && isLast, inTailPos && isLast)) {
                 return false;
             }
         }
         return true;
     }
 
-    bool emitExpr(NodeId id, bool wantValue)
+    bool emitExpr(NodeId id, bool wantValue, bool inTailPos = false)
     {
         if (id == kInvalidNode) {
             return true;
@@ -1545,15 +1806,25 @@ private:
 
         switch (m_ast.kinds[id]) {
         case NodeKind::Block:
-            return emitBlock(id, wantValue);
+            return emitBlock(id, wantValue, inTailPos);
         case NodeKind::IfExpr:
-            return emitIf(id, ty, wantValue);
+            return emitIf(id, ty, wantValue, inTailPos);
         case NodeKind::LoopExpr:
             return emitLoop(id);
         case NodeKind::MoveExpr:
-            return emitExpr(m_ast.a[id], wantValue);
+            return emitExpr(m_ast.a[id], wantValue, inTailPos);
         default:
             break;
+        }
+
+        if (inTailPos && m_ast.kinds[id] == NodeKind::CallExpr) {
+            bool emittedTail = false;
+            if (!tryEmitTailCall(id, emittedTail)) {
+                return false;
+            }
+            if (emittedTail) {
+                return true;
+            }
         }
 
         bool ok = false;
@@ -1572,6 +1843,9 @@ private:
             break;
         case NodeKind::CallExpr:
             ok = emitCall(id, ty);
+            if (ok && m_sema.types.kindOf(ty) == TypeKind::Never) {
+                op(0x00U); // unreachable
+            }
             break;
         case NodeKind::FieldExpr:
             ok = emitField(id, ty);
@@ -1587,7 +1861,8 @@ private:
             break;
         default:
             fail(m_ast.spans[id],
-                 std::string("unsupported expression in wasm32 lowering: ") + nodeKindName(m_ast.kinds[id]));
+                 std::string("unsupported expression in ") + targetTag()
+                     + " lowering: " + nodeKindName(m_ast.kinds[id]));
             return false;
         }
 
@@ -1631,10 +1906,10 @@ private:
             return true;
         }
         if (tk == TokenKind::StringLit) {
-            fail(m_ast.spans[id], "string literals are not supported in wasm32");
+            fail(m_ast.spans[id], std::string("string literals are not supported in ") + targetTag());
             return false;
         }
-        fail(m_ast.spans[id], "unsupported literal in wasm32");
+        fail(m_ast.spans[id], std::string("unsupported literal in ") + targetTag());
         return false;
     }
 
@@ -1659,7 +1934,7 @@ private:
                 }
                 return true;
             }
-            fail(m_ast.spans[id], "unknown local in wasm32");
+            fail(m_ast.spans[id], std::string("unknown local in ") + targetTag());
             return false;
         }
         if (tk == TargetKind::Const) {
@@ -1694,10 +1969,14 @@ private:
             }
         }
         if (tk == TargetKind::ConstParam) {
-            i32Const(static_cast<int32_t>(m_sema.constParamValues[target]));
+            if (wasmValType(ty) == kValI64) {
+                i64Const(static_cast<int64_t>(m_sema.constParamValues[target]));
+            } else {
+                i32Const(static_cast<int32_t>(m_sema.constParamValues[target]));
+            }
             return true;
         }
-        fail(m_ast.spans[id], "unsupported identifier in wasm32");
+        fail(m_ast.spans[id], std::string("unsupported identifier in ") + targetTag());
         return false;
     }
 
@@ -1717,6 +1996,9 @@ private:
             return true;
         }
         if (opKind == TokenKind::Minus) {
+            if (isSimd128(ty)) {
+                return emitSimdUnary(id, opKind, ty, inner);
+            }
             if (isFloat(ty)) {
                 if (!emitExpr(inner, true)) {
                     return false;
@@ -1781,6 +2063,9 @@ private:
             return true;
         }
         if (opKind == TokenKind::Tilde) {
+            if (isSimd128(ty)) {
+                return emitSimdUnary(id, opKind, ty, inner);
+            }
             if (!emitExpr(inner, true)) {
                 return false;
             }
@@ -1794,7 +2079,7 @@ private:
             }
             return true;
         }
-        fail(m_ast.spans[id], "unsupported unary operator in wasm32");
+        fail(m_ast.spans[id], std::string("unsupported unary operator in ") + targetTag());
         return false;
     }
 
@@ -1804,6 +2089,7 @@ private:
         const NodeId lhs = m_ast.a[id];
         const NodeId rhs = m_ast.b[id];
         const TypeId lt = unwrapDistinct(m_sema.nodeTypes[lhs]);
+        const TypeId rt = unwrapDistinct(m_sema.nodeTypes[rhs]);
 
         if (opKind == TokenKind::KwAnd || opKind == TokenKind::KwOr) {
             if (!emitExpr(lhs, true)) {
@@ -1830,11 +2116,16 @@ private:
             return true;
         }
 
+        if (isSimd128(lt) || isSimd128(rt)) {
+            return emitSimdBinary(id, opKind, lt, rt, lhs, rhs);
+        }
+
         if (!emitExpr(lhs, true) || !emitExpr(rhs, true)) {
             return false;
         }
 
         const uint8_t lvt = wasmValType(lt);
+        const uint8_t rvt = wasmValType(rt);
         const bool sgn = isSigned(lt);
 
         if (lvt == kValF32) {
@@ -1870,7 +2161,7 @@ private:
                 op(0x60U);
                 return true;
             default:
-                fail(m_ast.spans[id], "unsupported f32 operator in wasm32");
+                fail(m_ast.spans[id], std::string("unsupported f32 operator in ") + targetTag());
                 return false;
             }
         }
@@ -1907,7 +2198,7 @@ private:
                 op(0x66U);
                 return true;
             default:
-                fail(m_ast.spans[id], "unsupported f64 operator in wasm32");
+                fail(m_ast.spans[id], std::string("unsupported f64 operator in ") + targetTag());
                 return false;
             }
         }
@@ -2039,9 +2330,15 @@ private:
                 op(0x85U);
                 return true;
             case TokenKind::Shl:
+                if (rvt == kValI32) {
+                    op(0xADU); // i64.extend_i32_u
+                }
                 op(0x86U);
                 return true;
             case TokenKind::Shr:
+                if (rvt == kValI32) {
+                    op(0xADU); // i64.extend_i32_u
+                }
                 op(sgn ? 0x87U : 0x88U);
                 return true;
             case TokenKind::EqEq:
@@ -2063,7 +2360,7 @@ private:
                 op(sgn ? 0x59U : 0x5AU);
                 return true;
             default:
-                fail(m_ast.spans[id], "unsupported i64 operator in wasm32");
+                fail(m_ast.spans[id], std::string("unsupported i64 operator in ") + targetTag());
                 return false;
             }
         }
@@ -2162,11 +2459,21 @@ private:
                 op(0x73U);
                 break;
             case TokenKind::Shl:
-                op(0x74U);
+            case TokenKind::Shr: {
+                if (rvt == kValI64) {
+                    op(0xA7U); // i32.wrap_i64
+                }
+                const TypeKind ltk = m_sema.types.kindOf(lt);
+                if (ltk == TypeKind::I8 || ltk == TypeKind::U8) {
+                    i32Const(7);
+                    op(0x71U); // i32.and
+                } else if (ltk == TypeKind::I16 || ltk == TypeKind::U16) {
+                    i32Const(15);
+                    op(0x71U); // i32.and
+                }
+                op(opKind == TokenKind::Shl ? 0x74U : (sgn ? 0x75U : 0x76U));
                 break;
-            case TokenKind::Shr:
-                op(sgn ? 0x75U : 0x76U);
-                break;
+            }
             case TokenKind::EqEq:
                 op(0x46U);
                 isCmp = true;
@@ -2192,7 +2499,7 @@ private:
                 isCmp = true;
                 break;
             default:
-                fail(m_ast.spans[id], "unsupported i32 operator in wasm32");
+                fail(m_ast.spans[id], std::string("unsupported i32 operator in ") + targetTag());
                 return false;
             }
             if (!isCmp) {
@@ -2200,31 +2507,32 @@ private:
             }
             return true;
         }
-        fail(m_ast.spans[id], "unsupported binary operand type in wasm32");
+        fail(m_ast.spans[id], std::string("unsupported binary operand type in ") + targetTag());
         return false;
     }
 
-    bool emitIf(NodeId id, TypeId ty, bool wantValue)
+    bool emitIf(NodeId id, TypeId ty, bool wantValue, bool inTailPos = false)
     {
         if (!emitExpr(m_ast.a[id], true)) {
             return false;
         }
         const bool hasElse = (m_ast.c[id] != kInvalidNode);
         const bool hasVal = wantValue && hasElse && !isUnitOrNever(ty);
+        const bool branchTail = inTailPos && (hasElse || isUnitOrNever(m_curRetTy));
         uint8_t bt = kBlockVoid;
         if (hasVal) {
-            bt = isAggregate(ty) ? kValI32 : wasmValType(ty);
+            bt = isAggregate(ty) ? ptrValType() : wasmValType(ty);
         }
 
         op(0x04U); // if
         op(bt);
         ++m_blockDepth;
-        if (!emitExpr(m_ast.b[id], hasVal)) {
+        if (!emitExpr(m_ast.b[id], hasVal, branchTail)) {
             return false;
         }
         if (hasElse) {
             op(0x05U); // else
-            if (!emitExpr(m_ast.c[id], hasVal)) {
+            if (!emitExpr(m_ast.c[id], hasVal, branchTail)) {
                 return false;
             }
         }
@@ -2310,6 +2618,8 @@ private:
                     op(0xBEU);
                 } else if (svt == kValI64 && dvt == kValF64) {
                     op(0xBFU);
+                } else if (svt == kValI32 && dvt == kValI32) {
+                    emitNarrowScalar(ty);
                 }
                 return true;
             }
@@ -2478,7 +2788,18 @@ private:
                 return true;
             }
             if (svt == kValI32 && dvt == kValI64) {
-                op(isSigned(srcTy) ? 0xACU : 0xADU);
+                const TypeKind srcKind = m_sema.types.kindOf(srcTy);
+                if (srcKind == TypeKind::I8) {
+                    op(0xADU); // i64.extend_i32_u
+                    op(0xC2U); // i64.extend8_s (Wasm 2.0 sign-extension)
+                } else if (srcKind == TypeKind::I16) {
+                    op(0xADU); // i64.extend_i32_u
+                    op(0xC3U); // i64.extend16_s (Wasm 2.0 sign-extension)
+                } else if (isSigned(srcTy)) {
+                    op(0xACU); // i64.extend_i32_s
+                } else {
+                    op(0xADU); // i64.extend_i32_u
+                }
             } else if (svt == kValI64 && dvt == kValI32) {
                 op(0xA7U);
                 emitNarrowScalar(ty);
@@ -2510,6 +2831,49 @@ private:
             return true;
         }
 
+        if (tk == TargetKind::FloatSqrt || tk == TargetKind::FloatMin || tk == TargetKind::FloatMax
+            || tk == TargetKind::FloatFma) {
+            const bool isF64 = (m_sema.types.kindOf(ty) == TypeKind::F64);
+            if (tk == TargetKind::FloatSqrt && argCount == 1U) {
+                if (!emitExpr(m_ast.a[m_ast.listPool[argStart]], true)) {
+                    return false;
+                }
+                op(isF64 ? 0x9FU : 0x91U); // f64.sqrt / f32.sqrt
+                return true;
+            }
+            if ((tk == TargetKind::FloatMin || tk == TargetKind::FloatMax) && argCount == 2U) {
+                if (!emitExpr(m_ast.a[m_ast.listPool[argStart]], true)
+                    || !emitExpr(m_ast.a[m_ast.listPool[argStart + 1U]], true)) {
+                    return false;
+                }
+                if (tk == TargetKind::FloatMin) {
+                    op(isF64 ? 0xA4U : 0x96U);
+                } else {
+                    op(isF64 ? 0xA5U : 0x97U);
+                }
+                return true;
+            }
+            if (tk == TargetKind::FloatFma && argCount == 3U) {
+                if (!emitExpr(m_ast.a[m_ast.listPool[argStart]], true)
+                    || !emitExpr(m_ast.a[m_ast.listPool[argStart + 1U]], true)) {
+                    return false;
+                }
+                op(isF64 ? 0xA2U : 0x94U); // mul
+                if (!emitExpr(m_ast.a[m_ast.listPool[argStart + 2U]], true)) {
+                    return false;
+                }
+                op(isF64 ? 0xA0U : 0x92U); // add
+                return true;
+            }
+        }
+
+        if (tk == TargetKind::SimdNew || tk == TargetKind::SimdSplat || tk == TargetKind::SimdLoad
+            || tk == TargetKind::SimdStore || tk == TargetKind::SimdMin || tk == TargetKind::SimdMax
+            || tk == TargetKind::SimdAbs || tk == TargetKind::SimdDot || tk == TargetKind::SimdFma
+            || tk == TargetKind::SimdSum || tk == TargetKind::SimdBitmask || tk == TargetKind::SimdSelect) {
+            return emitSimdCall(id, ty);
+        }
+
         if (tk == TargetKind::Fn && target < m_sema.fns.size()
             && m_wasmFnIndex[target] != std::numeric_limits<uint32_t>::max()) {
             const auto& callee = m_sema.fns[target];
@@ -2519,8 +2883,8 @@ private:
                 sretSlotOff = m_exprMemOff[id];
                 localGet(m_fpLocal);
                 if (sretSlotOff > 0U) {
-                    i32Const(static_cast<int32_t>(sretSlotOff));
-                    op(0x6AU);
+                    ptrConst(sretSlotOff);
+                    ptrAdd();
                 }
             }
             for (uint32_t i = 0; i < argCount; ++i) {
@@ -2541,19 +2905,31 @@ private:
             if (calleeSret) {
                 localGet(m_fpLocal);
                 if (sretSlotOff > 0U) {
-                    i32Const(static_cast<int32_t>(sretSlotOff));
-                    op(0x6AU);
+                    ptrConst(sretSlotOff);
+                    ptrAdd();
                 }
             }
             return true;
         }
 
-        fail(m_ast.spans[id], "unsupported call target in wasm32");
+        fail(m_ast.spans[id], std::string("unsupported call target in ") + targetTag());
         return false;
     }
 
     bool emitField(NodeId id, TypeId ty)
     {
+        if (m_sema.nodeTargetKinds[id] == TargetKind::SimdLane) {
+            const NodeId base = m_ast.a[id];
+            const TypeId vecTy = unwrapDistinct(m_sema.nodeTypes[base]);
+            if (!isSimd128(vecTy)) {
+                fail(m_ast.spans[id], std::string("unsupported SIMD lane type in ") + targetTag());
+                return false;
+            }
+            if (!emitExpr(base, true)) {
+                return false;
+            }
+            return emitSimdExtractLane(m_ast.spans[id], vecTy, static_cast<uint8_t>(m_sema.nodeTargets[id]));
+        }
         if (!emitAddr(id)) {
             return false;
         }
@@ -2565,6 +2941,22 @@ private:
 
     bool emitIndex(NodeId id, TypeId ty)
     {
+        const NodeId base = m_ast.a[id];
+        const NodeId idxNode = m_ast.b[id];
+        const TypeId baseTy = unwrapDistinct(m_sema.nodeTypes[base]);
+        if (isSimd128(baseTy)) {
+            const auto& sv = m_sema.types.simdVecInfo(baseTy);
+            const uint32_t vecLocal = allocLocal(kValV128);
+            if (!emitExpr(base, true)) {
+                return false;
+            }
+            localSet(vecLocal);
+            uint32_t idxI32 = 0U;
+            if (!emitSimdLaneBoundsCheck(idxNode, sv.lanes, idxI32)) {
+                return false;
+            }
+            return emitSimdExtractDynamic(m_ast.spans[id], vecLocal, idxI32, baseTy, 0U, sv.lanes);
+        }
         if (!emitAddr(id)) {
             return false;
         }
@@ -2577,15 +2969,15 @@ private:
     bool emitStructLit(NodeId id, TypeId ty)
     {
         if (m_sema.types.kindOf(ty) != TypeKind::Struct) {
-            fail(m_ast.spans[id], "unsupported struct literal type in wasm32");
+            fail(m_ast.spans[id], std::string("unsupported struct literal type in ") + targetTag());
             return false;
         }
         const uint32_t slotOff = m_exprMemOff[id];
-        const uint32_t baseTmp = allocLocal(kValI32);
+        const uint32_t baseTmp = allocLocal(ptrValType());
         localGet(m_fpLocal);
         if (slotOff > 0U) {
-            i32Const(static_cast<int32_t>(slotOff));
-            op(0x6AU);
+            ptrConst(slotOff);
+            ptrAdd();
         }
         localSet(baseTmp);
         emitMemzeroConst(baseTmp, memTypeSize(ty));
@@ -2602,12 +2994,12 @@ private:
                 if (si.fields[k].name == fname) {
                     const uint32_t foff = sl.fieldOffsets[k];
                     if (isAggregate(si.fields[k].type)) {
-                        const uint32_t dstTmp = allocLocal(kValI32);
-                        const uint32_t srcTmp = allocLocal(kValI32);
+                        const uint32_t dstTmp = allocLocal(ptrValType());
+                        const uint32_t srcTmp = allocLocal(ptrValType());
                         localGet(baseTmp);
                         if (foff > 0U) {
-                            i32Const(static_cast<int32_t>(foff));
-                            op(0x6AU);
+                            ptrConst(foff);
+                            ptrAdd();
                         }
                         localSet(dstTmp);
                         if (!emitExpr(fval, true)) {
@@ -2637,11 +3029,11 @@ private:
         const auto& ai = m_sema.types.arrayInfo(ty);
         const uint32_t elemSz = memTypeSize(ai.elem);
         const uint32_t slotOff = m_exprMemOff[id];
-        const uint32_t baseTmp = allocLocal(kValI32);
+        const uint32_t baseTmp = allocLocal(ptrValType());
         localGet(m_fpLocal);
         if (slotOff > 0U) {
-            i32Const(static_cast<int32_t>(slotOff));
-            op(0x6AU);
+            ptrConst(slotOff);
+            ptrAdd();
         }
         localSet(baseTmp);
 
@@ -2651,12 +3043,12 @@ private:
             const NodeId elemExpr = m_ast.listPool[s + i];
             const uint32_t off = i * elemSz;
             if (isAggregate(ai.elem)) {
-                const uint32_t dstTmp = allocLocal(kValI32);
-                const uint32_t srcTmp = allocLocal(kValI32);
+                const uint32_t dstTmp = allocLocal(ptrValType());
+                const uint32_t srcTmp = allocLocal(ptrValType());
                 localGet(baseTmp);
                 if (off > 0U) {
-                    i32Const(static_cast<int32_t>(off));
-                    op(0x6AU);
+                    ptrConst(off);
+                    ptrAdd();
                 }
                 localSet(dstTmp);
                 if (!emitExpr(elemExpr, true)) {
@@ -2677,14 +3069,1050 @@ private:
         localGet(baseTmp);
         return true;
     }
+
+    // ---- Wasm 3.0 tail call (return_call 0x12) helpers ----
+    bool canEmitTailCall(NodeId callId, size_t& outCalleeIdx) const
+    {
+        if (m_hasSret) {
+            return false;
+        }
+        if (m_sema.nodeTargetKinds[callId] != TargetKind::Fn) {
+            return false;
+        }
+        const uint32_t target = m_sema.nodeTargets[callId];
+        if (target >= m_sema.fns.size() || m_wasmFnIndex[target] == std::numeric_limits<uint32_t>::max()) {
+            return false;
+        }
+        if (m_fnHasSret[target]) {
+            return false;
+        }
+        const auto& callee = m_sema.fns[target];
+        const bool callerVoid = isUnitOrNever(m_curRetTy);
+        const bool calleeVoid = isUnitOrNever(callee.returnType);
+        if (callerVoid != calleeVoid) {
+            return false;
+        }
+        if (!callerVoid && wasmValType(m_curRetTy) != wasmValType(callee.returnType)) {
+            return false;
+        }
+        // Refuse return_call when the caller holds a shadow-stack frame and a pointer parameter may reference it.
+        if (m_frameBytes > 0U) {
+            for (const auto& p : callee.params) {
+                if (p.mode == ParamMode::Inout || isAggregate(p.type)) {
+                    return false;
+                }
+            }
+        }
+        outCalleeIdx = target;
+        return true;
+    }
+
+    bool tryEmitTailCall(NodeId exprId, bool& outEmitted)
+    {
+        outEmitted = false;
+        NodeId cur = exprId;
+        while (cur != kInvalidNode && m_ast.kinds[cur] == NodeKind::MoveExpr) {
+            cur = m_ast.a[cur];
+        }
+        if (cur == kInvalidNode || m_ast.kinds[cur] != NodeKind::CallExpr) {
+            return true;
+        }
+        size_t calleeIdx = 0U;
+        if (!canEmitTailCall(cur, calleeIdx)) {
+            return true;
+        }
+        const auto& callee = m_sema.fns[calleeIdx];
+        const uint32_t argStart = m_ast.a[cur];
+        const uint32_t argCount = m_ast.b[cur];
+        for (uint32_t i = 0; i < argCount; ++i) {
+            const NodeId argExpr = m_ast.a[m_ast.listPool[argStart + i]];
+            const bool byPtr = (i < callee.params.size())
+                && (callee.params[i].mode == ParamMode::Inout || isAggregate(callee.params[i].type));
+            if (byPtr) {
+                if (!emitAddr(argExpr)) {
+                    return false;
+                }
+            } else {
+                if (!emitExpr(argExpr, true)) {
+                    return false;
+                }
+            }
+        }
+        // Restore caller shadow stack before tail call so deep recursion stays O(1) in both Wasm and shadow stack.
+        emitRestoreSp();
+        opUleb(0x12U, m_wasmFnIndex[calleeIdx]); // return_call
+        outEmitted = true;
+        return true;
+    }
+
+    // ---- Wasm 2.0 v128 SIMD lowering helpers ----
+    bool emitSimdSplat(Span sp, TypeId vecTy)
+    {
+        const auto& sv = m_sema.types.simdVecInfo(vecTy);
+        const TypeKind ek = m_sema.types.kindOf(unwrapDistinct(sv.elem));
+        if (ek == TypeKind::F32 && sv.lanes == 4U) {
+            opSimd(19U); // f32x4.splat
+            return true;
+        }
+        if (ek == TypeKind::F64 && sv.lanes == 2U) {
+            opSimd(20U); // f64x2.splat
+            return true;
+        }
+        if ((ek == TypeKind::I32 || ek == TypeKind::U32) && sv.lanes == 4U) {
+            opSimd(17U); // i32x4.splat
+            return true;
+        }
+        if ((ek == TypeKind::I16 || ek == TypeKind::U16) && sv.lanes == 8U) {
+            opSimd(16U); // i16x8.splat
+            return true;
+        }
+        if ((ek == TypeKind::I8 || ek == TypeKind::U8) && sv.lanes == 16U) {
+            opSimd(15U); // i8x16.splat
+            return true;
+        }
+        if ((ek == TypeKind::I64 || ek == TypeKind::U64) && sv.lanes == 2U) {
+            opSimd(18U); // i64x2.splat
+            return true;
+        }
+        fail(sp, std::string("unsupported SIMD splat type in ") + targetTag());
+        return false;
+    }
+
+    bool emitSimdExtractLane(Span sp, TypeId vecTy, uint8_t lane)
+    {
+        const auto& sv = m_sema.types.simdVecInfo(vecTy);
+        const TypeKind ek = m_sema.types.kindOf(unwrapDistinct(sv.elem));
+        if (ek == TypeKind::F32 && sv.lanes == 4U) {
+            opSimdLane(31U, lane); // f32x4.extract_lane
+            return true;
+        }
+        if (ek == TypeKind::F64 && sv.lanes == 2U) {
+            opSimdLane(33U, lane); // f64x2.extract_lane
+            return true;
+        }
+        if ((ek == TypeKind::I32 || ek == TypeKind::U32) && sv.lanes == 4U) {
+            opSimdLane(27U, lane); // i32x4.extract_lane
+            return true;
+        }
+        if (ek == TypeKind::I16 && sv.lanes == 8U) {
+            opSimdLane(24U, lane); // i16x8.extract_lane_s
+            return true;
+        }
+        if (ek == TypeKind::U16 && sv.lanes == 8U) {
+            opSimdLane(25U, lane); // i16x8.extract_lane_u
+            return true;
+        }
+        if (ek == TypeKind::I8 && sv.lanes == 16U) {
+            opSimdLane(21U, lane); // i8x16.extract_lane_s
+            return true;
+        }
+        if (ek == TypeKind::U8 && sv.lanes == 16U) {
+            opSimdLane(22U, lane); // i8x16.extract_lane_u
+            return true;
+        }
+        if ((ek == TypeKind::I64 || ek == TypeKind::U64) && sv.lanes == 2U) {
+            opSimdLane(29U, lane); // i64x2.extract_lane
+            return true;
+        }
+        fail(sp, std::string("unsupported SIMD extract_lane type in ") + targetTag());
+        return false;
+    }
+
+    bool emitSimdReplaceLane(Span sp, TypeId vecTy, uint8_t lane)
+    {
+        const auto& sv = m_sema.types.simdVecInfo(vecTy);
+        const TypeKind ek = m_sema.types.kindOf(unwrapDistinct(sv.elem));
+        if (ek == TypeKind::F32 && sv.lanes == 4U) {
+            opSimdLane(32U, lane); // f32x4.replace_lane
+            return true;
+        }
+        if (ek == TypeKind::F64 && sv.lanes == 2U) {
+            opSimdLane(34U, lane); // f64x2.replace_lane
+            return true;
+        }
+        if ((ek == TypeKind::I32 || ek == TypeKind::U32) && sv.lanes == 4U) {
+            opSimdLane(28U, lane); // i32x4.replace_lane
+            return true;
+        }
+        if ((ek == TypeKind::I16 || ek == TypeKind::U16) && sv.lanes == 8U) {
+            opSimdLane(26U, lane); // i16x8.replace_lane
+            return true;
+        }
+        if ((ek == TypeKind::I8 || ek == TypeKind::U8) && sv.lanes == 16U) {
+            opSimdLane(23U, lane); // i8x16.replace_lane
+            return true;
+        }
+        if ((ek == TypeKind::I64 || ek == TypeKind::U64) && sv.lanes == 2U) {
+            opSimdLane(30U, lane); // i64x2.replace_lane
+            return true;
+        }
+        fail(sp, std::string("unsupported SIMD replace_lane type in ") + targetTag());
+        return false;
+    }
+
+    bool emitSimdLaneBoundsCheck(NodeId idxNode, uint32_t lanes, uint32_t& outIdxI32)
+    {
+        if (!emitExpr(idxNode, true)) {
+            return false;
+        }
+        const TypeId idxTy = unwrapDistinct(m_sema.nodeTypes[idxNode]);
+        outIdxI32 = allocLocal(kValI32);
+        if (wasmValType(idxTy) == kValI64) {
+            const uint32_t idx64 = allocLocal(kValI64);
+            localTee(idx64);
+            i64Const(static_cast<int64_t>(lanes));
+            op(0x5AU); // i64.ge_u
+            op(0x04U);
+            op(kBlockVoid);
+            op(0x00U); // unreachable
+            op(0x0BU);
+            localGet(idx64);
+            op(0xA7U); // i32.wrap_i64
+            localSet(outIdxI32);
+        } else {
+            localTee(outIdxI32);
+            i32Const(static_cast<int32_t>(lanes));
+            op(0x4FU); // i32.ge_u
+            op(0x04U);
+            op(kBlockVoid);
+            op(0x00U); // unreachable
+            op(0x0BU);
+        }
+        return true;
+    }
+
+    bool emitSimdExtractDynamic(Span sp, uint32_t vecLocal, uint32_t idxI32, TypeId vecTy, uint32_t lo, uint32_t hi)
+    {
+        if (lo + 1U >= hi) {
+            localGet(vecLocal);
+            return emitSimdExtractLane(sp, vecTy, static_cast<uint8_t>(lo));
+        }
+        const auto& sv = m_sema.types.simdVecInfo(vecTy);
+        const uint8_t elemVt = wasmValType(sv.elem);
+        const uint32_t mid = lo + ((hi - lo) / 2U);
+        localGet(idxI32);
+        i32Const(static_cast<int32_t>(mid));
+        op(0x49U); // i32.lt_u
+        op(0x04U);
+        op(elemVt);
+        if (!emitSimdExtractDynamic(sp, vecLocal, idxI32, vecTy, lo, mid)) {
+            return false;
+        }
+        op(0x05U);
+        if (!emitSimdExtractDynamic(sp, vecLocal, idxI32, vecTy, mid, hi)) {
+            return false;
+        }
+        op(0x0BU);
+        return true;
+    }
+
+    bool emitSimdReplaceDynamic(Span sp, uint32_t vecLocal, uint32_t idxI32, uint32_t valLocal, TypeId vecTy,
+                                uint32_t lo, uint32_t hi)
+    {
+        if (lo + 1U >= hi) {
+            localGet(vecLocal);
+            localGet(valLocal);
+            return emitSimdReplaceLane(sp, vecTy, static_cast<uint8_t>(lo));
+        }
+        const uint32_t mid = lo + ((hi - lo) / 2U);
+        localGet(idxI32);
+        i32Const(static_cast<int32_t>(mid));
+        op(0x49U); // i32.lt_u
+        op(0x04U);
+        op(kValV128);
+        if (!emitSimdReplaceDynamic(sp, vecLocal, idxI32, valLocal, vecTy, lo, mid)) {
+            return false;
+        }
+        op(0x05U);
+        if (!emitSimdReplaceDynamic(sp, vecLocal, idxI32, valLocal, vecTy, mid, hi)) {
+            return false;
+        }
+        op(0x0BU);
+        return true;
+    }
+
+    bool emitSimdUnary(NodeId id, TokenKind opKind, TypeId vecTy, NodeId inner)
+    {
+        if (!emitExpr(inner, true)) {
+            return false;
+        }
+        if (opKind == TokenKind::Tilde) {
+            opSimd(0x4DU); // v128.not
+            return true;
+        }
+        if (opKind == TokenKind::Minus) {
+            const auto& sv = m_sema.types.simdVecInfo(vecTy);
+            const TypeKind ek = m_sema.types.kindOf(unwrapDistinct(sv.elem));
+            if (ek == TypeKind::F32 && sv.lanes == 4U) {
+                opSimd(0xE1U); // f32x4.neg
+                return true;
+            }
+            if (ek == TypeKind::F64 && sv.lanes == 2U) {
+                opSimd(0xEDU); // f64x2.neg
+                return true;
+            }
+            if ((ek == TypeKind::I32 || ek == TypeKind::U32) && sv.lanes == 4U) {
+                opSimd(0xA1U); // i32x4.neg
+                return true;
+            }
+            if ((ek == TypeKind::I16 || ek == TypeKind::U16) && sv.lanes == 8U) {
+                opSimd(0x81U); // i16x8.neg
+                return true;
+            }
+            if ((ek == TypeKind::I8 || ek == TypeKind::U8) && sv.lanes == 16U) {
+                opSimd(0x61U); // i8x16.neg
+                return true;
+            }
+            if ((ek == TypeKind::I64 || ek == TypeKind::U64) && sv.lanes == 2U) {
+                opSimd(0xC1U); // i64x2.neg
+                return true;
+            }
+        }
+        fail(m_ast.spans[id], std::string("unsupported SIMD unary operator in ") + targetTag());
+        return false;
+    }
+
+    bool emitSimdBinary(NodeId id, TokenKind opKind, TypeId lt, TypeId rt, NodeId lhs, NodeId rhs)
+    {
+        const bool lhsVec = isSimd128(lt);
+        const bool rhsVec = isSimd128(rt);
+        const TypeId vecTy = lhsVec ? lt : rt;
+        const auto& sv = m_sema.types.simdVecInfo(vecTy);
+        const TypeKind ek = m_sema.types.kindOf(unwrapDistinct(sv.elem));
+
+        if (!emitExpr(lhs, true)) {
+            return false;
+        }
+        if (!lhsVec && rhsVec) {
+            if (!emitSimdSplat(m_ast.spans[id], vecTy)) {
+                return false;
+            }
+        }
+        if (!emitExpr(rhs, true)) {
+            return false;
+        }
+        if (lhsVec && !rhsVec) {
+            if (!emitSimdSplat(m_ast.spans[id], vecTy)) {
+                return false;
+            }
+        }
+
+        if (opKind == TokenKind::Amp) {
+            opSimd(0x4EU); // v128.and
+            return true;
+        }
+        if (opKind == TokenKind::Pipe) {
+            opSimd(0x50U); // v128.or
+            return true;
+        }
+        if (opKind == TokenKind::Caret) {
+            opSimd(0x51U); // v128.xor
+            return true;
+        }
+        if (opKind == TokenKind::EqEq || opKind == TokenKind::BangEq) {
+            if (ek == TypeKind::F32 && sv.lanes == 4U) {
+                opSimd(0x41U); // f32x4.eq
+                opSimd(0xA3U); // i32x4.all_true
+            } else if (ek == TypeKind::F64 && sv.lanes == 2U) {
+                opSimd(0x47U); // f64x2.eq
+                opSimd(0xC3U); // i64x2.all_true
+            } else if ((ek == TypeKind::I32 || ek == TypeKind::U32) && sv.lanes == 4U) {
+                opSimd(0x37U); // i32x4.eq
+                opSimd(0xA3U); // i32x4.all_true
+            } else if ((ek == TypeKind::I16 || ek == TypeKind::U16) && sv.lanes == 8U) {
+                opSimd(0x2DU); // i16x8.eq
+                opSimd(0x83U); // i16x8.all_true
+            } else if ((ek == TypeKind::I8 || ek == TypeKind::U8) && sv.lanes == 16U) {
+                opSimd(0x23U); // i8x16.eq
+                opSimd(0x63U); // i8x16.all_true
+            } else if ((ek == TypeKind::I64 || ek == TypeKind::U64) && sv.lanes == 2U) {
+                opSimd(0xD6U); // i64x2.eq
+                opSimd(0xC3U); // i64x2.all_true
+            } else {
+                fail(m_ast.spans[id], std::string("unsupported SIMD equality type in ") + targetTag());
+                return false;
+            }
+            if (opKind == TokenKind::BangEq) {
+                op(0x45U); // i32.eqz
+            }
+            return true;
+        }
+
+        if (ek == TypeKind::F32 && sv.lanes == 4U) {
+            if (opKind == TokenKind::Plus) {
+                opSimd(0xE4U); // f32x4.add
+                return true;
+            }
+            if (opKind == TokenKind::Minus) {
+                opSimd(0xE5U); // f32x4.sub
+                return true;
+            }
+            if (opKind == TokenKind::Star) {
+                opSimd(0xE6U); // f32x4.mul
+                return true;
+            }
+            if (opKind == TokenKind::Slash) {
+                opSimd(0xE7U); // f32x4.div
+                return true;
+            }
+        } else if (ek == TypeKind::F64 && sv.lanes == 2U) {
+            if (opKind == TokenKind::Plus) {
+                opSimd(0xF0U); // f64x2.add
+                return true;
+            }
+            if (opKind == TokenKind::Minus) {
+                opSimd(0xF1U); // f64x2.sub
+                return true;
+            }
+            if (opKind == TokenKind::Star) {
+                opSimd(0xF2U); // f64x2.mul
+                return true;
+            }
+            if (opKind == TokenKind::Slash) {
+                opSimd(0xF3U); // f64x2.div
+                return true;
+            }
+        } else if ((ek == TypeKind::I32 || ek == TypeKind::U32) && sv.lanes == 4U) {
+            const bool isSignedElem = (ek == TypeKind::I32);
+            if (opKind == TokenKind::Plus || opKind == TokenKind::PlusPercent) {
+                opSimd(0xAEU); // i32x4.add
+                return true;
+            }
+            if (opKind == TokenKind::Minus || opKind == TokenKind::MinusPercent) {
+                opSimd(0xB1U); // i32x4.sub
+                return true;
+            }
+            if (opKind == TokenKind::Star || opKind == TokenKind::StarPercent) {
+                opSimd(0xB5U); // i32x4.mul
+                return true;
+            }
+            if (opKind == TokenKind::PlusPipe || opKind == TokenKind::MinusPipe) {
+                const bool isAdd = (opKind == TokenKind::PlusPipe);
+                const uint32_t aLoc = allocLocal(kValV128);
+                const uint32_t bLoc = allocLocal(kValV128);
+                const uint32_t resLoc = allocLocal(kValV128);
+                localSet(bLoc);
+                localSet(aLoc);
+                if (!isSignedElem) {
+                    if (isAdd) {
+                        localGet(aLoc);
+                        localGet(bLoc);
+                        opSimd(0xAEU); // i32x4.add
+                        localTee(resLoc);
+                        localGet(resLoc);
+                        localGet(aLoc);
+                        opSimd(0x3AU); // i32x4.lt_u
+                        opSimd(0x50U); // v128.or
+                    } else {
+                        localGet(aLoc);
+                        localGet(bLoc);
+                        opSimd(0xB1U); // i32x4.sub
+                        localGet(aLoc);
+                        localGet(bLoc);
+                        opSimd(0x40U); // i32x4.ge_u
+                        opSimd(0x4EU); // v128.and
+                    }
+                    return true;
+                }
+                localGet(aLoc);
+                localGet(bLoc);
+                opSimd(isAdd ? 0xAEU : 0xB1U);
+                localSet(resLoc);
+                // Signed saturation value is INT32_MAX for non-negative a and INT32_MIN for negative a.
+                localGet(aLoc);
+                i32Const(31);
+                opSimd(0xACU); // i32x4.shr_s
+                i32Const(std::numeric_limits<int32_t>::max());
+                opSimd(17U); // i32x4.splat
+                opSimd(0x51U); // v128.xor
+                localGet(resLoc);
+                if (isAdd) {
+                    localGet(aLoc);
+                    localGet(resLoc);
+                    opSimd(0x51U);
+                    localGet(bLoc);
+                    localGet(resLoc);
+                    opSimd(0x51U);
+                } else {
+                    localGet(aLoc);
+                    localGet(bLoc);
+                    opSimd(0x51U);
+                    localGet(aLoc);
+                    localGet(resLoc);
+                    opSimd(0x51U);
+                }
+                opSimd(0x4EU); // v128.and
+                v128ConstZero();
+                opSimd(0x39U); // i32x4.lt_s
+                opSimd(0x52U); // v128.bitselect
+                return true;
+            }
+        } else if ((ek == TypeKind::I16 || ek == TypeKind::U16) && sv.lanes == 8U) {
+            const bool isSignedElem = (ek == TypeKind::I16);
+            if (opKind == TokenKind::Plus || opKind == TokenKind::PlusPercent) {
+                opSimd(0x8EU); // i16x8.add
+                return true;
+            }
+            if (opKind == TokenKind::Minus || opKind == TokenKind::MinusPercent) {
+                opSimd(0x91U); // i16x8.sub
+                return true;
+            }
+            if (opKind == TokenKind::Star || opKind == TokenKind::StarPercent) {
+                opSimd(0x95U); // i16x8.mul
+                return true;
+            }
+            if (opKind == TokenKind::PlusPipe) {
+                opSimd(isSignedElem ? 0x8FU : 0x90U); // i16x8.add_sat_s / _u
+                return true;
+            }
+            if (opKind == TokenKind::MinusPipe) {
+                opSimd(isSignedElem ? 0x92U : 0x93U); // i16x8.sub_sat_s / _u
+                return true;
+            }
+        } else if ((ek == TypeKind::I8 || ek == TypeKind::U8) && sv.lanes == 16U) {
+            const bool isSignedElem = (ek == TypeKind::I8);
+            if (opKind == TokenKind::Plus || opKind == TokenKind::PlusPercent) {
+                opSimd(0x6EU); // i8x16.add
+                return true;
+            }
+            if (opKind == TokenKind::Minus || opKind == TokenKind::MinusPercent) {
+                opSimd(0x71U); // i8x16.sub
+                return true;
+            }
+            if (opKind == TokenKind::Star || opKind == TokenKind::StarPercent) {
+                const uint32_t aLoc = allocLocal(kValV128);
+                const uint32_t bLoc = allocLocal(kValV128);
+                localSet(bLoc);
+                localSet(aLoc);
+                localGet(aLoc);
+                localGet(bLoc);
+                opSimd(0x9DU); // i16x8.extmul_low_i8x16_u
+                localGet(aLoc);
+                localGet(bLoc);
+                opSimd(0x9FU); // i16x8.extmul_high_i8x16_u
+                opSimd(0x0DU); // i8x16.shuffle
+                for (uint8_t lane = 0U; lane < 16U; ++lane) {
+                    op(static_cast<uint8_t>(lane * 2U));
+                }
+                return true;
+            }
+            if (opKind == TokenKind::PlusPipe) {
+                opSimd(isSignedElem ? 0x6FU : 0x70U); // i8x16.add_sat_s / _u
+                return true;
+            }
+            if (opKind == TokenKind::MinusPipe) {
+                opSimd(isSignedElem ? 0x72U : 0x73U); // i8x16.sub_sat_s / _u
+                return true;
+            }
+        } else if ((ek == TypeKind::I64 || ek == TypeKind::U64) && sv.lanes == 2U) {
+            const bool isSignedElem = (ek == TypeKind::I64);
+            if (opKind == TokenKind::Plus || opKind == TokenKind::PlusPercent) {
+                opSimd(0xCEU); // i64x2.add
+                return true;
+            }
+            if (opKind == TokenKind::Minus || opKind == TokenKind::MinusPercent) {
+                opSimd(0xD1U); // i64x2.sub
+                return true;
+            }
+            if (opKind == TokenKind::Star || opKind == TokenKind::StarPercent) {
+                opSimd(0xD5U); // i64x2.mul
+                return true;
+            }
+            if (opKind == TokenKind::PlusPipe || opKind == TokenKind::MinusPipe) {
+                const bool isAdd = (opKind == TokenKind::PlusPipe);
+                const uint32_t aLoc = allocLocal(kValV128);
+                const uint32_t bLoc = allocLocal(kValV128);
+                const uint32_t resLoc = allocLocal(kValV128);
+                localSet(bLoc);
+                localSet(aLoc);
+                if (!isSignedElem) {
+                    const uint32_t signLoc = allocLocal(kValV128);
+                    i64Const(std::numeric_limits<int64_t>::min());
+                    opSimd(18U); // i64x2.splat
+                    localSet(signLoc);
+                    if (isAdd) {
+                        localGet(aLoc);
+                        localGet(bLoc);
+                        opSimd(0xCEU); // i64x2.add
+                        localTee(resLoc);
+                        localGet(resLoc);
+                        localGet(signLoc);
+                        opSimd(0x51U);
+                        localGet(aLoc);
+                        localGet(signLoc);
+                        opSimd(0x51U);
+                        opSimd(0xD8U); // i64x2.lt_s
+                        opSimd(0x50U); // v128.or
+                    } else {
+                        localGet(aLoc);
+                        localGet(bLoc);
+                        opSimd(0xD1U); // i64x2.sub
+                        localGet(aLoc);
+                        localGet(signLoc);
+                        opSimd(0x51U);
+                        localGet(bLoc);
+                        localGet(signLoc);
+                        opSimd(0x51U);
+                        opSimd(0xDBU); // i64x2.ge_s
+                        opSimd(0x4EU); // v128.and
+                    }
+                    return true;
+                }
+                localGet(aLoc);
+                localGet(bLoc);
+                opSimd(isAdd ? 0xCEU : 0xD1U);
+                localSet(resLoc);
+                localGet(aLoc);
+                i32Const(63);
+                opSimd(0xCCU); // i64x2.shr_s
+                i64Const(std::numeric_limits<int64_t>::max());
+                opSimd(18U); // i64x2.splat
+                opSimd(0x51U); // v128.xor
+                localGet(resLoc);
+                if (isAdd) {
+                    localGet(aLoc);
+                    localGet(resLoc);
+                    opSimd(0x51U);
+                    localGet(bLoc);
+                    localGet(resLoc);
+                    opSimd(0x51U);
+                } else {
+                    localGet(aLoc);
+                    localGet(bLoc);
+                    opSimd(0x51U);
+                    localGet(aLoc);
+                    localGet(resLoc);
+                    opSimd(0x51U);
+                }
+                opSimd(0x4EU); // v128.and
+                v128ConstZero();
+                opSimd(0xD8U); // i64x2.lt_s
+                opSimd(0x52U); // v128.bitselect
+                return true;
+            }
+        }
+        fail(m_ast.spans[id], std::string("unsupported SIMD binary operator in ") + targetTag());
+        return false;
+    }
+
+    bool emitSimdHorizontalSum(Span sp, TypeId vecTy, uint32_t vecLocal)
+    {
+        const auto& sv = m_sema.types.simdVecInfo(vecTy);
+        const TypeKind ek = m_sema.types.kindOf(unwrapDistinct(sv.elem));
+        localGet(vecLocal);
+        if (!emitSimdExtractLane(sp, vecTy, 0U)) {
+            return false;
+        }
+        for (uint32_t lane = 1U; lane < sv.lanes; ++lane) {
+            localGet(vecLocal);
+            if (!emitSimdExtractLane(sp, vecTy, static_cast<uint8_t>(lane))) {
+                return false;
+            }
+            if (ek == TypeKind::F32) {
+                op(0x92U); // f32.add
+            } else if (ek == TypeKind::F64) {
+                op(0xA0U); // f64.add
+            } else if (ek == TypeKind::I64 || ek == TypeKind::U64) {
+                op(0x7CU); // i64.add
+            } else {
+                op(0x6AU); // i32.add
+            }
+        }
+        if (ek == TypeKind::I8 || ek == TypeKind::U8 || ek == TypeKind::I16 || ek == TypeKind::U16) {
+            emitNarrowScalar(sv.elem);
+        }
+        return true;
+    }
+
+    bool emitSimdArrayOffsetChecked(Span sp, NodeId offExpr, TypeId arrTy, uint32_t lanes, uint32_t& outOffPtr)
+    {
+        if (m_sema.types.kindOf(arrTy) != TypeKind::Array) {
+            fail(sp, std::string("SIMD load/store requires a fixed-size array in ") + targetTag());
+            return false;
+        }
+        if (!emitExpr(offExpr, true)) {
+            return false;
+        }
+        const TypeId offTy = unwrapDistinct(m_sema.nodeTypes[offExpr]);
+        const uint8_t offVt = wasmValType(offTy);
+        outOffPtr = allocLocal(ptrValType());
+        const uint64_t arrLen = m_sema.types.arrayInfo(arrTy).length;
+
+        if (m_isMemory64) {
+            if (offVt == kValI32) {
+                op(isSigned(offTy) ? 0xACU : 0xADU);
+            }
+            localTee(outOffPtr);
+            if (lanes > arrLen) {
+                op(0x1AU); // drop
+                op(0x00U); // unreachable
+            } else {
+                i64Const(static_cast<int64_t>(arrLen - lanes));
+                op(0x56U); // i64.gt_u
+                op(0x04U);
+                op(kBlockVoid);
+                op(0x00U);
+                op(0x0BU);
+            }
+        } else if (offVt == kValI64) {
+            const uint32_t off64 = allocLocal(kValI64);
+            localTee(off64);
+            if (lanes > arrLen) {
+                op(0x1AU);
+                op(0x00U);
+            } else {
+                i64Const(static_cast<int64_t>(arrLen - lanes));
+                op(0x56U); // i64.gt_u
+                op(0x04U);
+                op(kBlockVoid);
+                op(0x00U);
+                op(0x0BU);
+            }
+            localGet(off64);
+            op(0xA7U); // i32.wrap_i64
+            localSet(outOffPtr);
+        } else {
+            localTee(outOffPtr);
+            if (lanes > arrLen) {
+                op(0x1AU);
+                op(0x00U);
+            } else {
+                i32Const(static_cast<int32_t>(static_cast<uint32_t>(arrLen - lanes)));
+                op(0x4BU); // i32.gt_u
+                op(0x04U);
+                op(kBlockVoid);
+                op(0x00U);
+                op(0x0BU);
+            }
+        }
+        return true;
+    }
+
+    bool emitSimdCall(NodeId id, TypeId ty)
+    {
+        (void)ty;
+        const TargetKind tk = m_sema.nodeTargetKinds[id];
+        const TypeId vecTy = unwrapDistinct(static_cast<TypeId>(m_sema.nodeTargets[id]));
+        const uint32_t argStart = m_ast.a[id];
+        const uint32_t argCount = m_ast.b[id];
+
+        if (!isSimd128(vecTy)) {
+            fail(m_ast.spans[id], std::string("unsupported SIMD width in ") + targetTag());
+            return false;
+        }
+        const auto& sv = m_sema.types.simdVecInfo(vecTy);
+        const TypeKind ek = m_sema.types.kindOf(unwrapDistinct(sv.elem));
+
+        if (tk == TargetKind::SimdSplat && argCount == 1U) {
+            if (!emitExpr(m_ast.a[m_ast.listPool[argStart]], true)) {
+                return false;
+            }
+            return emitSimdSplat(m_ast.spans[id], vecTy);
+        }
+
+        if (tk == TargetKind::SimdNew && argCount == sv.lanes) {
+            v128ConstZero();
+            for (uint32_t i = 0; i < argCount; ++i) {
+                if (!emitExpr(m_ast.a[m_ast.listPool[argStart + i]], true)) {
+                    return false;
+                }
+                if (!emitSimdReplaceLane(m_ast.spans[id], vecTy, static_cast<uint8_t>(i))) {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        if (tk == TargetKind::SimdLoad && argCount == 2U) {
+            const NodeId srcExpr = m_ast.a[m_ast.listPool[argStart]];
+            const NodeId offExpr = m_ast.a[m_ast.listPool[argStart + 1U]];
+            const uint32_t elemSz = memTypeSize(sv.elem);
+            const TypeId srcTy = unwrapDistinct(m_sema.nodeTypes[srcExpr]);
+            const uint32_t baseLocal = allocLocal(ptrValType());
+            if (!emitAddr(srcExpr)) {
+                return false;
+            }
+            localSet(baseLocal);
+            uint32_t offPtr = 0U;
+            if (!emitSimdArrayOffsetChecked(m_ast.spans[id], offExpr, srcTy, sv.lanes, offPtr)) {
+                return false;
+            }
+            localGet(baseLocal);
+            localGet(offPtr);
+            if (elemSz != 1U) {
+                ptrConst(elemSz);
+                ptrMul();
+            }
+            ptrAdd();
+            opSimdMem(0x00U, 0U, 0U); // v128.load (align=0 for arbitrary array element offset)
+            return true;
+        }
+
+        if (tk == TargetKind::SimdStore && argCount == 3U) {
+            const NodeId dstExpr = m_ast.a[m_ast.listPool[argStart]];
+            const NodeId offExpr = m_ast.a[m_ast.listPool[argStart + 1U]];
+            const NodeId valExpr = m_ast.a[m_ast.listPool[argStart + 2U]];
+            const uint32_t elemSz = memTypeSize(sv.elem);
+            const TypeId dstTy = unwrapDistinct(m_sema.nodeTypes[dstExpr]);
+            const uint32_t baseLocal = allocLocal(ptrValType());
+            if (!emitAddr(dstExpr)) {
+                return false;
+            }
+            localSet(baseLocal);
+            uint32_t offPtr = 0U;
+            if (!emitSimdArrayOffsetChecked(m_ast.spans[id], offExpr, dstTy, sv.lanes, offPtr)) {
+                return false;
+            }
+            localGet(baseLocal);
+            localGet(offPtr);
+            if (elemSz != 1U) {
+                ptrConst(elemSz);
+                ptrMul();
+            }
+            ptrAdd();
+            if (!emitExpr(valExpr, true)) {
+                return false;
+            }
+            opSimdMem(0x0BU, 0U, 0U); // v128.store (align=0)
+            return true;
+        }
+
+        if ((tk == TargetKind::SimdMin || tk == TargetKind::SimdMax) && argCount == 2U) {
+            const bool isMin = (tk == TargetKind::SimdMin);
+            if (!emitExpr(m_ast.a[m_ast.listPool[argStart]], true)
+                || !emitExpr(m_ast.a[m_ast.listPool[argStart + 1U]], true)) {
+                return false;
+            }
+            if (ek == TypeKind::F32 && sv.lanes == 4U) {
+                opSimd(isMin ? 0xE8U : 0xE9U);
+                return true;
+            }
+            if (ek == TypeKind::F64 && sv.lanes == 2U) {
+                opSimd(isMin ? 0xF4U : 0xF5U);
+                return true;
+            }
+            if (ek == TypeKind::I32 && sv.lanes == 4U) {
+                opSimd(isMin ? 0xB6U : 0xB8U);
+                return true;
+            }
+            if (ek == TypeKind::U32 && sv.lanes == 4U) {
+                opSimd(isMin ? 0xB7U : 0xB9U);
+                return true;
+            }
+            if (ek == TypeKind::I16 && sv.lanes == 8U) {
+                opSimd(isMin ? 0x96U : 0x98U);
+                return true;
+            }
+            if (ek == TypeKind::U16 && sv.lanes == 8U) {
+                opSimd(isMin ? 0x97U : 0x99U);
+                return true;
+            }
+            if (ek == TypeKind::I8 && sv.lanes == 16U) {
+                opSimd(isMin ? 0x76U : 0x78U);
+                return true;
+            }
+            if (ek == TypeKind::U8 && sv.lanes == 16U) {
+                opSimd(isMin ? 0x77U : 0x79U);
+                return true;
+            }
+            if ((ek == TypeKind::I64 || ek == TypeKind::U64) && sv.lanes == 2U) {
+                const uint32_t aLoc = allocLocal(kValV128);
+                const uint32_t bLoc = allocLocal(kValV128);
+                localSet(bLoc);
+                localSet(aLoc);
+                uint32_t signLoc = 0U;
+                if (ek == TypeKind::U64) {
+                    signLoc = allocLocal(kValV128);
+                    i64Const(std::numeric_limits<int64_t>::min());
+                    opSimd(18U); // i64x2.splat
+                    localSet(signLoc);
+                }
+                localGet(aLoc);
+                localGet(bLoc);
+                localGet(aLoc);
+                if (ek == TypeKind::U64) {
+                    localGet(signLoc);
+                    opSimd(0x51U);
+                }
+                localGet(bLoc);
+                if (ek == TypeKind::U64) {
+                    localGet(signLoc);
+                    opSimd(0x51U);
+                }
+                opSimd(isMin ? 0xD8U : 0xD9U); // i64x2.lt_s / i64x2.gt_s
+                opSimd(0x52U); // v128.bitselect
+                return true;
+            }
+        }
+
+        if (tk == TargetKind::SimdAbs && argCount == 1U) {
+            if (!emitExpr(m_ast.a[m_ast.listPool[argStart]], true)) {
+                return false;
+            }
+            if (ek == TypeKind::F32 && sv.lanes == 4U) {
+                opSimd(0xE0U);
+                return true;
+            }
+            if (ek == TypeKind::F64 && sv.lanes == 2U) {
+                opSimd(0xECU);
+                return true;
+            }
+            if (ek == TypeKind::I32 && sv.lanes == 4U) {
+                const uint32_t vLoc = allocLocal(kValV128);
+                localSet(vLoc);
+                i32Const(std::numeric_limits<int32_t>::max());
+                opSimd(17U); // i32x4.splat
+                localGet(vLoc);
+                opSimd(0xA0U); // i32x4.abs
+                localGet(vLoc);
+                i32Const(std::numeric_limits<int32_t>::min());
+                opSimd(17U); // i32x4.splat
+                opSimd(0x37U); // i32x4.eq
+                opSimd(0x52U); // v128.bitselect
+                return true;
+            }
+            if (ek == TypeKind::I16 && sv.lanes == 8U) {
+                const uint32_t vLoc = allocLocal(kValV128);
+                localSet(vLoc);
+                i32Const(32767);
+                opSimd(16U); // i16x8.splat
+                localGet(vLoc);
+                opSimd(0x80U); // i16x8.abs
+                localGet(vLoc);
+                i32Const(-32768);
+                opSimd(16U); // i16x8.splat
+                opSimd(0x2DU); // i16x8.eq
+                opSimd(0x52U); // v128.bitselect
+                return true;
+            }
+            if (ek == TypeKind::I8 && sv.lanes == 16U) {
+                const uint32_t vLoc = allocLocal(kValV128);
+                localSet(vLoc);
+                i32Const(127);
+                opSimd(15U); // i8x16.splat
+                localGet(vLoc);
+                opSimd(0x60U); // i8x16.abs
+                localGet(vLoc);
+                i32Const(-128);
+                opSimd(15U); // i8x16.splat
+                opSimd(0x23U); // i8x16.eq
+                opSimd(0x52U); // v128.bitselect
+                return true;
+            }
+            if (ek == TypeKind::I64 && sv.lanes == 2U) {
+                const uint32_t vLoc = allocLocal(kValV128);
+                localSet(vLoc);
+                i64Const(std::numeric_limits<int64_t>::max());
+                opSimd(18U); // i64x2.splat
+                localGet(vLoc);
+                opSimd(0xC0U); // i64x2.abs
+                localGet(vLoc);
+                i64Const(std::numeric_limits<int64_t>::min());
+                opSimd(18U); // i64x2.splat
+                opSimd(0xD6U); // i64x2.eq
+                opSimd(0x52U); // v128.bitselect
+                return true;
+            }
+        }
+
+        if (tk == TargetKind::SimdFma && argCount == 3U && (ek == TypeKind::F32 || ek == TypeKind::F64)) {
+            if (!emitExpr(m_ast.a[m_ast.listPool[argStart]], true)
+                || !emitExpr(m_ast.a[m_ast.listPool[argStart + 1U]], true)) {
+                return false;
+            }
+            opSimd(ek == TypeKind::F64 ? 0xF2U : 0xE6U); // mul
+            if (!emitExpr(m_ast.a[m_ast.listPool[argStart + 2U]], true)) {
+                return false;
+            }
+            opSimd(ek == TypeKind::F64 ? 0xF0U : 0xE4U); // add
+            return true;
+        }
+
+        if (tk == TargetKind::SimdSum && argCount == 1U) {
+            const uint32_t vLoc = allocLocal(kValV128);
+            if (!emitExpr(m_ast.a[m_ast.listPool[argStart]], true)) {
+                return false;
+            }
+            localSet(vLoc);
+            return emitSimdHorizontalSum(m_ast.spans[id], vecTy, vLoc);
+        }
+
+        if (tk == TargetKind::SimdDot && argCount == 2U && (ek == TypeKind::F32 || ek == TypeKind::F64)) {
+            const uint32_t vLoc = allocLocal(kValV128);
+            if (!emitExpr(m_ast.a[m_ast.listPool[argStart]], true)
+                || !emitExpr(m_ast.a[m_ast.listPool[argStart + 1U]], true)) {
+                return false;
+            }
+            opSimd(ek == TypeKind::F64 ? 0xF2U : 0xE6U); // mul
+            localSet(vLoc);
+            return emitSimdHorizontalSum(m_ast.spans[id], vecTy, vLoc);
+        }
+
+        if (tk == TargetKind::SimdBitmask && argCount == 1U) {
+            if (!emitExpr(m_ast.a[m_ast.listPool[argStart]], true)) {
+                return false;
+            }
+            if (sv.lanes == 16U) {
+                opSimd(0x64U); // i8x16.bitmask
+                return true;
+            }
+            if (sv.lanes == 8U) {
+                opSimd(0x84U); // i16x8.bitmask
+                return true;
+            }
+            if (sv.lanes == 4U) {
+                opSimd(0xA4U); // i32x4.bitmask
+                return true;
+            }
+            if (sv.lanes == 2U) {
+                opSimd(0xC4U); // i64x2.bitmask
+                return true;
+            }
+        }
+
+        if (tk == TargetKind::SimdSelect && argCount == 3U) {
+            const NodeId maskExpr = m_ast.a[m_ast.listPool[argStart]];
+            const TypeId maskTy = unwrapDistinct(m_sema.nodeTypes[maskExpr]);
+            if (!isSimd128(maskTy) || m_sema.types.simdVecInfo(maskTy).lanes != sv.lanes) {
+                fail(m_ast.spans[id], std::string("unsupported SIMD select mask type in ") + targetTag());
+                return false;
+            }
+            const uint32_t mLoc = allocLocal(kValV128);
+            if (!emitExpr(maskExpr, true)) {
+                return false;
+            }
+            v128ConstZero();
+            if (sv.lanes == 16U) {
+                opSimd(0x24U); // i8x16.ne
+            } else if (sv.lanes == 8U) {
+                opSimd(0x2EU); // i16x8.ne
+            } else if (sv.lanes == 4U) {
+                opSimd(0x38U); // i32x4.ne
+            } else {
+                opSimd(0xD7U); // i64x2.ne
+            }
+            localSet(mLoc);
+            if (!emitExpr(m_ast.a[m_ast.listPool[argStart + 1U]], true)
+                || !emitExpr(m_ast.a[m_ast.listPool[argStart + 2U]], true)) {
+                return false;
+            }
+            localGet(mLoc);
+            opSimd(0x52U); // v128.bitselect(a, b, mask)
+            return true;
+        }
+
+        fail(m_ast.spans[id], std::string("unsupported SIMD call in ") + targetTag());
+        return false;
+    }
 };
 
 } // namespace EmitWasm32Detail
 
 std::expected<std::vector<uint8_t>, std::string> emitProgramWasm32(const AstPool& ast, const StringPool& strings,
-                                                                   const SemaResult& sema, DiagSink& diags)
+                                                                   const SemaResult& sema, DiagSink& diags,
+                                                                   bool isMemory64)
 {
-    EmitWasm32Detail::Wasm32Emitter emitter(ast, strings, sema, diags);
+    EmitWasm32Detail::Wasm32Emitter emitter(ast, strings, sema, diags, isMemory64);
     return emitter.run();
 }
 

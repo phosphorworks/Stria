@@ -140,7 +140,7 @@ void verifyAarch64Elf64(const std::filesystem::path& exePath, std::string& bytes
 }
 
 void verifyWasmBinaryStructure(const std::filesystem::path& wasmPath, std::string& bytesOut,
-                               const std::vector<std::string>& expectedExports)
+                               const std::vector<std::string>& expectedExports, bool expectMemory64 = false)
 {
     ASSERT_TRUE(readBinaryFile(wasmPath, bytesOut)) << "cannot read " << wasmPath;
     ASSERT_GE(bytesOut.size(), 8U);
@@ -176,6 +176,14 @@ void verifyWasmBinaryStructure(const std::filesystem::path& wasmPath, std::strin
             sawFunc = true;
         } else if (secId == 5U) {
             sawMem = true;
+            size_t mpos = pos;
+            uint64_t memCount = 0ULL;
+            ASSERT_TRUE(readUleb128(bytesOut, mpos, memCount));
+            ASSERT_GE(memCount, 1ULL);
+            ASSERT_LT(mpos, secEnd);
+            const uint8_t memFlags = static_cast<uint8_t>(bytesOut[mpos]);
+            EXPECT_EQ((memFlags & 0x04U) != 0U, expectMemory64)
+                << "memory section flags mismatch (memFlags=" << static_cast<unsigned>(memFlags) << ")";
         } else if (secId == 7U) {
             sawExport = true;
             size_t epos = pos;
@@ -228,6 +236,65 @@ void verifyWasmBinaryStructure(const std::filesystem::path& wasmPath, std::strin
         }
         EXPECT_TRUE(found) << "missing expected Wasm export: " << expected;
     }
+}
+
+std::string extractWasmCodeSection(std::string_view bytes)
+{
+    size_t pos = 8U;
+    while (pos < bytes.size()) {
+        const uint8_t secId = static_cast<uint8_t>(bytes[pos++]);
+        uint64_t secLen = 0ULL;
+        if (!readUleb128(bytes, pos, secLen) || pos + secLen > bytes.size()) {
+            return {};
+        }
+        if (secId == 10U) {
+            return std::string(bytes.substr(pos, static_cast<size_t>(secLen)));
+        }
+        pos += static_cast<size_t>(secLen);
+    }
+    return {};
+}
+
+std::string extractWasmFunctionBody(std::string_view bytes, uint32_t fnIdx)
+{
+    const std::string codeSec = extractWasmCodeSection(bytes);
+    size_t pos = 0U;
+    uint64_t count = 0ULL;
+    if (!readUleb128(codeSec, pos, count) || fnIdx >= count) {
+        return {};
+    }
+    for (uint64_t i = 0ULL; i < count; ++i) {
+        uint64_t bodySize = 0ULL;
+        if (!readUleb128(codeSec, pos, bodySize) || pos + bodySize > codeSec.size()) {
+            return {};
+        }
+        if (i == fnIdx) {
+            return codeSec.substr(pos, static_cast<size_t>(bodySize));
+        }
+        pos += static_cast<size_t>(bodySize);
+    }
+    return {};
+}
+
+bool bytesContainSeq(std::string_view haystack, std::initializer_list<uint8_t> needle)
+{
+    if (needle.size() == 0U || needle.size() > haystack.size()) {
+        return false;
+    }
+    const std::vector<uint8_t> pat(needle);
+    for (size_t i = 0; i + pat.size() <= haystack.size(); ++i) {
+        bool match = true;
+        for (size_t j = 0; j < pat.size(); ++j) {
+            if (static_cast<uint8_t>(haystack[i + j]) != pat[j]) {
+                match = false;
+                break;
+            }
+        }
+        if (match) {
+            return true;
+        }
+    }
+    return false;
 }
 
 void verifyPe32PlusExecutable(const std::filesystem::path& pePath)
@@ -706,9 +773,9 @@ TEST(NativeTargetsTest, Wasm32ValidatesAndExecutesUnderNodeV8)
     EXPECT_TRUE(res.stderrText.empty()) << res.stderrText;
 
     std::string wasmBytes;
-    verifyWasmBinaryStructure(wasmPath, wasmBytes,
-                              {"memory", "main", "add_i32", "arith_i64", "sum_for", "fact_rec", "loop_break_cont",
-                               "float_calc", "struct_and_array"});
+    ASSERT_NO_FATAL_FAILURE(verifyWasmBinaryStructure(wasmPath, wasmBytes,
+                                                      {"memory", "main", "add_i32", "arith_i64", "sum_for", "fact_rec",
+                                                       "loop_break_cont", "float_calc", "struct_and_array"}));
 
     runNodeWasmVerification(wasmPath, guard.path());
 }
@@ -843,11 +910,17 @@ TEST(NativeTargetsTest, NegativeUnknownTargetAndUnsupportedConstructsFailCleanly
     EXPECT_NE(bad2.stderrText.find("unknown target"), std::string::npos) << bad2.stderrText;
     EXPECT_FALSE(std::filesystem::exists(outBad));
 
-    // Unsupported --emit-obj on wasm32.
+    // Unsupported --emit-obj on wasm32 and wasm64.
     const ProcResult bad3 = runCommand(
         {STRIA_BIN_PATH, "build-native", okSrc.string(), "--target", "wasm32", "--emit-obj", "-o", outBad.string()});
     EXPECT_NE(bad3.exitCode, 0);
     EXPECT_NE(bad3.stderrText.find("E_TARGET_UNSUPPORTED"), std::string::npos) << bad3.stderrText;
+    EXPECT_FALSE(std::filesystem::exists(outBad));
+
+    const ProcResult bad3b = runCommand(
+        {STRIA_BIN_PATH, "build-native", okSrc.string(), "--target", "wasm64", "--emit-obj", "-o", outBad.string()});
+    EXPECT_NE(bad3b.exitCode, 0);
+    EXPECT_NE(bad3b.stderrText.find("E_TARGET_UNSUPPORTED"), std::string::npos) << bad3b.stderrText;
     EXPECT_FALSE(std::filesystem::exists(outBad));
 
     // Incompatible C-backend flag (--keep-c) rejected when --target is set.
@@ -868,6 +941,12 @@ TEST(NativeTargetsTest, NegativeUnknownTargetAndUnsupportedConstructsFailCleanly
         runCommand({STRIA_BIN_PATH, "build-native", kernelSrc.string(), "--target", "wasm32", "-o", outBad.string()});
     EXPECT_NE(badWasm.exitCode, 0);
     EXPECT_NE(badWasm.stderrText.find("E_EMIT_WASM32"), std::string::npos) << badWasm.stderrText;
+    EXPECT_FALSE(std::filesystem::exists(outBad));
+
+    const ProcResult badWasm64 =
+        runCommand({STRIA_BIN_PATH, "build-native", kernelSrc.string(), "--target", "wasm64", "-o", outBad.string()});
+    EXPECT_NE(badWasm64.exitCode, 0);
+    EXPECT_NE(badWasm64.stderrText.find("E_EMIT_WASM64"), std::string::npos) << badWasm64.stderrText;
     EXPECT_FALSE(std::filesystem::exists(outBad));
 
     const ProcResult badArm = runCommand(
@@ -1081,9 +1160,10 @@ TEST(NativeTargetsTest, Wasm32EdgeCasesNeverInoutSatAndCheckedOverflow)
     EXPECT_TRUE(res.stderrText.empty()) << res.stderrText;
 
     std::string wasmBytes;
-    verifyWasmBinaryStructure(wasmPath, wasmBytes,
-                              {"memory", "main", "for_inout_var", "never_branch", "sat_casts", "checked_add", "div_i8",
-                               "div_i16", "neg_i8", "neg_i32", "neg_i64"});
+    ASSERT_NO_FATAL_FAILURE(
+        verifyWasmBinaryStructure(wasmPath, wasmBytes,
+                                  {"memory", "main", "for_inout_var", "never_branch", "sat_casts", "checked_add",
+                                   "div_i8", "div_i16", "neg_i8", "neg_i32", "neg_i64"}));
 
     if (StriaTest::hasExecutableInPath("node")) {
         const auto scriptPath = guard.path() / "verify_edge.mjs";
@@ -1127,6 +1207,657 @@ console.log('WASM_EDGE_OK');
     }
 }
 
+constexpr std::string_view kWasmV2SimdBulkSextSource = R"(module wasm_v2_features
+
+type i64x2 = vec[i64, 2]
+type u64x2 = vec[u64, 2]
+
+struct VecBlock {
+    a: i32,
+    b: i32,
+    c: i64,
+    v: f32x4,
+}
+
+fn f32_pipeline(x: f32x4, y: f32x4) -> f32x4 {
+    let added = x + y
+    let subbed = added - f32x4.splat(1.0f32)
+    let scaled = subbed * y
+    let divided = scaled / f32x4.splat(2.0f32)
+    let neg_y = -y
+    let hi = vec.max(divided, neg_y)
+    vec.min(hi, f32x4.splat(50.0f32))
+}
+
+fn f64_pipeline(a: f64x2, b: f64x2) -> f64x2 {
+    let r = ((a + b) * b) - a
+    vec.min(vec.max(r / f64x2.splat(2.0), -b), f64x2.splat(100.0))
+}
+
+fn i32_pipeline(a: i32x4, b: i32x4) -> i32x4 {
+    let s = (a +% b) *% b
+    let d = s -% a
+    let mask = ~i32x4.splat(0)
+    ((d & mask) | i32x4.splat(0)) ^ i32x4.splat(0)
+}
+
+fn u8_pipeline(a: u8x16, b: u8x16) -> u8x16 {
+    let sat_add = a +| b
+    let sat_sub = sat_add -| u8x16.splat(10u8)
+    let wrap_add = (a +% b) -% u8x16.splat(1u8)
+    vec.min(vec.max(sat_sub, wrap_add), u8x16.splat(250u8))
+}
+
+pub fn test_f32x4() -> i32 {
+    let a = f32x4.new(2.0f32, 4.0f32, 6.0f32, 8.0f32)
+    let b = f32x4.splat(2.0f32)
+    var r = f32_pipeline(a, b)
+    r.w = 10.0f32
+    r.z = r.z + 1.0f32
+    var buf = [0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    f32x4.store(inout buf, 1usize, r)
+    let loaded = f32x4.load(buf, 1usize)
+    let dot_val = vec.dot(f32x4.new(1.0f32, 2.0f32, 3.0f32, 4.0f32), f32x4.splat(2.0f32))
+    let fma_v = vec.fma(f32x4.splat(2.0f32), f32x4.splat(3.0f32), f32x4.splat(4.0f32))
+    let sq = f32.sqrt(16.0f32)
+    let eq_bonus: i32 = if loaded == r { 1 } else { 0 }
+    i32.trunc(loaded.x + loaded.y + loaded.z + loaded.w + dot_val + fma_v.x + sq) + eq_bonus
+}
+
+pub fn test_f64x2() -> f64 {
+    let a = f64x2.new(3.0, 5.0)
+    let b = f64x2.new(2.0, 4.0)
+    let r = f64_pipeline(a, b)
+    var arr = [0.0, 0.0, 0.0, 0.0]
+    f64x2.store(inout arr, 1usize, r)
+    let ld = f64x2.load(arr, 1usize)
+    ld.x + ld.y + f64.sqrt(25.0)
+}
+
+pub fn test_i32x4() -> i32 {
+    let a = i32x4.new(1, 2, 3, 4)
+    let b = i32x4.splat(3)
+    var r = i32_pipeline(a, b)
+    r.x = r.x + 1
+    var arr = [0, 0, 0, 0]
+    i32x4.store(inout arr, 0usize, r)
+    let ld = i32x4.load(arr, 0usize)
+    let mask = i32x4.new(1, 0, 1, 0)
+    let sel = vec.select(mask, ld, i32x4.splat(100))
+    let neg_v = i32x4.new(-5, 3, -7, 2)
+    let bm = i32.trunc(vec.bitmask(neg_v))
+    let abs_s = vec.sum(vec.abs(neg_v))
+    vec.sum(sel) + bm + abs_s
+}
+
+pub fn test_u8x16() -> i32 {
+    let a = u8x16.splat(200u8)
+    let b = u8x16.splat(100u8)
+    let r = u8_pipeline(a, b)
+    var buf = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    u8x16.store(inout buf, 1usize, r)
+    let ld = u8x16.load(buf, 1usize)
+    var out_buf = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    u8x16.store(inout out_buf, 0usize, ld)
+    i32.from(out_buf[5usize]) + i32.from(buf[1usize])
+}
+
+pub fn simd_load_oob(off: usize) -> i32 {
+    let buf = [1.0f32, 2.0f32, 3.0f32, 4.0f32]
+    let v = f32x4.load(buf, off)
+    i32.trunc(v.x)
+}
+
+pub fn test_bulk_copy_and_zero(x: i32) -> i32 {
+    let s1 = VecBlock.{ a: x, b: x + 1, c: 100i64, v: f32x4.splat(3.0f32) }
+    var s2 = VecBlock.{ a: 0, b: 0, c: 0i64, v: f32x4.splat(0.0f32) }
+    s2 = s1
+    s2.a + s2.b + i32.trunc(s2.c) + i32.trunc(s2.v.y)
+}
+
+pub fn test_sign_ext(x: i32) -> i64 {
+    let a: i8 = i8.trunc(x)
+    let b: i16 = i16.trunc(x)
+    let wa: i64 = i64.from(a)
+    let wb: i64 = i64.from(b)
+    wa + wb
+}
+
+pub fn test_simd_extra() -> i64 {
+    let s8a = i8x16.splat(i8.trunc(-20))
+    let s8b = i8x16.splat(10i8)
+    let s8m = s8a *% s8b
+    let u8m = u8x16.splat(200u8) *% u8x16.splat(3u8)
+    let s8_abs = vec.abs(i8x16.splat(i8.trunc(-128)))
+    var b8s = [0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8]
+    i8x16.store(inout b8s, 0usize, s8m)
+    let s8m0 = i64.from(b8s[0usize])
+    i8x16.store(inout b8s, 0usize, s8_abs)
+    let s8_abs0 = i64.from(b8s[0usize])
+    var b8u = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    u8x16.store(inout b8u, 0usize, u8m)
+    let u8m0 = i64.from(b8u[0usize])
+    let s8_sum = i64.from(vec.sum(i8x16.splat(i8.trunc(-3))))
+
+    var b16s = [0i16, 0i16, 0i16, 0i16, 0i16, 0i16, 0i16, 0i16]
+    i16x8.store(inout b16s, 0usize, vec.abs(i16x8.splat(i16.trunc(-32768))))
+    let s16_abs0 = i64.from(b16s[0usize])
+    let s16_sum = i64.from(vec.sum(i16x8.splat(i16.trunc(-10))))
+    let u16_sum = i64.from(vec.sum(u16x8.splat(5000u16)))
+
+    let i32_min = bitcast.[i32](0x80000000u32)
+    let i32_abs_min = i64.from(vec.abs(i32x4.splat(i32_min)).x)
+    let i32_sadd = i64.from((i32x4.splat(2000000000) +| i32x4.splat(2000000000)).x)
+    let i32_ssub_min = i64.from((i32x4.splat(-2000000000) -| i32x4.splat(2000000000)).x)
+    let i32_ssub_z = i64.from((i32x4.splat(0) -| i32x4.splat(i32_min)).x)
+    let u32_sadd = i64.from((u32x4.splat(4000000000u32) +| u32x4.splat(1000000000u32)).x)
+    let u32_ssub = i64.from((u32x4.splat(5u32) -| u32x4.splat(10u32)).x)
+
+    let i64_min = bitcast.[i64](0x8000000000000000u64)
+    let i64_max = 9223372036854775807i64
+    var checks: i64 = 0i64
+    if vec.abs(i64x2.splat(i64_min)).x == i64_max { checks = checks + 1i64 }
+    if vec.min(i64x2.new(-50i64, 100i64), i64x2.new(10i64, -20i64)).x == -50i64 { checks = checks + 2i64 }
+    if vec.max(i64x2.new(-50i64, 100i64), i64x2.new(10i64, -20i64)).y == 100i64 { checks = checks + 4i64 }
+    let u64_hi = 0xF000000000000000u64
+    if vec.min(u64x2.new(u64_hi, 5u64), u64x2.new(10u64, u64_hi)).x == 10u64 { checks = checks + 8i64 }
+    if vec.max(u64x2.new(u64_hi, 5u64), u64x2.new(10u64, u64_hi)).x == u64_hi { checks = checks + 16i64 }
+    if (i64x2.splat(i64_max) +| i64x2.splat(5i64)).x == i64_max { checks = checks + 32i64 }
+    if (i64x2.splat(i64_min) -| i64x2.splat(5i64)).x == i64_min { checks = checks + 64i64 }
+    if (u64x2.splat(u64_hi) +| u64x2.splat(u64_hi)).x == 0xFFFFFFFFFFFFFFFFu64 { checks = checks + 128i64 }
+    if (u64x2.splat(5u64) -| u64x2.splat(u64_hi)).x == 0u64 { checks = checks + 256i64 }
+    if i32_abs_min == 2147483647i64 { checks = checks + 512i64 }
+    if i32_sadd == 2147483647i64 { checks = checks + 1024i64 }
+    if i32_ssub_min == -2147483648i64 { checks = checks + 2048i64 }
+    if i32_ssub_z == 2147483647i64 { checks = checks + 4096i64 }
+    if u32_sadd == 4294967295i64 { checks = checks + 8192i64 }
+    if u32_ssub == 0i64 { checks = checks + 16384i64 }
+
+    s8m0 + s8_abs0 + u8m0 + s8_sum + s16_abs0 + s16_sum + u16_sum + checks
+}
+
+pub fn test_shifts_and_bitcasts(x: usize, s_u32: u32, s_usize: usize) -> i64 {
+    let sh_usize = bitcast.[i64](u64.from(x << 3u32))
+    let sh_u32 = i64.from(1u32 << s_usize)
+    let sh_i64 = (1i64 << s_u32) + (64i64 >> s_u32)
+    let sh_u8 = i64.from(1u8 << 9u8)
+    let sh_i8 = i64.from(i8.trunc(-16) >> 10i8)
+    let sh_u16 = i64.from(1u16 << 18u16)
+    let bc_i8 = i64.from(bitcast.[i8](255u8))
+    let bc_u8 = i64.from(bitcast.[u8](i8.trunc(-1)))
+    let bc_i16 = i64.from(bitcast.[i16](65535u16))
+    let bc_u16 = i64.from(bitcast.[u16](i16.trunc(-1)))
+    sh_usize + sh_u32 + sh_i64 + sh_u8 + sh_i8 + sh_u16 + bc_i8 + bc_u8 + bc_i16 + bc_u16
+}
+
+fn diverge_now() -> Never {
+    assert(false)
+    loop {}
+}
+
+pub fn test_never_call(c: i32) -> i32 {
+    if c > 0 {
+        c + 10
+    } else {
+        diverge_now()
+    }
+}
+
+fn main() -> i32 {
+    test_f32x4()
+}
+)";
+
+void runNodeWasmV2SimdBulkSext(const std::filesystem::path& wasmPath, const std::filesystem::path& workDir,
+                               bool isMem64)
+{
+    if (!StriaTest::hasExecutableInPath("node")) {
+        return;
+    }
+    const auto scriptPath = workDir / (isMem64 ? "verify_v2_64.mjs" : "verify_v2_32.mjs");
+    const std::string offOk = isMem64 ? "0n" : "0";
+    const std::string offBad = isMem64 ? "1n" : "1";
+    const std::string shX = isMem64 ? "5n" : "5";
+    const std::string shS = isMem64 ? "4n" : "4";
+    const std::string js =
+        "import fs from 'node:fs';\n"
+        "const bytes = fs.readFileSync(process.argv[2]);\n"
+        "if (!WebAssembly.validate(bytes)) { console.error('validate failed'); process.exit(2); }\n"
+        "const { instance } = await WebAssembly.instantiate(bytes, {});\n"
+        "const ex = instance.exports;\n"
+        "const check = (name, got, want) => {\n"
+        "    if (got !== want) { console.error(`${name}: got=${got} want=${want}`); process.exit(3); }\n"
+        "};\n"
+        "const mustTrap = (name, fn) => {\n"
+        "    let trapped = false;\n"
+        "    try { fn(); } catch (e) { trapped = e instanceof WebAssembly.RuntimeError; }\n"
+        "    if (!trapped) { console.error(`${name} did not trap`); process.exit(4); }\n"
+        "};\n"
+        "// f32x4: a=(2,4,6,8), b=(2,2,2,2), r=(3,5,8,10), sum=26, dot=20, fma=10, sqrt=4, eq=1, total=61\n"
+        "check('test_f32x4', ex.test_f32x4(), 61);\n"
+        "// f64x2: a=(3,5), b=(2,4), r=(3.5, 15.5), sum=19.0 + 5.0 = 24.0\n"
+        "check('test_f64x2', ex.test_f64x2(), 24.0);\n"
+        "// i32x4: r=(12,13,15,17), sel=(12,100,15,100), sum=227, bm=5, abs_s=17, total=249\n"
+        "check('test_i32x4', ex.test_i32x4(), 249);\n"
+        "// u8x16: sat_add=255, sat_sub=245, wrap_add=(44-1)=43, max=245, min(245,250)=245 => 245+245=490\n"
+        "check('test_u8x16', ex.test_u8x16(), 490);\n"
+        "check('simd_load_ok', ex.simd_load_oob(" + offOk + "), 1);\n"
+        "mustTrap('simd_load_oob', () => ex.simd_load_oob(" + offBad + "));\n"
+        "check('bulk_copy_zero', ex.test_bulk_copy_and_zero(10), 124);\n"
+        "// test_sign_ext(0x0000FF80): i8.trunc -> -128, i16.trunc -> -128 => -256n\n"
+        "check('sign_ext_neg', ex.test_sign_ext(0x0000FF80), -256n);\n"
+        "// test_sign_ext(0x0000807F): i8.trunc -> 127, i16.trunc -> -32641 => -32514n\n"
+        "check('sign_ext_mixed', ex.test_sign_ext(0x0000807F), -32514n);\n"
+        "check('test_simd_extra', ex.test_simd_extra(), 105677n);\n"
+        "check('test_shifts_and_bitcasts', ex.test_shifts_and_bitcasts(" + shX + ", 3, " + shS + "), 65862n);\n"
+        "check('test_never_call_ok', ex.test_never_call(5), 15);\n"
+        "mustTrap('test_never_call_trap', () => ex.test_never_call(0));\n"
+        "console.log('WASM_V2_OK');\n";
+    ASSERT_TRUE(StriaTest::writeTextFile(scriptPath, js));
+    const ProcResult run = runCommand({"node", scriptPath.string(), wasmPath.string()});
+    ASSERT_EQ(run.exitCode, 0) << "stdout:\n" << run.stdoutText << "\nstderr:\n" << run.stderrText;
+    EXPECT_NE(run.stdoutText.find("WASM_V2_OK"), std::string::npos) << run.stdoutText;
+}
+
+constexpr std::string_view kWasmV3TailCallSource = R"(module wasm_v3_tail
+
+struct Step {
+    a: i64,
+    b: i64,
+}
+
+pub fn tail_sum(n: i64, acc: i64) -> i64 {
+    if n == 0i64 {
+        acc
+    } else {
+        tail_sum(n - 1i64, acc + n)
+    }
+}
+
+pub fn tail_sum_with_frame(n: i64, acc: i64) -> i64 {
+    if n == 0i64 {
+        return acc
+    }
+    let st = Step.{ a: n - 1i64, b: acc + n }
+    return tail_sum_with_frame(st.a, st.b)
+}
+
+pub fn mutual_even(n: i32) -> i32 {
+    if n == 0 {
+        1
+    } else {
+        mutual_odd(n - 1)
+    }
+}
+
+pub fn mutual_odd(n: i32) -> i32 {
+    if n == 0 {
+        0
+    } else {
+        mutual_even(n - 1)
+    }
+}
+
+fn main() -> i32 {
+    mutual_even(1000)
+}
+)";
+
+constexpr std::string_view kWasmV3TailInoutFallbackSource = R"(module wasm_v3_tail_inout
+
+struct Pair {
+    a: i32,
+    b: i32,
+}
+
+fn add_into(inout x: i32, delta: i32) -> i32 {
+    x = x + delta
+    x
+}
+
+pub fn caller_borrows_local(v: i32) -> i32 {
+    var local_x: i32 = v
+    return add_into(inout local_x, 17)
+}
+
+fn sum_pair(p: Pair) -> i32 {
+    p.a + p.b
+}
+
+pub fn caller_agg_param(v: i32) -> i32 {
+    let p = Pair.{ a: v, b: 10 }
+    return sum_pair(p)
+}
+
+fn make_pair(a: i32, b: i32) -> Pair {
+    Pair.{ a: a, b: b }
+}
+
+pub fn caller_sret(v: i32) -> Pair {
+    return make_pair(v, 20)
+}
+
+pub fn test_sret_caller(v: i32) -> i32 {
+    let p = caller_sret(v)
+    p.a + p.b
+}
+
+fn main() -> i32 {
+    caller_borrows_local(25)
+}
+)";
+
+void runNodeWasmV3TailCalls(const std::filesystem::path& tailWasm, const std::filesystem::path& fallbackWasm,
+                            const std::filesystem::path& workDir)
+{
+    if (!StriaTest::hasExecutableInPath("node")) {
+        return;
+    }
+    const auto scriptPath = workDir / "verify_v3_tail.mjs";
+    constexpr std::string_view kJs = R"(
+import fs from 'node:fs';
+const tailBytes = fs.readFileSync(process.argv[2]);
+const fbBytes = fs.readFileSync(process.argv[3]);
+if (!WebAssembly.validate(tailBytes)) { console.error('tail validate failed'); process.exit(2); }
+if (!WebAssembly.validate(fbBytes)) { console.error('fallback validate failed'); process.exit(2); }
+const { instance: tInst } = await WebAssembly.instantiate(tailBytes, {});
+const { instance: fInst } = await WebAssembly.instantiate(fbBytes, {});
+const tex = tInst.exports;
+const fex = fInst.exports;
+const check = (name, got, want) => {
+    if (got !== want) { console.error(`${name}: got=${got} want=${want}`); process.exit(3); }
+};
+check('tail_sum_1M', tex.tail_sum(1000000n, 0n), 500000500000n);
+check('tail_sum_with_frame_1M', tex.tail_sum_with_frame(1000000n, 0n), 500000500000n);
+check('mutual_even_1M', tex.mutual_even(1000000), 1);
+check('mutual_odd_1M', tex.mutual_odd(1000000), 0);
+check('inout_fallback', fex.caller_borrows_local(25), 42);
+check('agg_param_fallback', fex.caller_agg_param(32), 42);
+check('sret_fallback', fex.test_sret_caller(22), 42);
+console.log('WASM_V3_TAIL_OK');
+)";
+    ASSERT_TRUE(StriaTest::writeTextFile(scriptPath, kJs));
+    const ProcResult run = runCommand({"node", scriptPath.string(), tailWasm.string(), fallbackWasm.string()});
+    ASSERT_EQ(run.exitCode, 0) << "stdout:\n" << run.stdoutText << "\nstderr:\n" << run.stderrText;
+    EXPECT_NE(run.stdoutText.find("WASM_V3_TAIL_OK"), std::string::npos) << run.stdoutText;
+}
+
+constexpr std::string_view kWasm64SuiteSource = R"(module wasm64_suite
+
+struct WideRec {
+    a: usize,
+    tag: i8,
+    b: usize,
+    vec: f32x4,
+}
+
+fn bump_wide(inout r: WideRec, delta: usize) {
+    r.a = r.a + delta
+    r.b = r.b + delta
+}
+
+pub fn wide_usize_arith(x: usize, y: usize) -> usize {
+    (x * y) + 7usize
+}
+
+pub fn wide_struct_and_array(base: usize) -> usize {
+    var r = WideRec.{ a: base, tag: i8.trunc(-5), b: base + 10usize, vec: f32x4.new(1.0f32, 2.0f32, 3.0f32, 4.0f32) }
+    bump_wide(inout r, 3usize)
+    var copy = WideRec.{ a: 0usize, tag: 0i8, b: 0usize, vec: f32x4.splat(0.0f32) }
+    copy = r
+    var arr = [copy.a, copy.b, 100usize, 200usize]
+    var sum: usize = 0usize
+    for i in 0usize..4usize {
+        sum = sum + arr[i]
+    }
+    var fbuf = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    f32x4.store(inout fbuf, 0usize, copy.vec + f32x4.splat(1.0f32))
+    let loaded = f32x4.load(fbuf, 0usize)
+    sum + usize.from(i32.trunc(loaded.w))
+}
+
+pub fn tail_sum64(n: usize, acc: usize) -> usize {
+    if n == 0usize {
+        acc
+    } else {
+        tail_sum64(n - 1usize, acc + n)
+    }
+}
+
+pub fn main() -> i32 {
+    i32.trunc(wide_usize_arith(5usize, 7usize))
+}
+)";
+
+void runNodeWasm64Suite(const std::filesystem::path& wasmPath, const std::filesystem::path& workDir)
+{
+    if (!StriaTest::hasExecutableInPath("node")) {
+        return;
+    }
+    const auto scriptPath = workDir / "verify_wasm64.mjs";
+    constexpr std::string_view kJs = R"(
+import fs from 'node:fs';
+const bytes = fs.readFileSync(process.argv[2]);
+if (!WebAssembly.validate(bytes)) { console.error('wasm64 validate failed'); process.exit(2); }
+const { instance } = await WebAssembly.instantiate(bytes, {});
+const ex = instance.exports;
+const check = (name, got, want) => {
+    if (got !== want) { console.error(`${name}: got=${got} want=${want}`); process.exit(3); }
+};
+// Verify 64-bit usize arithmetic beyond 32-bit range.
+check('wide_usize_big', ex.wide_usize_arith(1000000n, 5000000n), 5000000000007n);
+// base=10000000000n gives r.a=10000000003n, r.b=10000000013n, arr sum=20000000316n, loaded.w=5, total=20000000321n
+check('wide_struct_and_array', ex.wide_struct_and_array(10000000000n), 20000000321n);
+check('tail_sum64_1M', ex.tail_sum64(1000000n, 0n), 500000500000n);
+check('main', ex.main(), 42);
+console.log('WASM64_OK');
+)";
+    ASSERT_TRUE(StriaTest::writeTextFile(scriptPath, kJs));
+    const ProcResult run = runCommand({"node", scriptPath.string(), wasmPath.string()});
+    ASSERT_EQ(run.exitCode, 0) << "stdout:\n" << run.stdoutText << "\nstderr:\n" << run.stderrText;
+    EXPECT_NE(run.stdoutText.find("WASM64_OK"), std::string::npos) << run.stdoutText;
+}
+
+TEST(NativeTargetsTest, Wasm2SimdBulkMemoryAndSignExtensionLiveInNodeV8)
+{
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
+    const auto dir = StriaTest::makeUniqueTempDir("stria_target_wasm2");
+    ASSERT_FALSE(dir.empty());
+    const StriaTest::TempDirGuard guard(dir);
+
+    const auto srcPath = guard.path() / "wasm2.stria";
+    const auto wasmPath = guard.path() / "wasm2.wasm";
+    ASSERT_TRUE(StriaTest::writeTextFile(srcPath, kWasmV2SimdBulkSextSource));
+
+    const ProcResult res =
+        runCommand({STRIA_BIN_PATH, "build-native", srcPath.string(), "--target", "wasm32", "-o", wasmPath.string()});
+    ASSERT_EQ(res.exitCode, 0) << res.stderrText;
+    EXPECT_TRUE(res.stderrText.empty()) << res.stderrText;
+
+    std::string wasmBytes;
+    ASSERT_NO_FATAL_FAILURE(verifyWasmBinaryStructure(
+        wasmPath, wasmBytes,
+        {"memory", "main", "test_f32x4", "test_f64x2", "test_i32x4", "test_u8x16", "simd_load_oob",
+         "test_bulk_copy_and_zero", "test_sign_ext", "test_simd_extra", "test_shifts_and_bitcasts", "test_never_call"},
+        false));
+
+    const std::string codeSec = extractWasmCodeSection(wasmBytes);
+    ASSERT_FALSE(codeSec.empty());
+    // Verify emitted Wasm 2.0 opcodes for bulk memory, sign extension, and v128 SIMD.
+    EXPECT_TRUE(bytesContainSeq(codeSec, {0xFCU, 0x0AU, 0x00U, 0x00U})) << "expected memory.copy opcode";
+    EXPECT_TRUE(bytesContainSeq(codeSec, {0xFCU, 0x0BU, 0x00U})) << "expected memory.fill opcode";
+    EXPECT_TRUE(bytesContainSeq(codeSec, {0xFDU})) << "expected v128 SIMD prefix";
+    const std::string sextBody = extractWasmFunctionBody(wasmBytes, 10U);
+    ASSERT_FALSE(sextBody.empty());
+    EXPECT_TRUE(bytesContainSeq(sextBody, {0xC0U})) << "expected i32.extend8_s opcode in test_sign_ext";
+    EXPECT_TRUE(bytesContainSeq(sextBody, {0xC1U})) << "expected i32.extend16_s opcode in test_sign_ext";
+    EXPECT_TRUE(bytesContainSeq(sextBody, {0xADU, 0xC2U})) << "expected i64.extend8_s opcode in test_sign_ext";
+    EXPECT_TRUE(bytesContainSeq(sextBody, {0xADU, 0xC3U})) << "expected i64.extend16_s opcode in test_sign_ext";
+
+    runNodeWasmV2SimdBulkSext(wasmPath, guard.path(), false);
+
+    // Also verify dynamic SIMD lane extract/replace indexing, memory-backed lane assignment, and OOB trap.
+    const auto laneSrc = guard.path() / "wasm2_lane.stria";
+    const auto laneWasm = guard.path() / "wasm2_lane.wasm";
+    ASSERT_TRUE(StriaTest::writeTextFile(
+        laneSrc,
+        "module wasm2_lane\n"
+        "struct VecHolder { v: i32x4 }\n"
+        "pub fn set_and_get(idx: usize, val: i32) -> i32 {\n"
+        "    var v = i32x4.new(10, 20, 30, 40)\n"
+        "    v[idx] = val\n"
+        "    v[idx]\n"
+        "}\n"
+        "pub fn mem_lane_assign(idx: usize, val: i32) -> i32 {\n"
+        "    var h = VecHolder.{ v: i32x4.new(1, 2, 3, 4) }\n"
+        "    h.v.x = 77\n"
+        "    h.v[idx] = val\n"
+        "    h.v.x * 100 + h.v[idx]\n"
+        "}\n"
+        "pub fn narrow_extract_signs(idx: usize) -> i32 {\n"
+        "    let s8 = i8x16.splat(i8.trunc(-20))\n"
+        "    let u8v = u8x16.splat(200u8)\n"
+        "    let s16 = i16x8.splat(i16.trunc(-1234))\n"
+        "    let u16v = u16x8.splat(50000u16)\n"
+        "    i32.from(s8[idx]) + i32.from(u8v[idx]) + i32.from(s16[idx]) + i32.from(u16v[idx])\n"
+        "}\n"
+        "fn main() -> i32 { set_and_get(2usize, 99) }\n"));
+    const ProcResult rLane =
+        runCommand({STRIA_BIN_PATH, "build-native", laneSrc.string(), "--target", "wasm32", "-o", laneWasm.string()});
+    ASSERT_EQ(rLane.exitCode, 0) << rLane.stderrText;
+    EXPECT_TRUE(rLane.stderrText.empty()) << rLane.stderrText;
+    std::string laneBytes;
+    ASSERT_NO_FATAL_FAILURE(verifyWasmBinaryStructure(
+        laneWasm, laneBytes, {"memory", "main", "set_and_get", "mem_lane_assign", "narrow_extract_signs"}, false));
+    EXPECT_TRUE(bytesContainSeq(extractWasmFunctionBody(laneBytes, 0U), {0xFDU}))
+        << "expected v128 SIMD prefix in set_and_get";
+    if (StriaTest::hasExecutableInPath("node")) {
+        const auto laneJs = guard.path() / "verify_lane.mjs";
+        ASSERT_TRUE(StriaTest::writeTextFile(laneJs, R"(
+import fs from 'node:fs';
+const bytes = fs.readFileSync(process.argv[2]);
+if (!WebAssembly.validate(bytes)) { process.exit(2); }
+const { instance } = await WebAssembly.instantiate(bytes, {});
+const ex = instance.exports;
+if (ex.set_and_get(3, 77) !== 77) { process.exit(3); }
+if (ex.mem_lane_assign(1, 99) !== 7799) { process.exit(5); }
+if (ex.narrow_extract_signs(1) !== (-20 + 200 - 1234 + 50000)) { process.exit(6); }
+let trapped = false;
+try { ex.set_and_get(4, 1); } catch (e) { trapped = e instanceof WebAssembly.RuntimeError; }
+if (!trapped) { process.exit(4); }
+console.log('LANE_OK');
+)"));
+        const ProcResult runLane = runCommand({"node", laneJs.string(), laneWasm.string()});
+        ASSERT_EQ(runLane.exitCode, 0) << runLane.stdoutText << "\n" << runLane.stderrText;
+        EXPECT_NE(runLane.stdoutText.find("LANE_OK"), std::string::npos);
+    }
+}
+
+TEST(NativeTargetsTest, Wasm3TailCallsDepthOneMillionAndInoutSafeFallbackLiveInNodeV8)
+{
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
+    const auto dir = StriaTest::makeUniqueTempDir("stria_target_wasm3_tail");
+    ASSERT_FALSE(dir.empty());
+    const StriaTest::TempDirGuard guard(dir);
+
+    const auto tailSrc = guard.path() / "tail.stria";
+    const auto tailWasm = guard.path() / "tail.wasm";
+    const auto fbSrc = guard.path() / "fallback.stria";
+    const auto fbWasm = guard.path() / "fallback.wasm";
+    ASSERT_TRUE(StriaTest::writeTextFile(tailSrc, kWasmV3TailCallSource));
+    ASSERT_TRUE(StriaTest::writeTextFile(fbSrc, kWasmV3TailInoutFallbackSource));
+
+    const ProcResult rTail =
+        runCommand({STRIA_BIN_PATH, "build-native", tailSrc.string(), "--target", "wasm32", "-o", tailWasm.string()});
+    ASSERT_EQ(rTail.exitCode, 0) << rTail.stderrText;
+    EXPECT_TRUE(rTail.stderrText.empty()) << rTail.stderrText;
+
+    const ProcResult rFb =
+        runCommand({STRIA_BIN_PATH, "build-native", fbSrc.string(), "--target", "wasm32", "-o", fbWasm.string()});
+    ASSERT_EQ(rFb.exitCode, 0) << rFb.stderrText;
+    EXPECT_TRUE(rFb.stderrText.empty()) << rFb.stderrText;
+
+    std::string tailBytes;
+    ASSERT_NO_FATAL_FAILURE(verifyWasmBinaryStructure(
+        tailWasm, tailBytes, {"memory", "main", "tail_sum", "tail_sum_with_frame", "mutual_even", "mutual_odd"},
+        false));
+    EXPECT_TRUE(bytesContainSeq(extractWasmFunctionBody(tailBytes, 0U), {0x12U, 0x00U}))
+        << "expected return_call 0 in tail_sum";
+    EXPECT_TRUE(bytesContainSeq(extractWasmFunctionBody(tailBytes, 1U), {0x12U, 0x01U}))
+        << "expected return_call 1 in tail_sum_with_frame";
+    EXPECT_TRUE(bytesContainSeq(extractWasmFunctionBody(tailBytes, 2U), {0x12U, 0x03U}))
+        << "expected return_call 3 in mutual_even";
+    EXPECT_TRUE(bytesContainSeq(extractWasmFunctionBody(tailBytes, 3U), {0x12U, 0x02U}))
+        << "expected return_call 2 in mutual_odd";
+
+    std::string fbBytes;
+    ASSERT_NO_FATAL_FAILURE(verifyWasmBinaryStructure(
+        fbWasm, fbBytes,
+        {"memory", "main", "caller_borrows_local", "caller_agg_param", "caller_sret", "test_sret_caller"}, false));
+    const std::string callerBody = extractWasmFunctionBody(fbBytes, 1U);
+    ASSERT_FALSE(callerBody.empty());
+    // caller_borrows_local (func 1) borrows its local by inout, so it must emit regular call 0 (0x10 0x00),
+    // never return_call 0 (0x12 0x00).
+    EXPECT_TRUE(bytesContainSeq(callerBody, {0x10U, 0x00U})) << "expected regular call 0 fallback";
+    EXPECT_FALSE(bytesContainSeq(callerBody, {0x12U, 0x00U}))
+        << "must not emit return_call when tail call borrows caller local by inout";
+    const std::string aggCallerBody = extractWasmFunctionBody(fbBytes, 3U);
+    ASSERT_FALSE(aggCallerBody.empty());
+    EXPECT_TRUE(bytesContainSeq(aggCallerBody, {0x10U, 0x02U}))
+        << "expected regular call 2 fallback for aggregate param";
+    EXPECT_FALSE(bytesContainSeq(aggCallerBody, {0x12U, 0x02U}))
+        << "must not emit return_call when caller has frame and passes aggregate pointer";
+    const std::string sretCallerBody = extractWasmFunctionBody(fbBytes, 5U);
+    ASSERT_FALSE(sretCallerBody.empty());
+    EXPECT_TRUE(bytesContainSeq(sretCallerBody, {0x10U, 0x04U})) << "expected regular call 4 fallback for sret";
+    EXPECT_FALSE(bytesContainSeq(sretCallerBody, {0x12U, 0x04U})) << "must not emit return_call on sret caller/callee";
+
+    runNodeWasmV3TailCalls(tailWasm, fbWasm, guard.path());
+}
+
+TEST(NativeTargetsTest, Wasm3Memory64LiveInNodeV8)
+{
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
+    const auto dir = StriaTest::makeUniqueTempDir("stria_target_wasm64");
+    ASSERT_FALSE(dir.empty());
+    const StriaTest::TempDirGuard guard(dir);
+
+    const auto srcPath = guard.path() / "wasm64.stria";
+    const auto wasmPath = guard.path() / "wasm64.wasm";
+    const auto simdSrc = guard.path() / "wasm64_v2.stria";
+    const auto simdWasm = guard.path() / "wasm64_v2.wasm";
+    ASSERT_TRUE(StriaTest::writeTextFile(srcPath, kWasm64SuiteSource));
+    ASSERT_TRUE(StriaTest::writeTextFile(simdSrc, kWasmV2SimdBulkSextSource));
+
+    const ProcResult res =
+        runCommand({STRIA_BIN_PATH, "build", srcPath.string(), "--target=wasm64", "-o", wasmPath.string()});
+    ASSERT_EQ(res.exitCode, 0) << res.stderrText;
+    EXPECT_TRUE(res.stderrText.empty()) << res.stderrText;
+
+    std::string wasmBytes;
+    ASSERT_NO_FATAL_FAILURE(verifyWasmBinaryStructure(
+        wasmPath, wasmBytes, {"memory", "main", "wide_usize_arith", "wide_struct_and_array", "tail_sum64"}, true));
+    const std::string codeSec = extractWasmCodeSection(wasmBytes);
+    ASSERT_FALSE(codeSec.empty());
+    EXPECT_TRUE(bytesContainSeq(codeSec, {0xFCU, 0x0AU, 0x00U, 0x00U})) << "expected memory.copy on wasm64";
+    EXPECT_TRUE(bytesContainSeq(codeSec, {0xFCU, 0x0BU, 0x00U})) << "expected memory.fill on wasm64";
+    EXPECT_TRUE(bytesContainSeq(codeSec, {0xFDU})) << "expected v128 SIMD on wasm64";
+    EXPECT_TRUE(bytesContainSeq(extractWasmFunctionBody(wasmBytes, 3U), {0x12U, 0x03U}))
+        << "expected return_call 3 in tail_sum64 on wasm64";
+
+    runNodeWasm64Suite(wasmPath, guard.path());
+
+    // Also run the full Wasm 2.0 SIMD + bulk memory + sign-extension suite on wasm64.
+    const ProcResult rSimd64 =
+        runCommand({STRIA_BIN_PATH, "build-native", simdSrc.string(), "--target", "wasm64", "-o", simdWasm.string()});
+    ASSERT_EQ(rSimd64.exitCode, 0) << rSimd64.stderrText;
+    EXPECT_TRUE(rSimd64.stderrText.empty()) << rSimd64.stderrText;
+    std::string simdBytes;
+    ASSERT_NO_FATAL_FAILURE(
+        verifyWasmBinaryStructure(simdWasm, simdBytes, {"memory", "main", "test_f32x4", "test_u8x16"}, true));
+    runNodeWasmV2SimdBulkSext(simdWasm, guard.path(), true);
+}
+
 #if defined(__linux__) && defined(__x86_64__)
 TEST(NativeTargetsTest, SelfHostGen2ParityAcrossAllNewTargets)
 {
@@ -1165,17 +1896,108 @@ TEST(NativeTargetsTest, SelfHostGen2ParityAcrossAllNewTargets)
     std::string armBytes;
     ASSERT_NO_FATAL_FAILURE(verifyAarch64Elf64(gen2Arm, armBytes));
 
-    // 3. wasm32 via stria_gen2 with live execution under node V8.
+    // 3. wasm32 & wasm64 (Wasm 2.0/3.0 SIMD, bulk memory, sign-ext, return_call, memory64) via stria_gen2 in Node V8.
     const auto gen2Wasm = guard.path() / "gen2_suite.wasm";
     const ProcResult rWasm =
         runCommand({gen2, "build-native", wasmSrc.string(), "--target=wasm32", "-o", gen2Wasm.string()});
     ASSERT_EQ(rWasm.exitCode, 0) << rWasm.stderrText;
     EXPECT_TRUE(rWasm.stderrText.empty()) << rWasm.stderrText;
     std::string wasmBytes;
-    verifyWasmBinaryStructure(gen2Wasm, wasmBytes,
-                              {"memory", "main", "add_i32", "arith_i64", "sum_for", "fact_rec", "loop_break_cont",
-                               "float_calc", "struct_and_array"});
+    ASSERT_NO_FATAL_FAILURE(verifyWasmBinaryStructure(gen2Wasm, wasmBytes,
+                                                      {"memory", "main", "add_i32", "arith_i64", "sum_for", "fact_rec",
+                                                       "loop_break_cont", "float_calc", "struct_and_array"},
+                                                      false));
     runNodeWasmVerification(gen2Wasm, guard.path());
+
+    const auto v2Src = guard.path() / "gen2_v2.stria";
+    const auto v2Wasm32 = guard.path() / "gen2_v2_32.wasm";
+    const auto v2Wasm64 = guard.path() / "gen2_v2_64.wasm";
+    const auto tailSrc = guard.path() / "gen2_tail.stria";
+    const auto tailWasm = guard.path() / "gen2_tail.wasm";
+    const auto fbSrc = guard.path() / "gen2_fb.stria";
+    const auto fbWasm = guard.path() / "gen2_fb.wasm";
+    const auto w64Src = guard.path() / "gen2_w64.stria";
+    const auto w64Wasm = guard.path() / "gen2_w64.wasm";
+    ASSERT_TRUE(StriaTest::writeTextFile(v2Src, kWasmV2SimdBulkSextSource));
+    ASSERT_TRUE(StriaTest::writeTextFile(tailSrc, kWasmV3TailCallSource));
+    ASSERT_TRUE(StriaTest::writeTextFile(fbSrc, kWasmV3TailInoutFallbackSource));
+    ASSERT_TRUE(StriaTest::writeTextFile(w64Src, kWasm64SuiteSource));
+
+    const ProcResult rGen2V2 =
+        runCommand({gen2, "build-native", v2Src.string(), "--target=wasm32", "-o", v2Wasm32.string()});
+    ASSERT_EQ(rGen2V2.exitCode, 0) << rGen2V2.stderrText;
+    EXPECT_TRUE(rGen2V2.stderrText.empty()) << rGen2V2.stderrText;
+    std::string g2V2Bytes;
+    ASSERT_NO_FATAL_FAILURE(
+        verifyWasmBinaryStructure(v2Wasm32, g2V2Bytes,
+                                  {"memory", "main", "test_f32x4", "test_u8x16", "test_sign_ext", "test_simd_extra",
+                                   "test_shifts_and_bitcasts", "test_never_call"},
+                                  false));
+    const std::string g2V2Code = extractWasmCodeSection(g2V2Bytes);
+    ASSERT_FALSE(g2V2Code.empty());
+    EXPECT_TRUE(bytesContainSeq(g2V2Code, {0xFCU, 0x0AU, 0x00U, 0x00U}));
+    EXPECT_TRUE(bytesContainSeq(g2V2Code, {0xFCU, 0x0BU, 0x00U}));
+    EXPECT_TRUE(bytesContainSeq(g2V2Code, {0xFDU}));
+    const std::string g2SextBody = extractWasmFunctionBody(g2V2Bytes, 10U);
+    ASSERT_FALSE(g2SextBody.empty());
+    EXPECT_TRUE(bytesContainSeq(g2SextBody, {0xC0U}));
+    EXPECT_TRUE(bytesContainSeq(g2SextBody, {0xC1U}));
+    EXPECT_TRUE(bytesContainSeq(g2SextBody, {0xADU, 0xC2U}));
+    EXPECT_TRUE(bytesContainSeq(g2SextBody, {0xADU, 0xC3U}));
+    runNodeWasmV2SimdBulkSext(v2Wasm32, guard.path(), false);
+
+    const ProcResult rGen2V2W64 =
+        runCommand({gen2, "build-native", v2Src.string(), "--target=wasm64", "-o", v2Wasm64.string()});
+    ASSERT_EQ(rGen2V2W64.exitCode, 0) << rGen2V2W64.stderrText;
+    EXPECT_TRUE(rGen2V2W64.stderrText.empty()) << rGen2V2W64.stderrText;
+    std::string g2V2W64Bytes;
+    ASSERT_NO_FATAL_FAILURE(verifyWasmBinaryStructure(
+        v2Wasm64, g2V2W64Bytes,
+        {"memory", "main", "test_f32x4", "test_simd_extra", "test_shifts_and_bitcasts", "test_never_call"}, true));
+    runNodeWasmV2SimdBulkSext(v2Wasm64, guard.path(), true);
+
+    const ProcResult rGen2Tail =
+        runCommand({gen2, "build-native", tailSrc.string(), "--target=wasm32", "-o", tailWasm.string()});
+    ASSERT_EQ(rGen2Tail.exitCode, 0) << rGen2Tail.stderrText;
+    EXPECT_TRUE(rGen2Tail.stderrText.empty()) << rGen2Tail.stderrText;
+    const ProcResult rGen2Fb =
+        runCommand({gen2, "build-native", fbSrc.string(), "--target=wasm32", "-o", fbWasm.string()});
+    ASSERT_EQ(rGen2Fb.exitCode, 0) << rGen2Fb.stderrText;
+    EXPECT_TRUE(rGen2Fb.stderrText.empty()) << rGen2Fb.stderrText;
+    std::string g2TailBytes;
+    ASSERT_NO_FATAL_FAILURE(
+        verifyWasmBinaryStructure(tailWasm, g2TailBytes, {"memory", "main", "tail_sum", "tail_sum_with_frame"}, false));
+    EXPECT_TRUE(bytesContainSeq(extractWasmFunctionBody(g2TailBytes, 0U), {0x12U, 0x00U}));
+    EXPECT_TRUE(bytesContainSeq(extractWasmFunctionBody(g2TailBytes, 1U), {0x12U, 0x01U}));
+    std::string g2FbBytes;
+    ASSERT_NO_FATAL_FAILURE(verifyWasmBinaryStructure(
+        fbWasm, g2FbBytes,
+        {"memory", "main", "caller_borrows_local", "caller_agg_param", "caller_sret", "test_sret_caller"}, false));
+    const std::string g2CallerBody = extractWasmFunctionBody(g2FbBytes, 1U);
+    EXPECT_TRUE(bytesContainSeq(g2CallerBody, {0x10U, 0x00U}));
+    EXPECT_FALSE(bytesContainSeq(g2CallerBody, {0x12U, 0x00U}));
+    const std::string g2AggBody = extractWasmFunctionBody(g2FbBytes, 3U);
+    EXPECT_TRUE(bytesContainSeq(g2AggBody, {0x10U, 0x02U}));
+    EXPECT_FALSE(bytesContainSeq(g2AggBody, {0x12U, 0x02U}));
+    const std::string g2SretBody = extractWasmFunctionBody(g2FbBytes, 5U);
+    EXPECT_TRUE(bytesContainSeq(g2SretBody, {0x10U, 0x04U}));
+    EXPECT_FALSE(bytesContainSeq(g2SretBody, {0x12U, 0x04U}));
+    runNodeWasmV3TailCalls(tailWasm, fbWasm, guard.path());
+
+    const ProcResult rGen2W64 =
+        runCommand({gen2, "build-native", w64Src.string(), "--target=wasm64", "-o", w64Wasm.string()});
+    ASSERT_EQ(rGen2W64.exitCode, 0) << rGen2W64.stderrText;
+    EXPECT_TRUE(rGen2W64.stderrText.empty()) << rGen2W64.stderrText;
+    std::string g2W64Bytes;
+    ASSERT_NO_FATAL_FAILURE(verifyWasmBinaryStructure(
+        w64Wasm, g2W64Bytes, {"memory", "main", "wide_usize_arith", "wide_struct_and_array", "tail_sum64"}, true));
+    const std::string g2W64Code = extractWasmCodeSection(g2W64Bytes);
+    ASSERT_FALSE(g2W64Code.empty());
+    EXPECT_TRUE(bytesContainSeq(g2W64Code, {0xFCU, 0x0AU, 0x00U, 0x00U}));
+    EXPECT_TRUE(bytesContainSeq(g2W64Code, {0xFCU, 0x0BU, 0x00U}));
+    EXPECT_TRUE(bytesContainSeq(g2W64Code, {0xFDU}));
+    EXPECT_TRUE(bytesContainSeq(extractWasmFunctionBody(g2W64Bytes, 3U), {0x12U, 0x03U}));
+    runNodeWasm64Suite(w64Wasm, guard.path());
 
     // 4. x86_64-windows-pe & COFF via stria_gen2.
     const auto gen2Pe = guard.path() / "gen2_app.exe";

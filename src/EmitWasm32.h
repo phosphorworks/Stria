@@ -16,6 +16,7 @@
 namespace Stria {
 
 std::expected<std::vector<uint8_t>, std::string> emitProgramWasm32(const AstPool& ast, const StringPool& strings,
-                                                                   const SemaResult& sema, DiagSink& diags);
+                                                                   const SemaResult& sema, DiagSink& diags,
+                                                                   bool isMemory64 = false);
 
 } // namespace Stria
