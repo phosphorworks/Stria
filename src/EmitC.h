@@ -21,6 +21,7 @@ struct EmitOptions
     std::vector<uint32_t> selectedTestIndices;
     bool libraryMode = false;
     std::string exportPrefix;
+    bool emitLineDirectives = false;
 };
 
 // Emit standalone ISO C11 source for a single semantically checked Stria module.

@@ -59,14 +59,15 @@ void appendUtf8CodePoint(std::string& out, uint32_t cp)
 class JsonParser
 {
 public:
-    explicit JsonParser(std::string_view input)
+    explicit JsonParser(std::string_view input, size_t maxBytes = kMcpMaxMessageBytes)
         : m_in(input)
+        , m_maxBytes(maxBytes)
     {
     }
 
     bool parse(JsonValue& out, std::string& errOut)
     {
-        if (m_in.size() > kMcpMaxMessageBytes) {
+        if (m_in.size() > m_maxBytes) {
             errOut = "message exceeds maximum size limit";
             return false;
         }
@@ -84,6 +85,7 @@ public:
 
 private:
     std::string_view m_in;
+    size_t m_maxBytes = kMcpMaxMessageBytes;
     size_t m_pos = 0;
     uint32_t m_depth = 0;
 
@@ -611,9 +613,9 @@ bool readBoundedLine(std::istream& in, std::string& out, size_t maxBytes, bool& 
 
 } // namespace
 
-bool parseJson(std::string_view input, JsonValue& out, std::string& errOut)
+bool parseJson(std::string_view input, JsonValue& out, std::string& errOut, size_t maxBytes)
 {
-    JsonParser parser(input);
+    JsonParser parser(input, maxBytes);
     return parser.parse(out, errOut);
 }
 

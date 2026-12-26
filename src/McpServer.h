@@ -43,8 +43,8 @@ struct JsonValue
     const JsonValue* find(std::string_view key) const;
 };
 
-// Parse strict RFC 8259 JSON with bounded size (kMcpMaxMessageBytes) and nesting depth (kMcpMaxJsonDepth).
-bool parseJson(std::string_view input, JsonValue& out, std::string& errOut);
+// Parse strict RFC 8259 JSON with bounded size (maxBytes) and nesting depth (kMcpMaxJsonDepth).
+bool parseJson(std::string_view input, JsonValue& out, std::string& errOut, size_t maxBytes = kMcpMaxMessageBytes);
 
 // Process one JSON-RPC 2.0 MCP request; returns std::nullopt for notifications.
 std::optional<std::string> handleMcpRequest(std::string_view jsonLine);

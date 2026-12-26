@@ -1,0 +1,1015 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+#include "Lockfile.h"
+
+#if defined(__unix__) || defined(__APPLE__)
+#include <fcntl.h>
+#include <unistd.h>
+#endif
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <cctype>
+#include <cerrno>
+#include <charconv>
+#include <cstdio>
+#include <cstring>
+#include <fstream>
+#include <random>
+#include <sstream>
+#include <system_error>
+#include <unordered_set>
+
+namespace Stria {
+
+namespace LockfileDetail {
+
+class Sha256
+{
+public:
+    Sha256()
+    {
+        reset();
+    }
+
+    void reset()
+    {
+        m_state = {
+            0x6a09e667U, 0xbb67ae85U, 0x3c6ef372U, 0xa54ff53aU, 0x510e527fU, 0x9b05688cU, 0x1f83d9abU, 0x5be0cd19U,
+        };
+        m_bitCount = 0;
+        m_bufLen = 0;
+    }
+
+    void update(const uint8_t* data, size_t len)
+    {
+        if (len == 0U || data == nullptr) {
+            return;
+        }
+        size_t pos = 0;
+        if (m_bufLen > 0) {
+            const size_t take = std::min(len, m_buf.size() - m_bufLen);
+            std::memcpy(m_buf.data() + m_bufLen, data, take);
+            m_bufLen += take;
+            m_bitCount += static_cast<uint64_t>(take) * 8ULL;
+            pos += take;
+            if (m_bufLen == m_buf.size()) {
+                transform(m_buf.data());
+                m_bufLen = 0;
+            }
+        }
+        while (pos + 64U <= len) {
+            transform(data + pos);
+            m_bitCount += 512ULL;
+            pos += 64U;
+        }
+        if (pos < len) {
+            const size_t rem = len - pos;
+            std::memcpy(m_buf.data(), data + pos, rem);
+            m_bufLen = rem;
+            m_bitCount += static_cast<uint64_t>(rem) * 8ULL;
+        }
+    }
+
+    void update(std::string_view sv)
+    {
+        if (!sv.empty()) {
+            update(reinterpret_cast<const uint8_t*>(sv.data()), sv.size());
+        }
+    }
+
+    void updateU64(uint64_t v)
+    {
+        uint8_t bytes[8];
+        for (int i = 7; i >= 0; --i) {
+            bytes[i] = static_cast<uint8_t>(v & 0xFFU);
+            v >>= 8U;
+        }
+        update(bytes, sizeof(bytes));
+    }
+
+    std::string finalHex()
+    {
+        uint8_t pad[64] = {};
+        pad[0] = 0x80U;
+        const size_t padLen = (m_bufLen < 56U) ? (56U - m_bufLen) : (120U - m_bufLen);
+        const uint64_t totalBits = m_bitCount;
+        update(pad, padLen);
+        uint8_t lenBytes[8];
+        for (int i = 0; i < 8; ++i) {
+            lenBytes[i] = static_cast<uint8_t>((totalBits >> static_cast<unsigned>(56 - i * 8)) & 0xFFU);
+        }
+        update(lenBytes, sizeof(lenBytes));
+
+        static constexpr char kHex[] = "0123456789abcdef";
+        std::string out(64, '0');
+        for (size_t i = 0; i < 8U; ++i) {
+            const uint32_t w = m_state[i];
+            for (size_t nib = 0; nib < 8U; ++nib) {
+                const unsigned shift = static_cast<unsigned>(28U - nib * 4U);
+                out[i * 8U + nib] = kHex[(w >> shift) & 0xFU];
+            }
+        }
+        return out;
+    }
+
+private:
+    static constexpr uint32_t rotr(uint32_t x, unsigned n)
+    {
+        return (x >> n) | (x << (32U - n));
+    }
+
+    void transform(const uint8_t block[64])
+    {
+        static constexpr std::array<uint32_t, 64> k = {
+            0x428a2f98U, 0x71374491U, 0xb5c0fbcfU, 0xe9b5dba5U, 0x3956c25bU, 0x59f111f1U, 0x923f82a4U, 0xab1c5ed5U,
+            0xd807aa98U, 0x12835b01U, 0x243185beU, 0x550c7dc3U, 0x72be5d74U, 0x80deb1feU, 0x9bdc06a7U, 0xc19bf174U,
+            0xe49b69c1U, 0xefbe4786U, 0x0fc19dc6U, 0x240ca1ccU, 0x2de92c6fU, 0x4a7484aaU, 0x5cb0a9dcU, 0x76f988daU,
+            0x983e5152U, 0xa831c66dU, 0xb00327c8U, 0xbf597fc7U, 0xc6e00bf3U, 0xd5a79147U, 0x06ca6351U, 0x14292967U,
+            0x27b70a85U, 0x2e1b2138U, 0x4d2c6dfcU, 0x53380d13U, 0x650a7354U, 0x766a0abbU, 0x81c2c92eU, 0x92722c85U,
+            0xa2bfe8a1U, 0xa81a664bU, 0xc24b8b70U, 0xc76c51a3U, 0xd192e819U, 0xd6990624U, 0xf40e3585U, 0x106aa070U,
+            0x19a4c116U, 0x1e376c08U, 0x2748774cU, 0x34b0bcb5U, 0x391c0cb3U, 0x4ed8aa4aU, 0x5b9cca4fU, 0x682e6ff3U,
+            0x748f82eeU, 0x78a5636fU, 0x84c87814U, 0x8cc70208U, 0x90befffaU, 0xa4506cebU, 0xbef9a3f7U, 0xc67178f2U,
+        };
+
+        std::array<uint32_t, 64> w{};
+        for (size_t i = 0; i < 16U; ++i) {
+            w[i] = (static_cast<uint32_t>(block[i * 4U]) << 24U) | (static_cast<uint32_t>(block[i * 4U + 1U]) << 16U)
+                | (static_cast<uint32_t>(block[i * 4U + 2U]) << 8U) | static_cast<uint32_t>(block[i * 4U + 3U]);
+        }
+        for (size_t i = 16U; i < 64U; ++i) {
+            const uint32_t s0 = rotr(w[i - 15U], 7U) ^ rotr(w[i - 15U], 18U) ^ (w[i - 15U] >> 3U);
+            const uint32_t s1 = rotr(w[i - 2U], 17U) ^ rotr(w[i - 2U], 19U) ^ (w[i - 2U] >> 10U);
+            w[i] = w[i - 16U] + s0 + w[i - 7U] + s1;
+        }
+
+        uint32_t a = m_state[0];
+        uint32_t b = m_state[1];
+        uint32_t c = m_state[2];
+        uint32_t d = m_state[3];
+        uint32_t e = m_state[4];
+        uint32_t f = m_state[5];
+        uint32_t g = m_state[6];
+        uint32_t h = m_state[7];
+
+        for (size_t i = 0; i < 64U; ++i) {
+            const uint32_t s1 = rotr(e, 6U) ^ rotr(e, 11U) ^ rotr(e, 25U);
+            const uint32_t ch = (e & f) ^ ((~e) & g);
+            const uint32_t temp1 = h + s1 + ch + k[i] + w[i];
+            const uint32_t s0 = rotr(a, 2U) ^ rotr(a, 13U) ^ rotr(a, 22U);
+            const uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
+            const uint32_t temp2 = s0 + maj;
+
+            h = g;
+            g = f;
+            f = e;
+            e = d + temp1;
+            d = c;
+            c = b;
+            b = a;
+            a = temp1 + temp2;
+        }
+
+        m_state[0] += a;
+        m_state[1] += b;
+        m_state[2] += c;
+        m_state[3] += d;
+        m_state[4] += e;
+        m_state[5] += f;
+        m_state[6] += g;
+        m_state[7] += h;
+    }
+
+    std::array<uint32_t, 8> m_state{};
+    std::array<uint8_t, 64> m_buf{};
+    uint64_t m_bitCount = 0;
+    size_t m_bufLen = 0;
+};
+
+std::string_view trimView(std::string_view s)
+{
+    while (!s.empty() && std::isspace(static_cast<unsigned char>(s.front())) != 0) {
+        s.remove_prefix(1);
+    }
+    while (!s.empty() && std::isspace(static_cast<unsigned char>(s.back())) != 0) {
+        s.remove_suffix(1);
+    }
+    return s;
+}
+
+std::string stripTomlComment(std::string_view line)
+{
+    std::string out;
+    out.reserve(line.size());
+    bool inStr = false;
+    bool esc = false;
+    for (char c : line) {
+        if (inStr) {
+            out.push_back(c);
+            if (esc) {
+                esc = false;
+            } else if (c == '\\') {
+                esc = true;
+            } else if (c == '"') {
+                inStr = false;
+            }
+        } else {
+            if (c == '#') {
+                break;
+            }
+            if (c == '"') {
+                inStr = true;
+            }
+            out.push_back(c);
+        }
+    }
+    return out;
+}
+
+void appendUtf8(std::string& out, uint32_t cp)
+{
+    if (cp <= 0x7FU) {
+        out.push_back(static_cast<char>(cp));
+    } else if (cp <= 0x7FFU) {
+        out.push_back(static_cast<char>(0xC0U | ((cp >> 6U) & 0x1FU)));
+        out.push_back(static_cast<char>(0x80U | (cp & 0x3FU)));
+    } else if (cp <= 0xFFFFU) {
+        out.push_back(static_cast<char>(0xE0U | ((cp >> 12U) & 0x0FU)));
+        out.push_back(static_cast<char>(0x80U | ((cp >> 6U) & 0x3FU)));
+        out.push_back(static_cast<char>(0x80U | (cp & 0x3FU)));
+    }
+}
+
+bool parseHex4(std::string_view s, size_t pos, uint32_t& out)
+{
+    if (pos + 4U > s.size()) {
+        return false;
+    }
+    uint32_t v = 0;
+    for (size_t i = 0; i < 4U; ++i) {
+        const char c = s[pos + i];
+        uint32_t d = 0;
+        if (c >= '0' && c <= '9') {
+            d = static_cast<uint32_t>(c - '0');
+        } else if (c >= 'a' && c <= 'f') {
+            d = static_cast<uint32_t>(c - 'a' + 10);
+        } else if (c >= 'A' && c <= 'F') {
+            d = static_cast<uint32_t>(c - 'A' + 10);
+        } else {
+            return false;
+        }
+        v = (v << 4U) | d;
+    }
+    out = v;
+    return true;
+}
+
+bool parseTomlString(std::string_view s, std::string& out)
+{
+    s = trimView(s);
+    if (s.size() < 2U || s.front() != '"' || s.back() != '"') {
+        return false;
+    }
+    out.clear();
+    out.reserve(s.size() - 2U);
+    for (size_t i = 1U; i + 1U < s.size(); ++i) {
+        const unsigned char uc = static_cast<unsigned char>(s[i]);
+        if (uc < 0x20U || uc == 0x7FU) {
+            return false;
+        }
+        const char c = s[i];
+        if (c == '\\') {
+            if (i + 2U >= s.size()) {
+                return false;
+            }
+            const char next = s[++i];
+            switch (next) {
+            case 'b':
+                out.push_back('\b');
+                break;
+            case 'f':
+                out.push_back('\f');
+                break;
+            case 'n':
+                out.push_back('\n');
+                break;
+            case 'r':
+                out.push_back('\r');
+                break;
+            case 't':
+                out.push_back('\t');
+                break;
+            case '\\':
+                out.push_back('\\');
+                break;
+            case '"':
+                out.push_back('"');
+                break;
+            case 'u': {
+                if (i + 5U >= s.size()) {
+                    return false;
+                }
+                uint32_t cp = 0;
+                if (!parseHex4(s, i + 1U, cp) || (cp >= 0xD800U && cp <= 0xDFFFU)) {
+                    return false;
+                }
+                appendUtf8(out, cp);
+                i += 4U;
+                break;
+            }
+            default:
+                return false;
+            }
+        } else if (c == '"') {
+            return false;
+        } else {
+            out.push_back(c);
+        }
+    }
+    return true;
+}
+
+std::string escapeTomlString(std::string_view text)
+{
+    std::string out;
+    out.reserve(text.size() + 2U);
+    out.push_back('"');
+    for (char c : text) {
+        const unsigned char uc = static_cast<unsigned char>(c);
+        switch (c) {
+        case '\\':
+            out += "\\\\";
+            break;
+        case '"':
+            out += "\\\"";
+            break;
+        case '\b':
+            out += "\\b";
+            break;
+        case '\f':
+            out += "\\f";
+            break;
+        case '\n':
+            out += "\\n";
+            break;
+        case '\r':
+            out += "\\r";
+            break;
+        case '\t':
+            out += "\\t";
+            break;
+        default:
+            if (uc < 0x20U || uc == 0x7FU) {
+                char esc[8];
+                std::snprintf(esc, sizeof(esc), "\\u%04x", static_cast<unsigned>(uc));
+                out += esc;
+            } else {
+                out.push_back(c);
+            }
+            break;
+        }
+    }
+    out.push_back('"');
+    return out;
+}
+
+bool isValidSha256Digest(std::string_view digest)
+{
+    constexpr std::string_view kPrefix = "sha256:";
+    if (digest.size() != kPrefix.size() + 64U || !digest.starts_with(kPrefix)) {
+        return false;
+    }
+    for (size_t i = kPrefix.size(); i < digest.size(); ++i) {
+        const char c = digest[i];
+        const bool isLowerHex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+        if (!isLowerHex) {
+            return false;
+        }
+    }
+    return true;
+}
+
+std::filesystem::path canonicalOrSelf(const std::filesystem::path& p)
+{
+    std::error_code ec;
+    const auto canon = std::filesystem::weakly_canonical(p, ec);
+    return ec ? p : canon;
+}
+
+std::expected<std::string, LockError> readBytes(const std::filesystem::path& path)
+{
+    std::ifstream in(path, std::ios::binary);
+    if (!in.is_open()) {
+        return std::unexpected(LockError{"E_LOCK_IO", "failed to open '" + path.string() + "'"});
+    }
+    std::ostringstream oss;
+    oss << in.rdbuf();
+    if (in.bad()) {
+        return std::unexpected(LockError{"E_LOCK_IO", "failed to read '" + path.string() + "'"});
+    }
+    return oss.str();
+}
+
+bool shouldSkipDirName(const std::filesystem::path& name)
+{
+    return name == ".git" || name == ".stria-cache";
+}
+
+std::string formatSourceSpec(const std::filesystem::path& rootDir, const std::filesystem::path& depPath)
+{
+    std::error_code ec;
+    const auto rel = std::filesystem::relative(depPath, rootDir, ec);
+    if (!ec && !rel.empty()) {
+        return "path:" + rel.lexically_normal().generic_string();
+    }
+    return "path:" + depPath.lexically_normal().generic_string();
+}
+
+struct ResolvedDep
+{
+    std::string name;
+    std::filesystem::path dir;
+    std::string source;
+    bool overridden = false;
+};
+
+std::expected<std::vector<ResolvedDep>, LockError>
+collectDependencies(const Manifest& rootManifest,
+                    const std::unordered_map<std::string, std::filesystem::path>& depOverrides)
+{
+    std::vector<ResolvedDep> collected;
+    std::unordered_map<std::string, std::filesystem::path> seenNames;
+    std::unordered_set<std::string> visitedDirs;
+    visitedDirs.insert(canonicalOrSelf(rootManifest.rootDir).string());
+
+    auto visitManifest = [&](auto& self, const Manifest& curManifest) -> std::expected<void, LockError> {
+        for (const auto& dep : curManifest.pathDeps) {
+            std::filesystem::path depDir = dep.path;
+            bool isOverridden = false;
+            if (const auto ovIt = depOverrides.find(dep.alias); ovIt != depOverrides.end()) {
+                depDir = ovIt->second;
+                isOverridden = true;
+            }
+            const auto canonDep = canonicalOrSelf(depDir);
+
+            std::error_code ec;
+            if (!std::filesystem::is_directory(canonDep, ec) || ec) {
+                return std::unexpected(
+                    LockError{"E_LOCK_DEP_MISSING",
+                              "dependency '" + dep.alias + "' directory does not exist: '" + depDir.string() + "'"});
+            }
+
+            const auto existing = seenNames.find(dep.alias);
+            if (existing != seenNames.end()) {
+                if (existing->second != canonDep) {
+                    return std::unexpected(LockError{"E_LOCK_CONFLICT",
+                                                     "conflicting paths for dependency '" + dep.alias + "': '"
+                                                         + existing->second.string() + "' vs '" + canonDep.string()
+                                                         + "'"});
+                }
+                continue;
+            }
+            seenNames.emplace(dep.alias, canonDep);
+
+            ResolvedDep rd;
+            rd.name = dep.alias;
+            rd.dir = canonDep;
+            rd.source = formatSourceSpec(rootManifest.rootDir, canonDep);
+            rd.overridden = isOverridden;
+            collected.push_back(std::move(rd));
+
+            if (!visitedDirs.insert(canonDep.string()).second) {
+                continue;
+            }
+            const auto depManifestPath = canonDep / "stria.toml";
+            std::error_code mfEc;
+            if (std::filesystem::is_regular_file(depManifestPath, mfEc) && !mfEc) {
+                Manifest depManifest;
+                DiagSink depDiags;
+                if (!loadManifest(depManifestPath, depManifest, depDiags)) {
+                    std::string detail = "failed to load dependency manifest '" + depManifestPath.string() + "'";
+                    if (!depDiags.diagnostics().empty()) {
+                        detail += ": " + depDiags.diagnostics().front().message;
+                    }
+                    return std::unexpected(LockError{"E_LOCK_MANIFEST", std::move(detail)});
+                }
+                if (auto sub = self(self, depManifest); !sub) {
+                    return sub;
+                }
+            }
+        }
+        return {};
+    };
+
+    if (auto res = visitManifest(visitManifest, rootManifest); !res) {
+        return std::unexpected(res.error());
+    }
+
+    std::sort(collected.begin(), collected.end(), [](const ResolvedDep& a, const ResolvedDep& b) {
+        if (a.name != b.name) {
+            return a.name < b.name;
+        }
+        return a.source < b.source;
+    });
+    return collected;
+}
+
+} // namespace LockfileDetail
+
+std::string sha256Hex(std::string_view data)
+{
+    LockfileDetail::Sha256 sha;
+    sha.update(data);
+    return sha.finalHex();
+}
+
+std::expected<std::string, LockError> computeDependencyDigest(const std::filesystem::path& depDir)
+{
+    std::error_code ec;
+    const auto canonDir = LockfileDetail::canonicalOrSelf(depDir);
+    if (!std::filesystem::is_directory(canonDir, ec) || ec) {
+        return std::unexpected(
+            LockError{"E_LOCK_DEP_MISSING", "dependency directory does not exist: '" + depDir.string() + "'"});
+    }
+
+    std::vector<std::pair<std::string, std::filesystem::path>> files;
+
+    const auto manifestPath = canonDir / "stria.toml";
+    const auto manifestStat = std::filesystem::symlink_status(manifestPath, ec);
+    if (!ec && !std::filesystem::is_symlink(manifestStat) && std::filesystem::is_regular_file(manifestStat)) {
+        files.emplace_back("stria.toml", manifestPath);
+    }
+
+    std::vector<std::pair<std::string, std::filesystem::path>> striaFiles;
+    std::filesystem::recursive_directory_iterator it(canonDir, std::filesystem::directory_options::none, ec);
+    if (ec) {
+        return std::unexpected(
+            LockError{"E_LOCK_IO", "failed to scan dependency directory '" + canonDir.string() + "': " + ec.message()});
+    }
+    const std::filesystem::recursive_directory_iterator end;
+    while (it != end) {
+        const auto& entry = *it;
+        std::error_code entryEc;
+        if (entry.is_symlink(entryEc) || entryEc) {
+            it.disable_recursion_pending();
+        } else if (entry.is_directory(entryEc) && !entryEc) {
+            if (LockfileDetail::shouldSkipDirName(entry.path().filename())) {
+                it.disable_recursion_pending();
+            }
+        } else if (entry.is_regular_file(entryEc) && !entryEc && entry.path().extension() == ".stria") {
+            const auto rel = entry.path().lexically_relative(canonDir);
+            if (!rel.empty()) {
+                striaFiles.emplace_back(rel.lexically_normal().generic_string(), entry.path());
+            }
+        }
+        it.increment(ec);
+        if (ec) {
+            return std::unexpected(LockError{
+                "E_LOCK_IO", "failed scanning dependency directory '" + canonDir.string() + "': " + ec.message()});
+        }
+    }
+
+    std::sort(striaFiles.begin(), striaFiles.end(), [](const auto& a, const auto& b) {
+        return a.first < b.first;
+    });
+    for (auto& item : striaFiles) {
+        files.push_back(std::move(item));
+    }
+
+    LockfileDetail::Sha256 sha;
+    static constexpr char kDomain[] = "stria-lock-v1\0";
+    sha.update(std::string_view(kDomain, sizeof(kDomain) - 1U));
+    sha.updateU64(static_cast<uint64_t>(files.size()));
+
+    for (const auto& [relPath, absPath] : files) {
+        auto content = LockfileDetail::readBytes(absPath);
+        if (!content) {
+            return std::unexpected(content.error());
+        }
+        sha.updateU64(static_cast<uint64_t>(relPath.size()));
+        sha.update(relPath);
+        sha.updateU64(static_cast<uint64_t>(content->size()));
+        sha.update(*content);
+    }
+
+    return "sha256:" + sha.finalHex();
+}
+
+std::expected<Lockfile, LockError> buildLockfile(const Manifest& manifest)
+{
+    auto deps = LockfileDetail::collectDependencies(manifest, {});
+    if (!deps) {
+        return std::unexpected(deps.error());
+    }
+
+    Lockfile lock;
+    lock.version = 1;
+    lock.packages.reserve(deps->size());
+    for (const auto& dep : *deps) {
+        auto digest = computeDependencyDigest(dep.dir);
+        if (!digest) {
+            return std::unexpected(digest.error());
+        }
+        lock.packages.push_back(LockPackage{dep.name, dep.source, std::move(*digest)});
+    }
+    return lock;
+}
+
+std::string formatLockfile(const Lockfile& lockfile)
+{
+    std::vector<LockPackage> sorted = lockfile.packages;
+    std::sort(sorted.begin(), sorted.end(), [](const LockPackage& a, const LockPackage& b) {
+        if (a.name != b.name) {
+            return a.name < b.name;
+        }
+        if (a.source != b.source) {
+            return a.source < b.source;
+        }
+        return a.digest < b.digest;
+    });
+
+    std::ostringstream oss;
+    oss << "# Generated by stria lock. Do not edit by hand.\n";
+    oss << "version = " << lockfile.version << '\n';
+    for (const auto& pkg : sorted) {
+        oss << "\n[[package]]\n";
+        oss << "name = " << LockfileDetail::escapeTomlString(pkg.name) << '\n';
+        oss << "source = " << LockfileDetail::escapeTomlString(pkg.source) << '\n';
+        oss << "digest = " << LockfileDetail::escapeTomlString(pkg.digest) << '\n';
+    }
+    return oss.str();
+}
+
+std::expected<Lockfile, LockError> parseLockfile(std::string_view text, std::string_view displayPath)
+{
+    Lockfile out;
+    out.version = 0;
+
+    bool inPackage = false;
+    bool sawVersion = false;
+    bool hasPkgName = false;
+    bool hasPkgSource = false;
+    bool hasPkgDigest = false;
+    uint32_t lineNo = 0;
+    size_t pos = 0;
+
+    while (pos <= text.size()) {
+        size_t nl = text.find('\n', pos);
+        if (nl == std::string_view::npos) {
+            nl = text.size();
+        }
+        std::string_view rawLine = text.substr(pos, nl - pos);
+        if (!rawLine.empty() && rawLine.back() == '\r') {
+            rawLine.remove_suffix(1);
+        }
+        ++lineNo;
+
+        const std::string stripped = LockfileDetail::stripTomlComment(rawLine);
+        const std::string_view line = LockfileDetail::trimView(stripped);
+        if (!line.empty()) {
+            if (line == "[[package]]") {
+                inPackage = true;
+                hasPkgName = false;
+                hasPkgSource = false;
+                hasPkgDigest = false;
+                out.packages.emplace_back();
+            } else if (line.starts_with('[') && line.ends_with(']')) {
+                return std::unexpected(LockError{"E_LOCK_PARSE",
+                                                 std::string(displayPath) + ":" + std::to_string(lineNo)
+                                                     + ": unexpected table header '" + std::string(line) + "'"});
+            } else {
+                const size_t eq = line.find('=');
+                if (eq == std::string_view::npos) {
+                    return std::unexpected(LockError{"E_LOCK_PARSE",
+                                                     std::string(displayPath) + ":" + std::to_string(lineNo)
+                                                         + ": expected 'key = value' in stria.lock"});
+                }
+                const std::string_view key = LockfileDetail::trimView(line.substr(0, eq));
+                const std::string_view val = LockfileDetail::trimView(line.substr(eq + 1U));
+
+                if (!inPackage) {
+                    if (key == "version") {
+                        if (sawVersion) {
+                            return std::unexpected(LockError{"E_LOCK_PARSE",
+                                                             std::string(displayPath) + ":" + std::to_string(lineNo)
+                                                                 + ": duplicate 'version' key in stria.lock"});
+                        }
+                        uint32_t v = 0;
+                        const auto [ptr, ec] = std::from_chars(val.data(), val.data() + val.size(), v);
+                        if (ec != std::errc{} || ptr != val.data() + val.size() || v != 1U) {
+                            return std::unexpected(LockError{"E_LOCK_PARSE",
+                                                             std::string(displayPath) + ":" + std::to_string(lineNo)
+                                                                 + ": unsupported stria.lock version (expected 1)"});
+                        }
+                        out.version = v;
+                        sawVersion = true;
+                    } else {
+                        return std::unexpected(LockError{"E_LOCK_PARSE",
+                                                         std::string(displayPath) + ":" + std::to_string(lineNo)
+                                                             + ": unknown top-level key '" + std::string(key) + "'"});
+                    }
+                } else {
+                    auto& pkg = out.packages.back();
+                    std::string parsedStr;
+                    if (key == "name") {
+                        if (hasPkgName) {
+                            return std::unexpected(LockError{"E_LOCK_PARSE",
+                                                             std::string(displayPath) + ":" + std::to_string(lineNo)
+                                                                 + ": duplicate package.name"});
+                        }
+                        if (!LockfileDetail::parseTomlString(val, parsedStr) || parsedStr.empty()) {
+                            return std::unexpected(LockError{"E_LOCK_PARSE",
+                                                             std::string(displayPath) + ":" + std::to_string(lineNo)
+                                                                 + ": invalid package.name"});
+                        }
+                        pkg.name = std::move(parsedStr);
+                        hasPkgName = true;
+                    } else if (key == "source") {
+                        if (hasPkgSource) {
+                            return std::unexpected(LockError{"E_LOCK_PARSE",
+                                                             std::string(displayPath) + ":" + std::to_string(lineNo)
+                                                                 + ": duplicate package.source"});
+                        }
+                        if (!LockfileDetail::parseTomlString(val, parsedStr) || parsedStr.empty()) {
+                            return std::unexpected(LockError{"E_LOCK_PARSE",
+                                                             std::string(displayPath) + ":" + std::to_string(lineNo)
+                                                                 + ": invalid package.source"});
+                        }
+                        pkg.source = std::move(parsedStr);
+                        hasPkgSource = true;
+                    } else if (key == "digest") {
+                        if (hasPkgDigest) {
+                            return std::unexpected(LockError{"E_LOCK_PARSE",
+                                                             std::string(displayPath) + ":" + std::to_string(lineNo)
+                                                                 + ": duplicate package.digest"});
+                        }
+                        if (!LockfileDetail::parseTomlString(val, parsedStr)
+                            || !LockfileDetail::isValidSha256Digest(parsedStr)) {
+                            return std::unexpected(
+                                LockError{"E_LOCK_PARSE",
+                                          std::string(displayPath) + ":" + std::to_string(lineNo)
+                                              + ": invalid package.digest (expected sha256:<64 lowercase hex>)"});
+                        }
+                        pkg.digest = std::move(parsedStr);
+                        hasPkgDigest = true;
+                    } else {
+                        return std::unexpected(LockError{"E_LOCK_PARSE",
+                                                         std::string(displayPath) + ":" + std::to_string(lineNo)
+                                                             + ": unknown package key '" + std::string(key) + "'"});
+                    }
+                }
+            }
+        }
+
+        if (nl >= text.size()) {
+            break;
+        }
+        pos = nl + 1U;
+    }
+
+    if (!sawVersion || out.version != 1U) {
+        return std::unexpected(
+            LockError{"E_LOCK_PARSE", std::string(displayPath) + ": missing 'version = 1' header in stria.lock"});
+    }
+
+    std::unordered_set<std::string> seenNames;
+    for (const auto& pkg : out.packages) {
+        if (pkg.name.empty() || pkg.source.empty() || pkg.digest.empty()) {
+            return std::unexpected(
+                LockError{"E_LOCK_PARSE",
+                          std::string(displayPath) + ": incomplete [[package]] entry (requires name, source, digest)"});
+        }
+        if (!seenNames.insert(pkg.name).second) {
+            return std::unexpected(
+                LockError{"E_LOCK_PARSE", std::string(displayPath) + ": duplicate package '" + pkg.name + "'"});
+        }
+    }
+
+    return out;
+}
+
+std::expected<Lockfile, LockError> loadLockfile(const std::filesystem::path& path)
+{
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(path, ec) || ec) {
+        return std::unexpected(LockError{
+            "E_LOCK_MISSING", "lockfile '" + path.string() + "' does not exist (run 'stria lock' to generate it)"});
+    }
+    auto text = LockfileDetail::readBytes(path);
+    if (!text) {
+        return std::unexpected(text.error());
+    }
+    return parseLockfile(*text, path.string());
+}
+
+std::expected<void, LockError> writeLockfileAtomic(const std::filesystem::path& path, const Lockfile& lockfile)
+{
+    if (path.has_parent_path()) {
+        std::error_code ec;
+        std::filesystem::create_directories(path.parent_path(), ec);
+        if (ec) {
+            return std::unexpected(LockError{
+                "E_LOCK_IO", "failed to create directory '" + path.parent_path().string() + "': " + ec.message()});
+        }
+    }
+
+    const std::string content = formatLockfile(lockfile);
+    std::error_code statEc;
+    const auto existingStatus = std::filesystem::status(path, statEc);
+    const bool preservePerms = (!statEc && std::filesystem::is_regular_file(existingStatus));
+
+    static std::atomic<uint64_t> s_lockTmpSeq{0};
+    std::filesystem::path tmpPath;
+
+    auto removeTemp = [&]() {
+        if (!tmpPath.empty()) {
+            std::error_code rmEc;
+            std::filesystem::remove(tmpPath, rmEc);
+        }
+    };
+
+#if defined(__unix__) || defined(__APPLE__)
+    {
+        std::random_device rd;
+        int fd = -1;
+        for (int attempt = 0; attempt < 32; ++attempt) {
+            const uint64_t seq = s_lockTmpSeq.fetch_add(1U, std::memory_order_relaxed);
+            const uint32_t rnd = rd();
+            tmpPath = std::filesystem::path(path.string() + ".tmp." + std::to_string(static_cast<long>(::getpid()))
+                                            + "." + std::to_string(seq) + "." + std::to_string(rnd));
+            fd = ::open(tmpPath.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0666);
+            if (fd >= 0) {
+                break;
+            }
+            if (errno != EEXIST) {
+                return std::unexpected(
+                    LockError{"E_LOCK_IO", "failed to create temporary lockfile for '" + path.string() + "'"});
+            }
+        }
+        if (fd < 0) {
+            return std::unexpected(
+                LockError{"E_LOCK_IO", "failed to allocate unique temporary lockfile for '" + path.string() + "'"});
+        }
+        size_t written = 0;
+        while (written < content.size()) {
+            const ssize_t n = ::write(fd, content.data() + written, content.size() - written);
+            if (n < 0) {
+                if (errno == EINTR) {
+                    continue;
+                }
+                ::close(fd);
+                removeTemp();
+                return std::unexpected(LockError{"E_LOCK_IO", "failed to write lockfile '" + path.string() + "'"});
+            }
+            written += static_cast<size_t>(n);
+        }
+        if (::close(fd) != 0) {
+            removeTemp();
+            return std::unexpected(LockError{"E_LOCK_IO", "failed to close lockfile '" + path.string() + "'"});
+        }
+    }
+#else
+    {
+        const uint64_t seq = s_lockTmpSeq.fetch_add(1U, std::memory_order_relaxed);
+        tmpPath = std::filesystem::path(path.string() + ".tmp." + std::to_string(seq));
+        std::ofstream out(tmpPath, std::ios::binary | std::ios::trunc);
+        if (!out.good()) {
+            return std::unexpected(
+                LockError{"E_LOCK_IO", "failed to create temporary lockfile for '" + path.string() + "'"});
+        }
+        out.write(content.data(), static_cast<std::streamsize>(content.size()));
+        out.flush();
+        if (!out.good()) {
+            out.close();
+            removeTemp();
+            return std::unexpected(LockError{"E_LOCK_IO", "failed to write lockfile '" + path.string() + "'"});
+        }
+        out.close();
+        if (out.fail()) {
+            removeTemp();
+            return std::unexpected(LockError{"E_LOCK_IO", "failed to close lockfile '" + path.string() + "'"});
+        }
+    }
+#endif
+
+    if (preservePerms) {
+        std::error_code permEc;
+        std::filesystem::permissions(tmpPath, existingStatus.permissions(), std::filesystem::perm_options::replace,
+                                     permEc);
+    }
+
+    std::error_code renEc;
+    std::filesystem::rename(tmpPath, path, renEc);
+    if (renEc) {
+        removeTemp();
+        return std::unexpected(LockError{
+            "E_LOCK_IO", "failed to rename temporary lockfile to '" + path.string() + "': " + renEc.message()});
+    }
+    return {};
+}
+
+std::expected<void, LockError>
+verifyLockfileOffline(const Manifest& manifest,
+                      const std::unordered_map<std::string, std::filesystem::path>& depOverrides)
+{
+    const auto lockPath = manifest.rootDir / "stria.lock";
+    auto lock = loadLockfile(lockPath);
+    if (!lock) {
+        return std::unexpected(lock.error());
+    }
+
+    auto deps = LockfileDetail::collectDependencies(manifest, depOverrides);
+    if (!deps) {
+        return std::unexpected(deps.error());
+    }
+
+    std::unordered_map<std::string, const LockPackage*> lockedByName;
+    lockedByName.reserve(lock->packages.size());
+    for (const auto& pkg : lock->packages) {
+        lockedByName.emplace(pkg.name, &pkg);
+    }
+
+    std::unordered_set<std::string> declaredNames;
+    declaredNames.reserve(deps->size());
+    for (const auto& dep : *deps) {
+        declaredNames.insert(dep.name);
+        if (dep.overridden) {
+            continue;
+        }
+        const auto it = lockedByName.find(dep.name);
+        if (it == lockedByName.end()) {
+            return std::unexpected(LockError{"E_LOCK_UNRECORDED_DEP",
+                                             "dependency '" + dep.name
+                                                 + "' is declared in stria.toml but missing from '" + lockPath.string()
+                                                 + "' (run 'stria lock' to update)"});
+        }
+        if (it->second->source != dep.source) {
+            return std::unexpected(LockError{"E_LOCK_SOURCE_MISMATCH",
+                                             "dependency '" + dep.name + "' source mismatch against '"
+                                                 + lockPath.string() + "' (expected '" + it->second->source + "', got '"
+                                                 + dep.source + "')"});
+        }
+        auto actualDigest = computeDependencyDigest(dep.dir);
+        if (!actualDigest) {
+            return std::unexpected(actualDigest.error());
+        }
+        if (*actualDigest != it->second->digest) {
+            return std::unexpected(LockError{"E_LOCK_DIGEST_MISMATCH",
+                                             "dependency '" + dep.name + "' digest mismatch against '"
+                                                 + lockPath.string() + "' (expected " + it->second->digest + ", got "
+                                                 + *actualDigest + ")"});
+        }
+    }
+
+    if (depOverrides.empty()) {
+        for (const auto& pkg : lock->packages) {
+            if (!declaredNames.contains(pkg.name)) {
+                return std::unexpected(LockError{"E_LOCK_STALE_DEP",
+                                                 "package '" + pkg.name + "' in '" + lockPath.string()
+                                                     + "' is not declared in stria.toml (run 'stria lock' to update)"});
+            }
+        }
+    }
+
+    return {};
+}
+
+std::expected<std::pair<std::string, std::filesystem::path>, LockError> parseDepOverrideArg(std::string_view arg)
+{
+    const size_t eq = arg.find('=');
+    if (eq == std::string_view::npos) {
+        return std::unexpected(
+            LockError{"E_CLI_INVALID_OVERRIDE",
+                      "invalid '--override' value '" + std::string(arg) + "' (expected '<name>=<path>')"});
+    }
+    const std::string_view name = arg.substr(0, eq);
+    const std::string_view pathStr = arg.substr(eq + 1U);
+    if (name.empty()) {
+        return std::unexpected(
+            LockError{"E_CLI_INVALID_OVERRIDE",
+                      "invalid '--override' value '" + std::string(arg) + "': dependency name must not be empty"});
+    }
+    if (name.find('/') != std::string_view::npos || name.find('\\') != std::string_view::npos
+        || name.find('\0') != std::string_view::npos) {
+        return std::unexpected(
+            LockError{"E_CLI_INVALID_OVERRIDE", "invalid '--override' dependency name '" + std::string(name) + "'"});
+    }
+    if (pathStr.empty() || pathStr.find('\0') != std::string_view::npos) {
+        return std::unexpected(
+            LockError{"E_CLI_INVALID_OVERRIDE",
+                      "invalid '--override' value '" + std::string(arg) + "': override path must not be empty"});
+    }
+    std::filesystem::path dirPath(pathStr);
+    std::error_code ec;
+    if (!std::filesystem::is_directory(dirPath, ec) || ec) {
+        return std::unexpected(LockError{"E_CLI_INVALID_OVERRIDE",
+                                         "override path for dependency '" + std::string(name)
+                                             + "' is not an existing directory: '" + std::string(pathStr) + "'"});
+    }
+    const auto canon = LockfileDetail::canonicalOrSelf(dirPath);
+    return std::make_pair(std::string(name), canon);
+}
+
+} // namespace Stria
