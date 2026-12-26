@@ -4,6 +4,7 @@
 #include "Sema.h"
 
 #include "CIndex.h"
+#include "CacheDir.h"
 #include "Manifest.h"
 
 #include <algorithm>
@@ -16316,9 +16317,9 @@ private:
         req.lang = isCpp ? CIndexLang::Cpp : CIndexLang::C;
         req.headerName = headerName;
         if (!lm.packageRoot.empty()) {
-            req.cacheDir = lm.packageRoot / ".stria-cache";
+            req.cacheDir = resolveProjectCacheDir(lm.packageRoot) / "cidx";
         } else if (!lm.filePath.empty()) {
-            req.cacheDir = lm.filePath.parent_path() / ".stria-cache";
+            req.cacheDir = resolveProjectCacheDir(lm.filePath.parent_path()) / "cidx";
         }
 
         auto addIncDir = [&](const std::filesystem::path& p, bool checkUnderRoot) {

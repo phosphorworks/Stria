@@ -1,0 +1,88 @@
+---
+name: stria
+description: "Write, check, format, lint, test, and build Stria programs and libraries. Covers CLI commands, ownership and borrowing, capabilities, Table and Id, compute kernels, C and C++ interop, and C library emission. Use when: stria, .stria, stria.toml, cimport, cppimport, overlay, @kernel."
+---
+
+<!-- SPDX-FileCopyrightText: 2026 Phosphor Works Team -->
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+
+# Stria language and CLI guide
+
+This skill summarizes the Stria CLI, language semantics, interop rules, and library emission workflow. Refer to
+`docs/SPEC.llm.md` for the complete language grammar and edge cases.
+
+## CLI commands
+
+| Command | Purpose |
+| --- | --- |
+| `stria check [--incremental] [--cache-dir <dir>] [--json] <target>...` | Type-check and borrow-check files or projects. `--incremental` skips unchanged clean modules. |
+| `stria build <target> [-o <out>] [--emit exe\|staticlib\|cdylib] [--emit-header <out.h>] [--cc <cc>] [--cache-dir <dir>] [--keep-c]` | Compile a program or C-ABI library through C11 and a host C or C++ compiler. |
+| `stria run <target> [--cc <cc>] [--cache-dir <dir>] [-- <args>...]` | Compile and execute a program with optional runtime arguments. |
+| `stria test <target> [--filter <substr>] [--list] [--failed] [--slowest <N>] [--seed <u64>] [--seeds <N>] [--fuzz <N>] [--replay <last\|seed\|path>] [--cache-dir <dir>] [--no-tests=error\|ok\|warn] [--cc <cc>] [--json]` | Discover and execute `test` blocks with deterministic seeds, timing summaries, and failure replay. |
+| `stria emit-c <target> [-o <out.c>] [--lib] [--emit-header <out.h>]` | Emit standalone ISO C11 source and an optional C and C++23 library header. |
+| `stria_selfhost build-native <target> -o <out_exe>` | Compile directly to a native x86-64 ELF64 executable using the self-hosted compiler. |
+| `stria new <dir> [--lib] [--name <pkg>]` | Create a new executable or library package with `stria.toml`, source entry, and `.gitignore`. |
+| `stria fmt [--check] <file.stria \| dir>...` | Format Stria sources to 4-space LF style. `--check` exits 1 when any file differs. |
+| `stria lint [--fix] [--dry-run] [--json] <file.stria \| dir>...` | Run static lint checks. `--dry-run` previews diagnostics without writing files, and `--fix` applies safe edits. |
+| `stria query <symbols\|type\|layout\|cap-trace\|ir\|c\|cpp> ... [--json]` | Inspect compiled symbols, types, layouts, capability call graphs, IR, and C or C++ headers. |
+| `stria mcp` | Start the JSON-RPC MCP server on standard input and output. |
+
+Cache files stay out of source trees. Stria stores caches in `$XDG_CACHE_HOME/stria/<project-hash>`, falls back to
+`$HOME/.cache/stria/<project-hash>`, and accepts `--cache-dir` or `STRIA_CACHE_DIR` overrides. Use `std/testing/prop`
+for seeded property testing and deterministic counterexample shrinking.
+
+## Ownership and borrowing
+
+Stria enforces memory safety at compile time with no garbage collector and no lifetime parameters.
+
+- Use `in` (the default parameter mode) for shared read-only borrows.
+- Use `inout` for exclusive mutable borrows on `var` or `inout` places. Write `inout x` at call sites.
+- Use `move` to transfer ownership of an `Affine` or `linear` value. Write `move x` for named places.
+- Use `view [T]` and `view mut [T]` for non-escaping slice borrows. Narrow returned views with `-> view(param) [T]`.
+- Keep calls uniform. Stria has no value dot-methods, so call `Vec.push(inout xs, v)` instead of `xs.push(v)`.
+- Use `Type.{ field: val }` for struct literals and `fn_name.[T](args)` for explicit generic arguments.
+
+## Capabilities
+
+Functions declare side effects in a `needs` clause and checked errors in a `fails` clause.
+
+- `needs Alloc` grants heap allocation for `Vec`, `String`, and `Table`.
+- `needs Scratch` grants scoped arena allocation for `TempVec` and `TempStr` inside `with Scratch = inout arena { ... }`.
+- `needs Ffi` marks raw C and C++ calls. Discharge `Ffi` inside `trust("reason") { ... }` within modules listed in `ffi_modules`.
+- `needs Tasks`, `Threads`, `Clock`, and `Rng` grant structured concurrency, OS threads, time queries, and random numbers.
+- Bind custom or deterministic handlers lexically with `with Clock = ..., Rng = ... { ... }`.
+
+## Tables and generational handles
+
+Define Structure-of-Arrays storage with `table` and reference rows with 64-bit `Id[T]` handles.
+
+- Hot columns stay 64-byte aligned, and `cold` fields live in a separate slab.
+- Call `Table.insert`, `Table.remove`, `Table.get`, and `Table.is_alive` to manage rows safely.
+- Stale `Id[T]` handles return `.None` after removal or slot reuse.
+- Project disjoint columns (`in t.col.vel`, `inout t.col.pos`) inside `Table.each` and `Table.par_each` for alias-free iteration.
+
+## Compute kernels
+
+Mark data-parallel GPU and CPU compute functions with `@kernel`.
+
+- Annotate storage structs with `@flat @zero_pad @layout(std430)` and use GPU-legal `ZeroValid` types.
+- Use wrapping or saturating integer operators (`+%`, `-%`, `*%`, `+|`, `-|`) inside `@kernel` bodies.
+- Run kernels deterministically on the CPU with `Kernel.dispatch_cpu` for tests and reference checks.
+- Retrieve embedded SPIR-V words with `Kernel.spirv(kernel_fn)` and push constant layouts with `Kernel.Push[kernel_fn]`.
+
+## C and C++ interop
+
+Confine foreign code to modules listed under `ffi_modules` in `stria.toml`.
+
+1. Declare C or C++ headers and C sources in `[[c_headers]]`, `[[cpp_headers]]`, or `[[c_sources]]` in `stria.toml`.
+2. Import headers inside an allowed module with `cimport "header.h" as c` or `cppimport "header.hpp" as cpp`.
+3. Write safe wrappers with `overlay c "header.h" { ... }` or `overlay cpp "header.hpp" { ... }`.
+4. Query indexed foreign declarations with `stria query c <path>` and `stria query cpp <path>`.
+
+## Library emission
+
+Export public C-ABI functions, types, and constants from a Stria library module for C and C++ callers.
+
+- Build a static archive and header with `stria build <target> --emit staticlib --emit-header <out.h> -o <libfoo.a>`.
+- Build a shared library and header with `stria build <target> --emit cdylib --emit-header <out.h> -o <libfoo.so>`.
+- Emit C source and header without linking with `stria emit-c <target> --lib --emit-header <out.h> -o <out.c>`.

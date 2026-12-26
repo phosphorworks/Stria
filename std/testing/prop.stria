@@ -1,0 +1,550 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+module std/testing/prop
+
+@flat
+pub struct PropRng {
+    state: u64,
+}
+
+@flat
+pub struct PropResult {
+    passed: bool,
+    seed: u64,
+    cases_run: u32,
+    shrinks: u32,
+    failed_i64: i64,
+    failed_u64: u64,
+}
+
+pub fn rng_new(seed: u64) -> PropRng {
+    PropRng.{ state: seed }
+}
+
+pub fn next_u64(inout rng: PropRng) -> u64 {
+    rng.state = rng.state +% 0x9e3779b97f4a7c15u64
+    var z = rng.state
+    z = (z ^ (z >> 30u32)) *% 0xbf58476d1ce4e5b9u64
+    z = (z ^ (z >> 27u32)) *% 0x94d049bb133111ebu64
+    z ^ (z >> 31u32)
+}
+
+pub fn next_i64(inout rng: PropRng) -> i64 {
+    bitcast.[i64](next_u64(inout rng))
+}
+
+pub fn range_u64(inout rng: PropRng, lo: u64, hi: u64) -> u64 {
+    assert(lo <= hi)
+    let span = hi -% lo
+    if span == 18446744073709551615u64 {
+        return next_u64(inout rng)
+    }
+    let width = span +% 1u64
+    lo +% (next_u64(inout rng) % width)
+}
+
+pub fn range_i64(inout rng: PropRng, lo: i64, hi: i64) -> i64 {
+    assert(lo <= hi)
+    let lo_u = u64.trunc(lo)
+    let hi_u = u64.trunc(hi)
+    let span = hi_u -% lo_u
+    if span == 18446744073709551615u64 {
+        return next_i64(inout rng)
+    }
+    let width = span +% 1u64
+    let offset = next_u64(inout rng) % width
+    bitcast.[i64](lo_u +% offset)
+}
+
+pub fn next_bool(inout rng: PropRng) -> bool {
+    (next_u64(inout rng) & 1u64) != 0u64
+}
+
+pub fn gen_ascii_string(inout rng: PropRng, max_len: usize) -> String needs Alloc {
+    let alphabet: Str = " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~"
+    let alpha_len = u64.from(Slice.len(alphabet))
+    if max_len == 0usize {
+        return String.new()
+    }
+    let len = usize.trunc(range_u64(inout rng, 0u64, u64.from(max_len)))
+    var out = String.with_capacity(len)
+    for _ in 0usize..len {
+        let idx = usize.trunc(next_u64(inout rng) % alpha_len)
+        String.push_str(inout out, Slice.sub(alphabet, idx, idx + 1usize))
+    }
+    move out
+}
+
+pub fn shrink_u64_toward_zero(v: u64) -> Vec[u64] needs Alloc {
+    var out = Vec.[u64].new()
+    if v == 0u64 {
+        return move out
+    }
+    Vec.push(inout out, 0u64)
+    var last: u64 = 0u64
+    var step: u64 = v / 2u64
+    loop {
+        if step == 0u64 {
+            break
+        }
+        let cand = v - step
+        if (cand > last) and (cand < v) {
+            Vec.push(inout out, cand)
+            last = cand
+        }
+        step = step / 2u64
+    }
+    if (v > 1u64) and ((v - 1u64) > last) {
+        Vec.push(inout out, v - 1u64)
+    }
+    move out
+}
+
+pub fn shrink_i64_toward_zero(v: i64) -> Vec[i64] needs Alloc {
+    var out = Vec.[i64].new()
+    if v == 0i64 {
+        return move out
+    }
+    Vec.push(inout out, 0i64)
+    if v > 0i64 {
+        var last: i64 = 0i64
+        var step: i64 = v / 2i64
+        loop {
+            if step == 0i64 {
+                break
+            }
+            let cand = v - step
+            if (cand > last) and (cand < v) {
+                Vec.push(inout out, cand)
+                last = cand
+            }
+            step = step / 2i64
+        }
+        if (v > 1i64) and ((v - 1i64) > last) {
+            Vec.push(inout out, v - 1i64)
+        }
+        return move out
+    }
+    // Negative values try positive magnitude first when representable, then halve toward zero.
+    let min_i64: i64 = -9223372036854775808i64
+    if v != min_i64 {
+        Vec.push(inout out, -v)
+    }
+    let mag: u64 = 0u64 -% u64.trunc(v)
+    var last_mag: u64 = 0u64
+    var step: u64 = mag / 2u64
+    loop {
+        if step == 0u64 {
+            break
+        }
+        let cand_mag = mag -% step
+        if (cand_mag > last_mag) and (cand_mag < mag) {
+            let cand = bitcast.[i64](0u64 -% cand_mag)
+            Vec.push(inout out, cand)
+            last_mag = cand_mag
+        }
+        step = step / 2u64
+    }
+    if (mag > 1u64) and ((mag -% 1u64) > last_mag) {
+        let cand = bitcast.[i64](0u64 -% (mag -% 1u64))
+        Vec.push(inout out, cand)
+    }
+    move out
+}
+
+fn clone_bytes(src: view [u8]) -> Vec[u8] needs Alloc {
+    let n = Slice.len(src)
+    var out = Vec.[u8].with_capacity(n)
+    for i in 0usize..n {
+        Vec.push(inout out, src[i])
+    }
+    move out
+}
+
+fn clone_sub_bytes(src: view [u8], start: usize, end: usize) -> Vec[u8] needs Alloc {
+    var out = Vec.[u8].with_capacity(end - start)
+    for i in start..end {
+        Vec.push(inout out, src[i])
+    }
+    move out
+}
+
+fn clone_without_index(src: view [u8], skip: usize) -> Vec[u8] needs Alloc {
+    let n = Slice.len(src)
+    var out = Vec.[u8].with_capacity(n - 1usize)
+    for i in 0usize..n {
+        if i != skip {
+            Vec.push(inout out, src[i])
+        }
+    }
+    move out
+}
+
+pub fn shrink_bytes_candidates(src: view [u8]) -> Vec[Vec[u8]] needs Alloc {
+    var out = Vec.[Vec[u8]].new()
+    let n = Slice.len(src)
+    if n == 0usize {
+        return move out
+    }
+    // 1. Try empty slice first.
+    Vec.push(inout out, Vec.[u8].new())
+
+    // 2. Try halving the byte sequence.
+    if n > 1usize {
+        let half = n / 2usize
+        if half > 0usize {
+            Vec.push(inout out, clone_sub_bytes(src, 0usize, half))
+            Vec.push(inout out, clone_sub_bytes(src, half, n))
+        }
+        // Try dropping individual bytes for small and medium inputs.
+        let remove_limit = if n < 32usize { n } else { 32usize }
+        for i in 0usize..remove_limit {
+            Vec.push(inout out, clone_without_index(src, i))
+        }
+    }
+
+    // 3. Try shrinking individual byte values toward 0.
+    let elem_limit = if n < 64usize { n } else { 64usize }
+    for i in 0usize..elem_limit {
+        let b = src[i]
+        if b > 0u8 {
+            var z = clone_bytes(src)
+            z[i] = 0u8
+            Vec.push(inout out, move z)
+            let half_b = b / 2u8
+            if half_b > 0u8 {
+                var h = clone_bytes(src)
+                h[i] = half_b
+                Vec.push(inout out, move h)
+            }
+            if b > 1u8 {
+                let prev_b = b - 1u8
+                if prev_b != half_b {
+                    var p = clone_bytes(src)
+                    p[i] = prev_b
+                    Vec.push(inout out, move p)
+                }
+            }
+        }
+    }
+    move out
+}
+
+pub fn check_i64(
+    seed: u64,
+    cases: u32,
+    lo: i64,
+    hi: i64,
+    prop: fn(i64) -> bool,
+) -> PropResult needs Alloc {
+    assert(lo <= hi)
+    var rng = rng_new(seed)
+    var case_idx: u32 = 0u32
+    loop {
+        if case_idx >= cases {
+            break
+        }
+        let val = range_i64(inout rng, lo, hi)
+        if !prop(val) {
+            var best = val
+            var shrinks: u32 = 0u32
+            loop {
+                if shrinks >= 256u32 {
+                    break
+                }
+                let cands = shrink_i64_toward_zero(best)
+                let cand_len = Vec.len(cands)
+                var improved = false
+                for i in 0usize..cand_len {
+                    let c = cands[i]
+                    if (c >= lo) and (c <= hi) and (!prop(c)) {
+                        best = c
+                        shrinks = shrinks + 1u32
+                        improved = true
+                        break
+                    }
+                }
+                if !improved {
+                    break
+                }
+            }
+            return PropResult.{
+                passed: false,
+                seed: seed,
+                cases_run: case_idx + 1u32,
+                shrinks: shrinks,
+                failed_i64: best,
+                failed_u64: 0u64,
+            }
+        }
+        case_idx = case_idx + 1u32
+    }
+    PropResult.{
+        passed: true,
+        seed: seed,
+        cases_run: cases,
+        shrinks: 0u32,
+        failed_i64: 0i64,
+        failed_u64: 0u64,
+    }
+}
+
+pub fn check_u64(
+    seed: u64,
+    cases: u32,
+    lo: u64,
+    hi: u64,
+    prop: fn(u64) -> bool,
+) -> PropResult needs Alloc {
+    assert(lo <= hi)
+    var rng = rng_new(seed)
+    var case_idx: u32 = 0u32
+    loop {
+        if case_idx >= cases {
+            break
+        }
+        let val = range_u64(inout rng, lo, hi)
+        if !prop(val) {
+            var best = val
+            var shrinks: u32 = 0u32
+            loop {
+                if shrinks >= 256u32 {
+                    break
+                }
+                let cands = shrink_u64_toward_zero(best)
+                let cand_len = Vec.len(cands)
+                var improved = false
+                for i in 0usize..cand_len {
+                    let c = cands[i]
+                    if (c >= lo) and (c <= hi) and (!prop(c)) {
+                        best = c
+                        shrinks = shrinks + 1u32
+                        improved = true
+                        break
+                    }
+                }
+                if !improved {
+                    break
+                }
+            }
+            return PropResult.{
+                passed: false,
+                seed: seed,
+                cases_run: case_idx + 1u32,
+                shrinks: shrinks,
+                failed_i64: 0i64,
+                failed_u64: best,
+            }
+        }
+        case_idx = case_idx + 1u32
+    }
+    PropResult.{
+        passed: true,
+        seed: seed,
+        cases_run: cases,
+        shrinks: 0u32,
+        failed_i64: 0i64,
+        failed_u64: 0u64,
+    }
+}
+
+pub fn check_bytes_capture(
+    seed: u64,
+    cases: u32,
+    max_len: usize,
+    prop: fn(view [u8]) -> bool,
+    inout counterexample: Vec[u8],
+) -> PropResult needs Alloc {
+    Vec.clear(inout counterexample)
+    var rng = rng_new(seed)
+    var case_idx: u32 = 0u32
+    loop {
+        if case_idx >= cases {
+            break
+        }
+        let len = if max_len == 0usize {
+            0usize
+        } else {
+            usize.trunc(range_u64(inout rng, 0u64, u64.from(max_len)))
+        }
+        var sample = Vec.[u8].with_capacity(len)
+        for _ in 0usize..len {
+            Vec.push(inout sample, u8.trunc(next_u64(inout rng) & 255u64))
+        }
+        if !prop(Vec.as_slice(sample)) {
+            var best = move sample
+            var shrinks: u32 = 0u32
+            loop {
+                if shrinks >= 256u32 {
+                    break
+                }
+                let cands = shrink_bytes_candidates(Vec.as_slice(best))
+                let cand_len = Vec.len(cands)
+                var improved = false
+                for i in 0usize..cand_len {
+                    let cand_slice = Vec.as_slice(cands[i])
+                    if !prop(cand_slice) {
+                        best = clone_bytes(cand_slice)
+                        shrinks = shrinks + 1u32
+                        improved = true
+                        break
+                    }
+                }
+                if !improved {
+                    break
+                }
+            }
+            let best_len = Vec.len(best)
+            let first_byte: i64 = if best_len > 0usize { i64.from(best[0usize]) } else { -1i64 }
+            for i in 0usize..best_len {
+                Vec.push(inout counterexample, best[i])
+            }
+            return PropResult.{
+                passed: false,
+                seed: seed,
+                cases_run: case_idx + 1u32,
+                shrinks: shrinks,
+                failed_i64: first_byte,
+                failed_u64: u64.from(best_len),
+            }
+        }
+        case_idx = case_idx + 1u32
+    }
+    PropResult.{
+        passed: true,
+        seed: seed,
+        cases_run: cases,
+        shrinks: 0u32,
+        failed_i64: 0i64,
+        failed_u64: 0u64,
+    }
+}
+
+pub fn check_bytes(
+    seed: u64,
+    cases: u32,
+    max_len: usize,
+    prop: fn(view [u8]) -> bool,
+) -> PropResult needs Alloc {
+    var discarded = Vec.[u8].new()
+    check_bytes_capture(seed, cases, max_len, prop, inout discarded)
+}
+
+test "prop rng determinism and generators" {
+    var a = rng_new(42u64)
+    var b = rng_new(42u64)
+    var c = rng_new(43u64)
+
+    let a1 = next_u64(inout a)
+    let b1 = next_u64(inout b)
+    let c1 = next_u64(inout c)
+    assert(a1 == b1)
+    assert(a1 != c1)
+
+    let ai = next_i64(inout a)
+    let bi = next_i64(inout b)
+    assert(ai == bi)
+
+    for _ in 0usize..32usize {
+        let ru = range_u64(inout a, 10u64, 25u64)
+        assert((ru >= 10u64) and (ru <= 25u64))
+        let ri = range_i64(inout a, -15i64, 15i64)
+        assert((ri >= -15i64) and (ri <= 15i64))
+    }
+
+    assert(range_u64(inout a, 7u64, 7u64) == 7u64)
+    assert(range_i64(inout a, -9i64, -9i64) == -9i64)
+
+    var saw_true = false
+    var saw_false = false
+    for _ in 0usize..64usize {
+        if next_bool(inout a) {
+            saw_true = true
+        } else {
+            saw_false = true
+        }
+    }
+    assert(saw_true and saw_false)
+
+    var s_rng1 = rng_new(99u64)
+    var s_rng2 = rng_new(99u64)
+    let s1 = gen_ascii_string(inout s_rng1, 24usize)
+    let s2 = gen_ascii_string(inout s_rng2, 24usize)
+    assert(String.as_str(s1) == String.as_str(s2))
+    assert(String.len(s1) <= 24usize)
+    let bytes = String.as_bytes(s1)
+    for i in 0usize..Slice.len(bytes) {
+        assert((bytes[i] >= 32u8) and (bytes[i] <= 126u8))
+    }
+}
+
+test "prop shrinking helpers converge toward zero" {
+    let su0 = shrink_u64_toward_zero(0u64)
+    assert(Vec.len(su0) == 0usize)
+
+    let su = shrink_u64_toward_zero(100u64)
+    assert(Vec.len(su) >= 2usize)
+    assert(su[0usize] == 0u64)
+    for i in 0usize..Vec.len(su) {
+        assert(su[i] < 100u64)
+    }
+
+    let si0 = shrink_i64_toward_zero(0i64)
+    assert(Vec.len(si0) == 0usize)
+
+    let si_neg = shrink_i64_toward_zero(-50i64)
+    assert(Vec.len(si_neg) >= 3usize)
+    assert(si_neg[0usize] == 0i64)
+    assert(si_neg[1usize] == 50i64)
+
+    let si_min = shrink_i64_toward_zero(-9223372036854775808i64)
+    assert(Vec.len(si_min) >= 2usize)
+    assert(si_min[0usize] == 0i64)
+
+    let sb_empty = shrink_bytes_candidates("")
+    assert(Vec.len(sb_empty) == 0usize)
+    let sb = shrink_bytes_candidates("abcd")
+    assert(Vec.len(sb) >= 4usize)
+    assert(Vec.len(sb[0usize]) == 0usize)
+}
+
+test "prop drivers shrink to minimal counterexamples deterministically" {
+    let pass_res = check_i64(7u64, 50u32, -100i64, 100i64, |x| (x + 0i64) == x)
+    assert(pass_res.passed)
+    assert(pass_res.seed == 7u64)
+    assert(pass_res.cases_run == 50u32)
+    assert(pass_res.shrinks == 0u32)
+
+    let fail_pos1 = check_i64(123u64, 200u32, 0i64, 10000i64, |x| x < 42i64)
+    let fail_pos2 = check_i64(123u64, 200u32, 0i64, 10000i64, |x| x < 42i64)
+    assert(!fail_pos1.passed)
+    assert(fail_pos1.failed_i64 == 42i64)
+    assert(fail_pos1.failed_i64 == fail_pos2.failed_i64)
+    assert(fail_pos1.shrinks == fail_pos2.shrinks)
+    assert(fail_pos1.shrinks > 0u32)
+
+    let fail_neg = check_i64(77u64, 200u32, -10000i64, 0i64, |x| x > -17i64)
+    assert(!fail_neg.passed)
+    assert(fail_neg.failed_i64 == -17i64)
+    assert(fail_neg.shrinks > 0u32)
+
+    let fail_u = check_u64(55u64, 200u32, 0u64, 50000u64, |x| x < 100u64)
+    assert(!fail_u.passed)
+    assert(fail_u.failed_u64 == 100u64)
+    assert(fail_u.shrinks > 0u32)
+
+    var ce = Vec.[u8].new()
+    let fail_b = check_bytes_capture(19u64, 200u32, 24usize, |bs| Slice.len(bs) < 3usize, inout ce)
+    assert(!fail_b.passed)
+    assert(fail_b.failed_u64 == 3u64)
+    assert(Vec.len(ce) == 3usize)
+    assert(ce[0usize] == 0u8)
+    assert(ce[1usize] == 0u8)
+    assert(ce[2usize] == 0u8)
+
+    let fail_b2 = check_bytes(19u64, 200u32, 24usize, |bs| Slice.len(bs) < 3usize)
+    assert(!fail_b2.passed)
+    assert(fail_b2.failed_u64 == 3u64)
+    assert(fail_b2.failed_i64 == 0i64)
+}

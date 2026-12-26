@@ -3,6 +3,7 @@
 
 #include "CIndex.h"
 
+#include "CacheDir.h"
 #include "Manifest.h"
 
 #include <poll.h>
@@ -2619,15 +2620,34 @@ bool indexHeader(const CIndexRequest& req, CIndex& out, std::string& errOut)
         fnv1aMixStr(keyHash, d);
     }
 
-    std::filesystem::path cacheDir = req.cacheDir;
-    if (cacheDir.empty()) {
-        if (!resolved.empty()) {
-            cacheDir = resolved.parent_path() / ".stria-cache";
-        } else if (const char* xdg = std::getenv("XDG_CACHE_HOME"); xdg != nullptr && xdg[0] != '\0') {
-            cacheDir = std::filesystem::path(xdg) / "stria" / "cidx";
-        } else if (const char* home = std::getenv("HOME"); home != nullptr && home[0] != '\0') {
-            cacheDir = std::filesystem::path(home) / ".cache" / "stria" / "cidx";
+    auto stripTrailingSep = [](const std::filesystem::path& p) -> std::filesystem::path {
+        std::string s = p.lexically_normal().string();
+        while (s.size() > 1U && s.back() == '/') {
+            s.pop_back();
         }
+        return std::filesystem::path(std::move(s));
+    };
+
+    const std::filesystem::path procCache = processCacheDirOverride();
+    const std::filesystem::path normReqCache =
+        req.cacheDir.empty() ? std::filesystem::path{} : stripTrailingSep(req.cacheDir);
+    const bool isLegacyCacheDir = (!normReqCache.empty() && normReqCache.filename() == ".stria-cache");
+
+    std::filesystem::path cacheDir;
+    if (!procCache.empty()) {
+        cacheDir = procCache / "cidx";
+    } else if (!normReqCache.empty() && !isLegacyCacheDir) {
+        cacheDir = normReqCache;
+    } else if (const char* envCache = std::getenv("STRIA_CACHE_DIR"); envCache != nullptr && envCache[0] != '\0') {
+        cacheDir = std::filesystem::path(envCache) / "cidx";
+    } else {
+        std::filesystem::path projectRoot;
+        if (isLegacyCacheDir) {
+            projectRoot = normReqCache.parent_path();
+        } else if (!resolved.empty()) {
+            projectRoot = resolved.parent_path();
+        }
+        cacheDir = resolveProjectCacheDir(projectRoot) / "cidx";
     }
     const std::filesystem::path cachePath =
         cacheDir.empty() ? std::filesystem::path{} : (cacheDir / (hexU64(keyHash) + ".cidx"));

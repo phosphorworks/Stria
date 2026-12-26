@@ -2,9 +2,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include "Ast.h"
+#include "CacheDir.h"
 #include "Diag.h"
 #include "EmitC.h"
+#include "Formatter.h"
 #include "Lexer.h"
+#include "Linter.h"
 #include "McpServer.h"
 #include "ModuleGraph.h"
 #include "Parser.h"
@@ -12,19 +15,29 @@
 #include "Sema.h"
 #include "Source.h"
 
+#include <fcntl.h>
 #include <spawn.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <algorithm>
+#include <atomic>
 #include <cerrno>
+#include <charconv>
 #include <chrono>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <iomanip>
 #include <iostream>
+#include <set>
+#include <sstream>
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <unordered_map>
+#include <unordered_set>
+#include <utility>
 #include <vector>
 
 extern char** environ;
@@ -81,7 +94,8 @@ bool makeTempDir(std::filesystem::path& outDir, std::string& errOut)
     return true;
 }
 
-int spawnAndWait(const std::vector<std::string>& args, std::string& errOut)
+int spawnAndWait(const std::vector<std::string>& args, std::string& errOut,
+                 const std::vector<std::pair<std::string, std::string>>& extraEnv = {}, bool suppressStdout = false)
 {
     if (args.empty()) {
         errOut = "empty command";
@@ -94,8 +108,48 @@ int spawnAndWait(const std::vector<std::string>& args, std::string& errOut)
     }
     argv.push_back(nullptr);
 
+    std::vector<std::string> envStorage;
+    std::vector<char*> envp;
+    char** useEnv = environ;
+    if (!extraEnv.empty()) {
+        std::unordered_set<std::string> overrideKeys;
+        for (const auto& kv : extraEnv) {
+            overrideKeys.insert(kv.first);
+        }
+        if (environ != nullptr) {
+            for (char** ep = environ; *ep != nullptr; ++ep) {
+                const std::string_view entry(*ep);
+                const size_t eq = entry.find('=');
+                const std::string_view key = (eq == std::string_view::npos) ? entry : entry.substr(0, eq);
+                if (!overrideKeys.contains(std::string(key))) {
+                    envStorage.emplace_back(entry);
+                }
+            }
+        }
+        for (const auto& kv : extraEnv) {
+            envStorage.push_back(kv.first + "=" + kv.second);
+        }
+        envp.reserve(envStorage.size() + 1);
+        for (auto& s : envStorage) {
+            envp.push_back(s.data());
+        }
+        envp.push_back(nullptr);
+        useEnv = envp.data();
+    }
+
+    posix_spawn_file_actions_t actions;
+    posix_spawn_file_actions_t* actionsPtr = nullptr;
+    if (suppressStdout) {
+        posix_spawn_file_actions_init(&actions);
+        posix_spawn_file_actions_addopen(&actions, STDOUT_FILENO, "/dev/null", O_WRONLY, 0);
+        actionsPtr = &actions;
+    }
+
     pid_t pid = 0;
-    const int rc = posix_spawnp(&pid, argv[0], nullptr, nullptr, argv.data(), environ);
+    const int rc = posix_spawnp(&pid, argv[0], actionsPtr, nullptr, argv.data(), useEnv);
+    if (actionsPtr != nullptr) {
+        posix_spawn_file_actions_destroy(&actions);
+    }
     if (rc != 0) {
         errOut = "failed to execute '" + args[0] + "'";
         return -1;
@@ -116,16 +170,742 @@ int spawnAndWait(const std::vector<std::string>& args, std::string& errOut)
     return 1;
 }
 
+bool readFileText(const std::filesystem::path& path, std::string& outText, std::string& errOut)
+{
+    std::ifstream in(path, std::ios::binary);
+    if (!in.good()) {
+        errOut = "failed to open '" + path.string() + "'";
+        return false;
+    }
+    std::ostringstream oss;
+    oss << in.rdbuf();
+    if (in.bad()) {
+        errOut = "failed to read '" + path.string() + "'";
+        return false;
+    }
+    outText = oss.str();
+    return true;
+}
+
+bool writeFileText(const std::filesystem::path& path, std::string_view content, std::string& errOut)
+{
+    if (path.has_parent_path()) {
+        std::error_code ec;
+        std::filesystem::create_directories(path.parent_path(), ec);
+        if (ec) {
+            errOut = "failed to create directory '" + path.parent_path().string() + "': " + ec.message();
+            return false;
+        }
+    }
+
+    std::error_code statEc;
+    const auto existingStatus = std::filesystem::status(path, statEc);
+    const bool preservePerms = (!statEc && std::filesystem::is_regular_file(existingStatus));
+
+    static std::atomic<uint64_t> s_tmpSeq{0};
+    const uint64_t seq = s_tmpSeq.fetch_add(1U, std::memory_order_relaxed);
+    const std::filesystem::path tmpPath(path.string() + ".tmp." + std::to_string(static_cast<long>(::getpid())) + "."
+                                        + std::to_string(seq));
+
+    auto removeTemp = [&]() {
+        std::error_code rmEc;
+        std::filesystem::remove(tmpPath, rmEc);
+    };
+
+    {
+        std::ofstream out(tmpPath, std::ios::binary | std::ios::trunc);
+        if (!out.good()) {
+            errOut = "failed to create temporary file for '" + path.string() + "'";
+            return false;
+        }
+        out.write(content.data(), static_cast<std::streamsize>(content.size()));
+        out.flush();
+        if (!out.good()) {
+            out.close();
+            removeTemp();
+            errOut = "failed to write '" + path.string() + "'";
+            return false;
+        }
+        out.close();
+        if (out.fail()) {
+            removeTemp();
+            errOut = "failed to close '" + path.string() + "'";
+            return false;
+        }
+    }
+
+    if (preservePerms) {
+        std::error_code permEc;
+        std::filesystem::permissions(tmpPath, existingStatus.permissions(), std::filesystem::perm_options::replace,
+                                     permEc);
+    }
+
+    std::error_code renEc;
+    std::filesystem::rename(tmpPath, path, renEc);
+    if (renEc) {
+        removeTemp();
+        errOut = "failed to rename temporary file to '" + path.string() + "': " + renEc.message();
+        return false;
+    }
+    return true;
+}
+
+bool parseU64Strict(std::string_view text, uint64_t& out)
+{
+    if (text.empty()) {
+        return false;
+    }
+    for (char c : text) {
+        if (c < '0' || c > '9') {
+            return false;
+        }
+    }
+    uint64_t val = 0;
+    const auto [ptr, ec] = std::from_chars(text.data(), text.data() + text.size(), val);
+    if (ec != std::errc{} || ptr != text.data() + text.size()) {
+        return false;
+    }
+    out = val;
+    return true;
+}
+
+bool parseU32Strict(std::string_view text, uint32_t& out)
+{
+    uint64_t v = 0;
+    if (!parseU64Strict(text, v) || v > UINT32_MAX) {
+        return false;
+    }
+    out = static_cast<uint32_t>(v);
+    return true;
+}
+
+std::string compilerBuildStamp()
+{
+    std::string stamp = std::string(STRIA_VERSION) + "|" + __DATE__ + "|" + __TIME__;
+    std::error_code ec;
+    const auto exe = std::filesystem::read_symlink("/proc/self/exe", ec);
+    if (!ec && !exe.empty()) {
+        const auto sz = std::filesystem::file_size(exe, ec);
+        if (!ec) {
+            stamp += "|" + std::to_string(sz);
+        }
+        const auto mtime = std::filesystem::last_write_time(exe, ec);
+        if (!ec) {
+            stamp += "|" + std::to_string(mtime.time_since_epoch().count());
+        }
+    }
+    return stamp;
+}
+
+bool isValidNewPackageName(std::string_view name)
+{
+    if (name.empty() || name == "." || name == ".." || name.front() == '-' || name.front() == '.') {
+        return false;
+    }
+    for (char c : name) {
+        const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
+            || c == '-' || c == '.';
+        if (!ok) {
+            return false;
+        }
+    }
+    return true;
+}
+
+std::string sanitizeModuleIdent(std::string_view pkgName)
+{
+    std::string out;
+    out.reserve(pkgName.size() + 4U);
+    for (char c : pkgName) {
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_') {
+            out.push_back(c);
+        } else {
+            out.push_back('_');
+        }
+    }
+    if (out.empty() || (out.front() >= '0' && out.front() <= '9')) {
+        out.insert(0, "pkg_");
+    }
+
+    auto isSingleIdent = [](const std::string& candidate) -> bool {
+        Stria::SourceManager sm;
+        Stria::StringPool sp;
+        Stria::DiagSink ds;
+        const Stria::FileId fid = sm.addFile("<mod>", candidate);
+        const Stria::TokenPool toks = Stria::lexFile(fid, sm, sp, ds);
+        if (ds.hasErrors()) {
+            return false;
+        }
+        return toks.kinds.size() == 3U && toks.kinds[1] == Stria::TokenKind::Ident
+            && toks.kinds[2] == Stria::TokenKind::Eof;
+    };
+
+    if (!isSingleIdent(out)) {
+        out.insert(0, "pkg_");
+    }
+    return out;
+}
+
+std::string shellSingleQuote(std::string_view text)
+{
+    std::string out;
+    out.reserve(text.size() + 2U);
+    out.push_back('\'');
+    for (char c : text) {
+        if (c == '\'') {
+            out += "'\\''";
+        } else {
+            out.push_back(c);
+        }
+    }
+    out.push_back('\'');
+    return out;
+}
+
+std::string unescapeTsvField(std::string_view raw)
+{
+    std::string out;
+    out.reserve(raw.size());
+    for (size_t i = 0; i < raw.size(); ++i) {
+        if (raw[i] == '\\' && i + 1 < raw.size()) {
+            const char next = raw[++i];
+            if (next == 't') {
+                out.push_back('\t');
+            } else if (next == 'n') {
+                out.push_back('\n');
+            } else if (next == 'r') {
+                out.push_back('\r');
+            } else if (next == '\\') {
+                out.push_back('\\');
+            } else {
+                out.push_back(next);
+            }
+        } else {
+            out.push_back(raw[i]);
+        }
+    }
+    return out;
+}
+
+struct TestRunEntry
+{
+    std::string name;
+    bool passed = false;
+    uint64_t durationNs = 0;
+    std::string error;
+};
+
+bool parseTestReportTsv(const std::filesystem::path& reportPath, std::vector<TestRunEntry>& outEntries)
+{
+    outEntries.clear();
+    std::string text;
+    std::string err;
+    if (!readFileText(reportPath, text, err)) {
+        return false;
+    }
+    size_t pos = 0;
+    while (pos < text.size()) {
+        size_t nl = text.find('\n', pos);
+        if (nl == std::string::npos) {
+            nl = text.size();
+        }
+        const std::string_view line(text.data() + pos, nl - pos);
+        pos = nl + 1U;
+        if (line.empty()) {
+            continue;
+        }
+        const size_t t1 = line.find('\t');
+        if (t1 == std::string_view::npos) {
+            continue;
+        }
+        const size_t t2 = line.find('\t', t1 + 1U);
+        if (t2 == std::string_view::npos) {
+            continue;
+        }
+        const std::string_view status = line.substr(0, t1);
+        const std::string_view durStr = line.substr(t1 + 1U, t2 - t1 - 1U);
+        const size_t t3 = line.find('\t', t2 + 1U);
+        const std::string_view nameRaw =
+            (t3 == std::string_view::npos) ? line.substr(t2 + 1U) : line.substr(t2 + 1U, t3 - t2 - 1U);
+        const std::string_view errRaw = (t3 == std::string_view::npos) ? std::string_view{} : line.substr(t3 + 1U);
+
+        TestRunEntry entry;
+        entry.passed = (status == "PASS");
+        (void)parseU64Strict(durStr, entry.durationNs);
+        entry.name = unescapeTsvField(nameRaw);
+        entry.error = unescapeTsvField(errRaw);
+        outEntries.push_back(std::move(entry));
+    }
+    return true;
+}
+
+int hexNibble(char c)
+{
+    if (c >= '0' && c <= '9') {
+        return c - '0';
+    }
+    if (c >= 'a' && c <= 'f') {
+        return 10 + (c - 'a');
+    }
+    if (c >= 'A' && c <= 'F') {
+        return 10 + (c - 'A');
+    }
+    return -1;
+}
+
+void appendUtf8CodePoint(std::string& out, uint32_t cp)
+{
+    if (cp <= 0x7FU) {
+        out.push_back(static_cast<char>(cp));
+    } else if (cp <= 0x7FFU) {
+        out.push_back(static_cast<char>(0xC0U | (cp >> 6U)));
+        out.push_back(static_cast<char>(0x80U | (cp & 0x3FU)));
+    } else if (cp <= 0xFFFFU) {
+        out.push_back(static_cast<char>(0xE0U | (cp >> 12U)));
+        out.push_back(static_cast<char>(0x80U | ((cp >> 6U) & 0x3FU)));
+        out.push_back(static_cast<char>(0x80U | (cp & 0x3FU)));
+    } else if (cp <= 0x10FFFFU) {
+        out.push_back(static_cast<char>(0xF0U | (cp >> 18U)));
+        out.push_back(static_cast<char>(0x80U | ((cp >> 12U) & 0x3FU)));
+        out.push_back(static_cast<char>(0x80U | ((cp >> 6U) & 0x3FU)));
+        out.push_back(static_cast<char>(0x80U | (cp & 0x3FU)));
+    }
+}
+
+bool parseHex4(std::string_view json, size_t& pos, uint32_t& out)
+{
+    if (pos + 4U > json.size()) {
+        return false;
+    }
+    uint32_t v = 0;
+    for (size_t i = 0; i < 4U; ++i) {
+        const int nib = hexNibble(json[pos + i]);
+        if (nib < 0) {
+            return false;
+        }
+        v = (v << 4U) | static_cast<uint32_t>(nib);
+    }
+    pos += 4U;
+    out = v;
+    return true;
+}
+
+bool parseJsonStringAt(std::string_view json, size_t& pos, std::string& out)
+{
+    while (pos < json.size() && (json[pos] == ' ' || json[pos] == '\t' || json[pos] == '\n' || json[pos] == '\r')) {
+        ++pos;
+    }
+    if (pos >= json.size() || json[pos] != '"') {
+        return false;
+    }
+    ++pos;
+    out.clear();
+    while (pos < json.size()) {
+        const char c = json[pos++];
+        if (c == '"') {
+            return true;
+        }
+        if (c == '\\') {
+            if (pos >= json.size()) {
+                return false;
+            }
+            const char esc = json[pos++];
+            switch (esc) {
+            case '"':
+                out.push_back('"');
+                break;
+            case '\\':
+                out.push_back('\\');
+                break;
+            case '/':
+                out.push_back('/');
+                break;
+            case 'b':
+                out.push_back('\b');
+                break;
+            case 'f':
+                out.push_back('\f');
+                break;
+            case 'n':
+                out.push_back('\n');
+                break;
+            case 'r':
+                out.push_back('\r');
+                break;
+            case 't':
+                out.push_back('\t');
+                break;
+            case 'u': {
+                uint32_t cp = 0;
+                if (!parseHex4(json, pos, cp)) {
+                    return false;
+                }
+                if (cp >= 0xD800U && cp <= 0xDBFFU && pos + 2U <= json.size() && json[pos] == '\\'
+                    && json[pos + 1U] == 'u') {
+                    size_t probe = pos + 2U;
+                    uint32_t low = 0;
+                    if (parseHex4(json, probe, low) && low >= 0xDC00U && low <= 0xDFFFU) {
+                        pos = probe;
+                        cp = 0x10000U + (((cp - 0xD800U) << 10U) | (low - 0xDC00U));
+                    }
+                }
+                appendUtf8CodePoint(out, cp);
+                break;
+            }
+            default:
+                return false;
+            }
+        } else {
+            out.push_back(c);
+        }
+    }
+    return false;
+}
+
+bool findJsonFieldPos(std::string_view json, std::string_view key, size_t& outValPos)
+{
+    size_t pos = 0;
+    auto skipWs = [&]() {
+        while (pos < json.size() && (json[pos] == ' ' || json[pos] == '\t' || json[pos] == '\n' || json[pos] == '\r')) {
+            ++pos;
+        }
+    };
+    int depth = 0;
+    while (pos < json.size()) {
+        skipWs();
+        if (pos >= json.size()) {
+            break;
+        }
+        const char c = json[pos];
+        if (c == '{' || c == '[') {
+            ++depth;
+            ++pos;
+            continue;
+        }
+        if (c == '}' || c == ']') {
+            if (depth > 0) {
+                --depth;
+            }
+            ++pos;
+            continue;
+        }
+        if (c == '"') {
+            std::string strVal;
+            if (!parseJsonStringAt(json, pos, strVal)) {
+                return false;
+            }
+            skipWs();
+            if (pos < json.size() && json[pos] == ':') {
+                ++pos;
+                skipWs();
+                if (depth == 1 && strVal == key) {
+                    outValPos = pos;
+                    return true;
+                }
+            }
+            continue;
+        }
+        ++pos;
+    }
+    return false;
+}
+
+bool extractJsonU64Field(std::string_view json, std::string_view key, uint64_t& outVal)
+{
+    size_t pos = 0;
+    if (!findJsonFieldPos(json, key, pos)) {
+        return false;
+    }
+    size_t end = pos;
+    while (end < json.size() && json[end] >= '0' && json[end] <= '9') {
+        ++end;
+    }
+    if (end == pos) {
+        return false;
+    }
+    if (end < json.size()) {
+        const char next = json[end];
+        if (next != ' ' && next != '\t' && next != '\n' && next != '\r' && next != ',' && next != '}' && next != ']') {
+            return false;
+        }
+    }
+    return parseU64Strict(json.substr(pos, end - pos), outVal);
+}
+
+bool extractJsonStringField(std::string_view json, std::string_view key, std::string& outVal)
+{
+    size_t pos = 0;
+    if (!findJsonFieldPos(json, key, pos)) {
+        return false;
+    }
+    return parseJsonStringAt(json, pos, outVal);
+}
+
+bool extractJsonStringArrayField(std::string_view json, std::string_view key, std::vector<std::string>& outArr)
+{
+    outArr.clear();
+    size_t pos = 0;
+    if (!findJsonFieldPos(json, key, pos) || pos >= json.size() || json[pos] != '[') {
+        return false;
+    }
+    ++pos;
+    while (pos < json.size()) {
+        while (pos < json.size() && (json[pos] == ' ' || json[pos] == '\t' || json[pos] == '\n' || json[pos] == '\r')) {
+            ++pos;
+        }
+        if (pos < json.size() && json[pos] == ']') {
+            return true;
+        }
+        std::string item;
+        if (!parseJsonStringAt(json, pos, item)) {
+            return false;
+        }
+        outArr.push_back(std::move(item));
+        while (pos < json.size() && (json[pos] == ' ' || json[pos] == '\t' || json[pos] == '\n' || json[pos] == '\r')) {
+            ++pos;
+        }
+        if (pos < json.size() && json[pos] == ',') {
+            ++pos;
+        }
+    }
+    return false;
+}
+
+void writeLastTestRunRecord(const std::filesystem::path& cacheDir, const std::vector<std::string>& failedNames)
+{
+    std::string json = "{\"failed\":[";
+    for (size_t i = 0; i < failedNames.size(); ++i) {
+        if (i > 0U) {
+            json.push_back(',');
+        }
+        Stria::appendJsonString(json, failedNames[i]);
+    }
+    json += "]}\n";
+    std::string err;
+    (void)writeFileText(cacheDir / "last-test-run.json", json, err);
+}
+
+std::unordered_set<std::string> readLastTestRunFailed(const std::filesystem::path& cacheDir)
+{
+    std::unordered_set<std::string> failedSet;
+    std::string text;
+    std::string err;
+    if (!readFileText(cacheDir / "last-test-run.json", text, err)) {
+        return failedSet;
+    }
+    std::vector<std::string> items;
+    if (extractJsonStringArrayField(text, "failed", items)) {
+        for (auto& s : items) {
+            failedSet.insert(std::move(s));
+        }
+    }
+    return failedSet;
+}
+
+void writeLastFailureRecord(const std::filesystem::path& cacheDir, uint64_t seed, uint64_t iters,
+                            std::string_view filter, const std::vector<std::string>& failedNames)
+{
+    std::string json = "{\"seed\":" + std::to_string(seed) + ",\"iters\":" + std::to_string(iters) + ",\"filter\":";
+    Stria::appendJsonString(json, filter);
+    json += ",\"failed\":[";
+    for (size_t i = 0; i < failedNames.size(); ++i) {
+        if (i > 0U) {
+            json.push_back(',');
+        }
+        Stria::appendJsonString(json, failedNames[i]);
+    }
+    json += "]}\n";
+    std::string err;
+    (void)writeFileText(cacheDir / "last-failure.json", json, err);
+}
+
+struct ReplayRecord
+{
+    uint64_t seed = 1;
+    uint64_t iters = 100;
+    bool hasIters = false;
+    std::string filter;
+};
+
+bool readReplayRecordFile(const std::filesystem::path& filePath, ReplayRecord& out, std::string& errOut)
+{
+    std::string text;
+    if (!readFileText(filePath, text, errOut)) {
+        return false;
+    }
+    if (!extractJsonU64Field(text, "seed", out.seed)) {
+        errOut = "invalid replay record '" + filePath.string() + "': missing numeric 'seed'";
+        return false;
+    }
+    uint64_t parsedIters = 0;
+    if (extractJsonU64Field(text, "iters", parsedIters)) {
+        if (parsedIters == 0) {
+            errOut = "invalid replay record '" + filePath.string() + "': 'iters' must be positive";
+            return false;
+        }
+        out.iters = parsedIters;
+        out.hasIters = true;
+    }
+    (void)extractJsonStringField(text, "filter", out.filter);
+    return true;
+}
+
+void mixHashField(uint64_t& state, std::string_view field)
+{
+    const std::string lenPrefix = std::to_string(field.size());
+    Stria::mixFnv1a64(state, lenPrefix);
+    Stria::mixFnv1a64(state, std::string_view("\0", 1U));
+    Stria::mixFnv1a64(state, field);
+    Stria::mixFnv1a64(state, std::string_view("\0", 1U));
+}
+
+struct IncrementalCheckState
+{
+    std::string combinedHash;
+    std::string buildStamp;
+    std::unordered_map<std::string, std::string> moduleHashes;
+    bool hasExternalHeaders = false;
+};
+
+IncrementalCheckState computeIncrementalCheckState(const Stria::Program& program, const Stria::AstPool& ast,
+                                                   const Stria::SourceManager& sources, std::string_view buildStamp)
+{
+    IncrementalCheckState st;
+    st.buildStamp = std::string(buildStamp);
+
+    uint64_t manifestHash = Stria::hashFnv1a64("manifest:");
+    if (program.manifest) {
+        if (!program.manifest->cHeaders.empty() || !program.manifest->cppHeaders.empty()) {
+            st.hasExternalHeaders = true;
+        }
+        std::string mfText;
+        std::string err;
+        if (!program.manifest->manifestPath.empty() && readFileText(program.manifest->manifestPath, mfText, err)) {
+            mixHashField(manifestHash, program.manifest->manifestPath.string());
+            mixHashField(manifestHash, mfText);
+        }
+    }
+
+    std::vector<uint64_t> transHashes(program.modules.size(), 0ULL);
+    uint64_t combined = Stria::hashFnv1a64("stria-check-v2");
+    mixHashField(combined, buildStamp);
+    mixHashField(combined, Stria::formatHexU64(manifestHash));
+    mixHashField(combined, std::to_string(program.entryModuleId));
+
+    for (size_t i = 0; i < program.modules.size(); ++i) {
+        const auto& lm = program.modules[i];
+        if (!lm.cHeaders.empty() || !lm.cppHeaders.empty()) {
+            st.hasExternalHeaders = true;
+        }
+        if (lm.fileRoot != Stria::kInvalidNode && lm.fileRoot < ast.kinds.size()) {
+            const uint32_t start = ast.a[lm.fileRoot];
+            const uint32_t count = ast.b[lm.fileRoot];
+            for (uint32_t di = 0; di < count; ++di) {
+                const uint64_t idx = static_cast<uint64_t>(start) + static_cast<uint64_t>(di);
+                if (idx >= ast.listPool.size()) {
+                    break;
+                }
+                const Stria::NodeId decl = ast.listPool[static_cast<size_t>(idx)];
+                if (decl < ast.kinds.size()
+                    && (ast.kinds[decl] == Stria::NodeKind::CImportDecl
+                        || ast.kinds[decl] == Stria::NodeKind::CppImportDecl)) {
+                    st.hasExternalHeaders = true;
+                }
+            }
+        }
+
+        uint64_t mh = Stria::hashFnv1a64("mod:");
+        mixHashField(mh, buildStamp);
+        mixHashField(mh, Stria::formatHexU64(manifestHash));
+        mixHashField(mh, lm.pathStr);
+        mixHashField(mh, lm.packageLocalPath);
+        mixHashField(mh, lm.filePath.string());
+        mixHashField(mh, lm.depAlias);
+        const std::string flagsStr = std::string(lm.isStd ? "1" : "0") + (lm.fromPathDep ? "1" : "0")
+            + (lm.packageFfiAllowed ? "1" : "0") + (lm.depFfiAllowed ? "1" : "0") + (lm.depHasFfiManifest ? "1" : "0");
+        mixHashField(mh, flagsStr);
+        if (!lm.packageRoot.empty()) {
+            const auto depManifestPath = lm.packageRoot / "stria.toml";
+            std::string depMfText;
+            std::string depMfErr;
+            if (readFileText(depManifestPath, depMfText, depMfErr)) {
+                mixHashField(mh, depManifestPath.string());
+                mixHashField(mh, depMfText);
+            }
+        }
+        if (lm.fileId != Stria::kInvalidFile) {
+            mixHashField(mh, sources.file(lm.fileId).content);
+        }
+        for (const auto& imp : lm.imports) {
+            if (imp.targetModuleId < i) {
+                mixHashField(mh, Stria::formatHexU64(transHashes[imp.targetModuleId]));
+            }
+        }
+        transHashes[i] = mh;
+        const std::string hex = Stria::formatHexU64(mh);
+        const std::string modKey = lm.pathStr.empty() ? lm.filePath.string() : lm.pathStr;
+        st.moduleHashes[modKey] = hex;
+        mixHashField(combined, modKey);
+        mixHashField(combined, hex);
+    }
+
+    st.combinedHash = Stria::formatHexU64(combined);
+    return st;
+}
+
+bool readIncrementalCheckCache(const std::filesystem::path& cacheFile, IncrementalCheckState& out)
+{
+    std::string text;
+    std::string err;
+    if (!readFileText(cacheFile, text, err)) {
+        return false;
+    }
+    std::istringstream iss(text);
+    std::string header;
+    if (!std::getline(iss, header) || header != "stria-check-cache-v1") {
+        return false;
+    }
+    if (!std::getline(iss, out.combinedHash) || !std::getline(iss, out.buildStamp)) {
+        return false;
+    }
+    out.moduleHashes.clear();
+    std::string line;
+    while (std::getline(iss, line)) {
+        const size_t tab = line.find('\t');
+        if (tab != std::string::npos) {
+            out.moduleHashes[line.substr(0, tab)] = line.substr(tab + 1U);
+        }
+    }
+    return true;
+}
+
+void writeIncrementalCheckCache(const std::filesystem::path& cacheFile, const IncrementalCheckState& st)
+{
+    std::ostringstream oss;
+    oss << "stria-check-cache-v1\n" << st.combinedHash << '\n' << st.buildStamp << '\n';
+    std::vector<std::pair<std::string, std::string>> sorted(st.moduleHashes.begin(), st.moduleHashes.end());
+    std::sort(sorted.begin(), sorted.end());
+    for (const auto& [k, v] : sorted) {
+        oss << k << '\t' << v << '\n';
+    }
+    std::string err;
+    (void)writeFileText(cacheFile, oss.str(), err);
+}
+
 void printUsage()
 {
     std::cout << "Usage:\n"
-              << "  stria check [--json] <file.stria | dir | stria.toml>...\n"
+              << "  stria check [--incremental] [--cache-dir <dir>] [--json] <file.stria | dir | stria.toml>...\n"
               << "  stria emit-c <file.stria | dir | stria.toml> [-o <out.c>] [--lib] [--emit-header <out.h>]\n"
               << "  stria build <file.stria | dir | stria.toml> [-o <output>] [--emit <exe|staticlib|cdylib>] "
-                 "[--emit-header <out.h>] [--cc <compiler>] [--keep-c]\n"
-              << "  stria run <file.stria | dir | stria.toml> [--cc <compiler>] [-- <args>...]\n"
-              << "  stria test <file.stria | dir | stria.toml> [--filter <substr>] [--no-tests=error|ok|warn] [--cc "
-                 "<compiler>] [--json]\n"
+                 "[--emit-header <out.h>] [--cc <compiler>] [--cache-dir <dir>] [--keep-c]\n"
+              << "  stria run <file.stria | dir | stria.toml> [--cc <compiler>] [--cache-dir <dir>] [-- <args>...]\n"
+              << "  stria test <file.stria | dir | stria.toml> [--filter <substr>] [--list] [--failed] [--slowest <N>] "
+                 "[--seed <u64>] [--seeds <N>] [--fuzz <N>] [--replay <last|seed|path>] [--cache-dir <dir>] "
+                 "[--no-tests=error|ok|warn] [--cc <compiler>] [--json]\n"
+              << "  stria new <dir> [--lib] [--name <pkg>]\n"
+              << "  stria fmt [--check] <file.stria | dir>...\n"
+              << "  stria lint [--fix] [--dry-run] [--json] <file.stria | dir>...\n"
               << "  stria query symbols <path> [--module <mod>] [--filter <substr>] [--json]\n"
               << "  stria query type <path> <name> [--module <mod>] [--json]\n"
               << "  stria query layout <path> <TypeName> [--module <mod>] [--json]\n"
@@ -462,6 +1242,8 @@ int main(int argc, char** argv)
 
     if (cmd == "check") {
         bool jsonMode = false;
+        bool incremental = false;
+        std::string cacheDirArg;
         std::vector<std::string> files;
         Stria::SourceManager sources;
         Stria::StringPool strings;
@@ -471,6 +1253,16 @@ int main(int argc, char** argv)
             const std::string_view arg = argv[i];
             if (arg == "--json") {
                 jsonMode = true;
+            } else if (arg == "--incremental") {
+                incremental = true;
+            } else if (arg == "--cache-dir") {
+                if (i + 1 >= argc) {
+                    diags.error("E_CLI_MISSING_VALUE", Stria::Span{}, "missing value for '--cache-dir'");
+                } else {
+                    cacheDirArg = argv[++i];
+                }
+            } else if (arg.starts_with("--cache-dir=")) {
+                cacheDirArg = std::string(arg.substr(12));
             } else if (arg.starts_with("-")) {
                 diags.error("E_CLI_UNKNOWN_FLAG", Stria::Span{}, "unknown flag '" + std::string(arg) + "'");
             } else {
@@ -482,22 +1274,76 @@ int main(int argc, char** argv)
         }
 
         const auto t0 = std::chrono::steady_clock::now();
+        size_t totalCached = 0;
+        size_t totalChecked = 0;
+        const std::string buildStamp = incremental ? compilerBuildStamp() : std::string{};
+
         if (!diags.hasErrors()) {
             for (const auto& path : files) {
-                const size_t errsBefore = diags.diagnostics().size();
+                const auto projRoot = Stria::resolveProjectRoot(path);
+                const auto cacheDir = Stria::resolveProjectCacheDir(projRoot, cacheDirArg);
+                const Stria::ScopedCacheDirOverride cacheScope(cacheDir);
+
+                const size_t diagsBefore = diags.diagnostics().size();
                 Stria::AstPool ast;
                 Stria::Program program;
                 if (!Stria::loadProgram(path, sources, strings, ast, diags, program)) {
                     continue;
                 }
                 bool inputHasErr = false;
-                for (size_t d = errsBefore; d < diags.diagnostics().size(); ++d) {
+                for (size_t d = diagsBefore; d < diags.diagnostics().size(); ++d) {
                     if (diags.diagnostics()[d].severity == Stria::Severity::Error) {
                         inputHasErr = true;
                         break;
                     }
                 }
-                if (!inputHasErr) {
+                if (inputHasErr) {
+                    continue;
+                }
+
+                if (incremental) {
+                    const IncrementalCheckState curState =
+                        computeIncrementalCheckState(program, ast, sources, buildStamp);
+                    std::error_code canonEc;
+                    const auto canonInput = std::filesystem::weakly_canonical(std::filesystem::path(path), canonEc);
+                    const std::string inputKey = Stria::formatHexU64(
+                        Stria::hashFnv1a64((canonEc ? std::filesystem::path(path) : canonInput).string()));
+                    const auto cacheFile = cacheDir / "check" / (inputKey + ".cache");
+
+                    IncrementalCheckState prevState;
+                    const bool hasPrev = readIncrementalCheckCache(cacheFile, prevState);
+                    const bool fullHit = hasPrev && !curState.hasExternalHeaders
+                        && prevState.buildStamp == curState.buildStamp
+                        && prevState.combinedHash == curState.combinedHash;
+                    if (fullHit) {
+                        totalCached += program.modules.size();
+                        continue;
+                    }
+
+                    size_t unchangedCount = 0;
+                    if (hasPrev && !curState.hasExternalHeaders && prevState.buildStamp == curState.buildStamp) {
+                        for (const auto& [modKey, modHash] : curState.moduleHashes) {
+                            const auto it = prevState.moduleHashes.find(modKey);
+                            if (it != prevState.moduleHashes.end() && it->second == modHash) {
+                                ++unchangedCount;
+                            }
+                        }
+                    }
+
+                    const size_t checkDiagsBefore = diags.diagnostics().size();
+                    (void)Stria::checkProgram(ast, program, strings, diags);
+                    const bool inputClean = (diags.diagnostics().size() == checkDiagsBefore);
+                    if (inputClean) {
+                        writeIncrementalCheckCache(cacheFile, curState);
+                        totalCached += unchangedCount;
+                        totalChecked += (program.modules.size() >= unchangedCount)
+                            ? (program.modules.size() - unchangedCount)
+                            : program.modules.size();
+                    } else {
+                        std::error_code rmEc;
+                        std::filesystem::remove(cacheFile, rmEc);
+                    }
+                } else {
                     (void)Stria::checkProgram(ast, program, strings, diags);
                 }
             }
@@ -510,6 +1356,8 @@ int main(int argc, char** argv)
             std::cout << diags.renderJson(sources, elapsedMs);
         } else if (!diags.diagnostics().empty()) {
             std::cerr << diags.renderHuman(sources);
+        } else if (incremental) {
+            std::cout << "incremental check: " << totalCached << " cached, " << totalChecked << " checked\n";
         }
         return diags.hasErrors() ? 1 : 0;
     }
@@ -620,6 +1468,7 @@ int main(int argc, char** argv)
         std::string emitHeaderPath;
         bool emitHeaderFlag = false;
         std::string cc = "cc";
+        std::string cacheDirArg;
         EmitKind emitKind = EmitKind::Exe;
         bool keepC = false;
         std::vector<std::string> runArgs;
@@ -684,6 +1533,14 @@ int main(int argc, char** argv)
                     return 1;
                 }
                 cc = argv[++i];
+            } else if (arg == "--cache-dir") {
+                if (i + 1 >= argc) {
+                    std::cerr << "stria " << cmd << ": missing value for '--cache-dir'\n";
+                    return 1;
+                }
+                cacheDirArg = argv[++i];
+            } else if (arg.starts_with("--cache-dir=")) {
+                cacheDirArg = std::string(arg.substr(12));
             } else if (!isRun && arg == "--keep-c") {
                 keepC = true;
             } else if (arg.starts_with("-")) {
@@ -708,6 +1565,10 @@ int main(int argc, char** argv)
             std::cerr << "stria " << cmd << ": expected <file.stria | dir | stria.toml>\n";
             return 1;
         }
+
+        const auto projRoot = Stria::resolveProjectRoot(inputPath);
+        const auto cacheDir = Stria::resolveProjectCacheDir(projRoot, cacheDirArg);
+        const Stria::ScopedCacheDirOverride cacheScope(cacheDir);
 
         const bool libraryMode = (emitKind != EmitKind::Exe);
         Stria::SourceManager sources;
@@ -781,6 +1642,18 @@ int main(int argc, char** argv)
             }
         }
 
+        {
+            std::string meta = "{\"command\":";
+            Stria::appendJsonString(meta, cmd);
+            meta += ",\"input\":";
+            Stria::appendJsonString(meta, inputPath);
+            meta += ",\"compiler\":";
+            Stria::appendJsonString(meta, cc);
+            meta += "}\n";
+            std::string metaErr;
+            (void)writeFileText(cacheDir / "last-build.json", meta, metaErr);
+        }
+
         if (isRun) {
             std::vector<std::string> execCmd;
             execCmd.reserve(1 + runArgs.size());
@@ -799,10 +1672,22 @@ int main(int argc, char** argv)
     if (cmd == "test") {
         std::string inputPath;
         std::string filter;
+        bool hasFilterCli = false;
         std::string noTestsCli;
         bool hasNoTestsCli = false;
         std::string cc = "cc";
+        std::string cacheDirArg;
         bool jsonMode = false;
+        bool listOnly = false;
+        bool failedOnly = false;
+        uint32_t slowestCount = 0;
+        uint64_t seed = 1;
+        bool hasSeedCli = false;
+        uint32_t seedsCount = 1;
+        uint64_t fuzzIters = 100;
+        bool hasFuzzCli = false;
+        std::string replayArg;
+        bool hasReplayCli = false;
 
         Stria::SourceManager sources;
         Stria::StringPool strings;
@@ -812,14 +1697,20 @@ int main(int argc, char** argv)
             const std::string_view arg = argv[i];
             if (arg == "--json") {
                 jsonMode = true;
+            } else if (arg == "--list") {
+                listOnly = true;
+            } else if (arg == "--failed") {
+                failedOnly = true;
             } else if (arg == "--filter") {
                 if (i + 1 >= argc) {
                     diags.error("E_CLI_MISSING_VALUE", Stria::Span{}, "missing value for '--filter'");
                 } else {
                     filter = argv[++i];
+                    hasFilterCli = true;
                 }
             } else if (arg.starts_with("--filter=")) {
                 filter = std::string(arg.substr(9));
+                hasFilterCli = true;
             } else if (arg == "--no-tests") {
                 if (i + 1 >= argc) {
                     diags.error("E_CLI_MISSING_VALUE", Stria::Span{}, "missing value for '--no-tests'");
@@ -836,6 +1727,72 @@ int main(int argc, char** argv)
                 } else {
                     cc = argv[++i];
                 }
+            } else if (arg == "--cache-dir") {
+                if (i + 1 >= argc) {
+                    diags.error("E_CLI_MISSING_VALUE", Stria::Span{}, "missing value for '--cache-dir'");
+                } else {
+                    cacheDirArg = argv[++i];
+                }
+            } else if (arg.starts_with("--cache-dir=")) {
+                cacheDirArg = std::string(arg.substr(12));
+            } else if (arg == "--slowest") {
+                if (i + 1 >= argc) {
+                    diags.error("E_CLI_MISSING_VALUE", Stria::Span{}, "missing value for '--slowest'");
+                } else if (!parseU32Strict(argv[++i], slowestCount) || slowestCount == 0) {
+                    diags.error("E_CLI_INVALID_VALUE", Stria::Span{}, "expected positive integer for '--slowest'");
+                }
+            } else if (arg.starts_with("--slowest=")) {
+                if (!parseU32Strict(arg.substr(10), slowestCount) || slowestCount == 0) {
+                    diags.error("E_CLI_INVALID_VALUE", Stria::Span{}, "expected positive integer for '--slowest'");
+                }
+            } else if (arg == "--seed") {
+                if (i + 1 >= argc) {
+                    diags.error("E_CLI_MISSING_VALUE", Stria::Span{}, "missing value for '--seed'");
+                } else if (!parseU64Strict(argv[++i], seed)) {
+                    diags.error("E_CLI_INVALID_VALUE", Stria::Span{}, "expected unsigned 64-bit integer for '--seed'");
+                } else {
+                    hasSeedCli = true;
+                }
+            } else if (arg.starts_with("--seed=")) {
+                if (!parseU64Strict(arg.substr(7), seed)) {
+                    diags.error("E_CLI_INVALID_VALUE", Stria::Span{}, "expected unsigned 64-bit integer for '--seed'");
+                } else {
+                    hasSeedCli = true;
+                }
+            } else if (arg == "--seeds") {
+                if (i + 1 >= argc) {
+                    diags.error("E_CLI_MISSING_VALUE", Stria::Span{}, "missing value for '--seeds'");
+                } else if (!parseU32Strict(argv[++i], seedsCount) || seedsCount == 0) {
+                    diags.error("E_CLI_INVALID_VALUE", Stria::Span{}, "expected positive integer for '--seeds'");
+                }
+            } else if (arg.starts_with("--seeds=")) {
+                if (!parseU32Strict(arg.substr(8), seedsCount) || seedsCount == 0) {
+                    diags.error("E_CLI_INVALID_VALUE", Stria::Span{}, "expected positive integer for '--seeds'");
+                }
+            } else if (arg == "--fuzz") {
+                if (i + 1 >= argc) {
+                    diags.error("E_CLI_MISSING_VALUE", Stria::Span{}, "missing value for '--fuzz'");
+                } else if (!parseU64Strict(argv[++i], fuzzIters) || fuzzIters == 0) {
+                    diags.error("E_CLI_INVALID_VALUE", Stria::Span{}, "expected positive integer for '--fuzz'");
+                } else {
+                    hasFuzzCli = true;
+                }
+            } else if (arg.starts_with("--fuzz=")) {
+                if (!parseU64Strict(arg.substr(7), fuzzIters) || fuzzIters == 0) {
+                    diags.error("E_CLI_INVALID_VALUE", Stria::Span{}, "expected positive integer for '--fuzz'");
+                } else {
+                    hasFuzzCli = true;
+                }
+            } else if (arg == "--replay") {
+                if (i + 1 >= argc) {
+                    diags.error("E_CLI_MISSING_VALUE", Stria::Span{}, "missing value for '--replay'");
+                } else {
+                    replayArg = argv[++i];
+                    hasReplayCli = true;
+                }
+            } else if (arg.starts_with("--replay=")) {
+                replayArg = std::string(arg.substr(9));
+                hasReplayCli = true;
             } else if (arg.starts_with("-")) {
                 diags.error("E_CLI_UNKNOWN_FLAG", Stria::Span{}, "unknown flag '" + std::string(arg) + "'");
             } else if (inputPath.empty()) {
@@ -843,6 +1800,9 @@ int main(int argc, char** argv)
             } else {
                 diags.error("E_CLI_EXTRA_ARG", Stria::Span{}, "unexpected extra argument '" + std::string(arg) + "'");
             }
+        }
+        if (hasReplayCli && replayArg.empty()) {
+            diags.error("E_CLI_INVALID_VALUE", Stria::Span{}, "'--replay' requires a non-empty seed, 'last', or path");
         }
         if (hasNoTestsCli && noTestsCli != "error" && noTestsCli != "ok" && noTestsCli != "warn") {
             diags.error("E_CLI_INVALID_VALUE", Stria::Span{},
@@ -852,17 +1812,65 @@ int main(int argc, char** argv)
             diags.error("E_CLI_NO_INPUT", Stria::Span{}, "expected <file.stria | dir | stria.toml>");
         }
 
-        const auto t0 = std::chrono::steady_clock::now();
-        Stria::AstPool ast;
-        Stria::Program program;
-        Stria::SemaResult sema;
-        if (!diags.hasErrors()) {
-            if (Stria::loadProgram(inputPath, sources, strings, ast, diags, program) && !diags.hasErrors()) {
-                sema = Stria::checkProgram(ast, program, strings, diags);
+        const auto projRoot = Stria::resolveProjectRoot(inputPath);
+        const auto cacheDir = Stria::resolveProjectCacheDir(projRoot, cacheDirArg);
+        const Stria::ScopedCacheDirOverride cacheScope(cacheDir);
+
+        if (!diags.hasErrors() && !replayArg.empty()) {
+            std::filesystem::path replayPath;
+            bool loadFromFile = false;
+            if (replayArg == "last") {
+                replayPath = cacheDir / "last-failure.json";
+                loadFromFile = true;
+            } else {
+                std::error_code ec;
+                const std::filesystem::path cand(replayArg);
+                if (std::filesystem::is_regular_file(cand, ec) || replayArg.find('/') != std::string::npos
+                    || replayArg.ends_with(".json")) {
+                    replayPath = cand;
+                    loadFromFile = true;
+                } else {
+                    uint64_t parsedSeed = 0;
+                    if (parseU64Strict(replayArg, parsedSeed)) {
+                        if (!hasSeedCli) {
+                            seed = parsedSeed;
+                        }
+                    } else {
+                        replayPath = cand;
+                        loadFromFile = true;
+                    }
+                }
+            }
+            if (loadFromFile) {
+                ReplayRecord rec;
+                std::string replayErr;
+                if (!readReplayRecordFile(replayPath, rec, replayErr)) {
+                    diags.error("E_TEST_REPLAY", Stria::Span{}, replayErr);
+                } else {
+                    if (!hasSeedCli) {
+                        seed = rec.seed;
+                    }
+                    if (!hasFuzzCli && rec.hasIters) {
+                        fuzzIters = rec.iters;
+                    }
+                    if (!hasFilterCli && !rec.filter.empty()) {
+                        filter = rec.filter;
+                    }
+                }
             }
         }
 
-        if (diags.hasErrors()) {
+        const std::unordered_set<std::string> prevFailed =
+            failedOnly ? readLastTestRunFailed(cacheDir) : std::unordered_set<std::string>{};
+
+        const auto t0 = std::chrono::steady_clock::now();
+        Stria::AstPool ast;
+        Stria::Program program;
+        if (!diags.hasErrors()) {
+            (void)Stria::loadProgram(inputPath, sources, strings, ast, diags, program);
+        }
+
+        auto renderTestErrors = [&]() -> int {
             const auto t1 = std::chrono::steady_clock::now();
             const double elapsedMs = std::chrono::duration<double, std::milli>(t1 - t0).count();
             if (jsonMode) {
@@ -871,43 +1879,131 @@ int main(int argc, char** argv)
                 std::cerr << diags.renderHuman(sources);
             }
             return 1;
+        };
+
+        if (diags.hasErrors()) {
+            return renderTestErrors();
         }
 
         const bool entryIsStd =
             (program.entryModuleId < program.modules.size() && program.modules[program.entryModuleId].isStd);
+
+        if (listOnly) {
+            std::vector<std::string> discovered;
+            bool programHasAnyTest = false;
+            for (const auto& lm : program.modules) {
+                if (lm.isStd && !entryIsStd) {
+                    continue;
+                }
+                if (lm.fileRoot == Stria::kInvalidNode || lm.fileRoot >= ast.kinds.size()) {
+                    continue;
+                }
+                const uint32_t start = ast.a[lm.fileRoot];
+                const uint32_t count = ast.b[lm.fileRoot];
+                for (uint32_t di = 0; di < count; ++di) {
+                    const uint64_t idx = static_cast<uint64_t>(start) + static_cast<uint64_t>(di);
+                    if (idx >= ast.listPool.size()) {
+                        break;
+                    }
+                    const Stria::NodeId decl = ast.listPool[static_cast<size_t>(idx)];
+                    if (decl >= ast.kinds.size() || ast.kinds[decl] != Stria::NodeKind::TestDecl) {
+                        continue;
+                    }
+                    programHasAnyTest = true;
+                    std::string testName;
+                    if (ast.names[decl] != Stria::kInvalidSym) {
+                        if (!Stria::unquoteStringLit(strings.view(ast.names[decl]), testName)) {
+                            testName = std::string(strings.view(ast.names[decl]));
+                        }
+                    }
+                    const std::string fullName = lm.pathStr.empty() ? testName : (lm.pathStr + "::" + testName);
+                    if (!filter.empty() && fullName.find(filter) == std::string::npos
+                        && testName.find(filter) == std::string::npos) {
+                        continue;
+                    }
+                    if (failedOnly && !prevFailed.contains(fullName)) {
+                        continue;
+                    }
+                    discovered.push_back(fullName);
+                }
+            }
+            if (discovered.empty()) {
+                const bool failedEmptyOk = (failedOnly && programHasAnyTest && !hasNoTestsCli);
+                const std::string policy = failedEmptyOk
+                    ? std::string("ok")
+                    : (hasNoTestsCli
+                           ? noTestsCli
+                           : (program.manifest && !program.manifest->noTests.empty() ? program.manifest->noTests
+                                                                                     : "ok"));
+                if (policy == "error") {
+                    diags.error("E_TEST_NONE", Stria::Span{}, "no tests matched");
+                    return renderTestErrors();
+                }
+                if (policy == "warn" && !jsonMode) {
+                    std::cerr << "warning: no tests matched\n";
+                }
+            }
+            if (jsonMode) {
+                std::string out = "{\"ok\":true,\"tests\":[";
+                for (size_t i = 0; i < discovered.size(); ++i) {
+                    if (i > 0U) {
+                        out.push_back(',');
+                    }
+                    Stria::appendJsonString(out, discovered[i]);
+                }
+                out += "]}\n";
+                std::cout << out;
+            } else {
+                for (const auto& name : discovered) {
+                    std::cout << name << '\n';
+                }
+            }
+            return 0;
+        }
+
+        const Stria::SemaResult sema = Stria::checkProgram(ast, program, strings, diags);
+        if (diags.hasErrors()) {
+            return renderTestErrors();
+        }
+
         std::vector<uint32_t> selected;
+        bool programHasAnyTest = false;
         for (uint32_t i = 0; i < sema.tests.size(); ++i) {
             const auto& ti = sema.tests[i];
             if (ti.isStd && !entryIsStd) {
                 continue;
             }
+            programHasAnyTest = true;
             const std::string fullName = ti.modulePath.empty() ? ti.name : (ti.modulePath + "::" + ti.name);
             if (!filter.empty() && fullName.find(filter) == std::string::npos
                 && ti.name.find(filter) == std::string::npos) {
+                continue;
+            }
+            if (failedOnly && !prevFailed.contains(fullName)) {
                 continue;
             }
             selected.push_back(i);
         }
 
         if (selected.empty()) {
-            std::string policy = hasNoTestsCli
-                ? noTestsCli
-                : (program.manifest && !program.manifest->noTests.empty() ? program.manifest->noTests : "ok");
+            const bool failedEmptyOk = (failedOnly && programHasAnyTest && !hasNoTestsCli);
+            std::string policy = failedEmptyOk
+                ? std::string("ok")
+                : (hasNoTestsCli
+                       ? noTestsCli
+                       : (program.manifest && !program.manifest->noTests.empty() ? program.manifest->noTests : "ok"));
             if (policy == "error") {
                 diags.error("E_TEST_NONE", Stria::Span{}, "no tests matched");
-                const auto t1 = std::chrono::steady_clock::now();
-                const double elapsedMs = std::chrono::duration<double, std::milli>(t1 - t0).count();
-                if (jsonMode) {
-                    std::cout << diags.renderJson(sources, elapsedMs);
-                } else {
-                    std::cerr << diags.renderHuman(sources);
-                }
-                return 1;
+                return renderTestErrors();
             }
-            if (policy == "warn") {
+            if (policy == "warn" && !jsonMode) {
                 std::cerr << "warning: no tests matched\n";
             }
-            std::cout << "test result: ok. 0 passed, 0 failed\n";
+            if (jsonMode) {
+                std::cout << "{\"ok\":true,\"passed\":0,\"failed\":0,\"tests\":[]}\n";
+            } else {
+                std::cout << "test result: ok. 0 passed, 0 failed\n";
+            }
             return 0;
         }
 
@@ -916,14 +2012,7 @@ int main(int argc, char** argv)
         opts.selectedTestIndices = selected;
         const std::string cCode = Stria::emitProgramC11(ast, strings, sema, diags, &sources, opts);
         if (diags.hasErrors()) {
-            const auto t1 = std::chrono::steady_clock::now();
-            const double elapsedMs = std::chrono::duration<double, std::milli>(t1 - t0).count();
-            if (jsonMode) {
-                std::cout << diags.renderJson(sources, elapsedMs);
-            } else {
-                std::cerr << diags.renderHuman(sources);
-            }
-            return 1;
+            return renderTestErrors();
         }
 
         std::filesystem::path tmpDir;
@@ -951,12 +2040,468 @@ int main(int argc, char** argv)
             }
             return 1;
         }
-        const int runRc = spawnAndWait({binPath.string()}, err);
-        if (runRc < 0) {
-            std::cerr << "stria test: " << err << '\n';
+
+        int finalRc = 0;
+        bool anyFailed = false;
+        uint64_t firstFailSeed = seed;
+        std::string firstFailedName;
+        std::set<std::string> failedNameSet;
+        std::set<std::string> passedNameSet;
+        std::unordered_map<std::string, uint64_t> maxDurationNs;
+        std::vector<TestRunEntry> allRunEntries;
+
+        for (uint32_t si = 0; si < seedsCount; ++si) {
+            const uint64_t curSeed = seed + static_cast<uint64_t>(si);
+            const auto reportPath = tmpDir / ("report_" + std::to_string(si) + ".tsv");
+            const std::vector<std::pair<std::string, std::string>> env = {
+                {"STRIA_TEST_SEED", std::to_string(curSeed)},
+                {"STRIA_TEST_ITERS", std::to_string(fuzzIters)},
+                {"STRIA_TEST_REPORT_FILE", reportPath.string()},
+            };
+            const int runRc = spawnAndWait({binPath.string()}, err, env, /*suppressStdout=*/jsonMode);
+            if (runRc < 0) {
+                if (jsonMode) {
+                    std::string out = "{\"ok\":false,\"error\":";
+                    Stria::appendJsonString(out, err);
+                    out += "}\n";
+                    std::cout << out;
+                } else {
+                    std::cerr << "stria test: " << err << '\n';
+                }
+                return 1;
+            }
+            std::vector<TestRunEntry> entries;
+            if (parseTestReportTsv(reportPath, entries)) {
+                for (const auto& entry : entries) {
+                    auto it = maxDurationNs.find(entry.name);
+                    if (it == maxDurationNs.end() || entry.durationNs > it->second) {
+                        maxDurationNs[entry.name] = entry.durationNs;
+                    }
+                    if (entry.passed) {
+                        passedNameSet.insert(entry.name);
+                    } else {
+                        failedNameSet.insert(entry.name);
+                        if (!anyFailed) {
+                            firstFailSeed = curSeed;
+                            firstFailedName = entry.name;
+                        }
+                        anyFailed = true;
+                    }
+                    allRunEntries.push_back(entry);
+                }
+            }
+            if (runRc != 0) {
+                if (!anyFailed) {
+                    firstFailSeed = curSeed;
+                    if (!selected.empty()) {
+                        const size_t crashIdx = (entries.size() < selected.size()) ? entries.size() : 0U;
+                        const auto& ti = sema.tests[selected[crashIdx]];
+                        firstFailedName = ti.modulePath.empty() ? ti.name : (ti.modulePath + "::" + ti.name);
+                    }
+                }
+                if (failedNameSet.empty() && !firstFailedName.empty()) {
+                    failedNameSet.insert(firstFailedName);
+                }
+                anyFailed = true;
+                finalRc = runRc;
+            }
+        }
+
+        // Persist last test run failed set for `--failed`.
+        {
+            std::set<std::string> nextFailed;
+            if (failedOnly || !filter.empty()) {
+                const auto existingFailed = readLastTestRunFailed(cacheDir);
+                for (const auto& name : existingFailed) {
+                    if (!passedNameSet.contains(name)) {
+                        nextFailed.insert(name);
+                    }
+                }
+            }
+            for (const auto& name : failedNameSet) {
+                nextFailed.insert(name);
+            }
+            std::vector<std::string> failedVec(nextFailed.begin(), nextFailed.end());
+            writeLastTestRunRecord(cacheDir, failedVec);
+        }
+
+        std::vector<std::pair<std::string, uint64_t>> rankedSlowest;
+        if (slowestCount > 0 && !maxDurationNs.empty()) {
+            rankedSlowest.assign(maxDurationNs.begin(), maxDurationNs.end());
+            std::sort(rankedSlowest.begin(), rankedSlowest.end(), [](const auto& a, const auto& b) {
+                if (a.second != b.second) {
+                    return a.second > b.second;
+                }
+                return a.first < b.first;
+            });
+            if (rankedSlowest.size() > static_cast<size_t>(slowestCount)) {
+                rankedSlowest.resize(static_cast<size_t>(slowestCount));
+            }
+        }
+
+        std::string replayHint;
+        if (anyFailed) {
+            std::vector<std::string> failedVec(failedNameSet.begin(), failedNameSet.end());
+            writeLastFailureRecord(cacheDir, firstFailSeed, fuzzIters, firstFailedName, failedVec);
+            replayHint =
+                "stria test --seed " + std::to_string(firstFailSeed) + " --filter " + shellSingleQuote(firstFailedName);
+        }
+
+        if (jsonMode) {
+            size_t totalPassed = 0;
+            size_t totalFailed = 0;
+            for (const auto& e : allRunEntries) {
+                if (e.passed) {
+                    ++totalPassed;
+                } else {
+                    ++totalFailed;
+                }
+            }
+            if (anyFailed && totalFailed == 0) {
+                totalFailed = 1;
+            }
+            std::ostringstream js;
+            js << "{\"ok\":" << (anyFailed ? "false" : "true") << ",\"passed\":" << totalPassed
+               << ",\"failed\":" << totalFailed << ",\"seed\":" << (anyFailed ? firstFailSeed : seed)
+               << ",\"iters\":" << fuzzIters << ",\"tests\":[";
+            for (size_t i = 0; i < allRunEntries.size(); ++i) {
+                if (i > 0U) {
+                    js << ',';
+                }
+                const auto& e = allRunEntries[i];
+                std::string nameJson;
+                Stria::appendJsonString(nameJson, e.name);
+                js << "{\"name\":" << nameJson << ",\"passed\":" << (e.passed ? "true" : "false")
+                   << ",\"duration_ms\":" << std::fixed << std::setprecision(3)
+                   << (static_cast<double>(e.durationNs) / 1000000.0);
+                if (!e.passed && !e.error.empty()) {
+                    std::string errJson;
+                    Stria::appendJsonString(errJson, e.error);
+                    js << ",\"error\":" << errJson;
+                }
+                js << '}';
+            }
+            js << ']';
+            if (!rankedSlowest.empty()) {
+                js << ",\"slowest\":[";
+                for (size_t i = 0; i < rankedSlowest.size(); ++i) {
+                    if (i > 0U) {
+                        js << ',';
+                    }
+                    std::string nameJson;
+                    Stria::appendJsonString(nameJson, rankedSlowest[i].first);
+                    js << "{\"name\":" << nameJson << ",\"duration_ms\":" << std::fixed << std::setprecision(3)
+                       << (static_cast<double>(rankedSlowest[i].second) / 1000000.0) << '}';
+                }
+                js << ']';
+            }
+            if (anyFailed) {
+                std::string hintJson;
+                Stria::appendJsonString(hintJson, replayHint);
+                js << ",\"replay\":" << hintJson;
+            }
+            js << "}\n";
+            std::cout << js.str();
+            return anyFailed ? (finalRc != 0 ? finalRc : 1) : finalRc;
+        }
+
+        if (!rankedSlowest.empty()) {
+            std::cout << "slowest tests:\n";
+            for (const auto& [name, durNs] : rankedSlowest) {
+                const double ms = static_cast<double>(durNs) / 1000000.0;
+                std::ostringstream line;
+                line << "  " << std::fixed << std::setprecision(3) << ms << " ms  " << name << '\n';
+                std::cout << line.str();
+            }
+        }
+
+        if (anyFailed) {
+            std::cout << "replay: " << replayHint << '\n';
+            return finalRc != 0 ? finalRc : 1;
+        }
+        return finalRc;
+    }
+
+    if (cmd == "new") {
+        std::string targetDir;
+        std::string pkgName;
+        bool hasNameCli = false;
+        bool isLib = false;
+
+        for (int i = 2; i < argc; ++i) {
+            const std::string_view arg = argv[i];
+            if (arg == "--lib") {
+                isLib = true;
+            } else if (arg == "--name") {
+                if (i + 1 >= argc) {
+                    std::cerr << "stria new: missing value for '--name'\n";
+                    return 1;
+                }
+                pkgName = argv[++i];
+                hasNameCli = true;
+            } else if (arg.starts_with("--name=")) {
+                pkgName = std::string(arg.substr(7));
+                hasNameCli = true;
+            } else if (arg.starts_with("-")) {
+                std::cerr << "stria new: unknown flag '" << arg << "'\n";
+                return 1;
+            } else if (targetDir.empty()) {
+                targetDir = std::string(arg);
+            } else {
+                std::cerr << "stria new: unexpected extra argument '" << arg << "'\n";
+                return 1;
+            }
+        }
+        if (targetDir.empty()) {
+            std::cerr << "stria new: expected <dir>\n";
             return 1;
         }
-        return runRc;
+        if (hasNameCli && pkgName.empty()) {
+            std::cerr << "stria new: '--name' requires a non-empty package name\n";
+            return 1;
+        }
+
+        std::string trimmedDir = targetDir;
+        while (trimmedDir.size() > 1U && trimmedDir.back() == '/') {
+            trimmedDir.pop_back();
+        }
+        const std::filesystem::path dirPath(trimmedDir);
+        std::error_code ec;
+        const auto symStat = std::filesystem::symlink_status(dirPath, ec);
+        if (ec && ec != std::errc::no_such_file_or_directory) {
+            std::cerr << "stria new: failed to inspect '" << targetDir << "': " << ec.message() << '\n';
+            return 1;
+        }
+        if (!ec && (std::filesystem::exists(symStat) || std::filesystem::is_symlink(symStat))) {
+            std::error_code dirEc;
+            if (!std::filesystem::is_directory(dirPath, dirEc) || dirEc) {
+                std::cerr << "stria new: target '" << targetDir << "' exists and is not a directory\n";
+                return 1;
+            }
+            std::error_code emptyEc;
+            const bool empty = std::filesystem::is_empty(dirPath, emptyEc);
+            if (emptyEc || !empty) {
+                std::cerr << "stria new: target directory '" << targetDir << "' is not empty\n";
+                return 1;
+            }
+        }
+
+        if (!hasNameCli) {
+            std::error_code canonEc;
+            std::filesystem::path resolved = std::filesystem::weakly_canonical(dirPath, canonEc);
+            if (canonEc) {
+                resolved = dirPath.lexically_normal();
+            }
+            std::string normStr = resolved.string();
+            while (normStr.size() > 1U && normStr.back() == '/') {
+                normStr.pop_back();
+            }
+            pkgName = std::filesystem::path(normStr).filename().string();
+        }
+        if (!isValidNewPackageName(pkgName)) {
+            std::cerr << "stria new: invalid package name '" << pkgName << "'\n";
+            return 1;
+        }
+
+        const std::string modIdent = sanitizeModuleIdent(pkgName);
+        const std::string entryRel = isLib ? "src/lib.stria" : "src/main.stria";
+
+        const std::string tomlContent = "# SPDX-FileCopyrightText: 2026 Phosphor Works Team\n"
+                                        "# SPDX-License-Identifier: GPL-3.0-or-later\n"
+                                        "\n"
+                                        "[package]\n"
+                                        "name = \""
+            + pkgName
+            + "\"\n"
+              "version = \"0.1.0\"\n"
+              "edition = \"2026\"\n"
+              "entry = \""
+            + entryRel
+            + "\"\n"
+              "\n"
+              "[test]\n"
+              "no_tests = \"error\"\n";
+
+        const std::string gitignoreContent =
+            "# SPDX-FileCopyrightText: 2026 Phosphor Works Team\n"
+            "# SPDX-License-Identifier: CC0-1.0\n"
+            "\n"
+            "/build/\n"
+            "*.o\n"
+            "*.a\n"
+            "*.so\n";
+
+        std::string srcContent;
+        if (isLib) {
+            srcContent = "// SPDX-FileCopyrightText: 2026 Phosphor Works Team\n"
+                         "// SPDX-License-Identifier: GPL-3.0-or-later\n"
+                         "\n"
+                         "module "
+                + modIdent
+                + "\n"
+                  "\n"
+                  "pub fn add(a: i32, b: i32) -> i32 {\n"
+                  "    a + b\n"
+                  "}\n"
+                  "\n"
+                  "test \"add works\" {\n"
+                  "    assert(add(2, 3) == 5)\n"
+                  "}\n";
+        } else {
+            srcContent = "// SPDX-FileCopyrightText: 2026 Phosphor Works Team\n"
+                         "// SPDX-License-Identifier: GPL-3.0-or-later\n"
+                         "\n"
+                         "module "
+                + modIdent
+                + "\n"
+                  "\n"
+                  "fn add(a: i32, b: i32) -> i32 {\n"
+                  "    a + b\n"
+                  "}\n"
+                  "\n"
+                  "fn main() -> i32 {\n"
+                  "    io.println(\"hello from "
+                + pkgName
+                + "\")\n"
+                  "    0\n"
+                  "}\n"
+                  "\n"
+                  "test \"add works\" {\n"
+                  "    assert(add(2, 3) == 5)\n"
+                  "}\n";
+        }
+
+        std::string ioErr;
+        if (!writeFileText(dirPath / "stria.toml", tomlContent, ioErr)
+            || !writeFileText(dirPath / ".gitignore", gitignoreContent, ioErr)
+            || !writeFileText(dirPath / entryRel, srcContent, ioErr)) {
+            std::cerr << "stria new: " << ioErr << '\n';
+            return 1;
+        }
+        std::cout << "created " << (isLib ? "library" : "package") << " '" << pkgName << "' in " << targetDir << '\n';
+        return 0;
+    }
+
+    if (cmd == "fmt") {
+        bool checkOnly = false;
+        std::vector<std::string> inputs;
+
+        for (int i = 2; i < argc; ++i) {
+            const std::string_view arg = argv[i];
+            if (arg == "--check") {
+                checkOnly = true;
+            } else if (arg.starts_with("-")) {
+                std::cerr << "stria fmt: unknown flag '" << arg << "'\n";
+                return 1;
+            } else {
+                inputs.emplace_back(arg);
+            }
+        }
+        if (inputs.empty()) {
+            std::cerr << "stria fmt: expected at least one <file.stria | dir>\n";
+            return 1;
+        }
+
+        std::vector<std::filesystem::path> files;
+        std::string collectErr;
+        if (!Stria::collectStriaFiles(inputs, files, collectErr)) {
+            std::cerr << "stria fmt: " << collectErr << '\n';
+            return 1;
+        }
+
+        bool needsFormatting = false;
+        for (const auto& file : files) {
+            std::string original;
+            std::string ioErr;
+            if (!readFileText(file, original, ioErr)) {
+                std::cerr << "stria fmt: " << ioErr << '\n';
+                return 1;
+            }
+            std::string formatted;
+            std::string fmtErr;
+            if (!Stria::formatStriaSource(original, formatted, fmtErr)) {
+                std::cerr << "stria fmt: failed to format '" << file.string() << "':\n" << fmtErr;
+                return 1;
+            }
+            if (formatted != original) {
+                if (checkOnly) {
+                    std::cout << file.string() << '\n';
+                    needsFormatting = true;
+                } else {
+                    if (!writeFileText(file, formatted, ioErr)) {
+                        std::cerr << "stria fmt: " << ioErr << '\n';
+                        return 1;
+                    }
+                }
+            }
+        }
+        return (checkOnly && needsFormatting) ? 1 : 0;
+    }
+
+    if (cmd == "lint") {
+        bool fixMode = false;
+        bool dryRun = false;
+        bool jsonMode = false;
+        std::vector<std::string> inputs;
+
+        for (int i = 2; i < argc; ++i) {
+            const std::string_view arg = argv[i];
+            if (arg == "--fix") {
+                fixMode = true;
+            } else if (arg == "--dry-run") {
+                dryRun = true;
+            } else if (arg == "--json") {
+                jsonMode = true;
+            } else if (arg.starts_with("-")) {
+                std::cerr << "stria lint: unknown flag '" << arg << "'\n";
+                return 1;
+            } else {
+                inputs.emplace_back(arg);
+            }
+        }
+        if (inputs.empty()) {
+            std::cerr << "stria lint: expected at least one <file.stria | dir>\n";
+            return 1;
+        }
+
+        std::vector<std::filesystem::path> files;
+        std::string collectErr;
+        if (!Stria::collectStriaFiles(inputs, files, collectErr)) {
+            std::cerr << "stria lint: " << collectErr << '\n';
+            return 1;
+        }
+
+        std::vector<Stria::LintDiagnostic> allDiags;
+        uint32_t totalFixed = 0;
+        const bool applyFixes = fixMode && !dryRun;
+
+        for (const auto& file : files) {
+            std::string original;
+            std::string ioErr;
+            if (!readFileText(file, original, ioErr)) {
+                std::cerr << "stria lint: " << ioErr << '\n';
+                return 1;
+            }
+            Stria::LintFileResult res = Stria::lintStriaSource(file.string(), original, applyFixes);
+            if (applyFixes && !res.hasSyntaxErrors && res.contentChanged) {
+                if (!writeFileText(file, res.updatedContent, ioErr)) {
+                    std::cerr << "stria lint: " << ioErr << '\n';
+                    return 1;
+                }
+            }
+            totalFixed += res.fixedCount;
+            for (auto& d : res.diagnostics) {
+                allDiags.push_back(std::move(d));
+            }
+        }
+
+        const bool ok = allDiags.empty();
+        if (jsonMode) {
+            std::cout << Stria::renderLintJson(allDiags, totalFixed, dryRun, ok);
+        } else if (!allDiags.empty()) {
+            std::cout << Stria::renderLintHuman(allDiags, dryRun);
+        }
+        return ok ? 0 : 1;
     }
 
     if (cmd == "query") {
