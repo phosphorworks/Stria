@@ -41,181 +41,185 @@ struct TestReadBuf {
     bytes: [u8; 32],
 }
 
-// Creates a close-on-exec memfd with extra flags (always setting MFD_CLOEXEC) sized to size bytes.
-pub fn create_memfd_with_flags(name: Str, size: usize, flags: u32) -> MemFd fails i32 {
-    let fd = linux.memfd_create(name, flags | linux.MFD_CLOEXEC)
-    if fd < 0 {
-        fail -fd
+impl MemFd {
+    // Creates a close-on-exec memfd with extra flags (always setting MFD_CLOEXEC) sized to size bytes.
+    pub fn create_with_flags(name: Str, size: usize, flags: u32) -> MemFd fails i32 {
+        let fd = linux.memfd_create(name, flags | linux.MFD_CLOEXEC)
+        if fd < 0 {
+            fail -fd
+        }
+        if size > 0usize {
+            let rc = linux.ftruncate(fd, i64.trunc(size))
+            if rc < 0 {
+                let _ = linux.close(fd)
+                fail -rc
+            }
+        }
+        MemFd.{ fd: fd, size: size }
     }
-    if size > 0usize {
-        let rc = linux.ftruncate(fd, i64.trunc(size))
+
+    // Creates a close-on-exec memfd sized to size bytes via ftruncate.
+    pub fn create(name: Str, size: usize) -> MemFd fails i32 {
+        MemFd.create_with_flags(name, size, linux.MFD_CLOEXEC)?
+    }
+
+    // Reads bytes from memfd m at offset without modifying its file cursor.
+    pub fn read_at(in m: MemFd, offset: i64, inout dst: view mut [u8]) -> usize fails i32 {
+        if m.fd < 0 {
+            fail linux.EBADF
+        }
+        let nr = linux.pread(m.fd, inout dst, offset)
+        if nr < 0i64 {
+            fail i32.trunc(-nr)
+        }
+        usize.trunc(nr)
+    }
+
+    // Writes bytes to memfd m at offset without modifying its file cursor.
+    pub fn write_at(in m: MemFd, offset: i64, src: view [u8]) -> usize fails i32 {
+        if m.fd < 0 {
+            fail linux.EBADF
+        }
+        let nw = linux.pwrite(m.fd, src, offset)
+        if nw < 0i64 {
+            fail i32.trunc(-nw)
+        }
+        usize.trunc(nw)
+    }
+
+    // Closes memfd m and marks its descriptor invalid.
+    pub fn close(inout m: MemFd) -> i32 {
+        if m.fd < 0 {
+            return 0
+        }
+        let rc = linux.close(m.fd)
+        m.fd = -1
+        m.size = 0usize
+        rc
+    }
+}
+
+impl Mapping {
+    // Maps len anonymous private bytes with protection mask prot.
+    pub fn map_anonymous(len: usize, prot: i32) -> Mapping fails i32 {
+        if len == 0usize {
+            fail linux.EINVAL
+        }
+        let (rc, addr) = linux.mmap(0u64, len, prot, linux.MAP_PRIVATE | linux.MAP_ANONYMOUS, -1, 0i64)
         if rc < 0 {
-            let _ = linux.close(fd)
+            fail -rc
+        }
+        Mapping.{ addr: addr, len: len }
+    }
+
+    // Maps len bytes from file descriptor fd at offset with protection prot and visibility flags.
+    pub fn map_file(fd: i32, len: usize, prot: i32, flags: i32, offset: i64) -> Mapping fails i32 {
+        if (fd < 0) or (len == 0usize) or (offset < 0i64) {
+            fail linux.EINVAL
+        }
+        let (rc, addr) = linux.mmap(0u64, len, prot, flags, fd, offset)
+        if rc < 0 {
+            fail -rc
+        }
+        Mapping.{ addr: addr, len: len }
+    }
+
+    // Updates memory protection flags for mapping m via mprotect.
+    pub fn protect(in m: Mapping, prot: i32) fails i32 {
+        if (m.addr == 0u64) or (m.len == 0usize) {
+            fail linux.EINVAL
+        }
+        let rc = linux.mprotect(m.addr, m.len, prot)
+        if rc < 0 {
             fail -rc
         }
     }
-    MemFd.{ fd: fd, size: size }
-}
 
-// Creates a close-on-exec memfd sized to size bytes via ftruncate.
-pub fn create_memfd(name: Str, size: usize) -> MemFd fails i32 {
-    create_memfd_with_flags(name, size, linux.MFD_CLOEXEC)?
-}
+    // Reads one byte at bounds-checked offset off in mapping m.
+    pub fn read_byte(in m: Mapping, off: usize) -> u8 {
+        assert((m.addr != 0u64) and (off < m.len))
+        var b = OneByteBuf.{ ..zeroed }
+        var bm = Slice.as_mut(inout b.bytes)
+        let nr = linux.mem_read(m.addr +% u64.from(off), inout bm)
+        assert(nr == 1i64)
+        b.bytes[0usize]
+    }
 
-// Reads bytes from memfd m at offset without modifying its file cursor.
-pub fn read_at(in m: MemFd, offset: i64, inout dst: view mut [u8]) -> usize fails i32 {
-    if m.fd < 0 {
-        fail linux.EBADF
+    // Writes one byte v at bounds-checked offset off in mapping m.
+    pub fn write_byte(inout m: Mapping, off: usize, v: u8) {
+        assert((m.addr != 0u64) and (off < m.len))
+        var b = OneByteBuf.{ ..zeroed }
+        b.bytes[0usize] = v
+        let nw = linux.mem_write(m.addr +% u64.from(off), Slice.as_view(b.bytes))
+        assert(nw == 1i64)
     }
-    let nr = linux.pread(m.fd, inout dst, offset)
-    if nr < 0i64 {
-        fail i32.trunc(-nr)
-    }
-    usize.trunc(nr)
-}
 
-// Writes bytes to memfd m at offset without modifying its file cursor.
-pub fn write_at(in m: MemFd, offset: i64, src: view [u8]) -> usize fails i32 {
-    if m.fd < 0 {
-        fail linux.EBADF
+    // Copies bytes from src into mapping m starting at bounds-checked offset off.
+    pub fn copy_in(inout m: Mapping, off: usize, src: view [u8]) {
+        let n = Slice.len(src)
+        assert((m.addr != 0u64) and (off <= m.len) and (n <= (m.len - off)))
+        if n == 0usize {
+            return
+        }
+        let nw = linux.mem_write(m.addr +% u64.from(off), src)
+        assert(nw == i64.trunc(n))
     }
-    let nw = linux.pwrite(m.fd, src, offset)
-    if nw < 0i64 {
-        fail i32.trunc(-nw)
-    }
-    usize.trunc(nw)
-}
 
-// Closes memfd m and marks its descriptor invalid.
-pub fn close_memfd(inout m: MemFd) -> i32 {
-    if m.fd < 0 {
-        return 0
+    // Copies bytes from mapping m starting at bounds-checked offset off into dst.
+    pub fn copy_out(in m: Mapping, off: usize, inout dst: view mut [u8]) {
+        let n = Slice.len(dst)
+        assert((m.addr != 0u64) and (off <= m.len) and (n <= (m.len - off)))
+        if n == 0usize {
+            return
+        }
+        let nr = linux.mem_read(m.addr +% u64.from(off), inout dst)
+        assert(nr == i64.trunc(n))
     }
-    let rc = linux.close(m.fd)
-    m.fd = -1
-    m.size = 0usize
-    rc
-}
 
-// Maps len anonymous private bytes with protection mask prot.
-pub fn map_anonymous(len: usize, prot: i32) -> Mapping fails i32 {
-    if len == 0usize {
-        fail linux.EINVAL
+    // Unmaps mapping m and clears its address and length.
+    pub fn unmap(inout m: Mapping) -> i32 {
+        if (m.addr == 0u64) or (m.len == 0usize) {
+            return 0
+        }
+        let rc = linux.munmap(m.addr, m.len)
+        m.addr = 0u64
+        m.len = 0usize
+        rc
     }
-    let (rc, addr) = linux.mmap(0u64, len, prot, linux.MAP_PRIVATE | linux.MAP_ANONYMOUS, -1, 0i64)
-    if rc < 0 {
-        fail -rc
-    }
-    Mapping.{ addr: addr, len: len }
-}
-
-// Maps len bytes from file descriptor fd at offset with protection prot and visibility flags.
-pub fn map_file(fd: i32, len: usize, prot: i32, flags: i32, offset: i64) -> Mapping fails i32 {
-    if (fd < 0) or (len == 0usize) or (offset < 0i64) {
-        fail linux.EINVAL
-    }
-    let (rc, addr) = linux.mmap(0u64, len, prot, flags, fd, offset)
-    if rc < 0 {
-        fail -rc
-    }
-    Mapping.{ addr: addr, len: len }
-}
-
-// Updates memory protection flags for mapping m via mprotect.
-pub fn protect(in m: Mapping, prot: i32) fails i32 {
-    if (m.addr == 0u64) or (m.len == 0usize) {
-        fail linux.EINVAL
-    }
-    let rc = linux.mprotect(m.addr, m.len, prot)
-    if rc < 0 {
-        fail -rc
-    }
-}
-
-// Reads one byte at bounds-checked offset off in mapping m.
-pub fn read_byte(in m: Mapping, off: usize) -> u8 {
-    assert((m.addr != 0u64) and (off < m.len))
-    var b = OneByteBuf.{ ..zeroed }
-    var bm = Slice.as_mut(inout b.bytes)
-    let nr = linux.mem_read(m.addr +% u64.from(off), inout bm)
-    assert(nr == 1i64)
-    b.bytes[0usize]
-}
-
-// Writes one byte v at bounds-checked offset off in mapping m.
-pub fn write_byte(inout m: Mapping, off: usize, v: u8) {
-    assert((m.addr != 0u64) and (off < m.len))
-    var b = OneByteBuf.{ ..zeroed }
-    b.bytes[0usize] = v
-    let nw = linux.mem_write(m.addr +% u64.from(off), Slice.as_view(b.bytes))
-    assert(nw == 1i64)
-}
-
-// Copies bytes from src into mapping m starting at bounds-checked offset off.
-pub fn copy_in(inout m: Mapping, off: usize, src: view [u8]) {
-    let n = Slice.len(src)
-    assert((m.addr != 0u64) and (off <= m.len) and (n <= (m.len - off)))
-    if n == 0usize {
-        return
-    }
-    let nw = linux.mem_write(m.addr +% u64.from(off), src)
-    assert(nw == i64.trunc(n))
-}
-
-// Copies bytes from mapping m starting at bounds-checked offset off into dst.
-pub fn copy_out(in m: Mapping, off: usize, inout dst: view mut [u8]) {
-    let n = Slice.len(dst)
-    assert((m.addr != 0u64) and (off <= m.len) and (n <= (m.len - off)))
-    if n == 0usize {
-        return
-    }
-    let nr = linux.mem_read(m.addr +% u64.from(off), inout dst)
-    assert(nr == i64.trunc(n))
-}
-
-// Unmaps mapping m and clears its address and length.
-pub fn unmap(inout m: Mapping) -> i32 {
-    if (m.addr == 0u64) or (m.len == 0usize) {
-        return 0
-    }
-    let rc = linux.munmap(m.addr, m.len)
-    m.addr = 0u64
-    m.len = 0usize
-    rc
 }
 
 test "memfd shared mapping anonymous mapping protect and error checks work" {
-    var mfd = create_memfd("stria_mmap_test", 4096usize) catch |_| {
+    var mfd = MemFd.create("stria_mmap_test", 4096usize) catch |_| {
         assert(false)
         MemFd.{ fd: -1, size: 0usize }
     }
     assert(mfd.fd >= 0)
     assert(mfd.size == 4096usize)
 
-    var sealed = create_memfd_with_flags("stria_seal_test", 4096usize, MFD_ALLOW_SEALING) catch |_| {
+    var sealed = MemFd.create_with_flags("stria_seal_test", 4096usize, MFD_ALLOW_SEALING) catch |_| {
         assert(false)
         MemFd.{ fd: -1, size: 0usize }
     }
     assert(sealed.fd >= 0)
-    assert(close_memfd(inout sealed) == 0)
+    assert(MemFd.close(inout sealed) == 0)
 
-    var fm = map_file(mfd.fd, 4096usize, PROT_READ | PROT_WRITE, MAP_SHARED, 0i64) catch |_| {
+    var fm = Mapping.map_file(mfd.fd, 4096usize, PROT_READ | PROT_WRITE, MAP_SHARED, 0i64) catch |_| {
         assert(false)
         Mapping.{ addr: 0u64, len: 0usize }
     }
-    write_byte(inout fm, 0usize, 0x5Au8)
-    assert(read_byte(in fm, 0usize) == 0x5Au8)
-    copy_in(inout fm, 16usize, "hello-memfd")
+    Mapping.write_byte(inout fm, 0usize, 0x5Au8)
+    assert(Mapping.read_byte(in fm, 0usize) == 0x5Au8)
+    Mapping.copy_in(inout fm, 16usize, "hello-memfd")
 
     var via_map = TestReadBuf.{ ..zeroed }
     var via_map_s = Slice.sub(Slice.as_mut(inout via_map.bytes), 0usize, 11usize)
-    copy_out(in fm, 16usize, inout via_map_s)
+    Mapping.copy_out(in fm, 16usize, inout via_map_s)
     assert(Slice.sub(Slice.as_view(via_map.bytes), 0usize, 11usize) == "hello-memfd")
 
     // Verify shared writes are visible directly through pread on the memfd descriptor.
     var via_fd = TestReadBuf.{ ..zeroed }
     var via_fd_s = Slice.sub(Slice.as_mut(inout via_fd.bytes), 0usize, 11usize)
-    let nr = read_at(in mfd, 16i64, inout via_fd_s) catch |_| {
+    let nr = MemFd.read_at(in mfd, 16i64, inout via_fd_s) catch |_| {
         assert(false)
         0usize
     }
@@ -225,7 +229,7 @@ test "memfd shared mapping anonymous mapping protect and error checks work" {
     // Negative offsets fail with EINVAL on open memfd.
     var neg_read = false
     var via_fd_s2 = Slice.sub(Slice.as_mut(inout via_fd.bytes), 0usize, 11usize)
-    let _ = (read_at(in mfd, -1i64, inout via_fd_s2) catch |e| {
+    let _ = (MemFd.read_at(in mfd, -1i64, inout via_fd_s2) catch |e| {
         assert(e == linux.EINVAL)
         neg_read = true
         0usize
@@ -233,41 +237,41 @@ test "memfd shared mapping anonymous mapping protect and error checks work" {
     assert(neg_read)
 
     var neg_write = false
-    let _ = (write_at(in mfd, -1i64, "x") catch |e| {
+    let _ = (MemFd.write_at(in mfd, -1i64, "x") catch |e| {
         assert(e == linux.EINVAL)
         neg_write = true
         0usize
     })
     assert(neg_write)
 
-    let nw = write_at(in mfd, 64i64, "pwrite-ok") catch |_| {
+    let nw = MemFd.write_at(in mfd, 64i64, "pwrite-ok") catch |_| {
         assert(false)
         0usize
     }
     assert(nw == 9usize)
     var via_map2 = TestReadBuf.{ ..zeroed }
     var via_map2_s = Slice.sub(Slice.as_mut(inout via_map2.bytes), 0usize, 9usize)
-    copy_out(in fm, 64usize, inout via_map2_s)
+    Mapping.copy_out(in fm, 64usize, inout via_map2_s)
     assert(Slice.sub(Slice.as_view(via_map2.bytes), 0usize, 9usize) == "pwrite-ok")
 
-    assert(unmap(inout fm) == 0)
-    assert(unmap(inout fm) == 0)
+    assert(Mapping.unmap(inout fm) == 0)
+    assert(Mapping.unmap(inout fm) == 0)
 
     // protect after unmap fails with EINVAL.
     var prot_unmapped = false
-    let _ = (protect(in fm, PROT_READ) catch |e| {
+    let _ = (Mapping.protect(in fm, PROT_READ) catch |e| {
         assert(e == linux.EINVAL)
         prot_unmapped = true
     })
     assert(prot_unmapped)
 
-    assert(close_memfd(inout mfd) == 0)
-    assert(close_memfd(inout mfd) == 0)
+    assert(MemFd.close(inout mfd) == 0)
+    assert(MemFd.close(inout mfd) == 0)
 
-    // read_at and write_at after close_memfd fail with EBADF.
+    // read_at and write_at after MemFd.close fail with EBADF.
     var closed_r = false
     var via_fd_s3 = Slice.sub(Slice.as_mut(inout via_fd.bytes), 0usize, 11usize)
-    let _ = (read_at(in mfd, 0i64, inout via_fd_s3) catch |e| {
+    let _ = (MemFd.read_at(in mfd, 0i64, inout via_fd_s3) catch |e| {
         assert(e == linux.EBADF)
         closed_r = true
         0usize
@@ -275,16 +279,16 @@ test "memfd shared mapping anonymous mapping protect and error checks work" {
     assert(closed_r)
 
     var closed_w = false
-    let _ = (write_at(in mfd, 0i64, "x") catch |e| {
+    let _ = (MemFd.write_at(in mfd, 0i64, "x") catch |e| {
         assert(e == linux.EBADF)
         closed_w = true
         0usize
     })
     assert(closed_w)
 
-    // Invalid create_memfd names and invalid map_anonymous/map_file arguments fail with EINVAL.
+    // Invalid MemFd.create names and invalid Mapping.map_anonymous/map_file arguments fail with EINVAL.
     var empty_name = false
-    let _ = (create_memfd("", 4096usize) catch |e| {
+    let _ = (MemFd.create("", 4096usize) catch |e| {
         assert(e == linux.EINVAL)
         empty_name = true
         MemFd.{ fd: -1, size: 0usize }
@@ -296,7 +300,7 @@ test "memfd shared mapping anonymous mapping protect and error checks work" {
     Vec.push(inout nul_name_bytes, 0u8)
     Vec.push(inout nul_name_bytes, 'b')
     var nul_name = false
-    let _ = (create_memfd(Vec.as_slice(nul_name_bytes), 4096usize) catch |e| {
+    let _ = (MemFd.create(Vec.as_slice(nul_name_bytes), 4096usize) catch |e| {
         assert(e == linux.EINVAL)
         nul_name = true
         MemFd.{ fd: -1, size: 0usize }
@@ -306,7 +310,7 @@ test "memfd shared mapping anonymous mapping protect and error checks work" {
     var long_name_bytes = Vec.[u8].new()
     Vec.resize(inout long_name_bytes, 250usize, 'x')
     var long_name = false
-    let _ = (create_memfd(Vec.as_slice(long_name_bytes), 4096usize) catch |e| {
+    let _ = (MemFd.create(Vec.as_slice(long_name_bytes), 4096usize) catch |e| {
         assert(e == linux.EINVAL)
         long_name = true
         MemFd.{ fd: -1, size: 0usize }
@@ -314,7 +318,7 @@ test "memfd shared mapping anonymous mapping protect and error checks work" {
     assert(long_name)
 
     var anon_zero = false
-    let _ = (map_anonymous(0usize, PROT_READ) catch |e| {
+    let _ = (Mapping.map_anonymous(0usize, PROT_READ) catch |e| {
         assert(e == linux.EINVAL)
         anon_zero = true
         Mapping.{ addr: 0u64, len: 0usize }
@@ -322,24 +326,24 @@ test "memfd shared mapping anonymous mapping protect and error checks work" {
     assert(anon_zero)
 
     var file_bad = false
-    let _ = (map_file(-1, 4096usize, PROT_READ, MAP_SHARED, 0i64) catch |e| {
+    let _ = (Mapping.map_file(-1, 4096usize, PROT_READ, MAP_SHARED, 0i64) catch |e| {
         assert(e == linux.EINVAL)
         file_bad = true
         Mapping.{ addr: 0u64, len: 0usize }
     })
     assert(file_bad)
 
-    var am = map_anonymous(4096usize, PROT_READ | PROT_WRITE) catch |_| {
+    var am = Mapping.map_anonymous(4096usize, PROT_READ | PROT_WRITE) catch |_| {
         assert(false)
         Mapping.{ addr: 0u64, len: 0usize }
     }
-    copy_in(inout am, 128usize, "anon-data")
-    let _ = (protect(in am, PROT_READ) catch |_| {
+    Mapping.copy_in(inout am, 128usize, "anon-data")
+    let _ = (Mapping.protect(in am, PROT_READ) catch |_| {
         assert(false)
     })
     var anon_out = TestReadBuf.{ ..zeroed }
     var anon_s = Slice.sub(Slice.as_mut(inout anon_out.bytes), 0usize, 9usize)
-    copy_out(in am, 128usize, inout anon_s)
+    Mapping.copy_out(in am, 128usize, inout anon_s)
     assert(Slice.sub(Slice.as_view(anon_out.bytes), 0usize, 9usize) == "anon-data")
-    assert(unmap(inout am) == 0)
+    assert(Mapping.unmap(inout am) == 0)
 }

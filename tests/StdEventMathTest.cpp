@@ -43,56 +43,59 @@ struct HookNode {
 }
 
 fn main() -> i32 needs Alloc {
-    var eb = bus.new.[TransformEvent]()
-    let s1 = bus.subscribe(inout eb, 10u64)
-    let s2 = bus.subscribe(inout eb, 20u64)
+    var eb = bus.EventBus.[TransformEvent].new()
+    let s1 = bus.EventBus.subscribe(inout eb, 10u64)
+    let s2 = bus.EventBus.subscribe(inout eb, 20u64)
 
-    var pool = cnode.new.[HookNode]()
-    var head = cnode.list_head_new(1u32)
-    let g1 = cnode.register_listener(inout pool, inout head, HookNode.{ listener_tag: 100u64 })
-    defer { let _ = cnode.guard_release(move g1, inout pool, inout head) }
+    var pool = cnode.CNodePool.[HookNode].new()
+    var head = cnode.CListHead.new(1u32)
+    let g1 = cnode.CNodePool.register_listener(inout pool, inout head, HookNode.{ listener_tag: 100u64 })
+    defer { let _ = cnode.ListenerGuard.release(move g1, inout pool, inout head) }
 
     // Grow the pinned pool across multiple chunks while g1 stays registered.
     var extra = Vec.[cnode.NodeId].with_capacity(24usize)
     for i in 0u64..24u64 {
-        let id = cnode.insert_linked(inout pool, inout head, HookNode.{ listener_tag: 200u64 + i })
+        let id = cnode.CNodePool.insert_linked(inout pool, inout head, HookNode.{ listener_tag: 200u64 + i })
         Vec.push(inout extra, id)
     }
 
-    bus.post(inout eb, TransformEvent.{ angle: f32.trunc(scalar.FRAC_PI_2), tx: 3.0f32, ty: 4.0f32 })
-    bus.post(inout eb, TransformEvent.{ angle: 0.0f32, tx: 1.0f32, ty: -2.0f32 })
+    bus.EventBus.post(inout eb, TransformEvent.{ angle: f32.trunc(scalar.FRAC_PI_2), tx: 3.0f32, ty: 4.0f32 })
+    bus.EventBus.post(inout eb, TransformEvent.{ angle: 0.0f32, tx: 1.0f32, ty: -2.0f32 })
 
     var accum_x: f32 = 0.0f32
-    let flushed = bus.flush(inout eb, |inout b, id, _tag, in e| {
-        let m = mat.mat4_mul(mat.mat4_translate(vec.vec3(e.tx, e.ty, 0.0f32)), mat.mat4_rotate_z(e.angle))
-        let pt = mat.mat4_mul_vec(m, vec.vec4(1.0f32, 0.0f32, 0.0f32, 1.0f32))
+    let flushed = bus.EventBus.flush(inout eb, |inout b, id, _tag, in e| {
+        let m = mat.Mat4.mul(
+            mat.Mat4.[f32].translate(vec.Vec3.[f32].new(e.tx, e.ty, 0.0f32)),
+            mat.Mat4.[f32].rotate_z(e.angle),
+        )
+        let pt = mat.Mat4.mul_vec(m, vec.Vec4.[f32].new(1.0f32, 0.0f32, 0.0f32, 1.0f32))
         accum_x = accum_x + pt.x
         if id == s1 {
-            let _ = bus.unsubscribe(inout b, s2)
+            let _ = bus.EventBus.unsubscribe(inout b, s2)
         }
     })
     assert(flushed == 2usize)
-    assert(bus.len(eb) == 1usize)
-    assert(scalar.approx_eq_f32(accum_x, 5.0f32, 1.0e-4f32))
+    assert(bus.EventBus.len(eb) == 1usize)
+    assert(scalar.approx_eq.[f32](accum_x, 5.0f32, 1.0e-4f32))
 
-    let qz = quat.from_axis_angle(vec.vec3(0.0f32, 0.0f32, 1.0f32), f32.trunc(scalar.FRAC_PI_2))
-    let qrot = quat.rotate(qz, vec.vec3(1.0f32, 0.0f32, 0.0f32))
-    assert(scalar.approx_eq_f32(qrot.y, 1.0f32, 1.0e-5f32))
+    let qz = quat.Quat.[f32].from_axis_angle(vec.Vec3.[f32].new(0.0f32, 0.0f32, 1.0f32), f32.trunc(scalar.FRAC_PI_2))
+    let qrot = quat.Quat.rotate(qz, vec.Vec3.[f32].new(1.0f32, 0.0f32, 0.0f32))
+    assert(scalar.approx_eq.[f32](qrot.y, 1.0f32, 1.0e-5f32))
 
-    var dm = dyn_mat.identity_f64(3usize)
-    dyn_mat.set(inout dm, 0usize, 2usize, 7.0)
-    let dm_view = dyn_mat.as_view(in dm)
-    let dm_sub = mat_view.view_submatrix(dm_view, 0usize, 1usize, 2usize, 2usize)
-    assert(scalar.approx_eq_f64(mat_view.view_get(dm_sub, 0usize, 1usize), 7.0, 1.0e-12))
+    var dm = dyn_mat.DynMat.[f64].identity(3usize)
+    dyn_mat.DynMat.set(inout dm, 0usize, 2usize, 7.0)
+    let dm_view = dyn_mat.DynMat.as_view(in dm)
+    let dm_sub = mat_view.MatView.submatrix(dm_view, 0usize, 1usize, 2usize, 2usize)
+    assert(scalar.approx_eq.[f64](mat_view.MatView.get(dm_sub, 0usize, 1usize), 7.0, 1.0e-12))
 
-    let visited = cnode.list_for_each(inout pool, inout head, |inout _p, inout _h, _id, _node| {})
+    let visited = cnode.CNodePool.list_for_each(inout pool, inout head, |inout _p, inout _h, _id, _node| {})
     assert(visited == 25usize)
 
     let en = Vec.len(extra)
     for i in 0usize..en {
-        assert(cnode.unlink_and_remove(inout pool, inout head, extra[i]))
+        assert(cnode.CNodePool.unlink_and_remove(inout pool, inout head, extra[i]))
     }
-    assert(cnode.list_len(head) == 1usize)
+    assert(cnode.CListHead.len(head) == 1usize)
 
     io.println("ok")
     0
@@ -116,7 +119,7 @@ import std/math/mat_view as mv
 
 fn bad(in v: mv.MatViewMut[f64]) {
     var w = v
-    let _ = mv.view_mut_get(in w, 0usize, 0usize)
+    let _ = mv.MatViewMut.get(in w, 0usize, 0usize)
 }
 
 fn main() {}
@@ -132,9 +135,9 @@ import std/math/dyn_mat as dyn_mat
 import std/math/mat_view as mv
 
 fn bad() needs Alloc {
-    let dm = dyn_mat.identity_f64(2usize)
-    let v = dyn_mat.as_view(in dm)
-    let _ = mv.view_get(move v, 0usize, 0usize)
+    let dm = dyn_mat.DynMat.[f64].identity(2usize)
+    let v = dyn_mat.DynMat.as_view(in dm)
+    let _ = mv.MatView.get(move v, 0usize, 0usize)
 }
 
 fn main() {}
@@ -150,10 +153,10 @@ import std/math/dyn_mat as dyn_mat
 import std/math/mat_view as mv
 
 fn bad() needs Alloc {
-    var dm = dyn_mat.identity_f64(2usize)
-    var m = dyn_mat.as_view_mut(inout dm)
-    let _ = dyn_mat.get(in dm, 0usize, 0usize)
-    mv.view_mut_set(inout m, 0usize, 0usize, 1.0)
+    var dm = dyn_mat.DynMat.[f64].identity(2usize)
+    var m = dyn_mat.DynMat.as_view_mut(inout dm)
+    let _ = dyn_mat.DynMat.get(in dm, 0usize, 0usize)
+    mv.MatViewMut.set(inout m, 0usize, 0usize, 1.0)
 }
 
 fn main() {}
@@ -169,14 +172,14 @@ import std/math/dyn_mat as dyn_mat
 import std/math/mat_view as mv
 
 fn touch_both(inout v: mv.MatViewMut[f64], in dm: dyn_mat.DynMat[f64]) {
-    mv.view_mut_set(inout v, 0usize, 0usize, dyn_mat.get(in dm, 0usize, 0usize))
+    mv.MatViewMut.set(inout v, 0usize, 0usize, dyn_mat.DynMat.get(in dm, 0usize, 0usize))
 }
 
 fn bad() needs Alloc {
-    var dm = dyn_mat.identity_f64(4usize)
-    var m = dyn_mat.as_view_mut(inout dm)
-    var msub = mv.view_mut_submatrix(move m, 0usize, 0usize, 2usize, 2usize)
-    var msub_t = mv.view_mut_transpose(move msub)
+    var dm = dyn_mat.DynMat.[f64].identity(4usize)
+    var m = dyn_mat.DynMat.as_view_mut(inout dm)
+    var msub = mv.MatViewMut.submatrix(move m, 0usize, 0usize, 2usize, 2usize)
+    var msub_t = mv.MatViewMut.transpose(move msub)
     touch_both(inout msub_t, in dm)
 }
 

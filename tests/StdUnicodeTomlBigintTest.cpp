@@ -53,19 +53,19 @@ fn main() needs Alloc {
     String.push_str(inout cfg, "modulus = \"340282366920938460843936948965011886881\"\n")
     String.push_str(inout cfg, "exponent = 65537\n")
 
-    let doc = toml.parse(String.as_str(cfg)) catch |_| {
+    let doc = toml.TomlDoc.parse(String.as_str(cfg)) catch |_| {
         assert(false)
         return
     }
-    let formatted = toml.format(in doc)
-    let doc2 = toml.parse(String.as_str(formatted)) catch |_| {
+    let formatted = toml.TomlDoc.format(in doc)
+    let doc2 = toml.TomlDoc.parse(String.as_str(formatted)) catch |_| {
         assert(false)
         return
     }
 
     // Unicode case, width, grapheme, and UTF-16 round-trip on values from TOML.
-    match toml.get_path(in doc2, "service.label") {
-        .Some(id) => match toml.as_str(in doc2, id) {
+    match toml.TomlDoc.get_path(in doc2, "service.label") {
+        .Some(id) => match toml.TomlDoc.as_str(in doc2, id) {
             .Some(lbl) => {
                 let lo = ucase.to_lower(lbl)
                 assert(ucase.eq_ignore_case(lbl, String.as_str(lo)))
@@ -77,8 +77,8 @@ fn main() needs Alloc {
         .None => assert(false),
     }
 
-    match toml.get_path(in doc2, "service.tag") {
-        .Some(id) => match toml.as_str(in doc2, id) {
+    match toml.TomlDoc.get_path(in doc2, "service.tag") {
+        .Some(id) => match toml.TomlDoc.as_str(in doc2, id) {
             .Some(tag) => {
                 assert(width.str_width(tag) == 5usize)
                 assert(grapheme.count_graphemes(tag) == 3usize)
@@ -96,8 +96,8 @@ fn main() needs Alloc {
     }
 
     // Base32 and Percent round-trips.
-    match toml.get_path(in doc2, "service.token") {
-        .Some(id) => match toml.as_str(in doc2, id) {
+    match toml.TomlDoc.get_path(in doc2, "service.token") {
+        .Some(id) => match toml.TomlDoc.as_str(in doc2, id) {
             .Some(tok) => {
                 let b32 = base32.encode(tok)
                 assert(String.as_str(b32) == "MZXW6YTBOI======")
@@ -112,8 +112,8 @@ fn main() needs Alloc {
         .None => assert(false),
     }
 
-    match toml.get_path(in doc2, "service.query") {
-        .Some(id) => match toml.as_str(in doc2, id) {
+    match toml.TomlDoc.get_path(in doc2, "service.query") {
+        .Some(id) => match toml.TomlDoc.as_str(in doc2, id) {
             .Some(q) => {
                 let qenc = percent.encode_query(q)
                 assert(String.as_str(qenc) == "hello+world%2Bstria")
@@ -129,43 +129,43 @@ fn main() needs Alloc {
     }
 
     // BigInt 128-bit modular exponentiation and signed arithmetic.
-    match toml.get_path(in doc2, "service.modulus") {
-        .Some(id) => match toml.as_str(in doc2, id) {
+    match toml.TomlDoc.get_path(in doc2, "service.modulus") {
+        .Some(id) => match toml.TomlDoc.as_str(in doc2, id) {
             .Some(mod_s) => {
-                let n = bigint.from_str(mod_s) catch |_| {
+                let n = bigint.BigUint.from_str(mod_s) catch |_| {
                     assert(false)
-                    bigint.zero()
+                    bigint.BigUint.zero()
                 }
-                let e = bigint.from_u64(65537u64)
-                let d = bigint.from_str("196442361873243903843228745541797845217") catch |_| {
+                let e = bigint.BigUint.from_u64(65537u64)
+                let d = bigint.BigUint.from_str("196442361873243903843228745541797845217") catch |_| {
                     assert(false)
-                    bigint.zero()
+                    bigint.BigUint.zero()
                 }
-                let msg = bigint.from_hex("0x123456789abcdef0fedcba9876543210") catch |_| {
+                let msg = bigint.BigUint.from_hex("0x123456789abcdef0fedcba9876543210") catch |_| {
                     assert(false)
-                    bigint.zero()
+                    bigint.BigUint.zero()
                 }
-                let ct = bigint.mod_pow(in msg, in e, in n) catch |_| {
+                let ct = bigint.BigUint.mod_pow(in msg, in e, in n) catch |_| {
                     assert(false)
-                    bigint.zero()
+                    bigint.BigUint.zero()
                 }
-                let pt = bigint.mod_pow(in ct, in d, in n) catch |_| {
+                let pt = bigint.BigUint.mod_pow(in ct, in d, in n) catch |_| {
                     assert(false)
-                    bigint.zero()
+                    bigint.BigUint.zero()
                 }
-                assert(!bigint.is_zero(in msg))
-                assert(!bigint.eq(in ct, in msg))
-                assert(bigint.eq(in pt, in msg))
+                assert(!bigint.BigUint.is_zero(in msg))
+                assert(!bigint.BigUint.eq(in ct, in msg))
+                assert(bigint.BigUint.eq(in pt, in msg))
             }
             .None => assert(false),
         },
         .None => assert(false),
     }
 
-    let neg = bigint.i_from_i64(-42i64)
-    let pos = bigint.i_from_i64(100i64)
-    let sum = bigint.i_add(in neg, in pos)
-    let sum_s = bigint.i_to_str(in sum)
+    let neg = bigint.BigInt.from_i64(-42i64)
+    let pos = bigint.BigInt.from_i64(100i64)
+    let sum = bigint.BigInt.add(in neg, in pos)
+    let sum_s = bigint.BigInt.to_str(in sum)
     assert(String.as_str(sum_s) == "58")
 
     io.println("unicode toml bigint ok")
@@ -213,6 +213,7 @@ TEST(StdUnicodeTomlBigintTest, AllEightPortableModulesPassFilteredStriaTest)
             runCommand({STRIA_BIN_PATH, "test", (stdDir / mod).string(), "--filter", modFilter, "--no-tests=error"});
         EXPECT_EQ(res.exitCode, 0) << "stdout:\n" << res.stdoutText << "\nstderr:\n" << res.stderrText;
         EXPECT_TRUE(res.stderrText.empty()) << res.stderrText;
+        EXPECT_NE(res.stdoutText.find("PASS " + modFilter), std::string::npos) << res.stdoutText;
         EXPECT_NE(res.stdoutText.find("test result: ok."), std::string::npos) << res.stdoutText;
         EXPECT_NE(res.stdoutText.find("0 failed"), std::string::npos) << res.stdoutText;
     }

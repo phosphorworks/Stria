@@ -11,202 +11,204 @@ pub struct EventBus[E] {
     queue: Vec[E],
 }
 
-// Creates an empty EventBus with default capacities.
-pub fn new[E]() -> EventBus[E] needs Alloc {
-    EventBus.[E].{
-        sig: signal.new.[E](),
-        queue: Vec.[E].new(),
-    }
-}
-
-// Creates an empty EventBus with reserved subscriber and queue capacities.
-pub fn with_capacity[E](sub_cap: usize, queue_cap: usize) -> EventBus[E] needs Alloc {
-    EventBus.[E].{
-        sig: signal.with_capacity.[E](sub_cap),
-        queue: Vec.[E].with_capacity(queue_cap),
-    }
-}
-
-// Registers a subscriber on the event bus and returns its generational SubId.
-pub fn subscribe[E](inout bus: EventBus[E], sub_tag: u64) -> signal.SubId needs Alloc {
-    signal.subscribe(inout bus.sig, sub_tag)
-}
-
-// Removes a subscriber from the event bus. Stale or null handles return false.
-pub fn unsubscribe[E](inout bus: EventBus[E], id: signal.SubId) -> bool {
-    signal.unsubscribe(inout bus.sig, id)
-}
-
-// Reports whether a subscriber handle is active on the event bus.
-pub fn is_subscribed[E](in bus: EventBus[E], id: signal.SubId) -> bool {
-    signal.is_subscribed(in bus.sig, id)
-}
-
-// Returns the tag for a live subscriber, or None for stale handles.
-pub fn tag[E](in bus: EventBus[E], id: signal.SubId) -> Option[u64] {
-    signal.tag(in bus.sig, id)
-}
-
-// Returns the number of live subscribers on the event bus.
-pub fn len[E](in bus: EventBus[E]) -> usize {
-    signal.len(in bus.sig)
-}
-
-// Reports whether the event bus has zero live subscribers.
-pub fn is_empty[E](in bus: EventBus[E]) -> bool {
-    signal.is_empty(in bus.sig)
-}
-
-// Returns the number of events waiting in the queue.
-pub fn pending_len[E](in bus: EventBus[E]) -> usize {
-    Vec.len(bus.queue)
-}
-
-// Removes all subscribers and clears queued events.
-pub fn clear[E](inout bus: EventBus[E]) {
-    signal.clear(inout bus.sig)
-    Vec.clear(inout bus.queue)
-}
-
-// Removes all subscribers while keeping queued events intact.
-pub fn clear_subscribers[E](inout bus: EventBus[E]) {
-    signal.clear(inout bus.sig)
-}
-
-// Discards all queued events while keeping subscribers active.
-pub fn clear_queue[E](inout bus: EventBus[E]) {
-    Vec.clear(inout bus.queue)
-}
-
-// Enqueues an event for deferred FIFO dispatch on the next flush.
-pub fn post[E](inout bus: EventBus[E], move ev: E) needs Alloc {
-    Vec.push(inout bus.queue, move ev)
-}
-
-// Dispatches an event immediately to all live subscribers on the event bus.
-pub fn emit[E](
-    inout bus: EventBus[E],
-    in ev: E,
-    on_event: fn mut(inout EventBus[E], signal.SubId, u64, in E) needs Alloc
-) -> usize needs Alloc {
-    var cb = on_event
-    let snap = signal.snapshot_live_ids(in bus.sig)
-    bus.sig.emitting = bus.sig.emitting + 1u32
-    var delivered: usize = 0usize
-    let n = Vec.len(snap)
-    for i in 0usize..n {
-        let id = snap[i]
-        match Table.get(bus.sig.slots, id) {
-            .Some(row) => {
-                cb(inout bus, id, row.tag, in ev)
-                delivered = delivered + 1usize
-            },
-            .None => {},
+impl[E] EventBus[E] {
+    // Creates an empty EventBus with default capacities.
+    pub fn new() -> EventBus[E] needs Alloc {
+        EventBus.[E].{
+            sig: signal.Signal.[E].new(),
+            queue: Vec.[E].new(),
         }
     }
-    bus.sig.emitting = bus.sig.emitting - 1u32
-    if (bus.sig.emitting == 0u32) and (Vec.len(bus.sig.order) > (Table.len(bus.sig.slots) * 2usize)) {
-        signal.compact_order(inout bus.sig)
-    }
-    delivered
-}
 
-// Alias for emit.
-pub fn publish[E](
-    inout bus: EventBus[E],
-    in ev: E,
-    on_event: fn mut(inout EventBus[E], signal.SubId, u64, in E) needs Alloc
-) -> usize needs Alloc {
-    emit(inout bus, in ev, on_event)
-}
+    // Creates an empty EventBus with reserved subscriber and queue capacities.
+    pub fn with_capacity(sub_cap: usize, queue_cap: usize) -> EventBus[E] needs Alloc {
+        EventBus.[E].{
+            sig: signal.Signal.[E].with_capacity(sub_cap),
+            queue: Vec.[E].with_capacity(queue_cap),
+        }
+    }
 
-// Drains all events queued prior to this call in FIFO order and dispatches each to live subscribers.
-// Events posted by callbacks remain in the queue for the next flush call.
-// Returns the number of queued events dispatched.
-pub fn flush[E](
-    inout bus: EventBus[E],
-    on_event: fn mut(inout EventBus[E], signal.SubId, u64, in E) needs Alloc
-) -> usize needs Alloc {
-    var cb = on_event
-    let n = Vec.len(bus.queue)
-    if n == 0usize {
-        return 0usize
+    // Registers a subscriber on the event bus and returns its generational SubId.
+    pub fn subscribe(inout bus: EventBus[E], sub_tag: u64) -> signal.SubId needs Alloc {
+        signal.Signal.[E].subscribe(inout bus.sig, sub_tag)
     }
-    var rev = Vec.[E].with_capacity(n)
-    loop {
-        match Vec.pop(inout bus.queue) {
-            .Some(item) => Vec.push(inout rev, move item),
-            .None => { break },
-        }
-    }
-    var dispatched: usize = 0usize
-    loop {
-        match Vec.pop(inout rev) {
-            .Some(ev) => {
-                let _ = emit(inout bus, in ev, |inout b, id, sub_tag, e| {
-                    cb(inout b, id, sub_tag, in e)
-                })
-                dispatched = dispatched + 1usize
-            },
-            .None => { break },
-        }
-    }
-    dispatched
-}
 
-// Drains all queued events in FIFO order directly into a consumer closure.
-pub fn drain_queue[E](inout bus: EventBus[E], on_event: fn mut(move E) needs Alloc) -> usize needs Alloc {
-    var cb = on_event
-    let n = Vec.len(bus.queue)
-    if n == 0usize {
-        return 0usize
+    // Removes a subscriber from the event bus. Stale or null handles return false.
+    pub fn unsubscribe(inout bus: EventBus[E], id: signal.SubId) -> bool {
+        signal.Signal.[E].unsubscribe(inout bus.sig, id)
     }
-    var rev = Vec.[E].with_capacity(n)
-    loop {
-        match Vec.pop(inout bus.queue) {
-            .Some(item) => Vec.push(inout rev, move item),
-            .None => { break },
+
+    // Reports whether a subscriber handle is active on the event bus.
+    pub fn is_subscribed(in bus: EventBus[E], id: signal.SubId) -> bool {
+        signal.Signal.[E].is_subscribed(in bus.sig, id)
+    }
+
+    // Returns the tag for a live subscriber, or None for stale handles.
+    pub fn tag(in bus: EventBus[E], id: signal.SubId) -> Option[u64] {
+        signal.Signal.[E].tag(in bus.sig, id)
+    }
+
+    // Returns the number of live subscribers on the event bus.
+    pub fn len(in bus: EventBus[E]) -> usize {
+        signal.Signal.[E].len(in bus.sig)
+    }
+
+    // Reports whether the event bus has zero live subscribers.
+    pub fn is_empty(in bus: EventBus[E]) -> bool {
+        signal.Signal.[E].is_empty(in bus.sig)
+    }
+
+    // Returns the number of events waiting in the queue.
+    pub fn pending_len(in bus: EventBus[E]) -> usize {
+        Vec.len(bus.queue)
+    }
+
+    // Removes all subscribers and clears queued events.
+    pub fn clear(inout bus: EventBus[E]) {
+        signal.Signal.[E].clear(inout bus.sig)
+        Vec.clear(inout bus.queue)
+    }
+
+    // Removes all subscribers while keeping queued events intact.
+    pub fn clear_subscribers(inout bus: EventBus[E]) {
+        signal.Signal.[E].clear(inout bus.sig)
+    }
+
+    // Discards all queued events while keeping subscribers active.
+    pub fn clear_queue(inout bus: EventBus[E]) {
+        Vec.clear(inout bus.queue)
+    }
+
+    // Enqueues an event for deferred FIFO dispatch on the next flush.
+    pub fn post(inout bus: EventBus[E], move ev: E) needs Alloc {
+        Vec.push(inout bus.queue, move ev)
+    }
+
+    // Dispatches an event immediately to all live subscribers on the event bus.
+    pub fn emit(
+        inout bus: EventBus[E],
+        in ev: E,
+        on_event: fn mut(inout EventBus[E], signal.SubId, u64, in E) needs Alloc
+    ) -> usize needs Alloc {
+        var cb = on_event
+        let snap = signal.Signal.[E].snapshot_live_ids(in bus.sig)
+        bus.sig.emitting = bus.sig.emitting + 1u32
+        var delivered: usize = 0usize
+        let n = Vec.len(snap)
+        for i in 0usize..n {
+            let id = snap[i]
+            match Table.get(bus.sig.slots, id) {
+                .Some(row) => {
+                    cb(inout bus, id, row.tag, in ev)
+                    delivered = delivered + 1usize
+                },
+                .None => {},
+            }
         }
-    }
-    var drained: usize = 0usize
-    loop {
-        match Vec.pop(inout rev) {
-            .Some(ev) => {
-                cb(move ev)
-                drained = drained + 1usize
-            },
-            .None => { break },
+        bus.sig.emitting = bus.sig.emitting - 1u32
+        if (bus.sig.emitting == 0u32) and (Vec.len(bus.sig.order) > (Table.len(bus.sig.slots) * 2usize)) {
+            signal.Signal.[E].compact_order(inout bus.sig)
         }
+        delivered
     }
-    drained
+
+    // Alias for emit.
+    pub fn publish(
+        inout bus: EventBus[E],
+        in ev: E,
+        on_event: fn mut(inout EventBus[E], signal.SubId, u64, in E) needs Alloc
+    ) -> usize needs Alloc {
+        EventBus.[E].emit(inout bus, in ev, on_event)
+    }
+
+    // Drains all events queued prior to this call in FIFO order and dispatches each to live subscribers.
+    // Events posted by callbacks remain in the queue for the next flush call.
+    // Returns the number of queued events dispatched.
+    pub fn flush(
+        inout bus: EventBus[E],
+        on_event: fn mut(inout EventBus[E], signal.SubId, u64, in E) needs Alloc
+    ) -> usize needs Alloc {
+        var cb = on_event
+        let n = Vec.len(bus.queue)
+        if n == 0usize {
+            return 0usize
+        }
+        var rev = Vec.[E].with_capacity(n)
+        loop {
+            match Vec.pop(inout bus.queue) {
+                .Some(item) => Vec.push(inout rev, move item),
+                .None => { break },
+            }
+        }
+        var dispatched: usize = 0usize
+        loop {
+            match Vec.pop(inout rev) {
+                .Some(ev) => {
+                    let _ = EventBus.[E].emit(inout bus, in ev, |inout b, id, sub_tag, e| {
+                        cb(inout b, id, sub_tag, in e)
+                    })
+                    dispatched = dispatched + 1usize
+                },
+                .None => { break },
+            }
+        }
+        dispatched
+    }
+
+    // Drains all queued events in FIFO order directly into a consumer closure.
+    pub fn drain_queue(inout bus: EventBus[E], on_event: fn mut(move E) needs Alloc) -> usize needs Alloc {
+        var cb = on_event
+        let n = Vec.len(bus.queue)
+        if n == 0usize {
+            return 0usize
+        }
+        var rev = Vec.[E].with_capacity(n)
+        loop {
+            match Vec.pop(inout bus.queue) {
+                .Some(item) => Vec.push(inout rev, move item),
+                .None => { break },
+            }
+        }
+        var drained: usize = 0usize
+        loop {
+            match Vec.pop(inout rev) {
+                .Some(ev) => {
+                    cb(move ev)
+                    drained = drained + 1usize
+                },
+                .None => { break },
+            }
+        }
+        drained
+    }
 }
 
 test "event bus queued post flush drain and affine string events" {
-    var eb = with_capacity.[i32](4usize, 4usize)
-    let s1 = subscribe(inout eb, 100u64)
-    let s2 = subscribe(inout eb, 200u64)
-    assert(len(eb) == 2usize)
-    assert(pending_len(eb) == 0usize)
+    var eb = EventBus.[i32].with_capacity(4usize, 4usize)
+    let s1 = EventBus.subscribe(inout eb, 100u64)
+    let s2 = EventBus.subscribe(inout eb, 200u64)
+    assert(EventBus.len(eb) == 2usize)
+    assert(EventBus.pending_len(eb) == 0usize)
 
-    post(inout eb, 1)
-    post(inout eb, 2)
-    post(inout eb, 3)
-    assert(pending_len(eb) == 3usize)
+    EventBus.post(inout eb, 1)
+    EventBus.post(inout eb, 2)
+    EventBus.post(inout eb, 3)
+    assert(EventBus.pending_len(eb) == 3usize)
 
     // Flush dispatches queued events in FIFO order.
     // Posting a new event during flush queues it for the next flush without looping forever.
     var log = Vec.[i64].new()
-    let flushed1 = flush(inout eb, |inout b, id, sub_tag, ev| {
+    let flushed1 = EventBus.flush(inout eb, |inout b, id, sub_tag, ev| {
         Vec.push(inout log, (i64.from(sub_tag) * 10i64) + i64.from(ev))
         if (id == s1) and (ev == 2) {
-            post(inout b, 99)
-            assert(unsubscribe(inout b, s2))
+            EventBus.post(inout b, 99)
+            assert(EventBus.unsubscribe(inout b, s2))
         }
     })
     assert(flushed1 == 3usize)
-    assert(pending_len(eb) == 1usize)
-    assert(len(eb) == 1usize)
-    assert(!is_subscribed(eb, s2))
+    assert(EventBus.pending_len(eb) == 1usize)
+    assert(EventBus.len(eb) == 1usize)
+    assert(!EventBus.is_subscribed(eb, s2))
 
     // Event 1 goes to s1 and s2. Event 2 goes to s1, which unsubscribes s2. Event 3 goes to s1 only.
     assert(Vec.len(log) == 4usize)
@@ -217,26 +219,26 @@ test "event bus queued post flush drain and affine string events" {
 
     // Second flush delivers event 99 to s1.
     var second_sum: i32 = 0
-    let flushed2 = flush(inout eb, |inout _b, _id, _tag, ev| {
+    let flushed2 = EventBus.flush(inout eb, |inout _b, _id, _tag, ev| {
         second_sum = second_sum + ev
     })
     assert(flushed2 == 1usize)
     assert(second_sum == 99)
-    assert(pending_len(eb) == 0usize)
+    assert(EventBus.pending_len(eb) == 0usize)
 
     // Direct drain_queue with affine String payloads drops cleanly under ASan.
-    var msg_bus = new.[String]()
-    let _ = subscribe(inout msg_bus, 1u64)
-    post(inout msg_bus, String.from_str("alpha"))
-    post(inout msg_bus, String.from_str("beta"))
+    var msg_bus = EventBus.[String].new()
+    let _ = EventBus.subscribe(inout msg_bus, 1u64)
+    EventBus.post(inout msg_bus, String.from_str("alpha"))
+    EventBus.post(inout msg_bus, String.from_str("beta"))
     var seen_len: usize = 0usize
-    let drained = drain_queue(inout msg_bus, |move s| {
+    let drained = EventBus.drain_queue(inout msg_bus, |move s| {
         seen_len = seen_len + String.len(s)
     })
     assert(drained == 2usize)
     assert(seen_len == 9usize)
-    assert(pending_len(msg_bus) == 0usize)
+    assert(EventBus.pending_len(msg_bus) == 0usize)
 
-    clear(inout eb)
-    assert(is_empty(eb))
+    EventBus.clear(inout eb)
+    assert(EventBus.is_empty(eb))
 }

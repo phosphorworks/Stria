@@ -150,27 +150,27 @@ fn bytes_eq(a: view [u8], b: view [u8]) -> bool {
 }
 
 fn main() needs Alloc {
-    let id4 = uuid.new_v4() catch |_| {
+    let id4 = uuid.Uuid.new_v4() catch |_| {
         assert(false)
-        uuid.nil()
+        uuid.Uuid.nil()
     }
-    let id7 = uuid.new_v7() catch |_| {
+    let id7 = uuid.Uuid.new_v7() catch |_| {
         assert(false)
-        uuid.nil()
+        uuid.Uuid.nil()
     }
-    assert((uuid.version(id4) == 4u8) and (uuid.variant(id4) == 2u8))
-    assert((uuid.version(id7) == 7u8) and (uuid.variant(id7) == 2u8))
-    let s4 = uuid.format(id4)
-    let s7 = uuid.format(id7)
-    let p4 = uuid.parse(String.as_str(s4)) catch |_| {
+    assert((uuid.Uuid.version(id4) == 4u8) and (uuid.Uuid.variant(id4) == 2u8))
+    assert((uuid.Uuid.version(id7) == 7u8) and (uuid.Uuid.variant(id7) == 2u8))
+    let s4 = uuid.Uuid.format(id4)
+    let s7 = uuid.Uuid.format(id7)
+    let p4 = uuid.Uuid.parse(String.as_str(s4)) catch |_| {
         assert(false)
-        uuid.nil()
+        uuid.Uuid.nil()
     }
-    let p7 = uuid.parse(String.as_str(s7)) catch |_| {
+    let p7 = uuid.Uuid.parse(String.as_str(s7)) catch |_| {
         assert(false)
-        uuid.nil()
+        uuid.Uuid.nil()
     }
-    assert(uuid.eq(id4, p4) and uuid.eq(id7, p7))
+    assert(uuid.Uuid.eq(in id4, in p4) and uuid.Uuid.eq(in id7, in p7))
 
     var payload = Vec.[u8].with_capacity(4096usize)
     for _ in 0usize..32usize {
@@ -554,15 +554,27 @@ import std/compress/zstd as zstd
 import std/uuid as uuid
 
 fn main() needs Alloc {
-    let u = uuid.new_v7() catch |_| uuid.nil()
-    let s = uuid.format(u)
+    let u = uuid.Uuid.new_v7() catch |_| {
+        assert(false)
+        uuid.Uuid.nil()
+    }
+    let s = uuid.Uuid.format(u)
     let raw = String.as_bytes(s)
     let z = deflate.zlib_compress(raw)
     let g = gzip.compress(raw)
     let zs = zstd.compress_with_checksum(raw)
-    let _ = deflate.zlib_decompress(Vec.as_slice(z)) catch |_| Vec.[u8].new()
-    let _ = gzip.decompress(Vec.as_slice(g)) catch |_| Vec.[u8].new()
-    let _ = zstd.decompress(Vec.as_slice(zs)) catch |_| Vec.[u8].new()
+    let _ = deflate.zlib_decompress(Vec.as_slice(z)) catch |_| {
+        assert(false)
+        Vec.[u8].new()
+    }
+    let _ = gzip.decompress(Vec.as_slice(g)) catch |_| {
+        assert(false)
+        Vec.[u8].new()
+    }
+    let _ = zstd.decompress(Vec.as_slice(zs)) catch |_| {
+        assert(false)
+        Vec.[u8].new()
+    }
 }
 )"));
 

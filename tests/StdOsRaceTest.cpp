@@ -123,6 +123,7 @@ TEST(StdOsRaceTest, StdOsModulesPassModuleFilteredStriaTest)
             runCommand({STRIA_BIN_PATH, "test", modPath.string(), "--filter", filter, "--no-tests=error"});
         EXPECT_EQ(res.exitCode, 0) << "stdout:\n" << res.stdoutText << "\nstderr:\n" << res.stderrText;
         EXPECT_TRUE(res.stderrText.empty()) << res.stderrText;
+        EXPECT_NE(res.stdoutText.find("PASS " + filter), std::string::npos) << res.stdoutText;
         EXPECT_NE(res.stdoutText.find("test result: ok."), std::string::npos) << res.stdoutText;
         EXPECT_NE(res.stdoutText.find("0 failed"), std::string::npos) << res.stdoutText;
     }
@@ -134,6 +135,7 @@ TEST(StdOsRaceTest, StdOsModulesPassModuleFilteredStriaTest)
             runCommand({STRIA_BIN_PATH, "test", sigPath.string(), "--filter", "std/os/signals::", "--no-tests=error"});
         EXPECT_EQ(res.exitCode, 0) << "stdout:\n" << res.stdoutText << "\nstderr:\n" << res.stderrText;
         EXPECT_TRUE(res.stderrText.empty()) << res.stderrText;
+        EXPECT_NE(res.stdoutText.find("PASS std/os/signals::"), std::string::npos) << res.stdoutText;
         EXPECT_NE(res.stdoutText.find("test result: ok."), std::string::npos) << res.stdoutText;
         EXPECT_NE(res.stdoutText.find("0 failed"), std::string::npos) << res.stdoutText;
     }
@@ -416,7 +418,7 @@ fn main() needs Alloc {
         assert(read_val() == 42)
     }
 
-    let shared = WeakLock.new(memfs.new())
+    let shared = WeakLock.new(memfs.MemFs.new())
     let res = memfs.with_fs(in shared, || {
         app_workflow() catch |_| {
             assert(false)

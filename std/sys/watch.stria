@@ -57,98 +57,100 @@ fn read_le_i32(buf: view [u8], off: usize) -> i32 {
     bitcast.[i32](read_le_u32(buf, off))
 }
 
-// Creates a non-blocking, close-on-exec inotify watcher.
-pub fn new() -> Watcher fails i32 {
-    let fd = linux.inotify_init1(linux.IN_CLOEXEC | linux.IN_NONBLOCK)
-    if fd < 0 {
-        fail -fd
-    }
-    Watcher.{ fd: fd }
-}
-
-// Adds a watch on path with event mask and returns the watch descriptor.
-pub fn add(in w: Watcher, path: Str, mask: u32) -> i32 fails i32 {
-    if w.fd < 0 {
-        fail linux.EBADF
-    }
-    let wd = linux.inotify_add_watch(w.fd, path, mask)
-    if wd < 0 {
-        fail -wd
-    }
-    wd
-}
-
-// Removes watch descriptor wd from watcher w and returns 0 or negative errno.
-pub fn remove(in w: Watcher, wd: i32) -> i32 {
-    if w.fd < 0 {
-        return -linux.EBADF
-    }
-    linux.inotify_rm_watch(w.fd, wd)
-}
-
-// Drains queued inotify events without blocking and decodes each record with bounds checks.
-pub fn poll_events(in w: Watcher) -> Vec[Event] needs Alloc fails i32 {
-    if w.fd < 0 {
-        fail linux.EBADF
-    }
-    var events = Vec.[Event].new()
-    var buf = EventReadBuf.{ ..zeroed }
-    for _ in 0usize..MAX_POLL_READS {
-        var bm = Slice.as_mut(inout buf.bytes)
-        let nr = linux.read_mut(w.fd, inout bm)
-        if nr == -i64.from(linux.EAGAIN) {
-            break
+impl Watcher {
+    // Creates a non-blocking, close-on-exec inotify watcher.
+    pub fn new() -> Watcher fails i32 {
+        let fd = linux.inotify_init1(linux.IN_CLOEXEC | linux.IN_NONBLOCK)
+        if fd < 0 {
+            fail -fd
         }
-        if nr < 0i64 {
-            fail i32.trunc(-nr)
+        Watcher.{ fd: fd }
+    }
+
+    // Adds a watch on path with event mask and returns the watch descriptor.
+    pub fn add(in w: Watcher, path: Str, mask: u32) -> i32 fails i32 {
+        if w.fd < 0 {
+            fail linux.EBADF
         }
-        if nr == 0i64 {
-            break
+        let wd = linux.inotify_add_watch(w.fd, path, mask)
+        if wd < 0 {
+            fail -wd
         }
-        let got = usize.trunc(nr)
-        let bv = Slice.as_view(buf.bytes)
-        var off: usize = 0usize
-        loop {
-            if (off + INOTIFY_HEADER_BYTES) > got {
+        wd
+    }
+
+    // Removes watch descriptor wd from watcher w and returns 0 or negative errno.
+    pub fn remove(in w: Watcher, wd: i32) -> i32 {
+        if w.fd < 0 {
+            return -linux.EBADF
+        }
+        linux.inotify_rm_watch(w.fd, wd)
+    }
+
+    // Drains queued inotify events without blocking and decodes each record with bounds checks.
+    pub fn poll_events(in w: Watcher) -> Vec[Event] needs Alloc fails i32 {
+        if w.fd < 0 {
+            fail linux.EBADF
+        }
+        var events = Vec.[Event].new()
+        var buf = EventReadBuf.{ ..zeroed }
+        for _ in 0usize..MAX_POLL_READS {
+            var bm = Slice.as_mut(inout buf.bytes)
+            let nr = linux.read_mut(w.fd, inout bm)
+            if nr == -i64.from(linux.EAGAIN) {
                 break
             }
-            let wd = read_le_i32(bv, off)
-            let mask = read_le_u32(bv, off + 4usize)
-            let cookie = read_le_u32(bv, off + 8usize)
-            let name_len = usize.from(read_le_u32(bv, off + 12usize))
-            let name_start = off + INOTIFY_HEADER_BYTES
-            if name_len > (got - name_start) {
+            if nr < 0i64 {
+                fail i32.trunc(-nr)
+            }
+            if nr == 0i64 {
                 break
             }
-            let name_limit = name_start + name_len
-            var name_end = name_start
+            let got = usize.trunc(nr)
+            let bv = Slice.as_view(buf.bytes)
+            var off: usize = 0usize
             loop {
-                if (name_end >= name_limit) or (bv[name_end] == 0u8) {
+                if (off + INOTIFY_HEADER_BYTES) > got {
                     break
                 }
-                name_end = name_end + 1usize
+                let wd = read_le_i32(bv, off)
+                let mask = read_le_u32(bv, off + 4usize)
+                let cookie = read_le_u32(bv, off + 8usize)
+                let name_len = usize.from(read_le_u32(bv, off + 12usize))
+                let name_start = off + INOTIFY_HEADER_BYTES
+                if name_len > (got - name_start) {
+                    break
+                }
+                let name_limit = name_start + name_len
+                var name_end = name_start
+                loop {
+                    if (name_end >= name_limit) or (bv[name_end] == 0u8) {
+                        break
+                    }
+                    name_end = name_end + 1usize
+                }
+                let ev = Event.{
+                    wd: wd,
+                    mask: mask,
+                    cookie: cookie,
+                    name: String.from_str(Slice.sub(bv, name_start, name_end)),
+                }
+                Vec.push(inout events, move ev)
+                off = name_limit
             }
-            let ev = Event.{
-                wd: wd,
-                mask: mask,
-                cookie: cookie,
-                name: String.from_str(Slice.sub(bv, name_start, name_end)),
-            }
-            Vec.push(inout events, move ev)
-            off = name_limit
         }
+        move events
     }
-    move events
-}
 
-// Closes watcher w and marks its descriptor invalid.
-pub fn close(inout w: Watcher) -> i32 {
-    if w.fd < 0 {
-        return 0
+    // Closes watcher w and marks its descriptor invalid.
+    pub fn close(inout w: Watcher) -> i32 {
+        if w.fd < 0 {
+            return 0
+        }
+        let rc = linux.close(w.fd)
+        w.fd = -1
+        rc
     }
-    let rc = linux.close(w.fd)
-    w.fd = -1
-    rc
 }
 
 fn make_watch_test_dir() -> String needs Alloc {
@@ -172,27 +174,27 @@ fn make_watch_test_dir() -> String needs Alloc {
 test "watch detects file creation deletion and error conditions" {
     let dir = make_watch_test_dir()
     let dir_s = String.as_str(dir)
-    var w = new() catch |_| {
+    var w = Watcher.new() catch |_| {
         assert(false)
         Watcher.{ fd: -1 }
     }
 
     // Watching a nonexistent path fails with ENOENT.
     var missing_err = false
-    let _ = (add(in w, "/nonexistent_stria_watch_path_000", IN_CREATE) catch |e| {
+    let _ = (Watcher.add(in w, "/nonexistent_stria_watch_path_000", IN_CREATE) catch |e| {
         assert(e == linux.ENOENT)
         missing_err = true
         -1
     })
     assert(missing_err)
 
-    let wd = add(in w, dir_s, IN_CREATE | IN_DELETE) catch |_| {
+    let wd = Watcher.add(in w, dir_s, IN_CREATE | IN_DELETE) catch |_| {
         assert(false)
         -1
     }
     assert(wd >= 0)
 
-    let initial = poll_events(in w) catch |_| {
+    let initial = Watcher.poll_events(in w) catch |_| {
         assert(false)
         Vec.[Event].new()
     }
@@ -210,7 +212,7 @@ test "watch detects file creation deletion and error conditions" {
     assert(linux.write(fd, "hello") == 5i64)
     assert(linux.close(fd) == 0)
 
-    let created = poll_events(in w) catch |_| {
+    let created = Watcher.poll_events(in w) catch |_| {
         assert(false)
         Vec.[Event].new()
     }
@@ -224,7 +226,7 @@ test "watch detects file creation deletion and error conditions" {
     assert(saw_create)
 
     assert(linux.unlinkat(linux.AT_FDCWD, target_s, 0) == 0)
-    let deleted = poll_events(in w) catch |_| {
+    let deleted = Watcher.poll_events(in w) catch |_| {
         assert(false)
         Vec.[Event].new()
     }
@@ -237,14 +239,14 @@ test "watch detects file creation deletion and error conditions" {
     }
     assert(saw_delete)
 
-    assert(remove(in w, wd) == 0)
-    assert(close(inout w) == 0)
-    assert(close(inout w) == 0)
+    assert(Watcher.remove(in w, wd) == 0)
+    assert(Watcher.close(inout w) == 0)
+    assert(Watcher.close(inout w) == 0)
 
     // Operations after close report EBADF.
-    assert(remove(in w, wd) == -linux.EBADF)
+    assert(Watcher.remove(in w, wd) == -linux.EBADF)
     var closed_poll = false
-    let _ = (poll_events(in w) catch |e| {
+    let _ = (Watcher.poll_events(in w) catch |e| {
         assert(e == linux.EBADF)
         closed_poll = true
         Vec.[Event].new()
