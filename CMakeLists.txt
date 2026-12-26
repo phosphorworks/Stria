@@ -67,6 +67,7 @@ if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING)
 
     add_executable(stria_tests
         tests/TestMain.cpp
+        tests/TestHelpers.cpp
         tests/SourceTest.cpp
         tests/LexerTest.cpp
         tests/ParserTest.cpp
@@ -100,6 +101,7 @@ if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING)
     target_compile_definitions(stria_tests PRIVATE
         STRIA_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
         STRIA_BIN_PATH="$<TARGET_FILE:stria>"
+        STRIA_TEST_CACHE_DIR="${CMAKE_CURRENT_BINARY_DIR}/test_selfhost_cache"
     )
     target_link_libraries(stria_tests PRIVATE stria_core stria_warnings GTest::gtest)
     add_dependencies(stria_tests stria)

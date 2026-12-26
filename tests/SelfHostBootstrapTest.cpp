@@ -14,6 +14,10 @@
 #include <string_view>
 #include <vector>
 
+#if defined(__linux__) && defined(__x86_64__)
+#include <sys/stat.h>
+#endif
+
 namespace SelfHostBootstrapDetail {
 
 #if defined(__linux__) && defined(__x86_64__)
@@ -179,29 +183,13 @@ TEST(SelfHostBootstrapTest, SelfCompiledBinaryBuildsAndRunsExamplesAndKernelSpir
     ASSERT_FALSE(dir.empty());
     const StriaTest::TempDirGuard guard(dir);
 
-    const auto projDir = guard.path() / "compiler";
-    const auto stdDir = guard.path() / "std";
-    std::string copyErr;
-    ASSERT_TRUE(copyDirExcludingCache(std::filesystem::path(STRIA_SOURCE_DIR) / "compiler", projDir, copyErr))
-        << copyErr;
-    ASSERT_TRUE(copyDirExcludingCache(std::filesystem::path(STRIA_SOURCE_DIR) / "std", stdDir, copyErr)) << copyErr;
-
     const auto compilers = StriaTest::detectCCompilers();
     ASSERT_FALSE(compilers.empty());
 
-    // Build gen2 self-hosted compiler via bootstrap -> gen1 -> gen2.
-    const auto bootC = guard.path() / "bootstrap.c";
-    const ProcResult bootEmit = runCommand({STRIA_BIN_PATH, "emit-c", projDir.string(), "-o", bootC.string()});
-    ASSERT_EQ(bootEmit.exitCode, 0) << bootEmit.stderrText;
-    const auto gen1Bin = guard.path() / "stria_gen1";
+    const auto selfHost = StriaTest::ensureSelfHostGen2(compilers[0]);
+    ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
+    const std::filesystem::path& gen2Bin = selfHost->gen2;
     std::string buildErr;
-    ASSERT_TRUE(buildStandaloneProgram(bootC, compilers[0], gen1Bin, buildErr)) << buildErr;
-
-    const auto gen1C = guard.path() / "gen1.c";
-    const ProcResult gen1Emit = runCommand({gen1Bin.string(), "emit-c", projDir.string(), "-o", gen1C.string()});
-    ASSERT_EQ(gen1Emit.exitCode, 0) << gen1Emit.stderrText;
-    const auto gen2Bin = guard.path() / "stria_gen2";
-    ASSERT_TRUE(buildStandaloneProgram(gen1C, compilers[0], gen2Bin, buildErr)) << buildErr;
 
     // Emit and run repository examples with each detected host C compiler.
     const auto root = std::filesystem::path(STRIA_SOURCE_DIR);
@@ -510,6 +498,70 @@ fn cse_and_bce(xs: view [i32], a: i32, b: i32) -> i32 {
     EXPECT_NE(irRes.stdoutText.find("\"ok\":true"), std::string::npos) << irRes.stdoutText;
     EXPECT_GE(extractJsonUint(irRes.stdoutText, "cse_eliminated"), 1ULL) << irRes.stdoutText;
     EXPECT_GE(extractJsonUint(irRes.stdoutText, "bce_eliminated"), 1ULL) << irRes.stdoutText;
+}
+
+TEST(SelfHostBootstrapTest, SharedSelfHostCacheBuildsAndReusesGen2AndNative)
+{
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
+
+    const auto gen2First = StriaTest::ensureSelfHostGen2();
+    ASSERT_TRUE(gen2First.has_value()) << gen2First.error();
+
+    struct stat gen1StatFirst{};
+    struct stat gen2StatFirst{};
+    ASSERT_EQ(::stat(gen2First->gen1.c_str(), &gen1StatFirst), 0);
+    ASSERT_EQ(::stat(gen2First->gen2.c_str(), &gen2StatFirst), 0);
+
+    const auto gen2Second = StriaTest::ensureSelfHostGen2();
+    ASSERT_TRUE(gen2Second.has_value()) << gen2Second.error();
+
+    struct stat gen1StatSecond{};
+    struct stat gen2StatSecond{};
+    ASSERT_EQ(::stat(gen2Second->gen1.c_str(), &gen1StatSecond), 0);
+    ASSERT_EQ(::stat(gen2Second->gen2.c_str(), &gen2StatSecond), 0);
+
+    std::error_code canonEc;
+    const auto canonCacheRoot = std::filesystem::weakly_canonical(std::filesystem::path(STRIA_TEST_CACHE_DIR), canonEc);
+    const auto expectedCacheRoot =
+        (!canonEc && !canonCacheRoot.empty()) ? canonCacheRoot : std::filesystem::path(STRIA_TEST_CACHE_DIR);
+
+    EXPECT_EQ(gen2First->cacheDir, gen2Second->cacheDir);
+    EXPECT_EQ(gen2First->stdDir, gen2First->cacheDir / "std");
+    EXPECT_EQ(gen2First->gen1, gen2Second->gen1);
+    EXPECT_EQ(gen2First->gen2, gen2Second->gen2);
+    EXPECT_EQ(gen2First->cacheDir.parent_path(), expectedCacheRoot);
+    EXPECT_TRUE(std::filesystem::is_directory(gen2First->stdDir));
+    EXPECT_TRUE(std::filesystem::exists(gen2First->gen1));
+    EXPECT_TRUE(std::filesystem::exists(gen2First->gen2));
+    EXPECT_EQ(gen1StatFirst.st_dev, gen1StatSecond.st_dev);
+    EXPECT_EQ(gen1StatFirst.st_ino, gen1StatSecond.st_ino);
+    EXPECT_EQ(gen2StatFirst.st_dev, gen2StatSecond.st_dev);
+    EXPECT_EQ(gen2StatFirst.st_ino, gen2StatSecond.st_ino);
+
+    const auto nativeFirst = StriaTest::ensureSelfHostNative();
+    ASSERT_TRUE(nativeFirst.has_value()) << nativeFirst.error();
+
+    struct stat nativeStatFirst{};
+    ASSERT_EQ(::stat(nativeFirst->native.c_str(), &nativeStatFirst), 0);
+
+    const auto nativeSecond = StriaTest::ensureSelfHostNative();
+    ASSERT_TRUE(nativeSecond.has_value()) << nativeSecond.error();
+
+    struct stat nativeStatSecond{};
+    ASSERT_EQ(::stat(nativeSecond->native.c_str(), &nativeStatSecond), 0);
+
+    EXPECT_EQ(nativeFirst->cacheDir, gen2First->cacheDir);
+    EXPECT_EQ(nativeFirst->native, nativeSecond->native);
+    EXPECT_FALSE(nativeFirst->native.empty());
+    EXPECT_TRUE(std::filesystem::exists(nativeFirst->native));
+    EXPECT_EQ(nativeStatFirst.st_dev, nativeStatSecond.st_dev);
+    EXPECT_EQ(nativeStatFirst.st_ino, nativeStatSecond.st_ino);
+
+    const auto helloSrc = std::filesystem::path(STRIA_SOURCE_DIR) / "examples" / "hello.stria";
+    const ProcResult chk = runCommand({nativeFirst->native.string(), "check", "--json", helloSrc.string()});
+    EXPECT_EQ(chk.exitCode, 0) << "stdout:\n" << chk.stdoutText << "\nstderr:\n" << chk.stderrText;
+    EXPECT_TRUE(chk.stderrText.empty()) << chk.stderrText;
+    EXPECT_NE(chk.stdoutText.find("\"ok\":true"), std::string::npos) << chk.stdoutText;
 }
 
 #endif

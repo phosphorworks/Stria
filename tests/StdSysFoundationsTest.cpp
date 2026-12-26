@@ -425,25 +425,11 @@ fn main() needs Alloc, Tasks {
 TEST(StdSysFoundationsTest, SelfHostGen2TypechecksAllNewStdSysModules)
 {
     const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
-    const auto dir = StriaTest::makeUniqueTempDir("stria_std_sys_selfhost");
-    ASSERT_FALSE(dir.empty());
-    const StriaTest::TempDirGuard guard(dir);
-
-    const auto projDir = guard.path() / "compiler";
-    const auto stdDir = guard.path() / "std";
-    std::string copyErr;
-    ASSERT_TRUE(
-        StriaSelfHost::copyDirExcludingCache(std::filesystem::path(STRIA_SOURCE_DIR) / "compiler", projDir, copyErr))
-        << copyErr;
-    ASSERT_TRUE(StriaSelfHost::copyDirExcludingCache(std::filesystem::path(STRIA_SOURCE_DIR) / "std", stdDir, copyErr))
-        << copyErr;
-
     const auto compilers = StriaTest::detectCCompilers();
     ASSERT_FALSE(compilers.empty());
 
-    std::filesystem::path gen2Bin;
-    std::string buildErr;
-    ASSERT_TRUE(StriaSelfHost::buildSelfHostGen2(guard.path(), projDir, compilers[0], gen2Bin, buildErr)) << buildErr;
+    const auto selfHost = StriaTest::ensureSelfHostGen2(compilers[0]);
+    ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
 
     const char* modules[] = {
         "os/linux.stria",        "fs/path.stria",          "fs/ops.stria",       "io/buf_reader.stria",
@@ -454,8 +440,8 @@ TEST(StdSysFoundationsTest, SelfHostGen2TypechecksAllNewStdSysModules)
     };
     for (const char* mod : modules) {
         SCOPED_TRACE(mod);
-        const auto modPath = stdDir / mod;
-        const ProcResult res = runCommand({gen2Bin.string(), "check", "--json", modPath.string()});
+        const auto modPath = selfHost->stdDir / mod;
+        const ProcResult res = runCommand({selfHost->gen2.string(), "check", "--json", modPath.string()});
         EXPECT_EQ(res.exitCode, 0) << mod << " stdout:\n" << res.stdoutText << "\nstderr:\n" << res.stderrText;
         EXPECT_TRUE(res.stderrText.empty()) << mod << " stderr:\n" << res.stderrText;
         EXPECT_NE(res.stdoutText.find("\"ok\":true"), std::string::npos) << mod << ":\n" << res.stdoutText;

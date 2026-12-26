@@ -15,7 +15,6 @@
 namespace StdEventMathDetail {
 
 using StriaSelfHost::buildStandaloneProgram;
-using StriaSelfHost::copyDirExcludingCache;
 using StriaTest::ProcResult;
 using StriaTest::runCommand;
 
@@ -292,19 +291,14 @@ TEST(StdEventMathTest, SelfHostGen2ChecksAndEmitsEventMathAndCNode)
     ASSERT_FALSE(dir.empty());
     const StriaTest::TempDirGuard guard(dir);
 
-    const auto projDir = guard.path() / "compiler";
-    const auto stdDir = guard.path() / "std";
-    std::string copyErr;
-    ASSERT_TRUE(copyDirExcludingCache(std::filesystem::path(STRIA_SOURCE_DIR) / "compiler", projDir, copyErr))
-        << copyErr;
-    ASSERT_TRUE(copyDirExcludingCache(std::filesystem::path(STRIA_SOURCE_DIR) / "std", stdDir, copyErr)) << copyErr;
-
     const auto compilers = StriaTest::detectCCompilers();
     ASSERT_FALSE(compilers.empty()) << "no C compiler found in PATH";
 
-    std::filesystem::path gen2Bin;
+    const auto selfHost = StriaTest::ensureSelfHostGen2(compilers[0]);
+    ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
+    const std::filesystem::path& gen2Bin = selfHost->gen2;
+    const std::filesystem::path& stdDir = selfHost->stdDir;
     std::string buildErr;
-    ASSERT_TRUE(StriaSelfHost::buildSelfHostGen2(guard.path(), projDir, compilers[0], gen2Bin, buildErr)) << buildErr;
 
     for (const char* mod : kStdSubmodules) {
         SCOPED_TRACE(mod);

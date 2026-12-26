@@ -385,16 +385,9 @@ TEST(CLibraryEmitTest, StaticLibCdylibAndSelfHostHeadersWorkWithStrictC11AndCpp2
 #if defined(__linux__) && defined(__x86_64__)
     // 4. Emit C library TU and header via the self-hosted compiler and run C11/C++23 consumers.
     {
-        const auto srcRoot = std::filesystem::path(STRIA_SOURCE_DIR);
-        const auto projDir = guard.path() / "compiler";
-        const auto stdDir = guard.path() / "std";
-        std::string copyErr;
-        ASSERT_TRUE(StriaSelfHost::copyDirExcludingCache(srcRoot / "compiler", projDir, copyErr)) << copyErr;
-        ASSERT_TRUE(StriaSelfHost::copyDirExcludingCache(srcRoot / "std", stdDir, copyErr)) << copyErr;
-
-        std::filesystem::path gen2Bin;
-        std::string selfErr;
-        ASSERT_TRUE(StriaSelfHost::buildSelfHostGen2(guard.path(), projDir, cc, gen2Bin, selfErr)) << selfErr;
+        const auto selfHost = StriaTest::ensureSelfHostGen2(cc);
+        ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
+        const std::filesystem::path& gen2Bin = selfHost->gen2;
 
         const auto selfhostDir = guard.path() / "selfhost_out";
         std::error_code ec;
@@ -790,16 +783,9 @@ int main()
     // Verify self-hosted compiler parity on edge header, W_CLIB_SKIPPED_FN warning, prefix sanitization, and CLI
     // checks.
     {
-        const auto srcRoot = std::filesystem::path(STRIA_SOURCE_DIR);
-        const auto projDir = guard.path() / "compiler";
-        const auto stdDir = guard.path() / "std";
-        std::string copyErr;
-        ASSERT_TRUE(StriaSelfHost::copyDirExcludingCache(srcRoot / "compiler", projDir, copyErr)) << copyErr;
-        ASSERT_TRUE(StriaSelfHost::copyDirExcludingCache(srcRoot / "std", stdDir, copyErr)) << copyErr;
-
-        std::filesystem::path gen2Bin;
-        std::string selfErr;
-        ASSERT_TRUE(StriaSelfHost::buildSelfHostGen2(guard.path(), projDir, cc, gen2Bin, selfErr)) << selfErr;
+        const auto selfHost = StriaTest::ensureSelfHostGen2(cc);
+        ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
+        const std::filesystem::path& gen2Bin = selfHost->gen2;
 
         const auto selfEdgeDir = guard.path() / "edge_selfhost_out";
         std::error_code selfEc;

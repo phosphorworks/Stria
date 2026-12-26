@@ -10,6 +10,7 @@
 
 #include <cerrno>
 #include <cstdlib>
+#include <expected>
 #include <filesystem>
 #include <fstream>
 #include <sstream>
@@ -249,6 +250,45 @@ private:
     bool m_hadPrev = false;
 };
 
+class ScopedSetEnv
+{
+public:
+    ScopedSetEnv(std::string_view name, std::string_view value)
+        : m_name(name)
+    {
+        if (const char* cur = std::getenv(m_name.c_str()); cur != nullptr) {
+            m_hadPrev = true;
+            m_prevVal = cur;
+        }
+        const std::string valStr(value);
+        ::setenv(m_name.c_str(), valStr.c_str(), 1);
+    }
+    ~ScopedSetEnv()
+    {
+        if (m_hadPrev) {
+            ::setenv(m_name.c_str(), m_prevVal.c_str(), 1);
+        } else {
+            ::unsetenv(m_name.c_str());
+        }
+    }
+    ScopedSetEnv(const ScopedSetEnv&) = delete;
+    ScopedSetEnv& operator=(const ScopedSetEnv&) = delete;
+
+private:
+    std::string m_name;
+    std::string m_prevVal;
+    bool m_hadPrev = false;
+};
+
+struct SelfHostBinaries
+{
+    std::filesystem::path cacheDir;
+    std::filesystem::path stdDir;
+    std::filesystem::path gen1;
+    std::filesystem::path gen2;
+    std::filesystem::path native;
+};
+
 inline std::vector<std::string> detectCCompilers()
 {
     std::vector<std::string> compilers;
@@ -267,5 +307,10 @@ inline std::vector<std::string> detectCCompilers()
     }
     return compilers;
 }
+
+#if defined(__linux__) && defined(__x86_64__)
+std::expected<SelfHostBinaries, std::string> ensureSelfHostGen2(const std::string& cc = {});
+std::expected<SelfHostBinaries, std::string> ensureSelfHostNative(const std::string& cc = {});
+#endif
 
 } // namespace StriaTest

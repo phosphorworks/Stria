@@ -355,21 +355,10 @@ TEST(StdCoreFoundationsTest, SelfHostGen2TypechecksAllNewStdModules)
     ASSERT_FALSE(dir.empty());
     const StriaTest::TempDirGuard guard(dir);
 
-    const auto projDir = guard.path() / "compiler";
-    const auto stdDir = guard.path() / "std";
-    std::string copyErr;
-    ASSERT_TRUE(
-        StriaSelfHost::copyDirExcludingCache(std::filesystem::path(STRIA_SOURCE_DIR) / "compiler", projDir, copyErr))
-        << copyErr;
-    ASSERT_TRUE(StriaSelfHost::copyDirExcludingCache(std::filesystem::path(STRIA_SOURCE_DIR) / "std", stdDir, copyErr))
-        << copyErr;
-
-    const auto compilers = StriaTest::detectCCompilers();
-    ASSERT_FALSE(compilers.empty());
-
-    std::filesystem::path gen2Bin;
-    std::string buildErr;
-    ASSERT_TRUE(StriaSelfHost::buildSelfHostGen2(guard.path(), projDir, compilers[0], gen2Bin, buildErr)) << buildErr;
+    const auto selfHost = StriaTest::ensureSelfHostGen2();
+    ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
+    const std::filesystem::path& gen2Bin = selfHost->gen2;
+    const std::filesystem::path& stdDir = selfHost->stdDir;
 
     const char* modules[] = {
         "os/linux.stria",
