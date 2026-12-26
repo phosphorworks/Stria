@@ -876,6 +876,12 @@ fn c_type(in tp: types.TypePool, in strings: intern.StringInterner, tid: u32) ->
         append_u64_dec(inout s, u64.from(tid))
         return s
     }
+    if k == types.TK_ATOMIC {
+        var s = String.with_capacity(16usize)
+        String.push_str(inout s, "stria_atomic_")
+        append_u64_dec(inout s, u64.from(tid))
+        return s
+    }
     if k == types.TK_VEC {
         var s = String.with_capacity(16usize)
         String.push_str(inout s, "stria_vec_")
@@ -1740,6 +1746,9 @@ fn emit_prelude(inout em: Emitter, in sr: sema.SemaResult) needs Alloc {
     String.push_str(inout em.out, "#include <stdlib.h>\n")
     String.push_str(inout em.out, "#include <string.h>\n")
     String.push_str(inout em.out, "#include <time.h>\n")
+    if Vec.len(sr.types.atomic_types) > 0usize {
+        String.push_str(inout em.out, "#include <stdatomic.h>\n")
+    }
     if sr.uses_syscall {
         String.push_str(inout em.out, "#if defined(__linux__)\n")
         String.push_str(inout em.out, "#include <errno.h>\n")
@@ -2672,6 +2681,14 @@ fn emit_type_def_recursive(
         push_owned(inout em.out, String.fmt("struct {} {{\n    {}{}* data;\n    size_t len;\n}};\n\n", String.as_str(ct), if non_const { "" } else { "const " }, String.as_str(ec)))
         return
     }
+    if k == types.TK_ATOMIC {
+        emitted[idx] = 1u8
+        let elem = tp.atomics[p]
+        let ct = c_type(tp, strings, tid)
+        let ce = c_type(tp, strings, elem)
+        push_owned(inout em.out, String.fmt("struct {} {{\n    _Atomic({}) v;\n}};\nSTRIA_MAYBE_UNUSED static inline {} {}_new({} val) {{\n    {} a;\n    atomic_init(&a.v, val);\n    return a;\n}}\n\n", String.as_str(ct), String.as_str(ce), String.as_str(ct), String.as_str(ct), String.as_str(ce), String.as_str(ct)))
+        return
+    }
     if k == types.TK_ERROR_UNION {
         emitted[idx] = 1u8
         let vn = Vec.len(tp.error_unions[p].variants)
@@ -2791,7 +2808,7 @@ fn emit_type_defs(inout em: Emitter, in sr: sema.SemaResult, in strings: intern.
             }
         } else if (k == types.TK_DISTINCT) or (k == types.TK_TUPLE) or (k == types.TK_OPTION) or
             (k == types.TK_ARRAY) or (k == types.TK_VIEW_SLICE) or (k == types.TK_ERROR_UNION) or
-            (k == types.TK_SIMD_VEC) or (k == types.TK_VEC) or (k == types.TK_TEMP_VEC) {
+            (k == types.TK_SIMD_VEC) or (k == types.TK_ATOMIC) or (k == types.TK_VEC) or (k == types.TK_TEMP_VEC) {
             let ct = c_type(sr.types, strings, tid)
             push_owned(inout em.out, String.fmt("typedef struct {} {};\n", String.as_str(ct), String.as_str(ct)))
             any_fwd = true
@@ -6129,7 +6146,13 @@ fn emit_expr(
     }
     if k == ast.NODE_TRY_EXPR {
         let inner = pool.a[idx]
-        let callee_err_ty = node_tgt(sr, id)
+        var callee_err_ty = node_tgt(sr, id)
+        if (callee_err_ty == types.TY_ERROR) and (usize.from(inner) < Vec.len(sr.node_fallible_err)) {
+            callee_err_ty = sr.node_fallible_err[usize.from(inner)]
+        }
+        if callee_err_ty == types.TY_ERROR {
+            callee_err_ty = em.cur_error_type
+        }
         let res_val = emit_expr(inout em, pool, sr, rm, sm, strings, inner, inout dst, ind, inout diags)
         if String.is_empty(res_val) or (node_ty(sr, inner) == types.TY_NEVER) { return String.new() }
         let res_tmp = fresh_tmp(inout em)
@@ -7106,6 +7129,19 @@ fn callee_method_name(in pool: ast.AstPool, in strings: intern.StringInterner, c
         return intern.get(strings, pool.names[usize.from(callee)])
     }
     ""
+}
+
+fn atomic_order_c_name(in pool: ast.AstPool, in strings: intern.StringInterner, s: u32, c: u32, ord_arg_idx: u32) -> Str {
+    if ord_arg_idx >= c { return "memory_order_seq_cst" }
+    let on = pool.a[usize.from(list_item(pool, s, ord_arg_idx))]
+    if (on != ast.INVALID_NODE) and (pool.kinds[usize.from(on)] == ast.NODE_DOT_VARIANT_EXPR) {
+        let onm = intern.get(strings, pool.names[usize.from(on)])
+        if onm == "relaxed" { return "memory_order_relaxed" }
+        if onm == "acquire" { return "memory_order_acquire" }
+        if onm == "release" { return "memory_order_release" }
+        if onm == "acq_rel" { return "memory_order_acq_rel" }
+    }
+    "memory_order_seq_cst"
 }
 
 fn emit_call_expr(
@@ -8550,6 +8586,103 @@ fn emit_call_expr(
             let i_tmp = fresh_tmp(inout em)
             push_indent(inout dst, ind)
             push_owned(inout dst, String.fmt("for (size_t {} = 0u; {} < {}; ++{}) {{ {}[{}] = {}; }}\n", String.as_str(i_tmp), String.as_str(i_tmp), String.as_str(d_len), String.as_str(i_tmp), String.as_str(dv.data_expr), String.as_str(i_tmp), String.as_str(val_tmp)))
+        }
+        return String.from_str("((stria_unit){0})")
+    }
+    if tk == sema.TGT_ATOMIC_OP {
+        let callee = pool.c[idx]
+        let mname = if (callee != ast.INVALID_NODE) and (pool.kinds[usize.from(callee)] == ast.NODE_FIELD_EXPR) {
+            intern.get(strings, pool.names[usize.from(callee)])
+        } else {
+            ""
+        }
+        let act = c_type(sr.types, strings, target)
+        if (mname == "new") and (c >= 1u32) {
+            let val_node = pool.a[usize.from(list_item(pool, s, 0u32))]
+            let vv = emit_expr(inout em, pool, sr, rm, sm, strings, val_node, inout dst, ind, inout diags)
+            if (node_ty(sr, val_node) == types.TY_NEVER) or String.is_empty(vv) { return String.new() }
+            return String.fmt("{}_new({})", String.as_str(act), String.as_str(vv))
+        }
+        let elem_ty = sr.types.atomics[usize.from(types.payload_of(sr.types, target))]
+        let ect = c_type(sr.types, strings, elem_ty)
+        let a_node = pool.a[usize.from(list_item(pool, s, 0u32))]
+        var a_ptr = String.new()
+        if is_place_expr(pool, sr, a_node, false) {
+            let pv = emit_place(inout em, pool, sr, rm, sm, strings, a_node, inout dst, ind, false, inout diags)
+            if (node_ty(sr, a_node) == types.TY_NEVER) or String.is_empty(pv) { return String.new() }
+            a_ptr = fresh_tmp(inout em)
+            push_indent(inout dst, ind)
+            push_owned(inout dst, String.fmt("{}* {} = &({});\n", String.as_str(act), String.as_str(a_ptr), String.as_str(pv)))
+        } else {
+            let av = emit_expr(inout em, pool, sr, rm, sm, strings, a_node, inout dst, ind, inout diags)
+            if (node_ty(sr, a_node) == types.TY_NEVER) or String.is_empty(av) { return String.new() }
+            let hold = fresh_tmp(inout em)
+            push_indent(inout dst, ind)
+            push_owned(inout dst, String.fmt("{} {} = {};\n", String.as_str(act), String.as_str(hold), String.as_str(av)))
+            a_ptr = fresh_tmp(inout em)
+            push_indent(inout dst, ind)
+            push_owned(inout dst, String.fmt("{}* {} = &{};\n", String.as_str(act), String.as_str(a_ptr), String.as_str(hold)))
+        }
+        if mname == "load" {
+            let res = fresh_tmp(inout em)
+            push_indent(inout dst, ind)
+            push_owned(inout dst, String.fmt("{} {} = atomic_load_explicit(&{}->v, {});\n", String.as_str(ect), String.as_str(res), String.as_str(a_ptr), atomic_order_c_name(pool, strings, s, c, 1u32)))
+            return res
+        }
+        if mname == "store" {
+            let val_node = pool.a[usize.from(list_item(pool, s, 1u32))]
+            let vv = emit_expr(inout em, pool, sr, rm, sm, strings, val_node, inout dst, ind, inout diags)
+            if (node_ty(sr, val_node) == types.TY_NEVER) or String.is_empty(vv) {
+                push_indent(inout dst, ind)
+                push_owned(inout dst, String.fmt("(void){};\n", String.as_str(a_ptr)))
+                return String.new()
+            }
+            push_indent(inout dst, ind)
+            push_owned(inout dst, String.fmt("atomic_store_explicit(&{}->v, ({})({}), {});\n", String.as_str(a_ptr), String.as_str(ect), String.as_str(vv), atomic_order_c_name(pool, strings, s, c, 2u32)))
+            return String.from_str("((stria_unit){0})")
+        }
+        if (mname == "swap") or (mname == "fetch_add") or (mname == "fetch_sub") {
+            let val_node = pool.a[usize.from(list_item(pool, s, 1u32))]
+            let vv = emit_expr(inout em, pool, sr, rm, sm, strings, val_node, inout dst, ind, inout diags)
+            if (node_ty(sr, val_node) == types.TY_NEVER) or String.is_empty(vv) {
+                push_indent(inout dst, ind)
+                push_owned(inout dst, String.fmt("(void){};\n", String.as_str(a_ptr)))
+                return String.new()
+            }
+            let cfn = if mname == "swap" {
+                "atomic_exchange_explicit"
+            } else if mname == "fetch_add" {
+                "atomic_fetch_add_explicit"
+            } else {
+                "atomic_fetch_sub_explicit"
+            }
+            let res = fresh_tmp(inout em)
+            push_indent(inout dst, ind)
+            push_owned(inout dst, String.fmt("{} {} = {}(&{}->v, ({})({}), {});\n", String.as_str(ect), String.as_str(res), cfn, String.as_str(a_ptr), String.as_str(ect), String.as_str(vv), atomic_order_c_name(pool, strings, s, c, 2u32)))
+            return res
+        }
+        if mname == "compare_exchange" {
+            let exp_node = pool.a[usize.from(list_item(pool, s, 1u32))]
+            let des_node = pool.a[usize.from(list_item(pool, s, 2u32))]
+            let ev = emit_expr(inout em, pool, sr, rm, sm, strings, exp_node, inout dst, ind, inout diags)
+            if (node_ty(sr, exp_node) == types.TY_NEVER) or String.is_empty(ev) {
+                push_indent(inout dst, ind)
+                push_owned(inout dst, String.fmt("(void){};\n", String.as_str(a_ptr)))
+                return String.new()
+            }
+            let exp_tmp = fresh_tmp(inout em)
+            push_indent(inout dst, ind)
+            push_owned(inout dst, String.fmt("{} {} = ({})({});\n", String.as_str(ect), String.as_str(exp_tmp), String.as_str(ect), String.as_str(ev)))
+            let dv = emit_expr(inout em, pool, sr, rm, sm, strings, des_node, inout dst, ind, inout diags)
+            if (node_ty(sr, des_node) == types.TY_NEVER) or String.is_empty(dv) {
+                push_indent(inout dst, ind)
+                push_owned(inout dst, String.fmt("(void){}; (void){};\n", String.as_str(a_ptr), String.as_str(exp_tmp)))
+                return String.new()
+            }
+            let ok_tmp = fresh_tmp(inout em)
+            push_indent(inout dst, ind)
+            push_owned(inout dst, String.fmt("bool {} = atomic_compare_exchange_strong_explicit(&{}->v, &{}, ({})({}), {}, {});\n", String.as_str(ok_tmp), String.as_str(a_ptr), String.as_str(exp_tmp), String.as_str(ect), String.as_str(dv), atomic_order_c_name(pool, strings, s, c, 3u32), atomic_order_c_name(pool, strings, s, c, 4u32)))
+            return ok_tmp
         }
         return String.from_str("((stria_unit){0})")
     }

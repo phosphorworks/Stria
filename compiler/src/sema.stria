@@ -6802,7 +6802,7 @@ fn check_expr(
         } else if Vec.len(ck.cur_fail_types) == 0usize {
             diag.error(inout diags, "E_SEMA_UNHANDLED_ERROR", sp, "'?' requires an enclosing 'fails' clause")
         }
-        set_node_ty(inout ck, expr, it)
+        set_node(inout ck, expr, it, TGT_NONE, err_ty)
         return it
     }
 
@@ -7106,6 +7106,17 @@ fn check_expr(
             if (bname == "Id") and (gcount == 1u32) {
                 let tbl = resolve_type(inout ck, pool, prog, list_item(pool, gstart, 0u32), inout strings, inout diags)
                 let tid = types.intern_id(inout ck.out[0usize].types, tbl)
+                set_node(inout ck, expr, tid, TGT_TYPE_NAME, tid)
+                return tid
+            }
+            if (bname == "Atomic") and (gcount == 1u32) {
+                let elem = resolve_type(inout ck, pool, prog, list_item(pool, gstart, 0u32), inout strings, inout diags)
+                if !types.is_valid_atomic_elem(ck.out[0usize].types, elem) {
+                    diag.error(inout diags, "E_SEMA_ATOMIC_INVALID", sp, "'Atomic' requires a lock-free scalar type")
+                    set_node_ty(inout ck, expr, types.TY_ERROR)
+                    return types.TY_ERROR
+                }
+                let tid = types.intern_atomic(inout ck.out[0usize].types, elem)
                 set_node(inout ck, expr, tid, TGT_TYPE_NAME, tid)
                 return tid
             }
@@ -8984,6 +8995,14 @@ fn check_call_expr(
                 set_node(inout ck, expr, gty, TGT_OPTION_SOME, gty)
                 return gty
             }
+            if (gk == types.TK_ATOMIC) and (mname == "new") and (arg_count == 1u32) {
+                let elem = ck.out[0usize].types.atomics[usize.from(types.payload_of(ck.out[0usize].types, gty))]
+                let ae = pool.a[usize.from(list_item(pool, arg_start, 0u32))]
+                let at = check_expr(inout ck, pool, prog, ae, elem, inout strings, inout diags)
+                check_assignable(ck, elem, at, ast.span_of(pool, ae), "'Atomic.new' initial value", strings, inout diags)
+                set_node(inout ck, expr, gty, TGT_ATOMIC_OP, gty)
+                return gty
+            }
             if gk == types.TK_ENUM {
                 return check_enum_variant_call(inout ck, pool, prog, expr, gty, m_sym, arg_start, arg_count, sp, inout strings, inout diags)
             }
@@ -10257,32 +10276,89 @@ fn check_runtime_ns_builtin(
         return types.TY_U64
     }
     if bname == "Atomic" {
-        if (mname == "new") and (arg_count == 1u32) {
+        if mname == "new" {
+            if arg_count != 1u32 {
+                diag.error(inout diags, "E_SEMA_CALL_ARITY", sp, "'Atomic.new' takes 1 argument")
+                return types.TY_ERROR
+            }
             let et = check_expr(inout ck, pool, prog, pool.a[usize.from(list_item(pool, arg_start, 0u32))], types.TY_ERROR, inout strings, inout diags)
+            if (et != types.TY_ERROR) and (!types.is_valid_atomic_elem(ck.out[0usize].types, et)) {
+                diag.error(inout diags, "E_SEMA_ATOMIC_INVALID", sp, "'Atomic' requires a lock-free scalar type")
+                return types.TY_ERROR
+            }
             let at = types.intern_atomic(inout ck.out[0usize].types, et)
             set_node(inout ck, expr, at, TGT_ATOMIC_OP, at)
             return at
         }
-        if arg_count >= 1u32 {
-            let at = check_expr(inout ck, pool, prog, pool.a[usize.from(list_item(pool, arg_start, 0u32))], types.TY_ERROR, inout strings, inout diags)
-            let elem = if types.kind_of(ck.out[0usize].types, at) == types.TK_ATOMIC {
-                ck.out[0usize].types.atomics[usize.from(types.payload_of(ck.out[0usize].types, at))]
-            } else {
-                types.TY_ERROR
-            }
-            var i: u32 = 1u32
-            loop {
-                if i >= arg_count { break }
-                let ae = pool.a[usize.from(list_item(pool, arg_start, i))]
-                if pool.kinds[usize.from(ae)] != ast.NODE_DOT_VARIANT_EXPR {
-                    let _ = check_expr(inout ck, pool, prog, ae, elem, inout strings, inout diags)
-                }
-                i = i + 1u32
-            }
-            let rty = if mname == "store" { types.TY_UNIT } else if mname == "compare_exchange" { types.TY_BOOL } else { elem }
-            set_node(inout ck, expr, rty, TGT_ATOMIC_OP, at)
-            return rty
+        let expected_arity: u32 = if mname == "load" {
+            2u32
+        } else if (mname == "store") or (mname == "swap") or (mname == "fetch_add") or (mname == "fetch_sub") {
+            3u32
+        } else if mname == "compare_exchange" {
+            5u32
+        } else {
+            diag.error(inout diags, "E_SEMA_UNKNOWN_FN", sp, "unknown 'Atomic' operation")
+            return types.TY_ERROR
         }
+        if arg_count != expected_arity {
+            diag.error(inout diags, "E_SEMA_CALL_ARITY", sp, "wrong argument count for 'Atomic' operation")
+            return if mname == "store" { types.TY_UNIT } else if mname == "compare_exchange" { types.TY_BOOL } else { types.TY_ERROR }
+        }
+        let at = check_expr(inout ck, pool, prog, pool.a[usize.from(list_item(pool, arg_start, 0u32))], types.TY_ERROR, inout strings, inout diags)
+        if (at != types.TY_ERROR) and (types.kind_of(ck.out[0usize].types, at) != types.TK_ATOMIC) {
+            diag.error(inout diags, "E_SEMA_ATOMIC_INVALID", sp, "'Atomic' operation expects an 'Atomic[T]' argument")
+            return types.TY_ERROR
+        }
+        let elem = if types.kind_of(ck.out[0usize].types, at) == types.TK_ATOMIC {
+            ck.out[0usize].types.atomics[usize.from(types.payload_of(ck.out[0usize].types, at))]
+        } else {
+            types.TY_ERROR
+        }
+        if ((mname == "fetch_add") or (mname == "fetch_sub")) and (elem != types.TY_ERROR) and (!types.is_int(ck.out[0usize].types, elem)) {
+            diag.error(inout diags, "E_SEMA_ATOMIC_INVALID", sp, "'Atomic' arithmetic requires an integer element type")
+        }
+        let ord_start: u32 = if mname == "load" { 1u32 } else if mname == "compare_exchange" { 3u32 } else { 2u32 }
+        var succ_ord_str = String.new()
+        var i: u32 = 1u32
+        loop {
+            if i >= arg_count { break }
+            let ae = pool.a[usize.from(list_item(pool, arg_start, i))]
+            if i < ord_start {
+                let vt = check_expr(inout ck, pool, prog, ae, elem, inout strings, inout diags)
+                if elem != types.TY_ERROR {
+                    check_assignable(ck, elem, vt, ast.span_of(pool, ae), "'Atomic' operand", strings, inout diags)
+                }
+            } else {
+                var ord_valid = false
+                if (ae != ast.INVALID_NODE) and (pool.kinds[usize.from(ae)] == ast.NODE_DOT_VARIANT_EXPR) {
+                    let onm = intern.get(strings, pool.names[usize.from(ae)])
+                    if (onm == "relaxed") or (onm == "acquire") or (onm == "release") or (onm == "acq_rel") or (onm == "seq_cst") {
+                        ord_valid = true
+                        if (mname == "load") and ((onm == "release") or (onm == "acq_rel")) {
+                            diag.error(inout diags, "E_SEMA_ATOMIC_ORDERING", ast.span_of(pool, ae), "'Atomic.load' forbids '.release' and '.acq_rel'")
+                        } else if (mname == "store") and ((onm == "acquire") or (onm == "acq_rel")) {
+                            diag.error(inout diags, "E_SEMA_ATOMIC_ORDERING", ast.span_of(pool, ae), "'Atomic.store' forbids '.acquire' and '.acq_rel'")
+                        } else if (mname == "compare_exchange") and (i == 3u32) {
+                            String.push_str(inout succ_ord_str, onm)
+                        } else if (mname == "compare_exchange") and (i == 4u32) {
+                            let s_ord = String.as_str(succ_ord_str)
+                            let stronger_fail = (((s_ord == "relaxed") or (s_ord == "release")) and (onm != "relaxed")) or
+                                (((s_ord == "acquire") or (s_ord == "acq_rel")) and (onm == "seq_cst"))
+                            if (onm == "release") or (onm == "acq_rel") or stronger_fail {
+                                diag.error(inout diags, "E_SEMA_ATOMIC_ORDERING", ast.span_of(pool, ae), "invalid failure ordering for 'Atomic.compare_exchange'")
+                            }
+                        }
+                    }
+                }
+                if !ord_valid {
+                    diag.error(inout diags, "E_SEMA_ATOMIC_ORDERING", ast.span_of(pool, ae), "expected a valid atomic memory ordering")
+                }
+            }
+            i = i + 1u32
+        }
+        let rty = if mname == "store" { types.TY_UNIT } else if mname == "compare_exchange" { types.TY_BOOL } else { elem }
+        set_node(inout ck, expr, rty, TGT_ATOMIC_OP, at)
+        return rty
     }
     if (bname == "WeakLock") and (mname == "new") and (arg_count == 1u32) {
         let it = check_expr(inout ck, pool, prog, pool.a[usize.from(list_item(pool, arg_start, 0u32))], types.TY_ERROR, inout strings, inout diags)

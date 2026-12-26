@@ -2248,6 +2248,42 @@ private:
                     }
                 }
             }
+        } else if (op == RvsdgOp::BitNot && ic == 1U) {
+            const RvsdgNodeId a = m_graph.inputPool[is];
+            kz = m_knownOne[a] & mask;
+            ko = m_knownZero[a] & mask;
+        } else if (op == RvsdgOp::CastTrunc && ic == 1U) {
+            const RvsdgNodeId a = m_graph.inputPool[is];
+            const TypeId srcTy = m_graph.nodeTypes[a];
+            if (m_types.isInt(srcTy)) {
+                kz = m_knownZero[a] & mask;
+                ko = m_knownOne[a] & mask;
+            }
+        } else if (!isSigned && (op == RvsdgOp::Add || op == RvsdgOp::WrapAdd) && ic == 2U) {
+            const RvsdgNodeId a = m_graph.inputPool[is];
+            const RvsdgNodeId b = m_graph.inputPool[is + 1U];
+            const uint64_t uMaxA = (~m_knownZero[a]) & mask;
+            const uint64_t uMaxB = (~m_knownZero[b]) & mask;
+            if (uMaxA <= mask - uMaxB) {
+                kz = knownZeroAboveMax(uMaxA + uMaxB, bits);
+                if ((uMaxA & uMaxB) == 0ULL) {
+                    ko = (m_knownOne[a] | m_knownOne[b]) & mask;
+                }
+            }
+        } else if (!isSigned && op == RvsdgOp::SatAdd && ic == 2U) {
+            const RvsdgNodeId a = m_graph.inputPool[is];
+            const RvsdgNodeId b = m_graph.inputPool[is + 1U];
+            const uint64_t uMaxA = (~m_knownZero[a]) & mask;
+            const uint64_t uMaxB = (~m_knownZero[b]) & mask;
+            const uint64_t sumMax = (uMaxA > mask - uMaxB) ? mask : (uMaxA + uMaxB);
+            kz = knownZeroAboveMax(sumMax, bits);
+        } else if (!isSigned && op == RvsdgOp::SatSub && ic == 2U) {
+            const RvsdgNodeId a = m_graph.inputPool[is];
+            const RvsdgNodeId b = m_graph.inputPool[is + 1U];
+            const uint64_t uMaxA = (~m_knownZero[a]) & mask;
+            const uint64_t uMinB = m_knownOne[b] & mask;
+            const uint64_t diffMax = (uMaxA >= uMinB) ? (uMaxA - uMinB) : 0ULL;
+            kz = knownZeroAboveMax(diffMax, bits);
         } else if (!isSigned && (op == RvsdgOp::Div || op == RvsdgOp::DivOr) && ic >= 2U) {
             const RvsdgNodeId b = m_graph.inputPool[is + 1U];
             if (m_graph.nodeOps[b] == RvsdgOp::ConstInt) {
@@ -2346,6 +2382,127 @@ private:
             return 0U;
         }
         const TypeId ty = m_graph.nodeTypes[n];
+        const uint32_t is = m_graph.nodeInputStart[n];
+        const uint32_t ic = m_graph.nodeInputCount[n];
+
+        // Boolean unary/binary identities and integer comparison folding.
+        if (ty == kBoolType) {
+            if (op == RvsdgOp::Not && ic == 1U) {
+                const RvsdgNodeId a = m_graph.inputPool[is];
+                if (m_graph.nodeOps[a] == RvsdgOp::Not && m_graph.nodeInputCount[a] == 1U) {
+                    return replaceNodeWith(n, m_graph.inputPool[m_graph.nodeInputStart[a]]);
+                }
+                return 0U;
+            }
+            if ((op == RvsdgOp::LogAnd || op == RvsdgOp::LogOr) && ic == 2U) {
+                const RvsdgNodeId lhs = m_graph.inputPool[is];
+                const RvsdgNodeId rhs = m_graph.inputPool[is + 1U];
+                const bool lhsConst = (m_graph.nodeOps[lhs] == RvsdgOp::ConstBool);
+                const bool rhsConst = (m_graph.nodeOps[rhs] == RvsdgOp::ConstBool);
+                const bool lb = lhsConst && (m_graph.nodeImmU64[lhs] != 0ULL);
+                const bool rb = rhsConst && (m_graph.nodeImmU64[rhs] != 0ULL);
+                if (lhs == rhs) {
+                    return replaceNodeWith(n, lhs);
+                }
+                if (op == RvsdgOp::LogAnd) {
+                    if ((lhsConst && !lb) || (rhsConst && !rb)) {
+                        mutateToConstBool(n, false);
+                        return 1U;
+                    }
+                    if (lhsConst && lb) {
+                        return replaceNodeWith(n, rhs);
+                    }
+                    if (rhsConst && rb) {
+                        return replaceNodeWith(n, lhs);
+                    }
+                } else {
+                    if ((lhsConst && lb) || (rhsConst && rb)) {
+                        mutateToConstBool(n, true);
+                        return 1U;
+                    }
+                    if (lhsConst && !lb) {
+                        return replaceNodeWith(n, rhs);
+                    }
+                    if (rhsConst && !rb) {
+                        return replaceNodeWith(n, lhs);
+                    }
+                }
+                return 0U;
+            }
+            if ((op == RvsdgOp::Eq || op == RvsdgOp::Ne || op == RvsdgOp::Lt || op == RvsdgOp::Le || op == RvsdgOp::Gt
+                 || op == RvsdgOp::Ge)
+                && ic == 2U) {
+                const RvsdgNodeId lhs = m_graph.inputPool[is];
+                const RvsdgNodeId rhs = m_graph.inputPool[is + 1U];
+                const TypeId argTy = m_graph.nodeTypes[lhs];
+                if (argTy == m_graph.nodeTypes[rhs] && (m_types.isInt(argTy) || argTy == kBoolType)) {
+                    if (lhs == rhs) {
+                        const bool res = (op == RvsdgOp::Eq || op == RvsdgOp::Le || op == RvsdgOp::Ge);
+                        mutateToConstBool(n, res);
+                        return 1U;
+                    }
+                    if (m_types.isInt(argTy)) {
+                        const uint32_t abits = intBitWidth(m_types, argTy);
+                        if (abits > 0U) {
+                            const uint64_t amask = maskForBits(abits);
+                            const uint64_t lkz = m_knownZero[lhs] & amask;
+                            const uint64_t lko = m_knownOne[lhs] & amask;
+                            const uint64_t rkz = m_knownZero[rhs] & amask;
+                            const uint64_t rko = m_knownOne[rhs] & amask;
+                            if ((op == RvsdgOp::Eq || op == RvsdgOp::Ne) && (((lkz & rko) | (lko & rkz)) != 0ULL)) {
+                                mutateToConstBool(n, op == RvsdgOp::Ne);
+                                return 1U;
+                            }
+                            if (!m_types.isSignedInt(argTy)) {
+                                const uint64_t lMin = lko;
+                                const uint64_t lMax = (~lkz) & amask;
+                                const uint64_t rMin = rko;
+                                const uint64_t rMax = (~rkz) & amask;
+                                if (op == RvsdgOp::Lt) {
+                                    if (lMax < rMin) {
+                                        mutateToConstBool(n, true);
+                                        return 1U;
+                                    }
+                                    if (lMin >= rMax) {
+                                        mutateToConstBool(n, false);
+                                        return 1U;
+                                    }
+                                } else if (op == RvsdgOp::Le) {
+                                    if (lMax <= rMin) {
+                                        mutateToConstBool(n, true);
+                                        return 1U;
+                                    }
+                                    if (lMin > rMax) {
+                                        mutateToConstBool(n, false);
+                                        return 1U;
+                                    }
+                                } else if (op == RvsdgOp::Gt) {
+                                    if (lMin > rMax) {
+                                        mutateToConstBool(n, true);
+                                        return 1U;
+                                    }
+                                    if (lMax <= rMin) {
+                                        mutateToConstBool(n, false);
+                                        return 1U;
+                                    }
+                                } else if (op == RvsdgOp::Ge) {
+                                    if (lMin >= rMax) {
+                                        mutateToConstBool(n, true);
+                                        return 1U;
+                                    }
+                                    if (lMax < rMin) {
+                                        mutateToConstBool(n, false);
+                                        return 1U;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            return 0U;
+        }
+
         if (!m_types.isInt(ty)) {
             return 0U;
         }
@@ -2355,8 +2512,14 @@ private:
         }
         const uint64_t mask = maskForBits(bits);
         const bool isSigned = m_types.isSignedInt(ty);
-        const uint32_t is = m_graph.nodeInputStart[n];
-        const uint32_t ic = m_graph.nodeInputCount[n];
+
+        if (op == RvsdgOp::BitNot && ic == 1U) {
+            const RvsdgNodeId a = m_graph.inputPool[is];
+            if (m_graph.nodeOps[a] == RvsdgOp::BitNot && m_graph.nodeInputCount[a] == 1U) {
+                return replaceNodeWith(n, m_graph.inputPool[m_graph.nodeInputStart[a]]);
+            }
+            return 0U;
+        }
         if (ic != 2U && ic != 3U) {
             return 0U;
         }
@@ -2421,6 +2584,22 @@ private:
                     mutateToConstInt(n, mask, false);
                     return 1U;
                 }
+                const uint64_t uMaxL = (~m_knownZero[lhs]) & mask;
+                const uint64_t uMaxR = (~m_knownZero[rhs]) & mask;
+                if (uMaxL <= mask - uMaxR) {
+                    m_graph.nodeOps[n] = RvsdgOp::WrapAdd;
+                    return 1U;
+                }
+            }
+            if (op == RvsdgOp::WrapAdd) {
+                if (m_graph.nodeOps[lhs] == RvsdgOp::WrapSub && m_graph.nodeInputCount[lhs] == 2U
+                    && m_graph.inputPool[m_graph.nodeInputStart[lhs] + 1U] == rhs) {
+                    return replaceNodeWith(n, m_graph.inputPool[m_graph.nodeInputStart[lhs]]);
+                }
+                if (m_graph.nodeOps[rhs] == RvsdgOp::WrapSub && m_graph.nodeInputCount[rhs] == 2U
+                    && m_graph.inputPool[m_graph.nodeInputStart[rhs] + 1U] == lhs) {
+                    return replaceNodeWith(n, m_graph.inputPool[m_graph.nodeInputStart[rhs]]);
+                }
             }
             return 0U;
         }
@@ -2433,9 +2612,27 @@ private:
                 mutateToConstInt(n, 0ULL, isSigned);
                 return 1U;
             }
-            if (op == RvsdgOp::SatSub && !isSigned && lhsConst && lc == 0ULL) {
-                mutateToConstInt(n, 0ULL, false);
-                return 1U;
+            if (op == RvsdgOp::SatSub && !isSigned) {
+                if (lhsConst && lc == 0ULL) {
+                    mutateToConstInt(n, 0ULL, false);
+                    return 1U;
+                }
+                const uint64_t uMinL = m_knownOne[lhs] & mask;
+                const uint64_t uMaxR = (~m_knownZero[rhs]) & mask;
+                if (uMinL >= uMaxR) {
+                    m_graph.nodeOps[n] = RvsdgOp::WrapSub;
+                    return 1U;
+                }
+            }
+            if (op == RvsdgOp::WrapSub && m_graph.nodeOps[lhs] == RvsdgOp::WrapAdd
+                && m_graph.nodeInputCount[lhs] == 2U) {
+                const uint32_t lis = m_graph.nodeInputStart[lhs];
+                if (m_graph.inputPool[lis + 1U] == rhs) {
+                    return replaceNodeWith(n, m_graph.inputPool[lis]);
+                }
+                if (m_graph.inputPool[lis] == rhs) {
+                    return replaceNodeWith(n, m_graph.inputPool[lis + 1U]);
+                }
             }
             return 0U;
         }
@@ -2451,32 +2648,30 @@ private:
             if (lhsConst && lc == 1ULL) {
                 return replaceNodeWith(n, rhs);
             }
-            if (!isSigned) {
-                if (rhsConst && isPowerOfTwoGt1(rc)) {
-                    const uint32_t k = ctzU64(rc);
-                    const uint64_t topM = topKMask(bits, k);
-                    if (op == RvsdgOp::WrapMul || (m_knownZero[lhs] & topM) == topM) {
-                        const RvsdgNodeId cnode = insertConstIntBefore(reg, n, ty, sp, k, false, scopes);
-                        updateKnownBits(cnode);
-                        m_graph.nodeOps[n] = RvsdgOp::Shl;
-                        m_graph.inputPool[is] = lhs;
-                        m_graph.inputPool[is + 1U] = cnode;
-                        m_graph.nodeFlags[n] = kRvsdgFlagPure;
-                        return 1U;
-                    }
+            if (rhsConst && isPowerOfTwoGt1(rc)) {
+                const uint32_t k = ctzU64(rc);
+                const uint64_t topM = topKMask(bits, k);
+                if (op == RvsdgOp::WrapMul || (!isSigned && (m_knownZero[lhs] & topM) == topM)) {
+                    const RvsdgNodeId cnode = insertConstIntBefore(reg, n, ty, sp, k, isSigned, scopes);
+                    updateKnownBits(cnode);
+                    m_graph.nodeOps[n] = RvsdgOp::Shl;
+                    m_graph.inputPool[is] = lhs;
+                    m_graph.inputPool[is + 1U] = cnode;
+                    m_graph.nodeFlags[n] = static_cast<uint8_t>(kRvsdgFlagPure | (isSigned ? kRvsdgFlagSigned : 0U));
+                    return 1U;
                 }
-                if (lhsConst && isPowerOfTwoGt1(lc)) {
-                    const uint32_t k = ctzU64(lc);
-                    const uint64_t topM = topKMask(bits, k);
-                    if (op == RvsdgOp::WrapMul || (m_knownZero[rhs] & topM) == topM) {
-                        const RvsdgNodeId cnode = insertConstIntBefore(reg, n, ty, sp, k, false, scopes);
-                        updateKnownBits(cnode);
-                        m_graph.nodeOps[n] = RvsdgOp::Shl;
-                        m_graph.inputPool[is] = rhs;
-                        m_graph.inputPool[is + 1U] = cnode;
-                        m_graph.nodeFlags[n] = kRvsdgFlagPure;
-                        return 1U;
-                    }
+            }
+            if (lhsConst && isPowerOfTwoGt1(lc)) {
+                const uint32_t k = ctzU64(lc);
+                const uint64_t topM = topKMask(bits, k);
+                if (op == RvsdgOp::WrapMul || (!isSigned && (m_knownZero[rhs] & topM) == topM)) {
+                    const RvsdgNodeId cnode = insertConstIntBefore(reg, n, ty, sp, k, isSigned, scopes);
+                    updateKnownBits(cnode);
+                    m_graph.nodeOps[n] = RvsdgOp::Shl;
+                    m_graph.inputPool[is] = rhs;
+                    m_graph.inputPool[is + 1U] = cnode;
+                    m_graph.nodeFlags[n] = static_cast<uint8_t>(kRvsdgFlagPure | (isSigned ? kRvsdgFlagSigned : 0U));
+                    return 1U;
                 }
             }
             return 0U;
@@ -2496,6 +2691,16 @@ private:
             if (lhs == rhs) {
                 return replaceNodeWith(n, lhs);
             }
+            if (((m_knownZero[lhs] | m_knownZero[rhs]) & mask) == mask) {
+                mutateToConstInt(n, 0ULL, isSigned);
+                return 1U;
+            }
+            if (rhsConst && ((m_knownZero[lhs] & (~rc & mask)) == (~rc & mask))) {
+                return replaceNodeWith(n, lhs);
+            }
+            if (lhsConst && ((m_knownZero[rhs] & (~lc & mask)) == (~lc & mask))) {
+                return replaceNodeWith(n, rhs);
+            }
             return 0U;
         }
 
@@ -2513,6 +2718,16 @@ private:
             if (lhs == rhs) {
                 return replaceNodeWith(n, lhs);
             }
+            if (((m_knownOne[lhs] | m_knownOne[rhs]) & mask) == mask) {
+                mutateToConstInt(n, mask, isSigned);
+                return 1U;
+            }
+            if (rhsConst && ((m_knownOne[lhs] & rc) == rc)) {
+                return replaceNodeWith(n, lhs);
+            }
+            if (lhsConst && ((m_knownOne[rhs] & lc) == lc)) {
+                return replaceNodeWith(n, rhs);
+            }
             return 0U;
         }
 
@@ -2527,6 +2742,24 @@ private:
                 mutateToConstInt(n, 0ULL, isSigned);
                 return 1U;
             }
+            if (m_graph.nodeOps[lhs] == RvsdgOp::BitXor && m_graph.nodeInputCount[lhs] == 2U) {
+                const uint32_t lis = m_graph.nodeInputStart[lhs];
+                if (m_graph.inputPool[lis + 1U] == rhs) {
+                    return replaceNodeWith(n, m_graph.inputPool[lis]);
+                }
+                if (m_graph.inputPool[lis] == rhs) {
+                    return replaceNodeWith(n, m_graph.inputPool[lis + 1U]);
+                }
+            }
+            if (m_graph.nodeOps[rhs] == RvsdgOp::BitXor && m_graph.nodeInputCount[rhs] == 2U) {
+                const uint32_t ris = m_graph.nodeInputStart[rhs];
+                if (m_graph.inputPool[ris + 1U] == lhs) {
+                    return replaceNodeWith(n, m_graph.inputPool[ris]);
+                }
+                if (m_graph.inputPool[ris] == lhs) {
+                    return replaceNodeWith(n, m_graph.inputPool[ris + 1U]);
+                }
+            }
             return 0U;
         }
 
@@ -2538,6 +2771,25 @@ private:
                 mutateToConstInt(n, 0ULL, isSigned);
                 return 1U;
             }
+            if (rhsConst && m_graph.nodeOps[lhs] == RvsdgOp::Shl && m_graph.nodeInputCount[lhs] == 2U) {
+                const uint32_t lis = m_graph.nodeInputStart[lhs];
+                const RvsdgNodeId innerX = m_graph.inputPool[lis];
+                const RvsdgNodeId innerSh = m_graph.inputPool[lis + 1U];
+                if (m_graph.nodeOps[innerSh] == RvsdgOp::ConstInt && m_graph.nodeTypes[innerX] == ty) {
+                    const uint32_t k0 = static_cast<uint32_t>(m_graph.nodeImmU64[innerSh]) & (bits - 1U);
+                    const uint32_t k1 = static_cast<uint32_t>(rc) & (bits - 1U);
+                    const uint32_t ksum = k0 + k1;
+                    if (ksum >= bits) {
+                        mutateToConstInt(n, 0ULL, isSigned);
+                        return 1U;
+                    }
+                    const RvsdgNodeId cnode = insertConstIntBefore(reg, n, ty, sp, ksum, isSigned, scopes);
+                    updateKnownBits(cnode);
+                    m_graph.inputPool[is] = innerX;
+                    m_graph.inputPool[is + 1U] = cnode;
+                    return 1U;
+                }
+            }
             return 0U;
         }
 
@@ -2548,6 +2800,27 @@ private:
             if (lhsConst && lc == 0ULL) {
                 mutateToConstInt(n, 0ULL, isSigned);
                 return 1U;
+            }
+            if (rhsConst && m_graph.nodeOps[lhs] == RvsdgOp::Shr && m_graph.nodeInputCount[lhs] == 2U) {
+                const uint32_t lis = m_graph.nodeInputStart[lhs];
+                const RvsdgNodeId innerX = m_graph.inputPool[lis];
+                const RvsdgNodeId innerSh = m_graph.inputPool[lis + 1U];
+                if (m_graph.nodeOps[innerSh] == RvsdgOp::ConstInt && m_graph.nodeTypes[innerX] == ty) {
+                    const uint32_t k0 = static_cast<uint32_t>(m_graph.nodeImmU64[innerSh]) & (bits - 1U);
+                    const uint32_t k1 = static_cast<uint32_t>(rc) & (bits - 1U);
+                    const uint32_t ksum = k0 + k1;
+                    if (!isSigned && ksum >= bits) {
+                        mutateToConstInt(n, 0ULL, false);
+                        return 1U;
+                    }
+                    if (ksum < bits) {
+                        const RvsdgNodeId cnode = insertConstIntBefore(reg, n, ty, sp, ksum, isSigned, scopes);
+                        updateKnownBits(cnode);
+                        m_graph.inputPool[is] = innerX;
+                        m_graph.inputPool[is + 1U] = cnode;
+                        return 1U;
+                    }
+                }
             }
             if (rhsConst && m_graph.nodeOps[lhs] == RvsdgOp::Shl && m_graph.nodeInputCount[lhs] == 2U) {
                 const uint32_t lis = m_graph.nodeInputStart[lhs];

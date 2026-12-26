@@ -396,6 +396,319 @@ fn fail_spv(inout st: SpirvState, msg: Str) needs Alloc {
     }
 }
 
+fn is_spv_pure_cse_op(op: u16) -> bool {
+    (op == OP_EXT_INST) or (op == OP_ACCESS_CHAIN) or (op == OP_ARRAY_LENGTH) or
+        (op == OP_COMPOSITE_CONSTRUCT) or (op == OP_COMPOSITE_EXTRACT) or
+        (op == OP_CONVERT_F_TO_U) or (op == OP_CONVERT_F_TO_S) or
+        (op == OP_CONVERT_S_TO_F) or (op == OP_CONVERT_U_TO_F) or (op == OP_BITCAST) or
+        (op == OP_S_NEGATE) or (op == OP_F_NEGATE) or
+        (op == OP_I_ADD) or (op == OP_F_ADD) or (op == OP_I_SUB) or (op == OP_F_SUB) or
+        (op == OP_I_MUL) or (op == OP_F_MUL) or (op == OP_U_DIV) or (op == OP_S_DIV) or
+        (op == OP_F_DIV) or (op == OP_U_MOD) or (op == OP_S_REM) or
+        (op == OP_VECTOR_TIMES_SCALAR) or (op == OP_DOT) or
+        (op == OP_ANY) or (op == OP_ALL) or (op == OP_IS_NAN) or
+        (op == OP_LOGICAL_EQUAL) or (op == OP_LOGICAL_NOT_EQUAL) or
+        (op == OP_LOGICAL_OR) or (op == OP_LOGICAL_AND) or (op == OP_LOGICAL_NOT) or
+        (op == OP_SELECT) or
+        (op == OP_I_EQUAL) or (op == OP_I_NOT_EQUAL) or
+        (op == OP_U_GREATER_THAN) or (op == OP_S_GREATER_THAN) or
+        (op == OP_U_GREATER_THAN_EQUAL) or (op == OP_S_GREATER_THAN_EQUAL) or
+        (op == OP_U_LESS_THAN) or (op == OP_S_LESS_THAN) or
+        (op == OP_U_LESS_THAN_EQUAL) or (op == OP_S_LESS_THAN_EQUAL) or
+        (op == OP_F_ORD_EQUAL) or (op == OP_F_UNORD_NOT_EQUAL) or
+        (op == OP_F_ORD_LESS_THAN) or (op == OP_F_ORD_GREATER_THAN) or
+        (op == OP_F_ORD_LESS_THAN_EQUAL) or (op == OP_F_ORD_GREATER_THAN_EQUAL) or
+        (op == OP_SHIFT_RIGHT_LOGICAL) or (op == OP_SHIFT_RIGHT_ARITHMETIC) or
+        (op == OP_SHIFT_LEFT_LOGICAL) or
+        (op == OP_BITWISE_OR) or (op == OP_BITWISE_XOR) or (op == OP_BITWISE_AND) or
+        (op == OP_NOT)
+}
+
+fn is_spv_commutative_binary_op(op: u16) -> bool {
+    (op == OP_I_ADD) or (op == OP_F_ADD) or (op == OP_I_MUL) or (op == OP_F_MUL) or
+        (op == OP_DOT) or (op == OP_LOGICAL_EQUAL) or (op == OP_LOGICAL_NOT_EQUAL) or
+        (op == OP_LOGICAL_OR) or (op == OP_LOGICAL_AND) or
+        (op == OP_I_EQUAL) or (op == OP_I_NOT_EQUAL) or
+        (op == OP_F_ORD_EQUAL) or (op == OP_F_UNORD_NOT_EQUAL) or
+        (op == OP_BITWISE_OR) or (op == OP_BITWISE_XOR) or (op == OP_BITWISE_AND)
+}
+
+fn spv_has_result_id(op: u16) -> bool {
+    (op == OP_LOAD) or (op == OP_PHI) or is_spv_pure_cse_op(op)
+}
+
+fn spv_operand_is_id(op: u16, op_idx: u32) -> bool {
+    if (op == OP_LABEL) or (op == OP_RETURN) or (op == OP_UNREACHABLE) { return false }
+    if op == OP_BRANCH { return op_idx == 0u32 }
+    if op == OP_BRANCH_CONDITIONAL { return op_idx <= 2u32 }
+    if op == OP_SELECTION_MERGE { return op_idx == 0u32 }
+    if op == OP_LOOP_MERGE { return op_idx <= 1u32 }
+    if op == OP_STORE { return op_idx <= 1u32 }
+    if (op == OP_LOAD) or (op == OP_COMPOSITE_EXTRACT) or (op == OP_ARRAY_LENGTH) {
+        return op_idx == 2u32
+    }
+    if op == OP_EXT_INST {
+        return (op_idx == 2u32) or (op_idx >= 4u32)
+    }
+    op_idx >= 2u32
+}
+
+fn spv_inst_matches(
+    in words: Vec[u32],
+    in inst_start: Vec[u32],
+    in inst_count: Vec[u32],
+    in has_no_contraction: Vec[u8],
+    id_bound: usize,
+    a: usize,
+    b: usize,
+) -> bool {
+    let sa = usize.from(inst_start[a])
+    let sb = usize.from(inst_start[b])
+    let wc = inst_count[a]
+    if (wc != inst_count[b]) or (words[sa] != words[sb]) { return false }
+    if words[sa + 1usize] != words[sb + 1usize] { return false }
+    let ra = usize.from(words[sa + 2usize])
+    let rb = usize.from(words[sb + 2usize])
+    if (ra < id_bound) and (rb < id_bound) and (has_no_contraction[ra] != has_no_contraction[rb]) {
+        return false
+    }
+    let op = u16.trunc(words[sa] & 0xFFFFu32)
+    if (wc == 5u32) and is_spv_commutative_binary_op(op) {
+        let a0 = words[sa + 3usize]
+        let a1 = words[sa + 4usize]
+        let b0 = words[sb + 3usize]
+        let b1 = words[sb + 4usize]
+        return ((a0 == b0) and (a1 == b1)) or ((a0 == b1) and (a1 == b0))
+    }
+    var k: u32 = 3u32
+    loop {
+        if k >= wc { break }
+        if words[sa + usize.from(k)] != words[sb + usize.from(k)] { return false }
+        k = k + 1u32
+    }
+    true
+}
+
+fn optimize_function_body(inout st: SpirvState) needs Alloc {
+    let total_words = Vec.len(st.fn_entry_hoisted) + Vec.len(st.fn_body)
+    if total_words == 0usize { return }
+    var words = Vec.[u32].with_capacity(total_words)
+    Vec.extend_from_slice(inout words, Vec.as_slice(st.fn_entry_hoisted))
+    Vec.extend_from_slice(inout words, Vec.as_slice(st.fn_body))
+
+    var inst_start = Vec.[u32].new()
+    var inst_count = Vec.[u32].new()
+    var pos: usize = 0usize
+    loop {
+        if pos >= Vec.len(words) { break }
+        let wc = words[pos] >> 16u32
+        if (wc == 0u32) or ((pos + usize.from(wc)) > Vec.len(words)) { return }
+        Vec.push(inout inst_start, u32.trunc(pos))
+        Vec.push(inout inst_count, wc)
+        pos = pos + usize.from(wc)
+    }
+
+    let n_inst = Vec.len(inst_start)
+    let id_bound = usize.from(st.next_id)
+    var has_no_contraction = Vec.[u8].with_capacity(id_bound)
+    Vec.resize(inout has_no_contraction, id_bound, 0u8)
+
+    var apos: usize = 0usize
+    let an = Vec.len(st.sec_annot)
+    loop {
+        if apos >= an { break }
+        let hdr = st.sec_annot[apos]
+        let wc = hdr >> 16u32
+        let op = u16.trunc(hdr & 0xFFFFu32)
+        if (wc == 0u32) or ((apos + usize.from(wc)) > an) { break }
+        if (op == OP_DECORATE) and (wc >= 3u32) and (st.sec_annot[apos + 2usize] == DEC_NO_CONTRACTION) {
+            let tid = usize.from(st.sec_annot[apos + 1usize])
+            if tid < id_bound {
+                has_no_contraction[tid] = 1u8
+            }
+        }
+        apos = apos + usize.from(wc)
+    }
+
+    // Run entry-dominated and block-scoped CSE over pure value instructions.
+    var repl = Vec.[u32].with_capacity(id_bound)
+    for i in 0usize..id_bound {
+        Vec.push(inout repl, u32.trunc(i))
+    }
+    var eliminated = Vec.[u8].with_capacity(id_bound)
+    Vec.resize(inout eliminated, id_bound, 0u8)
+    var inst_dead = Vec.[u8].with_capacity(n_inst)
+    Vec.resize(inout inst_dead, n_inst, 0u8)
+    var entry_cse = Vec.[usize].new()
+    var block_cse = Vec.[usize].new()
+    var in_entry_block = true
+
+    for ii in 0usize..n_inst {
+        let ist = usize.from(inst_start[ii])
+        let wc = inst_count[ii]
+        let op = u16.trunc(words[ist] & 0xFFFFu32)
+        if op == OP_LABEL {
+            in_entry_block = false
+            Vec.clear(inout block_cse)
+            continue
+        }
+        var op_idx: u32 = 0u32
+        loop {
+            if (op_idx + 1u32) >= wc { break }
+            if spv_operand_is_id(op, op_idx) {
+                let cur_id = usize.from(words[ist + 1usize + usize.from(op_idx)])
+                if cur_id < id_bound {
+                    words[ist + 1usize + usize.from(op_idx)] = repl[cur_id]
+                }
+            }
+            op_idx = op_idx + 1u32
+        }
+        if is_spv_pure_cse_op(op) and (wc >= 3u32) {
+            let res_id = usize.from(words[ist + 2usize])
+            var found_id: u32 = 0u32
+            for ei in 0usize..Vec.len(entry_cse) {
+                let prev = entry_cse[ei]
+                if spv_inst_matches(words, inst_start, inst_count, has_no_contraction, id_bound, prev, ii) {
+                    found_id = words[usize.from(inst_start[prev]) + 2usize]
+                    break
+                }
+            }
+            if (found_id == 0u32) and (!in_entry_block) {
+                for bi in 0usize..Vec.len(block_cse) {
+                    let prev = block_cse[bi]
+                    if spv_inst_matches(words, inst_start, inst_count, has_no_contraction, id_bound, prev, ii) {
+                        found_id = words[usize.from(inst_start[prev]) + 2usize]
+                        break
+                    }
+                }
+            }
+            if found_id != 0u32 {
+                if res_id < id_bound {
+                    repl[res_id] = found_id
+                    eliminated[res_id] = 1u8
+                }
+                inst_dead[ii] = 1u8
+            } else if in_entry_block {
+                Vec.push(inout entry_cse, ii)
+            } else {
+                Vec.push(inout block_cse, ii)
+            }
+        }
+    }
+
+    // Resolve OpPhi operands whose back-edge definitions were replaced later in the function.
+    for ii in 0usize..n_inst {
+        if inst_dead[ii] != 0u8 { continue }
+        let ist = usize.from(inst_start[ii])
+        let wc = inst_count[ii]
+        let op = u16.trunc(words[ist] & 0xFFFFu32)
+        if op != OP_PHI { continue }
+        var op_idx: u32 = 2u32
+        loop {
+            if (op_idx + 1u32) >= wc { break }
+            let cur_id = usize.from(words[ist + 1usize + usize.from(op_idx)])
+            if cur_id < id_bound {
+                words[ist + 1usize + usize.from(op_idx)] = repl[cur_id]
+            }
+            op_idx = op_idx + 1u32
+        }
+    }
+
+    // Run backward DCE over pure value instructions and unused phis.
+    var def_inst = Vec.[u32].with_capacity(id_bound)
+    Vec.resize(inout def_inst, id_bound, 0u32)
+    var inst_live = Vec.[u8].with_capacity(n_inst)
+    Vec.resize(inout inst_live, n_inst, 0u8)
+    var worklist = Vec.[usize].with_capacity(n_inst)
+    for ii in 0usize..n_inst {
+        if inst_dead[ii] != 0u8 { continue }
+        let ist = usize.from(inst_start[ii])
+        let wc = inst_count[ii]
+        let op = u16.trunc(words[ist] & 0xFFFFu32)
+        if spv_has_result_id(op) and (wc >= 3u32) {
+            let res_id = usize.from(words[ist + 2usize])
+            if res_id < id_bound {
+                def_inst[res_id] = u32.trunc(ii + 1usize)
+            }
+        }
+        if (!is_spv_pure_cse_op(op)) and (op != OP_PHI) {
+            inst_live[ii] = 1u8
+            Vec.push(inout worklist, ii)
+        }
+    }
+    loop {
+        match Vec.pop(inout worklist) {
+            .None => { break }
+            .Some(ii) => {
+                let ist = usize.from(inst_start[ii])
+                let wc = inst_count[ii]
+                let op = u16.trunc(words[ist] & 0xFFFFu32)
+                var op_idx: u32 = 0u32
+                loop {
+                    if (op_idx + 1u32) >= wc { break }
+                    if spv_operand_is_id(op, op_idx) {
+                        let use_id = usize.from(words[ist + 1usize + usize.from(op_idx)])
+                        if (use_id < id_bound) and (def_inst[use_id] != 0u32) {
+                            let di = usize.from(def_inst[use_id] - 1u32)
+                            if inst_live[di] == 0u8 {
+                                inst_live[di] = 1u8
+                                Vec.push(inout worklist, di)
+                            }
+                        }
+                    }
+                    op_idx = op_idx + 1u32
+                }
+            }
+        }
+    }
+
+    // Rebuild fn_entry_hoisted (folded into fn_body) and prune dead annotations.
+    Vec.clear(inout st.fn_entry_hoisted)
+    Vec.clear(inout st.fn_body)
+    for ii in 0usize..n_inst {
+        let ist = usize.from(inst_start[ii])
+        let wc = inst_count[ii]
+        let op = u16.trunc(words[ist] & 0xFFFFu32)
+        if (inst_dead[ii] != 0u8) or (inst_live[ii] == 0u8) {
+            if spv_has_result_id(op) and (wc >= 3u32) {
+                let res_id = usize.from(words[ist + 2usize])
+                if res_id < id_bound {
+                    eliminated[res_id] = 1u8
+                }
+            }
+            continue
+        }
+        for k in 0u32..wc {
+            Vec.push(inout st.fn_body, words[ist + usize.from(k)])
+        }
+    }
+
+    var clean_annot = Vec.[u32].with_capacity(Vec.len(st.sec_annot))
+    var cpos: usize = 0usize
+    let cn = Vec.len(st.sec_annot)
+    loop {
+        if cpos >= cn { break }
+        let hdr = st.sec_annot[cpos]
+        let wc = hdr >> 16u32
+        let op = u16.trunc(hdr & 0xFFFFu32)
+        if (wc == 0u32) or ((cpos + usize.from(wc)) > cn) { break }
+        var drop_annot = false
+        if (op == OP_DECORATE) and (wc >= 2u32) {
+            let tid = usize.from(st.sec_annot[cpos + 1usize])
+            if (tid < id_bound) and (eliminated[tid] != 0u8) {
+                drop_annot = true
+            }
+        }
+        if !drop_annot {
+            for k in 0u32..wc {
+                Vec.push(inout clean_annot, st.sec_annot[cpos + usize.from(k)])
+            }
+        }
+        cpos = cpos + usize.from(wc)
+    }
+    st.sec_annot = move clean_annot
+}
+
 // Hoists OpArrayLength into the function entry block and caches the result ID per storage buffer.
 fn get_hoisted_array_length(inout st: SpirvState, sb: SsboBinding) -> u32 needs Alloc {
     match map_find(st.array_len_cache, u64.from(sb.var_id)) {
@@ -2144,6 +2457,8 @@ pub fn emit_kernel_spirv(
     if !st.block_terminated {
         emit_0(inout st.fn_body, OP_RETURN)
     }
+
+    optimize_function_body(inout st)
 
     // 8. Assemble final SPIR-V binary word stream in mandatory section order.
     var w = Vec.[u32].with_capacity(128usize)
