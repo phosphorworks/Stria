@@ -1,0 +1,579 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+module std/fs/ops
+
+// Targets Linux x86-64 via std/os/linux.
+
+import std/fs/path as path
+import std/os/linux as linux
+
+pub enum FsError {
+    NotFound,
+    PermissionDenied,
+    AlreadyExists,
+    NotADirectory,
+    IsADirectory,
+    DirectoryNotEmpty,
+    InvalidInput,
+    NameTooLong,
+    Other(i32),
+}
+
+pub enum FileKind {
+    Regular,
+    Directory,
+    Symlink,
+    Other,
+}
+
+@flat
+pub struct Metadata {
+    kind: FileKind,
+    size: u64,
+    mode: u32,
+    mtime_ns: i64,
+}
+
+@flat
+struct IoChunkBuf {
+    bytes: [u8; 4096],
+}
+
+@flat @align(8)
+struct DirEntBuf {
+    bytes: [u8; 4096],
+}
+
+@flat
+struct RandSeedBuf {
+    bytes: [u8; 8],
+}
+
+const DEFAULT_FILE_MODE: u32 = 420u32
+const DEFAULT_DIR_MODE: u32 = 493u32
+const MAX_REMOVE_DEPTH: usize = 256usize
+const MAX_READ_INIT_CAP: usize = 16777216usize
+
+fn map_errno(rc: i32) -> FsError {
+    let code = if rc < 0 { -rc } else { rc }
+    if code == linux.ENOENT {
+        return FsError.NotFound
+    }
+    if code == linux.EACCES {
+        return FsError.PermissionDenied
+    }
+    if code == linux.EEXIST {
+        return FsError.AlreadyExists
+    }
+    if code == linux.ENOTDIR {
+        return FsError.NotADirectory
+    }
+    if code == linux.EISDIR {
+        return FsError.IsADirectory
+    }
+    if code == linux.ENOTEMPTY {
+        return FsError.DirectoryNotEmpty
+    }
+    if code == linux.EINVAL {
+        return FsError.InvalidInput
+    }
+    if code == linux.ENAMETOOLONG {
+        return FsError.NameTooLong
+    }
+    FsError.Other(code)
+}
+
+fn classify_mode(mode: u32) -> FileKind {
+    let ftype = mode & linux.S_IFMT
+    if ftype == linux.S_IFREG {
+        return FileKind.Regular
+    }
+    if ftype == linux.S_IFDIR {
+        return FileKind.Directory
+    }
+    if ftype == linux.S_IFLNK {
+        return FileKind.Symlink
+    }
+    FileKind.Other
+}
+
+fn stat_impl(p: Str, follow_symlinks: bool) -> Metadata fails FsError {
+    let (rc, mode, sz, mtime_ns) = linux.stat_info(p, follow_symlinks)
+    if rc < 0 {
+        fail map_errno(rc)
+    }
+    let size_u = if sz < 0i64 { 0u64 } else { u64.trunc(sz) }
+    Metadata.{
+        kind: classify_mode(mode),
+        size: size_u,
+        mode: mode,
+        mtime_ns: mtime_ns,
+    }
+}
+
+// Queries metadata for p, following symbolic links.
+pub fn stat(p: Str) -> Metadata fails FsError {
+    stat_impl(p, true)?
+}
+
+// Queries metadata for p without following a final symbolic link.
+pub fn lstat(p: Str) -> Metadata fails FsError {
+    stat_impl(p, false)?
+}
+
+// Returns true when p resolves to an existing filesystem entry.
+pub fn exists(p: Str) -> bool {
+    let (rc, _, _, _) = linux.stat_info(p, true)
+    rc == 0
+}
+
+// Returns true when p resolves to a regular file.
+pub fn is_file(p: Str) -> bool {
+    linux.stat_kind(p) == 1
+}
+
+// Returns true when p resolves to a directory.
+pub fn is_dir(p: Str) -> bool {
+    linux.stat_kind(p) == 2
+}
+
+// Reads the complete byte contents of file p.
+pub fn read_file(p: Str) -> Vec[u8] needs Alloc fails FsError {
+    let fd = linux.openat(linux.AT_FDCWD, p, linux.O_RDONLY | linux.O_CLOEXEC, 0u32)
+    if fd < 0 {
+        fail map_errno(fd)
+    }
+    let (sz, mode) = linux.fstat_size_and_mode(fd)
+    if (sz >= 0i64) and ((mode & linux.S_IFMT) == linux.S_IFDIR) {
+        let _ = linux.close(fd)
+        fail FsError.IsADirectory
+    }
+    let raw_cap = if sz > 0i64 { usize.trunc(sz) } else { 0usize }
+    let init_cap = if raw_cap > MAX_READ_INIT_CAP { MAX_READ_INIT_CAP } else { raw_cap }
+    var out = Vec.[u8].with_capacity(init_cap)
+    var chunk = IoChunkBuf.{ ..zeroed }
+    loop {
+        let nr = linux.read(fd, Slice.as_mut(inout chunk.bytes))
+        if nr < 0i64 {
+            let _ = linux.close(fd)
+            fail map_errno(i32.trunc(nr))
+        }
+        if nr == 0i64 {
+            break
+        }
+        let got = usize.trunc(nr)
+        Vec.extend_from_slice(inout out, Slice.sub(Slice.as_view(chunk.bytes), 0usize, got))
+    }
+    let _ = linux.close(fd)
+    move out
+}
+
+// Reads the complete contents of file p into a String.
+pub fn read_to_string(p: Str) -> String needs Alloc fails FsError {
+    let bytes = read_file(p)?
+    String.from_str(Vec.as_slice(bytes))
+}
+
+fn write_all_fd(fd: i32, data: view [u8]) fails FsError {
+    let total = Slice.len(data)
+    var off: usize = 0usize
+    loop {
+        if off >= total {
+            break
+        }
+        let nw = linux.write(fd, Slice.sub(data, off, total))
+        if nw < 0i64 {
+            fail map_errno(i32.trunc(nw))
+        }
+        if nw == 0i64 {
+            fail FsError.Other(linux.EIO)
+        }
+        off = off + usize.trunc(nw)
+    }
+}
+
+// Creates or truncates file p and writes all bytes of data.
+pub fn write_file(p: Str, data: view [u8]) fails FsError {
+    let flags = linux.O_WRONLY | linux.O_CREAT | linux.O_TRUNC | linux.O_CLOEXEC
+    let fd = linux.openat(linux.AT_FDCWD, p, flags, DEFAULT_FILE_MODE)
+    if fd < 0 {
+        fail map_errno(fd)
+    }
+    let wr_ok = (write_all_fd(fd, data) catch |e| {
+        let _ = linux.close(fd)
+        fail e
+    })
+    let _ = wr_ok
+    let crc = linux.close(fd)
+    if crc < 0 {
+        fail map_errno(crc)
+    }
+}
+
+// Opens or creates file p in append mode and writes all bytes of data.
+pub fn append_file(p: Str, data: view [u8]) fails FsError {
+    let flags = linux.O_WRONLY | linux.O_CREAT | linux.O_APPEND | linux.O_CLOEXEC
+    let fd = linux.openat(linux.AT_FDCWD, p, flags, DEFAULT_FILE_MODE)
+    if fd < 0 {
+        fail map_errno(fd)
+    }
+    let wr_ok = (write_all_fd(fd, data) catch |e| {
+        let _ = linux.close(fd)
+        fail e
+    })
+    let _ = wr_ok
+    let crc = linux.close(fd)
+    if crc < 0 {
+        fail map_errno(crc)
+    }
+}
+
+// Creates a single directory at p.
+pub fn mkdir(p: Str) fails FsError {
+    let rc = linux.mkdirat(linux.AT_FDCWD, p, DEFAULT_DIR_MODE)
+    if rc < 0 {
+        fail map_errno(rc)
+    }
+}
+
+// Creates directory p and all missing parent directories.
+pub fn mkdir_all(p: Str) needs Alloc fails FsError {
+    let n = Slice.len(p)
+    if n == 0usize {
+        fail FsError.InvalidInput
+    }
+    var end = n
+    loop {
+        if (end <= 1usize) or (p[end - 1usize] != '/') {
+            break
+        }
+        end = end - 1usize
+    }
+    let trimmed = Slice.sub(p, 0usize, end)
+    if trimmed == "/" {
+        return
+    }
+    var i: usize = if trimmed[0usize] == '/' { 1usize } else { 0usize }
+    loop {
+        loop {
+            if (i >= end) or (trimmed[i] != '/') {
+                break
+            }
+            i = i + 1usize
+        }
+        if i >= end {
+            break
+        }
+        loop {
+            if (i >= end) or (trimmed[i] == '/') {
+                break
+            }
+            i = i + 1usize
+        }
+        let prefix = Slice.sub(trimmed, 0usize, i)
+        let rc = linux.mkdirat(linux.AT_FDCWD, prefix, DEFAULT_DIR_MODE)
+        if rc < 0 {
+            let allow_existing = (rc == -linux.EEXIST) or (rc == -linux.EROFS) or (rc == -linux.EACCES)
+            if allow_existing and is_dir(prefix) {
+                if i >= end {
+                    break
+                }
+                continue
+            }
+            fail map_errno(rc)
+        }
+        if i >= end {
+            break
+        }
+    }
+}
+
+// Removes a regular file or symbolic link at p.
+pub fn remove_file(p: Str) fails FsError {
+    let rc = linux.unlinkat(linux.AT_FDCWD, p, 0)
+    if rc < 0 {
+        fail map_errno(rc)
+    }
+}
+
+// Removes an empty directory at p.
+pub fn remove_dir(p: Str) fails FsError {
+    let rc = linux.unlinkat(linux.AT_FDCWD, p, linux.AT_REMOVEDIR)
+    if rc < 0 {
+        fail map_errno(rc)
+    }
+}
+
+fn read_dir_with_flags(p: Str, extra_flags: i32) -> Vec[String] needs Alloc fails FsError {
+    let flags = linux.O_RDONLY | linux.O_DIRECTORY | linux.O_CLOEXEC | extra_flags
+    let fd = linux.openat(linux.AT_FDCWD, p, flags, 0u32)
+    if fd < 0 {
+        fail map_errno(fd)
+    }
+    var entries = Vec.[String].new()
+    var buf = DirEntBuf.{ ..zeroed }
+    loop {
+        var bmut = Slice.as_mut(inout buf.bytes)
+        let nr = linux.getdents64(fd, inout bmut)
+        if nr < 0i64 {
+            let _ = linux.close(fd)
+            fail map_errno(i32.trunc(nr))
+        }
+        if nr == 0i64 {
+            break
+        }
+        let got = usize.trunc(nr)
+        let bview = Slice.as_view(buf.bytes)
+        // Linux x86-64 struct linux_dirent64 offsets: d_reclen (u16 LE) at +16, NUL-terminated d_name at +19.
+        var off: usize = 0usize
+        loop {
+            if (off + 19usize) > got {
+                break
+            }
+            let reclen = usize.from(u16.from(bview[off + 16usize]) | (u16.from(bview[off + 17usize]) << 8u16))
+            if (reclen < 19usize) or ((off + reclen) > got) {
+                break
+            }
+            var end = off + 19usize
+            let rec_end = off + reclen
+            loop {
+                if (end >= rec_end) or (bview[end] == 0u8) {
+                    break
+                }
+                end = end + 1usize
+            }
+            let name = Slice.sub(bview, off + 19usize, end)
+            if (name != ".") and (name != "..") {
+                Vec.push(inout entries, String.from_str(name))
+            }
+            off = off + reclen
+        }
+    }
+    let _ = linux.close(fd)
+    move entries
+}
+
+// Reads directory entry names in p, skipping "." and "..".
+pub fn read_dir(p: Str) -> Vec[String] needs Alloc fails FsError {
+    read_dir_with_flags(p, 0)?
+}
+
+fn strip_trailing_slashes(p: Str) -> Str {
+    let n = Slice.len(p)
+    if n <= 1usize {
+        return p
+    }
+    var end = n
+    loop {
+        if (end <= 1usize) or (p[end - 1usize] != '/') {
+            break
+        }
+        end = end - 1usize
+    }
+    Slice.sub(p, 0usize, end)
+}
+
+fn remove_dir_all_depth(p: Str, depth: usize) needs Alloc fails FsError {
+    if depth >= MAX_REMOVE_DEPTH {
+        fail FsError.Other(linux.EINVAL)
+    }
+    let meta = lstat(p)?
+    match meta.kind {
+        .Directory => {
+            let entries = read_dir_with_flags(p, linux.O_NOFOLLOW)?
+            let n = Vec.len(entries)
+            for i in 0usize..n {
+                let child = path.join(p, String.as_str(entries[i]))
+                remove_dir_all_depth(String.as_str(child), depth + 1usize)?
+            }
+            remove_dir(p)?
+        }
+        _ => {
+            remove_file(p)?
+        }
+    }
+}
+
+// Removes a file, symbolic link, or directory tree at p without following symlinks.
+pub fn remove_dir_all(p: Str) needs Alloc fails FsError {
+    let clean = strip_trailing_slashes(p)
+    remove_dir_all_depth(clean, 0usize)?
+}
+
+// Renames or moves a filesystem entry from `from` to `to`.
+pub fn rename(from: Str, to: Str) fails FsError {
+    let rc = linux.renameat2(linux.AT_FDCWD, from, linux.AT_FDCWD, to, 0u32)
+    if rc < 0 {
+        fail map_errno(rc)
+    }
+}
+
+fn make_test_root() -> String needs Alloc {
+    let base = match linux.read_env("TMPDIR") {
+        .Some(v) => if String.len(v) > 0usize { move v } else { String.from_str("/tmp") },
+        .None => String.from_str("/tmp"),
+    }
+    var seed = RandSeedBuf.{ ..zeroed }
+    var filled: usize = 0usize
+    loop {
+        if filled >= 8usize {
+            break
+        }
+        var sm = Slice.sub(Slice.as_mut(inout seed.bytes), filled, 8usize)
+        let nr = linux.getrandom(inout sm, 0u32)
+        if nr <= 0i64 {
+            break
+        }
+        filled = filled + usize.trunc(nr)
+    }
+    var r: u64 = 0u64
+    for i in 0usize..8usize {
+        r = (r << 8u64) | u64.from(seed.bytes[i])
+    }
+    if filled < 8usize {
+        r = r ^ bitcast.[u64](linux.clock_monotonic_ns())
+    }
+    let leaf = String.fmt("stria_fs_ops_{}_{}", i64.from(linux.getpid()), r)
+    path.join(String.as_str(base), String.as_str(leaf))
+}
+
+test "fs ops read write append mkdir read_dir rename stat and remove_dir_all" {
+    let root = make_test_root()
+    let root_s = String.as_str(root)
+    let mk_ok = (mkdir(root_s) catch |_| {
+        assert(false)
+    })
+    let _ = mk_ok
+    assert(exists(root_s))
+    assert(is_dir(root_s))
+    assert(!is_file(root_s))
+
+    let nested = path.join(root_s, "a/b/c")
+    let _ = (mkdir_all(String.as_str(nested)) catch |_| {
+        assert(false)
+    })
+    assert(is_dir(String.as_str(nested)))
+
+    let f1 = path.join(String.as_str(nested), "hello.txt")
+    let _ = (write_file(String.as_str(f1), "hello") catch |_| {
+        assert(false)
+    })
+    let _ = (append_file(String.as_str(f1), " world") catch |_| {
+        assert(false)
+    })
+    assert(is_file(String.as_str(f1)))
+
+    let content = read_file(String.as_str(f1)) catch |_| {
+        assert(false)
+        Vec.[u8].new()
+    }
+    assert(Vec.as_slice(content) == "hello world")
+
+    let content_s = read_to_string(String.as_str(f1)) catch |_| {
+        assert(false)
+        String.new()
+    }
+    assert(String.as_str(content_s) == "hello world")
+
+    let meta = stat(String.as_str(f1)) catch |_| {
+        assert(false)
+        Metadata.{ kind: FileKind.Other, size: 0u64, mode: 0u32, mtime_ns: 0i64 }
+    }
+    assert(meta.size == 11u64)
+    match meta.kind {
+        .Regular => {},
+        _ => assert(false),
+    }
+
+    let f2 = path.join(String.as_str(nested), "moved.txt")
+    let _ = (rename(String.as_str(f1), String.as_str(f2)) catch |_| {
+        assert(false)
+    })
+    assert(!exists(String.as_str(f1)))
+    assert(is_file(String.as_str(f2)))
+
+    let entries = read_dir(String.as_str(nested)) catch |_| {
+        assert(false)
+        Vec.[String].new()
+    }
+    assert(Vec.len(entries) == 1usize)
+    assert(String.as_str(entries[0usize]) == "moved.txt")
+
+    let _ = (remove_file(String.as_str(f2)) catch |_| {
+        assert(false)
+    })
+    assert(!exists(String.as_str(f2)))
+
+    let missing_ok = (stat(String.as_str(f2)) catch |e| {
+        match e {
+            .NotFound => Metadata.{ kind: FileKind.Other, size: 0u64, mode: 0u32, mtime_ns: 0i64 },
+            _ => {
+                assert(false)
+                Metadata.{ kind: FileKind.Other, size: 0u64, mode: 0u32, mtime_ns: 0i64 }
+            }
+        }
+    })
+    assert(missing_ok.size == 0u64)
+
+    let _ = (remove_dir_all(root_s) catch |_| {
+        assert(false)
+    })
+    assert(!exists(root_s))
+}
+
+test "fs ops rejects empty mkdir_all and unlinks trailing-slash symlink safely" {
+    var empty_rejected = false
+    let _ = (mkdir_all("") catch |e| {
+        match e {
+            .InvalidInput => {
+                empty_rejected = true
+            }
+            _ => assert(false),
+        }
+    })
+    assert(empty_rejected)
+
+    let root = make_test_root()
+    let root_s = String.as_str(root)
+    let _ = (mkdir(root_s) catch |_| {
+        assert(false)
+    })
+    let target_dir = path.join(root_s, "target")
+    let _ = (mkdir(String.as_str(target_dir)) catch |_| {
+        assert(false)
+    })
+    let keep_file = path.join(String.as_str(target_dir), "keep.txt")
+    let _ = (write_file(String.as_str(keep_file), "keep") catch |_| {
+        assert(false)
+    })
+
+    var dir_read_rejected = false
+    let _ = (read_file(String.as_str(target_dir)) catch |e| {
+        match e {
+            .IsADirectory => {
+                dir_read_rejected = true
+                Vec.[u8].new()
+            }
+            _ => {
+                assert(false)
+                Vec.[u8].new()
+            }
+        }
+    })
+    assert(dir_read_rejected)
+
+    let link_path = path.join(root_s, "dir_link")
+    assert(linux.symlinkat(String.as_str(target_dir), linux.AT_FDCWD, String.as_str(link_path)) == 0)
+    let link_slash = String.fmt("{}/", String.as_str(link_path))
+    let _ = (remove_dir_all(String.as_str(link_slash)) catch |_| {
+        assert(false)
+    })
+    assert(!exists(String.as_str(link_path)))
+    assert(is_file(String.as_str(keep_file)))
+
+    let _ = (remove_dir_all(root_s) catch |_| {
+        assert(false)
+    })
+    assert(!exists(root_s))
+}

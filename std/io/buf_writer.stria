@@ -1,0 +1,155 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+module std/io/buf_writer
+
+// Targets Linux x86-64 via std/os/linux.
+
+import std/os/linux as linux
+
+const DEFAULT_BUF_CAP: usize = 8192usize
+
+pub struct BufWriter {
+    fd: i32,
+    buf: Vec[u8],
+    capacity: usize,
+}
+
+@flat
+struct ReadBackBuf {
+    bytes: [u8; 64],
+}
+
+// Creates a BufWriter over fd with the default 8192-byte internal buffer.
+pub fn new(fd: i32) -> BufWriter needs Alloc {
+    with_capacity(fd, DEFAULT_BUF_CAP)
+}
+
+// Creates a BufWriter over fd with an internal buffer of at least 1 byte.
+pub fn with_capacity(fd: i32, capacity: usize) -> BufWriter needs Alloc {
+    let actual = if capacity == 0usize { 1usize } else { capacity }
+    BufWriter.{
+        fd: fd,
+        buf: Vec.[u8].with_capacity(actual),
+        capacity: actual,
+    }
+}
+
+// Returns the number of bytes currently buffered without flushing.
+pub fn buffered(in w: BufWriter) -> usize {
+    Vec.len(w.buf)
+}
+
+fn write_all_raw(fd: i32, data: view [u8]) -> (usize, i32) {
+    let total = Slice.len(data)
+    var written: usize = 0usize
+    loop {
+        if written >= total {
+            return (written, 0)
+        }
+        let nw = linux.write(fd, Slice.sub(data, written, total))
+        if nw < 0i64 {
+            return (written, i32.trunc(-nw))
+        }
+        if nw == 0i64 {
+            return (written, linux.EIO)
+        }
+        written = written + usize.trunc(nw)
+    }
+}
+
+// Flushes all buffered bytes to the underlying file descriptor.
+pub fn flush(inout w: BufWriter) needs Alloc fails i32 {
+    let total = Vec.len(w.buf)
+    if total == 0usize {
+        return
+    }
+    let (written, err_code) = write_all_raw(w.fd, Vec.as_slice(w.buf))
+    if written == total {
+        Vec.clear(inout w.buf)
+        return
+    }
+    if written > 0usize {
+        var rem = Vec.[u8].with_capacity(w.capacity)
+        Vec.extend_from_slice(inout rem, Slice.sub(Vec.as_slice(w.buf), written, total))
+        w.buf = move rem
+    }
+    if err_code != 0 {
+        fail err_code
+    }
+}
+
+// Writes data into the buffer, flushing to fd when the buffer fills.
+pub fn write(inout w: BufWriter, data: view [u8]) -> usize needs Alloc fails i32 {
+    let n = Slice.len(data)
+    if n == 0usize {
+        return 0usize
+    }
+    let avail = w.capacity - Vec.len(w.buf)
+    if n > avail {
+        flush(inout w)?
+    }
+    if n >= w.capacity {
+        let (written, err_code) = write_all_raw(w.fd, data)
+        if written > 0usize {
+            return written
+        }
+        if err_code != 0 {
+            fail err_code
+        }
+        return 0usize
+    }
+    Vec.extend_from_slice(inout w.buf, data)
+    n
+}
+
+// Writes UTF-8 string bytes to the buffered writer.
+pub fn write_str(inout w: BufWriter, s: Str) -> usize needs Alloc fails i32 {
+    write(inout w, s)?
+}
+
+test "buf_writer buffers flushes and writes directly for large chunks" {
+    let (rc, rfd, wfd) = linux.pipe2(linux.O_CLOEXEC)
+    assert(rc == 0)
+
+    var w = with_capacity(wfd, 8usize)
+    let n1 = write_str(inout w, "abc") catch |_| {
+        assert(false)
+        0usize
+    }
+    assert(n1 == 3usize)
+    assert(buffered(w) == 3usize)
+
+    let n2 = write_str(inout w, "0123456789") catch |_| {
+        assert(false)
+        0usize
+    }
+    assert(n2 == 10usize)
+    assert(buffered(w) == 0usize)
+
+    let n3 = write(inout w, "end") catch |_| {
+        assert(false)
+        0usize
+    }
+    assert(n3 == 3usize)
+    assert(buffered(w) == 3usize)
+
+    let _ = (flush(inout w) catch |_| {
+        assert(false)
+    })
+    assert(buffered(w) == 0usize)
+    assert(linux.close(wfd) == 0)
+
+    var out = Vec.[u8].new()
+    var rbuf = ReadBackBuf.{ ..zeroed }
+    loop {
+        let nr = linux.read(rfd, Slice.as_mut(inout rbuf.bytes))
+        assert(nr >= 0i64)
+        if nr == 0i64 {
+            break
+        }
+        Vec.extend_from_slice(inout out, Slice.sub(Slice.as_view(rbuf.bytes), 0usize, usize.trunc(nr)))
+    }
+    assert(linux.close(rfd) == 0)
+    assert(Vec.as_slice(out) == "abc0123456789end")
+}
