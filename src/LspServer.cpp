@@ -16,15 +16,19 @@
 #include "Types.h"
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <charconv>
+#include <chrono>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <istream>
 #include <limits>
+#include <memory>
 #include <optional>
 #include <ostream>
+#include <span>
 #include <sstream>
 #include <system_error>
 #include <unordered_map>
@@ -591,6 +595,1816 @@ int nodePriority(NodeKind k)
     }
 }
 
+inline constexpr int64_t kFastDidChangeThresholdMs = 150;
+inline constexpr size_t kLargeFileBytes = 80U * 1024U; // 80 KiB
+inline constexpr size_t kLargeFileLines = 2000U;
+
+uint64_t hashContent(std::string_view text)
+{
+    uint64_t h = 14695981039346656037ULL;
+    for (unsigned char c : text) {
+        h ^= c;
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+bool isLargeBuffer(std::string_view text)
+{
+    if (text.size() > kLargeFileBytes) {
+        return true;
+    }
+    size_t lines = 1U;
+    for (char c : text) {
+        if (c == '\n') {
+            ++lines;
+            if (lines > kLargeFileLines) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+size_t countDiagErrors(const DiagSink& diags)
+{
+    size_t n = 0;
+    for (const auto& d : diags.diagnostics()) {
+        if (d.severity == Severity::Error) {
+            ++n;
+        }
+    }
+    return n;
+}
+
+uint32_t positionToOffsetInText(std::string_view text, uint32_t line0, uint32_t char0)
+{
+    const size_t total = text.size();
+    uint32_t curLine = 0;
+    size_t lineStart = 0;
+    while (curLine < line0 && lineStart < total) {
+        const size_t nl = text.find('\n', lineStart);
+        if (nl == std::string_view::npos) {
+            return static_cast<uint32_t>(total);
+        }
+        lineStart = nl + 1U;
+        ++curLine;
+    }
+    if (curLine < line0) {
+        return static_cast<uint32_t>(total);
+    }
+    size_t lineEnd = text.find('\n', lineStart);
+    if (lineEnd == std::string_view::npos) {
+        lineEnd = total;
+    }
+    while (lineEnd > lineStart && (text[lineEnd - 1U] == '\r' || text[lineEnd - 1U] == '\n')) {
+        --lineEnd;
+    }
+    size_t cur = lineStart;
+    uint32_t units = 0;
+    while (cur < lineEnd && units < char0) {
+        const unsigned char b = static_cast<unsigned char>(text[cur]);
+        if (b < 0x80U) {
+            cur += 1U;
+            units += 1U;
+        } else if ((b & 0xE0U) == 0xC0U) {
+            cur = std::min<size_t>(lineEnd, cur + 2U);
+            units += 1U;
+        } else if ((b & 0xF0U) == 0xE0U) {
+            cur = std::min<size_t>(lineEnd, cur + 3U);
+            units += 1U;
+        } else if ((b & 0xF8U) == 0xF0U) {
+            cur = std::min<size_t>(lineEnd, cur + 4U);
+            units += 2U;
+        } else {
+            cur += 1U;
+            units += 1U;
+        }
+    }
+    return static_cast<uint32_t>(cur);
+}
+
+std::string formatAstType(const AstPool& ast, const StringPool& strings, NodeId tyNode)
+{
+    if (tyNode == kInvalidNode || tyNode >= ast.kinds.size()) {
+        return {};
+    }
+    const NodeKind k = ast.kinds[tyNode];
+    if (k == NodeKind::TypePath) {
+        std::string out;
+        if (ast.names[tyNode] != kInvalidSym) {
+            out = std::string(strings.view(ast.names[tyNode]));
+        }
+        const uint32_t gs = ast.a[tyNode];
+        const uint32_t gc = ast.b[tyNode];
+        if (gc > 0U) {
+            out.push_back('[');
+            for (uint32_t i = 0; i < gc; ++i) {
+                const uint64_t idx = static_cast<uint64_t>(gs) + static_cast<uint64_t>(i);
+                if (idx >= ast.listPool.size()) {
+                    break;
+                }
+                if (i > 0U) {
+                    out += ", ";
+                }
+                const NodeId arg = ast.listPool[static_cast<size_t>(idx)];
+                if (arg < ast.kinds.size() && ast.kinds[arg] == NodeKind::LiteralExpr
+                    && ast.names[arg] != kInvalidSym) {
+                    out += strings.view(ast.names[arg]);
+                } else {
+                    out += formatAstType(ast, strings, arg);
+                }
+            }
+            out.push_back(']');
+        }
+        return out;
+    }
+    if (k == NodeKind::TypeView) {
+        const bool isMut = (ast.flags[tyNode] & kFlagMut) != 0U;
+        std::string out = isMut ? "view mut [" : "view [";
+        out += formatAstType(ast, strings, ast.a[tyNode]);
+        out.push_back(']');
+        return out;
+    }
+    if (k == NodeKind::TypeArray) {
+        std::string out = "[";
+        out += formatAstType(ast, strings, ast.a[tyNode]);
+        const NodeId lenNode = ast.b[tyNode];
+        if (lenNode != kInvalidNode && lenNode < ast.kinds.size() && ast.names[lenNode] != kInvalidSym) {
+            out += "; ";
+            out += strings.view(ast.names[lenNode]);
+        }
+        out.push_back(']');
+        return out;
+    }
+    if (k == NodeKind::TypeTuple) {
+        std::string out = "(";
+        const uint32_t ts = ast.a[tyNode];
+        const uint32_t tc = ast.b[tyNode];
+        for (uint32_t i = 0; i < tc; ++i) {
+            const uint64_t idx = static_cast<uint64_t>(ts) + static_cast<uint64_t>(i);
+            if (idx >= ast.listPool.size()) {
+                break;
+            }
+            if (i > 0U) {
+                out += ", ";
+            }
+            out += formatAstType(ast, strings, ast.listPool[static_cast<size_t>(idx)]);
+        }
+        out.push_back(')');
+        return out;
+    }
+    if (k == NodeKind::TypeFn) {
+        return "fn(...)";
+    }
+    return {};
+}
+
+std::string formatAstFnSig(const AstPool& ast, const StringPool& strings, NodeId fnNode)
+{
+    if (fnNode == kInvalidNode || fnNode >= ast.kinds.size() || ast.kinds[fnNode] != NodeKind::FnDecl) {
+        return {};
+    }
+    std::string sig;
+    if ((ast.flags[fnNode] & kFlagPub) != 0U) {
+        sig += "pub ";
+    }
+    sig += "fn ";
+    if (ast.names[fnNode] != kInvalidSym) {
+        sig += strings.view(ast.names[fnNode]);
+    }
+    sig.push_back('(');
+    const uint32_t ps = ast.a[fnNode];
+    const uint32_t pc = ast.b[fnNode];
+    bool firstParam = true;
+    std::vector<std::string> needsList;
+    std::vector<std::string> failsList;
+    for (uint32_t i = 0; i < pc; ++i) {
+        const uint64_t idx = static_cast<uint64_t>(ps) + static_cast<uint64_t>(i);
+        if (idx >= ast.listPool.size()) {
+            break;
+        }
+        const NodeId item = ast.listPool[static_cast<size_t>(idx)];
+        if (item >= ast.kinds.size()) {
+            continue;
+        }
+        if (ast.kinds[item] == NodeKind::Param) {
+            if (!firstParam) {
+                sig += ", ";
+            }
+            firstParam = false;
+            const uint32_t pf = ast.flags[item];
+            if ((pf & kFlagInout) != 0U) {
+                sig += "inout ";
+            } else if ((pf & kFlagMove) != 0U) {
+                sig += "move ";
+            } else if ((pf & kFlagIn) != 0U) {
+                sig += "in ";
+            }
+            if (ast.names[item] != kInvalidSym) {
+                sig += strings.view(ast.names[item]);
+                sig += ": ";
+            }
+            sig += formatAstType(ast, strings, ast.a[item]);
+        } else if (ast.kinds[item] == NodeKind::NeedsItem && ast.names[item] != kInvalidSym) {
+            needsList.emplace_back(strings.view(ast.names[item]));
+        } else if (ast.kinds[item] == NodeKind::FailsItem) {
+            const std::string ft = formatAstType(ast, strings, ast.a[item]);
+            if (!ft.empty()) {
+                failsList.push_back(ft);
+            }
+        }
+    }
+    sig.push_back(')');
+    if (ast.c[fnNode] != kInvalidNode) {
+        const std::string retStr = formatAstType(ast, strings, ast.c[fnNode]);
+        if (!retStr.empty()) {
+            sig += " -> ";
+            sig += retStr;
+        }
+    }
+    if (!needsList.empty()) {
+        sig += " needs ";
+        for (size_t i = 0; i < needsList.size(); ++i) {
+            if (i > 0U) {
+                sig += ", ";
+            }
+            sig += needsList[i];
+        }
+    }
+    if (!failsList.empty()) {
+        sig += " fails ";
+        for (size_t i = 0; i < failsList.size(); ++i) {
+            if (i > 0U) {
+                sig += " | ";
+            }
+            sig += failsList[i];
+        }
+    }
+    return sig;
+}
+
+struct BuiltinMember
+{
+    std::string_view name;
+    int kind; // LSP CompletionItemKind (2 Method, 3 Function, 20 EnumMember, 21 Constant, 25 TypeParameter)
+    std::string_view detail;
+};
+
+// Built-in method tables aligned with `src/Sema.cpp`.
+constexpr std::array<BuiltinMember, 13> kVecAllMethods = {{
+    {"new", 2, "fn new() -> Vec[T]"},
+    {"with_capacity", 2, "fn with_capacity(cap: usize) -> Vec[T] needs Alloc"},
+    {"push", 2, "fn push(inout v: Vec[T], val: T) needs Alloc"},
+    {"pop", 2, "fn pop(inout v: Vec[T]) -> Option[T]"},
+    {"len", 2, "fn len(v: Vec[T]) -> usize"},
+    {"capacity", 2, "fn capacity(v: Vec[T]) -> usize"},
+    {"is_empty", 2, "fn is_empty(v: Vec[T]) -> bool"},
+    {"clear", 2, "fn clear(inout v: Vec[T])"},
+    {"reserve", 2, "fn reserve(inout v: Vec[T], additional: usize) needs Alloc"},
+    {"resize", 2, "fn resize(inout v: Vec[T], new_len: usize, fill: T) needs Alloc"},
+    {"extend_from_slice", 2, "fn extend_from_slice(inout v: Vec[T], src: view [T]) needs Alloc"},
+    {"as_slice", 2, "fn as_slice(v: Vec[T]) -> view [T]"},
+    {"as_mut_slice", 2, "fn as_mut_slice(inout v: Vec[T]) -> view mut [T]"},
+}};
+
+constexpr std::array<BuiltinMember, 7> kSliceAllMethods = {{
+    {"len", 2, "fn len(s: view [T]) -> usize"},
+    {"as_view", 2, "fn as_view(s: [T; N] | view [T]) -> view [T]"},
+    {"as_mut", 2, "fn as_mut(inout arr: [T; N]) -> view mut [T]"},
+    {"sub", 2, "fn sub(s: view [T], start: usize, end: usize) -> view [T]"},
+    {"copy", 2, "fn copy(inout dst: view mut [T], src: view [T]) -> usize"},
+    {"copy_at", 2, "fn copy_at(inout dst: view mut [T], dst_off: usize, src: view [T], src_off: usize, count: usize)"},
+    {"fill", 2, "fn fill(inout dst: view mut [T], val: T)"},
+}};
+
+constexpr std::array<BuiltinMember, 10> kStringAllMethods = {{
+    {"new", 2, "fn new() -> String"},
+    {"with_capacity", 2, "fn with_capacity(cap: usize) -> String needs Alloc"},
+    {"from_str", 2, "fn from_str(s: Str) -> String needs Alloc"},
+    {"fmt", 2, "fn fmt(template: Str, args...) -> String needs Alloc"},
+    {"push_str", 2, "fn push_str(inout s: String, part: Str) needs Alloc"},
+    {"as_str", 2, "fn as_str(s: String) -> Str"},
+    {"as_bytes", 2, "fn as_bytes(s: String) -> view [u8]"},
+    {"len", 2, "fn len(s: String) -> usize"},
+    {"is_empty", 2, "fn is_empty(s: String) -> bool"},
+    {"clear", 2, "fn clear(inout s: String)"},
+}};
+
+constexpr std::array<BuiltinMember, 6> kTempVecAllMethods = {{
+    {"new", 2, "fn new() -> TempVec[T] needs Scratch"},
+    {"with_capacity", 2, "fn with_capacity(cap: usize) -> TempVec[T] needs Scratch"},
+    {"push", 2, "fn push(inout v: TempVec[T], val: T) needs Scratch"},
+    {"len", 2, "fn len(v: TempVec[T]) -> usize"},
+    {"as_slice", 2, "fn as_slice(v: TempVec[T]) -> view [T]"},
+    {"as_mut_slice", 2, "fn as_mut_slice(inout v: TempVec[T]) -> view mut [T]"},
+}};
+
+constexpr std::array<BuiltinMember, 6> kTempStrAllMethods = {{
+    {"new", 2, "fn new() -> TempStr needs Scratch"},
+    {"from_str", 2, "fn from_str(s: Str) -> TempStr needs Scratch"},
+    {"fmt", 2, "fn fmt(template: Str, args...) -> TempStr needs Scratch"},
+    {"push_str", 2, "fn push_str(inout s: TempStr, part: Str) needs Scratch"},
+    {"as_str", 2, "fn as_str(s: TempStr) -> Str"},
+    {"len", 2, "fn len(s: TempStr) -> usize"},
+}};
+
+constexpr std::array<BuiltinMember, 2> kBumpArenaAllMethods = {{
+    {"new", 2, "fn new(cap: usize) -> BumpArena needs Alloc"},
+    {"reset", 2, "fn reset(inout arena: BumpArena)"},
+}};
+
+constexpr std::array<BuiltinMember, 2> kOptionMembers = {{
+    {"Some", 20, "fn Some(val: T) -> Option[T]"},
+    {"None", 20, "Option[T]"},
+}};
+
+constexpr std::array<BuiltinMember, 8> kTableMethods = {{
+    {"len", 2, "fn len(tbl: Table) -> usize"},
+    {"push", 2, "fn push(inout tbl: Table, row: Row) -> usize"},
+    {"insert", 2, "fn insert(inout tbl: Table, row: Row) -> Id[Table] needs Alloc"},
+    {"remove", 2, "fn remove(inout tbl: Table, id: Id[Table]) -> bool"},
+    {"is_alive", 2, "fn is_alive(tbl: Table, id: Id[Table]) -> bool"},
+    {"get", 2, "fn get(tbl: Table, id: Id[Table]) -> Option[Row]"},
+    {"each", 2, "fn each(tbl: Table, body: fn(...))"},
+    {"par_each", 2, "fn par_each(tbl: Table, body: par fn(...))"},
+}};
+
+constexpr std::array<BuiltinMember, 1> kFmtMethods = {{
+    {"to", 3, "fn to(inout dst: view mut [u8], template: Str, args...) -> Option[usize]"},
+}};
+
+constexpr std::array<BuiltinMember, 10> kSysMethods = {{
+    {"syscall0", 3, "fn syscall0(num: i64) -> i64"},
+    {"syscall1", 3, "fn syscall1(num: i64, a0: i64) -> i64"},
+    {"syscall2", 3, "fn syscall2(num: i64, a0: i64, a1: i64) -> i64"},
+    {"syscall3", 3, "fn syscall3(num: i64, a0: i64, a1: i64, a2: i64) -> i64"},
+    {"syscall4", 3, "fn syscall4(num: i64, a0: i64, a1: i64, a2: i64, a3: i64) -> i64"},
+    {"syscall5", 3, "fn syscall5(num: i64, a0: i64, a1: i64, a2: i64, a3: i64, a4: i64) -> i64"},
+    {"syscall6", 3, "fn syscall6(num: i64, a0: i64, a1: i64, a2: i64, a3: i64, a4: i64, a5: i64) -> i64"},
+    {"slice_ptr", 3, "fn slice_ptr(s: view [u8]) -> i64"},
+    {"mut_slice_ptr", 3, "fn mut_slice_ptr(s: view mut [u8]) -> i64"},
+    {"cstr_ptr", 3, "fn cstr_ptr(s: CStr) -> i64"},
+}};
+
+constexpr std::array<BuiltinMember, 2> kIoMethods = {{
+    {"println", 3, "fn println(value)"},
+    {"print", 3, "fn print(value)"},
+}};
+
+constexpr std::array<BuiltinMember, 7> kAtomicAllMethods = {{
+    {"new", 2, "fn new(val: T) -> Atomic[T]"},
+    {"load", 2, "fn load(in a: Atomic[T], ord: AtomicOrder) -> T"},
+    {"store", 2, "fn store(in a: Atomic[T], val: T, ord: AtomicOrder)"},
+    {"swap", 2, "fn swap(in a: Atomic[T], val: T, ord: AtomicOrder) -> T"},
+    {"fetch_add", 2, "fn fetch_add(in a: Atomic[T], val: T, ord: AtomicOrder) -> T"},
+    {"fetch_sub", 2, "fn fetch_sub(in a: Atomic[T], val: T, ord: AtomicOrder) -> T"},
+    {"compare_exchange", 2,
+     "fn compare_exchange(in a: Atomic[T], expected: T, desired: T, succ: AtomicOrder, fail: AtomicOrder) -> bool"},
+}};
+
+constexpr std::array<BuiltinMember, 1> kWeakLockMethods = {{
+    {"new", 2, "fn new(val: T) -> WeakLock[T]"},
+}};
+
+constexpr std::array<BuiltinMember, 3> kScopeMethods = {{
+    {"spawn", 2, "fn spawn(h: ScopeHandle, body: par fn once()) -> Task[T]"},
+    {"cancel", 2, "fn cancel(h: ScopeHandle)"},
+    {"cancelled", 2, "fn cancelled(h: ScopeHandle) -> bool"},
+}};
+
+constexpr std::array<BuiltinMember, 1> kTaskMethods = {{
+    {"join", 2, "fn join(move t: Task[T]) -> T"},
+}};
+
+constexpr std::array<BuiltinMember, 3> kKernelMethods = {{
+    {"dispatch_cpu", 3, "fn dispatch_cpu(kernel_fn, ...)"},
+    {"spirv", 3, "fn spirv(kernel_fn) -> view [u32]"},
+    {"Push", 25, "type Push[kernel_fn]"},
+}};
+
+constexpr std::array<BuiltinMember, 3> kCPtrAllMethods = {{
+    {"null", 2, "fn null[T]() -> CPtr[T]"},
+    {"null_mut", 2, "fn null_mut[T]() -> CPtr[mut T]"},
+    {"is_null", 2, "fn is_null(p: CPtr[T]) -> bool"},
+}};
+
+constexpr std::array<BuiltinMember, 1> kIdMembers = {{
+    {"NULL", 21, "Id[Table]"},
+}};
+
+constexpr std::array<BuiltinMember, 2> kErrorTraceMethods = {{
+    {"len", 2, "fn len(trace: ErrorTrace) -> usize"},
+    {"print", 2, "fn print(trace: ErrorTrace)"},
+}};
+
+constexpr std::array<BuiltinMember, 11> kSimdNamespaceMethods = {{
+    {"min", 3, "fn min(a: Vec, b: Vec) -> Vec"},
+    {"max", 3, "fn max(a: Vec, b: Vec) -> Vec"},
+    {"abs", 3, "fn abs(a: Vec) -> Vec"},
+    {"dot", 3, "fn dot(a: Vec, b: Vec) -> Elem"},
+    {"fma", 3, "fn fma(a: Vec, b: Vec, c: Vec) -> Vec"},
+    {"sum", 3, "fn sum(a: Vec) -> Elem"},
+    {"bitmask", 3, "fn bitmask(mask: Vec) -> u32"},
+    {"select", 3, "fn select(mask: Vec, a: Vec, b: Vec) -> Vec"},
+    {"splat", 3, "fn splat[T, N](val: T) -> vec[T, N]"},
+    {"load", 3, "fn load[T, N](src: view [T], off: usize) -> vec[T, N]"},
+    {"store", 3, "fn store(v: Vec, inout dst: view mut [T], off: usize)"},
+}};
+
+constexpr std::array<BuiltinMember, 4> kSimdTypeMethods = {{
+    {"new", 2, "fn new(...) -> Self"},
+    {"splat", 2, "fn splat(v: Elem) -> Self"},
+    {"load", 2, "fn load(src: view [Elem], off: usize) -> Self"},
+    {"store", 2, "fn store(v: Self, inout dst: view mut [Elem], off: usize)"},
+}};
+
+constexpr std::array<BuiltinMember, 2> kIntCastMethods = {{
+    {"from", 2, "fn from(x) -> Self"},
+    {"trunc", 2, "fn trunc(x) -> Self"},
+}};
+
+constexpr std::array<BuiltinMember, 7> kF32Methods = {{
+    {"from", 2, "fn from(x) -> f32"},
+    {"trunc", 2, "fn trunc(x) -> f32"},
+    {"to_i32_sat", 2, "fn to_i32_sat(x: f32) -> i32"},
+    {"fma", 2, "fn fma(a: f32, b: f32, c: f32) -> f32"},
+    {"min", 2, "fn min(a: f32, b: f32) -> f32"},
+    {"max", 2, "fn max(a: f32, b: f32) -> f32"},
+    {"sqrt", 2, "fn sqrt(x: f32) -> f32"},
+}};
+
+constexpr std::array<BuiltinMember, 7> kF64Methods = {{
+    {"from", 2, "fn from(x) -> f64"},
+    {"trunc", 2, "fn trunc(x) -> f64"},
+    {"to_i64_sat", 2, "fn to_i64_sat(x: f64) -> i64"},
+    {"fma", 2, "fn fma(a: f64, b: f64, c: f64) -> f64"},
+    {"min", 2, "fn min(a: f64, b: f64) -> f64"},
+    {"max", 2, "fn max(a: f64, b: f64) -> f64"},
+    {"sqrt", 2, "fn sqrt(x: f64) -> f64"},
+}};
+
+constexpr std::array<BuiltinMember, 2> kEndianMethods = {{
+    {"from", 2, "fn from(x) -> Self"},
+    {"to_native", 2, "fn to_native(x: Self) -> Native"},
+}};
+
+bool isBuiltinIntName(std::string_view name)
+{
+    return name == "i8" || name == "i16" || name == "i32" || name == "i64" || name == "isize" || name == "u8"
+        || name == "u16" || name == "u32" || name == "u64" || name == "usize";
+}
+
+bool isBuiltinEndianName(std::string_view name)
+{
+    return name == "u16_le" || name == "u32_le" || name == "u64_le" || name == "u16_be" || name == "u32_be"
+        || name == "u64_be" || name == "i16_le" || name == "i32_le" || name == "i64_le" || name == "i16_be"
+        || name == "i32_be" || name == "i64_be";
+}
+
+bool isBuiltinSimdTypeName(std::string_view name)
+{
+    return name == "f32x2" || name == "f32x4" || name == "f64x2" || name == "i32x4" || name == "u32x4"
+        || name == "u8x16" || name == "i8x16" || name == "i16x8" || name == "u16x8";
+}
+
+uint32_t simdLaneCountForName(std::string_view name, std::string_view& elemOut)
+{
+    if (name == "f32x2") {
+        elemOut = "f32";
+        return 2U;
+    }
+    if (name == "f32x4") {
+        elemOut = "f32";
+        return 4U;
+    }
+    if (name == "f64x2") {
+        elemOut = "f64";
+        return 2U;
+    }
+    if (name == "i32x4") {
+        elemOut = "i32";
+        return 4U;
+    }
+    if (name == "u32x4") {
+        elemOut = "u32";
+        return 4U;
+    }
+    return 0U;
+}
+
+std::span<const BuiltinMember> builtinNamespaceMembers(std::string_view name)
+{
+    if (name == "Vec") {
+        return kVecAllMethods;
+    }
+    if (name == "Slice") {
+        return kSliceAllMethods;
+    }
+    if (name == "String") {
+        return kStringAllMethods;
+    }
+    if (name == "TempVec") {
+        return kTempVecAllMethods;
+    }
+    if (name == "TempStr") {
+        return kTempStrAllMethods;
+    }
+    if (name == "BumpArena") {
+        return kBumpArenaAllMethods;
+    }
+    if (name == "Option") {
+        return kOptionMembers;
+    }
+    if (name == "Table") {
+        return kTableMethods;
+    }
+    if (name == "fmt") {
+        return kFmtMethods;
+    }
+    if (name == "Sys") {
+        return kSysMethods;
+    }
+    if (name == "io") {
+        return kIoMethods;
+    }
+    if (name == "Atomic") {
+        return kAtomicAllMethods;
+    }
+    if (name == "WeakLock") {
+        return kWeakLockMethods;
+    }
+    if (name == "Scope") {
+        return kScopeMethods;
+    }
+    if (name == "Task") {
+        return kTaskMethods;
+    }
+    if (name == "Kernel") {
+        return kKernelMethods;
+    }
+    if (name == "CPtr") {
+        return kCPtrAllMethods;
+    }
+    if (name == "Id") {
+        return kIdMembers;
+    }
+    if (name == "ErrorTrace") {
+        return kErrorTraceMethods;
+    }
+    if (name == "vec") {
+        return kSimdNamespaceMethods;
+    }
+    if (isBuiltinSimdTypeName(name)) {
+        return kSimdTypeMethods;
+    }
+    if (name == "f32") {
+        return kF32Methods;
+    }
+    if (name == "f64") {
+        return kF64Methods;
+    }
+    if (isBuiltinIntName(name)) {
+        return kIntCastMethods;
+    }
+    if (isBuiltinEndianName(name)) {
+        return kEndianMethods;
+    }
+    return {};
+}
+
+bool isOffsetInCommentOrString(std::string_view content, uint32_t offset)
+{
+    const uint32_t clamped = std::min<uint32_t>(offset, static_cast<uint32_t>(content.size()));
+    size_t lineStart = 0;
+    if (clamped > 0U) {
+        const size_t prevNl = content.rfind('\n', clamped - 1U);
+        lineStart = (prevNl == std::string_view::npos) ? 0U : (prevNl + 1U);
+    }
+    bool inString = false;
+    bool inByte = false;
+    for (size_t i = lineStart; i < clamped; ++i) {
+        const char ch = content[i];
+        if (inString) {
+            if (ch == '\\' && i + 1U < clamped) {
+                ++i;
+            } else if (ch == '"') {
+                inString = false;
+            }
+            continue;
+        }
+        if (inByte) {
+            if (ch == '\\' && i + 1U < clamped) {
+                ++i;
+            } else if (ch == '\'') {
+                inByte = false;
+            }
+            continue;
+        }
+        if (ch == '/' && i + 1U < clamped && content[i + 1U] == '/') {
+            return true;
+        }
+        if (ch == '"') {
+            inString = true;
+        } else if (ch == '\'') {
+            inByte = true;
+        }
+    }
+    return inString || inByte;
+}
+
+struct CompletionCursorContext
+{
+    uint32_t offset = 0;
+    uint32_t prefixStart = 0;
+    bool inCommentOrString = false;
+    std::string prefix;
+    std::vector<std::string> dotChain;
+};
+
+CompletionCursorContext extractCompletionContext(std::string_view content, uint32_t offset)
+{
+    CompletionCursorContext ctx;
+    const uint32_t clamped = std::min<uint32_t>(offset, static_cast<uint32_t>(content.size()));
+    ctx.offset = clamped;
+    ctx.inCommentOrString = isOffsetInCommentOrString(content, clamped);
+    if (ctx.inCommentOrString) {
+        ctx.prefixStart = clamped;
+        return ctx;
+    }
+
+    uint32_t pStart = clamped;
+    while (pStart > 0U && isIdentChar(content[pStart - 1U])) {
+        --pStart;
+    }
+    ctx.prefixStart = pStart;
+    ctx.prefix = std::string(content.substr(pStart, clamped - pStart));
+
+    // Extract chained dot segments before `pStart`, skipping `.[...]` generic arguments.
+    uint32_t pos = pStart;
+    std::vector<std::string> reversed;
+    while (pos > 0U && content[pos - 1U] == '.') {
+        uint32_t segEnd = pos - 1U;
+        if (segEnd == 0U) {
+            break;
+        }
+        // Skip generic arguments only when preceded by `.` as in `Vec.[i32].pu`.
+        if (content[segEnd - 1U] == ']') {
+            int depth = 1;
+            uint32_t scan = segEnd - 1U;
+            while (scan > 0U && depth > 0) {
+                --scan;
+                if (content[scan] == ']') {
+                    ++depth;
+                } else if (content[scan] == '[') {
+                    --depth;
+                }
+            }
+            if (depth != 0 || scan == 0U || content[scan - 1U] != '.') {
+                break;
+            }
+            segEnd = scan - 1U;
+        }
+        uint32_t segStart = segEnd;
+        while (segStart > 0U && isIdentChar(content[segStart - 1U])) {
+            --segStart;
+        }
+        if (segStart == segEnd) {
+            break;
+        }
+        reversed.emplace_back(content.substr(segStart, segEnd - segStart));
+        pos = segStart;
+        if (reversed.size() >= 16U) {
+            break;
+        }
+    }
+    ctx.dotChain.assign(reversed.rbegin(), reversed.rend());
+    return ctx;
+}
+
+struct LexLocal
+{
+    std::string name;
+    std::string typeText;
+    uint32_t nameEndOffset = 0;
+    bool isParam = false;
+};
+
+struct LexScopeResult
+{
+    bool inFunction = false;
+    std::string enclosingFnName;
+    std::string enclosingImplTarget;
+    uint32_t enclosingFnStartOffset = 0;
+    uint32_t pendingLetStartOffset = std::numeric_limits<uint32_t>::max();
+    std::vector<LexLocal> locals;
+    std::vector<std::pair<uint32_t, uint32_t>> closedBraceRanges;
+};
+
+bool isContinuationOpToken(TokenKind k)
+{
+    switch (k) {
+    case TokenKind::Plus:
+    case TokenKind::Minus:
+    case TokenKind::Star:
+    case TokenKind::Slash:
+    case TokenKind::Percent:
+    case TokenKind::PlusPercent:
+    case TokenKind::MinusPercent:
+    case TokenKind::StarPercent:
+    case TokenKind::PlusPipe:
+    case TokenKind::MinusPipe:
+    case TokenKind::Amp:
+    case TokenKind::Pipe:
+    case TokenKind::PipeGt:
+    case TokenKind::Caret:
+    case TokenKind::Shl:
+    case TokenKind::Shr:
+    case TokenKind::EqEq:
+    case TokenKind::BangEq:
+    case TokenKind::Lt:
+    case TokenKind::LtEq:
+    case TokenKind::Gt:
+    case TokenKind::GtEq:
+    case TokenKind::Dot:
+    case TokenKind::Question:
+    case TokenKind::QuestionQuestion:
+    case TokenKind::KwAnd:
+    case TokenKind::KwOr:
+    case TokenKind::KwAs:
+    case TokenKind::KwCatch:
+    case TokenKind::RParen:
+    case TokenKind::RBracket:
+        return true;
+    default:
+        return false;
+    }
+}
+
+bool isTrailingContinuationToken(TokenKind k)
+{
+    switch (k) {
+    case TokenKind::Plus:
+    case TokenKind::Minus:
+    case TokenKind::Star:
+    case TokenKind::Slash:
+    case TokenKind::Percent:
+    case TokenKind::PlusPercent:
+    case TokenKind::MinusPercent:
+    case TokenKind::StarPercent:
+    case TokenKind::PlusPipe:
+    case TokenKind::MinusPipe:
+    case TokenKind::Amp:
+    case TokenKind::Pipe:
+    case TokenKind::PipeGt:
+    case TokenKind::Caret:
+    case TokenKind::Shl:
+    case TokenKind::Shr:
+    case TokenKind::Bang:
+    case TokenKind::Tilde:
+    case TokenKind::Eq:
+    case TokenKind::EqEq:
+    case TokenKind::BangEq:
+    case TokenKind::Lt:
+    case TokenKind::LtEq:
+    case TokenKind::Gt:
+    case TokenKind::GtEq:
+    case TokenKind::Dot:
+    case TokenKind::DotDot:
+    case TokenKind::DotDotEq:
+    case TokenKind::Comma:
+    case TokenKind::QuestionQuestion:
+    case TokenKind::KwAnd:
+    case TokenKind::KwOr:
+    case TokenKind::KwAs:
+    case TokenKind::KwMove:
+    case TokenKind::KwInout:
+    case TokenKind::KwIn:
+        return true;
+    default:
+        return false;
+    }
+}
+
+bool isTopLevelDeclStarter(TokenKind k)
+{
+    switch (k) {
+    case TokenKind::KwPub:
+    case TokenKind::KwFn:
+    case TokenKind::KwStruct:
+    case TokenKind::KwTable:
+    case TokenKind::KwEnum:
+    case TokenKind::KwType:
+    case TokenKind::KwDistinct:
+    case TokenKind::KwCap:
+    case TokenKind::KwCapset:
+    case TokenKind::KwTrait:
+    case TokenKind::KwImpl:
+    case TokenKind::KwConst:
+    case TokenKind::KwTest:
+    case TokenKind::KwImport:
+    case TokenKind::KwCImport:
+    case TokenKind::KwCppImport:
+    case TokenKind::KwOverlay:
+    case TokenKind::At:
+        return true;
+    default:
+        return false;
+    }
+}
+
+std::string normalizeTypeText(std::string_view raw, std::string_view implTarget)
+{
+    while (!raw.empty() && (raw.front() == ' ' || raw.front() == '\t')) {
+        raw.remove_prefix(1);
+    }
+    while (!raw.empty() && (raw.back() == ' ' || raw.back() == '\t')) {
+        raw.remove_suffix(1);
+    }
+    if (raw == "Self" && !implTarget.empty()) {
+        return std::string(implTarget);
+    }
+    return std::string(raw);
+}
+
+std::string inferSimpleInitType(const TokenPool& toks, const StringPool& strings, uint32_t startIdx, uint32_t endIdx,
+                                std::string_view implTarget)
+{
+    if (startIdx > endIdx || startIdx > toks.count()) {
+        return {};
+    }
+    uint32_t idx = startIdx;
+    if (toks.kinds[idx] == TokenKind::KwMove && idx < endIdx) {
+        ++idx;
+    }
+    const TokenKind k0 = toks.kinds[idx];
+    if (k0 == TokenKind::StringLit) {
+        return "Str";
+    }
+    if (k0 == TokenKind::KwTrue || k0 == TokenKind::KwFalse) {
+        return "bool";
+    }
+    if (k0 == TokenKind::Ident) {
+        std::string head(strings.view(toks.syms[idx]));
+        if (head == "Self" && !implTarget.empty()) {
+            head = std::string(implTarget);
+        }
+        uint32_t cur = idx + 1U;
+        // Handle `mod.Type` prefix before `.{` or `.method(`.
+        std::string qualPath = head;
+        if (cur + 1U <= endIdx && toks.kinds[cur] == TokenKind::Dot && toks.kinds[cur + 1U] == TokenKind::Ident) {
+            const std::string_view second = strings.view(toks.syms[cur + 1U]);
+            // Check for `mod.Type.{` or `mod.Type.method(`.
+            if (cur + 2U <= endIdx && toks.kinds[cur + 2U] == TokenKind::Dot) {
+                qualPath += ".";
+                qualPath += second;
+                cur += 2U;
+                head = std::string(second);
+            }
+        }
+        // Skip optional `.[T, ...]` generic arguments.
+        if (cur + 1U <= endIdx && toks.kinds[cur] == TokenKind::Dot && toks.kinds[cur + 1U] == TokenKind::LBracket) {
+            uint32_t scan = cur + 2U;
+            int depth = 1;
+            while (scan <= endIdx && depth > 0) {
+                if (toks.kinds[scan] == TokenKind::LBracket) {
+                    ++depth;
+                } else if (toks.kinds[scan] == TokenKind::RBracket) {
+                    --depth;
+                }
+                ++scan;
+            }
+            cur = scan;
+        }
+        if (cur + 1U <= endIdx && toks.kinds[cur] == TokenKind::Dot) {
+            const TokenKind afterDot = toks.kinds[cur + 1U];
+            if (afterDot == TokenKind::LBrace) {
+                // Struct literal `Point.{ ... }` or `mod.Point.{ ... }`.
+                return qualPath;
+            }
+            if (afterDot == TokenKind::Ident) {
+                const std::string_view meth = strings.view(toks.syms[cur + 1U]);
+                if (head == "Vec") {
+                    if (meth == "new" || meth == "with_capacity") {
+                        return "Vec";
+                    }
+                    if (meth == "as_slice") {
+                        return "view [T]";
+                    }
+                    if (meth == "as_mut_slice") {
+                        return "view mut [T]";
+                    }
+                    if (meth == "len" || meth == "capacity") {
+                        return "usize";
+                    }
+                    if (meth == "is_empty") {
+                        return "bool";
+                    }
+                } else if (head == "String") {
+                    if (meth == "new" || meth == "with_capacity" || meth == "from_str" || meth == "fmt") {
+                        return "String";
+                    }
+                    if (meth == "as_str") {
+                        return "Str";
+                    }
+                    if (meth == "as_bytes") {
+                        return "view [u8]";
+                    }
+                    if (meth == "len") {
+                        return "usize";
+                    }
+                    if (meth == "is_empty") {
+                        return "bool";
+                    }
+                } else if (head == "TempVec") {
+                    if (meth == "new" || meth == "with_capacity") {
+                        return "TempVec";
+                    }
+                    if (meth == "as_slice") {
+                        return "view [T]";
+                    }
+                    if (meth == "as_mut_slice") {
+                        return "view mut [T]";
+                    }
+                    if (meth == "len") {
+                        return "usize";
+                    }
+                } else if (head == "TempStr") {
+                    if (meth == "new" || meth == "from_str" || meth == "fmt") {
+                        return "TempStr";
+                    }
+                    if (meth == "as_str") {
+                        return "Str";
+                    }
+                    if (meth == "len") {
+                        return "usize";
+                    }
+                } else if (head == "BumpArena" && meth == "new") {
+                    return "BumpArena";
+                } else if (head == "Slice") {
+                    if (meth == "as_view" || meth == "sub") {
+                        return "view [T]";
+                    }
+                    if (meth == "as_mut") {
+                        return "view mut [T]";
+                    }
+                    if (meth == "len" || meth == "copy") {
+                        return "usize";
+                    }
+                } else if (head == "Option" && (meth == "Some" || meth == "None")) {
+                    return "Option";
+                } else if (head == "Atomic" && meth == "new") {
+                    return "Atomic";
+                } else if (head == "WeakLock" && meth == "new") {
+                    return "WeakLock";
+                } else if (!head.empty() && head[0] >= 'A' && head[0] <= 'Z'
+                           && (meth == "new" || meth == "with_capacity" || meth == "default" || meth == "zero")) {
+                    return qualPath;
+                }
+            }
+        }
+    }
+    return {};
+}
+
+// Scans tokens up to `cursorOffset` to track open scopes, local bindings, and inferred types.
+LexScopeResult scanLexicalScope(std::string_view content, uint32_t cursorOffset, uint32_t prefixStart)
+{
+    LexScopeResult res;
+    const uint32_t clampedCursor = std::min<uint32_t>(cursorOffset, static_cast<uint32_t>(content.size()));
+    if (clampedCursor == 0U) {
+        return res;
+    }
+
+    SourceManager scratchSources;
+    StringPool scratchStrings;
+    DiagSink scratchDiags;
+    const FileId fid = scratchSources.addFile("<lsp-scan>", std::string(content.substr(0, clampedCursor)));
+    const TokenPool toks = lexFile(fid, scratchSources, scratchStrings, scratchDiags);
+    const uint32_t n = toks.count();
+
+    struct ScopeFrame
+    {
+        uint32_t openBraceOffset = 0;
+        uint32_t scopeStartOffset = 0;
+        uint32_t fnStartOffset = 0;
+        bool isFnOrTestBody = false;
+        bool isImplBlock = false;
+        std::string fnName;
+        std::string implTargetType;
+        std::vector<LexLocal> locals;
+    };
+
+    struct PendingLet
+    {
+        std::vector<LexLocal> locals;
+        size_t braceDepth = 0;
+        int parenDepth = 0;
+        int bracketDepth = 0;
+        bool sawEq = false;
+        uint32_t startOffset = 0;
+        uint32_t eqEndOffset = 0;
+        uint32_t initStartTok = 0;
+        uint32_t lastInitTokEnd = 0;
+        TokenKind lastInitTokKind = TokenKind::Invalid;
+    };
+
+    std::vector<ScopeFrame> stack;
+    std::vector<LexLocal> pendingBlockLocals;
+    uint32_t pendingBlockHeaderOffset = 0;
+    bool pendingIsFn = false;
+    std::string pendingFnName;
+    uint32_t pendingFnStartOffset = 0;
+    bool pendingIsImpl = false;
+    std::string pendingImplTarget;
+    std::optional<PendingLet> pendingLet;
+
+    int parenDepth = 0;
+    int bracketDepth = 0;
+
+    auto currentImplTarget = [&]() -> std::string_view {
+        for (size_t si = stack.size(); si > 0U; --si) {
+            if (stack[si - 1U].isImplBlock) {
+                return stack[si - 1U].implTargetType;
+            }
+        }
+        return {};
+    };
+
+    auto insideFnBody = [&]() -> bool {
+        for (size_t si = stack.size(); si > 0U; --si) {
+            if (stack[si - 1U].isFnOrTestBody) {
+                return true;
+            }
+        }
+        return false;
+    };
+
+    auto commitPendingLet = [&](uint32_t endTokIdx) {
+        if (!pendingLet.has_value()) {
+            return;
+        }
+        if (pendingLet->sawEq && !stack.empty()) {
+            if (pendingLet->locals.size() == 1U && pendingLet->locals[0].typeText.empty()
+                && pendingLet->initStartTok > 0U && endTokIdx >= pendingLet->initStartTok) {
+                pendingLet->locals[0].typeText =
+                    inferSimpleInitType(toks, scratchStrings, pendingLet->initStartTok, endTokIdx, currentImplTarget());
+            }
+            for (auto& loc : pendingLet->locals) {
+                if (loc.nameEndOffset < prefixStart) {
+                    stack.back().locals.push_back(std::move(loc));
+                }
+            }
+        }
+        pendingLet.reset();
+    };
+
+    auto sliceText = [&](uint32_t startOff, uint32_t endOff) -> std::string_view {
+        if (startOff >= endOff || endOff > clampedCursor) {
+            return {};
+        }
+        return content.substr(startOff, endOff - startOff);
+    };
+
+    uint32_t i = 1U;
+    while (i <= n) {
+        const TokenKind k = toks.kinds[i];
+        if (k == TokenKind::Eof) {
+            break;
+        }
+
+        // Check whether a pending `let` or `var` statement ended before this token.
+        if (pendingLet.has_value() && pendingLet->sawEq && stack.size() == pendingLet->braceDepth
+            && parenDepth == pendingLet->parenDepth && bracketDepth == pendingLet->bracketDepth) {
+            if (k == TokenKind::Semi) {
+                commitPendingLet(i > 1U ? i - 1U : 0U);
+            } else if (toks.precededByNewline(i) && pendingLet->lastInitTokEnd > pendingLet->eqEndOffset
+                       && !isTrailingContinuationToken(pendingLet->lastInitTokKind) && !isContinuationOpToken(k)) {
+                commitPendingLet(i > 1U ? i - 1U : 0U);
+            } else {
+                pendingLet->lastInitTokEnd = toks.offsets[i] + toks.lengths[i];
+                pendingLet->lastInitTokKind = k;
+            }
+        } else if (pendingLet.has_value() && pendingLet->sawEq) {
+            pendingLet->lastInitTokEnd = toks.offsets[i] + toks.lengths[i];
+            pendingLet->lastInitTokKind = k;
+        }
+
+        // Track non-brace delimiters.
+        if (k == TokenKind::LParen) {
+            ++parenDepth;
+            ++i;
+            continue;
+        }
+        if (k == TokenKind::RParen) {
+            if (parenDepth > 0) {
+                --parenDepth;
+            }
+            ++i;
+            continue;
+        }
+        if (k == TokenKind::LBracket) {
+            ++bracketDepth;
+            ++i;
+            continue;
+        }
+        if (k == TokenKind::RBracket) {
+            if (bracketDepth > 0) {
+                --bracketDepth;
+            }
+            ++i;
+            continue;
+        }
+
+        if (k == TokenKind::LBrace) {
+            const bool isStructLitBrace = (i > 1U && toks.kinds[i - 1U] == TokenKind::Dot);
+            ScopeFrame frame;
+            frame.openBraceOffset = toks.offsets[i];
+            frame.scopeStartOffset = toks.offsets[i];
+            if (!isStructLitBrace) {
+                if (pendingIsImpl && stack.empty()) {
+                    frame.isImplBlock = true;
+                    frame.implTargetType = std::move(pendingImplTarget);
+                    pendingIsImpl = false;
+                    pendingImplTarget.clear();
+                } else if (pendingIsFn) {
+                    frame.isFnOrTestBody = true;
+                    frame.fnStartOffset = pendingFnStartOffset;
+                    frame.scopeStartOffset = pendingFnStartOffset;
+                    frame.fnName = std::move(pendingFnName);
+                    frame.implTargetType = std::string(currentImplTarget());
+                    frame.locals = std::move(pendingBlockLocals);
+                    pendingIsFn = false;
+                    pendingFnName.clear();
+                    pendingBlockLocals.clear();
+                } else if (!pendingBlockLocals.empty()) {
+                    frame.scopeStartOffset = pendingBlockHeaderOffset;
+                    frame.locals = std::move(pendingBlockLocals);
+                    pendingBlockLocals.clear();
+                }
+            }
+            stack.push_back(std::move(frame));
+            ++i;
+            continue;
+        }
+
+        if (k == TokenKind::RBrace) {
+            if (pendingLet.has_value() && stack.size() == pendingLet->braceDepth) {
+                pendingLet.reset();
+            }
+            pendingIsFn = false;
+            pendingFnName.clear();
+            pendingBlockLocals.clear();
+            pendingIsImpl = false;
+            pendingImplTarget.clear();
+            if (!stack.empty()) {
+                const uint32_t scopeStart = stack.back().scopeStartOffset;
+                const bool poppedFn = stack.back().isFnOrTestBody;
+                const uint32_t closeEnd = toks.offsets[i] + toks.lengths[i];
+                res.closedBraceRanges.emplace_back(scopeStart, closeEnd);
+                stack.pop_back();
+                if (poppedFn) {
+                    parenDepth = 0;
+                    bracketDepth = 0;
+                }
+            }
+            ++i;
+            continue;
+        }
+
+        if (k == TokenKind::Semi) {
+            if (pendingIsFn && parenDepth == 0 && bracketDepth == 0) {
+                pendingIsFn = false;
+                pendingFnName.clear();
+                pendingBlockLocals.clear();
+            }
+            ++i;
+            continue;
+        }
+
+        // Top-level `impl[T] [Trait for] TargetType {`
+        if (k == TokenKind::KwImpl && stack.empty() && parenDepth == 0 && bracketDepth == 0) {
+            pendingIsFn = false;
+            pendingFnName.clear();
+            pendingBlockLocals.clear();
+            uint32_t cur = i + 1U;
+            // Skip optional `[GenParams]`.
+            if (cur <= n && toks.kinds[cur] == TokenKind::LBracket) {
+                int bd = 1;
+                ++cur;
+                while (cur <= n && bd > 0) {
+                    if (toks.kinds[cur] == TokenKind::LBracket) {
+                        ++bd;
+                    } else if (toks.kinds[cur] == TokenKind::RBracket) {
+                        --bd;
+                    }
+                    ++cur;
+                }
+            }
+            auto readTypePathName = [&]() -> std::string {
+                std::string path;
+                if (cur <= n && toks.kinds[cur] == TokenKind::Ident) {
+                    path = std::string(scratchStrings.view(toks.syms[cur]));
+                    ++cur;
+                    while (cur + 1U <= n && toks.kinds[cur] == TokenKind::Dot
+                           && toks.kinds[cur + 1U] == TokenKind::Ident) {
+                        path.push_back('.');
+                        path += scratchStrings.view(toks.syms[cur + 1U]);
+                        cur += 2U;
+                    }
+                }
+                if (cur <= n && toks.kinds[cur] == TokenKind::LBracket) {
+                    int bd = 1;
+                    ++cur;
+                    while (cur <= n && bd > 0) {
+                        if (toks.kinds[cur] == TokenKind::LBracket) {
+                            ++bd;
+                        } else if (toks.kinds[cur] == TokenKind::RBracket) {
+                            --bd;
+                        }
+                        ++cur;
+                    }
+                }
+                return path;
+            };
+            std::string firstTy = readTypePathName();
+            if (cur <= n && toks.kinds[cur] == TokenKind::KwFor) {
+                ++cur;
+                pendingImplTarget = readTypePathName();
+            } else {
+                pendingImplTarget = std::move(firstTy);
+            }
+            pendingIsImpl = !pendingImplTarget.empty();
+            i = cur;
+            continue;
+        }
+
+        // Function declaration: `fn name[...](params...) ... {`
+        if (k == TokenKind::KwFn && parenDepth == 0 && bracketDepth == 0 && i + 1U <= n
+            && toks.kinds[i + 1U] == TokenKind::Ident) {
+            pendingIsFn = true;
+            pendingFnStartOffset = toks.offsets[i];
+            pendingFnName = std::string(scratchStrings.view(toks.syms[i + 1U]));
+            pendingBlockLocals.clear();
+            uint32_t cur = i + 2U;
+            // Skip optional generic parameters `[...]`.
+            if (cur <= n && toks.kinds[cur] == TokenKind::LBracket) {
+                int bd = 1;
+                ++cur;
+                while (cur <= n && bd > 0) {
+                    if (toks.kinds[cur] == TokenKind::LBracket) {
+                        ++bd;
+                    } else if (toks.kinds[cur] == TokenKind::RBracket) {
+                        --bd;
+                    }
+                    ++cur;
+                }
+            }
+            // Parse parameter list `(...)`.
+            if (cur <= n && toks.kinds[cur] == TokenKind::LParen) {
+                ++cur;
+                const std::string_view implTgt = currentImplTarget();
+                while (cur <= n && toks.kinds[cur] != TokenKind::RParen && toks.kinds[cur] != TokenKind::Eof) {
+                    // Skip leading parameter attributes and mode keywords (`in`, `inout`, `move`, `mut`).
+                    while (cur <= n) {
+                        const TokenKind pk = toks.kinds[cur];
+                        if (pk == TokenKind::KwIn || pk == TokenKind::KwInout || pk == TokenKind::KwMove
+                            || pk == TokenKind::KwMut) {
+                            ++cur;
+                        } else if (pk == TokenKind::At) {
+                            ++cur;
+                            if (cur <= n && toks.kinds[cur] == TokenKind::Ident) {
+                                ++cur;
+                            }
+                            if (cur <= n && toks.kinds[cur] == TokenKind::LParen) {
+                                int ad = 1;
+                                ++cur;
+                                while (cur <= n && ad > 0) {
+                                    if (toks.kinds[cur] == TokenKind::LParen) {
+                                        ++ad;
+                                    } else if (toks.kinds[cur] == TokenKind::RParen) {
+                                        --ad;
+                                    }
+                                    ++cur;
+                                }
+                            }
+                        } else {
+                            break;
+                        }
+                    }
+                    if (cur <= n && toks.kinds[cur] == TokenKind::Ident) {
+                        LexLocal param;
+                        param.name = std::string(scratchStrings.view(toks.syms[cur]));
+                        param.nameEndOffset = toks.offsets[cur] + toks.lengths[cur];
+                        param.isParam = true;
+                        ++cur;
+                        if (cur <= n && toks.kinds[cur] == TokenKind::Colon) {
+                            ++cur;
+                            const uint32_t tyStartOff = (cur <= n) ? toks.offsets[cur] : clampedCursor;
+                            uint32_t tyEndOff = tyStartOff;
+                            int tdParen = 0;
+                            int tdBracket = 0;
+                            while (cur <= n) {
+                                const TokenKind tk = toks.kinds[cur];
+                                if (tk == TokenKind::Eof) {
+                                    break;
+                                }
+                                if (tdParen == 0 && tdBracket == 0
+                                    && (tk == TokenKind::Comma || tk == TokenKind::RParen)) {
+                                    break;
+                                }
+                                if (tk == TokenKind::LParen) {
+                                    ++tdParen;
+                                } else if (tk == TokenKind::RParen && tdParen > 0) {
+                                    --tdParen;
+                                } else if (tk == TokenKind::LBracket) {
+                                    ++tdBracket;
+                                } else if (tk == TokenKind::RBracket && tdBracket > 0) {
+                                    --tdBracket;
+                                }
+                                tyEndOff = toks.offsets[cur] + toks.lengths[cur];
+                                ++cur;
+                            }
+                            param.typeText = normalizeTypeText(sliceText(tyStartOff, tyEndOff), implTgt);
+                        }
+                        if (param.nameEndOffset < prefixStart) {
+                            pendingBlockLocals.push_back(std::move(param));
+                        }
+                    }
+                    // Advance to next `,` or `)` at depth 0.
+                    int skipP = 0;
+                    int skipB = 0;
+                    while (cur <= n) {
+                        const TokenKind tk = toks.kinds[cur];
+                        if (tk == TokenKind::Eof) {
+                            break;
+                        }
+                        if (skipP == 0 && skipB == 0 && (tk == TokenKind::Comma || tk == TokenKind::RParen)) {
+                            break;
+                        }
+                        if (tk == TokenKind::LParen) {
+                            ++skipP;
+                        } else if (tk == TokenKind::RParen && skipP > 0) {
+                            --skipP;
+                        } else if (tk == TokenKind::LBracket) {
+                            ++skipB;
+                        } else if (tk == TokenKind::RBracket && skipB > 0) {
+                            --skipB;
+                        }
+                        ++cur;
+                    }
+                    if (cur <= n && toks.kinds[cur] == TokenKind::Comma) {
+                        ++cur;
+                    }
+                }
+                if (cur <= n && toks.kinds[cur] == TokenKind::RParen) {
+                    ++cur;
+                }
+            }
+            i = cur;
+            continue;
+        }
+
+        // Clear pending function state when a bodyless declaration precedes another top-level item.
+        if (pendingIsFn && parenDepth == 0 && bracketDepth == 0 && isTopLevelDeclStarter(k) && k != TokenKind::KwNeeds
+            && k != TokenKind::KwFails) {
+            pendingIsFn = false;
+            pendingFnName.clear();
+            pendingBlockLocals.clear();
+        }
+
+        // Handle `test "name" {` headers.
+        if (k == TokenKind::KwTest && stack.empty() && parenDepth == 0 && bracketDepth == 0) {
+            pendingIsFn = true;
+            pendingFnStartOffset = toks.offsets[i];
+            pendingFnName = "test";
+            pendingBlockLocals.clear();
+            if (i + 1U <= n && toks.kinds[i + 1U] == TokenKind::StringLit) {
+                std::string unq;
+                if (unquoteStringLit(scratchStrings.view(toks.syms[i + 1U]), unq)) {
+                    pendingFnName = "test \"" + unq + "\"";
+                }
+                i += 2U;
+                continue;
+            }
+            ++i;
+            continue;
+        }
+
+        // Extract `let`, `var`, `for`, `catch`, `scope`, and `upgrade` bindings inside bodies.
+        if (insideFnBody() && parenDepth == 0 && bracketDepth == 0) {
+            if (k == TokenKind::KwLet || k == TokenKind::KwVar) {
+                // Commit any previous pending `let` that was clearly terminated.
+                if (pendingLet.has_value()) {
+                    commitPendingLet(i > 1U ? i - 1U : 0U);
+                }
+                PendingLet pl;
+                pl.startOffset = toks.offsets[i];
+                pl.braceDepth = stack.size();
+                pl.parenDepth = parenDepth;
+                pl.bracketDepth = bracketDepth;
+                uint32_t cur = i + 1U;
+                const std::string_view implTgt = currentImplTarget();
+                if (cur <= n && toks.kinds[cur] == TokenKind::Ident) {
+                    LexLocal loc;
+                    loc.name = std::string(scratchStrings.view(toks.syms[cur]));
+                    loc.nameEndOffset = toks.offsets[cur] + toks.lengths[cur];
+                    ++cur;
+                    if (cur <= n && toks.kinds[cur] == TokenKind::Colon) {
+                        ++cur;
+                        const uint32_t tyStartOff = (cur <= n) ? toks.offsets[cur] : clampedCursor;
+                        uint32_t tyEndOff = tyStartOff;
+                        int tdParen = 0;
+                        int tdBracket = 0;
+                        while (cur <= n) {
+                            const TokenKind tk = toks.kinds[cur];
+                            if (tk == TokenKind::Eof) {
+                                break;
+                            }
+                            if (tdParen == 0 && tdBracket == 0
+                                && (tk == TokenKind::Eq || tk == TokenKind::Semi
+                                    || (toks.precededByNewline(cur) && tyEndOff > tyStartOff))) {
+                                break;
+                            }
+                            if (tk == TokenKind::LParen) {
+                                ++tdParen;
+                            } else if (tk == TokenKind::RParen && tdParen > 0) {
+                                --tdParen;
+                            } else if (tk == TokenKind::LBracket) {
+                                ++tdBracket;
+                            } else if (tk == TokenKind::RBracket && tdBracket > 0) {
+                                --tdBracket;
+                            }
+                            tyEndOff = toks.offsets[cur] + toks.lengths[cur];
+                            ++cur;
+                        }
+                        loc.typeText = normalizeTypeText(sliceText(tyStartOff, tyEndOff), implTgt);
+                    }
+                    pl.locals.push_back(std::move(loc));
+                } else if (cur <= n && toks.kinds[cur] == TokenKind::LParen) {
+                    ++cur;
+                    int td = 1;
+                    while (cur <= n && td > 0) {
+                        if (toks.kinds[cur] == TokenKind::LParen) {
+                            ++td;
+                        } else if (toks.kinds[cur] == TokenKind::RParen) {
+                            --td;
+                        } else if (td == 1 && toks.kinds[cur] == TokenKind::Ident) {
+                            LexLocal loc;
+                            loc.name = std::string(scratchStrings.view(toks.syms[cur]));
+                            loc.nameEndOffset = toks.offsets[cur] + toks.lengths[cur];
+                            pl.locals.push_back(std::move(loc));
+                        }
+                        ++cur;
+                    }
+                }
+                if (cur <= n && toks.kinds[cur] == TokenKind::Eq) {
+                    pl.sawEq = true;
+                    pl.eqEndOffset = toks.offsets[cur] + toks.lengths[cur];
+                    pl.lastInitTokEnd = pl.eqEndOffset;
+                    ++cur;
+                    if (cur <= n) {
+                        pl.initStartTok = cur;
+                    }
+                }
+                if (!pl.locals.empty()) {
+                    pendingLet = std::move(pl);
+                }
+                i = cur;
+                continue;
+            }
+
+            if (k == TokenKind::KwFor
+                || (k == TokenKind::KwIndependent && i + 1U <= n && toks.kinds[i + 1U] == TokenKind::KwFor)) {
+                pendingBlockHeaderOffset = toks.offsets[i];
+                uint32_t cur = (k == TokenKind::KwIndependent) ? (i + 2U) : (i + 1U);
+                if (cur <= n && toks.kinds[cur] == TokenKind::KwInout) {
+                    ++cur;
+                }
+                pendingBlockLocals.clear();
+                if (cur <= n && toks.kinds[cur] == TokenKind::Ident) {
+                    LexLocal lv;
+                    lv.name = std::string(scratchStrings.view(toks.syms[cur]));
+                    lv.nameEndOffset = toks.offsets[cur] + toks.lengths[cur];
+                    if (lv.nameEndOffset < prefixStart) {
+                        pendingBlockLocals.push_back(std::move(lv));
+                    }
+                    ++cur;
+                } else if (cur <= n && toks.kinds[cur] == TokenKind::LParen) {
+                    ++cur;
+                    int td = 1;
+                    while (cur <= n && td > 0) {
+                        if (toks.kinds[cur] == TokenKind::LParen) {
+                            ++td;
+                        } else if (toks.kinds[cur] == TokenKind::RParen) {
+                            --td;
+                        } else if (td == 1 && toks.kinds[cur] == TokenKind::Ident) {
+                            LexLocal lv;
+                            lv.name = std::string(scratchStrings.view(toks.syms[cur]));
+                            lv.nameEndOffset = toks.offsets[cur] + toks.lengths[cur];
+                            if (lv.nameEndOffset < prefixStart) {
+                                pendingBlockLocals.push_back(std::move(lv));
+                            }
+                        }
+                        ++cur;
+                    }
+                }
+                i = cur;
+                continue;
+            }
+
+            if (k == TokenKind::KwScope) {
+                pendingBlockHeaderOffset = toks.offsets[i];
+                uint32_t cur = i + 1U;
+                pendingBlockLocals.clear();
+                if (cur <= n && toks.kinds[cur] == TokenKind::Pipe) {
+                    ++cur;
+                }
+                if (cur <= n && toks.kinds[cur] == TokenKind::Ident) {
+                    LexLocal lv;
+                    lv.name = std::string(scratchStrings.view(toks.syms[cur]));
+                    lv.typeText = "ScopeHandle";
+                    lv.nameEndOffset = toks.offsets[cur] + toks.lengths[cur];
+                    if (lv.nameEndOffset < prefixStart) {
+                        pendingBlockLocals.push_back(std::move(lv));
+                    }
+                    ++cur;
+                    if (cur <= n && toks.kinds[cur] == TokenKind::Pipe) {
+                        ++cur;
+                    }
+                }
+                i = cur;
+                continue;
+            }
+
+            if (k == TokenKind::KwUpgrade) {
+                pendingBlockHeaderOffset = toks.offsets[i];
+                uint32_t cur = i + 1U;
+                pendingBlockLocals.clear();
+                if (cur <= n && toks.kinds[cur] == TokenKind::Pipe) {
+                    ++cur;
+                    if (cur <= n && toks.kinds[cur] == TokenKind::KwInout) {
+                        ++cur;
+                    }
+                    if (cur <= n && toks.kinds[cur] == TokenKind::Ident) {
+                        LexLocal lv;
+                        lv.name = std::string(scratchStrings.view(toks.syms[cur]));
+                        lv.nameEndOffset = toks.offsets[cur] + toks.lengths[cur];
+                        if (lv.nameEndOffset < prefixStart) {
+                            pendingBlockLocals.push_back(std::move(lv));
+                        }
+                        ++cur;
+                    }
+                    if (cur <= n && toks.kinds[cur] == TokenKind::Pipe) {
+                        ++cur;
+                    }
+                }
+                i = cur;
+                continue;
+            }
+        }
+
+        // Parse `catch |err [, trace]| {` bindings in any expression position.
+        if (k == TokenKind::KwCatch && insideFnBody()) {
+            uint32_t cur = i + 1U;
+            if (cur <= n && toks.kinds[cur] == TokenKind::Pipe) {
+                pendingBlockHeaderOffset = (pendingLet.has_value() && pendingLet->sawEq && pendingLet->initStartTok > 0U
+                                            && pendingLet->initStartTok <= n)
+                    ? toks.offsets[pendingLet->initStartTok]
+                    : toks.offsets[i];
+                pendingBlockLocals.clear();
+                ++cur;
+                if (cur <= n && (toks.kinds[cur] == TokenKind::Ident || toks.kinds[cur] == TokenKind::Underscore)) {
+                    if (toks.kinds[cur] == TokenKind::Ident) {
+                        LexLocal lv;
+                        lv.name = std::string(scratchStrings.view(toks.syms[cur]));
+                        lv.nameEndOffset = toks.offsets[cur] + toks.lengths[cur];
+                        if (lv.nameEndOffset < prefixStart) {
+                            pendingBlockLocals.push_back(std::move(lv));
+                        }
+                    }
+                    ++cur;
+                }
+                if (cur <= n && toks.kinds[cur] == TokenKind::Comma) {
+                    ++cur;
+                    if (cur <= n && (toks.kinds[cur] == TokenKind::Ident || toks.kinds[cur] == TokenKind::Underscore)) {
+                        if (toks.kinds[cur] == TokenKind::Ident) {
+                            LexLocal lv;
+                            lv.name = std::string(scratchStrings.view(toks.syms[cur]));
+                            lv.typeText = "ErrorTrace";
+                            lv.nameEndOffset = toks.offsets[cur] + toks.lengths[cur];
+                            if (lv.nameEndOffset < prefixStart) {
+                                pendingBlockLocals.push_back(std::move(lv));
+                            }
+                        }
+                        ++cur;
+                    }
+                }
+                if (cur <= n && toks.kinds[cur] == TokenKind::Pipe) {
+                    ++cur;
+                }
+                i = cur;
+                continue;
+            }
+        }
+
+        // Parse lambda parameters `|a, b: Type| [-> Ret] {` inside an expression.
+        if (k == TokenKind::Pipe && insideFnBody()) {
+            uint32_t scan = i + 1U;
+            std::vector<LexLocal> lamParams;
+            const std::string_view implTgt = currentImplTarget();
+            bool validLam = true;
+            while (scan <= n && toks.kinds[scan] != TokenKind::Pipe) {
+                if (toks.kinds[scan] == TokenKind::KwIn || toks.kinds[scan] == TokenKind::KwInout
+                    || toks.kinds[scan] == TokenKind::KwMove) {
+                    ++scan;
+                    continue;
+                }
+                if (toks.kinds[scan] == TokenKind::Ident) {
+                    LexLocal lp;
+                    lp.name = std::string(scratchStrings.view(toks.syms[scan]));
+                    lp.nameEndOffset = toks.offsets[scan] + toks.lengths[scan];
+                    lp.isParam = true;
+                    ++scan;
+                    if (scan <= n && toks.kinds[scan] == TokenKind::Colon) {
+                        ++scan;
+                        const uint32_t tyStartOff = (scan <= n) ? toks.offsets[scan] : clampedCursor;
+                        uint32_t tyEndOff = tyStartOff;
+                        int tdP = 0;
+                        int tdB = 0;
+                        while (scan <= n) {
+                            const TokenKind tk = toks.kinds[scan];
+                            if (tdP == 0 && tdB == 0 && (tk == TokenKind::Comma || tk == TokenKind::Pipe)) {
+                                break;
+                            }
+                            if (tk == TokenKind::LParen) {
+                                ++tdP;
+                            } else if (tk == TokenKind::RParen && tdP > 0) {
+                                --tdP;
+                            } else if (tk == TokenKind::LBracket) {
+                                ++tdB;
+                            } else if (tk == TokenKind::RBracket && tdB > 0) {
+                                --tdB;
+                            } else if (tk == TokenKind::LBrace || tk == TokenKind::RBrace || tk == TokenKind::Semi
+                                       || tk == TokenKind::Eof) {
+                                validLam = false;
+                                break;
+                            }
+                            tyEndOff = toks.offsets[scan] + toks.lengths[scan];
+                            ++scan;
+                        }
+                        lp.typeText = normalizeTypeText(sliceText(tyStartOff, tyEndOff), implTgt);
+                    }
+                    if (lp.nameEndOffset < prefixStart) {
+                        lamParams.push_back(std::move(lp));
+                    }
+                    if (scan <= n && toks.kinds[scan] == TokenKind::Comma) {
+                        ++scan;
+                        continue;
+                    }
+                    if (scan <= n && toks.kinds[scan] == TokenKind::Pipe) {
+                        break;
+                    }
+                }
+                validLam = false;
+                break;
+            }
+            if (validLam && scan <= n && toks.kinds[scan] == TokenKind::Pipe && !lamParams.empty()) {
+                uint32_t afterPipe = scan + 1U;
+                // Skip optional `-> ReturnType` clause before the opening `{`.
+                if (afterPipe <= n && toks.kinds[afterPipe] == TokenKind::Arrow) {
+                    ++afterPipe;
+                    int retP = 0;
+                    int retB = 0;
+                    while (afterPipe <= n) {
+                        const TokenKind tk = toks.kinds[afterPipe];
+                        if (retP == 0 && retB == 0
+                            && (tk == TokenKind::LBrace || tk == TokenKind::RBrace || tk == TokenKind::Semi
+                                || tk == TokenKind::Eof)) {
+                            break;
+                        }
+                        if (tk == TokenKind::LParen) {
+                            ++retP;
+                        } else if (tk == TokenKind::RParen && retP > 0) {
+                            --retP;
+                        } else if (tk == TokenKind::LBracket) {
+                            ++retB;
+                        } else if (tk == TokenKind::RBracket && retB > 0) {
+                            --retB;
+                        }
+                        ++afterPipe;
+                    }
+                }
+                if (afterPipe <= n && toks.kinds[afterPipe] == TokenKind::LBrace) {
+                    pendingBlockHeaderOffset = toks.offsets[i];
+                    pendingBlockLocals = std::move(lamParams);
+                }
+                i = afterPipe;
+                continue;
+            }
+        }
+
+        ++i;
+    }
+
+    // Commit a completed `let` or `var` when a newline or semicolon separates it from the cursor.
+    if (pendingLet.has_value() && pendingLet->sawEq && stack.size() == pendingLet->braceDepth
+        && parenDepth == pendingLet->parenDepth && bracketDepth == pendingLet->bracketDepth
+        && pendingLet->lastInitTokEnd > pendingLet->eqEndOffset && pendingLet->lastInitTokEnd <= clampedCursor
+        && !isTrailingContinuationToken(pendingLet->lastInitTokKind)) {
+        const std::string_view tail =
+            content.substr(pendingLet->lastInitTokEnd, clampedCursor - pendingLet->lastInitTokEnd);
+        if (tail.find('\n') != std::string_view::npos || tail.find(';') != std::string_view::npos) {
+            commitPendingLet(n);
+        }
+    }
+    if (pendingLet.has_value()) {
+        res.pendingLetStartOffset = pendingLet->startOffset;
+    }
+
+    // Find the innermost enclosing function/test frame on the open scope stack.
+    size_t fnFrameIdx = stack.size();
+    for (size_t si = stack.size(); si > 0U; --si) {
+        if (stack[si - 1U].isFnOrTestBody) {
+            fnFrameIdx = si - 1U;
+            break;
+        }
+    }
+    if (fnFrameIdx < stack.size()) {
+        res.inFunction = true;
+        res.enclosingFnName = stack[fnFrameIdx].fnName;
+        res.enclosingImplTarget = stack[fnFrameIdx].implTargetType;
+        res.enclosingFnStartOffset = stack[fnFrameIdx].fnStartOffset;
+        // Collect locals from outermost (fn frame) to innermost, preserving inner shadowing order.
+        std::unordered_map<std::string, size_t> byName;
+        for (size_t si = fnFrameIdx; si < stack.size(); ++si) {
+            for (const auto& loc : stack[si].locals) {
+                if (const auto it = byName.find(loc.name); it != byName.end()) {
+                    res.locals[it->second] = loc;
+                } else {
+                    byName.emplace(loc.name, res.locals.size());
+                    res.locals.push_back(loc);
+                }
+            }
+        }
+    }
+    return res;
+}
+
+bool isOffsetInClosedBraceRange(uint32_t off, const std::vector<std::pair<uint32_t, uint32_t>>& closedRanges)
+{
+    for (const auto& [lo, hi] : closedRanges) {
+        if (off >= lo && off < hi) {
+            return true;
+        }
+    }
+    return false;
+}
+
+std::string_view stripGenericSuffix(std::string_view ty)
+{
+    while (!ty.empty() && (ty.front() == ' ' || ty.front() == '\t')) {
+        ty.remove_prefix(1);
+    }
+    while (!ty.empty() && (ty.back() == ' ' || ty.back() == '\t')) {
+        ty.remove_suffix(1);
+    }
+    const size_t br = ty.find('[');
+    if (br != std::string_view::npos) {
+        ty = ty.substr(0, br);
+    }
+    while (!ty.empty() && (ty.back() == ' ' || ty.back() == '\t')) {
+        ty.remove_suffix(1);
+    }
+    return ty;
+}
+
+bool typeNamesMatch(std::string_view implTarget, std::string_view queryType)
+{
+    if (implTarget.empty() || queryType.empty()) {
+        return false;
+    }
+    if (implTarget == queryType) {
+        return true;
+    }
+    const bool implIsStr = (implTarget == "Str" || implTarget == "str");
+    const bool queryIsStr = (queryType == "Str" || queryType == "str");
+    if (implIsStr && queryIsStr) {
+        return true;
+    }
+    // Strip optional module alias prefix (`mod.Type` vs `Type`) when comparing.
+    const size_t implDot = implTarget.rfind('.');
+    const std::string_view implTail =
+        (implDot == std::string_view::npos) ? implTarget : implTarget.substr(implDot + 1U);
+    const size_t queryDot = queryType.rfind('.');
+    const std::string_view queryTail =
+        (queryDot == std::string_view::npos) ? queryType : queryType.substr(queryDot + 1U);
+    if (queryDot == std::string_view::npos || implDot == std::string_view::npos) {
+        return implTail == queryTail;
+    }
+    return false;
+}
+
 struct AnalyzedDoc
 {
     SourceManager sources;
@@ -603,6 +2417,14 @@ struct AnalyzedDoc
     NodeId targetFileRoot = kInvalidNode;
     uint32_t targetModuleId = std::numeric_limits<uint32_t>::max();
     bool hasSema = false;
+};
+
+struct CachedDocEntry
+{
+    uint64_t contentHash = 0;
+    uint64_t overlayGen = 0;
+    int64_t analysisMs = 0;
+    std::shared_ptr<const AnalyzedDoc> doc;
 };
 
 struct ResolvedSymbol
@@ -717,7 +2539,7 @@ public:
             }
             m_initialized = true;
             std::string res = R"({"capabilities":{)"
-                              R"("textDocumentSync":1,)"
+                              R"("textDocumentSync":{"openClose":true,"change":1,"save":{"includeText":true}},)"
                               R"("hoverProvider":true,)"
                               R"("definitionProvider":true,)"
                               R"("documentSymbolProvider":true,)"
@@ -776,8 +2598,12 @@ private:
     bool m_shutdownRequested = false;
     bool m_exitRequested = false;
     int m_exitCode = 0;
+    uint64_t m_overlayGen = 0;
     std::unordered_map<std::string, std::string> m_overlays;
     std::unordered_map<std::string, std::string> m_uriToCanonPath;
+    std::unordered_map<std::string, CachedDocEntry> m_docCache;
+    std::unordered_map<std::string, std::shared_ptr<const AnalyzedDoc>> m_lastGoodDocs;
+    std::unordered_map<std::string, int64_t> m_lastAnalysisMs;
 
     std::optional<std::filesystem::path> decodeCanonicalUri(std::string_view uri)
     {
@@ -815,9 +2641,47 @@ private:
         return true;
     }
 
-    AnalyzedDoc analyzeUri(const std::string& uri, const std::filesystem::path& targetPath)
+    bool isSlowOrLargeUri(const std::string& uri, std::string_view text) const
     {
-        AnalyzedDoc doc;
+        if (isLargeBuffer(text)) {
+            return true;
+        }
+        if (const auto it = m_lastAnalysisMs.find(uri); it != m_lastAnalysisMs.end()) {
+            if (it->second > kFastDidChangeThresholdMs) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void updateLastGoodDoc(const std::string& uri, const std::shared_ptr<const AnalyzedDoc>& doc)
+    {
+        if (!doc || !doc->hasSema) {
+            return;
+        }
+        const auto it = m_lastGoodDocs.find(uri);
+        if (it == m_lastGoodDocs.end() || !it->second) {
+            m_lastGoodDocs[uri] = doc;
+            return;
+        }
+        const bool newClean = !doc->diags.hasErrors();
+        const bool oldClean = !it->second->diags.hasErrors();
+        if (newClean) {
+            m_lastGoodDocs[uri] = doc;
+        } else if (!oldClean) {
+            const size_t newErrs = countDiagErrors(doc->diags);
+            const size_t oldErrs = countDiagErrors(it->second->diags);
+            const size_t newScore = doc->sema.fns.size() + doc->sema.locals.size();
+            const size_t oldScore = it->second->sema.fns.size() + it->second->sema.locals.size();
+            if (newErrs < oldErrs || (newErrs == oldErrs && newScore >= oldScore)) {
+                m_lastGoodDocs[uri] = doc;
+            }
+        }
+    }
+
+    std::shared_ptr<AnalyzedDoc> analyzeUri(const std::string& uri, const std::filesystem::path& targetPath)
+    {
+        auto doc = std::make_shared<AnalyzedDoc>();
         const std::string canonTarget = targetPath.string();
 
         LoadOptions loadOpts;
@@ -829,43 +2693,92 @@ private:
         }
 
         const bool loaded =
-            loadProgram(targetPath, doc.sources, doc.strings, doc.ast, doc.diags, doc.program, loadOpts);
-        if (loaded && doc.program.entryModuleId < doc.program.modules.size()) {
-            const auto& entryMod = doc.program.modules[doc.program.entryModuleId];
-            doc.targetFileId = entryMod.fileId;
-            doc.targetFileRoot = entryMod.fileRoot;
-            doc.targetModuleId = doc.program.entryModuleId;
-            doc.sema = checkProgram(doc.ast, doc.program, doc.strings, doc.diags);
-            doc.hasSema = true;
+            loadProgram(targetPath, doc->sources, doc->strings, doc->ast, doc->diags, doc->program, loadOpts);
+        if (loaded && doc->program.entryModuleId < doc->program.modules.size()) {
+            const auto& entryMod = doc->program.modules[doc->program.entryModuleId];
+            doc->targetFileId = entryMod.fileId;
+            doc->targetFileRoot = entryMod.fileRoot;
+            doc->targetModuleId = doc->program.entryModuleId;
+            doc->sema = checkProgram(doc->ast, doc->program, doc->strings, doc->diags);
+            doc->hasSema = true;
             return doc;
         }
 
         // Locate the target file in SourceManager if loadProgram added it before failing.
-        for (FileId fid = 1U; fid <= doc.sources.fileCount(); ++fid) {
-            if (canonicalOrSelf(doc.sources.file(fid).path).string() == canonTarget) {
-                doc.targetFileId = fid;
+        for (FileId fid = 1U; fid <= doc->sources.fileCount(); ++fid) {
+            if (canonicalOrSelf(doc->sources.file(fid).path).string() == canonTarget) {
+                doc->targetFileId = fid;
                 break;
             }
         }
-        if (doc.targetFileId == kInvalidFile) {
+        if (doc->targetFileId == kInvalidFile) {
             std::string text;
             if (loadTextForUri(uri, text)) {
-                doc.targetFileId = doc.sources.addFile(canonTarget, std::move(text));
-                const auto toks = lexFile(doc.targetFileId, doc.sources, doc.strings, doc.diags);
-                doc.targetFileRoot = parseFile(toks, doc.sources, doc.strings, doc.ast, doc.diags);
+                doc->targetFileId = doc->sources.addFile(canonTarget, std::move(text));
+                const auto toks = lexFile(doc->targetFileId, doc->sources, doc->strings, doc->diags);
+                doc->targetFileRoot = parseFile(toks, doc->sources, doc->strings, doc->ast, doc->diags);
             }
-        } else if (doc.targetFileRoot == kInvalidNode) {
-            for (NodeId nid = 1U; nid < doc.ast.kinds.size(); ++nid) {
-                if (doc.ast.kinds[nid] == NodeKind::File && doc.ast.spans[nid].file == doc.targetFileId) {
-                    doc.targetFileRoot = nid;
+        } else if (doc->targetFileRoot == kInvalidNode) {
+            for (NodeId nid = 1U; nid < doc->ast.kinds.size(); ++nid) {
+                if (doc->ast.kinds[nid] == NodeKind::File && doc->ast.spans[nid].file == doc->targetFileId) {
+                    doc->targetFileRoot = nid;
                     break;
                 }
             }
-            if (doc.targetFileRoot == kInvalidNode) {
+            if (doc->targetFileRoot == kInvalidNode) {
                 DiagSink scratchDiags;
-                const auto toks = lexFile(doc.targetFileId, doc.sources, doc.strings, scratchDiags);
-                doc.targetFileRoot = parseFile(toks, doc.sources, doc.strings, doc.ast, scratchDiags);
+                const auto toks = lexFile(doc->targetFileId, doc->sources, doc->strings, scratchDiags);
+                doc->targetFileRoot = parseFile(toks, doc->sources, doc->strings, doc->ast, scratchDiags);
             }
+        }
+        return doc;
+    }
+
+    std::shared_ptr<AnalyzedDoc> parseSingleFileQuick(const std::string& uri, const std::filesystem::path& targetPath)
+    {
+        auto doc = std::make_shared<AnalyzedDoc>();
+        std::string text;
+        if (!loadTextForUri(uri, text)) {
+            return doc;
+        }
+        doc->targetFileId = doc->sources.addFile(targetPath.string(), std::move(text));
+        DiagSink scratchDiags;
+        const auto toks = lexFile(doc->targetFileId, doc->sources, doc->strings, scratchDiags);
+        doc->targetFileRoot = parseFile(toks, doc->sources, doc->strings, doc->ast, scratchDiags);
+        return doc;
+    }
+
+    std::shared_ptr<const AnalyzedDoc> getOrAnalyzeDoc(const std::string& uri, const std::filesystem::path& targetPath,
+                                                       bool forceRefresh)
+    {
+        std::string currentText;
+        const bool hasText = loadTextForUri(uri, currentText);
+        const uint64_t contentHash = hasText ? hashContent(currentText) : 0ULL;
+        const bool isOverlay = m_overlays.contains(uri);
+
+        if (!forceRefresh && isOverlay) {
+            if (const auto it = m_docCache.find(uri); it != m_docCache.end()) {
+                if (it->second.doc && it->second.contentHash == contentHash && it->second.overlayGen == m_overlayGen) {
+                    return it->second.doc;
+                }
+            }
+        }
+
+        const auto t0 = std::chrono::steady_clock::now();
+        std::shared_ptr<const AnalyzedDoc> doc = analyzeUri(uri, targetPath);
+        const auto t1 = std::chrono::steady_clock::now();
+        const int64_t elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count();
+
+        if (isOverlay) {
+            if (doc->hasSema) {
+                m_lastAnalysisMs[uri] = elapsedMs;
+            } else if (const auto msIt = m_lastAnalysisMs.find(uri); msIt != m_lastAnalysisMs.end()) {
+                msIt->second = std::max(msIt->second, elapsedMs);
+            } else {
+                m_lastAnalysisMs[uri] = elapsedMs;
+            }
+            m_docCache[uri] = CachedDocEntry{contentHash, m_overlayGen, elapsedMs, doc};
+            updateLastGoodDoc(uri, doc);
         }
         return doc;
     }
@@ -936,8 +2849,9 @@ private:
         }
         m_overlays[uri] = textVal->strVal;
         m_uriToCanonPath[uri] = targetPath->string();
-        const AnalyzedDoc doc = analyzeUri(uri, *targetPath);
-        outMessages.push_back(buildPublishDiagnosticsNotification(uri, doc));
+        ++m_overlayGen;
+        const auto doc = getOrAnalyzeDoc(uri, *targetPath, /*forceRefresh=*/true);
+        outMessages.push_back(buildPublishDiagnosticsNotification(uri, *doc));
     }
 
     void handleDidChange(const JsonValue& params, std::vector<std::string>& outMessages)
@@ -954,6 +2868,7 @@ private:
         if (changes == nullptr || changes->kind != JsonValue::Kind::Array || changes->arrVal.empty()) {
             return;
         }
+        bool updated = false;
         for (const auto& change : changes->arrVal) {
             if (change.kind != JsonValue::Kind::Object) {
                 continue;
@@ -964,10 +2879,21 @@ private:
             }
             // Replace the full document text for textDocumentSync mode 1.
             m_overlays[uri] = textVal->strVal;
+            updated = true;
         }
         m_uriToCanonPath[uri] = targetPath->string();
-        const AnalyzedDoc doc = analyzeUri(uri, *targetPath);
-        outMessages.push_back(buildPublishDiagnosticsNotification(uri, doc));
+        if (updated) {
+            ++m_overlayGen;
+        }
+        const auto ovIt = m_overlays.find(uri);
+        const std::string_view curText =
+            (ovIt != m_overlays.end()) ? std::string_view(ovIt->second) : std::string_view{};
+        // Update the overlay immediately on large or slow files and defer full diagnostics to `didSave`.
+        if (isSlowOrLargeUri(uri, curText)) {
+            return;
+        }
+        const auto doc = getOrAnalyzeDoc(uri, *targetPath, /*forceRefresh=*/false);
+        outMessages.push_back(buildPublishDiagnosticsNotification(uri, *doc));
     }
 
     void handleDidSave(const JsonValue& params, std::vector<std::string>& outMessages)
@@ -985,8 +2911,9 @@ private:
             m_overlays[uri] = textVal->strVal;
             m_uriToCanonPath[uri] = targetPath->string();
         }
-        const AnalyzedDoc doc = analyzeUri(uri, *targetPath);
-        outMessages.push_back(buildPublishDiagnosticsNotification(uri, doc));
+        ++m_overlayGen;
+        const auto doc = getOrAnalyzeDoc(uri, *targetPath, /*forceRefresh=*/true);
+        outMessages.push_back(buildPublishDiagnosticsNotification(uri, *doc));
     }
 
     void handleDidClose(const JsonValue& params, std::vector<std::string>& outMessages)
@@ -1000,6 +2927,10 @@ private:
         }
         m_overlays.erase(uri);
         m_uriToCanonPath.erase(uri);
+        m_docCache.erase(uri);
+        m_lastGoodDocs.erase(uri);
+        m_lastAnalysisMs.erase(uri);
+        ++m_overlayGen;
         outMessages.push_back(buildEmptyDiagnosticsNotification(uri));
     }
 
@@ -1334,8 +3265,8 @@ private:
         if (!targetPath) {
             return makeJsonRpcError(idVal, -32602, "Invalid params: invalid file URI");
         }
-        const AnalyzedDoc doc = analyzeUri(uri, *targetPath);
-        const ResolvedSymbol sym = resolveAtPosition(doc, line0, char0);
+        const auto doc = getOrAnalyzeDoc(uri, *targetPath, /*forceRefresh=*/false);
+        const ResolvedSymbol sym = resolveAtPosition(*doc, line0, char0);
         if (!sym.hasHover) {
             return makeJsonRpcResult(idVal, "null");
         }
@@ -1344,7 +3275,7 @@ private:
         res += "}";
         if (sym.hoverRange.file != kInvalidFile) {
             res += ",\"range\":";
-            appendRangeJson(res, spanToRange(doc.sources, sym.hoverRange));
+            appendRangeJson(res, spanToRange(doc->sources, sym.hoverRange));
         }
         res.push_back('}');
         return makeJsonRpcResult(idVal, res);
@@ -1362,14 +3293,14 @@ private:
         if (!targetPath) {
             return makeJsonRpcError(idVal, -32602, "Invalid params: invalid file URI");
         }
-        const AnalyzedDoc doc = analyzeUri(uri, *targetPath);
-        const ResolvedSymbol sym = resolveAtPosition(doc, line0, char0);
-        if (!sym.hasDef || sym.defSpan.file == kInvalidFile || sym.defSpan.file > doc.sources.fileCount()) {
+        const auto doc = getOrAnalyzeDoc(uri, *targetPath, /*forceRefresh=*/false);
+        const ResolvedSymbol sym = resolveAtPosition(*doc, line0, char0);
+        if (!sym.hasDef || sym.defSpan.file == kInvalidFile || sym.defSpan.file > doc->sources.fileCount()) {
             return makeJsonRpcResult(idVal, "null");
         }
-        const std::string& defPath = doc.sources.file(sym.defSpan.file).path;
+        const std::string& defPath = doc->sources.file(sym.defSpan.file).path;
         const std::string defUri = encodeFileUri(defPath);
-        const LspRange defRange = spanToRange(doc.sources, sym.defSpan);
+        const LspRange defRange = spanToRange(doc->sources, sym.defSpan);
 
         std::string res = "{\"uri\":";
         appendJsonString(res, defUri);
@@ -1389,7 +3320,28 @@ private:
         if (!targetPath) {
             return makeJsonRpcError(idVal, -32602, "Invalid params: invalid file URI");
         }
-        const AnalyzedDoc doc = analyzeUri(uri, *targetPath);
+        std::shared_ptr<const AnalyzedDoc> docPtr;
+        std::string currentText;
+        const bool hasText = loadTextForUri(uri, currentText);
+        const uint64_t contentHash = hasText ? hashContent(currentText) : 0ULL;
+        if (const auto cit = m_docCache.find(uri); cit != m_docCache.end()) {
+            if (cit->second.doc && cit->second.contentHash == contentHash && cit->second.overlayGen == m_overlayGen) {
+                docPtr = cit->second.doc;
+            }
+        }
+        if (!docPtr) {
+            if (hasText && isSlowOrLargeUri(uri, currentText)) {
+                docPtr = parseSingleFileQuick(uri, *targetPath);
+                if (docPtr->targetFileRoot == kInvalidNode) {
+                    if (const auto lgit = m_lastGoodDocs.find(uri); lgit != m_lastGoodDocs.end() && lgit->second) {
+                        docPtr = lgit->second;
+                    }
+                }
+            } else {
+                docPtr = getOrAnalyzeDoc(uri, *targetPath, /*forceRefresh=*/false);
+            }
+        }
+        const AnalyzedDoc& doc = *docPtr;
         if (doc.targetFileRoot == kInvalidNode || doc.targetFileRoot >= doc.ast.kinds.size()
             || doc.ast.kinds[doc.targetFileRoot] != NodeKind::File || doc.targetFileId == kInvalidFile) {
             return makeJsonRpcResult(idVal, "[]");
@@ -1513,10 +3465,12 @@ private:
                 lspKind = 23; // Struct
                 const NodeId targetNode = doc.ast.c[decl];
                 const NodeId traitNode = doc.ast.d[decl];
-                const std::string targetName = (targetNode != kInvalidNode && doc.ast.names[targetNode] != kInvalidSym)
+                const std::string targetName = (targetNode != kInvalidNode && targetNode < doc.ast.names.size()
+                                                && doc.ast.names[targetNode] != kInvalidSym)
                     ? std::string(doc.strings.view(doc.ast.names[targetNode]))
                     : std::string("type");
-                if (traitNode != kInvalidNode && doc.ast.names[traitNode] != kInvalidSym) {
+                if (traitNode != kInvalidNode && traitNode < doc.ast.names.size()
+                    && doc.ast.names[traitNode] != kInvalidSym) {
                     name = "impl " + std::string(doc.strings.view(doc.ast.names[traitNode])) + " for " + targetName;
                 } else {
                     name = "impl " + targetName;
@@ -1608,6 +3562,494 @@ private:
         return bestFn.has_value() ? bestFn : bestLam;
     }
 
+    std::optional<Span> findEnclosingBodyByName(const AnalyzedDoc& doc, std::string_view fnName,
+                                                std::string_view implTarget, uint32_t approxOffset) const
+    {
+        if (doc.targetFileId == kInvalidFile || fnName.empty()) {
+            return std::nullopt;
+        }
+        std::optional<Span> best;
+        uint64_t bestDist = std::numeric_limits<uint64_t>::max();
+        for (NodeId nid = 1U; nid < doc.ast.kinds.size(); ++nid) {
+            const NodeKind k = doc.ast.kinds[nid];
+            const Span sp = doc.ast.spans[nid];
+            if (sp.file != doc.targetFileId || sp.length == 0U) {
+                continue;
+            }
+            if (k == NodeKind::ImplDecl && !implTarget.empty()) {
+                const NodeId targetNode = doc.ast.c[nid];
+                if (targetNode == kInvalidNode || targetNode >= doc.ast.kinds.size()
+                    || doc.ast.names[targetNode] == kInvalidSym) {
+                    continue;
+                }
+                if (!typeNamesMatch(doc.strings.view(doc.ast.names[targetNode]), implTarget)) {
+                    continue;
+                }
+                const uint32_t ms = doc.ast.a[nid];
+                const uint32_t mc = doc.ast.b[nid];
+                for (uint32_t i = 0; i < mc; ++i) {
+                    const uint64_t idx = static_cast<uint64_t>(ms) + static_cast<uint64_t>(i);
+                    if (idx >= doc.ast.listPool.size()) {
+                        break;
+                    }
+                    const NodeId fnNode = doc.ast.listPool[static_cast<size_t>(idx)];
+                    if (fnNode < doc.ast.kinds.size() && doc.ast.kinds[fnNode] == NodeKind::FnDecl
+                        && doc.ast.names[fnNode] != kInvalidSym && doc.strings.view(doc.ast.names[fnNode]) == fnName) {
+                        const Span msp = doc.ast.spans[fnNode];
+                        const uint64_t dist =
+                            (msp.offset >= approxOffset) ? (msp.offset - approxOffset) : (approxOffset - msp.offset);
+                        if (dist < bestDist) {
+                            bestDist = dist;
+                            best = msp;
+                        }
+                    }
+                }
+                continue;
+            }
+            if (k == NodeKind::FnDecl && implTarget.empty() && doc.ast.names[nid] != kInvalidSym
+                && doc.strings.view(doc.ast.names[nid]) == fnName) {
+                const uint64_t dist =
+                    (sp.offset >= approxOffset) ? (sp.offset - approxOffset) : (approxOffset - sp.offset);
+                if (dist < bestDist) {
+                    bestDist = dist;
+                    best = sp;
+                }
+            } else if (k == NodeKind::TestDecl && fnName.starts_with("test")) {
+                std::string rawName;
+                if (doc.ast.names[nid] != kInvalidSym) {
+                    if (!unquoteStringLit(doc.strings.view(doc.ast.names[nid]), rawName)) {
+                        rawName = std::string(doc.strings.view(doc.ast.names[nid]));
+                    }
+                }
+                const std::string fullTest = "test \"" + rawName + "\"";
+                if (fnName == fullTest || fnName == "test") {
+                    const uint64_t dist =
+                        (sp.offset >= approxOffset) ? (sp.offset - approxOffset) : (approxOffset - sp.offset);
+                    if (dist < bestDist) {
+                        bestDist = dist;
+                        best = sp;
+                    }
+                }
+            }
+        }
+        return best;
+    }
+
+    template<typename AddFn>
+    void addImplMethodsForType(const AnalyzedDoc& doc, std::string_view typeName, std::optional<uint32_t> ownerModId,
+                               AddFn&& addItem) const
+    {
+        if (typeName.empty()) {
+            return;
+        }
+        constexpr uint32_t kUnknownMod = std::numeric_limits<uint32_t>::max();
+        auto moduleIdForFile = [&](FileId fid) -> uint32_t {
+            for (uint32_t mid = 0; mid < doc.program.modules.size(); ++mid) {
+                if (doc.program.modules[mid].fileId == fid) {
+                    return mid;
+                }
+            }
+            return kUnknownMod;
+        };
+
+        auto isTraitVisible = [&](NodeId traitNode) -> bool {
+            if (!doc.hasSema || traitNode == kInvalidNode || traitNode >= doc.ast.names.size()
+                || doc.ast.names[traitNode] == kInvalidSym) {
+                return true;
+            }
+            const std::string_view rawTrait = doc.strings.view(doc.ast.names[traitNode]);
+            const size_t dotPos = rawTrait.rfind('.');
+            const std::string_view traitTail =
+                (dotPos == std::string_view::npos) ? rawTrait : rawTrait.substr(dotPos + 1U);
+            bool sawMatch = false;
+            for (const auto& tr : doc.sema.traits) {
+                if (tr.nameStr != traitTail) {
+                    continue;
+                }
+                sawMatch = true;
+                if (tr.isPub || tr.moduleId == doc.targetModuleId) {
+                    return true;
+                }
+            }
+            return !sawMatch;
+        };
+
+        for (NodeId nid = 1U; nid < doc.ast.kinds.size(); ++nid) {
+            if (doc.ast.kinds[nid] != NodeKind::ImplDecl) {
+                continue;
+            }
+            const NodeId targetNode = doc.ast.c[nid];
+            if (targetNode == kInvalidNode || targetNode >= doc.ast.kinds.size()) {
+                continue;
+            }
+            std::string_view implTargetName;
+            if (doc.ast.kinds[targetNode] == NodeKind::TypePath && doc.ast.names[targetNode] != kInvalidSym) {
+                implTargetName = doc.strings.view(doc.ast.names[targetNode]);
+            } else {
+                continue;
+            }
+            if (!typeNamesMatch(implTargetName, typeName)) {
+                continue;
+            }
+            const NodeId traitNode = doc.ast.d[nid];
+            const bool isTraitImpl = (traitNode != kInvalidNode);
+            const uint32_t implModId = moduleIdForFile(doc.ast.spans[nid].file);
+            const bool sameModule = !doc.hasSema || (implModId != kUnknownMod && implModId == doc.targetModuleId);
+
+            if (doc.hasSema && ownerModId.has_value() && implModId != kUnknownMod && !isTraitImpl
+                && implModId != *ownerModId && implModId != doc.targetModuleId) {
+                continue;
+            }
+            if (isTraitImpl && !isTraitVisible(traitNode)) {
+                continue;
+            }
+
+            const uint32_t ms = doc.ast.a[nid];
+            const uint32_t mc = doc.ast.b[nid];
+            for (uint32_t i = 0; i < mc; ++i) {
+                const uint64_t idx = static_cast<uint64_t>(ms) + static_cast<uint64_t>(i);
+                if (idx >= doc.ast.listPool.size()) {
+                    break;
+                }
+                const NodeId fnNode = doc.ast.listPool[static_cast<size_t>(idx)];
+                if (fnNode >= doc.ast.kinds.size() || doc.ast.kinds[fnNode] != NodeKind::FnDecl
+                    || doc.ast.names[fnNode] == kInvalidSym) {
+                    continue;
+                }
+                const bool isPub = (doc.ast.flags[fnNode] & kFlagPub) != 0U;
+                if (!sameModule && !isTraitImpl && !isPub) {
+                    continue;
+                }
+                const std::string_view mName = doc.strings.view(doc.ast.names[fnNode]);
+                std::string sig;
+                if (doc.hasSema && fnNode < doc.sema.nodeTargetKinds.size()
+                    && doc.sema.nodeTargetKinds[fnNode] == TargetKind::Fn) {
+                    const uint32_t fnIdx = doc.sema.nodeTargets[fnNode];
+                    if (fnIdx < doc.sema.fns.size()) {
+                        sig = formatFnSig(doc.sema.fns[fnIdx], doc.sema, doc.strings);
+                    }
+                }
+                if (sig.empty()) {
+                    sig = formatAstFnSig(doc.ast, doc.strings, fnNode);
+                }
+                addItem(std::string(mName), 2 /* Method */, std::move(sig));
+            }
+        }
+    }
+
+    template<typename AddFn>
+    void addAstStructOrTableOrEnumMembers(const AnalyzedDoc& doc, std::string_view typeName, bool isValueReceiver,
+                                          std::optional<FileId> allowedFileId, bool requirePub, AddFn&& addItem) const
+    {
+        if (typeName.empty()) {
+            return;
+        }
+        for (NodeId nid = 1U; nid < doc.ast.kinds.size(); ++nid) {
+            const NodeKind dk = doc.ast.kinds[nid];
+            if (dk != NodeKind::StructDecl && dk != NodeKind::TableDecl && dk != NodeKind::EnumDecl) {
+                continue;
+            }
+            if (allowedFileId.has_value() && doc.ast.spans[nid].file != *allowedFileId) {
+                continue;
+            }
+            if (requirePub && (doc.ast.flags[nid] & kFlagPub) == 0U) {
+                continue;
+            }
+            if (doc.ast.names[nid] == kInvalidSym) {
+                continue;
+            }
+            const std::string_view declName = doc.strings.view(doc.ast.names[nid]);
+            if (!typeNamesMatch(declName, typeName)) {
+                continue;
+            }
+            const uint32_t cs = doc.ast.a[nid];
+            const uint32_t cc = doc.ast.b[nid];
+            if (dk == NodeKind::StructDecl && isValueReceiver) {
+                for (uint32_t i = 0; i < cc; ++i) {
+                    const uint64_t idx = static_cast<uint64_t>(cs) + static_cast<uint64_t>(i);
+                    if (idx >= doc.ast.listPool.size()) {
+                        break;
+                    }
+                    const NodeId fd = doc.ast.listPool[static_cast<size_t>(idx)];
+                    if (fd < doc.ast.kinds.size() && doc.ast.kinds[fd] == NodeKind::FieldDecl
+                        && doc.ast.names[fd] != kInvalidSym) {
+                        addItem(std::string(doc.strings.view(doc.ast.names[fd])), 5 /* Field */,
+                                formatAstType(doc.ast, doc.strings, doc.ast.a[fd]));
+                    }
+                }
+            } else if (dk == NodeKind::TableDecl) {
+                if (isValueReceiver) {
+                    addItem("col", 5 /* Field */, "table columns");
+                } else {
+                    addItem("new", 2 /* Method */, "fn new(cap: usize) -> " + std::string(declName));
+                }
+            } else if (dk == NodeKind::EnumDecl && !isValueReceiver) {
+                for (uint32_t i = 0; i < cc; ++i) {
+                    const uint64_t idx = static_cast<uint64_t>(cs) + static_cast<uint64_t>(i);
+                    if (idx >= doc.ast.listPool.size()) {
+                        break;
+                    }
+                    const NodeId vn = doc.ast.listPool[static_cast<size_t>(idx)];
+                    if (vn < doc.ast.kinds.size() && doc.ast.kinds[vn] == NodeKind::Variant
+                        && doc.ast.names[vn] != kInvalidSym) {
+                        addItem(std::string(doc.strings.view(doc.ast.names[vn])), 20 /* EnumMember */,
+                                std::string(declName));
+                    }
+                }
+            }
+        }
+    }
+
+    template<typename AddFn>
+    void addMembersForSemaType(const AnalyzedDoc& doc, TypeId tid, bool isValueReceiver, AddFn&& addItem) const
+    {
+        if (tid == kErrorType) {
+            return;
+        }
+        auto addSpan = [&](std::span<const BuiltinMember> list) {
+            for (const auto& m : list) {
+                addItem(std::string(m.name), m.kind, std::string(m.detail));
+            }
+        };
+        const TypeKind tk = doc.sema.types.kindOf(tid);
+        if (isValueReceiver) {
+            // Stria supports dot projection on struct fields, table `.col`, table rows, and SIMD lanes.
+            switch (tk) {
+            case TypeKind::Struct: {
+                const auto& si = doc.sema.types.structInfo(tid);
+                for (const auto& f : si.fields) {
+                    addItem(std::string(doc.strings.view(f.name)), 5 /* Field */,
+                            doc.sema.types.format(f.type, doc.strings));
+                }
+                break;
+            }
+            case TypeKind::Table:
+                addItem("col", 5 /* Field */, "table columns");
+                break;
+            case TypeKind::TableRow: {
+                const TypeId tblTy = doc.sema.types.tableRowTarget(tid);
+                if (tblTy != kErrorType && doc.sema.types.kindOf(tblTy) == TypeKind::Table) {
+                    for (const auto& col : doc.sema.types.tableInfo(tblTy).cols) {
+                        addItem(std::string(doc.strings.view(col.name)), 5 /* Field */,
+                                doc.sema.types.format(col.type, doc.strings));
+                    }
+                }
+                break;
+            }
+            case TypeKind::SimdVec: {
+                const auto& sv = doc.sema.types.simdVecInfo(tid);
+                const std::string elemStr = doc.sema.types.format(sv.elem, doc.strings);
+                if (sv.lanes <= 4U) {
+                    static constexpr const char* kLanes[] = {"x", "y", "z", "w"};
+                    for (uint32_t li = 0; li < sv.lanes; ++li) {
+                        addItem(kLanes[li], 5 /* Field */, elemStr);
+                    }
+                }
+                break;
+            }
+            default:
+                break;
+            }
+            return;
+        }
+
+        switch (tk) {
+        case TypeKind::Struct: {
+            const auto& si = doc.sema.types.structInfo(tid);
+            const std::string_view sname = doc.strings.view(si.name);
+            if (si.isLinear) {
+                addItem("unpack", 2 /* Method */, "fn unpack(move v: " + std::string(sname) + ")");
+            }
+            addImplMethodsForType(doc, sname, si.moduleId, addItem);
+            break;
+        }
+        case TypeKind::Table: {
+            const auto& ti = doc.sema.types.tableInfo(tid);
+            const std::string_view tname = doc.strings.view(ti.name);
+            addItem("new", 2 /* Method */, "fn new(cap: usize) -> " + std::string(tname));
+            addImplMethodsForType(doc, tname, ti.moduleId, addItem);
+            break;
+        }
+        case TypeKind::Enum: {
+            const auto& ei = doc.sema.types.enumInfo(tid);
+            const std::string_view ename = doc.strings.view(ei.name);
+            for (const auto& v : ei.variants) {
+                std::string detail = std::string(ename) + "." + std::string(doc.strings.view(v.name));
+                if (!v.payloads.empty()) {
+                    detail.push_back('(');
+                    for (size_t pi = 0; pi < v.payloads.size(); ++pi) {
+                        if (pi > 0U) {
+                            detail += ", ";
+                        }
+                        detail += doc.sema.types.format(v.payloads[pi], doc.strings);
+                    }
+                    detail.push_back(')');
+                }
+                addItem(std::string(doc.strings.view(v.name)), 20 /* EnumMember */, std::move(detail));
+            }
+            addImplMethodsForType(doc, ename, ei.moduleId, addItem);
+            break;
+        }
+        case TypeKind::Distinct: {
+            const auto& di = doc.sema.types.distinctInfo(tid);
+            const std::string_view dname = doc.strings.view(di.name);
+            const std::string underlying = doc.sema.types.format(di.underlying, doc.strings);
+            addItem("new", 2 /* Method */, "fn new(v: " + underlying + ") -> " + std::string(dname));
+            addItem("raw", 2 /* Method */, "fn raw(v: " + std::string(dname) + ") -> " + underlying);
+            addImplMethodsForType(doc, dname, di.moduleId, addItem);
+            break;
+        }
+        case TypeKind::Vec:
+            addSpan(kVecAllMethods);
+            addImplMethodsForType(doc, "Vec", std::nullopt, addItem);
+            break;
+        case TypeKind::TempVec:
+            addSpan(kTempVecAllMethods);
+            break;
+        case TypeKind::String:
+            addSpan(kStringAllMethods);
+            addImplMethodsForType(doc, "String", std::nullopt, addItem);
+            break;
+        case TypeKind::TempStr:
+            addSpan(kTempStrAllMethods);
+            break;
+        case TypeKind::Str:
+            addImplMethodsForType(doc, "Str", std::nullopt, addItem);
+            break;
+        case TypeKind::BumpArena:
+            addSpan(kBumpArenaAllMethods);
+            break;
+        case TypeKind::Atomic:
+            addSpan(kAtomicAllMethods);
+            break;
+        case TypeKind::WeakLock:
+            addSpan(kWeakLockMethods);
+            break;
+        case TypeKind::Option:
+            addSpan(kOptionMembers);
+            addImplMethodsForType(doc, "Option", std::nullopt, addItem);
+            break;
+        case TypeKind::ScopeHandle:
+            addSpan(kScopeMethods);
+            break;
+        case TypeKind::Task:
+            addSpan(kTaskMethods);
+            break;
+        case TypeKind::ErrorTrace:
+            addSpan(kErrorTraceMethods);
+            break;
+        case TypeKind::CPtr:
+            addSpan(kCPtrAllMethods);
+            break;
+        case TypeKind::Id:
+            addSpan(kIdMembers);
+            break;
+        case TypeKind::SimdVec: {
+            const auto& sv = doc.sema.types.simdVecInfo(tid);
+            const std::string elemStr = doc.sema.types.format(sv.elem, doc.strings);
+            addItem("new", 2 /* Method */, "fn new(...) -> Self");
+            addItem("splat", 2 /* Method */, "fn splat(v: " + elemStr + ") -> Self");
+            addItem("load", 2 /* Method */, "fn load(src: view [" + elemStr + "], off: usize) -> Self");
+            addItem("store", 2 /* Method */, "fn store(v: Self, inout dst: view mut [" + elemStr + "], off: usize)");
+            break;
+        }
+        default: {
+            const std::string formatted = doc.sema.types.format(tid, doc.strings);
+            addSpan(builtinNamespaceMembers(formatted));
+            addImplMethodsForType(doc, formatted, std::nullopt, addItem);
+            break;
+        }
+        }
+    }
+
+    template<typename AddFn>
+    void addMembersForLexTypeText(const AnalyzedDoc* refDoc, std::string_view rawTypeText, AddFn&& addItem) const
+    {
+        if (rawTypeText.empty()) {
+            return;
+        }
+        const std::string_view baseTy = stripGenericSuffix(rawTypeText);
+        std::string_view simdElem;
+        if (const uint32_t lanes = simdLaneCountForName(baseTy, simdElem); lanes > 0U && lanes <= 4U) {
+            static constexpr const char* kLanes[] = {"x", "y", "z", "w"};
+            for (uint32_t li = 0; li < lanes; ++li) {
+                addItem(kLanes[li], 5 /* Field */, std::string(simdElem));
+            }
+            return;
+        }
+        if (refDoc == nullptr) {
+            return;
+        }
+        if (refDoc->hasSema) {
+            const size_t dotPos = baseTy.find('.');
+            if (dotPos != std::string_view::npos && refDoc->targetModuleId < refDoc->program.modules.size()) {
+                const std::string_view modAlias = baseTy.substr(0, dotPos);
+                const std::string_view typeTail = baseTy.substr(dotPos + 1U);
+                const auto& curMod = refDoc->program.modules[refDoc->targetModuleId];
+                for (const auto& imp : curMod.imports) {
+                    if (refDoc->strings.view(imp.alias) == modAlias) {
+                        const uint32_t tgtMod = imp.targetModuleId;
+                        for (TypeId tid : refDoc->sema.types.allStructTypes()) {
+                            const auto& si = refDoc->sema.types.structInfo(tid);
+                            if (si.moduleId == tgtMod && !si.isGenericInst
+                                && refDoc->strings.view(si.name) == typeTail) {
+                                addMembersForSemaType(*refDoc, tid, /*isValueReceiver=*/true, addItem);
+                                return;
+                            }
+                        }
+                        for (TypeId tid : refDoc->sema.types.allTableTypes()) {
+                            const auto& ti = refDoc->sema.types.tableInfo(tid);
+                            if (ti.moduleId == tgtMod && refDoc->strings.view(ti.name) == typeTail) {
+                                addMembersForSemaType(*refDoc, tid, /*isValueReceiver=*/true, addItem);
+                                return;
+                            }
+                        }
+                        for (const auto& ta : refDoc->sema.typeAliases) {
+                            if (ta.moduleId == tgtMod && refDoc->strings.view(ta.name) == typeTail
+                                && ta.target != kErrorType) {
+                                addMembersForSemaType(*refDoc, ta.target, /*isValueReceiver=*/true, addItem);
+                                return;
+                            }
+                        }
+                        if (tgtMod < refDoc->program.modules.size()) {
+                            const FileId tgtFile = refDoc->program.modules[tgtMod].fileId;
+                            const bool needPub = (tgtMod != refDoc->targetModuleId);
+                            addAstStructOrTableOrEnumMembers(*refDoc, typeTail, /*isValueReceiver=*/true, tgtFile,
+                                                             needPub, addItem);
+                        }
+                        return;
+                    }
+                }
+            }
+            for (TypeId tid : refDoc->sema.types.allStructTypes()) {
+                const auto& si = refDoc->sema.types.structInfo(tid);
+                if (si.moduleId == refDoc->targetModuleId && !si.isGenericInst
+                    && refDoc->strings.view(si.name) == baseTy) {
+                    addMembersForSemaType(*refDoc, tid, /*isValueReceiver=*/true, addItem);
+                    return;
+                }
+            }
+            for (TypeId tid : refDoc->sema.types.allTableTypes()) {
+                const auto& ti = refDoc->sema.types.tableInfo(tid);
+                if (ti.moduleId == refDoc->targetModuleId && refDoc->strings.view(ti.name) == baseTy) {
+                    addMembersForSemaType(*refDoc, tid, /*isValueReceiver=*/true, addItem);
+                    return;
+                }
+            }
+            for (const auto& ta : refDoc->sema.typeAliases) {
+                if (ta.moduleId == refDoc->targetModuleId && refDoc->strings.view(ta.name) == baseTy
+                    && ta.target != kErrorType) {
+                    addMembersForSemaType(*refDoc, ta.target, /*isValueReceiver=*/true, addItem);
+                    return;
+                }
+            }
+        }
+        const std::optional<FileId> curFile =
+            (refDoc->targetFileId != kInvalidFile) ? std::optional<FileId>(refDoc->targetFileId) : std::nullopt;
+        addAstStructOrTableOrEnumMembers(*refDoc, baseTy, /*isValueReceiver=*/true, curFile, /*requirePub=*/false,
+                                         addItem);
+    }
+
     std::string handleCompletion(const JsonValue* idVal, const JsonValue& params)
     {
         std::string uri;
@@ -1621,7 +4063,57 @@ private:
             return makeJsonRpcError(idVal, -32602, "Invalid params: invalid file URI");
         }
 
-        const AnalyzedDoc doc = analyzeUri(uri, *targetPath);
+        std::string currentText;
+        const bool hasText = loadTextForUri(uri, currentText);
+        const uint64_t contentHash = hasText ? hashContent(currentText) : 0ULL;
+
+        std::shared_ptr<const AnalyzedDoc> curDoc;
+        bool cacheHit = false;
+        if (const auto cit = m_docCache.find(uri); cit != m_docCache.end()) {
+            if (cit->second.doc && cit->second.contentHash == contentHash && cit->second.overlayGen == m_overlayGen) {
+                curDoc = cit->second.doc;
+                cacheHit = true;
+            }
+        }
+        if (!cacheHit) {
+            if (!isSlowOrLargeUri(uri, currentText)) {
+                curDoc = getOrAnalyzeDoc(uri, *targetPath, /*forceRefresh=*/false);
+            }
+        }
+
+        std::shared_ptr<const AnalyzedDoc> lastGoodDoc;
+        if (const auto lgit = m_lastGoodDocs.find(uri); lgit != m_lastGoodDocs.end()) {
+            lastGoodDoc = lgit->second;
+        }
+
+        // Select the richest semantic document for module and type lookups.
+        const AnalyzedDoc* semaDoc = nullptr;
+        if (curDoc && curDoc->hasSema && !curDoc->diags.hasErrors()) {
+            semaDoc = curDoc.get();
+        } else if (lastGoodDoc && lastGoodDoc->hasSema) {
+            semaDoc = lastGoodDoc.get();
+        } else if (curDoc && curDoc->hasSema) {
+            semaDoc = curDoc.get();
+        }
+        const AnalyzedDoc* astDoc = (semaDoc != nullptr) ? semaDoc : curDoc.get();
+
+        // Compute the cursor offset directly on the current buffer text.
+        uint32_t offset = 0;
+        if (hasText) {
+            offset = positionToOffsetInText(currentText, line0, char0);
+        } else if (curDoc && curDoc->targetFileId != kInvalidFile
+                   && curDoc->targetFileId <= curDoc->sources.fileCount()) {
+            const auto& sf = curDoc->sources.file(curDoc->targetFileId);
+            currentText = sf.content;
+            offset = positionToOffset(sf, line0, char0);
+        }
+
+        const CompletionCursorContext cursorCtx = extractCompletionContext(currentText, offset);
+        if (cursorCtx.inCommentOrString) {
+            return makeJsonRpcResult(idVal, R"({"isIncomplete":false,"items":[]})");
+        }
+        const std::string& prefix = cursorCtx.prefix;
+        const LexScopeResult lexScope = scanLexicalScope(currentText, cursorCtx.offset, cursorCtx.prefixStart);
 
         struct CompletionCandidate
         {
@@ -1631,28 +4123,6 @@ private:
         };
         std::vector<CompletionCandidate> items;
         std::unordered_set<std::string> seen;
-
-        std::string prefix;
-        std::string dotBase;
-        uint32_t offset = 0;
-
-        if (doc.targetFileId != kInvalidFile && doc.targetFileId <= doc.sources.fileCount()) {
-            const auto& sf = doc.sources.file(doc.targetFileId);
-            offset = positionToOffset(sf, line0, char0);
-            uint32_t pStart = offset;
-            while (pStart > 0U && isIdentChar(sf.content[pStart - 1U])) {
-                --pStart;
-            }
-            prefix = sf.content.substr(pStart, offset - pStart);
-            if (pStart > 0U && sf.content[pStart - 1U] == '.') {
-                uint32_t bEnd = pStart - 1U;
-                uint32_t bStart = bEnd;
-                while (bStart > 0U && isIdentChar(sf.content[bStart - 1U])) {
-                    --bStart;
-                }
-                dotBase = sf.content.substr(bStart, bEnd - bStart);
-            }
-        }
 
         auto addItem = [&](std::string label, int kind, std::string detail = {}) {
             if (label.empty()) {
@@ -1667,182 +4137,620 @@ private:
             items.push_back(CompletionCandidate{std::move(label), kind, std::move(detail)});
         };
 
-        if (!dotBase.empty()) {
-            // 1. Imported module alias members (`alias.<item>`).
-            if (doc.hasSema && doc.targetModuleId < doc.program.modules.size()) {
-                const auto& curMod = doc.program.modules[doc.targetModuleId];
-                for (const auto& imp : curMod.imports) {
-                    if (doc.strings.view(imp.alias) == dotBase) {
-                        const uint32_t tgtMod = imp.targetModuleId;
-                        for (const auto& fn : doc.sema.fns) {
-                            if (fn.moduleId == tgtMod && fn.isPub && !fn.isGenericInst && !fn.isImplMethod) {
-                                addItem(std::string(doc.strings.view(fn.name)), 3,
-                                        formatFnSig(fn, doc.sema, doc.strings));
-                            }
+        auto addBuiltinList = [&](std::span<const BuiltinMember> list) {
+            for (const auto& m : list) {
+                addItem(std::string(m.name), m.kind, std::string(m.detail));
+            }
+        };
+
+        auto findLexLocal = [&](std::string_view varName) -> const LexLocal* {
+            for (const auto& loc : lexScope.locals) {
+                if (loc.name == varName) {
+                    return &loc;
+                }
+            }
+            return nullptr;
+        };
+
+        std::unordered_set<uint32_t> curDocCatchLocals;
+        if (curDoc && curDoc->hasSema) {
+            for (const auto& ci : curDoc->sema.catches) {
+                if (ci.errLocalId != 0U) {
+                    curDocCatchLocals.insert(ci.errLocalId);
+                }
+                if (ci.traceLocalId != 0U) {
+                    curDocCatchLocals.insert(ci.traceLocalId);
+                }
+            }
+        }
+
+        // Resolve a local variable's Sema TypeId from `curDoc` or from `lastGoodDoc` when in lexical scope.
+        auto lookupSemaLocalType = [&](std::string_view varName, const AnalyzedDoc*& outDoc) -> TypeId {
+            if (curDoc && curDoc->hasSema) {
+                const auto enc = findEnclosingBodySpan(*curDoc, cursorCtx.offset);
+                if (enc.has_value()) {
+                    const uint32_t bodyStart = enc->offset;
+                    const uint32_t bodyEnd = enc->offset + enc->length;
+                    TypeId found = kErrorType;
+                    for (size_t li = 1U; li < curDoc->sema.locals.size(); ++li) {
+                        const auto& loc = curDoc->sema.locals[li];
+                        if (curDocCatchLocals.contains(static_cast<uint32_t>(li))
+                            && cursorCtx.offset > loc.span.offset + loc.span.length) {
+                            continue;
                         }
-                        for (const auto& ci : doc.sema.consts) {
-                            if (ci.moduleId == tgtMod && ci.isPub) {
-                                addItem(std::string(doc.strings.view(ci.name)), 21,
-                                        doc.sema.types.format(ci.type, doc.strings));
-                            }
-                        }
-                        for (TypeId tid : doc.sema.types.allStructTypes()) {
-                            const auto& si = doc.sema.types.structInfo(tid);
-                            if (si.moduleId == tgtMod && si.isPub && !si.isGenericInst) {
-                                addItem(std::string(doc.strings.view(si.name)), 22, "struct");
-                            }
-                        }
-                        for (TypeId tid : doc.sema.types.allEnumTypes()) {
-                            const auto& ei = doc.sema.types.enumInfo(tid);
-                            if (ei.moduleId == tgtMod && ei.isPub && !ei.isGenericInst) {
-                                addItem(std::string(doc.strings.view(ei.name)), 13, "enum");
-                            }
-                        }
-                        for (TypeId tid : doc.sema.types.allTableTypes()) {
-                            const auto& ti = doc.sema.types.tableInfo(tid);
-                            if (ti.moduleId == tgtMod && ti.isPub) {
-                                addItem(std::string(doc.strings.view(ti.name)), 22, "table");
-                            }
+                        if (loc.span.file == curDoc->targetFileId && loc.span.offset >= bodyStart
+                            && loc.span.offset <= bodyEnd && loc.span.offset < cursorCtx.prefixStart
+                            && loc.span.offset < lexScope.pendingLetStartOffset
+                            && !isOffsetInClosedBraceRange(loc.span.offset, lexScope.closedBraceRanges)
+                            && curDoc->strings.view(loc.name) == varName && loc.type != kErrorType) {
+                            found = loc.type;
                         }
                     }
-                }
-                // 2. Local variable of struct/table type (`v.<field>`).
-                const auto enclosingBody = findEnclosingBodySpan(doc, offset);
-                if (enclosingBody.has_value()) {
-                    const uint32_t bodyStart = enclosingBody->offset;
-                    const uint32_t bodyEnd = enclosingBody->offset + enclosingBody->length;
-                    for (size_t li = 1U; li < doc.sema.locals.size(); ++li) {
-                        const auto& loc = doc.sema.locals[li];
-                        if (loc.span.file == doc.targetFileId && loc.span.offset >= bodyStart
-                            && loc.span.offset <= bodyEnd && loc.span.offset <= offset
-                            && doc.strings.view(loc.name) == dotBase && loc.type != kErrorType) {
-                            if (doc.sema.types.kindOf(loc.type) == TypeKind::Struct) {
-                                for (const auto& f : doc.sema.types.structInfo(loc.type).fields) {
-                                    addItem(std::string(doc.strings.view(f.name)), 5,
-                                            doc.sema.types.format(f.type, doc.strings));
-                                }
-                            } else if (doc.sema.types.kindOf(loc.type) == TypeKind::Table) {
-                                for (const auto& col : doc.sema.types.tableInfo(loc.type).cols) {
-                                    addItem(std::string(doc.strings.view(col.name)), 5,
-                                            doc.sema.types.format(col.type, doc.strings));
-                                }
-                            }
-                        }
+                    if (found != kErrorType) {
+                        outDoc = curDoc.get();
+                        return found;
                     }
                 }
             }
-            if (dotBase == "io") {
-                addItem("println", 3, "builtin");
-                addItem("print", 3, "builtin");
+            const LexLocal* lexMatch = findLexLocal(varName);
+            if (lexMatch != nullptr && lastGoodDoc && lastGoodDoc->hasSema && lexScope.inFunction
+                && !lexScope.enclosingFnName.empty()) {
+                const auto enc = findEnclosingBodyByName(*lastGoodDoc, lexScope.enclosingFnName,
+                                                         lexScope.enclosingImplTarget, cursorCtx.offset);
+                if (enc.has_value()) {
+                    const uint32_t bodyStart = enc->offset;
+                    const uint32_t bodyEnd = enc->offset + enc->length;
+                    const uint32_t lexRelOff = (lexMatch->nameEndOffset >= lexScope.enclosingFnStartOffset)
+                        ? (lexMatch->nameEndOffset - lexScope.enclosingFnStartOffset)
+                        : 0U;
+                    TypeId bestTy = kErrorType;
+                    bool bestParamMatch = false;
+                    uint64_t bestDist = std::numeric_limits<uint64_t>::max();
+                    for (size_t li = 1U; li < lastGoodDoc->sema.locals.size(); ++li) {
+                        const auto& loc = lastGoodDoc->sema.locals[li];
+                        if (loc.span.file == lastGoodDoc->targetFileId && loc.span.offset >= bodyStart
+                            && loc.span.offset <= bodyEnd && lastGoodDoc->strings.view(loc.name) == varName
+                            && loc.type != kErrorType) {
+                            const bool paramMatch = (loc.isParam == lexMatch->isParam);
+                            const uint32_t locRelOff = loc.span.offset - bodyStart;
+                            const uint64_t dist =
+                                (locRelOff >= lexRelOff) ? (locRelOff - lexRelOff) : (lexRelOff - locRelOff);
+                            if (bestTy == kErrorType || (paramMatch && !bestParamMatch)
+                                || (paramMatch == bestParamMatch && dist < bestDist)) {
+                                bestTy = loc.type;
+                                bestParamMatch = paramMatch;
+                                bestDist = dist;
+                            }
+                        }
+                    }
+                    if (bestTy != kErrorType) {
+                        outDoc = lastGoodDoc.get();
+                        return bestTy;
+                    }
+                }
             }
-        } else {
-            // In-scope locals defined before cursor in the enclosing function, test, or lambda.
-            if (doc.hasSema) {
-                const auto enclosingBody = findEnclosingBodySpan(doc, offset);
-                if (enclosingBody.has_value()) {
-                    const uint32_t bodyStart = enclosingBody->offset;
-                    const uint32_t bodyEnd = enclosingBody->offset + enclosingBody->length;
-                    for (size_t li = 1U; li < doc.sema.locals.size(); ++li) {
-                        const auto& loc = doc.sema.locals[li];
-                        if (loc.span.file == doc.targetFileId && loc.span.offset >= bodyStart
-                            && loc.span.offset <= bodyEnd && loc.span.offset <= offset && loc.name != kInvalidSym) {
-                            addItem(std::string(doc.strings.view(loc.name)), 6,
-                                    doc.sema.types.format(loc.type, doc.strings));
-                        }
-                    }
+            return kErrorType;
+        };
+
+        auto lookupLexLocalTypeText = [&](std::string_view varName) -> std::string_view {
+            if (const LexLocal* loc = findLexLocal(varName); loc != nullptr) {
+                return loc->typeText;
+            }
+            return {};
+        };
+
+        auto findModuleConstType = [&](std::string_view name, const AnalyzedDoc*& outDoc) -> TypeId {
+            if (semaDoc == nullptr) {
+                return kErrorType;
+            }
+            for (const auto& ci : semaDoc->sema.consts) {
+                if (ci.moduleId == semaDoc->targetModuleId && ci.name != kInvalidSym
+                    && semaDoc->strings.view(ci.name) == name && ci.type != kErrorType) {
+                    outDoc = semaDoc;
+                    return ci.type;
                 }
-                // Current module items from sema.
-                if (doc.targetModuleId < doc.program.modules.size()) {
-                    const auto& curMod = doc.program.modules[doc.targetModuleId];
-                    for (const auto& imp : curMod.imports) {
-                        if (imp.alias != kInvalidSym && imp.targetModuleId < doc.program.modules.size()) {
-                            addItem(std::string(doc.strings.view(imp.alias)), 9,
-                                    "module " + doc.program.modules[imp.targetModuleId].pathStr);
-                        }
-                    }
-                    for (const auto& fn : doc.sema.fns) {
-                        if (fn.moduleId == doc.targetModuleId && !fn.isGenericInst && !fn.isImplMethod
-                            && fn.name != kInvalidSym) {
-                            addItem(std::string(doc.strings.view(fn.name)), 3, formatFnSig(fn, doc.sema, doc.strings));
-                        }
-                    }
-                    for (const auto& ci : doc.sema.consts) {
-                        if (ci.moduleId == doc.targetModuleId && ci.name != kInvalidSym) {
-                            addItem(std::string(doc.strings.view(ci.name)), 21,
-                                    doc.sema.types.format(ci.type, doc.strings));
-                        }
-                    }
-                    for (TypeId tid : doc.sema.types.allStructTypes()) {
-                        const auto& si = doc.sema.types.structInfo(tid);
-                        if (si.moduleId == doc.targetModuleId && !si.isGenericInst && si.name != kInvalidSym) {
-                            addItem(std::string(doc.strings.view(si.name)), 22, "struct");
-                        }
-                    }
-                    for (TypeId tid : doc.sema.types.allEnumTypes()) {
-                        const auto& ei = doc.sema.types.enumInfo(tid);
-                        if (ei.moduleId == doc.targetModuleId && !ei.isGenericInst && ei.name != kInvalidSym) {
-                            addItem(std::string(doc.strings.view(ei.name)), 13, "enum");
-                        }
-                    }
-                    for (TypeId tid : doc.sema.types.allTableTypes()) {
-                        const auto& ti = doc.sema.types.tableInfo(tid);
-                        if (ti.moduleId == doc.targetModuleId && ti.name != kInvalidSym) {
-                            addItem(std::string(doc.strings.view(ti.name)), 22, "table");
-                        }
-                    }
-                    for (const auto& cap : doc.sema.caps) {
-                        if (cap.isBuiltin || cap.moduleId == doc.targetModuleId) {
-                            addItem(cap.nameStr, 8, "cap");
-                        }
-                    }
+            }
+            return kErrorType;
+        };
+
+        auto stepAstFieldType = [&](const AnalyzedDoc& doc, std::string_view ownerTy,
+                                    std::string_view fieldName) -> std::string {
+            const std::string_view base = stripGenericSuffix(ownerTy);
+            for (NodeId nid = 1U; nid < doc.ast.kinds.size(); ++nid) {
+                if (doc.ast.kinds[nid] != NodeKind::StructDecl || doc.ast.names[nid] == kInvalidSym) {
+                    continue;
                 }
-            } else if (doc.targetFileRoot != kInvalidNode && doc.targetFileRoot < doc.ast.kinds.size()
-                       && doc.ast.kinds[doc.targetFileRoot] == NodeKind::File) {
-                // Fall back to top-level AST declaration names when sema fails.
-                const uint32_t s = doc.ast.a[doc.targetFileRoot];
-                const uint32_t c = doc.ast.b[doc.targetFileRoot];
-                for (uint32_t i = 0; i < c; ++i) {
-                    const uint64_t pos = static_cast<uint64_t>(s) + static_cast<uint64_t>(i);
-                    if (pos >= doc.ast.listPool.size()) {
+                if (!typeNamesMatch(doc.strings.view(doc.ast.names[nid]), base)) {
+                    continue;
+                }
+                const uint32_t cs = doc.ast.a[nid];
+                const uint32_t cc = doc.ast.b[nid];
+                for (uint32_t i = 0; i < cc; ++i) {
+                    const uint64_t idx = static_cast<uint64_t>(cs) + static_cast<uint64_t>(i);
+                    if (idx >= doc.ast.listPool.size()) {
                         break;
                     }
-                    const NodeId decl = doc.ast.listPool[static_cast<size_t>(pos)];
-                    if (decl >= doc.ast.kinds.size() || doc.ast.names[decl] == kInvalidSym) {
-                        continue;
+                    const NodeId fd = doc.ast.listPool[static_cast<size_t>(idx)];
+                    if (fd < doc.ast.kinds.size() && doc.ast.kinds[fd] == NodeKind::FieldDecl
+                        && doc.ast.names[fd] != kInvalidSym && doc.strings.view(doc.ast.names[fd]) == fieldName) {
+                        return formatAstType(doc.ast, doc.strings, doc.ast.a[fd]);
                     }
-                    const NodeKind dk = doc.ast.kinds[decl];
-                    if (dk == NodeKind::FnDecl) {
-                        addItem(std::string(doc.strings.view(doc.ast.names[decl])), 3, "fn");
-                    } else if (dk == NodeKind::StructDecl || dk == NodeKind::TableDecl) {
-                        addItem(std::string(doc.strings.view(doc.ast.names[decl])), 22, "struct");
-                    } else if (dk == NodeKind::EnumDecl) {
-                        addItem(std::string(doc.strings.view(doc.ast.names[decl])), 13, "enum");
-                    } else if (dk == NodeKind::ConstDecl) {
-                        addItem(std::string(doc.strings.view(doc.ast.names[decl])), 21, "const");
+                }
+            }
+            return {};
+        };
+
+        if (!cursorCtx.dotChain.empty()) {
+            if (cursorCtx.dotChain.size() >= 2U) {
+                const std::string& seg0 = cursorCtx.dotChain[0];
+                const std::string& seg1 = cursorCtx.dotChain[1];
+
+                // 1. Table column projection (`tbl.col.<column>`).
+                if (cursorCtx.dotChain.size() == 2U && seg1 == "col") {
+                    const AnalyzedDoc* locDoc = nullptr;
+                    const TypeId tblTy = lookupSemaLocalType(seg0, locDoc);
+                    if (locDoc != nullptr && tblTy != kErrorType
+                        && locDoc->sema.types.kindOf(tblTy) == TypeKind::Table) {
+                        for (const auto& col : locDoc->sema.types.tableInfo(tblTy).cols) {
+                            addItem(std::string(locDoc->strings.view(col.name)), 5 /* Field */,
+                                    locDoc->sema.types.format(col.type, locDoc->strings));
+                        }
+                    } else if (astDoc != nullptr) {
+                        const std::string_view tyTxt = stripGenericSuffix(lookupLexLocalTypeText(seg0));
+                        if (!tyTxt.empty()) {
+                            for (NodeId nid = 1U; nid < astDoc->ast.kinds.size(); ++nid) {
+                                if (astDoc->ast.kinds[nid] == NodeKind::TableDecl
+                                    && astDoc->ast.names[nid] != kInvalidSym
+                                    && typeNamesMatch(astDoc->strings.view(astDoc->ast.names[nid]), tyTxt)) {
+                                    const uint32_t cs = astDoc->ast.a[nid];
+                                    const uint32_t cc = astDoc->ast.b[nid];
+                                    for (uint32_t ci = 0; ci < cc; ++ci) {
+                                        const uint64_t idx = static_cast<uint64_t>(cs) + static_cast<uint64_t>(ci);
+                                        if (idx >= astDoc->ast.listPool.size()) {
+                                            break;
+                                        }
+                                        const NodeId cd = astDoc->ast.listPool[static_cast<size_t>(idx)];
+                                        if (cd < astDoc->ast.kinds.size() && astDoc->ast.kinds[cd] == NodeKind::ColDecl
+                                            && astDoc->ast.names[cd] != kInvalidSym) {
+                                            addItem(std::string(astDoc->strings.view(astDoc->ast.names[cd])), 5,
+                                                    formatAstType(astDoc->ast, astDoc->strings, astDoc->ast.a[cd]));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // 2. Imported module type or capability members (`alias.Type.<member>`).
+                bool matchedImportType = false;
+                if (cursorCtx.dotChain.size() == 2U && semaDoc != nullptr
+                    && semaDoc->targetModuleId < semaDoc->program.modules.size() && findLexLocal(seg0) == nullptr) {
+                    const auto& curMod = semaDoc->program.modules[semaDoc->targetModuleId];
+                    for (const auto& imp : curMod.imports) {
+                        if (semaDoc->strings.view(imp.alias) == seg0) {
+                            matchedImportType = true;
+                            const uint32_t tgtMod = imp.targetModuleId;
+                            bool matchedType = false;
+                            for (TypeId tid : semaDoc->sema.types.allStructTypes()) {
+                                const auto& si = semaDoc->sema.types.structInfo(tid);
+                                if (si.moduleId == tgtMod && si.isPub && !si.isGenericInst
+                                    && semaDoc->strings.view(si.name) == seg1) {
+                                    addMembersForSemaType(*semaDoc, tid, /*isValueReceiver=*/false, addItem);
+                                    matchedType = true;
+                                }
+                            }
+                            for (TypeId tid : semaDoc->sema.types.allEnumTypes()) {
+                                const auto& ei = semaDoc->sema.types.enumInfo(tid);
+                                if (ei.moduleId == tgtMod && ei.isPub && !ei.isGenericInst
+                                    && semaDoc->strings.view(ei.name) == seg1) {
+                                    addMembersForSemaType(*semaDoc, tid, /*isValueReceiver=*/false, addItem);
+                                    matchedType = true;
+                                }
+                            }
+                            for (TypeId tid : semaDoc->sema.types.allTableTypes()) {
+                                const auto& ti = semaDoc->sema.types.tableInfo(tid);
+                                if (ti.moduleId == tgtMod && ti.isPub && semaDoc->strings.view(ti.name) == seg1) {
+                                    addMembersForSemaType(*semaDoc, tid, /*isValueReceiver=*/false, addItem);
+                                    matchedType = true;
+                                }
+                            }
+                            for (TypeId tid : semaDoc->sema.types.allDistinctTypes()) {
+                                const auto& di = semaDoc->sema.types.distinctInfo(tid);
+                                if (di.moduleId == tgtMod && di.isPub && !di.isGenericInst
+                                    && semaDoc->strings.view(di.name) == seg1) {
+                                    addMembersForSemaType(*semaDoc, tid, /*isValueReceiver=*/false, addItem);
+                                    matchedType = true;
+                                }
+                            }
+                            for (const auto& ta : semaDoc->sema.typeAliases) {
+                                if (ta.moduleId == tgtMod && ta.isPub && semaDoc->strings.view(ta.name) == seg1
+                                    && ta.target != kErrorType) {
+                                    addMembersForSemaType(*semaDoc, ta.target, /*isValueReceiver=*/false, addItem);
+                                    matchedType = true;
+                                }
+                            }
+                            for (const auto& cap : semaDoc->sema.caps) {
+                                if (cap.moduleId == tgtMod && cap.isPub && cap.nameStr == seg1) {
+                                    for (const auto& cm : cap.methods) {
+                                        addItem(cm.nameStr, 2 /* Method */, "cap method");
+                                    }
+                                    matchedType = true;
+                                }
+                            }
+                            if (!matchedType && tgtMod < semaDoc->program.modules.size()) {
+                                const FileId tgtFile = semaDoc->program.modules[tgtMod].fileId;
+                                const bool needPub = (tgtMod != semaDoc->targetModuleId);
+                                addAstStructOrTableOrEnumMembers(*semaDoc, seg1, /*isValueReceiver=*/false, tgtFile,
+                                                                 needPub, addItem);
+                                addImplMethodsForType(*semaDoc, seg1, tgtMod, addItem);
+                            }
+                        }
+                    }
+                }
+
+                // 3. Nested value field chains (`local.f1.f2.<member>`).
+                if (!matchedImportType) {
+                    const AnalyzedDoc* locDoc = nullptr;
+                    TypeId curTy = lookupSemaLocalType(seg0, locDoc);
+                    if (curTy == kErrorType) {
+                        curTy = findModuleConstType(seg0, locDoc);
+                    }
+                    if (locDoc != nullptr && curTy != kErrorType) {
+                        for (size_t si = 1U; si < cursorCtx.dotChain.size() && curTy != kErrorType; ++si) {
+                            const std::string& fieldSeg = cursorCtx.dotChain[si];
+                            const TypeKind ctk = locDoc->sema.types.kindOf(curTy);
+                            TypeId nextTy = kErrorType;
+                            if (ctk == TypeKind::Struct) {
+                                for (const auto& f : locDoc->sema.types.structInfo(curTy).fields) {
+                                    if (locDoc->strings.view(f.name) == fieldSeg) {
+                                        nextTy = f.type;
+                                        break;
+                                    }
+                                }
+                            } else if (ctk == TypeKind::TableRow) {
+                                const TypeId tblTy = locDoc->sema.types.tableRowTarget(curTy);
+                                if (tblTy != kErrorType && locDoc->sema.types.kindOf(tblTy) == TypeKind::Table) {
+                                    for (const auto& col : locDoc->sema.types.tableInfo(tblTy).cols) {
+                                        if (locDoc->strings.view(col.name) == fieldSeg) {
+                                            nextTy = col.type;
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            curTy = nextTy;
+                        }
+                        if (curTy != kErrorType) {
+                            addMembersForSemaType(*locDoc, curTy, /*isValueReceiver=*/true, addItem);
+                        }
+                    } else if (astDoc != nullptr) {
+                        std::string curTyTxt(lookupLexLocalTypeText(seg0));
+                        for (size_t si = 1U; si < cursorCtx.dotChain.size() && !curTyTxt.empty(); ++si) {
+                            curTyTxt = stepAstFieldType(*astDoc, curTyTxt, cursorCtx.dotChain[si]);
+                        }
+                        if (!curTyTxt.empty()) {
+                            addMembersForLexTypeText(astDoc, curTyTxt, addItem);
+                        }
+                    }
+                }
+            } else {
+                const std::string& dotBase = cursorCtx.dotChain[0];
+
+                // 1. Local variable receiver (`pos.`, `tbl.`, `v4.`).
+                bool resolvedReceiver = false;
+                {
+                    const AnalyzedDoc* locDoc = nullptr;
+                    const TypeId locTy = lookupSemaLocalType(dotBase, locDoc);
+                    if (locDoc != nullptr && locTy != kErrorType) {
+                        addMembersForSemaType(*locDoc, locTy, /*isValueReceiver=*/true, addItem);
+                        resolvedReceiver = true;
+                    } else if (const LexLocal* lexLoc = findLexLocal(dotBase); lexLoc != nullptr) {
+                        if (!lexLoc->typeText.empty()) {
+                            addMembersForLexTypeText(astDoc, lexLoc->typeText, addItem);
+                        }
+                        resolvedReceiver = true;
+                    }
+                }
+
+                // 2. Module const receiver (`CONST.`).
+                if (!resolvedReceiver) {
+                    const AnalyzedDoc* constDoc = nullptr;
+                    const TypeId constTy = findModuleConstType(dotBase, constDoc);
+                    if (constDoc != nullptr && constTy != kErrorType) {
+                        addMembersForSemaType(*constDoc, constTy, /*isValueReceiver=*/true, addItem);
+                        resolvedReceiver = true;
+                    }
+                }
+
+                // 3. Imported module alias members (`alias.<item>`).
+                if (!resolvedReceiver && semaDoc != nullptr
+                    && semaDoc->targetModuleId < semaDoc->program.modules.size()) {
+                    const auto& curMod = semaDoc->program.modules[semaDoc->targetModuleId];
+                    for (const auto& imp : curMod.imports) {
+                        if (semaDoc->strings.view(imp.alias) == dotBase) {
+                            resolvedReceiver = true;
+                            const uint32_t tgtMod = imp.targetModuleId;
+                            for (const auto& fn : semaDoc->sema.fns) {
+                                if (fn.moduleId == tgtMod && fn.isPub && !fn.isGenericInst && !fn.isImplMethod) {
+                                    addItem(std::string(semaDoc->strings.view(fn.name)), 3 /* Function */,
+                                            formatFnSig(fn, semaDoc->sema, semaDoc->strings));
+                                }
+                            }
+                            for (const auto& ci : semaDoc->sema.consts) {
+                                if (ci.moduleId == tgtMod && ci.isPub) {
+                                    addItem(std::string(semaDoc->strings.view(ci.name)), 21 /* Constant */,
+                                            semaDoc->sema.types.format(ci.type, semaDoc->strings));
+                                }
+                            }
+                            for (TypeId tid : semaDoc->sema.types.allStructTypes()) {
+                                const auto& si = semaDoc->sema.types.structInfo(tid);
+                                if (si.moduleId == tgtMod && si.isPub && !si.isGenericInst) {
+                                    addItem(std::string(semaDoc->strings.view(si.name)), 22 /* Struct */, "struct");
+                                }
+                            }
+                            for (TypeId tid : semaDoc->sema.types.allEnumTypes()) {
+                                const auto& ei = semaDoc->sema.types.enumInfo(tid);
+                                if (ei.moduleId == tgtMod && ei.isPub && !ei.isGenericInst) {
+                                    addItem(std::string(semaDoc->strings.view(ei.name)), 13 /* Enum */, "enum");
+                                }
+                            }
+                            for (TypeId tid : semaDoc->sema.types.allTableTypes()) {
+                                const auto& ti = semaDoc->sema.types.tableInfo(tid);
+                                if (ti.moduleId == tgtMod && ti.isPub) {
+                                    addItem(std::string(semaDoc->strings.view(ti.name)), 22 /* Struct */, "table");
+                                }
+                            }
+                            for (TypeId tid : semaDoc->sema.types.allDistinctTypes()) {
+                                const auto& di = semaDoc->sema.types.distinctInfo(tid);
+                                if (di.moduleId == tgtMod && di.isPub && !di.isGenericInst) {
+                                    addItem(std::string(semaDoc->strings.view(di.name)), 25 /* TypeParameter */,
+                                            "distinct");
+                                }
+                            }
+                            for (const auto& ta : semaDoc->sema.typeAliases) {
+                                if (ta.moduleId == tgtMod && ta.isPub && ta.name != kInvalidSym) {
+                                    addItem(std::string(semaDoc->strings.view(ta.name)), 25 /* TypeParameter */,
+                                            "type");
+                                }
+                            }
+                            for (const auto& cap : semaDoc->sema.caps) {
+                                if (!cap.isBuiltin && cap.moduleId == tgtMod && cap.isPub) {
+                                    addItem(cap.nameStr, 8 /* Interface */, "cap");
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // 4. Built-in type and namespace methods (`Vec.`, `Slice.`, `String.`, `Sys.`, `f32x4.`).
+                if (!resolvedReceiver) {
+                    const auto builtinList = builtinNamespaceMembers(dotBase);
+                    if (!builtinList.empty()) {
+                        addBuiltinList(builtinList);
+                    }
+                    if (astDoc != nullptr
+                        && (dotBase == "Str" || dotBase == "str" || dotBase == "String" || dotBase == "Vec"
+                            || dotBase == "Option" || isBuiltinIntName(dotBase) || dotBase == "f32" || dotBase == "f64"
+                            || dotBase == "bool")) {
+                        addImplMethodsForType(*astDoc, dotBase, std::nullopt, addItem);
+                    }
+                }
+
+                // 5. User and stdlib type static methods and `impl` methods (`Point.`, `Result.`, `Self.`).
+                if (!resolvedReceiver && astDoc != nullptr) {
+                    const std::string_view resolvedTypeName =
+                        (dotBase == "Self" && !lexScope.enclosingImplTarget.empty())
+                        ? std::string_view(lexScope.enclosingImplTarget)
+                        : std::string_view(dotBase);
+
+                    bool foundSemaType = false;
+                    if (semaDoc != nullptr) {
+                        for (TypeId tid : semaDoc->sema.types.allStructTypes()) {
+                            const auto& si = semaDoc->sema.types.structInfo(tid);
+                            if (si.moduleId == semaDoc->targetModuleId && !si.isGenericInst
+                                && semaDoc->strings.view(si.name) == resolvedTypeName) {
+                                addMembersForSemaType(*semaDoc, tid, /*isValueReceiver=*/false, addItem);
+                                foundSemaType = true;
+                            }
+                        }
+                        for (TypeId tid : semaDoc->sema.types.allEnumTypes()) {
+                            const auto& ei = semaDoc->sema.types.enumInfo(tid);
+                            if (ei.moduleId == semaDoc->targetModuleId && !ei.isGenericInst
+                                && semaDoc->strings.view(ei.name) == resolvedTypeName) {
+                                addMembersForSemaType(*semaDoc, tid, /*isValueReceiver=*/false, addItem);
+                                foundSemaType = true;
+                            }
+                        }
+                        for (TypeId tid : semaDoc->sema.types.allTableTypes()) {
+                            const auto& ti = semaDoc->sema.types.tableInfo(tid);
+                            if (ti.moduleId == semaDoc->targetModuleId
+                                && semaDoc->strings.view(ti.name) == resolvedTypeName) {
+                                addMembersForSemaType(*semaDoc, tid, /*isValueReceiver=*/false, addItem);
+                                foundSemaType = true;
+                            }
+                        }
+                        for (TypeId tid : semaDoc->sema.types.allDistinctTypes()) {
+                            const auto& di = semaDoc->sema.types.distinctInfo(tid);
+                            if (di.moduleId == semaDoc->targetModuleId && !di.isGenericInst
+                                && semaDoc->strings.view(di.name) == resolvedTypeName) {
+                                addMembersForSemaType(*semaDoc, tid, /*isValueReceiver=*/false, addItem);
+                                foundSemaType = true;
+                            }
+                        }
+                        for (const auto& ta : semaDoc->sema.typeAliases) {
+                            if (ta.moduleId == semaDoc->targetModuleId
+                                && semaDoc->strings.view(ta.name) == resolvedTypeName && ta.target != kErrorType) {
+                                addMembersForSemaType(*semaDoc, ta.target, /*isValueReceiver=*/false, addItem);
+                                foundSemaType = true;
+                            }
+                        }
+                        for (const auto& cap : semaDoc->sema.caps) {
+                            if ((cap.isBuiltin || cap.moduleId == semaDoc->targetModuleId)
+                                && cap.nameStr == resolvedTypeName) {
+                                for (const auto& cm : cap.methods) {
+                                    addItem(cm.nameStr, 2 /* Method */, "cap method");
+                                }
+                                foundSemaType = true;
+                            }
+                        }
+                    }
+                    if (!foundSemaType) {
+                        const std::optional<FileId> curFile = (astDoc->targetFileId != kInvalidFile)
+                            ? std::optional<FileId>(astDoc->targetFileId)
+                            : std::nullopt;
+                        const std::optional<uint32_t> curModOpt =
+                            (astDoc->hasSema) ? std::optional<uint32_t>(astDoc->targetModuleId) : std::nullopt;
+                        addAstStructOrTableOrEnumMembers(*astDoc, resolvedTypeName, /*isValueReceiver=*/false, curFile,
+                                                         /*requirePub=*/false, addItem);
+                        addImplMethodsForType(*astDoc, resolvedTypeName, curModOpt, addItem);
+                    }
+                }
+            }
+        } else {
+            // 1. In-scope locals from the current buffer's Sema, filtered by closed brace ranges.
+            if (curDoc && curDoc->hasSema) {
+                const auto enclosingBody = findEnclosingBodySpan(*curDoc, cursorCtx.offset);
+                if (enclosingBody.has_value()) {
+                    const uint32_t bodyStart = enclosingBody->offset;
+                    const uint32_t bodyEnd = enclosingBody->offset + enclosingBody->length;
+                    for (size_t li = 1U; li < curDoc->sema.locals.size(); ++li) {
+                        const auto& loc = curDoc->sema.locals[li];
+                        if (curDocCatchLocals.contains(static_cast<uint32_t>(li))
+                            && cursorCtx.offset > loc.span.offset + loc.span.length) {
+                            continue;
+                        }
+                        if (loc.span.file == curDoc->targetFileId && loc.span.offset >= bodyStart
+                            && loc.span.offset <= bodyEnd && loc.span.offset < cursorCtx.prefixStart
+                            && loc.span.offset < lexScope.pendingLetStartOffset
+                            && !isOffsetInClosedBraceRange(loc.span.offset, lexScope.closedBraceRanges)
+                            && loc.name != kInvalidSym) {
+                            addItem(std::string(curDoc->strings.view(loc.name)), 6 /* Variable */,
+                                    curDoc->sema.types.format(loc.type, curDoc->strings));
+                        }
                     }
                 }
             }
 
-            // Built-in primitive types and keywords.
+            // 2. Lexical scope locals for unfinished lines, never-clean buffers, and deferred edits.
+            if (lexScope.inFunction) {
+                for (const auto& loc : lexScope.locals) {
+                    std::string detail = loc.typeText;
+                    if (detail.empty()) {
+                        const AnalyzedDoc* locDoc = nullptr;
+                        const TypeId tid = lookupSemaLocalType(loc.name, locDoc);
+                        if (locDoc != nullptr && tid != kErrorType) {
+                            detail = locDoc->sema.types.format(tid, locDoc->strings);
+                        }
+                    }
+                    addItem(loc.name, 6 /* Variable */, std::move(detail));
+                }
+            }
+
+            // 3. Current module declarations from Sema.
+            if (semaDoc != nullptr && semaDoc->targetModuleId < semaDoc->program.modules.size()) {
+                const auto& curMod = semaDoc->program.modules[semaDoc->targetModuleId];
+                for (const auto& imp : curMod.imports) {
+                    if (imp.alias != kInvalidSym && imp.targetModuleId < semaDoc->program.modules.size()) {
+                        addItem(std::string(semaDoc->strings.view(imp.alias)), 9 /* Module */,
+                                "module " + semaDoc->program.modules[imp.targetModuleId].pathStr);
+                    }
+                }
+                for (const auto& fn : semaDoc->sema.fns) {
+                    if (fn.moduleId == semaDoc->targetModuleId && !fn.isGenericInst && !fn.isImplMethod
+                        && fn.name != kInvalidSym) {
+                        addItem(std::string(semaDoc->strings.view(fn.name)), 3 /* Function */,
+                                formatFnSig(fn, semaDoc->sema, semaDoc->strings));
+                    }
+                }
+                for (const auto& ci : semaDoc->sema.consts) {
+                    if (ci.moduleId == semaDoc->targetModuleId && ci.name != kInvalidSym) {
+                        addItem(std::string(semaDoc->strings.view(ci.name)), 21 /* Constant */,
+                                semaDoc->sema.types.format(ci.type, semaDoc->strings));
+                    }
+                }
+                for (TypeId tid : semaDoc->sema.types.allStructTypes()) {
+                    const auto& si = semaDoc->sema.types.structInfo(tid);
+                    if (si.moduleId == semaDoc->targetModuleId && !si.isGenericInst && si.name != kInvalidSym) {
+                        addItem(std::string(semaDoc->strings.view(si.name)), 22 /* Struct */, "struct");
+                    }
+                }
+                for (TypeId tid : semaDoc->sema.types.allEnumTypes()) {
+                    const auto& ei = semaDoc->sema.types.enumInfo(tid);
+                    if (ei.moduleId == semaDoc->targetModuleId && !ei.isGenericInst && ei.name != kInvalidSym) {
+                        addItem(std::string(semaDoc->strings.view(ei.name)), 13 /* Enum */, "enum");
+                    }
+                }
+                for (TypeId tid : semaDoc->sema.types.allTableTypes()) {
+                    const auto& ti = semaDoc->sema.types.tableInfo(tid);
+                    if (ti.moduleId == semaDoc->targetModuleId && ti.name != kInvalidSym) {
+                        addItem(std::string(semaDoc->strings.view(ti.name)), 22 /* Struct */, "table");
+                    }
+                }
+                for (TypeId tid : semaDoc->sema.types.allDistinctTypes()) {
+                    const auto& di = semaDoc->sema.types.distinctInfo(tid);
+                    if (di.moduleId == semaDoc->targetModuleId && !di.isGenericInst && di.name != kInvalidSym) {
+                        addItem(std::string(semaDoc->strings.view(di.name)), 25 /* TypeParameter */, "distinct");
+                    }
+                }
+                for (const auto& ta : semaDoc->sema.typeAliases) {
+                    if (ta.moduleId == semaDoc->targetModuleId && ta.name != kInvalidSym) {
+                        addItem(std::string(semaDoc->strings.view(ta.name)), 25 /* TypeParameter */, "type");
+                    }
+                }
+                for (const auto& cap : semaDoc->sema.caps) {
+                    if (cap.isBuiltin || cap.moduleId == semaDoc->targetModuleId) {
+                        addItem(cap.nameStr, 8 /* Interface */, "cap");
+                    }
+                }
+            } else if (astDoc != nullptr && astDoc->targetFileRoot != kInvalidNode
+                       && astDoc->targetFileRoot < astDoc->ast.kinds.size()
+                       && astDoc->ast.kinds[astDoc->targetFileRoot] == NodeKind::File) {
+                // Fall back to top-level AST declarations when Sema is unavailable.
+                const uint32_t s = astDoc->ast.a[astDoc->targetFileRoot];
+                const uint32_t c = astDoc->ast.b[astDoc->targetFileRoot];
+                for (uint32_t i = 0; i < c; ++i) {
+                    const uint64_t pos = static_cast<uint64_t>(s) + static_cast<uint64_t>(i);
+                    if (pos >= astDoc->ast.listPool.size()) {
+                        break;
+                    }
+                    const NodeId decl = astDoc->ast.listPool[static_cast<size_t>(pos)];
+                    if (decl >= astDoc->ast.kinds.size() || astDoc->ast.names[decl] == kInvalidSym) {
+                        continue;
+                    }
+                    const NodeKind dk = astDoc->ast.kinds[decl];
+                    if (dk == NodeKind::FnDecl) {
+                        addItem(std::string(astDoc->strings.view(astDoc->ast.names[decl])), 3, "fn");
+                    } else if (dk == NodeKind::StructDecl || dk == NodeKind::TableDecl) {
+                        addItem(std::string(astDoc->strings.view(astDoc->ast.names[decl])), 22, "struct");
+                    } else if (dk == NodeKind::EnumDecl) {
+                        addItem(std::string(astDoc->strings.view(astDoc->ast.names[decl])), 13, "enum");
+                    } else if (dk == NodeKind::ConstDecl) {
+                        addItem(std::string(astDoc->strings.view(astDoc->ast.names[decl])), 21, "const");
+                    }
+                }
+            }
+
+            // 4. Built-in types, built-in functions, and canonical lexer keywords.
             static constexpr const char* kTypes[] = {
-                "bool", "i8",  "i16",   "i32",   "i64", "u8",     "u16", "u32",    "u64",
-                "f32",  "f64", "isize", "usize", "str", "Option", "Vec", "String", "Id",
+                "bool",  "i8",     "i16",     "i32",        "i64",       "u8",    "u16",   "u32",    "u64",
+                "f32",   "f64",    "isize",   "usize",      "str",       "Str",   "CStr",  "Option", "Vec",
+                "Slice", "String", "TempVec", "TempStr",    "BumpArena", "Table", "Id",    "Atomic", "WeakLock",
+                "CPtr",  "Scope",  "Task",    "ErrorTrace", "Sys",       "fmt",   "io",    "Kernel", "f32x2",
+                "f32x4", "f64x2",  "i32x4",   "u32x4",      "u8x16",     "i8x16", "i16x8", "u16x8",
             };
             for (const char* t : kTypes) {
-                addItem(t, 25, "type");
+                addItem(t, 25 /* TypeParameter */, "type");
             }
-            static constexpr const char* kKeywords[] = {
-                "module",       "import",   "cimport", "cppimport", "as",    "pub",      "fn",          "struct",
-                "table",        "enum",     "type",    "distinct",  "cap",   "capset",   "const",       "test",
-                "overlay",      "view",     "linear",  "cold",      "in",    "inout",    "move",        "mut",
-                "par",          "own",      "once",    "err",       "needs", "fails",    "requires",    "ensures",
-                "let",          "var",      "if",      "else",      "match", "for",      "independent", "loop",
-                "break",        "continue", "return",  "fail",      "defer", "errdefer", "with",        "scope",
-                "weak_section", "upgrade",  "trust",   "catch",     "and",   "or",       "true",        "false",
-                "zeroed",       "assert",
+            static constexpr const char* kBuiltinFns[] = {
+                "assert",   "static_assert", "size_of", "align_of", "offset_of",
+                "abi_hash", "bitcast",       "div_or",  "rem_or",
             };
-            for (const char* kw : kKeywords) {
-                addItem(kw, 14, "keyword");
+            for (const char* bf : kBuiltinFns) {
+                addItem(bf, 3 /* Function */, "builtin");
+            }
+            for (std::string_view kw : allKeywords()) {
+                addItem(std::string(kw), 14 /* Keyword */, "keyword");
             }
         }
 
