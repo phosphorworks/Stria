@@ -1,0 +1,255 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+module std/utf16
+
+import std/text/utf8 as utf8
+
+pub enum Utf16Error {
+    UnpairedHighSurrogate,
+    UnpairedLowSurrogate,
+    OddByteLength,
+}
+
+@flat
+struct Utf8Scratch4 {
+    bytes: [u8; 4],
+}
+
+fn push_utf8_cp(inout out: Vec[u8], cp: u32) needs Alloc {
+    var scratch = Utf8Scratch4.{ ..zeroed }
+    var mut_s = Slice.as_mut(inout scratch.bytes)
+    let written = utf8.encode_char(cp, inout mut_s)
+    if written > 0usize {
+        Vec.extend_from_slice(inout out, Slice.sub(Slice.as_view(scratch.bytes), 0usize, written))
+    }
+}
+
+// Returns the exact number of UTF-16 code units needed to encode s without allocating.
+pub fn encoded_len(s: Str) -> usize {
+    let n = Slice.len(s)
+    var pos: usize = 0usize
+    var total: usize = 0usize
+    loop {
+        if pos >= n {
+            break
+        }
+        let dec = utf8.decode_next(s, pos)
+        if dec.ok {
+            if dec.codepoint >= 0x10000u32 {
+                total = total + 2usize
+            } else {
+                total = total + 1usize
+            }
+            pos = pos + dec.len
+        } else {
+            total = total + 1usize
+            pos = pos + 1usize
+        }
+    }
+    total
+}
+
+// Encodes a UTF-8 string into UTF-16 code units using surrogate pairs for supplementary scalar values.
+pub fn encode(s: Str) -> Vec[u16] needs Alloc {
+    let n = Slice.len(s)
+    var out = Vec.[u16].with_capacity(encoded_len(s))
+    var pos: usize = 0usize
+    loop {
+        if pos >= n {
+            break
+        }
+        let dec = utf8.decode_next(s, pos)
+        if dec.ok {
+            let cp = dec.codepoint
+            if cp < 0x10000u32 {
+                Vec.push(inout out, u16.trunc(cp))
+            } else {
+                let adj = cp - 0x10000u32
+                let hi = u16.trunc(0xD800u32 + (adj >> 10u32))
+                let lo = u16.trunc(0xDC00u32 + (adj & 0x3FFu32))
+                Vec.push(inout out, hi)
+                Vec.push(inout out, lo)
+            }
+            pos = pos + dec.len
+        } else {
+            Vec.push(inout out, 0xFFFDu16)
+            pos = pos + 1usize
+        }
+    }
+    move out
+}
+
+// Strictly decodes UTF-16 code units to UTF-8, failing on unpaired high or low surrogates.
+pub fn decode(units: view [u16]) -> String needs Alloc fails Utf16Error {
+    let n = Slice.len(units)
+    var out = Vec.[u8].with_capacity(n)
+    var i: usize = 0usize
+    loop {
+        if i >= n {
+            break
+        }
+        let u = units[i]
+        if (u >= 0xDC00u16) and (u <= 0xDFFFu16) {
+            fail Utf16Error.UnpairedLowSurrogate
+        }
+        if (u >= 0xD800u16) and (u <= 0xDBFFu16) {
+            if (i + 1usize) >= n {
+                fail Utf16Error.UnpairedHighSurrogate
+            }
+            let lo = units[i + 1usize]
+            if (lo < 0xDC00u16) or (lo > 0xDFFFu16) {
+                fail Utf16Error.UnpairedHighSurrogate
+            }
+            let cp = 0x10000u32 + ((u32.from(u) - 0xD800u32) << 10u32) + (u32.from(lo) - 0xDC00u32)
+            push_utf8_cp(inout out, cp)
+            i = i + 2usize
+        } else {
+            push_utf8_cp(inout out, u32.from(u))
+            i = i + 1usize
+        }
+    }
+    String.from_str(Vec.as_slice(out))
+}
+
+// Decodes UTF-16 code units to UTF-8, replacing unpaired surrogates with U+FFFD.
+pub fn decode_lossy(units: view [u16]) -> String needs Alloc {
+    let n = Slice.len(units)
+    var out = Vec.[u8].with_capacity(n)
+    var i: usize = 0usize
+    loop {
+        if i >= n {
+            break
+        }
+        let u = units[i]
+        if (u >= 0xDC00u16) and (u <= 0xDFFFu16) {
+            push_utf8_cp(inout out, 0xFFFDu32)
+            i = i + 1usize
+        } else if (u >= 0xD800u16) and (u <= 0xDBFFu16) {
+            if ((i + 1usize) < n) and (units[i + 1usize] >= 0xDC00u16) and (units[i + 1usize] <= 0xDFFFu16) {
+                let lo = units[i + 1usize]
+                let cp = 0x10000u32 + ((u32.from(u) - 0xD800u32) << 10u32) + (u32.from(lo) - 0xDC00u32)
+                push_utf8_cp(inout out, cp)
+                i = i + 2usize
+            } else {
+                push_utf8_cp(inout out, 0xFFFDu32)
+                i = i + 1usize
+            }
+        } else {
+            push_utf8_cp(inout out, u32.from(u))
+            i = i + 1usize
+        }
+    }
+    String.from_str(Vec.as_slice(out))
+}
+
+// Encodes a UTF-8 string into little-endian UTF-16 bytes.
+pub fn encode_le_bytes(s: Str) -> Vec[u8] needs Alloc {
+    let units = encode(s)
+    let n = Vec.len(units)
+    var out = Vec.[u8].with_capacity(n * 2usize)
+    for i in 0usize..n {
+        let u = units[i]
+        Vec.push(inout out, u8.trunc(u & 0xFFu16))
+        Vec.push(inout out, u8.trunc(u >> 8u16))
+    }
+    move out
+}
+
+// Strictly decodes little-endian UTF-16 bytes into a UTF-8 string.
+pub fn decode_le_bytes(bytes: view [u8]) -> String needs Alloc fails Utf16Error {
+    let n = Slice.len(bytes)
+    if (n % 2usize) != 0usize {
+        fail Utf16Error.OddByteLength
+    }
+    let unit_count = n / 2usize
+    var units = Vec.[u16].with_capacity(unit_count)
+    for i in 0usize..unit_count {
+        let lo = u16.from(bytes[i * 2usize])
+        let hi = u16.from(bytes[(i * 2usize) + 1usize])
+        Vec.push(inout units, lo | (hi << 8u16))
+    }
+    decode(Vec.as_slice(units))?
+}
+
+test "utf16 encode decode surrogate pairs lossy fallback and byte errors" {
+    assert(encoded_len("") == 0usize)
+    assert(encoded_len("hello") == 5usize)
+
+    // Encodes 'A' (1 unit), U+00E9 (1 unit), U+20AC (1 unit), and U+1F600 (2 units, D83D DE00).
+    let mixed: [u8; 10] = [0x41u8, 0xC3u8, 0xA9u8, 0xE2u8, 0x82u8, 0xACu8, 0xF0u8, 0x9Fu8, 0x98u8, 0x80u8]
+    assert(encoded_len(Slice.as_view(mixed)) == 5usize)
+    let units = encode(Slice.as_view(mixed))
+    assert(Vec.len(units) == 5usize)
+    assert(units[0usize] == 0x0041u16)
+    assert(units[1usize] == 0x00E9u16)
+    assert(units[2usize] == 0x20ACu16)
+    assert(units[3usize] == 0xD83Du16)
+    assert(units[4usize] == 0xDE00u16)
+
+    let rt = decode(Vec.as_slice(units)) catch |_| String.new()
+    assert(String.as_str(rt) == Slice.as_view(mixed))
+
+    let le = encode_le_bytes(Slice.as_view(mixed))
+    assert(Vec.len(le) == 10usize)
+    assert((le[0usize] == 0x41u8) and (le[1usize] == 0x00u8))
+    assert((le[6usize] == 0x3Du8) and (le[7usize] == 0xD8u8))
+    assert((le[8usize] == 0x00u8) and (le[9usize] == 0xDEu8))
+    let rt_le = decode_le_bytes(Vec.as_slice(le)) catch |_| String.new()
+    assert(String.as_str(rt_le) == Slice.as_view(mixed))
+
+    // Unpaired high surrogate at end and before non-low unit.
+    let bad_hi_eof: [u16; 1] = [0xD83Du16]
+    var saw_hi_eof = false
+    let _ = decode(Slice.as_view(bad_hi_eof)) catch |e| {
+        match e {
+            .UnpairedHighSurrogate => { saw_hi_eof = true },
+            _ => {},
+        }
+        String.new()
+    }
+    assert(saw_hi_eof)
+
+    let bad_hi: [u16; 2] = [0xD83Du16, 0x0041u16]
+    var saw_hi = false
+    let _ = decode(Slice.as_view(bad_hi)) catch |e| {
+        match e {
+            .UnpairedHighSurrogate => { saw_hi = true },
+            _ => {},
+        }
+        String.new()
+    }
+    assert(saw_hi)
+
+    let bad_lo: [u16; 1] = [0xDC00u16]
+    var saw_lo = false
+    let _ = decode(Slice.as_view(bad_lo)) catch |e| {
+        match e {
+            .UnpairedLowSurrogate => { saw_lo = true },
+            _ => {},
+        }
+        String.new()
+    }
+    assert(saw_lo)
+
+    let lossy = decode_lossy(Slice.as_view(bad_hi))
+    let expected_lossy: [u8; 4] = [0xEFu8, 0xBFu8, 0xBDu8, 0x41u8]
+    assert(String.as_str(lossy) == Slice.as_view(expected_lossy))
+
+    // Lone high surrogate followed by a valid surrogate pair must preserve the valid pair.
+    let hi_then_pair: [u16; 3] = [0xD83Du16, 0xD83Du16, 0xDE00u16]
+    let lossy_pair = decode_lossy(Slice.as_view(hi_then_pair))
+    let expected_pair: [u8; 7] = [0xEFu8, 0xBFu8, 0xBDu8, 0xF0u8, 0x9Fu8, 0x98u8, 0x80u8]
+    assert(String.as_str(lossy_pair) == Slice.as_view(expected_pair))
+
+    let odd: [u8; 3] = [0x41u8, 0x00u8, 0x42u8]
+    var saw_odd = false
+    let _ = decode_le_bytes(Slice.as_view(odd)) catch |e| {
+        match e {
+            .OddByteLength => { saw_odd = true },
+            _ => {},
+        }
+        String.new()
+    }
+    assert(saw_odd)
+}

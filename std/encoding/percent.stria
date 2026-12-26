@@ -1,0 +1,223 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+module std/encoding/percent
+
+import std/text/utf8 as utf8
+
+pub enum PercentError {
+    TruncatedEscape,
+    InvalidHex,
+    InvalidUtf8,
+}
+
+fn is_unreserved(b: u8) -> bool {
+    if ((b >= 'A') and (b <= 'Z')) or ((b >= 'a') and (b <= 'z')) or ((b >= '0') and (b <= '9')) {
+        return true
+    }
+    (b == '-') or (b == '_') or (b == '.') or (b == '~')
+}
+
+fn push_pct_hex(inout out: Vec[u8], b: u8) needs Alloc {
+    let hex: Str = "0123456789ABCDEF"
+    Vec.push(inout out, '%')
+    Vec.push(inout out, hex[usize.from(b >> 4u8)])
+    Vec.push(inout out, hex[usize.from(b & 0x0Fu8)])
+}
+
+fn hex_nibble(b: u8) -> u8 fails PercentError {
+    if (b >= '0') and (b <= '9') {
+        return b - '0'
+    }
+    if (b >= 'A') and (b <= 'F') {
+        return (b - 'A') + 10u8
+    }
+    if (b >= 'a') and (b <= 'f') {
+        return (b - 'a') + 10u8
+    }
+    fail PercentError.InvalidHex
+}
+
+// Percent-encodes every byte outside the RFC 3986 unreserved set using uppercase hex escapes.
+pub fn encode(s: Str) -> String needs Alloc {
+    let n = Slice.len(s)
+    var out = Vec.[u8].with_capacity(n)
+    for i in 0usize..n {
+        let b = s[i]
+        if is_unreserved(b) {
+            Vec.push(inout out, b)
+        } else {
+            push_pct_hex(inout out, b)
+        }
+    }
+    String.from_str(Vec.as_slice(out))
+}
+
+// Percent-encodes a URI path, preserving RFC 3986 unreserved bytes and '/' path separators.
+pub fn encode_path(s: Str) -> String needs Alloc {
+    let n = Slice.len(s)
+    var out = Vec.[u8].with_capacity(n)
+    for i in 0usize..n {
+        let b = s[i]
+        if is_unreserved(b) or (b == '/') {
+            Vec.push(inout out, b)
+        } else {
+            push_pct_hex(inout out, b)
+        }
+    }
+    String.from_str(Vec.as_slice(out))
+}
+
+// Encodes a query component using application/x-www-form-urlencoded rules.
+// RFC 3986 unreserved bytes stay literal, ASCII spaces become '+', and all other bytes become uppercase %XX.
+pub fn encode_query(s: Str) -> String needs Alloc {
+    let n = Slice.len(s)
+    var out = Vec.[u8].with_capacity(n)
+    for i in 0usize..n {
+        let b = s[i]
+        if is_unreserved(b) {
+            Vec.push(inout out, b)
+        } else if b == ' ' {
+            Vec.push(inout out, '+')
+        } else {
+            push_pct_hex(inout out, b)
+        }
+    }
+    String.from_str(Vec.as_slice(out))
+}
+
+fn decode_impl(s: Str, plus_as_space: bool) -> Vec[u8] needs Alloc fails PercentError {
+    let n = Slice.len(s)
+    var out = Vec.[u8].with_capacity(n)
+    var i: usize = 0usize
+    loop {
+        if i >= n {
+            break
+        }
+        let b = s[i]
+        if b == '%' {
+            if (i + 2usize) >= n {
+                fail PercentError.TruncatedEscape
+            }
+            let hi = hex_nibble(s[i + 1usize])?
+            let lo = hex_nibble(s[i + 2usize])?
+            Vec.push(inout out, u8.trunc((u32.from(hi) << 4u32) | u32.from(lo)))
+            i = i + 3usize
+        } else if plus_as_space and (b == '+') {
+            Vec.push(inout out, ' ')
+            i = i + 1usize
+        } else {
+            Vec.push(inout out, b)
+            i = i + 1usize
+        }
+    }
+    move out
+}
+
+// Decodes percent-encoded %XX escapes into raw bytes.
+pub fn decode_bytes(s: Str) -> Vec[u8] needs Alloc fails PercentError {
+    decode_impl(s, false)?
+}
+
+// Decodes percent-encoded %XX escapes into a valid UTF-8 string.
+pub fn decode(s: Str) -> String needs Alloc fails PercentError {
+    let raw = decode_impl(s, false)?
+    if !utf8.is_valid_utf8(Vec.as_slice(raw)) {
+        fail PercentError.InvalidUtf8
+    }
+    String.from_str(Vec.as_slice(raw))
+}
+
+// Decodes a query component by mapping '+' to ASCII space and decoding %XX escapes into valid UTF-8.
+pub fn decode_query(s: Str) -> String needs Alloc fails PercentError {
+    let raw = decode_impl(s, true)?
+    if !utf8.is_valid_utf8(Vec.as_slice(raw)) {
+        fail PercentError.InvalidUtf8
+    }
+    String.from_str(Vec.as_slice(raw))
+}
+
+test "percent encode decode path query and error handling" {
+    let unres = encode("AZaz09-_.~")
+    assert(String.as_str(unres) == "AZaz09-_.~")
+
+    let enc = encode("hello world/a?b=1&c=%")
+    assert(String.as_str(enc) == "hello%20world%2Fa%3Fb%3D1%26c%3D%25")
+    let dec = decode(String.as_str(enc)) catch |_| String.new()
+    assert(String.as_str(dec) == "hello world/a?b=1&c=%")
+
+    // Lowercase hex digits decode properly.
+    let low_dec = decode("caf%c3%a9") catch |_| String.new()
+    let cafe: [u8; 5] = [0x63u8, 0x61u8, 0x66u8, 0xC3u8, 0xA9u8]
+    assert(String.as_str(low_dec) == Slice.as_view(cafe))
+
+    let raw_bytes = decode_bytes("%00%FF%7f") catch |_| Vec.[u8].new()
+    assert(Vec.len(raw_bytes) == 3usize)
+    assert((raw_bytes[0usize] == 0x00u8) and (raw_bytes[1usize] == 0xFFu8) and (raw_bytes[2usize] == 0x7Fu8))
+
+    // Path encoding preserves '/' but encodes spaces and '?'.
+    let ep = encode_path("/docs/my file?v=1")
+    assert(String.as_str(ep) == "/docs/my%20file%3Fv%3D1")
+
+    // Query encoding maps space to '+' and decodes '+' back to space.
+    let eq = encode_query("a b+c")
+    assert(String.as_str(eq) == "a+b%2Bc")
+    let dq = decode_query(String.as_str(eq)) catch |_| String.new()
+    assert(String.as_str(dq) == "a b+c")
+
+    // Truncated escape errors.
+    var saw_trunc1 = false
+    let _ = decode("abc%") catch |e| {
+        match e {
+            .TruncatedEscape => { saw_trunc1 = true },
+            _ => {},
+        }
+        String.new()
+    }
+    assert(saw_trunc1)
+
+    var saw_trunc2 = false
+    let _ = decode("abc%2") catch |e| {
+        match e {
+            .TruncatedEscape => { saw_trunc2 = true },
+            _ => {},
+        }
+        String.new()
+    }
+    assert(saw_trunc2)
+
+    // Invalid hex errors.
+    var saw_hex = false
+    let _ = decode("%2G") catch |e| {
+        match e {
+            .InvalidHex => { saw_hex = true },
+            _ => {},
+        }
+        String.new()
+    }
+    assert(saw_hex)
+
+    // Invalid UTF-8 byte sequences fail decode and decode_query while decode_bytes accepts them.
+    let bad_utf8: [Str; 3] = ["%FF", "%C0%AF", "%ED%A0%80"]
+    for i in 0usize..3usize {
+        var saw_utf8 = false
+        let _ = decode(bad_utf8[i]) catch |e| {
+            match e {
+                .InvalidUtf8 => { saw_utf8 = true },
+                _ => {},
+            }
+            String.new()
+        }
+        assert(saw_utf8)
+    }
+
+    var saw_q_utf8 = false
+    let _ = decode_query("a=%FF") catch |e| {
+        match e {
+            .InvalidUtf8 => { saw_q_utf8 = true },
+            _ => {},
+        }
+        String.new()
+    }
+    assert(saw_q_utf8)
+}
