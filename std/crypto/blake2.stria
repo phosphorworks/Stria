@@ -1,0 +1,487 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+module std/crypto/blake2
+
+import std/crypto/ct as ct
+import std/encoding/bin as bin
+
+pub enum Blake2Error {
+    InvalidOutputLength,
+    KeyTooLong,
+}
+
+const BLAKE2B_IV: [u64; 8] = [
+    0x6A09E667F3BCC908u64, 0xBB67AE8584CAA73Bu64, 0x3C6EF372FE94F82Bu64, 0xA54FF53A5F1D36F1u64,
+    0x510E527FADE682D1u64, 0x9B05688C2B3E6C1Fu64, 0x1F83D9ABFB41BD6Bu64, 0x5BE0CD19137E2179u64,
+]
+
+const BLAKE2S_IV: [u32; 8] = [
+    0x6A09E667u32, 0xBB67AE85u32, 0x3C6EF372u32, 0xA54FF53Au32,
+    0x510E527Fu32, 0x9B05688Cu32, 0x1F83D9ABu32, 0x5BE0CD19u32,
+]
+
+const SIGMA: [usize; 160] = [
+    0usize, 1usize, 2usize, 3usize, 4usize, 5usize, 6usize, 7usize, 8usize, 9usize, 10usize, 11usize, 12usize, 13usize, 14usize, 15usize,
+    14usize, 10usize, 4usize, 8usize, 9usize, 15usize, 13usize, 6usize, 1usize, 12usize, 0usize, 2usize, 11usize, 7usize, 5usize, 3usize,
+    11usize, 8usize, 12usize, 0usize, 5usize, 2usize, 15usize, 13usize, 10usize, 14usize, 3usize, 6usize, 7usize, 1usize, 9usize, 4usize,
+    7usize, 9usize, 3usize, 1usize, 13usize, 12usize, 11usize, 14usize, 2usize, 6usize, 5usize, 10usize, 4usize, 0usize, 15usize, 8usize,
+    9usize, 0usize, 5usize, 7usize, 2usize, 4usize, 10usize, 15usize, 14usize, 1usize, 11usize, 12usize, 6usize, 8usize, 3usize, 13usize,
+    2usize, 12usize, 6usize, 10usize, 0usize, 11usize, 8usize, 3usize, 4usize, 13usize, 7usize, 5usize, 15usize, 14usize, 1usize, 9usize,
+    12usize, 5usize, 1usize, 15usize, 14usize, 13usize, 4usize, 10usize, 0usize, 7usize, 6usize, 3usize, 9usize, 2usize, 8usize, 11usize,
+    13usize, 11usize, 7usize, 14usize, 12usize, 1usize, 3usize, 9usize, 5usize, 0usize, 15usize, 4usize, 8usize, 6usize, 2usize, 10usize,
+    6usize, 15usize, 14usize, 9usize, 11usize, 3usize, 0usize, 8usize, 12usize, 2usize, 13usize, 7usize, 1usize, 4usize, 10usize, 5usize,
+    10usize, 2usize, 8usize, 4usize, 7usize, 6usize, 1usize, 5usize, 15usize, 11usize, 9usize, 14usize, 3usize, 12usize, 13usize, 0usize,
+]
+
+@flat
+struct Blake2bState {
+    h: [u64; 8],
+    t_lo: u64,
+    t_hi: u64,
+    buf: [u8; 128],
+    buf_len: usize,
+}
+
+@flat
+struct Blake2bVec {
+    v: [u64; 16],
+}
+
+@flat
+struct Blake2bMsg {
+    m: [u64; 16],
+}
+
+@flat
+struct Blake2sState {
+    h: [u32; 8],
+    t_lo: u32,
+    t_hi: u32,
+    buf: [u8; 64],
+    buf_len: usize,
+}
+
+@flat
+struct Blake2sVec {
+    v: [u32; 16],
+}
+
+@flat
+struct Blake2sMsg {
+    m: [u32; 16],
+}
+
+@flat
+struct OutBuf64 {
+    bytes: [u8; 64],
+}
+
+@flat
+struct OutBuf32 {
+    bytes: [u8; 32],
+}
+
+fn rotr_u64(x: u64, n: u64) -> u64 {
+    (x >> n) | (x << (64u64 - n))
+}
+
+fn rotr_u32(x: u32, n: u32) -> u32 {
+    (x >> n) | (x << (32u32 - n))
+}
+
+fn zeroize_u64_16(inout words: [u64; 16]) {
+    let barrier = Atomic.[u64].new(0u64)
+    let z = Atomic.load(barrier, .seq_cst)
+    for i in 0usize..16usize {
+        words[i] = z
+    }
+    var acc: u64 = 0u64
+    for i in 0usize..16usize {
+        acc = acc | words[i]
+    }
+    Atomic.store(barrier, acc, .seq_cst)
+    let _ = Atomic.load(barrier, .seq_cst)
+}
+
+fn zeroize_u32_16(inout words: [u32; 16]) {
+    let barrier = Atomic.[u32].new(0u32)
+    let z = Atomic.load(barrier, .seq_cst)
+    for i in 0usize..16usize {
+        words[i] = z
+    }
+    var acc: u32 = 0u32
+    for i in 0usize..16usize {
+        acc = acc | words[i]
+    }
+    Atomic.store(barrier, acc, .seq_cst)
+    let _ = Atomic.load(barrier, .seq_cst)
+}
+
+fn g_b(inout w: Blake2bVec, a: usize, b: usize, c: usize, d: usize, x: u64, y: u64) {
+    w.v[a] = w.v[a] +% w.v[b] +% x
+    w.v[d] = rotr_u64(w.v[d] ^ w.v[a], 32u64)
+    w.v[c] = w.v[c] +% w.v[d]
+    w.v[b] = rotr_u64(w.v[b] ^ w.v[c], 24u64)
+    w.v[a] = w.v[a] +% w.v[b] +% y
+    w.v[d] = rotr_u64(w.v[d] ^ w.v[a], 16u64)
+    w.v[c] = w.v[c] +% w.v[d]
+    w.v[b] = rotr_u64(w.v[b] ^ w.v[c], 63u64)
+}
+
+fn blake2b_compress(inout st: Blake2bState, last: bool) {
+    var w = Blake2bVec.{ ..zeroed }
+    var msg = Blake2bMsg.{ ..zeroed }
+    for i in 0usize..8usize {
+        w.v[i] = st.h[i]
+        w.v[i + 8usize] = BLAKE2B_IV[i]
+    }
+    w.v[12usize] = w.v[12usize] ^ st.t_lo
+    w.v[13usize] = w.v[13usize] ^ st.t_hi
+    if last {
+        w.v[14usize] = ~w.v[14usize]
+    }
+
+    let blk = Slice.as_view(st.buf)
+    for i in 0usize..16usize {
+        msg.m[i] = bin.read_u64_le(blk, i * 8usize)
+    }
+
+    for r in 0usize..12usize {
+        let s = (r % 10usize) * 16usize
+        g_b(inout w, 0usize, 4usize, 8usize, 12usize, msg.m[SIGMA[s]], msg.m[SIGMA[s + 1usize]])
+        g_b(inout w, 1usize, 5usize, 9usize, 13usize, msg.m[SIGMA[s + 2usize]], msg.m[SIGMA[s + 3usize]])
+        g_b(inout w, 2usize, 6usize, 10usize, 14usize, msg.m[SIGMA[s + 4usize]], msg.m[SIGMA[s + 5usize]])
+        g_b(inout w, 3usize, 7usize, 11usize, 15usize, msg.m[SIGMA[s + 6usize]], msg.m[SIGMA[s + 7usize]])
+        g_b(inout w, 0usize, 5usize, 10usize, 15usize, msg.m[SIGMA[s + 8usize]], msg.m[SIGMA[s + 9usize]])
+        g_b(inout w, 1usize, 6usize, 11usize, 12usize, msg.m[SIGMA[s + 10usize]], msg.m[SIGMA[s + 11usize]])
+        g_b(inout w, 2usize, 7usize, 8usize, 13usize, msg.m[SIGMA[s + 12usize]], msg.m[SIGMA[s + 13usize]])
+        g_b(inout w, 3usize, 4usize, 9usize, 14usize, msg.m[SIGMA[s + 14usize]], msg.m[SIGMA[s + 15usize]])
+    }
+
+    for i in 0usize..8usize {
+        st.h[i] = st.h[i] ^ w.v[i] ^ w.v[i + 8usize]
+    }
+    zeroize_u64_16(inout msg.m)
+}
+
+fn blake2b_inc(inout st: Blake2bState, inc: u64) {
+    let next = st.t_lo +% inc
+    if next < st.t_lo {
+        st.t_hi = st.t_hi +% 1u64
+    }
+    st.t_lo = next
+}
+
+fn blake2b_compute(key: view [u8], data: view [u8], out_len: usize) -> [u8; 64] {
+    let key_len = Slice.len(key)
+    var st = Blake2bState.{ ..zeroed }
+    for i in 0usize..8usize {
+        st.h[i] = BLAKE2B_IV[i]
+    }
+    st.h[0usize] = st.h[0usize] ^ (0x01010000u64 ^ (u64.from(key_len) << 8u64) ^ u64.from(out_len))
+
+    if key_len > 0usize {
+        for i in 0usize..key_len {
+            st.buf[i] = key[i]
+        }
+        st.buf_len = 128usize
+    }
+
+    let n = Slice.len(data)
+    for i in 0usize..n {
+        if st.buf_len == 128usize {
+            blake2b_inc(inout st, 128u64)
+            blake2b_compress(inout st, false)
+            st.buf_len = 0usize
+        }
+        st.buf[st.buf_len] = data[i]
+        st.buf_len = st.buf_len + 1usize
+    }
+
+    let final_b_len = st.buf_len
+    blake2b_inc(inout st, u64.from(final_b_len))
+    for i in st.buf_len..128usize {
+        st.buf[i] = 0u8
+    }
+    blake2b_compress(inout st, true)
+
+    var out = OutBuf64.{ ..zeroed }
+    var ms = Slice.as_mut(inout out.bytes)
+    for i in 0usize..8usize {
+        bin.write_u64_le(inout ms, i * 8usize, st.h[i])
+    }
+    var buf_mut = Slice.as_mut(inout st.buf)
+    ct.zeroize(inout buf_mut)
+    out.bytes
+}
+
+fn g_s(inout w: Blake2sVec, a: usize, b: usize, c: usize, d: usize, x: u32, y: u32) {
+    w.v[a] = w.v[a] +% w.v[b] +% x
+    w.v[d] = rotr_u32(w.v[d] ^ w.v[a], 16u32)
+    w.v[c] = w.v[c] +% w.v[d]
+    w.v[b] = rotr_u32(w.v[b] ^ w.v[c], 12u32)
+    w.v[a] = w.v[a] +% w.v[b] +% y
+    w.v[d] = rotr_u32(w.v[d] ^ w.v[a], 8u32)
+    w.v[c] = w.v[c] +% w.v[d]
+    w.v[b] = rotr_u32(w.v[b] ^ w.v[c], 7u32)
+}
+
+fn blake2s_compress(inout st: Blake2sState, last: bool) {
+    var w = Blake2sVec.{ ..zeroed }
+    var msg = Blake2sMsg.{ ..zeroed }
+    for i in 0usize..8usize {
+        w.v[i] = st.h[i]
+        w.v[i + 8usize] = BLAKE2S_IV[i]
+    }
+    w.v[12usize] = w.v[12usize] ^ st.t_lo
+    w.v[13usize] = w.v[13usize] ^ st.t_hi
+    if last {
+        w.v[14usize] = ~w.v[14usize]
+    }
+
+    let blk = Slice.as_view(st.buf)
+    for i in 0usize..16usize {
+        msg.m[i] = bin.read_u32_le(blk, i * 4usize)
+    }
+
+    for r in 0usize..10usize {
+        let s = r * 16usize
+        g_s(inout w, 0usize, 4usize, 8usize, 12usize, msg.m[SIGMA[s]], msg.m[SIGMA[s + 1usize]])
+        g_s(inout w, 1usize, 5usize, 9usize, 13usize, msg.m[SIGMA[s + 2usize]], msg.m[SIGMA[s + 3usize]])
+        g_s(inout w, 2usize, 6usize, 10usize, 14usize, msg.m[SIGMA[s + 4usize]], msg.m[SIGMA[s + 5usize]])
+        g_s(inout w, 3usize, 7usize, 11usize, 15usize, msg.m[SIGMA[s + 6usize]], msg.m[SIGMA[s + 7usize]])
+        g_s(inout w, 0usize, 5usize, 10usize, 15usize, msg.m[SIGMA[s + 8usize]], msg.m[SIGMA[s + 9usize]])
+        g_s(inout w, 1usize, 6usize, 11usize, 12usize, msg.m[SIGMA[s + 10usize]], msg.m[SIGMA[s + 11usize]])
+        g_s(inout w, 2usize, 7usize, 8usize, 13usize, msg.m[SIGMA[s + 12usize]], msg.m[SIGMA[s + 13usize]])
+        g_s(inout w, 3usize, 4usize, 9usize, 14usize, msg.m[SIGMA[s + 14usize]], msg.m[SIGMA[s + 15usize]])
+    }
+
+    for i in 0usize..8usize {
+        st.h[i] = st.h[i] ^ w.v[i] ^ w.v[i + 8usize]
+    }
+    zeroize_u32_16(inout msg.m)
+}
+
+fn blake2s_inc(inout st: Blake2sState, inc: u32) {
+    let next = st.t_lo +% inc
+    if next < st.t_lo {
+        st.t_hi = st.t_hi +% 1u32
+    }
+    st.t_lo = next
+}
+
+fn blake2s_compute(key: view [u8], data: view [u8], out_len: usize) -> [u8; 32] {
+    let key_len = Slice.len(key)
+    var st = Blake2sState.{ ..zeroed }
+    for i in 0usize..8usize {
+        st.h[i] = BLAKE2S_IV[i]
+    }
+    st.h[0usize] = st.h[0usize] ^ (0x01010000u32 ^ (u32.trunc(key_len) << 8u32) ^ u32.trunc(out_len))
+
+    if key_len > 0usize {
+        for i in 0usize..key_len {
+            st.buf[i] = key[i]
+        }
+        st.buf_len = 64usize
+    }
+
+    let n = Slice.len(data)
+    for i in 0usize..n {
+        if st.buf_len == 64usize {
+            blake2s_inc(inout st, 64u32)
+            blake2s_compress(inout st, false)
+            st.buf_len = 0usize
+        }
+        st.buf[st.buf_len] = data[i]
+        st.buf_len = st.buf_len + 1usize
+    }
+
+    let final_s_len = st.buf_len
+    blake2s_inc(inout st, u32.trunc(final_s_len))
+    for i in st.buf_len..64usize {
+        st.buf[i] = 0u8
+    }
+    blake2s_compress(inout st, true)
+
+    var out = OutBuf32.{ ..zeroed }
+    var ms = Slice.as_mut(inout out.bytes)
+    for i in 0usize..8usize {
+        bin.write_u32_le(inout ms, i * 4usize, st.h[i])
+    }
+    var buf_mut = Slice.as_mut(inout st.buf)
+    ct.zeroize(inout buf_mut)
+    out.bytes
+}
+
+// Computes the unkeyed RFC 7693 BLAKE2b-512 digest of data.
+pub fn b_512(data: view [u8]) -> [u8; 64] {
+    blake2b_compute("", data, 64usize)
+}
+
+// Computes the unkeyed RFC 7693 BLAKE2b-256 digest of data.
+pub fn b_256(data: view [u8]) -> [u8; 32] {
+    var full = blake2b_compute("", data, 32usize)
+    var out = OutBuf32.{ ..zeroed }
+    for i in 0usize..32usize {
+        out.bytes[i] = full[i]
+    }
+    var full_mut = Slice.as_mut(inout full)
+    ct.zeroize(inout full_mut)
+    out.bytes
+}
+
+// Computes a keyed or unkeyed RFC 7693 BLAKE2b digest of out_len bytes (1..=64) with key up to 64 bytes.
+// Fails with Blake2Error.InvalidOutputLength if out_len is 0 or exceeds 64, and Blake2Error.KeyTooLong if key exceeds 64 bytes.
+pub fn b_keyed(key: view [u8], data: view [u8], out_len: usize) -> Vec[u8] needs Alloc fails Blake2Error {
+    if (out_len == 0usize) or (out_len > 64usize) {
+        fail Blake2Error.InvalidOutputLength
+    }
+    if Slice.len(key) > 64usize {
+        fail Blake2Error.KeyTooLong
+    }
+    var full = blake2b_compute(key, data, out_len)
+    var out = Vec.[u8].with_capacity(out_len)
+    for i in 0usize..out_len {
+        Vec.push(inout out, full[i])
+    }
+    var full_mut = Slice.as_mut(inout full)
+    ct.zeroize(inout full_mut)
+    move out
+}
+
+// Computes the unkeyed RFC 7693 BLAKE2s-256 digest of data.
+pub fn s_256(data: view [u8]) -> [u8; 32] {
+    blake2s_compute("", data, 32usize)
+}
+
+// Computes a keyed or unkeyed RFC 7693 BLAKE2s digest of out_len bytes (1..=32) with key up to 32 bytes.
+// Fails with Blake2Error.InvalidOutputLength if out_len is 0 or exceeds 32, and Blake2Error.KeyTooLong if key exceeds 32 bytes.
+pub fn s_keyed(key: view [u8], data: view [u8], out_len: usize) -> Vec[u8] needs Alloc fails Blake2Error {
+    if (out_len == 0usize) or (out_len > 32usize) {
+        fail Blake2Error.InvalidOutputLength
+    }
+    if Slice.len(key) > 32usize {
+        fail Blake2Error.KeyTooLong
+    }
+    var full = blake2s_compute(key, data, out_len)
+    var out = Vec.[u8].with_capacity(out_len)
+    for i in 0usize..out_len {
+        Vec.push(inout out, full[i])
+    }
+    var full_mut = Slice.as_mut(inout full)
+    ct.zeroize(inout full_mut)
+    move out
+}
+
+fn hex_nibble(ch: u8) -> u8 {
+    if (ch >= '0') and (ch <= '9') {
+        return ch - '0'
+    }
+    if (ch >= 'a') and (ch <= 'f') {
+        return (ch - 'a') + 10u8
+    }
+    (ch - 'A') + 10u8
+}
+
+fn assert_hex_eq(actual: view [u8], expected_hex: Str) {
+    let n = Slice.len(actual)
+    assert(Slice.len(expected_hex) == (n * 2usize))
+    for i in 0usize..n {
+        let hi = hex_nibble(expected_hex[i * 2usize])
+        let lo = hex_nibble(expected_hex[(i * 2usize) + 1usize])
+        let expected = u8.trunc((u32.from(hi) << 4u32) | u32.from(lo))
+        assert(actual[i] == expected)
+    }
+}
+
+test "blake2b and blake2s match rfc 7693 vectors and reject invalid parameters" {
+    let b2b_empty = b_512("")
+    assert_hex_eq(
+        Slice.as_view(b2b_empty),
+        "786a02f742015903c6c6fd852552d272912f4740e15847618a86e217f71f5419d25e1031afee585313896444934eb04b903a685b1448b755d56f701afe9be2ce",
+    )
+    let b2b_abc = b_512("abc")
+    assert_hex_eq(
+        Slice.as_view(b2b_abc),
+        "ba80a53f981c4d0d6a2797b69f12f6e94c212f14685ac4b74b12bb6fdbffa2d17d87c5392aab792dc252d5de4533cc9518d38aa8dbf1925ab92386edd4009923",
+    )
+    let b2b_256_abc = b_256("abc")
+    assert_hex_eq(
+        Slice.as_view(b2b_256_abc),
+        "bddd813c634239723171ef3fee98579b94964e3bb1cb3e427262c8c068d52319",
+    )
+
+    var k64 = OutBuf64.{ ..zeroed }
+    for i in 0usize..64usize {
+        k64.bytes[i] = u8.trunc(i)
+    }
+    let b2b_k = b_keyed(Slice.as_view(k64.bytes), "abc", 64usize) catch |_| {
+        assert(false)
+        Vec.[u8].new()
+    }
+    assert_hex_eq(
+        Vec.as_slice(b2b_k),
+        "06bbc3dedf13a31139498655251b7588ccd3bb5aaa071b2d44d8e0a04095579ed590fbfdcf941f4370ce5ce623624e7a76d33e7a8109dcda9b57d72f8f8efa51",
+    )
+    let b2b_k_empty = b_keyed("secret-key", "", 32usize) catch |_| {
+        assert(false)
+        Vec.[u8].new()
+    }
+    assert_hex_eq(
+        Vec.as_slice(b2b_k_empty),
+        "6890f20bb4aae00c40d0af8f0fadccc4f4bfb6cca14e2540e8dfad28e816c5ef",
+    )
+
+    let b2s_empty = s_256("")
+    assert_hex_eq(
+        Slice.as_view(b2s_empty),
+        "69217a3079908094e11121d042354a7c1f55b6482ca1a51e1b250dfd1ed0eef9",
+    )
+    let b2s_abc = s_256("abc")
+    assert_hex_eq(
+        Slice.as_view(b2s_abc),
+        "508c5e8c327c14e2e1a72ba34eeb452f37458b209ed63a294d999b4c86675982",
+    )
+
+    var k32 = OutBuf32.{ ..zeroed }
+    for i in 0usize..32usize {
+        k32.bytes[i] = u8.trunc(i)
+    }
+    let b2s_k = s_keyed(Slice.as_view(k32.bytes), "abc", 32usize) catch |_| {
+        assert(false)
+        Vec.[u8].new()
+    }
+    assert_hex_eq(
+        Vec.as_slice(b2s_k),
+        "a281f725754969a702f6fe36fc591b7def866e4b70173ece402fc01c064d6b65",
+    )
+    let b2s_k_empty = s_keyed("secret-key", "", 16usize) catch |_| {
+        assert(false)
+        Vec.[u8].new()
+    }
+    assert_hex_eq(
+        Vec.as_slice(b2s_k_empty),
+        "8266415269e828444661f6e06edc735e",
+    )
+
+    var bad_len = false
+    let _ = b_keyed("", "abc", 0usize) catch |e| {
+        match e {
+            .InvalidOutputLength => { bad_len = true },
+            .KeyTooLong => { assert(false) },
+        }
+        Vec.[u8].new()
+    }
+    assert(bad_len)
+
+    var bad_key = false
+    let _ = s_keyed(Slice.as_view(k64.bytes), "abc", 32usize) catch |e| {
+        match e {
+            .KeyTooLong => { bad_key = true },
+            .InvalidOutputLength => { assert(false) },
+        }
+        Vec.[u8].new()
+    }
+    assert(bad_key)
+}

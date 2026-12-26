@@ -1,0 +1,624 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+module std/crypto/chacha20
+
+import std/crypto/ct as ct
+import std/encoding/bin as bin
+
+pub enum AeadError {
+    AuthFailed,
+    InputTooLong,
+}
+
+@flat
+struct ChaChaState {
+    words: [u32; 16],
+}
+
+@flat
+struct Block64 {
+    bytes: [u8; 64],
+}
+
+@flat
+struct Key32 {
+    bytes: [u8; 32],
+}
+
+@flat
+struct Tag16 {
+    bytes: [u8; 16],
+}
+
+@flat
+struct PolyBlock17 {
+    bytes: [u8; 17],
+}
+
+@flat
+struct PolyState {
+    r: [u64; 5],
+    s: [u64; 5],
+    h: [u64; 5],
+    pad: [u32; 4],
+    buf: [u8; 16],
+    buf_len: usize,
+}
+
+fn rotl_u32(x: u32, n: u32) -> u32 {
+    (x << n) | (x >> (32u32 - n))
+}
+
+fn quarter_round(inout st: ChaChaState, a: usize, b: usize, c: usize, d: usize) {
+    st.words[a] = st.words[a] +% st.words[b]
+    st.words[d] = rotl_u32(st.words[d] ^ st.words[a], 16u32)
+    st.words[c] = st.words[c] +% st.words[d]
+    st.words[b] = rotl_u32(st.words[b] ^ st.words[c], 12u32)
+    st.words[a] = st.words[a] +% st.words[b]
+    st.words[d] = rotl_u32(st.words[d] ^ st.words[a], 8u32)
+    st.words[c] = st.words[c] +% st.words[d]
+    st.words[b] = rotl_u32(st.words[b] ^ st.words[c], 7u32)
+}
+
+fn chacha20_block(key: [u8; 32], counter: u32, nonce: [u8; 12]) -> [u8; 64] {
+    var init = ChaChaState.{ ..zeroed }
+    init.words[0usize] = 0x61707865u32
+    init.words[1usize] = 0x3320646Eu32
+    init.words[2usize] = 0x79622D32u32
+    init.words[3usize] = 0x6B206574u32
+
+    let kv = Slice.as_view(key)
+    for i in 0usize..8usize {
+        init.words[4usize + i] = bin.read_u32_le(kv, i * 4usize)
+    }
+    init.words[12usize] = counter
+    let nv = Slice.as_view(nonce)
+    init.words[13usize] = bin.read_u32_le(nv, 0usize)
+    init.words[14usize] = bin.read_u32_le(nv, 4usize)
+    init.words[15usize] = bin.read_u32_le(nv, 8usize)
+
+    var work = init
+    for _r in 0usize..10usize {
+        quarter_round(inout work, 0usize, 4usize, 8usize, 12usize)
+        quarter_round(inout work, 1usize, 5usize, 9usize, 13usize)
+        quarter_round(inout work, 2usize, 6usize, 10usize, 14usize)
+        quarter_round(inout work, 3usize, 7usize, 11usize, 15usize)
+        quarter_round(inout work, 0usize, 5usize, 10usize, 15usize)
+        quarter_round(inout work, 1usize, 6usize, 11usize, 12usize)
+        quarter_round(inout work, 2usize, 7usize, 8usize, 13usize)
+        quarter_round(inout work, 3usize, 4usize, 9usize, 14usize)
+    }
+
+    var out = Block64.{ ..zeroed }
+    var ms = Slice.as_mut(inout out.bytes)
+    for i in 0usize..16usize {
+        bin.write_u32_le(inout ms, i * 4usize, work.words[i] +% init.words[i])
+    }
+    out.bytes
+}
+
+// Applies the RFC 8439 ChaCha20 keystream in place by XORing buf starting at counter.
+// Fails with AeadError.InputTooLong if encrypting buf would overflow the 32-bit block counter.
+pub fn xor_stream(key: [u8; 32], nonce: [u8; 12], counter: u32, inout buf: view mut [u8]) fails AeadError {
+    let n = Slice.len(buf)
+    if n > 0usize {
+        let blocks_needed_minus_one = (u64.from(n) - 1u64) / 64u64
+        if blocks_needed_minus_one > (0xFFFF_FFFFu64 - u64.from(counter)) {
+            fail AeadError.InputTooLong
+        }
+    }
+    var pos: usize = 0usize
+    var ctr = counter
+    loop {
+        if pos >= n {
+            break
+        }
+        var ks = chacha20_block(key, ctr, nonce)
+        let rem = n - pos
+        let take = if rem < 64usize { rem } else { 64usize }
+        for i in 0usize..take {
+            buf[pos + i] = buf[pos + i] ^ ks[i]
+        }
+        var ks_mut = Slice.as_mut(inout ks)
+        ct.zeroize(inout ks_mut)
+        pos = pos + take
+        ctr = ctr +% 1u32
+    }
+}
+
+fn poly_init(one_time_key: [u8; 32]) -> PolyState {
+    var st = PolyState.{ ..zeroed }
+    var r_bytes = Tag16.{ ..zeroed }
+    for i in 0usize..16usize {
+        r_bytes.bytes[i] = one_time_key[i]
+    }
+    // RFC 8439 Section 2.5 clamping.
+    r_bytes.bytes[3usize] = r_bytes.bytes[3usize] & 0x0Fu8
+    r_bytes.bytes[7usize] = r_bytes.bytes[7usize] & 0x0Fu8
+    r_bytes.bytes[11usize] = r_bytes.bytes[11usize] & 0x0Fu8
+    r_bytes.bytes[15usize] = r_bytes.bytes[15usize] & 0x0Fu8
+    r_bytes.bytes[4usize] = r_bytes.bytes[4usize] & 0xFCu8
+    r_bytes.bytes[8usize] = r_bytes.bytes[8usize] & 0xFCu8
+    r_bytes.bytes[12usize] = r_bytes.bytes[12usize] & 0xFCu8
+
+    let rv = Slice.as_view(r_bytes.bytes)
+    st.r[0usize] = u64.from(bin.read_u32_le(rv, 0usize) & 0x03FFFFFFu32)
+    st.r[1usize] = u64.from((bin.read_u32_le(rv, 3usize) >> 2u32) & 0x03FFFFFFu32)
+    st.r[2usize] = u64.from((bin.read_u32_le(rv, 6usize) >> 4u32) & 0x03FFFFFFu32)
+    st.r[3usize] = u64.from((bin.read_u32_le(rv, 9usize) >> 6u32) & 0x03FFFFFFu32)
+    st.r[4usize] = u64.from((bin.read_u32_le(rv, 12usize) >> 8u32) & 0x00FFFFFFu32)
+
+    st.s[1usize] = st.r[1usize] * 5u64
+    st.s[2usize] = st.r[2usize] * 5u64
+    st.s[3usize] = st.r[3usize] * 5u64
+    st.s[4usize] = st.r[4usize] * 5u64
+
+    let kv = Slice.as_view(one_time_key)
+    st.pad[0usize] = bin.read_u32_le(kv, 16usize)
+    st.pad[1usize] = bin.read_u32_le(kv, 20usize)
+    st.pad[2usize] = bin.read_u32_le(kv, 24usize)
+    st.pad[3usize] = bin.read_u32_le(kv, 28usize)
+
+    var r_mut = Slice.as_mut(inout r_bytes.bytes)
+    ct.zeroize(inout r_mut)
+    st
+}
+
+fn poly_process_block(inout st: PolyState, blk: view [u8], len: usize) {
+    var msg = PolyBlock17.{ ..zeroed }
+    for i in 0usize..len {
+        msg.bytes[i] = blk[i]
+    }
+    msg.bytes[len] = 1u8
+    let mv = Slice.as_view(msg.bytes)
+
+    let h0 = st.h[0usize] +% u64.from(bin.read_u32_le(mv, 0usize) & 0x03FFFFFFu32)
+    let h1 = st.h[1usize] +% u64.from((bin.read_u32_le(mv, 3usize) >> 2u32) & 0x03FFFFFFu32)
+    let h2 = st.h[2usize] +% u64.from((bin.read_u32_le(mv, 6usize) >> 4u32) & 0x03FFFFFFu32)
+    let h3 = st.h[3usize] +% u64.from((bin.read_u32_le(mv, 9usize) >> 6u32) & 0x03FFFFFFu32)
+    let h4 = st.h[4usize] +% u64.from((bin.read_u32_le(mv, 12usize) >> 8u32) | (u32.from(msg.bytes[16usize]) << 24u32))
+
+    let r0 = st.r[0usize]
+    let r1 = st.r[1usize]
+    let r2 = st.r[2usize]
+    let r3 = st.r[3usize]
+    let r4 = st.r[4usize]
+    let s1 = st.s[1usize]
+    let s2 = st.s[2usize]
+    let s3 = st.s[3usize]
+    let s4 = st.s[4usize]
+
+    var d0 = (h0 *% r0) +% (h1 *% s4) +% (h2 *% s3) +% (h3 *% s2) +% (h4 *% s1)
+    var d1 = (h0 *% r1) +% (h1 *% r0) +% (h2 *% s4) +% (h3 *% s3) +% (h4 *% s2)
+    var d2 = (h0 *% r2) +% (h1 *% r1) +% (h2 *% r0) +% (h3 *% s4) +% (h4 *% s3)
+    var d3 = (h0 *% r3) +% (h1 *% r2) +% (h2 *% r1) +% (h3 *% r0) +% (h4 *% s4)
+    var d4 = (h0 *% r4) +% (h1 *% r3) +% (h2 *% r2) +% (h3 *% r1) +% (h4 *% r0)
+
+    var c = d0 >> 26u64
+    var nh0 = d0 & 0x03FFFFFFu64
+    d1 = d1 +% c
+    c = d1 >> 26u64
+    var nh1 = d1 & 0x03FFFFFFu64
+    d2 = d2 +% c
+    c = d2 >> 26u64
+    let nh2 = d2 & 0x03FFFFFFu64
+    d3 = d3 +% c
+    c = d3 >> 26u64
+    let nh3 = d3 & 0x03FFFFFFu64
+    d4 = d4 +% c
+    c = d4 >> 26u64
+    let nh4 = d4 & 0x03FFFFFFu64
+
+    nh0 = nh0 +% (c *% 5u64)
+    c = nh0 >> 26u64
+    nh0 = nh0 & 0x03FFFFFFu64
+    nh1 = nh1 +% c
+
+    st.h[0usize] = nh0
+    st.h[1usize] = nh1
+    st.h[2usize] = nh2
+    st.h[3usize] = nh3
+    st.h[4usize] = nh4
+}
+
+fn poly_update(inout st: PolyState, data: view [u8]) {
+    let n = Slice.len(data)
+    var pos: usize = 0usize
+    loop {
+        if pos >= n {
+            break
+        }
+        let space = 16usize - st.buf_len
+        let rem = n - pos
+        let take = if rem < space { rem } else { space }
+        for i in 0usize..take {
+            st.buf[st.buf_len + i] = data[pos + i]
+        }
+        st.buf_len = st.buf_len + take
+        pos = pos + take
+        if st.buf_len == 16usize {
+            let blk = st.buf
+            poly_process_block(inout st, Slice.as_view(blk), 16usize)
+            st.buf_len = 0usize
+        }
+    }
+}
+
+fn poly_pad16(inout st: PolyState, len: usize) {
+    let rem = len % 16usize
+    if rem != 0usize {
+        let zeros = Tag16.{ ..zeroed }
+        poly_update(inout st, Slice.sub(Slice.as_view(zeros.bytes), 0usize, 16usize - rem))
+    }
+}
+
+fn zeroize_u64_5(inout words: [u64; 5]) {
+    let barrier = Atomic.[u64].new(0u64)
+    let z = Atomic.load(barrier, .seq_cst)
+    for i in 0usize..5usize {
+        words[i] = z
+    }
+    var acc: u64 = 0u64
+    for i in 0usize..5usize {
+        acc = acc | words[i]
+    }
+    Atomic.store(barrier, acc, .seq_cst)
+    let _ = Atomic.load(barrier, .seq_cst)
+}
+
+fn zeroize_u32_4(inout words: [u32; 4]) {
+    let barrier = Atomic.[u32].new(0u32)
+    let z = Atomic.load(barrier, .seq_cst)
+    for i in 0usize..4usize {
+        words[i] = z
+    }
+    var acc: u32 = 0u32
+    for i in 0usize..4usize {
+        acc = acc | words[i]
+    }
+    Atomic.store(barrier, acc, .seq_cst)
+    let _ = Atomic.load(barrier, .seq_cst)
+}
+
+fn zeroize_poly_state(inout st: PolyState) {
+    var buf_mut = Slice.as_mut(inout st.buf)
+    ct.zeroize(inout buf_mut)
+    zeroize_u64_5(inout st.r)
+    zeroize_u64_5(inout st.s)
+    zeroize_u64_5(inout st.h)
+    zeroize_u32_4(inout st.pad)
+    st.buf_len = 0usize
+}
+
+fn poly_finish(inout st: PolyState) -> [u8; 16] {
+    if st.buf_len > 0usize {
+        let blk = st.buf
+        let blen = st.buf_len
+        poly_process_block(inout st, Slice.as_view(blk), blen)
+        st.buf_len = 0usize
+    }
+
+    var h0 = st.h[0usize]
+    var h1 = st.h[1usize]
+    var h2 = st.h[2usize]
+    var h3 = st.h[3usize]
+    var h4 = st.h[4usize]
+
+    var c = h1 >> 26u64
+    h1 = h1 & 0x03FFFFFFu64
+    h2 = h2 +% c
+    c = h2 >> 26u64
+    h2 = h2 & 0x03FFFFFFu64
+    h3 = h3 +% c
+    c = h3 >> 26u64
+    h3 = h3 & 0x03FFFFFFu64
+    h4 = h4 +% c
+    c = h4 >> 26u64
+    h4 = h4 & 0x03FFFFFFu64
+    h0 = h0 +% (c *% 5u64)
+    c = h0 >> 26u64
+    h0 = h0 & 0x03FFFFFFu64
+    h1 = h1 +% c
+
+    var g0 = h0 +% 5u64
+    c = g0 >> 26u64
+    g0 = g0 & 0x03FFFFFFu64
+    var g1 = h1 +% c
+    c = g1 >> 26u64
+    g1 = g1 & 0x03FFFFFFu64
+    var g2 = h2 +% c
+    c = g2 >> 26u64
+    g2 = g2 & 0x03FFFFFFu64
+    var g3 = h3 +% c
+    c = g3 >> 26u64
+    g3 = g3 & 0x03FFFFFFu64
+    let g4 = (h4 +% c) -% (1u64 << 26u64)
+
+    let mask = (g4 >> 63u64) -% 1u64
+    let nmask = ~mask
+    h0 = (h0 & nmask) | (g0 & mask)
+    h1 = (h1 & nmask) | (g1 & mask)
+    h2 = (h2 & nmask) | (g2 & mask)
+    h3 = (h3 & nmask) | (g3 & mask)
+    h4 = (h4 & nmask) | (g4 & mask)
+
+    var f0 = (h0 | (h1 << 26u64)) & 0xFFFFFFFFu64
+    var f1 = ((h1 >> 6u64) | (h2 << 20u64)) & 0xFFFFFFFFu64
+    var f2 = ((h2 >> 12u64) | (h3 << 14u64)) & 0xFFFFFFFFu64
+    var f3 = ((h3 >> 18u64) | (h4 << 8u64)) & 0xFFFFFFFFu64
+
+    f0 = f0 +% u64.from(st.pad[0usize])
+    f1 = f1 +% u64.from(st.pad[1usize]) +% (f0 >> 32u64)
+    f2 = f2 +% u64.from(st.pad[2usize]) +% (f1 >> 32u64)
+    f3 = f3 +% u64.from(st.pad[3usize]) +% (f2 >> 32u64)
+
+    var out = Tag16.{ ..zeroed }
+    var ms = Slice.as_mut(inout out.bytes)
+    bin.write_u32_le(inout ms, 0usize, u32.trunc(f0))
+    bin.write_u32_le(inout ms, 4usize, u32.trunc(f1))
+    bin.write_u32_le(inout ms, 8usize, u32.trunc(f2))
+    bin.write_u32_le(inout ms, 12usize, u32.trunc(f3))
+    zeroize_poly_state(inout st)
+    out.bytes
+}
+
+// Computes the RFC 8439 Poly1305 16-byte authentication tag of msg under one_time_key.
+pub fn poly1305_mac(one_time_key: [u8; 32], msg: view [u8]) -> [u8; 16] {
+    var st = poly_init(one_time_key)
+    poly_update(inout st, msg)
+    poly_finish(inout st)
+}
+
+fn poly1305_aead_tag(key: [u8; 32], nonce: [u8; 12], aad: view [u8], ciphertext: view [u8]) -> [u8; 16] {
+    var blk0 = chacha20_block(key, 0u32, nonce)
+    var otk = Key32.{ ..zeroed }
+    for i in 0usize..32usize {
+        otk.bytes[i] = blk0[i]
+    }
+    var st = poly_init(otk.bytes)
+    poly_update(inout st, aad)
+    poly_pad16(inout st, Slice.len(aad))
+    poly_update(inout st, ciphertext)
+    poly_pad16(inout st, Slice.len(ciphertext))
+
+    var lens = Tag16.{ ..zeroed }
+    var lens_mut = Slice.as_mut(inout lens.bytes)
+    bin.write_u64_le(inout lens_mut, 0usize, u64.from(Slice.len(aad)))
+    bin.write_u64_le(inout lens_mut, 8usize, u64.from(Slice.len(ciphertext)))
+    poly_update(inout st, Slice.as_view(lens.bytes))
+    let tag = poly_finish(inout st)
+
+    var blk0_mut = Slice.as_mut(inout blk0)
+    var otk_mut = Slice.as_mut(inout otk.bytes)
+    ct.zeroize(inout blk0_mut)
+    ct.zeroize(inout otk_mut)
+    tag
+}
+
+// Encrypts plaintext and authenticates aad and ciphertext under RFC 8439 ChaCha20-Poly1305.
+// Returns the ciphertext vector and 16-byte authentication tag.
+// Fails with AeadError.InputTooLong if plaintext exceeds the RFC 8439 32-bit counter limit.
+pub fn seal(
+    key: [u8; 32],
+    nonce: [u8; 12],
+    aad: view [u8],
+    plaintext: view [u8],
+) -> (Vec[u8], [u8; 16]) needs Alloc fails AeadError {
+    let n = Slice.len(plaintext)
+    if u64.from(n) > (0xFFFF_FFFFu64 * 64u64) {
+        fail AeadError.InputTooLong
+    }
+    var ct_buf = Vec.[u8].with_capacity(n)
+    Vec.extend_from_slice(inout ct_buf, plaintext)
+    var ct_mut = Vec.as_mut_slice(inout ct_buf)
+    xor_stream(key, nonce, 1u32, inout ct_mut)?
+    let tag = poly1305_aead_tag(key, nonce, aad, Vec.as_slice(ct_buf))
+    (move ct_buf, tag)
+}
+
+// Verifies the RFC 8439 ChaCha20-Poly1305 authentication tag in constant time before decrypting.
+// Fails with AeadError.InputTooLong if ciphertext exceeds the counter limit, or AeadError.AuthFailed
+// without allocating or decrypting plaintext when verification fails.
+pub fn open(
+    key: [u8; 32],
+    nonce: [u8; 12],
+    aad: view [u8],
+    ciphertext: view [u8],
+    tag: [u8; 16],
+) -> Vec[u8] needs Alloc fails AeadError {
+    let n = Slice.len(ciphertext)
+    if u64.from(n) > (0xFFFF_FFFFu64 * 64u64) {
+        fail AeadError.InputTooLong
+    }
+    var expected = poly1305_aead_tag(key, nonce, aad, ciphertext)
+    let ok = ct.eq_bytes(Slice.as_view(expected), Slice.as_view(tag))
+    var exp_mut = Slice.as_mut(inout expected)
+    ct.zeroize(inout exp_mut)
+    if !ok {
+        fail AeadError.AuthFailed
+    }
+    var pt_buf = Vec.[u8].with_capacity(n)
+    Vec.extend_from_slice(inout pt_buf, ciphertext)
+    var pt_mut = Vec.as_mut_slice(inout pt_buf)
+    xor_stream(key, nonce, 1u32, inout pt_mut)?
+    move pt_buf
+}
+
+fn hex_nibble(ch: u8) -> u8 {
+    if (ch >= '0') and (ch <= '9') {
+        return ch - '0'
+    }
+    if (ch >= 'a') and (ch <= 'f') {
+        return (ch - 'a') + 10u8
+    }
+    (ch - 'A') + 10u8
+}
+
+fn assert_hex_eq(actual: view [u8], expected_hex: Str) {
+    let n = Slice.len(actual)
+    assert(Slice.len(expected_hex) == (n * 2usize))
+    for i in 0usize..n {
+        let hi = hex_nibble(expected_hex[i * 2usize])
+        let lo = hex_nibble(expected_hex[(i * 2usize) + 1usize])
+        let expected = u8.trunc((u32.from(hi) << 4u32) | u32.from(lo))
+        assert(actual[i] == expected)
+    }
+}
+
+fn fill_hex(inout dst: view mut [u8], src_hex: Str) {
+    let n = Slice.len(dst)
+    assert(Slice.len(src_hex) == (n * 2usize))
+    for i in 0usize..n {
+        let hi = hex_nibble(src_hex[i * 2usize])
+        let lo = hex_nibble(src_hex[(i * 2usize) + 1usize])
+        dst[i] = u8.trunc((u32.from(hi) << 4u32) | u32.from(lo))
+    }
+}
+
+@flat
+struct Nonce12 {
+    bytes: [u8; 12],
+}
+
+@flat
+struct Block65 {
+    bytes: [u8; 65],
+}
+
+test "chacha20 poly1305 and aead match rfc 8439 vectors and reject tampering" {
+    // RFC 8439 Section 2.3.2 ChaCha20 block test vector.
+    var k232 = Key32.{ ..zeroed }
+    for i in 0usize..32usize {
+        k232.bytes[i] = u8.trunc(i)
+    }
+    let n232: [u8; 12] = [0x00u8, 0x00u8, 0x00u8, 0x09u8, 0x00u8, 0x00u8, 0x00u8, 0x4Au8, 0x00u8, 0x00u8, 0x00u8, 0x00u8]
+    var zblk = Block64.{ ..zeroed }
+    var zmut = Slice.as_mut(inout zblk.bytes)
+    xor_stream(k232.bytes, n232, 1u32, inout zmut) catch |_| {
+        assert(false)
+    }
+    assert_hex_eq(
+        Slice.as_view(zblk.bytes),
+        "10f1e7e4d13b5915500fdd1fa32071c4c7d1f4c733c068030422aa9ac3d46c4ed2826446079faa0914c2d705d98b02a2b5129cd1de164eb9cbd083e8a2503c4e",
+    )
+
+    // At counter = 0xFFFFFFFF, 64 bytes succeed and 65 bytes fail with InputTooLong.
+    var edge64 = Block64.{ ..zeroed }
+    var edge64_m = Slice.as_mut(inout edge64.bytes)
+    xor_stream(k232.bytes, n232, 0xFFFF_FFFFu32, inout edge64_m) catch |_| {
+        assert(false)
+    }
+    var edge65 = Block65.{ ..zeroed }
+    var edge65_m = Slice.as_mut(inout edge65.bytes)
+    var saw_overflow = false
+    xor_stream(k232.bytes, n232, 0xFFFF_FFFFu32, inout edge65_m) catch |e| {
+        match e {
+            .InputTooLong => { saw_overflow = true },
+            .AuthFailed => { assert(false) },
+        }
+    }
+    assert(saw_overflow)
+
+    // RFC 8439 Section 2.5.2 Poly1305 test vector.
+    var poly_k = Key32.{ ..zeroed }
+    var poly_km = Slice.as_mut(inout poly_k.bytes)
+    fill_hex(inout poly_km, "85d6be7857556d337f4452fe42d506a80103808afb0db2fd4abff6af4149f51b")
+    let poly_tag = poly1305_mac(poly_k.bytes, "Cryptographic Forum Research Group")
+    assert_hex_eq(Slice.as_view(poly_tag), "a8061dc1305136c6c22b8baf0c0127a9")
+
+    // Poly1305 [2^130 - 5, 2^130 - 1] reduction boundary tests (r = 1, s = 0).
+    var poly_r1 = Key32.{ ..zeroed }
+    poly_r1.bytes[0usize] = 1u8
+    var msg_p2 = Key32.{ ..zeroed }
+    for i in 0usize..32usize {
+        msg_p2.bytes[i] = 0xFFu8
+    }
+    let tag_p2 = poly1305_mac(poly_r1.bytes, Slice.as_view(msg_p2.bytes))
+    assert_hex_eq(Slice.as_view(tag_p2), "03000000000000000000000000000000")
+    msg_p2.bytes[16usize] = 0xFCu8
+    let tag_p5 = poly1305_mac(poly_r1.bytes, Slice.as_view(msg_p2.bytes))
+    assert_hex_eq(Slice.as_view(tag_p5), "00000000000000000000000000000000")
+
+    // RFC 8439 Section 2.8.2 AEAD ChaCha20-Poly1305 sunscreen test vector.
+    var aead_k = Key32.{ ..zeroed }
+    var aead_km = Slice.as_mut(inout aead_k.bytes)
+    fill_hex(inout aead_km, "808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f")
+
+    var aead_n = Nonce12.{ ..zeroed }
+    var aead_nm = Slice.as_mut(inout aead_n.bytes)
+    fill_hex(inout aead_nm, "070000004041424344454647")
+
+    var aead_aad = Nonce12.{ ..zeroed }
+    var aead_aadm = Slice.as_mut(inout aead_aad.bytes)
+    fill_hex(inout aead_aadm, "50515253c0c1c2c3c4c5c6c7")
+
+    let pt: Str = "Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it."
+    let (ct_out, tag_out) = seal(aead_k.bytes, aead_n.bytes, Slice.as_view(aead_aad.bytes), pt) catch |_| {
+        assert(false)
+        (Vec.[u8].new(), (Tag16.{ ..zeroed }).bytes)
+    }
+    assert_hex_eq(
+        Vec.as_slice(ct_out),
+        "d31a8d34648e60db7b86afbc53ef7ec2a4aded51296e08fea9e2b5a736ee62d63dbea45e8ca9671282fafb69da92728b1a71de0a9e060b2905d6a5b67ecd3b3692ddbd7f2d778b8c9803aee328091b58fab324e4fad675945585808b4831d7bc3ff4def08e4b7a9de576d26586cec64b6116",
+    )
+    assert_hex_eq(Slice.as_view(tag_out), "1ae10b594f09e26a7e902ecbd0600691")
+
+    let opened = open(aead_k.bytes, aead_n.bytes, Slice.as_view(aead_aad.bytes), Vec.as_slice(ct_out), tag_out) catch |_| {
+        assert(false)
+        Vec.[u8].new()
+    }
+    assert(Vec.as_slice(opened) == pt)
+
+    // Empty plaintext and empty AAD round-trip.
+    let (empty_ct, empty_tag) = seal(aead_k.bytes, aead_n.bytes, "", "") catch |_| {
+        assert(false)
+        (Vec.[u8].new(), (Tag16.{ ..zeroed }).bytes)
+    }
+    assert(Vec.is_empty(empty_ct))
+    let empty_pt = open(aead_k.bytes, aead_n.bytes, "", Vec.as_slice(empty_ct), empty_tag) catch |_| {
+        assert(false)
+        Vec.[u8].new()
+    }
+    assert(Vec.is_empty(empty_pt))
+
+    // Tampered tag rejection.
+    var bad_tag = tag_out
+    bad_tag[0usize] = bad_tag[0usize] ^ 0x01u8
+    var rejected_tag = false
+    let _ = open(aead_k.bytes, aead_n.bytes, Slice.as_view(aead_aad.bytes), Vec.as_slice(ct_out), bad_tag) catch |e| {
+        match e {
+            .AuthFailed => { rejected_tag = true },
+            .InputTooLong => { assert(false) },
+        }
+        Vec.[u8].new()
+    }
+    assert(rejected_tag)
+
+    // Tampered ciphertext rejection.
+    var bad_ct = Vec.[u8].with_capacity(Vec.len(ct_out))
+    Vec.extend_from_slice(inout bad_ct, Vec.as_slice(ct_out))
+    bad_ct[5usize] = bad_ct[5usize] ^ 0x80u8
+    var rejected_ct = false
+    let _ = open(aead_k.bytes, aead_n.bytes, Slice.as_view(aead_aad.bytes), Vec.as_slice(bad_ct), tag_out) catch |e| {
+        match e {
+            .AuthFailed => { rejected_ct = true },
+            .InputTooLong => { assert(false) },
+        }
+        Vec.[u8].new()
+    }
+    assert(rejected_ct)
+
+    // Tampered AAD rejection.
+    var bad_aad = aead_aad
+    bad_aad.bytes[0usize] = bad_aad.bytes[0usize] ^ 0x01u8
+    var rejected_aad = false
+    let _ = open(aead_k.bytes, aead_n.bytes, Slice.as_view(bad_aad.bytes), Vec.as_slice(ct_out), tag_out) catch |e| {
+        match e {
+            .AuthFailed => { rejected_aad = true },
+            .InputTooLong => { assert(false) },
+        }
+        Vec.[u8].new()
+    }
+    assert(rejected_aad)
+}

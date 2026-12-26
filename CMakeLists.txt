@@ -101,6 +101,7 @@ if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING)
         tests/StdOrderedLogPerfTest.cpp
         tests/StdUnicodeTomlBigintTest.cpp
         tests/StdOsRaceTest.cpp
+        tests/StdCryptoTest.cpp
     )
     target_compile_definitions(stria_tests PRIVATE
         STRIA_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"

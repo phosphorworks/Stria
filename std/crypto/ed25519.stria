@@ -1,0 +1,687 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+module std/crypto/ed25519
+
+import std/crypto/ct as ct
+import std/crypto/sha512 as sha512
+
+const ED_D: [i64; 16] = [
+    0x78A3i64, 0x1359i64, 0x4DCAi64, 0x75EBi64, 0xD8ABi64, 0x4141i64, 0x0A4Di64, 0x0070i64,
+    0xE898i64, 0x7779i64, 0x4079i64, 0x8CC7i64, 0xFE73i64, 0x2B6Fi64, 0x6CEEi64, 0x5203i64,
+]
+
+const ED_D2: [i64; 16] = [
+    0xF159i64, 0x26B2i64, 0x9B94i64, 0xEBD6i64, 0xB156i64, 0x8283i64, 0x149Ai64, 0x00E0i64,
+    0xD130i64, 0xEEF3i64, 0x80F2i64, 0x198Ei64, 0xFCE7i64, 0x56DFi64, 0xD9DCi64, 0x2406i64,
+]
+
+const ED_I: [i64; 16] = [
+    0xA0B0i64, 0x4A0Ei64, 0x1B27i64, 0xC4EEi64, 0xE478i64, 0xAD2Fi64, 0x1806i64, 0x2F43i64,
+    0xD7A7i64, 0x3DFBi64, 0x0099i64, 0x2B4Di64, 0xDF0Bi64, 0x4FC1i64, 0x2480i64, 0x2B83i64,
+]
+
+const ED_BX: [i64; 16] = [
+    0xD51Ai64, 0x8F25i64, 0x2D60i64, 0xC956i64, 0xA7B2i64, 0x9525i64, 0xC760i64, 0x692Ci64,
+    0xDC5Ci64, 0xFDD6i64, 0xE231i64, 0xC0A4i64, 0x53FEi64, 0xCD6Ei64, 0x36D3i64, 0x2169i64,
+]
+
+const ED_BY: [i64; 16] = [
+    0x6658i64, 0x6666i64, 0x6666i64, 0x6666i64, 0x6666i64, 0x6666i64, 0x6666i64, 0x6666i64,
+    0x6666i64, 0x6666i64, 0x6666i64, 0x6666i64, 0x6666i64, 0x6666i64, 0x6666i64, 0x6666i64,
+]
+
+// Group order L = 2^252 + 27742317777372353535851937790883648493 in little-endian bytes.
+const ED_L: [u8; 32] = [
+    0xEDu8, 0xD3u8, 0xF5u8, 0x5Cu8, 0x1Au8, 0x63u8, 0x12u8, 0x58u8,
+    0xD6u8, 0x9Cu8, 0xF7u8, 0xA2u8, 0xDEu8, 0xF9u8, 0xDEu8, 0x14u8,
+    0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x10u8,
+]
+
+@flat
+struct Gf {
+    limbs: [i64; 16],
+}
+
+@flat
+struct WideProd {
+    limbs: [i64; 31],
+}
+
+@flat
+struct ScalarWide {
+    bytes: [i64; 64],
+}
+
+@flat
+struct Point {
+    x: Gf,
+    y: Gf,
+    z: Gf,
+    t: Gf,
+}
+
+@flat
+struct UnpackResult {
+    ok: bool,
+    point: Point,
+}
+
+@flat
+struct Buf32 {
+    bytes: [u8; 32],
+}
+
+@flat
+struct Buf64 {
+    bytes: [u8; 64],
+}
+
+fn gf_zero() -> Gf {
+    Gf.{ ..zeroed }
+}
+
+fn gf_one() -> Gf {
+    var r = Gf.{ ..zeroed }
+    r.limbs[0usize] = 1i64
+    r
+}
+
+fn gf_from_const(vals: [i64; 16]) -> Gf {
+    Gf.{ limbs: vals }
+}
+
+fn gf_carry(inout o: Gf) {
+    for i in 0usize..16usize {
+        o.limbs[i] = o.limbs[i] +% 65536i64
+        let c = o.limbs[i] >> 16i64
+        if i < 15usize {
+            o.limbs[i + 1usize] = o.limbs[i + 1usize] +% (c -% 1i64)
+        } else {
+            o.limbs[0usize] = o.limbs[0usize] +% ((c -% 1i64) *% 38i64)
+        }
+        o.limbs[i] = o.limbs[i] -% (c << 16i64)
+    }
+}
+
+fn gf_sel(inout p: Gf, inout q: Gf, b: i64) {
+    let c = 0i64 -% b
+    for i in 0usize..16usize {
+        let t = c & (p.limbs[i] ^ q.limbs[i])
+        p.limbs[i] = p.limbs[i] ^ t
+        q.limbs[i] = q.limbs[i] ^ t
+    }
+}
+
+fn gf_add(a: Gf, b: Gf) -> Gf {
+    var o = Gf.{ ..zeroed }
+    for i in 0usize..16usize {
+        o.limbs[i] = a.limbs[i] +% b.limbs[i]
+    }
+    o
+}
+
+fn gf_sub(a: Gf, b: Gf) -> Gf {
+    var o = Gf.{ ..zeroed }
+    for i in 0usize..16usize {
+        o.limbs[i] = a.limbs[i] -% b.limbs[i]
+    }
+    o
+}
+
+fn gf_neg(a: Gf) -> Gf {
+    gf_sub(gf_zero(), a)
+}
+
+fn gf_mul(a: Gf, b: Gf) -> Gf {
+    var t = WideProd.{ ..zeroed }
+    for i in 0usize..16usize {
+        for j in 0usize..16usize {
+            t.limbs[i + j] = t.limbs[i + j] +% (a.limbs[i] *% b.limbs[j])
+        }
+    }
+    for i in 0usize..15usize {
+        t.limbs[i] = t.limbs[i] +% (38i64 *% t.limbs[i + 16usize])
+    }
+    var o = Gf.{ ..zeroed }
+    for i in 0usize..16usize {
+        o.limbs[i] = t.limbs[i]
+    }
+    gf_carry(inout o)
+    gf_carry(inout o)
+    o
+}
+
+fn gf_sq(a: Gf) -> Gf {
+    gf_mul(a, a)
+}
+
+fn gf_inv(x: Gf) -> Gf {
+    var c = x
+    var a: i32 = 253
+    loop {
+        if a < 0 {
+            break
+        }
+        c = gf_sq(c)
+        if (a != 2) and (a != 4) {
+            c = gf_mul(c, x)
+        }
+        a = a - 1
+    }
+    c
+}
+
+fn gf_pow2523(x: Gf) -> Gf {
+    var c = x
+    var a: i32 = 250
+    loop {
+        if a < 0 {
+            break
+        }
+        c = gf_sq(c)
+        if a != 1 {
+            c = gf_mul(c, x)
+        }
+        a = a - 1
+    }
+    c
+}
+
+fn gf_pack(n: Gf) -> [u8; 32] {
+    var t = n
+    gf_carry(inout t)
+    gf_carry(inout t)
+    gf_carry(inout t)
+    var m = Gf.{ ..zeroed }
+    for _j in 0usize..2usize {
+        m.limbs[0usize] = t.limbs[0usize] -% 0xFFEDi64
+        for i in 1usize..15usize {
+            m.limbs[i] = (t.limbs[i] -% 0xFFFFi64) -% ((m.limbs[i - 1usize] >> 16i64) & 1i64)
+            m.limbs[i - 1usize] = m.limbs[i - 1usize] & 0xFFFFi64
+        }
+        m.limbs[15usize] = (t.limbs[15usize] -% 0x7FFFi64) -% ((m.limbs[14usize] >> 16i64) & 1i64)
+        let b = (m.limbs[15usize] >> 16i64) & 1i64
+        m.limbs[14usize] = m.limbs[14usize] & 0xFFFFi64
+        gf_sel(inout t, inout m, 1i64 -% b)
+    }
+    var out = Buf32.{ ..zeroed }
+    for i in 0usize..16usize {
+        out.bytes[2usize * i] = u8.trunc(t.limbs[i] & 0xFFi64)
+        out.bytes[(2usize * i) + 1usize] = u8.trunc((t.limbs[i] >> 8i64) & 0xFFi64)
+    }
+    out.bytes
+}
+
+fn gf_is_zero(a: Gf) -> bool {
+    let packed = gf_pack(a)
+    let zeros = Buf32.{ ..zeroed }
+    ct.eq_bytes(Slice.as_view(packed), Slice.as_view(zeros.bytes))
+}
+
+fn point_neutral() -> Point {
+    Point.{
+        x: gf_zero(),
+        y: gf_one(),
+        z: gf_one(),
+        t: gf_zero(),
+    }
+}
+
+fn point_base() -> Point {
+    let bx = gf_from_const(ED_BX)
+    let by = gf_from_const(ED_BY)
+    Point.{
+        x: bx,
+        y: by,
+        z: gf_one(),
+        t: gf_mul(bx, by),
+    }
+}
+
+fn point_cswap(inout p: Point, inout q: Point, b: i64) {
+    gf_sel(inout p.x, inout q.x, b)
+    gf_sel(inout p.y, inout q.y, b)
+    gf_sel(inout p.z, inout q.z, b)
+    gf_sel(inout p.t, inout q.t, b)
+}
+
+fn point_add(inout p: Point, q: Point) {
+    let a = gf_mul(gf_sub(p.y, p.x), gf_sub(q.y, q.x))
+    let b = gf_mul(gf_add(p.y, p.x), gf_add(q.y, q.x))
+    let d2 = gf_from_const(ED_D2)
+    let c = gf_mul(gf_mul(p.t, q.t), d2)
+    let zz = gf_mul(p.z, q.z)
+    let d = gf_add(zz, zz)
+    let e = gf_sub(b, a)
+    let f = gf_sub(d, c)
+    let g = gf_add(d, c)
+    let h = gf_add(b, a)
+
+    p.x = gf_mul(e, f)
+    p.y = gf_mul(h, g)
+    p.t = gf_mul(e, h)
+    p.z = gf_mul(g, f)
+}
+
+fn point_scalarmult(base: Point, scalar: view [u8]) -> Point {
+    assert(Slice.len(scalar) == 32usize)
+    var p = point_neutral()
+    var q = base
+    var bit_idx: i32 = 255
+    loop {
+        if bit_idx < 0 {
+            break
+        }
+        let byte_pos = usize.trunc(bit_idx >> 3)
+        let bit_pos = u8.trunc(bit_idx & 7)
+        let b = i64.from((scalar[byte_pos] >> bit_pos) & 1u8)
+        point_cswap(inout p, inout q, b)
+        point_add(inout q, p)
+        let p_copy = p
+        point_add(inout p, p_copy)
+        point_cswap(inout p, inout q, b)
+        bit_idx = bit_idx - 1
+    }
+    p
+}
+
+fn point_pack(p: Point) -> [u8; 32] {
+    let zi = gf_inv(p.z)
+    let tx = gf_mul(p.x, zi)
+    let ty = gf_mul(p.y, zi)
+    var out = gf_pack(ty)
+    let x_bytes = gf_pack(tx)
+    let sign = (x_bytes[0usize] & 1u8) << 7u8
+    out[31usize] = out[31usize] | sign
+    out
+}
+
+fn is_canonical_field_bytes(encoded: [u8; 32]) -> bool {
+    let top = encoded[31usize] & 0x7Fu8
+    if top < 0x7Fu8 {
+        return true
+    }
+    for i in 1usize..31usize {
+        if encoded[i] < 0xFFu8 {
+            return true
+        }
+    }
+    encoded[0usize] < 0xEDu8
+}
+
+// Strictly decodes an RFC 8032 compressed Edwards point, rejecting y >= p, off-curve points, and negative zero.
+fn point_unpack_strict(encoded: [u8; 32]) -> UnpackResult {
+    if !is_canonical_field_bytes(encoded) {
+        return UnpackResult.{ ok: false, point: point_neutral() }
+    }
+    var y = Gf.{ ..zeroed }
+    for i in 0usize..16usize {
+        y.limbs[i] = i64.from(encoded[2usize * i]) +% (i64.from(encoded[(2usize * i) + 1usize]) << 8i64)
+    }
+    y.limbs[15usize] = y.limbs[15usize] & 0x7FFFi64
+
+    let y2 = gf_sq(y)
+    let u = gf_sub(y2, gf_one())
+    let d = gf_from_const(ED_D)
+    let v = gf_add(gf_mul(d, y2), gf_one())
+
+    let v2 = gf_sq(v)
+    let v3 = gf_mul(v2, v)
+    let v7 = gf_mul(gf_sq(v3), v)
+    var x = gf_mul(gf_mul(u, v3), gf_pow2523(gf_mul(u, v7)))
+
+    let chk1 = gf_sub(gf_mul(v, gf_sq(x)), u)
+    if !gf_is_zero(chk1) {
+        x = gf_mul(x, gf_from_const(ED_I))
+        let chk2 = gf_sub(gf_mul(v, gf_sq(x)), u)
+        if !gf_is_zero(chk2) {
+            return UnpackResult.{ ok: false, point: point_neutral() }
+        }
+    }
+
+    let sign = (encoded[31usize] >> 7u8) & 1u8
+    let x_bytes = gf_pack(x)
+    let zeros = Buf32.{ ..zeroed }
+    if ct.eq_bytes(Slice.as_view(x_bytes), Slice.as_view(zeros.bytes)) and (sign == 1u8) {
+        return UnpackResult.{ ok: false, point: point_neutral() }
+    }
+    if (x_bytes[0usize] & 1u8) != sign {
+        x = gf_neg(x)
+    }
+
+    UnpackResult.{
+        ok: true,
+        point: Point.{
+            x: x,
+            y: y,
+            z: gf_one(),
+            t: gf_mul(x, y),
+        },
+    }
+}
+
+fn is_canonical_scalar(s: [u8; 32]) -> bool {
+    var i: i32 = 31
+    loop {
+        if i < 0 {
+            break
+        }
+        let idx = usize.trunc(i)
+        if s[idx] < ED_L[idx] {
+            return true
+        }
+        if s[idx] > ED_L[idx] {
+            return false
+        }
+        i = i - 1
+    }
+    false
+}
+
+fn mod_l(inout x: ScalarWide) -> [u8; 32] {
+    var i: i32 = 63
+    loop {
+        if i < 32 {
+            break
+        }
+        let iu = usize.trunc(i)
+        var carry: i64 = 0i64
+        let start = iu - 32usize
+        let end = iu - 12usize
+        for j in start..end {
+            let li = i64.from(ED_L[j - start])
+            x.bytes[j] = x.bytes[j] +% (carry -% ((16i64 *% x.bytes[iu]) *% li))
+            carry = (x.bytes[j] +% 128i64) >> 8i64
+            x.bytes[j] = x.bytes[j] -% (carry << 8i64)
+        }
+        x.bytes[end] = x.bytes[end] +% carry
+        x.bytes[iu] = 0i64
+        i = i - 1
+    }
+
+    var carry: i64 = 0i64
+    let q = x.bytes[31usize] >> 4i64
+    for j in 0usize..32usize {
+        x.bytes[j] = x.bytes[j] +% (carry -% (q *% i64.from(ED_L[j])))
+        carry = x.bytes[j] >> 8i64
+        x.bytes[j] = x.bytes[j] & 255i64
+    }
+    for j in 0usize..32usize {
+        x.bytes[j] = x.bytes[j] -% (carry *% i64.from(ED_L[j]))
+    }
+
+    var out = Buf32.{ ..zeroed }
+    for j in 0usize..32usize {
+        x.bytes[j + 1usize] = x.bytes[j + 1usize] +% (x.bytes[j] >> 8i64)
+        out.bytes[j] = u8.trunc(x.bytes[j] & 255i64)
+    }
+    out.bytes
+}
+
+fn reduce_hash_mod_l(digest: [u8; 64]) -> [u8; 32] {
+    var wide = ScalarWide.{ ..zeroed }
+    for i in 0usize..64usize {
+        wide.bytes[i] = i64.from(digest[i])
+    }
+    mod_l(inout wide)
+}
+
+fn clamp_scalar(h: [u8; 64]) -> [u8; 32] {
+    var a = Buf32.{ ..zeroed }
+    for i in 0usize..32usize {
+        a.bytes[i] = h[i]
+    }
+    a.bytes[0usize] = a.bytes[0usize] & 248u8
+    a.bytes[31usize] = (a.bytes[31usize] & 63u8) | 64u8
+    a.bytes
+}
+
+// Derives the RFC 8032 Ed25519 32-byte public key from a 32-byte secret seed.
+pub fn public_key(seed: [u8; 32]) -> [u8; 32] {
+    var sh = sha512.new()
+    sha512.update(inout sh, Slice.as_view(seed))
+    var h = sha512.finish(inout sh)
+    sha512.zeroize_state(inout sh)
+
+    var a = clamp_scalar(h)
+    let pub_pt = point_scalarmult(point_base(), Slice.as_view(a))
+    let out = point_pack(pub_pt)
+
+    var h_mut = Slice.as_mut(inout h)
+    var a_mut = Slice.as_mut(inout a)
+    ct.zeroize(inout h_mut)
+    ct.zeroize(inout a_mut)
+    out
+}
+
+// Computes the deterministic RFC 8032 Ed25519 64-byte signature of msg under seed.
+pub fn sign(seed: [u8; 32], msg: view [u8]) -> [u8; 64] {
+    var sh = sha512.new()
+    sha512.update(inout sh, Slice.as_view(seed))
+    var h = sha512.finish(inout sh)
+    sha512.zeroize_state(inout sh)
+
+    var a = clamp_scalar(h)
+    let pub_bytes = point_pack(point_scalarmult(point_base(), Slice.as_view(a)))
+
+    // r = SHA-512(prefix || msg) mod L.
+    var rh = sha512.new()
+    sha512.update(inout rh, Slice.sub(Slice.as_view(h), 32usize, 64usize))
+    sha512.update(inout rh, msg)
+    var r_digest = sha512.finish(inout rh)
+    sha512.zeroize_state(inout rh)
+    var r = reduce_hash_mod_l(r_digest)
+
+    // R = [r]B.
+    let r_bytes = point_pack(point_scalarmult(point_base(), Slice.as_view(r)))
+
+    // k = SHA-512(R || pub || msg) mod L.
+    var kh = sha512.new()
+    sha512.update(inout kh, Slice.as_view(r_bytes))
+    sha512.update(inout kh, Slice.as_view(pub_bytes))
+    sha512.update(inout kh, msg)
+    let k_digest = sha512.finish(inout kh)
+    sha512.zeroize_state(inout kh)
+    let k = reduce_hash_mod_l(k_digest)
+
+    // S = (r + k * a) mod L.
+    var s_wide = ScalarWide.{ ..zeroed }
+    for i in 0usize..32usize {
+        s_wide.bytes[i] = i64.from(r[i])
+    }
+    for i in 0usize..32usize {
+        for j in 0usize..32usize {
+            s_wide.bytes[i + j] = s_wide.bytes[i + j] +% (i64.from(k[i]) *% i64.from(a[j]))
+        }
+    }
+    let s_bytes = mod_l(inout s_wide)
+
+    var sig = Buf64.{ ..zeroed }
+    for i in 0usize..32usize {
+        sig.bytes[i] = r_bytes[i]
+        sig.bytes[32usize + i] = s_bytes[i]
+    }
+
+    var h_mut = Slice.as_mut(inout h)
+    var a_mut = Slice.as_mut(inout a)
+    var rd_mut = Slice.as_mut(inout r_digest)
+    var r_mut = Slice.as_mut(inout r)
+    ct.zeroize(inout h_mut)
+    ct.zeroize(inout a_mut)
+    ct.zeroize(inout rd_mut)
+    ct.zeroize(inout r_mut)
+    sig.bytes
+}
+
+// Verifies an RFC 8032 Ed25519 signature using the cofactorless equation [S]B = R + [k]A.
+// Rejects non-canonical S >= L, non-canonical y >= p, negative zero, and off-curve points.
+// Small-order public keys are not rejected when R and S satisfy the cofactorless equation.
+pub fn verify(pub_key: [u8; 32], msg: view [u8], sig: [u8; 64]) -> bool {
+    var r_enc = Buf32.{ ..zeroed }
+    var s_enc = Buf32.{ ..zeroed }
+    for i in 0usize..32usize {
+        r_enc.bytes[i] = sig[i]
+        s_enc.bytes[i] = sig[32usize + i]
+    }
+
+    if !is_canonical_scalar(s_enc.bytes) {
+        return false
+    }
+
+    let pub_dec = point_unpack_strict(pub_key)
+    if !pub_dec.ok {
+        return false
+    }
+
+    let r_dec = point_unpack_strict(r_enc.bytes)
+    if !r_dec.ok {
+        return false
+    }
+
+    var kh = sha512.new()
+    sha512.update(inout kh, Slice.as_view(r_enc.bytes))
+    sha512.update(inout kh, Slice.as_view(pub_key))
+    sha512.update(inout kh, msg)
+    let k_digest = sha512.finish(inout kh)
+    let k = reduce_hash_mod_l(k_digest)
+
+    let neg_a = Point.{
+        x: gf_neg(pub_dec.point.x),
+        y: pub_dec.point.y,
+        z: pub_dec.point.z,
+        t: gf_neg(pub_dec.point.t),
+    }
+
+    var lhs = point_scalarmult(point_base(), Slice.as_view(s_enc.bytes))
+    let rhs_neg = point_scalarmult(neg_a, Slice.as_view(k))
+    point_add(inout lhs, rhs_neg)
+
+    let check_r = point_pack(lhs)
+    ct.eq_bytes(Slice.as_view(check_r), Slice.as_view(r_enc.bytes))
+}
+
+fn hex_nibble(ch: u8) -> u8 {
+    if (ch >= '0') and (ch <= '9') {
+        return ch - '0'
+    }
+    if (ch >= 'a') and (ch <= 'f') {
+        return (ch - 'a') + 10u8
+    }
+    (ch - 'A') + 10u8
+}
+
+fn assert_hex_eq(actual: view [u8], expected_hex: Str) {
+    let n = Slice.len(actual)
+    assert(Slice.len(expected_hex) == (n * 2usize))
+    for i in 0usize..n {
+        let hi = hex_nibble(expected_hex[i * 2usize])
+        let lo = hex_nibble(expected_hex[(i * 2usize) + 1usize])
+        let expected = u8.trunc((u32.from(hi) << 4u32) | u32.from(lo))
+        assert(actual[i] == expected)
+    }
+}
+
+fn parse_hex32(src_hex: Str) -> [u8; 32] {
+    var out = Buf32.{ ..zeroed }
+    assert(Slice.len(src_hex) == 64usize)
+    for i in 0usize..32usize {
+        let hi = hex_nibble(src_hex[i * 2usize])
+        let lo = hex_nibble(src_hex[(i * 2usize) + 1usize])
+        out.bytes[i] = u8.trunc((u32.from(hi) << 4u32) | u32.from(lo))
+    }
+    out.bytes
+}
+
+test "ed25519 matches rfc 8032 vectors and rejects mutation and non-canonical encodings" {
+    // RFC 8032 Section 7.1 Test Vector 1 (empty message).
+    let seed1 = parse_hex32("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60")
+    let pub1 = public_key(seed1)
+    assert_hex_eq(Slice.as_view(pub1), "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a")
+    let sig1 = sign(seed1, "")
+    assert_hex_eq(
+        Slice.as_view(sig1),
+        "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b",
+    )
+    assert(verify(pub1, "", sig1))
+
+    // RFC 8032 Section 7.1 Test Vector 2 (0x72).
+    let seed2 = parse_hex32("4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb")
+    let pub2 = public_key(seed2)
+    assert_hex_eq(Slice.as_view(pub2), "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c")
+    let msg2: [u8; 1] = [0x72u8]
+    let sig2 = sign(seed2, Slice.as_view(msg2))
+    assert_hex_eq(
+        Slice.as_view(sig2),
+        "92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69da085ac1e43e15996e458f3613d0f11d8c387b2eaeb4302aeeb00d291612bb0c00",
+    )
+    assert(verify(pub2, Slice.as_view(msg2), sig2))
+
+    // RFC 8032 Section 7.1 Test Vector 3 (0xaf82).
+    let seed3 = parse_hex32("c5aa8df43f9f837bedb7442f31dcb7b166d38535076f094b85ce3a2e0b4458f7")
+    let pub3 = public_key(seed3)
+    assert_hex_eq(Slice.as_view(pub3), "fc51cd8e6218a1a38da47ed00230f0580816ed13ba3303ac5deb911548908025")
+    let msg3: [u8; 2] = [0xAFu8, 0x82u8]
+    let sig3 = sign(seed3, Slice.as_view(msg3))
+    assert_hex_eq(
+        Slice.as_view(sig3),
+        "6291d657deec24024827e69c3abe01a30ce548a284743a445e3680d7db5ac3ac18ff9b538d16f290ae67f760984dc6594a7c15e9716ed28dc027beceea1ec40a",
+    )
+    assert(verify(pub3, Slice.as_view(msg3), sig3))
+
+    // Mutated message rejection.
+    let bad_msg3: [u8; 2] = [0xAFu8, 0x83u8]
+    assert(!verify(pub3, Slice.as_view(bad_msg3), sig3))
+
+    // Mutated signature rejection.
+    var bad_sig3 = sig3
+    bad_sig3[0usize] = bad_sig3[0usize] ^ 0x01u8
+    assert(!verify(pub3, Slice.as_view(msg3), bad_sig3))
+
+    // Non-canonical S >= L rejection (S' = S + L).
+    var malleable_sig = sig1
+    var carry: u16 = 0u16
+    for i in 0usize..32usize {
+        let sum = u16.from(malleable_sig[32usize + i]) + u16.from(ED_L[i]) + carry
+        malleable_sig[32usize + i] = u8.trunc(sum & 0xFFu16)
+        carry = sum >> 8u16
+    }
+    assert(!verify(pub1, "", malleable_sig))
+
+    // Non-canonical public key y >= p rejection (y = p = 2^255 - 19).
+    var non_canon_pub = Buf32.{ ..zeroed }
+    non_canon_pub.bytes[0usize] = 0xEDu8
+    for i in 1usize..31usize {
+        non_canon_pub.bytes[i] = 0xFFu8
+    }
+    non_canon_pub.bytes[31usize] = 0x7Fu8
+    assert(!verify(non_canon_pub.bytes, "", sig1))
+
+    // Exact S == L boundary rejection.
+    var exact_l_sig = sig1
+    for i in 0usize..32usize {
+        exact_l_sig[32usize + i] = ED_L[i]
+    }
+    assert(!verify(pub1, "", exact_l_sig))
+
+    // Non-canonical R encoding (y >= p) rejection.
+    var non_canon_r_sig = sig1
+    for i in 0usize..32usize {
+        non_canon_r_sig[i] = non_canon_pub.bytes[i]
+    }
+    assert(!verify(pub1, "", non_canon_r_sig))
+
+    // Negative zero public key (y = 1, x = 0, sign bit = 1) rejection.
+    var neg_zero_pub = Buf32.{ ..zeroed }
+    neg_zero_pub.bytes[0usize] = 1u8
+    neg_zero_pub.bytes[31usize] = 0x80u8
+    assert(!point_unpack_strict(neg_zero_pub.bytes).ok)
+    assert(!verify(neg_zero_pub.bytes, "", sig1))
+
+    // Off-curve public key (y = 2 has no square root for x^2 = (y^2 - 1)/(d*y^2 + 1)) rejection.
+    var off_curve_pub = Buf32.{ ..zeroed }
+    off_curve_pub.bytes[0usize] = 2u8
+    assert(!point_unpack_strict(off_curve_pub.bytes).ok)
+    assert(!verify(off_curve_pub.bytes, "", sig1))
+}
