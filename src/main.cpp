@@ -1319,7 +1319,7 @@ int runNativeEmitBuild(std::string_view cmdLabel, const std::string& inputPath, 
         if (!isSafeOutputStem(stem)) {
             stem = "a.out";
         }
-        if (target == Stria::NativeTarget::Wasm32) {
+        if (target == Stria::NativeTarget::Wasm32 || target == Stria::NativeTarget::Wasm64) {
             binPath = stem + ".wasm";
         } else if (target == Stria::NativeTarget::X86_64WindowsCoff
                    || (target == Stria::NativeTarget::X86_64WindowsPe && emitObj)) {

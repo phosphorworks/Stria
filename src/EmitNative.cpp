@@ -2584,6 +2584,9 @@ std::expected<NativeTarget, std::string> parseNativeTarget(std::string_view name
     if (name == "wasm32") {
         return NativeTarget::Wasm32;
     }
+    if (name == "wasm64") {
+        return NativeTarget::Wasm64;
+    }
     if (name == "x86_64-windows-pe") {
         return NativeTarget::X86_64WindowsPe;
     }
@@ -2597,7 +2600,7 @@ std::expected<NativeTarget, std::string> parseNativeTarget(std::string_view name
         return NativeTarget::X86_64MacosMacho;
     }
     return std::unexpected("unknown target '" + std::string(name)
-                           + "' (supported: x86_64-linux-elf, aarch64-linux-elf, wasm32, x86_64-windows-pe, "
+                           + "' (supported: x86_64-linux-elf, aarch64-linux-elf, wasm32, wasm64, x86_64-windows-pe, "
                              "x86_64-windows-coff, aarch64-macos-macho, x86_64-macos-macho)");
 }
 
@@ -2610,6 +2613,8 @@ std::string_view nativeTargetName(NativeTarget target)
         return "aarch64-linux-elf";
     case NativeTarget::Wasm32:
         return "wasm32";
+    case NativeTarget::Wasm64:
+        return "wasm64";
     case NativeTarget::X86_64WindowsPe:
         return "x86_64-windows-pe";
     case NativeTarget::X86_64WindowsCoff:
@@ -2635,6 +2640,7 @@ bool isExecutableOutput(NativeTarget target, bool emitObj)
     case NativeTarget::X86_64MacosMacho:
         return true;
     case NativeTarget::Wasm32:
+    case NativeTarget::Wasm64:
     case NativeTarget::X86_64WindowsCoff:
         return false;
     }
@@ -2675,7 +2681,15 @@ std::expected<std::vector<uint8_t>, std::string> emitProgramNative(const AstPool
             diags.error("E_TARGET_UNSUPPORTED", Span{}, msg);
             return std::unexpected(msg);
         }
-        return emitProgramWasm32(ast, strings, sema, diags);
+        return emitProgramWasm32(ast, strings, sema, diags, false);
+    }
+    case NativeTarget::Wasm64: {
+        if (opts.emitObj) {
+            const std::string msg = "target 'wasm64' does not support '--emit-obj'";
+            diags.error("E_TARGET_UNSUPPORTED", Span{}, msg);
+            return std::unexpected(msg);
+        }
+        return emitProgramWasm32(ast, strings, sema, diags, true);
     }
     case NativeTarget::X86_64WindowsPe: {
         const bool obj = opts.emitObj;
