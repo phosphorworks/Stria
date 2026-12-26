@@ -1,0 +1,270 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+module std/crypto/sha3
+
+const KECCAK_RC: [u64; 24] = [
+    0x0000000000000001u64, 0x0000000000008082u64, 0x800000000000808Au64, 0x8000000080008000u64,
+    0x000000000000808Bu64, 0x0000000080000001u64, 0x8000000080008081u64, 0x8000000000008009u64,
+    0x000000000000008Au64, 0x0000000000000088u64, 0x0000000080008009u64, 0x000000008000000Au64,
+    0x000000008000808Bu64, 0x800000000000008Bu64, 0x8000000000008089u64, 0x8000000000008003u64,
+    0x8000000000008002u64, 0x8000000000000080u64, 0x000000000000800Au64, 0x800000008000000Au64,
+    0x8000000080008081u64, 0x8000000000008080u64, 0x0000000080000001u64, 0x8000000080008008u64,
+]
+
+const KECCAK_ROTC: [u64; 24] = [
+    1u64, 3u64, 6u64, 10u64, 15u64, 21u64, 28u64, 36u64,
+    45u64, 55u64, 2u64, 14u64, 27u64, 41u64, 56u64, 8u64,
+    25u64, 43u64, 62u64, 18u64, 39u64, 61u64, 20u64, 44u64,
+]
+
+const KECCAK_PILN: [usize; 24] = [
+    10usize, 7usize, 11usize, 17usize, 18usize, 3usize, 5usize, 16usize,
+    8usize, 21usize, 24usize, 4usize, 15usize, 23usize, 19usize, 13usize,
+    12usize, 2usize, 20usize, 14usize, 22usize, 9usize, 6usize, 1usize,
+]
+
+@flat
+struct KeccakState {
+    lanes: [u64; 25],
+}
+
+@flat
+struct KeccakRow {
+    lanes: [u64; 5],
+}
+
+@flat
+struct Sha3Out32 {
+    bytes: [u8; 32],
+}
+
+@flat
+struct Sha3Out64 {
+    bytes: [u8; 64],
+}
+
+fn rotl_u64(x: u64, n: u64) -> u64 {
+    (x << n) | (x >> (64u64 - n))
+}
+
+fn keccak_f1600(inout st: KeccakState) {
+    var bc = KeccakRow.{ ..zeroed }
+    for r in 0usize..24usize {
+        // Theta step.
+        for i in 0usize..5usize {
+            bc.lanes[i] = st.lanes[i] ^ st.lanes[i + 5usize] ^ st.lanes[i + 10usize] ^ st.lanes[i + 15usize] ^ st.lanes[i + 20usize]
+        }
+        for i in 0usize..5usize {
+            let t = bc.lanes[(i + 4usize) % 5usize] ^ rotl_u64(bc.lanes[(i + 1usize) % 5usize], 1u64)
+            var j = i
+            loop {
+                if j >= 25usize {
+                    break
+                }
+                st.lanes[j] = st.lanes[j] ^ t
+                j = j + 5usize
+            }
+        }
+
+        // Rho and Pi steps.
+        var t = st.lanes[1usize]
+        for i in 0usize..24usize {
+            let j = KECCAK_PILN[i]
+            let tmp = st.lanes[j]
+            st.lanes[j] = rotl_u64(t, KECCAK_ROTC[i])
+            t = tmp
+        }
+
+        // Chi step.
+        var row: usize = 0usize
+        loop {
+            if row >= 25usize {
+                break
+            }
+            for i in 0usize..5usize {
+                bc.lanes[i] = st.lanes[row + i]
+            }
+            for i in 0usize..5usize {
+                let a1 = bc.lanes[(i + 1usize) % 5usize]
+                let a2 = bc.lanes[(i + 2usize) % 5usize]
+                st.lanes[row + i] = bc.lanes[i] ^ ((~a1) & a2)
+            }
+            row = row + 5usize
+        }
+
+        // Iota step.
+        st.lanes[0usize] = st.lanes[0usize] ^ KECCAK_RC[r]
+    }
+}
+
+fn xor_byte_into_state(inout st: KeccakState, byte_idx: usize, val: u8) {
+    let lane_idx = byte_idx / 8usize
+    let bit_shift = u64.from((byte_idx % 8usize) * 8usize)
+    st.lanes[lane_idx] = st.lanes[lane_idx] ^ (u64.from(val) << bit_shift)
+}
+
+fn read_byte_from_state(st: KeccakState, byte_idx: usize) -> u8 {
+    let lane_idx = byte_idx / 8usize
+    let bit_shift = u64.from((byte_idx % 8usize) * 8usize)
+    u8.trunc((st.lanes[lane_idx] >> bit_shift) & 0xFFu64)
+}
+
+fn sponge_absorb_pad(data: view [u8], rate: usize, domain: u8) -> KeccakState {
+    var st = KeccakState.{ ..zeroed }
+    let n = Slice.len(data)
+    var pos: usize = 0usize
+    var block_off: usize = 0usize
+    loop {
+        if pos >= n {
+            break
+        }
+        xor_byte_into_state(inout st, block_off, data[pos])
+        pos = pos + 1usize
+        block_off = block_off + 1usize
+        if block_off == rate {
+            keccak_f1600(inout st)
+            block_off = 0usize
+        }
+    }
+    xor_byte_into_state(inout st, block_off, domain)
+    xor_byte_into_state(inout st, rate - 1usize, 0x80u8)
+    keccak_f1600(inout st)
+    st
+}
+
+// Computes the FIPS 202 SHA3-256 digest of data.
+pub fn hash_256(data: view [u8]) -> [u8; 32] {
+    let st = sponge_absorb_pad(data, 136usize, 0x06u8)
+    var out = Sha3Out32.{ ..zeroed }
+    for i in 0usize..32usize {
+        out.bytes[i] = read_byte_from_state(st, i)
+    }
+    out.bytes
+}
+
+// Computes the FIPS 202 SHA3-512 digest of data.
+pub fn hash_512(data: view [u8]) -> [u8; 64] {
+    let st = sponge_absorb_pad(data, 72usize, 0x06u8)
+    var out = Sha3Out64.{ ..zeroed }
+    for i in 0usize..64usize {
+        out.bytes[i] = read_byte_from_state(st, i)
+    }
+    out.bytes
+}
+
+fn shake_squeeze(data: view [u8], rate: usize, out_len: usize) -> Vec[u8] needs Alloc {
+    var st = sponge_absorb_pad(data, rate, 0x1Fu8)
+    var out = Vec.[u8].with_capacity(out_len)
+    var rem = out_len
+    loop {
+        if rem == 0usize {
+            break
+        }
+        let take = if rem < rate { rem } else { rate }
+        for i in 0usize..take {
+            Vec.push(inout out, read_byte_from_state(st, i))
+        }
+        rem = rem - take
+        if rem > 0usize {
+            keccak_f1600(inout st)
+        }
+    }
+    move out
+}
+
+// Computes out_len bytes of FIPS 202 SHAKE128 extendable output from data.
+pub fn shake128(data: view [u8], out_len: usize) -> Vec[u8] needs Alloc {
+    shake_squeeze(data, 168usize, out_len)
+}
+
+// Computes out_len bytes of FIPS 202 SHAKE256 extendable output from data.
+pub fn shake256(data: view [u8], out_len: usize) -> Vec[u8] needs Alloc {
+    shake_squeeze(data, 136usize, out_len)
+}
+
+fn hex_nibble(ch: u8) -> u8 {
+    if (ch >= '0') and (ch <= '9') {
+        return ch - '0'
+    }
+    if (ch >= 'a') and (ch <= 'f') {
+        return (ch - 'a') + 10u8
+    }
+    (ch - 'A') + 10u8
+}
+
+fn assert_hex_eq(actual: view [u8], expected_hex: Str) {
+    let n = Slice.len(actual)
+    assert(Slice.len(expected_hex) == (n * 2usize))
+    for i in 0usize..n {
+        let hi = hex_nibble(expected_hex[i * 2usize])
+        let lo = hex_nibble(expected_hex[(i * 2usize) + 1usize])
+        let expected = u8.trunc((u32.from(hi) << 4u32) | u32.from(lo))
+        assert(actual[i] == expected)
+    }
+}
+
+@flat
+struct Sha3Buf200 {
+    bytes: [u8; 200],
+}
+
+test "sha3 and shake match nist fips 202 vectors" {
+    let h256_empty = hash_256("")
+    assert_hex_eq(
+        Slice.as_view(h256_empty),
+        "a7ffc6f8bf1ed76651c14756a061d662f580ff4de43b49fa82d80a4b80f8434a",
+    )
+    let h256_abc = hash_256("abc")
+    assert_hex_eq(
+        Slice.as_view(h256_abc),
+        "3a985da74fe225b2045c172d6bd390bd855f086e3e9d525b46bfe24511431532",
+    )
+
+    let h512_empty = hash_512("")
+    assert_hex_eq(
+        Slice.as_view(h512_empty),
+        "a69f73cca23a9ac5c8b567dc185a756e97c982164fe25859e0d1dcc1475c80a615b2123af1f5f94c11e3e9402c3ac558f500199d95b6d3e301758586281dcd26",
+    )
+    let h512_abc = hash_512("abc")
+    assert_hex_eq(
+        Slice.as_view(h512_abc),
+        "b751850b1a57168a5693cd924b6b096e08f621827444f70d884f5d0240d2712e10e116e9192af3c91a7ec57647e3934057340b4cf408d5a56592f8274eec53f0",
+    )
+
+    var m200 = Sha3Buf200.{ ..zeroed }
+    for i in 0usize..200usize {
+        m200.bytes[i] = 0xA3u8
+    }
+    let h256_200 = hash_256(Slice.as_view(m200.bytes))
+    assert_hex_eq(
+        Slice.as_view(h256_200),
+        "79f38adec5c20307a98ef76e8324afbfd46cfd81b22e3973c65fa1bd9de31787",
+    )
+    let h512_200 = hash_512(Slice.as_view(m200.bytes))
+    assert_hex_eq(
+        Slice.as_view(h512_200),
+        "e76dfad22084a8b1467fcf2ffa58361bec7628edf5f3fdc0e4805dc48caeeca81b7c13c30adf52a3659584739a2df46be589c51ca1a4a8416df6545a1ce8ba00",
+    )
+
+    let sk128_zero = shake128("abc", 0usize)
+    assert(Vec.is_empty(sk128_zero))
+    let sk256_zero = shake256("abc", 0usize)
+    assert(Vec.is_empty(sk256_zero))
+
+    let sk128_empty = shake128("", 32usize)
+    assert_hex_eq(
+        Vec.as_slice(sk128_empty),
+        "7f9c2ba4e88f827d616045507605853ed73b8093f6efbc88eb1a6eacfa66ef26",
+    )
+    let sk128_abc_200 = shake128("abc", 200usize)
+    assert_hex_eq(
+        Vec.as_slice(sk128_abc_200),
+        "5881092dd818bf5cf8a3ddb793fbcba74097d5c526a6d35f97b83351940f2cc844c50af32acd3f2cdd066568706f509bc1bdde58295dae3f891a9a0fca5783789a41f8611214ce612394df286a62d1a2252aa94db9c538956c717dc2bed4f232a0294c857c730aa16067ac1062f1201fb0d377cfb9cde4c63599b27f3462bba4a0ed296c801f9ff7f57302bb3076ee145f97a32ae68e76ab66c48d51675bd49acc29082f5647584e6aa01b3f5af057805f973ff8ecb8b226ac32ada6f01c1fcd4818cb006aa5b4cd",
+    )
+    let sk256_200 = shake256(Slice.as_view(m200.bytes), 64usize)
+    assert_hex_eq(
+        Vec.as_slice(sk256_200),
+        "cd8a920ed141aa0407a22d59288652e9d9f1a7ee0c1e7c1ca699424da84a904d2d700caae7396ece96604440577da4f3aa22aeb8857f961c4cd8e06f0ae6610b",
+    )
+}

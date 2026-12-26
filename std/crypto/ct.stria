@@ -1,0 +1,133 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+module std/crypto/ct
+
+// Returns 1u8 when a equals b and 0u8 otherwise without secret-dependent branches.
+pub fn eq_u8(a: u8, b: u8) -> u8 {
+    let x = u32.from(a ^ b)
+    let nz = (x | (0u32 -% x)) >> 31u32
+    u8.trunc(1u32 -% nz)
+}
+
+// Returns 1u32 when a equals b and 0u32 otherwise without secret-dependent branches.
+pub fn eq_u32(a: u32, b: u32) -> u32 {
+    let x = a ^ b
+    let nz = (x | (0u32 -% x)) >> 31u32
+    1u32 -% nz
+}
+
+// Returns 1u64 when a equals b and 0u64 otherwise without secret-dependent branches.
+pub fn eq_u64(a: u64, b: u64) -> u64 {
+    let x = a ^ b
+    let nz = (x | (0u64 -% x)) >> 63u64
+    1u64 -% nz
+}
+
+// Returns a when cond is nonzero and b when cond is zero without branching.
+pub fn select_u8(cond: u8, a: u8, b: u8) -> u8 {
+    let c = 1u8 -% eq_u8(cond, 0u8)
+    let mask = 0u8 -% c
+    (a & mask) | (b & (~mask))
+}
+
+// Returns a when cond is nonzero and b when cond is zero without branching.
+pub fn select_u32(cond: u32, a: u32, b: u32) -> u32 {
+    let c = 1u32 -% eq_u32(cond, 0u32)
+    let mask = 0u32 -% c
+    (a & mask) | (b & (~mask))
+}
+
+// Returns a when cond is nonzero and b when cond is zero without branching.
+pub fn select_u64(cond: u64, a: u64, b: u64) -> u64 {
+    let c = 1u64 -% eq_u64(cond, 0u64)
+    let mask = 0u64 -% c
+    (a & mask) | (b & (~mask))
+}
+
+// Compares two byte slices in constant time over equal lengths.
+// Returns false on length mismatch without short-circuiting byte comparisons.
+pub fn eq_bytes(a: view [u8], b: view [u8]) -> bool {
+    let na = Slice.len(a)
+    let nb = Slice.len(b)
+    if na != nb {
+        return false
+    }
+    var diff: u8 = 0u8
+    for i in 0usize..na {
+        diff = diff | (a[i] ^ b[i])
+    }
+    let barrier = Atomic.[u8].new(diff)
+    let observed = Atomic.load(barrier, .seq_cst)
+    eq_u8(observed, 0u8) == 1u8
+}
+
+// Overwrites every byte in buf with zero using a sequentially consistent atomic barrier.
+// This is a best-effort pure-Stria barrier. The atomic cell lives on the local stack, so optimizing
+// compilers can forward stores to loads under -O2. DSE-proof zeroization requires a volatile-zero intrinsic.
+pub fn zeroize(inout buf: view mut [u8]) {
+    let n = Slice.len(buf)
+    let barrier = Atomic.[u8].new(0u8)
+    let z = Atomic.load(barrier, .seq_cst)
+    for i in 0usize..n {
+        buf[i] = z
+    }
+    var acc: u8 = 0u8
+    for i in 0usize..n {
+        acc = acc | buf[i]
+    }
+    Atomic.store(barrier, acc, .seq_cst)
+    let _ = Atomic.load(barrier, .seq_cst)
+}
+
+@flat
+struct CtBuf8 {
+    bytes: [u8; 8],
+}
+
+test "ct primitives select compare and zeroize" {
+    assert(eq_u8(0u8, 0u8) == 1u8)
+    assert(eq_u8(0xFFu8, 0xFFu8) == 1u8)
+    assert(eq_u8(0x00u8, 0x01u8) == 0u8)
+    assert(eq_u8(0x80u8, 0x00u8) == 0u8)
+    assert(eq_u8(0xAAu8, 0x55u8) == 0u8)
+
+    assert(eq_u32(0u32, 0u32) == 1u32)
+    assert(eq_u32(0x80000000u32, 0x80000000u32) == 1u32)
+    assert(eq_u32(0xFFFFFFFFu32, 0xFFFFFFFFu32) == 1u32)
+    assert(eq_u32(0x80000000u32, 0u32) == 0u32)
+    assert(eq_u32(0xFFFFFFFFu32, 0u32) == 0u32)
+
+    assert(eq_u64(0u64, 0u64) == 1u64)
+    assert(eq_u64(0x8000_0000_0000_0000u64, 0x8000_0000_0000_0000u64) == 1u64)
+    assert(eq_u64(0xFFFF_FFFF_FFFF_FFFFu64, 0xFFFF_FFFF_FFFF_FFFFu64) == 1u64)
+    assert(eq_u64(0x8000_0000_0000_0000u64, 0u64) == 0u64)
+    assert(eq_u64(0xFFFF_FFFF_FFFF_FFFFu64, 0xFFFF_FFFF_FFFF_FFFEu64) == 0u64)
+
+    assert(select_u8(1u8, 0xAAu8, 0x55u8) == 0xAAu8)
+    assert(select_u8(0u8, 0xAAu8, 0x55u8) == 0x55u8)
+    assert(select_u8(7u8, 0x12u8, 0x34u8) == 0x12u8)
+
+    assert(select_u32(1u32, 0xDEADBEEFu32, 0xCAFEBABEu32) == 0xDEADBEEFu32)
+    assert(select_u32(0u32, 0xDEADBEEFu32, 0xCAFEBABEu32) == 0xCAFEBABEu32)
+    assert(select_u32(0x12345678u32, 0xDEADBEEFu32, 0xCAFEBABEu32) == 0xDEADBEEFu32)
+    assert(select_u32(0x80000000u32, 0xDEADBEEFu32, 0xCAFEBABEu32) == 0xDEADBEEFu32)
+
+    assert(select_u64(1u64, 0x0102_0304_0506_0708u64, 0x1112_1314_1516_1718u64) == 0x0102_0304_0506_0708u64)
+    assert(select_u64(0u64, 0x0102_0304_0506_0708u64, 0x1112_1314_1516_1718u64) == 0x1112_1314_1516_1718u64)
+    assert(select_u64(0xFFFF_FFFF_FFFF_FFFFu64, 0x0102_0304_0506_0708u64, 0x1112_1314_1516_1718u64) == 0x0102_0304_0506_0708u64)
+    assert(select_u64(0x8000_0000_0000_0000u64, 0x0102_0304_0506_0708u64, 0x1112_1314_1516_1718u64) == 0x0102_0304_0506_0708u64)
+
+    assert(eq_bytes("", ""))
+    assert(eq_bytes("secret-key", "secret-key"))
+    assert(!eq_bytes("secret-key", "secret-kez"))
+    assert(!eq_bytes("secret-key", "aecret-key"))
+    assert(!eq_bytes("short", "shorter"))
+
+    var buf = CtBuf8.{ bytes: [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8] }
+    var ms = Slice.as_mut(inout buf.bytes)
+    zeroize(inout ms)
+    for i in 0usize..8usize {
+        assert(buf.bytes[i] == 0u8)
+    }
+}

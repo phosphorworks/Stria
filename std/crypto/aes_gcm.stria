@@ -1,0 +1,679 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+module std/crypto/aes_gcm
+
+import std/crypto/ct as ct
+import std/encoding/bin as bin
+
+pub enum AeadError {
+    AuthFailed,
+    InputTooLong,
+}
+
+const AES_RCON: [u32; 10] = [
+    0x01000000u32, 0x02000000u32, 0x04000000u32, 0x08000000u32, 0x10000000u32,
+    0x20000000u32, 0x40000000u32, 0x80000000u32, 0x1B000000u32, 0x36000000u32,
+]
+
+@flat
+struct AesRoundKeys {
+    words: [u32; 60],
+    rounds: usize,
+}
+
+@flat
+struct Block16 {
+    bytes: [u8; 16],
+}
+
+@flat
+struct Gf128 {
+    hi: u64,
+    lo: u64,
+}
+
+fn xtime(b: u8) -> u8 {
+    let hi = (b >> 7u8) & 1u8
+    let mask = 0u8 -% hi
+    (b << 1u8) ^ (0x1Bu8 & mask)
+}
+
+// Multiplies two elements of GF(2^8) modulo x^8 + x^4 + x^3 + x + 1 in constant time.
+fn gf256_mul(a: u8, b: u8) -> u8 {
+    var x = a
+    var y = b
+    var p: u8 = 0u8
+    for _i in 0usize..8usize {
+        let bit = y & 1u8
+        let mask = 0u8 -% bit
+        p = p ^ (x & mask)
+        x = xtime(x)
+        y = y >> 1u8
+    }
+    p
+}
+
+fn rotl_u8(x: u8, n: u8) -> u8 {
+    (x << n) | (x >> (8u8 - n))
+}
+
+// Evaluates the FIPS 197 AES S-box algebraically via GF(2^8) inversion without table lookups.
+fn aes_sbox(x: u8) -> u8 {
+    let x2 = gf256_mul(x, x)
+    let x4 = gf256_mul(x2, x2)
+    let a = gf256_mul(x2, x4)
+    let x8 = gf256_mul(x4, x4)
+    let b = gf256_mul(a, x8)
+    let x16 = gf256_mul(x8, x8)
+    let c = gf256_mul(b, x16)
+    let x32 = gf256_mul(x16, x16)
+    let d = gf256_mul(c, x32)
+    let x64 = gf256_mul(x32, x32)
+    let e = gf256_mul(d, x64)
+    let x128 = gf256_mul(x64, x64)
+    let inv = gf256_mul(e, x128)
+    inv ^ rotl_u8(inv, 1u8) ^ rotl_u8(inv, 2u8) ^ rotl_u8(inv, 3u8) ^ rotl_u8(inv, 4u8) ^ 0x63u8
+}
+
+fn sub_word(w: u32) -> u32 {
+    let b0 = aes_sbox(u8.trunc((w >> 24u32) & 0xFFu32))
+    let b1 = aes_sbox(u8.trunc((w >> 16u32) & 0xFFu32))
+    let b2 = aes_sbox(u8.trunc((w >> 8u32) & 0xFFu32))
+    let b3 = aes_sbox(u8.trunc(w & 0xFFu32))
+    (u32.from(b0) << 24u32) | (u32.from(b1) << 16u32) | (u32.from(b2) << 8u32) | u32.from(b3)
+}
+
+fn rot_word(w: u32) -> u32 {
+    (w << 8u32) | (w >> 24u32)
+}
+
+fn expand_key_128(key: [u8; 16]) -> AesRoundKeys {
+    var rk = AesRoundKeys.{ ..zeroed }
+    rk.rounds = 10usize
+    let kv = Slice.as_view(key)
+    for i in 0usize..4usize {
+        rk.words[i] = bin.read_u32_be(kv, i * 4usize)
+    }
+    for i in 4usize..44usize {
+        var temp = rk.words[i - 1usize]
+        if (i % 4usize) == 0usize {
+            temp = sub_word(rot_word(temp)) ^ AES_RCON[(i / 4usize) - 1usize]
+        }
+        rk.words[i] = rk.words[i - 4usize] ^ temp
+    }
+    rk
+}
+
+fn expand_key_256(key: [u8; 32]) -> AesRoundKeys {
+    var rk = AesRoundKeys.{ ..zeroed }
+    rk.rounds = 14usize
+    let kv = Slice.as_view(key)
+    for i in 0usize..8usize {
+        rk.words[i] = bin.read_u32_be(kv, i * 4usize)
+    }
+    for i in 8usize..60usize {
+        var temp = rk.words[i - 1usize]
+        if (i % 8usize) == 0usize {
+            temp = sub_word(rot_word(temp)) ^ AES_RCON[(i / 8usize) - 1usize]
+        } else if (i % 8usize) == 4usize {
+            temp = sub_word(temp)
+        }
+        rk.words[i] = rk.words[i - 8usize] ^ temp
+    }
+    rk
+}
+
+// Overwrites expanded AES round keys with zero using the same best-effort atomic barrier
+// documented on std/crypto/ct.zeroize.
+fn zeroize_round_keys(inout rk: AesRoundKeys) {
+    let barrier = Atomic.[u32].new(0u32)
+    let z = Atomic.load(barrier, .seq_cst)
+    for i in 0usize..60usize {
+        rk.words[i] = z
+    }
+    var acc: u32 = 0u32
+    for i in 0usize..60usize {
+        acc = acc | rk.words[i]
+    }
+    Atomic.store(barrier, acc, .seq_cst)
+    let _ = Atomic.load(barrier, .seq_cst)
+    rk.rounds = 0usize
+}
+
+fn zeroize_gf128(inout g: Gf128) {
+    let barrier = Atomic.[u64].new(0u64)
+    let z = Atomic.load(barrier, .seq_cst)
+    g.hi = z
+    g.lo = z
+    Atomic.store(barrier, g.hi | g.lo, .seq_cst)
+    let _ = Atomic.load(barrier, .seq_cst)
+}
+
+fn check_gcm_lengths(data_len: usize, aad_len: usize) fails AeadError {
+    if u64.from(data_len) > (0xFFFF_FFFEu64 * 16u64) {
+        fail AeadError.InputTooLong
+    }
+    if u64.from(aad_len) > 0x1FFF_FFFF_FFFF_FFFFu64 {
+        fail AeadError.InputTooLong
+    }
+}
+
+fn add_round_key(inout st: Block16, inout rk: AesRoundKeys, round: usize) {
+    let base = round * 4usize
+    for c in 0usize..4usize {
+        let w = rk.words[base + c]
+        let off = c * 4usize
+        st.bytes[off] = st.bytes[off] ^ u8.trunc((w >> 24u32) & 0xFFu32)
+        st.bytes[off + 1usize] = st.bytes[off + 1usize] ^ u8.trunc((w >> 16u32) & 0xFFu32)
+        st.bytes[off + 2usize] = st.bytes[off + 2usize] ^ u8.trunc((w >> 8u32) & 0xFFu32)
+        st.bytes[off + 3usize] = st.bytes[off + 3usize] ^ u8.trunc(w & 0xFFu32)
+    }
+}
+
+fn aes_encrypt_block(inout rk: AesRoundKeys, input: [u8; 16]) -> [u8; 16] {
+    var st = Block16.{ bytes: input }
+    let num_rounds = rk.rounds
+    add_round_key(inout st, inout rk, 0usize)
+
+    for r in 1usize..num_rounds {
+        for i in 0usize..16usize {
+            st.bytes[i] = aes_sbox(st.bytes[i])
+        }
+        // ShiftRows.
+        let t1 = st.bytes[1usize]
+        st.bytes[1usize] = st.bytes[5usize]
+        st.bytes[5usize] = st.bytes[9usize]
+        st.bytes[9usize] = st.bytes[13usize]
+        st.bytes[13usize] = t1
+
+        let t2 = st.bytes[2usize]
+        let t6 = st.bytes[6usize]
+        st.bytes[2usize] = st.bytes[10usize]
+        st.bytes[6usize] = st.bytes[14usize]
+        st.bytes[10usize] = t2
+        st.bytes[14usize] = t6
+
+        let t15 = st.bytes[15usize]
+        st.bytes[15usize] = st.bytes[11usize]
+        st.bytes[11usize] = st.bytes[7usize]
+        st.bytes[7usize] = st.bytes[3usize]
+        st.bytes[3usize] = t15
+
+        // MixColumns.
+        for c in 0usize..4usize {
+            let off = c * 4usize
+            let s0 = st.bytes[off]
+            let s1 = st.bytes[off + 1usize]
+            let s2 = st.bytes[off + 2usize]
+            let s3 = st.bytes[off + 3usize]
+            let t = s0 ^ s1 ^ s2 ^ s3
+            st.bytes[off] = s0 ^ t ^ xtime(s0 ^ s1)
+            st.bytes[off + 1usize] = s1 ^ t ^ xtime(s1 ^ s2)
+            st.bytes[off + 2usize] = s2 ^ t ^ xtime(s2 ^ s3)
+            st.bytes[off + 3usize] = s3 ^ t ^ xtime(s3 ^ s0)
+        }
+
+        add_round_key(inout st, inout rk, r)
+    }
+
+    // Final round without MixColumns.
+    for i in 0usize..16usize {
+        st.bytes[i] = aes_sbox(st.bytes[i])
+    }
+    let f1 = st.bytes[1usize]
+    st.bytes[1usize] = st.bytes[5usize]
+    st.bytes[5usize] = st.bytes[9usize]
+    st.bytes[9usize] = st.bytes[13usize]
+    st.bytes[13usize] = f1
+
+    let f2 = st.bytes[2usize]
+    let f6 = st.bytes[6usize]
+    st.bytes[2usize] = st.bytes[10usize]
+    st.bytes[6usize] = st.bytes[14usize]
+    st.bytes[10usize] = f2
+    st.bytes[14usize] = f6
+
+    let f15 = st.bytes[15usize]
+    st.bytes[15usize] = st.bytes[11usize]
+    st.bytes[11usize] = st.bytes[7usize]
+    st.bytes[7usize] = st.bytes[3usize]
+    st.bytes[3usize] = f15
+
+    add_round_key(inout st, inout rk, num_rounds)
+    st.bytes
+}
+
+// Multiplies two elements of GF(2^128) using the NIST SP 800-38D polynomial in constant time.
+fn gf128_mul(x: Gf128, y: Gf128) -> Gf128 {
+    var z_hi: u64 = 0u64
+    var z_lo: u64 = 0u64
+    var v_hi = y.hi
+    var v_lo = y.lo
+
+    for i in 0usize..64usize {
+        let bit = (x.hi >> u64.from(63usize - i)) & 1u64
+        let mask = 0u64 -% bit
+        z_hi = z_hi ^ (v_hi & mask)
+        z_lo = z_lo ^ (v_lo & mask)
+
+        let lsb = v_lo & 1u64
+        let rmask = 0u64 -% lsb
+        v_lo = (v_lo >> 1u64) | (v_hi << 63u64)
+        v_hi = (v_hi >> 1u64) ^ (0xE100_0000_0000_0000u64 & rmask)
+    }
+    for i in 0usize..64usize {
+        let bit = (x.lo >> u64.from(63usize - i)) & 1u64
+        let mask = 0u64 -% bit
+        z_hi = z_hi ^ (v_hi & mask)
+        z_lo = z_lo ^ (v_lo & mask)
+
+        let lsb = v_lo & 1u64
+        let rmask = 0u64 -% lsb
+        v_lo = (v_lo >> 1u64) | (v_hi << 63u64)
+        v_hi = (v_hi >> 1u64) ^ (0xE100_0000_0000_0000u64 & rmask)
+    }
+    Gf128.{ hi: z_hi, lo: z_lo }
+}
+
+fn ghash_block(inout acc: Gf128, h: Gf128, blk: [u8; 16]) {
+    let bv = Slice.as_view(blk)
+    acc.hi = acc.hi ^ bin.read_u64_be(bv, 0usize)
+    acc.lo = acc.lo ^ bin.read_u64_be(bv, 8usize)
+    acc = gf128_mul(acc, h)
+}
+
+fn ghash_slice(inout acc: Gf128, h: Gf128, data: view [u8]) {
+    let n = Slice.len(data)
+    var pos: usize = 0usize
+    loop {
+        if pos >= n {
+            break
+        }
+        var blk = Block16.{ ..zeroed }
+        let rem = n - pos
+        let take = if rem < 16usize { rem } else { 16usize }
+        for i in 0usize..take {
+            blk.bytes[i] = data[pos + i]
+        }
+        ghash_block(inout acc, h, blk.bytes)
+        pos = pos + take
+    }
+}
+
+fn gcm_j0(nonce: [u8; 12]) -> [u8; 16] {
+    var j0 = Block16.{ ..zeroed }
+    for i in 0usize..12usize {
+        j0.bytes[i] = nonce[i]
+    }
+    j0.bytes[15usize] = 1u8
+    j0.bytes
+}
+
+fn gcm_gctr(inout rk: AesRoundKeys, j0: [u8; 16], inout buf: view mut [u8]) {
+    var ctr_blk = Block16.{ bytes: j0 }
+    var ctr = bin.read_u32_be(Slice.as_view(ctr_blk.bytes), 12usize)
+    let n = Slice.len(buf)
+    var pos: usize = 0usize
+    loop {
+        if pos >= n {
+            break
+        }
+        ctr = ctr +% 1u32
+        var c_mut = Slice.as_mut(inout ctr_blk.bytes)
+        bin.write_u32_be(inout c_mut, 12usize, ctr)
+        var ks = aes_encrypt_block(inout rk, ctr_blk.bytes)
+        let rem = n - pos
+        let take = if rem < 16usize { rem } else { 16usize }
+        for i in 0usize..take {
+            buf[pos + i] = buf[pos + i] ^ ks[i]
+        }
+        var ks_mut = Slice.as_mut(inout ks)
+        ct.zeroize(inout ks_mut)
+        pos = pos + take
+    }
+}
+
+fn gcm_tag(inout rk: AesRoundKeys, j0: [u8; 16], aad: view [u8], ciphertext: view [u8]) -> [u8; 16] {
+    let zeros = Block16.{ ..zeroed }
+    var h_bytes = aes_encrypt_block(inout rk, zeros.bytes)
+    let hv = Slice.as_view(h_bytes)
+    var h = Gf128.{
+        hi: bin.read_u64_be(hv, 0usize),
+        lo: bin.read_u64_be(hv, 8usize),
+    }
+
+    var acc = Gf128.{ hi: 0u64, lo: 0u64 }
+    ghash_slice(inout acc, h, aad)
+    ghash_slice(inout acc, h, ciphertext)
+
+    var len_blk = Block16.{ ..zeroed }
+    var len_mut = Slice.as_mut(inout len_blk.bytes)
+    bin.write_u64_be(inout len_mut, 0usize, u64.from(Slice.len(aad)) *% 8u64)
+    bin.write_u64_be(inout len_mut, 8usize, u64.from(Slice.len(ciphertext)) *% 8u64)
+    ghash_block(inout acc, h, len_blk.bytes)
+
+    var s_bytes = Block16.{ ..zeroed }
+    var s_mut = Slice.as_mut(inout s_bytes.bytes)
+    bin.write_u64_be(inout s_mut, 0usize, acc.hi)
+    bin.write_u64_be(inout s_mut, 8usize, acc.lo)
+
+    var mask_blk = aes_encrypt_block(inout rk, j0)
+    var tag = Block16.{ ..zeroed }
+    for i in 0usize..16usize {
+        tag.bytes[i] = s_bytes.bytes[i] ^ mask_blk[i]
+    }
+
+    var h_mut = Slice.as_mut(inout h_bytes)
+    var s_zero = Slice.as_mut(inout s_bytes.bytes)
+    var mask_mut = Slice.as_mut(inout mask_blk)
+    ct.zeroize(inout h_mut)
+    ct.zeroize(inout s_zero)
+    ct.zeroize(inout mask_mut)
+    zeroize_gf128(inout h)
+    zeroize_gf128(inout acc)
+    tag.bytes
+}
+
+fn gcm_seal_with_rk(
+    inout rk: AesRoundKeys,
+    nonce: [u8; 12],
+    aad: view [u8],
+    plaintext: view [u8],
+) -> (Vec[u8], [u8; 16]) needs Alloc {
+    let j0 = gcm_j0(nonce)
+    let n = Slice.len(plaintext)
+    var ct_buf = Vec.[u8].with_capacity(n)
+    Vec.extend_from_slice(inout ct_buf, plaintext)
+    var ct_mut = Vec.as_mut_slice(inout ct_buf)
+    gcm_gctr(inout rk, j0, inout ct_mut)
+    let tag = gcm_tag(inout rk, j0, aad, Vec.as_slice(ct_buf))
+    zeroize_round_keys(inout rk)
+    (move ct_buf, tag)
+}
+
+fn gcm_open_with_rk(
+    inout rk: AesRoundKeys,
+    nonce: [u8; 12],
+    aad: view [u8],
+    ciphertext: view [u8],
+    tag: [u8; 16],
+) -> Vec[u8] needs Alloc fails AeadError {
+    let j0 = gcm_j0(nonce)
+    var expected = gcm_tag(inout rk, j0, aad, ciphertext)
+    let ok = ct.eq_bytes(Slice.as_view(expected), Slice.as_view(tag))
+    var exp_mut = Slice.as_mut(inout expected)
+    ct.zeroize(inout exp_mut)
+    if !ok {
+        zeroize_round_keys(inout rk)
+        fail AeadError.AuthFailed
+    }
+    let n = Slice.len(ciphertext)
+    var pt_buf = Vec.[u8].with_capacity(n)
+    Vec.extend_from_slice(inout pt_buf, ciphertext)
+    var pt_mut = Vec.as_mut_slice(inout pt_buf)
+    gcm_gctr(inout rk, j0, inout pt_mut)
+    zeroize_round_keys(inout rk)
+    move pt_buf
+}
+
+// Encrypts and authenticates plaintext and aad under NIST SP 800-38D AES-128-GCM.
+// Fails with AeadError.InputTooLong if plaintext or aad exceeds NIST SP 800-38D length limits.
+pub fn seal_128(
+    key: [u8; 16],
+    nonce: [u8; 12],
+    aad: view [u8],
+    plaintext: view [u8],
+) -> (Vec[u8], [u8; 16]) needs Alloc fails AeadError {
+    check_gcm_lengths(Slice.len(plaintext), Slice.len(aad))?
+    var rk = expand_key_128(key)
+    gcm_seal_with_rk(inout rk, nonce, aad, plaintext)
+}
+
+// Verifies the AES-128-GCM authentication tag in constant time before decrypting.
+// Fails with AeadError.InputTooLong on oversized inputs, or AeadError.AuthFailed without decrypting on tag mismatch.
+pub fn open_128(
+    key: [u8; 16],
+    nonce: [u8; 12],
+    aad: view [u8],
+    ciphertext: view [u8],
+    tag: [u8; 16],
+) -> Vec[u8] needs Alloc fails AeadError {
+    check_gcm_lengths(Slice.len(ciphertext), Slice.len(aad))?
+    var rk = expand_key_128(key)
+    let pt = gcm_open_with_rk(inout rk, nonce, aad, ciphertext, tag)?
+    move pt
+}
+
+// Encrypts and authenticates plaintext and aad under NIST SP 800-38D AES-256-GCM.
+// Fails with AeadError.InputTooLong if plaintext or aad exceeds NIST SP 800-38D length limits.
+pub fn seal_256(
+    key: [u8; 32],
+    nonce: [u8; 12],
+    aad: view [u8],
+    plaintext: view [u8],
+) -> (Vec[u8], [u8; 16]) needs Alloc fails AeadError {
+    check_gcm_lengths(Slice.len(plaintext), Slice.len(aad))?
+    var rk = expand_key_256(key)
+    gcm_seal_with_rk(inout rk, nonce, aad, plaintext)
+}
+
+// Verifies the AES-256-GCM authentication tag in constant time before decrypting.
+// Fails with AeadError.InputTooLong on oversized inputs, or AeadError.AuthFailed without decrypting on tag mismatch.
+pub fn open_256(
+    key: [u8; 32],
+    nonce: [u8; 12],
+    aad: view [u8],
+    ciphertext: view [u8],
+    tag: [u8; 16],
+) -> Vec[u8] needs Alloc fails AeadError {
+    check_gcm_lengths(Slice.len(ciphertext), Slice.len(aad))?
+    var rk = expand_key_256(key)
+    let pt = gcm_open_with_rk(inout rk, nonce, aad, ciphertext, tag)?
+    move pt
+}
+
+fn hex_nibble(ch: u8) -> u8 {
+    if (ch >= '0') and (ch <= '9') {
+        return ch - '0'
+    }
+    if (ch >= 'a') and (ch <= 'f') {
+        return (ch - 'a') + 10u8
+    }
+    (ch - 'A') + 10u8
+}
+
+fn assert_hex_eq(actual: view [u8], expected_hex: Str) {
+    let n = Slice.len(actual)
+    assert(Slice.len(expected_hex) == (n * 2usize))
+    for i in 0usize..n {
+        let hi = hex_nibble(expected_hex[i * 2usize])
+        let lo = hex_nibble(expected_hex[(i * 2usize) + 1usize])
+        let expected = u8.trunc((u32.from(hi) << 4u32) | u32.from(lo))
+        assert(actual[i] == expected)
+    }
+}
+
+fn fill_hex(inout dst: view mut [u8], src_hex: Str) {
+    let n = Slice.len(dst)
+    assert(Slice.len(src_hex) == (n * 2usize))
+    for i in 0usize..n {
+        let hi = hex_nibble(src_hex[i * 2usize])
+        let lo = hex_nibble(src_hex[(i * 2usize) + 1usize])
+        dst[i] = u8.trunc((u32.from(hi) << 4u32) | u32.from(lo))
+    }
+}
+
+@flat
+struct Key32 {
+    bytes: [u8; 32],
+}
+
+@flat
+struct Nonce12 {
+    bytes: [u8; 12],
+}
+
+@flat
+struct Buf20 {
+    bytes: [u8; 20],
+}
+
+@flat
+struct Buf60 {
+    bytes: [u8; 60],
+}
+
+@flat
+struct Buf64 {
+    bytes: [u8; 64],
+}
+
+test "aes128 and aes256 gcm match nist sp 800-38d test cases and reject tampering" {
+    let k_z16 = Block16.{ ..zeroed }
+    let k_z32 = Key32.{ ..zeroed }
+    let iv_z12 = Nonce12.{ ..zeroed }
+    let pt_z16 = Block16.{ ..zeroed }
+
+    var k_fe16 = Block16.{ ..zeroed }
+    var k_fe16_m = Slice.as_mut(inout k_fe16.bytes)
+    fill_hex(inout k_fe16_m, "feffe9928665731c6d6a8f9467308308")
+
+    var k_fe32 = Key32.{ ..zeroed }
+    var k_fe32_m = Slice.as_mut(inout k_fe32.bytes)
+    fill_hex(inout k_fe32_m, "feffe9928665731c6d6a8f9467308308feffe9928665731c6d6a8f9467308308")
+
+    var iv_ca12 = Nonce12.{ ..zeroed }
+    var iv_ca12_m = Slice.as_mut(inout iv_ca12.bytes)
+    fill_hex(inout iv_ca12_m, "cafebabefacedbaddecaf888")
+
+    var pt64 = Buf64.{ ..zeroed }
+    var pt64_m = Slice.as_mut(inout pt64.bytes)
+    fill_hex(
+        inout pt64_m,
+        "d9313225f88406e5a55909c5aff5269a86a7a9531534f7da2e4c303d8a318a721c3c0c95956809532fcf0e2449a6b525b16aedf5aa0de657ba637b391aafd255",
+    )
+
+    var pt60 = Buf60.{ ..zeroed }
+    var pt60_m = Slice.as_mut(inout pt60.bytes)
+    fill_hex(
+        inout pt60_m,
+        "d9313225f88406e5a55909c5aff5269a86a7a9531534f7da2e4c303d8a318a721c3c0c95956809532fcf0e2449a6b525b16aedf5aa0de657ba637b39",
+    )
+
+    var aad20 = Buf20.{ ..zeroed }
+    var aad20_m = Slice.as_mut(inout aad20.bytes)
+    fill_hex(inout aad20_m, "feedfacedeadbeeffeedfacedeadbeefabaddad2")
+
+    // AES-128-GCM Test Case 1.
+    let (c1, t1) = seal_128(k_z16.bytes, iv_z12.bytes, "", "") catch |_| {
+        assert(false)
+        (Vec.[u8].new(), (Block16.{ ..zeroed }).bytes)
+    }
+    assert(Vec.is_empty(c1))
+    assert_hex_eq(Slice.as_view(t1), "58e2fccefa7e3061367f1d57a4e7455a")
+
+    // AES-128-GCM Test Case 2.
+    let (c2, t2) = seal_128(k_z16.bytes, iv_z12.bytes, "", Slice.as_view(pt_z16.bytes)) catch |_| {
+        assert(false)
+        (Vec.[u8].new(), (Block16.{ ..zeroed }).bytes)
+    }
+    assert_hex_eq(Vec.as_slice(c2), "0388dace60b6a392f328c2b971b2fe78")
+    assert_hex_eq(Slice.as_view(t2), "ab6e47d42cec13bdf53a67b21257bddf")
+
+    // AES-128-GCM Test Case 3.
+    let (c3, t3) = seal_128(k_fe16.bytes, iv_ca12.bytes, "", Slice.as_view(pt64.bytes)) catch |_| {
+        assert(false)
+        (Vec.[u8].new(), (Block16.{ ..zeroed }).bytes)
+    }
+    assert_hex_eq(
+        Vec.as_slice(c3),
+        "42831ec2217774244b7221b784d0d49ce3aa212f2c02a4e035c17e2329aca12e21d514b25466931c7d8f6a5aac84aa051ba30b396a0aac973d58e091473f5985",
+    )
+    assert_hex_eq(Slice.as_view(t3), "4d5c2af327cd64a62cf35abd2ba6fab4")
+
+    // AES-128-GCM Test Case 4.
+    let (c4, t4) = seal_128(k_fe16.bytes, iv_ca12.bytes, Slice.as_view(aad20.bytes), Slice.as_view(pt60.bytes)) catch |_| {
+        assert(false)
+        (Vec.[u8].new(), (Block16.{ ..zeroed }).bytes)
+    }
+    assert_hex_eq(
+        Vec.as_slice(c4),
+        "42831ec2217774244b7221b784d0d49ce3aa212f2c02a4e035c17e2329aca12e21d514b25466931c7d8f6a5aac84aa051ba30b396a0aac973d58e091",
+    )
+    assert_hex_eq(Slice.as_view(t4), "5bc94fbc3221a5db94fae95ae7121a47")
+    let p4 = open_128(k_fe16.bytes, iv_ca12.bytes, Slice.as_view(aad20.bytes), Vec.as_slice(c4), t4) catch |_| {
+        assert(false)
+        Vec.[u8].new()
+    }
+    assert(ct.eq_bytes(Vec.as_slice(p4), Slice.as_view(pt60.bytes)))
+
+    // AES-256-GCM Test Case 13.
+    let (c13, t13) = seal_256(k_z32.bytes, iv_z12.bytes, "", "") catch |_| {
+        assert(false)
+        (Vec.[u8].new(), (Block16.{ ..zeroed }).bytes)
+    }
+    assert(Vec.is_empty(c13))
+    assert_hex_eq(Slice.as_view(t13), "530f8afbc74536b9a963b4f1c4cb738b")
+
+    // AES-256-GCM Test Case 14.
+    let (c14, t14) = seal_256(k_z32.bytes, iv_z12.bytes, "", Slice.as_view(pt_z16.bytes)) catch |_| {
+        assert(false)
+        (Vec.[u8].new(), (Block16.{ ..zeroed }).bytes)
+    }
+    assert_hex_eq(Vec.as_slice(c14), "cea7403d4d606b6e074ec5d3baf39d18")
+    assert_hex_eq(Slice.as_view(t14), "d0d1c8a799996bf0265b98b5d48ab919")
+
+    // AES-256-GCM Test Case 15.
+    let (c15, t15) = seal_256(k_fe32.bytes, iv_ca12.bytes, "", Slice.as_view(pt64.bytes)) catch |_| {
+        assert(false)
+        (Vec.[u8].new(), (Block16.{ ..zeroed }).bytes)
+    }
+    assert_hex_eq(
+        Vec.as_slice(c15),
+        "522dc1f099567d07f47f37a32a84427d643a8cdcbfe5c0c97598a2bd2555d1aa8cb08e48590dbb3da7b08b1056828838c5f61e6393ba7a0abcc9f662898015ad",
+    )
+    assert_hex_eq(Slice.as_view(t15), "b094dac5d93471bdec1a502270e3cc6c")
+
+    // AES-256-GCM Test Case 16.
+    let (c16, t16) = seal_256(k_fe32.bytes, iv_ca12.bytes, Slice.as_view(aad20.bytes), Slice.as_view(pt60.bytes)) catch |_| {
+        assert(false)
+        (Vec.[u8].new(), (Block16.{ ..zeroed }).bytes)
+    }
+    assert_hex_eq(
+        Vec.as_slice(c16),
+        "522dc1f099567d07f47f37a32a84427d643a8cdcbfe5c0c97598a2bd2555d1aa8cb08e48590dbb3da7b08b1056828838c5f61e6393ba7a0abcc9f662",
+    )
+    assert_hex_eq(Slice.as_view(t16), "76fc6ece0f4e1768cddf8853bb2d551b")
+    let p16 = open_256(k_fe32.bytes, iv_ca12.bytes, Slice.as_view(aad20.bytes), Vec.as_slice(c16), t16) catch |_| {
+        assert(false)
+        Vec.[u8].new()
+    }
+    assert(ct.eq_bytes(Vec.as_slice(p16), Slice.as_view(pt60.bytes)))
+
+    // Tamper rejection for AES-128-GCM and AES-256-GCM.
+    var bad_t4 = t4
+    bad_t4[15usize] = bad_t4[15usize] ^ 0x01u8
+    var rej128 = false
+    let _ = open_128(k_fe16.bytes, iv_ca12.bytes, Slice.as_view(aad20.bytes), Vec.as_slice(c4), bad_t4) catch |e| {
+        match e {
+            .AuthFailed => { rej128 = true },
+            .InputTooLong => { assert(false) },
+        }
+        Vec.[u8].new()
+    }
+    assert(rej128)
+
+    var bad_c16 = Vec.[u8].with_capacity(Vec.len(c16))
+    Vec.extend_from_slice(inout bad_c16, Vec.as_slice(c16))
+    bad_c16[0usize] = bad_c16[0usize] ^ 0x40u8
+    var rej256 = false
+    let _ = open_256(k_fe32.bytes, iv_ca12.bytes, Slice.as_view(aad20.bytes), Vec.as_slice(bad_c16), t16) catch |e| {
+        match e {
+            .AuthFailed => { rej256 = true },
+            .InputTooLong => { assert(false) },
+        }
+        Vec.[u8].new()
+    }
+    assert(rej256)
+}

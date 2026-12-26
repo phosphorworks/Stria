@@ -1,0 +1,373 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+module std/crypto/x25519
+
+import std/crypto/ct as ct
+
+pub enum X25519Error {
+    LowOrderPoint,
+}
+
+// Element of GF(2^255 - 19) represented as 16 signed 16-bit-radix limbs.
+@flat
+struct Gf {
+    limbs: [i64; 16],
+}
+
+@flat
+struct WideProd {
+    limbs: [i64; 31],
+}
+
+@flat
+struct Buf32 {
+    bytes: [u8; 32],
+}
+
+fn gf_zero() -> Gf {
+    Gf.{ ..zeroed }
+}
+
+fn gf_one() -> Gf {
+    var r = Gf.{ ..zeroed }
+    r.limbs[0usize] = 1i64
+    r
+}
+
+fn gf_a24() -> Gf {
+    var r = Gf.{ ..zeroed }
+    r.limbs[0usize] = 0xDB41i64
+    r.limbs[1usize] = 1i64
+    r
+}
+
+fn gf_unpack(n: [u8; 32]) -> Gf {
+    var o = Gf.{ ..zeroed }
+    for i in 0usize..16usize {
+        o.limbs[i] = i64.from(n[2usize * i]) +% (i64.from(n[(2usize * i) + 1usize]) << 8i64)
+    }
+    // Clears the most significant bit of the u-coordinate per RFC 7748 Section 5.
+    o.limbs[15usize] = o.limbs[15usize] & 0x7FFFi64
+    o
+}
+
+fn gf_carry(inout o: Gf) {
+    for i in 0usize..16usize {
+        o.limbs[i] = o.limbs[i] +% 65536i64
+        let c = o.limbs[i] >> 16i64
+        if i < 15usize {
+            o.limbs[i + 1usize] = o.limbs[i + 1usize] +% (c -% 1i64)
+        } else {
+            o.limbs[0usize] = o.limbs[0usize] +% ((c -% 1i64) *% 38i64)
+        }
+        o.limbs[i] = o.limbs[i] -% (c << 16i64)
+    }
+}
+
+fn gf_sel(inout p: Gf, inout q: Gf, b: i64) {
+    let c = 0i64 -% b
+    for i in 0usize..16usize {
+        let t = c & (p.limbs[i] ^ q.limbs[i])
+        p.limbs[i] = p.limbs[i] ^ t
+        q.limbs[i] = q.limbs[i] ^ t
+    }
+}
+
+fn gf_add(a: Gf, b: Gf) -> Gf {
+    var o = Gf.{ ..zeroed }
+    for i in 0usize..16usize {
+        o.limbs[i] = a.limbs[i] +% b.limbs[i]
+    }
+    o
+}
+
+fn gf_sub(a: Gf, b: Gf) -> Gf {
+    var o = Gf.{ ..zeroed }
+    for i in 0usize..16usize {
+        o.limbs[i] = a.limbs[i] -% b.limbs[i]
+    }
+    o
+}
+
+fn gf_mul(a: Gf, b: Gf) -> Gf {
+    var t = WideProd.{ ..zeroed }
+    for i in 0usize..16usize {
+        for j in 0usize..16usize {
+            t.limbs[i + j] = t.limbs[i + j] +% (a.limbs[i] *% b.limbs[j])
+        }
+    }
+    for i in 0usize..15usize {
+        t.limbs[i] = t.limbs[i] +% (38i64 *% t.limbs[i + 16usize])
+    }
+    var o = Gf.{ ..zeroed }
+    for i in 0usize..16usize {
+        o.limbs[i] = t.limbs[i]
+    }
+    gf_carry(inout o)
+    gf_carry(inout o)
+    o
+}
+
+fn gf_sq(a: Gf) -> Gf {
+    gf_mul(a, a)
+}
+
+fn gf_inv(x: Gf) -> Gf {
+    var c = x
+    var a: i32 = 253
+    loop {
+        if a < 0 {
+            break
+        }
+        c = gf_sq(c)
+        if (a != 2) and (a != 4) {
+            c = gf_mul(c, x)
+        }
+        a = a - 1
+    }
+    c
+}
+
+fn gf_pack(n: Gf) -> [u8; 32] {
+    var t = n
+    gf_carry(inout t)
+    gf_carry(inout t)
+    gf_carry(inout t)
+    var m = Gf.{ ..zeroed }
+    for _j in 0usize..2usize {
+        m.limbs[0usize] = t.limbs[0usize] -% 0xFFEDi64
+        for i in 1usize..15usize {
+            m.limbs[i] = (t.limbs[i] -% 0xFFFFi64) -% ((m.limbs[i - 1usize] >> 16i64) & 1i64)
+            m.limbs[i - 1usize] = m.limbs[i - 1usize] & 0xFFFFi64
+        }
+        m.limbs[15usize] = (t.limbs[15usize] -% 0x7FFFi64) -% ((m.limbs[14usize] >> 16i64) & 1i64)
+        let b = (m.limbs[15usize] >> 16i64) & 1i64
+        m.limbs[14usize] = m.limbs[14usize] & 0xFFFFi64
+        gf_sel(inout t, inout m, 1i64 -% b)
+    }
+    var out = Buf32.{ ..zeroed }
+    for i in 0usize..16usize {
+        out.bytes[2usize * i] = u8.trunc(t.limbs[i] & 0xFFi64)
+        out.bytes[(2usize * i) + 1usize] = u8.trunc((t.limbs[i] >> 8i64) & 0xFFi64)
+    }
+    out.bytes
+}
+
+// Computes the RFC 7748 X25519 scalar multiplication of scalar and u_coord in constant time.
+pub fn scalarmult(scalar: [u8; 32], u_coord: [u8; 32]) -> [u8; 32] {
+    var z = Buf32.{ bytes: scalar }
+    z.bytes[0usize] = z.bytes[0usize] & 248u8
+    z.bytes[31usize] = (z.bytes[31usize] & 127u8) | 64u8
+
+    let x1 = gf_unpack(u_coord)
+    let a24 = gf_a24()
+
+    var x2 = gf_one()
+    var z2 = gf_zero()
+    var x3 = x1
+    var z3 = gf_one()
+    var swap: i64 = 0i64
+
+    var bit_idx: i32 = 254
+    loop {
+        if bit_idx < 0 {
+            break
+        }
+        let byte_pos = usize.trunc(bit_idx >> 3)
+        let bit_pos = u8.trunc(bit_idx & 7)
+        let kt = i64.from((z.bytes[byte_pos] >> bit_pos) & 1u8)
+        swap = swap ^ kt
+        gf_sel(inout x2, inout x3, swap)
+        gf_sel(inout z2, inout z3, swap)
+        swap = kt
+
+        let a = gf_add(x2, z2)
+        let aa = gf_sq(a)
+        let b = gf_sub(x2, z2)
+        let bb = gf_sq(b)
+        let e = gf_sub(aa, bb)
+        let c = gf_add(x3, z3)
+        let d = gf_sub(x3, z3)
+        let da = gf_mul(d, a)
+        let cb = gf_mul(c, b)
+
+        x3 = gf_sq(gf_add(da, cb))
+        z3 = gf_mul(x1, gf_sq(gf_sub(da, cb)))
+        x2 = gf_mul(aa, bb)
+        z2 = gf_mul(e, gf_add(aa, gf_mul(a24, e)))
+
+        bit_idx = bit_idx - 1
+    }
+
+    gf_sel(inout x2, inout x3, swap)
+    gf_sel(inout z2, inout z3, swap)
+
+    let out = gf_pack(gf_mul(x2, gf_inv(z2)))
+    var z_mut = Slice.as_mut(inout z.bytes)
+    ct.zeroize(inout z_mut)
+    out
+}
+
+// Derives the X25519 public key from a 32-byte secret scalar.
+pub fn public_key(secret: [u8; 32]) -> [u8; 32] {
+    var base = Buf32.{ ..zeroed }
+    base.bytes[0usize] = 9u8
+    scalarmult(secret, base.bytes)
+}
+
+// Computes the X25519 Diffie-Hellman shared secret and rejects all-zero low-order outputs.
+pub fn diffie_hellman(secret: [u8; 32], peer_pub: [u8; 32]) -> [u8; 32] fails X25519Error {
+    var shared = scalarmult(secret, peer_pub)
+    let zeros = Buf32.{ ..zeroed }
+    if ct.eq_bytes(Slice.as_view(shared), Slice.as_view(zeros.bytes)) {
+        var s_mut = Slice.as_mut(inout shared)
+        ct.zeroize(inout s_mut)
+        fail X25519Error.LowOrderPoint
+    }
+    shared
+}
+
+fn hex_nibble(ch: u8) -> u8 {
+    if (ch >= '0') and (ch <= '9') {
+        return ch - '0'
+    }
+    if (ch >= 'a') and (ch <= 'f') {
+        return (ch - 'a') + 10u8
+    }
+    (ch - 'A') + 10u8
+}
+
+fn assert_hex_eq(actual: view [u8], expected_hex: Str) {
+    let n = Slice.len(actual)
+    assert(Slice.len(expected_hex) == (n * 2usize))
+    for i in 0usize..n {
+        let hi = hex_nibble(expected_hex[i * 2usize])
+        let lo = hex_nibble(expected_hex[(i * 2usize) + 1usize])
+        let expected = u8.trunc((u32.from(hi) << 4u32) | u32.from(lo))
+        assert(actual[i] == expected)
+    }
+}
+
+fn parse_hex32(src_hex: Str) -> [u8; 32] {
+    var out = Buf32.{ ..zeroed }
+    assert(Slice.len(src_hex) == 64usize)
+    for i in 0usize..32usize {
+        let hi = hex_nibble(src_hex[i * 2usize])
+        let lo = hex_nibble(src_hex[(i * 2usize) + 1usize])
+        out.bytes[i] = u8.trunc((u32.from(hi) << 4u32) | u32.from(lo))
+    }
+    out.bytes
+}
+
+test "x25519 matches rfc 7748 sections 5.2 and 6.1 vectors and rejects low-order points" {
+    // RFC 7748 Section 5.2 vector 1.
+    let k1 = parse_hex32("a546e36bf0527c9d3b16154b82465edd62144c0ac1fc5a18506a2244ba449ac4")
+    let u1 = parse_hex32("e6db6867583030db3594c1a424b15f7c726624ec26b3353b10a903a6d0ab1c4c")
+    let r1 = scalarmult(k1, u1)
+    assert_hex_eq(Slice.as_view(r1), "c3da55379de9c6908e94ea4df28d084f32eccf03491c71f754b4075577a28552")
+
+    // RFC 7748 Section 5.2 vector 2.
+    let k2 = parse_hex32("4b66e9d4d1b4673c5ad22691957d6af5c11b6421e0ea01d42ca4169e7918ba0d")
+    let u2 = parse_hex32("e5210f12786811d3f4b7959d0538ae2c31dbe7106fc03c3efc4cd549c715a493")
+    let r2 = scalarmult(k2, u2)
+    assert_hex_eq(Slice.as_view(r2), "95cbde9476e8907d7aade45cb4b873f88b595a68799fa152e6f8f7647aac7957")
+
+    // RFC 7748 Section 5.2 iterated ladder (1 and 1,000 iterations).
+    var iter_k = Buf32.{ ..zeroed }
+    var iter_u = Buf32.{ ..zeroed }
+    iter_k.bytes[0usize] = 9u8
+    iter_u.bytes[0usize] = 9u8
+    for step in 1usize..1001usize {
+        let next_k = scalarmult(iter_k.bytes, iter_u.bytes)
+        iter_u.bytes = iter_k.bytes
+        iter_k.bytes = next_k
+        if step == 1usize {
+            assert_hex_eq(
+                Slice.as_view(iter_k.bytes),
+                "422c8e7a6227d7bca1350b3e2bb7279f7897b87bb6854b783c60e80311ae3079",
+            )
+        }
+    }
+    assert_hex_eq(
+        Slice.as_view(iter_k.bytes),
+        "684cf59ba83309552800ef566f2f4d3c1c3887c49360e3875f2eb94d99532c51",
+    )
+
+    // RFC 7748 Section 6.1 Alice and Bob Diffie-Hellman exchange.
+    let alice_priv = parse_hex32("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a")
+    let bob_priv = parse_hex32("5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb")
+    let alice_pub = public_key(alice_priv)
+    let bob_pub = public_key(bob_priv)
+    assert_hex_eq(Slice.as_view(alice_pub), "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a")
+    assert_hex_eq(Slice.as_view(bob_pub), "de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f")
+
+    let shared_a = diffie_hellman(alice_priv, bob_pub) catch |_| {
+        assert(false)
+        (Buf32.{ ..zeroed }).bytes
+    }
+    let shared_b = diffie_hellman(bob_priv, alice_pub) catch |_| {
+        assert(false)
+        (Buf32.{ ..zeroed }).bytes
+    }
+    assert_hex_eq(Slice.as_view(shared_a), "4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742")
+    assert(ct.eq_bytes(Slice.as_view(shared_a), Slice.as_view(shared_b)))
+
+    // Bit 255 of u-coordinate must be ignored per RFC 7748 Section 5.
+    var bob_pub_msb = bob_pub
+    bob_pub_msb[31usize] = bob_pub_msb[31usize] | 0x80u8
+    let shared_msb = diffie_hellman(alice_priv, bob_pub_msb) catch |_| {
+        assert(false)
+        (Buf32.{ ..zeroed }).bytes
+    }
+    assert(ct.eq_bytes(Slice.as_view(shared_msb), Slice.as_view(shared_a)))
+
+    // Non-canonical u = p + 9 in [2^255 - 19, 2^255 - 1] reduces mod p to u = 9.
+    var u_p_plus_9 = Buf32.{ ..zeroed }
+    u_p_plus_9.bytes[0usize] = 0xF6u8
+    for i in 1usize..31usize {
+        u_p_plus_9.bytes[i] = 0xFFu8
+    }
+    u_p_plus_9.bytes[31usize] = 0x7Fu8
+    let pub_noncanon = scalarmult(alice_priv, u_p_plus_9.bytes)
+    assert(ct.eq_bytes(Slice.as_view(pub_noncanon), Slice.as_view(alice_pub)))
+
+    // Non-canonical u = p = 2^255 - 19 reduces to 0 and must fail with LowOrderPoint.
+    var u_p = Buf32.{ ..zeroed }
+    u_p.bytes[0usize] = 0xEDu8
+    for i in 1usize..31usize {
+        u_p.bytes[i] = 0xFFu8
+    }
+    u_p.bytes[31usize] = 0x7Fu8
+    var saw_p_low = false
+    let _ = diffie_hellman(alice_priv, u_p.bytes) catch |e| {
+        match e {
+            .LowOrderPoint => { saw_p_low = true },
+        }
+        (Buf32.{ ..zeroed }).bytes
+    }
+    assert(saw_p_low)
+
+    // Low-order point u = 1 must fail with LowOrderPoint.
+    var u_one = Buf32.{ ..zeroed }
+    u_one.bytes[0usize] = 1u8
+    var saw_one_low = false
+    let _ = diffie_hellman(alice_priv, u_one.bytes) catch |e| {
+        match e {
+            .LowOrderPoint => { saw_one_low = true },
+        }
+        (Buf32.{ ..zeroed }).bytes
+    }
+    assert(saw_one_low)
+
+    // Low-order point (all-zero peer public key) must fail with LowOrderPoint.
+    let zero_pub = Buf32.{ ..zeroed }
+    var saw_low_order = false
+    let _ = diffie_hellman(alice_priv, zero_pub.bytes) catch |e| {
+        match e {
+            .LowOrderPoint => { saw_low_order = true },
+        }
+        (Buf32.{ ..zeroed }).bytes
+    }
+    assert(saw_low_order)
+}
