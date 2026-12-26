@@ -30,9 +30,12 @@ endif()
 add_library(stria_core STATIC
     src/Source.cpp
     src/Diag.cpp
+    src/CacheDir.cpp
     src/Lexer.cpp
     src/Ast.cpp
     src/Parser.cpp
+    src/Formatter.cpp
+    src/Linter.cpp
     src/Manifest.cpp
     src/ModuleGraph.cpp
     src/CIndex.cpp
@@ -61,6 +64,7 @@ if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING)
     include(GoogleTest)
 
     add_executable(stria_tests
+        tests/TestMain.cpp
         tests/SourceTest.cpp
         tests/LexerTest.cpp
         tests/ParserTest.cpp
@@ -85,12 +89,13 @@ if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING)
         tests/NativeOptimizerTest.cpp
         tests/CLibraryEmitTest.cpp
         tests/StdEventMathTest.cpp
+        tests/CliWorkflowTest.cpp
     )
     target_compile_definitions(stria_tests PRIVATE
         STRIA_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
         STRIA_BIN_PATH="$<TARGET_FILE:stria>"
     )
-    target_link_libraries(stria_tests PRIVATE stria_core stria_warnings GTest::gtest_main)
+    target_link_libraries(stria_tests PRIVATE stria_core stria_warnings GTest::gtest)
     add_dependencies(stria_tests stria)
     gtest_discover_tests(stria_tests)
 endif()

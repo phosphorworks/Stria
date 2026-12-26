@@ -4,6 +4,7 @@
 #include "Query.h"
 
 #include "Ast.h"
+#include "CacheDir.h"
 #include "Diag.h"
 #include "Lexer.h"
 #include "Manifest.h"
@@ -3157,7 +3158,7 @@ QueryResult queryHeader(const HeaderQueryOptions& opts)
             }
             req.pkgConfig = he.pkgConfig;
             if (!pkgRoot.empty()) {
-                req.cacheDir = pkgRoot / ".stria-cache";
+                req.cacheDir = resolveProjectCacheDir(pkgRoot) / "cidx";
             }
             requests.push_back(std::move(req));
         };
@@ -3183,7 +3184,7 @@ QueryResult queryHeader(const HeaderQueryOptions& opts)
                 req.defines.push_back(def);
             }
             if (!pkgRoot.empty()) {
-                req.cacheDir = pkgRoot / ".stria-cache";
+                req.cacheDir = resolveProjectCacheDir(pkgRoot) / "cidx";
             }
             requests.push_back(std::move(req));
         };
@@ -3244,7 +3245,7 @@ QueryResult queryHeader(const HeaderQueryOptions& opts)
                 }
                 if (!lm.packageRoot.empty()) {
                     req.includeDirs.push_back(lm.packageRoot);
-                    req.cacheDir = lm.packageRoot / ".stria-cache";
+                    req.cacheDir = resolveProjectCacheDir(lm.packageRoot) / "cidx";
                 }
                 for (const auto& d : opts.includeDirs) {
                     req.includeDirs.emplace_back(d);

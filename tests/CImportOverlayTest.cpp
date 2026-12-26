@@ -224,13 +224,14 @@ TEST(CImportOverlayTest, RunsExampleEndToEndWithStrictGccClangAndAsanUbsan)
 
 TEST(CImportOverlayTest, CidxCacheCreatesHitsAndInvalidatesOnContentOrDefineChange)
 {
+    const StriaTest::ScopedUnsetEnv unsetCacheEnv("STRIA_CACHE_DIR");
     const auto dir = StriaTest::makeUniqueTempDir("stria_cimport_cidx_cache");
     ASSERT_FALSE(dir.empty());
     const StriaTest::TempDirGuard guard(dir);
 
     const auto childPath = guard.path() / "inc" / "child.h";
     const auto hdrPath = guard.path() / "inc" / "demo.h";
-    const auto cacheDir = guard.path() / ".stria-cache";
+    const auto cacheDir = guard.path() / "cidx-cache";
     ASSERT_TRUE(StriaTest::writeTextFile(childPath, R"(
 #pragma once
 #define CHILD_CONST 11
