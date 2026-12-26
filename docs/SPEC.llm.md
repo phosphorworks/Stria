@@ -14,7 +14,7 @@ bridge emission, JSON diagnostics and compiler queries. Features not listed here
 - Each UTF-8 `.stria` file defines one module with `/` paths (`sys/vulkan`). Imports are acyclic with no headers, no preprocessor and no `*` globs. Comments use `//`.
 - Reserved keywords: `module`, `import`, `cimport`, `cppimport`, `as`, `pub`, `fn`, `struct`, `table`, `enum`, `type`, `distinct`, `trait`, `impl`, `cap`, `capset`, `const`, `test`, `overlay`, `view`, `linear`, `cold`, `in`, `inout`, `move`, `mut`, `par`, `own`, `once`, `err`, `needs`, `fails`, `requires`, `ensures`, `let`, `var`, `if`, `else`, `match`, `for`, `independent`, `loop`, `break`, `continue`, `return`, `fail`, `defer`, `errdefer`, `with`, `scope`, `weak_section`, `upgrade`, `trust`, `catch`, `and`, `or`, `true`, `false`, `zeroed`. Contextual keywords: `Self` inside `trait` and `impl` blocks, and `c`, `cpp`, `dispatch` in `overlay`.
 - Adjacent `|` lexes as two `|` tokens, never `||`.
-- A newline terminates a statement unless the previous line ended in an infix operator, `,`, `(`, `[` or `{`. The keywords `return`, `fail`, `break` and `continue` never cross a newline to their operand.
+- A newline terminates a statement unless the previous line ends with an infix operator, `,`, `(`, `[` or `{`. A leading `|>` on the next line also continues the expression. The keywords `return`, `fail`, `break` and `continue` never cross a newline to their operand.
 - Grouping uses `(T)` and `(e)`. A 1-tuple requires a trailing comma `(T,)` or `(e,)`. Unit is `()`.
 - Untyped integer and float literals unify with the expected numeric type (default `i32` and `f64`). Suffixes include `42u32`, `1.0f32`, `0xFF`, `0b1010` and `1_000`. Byte literals like `'a'` have type `u8`. There is no `char` type. Strings are UTF-8.
 
@@ -24,11 +24,12 @@ Strict operator precedence from highest to lowest (families marked strict requir
 2. Unary: `-`, `!`, `~`, `move`
 3. Multiplicative: `*`, `/`, `%`, `*%`
 4. Additive: `+`, `-`, `+%`, `-%`, `+|`, `-|`
-5. Bitwise and shift (strict against 3, 4 and 7): `&`, `|`, `^`, `<<`, `>>`
+5. Bitwise and shift (strict against 3, 4 and 8): `&`, `|`, `^`, `<<`, `>>`
 6. Range (non-chaining): `..`, `..=`
-7. Comparison (non-chaining): `==`, `!=`, `<`, `<=`, `>`, `>=`
-8. Logical (strict between `and` and `or`): `and`, `or`
-9. Coalesce and catch (lowest, right-associative): `??`, then `catch`
+7. Pipe (left-associative, strict against 3, 4, 5 and 6 on the right): `|>`
+8. Comparison (non-chaining): `==`, `!=`, `<`, `<=`, `>`, `>=`
+9. Logical (strict between `and` and `or`): `and`, `or`
+10. Coalesce and catch (lowest, right-associative): `??`, then `catch`
 
 ```ebnf
 file         = "module" mod_path { import_decl | top_decl } ;
@@ -52,8 +53,8 @@ gen_param    = [ "err" | "linear" ] IDENT [ ":" bound { "+" bound } ] [ "=" type
 bound        = path ;
 param_list   = param { "," param } [ "," ] ;
 param        = [ "in" | "inout" | "move" ] IDENT ":" type ;
-needs_clause = "needs" path { "," path } ;
-fails_clause = "fails" type { "|" type } ;
+needs_clause = "needs" ( ".." | path { "," ( path | ".." ) } ) ;
+fails_clause = "fails" ( ".." | type { "|" ( type | ".." ) } ) ;
 contract     = ( "requires" | "ensures" ) "(" expr ")" ;
 
 struct_decl  = [ "view" | "linear" ] "struct" IDENT [ gen_params ] "{" [ field_list ] "}" ;
@@ -112,7 +113,7 @@ expr         = lambda_expr | fail_expr | catch_expr ;
 fail_expr    = "fail" expr ;
 catch_expr   = coalesce_expr [ "catch" "|" ( IDENT | "_" ) [ "," ( IDENT | "_" ) ] "|" expr ] ;
 coalesce_expr= bin_expr { "??" bin_expr } ;
-bin_expr     = unary_expr { bin_op unary_expr } ; (* parsed per precedence levels 3..8 *)
+bin_expr     = unary_expr { bin_op unary_expr } ; (* parsed per precedence levels 3..9 *)
 unary_expr   = ( "-" | "!" | "~" ) unary_expr | "move" postfix | postfix ;
 lambda_expr  = [ "par" | "own" ] "|" [ lparam { "," lparam } [ "," ] ] "|"
                ( "->" ret_type [ needs_clause ] [ fails_clause ] block
@@ -133,17 +134,20 @@ postfix      = primary { "." IDENT | "." INT_LITERAL
 struct_fields= ".." "zeroed"
              | field_init { "," field_init } [ "," [ ".." "zeroed" ] ] ;
 field_init   = IDENT ":" expr ;
-call_arg     = [ "in" | "inout" ] expr ;     (* `move x` parses as unary_expr *)
+call_arg     = [ "in" | "inout" ] ( "_" | expr ) ; (* `_` is allowed once in a pipe RHS. `move x` parses as unary_expr *)
 if_expr      = "if" expr block [ "else" ( if_expr | block ) ] ;
 loop_expr    = "loop" [ "@" IDENT ] block ;
 match_expr   = "match" expr "{" { pattern [ "if" expr ] "=>"
                ( block [ "," ] | expr_no_block ( "," | &"}" ) ) } "}" ;
                (* expr_no_block = expr whose leading primary excludes block *)
 trust_expr   = "trust" "(" STRING ")" block ;
-pattern      = "_" | [ "-" ] LITERAL | "true" | "false"
+pattern      = pattern_atom { "|" pattern_atom } ;
+pattern_atom = "_" | [ "-" ] LITERAL | "true" | "false"
              | "." IDENT [ "(" [ pattern { "," pattern } [ "," ] ] ")" ]
+             | path "{" [ field_pat { "," field_pat } [ "," [ ".." ] ] | ".." ] "}"
              | path [ "(" [ pattern { "," pattern } [ "," ] ] ")" ]
              | "(" [ pattern { "," pattern } [ "," ] ] ")" ;
+field_pat    = IDENT [ ":" pattern ] ;
 ```
 
 ## 2. Types, strings, arithmetic and layouts
@@ -172,7 +176,9 @@ pattern      = "_" | [ "-" ] LITERAL | "true" | "false"
 - **Exclusivity:** Across CFG backward liveness (including loop back-edges), a path has either N `in` borrows or 1 `inout` borrow. Disjoint static projections are independent. Closures capture minimal projected paths (`surfaces.col.pos`). Dynamic indexing aliases `xs[*]`, so use `slice.split_at_mut` or `Table.with_pair_mut`.
 - **Non-escaping `view`:** `view [T]`, `view mut [T]` (affine), `view struct`, `TempVec[T]`, `TempStr`, `TopoView[T]`, `ErrorTrace`, `ScopeHandle` and `Task[T]` cannot escape into owning structs, containers, globals, `fails` errors, `own` closures or channels. Built-in `Option[T]` and tuples inherit `view`-ness.
 - **Origin sets:** A returned `view` borrows from all `in`/`inout` parameters unless narrowed by parameter name (`-> view(buf) [u8]`). Every `inout view` parameter is origin-invariant (`origin(rhs) <= origin(dst)`). Assigning `v = rhs` or calling `core.replace` requires every origin of `rhs` to outlive `v`'s scope. `core.swap` on `view` requires mutual origin compatibility.
-- **Match guards:** Pattern bindings inside `match` guards (`if expr`) are `in`-borrowed only. Ownership transfer occurs only after the guard succeeds.
+- **Pipe operator (`|>`):** `lhs |> callee(a, b)` desugars to `callee(lhs, a, b)`. A bare or parenthesized callee (`lhs |> f`, `lhs |> mod.f`, `lhs |> f.[T]`, `lhs |> Type.method`, `lhs |> (make_fn(a))` or `lhs |> (|v| ...)`) calls `callee(lhs)`. A single `_` placeholder (`lhs |> f(a, _, b)`) places `lhs` in that slot. Multiple `_` placeholders or `inout _` are parse errors. Trailing `?` applies to the piped call (`lhs |> f(a)?` desugars to `f(lhs, a)?`). Piping never injects `inout` implicitly.
+- **Richer pattern matching:** `match` supports arbitrarily nested enum, `Option`, tuple and struct destructuring (`Point { x, y: p }`, `Point { x, .. }`). It also supports top-level and nested or-patterns (`A | B`) and `if` guards (`pat if cond => body`). Every branch of an or-pattern must bind the exact same variable names with identical types. Pattern bindings inside `match` guards are `in`-borrowed only. Ownership transfers only after the guard returns `true`. Guarded arms are non-exhaustive and never cover a variant or value alone.
+- **Explicit tail-call optimization (`@tailcall`):** Every recursive self-call inside a `@tailcall` function must sit in direct tail position. It forbids any surrounding operation, `?`, `catch`, `with`, `scope`, `weak_section`, closure boundary, or placement inside a `defer` or `errdefer` body. Tail arguments cannot borrow locals dropped before the jump. Both the C11 and native x86-64 backends lower `@tailcall` to an explicit O(1)-stack loop. The loop evaluates all new arguments into temporaries, runs lexical cleanups and jumps to function entry.
 - **`defer` and `errdefer`:** Both run LIFO on exit and forbid `return`, `fail`, `?` and escaping `break` or `continue`. The checker validates every `defer` and `errdefer` at each exit edge where it can run.
 
 ## 4. First-class `table` (SoA), `Id[T]` and topology traversal
@@ -222,6 +228,8 @@ table Surface {
 | `own fn mut(...)` | Yes | `HeapDrop`. Owned `!linear` mutable captures. Callable via `inout f`. Explicit `needs`. |
 | `own fn once(...)` | Yes | `HeapDrop`. Owned `!linear` captures, `move`-callable once (`Thread.spawn`). Explicit `needs`. |
 
+- **Effect polymorphism on lambdas (`needs ..` and `fails ..`):** A higher-order function can declare `needs ..` or `fails ..` on its signature and `fn` parameters. Mixed forms such as `needs Alloc, ..` and `fails Err | ..` are also allowed. Each call monomorphizes the function with the exact `needs` capability set and `fails` error type of each callback. Pure infallible callbacks keep the instantiated call pure and infallible. Inside a `fails ..` body, `?` on a polymorphic call lowers to a zero-cost pass-through when instantiated infallibly. Callbacks with `needs Cap` or `fails E` require the caller to hold `Cap` and handle `E` with `?` or `catch`.
+- **Zero-allocation `std/iter` combinators:** `std/iter` provides data-first `|>`-friendly combinators built on `std/traits`, scoped `fn mut` callbacks and effect polymorphism. Slice combinators (`fold`, `reduce`, `each`, `find`, `position`, `any`, `all`, `count`, `zip_each`, `zip_fold`, `enumerate_each`, `enumerate_fold`, `flat_map_fold`) allocate nothing. Trait reductions (`sum`, `min_val`, `max_val`) and `Option` combinators (`opt_map`, `opt_and_then`, `opt_filter`, `opt_unwrap_or`, `opt_unwrap_or_else`, `opt_or`, `opt_zip`) also allocate nothing. They require no `Alloc` capability unless the passed callback needs it. Explicit-output helpers (`map_into`, `filter_into`, `scan_into`, `flat_map_into`, `partition_into`) reuse caller-supplied `Vec` storage and require `needs Alloc` for growth. Allocating wrappers (`map`, `filter`, `zip`, `enumerate`, `flat_map`, `partition`, `scan`) also require `needs Alloc`.
 - **Generics and `const`:** Definition-checked `[T, const N: usize, err E = Never]` with default `T: Affine` (`!view` and `!linear`). Built-in bounds: `Plain`, `BitValid`, `ZeroValid`, `ArenaSafe`, `Send`, `Share`, `Flat`. `@flat @zero_pad` derives `==` and `hash`. Pure terminating `const` supports `size_of.[T]()`, `align_of.[T]()`, `offset_of.[T, field]()`, `static_assert(cond)` and lookup tables.
 - **Static traits and type-qualified `impl` blocks:** `trait Name { fn m(...) -> ... }` declares nominal static bounds with `Self`, `in`/`inout`/`move`, `view`, `needs` and `fails`. Inherent `impl Type { fn ... }` and trait `impl Trait for Type { fn ... }` blocks (including generic `impl[T: Bound, ...]`) resolve through explicit type-qualified calls (`Type.method(inout x, ...)`, `Type.[Args].method(...)`, `mod.Type.method(...)` and `T.method(...)`). Value dot-methods (`x.method(...)`) do not exist. Strict nominal coherence rejects duplicate or overlapping `impl Trait for Type` blocks, blanket `impl[T] Trait for T` blocks, signature mismatches and calls to undeclared bound methods on `T`. All dispatch monomorphizes statically with zero vtables and zero boxing. `std/traits` exports `Eq`, `Ord`, `Hash`, `Numeric` and `Float` with primitive and `String` implementations.
 - **`@kernel` GPU compute shaders:** Barrier-free in v0. `@kernel(wg = (64, 1, 1), fp = .exact)` emits `NoContraction`, `SignedZeroInfNanPreserve 32`, `RoundingModeRTE 32` and `DenormFlushToZero 32` (with MXCSR/FPCR save/restore in `dispatch_cpu`). It gives bit-exact `+`, `-`, `*`, `fma`, `NMin`, `NMax` and integer/bit ops on non-subnormal inputs, plus Vulkan-spec `/` (`<=2.5 ULP`) and `sqrt` (`<=3 ULP`). `fp = .fast_gpu` uses ULP-tolerance tests. Integer ops require `+%`, `+|`, `div_or` and `rem_or`. GPU buffers and push constants require `ZeroValid` GPU-legal types (`@layout(std430)` for storage slices, banning `bool`, `usize` and closed enums, returning `zeroed` on OOB read and no-op on OOB write). `Kernel.dispatch_cpu` runs deterministically on one thread. `Kernel.spirv(k)` returns `view [u32]`, and `Kernel.Push[k]` gives the `@flat @layout(std430)` push struct (`<= 128B` default). `--gpu-guard` exits only at workgroup-uniform points.

@@ -21,6 +21,7 @@ import x86_64
 const CLEANUP_DEFER: u8 = 0u8
 const CLEANUP_DROP: u8 = 1u8
 const CLEANUP_SCRATCH: u8 = 2u8
+const CLEANUP_DROP_SLOT: u8 = 3u8
 
 // Sentinel indicating a local lives on the stack rather than in a GP register.
 const REG_NONE: u8 = 0xFFu8
@@ -155,7 +156,10 @@ struct NativeEmitter {
     cur_ret_ty: u32,
     cur_sret_slot: i32,
     cur_epilogue_lbl: u32,
+    cur_tco_lbl: u32,
+    cur_err_ty: u32,
     cur_return_cleanup_floor: u32,
+    lam_labels: Vec[u32],
     cleanups: Vec[CleanupItem],
     scope_floors: Vec[u32],
     loops: Vec[LoopInfo],
@@ -1356,7 +1360,7 @@ fn compute_inline_candidates(in pool: ast.AstPool, in sr: sema.SemaResult) -> Ve
     Vec.resize(inout out, fn_count, 0u8)
     for fi in 0usize..fn_count {
         if fi == usize.from(sr.entry_main_fn_idx) { continue }
-        if (!sr.fns[fi].has_body) or sr.fns[fi].is_extern_c or sr.fns[fi].is_overlay_wrapper or sr.fns[fi].is_kernel {
+        if (!sr.fns[fi].has_body) or sr.fns[fi].is_extern_c or sr.fns[fi].is_overlay_wrapper or sr.fns[fi].is_kernel or sr.fns[fi].is_tailcall {
             continue
         }
         if (Vec.len(sr.fns[fi].needs_caps) != 0usize) or (sr.fns[fi].error_type != types.TY_ERROR) {
@@ -1797,11 +1801,358 @@ fn scan_mark_place_addr_taken(inout rs: RegScan, in pool: ast.AstPool, in sr: se
     scan_expr_regalloc(inout rs, pool, sr, inline_cands, cur_fn, id)
 }
 
+fn vec_contains_u32_n(in v: Vec[u32], x: u32) -> bool {
+    for i in 0usize..Vec.len(v) {
+        if v[i] == x { return true }
+    }
+    false
+}
+
+fn emit_lea_rip_label(inout cb: x86_64.CodeBuf, dst: u8, lbl: u32) needs Alloc {
+    let rex: u8 = 0x48u8 | (if (dst & 8u8) != 0u8 { 4u8 } else { 0u8 })
+    Vec.push(inout cb.bytes, rex)
+    Vec.push(inout cb.bytes, 0x8Du8)
+    Vec.push(inout cb.bytes, ((dst & 7u8) << 3u8) | 5u8)
+    let patch_off = x86_64.pos(cb)
+    Vec.push(inout cb.bytes, 0u8)
+    Vec.push(inout cb.bytes, 0u8)
+    Vec.push(inout cb.bytes, 0u8)
+    Vec.push(inout cb.bytes, 0u8)
+    let next_ip = x86_64.pos(cb)
+    Vec.push(inout cb.fixups, x86_64.LabelFixup.{ patch_offset: patch_off, next_ip_offset: next_ip, label_id: lbl })
+}
+
+fn result_layout_align(in tpool: types.TypePool, ok_ty: u32, err_ty: u32) -> u64 needs Alloc {
+    var al: u64 = 1u64
+    if !is_unit_or_never(tpool, ok_ty) {
+        let oa = type_align(tpool, ok_ty)
+        if oa > al { al = oa }
+    }
+    if err_ty != types.TY_ERROR {
+        let ea = type_align(tpool, err_ty)
+        if ea > al { al = ea }
+    }
+    al
+}
+
+fn result_payload_offset(in tpool: types.TypePool, ok_ty: u32, err_ty: u32) -> u64 needs Alloc {
+    align_up_u64(1u64, result_layout_align(tpool, ok_ty, err_ty))
+}
+
+fn result_layout_size(in tpool: types.TypePool, ok_ty: u32, err_ty: u32) -> u64 needs Alloc {
+    let al = result_layout_align(tpool, ok_ty, err_ty)
+    let poff = align_up_u64(1u64, al)
+    var psz: u64 = 1u64
+    if !is_unit_or_never(tpool, ok_ty) {
+        let os = type_size(tpool, ok_ty)
+        if os > psz { psz = os }
+    }
+    if err_ty != types.TY_ERROR {
+        let es = type_size(tpool, err_ty)
+        if es > psz { psz = es }
+    }
+    align_up_u64(poff + psz, al)
+}
+
+fn error_union_payload_offset(in tpool: types.TypePool, eu_ty: u32) -> u64 needs Alloc {
+    let u = unwrap_distinct(tpool, eu_ty)
+    let eup = usize.from(types.payload_of(tpool, u))
+    var max_al: u64 = 4u64
+    for i in 0usize..Vec.len(tpool.error_unions[eup].variants) {
+        let va = type_align(tpool, tpool.error_unions[eup].variants[i])
+        if va > max_al { max_al = va }
+    }
+    align_up_u64(4u64, max_al)
+}
+
+// Copies an error value stored at src_slot (of type src_err_ty) into dst_addr_reg (of type dst_err_ty).
+fn emit_widen_error_from_slot_to_addr(
+    inout em: NativeEmitter,
+    in tpool: types.TypePool,
+    src_slot: i32,
+    src_err_ty: u32,
+    dst_addr_slot: i32,
+    dst_err_ty: u32,
+) needs Alloc {
+    let su = unwrap_distinct(tpool, src_err_ty)
+    let du = unwrap_distinct(tpool, dst_err_ty)
+    if su == du {
+        let sz = type_size(tpool, du)
+        x86_64.mov_rm64(inout em.cb, x86_64.RDI, x86_64.RBP, dst_addr_slot)
+        x86_64.lea_rm64(inout em.cb, x86_64.RSI, x86_64.RBP, src_slot)
+        emit_copy_bytes(inout em, x86_64.RDI, x86_64.RSI, sz)
+        return
+    }
+    if types.kind_of(tpool, du) == types.TK_ERROR_UNION {
+        let dup = usize.from(types.payload_of(tpool, du))
+        let d_poff = i32.trunc(error_union_payload_offset(tpool, du))
+        let d_sz = type_size(tpool, du)
+        x86_64.mov_rm64(inout em.cb, x86_64.RDI, x86_64.RBP, dst_addr_slot)
+        emit_zero_bytes(inout em, x86_64.RDI, d_sz)
+        if types.kind_of(tpool, su) == types.TK_ERROR_UNION {
+            let sup = usize.from(types.payload_of(tpool, su))
+            let s_poff = i32.trunc(error_union_payload_offset(tpool, su))
+            let done_lbl = x86_64.new_label(inout em.cb)
+            for si in 0usize..Vec.len(tpool.error_unions[sup].variants) {
+                let sv = tpool.error_unions[sup].variants[si]
+                let next_v = x86_64.new_label(inout em.cb)
+                x86_64.mov_rm32(inout em.cb, x86_64.RAX, x86_64.RBP, src_slot)
+                x86_64.cmp_ri32(inout em.cb, x86_64.RAX, i32.trunc(si))
+                x86_64.jcc_label(inout em.cb, x86_64.CC_NE, next_v)
+                for di in 0usize..Vec.len(tpool.error_unions[dup].variants) {
+                    if tpool.error_unions[dup].variants[di] == sv {
+                        x86_64.mov_rm64(inout em.cb, x86_64.RDI, x86_64.RBP, dst_addr_slot)
+                        x86_64.mov_ri32(inout em.cb, x86_64.RCX, u32.trunc(di))
+                        x86_64.mov_mr32(inout em.cb, x86_64.RDI, 0, x86_64.RCX)
+                        x86_64.add_ri64(inout em.cb, x86_64.RDI, d_poff)
+                        x86_64.lea_rm64(inout em.cb, x86_64.RSI, x86_64.RBP, src_slot + s_poff)
+                        emit_copy_bytes(inout em, x86_64.RDI, x86_64.RSI, type_size(tpool, sv))
+                        break
+                    }
+                }
+                x86_64.jmp_label(inout em.cb, done_lbl)
+                x86_64.bind_label(inout em.cb, next_v)
+            }
+            x86_64.bind_label(inout em.cb, done_lbl)
+            return
+        }
+        for di in 0usize..Vec.len(tpool.error_unions[dup].variants) {
+            if tpool.error_unions[dup].variants[di] == su {
+                x86_64.mov_rm64(inout em.cb, x86_64.RDI, x86_64.RBP, dst_addr_slot)
+                x86_64.mov_ri32(inout em.cb, x86_64.RCX, u32.trunc(di))
+                x86_64.mov_mr32(inout em.cb, x86_64.RDI, 0, x86_64.RCX)
+                x86_64.add_ri64(inout em.cb, x86_64.RDI, d_poff)
+                x86_64.lea_rm64(inout em.cb, x86_64.RSI, x86_64.RBP, src_slot)
+                emit_copy_bytes(inout em, x86_64.RDI, x86_64.RSI, type_size(tpool, su))
+                return
+            }
+        }
+    }
+    let sz = type_size(tpool, su)
+    x86_64.mov_rm64(inout em.cb, x86_64.RDI, x86_64.RBP, dst_addr_slot)
+    x86_64.lea_rm64(inout em.cb, x86_64.RSI, x86_64.RBP, src_slot)
+    emit_copy_bytes(inout em, x86_64.RDI, x86_64.RSI, sz)
+}
+
+fn collect_native_pattern_locals(in pool: ast.AstPool, in sr: sema.SemaResult, pat: u32, inout out: Vec[u32]) needs Alloc {
+    if pat == ast.INVALID_NODE { return }
+    let pi = usize.from(pat)
+    let pk = pool.kinds[pi]
+    if (pk == ast.NODE_PATTERN_PATH) or (pk == ast.NODE_PATTERN_DOT_VARIANT) {
+        if node_tk(sr, pat) == sema.TGT_LOCAL {
+            let lid = node_tgt(sr, pat)
+            if (lid != 0u32) and (!vec_contains_u32_n(out, lid)) {
+                Vec.push(inout out, lid)
+            }
+            return
+        }
+        let s = pool.a[pi]
+        let c = pool.b[pi]
+        for i in 0u32..c {
+            collect_native_pattern_locals(pool, sr, list_item(pool, s, i), inout out)
+        }
+        return
+    }
+    if (pk == ast.NODE_PATTERN_TUPLE) or (pk == ast.NODE_PATTERN_OR) {
+        let s = pool.a[pi]
+        let c = pool.b[pi]
+        for i in 0u32..c {
+            collect_native_pattern_locals(pool, sr, list_item(pool, s, i), inout out)
+        }
+        return
+    }
+    if pk == ast.NODE_PATTERN_STRUCT {
+        let s = pool.a[pi]
+        let c = pool.b[pi]
+        for i in 0u32..c {
+            let fp = list_item(pool, s, i)
+            if fp != ast.INVALID_NODE {
+                collect_native_pattern_locals(pool, sr, pool.a[usize.from(fp)], inout out)
+            }
+        }
+    }
+}
+
+fn collect_native_lambda_walk(
+    in pool: ast.AstPool,
+    in sr: sema.SemaResult,
+    nid: u32,
+    inout inner_locals: Vec[u32],
+    inout caps: Vec[u32],
+) needs Alloc {
+    if nid == ast.INVALID_NODE { return }
+    let idx = usize.from(nid)
+    let k = pool.kinds[idx]
+    if k == ast.NODE_BLOCK {
+        let s = pool.a[idx]
+        let c = pool.b[idx]
+        for i in 0u32..c {
+            collect_native_lambda_walk(pool, sr, list_item(pool, s, i), inout inner_locals, inout caps)
+        }
+        return
+    }
+    if k == ast.NODE_LET_STMT {
+        collect_native_lambda_walk(pool, sr, pool.c[idx], inout inner_locals, inout caps)
+        collect_native_pattern_locals(pool, sr, pool.a[idx], inout inner_locals)
+        return
+    }
+    if k == ast.NODE_VAR_STMT {
+        collect_native_lambda_walk(pool, sr, pool.b[idx], inout inner_locals, inout caps)
+        let lid = node_tgt(sr, nid)
+        if (lid != 0u32) and (!vec_contains_u32_n(inner_locals, lid)) {
+            Vec.push(inout inner_locals, lid)
+        }
+        return
+    }
+    if k == ast.NODE_IDENT_EXPR {
+        if node_tk(sr, nid) == sema.TGT_LOCAL {
+            let lid = node_tgt(sr, nid)
+            if (lid != 0u32) and (!vec_contains_u32_n(inner_locals, lid)) and (!vec_contains_u32_n(caps, lid)) {
+                Vec.push(inout caps, lid)
+            }
+        }
+        return
+    }
+    if (k == ast.NODE_ASSIGN_STMT) or (k == ast.NODE_BINARY_EXPR) or (k == ast.NODE_RANGE_EXPR) or
+        (k == ast.NODE_COALESCE_EXPR) or (k == ast.NODE_INDEX_EXPR) {
+        collect_native_lambda_walk(pool, sr, pool.a[idx], inout inner_locals, inout caps)
+        collect_native_lambda_walk(pool, sr, pool.b[idx], inout inner_locals, inout caps)
+        return
+    }
+    if (k == ast.NODE_DEFER_STMT) or (k == ast.NODE_ERRDEFER_STMT) or (k == ast.NODE_EXPR_STMT) or
+        (k == ast.NODE_RETURN_STMT) or (k == ast.NODE_BREAK_STMT) or (k == ast.NODE_TRUST_EXPR) or
+        (k == ast.NODE_LOOP_EXPR) or (k == ast.NODE_UNARY_EXPR) or (k == ast.NODE_MOVE_EXPR) or
+        (k == ast.NODE_FAIL_EXPR) or (k == ast.NODE_TRY_EXPR) or (k == ast.NODE_FIELD_EXPR) or
+        (k == ast.NODE_TUPLE_INDEX_EXPR) {
+        collect_native_lambda_walk(pool, sr, pool.a[idx], inout inner_locals, inout caps)
+        return
+    }
+    if k == ast.NODE_FOR_STMT {
+        collect_native_lambda_walk(pool, sr, pool.b[idx], inout inner_locals, inout caps)
+        collect_native_pattern_locals(pool, sr, pool.a[idx], inout inner_locals)
+        collect_native_lambda_walk(pool, sr, pool.c[idx], inout inner_locals, inout caps)
+        return
+    }
+    if k == ast.NODE_IF_EXPR {
+        collect_native_lambda_walk(pool, sr, pool.a[idx], inout inner_locals, inout caps)
+        collect_native_lambda_walk(pool, sr, pool.b[idx], inout inner_locals, inout caps)
+        collect_native_lambda_walk(pool, sr, pool.c[idx], inout inner_locals, inout caps)
+        return
+    }
+    if k == ast.NODE_MATCH_EXPR {
+        collect_native_lambda_walk(pool, sr, pool.c[idx], inout inner_locals, inout caps)
+        let s = pool.a[idx]
+        let c = pool.b[idx]
+        for i in 0u32..c {
+            let arm = list_item(pool, s, i)
+            if arm != ast.INVALID_NODE {
+                let ai = usize.from(arm)
+                collect_native_pattern_locals(pool, sr, pool.a[ai], inout inner_locals)
+                collect_native_lambda_walk(pool, sr, pool.b[ai], inout inner_locals, inout caps)
+                collect_native_lambda_walk(pool, sr, pool.c[ai], inout inner_locals, inout caps)
+            }
+        }
+        return
+    }
+    if k == ast.NODE_CATCH_EXPR {
+        collect_native_lambda_walk(pool, sr, pool.a[idx], inout inner_locals, inout caps)
+        let cidx = usize.from(node_tgt(sr, nid))
+        if cidx < Vec.len(sr.catches) {
+            let elid = sr.catches[cidx].err_local_id
+            if (elid != 0u32) and (!vec_contains_u32_n(inner_locals, elid)) {
+                Vec.push(inout inner_locals, elid)
+            }
+        }
+        collect_native_lambda_walk(pool, sr, pool.b[idx], inout inner_locals, inout caps)
+        return
+    }
+    if (k == ast.NODE_TUPLE_EXPR) or (k == ast.NODE_ARRAY_EXPR) {
+        let s = pool.a[idx]
+        let c = pool.b[idx]
+        for i in 0u32..c {
+            collect_native_lambda_walk(pool, sr, list_item(pool, s, i), inout inner_locals, inout caps)
+        }
+        return
+    }
+    if k == ast.NODE_STRUCT_LIT_EXPR {
+        let s = pool.a[idx]
+        let c = pool.b[idx]
+        for i in 0u32..c {
+            let fi = list_item(pool, s, i)
+            if fi != ast.INVALID_NODE {
+                collect_native_lambda_walk(pool, sr, pool.a[usize.from(fi)], inout inner_locals, inout caps)
+            }
+        }
+        return
+    }
+    if k == ast.NODE_WITH_STMT {
+        let s = pool.a[idx]
+        let c = pool.b[idx]
+        for i in 0u32..c {
+            let bind = list_item(pool, s, i)
+            if bind != ast.INVALID_NODE {
+                collect_native_lambda_walk(pool, sr, pool.a[usize.from(bind)], inout inner_locals, inout caps)
+            }
+        }
+        collect_native_lambda_walk(pool, sr, pool.c[idx], inout inner_locals, inout caps)
+        return
+    }
+    if k == ast.NODE_CALL_EXPR {
+        if node_tk(sr, nid) == sema.TGT_CLOSURE_CALL {
+            collect_native_lambda_walk(pool, sr, pool.c[idx], inout inner_locals, inout caps)
+        }
+        let s = pool.a[idx]
+        let c = pool.b[idx]
+        for i in 0u32..c {
+            let arg = list_item(pool, s, i)
+            if arg != ast.INVALID_NODE {
+                collect_native_lambda_walk(pool, sr, pool.a[usize.from(arg)], inout inner_locals, inout caps)
+            }
+        }
+        return
+    }
+    if k == ast.NODE_LAMBDA_EXPR {
+        let sub_id = usize.from(node_tgt(sr, nid))
+        if sub_id < Vec.len(sr.lambdas) {
+            var sub_inner = Vec.[u32].with_capacity(Vec.len(inner_locals) + Vec.len(sr.lambdas[sub_id].params))
+            for i in 0usize..Vec.len(inner_locals) { Vec.push(inout sub_inner, inner_locals[i]) }
+            for pi in 0usize..Vec.len(sr.lambdas[sub_id].params) {
+                let plid = sr.lambdas[sub_id].params[pi].local_id
+                if (plid != 0u32) and (!vec_contains_u32_n(sub_inner, plid)) {
+                    Vec.push(inout sub_inner, plid)
+                }
+            }
+            collect_native_lambda_walk(pool, sr, pool.extra[usize.from(sr.lambdas[sub_id].expr_node)], inout sub_inner, inout caps)
+        }
+    }
+}
+
+fn collect_native_lambda_captures(
+    in pool: ast.AstPool,
+    in sr: sema.SemaResult,
+    lam_id: usize,
+    inout caps: Vec[u32],
+) needs Alloc {
+    var inner_locals = Vec.[u32].new()
+    for pi in 0usize..Vec.len(sr.lambdas[lam_id].params) {
+        let plid = sr.lambdas[lam_id].params[pi].local_id
+        if (plid != 0u32) and (!vec_contains_u32_n(inner_locals, plid)) {
+            Vec.push(inout inner_locals, plid)
+        }
+    }
+    let body = pool.extra[usize.from(sr.lambdas[lam_id].expr_node)]
+    collect_native_lambda_walk(pool, sr, body, inout inner_locals, inout caps)
+}
+
 fn scan_pattern_regalloc(inout rs: RegScan, in pool: ast.AstPool, in sr: sema.SemaResult, pat: u32) needs Alloc {
     if pat == ast.INVALID_NODE { return }
     let pi = usize.from(pat)
     let pk = pool.kinds[pi]
     if pk == ast.NODE_PATTERN_WILD { return }
+    if (pk == ast.NODE_PATTERN_LIT) and (u8.trunc(pool.c[pi]) == token.TOK_STRING_LIT) {
+        scan_record_call(inout rs)
+        return
+    }
     let tk = node_tk(sr, pat)
     if tk == sema.TGT_LOCAL {
         let lid = node_tgt(sr, pat)
@@ -1821,6 +2172,33 @@ fn scan_pattern_regalloc(inout rs: RegScan, in pool: ast.AstPool, in sr: sema.Se
         for i in 0u32..pc {
             scan_pattern_regalloc(inout rs, pool, sr, list_item(pool, ps, i))
             scan_record_scratch_gp(inout rs)
+        }
+        return
+    }
+    if pk == ast.NODE_PATTERN_STRUCT {
+        let ps = pool.a[pi]
+        let pc = pool.b[pi]
+        for i in 0u32..pc {
+            let fp = list_item(pool, ps, i)
+            if fp != ast.INVALID_NODE {
+                scan_pattern_regalloc(inout rs, pool, sr, pool.a[usize.from(fp)])
+                scan_record_scratch_gp(inout rs)
+            }
+        }
+        return
+    }
+    if pk == ast.NODE_PATTERN_OR {
+        let ps = pool.a[pi]
+        let pc = pool.b[pi]
+        for i in 0u32..pc {
+            scan_pattern_regalloc(inout rs, pool, sr, list_item(pool, ps, i))
+            scan_record_scratch_gp(inout rs)
+        }
+        // Keep locals bound across or-pattern branches in stack slots.
+        var or_lids = Vec.[u32].new()
+        collect_native_pattern_locals(pool, sr, pat, inout or_lids)
+        for li in 0usize..Vec.len(or_lids) {
+            scan_touch_local(inout rs, sr, or_lids[li], true)
         }
         return
     }
@@ -2220,6 +2598,39 @@ fn scan_expr_regalloc(inout rs: RegScan, in pool: ast.AstPool, in sr: sema.SemaR
             scan_record_scratch_gp(inout rs)
             return
         }
+        if tk == sema.TGT_CLOSURE_CALL {
+            scan_expr_regalloc(inout rs, pool, sr, inline_cands, cur_fn, pool.c[idx])
+        }
+        scan_record_call(inout rs)
+        return
+    }
+    if nk == ast.NODE_LAMBDA_EXPR {
+        if node_tk(sr, id) == sema.TGT_LAMBDA {
+            let lam_id = usize.from(node_tgt(sr, id))
+            if lam_id < Vec.len(sr.lambdas) {
+                var cap_lids = Vec.[u32].new()
+                collect_native_lambda_captures(pool, sr, lam_id, inout cap_lids)
+                for ci in 0usize..Vec.len(cap_lids) {
+                    scan_touch_local(inout rs, sr, cap_lids[ci], true)
+                }
+            }
+        }
+        scan_record_scratch_gp(inout rs)
+        return
+    }
+    if (nk == ast.NODE_TRY_EXPR) or (nk == ast.NODE_FAIL_EXPR) {
+        scan_expr_regalloc(inout rs, pool, sr, inline_cands, cur_fn, pool.a[idx])
+        scan_record_call(inout rs)
+        return
+    }
+    if nk == ast.NODE_CATCH_EXPR {
+        scan_expr_regalloc(inout rs, pool, sr, inline_cands, cur_fn, pool.a[idx])
+        let cidx = usize.from(node_tgt(sr, id))
+        if cidx < Vec.len(sr.catches) {
+            let elid = sr.catches[cidx].err_local_id
+            if elid != 0u32 { scan_touch_local(inout rs, sr, elid, true) }
+        }
+        scan_expr_regalloc(inout rs, pool, sr, inline_cands, cur_fn, pool.b[idx])
         scan_record_call(inout rs)
     }
 }
@@ -2462,7 +2873,7 @@ fn analyze_function_regalloc(
         uses_scratch: uses_scratch,
     }
 
-    // Touch function parameters at position 0.
+    // Touch function parameters at position 0, then advance pos so loop close extends them.
     let pcount = Vec.len(sr.fns[fidx].params)
     for pi in 0usize..pcount {
         let param = sr.fns[fidx].params[pi]
@@ -2470,10 +2881,14 @@ fn analyze_function_regalloc(
         let by_ptr = types.is_param_passed_by_ptr(sr.types, pty, param.mode)
         scan_touch_local(inout rs, sr, param.local_id, by_ptr)
     }
+    rs.pos = 1u32
 
     let decl = sr.fns[fidx].decl_node
     let body = pool.extra[usize.from(decl)]
     scan_block_regalloc(inout rs, pool, sr, em.inline_candidates, fidx, body)
+    if sr.fns[fidx].is_tailcall {
+        scan_close_loop(inout rs, 1u32)
+    }
 
     // Clear previous register assignments and partition eligible intervals into GP and XMM pools.
     let seen_n = Vec.len(rs.seen_locals)
@@ -4570,6 +4985,54 @@ fn emit_drop_at_slot(inout em: NativeEmitter, in sr: sema.SemaResult, ty: u32, b
             x86_64.bind_label(inout em.cb, next_v)
         }
         x86_64.bind_label(inout em.cb, done)
+        return
+    }
+    if k == types.TK_ERROR_UNION {
+        let ep = usize.from(types.payload_of(sr.types, u))
+        let vn = Vec.len(sr.types.error_unions[ep].variants)
+        let poff = error_union_payload_offset(sr.types, u)
+        let done = x86_64.new_label(inout em.cb)
+        for vi in 0usize..vn {
+            let vt = sr.types.error_unions[ep].variants[vi]
+            if !types.needs_drop(sr.types, vt) { continue }
+            let next_v = x86_64.new_label(inout em.cb)
+            x86_64.mov_rm32(inout em.cb, x86_64.RAX, x86_64.RBP, base_slot)
+            x86_64.cmp_ri32(inout em.cb, x86_64.RAX, i32.trunc(vi))
+            x86_64.jcc_label(inout em.cb, x86_64.CC_NE, next_v)
+            emit_drop_at_slot(inout em, sr, vt, base_slot + i32.trunc(poff))
+            x86_64.jmp_label(inout em.cb, done)
+            x86_64.bind_label(inout em.cb, next_v)
+        }
+        x86_64.bind_label(inout em.cb, done)
+        return
+    }
+    if k == types.TK_ARRAY {
+        let ap = usize.from(types.payload_of(sr.types, u))
+        let elem_ty = sr.types.arrays[ap].elem
+        let arr_len = sr.types.arrays[ap].length
+        if types.needs_drop(sr.types, elem_ty) and (arr_len > 0u64) {
+            let esz = type_size(sr.types, elem_ty)
+            let idx_slot = alloc_slot(inout em, 8u64, 8u64)
+            let tmp_slot = alloc_slot(inout em, esz, type_align(sr.types, elem_ty))
+            x86_64.mov_ri64(inout em.cb, x86_64.RAX, arr_len)
+            x86_64.mov_mr64(inout em.cb, x86_64.RBP, idx_slot, x86_64.RAX)
+            let lp = x86_64.new_label(inout em.cb)
+            let dn = x86_64.new_label(inout em.cb)
+            x86_64.bind_label(inout em.cb, lp)
+            x86_64.mov_rm64(inout em.cb, x86_64.RAX, x86_64.RBP, idx_slot)
+            x86_64.test_rr64(inout em.cb, x86_64.RAX, x86_64.RAX)
+            x86_64.jcc_label(inout em.cb, x86_64.CC_E, dn)
+            x86_64.sub_ri64(inout em.cb, x86_64.RAX, 1)
+            x86_64.mov_mr64(inout em.cb, x86_64.RBP, idx_slot, x86_64.RAX)
+            x86_64.imul_rri64(inout em.cb, x86_64.RAX, x86_64.RAX, i32.trunc(esz))
+            x86_64.lea_rm64(inout em.cb, x86_64.RSI, x86_64.RBP, base_slot)
+            x86_64.add_rr64(inout em.cb, x86_64.RSI, x86_64.RAX)
+            x86_64.lea_rm64(inout em.cb, x86_64.RDI, x86_64.RBP, tmp_slot)
+            emit_copy_bytes(inout em, x86_64.RDI, x86_64.RSI, esz)
+            emit_drop_at_slot(inout em, sr, elem_ty, tmp_slot)
+            x86_64.jmp_label(inout em.cb, lp)
+            x86_64.bind_label(inout em.cb, dn)
+        }
     }
 }
 
@@ -4616,6 +5079,8 @@ fn emit_cleanups_down_to(
             x86_64.mov_rm64(inout em.cb, x86_64.RCX, x86_64.RBP, item.saved_mark_slot)
             x86_64.mov_mr64(inout em.cb, x86_64.RAX, 8, x86_64.RCX)
             x86_64.mov_rm64(inout em.cb, x86_64.R15, x86_64.RBP, item.saved_r15_slot)
+        } else if item.kind == CLEANUP_DROP_SLOT {
+            emit_drop_at_slot(inout em, sr, item.ty, item.saved_r15_slot)
         }
     }
 }
@@ -7886,7 +8351,7 @@ fn emit_call_expr(
         return true
     }
 
-    // 17. Direct Stria function call (with small leaf-function inlining).
+    // 17. Direct Stria function call (with @tailcall self-TCO and small leaf-function inlining).
     if tk == sema.TGT_FN {
         let fidx = usize.from(target)
         if (fidx >= Vec.len(sr.fns)) or (!sr.fns[fidx].has_body) or sr.fns[fidx].is_extern_c or
@@ -7895,6 +8360,117 @@ fn emit_call_expr(
             return false
         }
         let ret_ty = unwrap_distinct(sr.types, sr.fns[fidx].return_type)
+        let ferr_ty = sr.fns[fidx].error_type
+
+        // Evaluate new tail-call arguments into temp slots, run lexical cleanups, overwrite params, and jump to entry.
+        if (em.inline_depth == 0u32) and (fidx == em.cur_fn_idx) and sr.fns[fidx].is_tailcall and
+            (idx < Vec.len(sr.node_is_tailcall)) and (sr.node_is_tailcall[idx] != 0u8) {
+            let pcount = Vec.len(sr.fns[fidx].params)
+            var tmp_slots = Vec.[i32].with_capacity(pcount)
+            push_scope(inout em)
+            for pi in 0usize..pcount {
+                let param = sr.fns[fidx].params[pi]
+                let pty = unwrap_distinct(sr.types, param.ty)
+                let ae = pool.a[usize.from(list_item(pool, s, u32.trunc(pi)))]
+                let by_ptr = types.is_param_passed_by_ptr(sr.types, pty, param.mode)
+                if by_ptr {
+                    if !emit_place_addr(inout em, pool, sr, rm, strings, ae, inout diags) {
+                        pop_scope_discard(inout em)
+                        return false
+                    }
+                    let tslot = alloc_slot(inout em, 8u64, 8u64)
+                    x86_64.mov_mr64(inout em.cb, x86_64.RBP, tslot, x86_64.RAX)
+                    Vec.push(inout tmp_slots, tslot)
+                } else if is_unit_or_never(sr.types, pty) {
+                    if !emit_move_or_expr(inout em, pool, sr, rm, strings, ae, inout diags) {
+                        pop_scope_discard(inout em)
+                        return false
+                    }
+                    Vec.push(inout tmp_slots, 0)
+                } else {
+                    let borrow_lin = ((param.mode == types.PARAM_IN) or (param.mode == types.PARAM_IN_BORROW)) and types.is_linear(sr.types, pty)
+                    let ok_arg = if borrow_lin {
+                        emit_expr(inout em, pool, sr, rm, strings, ae, inout diags)
+                    } else {
+                        emit_move_or_expr(inout em, pool, sr, rm, strings, ae, inout diags)
+                    }
+                    if !ok_arg {
+                        pop_scope_discard(inout em)
+                        return false
+                    }
+                    let sz = type_size(sr.types, pty)
+                    let al = type_align(sr.types, pty)
+                    let tslot = alloc_slot(inout em, sz, al)
+                    x86_64.lea_rm64(inout em.cb, x86_64.RDI, x86_64.RBP, tslot)
+                    emit_store_result_to_addr(inout em, sr.types, pty, x86_64.RDI)
+                    if (!borrow_lin) and types.needs_drop(sr.types, pty) {
+                        Vec.push(
+                            inout em.cleanups,
+                            CleanupItem.{
+                                kind: CLEANUP_DROP_SLOT,
+                                expr_node: ast.INVALID_NODE,
+                                local_id: 0u32,
+                                ty: pty,
+                                saved_r15_slot: tslot,
+                                saved_arena_slot: 0,
+                                saved_mark_slot: 0,
+                            },
+                        )
+                    }
+                    Vec.push(inout tmp_slots, tslot)
+                }
+            }
+            pop_scope_discard(inout em)
+            emit_cleanups_down_to(inout em, pool, sr, rm, strings, 0u32, inout diags)
+            // Pass 1 writes memory-backed parameters before loading register-allocated parameters.
+            for pi in 0usize..pcount {
+                let param = sr.fns[fidx].params[pi]
+                let lid = param.local_id
+                let pty = unwrap_distinct(sr.types, param.ty)
+                let by_ptr = types.is_param_passed_by_ptr(sr.types, pty, param.mode)
+                let tslot = tmp_slots[pi]
+                if by_ptr {
+                    let pslot = em.local_slots[usize.from(lid)]
+                    x86_64.mov_rm64(inout em.cb, x86_64.RAX, x86_64.RBP, tslot)
+                    x86_64.mov_mr64(inout em.cb, x86_64.RBP, pslot, x86_64.RAX)
+                } else if !is_unit_or_never(sr.types, pty) {
+                    let lreg = em.local_reg[usize.from(lid)]
+                    let xreg = em.local_xmm_reg[usize.from(lid)]
+                    if (lreg == REG_NONE) and (xreg == REG_NONE) {
+                        let lslot = ensure_local_slot(inout em, sr, lid)
+                        x86_64.lea_rm64(inout em.cb, x86_64.RDI, x86_64.RBP, lslot)
+                        x86_64.lea_rm64(inout em.cb, x86_64.RSI, x86_64.RBP, tslot)
+                        emit_copy_bytes(inout em, x86_64.RDI, x86_64.RSI, type_size(sr.types, pty))
+                    }
+                }
+            }
+            // Pass 2 loads register-allocated parameters after all helper calls finish.
+            for pi in 0usize..pcount {
+                let param = sr.fns[fidx].params[pi]
+                let lid = param.local_id
+                let pty = unwrap_distinct(sr.types, param.ty)
+                let by_ptr = types.is_param_passed_by_ptr(sr.types, pty, param.mode)
+                let tslot = tmp_slots[pi]
+                if (!by_ptr) and (!is_unit_or_never(sr.types, pty)) {
+                    let lreg = em.local_reg[usize.from(lid)]
+                    let xreg = em.local_xmm_reg[usize.from(lid)]
+                    if lreg != REG_NONE {
+                        emit_load_scalar_gp(inout em, sr.types, pty, lreg, x86_64.RBP, tslot)
+                    } else if xreg != REG_NONE {
+                        if types.kind_of(sr.types, pty) == types.TK_F32 {
+                            x86_64.movss_xm(inout em.cb, xreg, x86_64.RBP, tslot)
+                        } else if types.kind_of(sr.types, pty) == types.TK_F64 {
+                            x86_64.movsd_xm(inout em.cb, xreg, x86_64.RBP, tslot)
+                        } else {
+                            x86_64.movdqu_xm(inout em.cb, xreg, x86_64.RBP, tslot)
+                        }
+                    }
+                }
+            }
+            let tco_lbl = em.cur_tco_lbl
+            x86_64.jmp_label(inout em.cb, tco_lbl)
+            return true
+        }
 
         // Inline small pure leaf helpers with fresh unique local slots and return label.
         if (em.inline_depth < 3u32) and (fidx != em.cur_fn_idx) and (fidx < Vec.len(em.inline_candidates)) and
@@ -7991,9 +8567,11 @@ fn emit_call_expr(
             return ok
         }
 
-        let ret_is_agg = is_aggregate(sr.types, ret_ty)
+        let ret_is_agg = is_aggregate(sr.types, ret_ty) or (ferr_ty != types.TY_ERROR)
         var sret_slot: i32 = 0
-        if ret_is_agg {
+        if ferr_ty != types.TY_ERROR {
+            sret_slot = alloc_slot(inout em, result_layout_size(sr.types, ret_ty, ferr_ty), result_layout_align(sr.types, ret_ty, ferr_ty))
+        } else if ret_is_agg {
             sret_slot = alloc_slot(inout em, type_size(sr.types, ret_ty), type_align(sr.types, ret_ty))
         }
 
@@ -8151,6 +8729,167 @@ fn emit_call_expr(
         return true
     }
 
+    // 18. Indirect closure / function-value call (`{fn_ptr, env_ptr}` with env_ptr in R10).
+    if tk == sema.TGT_CLOSURE_CALL {
+        let fn_ty = unwrap_distinct(sr.types, target)
+        let fp = usize.from(types.payload_of(sr.types, fn_ty))
+        let ret_ty = unwrap_distinct(sr.types, sr.types.fn_types[fp].ret_type)
+        let ferr_ty = sr.types.fn_types[fp].error_type
+        let callee_node = pool.c[idx]
+        if !emit_expr(inout em, pool, sr, rm, strings, callee_node, inout diags) { return false }
+        let clos_slot = alloc_slot(inout em, 16u64, 8u64)
+        x86_64.lea_rm64(inout em.cb, x86_64.RDI, x86_64.RBP, clos_slot)
+        emit_copy_bytes(inout em, x86_64.RDI, x86_64.RAX, 16u64)
+
+        let ret_is_agg = is_aggregate(sr.types, ret_ty) or (ferr_ty != types.TY_ERROR)
+        var sret_slot: i32 = 0
+        if ferr_ty != types.TY_ERROR {
+            sret_slot = alloc_slot(inout em, result_layout_size(sr.types, ret_ty, ferr_ty), result_layout_align(sr.types, ret_ty, ferr_ty))
+        } else if ret_is_agg {
+            sret_slot = alloc_slot(inout em, type_size(sr.types, ret_ty), type_align(sr.types, ret_ty))
+        }
+
+        let pcount = Vec.len(sr.types.fn_types[fp].param_types)
+        var gp_slots = Vec.[i32].new()
+        var xmm_slots = Vec.[i32].new()
+        var xmm_kinds = Vec.[u8].new()
+        var stk_slots = Vec.[i32].new()
+        var stk_kinds = Vec.[u8].new()
+        var stk_offs = Vec.[i32].new()
+        var cur_stk_off: u32 = 0u32
+
+        if ret_is_agg {
+            let sp_slot = alloc_slot(inout em, 8u64, 8u64)
+            x86_64.lea_rm64(inout em.cb, x86_64.RAX, x86_64.RBP, sret_slot)
+            x86_64.mov_mr64(inout em.cb, x86_64.RBP, sp_slot, x86_64.RAX)
+            Vec.push(inout gp_slots, sp_slot)
+        }
+
+        for pi in 0usize..pcount {
+            let pty = unwrap_distinct(sr.types, sr.types.fn_types[fp].param_types[pi])
+            let pmode = sr.types.fn_types[fp].param_modes[pi]
+            let ae = pool.a[usize.from(list_item(pool, s, u32.trunc(pi)))]
+            let by_ptr = types.is_param_passed_by_ptr(sr.types, pty, pmode)
+            if by_ptr {
+                if !emit_place_addr(inout em, pool, sr, rm, strings, ae, inout diags) { return false }
+                let slot = alloc_slot(inout em, 8u64, 8u64)
+                x86_64.mov_mr64(inout em.cb, x86_64.RBP, slot, x86_64.RAX)
+                if Vec.len(gp_slots) < 6usize {
+                    Vec.push(inout gp_slots, slot)
+                } else {
+                    Vec.push(inout stk_slots, slot)
+                    Vec.push(inout stk_kinds, 0u8)
+                    Vec.push(inout stk_offs, i32.trunc(cur_stk_off))
+                    cur_stk_off = cur_stk_off + 8u32
+                }
+            } else if is_aggregate(sr.types, pty) {
+                if !emit_move_or_expr(inout em, pool, sr, rm, strings, ae, inout diags) { return false }
+                let sz = type_size(sr.types, pty)
+                let al = type_align(sr.types, pty)
+                let copy_slot = alloc_slot(inout em, sz, al)
+                x86_64.lea_rm64(inout em.cb, x86_64.RDI, x86_64.RBP, copy_slot)
+                emit_copy_bytes(inout em, x86_64.RDI, x86_64.RAX, sz)
+                let ptr_slot = alloc_slot(inout em, 8u64, 8u64)
+                x86_64.lea_rm64(inout em.cb, x86_64.RAX, x86_64.RBP, copy_slot)
+                x86_64.mov_mr64(inout em.cb, x86_64.RBP, ptr_slot, x86_64.RAX)
+                if Vec.len(gp_slots) < 6usize {
+                    Vec.push(inout gp_slots, ptr_slot)
+                } else {
+                    Vec.push(inout stk_slots, ptr_slot)
+                    Vec.push(inout stk_kinds, 0u8)
+                    Vec.push(inout stk_offs, i32.trunc(cur_stk_off))
+                    cur_stk_off = cur_stk_off + 8u32
+                }
+            } else if is_scalar_float(sr.types, pty) {
+                if !emit_expr(inout em, pool, sr, rm, strings, ae, inout diags) { return false }
+                let slot = alloc_slot(inout em, 8u64, 8u64)
+                let is_f32 = types.kind_of(sr.types, pty) == types.TK_F32
+                if is_f32 { x86_64.movss_mx(inout em.cb, x86_64.RBP, slot, x86_64.XMM0) }
+                else { x86_64.movsd_mx(inout em.cb, x86_64.RBP, slot, x86_64.XMM0) }
+                if Vec.len(xmm_slots) < 8usize {
+                    Vec.push(inout xmm_slots, slot)
+                    Vec.push(inout xmm_kinds, if is_f32 { 0u8 } else { 1u8 })
+                } else {
+                    Vec.push(inout stk_slots, slot)
+                    Vec.push(inout stk_kinds, if is_f32 { 1u8 } else { 2u8 })
+                    Vec.push(inout stk_offs, i32.trunc(cur_stk_off))
+                    cur_stk_off = cur_stk_off + 8u32
+                }
+            } else if is_simd_128(sr.types, pty) {
+                if !emit_expr(inout em, pool, sr, rm, strings, ae, inout diags) { return false }
+                let slot = alloc_slot(inout em, 16u64, 16u64)
+                x86_64.movdqu_mx(inout em.cb, x86_64.RBP, slot, x86_64.XMM0)
+                if Vec.len(xmm_slots) < 8usize {
+                    Vec.push(inout xmm_slots, slot)
+                    Vec.push(inout xmm_kinds, 2u8)
+                } else {
+                    cur_stk_off = align_up_u32(cur_stk_off, 16u32)
+                    Vec.push(inout stk_slots, slot)
+                    Vec.push(inout stk_kinds, 3u8)
+                    Vec.push(inout stk_offs, i32.trunc(cur_stk_off))
+                    cur_stk_off = cur_stk_off + 16u32
+                }
+            } else if !is_unit_or_never(sr.types, pty) {
+                if !emit_expr(inout em, pool, sr, rm, strings, ae, inout diags) { return false }
+                let slot = alloc_slot(inout em, 8u64, 8u64)
+                x86_64.mov_mr64(inout em.cb, x86_64.RBP, slot, x86_64.RAX)
+                if Vec.len(gp_slots) < 6usize {
+                    Vec.push(inout gp_slots, slot)
+                } else {
+                    Vec.push(inout stk_slots, slot)
+                    Vec.push(inout stk_kinds, 0u8)
+                    Vec.push(inout stk_offs, i32.trunc(cur_stk_off))
+                    cur_stk_off = cur_stk_off + 8u32
+                }
+            } else {
+                if !emit_expr(inout em, pool, sr, rm, strings, ae, inout diags) { return false }
+            }
+        }
+
+        let aligned_stk = align_up_u32(cur_stk_off, 16u32)
+        if aligned_stk > 0u32 {
+            x86_64.sub_ri64(inout em.cb, x86_64.RSP, i32.trunc(aligned_stk))
+            for si in 0usize..Vec.len(stk_slots) {
+                let sk = stk_kinds[si]
+                let sslot = stk_slots[si]
+                let soff = stk_offs[si]
+                if sk == 0u8 {
+                    x86_64.mov_rm64(inout em.cb, x86_64.RAX, x86_64.RBP, sslot)
+                    x86_64.mov_mr64(inout em.cb, x86_64.RSP, soff, x86_64.RAX)
+                } else if sk == 1u8 {
+                    x86_64.movss_xm(inout em.cb, x86_64.XMM8, x86_64.RBP, sslot)
+                    x86_64.movss_mx(inout em.cb, x86_64.RSP, soff, x86_64.XMM8)
+                } else if sk == 2u8 {
+                    x86_64.movsd_xm(inout em.cb, x86_64.XMM8, x86_64.RBP, sslot)
+                    x86_64.movsd_mx(inout em.cb, x86_64.RSP, soff, x86_64.XMM8)
+                } else {
+                    x86_64.movdqu_xm(inout em.cb, x86_64.XMM8, x86_64.RBP, sslot)
+                    x86_64.movdqu_mx(inout em.cb, x86_64.RSP, soff, x86_64.XMM8)
+                }
+            }
+        }
+        for gi in 0usize..Vec.len(gp_slots) {
+            x86_64.mov_rm64(inout em.cb, gp_arg_reg(gi), x86_64.RBP, gp_slots[gi])
+        }
+        for xi in 0usize..Vec.len(xmm_slots) {
+            let xreg = u8.trunc(xi)
+            let xk = xmm_kinds[xi]
+            if xk == 0u8 { x86_64.movss_xm(inout em.cb, xreg, x86_64.RBP, xmm_slots[xi]) }
+            else if xk == 1u8 { x86_64.movsd_xm(inout em.cb, xreg, x86_64.RBP, xmm_slots[xi]) }
+            else { x86_64.movdqu_xm(inout em.cb, xreg, x86_64.RBP, xmm_slots[xi]) }
+        }
+        x86_64.mov_rm64(inout em.cb, x86_64.R11, x86_64.RBP, clos_slot)
+        x86_64.mov_rm64(inout em.cb, x86_64.R10, x86_64.RBP, clos_slot + 8)
+        x86_64.call_r(inout em.cb, x86_64.R11)
+        if aligned_stk > 0u32 {
+            x86_64.add_ri64(inout em.cb, x86_64.RSP, i32.trunc(aligned_stk))
+        }
+        if ret_is_agg {
+            x86_64.lea_rm64(inout em.cb, x86_64.RAX, x86_64.RBP, sret_slot)
+        }
+        return true
+    }
+
     fail_native(inout em, ast.span_of(pool, id), "unsupported call target in native backend", inout diags)
     false
 }
@@ -8240,6 +8979,31 @@ fn emit_bind_pattern_from_addr(
         return true
     }
 
+    if pk == ast.NODE_PATTERN_STRUCT {
+        let u = unwrap_distinct(sr.types, ty)
+        let sp_idx = usize.from(types.payload_of(sr.types, u))
+        let sl = types.struct_layout_of(sr.types, u)
+        let ps = pool.a[pi]
+        let pc = pool.b[pi]
+        for i in 0u32..pc {
+            let fp = list_item(pool, ps, i)
+            if fp == ast.INVALID_NODE { continue }
+            let fidx = usize.from(node_tgt(sr, fp))
+            if fidx < Vec.len(sr.types.structs[sp_idx].fields) {
+                let ft = sr.types.structs[sp_idx].fields[fidx].ty
+                let off = i32.trunc(sl.fields[fidx].byte_offset)
+                let sub_addr_slot = alloc_slot(inout em, 8u64, 8u64)
+                x86_64.mov_rm64(inout em.cb, x86_64.RAX, x86_64.RBP, src_addr_slot)
+                if off > 0 { x86_64.add_ri64(inout em.cb, x86_64.RAX, off) }
+                x86_64.mov_mr64(inout em.cb, x86_64.RBP, sub_addr_slot, x86_64.RAX)
+                if !emit_bind_pattern_from_addr(inout em, pool, sr, pool.a[usize.from(fp)], sub_addr_slot, ft, register_drop, inout diags) {
+                    return false
+                }
+            }
+        }
+        return true
+    }
+
     if (tk == sema.TGT_OPTION_SOME) and (pool.b[pi] == 1u32) {
         let u = unwrap_distinct(sr.types, ty)
         let inner = sr.types.options[usize.from(types.payload_of(sr.types, u))]
@@ -8276,8 +9040,8 @@ fn emit_bind_pattern_from_addr(
     true
 }
 
-// Emits a pattern check against scrutinee stored at scrut_slot, jumping to fail_lbl on mismatch.
-fn emit_pattern_check(
+// Emits a pattern check (and optional binding / source zeroing) against scrutinee at scrut_slot, jumping to fail_lbl on mismatch.
+fn emit_pattern_check_and_bind(
     inout em: NativeEmitter,
     in pool: ast.AstPool,
     in sr: sema.SemaResult,
@@ -8286,6 +9050,8 @@ fn emit_pattern_check(
     scrut_slot: i32,
     scrut_ty: u32,
     fail_lbl: u32,
+    do_bind: bool,
+    zero_src: bool,
     inout diags: diag.DiagBag,
 ) -> bool needs Alloc {
     let rt = em.rt
@@ -8296,10 +9062,64 @@ fn emit_pattern_check(
     let pi = usize.from(pat)
     let pk = pool.kinds[pi]
     if pk == ast.NODE_PATTERN_WILD { return true }
-    let tk = node_tk(sr, pat)
-    if tk == sema.TGT_LOCAL { return true }
 
+    if pk == ast.NODE_PATTERN_OR {
+        let os = pool.a[pi]
+        let oc = pool.b[pi]
+        if oc == 0u32 {
+            x86_64.jmp_label(inout em.cb, fail_lbl)
+            return true
+        }
+        let or_done = x86_64.new_label(inout em.cb)
+        for ai in 0u32..oc {
+            let alt = list_item(pool, os, ai)
+            let next_alt = if (ai + 1u32) < oc { x86_64.new_label(inout em.cb) } else { fail_lbl }
+            if !emit_pattern_check_and_bind(inout em, pool, sr, strings, alt, scrut_slot, scrut_ty, next_alt, do_bind, zero_src, inout diags) {
+                return false
+            }
+            if (ai + 1u32) < oc {
+                x86_64.jmp_label(inout em.cb, or_done)
+                x86_64.bind_label(inout em.cb, next_alt)
+            }
+        }
+        x86_64.bind_label(inout em.cb, or_done)
+        return true
+    }
+
+    let tk = node_tk(sr, pat)
     let u = unwrap_distinct(sr.types, scrut_ty)
+    if tk == sema.TGT_LOCAL {
+        let lid = node_tgt(sr, pat)
+        if do_bind {
+            let lreg = em.local_reg[usize.from(lid)]
+            if lreg != REG_NONE {
+                emit_load_scalar_gp(inout em, sr.types, u, lreg, x86_64.RBP, scrut_slot)
+            } else {
+                let xreg = em.local_xmm_reg[usize.from(lid)]
+                if xreg != REG_NONE {
+                    if types.kind_of(sr.types, u) == types.TK_F32 {
+                        x86_64.movss_xm(inout em.cb, xreg, x86_64.RBP, scrut_slot)
+                    } else if types.kind_of(sr.types, u) == types.TK_F64 {
+                        x86_64.movsd_xm(inout em.cb, xreg, x86_64.RBP, scrut_slot)
+                    } else {
+                        x86_64.movdqu_xm(inout em.cb, xreg, x86_64.RBP, scrut_slot)
+                    }
+                } else {
+                    let lslot = ensure_local_slot(inout em, sr, lid)
+                    let sz = type_size(sr.types, u)
+                    x86_64.lea_rm64(inout em.cb, x86_64.RDI, x86_64.RBP, lslot)
+                    x86_64.lea_rm64(inout em.cb, x86_64.RSI, x86_64.RBP, scrut_slot)
+                    emit_copy_bytes(inout em, x86_64.RDI, x86_64.RSI, sz)
+                }
+            }
+        }
+        if zero_src and types.needs_drop(sr.types, u) {
+            x86_64.lea_rm64(inout em.cb, x86_64.RDI, x86_64.RBP, scrut_slot)
+            emit_zero_bytes(inout em, x86_64.RDI, type_size(sr.types, u))
+        }
+        return true
+    }
+
     if pk == ast.NODE_PATTERN_LIT {
         let ltk = u8.trunc(pool.c[pi])
         if ltk == token.TOK_STRING_LIT {
@@ -8348,8 +9168,28 @@ fn emit_pattern_check(
             let sub = list_item(pool, ps, i)
             let et = sr.types.tuples[tp].elems[usize.from(i)]
             let off = i32.trunc(tuple_elem_offset(sr.types, u, usize.from(i)))
-            if !emit_pattern_check(inout em, pool, sr, strings, sub, scrut_slot + off, et, fail_lbl, inout diags) {
+            if !emit_pattern_check_and_bind(inout em, pool, sr, strings, sub, scrut_slot + off, et, fail_lbl, do_bind, zero_src, inout diags) {
                 return false
+            }
+        }
+        return true
+    }
+
+    if pk == ast.NODE_PATTERN_STRUCT {
+        let sp_idx = usize.from(types.payload_of(sr.types, u))
+        let sl = types.struct_layout_of(sr.types, u)
+        let ps = pool.a[pi]
+        let pc = pool.b[pi]
+        for i in 0u32..pc {
+            let fp = list_item(pool, ps, i)
+            if fp == ast.INVALID_NODE { continue }
+            let fidx = usize.from(node_tgt(sr, fp))
+            if fidx < Vec.len(sr.types.structs[sp_idx].fields) {
+                let ft = sr.types.structs[sp_idx].fields[fidx].ty
+                let off = i32.trunc(sl.fields[fidx].byte_offset)
+                if !emit_pattern_check_and_bind(inout em, pool, sr, strings, pool.a[usize.from(fp)], scrut_slot + off, ft, fail_lbl, do_bind, zero_src, inout diags) {
+                    return false
+                }
             }
         }
         return true
@@ -8362,7 +9202,7 @@ fn emit_pattern_check(
             let inner = sr.types.options[usize.from(types.payload_of(sr.types, u))]
             let poff = i32.trunc(option_payload_offset(sr.types, u))
             let sub = list_item(pool, pool.a[pi], 0u32)
-            if !emit_pattern_check(inout em, pool, sr, strings, sub, scrut_slot + poff, inner, fail_lbl, inout diags) {
+            if !emit_pattern_check_and_bind(inout em, pool, sr, strings, sub, scrut_slot + poff, inner, fail_lbl, do_bind, zero_src, inout diags) {
                 return false
             }
         }
@@ -8378,24 +9218,174 @@ fn emit_pattern_check(
         x86_64.mov_rm32(inout em.cb, x86_64.RAX, x86_64.RBP, scrut_slot)
         x86_64.cmp_ri32(inout em.cb, x86_64.RAX, i32.trunc(vidx))
         x86_64.jcc_label(inout em.cb, x86_64.CC_NE, fail_lbl)
-        let ep = usize.from(types.payload_of(sr.types, u))
-        let vi = usize.from(vidx)
-        let pn = Vec.len(sr.types.enums[ep].variants[vi].payloads)
-        let bc = usize.from(pool.b[pi])
-        let n = if bc < pn { bc } else { pn }
-        for j in 0usize..n {
-            let sub = list_item(pool, pool.a[pi], u32.trunc(j))
-            let pt = sr.types.enums[ep].variants[vi].payloads[j]
-            let poff = i32.trunc(enum_variant_payload_offset(sr.types, u, vi, j))
-            if !emit_pattern_check(inout em, pool, sr, strings, sub, scrut_slot + poff, pt, fail_lbl, inout diags) {
-                return false
+        if types.kind_of(sr.types, u) == types.TK_ENUM {
+            let ep = usize.from(types.payload_of(sr.types, u))
+            let vi = usize.from(vidx)
+            let pn = Vec.len(sr.types.enums[ep].variants[vi].payloads)
+            let bc = usize.from(pool.b[pi])
+            let n = if bc < pn { bc } else { pn }
+            for j in 0usize..n {
+                let sub = list_item(pool, pool.a[pi], u32.trunc(j))
+                let pt = sr.types.enums[ep].variants[vi].payloads[j]
+                let poff = i32.trunc(enum_variant_payload_offset(sr.types, u, vi, j))
+                if !emit_pattern_check_and_bind(inout em, pool, sr, strings, sub, scrut_slot + poff, pt, fail_lbl, do_bind, zero_src, inout diags) {
+                    return false
+                }
             }
+            return true
+        }
+        if types.kind_of(sr.types, u) == types.TK_ERROR_UNION {
+            let ep = usize.from(types.payload_of(sr.types, u))
+            let vty = sr.types.error_unions[ep].variants[usize.from(vidx)]
+            if pool.b[pi] == 1u32 {
+                let poff = i32.trunc(error_union_payload_offset(sr.types, u))
+                if !emit_pattern_check_and_bind(inout em, pool, sr, strings, list_item(pool, pool.a[pi], 0u32), scrut_slot + poff, vty, fail_lbl, do_bind, zero_src, inout diags) {
+                    return false
+                }
+            }
+            return true
         }
         return true
     }
 
     fail_native(inout em, ast.span_of(pool, pat), "unsupported match pattern in native backend", inout diags)
     false
+}
+
+fn emit_drop_discarded_in_matched_pattern(
+    inout em: NativeEmitter,
+    in pool: ast.AstPool,
+    in sr: sema.SemaResult,
+    in strings: intern.StringInterner,
+    pat: u32,
+    scrut_slot: i32,
+    scrut_ty: u32,
+    inout diags: diag.DiagBag,
+) -> bool needs Alloc {
+    if (pat == ast.INVALID_NODE) or (!types.needs_drop(sr.types, scrut_ty)) {
+        return true
+    }
+    let pi = usize.from(pat)
+    let pk = pool.kinds[pi]
+    let u = unwrap_distinct(sr.types, scrut_ty)
+    if (pk == ast.NODE_PATTERN_WILD) or (pk == ast.NODE_PATTERN_LIT) {
+        emit_drop_at_slot(inout em, sr, u, scrut_slot)
+        return true
+    }
+    let tk = node_tk(sr, pat)
+    if tk == sema.TGT_LOCAL {
+        return true
+    }
+    if pk == ast.NODE_PATTERN_OR {
+        let os = pool.a[pi]
+        let oc = pool.b[pi]
+        if oc == 0u32 { return true }
+        let or_done = x86_64.new_label(inout em.cb)
+        for ai in 0u32..oc {
+            let alt = list_item(pool, os, ai)
+            let next_alt = x86_64.new_label(inout em.cb)
+            if !emit_pattern_check_and_bind(inout em, pool, sr, strings, alt, scrut_slot, scrut_ty, next_alt, false, false, inout diags) {
+                return false
+            }
+            if !emit_drop_discarded_in_matched_pattern(inout em, pool, sr, strings, alt, scrut_slot, scrut_ty, inout diags) {
+                return false
+            }
+            x86_64.jmp_label(inout em.cb, or_done)
+            x86_64.bind_label(inout em.cb, next_alt)
+        }
+        x86_64.bind_label(inout em.cb, or_done)
+        return true
+    }
+    if pk == ast.NODE_PATTERN_TUPLE {
+        let tp = usize.from(types.payload_of(sr.types, u))
+        let ps = pool.a[pi]
+        let pc = pool.b[pi]
+        for i in 0u32..pc {
+            let sub = list_item(pool, ps, i)
+            let et = sr.types.tuples[tp].elems[usize.from(i)]
+            let off = i32.trunc(tuple_elem_offset(sr.types, u, usize.from(i)))
+            if !emit_drop_discarded_in_matched_pattern(inout em, pool, sr, strings, sub, scrut_slot + off, et, inout diags) {
+                return false
+            }
+        }
+        return true
+    }
+    if pk == ast.NODE_PATTERN_STRUCT {
+        let sp_idx = usize.from(types.payload_of(sr.types, u))
+        let sl = types.struct_layout_of(sr.types, u)
+        let fn_cnt = Vec.len(sr.types.structs[sp_idx].fields)
+        var seen = Vec.[u8].new()
+        Vec.resize(inout seen, fn_cnt, 0u8)
+        let ps = pool.a[pi]
+        let pc = pool.b[pi]
+        for i in 0u32..pc {
+            let fp = list_item(pool, ps, i)
+            if fp == ast.INVALID_NODE { continue }
+            let fidx = usize.from(node_tgt(sr, fp))
+            if fidx < fn_cnt {
+                seen[fidx] = 1u8
+                let ft = sr.types.structs[sp_idx].fields[fidx].ty
+                let off = i32.trunc(sl.fields[fidx].byte_offset)
+                if !emit_drop_discarded_in_matched_pattern(inout em, pool, sr, strings, pool.a[usize.from(fp)], scrut_slot + off, ft, inout diags) {
+                    return false
+                }
+            }
+        }
+        for j in 0usize..fn_cnt {
+            if seen[j] == 0u8 {
+                let ft = sr.types.structs[sp_idx].fields[j].ty
+                if types.needs_drop(sr.types, ft) {
+                    let off = i32.trunc(sl.fields[j].byte_offset)
+                    emit_drop_at_slot(inout em, sr, ft, scrut_slot + off)
+                }
+            }
+        }
+        return true
+    }
+    if tk == sema.TGT_OPTION_SOME {
+        if pool.b[pi] == 1u32 {
+            let inner = sr.types.options[usize.from(types.payload_of(sr.types, u))]
+            let poff = i32.trunc(option_payload_offset(sr.types, u))
+            let sub = list_item(pool, pool.a[pi], 0u32)
+            return emit_drop_discarded_in_matched_pattern(inout em, pool, sr, strings, sub, scrut_slot + poff, inner, inout diags)
+        }
+        return true
+    }
+    if tk == sema.TGT_OPTION_NONE {
+        return true
+    }
+    if tk == sema.TGT_ENUM_VARIANT {
+        let vidx = node_tgt(sr, pat)
+        if types.kind_of(sr.types, u) == types.TK_ENUM {
+            let ep = usize.from(types.payload_of(sr.types, u))
+            let vi = usize.from(vidx)
+            let pn = Vec.len(sr.types.enums[ep].variants[vi].payloads)
+            let bc = usize.from(pool.b[pi])
+            let n = if bc < pn { bc } else { pn }
+            for j in 0usize..n {
+                let sub = list_item(pool, pool.a[pi], u32.trunc(j))
+                let pt = sr.types.enums[ep].variants[vi].payloads[j]
+                let poff = i32.trunc(enum_variant_payload_offset(sr.types, u, vi, j))
+                if !emit_drop_discarded_in_matched_pattern(inout em, pool, sr, strings, sub, scrut_slot + poff, pt, inout diags) {
+                    return false
+                }
+            }
+            return true
+        }
+        if types.kind_of(sr.types, u) == types.TK_ERROR_UNION {
+            let ep = usize.from(types.payload_of(sr.types, u))
+            let vty = sr.types.error_unions[ep].variants[usize.from(vidx)]
+            let poff = i32.trunc(error_union_payload_offset(sr.types, u))
+            if pool.b[pi] == 1u32 {
+                return emit_drop_discarded_in_matched_pattern(inout em, pool, sr, strings, list_item(pool, pool.a[pi], 0u32), scrut_slot + poff, vty, inout diags)
+            }
+            if types.needs_drop(sr.types, vty) {
+                emit_drop_at_slot(inout em, sr, vty, scrut_slot + poff)
+            }
+            return true
+        }
+    }
+    true
 }
 
 // ============================================================================
@@ -8598,6 +9588,21 @@ fn emit_expr(
             x86_64.mov_ri64(inout em.cb, x86_64.RAX, sr.const_param_values[usize.from(node_tgt(sr, id))])
             return true
         }
+        if tk == sema.TGT_FN_VALUE {
+            let fidx = usize.from(node_tgt(sr, id))
+            if fidx >= Vec.len(em.fn_labels) {
+                fail_native(inout em, ast.span_of(pool, id), "invalid function value in native backend", inout diags)
+                return false
+            }
+            let slot = alloc_slot(inout em, 16u64, 8u64)
+            let flbl = em.fn_labels[fidx]
+            emit_lea_rip_label(inout em.cb, x86_64.RAX, flbl)
+            x86_64.mov_mr64(inout em.cb, x86_64.RBP, slot, x86_64.RAX)
+            x86_64.xor_rr32(inout em.cb, x86_64.RAX, x86_64.RAX)
+            x86_64.mov_mr64(inout em.cb, x86_64.RBP, slot + 8, x86_64.RAX)
+            x86_64.lea_rm64(inout em.cb, x86_64.RAX, x86_64.RBP, slot)
+            return true
+        }
         fail_native(inout em, ast.span_of(pool, id), "unsupported identifier target in native backend", inout diags)
         return false
     }
@@ -8616,6 +9621,21 @@ fn emit_expr(
             let slot = alloc_slot(inout em, 8u64, 8u64)
             x86_64.xor_rr32(inout em.cb, x86_64.RAX, x86_64.RAX)
             x86_64.mov_mr64(inout em.cb, x86_64.RBP, slot, x86_64.RAX)
+            x86_64.lea_rm64(inout em.cb, x86_64.RAX, x86_64.RBP, slot)
+            return true
+        }
+        if tk == sema.TGT_FN_VALUE {
+            let fidx = usize.from(node_tgt(sr, id))
+            if fidx >= Vec.len(em.fn_labels) {
+                fail_native(inout em, ast.span_of(pool, id), "invalid function value in native backend", inout diags)
+                return false
+            }
+            let slot = alloc_slot(inout em, 16u64, 8u64)
+            let flbl = em.fn_labels[fidx]
+            emit_lea_rip_label(inout em.cb, x86_64.RAX, flbl)
+            x86_64.mov_mr64(inout em.cb, x86_64.RBP, slot, x86_64.RAX)
+            x86_64.xor_rr32(inout em.cb, x86_64.RAX, x86_64.RAX)
+            x86_64.mov_mr64(inout em.cb, x86_64.RBP, slot + 8, x86_64.RAX)
             x86_64.lea_rm64(inout em.cb, x86_64.RAX, x86_64.RBP, slot)
             return true
         }
@@ -8653,6 +9673,21 @@ fn emit_expr(
             let slot = alloc_slot(inout em, 8u64, 8u64)
             x86_64.xor_rr32(inout em.cb, x86_64.RAX, x86_64.RAX)
             x86_64.mov_mr64(inout em.cb, x86_64.RBP, slot, x86_64.RAX)
+            x86_64.lea_rm64(inout em.cb, x86_64.RAX, x86_64.RBP, slot)
+            return true
+        }
+        if tk == sema.TGT_FN_VALUE {
+            let fidx = usize.from(node_tgt(sr, id))
+            if fidx >= Vec.len(em.fn_labels) {
+                fail_native(inout em, ast.span_of(pool, id), "invalid function value in native backend", inout diags)
+                return false
+            }
+            let slot = alloc_slot(inout em, 16u64, 8u64)
+            let flbl = em.fn_labels[fidx]
+            emit_lea_rip_label(inout em.cb, x86_64.RAX, flbl)
+            x86_64.mov_mr64(inout em.cb, x86_64.RBP, slot, x86_64.RAX)
+            x86_64.xor_rr32(inout em.cb, x86_64.RAX, x86_64.RAX)
+            x86_64.mov_mr64(inout em.cb, x86_64.RBP, slot + 8, x86_64.RAX)
             x86_64.lea_rm64(inout em.cb, x86_64.RAX, x86_64.RBP, slot)
             return true
         }
@@ -8934,6 +9969,22 @@ fn emit_expr(
         x86_64.mov_mr64(inout em.cb, x86_64.RBP, scrut_addr_slot, x86_64.RAX)
 
         let end_lbl = x86_64.new_label(inout em.cb)
+        let scrut_needs_drop = types.needs_drop(sr.types, scrut_ty)
+        push_scope(inout em)
+        if scrut_needs_drop {
+            Vec.push(
+                inout em.cleanups,
+                CleanupItem.{
+                    kind: CLEANUP_DROP_SLOT,
+                    expr_node: ast.INVALID_NODE,
+                    local_id: 0u32,
+                    ty: scrut_ty,
+                    saved_r15_slot: scrut_slot,
+                    saved_arena_slot: 0,
+                    saved_mark_slot: 0,
+                },
+            )
+        }
         for ai in 0u32..arms_c {
             let arm = list_item(pool, arms_s, ai)
             let pat = pool.a[usize.from(arm)]
@@ -8941,28 +9992,50 @@ fn emit_expr(
             let body = pool.c[usize.from(arm)]
             let next_arm = x86_64.new_label(inout em.cb)
 
-            if !emit_pattern_check(inout em, pool, sr, strings, pat, scrut_slot, scrut_ty, next_arm, inout diags) {
+            if !emit_pattern_check_and_bind(inout em, pool, sr, strings, pat, scrut_slot, scrut_ty, next_arm, true, false, inout diags) {
+                pop_scope_discard(inout em)
                 return false
             }
 
             if guard != ast.INVALID_NODE {
-                // Bind pattern variables without transferring ownership for guard evaluation.
-                if !emit_bind_pattern_from_addr(inout em, pool, sr, pat, scrut_addr_slot, scrut_ty, false, inout diags) {
+                if !emit_expr(inout em, pool, sr, rm, strings, guard, inout diags) {
+                    pop_scope_discard(inout em)
                     return false
                 }
-                if !emit_expr(inout em, pool, sr, rm, strings, guard, inout diags) { return false }
                 x86_64.test_rr32(inout em.cb, x86_64.RAX, x86_64.RAX)
                 x86_64.jcc_label(inout em.cb, x86_64.CC_E, next_arm)
             }
 
             push_scope(inout em)
             let arm_floor = em.scope_floors[Vec.len(em.scope_floors) - 1usize]
-            if !emit_bind_pattern_from_addr(inout em, pool, sr, pat, scrut_addr_slot, scrut_ty, true, inout diags) {
-                pop_scope_discard(inout em)
-                return false
-            }
-            if types.needs_drop(sr.types, scrut_ty) {
-                emit_drop_at_slot(inout em, sr, scrut_ty, scrut_slot)
+            if scrut_needs_drop {
+                if !emit_drop_discarded_in_matched_pattern(inout em, pool, sr, strings, pat, scrut_slot, scrut_ty, inout diags) {
+                    pop_scope_discard(inout em)
+                    pop_scope_discard(inout em)
+                    return false
+                }
+                x86_64.lea_rm64(inout em.cb, x86_64.RDI, x86_64.RBP, scrut_slot)
+                emit_zero_bytes(inout em, x86_64.RDI, scrut_sz)
+                var arm_lids = Vec.[u32].new()
+                collect_native_pattern_locals(pool, sr, pat, inout arm_lids)
+                for li in 0usize..Vec.len(arm_lids) {
+                    let lid = arm_lids[li]
+                    let lty = unwrap_distinct(sr.types, sr.locals[usize.from(lid)].ty)
+                    if types.needs_drop(sr.types, lty) {
+                        Vec.push(
+                            inout em.cleanups,
+                            CleanupItem.{
+                                kind: CLEANUP_DROP,
+                                expr_node: ast.INVALID_NODE,
+                                local_id: lid,
+                                ty: lty,
+                                saved_r15_slot: 0,
+                                saved_arena_slot: 0,
+                                saved_mark_slot: 0,
+                            },
+                        )
+                    }
+                }
             }
             let body_ok = if pool.kinds[usize.from(body)] == ast.NODE_BLOCK {
                 emit_block(inout em, pool, sr, rm, strings, body, has_val, inout diags)
@@ -8970,6 +10043,7 @@ fn emit_expr(
                 emit_move_or_expr(inout em, pool, sr, rm, strings, body, inout diags)
             }
             if !body_ok {
+                pop_scope_discard(inout em)
                 pop_scope_discard(inout em)
                 return false
             }
@@ -8984,6 +10058,7 @@ fn emit_expr(
         }
         x86_64.jmp_label(inout em.cb, rt.trap_unreachable)
         x86_64.bind_label(inout em.cb, end_lbl)
+        pop_scope_discard(inout em)
         if has_val {
             x86_64.lea_rm64(inout em.cb, x86_64.RDI, x86_64.RBP, res_slot)
             emit_load_from_addr(inout em, sr.types, ty, x86_64.RDI)
@@ -9025,6 +10100,198 @@ fn emit_expr(
         let _ = Vec.pop(inout em.loops)
         if has_val {
             x86_64.lea_rm64(inout em.cb, x86_64.RDI, x86_64.RBP, res_slot)
+            emit_load_from_addr(inout em, sr.types, ty, x86_64.RDI)
+        }
+        return true
+    }
+
+    // Lambda expression `{fn_ptr, env_ptr}`.
+    if nk == ast.NODE_LAMBDA_EXPR {
+        let lam_id = usize.from(node_tgt(sr, id))
+        if lam_id >= Vec.len(em.lam_labels) {
+            fail_native(inout em, ast.span_of(pool, id), "invalid lambda id in native backend", inout diags)
+            return false
+        }
+        var cap_lids = Vec.[u32].new()
+        collect_native_lambda_captures(pool, sr, lam_id, inout cap_lids)
+        let cap_n = Vec.len(cap_lids)
+        var env_slot: i32 = 0
+        if cap_n > 0usize {
+            env_slot = alloc_slot(inout em, u64.from(cap_n) * 8u64, 8u64)
+            for ci in 0usize..cap_n {
+                let clid = cap_lids[ci]
+                let cslot = ensure_local_slot(inout em, sr, clid)
+                if em.local_is_ptr[usize.from(clid)] != 0u8 {
+                    x86_64.mov_rm64(inout em.cb, x86_64.RAX, x86_64.RBP, cslot)
+                } else {
+                    x86_64.lea_rm64(inout em.cb, x86_64.RAX, x86_64.RBP, cslot)
+                }
+                x86_64.mov_mr64(inout em.cb, x86_64.RBP, env_slot + i32.trunc(ci * 8usize), x86_64.RAX)
+            }
+        }
+        let clos_slot = alloc_slot(inout em, 16u64, 8u64)
+        let llbl = em.lam_labels[lam_id]
+        emit_lea_rip_label(inout em.cb, x86_64.RAX, llbl)
+        x86_64.mov_mr64(inout em.cb, x86_64.RBP, clos_slot, x86_64.RAX)
+        if cap_n > 0usize {
+            x86_64.lea_rm64(inout em.cb, x86_64.RAX, x86_64.RBP, env_slot)
+        } else {
+            x86_64.xor_rr32(inout em.cb, x86_64.RAX, x86_64.RAX)
+        }
+        x86_64.mov_mr64(inout em.cb, x86_64.RBP, clos_slot + 8, x86_64.RAX)
+        x86_64.lea_rm64(inout em.cb, x86_64.RAX, x86_64.RBP, clos_slot)
+        return true
+    }
+
+    // Try expression (`expr?`) including zero-cost infallible pass-through for effect-poly functions.
+    if nk == ast.NODE_TRY_EXPR {
+        let inner = pool.a[idx]
+        var callee_err_ty = node_tgt(sr, id)
+        if (callee_err_ty == types.TY_ERROR) and (usize.from(inner) < Vec.len(sr.node_fallible_err)) {
+            callee_err_ty = sr.node_fallible_err[usize.from(inner)]
+        }
+        if callee_err_ty == types.TY_ERROR {
+            return emit_move_or_expr(inout em, pool, sr, rm, strings, inner, inout diags)
+        }
+        if !emit_expr(inout em, pool, sr, rm, strings, inner, inout diags) { return false }
+        let res_sz = result_layout_size(sr.types, ty, callee_err_ty)
+        let res_al = result_layout_align(sr.types, ty, callee_err_ty)
+        let res_poff = i32.trunc(result_payload_offset(sr.types, ty, callee_err_ty))
+        let res_slot = alloc_slot(inout em, res_sz, res_al)
+        x86_64.lea_rm64(inout em.cb, x86_64.RDI, x86_64.RBP, res_slot)
+        emit_copy_bytes(inout em, x86_64.RDI, x86_64.RAX, res_sz)
+
+        let ok_lbl = x86_64.new_label(inout em.cb)
+        x86_64.cmp_m8_i8(inout em.cb, x86_64.RBP, res_slot, 0u8)
+        x86_64.jcc_label(inout em.cb, x86_64.CC_E, ok_lbl)
+
+        // Write is_err = 1 and the widened error into sret, run cleanups, and jump to epilogue.
+        let cur_err = em.cur_err_ty
+        let cur_ret = unwrap_distinct(sr.types, em.cur_ret_ty)
+        let cur_poff = i32.trunc(result_payload_offset(sr.types, cur_ret, cur_err))
+        let sret_s = em.cur_sret_slot
+        x86_64.mov_rm64(inout em.cb, x86_64.RDI, x86_64.RBP, sret_s)
+        x86_64.mov_ri32(inout em.cb, x86_64.RCX, 1u32)
+        x86_64.mov_mr8(inout em.cb, x86_64.RDI, 0, x86_64.RCX)
+        let dst_err_ptr_slot = alloc_slot(inout em, 8u64, 8u64)
+        x86_64.add_ri64(inout em.cb, x86_64.RDI, cur_poff)
+        x86_64.mov_mr64(inout em.cb, x86_64.RBP, dst_err_ptr_slot, x86_64.RDI)
+        emit_widen_error_from_slot_to_addr(inout em, sr.types, res_slot + res_poff, callee_err_ty, dst_err_ptr_slot, cur_err)
+        let ret_floor = em.cur_return_cleanup_floor
+        emit_cleanups_down_to(inout em, pool, sr, rm, strings, ret_floor, inout diags)
+        let ep_lbl = em.cur_epilogue_lbl
+        x86_64.jmp_label(inout em.cb, ep_lbl)
+
+        x86_64.bind_label(inout em.cb, ok_lbl)
+        if !is_unit_or_never(sr.types, ty) {
+            x86_64.lea_rm64(inout em.cb, x86_64.RDI, x86_64.RBP, res_slot + res_poff)
+            emit_load_from_addr(inout em, sr.types, ty, x86_64.RDI)
+        }
+        return true
+    }
+
+    // Fail expression (`fail err`).
+    if nk == ast.NODE_FAIL_EXPR {
+        let val_node = pool.a[idx]
+        let val_ty = unwrap_distinct(sr.types, node_ty(sr, val_node))
+        if !emit_move_or_expr(inout em, pool, sr, rm, strings, val_node, inout diags) { return false }
+        let err_slot = alloc_slot(inout em, type_size(sr.types, val_ty), type_align(sr.types, val_ty))
+        x86_64.lea_rm64(inout em.cb, x86_64.RDI, x86_64.RBP, err_slot)
+        emit_store_result_to_addr(inout em, sr.types, val_ty, x86_64.RDI)
+
+        let cur_err = em.cur_err_ty
+        let cur_ret = unwrap_distinct(sr.types, em.cur_ret_ty)
+        let cur_poff = i32.trunc(result_payload_offset(sr.types, cur_ret, cur_err))
+        let sret_s = em.cur_sret_slot
+        x86_64.mov_rm64(inout em.cb, x86_64.RDI, x86_64.RBP, sret_s)
+        x86_64.mov_ri32(inout em.cb, x86_64.RCX, 1u32)
+        x86_64.mov_mr8(inout em.cb, x86_64.RDI, 0, x86_64.RCX)
+        let dst_err_ptr_slot = alloc_slot(inout em, 8u64, 8u64)
+        x86_64.add_ri64(inout em.cb, x86_64.RDI, cur_poff)
+        x86_64.mov_mr64(inout em.cb, x86_64.RBP, dst_err_ptr_slot, x86_64.RDI)
+        emit_widen_error_from_slot_to_addr(inout em, sr.types, err_slot, val_ty, dst_err_ptr_slot, cur_err)
+        let ret_floor = em.cur_return_cleanup_floor
+        emit_cleanups_down_to(inout em, pool, sr, rm, strings, ret_floor, inout diags)
+        let ep_lbl = em.cur_epilogue_lbl
+        x86_64.jmp_label(inout em.cb, ep_lbl)
+        return true
+    }
+
+    // Catch expression (`lhs catch |e| handler`).
+    if nk == ast.NODE_CATCH_EXPR {
+        let lhs = pool.a[idx]
+        let handler = pool.b[idx]
+        let ci = sr.catches[usize.from(node_tgt(sr, id))]
+        let ok_ty = unwrap_distinct(sr.types, ci.ok_type)
+        let err_ty = unwrap_distinct(sr.types, ci.err_type)
+        let has_val = !is_unit_or_never(sr.types, ty)
+        var out_slot: i32 = 0
+        if has_val {
+            out_slot = alloc_slot(inout em, type_size(sr.types, ty), type_align(sr.types, ty))
+        }
+        if !emit_expr(inout em, pool, sr, rm, strings, lhs, inout diags) { return false }
+        let res_sz = result_layout_size(sr.types, ok_ty, err_ty)
+        let res_al = result_layout_align(sr.types, ok_ty, err_ty)
+        let res_poff = i32.trunc(result_payload_offset(sr.types, ok_ty, err_ty))
+        let res_slot = alloc_slot(inout em, res_sz, res_al)
+        x86_64.lea_rm64(inout em.cb, x86_64.RDI, x86_64.RBP, res_slot)
+        emit_copy_bytes(inout em, x86_64.RDI, x86_64.RAX, res_sz)
+
+        let err_lbl = x86_64.new_label(inout em.cb)
+        let done_lbl = x86_64.new_label(inout em.cb)
+        x86_64.cmp_m8_i8(inout em.cb, x86_64.RBP, res_slot, 0u8)
+        x86_64.jcc_label(inout em.cb, x86_64.CC_NE, err_lbl)
+        if has_val {
+            x86_64.lea_rm64(inout em.cb, x86_64.RDI, x86_64.RBP, out_slot)
+            x86_64.lea_rm64(inout em.cb, x86_64.RSI, x86_64.RBP, res_slot + res_poff)
+            emit_copy_bytes(inout em, x86_64.RDI, x86_64.RSI, type_size(sr.types, ty))
+        }
+        x86_64.jmp_label(inout em.cb, done_lbl)
+
+        x86_64.bind_label(inout em.cb, err_lbl)
+        push_scope(inout em)
+        let h_floor = em.scope_floors[Vec.len(em.scope_floors) - 1usize]
+        if ci.err_local_id != 0u32 {
+            let eslot = ensure_local_slot(inout em, sr, ci.err_local_id)
+            x86_64.lea_rm64(inout em.cb, x86_64.RDI, x86_64.RBP, eslot)
+            x86_64.lea_rm64(inout em.cb, x86_64.RSI, x86_64.RBP, res_slot + res_poff)
+            emit_copy_bytes(inout em, x86_64.RDI, x86_64.RSI, type_size(sr.types, err_ty))
+            if types.needs_drop(sr.types, err_ty) {
+                Vec.push(
+                    inout em.cleanups,
+                    CleanupItem.{
+                        kind: CLEANUP_DROP,
+                        expr_node: ast.INVALID_NODE,
+                        local_id: ci.err_local_id,
+                        ty: err_ty,
+                        saved_r15_slot: 0,
+                        saved_arena_slot: 0,
+                        saved_mark_slot: 0,
+                    },
+                )
+            }
+        } else if types.needs_drop(sr.types, err_ty) {
+            emit_drop_at_slot(inout em, sr, err_ty, res_slot + res_poff)
+        }
+        let h_ok = if pool.kinds[usize.from(handler)] == ast.NODE_BLOCK {
+            emit_block(inout em, pool, sr, rm, strings, handler, has_val, inout diags)
+        } else {
+            emit_move_or_expr(inout em, pool, sr, rm, strings, handler, inout diags)
+        }
+        if !h_ok {
+            pop_scope_discard(inout em)
+            return false
+        }
+        if has_val and (node_ty(sr, handler) != types.TY_NEVER) {
+            x86_64.lea_rm64(inout em.cb, x86_64.RDI, x86_64.RBP, out_slot)
+            emit_store_result_to_addr(inout em, sr.types, ty, x86_64.RDI)
+        }
+        emit_cleanups_down_to(inout em, pool, sr, rm, strings, h_floor, inout diags)
+        pop_scope_discard(inout em)
+
+        x86_64.bind_label(inout em.cb, done_lbl)
+        if has_val {
+            x86_64.lea_rm64(inout em.cb, x86_64.RDI, x86_64.RBP, out_slot)
             emit_load_from_addr(inout em, sr.types, ty, x86_64.RDI)
         }
         return true
@@ -9955,10 +11222,32 @@ fn emit_stmt(
     if k == ast.NODE_RETURN_STMT {
         let val_node = pool.a[si]
         let ret_ty = unwrap_distinct(sr.types, em.cur_ret_ty)
+        let err_ty = em.cur_err_ty
         let ret_floor = em.cur_return_cleanup_floor
         let need_cleanup = Vec.len(em.cleanups) > usize.from(ret_floor)
-        var saved_ret_slot: i32 = 0
         let has_ret_val = (val_node != ast.INVALID_NODE) and (!is_unit_or_never(sr.types, ret_ty))
+        if err_ty != types.TY_ERROR {
+            let sret_s = em.cur_sret_slot
+            let poff = i32.trunc(result_payload_offset(sr.types, ret_ty, err_ty))
+            if val_node != ast.INVALID_NODE {
+                if !emit_move_or_expr(inout em, pool, sr, rm, strings, val_node, inout diags) { return false }
+                if has_ret_val {
+                    x86_64.mov_rm64(inout em.cb, x86_64.RDI, x86_64.RBP, sret_s)
+                    x86_64.add_ri64(inout em.cb, x86_64.RDI, poff)
+                    emit_store_result_to_addr(inout em, sr.types, ret_ty, x86_64.RDI)
+                }
+            }
+            x86_64.mov_rm64(inout em.cb, x86_64.RDI, x86_64.RBP, sret_s)
+            x86_64.xor_rr32(inout em.cb, x86_64.RCX, x86_64.RCX)
+            x86_64.mov_mr8(inout em.cb, x86_64.RDI, 0, x86_64.RCX)
+            if need_cleanup {
+                emit_cleanups_down_to(inout em, pool, sr, rm, strings, ret_floor, inout diags)
+            }
+            let ep_lbl = em.cur_epilogue_lbl
+            x86_64.jmp_label(inout em.cb, ep_lbl)
+            return true
+        }
+        var saved_ret_slot: i32 = 0
         if val_node != ast.INVALID_NODE {
             if !emit_move_or_expr(inout em, pool, sr, rm, strings, val_node, inout diags) { return false }
             if has_ret_val {
@@ -10086,6 +11375,252 @@ fn emit_block(
 // Function & Whole-Program Native ELF64 Emission
 // ============================================================================
 
+fn emit_lambda_function(
+    inout em: NativeEmitter,
+    in pool: ast.AstPool,
+    in sr: sema.SemaResult,
+    in rm: rvsdg.RvsdgModule,
+    in strings: intern.StringInterner,
+    lam_id: usize,
+    inout diags: diag.DiagBag,
+) -> bool needs Alloc {
+    let rt = em.rt
+    let expr = sr.lambdas[lam_id].expr_node
+    let body = pool.extra[usize.from(expr)]
+    let ret_ty = unwrap_distinct(sr.types, sr.lambdas[lam_id].return_type)
+    let err_ty = sr.lambdas[lam_id].error_type
+    let ret_is_agg = is_aggregate(sr.types, ret_ty) or (err_ty != types.TY_ERROR)
+
+    // Clear regalloc assignments so all lambda locals and captures use stack slots cleanly.
+    Vec.clear(inout em.cur_used_regs)
+    for li in 0usize..Vec.len(em.local_reg) {
+        em.local_reg[li] = REG_NONE
+        em.local_xmm_reg[li] = REG_NONE
+        em.local_slots[li] = 0
+        em.local_is_ptr[li] = 0u8
+    }
+
+    let llbl = em.lam_labels[lam_id]
+    x86_64.bind_label(inout em.cb, llbl)
+    x86_64.push_r(inout em.cb, x86_64.RBP)
+    x86_64.mov_rr64(inout em.cb, x86_64.RBP, x86_64.RSP)
+    let frame_patch_off = x86_64.sub_ri64_patchable(inout em.cb, x86_64.RSP, 0)
+
+    em.cur_fn_idx = usize.from(sema.INVALID_INDEX)
+    em.inline_depth = 0u32
+    em.cur_frame_bytes = 0u32
+    em.cur_ret_ty = ret_ty
+    em.cur_err_ty = err_ty
+    em.cur_sret_slot = 0
+    em.cur_tco_lbl = 0u32
+    let ep_new = x86_64.new_label(inout em.cb)
+    em.cur_epilogue_lbl = ep_new
+    em.cur_return_cleanup_floor = 0u32
+    Vec.clear(inout em.cleanups)
+    Vec.clear(inout em.scope_floors)
+    Vec.clear(inout em.loops)
+    Vec.clear(inout em.active_bounds)
+
+    // Save closure env pointer from R10 immediately before any copy helper clobbers R10.
+    let env_ptr_slot = alloc_slot(inout em, 8u64, 8u64)
+    x86_64.mov_mr64(inout em.cb, x86_64.RBP, env_ptr_slot, x86_64.R10)
+
+    var gp_idx: usize = 0usize
+    var xmm_idx: usize = 0usize
+    var cur_stk_off: u32 = 0u32
+    if ret_is_agg {
+        let sret_s = alloc_slot(inout em, 8u64, 8u64)
+        em.cur_sret_slot = sret_s
+        x86_64.mov_mr64(inout em.cb, x86_64.RBP, sret_s, gp_arg_reg(gp_idx))
+        gp_idx = gp_idx + 1usize
+    }
+
+    let pcount = Vec.len(sr.lambdas[lam_id].params)
+    for pi in 0usize..pcount {
+        let param = sr.lambdas[lam_id].params[pi]
+        let lid = param.local_id
+        let pty = unwrap_distinct(sr.types, param.ty)
+        let by_ptr = types.is_param_passed_by_ptr(sr.types, pty, param.mode)
+        if by_ptr {
+            let pslot = alloc_slot(inout em, 8u64, 8u64)
+            if lid != 0u32 {
+                em.local_slots[usize.from(lid)] = pslot
+                em.local_is_ptr[usize.from(lid)] = 1u8
+            }
+            if gp_idx < 6usize {
+                x86_64.mov_mr64(inout em.cb, x86_64.RBP, pslot, gp_arg_reg(gp_idx))
+                gp_idx = gp_idx + 1usize
+            } else {
+                x86_64.mov_rm64(inout em.cb, x86_64.RAX, x86_64.RBP, 16 + i32.trunc(cur_stk_off))
+                x86_64.mov_mr64(inout em.cb, x86_64.RBP, pslot, x86_64.RAX)
+                cur_stk_off = cur_stk_off + 8u32
+            }
+        } else if is_aggregate(sr.types, pty) {
+            let lslot = if lid != 0u32 { ensure_local_slot(inout em, sr, lid) } else { alloc_slot(inout em, type_size(sr.types, pty), type_align(sr.types, pty)) }
+            if lid != 0u32 { em.local_is_ptr[usize.from(lid)] = 0u8 }
+            var src_reg = x86_64.RAX
+            if gp_idx < 6usize {
+                src_reg = gp_arg_reg(gp_idx)
+                gp_idx = gp_idx + 1usize
+            } else {
+                x86_64.mov_rm64(inout em.cb, x86_64.RAX, x86_64.RBP, 16 + i32.trunc(cur_stk_off))
+                cur_stk_off = cur_stk_off + 8u32
+            }
+            let sz = type_size(sr.types, pty)
+            let save_base = alloc_slot(inout em, 48u64, 8u64)
+            for si in gp_idx..6usize {
+                x86_64.mov_mr64(inout em.cb, x86_64.RBP, save_base + i32.trunc(si * 8usize), gp_arg_reg(si))
+            }
+            let save_xmm_base = alloc_slot(inout em, 128u64, 16u64)
+            for xi in xmm_idx..8usize {
+                x86_64.movdqu_mx(inout em.cb, x86_64.RBP, save_xmm_base + i32.trunc(xi * 16usize), u8.trunc(xi))
+            }
+            x86_64.mov_rr64(inout em.cb, x86_64.RSI, src_reg)
+            x86_64.lea_rm64(inout em.cb, x86_64.RDI, x86_64.RBP, lslot)
+            x86_64.mov_ri64(inout em.cb, x86_64.RDX, sz)
+            x86_64.call_label(inout em.cb, rt.memcpy)
+            for si in gp_idx..6usize {
+                x86_64.mov_rm64(inout em.cb, gp_arg_reg(si), x86_64.RBP, save_base + i32.trunc(si * 8usize))
+            }
+            for xi in xmm_idx..8usize {
+                x86_64.movdqu_xm(inout em.cb, u8.trunc(xi), x86_64.RBP, save_xmm_base + i32.trunc(xi * 16usize))
+            }
+            let caller_keeps_lin = ((param.mode == types.PARAM_IN) or (param.mode == types.PARAM_IN_BORROW)) and types.is_linear(sr.types, pty)
+            if (lid != 0u32) and (!caller_keeps_lin) and types.needs_drop(sr.types, pty) {
+                Vec.push(
+                    inout em.cleanups,
+                    CleanupItem.{
+                        kind: CLEANUP_DROP,
+                        expr_node: ast.INVALID_NODE,
+                        local_id: lid,
+                        ty: pty,
+                        saved_r15_slot: 0,
+                        saved_arena_slot: 0,
+                        saved_mark_slot: 0,
+                    },
+                )
+            }
+        } else if is_scalar_float(sr.types, pty) {
+            let lslot = if lid != 0u32 { ensure_local_slot(inout em, sr, lid) } else { alloc_slot(inout em, 8u64, 8u64) }
+            let is_f32 = types.kind_of(sr.types, pty) == types.TK_F32
+            if xmm_idx < 8usize {
+                if is_f32 { x86_64.movss_mx(inout em.cb, x86_64.RBP, lslot, u8.trunc(xmm_idx)) }
+                else { x86_64.movsd_mx(inout em.cb, x86_64.RBP, lslot, u8.trunc(xmm_idx)) }
+                xmm_idx = xmm_idx + 1usize
+            } else {
+                if is_f32 {
+                    x86_64.movss_xm(inout em.cb, x86_64.XMM0, x86_64.RBP, 16 + i32.trunc(cur_stk_off))
+                    x86_64.movss_mx(inout em.cb, x86_64.RBP, lslot, x86_64.XMM0)
+                } else {
+                    x86_64.movsd_xm(inout em.cb, x86_64.XMM0, x86_64.RBP, 16 + i32.trunc(cur_stk_off))
+                    x86_64.movsd_mx(inout em.cb, x86_64.RBP, lslot, x86_64.XMM0)
+                }
+                cur_stk_off = cur_stk_off + 8u32
+            }
+        } else if is_simd_128(sr.types, pty) {
+            let lslot = if lid != 0u32 { ensure_local_slot(inout em, sr, lid) } else { alloc_slot(inout em, 16u64, 16u64) }
+            if xmm_idx < 8usize {
+                x86_64.movdqu_mx(inout em.cb, x86_64.RBP, lslot, u8.trunc(xmm_idx))
+                xmm_idx = xmm_idx + 1usize
+            } else {
+                cur_stk_off = align_up_u32(cur_stk_off, 16u32)
+                x86_64.movdqu_xm(inout em.cb, x86_64.XMM0, x86_64.RBP, 16 + i32.trunc(cur_stk_off))
+                x86_64.movdqu_mx(inout em.cb, x86_64.RBP, lslot, x86_64.XMM0)
+                cur_stk_off = cur_stk_off + 16u32
+            }
+        } else if !is_unit_or_never(sr.types, pty) {
+            let lslot = if lid != 0u32 { ensure_local_slot(inout em, sr, lid) } else { alloc_slot(inout em, 8u64, 8u64) }
+            if gp_idx < 6usize {
+                emit_store_scalar_gp(inout em, sr.types, pty, x86_64.RBP, lslot, gp_arg_reg(gp_idx))
+                gp_idx = gp_idx + 1usize
+            } else {
+                x86_64.mov_rm64(inout em.cb, x86_64.RAX, x86_64.RBP, 16 + i32.trunc(cur_stk_off))
+                emit_store_scalar_gp(inout em, sr.types, pty, x86_64.RBP, lslot, x86_64.RAX)
+                cur_stk_off = cur_stk_off + 8u32
+            }
+        }
+    }
+
+    // Bind captured outer locals as pointer slots pointing into caller's stack frame.
+    var cap_lids = Vec.[u32].new()
+    collect_native_lambda_captures(pool, sr, lam_id, inout cap_lids)
+    for ci in 0usize..Vec.len(cap_lids) {
+        let clid = cap_lids[ci]
+        let pslot = alloc_slot(inout em, 8u64, 8u64)
+        em.local_slots[usize.from(clid)] = pslot
+        em.local_is_ptr[usize.from(clid)] = 1u8
+        x86_64.mov_rm64(inout em.cb, x86_64.RAX, x86_64.RBP, env_ptr_slot)
+        x86_64.mov_rm64(inout em.cb, x86_64.RCX, x86_64.RAX, i32.trunc(ci * 8usize))
+        x86_64.mov_mr64(inout em.cb, x86_64.RBP, pslot, x86_64.RCX)
+    }
+
+    let want_tail = !is_unit_or_never(sr.types, ret_ty)
+    let ok = if (body != ast.INVALID_NODE) and (pool.kinds[usize.from(body)] == ast.NODE_BLOCK) {
+        emit_block(inout em, pool, sr, rm, strings, body, want_tail, inout diags)
+    } else {
+        emit_move_or_expr(inout em, pool, sr, rm, strings, body, inout diags)
+    }
+    if !ok { return false }
+
+    if err_ty != types.TY_ERROR {
+        if node_ty(sr, body) != types.TY_NEVER {
+            let sret_s = em.cur_sret_slot
+            let poff = i32.trunc(result_payload_offset(sr.types, ret_ty, err_ty))
+            if want_tail {
+                x86_64.mov_rm64(inout em.cb, x86_64.RDI, x86_64.RBP, sret_s)
+                x86_64.add_ri64(inout em.cb, x86_64.RDI, poff)
+                emit_store_result_to_addr(inout em, sr.types, ret_ty, x86_64.RDI)
+            }
+            x86_64.mov_rm64(inout em.cb, x86_64.RDI, x86_64.RBP, sret_s)
+            x86_64.xor_rr32(inout em.cb, x86_64.RCX, x86_64.RCX)
+            x86_64.mov_mr8(inout em.cb, x86_64.RDI, 0, x86_64.RCX)
+            emit_cleanups_down_to(inout em, pool, sr, rm, strings, 0u32, inout diags)
+        }
+    } else if want_tail and (node_ty(sr, body) != types.TY_NEVER) {
+        if is_aggregate(sr.types, ret_ty) {
+            let sret_s = em.cur_sret_slot
+            x86_64.mov_rm64(inout em.cb, x86_64.RDI, x86_64.RBP, sret_s)
+            emit_copy_bytes(inout em, x86_64.RDI, x86_64.RAX, type_size(sr.types, ret_ty))
+            emit_cleanups_down_to(inout em, pool, sr, rm, strings, 0u32, inout diags)
+        } else if Vec.len(em.cleanups) > 0usize {
+            let ret_slot = alloc_slot(inout em, type_size(sr.types, ret_ty), type_align(sr.types, ret_ty))
+            x86_64.lea_rm64(inout em.cb, x86_64.RDI, x86_64.RBP, ret_slot)
+            emit_store_result_to_addr(inout em, sr.types, ret_ty, x86_64.RDI)
+            emit_cleanups_down_to(inout em, pool, sr, rm, strings, 0u32, inout diags)
+            x86_64.lea_rm64(inout em.cb, x86_64.RDI, x86_64.RBP, ret_slot)
+            emit_load_from_addr(inout em, sr.types, ret_ty, x86_64.RDI)
+        }
+    } else if node_ty(sr, body) != types.TY_NEVER {
+        emit_cleanups_down_to(inout em, pool, sr, rm, strings, 0u32, inout diags)
+    }
+
+    let ep_end = em.cur_epilogue_lbl
+    x86_64.bind_label(inout em.cb, ep_end)
+    x86_64.mov_rr64(inout em.cb, x86_64.RSP, x86_64.RBP)
+    x86_64.pop_r(inout em.cb, x86_64.RBP)
+    x86_64.ret(inout em.cb)
+
+    let aligned_frame = align_up_u32(em.cur_frame_bytes, 16u32)
+    x86_64.patch_i32_le(inout em.cb, frame_patch_off, i32.trunc(aligned_frame))
+    true
+}
+
+fn emit_all_lambdas(
+    inout em: NativeEmitter,
+    in pool: ast.AstPool,
+    in sr: sema.SemaResult,
+    in rm: rvsdg.RvsdgModule,
+    in strings: intern.StringInterner,
+    inout diags: diag.DiagBag,
+) -> bool needs Alloc {
+    for li in 0usize..Vec.len(sr.lambdas) {
+        if !emit_lambda_function(inout em, pool, sr, rm, strings, li, inout diags) {
+            return false
+        }
+    }
+    true
+}
+
 fn emit_function(
     inout em: NativeEmitter,
     in pool: ast.AstPool,
@@ -10099,8 +11634,9 @@ fn emit_function(
     let decl = sr.fns[fidx].decl_node
     let body = pool.extra[usize.from(decl)]
     let ret_ty = unwrap_distinct(sr.types, sr.fns[fidx].return_type)
+    let err_ty = sr.fns[fidx].error_type
     if !check_native_type(inout em, sr.types, ret_ty, ast.span_of(pool, decl), inout diags) { return false }
-    let ret_is_agg = is_aggregate(sr.types, ret_ty)
+    let ret_is_agg = is_aggregate(sr.types, ret_ty) or (err_ty != types.TY_ERROR)
 
     analyze_function_regalloc(inout em, pool, sr, fidx)
     let saved_n = Vec.len(em.cur_used_regs)
@@ -10119,9 +11655,12 @@ fn emit_function(
     em.inline_depth = 0u32
     em.cur_frame_bytes = u32.trunc(saved_n * 8usize)
     em.cur_ret_ty = ret_ty
+    em.cur_err_ty = err_ty
     em.cur_sret_slot = 0
     let ep_new = x86_64.new_label(inout em.cb)
     em.cur_epilogue_lbl = ep_new
+    let tco_new = if sr.fns[fidx].is_tailcall { x86_64.new_label(inout em.cb) } else { 0u32 }
+    em.cur_tco_lbl = tco_new
     em.cur_return_cleanup_floor = 0u32
     Vec.clear(inout em.cleanups)
     Vec.clear(inout em.scope_floors)
@@ -10196,7 +11735,8 @@ fn emit_function(
                     x86_64.movdqu_xm(inout em.cb, u8.trunc(xi), x86_64.RBP, save_xmm_base + i32.trunc(xi * 16usize))
                 }
             }
-            if (param.mode == types.PARAM_MOVE) and types.needs_drop(sr.types, pty) {
+            let caller_keeps_lin = ((param.mode == types.PARAM_IN) or (param.mode == types.PARAM_IN_BORROW)) and types.is_linear(sr.types, pty)
+            if (lid != 0u32) and (!caller_keeps_lin) and types.needs_drop(sr.types, pty) {
                 Vec.push(
                     inout em.cleanups,
                     CleanupItem.{
@@ -10300,12 +11840,31 @@ fn emit_function(
         }
     }
 
+    if sr.fns[fidx].is_tailcall {
+        let tco_lbl = em.cur_tco_lbl
+        x86_64.bind_label(inout em.cb, tco_lbl)
+    }
+
     let want_tail = !is_unit_or_never(sr.types, ret_ty)
     if !emit_block(inout em, pool, sr, rm, strings, body, want_tail, inout diags) {
         return false
     }
-    if want_tail and (node_ty(sr, body) != types.TY_NEVER) {
-        if ret_is_agg {
+    if err_ty != types.TY_ERROR {
+        if node_ty(sr, body) != types.TY_NEVER {
+            let sret_s = em.cur_sret_slot
+            let poff = i32.trunc(result_payload_offset(sr.types, ret_ty, err_ty))
+            if want_tail {
+                x86_64.mov_rm64(inout em.cb, x86_64.RDI, x86_64.RBP, sret_s)
+                x86_64.add_ri64(inout em.cb, x86_64.RDI, poff)
+                emit_store_result_to_addr(inout em, sr.types, ret_ty, x86_64.RDI)
+            }
+            x86_64.mov_rm64(inout em.cb, x86_64.RDI, x86_64.RBP, sret_s)
+            x86_64.xor_rr32(inout em.cb, x86_64.RCX, x86_64.RCX)
+            x86_64.mov_mr8(inout em.cb, x86_64.RDI, 0, x86_64.RCX)
+            emit_cleanups_down_to(inout em, pool, sr, rm, strings, 0u32, inout diags)
+        }
+    } else if want_tail and (node_ty(sr, body) != types.TY_NEVER) {
+        if is_aggregate(sr.types, ret_ty) {
             let sret_s = em.cur_sret_slot
             x86_64.mov_rm64(inout em.cb, x86_64.RDI, x86_64.RBP, sret_s)
             emit_copy_bytes(inout em, x86_64.RDI, x86_64.RAX, type_size(sr.types, ret_ty))
@@ -10432,6 +11991,11 @@ pub fn emit_program_native_elf64(
     for _ in 0usize..fn_count {
         Vec.push(inout fn_labels, x86_64.new_label(inout cb))
     }
+    let lam_count = Vec.len(sr.lambdas)
+    var lam_labels = Vec.[u32].with_capacity(lam_count)
+    for _ in 0usize..lam_count {
+        Vec.push(inout lam_labels, x86_64.new_label(inout cb))
+    }
 
     let local_count = Vec.len(sr.locals)
     var local_slots = Vec.[i32].with_capacity(local_count)
@@ -10468,7 +12032,10 @@ pub fn emit_program_native_elf64(
         cur_ret_ty: types.TY_UNIT,
         cur_sret_slot: 0,
         cur_epilogue_lbl: 0u32,
+        cur_tco_lbl: 0u32,
+        cur_err_ty: types.TY_ERROR,
         cur_return_cleanup_floor: 0u32,
+        lam_labels: move lam_labels,
         cleanups: Vec.[CleanupItem].new(),
         scope_floors: Vec.[u32].new(),
         loops: Vec.[LoopInfo].new(),
@@ -10523,6 +12090,9 @@ pub fn emit_program_native_elf64(
         if !emit_function(inout em, pool, sr, rm, strings, fi, inout diags) {
             return Vec.[u8].new()
         }
+    }
+    if !emit_all_lambdas(inout em, pool, sr, rm, strings, inout diags) {
+        return Vec.[u8].new()
     }
 
     if em.failed or diag.has_errors(diags) {

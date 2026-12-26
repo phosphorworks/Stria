@@ -18,6 +18,7 @@ const PREC_RANGE: u8 = 4u8
 const PREC_CMP: u8 = 5u8
 const PREC_AND: u8 = 6u8
 const PREC_OR: u8 = 7u8
+const PREC_PIPE: u8 = 8u8
 
 @flat
 struct BinOpInfo {
@@ -39,16 +40,19 @@ struct ParserState {
 
 fn bin_op_info(k: u8) -> BinOpInfo {
     if (k == token.TOK_STAR) or (k == token.TOK_SLASH) or (k == token.TOK_PERCENT) or (k == token.TOK_STAR_PERCENT) {
-        return BinOpInfo.{ prec: 6u8, family: PREC_MUL }
+        return BinOpInfo.{ prec: 7u8, family: PREC_MUL }
     }
     if (k == token.TOK_PLUS) or (k == token.TOK_MINUS) or (k == token.TOK_PLUS_PERCENT) or (k == token.TOK_MINUS_PERCENT) or (k == token.TOK_PLUS_PIPE) or (k == token.TOK_MINUS_PIPE) {
-        return BinOpInfo.{ prec: 5u8, family: PREC_ADD }
+        return BinOpInfo.{ prec: 6u8, family: PREC_ADD }
     }
     if (k == token.TOK_AMP) or (k == token.TOK_PIPE) or (k == token.TOK_CARET) or (k == token.TOK_SHL) or (k == token.TOK_SHR) {
-        return BinOpInfo.{ prec: 4u8, family: PREC_BITWISE }
+        return BinOpInfo.{ prec: 5u8, family: PREC_BITWISE }
     }
     if (k == token.TOK_DOT_DOT) or (k == token.TOK_DOT_DOT_EQ) {
-        return BinOpInfo.{ prec: 3u8, family: PREC_RANGE }
+        return BinOpInfo.{ prec: 4u8, family: PREC_RANGE }
+    }
+    if k == token.TOK_PIPE_GT {
+        return BinOpInfo.{ prec: 3u8, family: PREC_PIPE }
     }
     if (k == token.TOK_EQ_EQ) or (k == token.TOK_BANG_EQ) or (k == token.TOK_LT) or (k == token.TOK_LT_EQ) or (k == token.TOK_GT) or (k == token.TOK_GT_EQ) {
         return BinOpInfo.{ prec: 2u8, family: PREC_CMP }
@@ -79,6 +83,9 @@ fn families_conflict(parent: u8, child: u8) -> bool {
         return true
     }
     if (parent == PREC_RANGE) and (child == PREC_RANGE) {
+        return true
+    }
+    if (parent == PREC_PIPE) and ((child == PREC_MUL) or (child == PREC_ADD) or (child == PREC_BITWISE) or (child == PREC_RANGE)) {
         return true
     }
     false
@@ -504,9 +511,16 @@ fn parse_needs_clause(
         return
     }
     loop {
-        let cap_path = parse_qualified_path(inout st, tokens, inout strings, inout diags)
-        let node = ast.add(inout pool, ast.NODE_NEEDS_ITEM, cap_path.span, cap_path.sym, 0u32, 0u32, 0u32, 0u32, 0u32)
-        Vec.push(inout out, node)
+        if check(st, tokens, token.TOK_DOT_DOT) {
+            let sp = cur_span(st, tokens)
+            let _ = advance(inout st, tokens)
+            let node = ast.add(inout pool, ast.NODE_NEEDS_ITEM, sp, intern.INVALID_SYM, ast.FLAG_REST, 0u32, 0u32, 0u32, 0u32)
+            Vec.push(inout out, node)
+        } else {
+            let cap_path = parse_qualified_path(inout st, tokens, inout strings, inout diags)
+            let node = ast.add(inout pool, ast.NODE_NEEDS_ITEM, cap_path.span, cap_path.sym, 0u32, 0u32, 0u32, 0u32, 0u32)
+            Vec.push(inout out, node)
+        }
         if !match_tok(inout st, tokens, token.TOK_COMMA) {
             break
         }
@@ -526,20 +540,37 @@ fn parse_fails_clause(
         return
     }
     loop {
-        let start = cur_span(st, tokens)
-        let err_ty = parse_type(inout st, tokens, sm, inout strings, inout pool, inout diags, false)
-        let node = ast.add(
-            inout pool,
-            ast.NODE_FAILS_ITEM,
-            source.span_merge(start, prev_span(st, tokens)),
-            intern.INVALID_SYM,
-            0u32,
-            err_ty,
-            0u32,
-            0u32,
-            0u32,
-        )
-        Vec.push(inout out, node)
+        if check(st, tokens, token.TOK_DOT_DOT) {
+            let sp = cur_span(st, tokens)
+            let _ = advance(inout st, tokens)
+            let node = ast.add(
+                inout pool,
+                ast.NODE_FAILS_ITEM,
+                sp,
+                intern.INVALID_SYM,
+                ast.FLAG_REST,
+                ast.INVALID_NODE,
+                0u32,
+                0u32,
+                0u32,
+            )
+            Vec.push(inout out, node)
+        } else {
+            let start = cur_span(st, tokens)
+            let err_ty = parse_type(inout st, tokens, sm, inout strings, inout pool, inout diags, false)
+            let node = ast.add(
+                inout pool,
+                ast.NODE_FAILS_ITEM,
+                source.span_merge(start, prev_span(st, tokens)),
+                intern.INVALID_SYM,
+                0u32,
+                err_ty,
+                0u32,
+                0u32,
+                0u32,
+            )
+            Vec.push(inout out, node)
+        }
         if !match_tok(inout st, tokens, token.TOK_PIPE) {
             break
         }
@@ -2312,6 +2343,107 @@ fn parse_catch_expr(
     lhs
 }
 
+fn parse_pipe_rhs(
+    inout st: ParserState,
+    in tokens: token.TokenPool,
+    in sm: source.SourceMap,
+    inout strings: intern.StringInterner,
+    inout pool: ast.AstPool,
+    inout diags: diag.DiagBag,
+    lhs: u32,
+) -> u32 needs Alloc {
+    let pf = parse_postfix_ex(inout st, tokens, sm, inout strings, inout pool, inout diags, false, true)
+    let rhs = pf.expr
+    var try_wrappers = Vec.[u32].new()
+    var core = rhs
+    for _ in 0u32..pf.trailing_try_count {
+        if (core == ast.INVALID_NODE) or (pool.kinds[usize.from(core)] != ast.NODE_TRY_EXPR) {
+            break
+        }
+        Vec.push(inout try_wrappers, core)
+        core = pool.a[usize.from(core)]
+    }
+
+    var result_core: u32 = ast.INVALID_NODE
+    if (!pf.is_paren_base) and (core != ast.INVALID_NODE) and (pool.kinds[usize.from(core)] == ast.NODE_CALL_EXPR) {
+        let ci = usize.from(core)
+        let arg_start = pool.a[ci]
+        let arg_count = pool.b[ci]
+        var placeholder_count: u32 = 0u32
+        var first_ph_idx: u32 = 0u32
+        for i in 0u32..arg_count {
+            let arg_node = pool.lists[usize.from(arg_start) + usize.from(i)]
+            if (arg_node != ast.INVALID_NODE) and ((pool.flags[usize.from(arg_node)] & ast.FLAG_REST) != 0u32) {
+                if placeholder_count == 0u32 {
+                    first_ph_idx = i
+                } else {
+                    let asp = ast.span_of(pool, arg_node)
+                    diag.error(
+                        inout diags,
+                        "E_PARSE_PIPE_MULTI_PLACEHOLDER",
+                        asp,
+                        "pipe call cannot contain more than one '_' placeholder",
+                    )
+                    let err_n = ast.add(inout pool, ast.NODE_ERROR, asp, intern.INVALID_SYM, 0u32, 0u32, 0u32, 0u32, 0u32)
+                    pool.a[usize.from(arg_node)] = err_n
+                    pool.flags[usize.from(arg_node)] = pool.flags[usize.from(arg_node)] & (~ast.FLAG_REST)
+                }
+                placeholder_count = placeholder_count + 1u32
+            }
+        }
+        if placeholder_count > 0u32 {
+            let ph_arg = pool.lists[usize.from(arg_start) + usize.from(first_ph_idx)]
+            pool.a[usize.from(ph_arg)] = lhs
+            pool.flags[usize.from(ph_arg)] = pool.flags[usize.from(ph_arg)] & (~ast.FLAG_REST)
+            let msp = source.span_merge(ast.span_of(pool, lhs), ast.span_of(pool, core))
+            pool.span_file[ci] = msp.file_id
+            pool.span_off[ci] = msp.off
+            pool.span_len[ci] = msp.len
+            result_core = core
+        } else {
+            var new_args = Vec.[u32].with_capacity(usize.from(arg_count) + 1usize)
+            let lhs_sp = ast.span_of(pool, lhs)
+            let lhs_arg = ast.add(inout pool, ast.NODE_CALL_ARG, lhs_sp, intern.INVALID_SYM, 0u32, lhs, 0u32, 0u32, 0u32)
+            Vec.push(inout new_args, lhs_arg)
+            for i in 0u32..arg_count {
+                Vec.push(inout new_args, pool.lists[usize.from(arg_start) + usize.from(i)])
+            }
+            let nl = ast.add_list(inout pool, Vec.as_slice(new_args))
+            pool.a[ci] = nl.start
+            pool.b[ci] = nl.count
+            let msp = source.span_merge(ast.span_of(pool, lhs), ast.span_of(pool, core))
+            pool.span_file[ci] = msp.file_id
+            pool.span_off[ci] = msp.off
+            pool.span_len[ci] = msp.len
+            result_core = core
+        }
+    } else {
+        let lhs_sp = ast.span_of(pool, lhs)
+        let lhs_arg = ast.add(inout pool, ast.NODE_CALL_ARG, lhs_sp, intern.INVALID_SYM, 0u32, lhs, 0u32, 0u32, 0u32)
+        var one_arg = Vec.[u32].with_capacity(1usize)
+        Vec.push(inout one_arg, lhs_arg)
+        let nl = ast.add_list(inout pool, Vec.as_slice(one_arg))
+        let csp = source.span_merge(ast.span_of(pool, lhs), ast.span_of(pool, core))
+        result_core = ast.add(inout pool, ast.NODE_CALL_EXPR, csp, intern.INVALID_SYM, 0u32, nl.start, nl.count, core, 0u32)
+    }
+
+    var wrapped = result_core
+    var wi = Vec.len(try_wrappers)
+    loop {
+        if wi == 0usize { break }
+        wi = wi - 1usize
+        let tn = try_wrappers[wi]
+        let ti = usize.from(tn)
+        pool.a[ti] = wrapped
+        let wsp = source.span_merge(ast.span_of(pool, lhs), ast.span_of(pool, tn))
+        pool.span_file[ti] = wsp.file_id
+        pool.span_off[ti] = wsp.off
+        pool.span_len[ti] = wsp.len
+        wrapped = tn
+    }
+    wrapped
+}
+
 fn parse_coalesce_expr(
     inout st: ParserState,
     in tokens: token.TokenPool,
@@ -2364,10 +2496,20 @@ fn parse_bin_expr(
     var cur_family: u8 = PREC_NONE
 
     loop {
-        if stmt_terminated_by_newline(st, tokens) {
+        var op = peek(st, tokens, 0u32)
+        if stmt_terminated_by_newline(st, tokens) and (op != token.TOK_PIPE_GT) {
             break
         }
-        var op = peek(st, tokens, 0u32)
+        if op == token.TOK_PIPE_GT {
+            let pinfo = bin_op_info(op)
+            if pinfo.prec < min_prec {
+                break
+            }
+            let _ = advance(inout st, tokens)
+            lhs = parse_pipe_rhs(inout st, tokens, sm, inout strings, inout pool, inout diags, lhs)
+            cur_family = PREC_PIPE
+            continue
+        }
         if (op == token.TOK_AMP) and check_next(st, tokens, token.TOK_AMP) and tokens_are_adjacent(st, tokens) {
             if min_prec > 1u8 {
                 break
@@ -2548,6 +2690,13 @@ fn parse_unary_expr(
     parse_postfix(inout st, tokens, sm, inout strings, inout pool, inout diags, disallow_leading_block)
 }
 
+@flat
+struct PostfixResult {
+    expr: u32,
+    is_paren_base: bool,
+    trailing_try_count: u32,
+}
+
 fn parse_postfix(
     inout st: ParserState,
     in tokens: token.TokenPool,
@@ -2557,7 +2706,62 @@ fn parse_postfix(
     inout diags: diag.DiagBag,
     disallow_leading_block: bool,
 ) -> u32 needs Alloc {
+    parse_postfix_ex(inout st, tokens, sm, inout strings, inout pool, inout diags, disallow_leading_block, false).expr
+}
+
+fn sanitize_inner_pipe_placeholder(
+    inout inner_ph_call: u32,
+    inout pool: ast.AstPool,
+    inout diags: diag.DiagBag,
+) needs Alloc {
+    if inner_ph_call == ast.INVALID_NODE {
+        return
+    }
+    let as_start = pool.a[usize.from(inner_ph_call)]
+    let as_count = pool.b[usize.from(inner_ph_call)]
+    for pi in 0u32..as_count {
+        let arg_node = pool.lists[usize.from(as_start + pi)]
+        if arg_node != ast.INVALID_NODE and (pool.flags[usize.from(arg_node)] & ast.FLAG_REST) != 0u32 {
+            let asp = ast.span_of(pool, arg_node)
+            diag.error(
+                inout diags,
+                "E_PARSE_PIPE_PLACEHOLDER_POS",
+                asp,
+                "pipe placeholder '_' is only allowed in the final call of a pipe stage",
+            )
+            let err_n = ast.add(
+                inout pool,
+                ast.NODE_ERROR,
+                asp,
+                intern.INVALID_SYM,
+                0u32,
+                0u32,
+                0u32,
+                0u32,
+                0u32,
+            )
+            pool.a[usize.from(arg_node)] = err_n
+            pool.flags[usize.from(arg_node)] = pool.flags[usize.from(arg_node)] & (~ast.FLAG_REST)
+        }
+    }
+    inner_ph_call = ast.INVALID_NODE
+}
+
+fn parse_postfix_ex(
+    inout st: ParserState,
+    in tokens: token.TokenPool,
+    in sm: source.SourceMap,
+    inout strings: intern.StringInterner,
+    inout pool: ast.AstPool,
+    inout diags: diag.DiagBag,
+    disallow_leading_block: bool,
+    allow_pipe_placeholder: bool,
+) -> PostfixResult needs Alloc {
+    let started_with_paren = check(st, tokens, token.TOK_LPAREN)
     var expr = parse_primary(inout st, tokens, sm, inout strings, inout pool, inout diags, disallow_leading_block)
+    var is_paren_base = started_with_paren
+    var trailing_try_count: u32 = 0u32
+    var inner_ph_call = ast.INVALID_NODE
 
     loop {
         if stmt_terminated_by_newline(st, tokens) {
@@ -2565,6 +2769,7 @@ fn parse_postfix(
         }
         if check(st, tokens, token.TOK_DOT) {
             if check_next(st, tokens, token.TOK_IDENT) {
+                sanitize_inner_pipe_placeholder(inout inner_ph_call, inout pool, inout diags)
                 let _ = advance(inout st, tokens)
                 let ftok = advance(inout st, tokens)
                 let field = tokens.syms[usize.from(ftok)]
@@ -2580,9 +2785,12 @@ fn parse_postfix(
                     0u32,
                     0u32,
                 )
+                is_paren_base = false
+                trailing_try_count = 0u32
                 continue
             }
             if check_next(st, tokens, token.TOK_INT_LIT) {
+                sanitize_inner_pipe_placeholder(inout inner_ph_call, inout pool, inout diags)
                 let _ = advance(inout st, tokens)
                 let itok = advance(inout st, tokens)
                 let idx_sym = tokens.syms[usize.from(itok)]
@@ -2598,6 +2806,8 @@ fn parse_postfix(
                     0u32,
                     0u32,
                 )
+                is_paren_base = false
+                trailing_try_count = 0u32
                 continue
             }
             if check_next(st, tokens, token.TOK_FLOAT_LIT) {
@@ -2606,6 +2816,7 @@ fn parse_postfix(
                 let flt_str = String.as_str(flt_copy)
                 let dot = find_simple_decimal_dot(flt_str)
                 if dot > 0usize {
+                    sanitize_inner_pipe_placeholder(inout inner_ph_call, inout pool, inout diags)
                     let _ = advance(inout st, tokens)
                     let ftok = advance(inout st, tokens)
                     let fspan = token.span_of(tokens, ftok)
@@ -2643,10 +2854,13 @@ fn parse_postfix(
                         0u32,
                         0u32,
                     )
+                    is_paren_base = false
+                    trailing_try_count = 0u32
                     continue
                 }
             }
             if check_next(st, tokens, token.TOK_LBRACKET) {
+                sanitize_inner_pipe_placeholder(inout inner_ph_call, inout pool, inout diags)
                 let _ = advance(inout st, tokens)
                 let _ = advance(inout st, tokens)
                 st.group_depth = st.group_depth + 1u32
@@ -2678,9 +2892,12 @@ fn parse_postfix(
                     expr,
                     0u32,
                 )
+                is_paren_base = false
+                trailing_try_count = 0u32
                 continue
             }
             if check_next(st, tokens, token.TOK_LBRACE) {
+                sanitize_inner_pipe_placeholder(inout inner_ph_call, inout pool, inout diags)
                 let _ = advance(inout st, tokens)
                 let _ = advance(inout st, tokens)
                 st.group_depth = st.group_depth + 1u32
@@ -2740,11 +2957,14 @@ fn parse_postfix(
                     expr,
                     0u32,
                 )
+                is_paren_base = false
+                trailing_try_count = 0u32
                 continue
             }
             break
         }
         if match_tok(inout st, tokens, token.TOK_LBRACKET) {
+            sanitize_inner_pipe_placeholder(inout inner_ph_call, inout pool, inout diags)
             st.group_depth = st.group_depth + 1u32
             let idx = parse_expr(inout st, tokens, sm, inout strings, inout pool, inout diags, false)
             st.group_depth = st.group_depth - 1u32
@@ -2761,11 +2981,15 @@ fn parse_postfix(
                 0u32,
                 0u32,
             )
+            is_paren_base = false
+            trailing_try_count = 0u32
             continue
         }
         if match_tok(inout st, tokens, token.TOK_LPAREN) {
+            sanitize_inner_pipe_placeholder(inout inner_ph_call, inout pool, inout diags)
             st.group_depth = st.group_depth + 1u32
             var args = Vec.[u32].new()
+            var this_call_ph = false
             loop {
                 if check(st, tokens, token.TOK_RPAREN) or at_eof(st, tokens) {
                     break
@@ -2777,19 +3001,48 @@ fn parse_postfix(
                 } else if match_tok(inout st, tokens, token.TOK_KW_INOUT) {
                     af = af | ast.FLAG_INOUT
                 }
-                let val = parse_expr(inout st, tokens, sm, inout strings, inout pool, inout diags, false)
-                let arg_node = ast.add(
-                    inout pool,
-                    ast.NODE_CALL_ARG,
-                    source.span_merge(a_start, prev_span(st, tokens)),
-                    intern.INVALID_SYM,
-                    af,
-                    val,
-                    0u32,
-                    0u32,
-                    0u32,
-                )
-                Vec.push(inout args, arg_node)
+                if allow_pipe_placeholder and check(st, tokens, token.TOK_UNDERSCORE) and
+                    (check_next(st, tokens, token.TOK_COMMA) or check_next(st, tokens, token.TOK_RPAREN)) {
+                    let u_span = cur_span(st, tokens)
+                    let _ = advance(inout st, tokens)
+                    if (af & ast.FLAG_INOUT) != 0u32 {
+                        diag.error_with_hint(
+                            inout diags,
+                            "E_PARSE_PIPE_INOUT_PLACEHOLDER",
+                            source.span_merge(a_start, u_span),
+                            "cannot pass pipe placeholder '_' as 'inout'",
+                            "call the function directly with explicit inout",
+                        )
+                        af = af & (~ast.FLAG_INOUT)
+                    }
+                    let arg_node = ast.add(
+                        inout pool,
+                        ast.NODE_CALL_ARG,
+                        source.span_merge(a_start, u_span),
+                        intern.INVALID_SYM,
+                        af | ast.FLAG_REST,
+                        ast.INVALID_NODE,
+                        0u32,
+                        0u32,
+                        0u32,
+                    )
+                    Vec.push(inout args, arg_node)
+                    this_call_ph = true
+                } else {
+                    let val = parse_expr(inout st, tokens, sm, inout strings, inout pool, inout diags, false)
+                    let arg_node = ast.add(
+                        inout pool,
+                        ast.NODE_CALL_ARG,
+                        source.span_merge(a_start, prev_span(st, tokens)),
+                        intern.INVALID_SYM,
+                        af,
+                        val,
+                        0u32,
+                        0u32,
+                        0u32,
+                    )
+                    Vec.push(inout args, arg_node)
+                }
                 if !match_tok(inout st, tokens, token.TOK_COMMA) {
                     break
                 }
@@ -2809,6 +3062,11 @@ fn parse_postfix(
                 expr,
                 0u32,
             )
+            if this_call_ph {
+                inner_ph_call = expr
+            }
+            is_paren_base = false
+            trailing_try_count = 0u32
             continue
         }
         if match_tok(inout st, tokens, token.TOK_QUESTION) {
@@ -2824,12 +3082,13 @@ fn parse_postfix(
                 0u32,
                 0u32,
             )
+            trailing_try_count = trailing_try_count + 1u32
             continue
         }
         break
     }
 
-    expr
+    PostfixResult.{ expr: expr, is_paren_base: is_paren_base, trailing_try_count: trailing_try_count }
 }
 
 fn parse_primary(
@@ -3122,6 +3381,41 @@ fn parse_pattern(
     inout pool: ast.AstPool,
     inout diags: diag.DiagBag,
 ) -> u32 needs Alloc {
+    let first = parse_pattern_atom(inout st, tokens, sm, inout strings, inout pool, inout diags)
+    if !check(st, tokens, token.TOK_PIPE) {
+        return first
+    }
+    var alts = Vec.[u32].new()
+    Vec.push(inout alts, first)
+    loop {
+        if !match_tok(inout st, tokens, token.TOK_PIPE) {
+            break
+        }
+        Vec.push(inout alts, parse_pattern_atom(inout st, tokens, sm, inout strings, inout pool, inout diags))
+    }
+    let list = ast.add_list(inout pool, Vec.as_slice(alts))
+    let or_sp = source.span_merge(ast.span_of(pool, first), prev_span(st, tokens))
+    ast.add(
+        inout pool,
+        ast.NODE_PATTERN_OR,
+        or_sp,
+        intern.INVALID_SYM,
+        0u32,
+        list.start,
+        list.count,
+        0u32,
+        0u32,
+    )
+}
+
+fn parse_pattern_atom(
+    inout st: ParserState,
+    in tokens: token.TokenPool,
+    in sm: source.SourceMap,
+    inout strings: intern.StringInterner,
+    inout pool: ast.AstPool,
+    inout diags: diag.DiagBag,
+) -> u32 needs Alloc {
     let start = cur_span(st, tokens)
     if match_tok(inout st, tokens, token.TOK_UNDERSCORE) {
         return ast.add(inout pool, ast.NODE_PATTERN_WILD, start, intern.INVALID_SYM, 0u32, 0u32, 0u32, 0u32, 0u32)
@@ -3223,6 +3517,61 @@ fn parse_pattern(
     }
     if check(st, tokens, token.TOK_IDENT) {
         let p = parse_qualified_path(inout st, tokens, inout strings, inout diags)
+        if match_tok(inout st, tokens, token.TOK_LBRACE) {
+            st.group_depth = st.group_depth + 1u32
+            var sf: u32 = 0u32
+            var fields = Vec.[u32].new()
+            loop {
+                if check(st, tokens, token.TOK_RBRACE) or at_eof(st, tokens) {
+                    break
+                }
+                if match_tok(inout st, tokens, token.TOK_DOT_DOT) {
+                    sf = sf | ast.FLAG_REST
+                    let _ = match_tok(inout st, tokens, token.TOK_COMMA)
+                    break
+                }
+                let f_start = cur_span(st, tokens)
+                let f_name = expect_ident(inout st, tokens, inout diags, "as struct pattern field name")
+                if f_name == intern.INVALID_SYM {
+                    break
+                }
+                var sub_pat: u32 = ast.INVALID_NODE
+                if match_tok(inout st, tokens, token.TOK_COLON) {
+                    sub_pat = parse_pattern(inout st, tokens, sm, inout strings, inout pool, inout diags)
+                } else {
+                    sub_pat = ast.add(inout pool, ast.NODE_PATTERN_PATH, f_start, f_name, 0u32, 0u32, 0u32, 0u32, 0u32)
+                }
+                let pf = ast.add(
+                    inout pool,
+                    ast.NODE_PATTERN_FIELD,
+                    source.span_merge(f_start, prev_span(st, tokens)),
+                    f_name,
+                    0u32,
+                    sub_pat,
+                    0u32,
+                    0u32,
+                    0u32,
+                )
+                Vec.push(inout fields, pf)
+                if !match_tok(inout st, tokens, token.TOK_COMMA) {
+                    break
+                }
+            }
+            st.group_depth = st.group_depth - 1u32
+            let _ = expect_tok(inout st, tokens, inout diags, token.TOK_RBRACE, "closing struct pattern")
+            let flist = ast.add_list(inout pool, Vec.as_slice(fields))
+            return ast.add(
+                inout pool,
+                ast.NODE_PATTERN_STRUCT,
+                source.span_merge(p.span, prev_span(st, tokens)),
+                p.sym,
+                sf,
+                flist.start,
+                flist.count,
+                0u32,
+                0u32,
+            )
+        }
         var subs = Vec.[u32].new()
         if match_tok(inout st, tokens, token.TOK_LPAREN) {
             st.group_depth = st.group_depth + 1u32

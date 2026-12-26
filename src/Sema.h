@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <limits>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace Stria {
@@ -372,6 +373,7 @@ struct FnDeclInfo
     uint32_t overlayWrapperIdx = 0;
     bool isKernel = false;
     uint32_t kernelIdx = 0;
+    bool isTailCall = false;
     std::string externSymbol;
     std::string externLinkLib;
 };
@@ -633,6 +635,7 @@ struct SemaResult
     TypeId cppErrorType = kErrorType;
     std::vector<uint32_t> coercedFnValues; // Unique fnIdx values coerced to FnType.
     std::unordered_map<NodeId, TypeId> fallibleErrTypes; // Error type produced by a fallible CallExpr.
+    std::unordered_set<NodeId> tailCallNodes; // Verified self-tail-call CallExpr nodes inside @tailcall functions.
     bool usesAtomics = false;
     bool usesConcurrency = false;
     bool usesSyscall = false;

@@ -815,6 +815,25 @@ private:
                     bindPattern(region, ep, elemVal);
                 }
             }
+            return;
+        }
+        if (pk == NodeKind::PatternStruct) {
+            const uint32_t s = m_ast.a[pat];
+            const uint32_t c = m_ast.b[pat];
+            const TypeId stTy = m_graph.nodeTypes[val];
+            if (m_sema.types.kindOf(stTy) == TypeKind::Struct) {
+                const auto& fields = m_sema.types.structInfo(stTy).fields;
+                for (uint32_t i = 0; i < c; ++i) {
+                    const NodeId fp = listItem(s, i);
+                    const uint32_t fidx = m_sema.nodeTargets[fp];
+                    if (fidx < fields.size()) {
+                        const RvsdgNodeId fval =
+                            m_graph.addNode(region, RvsdgOp::FieldProj, fields[fidx].type, m_ast.spans[fp], fp, {val},
+                                            0, fidx, 0, kRvsdgFlagPure);
+                        bindPattern(region, m_ast.a[fp], fval);
+                    }
+                }
+            }
         }
     }
 

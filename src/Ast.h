@@ -116,6 +116,9 @@ enum class NodeKind : uint16_t {
     PatternDotVariant,
     PatternPath,
     PatternTuple,
+    PatternStruct,
+    PatternField,
+    PatternOr,
 };
 
 // Node flag bits (context-specific per NodeKind).
@@ -140,6 +143,7 @@ inline constexpr uint32_t kFlagCpp = 1U << 17U;
 inline constexpr uint32_t kFlagSlice = 1U << 18U;
 inline constexpr uint32_t kFlagNeg = 1U << 19U;
 inline constexpr uint32_t kFlagTypeArgMut = 1U << 20U;
+inline constexpr uint32_t kFlagRest = 1U << 21U;
 
 // Flat Structure-of-Arrays AST pool (NodeId 0 = invalid sentinel).
 struct AstPool

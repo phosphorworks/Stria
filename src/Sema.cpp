@@ -760,24 +760,26 @@ public:
                     }
                     const bool hasExtern = hasAttr(decl, "extern");
                     const bool hasKernel = hasAttr(decl, "kernel");
-                    if (hasGenParams(decl)) {
+                    const bool hasPoly = fnDeclHasPolyEffects(decl);
+                    if (hasGenParams(decl) || hasPoly) {
                         if (hasExtern) {
                             m_diags.error("E_SEMA_EXTERN_INVALID", m_ast.spans[decl],
                                           "'@extern(\"C\")' function '" + std::string(m_strings.view(name))
-                                              + "' cannot have generic parameters");
+                                              + "' cannot have generic parameters or polymorphic effects");
                             break;
                         }
                         if (hasKernel) {
                             m_diags.error("E_SEMA_KERNEL_INVALID", m_ast.spans[decl],
                                           "'@kernel' function '" + std::string(m_strings.view(name))
-                                              + "' cannot have generic parameters");
+                                              + "' cannot have generic parameters or polymorphic effects");
                             break;
                         }
                         if (modId == m_entryMod && m_strings.view(name) == "main") {
                             m_diags.error("E_SEMA_MAIN_SIGNATURE", m_ast.spans[decl],
-                                          "'main' cannot have generic parameters");
+                                          "'main' cannot have generic parameters or polymorphic effects");
                         }
                         GenericTemplate tmpl = extractGenericTemplate(decl, modId, (m_ast.flags[decl] & kFlagPub) != 0);
+                        tmpl.hasPolyEffects = hasPoly;
                         curMod().genericFns[name] = std::move(tmpl);
                         break;
                     }
@@ -787,6 +789,7 @@ public:
                     fn.moduleId = modId;
                     fn.isPub = (m_ast.flags[decl] & kFlagPub) != 0;
                     fn.hasBody = m_ast.d[decl] != kInvalidNode;
+                    fn.isTailCall = validateTailCallAttr(decl, hasExtern, hasKernel, fn.hasBody);
                     fn.returnType = (m_ast.c[decl] != kInvalidNode) ? resolveType(m_ast.c[decl]) : kUnitType;
 
                     const uint32_t s = m_ast.a[decl];
@@ -1095,12 +1098,14 @@ public:
             const uint32_t prevMod = m_curMod;
             const uint32_t prevDepth = m_instDepth;
             const TypeId prevSelf = m_selfType;
+            const bool prevPolyFails = m_inPolyFailsFn;
             auto prevTypes = std::move(m_typeParamSubst);
             auto prevConsts = std::move(m_constParamSubst);
             auto prevBounds = std::move(m_curGenParamBounds);
             m_curMod = item.moduleId;
             m_instDepth = item.depth;
             m_selfType = item.selfType;
+            m_inPolyFailsFn = item.hasPolyFails;
             m_typeParamSubst = item.typeSubst;
             m_constParamSubst = item.constSubst;
             m_curGenParamBounds = item.paramTraitBounds;
@@ -1108,6 +1113,7 @@ public:
             m_curMod = prevMod;
             m_instDepth = prevDepth;
             m_selfType = prevSelf;
+            m_inPolyFailsFn = prevPolyFails;
             m_typeParamSubst = std::move(prevTypes);
             m_constParamSubst = std::move(prevConsts);
             m_curGenParamBounds = std::move(prevBounds);
@@ -1135,12 +1141,38 @@ private:
         Span span{};
     };
 
+    struct PolyEffectArg
+    {
+        std::vector<CapId> needsCaps;
+        TypeId errorType = kErrorType;
+        bool operator<(const PolyEffectArg& o) const
+        {
+            if (needsCaps != o.needsCaps) {
+                return needsCaps < o.needsCaps;
+            }
+            return errorType < o.errorType;
+        }
+        bool operator!=(const PolyEffectArg& o) const
+        {
+            return needsCaps != o.needsCaps || errorType != o.errorType;
+        }
+    };
+
+    struct PartialFnHint
+    {
+        FnTypeInfo info;
+        bool polyNeeds = false;
+        bool polyFails = false;
+        bool inferKind = false;
+    };
+
     struct GenericTemplate
     {
         NodeId declNode = kInvalidNode;
         uint32_t moduleId = 0;
         bool isPub = false;
         bool isImplMethod = false;
+        bool hasPolyEffects = false;
         NodeId selfTypeNode = kInvalidNode;
         uint32_t implParamCount = 0;
         std::vector<GenParamInfo> params;
@@ -1151,6 +1183,7 @@ private:
         NodeId declNode = kInvalidNode;
         std::vector<TypeId> typeArgs;
         std::vector<uint64_t> constArgs;
+        std::vector<PolyEffectArg> effectArgs;
         bool operator<(const InstKey& o) const
         {
             if (declNode != o.declNode) {
@@ -1159,7 +1192,10 @@ private:
             if (typeArgs != o.typeArgs) {
                 return typeArgs < o.typeArgs;
             }
-            return constArgs < o.constArgs;
+            if (constArgs != o.constArgs) {
+                return constArgs < o.constArgs;
+            }
+            return effectArgs < o.effectArgs;
         }
     };
 
@@ -1172,6 +1208,7 @@ private:
         std::unordered_map<SymId, TypeId> typeSubst;
         std::unordered_map<SymId, uint64_t> constSubst;
         std::unordered_map<SymId, std::vector<TraitId>> paramTraitBounds;
+        bool hasPolyFails = false;
     };
 
     struct TypePattern
@@ -1531,7 +1568,109 @@ private:
         m_diags.error("E_SEMA_UNKNOWN_CAP", sp, "unknown capability or capset '" + std::string(path) + "'");
     }
 
-    void resolveFnEffects(NodeId decl, std::vector<CapId>& needsOut, std::vector<TypeId>& failsOut, TypeId& errTypeOut)
+    bool nodeHasRestNeeds(NodeId decl) const
+    {
+        if (decl == kInvalidNode) {
+            return false;
+        }
+        const uint32_t s = m_ast.a[decl];
+        const uint32_t c = m_ast.b[decl];
+        for (uint32_t i = 0; i < c; ++i) {
+            const NodeId item = listItem(s, i);
+            if (item != kInvalidNode && m_ast.kinds[item] == NodeKind::NeedsItem
+                && (m_ast.flags[item] & kFlagRest) != 0) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    bool nodeHasRestFails(NodeId decl) const
+    {
+        if (decl == kInvalidNode) {
+            return false;
+        }
+        const uint32_t s = m_ast.a[decl];
+        const uint32_t c = m_ast.b[decl];
+        for (uint32_t i = 0; i < c; ++i) {
+            const NodeId item = listItem(s, i);
+            if (item != kInvalidNode && m_ast.kinds[item] == NodeKind::FailsItem
+                && (m_ast.flags[item] & kFlagRest) != 0) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    bool fnDeclHasPolyEffects(NodeId decl) const
+    {
+        if (decl == kInvalidNode) {
+            return false;
+        }
+        if (nodeHasRestNeeds(decl) || nodeHasRestFails(decl)) {
+            return true;
+        }
+        const uint32_t s = m_ast.a[decl];
+        const uint32_t c = m_ast.b[decl];
+        for (uint32_t i = 0; i < c; ++i) {
+            const NodeId item = listItem(s, i);
+            if (item != kInvalidNode && m_ast.kinds[item] == NodeKind::Param) {
+                const NodeId pty = m_ast.a[item];
+                if (pty != kInvalidNode && m_ast.kinds[pty] == NodeKind::TypeFn
+                    && (nodeHasRestNeeds(pty) || nodeHasRestFails(pty))) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    bool validateTailCallAttr(NodeId decl, bool hasExtern, bool hasKernel, bool hasBody)
+    {
+        const uint32_t s = m_ast.a[decl];
+        const uint32_t c = m_ast.b[decl];
+        NodeId tcAttr = kInvalidNode;
+        for (uint32_t i = 0; i < c; ++i) {
+            const NodeId item = listItem(s, i);
+            if (item != kInvalidNode && m_ast.kinds[item] == NodeKind::Attr
+                && m_strings.view(m_ast.names[item]) == "tailcall") {
+                tcAttr = item;
+                break;
+            }
+        }
+        if (tcAttr == kInvalidNode) {
+            return false;
+        }
+        if (m_ast.b[tcAttr] != 0) {
+            m_diags.error("E_SEMA_TAILCALL_INVALID", m_ast.spans[tcAttr], "'@tailcall' takes no arguments");
+        }
+        if (hasExtern || hasKernel || !hasBody) {
+            m_diags.error("E_SEMA_TAILCALL_INVALID", m_ast.spans[tcAttr],
+                          "'@tailcall' requires a normal Stria function with a body");
+            return false;
+        }
+        return true;
+    }
+
+    void appendFlattenedErrorType(TypeId et, std::vector<TypeId>& failsOut) const
+    {
+        if (et == kErrorType || et == kNeverType) {
+            return;
+        }
+        if (m_out.types.kindOf(et) == TypeKind::ErrorUnion) {
+            for (TypeId v : m_out.types.errorUnionInfo(et).variants) {
+                if (v != kErrorType && v != kNeverType) {
+                    failsOut.push_back(v);
+                }
+            }
+        } else {
+            failsOut.push_back(et);
+        }
+    }
+
+    void resolveFnEffects(NodeId decl, std::vector<CapId>& needsOut, std::vector<TypeId>& failsOut, TypeId& errTypeOut,
+                          bool allowPoly = false, const std::vector<PolyEffectArg>* polyEffects = nullptr,
+                          const PolyEffectArg* singlePolyEffect = nullptr)
     {
         needsOut.clear();
         failsOut.clear();
@@ -1544,20 +1683,52 @@ private:
                 continue;
             }
             if (m_ast.kinds[item] == NodeKind::NeedsItem) {
-                resolveNeedsPath(m_strings.view(m_ast.names[item]), m_ast.spans[item], needsOut);
+                if ((m_ast.flags[item] & kFlagRest) != 0) {
+                    if (!allowPoly) {
+                        m_diags.error("E_SEMA_POLY_EFFECT_INVALID", m_ast.spans[item],
+                                      "'needs ..' is only allowed on effect-polymorphic functions and their closure "
+                                      "parameters");
+                    } else if (singlePolyEffect != nullptr) {
+                        for (CapId cid : singlePolyEffect->needsCaps) {
+                            needsOut.push_back(cid);
+                        }
+                    } else if (polyEffects != nullptr) {
+                        for (const auto& pe : *polyEffects) {
+                            for (CapId cid : pe.needsCaps) {
+                                needsOut.push_back(cid);
+                            }
+                        }
+                    }
+                } else {
+                    resolveNeedsPath(m_strings.view(m_ast.names[item]), m_ast.spans[item], needsOut);
+                }
             } else if (m_ast.kinds[item] == NodeKind::FailsItem) {
-                const TypeId et = resolveType(m_ast.a[item]);
-                if (et != kErrorType) {
-                    if (containsNonEscapingView(et)) {
-                        m_diags.error("E_SEMA_VIEW_ESCAPE", m_ast.spans[item],
-                                      "error type '" + m_out.types.format(et, m_strings)
-                                          + "' cannot contain a non-escaping closure or CStr view");
-                    } else if (!m_out.types.isAffine(et)) {
-                        m_diags.error("E_SEMA_INVALID_ERROR_TYPE", m_ast.spans[item],
-                                      "error type '" + m_out.types.format(et, m_strings)
-                                          + "' must satisfy 'Affine' (non-view, non-linear)");
-                    } else {
-                        failsOut.push_back(et);
+                if ((m_ast.flags[item] & kFlagRest) != 0) {
+                    if (!allowPoly) {
+                        m_diags.error("E_SEMA_POLY_EFFECT_INVALID", m_ast.spans[item],
+                                      "'fails ..' is only allowed on effect-polymorphic functions and their closure "
+                                      "parameters");
+                    } else if (singlePolyEffect != nullptr) {
+                        appendFlattenedErrorType(singlePolyEffect->errorType, failsOut);
+                    } else if (polyEffects != nullptr) {
+                        for (const auto& pe : *polyEffects) {
+                            appendFlattenedErrorType(pe.errorType, failsOut);
+                        }
+                    }
+                } else {
+                    const TypeId et = resolveType(m_ast.a[item]);
+                    if (et != kErrorType) {
+                        if (containsNonEscapingView(et)) {
+                            m_diags.error("E_SEMA_VIEW_ESCAPE", m_ast.spans[item],
+                                          "error type '" + m_out.types.format(et, m_strings)
+                                              + "' cannot contain a non-escaping closure or CStr view");
+                        } else if (!m_out.types.isAffine(et)) {
+                            m_diags.error("E_SEMA_INVALID_ERROR_TYPE", m_ast.spans[item],
+                                          "error type '" + m_out.types.format(et, m_strings)
+                                              + "' must satisfy 'Affine' (non-view, non-linear)");
+                        } else {
+                            failsOut.push_back(et);
+                        }
                     }
                 }
             }
@@ -1692,6 +1863,8 @@ private:
         bool hasParPrefix = false;
         TypeId inferredRetType = kErrorType;
         bool hasInferredRet = false;
+        bool inferFails = false;
+        std::vector<TypeId> inferredFailTypes;
         std::unordered_set<CapId> declaredNeedsCaps;
         std::unordered_set<CapId> locallyProvidedCaps;
         std::unordered_map<uint32_t, CaptureMode> captures;
@@ -1733,6 +1906,10 @@ private:
     std::unordered_map<uint32_t, std::vector<LambdaCapture>> m_localClosureCaptures;
     bool m_suppressIdentCaptureAndPinCheck = false;
     bool m_suppressIdentReadTrack = false;
+    bool m_inPolyFailsFn = false;
+    std::unordered_set<uint32_t> m_polyFailsParamLocals;
+    std::unordered_set<NodeId> m_polyInfallibleCalls;
+    const PolyEffectArg* m_activeParamPolyEffect = nullptr;
     std::unordered_set<uint32_t> m_coercedFnSet;
     std::unordered_set<CapId> m_activeCaps;
     std::vector<TypeId> m_curFailTypes;
@@ -2028,9 +2205,14 @@ private:
             break;
         case NodeKind::PatternDotVariant:
         case NodeKind::PatternTuple:
+        case NodeKind::PatternStruct:
+        case NodeKind::PatternOr:
             for (uint32_t i = 0; i < m_ast.b[pat]; ++i) {
                 propagatePatternClosureDepth(listItem(m_ast.a[pat], i), depth);
             }
+            break;
+        case NodeKind::PatternField:
+            propagatePatternClosureDepth(m_ast.a[pat], depth);
             break;
         default:
             break;
@@ -2799,9 +2981,14 @@ private:
             break;
         case NodeKind::PatternDotVariant:
         case NodeKind::PatternTuple:
+        case NodeKind::PatternStruct:
+        case NodeKind::PatternOr:
             for (uint32_t i = 0; i < m_ast.b[pat]; ++i) {
                 propagatePatternBorrowOrigins(listItem(m_ast.a[pat], i), origins);
             }
+            break;
+        case NodeKind::PatternField:
+            propagatePatternBorrowOrigins(m_ast.a[pat], origins);
             break;
         default:
             break;
@@ -3182,9 +3369,14 @@ private:
             break;
         case NodeKind::PatternDotVariant:
         case NodeKind::PatternTuple:
+        case NodeKind::PatternStruct:
+        case NodeKind::PatternOr:
             for (uint32_t i = 0; i < m_ast.b[pat]; ++i) {
                 propagatePatternScratchRegion(listItem(m_ast.a[pat], i), region);
             }
+            break;
+        case NodeKind::PatternField:
+            propagatePatternScratchRegion(m_ast.a[pat], region);
             break;
         default:
             break;
@@ -5251,10 +5443,14 @@ private:
                     out.args.push_back(
                         buildTypePattern(m_ast.a[item], modId, genParams, selfPat, reportErrors, depth + 1));
                 } else if (m_ast.kinds[item] == NodeKind::NeedsItem) {
-                    resolveNeedsPath(m_strings.view(m_ast.names[item]), m_ast.spans[item], out.fnNeedsCaps);
+                    if ((m_ast.flags[item] & kFlagRest) == 0) {
+                        resolveNeedsPath(m_strings.view(m_ast.names[item]), m_ast.spans[item], out.fnNeedsCaps);
+                    }
                 } else if (m_ast.kinds[item] == NodeKind::FailsItem) {
-                    failPats.push_back(
-                        buildTypePattern(m_ast.a[item], modId, genParams, selfPat, reportErrors, depth + 1));
+                    if ((m_ast.flags[item] & kFlagRest) == 0) {
+                        failPats.push_back(
+                            buildTypePattern(m_ast.a[item], modId, genParams, selfPat, reportErrors, depth + 1));
+                    }
                 }
             }
             std::sort(out.fnNeedsCaps.begin(), out.fnNeedsCaps.end());
@@ -5989,12 +6185,13 @@ private:
                         const bool methodIsPub =
                             (entry.traitId != kInvalidTrait) || ((m_ast.flags[item] & kFlagPub) != 0);
                         const bool methodHasGen = hasGenParams(item);
+                        const bool methodHasPoly = fnDeclHasPolyEffects(item);
 
                         ImplMethodEntry me;
                         me.name = mname;
                         me.declNode = item;
                         me.isPub = methodIsPub;
-                        me.isGeneric = entry.isGeneric || methodHasGen;
+                        me.isGeneric = entry.isGeneric || methodHasGen || methodHasPoly;
 
                         if (!me.isGeneric) {
                             const TypeId prevSelf = m_selfType;
@@ -6006,6 +6203,7 @@ private:
                             fn.isPub = methodIsPub;
                             fn.hasBody = m_ast.d[item] != kInvalidNode;
                             fn.isImplMethod = true;
+                            fn.isTailCall = validateTailCallAttr(item, false, false, fn.hasBody);
                             fn.returnType = (m_ast.c[item] != kInvalidNode) ? resolveType(m_ast.c[item]) : kUnitType;
 
                             const uint32_t ps = m_ast.a[item];
@@ -6052,6 +6250,7 @@ private:
                             combined.moduleId = modId;
                             combined.isPub = methodIsPub;
                             combined.isImplMethod = true;
+                            combined.hasPolyEffects = methodHasPoly;
                             combined.selfTypeNode = targetNode;
                             combined.implParamCount = static_cast<uint32_t>(entry.implTmpl.params.size());
                             combined.params = entry.implTmpl.params;
@@ -6302,10 +6501,12 @@ private:
             if (m_ast.kinds[item] == NodeKind::Param) {
                 localScopes.back().insert(m_ast.names[item]);
             } else if (m_ast.kinds[item] == NodeKind::NeedsItem) {
-                std::vector<CapId> resolved;
-                resolveNeedsPath(m_strings.view(m_ast.names[item]), m_ast.spans[item], resolved);
-                for (CapId cid : resolved) {
-                    availCaps.insert(cid);
+                if ((m_ast.flags[item] & kFlagRest) == 0) {
+                    std::vector<CapId> resolved;
+                    resolveNeedsPath(m_strings.view(m_ast.names[item]), m_ast.spans[item], resolved);
+                    for (CapId cid : resolved) {
+                        availCaps.insert(cid);
+                    }
                 }
             } else if (m_ast.kinds[item] == NodeKind::FailsItem) {
                 enclosingHasFails = true;
@@ -6335,9 +6536,14 @@ private:
                 break;
             case NodeKind::PatternDotVariant:
             case NodeKind::PatternTuple:
+            case NodeKind::PatternStruct:
+            case NodeKind::PatternOr:
                 for (uint32_t i = 0; i < m_ast.b[pat]; ++i) {
                     self(self, listItem(m_ast.a[pat], i));
                 }
+                break;
+            case NodeKind::PatternField:
+                self(self, m_ast.a[pat]);
                 break;
             default:
                 break;
@@ -6717,7 +6923,7 @@ private:
                                   const std::vector<uint64_t>& constArgs,
                                   const std::vector<GenericArgDisplay>& displayArgs, Span useSpan)
     {
-        const InstKey key{tmpl.declNode, typeArgs, constArgs};
+        const InstKey key{tmpl.declNode, typeArgs, constArgs, {}};
         if (m_resolvingGenericAliases.contains(key)) {
             m_diags.error("E_SEMA_CYCLIC_TYPE", useSpan,
                           "cyclic generic type alias '" + std::string(m_strings.view(m_ast.names[tmpl.declNode]))
@@ -6889,9 +7095,10 @@ private:
     }
 
     uint32_t instantiateGenericFn(const GenericTemplate& tmpl, const std::vector<TypeId>& typeArgs,
-                                  const std::vector<uint64_t>& constArgs, Span useSpan)
+                                  const std::vector<uint64_t>& constArgs, Span useSpan,
+                                  const std::vector<PolyEffectArg>& effectArgs = {})
     {
-        const InstKey key{tmpl.declNode, typeArgs, constArgs};
+        const InstKey key{tmpl.declNode, typeArgs, constArgs, effectArgs};
         if (const auto it = m_genericFnInsts.find(key); it != m_genericFnInsts.end()) {
             return it->second;
         }
@@ -6959,6 +7166,7 @@ private:
         fn.hasBody = m_ast.d[clonedDecl] != kInvalidNode;
         fn.isGenericInst = true;
         fn.isImplMethod = tmpl.isImplMethod;
+        fn.isTailCall = validateTailCallAttr(clonedDecl, false, false, fn.hasBody);
         fn.returnType = (m_ast.c[clonedDecl] != kInvalidNode) ? resolveType(m_ast.c[clonedDecl]) : kUnitType;
         if (fn.returnType != kErrorType && containsNonEscapingView(fn.returnType)) {
             m_diags.error("E_SEMA_VIEW_ESCAPE", useSpan,
@@ -6969,6 +7177,8 @@ private:
 
         const uint32_t s = m_ast.a[clonedDecl];
         const uint32_t c = m_ast.b[clonedDecl];
+        size_t polyEffIdx = 0;
+        bool hasAnyPolyFails = nodeHasRestFails(clonedDecl);
         for (uint32_t i = 0; i < c; ++i) {
             const NodeId item = listItem(s, i);
             if (m_ast.kinds[item] != NodeKind::Param) {
@@ -6976,7 +7186,20 @@ private:
             }
             FnParamInfo pi;
             pi.name = m_ast.names[item];
-            pi.type = resolveType(m_ast.a[item]);
+            const NodeId pTyNode = m_ast.a[item];
+            const bool paramIsPolyFn = (pTyNode != kInvalidNode && m_ast.kinds[pTyNode] == NodeKind::TypeFn
+                                        && (nodeHasRestNeeds(pTyNode) || nodeHasRestFails(pTyNode)));
+            if (paramIsPolyFn && nodeHasRestFails(pTyNode)) {
+                hasAnyPolyFails = true;
+            }
+            const PolyEffectArg* prevParamPoly = m_activeParamPolyEffect;
+            const PolyEffectArg emptyPoly{};
+            if (paramIsPolyFn) {
+                m_activeParamPolyEffect = (polyEffIdx < effectArgs.size()) ? &effectArgs[polyEffIdx] : &emptyPoly;
+                ++polyEffIdx;
+            }
+            pi.type = resolveType(pTyNode);
+            m_activeParamPolyEffect = prevParamPoly;
             const uint32_t pf = m_ast.flags[item];
             if ((pf & kFlagInout) != 0) {
                 pi.mode = ParamMode::Inout;
@@ -6995,7 +7218,7 @@ private:
             setNode(item, pi.type);
             fn.params.push_back(pi);
         }
-        resolveFnEffects(clonedDecl, fn.needsCaps, fn.failTypes, fn.errorType);
+        resolveFnEffects(clonedDecl, fn.needsCaps, fn.failTypes, fn.errorType, /*allowPoly=*/true, &effectArgs);
 
         --m_instDepth;
         m_curMod = prevMod;
@@ -7011,7 +7234,7 @@ private:
         if (m_out.fns[fnIdx].hasBody) {
             m_pendingGenericFnBodies.push_back(PendingGenericFn{fnIdx, tmpl.moduleId, m_instDepth + 1, resolvedSelf,
                                                                 std::move(newTypeSubst), std::move(newConstSubst),
-                                                                std::move(newParamTraitBounds)});
+                                                                std::move(newParamTraitBounds), hasAnyPolyFails});
         }
         return fnIdx;
     }
@@ -9214,7 +9437,8 @@ private:
                                   + m_out.types.format(info.retType, m_strings) + "'");
             }
             std::vector<TypeId> failTypes;
-            resolveFnEffects(node, info.needsCaps, failTypes, info.errorType);
+            resolveFnEffects(node, info.needsCaps, failTypes, info.errorType,
+                             /*allowPoly=*/m_activeParamPolyEffect != nullptr, nullptr, m_activeParamPolyEffect);
             const TypeId tid = m_out.types.internFnType(std::move(info));
             setNode(node, tid);
             return tid;
@@ -9232,7 +9456,12 @@ private:
         }
         const bool bothIn =
             (a == ParamMode::In || a == ParamMode::InBorrow) && (b == ParamMode::In || b == ParamMode::InBorrow);
-        return bothIn && isParamPassedByPtr(m_out.types, ty, a) == isParamPassedByPtr(m_out.types, ty, b);
+        if (bothIn && isParamPassedByPtr(m_out.types, ty, a) == isParamPassedByPtr(m_out.types, ty, b)) {
+            return true;
+        }
+        const bool plainInMove = m_out.types.isPlain(ty) && (a == ParamMode::In || a == ParamMode::Move)
+            && (b == ParamMode::In || b == ParamMode::Move);
+        return plainInMove && isParamPassedByPtr(m_out.types, ty, a) == isParamPassedByPtr(m_out.types, ty, b);
     }
 
     bool paramModeListsAbiCompatible(const std::vector<TypeId>& paramTypes, const std::vector<ParamMode>& a,
@@ -9330,6 +9559,8 @@ private:
         m_nodeBorrowOrigins.clear();
         m_localBorrowOrigins.clear();
         m_activePins.clear();
+        m_polyFailsParamLocals.clear();
+        m_polyInfallibleCalls.clear();
         m_checkingWithScratchTarget = false;
         m_activeScratchRegion = 0;
         m_scratchRegionScopeDepth.clear();
@@ -9362,6 +9593,10 @@ private:
             }
             p.localId = lid;
             setNode(item, p.type, TargetKind::Local, lid);
+            const NodeId pTyNode = m_ast.a[item];
+            if (pTyNode != kInvalidNode && m_ast.kinds[pTyNode] == NodeKind::TypeFn && nodeHasRestFails(pTyNode)) {
+                m_polyFailsParamLocals.insert(lid);
+            }
         }
 
         const NodeId body = m_ast.d[decl];
@@ -9370,12 +9605,214 @@ private:
             checkAssignable(m_curReturnType, bodyTy, m_ast.spans[body], "function return");
             checkReturnedValueBorrowsAndScratch(body, bodyTy, m_ast.spans[body], /*isFail=*/false);
         }
+        if (m_out.fns[fnIdx].isTailCall) {
+            verifyTailCallBody(fnIdx, body);
+        }
         popScope(m_ast.spans[body], /*checkNormalExit=*/bodyTy != kNeverType);
         m_curFnIdx = std::numeric_limits<uint32_t>::max();
         m_inKernel = false;
         m_curFailTypes.clear();
         m_curErrorType = kErrorType;
         m_activeCaps.clear();
+    }
+
+    void checkTailCallArgSafety(uint32_t fnIdx, NodeId callNode,
+                                const std::unordered_set<uint32_t>& borrowedParamLocalIds)
+    {
+        const auto& params = m_out.fns[fnIdx].params;
+        const uint32_t argStart = m_ast.a[callNode];
+        const uint32_t argCount = m_ast.b[callNode];
+        const uint32_t n = std::min(argCount, static_cast<uint32_t>(params.size()));
+        for (uint32_t i = 0; i < n; ++i) {
+            const NodeId argNode = listItem(argStart, i);
+            const NodeId argExpr = m_ast.a[argNode];
+            const auto& p = params[i];
+            if (isParamPassedByPtr(m_out.types, p.type, p.mode)) {
+                if (!inspectPlaceMutability(argExpr).isPlace && !isConstPlace(argExpr)) {
+                    m_diags.error("E_SEMA_TAILCALL_LOCAL_BORROW", m_ast.spans[argNode],
+                                  "tail-call argument cannot borrow a temporary value that goes out of scope before "
+                                  "the tail jump");
+                } else {
+                    const uint32_t rl = rootLocalOf(argExpr);
+                    if (rl != 0 && !borrowedParamLocalIds.contains(rl)) {
+                        m_diags.error("E_SEMA_TAILCALL_LOCAL_BORROW", m_ast.spans[argNode],
+                                      "tail-call argument cannot borrow local variable '"
+                                          + std::string(m_strings.view(m_out.locals[rl].name))
+                                          + "' that goes out of scope before the tail jump");
+                    }
+                }
+            }
+            if (containsAnyView(p.type)) {
+                if (const auto boIt = m_nodeBorrowOrigins.find(argExpr); boIt != m_nodeBorrowOrigins.end()) {
+                    for (const auto& bo : boIt->second) {
+                        if (bo.ownerLocalId != 0 && !borrowedParamLocalIds.contains(bo.ownerLocalId)) {
+                            m_diags.error("E_SEMA_TAILCALL_LOCAL_BORROW", m_ast.spans[argNode],
+                                          "tail-call 'view' argument cannot borrow from local variable '"
+                                              + std::string(m_strings.view(m_out.locals[bo.ownerLocalId].name))
+                                              + "' that goes out of scope before the tail jump");
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    void verifyTailCallBody(uint32_t fnIdx, NodeId body)
+    {
+        std::unordered_set<uint32_t> borrowedParamLocalIds;
+        for (const auto& p : m_out.fns[fnIdx].params) {
+            if (p.localId != 0 && (isParamPassedByPtr(m_out.types, p.type, p.mode) || containsAnyView(p.type))) {
+                borrowedParamLocalIds.insert(p.localId);
+            }
+        }
+        const std::string fnName(m_strings.view(m_out.fns[fnIdx].name));
+        bool foundSelfTailCall = false;
+
+        auto walk = [&](auto& self, NodeId n, bool inTailPos, bool inDisallowedCtx) -> void {
+            if (n == kInvalidNode || n >= m_ast.kinds.size()) {
+                return;
+            }
+            switch (m_ast.kinds[n]) {
+            case NodeKind::Block: {
+                const uint32_t s = m_ast.a[n];
+                const uint32_t c = m_ast.b[n];
+                for (uint32_t i = 0; i < c; ++i) {
+                    const NodeId st = listItem(s, i);
+                    const bool isLast = (i + 1 == c);
+                    const bool stTail = isLast && inTailPos
+                        && (m_ast.kinds[st] == NodeKind::ExprStmt || m_ast.kinds[st] == NodeKind::ReturnStmt);
+                    self(self, st, stTail, inDisallowedCtx);
+                }
+                return;
+            }
+            case NodeKind::ExprStmt:
+                self(self, m_ast.a[n], inTailPos, inDisallowedCtx);
+                return;
+            case NodeKind::ReturnStmt:
+                self(self, m_ast.a[n], !inDisallowedCtx, inDisallowedCtx);
+                return;
+            case NodeKind::IfExpr:
+                self(self, m_ast.a[n], false, inDisallowedCtx);
+                self(self, m_ast.b[n], inTailPos, inDisallowedCtx);
+                self(self, m_ast.c[n], inTailPos, inDisallowedCtx);
+                return;
+            case NodeKind::MatchExpr: {
+                self(self, m_ast.c[n], false, inDisallowedCtx);
+                const uint32_t s = m_ast.a[n];
+                const uint32_t c = m_ast.b[n];
+                for (uint32_t i = 0; i < c; ++i) {
+                    const NodeId arm = listItem(s, i);
+                    self(self, m_ast.b[arm], false, inDisallowedCtx);
+                    self(self, m_ast.c[arm], inTailPos, inDisallowedCtx);
+                }
+                return;
+            }
+            case NodeKind::CatchExpr:
+                self(self, m_ast.a[n], false, true);
+                self(self, m_ast.b[n], inTailPos, inDisallowedCtx);
+                return;
+            case NodeKind::TryExpr:
+                self(self, m_ast.a[n], false, true);
+                return;
+            case NodeKind::WithStmt: {
+                const uint32_t s = m_ast.a[n];
+                const uint32_t c = m_ast.b[n];
+                for (uint32_t i = 0; i < c; ++i) {
+                    const NodeId bind = listItem(s, i);
+                    self(self, m_ast.a[bind], false, true);
+                }
+                self(self, m_ast.c[n], false, true);
+                return;
+            }
+            case NodeKind::ScopeStmt:
+                self(self, m_ast.a[n], false, true);
+                return;
+            case NodeKind::WeakStmt:
+                self(self, m_ast.a[n], false, true);
+                self(self, m_ast.b[n], false, true);
+                self(self, m_ast.c[n], false, true);
+                return;
+            case NodeKind::DeferStmt:
+            case NodeKind::ErrDeferStmt:
+                self(self, m_ast.a[n], false, true);
+                return;
+            case NodeKind::LambdaExpr:
+                self(self, m_ast.d[n], false, true);
+                return;
+            case NodeKind::CallExpr: {
+                self(self, m_ast.c[n], false, inDisallowedCtx);
+                const uint32_t s = m_ast.a[n];
+                const uint32_t c = m_ast.b[n];
+                for (uint32_t i = 0; i < c; ++i) {
+                    const NodeId arg = listItem(s, i);
+                    self(self, m_ast.a[arg], false, inDisallowedCtx);
+                }
+                if (m_out.nodeTargetKinds[n] == TargetKind::Fn && m_out.nodeTargets[n] == fnIdx) {
+                    if (!inTailPos || inDisallowedCtx) {
+                        m_diags.error("E_SEMA_TAILCALL_NOT_IN_TAIL_POS", m_ast.spans[n],
+                                      "recursive self-call inside '@tailcall' function '" + fnName
+                                          + "' is not in tail position",
+                                      "move the recursive call to a direct return or tail branch with no surrounding "
+                                      "operation");
+                    } else {
+                        checkTailCallArgSafety(fnIdx, n, borrowedParamLocalIds);
+                        m_out.tailCallNodes.insert(n);
+                        foundSelfTailCall = true;
+                    }
+                }
+                return;
+            }
+            case NodeKind::LetStmt:
+                self(self, m_ast.c[n], false, inDisallowedCtx);
+                return;
+            case NodeKind::VarStmt:
+                self(self, m_ast.b[n], false, inDisallowedCtx);
+                return;
+            case NodeKind::ForStmt:
+                self(self, m_ast.b[n], false, inDisallowedCtx);
+                self(self, m_ast.c[n], false, inDisallowedCtx);
+                return;
+            case NodeKind::LoopExpr:
+            case NodeKind::TrustExpr:
+            case NodeKind::BreakStmt:
+            case NodeKind::UnaryExpr:
+            case NodeKind::MoveExpr:
+            case NodeKind::FailExpr:
+            case NodeKind::FieldExpr:
+            case NodeKind::TupleIndexExpr:
+            case NodeKind::FieldInit:
+                self(self, m_ast.a[n], false, inDisallowedCtx);
+                return;
+            case NodeKind::AssignStmt:
+            case NodeKind::BinaryExpr:
+            case NodeKind::RangeExpr:
+            case NodeKind::CoalesceExpr:
+            case NodeKind::IndexExpr:
+                self(self, m_ast.a[n], false, inDisallowedCtx);
+                self(self, m_ast.b[n], false, inDisallowedCtx);
+                return;
+            case NodeKind::TupleExpr:
+            case NodeKind::ArrayExpr:
+            case NodeKind::RaceExpr:
+            case NodeKind::StructLitExpr: {
+                const uint32_t s = m_ast.a[n];
+                const uint32_t c = m_ast.b[n];
+                for (uint32_t i = 0; i < c; ++i) {
+                    self(self, listItem(s, i), false, inDisallowedCtx);
+                }
+                return;
+            }
+            default:
+                return;
+            }
+        };
+
+        walk(walk, body, /*inTailPos=*/true, /*inDisallowedCtx=*/false);
+        if (!foundSelfTailCall) {
+            m_diags.error("E_SEMA_TAILCALL_NOT_RECURSIVE", m_ast.spans[m_out.fns[fnIdx].declNode],
+                          "'@tailcall' function '" + fnName + "' has no recursive self-tail-call");
+        }
     }
 
     void checkTestBody(uint32_t testIdx)
@@ -9397,6 +9834,8 @@ private:
         m_nodeBorrowOrigins.clear();
         m_localBorrowOrigins.clear();
         m_activePins.clear();
+        m_polyFailsParamLocals.clear();
+        m_polyInfallibleCalls.clear();
         m_checkingWithScratchTarget = false;
         m_activeScratchRegion = 0;
         m_scratchRegionScopeDepth.clear();
@@ -10704,6 +11143,46 @@ private:
         }
     }
 
+    TypeId resolvePatternStructType(NodeId pat, TypeId expectedTy)
+    {
+        const SymId sym = m_ast.names[pat];
+        const std::string_view text = m_strings.view(sym);
+        if (m_out.types.kindOf(expectedTy) != TypeKind::Struct) {
+            return kErrorType;
+        }
+        const auto& si = m_out.types.structInfo(expectedTy);
+        if (m_selfType != kErrorType && text == "Self") {
+            return m_selfType;
+        }
+        if (const size_t qdot = text.find('.'); qdot != std::string_view::npos) {
+            const std::string_view alias = text.substr(0, qdot);
+            const std::string_view sname = text.substr(qdot + 1);
+            if (const auto ait = curMod().importAliasByStr.find(alias); ait != curMod().importAliasByStr.end()) {
+                if (const GenericTemplate* tmpl =
+                        lookupGenericTypeTemplate(ait->second, sname, m_ast.spans[pat], /*reportMissing=*/false)) {
+                    if (tmpl->declNode == si.declNode) {
+                        return expectedTy;
+                    }
+                } else {
+                    return lookupImportedType(ait->second, sname, m_ast.spans[pat]);
+                }
+            }
+            return kErrorType;
+        }
+        if (const auto gsit = curMod().genericTypeSymByStr.find(text); gsit != curMod().genericTypeSymByStr.end()) {
+            if (curMod().genericTypes.at(gsit->second).declNode == si.declNode) {
+                return expectedTy;
+            }
+        }
+        if (const auto sit = curMod().typeSymByStr.find(text); sit != curMod().typeSymByStr.end()) {
+            return curMod().typeByName[sit->second];
+        }
+        if (const auto pit = curMod().pendingAliasByStr.find(text); pit != curMod().pendingAliasByStr.end()) {
+            return resolveAliasInModule(m_curMod, pit->second);
+        }
+        return kErrorType;
+    }
+
     void bindPattern(NodeId pat, TypeId ty, bool isMut)
     {
         if (pat == kInvalidNode) {
@@ -10749,6 +11228,84 @@ private:
                                   + std::to_string(c) + " elements");
             }
             setNode(pat, ty);
+            break;
+        }
+        case NodeKind::PatternStruct: {
+            const uint32_t s = m_ast.a[pat];
+            const uint32_t c = m_ast.b[pat];
+            const bool hasRest = (m_ast.flags[pat] & kFlagRest) != 0;
+            if (ty == kNeverType) {
+                for (uint32_t i = 0; i < c; ++i) {
+                    const NodeId fp = listItem(s, i);
+                    bindPattern(m_ast.a[fp], kNeverType, isMut);
+                    setNode(fp, kNeverType);
+                }
+                setNode(pat, ty);
+                break;
+            }
+            if (m_out.types.kindOf(ty) != TypeKind::Struct) {
+                if (ty != kErrorType) {
+                    m_diags.error("E_SEMA_PATTERN_MISMATCH", m_ast.spans[pat],
+                                  "cannot destructure non-struct type '" + m_out.types.format(ty, m_strings)
+                                      + "' with struct pattern '" + std::string(m_strings.view(m_ast.names[pat]))
+                                      + "'");
+                }
+                setNode(pat, ty);
+                break;
+            }
+            const TypeId patTy = resolvePatternStructType(pat, ty);
+            if (patTy != ty) {
+                m_diags.error("E_SEMA_PATTERN_MISMATCH", m_ast.spans[pat],
+                              "struct pattern '" + std::string(m_strings.view(m_ast.names[pat]))
+                                  + "' does not match type '" + m_out.types.format(ty, m_strings) + "'");
+                setNode(pat, ty);
+                break;
+            }
+            const auto fields = m_out.types.structInfo(ty).fields;
+            std::vector<bool> seen(fields.size(), false);
+            for (uint32_t i = 0; i < c; ++i) {
+                const NodeId fp = listItem(s, i);
+                const SymId fname = m_ast.names[fp];
+                uint32_t fidx = std::numeric_limits<uint32_t>::max();
+                for (uint32_t j = 0; j < fields.size(); ++j) {
+                    if (fields[j].name == fname) {
+                        fidx = j;
+                        break;
+                    }
+                }
+                if (fidx == std::numeric_limits<uint32_t>::max()) {
+                    m_diags.error("E_SEMA_UNKNOWN_FIELD", m_ast.spans[fp],
+                                  "struct '" + m_out.types.format(ty, m_strings) + "' has no field '"
+                                      + std::string(m_strings.view(fname)) + "'");
+                    setNode(fp, kErrorType);
+                    continue;
+                }
+                if (seen[fidx]) {
+                    m_diags.error("E_SEMA_DUP_FIELD", m_ast.spans[fp],
+                                  "duplicate field '" + std::string(m_strings.view(fname)) + "' in struct pattern");
+                    continue;
+                }
+                seen[fidx] = true;
+                setNode(fp, fields[fidx].type, TargetKind::None, 0);
+                m_out.nodeTargets[fp] = fidx;
+                bindPattern(m_ast.a[fp], fields[fidx].type, isMut);
+            }
+            for (uint32_t j = 0; j < fields.size(); ++j) {
+                if (seen[j]) {
+                    continue;
+                }
+                if (!hasRest) {
+                    m_diags.error("E_SEMA_PATTERN_MISMATCH", m_ast.spans[pat],
+                                  "struct pattern for '" + m_out.types.format(ty, m_strings) + "' omits field '"
+                                      + std::string(m_strings.view(fields[j].name)) + "'",
+                                  "list all fields or add `..` to ignore remaining fields");
+                } else if (m_out.types.isLinear(fields[j].type)) {
+                    m_diags.error("E_SEMA_LINEAR_DISCARD", m_ast.spans[pat],
+                                  "cannot discard linear field '" + std::string(m_strings.view(fields[j].name))
+                                      + "' with '..'");
+                }
+            }
+            setNode(pat, ty, TargetKind::TypeName, ty);
             break;
         }
         default:
@@ -10797,7 +11354,7 @@ private:
 
     TypeId checkExpr(NodeId id, TypeId expected, bool forPlaceWrite = false, bool allowTableColAccess = false,
                      bool allowTempTableCol = false, bool allowFallible = false, bool allowFnValue = false,
-                     const FnTypeInfo* partialFnHint = nullptr)
+                     const PartialFnHint* partialFnHint = nullptr)
     {
         if (id == kInvalidNode) {
             return kErrorType;
@@ -11092,7 +11649,22 @@ private:
             const TypeId et = checkExpr(valNode, errHint);
             checkReturnedValueBorrowsAndScratch(valNode, et, m_ast.spans[valNode], /*isFail=*/true);
             consumeValueIfAffine(valNode);
-            if (m_curFailTypes.empty()) {
+            if (!m_lambdaStack.empty() && m_lambdaStack.back().inferFails) {
+                if (et != kErrorType && et != kNeverType) {
+                    if (containsNonEscapingView(et)) {
+                        m_diags.error("E_SEMA_VIEW_ESCAPE", m_ast.spans[valNode],
+                                      "error type '" + m_out.types.format(et, m_strings)
+                                          + "' cannot contain a non-escaping closure or CStr view");
+                    } else if (!m_out.types.isAffine(et)) {
+                        m_diags.error("E_SEMA_INVALID_ERROR_TYPE", m_ast.spans[valNode],
+                                      "error type '" + m_out.types.format(et, m_strings)
+                                          + "' must satisfy 'Affine' (non-view, non-linear)");
+                    } else {
+                        appendFlattenedErrorType(et, m_lambdaStack.back().inferredFailTypes);
+                        appendFlattenedErrorType(et, m_curFailTypes);
+                    }
+                }
+            } else if (m_curFailTypes.empty()) {
                 m_diags.error("E_SEMA_FAIL_IN_INFALLIBLE", m_ast.spans[id],
                               "'fail' used in a function without a 'fails' clause",
                               "add `fails <ErrorType>` to the function signature");
@@ -11133,6 +11705,14 @@ private:
             const TypeId okTy = checkExpr(inner, expected, false, false, false, /*allowFallible=*/true);
             const auto fit = m_out.fallibleErrTypes.find(inner);
             if (fit == m_out.fallibleErrTypes.end()) {
+                if (m_polyInfallibleCalls.contains(inner)) {
+                    setNode(id, okTy);
+                    setNodeClosureDepth(id, nodeClosureDepth(inner));
+                    appendNodeBorrowOrigins(id, inner);
+                    mergeNodeScratchRegion(id, nodeScratchRegion(inner));
+                    m_out.nodeTargets[id] = kErrorType;
+                    return okTy;
+                }
                 if (okTy != kErrorType && okTy != kNeverType) {
                     m_diags.error("E_SEMA_TRY_NON_FALLIBLE", m_ast.spans[id],
                                   "'?' can only be applied to a fallible call");
@@ -11141,21 +11721,26 @@ private:
                 return okTy;
             }
             const TypeId calleeErrTy = fit->second;
-            auto isAllowedErr = [&](TypeId candidate) {
-                return std::find(m_curFailTypes.begin(), m_curFailTypes.end(), candidate) != m_curFailTypes.end();
-            };
-            if (m_out.types.kindOf(calleeErrTy) == TypeKind::ErrorUnion) {
-                for (TypeId v : m_out.types.errorUnionInfo(calleeErrTy).variants) {
-                    if (!isAllowedErr(v)) {
-                        m_diags.error("E_SEMA_UNHANDLED_ERROR", m_ast.spans[id],
-                                      "error type '" + m_out.types.format(v, m_strings)
-                                          + "' propagated by '?' is not in this function's 'fails' clause");
+            if (!m_lambdaStack.empty() && m_lambdaStack.back().inferFails) {
+                appendFlattenedErrorType(calleeErrTy, m_lambdaStack.back().inferredFailTypes);
+                appendFlattenedErrorType(calleeErrTy, m_curFailTypes);
+            } else {
+                auto isAllowedErr = [&](TypeId candidate) {
+                    return std::find(m_curFailTypes.begin(), m_curFailTypes.end(), candidate) != m_curFailTypes.end();
+                };
+                if (m_out.types.kindOf(calleeErrTy) == TypeKind::ErrorUnion) {
+                    for (TypeId v : m_out.types.errorUnionInfo(calleeErrTy).variants) {
+                        if (!isAllowedErr(v)) {
+                            m_diags.error("E_SEMA_UNHANDLED_ERROR", m_ast.spans[id],
+                                          "error type '" + m_out.types.format(v, m_strings)
+                                              + "' propagated by '?' is not in this function's 'fails' clause");
+                        }
                     }
+                } else if (calleeErrTy != kErrorType && !isAllowedErr(calleeErrTy)) {
+                    m_diags.error("E_SEMA_UNHANDLED_ERROR", m_ast.spans[id],
+                                  "error type '" + m_out.types.format(calleeErrTy, m_strings)
+                                      + "' propagated by '?' is not in this function's 'fails' clause");
                 }
-            } else if (calleeErrTy != kErrorType && !isAllowedErr(calleeErrTy)) {
-                m_diags.error("E_SEMA_UNHANDLED_ERROR", m_ast.spans[id],
-                              "error type '" + m_out.types.format(calleeErrTy, m_strings)
-                                  + "' propagated by '?' is not in this function's 'fails' clause");
             }
             if (okTy != kNeverType) {
                 (void)checkExitEdge(m_fnScopeFloor, /*isErrorExit=*/true, m_ast.spans[id]);
@@ -12058,11 +12643,12 @@ private:
         }
     }
 
-    FnTypeInfo resolvePartialFnTypeHint(NodeId typeFnNode, const GenericTemplate& tmpl,
-                                        const std::unordered_map<SymId, TypeId>& inferredTypes,
-                                        const std::unordered_map<SymId, uint64_t>& inferredConsts)
+    PartialFnHint resolvePartialFnTypeHint(NodeId typeFnNode, const GenericTemplate& tmpl,
+                                           const std::unordered_map<SymId, TypeId>& inferredTypes,
+                                           const std::unordered_map<SymId, uint64_t>& inferredConsts)
     {
-        FnTypeInfo info;
+        PartialFnHint hint;
+        FnTypeInfo& info = hint.info;
         const uint32_t f = m_ast.flags[typeFnNode];
         if ((f & kFlagPar) != 0) {
             info.kind = ((f & kFlagOnce) != 0) ? ClosureKind::ParFnOnce : ClosureKind::ParFn;
@@ -12114,9 +12700,15 @@ private:
                 continue;
             }
             if (m_ast.kinds[item] == NodeKind::NeedsItem) {
-                resolveNeedsPath(m_strings.view(m_ast.names[item]), m_ast.spans[item], info.needsCaps);
+                if ((m_ast.flags[item] & kFlagRest) != 0) {
+                    hint.polyNeeds = true;
+                } else {
+                    resolveNeedsPath(m_strings.view(m_ast.names[item]), m_ast.spans[item], info.needsCaps);
+                }
             } else if (m_ast.kinds[item] == NodeKind::FailsItem) {
-                if (typeNodeMentionsUnresolvedParam(m_ast.a[item], tmpl, inferredTypes, inferredConsts)) {
+                if ((m_ast.flags[item] & kFlagRest) != 0) {
+                    hint.polyFails = true;
+                } else if (typeNodeMentionsUnresolvedParam(m_ast.a[item], tmpl, inferredTypes, inferredConsts)) {
                     allFailsResolved = false;
                 }
             }
@@ -12126,16 +12718,16 @@ private:
         if (allFailsResolved) {
             std::vector<TypeId> failTypes;
             std::vector<CapId> unusedNeeds;
-            resolveFnEffects(typeFnNode, unusedNeeds, failTypes, info.errorType);
+            resolveFnEffects(typeFnNode, unusedNeeds, failTypes, info.errorType, /*allowPoly=*/true);
         }
 
         m_curMod = prevMod;
         m_typeParamSubst = std::move(prevTypes);
         m_constParamSubst = std::move(prevConsts);
-        return info;
+        return hint;
     }
 
-    TypeId checkLambdaExpr(NodeId id, TypeId expected, const FnTypeInfo* partialHint)
+    TypeId checkLambdaExpr(NodeId id, TypeId expected, const PartialFnHint* partialHint)
     {
         if (m_inKernel) {
             m_diags.error("E_SEMA_KERNEL_CLOSURE", m_ast.spans[id], "'@kernel' functions forbid closures");
@@ -12149,9 +12741,11 @@ private:
 
         bool hasExpFn = false;
         FnTypeInfo expCopy;
+        const bool polyFailsHint = (partialHint != nullptr && partialHint->polyFails);
+        const bool inferKindHint = (partialHint != nullptr && partialHint->inferKind);
         if (partialHint != nullptr) {
             hasExpFn = true;
-            expCopy = *partialHint;
+            expCopy = partialHint->info;
         } else if (m_out.types.kindOf(expected) == TypeKind::FnType) {
             hasExpFn = true;
             expCopy = m_out.types.fnTypeInfo(expected);
@@ -12160,7 +12754,7 @@ private:
         const bool hasPar = (lf & kFlagPar) != 0;
         ClosureKind kind = ClosureKind::Fn;
         bool kindIsInferred = false;
-        if (hasExpFn) {
+        if (hasExpFn && !inferKindHint) {
             if (hasPar) {
                 kind = (expCopy.kind == ClosureKind::ParFnOnce) ? ClosureKind::ParFnOnce : ClosureKind::ParFn;
             } else {
@@ -12273,6 +12867,7 @@ private:
         const TypeId savedReturnType = m_curReturnType;
         const std::vector<TypeId> savedFailTypes = m_curFailTypes;
         const TypeId savedErrorType = m_curErrorType;
+        const bool savedInPolyFailsFn = m_inPolyFailsFn;
         std::vector<LoopFrame> savedLoops = std::move(m_loops);
         std::vector<size_t> savedIndForCf = std::move(m_indForControlFlowStack);
         std::vector<CallArgTracker> savedCallArgTrackers = std::move(m_callArgTrackers);
@@ -12287,6 +12882,7 @@ private:
         m_curReturnType = retHint;
         m_curFailTypes = lamFailTypes;
         m_curErrorType = lamErrTy;
+        m_inPolyFailsFn = false;
         m_loops.clear();
         m_indForControlFlowStack.clear();
         m_callArgTrackers.clear();
@@ -12305,6 +12901,7 @@ private:
         initFrame.kind = kind;
         initFrame.kindIsInferred = kindIsInferred;
         initFrame.hasParPrefix = hasPar;
+        initFrame.inferFails = (!hasExplicitFails && polyFailsHint);
         for (CapId cid : lamNeedsCaps) {
             initFrame.declaredNeedsCaps.insert(cid);
             initFrame.locallyProvidedCaps.insert(cid);
@@ -12347,6 +12944,18 @@ private:
         popScope(m_ast.spans[body], /*checkNormalExit=*/bodyTy != kNeverType);
         LambdaCaptureFrame frame = std::move(m_lambdaStack.back());
         m_lambdaStack.pop_back();
+        if (frame.inferFails && !frame.inferredFailTypes.empty()) {
+            for (TypeId ft : frame.inferredFailTypes) {
+                lamFailTypes.push_back(ft);
+            }
+            std::sort(lamFailTypes.begin(), lamFailTypes.end());
+            lamFailTypes.erase(std::unique(lamFailTypes.begin(), lamFailTypes.end()), lamFailTypes.end());
+            if (lamFailTypes.size() == 1) {
+                lamErrTy = lamFailTypes[0];
+            } else if (lamFailTypes.size() > 1) {
+                lamErrTy = m_out.types.internErrorUnion(lamFailTypes);
+            }
+        }
 
         TypeId finalRetTy = kUnitType;
         if (retHint != kErrorType) {
@@ -12371,6 +12980,7 @@ private:
         m_curReturnType = savedReturnType;
         m_curFailTypes = savedFailTypes;
         m_curErrorType = savedErrorType;
+        m_inPolyFailsFn = savedInPolyFailsFn;
         m_loops = std::move(savedLoops);
         m_indForControlFlowStack = std::move(savedIndForCf);
         m_callArgTrackers = std::move(savedCallArgTrackers);
@@ -12841,7 +13451,8 @@ private:
                                   + "' must be a `par` closure",
                               "prefix the closure with `par`");
             }
-            const TypeId valTy = isLam ? checkExpr(valNode, kErrorType, false, false, false, false, false, &hint)
+            const PartialFnHint pHint{hint, false, false, false};
+            const TypeId valTy = isLam ? checkExpr(valNode, kErrorType, false, false, false, false, false, &pHint)
                                        : checkExpr(valNode, kErrorType);
             if (valTy == kErrorType || valTy == kNeverType) {
                 continue;
@@ -13879,7 +14490,7 @@ private:
 
         const bool hasPartialMethodArgs =
             hasExplicitArgs && preImplTypeArgs == nullptr && preImplConstArgs == nullptr && tmpl.implParamCount > 0;
-        if (hasExplicitArgs && !hasPartialMethodArgs) {
+        if (hasExplicitArgs && !hasPartialMethodArgs && !tmpl.hasPolyEffects) {
             std::vector<TypeId> tArgs;
             std::vector<uint64_t> cArgs;
             std::vector<GenericArgDisplay> disp;
@@ -13963,6 +14574,8 @@ private:
                                       + "' must be handled with `?` or `catch`");
                 }
                 m_out.fallibleErrTypes[callId] = errTy;
+            } else if (m_inPolyFailsFn && nodeHasRestFails(tmpl.declNode)) {
+                m_polyInfallibleCalls.insert(callId);
             }
             setNode(calleeNode, retTy, TargetKind::Fn, fnIdx);
             const bool calleeNeedsScratch =
@@ -14017,31 +14630,81 @@ private:
                 }
             }
         }
-        if (hasPartialMethodArgs) {
-            const size_t methodParamCount =
-                (tmpl.implParamCount <= tmpl.params.size()) ? (tmpl.params.size() - tmpl.implParamCount) : 0;
-            if (genArgCount > methodParamCount) {
-                m_diags.error("E_SEMA_GENERIC_ARITY", m_ast.spans[calleeNode],
-                              "expected at most " + std::to_string(methodParamCount) + " method generic arguments, got "
-                                  + std::to_string(genArgCount));
-            }
-            const size_t bindCount = std::min(static_cast<size_t>(genArgCount), methodParamCount);
-            for (size_t i = 0; i < bindCount; ++i) {
-                const auto& gp = tmpl.params[tmpl.implParamCount + i];
-                const NodeId argNode = listItem(genArgStart, static_cast<uint32_t>(i));
-                if (gp.isConst) {
-                    uint64_t val = 0;
-                    if (evalConstGenericArg(argNode, val)) {
-                        inferredConsts[gp.name] = val;
+        if (hasPartialMethodArgs || (hasExplicitArgs && tmpl.hasPolyEffects)) {
+            if (hasPartialMethodArgs) {
+                const size_t methodParamCount =
+                    (tmpl.implParamCount <= tmpl.params.size()) ? (tmpl.params.size() - tmpl.implParamCount) : 0;
+                if (genArgCount > methodParamCount) {
+                    m_diags.error("E_SEMA_GENERIC_ARITY", m_ast.spans[calleeNode],
+                                  "expected at most " + std::to_string(methodParamCount)
+                                      + " method generic arguments, got " + std::to_string(genArgCount));
+                }
+                const size_t bindCount = std::min(static_cast<size_t>(genArgCount), methodParamCount);
+                for (size_t i = 0; i < bindCount; ++i) {
+                    const auto& gp = tmpl.params[tmpl.implParamCount + i];
+                    const NodeId argNode = listItem(genArgStart, static_cast<uint32_t>(i));
+                    if (gp.isConst) {
+                        uint64_t val = 0;
+                        if (evalConstGenericArg(argNode, val)) {
+                            inferredConsts[gp.name] = val;
+                        } else {
+                            m_diags.error("E_SEMA_CONST_GENERIC_ARG", m_ast.spans[argNode],
+                                          "const generic argument for '" + std::string(m_strings.view(gp.name))
+                                              + "' must be a non-negative integer constant");
+                        }
                     } else {
-                        m_diags.error("E_SEMA_CONST_GENERIC_ARG", m_ast.spans[argNode],
-                                      "const generic argument for '" + std::string(m_strings.view(gp.name))
-                                          + "' must be a non-negative integer constant");
+                        const TypeId ty = resolveType(argNode);
+                        if (ty != kErrorType) {
+                            inferredTypes[gp.name] = ty;
+                        }
                     }
-                } else {
-                    const TypeId ty = resolveType(argNode);
-                    if (ty != kErrorType) {
-                        inferredTypes[gp.name] = ty;
+                }
+            } else {
+                std::vector<TypeId> expTArgs;
+                std::vector<uint64_t> expCArgs;
+                std::vector<GenericArgDisplay> expDisp;
+                if (preImplTypeArgs != nullptr || preImplConstArgs != nullptr) {
+                    const size_t methodParamCount =
+                        (tmpl.implParamCount <= tmpl.params.size()) ? (tmpl.params.size() - tmpl.implParamCount) : 0;
+                    if (genArgCount > methodParamCount) {
+                        m_diags.error("E_SEMA_GENERIC_ARITY", m_ast.spans[calleeNode],
+                                      "expected at most " + std::to_string(methodParamCount)
+                                          + " method generic arguments, got " + std::to_string(genArgCount));
+                    }
+                    const size_t bindCount = std::min(static_cast<size_t>(genArgCount), methodParamCount);
+                    for (size_t i = 0; i < bindCount; ++i) {
+                        const auto& gp = tmpl.params[tmpl.implParamCount + i];
+                        const NodeId argNode = listItem(genArgStart, static_cast<uint32_t>(i));
+                        if (gp.isConst) {
+                            uint64_t val = 0;
+                            if (evalConstGenericArg(argNode, val)) {
+                                inferredConsts[gp.name] = val;
+                            } else {
+                                m_diags.error("E_SEMA_CONST_GENERIC_ARG", m_ast.spans[argNode],
+                                              "const generic argument for '" + std::string(m_strings.view(gp.name))
+                                                  + "' must be a non-negative integer constant");
+                            }
+                        } else {
+                            const TypeId ty = resolveType(argNode);
+                            if (ty != kErrorType) {
+                                inferredTypes[gp.name] = ty;
+                            }
+                        }
+                    }
+                } else if (resolveGenericArgList(tmpl, genArgStart, genArgCount, m_ast.spans[calleeNode], expTArgs,
+                                                 expCArgs, expDisp)) {
+                    size_t ti = 0;
+                    size_t ci = 0;
+                    for (const auto& gp : tmpl.params) {
+                        if (gp.isConst) {
+                            if (ci < expCArgs.size()) {
+                                inferredConsts[gp.name] = expCArgs[ci++];
+                            }
+                        } else {
+                            if (ti < expTArgs.size()) {
+                                inferredTypes[gp.name] = expTArgs[ti++];
+                            }
+                        }
                     }
                 }
             }
@@ -14065,6 +14728,7 @@ private:
             }
         };
 
+        std::vector<PolyEffectArg> effectArgs;
         for (uint32_t i = 0; i < n; ++i) {
             const NodeId argNode = listItem(argStart, i);
             const NodeId argExpr = m_ast.a[argNode];
@@ -14073,8 +14737,8 @@ private:
             const bool paramIsInout = (m_ast.flags[pNode] & kFlagInout) != 0;
             const NodeId pTyNode = m_ast.a[pNode];
             const bool isFnParam = (pTyNode != kInvalidNode && m_ast.kinds[pTyNode] == NodeKind::TypeFn);
-            FnTypeInfo partialFn;
-            const FnTypeInfo* partialFnPtr = nullptr;
+            PartialFnHint partialFn;
+            const PartialFnHint* partialFnPtr = nullptr;
             if (isFnParam) {
                 partialFn = resolvePartialFnTypeHint(pTyNode, tmpl, inferredTypes, inferredConsts);
                 partialFnPtr = &partialFn;
@@ -14214,6 +14878,19 @@ private:
                 }
             }
             unifyPatternType(pTyNode, argTypes[i], tmpl, inferredTypes, inferredConsts);
+            if (isFnParam && (partialFn.polyNeeds || partialFn.polyFails)) {
+                PolyEffectArg pea;
+                if (m_out.types.kindOf(argTypes[i]) == TypeKind::FnType) {
+                    const auto& fti = m_out.types.fnTypeInfo(argTypes[i]);
+                    if (partialFn.polyNeeds) {
+                        pea.needsCaps = fti.needsCaps;
+                    }
+                    if (partialFn.polyFails) {
+                        pea.errorType = fti.errorType;
+                    }
+                }
+                effectArgs.push_back(std::move(pea));
+            }
         }
         m_liveLinearTempScopes.resize(linTempMark);
         for (uint32_t i = n; i < argCount; ++i) {
@@ -14270,7 +14947,7 @@ private:
         }
 
         checkGenParamBounds(tmpl, tArgs, m_ast.spans[calleeNode]);
-        const uint32_t fnIdx = instantiateGenericFn(tmpl, tArgs, cArgs, m_ast.spans[calleeNode]);
+        const uint32_t fnIdx = instantiateGenericFn(tmpl, tArgs, cArgs, m_ast.spans[calleeNode], effectArgs);
         if (fnIdx == std::numeric_limits<uint32_t>::max()) {
             return kErrorType;
         }
@@ -14292,6 +14969,8 @@ private:
                                   + "' must be handled with `?` or `catch`");
             }
             m_out.fallibleErrTypes[callId] = errTy;
+        } else if (m_inPolyFailsFn && nodeHasRestFails(tmpl.declNode)) {
+            m_polyInfallibleCalls.insert(callId);
         }
         const bool calleeNeedsScratch = std::find(needsCaps.begin(), needsCaps.end(), kCapScratch) != needsCaps.end();
         for (uint32_t i = 0; i < n && i < params.size(); ++i) {
@@ -14713,7 +15392,8 @@ private:
                                                         "E_SEMA_TASK_FORBIDDEN_CAP",
                                                         "inside a spawned task",
                                                         /*forbidMutUserCaps=*/true});
-        const TypeId fnTy = isDirectLambda ? checkExpr(rawFnExpr, kErrorType, false, false, false, false, false, &hint)
+        const PartialFnHint pHint{hint, false, false, false};
+        const TypeId fnTy = isDirectLambda ? checkExpr(rawFnExpr, kErrorType, false, false, false, false, false, &pHint)
                                            : checkExpr(fnExpr, kErrorType);
         if (isDirectLambda && rawFnExpr != fnExpr) {
             setNode(fnExpr, fnTy);
@@ -15010,7 +15690,8 @@ private:
                                                             /*forbidMutUserCaps=*/true});
             const bool savedAllowScopeParam = m_allowScopeHandleLambdaParam;
             m_allowScopeHandleLambdaParam = (pNodes.size() == 1);
-            const TypeId fnTy = checkExpr(rawBranch, kErrorType, false, false, false, false, false, &hint);
+            const PartialFnHint pHint{hint, false, false, false};
+            const TypeId fnTy = checkExpr(rawBranch, kErrorType, false, false, false, false, false, &pHint);
             m_allowScopeHandleLambdaParam = savedAllowScopeParam;
             m_forbiddenCapStack.pop_back();
 
@@ -15344,7 +16025,8 @@ private:
                                                             "inside 'Table.par_each'",
                                                             /*forbidMutUserCaps=*/false});
         }
-        const TypeId lamTy = isDirectLambda ? checkExpr(lamExpr, kErrorType, false, false, false, false, false, &expFti)
+        const PartialFnHint pHint{expFti, false, false, false};
+        const TypeId lamTy = isDirectLambda ? checkExpr(lamExpr, kErrorType, false, false, false, false, false, &pHint)
                                             : checkExpr(lamExpr, expFnTy);
         if (isPar) {
             m_forbiddenCapStack.pop_back();
@@ -18801,8 +19483,105 @@ private:
             }
         }
 
-        // 4. Calling a closure value (`f(args)`, `(|| 42)()`, `s.cb(args)`, etc.).
+        // 4. Calling a closure value (`f(args)`, `(|| 42)()`, `(|v| v + 1)(10)`, `s.cb(args)`, etc.).
         if (callee != kInvalidNode) {
+            // Infer parameter types from call arguments for immediately-invoked lambdas.
+            if (m_ast.kinds[callee] == NodeKind::LambdaExpr) {
+                bool needsArgInfer = false;
+                std::vector<NodeId> lamParamNodes;
+                const uint32_t lps = m_ast.a[callee];
+                const uint32_t lpc = m_ast.b[callee];
+                for (uint32_t i = 0; i < lpc; ++i) {
+                    const NodeId item = listItem(lps, i);
+                    if (item != kInvalidNode && m_ast.kinds[item] == NodeKind::Param) {
+                        lamParamNodes.push_back(item);
+                        if (m_ast.a[item] == kInvalidNode) {
+                            needsArgInfer = true;
+                        }
+                    }
+                }
+                if (needsArgInfer) {
+                    std::vector<FnParamInfo> callParams;
+                    callParams.reserve(lamParamNodes.size());
+                    for (NodeId pNode : lamParamNodes) {
+                        FnParamInfo pi;
+                        pi.name = m_ast.names[pNode];
+                        const uint32_t pf = m_ast.flags[pNode];
+                        if ((pf & kFlagInout) != 0) {
+                            pi.mode = ParamMode::Inout;
+                        } else if ((pf & kFlagMove) != 0) {
+                            pi.mode = ParamMode::Move;
+                        } else if ((pf & kFlagIn) != 0) {
+                            pi.mode = ParamMode::InBorrow;
+                        } else {
+                            pi.mode = ParamMode::In;
+                        }
+                        pi.type = (m_ast.a[pNode] != kInvalidNode) ? resolveType(m_ast.a[pNode]) : kErrorType;
+                        callParams.push_back(pi);
+                    }
+                    std::unordered_set<uint32_t> argMutRoots;
+                    std::unordered_set<uint32_t> argReadRoots;
+                    const bool argDiverged =
+                        checkCallArguments(id, callParams, s, c, &argMutRoots, &argReadRoots, false, false);
+                    PartialFnHint hint;
+                    hint.inferKind = true;
+                    hint.info.retType = expected;
+                    const uint32_t pn = static_cast<uint32_t>(callParams.size());
+                    hint.info.paramTypes.resize(pn, kErrorType);
+                    hint.info.paramModes.resize(pn, ParamMode::In);
+                    for (uint32_t i = 0; i < pn; ++i) {
+                        hint.info.paramModes[i] = callParams[i].mode;
+                        if (callParams[i].type != kErrorType) {
+                            hint.info.paramTypes[i] = callParams[i].type;
+                        } else if (i < c) {
+                            hint.info.paramTypes[i] = m_out.nodeTypes[m_ast.a[listItem(s, i)]];
+                        }
+                    }
+                    m_callArgTrackers.push_back(CallArgTracker{m_out.locals.size(), {}, {}, {}, false});
+                    const TypeId calleeTy = checkLambdaExpr(callee, kErrorType, &hint);
+                    auto calleeTracker = std::move(m_callArgTrackers.back());
+                    m_callArgTrackers.pop_back();
+                    if (m_out.types.kindOf(calleeTy) != TypeKind::FnType) {
+                        return kErrorType;
+                    }
+                    const FnTypeInfo fti = m_out.types.fnTypeInfo(calleeTy);
+                    for (uint32_t ml : calleeTracker.mutLocals) {
+                        if (argMutRoots.contains(ml) || argReadRoots.contains(ml)) {
+                            m_diags.error("E_SEMA_ALIAS_CONFLICT", m_ast.spans[id],
+                                          "conflicting mutable capture or borrow of '"
+                                              + std::string(m_strings.view(m_out.locals[ml].name))
+                                              + "' in the same call");
+                        }
+                    }
+                    for (uint32_t rl : calleeTracker.locals) {
+                        if (argMutRoots.contains(rl)) {
+                            m_diags.error("E_SEMA_ALIAS_CONFLICT", m_ast.spans[id],
+                                          "cannot read '" + std::string(m_strings.view(m_out.locals[rl].name))
+                                              + "' while it is borrowed 'inout' in the same call");
+                        }
+                    }
+                    checkNeedsSatisfied(fti.needsCaps, m_ast.spans[id], "closure");
+                    if (fti.errorType != kErrorType) {
+                        if (!allowFallible) {
+                            m_diags.error("E_SEMA_UNHANDLED_FAIL", m_ast.spans[id],
+                                          "call to fallible closure must be handled with `?` or `catch`");
+                        }
+                        m_out.fallibleErrTypes[id] = fti.errorType;
+                    }
+                    bool closureNeedsScratch =
+                        std::find(fti.needsCaps.begin(), fti.needsCaps.end(), kCapScratch) != fti.needsCaps.end();
+                    if (!closureNeedsScratch && m_out.nodeTargetKinds[callee] == TargetKind::Lambda) {
+                        const auto& linfo = m_out.lambdas[m_out.nodeTargets[callee]];
+                        closureNeedsScratch =
+                            std::find(linfo.capturedCaps.begin(), linfo.capturedCaps.end(), kCapScratch)
+                            != linfo.capturedCaps.end();
+                    }
+                    const TypeId res = argDiverged ? kNeverType : fti.retType;
+                    setNode(id, res, TargetKind::ClosureCall, calleeTy);
+                    propagateCallResultBorrowsAndScratch(id, res, s, c, closureNeedsScratch, callee);
+                    return res;
+                }
+            }
             m_callArgTrackers.push_back(CallArgTracker{m_out.locals.size(), {}, {}, {}, false});
             const TypeId calleeTy = checkExpr(callee, kErrorType);
             auto calleeTracker = std::move(m_callArgTrackers.back());
@@ -18856,6 +19635,11 @@ private:
                                       "call to fallible closure must be handled with `?` or `catch`");
                     }
                     m_out.fallibleErrTypes[id] = fti.errorType;
+                } else {
+                    const uint32_t crl = rootLocalOf(callee);
+                    if (crl != 0 && m_polyFailsParamLocals.contains(crl)) {
+                        m_polyInfallibleCalls.insert(id);
+                    }
                 }
                 std::vector<FnParamInfo> callParams;
                 callParams.reserve(fti.paramTypes.size());
@@ -19155,6 +19939,316 @@ private:
         return anyDiverged;
     }
 
+    struct PatBindEntry
+    {
+        uint32_t localId = 0;
+        TypeId type = kErrorType;
+        Span span{};
+    };
+
+    struct PatBindState
+    {
+        std::unordered_map<SymId, PatBindEntry> bound;
+        const std::unordered_map<SymId, PatBindEntry>* reuseFrom = nullptr;
+    };
+
+    bool isPatWildOrLocal(NodeId pat) const
+    {
+        if (pat == kInvalidNode) {
+            return true;
+        }
+        const NodeKind k = m_ast.kinds[pat];
+        if (k == NodeKind::PatternWild) {
+            return true;
+        }
+        if (k == NodeKind::PatternPath && m_out.nodeTargetKinds[pat] == TargetKind::Local) {
+            return true;
+        }
+        return false;
+    }
+
+    void expandPatOrInCol0(const std::vector<std::vector<NodeId>>& matrix, std::vector<std::vector<NodeId>>& out) const
+    {
+        out.clear();
+        std::vector<NodeId> work;
+        for (const auto& row : matrix) {
+            if (row.empty()) {
+                out.push_back(row);
+                continue;
+            }
+            const NodeId p0 = row[0];
+            if (p0 == kInvalidNode || m_ast.kinds[p0] != NodeKind::PatternOr) {
+                out.push_back(row);
+                continue;
+            }
+            work.clear();
+            work.push_back(p0);
+            while (!work.empty()) {
+                const NodeId cur = work.back();
+                work.pop_back();
+                if (cur != kInvalidNode && m_ast.kinds[cur] == NodeKind::PatternOr) {
+                    const uint32_t s = m_ast.a[cur];
+                    const uint32_t c = m_ast.b[cur];
+                    for (uint32_t i = c; i-- > 0;) {
+                        work.push_back(listItem(s, i));
+                    }
+                } else {
+                    std::vector<NodeId> copy = row;
+                    copy[0] = cur;
+                    out.push_back(std::move(copy));
+                }
+            }
+        }
+    }
+
+    // Maranget usefulness check against a wildcard witness vector `[_, _, ...]`.
+    // Returns true when at least one value of `colTypes` is NOT covered by any row in `matrix`.
+    bool isPatternMatrixMissingWitness(const std::vector<std::vector<NodeId>>& rawMatrix,
+                                       const std::vector<TypeId>& colTypes, uint32_t depth = 0) const
+    {
+        if (rawMatrix.empty()) {
+            return true;
+        }
+        if (colTypes.empty()) {
+            return false;
+        }
+        if (depth >= 48) {
+            return true;
+        }
+
+        std::vector<std::vector<NodeId>> matrix;
+        expandPatOrInCol0(rawMatrix, matrix);
+        if (matrix.empty()) {
+            return true;
+        }
+
+        bool anyNonWild = false;
+        for (const auto& row : matrix) {
+            if (!isPatWildOrLocal(row[0])) {
+                anyNonWild = true;
+                break;
+            }
+        }
+        if (!anyNonWild) {
+            std::vector<std::vector<NodeId>> rest;
+            rest.reserve(matrix.size());
+            for (const auto& row : matrix) {
+                rest.emplace_back(row.begin() + 1, row.end());
+            }
+            std::vector<TypeId> restTypes(colTypes.begin() + 1, colTypes.end());
+            return isPatternMatrixMissingWitness(rest, restTypes, depth + 1);
+        }
+
+        const TypeId t0 = colTypes[0];
+        if (t0 == kErrorType || t0 == kNeverType) {
+            return false;
+        }
+        const TypeKind tk0 = m_out.types.kindOf(t0);
+
+        // Specialize tuple single-constructor products.
+        if (tk0 == TypeKind::Tuple) {
+            const auto& elems = m_out.types.tupleInfo(t0).elems;
+            const size_t arity = elems.size();
+            std::vector<std::vector<NodeId>> spec;
+            for (const auto& row : matrix) {
+                const NodeId p0 = row[0];
+                std::vector<NodeId> nrow;
+                nrow.reserve(arity + row.size() - 1);
+                if (isPatWildOrLocal(p0)) {
+                    nrow.insert(nrow.end(), arity, kInvalidNode);
+                } else if (m_ast.kinds[p0] == NodeKind::PatternTuple && m_ast.b[p0] == arity) {
+                    for (uint32_t i = 0; i < arity; ++i) {
+                        nrow.push_back(listItem(m_ast.a[p0], i));
+                    }
+                } else {
+                    continue;
+                }
+                nrow.insert(nrow.end(), row.begin() + 1, row.end());
+                spec.push_back(std::move(nrow));
+            }
+            std::vector<TypeId> nextTypes;
+            nextTypes.reserve(arity + colTypes.size() - 1);
+            nextTypes.insert(nextTypes.end(), elems.begin(), elems.end());
+            nextTypes.insert(nextTypes.end(), colTypes.begin() + 1, colTypes.end());
+            return isPatternMatrixMissingWitness(spec, nextTypes, depth + 1);
+        }
+
+        // Specialize struct single-constructor products.
+        if (tk0 == TypeKind::Struct) {
+            const auto& fields = m_out.types.structInfo(t0).fields;
+            const size_t arity = fields.size();
+            std::vector<std::vector<NodeId>> spec;
+            for (const auto& row : matrix) {
+                const NodeId p0 = row[0];
+                std::vector<NodeId> nrow;
+                nrow.reserve(arity + row.size() - 1);
+                if (isPatWildOrLocal(p0)) {
+                    nrow.insert(nrow.end(), arity, kInvalidNode);
+                } else if (m_ast.kinds[p0] == NodeKind::PatternStruct) {
+                    nrow.insert(nrow.end(), arity, kInvalidNode);
+                    const uint32_t fs = m_ast.a[p0];
+                    const uint32_t fc = m_ast.b[p0];
+                    for (uint32_t i = 0; i < fc; ++i) {
+                        const NodeId fp = listItem(fs, i);
+                        const uint32_t fidx = m_out.nodeTargets[fp];
+                        if (fidx < arity) {
+                            nrow[fidx] = m_ast.a[fp];
+                        }
+                    }
+                } else {
+                    continue;
+                }
+                nrow.insert(nrow.end(), row.begin() + 1, row.end());
+                spec.push_back(std::move(nrow));
+            }
+            std::vector<TypeId> nextTypes;
+            nextTypes.reserve(arity + colTypes.size() - 1);
+            for (const auto& f : fields) {
+                nextTypes.push_back(f.type);
+            }
+            nextTypes.insert(nextTypes.end(), colTypes.begin() + 1, colTypes.end());
+            return isPatternMatrixMissingWitness(spec, nextTypes, depth + 1);
+        }
+
+        // Specialize finite bool sums.
+        if (t0 == kBoolType) {
+            std::vector<TypeId> nextTypes(colTypes.begin() + 1, colTypes.end());
+            for (int bval = 0; bval < 2; ++bval) {
+                const TokenKind wantTk = (bval == 0) ? TokenKind::KwFalse : TokenKind::KwTrue;
+                std::vector<std::vector<NodeId>> spec;
+                for (const auto& row : matrix) {
+                    const NodeId p0 = row[0];
+                    if (isPatWildOrLocal(p0)
+                        || (m_ast.kinds[p0] == NodeKind::PatternLit && static_cast<TokenKind>(m_ast.c[p0]) == wantTk)) {
+                        spec.emplace_back(row.begin() + 1, row.end());
+                    }
+                }
+                if (isPatternMatrixMissingWitness(spec, nextTypes, depth + 1)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        // Specialize finite Option sums.
+        if (tk0 == TypeKind::Option) {
+            const TypeId inner = m_out.types.optionInfo(t0).inner;
+            // Check the None branch with arity 0.
+            {
+                std::vector<std::vector<NodeId>> spec;
+                for (const auto& row : matrix) {
+                    const NodeId p0 = row[0];
+                    if (isPatWildOrLocal(p0) || m_out.nodeTargetKinds[p0] == TargetKind::OptionNone) {
+                        spec.emplace_back(row.begin() + 1, row.end());
+                    }
+                }
+                std::vector<TypeId> nextTypes(colTypes.begin() + 1, colTypes.end());
+                if (isPatternMatrixMissingWitness(spec, nextTypes, depth + 1)) {
+                    return true;
+                }
+            }
+            // Check the Some branch with arity 1.
+            {
+                std::vector<std::vector<NodeId>> spec;
+                for (const auto& row : matrix) {
+                    const NodeId p0 = row[0];
+                    std::vector<NodeId> nrow;
+                    if (isPatWildOrLocal(p0)) {
+                        nrow.push_back(kInvalidNode);
+                    } else if (m_out.nodeTargetKinds[p0] == TargetKind::OptionSome) {
+                        nrow.push_back(m_ast.b[p0] >= 1 ? listItem(m_ast.a[p0], 0) : kInvalidNode);
+                    } else {
+                        continue;
+                    }
+                    nrow.insert(nrow.end(), row.begin() + 1, row.end());
+                    spec.push_back(std::move(nrow));
+                }
+                std::vector<TypeId> nextTypes;
+                nextTypes.reserve(colTypes.size());
+                nextTypes.push_back(inner);
+                nextTypes.insert(nextTypes.end(), colTypes.begin() + 1, colTypes.end());
+                if (isPatternMatrixMissingWitness(spec, nextTypes, depth + 1)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        // Specialize closed enum sums.
+        if (tk0 == TypeKind::Enum && !m_out.types.enumInfo(t0).isOpenExternC) {
+            const auto& variants = m_out.types.enumInfo(t0).variants;
+            for (uint32_t vi = 0; vi < variants.size(); ++vi) {
+                const auto& payloads = variants[vi].payloads;
+                const size_t arity = payloads.size();
+                std::vector<std::vector<NodeId>> spec;
+                for (const auto& row : matrix) {
+                    const NodeId p0 = row[0];
+                    std::vector<NodeId> nrow;
+                    nrow.reserve(arity + row.size() - 1);
+                    if (isPatWildOrLocal(p0)) {
+                        nrow.insert(nrow.end(), arity, kInvalidNode);
+                    } else if (m_out.nodeTargetKinds[p0] == TargetKind::EnumVariant && m_out.nodeTargets[p0] == vi) {
+                        for (uint32_t j = 0; j < arity; ++j) {
+                            nrow.push_back(j < m_ast.b[p0] ? listItem(m_ast.a[p0], j) : kInvalidNode);
+                        }
+                    } else {
+                        continue;
+                    }
+                    nrow.insert(nrow.end(), row.begin() + 1, row.end());
+                    spec.push_back(std::move(nrow));
+                }
+                std::vector<TypeId> nextTypes;
+                nextTypes.reserve(arity + colTypes.size() - 1);
+                nextTypes.insert(nextTypes.end(), payloads.begin(), payloads.end());
+                nextTypes.insert(nextTypes.end(), colTypes.begin() + 1, colTypes.end());
+                if (isPatternMatrixMissingWitness(spec, nextTypes, depth + 1)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        // Specialize error union sums.
+        if (tk0 == TypeKind::ErrorUnion) {
+            const auto& variants = m_out.types.errorUnionInfo(t0).variants;
+            for (uint32_t vi = 0; vi < variants.size(); ++vi) {
+                std::vector<std::vector<NodeId>> spec;
+                for (const auto& row : matrix) {
+                    const NodeId p0 = row[0];
+                    std::vector<NodeId> nrow;
+                    if (isPatWildOrLocal(p0)) {
+                        nrow.push_back(kInvalidNode);
+                    } else if (m_out.nodeTargetKinds[p0] == TargetKind::ErrorUnionVariant
+                               && m_out.nodeTargets[p0] == vi) {
+                        nrow.push_back(m_ast.b[p0] >= 1 ? listItem(m_ast.a[p0], 0) : kInvalidNode);
+                    } else {
+                        continue;
+                    }
+                    nrow.insert(nrow.end(), row.begin() + 1, row.end());
+                    spec.push_back(std::move(nrow));
+                }
+                std::vector<TypeId> nextTypes;
+                nextTypes.reserve(colTypes.size());
+                nextTypes.push_back(variants[vi]);
+                nextTypes.insert(nextTypes.end(), colTypes.begin() + 1, colTypes.end());
+                if (isPatternMatrixMissingWitness(spec, nextTypes, depth + 1)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        // Specialize infinite spaces (numbers, strings, open extern(c) enums) on the default matrix.
+        std::vector<std::vector<NodeId>> defMat;
+        for (const auto& row : matrix) {
+            if (isPatWildOrLocal(row[0])) {
+                defMat.emplace_back(row.begin() + 1, row.end());
+            }
+        }
+        std::vector<TypeId> nextTypes(colTypes.begin() + 1, colTypes.end());
+        return isPatternMatrixMissingWitness(defMat, nextTypes, depth + 1);
+    }
+
     TypeId checkMatchExpr(NodeId id, TypeId expected)
     {
         const NodeId scrut = m_ast.c[id];
@@ -19167,12 +20261,7 @@ private:
         const uint32_t s = m_ast.a[id];
         const uint32_t c = m_ast.b[id];
 
-        bool hasWildcard = false;
-        bool sawTrue = false;
-        bool sawFalse = false;
-        bool sawSome = false;
-        bool sawNone = false;
-        std::unordered_set<uint32_t> coveredVariants;
+        std::vector<std::vector<NodeId>> unguardedMatrix;
 
         TypeId inferredTy = kNeverType;
         size_t maxArmDepth = 0;
@@ -19200,7 +20289,11 @@ private:
             restoreLocalScratchRegionPrefix(savedSreg);
             pushScope();
             const bool unguarded = (guard == kInvalidNode);
-            checkMatchPattern(pat, st, unguarded, hasWildcard, sawTrue, sawFalse, sawSome, sawNone, coveredVariants);
+            PatBindState bindState;
+            checkMatchPattern(pat, st, bindState);
+            if (unguarded) {
+                unguardedMatrix.push_back({pat});
+            }
             propagatePatternClosureDepth(pat, nodeClosureDepth(scrut));
             if (const auto bit = m_nodeBorrowOrigins.find(scrut); bit != m_nodeBorrowOrigins.end()) {
                 propagatePatternBorrowOrigins(pat, bit->second);
@@ -19273,35 +20366,28 @@ private:
         restoreLocalBorrowOriginsPrefix(mergedOrig, outerLimit);
         restoreLocalScratchRegionPrefix(mergedSreg);
 
-        if (!hasWildcard && st != kErrorType) {
+        if (st != kErrorType && st != kNeverType && isPatternMatrixMissingWitness(unguardedMatrix, {st})) {
             if (st == kBoolType) {
-                if (!(sawTrue && sawFalse)) {
-                    m_diags.error("E_SEMA_NON_EXHAUSTIVE_MATCH", m_ast.spans[id],
-                                  "non-exhaustive 'match' on 'bool' (must cover both true and false)");
-                }
+                m_diags.error("E_SEMA_NON_EXHAUSTIVE_MATCH", m_ast.spans[id],
+                              "non-exhaustive 'match' on 'bool' (must cover both true and false)");
             } else if (m_out.types.kindOf(st) == TypeKind::Option) {
-                if (!(sawSome && sawNone)) {
-                    m_diags.error("E_SEMA_NON_EXHAUSTIVE_MATCH", m_ast.spans[id],
-                                  "non-exhaustive 'match' on '" + m_out.types.format(st, m_strings)
-                                      + "' (must cover both .Some and .None)");
-                }
+                m_diags.error("E_SEMA_NON_EXHAUSTIVE_MATCH", m_ast.spans[id],
+                              "non-exhaustive 'match' on '" + m_out.types.format(st, m_strings)
+                                  + "' (must cover both .Some and .None)");
             } else if (m_out.types.kindOf(st) == TypeKind::Enum) {
                 const auto& ei = m_out.types.enumInfo(st);
                 if (ei.isOpenExternC) {
                     m_diags.error("E_SEMA_OPEN_ENUM_WILDCARD", m_ast.spans[id],
                                   "non-exhaustive 'match' on open extern(c) enum '"
                                       + std::string(m_strings.view(ei.name)) + "' (add a `_ => ...` wildcard arm)");
-                } else if (coveredVariants.size() < ei.variants.size()) {
+                } else {
                     m_diags.error("E_SEMA_NON_EXHAUSTIVE_MATCH", m_ast.spans[id],
                                   "non-exhaustive 'match' on enum '" + std::string(m_strings.view(ei.name)) + "'");
                 }
             } else if (m_out.types.kindOf(st) == TypeKind::ErrorUnion) {
-                const auto& eu = m_out.types.errorUnionInfo(st);
-                if (coveredVariants.size() < eu.variants.size()) {
-                    m_diags.error("E_SEMA_NON_EXHAUSTIVE_MATCH", m_ast.spans[id],
-                                  "non-exhaustive 'match' on error union '" + m_out.types.format(st, m_strings) + "'");
-                }
-            } else if (st != kNeverType) {
+                m_diags.error("E_SEMA_NON_EXHAUSTIVE_MATCH", m_ast.spans[id],
+                              "non-exhaustive 'match' on error union '" + m_out.types.format(st, m_strings) + "'");
+            } else {
                 m_diags.error("E_SEMA_NON_EXHAUSTIVE_MATCH", m_ast.spans[id],
                               "non-exhaustive 'match' on '" + m_out.types.format(st, m_strings)
                                   + "' (add a `_ => ...` wildcard arm)");
@@ -19314,8 +20400,41 @@ private:
         return resultTy;
     }
 
-    void checkMatchPattern(NodeId pat, TypeId scrutTy, bool unguarded, bool& hasWildcard, bool& sawTrue, bool& sawFalse,
-                           bool& sawSome, bool& sawNone, std::unordered_set<uint32_t>& coveredVariants)
+    void bindMatchLocal(NodeId pat, SymId sym, TypeId ty, PatBindState& state)
+    {
+        if (state.bound.contains(sym)) {
+            m_diags.error("E_SEMA_DUP_PATTERN_BIND", m_ast.spans[pat],
+                          "duplicate binding '" + std::string(m_strings.view(sym)) + "' in pattern");
+            setNode(pat, ty);
+            return;
+        }
+        if (state.reuseFrom != nullptr) {
+            const auto it = state.reuseFrom->find(sym);
+            if (it == state.reuseFrom->end()) {
+                m_diags.error("E_SEMA_OR_PATTERN_BIND_MISMATCH", m_ast.spans[pat],
+                              "variable '" + std::string(m_strings.view(sym))
+                                  + "' is not bound in all alternatives of or-pattern");
+                const uint32_t lid = addLocal(sym, ty, m_ast.spans[pat], false, false, false);
+                state.bound[sym] = PatBindEntry{lid, ty, m_ast.spans[pat]};
+                setNode(pat, ty, TargetKind::Local, lid);
+                return;
+            }
+            if (it->second.type != kErrorType && ty != kErrorType && it->second.type != ty) {
+                m_diags.error("E_SEMA_OR_PATTERN_TYPE_MISMATCH", m_ast.spans[pat],
+                              "variable '" + std::string(m_strings.view(sym)) + "' has type '"
+                                  + m_out.types.format(ty, m_strings) + "' in this or-pattern alternative, expected '"
+                                  + m_out.types.format(it->second.type, m_strings) + "'");
+            }
+            state.bound[sym] = PatBindEntry{it->second.localId, ty, m_ast.spans[pat]};
+            setNode(pat, ty, TargetKind::Local, it->second.localId);
+            return;
+        }
+        const uint32_t lid = addLocal(sym, ty, m_ast.spans[pat], false, false, false);
+        state.bound[sym] = PatBindEntry{lid, ty, m_ast.spans[pat]};
+        setNode(pat, ty, TargetKind::Local, lid);
+    }
+
+    void checkMatchPattern(NodeId pat, TypeId scrutTy, PatBindState& state)
     {
         if (pat == kInvalidNode) {
             return;
@@ -19327,24 +20446,14 @@ private:
                               "cannot discard linear value of type '" + m_out.types.format(scrutTy, m_strings)
                                   + "' with wildcard '_'");
             }
-            if (unguarded) {
-                hasWildcard = true;
-            }
             setNode(pat, scrutTy);
             break;
         case NodeKind::PatternLit: {
             const auto tk = static_cast<TokenKind>(m_ast.c[pat]);
             const std::string_view text = m_strings.view(m_ast.names[pat]);
             const bool isNeg = (m_ast.flags[pat] & kFlagNeg) != 0;
-            if (tk == TokenKind::KwTrue) {
+            if (tk == TokenKind::KwTrue || tk == TokenKind::KwFalse) {
                 checkAssignable(scrutTy, kBoolType, m_ast.spans[pat], "match pattern");
-                if (unguarded)
-                    sawTrue = true;
-                setNode(pat, kBoolType);
-            } else if (tk == TokenKind::KwFalse) {
-                checkAssignable(scrutTy, kBoolType, m_ast.spans[pat], "match pattern");
-                if (unguarded)
-                    sawFalse = true;
                 setNode(pat, kBoolType);
             } else if (tk == TokenKind::IntLit) {
                 const TypeId suf = parseNumericSuffixType(text, &m_out.types);
@@ -19381,10 +20490,128 @@ private:
             }
             break;
         }
+        case NodeKind::PatternOr: {
+            const uint32_t s = m_ast.a[pat];
+            const uint32_t c = m_ast.b[pat];
+            if (c == 0) {
+                setNode(pat, scrutTy);
+                break;
+            }
+            PatBindState firstBranch;
+            firstBranch.reuseFrom = state.reuseFrom;
+            checkMatchPattern(listItem(s, 0), scrutTy, firstBranch);
+            for (const auto& [sym, entry] : firstBranch.bound) {
+                if (state.bound.contains(sym)) {
+                    m_diags.error("E_SEMA_DUP_PATTERN_BIND", entry.span,
+                                  "duplicate binding '" + std::string(m_strings.view(sym)) + "' in pattern");
+                } else {
+                    state.bound[sym] = entry;
+                }
+            }
+            for (uint32_t i = 1; i < c; ++i) {
+                const NodeId alt = listItem(s, i);
+                PatBindState altBranch;
+                altBranch.reuseFrom = &firstBranch.bound;
+                checkMatchPattern(alt, scrutTy, altBranch);
+                for (const auto& [sym, entry] : firstBranch.bound) {
+                    if (!altBranch.bound.contains(sym)) {
+                        m_diags.error("E_SEMA_OR_PATTERN_BIND_MISMATCH", m_ast.spans[alt],
+                                      "variable '" + std::string(m_strings.view(sym))
+                                          + "' is not bound in all alternatives of or-pattern");
+                    }
+                }
+            }
+            setNode(pat, scrutTy);
+            break;
+        }
+        case NodeKind::PatternTuple: {
+            const uint32_t s = m_ast.a[pat];
+            const uint32_t c = m_ast.b[pat];
+            if (m_out.types.kindOf(scrutTy) == TypeKind::Tuple && m_out.types.tupleInfo(scrutTy).elems.size() == c) {
+                const auto elems = m_out.types.tupleInfo(scrutTy).elems;
+                for (uint32_t i = 0; i < c; ++i) {
+                    checkMatchPattern(listItem(s, i), elems[i], state);
+                }
+            } else if (scrutTy != kErrorType) {
+                m_diags.error("E_SEMA_PATTERN_MISMATCH", m_ast.spans[pat],
+                              "tuple pattern of " + std::to_string(c) + " elements cannot match type '"
+                                  + m_out.types.format(scrutTy, m_strings) + "'");
+            }
+            setNode(pat, scrutTy);
+            break;
+        }
+        case NodeKind::PatternStruct: {
+            const uint32_t s = m_ast.a[pat];
+            const uint32_t c = m_ast.b[pat];
+            const bool hasRest = (m_ast.flags[pat] & kFlagRest) != 0;
+            if (m_out.types.kindOf(scrutTy) != TypeKind::Struct) {
+                if (scrutTy != kErrorType) {
+                    m_diags.error("E_SEMA_PATTERN_MISMATCH", m_ast.spans[pat],
+                                  "struct pattern '" + std::string(m_strings.view(m_ast.names[pat]))
+                                      + "' cannot match non-struct type '" + m_out.types.format(scrutTy, m_strings)
+                                      + "'");
+                }
+                setNode(pat, scrutTy);
+                break;
+            }
+            const TypeId patTy = resolvePatternStructType(pat, scrutTy);
+            if (patTy != scrutTy) {
+                m_diags.error("E_SEMA_PATTERN_MISMATCH", m_ast.spans[pat],
+                              "struct pattern '" + std::string(m_strings.view(m_ast.names[pat]))
+                                  + "' does not match type '" + m_out.types.format(scrutTy, m_strings) + "'");
+                setNode(pat, scrutTy);
+                break;
+            }
+            const auto fields = m_out.types.structInfo(scrutTy).fields;
+            std::vector<bool> seen(fields.size(), false);
+            for (uint32_t i = 0; i < c; ++i) {
+                const NodeId fp = listItem(s, i);
+                const SymId fname = m_ast.names[fp];
+                uint32_t fidx = std::numeric_limits<uint32_t>::max();
+                for (uint32_t j = 0; j < fields.size(); ++j) {
+                    if (fields[j].name == fname) {
+                        fidx = j;
+                        break;
+                    }
+                }
+                if (fidx == std::numeric_limits<uint32_t>::max()) {
+                    m_diags.error("E_SEMA_UNKNOWN_FIELD", m_ast.spans[fp],
+                                  "struct '" + m_out.types.format(scrutTy, m_strings) + "' has no field '"
+                                      + std::string(m_strings.view(fname)) + "'");
+                    setNode(fp, kErrorType);
+                    continue;
+                }
+                if (seen[fidx]) {
+                    m_diags.error("E_SEMA_DUP_FIELD", m_ast.spans[fp],
+                                  "duplicate field '" + std::string(m_strings.view(fname)) + "' in struct pattern");
+                    continue;
+                }
+                seen[fidx] = true;
+                setNode(fp, fields[fidx].type);
+                m_out.nodeTargets[fp] = fidx;
+                checkMatchPattern(m_ast.a[fp], fields[fidx].type, state);
+            }
+            for (uint32_t j = 0; j < fields.size(); ++j) {
+                if (seen[j]) {
+                    continue;
+                }
+                if (!hasRest) {
+                    m_diags.error("E_SEMA_PATTERN_MISMATCH", m_ast.spans[pat],
+                                  "struct pattern for '" + m_out.types.format(scrutTy, m_strings) + "' omits field '"
+                                      + std::string(m_strings.view(fields[j].name)) + "'",
+                                  "list all fields or add `..` to ignore remaining fields");
+                } else if (m_out.types.isLinear(fields[j].type)) {
+                    m_diags.error("E_SEMA_LINEAR_DISCARD", m_ast.spans[pat],
+                                  "cannot discard linear field '" + std::string(m_strings.view(fields[j].name))
+                                      + "' with '..'");
+                }
+            }
+            setNode(pat, scrutTy, TargetKind::TypeName, scrutTy);
+            break;
+        }
         case NodeKind::PatternDotVariant: {
             const SymId vname = m_ast.names[pat];
-            checkVariantPattern(pat, scrutTy, vname, m_ast.a[pat], m_ast.b[pat], unguarded, sawSome, sawNone,
-                                coveredVariants);
+            checkVariantPattern(pat, scrutTy, vname, m_ast.a[pat], m_ast.b[pat], state);
             break;
         }
         case NodeKind::PatternPath: {
@@ -19424,10 +20651,7 @@ private:
                         m_diags.error("E_SEMA_PATTERN_ARITY", m_ast.spans[pat],
                                       "error union pattern '" + std::string(text) + "' takes at most 1 binding");
                     } else if (subCount == 1) {
-                        bindPattern(listItem(m_ast.a[pat], 0), matchErrTy, false);
-                    }
-                    if (unguarded) {
-                        coveredVariants.insert(vIdx);
+                        checkMatchPattern(listItem(m_ast.a[pat], 0), matchErrTy, state);
                     }
                     setNode(pat, scrutTy, TargetKind::ErrorUnionVariant, vIdx);
                     break;
@@ -19449,7 +20673,7 @@ private:
                                           + m_out.types.format(scrutTy, m_strings) + "'");
                         break;
                     }
-                    checkOptionPattern(pat, scrutTy, vpart, m_ast.a[pat], m_ast.b[pat], unguarded, sawSome, sawNone);
+                    checkOptionPattern(pat, scrutTy, vpart, m_ast.a[pat], m_ast.b[pat], state);
                     break;
                 }
                 if (m_out.types.kindOf(scrutTy) == TypeKind::Enum) {
@@ -19496,8 +20720,7 @@ private:
                         }
                     }
                     if (vname != kInvalidSym) {
-                        checkVariantPattern(pat, scrutTy, vname, m_ast.a[pat], m_ast.b[pat], unguarded, sawSome,
-                                            sawNone, coveredVariants);
+                        checkVariantPattern(pat, scrutTy, vname, m_ast.a[pat], m_ast.b[pat], state);
                         break;
                     }
                 }
@@ -19512,11 +20735,7 @@ private:
                               "variant pattern '" + std::string(text) + "(...)' requires a leading '.' or type prefix");
                 break;
             }
-            if (unguarded) {
-                hasWildcard = true;
-            }
-            const uint32_t lid = addLocal(sym, scrutTy, m_ast.spans[pat], false, false, false);
-            setNode(pat, scrutTy, TargetKind::Local, lid);
+            bindMatchLocal(pat, sym, scrutTy, state);
             break;
         }
         default:
@@ -19527,14 +20746,11 @@ private:
     }
 
     void checkOptionPattern(NodeId pat, TypeId optTy, std::string_view vname, uint32_t subStart, uint32_t subCount,
-                            bool unguarded, bool& sawSome, bool& sawNone)
+                            PatBindState& state)
     {
         if (vname == "None") {
             if (subCount != 0) {
                 m_diags.error("E_SEMA_PATTERN_ARITY", m_ast.spans[pat], "'.None' takes no bindings");
-            }
-            if (unguarded) {
-                sawNone = true;
             }
             setNode(pat, optTy, TargetKind::OptionNone, optTy);
             return;
@@ -19543,10 +20759,7 @@ private:
             if (subCount != 1) {
                 m_diags.error("E_SEMA_PATTERN_ARITY", m_ast.spans[pat], "'.Some' takes 1 binding");
             } else {
-                bindPattern(listItem(subStart, 0), m_out.types.optionInfo(optTy).inner, false);
-            }
-            if (unguarded) {
-                sawSome = true;
+                checkMatchPattern(listItem(subStart, 0), m_out.types.optionInfo(optTy).inner, state);
             }
             setNode(pat, optTy, TargetKind::OptionSome, optTy);
             return;
@@ -19555,11 +20768,10 @@ private:
     }
 
     void checkVariantPattern(NodeId pat, TypeId scrutTy, SymId vname, uint32_t subStart, uint32_t subCount,
-                             bool unguarded, bool& sawSome, bool& sawNone,
-                             std::unordered_set<uint32_t>& coveredVariants)
+                             PatBindState& state)
     {
         if (m_out.types.kindOf(scrutTy) == TypeKind::Option) {
-            checkOptionPattern(pat, scrutTy, m_strings.view(vname), subStart, subCount, unguarded, sawSome, sawNone);
+            checkOptionPattern(pat, scrutTy, m_strings.view(vname), subStart, subCount, state);
             return;
         }
         if (m_out.types.kindOf(scrutTy) != TypeKind::Enum) {
@@ -19574,7 +20786,7 @@ private:
             if (ei.variants[i].name != vname) {
                 continue;
             }
-            const auto& payloads = ei.variants[i].payloads;
+            const auto payloads = ei.variants[i].payloads;
             if (subCount != payloads.size()) {
                 m_diags.error("E_SEMA_PATTERN_ARITY", m_ast.spans[pat],
                               "variant '" + std::string(m_strings.view(vname)) + "' has "
@@ -19582,10 +20794,7 @@ private:
             }
             const uint32_t n = std::min(subCount, static_cast<uint32_t>(payloads.size()));
             for (uint32_t j = 0; j < n; ++j) {
-                bindPattern(listItem(subStart, j), payloads[j], false);
-            }
-            if (unguarded) {
-                coveredVariants.insert(i);
+                checkMatchPattern(listItem(subStart, j), payloads[j], state);
             }
             setNode(pat, scrutTy, TargetKind::EnumVariant, i);
             return;

@@ -519,11 +519,10 @@ fn ok(in s: view mut [Holder]) {
         EXPECT_FALSE(res.diags.hasErrors()) << res.diags.diagnostics()[0].message;
     }
 
-    // Unsupported match and binding patterns are rejected in Sema.
+    // Tuple match patterns are supported, while refutable binding patterns are rejected in Sema.
     {
         const auto res = checkSource("module t\nfn f() -> i32 { match (1, 2) { (_, _) => 1 } }\n");
-        ASSERT_TRUE(res.diags.hasErrors());
-        EXPECT_EQ(res.diags.diagnostics()[0].code, "E_SEMA_UNSUPPORTED_PATTERN");
+        EXPECT_FALSE(res.diags.hasErrors());
     }
     {
         const auto res = checkSource("module t\nfn f() { let 1 = 2 }\n");

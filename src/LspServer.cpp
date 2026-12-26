@@ -561,6 +561,8 @@ int nodePriority(NodeKind k)
     case NodeKind::TypePath:
     case NodeKind::FieldExpr:
     case NodeKind::PatternPath:
+    case NodeKind::PatternStruct:
+    case NodeKind::PatternField:
         return 30;
     case NodeKind::Param:
     case NodeKind::FieldDecl:
