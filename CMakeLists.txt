@@ -95,6 +95,7 @@ if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING)
         tests/NativeX86BackendTest.cpp
         tests/NativeTargetsTest.cpp
         tests/NativeOptimizerTest.cpp
+        tests/NativePerfParityTest.cpp
         tests/NativeTortureTest.cpp
         tests/CLibraryEmitTest.cpp
         tests/StdEventMathTest.cpp
