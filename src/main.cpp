@@ -1452,99 +1452,129 @@ int main(int argc, char** argv)
         const std::string buildStamp = incremental ? compilerBuildStamp() : std::string{};
 
         if (!diags.hasErrors()) {
+            // Expand virtual [workspace] inputs into their declared member directories.
+            std::vector<std::string> expandedFiles;
+            expandedFiles.reserve(files.size());
             for (const auto& path : files) {
-                const auto projRoot = Stria::resolveProjectRoot(path);
-                const auto cacheDir = Stria::resolveProjectCacheDir(projRoot, cacheDirArg);
-                const Stria::ScopedCacheDirOverride cacheScope(cacheDir);
-
-                const size_t diagsBefore = diags.diagnostics().size();
-                Stria::AstPool ast;
-                Stria::Program program;
-                if (!Stria::loadProgram(path, sources, strings, ast, diags, program, loadOpts)) {
-                    continue;
+                std::error_code wsEc;
+                const std::filesystem::path p(path);
+                std::filesystem::path candMf;
+                if (std::filesystem::is_directory(p, wsEc) && !wsEc) {
+                    candMf = p / "stria.toml";
+                } else if (p.filename() == "stria.toml") {
+                    candMf = p;
                 }
-                bool inputHasErr = false;
-                for (size_t d = diagsBefore; d < diags.diagnostics().size(); ++d) {
-                    if (diags.diagnostics()[d].severity == Stria::Severity::Error) {
-                        inputHasErr = true;
-                        break;
+                if (!candMf.empty() && std::filesystem::is_regular_file(candMf, wsEc) && !wsEc) {
+                    Stria::Manifest wsM;
+                    Stria::DiagSink wsDiags;
+                    if (Stria::loadManifest(candMf, wsM, wsDiags) && wsM.isVirtualWorkspace()) {
+                        if (wsM.workspaceMembers.empty()) {
+                            diags.error("E_WORKSPACE_EMPTY", Stria::Span{}, "workspace has no members");
+                            break;
+                        }
+                        for (const auto& mem : wsM.workspaceMembers) {
+                            expandedFiles.push_back((wsM.rootDir / mem).string());
+                        }
+                        continue;
                     }
                 }
-                if (inputHasErr) {
-                    continue;
-                }
+                expandedFiles.push_back(path);
+            }
+            if (!diags.hasErrors()) {
+                for (const auto& path : expandedFiles) {
+                    const auto projRoot = Stria::resolveProjectRoot(path);
+                    const auto cacheDir = Stria::resolveProjectCacheDir(projRoot, cacheDirArg);
+                    const Stria::ScopedCacheDirOverride cacheScope(cacheDir);
 
-                if (incremental) {
-                    const IncrementalCheckState curState =
-                        computeIncrementalCheckState(program, ast, sources, buildStamp);
-                    std::error_code canonEc;
-                    const auto canonInput = std::filesystem::weakly_canonical(std::filesystem::path(path), canonEc);
-                    const std::string inputKey = Stria::formatHexU64(
-                        Stria::hashFnv1a64((canonEc ? std::filesystem::path(path) : canonInput).string()));
-                    const auto cacheFile = cacheDir / "check" / (inputKey + ".cache");
-
-                    IncrementalCheckState prevState;
-                    const bool cacheAllowed = !Stria::isBuildCacheDisabled(noCache);
-                    const bool hasPrev = cacheAllowed && readIncrementalCheckCache(cacheFile, prevState);
-                    const bool fullHit = hasPrev && !curState.hasExternalHeaders
-                        && prevState.buildStamp == curState.buildStamp
-                        && prevState.combinedHash == curState.combinedHash;
-                    if (fullHit) {
-                        totalCached += program.modules.size();
+                    const size_t diagsBefore = diags.diagnostics().size();
+                    Stria::AstPool ast;
+                    Stria::Program program;
+                    if (!Stria::loadProgram(path, sources, strings, ast, diags, program, loadOpts)) {
+                        continue;
+                    }
+                    bool inputHasErr = false;
+                    for (size_t d = diagsBefore; d < diags.diagnostics().size(); ++d) {
+                        if (diags.diagnostics()[d].severity == Stria::Severity::Error) {
+                            inputHasErr = true;
+                            break;
+                        }
+                    }
+                    if (inputHasErr) {
                         continue;
                     }
 
-                    size_t unchangedCount = 0;
-                    if (hasPrev && !curState.hasExternalHeaders && prevState.buildStamp == curState.buildStamp) {
-                        for (const auto& [modKey, modHash] : curState.moduleHashes) {
-                            const auto it = prevState.moduleHashes.find(modKey);
-                            if (it != prevState.moduleHashes.end() && it->second == modHash) {
-                                ++unchangedCount;
+                    if (incremental) {
+                        const IncrementalCheckState curState =
+                            computeIncrementalCheckState(program, ast, sources, buildStamp);
+                        std::error_code canonEc;
+                        const auto canonInput = std::filesystem::weakly_canonical(std::filesystem::path(path), canonEc);
+                        const std::string inputKey = Stria::formatHexU64(
+                            Stria::hashFnv1a64((canonEc ? std::filesystem::path(path) : canonInput).string()));
+                        const auto cacheFile = cacheDir / "check" / (inputKey + ".cache");
+
+                        IncrementalCheckState prevState;
+                        const bool cacheAllowed = !Stria::isBuildCacheDisabled(noCache);
+                        const bool hasPrev = cacheAllowed && readIncrementalCheckCache(cacheFile, prevState);
+                        const bool fullHit = hasPrev && !curState.hasExternalHeaders
+                            && prevState.buildStamp == curState.buildStamp
+                            && prevState.combinedHash == curState.combinedHash;
+                        if (fullHit) {
+                            totalCached += program.modules.size();
+                            continue;
+                        }
+
+                        size_t unchangedCount = 0;
+                        if (hasPrev && !curState.hasExternalHeaders && prevState.buildStamp == curState.buildStamp) {
+                            for (const auto& [modKey, modHash] : curState.moduleHashes) {
+                                const auto it = prevState.moduleHashes.find(modKey);
+                                if (it != prevState.moduleHashes.end() && it->second == modHash) {
+                                    ++unchangedCount;
+                                }
                             }
                         }
-                    }
 
-                    const size_t checkDiagsBefore = diags.diagnostics().size();
-                    (void)Stria::checkProgram(ast, program, strings, diags);
-                    const bool inputClean = (diags.diagnostics().size() == checkDiagsBefore);
-                    if (inputClean) {
-                        if (cacheAllowed) {
-                            writeIncrementalCheckCache(cacheFile, curState);
-                        }
-                        totalCached += unchangedCount;
-                        totalChecked += (program.modules.size() >= unchangedCount)
-                            ? (program.modules.size() - unchangedCount)
-                            : program.modules.size();
-                    } else if (cacheAllowed) {
-                        std::error_code rmEc;
-                        std::filesystem::remove(cacheFile, rmEc);
-                    }
-                } else {
-                    Stria::BuildCacheRequest checkReq;
-                    checkReq.command = "check";
-                    checkReq.offline = loadOpts.offline;
-                    checkReq.depOverrides = loadOpts.depOverrides;
-                    const auto checkKey =
-                        Stria::computeBuildCacheKey(program, ast, sources, strings, checkReq, noCache, cacheDir);
-                    const std::filesystem::path stampPath =
-                        checkKey ? Stria::checkStampPath(cacheDir, path) : std::filesystem::path{};
-                    if (checkKey && diags.diagnostics().size() == diagsBefore
-                        && Stria::verifyCheckCacheHit(stampPath, *checkKey).has_value()) {
-                        continue;
-                    }
-                    const size_t checkDiagsBefore = diags.diagnostics().size();
-                    const Stria::SemaResult res = Stria::checkProgram(ast, program, strings, diags);
-                    if (checkKey) {
-                        if (diags.diagnostics().size() == checkDiagsBefore) {
-                            Stria::CheckCacheStamp st;
-                            st.inputHash = *checkKey;
-                            st.moduleCount = program.modules.size();
-                            st.typeCount = res.types.count();
-                            st.fnCount = res.fns.size();
-                            (void)Stria::storeCheckCacheStamp(stampPath, st);
-                        } else {
+                        const size_t checkDiagsBefore = diags.diagnostics().size();
+                        (void)Stria::checkProgram(ast, program, strings, diags);
+                        const bool inputClean = (diags.diagnostics().size() == checkDiagsBefore);
+                        if (inputClean) {
+                            if (cacheAllowed) {
+                                writeIncrementalCheckCache(cacheFile, curState);
+                            }
+                            totalCached += unchangedCount;
+                            totalChecked += (program.modules.size() >= unchangedCount)
+                                ? (program.modules.size() - unchangedCount)
+                                : program.modules.size();
+                        } else if (cacheAllowed) {
                             std::error_code rmEc;
-                            std::filesystem::remove(stampPath, rmEc);
+                            std::filesystem::remove(cacheFile, rmEc);
+                        }
+                    } else {
+                        Stria::BuildCacheRequest checkReq;
+                        checkReq.command = "check";
+                        checkReq.offline = loadOpts.offline;
+                        checkReq.depOverrides = loadOpts.depOverrides;
+                        const auto checkKey =
+                            Stria::computeBuildCacheKey(program, ast, sources, strings, checkReq, noCache, cacheDir);
+                        const std::filesystem::path stampPath =
+                            checkKey ? Stria::checkStampPath(cacheDir, path) : std::filesystem::path{};
+                        if (checkKey && diags.diagnostics().size() == diagsBefore
+                            && Stria::verifyCheckCacheHit(stampPath, *checkKey).has_value()) {
+                            continue;
+                        }
+                        const size_t checkDiagsBefore = diags.diagnostics().size();
+                        const Stria::SemaResult res = Stria::checkProgram(ast, program, strings, diags);
+                        if (checkKey) {
+                            if (diags.diagnostics().size() == checkDiagsBefore) {
+                                Stria::CheckCacheStamp st;
+                                st.inputHash = *checkKey;
+                                st.moduleCount = program.modules.size();
+                                st.typeCount = res.types.count();
+                                st.fnCount = res.fns.size();
+                                (void)Stria::storeCheckCacheStamp(stampPath, st);
+                            } else {
+                                std::error_code rmEc;
+                                std::filesystem::remove(stampPath, rmEc);
+                            }
                         }
                     }
                 }
@@ -3245,7 +3275,7 @@ int main(int argc, char** argv)
             return 1;
         }
 
-        const auto lockPath = manifest.rootDir / "stria.lock";
+        const auto lockPath = Stria::resolveLockfilePath(manifest);
         if (offline) {
             if (auto verify = Stria::verifyLockfileOffline(manifest); !verify) {
                 std::cerr << "stria lock: " << verify.error().code << ": " << verify.error().message << '\n';

@@ -179,11 +179,10 @@ public:
         }
 
         if (m_out.manifest) {
-            if (m_opts.offline) {
-                if (auto verify = verifyLockfileOffline(*m_out.manifest, m_opts.depOverrides); !verify) {
-                    m_diags.error(verify.error().code, Span{}, verify.error().message);
-                    return false;
-                }
+            if (auto resolved = resolveManifestDependencies(*m_out.manifest, m_opts.depOverrides, m_opts.offline);
+                !resolved) {
+                m_diags.error(resolved.error().code, Span{}, resolved.error().message);
+                return false;
             }
             applyDepOverrides(*m_out.manifest);
         }
@@ -289,6 +288,13 @@ private:
         }
         Manifest dm;
         if (loadManifest(depMf, dm, m_diags)) {
+            const Manifest* rootCtx = m_out.manifest ? &(*m_out.manifest) : nullptr;
+            if (auto resolved = resolveManifestDependencies(dm, m_opts.depOverrides, m_opts.offline, rootCtx);
+                !resolved) {
+                m_diags.error(resolved.error().code, Span{}, resolved.error().message);
+                m_depManifests.emplace(key, std::nullopt);
+                return nullptr;
+            }
             applyDepOverrides(dm);
             auto inserted = m_depManifests.emplace(key, std::move(dm)).first;
             return &(*inserted->second);

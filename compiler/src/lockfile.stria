@@ -1,0 +1,3389 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+module lockfile
+
+import diag
+import manifest
+import source
+import std/compress/gzip as gzip
+import std/encoding/hex as hex
+import std/fs/path as fpath
+import std/hash/sha256 as sha256
+import std/os/linux as linux
+import std/text/str as tstr
+import std/toml as toml
+import sys/os as os
+
+const MAX_ARCHIVE_BYTES: usize = 134217728usize
+const MAX_TAR_FILES: usize = 10000usize
+const MAX_WALK_DEPTH: usize = 64usize
+
+pub struct DepOverride {
+    name: String,
+    path: String,
+}
+
+pub struct LockPackage {
+    name: String,
+    source: String,
+    digest: String,
+}
+
+pub struct Lockfile {
+    version: u32,
+    packages: Vec[LockPackage],
+}
+
+pub struct LockResult {
+    ok: bool,
+    code: String,
+    message: String,
+}
+
+pub struct LockParseResult {
+    ok: bool,
+    code: String,
+    message: String,
+    lock: Lockfile,
+}
+
+pub struct DigestResult {
+    ok: bool,
+    code: String,
+    message: String,
+    digest: String,
+}
+
+pub struct OverrideParseResult {
+    ok: bool,
+    code: String,
+    message: String,
+    item: DepOverride,
+}
+
+pub struct ResolvedDep {
+    name: String,
+    dir: String,
+    source: String,
+    kind: u8,
+    overridden: bool,
+    vendored: bool,
+    cached: bool,
+    registry_prefix_match: bool,
+}
+
+pub struct CollectResult {
+    ok: bool,
+    code: String,
+    message: String,
+    deps: Vec[ResolvedDep],
+    lock_root_dir: String,
+}
+
+struct FileHashEntry {
+    rel: String,
+    abs: String,
+}
+
+struct FetchResult {
+    ok: bool,
+    code: String,
+    message: String,
+    dir: String,
+    source: String,
+    vendored: bool,
+    cached: bool,
+}
+
+pub fn ok_result() -> LockResult needs Alloc {
+    LockResult.{ ok: true, code: String.new(), message: String.new() }
+}
+
+pub fn err_result(code: Str, message: Str) -> LockResult needs Alloc {
+    LockResult.{ ok: false, code: String.from_str(code), message: String.from_str(message) }
+}
+
+pub fn empty_lockfile() -> Lockfile needs Alloc {
+    Lockfile.{ version: 1u32, packages: Vec.[LockPackage].new() }
+}
+
+fn str_lt(a: Str, b: Str) -> bool {
+    let na = Slice.len(a)
+    let nb = Slice.len(b)
+    let lim = if na < nb { na } else { nb }
+    for i in 0usize..lim {
+        if a[i] != b[i] {
+            return a[i] < b[i]
+        }
+    }
+    na < nb
+}
+
+fn sha_update_u64_be(inout h: sha256.Sha256, v: u64) {
+    var bytes: [u8; 8] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    var cur = v
+    var i: usize = 8usize
+    loop {
+        if i == 0usize {
+            break
+        }
+        i = i - 1usize
+        bytes[i] = u8.trunc(cur & 0xFFu64)
+        cur = cur >> 8u64
+    }
+    sha256.Sha256.update(inout h, Slice.as_view(bytes))
+}
+
+pub fn sha256_hex(data: view [u8]) -> String needs Alloc {
+    let digest = sha256.hash_bytes(data)
+    hex.encode(Slice.as_view(digest))
+}
+
+pub fn is_valid_sha256_digest(digest: Str) -> bool {
+    if !tstr.starts_with(digest, "sha256:") {
+        return false
+    }
+    if Slice.len(digest) != 71usize {
+        return false
+    }
+    for i in 7usize..71usize {
+        let c = digest[i]
+        let ok = ((c >= '0') and (c <= '9')) or ((c >= 'a') and (c <= 'f'))
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+pub fn escape_toml_string(text: Str) -> String needs Alloc {
+    let n = Slice.len(text)
+    var out = String.with_capacity(n + 4usize)
+    String.push_str(inout out, "\"")
+    for i in 0usize..n {
+        let c = text[i]
+        if c == '\\' {
+            String.push_str(inout out, "\\\\")
+        } else if c == '"' {
+            String.push_str(inout out, "\\\"")
+        } else if c == 0x08u8 {
+            String.push_str(inout out, "\\b")
+        } else if c == 0x0Cu8 {
+            String.push_str(inout out, "\\f")
+        } else if c == '\n' {
+            String.push_str(inout out, "\\n")
+        } else if c == '\r' {
+            String.push_str(inout out, "\\r")
+        } else if c == '\t' {
+            String.push_str(inout out, "\\t")
+        } else if (c < 0x20u8) or (c == 0x7Fu8) {
+            let digits = "0123456789abcdef"
+            let hi = usize.from((c >> 4u8) & 0x0Fu8)
+            let lo = usize.from(c & 0x0Fu8)
+            String.push_str(inout out, "\\u00")
+            String.push_str(inout out, Slice.sub(digits, hi, hi + 1usize))
+            String.push_str(inout out, Slice.sub(digits, lo, lo + 1usize))
+        } else {
+            String.push_str(inout out, Slice.sub(text, i, i + 1usize))
+        }
+    }
+    String.push_str(inout out, "\"")
+    move out
+}
+
+fn split_path_segments(p: Str) -> Vec[String] needs Alloc {
+    var segs = Vec.[String].new()
+    let n = Slice.len(p)
+    var i: usize = 0usize
+    loop {
+        loop {
+            if (i >= n) or (p[i] != '/') {
+                break
+            }
+            i = i + 1usize
+        }
+        if i >= n {
+            break
+        }
+        let start = i
+        loop {
+            if (i >= n) or (p[i] == '/') {
+                break
+            }
+            i = i + 1usize
+        }
+        let seg = Slice.sub(p, start, i)
+        if (Slice.len(seg) > 0usize) and (seg != ".") {
+            Vec.push(inout segs, String.from_str(seg))
+        }
+    }
+    move segs
+}
+
+// Computes the POSIX relative path from base to target, matching std::filesystem::relative.
+pub fn path_relative(target: Str, base: Str) -> String needs Alloc {
+    let ct = os.canonicalize(target)
+    let cb = os.canonicalize(base)
+    let ts = String.as_str(ct)
+    let bs = String.as_str(cb)
+    if (!fpath.is_absolute(ts)) or (!fpath.is_absolute(bs)) {
+        return manifest.path_normalize(target)
+    }
+    let t_segs = split_path_segments(ts)
+    let b_segs = split_path_segments(bs)
+    let tn = Vec.len(t_segs)
+    let bn = Vec.len(b_segs)
+    let min_n = if tn < bn { tn } else { bn }
+    var common: usize = 0usize
+    loop {
+        if common >= min_n {
+            break
+        }
+        if String.as_str(t_segs[common]) != String.as_str(b_segs[common]) {
+            break
+        }
+        common = common + 1usize
+    }
+    var out = String.new()
+    var first = true
+    var bi = common
+    loop {
+        if bi >= bn {
+            break
+        }
+        if !first {
+            String.push_str(inout out, "/")
+        }
+        String.push_str(inout out, "..")
+        first = false
+        bi = bi + 1usize
+    }
+    var ti = common
+    loop {
+        if ti >= tn {
+            break
+        }
+        if !first {
+            String.push_str(inout out, "/")
+        }
+        String.push_str(inout out, String.as_str(t_segs[ti]))
+        first = false
+        ti = ti + 1usize
+    }
+    if first {
+        return String.from_str(".")
+    }
+    move out
+}
+
+pub fn format_source_spec(root_dir: Str, dep_path: Str) -> String needs Alloc {
+    let rel = path_relative(dep_path, root_dir)
+    if !String.is_empty(rel) {
+        return String.fmt("path:{}", String.as_str(rel))
+    }
+    let norm = manifest.path_normalize(dep_path)
+    String.fmt("path:{}", String.as_str(norm))
+}
+
+fn should_skip_dir_name(name: Str) -> bool {
+    (name == ".git") or (name == ".stria-cache")
+}
+
+fn scan_stria_files_rec(
+    cur_dir: Str,
+    rel_prefix: Str,
+    depth: usize,
+    inout out: Vec[FileHashEntry],
+    inout err_msg: String,
+) -> bool needs Alloc {
+    if depth >= MAX_WALK_DEPTH {
+        err_msg = String.fmt("dependency directory '{}' exceeds maximum nesting depth ({})", cur_dir, MAX_WALK_DEPTH)
+        return false
+    }
+    let entries = match os.read_dir(cur_dir) {
+        .Some(es) => move es,
+        .None => {
+            err_msg = String.fmt("failed to scan dependency directory '{}'", cur_dir)
+            return false
+        }
+    }
+    let n = Vec.len(entries)
+    for i in 0usize..n {
+        let name = String.as_str(entries[i])
+        let child_abs = fpath.join(cur_dir, name)
+        let child_s = String.as_str(child_abs)
+        if os.is_symlink(child_s) {
+            continue
+        }
+        let child_rel = if Slice.len(rel_prefix) == 0usize {
+            String.from_str(name)
+        } else {
+            String.fmt("{}/{}", rel_prefix, name)
+        }
+        if os.is_dir_lstat(child_s) {
+            if !should_skip_dir_name(name) {
+                if !scan_stria_files_rec(child_s, String.as_str(child_rel), depth + 1usize, inout out, inout err_msg) {
+                    return false
+                }
+            }
+        } else if os.file_exists(child_s) and (Slice.len(name) > 6usize) and tstr.ends_with(name, ".stria") {
+            Vec.push(inout out, FileHashEntry.{ rel: move child_rel, abs: move child_abs })
+        }
+    }
+    true
+}
+
+fn sort_file_entries(in xs: Vec[FileHashEntry]) -> Vec[usize] needs Alloc {
+    let n = Vec.len(xs)
+    var order = Vec.[usize].with_capacity(n)
+    for i in 0usize..n {
+        Vec.push(inout order, i)
+    }
+    for i in 1usize..n {
+        let cur = order[i]
+        let cur_s = String.as_str(xs[cur].rel)
+        var j = i
+        loop {
+            if j == 0usize {
+                break
+            }
+            let prev = order[j - 1usize]
+            if str_lt(cur_s, String.as_str(xs[prev].rel)) {
+                order[j] = prev
+                j = j - 1usize
+            } else {
+                break
+            }
+        }
+        order[j] = cur
+    }
+    move order
+}
+
+// Computes the deterministic SHA-256 digest ("sha256:<hex>") matching src/Lockfile.cpp byte-for-byte.
+pub fn compute_dependency_digest(dep_dir: Str) -> DigestResult needs Alloc {
+    let canon_dir = os.canonicalize(dep_dir)
+    let canon_s = String.as_str(canon_dir)
+    if !os.is_dir(canon_s) {
+        let msg = String.fmt("dependency directory does not exist: '{}'", dep_dir)
+        return DigestResult.{
+            ok: false,
+            code: String.from_str("E_LOCK_DEP_MISSING"),
+            message: move msg,
+            digest: String.new(),
+        }
+    }
+
+    var files = Vec.[FileHashEntry].new()
+    let mf_path = fpath.join(canon_s, "stria.toml")
+    let mf_s = String.as_str(mf_path)
+    if (!os.is_symlink(mf_s)) and os.file_exists(mf_s) {
+        Vec.push(inout files, FileHashEntry.{ rel: String.from_str("stria.toml"), abs: move mf_path })
+    }
+
+    var stria_files = Vec.[FileHashEntry].new()
+    var scan_err = String.new()
+    if !scan_stria_files_rec(canon_s, "", 0usize, inout stria_files, inout scan_err) {
+        return DigestResult.{
+            ok: false,
+            code: String.from_str("E_LOCK_IO"),
+            message: move scan_err,
+            digest: String.new(),
+        }
+    }
+    let order = sort_file_entries(stria_files)
+    for oi in 0usize..Vec.len(order) {
+        let idx = order[oi]
+        Vec.push(
+            inout files,
+            FileHashEntry.{
+                rel: String.from_str(String.as_str(stria_files[idx].rel)),
+                abs: String.from_str(String.as_str(stria_files[idx].abs)),
+            },
+        )
+    }
+
+    var h = sha256.Sha256.new()
+    var domain: [u8; 14] = [
+        's', 't', 'r', 'i', 'a', '-', 'l', 'o', 'c', 'k', '-', 'v', '1', 0u8,
+    ]
+    sha256.Sha256.update(inout h, Slice.as_view(domain))
+    sha_update_u64_be(inout h, u64.from(Vec.len(files)))
+
+    for fi in 0usize..Vec.len(files) {
+        let rel_s = String.as_str(files[fi].rel)
+        let abs_s = String.as_str(files[fi].abs)
+        let content = match os.read_file(abs_s) {
+            .Some(b) => move b,
+            .None => {
+                let msg = String.fmt("failed to read '{}'", abs_s)
+                return DigestResult.{
+                    ok: false,
+                    code: String.from_str("E_LOCK_IO"),
+                    message: move msg,
+                    digest: String.new(),
+                }
+            }
+        }
+        sha_update_u64_be(inout h, u64.from(Slice.len(rel_s)))
+        sha256.Sha256.update(inout h, rel_s)
+        sha_update_u64_be(inout h, u64.from(Vec.len(content)))
+        sha256.Sha256.update(inout h, Vec.as_slice(content))
+    }
+
+    let raw_dig = sha256.Sha256.finish(inout h)
+    let hex_s = hex.encode(Slice.as_view(raw_dig))
+    let full_dig = String.fmt("sha256:{}", String.as_str(hex_s))
+    DigestResult.{
+        ok: true,
+        code: String.new(),
+        message: String.new(),
+        digest: move full_dig,
+    }
+}
+
+fn lock_pkg_lt(in a: LockPackage, in b: LockPackage) -> bool {
+    let an = String.as_str(a.name)
+    let bn = String.as_str(b.name)
+    if an != bn {
+        return str_lt(an, bn)
+    }
+    let asrc = String.as_str(a.source)
+    let bsrc = String.as_str(b.source)
+    if asrc != bsrc {
+        return str_lt(asrc, bsrc)
+    }
+    str_lt(String.as_str(a.digest), String.as_str(b.digest))
+}
+
+pub fn format_lockfile(in lock: Lockfile) -> String needs Alloc {
+    let n = Vec.len(lock.packages)
+    var order = Vec.[usize].with_capacity(n)
+    for i in 0usize..n {
+        Vec.push(inout order, i)
+    }
+    for i in 1usize..n {
+        let cur = order[i]
+        var j = i
+        loop {
+            if j == 0usize {
+                break
+            }
+            let prev = order[j - 1usize]
+            if lock_pkg_lt(lock.packages[cur], lock.packages[prev]) {
+                order[j] = prev
+                j = j - 1usize
+            } else {
+                break
+            }
+        }
+        order[j] = cur
+    }
+
+    var out = String.with_capacity(256usize + (n * 128usize))
+    String.push_str(inout out, "# Generated by stria lock. Do not edit by hand.\n")
+    let ver_line = String.fmt("version = {}\n", lock.version)
+    String.push_str(inout out, String.as_str(ver_line))
+    for oi in 0usize..n {
+        let idx = order[oi]
+        let esc_name = escape_toml_string(String.as_str(lock.packages[idx].name))
+        let esc_src = escape_toml_string(String.as_str(lock.packages[idx].source))
+        let esc_dig = escape_toml_string(String.as_str(lock.packages[idx].digest))
+        let block = String.fmt(
+            "\n[[package]]\nname = {}\nsource = {}\ndigest = {}\n",
+            String.as_str(esc_name),
+            String.as_str(esc_src),
+            String.as_str(esc_dig),
+        )
+        String.push_str(inout out, String.as_str(block))
+    }
+    move out
+}
+
+fn lock_parse_err(display_path: Str, detail: Str) -> LockParseResult needs Alloc {
+    let msg = String.fmt("{}: {}", display_path, detail)
+    LockParseResult.{
+        ok: false,
+        code: String.from_str("E_LOCK_PARSE"),
+        message: move msg,
+        lock: empty_lockfile(),
+    }
+}
+
+pub fn parse_lockfile(text: Str, display_path: Str) -> LockParseResult needs Alloc {
+    let doc = toml.TomlDoc.parse(text) catch |_| {
+        return lock_parse_err(display_path, "invalid TOML syntax in stria.lock")
+    }
+    let root = toml.TomlDoc.root(doc)
+    var out = empty_lockfile()
+    out.version = 0u32
+
+    let root_len = toml.TomlDoc.table_len(doc, root)
+    var saw_version = false
+    for i in 0usize..root_len {
+        let key = toml.TomlDoc.table_key_at(doc, root, i) ?? ""
+        let val_id = toml.TomlDoc.table_val_at(doc, root, i) ?? toml.TOML_NONE
+        if key == "version" {
+            match toml.TomlDoc.as_i64(doc, val_id) {
+                .Some(v) => {
+                    if v != 1i64 {
+                        return lock_parse_err(display_path, "unsupported stria.lock version (expected 1)")
+                    }
+                    out.version = 1u32
+                    saw_version = true
+                }
+                .None => {
+                    return lock_parse_err(display_path, "unsupported stria.lock version (expected 1)")
+                }
+            }
+        } else if key == "package" {
+            if toml.TomlDoc.kind(doc, val_id) != toml.ValKind.Array {
+                return lock_parse_err(display_path, "expected [[package]] array of tables")
+            }
+            let pcount = toml.TomlDoc.array_len(doc, val_id)
+            var seen_names = Vec.[String].with_capacity(pcount)
+            for pi in 0usize..pcount {
+                let elem = match toml.TomlDoc.array_get(doc, val_id, pi) {
+                    .Some(id) => id,
+                    .None => { return lock_parse_err(display_path, "invalid [[package]] entry") }
+                }
+                if toml.TomlDoc.kind(doc, elem) != toml.ValKind.Table {
+                    return lock_parse_err(display_path, "expected table in [[package]]")
+                }
+                var pkg_name = String.new()
+                var pkg_source = String.new()
+                var pkg_digest = String.new()
+                let tlen = toml.TomlDoc.table_len(doc, elem)
+                for ti in 0usize..tlen {
+                    let pk = toml.TomlDoc.table_key_at(doc, elem, ti) ?? ""
+                    let pv = toml.TomlDoc.table_val_at(doc, elem, ti) ?? toml.TOML_NONE
+                    if pk == "name" {
+                        let s = match toml.TomlDoc.as_str(doc, pv) {
+                            .Some(v) => v,
+                            .None => { return lock_parse_err(display_path, "invalid package.name") }
+                        }
+                        if Slice.len(s) == 0usize {
+                            return lock_parse_err(display_path, "invalid package.name")
+                        }
+                        pkg_name = String.from_str(s)
+                    } else if pk == "source" {
+                        let s = match toml.TomlDoc.as_str(doc, pv) {
+                            .Some(v) => v,
+                            .None => { return lock_parse_err(display_path, "invalid package.source") }
+                        }
+                        if Slice.len(s) == 0usize {
+                            return lock_parse_err(display_path, "invalid package.source")
+                        }
+                        pkg_source = String.from_str(s)
+                    } else if pk == "digest" {
+                        let s = match toml.TomlDoc.as_str(doc, pv) {
+                            .Some(v) => v,
+                            .None => { return lock_parse_err(display_path, "invalid package.digest (expected sha256:<64 lowercase hex>)") }
+                        }
+                        if !is_valid_sha256_digest(s) {
+                            return lock_parse_err(display_path, "invalid package.digest (expected sha256:<64 lowercase hex>)")
+                        }
+                        pkg_digest = String.from_str(s)
+                    } else {
+                        let detail = String.fmt("unknown package key '{}'", pk)
+                        return lock_parse_err(display_path, String.as_str(detail))
+                    }
+                }
+                if String.is_empty(pkg_name) or String.is_empty(pkg_source) or String.is_empty(pkg_digest) {
+                    return lock_parse_err(display_path, "incomplete [[package]] entry (requires name, source, digest)")
+                }
+                for si in 0usize..Vec.len(seen_names) {
+                    if String.as_str(seen_names[si]) == String.as_str(pkg_name) {
+                        let detail = String.fmt("duplicate package '{}'", String.as_str(pkg_name))
+                        return lock_parse_err(display_path, String.as_str(detail))
+                    }
+                }
+                Vec.push(inout seen_names, String.from_str(String.as_str(pkg_name)))
+                Vec.push(
+                    inout out.packages,
+                    LockPackage.{ name: move pkg_name, source: move pkg_source, digest: move pkg_digest },
+                )
+            }
+        } else {
+            let detail = String.fmt("unknown top-level key '{}'", key)
+            return lock_parse_err(display_path, String.as_str(detail))
+        }
+    }
+
+    if (!saw_version) or (out.version != 1u32) {
+        return lock_parse_err(display_path, "missing 'version = 1' header in stria.lock")
+    }
+    LockParseResult.{
+        ok: true,
+        code: String.new(),
+        message: String.new(),
+        lock: move out,
+    }
+}
+
+pub fn load_lockfile(path: Str) -> LockParseResult needs Alloc {
+    if !os.file_exists(path) {
+        let msg = String.fmt("lockfile '{}' does not exist (run 'stria lock' to generate it)", path)
+        return LockParseResult.{
+            ok: false,
+            code: String.from_str("E_LOCK_MISSING"),
+            message: move msg,
+            lock: empty_lockfile(),
+        }
+    }
+    let text = match os.read_file_string(path) {
+        .Some(s) => move s,
+        .None => {
+            let msg = String.fmt("failed to read '{}'", path)
+            return LockParseResult.{
+                ok: false,
+                code: String.from_str("E_LOCK_IO"),
+                message: move msg,
+                lock: empty_lockfile(),
+            }
+        }
+    }
+    parse_lockfile(String.as_str(text), path)
+}
+
+pub fn write_lockfile_atomic(path: Str, in lock: Lockfile) -> LockResult needs Alloc {
+    let content = format_lockfile(lock)
+    if !os.write_file_atomic(path, String.as_str(content)) {
+        let msg = String.fmt("failed to write lockfile '{}'", path)
+        return err_result("E_LOCK_IO", String.as_str(msg))
+    }
+    ok_result()
+}
+
+pub fn parse_dep_override_arg(arg: Str) -> OverrideParseResult needs Alloc {
+    let n = Slice.len(arg)
+    var eq_pos = n
+    for i in 0usize..n {
+        if arg[i] == '=' {
+            eq_pos = i
+            break
+        }
+    }
+    if eq_pos >= n {
+        let msg = String.fmt("invalid '--override' value '{}' (expected '<name>=<path>')", arg)
+        return OverrideParseResult.{
+            ok: false,
+            code: String.from_str("E_CLI_INVALID_OVERRIDE"),
+            message: move msg,
+            item: DepOverride.{ name: String.new(), path: String.new() },
+        }
+    }
+    let name = Slice.sub(arg, 0usize, eq_pos)
+    let path_str = Slice.sub(arg, eq_pos + 1usize, n)
+    if Slice.len(name) == 0usize {
+        let msg = String.fmt("invalid '--override' value '{}': dependency name must not be empty", arg)
+        return OverrideParseResult.{
+            ok: false,
+            code: String.from_str("E_CLI_INVALID_OVERRIDE"),
+            message: move msg,
+            item: DepOverride.{ name: String.new(), path: String.new() },
+        }
+    }
+    for i in 0usize..Slice.len(name) {
+        let c = name[i]
+        if (c == '/') or (c == '\\') or (c == 0u8) {
+            let msg = String.fmt("invalid '--override' dependency name '{}'", name)
+            return OverrideParseResult.{
+                ok: false,
+                code: String.from_str("E_CLI_INVALID_OVERRIDE"),
+                message: move msg,
+                item: DepOverride.{ name: String.new(), path: String.new() },
+            }
+        }
+    }
+    if Slice.len(path_str) == 0usize {
+        let msg = String.fmt("invalid '--override' value '{}': override path must not be empty", arg)
+        return OverrideParseResult.{
+            ok: false,
+            code: String.from_str("E_CLI_INVALID_OVERRIDE"),
+            message: move msg,
+            item: DepOverride.{ name: String.new(), path: String.new() },
+        }
+    }
+    for i in 0usize..Slice.len(path_str) {
+        if path_str[i] == 0u8 {
+            let msg = String.fmt("invalid '--override' value '{}': override path contains NUL", arg)
+            return OverrideParseResult.{
+                ok: false,
+                code: String.from_str("E_CLI_INVALID_OVERRIDE"),
+                message: move msg,
+                item: DepOverride.{ name: String.new(), path: String.new() },
+            }
+        }
+    }
+    if !os.is_dir(path_str) {
+        let msg = String.fmt("override path for dependency '{}' is not an existing directory: '{}'", name, path_str)
+        return OverrideParseResult.{
+            ok: false,
+            code: String.from_str("E_CLI_INVALID_OVERRIDE"),
+            message: move msg,
+            item: DepOverride.{ name: String.new(), path: String.new() },
+        }
+    }
+    let canon = os.canonicalize(path_str)
+    OverrideParseResult.{
+        ok: true,
+        code: String.new(),
+        message: String.new(),
+        item: DepOverride.{ name: String.from_str(name), path: move canon },
+    }
+}
+
+pub fn set_dep_override(inout overrides: Vec[DepOverride], in item: DepOverride) needs Alloc {
+    let n = Vec.len(overrides)
+    for i in 0usize..n {
+        if String.as_str(overrides[i].name) == String.as_str(item.name) {
+            overrides[i].path = String.from_str(String.as_str(item.path))
+            return
+        }
+    }
+    Vec.push(
+        inout overrides,
+        DepOverride.{
+            name: String.from_str(String.as_str(item.name)),
+            path: String.from_str(String.as_str(item.path)),
+        },
+    )
+}
+
+fn find_override(in overrides: Vec[DepOverride], alias: Str) -> Option[usize] {
+    let n = Vec.len(overrides)
+    for i in 0usize..n {
+        if String.as_str(overrides[i].name) == alias {
+            return Option.[usize].Some(i)
+        }
+    }
+    Option.[usize].None
+}
+
+// Resolves ${STRIA_CACHE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/stria}/pkg.
+pub fn resolve_pkg_cache_root() -> Option[String] needs Alloc {
+    match os.get_env("STRIA_CACHE_DIR") {
+        .Some(v) => {
+            if !String.is_empty(v) {
+                let abs = manifest.path_abs(String.as_str(v))
+                return Option.[String].Some(fpath.join(String.as_str(abs), "pkg"))
+            }
+        }
+        .None => {}
+    }
+    match os.get_env("XDG_CACHE_HOME") {
+        .Some(xdg) => {
+            let xs = String.as_str(xdg)
+            if (Slice.len(xs) > 0usize) and fpath.is_absolute(xs) {
+                let s1 = fpath.join(xs, "stria")
+                return Option.[String].Some(fpath.join(String.as_str(s1), "pkg"))
+            }
+        }
+        .None => {}
+    }
+    match os.get_env("HOME") {
+        .Some(home) => {
+            let hs = String.as_str(home)
+            if (Slice.len(hs) > 0usize) and fpath.is_absolute(hs) {
+                let s1 = fpath.join(hs, ".cache")
+                let s2 = fpath.join(String.as_str(s1), "stria")
+                return Option.[String].Some(fpath.join(String.as_str(s2), "pkg"))
+            }
+        }
+        .None => {}
+    }
+    Option.[String].None
+}
+
+pub fn resolve_lockfile_path(in m: manifest.Manifest) -> String needs Alloc {
+    if !m.has_workspace {
+        match manifest.find_workspace_root(String.as_str(m.root_dir)) {
+            .Some(ws_mf) => {
+                let ws_root = manifest.path_parent(String.as_str(ws_mf))
+                return fpath.join(ws_root, "stria.lock")
+            }
+            .None => {}
+        }
+    }
+    fpath.join(String.as_str(m.root_dir), "stria.lock")
+}
+
+fn check_safe_vendored_candidate(root_s: Str, base_s: Str, alias: Str) -> Option[String] needs Alloc {
+    if !manifest.is_valid_package_name(alias) {
+        return Option.[String].None
+    }
+    if os.is_symlink(base_s) or (!os.is_dir_lstat(base_s)) {
+        return Option.[String].None
+    }
+    if !manifest.path_is_strictly_inside(base_s, root_s) {
+        return Option.[String].None
+    }
+    let cand = fpath.join(base_s, alias)
+    let cand_s = String.as_str(cand)
+    if os.is_symlink(cand_s) or (!os.is_dir_lstat(cand_s)) {
+        return Option.[String].None
+    }
+    if !manifest.path_is_strictly_inside(cand_s, root_s) {
+        return Option.[String].None
+    }
+    os.canonicalize_checked(cand_s)
+}
+
+fn find_vendored_dep_dir(in lock_root: manifest.Manifest, alias: Str) -> Option[String] needs Alloc {
+    let root_s = String.as_str(lock_root.root_dir)
+    if lock_root.has_vendor_dir and (!String.is_empty(lock_root.vendor_dir)) {
+        let base = fpath.join(root_s, String.as_str(lock_root.vendor_dir))
+        match check_safe_vendored_candidate(root_s, String.as_str(base), alias) {
+            .Some(v) => { return Option.[String].Some(move v) }
+            .None => {}
+        }
+    }
+    let def_base = fpath.join(root_s, "vendor")
+    check_safe_vendored_candidate(root_s, String.as_str(def_base), alias)
+}
+
+fn find_cached_pkg_dir(sha_hex: Str) -> Option[String] needs Alloc {
+    if !manifest.is_valid_hex_string(sha_hex, 64usize) {
+        return Option.[String].None
+    }
+    let cache_root = match resolve_pkg_cache_root() {
+        .Some(r) => move r,
+        .None => { return Option.[String].None }
+    }
+    let cand = fpath.join(String.as_str(cache_root), sha_hex)
+    if os.is_dir(String.as_str(cand)) {
+        return Option.[String].Some(os.canonicalize(String.as_str(cand)))
+    }
+    Option.[String].None
+}
+
+fn find_locked_pkg(in lock: Lockfile, name: Str) -> Option[usize] {
+    let n = Vec.len(lock.packages)
+    for i in 0usize..n {
+        if String.as_str(lock.packages[i].name) == name {
+            return Option.[usize].Some(i)
+        }
+    }
+    Option.[usize].None
+}
+
+fn extract_archive_sha_from_source(src: Str) -> Option[Str] {
+    match tstr.rfind(src, "#sha256:") {
+        .Some(pos) => {
+            let hex_s = Slice.sub(src, pos + 8usize, Slice.len(src))
+            if manifest.is_valid_hex_string(hex_s, 64usize) {
+                return Option.[Str].Some(hex_s)
+            }
+            Option.[Str].None
+        }
+        .None => Option.[Str].None,
+    }
+}
+
+fn contains_symlink_rec_opt(dir_path: Str, depth: usize, skip_git: bool) -> bool needs Alloc {
+    if depth >= MAX_WALK_DEPTH {
+        return true
+    }
+    let entries = match os.read_dir(dir_path) {
+        .Some(es) => move es,
+        .None => { return true }
+    }
+    for i in 0usize..Vec.len(entries) {
+        let name = String.as_str(entries[i])
+        let child = fpath.join(dir_path, name)
+        let cs = String.as_str(child)
+        if os.is_symlink(cs) {
+            return true
+        }
+        if os.is_dir_lstat(cs) {
+            if skip_git and (name == ".git") {
+                continue
+            }
+            if contains_symlink_rec_opt(cs, depth + 1usize, skip_git) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+fn contains_symlink_rec(dir_path: Str, depth: usize) -> bool needs Alloc {
+    contains_symlink_rec_opt(dir_path, depth, false)
+}
+
+fn is_safe_tar_entry_path(raw: Str) -> bool {
+    let n = Slice.len(raw)
+    if (n == 0usize) or (n > 4096usize) {
+        return false
+    }
+    if (raw[0usize] == '/') or (raw[0usize] == '\\') {
+        return false
+    }
+    if (n >= 2usize) and (raw[1usize] == ':') {
+        return false
+    }
+    for i in 0usize..n {
+        let c = raw[i]
+        if (c < 0x20u8) or (c == 0x7Fu8) or (c == '\\') {
+            return false
+        }
+    }
+    !manifest.has_traversal_segment(raw)
+}
+
+fn parse_tar_octal(field: view [u8]) -> Option[u64] {
+    let n = Slice.len(field)
+    if (n > 0usize) and ((field[0usize] & 0x80u8) != 0u8) {
+        // Reject negative GNU base-256 integers (sign bit 0x40 set).
+        if (field[0usize] & 0x40u8) != 0u8 {
+            return Option.[u64].None
+        }
+        var acc: u64 = u64.from(field[0usize] & 0x7Fu8)
+        for i in 1usize..n {
+            if acc > (18446744073709551615u64 >> 8u64) {
+                return Option.[u64].None
+            }
+            acc = (acc << 8u64) | u64.from(field[i])
+        }
+        return Option.[u64].Some(acc)
+    }
+    var i: usize = 0usize
+    loop {
+        if (i >= n) or ((field[i] != ' ') and (field[i] != 0u8)) {
+            break
+        }
+        i = i + 1usize
+    }
+    if i >= n {
+        return Option.[u64].Some(0u64)
+    }
+    var acc: u64 = 0u64
+    var saw_digit = false
+    loop {
+        if i >= n {
+            break
+        }
+        let c = field[i]
+        if (c == 0u8) or (c == ' ') {
+            break
+        }
+        if (c < '0') or (c > '7') {
+            return Option.[u64].None
+        }
+        saw_digit = true
+        if acc > (18446744073709551615u64 >> 3u64) {
+            return Option.[u64].None
+        }
+        acc = (acc << 3u64) | u64.from(c - '0')
+        i = i + 1usize
+    }
+    if !saw_digit {
+        return Option.[u64].None
+    }
+    loop {
+        if i >= n {
+            break
+        }
+        let tc = field[i]
+        if (tc != 0u8) and (tc != ' ') {
+            return Option.[u64].None
+        }
+        i = i + 1usize
+    }
+    Option.[u64].Some(acc)
+}
+
+fn read_cstr_field(field: view [u8]) -> Str {
+    let n = Slice.len(field)
+    var end: usize = 0usize
+    loop {
+        if (end >= n) or (field[end] == 0u8) {
+            break
+        }
+        end = end + 1usize
+    }
+    Slice.sub(field, 0usize, end)
+}
+
+fn is_zero_block(block: view [u8]) -> bool {
+    for i in 0usize..512usize {
+        if block[i] != 0u8 {
+            return false
+        }
+    }
+    true
+}
+
+fn verify_tar_checksum(block: view [u8]) -> bool {
+    let expected = match parse_tar_octal(Slice.sub(block, 148usize, 156usize)) {
+        .Some(v) => v,
+        .None => { return false }
+    }
+    var unsigned_sum: u64 = 0u64
+    for i in 0usize..512usize {
+        let b = if (i >= 148usize) and (i < 156usize) { ' ' } else { block[i] }
+        unsigned_sum = unsigned_sum + u64.from(b)
+    }
+    unsigned_sum == expected
+}
+
+fn parse_pax_records(data: view [u8], inout pax_path: String, inout has_pax_path: bool, inout pax_size: u64, inout has_pax_size: bool) -> bool needs Alloc {
+    let n = Slice.len(data)
+    let max_sz_u64 = u64.from(MAX_ARCHIVE_BYTES)
+    var pos: usize = 0usize
+    loop {
+        if pos >= n {
+            break
+        }
+        let rem = n - pos
+        var sp = pos
+        loop {
+            if (sp >= n) or (data[sp] == ' ') {
+                break
+            }
+            sp = sp + 1usize
+        }
+        if (sp == pos) or (sp >= n) {
+            return false
+        }
+        var rec_len: usize = 0usize
+        for di in pos..sp {
+            let c = data[di]
+            if (c < '0') or (c > '9') {
+                return false
+            }
+            let d = usize.from(c - '0')
+            if (d > rem) or (rec_len > ((rem - d) / 10usize)) {
+                return false
+            }
+            rec_len = (rec_len * 10usize) + d
+        }
+        let prefix_len = (sp - pos) + 1usize
+        if (rec_len < (prefix_len + 1usize)) or (rec_len > rem) {
+            return false
+        }
+        let rec_end = pos + rec_len
+        if data[rec_end - 1usize] != '\n' {
+            return false
+        }
+        let body_end = rec_end - 1usize
+        let kv = Slice.sub(data, sp + 1usize, body_end)
+        var eq = Slice.len(kv)
+        for ei in 0usize..Slice.len(kv) {
+            if kv[ei] == '=' {
+                eq = ei
+                break
+            }
+        }
+        if (eq == 0usize) or (eq >= Slice.len(kv)) {
+            return false
+        }
+        let k = Slice.sub(kv, 0usize, eq)
+        let v = Slice.sub(kv, eq + 1usize, Slice.len(kv))
+        if k == "path" {
+            pax_path = String.from_str(v)
+            has_pax_path = true
+        } else if k == "size" {
+            let vlen = Slice.len(v)
+            if vlen == 0usize {
+                return false
+            }
+            var sz_acc: u64 = 0u64
+            for si in 0usize..vlen {
+                let c = v[si]
+                if (c < '0') or (c > '9') {
+                    return false
+                }
+                let d = u64.from(c - '0')
+                if (sz_acc > (max_sz_u64 / 10u64)) or ((sz_acc * 10u64) > (max_sz_u64 - d)) {
+                    return false
+                }
+                sz_acc = (sz_acc * 10u64) + d
+            }
+            pax_size = sz_acc
+            has_pax_size = true
+        }
+        pos = rec_end
+    }
+    true
+}
+
+fn ensure_dir_no_symlinks(root_dir: Str, rel_dir: Str) -> bool needs Alloc {
+    if os.is_symlink(root_dir) or (!os.is_dir_lstat(root_dir)) {
+        return false
+    }
+    let n = Slice.len(rel_dir)
+    if n == 0usize {
+        return true
+    }
+    var cur = String.from_str(root_dir)
+    var pos: usize = 0usize
+    loop {
+        loop {
+            if (pos < n) and (rel_dir[pos] == '/') {
+                pos = pos + 1usize
+            } else {
+                break
+            }
+        }
+        if pos >= n {
+            break
+        }
+        var end = pos
+        loop {
+            if (end < n) and (rel_dir[end] != '/') {
+                end = end + 1usize
+            } else {
+                break
+            }
+        }
+        let seg = Slice.sub(rel_dir, pos, end)
+        pos = end
+        if (seg == ".") or (seg == "..") or (Slice.len(seg) == 0usize) {
+            return false
+        }
+        let next_dir = fpath.join(String.as_str(cur), seg)
+        let next_s = String.as_str(next_dir)
+        if os.is_symlink(next_s) {
+            return false
+        }
+        if os.path_exists_lstat(next_s) {
+            if !os.is_dir_lstat(next_s) {
+                return false
+            }
+        } else {
+            if !os.mkdir_all(next_s) {
+                return false
+            }
+            if os.is_symlink(next_s) or (!os.is_dir_lstat(next_s)) {
+                return false
+            }
+        }
+        cur = move next_dir
+    }
+    true
+}
+
+fn strip_leading_dotslash(p: Str) -> Str {
+    var cur = p
+    loop {
+        if tstr.starts_with(cur, "./") {
+            cur = Slice.sub(cur, 2usize, Slice.len(cur))
+        } else {
+            break
+        }
+    }
+    var end = Slice.len(cur)
+    loop {
+        if (end > 0usize) and (cur[end - 1usize] == '/') {
+            end = end - 1usize
+        } else {
+            break
+        }
+    }
+    Slice.sub(cur, 0usize, end)
+}
+
+fn extract_tar_safe(tar_bytes: view [u8], dest_dir: Str, inout err_code: String, inout err_msg: String) -> bool needs Alloc {
+    let total_len = Slice.len(tar_bytes)
+    if total_len < 512usize {
+        err_code = String.from_str("E_PKG_ARCHIVE")
+        err_msg = String.from_str("archive is truncated or not a valid tar archive")
+        return false
+    }
+
+    var pos: usize = 0usize
+    var file_count: usize = 0usize
+    var total_extracted: usize = 0usize
+    var saw_any_header = false
+
+    var next_long_name = String.new()
+    var has_long_name = false
+    var pax_path = String.new()
+    var has_pax_path = false
+    var pax_size: u64 = 0u64
+    var has_pax_size = false
+
+    loop {
+        if (pos + 512usize) > total_len {
+            if !saw_any_header {
+                err_code = String.from_str("E_PKG_ARCHIVE")
+                err_msg = String.from_str("invalid or empty tar archive")
+                return false
+            }
+            break
+        }
+        let hdr = Slice.sub(tar_bytes, pos, pos + 512usize)
+        pos = pos + 512usize
+        if is_zero_block(hdr) {
+            break
+        }
+        if !verify_tar_checksum(hdr) {
+            err_code = String.from_str("E_PKG_ARCHIVE")
+            err_msg = String.from_str("corrupted tar header checksum in archive")
+            return false
+        }
+        saw_any_header = true
+        file_count = file_count + 1usize
+        if file_count > MAX_TAR_FILES {
+            err_code = String.from_str("E_PKG_ARCHIVE")
+            err_msg = String.from_str("archive exceeds maximum allowed header count")
+            return false
+        }
+
+        let hdr_size = match parse_tar_octal(Slice.sub(hdr, 124usize, 136usize)) {
+            .Some(v) => v,
+            .None => {
+                err_code = String.from_str("E_PKG_ARCHIVE")
+                err_msg = String.from_str("invalid tar entry size")
+                return false
+            }
+        }
+        let typeflag = hdr[156usize]
+        let is_meta_hdr = (typeflag == 'x') or (typeflag == 'g') or (typeflag == 'L')
+        let entry_size_u64 = if has_pax_size and (!is_meta_hdr) { pax_size } else { hdr_size }
+        if entry_size_u64 > u64.from(MAX_ARCHIVE_BYTES) {
+            err_code = String.from_str("E_PKG_ARCHIVE")
+            err_msg = String.from_str("tar archive entry exceeds maximum allowed size")
+            return false
+        }
+        let entry_size = usize.trunc(entry_size_u64)
+        let padded_size = ((entry_size + 511usize) / 512usize) * 512usize
+        if (entry_size > (total_len - pos)) or (padded_size > (total_len - pos)) {
+            err_code = String.from_str("E_PKG_ARCHIVE")
+            err_msg = String.from_str("truncated tar archive entry payload")
+            return false
+        }
+        let payload = Slice.sub(tar_bytes, pos, pos + entry_size)
+        pos = pos + padded_size
+
+        if (typeflag == 'x') or (typeflag == 'g') {
+            if !parse_pax_records(payload, inout pax_path, inout has_pax_path, inout pax_size, inout has_pax_size) {
+                err_code = String.from_str("E_PKG_ARCHIVE")
+                err_msg = String.from_str("malformed PAX extended header in tar archive")
+                return false
+            }
+            continue
+        }
+        if typeflag == 'L' {
+            let lname = read_cstr_field(payload)
+            next_long_name = String.from_str(lname)
+            has_long_name = true
+            continue
+        }
+
+        // Reject symlinks, hardlinks, device nodes, FIFOs, and unknown entry types.
+        let is_reg = (typeflag == '0') or (typeflag == 0u8)
+        let is_dir = typeflag == '5'
+        if (!is_reg) and (!is_dir) {
+            err_code = String.from_str("E_PKG_ARCHIVE_UNSAFE")
+            err_msg = String.from_str("archive contains unsupported or unsafe entry type (symlinks/hardlinks/devices are forbidden)")
+            return false
+        }
+
+        var full_name = String.new()
+        if has_pax_path {
+            full_name = String.from_str(String.as_str(pax_path))
+        } else if has_long_name {
+            full_name = String.from_str(String.as_str(next_long_name))
+        } else {
+            let is_ustar = Slice.sub(hdr, 257usize, 262usize) == "ustar"
+            let prefix = if is_ustar { read_cstr_field(Slice.sub(hdr, 345usize, 500usize)) } else { "" }
+            let name = read_cstr_field(Slice.sub(hdr, 0usize, 100usize))
+            if Slice.len(prefix) > 0usize {
+                full_name = String.fmt("{}/{}", prefix, name)
+            } else {
+                full_name = String.from_str(name)
+            }
+        }
+        has_long_name = false
+        has_pax_path = false
+        has_pax_size = false
+        pax_size = 0u64
+
+        let raw_entry = String.as_str(full_name)
+        if (Slice.len(raw_entry) > 0usize) and ((raw_entry[0usize] == '/') or (raw_entry[0usize] == '\\')) {
+            err_code = String.from_str("E_PKG_ARCHIVE_UNSAFE")
+            err_msg = String.fmt("archive entry '{}' uses an absolute path", raw_entry)
+            return false
+        }
+        if manifest.has_traversal_segment(raw_entry) {
+            err_code = String.from_str("E_PKG_ARCHIVE_UNSAFE")
+            err_msg = String.fmt("archive entry '{}' contains path traversal '..'", raw_entry)
+            return false
+        }
+        let cleaned = strip_leading_dotslash(raw_entry)
+        if (Slice.len(cleaned) == 0usize) or (cleaned == ".") {
+            if is_reg {
+                err_code = String.from_str("E_PKG_ARCHIVE_UNSAFE")
+                err_msg = String.fmt("archive regular file entry '{}' resolves to an empty path", raw_entry)
+                return false
+            }
+            continue
+        }
+        if !is_safe_tar_entry_path(cleaned) {
+            err_code = String.from_str("E_PKG_ARCHIVE_UNSAFE")
+            err_msg = String.fmt("archive entry '{}' has an unsafe path", raw_entry)
+            return false
+        }
+
+        if entry_size > (MAX_ARCHIVE_BYTES - total_extracted) {
+            err_code = String.from_str("E_PKG_ARCHIVE")
+            err_msg = String.from_str("archive exceeds maximum allowed extracted size")
+            return false
+        }
+        total_extracted = total_extracted + entry_size
+
+        let dest_path = fpath.join(dest_dir, cleaned)
+        let dest_s = String.as_str(dest_path)
+        if !manifest.path_is_strictly_inside(dest_s, dest_dir) {
+            err_code = String.from_str("E_PKG_ARCHIVE_UNSAFE")
+            err_msg = String.fmt("archive entry '{}' escapes extraction directory", raw_entry)
+            return false
+        }
+
+        if is_dir {
+            if !ensure_dir_no_symlinks(dest_dir, cleaned) {
+                err_code = String.from_str("E_PKG_ARCHIVE_UNSAFE")
+                err_msg = String.fmt("failed to safely create archive directory '{}'", dest_s)
+                return false
+            }
+        } else {
+            let parent_rel = manifest.path_parent(cleaned)
+            if (Slice.len(parent_rel) > 0usize) and (parent_rel != ".") {
+                if !ensure_dir_no_symlinks(dest_dir, parent_rel) {
+                    err_code = String.from_str("E_PKG_ARCHIVE_UNSAFE")
+                    err_msg = String.fmt("failed to safely create parent directory for '{}'", dest_s)
+                    return false
+                }
+            }
+            if os.is_symlink(dest_s) {
+                err_code = String.from_str("E_PKG_ARCHIVE_UNSAFE")
+                err_msg = String.fmt("refusing to overwrite symlink '{}'", dest_s)
+                return false
+            }
+            if !os.write_file_nofollow(dest_s, payload) {
+                err_code = String.from_str("E_LOCK_IO")
+                err_msg = String.fmt("failed to extract archive file '{}'", dest_s)
+                return false
+            }
+        }
+    }
+
+    if !saw_any_header {
+        err_code = String.from_str("E_PKG_ARCHIVE")
+        err_msg = String.from_str("archive contains no valid tar headers")
+        return false
+    }
+    true
+}
+
+fn commit_staging_dir_atomic(staging_dir: Str, final_dir: Str, inout err_msg: String) -> bool needs Alloc {
+    if os.is_dir(final_dir) {
+        let _ = os.remove_dir_all(staging_dir)
+        return true
+    }
+    if os.rename_path(staging_dir, final_dir) {
+        return true
+    }
+    if os.is_dir(final_dir) {
+        let _ = os.remove_dir_all(staging_dir)
+        return true
+    }
+    let _ = os.remove_dir_all(staging_dir)
+    err_msg = String.fmt("failed to commit cached package directory '{}'", final_dir)
+    false
+}
+
+fn fetch_and_cache_url_dep(
+    alias: Str,
+    url: Str,
+    expected_sha256: Str,
+    offline: bool,
+) -> FetchResult needs Alloc {
+    let source_str = String.fmt("url+{}#sha256:{}", url, expected_sha256)
+    let cache_root = match resolve_pkg_cache_root() {
+        .Some(r) => move r,
+        .None => {
+            return FetchResult.{
+                ok: false,
+                code: String.from_str("E_PKG_CACHE"),
+                message: String.from_str("cannot determine package cache directory (set STRIA_CACHE_DIR, XDG_CACHE_HOME, or HOME)"),
+                dir: String.new(),
+                source: move source_str,
+                vendored: false,
+                cached: false,
+            }
+        }
+    }
+    let final_dir = fpath.join(String.as_str(cache_root), expected_sha256)
+    if os.is_dir(String.as_str(final_dir)) {
+        return FetchResult.{
+            ok: true,
+            code: String.new(),
+            message: String.new(),
+            dir: os.canonicalize(String.as_str(final_dir)),
+            source: move source_str,
+            vendored: false,
+            cached: true,
+        }
+    }
+
+    if offline {
+        let msg = String.fmt(
+            "dependency '{}' is not cached or vendored and cannot be fetched in '--offline' mode",
+            alias,
+        )
+        return FetchResult.{
+            ok: false,
+            code: String.from_str("E_OFFLINE_MISSING"),
+            message: move msg,
+            dir: String.new(),
+            source: move source_str,
+            vendored: false,
+            cached: false,
+        }
+    }
+
+    if !manifest.is_safe_archive_url(url) {
+        let msg = String.fmt("invalid archive URL '{}' for dependency '{}'", url, alias)
+        return FetchResult.{
+            ok: false,
+            code: String.from_str("E_PKG_URL"),
+            message: move msg,
+            dir: String.new(),
+            source: move source_str,
+            vendored: false,
+            cached: false,
+        }
+    }
+
+    let stage_root = match os.make_temp_dir_in(String.as_str(cache_root), ".stage_url") {
+        .Some(d) => move d,
+        .None => {
+            return FetchResult.{
+                ok: false,
+                code: String.from_str("E_LOCK_IO"),
+                message: String.from_str("failed to create staging directory in package cache"),
+                dir: String.new(),
+                source: move source_str,
+                vendored: false,
+                cached: false,
+            }
+        }
+    }
+    let stage_root_s = String.as_str(stage_root)
+
+    var raw_bytes = Vec.[u8].new()
+    if tstr.starts_with(url, "file://") {
+        let local_path = Slice.sub(url, 7usize, Slice.len(url))
+        if (!os.file_exists(local_path)) or os.is_dir(local_path) {
+            let _ = os.remove_dir_all(stage_root_s)
+            let msg = String.fmt("local archive file '{}' for dependency '{}' does not exist", local_path, alias)
+            return FetchResult.{
+                ok: false,
+                code: String.from_str("E_PKG_FETCH"),
+                message: move msg,
+                dir: String.new(),
+                source: move source_str,
+                vendored: false,
+                cached: false,
+            }
+        }
+        match os.read_file(local_path) {
+            .Some(b) => { raw_bytes = move b }
+            .None => {
+                let _ = os.remove_dir_all(stage_root_s)
+                let msg = String.fmt("failed to read local archive '{}'", local_path)
+                return FetchResult.{
+                    ok: false,
+                    code: String.from_str("E_PKG_FETCH"),
+                    message: move msg,
+                    dir: String.new(),
+                    source: move source_str,
+                    vendored: false,
+                    cached: false,
+                }
+            }
+        }
+    } else {
+        let curl_bin = match os.resolve_in_path("curl") {
+            .Some(p) => move p,
+            .None => {
+                let _ = os.remove_dir_all(stage_root_s)
+                return FetchResult.{
+                    ok: false,
+                    code: String.from_str("E_PKG_FETCH"),
+                    message: String.from_str("cannot find 'curl' in PATH to fetch remote archive"),
+                    dir: String.new(),
+                    source: move source_str,
+                    vendored: false,
+                    cached: false,
+                }
+            }
+        }
+        let dl_file = fpath.join(stage_root_s, "archive.bin")
+        var cargs = Vec.[String].new()
+        Vec.push(inout cargs, String.from_str("--fail"))
+        Vec.push(inout cargs, String.from_str("--silent"))
+        Vec.push(inout cargs, String.from_str("--show-error"))
+        Vec.push(inout cargs, String.from_str("--location"))
+        Vec.push(inout cargs, String.from_str("--proto"))
+        Vec.push(inout cargs, String.from_str("=http,https"))
+        Vec.push(inout cargs, String.from_str("--proto-redir"))
+        Vec.push(inout cargs, String.from_str("=http,https"))
+        Vec.push(inout cargs, String.from_str("--max-redirs"))
+        Vec.push(inout cargs, String.from_str("5"))
+        Vec.push(inout cargs, String.from_str("--max-filesize"))
+        Vec.push(inout cargs, String.from_str("134217728"))
+        Vec.push(inout cargs, String.from_str("--output"))
+        Vec.push(inout cargs, String.from_str(String.as_str(dl_file)))
+        Vec.push(inout cargs, String.from_str("--"))
+        Vec.push(inout cargs, String.from_str(url))
+        let exec_cap = os.spawn_capture_strings(String.as_str(curl_bin), cargs)
+        if (!exec_cap.ok) or (exec_cap.exit_code != 0) {
+            let _ = os.remove_dir_all(stage_root_s)
+            let msg = String.fmt("failed to download archive '{}' for dependency '{}': {}", url, alias, tstr.trim(String.as_str(exec_cap.stderr)))
+            return FetchResult.{
+                ok: false,
+                code: String.from_str("E_PKG_FETCH"),
+                message: move msg,
+                dir: String.new(),
+                source: move source_str,
+                vendored: false,
+                cached: false,
+            }
+        }
+        match os.read_file(String.as_str(dl_file)) {
+            .Some(b) => { raw_bytes = move b }
+            .None => {
+                let _ = os.remove_dir_all(stage_root_s)
+                return FetchResult.{
+                    ok: false,
+                    code: String.from_str("E_PKG_FETCH"),
+                    message: String.from_str("failed to read downloaded archive"),
+                    dir: String.new(),
+                    source: move source_str,
+                    vendored: false,
+                    cached: false,
+                }
+            }
+        }
+    }
+
+    if Vec.len(raw_bytes) > MAX_ARCHIVE_BYTES {
+        let _ = os.remove_dir_all(stage_root_s)
+        return FetchResult.{
+            ok: false,
+            code: String.from_str("E_PKG_ARCHIVE"),
+            message: String.from_str("archive exceeds maximum allowed size"),
+            dir: String.new(),
+            source: move source_str,
+            vendored: false,
+            cached: false,
+        }
+    }
+
+    // Verify archive SHA-256 before decompression or extraction.
+    let actual_sha = sha256_hex(Vec.as_slice(raw_bytes))
+    if String.as_str(actual_sha) != expected_sha256 {
+        let _ = os.remove_dir_all(stage_root_s)
+        let msg = String.fmt(
+            "SHA-256 mismatch for dependency '{}' archive '{}': expected {}, got {}",
+            alias,
+            url,
+            expected_sha256,
+            String.as_str(actual_sha),
+        )
+        return FetchResult.{
+            ok: false,
+            code: String.from_str("E_PKG_SHA256_MISMATCH"),
+            message: move msg,
+            dir: String.new(),
+            source: move source_str,
+            vendored: false,
+            cached: false,
+        }
+    }
+
+    // Decompress gzip when magic bytes match 0x1F 0x8B. Otherwise treat input as raw tar.
+    var tar_bytes = Vec.[u8].new()
+    let raw_slice = Vec.as_slice(raw_bytes)
+    let is_gz = (Slice.len(raw_slice) >= 2usize) and (raw_slice[0usize] == 0x1Fu8) and (raw_slice[1usize] == 0x8Bu8)
+    if is_gz {
+        var gz_ok = true
+        let decomp = gzip.decompress_limited(raw_slice, MAX_ARCHIVE_BYTES) catch |_| {
+            gz_ok = false
+            Vec.[u8].new()
+        }
+        if !gz_ok {
+            let _ = os.remove_dir_all(stage_root_s)
+            let msg = String.fmt("failed to decompress gzip archive for dependency '{}'", alias)
+            return FetchResult.{
+                ok: false,
+                code: String.from_str("E_PKG_ARCHIVE"),
+                message: move msg,
+                dir: String.new(),
+                source: move source_str,
+                vendored: false,
+                cached: false,
+            }
+        }
+        tar_bytes = move decomp
+    } else {
+        tar_bytes = move raw_bytes
+    }
+
+    let extract_dir = fpath.join(stage_root_s, "extract")
+    if !os.mkdir_all(String.as_str(extract_dir)) {
+        let _ = os.remove_dir_all(stage_root_s)
+        return FetchResult.{
+            ok: false,
+            code: String.from_str("E_LOCK_IO"),
+            message: String.from_str("failed to create archive extraction directory"),
+            dir: String.new(),
+            source: move source_str,
+            vendored: false,
+            cached: false,
+        }
+    }
+
+    var ext_code = String.new()
+    var ext_msg = String.new()
+    if !extract_tar_safe(Vec.as_slice(tar_bytes), String.as_str(extract_dir), inout ext_code, inout ext_msg) {
+        let _ = os.remove_dir_all(stage_root_s)
+        return FetchResult.{
+            ok: false,
+            code: move ext_code,
+            message: move ext_msg,
+            dir: String.new(),
+            source: move source_str,
+            vendored: false,
+            cached: false,
+        }
+    }
+
+    if contains_symlink_rec(String.as_str(extract_dir), 0usize) {
+        let _ = os.remove_dir_all(stage_root_s)
+        return FetchResult.{
+            ok: false,
+            code: String.from_str("E_PKG_ARCHIVE_UNSAFE"),
+            message: String.from_str("extracted package contains forbidden symbolic links"),
+            dir: String.new(),
+            source: move source_str,
+            vendored: false,
+            cached: false,
+        }
+    }
+
+    // Unwrap single top-level wrapper directory when it contains stria.toml.
+    var pkg_src_dir = String.from_str(String.as_str(extract_dir))
+    let root_mf = fpath.join(String.as_str(extract_dir), "stria.toml")
+    if !os.file_exists(String.as_str(root_mf)) {
+        match os.read_dir(String.as_str(extract_dir)) {
+            .Some(top_entries) => {
+                if Vec.len(top_entries) == 1usize {
+                    let only_child = fpath.join(String.as_str(extract_dir), String.as_str(top_entries[0usize]))
+                    let child_mf = fpath.join(String.as_str(only_child), "stria.toml")
+                    if os.is_dir_lstat(String.as_str(only_child)) and os.file_exists(String.as_str(child_mf)) {
+                        pkg_src_dir = move only_child
+                    }
+                }
+            }
+            .None => {}
+        }
+    }
+
+    var commit_err = String.new()
+    let commit_ok = commit_staging_dir_atomic(String.as_str(pkg_src_dir), String.as_str(final_dir), inout commit_err)
+    let _ = os.remove_dir_all(stage_root_s)
+    if !commit_ok {
+        return FetchResult.{
+            ok: false,
+            code: String.from_str("E_LOCK_IO"),
+            message: move commit_err,
+            dir: String.new(),
+            source: move source_str,
+            vendored: false,
+            cached: false,
+        }
+    }
+
+    FetchResult.{
+        ok: true,
+        code: String.new(),
+        message: String.new(),
+        dir: os.canonicalize(String.as_str(final_dir)),
+        source: move source_str,
+        vendored: false,
+        cached: true,
+    }
+}
+
+fn fetch_and_cache_git_dep_with_source(
+    alias: Str,
+    git_url: Str,
+    rev: Str,
+    expected_lock_source: Str,
+    in existing_lock: Lockfile,
+    has_existing_lock: bool,
+    offline: bool,
+) -> FetchResult needs Alloc {
+    let source_str = String.fmt("git+{}#{}", git_url, rev)
+    let match_src = if Slice.len(expected_lock_source) > 0usize { expected_lock_source } else { String.as_str(source_str) }
+    if (!manifest.is_safe_git_url(git_url)) or (!manifest.is_valid_hex_string(rev, 40usize)) {
+        let msg = String.fmt("invalid git dependency specification for '{}'", alias)
+        return FetchResult.{
+            ok: false,
+            code: String.from_str("E_PKG_GIT"),
+            message: move msg,
+            dir: String.new(),
+            source: move source_str,
+            vendored: false,
+            cached: false,
+        }
+    }
+
+    if has_existing_lock {
+        match find_locked_pkg(existing_lock, alias) {
+            .Some(lidx) => {
+                if String.as_str(existing_lock.packages[lidx].source) == match_src {
+                    let ldig = String.as_str(existing_lock.packages[lidx].digest)
+                    if is_valid_sha256_digest(ldig) {
+                        let dhex = Slice.sub(ldig, 7usize, 71usize)
+                        match find_cached_pkg_dir(dhex) {
+                            .Some(cdir) => {
+                                let actual = compute_dependency_digest(String.as_str(cdir))
+                                if actual.ok and (String.as_str(actual.digest) == ldig) {
+                                    return FetchResult.{
+                                        ok: true,
+                                        code: String.new(),
+                                        message: String.new(),
+                                        dir: move cdir,
+                                        source: move source_str,
+                                        vendored: false,
+                                        cached: true,
+                                    }
+                                }
+                            }
+                            .None => {}
+                        }
+                    }
+                }
+            }
+            .None => {}
+        }
+    }
+
+    if offline {
+        let msg = String.fmt(
+            "git dependency '{}' is not cached or vendored and cannot be fetched in '--offline' mode",
+            alias,
+        )
+        return FetchResult.{
+            ok: false,
+            code: String.from_str("E_OFFLINE_MISSING"),
+            message: move msg,
+            dir: String.new(),
+            source: move source_str,
+            vendored: false,
+            cached: false,
+        }
+    }
+
+    let git_bin = match os.resolve_in_path("git") {
+        .Some(p) => move p,
+        .None => {
+            return FetchResult.{
+                ok: false,
+                code: String.from_str("E_PKG_GIT"),
+                message: String.from_str("cannot find 'git' in PATH to fetch git dependency"),
+                dir: String.new(),
+                source: move source_str,
+                vendored: false,
+                cached: false,
+            }
+        }
+    }
+    let cache_root = match resolve_pkg_cache_root() {
+        .Some(r) => move r,
+        .None => {
+            return FetchResult.{
+                ok: false,
+                code: String.from_str("E_PKG_CACHE"),
+                message: String.from_str("cannot determine package cache directory"),
+                dir: String.new(),
+                source: move source_str,
+                vendored: false,
+                cached: false,
+            }
+        }
+    }
+    let stage_dir = match os.make_temp_dir_in(String.as_str(cache_root), ".stage_git") {
+        .Some(d) => move d,
+        .None => {
+            return FetchResult.{
+                ok: false,
+                code: String.from_str("E_LOCK_IO"),
+                message: String.from_str("failed to create git staging directory"),
+                dir: String.new(),
+                source: move source_str,
+                vendored: false,
+                cached: false,
+            }
+        }
+    }
+    let stage_s = String.as_str(stage_dir)
+    let checkout_dir = fpath.join(stage_s, "repo")
+    let checkout_s = String.as_str(checkout_dir)
+
+    var clone_args = Vec.[String].new()
+    Vec.push(inout clone_args, String.from_str("-c"))
+    Vec.push(inout clone_args, String.from_str("protocol.ext.allow=never"))
+    Vec.push(inout clone_args, String.from_str("-c"))
+    Vec.push(inout clone_args, String.from_str("core.symlinks=false"))
+    Vec.push(inout clone_args, String.from_str("clone"))
+    Vec.push(inout clone_args, String.from_str("--no-checkout"))
+    Vec.push(inout clone_args, String.from_str("--"))
+    Vec.push(inout clone_args, String.from_str(git_url))
+    Vec.push(inout clone_args, String.from_str(checkout_s))
+    let clone_cap = os.spawn_capture_strings(String.as_str(git_bin), clone_args)
+    if (!clone_cap.ok) or (clone_cap.exit_code != 0) {
+        let _ = os.remove_dir_all(stage_s)
+        let msg = String.fmt("git clone failed for dependency '{}': {}", alias, tstr.trim(String.as_str(clone_cap.stderr)))
+        return FetchResult.{
+            ok: false,
+            code: String.from_str("E_PKG_GIT"),
+            message: move msg,
+            dir: String.new(),
+            source: move source_str,
+            vendored: false,
+            cached: false,
+        }
+    }
+
+    var co_args = Vec.[String].new()
+    Vec.push(inout co_args, String.from_str("-C"))
+    Vec.push(inout co_args, String.from_str(checkout_s))
+    Vec.push(inout co_args, String.from_str("-c"))
+    Vec.push(inout co_args, String.from_str("core.symlinks=false"))
+    Vec.push(inout co_args, String.from_str("checkout"))
+    Vec.push(inout co_args, String.from_str("--detach"))
+    Vec.push(inout co_args, String.from_str(rev))
+    let co_cap = os.spawn_capture_strings(String.as_str(git_bin), co_args)
+    if (!co_cap.ok) or (co_cap.exit_code != 0) {
+        let _ = os.remove_dir_all(stage_s)
+        let msg = String.fmt("git checkout '{}' failed for dependency '{}': {}", rev, alias, tstr.trim(String.as_str(co_cap.stderr)))
+        return FetchResult.{
+            ok: false,
+            code: String.from_str("E_PKG_GIT"),
+            message: move msg,
+            dir: String.new(),
+            source: move source_str,
+            vendored: false,
+            cached: false,
+        }
+    }
+
+    var rp_args = Vec.[String].new()
+    Vec.push(inout rp_args, String.from_str("-C"))
+    Vec.push(inout rp_args, String.from_str(checkout_s))
+    Vec.push(inout rp_args, String.from_str("rev-parse"))
+    Vec.push(inout rp_args, String.from_str("HEAD"))
+    let rp_cap = os.spawn_capture_strings(String.as_str(git_bin), rp_args)
+    let actual_head = manifest.to_lower_ascii(tstr.trim(String.as_str(rp_cap.stdout)))
+    if (!rp_cap.ok) or (rp_cap.exit_code != 0) or (String.as_str(actual_head) != rev) {
+        let _ = os.remove_dir_all(stage_s)
+        let msg = String.fmt("git rev verification failed for dependency '{}' (expected '{}', got '{}')", alias, rev, String.as_str(actual_head))
+        return FetchResult.{
+            ok: false,
+            code: String.from_str("E_PKG_GIT"),
+            message: move msg,
+            dir: String.new(),
+            source: move source_str,
+            vendored: false,
+            cached: false,
+        }
+    }
+
+    let git_meta = fpath.join(checkout_s, ".git")
+    let git_meta_s = String.as_str(git_meta)
+    if os.path_exists_lstat(git_meta_s) and (!os.remove_dir_all(git_meta_s)) {
+        let _ = os.remove_dir_all(stage_s)
+        return FetchResult.{
+            ok: false,
+            code: String.from_str("E_LOCK_IO"),
+            message: String.from_str("failed to remove .git metadata directory from git checkout"),
+            dir: String.new(),
+            source: move source_str,
+            vendored: false,
+            cached: false,
+        }
+    }
+
+    if contains_symlink_rec(checkout_s, 0usize) {
+        let _ = os.remove_dir_all(stage_s)
+        return FetchResult.{
+            ok: false,
+            code: String.from_str("E_PKG_GIT_UNSAFE"),
+            message: String.from_str("git checkout contains forbidden symbolic links"),
+            dir: String.new(),
+            source: move source_str,
+            vendored: false,
+            cached: false,
+        }
+    }
+
+    let dig_res = compute_dependency_digest(checkout_s)
+    if !dig_res.ok {
+        let _ = os.remove_dir_all(stage_s)
+        return FetchResult.{
+            ok: false,
+            code: String.from_str(String.as_str(dig_res.code)),
+            message: String.from_str(String.as_str(dig_res.message)),
+            dir: String.new(),
+            source: move source_str,
+            vendored: false,
+            cached: false,
+        }
+    }
+    let dig_hex = Slice.sub(String.as_str(dig_res.digest), 7usize, 71usize)
+    let final_dir = fpath.join(String.as_str(cache_root), dig_hex)
+    var commit_err = String.new()
+    let committed = commit_staging_dir_atomic(checkout_s, String.as_str(final_dir), inout commit_err)
+    let _ = os.remove_dir_all(stage_s)
+    if !committed {
+        return FetchResult.{
+            ok: false,
+            code: String.from_str("E_LOCK_IO"),
+            message: move commit_err,
+            dir: String.new(),
+            source: move source_str,
+            vendored: false,
+            cached: false,
+        }
+    }
+
+    FetchResult.{
+        ok: true,
+        code: String.new(),
+        message: String.new(),
+        dir: os.canonicalize(String.as_str(final_dir)),
+        source: move source_str,
+        vendored: false,
+        cached: true,
+    }
+}
+
+fn fetch_and_cache_git_dep(
+    alias: Str,
+    git_url: Str,
+    rev: Str,
+    in existing_lock: Lockfile,
+    has_existing_lock: bool,
+    offline: bool,
+) -> FetchResult needs Alloc {
+    fetch_and_cache_git_dep_with_source(alias, git_url, rev, "", existing_lock, has_existing_lock, offline)
+}
+
+fn find_registry_spec(in cur: manifest.Manifest, in lock_root: manifest.Manifest, reg_name: Str) -> Option[manifest.RegistrySpec] needs Alloc {
+    for i in 0usize..Vec.len(cur.registries) {
+        if String.as_str(cur.registries[i].name) == reg_name {
+            return Option.[manifest.RegistrySpec].Some(
+                manifest.RegistrySpec.{
+                    name: String.from_str(String.as_str(cur.registries[i].name)),
+                    index_url: String.from_str(String.as_str(cur.registries[i].index_url)),
+                    local_path: String.from_str(String.as_str(cur.registries[i].local_path)),
+                    is_local_path: cur.registries[i].is_local_path,
+                },
+            )
+        }
+    }
+    for i in 0usize..Vec.len(lock_root.registries) {
+        if String.as_str(lock_root.registries[i].name) == reg_name {
+            return Option.[manifest.RegistrySpec].Some(
+                manifest.RegistrySpec.{
+                    name: String.from_str(String.as_str(lock_root.registries[i].name)),
+                    index_url: String.from_str(String.as_str(lock_root.registries[i].index_url)),
+                    local_path: String.from_str(String.as_str(lock_root.registries[i].local_path)),
+                    is_local_path: lock_root.registries[i].is_local_path,
+                },
+            )
+        }
+    }
+    Option.[manifest.RegistrySpec].None
+}
+
+fn sync_git_index_dir(index_url: Str, inout out_dir: String, inout err_msg: String) -> bool needs Alloc {
+    if !manifest.is_safe_git_url(index_url) {
+        err_msg = String.fmt("invalid registry index URL '{}'", index_url)
+        return false
+    }
+    let git_bin = match os.resolve_in_path("git") {
+        .Some(p) => move p,
+        .None => {
+            err_msg = String.from_str("cannot find 'git' in PATH to sync registry index")
+            return false
+        }
+    }
+    let cache_root = match resolve_pkg_cache_root() {
+        .Some(r) => move r,
+        .None => {
+            err_msg = String.from_str("cannot determine package cache directory")
+            return false
+        }
+    }
+    let indices_dir = fpath.join(String.as_str(cache_root), "indices")
+    if !os.mkdir_all(String.as_str(indices_dir)) {
+        err_msg = String.from_str("failed to create registry indices cache directory")
+        return false
+    }
+    let url_hash = sha256_hex(index_url)
+    let target_dir = fpath.join(String.as_str(indices_dir), String.as_str(url_hash))
+    let target_s = String.as_str(target_dir)
+
+    if os.is_dir(target_s) {
+        var fetch_args = Vec.[String].new()
+        Vec.push(inout fetch_args, String.from_str("-C"))
+        Vec.push(inout fetch_args, String.from_str(target_s))
+        Vec.push(inout fetch_args, String.from_str("-c"))
+        Vec.push(inout fetch_args, String.from_str("protocol.ext.allow=never"))
+        Vec.push(inout fetch_args, String.from_str("-c"))
+        Vec.push(inout fetch_args, String.from_str("core.symlinks=false"))
+        Vec.push(inout fetch_args, String.from_str("fetch"))
+        Vec.push(inout fetch_args, String.from_str("--depth"))
+        Vec.push(inout fetch_args, String.from_str("1"))
+        Vec.push(inout fetch_args, String.from_str("origin"))
+        let fcap = os.spawn_capture_strings(String.as_str(git_bin), fetch_args)
+        if (!fcap.ok) or (fcap.exit_code != 0) {
+            err_msg = String.fmt("failed to update registry index '{}': {}", index_url, tstr.trim(String.as_str(fcap.stderr)))
+            return false
+        }
+        var rst_args = Vec.[String].new()
+        Vec.push(inout rst_args, String.from_str("-C"))
+        Vec.push(inout rst_args, String.from_str(target_s))
+        Vec.push(inout rst_args, String.from_str("-c"))
+        Vec.push(inout rst_args, String.from_str("protocol.ext.allow=never"))
+        Vec.push(inout rst_args, String.from_str("-c"))
+        Vec.push(inout rst_args, String.from_str("core.symlinks=false"))
+        Vec.push(inout rst_args, String.from_str("reset"))
+        Vec.push(inout rst_args, String.from_str("--hard"))
+        Vec.push(inout rst_args, String.from_str("FETCH_HEAD"))
+        let rcap = os.spawn_capture_strings(String.as_str(git_bin), rst_args)
+        if (!rcap.ok) or (rcap.exit_code != 0) {
+            err_msg = String.fmt("failed to reset registry index '{}'", index_url)
+            return false
+        }
+        if contains_symlink_rec_opt(target_s, 0usize, true) {
+            err_msg = String.fmt("registry index '{}' contains forbidden symbolic links", index_url)
+            return false
+        }
+        out_dir = os.canonicalize(target_s)
+        return true
+    }
+
+    let stage_dir = match os.make_temp_dir_in(String.as_str(indices_dir), ".stage_idx") {
+        .Some(d) => move d,
+        .None => {
+            err_msg = String.from_str("failed to create staging directory for registry index")
+            return false
+        }
+    }
+    let stage_s = String.as_str(stage_dir)
+    let repo_dir = fpath.join(stage_s, "idx")
+    var clone_args = Vec.[String].new()
+    Vec.push(inout clone_args, String.from_str("-c"))
+    Vec.push(inout clone_args, String.from_str("protocol.ext.allow=never"))
+    Vec.push(inout clone_args, String.from_str("-c"))
+    Vec.push(inout clone_args, String.from_str("core.symlinks=false"))
+    Vec.push(inout clone_args, String.from_str("clone"))
+    Vec.push(inout clone_args, String.from_str("--depth"))
+    Vec.push(inout clone_args, String.from_str("1"))
+    Vec.push(inout clone_args, String.from_str("--"))
+    Vec.push(inout clone_args, String.from_str(index_url))
+    Vec.push(inout clone_args, String.from_str(String.as_str(repo_dir)))
+    let exec_cap = os.spawn_capture_strings(String.as_str(git_bin), clone_args)
+    if (!exec_cap.ok) or (exec_cap.exit_code != 0) {
+        let _ = os.remove_dir_all(stage_s)
+        err_msg = String.fmt("failed to clone registry index '{}': {}", index_url, tstr.trim(String.as_str(exec_cap.stderr)))
+        return false
+    }
+    if contains_symlink_rec_opt(String.as_str(repo_dir), 0usize, true) {
+        let _ = os.remove_dir_all(stage_s)
+        err_msg = String.fmt("registry index '{}' contains forbidden symbolic links", index_url)
+        return false
+    }
+    let committed = commit_staging_dir_atomic(String.as_str(repo_dir), target_s, inout err_msg)
+    let _ = os.remove_dir_all(stage_s)
+    if !committed {
+        return false
+    }
+    out_dir = os.canonicalize(target_s)
+    true
+}
+
+fn lookup_index_version_table(in doc: toml.TomlDoc, version: Str) -> Option[u32] {
+    let root = toml.TomlDoc.root(doc)
+    match toml.TomlDoc.get_key(doc, root, "versions") {
+        .Some(vid) => {
+            let vk = toml.TomlDoc.kind(doc, vid)
+            if vk == toml.ValKind.Table {
+                match toml.TomlDoc.get_key(doc, vid, version) {
+                    .Some(tid) => {
+                        if toml.TomlDoc.kind(doc, tid) == toml.ValKind.Table {
+                            return Option.[u32].Some(tid)
+                        }
+                    }
+                    .None => {}
+                }
+            } else if vk == toml.ValKind.Array {
+                let n = toml.TomlDoc.array_len(doc, vid)
+                for i in 0usize..n {
+                    match toml.TomlDoc.array_get(doc, vid, i) {
+                        .Some(elem) => {
+                            if toml.TomlDoc.kind(doc, elem) == toml.ValKind.Table {
+                                match toml.TomlDoc.get_key(doc, elem, "version") {
+                                    .Some(vs_id) => {
+                                        if (toml.TomlDoc.as_str(doc, vs_id) ?? "") == version {
+                                            return Option.[u32].Some(elem)
+                                        }
+                                    }
+                                    .None => {}
+                                }
+                            }
+                        }
+                        .None => {}
+                    }
+                }
+            }
+        }
+        .None => {}
+    }
+    match toml.TomlDoc.get_key(doc, root, version) {
+        .Some(tid) => {
+            if toml.TomlDoc.kind(doc, tid) == toml.ValKind.Table {
+                return Option.[u32].Some(tid)
+            }
+        }
+        .None => {}
+    }
+    Option.[u32].None
+}
+
+fn is_allowed_registry_target_url(allow_file_urls: bool, target_url: Str) -> bool {
+    if (!allow_file_urls) and tstr.starts_with(target_url, "file://") {
+        return false
+    }
+    true
+}
+
+fn format_registry_source_prefix(reg_name: Str, pkg_name: Str, version: Str) -> String needs Alloc {
+    String.fmt("registry+{}:{}@{}+", reg_name, pkg_name, version)
+}
+
+fn fetch_and_cache_registry_dep(
+    alias: Str,
+    reg_name: Str,
+    pkg_name: Str,
+    version: Str,
+    in cur_manifest: manifest.Manifest,
+    in lock_root: manifest.Manifest,
+    in existing_lock: Lockfile,
+    has_existing_lock: bool,
+    offline: bool,
+) -> FetchResult needs Alloc {
+    let eff_pkg = if Slice.len(pkg_name) > 0usize { pkg_name } else { alias }
+    let reg_prefix = format_registry_source_prefix(reg_name, eff_pkg, version)
+
+    if offline {
+        if has_existing_lock {
+            match find_locked_pkg(existing_lock, alias) {
+                .Some(lidx) => {
+                    let lsrc = String.as_str(existing_lock.packages[lidx].source)
+                    let ldig = String.as_str(existing_lock.packages[lidx].digest)
+                    if tstr.starts_with(lsrc, String.as_str(reg_prefix)) {
+                        match extract_archive_sha_from_source(lsrc) {
+                            .Some(ahex) => match find_cached_pkg_dir(ahex) {
+                                .Some(cdir) => {
+                                    return FetchResult.{
+                                        ok: true,
+                                        code: String.new(),
+                                        message: String.new(),
+                                        dir: move cdir,
+                                        source: String.from_str(lsrc),
+                                        vendored: false,
+                                        cached: true,
+                                    }
+                                }
+                                .None => {}
+                            },
+                            .None => {}
+                        }
+                        if is_valid_sha256_digest(ldig) {
+                            let dhex = Slice.sub(ldig, 7usize, 71usize)
+                            match find_cached_pkg_dir(dhex) {
+                                .Some(cdir) => {
+                                    return FetchResult.{
+                                        ok: true,
+                                        code: String.new(),
+                                        message: String.new(),
+                                        dir: move cdir,
+                                        source: String.from_str(lsrc),
+                                        vendored: false,
+                                        cached: true,
+                                    }
+                                }
+                                .None => {}
+                            }
+                        }
+                    }
+                }
+                .None => {}
+            }
+        }
+        let msg = String.fmt(
+            "registry dependency '{}' ({}@{}) is not cached or vendored and cannot be fetched in '--offline' mode",
+            alias,
+            reg_name,
+            version,
+        )
+        return FetchResult.{
+            ok: false,
+            code: String.from_str("E_OFFLINE_MISSING"),
+            message: move msg,
+            dir: String.new(),
+            source: move reg_prefix,
+            vendored: false,
+            cached: false,
+        }
+    }
+
+    let reg = match find_registry_spec(cur_manifest, lock_root, reg_name) {
+        .Some(r) => move r,
+        .None => {
+            let msg = String.fmt("unknown registry '{}' referenced by dependency '{}'", reg_name, alias)
+            return FetchResult.{
+                ok: false,
+                code: String.from_str("E_PKG_REGISTRY"),
+                message: move msg,
+                dir: String.new(),
+                source: move reg_prefix,
+                vendored: false,
+                cached: false,
+            }
+        }
+    }
+
+    if !manifest.is_valid_package_name(eff_pkg) {
+        let msg = String.fmt("invalid registry package name '{}' for dependency '{}'", eff_pkg, alias)
+        return FetchResult.{
+            ok: false,
+            code: String.from_str("E_PKG_REGISTRY"),
+            message: move msg,
+            dir: String.new(),
+            source: move reg_prefix,
+            vendored: false,
+            cached: false,
+        }
+    }
+
+    var idx_dir = String.new()
+    if reg.is_local_path {
+        if !os.is_dir(String.as_str(reg.local_path)) {
+            let msg = String.fmt("local registry index directory '{}' does not exist", String.as_str(reg.local_path))
+            return FetchResult.{
+                ok: false,
+                code: String.from_str("E_PKG_REGISTRY"),
+                message: move msg,
+                dir: String.new(),
+                source: move reg_prefix,
+                vendored: false,
+                cached: false,
+            }
+        }
+        idx_dir = os.canonicalize(String.as_str(reg.local_path))
+    } else {
+        var sync_err = String.new()
+        if !sync_git_index_dir(String.as_str(reg.index_url), inout idx_dir, inout sync_err) {
+            return FetchResult.{
+                ok: false,
+                code: String.from_str("E_PKG_REGISTRY"),
+                message: move sync_err,
+                dir: String.new(),
+                source: move reg_prefix,
+                vendored: false,
+                cached: false,
+            }
+        }
+    }
+
+    let leaf = String.fmt("{}.toml", eff_pkg)
+    let idx_sub = fpath.join(String.as_str(idx_dir), "index")
+    let cand1 = fpath.join(String.as_str(idx_sub), String.as_str(leaf))
+    let cand2 = fpath.join(String.as_str(idx_dir), String.as_str(leaf))
+    let use_cand1 = (!os.is_symlink(String.as_str(idx_sub))) and os.path_exists_lstat(String.as_str(cand1))
+    let entry_file = if use_cand1 {
+        move cand1
+    } else {
+        move cand2
+    }
+    let entry_s = String.as_str(entry_file)
+    if os.is_symlink(entry_s) or (!manifest.path_is_strictly_inside(entry_s, String.as_str(idx_dir))) {
+        let msg = String.fmt("registry index entry '{}' for package '{}' is unsafe or escapes registry root", entry_s, eff_pkg)
+        return FetchResult.{
+            ok: false,
+            code: String.from_str("E_PKG_REGISTRY_UNSAFE"),
+            message: move msg,
+            dir: String.new(),
+            source: move reg_prefix,
+            vendored: false,
+            cached: false,
+        }
+    }
+    let idx_text = match os.read_file_string(entry_s) {
+        .Some(t) => move t,
+        .None => {
+            let msg = String.fmt("package '{}' not found in registry '{}'", eff_pkg, reg_name)
+            return FetchResult.{
+                ok: false,
+                code: String.from_str("E_PKG_REGISTRY"),
+                message: move msg,
+                dir: String.new(),
+                source: move reg_prefix,
+                vendored: false,
+                cached: false,
+            }
+        }
+    }
+
+    let idx_doc = toml.TomlDoc.parse(String.as_str(idx_text)) catch |_| {
+        let msg = String.fmt("invalid TOML in registry index file '{}'", entry_s)
+        return FetchResult.{
+            ok: false,
+            code: String.from_str("E_PKG_REGISTRY"),
+            message: move msg,
+            dir: String.new(),
+            source: move reg_prefix,
+            vendored: false,
+            cached: false,
+        }
+    }
+
+    let ver_tbl = match lookup_index_version_table(idx_doc, version) {
+        .Some(tid) => tid,
+        .None => {
+            let msg = String.fmt("version '{}' of package '{}' not found in registry '{}'", version, eff_pkg, reg_name)
+            return FetchResult.{
+                ok: false,
+                code: String.from_str("E_PKG_REGISTRY"),
+                message: move msg,
+                dir: String.new(),
+                source: move reg_prefix,
+                vendored: false,
+                cached: false,
+            }
+        }
+    }
+
+    // Registry index entries must resolve to pinned git+rev or pinned url+sha256, never a local path.
+    let allow_file_urls = reg.is_local_path or tstr.starts_with(String.as_str(reg.index_url), "file://")
+    match toml.TomlDoc.get_key(idx_doc, ver_tbl, "path") {
+        .Some(_) => {
+            return FetchResult.{
+                ok: false,
+                code: String.from_str("E_PKG_REGISTRY_UNSAFE"),
+                message: String.from_str("registry index entry cannot specify a local 'path'"),
+                dir: String.new(),
+                source: move reg_prefix,
+                vendored: false,
+                cached: false,
+            }
+        }
+        .None => {}
+    }
+
+    let url_opt = toml.TomlDoc.get_key(idx_doc, ver_tbl, "url")
+    let git_opt = toml.TomlDoc.get_key(idx_doc, ver_tbl, "git")
+    match url_opt {
+        .Some(uid) => {
+            let u = toml.TomlDoc.as_str(idx_doc, uid) ?? ""
+            let sha = match toml.TomlDoc.get_key(idx_doc, ver_tbl, "sha256") {
+                .Some(sid) => toml.TomlDoc.as_str(idx_doc, sid) ?? "",
+                .None => "",
+            }
+            if !is_allowed_registry_target_url(allow_file_urls, u) {
+                let msg = String.fmt("remote registry '{}' entry '{}@{}' cannot reference local 'file://' archive URL", reg_name, eff_pkg, version)
+                return FetchResult.{
+                    ok: false,
+                    code: String.from_str("E_PKG_REGISTRY_UNSAFE"),
+                    message: move msg,
+                    dir: String.new(),
+                    source: move reg_prefix,
+                    vendored: false,
+                    cached: false,
+                }
+            }
+            if (!manifest.is_safe_archive_url(u)) or (!manifest.is_valid_hex_string(sha, 64usize)) {
+                let msg = String.fmt("registry entry '{}@{}' has invalid or unpinned url/sha256", eff_pkg, version)
+                return FetchResult.{
+                    ok: false,
+                    code: String.from_str("E_PKG_REGISTRY"),
+                    message: move msg,
+                    dir: String.new(),
+                    source: move reg_prefix,
+                    vendored: false,
+                    cached: false,
+                }
+            }
+            let sha_low = manifest.to_lower_ascii(sha)
+            var res = fetch_and_cache_url_dep(alias, u, String.as_str(sha_low), false)
+            if res.ok {
+                res.source = String.fmt("{}{}", String.as_str(reg_prefix), String.as_str(res.source))
+            }
+            return move res
+        }
+        .None => {}
+    }
+
+    match git_opt {
+        .Some(gid) => {
+            let g = toml.TomlDoc.as_str(idx_doc, gid) ?? ""
+            let r = match toml.TomlDoc.get_key(idx_doc, ver_tbl, "rev") {
+                .Some(rid) => toml.TomlDoc.as_str(idx_doc, rid) ?? "",
+                .None => "",
+            }
+            if !is_allowed_registry_target_url(allow_file_urls, g) {
+                let msg = String.fmt("remote registry '{}' entry '{}@{}' cannot reference local 'file://' git URL", reg_name, eff_pkg, version)
+                return FetchResult.{
+                    ok: false,
+                    code: String.from_str("E_PKG_REGISTRY_UNSAFE"),
+                    message: move msg,
+                    dir: String.new(),
+                    source: move reg_prefix,
+                    vendored: false,
+                    cached: false,
+                }
+            }
+            if (!manifest.is_safe_git_url(g)) or (!manifest.is_valid_hex_string(r, 40usize)) {
+                let msg = String.fmt("registry entry '{}@{}' has invalid or unpinned git/rev", eff_pkg, version)
+                return FetchResult.{
+                    ok: false,
+                    code: String.from_str("E_PKG_REGISTRY"),
+                    message: move msg,
+                    dir: String.new(),
+                    source: move reg_prefix,
+                    vendored: false,
+                    cached: false,
+                }
+            }
+            let rev_low = manifest.to_lower_ascii(r)
+            let expected_full_src = String.fmt("{}git+{}#{}", String.as_str(reg_prefix), g, String.as_str(rev_low))
+            var res = fetch_and_cache_git_dep_with_source(
+                alias,
+                g,
+                String.as_str(rev_low),
+                String.as_str(expected_full_src),
+                existing_lock,
+                has_existing_lock,
+                false,
+            )
+            if res.ok {
+                res.source = move expected_full_src
+            }
+            return move res
+        }
+        .None => {}
+    }
+
+    let msg = String.fmt("registry entry '{}@{}' must specify pinned 'url'+'sha256' or 'git'+'rev'", eff_pkg, version)
+    FetchResult.{
+        ok: false,
+        code: String.from_str("E_PKG_REGISTRY"),
+        message: move msg,
+        dir: String.new(),
+        source: move reg_prefix,
+        vendored: false,
+        cached: false,
+    }
+}
+
+fn vec_has_str(in xs: Vec[String], needle: Str) -> bool {
+    for i in 0usize..Vec.len(xs) {
+        if String.as_str(xs[i]) == needle {
+            return true
+        }
+    }
+    false
+}
+
+fn find_collected_dep(in xs: Vec[ResolvedDep], name: Str) -> Option[usize] {
+    for i in 0usize..Vec.len(xs) {
+        if String.as_str(xs[i].name) == name {
+            return Option.[usize].Some(i)
+        }
+    }
+    Option.[usize].None
+}
+
+fn sort_resolved_deps(in xs: Vec[ResolvedDep]) -> Vec[usize] needs Alloc {
+    let n = Vec.len(xs)
+    var order = Vec.[usize].with_capacity(n)
+    for i in 0usize..n {
+        Vec.push(inout order, i)
+    }
+    for i in 1usize..n {
+        let cur = order[i]
+        let cn = String.as_str(xs[cur].name)
+        let cs = String.as_str(xs[cur].source)
+        var j = i
+        loop {
+            if j == 0usize {
+                break
+            }
+            let prev = order[j - 1usize]
+            let pn = String.as_str(xs[prev].name)
+            let ps = String.as_str(xs[prev].source)
+            let less = if cn != pn { str_lt(cn, pn) } else { str_lt(cs, ps) }
+            if less {
+                order[j] = prev
+                j = j - 1usize
+            } else {
+                break
+            }
+        }
+        order[j] = cur
+    }
+    move order
+}
+
+fn visit_manifest_deps(
+    in cur_manifest: manifest.Manifest,
+    in lock_root: manifest.Manifest,
+    in overrides: Vec[DepOverride],
+    in existing_lock: Lockfile,
+    has_existing_lock: bool,
+    offline: bool,
+    allow_fetch: bool,
+    depth: usize,
+    inout visited_dirs: Vec[String],
+    inout collected: Vec[ResolvedDep],
+    inout err_code: String,
+    inout err_msg: String,
+) -> bool needs Alloc {
+    if depth >= MAX_WALK_DEPTH {
+        return true
+    }
+    let lock_root_s = String.as_str(lock_root.root_dir)
+    let dep_n = Vec.len(cur_manifest.deps)
+    for di in 0usize..dep_n {
+        let alias = String.as_str(cur_manifest.deps[di].alias)
+        let kind = cur_manifest.deps[di].kind
+
+        var dep_dir = String.new()
+        var dep_source = String.new()
+        var is_overridden = false
+        var is_vendored = false
+        var is_cached = false
+        var reg_prefix_match = false
+
+        match find_override(overrides, alias) {
+            .Some(oidx) => {
+                dep_dir = os.canonicalize(String.as_str(overrides[oidx].path))
+                dep_source = format_source_spec(lock_root_s, String.as_str(dep_dir))
+                is_overridden = true
+            }
+            .None => {
+                if kind == manifest.DEP_PATH {
+                    dep_dir = os.canonicalize(String.as_str(cur_manifest.deps[di].path))
+                    dep_source = format_source_spec(lock_root_s, String.as_str(dep_dir))
+                    if !os.is_dir(String.as_str(dep_dir)) {
+                        match find_vendored_dep_dir(lock_root, alias) {
+                            .Some(vdir) => {
+                                dep_dir = move vdir
+                                is_vendored = true
+                            }
+                            .None => {}
+                        }
+                    }
+                } else {
+                    match find_vendored_dep_dir(lock_root, alias) {
+                        .Some(vdir) => {
+                            dep_dir = move vdir
+                            is_vendored = true
+                            if kind == manifest.DEP_GIT {
+                                dep_source = String.fmt(
+                                    "git+{}#{}",
+                                    String.as_str(cur_manifest.deps[di].git_url),
+                                    String.as_str(cur_manifest.deps[di].rev),
+                                )
+                            } else if kind == manifest.DEP_URL {
+                                dep_source = String.fmt(
+                                    "url+{}#sha256:{}",
+                                    String.as_str(cur_manifest.deps[di].url),
+                                    String.as_str(cur_manifest.deps[di].sha256),
+                                )
+                            } else {
+                                let pkg_n = if !String.is_empty(cur_manifest.deps[di].package_name) {
+                                    String.as_str(cur_manifest.deps[di].package_name)
+                                } else {
+                                    alias
+                                }
+                                let pref = format_registry_source_prefix(
+                                    String.as_str(cur_manifest.deps[di].registry),
+                                    pkg_n,
+                                    String.as_str(cur_manifest.deps[di].version),
+                                )
+                                dep_source = String.from_str(String.as_str(pref))
+                                reg_prefix_match = true
+                                if has_existing_lock {
+                                    match find_locked_pkg(existing_lock, alias) {
+                                        .Some(lidx) => {
+                                            let lsrc = String.as_str(existing_lock.packages[lidx].source)
+                                            if tstr.starts_with(lsrc, String.as_str(pref)) {
+                                                dep_source = String.from_str(lsrc)
+                                                reg_prefix_match = false
+                                            }
+                                        }
+                                        .None => {}
+                                    }
+                                }
+                            }
+                        }
+                        .None => {
+                            let eff_offline = offline or (!allow_fetch)
+                            let fres = if kind == manifest.DEP_URL {
+                                fetch_and_cache_url_dep(
+                                    alias,
+                                    String.as_str(cur_manifest.deps[di].url),
+                                    String.as_str(cur_manifest.deps[di].sha256),
+                                    eff_offline,
+                                )
+                            } else if kind == manifest.DEP_GIT {
+                                fetch_and_cache_git_dep(
+                                    alias,
+                                    String.as_str(cur_manifest.deps[di].git_url),
+                                    String.as_str(cur_manifest.deps[di].rev),
+                                    existing_lock,
+                                    has_existing_lock,
+                                    eff_offline,
+                                )
+                            } else {
+                                fetch_and_cache_registry_dep(
+                                    alias,
+                                    String.as_str(cur_manifest.deps[di].registry),
+                                    String.as_str(cur_manifest.deps[di].package_name),
+                                    String.as_str(cur_manifest.deps[di].version),
+                                    cur_manifest,
+                                    lock_root,
+                                    existing_lock,
+                                    has_existing_lock,
+                                    eff_offline,
+                                )
+                            }
+                            if !fres.ok {
+                                err_code = String.from_str(String.as_str(fres.code))
+                                err_msg = String.from_str(String.as_str(fres.message))
+                                return false
+                            }
+                            dep_dir = String.from_str(String.as_str(fres.dir))
+                            dep_source = String.from_str(String.as_str(fres.source))
+                            is_vendored = fres.vendored
+                            is_cached = fres.cached
+                        }
+                    }
+                }
+            }
+        }
+
+        let dep_dir_s = String.as_str(dep_dir)
+        if String.is_empty(dep_dir) or (!os.is_dir(dep_dir_s)) {
+            err_code = String.from_str("E_LOCK_DEP_MISSING")
+            err_msg = String.fmt("dependency '{}' directory does not exist: '{}'", alias, dep_dir_s)
+            return false
+        }
+
+        match find_collected_dep(collected, alias) {
+            .Some(eidx) => {
+                let prev_dir = String.as_str(collected[eidx].dir)
+                let prev_src = String.as_str(collected[eidx].source)
+                if (prev_dir != dep_dir_s) or (prev_src != String.as_str(dep_source)) {
+                    err_code = String.from_str("E_LOCK_CONFLICT")
+                    err_msg = String.fmt(
+                        "conflicting specifications for dependency '{}': '{}' vs '{}'",
+                        alias,
+                        prev_src,
+                        String.as_str(dep_source),
+                    )
+                    return false
+                }
+                continue
+            }
+            .None => {}
+        }
+
+        let dep_dir_copy = String.from_str(dep_dir_s)
+        Vec.push(
+            inout collected,
+            ResolvedDep.{
+                name: String.from_str(alias),
+                dir: move dep_dir_copy,
+                source: move dep_source,
+                kind: kind,
+                overridden: is_overridden,
+                vendored: is_vendored,
+                cached: is_cached,
+                registry_prefix_match: reg_prefix_match,
+            },
+        )
+
+        if vec_has_str(visited_dirs, dep_dir_s) {
+            continue
+        }
+        Vec.push(inout visited_dirs, String.from_str(dep_dir_s))
+
+        let dep_mf_path = fpath.join(dep_dir_s, "stria.toml")
+        if os.file_exists(String.as_str(dep_mf_path)) {
+            var dep_diags = diag.new()
+            let dep_m = manifest.load_manifest(String.as_str(dep_mf_path), inout dep_diags)
+            if !dep_m.valid {
+                err_code = String.from_str("E_LOCK_MANIFEST")
+                err_msg = String.fmt("failed to load dependency manifest '{}'", String.as_str(dep_mf_path))
+                return false
+            }
+            if !visit_manifest_deps(
+                dep_m,
+                lock_root,
+                overrides,
+                existing_lock,
+                has_existing_lock,
+                offline,
+                allow_fetch,
+                depth + 1usize,
+                inout visited_dirs,
+                inout collected,
+                inout err_code,
+                inout err_msg,
+            ) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+pub fn load_effective_root_manifest(in m: manifest.Manifest, inout err_code: String, inout err_msg: String) -> Option[manifest.Manifest] needs Alloc {
+    if !m.has_workspace {
+        match manifest.find_workspace_root(String.as_str(m.root_dir)) {
+            .Some(ws_path) => {
+                var ws_diags = diag.new()
+                let ws_m = manifest.load_manifest(String.as_str(ws_path), inout ws_diags)
+                if !ws_m.valid {
+                    err_code = String.from_str("E_LOCK_MANIFEST")
+                    err_msg = String.fmt("failed to load workspace manifest '{}'", String.as_str(ws_path))
+                    return Option.[manifest.Manifest].None
+                }
+                return Option.[manifest.Manifest].Some(move ws_m)
+            }
+            .None => {}
+        }
+    }
+    var m_diags = diag.new()
+    let reloaded = manifest.load_manifest(String.as_str(m.manifest_path), inout m_diags)
+    if !reloaded.valid {
+        err_code = String.from_str("E_LOCK_MANIFEST")
+        err_msg = String.fmt("failed to load manifest '{}'", String.as_str(m.manifest_path))
+        return Option.[manifest.Manifest].None
+    }
+    Option.[manifest.Manifest].Some(move reloaded)
+}
+
+pub fn collect_dependencies(
+    in root_manifest: manifest.Manifest,
+    in overrides: Vec[DepOverride],
+    in existing_lock: Lockfile,
+    has_existing_lock: bool,
+    offline: bool,
+    allow_fetch: bool,
+) -> CollectResult needs Alloc {
+    var err_code = String.new()
+    var err_msg = String.new()
+    let lock_root = match load_effective_root_manifest(root_manifest, inout err_code, inout err_msg) {
+        .Some(lr) => move lr,
+        .None => {
+            return CollectResult.{
+                ok: false,
+                code: move err_code,
+                message: move err_msg,
+                deps: Vec.[ResolvedDep].new(),
+                lock_root_dir: String.new(),
+            }
+        }
+    }
+
+    var visited_dirs = Vec.[String].new()
+    Vec.push(inout visited_dirs, os.canonicalize(String.as_str(lock_root.root_dir)))
+    var collected = Vec.[ResolvedDep].new()
+
+    if !visit_manifest_deps(
+        lock_root,
+        lock_root,
+        overrides,
+        existing_lock,
+        has_existing_lock,
+        offline,
+        allow_fetch,
+        0usize,
+        inout visited_dirs,
+        inout collected,
+        inout err_code,
+        inout err_msg,
+    ) {
+        return CollectResult.{
+            ok: false,
+            code: move err_code,
+            message: move err_msg,
+            deps: Vec.[ResolvedDep].new(),
+            lock_root_dir: String.new(),
+        }
+    }
+
+    if lock_root.has_workspace {
+        for mi in 0usize..Vec.len(lock_root.workspace_members) {
+            let mem_rel = String.as_str(lock_root.workspace_members[mi])
+            let mem_dir = fpath.join(String.as_str(lock_root.root_dir), mem_rel)
+            let mem_mf = fpath.join(String.as_str(mem_dir), "stria.toml")
+            if !os.file_exists(String.as_str(mem_mf)) {
+                let msg = String.fmt("workspace member '{}' is missing stria.toml at '{}'", mem_rel, String.as_str(mem_mf))
+                return CollectResult.{
+                    ok: false,
+                    code: String.from_str("E_LOCK_MANIFEST"),
+                    message: move msg,
+                    deps: Vec.[ResolvedDep].new(),
+                    lock_root_dir: String.new(),
+                }
+            }
+            var mem_diags = diag.new()
+            let mem_m = manifest.load_manifest(String.as_str(mem_mf), inout mem_diags)
+            if !mem_m.valid {
+                let msg = String.fmt("failed to load workspace member manifest '{}'", String.as_str(mem_mf))
+                return CollectResult.{
+                    ok: false,
+                    code: String.from_str("E_LOCK_MANIFEST"),
+                    message: move msg,
+                    deps: Vec.[ResolvedDep].new(),
+                    lock_root_dir: String.new(),
+                }
+            }
+            if mem_m.has_workspace {
+                let msg = String.fmt("nested [workspace] is not allowed in workspace member '{}'", mem_rel)
+                return CollectResult.{
+                    ok: false,
+                    code: String.from_str("E_LOCK_MANIFEST"),
+                    message: move msg,
+                    deps: Vec.[ResolvedDep].new(),
+                    lock_root_dir: String.new(),
+                }
+            }
+            if !visit_manifest_deps(
+                mem_m,
+                lock_root,
+                overrides,
+                existing_lock,
+                has_existing_lock,
+                offline,
+                allow_fetch,
+                0usize,
+                inout visited_dirs,
+                inout collected,
+                inout err_code,
+                inout err_msg,
+            ) {
+                return CollectResult.{
+                    ok: false,
+                    code: move err_code,
+                    message: move err_msg,
+                    deps: Vec.[ResolvedDep].new(),
+                    lock_root_dir: String.new(),
+                }
+            }
+        }
+    }
+
+    let order = sort_resolved_deps(collected)
+    var sorted = Vec.[ResolvedDep].with_capacity(Vec.len(order))
+    for oi in 0usize..Vec.len(order) {
+        let idx = order[oi]
+        Vec.push(
+            inout sorted,
+            ResolvedDep.{
+                name: String.from_str(String.as_str(collected[idx].name)),
+                dir: String.from_str(String.as_str(collected[idx].dir)),
+                source: String.from_str(String.as_str(collected[idx].source)),
+                kind: collected[idx].kind,
+                overridden: collected[idx].overridden,
+                vendored: collected[idx].vendored,
+                cached: collected[idx].cached,
+                registry_prefix_match: collected[idx].registry_prefix_match,
+            },
+        )
+    }
+
+    CollectResult.{
+        ok: true,
+        code: String.new(),
+        message: String.new(),
+        deps: move sorted,
+        lock_root_dir: String.from_str(String.as_str(lock_root.root_dir)),
+    }
+}
+
+pub fn build_lockfile(in m: manifest.Manifest, offline: bool) -> LockParseResult needs Alloc {
+    let lock_path = resolve_lockfile_path(m)
+    let loaded = load_lockfile(String.as_str(lock_path))
+    let empty_ov = Vec.[DepOverride].new()
+    let col = collect_dependencies(m, empty_ov, loaded.lock, loaded.ok, offline, !offline)
+    if !col.ok {
+        return LockParseResult.{
+            ok: false,
+            code: String.from_str(String.as_str(col.code)),
+            message: String.from_str(String.as_str(col.message)),
+            lock: empty_lockfile(),
+        }
+    }
+    var lock = empty_lockfile()
+    for i in 0usize..Vec.len(col.deps) {
+        let dig = compute_dependency_digest(String.as_str(col.deps[i].dir))
+        if !dig.ok {
+            return LockParseResult.{
+                ok: false,
+                code: String.from_str(String.as_str(dig.code)),
+                message: String.from_str(String.as_str(dig.message)),
+                lock: empty_lockfile(),
+            }
+        }
+        Vec.push(
+            inout lock.packages,
+            LockPackage.{
+                name: String.from_str(String.as_str(col.deps[i].name)),
+                source: String.from_str(String.as_str(col.deps[i].source)),
+                digest: String.from_str(String.as_str(dig.digest)),
+            },
+        )
+    }
+    LockParseResult.{
+        ok: true,
+        code: String.new(),
+        message: String.new(),
+        lock: move lock,
+    }
+}
+
+pub fn verify_lockfile_offline(in m: manifest.Manifest, in overrides: Vec[DepOverride]) -> LockResult needs Alloc {
+    let lock_path = resolve_lockfile_path(m)
+    let lock_path_s = String.as_str(lock_path)
+    let loaded = load_lockfile(lock_path_s)
+    if !loaded.ok {
+        return err_result(String.as_str(loaded.code), String.as_str(loaded.message))
+    }
+
+    let col = collect_dependencies(m, overrides, loaded.lock, true, true, false)
+    if !col.ok {
+        return err_result(String.as_str(col.code), String.as_str(col.message))
+    }
+
+    var declared_names = Vec.[String].with_capacity(Vec.len(col.deps))
+    for i in 0usize..Vec.len(col.deps) {
+        let dname = String.as_str(col.deps[i].name)
+        Vec.push(inout declared_names, String.from_str(dname))
+        if col.deps[i].overridden {
+            continue
+        }
+        let lidx = match find_locked_pkg(loaded.lock, dname) {
+            .Some(idx) => idx,
+            .None => {
+                let msg = String.fmt(
+                    "dependency '{}' is declared in stria.toml but missing from '{}' (run 'stria lock' to update)",
+                    dname,
+                    lock_path_s,
+                )
+                return err_result("E_LOCK_UNRECORDED_DEP", String.as_str(msg))
+            }
+        }
+        let expected_src = String.as_str(loaded.lock.packages[lidx].source)
+        let actual_src = String.as_str(col.deps[i].source)
+        let src_ok = if col.deps[i].registry_prefix_match {
+            tstr.starts_with(expected_src, actual_src)
+        } else {
+            expected_src == actual_src
+        }
+        if !src_ok {
+            let msg = String.fmt(
+                "dependency '{}' source mismatch against '{}' (expected '{}', got '{}')",
+                dname,
+                lock_path_s,
+                expected_src,
+                actual_src,
+            )
+            return err_result("E_LOCK_SOURCE_MISMATCH", String.as_str(msg))
+        }
+        let actual_dig = compute_dependency_digest(String.as_str(col.deps[i].dir))
+        if !actual_dig.ok {
+            return err_result(String.as_str(actual_dig.code), String.as_str(actual_dig.message))
+        }
+        let expected_dig = String.as_str(loaded.lock.packages[lidx].digest)
+        if String.as_str(actual_dig.digest) != expected_dig {
+            let msg = String.fmt(
+                "dependency '{}' digest mismatch against '{}' (expected {}, got {})",
+                dname,
+                lock_path_s,
+                expected_dig,
+                String.as_str(actual_dig.digest),
+            )
+            return err_result("E_LOCK_DIGEST_MISMATCH", String.as_str(msg))
+        }
+    }
+
+    if Vec.len(overrides) == 0usize {
+        for pi in 0usize..Vec.len(loaded.lock.packages) {
+            let pname = String.as_str(loaded.lock.packages[pi].name)
+            if !vec_has_str(declared_names, pname) {
+                let msg = String.fmt(
+                    "package '{}' in '{}' is not declared in stria.toml (run 'stria lock' to update)",
+                    pname,
+                    lock_path_s,
+                )
+                return err_result("E_LOCK_STALE_DEP", String.as_str(msg))
+            }
+        }
+    }
+
+    ok_result()
+}
+
+fn resolve_manifest_deps_inner(
+    inout m: manifest.Manifest,
+    in root_m: manifest.Manifest,
+    in overrides: Vec[DepOverride],
+    offline: bool,
+    verify_offline: bool,
+    inout diags: diag.DiagBag,
+) -> bool needs Alloc {
+    if verify_offline and offline {
+        let vr = verify_lockfile_offline(root_m, overrides)
+        if !vr.ok {
+            diag.error(inout diags, String.as_str(vr.code), source.span_invalid(), String.as_str(vr.message))
+            return false
+        }
+    }
+
+    let lock_path = resolve_lockfile_path(root_m)
+    let loaded = load_lockfile(String.as_str(lock_path))
+    var err_code = String.new()
+    var err_msg = String.new()
+    let lock_root = match load_effective_root_manifest(root_m, inout err_code, inout err_msg) {
+        .Some(lr) => move lr,
+        .None => {
+            diag.error(inout diags, String.as_str(err_code), source.span_invalid(), String.as_str(err_msg))
+            return false
+        }
+    }
+
+    Vec.clear(inout m.path_deps)
+    for di in 0usize..Vec.len(m.deps) {
+        let alias_owned = String.from_str(String.as_str(m.deps[di].alias))
+        let alias = String.as_str(alias_owned)
+        let kind = m.deps[di].kind
+        var resolved_dir = String.new()
+        match find_override(overrides, alias) {
+            .Some(oidx) => {
+                resolved_dir = os.canonicalize(String.as_str(overrides[oidx].path))
+            }
+            .None => {
+                if kind == manifest.DEP_PATH {
+                    resolved_dir = os.canonicalize(String.as_str(m.deps[di].path))
+                    if !os.is_dir(String.as_str(resolved_dir)) {
+                        match find_vendored_dep_dir(lock_root, alias) {
+                            .Some(vdir) => { resolved_dir = move vdir }
+                            .None => {}
+                        }
+                    }
+                } else {
+                    match find_vendored_dep_dir(lock_root, alias) {
+                        .Some(vdir) => {
+                            resolved_dir = move vdir
+                        }
+                        .None => {
+                            let fres = if kind == manifest.DEP_URL {
+                                fetch_and_cache_url_dep(
+                                    alias,
+                                    String.as_str(m.deps[di].url),
+                                    String.as_str(m.deps[di].sha256),
+                                    offline,
+                                )
+                            } else if kind == manifest.DEP_GIT {
+                                fetch_and_cache_git_dep(
+                                    alias,
+                                    String.as_str(m.deps[di].git_url),
+                                    String.as_str(m.deps[di].rev),
+                                    loaded.lock,
+                                    loaded.ok,
+                                    offline,
+                                )
+                            } else {
+                                fetch_and_cache_registry_dep(
+                                    alias,
+                                    String.as_str(m.deps[di].registry),
+                                    String.as_str(m.deps[di].package_name),
+                                    String.as_str(m.deps[di].version),
+                                    m,
+                                    lock_root,
+                                    loaded.lock,
+                                    loaded.ok,
+                                    offline,
+                                )
+                            }
+                            if !fres.ok {
+                                diag.error(
+                                    inout diags,
+                                    String.as_str(fres.code),
+                                    source.span_invalid(),
+                                    String.as_str(fres.message),
+                                )
+                                return false
+                            }
+                            resolved_dir = String.from_str(String.as_str(fres.dir))
+                        }
+                    }
+                }
+            }
+        }
+        Vec.push(inout m.path_deps, manifest.PathDep.{ alias: move alias_owned, path: move resolved_dir })
+    }
+    true
+}
+
+// Verifies --offline lockfile if enabled and resolves all dependencies into m.path_deps for module loading.
+pub fn resolve_manifest_deps_for_load(
+    inout m: manifest.Manifest,
+    in overrides: Vec[DepOverride],
+    offline: bool,
+    inout diags: diag.DiagBag,
+) -> bool needs Alloc {
+    if offline {
+        let vr = verify_lockfile_offline(m, overrides)
+        if !vr.ok {
+            diag.error(inout diags, String.as_str(vr.code), source.span_invalid(), String.as_str(vr.message))
+            return false
+        }
+    }
+    var err_code = String.new()
+    var err_msg = String.new()
+    let lock_root = match load_effective_root_manifest(m, inout err_code, inout err_msg) {
+        .Some(lr) => move lr,
+        .None => {
+            diag.error(inout diags, String.as_str(err_code), source.span_invalid(), String.as_str(err_msg))
+            return false
+        }
+    }
+    resolve_manifest_deps_inner(inout m, lock_root, overrides, offline, false, inout diags)
+}
+
+// Resolves a transitive dependency manifest against the root project/workspace vendor, registries, and lockfile.
+pub fn resolve_dep_manifest_with_root(
+    inout dep_m: manifest.Manifest,
+    in root_m: manifest.Manifest,
+    in overrides: Vec[DepOverride],
+    offline: bool,
+    inout diags: diag.DiagBag,
+) -> bool needs Alloc {
+    resolve_manifest_deps_inner(inout dep_m, root_m, overrides, offline, false, inout diags)
+}
+
+pub fn locate_manifest_for_target(target_arg: Str, has_target: bool, cmd_prefix: Str) -> Option[String] needs Alloc {
+    let input_path = if has_target { target_arg } else { "." }
+    if has_target and (!os.path_exists_follow(input_path)) {
+        let msg = String.fmt("{}: path does not exist: '{}'\n", cmd_prefix, target_arg)
+        let _ = os.write_stderr(String.as_str(msg))
+        return Option.[String].None
+    }
+    var mf_path = String.new()
+    if os.is_dir(input_path) {
+        mf_path = fpath.join(input_path, "stria.toml")
+    } else if manifest.path_filename(input_path) == "stria.toml" {
+        mf_path = String.from_str(input_path)
+    } else {
+        match manifest.find_manifest_upward(input_path) {
+            .Some(found) => { mf_path = move found }
+            .None => {}
+        }
+    }
+    if String.is_empty(mf_path) or (!os.file_exists(String.as_str(mf_path))) {
+        let msg = String.fmt("{}: no stria.toml found for '{}'\n", cmd_prefix, input_path)
+        let _ = os.write_stderr(String.as_str(msg))
+        return Option.[String].None
+    }
+    Option.[String].Some(os.canonicalize(String.as_str(mf_path)))
+}
+
+pub fn run_lock_from_args(args: view [Str], arg_start: usize, cmd_prefix: Str) -> i32 needs Alloc {
+    let argc = Slice.len(args)
+    var target_arg = ""
+    var has_target = false
+    var offline = false
+
+    var i = arg_start
+    loop {
+        if i >= argc {
+            break
+        }
+        let arg = args[i]
+        if arg == "--offline" {
+            offline = true
+            i = i + 1usize
+        } else if (Slice.len(arg) > 0usize) and (arg[0usize] == '-') {
+            let msg = String.fmt("{}: unknown flag '{}'\n", cmd_prefix, arg)
+            let _ = os.write_stderr(String.as_str(msg))
+            return 1
+        } else if !has_target {
+            target_arg = arg
+            has_target = true
+            i = i + 1usize
+        } else {
+            let msg = String.fmt("{}: unexpected extra argument '{}'\n", cmd_prefix, arg)
+            let _ = os.write_stderr(String.as_str(msg))
+            return 1
+        }
+    }
+
+    let mf_path = match locate_manifest_for_target(target_arg, has_target, cmd_prefix) {
+        .Some(p) => move p,
+        .None => { return 1 }
+    }
+
+    var sm = source.new()
+    var diags = diag.new()
+    let m = manifest.load_manifest(String.as_str(mf_path), inout diags)
+    if !m.valid {
+        let report = diag.render_human(diags, sm)
+        let _ = os.write_stderr(String.as_str(report))
+        return 1
+    }
+
+    let lock_path = resolve_lockfile_path(m)
+    let lock_path_s = String.as_str(lock_path)
+    if offline {
+        let empty_ov = Vec.[DepOverride].new()
+        let vr = verify_lockfile_offline(m, empty_ov)
+        if !vr.ok {
+            let msg = String.fmt("{}: {}: {}\n", cmd_prefix, String.as_str(vr.code), String.as_str(vr.message))
+            let _ = os.write_stderr(String.as_str(msg))
+            return 1
+        }
+        let ok_line = String.fmt("verified {}\n", lock_path_s)
+        let _ = os.write_stdout(String.as_str(ok_line))
+        return 0
+    }
+
+    let built = build_lockfile(m, false)
+    if !built.ok {
+        let msg = String.fmt("{}: {}: {}\n", cmd_prefix, String.as_str(built.code), String.as_str(built.message))
+        let _ = os.write_stderr(String.as_str(msg))
+        return 1
+    }
+    let wr = write_lockfile_atomic(lock_path_s, built.lock)
+    if !wr.ok {
+        let msg = String.fmt("{}: {}: {}\n", cmd_prefix, String.as_str(wr.code), String.as_str(wr.message))
+        let _ = os.write_stderr(String.as_str(msg))
+        return 1
+    }
+    let ok_line = String.fmt("wrote {} ({} packages)\n", lock_path_s, Vec.len(built.lock.packages))
+    let _ = os.write_stdout(String.as_str(ok_line))
+    0
+}
+
+pub fn run_lock(args: view [Str]) -> i32 needs Alloc {
+    run_lock_from_args(args, 2usize, "stria lock")
+}
+
+test "lockfile formatting parsing relative paths and tar path safety" {
+    assert(is_valid_sha256_digest("sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"))
+    assert(!is_valid_sha256_digest("sha256:0123456789ABCDEF0123456789abcdef0123456789abcdef0123456789abcdef"))
+    assert(!is_valid_sha256_digest("sha256:short"))
+
+    let rel1 = path_relative("/a/b/alpha", "/a/b/app")
+    assert(String.as_str(rel1) == "../alpha")
+    let rel2 = path_relative("/a/b/crates/sub", "/a/b")
+    assert(String.as_str(rel2) == "crates/sub")
+    let rel3 = path_relative("/a/b", "/a/b")
+    assert(String.as_str(rel3) == ".")
+
+    var lock = empty_lockfile()
+    Vec.push(
+        inout lock.packages,
+        LockPackage.{
+            name: String.from_str("zeta"),
+            source: String.from_str("path:../zeta"),
+            digest: String.from_str("sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"),
+        },
+    )
+    Vec.push(
+        inout lock.packages,
+        LockPackage.{
+            name: String.from_str("alpha"),
+            source: String.from_str("path:../alpha"),
+            digest: String.from_str("sha256:fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"),
+        },
+    )
+    let formatted = format_lockfile(lock)
+    let parsed = parse_lockfile(String.as_str(formatted), "stria.lock")
+    assert(parsed.ok)
+    assert(parsed.lock.version == 1u32)
+    assert(Vec.len(parsed.lock.packages) == 2usize)
+    assert(String.as_str(parsed.lock.packages[0usize].name) == "alpha")
+    assert(String.as_str(parsed.lock.packages[1usize].name) == "zeta")
+
+    let bad_dup = parse_lockfile(
+        "version = 1\n[[package]]\nname = \"a\"\nsource = \"path:a\"\ndigest = \"sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"\n[[package]]\nname = \"a\"\nsource = \"path:b\"\ndigest = \"sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"\n",
+        "stria.lock",
+    )
+    assert(!bad_dup.ok)
+
+    assert(is_safe_tar_entry_path("pkg/src/lib.stria"))
+    assert(!is_safe_tar_entry_path("/etc/passwd"))
+    assert(!is_safe_tar_entry_path("../escape.stria"))
+    assert(!is_safe_tar_entry_path("a/../b.stria"))
+    assert(!is_safe_tar_entry_path("C:evil.stria"))
+    assert(!is_safe_tar_entry_path("C:/evil.stria"))
+
+    // Malformed PAX records (short length, missing newline, overflowing size) must fail closed without panic.
+    var pp = String.new()
+    var hpp = false
+    var ps: u64 = 0u64
+    var hps = false
+    assert(!parse_pax_records("1 x\n", inout pp, inout hpp, inout ps, inout hps))
+    assert(!parse_pax_records("9 a\n", inout pp, inout hpp, inout ps, inout hps))
+    assert(!parse_pax_records("2 x=1", inout pp, inout hpp, inout ps, inout hps))
+    assert(!parse_pax_records("30 size=999999999999999999999\n", inout pp, inout hpp, inout ps, inout hps))
+    assert(!parse_pax_records("99999999999999999999999999 x=1\n", inout pp, inout hpp, inout ps, inout hps))
+    assert(parse_pax_records("18 path=pkg/a.txt\n13 size=1024\n", inout pp, inout hpp, inout ps, inout hps))
+    assert(hpp and (String.as_str(pp) == "pkg/a.txt"))
+    assert(hps and (ps == 1024u64))
+
+    // Reject negative GNU base-256 and trailing garbage in tar octal fields.
+    let neg_b256: [u8; 4] = [0xFFu8, 0xFFu8, 0xFFu8, 0xFEu8]
+    match parse_tar_octal(Slice.as_view(neg_b256)) {
+        .Some(_) => { assert(false) }
+        .None => {}
+    }
+    match parse_tar_octal("000123 xyz") {
+        .Some(_) => { assert(false) }
+        .None => {}
+    }
+
+    // Remote registries must reject file:// target URLs while local registries allow them.
+    assert(!is_allowed_registry_target_url(false, "file:///etc/passwd"))
+    assert(is_allowed_registry_target_url(false, "https://example.invalid/pkg.tar.gz"))
+    assert(is_allowed_registry_target_url(true, "file:///tmp/pkg.tar.gz"))
+}

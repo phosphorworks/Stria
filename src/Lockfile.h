@@ -69,7 +69,15 @@ std::string sha256Hex(std::string_view data);
 // Compute a deterministic SHA-256 digest ("sha256:<hex>") over a dependency's stria.toml and sorted .stria files.
 std::expected<std::string, LockError> computeDependencyDigest(const std::filesystem::path& depDir);
 
-// Build a deterministic lockfile from a loaded project manifest and its local dependencies.
+// Resolve the root directory for cached verified packages
+// (${STRIA_CACHE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/stria}/pkg).
+std::filesystem::path resolvePackageCacheRoot();
+
+// Resolve the lockfile path for a manifest (workspace root stria.lock if inside a workspace, else manifest.rootDir /
+// "stria.lock").
+std::filesystem::path resolveLockfilePath(const Manifest& manifest);
+
+// Build a deterministic lockfile from a loaded project or workspace manifest and its dependencies.
 std::expected<Lockfile, LockError> buildLockfile(const Manifest& manifest);
 
 // Serialize a lockfile to its deterministic TOML representation.
@@ -82,11 +90,17 @@ std::expected<Lockfile, LockError> loadLockfile(const std::filesystem::path& pat
 // Write stria.lock atomically using a temporary file in the same directory and rename.
 std::expected<void, LockError> writeLockfileAtomic(const std::filesystem::path& path, const Lockfile& lockfile);
 
-// Verify that stria.lock exists and matches every declared local dependency.
+// Verify that stria.lock exists and matches every declared dependency (across the workspace if applicable).
 // Dependencies present in depOverrides must exist as local directories and skip lockfile digest comparison.
 std::expected<void, LockError>
 verifyLockfileOffline(const Manifest& manifest,
                       const std::unordered_map<std::string, std::filesystem::path>& depOverrides = {});
+
+// Resolve non-path dependencies (vendored or cached) and CLI overrides into `manifest.pathDeps`.
+std::expected<void, LockError>
+resolveManifestDependencies(Manifest& manifest,
+                            const std::unordered_map<std::string, std::filesystem::path>& depOverrides = {},
+                            bool offline = false, const Manifest* rootContext = nullptr);
 
 // Parse and validate a CLI `--override <name>=<path>` argument.
 std::expected<std::pair<std::string, std::filesystem::path>, LockError> parseDepOverrideArg(std::string_view arg);
