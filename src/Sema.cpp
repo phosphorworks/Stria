@@ -2011,7 +2011,7 @@ private:
         if (modId < m_modules.size()) {
             const auto& env = m_modules[modId];
             if (env.isStd
-                && (env.pathStr == "std/os/linux" || env.pathStr == "std/os/signals"
+                && (env.pathStr == "std/os/linux" || env.pathStr == "std/os/freebsd" || env.pathStr == "std/os/signals"
                     || env.pathStr == "std/sys/io_uring" || env.pathStr == "std/sys/mmap")) {
                 return true;
             }
@@ -2020,8 +2020,9 @@ private:
             }
         }
         const std::string modName = (modId < m_modules.size()) ? m_modules[modId].pathStr : std::string{};
-        m_diags.error("E_SEMA_FFI_QUARANTINE", sp, std::string(construct) + " is forbidden in module '" + modName + "'",
-                      "use `std/os/linux` or add this module to `[package] ffi_modules` in stria.toml");
+        m_diags.error(
+            "E_SEMA_FFI_QUARANTINE", sp, std::string(construct) + " is forbidden in module '" + modName + "'",
+            "use `std/os/linux`, `std/os/freebsd`, or add this module to `[package] ffi_modules` in stria.toml");
         return false;
     }
 

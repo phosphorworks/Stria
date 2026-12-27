@@ -14,6 +14,7 @@
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace NativeTargetsDetail {
@@ -2670,6 +2671,118 @@ fn main() -> i32 {
     EXPECT_NE(rGen2ArmObj.stderrText.find("E_TARGET_UNSUPPORTED"), std::string::npos) << rGen2ArmObj.stderrText;
     EXPECT_FALSE(std::filesystem::exists(gen2ArmObjBad));
 #endif
+}
+
+TEST(NativeTargetsTest, StdOsFreeBsdCheckEmitTestAndQuarantine)
+{
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
+    const auto dir = StriaTest::makeUniqueTempDir("stria_std_os_freebsd");
+    ASSERT_FALSE(dir.empty());
+    const StriaTest::TempDirGuard guard(dir);
+
+    constexpr std::string_view kUseFreeBsdSource = R"(module use_std_freebsd
+
+import std/os/freebsd as freebsd
+
+fn main() -> i32 {
+    if freebsd.SYS_WRITE != 4i64 {
+        freebsd.exit(1)
+    }
+    let nw = freebsd.write(1, "")
+    let ok = freebsd.decode_result(nw) catch |e| {
+        return e
+    }
+    if ok != 0i64 {
+        return 2
+    }
+    if freebsd.errno_name(freebsd.EAGAIN) != "EAGAIN" {
+        return 3
+    }
+    if (freebsd.EAGAIN != 35) or (freebsd.ENOSYS != 78) or (freebsd.MAP_ANON != 0x1000) {
+        return 4
+    }
+    0
+}
+)";
+    constexpr std::string_view kBadUserSyscallSource = R"(module bad_user_freebsd_sys
+
+fn main() -> i32 {
+    let _ = Sys.syscall0(20i64)
+    0
+}
+)";
+    constexpr std::string_view kSpoofFreeBsdSource = R"(module std/os/freebsd
+
+fn main() -> i32 {
+    let _ = Sys.syscall0(20i64)
+    0
+}
+)";
+
+    const auto usePath = guard.path() / "use_freebsd.stria";
+    const auto badPath = guard.path() / "bad_user_sys.stria";
+    const auto spoofPath = guard.path() / "spoof_freebsd.stria";
+    ASSERT_TRUE(StriaTest::writeTextFile(usePath, kUseFreeBsdSource));
+    ASSERT_TRUE(StriaTest::writeTextFile(badPath, kBadUserSyscallSource));
+    ASSERT_TRUE(StriaTest::writeTextFile(spoofPath, kSpoofFreeBsdSource));
+
+    const auto stdFreeBsdPath = std::filesystem::path(STRIA_SOURCE_DIR) / "std" / "os" / "freebsd.stria";
+    ASSERT_TRUE(std::filesystem::exists(stdFreeBsdPath));
+
+    const std::vector<std::pair<std::string, std::string>> bins = {
+        {"bootstrap", STRIA_BOOTSTRAP_BIN_PATH},
+        {"selfhost", STRIA_SELFHOST_BIN_PATH},
+    };
+    const auto compilers = StriaTest::detectCCompilers();
+    ASSERT_FALSE(compilers.empty());
+
+    for (const auto& [label, binPath] : bins) {
+        SCOPED_TRACE(label);
+
+        // 1. Importing std/os/freebsd passes check.
+        const ProcResult chk = runCommand({binPath, "check", usePath.string()});
+        ASSERT_EQ(chk.exitCode, 0) << "stdout:\n" << chk.stdoutText << "\nstderr:\n" << chk.stderrText;
+        EXPECT_TRUE(chk.stderrText.empty()) << chk.stderrText;
+
+        // 2. Emitting C11 for a program calling std/os/freebsd wrappers succeeds and compiles cleanly.
+        const auto emittedC = guard.path() / ("use_freebsd_" + label + ".c");
+        const auto emittedBin = guard.path() / ("use_freebsd_" + label);
+        const ProcResult emitRes = runCommand({binPath, "emit-c", usePath.string(), "-o", emittedC.string()});
+        ASSERT_EQ(emitRes.exitCode, 0) << "stdout:\n" << emitRes.stdoutText << "\nstderr:\n" << emitRes.stderrText;
+        EXPECT_TRUE(emitRes.stderrText.empty()) << emitRes.stderrText;
+
+        const ProcResult ccRes = runCommand({compilers[0], "-std=c11", "-Wall", "-Wextra", "-Wpedantic", "-Werror",
+                                             "-O1", "-pthread", emittedC.string(), "-o", emittedBin.string(), "-lm"});
+        ASSERT_EQ(ccRes.exitCode, 0) << ccRes.stderrText;
+        const ProcResult runRes = runCommand({emittedBin.string()});
+        ASSERT_EQ(runRes.exitCode, 0) << runRes.stderrText;
+        EXPECT_TRUE(runRes.stderrText.empty()) << runRes.stderrText;
+
+        // 3. Inline unit tests in std/os/freebsd.stria pass without invoking FreeBSD syscalls.
+        const ProcResult unitRes =
+            runCommand({binPath, "test", stdFreeBsdPath.string(), "--filter", "std/os/freebsd::", "--no-tests=error"});
+        ASSERT_EQ(unitRes.exitCode, 0) << "stdout:\n" << unitRes.stdoutText << "\nstderr:\n" << unitRes.stderrText;
+        EXPECT_TRUE(unitRes.stderrText.empty()) << unitRes.stderrText;
+        EXPECT_NE(unitRes.stdoutText.find(
+                      "PASS std/os/freebsd::freebsd 14 syscall numbers errno and abi flags match specification"),
+                  std::string::npos)
+            << unitRes.stdoutText;
+        EXPECT_NE(unitRes.stdoutText.find(
+                      "PASS std/os/freebsd::freebsd error decoding and pure buffer helpers work without syscalls"),
+                  std::string::npos)
+            << unitRes.stdoutText;
+        EXPECT_NE(unitRes.stdoutText.find("test result: ok. 2 passed, 0 failed"), std::string::npos)
+            << unitRes.stdoutText;
+
+        // 4. Non-whitelisted user modules and spoofed std/os/freebsd modules still fail Sema quarantine.
+        const ProcResult badRes = runCommand({binPath, "check", badPath.string()});
+        EXPECT_NE(badRes.exitCode, 0);
+        EXPECT_NE(badRes.stderrText.find("E_SEMA_FFI_QUARANTINE"), std::string::npos) << badRes.stderrText;
+
+        const ProcResult spoofRes = runCommand({binPath, "check", spoofPath.string()});
+        EXPECT_NE(spoofRes.exitCode, 0);
+        EXPECT_NE(spoofRes.stderrText.find("E_SEMA_FFI_QUARANTINE"), std::string::npos) << spoofRes.stderrText;
+    }
 }
 
 } // namespace NativeTargetsDetail
