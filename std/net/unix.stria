@@ -8,6 +8,8 @@ module std/net/unix
 import std/os/linux as linux
 
 const DEFAULT_BACKLOG: i32 = 128
+pub const MAX_SCM_FDS: usize = 64usize
+const SCM_CONTROL_BUF_SIZE: usize = 272usize
 
 @flat
 pub struct UnixListener {
@@ -27,6 +29,65 @@ struct UnixEchoBuf {
 @flat
 struct UnixRandBuf {
     bytes: [u8; 8],
+}
+
+@flat @align(8)
+struct ScmControlBuf {
+    bytes: [u8; 272],
+}
+
+fn read_le_u32(buf: view [u8], off: usize) -> u32 {
+    u32.from(buf[off]) |
+    (u32.from(buf[off + 1usize]) << 8u32) |
+    (u32.from(buf[off + 2usize]) << 16u32) |
+    (u32.from(buf[off + 3usize]) << 24u32)
+}
+
+fn read_le_i32(buf: view [u8], off: usize) -> i32 {
+    bitcast.[i32](read_le_u32(buf, off))
+}
+
+fn read_le_u64(buf: view [u8], off: usize) -> u64 {
+    var acc: u64 = 0u64
+    for i in 0usize..8usize {
+        acc = acc | (u64.from(buf[off + i]) << u64.from(i * 8usize))
+    }
+    acc
+}
+
+fn write_le_u32(inout buf: view mut [u8], off: usize, v: u32) {
+    buf[off] = u8.trunc(v & 0xFFu32)
+    buf[off + 1usize] = u8.trunc((v >> 8u32) & 0xFFu32)
+    buf[off + 2usize] = u8.trunc((v >> 16u32) & 0xFFu32)
+    buf[off + 3usize] = u8.trunc((v >> 24u32) & 0xFFu32)
+}
+
+fn write_le_i32(inout buf: view mut [u8], off: usize, v: i32) {
+    write_le_u32(inout buf, off, bitcast.[u32](v))
+}
+
+fn write_le_u64(inout buf: view mut [u8], off: usize, v: u64) {
+    for i in 0usize..8usize {
+        buf[off + i] = u8.trunc((v >> u64.from(i * 8usize)) & 0xFFu64)
+    }
+}
+
+fn close_and_drop_fds(inout fds: Vec[i32], start_len: usize) {
+    loop {
+        if Vec.len(fds) <= start_len {
+            break
+        }
+        match Vec.pop(inout fds) {
+            .Some(fd) => {
+                if fd >= 0 {
+                    let _ = linux.close(fd)
+                }
+            }
+            .None => {
+                break
+            }
+        }
+    }
 }
 
 impl UnixListener {
@@ -70,6 +131,15 @@ impl UnixListener {
 }
 
 impl UnixStream {
+    // Creates a connected pair of AF_UNIX stream sockets with SOCK_CLOEXEC.
+    pub fn pair() -> (Self, Self) fails i32 {
+        let (rc, fd0, fd1) = linux.socketpair(linux.AF_UNIX, linux.SOCK_STREAM | linux.SOCK_CLOEXEC, 0)
+        if rc < 0 {
+            fail -rc
+        }
+        (Self.{ fd: fd0 }, Self.{ fd: fd1 })
+    }
+
     // Connects an AF_UNIX stream socket to path with SOCK_CLOEXEC.
     pub fn connect(p: Str) -> Self fails i32 {
         let fd = linux.socket(linux.AF_UNIX, linux.SOCK_STREAM | linux.SOCK_CLOEXEC, 0)
@@ -116,6 +186,128 @@ impl UnixStream {
             }
             off = off + nw
         }
+    }
+
+    // Sends non-empty payload bytes along with up to MAX_SCM_FDS file descriptors via SCM_RIGHTS.
+    pub fn send_fds(in s: Self, payload: view [u8], fds: view [i32]) -> usize fails i32 {
+        if s.fd < 0 {
+            fail linux.EBADF
+        }
+        if Slice.len(payload) == 0usize {
+            fail linux.EINVAL
+        }
+        let nfds = Slice.len(fds)
+        if nfds > MAX_SCM_FDS {
+            fail linux.EINVAL
+        }
+        for i in 0usize..nfds {
+            if fds[i] < 0 {
+                fail linux.EBADF
+            }
+        }
+        var cbuf = ScmControlBuf.{ ..zeroed }
+        var ctrl_len: usize = 0usize
+        if nfds > 0usize {
+            let data_bytes = nfds * 4usize
+            let clen = linux.cmsg_len(data_bytes)
+            let cspace = linux.cmsg_space(data_bytes)
+            if (clen == 0usize) or (cspace == 0usize) or (cspace > SCM_CONTROL_BUF_SIZE) {
+                fail linux.EINVAL
+            }
+            var cm = Slice.as_mut(inout cbuf.bytes)
+            write_le_u64(inout cm, 0usize, u64.from(clen))
+            write_le_i32(inout cm, 8usize, linux.SOL_SOCKET)
+            write_le_i32(inout cm, 12usize, linux.SCM_RIGHTS)
+            for i in 0usize..nfds {
+                write_le_i32(inout cm, linux.CMSGHDR_SIZE + (i * 4usize), fds[i])
+            }
+            ctrl_len = cspace
+        }
+        let ctrl_view = Slice.sub(Slice.as_view(cbuf.bytes), 0usize, ctrl_len)
+        let nw = linux.sendmsg(s.fd, payload, ctrl_view, linux.MSG_NOSIGNAL)
+        if nw < 0i64 {
+            fail i32.trunc(-nw)
+        }
+        usize.trunc(nw)
+    }
+
+    // Receives payload bytes and any attached SCM_RIGHTS descriptors with FD_CLOEXEC enforced.
+    // Closes all newly received descriptors on truncation or error before failing.
+    pub fn recv_fds(in s: Self, inout payload: view mut [u8], inout fds: Vec[i32]) -> usize needs Alloc fails i32 {
+        if s.fd < 0 {
+            fail linux.EBADF
+        }
+        if Slice.len(payload) == 0usize {
+            fail linux.EINVAL
+        }
+        var cbuf = ScmControlBuf.{ ..zeroed }
+        var cm = Slice.as_mut(inout cbuf.bytes)
+        let (nr, ctrl_len, msg_flags) = linux.recvmsg(s.fd, inout payload, inout cm, linux.MSG_CMSG_CLOEXEC)
+        if nr < 0i64 {
+            fail i32.trunc(-nr)
+        }
+        let start_len = Vec.len(fds)
+        let cv = Slice.as_view(cbuf.bytes)
+        var malformed = ctrl_len > SCM_CONTROL_BUF_SIZE
+        let scan_len = if ctrl_len > SCM_CONTROL_BUF_SIZE { SCM_CONTROL_BUF_SIZE } else { ctrl_len }
+        var off: usize = 0usize
+        loop {
+            if (off + linux.CMSGHDR_SIZE) > scan_len {
+                break
+            }
+            let clen = usize.trunc(read_le_u64(cv, off))
+            let clevel = read_le_i32(cv, off + 8usize)
+            let ctype = read_le_i32(cv, off + 12usize)
+            if (clen < linux.CMSGHDR_SIZE) or (clen > (scan_len - off)) {
+                malformed = true
+                break
+            }
+            if (clevel == linux.SOL_SOCKET) and (ctype == linux.SCM_RIGHTS) {
+                let data_len = clen - linux.CMSGHDR_SIZE
+                if (data_len % 4usize) != 0usize {
+                    malformed = true
+                }
+                let count = data_len / 4usize
+                for i in 0usize..count {
+                    let rfd = read_le_i32(cv, off + linux.CMSGHDR_SIZE + (i * 4usize))
+                    Vec.push(inout fds, rfd)
+                }
+            }
+            let step = linux.cmsg_align(clen)
+            if (step == 0usize) or (step > (scan_len - off)) {
+                break
+            }
+            off = off + step
+        }
+        if (msg_flags & linux.MSG_CTRUNC) != 0 {
+            close_and_drop_fds(inout fds, start_len)
+            fail linux.EMSGSIZE
+        }
+        let got_fds = Vec.len(fds) - start_len
+        if malformed or (got_fds > MAX_SCM_FDS) {
+            close_and_drop_fds(inout fds, start_len)
+            fail linux.EINVAL
+        }
+        for i in start_len..Vec.len(fds) {
+            let rfd = fds[i]
+            if rfd < 0 {
+                close_and_drop_fds(inout fds, start_len)
+                fail linux.EBADF
+            }
+            let cur_flags = linux.fcntl_getfd(rfd)
+            if cur_flags < 0 {
+                close_and_drop_fds(inout fds, start_len)
+                fail -cur_flags
+            }
+            if (cur_flags & linux.FD_CLOEXEC) == 0 {
+                let set_rc = linux.fcntl_setfd(rfd, cur_flags | linux.FD_CLOEXEC)
+                if set_rc < 0 {
+                    close_and_drop_fds(inout fds, start_len)
+                    fail -set_rc
+                }
+            }
+        }
+        usize.trunc(nr)
     }
 
     // Closes stream s and marks its descriptor invalid.
@@ -224,4 +416,107 @@ test "unix domain listener and stream exchange bytes and clean up socket" {
     assert(UnixListener.close(inout listener) == 0)
     assert(linux.unlinkat(linux.AT_FDCWD, String.as_str(sock_path), 0) == 0)
     assert(linux.unlinkat(linux.AT_FDCWD, String.as_str(sock_dir), linux.AT_REMOVEDIR) == 0)
+}
+
+test "unix socketpair passes descriptors via SCM_RIGHTS with FD_CLOEXEC" {
+    let (a0, b0) = UnixStream.pair() catch |_| {
+        assert(false)
+        (UnixStream.{ fd: -1 }, UnixStream.{ fd: -1 })
+    }
+    var a = a0
+    var b = b0
+
+    let (p_rc, pr, pw) = linux.pipe2(linux.O_CLOEXEC)
+    assert(p_rc == 0)
+
+    // Reject empty payload and excessive descriptor counts.
+    let send_arr: [i32; 1] = [pw]
+    var empty_rejected = false
+    let _ = (UnixStream.send_fds(in a, "", Slice.as_view(send_arr)) catch |e| {
+        assert(e == linux.EINVAL)
+        empty_rejected = true
+        0usize
+    })
+    assert(empty_rejected)
+
+    var too_many = Vec.[i32].new()
+    Vec.resize(inout too_many, MAX_SCM_FDS + 1usize, pw)
+    var max_rejected = false
+    let _ = (UnixStream.send_fds(in a, "x", Vec.as_slice(too_many)) catch |e| {
+        assert(e == linux.EINVAL)
+        max_rejected = true
+        0usize
+    })
+    assert(max_rejected)
+
+    let sent = UnixStream.send_fds(in a, "fd!", Slice.as_view(send_arr)) catch |_| {
+        assert(false)
+        0usize
+    }
+    assert(sent == 3usize)
+
+    var rbuf = UnixEchoBuf.{ ..zeroed }
+    var rsub = Slice.sub(Slice.as_mut(inout rbuf.bytes), 0usize, 3usize)
+    var recv_fds = Vec.[i32].new()
+    let got = UnixStream.recv_fds(in b, inout rsub, inout recv_fds) catch |_| {
+        assert(false)
+        0usize
+    }
+    assert(got == 3usize)
+    assert(Slice.sub(Slice.as_view(rbuf.bytes), 0usize, 3usize) == "fd!")
+    assert(Vec.len(recv_fds) == 1usize)
+
+    let dup_pw = recv_fds[0usize]
+    assert((dup_pw >= 0) and (dup_pw != pw))
+    let fd_flags = linux.fcntl_getfd(dup_pw)
+    assert((fd_flags >= 0) and ((fd_flags & linux.FD_CLOEXEC) != 0))
+
+    assert(linux.write(dup_pw, "scm-ok") == 6i64)
+    var pbuf = UnixEchoBuf.{ ..zeroed }
+    let pn = linux.read(pr, Slice.sub(Slice.as_mut(inout pbuf.bytes), 0usize, 6usize))
+    assert(pn == 6i64)
+    assert(Slice.sub(Slice.as_view(pbuf.bytes), 0usize, 6usize) == "scm-ok")
+
+    assert(linux.close(dup_pw) == 0)
+
+    // Verify MSG_CTRUNC closes every truncated descriptor and leaks zero descriptors.
+    let probe_before = linux.fcntl_dupfd_cloexec(pr, 3)
+    assert(probe_before >= 3)
+    assert(linux.close(probe_before) == 0)
+
+    let over_count: usize = MAX_SCM_FDS + 1usize
+    let over_bytes = over_count * 4usize
+    let over_clen = linux.cmsg_len(over_bytes)
+    let over_cspace = linux.cmsg_space(over_bytes)
+    var over_ctrl = Vec.[u8].new()
+    Vec.resize(inout over_ctrl, over_cspace, 0u8)
+    var ocm = Vec.as_mut_slice(inout over_ctrl)
+    write_le_u64(inout ocm, 0usize, u64.from(over_clen))
+    write_le_i32(inout ocm, 8usize, linux.SOL_SOCKET)
+    write_le_i32(inout ocm, 12usize, linux.SCM_RIGHTS)
+    for i in 0usize..over_count {
+        write_le_i32(inout ocm, linux.CMSGHDR_SIZE + (i * 4usize), pw)
+    }
+    assert(linux.sendmsg(a.fd, "z", Vec.as_slice(over_ctrl), linux.MSG_NOSIGNAL) == 1i64)
+
+    var tbuf = UnixEchoBuf.{ ..zeroed }
+    var tsub = Slice.sub(Slice.as_mut(inout tbuf.bytes), 0usize, 1usize)
+    var trunc_fds = Vec.[i32].new()
+    var got_trunc = false
+    let _ = (UnixStream.recv_fds(in b, inout tsub, inout trunc_fds) catch |e| {
+        assert(e == linux.EMSGSIZE)
+        got_trunc = true
+        0usize
+    })
+    assert(got_trunc)
+    assert(Vec.len(trunc_fds) == 0usize)
+
+    let probe_after = linux.fcntl_dupfd_cloexec(pr, 3)
+    assert(probe_after == probe_before)
+    assert(linux.close(probe_after) == 0)
+
+    assert(linux.close(pr) == 0)
+    assert(linux.close(pw) == 0)
+    assert(UnixStream.close(inout a) == 0)
+    assert(UnixStream.close(inout b) == 0)
 }

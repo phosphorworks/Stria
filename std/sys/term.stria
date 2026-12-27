@@ -16,6 +16,29 @@ pub const INLCR: u32 = 0x40u32
 pub const IGNCR: u32 = 0x80u32
 pub const ICRNL: u32 = 0x100u32
 pub const IXON: u32 = 0x400u32
+pub const IUTF8: u32 = 0x4000u32
+
+// Terminal flush queue selectors.
+pub const TCIFLUSH: i32 = linux.TCIFLUSH
+pub const TCOFLUSH: i32 = linux.TCOFLUSH
+pub const TCIOFLUSH: i32 = linux.TCIOFLUSH
+
+// PTY packet mode status flags (first byte of master reads when TIOCPKT is active).
+pub const TIOCPKT_DATA: u8 = linux.TIOCPKT_DATA
+pub const TIOCPKT_FLUSHREAD: u8 = linux.TIOCPKT_FLUSHREAD
+pub const TIOCPKT_FLUSHWRITE: u8 = linux.TIOCPKT_FLUSHWRITE
+pub const TIOCPKT_STOP: u8 = linux.TIOCPKT_STOP
+pub const TIOCPKT_START: u8 = linux.TIOCPKT_START
+pub const TIOCPKT_NOSTOP: u8 = linux.TIOCPKT_NOSTOP
+pub const TIOCPKT_DOSTOP: u8 = linux.TIOCPKT_DOSTOP
+pub const TIOCPKT_IOCTL: u8 = linux.TIOCPKT_IOCTL
+
+// Job-control and lifecycle signals for PTY sessions.
+pub const SIGHUP: i32 = linux.SIGHUP
+pub const SIGINT: i32 = linux.SIGINT
+pub const SIGTERM: i32 = linux.SIGTERM
+pub const SIGKILL: i32 = linux.SIGKILL
+pub const SIGWINCH: i32 = linux.SIGWINCH
 
 // Linux x86-64 termios output flags (c_oflag).
 pub const OPOST: u32 = 0x1u32
@@ -47,6 +70,53 @@ pub struct WindowSize {
     ypixel: u16,
 }
 
+// Owning pseudoterminal master and slave file descriptor pair.
+@flat
+pub struct Pty {
+    master: i32,
+    slave: i32,
+}
+
+// Key-value environment override for PtySpawnOptions.
+pub struct PtyEnvVar {
+    key: String,
+    val: String,
+}
+
+// Configuration for spawning a child process attached to a new PTY session.
+pub struct PtySpawnOptions {
+    program: String,
+    args: Vec[String],
+    envs: Vec[PtyEnvVar],
+    clear_env: bool,
+    work_dir: String,
+    has_umask: bool,
+    umask_val: u32,
+    has_nofile: bool,
+    nofile_soft: u64,
+    nonblock_master: bool,
+    has_window_size: bool,
+    window_size: WindowSize,
+}
+
+// Decoded wait4 exit status for a PTY child process.
+@flat
+pub struct PtyExitStatus {
+    raw_status: i32,
+    exited: bool,
+    code: i32,
+    signal: i32,
+}
+
+// Live PTY session paired with its spawned child process.
+@flat
+pub struct PtyChild {
+    pty: Pty,
+    pid: i32,
+    reaped: bool,
+    status: PtyExitStatus,
+}
+
 // Terminal mode settings matching Linux x86-64 kernel struct termios (36 bytes, NCCS=19).
 @flat
 pub struct Termios {
@@ -69,6 +139,26 @@ struct TermiosBuf {
     bytes: [u8; 36],
 }
 
+@flat @align(4)
+struct IntBuf {
+    bytes: [u8; 4],
+}
+
+@flat
+struct PtsPathBuf {
+    bytes: [u8; 32],
+}
+
+@flat
+struct PtyIoBuf {
+    bytes: [u8; 32],
+}
+
+@flat
+struct PtyReadChunkBuf {
+    bytes: [u8; 256],
+}
+
 fn read_le_u16(buf: view [u8], off: usize) -> u16 {
     u16.from(buf[off]) | (u16.from(buf[off + 1usize]) << 8u16)
 }
@@ -80,11 +170,48 @@ fn read_le_u32(buf: view [u8], off: usize) -> u32 {
     (u32.from(buf[off + 3usize]) << 24u32)
 }
 
+fn write_le_u16(inout buf: view mut [u8], off: usize, v: u16) {
+    buf[off] = u8.trunc(v & 0xFFu16)
+    buf[off + 1usize] = u8.trunc((v >> 8u16) & 0xFFu16)
+}
+
 fn write_le_u32(inout buf: view mut [u8], off: usize, v: u32) {
     buf[off] = u8.trunc(v & 0xFFu32)
     buf[off + 1usize] = u8.trunc((v >> 8u32) & 0xFFu32)
     buf[off + 2usize] = u8.trunc((v >> 16u32) & 0xFFu32)
     buf[off + 3usize] = u8.trunc((v >> 24u32) & 0xFFu32)
+}
+
+fn write_le_i32(inout buf: view mut [u8], off: usize, v: i32) {
+    write_le_u32(inout buf, off, bitcast.[u32](v))
+}
+
+fn format_pts_path(ptn: u32, inout buf: PtsPathBuf) -> usize {
+    let prefix: Str = "/dev/pts/"
+    let plen = Slice.len(prefix)
+    for i in 0usize..plen {
+        buf.bytes[i] = prefix[i]
+    }
+    var digits: [u8; 10] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    var dlen: usize = 0usize
+    var v = ptn
+    if v == 0u32 {
+        digits[0usize] = '0'
+        dlen = 1usize
+    } else {
+        loop {
+            if v == 0u32 {
+                break
+            }
+            digits[dlen] = '0' + u8.trunc(v % 10u32)
+            dlen = dlen + 1usize
+            v = v / 10u32
+        }
+    }
+    for i in 0usize..dlen {
+        buf.bytes[plen + i] = digits[(dlen - 1usize) - i]
+    }
+    plen + dlen
 }
 
 fn pack_termios(in t: Termios, inout buf: TermiosBuf) {
@@ -126,6 +253,646 @@ pub fn window_size(fd: i32) -> WindowSize fails i32 {
         cols: read_le_u16(v, 2usize),
         xpixel: read_le_u16(v, 4usize),
         ypixel: read_le_u16(v, 6usize),
+    }
+}
+
+// Updates terminal window dimensions on fd via TIOCSWINSZ.
+pub fn set_window_size(fd: i32, ws: WindowSize) fails i32 {
+    if fd < 0 {
+        fail linux.EBADF
+    }
+    var buf = WinsizeBuf.{ ..zeroed }
+    var m = Slice.as_mut(inout buf.bytes)
+    write_le_u16(inout m, 0usize, ws.rows)
+    write_le_u16(inout m, 2usize, ws.cols)
+    write_le_u16(inout m, 4usize, ws.xpixel)
+    write_le_u16(inout m, 6usize, ws.ypixel)
+    let rc = linux.ioctl_buf(fd, linux.TIOCSWINSZ, inout m)
+    if rc < 0i64 {
+        fail i32.trunc(-rc)
+    }
+}
+
+// Makes terminal fd the controlling terminal of the calling session via TIOCSCTTY.
+pub fn set_controlling_tty(fd: i32, steal: bool) fails i32 {
+    if fd < 0 {
+        fail linux.EBADF
+    }
+    let arg: i64 = if steal { 1i64 } else { 0i64 }
+    let rc = linux.ioctl_raw(fd, linux.TIOCSCTTY, arg)
+    if rc < 0i64 {
+        fail i32.trunc(-rc)
+    }
+}
+
+// Creates a new session and returns the session identifier.
+pub fn setsid() -> i32 fails i32 {
+    let rc = linux.setsid()
+    if rc < 0 {
+        fail -rc
+    }
+    rc
+}
+
+// Closes all open file descriptors greater than or equal to min_fd.
+pub fn close_fds_from(min_fd: i32) fails i32 {
+    if min_fd < 0 {
+        fail linux.EINVAL
+    }
+    let rc = linux.close_range(u32.trunc(min_fd), 0xFFFF_FFFFu32, 0u32)
+    if rc < 0 {
+        fail -rc
+    }
+}
+
+// Returns the foreground process group identifier for terminal fd via TIOCGPGRP.
+pub fn tcgetpgrp(fd: i32) -> i32 fails i32 {
+    let rc = linux.tcgetpgrp(fd)
+    if rc < 0 {
+        fail -rc
+    }
+    rc
+}
+
+// Sets the foreground process group identifier for terminal fd via TIOCSPGRP.
+pub fn tcsetpgrp(fd: i32, pgid: i32) fails i32 {
+    let rc = linux.tcsetpgrp(fd, pgid)
+    if rc < 0 {
+        fail -rc
+    }
+}
+
+// Sends signal sig to process group pgid via kill(-pgid, sig).
+pub fn killpg(pgid: i32, sig: i32) fails i32 {
+    let rc = linux.killpg(pgid, sig)
+    if rc < 0 {
+        fail -rc
+    }
+}
+
+// Discards unread input or unwritten output on terminal fd via TCFLSH.
+pub fn tcflush(fd: i32, queue_selector: i32) fails i32 {
+    let rc = linux.tcflush(fd, queue_selector)
+    if rc < 0 {
+        fail -rc
+    }
+}
+
+// Waits until terminal fd transmits all buffered output via TCSBRK.
+pub fn tcdrain(fd: i32) fails i32 {
+    let rc = linux.tcdrain(fd)
+    if rc < 0 {
+        fail -rc
+    }
+}
+
+// Sends a break signal on terminal fd via TCSBRK.
+pub fn tcsendbreak(fd: i32, duration: i32) fails i32 {
+    let rc = linux.tcsendbreak(fd, duration)
+    if rc < 0 {
+        fail -rc
+    }
+}
+
+// Enables or disables PTY packet mode on master fd via TIOCPKT.
+pub fn set_packet_mode(fd: i32, enable: bool) fails i32 {
+    let rc = linux.set_pty_packet_mode(fd, enable)
+    if rc < 0 {
+        fail -rc
+    }
+}
+
+// Decodes a POSIX wait4 status word into exit code or terminating signal fields.
+pub fn decode_exit_status(wstatus: i32) -> PtyExitStatus {
+    let sig = wstatus & 0x7F
+    if sig == 0 {
+        return PtyExitStatus.{
+            raw_status: wstatus,
+            exited: true,
+            code: (wstatus >> 8) & 0xFF,
+            signal: 0,
+        }
+    }
+    PtyExitStatus.{
+        raw_status: wstatus,
+        exited: false,
+        code: 128 + sig,
+        signal: sig,
+    }
+}
+
+fn has_byte(s: Str, target: u8) -> bool {
+    let n = Slice.len(s)
+    for i in 0usize..n {
+        if s[i] == target {
+            return true
+        }
+    }
+    false
+}
+
+fn push_cstr(inout dst: Vec[u8], s: Str) needs Alloc {
+    Vec.extend_from_slice(inout dst, s)
+    Vec.push(inout dst, 0u8)
+}
+
+fn validate_spawn_options(in opts: PtySpawnOptions) fails i32 {
+    let prog = String.as_str(opts.program)
+    if (Slice.len(prog) == 0usize) or has_byte(prog, 0u8) {
+        fail linux.EINVAL
+    }
+    let arg_n = Vec.len(opts.args)
+    for i in 0usize..arg_n {
+        if has_byte(String.as_str(opts.args[i]), 0u8) {
+            fail linux.EINVAL
+        }
+    }
+    let env_n = Vec.len(opts.envs)
+    for i in 0usize..env_n {
+        let k = String.as_str(opts.envs[i].key)
+        let v = String.as_str(opts.envs[i].val)
+        if (Slice.len(k) == 0usize) or has_byte(k, 0u8) or has_byte(k, '=') or has_byte(v, 0u8) {
+            fail linux.EINVAL
+        }
+    }
+    if has_byte(String.as_str(opts.work_dir), 0u8) {
+        fail linux.EINVAL
+    }
+}
+
+fn has_pty_env_override(in envs: Vec[PtyEnvVar], key: Str) -> bool {
+    let n = Vec.len(envs)
+    for i in 0usize..n {
+        if String.as_str(envs[i].key) == key {
+            return true
+        }
+    }
+    false
+}
+
+fn has_later_pty_env_key(in envs: Vec[PtyEnvVar], start: usize, key: Str) -> bool {
+    let n = Vec.len(envs)
+    for i in start..n {
+        if String.as_str(envs[i].key) == key {
+            return true
+        }
+    }
+    false
+}
+
+fn build_pty_argv_nul(in opts: PtySpawnOptions) -> Vec[u8] needs Alloc {
+    var out = Vec.[u8].new()
+    push_cstr(inout out, String.as_str(opts.program))
+    let n = Vec.len(opts.args)
+    for i in 0usize..n {
+        push_cstr(inout out, String.as_str(opts.args[i]))
+    }
+    move out
+}
+
+fn build_pty_envp_nul(in opts: PtySpawnOptions) -> Vec[u8] needs Alloc {
+    var out = Vec.[u8].new()
+    if !opts.clear_env {
+        var base = linux.read_environ_raw()
+        if Vec.len(opts.envs) == 0usize {
+            let bn = Vec.len(base)
+            if (bn > 0usize) and (base[bn - 1usize] != 0u8) {
+                Vec.push(inout base, 0u8)
+            }
+            return move base
+        }
+        let base_s = Vec.as_slice(base)
+        let total = Slice.len(base_s)
+        var pos: usize = 0usize
+        loop {
+            if pos >= total {
+                break
+            }
+            var end = pos
+            loop {
+                if (end >= total) or (base_s[end] == 0u8) {
+                    break
+                }
+                end = end + 1usize
+            }
+            if end > pos {
+                var eq = pos
+                loop {
+                    if (eq >= end) or (base_s[eq] == '=') {
+                        break
+                    }
+                    eq = eq + 1usize
+                }
+                let key = Slice.sub(base_s, pos, eq)
+                if !has_pty_env_override(in opts.envs, key) {
+                    Vec.extend_from_slice(inout out, Slice.sub(base_s, pos, end))
+                    Vec.push(inout out, 0u8)
+                }
+            }
+            pos = end + 1usize
+        }
+    }
+    let env_n = Vec.len(opts.envs)
+    for i in 0usize..env_n {
+        let k = String.as_str(opts.envs[i].key)
+        if !has_later_pty_env_key(in opts.envs, i + 1usize, k) {
+            Vec.extend_from_slice(inout out, k)
+            Vec.push(inout out, '=')
+            Vec.extend_from_slice(inout out, String.as_str(opts.envs[i].val))
+            Vec.push(inout out, 0u8)
+        }
+    }
+    move out
+}
+
+impl PtySpawnOptions {
+    // Creates default PTY spawn options targeting program with inherited environment.
+    pub fn new(program: Str) -> Self needs Alloc {
+        Self.{
+            program: String.from_str(program),
+            args: Vec.[String].new(),
+            envs: Vec.[PtyEnvVar].new(),
+            clear_env: false,
+            work_dir: String.from_str(""),
+            has_umask: false,
+            umask_val: 0u32,
+            has_nofile: false,
+            nofile_soft: 0u64,
+            nonblock_master: false,
+            has_window_size: false,
+            window_size: WindowSize.{ rows: 0u16, cols: 0u16, xpixel: 0u16, ypixel: 0u16 },
+        }
+    }
+
+    // Appends one argument string to opts.
+    pub fn arg(inout opts: Self, a: Str) needs Alloc {
+        Vec.push(inout opts.args, String.from_str(a))
+    }
+
+    // Adds or overrides environment variable key with val.
+    pub fn env(inout opts: Self, key: Str, val: Str) needs Alloc {
+        Vec.push(inout opts.envs, PtyEnvVar.{ key: String.from_str(key), val: String.from_str(val) })
+    }
+
+    // Clears inherited environment variables so the child receives only explicit entries.
+    pub fn clear_env(inout opts: Self) {
+        opts.clear_env = true
+    }
+
+    // Sets the child working directory.
+    pub fn work_dir(inout opts: Self, dir: Str) needs Alloc {
+        opts.work_dir = String.from_str(dir)
+    }
+
+    // Sets an explicit umask to apply in the child before execve.
+    pub fn umask(inout opts: Self, mask: u32) {
+        opts.has_umask = true
+        opts.umask_val = mask
+    }
+
+    // Sets a soft RLIMIT_NOFILE value capped to the current hard limit in the child.
+    pub fn nofile_limit(inout opts: Self, soft: u64) {
+        opts.has_nofile = true
+        opts.nofile_soft = soft
+    }
+
+    // Configures whether the parent master descriptor uses O_NONBLOCK after spawn.
+    pub fn nonblock_master(inout opts: Self, enabled: bool) {
+        opts.nonblock_master = enabled
+    }
+
+    // Sets initial window dimensions on the PTY before spawning the child.
+    pub fn window_size(inout opts: Self, ws: WindowSize) {
+        opts.has_window_size = true
+        opts.window_size = ws
+    }
+}
+
+impl Pty {
+    // Allocates an unlocked pseudoterminal master and slave pair with O_NOCTTY and O_CLOEXEC.
+    pub fn open() -> Self fails i32 {
+        let ptmx_path: CStr = "/dev/ptmx"
+        let open_flags = linux.O_RDWR | linux.O_NOCTTY | linux.O_CLOEXEC
+        let master = linux.openat_cstr(linux.AT_FDCWD, ptmx_path, open_flags, 0u32)
+        if master < 0 {
+            fail -master
+        }
+        var lock_buf = IntBuf.{ ..zeroed }
+        var lock_m = Slice.as_mut(inout lock_buf.bytes)
+        write_le_i32(inout lock_m, 0usize, 0)
+        let lock_rc = linux.ioctl_buf(master, linux.TIOCSPTLCK, inout lock_m)
+        if lock_rc < 0i64 {
+            let _ = linux.close(master)
+            fail i32.trunc(-lock_rc)
+        }
+        let peer = linux.ioctl_raw(master, linux.TIOCGPTPEER, i64.from(open_flags))
+        if peer >= 0i64 {
+            return Self.{ master: master, slave: i32.trunc(peer) }
+        }
+        let peer_err = i32.trunc(-peer)
+        if (peer_err != linux.ENOSYS) and (peer_err != linux.ENOTTY) and (peer_err != linux.EINVAL) {
+            let _ = linux.close(master)
+            fail peer_err
+        }
+        var ptn_buf = IntBuf.{ ..zeroed }
+        var ptn_m = Slice.as_mut(inout ptn_buf.bytes)
+        let ptn_rc = linux.ioctl_buf(master, linux.TIOCGPTN, inout ptn_m)
+        if ptn_rc < 0i64 {
+            let _ = linux.close(master)
+            fail i32.trunc(-ptn_rc)
+        }
+        let ptn = read_le_u32(Slice.as_view(ptn_buf.bytes), 0usize)
+        var path_buf = PtsPathBuf.{ ..zeroed }
+        let path_len = format_pts_path(ptn, inout path_buf)
+        let slave = linux.openat(
+            linux.AT_FDCWD,
+            Slice.sub(Slice.as_view(path_buf.bytes), 0usize, path_len),
+            open_flags,
+            0u32,
+        )
+        if slave < 0 {
+            let _ = linux.close(master)
+            fail -slave
+        }
+        Self.{ master: master, slave: slave }
+    }
+
+    // Queries terminal window dimensions on the PTY master descriptor.
+    pub fn window_size(in p: Self) -> WindowSize fails i32 {
+        window_size(p.master)?
+    }
+
+    // Updates terminal window dimensions on the PTY master descriptor.
+    pub fn set_window_size(in p: Self, ws: WindowSize) fails i32 {
+        set_window_size(p.master, ws)?
+    }
+
+    // Enables or disables O_NONBLOCK on the PTY master descriptor.
+    pub fn set_nonblocking(in p: Self, enabled: bool) fails i32 {
+        if p.master < 0 {
+            fail linux.EBADF
+        }
+        let fl = linux.fcntl_getfl(p.master)
+        if fl < 0 {
+            fail -fl
+        }
+        let next = if enabled { fl | linux.O_NONBLOCK } else { fl & ~linux.O_NONBLOCK }
+        let rc = linux.fcntl_setfl(p.master, next)
+        if rc < 0 {
+            fail -rc
+        }
+    }
+
+    // Enables or disables TIOCPKT packet mode on the PTY master descriptor.
+    pub fn set_packet_mode(in p: Self, enabled: bool) fails i32 {
+        set_packet_mode(p.master, enabled)?
+    }
+
+    // Discards unread input or unwritten output on the PTY master descriptor.
+    pub fn flush(in p: Self, queue_selector: i32) fails i32 {
+        tcflush(p.master, queue_selector)?
+    }
+
+    // Waits until pending output on the PTY master descriptor drains.
+    pub fn drain(in p: Self) fails i32 {
+        tcdrain(p.master)?
+    }
+
+    // Sends a break signal on the PTY master descriptor.
+    pub fn send_break(in p: Self, duration: i32) fails i32 {
+        tcsendbreak(p.master, duration)?
+    }
+
+    // Queries the foreground process group of the PTY via TIOCGPGRP.
+    pub fn foreground_pgrp(in p: Self) -> i32 fails i32 {
+        tcgetpgrp(p.master)?
+    }
+
+    // Sets the foreground process group of the PTY via TIOCSPGRP.
+    pub fn set_foreground_pgrp(in p: Self, pgid: i32) fails i32 {
+        tcsetpgrp(p.master, pgid)?
+    }
+
+    // Sends signal sig to the current foreground process group of the PTY.
+    pub fn signal_foreground(in p: Self, sig: i32) fails i32 {
+        let pgid = tcgetpgrp(p.master)?
+        killpg(pgid, sig)?
+    }
+
+    // Sends signal sig to process group pgid.
+    pub fn signal_group(pgid: i32, sig: i32) fails i32 {
+        killpg(pgid, sig)?
+    }
+
+    // Reads bytes from the PTY master descriptor and treats Linux slave-close EIO as EOF (0).
+    pub fn read(in p: Self, inout buf: view mut [u8]) -> usize fails i32 {
+        if p.master < 0 {
+            fail linux.EBADF
+        }
+        let nr = linux.read_mut(p.master, inout buf)
+        if nr < 0i64 {
+            let ecode = i32.trunc(-nr)
+            if ecode == linux.EIO {
+                return 0usize
+            }
+            fail ecode
+        }
+        usize.trunc(nr)
+    }
+
+    // Writes bytes to the PTY master descriptor and returns the byte count written.
+    pub fn write(in p: Self, data: view [u8]) -> usize fails i32 {
+        if p.master < 0 {
+            fail linux.EBADF
+        }
+        let nw = linux.write(p.master, data)
+        if nw < 0i64 {
+            fail i32.trunc(-nw)
+        }
+        usize.trunc(nw)
+    }
+
+    // Writes all bytes of data to the PTY master descriptor, looping on partial writes.
+    pub fn write_all(in p: Self, data: view [u8]) fails i32 {
+        let total = Slice.len(data)
+        var off: usize = 0usize
+        loop {
+            if off >= total {
+                break
+            }
+            let nw = Self.write(in p, Slice.sub(data, off, total))?
+            if nw == 0usize {
+                fail linux.EIO
+            }
+            off = off + nw
+        }
+    }
+
+    // Allocates a PTY and spawns a child process in a new session attached to the slave side.
+    pub fn spawn(in opts: PtySpawnOptions) -> PtyChild needs Alloc fails i32 {
+        validate_spawn_options(in opts)?
+        var pty = Self.open()?
+        if opts.has_window_size {
+            var ws_err: i32 = 0
+            let _ = (Self.set_window_size(in pty, opts.window_size) catch |e| {
+                ws_err = e
+            })
+            if ws_err != 0 {
+                let _ = Self.close(inout pty)
+                fail ws_err
+            }
+        }
+        if opts.nonblock_master {
+            var nb_err: i32 = 0
+            let _ = (Self.set_nonblocking(in pty, true) catch |e| {
+                nb_err = e
+            })
+            if nb_err != 0 {
+                let _ = Self.close(inout pty)
+                fail nb_err
+            }
+        }
+        let argv_nul = build_pty_argv_nul(in opts)
+        let envp_nul = build_pty_envp_nul(in opts)
+        let (pid, ecode) = linux.spawn_pty_exec(
+            String.as_str(opts.program),
+            Vec.as_slice(argv_nul),
+            Vec.as_slice(envp_nul),
+            String.as_str(opts.work_dir),
+            pty.slave,
+            opts.has_umask,
+            opts.umask_val,
+            opts.has_nofile,
+            opts.nofile_soft,
+        )
+        if pid < 0 {
+            let _ = Self.close(inout pty)
+            fail ecode
+        }
+        let _ = Self.close_slave(inout pty)
+        PtyChild.{
+            pty: pty,
+            pid: pid,
+            reaped: false,
+            status: PtyExitStatus.{ raw_status: 0, exited: false, code: 0, signal: 0 },
+        }
+    }
+
+    // Closes the PTY master descriptor and marks it invalid.
+    pub fn close_master(inout p: Self) -> i32 {
+        if p.master < 0 {
+            return 0
+        }
+        let rc = linux.close(p.master)
+        p.master = -1
+        rc
+    }
+
+    // Closes the PTY slave descriptor and marks it invalid.
+    pub fn close_slave(inout p: Self) -> i32 {
+        if p.slave < 0 {
+            return 0
+        }
+        let rc = linux.close(p.slave)
+        p.slave = -1
+        rc
+    }
+
+    // Closes both PTY descriptors and marks them invalid.
+    pub fn close(inout p: Self) -> i32 {
+        let m_rc = Self.close_master(inout p)
+        let s_rc = Self.close_slave(inout p)
+        if m_rc != 0 {
+            return m_rc
+        }
+        s_rc
+    }
+}
+
+impl PtyChild {
+    // Reads bytes from the child PTY master descriptor, treating slave-close EIO as EOF (0).
+    pub fn read(in c: Self, inout buf: view mut [u8]) -> usize fails i32 {
+        Pty.read(in c.pty, inout buf)?
+    }
+
+    // Writes bytes to the child PTY master descriptor.
+    pub fn write(in c: Self, data: view [u8]) -> usize fails i32 {
+        Pty.write(in c.pty, data)?
+    }
+
+    // Writes all bytes of data to the child PTY master descriptor.
+    pub fn write_all(in c: Self, data: view [u8]) fails i32 {
+        Pty.write_all(in c.pty, data)?
+    }
+
+    // Queries terminal window dimensions on the child PTY.
+    pub fn window_size(in c: Self) -> WindowSize fails i32 {
+        Pty.window_size(in c.pty)?
+    }
+
+    // Updates terminal window dimensions on the child PTY.
+    pub fn set_window_size(in c: Self, ws: WindowSize) fails i32 {
+        Pty.set_window_size(in c.pty, ws)?
+    }
+
+    // Returns the foreground process group identifier on the child PTY.
+    pub fn foreground_pgrp(in c: Self) -> i32 fails i32 {
+        Pty.foreground_pgrp(in c.pty)?
+    }
+
+    // Sends signal sig to the foreground process group of the child PTY.
+    pub fn signal_foreground(in c: Self, sig: i32) fails i32 {
+        Pty.signal_foreground(in c.pty, sig)?
+    }
+
+    // Sends signal sig to the child process group.
+    pub fn signal_group(in c: Self, sig: i32) fails i32 {
+        if c.reaped or (c.pid <= 1) {
+            fail linux.ESRCH
+        }
+        killpg(c.pid, sig)?
+    }
+
+    // Blocks until the child process exits and returns its decoded exit status.
+    pub fn wait(inout c: Self) -> PtyExitStatus fails i32 {
+        if c.reaped {
+            return c.status
+        }
+        if c.pid <= 0 {
+            fail linux.EINVAL
+        }
+        let (rc, wstatus) = linux.wait4(c.pid, 0)
+        if rc < 0 {
+            fail -rc
+        }
+        c.status = decode_exit_status(wstatus)
+        c.reaped = true
+        c.status
+    }
+
+    // Polls for child exit without blocking and returns Some(status) when the child exits.
+    pub fn try_wait(inout c: Self) -> Option[PtyExitStatus] fails i32 {
+        if c.reaped {
+            return Option.[PtyExitStatus].Some(c.status)
+        }
+        if c.pid <= 0 {
+            fail linux.EINVAL
+        }
+        let (rc, wstatus) = linux.wait4(c.pid, linux.WNOHANG)
+        if rc < 0 {
+            fail -rc
+        }
+        if rc == 0 {
+            return Option.[PtyExitStatus].None
+        }
+        c.status = decode_exit_status(wstatus)
+        c.reaped = true
+        Option.[PtyExitStatus].Some(c.status)
+    }
+
+    // Closes the PTY descriptors owned by c.
+    pub fn close(inout c: Self) -> i32 {
+        Pty.close(inout c.pty)
     }
 }
 
@@ -227,6 +994,21 @@ test "portable make_raw clears cooked flags and sets raw control characters" {
     assert((raw.c_cflag & 0x80u32) == 0x80u32)
     assert(raw.c_cc[VMIN] == 1u8)
     assert(raw.c_cc[VTIME] == 0u8)
+
+    var pbuf = PtsPathBuf.{ ..zeroed }
+    let l0 = format_pts_path(0u32, inout pbuf)
+    assert(Slice.sub(Slice.as_view(pbuf.bytes), 0usize, l0) == "/dev/pts/0")
+    let l15 = format_pts_path(15u32, inout pbuf)
+    assert(Slice.sub(Slice.as_view(pbuf.bytes), 0usize, l15) == "/dev/pts/15")
+    let lmax = format_pts_path(4294967295u32, inout pbuf)
+    assert(Slice.sub(Slice.as_view(pbuf.bytes), 0usize, lmax) == "/dev/pts/4294967295")
+
+    let st_ok = decode_exit_status(0)
+    assert(st_ok.exited and (st_ok.code == 0) and (st_ok.signal == 0))
+    let st_code = decode_exit_status(42 << 8)
+    assert(st_code.exited and (st_code.code == 42) and (st_code.signal == 0))
+    let st_sig = decode_exit_status(SIGTERM)
+    assert((!st_sig.exited) and (st_sig.signal == SIGTERM) and (st_sig.code == (128 + SIGTERM)))
 }
 
 test "linux term rejects non-tty pipes and negative file descriptors" {
@@ -307,4 +1089,254 @@ test "linux term rejects non-tty pipes and negative file descriptors" {
 
     assert(linux.close(rfd) == 0)
     assert(linux.close(wfd) == 0)
+}
+
+test "linux pty open resize io and close_fds_from work" {
+    var bad_min = false
+    let _ = (close_fds_from(-1) catch |e| {
+        assert(e == linux.EINVAL)
+        bad_min = true
+    })
+    assert(bad_min)
+
+    var bad_sw = false
+    let _ = (set_window_size(-1, WindowSize.{ rows: 24u16, cols: 80u16, xpixel: 0u16, ypixel: 0u16 }) catch |e| {
+        assert(e == linux.EBADF)
+        bad_sw = true
+    })
+    assert(bad_sw)
+
+    var bad_kpg = false
+    let _ = (killpg(1, 0) catch |e| {
+        assert(e == linux.EINVAL)
+        bad_kpg = true
+    })
+    assert(bad_kpg)
+
+    let (p_rc, pr, pw) = linux.pipe2(linux.O_CLOEXEC)
+    assert(p_rc == 0)
+    let hi0 = linux.fcntl_dupfd_cloexec(pr, 240)
+    let hi1 = linux.fcntl_dupfd_cloexec(pw, 241)
+    assert((hi0 >= 240) and (hi1 >= 241))
+    let _ = (close_fds_from(240) catch |_| {
+        assert(false)
+    })
+    assert(linux.fcntl_getfd(hi0) == -linux.EBADF)
+    assert(linux.fcntl_getfd(hi1) == -linux.EBADF)
+    assert(linux.fcntl_getfd(pr) >= 0)
+    assert(linux.fcntl_getfd(pw) >= 0)
+    assert(linux.close(pr) == 0)
+    assert(linux.close(pw) == 0)
+
+    var pty_restricted = false
+    var pty = Pty.open() catch |e| {
+        if (e == linux.EPERM) or (e == linux.ENOENT) {
+            pty_restricted = true
+        } else {
+            assert(false)
+        }
+        Pty.{ master: -1, slave: -1 }
+    }
+    if !pty_restricted {
+        assert(is_tty(pty.master))
+        assert(is_tty(pty.slave))
+        let want = WindowSize.{ rows: 40u16, cols: 120u16, xpixel: 960u16, ypixel: 640u16 }
+        let _ = (Pty.set_window_size(in pty, want) catch |_| {
+            assert(false)
+        })
+        let got_ws = Pty.window_size(in pty) catch |_| {
+            assert(false)
+            WindowSize.{ rows: 0u16, cols: 0u16, xpixel: 0u16, ypixel: 0u16 }
+        }
+        assert(
+            (got_ws.rows == 40u16) and
+                (got_ws.cols == 120u16) and
+                (got_ws.xpixel == 960u16) and
+                (got_ws.ypixel == 640u16),
+        )
+
+        let orig = Termios.get(pty.slave) catch |_| {
+            assert(false)
+            Termios.{ ..zeroed }
+        }
+        var raw = Termios.make_raw(orig)
+        raw.c_iflag = raw.c_iflag | IUTF8
+        let _ = (Termios.set(pty.slave, in raw) catch |_| {
+            assert(false)
+        })
+        let check_t = Termios.get(pty.slave) catch |_| {
+            assert(false)
+            Termios.{ ..zeroed }
+        }
+        assert((check_t.c_iflag & IUTF8) != 0u32)
+
+        assert(linux.write(pty.master, "hi-pty") == 6i64)
+        var sbuf = PtyIoBuf.{ ..zeroed }
+        let sn = linux.read(pty.slave, Slice.sub(Slice.as_mut(inout sbuf.bytes), 0usize, 6usize))
+        assert(sn == 6i64)
+        assert(Slice.sub(Slice.as_view(sbuf.bytes), 0usize, 6usize) == "hi-pty")
+
+        assert(linux.write(pty.slave, "ok-pty") == 6i64)
+        var mbuf = PtyIoBuf.{ ..zeroed }
+        let mn = linux.read(pty.master, Slice.sub(Slice.as_mut(inout mbuf.bytes), 0usize, 6usize))
+        assert(mn == 6i64)
+        assert(Slice.sub(Slice.as_view(mbuf.bytes), 0usize, 6usize) == "ok-pty")
+
+        // Verify tcflush, tcdrain, and TIOCPKT packet mode status byte.
+        let _ = (Pty.flush(in pty, TCIOFLUSH) catch |_| {
+            assert(false)
+        })
+        let _ = (Pty.drain(in pty) catch |_| {
+            assert(false)
+        })
+        let _ = (Pty.set_packet_mode(in pty, true) catch |_| {
+            assert(false)
+        })
+        assert(linux.write(pty.slave, "pkt") == 3i64)
+        var pkbuf = PtyIoBuf.{ ..zeroed }
+        var pks = Slice.sub(Slice.as_mut(inout pkbuf.bytes), 0usize, 4usize)
+        let pkn = Pty.read(in pty, inout pks) catch |_| {
+            assert(false)
+            0usize
+        }
+        assert(pkn == 4usize)
+        assert(pkbuf.bytes[0usize] == TIOCPKT_DATA)
+        assert(Slice.sub(Slice.as_view(pkbuf.bytes), 1usize, 4usize) == "pkt")
+        let _ = (Pty.set_packet_mode(in pty, false) catch |_| {
+            assert(false)
+        })
+
+        // Closing slave causes master Pty.read to report EOF (0) instead of EIO.
+        assert(Pty.close_slave(inout pty) == 0)
+        var eof_buf = PtyIoBuf.{ ..zeroed }
+        var eof_s = Slice.sub(Slice.as_mut(inout eof_buf.bytes), 0usize, 4usize)
+        let eof_n = Pty.read(in pty, inout eof_s) catch |_| {
+            assert(false)
+            99usize
+        }
+        assert(eof_n == 0usize)
+
+        assert(Pty.close(inout pty) == 0)
+
+        // Verify Pty.spawn reports ENOENT cleanly over the O_CLOEXEC error pipe.
+        let bad_opts = PtySpawnOptions.new("/nonexistent_stria_pty_binary_000")
+        var got_enoent = false
+        let _ = (Pty.spawn(in bad_opts) catch |e| {
+            assert(e == linux.ENOENT)
+            got_enoent = true
+            PtyChild.{
+                pty: Pty.{ master: -1, slave: -1 },
+                pid: -1,
+                reaped: true,
+                status: PtyExitStatus.{ ..zeroed },
+            }
+        })
+        assert(got_enoent)
+
+        // Verify Pty.spawn runs a real shell with work_dir, clear_env, env, umask, nofile_limit, nonblock_master, and signal_group lifecycle.
+        var sh_opts = PtySpawnOptions.new("/bin/sh")
+        PtySpawnOptions.arg(inout sh_opts, "-c")
+        PtySpawnOptions.arg(
+            inout sh_opts,
+            "stty size; echo \"UMASK=$(umask) NOFILE=$(ulimit -n) PWD=$(pwd) TAG=$STRIA_PTY_TAG HOME=[$HOME]\"; echo hello-pty; read _done",
+        )
+        PtySpawnOptions.clear_env(inout sh_opts)
+        PtySpawnOptions.env(inout sh_opts, "PATH", "/usr/bin:/bin")
+        PtySpawnOptions.env(inout sh_opts, "STRIA_PTY_TAG", "ok42")
+        PtySpawnOptions.work_dir(inout sh_opts, "/tmp")
+        PtySpawnOptions.window_size(inout sh_opts, WindowSize.{ rows: 30u16, cols: 90u16, xpixel: 0u16, ypixel: 0u16 })
+        PtySpawnOptions.umask(inout sh_opts, 63u32)
+        PtySpawnOptions.nofile_limit(inout sh_opts, 512u64)
+        PtySpawnOptions.nonblock_master(inout sh_opts, true)
+        var child = Pty.spawn(in sh_opts) catch |_| {
+            assert(false)
+            PtyChild.{
+                pty: Pty.{ master: -1, slave: -1 },
+                pid: -1,
+                reaped: true,
+                status: PtyExitStatus.{ ..zeroed },
+            }
+        }
+        assert((linux.fcntl_getfl(child.pty.master) & linux.O_NONBLOCK) != 0)
+
+        var out = Vec.[u8].new()
+        var chunk = PtyReadChunkBuf.{ ..zeroed }
+        var saw_hello = false
+        loop {
+            var cm = Slice.as_mut(inout chunk.bytes)
+            var got_eagain = false
+            let nr = PtyChild.read(in child, inout cm) catch |e| {
+                if e == linux.EAGAIN {
+                    got_eagain = true
+                } else {
+                    assert(false)
+                }
+                0usize
+            }
+            if got_eagain {
+                let _ = linux.poll2(child.pty.master, linux.POLLIN, -1, 0, 1000)
+                continue
+            }
+            if nr == 0usize {
+                break
+            }
+            Vec.extend_from_slice(inout out, Slice.sub(Slice.as_view(chunk.bytes), 0usize, nr))
+            if !saw_hello and slice_contains(Vec.as_slice(out), "hello-pty") {
+                saw_hello = true
+                let fg = PtyChild.foreground_pgrp(in child) catch |_| {
+                    assert(false)
+                    -1
+                }
+                assert(fg == child.pid)
+                let _ = (PtyChild.signal_group(in child, 0) catch |_| {
+                    assert(false)
+                })
+                let tw = PtyChild.try_wait(inout child) catch |_| {
+                    assert(false)
+                    Option.[PtyExitStatus].None
+                }
+                match tw {
+                    .Some(_) => assert(false),
+                    .None => {},
+                }
+                let _ = (PtyChild.write_all(in child, "\n") catch |_| {
+                    assert(false)
+                })
+            }
+        }
+        assert(saw_hello)
+        let out_v = Vec.as_slice(out)
+        assert(slice_contains(out_v, "30 90"))
+        assert(slice_contains(out_v, "UMASK=0077 NOFILE=512 PWD=/tmp TAG=ok42 HOME=[]"))
+        let st = PtyChild.wait(inout child) catch |_| {
+            assert(false)
+            PtyExitStatus.{ ..zeroed }
+        }
+        assert(st.exited and (st.code == 0))
+        var reaped_esrch = false
+        let _ = (PtyChild.signal_group(in child, 0) catch |e| {
+            assert(e == linux.ESRCH)
+            reaped_esrch = true
+        })
+        assert(reaped_esrch)
+        assert(PtyChild.close(inout child) == 0)
+    }
+}
+
+fn slice_contains(haystack: view [u8], needle: view [u8]) -> bool {
+    let hn = Slice.len(haystack)
+    let nn = Slice.len(needle)
+    if nn == 0usize {
+        return true
+    }
+    if nn > hn {
+        return false
+    }
+    let limit = (hn - nn) + 1usize
+    for i in 0usize..limit {
+        if Slice.sub(haystack, i, i + nn) == needle {
+            return true
+        }
+    }
+    false
 }
