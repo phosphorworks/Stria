@@ -1,0 +1,224 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// Shared constants and AST, sema, type, and constant-folding helpers for native optimizations.
+
+module native_common
+
+import ast
+import intern
+import sema
+import token
+import types
+
+// Sentinel indicating no physical GP or XMM register is assigned.
+pub const REG_NONE: u8 = 0xFFu8
+
+// SROA local replacement kinds.
+pub const SROA_NONE: u8 = 0u8
+pub const SROA_SLICE: u8 = 1u8
+pub const SROA_STRUCT: u8 = 2u8
+pub const SROA_REF_VIEW: u8 = 3u8
+
+// Maximum fields promoted for a flat scalar struct under SROA.
+pub const SROA_MAX_FIELDS: usize = 4usize
+
+pub fn list_item(in pool: ast.AstPool, start: u32, idx: u32) -> u32 {
+    let pos = usize.from(start) + usize.from(idx)
+    if pos < Vec.len(pool.lists) { pool.lists[pos] } else { ast.INVALID_NODE }
+}
+
+pub fn node_ty(in sr: sema.SemaResult, id: u32) -> u32 {
+    let i = usize.from(id)
+    if i < Vec.len(sr.node_types) { sr.node_types[i] } else { types.TY_ERROR }
+}
+
+pub fn node_tk(in sr: sema.SemaResult, id: u32) -> u8 {
+    let i = usize.from(id)
+    if i < Vec.len(sr.node_target_kinds) { sr.node_target_kinds[i] } else { sema.TGT_NONE }
+}
+
+pub fn node_tgt(in sr: sema.SemaResult, id: u32) -> u32 {
+    let i = usize.from(id)
+    if i < Vec.len(sr.node_targets) { sr.node_targets[i] } else { 0u32 }
+}
+
+pub fn unwrap_distinct(in pool: types.TypePool, ty: u32) -> u32 {
+    types.unwrap_distinct(pool, ty)
+}
+
+pub fn is_scalar_gp_ty(in pool: types.TypePool, ty: u32) -> bool {
+    let u = unwrap_distinct(pool, ty)
+    let k = types.kind_of(pool, u)
+    if (k == types.TK_BOOL) or (k == types.TK_I8) or (k == types.TK_I16) or (k == types.TK_I32) or
+        (k == types.TK_I64) or (k == types.TK_ISIZE) or (k == types.TK_U8) or (k == types.TK_U16) or
+        (k == types.TK_U32) or (k == types.TK_U64) or (k == types.TK_USIZE) or (k == types.TK_CSTR) or
+        (k == types.TK_CPTR) {
+        return true
+    }
+    (k == types.TK_ENUM) and (!types.enum_has_payload(pool, u))
+}
+
+pub fn is_scalar_float_ty(in pool: types.TypePool, ty: u32) -> bool {
+    types.is_float(pool, unwrap_distinct(pool, ty))
+}
+
+pub fn is_simd_128_ty(in pool: types.TypePool, ty: u32) -> bool {
+    types.is_simd_128(pool, ty)
+}
+
+fn is_unit_or_never_ty(in pool: types.TypePool, ty: u32) -> bool {
+    let k = types.kind_of(pool, unwrap_distinct(pool, ty))
+    (k == types.TK_UNIT) or (k == types.TK_NEVER) or (k == types.TK_ERROR) or (k == types.TK_ERROR_TRACE)
+}
+
+pub fn is_aggregate_ty(in pool: types.TypePool, ty: u32) -> bool {
+    if is_unit_or_never_ty(pool, ty) or is_scalar_gp_ty(pool, ty) or is_scalar_float_ty(pool, ty) or is_simd_128_ty(pool, ty) {
+        return false
+    }
+    true
+}
+
+pub fn is_slice_sroa_type(in pool: types.TypePool, ty: u32) -> bool {
+    let k = types.kind_of(pool, unwrap_distinct(pool, ty))
+    (k == types.TK_VIEW_SLICE) or (k == types.TK_STR)
+}
+
+pub fn is_struct_sroa_type(in pool: types.TypePool, ty: u32) -> bool {
+    let u = unwrap_distinct(pool, ty)
+    if types.kind_of(pool, u) != types.TK_STRUCT {
+        return false
+    }
+    if types.needs_drop(pool, u) {
+        return false
+    }
+    let sp = usize.from(types.payload_of(pool, u))
+    if pool.structs[sp].is_union or pool.structs[sp].is_opaque {
+        return false
+    }
+    let fn_n = Vec.len(pool.structs[sp].fields)
+    if (fn_n == 0usize) or (fn_n > SROA_MAX_FIELDS) {
+        return false
+    }
+    for i in 0usize..fn_n {
+        if !is_scalar_gp_ty(pool, pool.structs[sp].fields[i].ty) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn struct_field_index_by_sym(in pool: types.TypePool, struct_ty: u32, fsym: u32) -> Option[usize] {
+    let u = unwrap_distinct(pool, struct_ty)
+    if types.kind_of(pool, u) != types.TK_STRUCT {
+        return Option.[usize].None
+    }
+    let sp = usize.from(types.payload_of(pool, u))
+    let fn_n = Vec.len(pool.structs[sp].fields)
+    for i in 0usize..fn_n {
+        if pool.structs[sp].fields[i].name == fsym {
+            return Option.[usize].Some(i)
+        }
+    }
+    Option.[usize].None
+}
+
+pub fn place_root_local(in pool: ast.AstPool, in sr: sema.SemaResult, id: u32) -> u32 {
+    var cur = id
+    for _ in 0u32..32u32 {
+        if cur == ast.INVALID_NODE { return 0u32 }
+        let ci = usize.from(cur)
+        let nk = pool.kinds[ci]
+        if nk == ast.NODE_IDENT_EXPR {
+            return if node_tk(sr, cur) == sema.TGT_LOCAL { node_tgt(sr, cur) } else { 0u32 }
+        }
+        if (nk == ast.NODE_FIELD_EXPR) or (nk == ast.NODE_INDEX_EXPR) or
+            (nk == ast.NODE_TUPLE_INDEX_EXPR) or (nk == ast.NODE_MOVE_EXPR) {
+            cur = pool.a[ci]
+        } else {
+            return 0u32
+        }
+    }
+    0u32
+}
+
+fn parse_simple_u64_lit(raw: Str) -> Option[u64] {
+    let n = Slice.len(raw)
+    if n == 0usize { return Option.[u64].None }
+    var i: usize = 0usize
+    var base: u64 = 10u64
+    if (n >= 2usize) and (raw[0usize] == '0') and ((raw[1usize] == 'x') or (raw[1usize] == 'X')) {
+        base = 16u64
+        i = 2usize
+    } else if (n >= 2usize) and (raw[0usize] == '0') and ((raw[1usize] == 'b') or (raw[1usize] == 'B')) {
+        base = 2u64
+        i = 2usize
+    }
+    var acc: u64 = 0u64
+    var digits: u32 = 0u32
+    loop {
+        if i >= n { break }
+        let ch = raw[i]
+        if ch == '_' {
+            i = i + 1usize
+            continue
+        }
+        if (ch == 'i') or (ch == 'u') {
+            break
+        }
+        var d: u64 = 255u64
+        if (ch >= '0') and (ch <= '9') {
+            d = u64.from(ch - '0')
+        } else if (base == 16u64) and (ch >= 'a') and (ch <= 'f') {
+            d = 10u64 + u64.from(ch - 'a')
+        } else if (base == 16u64) and (ch >= 'A') and (ch <= 'F') {
+            d = 10u64 + u64.from(ch - 'A')
+        }
+        if d >= base {
+            return Option.[u64].None
+        }
+        if acc > ((0xFFFFFFFFFFFFFFFFu64 - d) / base) {
+            return Option.[u64].None
+        }
+        acc = (acc * base) + d
+        digits = digits + 1u32
+        i = i + 1usize
+    }
+    if digits == 0u32 { return Option.[u64].None }
+    Option.[u64].Some(acc)
+}
+
+pub fn eval_simple_const_u64(in pool: ast.AstPool, in sr: sema.SemaResult, in strings: intern.StringInterner, id: u32) -> Option[u64] {
+    if id == ast.INVALID_NODE { return Option.[u64].None }
+    let idx = usize.from(id)
+    let nk = pool.kinds[idx]
+    if nk == ast.NODE_LITERAL_EXPR {
+        let ltk = u8.trunc(pool.c[idx])
+        if ltk == token.TOK_INT_LIT {
+            return parse_simple_u64_lit(intern.get(strings, pool.names[idx]))
+        }
+        if ltk == token.TOK_KW_TRUE { return Option.[u64].Some(1u64) }
+        if ltk == token.TOK_KW_FALSE { return Option.[u64].Some(0u64) }
+        return Option.[u64].None
+    }
+    if nk == ast.NODE_IDENT_EXPR {
+        let tk = node_tk(sr, id)
+        if tk == sema.TGT_CONST_PARAM {
+            let ci = usize.from(node_tgt(sr, id))
+            if ci < Vec.len(sr.const_param_values) {
+                return Option.[u64].Some(sr.const_param_values[ci])
+            }
+        }
+        return Option.[u64].None
+    }
+    if nk == ast.NODE_UNARY_EXPR {
+        let uop = u8.trunc(pool.c[idx])
+        if uop == token.TOK_MINUS {
+            match eval_simple_const_u64(pool, sr, strings, pool.a[idx]) {
+                .Some(v) => { return Option.[u64].Some(0u64 -% v) }
+                .None => { return Option.[u64].None }
+            }
+        }
+    }
+    Option.[u64].None
+}
