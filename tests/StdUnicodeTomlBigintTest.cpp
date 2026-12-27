@@ -283,4 +283,236 @@ version = "0.1.0"
 }
 #endif
 
+constexpr std::string_view kRegexMainSrc = R"stria(
+module main
+
+import std/regex as regex
+
+fn main() needs Alloc {
+    // Literals, escapes, wildcard, classes, shorthands, and anchors.
+    let re_id = regex.compile("^[a-z_][a-z0-9_]{2,15}$") catch |_| {
+        assert(false)
+        return
+    }
+    assert(regex.is_match(re_id, "stria_regex_01"))
+    assert(!regex.is_match(re_id, "9bad"))
+    assert(!regex.is_match(re_id, "ab"))
+
+    // Greedy vs lazy quantifiers.
+    let re_greedy = regex.compile("<.+>") catch |_| {
+        assert(false)
+        return
+    }
+    let html: Str = "<a><b>"
+    match regex.find(re_greedy, html) {
+        .Some(m) => assert(regex.match_slice(html, m) == "<a><b>"),
+        .None => assert(false),
+    }
+
+    let re_lazy = regex.compile("<.+?>") catch |_| {
+        assert(false)
+        return
+    }
+    match regex.find(re_lazy, html) {
+        .Some(m) => assert(regex.match_slice(html, m) == "<a>"),
+        .None => assert(false),
+    }
+
+    // Capturing vs non-capturing groups and alternation.
+    let re_kv = regex.compile("\\b([a-z]+)\\s*=\\s*(?:(\\d+)|\"([^\"]*)\")") catch |_| {
+        assert(false)
+        return
+    }
+    let cfg: Str = "port = 8080, host = \"localhost\""
+    match regex.captures(re_kv, cfg) {
+        .Some(c) => {
+            assert(regex.Captures.len(c) == 4usize)
+            match regex.Captures.get_str(c, 1usize, cfg) {
+                .Some(k) => assert(k == "port"),
+                .None => assert(false),
+            }
+            match regex.Captures.get_str(c, 2usize, cfg) {
+                .Some(v) => assert(v == "8080"),
+                .None => assert(false),
+            }
+            match regex.Captures.get(c, 3usize) {
+                .Some(_) => assert(false),
+                .None => {}
+            }
+        }
+        .None => assert(false),
+    }
+
+    // find_all, split, replace, replace_all, and UTF-8 multibyte text.
+    let re_tok = regex.compile("[α-ω]+|\\d+") catch |_| {
+        assert(false)
+        return
+    }
+    let mixed: Str = "αβ:12 γδ:345"
+    let found = regex.find_all(re_tok, mixed)
+    assert(Vec.len(found) == 4usize)
+    assert(regex.match_slice(mixed, found[0usize]) == "αβ")
+    assert(regex.match_slice(mixed, found[1usize]) == "12")
+    assert(regex.match_slice(mixed, found[2usize]) == "γδ")
+    assert(regex.match_slice(mixed, found[3usize]) == "345")
+
+    let re_sep = regex.compile("[:,\\s]+") catch |_| {
+        assert(false)
+        return
+    }
+    let parts = regex.split(re_sep, mixed)
+    assert(Vec.len(parts) == 4usize)
+    assert(regex.span_slice(mixed, parts[0usize]) == "αβ")
+    assert(regex.span_slice(mixed, parts[3usize]) == "345")
+
+    let r1 = regex.replace(re_tok, mixed, "X")
+    assert(String.as_str(r1) == "X:12 γδ:345")
+    let ra = regex.replace_all(re_tok, mixed, "X")
+    assert(String.as_str(ra) == "X:X X:X")
+
+    // Zero-length match progression on multibyte UTF-8.
+    let re_empty = regex.compile("") catch |_| {
+        assert(false)
+        return
+    }
+    let em = regex.find_all(re_empty, "é😀")
+    assert(Vec.len(em) == 3usize)
+    assert(em[1usize].start == 2usize)
+    assert(em[2usize].start == 6usize)
+
+    // Verify that pathological compile errors fail cleanly.
+    var rejected = false
+    let _ = regex.compile("a{999999999}") catch |e| {
+        rejected = e == regex.RegexError.InvalidQuantifier
+        regex.compile("") catch |_| {
+            assert(false)
+            return
+        }
+    }
+    assert(rejected)
+
+    var rejected_zero = false
+    let _ = regex.compile("((((((?:){1000}){1000}){1000}){1000}){1000}){1000}") catch |e| {
+        rejected_zero = e == regex.RegexError.ProgramTooLarge
+        regex.compile("") catch |_| {
+            assert(false)
+            return
+        }
+    }
+    assert(rejected_zero)
+
+    // Run (a+)+b against 100 'a' bytes to verify linear-time matching.
+    let re_evil = regex.compile("(a+)+b") catch |_| {
+        assert(false)
+        return
+    }
+    var hundred_a = String.with_capacity(101usize)
+    for _ in 0usize..100usize {
+        String.push_str(inout hundred_a, "a")
+    }
+    assert(!regex.is_match(re_evil, String.as_str(hundred_a)))
+    String.push_str(inout hundred_a, "b")
+    assert(regex.is_match(re_evil, String.as_str(hundred_a)))
+
+    // Run a?^40 a^40 against 40 'a' bytes to verify linear-time matching.
+    var pat_cox = String.with_capacity(120usize)
+    for _ in 0usize..40usize {
+        String.push_str(inout pat_cox, "a?")
+    }
+    for _ in 0usize..40usize {
+        String.push_str(inout pat_cox, "a")
+    }
+    let re_cox = regex.compile(String.as_str(pat_cox)) catch |_| {
+        assert(false)
+        return
+    }
+    var forty_a = String.with_capacity(40usize)
+    for _ in 0usize..40usize {
+        String.push_str(inout forty_a, "a")
+    }
+    assert(regex.is_match(re_cox, String.as_str(forty_a)))
+    match regex.captures(re_cox, String.as_str(forty_a)) {
+        .Some(c) => {
+            let full = regex.Captures.full(c)
+            assert((full.start == 0usize) and (full.end == 40usize))
+        }
+        .None => assert(false),
+    }
+
+    io.println("std regex ok")
+}
+)stria";
+
+TEST(StdUnicodeTomlBigintTest, StdRegexInlineTestsPass)
+{
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
+    const auto stdDir = std::filesystem::path(STRIA_SOURCE_DIR) / "std";
+    const ProcResult res = runCommand(
+        {STRIA_BIN_PATH, "test", (stdDir / "regex.stria").string(), "--filter", "std/regex::", "--no-tests=error"});
+    ASSERT_EQ(res.exitCode, 0) << "stdout:\n" << res.stdoutText << "\nstderr:\n" << res.stderrText;
+    EXPECT_TRUE(res.stderrText.empty()) << res.stderrText;
+    EXPECT_NE(res.stdoutText.find("PASS std/regex::"), std::string::npos) << res.stdoutText;
+    EXPECT_NE(res.stdoutText.find("test result: ok."), std::string::npos) << res.stdoutText;
+    EXPECT_NE(res.stdoutText.find("0 failed"), std::string::npos) << res.stdoutText;
+}
+
+TEST(StdUnicodeTomlBigintTest, StdRegexEndToEndC11AndNative)
+{
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
+    const auto dir = StriaTest::makeUniqueTempDir("stria_std_regex_e2e");
+    ASSERT_FALSE(dir.empty());
+    const StriaTest::TempDirGuard guard(dir);
+
+    ASSERT_TRUE(StriaTest::writeTextFile(guard.path() / "stria.toml", R"(
+[package]
+name = "stdregexe2e"
+version = "0.1.0"
+)"));
+    ASSERT_TRUE(StriaTest::writeTextFile(guard.path() / "src/main.stria", kRegexMainSrc));
+
+    const ProcResult runRes = runCommand({STRIA_BIN_PATH, "run", guard.path().string()});
+    ASSERT_EQ(runRes.exitCode, 0) << "stderr:\n" << runRes.stderrText;
+    EXPECT_TRUE(runRes.stderrText.empty()) << runRes.stderrText;
+    EXPECT_EQ(runRes.stdoutText, "std regex ok\n");
+
+    const auto cPath = guard.path() / "stdregexe2e.c";
+    const ProcResult emitRes = runCommand({STRIA_BIN_PATH, "emit-c", guard.path().string(), "-o", cPath.string()});
+    ASSERT_EQ(emitRes.exitCode, 0) << emitRes.stderrText;
+    EXPECT_TRUE(emitRes.stderrText.empty()) << emitRes.stderrText;
+    compileAndRunStrictC11(cPath, guard.path(), "std regex ok\n", "stdregexe2e_cc");
+
+#if defined(__linux__) && defined(__x86_64__)
+    const auto selfHost = StriaTest::ensureSelfHostNative();
+    ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
+
+    const StriaTest::ScopedSetEnv setStd("STRIA_STD_DIR", selfHost->stdDir.string());
+
+    const auto modPath = selfHost->stdDir / "regex.stria";
+    const ProcResult modCheck = runCommand({selfHost->native.string(), "check", "--json", modPath.string()});
+    EXPECT_EQ(modCheck.exitCode, 0) << modCheck.stdoutText << "\n" << modCheck.stderrText;
+    EXPECT_TRUE(modCheck.stderrText.empty()) << modCheck.stderrText;
+    EXPECT_NE(modCheck.stdoutText.find("\"ok\":true"), std::string::npos) << modCheck.stdoutText;
+    EXPECT_NE(modCheck.stdoutText.find("\"diagnostics\":[]"), std::string::npos) << modCheck.stdoutText;
+
+    const ProcResult nativeModTest = runCommand(
+        {selfHost->native.string(), "test", modPath.string(), "--filter", "std/regex::", "--no-tests=error"});
+    EXPECT_EQ(nativeModTest.exitCode, 0) << nativeModTest.stdoutText << "\n" << nativeModTest.stderrText;
+    EXPECT_TRUE(nativeModTest.stderrText.empty()) << nativeModTest.stderrText;
+    EXPECT_NE(nativeModTest.stdoutText.find("PASS std/regex::"), std::string::npos) << nativeModTest.stdoutText;
+    EXPECT_NE(nativeModTest.stdoutText.find("test result: ok."), std::string::npos) << nativeModTest.stdoutText;
+    EXPECT_NE(nativeModTest.stdoutText.find("0 failed"), std::string::npos) << nativeModTest.stdoutText;
+
+    const auto nativeBin = guard.path() / "stdregexe2e_native";
+    const ProcResult buildRes =
+        runCommand({selfHost->native.string(), "build-native", guard.path().string(), "-o", nativeBin.string()});
+    ASSERT_EQ(buildRes.exitCode, 0) << buildRes.stdoutText << "\n" << buildRes.stderrText;
+    EXPECT_TRUE(buildRes.stderrText.empty()) << buildRes.stderrText;
+
+    const ProcResult nativeRun = runCommand({nativeBin.string()});
+    EXPECT_EQ(nativeRun.exitCode, 0) << nativeRun.stdoutText << "\n" << nativeRun.stderrText;
+    EXPECT_TRUE(nativeRun.stderrText.empty()) << nativeRun.stderrText;
+    EXPECT_EQ(nativeRun.stdoutText, "std regex ok\n");
+#endif
+}
+
 } // namespace StdUnicodeTomlBigintDetail
