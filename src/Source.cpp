@@ -5,10 +5,12 @@
 
 #include <algorithm>
 #include <cassert>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <limits>
 #include <sstream>
+#include <utility>
 
 namespace Stria {
 
@@ -26,11 +28,20 @@ FileId SourceManager::addFile(std::string path, std::string content)
     SourceFile sf;
     sf.path = std::move(path);
     sf.content = std::move(content);
+    const size_t total = sf.content.size();
+    sf.lineStarts.reserve((total / 32U) + 2U);
     sf.lineStarts.push_back(0);
-    for (uint32_t i = 0; i < static_cast<uint32_t>(sf.content.size()); ++i) {
-        if (sf.content[i] == '\n') {
-            sf.lineStarts.push_back(i + 1);
+    const char* base = sf.content.data();
+    const char* p = base;
+    const char* end = base + total;
+    while (p < end) {
+        const void* nl = std::memchr(p, '\n', static_cast<size_t>(end - p));
+        if (nl == nullptr) {
+            break;
         }
+        const auto* nlPtr = static_cast<const char*>(nl);
+        sf.lineStarts.push_back(static_cast<uint32_t>((nlPtr - base) + 1));
+        p = nlPtr + 1;
     }
     const auto id = static_cast<FileId>(m_files.size());
     m_files.push_back(std::move(sf));
@@ -44,8 +55,9 @@ std::optional<FileId> SourceManager::loadFile(const std::string& path, std::stri
         errorOut = "path is a directory: " + path;
         return std::nullopt;
     }
+    constexpr auto kMaxFileBytes = static_cast<uintmax_t>(std::numeric_limits<uint32_t>::max());
     const auto fileSize = std::filesystem::file_size(path, ec);
-    if (!ec && fileSize >= static_cast<uintmax_t>(std::numeric_limits<uint32_t>::max())) {
+    if (!ec && fileSize >= kMaxFileBytes) {
         errorOut = "file exceeds 4 GiB limit: " + path;
         return std::nullopt;
     }
@@ -54,13 +66,51 @@ std::optional<FileId> SourceManager::loadFile(const std::string& path, std::stri
         errorOut = "cannot open file: " + path;
         return std::nullopt;
     }
+    if (!ec && fileSize <= static_cast<uintmax_t>(std::numeric_limits<std::streamsize>::max())) {
+        std::string content(static_cast<size_t>(fileSize), '\0');
+        if (fileSize > 0U) {
+            in.read(content.data(), static_cast<std::streamsize>(fileSize));
+            if (in.bad()) {
+                errorOut = "failed reading file: " + path;
+                return std::nullopt;
+            }
+            content.resize(static_cast<size_t>(in.gcount()));
+        }
+        // Read any remaining bytes if the file grows after file_size().
+        if (in.good()) {
+            const auto next = in.peek();
+            if (in.bad()) {
+                errorOut = "failed reading file: " + path;
+                return std::nullopt;
+            }
+            if (next != std::char_traits<char>::eof()) {
+                std::ostringstream tail;
+                tail << in.rdbuf();
+                if (in.bad()) {
+                    errorOut = "failed reading file: " + path;
+                    return std::nullopt;
+                }
+                content += tail.str();
+            }
+        }
+        if (content.size() >= static_cast<size_t>(std::numeric_limits<uint32_t>::max())) {
+            errorOut = "file exceeds 4 GiB limit: " + path;
+            return std::nullopt;
+        }
+        return addFile(path, std::move(content));
+    }
     std::ostringstream ss;
     ss << in.rdbuf();
     if (in.bad()) {
         errorOut = "failed reading file: " + path;
         return std::nullopt;
     }
-    return addFile(path, ss.str());
+    std::string content = ss.str();
+    if (content.size() >= static_cast<size_t>(std::numeric_limits<uint32_t>::max())) {
+        errorOut = "file exceeds 4 GiB limit: " + path;
+        return std::nullopt;
+    }
+    return addFile(path, std::move(content));
 }
 
 const SourceFile& SourceManager::file(FileId id) const

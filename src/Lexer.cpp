@@ -6,6 +6,8 @@
 #include <array>
 #include <cassert>
 #include <cstdio>
+#include <cstring>
+#include <limits>
 #include <utility>
 
 namespace Stria {
@@ -227,29 +229,36 @@ std::span<const std::string_view> allKeywords()
 
 StringPool::StringPool()
 {
-    m_strings.emplace_back(""); // SymId 0 = invalid sentinel
-    m_slots.assign(256, kInvalidSym);
+    m_ptrs.reserve(128U);
+    m_lens.reserve(128U);
+    m_hashes.reserve(128U);
+    // SymId 0 = invalid sentinel.
+    m_ptrs.push_back("");
+    m_lens.push_back(0U);
+    m_hashes.push_back(0U);
+    m_slots.assign(256U, kInvalidSym);
 }
 
-uint64_t StringPool::hashFnv1a(std::string_view text)
+uint32_t StringPool::hashFnv1a32(std::string_view text)
 {
     uint64_t h = 14695981039346656037ULL;
     for (unsigned char c : text) {
         h ^= c;
         h *= 1099511628211ULL;
     }
-    return h;
+    return static_cast<uint32_t>(h ^ (h >> 32U));
 }
 
 void StringPool::grow()
 {
-    const size_t newCap = m_slots.size() * 2;
+    const size_t newCap = m_slots.size() * 2U;
     std::vector<SymId> next(newCap, kInvalidSym);
-    const size_t mask = newCap - 1;
-    for (SymId id = 1; id < static_cast<SymId>(m_strings.size()); ++id) {
-        size_t pos = static_cast<size_t>(hashFnv1a(m_strings[id])) & mask;
+    const size_t mask = newCap - 1U;
+    const auto total = static_cast<SymId>(m_ptrs.size());
+    for (SymId id = 1U; id < total; ++id) {
+        size_t pos = static_cast<size_t>(m_hashes[id]) & mask;
         while (next[pos] != kInvalidSym) {
-            pos = (pos + 1) & mask;
+            pos = (pos + 1U) & mask;
         }
         next[pos] = id;
     }
@@ -258,36 +267,55 @@ void StringPool::grow()
 
 SymId StringPool::intern(std::string_view text)
 {
-    if (m_strings.size() * 2 >= m_slots.size()) {
+    assert(text.size() <= std::numeric_limits<uint32_t>::max());
+    if (text.size() > std::numeric_limits<uint32_t>::max()) {
+        return kInvalidSym;
+    }
+    if (m_ptrs.size() * 2U >= m_slots.size()) {
         grow();
     }
-    const size_t mask = m_slots.size() - 1;
-    size_t pos = static_cast<size_t>(hashFnv1a(text)) & mask;
+    const uint32_t hash = hashFnv1a32(text);
+    const size_t mask = m_slots.size() - 1U;
+    size_t pos = static_cast<size_t>(hash) & mask;
     while (m_slots[pos] != kInvalidSym) {
         const SymId existing = m_slots[pos];
-        if (m_strings[existing] == text) {
+        if (m_hashes[existing] == hash && m_lens[existing] == text.size()
+            && (text.empty() || std::memcmp(m_ptrs[existing], text.data(), text.size()) == 0)) {
             return existing;
         }
-        pos = (pos + 1) & mask;
+        pos = (pos + 1U) & mask;
     }
-    const auto id = static_cast<SymId>(m_strings.size());
-    m_strings.emplace_back(text);
+    const auto id = static_cast<SymId>(m_ptrs.size());
+    const char* ptr = m_arena.allocateCopy(text);
+    m_ptrs.push_back(ptr);
+    m_lens.push_back(static_cast<uint32_t>(text.size()));
+    m_hashes.push_back(hash);
     m_slots[pos] = id;
     return id;
 }
 
 std::string_view StringPool::view(SymId id) const
 {
-    assert(id < m_strings.size());
-    if (id >= m_strings.size()) {
+    assert(id < m_ptrs.size());
+    if (id >= m_ptrs.size()) {
         return {};
     }
-    return m_strings[id];
+    return std::string_view(m_ptrs[id], m_lens[id]);
 }
 
 uint32_t StringPool::size() const
 {
-    return static_cast<uint32_t>(m_strings.size() - 1);
+    return static_cast<uint32_t>(m_ptrs.size() - 1U);
+}
+
+size_t StringPool::slabCount() const
+{
+    return m_arena.slabCount();
+}
+
+size_t StringPool::arenaBytes() const
+{
+    return m_arena.usedBytes();
 }
 
 TokenPool::TokenPool()
@@ -297,6 +325,26 @@ TokenPool::TokenPool()
     lengths.push_back(0);
     syms.push_back(kInvalidSym);
     flags.push_back(0);
+}
+
+TokenPool::TokenPool(FileId fileId, size_t reserveCount)
+    : file(fileId)
+{
+    reserve(reserveCount);
+    kinds.push_back(TokenKind::Invalid);
+    offsets.push_back(0);
+    lengths.push_back(0);
+    syms.push_back(kInvalidSym);
+    flags.push_back(0);
+}
+
+void TokenPool::reserve(size_t tokenCount)
+{
+    kinds.reserve(tokenCount);
+    offsets.reserve(tokenCount);
+    lengths.reserve(tokenCount);
+    syms.reserve(tokenCount);
+    flags.reserve(tokenCount);
 }
 
 void TokenPool::push(TokenKind kind, uint32_t offset, uint32_t length, SymId sym, uint8_t flagBits)
@@ -561,11 +609,11 @@ const char* tokenKindName(TokenKind kind)
 
 TokenPool lexFile(FileId fileId, const SourceManager& sources, StringPool& strings, DiagSink& diags)
 {
-    TokenPool pool;
-    pool.file = fileId;
-
     const std::string& src = sources.file(fileId).content;
     const auto n = static_cast<uint32_t>(src.size());
+    const size_t srcLen = src.size();
+    const size_t estTokens = ((srcLen / 40U) * 9U) + (((srcLen % 40U) * 9U) / 40U) + 16U;
+    TokenPool pool(fileId, estTokens);
     uint32_t pos = 0;
     bool sawNewline = false;
 

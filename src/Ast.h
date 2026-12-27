@@ -6,7 +6,9 @@
 #include "Lexer.h"
 #include "Source.h"
 
+#include <cstddef>
 #include <cstdint>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -20,8 +22,9 @@ struct NodeList
     uint32_t start = 0;
     uint32_t count = 0;
 };
+static_assert(sizeof(NodeList) == 8, "NodeList must stay compact with zero padding");
 
-enum class NodeKind : uint16_t {
+enum class NodeKind : uint8_t {
     Invalid = 0,
     ErrorNode,
 
@@ -120,6 +123,7 @@ enum class NodeKind : uint16_t {
     PatternField,
     PatternOr,
 };
+static_assert(sizeof(NodeKind) == 1, "NodeKind must fit in uint8_t");
 
 // Node flag bits (context-specific per NodeKind).
 inline constexpr uint32_t kFlagPub = 1U << 0U;
@@ -160,8 +164,10 @@ struct AstPool
 
     AstPool();
 
+    void reserveAdditional(size_t extraNodes, size_t extraListItems);
     NodeId add(NodeKind kind, Span span, SymId name = kInvalidSym, uint32_t flagBits = 0, uint32_t fa = 0,
                uint32_t fb = 0, uint32_t fc = 0, uint32_t fd = 0);
+    NodeList addList(std::span<const NodeId> items);
     NodeList addList(const std::vector<NodeId>& items);
     uint32_t nodeCount() const;
 };

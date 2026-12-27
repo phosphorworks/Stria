@@ -3,11 +3,12 @@
 
 #pragma once
 
+#include "AstArena.h"
 #include "Diag.h"
 #include "Source.h"
 
+#include <cstddef>
 #include <cstdint>
-#include <deque>
 #include <span>
 #include <string>
 #include <string_view>
@@ -22,20 +23,29 @@ class StringPool
 {
 public:
     StringPool();
+    StringPool(const StringPool&) = delete;
+    StringPool& operator=(const StringPool&) = delete;
+    StringPool(StringPool&&) noexcept = default;
+    StringPool& operator=(StringPool&&) noexcept = default;
 
     SymId intern(std::string_view text);
     std::string_view view(SymId id) const;
     uint32_t size() const;
+    size_t slabCount() const;
+    size_t arenaBytes() const;
 
 private:
     void grow();
-    static uint64_t hashFnv1a(std::string_view text);
+    static uint32_t hashFnv1a32(std::string_view text);
 
-    std::deque<std::string> m_strings;
+    ByteSlabArena m_arena;
+    std::vector<const char*> m_ptrs;
+    std::vector<uint32_t> m_lens;
+    std::vector<uint32_t> m_hashes;
     std::vector<SymId> m_slots;
 };
 
-enum class TokenKind : uint16_t {
+enum class TokenKind : uint8_t {
     Invalid = 0,
     Eof,
 
@@ -155,6 +165,7 @@ enum class TokenKind : uint16_t {
     Gt,
     GtEq,
 };
+static_assert(sizeof(TokenKind) == 1, "TokenKind must fit in uint8_t");
 
 inline constexpr uint8_t kTokFlagNewline = 1U << 0U;
 
@@ -171,6 +182,8 @@ struct TokenPool
     std::vector<uint8_t> flags;
 
     TokenPool();
+    TokenPool(FileId fileId, size_t reserveCount);
+    void reserve(size_t tokenCount);
     void push(TokenKind kind, uint32_t offset, uint32_t length, SymId sym, uint8_t flagBits);
     Span spanOf(TokIdx idx) const;
     bool precededByNewline(TokIdx idx) const;
