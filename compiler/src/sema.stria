@@ -3301,6 +3301,61 @@ fn check_call_expr(
             let fname = pool.names[usize.from(gbase)]
             if (bmod != ast.INVALID_NODE) and (pool.kinds[usize.from(bmod)] == ast.NODE_IDENT_EXPR) {
                 let bsym = pool.names[usize.from(bmod)]
+                if intern.equals_str(strings, bsym, "CPtr") {
+                    let mname = intern.get(strings, fname)
+                    if (mname == "null") or (mname == "null_mut") or (mname == "from_addr") or (mname == "from_addr_mut") {
+                        let is_from_addr = (mname == "from_addr") or (mname == "from_addr_mut")
+                        let is_mut_name = (mname == "null_mut") or (mname == "from_addr_mut")
+                        let _ = sema_model.check_ffi_quarantine(
+                            prog,
+                            ck.cur_mod,
+                            sp,
+                            if is_from_addr { "'CPtr.from_addr'" } else { "'CPtr.null'" },
+                            inout diags,
+                        )
+                        if gcount != 1u32 {
+                            diag.error(inout diags, "E_SEMA_GENERIC_ARITY", ast.span_of(pool, callee), "'CPtr' method requires 1 type argument")
+                            return types.TY_ERROR
+                        }
+                        let exp_args = if is_from_addr { 1u32 } else { 0u32 }
+                        if arg_count != exp_args {
+                            diag.error(inout diags, "E_SEMA_CALL_ARITY", sp, "'CPtr' method argument count mismatch")
+                            for ai in 0u32..arg_count {
+                                let a = sema_model.list_item(pool, arg_start, ai)
+                                let _ = check_expr(inout ck, pool, prog, pool.a[usize.from(a)], types.TY_ERROR, inout strings, inout diags)
+                            }
+                            return types.TY_ERROR
+                        }
+                        var diverged = false
+                        if is_from_addr {
+                            let arg0 = sema_model.list_item(pool, arg_start, 0u32)
+                            let at = check_expr(inout ck, pool, prog, pool.a[usize.from(arg0)], types.TY_U64, inout strings, inout diags)
+                            if at == types.TY_NEVER {
+                                diverged = true
+                            } else if at != types.TY_ERROR {
+                                sema_model.check_assignable(ck, types.TY_U64, at, ast.span_of(pool, arg0), "'CPtr.from_addr'", strings, inout diags)
+                            }
+                        }
+                        let targ = sema_model.list_item(pool, gstart, 0u32)
+                        var is_mut = is_mut_name or
+                            ((pool.flags[usize.from(targ)] & ast.FLAG_TYPE_ARG_MUT) != 0u32)
+                        let pointee = sema_decls.resolve_type(inout ck, pool, prog, targ, inout strings, inout diags)
+                        if (!is_from_addr) and (!is_mut) and (types.kind_of(ck.out[0usize].types, hint) == types.TK_CPTR) {
+                            let hp = usize.from(types.payload_of(ck.out[0usize].types, hint))
+                            if ck.out[0usize].types.c_ptrs[hp].is_mut and (ck.out[0usize].types.c_ptrs[hp].pointee == pointee) {
+                                is_mut = true
+                            }
+                        }
+                        let ptr_ty = if pointee == types.TY_ERROR {
+                            types.TY_ERROR
+                        } else {
+                            types.intern_c_ptr(inout ck.out[0usize].types, pointee, is_mut)
+                        }
+                        let res = if diverged { types.TY_NEVER } else { ptr_ty }
+                        sema_model.set_node(inout ck, expr, res, sema_model.TGT_CPTR_OP, ptr_ty)
+                        return res
+                    }
+                }
                 match sema_model.find_import_target(prog, ck.cur_mod, bsym) {
                     .Some(tmod) => {
                         match sema_model.find_generic_fn_in_env(ck.envs[usize.from(tmod)], fname) {
@@ -5741,16 +5796,40 @@ fn check_runtime_ns_builtin(
         return types.TY_ERROR
     }
     if bname == "CPtr" {
-        if mname == "is_null" {
-            if arg_count == 1u32 {
-                let _ = check_expr(inout ck, pool, prog, pool.a[usize.from(sema_model.list_item(pool, arg_start, 0u32))], types.TY_ERROR, inout strings, inout diags)
+        if (mname == "is_null") or (mname == "to_addr") or (mname == "as_cstr") {
+            let is_to_addr = mname == "to_addr"
+            let is_as_cstr = mname == "as_cstr"
+            let ret_ty = if is_to_addr {
+                types.TY_U64
+            } else if is_as_cstr {
+                types.TY_CSTR
+            } else {
+                types.TY_BOOL
             }
-            sema_model.set_node(inout ck, expr, types.TY_BOOL, sema_model.TGT_CPTR_OP, 0u32)
-            return types.TY_BOOL
+            let what = if is_to_addr {
+                "'CPtr.to_addr'"
+            } else if is_as_cstr {
+                "'CPtr.as_cstr'"
+            } else {
+                "'CPtr.is_null'"
+            }
+            let _ = sema_model.check_ffi_quarantine(prog, ck.cur_mod, sp, what, inout diags)
+            if arg_count != 1u32 {
+                diag.error(inout diags, "E_SEMA_CALL_ARITY", sp, "'CPtr' method takes 1 argument")
+                return ret_ty
+            }
+            let arg0 = sema_model.list_item(pool, arg_start, 0u32)
+            let at = check_expr(inout ck, pool, prog, pool.a[usize.from(arg0)], types.TY_ERROR, inout strings, inout diags)
+            if (at != types.TY_ERROR) and (at != types.TY_NEVER) and (types.kind_of(ck.out[0usize].types, at) != types.TK_CPTR) {
+                diag.error(inout diags, "E_SEMA_TYPE_MISMATCH", ast.span_of(pool, arg0), "'CPtr' method expects a `CPtr[T]` argument")
+            }
+            let res = if at == types.TY_NEVER { types.TY_NEVER } else { ret_ty }
+            sema_model.set_node(inout ck, expr, res, sema_model.TGT_CPTR_OP, 0u32)
+            return res
         }
-        let cptr = types.intern_c_ptr(inout ck.out[0usize].types, types.TY_UNIT, false)
-        sema_model.set_node(inout ck, expr, cptr, sema_model.TGT_CPTR_OP, cptr)
-        return cptr
+        let umsg = String.fmt("unknown CPtr method 'CPtr.{}'", mname)
+        diag.error(inout diags, "E_SEMA_UNKNOWN_METHOD", sp, String.as_str(umsg))
+        return types.TY_ERROR
     }
     if bname == "ErrorTrace" {
         for ai in 0u32..arg_count {

@@ -852,4 +852,386 @@ fn main() {
     }
 }
 
+void verifyPlatformOsModule(const std::string& modShortName, std::string_view consumerSource,
+                            std::string_view spoofSource, const std::vector<std::string>& expectedPassLines,
+                            const std::vector<std::string>& expectedEmittedCSubstrings = {})
+{
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
+    const std::string dirPrefix = "stria_std_os_" + modShortName;
+    const auto dir = StriaTest::makeUniqueTempDir(dirPrefix.c_str());
+    ASSERT_FALSE(dir.empty());
+    const StriaTest::TempDirGuard guard(dir);
+
+    constexpr std::string_view kBadUserSysSource = R"(module bad_user_platform_sys
+
+fn main() -> i32 {
+    let _ = Sys.slice_ptr("denied")
+    0
+}
+)";
+
+    const auto usePath = guard.path() / ("use_" + modShortName + ".stria");
+    const auto badPath = guard.path() / "bad_user_sys.stria";
+    const auto spoofPath = guard.path() / ("spoof_" + modShortName + ".stria");
+    ASSERT_TRUE(StriaTest::writeTextFile(usePath, consumerSource));
+    ASSERT_TRUE(StriaTest::writeTextFile(badPath, kBadUserSysSource));
+    ASSERT_TRUE(StriaTest::writeTextFile(spoofPath, spoofSource));
+
+    const auto compilers = StriaTest::detectCCompilers();
+    ASSERT_FALSE(compilers.empty()) << "no C compiler found in PATH";
+
+    const std::string modFilter = "std/os/" + modShortName + "::";
+
+    auto verifyWithBinary = [&](const std::string& label, const std::string& binPath,
+                                const std::filesystem::path& stdModPath) {
+        SCOPED_TRACE(label);
+        ASSERT_TRUE(std::filesystem::exists(stdModPath)) << stdModPath;
+
+        // 1. Both the std module itself and a consumer importing it pass `check --json`.
+        const ProcResult modCheck = runCommand({binPath, "check", "--json", stdModPath.string()});
+        ASSERT_EQ(modCheck.exitCode, 0) << "stdout:\n" << modCheck.stdoutText << "\nstderr:\n" << modCheck.stderrText;
+        EXPECT_TRUE(modCheck.stderrText.empty()) << modCheck.stderrText;
+        EXPECT_NE(modCheck.stdoutText.find("\"ok\":true"), std::string::npos) << modCheck.stdoutText;
+        EXPECT_NE(modCheck.stdoutText.find("\"diagnostics\":[]"), std::string::npos) << modCheck.stdoutText;
+
+        const ProcResult useCheck = runCommand({binPath, "check", "--json", usePath.string()});
+        ASSERT_EQ(useCheck.exitCode, 0) << "stdout:\n" << useCheck.stdoutText << "\nstderr:\n" << useCheck.stderrText;
+        EXPECT_TRUE(useCheck.stderrText.empty()) << useCheck.stderrText;
+        EXPECT_NE(useCheck.stdoutText.find("\"ok\":true"), std::string::npos) << useCheck.stdoutText;
+        EXPECT_NE(useCheck.stdoutText.find("\"diagnostics\":[]"), std::string::npos) << useCheck.stdoutText;
+
+        // 2. Inline pure unit tests pass without invoking target-only OS symbols.
+        const ProcResult unitRes =
+            runCommand({binPath, "test", stdModPath.string(), "--filter", modFilter, "--no-tests=error"});
+        ASSERT_EQ(unitRes.exitCode, 0) << "stdout:\n" << unitRes.stdoutText << "\nstderr:\n" << unitRes.stderrText;
+        EXPECT_TRUE(unitRes.stderrText.empty()) << unitRes.stderrText;
+        for (const auto& passLine : expectedPassLines) {
+            EXPECT_NE(unitRes.stdoutText.find(passLine), std::string::npos) << unitRes.stdoutText;
+        }
+        EXPECT_NE(unitRes.stdoutText.find("test result: ok."), std::string::npos) << unitRes.stdoutText;
+        EXPECT_NE(unitRes.stdoutText.find("0 failed"), std::string::npos) << unitRes.stdoutText;
+
+        // 3. Emitted C11 compiles cleanly under strict flags across all detected C compilers.
+        const auto emittedC = guard.path() / ("use_" + modShortName + "_" + label + ".c");
+        const ProcResult emitRes = runCommand({binPath, "emit-c", usePath.string(), "-o", emittedC.string()});
+        ASSERT_EQ(emitRes.exitCode, 0) << "stdout:\n" << emitRes.stdoutText << "\nstderr:\n" << emitRes.stderrText;
+        EXPECT_TRUE(emitRes.stderrText.empty()) << emitRes.stderrText;
+
+        if (!expectedEmittedCSubstrings.empty()) {
+            std::string cText;
+            ASSERT_TRUE(StriaSelfHost::readFileBytes(emittedC, cText)) << emittedC;
+            for (const auto& needle : expectedEmittedCSubstrings) {
+                EXPECT_NE(cText.find(needle), std::string::npos)
+                    << "missing expected C11 snippet '" << needle << "' in " << emittedC;
+            }
+        }
+
+        for (size_t i = 0; i < compilers.size(); ++i) {
+            const auto outObj = guard.path() / ("use_" + modShortName + "_" + label + "_" + std::to_string(i) + ".o");
+            const ProcResult ccRes = runCommand({compilers[i], "-std=c11", "-Wall", "-Wextra", "-Wpedantic", "-Werror",
+                                                 "-c", emittedC.string(), "-o", outObj.string()});
+            EXPECT_EQ(ccRes.exitCode, 0) << compilers[i] << ":\n" << ccRes.stderrText;
+            EXPECT_TRUE(ccRes.stderrText.empty()) << compilers[i] << ":\n" << ccRes.stderrText;
+        }
+
+        // 4. Non-whitelisted user modules and spoofed std/os/* modules fail Sys.* quarantine.
+        const ProcResult badRes = runCommand({binPath, "check", "--json", badPath.string()});
+        EXPECT_NE(badRes.exitCode, 0);
+        EXPECT_NE(badRes.stdoutText.find("\"code\":\"E_SEMA_FFI_QUARANTINE\""), std::string::npos)
+            << "stdout:\n"
+            << badRes.stdoutText << "\nstderr:\n"
+            << badRes.stderrText;
+
+        const ProcResult spoofRes = runCommand({binPath, "check", "--json", spoofPath.string()});
+        EXPECT_NE(spoofRes.exitCode, 0);
+        EXPECT_NE(spoofRes.stdoutText.find("\"code\":\"E_SEMA_FFI_QUARANTINE\""), std::string::npos)
+            << "stdout:\n"
+            << spoofRes.stdoutText << "\nstderr:\n"
+            << spoofRes.stderrText;
+    };
+
+    const auto srcStdMod = std::filesystem::path(STRIA_SOURCE_DIR) / "std" / "os" / (modShortName + ".stria");
+    verifyWithBinary("bootstrap", STRIA_BOOTSTRAP_BIN_PATH, srcStdMod);
+
+#if defined(__linux__) && defined(__x86_64__)
+    const auto selfHost = StriaTest::ensureSelfHostNative();
+    ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
+    const StriaTest::ScopedSetEnv setStd("STRIA_STD_DIR", selfHost->stdDir.string());
+    const auto selfStdMod = selfHost->stdDir / "os" / (modShortName + ".stria");
+    verifyWithBinary("selfhost", selfHost->native.string(), selfStdMod);
+#endif
+}
+
+TEST(StdOsRaceTest, StdOsMacOsCheckTestEmitStrictC11AndQuarantine)
+{
+    constexpr std::string_view kUseMacOsSource = R"(module use_std_macos
+
+import std/os/macos as macos
+
+fn main() -> i32 {
+    if (macos.EAGAIN != 35) or (macos.ENOSYS != 78) or (macos.CLOCK_UPTIME_RAW != 8) {
+        return 1
+    }
+    if (size_of.[macos.Kevent]() != 32usize) or (size_of.[macos.SockaddrIn]() != 16usize) {
+        return 2
+    }
+    let sa = macos.sockaddr_in_from_octets(127u8, 0u8, 0u8, 1u8, 8080u16)
+    if (sa.sin_len != 16u8) or (sa.sin_family != 2u8) {
+        return 3
+    }
+    if macos.write(1, "") != 0i64 {
+        return 4
+    }
+    if false {
+        let _ = macos.open("/dev/null", macos.O_RDONLY, 0u32)
+        let _ = macos.fcntl(0, macos.F_GETFL, 0i64)
+        let _ = macos.kqueue()
+        let _ = macos.mach_absolute_time()
+        let _ = macos.mach_timebase_info()
+        let _ = macos.clock_gettime(macos.CLOCK_MONOTONIC)
+        let _ = macos.socket(macos.AF_INET, macos.SOCK_STREAM, 0)
+        let _ = macos.getpid()
+        let _ = macos.ioctl_winsize(0)
+        let _ = macos.mmap(0u64, 4096usize, macos.PROT_READ, macos.MAP_PRIVATE | macos.MAP_ANON, -1, 0i64)
+        let _ = macos.munmap(4096u64, 4096usize)
+    }
+    0
+}
+)";
+    constexpr std::string_view kSpoofMacOsSource = R"(module std/os/macos
+
+fn main() -> i32 {
+    let _ = Sys.slice_ptr("spoof")
+    0
+}
+)";
+    verifyPlatformOsModule(
+        "macos", kUseMacOsSource, kSpoofMacOsSource,
+        {
+            "PASS std/os/macos::macos darwin lp64 struct layouts and constants match specification",
+            "PASS std/os/macos::macos pure helpers encode sockaddr_in kevent mach timebase and validate guards",
+        },
+        {
+            "extern int32_t open(stria_cstr, int32_t, ...);",
+            "extern int32_t fcntl(int32_t, int32_t, ...);",
+            "extern int32_t ioctl(int32_t, uint64_t, ...);",
+            "extern uint64_t clock_gettime_nsec_np(uint32_t);",
+        });
+}
+
+TEST(StdOsRaceTest, StdOsWindowsCheckTestEmitStrictC11AndQuarantine)
+{
+    constexpr std::string_view kUseWindowsSource = R"(module use_std_windows
+
+import std/os/windows as windows
+
+fn main() -> i32 needs Alloc {
+    if (windows.ERROR_IO_PENDING != 997u32) or (windows.WSAEWOULDBLOCK != 10035) {
+        return 1
+    }
+    if (size_of.[windows.Overlapped]() != 32usize) or (size_of.[windows.ConsoleScreenBufferInfo]() != 22usize) {
+        return 2
+    }
+    let w = windows.utf8_to_wide_nul("hello") catch |_| {
+        return 3
+    }
+    let rt = windows.wide_to_utf8(Vec.as_slice(w)) catch |_| {
+        return 4
+    }
+    if String.as_str(rt) != "hello" {
+        return 5
+    }
+    let (wf_rc, wf_n) = windows.write_file(0x100usize, "")
+    if (wf_rc != windows.ERROR_SUCCESS) or (wf_n != 0u32) {
+        return 6
+    }
+    if false {
+        let _ = windows.get_std_handle(windows.STD_OUTPUT_HANDLE)
+        let _ = windows.get_current_process_id()
+        let _ = windows.query_performance_counter()
+        let _ = windows.query_performance_frequency()
+        let _ = windows.create_file_w("test.txt", windows.GENERIC_READ, windows.FILE_SHARE_READ, windows.OPEN_EXISTING, windows.FILE_ATTRIBUTE_NORMAL)
+        let _ = windows.virtual_alloc(0u64, 4096usize, windows.MEM_COMMIT | windows.MEM_RESERVE, windows.PAGE_READWRITE)
+        let _ = windows.virtual_free(4096u64, 0usize, windows.MEM_RELEASE)
+        let _ = windows.create_io_completion_port(windows.INVALID_HANDLE_VALUE, 0usize, 0usize, 0u32)
+        let _ = windows.get_queued_completion_status(0x100usize, 0u32)
+        let _ = windows.wsa_startup(windows.WINSOCK_VERSION_2_2)
+        let _ = windows.wsa_cleanup()
+        let _ = windows.socket(windows.AF_INET, windows.SOCK_STREAM, windows.IPPROTO_TCP)
+    }
+    0
+}
+)";
+    constexpr std::string_view kSpoofWindowsSource = R"(module std/os/windows
+
+fn main() -> i32 {
+    let _ = Sys.slice_ptr("spoof")
+    0
+}
+)";
+    verifyPlatformOsModule("windows", kUseWindowsSource, kSpoofWindowsSource,
+                           {
+                               "PASS std/os/windows::windows win64 struct layouts and constants match specification",
+                               "PASS std/os/windows::windows utf16 wide strings sockaddr_in helpers and pure guards "
+                               "work without win32 calls",
+                           });
+}
+
+TEST(StdOsRaceTest, ExternCSymbolValidationVariadicAndCPtrAddrQuarantine)
+{
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
+    const auto dir = StriaTest::makeUniqueTempDir("stria_extern_cptr_guard");
+    ASSERT_FALSE(dir.empty());
+    const StriaTest::TempDirGuard guard(dir);
+
+    const auto badSymPath = guard.path() / "bad_sym.stria";
+    ASSERT_TRUE(StriaTest::writeTextFile(badSymPath, R"stria(module bad_sym
+
+@extern("C", symbol = "foo; evil()")
+fn bad_decl() -> i32 needs Ffi
+
+fn main() -> i32 { 0 }
+)stria"));
+
+    const auto badVaZeroPath = guard.path() / "bad_va_zero.stria";
+    ASSERT_TRUE(StriaTest::writeTextFile(badVaZeroPath, R"(module bad_va_zero
+
+@extern("C", symbol = "open", variadic_after = 0)
+fn bad_va0(a: i32, b: i32) -> i32 needs Ffi
+
+fn main() -> i32 { 0 }
+)"));
+
+    const auto badVaOobPath = guard.path() / "bad_va_oob.stria";
+    ASSERT_TRUE(StriaTest::writeTextFile(badVaOobPath, R"(module bad_va_oob
+
+@extern("C", symbol = "open", variadic_after = 2)
+fn bad_va2(a: i32, b: i32) -> i32 needs Ffi
+
+fn main() -> i32 { 0 }
+)"));
+
+    const auto badCPtrNoGenericPath = guard.path() / "bad_cptr_nogen.stria";
+    ASSERT_TRUE(StriaTest::writeTextFile(badCPtrNoGenericPath, R"(module bad_cptr_nogen
+
+fn main() -> i32 {
+    let _ = CPtr.from_addr(0u64)
+    0
+}
+)"));
+
+    const auto badCPtrArityPath = guard.path() / "bad_cptr_arity.stria";
+    ASSERT_TRUE(StriaTest::writeTextFile(badCPtrArityPath, R"(module bad_cptr_arity
+
+fn main() -> i32 {
+    let _ = CPtr.from_addr.[()]()
+    0
+}
+)"));
+
+    const auto badCPtrBogusPath = guard.path() / "bad_cptr_bogus.stria";
+    ASSERT_TRUE(StriaTest::writeTextFile(badCPtrBogusPath, R"(module bad_cptr_bogus
+
+fn main() -> i32 {
+    let _ = CPtr.bogus()
+    0
+}
+)"));
+
+    const auto unauthExternDir = guard.path() / "unauth_extern_pkg";
+    ASSERT_TRUE(StriaTest::writeTextFile(unauthExternDir / "stria.toml", R"([package]
+name = "unauthextern"
+version = "0.1.0"
+ffi_modules = ["sys/*"]
+)"));
+    ASSERT_TRUE(StriaTest::writeTextFile(unauthExternDir / "src/main.stria", R"(module main
+
+@extern("C", symbol = "abs")
+fn c_abs(x: i32) -> i32 needs Ffi
+
+fn main() -> i32 { 0 }
+)"));
+
+    const auto unauthCPtrDir = guard.path() / "unauth_cptr_pkg";
+    ASSERT_TRUE(StriaTest::writeTextFile(unauthCPtrDir / "stria.toml", R"([package]
+name = "unauthcptr"
+version = "0.1.0"
+ffi_modules = ["sys/*"]
+)"));
+    ASSERT_TRUE(StriaTest::writeTextFile(unauthCPtrDir / "src/main.stria", R"(module main
+
+fn main() -> i32 {
+    let p = CPtr.from_addr.[()](0x1234u64)
+    let _ = CPtr.to_addr(p)
+    0
+}
+)"));
+
+    const auto okFfiDir = guard.path() / "ok_cptr_pkg";
+    ASSERT_TRUE(StriaTest::writeTextFile(okFfiDir / "stria.toml", R"([package]
+name = "okcptr"
+version = "0.1.0"
+ffi_modules = ["sys/*"]
+)"));
+    ASSERT_TRUE(StriaTest::writeTextFile(okFfiDir / "src/sys/ptr_helper.stria", R"(module sys/ptr_helper
+
+pub fn round_trip_const(v: u64) -> u64 {
+    let p = CPtr.from_addr.[()](v)
+    CPtr.to_addr(p)
+}
+
+pub fn round_trip_mut(v: u64) -> u64 {
+    let p = CPtr.from_addr_mut.[()](v)
+    CPtr.to_addr(p)
+}
+)"));
+    ASSERT_TRUE(StriaTest::writeTextFile(okFfiDir / "src/main.stria", R"(module main
+
+import sys/ptr_helper as ph
+
+fn main() {
+    assert(ph.round_trip_const(0x1234u64) == 0x1234u64)
+    assert(ph.round_trip_mut(0x5678u64) == 0x5678u64)
+    io.println("cptr ok")
+}
+)"));
+
+    auto verifyWithBinary = [&](const std::string& label, const std::string& binPath) {
+        SCOPED_TRACE(label);
+
+        auto expectDiagCode = [&](const std::filesystem::path& target, std::string_view code) {
+            const ProcResult res = runCommand({binPath, "check", "--json", target.string()});
+            EXPECT_NE(res.exitCode, 0) << target << "\nstdout:\n" << res.stdoutText;
+            const std::string needle = "\"code\":\"" + std::string(code) + "\"";
+            EXPECT_NE(res.stdoutText.find(needle), std::string::npos) << target << "\nstdout:\n"
+                                                                      << res.stdoutText << "\nstderr:\n"
+                                                                      << res.stderrText;
+        };
+
+        expectDiagCode(badSymPath, "E_SEMA_EXTERN_INVALID");
+        expectDiagCode(badVaZeroPath, "E_SEMA_EXTERN_INVALID");
+        expectDiagCode(badVaOobPath, "E_SEMA_EXTERN_INVALID");
+        expectDiagCode(badCPtrNoGenericPath, "E_SEMA_UNKNOWN_METHOD");
+        expectDiagCode(badCPtrArityPath, "E_SEMA_CALL_ARITY");
+        expectDiagCode(badCPtrBogusPath, "E_SEMA_UNKNOWN_METHOD");
+        expectDiagCode(unauthExternDir, "E_SEMA_FFI_QUARANTINE");
+        expectDiagCode(unauthCPtrDir, "E_SEMA_FFI_QUARANTINE");
+
+        const auto emittedC = guard.path() / ("ok_cptr_" + label + ".c");
+        const ProcResult emitRes = runCommand({binPath, "emit-c", okFfiDir.string(), "-o", emittedC.string()});
+        ASSERT_EQ(emitRes.exitCode, 0) << "stdout:\n" << emitRes.stdoutText << "\nstderr:\n" << emitRes.stderrText;
+        EXPECT_TRUE(emitRes.stderrText.empty()) << emitRes.stderrText;
+        compileAndRunStrictC11(emittedC, guard.path(), "cptr ok\n", "ok_cptr_" + label);
+    };
+
+    verifyWithBinary("bootstrap", STRIA_BOOTSTRAP_BIN_PATH);
+
+#if defined(__linux__) && defined(__x86_64__)
+    const auto selfHost = StriaTest::ensureSelfHostNative();
+    ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
+    const StriaTest::ScopedSetEnv setStd("STRIA_STD_DIR", selfHost->stdDir.string());
+    verifyWithBinary("selfhost", selfHost->native.string());
+#endif
+}
+
 } // namespace StdOsRaceDetail

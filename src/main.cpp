@@ -1133,9 +1133,19 @@ bool compileAndLinkProgram(const std::string& cc, const std::filesystem::path& c
         args.emplace_back("-lm");
     };
 
+    auto appendDeadStripFlags = [](std::vector<std::string>& args) {
+#if defined(__APPLE__)
+        args.emplace_back("-Wl,-dead_strip");
+#elif defined(_WIN32) && !defined(__MINGW32__)
+        args.emplace_back("-Wl,/OPT:REF");
+#else
+        args.emplace_back("-Wl,--gc-sections");
+#endif
+    };
+
     if (emitKind == EmitKind::Exe && objFiles.empty()) {
         std::vector<std::string> ccArgs = {
-            cc, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror=implicit-function-declaration",
+            cc, "-std=c11", "-O2", "-ffunction-sections", "-Wall", "-Wextra", "-Werror=implicit-function-declaration",
         };
         if (debugSymbols) {
             ccArgs.emplace_back("-g");
@@ -1152,6 +1162,7 @@ bool compileAndLinkProgram(const std::string& cc, const std::filesystem::path& c
         ccArgs.push_back(cPath.string());
         ccArgs.emplace_back("-o");
         ccArgs.push_back(binPath.string());
+        appendDeadStripFlags(ccArgs);
         appendLinkFlags(ccArgs);
         return spawnAndWait(ccArgs, errOut) == 0;
     }
@@ -1162,6 +1173,9 @@ bool compileAndLinkProgram(const std::string& cc, const std::filesystem::path& c
         std::vector<std::string> ccArgs = {
             cc, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror=implicit-function-declaration",
         };
+        if (emitKind == EmitKind::Exe) {
+            ccArgs.emplace_back("-ffunction-sections");
+        }
         if (debugSymbols) {
             ccArgs.emplace_back("-g");
         }
@@ -1212,6 +1226,9 @@ bool compileAndLinkProgram(const std::string& cc, const std::filesystem::path& c
     }
     linkArgs.emplace_back("-o");
     linkArgs.push_back(binPath.string());
+    if (emitKind == EmitKind::Exe) {
+        appendDeadStripFlags(linkArgs);
+    }
     appendLinkFlags(linkArgs);
     return spawnAndWait(linkArgs, errOut) == 0;
 }
