@@ -1,0 +1,249 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// Fail-closed window and slice-length bounds-check elimination (BCE) fact tracker.
+
+module native_bce
+
+// Represents a mathematically proven non-overflowing bound:
+//   kind == 0 (BCE_WINDOW):    idx_lid + window_k <= len(slice_lid)
+//   kind == 1 (BCE_EXACT_LEN): len(slice_lid) == idx_lid
+//   kind == 2 (BCE_GE_LOCAL):  idx_lid >= slice_lid (unsigned)
+pub const BCE_WINDOW: u8 = 0u8
+pub const BCE_EXACT_LEN: u8 = 1u8
+pub const BCE_GE_LOCAL: u8 = 2u8
+
+@flat
+pub struct BceFact {
+    idx_lid: u32,
+    slice_lid: u32,
+    window_k: u64,
+    kind: u8,
+}
+
+pub struct BceState {
+    facts: Vec[BceFact],
+    len_alias_var: Vec[u32],   // immutable local holding Slice.len(slice_lid)
+    len_alias_slice: Vec[u32], // corresponding slice_lid
+    min_len_slice: Vec[u32],   // slice_lid known to satisfy len(slice_lid) >= min_len_val
+    min_len_val: Vec[u64],
+}
+
+pub fn new_bce_state() -> BceState needs Alloc {
+    BceState.{
+        facts: Vec.[BceFact].with_capacity(16usize),
+        len_alias_var: Vec.[u32].with_capacity(8usize),
+        len_alias_slice: Vec.[u32].with_capacity(8usize),
+        min_len_slice: Vec.[u32].with_capacity(8usize),
+        min_len_val: Vec.[u64].with_capacity(8usize),
+    }
+}
+
+pub fn bce_clear(inout st: BceState) {
+    Vec.clear(inout st.facts)
+    Vec.clear(inout st.len_alias_var)
+    Vec.clear(inout st.len_alias_slice)
+    Vec.clear(inout st.min_len_slice)
+    Vec.clear(inout st.min_len_val)
+}
+
+pub fn bce_clone(in st: BceState) -> BceState needs Alloc {
+    var out = new_bce_state()
+    Vec.extend_from_slice(inout out.facts, Vec.as_slice(st.facts))
+    Vec.extend_from_slice(inout out.len_alias_var, Vec.as_slice(st.len_alias_var))
+    Vec.extend_from_slice(inout out.len_alias_slice, Vec.as_slice(st.len_alias_slice))
+    Vec.extend_from_slice(inout out.min_len_slice, Vec.as_slice(st.min_len_slice))
+    Vec.extend_from_slice(inout out.min_len_val, Vec.as_slice(st.min_len_val))
+    out
+}
+
+pub fn bce_copy_from(inout dst: BceState, in src: BceState) needs Alloc {
+    bce_clear(inout dst)
+    Vec.extend_from_slice(inout dst.facts, Vec.as_slice(src.facts))
+    Vec.extend_from_slice(inout dst.len_alias_var, Vec.as_slice(src.len_alias_var))
+    Vec.extend_from_slice(inout dst.len_alias_slice, Vec.as_slice(src.len_alias_slice))
+    Vec.extend_from_slice(inout dst.min_len_slice, Vec.as_slice(src.min_len_slice))
+    Vec.extend_from_slice(inout dst.min_len_val, Vec.as_slice(src.min_len_val))
+}
+
+@flat
+pub struct BceMark {
+    facts_len: usize,
+    alias_len: usize,
+    min_len: usize,
+}
+
+pub fn bce_mark(in st: BceState) -> BceMark {
+    BceMark.{
+        facts_len: Vec.len(st.facts),
+        alias_len: Vec.len(st.len_alias_var),
+        min_len: Vec.len(st.min_len_slice),
+    }
+}
+
+pub fn bce_restore(inout st: BceState, m: BceMark) {
+    loop {
+        if Vec.len(st.facts) <= m.facts_len { break }
+        let _ = Vec.pop(inout st.facts)
+    }
+    loop {
+        if Vec.len(st.len_alias_var) <= m.alias_len { break }
+        let _ = Vec.pop(inout st.len_alias_var)
+        let _ = Vec.pop(inout st.len_alias_slice)
+    }
+    loop {
+        if Vec.len(st.min_len_slice) <= m.min_len { break }
+        let _ = Vec.pop(inout st.min_len_slice)
+        let _ = Vec.pop(inout st.min_len_val)
+    }
+}
+
+pub fn bce_record_len_alias(inout st: BceState, var_lid: u32, slice_lid: u32) needs Alloc {
+    if (var_lid == 0u32) or (slice_lid == 0u32) { return }
+    Vec.push(inout st.len_alias_var, var_lid)
+    Vec.push(inout st.len_alias_slice, slice_lid)
+}
+
+pub fn bce_resolve_len_alias(in st: BceState, var_lid: u32) -> u32 {
+    var i = Vec.len(st.len_alias_var)
+    loop {
+        if i == 0usize { break }
+        i = i - 1usize
+        if st.len_alias_var[i] == var_lid {
+            return st.len_alias_slice[i]
+        }
+    }
+    0u32
+}
+
+pub fn bce_record_min_len(inout st: BceState, slice_lid: u32, min_k: u64) needs Alloc {
+    if (slice_lid == 0u32) or (min_k == 0u64) { return }
+    Vec.push(inout st.min_len_slice, slice_lid)
+    Vec.push(inout st.min_len_val, min_k)
+}
+
+pub fn bce_has_min_len(in st: BceState, slice_lid: u32, need_k: u64) -> bool {
+    let n = Vec.len(st.min_len_slice)
+    for i in 0usize..n {
+        if (st.min_len_slice[i] == slice_lid) and (st.min_len_val[i] >= need_k) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn bce_record_window(inout st: BceState, idx_lid: u32, slice_lid: u32, window_k: u64) needs Alloc {
+    if (idx_lid == 0u32) or (slice_lid == 0u32) or (window_k == 0u64) { return }
+    Vec.push(
+        inout st.facts,
+        BceFact.{ idx_lid: idx_lid, slice_lid: slice_lid, window_k: window_k, kind: BCE_WINDOW },
+    )
+}
+
+pub fn bce_record_exact_len(inout st: BceState, slice_lid: u32, len_var_lid: u32) needs Alloc {
+    if (slice_lid == 0u32) or (len_var_lid == 0u32) { return }
+    Vec.push(
+        inout st.facts,
+        BceFact.{ idx_lid: len_var_lid, slice_lid: slice_lid, window_k: 0u64, kind: BCE_EXACT_LEN },
+    )
+}
+
+pub fn bce_record_ge_local(inout st: BceState, lhs_lid: u32, rhs_lid: u32) needs Alloc {
+    if (lhs_lid == 0u32) or (rhs_lid == 0u32) { return }
+    Vec.push(
+        inout st.facts,
+        BceFact.{ idx_lid: lhs_lid, slice_lid: rhs_lid, window_k: 0u64, kind: BCE_GE_LOCAL },
+    )
+}
+
+// Removes all facts and aliases referencing a mutated local (fail-closed soundness).
+pub fn bce_invalidate_local(inout st: BceState, lid: u32) {
+    if lid == 0u32 { return }
+    var i: usize = 0usize
+    loop {
+        if i >= Vec.len(st.facts) { break }
+        let f = st.facts[i]
+        if (f.idx_lid == lid) or (f.slice_lid == lid) {
+            let last = Vec.len(st.facts) - 1usize
+            st.facts[i] = st.facts[last]
+            let _ = Vec.pop(inout st.facts)
+        } else {
+            i = i + 1usize
+        }
+    }
+    var ai: usize = 0usize
+    loop {
+        if ai >= Vec.len(st.len_alias_var) { break }
+        if (st.len_alias_var[ai] == lid) or (st.len_alias_slice[ai] == lid) {
+            let last = Vec.len(st.len_alias_var) - 1usize
+            st.len_alias_var[ai] = st.len_alias_var[last]
+            st.len_alias_slice[ai] = st.len_alias_slice[last]
+            let _ = Vec.pop(inout st.len_alias_var)
+            let _ = Vec.pop(inout st.len_alias_slice)
+        } else {
+            ai = ai + 1usize
+        }
+    }
+    var mi: usize = 0usize
+    loop {
+        if mi >= Vec.len(st.min_len_slice) { break }
+        if st.min_len_slice[mi] == lid {
+            let last = Vec.len(st.min_len_slice) - 1usize
+            st.min_len_slice[mi] = st.min_len_slice[last]
+            st.min_len_val[mi] = st.min_len_val[last]
+            let _ = Vec.pop(inout st.min_len_slice)
+            let _ = Vec.pop(inout st.min_len_val)
+        } else {
+            mi = mi + 1usize
+        }
+    }
+}
+
+// Returns true when slice_lid[idx_lid + offset .. idx_lid + offset + width) is proven in-bounds.
+pub fn bce_is_window_proven(in st: BceState, slice_lid: u32, idx_lid: u32, offset: u64, width: u64) -> bool {
+    if (slice_lid == 0u32) or (idx_lid == 0u32) or (width == 0u64) {
+        return false
+    }
+    if offset > (0xFFFFFFFFFFFFFFFFu64 - width) {
+        return false
+    }
+    let need = offset + width
+    let n = Vec.len(st.facts)
+    for i in 0usize..n {
+        let f = st.facts[i]
+        if (f.kind == BCE_WINDOW) and (f.slice_lid == slice_lid) and (f.idx_lid == idx_lid) and (f.window_k >= need) {
+            return true
+        }
+    }
+    false
+}
+
+// Returns true when len(slice_lid) is proven equal to len_var_lid (for 0..len_var_lid loops).
+pub fn bce_is_exact_len_match(in st: BceState, slice_lid: u32, len_var_lid: u32) -> bool {
+    if (slice_lid == 0u32) or (len_var_lid == 0u32) {
+        return false
+    }
+    let n = Vec.len(st.facts)
+    for i in 0usize..n {
+        let f = st.facts[i]
+        if (f.kind == BCE_EXACT_LEN) and (f.slice_lid == slice_lid) and (f.idx_lid == len_var_lid) {
+            return true
+        }
+    }
+    false
+}
+
+// Returns true when unsigned lhs_lid >= rhs_lid is proven in the current scope.
+pub fn bce_is_ge_local(in st: BceState, lhs_lid: u32, rhs_lid: u32) -> bool {
+    if (lhs_lid == 0u32) or (rhs_lid == 0u32) {
+        return false
+    }
+    let n = Vec.len(st.facts)
+    for i in 0usize..n {
+        let f = st.facts[i]
+        if (f.kind == BCE_GE_LOCAL) and (f.idx_lid == lhs_lid) and (f.slice_lid == rhs_lid) {
+            return true
+        }
+    }
+    false
+}
