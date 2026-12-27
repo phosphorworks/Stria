@@ -21,7 +21,9 @@
 #include <charconv>
 #include <cstdint>
 #include <filesystem>
+#include <fstream>
 #include <initializer_list>
+#include <iterator>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -1299,6 +1301,333 @@ TEST(SelfHostToolingTest, McpEndToEndNdjsonAndFramedSessions)
             EXPECT_TRUE(code != nullptr && code->kind == JsonValue::Kind::Int && code->intVal == -32700);
         }
     }
+}
+
+TEST(SelfHostToolingTest, LspIndexedReceiverAndStrTraitCompletions)
+{
+    const auto selfHost = StriaTest::ensureSelfHostNative();
+    EXPECT_TRUE(selfHost.has_value()) << (selfHost.has_value() ? "" : selfHost.error());
+    if (!selfHost.has_value()) {
+        return;
+    }
+
+    const StriaTest::ScopedSetEnv setStd("STRIA_STD_DIR", (std::filesystem::path(STRIA_SOURCE_DIR) / "std").string());
+    const auto root = StriaTest::makeUniqueTempDir("stria_sh_lsp_idx");
+    ASSERT_FALSE(root.empty());
+    const StriaTest::TempDirGuard guard(root);
+
+    const auto modelPath = guard.path() / "model.stria";
+    const auto appPath = guard.path() / "app.stria";
+    const auto noTraitsPath = guard.path() / "no_traits.stria";
+    const auto neverCleanPath = guard.path() / "never_clean.stria";
+    const std::string appUri = makeFileUri(appPath);
+    const std::string noTraitsUri = makeFileUri(noTraitsPath);
+    const std::string neverCleanUri = makeFileUri(neverCleanPath);
+
+    const std::string modelSrc =
+        "module model\n"
+        "\n"
+        "pub struct StructInfo {\n"
+        "    name: u32,\n"
+        "    is_pub: bool,\n"
+        "}\n"
+        "\n"
+        "pub struct TypePool {\n"
+        "    structs: Vec[StructInfo],\n"
+        "}\n"
+        "\n"
+        "pub struct SemaResult {\n"
+        "    types: TypePool,\n"
+        "    fn_count: usize,\n"
+        "}\n"
+        "\n"
+        "pub struct Checker {\n"
+        "    out: Vec[SemaResult],\n"
+        "}\n";
+
+    // Include a same-named local SemaResult, a struct with a `col` field, and nested tables.
+    const std::string cleanAppSrc =
+        "module app\n"
+        "\n"
+        "import model\n"
+        "import std/traits as traits\n"
+        "\n"
+        "struct SemaResult {\n"
+        "    wrong_field: i32,\n"
+        "}\n"
+        "\n"
+        "struct Pos {\n"
+        "    line: u32,\n"
+        "    offset: u32,\n"
+        "}\n"
+        "\n"
+        "struct Cursor {\n"
+        "    col: Pos,\n"
+        "}\n"
+        "\n"
+        "table Units {\n"
+        "    hp: i32,\n"
+        "    speed: f32,\n"
+        "}\n"
+        "\n"
+        "struct World {\n"
+        "    entities: Units,\n"
+        "}\n"
+        "\n"
+        "fn work(inout ck: model.Checker, arr: [model.StructInfo; 2], sl: view [model.StructInfo], pair: "
+        "(Vec[model.StructInfo], i32), matrix: Vec[Vec[model.StructInfo]], world: World, slots: Vec[Units]) -> usize "
+        "needs Alloc {\n"
+        "    let idx: [usize; 1] = [0usize]\n"
+        "    let s = \"a\"\n"
+        "    let _eq = Str.eq(s, \"a\")\n"
+        "    let _n = ck.out[0usize].fn_count\n"
+        "    let _a = arr[idx[0usize]].name\n"
+        "    let _b = sl[0usize].is_pub\n"
+        "    let _c = pair.0[0usize].name\n"
+        "    let _m = matrix[0usize][0usize].name\n"
+        "    let _h = Table.len(world.entities) + Table.len(slots[0usize])\n"
+        "    let _local_sr = SemaResult.{ wrong_field: 0 }\n"
+        "    let _p = Cursor.{ col: Pos.{ line: 1u32, offset: 2u32 } }\n"
+        "    _n + usize.from(_local_sr.wrong_field) + usize.from(_p.col.line) + _h\n"
+        "}\n";
+
+    const std::string noTraitsSrc =
+        "module no_traits\n"
+        "\n"
+        "fn check_str() {\n"
+        "    let s = \"a\"\n"
+        "    let _n = Slice.len(s)\n"
+        "}\n";
+
+    ASSERT_TRUE(StriaTest::writeTextFile(modelPath, modelSrc));
+    ASSERT_TRUE(StriaTest::writeTextFile(appPath, cleanAppSrc));
+    ASSERT_TRUE(StriaTest::writeTextFile(noTraitsPath, noTraitsSrc));
+
+    const std::string marker = "    _n + usize.from(_local_sr.wrong_field) + usize.from(_p.col.line) + _h\n";
+    const uint32_t probeLine = findZeroBasedLine(cleanAppSrc, marker);
+    ASSERT_NE(probeLine, UINT32_MAX);
+
+    auto makeEdited = [&](std::string_view insertedBlock) {
+        std::string out = cleanAppSrc;
+        const size_t at = out.find(marker);
+        EXPECT_NE(at, std::string::npos);
+        if (at != std::string::npos) {
+            out.replace(at, marker.size(), std::string(insertedBlock) + "\n" + marker);
+        }
+        return out;
+    };
+
+    struct Probe
+    {
+        int64_t id;
+        std::string block;
+    };
+    const std::vector<Probe> probes = {
+        {10, "    ck.out[0usize]."},
+        {11, "    ck.out[0usize].types.structs[0usize]."},
+        {12, "    arr[idx[0usize]]."},
+        {13, "    sl[0usize]."},
+        {14, "    pair.0[0usize]."},
+        {15, "    unknown[0usize]."},
+        {16, "    Str."},
+        {17, "    s."},
+        {18, "    matrix[0usize][0usize]."},
+        {19, "    world.entities.col."},
+        {21, "    slots[0usize].col."},
+        {22, "    let cur: Cursor = Cursor.{ col: Pos.{ line: 1u32, offset: 2u32 } }\n    cur.col."},
+        {23, "    let c: model.Checker = ck\n    c.out[0usize]."},
+        {24, "    let vbuf: view(arr) [model.StructInfo] = Slice.as_view(arr)\n    vbuf[0usize]."},
+        {25, "    arr[\n        // comment ]\n        0usize\n    ]."},
+        {26, "    get_item()?."},
+        {27, "    get_item()[0usize]."},
+        {28, "    Pos.{ line: 1u32, offset: 2u32 }."},
+        {29, "    \"abc\"."},
+        {30, "    'a'."},
+        {31, "    for i in 0.."},
+    };
+
+    std::string wire;
+    wire += frameRpc(R"({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}})");
+    wire += frameRpc(R"({"jsonrpc":"2.0","method":"initialized","params":{}})");
+    wire +=
+        frameRpc(R"({"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":)"
+                 + jsonStr(appUri) + R"(,"languageId":"stria","version":1,"text":)" + jsonStr(cleanAppSrc) + R"(}}})");
+
+    int64_t ver = 2;
+    for (const auto& p : probes) {
+        const std::string edited = makeEdited(p.block);
+        uint32_t extraLines = 0U;
+        size_t lastNl = std::string::npos;
+        for (size_t i = 0U; i < p.block.size(); ++i) {
+            if (p.block[i] == '\n') {
+                ++extraLines;
+                lastNl = i;
+            }
+        }
+        const uint32_t colChar =
+            static_cast<uint32_t>((lastNl == std::string::npos) ? p.block.size() : (p.block.size() - lastNl - 1U));
+        wire += frameRpc(R"({"jsonrpc":"2.0","method":"textDocument/didChange","params":{"textDocument":{"uri":)"
+                         + jsonStr(appUri) + R"(,"version":)" + std::to_string(ver++)
+                         + R"(},"contentChanges":[{"text":)" + jsonStr(edited) + R"(}]}})");
+        wire += frameRpc(R"({"jsonrpc":"2.0","id":)" + std::to_string(p.id)
+                         + R"(,"method":"textDocument/completion","params":{"textDocument":{"uri":)" + jsonStr(appUri)
+                         + R"(},"position":{"line":)" + std::to_string(probeLine + extraLines) + R"(,"character":)"
+                         + std::to_string(colChar) + R"(}}})");
+    }
+
+    // Verify `Str.` returns 0 items when `std/traits` is not imported.
+    std::string noTraitsEdited = noTraitsSrc;
+    const std::string ntMarker = "    let _n = Slice.len(s)\n";
+    const size_t ntPos = noTraitsEdited.find(ntMarker);
+    ASSERT_NE(ntPos, std::string::npos);
+    noTraitsEdited.insert(ntPos + ntMarker.size(), "    Str.\n");
+    const uint32_t ntLine = findZeroBasedLine(noTraitsEdited, "    Str.\n");
+    ASSERT_NE(ntLine, UINT32_MAX);
+    wire += frameRpc(R"({"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":)"
+                     + jsonStr(noTraitsUri) + R"(,"languageId":"stria","version":1,"text":)" + jsonStr(noTraitsSrc)
+                     + R"(}}})");
+    wire += frameRpc(R"({"jsonrpc":"2.0","method":"textDocument/didChange","params":{"textDocument":{"uri":)"
+                     + jsonStr(noTraitsUri) + R"(,"version":2},"contentChanges":[{"text":)" + jsonStr(noTraitsEdited)
+                     + R"(}]}})");
+    wire +=
+        frameRpc(R"({"jsonrpc":"2.0","id":32,"method":"textDocument/completion","params":{"textDocument":{"uri":)"
+                 + jsonStr(noTraitsUri) + R"(},"position":{"line":)" + std::to_string(ntLine) + R"(,"character":8}}})");
+
+    // Verify pure AST fallback on a never-clean file with a struct field named `col`.
+    const std::string neverCleanSrc =
+        "module never_clean\n"
+        "\n"
+        "struct Pos {\n"
+        "    line: u32,\n"
+        "    offset: u32,\n"
+        "}\n"
+        "\n"
+        "struct Cursor {\n"
+        "    col: Pos,\n"
+        "}\n"
+        "\n"
+        "fn broken(cur: Cursor) {\n"
+        "    cur.col.\n"
+        "}\n";
+    ASSERT_TRUE(StriaTest::writeTextFile(neverCleanPath, neverCleanSrc));
+    const uint32_t ncLine = findZeroBasedLine(neverCleanSrc, "    cur.col.\n");
+    ASSERT_NE(ncLine, UINT32_MAX);
+    wire += frameRpc(R"({"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":)"
+                     + jsonStr(neverCleanUri) + R"(,"languageId":"stria","version":1,"text":)" + jsonStr(neverCleanSrc)
+                     + R"(}}})");
+    wire += frameRpc(R"({"jsonrpc":"2.0","id":33,"method":"textDocument/completion","params":{"textDocument":{"uri":)"
+                     + jsonStr(neverCleanUri) + R"(},"position":{"line":)" + std::to_string(ncLine)
+                     + R"(,"character":12}}})");
+
+    // Also test the exact compiler/src/sema.stria `ck.out[0usize].` scenario in `make_fn_type_from_fn_info`.
+    const auto semaPath = std::filesystem::path(STRIA_SOURCE_DIR) / "compiler" / "src" / "sema.stria";
+    const std::string semaUri = makeFileUri(semaPath);
+    std::string semaSrc;
+    {
+        std::ifstream ifs(semaPath, std::ios::binary);
+        ASSERT_TRUE(ifs.good());
+        semaSrc.assign(std::istreambuf_iterator<char>(ifs), std::istreambuf_iterator<char>());
+    }
+    const std::string semaMarker = "    let pn = Vec.len(ck.out[0usize].fns[fi].params)\n";
+    const size_t semaPos = semaSrc.find(semaMarker);
+    ASSERT_NE(semaPos, std::string::npos);
+    std::string semaEdited = semaSrc;
+    const std::string semaProbe = "    ck.out[0usize].";
+    semaEdited.insert(semaPos + semaMarker.size(), semaProbe + "\n");
+    const uint32_t semaProbeLine = findZeroBasedLine(semaEdited, semaProbe + "\n");
+    ASSERT_NE(semaProbeLine, UINT32_MAX);
+
+    wire += frameRpc(R"({"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":)"
+                     + jsonStr(semaUri) + R"(,"languageId":"stria","version":1,"text":)" + jsonStr(semaSrc) + R"(}}})");
+    wire +=
+        frameRpc(R"({"jsonrpc":"2.0","method":"textDocument/didChange","params":{"textDocument":{"uri":)"
+                 + jsonStr(semaUri) + R"(,"version":2},"contentChanges":[{"text":)" + jsonStr(semaEdited) + R"(}]}})");
+    wire += frameRpc(R"({"jsonrpc":"2.0","id":20,"method":"textDocument/completion","params":{"textDocument":{"uri":)"
+                     + jsonStr(semaUri) + R"(},"position":{"line":)" + std::to_string(semaProbeLine)
+                     + R"(,"character":)" + std::to_string(semaProbe.size()) + R"(}}})");
+    wire += frameRpc(R"({"jsonrpc":"2.0","id":99,"method":"shutdown"})");
+    wire += frameRpc(R"({"jsonrpc":"2.0","method":"exit"})");
+
+    ProcResult res;
+    {
+        const StriaTest::ScopedSetEnv emptyPath("PATH", "");
+        res = runCommandWithStdin({selfHost->native.string(), "lsp"}, wire);
+    }
+    ASSERT_EQ(res.exitCode, 0) << "stderr:\n" << res.stderrText;
+
+    std::vector<JsonValue> msgs;
+    std::string decodeErr;
+    ASSERT_TRUE(decodeFramedMessages(res.stdoutText, msgs, decodeErr)) << decodeErr;
+
+    auto itemCount = [&](int64_t reqId) -> size_t {
+        const JsonValue* arr = findPath(findResponseById(msgs, reqId), {"result", "items"});
+        if (arr == nullptr || arr->kind != JsonValue::Kind::Array) {
+            return SIZE_MAX;
+        }
+        return arr->arrVal.size();
+    };
+
+    // ck.out[0usize]. -> SemaResult fields only (no global names).
+    EXPECT_EQ(itemCount(10), 2U);
+    EXPECT_NE(findCompletionItem(msgs, 10, "types"), nullptr);
+    EXPECT_NE(findCompletionItem(msgs, 10, "fn_count"), nullptr);
+    EXPECT_EQ(findCompletionItem(msgs, 10, "ck"), nullptr);
+    EXPECT_EQ(findCompletionItem(msgs, 10, "fn"), nullptr);
+
+    // ck.out[0usize].types.structs[0usize]. -> StructInfo fields only.
+    EXPECT_EQ(itemCount(11), 2U);
+    EXPECT_NE(findCompletionItem(msgs, 11, "name"), nullptr);
+    EXPECT_NE(findCompletionItem(msgs, 11, "is_pub"), nullptr);
+
+    // arr[idx[0usize]]. / sl[0usize]. / pair.0[0usize]. / matrix[0usize][0usize]. / view(arr) / multiline index.
+    for (int64_t rid : {12, 13, 14, 18, 24, 25}) {
+        EXPECT_EQ(itemCount(rid), 2U) << "reqId=" << rid;
+        EXPECT_NE(findCompletionItem(msgs, rid, "name"), nullptr) << "reqId=" << rid;
+        EXPECT_NE(findCompletionItem(msgs, rid, "is_pub"), nullptr) << "reqId=" << rid;
+    }
+
+    // Unresolvable dot receivers return 0 items instead of global names.
+    for (int64_t rid : {15, 26, 27, 28, 29, 30}) {
+        EXPECT_EQ(itemCount(rid), 0U) << "reqId=" << rid;
+    }
+
+    // Range operator `0..` keeps general completion active.
+    EXPECT_NE(findCompletionItem(msgs, 31, "ck"), nullptr);
+
+    // Nested table `.col.` completions (`world.entities.col.` and `slots[0usize].col.`).
+    for (int64_t rid : {19, 21}) {
+        EXPECT_EQ(itemCount(rid), 2U) << "reqId=" << rid;
+        EXPECT_NE(findCompletionItem(msgs, rid, "hp"), nullptr) << "reqId=" << rid;
+        EXPECT_NE(findCompletionItem(msgs, rid, "speed"), nullptr) << "reqId=" << rid;
+    }
+
+    // Struct with a field named `col` resolves through its normal field on both Sema-assisted and pure AST fallback.
+    for (int64_t rid : {22, 33}) {
+        EXPECT_EQ(itemCount(rid), 2U) << "reqId=" << rid;
+        EXPECT_NE(findCompletionItem(msgs, rid, "line"), nullptr) << "reqId=" << rid;
+        EXPECT_NE(findCompletionItem(msgs, rid, "offset"), nullptr) << "reqId=" << rid;
+    }
+
+    // Newly declared local with imported type preserves owning module across fields.
+    EXPECT_EQ(itemCount(23), 2U);
+    EXPECT_NE(findCompletionItem(msgs, 23, "types"), nullptr);
+    EXPECT_NE(findCompletionItem(msgs, 23, "fn_count"), nullptr);
+    EXPECT_EQ(findCompletionItem(msgs, 23, "wrong_field"), nullptr);
+
+    // Str. with `import std/traits` returns trait methods. Value `s.` and Str. without std/traits return 0 items.
+    EXPECT_NE(findCompletionItem(msgs, 16, "eq"), nullptr);
+    EXPECT_NE(findCompletionItem(msgs, 16, "cmp"), nullptr);
+    EXPECT_NE(findCompletionItem(msgs, 16, "hash"), nullptr);
+    EXPECT_EQ(itemCount(17), 0U);
+    EXPECT_EQ(itemCount(32), 0U);
+
+    // Real compiler/src/sema.stria `ck.out[0usize].` returns SemaResult fields and never globals.
+    EXPECT_NE(findCompletionItem(msgs, 20, "types"), nullptr);
+    EXPECT_NE(findCompletionItem(msgs, 20, "fns"), nullptr);
+    EXPECT_NE(findCompletionItem(msgs, 20, "locals"), nullptr);
+    EXPECT_EQ(findCompletionItem(msgs, 20, "ck"), nullptr);
+    EXPECT_EQ(findCompletionItem(msgs, 20, "fn_idx"), nullptr);
+    EXPECT_EQ(findCompletionItem(msgs, 20, "fn"), nullptr);
 }
 
 #endif
