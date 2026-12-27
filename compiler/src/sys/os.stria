@@ -3,23 +3,16 @@
 
 module sys/os
 
+import std/fs/ops as fs
+import std/fs/path as path
 import std/os/linux as linux
+import std/os/posix as posix
+import std/process/command as cmd
+import std/rand/entropy as entropy
+import std/text/parse as tparse
 
 const MAX_FILE_BYTES: usize = 268435456usize
 const MAX_CAPTURE_BYTES: usize = 16777216usize
-const IO_CHUNK_BYTES: usize = 16384usize
-const BIG_WORDS: usize = 128usize
-const MAX_SIG_DIGITS: u32 = 768u32
-
-@flat
-struct IoChunk {
-    bytes: [u8; 16384],
-}
-
-@flat @align(8)
-struct DirEntBuf {
-    bytes: [u8; 4096],
-}
 
 @flat
 struct RandSeedBuf {
@@ -51,249 +44,24 @@ pub struct StdinLineResult {
     line: String,
 }
 
-@flat
-struct BigUint {
-    words: [u32; 128],
-    len: usize,
-}
-
-fn big_zero() -> BigUint {
-    BigUint.{ ..zeroed }
-}
-
-fn big_from_u32(v: u32) -> BigUint {
-    var b = BigUint.{ ..zeroed }
-    if v != 0u32 {
-        b.words[0usize] = v
-        b.len = 1usize
-    }
-    b
-}
-
-fn big_trim(inout b: BigUint) {
-    loop {
-        if b.len == 0usize {
-            break
-        }
-        if b.words[b.len - 1usize] != 0u32 {
-            break
-        }
-        b.len = b.len - 1usize
-    }
-}
-
-fn big_mul_add_u32(inout b: BigUint, mul: u32, add: u32) {
-    var carry: u64 = u64.from(add)
-    let m64 = u64.from(mul)
-    for i in 0usize..b.len {
-        let prod = (u64.from(b.words[i]) * m64) + carry
-        b.words[i] = u32.trunc(prod & 0xFFFFFFFFu64)
-        carry = prod >> 32u64
-    }
-    if (carry != 0u64) and (b.len < BIG_WORDS) {
-        b.words[b.len] = u32.trunc(carry)
-        b.len = b.len + 1usize
-    }
-    big_trim(inout b)
-}
-
-fn big_mul_pow10(inout b: BigUint, exp10: u32) {
-    var rem = exp10
-    loop {
-        if rem < 9u32 {
-            break
-        }
-        big_mul_add_u32(inout b, 1000000000u32, 0u32)
-        rem = rem - 9u32
-    }
-    var factor: u32 = 1u32
-    for _ in 0u32..rem {
-        factor = factor * 10u32
-    }
-    if factor > 1u32 {
-        big_mul_add_u32(inout b, factor, 0u32)
-    }
-}
-
-fn big_bit_len(in b: BigUint) -> u32 {
-    if b.len == 0usize {
-        return 0u32
-    }
-    var top = b.words[b.len - 1usize]
-    var bits: u32 = 0u32
-    loop {
-        if top == 0u32 {
-            break
-        }
-        top = top >> 1u32
-        bits = bits + 1u32
-    }
-    (u32.trunc(b.len - 1usize) * 32u32) + bits
-}
-
-fn big_shl(inout b: BigUint, shift: u32) {
-    if (b.len == 0usize) or (shift == 0u32) {
-        return
-    }
-    let word_shift = usize.from(shift / 32u32)
-    let bit_shift = shift % 32u32
-    if word_shift >= BIG_WORDS {
-        b = big_zero()
-        return
-    }
-    let old_len = b.len
-    var new_len = old_len + word_shift + (if bit_shift != 0u32 { 1usize } else { 0usize })
-    if new_len > BIG_WORDS {
-        new_len = BIG_WORDS
-    }
-    var i = new_len
-    loop {
-        if i == 0usize {
-            break
-        }
-        i = i - 1usize
-        var v: u32 = 0u32
-        if i >= word_shift {
-            let src_idx = i - word_shift
-            if src_idx < old_len {
-                v = b.words[src_idx] << bit_shift
-            }
-            if (bit_shift != 0u32) and (src_idx > 0usize) and ((src_idx - 1usize) < old_len) {
-                v = v | (b.words[src_idx - 1usize] >> (32u32 - bit_shift))
-            }
-        }
-        b.words[i] = v
-    }
-    b.len = new_len
-    big_trim(inout b)
-}
-
-fn big_shr1(inout b: BigUint) {
-    if b.len == 0usize {
-        return
-    }
-    var carry: u32 = 0u32
-    var i = b.len
-    loop {
-        if i == 0usize {
-            break
-        }
-        i = i - 1usize
-        let w = b.words[i]
-        b.words[i] = (w >> 1u32) | (carry << 31u32)
-        carry = w & 1u32
-    }
-    big_trim(inout b)
-}
-
-fn big_cmp(in a: BigUint, in b: BigUint) -> i32 {
-    if a.len < b.len {
-        return -1
-    }
-    if a.len > b.len {
-        return 1
-    }
-    var i = a.len
-    loop {
-        if i == 0usize {
-            break
-        }
-        i = i - 1usize
-        if a.words[i] < b.words[i] {
-            return -1
-        }
-        if a.words[i] > b.words[i] {
-            return 1
-        }
-    }
-    0
-}
-
-fn big_sub(inout a: BigUint, in b: BigUint) {
-    var borrow: u64 = 0u64
-    for i in 0usize..a.len {
-        let av = u64.from(a.words[i])
-        let bv = if i < b.len { u64.from(b.words[i]) } else { 0u64 }
-        let sub = bv + borrow
-        if av >= sub {
-            a.words[i] = u32.trunc(av - sub)
-            borrow = 0u64
-        } else {
-            a.words[i] = u32.trunc((0x100000000u64 + av) - sub)
-            borrow = 1u64
-        }
-    }
-    big_trim(inout a)
-}
-
 fn write_all_fd(fd: i32, data: view [u8]) -> bool {
-    let total = Slice.len(data)
-    var written: usize = 0usize
-    loop {
-        if written >= total {
-            return true
-        }
-        let chunk = Slice.sub(data, written, total)
-        let n = linux.write(fd, chunk)
-        if n <= 0i64 {
-            return false
-        }
-        written = written + usize.trunc(n)
-    }
+    var ok = true
+    let _ = (posix.write_all(fd, data) catch |_| {
+        ok = false
+    })
+    ok
 }
 
 pub fn read_file(path: Str) -> Option[Vec[u8]] needs Alloc {
-    let fd = linux.openat(linux.AT_FDCWD, path, linux.O_RDONLY | linux.O_CLOEXEC, 0u32)
-    if fd < 0 {
-        return Option.[Vec[u8]].None
-    }
-    let st = linux.fstat_size_and_mode(fd)
-    if st.0 < 0i64 {
-        let _ = linux.close(fd)
-        return Option.[Vec[u8]].None
-    }
-    let ftype = st.1 & linux.S_IFMT
-    if ftype == linux.S_IFDIR {
-        let _ = linux.close(fd)
-        return Option.[Vec[u8]].None
-    }
-    var init_cap: usize = 4096usize
-    if (ftype == linux.S_IFREG) and (st.0 >= 0i64) {
-        let fsz = u64.trunc(st.0)
-        if fsz > u64.from(MAX_FILE_BYTES) {
-            let _ = linux.close(fd)
-            return Option.[Vec[u8]].None
-        }
-        let hinted = usize.trunc(fsz)
-        if hinted > init_cap {
-            init_cap = hinted
-        }
-    }
-
-    var out = Vec.[u8].with_capacity(init_cap)
-    var chunk = IoChunk.{ ..zeroed }
     var ok = true
-    loop {
-        let nr = linux.read(fd, Slice.as_mut(inout chunk.bytes))
-        if nr < 0i64 {
-            ok = false
-            break
-        }
-        if nr == 0i64 {
-            break
-        }
-        let got = usize.trunc(nr)
-        if (Vec.len(out) + got) > MAX_FILE_BYTES {
-            ok = false
-            break
-        }
-        Vec.extend_from_slice(inout out, Slice.sub(Slice.as_view(chunk.bytes), 0usize, got))
+    let bytes = fs.read_file_bounded(path, MAX_FILE_BYTES) catch |_| {
+        ok = false
+        Vec.[u8].new()
     }
-    let _ = linux.close(fd)
     if !ok {
         return Option.[Vec[u8]].None
     }
-    Option.[Vec[u8]].Some(move out)
+    Option.[Vec[u8]].Some(move bytes)
 }
 
 pub fn read_file_string(path: Str) -> Option[String] needs Alloc {
@@ -308,11 +76,11 @@ pub fn read_file_string(path: Str) -> Option[String] needs Alloc {
 }
 
 pub fn file_exists(path: Str) -> bool {
-    linux.stat_kind(path) == 1
+    fs.is_file(path)
 }
 
 pub fn is_dir(path: Str) -> bool {
-    linux.stat_kind(path) == 2
+    fs.is_dir(path)
 }
 
 pub fn get_env(name: Str) -> Option[String] needs Alloc {
@@ -487,14 +255,11 @@ pub fn stdin_read_exact(inout r: StdinReader, count: usize, max_bytes: usize) ->
 }
 
 pub fn write_file(path: Str, data: Str) -> bool {
-    let flags = linux.O_WRONLY | linux.O_CREAT | linux.O_TRUNC | linux.O_CLOEXEC
-    let fd = linux.openat(linux.AT_FDCWD, path, flags, 0x1A4u32) // 0644
-    if fd < 0 {
-        return false
-    }
-    let ok = write_all_fd(fd, data)
-    let closed = linux.close(fd) == 0
-    ok and closed
+    var ok = true
+    let _ = (fs.write_file(path, data) catch |_| {
+        ok = false
+    })
+    ok
 }
 
 pub fn write_executable_file(path: Str, data: view [u8]) -> bool {
@@ -521,13 +286,16 @@ pub fn write_executable_file(path: Str, data: view [u8]) -> bool {
 }
 
 pub fn path_exists_lstat(path: Str) -> bool {
-    let (rc, _, _, _) = linux.stat_info(path, false)
-    rc == 0
+    var ok = true
+    let _ = fs.lstat(path) catch |_| {
+        ok = false
+        fs.Metadata.{ kind: fs.FileKind.Other, size: 0u64, mode: 0u32, mtime_ns: 0i64 }
+    }
+    ok
 }
 
 pub fn path_exists_follow(path: Str) -> bool {
-    let (rc, _, _, _) = linux.stat_info(path, true)
-    rc == 0
+    fs.exists(path)
 }
 
 pub fn stat_dev_ino(path: Str) -> (i32, u64, u64) {
@@ -535,13 +303,29 @@ pub fn stat_dev_ino(path: Str) -> (i32, u64, u64) {
 }
 
 pub fn is_symlink(path: Str) -> bool {
-    let (rc, mode, _, _) = linux.stat_info(path, false)
-    (rc == 0) and ((mode & linux.S_IFMT) == linux.S_IFLNK)
+    let meta = fs.lstat(path) catch |_| fs.Metadata.{
+        kind: fs.FileKind.Other,
+        size: 0u64,
+        mode: 0u32,
+        mtime_ns: 0i64,
+    }
+    match meta.kind {
+        .Symlink => true,
+        _ => false,
+    }
 }
 
 pub fn is_dir_lstat(path: Str) -> bool {
-    let (rc, mode, _, _) = linux.stat_info(path, false)
-    (rc == 0) and ((mode & linux.S_IFMT) == linux.S_IFDIR)
+    let meta = fs.lstat(path) catch |_| fs.Metadata.{
+        kind: fs.FileKind.Other,
+        size: 0u64,
+        mode: 0u32,
+        mtime_ns: 0i64,
+    }
+    match meta.kind {
+        .Directory => true,
+        _ => false,
+    }
 }
 
 pub fn is_executable(path: Str) -> bool {
@@ -550,247 +334,81 @@ pub fn is_executable(path: Str) -> bool {
 }
 
 pub fn clock_monotonic_ns() -> i64 {
-    linux.clock_monotonic_ns()
+    posix.monotonic_ns()
 }
 
 fn rand_u64() -> u64 {
     var seed = RandSeedBuf.{ ..zeroed }
-    var filled: usize = 0usize
-    loop {
-        if filled >= 8usize {
-            break
-        }
-        var sm = Slice.sub(Slice.as_mut(inout seed.bytes), filled, 8usize)
-        let nr = linux.getrandom(inout sm, 0u32)
-        if nr <= 0i64 {
-            break
-        }
-        filled = filled + usize.trunc(nr)
-    }
+    var sm = Slice.as_mut(inout seed.bytes)
+    let ok = entropy.fill(inout sm)
     var r: u64 = 0u64
     for i in 0usize..8usize {
         r = (r << 8u64) | u64.from(seed.bytes[i])
     }
-    if filled < 8usize {
+    if !ok {
         r = r ^ bitcast.[u64](linux.clock_monotonic_ns())
     }
     r
 }
 
-fn local_join_path(a: Str, b: Str) -> String needs Alloc {
-    if Slice.len(b) == 0usize {
-        return String.from_str(a)
-    }
-    if b[0usize] == '/' {
-        return String.from_str(b)
-    }
-    let an = Slice.len(a)
-    if (an == 0usize) or (a == ".") {
-        return String.from_str(b)
-    }
-    var out = String.with_capacity(an + Slice.len(b) + 1usize)
-    String.push_str(inout out, a)
-    if a[an - 1usize] != '/' {
-        String.push_str(inout out, "/")
-    }
-    String.push_str(inout out, b)
-    out
-}
-
-fn local_parent_dir(p: Str) -> Str {
-    var n = Slice.len(p)
-    loop {
-        if (n <= 1usize) or (p[n - 1usize] != '/') {
-            break
-        }
-        n = n - 1usize
-    }
-    var i = n
-    loop {
-        if i == 0usize {
-            return ""
-        }
-        i = i - 1usize
-        if p[i] == '/' {
-            if i == 0usize {
-                return "/"
-            }
-            return Slice.sub(p, 0usize, i)
-        }
-    }
-    ""
-}
-
 pub fn mkdir_all(p: Str) -> bool {
-    let n = Slice.len(p)
-    if n == 0usize {
-        return false
-    }
-    var end = n
-    loop {
-        if (end <= 1usize) or (p[end - 1usize] != '/') {
-            break
-        }
-        end = end - 1usize
-    }
-    let trimmed = Slice.sub(p, 0usize, end)
-    if trimmed == "/" {
-        return true
-    }
-    var i: usize = if trimmed[0usize] == '/' { 1usize } else { 0usize }
-    loop {
-        loop {
-            if (i >= end) or (trimmed[i] != '/') {
-                break
-            }
-            i = i + 1usize
-        }
-        if i >= end {
-            break
-        }
-        loop {
-            if (i >= end) or (trimmed[i] == '/') {
-                break
-            }
-            i = i + 1usize
-        }
-        let prefix = Slice.sub(trimmed, 0usize, i)
-        let rc = linux.mkdirat(linux.AT_FDCWD, prefix, 0x1EDu32) // 0755
-        if rc < 0 {
-            let allow_existing = (rc == -linux.EEXIST) or (rc == -linux.EROFS) or (rc == -linux.EACCES)
-            if allow_existing and is_dir(prefix) {
-                if i >= end {
-                    break
-                }
-                continue
-            }
-            return false
-        }
-        if i >= end {
-            break
-        }
-    }
-    true
-}
-
-fn read_dir_flags(p: Str, extra_flags: i32) -> Option[Vec[String]] needs Alloc {
-    let flags = linux.O_RDONLY | linux.O_DIRECTORY | linux.O_CLOEXEC | extra_flags
-    let fd = linux.openat(linux.AT_FDCWD, p, flags, 0u32)
-    if fd < 0 {
-        return Option.[Vec[String]].None
-    }
-    var entries = Vec.[String].new()
-    var buf = DirEntBuf.{ ..zeroed }
-    loop {
-        var bmut = Slice.as_mut(inout buf.bytes)
-        let nr = linux.getdents64(fd, inout bmut)
-        if nr < 0i64 {
-            let _ = linux.close(fd)
-            return Option.[Vec[String]].None
-        }
-        if nr == 0i64 {
-            break
-        }
-        let got = usize.trunc(nr)
-        let bview = Slice.as_view(buf.bytes)
-        var off: usize = 0usize
-        loop {
-            if (off + 19usize) > got {
-                break
-            }
-            let reclen = usize.from(u16.from(bview[off + 16usize]) | (u16.from(bview[off + 17usize]) << 8u16))
-            if (reclen < 19usize) or ((off + reclen) > got) {
-                break
-            }
-            var end = off + 19usize
-            let rec_end = off + reclen
-            loop {
-                if (end >= rec_end) or (bview[end] == 0u8) {
-                    break
-                }
-                end = end + 1usize
-            }
-            let name = Slice.sub(bview, off + 19usize, end)
-            if (name != ".") and (name != "..") {
-                Vec.push(inout entries, String.from_str(name))
-            }
-            off = off + reclen
-        }
-    }
-    let _ = linux.close(fd)
-    Option.[Vec[String]].Some(move entries)
+    var ok = true
+    let _ = (fs.mkdir_all(p) catch |_| {
+        ok = false
+    })
+    ok
 }
 
 pub fn read_dir(p: Str) -> Option[Vec[String]] needs Alloc {
-    read_dir_flags(p, 0)
+    var ok = true
+    let entries = fs.read_dir(p) catch |_| {
+        ok = false
+        Vec.[String].new()
+    }
+    if !ok {
+        return Option.[Vec[String]].None
+    }
+    Option.[Vec[String]].Some(move entries)
 }
 
 pub fn remove_file(p: Str) -> bool {
-    linux.unlinkat(linux.AT_FDCWD, p, 0) == 0
+    var ok = true
+    let _ = (fs.remove_file(p) catch |_| {
+        ok = false
+    })
+    ok
 }
 
 pub fn remove_dir(p: Str) -> bool {
-    linux.unlinkat(linux.AT_FDCWD, p, linux.AT_REMOVEDIR) == 0
-}
-
-fn remove_dir_all_depth(p: Str, depth: usize) -> bool needs Alloc {
-    if depth >= 256usize {
-        return false
-    }
-    let (rc, mode, _, _) = linux.stat_info(p, false)
-    if rc < 0 {
-        return false
-    }
-    if (mode & linux.S_IFMT) == linux.S_IFDIR {
-        let maybe_entries = read_dir_flags(p, linux.O_NOFOLLOW)
-        match move maybe_entries {
-            .Some(entries) => {
-                let n = Vec.len(entries)
-                for i in 0usize..n {
-                    let child = local_join_path(p, String.as_str(entries[i]))
-                    if !remove_dir_all_depth(String.as_str(child), depth + 1usize) {
-                        return false
-                    }
-                }
-            }
-            .None => {
-                return false
-            }
-        }
-        return remove_dir(p)
-    }
-    remove_file(p)
+    var ok = true
+    let _ = (fs.remove_dir(p) catch |_| {
+        ok = false
+    })
+    ok
 }
 
 pub fn remove_dir_all(p: Str) -> bool needs Alloc {
-    let n = Slice.len(p)
-    if n == 0usize {
-        return false
-    }
-    var end = n
-    loop {
-        if (end <= 1usize) or (p[end - 1usize] != '/') {
-            break
-        }
-        end = end - 1usize
-    }
-    let trimmed = Slice.sub(p, 0usize, end)
-    if (Slice.len(trimmed) == 0usize) or (trimmed == "/") or (trimmed == ".") or (trimmed == "..") {
-        return false
-    }
-    remove_dir_all_depth(trimmed, 0usize)
+    var ok = true
+    let _ = (fs.remove_dir_all(p) catch |_| {
+        ok = false
+    })
+    ok
 }
 
-pub fn write_file_atomic(path: Str, data: Str) -> bool needs Alloc {
-    let plen = Slice.len(path)
-    if (plen == 0usize) or (path[plen - 1usize] == '/') {
+pub fn write_file_atomic(file_path: Str, data: Str) -> bool needs Alloc {
+    let plen = Slice.len(file_path)
+    if (plen == 0usize) or (file_path[plen - 1usize] == '/') {
         return false
     }
-    let parent = local_parent_dir(path)
-    if (Slice.len(parent) > 0usize) and (!mkdir_all(parent)) {
-        return false
+    match path.parent(file_path) {
+        .Some(parent) => {
+            if !mkdir_all(parent) {
+                return false
+            }
+        }
+        .None => {},
     }
-    let (st_rc, st_mode, _, _) = linux.stat_info(path, true)
+    let (st_rc, st_mode, _, _) = linux.stat_info(file_path, true)
     let preserve_perms = (st_rc == 0) and ((st_mode & linux.S_IFMT) == linux.S_IFREG)
     let flags = linux.O_WRONLY | linux.O_CREAT | linux.O_EXCL | linux.O_NOFOLLOW | linux.O_CLOEXEC
     let pid = i64.from(linux.getpid())
@@ -798,7 +416,7 @@ pub fn write_file_atomic(path: Str, data: Str) -> bool needs Alloc {
     var fd: i32 = -1
     var tmp_path = String.new()
     for attempt in 0u32..32u32 {
-        let cand = String.fmt("{}.tmp.{}.{}.{}", path, pid, attempt, rand_u64())
+        let cand = String.fmt("{}.tmp.{}.{}.{}", file_path, pid, attempt, rand_u64())
         let open_rc = linux.openat(linux.AT_FDCWD, String.as_str(cand), flags, 0x1A4u32) // 0644
         if open_rc >= 0 {
             fd = open_rc
@@ -823,7 +441,7 @@ pub fn write_file_atomic(path: Str, data: Str) -> bool needs Alloc {
         let _ = remove_file(tmp_s)
         return false
     }
-    if linux.renameat2(linux.AT_FDCWD, tmp_s, linux.AT_FDCWD, path, 0u32) != 0 {
+    if linux.renameat2(linux.AT_FDCWD, tmp_s, linux.AT_FDCWD, file_path, 0u32) != 0 {
         let _ = remove_file(tmp_s)
         return false
     }
@@ -847,7 +465,7 @@ pub fn make_temp_dir(prefix: Str) -> Option[String] needs Alloc {
     let pid = i64.from(linux.getpid())
     for attempt in 0u32..32u32 {
         let leaf = String.fmt("{}_{}_{}_{}", prefix, pid, attempt, rand_u64())
-        let cand = local_join_path(String.as_str(base), String.as_str(leaf))
+        let cand = path.join(String.as_str(base), String.as_str(leaf))
         let rc = linux.mkdirat(linux.AT_FDCWD, String.as_str(cand), 0x1C0u32) // 0700
         if rc == 0 {
             return Option.[String].Some(move cand)
@@ -894,7 +512,7 @@ pub fn resolve_in_path(prog: Str) -> Option[String] needs Alloc {
         }
         if end > start {
             let dir = Slice.sub(ps, start, end)
-            let cand = local_join_path(dir, prog)
+            let cand = path.join(dir, prog)
             if is_executable(String.as_str(cand)) {
                 return Option.[String].Some(move cand)
             }
@@ -907,219 +525,72 @@ pub fn resolve_in_path(prog: Str) -> Option[String] needs Alloc {
     Option.[String].None
 }
 
-fn has_nul_byte(s: Str) -> bool {
-    let n = Slice.len(s)
-    for i in 0usize..n {
-        if s[i] == 0u8 {
-            return true
-        }
+pub fn ensure_parent_dirs(file_path: Str) -> bool {
+    match path.parent(file_path) {
+        .Some(parent) => mkdir_all(parent),
+        .None => true,
     }
-    false
 }
 
-fn build_argv_nul(program: Str, args: view [Str]) -> Option[Vec[u8]] needs Alloc {
-    if (Slice.len(program) == 0usize) or has_nul_byte(program) {
-        return Option.[Vec[u8]].None
-    }
-    var out = Vec.[u8].with_capacity(128usize)
-    Vec.extend_from_slice(inout out, program)
-    Vec.push(inout out, 0u8)
-    let n = Slice.len(args)
-    for i in 0usize..n {
-        if has_nul_byte(args[i]) {
-            return Option.[Vec[u8]].None
-        }
-        Vec.extend_from_slice(inout out, args[i])
-        Vec.push(inout out, 0u8)
-    }
-    Option.[Vec[u8]].Some(move out)
+fn make_command(program: Str, args: view [Str]) -> cmd.Command needs Alloc {
+    var c = cmd.Command.new(program)
+    cmd.Command.args(inout c, args)
+    move c
 }
 
-fn read_envp_nul() -> Vec[u8] needs Alloc {
-    var envp = linux.read_environ_raw()
-    let n = Vec.len(envp)
-    if (n > 0usize) and (envp[n - 1usize] != 0u8) {
-        Vec.push(inout envp, 0u8)
-    }
-    move envp
-}
-
-fn decode_wait_status(wstatus: i32) -> i32 {
-    let sig = wstatus & 0x7F
-    if sig == 0 {
-        return (wstatus >> 8) & 0xFF
-    }
-    128 + sig
-}
-
-pub fn ensure_parent_dirs(path: Str) -> bool {
-    let parent = local_parent_dir(path)
-    if Slice.len(parent) == 0usize {
-        return true
-    }
-    mkdir_all(parent)
-}
-
-fn build_argv_nul_strings(program: Str, in args: Vec[String]) -> Option[Vec[u8]] needs Alloc {
-    if (Slice.len(program) == 0usize) or has_nul_byte(program) {
-        return Option.[Vec[u8]].None
-    }
-    var out = Vec.[u8].with_capacity(128usize)
-    Vec.extend_from_slice(inout out, program)
-    Vec.push(inout out, 0u8)
+fn make_command_strings(program: Str, in args: Vec[String]) -> cmd.Command needs Alloc {
+    var c = cmd.Command.new(program)
     let n = Vec.len(args)
     for i in 0usize..n {
-        let a = String.as_str(args[i])
-        if has_nul_byte(a) {
-            return Option.[Vec[u8]].None
-        }
-        Vec.extend_from_slice(inout out, a)
-        Vec.push(inout out, 0u8)
+        cmd.Command.arg(inout c, String.as_str(args[i]))
     }
-    Option.[Vec[u8]].Some(move out)
+    move c
 }
 
-fn spawn_wait_argv(program: Str, argv_nul: view [u8]) -> (bool, i32) needs Alloc {
-    let envp_nul = read_envp_nul()
-    let (pid, spawn_err) = linux.spawn_exec(
-        program,
-        argv_nul,
-        Vec.as_slice(envp_nul),
-        "",
-        -1,
-        -1,
-        -1,
-    )
-    if pid < 0 {
-        return (false, spawn_err)
+fn run_command_status(in c: cmd.Command) -> (bool, i32) needs Alloc {
+    var ok = true
+    let code = cmd.Command.status(in c) catch |e| {
+        ok = false
+        e
     }
-    let (wrc, wstatus) = linux.wait4(pid, 0)
-    if wrc < 0 {
-        return (false, -wrc)
-    }
-    (true, decode_wait_status(wstatus))
+    (ok, code)
 }
 
-pub fn spawn_wait(program: Str, args: view [Str]) -> (bool, i32) needs Alloc {
-    match build_argv_nul(program, args) {
-        .Some(argv_nul) => spawn_wait_argv(program, Vec.as_slice(argv_nul)),
-        .None => (false, linux.EINVAL),
+fn run_command_capture(in c: cmd.Command) -> ExecCapture needs Alloc {
+    var ok = true
+    let out = cmd.Command.output_capped(in c, MAX_CAPTURE_BYTES) catch |_| {
+        ok = false
+        cmd.Output.{ exit_code: -1, stdout: Vec.[u8].new(), stderr: Vec.[u8].new() }
     }
-}
-
-pub fn spawn_wait_strings(program: Str, in args: Vec[String]) -> (bool, i32) needs Alloc {
-    match build_argv_nul_strings(program, args) {
-        .Some(argv_nul) => spawn_wait_argv(program, Vec.as_slice(argv_nul)),
-        .None => (false, linux.EINVAL),
-    }
-}
-
-fn append_capped(inout dst: String, chunk: Str) needs Alloc {
-    let cur = String.len(dst)
-    if cur >= MAX_CAPTURE_BYTES {
-        return
-    }
-    let avail = MAX_CAPTURE_BYTES - cur
-    let n = Slice.len(chunk)
-    let take = if n < avail { n } else { avail }
-    if take > 0usize {
-        String.push_str(inout dst, Slice.sub(chunk, 0usize, take))
-    }
-}
-
-fn spawn_capture_argv(program: Str, argv_nul: view [u8]) -> ExecCapture needs Alloc {
-    let envp_nul = read_envp_nul()
-    let (o_rc, out_r, out_w) = linux.pipe2(linux.O_CLOEXEC)
-    if o_rc < 0 {
+    if !ok {
         return ExecCapture.{ ok: false, exit_code: -1, stdout: String.new(), stderr: String.new() }
-    }
-    let (e_rc, err_r, err_w) = linux.pipe2(linux.O_CLOEXEC)
-    if e_rc < 0 {
-        let _ = linux.close(out_r)
-        let _ = linux.close(out_w)
-        return ExecCapture.{ ok: false, exit_code: -1, stdout: String.new(), stderr: String.new() }
-    }
-    let (pid, _) = linux.spawn_exec(
-        program,
-        argv_nul,
-        Vec.as_slice(envp_nul),
-        "",
-        -1,
-        out_w,
-        err_w,
-    )
-    let _ = linux.close(out_w)
-    let _ = linux.close(err_w)
-    if pid < 0 {
-        let _ = linux.close(out_r)
-        let _ = linux.close(err_r)
-        return ExecCapture.{ ok: false, exit_code: -1, stdout: String.new(), stderr: String.new() }
-    }
-
-    var stdout_buf = String.new()
-    var stderr_buf = String.new()
-    var chunk = PipeChunkBuf.{ ..zeroed }
-    var fd_out = out_r
-    var fd_err = err_r
-    let ready_mask = linux.POLLIN | linux.POLLHUP | linux.POLLERR | linux.POLLNVAL
-
-    loop {
-        if (fd_out < 0) and (fd_err < 0) {
-            break
-        }
-        let ev0 = if fd_out >= 0 { linux.POLLIN } else { 0 }
-        let ev1 = if fd_err >= 0 { linux.POLLIN } else { 0 }
-        let (prc, rev0, rev1) = linux.poll2(fd_out, ev0, fd_err, ev1, -1)
-        if prc < 0 {
-            if fd_out >= 0 { let _ = linux.close(fd_out) }
-            if fd_err >= 0 { let _ = linux.close(fd_err) }
-            let _ = linux.wait4(pid, 0)
-            return ExecCapture.{ ok: false, exit_code: -1, stdout: move stdout_buf, stderr: move stderr_buf }
-        }
-        if (fd_out >= 0) and ((rev0 & ready_mask) != 0) {
-            let nr = linux.read(fd_out, Slice.as_mut(inout chunk.bytes))
-            if nr > 0i64 {
-                append_capped(inout stdout_buf, Slice.sub(Slice.as_view(chunk.bytes), 0usize, usize.trunc(nr)))
-            } else {
-                let _ = linux.close(fd_out)
-                fd_out = -1
-            }
-        }
-        if (fd_err >= 0) and ((rev1 & ready_mask) != 0) {
-            let nr = linux.read(fd_err, Slice.as_mut(inout chunk.bytes))
-            if nr > 0i64 {
-                append_capped(inout stderr_buf, Slice.sub(Slice.as_view(chunk.bytes), 0usize, usize.trunc(nr)))
-            } else {
-                let _ = linux.close(fd_err)
-                fd_err = -1
-            }
-        }
-    }
-
-    let (wrc, wstatus) = linux.wait4(pid, 0)
-    if wrc < 0 {
-        return ExecCapture.{ ok: false, exit_code: -1, stdout: move stdout_buf, stderr: move stderr_buf }
     }
     ExecCapture.{
         ok: true,
-        exit_code: decode_wait_status(wstatus),
-        stdout: move stdout_buf,
-        stderr: move stderr_buf,
+        exit_code: out.exit_code,
+        stdout: String.from_str(Vec.as_slice(out.stdout)),
+        stderr: String.from_str(Vec.as_slice(out.stderr)),
     }
+}
+
+pub fn spawn_wait(program: Str, args: view [Str]) -> (bool, i32) needs Alloc {
+    let c = make_command(program, args)
+    run_command_status(in c)
+}
+
+pub fn spawn_wait_strings(program: Str, in args: Vec[String]) -> (bool, i32) needs Alloc {
+    let c = make_command_strings(program, args)
+    run_command_status(in c)
 }
 
 pub fn spawn_capture(program: Str, args: view [Str]) -> ExecCapture needs Alloc {
-    match build_argv_nul(program, args) {
-        .Some(argv_nul) => spawn_capture_argv(program, Vec.as_slice(argv_nul)),
-        .None => ExecCapture.{ ok: false, exit_code: -1, stdout: String.new(), stderr: String.new() },
-    }
+    let c = make_command(program, args)
+    run_command_capture(in c)
 }
 
 pub fn spawn_capture_strings(program: Str, in args: Vec[String]) -> ExecCapture needs Alloc {
-    match build_argv_nul_strings(program, args) {
-        .Some(argv_nul) => spawn_capture_argv(program, Vec.as_slice(argv_nul)),
-        .None => ExecCapture.{ ok: false, exit_code: -1, stdout: String.new(), stderr: String.new() },
-    }
+    let c = make_command_strings(program, args)
+    run_command_capture(in c)
 }
 
 // Parses a decimal floating-point literal into an exact IEEE-754 binary64 value without libc.
@@ -1141,208 +612,29 @@ pub fn parse_f64(text: Str) -> f64 {
         }
     }
 
-    var neg = false
-    if text[i] == '-' {
-        neg = true
-        i = i + 1usize
-    } else if text[i] == '+' {
-        i = i + 1usize
-    }
+    let neg = text[i] == '-'
+    let body_start = if neg or (text[i] == '+') { i + 1usize } else { i }
 
-    // Strip optional f32 / f64 type suffix.
-    if (end >= (i + 3usize)) and (text[end - 3usize] == 'f') {
+    // Strip optional f32 / f64 type suffix and any underscore separators before it.
+    if (end >= (body_start + 3usize)) and (text[end - 3usize] == 'f') {
         let a = text[end - 2usize]
         let b = text[end - 1usize]
         if ((a == '3') and (b == '2')) or ((a == '6') and (b == '4')) {
             end = end - 3usize
-        }
-    }
-
-    let sign_bit: u64 = if neg { 0x8000000000000000u64 } else { 0u64 }
-    let inf_bits: u64 = sign_bit | 0x7FF0000000000000u64
-
-    var num = big_zero()
-    var seen_dot = false
-    var seen_nonzero = false
-    var sig_digits: u32 = 0u32
-    var exp10: i64 = 0i64
-    var has_sticky = false
-
-    loop {
-        if i >= end {
-            break
-        }
-        let ch = text[i]
-        if ch == '_' {
-            i = i + 1usize
-            continue
-        }
-        if ch == '.' {
-            if seen_dot {
-                break
-            }
-            seen_dot = true
-            i = i + 1usize
-            continue
-        }
-        if (ch == 'e') or (ch == 'E') {
-            i = i + 1usize
-            var exp_neg = false
-            if (i < end) and (text[i] == '-') {
-                exp_neg = true
-                i = i + 1usize
-            } else if (i < end) and (text[i] == '+') {
-                i = i + 1usize
-            }
-            var exp_mag: i64 = 0i64
             loop {
-                if i >= end {
-                    break
-                }
-                let ec = text[i]
-                if ec == '_' {
-                    i = i + 1usize
-                    continue
-                }
-                if (ec >= '0') and (ec <= '9') {
-                    if exp_mag < 1000000i64 {
-                        exp_mag = (exp_mag * 10i64) + i64.from(ec - '0')
-                    }
-                    i = i + 1usize
+                if (end > body_start) and (text[end - 1usize] == '_') {
+                    end = end - 1usize
                 } else {
                     break
                 }
             }
-            if exp_neg {
-                exp10 = exp10 - exp_mag
-            } else {
-                exp10 = exp10 + exp_mag
-            }
-            break
-        }
-        if (ch >= '0') and (ch <= '9') {
-            let d = u32.from(ch - '0')
-            if (!seen_nonzero) and (d == 0u32) {
-                if seen_dot {
-                    exp10 = exp10 - 1i64
-                }
-            } else {
-                seen_nonzero = true
-                if sig_digits < MAX_SIG_DIGITS {
-                    big_mul_add_u32(inout num, 10u32, d)
-                    sig_digits = sig_digits + 1u32
-                    if seen_dot {
-                        exp10 = exp10 - 1i64
-                    }
-                } else {
-                    if d != 0u32 {
-                        has_sticky = true
-                    }
-                    if !seen_dot {
-                        exp10 = exp10 + 1i64
-                    }
-                }
-            }
-            i = i + 1usize
-        } else {
-            break
         }
     }
 
-    if (!seen_nonzero) or (num.len == 0usize) {
-        return bitcast.[f64](sign_bit)
+    tparse.parse_f64_with_underscores(Slice.sub(text, i, end)) catch |e| match e {
+        .Overflow => bitcast.[f64](if neg { 0xFFF0000000000000u64 } else { 0x7FF0000000000000u64 }),
+        _ => 0.0,
     }
-
-    let approx_exp10 = exp10 + i64.from(sig_digits) - 1i64
-    if approx_exp10 > 309i64 {
-        return bitcast.[f64](inf_bits)
-    }
-    if approx_exp10 < -325i64 {
-        return bitcast.[f64](sign_bit)
-    }
-
-    var den = big_from_u32(1u32)
-    if exp10 > 0i64 {
-        big_mul_pow10(inout num, u32.trunc(exp10))
-    } else if exp10 < 0i64 {
-        big_mul_pow10(inout den, u32.trunc(-exp10))
-    }
-
-    let bn = big_bit_len(num)
-    let bd = big_bit_len(den)
-    var exp2 = i64.from(bn) - i64.from(bd)
-    var n_cmp = num
-    var d_cmp = den
-    if exp2 > 0i64 {
-        big_shl(inout d_cmp, u32.trunc(exp2))
-    } else if exp2 < 0i64 {
-        big_shl(inout n_cmp, u32.trunc(-exp2))
-    }
-    if big_cmp(n_cmp, d_cmp) < 0 {
-        exp2 = exp2 - 1i64
-    }
-
-    if exp2 > 1023i64 {
-        return bitcast.[f64](inf_bits)
-    }
-    if exp2 < -1075i64 {
-        return bitcast.[f64](sign_bit)
-    }
-
-    var biased_exp: u64 = 0u64
-    var shift: i64 = 0i64
-    if exp2 >= -1022i64 {
-        biased_exp = u64.trunc(exp2 + 1023i64)
-        shift = 52i64 - exp2
-    } else {
-        biased_exp = 0u64
-        shift = 1074i64
-    }
-
-    if shift > 0i64 {
-        big_shl(inout num, u32.trunc(shift))
-    } else if shift < 0i64 {
-        big_shl(inout den, u32.trunc(-shift))
-    }
-
-    var d_shift = den
-    big_shl(inout d_shift, 52u32)
-    var q: u64 = 0u64
-    var bit: i32 = 52
-    loop {
-        if bit < 0 {
-            break
-        }
-        if big_cmp(num, d_shift) >= 0 {
-            big_sub(inout num, d_shift)
-            q = q | (1u64 << u64.from(bit))
-        }
-        big_shr1(inout d_shift)
-        bit = bit - 1
-    }
-
-    big_shl(inout num, 1u32)
-    let cmp_half = big_cmp(num, den)
-    let round_up = (cmp_half > 0) or ((cmp_half == 0) and (has_sticky or ((q & 1u64) != 0u64)))
-    if round_up {
-        q = q + 1u64
-        if biased_exp == 0u64 {
-            if q == 0x0010000000000000u64 {
-                biased_exp = 1u64
-                q = 0u64
-            }
-        } else if q == 0x0020000000000000u64 {
-            q = q >> 1u64
-            biased_exp = biased_exp + 1u64
-            if biased_exp >= 2047u64 {
-                return bitcast.[f64](inf_bits)
-            }
-        }
-    }
-
-    let mant = q & 0x000FFFFFFFFFFFFFu64
-    let bits = sign_bit | (biased_exp << 52u64) | mant
-    bitcast.[f64](bits)
 }
 
 test "pure stria os layer handles files env cwd exe and exact float parsing" {
@@ -1374,6 +666,37 @@ test "pure stria os layer handles files env cwd exe and exact float parsing" {
     assert(parse_f64("0.0") == 0.0)
     assert(bitcast.[u64](parse_f64("-0.0")) == 0x8000000000000000u64)
     assert(parse_f64("1_000.5f32") == 1000.5)
+    assert(parse_f64("1_000.5f64") == 1000.5)
+    assert(parse_f64("1_000_f32") == 1000.0)
+    assert(parse_f64("1.0_f64") == 1.0)
+    assert(parse_f64("1e2_f64") == 100.0)
+    assert(bitcast.[u64](parse_f64("_f64")) == 0u64)
+    assert(bitcast.[u64](parse_f64("-_f64")) == 0u64)
+    assert(bitcast.[u64](parse_f64("1e_f64")) == 0u64)
+    assert(bitcast.[u64](parse_f64("1.0_")) == 0u64)
+    assert(parse_f64("  3.14f32") == 3.14)
+    assert(bitcast.[u64](parse_f64("1e400")) == 0x7FF0000000000000u64)
+    assert(bitcast.[u64](parse_f64("-1e400")) == 0xFFF0000000000000u64)
+    assert(bitcast.[u64](parse_f64("bad")) == 0u64)
+    assert(bitcast.[u64](parse_f64("_-1.0")) == 0u64)
+    assert(bitcast.[u64](parse_f64("_-1e400")) == 0u64)
+    assert(bitcast.[u64](parse_f64("1e_+2")) == 0u64)
+
+    var long_ovf = String.with_capacity(2110usize)
+    String.push_str(inout long_ovf, "1_")
+    for _ in 0usize..2100usize {
+        String.push_str(inout long_ovf, "0")
+    }
+    String.push_str(inout long_ovf, ".0")
+    assert(bitcast.[u64](parse_f64(String.as_str(long_ovf))) == 0x7FF0000000000000u64)
+
+    var long_one = String.with_capacity(2110usize)
+    String.push_str(inout long_one, "1.0")
+    for _ in 0usize..2100usize {
+        String.push_str(inout long_one, "0")
+    }
+    String.push_str(inout long_one, "_1")
+    assert(bitcast.[u64](parse_f64(String.as_str(long_one))) == 0x3FF0000000000000u64)
     assert(parse_f64("3.141592653589793") == 3.141592653589793)
     assert(parse_f64("-9223372036854775808.0") == -9223372036854775808.0)
     assert(parse_f64("1e-310") > 0.0)
@@ -1407,11 +730,11 @@ test "pure stria os layer handles files env cwd exe and exact float parsing" {
     match make_temp_dir("stria_os_rm_guard") {
         .Some(root) => {
             let root_s = String.as_str(root)
-            let target_dir = local_join_path(root_s, "target")
+            let target_dir = path.join(root_s, "target")
             assert(mkdir_all(String.as_str(target_dir)))
-            let keep_file = local_join_path(String.as_str(target_dir), "keep.txt")
+            let keep_file = path.join(String.as_str(target_dir), "keep.txt")
             assert(write_file_atomic(String.as_str(keep_file), "keep"))
-            let link_path = local_join_path(root_s, "dir_link")
+            let link_path = path.join(root_s, "dir_link")
             assert(linux.symlinkat(String.as_str(target_dir), linux.AT_FDCWD, String.as_str(link_path)) == 0)
             assert(remove_dir_all(String.as_str(link_path)))
             assert(!path_exists_lstat(String.as_str(link_path)))
