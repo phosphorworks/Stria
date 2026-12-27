@@ -142,10 +142,16 @@ public:
             return std::unexpected(m_errorMsg);
         }
 
+        // Runtime helper function indices placed after all user functions so user function indices remain unchanged.
+        m_allocFnIdx = static_cast<uint32_t>(emittedFns.size()) + 0U;
+        m_freeFnIdx = static_cast<uint32_t>(emittedFns.size()) + 1U;
+        m_reallocFnIdx = static_cast<uint32_t>(emittedFns.size()) + 2U;
+        m_vecReserveFnIdx = static_cast<uint32_t>(emittedFns.size()) + 3U;
+
         // Build signatures & type indices.
         std::vector<WasmFuncSig> types;
         std::vector<uint32_t> fnTypeIndices;
-        fnTypeIndices.reserve(emittedFns.size());
+        fnTypeIndices.reserve(emittedFns.size() + 4U);
 
         auto internSig = [&](const WasmFuncSig& sig) -> uint32_t {
             for (uint32_t i = 0; i < types.size(); ++i) {
@@ -189,9 +195,19 @@ public:
             fnTypeIndices.push_back(internSig(sig));
         }
 
+        // Register runtime helper signatures:
+        // __stria_alloc(size: ptr, align: ptr) -> ptr
+        fnTypeIndices.push_back(internSig(WasmFuncSig{{ptrValType(), ptrValType()}, {ptrValType()}}));
+        // __stria_free(ptr: ptr) -> ()
+        fnTypeIndices.push_back(internSig(WasmFuncSig{{ptrValType()}, {}}));
+        // __stria_realloc(oldPtr: ptr, newSize: ptr, align: ptr) -> ptr
+        fnTypeIndices.push_back(internSig(WasmFuncSig{{ptrValType(), ptrValType(), ptrValType()}, {ptrValType()}}));
+        // __stria_vec_reserve(vecPtr: ptr, needCap: ptr, elemSize: ptr, elemAlign: ptr) -> ()
+        fnTypeIndices.push_back(internSig(WasmFuncSig{{ptrValType(), ptrValType(), ptrValType(), ptrValType()}, {}}));
+
         // Emit all function bodies.
         std::vector<std::vector<uint8_t>> bodies;
-        bodies.reserve(emittedFns.size());
+        bodies.reserve(emittedFns.size() + 4U);
         for (size_t fi : emittedFns) {
             std::vector<uint8_t> body;
             if (!emitFunctionBody(fi, body)) {
@@ -203,6 +219,20 @@ public:
         if (m_failed) {
             return std::unexpected(m_errorMsg);
         }
+
+        // Dynamic linear memory & shadow stack sizing:
+        // [0..1024) guard page, [1024..stackFloor) static data, [stackFloor..initialSp) stack (>= 64 KiB),
+        // [initialSp..memory.size*65536) upward-growing persistent heap (zero collision with downward stack).
+        const uint32_t stackFloor = alignUpU32(1024U + static_cast<uint32_t>(m_dataSeg.size()), 16U);
+        const uint32_t minBytes = stackFloor + 65536U;
+        const uint32_t pages = std::max<uint32_t>(2U, (minBytes + 65535U) / 65536U);
+        const uint32_t initialSp = pages * 65536U;
+
+        // Emit persistent linear-memory heap allocator and Vec reserve helpers.
+        bodies.push_back(emitAllocHelperBody());
+        bodies.push_back(emitFreeHelperBody(initialSp));
+        bodies.push_back(emitReallocHelperBody());
+        bodies.push_back(emitVecReserveHelperBody());
 
         // Assemble WebAssembly binary module (format version 1).
         std::vector<uint8_t> mod;
@@ -240,13 +270,6 @@ public:
             writeSection(mod, 3U, sec);
         }
 
-        // Dynamic linear memory & shadow stack sizing:
-        // [0..1024) guard page, [1024..stackFloor) static data, [stackFloor..initialSp) stack (>= 64 KiB).
-        const uint32_t stackFloor = alignUpU32(1024U + static_cast<uint32_t>(m_dataSeg.size()), 16U);
-        const uint32_t minBytes = stackFloor + 65536U;
-        const uint32_t pages = std::max<uint32_t>(2U, (minBytes + 65535U) / 65536U);
-        const uint32_t initialSp = pages * 65536U;
-
         // Section 5: Memory section (bit 2 = 0x04 enables Wasm 3.0 memory64).
         {
             std::vector<uint8_t> sec;
@@ -256,29 +279,31 @@ public:
             writeSection(mod, 5U, sec);
         }
 
-        // Section 6: Global section (global 0: mutable ptr $sp, global 1: immutable ptr $stack_floor).
+        // Section 6: Global section:
+        // global 0: mutable ptr $sp = initialSp
+        // global 1: immutable ptr $stack_floor = stackFloor
+        // global 2: mutable ptr $heap_ptr = initialSp
+        // global 3: mutable ptr $free_head = 0
         {
             std::vector<uint8_t> sec;
-            writeUleb128(sec, 2U);
-            sec.push_back(ptrValType());
-            sec.push_back(0x01U); // mutable
-            sec.push_back(m_isMemory64 ? 0x42U : 0x41U); // i64.const or i32.const
-            writeSleb128(sec,
-                         m_isMemory64 ? static_cast<int64_t>(initialSp)
-                                      : static_cast<int64_t>(static_cast<int32_t>(initialSp)));
-            sec.push_back(0x0BU); // end
-
-            sec.push_back(ptrValType());
-            sec.push_back(0x00U); // immutable
-            sec.push_back(m_isMemory64 ? 0x42U : 0x41U); // i64.const or i32.const
-            writeSleb128(sec,
-                         m_isMemory64 ? static_cast<int64_t>(stackFloor)
-                                      : static_cast<int64_t>(static_cast<int32_t>(stackFloor)));
-            sec.push_back(0x0BU); // end
+            writeUleb128(sec, 4U);
+            auto writePtrGlobal = [&](bool isMut, uint64_t initVal) {
+                sec.push_back(ptrValType());
+                sec.push_back(isMut ? 0x01U : 0x00U);
+                sec.push_back(m_isMemory64 ? 0x42U : 0x41U); // i64.const or i32.const
+                writeSleb128(sec,
+                             m_isMemory64 ? static_cast<int64_t>(initVal)
+                                          : static_cast<int64_t>(static_cast<int32_t>(static_cast<uint32_t>(initVal))));
+                sec.push_back(0x0BU); // end
+            };
+            writePtrGlobal(true, initialSp);
+            writePtrGlobal(false, stackFloor);
+            writePtrGlobal(true, initialSp);
+            writePtrGlobal(true, 0ULL);
             writeSection(mod, 6U, sec);
         }
 
-        // Section 7: Export section ("memory", "main", and all pub fn).
+        // Section 7: Export section ("memory", "main", all pub fn, and persistent heap allocator exports).
         {
             struct ExportItem
             {
@@ -300,6 +325,18 @@ public:
                         exports.push_back(ExportItem{name, 0x00U, m_wasmFnIndex[fi]});
                     }
                 }
+            }
+            if (!seenNames.contains("__stria_alloc")) {
+                seenNames.insert("__stria_alloc");
+                exports.push_back(ExportItem{"__stria_alloc", 0x00U, m_allocFnIdx});
+            }
+            if (!seenNames.contains("__stria_free")) {
+                seenNames.insert("__stria_free");
+                exports.push_back(ExportItem{"__stria_free", 0x00U, m_freeFnIdx});
+            }
+            if (!seenNames.contains("__stria_realloc")) {
+                seenNames.insert("__stria_realloc");
+                exports.push_back(ExportItem{"__stria_realloc", 0x00U, m_reallocFnIdx});
             }
 
             std::vector<uint8_t> sec;
@@ -345,6 +382,20 @@ private:
         SymId label = kInvalidSym;
         uint32_t breakDepth = 0;
         uint32_t continueDepth = 0;
+        size_t cleanupDepth = 0;
+        size_t tempDepth = 0;
+    };
+
+    struct CleanupItem
+    {
+        uint32_t localId = 0;
+        TypeId type = kUnitType;
+    };
+
+    struct TempDropItem
+    {
+        uint32_t ptrLocal = 0;
+        TypeId type = kUnitType;
     };
 
     const AstPool& m_ast;
@@ -356,6 +407,10 @@ private:
     std::vector<uint32_t> m_wasmFnIndex;
     std::vector<bool> m_fnHasSret;
     std::vector<uint8_t> m_dataSeg;
+    uint32_t m_allocFnIdx = 0;
+    uint32_t m_freeFnIdx = 0;
+    uint32_t m_reallocFnIdx = 0;
+    uint32_t m_vecReserveFnIdx = 0;
 
     // Per-function lowering state.
     std::vector<uint8_t> m_code;
@@ -367,13 +422,17 @@ private:
     std::unordered_set<uint32_t> m_addrTakenLocals; // locals passed by inout
     std::unordered_map<NodeId, uint32_t> m_exprMemOff; // temp aggregate expr -> offset from $fp
     uint32_t m_frameBytes = 0;
+    uint32_t m_maxFrameAlign = 16;
     uint32_t m_fpLocal = 0;
+    uint32_t m_savedSpLocal = 0;
     uint32_t m_retTmpLocal = 0;
     bool m_hasSret = false;
     bool m_curFnIsTailCall = false;
     TypeId m_curRetTy = kUnitType;
     uint32_t m_blockDepth = 0;
     std::vector<LoopDepthInfo> m_loops;
+    std::vector<CleanupItem> m_cleanups;
+    std::vector<TempDropItem> m_tempDrops;
 
     bool m_failed = false;
     std::string m_errorMsg;
@@ -501,7 +560,56 @@ private:
             return false;
         }
         const TypeKind k = m_sema.types.kindOf(u);
-        return k == TypeKind::Struct || k == TypeKind::Array || k == TypeKind::Tuple;
+        return k == TypeKind::Struct || k == TypeKind::Array || k == TypeKind::Tuple || k == TypeKind::Vec
+            || k == TypeKind::Table || k == TypeKind::TableRow || k == TypeKind::ViewSlice || k == TypeKind::Str
+            || k == TypeKind::Option || k == TypeKind::Id;
+    }
+
+    bool needsDrop(TypeId ty) const
+    {
+        return m_sema.types.needsDrop(ty);
+    }
+
+    uint32_t tableRowColOffset(TypeId rowTy, size_t colIdx) const
+    {
+        const TypeId u = unwrapDistinct(rowTy);
+        const TypeId tblTy = m_sema.types.tableRowTarget(u);
+        const auto& ti = m_sema.types.tableInfo(tblTy);
+        uint32_t off = 0U;
+        for (size_t i = 0; i < colIdx && i < ti.cols.size(); ++i) {
+            const uint32_t al = memTypeAlign(ti.cols[i].type);
+            off = alignUpU32(off, al) + memTypeSize(ti.cols[i].type);
+        }
+        if (colIdx < ti.cols.size()) {
+            off = alignUpU32(off, memTypeAlign(ti.cols[colIdx].type));
+        }
+        return off;
+    }
+
+    uint32_t optionPayloadOffset(TypeId optTy) const
+    {
+        const TypeId u = unwrapDistinct(optTy);
+        const TypeId inner = m_sema.types.optionInfo(u).inner;
+        return alignUpU32(1U, memTypeAlign(inner));
+    }
+
+    TypeId sliceElemType(TypeId ty) const
+    {
+        const TypeId u = unwrapDistinct(ty);
+        const TypeKind k = m_sema.types.kindOf(u);
+        if (k == TypeKind::Str) {
+            return kU8Type;
+        }
+        if (k == TypeKind::ViewSlice) {
+            return m_sema.types.viewSliceInfo(u).elem;
+        }
+        if (k == TypeKind::Array) {
+            return m_sema.types.arrayInfo(u).elem;
+        }
+        if (k == TypeKind::Vec) {
+            return m_sema.types.vecInfo(u).elem;
+        }
+        return kErrorType;
     }
 
     uint8_t wasmValType(TypeId ty) const
@@ -628,10 +736,38 @@ private:
         case TypeKind::I64:
         case TypeKind::U64:
         case TypeKind::F64:
+        case TypeKind::Id:
             return 8U;
+        case TypeKind::ViewSlice:
+        case TypeKind::Str:
+            return 2U * ptrSize();
+        case TypeKind::Vec:
+            return 3U * ptrSize();
+        case TypeKind::Table: {
+            const auto& ti = m_sema.types.tableInfo(u);
+            return (9U + static_cast<uint32_t>(ti.cols.size())) * ptrSize();
+        }
+        case TypeKind::TableRow: {
+            const TypeId tblTy = m_sema.types.tableRowTarget(u);
+            const auto& ti = m_sema.types.tableInfo(tblTy);
+            uint32_t off = 0U;
+            uint32_t maxAl = 1U;
+            for (const auto& col : ti.cols) {
+                const uint32_t al = memTypeAlign(col.type);
+                maxAl = std::max(maxAl, al);
+                off = alignUpU32(off, al) + memTypeSize(col.type);
+            }
+            return std::max<uint32_t>(alignUpU32(off, maxAl), 1U);
+        }
+        case TypeKind::Option: {
+            const TypeId inner = m_sema.types.optionInfo(u).inner;
+            const uint32_t al = std::max<uint32_t>(1U, memTypeAlign(inner));
+            const uint32_t poff = alignUpU32(1U, al);
+            return alignUpU32(poff + memTypeSize(inner), al);
+        }
         case TypeKind::Array: {
             const auto& ai = m_sema.types.arrayInfo(u);
-            return static_cast<uint32_t>(ai.length) * memTypeSize(ai.elem);
+            return std::max<uint32_t>(static_cast<uint32_t>(ai.length) * memTypeSize(ai.elem), 1U);
         }
         case TypeKind::Struct:
             return computeStructLayout(u).size;
@@ -670,11 +806,30 @@ private:
         case TypeKind::USize:
         case TypeKind::CPtr:
         case TypeKind::CStr:
+        case TypeKind::ViewSlice:
+        case TypeKind::Str:
+        case TypeKind::Vec:
+        case TypeKind::Table:
             return ptrSize();
+        case TypeKind::Id:
+            return 4U;
         case TypeKind::I64:
         case TypeKind::U64:
         case TypeKind::F64:
             return 8U;
+        case TypeKind::TableRow: {
+            const TypeId tblTy = m_sema.types.tableRowTarget(u);
+            const auto& ti = m_sema.types.tableInfo(tblTy);
+            uint32_t maxAl = 1U;
+            for (const auto& col : ti.cols) {
+                maxAl = std::max(maxAl, memTypeAlign(col.type));
+            }
+            return maxAl;
+        }
+        case TypeKind::Option: {
+            const TypeId inner = m_sema.types.optionInfo(u).inner;
+            return std::max<uint32_t>(1U, memTypeAlign(inner));
+        }
         case TypeKind::Array:
             return memTypeAlign(m_sema.types.arrayInfo(u).elem);
         case TypeKind::Struct:
@@ -702,6 +857,9 @@ private:
     uint32_t allocFrameSlot(uint32_t size, uint32_t align)
     {
         const uint32_t al = std::max<uint32_t>(align, 4U);
+        if (al > m_maxFrameAlign) {
+            m_maxFrameAlign = al;
+        }
         const uint32_t off = alignUpU32(m_frameBytes, al);
         m_frameBytes = off + std::max<uint32_t>(size, 4U);
         return off;
@@ -775,6 +933,16 @@ private:
         writeUleb128(m_code, offset);
     }
 
+    uint64_t ptrMaxVal() const
+    {
+        return m_isMemory64 ? 0xFFFFFFFFFFFFFFFFULL : 0xFFFFFFFFULL;
+    }
+
+    uint64_t ptrHalfMaxVal() const
+    {
+        return m_isMemory64 ? 0x7FFFFFFFFFFFFFFFULL : 0x7FFFFFFFULL;
+    }
+
     void ptrConst(uint64_t v)
     {
         if (m_isMemory64) {
@@ -799,9 +967,54 @@ private:
         op(m_isMemory64 ? 0x7EU : 0x6CU);
     }
 
+    void ptrDivU()
+    {
+        op(m_isMemory64 ? 0x80U : 0x6EU);
+    }
+
+    void ptrAnd()
+    {
+        op(m_isMemory64 ? 0x83U : 0x71U);
+    }
+
+    void ptrXor()
+    {
+        op(m_isMemory64 ? 0x85U : 0x73U);
+    }
+
+    void ptrShl()
+    {
+        op(m_isMemory64 ? 0x86U : 0x74U);
+    }
+
+    void ptrShrU()
+    {
+        op(m_isMemory64 ? 0x88U : 0x76U);
+    }
+
+    void ptrEqz()
+    {
+        op(m_isMemory64 ? 0x50U : 0x45U);
+    }
+
+    void ptrEq()
+    {
+        op(m_isMemory64 ? 0x51U : 0x46U);
+    }
+
+    void ptrNe()
+    {
+        op(m_isMemory64 ? 0x52U : 0x47U);
+    }
+
     void ptrLtU()
     {
         op(m_isMemory64 ? 0x54U : 0x49U);
+    }
+
+    void ptrLeU()
+    {
+        op(m_isMemory64 ? 0x58U : 0x4DU);
     }
 
     void ptrGeU()
@@ -812,6 +1025,847 @@ private:
     void ptrGtU()
     {
         op(m_isMemory64 ? 0x56U : 0x4BU);
+    }
+
+    void ptrLoad(uint32_t offset = 0U)
+    {
+        if (m_isMemory64) {
+            memOp(0x29U, 3U, offset);
+        } else {
+            memOp(0x28U, 2U, offset);
+        }
+    }
+
+    void ptrStore(uint32_t offset = 0U)
+    {
+        if (m_isMemory64) {
+            memOp(0x37U, 3U, offset);
+        } else {
+            memOp(0x36U, 2U, offset);
+        }
+    }
+
+    void emitMemSize()
+    {
+        op(0x3FU);
+        op(0x00U);
+    }
+
+    void emitMemGrow()
+    {
+        op(0x40U);
+        op(0x00U);
+    }
+
+    void emitMemCopyOp()
+    {
+        op(0xFCU);
+        writeUleb128(m_code, 10U);
+        op(0x00U);
+        op(0x00U);
+    }
+
+    void emitMemFillOp()
+    {
+        op(0xFCU);
+        writeUleb128(m_code, 11U);
+        op(0x00U);
+    }
+
+    void emitCheckedMulPtrConst(uint32_t valLocal, uint32_t scale)
+    {
+        if (scale == 0U) {
+            ptrConst(0U);
+            return;
+        }
+        if (scale == 1U) {
+            localGet(valLocal);
+            return;
+        }
+        localGet(valLocal);
+        ptrConst(ptrMaxVal() / static_cast<uint64_t>(scale));
+        ptrGtU();
+        op(0x04U);
+        op(kBlockVoid);
+        op(0x00U); // unreachable
+        op(0x0BU);
+        localGet(valLocal);
+        ptrConst(scale);
+        ptrMul();
+    }
+
+    std::vector<uint8_t> encodeCurrentBody() const
+    {
+        std::vector<uint8_t> outBody;
+        struct LocalGroup
+        {
+            uint32_t count = 0;
+            uint8_t type = 0;
+        };
+        std::vector<LocalGroup> groups;
+        for (uint8_t vt : m_extraLocalTypes) {
+            if (!groups.empty() && groups.back().type == vt) {
+                ++groups.back().count;
+            } else {
+                groups.push_back(LocalGroup{1U, vt});
+            }
+        }
+        writeUleb128(outBody, groups.size());
+        for (const auto& g : groups) {
+            writeUleb128(outBody, g.count);
+            outBody.push_back(g.type);
+        }
+        outBody.insert(outBody.end(), m_code.begin(), m_code.end());
+        return outBody;
+    }
+
+    // ---- Persistent linear-memory heap allocator & Vec reserve helper emitters ----
+    // Header at [userPtr - 16]: size (ptr at -16), nextFree (ptr at -8).
+    // Globals: 2 = $heap_ptr, 3 = $free_head.
+    std::vector<uint8_t> emitAllocHelperBody()
+    {
+        m_code.clear();
+        m_extraLocalTypes.clear();
+        m_numParams = 2U;
+        const uint8_t pvt = ptrValType();
+        const uint32_t pSize = 0U;
+        const uint32_t pAlign = 1U;
+        const uint32_t lReqSize = allocLocal(pvt);
+        const uint32_t lEffAlign = allocLocal(pvt);
+        const uint32_t lMask = allocLocal(pvt);
+        const uint32_t lPrev = allocLocal(pvt);
+        const uint32_t lCurr = allocLocal(pvt);
+        const uint32_t lBlkSize = allocLocal(pvt);
+        const uint32_t lRemPtr = allocLocal(pvt);
+        const uint32_t lUserPtr = allocLocal(pvt);
+        const uint32_t lEndPtr = allocLocal(pvt);
+        const uint32_t lNeedPages = allocLocal(pvt);
+        const uint32_t lCurPages = allocLocal(pvt);
+
+        // reqSize = alignUp(max(size, 16), 16) with overflow trap.
+        localGet(pSize);
+        ptrConst(16U);
+        ptrLtU();
+        op(0x04U);
+        op(pvt);
+        ptrConst(16U);
+        op(0x05U);
+        localGet(pSize);
+        ptrConst(15U);
+        ptrAdd();
+        localTee(lReqSize);
+        localGet(pSize);
+        ptrLtU();
+        op(0x04U);
+        op(kBlockVoid);
+        op(0x00U); // unreachable
+        op(0x0BU);
+        localGet(lReqSize);
+        ptrConst(~15ULL);
+        ptrAnd();
+        op(0x0BU);
+        localSet(lReqSize);
+
+        // effAlign = next power of 2 >= max(align, 16).
+        ptrConst(16U);
+        localSet(lEffAlign);
+        op(0x02U);
+        op(kBlockVoid);
+        op(0x03U);
+        op(kBlockVoid);
+        localGet(lEffAlign);
+        localGet(pAlign);
+        ptrGeU();
+        opUleb(0x0DU, 1U);
+        localGet(lEffAlign);
+        ptrConst(ptrHalfMaxVal());
+        ptrGtU();
+        op(0x04U);
+        op(kBlockVoid);
+        op(0x00U);
+        op(0x0BU);
+        localGet(lEffAlign);
+        ptrConst(1U);
+        ptrShl();
+        localSet(lEffAlign);
+        opUleb(0x0CU, 0U);
+        op(0x0BU);
+        op(0x0BU);
+
+        localGet(lEffAlign);
+        ptrConst(1U);
+        ptrSub();
+        localSet(lMask);
+
+        // First-fit search in address-sorted coalescing free list ($free_head).
+        ptrConst(0U);
+        localSet(lPrev);
+        globalGet(3U);
+        localSet(lCurr);
+        op(0x02U);
+        op(kBlockVoid);
+        op(0x03U);
+        op(kBlockVoid);
+        localGet(lCurr);
+        ptrEqz();
+        opUleb(0x0DU, 1U);
+
+        localGet(lCurr);
+        ptrConst(16U);
+        ptrSub();
+        ptrLoad(0U);
+        localTee(lBlkSize);
+        localGet(lReqSize);
+        ptrGeU();
+        localGet(lCurr);
+        localGet(lMask);
+        ptrAnd();
+        ptrEqz();
+        op(0x71U); // i32.and
+        op(0x04U);
+        op(kBlockVoid);
+        // Fit found: split if blkSize - reqSize >= 32.
+        localGet(lBlkSize);
+        localGet(lReqSize);
+        ptrSub();
+        ptrConst(32U);
+        ptrGeU();
+        op(0x04U);
+        op(kBlockVoid);
+        // remPtr = curr + reqSize + 16
+        localGet(lCurr);
+        localGet(lReqSize);
+        ptrAdd();
+        ptrConst(16U);
+        ptrAdd();
+        localSet(lRemPtr);
+        // store(remPtr - 16, blkSize - reqSize - 16)
+        localGet(lRemPtr);
+        ptrConst(16U);
+        ptrSub();
+        localGet(lBlkSize);
+        localGet(lReqSize);
+        ptrSub();
+        ptrConst(16U);
+        ptrSub();
+        ptrStore(0U);
+        // store(remPtr - 8, load(curr - 8))
+        localGet(lRemPtr);
+        ptrConst(8U);
+        ptrSub();
+        localGet(lCurr);
+        ptrConst(8U);
+        ptrSub();
+        ptrLoad(0U);
+        ptrStore(0U);
+        // store(curr - 16, reqSize)
+        localGet(lCurr);
+        ptrConst(16U);
+        ptrSub();
+        localGet(lReqSize);
+        ptrStore(0U);
+        // Replace curr with remPtr in free list.
+        localGet(lPrev);
+        ptrEqz();
+        op(0x04U);
+        op(kBlockVoid);
+        localGet(lRemPtr);
+        globalSet(3U);
+        op(0x05U);
+        localGet(lPrev);
+        ptrConst(8U);
+        ptrSub();
+        localGet(lRemPtr);
+        ptrStore(0U);
+        op(0x0BU);
+        op(0x05U);
+        // Unlink curr cleanly without splitting.
+        localGet(lPrev);
+        ptrEqz();
+        op(0x04U);
+        op(kBlockVoid);
+        localGet(lCurr);
+        ptrConst(8U);
+        ptrSub();
+        ptrLoad(0U);
+        globalSet(3U);
+        op(0x05U);
+        localGet(lPrev);
+        ptrConst(8U);
+        ptrSub();
+        localGet(lCurr);
+        ptrConst(8U);
+        ptrSub();
+        ptrLoad(0U);
+        ptrStore(0U);
+        op(0x0BU);
+        op(0x0BU);
+        // Clear next link on allocated block and return curr.
+        localGet(lCurr);
+        ptrConst(8U);
+        ptrSub();
+        ptrConst(0U);
+        ptrStore(0U);
+        localGet(lCurr);
+        op(0x0FU); // return
+        op(0x0BU);
+
+        localGet(lCurr);
+        localSet(lPrev);
+        localGet(lCurr);
+        ptrConst(8U);
+        ptrSub();
+        ptrLoad(0U);
+        localSet(lCurr);
+        opUleb(0x0CU, 0U);
+        op(0x0BU);
+        op(0x0BU);
+
+        // Bump allocate from $heap_ptr (global 2) and grow linear memory on demand.
+        globalGet(2U);
+        ptrConst(16U);
+        ptrAdd();
+        localTee(lUserPtr); // holds hdrPlus
+        globalGet(2U);
+        ptrLtU();
+        op(0x04U);
+        op(kBlockVoid);
+        op(0x00U);
+        op(0x0BU);
+
+        localGet(lUserPtr);
+        localGet(lMask);
+        ptrAdd();
+        localTee(lEndPtr); // holds alignedPre
+        localGet(lUserPtr);
+        ptrLtU();
+        op(0x04U);
+        op(kBlockVoid);
+        op(0x00U);
+        op(0x0BU);
+
+        localGet(lEndPtr);
+        localGet(lMask);
+        ptrConst(ptrMaxVal());
+        ptrXor();
+        ptrAnd();
+        localSet(lUserPtr);
+
+        localGet(lUserPtr);
+        localGet(lReqSize);
+        ptrAdd();
+        localTee(lEndPtr);
+        localGet(lUserPtr);
+        ptrLtU();
+        op(0x04U);
+        op(kBlockVoid);
+        op(0x00U);
+        op(0x0BU);
+
+        // needPages = ((endPtr - 1) >> 16) + 1
+        localGet(lEndPtr);
+        ptrConst(1U);
+        ptrSub();
+        ptrConst(16U);
+        ptrShrU();
+        ptrConst(1U);
+        ptrAdd();
+        localSet(lNeedPages);
+
+        emitMemSize();
+        localTee(lCurPages);
+        localGet(lNeedPages);
+        ptrLtU();
+        op(0x04U);
+        op(kBlockVoid);
+        localGet(lNeedPages);
+        localGet(lCurPages);
+        ptrSub();
+        emitMemGrow();
+        ptrConst(ptrMaxVal());
+        ptrEq();
+        op(0x04U);
+        op(kBlockVoid);
+        op(0x00U); // OOM trap
+        op(0x0BU);
+        op(0x0BU);
+
+        localGet(lUserPtr);
+        ptrConst(16U);
+        ptrSub();
+        localGet(lReqSize);
+        ptrStore(0U);
+        localGet(lUserPtr);
+        ptrConst(8U);
+        ptrSub();
+        ptrConst(0U);
+        ptrStore(0U);
+        localGet(lEndPtr);
+        globalSet(2U);
+        localGet(lUserPtr);
+        op(0x0BU);
+        return encodeCurrentBody();
+    }
+
+    std::vector<uint8_t> emitFreeHelperBody(uint32_t initialSp)
+    {
+        m_code.clear();
+        m_extraLocalTypes.clear();
+        m_numParams = 1U;
+        const uint8_t pvt = ptrValType();
+        const uint32_t pPtr = 0U;
+        const uint32_t lPrev = allocLocal(pvt);
+        const uint32_t lCurr = allocLocal(pvt);
+        const uint32_t lPSize = allocLocal(pvt);
+        const uint32_t lPrevSize = allocLocal(pvt);
+
+        localGet(pPtr);
+        ptrEqz();
+        op(0x04U);
+        op(kBlockVoid);
+        op(0x0FU); // return on null
+        op(0x0BU);
+
+        // Validate pPtr >= initialSp + 16, 16-byte aligned, and pPtr < $heap_ptr.
+        localGet(pPtr);
+        ptrConst(static_cast<uint64_t>(initialSp) + 16ULL);
+        ptrLtU();
+        localGet(pPtr);
+        ptrConst(15U);
+        ptrAnd();
+        ptrEqz();
+        op(0x45U); // (pPtr & 15) != 0
+        op(0x72U); // i32.or
+        localGet(pPtr);
+        globalGet(2U); // $heap_ptr
+        ptrGeU();
+        op(0x72U); // i32.or
+        op(0x04U);
+        op(kBlockVoid);
+        op(0x00U); // unreachable
+        op(0x0BU);
+
+        // Validate header block size: pSize >= 16, 16-byte aligned, and pSize <= ($heap_ptr - pPtr).
+        localGet(pPtr);
+        ptrConst(16U);
+        ptrSub();
+        ptrLoad(0U);
+        localTee(lPSize);
+        ptrConst(16U);
+        ptrLtU();
+        localGet(lPSize);
+        ptrConst(15U);
+        ptrAnd();
+        ptrEqz();
+        op(0x45U); // (lPSize & 15) != 0
+        op(0x72U); // i32.or
+        localGet(lPSize);
+        globalGet(2U);
+        localGet(pPtr);
+        ptrSub();
+        ptrGtU();
+        op(0x72U);
+        op(0x04U);
+        op(kBlockVoid);
+        op(0x00U); // unreachable
+        op(0x0BU);
+
+        ptrConst(0U);
+        localSet(lPrev);
+        globalGet(3U);
+        localSet(lCurr);
+        op(0x02U);
+        op(kBlockVoid);
+        op(0x03U);
+        op(kBlockVoid);
+        localGet(lCurr);
+        ptrEqz();
+        opUleb(0x0DU, 1U);
+        localGet(lCurr);
+        localGet(pPtr);
+        ptrGeU();
+        opUleb(0x0DU, 1U);
+        localGet(lCurr);
+        localSet(lPrev);
+        localGet(lCurr);
+        ptrConst(8U);
+        ptrSub();
+        ptrLoad(0U);
+        localSet(lCurr);
+        opUleb(0x0CU, 0U);
+        op(0x0BU);
+        op(0x0BU);
+
+        // Trap on exact duplicate free (curr == pPtr).
+        localGet(lCurr);
+        localGet(pPtr);
+        ptrEq();
+        op(0x04U);
+        op(kBlockVoid);
+        op(0x00U); // unreachable
+        op(0x0BU);
+
+        // Trap on overlap with prev (catches double-free after backward coalescing):
+        // overlap iff (pPtr - prev) < 16 || ((pPtr - prev) - 16) < load(prev - 16).
+        localGet(lPrev);
+        ptrEqz();
+        op(0x45U);
+        op(0x04U);
+        op(kBlockVoid);
+        localGet(pPtr);
+        localGet(lPrev);
+        ptrSub();
+        localTee(lPrevSize); // temporarily holds delta = pPtr - prev
+        ptrConst(16U);
+        ptrLtU();
+        op(0x04U);
+        op(kBlockVoid);
+        op(0x00U);
+        op(0x0BU);
+        localGet(lPrevSize);
+        ptrConst(16U);
+        ptrSub();
+        localGet(lPrev);
+        ptrConst(16U);
+        ptrSub();
+        ptrLoad(0U);
+        ptrLtU();
+        op(0x04U);
+        op(kBlockVoid);
+        op(0x00U);
+        op(0x0BU);
+        op(0x0BU);
+
+        // Trap on overlap with curr:
+        // overlap iff (curr - pPtr) < 16 || ((curr - pPtr) - 16) < pSize.
+        localGet(lCurr);
+        ptrEqz();
+        op(0x45U);
+        op(0x04U);
+        op(kBlockVoid);
+        localGet(lCurr);
+        localGet(pPtr);
+        ptrSub();
+        localTee(lPrevSize); // temporarily holds delta = curr - pPtr
+        ptrConst(16U);
+        ptrLtU();
+        op(0x04U);
+        op(kBlockVoid);
+        op(0x00U);
+        op(0x0BU);
+        localGet(lPrevSize);
+        ptrConst(16U);
+        ptrSub();
+        localGet(lPSize);
+        ptrLtU();
+        op(0x04U);
+        op(kBlockVoid);
+        op(0x00U);
+        op(0x0BU);
+        op(0x0BU);
+
+        // Insert p between prev and curr.
+        localGet(pPtr);
+        ptrConst(8U);
+        ptrSub();
+        localGet(lCurr);
+        ptrStore(0U);
+
+        localGet(lPrev);
+        ptrEqz();
+        op(0x04U);
+        op(kBlockVoid);
+        localGet(pPtr);
+        globalSet(3U);
+        op(0x05U);
+        localGet(lPrev);
+        ptrConst(8U);
+        ptrSub();
+        localGet(pPtr);
+        ptrStore(0U);
+        op(0x0BU);
+
+        // Forward coalesce with curr if adjacent.
+
+        localGet(lCurr);
+        ptrEqz();
+        op(0x45U); // i32.eqz
+        op(0x04U);
+        op(kBlockVoid);
+        localGet(pPtr);
+        localGet(lPSize);
+        ptrAdd();
+        ptrConst(16U);
+        ptrAdd();
+        localGet(lCurr);
+        ptrEq();
+        op(0x04U);
+        op(kBlockVoid);
+        localGet(lPSize);
+        ptrConst(16U);
+        ptrAdd();
+        localGet(lCurr);
+        ptrConst(16U);
+        ptrSub();
+        ptrLoad(0U);
+        ptrAdd();
+        localSet(lPSize);
+        localGet(pPtr);
+        ptrConst(16U);
+        ptrSub();
+        localGet(lPSize);
+        ptrStore(0U);
+        localGet(pPtr);
+        ptrConst(8U);
+        ptrSub();
+        localGet(lCurr);
+        ptrConst(8U);
+        ptrSub();
+        ptrLoad(0U);
+        ptrStore(0U);
+        op(0x0BU);
+        op(0x0BU);
+
+        // Backward coalesce with prev if adjacent.
+        localGet(lPrev);
+        ptrEqz();
+        op(0x45U);
+        op(0x04U);
+        op(kBlockVoid);
+        localGet(lPrev);
+        ptrConst(16U);
+        ptrSub();
+        ptrLoad(0U);
+        localSet(lPrevSize);
+        localGet(lPrev);
+        localGet(lPrevSize);
+        ptrAdd();
+        ptrConst(16U);
+        ptrAdd();
+        localGet(pPtr);
+        ptrEq();
+        op(0x04U);
+        op(kBlockVoid);
+        localGet(lPrev);
+        ptrConst(16U);
+        ptrSub();
+        localGet(lPrevSize);
+        ptrConst(16U);
+        ptrAdd();
+        localGet(lPSize);
+        ptrAdd();
+        ptrStore(0U);
+        localGet(lPrev);
+        ptrConst(8U);
+        ptrSub();
+        localGet(pPtr);
+        ptrConst(8U);
+        ptrSub();
+        ptrLoad(0U);
+        ptrStore(0U);
+        op(0x0BU);
+        op(0x0BU);
+
+        op(0x0BU);
+        return encodeCurrentBody();
+    }
+
+    std::vector<uint8_t> emitReallocHelperBody()
+    {
+        m_code.clear();
+        m_extraLocalTypes.clear();
+        m_numParams = 3U;
+        const uint8_t pvt = ptrValType();
+        const uint32_t pOld = 0U;
+        const uint32_t pNewSize = 1U;
+        const uint32_t pAlign = 2U;
+        const uint32_t lOldSize = allocLocal(pvt);
+        const uint32_t lEffAlign = allocLocal(pvt);
+        const uint32_t lNewPtr = allocLocal(pvt);
+        const uint32_t lCopyLen = allocLocal(pvt);
+
+        localGet(pOld);
+        ptrEqz();
+        op(0x04U);
+        op(kBlockVoid);
+        localGet(pNewSize);
+        localGet(pAlign);
+        opUleb(0x10U, m_allocFnIdx);
+        op(0x0FU);
+        op(0x0BU);
+
+        localGet(pOld);
+        ptrConst(16U);
+        ptrSub();
+        ptrLoad(0U);
+        localSet(lOldSize);
+
+        ptrConst(16U);
+        localSet(lEffAlign);
+        op(0x02U);
+        op(kBlockVoid);
+        op(0x03U);
+        op(kBlockVoid);
+        localGet(lEffAlign);
+        localGet(pAlign);
+        ptrGeU();
+        opUleb(0x0DU, 1U);
+        localGet(lEffAlign);
+        ptrConst(ptrHalfMaxVal());
+        ptrGtU();
+        op(0x04U);
+        op(kBlockVoid);
+        op(0x00U);
+        op(0x0BU);
+        localGet(lEffAlign);
+        ptrConst(1U);
+        ptrShl();
+        localSet(lEffAlign);
+        opUleb(0x0CU, 0U);
+        op(0x0BU);
+        op(0x0BU);
+
+        localGet(pNewSize);
+        localGet(lOldSize);
+        ptrLeU();
+        localGet(pOld);
+        localGet(lEffAlign);
+        ptrConst(1U);
+        ptrSub();
+        ptrAnd();
+        ptrEqz();
+        op(0x71U); // i32.and
+        op(0x04U);
+        op(kBlockVoid);
+        localGet(pOld);
+        op(0x0FU);
+        op(0x0BU);
+
+        localGet(pNewSize);
+        localGet(pAlign);
+        opUleb(0x10U, m_allocFnIdx);
+        localSet(lNewPtr);
+
+        localGet(lOldSize);
+        localGet(pNewSize);
+        ptrLtU();
+        op(0x04U);
+        op(pvt);
+        localGet(lOldSize);
+        op(0x05U);
+        localGet(pNewSize);
+        op(0x0BU);
+        localTee(lCopyLen);
+        ptrEqz();
+        op(0x45U);
+        op(0x04U);
+        op(kBlockVoid);
+        localGet(lNewPtr);
+        localGet(pOld);
+        localGet(lCopyLen);
+        emitMemCopyOp();
+        op(0x0BU);
+
+        localGet(pOld);
+        opUleb(0x10U, m_freeFnIdx);
+        localGet(lNewPtr);
+        op(0x0BU);
+        return encodeCurrentBody();
+    }
+
+    std::vector<uint8_t> emitVecReserveHelperBody()
+    {
+        m_code.clear();
+        m_extraLocalTypes.clear();
+        m_numParams = 4U;
+        const uint8_t pvt = ptrValType();
+        const uint32_t pVec = 0U;
+        const uint32_t pNeed = 1U;
+        const uint32_t pElemSz = 2U;
+        const uint32_t pElemAl = 3U;
+        const uint32_t lCap = allocLocal(pvt);
+        const uint32_t lNewCap = allocLocal(pvt);
+        const uint32_t lBytes = allocLocal(pvt);
+        const uint32_t lNewData = allocLocal(pvt);
+
+        localGet(pVec);
+        ptrLoad(2U * ptrSize());
+        localTee(lCap);
+        localGet(pNeed);
+        ptrGeU();
+        op(0x04U);
+        op(kBlockVoid);
+        op(0x0FU);
+        op(0x0BU);
+
+        localGet(lCap);
+        ptrConst(ptrHalfMaxVal());
+        ptrGtU();
+        op(0x04U);
+        op(pvt);
+        localGet(pNeed);
+        op(0x05U);
+        localGet(lCap);
+        ptrConst(1U);
+        ptrShl();
+        op(0x0BU);
+        localSet(lNewCap);
+
+        localGet(lNewCap);
+        localGet(pNeed);
+        ptrLtU();
+        op(0x04U);
+        op(kBlockVoid);
+        localGet(pNeed);
+        localSet(lNewCap);
+        op(0x0BU);
+
+        localGet(lNewCap);
+        ptrConst(4U);
+        ptrLtU();
+        op(0x04U);
+        op(kBlockVoid);
+        ptrConst(4U);
+        localSet(lNewCap);
+        op(0x0BU);
+
+        // Checked bytes = newCap * elemSz
+        localGet(pElemSz);
+        ptrEqz();
+        op(0x04U);
+        op(pvt);
+        ptrConst(0U);
+        op(0x05U);
+        localGet(lNewCap);
+        ptrConst(ptrMaxVal());
+        localGet(pElemSz);
+        ptrDivU();
+        ptrGtU();
+        op(0x04U);
+        op(kBlockVoid);
+        op(0x00U);
+        op(0x0BU);
+        localGet(lNewCap);
+        localGet(pElemSz);
+        ptrMul();
+        op(0x0BU);
+        localSet(lBytes);
+
+        localGet(pVec);
+        ptrLoad(0U);
+        localGet(lBytes);
+        localGet(pElemAl);
+        opUleb(0x10U, m_reallocFnIdx);
+        localSet(lNewData);
+
+        localGet(pVec);
+        localGet(lNewData);
+        ptrStore(0U);
+        localGet(pVec);
+        localGet(lNewCap);
+        ptrStore(2U * ptrSize());
+        op(0x0BU);
+        return encodeCurrentBody();
     }
 
     void opSimd(uint32_t subOp)
@@ -991,6 +2045,11 @@ private:
         op(0x00U); // memory 0
     }
 
+    bool isOwnedParam(const FnParamInfo& p) const
+    {
+        return needsDrop(p.type) && p.mode != ParamMode::Inout && p.mode != ParamMode::InBorrow;
+    }
+
     void collectBodyDecls(NodeId id)
     {
         if (id == kInvalidNode || id >= m_ast.kinds.size()) {
@@ -1018,15 +2077,72 @@ private:
             const TypeId ty = unwrapDistinct(m_sema.nodeTypes[id]);
             m_exprMemOff[id] = allocFrameSlot(memTypeSize(ty), memTypeAlign(ty));
         }
+        if (k == NodeKind::Block) {
+            const TypeId ty = unwrapDistinct(m_sema.nodeTypes[id]);
+            if (isAggregate(ty) && needsDrop(ty)) {
+                m_exprMemOff[id] = allocFrameSlot(memTypeSize(ty), memTypeAlign(ty));
+            }
+        }
+        if (k == NodeKind::MoveExpr) {
+            const TypeId ty = unwrapDistinct(m_sema.nodeTypes[id]);
+            if (isAggregate(ty) && needsDrop(ty)) {
+                m_exprMemOff[id] = allocFrameSlot(memTypeSize(ty), memTypeAlign(ty));
+            }
+        }
+        if (k == NodeKind::CoalesceExpr) {
+            const TypeId ty = unwrapDistinct(m_sema.nodeTypes[id]);
+            if (isAggregate(ty)) {
+                m_exprMemOff[id] = allocFrameSlot(memTypeSize(ty), memTypeAlign(ty));
+            }
+            collectBodyDecls(m_ast.a[id]);
+            collectBodyDecls(m_ast.b[id]);
+            return;
+        }
+        if (k == NodeKind::AssignStmt) {
+            const NodeId lhs = m_ast.a[id];
+            if (lhs != kInvalidNode) {
+                const TypeId lhsTy = unwrapDistinct(m_sema.nodeTypes[lhs]);
+                if (isAggregate(lhsTy) && needsDrop(lhsTy)) {
+                    m_exprMemOff[id] = allocFrameSlot(memTypeSize(lhsTy), memTypeAlign(lhsTy));
+                }
+            }
+        }
+        if (k == NodeKind::FieldExpr) {
+            const TargetKind ftk = m_sema.nodeTargetKinds[id];
+            if (ftk == TargetKind::TableColField || ftk == TargetKind::OptionNone || ftk == TargetKind::IdNull) {
+                const TypeId ty = unwrapDistinct(m_sema.nodeTypes[id]);
+                m_exprMemOff[id] = allocFrameSlot(memTypeSize(ty), memTypeAlign(ty));
+            }
+        }
+        if (k == NodeKind::DotVariantExpr) {
+            const TargetKind dtk = m_sema.nodeTargetKinds[id];
+            if (dtk == TargetKind::OptionNone || dtk == TargetKind::IdNull) {
+                const TypeId ty = unwrapDistinct(m_sema.nodeTypes[id]);
+                m_exprMemOff[id] = allocFrameSlot(memTypeSize(ty), memTypeAlign(ty));
+            }
+        }
         if (k == NodeKind::CallExpr) {
             const TypeId ty = unwrapDistinct(m_sema.nodeTypes[id]);
             if (isAggregate(ty)) {
                 m_exprMemOff[id] = allocFrameSlot(memTypeSize(ty), memTypeAlign(ty));
             }
+            const TargetKind ctk = m_sema.nodeTargetKinds[id];
+            const uint32_t ctgt = m_sema.nodeTargets[id];
             collectBodyDecls(m_ast.c[id]);
             for (uint32_t i = 0; i < m_ast.b[id]; ++i) {
                 const NodeId argNode = m_ast.listPool[m_ast.a[id] + i];
                 const NodeId argExpr = m_ast.a[argNode];
+                if (ctk == TargetKind::Fn && ctgt < m_sema.fns.size() && i < m_sema.fns[ctgt].params.size()
+                    && isOwnedParam(m_sema.fns[ctgt].params[i])) {
+                    const TypeId pty = unwrapDistinct(m_sema.fns[ctgt].params[i].type);
+                    m_exprMemOff[argNode] = allocFrameSlot(memTypeSize(pty), memTypeAlign(pty));
+                } else if ((ctk == TargetKind::TableInsert || ctk == TargetKind::TablePush) && i == 1U
+                           && argExpr != kInvalidNode) {
+                    const TypeId rty = unwrapDistinct(m_sema.nodeTypes[argExpr]);
+                    if (isAggregate(rty) && needsDrop(rty)) {
+                        m_exprMemOff[argNode] = allocFrameSlot(memTypeSize(rty), memTypeAlign(rty));
+                    }
+                }
                 collectBodyDecls(argExpr);
             }
             return;
@@ -1127,6 +2243,7 @@ private:
         case NodeKind::VarStmt:
         case NodeKind::AssignStmt:
         case NodeKind::BinaryExpr:
+        case NodeKind::CoalesceExpr:
         case NodeKind::RangeExpr:
         case NodeKind::IndexExpr:
             scanAddrTakenLocals(m_ast.a[id]);
@@ -1166,14 +2283,497 @@ private:
         }
     }
 
+    bool isPlaceExpr(NodeId id, bool allowConst = false) const
+    {
+        NodeId cur = id;
+        while (cur != kInvalidNode && cur < m_ast.kinds.size()) {
+            switch (m_ast.kinds[cur]) {
+            case NodeKind::IdentExpr:
+                return m_sema.nodeTargetKinds[cur] == TargetKind::Local
+                    || (allowConst && m_sema.nodeTargetKinds[cur] == TargetKind::Const);
+            case NodeKind::FieldExpr: {
+                const TargetKind ftk = m_sema.nodeTargetKinds[cur];
+                if (ftk == TargetKind::Const) {
+                    return allowConst;
+                }
+                if (ftk == TargetKind::OptionNone || ftk == TargetKind::EnumVariant || ftk == TargetKind::TableColField
+                    || ftk == TargetKind::IdNull) {
+                    return false;
+                }
+                cur = m_ast.a[cur];
+                break;
+            }
+            case NodeKind::TupleIndexExpr:
+                cur = m_ast.a[cur];
+                break;
+            case NodeKind::IndexExpr: {
+                const NodeId base = m_ast.a[cur];
+                if (m_sema.nodeTargetKinds[base] == TargetKind::TableColField) {
+                    cur = m_ast.a[m_ast.a[base]];
+                    break;
+                }
+                if (m_sema.types.kindOf(unwrapDistinct(m_sema.nodeTypes[base])) == TypeKind::ViewSlice) {
+                    return true;
+                }
+                cur = base;
+                break;
+            }
+            default:
+                return false;
+            }
+        }
+        return false;
+    }
+
     void emitRestoreSp()
     {
         if (m_frameBytes > 0U) {
-            localGet(m_fpLocal);
-            ptrConst(m_frameBytes);
-            ptrAdd();
-            globalSet(0U);
+            if (m_maxFrameAlign > 16U) {
+                localGet(m_savedSpLocal);
+                globalSet(0U);
+            } else {
+                localGet(m_fpLocal);
+                ptrConst(m_frameBytes);
+                ptrAdd();
+                globalSet(0U);
+            }
         }
+    }
+
+    void emitDropPtr(uint32_t ptrLocal, TypeId ty)
+    {
+        if (!needsDrop(ty)) {
+            return;
+        }
+        const TypeId u = unwrapDistinct(ty);
+        const TypeKind k = m_sema.types.kindOf(u);
+        const uint32_t ps = ptrSize();
+        if (k == TypeKind::Vec) {
+            const TypeId elemTy = m_sema.types.vecInfo(u).elem;
+            if (needsDrop(elemTy)) {
+                const uint32_t esz = memTypeSize(elemTy);
+                const uint32_t idxLoc = allocLocal(ptrValType());
+                const uint32_t lenLoc = allocLocal(ptrValType());
+                const uint32_t dataLoc = allocLocal(ptrValType());
+                const uint32_t elemPtrLoc = allocLocal(ptrValType());
+                localGet(ptrLocal);
+                ptrLoad(0U);
+                localSet(dataLoc);
+                localGet(ptrLocal);
+                ptrLoad(ps);
+                localSet(lenLoc);
+                localGet(dataLoc);
+                ptrEqz();
+                op(0x45U);
+                op(0x04U);
+                op(kBlockVoid);
+                ptrConst(0U);
+                localSet(idxLoc);
+                op(0x02U);
+                op(kBlockVoid);
+                op(0x03U);
+                op(kBlockVoid);
+                localGet(idxLoc);
+                localGet(lenLoc);
+                ptrGeU();
+                opUleb(0x0DU, 1U);
+                localGet(dataLoc);
+                localGet(idxLoc);
+                if (esz != 1U) {
+                    ptrConst(esz);
+                    ptrMul();
+                }
+                ptrAdd();
+                localSet(elemPtrLoc);
+                emitDropPtr(elemPtrLoc, elemTy);
+                localGet(idxLoc);
+                ptrConst(1U);
+                ptrAdd();
+                localSet(idxLoc);
+                opUleb(0x0CU, 0U);
+                op(0x0BU);
+                op(0x0BU);
+                op(0x0BU);
+            }
+            localGet(ptrLocal);
+            ptrLoad(0U);
+            opUleb(0x10U, m_freeFnIdx);
+            emitMemzeroConst(ptrLocal, 3U * ps);
+            return;
+        }
+        if (k == TypeKind::Table) {
+            const auto& ti = m_sema.types.tableInfo(u);
+            const size_t cn = ti.cols.size();
+            bool anyColDrop = false;
+            for (const auto& col : ti.cols) {
+                if (needsDrop(col.type)) {
+                    anyColDrop = true;
+                    break;
+                }
+            }
+            if (anyColDrop) {
+                const uint32_t idxLoc = allocLocal(ptrValType());
+                const uint32_t lenLoc = allocLocal(ptrValType());
+                const uint32_t aliveLoc = allocLocal(ptrValType());
+                const uint32_t elemPtrLoc = allocLocal(ptrValType());
+                localGet(ptrLocal);
+                ptrLoad(0U);
+                localSet(lenLoc);
+                localGet(ptrLocal);
+                ptrLoad(5U * ps);
+                localSet(aliveLoc);
+                localGet(aliveLoc);
+                ptrEqz();
+                op(0x45U);
+                op(0x04U);
+                op(kBlockVoid);
+                ptrConst(0U);
+                localSet(idxLoc);
+                op(0x02U);
+                op(kBlockVoid);
+                op(0x03U);
+                op(kBlockVoid);
+                localGet(idxLoc);
+                localGet(lenLoc);
+                ptrGeU();
+                opUleb(0x0DU, 1U);
+                localGet(aliveLoc);
+                localGet(idxLoc);
+                ptrAdd();
+                memOp(0x2DU, 0U, 0U); // i32.load8_u
+                op(0x04U);
+                op(kBlockVoid);
+                for (size_t ci = 0; ci < cn; ++ci) {
+                    const TypeId cty = ti.cols[ci].type;
+                    if (needsDrop(cty)) {
+                        const uint32_t csz = memTypeSize(cty);
+                        localGet(ptrLocal);
+                        ptrLoad((9U + static_cast<uint32_t>(ci)) * ps);
+                        localGet(idxLoc);
+                        if (csz != 1U) {
+                            ptrConst(csz);
+                            ptrMul();
+                        }
+                        ptrAdd();
+                        localSet(elemPtrLoc);
+                        emitDropPtr(elemPtrLoc, cty);
+                    }
+                }
+                op(0x0BU);
+                localGet(idxLoc);
+                ptrConst(1U);
+                ptrAdd();
+                localSet(idxLoc);
+                opUleb(0x0CU, 0U);
+                op(0x0BU);
+                op(0x0BU);
+                op(0x0BU);
+            }
+            // Free _gen, _alive, _free_list, and all column buffers.
+            localGet(ptrLocal);
+            ptrLoad(4U * ps);
+            opUleb(0x10U, m_freeFnIdx);
+            localGet(ptrLocal);
+            ptrLoad(5U * ps);
+            opUleb(0x10U, m_freeFnIdx);
+            localGet(ptrLocal);
+            ptrLoad(6U * ps);
+            opUleb(0x10U, m_freeFnIdx);
+            for (size_t ci = 0; ci < cn; ++ci) {
+                localGet(ptrLocal);
+                ptrLoad((9U + static_cast<uint32_t>(ci)) * ps);
+                opUleb(0x10U, m_freeFnIdx);
+            }
+            emitMemzeroConst(ptrLocal, (9U + static_cast<uint32_t>(cn)) * ps);
+            return;
+        }
+        if (k == TypeKind::Struct) {
+            const auto& si = m_sema.types.structInfo(u);
+            const auto sl = computeStructLayout(u);
+            const uint32_t fieldPtrLoc = allocLocal(ptrValType());
+            for (size_t i = si.fields.size(); i-- > 0;) {
+                if (needsDrop(si.fields[i].type)) {
+                    localGet(ptrLocal);
+                    if (sl.fieldOffsets[i] > 0U) {
+                        ptrConst(sl.fieldOffsets[i]);
+                        ptrAdd();
+                    }
+                    localSet(fieldPtrLoc);
+                    emitDropPtr(fieldPtrLoc, si.fields[i].type);
+                }
+            }
+            return;
+        }
+        if (k == TypeKind::Tuple) {
+            const auto& ti = m_sema.types.tupleInfo(u);
+            std::vector<uint32_t> offs(ti.elems.size(), 0U);
+            uint32_t off = 0U;
+            for (size_t i = 0; i < ti.elems.size(); ++i) {
+                off = alignUpU32(off, memTypeAlign(ti.elems[i]));
+                offs[i] = off;
+                off += memTypeSize(ti.elems[i]);
+            }
+            const uint32_t elemPtrLoc = allocLocal(ptrValType());
+            for (size_t i = ti.elems.size(); i-- > 0;) {
+                if (needsDrop(ti.elems[i])) {
+                    localGet(ptrLocal);
+                    if (offs[i] > 0U) {
+                        ptrConst(offs[i]);
+                        ptrAdd();
+                    }
+                    localSet(elemPtrLoc);
+                    emitDropPtr(elemPtrLoc, ti.elems[i]);
+                }
+            }
+            return;
+        }
+        if (k == TypeKind::Array) {
+            const auto& ai = m_sema.types.arrayInfo(u);
+            if (needsDrop(ai.elem) && ai.length > 0U) {
+                const uint32_t esz = memTypeSize(ai.elem);
+                const uint32_t idxLoc = allocLocal(ptrValType());
+                const uint32_t elemPtrLoc = allocLocal(ptrValType());
+                ptrConst(ai.length);
+                localSet(idxLoc);
+                op(0x02U);
+                op(kBlockVoid);
+                op(0x03U);
+                op(kBlockVoid);
+                localGet(idxLoc);
+                ptrEqz();
+                opUleb(0x0DU, 1U);
+                localGet(idxLoc);
+                ptrConst(1U);
+                ptrSub();
+                localTee(idxLoc);
+                if (esz != 1U) {
+                    ptrConst(esz);
+                    ptrMul();
+                }
+                localGet(ptrLocal);
+                ptrAdd();
+                localSet(elemPtrLoc);
+                emitDropPtr(elemPtrLoc, ai.elem);
+                opUleb(0x0CU, 0U);
+                op(0x0BU);
+                op(0x0BU);
+            }
+            return;
+        }
+        if (k == TypeKind::TableRow) {
+            const TypeId tblTy = m_sema.types.tableRowTarget(u);
+            const auto& ti = m_sema.types.tableInfo(tblTy);
+            const uint32_t colPtrLoc = allocLocal(ptrValType());
+            for (size_t ci = ti.cols.size(); ci-- > 0;) {
+                if (needsDrop(ti.cols[ci].type)) {
+                    const uint32_t off = tableRowColOffset(u, ci);
+                    localGet(ptrLocal);
+                    if (off > 0U) {
+                        ptrConst(off);
+                        ptrAdd();
+                    }
+                    localSet(colPtrLoc);
+                    emitDropPtr(colPtrLoc, ti.cols[ci].type);
+                }
+            }
+            return;
+        }
+        if (k == TypeKind::Option) {
+            const TypeId inner = m_sema.types.optionInfo(u).inner;
+            if (needsDrop(inner)) {
+                const uint32_t poff = optionPayloadOffset(u);
+                const uint32_t payPtrLoc = allocLocal(ptrValType());
+                localGet(ptrLocal);
+                memOp(0x2DU, 0U, 0U); // i32.load8_u
+                op(0x04U);
+                op(kBlockVoid);
+                localGet(ptrLocal);
+                if (poff > 0U) {
+                    ptrConst(poff);
+                    ptrAdd();
+                }
+                localSet(payPtrLoc);
+                emitDropPtr(payPtrLoc, inner);
+                localGet(ptrLocal);
+                i32Const(0);
+                memOp(0x3AU, 0U, 0U); // i32.store8
+                op(0x0BU);
+            }
+        }
+    }
+
+    void emitDropLocal(uint32_t lid, TypeId ty)
+    {
+        if (!needsDrop(ty)) {
+            return;
+        }
+        const uint32_t pLoc = allocLocal(ptrValType());
+        if (auto it = m_localMemOff.find(lid); it != m_localMemOff.end()) {
+            localGet(m_fpLocal);
+            if (it->second > 0U) {
+                ptrConst(it->second);
+                ptrAdd();
+            }
+            localSet(pLoc);
+            emitDropPtr(pLoc, ty);
+        } else if (auto wit = m_localWasmIdx.find(lid); wit != m_localWasmIdx.end() && m_localIsPtrParam[lid]) {
+            localGet(wit->second);
+            localSet(pLoc);
+            emitDropPtr(pLoc, ty);
+        }
+    }
+
+    void emitCleanupsDownTo(size_t targetDepth)
+    {
+        for (size_t i = m_cleanups.size(); i > targetDepth;) {
+            --i;
+            emitDropLocal(m_cleanups[i].localId, m_cleanups[i].type);
+        }
+    }
+
+    void emitDrainTempDrops(size_t targetDepth, bool popEntries = true)
+    {
+        for (size_t i = m_tempDrops.size(); i > targetDepth;) {
+            --i;
+            const auto item = m_tempDrops[i];
+            localGet(item.ptrLocal);
+            ptrEqz();
+            op(0x45U);
+            op(0x04U);
+            op(kBlockVoid);
+            emitDropPtr(item.ptrLocal, item.type);
+            ptrConst(0U);
+            localSet(item.ptrLocal);
+            op(0x0BU);
+        }
+        if (popEntries && m_tempDrops.size() > targetDepth) {
+            m_tempDrops.resize(targetDepth);
+        }
+    }
+
+    bool isProjectedPlace(NodeId cur) const
+    {
+        if (cur == kInvalidNode || cur >= m_ast.kinds.size()) {
+            return false;
+        }
+        const NodeKind ck = m_ast.kinds[cur];
+        if (ck == NodeKind::IndexExpr || ck == NodeKind::TupleIndexExpr) {
+            return true;
+        }
+        if (ck == NodeKind::FieldExpr) {
+            const TargetKind ftk = m_sema.nodeTargetKinds[cur];
+            return ftk != TargetKind::OptionNone && ftk != TargetKind::EnumVariant && ftk != TargetKind::TableColField
+                && ftk != TargetKind::IdNull && ftk != TargetKind::Const && ftk != TargetKind::SimdLane;
+        }
+        return false;
+    }
+
+    bool emitMoveToDest(NodeId expr, uint32_t dstPtrLocal, TypeId expectedTy)
+    {
+        NodeId cur = expr;
+        while (cur != kInvalidNode && m_ast.kinds[cur] == NodeKind::MoveExpr) {
+            cur = m_ast.a[cur];
+        }
+        const TypeId ty = unwrapDistinct(expectedTy);
+        const uint32_t sz = memTypeSize(ty);
+        if (cur != kInvalidNode && needsDrop(ty)) {
+            if (isPlaceExpr(cur) || isProjectedPlace(cur)) {
+                const uint32_t srcTmp = allocLocal(ptrValType());
+                if (!emitAddr(cur)) {
+                    return false;
+                }
+                localSet(srcTmp);
+                emitMemcpyConst(dstPtrLocal, srcTmp, sz);
+                emitMemzeroConst(srcTmp, sz);
+                return true;
+            }
+        }
+        const uint32_t srcTmp = allocLocal(ptrValType());
+        if (!emitExpr(cur, true)) {
+            return false;
+        }
+        localSet(srcTmp);
+        emitMemcpyConst(dstPtrLocal, srcTmp, sz);
+        return true;
+    }
+
+    bool emitPtrFromExpr(NodeId expr, uint32_t& outPtrLocal)
+    {
+        if (!emitExpr(expr, true)) {
+            return false;
+        }
+        const TypeId ety = unwrapDistinct(m_sema.nodeTypes[expr]);
+        const uint8_t vt = wasmValType(ety);
+        outPtrLocal = allocLocal(ptrValType());
+        if (m_isMemory64) {
+            if (vt == kValI32) {
+                op(isSigned(ety) ? 0xACU : 0xADU);
+            }
+            localSet(outPtrLocal);
+        } else {
+            if (vt == kValI64) {
+                const uint32_t tmp64 = allocLocal(kValI64);
+                localTee(tmp64);
+                i64Const(0xFFFFFFFFLL);
+                op(0x56U); // i64.gt_u
+                op(0x04U);
+                op(kBlockVoid);
+                op(0x00U); // unreachable
+                op(0x0BU);
+                localGet(tmp64);
+                op(0xA7U); // i32.wrap_i64
+            }
+            localSet(outPtrLocal);
+        }
+        return true;
+    }
+
+    bool emitSliceOrVecDataLen(Span sp, NodeId expr, uint32_t& outDataLoc, uint32_t& outLenLoc)
+    {
+        const TypeId ty = unwrapDistinct(m_sema.nodeTypes[expr]);
+        const TypeKind k = m_sema.types.kindOf(ty);
+        outDataLoc = allocLocal(ptrValType());
+        outLenLoc = allocLocal(ptrValType());
+        if (k == TypeKind::Array) {
+            const auto& ai = m_sema.types.arrayInfo(ty);
+            if (!emitAddr(expr)) {
+                return false;
+            }
+            localSet(outDataLoc);
+            ptrConst(ai.length);
+            localSet(outLenLoc);
+            return true;
+        }
+        if (k == TypeKind::ViewSlice || k == TypeKind::Str) {
+            const uint32_t sPtr = allocLocal(ptrValType());
+            if (!emitExpr(expr, true)) {
+                return false;
+            }
+            localSet(sPtr);
+            localGet(sPtr);
+            ptrLoad(0U);
+            localSet(outDataLoc);
+            localGet(sPtr);
+            ptrLoad(ptrSize());
+            localSet(outLenLoc);
+            return true;
+        }
+        if (k == TypeKind::Vec) {
+            const uint32_t vPtr = allocLocal(ptrValType());
+            if (!emitAddr(expr)) {
+                return false;
+            }
+            localSet(vPtr);
+            localGet(vPtr);
+            ptrLoad(0U);
+            localSet(outDataLoc);
+            localGet(vPtr);
+            ptrLoad(ptrSize());
+            localSet(outLenLoc);
+            return true;
+        }
+        fail(sp, std::string("expected array, slice, or Vec in ") + targetTag());
+        return false;
     }
 
     bool emitFunctionBody(size_t fi, std::vector<uint8_t>& outBody)
@@ -1187,7 +2787,11 @@ private:
         m_addrTakenLocals.clear();
         m_exprMemOff.clear();
         m_loops.clear();
+        m_cleanups.clear();
+        m_tempDrops.clear();
         m_frameBytes = 0U;
+        m_maxFrameAlign = 16U;
+        m_savedSpLocal = 0U;
         m_blockDepth = 0U;
         m_hasSret = m_fnHasSret[fi];
         m_curFnIsTailCall = fn.isTailCall;
@@ -1196,48 +2800,83 @@ private:
         uint32_t paramIdx = m_hasSret ? 1U : 0U;
         m_numParams = paramIdx + static_cast<uint32_t>(fn.params.size());
 
-        // Map parameter locals.
+        // Map parameter locals and register owned parameters for RAII drop on exit.
+        bool hasOwnedParams = false;
         for (const auto& p : fn.params) {
             const bool isPtr = (p.mode == ParamMode::Inout) || isAggregate(p.type);
             m_localWasmIdx[p.localId] = paramIdx++;
             m_localIsPtrParam[p.localId] = isPtr;
+            if (isOwnedParam(p)) {
+                m_cleanups.push_back(CleanupItem{p.localId, unwrapDistinct(p.type)});
+                hasOwnedParams = true;
+            }
         }
 
         const NodeId body = m_ast.d[fn.declNode];
         scanAddrTakenLocals(body);
         collectBodyDecls(body);
 
-        m_frameBytes = alignUpU32(m_frameBytes, 16U);
+        m_frameBytes = alignUpU32(m_frameBytes, m_maxFrameAlign);
         if (m_frameBytes > 0U) {
             m_fpLocal = allocLocal(ptrValType());
+            if (m_maxFrameAlign > 16U) {
+                m_savedSpLocal = allocLocal(ptrValType());
+            }
         }
-        if (!m_hasSret && !isUnitOrNever(m_curRetTy) && m_frameBytes > 0U) {
+        if (!m_hasSret && !isUnitOrNever(m_curRetTy) && (m_frameBytes > 0U || hasOwnedParams)) {
             m_retTmpLocal = allocLocal(wasmValType(m_curRetTy));
         }
 
         // Prologue: allocate shadow stack frame in linear memory with underflow & stack-floor guard.
         if (m_frameBytes > 0U) {
-            globalGet(0U);
-            ptrConst(m_frameBytes);
-            ptrLtU(); // old_sp < frameBytes => underflow
-            op(0x04U);
-            op(kBlockVoid);
-            op(0x00U); // unreachable
-            op(0x0BU);
+            if (m_maxFrameAlign > 16U) {
+                globalGet(0U);
+                localTee(m_savedSpLocal);
+                ptrConst(m_frameBytes);
+                ptrLtU(); // old_sp < frameBytes => underflow
+                op(0x04U);
+                op(kBlockVoid);
+                op(0x00U); // unreachable
+                op(0x0BU);
 
-            globalGet(0U);
-            ptrConst(m_frameBytes);
-            ptrSub();
-            localTee(m_fpLocal);
-            globalGet(1U); // $stack_floor
-            ptrLtU(); // new_sp < stackFloor => stack overflow
-            op(0x04U);
-            op(kBlockVoid);
-            op(0x00U); // unreachable
-            op(0x0BU);
+                localGet(m_savedSpLocal);
+                ptrConst(m_frameBytes);
+                ptrSub();
+                ptrConst(~static_cast<uint64_t>(m_maxFrameAlign - 1U));
+                ptrAnd();
+                localTee(m_fpLocal);
+                globalGet(1U); // $stack_floor
+                ptrLtU(); // new_sp < stackFloor => stack overflow
+                op(0x04U);
+                op(kBlockVoid);
+                op(0x00U); // unreachable
+                op(0x0BU);
 
-            localGet(m_fpLocal);
-            globalSet(0U);
+                localGet(m_fpLocal);
+                globalSet(0U);
+            } else {
+                globalGet(0U);
+                ptrConst(m_frameBytes);
+                ptrLtU(); // old_sp < frameBytes => underflow
+                op(0x04U);
+                op(kBlockVoid);
+                op(0x00U); // unreachable
+                op(0x0BU);
+
+                globalGet(0U);
+                ptrConst(m_frameBytes);
+                ptrSub();
+                localTee(m_fpLocal);
+                globalGet(1U); // $stack_floor
+                ptrLtU(); // new_sp < stackFloor => stack overflow
+                op(0x04U);
+                op(kBlockVoid);
+                op(0x00U); // unreachable
+                op(0x0BU);
+
+                localGet(m_fpLocal);
+                globalSet(0U);
+            }
         }
 
         const bool wantRetVal = !isUnitOrNever(m_curRetTy);
@@ -1245,7 +2884,7 @@ private:
             return false;
         }
 
-        // Handle fallthrough return value + shadow stack cleanup.
+        // Handle fallthrough return value + function-level cleanups + shadow stack cleanup.
         const bool bodyEndsNever = (m_sema.nodeTypes[body] == kNeverType);
         if (bodyEndsNever) {
             op(0x00U); // unreachable (satisfies Wasm stack polymorphism after void if/else returns)
@@ -1254,40 +2893,30 @@ private:
                 const uint32_t srcTmp = allocLocal(ptrValType());
                 localSet(srcTmp);
                 emitMemcpyConst(0U, srcTmp, memTypeSize(m_curRetTy));
+                emitDrainTempDrops(0U);
+                emitCleanupsDownTo(0U);
                 emitRestoreSp();
             } else if (wantRetVal) {
-                if (m_frameBytes > 0U) {
-                    localSet(m_retTmpLocal);
+                if (m_frameBytes > 0U || !m_cleanups.empty() || !m_tempDrops.empty()) {
+                    const uint32_t rtLoc =
+                        (m_frameBytes > 0U || hasOwnedParams) ? m_retTmpLocal : allocLocal(wasmValType(m_curRetTy));
+                    localSet(rtLoc);
+                    emitDrainTempDrops(0U);
+                    emitCleanupsDownTo(0U);
                     emitRestoreSp();
-                    localGet(m_retTmpLocal);
+                    localGet(rtLoc);
                 }
             } else {
+                emitDrainTempDrops(0U);
+                emitCleanupsDownTo(0U);
                 emitRestoreSp();
             }
         }
+        m_tempDrops.clear();
+        m_cleanups.clear();
         op(0x0BU); // function end
 
-        // Encode local declarations (RLE-grouped by ValType) + bytecode.
-        outBody.clear();
-        struct LocalGroup
-        {
-            uint32_t count = 0;
-            uint8_t type = 0;
-        };
-        std::vector<LocalGroup> groups;
-        for (uint8_t vt : m_extraLocalTypes) {
-            if (!groups.empty() && groups.back().type == vt) {
-                ++groups.back().count;
-            } else {
-                groups.push_back(LocalGroup{1U, vt});
-            }
-        }
-        writeUleb128(outBody, groups.size());
-        for (const auto& g : groups) {
-            writeUleb128(outBody, g.count);
-            outBody.push_back(g.type);
-        }
-        outBody.insert(outBody.end(), m_code.begin(), m_code.end());
+        outBody = encodeCurrentBody();
         return !m_failed;
     }
 
@@ -1317,7 +2946,27 @@ private:
         if (k == NodeKind::FieldExpr) {
             const NodeId base = m_ast.a[id];
             const TypeId baseTy = unwrapDistinct(m_sema.nodeTypes[base]);
-            if (m_sema.types.kindOf(baseTy) != TypeKind::Struct) {
+            const TypeKind btk = m_sema.types.kindOf(baseTy);
+            if (btk == TypeKind::TableRow) {
+                if (!emitAddr(base)) {
+                    return false;
+                }
+                const TypeId tblTy = m_sema.types.tableRowTarget(baseTy);
+                const auto& ti = m_sema.types.tableInfo(tblTy);
+                for (size_t i = 0; i < ti.cols.size(); ++i) {
+                    if (ti.cols[i].name == m_ast.names[id]) {
+                        const uint32_t off = tableRowColOffset(baseTy, i);
+                        if (off > 0U) {
+                            ptrConst(off);
+                            ptrAdd();
+                        }
+                        return true;
+                    }
+                }
+                fail(m_ast.spans[id], std::string("column not found in ") + targetTag() + " table row");
+                return false;
+            }
+            if (btk != TypeKind::Struct) {
                 fail(m_ast.spans[id], std::string("unsupported field address in ") + targetTag());
                 return false;
             }
@@ -1339,16 +2988,45 @@ private:
             fail(m_ast.spans[id], std::string("field not found in ") + targetTag() + " struct");
             return false;
         }
+        if (k == NodeKind::TupleIndexExpr) {
+            const NodeId base = m_ast.a[id];
+            const TypeId baseTy = unwrapDistinct(m_sema.nodeTypes[base]);
+            if (m_sema.types.kindOf(baseTy) != TypeKind::Tuple) {
+                fail(m_ast.spans[id], std::string("unsupported tuple index base in ") + targetTag());
+                return false;
+            }
+            if (!emitAddr(base)) {
+                return false;
+            }
+            const auto& ti = m_sema.types.tupleInfo(baseTy);
+            const uint32_t idxVal = m_ast.b[id];
+            uint32_t off = 0U;
+            for (size_t i = 0; i < ti.elems.size(); ++i) {
+                off = alignUpU32(off, memTypeAlign(ti.elems[i]));
+                if (i == idxVal) {
+                    if (off > 0U) {
+                        ptrConst(off);
+                        ptrAdd();
+                    }
+                    return true;
+                }
+                off += memTypeSize(ti.elems[i]);
+            }
+            fail(m_ast.spans[id], std::string("tuple index out of bounds in ") + targetTag());
+            return false;
+        }
         if (k == NodeKind::IndexExpr) {
             const NodeId base = m_ast.a[id];
             const NodeId idxNode = m_ast.b[id];
             const TypeId baseTy = unwrapDistinct(m_sema.nodeTypes[base]);
-            if (m_sema.types.kindOf(baseTy) != TypeKind::Array) {
+            const TypeId elemTy = sliceElemType(baseTy);
+            if (elemTy == kErrorType) {
                 fail(m_ast.spans[id], std::string("unsupported index base in ") + targetTag());
                 return false;
             }
-            const auto& ai = m_sema.types.arrayInfo(baseTy);
-            if (!emitAddr(base)) {
+            uint32_t dataLoc = 0U;
+            uint32_t lenLoc = 0U;
+            if (!emitSliceOrVecDataLen(m_ast.spans[id], base, dataLoc, lenLoc)) {
                 return false;
             }
             if (!emitExpr(idxNode, true)) {
@@ -1362,7 +3040,7 @@ private:
                     op(isSigned(idxTy) ? 0xACU : 0xADU); // i64.extend_i32_s / _u
                 }
                 localTee(idxPtr);
-                i64Const(static_cast<int64_t>(ai.length));
+                localGet(lenLoc);
                 op(0x5AU); // i64.ge_u
                 op(0x04U);
                 op(kBlockVoid);
@@ -1371,7 +3049,8 @@ private:
             } else if (idxVt == kValI64) {
                 const uint32_t idx64 = allocLocal(kValI64);
                 localTee(idx64);
-                i64Const(static_cast<int64_t>(ai.length));
+                localGet(lenLoc);
+                op(0xADU); // i64.extend_i32_u
                 op(0x5AU); // i64.ge_u
                 op(0x04U);
                 op(kBlockVoid);
@@ -1382,25 +3061,31 @@ private:
                 localSet(idxPtr);
             } else {
                 localTee(idxPtr);
-                i32Const(static_cast<int32_t>(static_cast<uint32_t>(ai.length)));
+                localGet(lenLoc);
                 op(0x4FU); // i32.ge_u
                 op(0x04U);
                 op(kBlockVoid);
                 op(0x00U); // unreachable
                 op(0x0BU);
             }
-            localGet(idxPtr);
-            const uint32_t elemSz = memTypeSize(ai.elem);
-            if (elemSz != 1U) {
-                ptrConst(elemSz);
-                ptrMul();
-            }
+            localGet(dataLoc);
+            const uint32_t elemSz = memTypeSize(elemTy);
+            emitCheckedMulPtrConst(idxPtr, elemSz);
             ptrAdd();
             return true;
         }
-        // Rvalue aggregate expression already returns a linear-memory address.
-        if (isAggregate(m_sema.nodeTypes[id])) {
-            return emitExpr(id, true);
+        // Rvalue aggregate expression already returns a linear-memory address. Register owning temps for drop.
+        const TypeId idTy = unwrapDistinct(m_sema.nodeTypes[id]);
+        if (isAggregate(idTy)) {
+            if (!emitExpr(id, true)) {
+                return false;
+            }
+            if (needsDrop(idTy)) {
+                const uint32_t tmpPtr = allocLocal(ptrValType());
+                localTee(tmpPtr);
+                m_tempDrops.push_back(TempDropItem{tmpPtr, idTy});
+            }
+            return true;
         }
         fail(m_ast.spans[id], std::string("unsupported address expression in ") + targetTag());
         return false;
@@ -1411,6 +3096,44 @@ private:
         if (st == kInvalidNode) {
             return true;
         }
+        const size_t tempFloor = m_tempDrops.size();
+        if (!emitStmtInner(st, wantValue, inTailPos)) {
+            if (m_tempDrops.size() > tempFloor) {
+                m_tempDrops.resize(tempFloor);
+            }
+            return false;
+        }
+        if (m_tempDrops.size() > tempFloor) {
+            const NodeKind sk = m_ast.kinds[st];
+            const bool terminated =
+                (sk == NodeKind::ReturnStmt || sk == NodeKind::BreakStmt || sk == NodeKind::ContinueStmt);
+            if (!terminated) {
+                if (sk == NodeKind::ExprStmt) {
+                    const NodeId e = m_ast.a[st];
+                    const TypeId ety = (e != kInvalidNode) ? unwrapDistinct(m_sema.nodeTypes[e]) : kUnitType;
+                    if (m_sema.types.kindOf(ety) == TypeKind::Never) {
+                        m_tempDrops.resize(tempFloor);
+                        return true;
+                    }
+                    if (wantValue && !isUnitOrNever(ety)) {
+                        const uint8_t vt = isAggregate(ety) ? ptrValType() : wasmValType(ety);
+                        const uint32_t resLoc = allocLocal(vt);
+                        localSet(resLoc);
+                        emitDrainTempDrops(tempFloor);
+                        localGet(resLoc);
+                        return true;
+                    }
+                }
+                emitDrainTempDrops(tempFloor);
+            } else {
+                m_tempDrops.resize(tempFloor);
+            }
+        }
+        return true;
+    }
+
+    bool emitStmtInner(NodeId st, bool wantValue, bool inTailPos = false)
+    {
         switch (m_ast.kinds[st]) {
         case NodeKind::LetStmt: {
             const NodeId pat = m_ast.a[st];
@@ -1539,6 +3262,26 @@ private:
             }
             if (isAggregate(lhsTy)) {
                 const uint32_t dstTmp = allocLocal(ptrValType());
+                if (needsDrop(lhsTy)) {
+                    const uint32_t rhsSlotTmp = allocLocal(ptrValType());
+                    const uint32_t rhsOff = m_exprMemOff[st];
+                    localGet(m_fpLocal);
+                    if (rhsOff > 0U) {
+                        ptrConst(rhsOff);
+                        ptrAdd();
+                    }
+                    localSet(rhsSlotTmp);
+                    if (!emitMoveToDest(rhs, rhsSlotTmp, lhsTy)) {
+                        return false;
+                    }
+                    if (!emitAddr(lhs)) {
+                        return false;
+                    }
+                    localSet(dstTmp);
+                    emitDropPtr(dstTmp, lhsTy);
+                    emitMemcpyConst(dstTmp, rhsSlotTmp, memTypeSize(lhsTy));
+                    return true;
+                }
                 const uint32_t srcTmp = allocLocal(ptrValType());
                 if (!emitAddr(lhs)) {
                     return false;
@@ -1572,13 +3315,12 @@ private:
             }
             if (m_hasSret) {
                 if (val != kInvalidNode) {
-                    const uint32_t srcTmp = allocLocal(ptrValType());
-                    if (!emitExpr(val, true)) {
+                    if (!emitMoveToDest(val, 0U, m_curRetTy)) {
                         return false;
                     }
-                    localSet(srcTmp);
-                    emitMemcpyConst(0U, srcTmp, memTypeSize(m_curRetTy));
                 }
+                emitDrainTempDrops(0U, /*popEntries=*/false);
+                emitCleanupsDownTo(0U);
                 emitRestoreSp();
                 op(0x0FU);
                 return true;
@@ -1587,10 +3329,13 @@ private:
                 if (!emitExpr(val, true, /*inTailPos=*/true)) {
                     return false;
                 }
-                if (m_frameBytes > 0U) {
-                    localSet(m_retTmpLocal);
+                if (m_frameBytes > 0U || !m_cleanups.empty() || !m_tempDrops.empty()) {
+                    const uint32_t rtLoc = allocLocal(wasmValType(m_curRetTy));
+                    localSet(rtLoc);
+                    emitDrainTempDrops(0U, /*popEntries=*/false);
+                    emitCleanupsDownTo(0U);
                     emitRestoreSp();
-                    localGet(m_retTmpLocal);
+                    localGet(rtLoc);
                 }
             } else {
                 if (val != kInvalidNode) {
@@ -1598,6 +3343,8 @@ private:
                         return false;
                     }
                 }
+                emitDrainTempDrops(0U, /*popEntries=*/false);
+                emitCleanupsDownTo(0U);
                 emitRestoreSp();
             }
             op(0x0FU); // return
@@ -1610,14 +3357,20 @@ private:
             }
             const SymId lbl = m_ast.names[st];
             uint32_t targetDepth = m_loops.back().breakDepth;
+            size_t targetCleanup = m_loops.back().cleanupDepth;
+            size_t targetTemp = m_loops.back().tempDepth;
             if (lbl != kInvalidSym) {
                 for (auto it = m_loops.rbegin(); it != m_loops.rend(); ++it) {
                     if (it->label == lbl) {
                         targetDepth = it->breakDepth;
+                        targetCleanup = it->cleanupDepth;
+                        targetTemp = it->tempDepth;
                         break;
                     }
                 }
             }
+            emitDrainTempDrops(targetTemp, /*popEntries=*/false);
+            emitCleanupsDownTo(targetCleanup);
             opUleb(0x0CU, m_blockDepth - targetDepth);
             return true;
         }
@@ -1628,14 +3381,20 @@ private:
             }
             const SymId lbl = m_ast.names[st];
             uint32_t targetDepth = m_loops.back().continueDepth;
+            size_t targetCleanup = m_loops.back().cleanupDepth;
+            size_t targetTemp = m_loops.back().tempDepth;
             if (lbl != kInvalidSym) {
                 for (auto it = m_loops.rbegin(); it != m_loops.rend(); ++it) {
                     if (it->label == lbl) {
                         targetDepth = it->continueDepth;
+                        targetCleanup = it->cleanupDepth;
+                        targetTemp = it->tempDepth;
                         break;
                     }
                 }
             }
+            emitDrainTempDrops(targetTemp, /*popEntries=*/false);
+            emitCleanupsDownTo(targetCleanup);
             opUleb(0x0CU, m_blockDepth - targetDepth);
             return true;
         }
@@ -1654,13 +3413,20 @@ private:
         const TypeId ty = unwrapDistinct(m_sema.locals[lid].type);
         if (isAggregate(ty)) {
             const uint32_t dstTmp = allocLocal(ptrValType());
-            const uint32_t srcTmp = allocLocal(ptrValType());
             localGet(m_fpLocal);
             if (m_localMemOff[lid] > 0U) {
                 ptrConst(m_localMemOff[lid]);
                 ptrAdd();
             }
             localSet(dstTmp);
+            if (needsDrop(ty)) {
+                if (!emitMoveToDest(init, dstTmp, ty)) {
+                    return false;
+                }
+                m_cleanups.push_back(CleanupItem{lid, ty});
+                return true;
+            }
+            const uint32_t srcTmp = allocLocal(ptrValType());
             if (!emitExpr(init, true)) {
                 return false;
             }
@@ -1712,14 +3478,18 @@ private:
 
         const uint32_t curLocal = allocLocal(vt);
         const uint32_t endLocal = allocLocal(vt);
+        const size_t rangeTempFloor = m_tempDrops.size();
         if (!emitExpr(m_ast.a[iter], true)) {
+            m_tempDrops.resize(rangeTempFloor);
             return false;
         }
         localSet(curLocal);
         if (!emitExpr(m_ast.b[iter], true)) {
+            m_tempDrops.resize(rangeTempFloor);
             return false;
         }
         localSet(endLocal);
+        emitDrainTempDrops(rangeTempFloor);
 
         uint32_t loopLid = 0U;
         if (pat != kInvalidNode && m_ast.kinds[pat] != NodeKind::PatternWild) {
@@ -1777,7 +3547,7 @@ private:
         ++m_blockDepth;
         const uint32_t contDepth = m_blockDepth;
 
-        m_loops.push_back(LoopDepthInfo{m_ast.names[st], brkDepth, contDepth});
+        m_loops.push_back(LoopDepthInfo{m_ast.names[st], brkDepth, contDepth, m_cleanups.size(), m_tempDrops.size()});
         if (!emitExpr(body, false)) {
             m_loops.pop_back();
             return false;
@@ -1817,12 +3587,54 @@ private:
     {
         const uint32_t s = m_ast.a[id];
         const uint32_t c = m_ast.b[id];
+        const size_t floor = m_cleanups.size();
+        const TypeId blkTy = unwrapDistinct(m_sema.nodeTypes[id]);
+        const bool blkProduces = !isUnitOrNever(blkTy);
+
         for (uint32_t i = 0; i < c; ++i) {
             const NodeId st = m_ast.listPool[s + i];
             const bool isLast = (i + 1U == c);
-            if (!emitStmt(st, wantValue && isLast, inTailPos && isLast)) {
+            if (isLast && wantValue && blkProduces && needsDrop(blkTy) && isAggregate(blkTy)
+                && m_ast.kinds[st] == NodeKind::ExprStmt) {
+                const size_t tFloor = m_tempDrops.size();
+                const uint32_t dstLoc = allocLocal(ptrValType());
+                const uint32_t off = m_exprMemOff[id];
+                localGet(m_fpLocal);
+                if (off > 0U) {
+                    ptrConst(off);
+                    ptrAdd();
+                }
+                localSet(dstLoc);
+                if (!emitMoveToDest(m_ast.a[st], dstLoc, blkTy)) {
+                    m_tempDrops.resize(tFloor);
+                    m_cleanups.resize(floor);
+                    return false;
+                }
+                emitDrainTempDrops(tFloor);
+                emitCleanupsDownTo(floor);
+                m_cleanups.resize(floor);
+                localGet(dstLoc);
+                return true;
+            }
+            const bool tailHere = inTailPos && isLast && (m_cleanups.size() == floor);
+            if (!emitStmt(st, wantValue && isLast, tailHere)) {
+                m_cleanups.resize(floor);
                 return false;
             }
+        }
+        if (m_cleanups.size() > floor) {
+            if (m_sema.nodeTypes[id] != kNeverType) {
+                if (wantValue && blkProduces) {
+                    const uint8_t vt = isAggregate(blkTy) ? ptrValType() : wasmValType(blkTy);
+                    const uint32_t resLoc = allocLocal(vt);
+                    localSet(resLoc);
+                    emitCleanupsDownTo(floor);
+                    localGet(resLoc);
+                } else {
+                    emitCleanupsDownTo(floor);
+                }
+            }
+            m_cleanups.resize(floor);
         }
         return true;
     }
@@ -1842,8 +3654,28 @@ private:
             return emitIf(id, ty, wantValue, inTailPos);
         case NodeKind::LoopExpr:
             return emitLoop(id);
-        case NodeKind::MoveExpr:
+        case NodeKind::MoveExpr: {
+            if (isAggregate(ty) && needsDrop(ty)) {
+                const uint32_t dstLoc = allocLocal(ptrValType());
+                const uint32_t off = m_exprMemOff[id];
+                localGet(m_fpLocal);
+                if (off > 0U) {
+                    ptrConst(off);
+                    ptrAdd();
+                }
+                localSet(dstLoc);
+                if (!emitMoveToDest(m_ast.a[id], dstLoc, ty)) {
+                    return false;
+                }
+                if (wantValue) {
+                    localGet(dstLoc);
+                } else {
+                    emitDropPtr(dstLoc, ty);
+                }
+                return true;
+            }
             return emitExpr(m_ast.a[id], wantValue, inTailPos);
+        }
         default:
             break;
         }
@@ -1872,6 +3704,9 @@ private:
         case NodeKind::BinaryExpr:
             ok = emitBinary(id, ty);
             break;
+        case NodeKind::CoalesceExpr:
+            ok = emitCoalesce(id, ty);
+            break;
         case NodeKind::CallExpr:
             ok = emitCall(id, ty);
             if (ok && m_sema.types.kindOf(ty) == TypeKind::Never) {
@@ -1881,8 +3716,34 @@ private:
         case NodeKind::FieldExpr:
             ok = emitField(id, ty);
             break;
+        case NodeKind::DotVariantExpr: {
+            const TargetKind dtk = m_sema.nodeTargetKinds[id];
+            if (dtk == TargetKind::OptionNone || dtk == TargetKind::IdNull) {
+                const uint32_t baseTmp = allocLocal(ptrValType());
+                const uint32_t slotOff = m_exprMemOff[id];
+                localGet(m_fpLocal);
+                if (slotOff > 0U) {
+                    ptrConst(slotOff);
+                    ptrAdd();
+                }
+                localSet(baseTmp);
+                emitMemzeroConst(baseTmp, memTypeSize(ty));
+                localGet(baseTmp);
+                ok = true;
+            } else {
+                fail(m_ast.spans[id], std::string("unsupported dot-variant expression in ") + targetTag());
+                return false;
+            }
+            break;
+        }
         case NodeKind::IndexExpr:
             ok = emitIndex(id, ty);
+            break;
+        case NodeKind::TupleIndexExpr:
+            ok = emitAddr(id);
+            if (ok && !isAggregate(ty)) {
+                ok = emitLoadTyped(m_ast.spans[id], ty, 0U);
+            }
             break;
         case NodeKind::StructLitExpr:
             ok = emitStructLit(id, ty);
@@ -1901,7 +3762,13 @@ private:
             return false;
         }
         if (producesValue && !wantValue) {
-            op(0x1AU); // drop
+            if (isAggregate(ty) && needsDrop(ty) && !isPlaceExpr(id) && !isProjectedPlace(id)) {
+                const uint32_t dropTmp = allocLocal(ptrValType());
+                localSet(dropTmp);
+                emitDropPtr(dropTmp, ty);
+            } else {
+                op(0x1AU); // drop
+            }
         }
         return true;
     }
@@ -2123,15 +3990,32 @@ private:
         const TypeId rt = unwrapDistinct(m_sema.nodeTypes[rhs]);
 
         if (opKind == TokenKind::KwAnd || opKind == TokenKind::KwOr) {
+            const size_t lhsFloor = m_tempDrops.size();
             if (!emitExpr(lhs, true)) {
+                m_tempDrops.resize(lhsFloor);
                 return false;
+            }
+            if (m_tempDrops.size() > lhsFloor) {
+                const uint32_t condLoc = allocLocal(kValI32);
+                localSet(condLoc);
+                emitDrainTempDrops(lhsFloor);
+                localGet(condLoc);
             }
             op(0x04U); // if (result i32)
             op(kValI32);
             ++m_blockDepth;
+            const size_t rhsFloor = m_tempDrops.size();
             if (opKind == TokenKind::KwAnd) {
                 if (!emitExpr(rhs, true)) {
+                    m_tempDrops.resize(rhsFloor);
+                    --m_blockDepth;
                     return false;
+                }
+                if (m_tempDrops.size() > rhsFloor) {
+                    const uint32_t rLoc = allocLocal(kValI32);
+                    localSet(rLoc);
+                    emitDrainTempDrops(rhsFloor);
+                    localGet(rLoc);
                 }
                 op(0x05U); // else
                 i32Const(0);
@@ -2139,7 +4023,15 @@ private:
                 i32Const(1);
                 op(0x05U); // else
                 if (!emitExpr(rhs, true)) {
+                    m_tempDrops.resize(rhsFloor);
+                    --m_blockDepth;
                     return false;
+                }
+                if (m_tempDrops.size() > rhsFloor) {
+                    const uint32_t rLoc = allocLocal(kValI32);
+                    localSet(rLoc);
+                    emitDrainTempDrops(rhsFloor);
+                    localGet(rLoc);
                 }
             }
             op(0x0BU); // end
@@ -2542,10 +4434,111 @@ private:
         return false;
     }
 
+    bool emitCoalesce(NodeId id, TypeId ty)
+    {
+        const NodeId lhs = m_ast.a[id];
+        const NodeId rhs = m_ast.b[id];
+        const TypeId optTy = unwrapDistinct(m_sema.nodeTypes[lhs]);
+        const uint32_t poff = optionPayloadOffset(optTy);
+        const uint32_t optPtr = allocLocal(ptrValType());
+        if (!emitExpr(lhs, true)) {
+            return false;
+        }
+        localSet(optPtr);
+
+        if (isAggregate(ty)) {
+            const uint32_t outLoc = allocLocal(ptrValType());
+            const uint32_t slotOff = m_exprMemOff[id];
+            localGet(m_fpLocal);
+            if (slotOff > 0U) {
+                ptrConst(slotOff);
+                ptrAdd();
+            }
+            localSet(outLoc);
+            localGet(optPtr);
+            memOp(0x2DU, 0U, 0U); // i32.load8_u has_value
+            op(0x04U);
+            op(kBlockVoid);
+            ++m_blockDepth;
+            const uint32_t srcLoc = allocLocal(ptrValType());
+            localGet(optPtr);
+            if (poff > 0U) {
+                ptrConst(poff);
+                ptrAdd();
+            }
+            localSet(srcLoc);
+            emitMemcpyConst(outLoc, srcLoc, memTypeSize(ty));
+            if (needsDrop(ty)) {
+                localGet(optPtr);
+                i32Const(0);
+                memOp(0x3AU, 0U, 0U); // clear has_value so payload moved cleanly
+            }
+            op(0x05U); // else
+            const size_t rhsFloor = m_tempDrops.size();
+            if (needsDrop(ty)) {
+                if (!emitMoveToDest(rhs, outLoc, ty)) {
+                    m_tempDrops.resize(rhsFloor);
+                    --m_blockDepth;
+                    return false;
+                }
+            } else {
+                const uint32_t rhsLoc = allocLocal(ptrValType());
+                if (!emitExpr(rhs, true)) {
+                    m_tempDrops.resize(rhsFloor);
+                    --m_blockDepth;
+                    return false;
+                }
+                localSet(rhsLoc);
+                emitMemcpyConst(outLoc, rhsLoc, memTypeSize(ty));
+            }
+            emitDrainTempDrops(rhsFloor);
+            op(0x0BU);
+            --m_blockDepth;
+            localGet(outLoc);
+            return true;
+        }
+
+        const uint8_t vt = wasmValType(ty);
+        localGet(optPtr);
+        memOp(0x2DU, 0U, 0U); // i32.load8_u has_value
+        op(0x04U);
+        op(vt);
+        ++m_blockDepth;
+        localGet(optPtr);
+        if (!emitLoadTyped(m_ast.spans[id], ty, poff)) {
+            --m_blockDepth;
+            return false;
+        }
+        op(0x05U); // else
+        const size_t rhsFloor = m_tempDrops.size();
+        if (!emitExpr(rhs, true)) {
+            m_tempDrops.resize(rhsFloor);
+            --m_blockDepth;
+            return false;
+        }
+        if (m_tempDrops.size() > rhsFloor) {
+            const uint32_t rLoc = allocLocal(vt);
+            localSet(rLoc);
+            emitDrainTempDrops(rhsFloor);
+            localGet(rLoc);
+        }
+        op(0x0BU);
+        --m_blockDepth;
+        return true;
+    }
+
     bool emitIf(NodeId id, TypeId ty, bool wantValue, bool inTailPos = false)
     {
+        const size_t condFloor = m_tempDrops.size();
         if (!emitExpr(m_ast.a[id], true)) {
+            m_tempDrops.resize(condFloor);
             return false;
+        }
+        if (m_tempDrops.size() > condFloor) {
+            const uint32_t cLoc = allocLocal(kValI32);
+            localSet(cLoc);
+            emitDrainTempDrops(condFloor);
+            localGet(cLoc);
         }
         const bool hasElse = (m_ast.c[id] != kInvalidNode);
         const bool hasVal = wantValue && hasElse && !isUnitOrNever(ty);
@@ -2558,13 +4551,47 @@ private:
         op(0x04U); // if
         op(bt);
         ++m_blockDepth;
+        const size_t thenFloor = m_tempDrops.size();
         if (!emitExpr(m_ast.b[id], hasVal, branchTail)) {
+            m_tempDrops.resize(thenFloor);
+            --m_blockDepth;
             return false;
+        }
+        if (m_tempDrops.size() > thenFloor) {
+            if (m_sema.nodeTypes[m_ast.b[id]] != kNeverType) {
+                if (hasVal) {
+                    const uint32_t rLoc = allocLocal(bt);
+                    localSet(rLoc);
+                    emitDrainTempDrops(thenFloor);
+                    localGet(rLoc);
+                } else {
+                    emitDrainTempDrops(thenFloor);
+                }
+            } else {
+                m_tempDrops.resize(thenFloor);
+            }
         }
         if (hasElse) {
             op(0x05U); // else
+            const size_t elseFloor = m_tempDrops.size();
             if (!emitExpr(m_ast.c[id], hasVal, branchTail)) {
+                m_tempDrops.resize(elseFloor);
+                --m_blockDepth;
                 return false;
+            }
+            if (m_tempDrops.size() > elseFloor) {
+                if (m_sema.nodeTypes[m_ast.c[id]] != kNeverType) {
+                    if (hasVal) {
+                        const uint32_t rLoc = allocLocal(bt);
+                        localSet(rLoc);
+                        emitDrainTempDrops(elseFloor);
+                        localGet(rLoc);
+                    } else {
+                        emitDrainTempDrops(elseFloor);
+                    }
+                } else {
+                    m_tempDrops.resize(elseFloor);
+                }
             }
         }
         op(0x0BU); // end
@@ -2587,7 +4614,7 @@ private:
         ++m_blockDepth;
         const uint32_t contDepth = m_blockDepth;
 
-        m_loops.push_back(LoopDepthInfo{m_ast.names[id], brkDepth, contDepth});
+        m_loops.push_back(LoopDepthInfo{m_ast.names[id], brkDepth, contDepth, m_cleanups.size(), m_tempDrops.size()});
         if (!emitExpr(m_ast.a[id], false)) {
             m_loops.pop_back();
             return false;
@@ -2910,6 +4937,181 @@ private:
             return emitSimdCall(id, ty);
         }
 
+        if (tk == TargetKind::BuiltinSizeOf) {
+            ptrConst(memTypeSize(static_cast<TypeId>(target)));
+            return true;
+        }
+        if (tk == TargetKind::BuiltinAlignOf) {
+            ptrConst(memTypeAlign(static_cast<TypeId>(target)));
+            return true;
+        }
+        if (tk == TargetKind::BuiltinOffsetOf && target < m_sema.constBuiltinValues.size()) {
+            ptrConst(m_sema.constBuiltinValues[target]);
+            return true;
+        }
+        if ((tk == TargetKind::DistinctNew || tk == TargetKind::DistinctRaw) && argCount == 1U) {
+            return emitExpr(m_ast.a[m_ast.listPool[argStart]], true);
+        }
+        if (tk == TargetKind::OptionSome && argCount == 1U) {
+            const NodeId valExpr = m_ast.a[m_ast.listPool[argStart]];
+            const TypeId innerTy = m_sema.types.optionInfo(ty).inner;
+            const uint32_t poff = optionPayloadOffset(ty);
+            const uint32_t baseTmp = allocLocal(ptrValType());
+            const uint32_t slotOff = m_exprMemOff[id];
+            localGet(m_fpLocal);
+            if (slotOff > 0U) {
+                ptrConst(slotOff);
+                ptrAdd();
+            }
+            localSet(baseTmp);
+            emitMemzeroConst(baseTmp, memTypeSize(ty));
+            localGet(baseTmp);
+            i32Const(1);
+            memOp(0x3AU, 0U, 0U); // has_value = 1
+            if (isAggregate(innerTy)) {
+                const uint32_t dstTmp = allocLocal(ptrValType());
+                localGet(baseTmp);
+                if (poff > 0U) {
+                    ptrConst(poff);
+                    ptrAdd();
+                }
+                localSet(dstTmp);
+                if (needsDrop(innerTy)) {
+                    if (!emitMoveToDest(valExpr, dstTmp, innerTy)) {
+                        return false;
+                    }
+                } else {
+                    const uint32_t srcTmp = allocLocal(ptrValType());
+                    if (!emitExpr(valExpr, true)) {
+                        return false;
+                    }
+                    localSet(srcTmp);
+                    emitMemcpyConst(dstTmp, srcTmp, memTypeSize(innerTy));
+                }
+            } else {
+                localGet(baseTmp);
+                if (!emitExpr(valExpr, true)) {
+                    return false;
+                }
+                if (!emitStoreTyped(m_ast.spans[id], innerTy, poff)) {
+                    return false;
+                }
+            }
+            localGet(baseTmp);
+            return true;
+        }
+
+        if ((tk == TargetKind::SysSlicePtr || tk == TargetKind::SysMutSlicePtr) && argCount == 1U) {
+            const NodeId argExpr = m_ast.a[m_ast.listPool[argStart]];
+            uint32_t dataLoc = 0U;
+            uint32_t lenLoc = 0U;
+            if (!emitSliceOrVecDataLen(m_ast.spans[id], argExpr, dataLoc, lenLoc)) {
+                return false;
+            }
+            localGet(dataLoc);
+            if (!m_isMemory64) {
+                op(0xADU); // i64.extend_i32_u
+            }
+            return true;
+        }
+        if ((tk == TargetKind::SysRawCopyFrom || tk == TargetKind::SysRawCopyTo) && argCount == 3U) {
+            const bool isFrom = (tk == TargetKind::SysRawCopyFrom);
+            const NodeId sliceExpr = m_ast.a[m_ast.listPool[argStart + (isFrom ? 0U : 1U)]];
+            const NodeId rawAddrExpr = m_ast.a[m_ast.listPool[argStart + (isFrom ? 1U : 0U)]];
+            const NodeId lenExpr = m_ast.a[m_ast.listPool[argStart + 2U]];
+            uint32_t sData = 0U;
+            uint32_t sLen = 0U;
+            if (!emitSliceOrVecDataLen(m_ast.spans[id], sliceExpr, sData, sLen)) {
+                return false;
+            }
+            const uint32_t raw64 = allocLocal(kValI64);
+            if (!emitExpr(rawAddrExpr, true)) {
+                return false;
+            }
+            localSet(raw64);
+            uint32_t cntPtr = 0U;
+            if (!emitPtrFromExpr(lenExpr, cntPtr)) {
+                return false;
+            }
+            const uint32_t rawPtr = allocLocal(ptrValType());
+            const uint32_t resLoc = allocLocal(ptrValType());
+            ptrConst(0U);
+            localSet(resLoc);
+            op(0x02U); // block $fail
+            op(kBlockVoid);
+            if (!m_isMemory64) {
+                localGet(raw64);
+                i64Const(0xFFFFFFFFLL);
+                op(0x56U); // i64.gt_u
+                opUleb(0x0DU, 0U);
+                localGet(raw64);
+                op(0xA7U); // i32.wrap_i64
+                localSet(rawPtr);
+            } else {
+                localGet(raw64);
+                localSet(rawPtr);
+            }
+            localGet(cntPtr);
+            ptrEqz();
+            opUleb(0x0DU, 0U);
+            localGet(rawPtr);
+            ptrEqz();
+            opUleb(0x0DU, 0U);
+            localGet(sData);
+            ptrEqz();
+            opUleb(0x0DU, 0U);
+            localGet(cntPtr);
+            localGet(sLen);
+            ptrGtU();
+            opUleb(0x0DU, 0U);
+            localGet(rawPtr);
+            localGet(cntPtr);
+            ptrAdd();
+            localGet(rawPtr);
+            ptrLtU();
+            opUleb(0x0DU, 0U);
+            localGet(sData);
+            localGet(cntPtr);
+            ptrAdd();
+            localGet(sData);
+            ptrLtU();
+            opUleb(0x0DU, 0U);
+            if (isFrom) {
+                localGet(sData);
+                localGet(rawPtr);
+            } else {
+                localGet(rawPtr);
+                localGet(sData);
+            }
+            localGet(cntPtr);
+            emitMemCopyOp();
+            localGet(cntPtr);
+            localSet(resLoc);
+            op(0x0BU); // end $fail
+            localGet(resLoc);
+            return true;
+        }
+
+        if (tk == TargetKind::SliceLen || tk == TargetKind::SliceAsView || tk == TargetKind::SliceAsMut
+            || tk == TargetKind::SliceSub || tk == TargetKind::SliceCopy || tk == TargetKind::SliceCopyAt
+            || tk == TargetKind::SliceFill) {
+            return emitSliceCall(id, ty);
+        }
+
+        if (tk == TargetKind::VecNew || tk == TargetKind::VecWithCapacity || tk == TargetKind::VecLen
+            || tk == TargetKind::VecCapacity || tk == TargetKind::VecIsEmpty || tk == TargetKind::VecAsSlice
+            || tk == TargetKind::VecAsMutSlice || tk == TargetKind::VecClear || tk == TargetKind::VecPop
+            || tk == TargetKind::VecPush || tk == TargetKind::VecReserve || tk == TargetKind::VecResize
+            || tk == TargetKind::VecExtendFromSlice) {
+            return emitVecCall(id, ty);
+        }
+
+        if (tk == TargetKind::TableNew || tk == TargetKind::TableLen || tk == TargetKind::TablePush
+            || tk == TargetKind::TableInsert || tk == TargetKind::TableRemove || tk == TargetKind::TableIsAlive
+            || tk == TargetKind::TableGet) {
+            return emitTableCall(id, ty);
+        }
+
         if (tk == TargetKind::Fn && target < m_sema.fns.size()
             && m_wasmFnIndex[target] != std::numeric_limits<uint32_t>::max()) {
             const auto& callee = m_sema.fns[target];
@@ -2924,10 +5126,25 @@ private:
                 }
             }
             for (uint32_t i = 0; i < argCount; ++i) {
-                const NodeId argExpr = m_ast.a[m_ast.listPool[argStart + i]];
+                const NodeId argNode = m_ast.listPool[argStart + i];
+                const NodeId argExpr = m_ast.a[argNode];
+                const bool ownedMove = (i < callee.params.size()) && isOwnedParam(callee.params[i]);
                 const bool byPtr = (i < callee.params.size())
                     && (callee.params[i].mode == ParamMode::Inout || isAggregate(callee.params[i].type));
-                if (byPtr) {
+                if (ownedMove) {
+                    const uint32_t dstLoc = allocLocal(ptrValType());
+                    const uint32_t argOff = m_exprMemOff[argNode];
+                    localGet(m_fpLocal);
+                    if (argOff > 0U) {
+                        ptrConst(argOff);
+                        ptrAdd();
+                    }
+                    localSet(dstLoc);
+                    if (!emitMoveToDest(argExpr, dstLoc, callee.params[i].type)) {
+                        return false;
+                    }
+                    localGet(dstLoc);
+                } else if (byPtr) {
                     if (!emitAddr(argExpr)) {
                         return false;
                     }
@@ -2952,9 +5169,1393 @@ private:
         return false;
     }
 
+    bool emitSliceCall(NodeId id, TypeId ty)
+    {
+        const TargetKind tk = m_sema.nodeTargetKinds[id];
+        const uint32_t argStart = m_ast.a[id];
+        const uint32_t ps = ptrSize();
+
+        if (tk == TargetKind::SliceLen) {
+            const NodeId argExpr = m_ast.a[m_ast.listPool[argStart]];
+            uint32_t dataLoc = 0U;
+            uint32_t lenLoc = 0U;
+            if (!emitSliceOrVecDataLen(m_ast.spans[id], argExpr, dataLoc, lenLoc)) {
+                return false;
+            }
+            localGet(lenLoc);
+            return true;
+        }
+        if (tk == TargetKind::SliceAsView || tk == TargetKind::SliceAsMut) {
+            const NodeId argExpr = m_ast.a[m_ast.listPool[argStart]];
+            uint32_t dataLoc = 0U;
+            uint32_t lenLoc = 0U;
+            if (!emitSliceOrVecDataLen(m_ast.spans[id], argExpr, dataLoc, lenLoc)) {
+                return false;
+            }
+            const uint32_t outLoc = allocLocal(ptrValType());
+            const uint32_t off = m_exprMemOff[id];
+            localGet(m_fpLocal);
+            if (off > 0U) {
+                ptrConst(off);
+                ptrAdd();
+            }
+            localTee(outLoc);
+            localGet(dataLoc);
+            ptrStore(0U);
+            localGet(outLoc);
+            localGet(lenLoc);
+            ptrStore(ps);
+            localGet(outLoc);
+            return true;
+        }
+        if (tk == TargetKind::SliceSub) {
+            const NodeId sExpr = m_ast.a[m_ast.listPool[argStart]];
+            const NodeId loExpr = m_ast.a[m_ast.listPool[argStart + 1U]];
+            const NodeId hiExpr = m_ast.a[m_ast.listPool[argStart + 2U]];
+            const TypeId elemTy = sliceElemType(ty);
+            const uint32_t esz = memTypeSize(elemTy);
+            uint32_t sData = 0U;
+            uint32_t sLen = 0U;
+            if (!emitSliceOrVecDataLen(m_ast.spans[id], sExpr, sData, sLen)) {
+                return false;
+            }
+            uint32_t loLoc = 0U;
+            uint32_t hiLoc = 0U;
+            if (!emitPtrFromExpr(loExpr, loLoc) || !emitPtrFromExpr(hiExpr, hiLoc)) {
+                return false;
+            }
+            // Trap if lo > hi || hi > sLen
+            localGet(loLoc);
+            localGet(hiLoc);
+            ptrGtU();
+            localGet(hiLoc);
+            localGet(sLen);
+            ptrGtU();
+            op(0x72U); // i32.or
+            op(0x04U);
+            op(kBlockVoid);
+            op(0x00U);
+            op(0x0BU);
+
+            const uint32_t outLoc = allocLocal(ptrValType());
+            const uint32_t off = m_exprMemOff[id];
+            localGet(m_fpLocal);
+            if (off > 0U) {
+                ptrConst(off);
+                ptrAdd();
+            }
+            localTee(outLoc);
+            localGet(sData);
+            emitCheckedMulPtrConst(loLoc, esz);
+            ptrAdd();
+            ptrStore(0U);
+            localGet(outLoc);
+            localGet(hiLoc);
+            localGet(loLoc);
+            ptrSub();
+            ptrStore(ps);
+            localGet(outLoc);
+            return true;
+        }
+        if (tk == TargetKind::SliceCopy) {
+            const NodeId dstExpr = m_ast.a[m_ast.listPool[argStart]];
+            const NodeId srcExpr = m_ast.a[m_ast.listPool[argStart + 1U]];
+            const TypeId elemTy = static_cast<TypeId>(m_sema.nodeTargets[id]);
+            const uint32_t esz = memTypeSize(elemTy);
+            uint32_t dData = 0U;
+            uint32_t dLen = 0U;
+            uint32_t sData = 0U;
+            uint32_t sLen = 0U;
+            if (!emitSliceOrVecDataLen(m_ast.spans[id], dstExpr, dData, dLen)
+                || !emitSliceOrVecDataLen(m_ast.spans[id], srcExpr, sData, sLen)) {
+                return false;
+            }
+            const uint32_t cntLoc = allocLocal(ptrValType());
+            localGet(dLen);
+            localGet(sLen);
+            ptrLtU();
+            op(0x04U);
+            op(ptrValType());
+            localGet(dLen);
+            op(0x05U);
+            localGet(sLen);
+            op(0x0BU);
+            localTee(cntLoc);
+            ptrEqz();
+            op(0x45U);
+            op(0x04U);
+            op(kBlockVoid);
+            localGet(dData);
+            localGet(sData);
+            emitCheckedMulPtrConst(cntLoc, esz);
+            emitMemCopyOp();
+            op(0x0BU);
+            localGet(cntLoc);
+            return true;
+        }
+        if (tk == TargetKind::SliceCopyAt) {
+            const NodeId dstExpr = m_ast.a[m_ast.listPool[argStart]];
+            const NodeId dstOffExpr = m_ast.a[m_ast.listPool[argStart + 1U]];
+            const NodeId srcExpr = m_ast.a[m_ast.listPool[argStart + 2U]];
+            const NodeId srcOffExpr = m_ast.a[m_ast.listPool[argStart + 3U]];
+            const NodeId cntExpr = m_ast.a[m_ast.listPool[argStart + 4U]];
+            const TypeId elemTy = static_cast<TypeId>(m_sema.nodeTargets[id]);
+            const uint32_t esz = memTypeSize(elemTy);
+            uint32_t dData = 0U;
+            uint32_t dLen = 0U;
+            uint32_t sData = 0U;
+            uint32_t sLen = 0U;
+            uint32_t dOff = 0U;
+            uint32_t sOff = 0U;
+            uint32_t cnt = 0U;
+            if (!emitSliceOrVecDataLen(m_ast.spans[id], dstExpr, dData, dLen) || !emitPtrFromExpr(dstOffExpr, dOff)
+                || !emitSliceOrVecDataLen(m_ast.spans[id], srcExpr, sData, sLen) || !emitPtrFromExpr(srcOffExpr, sOff)
+                || !emitPtrFromExpr(cntExpr, cnt)) {
+                return false;
+            }
+            // Overflow-safe bounds checks: cnt > dLen || dOff > dLen - cnt || cnt > sLen || sOff > sLen - cnt
+            localGet(cnt);
+            localGet(dLen);
+            ptrGtU();
+            op(0x04U);
+            op(kBlockVoid);
+            op(0x00U);
+            op(0x0BU);
+            localGet(dOff);
+            localGet(dLen);
+            localGet(cnt);
+            ptrSub();
+            ptrGtU();
+            op(0x04U);
+            op(kBlockVoid);
+            op(0x00U);
+            op(0x0BU);
+            localGet(cnt);
+            localGet(sLen);
+            ptrGtU();
+            op(0x04U);
+            op(kBlockVoid);
+            op(0x00U);
+            op(0x0BU);
+            localGet(sOff);
+            localGet(sLen);
+            localGet(cnt);
+            ptrSub();
+            ptrGtU();
+            op(0x04U);
+            op(kBlockVoid);
+            op(0x00U);
+            op(0x0BU);
+
+            localGet(cnt);
+            ptrEqz();
+            op(0x45U);
+            op(0x04U);
+            op(kBlockVoid);
+            localGet(dData);
+            emitCheckedMulPtrConst(dOff, esz);
+            ptrAdd();
+            localGet(sData);
+            emitCheckedMulPtrConst(sOff, esz);
+            ptrAdd();
+            emitCheckedMulPtrConst(cnt, esz);
+            emitMemCopyOp();
+            op(0x0BU);
+            return true;
+        }
+        if (tk == TargetKind::SliceFill) {
+            const NodeId dstExpr = m_ast.a[m_ast.listPool[argStart]];
+            const NodeId valExpr = m_ast.a[m_ast.listPool[argStart + 1U]];
+            const TypeId elemTy = unwrapDistinct(static_cast<TypeId>(m_sema.nodeTargets[id]));
+            const uint32_t esz = memTypeSize(elemTy);
+            uint32_t dData = 0U;
+            uint32_t dLen = 0U;
+            if (!emitSliceOrVecDataLen(m_ast.spans[id], dstExpr, dData, dLen)) {
+                return false;
+            }
+            if (isAggregate(elemTy)) {
+                const uint32_t valPtr = allocLocal(ptrValType());
+                if (!emitExpr(valExpr, true)) {
+                    return false;
+                }
+                localSet(valPtr);
+                const uint32_t idxLoc = allocLocal(ptrValType());
+                const uint32_t elemDst = allocLocal(ptrValType());
+                ptrConst(0U);
+                localSet(idxLoc);
+                op(0x02U);
+                op(kBlockVoid);
+                op(0x03U);
+                op(kBlockVoid);
+                localGet(idxLoc);
+                localGet(dLen);
+                ptrGeU();
+                opUleb(0x0DU, 1U);
+                localGet(dData);
+                localGet(idxLoc);
+                if (esz != 1U) {
+                    ptrConst(esz);
+                    ptrMul();
+                }
+                ptrAdd();
+                localSet(elemDst);
+                emitMemcpyConst(elemDst, valPtr, esz);
+                localGet(idxLoc);
+                ptrConst(1U);
+                ptrAdd();
+                localSet(idxLoc);
+                opUleb(0x0CU, 0U);
+                op(0x0BU);
+                op(0x0BU);
+                return true;
+            }
+            const uint32_t valLoc = allocLocal(wasmValType(elemTy));
+            if (!emitExpr(valExpr, true)) {
+                return false;
+            }
+            localSet(valLoc);
+            if (esz == 1U) {
+                localGet(dLen);
+                ptrEqz();
+                op(0x45U);
+                op(0x04U);
+                op(kBlockVoid);
+                localGet(dData);
+                localGet(valLoc);
+                localGet(dLen);
+                emitMemFillOp();
+                op(0x0BU);
+                return true;
+            }
+            const uint32_t idxLoc = allocLocal(ptrValType());
+            ptrConst(0U);
+            localSet(idxLoc);
+            op(0x02U);
+            op(kBlockVoid);
+            op(0x03U);
+            op(kBlockVoid);
+            localGet(idxLoc);
+            localGet(dLen);
+            ptrGeU();
+            opUleb(0x0DU, 1U);
+            localGet(dData);
+            localGet(idxLoc);
+            ptrConst(esz);
+            ptrMul();
+            ptrAdd();
+            localGet(valLoc);
+            if (!emitStoreTyped(m_ast.spans[id], elemTy, 0U)) {
+                return false;
+            }
+            localGet(idxLoc);
+            ptrConst(1U);
+            ptrAdd();
+            localSet(idxLoc);
+            opUleb(0x0CU, 0U);
+            op(0x0BU);
+            op(0x0BU);
+            return true;
+        }
+        return false;
+    }
+
+    bool emitVecCall(NodeId id, TypeId ty)
+    {
+        const TargetKind tk = m_sema.nodeTargetKinds[id];
+        const TypeId vecTy = unwrapDistinct(static_cast<TypeId>(m_sema.nodeTargets[id]));
+        const TypeId elemTy = unwrapDistinct(m_sema.types.vecInfo(vecTy).elem);
+        const uint32_t esz = memTypeSize(elemTy);
+        const uint32_t eal = std::max<uint32_t>(memTypeAlign(elemTy), 16U);
+        const uint32_t argStart = m_ast.a[id];
+        const uint32_t ps = ptrSize();
+
+        if (tk == TargetKind::VecNew) {
+            const uint32_t outLoc = allocLocal(ptrValType());
+            const uint32_t off = m_exprMemOff[id];
+            localGet(m_fpLocal);
+            if (off > 0U) {
+                ptrConst(off);
+                ptrAdd();
+            }
+            localSet(outLoc);
+            emitMemzeroConst(outLoc, 3U * ps);
+            localGet(outLoc);
+            return true;
+        }
+        if (tk == TargetKind::VecWithCapacity) {
+            uint32_t capLoc = 0U;
+            if (!emitPtrFromExpr(m_ast.a[m_ast.listPool[argStart]], capLoc)) {
+                return false;
+            }
+            const uint32_t outLoc = allocLocal(ptrValType());
+            const uint32_t off = m_exprMemOff[id];
+            localGet(m_fpLocal);
+            if (off > 0U) {
+                ptrConst(off);
+                ptrAdd();
+            }
+            localSet(outLoc);
+            emitMemzeroConst(outLoc, 3U * ps);
+            localGet(capLoc);
+            ptrEqz();
+            op(0x45U);
+            op(0x04U);
+            op(kBlockVoid);
+            localGet(outLoc);
+            localGet(capLoc);
+            ptrConst(esz);
+            ptrConst(eal);
+            opUleb(0x10U, m_vecReserveFnIdx);
+            op(0x0BU);
+            localGet(outLoc);
+            return true;
+        }
+        if (tk == TargetKind::VecLen || tk == TargetKind::VecCapacity || tk == TargetKind::VecIsEmpty) {
+            const NodeId vNode = m_ast.a[m_ast.listPool[argStart]];
+            const uint32_t vPtr = allocLocal(ptrValType());
+            if (!emitAddr(vNode)) {
+                return false;
+            }
+            localSet(vPtr);
+            localGet(vPtr);
+            if (tk == TargetKind::VecCapacity) {
+                ptrLoad(2U * ps);
+            } else {
+                ptrLoad(ps);
+                if (tk == TargetKind::VecIsEmpty) {
+                    ptrEqz();
+                }
+            }
+            return true;
+        }
+        if (tk == TargetKind::VecAsSlice || tk == TargetKind::VecAsMutSlice) {
+            const NodeId vNode = m_ast.a[m_ast.listPool[argStart]];
+            const uint32_t vPtr = allocLocal(ptrValType());
+            if (!emitAddr(vNode)) {
+                return false;
+            }
+            localSet(vPtr);
+            const uint32_t outLoc = allocLocal(ptrValType());
+            const uint32_t off = m_exprMemOff[id];
+            localGet(m_fpLocal);
+            if (off > 0U) {
+                ptrConst(off);
+                ptrAdd();
+            }
+            localTee(outLoc);
+            localGet(vPtr);
+            ptrLoad(0U);
+            ptrStore(0U);
+            localGet(outLoc);
+            localGet(vPtr);
+            ptrLoad(ps);
+            ptrStore(ps);
+            localGet(outLoc);
+            return true;
+        }
+        if (tk == TargetKind::VecClear) {
+            const NodeId vNode = m_ast.a[m_ast.listPool[argStart]];
+            const uint32_t vPtr = allocLocal(ptrValType());
+            if (!emitAddr(vNode)) {
+                return false;
+            }
+            localSet(vPtr);
+            if (needsDrop(elemTy)) {
+                const uint32_t idxLoc = allocLocal(ptrValType());
+                const uint32_t lenLoc = allocLocal(ptrValType());
+                const uint32_t dataLoc = allocLocal(ptrValType());
+                const uint32_t elemPtr = allocLocal(ptrValType());
+                localGet(vPtr);
+                ptrLoad(0U);
+                localSet(dataLoc);
+                localGet(vPtr);
+                ptrLoad(ps);
+                localSet(lenLoc);
+                ptrConst(0U);
+                localSet(idxLoc);
+                op(0x02U);
+                op(kBlockVoid);
+                op(0x03U);
+                op(kBlockVoid);
+                localGet(idxLoc);
+                localGet(lenLoc);
+                ptrGeU();
+                opUleb(0x0DU, 1U);
+                localGet(dataLoc);
+                localGet(idxLoc);
+                if (esz != 1U) {
+                    ptrConst(esz);
+                    ptrMul();
+                }
+                ptrAdd();
+                localSet(elemPtr);
+                emitDropPtr(elemPtr, elemTy);
+                localGet(idxLoc);
+                ptrConst(1U);
+                ptrAdd();
+                localSet(idxLoc);
+                opUleb(0x0CU, 0U);
+                op(0x0BU);
+                op(0x0BU);
+            }
+            localGet(vPtr);
+            ptrConst(0U);
+            ptrStore(ps);
+            return true;
+        }
+        if (tk == TargetKind::VecPop) {
+            const NodeId vNode = m_ast.a[m_ast.listPool[argStart]];
+            const uint32_t vPtr = allocLocal(ptrValType());
+            if (!emitAddr(vNode)) {
+                return false;
+            }
+            localSet(vPtr);
+            const uint32_t outLoc = allocLocal(ptrValType());
+            const uint32_t off = m_exprMemOff[id];
+            localGet(m_fpLocal);
+            if (off > 0U) {
+                ptrConst(off);
+                ptrAdd();
+            }
+            localSet(outLoc);
+            emitMemzeroConst(outLoc, memTypeSize(ty));
+            const uint32_t lenLoc = allocLocal(ptrValType());
+            localGet(vPtr);
+            ptrLoad(ps);
+            localTee(lenLoc);
+            ptrEqz();
+            op(0x45U);
+            op(0x04U);
+            op(kBlockVoid);
+            localGet(lenLoc);
+            ptrConst(1U);
+            ptrSub();
+            localSet(lenLoc);
+            localGet(vPtr);
+            localGet(lenLoc);
+            ptrStore(ps);
+            localGet(outLoc);
+            i32Const(1);
+            memOp(0x3AU, 0U, 0U); // has_value = 1
+            const uint32_t poff = optionPayloadOffset(ty);
+            const uint32_t dstLoc = allocLocal(ptrValType());
+            const uint32_t srcLoc = allocLocal(ptrValType());
+            localGet(outLoc);
+            if (poff > 0U) {
+                ptrConst(poff);
+                ptrAdd();
+            }
+            localSet(dstLoc);
+            localGet(vPtr);
+            ptrLoad(0U);
+            localGet(lenLoc);
+            if (esz != 1U) {
+                ptrConst(esz);
+                ptrMul();
+            }
+            ptrAdd();
+            localSet(srcLoc);
+            emitMemcpyConst(dstLoc, srcLoc, esz);
+            op(0x0BU);
+            localGet(outLoc);
+            return true;
+        }
+        if (tk == TargetKind::VecReserve) {
+            const NodeId vNode = m_ast.a[m_ast.listPool[argStart]];
+            const NodeId extraExpr = m_ast.a[m_ast.listPool[argStart + 1U]];
+            const uint32_t vPtr = allocLocal(ptrValType());
+            if (!emitAddr(vNode)) {
+                return false;
+            }
+            localSet(vPtr);
+            uint32_t extraLoc = 0U;
+            if (!emitPtrFromExpr(extraExpr, extraLoc)) {
+                return false;
+            }
+            const uint32_t needLoc = allocLocal(ptrValType());
+            localGet(vPtr);
+            ptrLoad(ps);
+            localGet(extraLoc);
+            ptrAdd();
+            localTee(needLoc);
+            localGet(extraLoc);
+            ptrLtU();
+            op(0x04U);
+            op(kBlockVoid);
+            op(0x00U); // overflow trap
+            op(0x0BU);
+            localGet(vPtr);
+            localGet(needLoc);
+            ptrConst(esz);
+            ptrConst(eal);
+            opUleb(0x10U, m_vecReserveFnIdx);
+            return true;
+        }
+        if (tk == TargetKind::VecPush) {
+            const NodeId vNode = m_ast.a[m_ast.listPool[argStart]];
+            const NodeId valExpr = m_ast.a[m_ast.listPool[argStart + 1U]];
+            const uint32_t vPtr = allocLocal(ptrValType());
+            if (!emitAddr(vNode)) {
+                return false;
+            }
+            localSet(vPtr);
+            const uint32_t lenLoc = allocLocal(ptrValType());
+            const uint32_t needLoc = allocLocal(ptrValType());
+            localGet(vPtr);
+            ptrLoad(ps);
+            localTee(lenLoc);
+            ptrConst(ptrMaxVal());
+            ptrEq();
+            op(0x04U);
+            op(kBlockVoid);
+            op(0x00U);
+            op(0x0BU);
+            localGet(lenLoc);
+            ptrConst(1U);
+            ptrAdd();
+            localTee(needLoc);
+            localGet(vPtr);
+            ptrLoad(2U * ps);
+            ptrGtU();
+            op(0x04U);
+            op(kBlockVoid);
+            localGet(vPtr);
+            localGet(needLoc);
+            ptrConst(esz);
+            ptrConst(eal);
+            opUleb(0x10U, m_vecReserveFnIdx);
+            op(0x0BU);
+
+            const uint32_t dstLoc = allocLocal(ptrValType());
+            localGet(vPtr);
+            ptrLoad(0U);
+            localGet(lenLoc);
+            if (esz != 1U) {
+                ptrConst(esz);
+                ptrMul();
+            }
+            ptrAdd();
+            localSet(dstLoc);
+
+            if (isAggregate(elemTy)) {
+                if (needsDrop(elemTy)) {
+                    if (!emitMoveToDest(valExpr, dstLoc, elemTy)) {
+                        return false;
+                    }
+                } else {
+                    const uint32_t srcLoc = allocLocal(ptrValType());
+                    if (!emitExpr(valExpr, true)) {
+                        return false;
+                    }
+                    localSet(srcLoc);
+                    emitMemcpyConst(dstLoc, srcLoc, esz);
+                }
+            } else {
+                localGet(dstLoc);
+                if (!emitExpr(valExpr, true)) {
+                    return false;
+                }
+                if (!emitStoreTyped(m_ast.spans[id], elemTy, 0U)) {
+                    return false;
+                }
+            }
+            localGet(vPtr);
+            localGet(needLoc);
+            ptrStore(ps);
+            return true;
+        }
+        if (tk == TargetKind::VecResize) {
+            const NodeId vNode = m_ast.a[m_ast.listPool[argStart]];
+            const NodeId newLenExpr = m_ast.a[m_ast.listPool[argStart + 1U]];
+            const NodeId fillExpr = m_ast.a[m_ast.listPool[argStart + 2U]];
+            const uint32_t vPtr = allocLocal(ptrValType());
+            if (!emitAddr(vNode)) {
+                return false;
+            }
+            localSet(vPtr);
+            uint32_t newLenLoc = 0U;
+            if (!emitPtrFromExpr(newLenExpr, newLenLoc)) {
+                return false;
+            }
+            const bool aggElem = isAggregate(elemTy);
+            const uint32_t fillValLoc = allocLocal(aggElem ? ptrValType() : wasmValType(elemTy));
+            if (!emitExpr(fillExpr, true)) {
+                return false;
+            }
+            localSet(fillValLoc);
+            const uint32_t oldLenLoc = allocLocal(ptrValType());
+            localGet(vPtr);
+            ptrLoad(ps);
+            localTee(oldLenLoc);
+            localGet(newLenLoc);
+            ptrLtU();
+            op(0x04U);
+            op(kBlockVoid);
+            // Grow: reserve newLen and fill [oldLen..newLen).
+            localGet(vPtr);
+            localGet(newLenLoc);
+            ptrConst(esz);
+            ptrConst(eal);
+            opUleb(0x10U, m_vecReserveFnIdx);
+            if (!aggElem && esz == 1U) {
+                localGet(vPtr);
+                ptrLoad(0U);
+                localGet(oldLenLoc);
+                ptrAdd();
+                localGet(fillValLoc);
+                localGet(newLenLoc);
+                localGet(oldLenLoc);
+                ptrSub();
+                emitMemFillOp();
+            } else {
+                const uint32_t idxLoc = allocLocal(ptrValType());
+                const uint32_t dataLoc = allocLocal(ptrValType());
+                localGet(vPtr);
+                ptrLoad(0U);
+                localSet(dataLoc);
+                localGet(oldLenLoc);
+                localSet(idxLoc);
+                op(0x02U);
+                op(kBlockVoid);
+                op(0x03U);
+                op(kBlockVoid);
+                localGet(idxLoc);
+                localGet(newLenLoc);
+                ptrGeU();
+                opUleb(0x0DU, 1U);
+                if (aggElem) {
+                    const uint32_t elemDst = allocLocal(ptrValType());
+                    localGet(dataLoc);
+                    localGet(idxLoc);
+                    if (esz != 1U) {
+                        ptrConst(esz);
+                        ptrMul();
+                    }
+                    ptrAdd();
+                    localSet(elemDst);
+                    emitMemcpyConst(elemDst, fillValLoc, esz);
+                } else {
+                    localGet(dataLoc);
+                    localGet(idxLoc);
+                    if (esz != 1U) {
+                        ptrConst(esz);
+                        ptrMul();
+                    }
+                    ptrAdd();
+                    localGet(fillValLoc);
+                    if (!emitStoreTyped(m_ast.spans[id], elemTy, 0U)) {
+                        return false;
+                    }
+                }
+                localGet(idxLoc);
+                ptrConst(1U);
+                ptrAdd();
+                localSet(idxLoc);
+                opUleb(0x0CU, 0U);
+                op(0x0BU);
+                op(0x0BU);
+            }
+            op(0x05U);
+            // Shrink: drop [newLen..oldLen) if owning.
+            if (needsDrop(elemTy)) {
+                const uint32_t idxLoc = allocLocal(ptrValType());
+                const uint32_t dataLoc = allocLocal(ptrValType());
+                const uint32_t elemPtr = allocLocal(ptrValType());
+                localGet(vPtr);
+                ptrLoad(0U);
+                localSet(dataLoc);
+                localGet(newLenLoc);
+                localSet(idxLoc);
+                op(0x02U);
+                op(kBlockVoid);
+                op(0x03U);
+                op(kBlockVoid);
+                localGet(idxLoc);
+                localGet(oldLenLoc);
+                ptrGeU();
+                opUleb(0x0DU, 1U);
+                localGet(dataLoc);
+                localGet(idxLoc);
+                if (esz != 1U) {
+                    ptrConst(esz);
+                    ptrMul();
+                }
+                ptrAdd();
+                localSet(elemPtr);
+                emitDropPtr(elemPtr, elemTy);
+                localGet(idxLoc);
+                ptrConst(1U);
+                ptrAdd();
+                localSet(idxLoc);
+                opUleb(0x0CU, 0U);
+                op(0x0BU);
+                op(0x0BU);
+            }
+            op(0x0BU);
+            localGet(vPtr);
+            localGet(newLenLoc);
+            ptrStore(ps);
+            return true;
+        }
+        if (tk == TargetKind::VecExtendFromSlice) {
+            const NodeId vNode = m_ast.a[m_ast.listPool[argStart]];
+            const NodeId srcExpr = m_ast.a[m_ast.listPool[argStart + 1U]];
+            const uint32_t vPtr = allocLocal(ptrValType());
+            if (!emitAddr(vNode)) {
+                return false;
+            }
+            localSet(vPtr);
+            uint32_t sData = 0U;
+            uint32_t sLen = 0U;
+            if (!emitSliceOrVecDataLen(m_ast.spans[id], srcExpr, sData, sLen)) {
+                return false;
+            }
+            localGet(sLen);
+            ptrEqz();
+            op(0x45U);
+            op(0x04U);
+            op(kBlockVoid);
+            const uint32_t oldLenLoc = allocLocal(ptrValType());
+            const uint32_t newLenLoc = allocLocal(ptrValType());
+            localGet(vPtr);
+            ptrLoad(ps);
+            localTee(oldLenLoc);
+            localGet(sLen);
+            ptrAdd();
+            localTee(newLenLoc);
+            localGet(oldLenLoc);
+            ptrLtU();
+            op(0x04U);
+            op(kBlockVoid);
+            op(0x00U);
+            op(0x0BU);
+            localGet(vPtr);
+            localGet(newLenLoc);
+            ptrConst(esz);
+            ptrConst(eal);
+            opUleb(0x10U, m_vecReserveFnIdx);
+            localGet(vPtr);
+            ptrLoad(0U);
+            emitCheckedMulPtrConst(oldLenLoc, esz);
+            ptrAdd();
+            localGet(sData);
+            emitCheckedMulPtrConst(sLen, esz);
+            emitMemCopyOp();
+            localGet(vPtr);
+            localGet(newLenLoc);
+            ptrStore(ps);
+            op(0x0BU);
+            return true;
+        }
+        return false;
+    }
+
+    bool emitTableCall(NodeId id, TypeId ty)
+    {
+        const TargetKind tk = m_sema.nodeTargetKinds[id];
+        const TypeId tblTy = unwrapDistinct(static_cast<TypeId>(m_sema.nodeTargets[id]));
+        const auto& ti = m_sema.types.tableInfo(tblTy);
+        const size_t cn = ti.cols.size();
+        const uint32_t argStart = m_ast.a[id];
+        const uint32_t ps = ptrSize();
+
+        if (tk == TargetKind::TableNew) {
+            const uint32_t argCount = m_ast.b[id];
+            uint32_t capLoc = 0U;
+            if (argCount >= 1U) {
+                if (!emitPtrFromExpr(m_ast.a[m_ast.listPool[argStart]], capLoc)) {
+                    return false;
+                }
+                localGet(capLoc);
+                ptrEqz();
+                op(0x04U);
+                op(kBlockVoid);
+                ptrConst(16U);
+                localSet(capLoc);
+                op(0x0BU);
+            } else {
+                capLoc = allocLocal(ptrValType());
+                ptrConst(16U);
+                localSet(capLoc);
+            }
+
+            const uint32_t outLoc = allocLocal(ptrValType());
+            const uint32_t off = m_exprMemOff[id];
+            localGet(m_fpLocal);
+            if (off > 0U) {
+                ptrConst(off);
+                ptrAdd();
+            }
+            localSet(outLoc);
+            emitMemzeroConst(outLoc, (9U + static_cast<uint32_t>(cn)) * ps);
+            localGet(outLoc);
+            localGet(capLoc);
+            ptrStore(1U * ps); // cap
+
+            // Allocate _gen (cap * 4) and _alive (cap, zeroed).
+            localGet(outLoc);
+            emitCheckedMulPtrConst(capLoc, 4U);
+            ptrConst(4U);
+            opUleb(0x10U, m_allocFnIdx);
+            ptrStore(4U * ps);
+
+            const uint32_t aliveLoc = allocLocal(ptrValType());
+            localGet(capLoc);
+            ptrConst(16U);
+            opUleb(0x10U, m_allocFnIdx);
+            localTee(aliveLoc);
+            i32Const(0);
+            localGet(capLoc);
+            emitMemFillOp();
+            localGet(outLoc);
+            localGet(aliveLoc);
+            ptrStore(5U * ps);
+
+            // Allocate each SoA column buffer aligned to >= 16 bytes for v128 SIMD.
+            for (size_t ci = 0; ci < cn; ++ci) {
+                const uint32_t csz = memTypeSize(ti.cols[ci].type);
+                const uint32_t cal = std::max<uint32_t>(memTypeAlign(ti.cols[ci].type), 16U);
+                localGet(outLoc);
+                emitCheckedMulPtrConst(capLoc, csz);
+                ptrConst(cal);
+                opUleb(0x10U, m_allocFnIdx);
+                ptrStore((9U + static_cast<uint32_t>(ci)) * ps);
+            }
+            localGet(outLoc);
+            return true;
+        }
+        if (tk == TargetKind::TableLen) {
+            const NodeId tNode = m_ast.a[m_ast.listPool[argStart]];
+            if (!emitAddr(tNode)) {
+                return false;
+            }
+            ptrLoad(3U * ps); // _alive_count
+            return true;
+        }
+        if (tk == TargetKind::TablePush || tk == TargetKind::TableInsert) {
+            const bool isPush = (tk == TargetKind::TablePush);
+            const NodeId tblNode = m_ast.a[m_ast.listPool[argStart]];
+            const NodeId rowArgNode = m_ast.listPool[argStart + 1U];
+            const NodeId rowNode = m_ast.a[rowArgNode];
+            const TypeId rowTy = unwrapDistinct(m_sema.nodeTypes[rowNode]);
+            const uint32_t tPtr = allocLocal(ptrValType());
+            if (!emitAddr(tblNode)) {
+                return false;
+            }
+            localSet(tPtr);
+
+            const uint32_t rowPtr = allocLocal(ptrValType());
+            if (needsDrop(rowTy)) {
+                const uint32_t rOff = m_exprMemOff[rowArgNode];
+                localGet(m_fpLocal);
+                if (rOff > 0U) {
+                    ptrConst(rOff);
+                    ptrAdd();
+                }
+                localSet(rowPtr);
+                if (!emitMoveToDest(rowNode, rowPtr, rowTy)) {
+                    return false;
+                }
+            } else {
+                if (!emitExpr(rowNode, true)) {
+                    return false;
+                }
+                localSet(rowPtr);
+            }
+
+            const uint32_t slotLoc = allocLocal(ptrValType());
+            const uint32_t genLoc = allocLocal(kValI32);
+            const uint32_t reusedLoc = allocLocal(kValI32);
+            i32Const(0);
+            localSet(reusedLoc);
+
+            if (!isPush) {
+                // Reuse a free-list slot if _free_len > 0.
+                const uint32_t flenLoc = allocLocal(ptrValType());
+                localGet(tPtr);
+                ptrLoad(7U * ps);
+                localTee(flenLoc);
+                ptrEqz();
+                op(0x45U);
+                op(0x04U);
+                op(kBlockVoid);
+                localGet(flenLoc);
+                ptrConst(1U);
+                ptrSub();
+                localSet(flenLoc);
+                localGet(tPtr);
+                localGet(flenLoc);
+                ptrStore(7U * ps);
+                // slot = _free[flen] (u32 -> ptr)
+                localGet(tPtr);
+                ptrLoad(6U * ps);
+                localGet(flenLoc);
+                ptrConst(4U);
+                ptrMul();
+                ptrAdd();
+                memOp(0x28U, 2U, 0U); // i32.load
+                if (m_isMemory64) {
+                    op(0xADU); // i64.extend_i32_u
+                }
+                localSet(slotLoc);
+                // gen = _gen[slot]
+                localGet(tPtr);
+                ptrLoad(4U * ps);
+                localGet(slotLoc);
+                ptrConst(4U);
+                ptrMul();
+                ptrAdd();
+                memOp(0x28U, 2U, 0U);
+                localSet(genLoc);
+                i32Const(1);
+                localSet(reusedLoc);
+                op(0x0BU);
+            }
+
+            // If not reused, append new slot (growing all buffers if len == cap).
+            localGet(reusedLoc);
+            op(0x45U);
+            op(0x04U);
+            op(kBlockVoid);
+            const uint32_t lenLoc = allocLocal(ptrValType());
+            const uint32_t capLoc = allocLocal(ptrValType());
+            localGet(tPtr);
+            ptrLoad(0U);
+            localSet(lenLoc);
+            if (!isPush && m_isMemory64) {
+                localGet(lenLoc);
+                i64Const(0xFFFFFFFFLL);
+                op(0x5AU); // i64.ge_u (slot must fit in u32 for Id[T])
+                op(0x04U);
+                op(kBlockVoid);
+                op(0x00U);
+                op(0x0BU);
+            }
+            localGet(tPtr);
+            ptrLoad(1U * ps);
+            localSet(capLoc);
+            localGet(lenLoc);
+            localGet(capLoc);
+            ptrGeU();
+            op(0x04U);
+            op(kBlockVoid);
+            const uint32_t ncapLoc = allocLocal(ptrValType());
+            localGet(capLoc);
+            ptrConst(ptrHalfMaxVal());
+            ptrGtU();
+            op(0x04U);
+            op(ptrValType());
+            ptrConst(ptrMaxVal());
+            op(0x05U);
+            localGet(capLoc);
+            ptrConst(1U);
+            ptrShl();
+            op(0x0BU);
+            localSet(ncapLoc);
+            localGet(ncapLoc);
+            ptrConst(16U);
+            ptrLtU();
+            op(0x04U);
+            op(kBlockVoid);
+            ptrConst(16U);
+            localSet(ncapLoc);
+            op(0x0BU);
+            localGet(ncapLoc);
+            localGet(lenLoc);
+            ptrLeU();
+            op(0x04U);
+            op(kBlockVoid);
+            op(0x00U); // unreachable if capacity cannot exceed len
+            op(0x0BU);
+
+            // Realloc _gen (ncap * 4)
+            localGet(tPtr);
+            localGet(tPtr);
+            ptrLoad(4U * ps);
+            emitCheckedMulPtrConst(ncapLoc, 4U);
+            ptrConst(4U);
+            opUleb(0x10U, m_reallocFnIdx);
+            ptrStore(4U * ps);
+
+            // Realloc _alive (ncap) and zero [cap..ncap)
+            const uint32_t newAliveLoc = allocLocal(ptrValType());
+            localGet(tPtr);
+            ptrLoad(5U * ps);
+            localGet(ncapLoc);
+            ptrConst(16U);
+            opUleb(0x10U, m_reallocFnIdx);
+            localTee(newAliveLoc);
+            localGet(capLoc);
+            ptrAdd();
+            i32Const(0);
+            localGet(ncapLoc);
+            localGet(capLoc);
+            ptrSub();
+            emitMemFillOp();
+            localGet(tPtr);
+            localGet(newAliveLoc);
+            ptrStore(5U * ps);
+
+            // Realloc each SoA column buffer aligned to >= 16 bytes.
+            for (size_t ci = 0; ci < cn; ++ci) {
+                const uint32_t csz = memTypeSize(ti.cols[ci].type);
+                const uint32_t cal = std::max<uint32_t>(memTypeAlign(ti.cols[ci].type), 16U);
+                localGet(tPtr);
+                localGet(tPtr);
+                ptrLoad((9U + static_cast<uint32_t>(ci)) * ps);
+                emitCheckedMulPtrConst(ncapLoc, csz);
+                ptrConst(cal);
+                opUleb(0x10U, m_reallocFnIdx);
+                ptrStore((9U + static_cast<uint32_t>(ci)) * ps);
+            }
+            localGet(tPtr);
+            localGet(ncapLoc);
+            ptrStore(1U * ps);
+            op(0x0BU); // end grow
+
+            localGet(lenLoc);
+            localSet(slotLoc);
+            localGet(tPtr);
+            localGet(lenLoc);
+            ptrConst(1U);
+            ptrAdd();
+            ptrStore(0U);
+            localGet(tPtr);
+            ptrLoad(4U * ps);
+            localGet(slotLoc);
+            ptrConst(4U);
+            ptrMul();
+            ptrAdd();
+            i32Const(1);
+            memOp(0x36U, 2U, 0U);
+            i32Const(1);
+            localSet(genLoc);
+            op(0x0BU); // end !reused
+
+            // Mark alive[slot] = 1, alive_count += 1, epoch += 1.
+            localGet(tPtr);
+            ptrLoad(5U * ps);
+            localGet(slotLoc);
+            ptrAdd();
+            i32Const(1);
+            memOp(0x3AU, 0U, 0U);
+            localGet(tPtr);
+            localGet(tPtr);
+            ptrLoad(3U * ps);
+            ptrConst(1U);
+            ptrAdd();
+            ptrStore(3U * ps);
+            localGet(tPtr);
+            localGet(tPtr);
+            ptrLoad(2U * ps);
+            ptrConst(1U);
+            ptrAdd();
+            ptrStore(2U * ps);
+
+            // Scatter row fields into SoA columns.
+            const uint32_t dstColLoc = allocLocal(ptrValType());
+            const uint32_t srcColLoc = allocLocal(ptrValType());
+            for (size_t ci = 0; ci < cn; ++ci) {
+                const TypeId cty = ti.cols[ci].type;
+                const uint32_t csz = memTypeSize(cty);
+                const uint32_t roff = tableRowColOffset(rowTy, ci);
+                localGet(tPtr);
+                ptrLoad((9U + static_cast<uint32_t>(ci)) * ps);
+                localGet(slotLoc);
+                if (csz != 1U) {
+                    ptrConst(csz);
+                    ptrMul();
+                }
+                ptrAdd();
+                localSet(dstColLoc);
+                localGet(rowPtr);
+                if (roff > 0U) {
+                    ptrConst(roff);
+                    ptrAdd();
+                }
+                localSet(srcColLoc);
+                emitMemcpyConst(dstColLoc, srcColLoc, csz);
+            }
+
+            if (isPush) {
+                if (!isUnitOrNever(ty)) {
+                    localGet(slotLoc);
+                }
+                return true;
+            }
+            const uint32_t idOutLoc = allocLocal(ptrValType());
+            const uint32_t off = m_exprMemOff[id];
+            localGet(m_fpLocal);
+            if (off > 0U) {
+                ptrConst(off);
+                ptrAdd();
+            }
+            localTee(idOutLoc);
+            localGet(slotLoc);
+            if (m_isMemory64) {
+                op(0xA7U); // i32.wrap_i64
+            }
+            memOp(0x36U, 2U, 0U); // slot
+            localGet(idOutLoc);
+            localGet(genLoc);
+            memOp(0x36U, 2U, 4U); // gen
+            localGet(idOutLoc);
+            return true;
+        }
+        if (tk == TargetKind::TableIsAlive || tk == TargetKind::TableGet || tk == TargetKind::TableRemove) {
+            const bool isGet = (tk == TargetKind::TableGet);
+            const bool isRemove = (tk == TargetKind::TableRemove);
+            const NodeId tNode = m_ast.a[m_ast.listPool[argStart]];
+            const NodeId idNode = m_ast.a[m_ast.listPool[argStart + 1U]];
+            const uint32_t tPtr = allocLocal(ptrValType());
+            if (!emitAddr(tNode)) {
+                return false;
+            }
+            localSet(tPtr);
+            const uint32_t idPtr = allocLocal(ptrValType());
+            if (!emitExpr(idNode, true)) {
+                return false;
+            }
+            localSet(idPtr);
+
+            uint32_t optOutLoc = 0U;
+            if (isGet) {
+                optOutLoc = allocLocal(ptrValType());
+                const uint32_t off = m_exprMemOff[id];
+                localGet(m_fpLocal);
+                if (off > 0U) {
+                    ptrConst(off);
+                    ptrAdd();
+                }
+                localSet(optOutLoc);
+                emitMemzeroConst(optOutLoc, memTypeSize(ty));
+            }
+            const uint32_t aliveResLoc = allocLocal(kValI32);
+            i32Const(0);
+            localSet(aliveResLoc);
+
+            const uint32_t slotPtr = allocLocal(ptrValType());
+            const uint32_t genVal = allocLocal(kValI32);
+            localGet(idPtr);
+            memOp(0x28U, 2U, 0U);
+            if (m_isMemory64) {
+                op(0xADU); // i64.extend_i32_u
+            }
+            localSet(slotPtr);
+            localGet(idPtr);
+            memOp(0x28U, 2U, 4U);
+            localSet(genVal);
+
+            op(0x02U); // block $dead
+            op(kBlockVoid);
+            localGet(genVal);
+            op(0x45U); // gen == 0
+            opUleb(0x0DU, 0U);
+            localGet(slotPtr);
+            localGet(tPtr);
+            ptrLoad(0U); // len
+            ptrGeU();
+            opUleb(0x0DU, 0U);
+            localGet(tPtr);
+            ptrLoad(5U * ps); // alive ptr
+            ptrEqz();
+            opUleb(0x0DU, 0U);
+            localGet(tPtr);
+            ptrLoad(5U * ps);
+            localGet(slotPtr);
+            ptrAdd();
+            memOp(0x2DU, 0U, 0U);
+            op(0x45U);
+            opUleb(0x0DU, 0U);
+            localGet(tPtr);
+            ptrLoad(4U * ps); // gen ptr
+            ptrEqz();
+            opUleb(0x0DU, 0U);
+            localGet(tPtr);
+            ptrLoad(4U * ps);
+            localGet(slotPtr);
+            ptrConst(4U);
+            ptrMul();
+            ptrAdd();
+            memOp(0x28U, 2U, 0U);
+            localGet(genVal);
+            op(0x47U); // i32.ne
+            opUleb(0x0DU, 0U);
+
+            i32Const(1);
+            localSet(aliveResLoc);
+
+            if (isGet) {
+                const TypeId rowTy = m_sema.types.optionInfo(ty).inner;
+                const uint32_t poff = optionPayloadOffset(ty);
+                localGet(optOutLoc);
+                i32Const(1);
+                memOp(0x3AU, 0U, 0U);
+                const uint32_t dstColLoc = allocLocal(ptrValType());
+                const uint32_t srcColLoc = allocLocal(ptrValType());
+                for (size_t ci = 0; ci < cn; ++ci) {
+                    const uint32_t csz = memTypeSize(ti.cols[ci].type);
+                    const uint32_t roff = tableRowColOffset(rowTy, ci);
+                    localGet(optOutLoc);
+                    if (poff + roff > 0U) {
+                        ptrConst(poff + roff);
+                        ptrAdd();
+                    }
+                    localSet(dstColLoc);
+                    localGet(tPtr);
+                    ptrLoad((9U + static_cast<uint32_t>(ci)) * ps);
+                    localGet(slotPtr);
+                    if (csz != 1U) {
+                        ptrConst(csz);
+                        ptrMul();
+                    }
+                    ptrAdd();
+                    localSet(srcColLoc);
+                    emitMemcpyConst(dstColLoc, srcColLoc, csz);
+                }
+            } else if (isRemove) {
+                // Drop owning columns at slot.
+                const uint32_t elemPtr = allocLocal(ptrValType());
+                for (size_t ci = 0; ci < cn; ++ci) {
+                    const TypeId cty = ti.cols[ci].type;
+                    if (needsDrop(cty)) {
+                        const uint32_t csz = memTypeSize(cty);
+                        localGet(tPtr);
+                        ptrLoad((9U + static_cast<uint32_t>(ci)) * ps);
+                        localGet(slotPtr);
+                        if (csz != 1U) {
+                            ptrConst(csz);
+                            ptrMul();
+                        }
+                        ptrAdd();
+                        localSet(elemPtr);
+                        emitDropPtr(elemPtr, cty);
+                    }
+                }
+                // Clear alive[slot], decrement alive_count, increment epoch.
+                localGet(tPtr);
+                ptrLoad(5U * ps);
+                localGet(slotPtr);
+                ptrAdd();
+                i32Const(0);
+                memOp(0x3AU, 0U, 0U);
+                localGet(tPtr);
+                localGet(tPtr);
+                ptrLoad(3U * ps);
+                ptrConst(1U);
+                ptrSub();
+                ptrStore(3U * ps);
+                localGet(tPtr);
+                localGet(tPtr);
+                ptrLoad(2U * ps);
+                ptrConst(1U);
+                ptrAdd();
+                ptrStore(2U * ps);
+
+                // If gen < 0xFFFFFFFF, increment gen and push slot to free list.
+                localGet(genVal);
+                i32Const(static_cast<int32_t>(0xFFFFFFFFU));
+                op(0x49U); // i32.lt_u
+                op(0x04U);
+                op(kBlockVoid);
+                localGet(tPtr);
+                ptrLoad(4U * ps);
+                localGet(slotPtr);
+                ptrConst(4U);
+                ptrMul();
+                ptrAdd();
+                localGet(genVal);
+                i32Const(1);
+                op(0x6AU);
+                memOp(0x36U, 2U, 0U);
+
+                const uint32_t flenLoc = allocLocal(ptrValType());
+                const uint32_t fcapLoc = allocLocal(ptrValType());
+                localGet(tPtr);
+                ptrLoad(7U * ps);
+                localSet(flenLoc);
+                localGet(tPtr);
+                ptrLoad(8U * ps);
+                localSet(fcapLoc);
+                localGet(flenLoc);
+                localGet(fcapLoc);
+                ptrGeU();
+                op(0x04U);
+                op(kBlockVoid);
+                const uint32_t nfcapLoc = allocLocal(ptrValType());
+                localGet(fcapLoc);
+                ptrConst(ptrHalfMaxVal());
+                ptrGtU();
+                op(0x04U);
+                op(ptrValType());
+                ptrConst(ptrMaxVal());
+                op(0x05U);
+                localGet(fcapLoc);
+                ptrConst(1U);
+                ptrShl();
+                op(0x0BU);
+                localSet(nfcapLoc);
+                localGet(nfcapLoc);
+                ptrConst(16U);
+                ptrLtU();
+                op(0x04U);
+                op(kBlockVoid);
+                ptrConst(16U);
+                localSet(nfcapLoc);
+                op(0x0BU);
+                localGet(nfcapLoc);
+                localGet(flenLoc);
+                ptrLeU();
+                op(0x04U);
+                op(kBlockVoid);
+                op(0x00U); // unreachable if free-list capacity cannot exceed flen
+                op(0x0BU);
+                localGet(tPtr);
+                localGet(tPtr);
+                ptrLoad(6U * ps);
+                emitCheckedMulPtrConst(nfcapLoc, 4U);
+                ptrConst(4U);
+                opUleb(0x10U, m_reallocFnIdx);
+                ptrStore(6U * ps);
+                localGet(tPtr);
+                localGet(nfcapLoc);
+                ptrStore(8U * ps);
+                op(0x0BU);
+
+                localGet(tPtr);
+                ptrLoad(6U * ps);
+                localGet(flenLoc);
+                ptrConst(4U);
+                ptrMul();
+                ptrAdd();
+                localGet(slotPtr);
+                if (m_isMemory64) {
+                    op(0xA7U);
+                }
+                memOp(0x36U, 2U, 0U);
+                localGet(tPtr);
+                localGet(flenLoc);
+                ptrConst(1U);
+                ptrAdd();
+                ptrStore(7U * ps);
+                op(0x0BU);
+            }
+            op(0x0BU); // end $dead
+
+            if (isGet) {
+                localGet(optOutLoc);
+            } else {
+                localGet(aliveResLoc);
+            }
+            return true;
+        }
+        return false;
+    }
+
     bool emitField(NodeId id, TypeId ty)
     {
-        if (m_sema.nodeTargetKinds[id] == TargetKind::SimdLane) {
+        const TargetKind ftk = m_sema.nodeTargetKinds[id];
+        if (ftk == TargetKind::SimdLane) {
             const NodeId base = m_ast.a[id];
             const TypeId vecTy = unwrapDistinct(m_sema.nodeTypes[base]);
             if (!isSimd128(vecTy)) {
@@ -2965,6 +6566,58 @@ private:
                 return false;
             }
             return emitSimdExtractLane(m_ast.spans[id], vecTy, static_cast<uint8_t>(m_sema.nodeTargets[id]));
+        }
+        if (ftk == TargetKind::TableColField) {
+            const NodeId colAccess = m_ast.a[id];
+            const NodeId tblNode = m_ast.a[colAccess];
+            const uint32_t colIdx = m_sema.nodeTargets[id];
+            const uint32_t ps = ptrSize();
+            const uint32_t tPtr = allocLocal(ptrValType());
+            if (!emitAddr(tblNode)) {
+                return false;
+            }
+            localSet(tPtr);
+            // Trap if table is not dense (_alive_count != len).
+            localGet(tPtr);
+            ptrLoad(3U * ps);
+            localGet(tPtr);
+            ptrLoad(0U);
+            ptrNe();
+            op(0x04U);
+            op(kBlockVoid);
+            op(0x00U); // unreachable
+            op(0x0BU);
+
+            const uint32_t outLoc = allocLocal(ptrValType());
+            const uint32_t off = m_exprMemOff[id];
+            localGet(m_fpLocal);
+            if (off > 0U) {
+                ptrConst(off);
+                ptrAdd();
+            }
+            localTee(outLoc);
+            localGet(tPtr);
+            ptrLoad((9U + colIdx) * ps);
+            ptrStore(0U);
+            localGet(outLoc);
+            localGet(tPtr);
+            ptrLoad(0U);
+            ptrStore(ps);
+            localGet(outLoc);
+            return true;
+        }
+        if (ftk == TargetKind::OptionNone || ftk == TargetKind::IdNull) {
+            const uint32_t outLoc = allocLocal(ptrValType());
+            const uint32_t off = m_exprMemOff[id];
+            localGet(m_fpLocal);
+            if (off > 0U) {
+                ptrConst(off);
+                ptrAdd();
+            }
+            localSet(outLoc);
+            emitMemzeroConst(outLoc, memTypeSize(ty));
+            localGet(outLoc);
+            return true;
         }
         if (!emitAddr(id)) {
             return false;
@@ -3004,7 +6657,8 @@ private:
 
     bool emitStructLit(NodeId id, TypeId ty)
     {
-        if (m_sema.types.kindOf(ty) != TypeKind::Struct) {
+        const TypeKind tk = m_sema.types.kindOf(ty);
+        if (tk != TypeKind::Struct && tk != TypeKind::TableRow) {
             fail(m_ast.spans[id], std::string("unsupported struct literal type in ") + targetTag());
             return false;
         }
@@ -3018,10 +6672,58 @@ private:
         localSet(baseTmp);
         emitMemzeroConst(baseTmp, memTypeSize(ty));
 
-        const auto& si = m_sema.types.structInfo(ty);
-        const auto sl = computeStructLayout(ty);
         const uint32_t s = m_ast.a[id];
         const uint32_t c = m_ast.b[id];
+        if (tk == TypeKind::TableRow) {
+            const TypeId tblTy = m_sema.types.tableRowTarget(ty);
+            const auto& ti = m_sema.types.tableInfo(tblTy);
+            for (uint32_t i = 0; i < c; ++i) {
+                const NodeId fi = m_ast.listPool[s + i];
+                const SymId fname = m_ast.names[fi];
+                const NodeId fval = m_ast.a[fi];
+                for (size_t k = 0; k < ti.cols.size(); ++k) {
+                    if (ti.cols[k].name == fname) {
+                        const uint32_t foff = tableRowColOffset(ty, k);
+                        const TypeId fty = ti.cols[k].type;
+                        if (isAggregate(fty)) {
+                            const uint32_t dstTmp = allocLocal(ptrValType());
+                            localGet(baseTmp);
+                            if (foff > 0U) {
+                                ptrConst(foff);
+                                ptrAdd();
+                            }
+                            localSet(dstTmp);
+                            if (needsDrop(fty)) {
+                                if (!emitMoveToDest(fval, dstTmp, fty)) {
+                                    return false;
+                                }
+                            } else {
+                                const uint32_t srcTmp = allocLocal(ptrValType());
+                                if (!emitExpr(fval, true)) {
+                                    return false;
+                                }
+                                localSet(srcTmp);
+                                emitMemcpyConst(dstTmp, srcTmp, memTypeSize(fty));
+                            }
+                        } else {
+                            localGet(baseTmp);
+                            if (!emitExpr(fval, true)) {
+                                return false;
+                            }
+                            if (!emitStoreTyped(m_ast.spans[fi], fty, foff)) {
+                                return false;
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
+            localGet(baseTmp);
+            return true;
+        }
+
+        const auto& si = m_sema.types.structInfo(ty);
+        const auto sl = computeStructLayout(ty);
         for (uint32_t i = 0; i < c; ++i) {
             const NodeId fi = m_ast.listPool[s + i];
             const SymId fname = m_ast.names[fi];
@@ -3029,26 +6731,33 @@ private:
             for (size_t k = 0; k < si.fields.size() && k < sl.fieldOffsets.size(); ++k) {
                 if (si.fields[k].name == fname) {
                     const uint32_t foff = sl.fieldOffsets[k];
-                    if (isAggregate(si.fields[k].type)) {
+                    const TypeId fty = si.fields[k].type;
+                    if (isAggregate(fty)) {
                         const uint32_t dstTmp = allocLocal(ptrValType());
-                        const uint32_t srcTmp = allocLocal(ptrValType());
                         localGet(baseTmp);
                         if (foff > 0U) {
                             ptrConst(foff);
                             ptrAdd();
                         }
                         localSet(dstTmp);
-                        if (!emitExpr(fval, true)) {
-                            return false;
+                        if (needsDrop(fty)) {
+                            if (!emitMoveToDest(fval, dstTmp, fty)) {
+                                return false;
+                            }
+                        } else {
+                            const uint32_t srcTmp = allocLocal(ptrValType());
+                            if (!emitExpr(fval, true)) {
+                                return false;
+                            }
+                            localSet(srcTmp);
+                            emitMemcpyConst(dstTmp, srcTmp, memTypeSize(fty));
                         }
-                        localSet(srcTmp);
-                        emitMemcpyConst(dstTmp, srcTmp, memTypeSize(si.fields[k].type));
                     } else {
                         localGet(baseTmp);
                         if (!emitExpr(fval, true)) {
                             return false;
                         }
-                        if (!emitStoreTyped(m_ast.spans[fi], si.fields[k].type, foff)) {
+                        if (!emitStoreTyped(m_ast.spans[fi], fty, foff)) {
                             return false;
                         }
                     }
@@ -3080,18 +6789,24 @@ private:
             const uint32_t off = i * elemSz;
             if (isAggregate(ai.elem)) {
                 const uint32_t dstTmp = allocLocal(ptrValType());
-                const uint32_t srcTmp = allocLocal(ptrValType());
                 localGet(baseTmp);
                 if (off > 0U) {
                     ptrConst(off);
                     ptrAdd();
                 }
                 localSet(dstTmp);
-                if (!emitExpr(elemExpr, true)) {
-                    return false;
+                if (needsDrop(ai.elem)) {
+                    if (!emitMoveToDest(elemExpr, dstTmp, ai.elem)) {
+                        return false;
+                    }
+                } else {
+                    const uint32_t srcTmp = allocLocal(ptrValType());
+                    if (!emitExpr(elemExpr, true)) {
+                        return false;
+                    }
+                    localSet(srcTmp);
+                    emitMemcpyConst(dstTmp, srcTmp, elemSz);
                 }
-                localSet(srcTmp);
-                emitMemcpyConst(dstTmp, srcTmp, elemSz);
             } else {
                 localGet(baseTmp);
                 if (!emitExpr(elemExpr, true)) {
@@ -3109,7 +6824,7 @@ private:
     // ---- Wasm 3.0 tail call (return_call 0x12) helpers ----
     bool canEmitTailCall(NodeId callId, size_t& outCalleeIdx) const
     {
-        if (m_hasSret) {
+        if (m_hasSret || !m_cleanups.empty() || !m_tempDrops.empty()) {
             return false;
         }
         if (m_sema.nodeTargetKinds[callId] != TargetKind::Fn) {
@@ -3178,22 +6893,41 @@ private:
         const auto& callee = m_sema.fns[calleeIdx];
         const uint32_t argStart = m_ast.a[cur];
         const uint32_t argCount = m_ast.b[cur];
+        const size_t tempFloor = m_tempDrops.size();
+        std::vector<uint32_t> argLocs;
+        argLocs.reserve(argCount);
         for (uint32_t i = 0; i < argCount; ++i) {
             const NodeId argExpr = m_ast.a[m_ast.listPool[argStart + i]];
-            const bool byPtr = (i < callee.params.size())
-                && (callee.params[i].mode == ParamMode::Inout || isAggregate(callee.params[i].type));
+            const bool hasParam = (i < callee.params.size());
+            const bool byPtr =
+                hasParam && (callee.params[i].mode == ParamMode::Inout || isAggregate(callee.params[i].type));
+            const uint8_t argVt =
+                byPtr ? ptrValType() : wasmValType(hasParam ? callee.params[i].type : m_sema.nodeTypes[argExpr]);
+            const uint32_t argLoc = allocLocal(argVt);
             if (byPtr) {
                 if (!emitAddr(argExpr)) {
+                    m_tempDrops.resize(tempFloor);
                     return false;
                 }
             } else {
                 if (!emitExpr(argExpr, true)) {
+                    m_tempDrops.resize(tempFloor);
                     return false;
                 }
             }
+            localSet(argLoc);
+            argLocs.push_back(argLoc);
+        }
+        // Drain any owning rvalue temporaries created during argument evaluation while the caller's frame is still
+        // live.
+        if (m_tempDrops.size() > tempFloor) {
+            emitDrainTempDrops(tempFloor);
         }
         // Restore caller shadow stack before tail call so deep recursion stays O(1) in both Wasm and shadow stack.
         emitRestoreSp();
+        for (uint32_t loc : argLocs) {
+            localGet(loc);
+        }
         opUleb(0x12U, m_wasmFnIndex[calleeIdx]); // return_call
         outEmitted = true;
         return true;
@@ -3778,66 +7512,62 @@ private:
         return true;
     }
 
-    bool emitSimdArrayOffsetChecked(Span sp, NodeId offExpr, TypeId arrTy, uint32_t lanes, uint32_t& outOffPtr)
+    bool emitSimdSliceOffsetChecked(NodeId offExpr, uint32_t lenLoc, uint32_t lanes, uint32_t& outOffPtr)
     {
-        if (m_sema.types.kindOf(arrTy) != TypeKind::Array) {
-            fail(sp, std::string("SIMD load/store requires a fixed-size array in ") + targetTag());
-            return false;
-        }
+        // Trap if lanes > lenLoc BEFORE evaluating offExpr (matching self-hosted eval order).
+        ptrConst(lanes);
+        localGet(lenLoc);
+        ptrGtU();
+        op(0x04U);
+        op(kBlockVoid);
+        op(0x00U); // unreachable
+        op(0x0BU);
+
         if (!emitExpr(offExpr, true)) {
             return false;
         }
         const TypeId offTy = unwrapDistinct(m_sema.nodeTypes[offExpr]);
         const uint8_t offVt = wasmValType(offTy);
         outOffPtr = allocLocal(ptrValType());
-        const uint64_t arrLen = m_sema.types.arrayInfo(arrTy).length;
 
         if (m_isMemory64) {
             if (offVt == kValI32) {
                 op(isSigned(offTy) ? 0xACU : 0xADU);
             }
             localTee(outOffPtr);
-            if (lanes > arrLen) {
-                op(0x1AU); // drop
-                op(0x00U); // unreachable
-            } else {
-                i64Const(static_cast<int64_t>(arrLen - lanes));
-                op(0x56U); // i64.gt_u
-                op(0x04U);
-                op(kBlockVoid);
-                op(0x00U);
-                op(0x0BU);
-            }
+            localGet(lenLoc);
+            i64Const(static_cast<int64_t>(lanes));
+            op(0x7DU); // i64.sub
+            op(0x56U); // i64.gt_u
+            op(0x04U);
+            op(kBlockVoid);
+            op(0x00U);
+            op(0x0BU);
         } else if (offVt == kValI64) {
             const uint32_t off64 = allocLocal(kValI64);
             localTee(off64);
-            if (lanes > arrLen) {
-                op(0x1AU);
-                op(0x00U);
-            } else {
-                i64Const(static_cast<int64_t>(arrLen - lanes));
-                op(0x56U); // i64.gt_u
-                op(0x04U);
-                op(kBlockVoid);
-                op(0x00U);
-                op(0x0BU);
-            }
+            localGet(lenLoc);
+            op(0xADU); // i64.extend_i32_u
+            i64Const(static_cast<int64_t>(lanes));
+            op(0x7DU); // i64.sub
+            op(0x56U); // i64.gt_u
+            op(0x04U);
+            op(kBlockVoid);
+            op(0x00U);
+            op(0x0BU);
             localGet(off64);
             op(0xA7U); // i32.wrap_i64
             localSet(outOffPtr);
         } else {
             localTee(outOffPtr);
-            if (lanes > arrLen) {
-                op(0x1AU);
-                op(0x00U);
-            } else {
-                i32Const(static_cast<int32_t>(static_cast<uint32_t>(arrLen - lanes)));
-                op(0x4BU); // i32.gt_u
-                op(0x04U);
-                op(kBlockVoid);
-                op(0x00U);
-                op(0x0BU);
-            }
+            localGet(lenLoc);
+            i32Const(static_cast<int32_t>(lanes));
+            op(0x6BU); // i32.sub
+            op(0x4BU); // i32.gt_u
+            op(0x04U);
+            op(kBlockVoid);
+            op(0x00U);
+            op(0x0BU);
         }
         return true;
     }
@@ -3881,24 +7611,19 @@ private:
             const NodeId srcExpr = m_ast.a[m_ast.listPool[argStart]];
             const NodeId offExpr = m_ast.a[m_ast.listPool[argStart + 1U]];
             const uint32_t elemSz = memTypeSize(sv.elem);
-            const TypeId srcTy = unwrapDistinct(m_sema.nodeTypes[srcExpr]);
-            const uint32_t baseLocal = allocLocal(ptrValType());
-            if (!emitAddr(srcExpr)) {
+            uint32_t baseLocal = 0U;
+            uint32_t lenLocal = 0U;
+            if (!emitSliceOrVecDataLen(m_ast.spans[id], srcExpr, baseLocal, lenLocal)) {
                 return false;
             }
-            localSet(baseLocal);
             uint32_t offPtr = 0U;
-            if (!emitSimdArrayOffsetChecked(m_ast.spans[id], offExpr, srcTy, sv.lanes, offPtr)) {
+            if (!emitSimdSliceOffsetChecked(offExpr, lenLocal, sv.lanes, offPtr)) {
                 return false;
             }
             localGet(baseLocal);
-            localGet(offPtr);
-            if (elemSz != 1U) {
-                ptrConst(elemSz);
-                ptrMul();
-            }
+            emitCheckedMulPtrConst(offPtr, elemSz);
             ptrAdd();
-            opSimdMem(0x00U, 0U, 0U); // v128.load (align=0 for arbitrary array element offset)
+            opSimdMem(0x00U, 0U, 0U); // v128.load (align=0 for arbitrary element offset)
             return true;
         }
 
@@ -3907,22 +7632,17 @@ private:
             const NodeId offExpr = m_ast.a[m_ast.listPool[argStart + 1U]];
             const NodeId valExpr = m_ast.a[m_ast.listPool[argStart + 2U]];
             const uint32_t elemSz = memTypeSize(sv.elem);
-            const TypeId dstTy = unwrapDistinct(m_sema.nodeTypes[dstExpr]);
-            const uint32_t baseLocal = allocLocal(ptrValType());
-            if (!emitAddr(dstExpr)) {
+            uint32_t baseLocal = 0U;
+            uint32_t lenLocal = 0U;
+            if (!emitSliceOrVecDataLen(m_ast.spans[id], dstExpr, baseLocal, lenLocal)) {
                 return false;
             }
-            localSet(baseLocal);
             uint32_t offPtr = 0U;
-            if (!emitSimdArrayOffsetChecked(m_ast.spans[id], offExpr, dstTy, sv.lanes, offPtr)) {
+            if (!emitSimdSliceOffsetChecked(offExpr, lenLocal, sv.lanes, offPtr)) {
                 return false;
             }
             localGet(baseLocal);
-            localGet(offPtr);
-            if (elemSz != 1U) {
-                ptrConst(elemSz);
-                ptrMul();
-            }
+            emitCheckedMulPtrConst(offPtr, elemSz);
             ptrAdd();
             if (!emitExpr(valExpr, true)) {
                 return false;
