@@ -37,12 +37,18 @@ pub struct ResolvedSymbol {
     has_def: bool,
 }
 
+struct DotSegment {
+    name: String,
+    index_count: u32,
+}
+
 struct CompletionCursorCtx {
     offset: u32,
     prefix_start: u32,
     in_comment_or_string: bool,
+    has_dot_receiver: bool,
     prefix: String,
-    dot_chain: Vec[String],
+    dot_chain: Vec[DotSegment],
 }
 
 struct LexLocal {
@@ -1024,6 +1030,112 @@ fn is_offset_in_comment_or_string(content: Str, offset: u32) -> bool {
     in_str or in_byte
 }
 
+fn find_open_bracket_in_window(content: Str, win_start: usize, close_pos: usize) -> Option[usize] needs Alloc {
+    var stack = Vec.[usize].new()
+    var in_str = false
+    var in_byte = false
+    var in_comment = false
+    var i = win_start
+    loop {
+        if i > close_pos { break }
+        let ch = content[i]
+        if in_comment {
+            if ch == '\n' { in_comment = false }
+            i = i + 1usize
+            continue
+        }
+        if in_str {
+            if (ch == '\\') and ((i + 1usize) <= close_pos) and (content[i + 1usize] != '\n') and (content[i + 1usize] != '\r') {
+                i = i + 2usize
+                continue
+            }
+            if (ch == '"') or (ch == '\n') or (ch == '\r') { in_str = false }
+            i = i + 1usize
+            continue
+        }
+        if in_byte {
+            if (ch == '\\') and ((i + 1usize) <= close_pos) and (content[i + 1usize] != '\n') and (content[i + 1usize] != '\r') {
+                i = i + 2usize
+                continue
+            }
+            if (ch == '\'') or (ch == '\n') or (ch == '\r') { in_byte = false }
+            i = i + 1usize
+            continue
+        }
+        if (ch == '/') and ((i + 1usize) <= close_pos) and (content[i + 1usize] == '/') {
+            in_comment = true
+            i = i + 2usize
+            continue
+        }
+        if ch == '"' {
+            in_str = true
+            i = i + 1usize
+            continue
+        }
+        if ch == '\'' {
+            in_byte = true
+            i = i + 1usize
+            continue
+        }
+        if ch == '[' {
+            Vec.push(inout stack, i)
+        } else if ch == ']' {
+            let slen = Vec.len(stack)
+            if i == close_pos {
+                if slen > 0usize {
+                    return Option.[usize].Some(stack[slen - 1usize])
+                }
+                return Option.[usize].None
+            }
+            if slen > 0usize {
+                let _ = Vec.pop(inout stack)
+            }
+        }
+        i = i + 1usize
+    }
+    Option.[usize].None
+}
+
+fn find_matching_open_bracket(content: Str, close_pos: usize) -> Option[usize] needs Alloc {
+    if (close_pos >= Slice.len(content)) or (content[close_pos] != ']') {
+        return Option.[usize].None
+    }
+    var line_start: usize = 0usize
+    if close_pos > 0usize {
+        var scan = close_pos - 1usize
+        loop {
+            if content[scan] == '\n' {
+                line_start = scan + 1usize
+                break
+            }
+            if scan == 0usize { break }
+            scan = scan - 1usize
+        }
+    }
+    match find_open_bracket_in_window(content, line_start, close_pos) {
+        .Some(idx) => { return Option.[usize].Some(idx) }
+        .None => {}
+    }
+    if line_start == 0usize {
+        return Option.[usize].None
+    }
+    var win_start = if close_pos > 4096usize { close_pos - 4096usize } else { 0usize }
+    if win_start > 0usize {
+        loop {
+            if win_start >= line_start { break }
+            if content[win_start] == '\n' {
+                win_start = win_start + 1usize
+                break
+            }
+            win_start = win_start + 1usize
+        }
+    }
+    if win_start < line_start {
+        return find_open_bracket_in_window(content, win_start, close_pos)
+    }
+    Option.[usize].None
+}
+
 fn extract_completion_context(content: Str, offset: u32) -> CompletionCursorCtx needs Alloc {
     let total = Slice.len(content)
     let clamped_u = if usize.from(offset) < total { usize.from(offset) } else { total }
@@ -1033,8 +1145,9 @@ fn extract_completion_context(content: Str, offset: u32) -> CompletionCursorCtx 
             offset: clamped,
             prefix_start: clamped,
             in_comment_or_string: true,
+            has_dot_receiver: false,
             prefix: String.new(),
-            dot_chain: Vec.[String].new(),
+            dot_chain: Vec.[DotSegment].new(),
         }
     }
     var p_start = clamped_u
@@ -1044,45 +1157,97 @@ fn extract_completion_context(content: Str, offset: u32) -> CompletionCursorCtx 
     }
     let prefix = String.from_str(Slice.sub(content, p_start, clamped_u))
 
+    // Detect whether a receiver expression immediately precedes a member-access dot.
+    var has_dot_receiver = false
+    if (p_start >= 2usize) and (content[p_start - 1usize] == '.') and (content[p_start - 2usize] != '.') {
+        let prev_ch = content[p_start - 2usize]
+        let is_postfix_try = (prev_ch == '?') and ((p_start < 3usize) or (content[p_start - 3usize] != '?'))
+        if lsp_protocol.is_ident_char(prev_ch) or (prev_ch == ']') or (prev_ch == ')') or
+            (prev_ch == '}') or (prev_ch == '"') or (prev_ch == '\'') or is_postfix_try {
+            has_dot_receiver = true
+        }
+    }
+
     var pos = p_start
-    var rev = Vec.[String].new()
-    loop {
-        if (pos == 0usize) or (content[pos - 1usize] != '.') { break }
-        var seg_end = pos - 1usize
-        if seg_end == 0usize { break }
-        if content[seg_end - 1usize] == ']' {
-            var depth: i32 = 1
-            var scan = seg_end - 1usize
-            loop {
-                if (scan == 0usize) or (depth <= 0) { break }
-                scan = scan - 1usize
-                if content[scan] == ']' { depth = depth + 1 }
-                else if content[scan] == '[' { depth = depth - 1 }
-            }
-            if (depth != 0) or (scan == 0usize) or (content[scan - 1usize] != '.') {
+    var rev = Vec.[DotSegment].new()
+    var truncated = false
+    if has_dot_receiver {
+        loop {
+            if (pos == 0usize) or (content[pos - 1usize] != '.') { break }
+            if (pos >= 2usize) and (content[pos - 2usize] == '.') { break }
+            var seg_end = pos - 1usize
+            if seg_end == 0usize {
+                truncated = true
                 break
             }
-            seg_end = scan - 1usize
+            var index_count: u32 = 0u32
+            loop {
+                if (seg_end == 0usize) or (content[seg_end - 1usize] != ']') { break }
+                match find_matching_open_bracket(content, seg_end - 1usize) {
+                    .Some(open_idx) => {
+                        if (open_idx > 0usize) and (content[open_idx - 1usize] == '.') {
+                            if (open_idx >= 2usize) and (content[open_idx - 2usize] == '.') {
+                                truncated = true
+                                break
+                            }
+                            seg_end = open_idx - 1usize
+                        } else {
+                            index_count = index_count + 1u32
+                            seg_end = open_idx
+                        }
+                    }
+                    .None => {
+                        truncated = true
+                        break
+                    }
+                }
+            }
+            if truncated { break }
+            var seg_start = seg_end
+            loop {
+                if (seg_start == 0usize) or (!lsp_protocol.is_ident_char(content[seg_start - 1usize])) { break }
+                seg_start = seg_start - 1usize
+            }
+            if seg_start == seg_end {
+                truncated = true
+                break
+            }
+            Vec.push(
+                inout rev,
+                DotSegment.{
+                    name: String.from_str(Slice.sub(content, seg_start, seg_end)),
+                    index_count: index_count,
+                },
+            )
+            pos = seg_start
+            if Vec.len(rev) >= 16usize {
+                if (pos > 0usize) and (content[pos - 1usize] == '.') and ((pos < 2usize) or (content[pos - 2usize] != '.')) {
+                    truncated = true
+                }
+                break
+            }
         }
-        var seg_start = seg_end
-        loop {
-            if (seg_start == 0usize) or (!lsp_protocol.is_ident_char(content[seg_start - 1usize])) { break }
-            seg_start = seg_start - 1usize
-        }
-        if seg_start == seg_end { break }
-        Vec.push(inout rev, String.from_str(Slice.sub(content, seg_start, seg_end)))
-        pos = seg_start
-        if Vec.len(rev) >= 16usize { break }
+    }
+    if truncated {
+        Vec.clear(inout rev)
     }
     let rn = Vec.len(rev)
-    var chain = Vec.[String].with_capacity(rn)
+    var chain = Vec.[DotSegment].with_capacity(rn)
     for i in 0usize..rn {
-        Vec.push(inout chain, String.from_str(String.as_str(rev[(rn - 1usize) - i])))
+        let src_i = (rn - 1usize) - i
+        Vec.push(
+            inout chain,
+            DotSegment.{
+                name: String.from_str(String.as_str(rev[src_i].name)),
+                index_count: rev[src_i].index_count,
+            },
+        )
     }
     CompletionCursorCtx.{
         offset: clamped,
         prefix_start: u32.trunc(p_start),
         in_comment_or_string: false,
+        has_dot_receiver: has_dot_receiver,
         prefix: move prefix,
         dot_chain: move chain,
     }
@@ -1131,6 +1296,7 @@ fn normalize_type_text(raw: Str, impl_target: Str) -> String needs Alloc {
 }
 
 fn infer_simple_init_type(
+    content: Str,
     in toks: token.TokenPool,
     in strings: intern.StringInterner,
     start_idx: usize,
@@ -1163,7 +1329,9 @@ fn infer_simple_init_type(
             head = String.from_str(second)
             cur = cur + 2usize
         }
+        var gen_args = String.new()
         if ((cur + 1usize) <= end_idx) and (toks.kinds[cur] == token.TOK_DOT) and (toks.kinds[cur + 1usize] == token.TOK_LBRACKET) {
+            let lb_off = usize.from(toks.offs[cur + 1usize])
             var scan = cur + 2usize
             var depth: i32 = 1
             loop {
@@ -1171,6 +1339,12 @@ fn infer_simple_init_type(
                 if toks.kinds[scan] == token.TOK_LBRACKET { depth = depth + 1 }
                 else if toks.kinds[scan] == token.TOK_RBRACKET { depth = depth - 1 }
                 scan = scan + 1usize
+            }
+            if (depth == 0) and (scan > (cur + 2usize)) {
+                let rb_end = usize.from(toks.offs[scan - 1usize] + toks.lens[scan - 1usize])
+                if (lb_off < rb_end) and (rb_end <= Slice.len(content)) {
+                    gen_args = String.from_str(Slice.sub(content, lb_off, rb_end))
+                }
             }
             cur = scan
         }
@@ -1183,7 +1357,12 @@ fn infer_simple_init_type(
                 let hs = String.as_str(head)
                 let meth = intern.get(strings, toks.syms[cur + 1usize])
                 if hs == "Vec" {
-                    if (meth == "new") or (meth == "with_capacity") { return String.from_str("Vec") }
+                    if (meth == "new") or (meth == "with_capacity") {
+                        if !String.is_empty(gen_args) {
+                            return String.fmt("Vec{}", String.as_str(gen_args))
+                        }
+                        return String.from_str("Vec")
+                    }
                     if meth == "as_slice" { return String.from_str("view [T]") }
                     if meth == "as_mut_slice" { return String.from_str("view mut [T]") }
                     if (meth == "len") or (meth == "capacity") { return String.from_str("usize") }
@@ -1195,7 +1374,12 @@ fn infer_simple_init_type(
                     if meth == "len" { return String.from_str("usize") }
                     if meth == "is_empty" { return String.from_str("bool") }
                 } else if hs == "TempVec" {
-                    if (meth == "new") or (meth == "with_capacity") { return String.from_str("TempVec") }
+                    if (meth == "new") or (meth == "with_capacity") {
+                        if !String.is_empty(gen_args) {
+                            return String.fmt("TempVec{}", String.as_str(gen_args))
+                        }
+                        return String.from_str("TempVec")
+                    }
                     if meth == "as_slice" { return String.from_str("view [T]") }
                     if meth == "as_mut_slice" { return String.from_str("view mut [T]") }
                     if meth == "len" { return String.from_str("usize") }
@@ -1288,6 +1472,7 @@ fn stack_inside_fn(in stack: Vec[ScopeFrame]) -> bool {
 }
 
 fn commit_pending_let(
+    content: Str,
     inout pl: PendingLet,
     inout stack: Vec[ScopeFrame],
     in toks: token.TokenPool,
@@ -1301,7 +1486,7 @@ fn commit_pending_let(
         if (Vec.len(pl.locals) == 1usize) and String.is_empty(pl.locals[0usize].type_text) and
             (pl.init_start_tok > 0usize) and (end_tok_idx >= pl.init_start_tok) {
             let impl_tgt = stack_current_impl_target(stack)
-            pl.locals[0usize].type_text = infer_simple_init_type(toks, strings, pl.init_start_tok, end_tok_idx, impl_tgt)
+            pl.locals[0usize].type_text = infer_simple_init_type(content, toks, strings, pl.init_start_tok, end_tok_idx, impl_tgt)
         }
         let lc = Vec.len(pl.locals)
         for j in 0usize..lc {
@@ -1365,10 +1550,10 @@ fn scan_lexical_scope(content: Str, cursor_off: u32, prefix_start: u32) -> LexSc
         if pending_let.active and pending_let.saw_eq and (Vec.len(stack) == pending_let.brace_depth) and
             (paren_depth == pending_let.paren_depth) and (bracket_depth == pending_let.bracket_depth) {
             if k == token.TOK_SEMI {
-                commit_pending_let(inout pending_let, inout stack, toks, strings, if i > 1usize { i - 1usize } else { 0usize }, prefix_start)
+                commit_pending_let(content, inout pending_let, inout stack, toks, strings, if i > 1usize { i - 1usize } else { 0usize }, prefix_start)
             } else if token.preceded_by_newline(toks, u32.trunc(i)) and (pending_let.last_init_tok_end > pending_let.eq_end_off) and
                 (!is_trailing_continuation_tok(pending_let.last_init_tok_kind)) and (!is_continuation_op_tok(k)) {
-                commit_pending_let(inout pending_let, inout stack, toks, strings, if i > 1usize { i - 1usize } else { 0usize }, prefix_start)
+                commit_pending_let(content, inout pending_let, inout stack, toks, strings, if i > 1usize { i - 1usize } else { 0usize }, prefix_start)
             } else {
                 pending_let.last_init_tok_end = toks.offs[i] + toks.lens[i]
                 pending_let.last_init_tok_kind = k
@@ -1655,7 +1840,7 @@ fn scan_lexical_scope(content: Str, cursor_off: u32, prefix_start: u32) -> LexSc
         if stack_inside_fn(stack) and (paren_depth == 0) and (bracket_depth == 0) {
             if (k == token.TOK_KW_LET) or (k == token.TOK_KW_VAR) {
                 if pending_let.active {
-                    commit_pending_let(inout pending_let, inout stack, toks, strings, if i > 1usize { i - 1usize } else { 0usize }, prefix_start)
+                    commit_pending_let(content, inout pending_let, inout stack, toks, strings, if i > 1usize { i - 1usize } else { 0usize }, prefix_start)
                 }
                 var pl = empty_pending_let()
                 pl.start_off = toks.offs[i]
@@ -1934,7 +2119,7 @@ fn scan_lexical_scope(content: Str, cursor_off: u32, prefix_start: u32) -> LexSc
         (!is_trailing_continuation_tok(pending_let.last_init_tok_kind)) {
         let tail = Slice.sub(content, usize.from(pending_let.last_init_tok_end), clamped_u)
         if query.contains_substr(tail, "\n") or query.contains_substr(tail, ";") {
-            commit_pending_let(inout pending_let, inout stack, toks, strings, n, prefix_start)
+            commit_pending_let(content, inout pending_let, inout stack, toks, strings, n, prefix_start)
         }
     }
     if pending_let.active {
@@ -2518,10 +2703,202 @@ fn add_members_for_sema_type(
     }
 }
 
+struct ResolvedLexOwner {
+    type_name: String,
+    mod_id: u32,
+    file_id: u32,
+    valid: bool,
+}
+
+struct SteppedAstField {
+    type_text: String,
+    owner_mod: u32,
+    owner_file: u32,
+}
+
+fn resolve_lex_owner(in doc: AnalyzedDoc, raw_ty: Str, cur_mod: u32, cur_file: u32) -> ResolvedLexOwner needs Alloc {
+    let base_ty = strip_generic_suffix(raw_ty)
+    let blen = Slice.len(base_ty)
+    if blen == 0usize {
+        return ResolvedLexOwner.{
+            type_name: String.new(),
+            mod_id: modules.INVALID_MOD,
+            file_id: source.INVALID_FILE,
+            valid: false,
+        }
+    }
+    var dot_pos = blen
+    for di in 0usize..blen {
+        if base_ty[di] == '.' {
+            dot_pos = di
+            break
+        }
+    }
+    if dot_pos < blen {
+        let mod_alias = Slice.sub(base_ty, 0usize, dot_pos)
+        let type_tail = Slice.sub(base_ty, dot_pos + 1usize, blen)
+        if (cur_mod != modules.INVALID_MOD) and (usize.from(cur_mod) < Vec.len(doc.prog.modules)) {
+            let cur_mu = usize.from(cur_mod)
+            let ic = Vec.len(doc.prog.modules[cur_mu].imports)
+            for ii in 0usize..ic {
+                let imp = doc.prog.modules[cur_mu].imports[ii]
+                if intern.get(doc.strings, imp.alias) == mod_alias {
+                    let tgt_mod = imp.target_mod
+                    let tgt_file = if usize.from(tgt_mod) < Vec.len(doc.prog.modules) {
+                        doc.prog.modules[usize.from(tgt_mod)].file_id
+                    } else {
+                        source.INVALID_FILE
+                    }
+                    return ResolvedLexOwner.{
+                        type_name: String.from_str(type_tail),
+                        mod_id: tgt_mod,
+                        file_id: tgt_file,
+                        valid: Slice.len(type_tail) > 0usize,
+                    }
+                }
+            }
+        }
+        return ResolvedLexOwner.{
+            type_name: String.new(),
+            mod_id: modules.INVALID_MOD,
+            file_id: source.INVALID_FILE,
+            valid: false,
+        }
+    }
+    ResolvedLexOwner.{
+        type_name: String.from_str(base_ty),
+        mod_id: cur_mod,
+        file_id: cur_file,
+        valid: true,
+    }
+}
+
+fn resolve_lex_sema_type(in doc: AnalyzedDoc, raw_ty: Str, cur_mod: u32, cur_file: u32) -> u32 needs Alloc {
+    if !doc.has_sema {
+        return types.TY_ERROR
+    }
+    let owner = resolve_lex_owner(doc, raw_ty, cur_mod, cur_file)
+    if (!owner.valid) or (owner.mod_id == modules.INVALID_MOD) {
+        return types.TY_ERROR
+    }
+    let tname = String.as_str(owner.type_name)
+    let sn = Vec.len(doc.sr.types.struct_types)
+    for i in 0usize..sn {
+        let tid = doc.sr.types.struct_types[i]
+        let si = usize.from(types.payload_of(doc.sr.types, tid))
+        if (doc.sr.types.structs[si].module_id == owner.mod_id) and (!doc.sr.types.structs[si].is_generic_inst) and
+            (intern.get(doc.strings, doc.sr.types.structs[si].name) == tname) {
+            return tid
+        }
+    }
+    let tn = Vec.len(doc.sr.types.table_types)
+    for i in 0usize..tn {
+        let tid = doc.sr.types.table_types[i]
+        let ti = usize.from(types.payload_of(doc.sr.types, tid))
+        if (doc.sr.types.tables[ti].module_id == owner.mod_id) and
+            (intern.get(doc.strings, doc.sr.types.tables[ti].name) == tname) {
+            return tid
+        }
+    }
+    let an = Vec.len(doc.sr.type_aliases)
+    for i in 0usize..an {
+        if (doc.sr.type_aliases[i].module_id == owner.mod_id) and
+            (intern.get(doc.strings, doc.sr.type_aliases[i].name) == tname) and
+            (doc.sr.type_aliases[i].target != types.TY_ERROR) {
+            return doc.sr.type_aliases[i].target
+        }
+    }
+    types.TY_ERROR
+}
+
+fn is_ast_table_type(in doc: AnalyzedDoc, raw_ty: Str, cur_mod: u32, cur_file: u32) -> bool needs Alloc {
+    let owner = resolve_lex_owner(doc, raw_ty, cur_mod, cur_file)
+    if !owner.valid {
+        return false
+    }
+    if doc.has_sema {
+        let tid = resolve_lex_sema_type(doc, raw_ty, cur_mod, cur_file)
+        if tid != types.TY_ERROR {
+            return types.kind_of(doc.sr.types, tid) == types.TK_TABLE
+        }
+    }
+    let tname = String.as_str(owner.type_name)
+    let has_f = owner.file_id != source.INVALID_FILE
+    let nc = Vec.len(doc.pool.kinds)
+    for nid in 1usize..nc {
+        if (doc.pool.kinds[nid] != ast.NODE_TABLE_DECL) or (doc.pool.names[nid] == intern.INVALID_SYM) {
+            continue
+        }
+        if has_f and (doc.pool.span_file[nid] != owner.file_id) {
+            continue
+        }
+        if intern.get(doc.strings, doc.pool.names[nid]) == tname {
+            return true
+        }
+    }
+    false
+}
+
+fn add_ast_table_columns(
+    in doc: AnalyzedDoc,
+    raw_ty: Str,
+    cur_mod: u32,
+    cur_file: u32,
+    inout items: Vec[lsp_protocol.CompletionItem],
+    inout seen: Vec[String],
+    prefix: Str,
+) needs Alloc {
+    let owner = resolve_lex_owner(doc, raw_ty, cur_mod, cur_file)
+    if !owner.valid {
+        return
+    }
+    if doc.has_sema {
+        let tid = resolve_lex_sema_type(doc, raw_ty, cur_mod, cur_file)
+        if (tid != types.TY_ERROR) and (types.kind_of(doc.sr.types, tid) == types.TK_TABLE) {
+            let ti = usize.from(types.payload_of(doc.sr.types, tid))
+            let cc = Vec.len(doc.sr.types.tables[ti].cols)
+            for ci in 0usize..cc {
+                let col = doc.sr.types.tables[ti].cols[ci]
+                let ct = types.format_type(doc.sr.types, col.ty, doc.strings)
+                add_completion_item(inout items, inout seen, prefix, intern.get(doc.strings, col.name), 5, String.as_str(ct))
+            }
+            return
+        }
+    }
+    let tname = String.as_str(owner.type_name)
+    let has_f = owner.file_id != source.INVALID_FILE
+    let nc = Vec.len(doc.pool.kinds)
+    for nid in 1usize..nc {
+        if (doc.pool.kinds[nid] != ast.NODE_TABLE_DECL) or (doc.pool.names[nid] == intern.INVALID_SYM) {
+            continue
+        }
+        if has_f and (doc.pool.span_file[nid] != owner.file_id) {
+            continue
+        }
+        if intern.get(doc.strings, doc.pool.names[nid]) != tname {
+            continue
+        }
+        let cs = doc.pool.a[nid]
+        let cc = doc.pool.b[nid]
+        for ci in 0u32..cc {
+            let pos_l = usize.from(cs) + usize.from(ci)
+            if pos_l >= Vec.len(doc.pool.lists) { break }
+            let cd = doc.pool.lists[pos_l]
+            let cdu = usize.from(cd)
+            if (cdu < nc) and (doc.pool.kinds[cdu] == ast.NODE_COL_DECL) and (doc.pool.names[cdu] != intern.INVALID_SYM) {
+                let ct = format_ast_type(doc.pool, doc.strings, doc.pool.a[cdu], 0u32)
+                add_completion_item(inout items, inout seen, prefix, intern.get(doc.strings, doc.pool.names[cdu]), 5, String.as_str(ct))
+            }
+        }
+    }
+}
+
 fn add_members_for_lex_type(
     in doc: AnalyzedDoc,
     has_doc: bool,
     raw_type: Str,
+    cur_mod: u32,
+    cur_file: u32,
     inout items: Vec[lsp_protocol.CompletionItem],
     inout seen: Vec[String],
     prefix: Str,
@@ -2543,38 +2920,17 @@ fn add_members_for_lex_type(
         return
     }
     if !has_doc { return }
+    let owner = resolve_lex_owner(doc, raw_type, cur_mod, cur_file)
+    if !owner.valid { return }
     if doc.has_sema {
-        let sn = Vec.len(doc.sr.types.struct_types)
-        for i in 0usize..sn {
-            let tid = doc.sr.types.struct_types[i]
-            let si = usize.from(types.payload_of(doc.sr.types, tid))
-            if (doc.sr.types.structs[si].module_id == doc.target_module_id) and (!doc.sr.types.structs[si].is_generic_inst) and
-                (intern.get(doc.strings, doc.sr.types.structs[si].name) == base_ty) {
-                add_members_for_sema_type(doc, tid, true, inout items, inout seen, prefix)
-                return
-            }
-        }
-        let tn = Vec.len(doc.sr.types.table_types)
-        for i in 0usize..tn {
-            let tid = doc.sr.types.table_types[i]
-            let ti = usize.from(types.payload_of(doc.sr.types, tid))
-            if (doc.sr.types.tables[ti].module_id == doc.target_module_id) and
-                (intern.get(doc.strings, doc.sr.types.tables[ti].name) == base_ty) {
-                add_members_for_sema_type(doc, tid, true, inout items, inout seen, prefix)
-                return
-            }
-        }
-        let an = Vec.len(doc.sr.type_aliases)
-        for i in 0usize..an {
-            if (doc.sr.type_aliases[i].module_id == doc.target_module_id) and
-                (intern.get(doc.strings, doc.sr.type_aliases[i].name) == base_ty) and
-                (doc.sr.type_aliases[i].target != types.TY_ERROR) {
-                add_members_for_sema_type(doc, doc.sr.type_aliases[i].target, true, inout items, inout seen, prefix)
-                return
-            }
+        let tid = resolve_lex_sema_type(doc, raw_type, cur_mod, cur_file)
+        if tid != types.TY_ERROR {
+            add_members_for_sema_type(doc, tid, true, inout items, inout seen, prefix)
+            return
         }
     }
-    add_ast_type_members(doc, base_ty, true, doc.target_file_id != source.INVALID_FILE, doc.target_file_id, false, inout items, inout seen, prefix)
+    let need_pub = (owner.mod_id != modules.INVALID_MOD) and (owner.mod_id != doc.target_module_id)
+    add_ast_type_members(doc, String.as_str(owner.type_name), true, owner.file_id != source.INVALID_FILE, owner.file_id, need_pub, inout items, inout seen, prefix)
 }
 
 fn find_enclosing_body_span(in doc: AnalyzedDoc, offset: u32) -> Option[source.Span] {
@@ -2676,16 +3032,266 @@ fn find_enclosing_body_by_name(in doc: AnalyzedDoc, fn_name: Str, impl_target: S
     if found { Option.[source.Span].Some(best) } else { Option.[source.Span].None }
 }
 
-fn step_ast_field_type(in doc: AnalyzedDoc, owner_ty: Str, field_name: Str) -> String needs Alloc {
-    let base = strip_generic_suffix(owner_ty)
-    if Slice.len(base) == 0usize { return String.new() }
+fn parse_tuple_index(seg: Str) -> Option[usize] {
+    let n = Slice.len(seg)
+    if (n == 0usize) or (n > 7usize) {
+        return Option.[usize].None
+    }
+    var val: usize = 0usize
+    for i in 0usize..n {
+        let ch = seg[i]
+        if (ch < '0') or (ch > '9') {
+            return Option.[usize].None
+        }
+        val = (val * 10usize) + usize.from(ch - '0')
+    }
+    Option.[usize].Some(val)
+}
+
+fn step_sema_index(in tp: types.TypePool, tid: u32, count: u32) -> u32 {
+    var cur = tid
+    for _ in 0u32..count {
+        if cur == types.TY_ERROR {
+            return types.TY_ERROR
+        }
+        let tk = types.kind_of(tp, cur)
+        let p = usize.from(types.payload_of(tp, cur))
+        if tk == types.TK_VEC {
+            cur = tp.vecs[p]
+        } else if tk == types.TK_TEMP_VEC {
+            cur = tp.temp_vecs[p]
+        } else if tk == types.TK_ARRAY {
+            cur = tp.arrays[p].elem
+        } else if tk == types.TK_VIEW_SLICE {
+            cur = tp.view_slices[p].elem
+        } else if tk == types.TK_SIMD_VEC {
+            cur = tp.simd_vecs[p].elem
+        } else if tk == types.TK_STR {
+            cur = types.TY_U8
+        } else {
+            return types.TY_ERROR
+        }
+    }
+    cur
+}
+
+fn step_sema_field(in doc: AnalyzedDoc, cur_ty: u32, fseg: Str) -> u32 {
+    if cur_ty == types.TY_ERROR {
+        return types.TY_ERROR
+    }
+    let ctk = types.kind_of(doc.sr.types, cur_ty)
+    if ctk == types.TK_STRUCT {
+        let sidx = usize.from(types.payload_of(doc.sr.types, cur_ty))
+        let fc = Vec.len(doc.sr.types.structs[sidx].fields)
+        for fi in 0usize..fc {
+            if intern.get(doc.strings, doc.sr.types.structs[sidx].fields[fi].name) == fseg {
+                return doc.sr.types.structs[sidx].fields[fi].ty
+            }
+        }
+    } else if ctk == types.TK_TABLE_ROW {
+        let ridx = usize.from(types.payload_of(doc.sr.types, cur_ty))
+        let tbl_ty = doc.sr.types.table_row_targets[ridx]
+        if (tbl_ty != types.TY_ERROR) and (types.kind_of(doc.sr.types, tbl_ty) == types.TK_TABLE) {
+            let ti = usize.from(types.payload_of(doc.sr.types, tbl_ty))
+            let cc = Vec.len(doc.sr.types.tables[ti].cols)
+            for ci in 0usize..cc {
+                if intern.get(doc.strings, doc.sr.types.tables[ti].cols[ci].name) == fseg {
+                    return doc.sr.types.tables[ti].cols[ci].ty
+                }
+            }
+        }
+    } else if ctk == types.TK_TUPLE {
+        match parse_tuple_index(fseg) {
+            .Some(tidx) => {
+                let tp_idx = usize.from(types.payload_of(doc.sr.types, cur_ty))
+                if tidx < Vec.len(doc.sr.types.tuples[tp_idx].elems) {
+                    return doc.sr.types.tuples[tp_idx].elems[tidx]
+                }
+            }
+            .None => {}
+        }
+    }
+    types.TY_ERROR
+}
+
+fn find_top_level_delim(s: Str, delim: u8) -> usize {
+    let n = Slice.len(s)
+    var bdepth: i32 = 0
+    var pdepth: i32 = 0
+    for i in 0usize..n {
+        let ch = s[i]
+        if ch == '[' { bdepth = bdepth + 1 }
+        else if ch == ']' {
+            if bdepth > 0 { bdepth = bdepth - 1 }
+        } else if ch == '(' { pdepth = pdepth + 1 }
+        else if ch == ')' {
+            if pdepth > 0 { pdepth = pdepth - 1 }
+        } else if (ch == delim) and (bdepth == 0) and (pdepth == 0) {
+            return i
+        }
+    }
+    n
+}
+
+fn strip_leading_view_qualifiers(raw: Str) -> Str {
+    var t = manifest.trim(raw)
+    if manifest.starts_with(t, "view") {
+        let tn = Slice.len(t)
+        if tn > 4usize {
+            let ch4 = t[4usize]
+            if (ch4 == ' ') or (ch4 == '\t') or (ch4 == '(') or (ch4 == '[') {
+                var rest = manifest.trim(Slice.sub(t, 4usize, tn))
+                let rn = Slice.len(rest)
+                if (rn > 0usize) and (rest[0usize] == '(') {
+                    var pdepth: i32 = 0
+                    var close_at = rn
+                    for pi in 0usize..rn {
+                        if rest[pi] == '(' { pdepth = pdepth + 1 }
+                        else if rest[pi] == ')' {
+                            pdepth = pdepth - 1
+                            if pdepth == 0 {
+                                close_at = pi
+                                break
+                            }
+                        }
+                    }
+                    if close_at < rn {
+                        rest = manifest.trim(Slice.sub(rest, close_at + 1usize, rn))
+                    }
+                }
+                if manifest.starts_with(rest, "mut") {
+                    let mn = Slice.len(rest)
+                    if mn > 3usize {
+                        let ch3 = rest[3usize]
+                        if (ch3 == ' ') or (ch3 == '\t') or (ch3 == '[') {
+                            rest = manifest.trim(Slice.sub(rest, 3usize, mn))
+                        }
+                    }
+                }
+                t = rest
+            }
+        }
+    }
+    t
+}
+
+fn step_lex_type_index(raw_type: Str) -> String needs Alloc {
+    let t = strip_leading_view_qualifiers(raw_type)
+    let n = Slice.len(t)
+    if n == 0usize {
+        return String.new()
+    }
+    if (n >= 2usize) and (t[0usize] == '[') and (t[n - 1usize] == ']') {
+        let inner = manifest.trim(Slice.sub(t, 1usize, n - 1usize))
+        let semi = find_top_level_delim(inner, ';')
+        if semi < Slice.len(inner) {
+            return String.from_str(manifest.trim(Slice.sub(inner, 0usize, semi)))
+        }
+        return String.from_str(inner)
+    }
+    if (t[n - 1usize] == ']') and
+        (manifest.starts_with(t, "Vec[") or manifest.starts_with(t, "TempVec[") or manifest.starts_with(t, "FixedVec[")) {
+        var lb: usize = 0usize
+        for i in 0usize..n {
+            if t[i] == '[' {
+                lb = i
+                break
+            }
+        }
+        if (lb + 1usize) < (n - 1usize) {
+            let inner = manifest.trim(Slice.sub(t, lb + 1usize, n - 1usize))
+            let comma = find_top_level_delim(inner, ',')
+            if comma < Slice.len(inner) {
+                return String.from_str(manifest.trim(Slice.sub(inner, 0usize, comma)))
+            }
+            return String.from_str(inner)
+        }
+    }
+    if (t == "Str") or (t == "str") {
+        return String.from_str("u8")
+    }
+    if (t == "f32x2") or (t == "f32x4") { return String.from_str("f32") }
+    if t == "f64x2" { return String.from_str("f64") }
+    if t == "i32x4" { return String.from_str("i32") }
+    if t == "u32x4" { return String.from_str("u32") }
+    if t == "u8x16" { return String.from_str("u8") }
+    if t == "i8x16" { return String.from_str("i8") }
+    if t == "i16x8" { return String.from_str("i16") }
+    if t == "u16x8" { return String.from_str("u16") }
+    String.new()
+}
+
+fn step_lex_type_index_n(raw_type: Str, count: u32) -> String needs Alloc {
+    var cur = String.from_str(raw_type)
+    for _ in 0u32..count {
+        if String.is_empty(cur) { break }
+        let next = step_lex_type_index(String.as_str(cur))
+        cur = move next
+    }
+    cur
+}
+
+fn step_lex_tuple_index(raw_type: Str, tidx: usize) -> String needs Alloc {
+    let t = manifest.trim(raw_type)
+    let n = Slice.len(t)
+    if (n < 2usize) or (t[0usize] != '(') or (t[n - 1usize] != ')') {
+        return String.new()
+    }
+    let inner = Slice.sub(t, 1usize, n - 1usize)
+    let in_len = Slice.len(inner)
+    var bdepth: i32 = 0
+    var pdepth: i32 = 0
+    var part_start: usize = 0usize
+    var part_idx: usize = 0usize
+    for i in 0usize..in_len {
+        let ch = inner[i]
+        if ch == '[' { bdepth = bdepth + 1 }
+        else if ch == ']' {
+            if bdepth > 0 { bdepth = bdepth - 1 }
+        } else if ch == '(' { pdepth = pdepth + 1 }
+        else if ch == ')' {
+            if pdepth > 0 { pdepth = pdepth - 1 }
+        } else if (ch == ',') and (bdepth == 0) and (pdepth == 0) {
+            if part_idx == tidx {
+                return String.from_str(manifest.trim(Slice.sub(inner, part_start, i)))
+            }
+            part_idx = part_idx + 1usize
+            part_start = i + 1usize
+        }
+    }
+    if part_idx == tidx {
+        return String.from_str(manifest.trim(Slice.sub(inner, part_start, in_len)))
+    }
+    String.new()
+}
+
+fn step_ast_field_type(
+    in doc: AnalyzedDoc,
+    owner_ty: Str,
+    cur_mod: u32,
+    cur_file: u32,
+    field_name: Str,
+) -> SteppedAstField needs Alloc {
+    let owner = resolve_lex_owner(doc, owner_ty, cur_mod, cur_file)
+    if !owner.valid {
+        return SteppedAstField.{
+            type_text: String.new(),
+            owner_mod: modules.INVALID_MOD,
+            owner_file: source.INVALID_FILE,
+        }
+    }
+    let tname = String.as_str(owner.type_name)
+    let has_f = owner.file_id != source.INVALID_FILE
     let nc = Vec.len(doc.pool.kinds)
     for nid in 1usize..nc {
         let dk = doc.pool.kinds[nid]
         if ((dk != ast.NODE_STRUCT_DECL) and (dk != ast.NODE_TABLE_DECL)) or (doc.pool.names[nid] == intern.INVALID_SYM) {
             continue
         }
-        if !type_names_match(intern.get(doc.strings, doc.pool.names[nid]), base) {
+        if has_f and (doc.pool.span_file[nid] != owner.file_id) {
+            continue
+        }
+        if intern.get(doc.strings, doc.pool.names[nid]) != tname {
             continue
         }
         let cs = doc.pool.a[nid]
@@ -2698,11 +3304,74 @@ fn step_ast_field_type(in doc: AnalyzedDoc, owner_ty: Str, field_name: Str) -> S
             let fdu = usize.from(fd)
             if (fdu < nc) and (doc.pool.kinds[fdu] == want_child) and (doc.pool.names[fdu] != intern.INVALID_SYM) and
                 (intern.get(doc.strings, doc.pool.names[fdu]) == field_name) {
-                return format_ast_type(doc.pool, doc.strings, doc.pool.a[fdu], 0u32)
+                return SteppedAstField.{
+                    type_text: format_ast_type(doc.pool, doc.strings, doc.pool.a[fdu], 0u32),
+                    owner_mod: owner.mod_id,
+                    owner_file: owner.file_id,
+                }
             }
         }
     }
-    String.new()
+    SteppedAstField.{
+        type_text: String.new(),
+        owner_mod: modules.INVALID_MOD,
+        owner_file: source.INVALID_FILE,
+    }
+}
+
+fn step_sema_value_chain(
+    in doc: AnalyzedDoc,
+    start_ty: u32,
+    in dot_chain: Vec[DotSegment],
+    start_si: usize,
+    inout items: Vec[lsp_protocol.CompletionItem],
+    inout seen: Vec[String],
+    prefix: Str,
+) needs Alloc {
+    let chain_len = Vec.len(dot_chain)
+    var cur_ty = start_ty
+    var si = start_si
+    loop {
+        if (si >= chain_len) or (cur_ty == types.TY_ERROR) { break }
+        let fseg = String.as_str(dot_chain[si].name)
+        let fidx = dot_chain[si].index_count
+        if (types.kind_of(doc.sr.types, cur_ty) == types.TK_TABLE) and (fseg == "col") and (fidx == 0u32) {
+            if (si + 1usize) == chain_len {
+                let ti = usize.from(types.payload_of(doc.sr.types, cur_ty))
+                let cc = Vec.len(doc.sr.types.tables[ti].cols)
+                for ci in 0usize..cc {
+                    let col = doc.sr.types.tables[ti].cols[ci]
+                    let ct = types.format_type(doc.sr.types, col.ty, doc.strings)
+                    add_completion_item(inout items, inout seen, prefix, intern.get(doc.strings, col.name), 5, String.as_str(ct))
+                }
+                return
+            }
+            let col_seg = String.as_str(dot_chain[si + 1usize].name)
+            let col_idx = dot_chain[si + 1usize].index_count
+            var next_ty = types.TY_ERROR
+            if col_idx >= 1u32 {
+                let ti = usize.from(types.payload_of(doc.sr.types, cur_ty))
+                let cc = Vec.len(doc.sr.types.tables[ti].cols)
+                for ci in 0usize..cc {
+                    if intern.get(doc.strings, doc.sr.types.tables[ti].cols[ci].name) == col_seg {
+                        next_ty = step_sema_index(doc.sr.types, doc.sr.types.tables[ti].cols[ci].ty, col_idx - 1u32)
+                        break
+                    }
+                }
+            }
+            cur_ty = next_ty
+            si = si + 2usize
+            continue
+        }
+        cur_ty = step_sema_field(doc, cur_ty, fseg)
+        if (cur_ty != types.TY_ERROR) and (fidx > 0u32) {
+            cur_ty = step_sema_index(doc.sr.types, cur_ty, fidx)
+        }
+        si = si + 1usize
+    }
+    if cur_ty != types.TY_ERROR {
+        add_members_for_sema_type(doc, cur_ty, true, inout items, inout seen, prefix)
+    }
 }
 
 fn is_catch_local(in sr: sema.SemaResult, lid: u32) -> bool {
@@ -2861,70 +3530,20 @@ pub fn compute_completions(
     var seen = Vec.[String].new()
 
     let chain_len = Vec.len(cursor_ctx.dot_chain)
-    if chain_len > 0usize {
-        if chain_len >= 2usize {
-            let seg0 = String.as_str(cursor_ctx.dot_chain[0usize])
-            let seg1 = String.as_str(cursor_ctx.dot_chain[1usize])
-
-            // 1. Table column projection (`tbl.col.<column>`).
-            if (chain_len == 2usize) and (seg1 == "col") {
-                var loc_doc_id = lsp_protocol.INVALID_IDX
-                var tbl_ty = types.TY_ERROR
-                if cur_doc_id != lsp_protocol.INVALID_IDX {
-                    tbl_ty = lookup_sema_local_in_doc(docs[cur_doc_id], cursor_ctx, lex_scope, seg0)
-                    if tbl_ty != types.TY_ERROR { loc_doc_id = cur_doc_id }
-                }
-                if (tbl_ty == types.TY_ERROR) and (lg_doc_id != lsp_protocol.INVALID_IDX) {
-                    let lidx = find_lex_local_idx(lex_scope, seg0)
-                    if lidx != lsp_protocol.INVALID_IDX {
-                        tbl_ty = lookup_sema_local_in_last_good(docs[lg_doc_id], cursor_ctx, lex_scope, lidx, seg0)
-                        if tbl_ty != types.TY_ERROR { loc_doc_id = lg_doc_id }
-                    }
-                }
-                if (loc_doc_id != lsp_protocol.INVALID_IDX) and (tbl_ty != types.TY_ERROR) and
-                    (types.kind_of(docs[loc_doc_id].sr.types, tbl_ty) == types.TK_TABLE) {
-                    let ti = usize.from(types.payload_of(docs[loc_doc_id].sr.types, tbl_ty))
-                    let cc = Vec.len(docs[loc_doc_id].sr.types.tables[ti].cols)
-                    for ci in 0usize..cc {
-                        let col = docs[loc_doc_id].sr.types.tables[ti].cols[ci]
-                        let ct = types.format_type(docs[loc_doc_id].sr.types, col.ty, docs[loc_doc_id].strings)
-                        add_completion_item(inout items, inout seen, prefix, intern.get(docs[loc_doc_id].strings, col.name), 5, String.as_str(ct))
-                    }
-                } else if ast_doc_id != lsp_protocol.INVALID_IDX {
-                    let lidx = find_lex_local_idx(lex_scope, seg0)
-                    if lidx != lsp_protocol.INVALID_IDX {
-                        let ty_txt = strip_generic_suffix(String.as_str(lex_scope.locals[lidx].type_text))
-                        if Slice.len(ty_txt) > 0usize {
-                            let nc = Vec.len(docs[ast_doc_id].pool.kinds)
-                            for nid in 1usize..nc {
-                                if (docs[ast_doc_id].pool.kinds[nid] == ast.NODE_TABLE_DECL) and
-                                    (docs[ast_doc_id].pool.names[nid] != intern.INVALID_SYM) and
-                                    type_names_match(intern.get(docs[ast_doc_id].strings, docs[ast_doc_id].pool.names[nid]), ty_txt) {
-                                    let cs = docs[ast_doc_id].pool.a[nid]
-                                    let cc = docs[ast_doc_id].pool.b[nid]
-                                    for ci in 0u32..cc {
-                                        let pos_l = usize.from(cs) + usize.from(ci)
-                                        if pos_l >= Vec.len(docs[ast_doc_id].pool.lists) { break }
-                                        let cd = docs[ast_doc_id].pool.lists[pos_l]
-                                        let cdu = usize.from(cd)
-                                        if (cdu < nc) and (docs[ast_doc_id].pool.kinds[cdu] == ast.NODE_COL_DECL) and
-                                            (docs[ast_doc_id].pool.names[cdu] != intern.INVALID_SYM) {
-                                            let ct = format_ast_type(docs[ast_doc_id].pool, docs[ast_doc_id].strings, docs[ast_doc_id].pool.a[cdu], 0u32)
-                                            add_completion_item(inout items, inout seen, prefix, intern.get(docs[ast_doc_id].strings, docs[ast_doc_id].pool.names[cdu]), 5, String.as_str(ct))
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            // 2. Imported module type or capability members (`alias.Type.<member>`).
+    if cursor_ctx.has_dot_receiver or (chain_len > 0usize) {
+        if chain_len == 0usize {
+            return items
+        }
+        let seg0 = String.as_str(cursor_ctx.dot_chain[0usize].name)
+        let seg0_idx = cursor_ctx.dot_chain[0usize].index_count
+        if (chain_len >= 2usize) or (seg0_idx > 0u32) {
+            // 1. Imported module type or capability members (`alias.Type.<member>`).
             var matched_imp_type = false
-            if (chain_len == 2usize) and (sema_doc_id != lsp_protocol.INVALID_IDX) and
+            if (chain_len == 2usize) and (seg0_idx == 0u32) and (cursor_ctx.dot_chain[1usize].index_count == 0u32) and
+                (sema_doc_id != lsp_protocol.INVALID_IDX) and
                 (usize.from(docs[sema_doc_id].target_module_id) < Vec.len(docs[sema_doc_id].prog.modules)) and
                 (find_lex_local_idx(lex_scope, seg0) == lsp_protocol.INVALID_IDX) {
+                let seg1 = String.as_str(cursor_ctx.dot_chain[1usize].name)
                 let cur_mu = usize.from(docs[sema_doc_id].target_module_id)
                 let ic = Vec.len(docs[sema_doc_id].prog.modules[cur_mu].imports)
                 for ii in 0usize..ic {
@@ -3006,7 +3625,7 @@ pub fn compute_completions(
                 }
             }
 
-            // 3. Nested value field chains (`local.f1.f2.<member>`).
+            // 2. Nested, table `.col`, or indexed value field chains.
             if !matched_imp_type {
                 var loc_doc_id = lsp_protocol.INVALID_IDX
                 var cur_ty = types.TY_ERROR
@@ -3026,56 +3645,81 @@ pub fn compute_completions(
                     if cur_ty != types.TY_ERROR { loc_doc_id = sema_doc_id }
                 }
                 if (loc_doc_id != lsp_protocol.INVALID_IDX) and (cur_ty != types.TY_ERROR) {
-                    for si in 1usize..chain_len {
-                        if cur_ty == types.TY_ERROR { break }
-                        let fseg = String.as_str(cursor_ctx.dot_chain[si])
-                        let ctk = types.kind_of(docs[loc_doc_id].sr.types, cur_ty)
-                        var next_ty = types.TY_ERROR
-                        if ctk == types.TK_STRUCT {
-                            let sidx = usize.from(types.payload_of(docs[loc_doc_id].sr.types, cur_ty))
-                            let fc = Vec.len(docs[loc_doc_id].sr.types.structs[sidx].fields)
-                            for fi in 0usize..fc {
-                                if intern.get(docs[loc_doc_id].strings, docs[loc_doc_id].sr.types.structs[sidx].fields[fi].name) == fseg {
-                                    next_ty = docs[loc_doc_id].sr.types.structs[sidx].fields[fi].ty
-                                    break
-                                }
-                            }
-                        } else if ctk == types.TK_TABLE_ROW {
-                            let ridx = usize.from(types.payload_of(docs[loc_doc_id].sr.types, cur_ty))
-                            let tbl_ty = docs[loc_doc_id].sr.types.table_row_targets[ridx]
-                            if (tbl_ty != types.TY_ERROR) and (types.kind_of(docs[loc_doc_id].sr.types, tbl_ty) == types.TK_TABLE) {
-                                let ti = usize.from(types.payload_of(docs[loc_doc_id].sr.types, tbl_ty))
-                                let cc = Vec.len(docs[loc_doc_id].sr.types.tables[ti].cols)
-                                for ci in 0usize..cc {
-                                    if intern.get(docs[loc_doc_id].strings, docs[loc_doc_id].sr.types.tables[ti].cols[ci].name) == fseg {
-                                        next_ty = docs[loc_doc_id].sr.types.tables[ti].cols[ci].ty
-                                        break
-                                    }
-                                }
-                            }
-                        }
-                        cur_ty = next_ty
+                    if seg0_idx > 0u32 {
+                        cur_ty = step_sema_index(docs[loc_doc_id].sr.types, cur_ty, seg0_idx)
                     }
                     if cur_ty != types.TY_ERROR {
-                        add_members_for_sema_type(docs[loc_doc_id], cur_ty, true, inout items, inout seen, prefix)
+                        step_sema_value_chain(docs[loc_doc_id], cur_ty, cursor_ctx.dot_chain, 1usize, inout items, inout seen, prefix)
                     }
                 } else if ast_doc_id != lsp_protocol.INVALID_IDX {
                     let lidx = find_lex_local_idx(lex_scope, seg0)
                     if lidx != lsp_protocol.INVALID_IDX {
                         var cur_ty_txt = String.from_str(String.as_str(lex_scope.locals[lidx].type_text))
-                        for si in 1usize..chain_len {
-                            if String.is_empty(cur_ty_txt) { break }
-                            let next_txt = step_ast_field_type(docs[ast_doc_id], String.as_str(cur_ty_txt), String.as_str(cursor_ctx.dot_chain[si]))
-                            cur_ty_txt = move next_txt
+                        var cur_owner_mod = docs[ast_doc_id].target_module_id
+                        var cur_owner_file = docs[ast_doc_id].target_file_id
+                        if seg0_idx > 0u32 {
+                            let unwrapped = step_lex_type_index_n(String.as_str(cur_ty_txt), seg0_idx)
+                            cur_ty_txt = move unwrapped
                         }
-                        if !String.is_empty(cur_ty_txt) {
-                            add_members_for_lex_type(docs[ast_doc_id], true, String.as_str(cur_ty_txt), inout items, inout seen, prefix)
+                        var upgraded = false
+                        if docs[ast_doc_id].has_sema and (!String.is_empty(cur_ty_txt)) {
+                            let sema_tid = resolve_lex_sema_type(docs[ast_doc_id], String.as_str(cur_ty_txt), cur_owner_mod, cur_owner_file)
+                            if sema_tid != types.TY_ERROR {
+                                step_sema_value_chain(docs[ast_doc_id], sema_tid, cursor_ctx.dot_chain, 1usize, inout items, inout seen, prefix)
+                                upgraded = true
+                            }
+                        }
+                        if !upgraded {
+                            var si: usize = 1usize
+                            loop {
+                                if (si >= chain_len) or String.is_empty(cur_ty_txt) { break }
+                                let fseg = String.as_str(cursor_ctx.dot_chain[si].name)
+                                let fidx = cursor_ctx.dot_chain[si].index_count
+                                if (fseg == "col") and (fidx == 0u32) and
+                                    is_ast_table_type(docs[ast_doc_id], String.as_str(cur_ty_txt), cur_owner_mod, cur_owner_file) {
+                                    if (si + 1usize) == chain_len {
+                                        add_ast_table_columns(docs[ast_doc_id], String.as_str(cur_ty_txt), cur_owner_mod, cur_owner_file, inout items, inout seen, prefix)
+                                        cur_ty_txt = String.new()
+                                        break
+                                    }
+                                    let col_seg = String.as_str(cursor_ctx.dot_chain[si + 1usize].name)
+                                    let col_idx = cursor_ctx.dot_chain[si + 1usize].index_count
+                                    if col_idx >= 1u32 {
+                                        let stepped = step_ast_field_type(docs[ast_doc_id], String.as_str(cur_ty_txt), cur_owner_mod, cur_owner_file, col_seg)
+                                        cur_ty_txt = step_lex_type_index_n(String.as_str(stepped.type_text), col_idx - 1u32)
+                                        cur_owner_mod = stepped.owner_mod
+                                        cur_owner_file = stepped.owner_file
+                                    } else {
+                                        cur_ty_txt = String.new()
+                                    }
+                                    si = si + 2usize
+                                    continue
+                                }
+                                var next_txt = String.new()
+                                match parse_tuple_index(fseg) {
+                                    .Some(tidx) => { next_txt = step_lex_tuple_index(String.as_str(cur_ty_txt), tidx) }
+                                    .None => {
+                                        let stepped = step_ast_field_type(docs[ast_doc_id], String.as_str(cur_ty_txt), cur_owner_mod, cur_owner_file, fseg)
+                                        next_txt = String.from_str(String.as_str(stepped.type_text))
+                                        cur_owner_mod = stepped.owner_mod
+                                        cur_owner_file = stepped.owner_file
+                                    }
+                                }
+                                if (!String.is_empty(next_txt)) and (fidx > 0u32) {
+                                    next_txt = step_lex_type_index_n(String.as_str(next_txt), fidx)
+                                }
+                                cur_ty_txt = move next_txt
+                                si = si + 1usize
+                            }
+                            if !String.is_empty(cur_ty_txt) {
+                                add_members_for_lex_type(docs[ast_doc_id], true, String.as_str(cur_ty_txt), cur_owner_mod, cur_owner_file, inout items, inout seen, prefix)
+                            }
                         }
                     }
                 }
             }
         } else {
-            let dot_base = String.as_str(cursor_ctx.dot_chain[0usize])
+            let dot_base = seg0
             var resolved_recv = false
 
             // 1. Local variable receiver.
@@ -3100,10 +3744,28 @@ pub fn compute_completions(
                 if lidx != lsp_protocol.INVALID_IDX {
                     if !String.is_empty(lex_scope.locals[lidx].type_text) {
                         if ast_doc_id != lsp_protocol.INVALID_IDX {
-                            add_members_for_lex_type(docs[ast_doc_id], true, String.as_str(lex_scope.locals[lidx].type_text), inout items, inout seen, prefix)
+                            add_members_for_lex_type(
+                                docs[ast_doc_id],
+                                true,
+                                String.as_str(lex_scope.locals[lidx].type_text),
+                                docs[ast_doc_id].target_module_id,
+                                docs[ast_doc_id].target_file_id,
+                                inout items,
+                                inout seen,
+                                prefix,
+                            )
                         } else {
                             let dummy = empty_analyzed_doc()
-                            add_members_for_lex_type(dummy, false, String.as_str(lex_scope.locals[lidx].type_text), inout items, inout seen, prefix)
+                            add_members_for_lex_type(
+                                dummy,
+                                false,
+                                String.as_str(lex_scope.locals[lidx].type_text),
+                                modules.INVALID_MOD,
+                                source.INVALID_FILE,
+                                inout items,
+                                inout seen,
+                                prefix,
+                            )
                         }
                     }
                     resolved_recv = true
@@ -3446,6 +4108,276 @@ test "lsp features completion keywords and cursor context" {
     assert(!is_offset_in_comment_or_string("let x = foo.ba", 14u32))
     let ctx = extract_completion_context("let x = foo.ba", 14u32)
     assert(!ctx.in_comment_or_string)
+    assert(ctx.has_dot_receiver)
     assert(String.as_str(ctx.prefix) == "ba")
-    assert((Vec.len(ctx.dot_chain) == 1usize) and (String.as_str(ctx.dot_chain[0usize]) == "foo"))
+    assert((Vec.len(ctx.dot_chain) == 1usize) and (String.as_str(ctx.dot_chain[0usize].name) == "foo") and (ctx.dot_chain[0usize].index_count == 0u32))
+
+    // Indexed chains, nested brackets, string/byte literals inside brackets, tuple indices, and generic args.
+    let c_idx = extract_completion_context("    ck.out[0usize].", 19u32)
+    assert(c_idx.has_dot_receiver)
+    assert(Vec.len(c_idx.dot_chain) == 2usize)
+    assert((String.as_str(c_idx.dot_chain[0usize].name) == "ck") and (c_idx.dot_chain[0usize].index_count == 0u32))
+    assert((String.as_str(c_idx.dot_chain[1usize].name) == "out") and (c_idx.dot_chain[1usize].index_count == 1u32))
+
+    let c_deep = extract_completion_context("ck.out[0usize].types.structs[si].", 33u32)
+    assert(c_deep.has_dot_receiver)
+    assert(Vec.len(c_deep.dot_chain) == 4usize)
+    assert((String.as_str(c_deep.dot_chain[1usize].name) == "out") and (c_deep.dot_chain[1usize].index_count == 1u32))
+    assert((String.as_str(c_deep.dot_chain[2usize].name) == "types") and (c_deep.dot_chain[2usize].index_count == 0u32))
+    assert((String.as_str(c_deep.dot_chain[3usize].name) == "structs") and (c_deep.dot_chain[3usize].index_count == 1u32))
+
+    let c_nested = extract_completion_context("xs[idx[0usize]].", 16u32)
+    assert(c_nested.has_dot_receiver)
+    assert((Vec.len(c_nested.dot_chain) == 1usize) and (String.as_str(c_nested.dot_chain[0usize].name) == "xs") and (c_nested.dot_chain[0usize].index_count == 1u32))
+
+    let c_lit = extract_completion_context("xs[ a[\"]\"] ].", 13u32)
+    assert(c_lit.has_dot_receiver)
+    assert((Vec.len(c_lit.dot_chain) == 1usize) and (String.as_str(c_lit.dot_chain[0usize].name) == "xs") and (c_lit.dot_chain[0usize].index_count == 1u32))
+
+    let c_mat = extract_completion_context("matrix[i][j].", 13u32)
+    assert(c_mat.has_dot_receiver)
+    assert((Vec.len(c_mat.dot_chain) == 1usize) and (String.as_str(c_mat.dot_chain[0usize].name) == "matrix") and (c_mat.dot_chain[0usize].index_count == 2u32))
+
+    let c_tup = extract_completion_context("p.0[i].", 7u32)
+    assert(c_tup.has_dot_receiver)
+    assert(Vec.len(c_tup.dot_chain) == 2usize)
+    assert((String.as_str(c_tup.dot_chain[0usize].name) == "p") and (c_tup.dot_chain[0usize].index_count == 0u32))
+    assert((String.as_str(c_tup.dot_chain[1usize].name) == "0") and (c_tup.dot_chain[1usize].index_count == 1u32))
+
+    let c_gen = extract_completion_context("Vec.[i32].pu", 12u32)
+    assert(c_gen.has_dot_receiver)
+    assert(String.as_str(c_gen.prefix) == "pu")
+    assert((Vec.len(c_gen.dot_chain) == 1usize) and (String.as_str(c_gen.dot_chain[0usize].name) == "Vec") and (c_gen.dot_chain[0usize].index_count == 0u32))
+
+    let c_call = extract_completion_context("get_item()[0usize].", 19u32)
+    assert(c_call.has_dot_receiver)
+    assert(Vec.len(c_call.dot_chain) == 0usize)
+
+    let c_try = extract_completion_context("get_item()?.", 12u32)
+    assert(c_try.has_dot_receiver)
+    assert(Vec.len(c_try.dot_chain) == 0usize)
+
+    let c_coal = extract_completion_context("opt??.None", 10u32)
+    assert(!c_coal.has_dot_receiver)
+    assert(Vec.len(c_coal.dot_chain) == 0usize)
+
+    let c_brace = extract_completion_context("Point.{ x: 1 }.", 15u32)
+    assert(c_brace.has_dot_receiver)
+    assert(Vec.len(c_brace.dot_chain) == 0usize)
+
+    let c_strlit = extract_completion_context("\"abc\".", 6u32)
+    assert(c_strlit.has_dot_receiver)
+    assert(Vec.len(c_strlit.dot_chain) == 0usize)
+
+    let c_bytelit = extract_completion_context("'a'.", 4u32)
+    assert(c_bytelit.has_dot_receiver)
+    assert(Vec.len(c_bytelit.dot_chain) == 0usize)
+
+    let c_ml = extract_completion_context("xs[\n    // comment ]\n    0usize\n].", 34u32)
+    assert(c_ml.has_dot_receiver)
+    assert((Vec.len(c_ml.dot_chain) == 1usize) and (String.as_str(c_ml.dot_chain[0usize].name) == "xs") and (c_ml.dot_chain[0usize].index_count == 1u32))
+
+    let c_unterm = extract_completion_context("let bad = \"\\\nxs[0usize].", 24u32)
+    assert(c_unterm.has_dot_receiver)
+    assert((Vec.len(c_unterm.dot_chain) == 1usize) and (String.as_str(c_unterm.dot_chain[0usize].name) == "xs") and (c_unterm.dot_chain[0usize].index_count == 1u32))
+
+    let c_range = extract_completion_context("for i in 0..", 12u32)
+    assert(!c_range.has_dot_receiver)
+    assert(Vec.len(c_range.dot_chain) == 0usize)
+
+    // Lexical container type unwrapping for Vec, TempVec, FixedVec, arrays, slices, and tuples.
+    let u_vec = step_lex_type_index("Vec[SemaResult]")
+    assert(String.as_str(u_vec) == "SemaResult")
+    let u_tv = step_lex_type_index("TempVec[Point]")
+    assert(String.as_str(u_tv) == "Point")
+    let u_fv = step_lex_type_index("FixedVec[Point, 4]")
+    assert(String.as_str(u_fv) == "Point")
+    let u_arr = step_lex_type_index("[Point; 8]")
+    assert(String.as_str(u_arr) == "Point")
+    let u_sl = step_lex_type_index("view [Point]")
+    assert(String.as_str(u_sl) == "Point")
+    let u_msl = step_lex_type_index("view mut [Point]")
+    assert(String.as_str(u_msl) == "Point")
+    let u_vbuf = step_lex_type_index("view(buf) [Point]")
+    assert(String.as_str(u_vbuf) == "Point")
+    let u_vbufm = step_lex_type_index("view(buf) mut [Point]")
+    assert(String.as_str(u_vbufm) == "Point")
+    let u_vtight = step_lex_type_index("view[Point]")
+    assert(String.as_str(u_vtight) == "Point")
+    let u_vmtight = step_lex_type_index("view mut[Point]")
+    assert(String.as_str(u_vmtight) == "Point")
+    let u_str = step_lex_type_index("Str")
+    assert(String.as_str(u_str) == "u8")
+    let u_string = step_lex_type_index("String")
+    assert(String.is_empty(u_string))
+    let u_tempstr = step_lex_type_index("TempStr")
+    assert(String.is_empty(u_tempstr))
+    let u_mat = step_lex_type_index_n("Vec[Vec[Point]]", 2u32)
+    assert(String.as_str(u_mat) == "Point")
+    let u_t0 = step_lex_tuple_index("(Vec[Point], i32)", 0usize)
+    assert(String.as_str(u_t0) == "Vec[Point]")
+    let u_t1 = step_lex_tuple_index("(Vec[Point], i32)", 1usize)
+    assert(String.as_str(u_t1) == "i32")
+}
+
+test "lsp features indexed receiver and unresolvable dot completion" {
+    var doc = empty_analyzed_doc()
+    doc.has_sema = true
+    doc.target_file_id = 1u32
+    doc.target_module_id = 0u32
+
+    let sym_leaf = intern.intern(inout doc.strings, "Leaf")
+    let sym_val = intern.intern(inout doc.strings, "val")
+    let sym_tag = intern.intern(inout doc.strings, "tag")
+    let sym_mid = intern.intern(inout doc.strings, "Mid")
+    let sym_items = intern.intern(inout doc.strings, "items")
+    let sym_ck = intern.intern(inout doc.strings, "Checker")
+    let sym_out = intern.intern(inout doc.strings, "out")
+    let sym_var_ck = intern.intern(inout doc.strings, "ck")
+    let sym_var_arr = intern.intern(inout doc.strings, "arr")
+    let sym_var_sl = intern.intern(inout doc.strings, "sl")
+    let sym_var_tv = intern.intern(inout doc.strings, "tv")
+    let sym_var_pair = intern.intern(inout doc.strings, "p")
+    let sym_var_s = intern.intern(inout doc.strings, "s")
+
+    var leaf_fields = Vec.[types.FieldInfo].new()
+    Vec.push(inout leaf_fields, types.FieldInfo.{ name: sym_val, ty: types.TY_I32, is_cold: false })
+    Vec.push(inout leaf_fields, types.FieldInfo.{ name: sym_tag, ty: types.TY_STR, is_cold: false })
+    let leaf_ty = types.add_struct(
+        inout doc.sr.types,
+        types.StructInfo.{
+            name: sym_leaf,
+            decl_node: ast.INVALID_NODE,
+            module_id: 0u32,
+            is_pub: true,
+            is_flat: false,
+            is_zero_pad: false,
+            has_abi_hash: false,
+            is_linear: false,
+            is_view: false,
+            is_thread_confined: false,
+            is_generic_inst: false,
+            is_extern_c: false,
+            is_union: false,
+            is_opaque: false,
+            layout_kind: types.LAYOUT_DEFAULT,
+            explicit_align: 0u64,
+            extern_c_name: String.new(),
+            generic_args: Vec.[types.GenericArgDisplay].new(),
+            fields: move leaf_fields,
+        },
+    )
+    let vec_leaf = types.intern_vec(inout doc.sr.types, leaf_ty)
+    let arr_leaf = types.intern_array(inout doc.sr.types, leaf_ty, 4u64)
+    let sl_leaf = types.intern_view_slice(inout doc.sr.types, leaf_ty, false)
+    let tv_leaf = types.intern_temp_vec(inout doc.sr.types, leaf_ty)
+
+    var mid_fields = Vec.[types.FieldInfo].new()
+    Vec.push(inout mid_fields, types.FieldInfo.{ name: sym_items, ty: vec_leaf, is_cold: false })
+    let mid_ty = types.add_struct(
+        inout doc.sr.types,
+        types.StructInfo.{
+            name: sym_mid,
+            decl_node: ast.INVALID_NODE,
+            module_id: 0u32,
+            is_pub: true,
+            is_flat: false,
+            is_zero_pad: false,
+            has_abi_hash: false,
+            is_linear: false,
+            is_view: false,
+            is_thread_confined: false,
+            is_generic_inst: false,
+            is_extern_c: false,
+            is_union: false,
+            is_opaque: false,
+            layout_kind: types.LAYOUT_DEFAULT,
+            explicit_align: 0u64,
+            extern_c_name: String.new(),
+            generic_args: Vec.[types.GenericArgDisplay].new(),
+            fields: move mid_fields,
+        },
+    )
+    let vec_mid = types.intern_vec(inout doc.sr.types, mid_ty)
+
+    var ck_fields = Vec.[types.FieldInfo].new()
+    Vec.push(inout ck_fields, types.FieldInfo.{ name: sym_out, ty: vec_mid, is_cold: false })
+    let ck_ty = types.add_struct(
+        inout doc.sr.types,
+        types.StructInfo.{
+            name: sym_ck,
+            decl_node: ast.INVALID_NODE,
+            module_id: 0u32,
+            is_pub: true,
+            is_flat: false,
+            is_zero_pad: false,
+            has_abi_hash: false,
+            is_linear: false,
+            is_view: false,
+            is_thread_confined: false,
+            is_generic_inst: false,
+            is_extern_c: false,
+            is_union: false,
+            is_opaque: false,
+            layout_kind: types.LAYOUT_DEFAULT,
+            explicit_align: 0u64,
+            extern_c_name: String.new(),
+            generic_args: Vec.[types.GenericArgDisplay].new(),
+            fields: move ck_fields,
+        },
+    )
+
+    var tup_elems = Vec.[u32].new()
+    Vec.push(inout tup_elems, vec_leaf)
+    Vec.push(inout tup_elems, types.TY_I32)
+    let pair_ty = types.intern_tuple(inout doc.sr.types, Vec.as_slice(tup_elems))
+
+    // Register enclosing function span and locals covering offsets 0..512.
+    let fn_sym = intern.intern(inout doc.strings, "work")
+    let _ = ast.add(inout doc.pool, ast.NODE_FN_DECL, source.Span.{ file_id: 1u32, off: 0u32, len: 512u32 }, fn_sym, 0u32, 0u32, 0u32, 0u32, 0u32)
+    let sp0 = source.Span.{ file_id: 1u32, off: 1u32, len: 2u32 }
+    Vec.push(inout doc.sr.locals, sema.LocalInfo.{ name: sym_var_ck, ty: ck_ty, span: sp0, is_mut: true, is_inout_param: true, is_param: true, is_in_borrow: false, is_passed_by_ptr: false })
+    Vec.push(inout doc.sr.locals, sema.LocalInfo.{ name: sym_var_arr, ty: arr_leaf, span: sp0, is_mut: false, is_inout_param: false, is_param: true, is_in_borrow: false, is_passed_by_ptr: false })
+    Vec.push(inout doc.sr.locals, sema.LocalInfo.{ name: sym_var_sl, ty: sl_leaf, span: sp0, is_mut: false, is_inout_param: false, is_param: true, is_in_borrow: false, is_passed_by_ptr: false })
+    Vec.push(inout doc.sr.locals, sema.LocalInfo.{ name: sym_var_tv, ty: tv_leaf, span: sp0, is_mut: false, is_inout_param: false, is_param: true, is_in_borrow: false, is_passed_by_ptr: false })
+    Vec.push(inout doc.sr.locals, sema.LocalInfo.{ name: sym_var_pair, ty: pair_ty, span: sp0, is_mut: false, is_inout_param: false, is_param: true, is_in_borrow: false, is_passed_by_ptr: false })
+    Vec.push(inout doc.sr.locals, sema.LocalInfo.{ name: sym_var_s, ty: types.TY_STR, span: sp0, is_mut: false, is_inout_param: false, is_param: true, is_in_borrow: false, is_passed_by_ptr: false })
+
+    var docs = Vec.[AnalyzedDoc].new()
+    Vec.push(inout docs, move doc)
+
+    let t1 = "fn work() {\n    ck.out[0usize]."
+    let r1 = compute_completions(docs, 0usize, 0usize, 0usize, 0usize, t1, u32.trunc(Slice.len(t1)))
+    assert((Vec.len(r1) == 1usize) and (String.as_str(r1[0usize].label) == "items"))
+
+    let t2 = "fn work() {\n    ck.out[0usize].items[idx[0usize]]."
+    let r2 = compute_completions(docs, 0usize, 0usize, 0usize, 0usize, t2, u32.trunc(Slice.len(t2)))
+    assert(Vec.len(r2) == 2usize)
+    assert(String.as_str(r2[0usize].label) == "val")
+    assert(String.as_str(r2[1usize].label) == "tag")
+
+    let t3 = "fn work() {\n    arr[0usize]."
+    let r3 = compute_completions(docs, 0usize, 0usize, 0usize, 0usize, t3, u32.trunc(Slice.len(t3)))
+    assert((Vec.len(r3) == 2usize) and (String.as_str(r3[0usize].label) == "val"))
+
+    let t4 = "fn work() {\n    sl[0usize]."
+    let r4 = compute_completions(docs, 0usize, 0usize, 0usize, 0usize, t4, u32.trunc(Slice.len(t4)))
+    assert((Vec.len(r4) == 2usize) and (String.as_str(r4[0usize].label) == "val"))
+
+    let t5 = "fn work() {\n    tv[0usize]."
+    let r5 = compute_completions(docs, 0usize, 0usize, 0usize, 0usize, t5, u32.trunc(Slice.len(t5)))
+    assert((Vec.len(r5) == 2usize) and (String.as_str(r5[0usize].label) == "val"))
+
+    let t6 = "fn work() {\n    p.0[0usize]."
+    let r6 = compute_completions(docs, 0usize, 0usize, 0usize, 0usize, t6, u32.trunc(Slice.len(t6)))
+    assert((Vec.len(r6) == 2usize) and (String.as_str(r6[0usize].label) == "val"))
+
+    // Unresolvable indexed receiver and Str value receiver must return 0 items, never globals.
+    let t7 = "fn work() {\n    unknown[0usize]."
+    let r7 = compute_completions(docs, 0usize, 0usize, 0usize, 0usize, t7, u32.trunc(Slice.len(t7)))
+    assert(Vec.len(r7) == 0usize)
+
+    let t8 = "fn work() {\n    s."
+    let r8 = compute_completions(docs, 0usize, 0usize, 0usize, 0usize, t8, u32.trunc(Slice.len(t8)))
+    assert(Vec.len(r8) == 0usize)
 }

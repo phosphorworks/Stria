@@ -34,6 +34,7 @@
 #include <filesystem>
 #include <fstream>
 #include <initializer_list>
+#include <iterator>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -1501,4 +1502,353 @@ TEST(CliToolingTest, FormatterMultiOpenerLogicContinuationAndLspParity)
     ASSERT_NE(idempotentEdits, nullptr);
     ASSERT_EQ(idempotentEdits->kind, JsonValue::Kind::Array);
     EXPECT_TRUE(idempotentEdits->arrVal.empty());
+}
+
+TEST(CliToolingTest, LspBootstrapIndexedReceiverAndStrTraitCompletions)
+{
+#if !(defined(__unix__) || defined(__APPLE__))
+    GTEST_SKIP() << "POSIX pipe stdin test runs on POSIX hosts";
+#else
+    using namespace CliToolingDetail;
+    const StriaTest::ScopedSetEnv setStd("STRIA_STD_DIR", (std::filesystem::path(STRIA_SOURCE_DIR) / "std").string());
+    const auto root = StriaTest::makeUniqueTempDir("stria_boot_lsp_idx");
+    ASSERT_FALSE(root.empty());
+    const StriaTest::TempDirGuard guard(root);
+
+    const auto modelPath = guard.path() / "model.stria";
+    const auto appPath = guard.path() / "app.stria";
+    const auto noTraitsPath = guard.path() / "no_traits.stria";
+    const auto neverCleanPath = guard.path() / "never_clean.stria";
+    const std::string appUri = Stria::encodeFileUri(appPath);
+    const std::string noTraitsUri = Stria::encodeFileUri(noTraitsPath);
+    const std::string neverCleanUri = Stria::encodeFileUri(neverCleanPath);
+
+    const std::string modelSrc =
+        "module model\n"
+        "\n"
+        "pub struct StructInfo {\n"
+        "    name: u32,\n"
+        "    is_pub: bool,\n"
+        "}\n"
+        "\n"
+        "pub struct TypePool {\n"
+        "    structs: Vec[StructInfo],\n"
+        "}\n"
+        "\n"
+        "pub struct SemaResult {\n"
+        "    types: TypePool,\n"
+        "    fn_count: usize,\n"
+        "}\n"
+        "\n"
+        "pub struct Checker {\n"
+        "    out: Vec[SemaResult],\n"
+        "}\n";
+
+    // Include a same-named local SemaResult, a struct with a `col` field, and nested tables.
+    const std::string cleanAppSrc =
+        "module app\n"
+        "\n"
+        "import model\n"
+        "import std/traits as traits\n"
+        "\n"
+        "struct SemaResult {\n"
+        "    wrong_field: i32,\n"
+        "}\n"
+        "\n"
+        "struct Pos {\n"
+        "    line: u32,\n"
+        "    offset: u32,\n"
+        "}\n"
+        "\n"
+        "struct Cursor {\n"
+        "    col: Pos,\n"
+        "}\n"
+        "\n"
+        "table Units {\n"
+        "    hp: i32,\n"
+        "    speed: f32,\n"
+        "}\n"
+        "\n"
+        "struct World {\n"
+        "    entities: Units,\n"
+        "}\n"
+        "\n"
+        "fn work(inout ck: model.Checker, arr: [model.StructInfo; 2], sl: view [model.StructInfo], pair: "
+        "(Vec[model.StructInfo], i32), matrix: Vec[Vec[model.StructInfo]], world: World, slots: Vec[Units]) -> usize "
+        "needs Alloc {\n"
+        "    let idx: [usize; 1] = [0usize]\n"
+        "    let s = \"a\"\n"
+        "    let _eq = Str.eq(s, \"a\")\n"
+        "    let _n = ck.out[0usize].fn_count\n"
+        "    let _a = arr[idx[0usize]].name\n"
+        "    let _b = sl[0usize].is_pub\n"
+        "    let _c = pair.0[0usize].name\n"
+        "    let _m = matrix[0usize][0usize].name\n"
+        "    let _h = Table.len(world.entities) + Table.len(slots[0usize])\n"
+        "    let _local_sr = SemaResult.{ wrong_field: 0 }\n"
+        "    let _p = Cursor.{ col: Pos.{ line: 1u32, offset: 2u32 } }\n"
+        "    _n + usize.from(_local_sr.wrong_field) + usize.from(_p.col.line) + _h\n"
+        "}\n";
+
+    const std::string noTraitsSrc =
+        "module no_traits\n"
+        "\n"
+        "fn check_str() {\n"
+        "    let s = \"a\"\n"
+        "    let _n = Slice.len(s)\n"
+        "}\n";
+
+    ASSERT_TRUE(StriaTest::writeTextFile(modelPath, modelSrc));
+    ASSERT_TRUE(StriaTest::writeTextFile(appPath, cleanAppSrc));
+    ASSERT_TRUE(StriaTest::writeTextFile(noTraitsPath, noTraitsSrc));
+
+    auto findLine = [](std::string_view src, std::string_view needle) -> uint32_t {
+        const size_t pos = src.find(needle);
+        if (pos == std::string_view::npos) {
+            return UINT32_MAX;
+        }
+        uint32_t line = 0;
+        for (size_t i = 0; i < pos; ++i) {
+            if (src[i] == '\n') {
+                ++line;
+            }
+        }
+        return line;
+    };
+
+    const std::string marker = "    _n + usize.from(_local_sr.wrong_field) + usize.from(_p.col.line) + _h\n";
+    const uint32_t probeLine = findLine(cleanAppSrc, marker);
+    ASSERT_NE(probeLine, UINT32_MAX);
+
+    auto makeEdited = [&](std::string_view insertedBlock) {
+        std::string out = cleanAppSrc;
+        const size_t at = out.find(marker);
+        EXPECT_NE(at, std::string::npos);
+        if (at != std::string::npos) {
+            out.replace(at, marker.size(), std::string(insertedBlock) + "\n" + marker);
+        }
+        return out;
+    };
+
+    struct Probe
+    {
+        int64_t id;
+        std::string block;
+    };
+    const std::vector<Probe> probes = {
+        {10, "    ck.out[0usize]."},
+        {11, "    ck.out[0usize].types.structs[0usize]."},
+        {12, "    arr[idx[0usize]]."},
+        {13, "    sl[0usize]."},
+        {14, "    pair.0[0usize]."},
+        {15, "    unknown[0usize]."},
+        {16, "    Str."},
+        {17, "    s."},
+        {18, "    matrix[0usize][0usize]."},
+        {19, "    world.entities.col."},
+        {21, "    slots[0usize].col."},
+        {22, "    let cur: Cursor = Cursor.{ col: Pos.{ line: 1u32, offset: 2u32 } }\n    cur.col."},
+        {23, "    let c: model.Checker = ck\n    c.out[0usize]."},
+        {24, "    let vbuf: view(arr) [model.StructInfo] = Slice.as_view(arr)\n    vbuf[0usize]."},
+        {25, "    arr[\n        // comment ]\n        0usize\n    ]."},
+        {26, "    get_item()?."},
+        {27, "    get_item()[0usize]."},
+        {28, "    Pos.{ line: 1u32, offset: 2u32 }."},
+        {29, "    \"abc\"."},
+        {30, "    'a'."},
+        {31, "    for i in 0.."},
+    };
+
+    auto makeJsonStr = [](std::string_view s) {
+        std::string out;
+        Stria::appendJsonString(out, s);
+        return out;
+    };
+
+    std::string wire;
+    wire += frameLsp(R"({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}})");
+    wire += frameLsp(R"({"jsonrpc":"2.0","method":"initialized","params":{}})");
+    wire += frameLsp(R"({"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":)"
+                     + makeJsonStr(appUri) + R"(,"languageId":"stria","version":1,"text":)" + makeJsonStr(cleanAppSrc)
+                     + R"(}}})");
+
+    int64_t ver = 2;
+    for (const auto& p : probes) {
+        const std::string edited = makeEdited(p.block);
+        uint32_t extraLines = 0U;
+        size_t lastNl = std::string::npos;
+        for (size_t i = 0U; i < p.block.size(); ++i) {
+            if (p.block[i] == '\n') {
+                ++extraLines;
+                lastNl = i;
+            }
+        }
+        const uint32_t colChar =
+            static_cast<uint32_t>((lastNl == std::string::npos) ? p.block.size() : (p.block.size() - lastNl - 1U));
+        wire += frameLsp(R"({"jsonrpc":"2.0","method":"textDocument/didChange","params":{"textDocument":{"uri":)"
+                         + makeJsonStr(appUri) + R"(,"version":)" + std::to_string(ver++)
+                         + R"(},"contentChanges":[{"text":)" + makeJsonStr(edited) + R"(}]}})");
+        wire += frameLsp(R"({"jsonrpc":"2.0","id":)" + std::to_string(p.id)
+                         + R"(,"method":"textDocument/completion","params":{"textDocument":{"uri":)"
+                         + makeJsonStr(appUri) + R"(},"position":{"line":)" + std::to_string(probeLine + extraLines)
+                         + R"(,"character":)" + std::to_string(colChar) + R"(}}})");
+    }
+
+    // Verify `Str.` returns 0 items when `std/traits` is not imported.
+    std::string noTraitsEdited = noTraitsSrc;
+    const std::string ntMarker = "    let _n = Slice.len(s)\n";
+    const size_t ntPos = noTraitsEdited.find(ntMarker);
+    ASSERT_NE(ntPos, std::string::npos);
+    noTraitsEdited.insert(ntPos + ntMarker.size(), "    Str.\n");
+    const uint32_t ntLine = findLine(noTraitsEdited, "    Str.\n");
+    ASSERT_NE(ntLine, UINT32_MAX);
+    wire += frameLsp(R"({"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":)"
+                     + makeJsonStr(noTraitsUri) + R"(,"languageId":"stria","version":1,"text":)"
+                     + makeJsonStr(noTraitsSrc) + R"(}}})");
+    wire += frameLsp(R"({"jsonrpc":"2.0","method":"textDocument/didChange","params":{"textDocument":{"uri":)"
+                     + makeJsonStr(noTraitsUri) + R"(,"version":2},"contentChanges":[{"text":)"
+                     + makeJsonStr(noTraitsEdited) + R"(}]}})");
+    wire += frameLsp(R"({"jsonrpc":"2.0","id":32,"method":"textDocument/completion","params":{"textDocument":{"uri":)"
+                     + makeJsonStr(noTraitsUri) + R"(},"position":{"line":)" + std::to_string(ntLine)
+                     + R"(,"character":8}}})");
+
+    // Verify pure AST fallback on a never-clean file with a struct field named `col`.
+    const std::string neverCleanSrc =
+        "module never_clean\n"
+        "\n"
+        "struct Pos {\n"
+        "    line: u32,\n"
+        "    offset: u32,\n"
+        "}\n"
+        "\n"
+        "struct Cursor {\n"
+        "    col: Pos,\n"
+        "}\n"
+        "\n"
+        "fn broken(cur: Cursor) {\n"
+        "    cur.col.\n"
+        "}\n";
+    ASSERT_TRUE(StriaTest::writeTextFile(neverCleanPath, neverCleanSrc));
+    const uint32_t ncLine = findLine(neverCleanSrc, "    cur.col.\n");
+    ASSERT_NE(ncLine, UINT32_MAX);
+    wire += frameLsp(R"({"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":)"
+                     + makeJsonStr(neverCleanUri) + R"(,"languageId":"stria","version":1,"text":)"
+                     + makeJsonStr(neverCleanSrc) + R"(}}})");
+    wire += frameLsp(R"({"jsonrpc":"2.0","id":33,"method":"textDocument/completion","params":{"textDocument":{"uri":)"
+                     + makeJsonStr(neverCleanUri) + R"(},"position":{"line":)" + std::to_string(ncLine)
+                     + R"(,"character":12}}})");
+
+    // Also test the real compiler/src/sema.stria `ck.out[0usize].` scenario via stria-bootstrap lsp.
+    const auto semaPath = std::filesystem::path(STRIA_SOURCE_DIR) / "compiler" / "src" / "sema.stria";
+    const std::string semaUri = Stria::encodeFileUri(semaPath);
+    std::string semaSrc;
+    {
+        std::ifstream ifs(semaPath, std::ios::binary);
+        ASSERT_TRUE(ifs.good());
+        semaSrc.assign(std::istreambuf_iterator<char>(ifs), std::istreambuf_iterator<char>());
+    }
+    const std::string semaMarker = "    let pn = Vec.len(ck.out[0usize].fns[fi].params)\n";
+    const size_t semaPos = semaSrc.find(semaMarker);
+    ASSERT_NE(semaPos, std::string::npos);
+    std::string semaEdited = semaSrc;
+    const std::string semaProbe = "    ck.out[0usize].";
+    semaEdited.insert(semaPos + semaMarker.size(), semaProbe + "\n");
+    const uint32_t semaProbeLine = findLine(semaEdited, semaProbe + "\n");
+    ASSERT_NE(semaProbeLine, UINT32_MAX);
+
+    wire += frameLsp(R"({"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":)"
+                     + makeJsonStr(semaUri) + R"(,"languageId":"stria","version":1,"text":)" + makeJsonStr(semaSrc)
+                     + R"(}}})");
+    wire += frameLsp(R"({"jsonrpc":"2.0","method":"textDocument/didChange","params":{"textDocument":{"uri":)"
+                     + makeJsonStr(semaUri) + R"(,"version":2},"contentChanges":[{"text":)" + makeJsonStr(semaEdited)
+                     + R"(}]}})");
+    wire += frameLsp(R"({"jsonrpc":"2.0","id":20,"method":"textDocument/completion","params":{"textDocument":{"uri":)"
+                     + makeJsonStr(semaUri) + R"(},"position":{"line":)" + std::to_string(semaProbeLine)
+                     + R"(,"character":)" + std::to_string(semaProbe.size()) + R"(}}})");
+    wire += frameLsp(R"({"jsonrpc":"2.0","id":99,"method":"shutdown"})");
+    wire += frameLsp(R"({"jsonrpc":"2.0","method":"exit"})");
+
+    const auto proc = runWithStdin({STRIA_BIN_PATH, "lsp"}, wire);
+    ASSERT_EQ(proc.exitCode, 0) << "stderr:\n" << proc.stderrText;
+
+    std::vector<JsonValue> msgs;
+    std::string decodeErr;
+    ASSERT_TRUE(decodeLspFrames(proc.stdoutText, msgs, decodeErr)) << decodeErr;
+
+    auto getItems = [&](int64_t reqId) -> const JsonValue* {
+        return findPath(findResponseById(msgs, reqId), {"result", "items"});
+    };
+    auto hasLabel = [&](int64_t reqId, std::string_view label) -> bool {
+        const JsonValue* arr = getItems(reqId);
+        if (arr == nullptr || arr->kind != JsonValue::Kind::Array) {
+            return false;
+        }
+        for (const auto& item : arr->arrVal) {
+            if (const JsonValue* l = findPath(&item, {"label"});
+                l != nullptr && l->kind == JsonValue::Kind::String && l->strVal == label) {
+                return true;
+            }
+        }
+        return false;
+    };
+    auto itemCount = [&](int64_t reqId) -> size_t {
+        const JsonValue* arr = getItems(reqId);
+        if (arr == nullptr || arr->kind != JsonValue::Kind::Array) {
+            return SIZE_MAX;
+        }
+        return arr->arrVal.size();
+    };
+
+    EXPECT_EQ(itemCount(10), 2U);
+    EXPECT_TRUE(hasLabel(10, "types"));
+    EXPECT_TRUE(hasLabel(10, "fn_count"));
+    EXPECT_FALSE(hasLabel(10, "ck"));
+    EXPECT_FALSE(hasLabel(10, "fn"));
+
+    EXPECT_EQ(itemCount(11), 2U);
+    EXPECT_TRUE(hasLabel(11, "name"));
+    EXPECT_TRUE(hasLabel(11, "is_pub"));
+
+    for (int64_t rid : {12, 13, 14, 18, 24, 25}) {
+        EXPECT_EQ(itemCount(rid), 2U) << "reqId=" << rid;
+        EXPECT_TRUE(hasLabel(rid, "name")) << "reqId=" << rid;
+        EXPECT_TRUE(hasLabel(rid, "is_pub")) << "reqId=" << rid;
+    }
+
+    for (int64_t rid : {15, 26, 27, 28, 29, 30}) {
+        EXPECT_EQ(itemCount(rid), 0U) << "reqId=" << rid;
+    }
+
+    EXPECT_TRUE(hasLabel(31, "ck"));
+
+    for (int64_t rid : {19, 21}) {
+        EXPECT_EQ(itemCount(rid), 2U) << "reqId=" << rid;
+        EXPECT_TRUE(hasLabel(rid, "hp")) << "reqId=" << rid;
+        EXPECT_TRUE(hasLabel(rid, "speed")) << "reqId=" << rid;
+    }
+
+    for (int64_t rid : {22, 33}) {
+        EXPECT_EQ(itemCount(rid), 2U) << "reqId=" << rid;
+        EXPECT_TRUE(hasLabel(rid, "line")) << "reqId=" << rid;
+        EXPECT_TRUE(hasLabel(rid, "offset")) << "reqId=" << rid;
+    }
+
+    EXPECT_EQ(itemCount(23), 2U);
+    EXPECT_TRUE(hasLabel(23, "types"));
+    EXPECT_TRUE(hasLabel(23, "fn_count"));
+    EXPECT_FALSE(hasLabel(23, "wrong_field"));
+
+    EXPECT_TRUE(hasLabel(16, "eq"));
+    EXPECT_TRUE(hasLabel(16, "cmp"));
+    EXPECT_TRUE(hasLabel(16, "hash"));
+    EXPECT_EQ(itemCount(17), 0U);
+    EXPECT_EQ(itemCount(32), 0U);
+
+    EXPECT_TRUE(hasLabel(20, "types"));
+    EXPECT_TRUE(hasLabel(20, "fns"));
+    EXPECT_TRUE(hasLabel(20, "locals"));
+    EXPECT_FALSE(hasLabel(20, "ck"));
+    EXPECT_FALSE(hasLabel(20, "fn_idx"));
+    EXPECT_FALSE(hasLabel(20, "fn"));
+#endif
 }
