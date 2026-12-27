@@ -5,19 +5,73 @@
 
 #include <algorithm>
 #include <cassert>
-#include <unordered_set>
 
 namespace Stria {
 
 namespace {
 
+enum PropCacheBit : uint32_t {
+    kPlainValid = 1U << 0,
+    kPlainVal = 1U << 1,
+    kViewValid = 1U << 2,
+    kViewVal = 1U << 3,
+    kLinearValid = 1U << 4,
+    kLinearVal = 1U << 5,
+    kNeedsDropValid = 1U << 6,
+    kNeedsDropVal = 1U << 7,
+    kInteriorMutValid = 1U << 8,
+    kInteriorMutVal = 1U << 9,
+    kSendValid = 1U << 10,
+    kSendVal = 1U << 11,
+    kShareValid = 1U << 12,
+    kShareVal = 1U << 13,
+    kFlatValid = 1U << 14,
+    kFlatVal = 1U << 15,
+};
+
+struct TypesSmallTypeSet
+{
+    static constexpr size_t kInlineCap = 32;
+    TypeId inlineBuf[kInlineCap];
+    size_t inlineCount = 0;
+    std::vector<TypeId> overflow;
+
+    bool insert(TypeId id)
+    {
+        for (size_t i = 0; i < inlineCount; ++i) {
+            if (inlineBuf[i] == id) {
+                return false;
+            }
+        }
+        for (TypeId v : overflow) {
+            if (v == id) {
+                return false;
+            }
+        }
+        if (inlineCount < kInlineCap) {
+            inlineBuf[inlineCount++] = id;
+        } else {
+            overflow.push_back(id);
+        }
+        return true;
+    }
+
+    void pop()
+    {
+        if (!overflow.empty()) {
+            overflow.pop_back();
+        } else if (inlineCount > 0) {
+            --inlineCount;
+        }
+    }
+};
+
 struct ScopedVisit
 {
-    std::unordered_set<TypeId>& set;
-    TypeId id;
+    TypesSmallTypeSet& set;
     ~ScopedVisit()
     {
-        set.erase(id);
+        set.pop();
     }
 };
 
@@ -58,12 +112,12 @@ bool mulCheckedU64(uint64_t a, uint64_t b, uint64_t& out)
     return true;
 }
 
-bool isPlainImpl(const TypePool& pool, TypeId id, std::unordered_set<TypeId>& active)
+bool isPlainImpl(const TypePool& pool, TypeId id, TypesSmallTypeSet& active)
 {
-    if (!active.insert(id).second) {
+    if (!active.insert(id)) {
         return false; // Break cycles defensively.
     }
-    const ScopedVisit guard{active, id};
+    const ScopedVisit guard{active};
     switch (pool.kindOf(id)) {
     case TypeKind::Error:
     case TypeKind::Unit:
@@ -180,12 +234,12 @@ bool isPlainImpl(const TypePool& pool, TypeId id, std::unordered_set<TypeId>& ac
     return false;
 }
 
-bool isViewImpl(const TypePool& pool, TypeId id, std::unordered_set<TypeId>& active)
+bool isViewImpl(const TypePool& pool, TypeId id, TypesSmallTypeSet& active)
 {
-    if (!active.insert(id).second) {
+    if (!active.insert(id)) {
         return false;
     }
-    const ScopedVisit guard{active, id};
+    const ScopedVisit guard{active};
     switch (pool.kindOf(id)) {
     case TypeKind::Str:
     case TypeKind::ViewSlice:
@@ -246,12 +300,12 @@ bool isViewImpl(const TypePool& pool, TypeId id, std::unordered_set<TypeId>& act
     }
 }
 
-bool isLinearImpl(const TypePool& pool, TypeId id, std::unordered_set<TypeId>& active)
+bool isLinearImpl(const TypePool& pool, TypeId id, TypesSmallTypeSet& active)
 {
-    if (!active.insert(id).second) {
+    if (!active.insert(id)) {
         return false;
     }
-    const ScopedVisit guard{active, id};
+    const ScopedVisit guard{active};
     switch (pool.kindOf(id)) {
     case TypeKind::Distinct:
         return isLinearImpl(pool, pool.distinctInfo(id).underlying, active);
@@ -300,12 +354,12 @@ bool isLinearImpl(const TypePool& pool, TypeId id, std::unordered_set<TypeId>& a
     }
 }
 
-bool needsDropImpl(const TypePool& pool, TypeId id, std::unordered_set<TypeId>& active)
+bool needsDropImpl(const TypePool& pool, TypeId id, TypesSmallTypeSet& active)
 {
-    if (!active.insert(id).second) {
+    if (!active.insert(id)) {
         return false;
     }
-    const ScopedVisit guard{active, id};
+    const ScopedVisit guard{active};
     switch (pool.kindOf(id)) {
     case TypeKind::Distinct:
         return needsDropImpl(pool, pool.distinctInfo(id).underlying, active);
@@ -370,12 +424,12 @@ bool needsDropImpl(const TypePool& pool, TypeId id, std::unordered_set<TypeId>& 
     }
 }
 
-bool isInteriorMutImpl(const TypePool& pool, TypeId id, std::unordered_set<TypeId>& active)
+bool isInteriorMutImpl(const TypePool& pool, TypeId id, TypesSmallTypeSet& active)
 {
-    if (!active.insert(id).second) {
+    if (!active.insert(id)) {
         return false;
     }
-    const ScopedVisit guard{active, id};
+    const ScopedVisit guard{active};
     switch (pool.kindOf(id)) {
     case TypeKind::Atomic:
     case TypeKind::WeakLock:
@@ -445,12 +499,12 @@ bool isInteriorMutImpl(const TypePool& pool, TypeId id, std::unordered_set<TypeI
     }
 }
 
-bool isSendImpl(const TypePool& pool, TypeId id, std::unordered_set<TypeId>& active)
+bool isSendImpl(const TypePool& pool, TypeId id, TypesSmallTypeSet& active)
 {
-    if (!active.insert(id).second) {
+    if (!active.insert(id)) {
         return true;
     }
-    const ScopedVisit guard{active, id};
+    const ScopedVisit guard{active};
     switch (pool.kindOf(id)) {
     case TypeKind::Error:
     case TypeKind::Unit:
@@ -568,12 +622,12 @@ bool isSendImpl(const TypePool& pool, TypeId id, std::unordered_set<TypeId>& act
     return false;
 }
 
-bool isShareImpl(const TypePool& pool, TypeId id, std::unordered_set<TypeId>& active)
+bool isShareImpl(const TypePool& pool, TypeId id, TypesSmallTypeSet& active)
 {
-    if (!active.insert(id).second) {
+    if (!active.insert(id)) {
         return true;
     }
-    const ScopedVisit guard{active, id};
+    const ScopedVisit guard{active};
     switch (pool.kindOf(id)) {
     case TypeKind::Error:
     case TypeKind::Unit:
@@ -731,12 +785,12 @@ uint64_t bitUIntStorageBytes(uint8_t bits)
     return 8;
 }
 
-uint64_t packedBitWidthOfImpl(const TypePool& pool, TypeId id, std::unordered_set<TypeId>& active)
+uint64_t packedBitWidthOfImpl(const TypePool& pool, TypeId id, TypesSmallTypeSet& active)
 {
-    if (!active.insert(id).second) {
+    if (!active.insert(id)) {
         return 0;
     }
-    const ScopedVisit guard{active, id};
+    const ScopedVisit guard{active};
     switch (pool.kindOf(id)) {
     case TypeKind::Bool:
         return 1;
@@ -787,17 +841,17 @@ uint64_t packedBitWidthOfImpl(const TypePool& pool, TypeId id, std::unordered_se
     }
 }
 
-TypeLayout layoutOfImpl(const TypePool& pool, TypeId id, std::unordered_set<TypeId>& active);
+TypeLayout layoutOfImpl(const TypePool& pool, TypeId id, TypesSmallTypeSet& active);
 
-StructLayout structLayoutOfImpl(const TypePool& pool, TypeId id, std::unordered_set<TypeId>& active)
+StructLayout structLayoutOfImpl(const TypePool& pool, TypeId id, TypesSmallTypeSet& active)
 {
     if (pool.kindOf(id) != TypeKind::Struct) {
         return StructLayout{};
     }
-    if (!active.insert(id).second) {
+    if (!active.insert(id)) {
         return StructLayout{};
     }
-    const ScopedVisit guard{active, id};
+    const ScopedVisit guard{active};
     const auto& si = pool.structInfo(id);
 
     if (si.isOpaque || si.isCppOpaque) {
@@ -1058,7 +1112,7 @@ StructLayout structLayoutOfImpl(const TypePool& pool, TypeId id, std::unordered_
     return res;
 }
 
-TypeLayout layoutOfImpl(const TypePool& pool, TypeId id, std::unordered_set<TypeId>& active)
+TypeLayout layoutOfImpl(const TypePool& pool, TypeId id, TypesSmallTypeSet& active)
 {
     if (pool.kindOf(id) == TypeKind::Struct) {
         const StructLayout sl = structLayoutOfImpl(pool, id, active);
@@ -1068,10 +1122,10 @@ TypeLayout layoutOfImpl(const TypePool& pool, TypeId id, std::unordered_set<Type
         const auto& si = pool.structInfo(id);
         return TypeLayout{sl.size, sl.align, si.isZeroPad ? false : sl.hasPadding, true};
     }
-    if (!active.insert(id).second) {
+    if (!active.insert(id)) {
         return TypeLayout{};
     }
-    const ScopedVisit guard{active, id};
+    const ScopedVisit guard{active};
     switch (pool.kindOf(id)) {
     case TypeKind::Error:
     case TypeKind::Never:
@@ -1238,12 +1292,12 @@ TypeLayout layoutOfImpl(const TypePool& pool, TypeId id, std::unordered_set<Type
     }
 }
 
-bool isBitValidImpl(const TypePool& pool, TypeId id, std::unordered_set<TypeId>& active)
+bool isBitValidImpl(const TypePool& pool, TypeId id, TypesSmallTypeSet& active)
 {
-    if (!active.insert(id).second) {
+    if (!active.insert(id)) {
         return false;
     }
-    const ScopedVisit guard{active, id};
+    const ScopedVisit guard{active};
     switch (pool.kindOf(id)) {
     case TypeKind::I8:
     case TypeKind::I16:
@@ -1306,12 +1360,12 @@ bool isBitValidImpl(const TypePool& pool, TypeId id, std::unordered_set<TypeId>&
     }
 }
 
-bool isZeroValidImpl(const TypePool& pool, TypeId id, std::unordered_set<TypeId>& active)
+bool isZeroValidImpl(const TypePool& pool, TypeId id, TypesSmallTypeSet& active)
 {
-    if (!active.insert(id).second) {
+    if (!active.insert(id)) {
         return false;
     }
-    const ScopedVisit guard{active, id};
+    const ScopedVisit guard{active};
     switch (pool.kindOf(id)) {
     case TypeKind::Unit:
     case TypeKind::Bool:
@@ -1390,15 +1444,15 @@ bool isZeroValidImpl(const TypePool& pool, TypeId id, std::unordered_set<TypeId>
     }
 }
 
-bool isFlatImpl(const TypePool& pool, TypeId id, std::unordered_set<TypeId>& active)
+bool isFlatImpl(const TypePool& pool, TypeId id, TypesSmallTypeSet& active)
 {
     if (id == kErrorType) {
         return true;
     }
-    if (!active.insert(id).second) {
+    if (!active.insert(id)) {
         return false;
     }
-    const ScopedVisit guard{active, id};
+    const ScopedVisit guard{active};
     switch (pool.kindOf(id)) {
     case TypeKind::CPtr:
         return false;
@@ -1699,22 +1753,146 @@ uint32_t TypePool::endianByteWidth(TypeId id) const
     }
 }
 
+void TypePool::invalidatePropertyCache()
+{
+    ++m_mutationEpoch;
+}
+
+bool TypePool::cachedProp(TypeId id, uint32_t validBit, uint32_t valBit, bool (*compute)(const TypePool&, TypeId)) const
+{
+    if (id >= m_kinds.size()) {
+        return compute(*this, id);
+    }
+    if (m_propCacheEpoch != m_mutationEpoch) {
+        m_propCache.clear();
+        m_propCacheEpoch = m_mutationEpoch;
+    }
+    if (m_propCache.size() < m_kinds.size()) {
+        m_propCache.resize(m_kinds.size(), 0);
+    }
+    if ((m_propCache[id] & validBit) != 0) {
+        return (m_propCache[id] & valBit) != 0;
+    }
+    const bool res = compute(*this, id);
+    if (m_propCacheEpoch == m_mutationEpoch && id < m_propCache.size()) {
+        m_propCache[id] |= validBit | (res ? valBit : 0U);
+    }
+    return res;
+}
+
 bool TypePool::isPlain(TypeId id) const
 {
-    std::unordered_set<TypeId> visited;
-    return isPlainImpl(*this, id, visited);
+    switch (kindOf(id)) {
+    case TypeKind::Error:
+    case TypeKind::Unit:
+    case TypeKind::Bool:
+    case TypeKind::Never:
+    case TypeKind::I8:
+    case TypeKind::I16:
+    case TypeKind::I32:
+    case TypeKind::I64:
+    case TypeKind::ISize:
+    case TypeKind::U8:
+    case TypeKind::U16:
+    case TypeKind::U32:
+    case TypeKind::U64:
+    case TypeKind::USize:
+    case TypeKind::F32:
+    case TypeKind::F64:
+    case TypeKind::Str:
+    case TypeKind::U16Le:
+    case TypeKind::U32Le:
+    case TypeKind::U64Le:
+    case TypeKind::U16Be:
+    case TypeKind::U32Be:
+    case TypeKind::U64Be:
+    case TypeKind::I16Le:
+    case TypeKind::I32Le:
+    case TypeKind::I64Le:
+    case TypeKind::I16Be:
+    case TypeKind::I32Be:
+    case TypeKind::I64Be:
+    case TypeKind::BitUInt:
+    case TypeKind::SimdVec:
+    case TypeKind::CPtr:
+    case TypeKind::Id:
+        return true;
+    case TypeKind::ViewSlice:
+        return !viewSliceInfo(id).isMut;
+    case TypeKind::Table:
+    case TypeKind::ErrorTrace:
+    case TypeKind::CStr:
+    case TypeKind::CapHandler:
+    case TypeKind::FnType:
+    case TypeKind::Atomic:
+    case TypeKind::WeakLock:
+    case TypeKind::ScopeHandle:
+    case TypeKind::Task:
+    case TypeKind::String:
+    case TypeKind::BumpArena:
+    case TypeKind::TempStr:
+    case TypeKind::Vec:
+    case TypeKind::TempVec:
+        return false;
+    default:
+        return cachedProp(id, kPlainValid, kPlainVal, [](const TypePool& pool, TypeId tid) {
+            TypesSmallTypeSet visited;
+            return isPlainImpl(pool, tid, visited);
+        });
+    }
 }
 
 bool TypePool::isView(TypeId id) const
 {
-    std::unordered_set<TypeId> visited;
-    return isViewImpl(*this, id, visited);
+    switch (kindOf(id)) {
+    case TypeKind::Str:
+    case TypeKind::ViewSlice:
+    case TypeKind::ErrorTrace:
+    case TypeKind::CStr:
+    case TypeKind::CapHandler:
+    case TypeKind::ScopeHandle:
+    case TypeKind::Task:
+    case TypeKind::TempStr:
+    case TypeKind::TempVec:
+        return true;
+    case TypeKind::FnType: {
+        const ClosureKind ck = fnTypeInfo(id).kind;
+        return ck == ClosureKind::Fn || ck == ClosureKind::FnMut || ck == ClosureKind::ParFn
+            || ck == ClosureKind::ParFnOnce;
+    }
+    case TypeKind::ErrorUnion:
+    case TypeKind::Distinct:
+    case TypeKind::Struct:
+    case TypeKind::Enum:
+    case TypeKind::Tuple:
+    case TypeKind::Option:
+    case TypeKind::Array:
+        return cachedProp(id, kViewValid, kViewVal, [](const TypePool& pool, TypeId tid) {
+            TypesSmallTypeSet visited;
+            return isViewImpl(pool, tid, visited);
+        });
+    default:
+        return false;
+    }
 }
 
 bool TypePool::isLinear(TypeId id) const
 {
-    std::unordered_set<TypeId> visited;
-    return isLinearImpl(*this, id, visited);
+    switch (kindOf(id)) {
+    case TypeKind::Distinct:
+    case TypeKind::Struct:
+    case TypeKind::Enum:
+    case TypeKind::Tuple:
+    case TypeKind::Option:
+    case TypeKind::Array:
+    case TypeKind::ErrorUnion:
+        return cachedProp(id, kLinearValid, kLinearVal, [](const TypePool& pool, TypeId tid) {
+            TypesSmallTypeSet visited;
+            return isLinearImpl(pool, tid, visited);
+        });
+    default:
+        return false;
+    }
 }
 
 bool TypePool::isAffine(TypeId id) const
@@ -1727,13 +1905,13 @@ bool TypePool::isAffine(TypeId id) const
 
 bool TypePool::isBitValid(TypeId id) const
 {
-    std::unordered_set<TypeId> visited;
+    TypesSmallTypeSet visited;
     return isBitValidImpl(*this, id, visited);
 }
 
 bool TypePool::isZeroValid(TypeId id) const
 {
-    std::unordered_set<TypeId> visited;
+    TypesSmallTypeSet visited;
     return isZeroValidImpl(*this, id, visited);
 }
 
@@ -1747,14 +1925,40 @@ bool TypePool::isArenaSafe(TypeId id) const
 
 bool TypePool::isFlat(TypeId id) const
 {
-    std::unordered_set<TypeId> visited;
-    return isFlatImpl(*this, id, visited);
+    return cachedProp(id, kFlatValid, kFlatVal, [](const TypePool& pool, TypeId tid) {
+        TypesSmallTypeSet visited;
+        return isFlatImpl(pool, tid, visited);
+    });
 }
 
 bool TypePool::needsDrop(TypeId id) const
 {
-    std::unordered_set<TypeId> visited;
-    return needsDropImpl(*this, id, visited);
+    switch (kindOf(id)) {
+    case TypeKind::Table:
+    case TypeKind::WeakLock:
+    case TypeKind::String:
+    case TypeKind::BumpArena:
+    case TypeKind::Vec:
+        return true;
+    case TypeKind::FnType: {
+        const ClosureKind ck = fnTypeInfo(id).kind;
+        return ck == ClosureKind::OwnFn || ck == ClosureKind::OwnFnMut || ck == ClosureKind::OwnFnOnce;
+    }
+    case TypeKind::Distinct:
+    case TypeKind::TableRow:
+    case TypeKind::Struct:
+    case TypeKind::Enum:
+    case TypeKind::Tuple:
+    case TypeKind::Array:
+    case TypeKind::Option:
+    case TypeKind::ErrorUnion:
+        return cachedProp(id, kNeedsDropValid, kNeedsDropVal, [](const TypePool& pool, TypeId tid) {
+            TypesSmallTypeSet visited;
+            return needsDropImpl(pool, tid, visited);
+        });
+    default:
+        return false;
+    }
 }
 
 bool TypePool::isValidAtomicElem(TypeId id) const
@@ -1779,51 +1983,76 @@ bool TypePool::isValidAtomicElem(TypeId id) const
 
 bool TypePool::isInteriorMut(TypeId id) const
 {
-    std::unordered_set<TypeId> visited;
-    return isInteriorMutImpl(*this, id, visited);
+    switch (kindOf(id)) {
+    case TypeKind::Atomic:
+    case TypeKind::WeakLock:
+        return true;
+    case TypeKind::Distinct:
+    case TypeKind::Struct:
+    case TypeKind::Enum:
+    case TypeKind::Tuple:
+    case TypeKind::Array:
+    case TypeKind::Vec:
+    case TypeKind::TempVec:
+    case TypeKind::ViewSlice:
+    case TypeKind::Option:
+    case TypeKind::ErrorUnion:
+    case TypeKind::Table:
+    case TypeKind::TableRow:
+        return cachedProp(id, kInteriorMutValid, kInteriorMutVal, [](const TypePool& pool, TypeId tid) {
+            TypesSmallTypeSet visited;
+            return isInteriorMutImpl(pool, tid, visited);
+        });
+    default:
+        return false;
+    }
 }
 
 bool TypePool::isSend(TypeId id) const
 {
-    std::unordered_set<TypeId> visited;
-    return isSendImpl(*this, id, visited);
+    return cachedProp(id, kSendValid, kSendVal, [](const TypePool& pool, TypeId tid) {
+        TypesSmallTypeSet visited;
+        return isSendImpl(pool, tid, visited);
+    });
 }
 
 bool TypePool::isShare(TypeId id) const
 {
-    std::unordered_set<TypeId> visited;
-    return isShareImpl(*this, id, visited);
+    return cachedProp(id, kShareValid, kShareVal, [](const TypePool& pool, TypeId tid) {
+        TypesSmallTypeSet visited;
+        return isShareImpl(pool, tid, visited);
+    });
 }
 
 TypeLayout TypePool::layoutOf(TypeId id) const
 {
-    std::unordered_set<TypeId> visited;
+    TypesSmallTypeSet visited;
     return layoutOfImpl(*this, id, visited);
 }
 
 StructLayout TypePool::structLayoutOf(TypeId id) const
 {
-    std::unordered_set<TypeId> visited;
+    TypesSmallTypeSet visited;
     return structLayoutOfImpl(*this, id, visited);
 }
 
 uint64_t TypePool::packedBitWidthOf(TypeId id) const
 {
-    std::unordered_set<TypeId> visited;
+    TypesSmallTypeSet visited;
     return packedBitWidthOfImpl(*this, id, visited);
 }
 
 bool TypePool::isGpuLegalType(TypeId id, StructLayoutKind layoutKind, std::string* reasonOut) const
 {
-    std::unordered_set<TypeId> active;
+    TypesSmallTypeSet active;
     auto check = [&](auto&& self, TypeId cur, bool insideArray) -> bool {
         if (cur == kErrorType) {
             return true;
         }
-        if (!active.insert(cur).second) {
+        if (!active.insert(cur)) {
             return false;
         }
-        const ScopedVisit guard{active, cur};
+        const ScopedVisit guard{active};
         switch (kindOf(cur)) {
         case TypeKind::I32:
         case TypeKind::U32:
@@ -1914,15 +2143,15 @@ bool TypePool::isGpuLegalType(TypeId id, StructLayoutKind layoutKind, std::strin
 
 bool TypePool::isKernelGpuLegalType(TypeId id, std::string* reasonOut) const
 {
-    std::unordered_set<TypeId> active;
+    TypesSmallTypeSet active;
     auto check = [&](auto&& self, TypeId cur) -> bool {
         if (cur == kErrorType) {
             return true;
         }
-        if (!active.insert(cur).second) {
+        if (!active.insert(cur)) {
             return false;
         }
-        const ScopedVisit guard{active, cur};
+        const ScopedVisit guard{active};
         switch (kindOf(cur)) {
         case TypeKind::I32:
         case TypeKind::U32:
@@ -2019,13 +2248,13 @@ uint64_t TypePool::abiHashOf(TypeId id, const StringPool& strings) const
             mixByte(static_cast<uint8_t>(ch));
         }
     };
-    std::unordered_set<TypeId> active;
+    TypesSmallTypeSet active;
     auto hashTypeTag = [&](auto&& self, TypeId tid) -> void {
-        if (!active.insert(tid).second) {
+        if (!active.insert(tid)) {
             mixStr("<cycle>");
             return;
         }
-        const ScopedVisit guard{active, tid};
+        const ScopedVisit guard{active};
         const TypeKind k = kindOf(tid);
         mixByte(static_cast<uint8_t>(k));
         switch (k) {
