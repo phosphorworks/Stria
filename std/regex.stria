@@ -1,0 +1,2664 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+module std/regex
+
+import std/text/utf8 as utf8
+
+const NODE_NONE: u32 = 0xFFFFFFFFu32
+const REPEAT_INF: u32 = 0xFFFFFFFFu32
+const INVALID_CP: u32 = 0xFFFFFFFFu32
+const SLOT_NONE: usize = 0xFFFFFFFFFFFFFFFFusize
+
+const MAX_PATTERN_LEN: usize = 65536usize
+const MAX_NESTING_DEPTH: usize = 64usize
+const MAX_GROUPS: usize = 64usize
+const MAX_REPEAT: usize = 1000usize
+const MAX_AST_NODES: usize = 16384usize
+const MAX_INSTS: usize = 16384usize
+const MAX_RANGES: usize = 16384usize
+const MAX_COMPILE_STEPS: usize = 65536usize
+
+pub enum RegexError {
+    UnclosedGroup,
+    UnmatchedParen,
+    InvalidGroup,
+    UnclosedClass,
+    EmptyClass,
+    InvalidRange,
+    InvalidEscape,
+    InvalidQuantifier,
+    DanglingQuantifier,
+    NestingTooDeep,
+    PatternTooLarge,
+    ProgramTooLarge,
+    TooManyGroups,
+    InvalidUtf8,
+}
+
+// Returns a human-readable description for e.
+pub fn error_message(e: RegexError) -> Str {
+    match e {
+        .UnclosedGroup => "unclosed group in regular expression",
+        .UnmatchedParen => "unmatched closing parenthesis in regular expression",
+        .InvalidGroup => "unsupported group syntax in regular expression",
+        .UnclosedClass => "unclosed character class in regular expression",
+        .EmptyClass => "empty character class in regular expression",
+        .InvalidRange => "invalid character range in character class",
+        .InvalidEscape => "invalid escape sequence in regular expression",
+        .InvalidQuantifier => "invalid repetition quantifier in regular expression",
+        .DanglingQuantifier => "quantifier has no repeatable target",
+        .NestingTooDeep => "group nesting depth exceeds limit",
+        .PatternTooLarge => "pattern length exceeds limit",
+        .ProgramTooLarge => "compiled regular expression exceeds program size limit",
+        .TooManyGroups => "capture group count exceeds limit",
+        .InvalidUtf8 => "pattern contains invalid UTF-8 bytes",
+    }
+}
+
+@flat
+pub struct Span {
+    start: usize,
+    end: usize,
+}
+
+@flat
+pub struct Match {
+    start: usize,
+    end: usize,
+}
+
+pub struct Captures {
+    starts: Vec[usize],
+    ends: Vec[usize],
+    matched: Vec[bool],
+}
+
+@flat
+struct CharRange {
+    lo: u32,
+    hi: u32,
+}
+
+enum InstKind {
+    Char,
+    Any,
+    Class,
+    NegClass,
+    Jump,
+    Split,
+    Save,
+    AssertStart,
+    AssertEnd,
+    AssertWord,
+    AssertNonWord,
+    Match,
+}
+
+@flat
+struct Inst {
+    kind: InstKind,
+    a: u32,
+    b: u32,
+}
+
+pub struct Regex {
+    insts: Vec[Inst],
+    ranges: Vec[CharRange],
+    num_groups: usize,
+}
+
+enum AstKind {
+    Empty,
+    Char,
+    Any,
+    Class,
+    AnchorStart,
+    AnchorEnd,
+    WordBound,
+    NonWordBound,
+    Concat,
+    Alt,
+    Repeat,
+    Group,
+}
+
+@flat
+struct AstNode {
+    kind: AstKind,
+    cp: u32,
+    aux: u32,
+    flag: bool,
+    first_child: u32,
+    next_sibling: u32,
+}
+
+struct Parser {
+    nodes: Vec[AstNode],
+    pos: usize,
+    num_groups: usize,
+}
+
+@flat
+struct ClassAtom {
+    is_single: bool,
+    cp: u32,
+    shorthand: u8,
+}
+
+@flat
+struct StepChar {
+    cp: u32,
+    len: usize,
+}
+
+@flat
+struct FindThread {
+    pc: u32,
+    start: usize,
+}
+
+@flat
+struct ClosureFrame {
+    is_restore: bool,
+    pc: u32,
+    old_val: usize,
+}
+
+impl Span {
+    // Returns the byte length of s.
+    pub fn len(s: Self) -> usize {
+        if s.end >= s.start {
+            s.end - s.start
+        } else {
+            0usize
+        }
+    }
+
+    // Returns true when s covers zero bytes.
+    pub fn is_empty(s: Self) -> bool {
+        s.start >= s.end
+    }
+
+    // Extracts the substring described by s from text.
+    pub fn as_str(s: Self, text: Str) -> Str {
+        Slice.sub(text, s.start, s.end)
+    }
+}
+
+impl Match {
+    // Returns the byte length of m.
+    pub fn len(m: Self) -> usize {
+        if m.end >= m.start {
+            m.end - m.start
+        } else {
+            0usize
+        }
+    }
+
+    // Returns true when m covers zero bytes.
+    pub fn is_empty(m: Self) -> bool {
+        m.start >= m.end
+    }
+
+    // Converts m to a Span.
+    pub fn span(m: Self) -> Span {
+        Span.{ start: m.start, end: m.end }
+    }
+
+    // Extracts the matched substring described by m from text.
+    pub fn as_str(m: Self, text: Str) -> Str {
+        Slice.sub(text, m.start, m.end)
+    }
+}
+
+impl Captures {
+    // Returns the total number of capture groups including group 0.
+    pub fn len(in c: Self) -> usize {
+        Vec.len(c.matched)
+    }
+
+    // Returns the span of capture group idx, or None if unmatched or out of range.
+    pub fn get(in c: Self, idx: usize) -> Option[Span] {
+        if idx >= Vec.len(c.matched) {
+            return Option.[Span].None
+        }
+        if !c.matched[idx] {
+            return Option.[Span].None
+        }
+        Option.[Span].Some(Span.{ start: c.starts[idx], end: c.ends[idx] })
+    }
+
+    // Returns the substring of capture group idx in text, or None if unmatched or out of range.
+    pub fn get_str(in c: Self, idx: usize, text: Str) -> Option[Str] {
+        match Captures.get(c, idx) {
+            .Some(sp) => {
+                if (sp.start > sp.end) or (sp.end > Slice.len(text)) {
+                    return Option.[Str].None
+                }
+                Option.[Str].Some(Slice.sub(text, sp.start, sp.end))
+            }
+            .None => Option.[Str].None,
+        }
+    }
+
+    // Returns the full match (group 0).
+    pub fn full(in c: Self) -> Match {
+        Match.{ start: c.starts[0usize], end: c.ends[0usize] }
+    }
+}
+
+fn is_ascii_digit(b: u8) -> bool {
+    (b >= '0') and (b <= '9')
+}
+
+fn is_word_byte(b: u8) -> bool {
+    ((b >= '0') and (b <= '9')) or ((b >= 'A') and (b <= 'Z')) or ((b >= 'a') and (b <= 'z')) or (b == '_')
+}
+
+fn hex_val(b: u8) -> u32 fails RegexError {
+    if (b >= '0') and (b <= '9') {
+        return u32.from(b - '0')
+    }
+    if (b >= 'a') and (b <= 'f') {
+        return u32.from(b - 'a') + 10u32
+    }
+    if (b >= 'A') and (b <= 'F') {
+        return u32.from(b - 'A') + 10u32
+    }
+    fail RegexError.InvalidEscape
+}
+
+fn parse_hex2(pat: Str, inout pos: usize) -> u32 fails RegexError {
+    let n = Slice.len(pat)
+    if (pos + 2usize) > n {
+        fail RegexError.InvalidEscape
+    }
+    let hi = hex_val(pat[pos])?
+    let lo = hex_val(pat[pos + 1usize])?
+    pos = pos + 2usize
+    (hi << 4u32) | lo
+}
+
+fn push_node(inout p: Parser, node: AstNode) -> u32 needs Alloc fails RegexError {
+    let n = Vec.len(p.nodes)
+    if n >= MAX_AST_NODES {
+        fail RegexError.ProgramTooLarge
+    }
+    Vec.push(inout p.nodes, node)
+    u32.trunc(n)
+}
+
+fn push_range(inout ranges: Vec[CharRange], lo: u32, hi: u32) needs Alloc fails RegexError {
+    if Vec.len(ranges) >= MAX_RANGES {
+        fail RegexError.ProgramTooLarge
+    }
+    Vec.push(inout ranges, CharRange.{ lo: lo, hi: hi })
+}
+
+fn push_shorthand_ranges(inout ranges: Vec[CharRange], code: u8) needs Alloc fails RegexError {
+    if code == 'd' {
+        push_range(inout ranges, 0x30u32, 0x39u32)?
+    } else if code == 'D' {
+        push_range(inout ranges, 0x00u32, 0x2Fu32)?
+        push_range(inout ranges, 0x3Au32, 0x10FFFFu32)?
+    } else if code == 'w' {
+        push_range(inout ranges, 0x30u32, 0x39u32)?
+        push_range(inout ranges, 0x41u32, 0x5Au32)?
+        push_range(inout ranges, 0x5Fu32, 0x5Fu32)?
+        push_range(inout ranges, 0x61u32, 0x7Au32)?
+    } else if code == 'W' {
+        push_range(inout ranges, 0x00u32, 0x2Fu32)?
+        push_range(inout ranges, 0x3Au32, 0x40u32)?
+        push_range(inout ranges, 0x5Bu32, 0x5Eu32)?
+        push_range(inout ranges, 0x60u32, 0x60u32)?
+        push_range(inout ranges, 0x7Bu32, 0x10FFFFu32)?
+    } else if code == 's' {
+        push_range(inout ranges, 0x09u32, 0x0Du32)?
+        push_range(inout ranges, 0x20u32, 0x20u32)?
+    } else if code == 'S' {
+        push_range(inout ranges, 0x00u32, 0x08u32)?
+        push_range(inout ranges, 0x0Eu32, 0x1Fu32)?
+        push_range(inout ranges, 0x21u32, 0x10FFFFu32)?
+    } else {
+        fail RegexError.InvalidEscape
+    }
+}
+
+fn is_escapable_punct(b: u8) -> bool {
+    (b == '\\') or
+        (b == '.') or
+        (b == '*') or
+        (b == '+') or
+        (b == '?') or
+        (b == '(') or
+        (b == ')') or
+        (b == '[') or
+        (b == ']') or
+        (b == '{') or
+        (b == '}') or
+        (b == '^') or
+        (b == '$') or
+        (b == '|') or
+        (b == '-') or
+        (b == '/')
+}
+
+fn is_shorthand_escape(b: u8) -> bool {
+    (b == 'd') or (b == 'D') or (b == 'w') or (b == 'W') or (b == 's') or (b == 'S')
+}
+
+fn parse_class_atom(pat: Str, inout pos: usize) -> ClassAtom fails RegexError {
+    let n = Slice.len(pat)
+    if pos >= n {
+        fail RegexError.UnclosedClass
+    }
+    let ch = pat[pos]
+    if ch == '\\' {
+        pos = pos + 1usize
+        if pos >= n {
+            fail RegexError.InvalidEscape
+        }
+        let esc = pat[pos]
+        pos = pos + 1usize
+        if esc == 'n' {
+            return ClassAtom.{ is_single: true, cp: 0x0Au32, shorthand: 0u8 }
+        }
+        if esc == 'r' {
+            return ClassAtom.{ is_single: true, cp: 0x0Du32, shorthand: 0u8 }
+        }
+        if esc == 't' {
+            return ClassAtom.{ is_single: true, cp: 0x09u32, shorthand: 0u8 }
+        }
+        if esc == 'x' {
+            let cp = parse_hex2(pat, inout pos)?
+            return ClassAtom.{ is_single: true, cp: cp, shorthand: 0u8 }
+        }
+        if is_shorthand_escape(esc) {
+            return ClassAtom.{ is_single: false, cp: 0u32, shorthand: esc }
+        }
+        if is_escapable_punct(esc) {
+            return ClassAtom.{ is_single: true, cp: u32.from(esc), shorthand: 0u8 }
+        }
+        fail RegexError.InvalidEscape
+    }
+    let dec = utf8.decode_next(pat, pos)
+    if !dec.ok {
+        fail RegexError.InvalidUtf8
+    }
+    pos = pos + dec.len
+    ClassAtom.{ is_single: true, cp: dec.codepoint, shorthand: 0u8 }
+}
+
+fn parse_class(pat: Str, inout p: Parser, inout ranges: Vec[CharRange]) -> u32 needs Alloc fails RegexError {
+    let n = Slice.len(pat)
+    p.pos = p.pos + 1usize
+    if p.pos >= n {
+        fail RegexError.UnclosedClass
+    }
+    var negated = false
+    if pat[p.pos] == '^' {
+        negated = true
+        p.pos = p.pos + 1usize
+        if p.pos >= n {
+            fail RegexError.UnclosedClass
+        }
+    }
+    if pat[p.pos] == ']' {
+        fail RegexError.EmptyClass
+    }
+
+    let range_start = Vec.len(ranges)
+    loop {
+        if p.pos >= n {
+            fail RegexError.UnclosedClass
+        }
+        if pat[p.pos] == ']' {
+            p.pos = p.pos + 1usize
+            break
+        }
+        let first = parse_class_atom(pat, inout p.pos)?
+        if !first.is_single {
+            if (p.pos < n) and (pat[p.pos] == '-') and ((p.pos + 1usize) < n) and (pat[p.pos + 1usize] != ']') {
+                fail RegexError.InvalidRange
+            }
+            push_shorthand_ranges(inout ranges, first.shorthand)?
+        } else {
+            if (p.pos < n) and (pat[p.pos] == '-') and ((p.pos + 1usize) < n) and (pat[p.pos + 1usize] != ']') {
+                p.pos = p.pos + 1usize
+                let second = parse_class_atom(pat, inout p.pos)?
+                if !second.is_single {
+                    fail RegexError.InvalidRange
+                }
+                if first.cp > second.cp {
+                    fail RegexError.InvalidRange
+                }
+                push_range(inout ranges, first.cp, second.cp)?
+            } else {
+                push_range(inout ranges, first.cp, first.cp)?
+            }
+        }
+    }
+
+    let range_len = Vec.len(ranges) - range_start
+    if range_len == 0usize {
+        fail RegexError.EmptyClass
+    }
+    push_node(inout p, AstNode.{
+        kind: AstKind.Class,
+        cp: u32.trunc(range_start),
+        aux: u32.trunc(range_len),
+        flag: negated,
+        first_child: NODE_NONE,
+        next_sibling: NODE_NONE,
+    })?
+}
+
+fn parse_escape_atom(pat: Str, inout p: Parser, inout ranges: Vec[CharRange]) -> u32 needs Alloc fails RegexError {
+    let n = Slice.len(pat)
+    p.pos = p.pos + 1usize
+    if p.pos >= n {
+        fail RegexError.InvalidEscape
+    }
+    let esc = pat[p.pos]
+    p.pos = p.pos + 1usize
+    if esc == 'n' {
+        return push_node(inout p, AstNode.{
+            kind: AstKind.Char,
+            cp: 0x0Au32,
+            aux: 0u32,
+            flag: false,
+            first_child: NODE_NONE,
+            next_sibling: NODE_NONE,
+        })?
+    }
+    if esc == 'r' {
+        return push_node(inout p, AstNode.{
+            kind: AstKind.Char,
+            cp: 0x0Du32,
+            aux: 0u32,
+            flag: false,
+            first_child: NODE_NONE,
+            next_sibling: NODE_NONE,
+        })?
+    }
+    if esc == 't' {
+        return push_node(inout p, AstNode.{
+            kind: AstKind.Char,
+            cp: 0x09u32,
+            aux: 0u32,
+            flag: false,
+            first_child: NODE_NONE,
+            next_sibling: NODE_NONE,
+        })?
+    }
+    if esc == 'x' {
+        let cp = parse_hex2(pat, inout p.pos)?
+        return push_node(inout p, AstNode.{
+            kind: AstKind.Char,
+            cp: cp,
+            aux: 0u32,
+            flag: false,
+            first_child: NODE_NONE,
+            next_sibling: NODE_NONE,
+        })?
+    }
+    if esc == 'b' {
+        return push_node(inout p, AstNode.{
+            kind: AstKind.WordBound,
+            cp: 0u32,
+            aux: 0u32,
+            flag: false,
+            first_child: NODE_NONE,
+            next_sibling: NODE_NONE,
+        })?
+    }
+    if esc == 'B' {
+        return push_node(inout p, AstNode.{
+            kind: AstKind.NonWordBound,
+            cp: 0u32,
+            aux: 0u32,
+            flag: false,
+            first_child: NODE_NONE,
+            next_sibling: NODE_NONE,
+        })?
+    }
+    if is_shorthand_escape(esc) {
+        let range_start = Vec.len(ranges)
+        push_shorthand_ranges(inout ranges, esc)?
+        let range_len = Vec.len(ranges) - range_start
+        return push_node(inout p, AstNode.{
+            kind: AstKind.Class,
+            cp: u32.trunc(range_start),
+            aux: u32.trunc(range_len),
+            flag: false,
+            first_child: NODE_NONE,
+            next_sibling: NODE_NONE,
+        })?
+    }
+    if is_escapable_punct(esc) {
+        return push_node(inout p, AstNode.{
+            kind: AstKind.Char,
+            cp: u32.from(esc),
+            aux: 0u32,
+            flag: false,
+            first_child: NODE_NONE,
+            next_sibling: NODE_NONE,
+        })?
+    }
+    fail RegexError.InvalidEscape
+}
+
+fn parse_repeat_uint(pat: Str, inout pos: usize) -> usize fails RegexError {
+    let n = Slice.len(pat)
+    if (pos >= n) or (!is_ascii_digit(pat[pos])) {
+        fail RegexError.InvalidQuantifier
+    }
+    var val: usize = 0usize
+    loop {
+        if (pos >= n) or (!is_ascii_digit(pat[pos])) {
+            break
+        }
+        let d = usize.from(pat[pos] - '0')
+        if val > MAX_REPEAT {
+            fail RegexError.InvalidQuantifier
+        }
+        val = (val * 10usize) + d
+        if val > MAX_REPEAT {
+            fail RegexError.InvalidQuantifier
+        }
+        pos = pos + 1usize
+    }
+    val
+}
+
+fn parse_brace_quantifier(pat: Str, inout pos: usize) -> (u32, u32) fails RegexError {
+    let n = Slice.len(pat)
+    pos = pos + 1usize
+    let min_rep = parse_repeat_uint(pat, inout pos)?
+    if pos >= n {
+        fail RegexError.InvalidQuantifier
+    }
+    if pat[pos] == '}' {
+        pos = pos + 1usize
+        return (u32.trunc(min_rep), u32.trunc(min_rep))
+    }
+    if pat[pos] != ',' {
+        fail RegexError.InvalidQuantifier
+    }
+    pos = pos + 1usize
+    if pos >= n {
+        fail RegexError.InvalidQuantifier
+    }
+    if pat[pos] == '}' {
+        pos = pos + 1usize
+        return (u32.trunc(min_rep), REPEAT_INF)
+    }
+    let max_rep = parse_repeat_uint(pat, inout pos)?
+    if (pos >= n) or (pat[pos] != '}') {
+        fail RegexError.InvalidQuantifier
+    }
+    pos = pos + 1usize
+    if max_rep < min_rep {
+        fail RegexError.InvalidQuantifier
+    }
+    (u32.trunc(min_rep), u32.trunc(max_rep))
+}
+
+fn is_anchor_kind(kind: AstKind) -> bool {
+    (kind == AstKind.AnchorStart) or
+        (kind == AstKind.AnchorEnd) or
+        (kind == AstKind.WordBound) or
+        (kind == AstKind.NonWordBound)
+}
+
+fn is_quantifier_start(b: u8) -> bool {
+    (b == '*') or (b == '+') or (b == '?') or (b == '{')
+}
+
+fn parse_atom(pat: Str, inout p: Parser, inout ranges: Vec[CharRange], depth: usize) -> u32 needs Alloc fails RegexError {
+    let n = Slice.len(pat)
+    let ch = pat[p.pos]
+    if ch == '(' {
+        if depth >= MAX_NESTING_DEPTH {
+            fail RegexError.NestingTooDeep
+        }
+        p.pos = p.pos + 1usize
+        var capturing = true
+        var group_idx: usize = 0usize
+        if (p.pos < n) and (pat[p.pos] == '?') {
+            if ((p.pos + 1usize) < n) and (pat[p.pos + 1usize] == ':') {
+                capturing = false
+                p.pos = p.pos + 2usize
+            } else {
+                fail RegexError.InvalidGroup
+            }
+        } else {
+            if p.num_groups >= MAX_GROUPS {
+                fail RegexError.TooManyGroups
+            }
+            group_idx = p.num_groups
+            p.num_groups = p.num_groups + 1usize
+        }
+        let inner = parse_expr(pat, inout p, inout ranges, depth + 1usize)?
+        if (p.pos >= n) or (pat[p.pos] != ')') {
+            fail RegexError.UnclosedGroup
+        }
+        p.pos = p.pos + 1usize
+        if capturing {
+            return push_node(inout p, AstNode.{
+                kind: AstKind.Group,
+                cp: u32.trunc(group_idx),
+                aux: 0u32,
+                flag: false,
+                first_child: inner,
+                next_sibling: NODE_NONE,
+            })?
+        }
+        return push_node(inout p, AstNode.{
+            kind: AstKind.Group,
+            cp: 0u32,
+            aux: 0u32,
+            flag: false,
+            first_child: inner,
+            next_sibling: NODE_NONE,
+        })?
+    }
+    if ch == '[' {
+        return parse_class(pat, inout p, inout ranges)?
+    }
+    if ch == '.' {
+        p.pos = p.pos + 1usize
+        return push_node(inout p, AstNode.{
+            kind: AstKind.Any,
+            cp: 0u32,
+            aux: 0u32,
+            flag: false,
+            first_child: NODE_NONE,
+            next_sibling: NODE_NONE,
+        })?
+    }
+    if ch == '^' {
+        p.pos = p.pos + 1usize
+        return push_node(inout p, AstNode.{
+            kind: AstKind.AnchorStart,
+            cp: 0u32,
+            aux: 0u32,
+            flag: false,
+            first_child: NODE_NONE,
+            next_sibling: NODE_NONE,
+        })?
+    }
+    if ch == '$' {
+        p.pos = p.pos + 1usize
+        return push_node(inout p, AstNode.{
+            kind: AstKind.AnchorEnd,
+            cp: 0u32,
+            aux: 0u32,
+            flag: false,
+            first_child: NODE_NONE,
+            next_sibling: NODE_NONE,
+        })?
+    }
+    if ch == '\\' {
+        return parse_escape_atom(pat, inout p, inout ranges)?
+    }
+    if is_quantifier_start(ch) {
+        fail RegexError.DanglingQuantifier
+    }
+    let dec = utf8.decode_next(pat, p.pos)
+    if !dec.ok {
+        fail RegexError.InvalidUtf8
+    }
+    p.pos = p.pos + dec.len
+    push_node(inout p, AstNode.{
+        kind: AstKind.Char,
+        cp: dec.codepoint,
+        aux: 0u32,
+        flag: false,
+        first_child: NODE_NONE,
+        next_sibling: NODE_NONE,
+    })?
+}
+
+fn parse_piece(pat: Str, inout p: Parser, inout ranges: Vec[CharRange], depth: usize) -> u32 needs Alloc fails RegexError {
+    let n = Slice.len(pat)
+    let atom = parse_atom(pat, inout p, inout ranges, depth)?
+    if p.pos >= n {
+        return atom
+    }
+    let q = pat[p.pos]
+    if !is_quantifier_start(q) {
+        return atom
+    }
+    if is_anchor_kind(p.nodes[usize.from(atom)].kind) {
+        fail RegexError.DanglingQuantifier
+    }
+
+    var min_rep: u32 = 0u32
+    var max_rep: u32 = 0u32
+    if q == '*' {
+        p.pos = p.pos + 1usize
+        min_rep = 0u32
+        max_rep = REPEAT_INF
+    } else if q == '+' {
+        p.pos = p.pos + 1usize
+        min_rep = 1u32
+        max_rep = REPEAT_INF
+    } else if q == '?' {
+        p.pos = p.pos + 1usize
+        min_rep = 0u32
+        max_rep = 1u32
+    } else {
+        let bounds = parse_brace_quantifier(pat, inout p.pos)?
+        min_rep = bounds.0
+        max_rep = bounds.1
+    }
+
+    var greedy = true
+    if (p.pos < n) and (pat[p.pos] == '?') {
+        greedy = false
+        p.pos = p.pos + 1usize
+    }
+
+    if (p.pos < n) and is_quantifier_start(pat[p.pos]) {
+        fail RegexError.DanglingQuantifier
+    }
+
+    push_node(inout p, AstNode.{
+        kind: AstKind.Repeat,
+        cp: min_rep,
+        aux: max_rep,
+        flag: greedy,
+        first_child: atom,
+        next_sibling: NODE_NONE,
+    })?
+}
+
+fn parse_branch(pat: Str, inout p: Parser, inout ranges: Vec[CharRange], depth: usize) -> u32 needs Alloc fails RegexError {
+    let n = Slice.len(pat)
+    var head: u32 = NODE_NONE
+    var tail: u32 = NODE_NONE
+    var count: usize = 0usize
+    loop {
+        if p.pos >= n {
+            break
+        }
+        let ch = pat[p.pos]
+        if (ch == '|') or (ch == ')') {
+            break
+        }
+        let piece = parse_piece(pat, inout p, inout ranges, depth)?
+        if head == NODE_NONE {
+            head = piece
+            tail = piece
+        } else {
+            p.nodes[usize.from(tail)].next_sibling = piece
+            tail = piece
+        }
+        count = count + 1usize
+    }
+    if count == 0usize {
+        return push_node(inout p, AstNode.{
+            kind: AstKind.Empty,
+            cp: 0u32,
+            aux: 0u32,
+            flag: false,
+            first_child: NODE_NONE,
+            next_sibling: NODE_NONE,
+        })?
+    }
+    if count == 1usize {
+        return head
+    }
+    push_node(inout p, AstNode.{
+        kind: AstKind.Concat,
+        cp: 0u32,
+        aux: 0u32,
+        flag: false,
+        first_child: head,
+        next_sibling: NODE_NONE,
+    })?
+}
+
+fn parse_expr(pat: Str, inout p: Parser, inout ranges: Vec[CharRange], depth: usize) -> u32 needs Alloc fails RegexError {
+    let n = Slice.len(pat)
+    let first = parse_branch(pat, inout p, inout ranges, depth)?
+    if (p.pos >= n) or (pat[p.pos] != '|') {
+        return first
+    }
+    var head = first
+    var tail = first
+    loop {
+        if (p.pos >= n) or (pat[p.pos] != '|') {
+            break
+        }
+        p.pos = p.pos + 1usize
+        let branch = parse_branch(pat, inout p, inout ranges, depth)?
+        p.nodes[usize.from(tail)].next_sibling = branch
+        tail = branch
+    }
+    push_node(inout p, AstNode.{
+        kind: AstKind.Alt,
+        cp: 0u32,
+        aux: 0u32,
+        flag: false,
+        first_child: head,
+        next_sibling: NODE_NONE,
+    })?
+}
+
+fn emit_inst(inout insts: Vec[Inst], inst: Inst) -> u32 needs Alloc fails RegexError {
+    let n = Vec.len(insts)
+    if n >= MAX_INSTS {
+        fail RegexError.ProgramTooLarge
+    }
+    Vec.push(inout insts, inst)
+    u32.trunc(n)
+}
+
+fn tick_compile_step(inout steps: usize) fails RegexError {
+    if steps >= MAX_COMPILE_STEPS {
+        fail RegexError.ProgramTooLarge
+    }
+    steps = steps + 1usize
+}
+
+fn compile_node(
+    in nodes: Vec[AstNode],
+    node_id: u32,
+    inout insts: Vec[Inst],
+    inout steps: usize,
+) needs Alloc fails RegexError {
+    tick_compile_step(inout steps)?
+    let node = nodes[usize.from(node_id)]
+    match node.kind {
+        .Empty => {}
+        .Char => {
+            let _ = emit_inst(inout insts, Inst.{ kind: InstKind.Char, a: node.cp, b: 0u32 })?
+        }
+        .Any => {
+            let _ = emit_inst(inout insts, Inst.{ kind: InstKind.Any, a: 0u32, b: 0u32 })?
+        }
+        .Class => {
+            let kind = if node.flag { InstKind.NegClass } else { InstKind.Class }
+            let _ = emit_inst(inout insts, Inst.{ kind: kind, a: node.cp, b: node.aux })?
+        }
+        .AnchorStart => {
+            let _ = emit_inst(inout insts, Inst.{ kind: InstKind.AssertStart, a: 0u32, b: 0u32 })?
+        }
+        .AnchorEnd => {
+            let _ = emit_inst(inout insts, Inst.{ kind: InstKind.AssertEnd, a: 0u32, b: 0u32 })?
+        }
+        .WordBound => {
+            let _ = emit_inst(inout insts, Inst.{ kind: InstKind.AssertWord, a: 0u32, b: 0u32 })?
+        }
+        .NonWordBound => {
+            let _ = emit_inst(inout insts, Inst.{ kind: InstKind.AssertNonWord, a: 0u32, b: 0u32 })?
+        }
+        .Concat => {
+            var cur = node.first_child
+            loop {
+                if cur == NODE_NONE {
+                    break
+                }
+                compile_node(nodes, cur, inout insts, inout steps)?
+                cur = nodes[usize.from(cur)].next_sibling
+            }
+        }
+        .Alt => {
+            var jump_patches = Vec.[u32].new()
+            var cur = node.first_child
+            loop {
+                if cur == NODE_NONE {
+                    break
+                }
+                let next = nodes[usize.from(cur)].next_sibling
+                if next != NODE_NONE {
+                    let split_pc = emit_inst(inout insts, Inst.{ kind: InstKind.Split, a: 0u32, b: 0u32 })?
+                    let left_pc = u32.trunc(Vec.len(insts))
+                    compile_node(nodes, cur, inout insts, inout steps)?
+                    let jmp_pc = emit_inst(inout insts, Inst.{ kind: InstKind.Jump, a: 0u32, b: 0u32 })?
+                    Vec.push(inout jump_patches, jmp_pc)
+                    let right_pc = u32.trunc(Vec.len(insts))
+                    insts[usize.from(split_pc)].a = left_pc
+                    insts[usize.from(split_pc)].b = right_pc
+                } else {
+                    compile_node(nodes, cur, inout insts, inout steps)?
+                }
+                cur = next
+            }
+            let end_pc = u32.trunc(Vec.len(insts))
+            let jn = Vec.len(jump_patches)
+            for i in 0usize..jn {
+                insts[usize.from(jump_patches[i])].a = end_pc
+            }
+        }
+        .Group => {
+            if node.cp > 0u32 {
+                let open_slot = node.cp * 2u32
+                let close_slot = open_slot + 1u32
+                let _ = emit_inst(inout insts, Inst.{ kind: InstKind.Save, a: open_slot, b: 0u32 })?
+                compile_node(nodes, node.first_child, inout insts, inout steps)?
+                let _ = emit_inst(inout insts, Inst.{ kind: InstKind.Save, a: close_slot, b: 0u32 })?
+            } else {
+                compile_node(nodes, node.first_child, inout insts, inout steps)?
+            }
+        }
+        .Repeat => {
+            let child = node.first_child
+            let min_rep = usize.from(node.cp)
+            let greedy = node.flag
+            if node.aux == REPEAT_INF {
+                if min_rep == 0usize {
+                    // e* / e*?
+                    let split_pc = emit_inst(inout insts, Inst.{ kind: InstKind.Split, a: 0u32, b: 0u32 })?
+                    let body_pc = u32.trunc(Vec.len(insts))
+                    compile_node(nodes, child, inout insts, inout steps)?
+                    let _ = emit_inst(inout insts, Inst.{ kind: InstKind.Jump, a: split_pc, b: 0u32 })?
+                    let end_pc = u32.trunc(Vec.len(insts))
+                    if greedy {
+                        insts[usize.from(split_pc)].a = body_pc
+                        insts[usize.from(split_pc)].b = end_pc
+                    } else {
+                        insts[usize.from(split_pc)].a = end_pc
+                        insts[usize.from(split_pc)].b = body_pc
+                    }
+                } else {
+                    // e{n,} -> (n - 1) mandatory copies + e+
+                    for _ in 0usize..(min_rep - 1usize) {
+                        tick_compile_step(inout steps)?
+                        compile_node(nodes, child, inout insts, inout steps)?
+                    }
+                    let body_pc = u32.trunc(Vec.len(insts))
+                    compile_node(nodes, child, inout insts, inout steps)?
+                    let split_pc = emit_inst(inout insts, Inst.{ kind: InstKind.Split, a: 0u32, b: 0u32 })?
+                    let end_pc = u32.trunc(Vec.len(insts))
+                    if greedy {
+                        insts[usize.from(split_pc)].a = body_pc
+                        insts[usize.from(split_pc)].b = end_pc
+                    } else {
+                        insts[usize.from(split_pc)].a = end_pc
+                        insts[usize.from(split_pc)].b = body_pc
+                    }
+                }
+            } else {
+                let max_rep = usize.from(node.aux)
+                for _ in 0usize..min_rep {
+                    tick_compile_step(inout steps)?
+                    compile_node(nodes, child, inout insts, inout steps)?
+                }
+                let opt_count = max_rep - min_rep
+                if opt_count > 0usize {
+                    var split_patches = Vec.[u32].with_capacity(opt_count)
+                    for _ in 0usize..opt_count {
+                        tick_compile_step(inout steps)?
+                        let split_pc = emit_inst(inout insts, Inst.{ kind: InstKind.Split, a: 0u32, b: 0u32 })?
+                        let body_pc = u32.trunc(Vec.len(insts))
+                        if greedy {
+                            insts[usize.from(split_pc)].a = body_pc
+                        } else {
+                            insts[usize.from(split_pc)].b = body_pc
+                        }
+                        Vec.push(inout split_patches, split_pc)
+                        compile_node(nodes, child, inout insts, inout steps)?
+                    }
+                    let end_pc = u32.trunc(Vec.len(insts))
+                    for i in 0usize..opt_count {
+                        let sp = usize.from(split_patches[i])
+                        if greedy {
+                            insts[sp].b = end_pc
+                        } else {
+                            insts[sp].a = end_pc
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn decode_step(text: Str, pos: usize) -> StepChar {
+    let dec = utf8.decode_next(text, pos)
+    if dec.ok {
+        StepChar.{ cp: dec.codepoint, len: dec.len }
+    } else {
+        StepChar.{ cp: INVALID_CP, len: 1usize }
+    }
+}
+
+fn is_word_boundary(text: Str, pos: usize) -> bool {
+    let n = Slice.len(text)
+    let prev_word = (pos > 0usize) and is_word_byte(text[pos - 1usize])
+    let next_word = (pos < n) and is_word_byte(text[pos])
+    prev_word != next_word
+}
+
+fn class_matches(in re: Regex, range_start: u32, range_len: u32, cp: u32) -> bool {
+    let start = usize.from(range_start)
+    let end = start + usize.from(range_len)
+    for i in start..end {
+        let r = re.ranges[i]
+        if (cp >= r.lo) and (cp <= r.hi) {
+            return true
+        }
+    }
+    false
+}
+
+fn inst_matches_cp(in re: Regex, inst: Inst, cp: u32) -> bool {
+    if cp == INVALID_CP {
+        return false
+    }
+    match inst.kind {
+        .Char => cp == inst.a,
+        .Any => cp != 0x0Au32,
+        .Class => class_matches(re, inst.a, inst.b, cp),
+        .NegClass => !class_matches(re, inst.a, inst.b, cp),
+        _ => false,
+    }
+}
+
+fn next_gen(inout gen: u32, inout visited: Vec[u32]) {
+    if gen == 0xFFFFFFFFu32 {
+        let n = Vec.len(visited)
+        for i in 0usize..n {
+            visited[i] = 0u32
+        }
+        gen = 1u32
+    } else {
+        gen = gen + 1u32
+    }
+}
+
+fn add_match_thread(
+    in re: Regex,
+    text: Str,
+    start_pc: u32,
+    pos: usize,
+    gen: u32,
+    inout visited: Vec[u32],
+    inout stack: Vec[u32],
+    inout out: Vec[u32],
+) -> bool needs Alloc {
+    let text_len = Slice.len(text)
+    Vec.clear(inout stack)
+    Vec.push(inout stack, start_pc)
+    loop {
+        match Vec.pop(inout stack) {
+            .None => {
+                break
+            }
+            .Some(pc) => {
+                let idx = usize.from(pc)
+                if visited[idx] == gen {
+                    continue
+                }
+                visited[idx] = gen
+                let inst = re.insts[idx]
+                match inst.kind {
+                    .Jump => {
+                        Vec.push(inout stack, inst.a)
+                    }
+                    .Split => {
+                        Vec.push(inout stack, inst.b)
+                        Vec.push(inout stack, inst.a)
+                    }
+                    .Save => {
+                        Vec.push(inout stack, pc + 1u32)
+                    }
+                    .AssertStart => {
+                        if pos == 0usize {
+                            Vec.push(inout stack, pc + 1u32)
+                        }
+                    }
+                    .AssertEnd => {
+                        if pos == text_len {
+                            Vec.push(inout stack, pc + 1u32)
+                        }
+                    }
+                    .AssertWord => {
+                        if is_word_boundary(text, pos) {
+                            Vec.push(inout stack, pc + 1u32)
+                        }
+                    }
+                    .AssertNonWord => {
+                        if !is_word_boundary(text, pos) {
+                            Vec.push(inout stack, pc + 1u32)
+                        }
+                    }
+                    .Match => {
+                        return true
+                    }
+                    _ => {
+                        Vec.push(inout out, pc)
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+fn step_match_list(
+    in re: Regex,
+    text: Str,
+    cp: u32,
+    next_pos: usize,
+    gen: u32,
+    in cur: Vec[u32],
+    inout next: Vec[u32],
+    inout visited: Vec[u32],
+    inout stack: Vec[u32],
+) -> bool needs Alloc {
+    Vec.clear(inout next)
+    let n = Vec.len(cur)
+    for i in 0usize..n {
+        let pc = cur[i]
+        let inst = re.insts[usize.from(pc)]
+        if inst_matches_cp(re, inst, cp) {
+            if add_match_thread(re, text, pc + 1u32, next_pos, gen, inout visited, inout stack, inout next) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+fn add_find_thread(
+    in re: Regex,
+    text: Str,
+    start_pc: u32,
+    match_start: usize,
+    pos: usize,
+    gen: u32,
+    inout visited: Vec[u32],
+    inout stack: Vec[u32],
+    inout out: Vec[FindThread],
+) needs Alloc {
+    let text_len = Slice.len(text)
+    Vec.clear(inout stack)
+    Vec.push(inout stack, start_pc)
+    loop {
+        match Vec.pop(inout stack) {
+            .None => {
+                break
+            }
+            .Some(pc) => {
+                let idx = usize.from(pc)
+                if visited[idx] == gen {
+                    continue
+                }
+                visited[idx] = gen
+                let inst = re.insts[idx]
+                match inst.kind {
+                    .Jump => {
+                        Vec.push(inout stack, inst.a)
+                    }
+                    .Split => {
+                        Vec.push(inout stack, inst.b)
+                        Vec.push(inout stack, inst.a)
+                    }
+                    .Save => {
+                        Vec.push(inout stack, pc + 1u32)
+                    }
+                    .AssertStart => {
+                        if pos == 0usize {
+                            Vec.push(inout stack, pc + 1u32)
+                        }
+                    }
+                    .AssertEnd => {
+                        if pos == text_len {
+                            Vec.push(inout stack, pc + 1u32)
+                        }
+                    }
+                    .AssertWord => {
+                        if is_word_boundary(text, pos) {
+                            Vec.push(inout stack, pc + 1u32)
+                        }
+                    }
+                    .AssertNonWord => {
+                        if !is_word_boundary(text, pos) {
+                            Vec.push(inout stack, pc + 1u32)
+                        }
+                    }
+                    _ => {
+                        Vec.push(inout out, FindThread.{ pc: pc, start: match_start })
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn step_find_list(
+    in re: Regex,
+    text: Str,
+    pos: usize,
+    cp: u32,
+    next_pos: usize,
+    gen: u32,
+    in cur: Vec[FindThread],
+    inout next: Vec[FindThread],
+    inout visited: Vec[u32],
+    inout stack: Vec[u32],
+    inout matched: bool,
+    inout best_start: usize,
+    inout best_end: usize,
+) needs Alloc {
+    Vec.clear(inout next)
+    let n = Vec.len(cur)
+    for i in 0usize..n {
+        let t = cur[i]
+        let inst = re.insts[usize.from(t.pc)]
+        if inst.kind == InstKind.Match {
+            matched = true
+            best_start = t.start
+            best_end = pos
+            break
+        }
+        if inst_matches_cp(re, inst, cp) {
+            add_find_thread(re, text, t.pc + 1u32, t.start, next_pos, gen, inout visited, inout stack, inout next)
+        }
+    }
+}
+
+fn check_find_eof(
+    in re: Regex,
+    pos: usize,
+    in cur: Vec[FindThread],
+    inout matched: bool,
+    inout best_start: usize,
+    inout best_end: usize,
+) {
+    let n = Vec.len(cur)
+    for i in 0usize..n {
+        let t = cur[i]
+        if re.insts[usize.from(t.pc)].kind == InstKind.Match {
+            matched = true
+            best_start = t.start
+            best_end = pos
+            break
+        }
+    }
+}
+
+fn add_cap_thread(
+    in re: Regex,
+    text: Str,
+    start_pc: u32,
+    pos: usize,
+    num_slots: usize,
+    gen: u32,
+    inout visited: Vec[u32],
+    inout stack: Vec[ClosureFrame],
+    inout work_slots: Vec[usize],
+    inout out_pcs: Vec[u32],
+    inout out_slots: Vec[usize],
+) needs Alloc {
+    let text_len = Slice.len(text)
+    Vec.clear(inout stack)
+    Vec.push(inout stack, ClosureFrame.{ is_restore: false, pc: start_pc, old_val: 0usize })
+    loop {
+        match Vec.pop(inout stack) {
+            .None => {
+                break
+            }
+            .Some(frame) => {
+                if frame.is_restore {
+                    work_slots[usize.from(frame.pc)] = frame.old_val
+                    continue
+                }
+                let pc = frame.pc
+                let idx = usize.from(pc)
+                if visited[idx] == gen {
+                    continue
+                }
+                visited[idx] = gen
+                let inst = re.insts[idx]
+                match inst.kind {
+                    .Jump => {
+                        Vec.push(inout stack, ClosureFrame.{ is_restore: false, pc: inst.a, old_val: 0usize })
+                    }
+                    .Split => {
+                        Vec.push(inout stack, ClosureFrame.{ is_restore: false, pc: inst.b, old_val: 0usize })
+                        Vec.push(inout stack, ClosureFrame.{ is_restore: false, pc: inst.a, old_val: 0usize })
+                    }
+                    .Save => {
+                        let slot_idx = usize.from(inst.a)
+                        if slot_idx < num_slots {
+                            let old = work_slots[slot_idx]
+                            Vec.push(inout stack, ClosureFrame.{ is_restore: true, pc: inst.a, old_val: old })
+                            work_slots[slot_idx] = pos
+                        }
+                        Vec.push(inout stack, ClosureFrame.{ is_restore: false, pc: pc + 1u32, old_val: 0usize })
+                    }
+                    .AssertStart => {
+                        if pos == 0usize {
+                            Vec.push(inout stack, ClosureFrame.{ is_restore: false, pc: pc + 1u32, old_val: 0usize })
+                        }
+                    }
+                    .AssertEnd => {
+                        if pos == text_len {
+                            Vec.push(inout stack, ClosureFrame.{ is_restore: false, pc: pc + 1u32, old_val: 0usize })
+                        }
+                    }
+                    .AssertWord => {
+                        if is_word_boundary(text, pos) {
+                            Vec.push(inout stack, ClosureFrame.{ is_restore: false, pc: pc + 1u32, old_val: 0usize })
+                        }
+                    }
+                    .AssertNonWord => {
+                        if !is_word_boundary(text, pos) {
+                            Vec.push(inout stack, ClosureFrame.{ is_restore: false, pc: pc + 1u32, old_val: 0usize })
+                        }
+                    }
+                    _ => {
+                        Vec.push(inout out_pcs, pc)
+                        for s in 0usize..num_slots {
+                            Vec.push(inout out_slots, work_slots[s])
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn step_cap_list(
+    in re: Regex,
+    text: Str,
+    cp: u32,
+    next_pos: usize,
+    num_slots: usize,
+    gen: u32,
+    in cur_pcs: Vec[u32],
+    in cur_slots: Vec[usize],
+    inout next_pcs: Vec[u32],
+    inout next_slots: Vec[usize],
+    inout visited: Vec[u32],
+    inout stack: Vec[ClosureFrame],
+    inout work_slots: Vec[usize],
+    inout matched: bool,
+    inout best_slots: Vec[usize],
+) needs Alloc {
+    Vec.clear(inout next_pcs)
+    Vec.clear(inout next_slots)
+    let n = Vec.len(cur_pcs)
+    for i in 0usize..n {
+        let pc = cur_pcs[i]
+        let base = i * num_slots
+        let inst = re.insts[usize.from(pc)]
+        if inst.kind == InstKind.Match {
+            matched = true
+            for s in 0usize..num_slots {
+                best_slots[s] = cur_slots[base + s]
+            }
+            break
+        }
+        if inst_matches_cp(re, inst, cp) {
+            for s in 0usize..num_slots {
+                work_slots[s] = cur_slots[base + s]
+            }
+            add_cap_thread(
+                re,
+                text,
+                pc + 1u32,
+                next_pos,
+                num_slots,
+                gen,
+                inout visited,
+                inout stack,
+                inout work_slots,
+                inout next_pcs,
+                inout next_slots,
+            )
+        }
+    }
+}
+
+fn check_cap_eof(
+    in re: Regex,
+    num_slots: usize,
+    in cur_pcs: Vec[u32],
+    in cur_slots: Vec[usize],
+    inout matched: bool,
+    inout best_slots: Vec[usize],
+) {
+    let n = Vec.len(cur_pcs)
+    for i in 0usize..n {
+        let pc = cur_pcs[i]
+        if re.insts[usize.from(pc)].kind == InstKind.Match {
+            let base = i * num_slots
+            matched = true
+            for s in 0usize..num_slots {
+                best_slots[s] = cur_slots[base + s]
+            }
+            break
+        }
+    }
+}
+
+fn build_captures(in best_slots: Vec[usize], num_groups: usize) -> Captures needs Alloc {
+    var starts = Vec.[usize].with_capacity(num_groups)
+    var ends = Vec.[usize].with_capacity(num_groups)
+    var matched = Vec.[bool].with_capacity(num_groups)
+    for g in 0usize..num_groups {
+        let s = best_slots[g * 2usize]
+        let e = best_slots[(g * 2usize) + 1usize]
+        if (s != SLOT_NONE) and (e != SLOT_NONE) and (s <= e) {
+            Vec.push(inout starts, s)
+            Vec.push(inout ends, e)
+            Vec.push(inout matched, true)
+        } else {
+            Vec.push(inout starts, 0usize)
+            Vec.push(inout ends, 0usize)
+            Vec.push(inout matched, false)
+        }
+    }
+    Captures.{ starts: move starts, ends: move ends, matched: move matched }
+}
+
+fn find_from_with_scratch(
+    in re: Regex,
+    text: Str,
+    start: usize,
+    inout visited: Vec[u32],
+    inout stack: Vec[u32],
+    inout list_a: Vec[FindThread],
+    inout list_b: Vec[FindThread],
+    inout gen: u32,
+) -> Option[Match] needs Alloc {
+    let text_len = Slice.len(text)
+    if start > text_len {
+        return Option.[Match].None
+    }
+    Vec.clear(inout list_a)
+    Vec.clear(inout list_b)
+    next_gen(inout gen, inout visited)
+    var use_a = true
+    var matched = false
+    var best_start: usize = 0usize
+    var best_end: usize = 0usize
+    var pos = start
+
+    loop {
+        if !matched {
+            if use_a {
+                add_find_thread(re, text, 0u32, pos, pos, gen, inout visited, inout stack, inout list_a)
+            } else {
+                add_find_thread(re, text, 0u32, pos, pos, gen, inout visited, inout stack, inout list_b)
+            }
+        }
+        if pos >= text_len {
+            if use_a {
+                check_find_eof(re, pos, list_a, inout matched, inout best_start, inout best_end)
+            } else {
+                check_find_eof(re, pos, list_b, inout matched, inout best_start, inout best_end)
+            }
+            break
+        }
+        let step = decode_step(text, pos)
+        let next_pos = pos + step.len
+        next_gen(inout gen, inout visited)
+        if use_a {
+            step_find_list(
+                re,
+                text,
+                pos,
+                step.cp,
+                next_pos,
+                gen,
+                list_a,
+                inout list_b,
+                inout visited,
+                inout stack,
+                inout matched,
+                inout best_start,
+                inout best_end,
+            )
+        } else {
+            step_find_list(
+                re,
+                text,
+                pos,
+                step.cp,
+                next_pos,
+                gen,
+                list_b,
+                inout list_a,
+                inout visited,
+                inout stack,
+                inout matched,
+                inout best_start,
+                inout best_end,
+            )
+        }
+        use_a = !use_a
+        let active_len = if use_a { Vec.len(list_a) } else { Vec.len(list_b) }
+        if matched and (active_len == 0usize) {
+            break
+        }
+        pos = next_pos
+    }
+
+    if matched {
+        Option.[Match].Some(Match.{ start: best_start, end: best_end })
+    } else {
+        Option.[Match].None
+    }
+}
+
+impl Regex {
+    // Compiles a regular expression pattern into a linear-time Thompson NFA program.
+    // Escape literal ']' as '\]' inside [...] or [^...].
+    // Escape '\xHH' matches Unicode scalars U+0000 through U+00FF.
+    // Shorthands '\d', '\w', '\s', and '\b' match ASCII characters only.
+    // Wildcard '.' matches any Unicode scalar value except '\n'.
+    pub fn compile(pattern: Str) -> Self needs Alloc fails RegexError {
+        let n = Slice.len(pattern)
+        if n > MAX_PATTERN_LEN {
+            fail RegexError.PatternTooLarge
+        }
+        var p = Parser.{
+            nodes: Vec.[AstNode].new(),
+            pos: 0usize,
+            num_groups: 1usize,
+        }
+        var ranges = Vec.[CharRange].new()
+        let root = parse_expr(pattern, inout p, inout ranges, 0usize)?
+        if p.pos < n {
+            if pattern[p.pos] == ')' {
+                fail RegexError.UnmatchedParen
+            }
+            fail RegexError.InvalidGroup
+        }
+
+        var insts = Vec.[Inst].new()
+        var steps: usize = 0usize
+        let _ = emit_inst(inout insts, Inst.{ kind: InstKind.Save, a: 0u32, b: 0u32 })?
+        compile_node(p.nodes, root, inout insts, inout steps)?
+        let _ = emit_inst(inout insts, Inst.{ kind: InstKind.Save, a: 1u32, b: 0u32 })?
+        let _ = emit_inst(inout insts, Inst.{ kind: InstKind.Match, a: 0u32, b: 0u32 })?
+
+        Self.{ insts: move insts, ranges: move ranges, num_groups: p.num_groups }
+    }
+
+    // Returns the number of capture groups in re, including group 0.
+    pub fn group_count(in re: Self) -> usize {
+        re.num_groups
+    }
+
+    // Returns the number of compiled NFA instructions in re.
+    pub fn inst_count(in re: Self) -> usize {
+        Vec.len(re.insts)
+    }
+
+    // Returns true when re matches anywhere in text.
+    pub fn is_match(in re: Self, text: Str) -> bool needs Alloc {
+        let num_insts = Vec.len(re.insts)
+        let text_len = Slice.len(text)
+        var visited = Vec.[u32].new()
+        Vec.resize(inout visited, num_insts, 0u32)
+        var stack = Vec.[u32].with_capacity(num_insts)
+        var list_a = Vec.[u32].with_capacity(num_insts)
+        var list_b = Vec.[u32].with_capacity(num_insts)
+        var use_a = true
+        var gen: u32 = 1u32
+        var pos: usize = 0usize
+
+        loop {
+            if use_a {
+                if add_match_thread(re, text, 0u32, pos, gen, inout visited, inout stack, inout list_a) {
+                    return true
+                }
+            } else {
+                if add_match_thread(re, text, 0u32, pos, gen, inout visited, inout stack, inout list_b) {
+                    return true
+                }
+            }
+            if pos >= text_len {
+                return false
+            }
+            let step = decode_step(text, pos)
+            let next_pos = pos + step.len
+            next_gen(inout gen, inout visited)
+            if use_a {
+                if step_match_list(re, text, step.cp, next_pos, gen, list_a, inout list_b, inout visited, inout stack) {
+                    return true
+                }
+            } else {
+                if step_match_list(re, text, step.cp, next_pos, gen, list_b, inout list_a, inout visited, inout stack) {
+                    return true
+                }
+            }
+            use_a = !use_a
+            pos = next_pos
+        }
+    }
+
+    // Finds the first leftmost-first match of re in text starting at byte offset start.
+    pub fn find_from(in re: Self, text: Str, start: usize) -> Option[Match] needs Alloc {
+        if start > Slice.len(text) {
+            return Option.[Match].None
+        }
+        let num_insts = Vec.len(re.insts)
+        var visited = Vec.[u32].new()
+        Vec.resize(inout visited, num_insts, 0u32)
+        var stack = Vec.[u32].with_capacity(num_insts)
+        var list_a = Vec.[FindThread].with_capacity(num_insts)
+        var list_b = Vec.[FindThread].with_capacity(num_insts)
+        var gen: u32 = 0u32
+        find_from_with_scratch(re, text, start, inout visited, inout stack, inout list_a, inout list_b, inout gen)
+    }
+
+    // Finds the first leftmost-first match of re in text.
+    pub fn find(in re: Self, text: Str) -> Option[Match] needs Alloc {
+        Regex.find_from(re, text, 0usize)
+    }
+
+    // Finds all non-overlapping matches of re in text.
+    pub fn find_all(in re: Self, text: Str) -> Vec[Match] needs Alloc {
+        var out = Vec.[Match].new()
+        let text_len = Slice.len(text)
+        let num_insts = Vec.len(re.insts)
+        var visited = Vec.[u32].new()
+        Vec.resize(inout visited, num_insts, 0u32)
+        var stack = Vec.[u32].with_capacity(num_insts)
+        var list_a = Vec.[FindThread].with_capacity(num_insts)
+        var list_b = Vec.[FindThread].with_capacity(num_insts)
+        var gen: u32 = 0u32
+        var pos: usize = 0usize
+        loop {
+            match find_from_with_scratch(
+                re,
+                text,
+                pos,
+                inout visited,
+                inout stack,
+                inout list_a,
+                inout list_b,
+                inout gen,
+            ) {
+                .None => {
+                    break
+                }
+                .Some(m) => {
+                    Vec.push(inout out, m)
+                    if m.end > m.start {
+                        pos = m.end
+                    } else {
+                        if m.end >= text_len {
+                            break
+                        }
+                        let step = decode_step(text, m.end)
+                        pos = m.end + step.len
+                    }
+                }
+            }
+        }
+        move out
+    }
+
+    // Finds the first match of re in text starting at byte offset start and returns all capture groups.
+    pub fn captures_from(in re: Self, text: Str, start: usize) -> Option[Captures] needs Alloc {
+        let text_len = Slice.len(text)
+        if start > text_len {
+            return Option.[Captures].None
+        }
+        let num_insts = Vec.len(re.insts)
+        let num_slots = re.num_groups * 2usize
+        var visited = Vec.[u32].new()
+        Vec.resize(inout visited, num_insts, 0u32)
+        var stack = Vec.[ClosureFrame].with_capacity(num_insts * 2usize)
+        var pcs_a = Vec.[u32].with_capacity(num_insts)
+        var slots_a = Vec.[usize].with_capacity(num_insts * num_slots)
+        var pcs_b = Vec.[u32].with_capacity(num_insts)
+        var slots_b = Vec.[usize].with_capacity(num_insts * num_slots)
+        var work_slots = Vec.[usize].new()
+        Vec.resize(inout work_slots, num_slots, SLOT_NONE)
+        var best_slots = Vec.[usize].new()
+        Vec.resize(inout best_slots, num_slots, SLOT_NONE)
+
+        var use_a = true
+        var gen: u32 = 1u32
+        var matched = false
+        var pos = start
+
+        loop {
+            if !matched {
+                for s in 0usize..num_slots {
+                    work_slots[s] = SLOT_NONE
+                }
+                if use_a {
+                    add_cap_thread(
+                        re,
+                        text,
+                        0u32,
+                        pos,
+                        num_slots,
+                        gen,
+                        inout visited,
+                        inout stack,
+                        inout work_slots,
+                        inout pcs_a,
+                        inout slots_a,
+                    )
+                } else {
+                    add_cap_thread(
+                        re,
+                        text,
+                        0u32,
+                        pos,
+                        num_slots,
+                        gen,
+                        inout visited,
+                        inout stack,
+                        inout work_slots,
+                        inout pcs_b,
+                        inout slots_b,
+                    )
+                }
+            }
+            if pos >= text_len {
+                if use_a {
+                    check_cap_eof(re, num_slots, pcs_a, slots_a, inout matched, inout best_slots)
+                } else {
+                    check_cap_eof(re, num_slots, pcs_b, slots_b, inout matched, inout best_slots)
+                }
+                break
+            }
+            let step = decode_step(text, pos)
+            let next_pos = pos + step.len
+            next_gen(inout gen, inout visited)
+            if use_a {
+                step_cap_list(
+                    re,
+                    text,
+                    step.cp,
+                    next_pos,
+                    num_slots,
+                    gen,
+                    pcs_a,
+                    slots_a,
+                    inout pcs_b,
+                    inout slots_b,
+                    inout visited,
+                    inout stack,
+                    inout work_slots,
+                    inout matched,
+                    inout best_slots,
+                )
+            } else {
+                step_cap_list(
+                    re,
+                    text,
+                    step.cp,
+                    next_pos,
+                    num_slots,
+                    gen,
+                    pcs_b,
+                    slots_b,
+                    inout pcs_a,
+                    inout slots_a,
+                    inout visited,
+                    inout stack,
+                    inout work_slots,
+                    inout matched,
+                    inout best_slots,
+                )
+            }
+            use_a = !use_a
+            let active_len = if use_a { Vec.len(pcs_a) } else { Vec.len(pcs_b) }
+            if matched and (active_len == 0usize) {
+                break
+            }
+            pos = next_pos
+        }
+
+        if matched {
+            Option.[Captures].Some(build_captures(best_slots, re.num_groups))
+        } else {
+            Option.[Captures].None
+        }
+    }
+
+    // Finds the first match of re in text and returns all capture groups.
+    pub fn captures(in re: Self, text: Str) -> Option[Captures] needs Alloc {
+        Regex.captures_from(re, text, 0usize)
+    }
+
+    // Splits text on every non-overlapping match of re and returns byte spans into text.
+    pub fn split(in re: Self, text: Str) -> Vec[Span] needs Alloc {
+        let matches = Regex.find_all(re, text)
+        let mn = Vec.len(matches)
+        var out = Vec.[Span].with_capacity(mn + 1usize)
+        var last_end: usize = 0usize
+        for i in 0usize..mn {
+            let m = matches[i]
+            Vec.push(inout out, Span.{ start: last_end, end: m.start })
+            last_end = m.end
+        }
+        Vec.push(inout out, Span.{ start: last_end, end: Slice.len(text) })
+        move out
+    }
+
+    // Replaces the first match of re in text with literal replacement.
+    pub fn replace(in re: Self, text: Str, replacement: Str) -> String needs Alloc {
+        match Regex.find(re, text) {
+            .None => String.from_str(text),
+            .Some(m) => {
+                let text_len = Slice.len(text)
+                var out = String.with_capacity((text_len - (m.end - m.start)) + Slice.len(replacement))
+                if m.start > 0usize {
+                    String.push_str(inout out, Slice.sub(text, 0usize, m.start))
+                }
+                String.push_str(inout out, replacement)
+                if m.end < text_len {
+                    String.push_str(inout out, Slice.sub(text, m.end, text_len))
+                }
+                move out
+            }
+        }
+    }
+
+    // Replaces all non-overlapping matches of re in text with literal replacement.
+    pub fn replace_all(in re: Self, text: Str, replacement: Str) -> String needs Alloc {
+        let matches = Regex.find_all(re, text)
+        let mn = Vec.len(matches)
+        if mn == 0usize {
+            return String.from_str(text)
+        }
+        let text_len = Slice.len(text)
+        var out = String.with_capacity(text_len)
+        var last_end: usize = 0usize
+        for i in 0usize..mn {
+            let m = matches[i]
+            if m.start > last_end {
+                String.push_str(inout out, Slice.sub(text, last_end, m.start))
+            }
+            String.push_str(inout out, replacement)
+            last_end = m.end
+        }
+        if last_end < text_len {
+            String.push_str(inout out, Slice.sub(text, last_end, text_len))
+        }
+        move out
+    }
+}
+
+// Compiles pattern into a linear-time Thompson NFA Regex.
+// Dialect rules match Regex.compile, including ASCII-only shorthands and '\xHH' Unicode scalars.
+pub fn compile(pattern: Str) -> Regex needs Alloc fails RegexError {
+    Regex.compile(pattern)?
+}
+
+// Returns true when re matches anywhere in text.
+pub fn is_match(in re: Regex, text: Str) -> bool needs Alloc {
+    Regex.is_match(re, text)
+}
+
+// Finds the first leftmost-first match of re in text.
+pub fn find(in re: Regex, text: Str) -> Option[Match] needs Alloc {
+    Regex.find(re, text)
+}
+
+// Finds all non-overlapping matches of re in text.
+pub fn find_all(in re: Regex, text: Str) -> Vec[Match] needs Alloc {
+    Regex.find_all(re, text)
+}
+
+// Finds the first match of re in text and returns all capture groups.
+pub fn captures(in re: Regex, text: Str) -> Option[Captures] needs Alloc {
+    Regex.captures(re, text)
+}
+
+// Splits text on every non-overlapping match of re and returns byte spans into text.
+pub fn split(in re: Regex, text: Str) -> Vec[Span] needs Alloc {
+    Regex.split(re, text)
+}
+
+// Replaces the first match of re in text with literal replacement.
+pub fn replace(in re: Regex, text: Str, replacement: Str) -> String needs Alloc {
+    Regex.replace(re, text, replacement)
+}
+
+// Replaces all non-overlapping matches of re in text with literal replacement.
+pub fn replace_all(in re: Regex, text: Str, replacement: Str) -> String needs Alloc {
+    Regex.replace_all(re, text, replacement)
+}
+
+// Extracts the substring described by span from text.
+pub fn span_slice(text: Str, span: Span) -> Str {
+    Slice.sub(text, span.start, span.end)
+}
+
+// Extracts the substring described by m from text.
+pub fn match_slice(text: Str, m: Match) -> Str {
+    Slice.sub(text, m.start, m.end)
+}
+
+fn expect_compile_err(pattern: Str, expected: RegexError) needs Alloc {
+    var got_err = false
+    var actual = RegexError.InvalidGroup
+    let _ = compile(pattern) catch |e| {
+        got_err = true
+        actual = e
+        Regex.{ insts: Vec.[Inst].new(), ranges: Vec.[CharRange].new(), num_groups: 0usize }
+    }
+    assert(got_err)
+    assert(actual == expected)
+}
+
+test "regex literals escapes and wildcard" {
+    let re_lit = compile("hello") catch |_| {
+        assert(false)
+        return
+    }
+    assert(is_match(re_lit, "say hello world"))
+    assert(!is_match(re_lit, "helo"))
+
+    let re_esc = compile("\\n\\r\\t\\\\\\.\\*\\+\\?\\(\\)\\[\\]\\{\\}\\^\\$\\|\\x41") catch |_| {
+        assert(false)
+        return
+    }
+    assert(is_match(re_esc, "\n\r\t\\.*+?()[]{}^$|A"))
+    assert(!is_match(re_esc, "\n\r\t\\.*+?()[]{}^$|B"))
+
+    let re_dot = compile("a.c") catch |_| {
+        assert(false)
+        return
+    }
+    assert(is_match(re_dot, "abc"))
+    assert(is_match(re_dot, "a-c"))
+    assert(!is_match(re_dot, "a\nc"))
+    assert(!is_match(re_dot, "ac"))
+}
+
+test "regex character classes and shorthands" {
+    let re_cls = compile("^[a-z0-9_]+$") catch |_| {
+        assert(false)
+        return
+    }
+    assert(is_match(re_cls, "stria_04"))
+    assert(!is_match(re_cls, "Stria-04"))
+
+    let re_neg = compile("^[^0-9]+$") catch |_| {
+        assert(false)
+        return
+    }
+    assert(is_match(re_neg, "abc_!\n"))
+    assert(!is_match(re_neg, "abc5"))
+
+    let re_dash = compile("^[-a-c-]+$") catch |_| {
+        assert(false)
+        return
+    }
+    assert(is_match(re_dash, "-abc-"))
+    assert(!is_match(re_dash, "d"))
+
+    let re_short = compile("^\\d+\\s+\\w+\\W\\D\\S$") catch |_| {
+        assert(false)
+        return
+    }
+    assert(is_match(re_short, "42 \tfoo!x#"))
+    assert(!is_match(re_short, "42 foo1x#"))
+
+    let re_cls_short = compile("^[\\d\\-a-f]+$") catch |_| {
+        assert(false)
+        return
+    }
+    assert(is_match(re_cls_short, "09-af"))
+    assert(!is_match(re_cls_short, "g"))
+}
+
+test "regex quantifiers greedy and lazy" {
+    let re_greedy = compile("a.*b") catch |_| {
+        assert(false)
+        return
+    }
+    match find(re_greedy, "axbxb") {
+        .Some(m) => {
+            assert(m.start == 0usize)
+            assert(m.end == 5usize)
+            assert(match_slice("axbxb", m) == "axbxb")
+        }
+        .None => assert(false),
+    }
+
+    let re_lazy = compile("a.*?b") catch |_| {
+        assert(false)
+        return
+    }
+    match find(re_lazy, "axbxb") {
+        .Some(m) => {
+            assert(m.start == 0usize)
+            assert(m.end == 3usize)
+            assert(match_slice("axbxb", m) == "axb")
+        }
+        .None => assert(false),
+    }
+
+    let re_plus_lazy = compile("a+?") catch |_| {
+        assert(false)
+        return
+    }
+    match find(re_plus_lazy, "aaaa") {
+        .Some(m) => {
+            assert(m.start == 0usize)
+            assert(m.end == 1usize)
+        }
+        .None => assert(false),
+    }
+
+    let re_opt_lazy = compile("a??b") catch |_| {
+        assert(false)
+        return
+    }
+    match find(re_opt_lazy, "ab") {
+        .Some(m) => {
+            assert(m.start == 0usize)
+            assert(m.end == 2usize)
+        }
+        .None => assert(false),
+    }
+    let re_opt_lazy2 = compile("a??") catch |_| {
+        assert(false)
+        return
+    }
+    match find(re_opt_lazy2, "a") {
+        .Some(m) => {
+            assert(m.start == 0usize)
+            assert(m.end == 0usize)
+        }
+        .None => assert(false),
+    }
+
+    let re_exact = compile("^a{3}$") catch |_| {
+        assert(false)
+        return
+    }
+    assert(!is_match(re_exact, "aa"))
+    assert(is_match(re_exact, "aaa"))
+    assert(!is_match(re_exact, "aaaa"))
+
+    let re_atleast = compile("^a{2,}$") catch |_| {
+        assert(false)
+        return
+    }
+    assert(!is_match(re_atleast, "a"))
+    assert(is_match(re_atleast, "aa"))
+    assert(is_match(re_atleast, "aaaaa"))
+
+    let re_range = compile("a{2,4}") catch |_| {
+        assert(false)
+        return
+    }
+    match find(re_range, "aaaaa") {
+        .Some(m) => assert((m.start == 0usize) and (m.end == 4usize)),
+        .None => assert(false),
+    }
+
+    let re_range_lazy = compile("a{2,4}?") catch |_| {
+        assert(false)
+        return
+    }
+    match find(re_range_lazy, "aaaaa") {
+        .Some(m) => assert((m.start == 0usize) and (m.end == 2usize)),
+        .None => assert(false),
+    }
+
+    let re_zero = compile("^ab{0}c$") catch |_| {
+        assert(false)
+        return
+    }
+    assert(is_match(re_zero, "ac"))
+    assert(!is_match(re_zero, "abc"))
+}
+
+test "regex alternation grouping captures and anchors" {
+    let re_alt = compile("cat|dog|bird") catch |_| {
+        assert(false)
+        return
+    }
+    match find(re_alt, "my dog runs") {
+        .Some(m) => assert(match_slice("my dog runs", m) == "dog"),
+        .None => assert(false),
+    }
+
+    let re_cap = compile("(\\d{4})-(\\d{2})-(?:\\d{2}|(\\w+))") catch |_| {
+        assert(false)
+        return
+    }
+    assert(Regex.group_count(re_cap) == 4usize)
+    let date_txt: Str = "date: 2026-12-27!"
+    match captures(re_cap, date_txt) {
+        .Some(c) => {
+            assert(Captures.len(c) == 4usize)
+            assert(Match.as_str(Captures.full(c), date_txt) == "2026-12-27")
+            match Captures.get_str(c, 1usize, date_txt) {
+                .Some(s) => assert(s == "2026"),
+                .None => assert(false),
+            }
+            match Captures.get_str(c, 2usize, date_txt) {
+                .Some(s) => assert(s == "12"),
+                .None => assert(false),
+            }
+            match Captures.get(c, 3usize) {
+                .Some(_) => assert(false),
+                .None => {}
+            }
+        }
+        .None => assert(false),
+    }
+
+    let word_txt: Str = "date: 2026-12-XX"
+    match captures(re_cap, word_txt) {
+        .Some(c) => {
+            match Captures.get_str(c, 3usize, word_txt) {
+                .Some(s) => assert(s == "XX"),
+                .None => assert(false),
+            }
+        }
+        .None => assert(false),
+    }
+
+    let re_wb = compile("\\bcat\\b") catch |_| {
+        assert(false)
+        return
+    }
+    assert(is_match(re_wb, "cat"))
+    assert(is_match(re_wb, "a cat!"))
+    assert(!is_match(re_wb, "scatter"))
+    assert(!is_match(re_wb, "cat_1"))
+
+    let re_nwb = compile("\\Bcat\\B") catch |_| {
+        assert(false)
+        return
+    }
+    assert(is_match(re_nwb, "scatter"))
+    assert(!is_match(re_nwb, "cat"))
+    assert(!is_match(re_nwb, "a cat"))
+}
+
+test "regex find_all split replace and zero-length matches" {
+    let re_num = compile("\\d+") catch |_| {
+        assert(false)
+        return
+    }
+    let src: Str = "a12b345c6"
+    let ms = find_all(re_num, src)
+    assert(Vec.len(ms) == 3usize)
+    assert(match_slice(src, ms[0usize]) == "12")
+    assert(match_slice(src, ms[1usize]) == "345")
+    assert(match_slice(src, ms[2usize]) == "6")
+
+    let rep1 = replace(re_num, src, "#")
+    assert(String.as_str(rep1) == "a#b345c6")
+    let rep_all = replace_all(re_num, src, "#")
+    assert(String.as_str(rep_all) == "a#b#c#")
+
+    let re_sep = compile("[,;]+\\s*") catch |_| {
+        assert(false)
+        return
+    }
+    let csv: Str = "one, two;;three,four"
+    let parts = split(re_sep, csv)
+    assert(Vec.len(parts) == 4usize)
+    assert(span_slice(csv, parts[0usize]) == "one")
+    assert(span_slice(csv, parts[1usize]) == "two")
+    assert(span_slice(csv, parts[2usize]) == "three")
+    assert(span_slice(csv, parts[3usize]) == "four")
+
+    // Zero-length matches advance one UTF-8 codepoint without infinite loops.
+    let re_empty = compile("") catch |_| {
+        assert(false)
+        return
+    }
+    let em = find_all(re_empty, "ab")
+    assert(Vec.len(em) == 3usize)
+    assert((em[0usize].start == 0usize) and (em[0usize].end == 0usize))
+    assert((em[1usize].start == 1usize) and (em[1usize].end == 1usize))
+    assert((em[2usize].start == 2usize) and (em[2usize].end == 2usize))
+
+    let re_astar = compile("a*") catch |_| {
+        assert(false)
+        return
+    }
+    let am = find_all(re_astar, "ab")
+    assert(Vec.len(am) == 3usize)
+    assert((am[0usize].start == 0usize) and (am[0usize].end == 1usize))
+    assert((am[1usize].start == 1usize) and (am[1usize].end == 1usize))
+    assert((am[2usize].start == 2usize) and (am[2usize].end == 2usize))
+}
+
+test "regex utf8 multibyte and invalid bytes" {
+    let re_utf8 = compile("café\\s+[α-ω]+\\s+.") catch |_| {
+        assert(false)
+        return
+    }
+    let sample: Str = "go café βγδ 😀!"
+    match find(re_utf8, sample) {
+        .Some(m) => assert(match_slice(sample, m) == "café βγδ 😀"),
+        .None => assert(false),
+    }
+
+    // Zero-length progression across multibyte UTF-8 respects codepoint boundaries.
+    let re_empty = compile("") catch |_| {
+        assert(false)
+        return
+    }
+    let utf_s: Str = "é😀"
+    let em = find_all(re_empty, utf_s)
+    assert(Vec.len(em) == 3usize)
+    assert((em[0usize].start == 0usize) and (em[0usize].end == 0usize))
+    assert((em[1usize].start == 2usize) and (em[1usize].end == 2usize))
+    assert((em[2usize].start == 6usize) and (em[2usize].end == 6usize))
+
+    // Escape \xE9 matches Unicode scalar U+00E9 ("é") and rejects raw invalid byte 0xE9.
+    let re_xe9 = compile("\\xE9") catch |_| {
+        assert(false)
+        return
+    }
+    assert(is_match(re_xe9, "café"))
+    let bad_e9: [u8; 1] = [0xE9u8]
+    assert(!is_match(re_xe9, Slice.as_view(bad_e9)))
+
+    // Invalid UTF-8 bytes in input text do not loop or read out of bounds.
+    let raw: [u8; 5] = ['a', 0xFFu8, 'b', 0xC3u8, 'c']
+    let raw_s: Str = Slice.as_view(raw)
+    let re_bc = compile("b") catch |_| {
+        assert(false)
+        return
+    }
+    match find(re_bc, raw_s) {
+        .Some(m) => assert((m.start == 2usize) and (m.end == 3usize)),
+        .None => assert(false),
+    }
+    let re_dot = compile(".") catch |_| {
+        assert(false)
+        return
+    }
+    let dot_ms = find_all(re_dot, raw_s)
+    assert(Vec.len(dot_ms) == 3usize)
+    assert(dot_ms[0usize].start == 0usize)
+    assert(dot_ms[1usize].start == 2usize)
+    assert(dot_ms[2usize].start == 4usize)
+}
+
+test "regex compile errors and limits" {
+    expect_compile_err("(abc", RegexError.UnclosedGroup)
+    expect_compile_err("abc)", RegexError.UnmatchedParen)
+    expect_compile_err("(?=a)", RegexError.InvalidGroup)
+    expect_compile_err("[abc", RegexError.UnclosedClass)
+    expect_compile_err("[]", RegexError.EmptyClass)
+    expect_compile_err("[^]", RegexError.EmptyClass)
+    expect_compile_err("[z-a]", RegexError.InvalidRange)
+    expect_compile_err("[\\d-z]", RegexError.InvalidRange)
+    expect_compile_err("\\", RegexError.InvalidEscape)
+    expect_compile_err("\\q", RegexError.InvalidEscape)
+    expect_compile_err("\\x4", RegexError.InvalidEscape)
+    expect_compile_err("*abc", RegexError.DanglingQuantifier)
+    expect_compile_err("+abc", RegexError.DanglingQuantifier)
+    expect_compile_err("?abc", RegexError.DanglingQuantifier)
+    expect_compile_err("a**", RegexError.DanglingQuantifier)
+    expect_compile_err("a???", RegexError.DanglingQuantifier)
+    expect_compile_err("^*", RegexError.DanglingQuantifier)
+    expect_compile_err("a{999999999}", RegexError.InvalidQuantifier)
+    expect_compile_err("a{5,2}", RegexError.InvalidQuantifier)
+    expect_compile_err("a{,2}", RegexError.InvalidQuantifier)
+    expect_compile_err("a{2", RegexError.InvalidQuantifier)
+    expect_compile_err("a{}", RegexError.InvalidQuantifier)
+
+    // Oversized program via nested repetitions, including zero-instruction bodies.
+    expect_compile_err("((a{100}){100}){10}", RegexError.ProgramTooLarge)
+    expect_compile_err("((((((?:){1000}){1000}){1000}){1000}){1000}){1000}", RegexError.ProgramTooLarge)
+    expect_compile_err("(((((a{0}){1000}){1000}){1000}){1000}){1000}", RegexError.ProgramTooLarge)
+
+    // Use non-capturing groups so nesting depth exceeds the limit before group count.
+    var deep = String.new()
+    for _ in 0usize..70usize {
+        String.push_str(inout deep, "(?:")
+    }
+    String.push_str(inout deep, "a")
+    for _ in 0usize..70usize {
+        String.push_str(inout deep, ")")
+    }
+    expect_compile_err(String.as_str(deep), RegexError.NestingTooDeep)
+
+    // Too many capture groups.
+    var many_groups = String.new()
+    for _ in 0usize..70usize {
+        String.push_str(inout many_groups, "(a)")
+    }
+    expect_compile_err(String.as_str(many_groups), RegexError.TooManyGroups)
+}
+
+test "regex redos linear time stress" {
+    // Run (a+)+b against 100 'a' bytes to verify linear-time matching.
+    let re_evil = compile("(a+)+b") catch |_| {
+        assert(false)
+        return
+    }
+    var hundred_a = String.with_capacity(101usize)
+    for _ in 0usize..100usize {
+        String.push_str(inout hundred_a, "a")
+    }
+    assert(!is_match(re_evil, String.as_str(hundred_a)))
+    String.push_str(inout hundred_a, "b")
+    assert(is_match(re_evil, String.as_str(hundred_a)))
+    match find(re_evil, String.as_str(hundred_a)) {
+        .Some(m) => assert((m.start == 0usize) and (m.end == 101usize)),
+        .None => assert(false),
+    }
+
+    // Run a?^40 a^40 against 40 'a' bytes to verify linear-time matching.
+    var pat_cox = String.with_capacity(120usize)
+    for _ in 0usize..40usize {
+        String.push_str(inout pat_cox, "a?")
+    }
+    for _ in 0usize..40usize {
+        String.push_str(inout pat_cox, "a")
+    }
+    let re_cox = compile(String.as_str(pat_cox)) catch |_| {
+        assert(false)
+        return
+    }
+    var forty_a = String.with_capacity(40usize)
+    for _ in 0usize..40usize {
+        String.push_str(inout forty_a, "a")
+    }
+    assert(is_match(re_cox, String.as_str(forty_a)))
+    match captures(re_cox, String.as_str(forty_a)) {
+        .Some(c) => {
+            let full = Captures.full(c)
+            assert((full.start == 0usize) and (full.end == 40usize))
+        }
+        .None => assert(false),
+    }
+
+    // Nullable nested loop (a*)*b must not hang in epsilon closure.
+    let re_null = compile("(a*)*b") catch |_| {
+        assert(false)
+        return
+    }
+    assert(!is_match(re_null, String.as_str(forty_a)))
+    assert(is_match(re_null, "aaab"))
+}
+
+test "regex edge cases leftmost-first anchors and utf8 errors" {
+    // Leftmost-first alternation and capture priority.
+    let re_lf = compile("(a|ab)(bc|c)") catch |_| {
+        assert(false)
+        return
+    }
+    match captures(re_lf, "abc") {
+        .Some(c) => {
+            match Captures.get_str(c, 1usize, "abc") {
+                .Some(s) => assert(s == "a"),
+                .None => assert(false),
+            }
+            match Captures.get_str(c, 2usize, "abc") {
+                .Some(s) => assert(s == "bc"),
+                .None => assert(false),
+            }
+        }
+        .None => assert(false),
+    }
+
+    // Earlier start beats later start.
+    let re_early = compile("b|ab") catch |_| {
+        assert(false)
+        return
+    }
+    match find(re_early, "ab") {
+        .Some(m) => assert((m.start == 0usize) and (m.end == 2usize)),
+        .None => assert(false),
+    }
+
+    // Anchored find_all only matches at start or end of full text.
+    let re_start = compile("^a") catch |_| {
+        assert(false)
+        return
+    }
+    let ms_start = find_all(re_start, "aa")
+    assert(Vec.len(ms_start) == 1usize)
+    assert((ms_start[0usize].start == 0usize) and (ms_start[0usize].end == 1usize))
+
+    let re_end = compile("a$") catch |_| {
+        assert(false)
+        return
+    }
+    let ms_end = find_all(re_end, "aa")
+    assert(Vec.len(ms_end) == 1usize)
+    assert((ms_end[0usize].start == 1usize) and (ms_end[0usize].end == 2usize))
+
+    let re_both = compile("^$") catch |_| {
+        assert(false)
+        return
+    }
+    assert(is_match(re_both, ""))
+    assert(!is_match(re_both, "x"))
+
+    // Empty alternatives and double-negated shorthand class.
+    let re_empty_alt = compile("|a") catch |_| {
+        assert(false)
+        return
+    }
+    match find(re_empty_alt, "a") {
+        .Some(m) => assert((m.start == 0usize) and (m.end == 0usize)),
+        .None => assert(false),
+    }
+    let re_dbl_neg = compile("^[^\\D]+$") catch |_| {
+        assert(false)
+        return
+    }
+    assert(is_match(re_dbl_neg, "0123456789"))
+    assert(!is_match(re_dbl_neg, "12a4"))
+
+    // Word boundary find_all across punctuation.
+    let re_words = compile("\\b\\w+\\b") catch |_| {
+        assert(false)
+        return
+    }
+    let line: Str = "foo, bar_2; baz!"
+    let words = find_all(re_words, line)
+    assert(Vec.len(words) == 3usize)
+    assert(match_slice(line, words[0usize]) == "foo")
+    assert(match_slice(line, words[1usize]) == "bar_2")
+    assert(match_slice(line, words[2usize]) == "baz")
+
+    // Invalid UTF-8 in pattern fails with InvalidUtf8.
+    let bad_pat: [u8; 3] = ['a', 0xFFu8, 'b']
+    expect_compile_err(Slice.as_view(bad_pat), RegexError.InvalidUtf8)
+    let bad_cls: [u8; 3] = ['[', 0xFFu8, ']']
+    expect_compile_err(Slice.as_view(bad_cls), RegexError.InvalidUtf8)
+
+    // Oversized pattern fails with PatternTooLarge.
+    var huge = String.with_capacity(MAX_PATTERN_LEN + 1usize)
+    for _ in 0usize..(MAX_PATTERN_LEN + 1usize) {
+        String.push_str(inout huge, "a")
+    }
+    expect_compile_err(String.as_str(huge), RegexError.PatternTooLarge)
+
+    // error_message returns non-empty descriptions.
+    assert(Slice.len(error_message(RegexError.UnclosedGroup)) > 0usize)
+    assert(Slice.len(error_message(RegexError.ProgramTooLarge)) > 0usize)
+    assert(Slice.len(error_message(RegexError.InvalidUtf8)) > 0usize)
+
+    // Defensive bounds checks on Span, Match, and Captures.get_str.
+    let bad_span = Span.{ start: 5usize, end: 2usize }
+    assert(Span.len(bad_span) == 0usize)
+    assert(Span.is_empty(bad_span))
+    let bad_match = Match.{ start: 5usize, end: 2usize }
+    assert(Match.len(bad_match) == 0usize)
+    assert(Match.is_empty(bad_match))
+
+    let re_long = compile("(abcdef)") catch |_| {
+        assert(false)
+        return
+    }
+    match captures(re_long, "abcdef") {
+        .Some(c) => {
+            match Captures.get_str(c, 1usize, "ab") {
+                .Some(_) => assert(false),
+                .None => {}
+            }
+        }
+        .None => assert(false),
+    }
+}
+
+test "regex find_from captures_from quantified captures and zero-length ops" {
+    // find_from and captures_from at start > 0 honor full-text anchors and boundaries.
+    let re_start = compile("^bar") catch |_| {
+        assert(false)
+        return
+    }
+    match Regex.find_from(re_start, "foobar", 3usize) {
+        .Some(_) => assert(false),
+        .None => {}
+    }
+    match Regex.captures_from(re_start, "foobar", 3usize) {
+        .Some(_) => assert(false),
+        .None => {}
+    }
+
+    let re_wb = compile("\\b(bar)") catch |_| {
+        assert(false)
+        return
+    }
+    match Regex.find_from(re_wb, "foobar", 3usize) {
+        .Some(_) => assert(false),
+        .None => {}
+    }
+    match Regex.find_from(re_wb, "foo bar", 4usize) {
+        .Some(m) => assert((m.start == 4usize) and (m.end == 7usize)),
+        .None => assert(false),
+    }
+    match Regex.captures_from(re_wb, "foo bar", 4usize) {
+        .Some(c) => {
+            match Captures.get_str(c, 1usize, "foo bar") {
+                .Some(s) => assert(s == "bar"),
+                .None => assert(false),
+            }
+        }
+        .None => assert(false),
+    }
+
+    // Out-of-range start returns None.
+    match Regex.find_from(re_wb, "bar", 4usize) {
+        .Some(_) => assert(false),
+        .None => {}
+    }
+    match Regex.captures_from(re_wb, "bar", 4usize) {
+        .Some(_) => assert(false),
+        .None => {}
+    }
+
+    // Starting inside a multibyte UTF-8 sequence skips the continuation byte safely.
+    let re_a = compile("a") catch |_| {
+        assert(false)
+        return
+    }
+    match Regex.find_from(re_a, "éa", 1usize) {
+        .Some(m) => assert((m.start == 2usize) and (m.end == 3usize)),
+        .None => assert(false),
+    }
+
+    // Captures inside quantifiers.
+    let re_rep_cap = compile("(a|b)*") catch |_| {
+        assert(false)
+        return
+    }
+    match captures(re_rep_cap, "ab") {
+        .Some(c) => {
+            match Captures.get_str(c, 1usize, "ab") {
+                .Some(s) => assert(s == "b"),
+                .None => assert(false),
+            }
+        }
+        .None => assert(false),
+    }
+
+    let re_opt_star = compile("(a?)*") catch |_| {
+        assert(false)
+        return
+    }
+    match captures(re_opt_star, "") {
+        .Some(c) => {
+            assert(Match.is_empty(Captures.full(c)))
+            match Captures.get(c, 1usize) {
+                .Some(_) => assert(false),
+                .None => {}
+            }
+        }
+        .None => assert(false),
+    }
+    match captures(re_opt_star, "a") {
+        .Some(c) => {
+            match Captures.get_str(c, 1usize, "a") {
+                .Some(s) => assert(s == "a"),
+                .None => assert(false),
+            }
+        }
+        .None => assert(false),
+    }
+
+    let re_opt_plus = compile("(a?)+") catch |_| {
+        assert(false)
+        return
+    }
+    match captures(re_opt_plus, "") {
+        .Some(c) => {
+            match Captures.get_str(c, 1usize, "") {
+                .Some(s) => assert(s == ""),
+                .None => assert(false),
+            }
+        }
+        .None => assert(false),
+    }
+
+    let re_zero_cap = compile("(a){0}") catch |_| {
+        assert(false)
+        return
+    }
+    match captures(re_zero_cap, "a") {
+        .Some(c) => {
+            assert(Match.is_empty(Captures.full(c)))
+            match Captures.get(c, 1usize) {
+                .Some(_) => assert(false),
+                .None => {}
+            }
+        }
+        .None => assert(false),
+    }
+
+    // split and replace_all on zero-length matches.
+    let re_empty = compile("") catch |_| {
+        assert(false)
+        return
+    }
+    let ab: Str = "ab"
+    let sp_empty = split(re_empty, ab)
+    assert(Vec.len(sp_empty) == 4usize)
+    assert(span_slice(ab, sp_empty[0usize]) == "")
+    assert(span_slice(ab, sp_empty[1usize]) == "a")
+    assert(span_slice(ab, sp_empty[2usize]) == "b")
+    assert(span_slice(ab, sp_empty[3usize]) == "")
+    let rep_empty = replace_all(re_empty, ab, "-")
+    assert(String.as_str(rep_empty) == "-a-b-")
+
+    let re_astar = compile("a*") catch |_| {
+        assert(false)
+        return
+    }
+    let sp_astar = split(re_astar, ab)
+    assert(Vec.len(sp_astar) == 4usize)
+    assert(span_slice(ab, sp_astar[0usize]) == "")
+    assert(span_slice(ab, sp_astar[1usize]) == "")
+    assert(span_slice(ab, sp_astar[2usize]) == "b")
+    assert(span_slice(ab, sp_astar[3usize]) == "")
+    let rep_astar = replace_all(re_astar, ab, "X")
+    assert(String.as_str(rep_astar) == "XXbX")
+}
