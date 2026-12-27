@@ -2428,7 +2428,10 @@ QueryResult queryLayout(const LayoutQueryOptions& opts)
                 }
             } else {
                 uint64_t cursor = 0;
-                for (size_t i = 0; i < si.fields.size() && i < sl.fields.size(); ++i) {
+                const bool hasOrder =
+                    (sl.physicalOrder.size() == si.fields.size() && sl.fields.size() == si.fields.size());
+                for (size_t pi = 0; pi < si.fields.size() && pi < sl.fields.size(); ++pi) {
+                    const size_t i = hasOrder ? static_cast<size_t>(sl.physicalOrder[pi]) : pi;
                     const auto& f = si.fields[i];
                     const auto& fl = sl.fields[i];
                     if (fl.byteOffset > cursor) {

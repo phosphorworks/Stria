@@ -341,6 +341,7 @@ struct StructLayout
     bool hasPadding = false;
     bool valid = false;
     std::vector<FieldLayout> fields;
+    std::vector<uint32_t> physicalOrder;
 };
 
 // Flat interned type pool indexed by TypeId.

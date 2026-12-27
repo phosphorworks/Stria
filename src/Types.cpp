@@ -879,7 +879,9 @@ StructLayout structLayoutOfImpl(const TypePool& pool, TypeId id, TypesSmallTypeS
         uint64_t maxAlign = 1;
         bool hasPad = false;
         res.fields.reserve(si.fields.size());
-        for (const auto& f : si.fields) {
+        res.physicalOrder.reserve(si.fields.size());
+        for (size_t i = 0; i < si.fields.size(); ++i) {
+            const auto& f = si.fields[i];
             const TypeLayout fl = layoutOfImpl(pool, f.type, active);
             if (!fl.valid) {
                 return StructLayout{};
@@ -889,6 +891,7 @@ StructLayout structLayoutOfImpl(const TypePool& pool, TypeId id, TypesSmallTypeS
             flOut.byteSize = fl.size;
             flOut.align = fl.align;
             res.fields.push_back(flOut);
+            res.physicalOrder.push_back(static_cast<uint32_t>(i));
             maxSize = std::max(maxSize, fl.size);
             minSize = std::min(minSize, fl.size);
             maxAlign = std::max(maxAlign, fl.align);
@@ -915,7 +918,9 @@ StructLayout structLayoutOfImpl(const TypePool& pool, TypeId id, TypesSmallTypeS
         res.naturalAlign = 1;
         uint64_t bitPos = 0;
         res.fields.reserve(si.fields.size());
-        for (const auto& f : si.fields) {
+        res.physicalOrder.reserve(si.fields.size());
+        for (size_t i = 0; i < si.fields.size(); ++i) {
+            const auto& f = si.fields[i];
             const uint64_t bw = packedBitWidthOfImpl(pool, f.type, active);
             if (bw == 0) {
                 return StructLayout{};
@@ -930,6 +935,7 @@ StructLayout structLayoutOfImpl(const TypePool& pool, TypeId id, TypesSmallTypeS
                 return StructLayout{};
             }
             res.fields.push_back(fl);
+            res.physicalOrder.push_back(static_cast<uint32_t>(i));
         }
         res.totalBits = bitPos;
         res.size = (bitPos == 0) ? 1ULL : ((bitPos + 7ULL) / 8ULL);
@@ -953,7 +959,9 @@ StructLayout structLayoutOfImpl(const TypePool& pool, TypeId id, TypesSmallTypeS
         uint64_t maxAlign = 1;
         bool hasPad = false;
         res.fields.reserve(si.fields.size());
-        for (const auto& f : si.fields) {
+        res.physicalOrder.reserve(si.fields.size());
+        for (size_t i = 0; i < si.fields.size(); ++i) {
+            const auto& f = si.fields[i];
             TypeId ft = f.type;
             while (pool.kindOf(ft) == TypeKind::Distinct) {
                 ft = pool.distinctInfo(ft).underlying;
@@ -1039,6 +1047,7 @@ StructLayout structLayoutOfImpl(const TypePool& pool, TypeId id, TypesSmallTypeS
             flOut.arrayStride = arrStride;
             flOut.isStridedStd140Array = isStridedArr;
             res.fields.push_back(flOut);
+            res.physicalOrder.push_back(static_cast<uint32_t>(i));
             if (!addCheckedU64(aligned, fSize, offset)) {
                 return StructLayout{};
             }
@@ -1073,15 +1082,43 @@ StructLayout structLayoutOfImpl(const TypePool& pool, TypeId id, TypesSmallTypeS
         res.valid = true;
         return res;
     }
-    uint64_t offset = 0;
-    uint64_t maxAlign = 1;
-    bool hasPad = false;
-    res.fields.reserve(si.fields.size());
+    const size_t fieldCount = si.fields.size();
+    std::vector<TypeLayout> fieldLayouts;
+    fieldLayouts.reserve(fieldCount);
     for (const auto& f : si.fields) {
         const TypeLayout fl = layoutOfImpl(pool, f.type, active);
         if (!fl.valid) {
             return StructLayout{};
         }
+        fieldLayouts.push_back(fl);
+    }
+
+    res.physicalOrder.resize(fieldCount);
+    for (size_t i = 0; i < fieldCount; ++i) {
+        res.physicalOrder[i] = static_cast<uint32_t>(i);
+    }
+    // Reorder default structs by descending alignment, descending size, and declaration index.
+    const bool reorderFields = (si.layoutKind == StructLayoutKind::Default) && !si.isExternC && !si.isCppByValue;
+    if (reorderFields && fieldCount > 1U) {
+        std::sort(res.physicalOrder.begin(), res.physicalOrder.end(), [&](uint32_t a, uint32_t b) {
+            const TypeLayout& la = fieldLayouts[a];
+            const TypeLayout& lb = fieldLayouts[b];
+            if (la.align != lb.align) {
+                return la.align > lb.align;
+            }
+            if (la.size != lb.size) {
+                return la.size > lb.size;
+            }
+            return a < b;
+        });
+    }
+
+    uint64_t offset = 0;
+    uint64_t maxAlign = 1;
+    bool hasPad = false;
+    res.fields.resize(fieldCount);
+    for (uint32_t idx : res.physicalOrder) {
+        const TypeLayout& fl = fieldLayouts[idx];
         uint64_t aligned = 0;
         if (!alignUpChecked(offset, fl.align, aligned)) {
             return StructLayout{};
@@ -1093,7 +1130,7 @@ StructLayout structLayoutOfImpl(const TypePool& pool, TypeId id, TypesSmallTypeS
         flOut.byteOffset = aligned;
         flOut.byteSize = fl.size;
         flOut.align = fl.align;
-        res.fields.push_back(flOut);
+        res.fields[idx] = flOut;
         if (!addCheckedU64(aligned, fl.size, offset)) {
             return StructLayout{};
         }

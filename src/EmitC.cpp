@@ -2057,7 +2057,9 @@ private:
                 } else if (explicitLayout && sl.valid && sl.fields.size() == s.fields.size()) {
                     uint64_t cursor = 0;
                     uint32_t padIdx = 0;
-                    for (size_t i = 0; i < s.fields.size(); ++i) {
+                    const bool hasOrder = (sl.physicalOrder.size() == s.fields.size());
+                    for (size_t pi = 0; pi < s.fields.size(); ++pi) {
+                        const size_t i = hasOrder ? static_cast<size_t>(sl.physicalOrder[pi]) : pi;
                         const auto& f = s.fields[i];
                         const auto& fl = sl.fields[i];
                         if (fl.byteOffset > cursor) {
@@ -2065,7 +2067,7 @@ private:
                             cursor = fl.byteOffset;
                         }
                         const std::string alignPrefix =
-                            (i == 0 && sl.align > 1ULL) ? ("_Alignas(" + std::to_string(sl.align) + ") ") : "";
+                            (pi == 0 && sl.align > 1ULL) ? ("_Alignas(" + std::to_string(sl.align) + ") ") : "";
                         if (fl.isStridedStd140Array) {
                             TypeId ft = f.type;
                             while (m_sema.types.kindOf(ft) == TypeKind::Distinct) {
@@ -2085,6 +2087,11 @@ private:
                     }
                     if (sl.size > cursor) {
                         m_out << "    uint8_t _pad" << padIdx++ << "[" << (sl.size - cursor) << "];\n";
+                    }
+                } else if (sl.valid && sl.physicalOrder.size() == s.fields.size()) {
+                    for (uint32_t idx : sl.physicalOrder) {
+                        const auto& f = s.fields[idx];
+                        m_out << "    " << cType(f.type) << " f_" << m_strings.view(f.name) << ";\n";
                     }
                 } else {
                     for (const auto& f : s.fields) {
@@ -3209,12 +3216,20 @@ private:
             if (si.fields.empty()) {
                 return "{ ._empty = 0u }";
             }
+            const StructLayout sl = m_sema.types.structLayoutOf(ty);
+            const bool hasOrder = (sl.valid && sl.physicalOrder.size() == si.fields.size());
             const std::string pfx = structFieldPrefix(ty);
             std::string out = "{ ";
-            for (size_t i = 0; i < si.fields.size() && i < cv.elements.size(); ++i) {
-                if (i > 0) {
+            bool wroteAny = false;
+            for (size_t pi = 0; pi < si.fields.size(); ++pi) {
+                const size_t i = hasOrder ? static_cast<size_t>(sl.physicalOrder[pi]) : pi;
+                if (i >= cv.elements.size()) {
+                    continue;
+                }
+                if (wroteAny) {
                     out += ", ";
                 }
+                wroteAny = true;
                 out += "." + pfx + std::string(m_strings.view(si.fields[i].name)) + " = ";
                 if (isStridedStd140Field(ty, si.fields[i].name)) {
                     TypeId arrTy = si.fields[i].type;
@@ -3241,6 +3256,9 @@ private:
                 } else {
                     out += formatFoldedConst(cv.elements[i], si.fields[i].type);
                 }
+            }
+            if (!wroteAny) {
+                return "{ 0 }";
             }
             out += " }";
             return out;

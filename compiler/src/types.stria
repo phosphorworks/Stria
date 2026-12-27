@@ -286,6 +286,7 @@ pub struct StructLayout {
     has_padding: bool,
     valid: bool,
     fields: Vec[FieldLayout],
+    physical_order: Vec[u32],
 }
 
 // Flat interned type pool indexed by TypeId.
@@ -1703,6 +1704,7 @@ fn empty_struct_layout() -> StructLayout needs Alloc {
         has_padding: false,
         valid: false,
         fields: Vec.[FieldLayout].new(),
+        physical_order: Vec.[u32].new(),
     }
 }
 
@@ -1740,6 +1742,7 @@ fn struct_layout_rec(in pool: TypePool, id: u32, depth: u32) -> StructLayout nee
             has_padding: false,
             valid: true,
             fields: Vec.[FieldLayout].new(),
+            physical_order: Vec.[u32].new(),
         }
     }
 
@@ -1776,6 +1779,7 @@ fn struct_layout_rec(in pool: TypePool, id: u32, depth: u32) -> StructLayout nee
                     is_strided_std140_array: false,
                 },
             )
+            Vec.push(inout res.physical_order, u32.trunc(i))
             max_sz = max_u64(max_sz, fl.size)
             min_sz = min_u64(min_sz, fl.size)
             max_al = max_u64(max_al, fl.align)
@@ -1813,6 +1817,7 @@ fn struct_layout_rec(in pool: TypePool, id: u32, depth: u32) -> StructLayout nee
                     is_strided_std140_array: false,
                 },
             )
+            Vec.push(inout res.physical_order, u32.trunc(i))
             match add_u64(bit_pos, bw) {
                 .Some(nv) => { bit_pos = nv }
                 .None => { return empty_struct_layout() }
@@ -1922,6 +1927,7 @@ fn struct_layout_rec(in pool: TypePool, id: u32, depth: u32) -> StructLayout nee
                     is_strided_std140_array: is_strided,
                 },
             )
+            Vec.push(inout res.physical_order, u32.trunc(i))
             match add_u64(aligned, f_size) {
                 .Some(nv) => { offset = nv }
                 .None => { return empty_struct_layout() }
@@ -1957,30 +1963,72 @@ fn struct_layout_rec(in pool: TypePool, id: u32, depth: u32) -> StructLayout nee
         res.valid = true
         return res
     }
-    var offset: u64 = 0u64
-    var max_al: u64 = 1u64
-    var has_pad = false
+    var field_layouts = Vec.[TypeLayout].with_capacity(fn_len)
     for i in 0usize..fn_len {
         let fl = layout_rec(pool, pool.structs[p].fields[i].ty, depth + 1u32)
         if !fl.valid { return empty_struct_layout() }
+        Vec.push(inout field_layouts, fl)
+        Vec.push(inout res.physical_order, u32.trunc(i))
+    }
+    // Reorder default structs by descending alignment, descending size, and declaration index.
+    let reorder_fields = (layout_kind == LAYOUT_DEFAULT) and (!pool.structs[p].is_extern_c)
+    if reorder_fields and (fn_len > 1usize) {
+        var i = 1usize
+        loop {
+            if i >= fn_len { break }
+            let key = res.physical_order[i]
+            let kl = field_layouts[usize.from(key)]
+            var j = i
+            loop {
+                if j == 0usize { break }
+                let prev = res.physical_order[j - 1usize]
+                let pl = field_layouts[usize.from(prev)]
+                let key_before_prev = if kl.align != pl.align {
+                    kl.align > pl.align
+                } else if kl.size != pl.size {
+                    kl.size > pl.size
+                } else {
+                    key < prev
+                }
+                if !key_before_prev { break }
+                res.physical_order[j] = prev
+                j = j - 1usize
+            }
+            res.physical_order[j] = key
+            i = i + 1usize
+        }
+    }
+    let zero_fl = FieldLayout.{
+        byte_offset: 0u64,
+        byte_size: 0u64,
+        bit_offset: 0u64,
+        bit_width: 0u64,
+        align: 1u64,
+        array_stride: 0u64,
+        is_strided_std140_array: false,
+    }
+    Vec.resize(inout res.fields, fn_len, zero_fl)
+    var offset: u64 = 0u64
+    var max_al: u64 = 1u64
+    var has_pad = false
+    for pi in 0usize..fn_len {
+        let idx = usize.from(res.physical_order[pi])
+        let fl = field_layouts[idx]
         var aligned: u64 = 0u64
         match align_up_u64(offset, fl.align) {
             .Some(a) => { aligned = a }
             .None => { return empty_struct_layout() }
         }
         if (aligned != offset) or fl.has_padding { has_pad = true }
-        Vec.push(
-            inout res.fields,
-            FieldLayout.{
-                byte_offset: aligned,
-                byte_size: fl.size,
-                bit_offset: 0u64,
-                bit_width: 0u64,
-                align: fl.align,
-                array_stride: 0u64,
-                is_strided_std140_array: false,
-            },
-        )
+        res.fields[idx] = FieldLayout.{
+            byte_offset: aligned,
+            byte_size: fl.size,
+            bit_offset: 0u64,
+            bit_width: 0u64,
+            align: fl.align,
+            array_stride: 0u64,
+            is_strided_std140_array: false,
+        }
         match add_u64(aligned, fl.size) {
             .Some(nv) => { offset = nv }
             .None => { return empty_struct_layout() }
@@ -2424,8 +2472,8 @@ fn is_gpu_legal_rec(in pool: TypePool, id: u32, depth: u32) -> bool {
     }
     if k == TK_STRUCT {
         let p = usize.from(payload_of(pool, id))
-        if (!pool.structs[p].is_flat) or pool.structs[p].is_linear or pool.structs[p].is_view or
-            pool.structs[p].is_opaque or pool.structs[p].is_union {
+        if (!pool.structs[p].is_flat) or (pool.structs[p].layout_kind != LAYOUT_STD430) or pool.structs[p].is_linear or
+            pool.structs[p].is_view or pool.structs[p].is_opaque or pool.structs[p].is_union {
             return false
         }
         let fn_len = Vec.len(pool.structs[p].fields)
@@ -2456,14 +2504,142 @@ pub fn satisfies_bound(in pool: TypePool, id: u32, bound_name: Str) -> bool need
     false
 }
 
-pub fn abi_hash_of(in pool: TypePool, id: u32, in strings: intern.StringInterner) -> u64 needs Alloc {
-    let desc = format_type(pool, id, strings)
-    var h = intern.hash_fnv1a(String.as_str(desc))
-    let lay = layout_of(pool, id)
-    if lay.valid {
-        h = (h ^ lay.size) *% 1099511628211u64
-        h = (h ^ lay.align) *% 1099511628211u64
+fn abi_mix_byte(inout h: u64, b: u8) {
+    h = (h ^ u64.from(b)) *% 1099511628211u64
+}
+
+fn abi_mix_u64(inout h: u64, v: u64) {
+    for i in 0u64..8u64 {
+        abi_mix_byte(inout h, u8.trunc((v >> (i * 8u64)) & 0xFFu64))
     }
+}
+
+fn abi_mix_str(inout h: u64, sv: Str) {
+    let n = Slice.len(sv)
+    abi_mix_u64(inout h, u64.from(n))
+    for i in 0usize..n {
+        abi_mix_byte(inout h, sv[i])
+    }
+}
+
+fn abi_hash_type_rec(
+    in pool: TypePool,
+    tid: u32,
+    in strings: intern.StringInterner,
+    inout h: u64,
+    inout active: Vec[u32],
+) needs Alloc {
+    let an = Vec.len(active)
+    for ai in 0usize..an {
+        if active[ai] == tid {
+            abi_mix_str(inout h, "<cycle>")
+            return
+        }
+    }
+    Vec.push(inout active, tid)
+    let k = kind_of(pool, tid)
+    abi_mix_byte(inout h, k)
+    let p = usize.from(payload_of(pool, tid))
+    if k == TK_BIT_UINT {
+        abi_mix_byte(inout h, bit_uint_bits(pool, tid))
+    } else if k == TK_SIMD_VEC {
+        let sv = pool.simd_vecs[p]
+        abi_mix_u64(inout h, u64.from(sv.lanes))
+        abi_hash_type_rec(pool, sv.elem, strings, inout h, inout active)
+    } else if k == TK_ARRAY {
+        let ai = pool.arrays[p]
+        abi_mix_u64(inout h, ai.length)
+        abi_hash_type_rec(pool, ai.elem, strings, inout h, inout active)
+    } else if k == TK_TUPLE {
+        let en = Vec.len(pool.tuples[p].elems)
+        abi_mix_u64(inout h, u64.from(en))
+        for i in 0usize..en {
+            abi_hash_type_rec(pool, pool.tuples[p].elems[i], strings, inout h, inout active)
+        }
+    } else if k == TK_OPTION {
+        abi_hash_type_rec(pool, pool.options[p], strings, inout h, inout active)
+    } else if k == TK_DISTINCT {
+        abi_mix_str(inout h, intern.get(strings, pool.distincts[p].name))
+        abi_hash_type_rec(pool, pool.distincts[p].underlying, strings, inout h, inout active)
+    } else if k == TK_STRUCT {
+        let sl = struct_layout_of(pool, tid)
+        abi_mix_byte(inout h, pool.structs[p].layout_kind)
+        abi_mix_byte(inout h, if pool.structs[p].is_flat { 1u8 } else { 0u8 })
+        abi_mix_byte(inout h, if pool.structs[p].is_zero_pad { 1u8 } else { 0u8 })
+        abi_mix_u64(inout h, sl.size)
+        abi_mix_u64(inout h, sl.align)
+        let fn_len = Vec.len(pool.structs[p].fields)
+        abi_mix_u64(inout h, u64.from(fn_len))
+        for i in 0usize..fn_len {
+            abi_mix_str(inout h, intern.get(strings, pool.structs[p].fields[i].name))
+            if i < Vec.len(sl.fields) {
+                abi_mix_u64(inout h, sl.fields[i].byte_offset)
+                abi_mix_u64(inout h, sl.fields[i].byte_size)
+                if pool.structs[p].layout_kind == LAYOUT_PACKED {
+                    abi_mix_u64(inout h, sl.fields[i].bit_offset)
+                    abi_mix_u64(inout h, sl.fields[i].bit_width)
+                }
+            }
+            abi_hash_type_rec(pool, pool.structs[p].fields[i].ty, strings, inout h, inout active)
+        }
+    } else if k == TK_ENUM {
+        abi_mix_str(inout h, intern.get(strings, pool.enums[p].name))
+        let vn = Vec.len(pool.enums[p].variants)
+        abi_mix_u64(inout h, u64.from(vn))
+        for i in 0usize..vn {
+            abi_mix_str(inout h, intern.get(strings, pool.enums[p].variants[i].name))
+            let pn = Vec.len(pool.enums[p].variants[i].payloads)
+            abi_mix_u64(inout h, u64.from(pn))
+            for j in 0usize..pn {
+                abi_hash_type_rec(pool, pool.enums[p].variants[i].payloads[j], strings, inout h, inout active)
+            }
+        }
+    } else if k == TK_VIEW_SLICE {
+        let vs = pool.view_slices[p]
+        abi_mix_byte(inout h, if vs.is_mut { 1u8 } else { 0u8 })
+        abi_hash_type_rec(pool, vs.elem, strings, inout h, inout active)
+    } else if k == TK_FN_TYPE {
+        abi_mix_byte(inout h, pool.fn_types[p].kind)
+        let pn = Vec.len(pool.fn_types[p].param_types)
+        abi_mix_u64(inout h, u64.from(pn))
+        for i in 0usize..pn {
+            let mode = if i < Vec.len(pool.fn_types[p].param_modes) {
+                pool.fn_types[p].param_modes[i]
+            } else {
+                0u8
+            }
+            abi_mix_byte(inout h, mode)
+            abi_hash_type_rec(pool, pool.fn_types[p].param_types[i], strings, inout h, inout active)
+        }
+        abi_hash_type_rec(pool, pool.fn_types[p].ret_type, strings, inout h, inout active)
+        abi_hash_type_rec(pool, pool.fn_types[p].error_type, strings, inout h, inout active)
+    } else if k == TK_ATOMIC {
+        abi_hash_type_rec(pool, pool.atomics[p], strings, inout h, inout active)
+    } else if k == TK_WEAK_LOCK {
+        abi_hash_type_rec(pool, pool.weak_locks[p], strings, inout h, inout active)
+    } else if k == TK_TASK {
+        abi_hash_type_rec(pool, pool.tasks[p].ret, strings, inout h, inout active)
+        abi_hash_type_rec(pool, pool.tasks[p].err_ty, strings, inout h, inout active)
+    } else if k == TK_CPTR {
+        let cp = pool.c_ptrs[p]
+        abi_mix_byte(inout h, if cp.is_mut { 1u8 } else { 0u8 })
+        abi_hash_type_rec(pool, cp.pointee, strings, inout h, inout active)
+    } else if k == TK_VEC {
+        abi_hash_type_rec(pool, pool.vecs[p], strings, inout h, inout active)
+    } else if k == TK_TEMP_VEC {
+        abi_hash_type_rec(pool, pool.temp_vecs[p], strings, inout h, inout active)
+    } else if k == TK_ID {
+        let tbl_ty = pool.ids[p]
+        let tp = usize.from(payload_of(pool, tbl_ty))
+        abi_mix_str(inout h, intern.get(strings, pool.tables[tp].name))
+    }
+    let _ = Vec.pop(inout active)
+}
+
+pub fn abi_hash_of(in pool: TypePool, id: u32, in strings: intern.StringInterner) -> u64 needs Alloc {
+    var h: u64 = 14695981039346656037u64
+    var active = Vec.[u32].new()
+    abi_hash_type_rec(pool, id, strings, inout h, inout active)
     h
 }
 
@@ -2780,12 +2956,57 @@ test "type pool traits layouts and formatting" {
     assert(sl.valid)
     assert(sl.size == 8u64)
     assert(sl.align == 4u64)
-    assert(sl.fields[0usize].byte_offset == 0u64)
-    assert(sl.fields[1usize].byte_offset == 4u64)
+    assert(sl.fields[0usize].byte_offset == 4u64)
+    assert(sl.fields[1usize].byte_offset == 0u64)
     match offset_of_field(pool, pair_ty, fy) {
+        .Some(off) => assert(off == 0u64),
+        .None => assert(false),
+    }
+    match offset_of_field(pool, pair_ty, fx) {
         .Some(off) => assert(off == 4u64),
         .None => assert(false),
     }
+
+    // Verify default struct shrinks from 32 bytes to 16 bytes when reordered, while @repr(C) keeps declaration order.
+    let fa = intern.intern(inout strings, "a")
+    let fb = intern.intern(inout strings, "b")
+    let fc = intern.intern(inout strings, "c")
+    let fd = intern.intern(inout strings, "d")
+    let fe = intern.intern(inout strings, "e")
+    var reord = make_struct_info(intern.intern(inout strings, "Reordered"), ast.INVALID_NODE, 0u32, true)
+    Vec.push(inout reord.fields, FieldInfo.{ name: fa, ty: TY_U8, is_cold: false })
+    Vec.push(inout reord.fields, FieldInfo.{ name: fb, ty: TY_U64, is_cold: false })
+    Vec.push(inout reord.fields, FieldInfo.{ name: fc, ty: TY_U8, is_cold: false })
+    Vec.push(inout reord.fields, FieldInfo.{ name: fd, ty: TY_U32, is_cold: false })
+    Vec.push(inout reord.fields, FieldInfo.{ name: fe, ty: TY_U8, is_cold: false })
+    let reord_ty = add_struct(inout pool, move reord)
+    let rsl = struct_layout_of(pool, reord_ty)
+    assert(rsl.valid)
+    assert(rsl.size == 16u64)
+    assert(rsl.align == 8u64)
+    assert(rsl.fields[1usize].byte_offset == 0u64)
+    assert(rsl.fields[3usize].byte_offset == 8u64)
+    assert(rsl.fields[0usize].byte_offset == 12u64)
+    assert(rsl.fields[2usize].byte_offset == 13u64)
+    assert(rsl.fields[4usize].byte_offset == 14u64)
+
+    var crepr = make_struct_info(intern.intern(inout strings, "COrder"), ast.INVALID_NODE, 0u32, true)
+    crepr.layout_kind = LAYOUT_REPR_C
+    Vec.push(inout crepr.fields, FieldInfo.{ name: fa, ty: TY_U8, is_cold: false })
+    Vec.push(inout crepr.fields, FieldInfo.{ name: fb, ty: TY_U64, is_cold: false })
+    Vec.push(inout crepr.fields, FieldInfo.{ name: fc, ty: TY_U8, is_cold: false })
+    Vec.push(inout crepr.fields, FieldInfo.{ name: fd, ty: TY_U32, is_cold: false })
+    Vec.push(inout crepr.fields, FieldInfo.{ name: fe, ty: TY_U8, is_cold: false })
+    let crepr_ty = add_struct(inout pool, move crepr)
+    let csl = struct_layout_of(pool, crepr_ty)
+    assert(csl.valid)
+    assert(csl.size == 32u64)
+    assert(csl.align == 8u64)
+    assert(csl.fields[0usize].byte_offset == 0u64)
+    assert(csl.fields[1usize].byte_offset == 8u64)
+    assert(csl.fields[2usize].byte_offset == 16u64)
+    assert(csl.fields[3usize].byte_offset == 20u64)
+    assert(csl.fields[4usize].byte_offset == 24u64)
 
     let fmt_vec = format_type(pool, vec_u8, strings)
     assert(String.as_str(fmt_vec) == "Vec[u8]")

@@ -201,17 +201,61 @@ struct WasmStructLayout {
 fn compute_struct_layout(in pool: types.TypePool, u: u32, is_mem64: bool) -> WasmStructLayout needs Alloc {
     let sp = usize.from(types.payload_of(pool, u))
     let nf = Vec.len(pool.structs[sp].fields)
-    var offs = Vec.[u32].with_capacity(nf)
-    var off: u32 = 0u32
-    var max_al: u32 = 1u32
+    var field_aligns = Vec.[u32].with_capacity(nf)
+    var field_sizes = Vec.[u32].with_capacity(nf)
+    var physical_order = Vec.[u32].with_capacity(nf)
     for i in 0usize..nf {
         let fty = pool.structs[sp].fields[i].ty
-        let al = mem_type_align(pool, fty, is_mem64)
-        let sz = mem_type_size(pool, fty, is_mem64)
+        Vec.push(inout field_aligns, mem_type_align(pool, fty, is_mem64))
+        Vec.push(inout field_sizes, mem_type_size(pool, fty, is_mem64))
+        Vec.push(inout physical_order, u32.trunc(i))
+    }
+    // Reorder default structs by descending alignment, descending size, and declaration index.
+    let reorder_fields = (pool.structs[sp].layout_kind == types.LAYOUT_DEFAULT) and
+        (!pool.structs[sp].is_extern_c) and (!pool.structs[sp].is_union) and (!pool.structs[sp].is_opaque)
+    if reorder_fields and (nf > 1usize) {
+        var i = 1usize
+        loop {
+            if i >= nf { break }
+            let key = physical_order[i]
+            let ka = field_aligns[usize.from(key)]
+            let ks = field_sizes[usize.from(key)]
+            var j = i
+            loop {
+                if j == 0usize { break }
+                let prev = physical_order[j - 1usize]
+                let pa = field_aligns[usize.from(prev)]
+                let ps = field_sizes[usize.from(prev)]
+                let key_before_prev = if ka != pa {
+                    ka > pa
+                } else if ks != ps {
+                    ks > ps
+                } else {
+                    key < prev
+                }
+                if !key_before_prev { break }
+                physical_order[j] = prev
+                j = j - 1usize
+            }
+            physical_order[j] = key
+            i = i + 1usize
+        }
+    }
+    var offs = Vec.[u32].new()
+    Vec.resize(inout offs, nf, 0u32)
+    var off: u32 = 0u32
+    var max_al: u32 = 1u32
+    for pi in 0usize..nf {
+        let idx = usize.from(physical_order[pi])
+        let al = field_aligns[idx]
+        let sz = field_sizes[idx]
         if al > max_al { max_al = al }
         off = align_up_u32(off, al)
-        Vec.push(inout offs, off)
+        offs[idx] = off
         off = off + sz
+    }
+    if pool.structs[sp].explicit_align > u64.from(max_al) {
+        max_al = u32.trunc(pool.structs[sp].explicit_align)
     }
     var total = align_up_u32(off, max_al)
     if total == 0u32 { total = 1u32 }
