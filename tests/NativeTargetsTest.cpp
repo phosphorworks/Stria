@@ -2626,11 +2626,13 @@ fn main() -> i32 {
     // 4. Self-hosted gen2 and native parity for aarch64-freebsd-elf + fail-closed x86_64-freebsd-elf check.
     const auto compilers = StriaTest::detectCCompilers();
     ASSERT_FALSE(compilers.empty());
-    const auto selfHost = StriaTest::ensureSelfHostNative(compilers[0]);
-    ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
+    const auto selfHostGen2 = StriaTest::ensureSelfHostGen2(compilers[0]);
+    ASSERT_TRUE(selfHostGen2.has_value()) << selfHostGen2.error();
+    const auto selfHostNative = StriaTest::ensureSelfHostNative(compilers[0]);
+    ASSERT_TRUE(selfHostNative.has_value()) << selfHostNative.error();
 
     const auto gen2ArmPath = guard.path() / "gen2_arm64_freebsd";
-    const ProcResult rGen2Arm = runCommand({selfHost->gen2.string(), "build-native", srcPath.string(),
+    const ProcResult rGen2Arm = runCommand({selfHostGen2->gen2.string(), "build-native", srcPath.string(),
                                             "--target=aarch64-freebsd-elf", "-o", gen2ArmPath.string()});
     ASSERT_EQ(rGen2Arm.exitCode, 0) << rGen2Arm.stderrText;
     EXPECT_TRUE(rGen2Arm.stderrText.empty()) << rGen2Arm.stderrText;
@@ -2641,7 +2643,7 @@ fn main() -> i32 {
     EXPECT_EQ(gen2ArmBytes, armBytes) << "gen2 aarch64-freebsd-elf output must match bootstrap byte-for-byte";
 
     const auto natArmPath = guard.path() / "native_arm64_freebsd";
-    const ProcResult rNatArm = runCommand({selfHost->native.string(), "build-native", srcPath.string(),
+    const ProcResult rNatArm = runCommand({selfHostNative->native.string(), "build-native", srcPath.string(),
                                            "--target=aarch64-freebsd-elf", "-o", natArmPath.string()});
     ASSERT_EQ(rNatArm.exitCode, 0) << rNatArm.stderrText;
     EXPECT_TRUE(rNatArm.stderrText.empty()) << rNatArm.stderrText;
@@ -2653,7 +2655,7 @@ fn main() -> i32 {
 
     // Self-hosted x86_64-freebsd-elf must fail closed cleanly rather than emit a Linux binary.
     const auto gen2X64Bad = guard.path() / "gen2_x64_freebsd_unsup";
-    const ProcResult rGen2X64 = runCommand({selfHost->gen2.string(), "build-native", srcPath.string(),
+    const ProcResult rGen2X64 = runCommand({selfHostGen2->gen2.string(), "build-native", srcPath.string(),
                                             "--target=x86_64-freebsd-elf", "-o", gen2X64Bad.string()});
     EXPECT_NE(rGen2X64.exitCode, 0);
     EXPECT_NE(rGen2X64.stderrText.find("E_TARGET_UNSUPPORTED"), std::string::npos) << rGen2X64.stderrText;
@@ -2662,7 +2664,7 @@ fn main() -> i32 {
     // Self-hosted --emit-obj on aarch64-freebsd-elf must fail closed cleanly.
     const auto gen2ArmObjBad = guard.path() / "gen2_arm64_freebsd_bad.o";
     const ProcResult rGen2ArmObj =
-        runCommand({selfHost->gen2.string(), "build-native", srcPath.string(), "--target=aarch64-freebsd-elf",
+        runCommand({selfHostGen2->gen2.string(), "build-native", srcPath.string(), "--target=aarch64-freebsd-elf",
                     "--emit-obj", "-o", gen2ArmObjBad.string()});
     EXPECT_NE(rGen2ArmObj.exitCode, 0);
     EXPECT_NE(rGen2ArmObj.stderrText.find("E_TARGET_UNSUPPORTED"), std::string::npos) << rGen2ArmObj.stderrText;

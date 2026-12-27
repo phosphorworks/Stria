@@ -211,6 +211,68 @@ bool isExecutableFile(const std::filesystem::path& filePath)
     return ::access(filePath.c_str(), X_OK) == 0;
 }
 
+uint16_t readLe16(const std::string& bytes, size_t off)
+{
+    return static_cast<uint16_t>(static_cast<uint8_t>(bytes[off])
+                                 | (static_cast<uint16_t>(static_cast<uint8_t>(bytes[off + 1U])) << 8U));
+}
+
+uint32_t readLe32(const std::string& bytes, size_t off)
+{
+    return static_cast<uint32_t>(static_cast<uint8_t>(bytes[off]))
+        | (static_cast<uint32_t>(static_cast<uint8_t>(bytes[off + 1U])) << 8U)
+        | (static_cast<uint32_t>(static_cast<uint8_t>(bytes[off + 2U])) << 16U)
+        | (static_cast<uint32_t>(static_cast<uint8_t>(bytes[off + 3U])) << 24U);
+}
+
+uint64_t readLe64(const std::string& bytes, size_t off)
+{
+    uint64_t v = 0;
+    for (size_t i = 0; i < 8U; ++i) {
+        v |= static_cast<uint64_t>(static_cast<uint8_t>(bytes[off + i])) << (i * 8U);
+    }
+    return v;
+}
+
+bool isStaticElf64X8664(const std::filesystem::path& filePath)
+{
+    std::string bytes;
+    if (!StriaSelfHost::readFileBytes(filePath, bytes) || bytes.size() < 64U) {
+        return false;
+    }
+    // ELF64 little-endian ET_EXEC for x86-64.
+    if (static_cast<uint8_t>(bytes[0]) != 0x7FU || bytes[1] != 'E' || bytes[2] != 'L' || bytes[3] != 'F') {
+        return false;
+    }
+    if (static_cast<uint8_t>(bytes[4]) != 2U || static_cast<uint8_t>(bytes[5]) != 1U) {
+        return false;
+    }
+    const uint16_t eType = readLe16(bytes, 16U);
+    const uint16_t eMachine = readLe16(bytes, 18U);
+    const uint64_t ePhoff = readLe64(bytes, 32U);
+    const uint16_t ePhentsize = readLe16(bytes, 54U);
+    const uint16_t ePhnum = readLe16(bytes, 56U);
+    if (eType != 2U || eMachine != 62U || ePhoff == 0U || ePhentsize < 56U || ePhnum == 0U) {
+        return false;
+    }
+    const uint64_t phEnd = ePhoff + (static_cast<uint64_t>(ePhentsize) * static_cast<uint64_t>(ePhnum));
+    if (phEnd < ePhoff || phEnd > static_cast<uint64_t>(bytes.size())) {
+        return false;
+    }
+    bool sawLoad = false;
+    for (uint16_t i = 0; i < ePhnum; ++i) {
+        const size_t off = static_cast<size_t>(ePhoff + (static_cast<uint64_t>(i) * static_cast<uint64_t>(ePhentsize)));
+        const uint32_t pType = readLe32(bytes, off);
+        if (pType == 3U) { // PT_INTERP
+            return false;
+        }
+        if (pType == 1U) { // PT_LOAD
+            sawLoad = true;
+        }
+    }
+    return sawLoad;
+}
+
 std::string resolveExecutablePath(std::string_view exe)
 {
     if (exe.empty()) {
@@ -451,6 +513,68 @@ bool compileCachedSelfHostC(const std::filesystem::path& cPath, const std::strin
     return true;
 }
 
+bool canReuseBuiltSelfHost(const std::filesystem::path& sourceRoot)
+{
+#if defined(STRIA_SELFHOST_BIN_PATH) && defined(STRIA_SELFHOST_STAMP_PATH) && defined(STRIA_CMAKE_COMMAND)             \
+    && defined(STRIA_BOOTSTRAP_BIN_PATH)
+    const std::filesystem::path selfHostBin(STRIA_SELFHOST_BIN_PATH);
+    const std::filesystem::path stampPath(STRIA_SELFHOST_STAMP_PATH);
+    std::error_code ec;
+    if (!isExecutableFile(selfHostBin) || !std::filesystem::is_regular_file(stampPath, ec) || ec) {
+        return false;
+    }
+    if (!isStaticElf64X8664(selfHostBin)) {
+        return false;
+    }
+
+    std::string recordedStamp;
+    if (!StriaSelfHost::readFileBytes(stampPath, recordedStamp) || recordedStamp.empty()) {
+        return false;
+    }
+
+    std::string err;
+    std::vector<std::pair<std::string, std::filesystem::path>> compilerSources;
+    if (!collectSortedStriaFiles(sourceRoot / "compiler" / "src", sourceRoot, compilerSources, err)
+        || compilerSources.empty()) {
+        return false;
+    }
+    std::sort(compilerSources.begin(), compilerSources.end(), [](const auto& a, const auto& b) {
+        return a.second.generic_string() < b.second.generic_string();
+    });
+
+    std::vector<std::pair<std::string, std::filesystem::path>> stdSources;
+    if (!collectSortedStriaFiles(sourceRoot / "std", sourceRoot, stdSources, err) || stdSources.empty()) {
+        return false;
+    }
+    std::sort(stdSources.begin(), stdSources.end(), [](const auto& a, const auto& b) {
+        return a.second.generic_string() < b.second.generic_string();
+    });
+
+    std::vector<std::string> args;
+    args.reserve(6U + compilerSources.size() + stdSources.size());
+    args.emplace_back(STRIA_CMAKE_COMMAND);
+    args.emplace_back("-E");
+    args.emplace_back("sha256sum");
+    args.emplace_back(STRIA_BOOTSTRAP_BIN_PATH);
+    args.emplace_back((sourceRoot / "compiler" / "stria.toml").generic_string());
+    for (const auto& [rel, full] : compilerSources) {
+        (void)rel;
+        args.emplace_back(full.generic_string());
+    }
+    for (const auto& [rel, full] : stdSources) {
+        (void)rel;
+        args.emplace_back(full.generic_string());
+    }
+    args.emplace_back(selfHostBin.generic_string());
+
+    const StriaTest::ProcResult sumRes = StriaTest::runCommand(args);
+    return sumRes.exitCode == 0 && sumRes.stderrText.empty() && sumRes.stdoutText == recordedStamp;
+#else
+    (void)sourceRoot;
+    return false;
+#endif
+}
+
 std::expected<StriaTest::SelfHostBinaries, std::string> ensureSelfHostImpl(const std::string& requestedCc,
                                                                            bool needNative)
 {
@@ -502,7 +626,16 @@ std::expected<StriaTest::SelfHostBinaries, std::string> ensureSelfHostImpl(const
 
     const bool haveGen2 = isExecutableFile(gen1Path) && isExecutableFile(gen2Path);
     const bool haveNative = isExecutableFile(nativePath);
-    if (haveGen2 && (!needNative || haveNative)) {
+    if (needNative && haveNative) {
+        return StriaTest::SelfHostBinaries{
+            .cacheDir = cacheDir,
+            .stdDir = stdLink,
+            .gen1 = haveGen2 ? gen1Path : std::filesystem::path{},
+            .gen2 = haveGen2 ? gen2Path : std::filesystem::path{},
+            .native = nativePath,
+        };
+    }
+    if (!needNative && haveGen2) {
         return StriaTest::SelfHostBinaries{
             .cacheDir = cacheDir,
             .stdDir = stdLink,
@@ -510,6 +643,36 @@ std::expected<StriaTest::SelfHostBinaries, std::string> ensureSelfHostImpl(const
             .gen2 = gen2Path,
             .native = haveNative ? nativePath : std::filesystem::path{},
         };
+    }
+
+    if (needNative && !haveNative && canReuseBuiltSelfHost(sourceRoot)) {
+        const std::filesystem::path nativeTmp = cacheDir / ("stria_native.tmp." + makeUniqueTempTag());
+        std::filesystem::remove(nativeTmp, ec);
+        ec.clear();
+        TempFileGuard nativeTmpGuard(nativeTmp);
+        std::filesystem::copy_file(std::filesystem::path(STRIA_SELFHOST_BIN_PATH), nativeTmpGuard.path(),
+                                   std::filesystem::copy_options::overwrite_existing, ec);
+        if (!ec) {
+            std::filesystem::permissions(nativeTmpGuard.path(),
+                                         std::filesystem::perms::owner_read | std::filesystem::perms::owner_write
+                                             | std::filesystem::perms::owner_exec | std::filesystem::perms::group_read
+                                             | std::filesystem::perms::group_exec | std::filesystem::perms::others_read
+                                             | std::filesystem::perms::others_exec,
+                                         std::filesystem::perm_options::replace, ec);
+        }
+        if (!ec && isExecutableFile(nativeTmpGuard.path())) {
+            std::filesystem::rename(nativeTmpGuard.path(), nativePath, ec);
+            if (!ec && isExecutableFile(nativePath)) {
+                nativeTmpGuard.release();
+                return StriaTest::SelfHostBinaries{
+                    .cacheDir = cacheDir,
+                    .stdDir = stdLink,
+                    .gen1 = haveGen2 ? gen1Path : std::filesystem::path{},
+                    .gen2 = haveGen2 ? gen2Path : std::filesystem::path{},
+                    .native = nativePath,
+                };
+            }
+        }
     }
 
     const std::string tempTag = makeUniqueTempTag();

@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
 cmake_minimum_required(VERSION 3.25)
-project(stria VERSION 0.1.0 LANGUAGES CXX)
+project(stria VERSION 0.1.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -17,6 +17,7 @@ if(PROJECT_IS_TOP_LEVEL AND NOT CMAKE_CXX_COMPILER_LAUNCHER)
 endif()
 
 option(BUILD_TESTING "Build the test suite" OFF)
+option(STRIA_INSTALL_BOOTSTRAP "Install the C++ bootstrap seed compiler as stria-bootstrap" OFF)
 include(CTest)
 include(GNUInstallDirs)
 
@@ -60,10 +61,180 @@ set_source_files_properties(src/ModuleGraph.cpp PROPERTIES
 )
 target_link_libraries(stria_core PRIVATE stria_warnings)
 
-add_executable(stria src/main.cpp)
-target_link_libraries(stria PRIVATE stria_core stria_warnings)
-install(TARGETS stria RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
-install(DIRECTORY std DESTINATION ${CMAKE_INSTALL_DATADIR}/stria FILES_MATCHING PATTERN "*.stria")
+add_executable(stria-bootstrap src/main.cpp)
+target_link_libraries(stria-bootstrap PRIVATE stria_core stria_warnings)
+
+file(GLOB_RECURSE STRIA_SELFHOST_COMPILER_SOURCES CONFIGURE_DEPENDS
+    "${CMAKE_CURRENT_SOURCE_DIR}/compiler/src/*.stria"
+)
+list(SORT STRIA_SELFHOST_COMPILER_SOURCES)
+file(GLOB_RECURSE STRIA_SELFHOST_STD_SOURCES CONFIGURE_DEPENDS
+    "${CMAKE_CURRENT_SOURCE_DIR}/std/*.stria"
+)
+list(SORT STRIA_SELFHOST_STD_SOURCES)
+set(STRIA_SELFHOST_INPUTS
+    "${CMAKE_CURRENT_SOURCE_DIR}/compiler/stria.toml"
+    ${STRIA_SELFHOST_COMPILER_SOURCES}
+    ${STRIA_SELFHOST_STD_SOURCES}
+)
+
+set(STRIA_SELFHOST_BUILD_DIR "${CMAKE_CURRENT_BINARY_DIR}/selfhost_build")
+set(STRIA_SELFHOST_STAGE_COMPILER "${STRIA_SELFHOST_BUILD_DIR}/compiler")
+set(STRIA_SELFHOST_BIN "${CMAKE_CURRENT_BINARY_DIR}/stria${CMAKE_EXECUTABLE_SUFFIX}")
+set(STRIA_SELFHOST_STAMP "${STRIA_SELFHOST_BUILD_DIR}/stria.sha256")
+set(STRIA_SELFHOST_STAMP_SCRIPT "${CMAKE_CURRENT_BINARY_DIR}/write_selfhost_stamp.cmake")
+
+set(STRIA_SELFHOST_INPUTS_QUOTED "")
+foreach(_stria_in IN LISTS STRIA_SELFHOST_INPUTS)
+    string(APPEND STRIA_SELFHOST_INPUTS_QUOTED "    \"${_stria_in}\"\n")
+endforeach()
+
+file(CONFIGURE
+    OUTPUT "${STRIA_SELFHOST_STAMP_SCRIPT}"
+    CONTENT
+"# SPDX-FileCopyrightText: 2026 Phosphor Works Team
+# SPDX-License-Identifier: GPL-3.0-or-later
+if(STRIA_SET_EXEC)
+    file(CHMOD \"\${STRIA_SELFHOST_TMP}\"
+        PERMISSIONS
+            OWNER_READ OWNER_WRITE OWNER_EXECUTE
+            GROUP_READ GROUP_EXECUTE
+            WORLD_READ WORLD_EXECUTE
+    )
+endif()
+file(RENAME \"\${STRIA_SELFHOST_TMP}\" \"\${STRIA_SELFHOST_BIN}\")
+set(_files
+    \"\${STRIA_BOOTSTRAP_BIN}\"
+@STRIA_SELFHOST_INPUTS_QUOTED@    \"\${STRIA_SELFHOST_BIN}\"
+)
+set(_out \"\")
+foreach(_f IN LISTS _files)
+    file(SHA256 \"\${_f}\" _h)
+    string(APPEND _out \"\${_h}  \${_f}\\n\")
+endforeach()
+file(WRITE \"\${STRIA_SELFHOST_STAMP}.tmp\" \"\${_out}\")
+file(RENAME \"\${STRIA_SELFHOST_STAMP}.tmp\" \"\${STRIA_SELFHOST_STAMP}\")
+"
+    @ONLY
+)
+
+set(STRIA_SELFHOST_C_LINK_FLAGS "")
+if(NOT WIN32)
+    list(APPEND STRIA_SELFHOST_C_LINK_FLAGS -lm -pthread)
+endif()
+
+set(STRIA_SELFHOST_CC_CMD "${CMAKE_C_COMPILER}")
+if(CMAKE_C_COMPILER_ARG1)
+    set(_stria_cc_extra_args "${CMAKE_C_COMPILER_ARG1}")
+    separate_arguments(_stria_cc_extra_args)
+    list(APPEND STRIA_SELFHOST_CC_CMD ${_stria_cc_extra_args})
+endif()
+
+set(STRIA_HOST_RUN_PREFIX "")
+if(CMAKE_CROSSCOMPILING)
+    if(CMAKE_CROSSCOMPILING_EMULATOR)
+        set(STRIA_HOST_RUN_PREFIX ${CMAKE_CROSSCOMPILING_EMULATOR})
+    else()
+        message(FATAL_ERROR
+            "Cross-compiling Stria requires CMAKE_CROSSCOMPILING_EMULATOR to run stria-bootstrap on the build host.")
+    endif()
+endif()
+
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux"
+   AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$"
+   AND NOT CMAKE_CROSSCOMPILING)
+    add_custom_command(
+        OUTPUT "${STRIA_SELFHOST_BIN}" "${STRIA_SELFHOST_STAMP}"
+        COMMAND ${CMAKE_COMMAND} -E rm -rf "${STRIA_SELFHOST_BUILD_DIR}"
+        COMMAND ${CMAKE_COMMAND} -E make_directory "${STRIA_SELFHOST_STAGE_COMPILER}"
+        COMMAND ${CMAKE_COMMAND} -E copy
+            "${CMAKE_CURRENT_SOURCE_DIR}/compiler/stria.toml"
+            "${STRIA_SELFHOST_STAGE_COMPILER}/stria.toml"
+        COMMAND ${CMAKE_COMMAND} -E copy_directory
+            "${CMAKE_CURRENT_SOURCE_DIR}/compiler/src"
+            "${STRIA_SELFHOST_STAGE_COMPILER}/src"
+        COMMAND ${CMAKE_COMMAND} -E env
+            "STRIA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std"
+            $<TARGET_FILE:stria-bootstrap>
+            emit-c "${STRIA_SELFHOST_STAGE_COMPILER}"
+            -o "${STRIA_SELFHOST_BUILD_DIR}/gen1.c"
+        COMMAND ${STRIA_SELFHOST_CC_CMD} -std=c11 -O2
+            "${STRIA_SELFHOST_BUILD_DIR}/gen1.c"
+            -o "${STRIA_SELFHOST_BUILD_DIR}/stria_gen1"
+            ${STRIA_SELFHOST_C_LINK_FLAGS}
+        COMMAND ${CMAKE_COMMAND} -E env
+            "STRIA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std"
+            "PATH="
+            "${STRIA_SELFHOST_BUILD_DIR}/stria_gen1"
+            build-native "${STRIA_SELFHOST_STAGE_COMPILER}"
+            -o "${STRIA_SELFHOST_BUILD_DIR}/stria.tmp"
+        COMMAND ${CMAKE_COMMAND}
+            "-DSTRIA_BOOTSTRAP_BIN=$<TARGET_FILE:stria-bootstrap>"
+            "-DSTRIA_SELFHOST_TMP=${STRIA_SELFHOST_BUILD_DIR}/stria.tmp"
+            "-DSTRIA_SELFHOST_BIN=${STRIA_SELFHOST_BIN}"
+            "-DSTRIA_SELFHOST_STAMP=${STRIA_SELFHOST_STAMP}"
+            -DSTRIA_SET_EXEC=ON
+            -P "${STRIA_SELFHOST_STAMP_SCRIPT}"
+        DEPENDS stria-bootstrap "${STRIA_SELFHOST_STAMP_SCRIPT}" ${STRIA_SELFHOST_INPUTS}
+        COMMENT "Building self-hosted native stria compiler"
+        VERBATIM
+    )
+else()
+    add_custom_command(
+        OUTPUT "${STRIA_SELFHOST_BIN}" "${STRIA_SELFHOST_STAMP}"
+        COMMAND ${CMAKE_COMMAND} -E rm -rf "${STRIA_SELFHOST_BUILD_DIR}"
+        COMMAND ${CMAKE_COMMAND} -E make_directory "${STRIA_SELFHOST_STAGE_COMPILER}"
+        COMMAND ${CMAKE_COMMAND} -E copy
+            "${CMAKE_CURRENT_SOURCE_DIR}/compiler/stria.toml"
+            "${STRIA_SELFHOST_STAGE_COMPILER}/stria.toml"
+        COMMAND ${CMAKE_COMMAND} -E copy_directory
+            "${CMAKE_CURRENT_SOURCE_DIR}/compiler/src"
+            "${STRIA_SELFHOST_STAGE_COMPILER}/src"
+        COMMAND ${CMAKE_COMMAND} -E env
+            "STRIA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std"
+            ${STRIA_HOST_RUN_PREFIX}
+            $<TARGET_FILE:stria-bootstrap>
+            emit-c "${STRIA_SELFHOST_STAGE_COMPILER}"
+            -o "${STRIA_SELFHOST_BUILD_DIR}/gen1.c"
+        COMMAND ${STRIA_SELFHOST_CC_CMD} -std=c11 -O2
+            "${STRIA_SELFHOST_BUILD_DIR}/gen1.c"
+            -o "${STRIA_SELFHOST_BUILD_DIR}/stria_gen1${CMAKE_EXECUTABLE_SUFFIX}"
+            ${STRIA_SELFHOST_C_LINK_FLAGS}
+        COMMAND ${CMAKE_COMMAND} -E env
+            "STRIA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std"
+            ${STRIA_HOST_RUN_PREFIX}
+            "${STRIA_SELFHOST_BUILD_DIR}/stria_gen1${CMAKE_EXECUTABLE_SUFFIX}"
+            emit-c "${STRIA_SELFHOST_STAGE_COMPILER}"
+            -o "${STRIA_SELFHOST_BUILD_DIR}/gen2.c"
+        COMMAND ${STRIA_SELFHOST_CC_CMD} -std=c11 -O2
+            "${STRIA_SELFHOST_BUILD_DIR}/gen2.c"
+            -o "${STRIA_SELFHOST_BUILD_DIR}/stria.tmp${CMAKE_EXECUTABLE_SUFFIX}"
+            ${STRIA_SELFHOST_C_LINK_FLAGS}
+        COMMAND ${CMAKE_COMMAND}
+            "-DSTRIA_BOOTSTRAP_BIN=$<TARGET_FILE:stria-bootstrap>"
+            "-DSTRIA_SELFHOST_TMP=${STRIA_SELFHOST_BUILD_DIR}/stria.tmp${CMAKE_EXECUTABLE_SUFFIX}"
+            "-DSTRIA_SELFHOST_BIN=${STRIA_SELFHOST_BIN}"
+            "-DSTRIA_SELFHOST_STAMP=${STRIA_SELFHOST_STAMP}"
+            -DSTRIA_SET_EXEC=OFF
+            -P "${STRIA_SELFHOST_STAMP_SCRIPT}"
+        DEPENDS stria-bootstrap "${STRIA_SELFHOST_STAMP_SCRIPT}" ${STRIA_SELFHOST_INPUTS}
+        COMMENT "Building self-hosted stria compiler"
+        VERBATIM
+    )
+endif()
+
+add_custom_target(stria_selfhost ALL DEPENDS "${STRIA_SELFHOST_BIN}" "${STRIA_SELFHOST_STAMP}")
+
+install(PROGRAMS "${STRIA_SELFHOST_BIN}" DESTINATION ${CMAKE_INSTALL_BINDIR})
+if(STRIA_INSTALL_BOOTSTRAP)
+    install(TARGETS stria-bootstrap RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+endif()
+install(DIRECTORY std
+    DESTINATION ${CMAKE_INSTALL_DATADIR}/stria
+    FILES_MATCHING
+    PATTERN "*.stria"
+    PATTERN ".stria-cache" EXCLUDE
+)
 
 if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING)
     find_package(GTest REQUIRED)
@@ -93,6 +264,7 @@ if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING)
         tests/SelfHostSemaTest.cpp
         tests/SelfHostBootstrapTest.cpp
         tests/SelfHostCliWorkflowsTest.cpp
+        tests/SelfHostInstallTest.cpp
         tests/SelfHostToolingTest.cpp
         tests/NativeX86BackendTest.cpp
         tests/NativeTargetsTest.cpp
@@ -119,10 +291,15 @@ if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING)
     )
     target_compile_definitions(stria_tests PRIVATE
         STRIA_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
-        STRIA_BIN_PATH="$<TARGET_FILE:stria>"
+        STRIA_BUILD_DIR="${CMAKE_CURRENT_BINARY_DIR}"
+        STRIA_CMAKE_COMMAND="${CMAKE_COMMAND}"
+        STRIA_BIN_PATH="$<TARGET_FILE:stria-bootstrap>"
+        STRIA_BOOTSTRAP_BIN_PATH="$<TARGET_FILE:stria-bootstrap>"
+        STRIA_SELFHOST_BIN_PATH="${STRIA_SELFHOST_BIN}"
+        STRIA_SELFHOST_STAMP_PATH="${STRIA_SELFHOST_STAMP}"
         STRIA_TEST_CACHE_DIR="${CMAKE_CURRENT_BINARY_DIR}/test_selfhost_cache"
     )
     target_link_libraries(stria_tests PRIVATE stria_core stria_warnings GTest::gtest)
-    add_dependencies(stria_tests stria)
+    add_dependencies(stria_tests stria-bootstrap stria_selfhost)
     gtest_discover_tests(stria_tests)
 endif()
