@@ -4,6 +4,7 @@
 module query
 
 import ast
+import c_header
 import diag
 import intern
 import manifest
@@ -124,11 +125,7 @@ pub fn contains_substr(haystack: Str, needle: Str) -> bool {
 }
 
 pub fn is_safe_system_path(value: Str) -> bool {
-    let n = Slice.len(value)
-    if (n == 0usize) or (value[0usize] == '-') {
-        return false
-    }
-    (!manifest.has_unsafe_path_chars(value)) and (!manifest.has_traversal_segment(value))
+    c_header.is_safe_system_path(value)
 }
 
 pub fn is_safe_define_string(value: Str) -> bool {
@@ -3537,381 +3534,8 @@ pub fn query_ir(path: Str, fn_name: Str, module_filter: Str) -> QueryResult need
     QueryResult.{ ok: true, json: move json, human: move human }
 }
 
-// Pure-Stria C/C++ header indexer for `query c` and `query cpp`.
-struct HeaderParam {
-    name: String,
-    ty: String,
-    is_ref: bool,
-    is_const: bool,
-}
-
-struct HeaderFunc {
-    name: String,
-    owner: String,
-    is_ctor: bool,
-    is_dtor: bool,
-    is_const: bool,
-    is_deleted: bool,
-    is_static: bool,
-    is_noexcept: bool,
-    is_variadic: bool,
-    is_ref: bool,
-    return_type: String,
-    params: Vec[HeaderParam],
-}
-
-struct HeaderField {
-    name: String,
-    ty: String,
-    is_public: bool,
-    is_ref: bool,
-}
-
-struct HeaderRecord {
-    name: String,
-    kind: String,
-    is_union: bool,
-    is_opaque: bool,
-    trivially_copyable: bool,
-    standard_layout: bool,
-    fields: Vec[HeaderField],
-    ctors: Vec[HeaderFunc],
-    methods: Vec[HeaderFunc],
-}
-
-struct HeaderEnumVal {
-    name: String,
-    value: i64,
-}
-
-struct HeaderEnum {
-    name: String,
-    is_scoped: bool,
-    underlying_type: String,
-    values: Vec[HeaderEnumVal],
-}
-
-struct HeaderTypedef {
-    name: String,
-    target: String,
-}
-
-struct HeaderMacro {
-    name: String,
-    kind: u8, // 0=int, 1=uint, 2=string
-    int_val: i64,
-    uint_val: u64,
-    str_val: String,
-}
-
-struct HeaderRequest {
-    header_name: String,
-    include_dirs: Vec[String],
-}
-
-fn is_c_ident_start(c: u8) -> bool {
-    ((c >= 'a') and (c <= 'z')) or ((c >= 'A') and (c <= 'Z')) or (c == '_')
-}
-
-fn is_c_ident_cont(c: u8) -> bool {
-    is_c_ident_start(c) or ((c >= '0') and (c <= '9'))
-}
-
-fn strip_c_comments(text: Str) -> String needs Alloc {
-    let n = Slice.len(text)
-    var out = String.with_capacity(n)
-    var i: usize = 0usize
-    loop {
-        if i >= n { break }
-        let c = text[i]
-        if c == '"' {
-            String.push_str(inout out, "\"")
-            i = i + 1usize
-            loop {
-                if i >= n { break }
-                let ch = text[i]
-                String.push_str(inout out, Slice.sub(text, i, i + 1usize))
-                i = i + 1usize
-                if (ch == '\\') and (i < n) {
-                    String.push_str(inout out, Slice.sub(text, i, i + 1usize))
-                    i = i + 1usize
-                } else if ch == '"' {
-                    break
-                }
-            }
-            continue
-        }
-        if (c == '/') and ((i + 1usize) < n) and (text[i + 1usize] == '/') {
-            i = i + 2usize
-            loop {
-                if (i >= n) or (text[i] == '\n') { break }
-                i = i + 1usize
-            }
-            continue
-        }
-        if (c == '/') and ((i + 1usize) < n) and (text[i + 1usize] == '*') {
-            i = i + 2usize
-            loop {
-                if i >= n { break }
-                if (text[i] == '*') and ((i + 1usize) < n) and (text[i + 1usize] == '/') {
-                    i = i + 2usize
-                    break
-                }
-                if text[i] == '\n' {
-                    String.push_str(inout out, "\n")
-                }
-                i = i + 1usize
-            }
-            continue
-        }
-        String.push_str(inout out, Slice.sub(text, i, i + 1usize))
-        i = i + 1usize
-    }
-    out
-}
-
-fn unquote_simple_str(raw: Str) -> Option[String] needs Alloc {
-    let n = Slice.len(raw)
-    if (n < 2usize) or (raw[0usize] != '"') or (raw[n - 1usize] != '"') {
-        return Option.[String].None
-    }
-    var out = String.with_capacity(n)
-    var i: usize = 1usize
-    loop {
-        if (i + 1usize) >= n { break }
-        if (raw[i] == '\\') and ((i + 2usize) < n) {
-            i = i + 1usize
-            let ch = raw[i]
-            if ch == 'n' { String.push_str(inout out, "\n") }
-            else if ch == 't' { String.push_str(inout out, "\t") }
-            else if ch == 'r' { String.push_str(inout out, "\r") }
-            else { String.push_str(inout out, Slice.sub(raw, i, i + 1usize)) }
-        } else {
-            String.push_str(inout out, Slice.sub(raw, i, i + 1usize))
-        }
-        i = i + 1usize
-    }
-    Option.[String].Some(move out)
-}
-
-fn tokenize_c_decl(s: Str) -> Vec[String] needs Alloc {
-    var toks = Vec.[String].new()
-    let n = Slice.len(s)
-    var i: usize = 0usize
-    loop {
-        if i >= n { break }
-        let c = s[i]
-        if (c == ' ') or (c == '\t') or (c == '\r') or (c == '\n') {
-            i = i + 1usize
-            continue
-        }
-        if is_c_ident_start(c) {
-            let st = i
-            loop {
-                if (i >= n) or (!is_c_ident_cont(s[i])) { break }
-                i = i + 1usize
-            }
-            Vec.push(inout toks, String.from_str(Slice.sub(s, st, i)))
-            continue
-        }
-        if (c >= '0') and (c <= '9') {
-            let st = i
-            loop {
-                if (i >= n) or (!is_c_ident_cont(s[i])) { break }
-                i = i + 1usize
-            }
-            Vec.push(inout toks, String.from_str(Slice.sub(s, st, i)))
-            continue
-        }
-        if (c == '.') and ((i + 2usize) < n) and (s[i + 1usize] == '.') and (s[i + 2usize] == '.') {
-            Vec.push(inout toks, String.from_str("..."))
-            i = i + 3usize
-            continue
-        }
-        if (c == ':') and ((i + 1usize) < n) and (s[i + 1usize] == ':') {
-            Vec.push(inout toks, String.from_str("::"))
-            i = i + 2usize
-            continue
-        }
-        Vec.push(inout toks, String.from_str(Slice.sub(s, i, i + 1usize)))
-        i = i + 1usize
-    }
-    toks
-}
-
-fn map_c_type_tokens(in toks: Vec[String], start: usize, end: usize) -> (String, bool, bool) needs Alloc {
-    var is_const = false
-    var is_ref = false
-    var is_unsigned = false
-    var is_signed = false
-    var long_cnt: u32 = 0u32
-    var is_short = false
-    var ptr_depth: u32 = 0u32
-    var base = String.new()
-    var i = start
-    loop {
-        if i >= end { break }
-        let t = String.as_str(toks[i])
-        if (t == "const") or (t == "__const") {
-            is_const = true
-        } else if (t == "extern") or (t == "static") or (t == "inline") or (t == "struct") or (t == "enum") or (t == "union") or (t == "volatile") or (t == "restrict") {
-            // Skip qualifiers/storage specifiers.
-        } else if t == "*" {
-            ptr_depth = ptr_depth + 1u32
-        } else if t == "&" {
-            is_ref = true
-        } else if t == "unsigned" {
-            is_unsigned = true
-        } else if t == "signed" {
-            is_signed = true
-        } else if t == "long" {
-            long_cnt = long_cnt + 1u32
-        } else if t == "short" {
-            is_short = true
-        } else {
-            if !String.is_empty(base) {
-                String.push_str(inout base, " ")
-            }
-            String.push_str(inout base, t)
-        }
-        i = i + 1usize
-    }
-    let bs = String.as_str(base)
-    var norm = String.new()
-    if (bs == "void") or ((Slice.len(bs) == 0usize) and (!is_unsigned) and (!is_signed) and (!is_short) and (long_cnt == 0u32)) {
-        String.push_str(inout norm, "void")
-    } else if (bs == "bool") or (bs == "_Bool") {
-        String.push_str(inout norm, "bool")
-    } else if (bs == "int8_t") or ((bs == "char") and is_signed) {
-        String.push_str(inout norm, "i8")
-    } else if (bs == "uint8_t") or ((bs == "char") and is_unsigned) {
-        String.push_str(inout norm, "u8")
-    } else if bs == "char" {
-        String.push_str(inout norm, "i8")
-    } else if (bs == "int16_t") or (is_short and (!is_unsigned)) {
-        String.push_str(inout norm, "i16")
-    } else if (bs == "uint16_t") or (is_short and is_unsigned) {
-        String.push_str(inout norm, "u16")
-    } else if (bs == "int32_t") or (((bs == "int") or (Slice.len(bs) == 0usize)) and (long_cnt == 0u32) and (!is_unsigned)) {
-        String.push_str(inout norm, "i32")
-    } else if (bs == "uint32_t") or (((bs == "int") or (Slice.len(bs) == 0usize)) and (long_cnt == 0u32) and is_unsigned) {
-        String.push_str(inout norm, "u32")
-    } else if (bs == "int64_t") or ((long_cnt >= 1u32) and (!is_unsigned)) {
-        String.push_str(inout norm, "i64")
-    } else if (bs == "uint64_t") or ((long_cnt >= 1u32) and is_unsigned) {
-        String.push_str(inout norm, "u64")
-    } else if bs == "size_t" {
-        String.push_str(inout norm, "usize")
-    } else if (bs == "ssize_t") or (bs == "ptrdiff_t") {
-        String.push_str(inout norm, "isize")
-    } else if bs == "float" {
-        String.push_str(inout norm, "f32")
-    } else if bs == "double" {
-        String.push_str(inout norm, "f64")
-    } else {
-        String.push_str(inout norm, bs)
-    }
-
-    var out = String.new()
-    if is_const { String.push_str(inout out, "const ") }
-    String.push_str(inout out, String.as_str(norm))
-    for _ in 0u32..ptr_depth { String.push_str(inout out, "*") }
-    if is_ref { String.push_str(inout out, "&") }
-    (move out, is_const, is_ref)
-}
-
-fn parse_c_int_literal(s: Str) -> (bool, bool, i64, u64) {
-    let trimmed = manifest.trim(s)
-    let n = Slice.len(trimmed)
-    if n == 0usize { return (false, false, 0i64, 0u64) }
-    var i: usize = 0usize
-    var neg = false
-    if trimmed[0usize] == '-' {
-        neg = true
-        i = 1usize
-    } else if trimmed[0usize] == '+' {
-        i = 1usize
-    }
-    if i >= n { return (false, false, 0i64, 0u64) }
-    var base: u64 = 10u64
-    var any = false
-    if ((i + 2usize) <= n) and (trimmed[i] == '0') and ((trimmed[i + 1usize] == 'x') or (trimmed[i + 1usize] == 'X')) {
-        base = 16u64
-        i = i + 2usize
-    } else if ((i + 2usize) <= n) and (trimmed[i] == '0') and ((trimmed[i + 1usize] == 'b') or (trimmed[i + 1usize] == 'B')) {
-        base = 2u64
-        i = i + 2usize
-    } else if (trimmed[i] == '0') and ((i + 1usize) < n) and (trimmed[i + 1usize] >= '0') and (trimmed[i + 1usize] <= '9') {
-        base = 8u64
-        i = i + 1usize
-        any = true
-    }
-    var val: u64 = 0u64
-    var saw_u = false
-    loop {
-        if i >= n { break }
-        let c = trimmed[i]
-        var d: u64 = 99u64
-        if (c >= '0') and (c <= '9') {
-            d = u64.from(c - '0')
-        } else if (base == 16u64) and (c >= 'a') and (c <= 'f') {
-            d = 10u64 + u64.from(c - 'a')
-        } else if (base == 16u64) and (c >= 'A') and (c <= 'F') {
-            d = 10u64 + u64.from(c - 'A')
-        } else if (c == 'u') or (c == 'U') {
-            saw_u = true
-            i = i + 1usize
-            continue
-        } else if (c == 'l') or (c == 'L') {
-            i = i + 1usize
-            continue
-        } else {
-            return (false, false, 0i64, 0u64)
-        }
-        if d >= base { return (false, false, 0i64, 0u64) }
-        if val > ((U64_MAX - d) / base) { return (false, false, 0i64, 0u64) }
-        val = (val * base) + d
-        any = true
-        i = i + 1usize
-    }
-    if !any { return (false, false, 0i64, 0u64) }
-    if neg {
-        if val > 9223372036854775808u64 {
-            return (false, false, 0i64, 0u64)
-        }
-        let sv = 0i64 -% i64.trunc(val)
-        return (true, false, sv, 0u64)
-    }
-    if saw_u or (val > 9223372036854775807u64) {
-        return (true, true, 0i64, val)
-    }
-    (true, false, i64.trunc(val), val)
-}
-
-fn resolve_header_file(in req: HeaderRequest) -> Option[String] needs Alloc {
-    let hname = String.as_str(req.header_name)
-    if (Slice.len(hname) > 0usize) and (hname[0usize] == '/') and os.file_exists(hname) {
-        return Option.[String].Some(manifest.path_normalize(hname))
-    }
-    let dc = Vec.len(req.include_dirs)
-    for i in 0usize..dc {
-        let cand = manifest.path_join(String.as_str(req.include_dirs[i]), hname)
-        if os.file_exists(String.as_str(cand)) {
-            return Option.[String].Some(manifest.path_normalize(String.as_str(cand)))
-        }
-    }
-    let sys1 = manifest.path_join("/usr/include", hname)
-    if os.file_exists(String.as_str(sys1)) {
-        return Option.[String].Some(manifest.path_normalize(String.as_str(sys1)))
-    }
-    let sys2 = manifest.path_join("/usr/local/include", hname)
-    if os.file_exists(String.as_str(sys2)) {
-        return Option.[String].Some(manifest.path_normalize(String.as_str(sys2)))
-    }
-    Option.[String].None
-}
-
-fn append_c_func_json(inout out: String, in fn_info: HeaderFunc, is_method: bool) needs Alloc {
+// JSON formatter for parsed C/C++ header functions and methods.
+fn append_c_func_json(inout out: String, in fn_info: c_header.HeaderFunc, is_method: bool) needs Alloc {
     String.push_str(inout out, "{\"name\":")
     if fn_info.is_dtor {
         let dn = String.fmt("~{}", String.as_str(fn_info.name))
@@ -3938,9 +3562,9 @@ fn append_c_func_json(inout out: String, in fn_info: HeaderFunc, is_method: bool
     String.push_str(inout out, ",\"is_variadic\":")
     String.push_str(inout out, if fn_info.is_variadic { "true" } else { "false" })
     String.push_str(inout out, ",\"is_ref\":")
-    String.push_str(inout out, if fn_info.is_ref { "true" } else { "false" })
+    String.push_str(inout out, if fn_info.return_spec.is_ref { "true" } else { "false" })
     String.push_str(inout out, ",\"return_type\":")
-    diag.push_json_escaped(inout out, String.as_str(fn_info.return_type))
+    diag.push_json_escaped(inout out, String.as_str(fn_info.return_spec.display_type))
     String.push_str(inout out, ",\"params\":[")
     let pc = Vec.len(fn_info.params)
     for i in 0usize..pc {
@@ -3948,470 +3572,14 @@ fn append_c_func_json(inout out: String, in fn_info: HeaderFunc, is_method: bool
         String.push_str(inout out, "{\"name\":")
         diag.push_json_escaped(inout out, String.as_str(fn_info.params[i].name))
         String.push_str(inout out, ",\"type\":")
-        diag.push_json_escaped(inout out, String.as_str(fn_info.params[i].ty))
+        diag.push_json_escaped(inout out, String.as_str(fn_info.params[i].type_spec.display_type))
         String.push_str(inout out, ",\"is_ref\":")
-        String.push_str(inout out, if fn_info.params[i].is_ref { "true" } else { "false" })
+        String.push_str(inout out, if fn_info.params[i].type_spec.is_ref { "true" } else { "false" })
         String.push_str(inout out, ",\"is_const\":")
-        String.push_str(inout out, if fn_info.params[i].is_const { "true" } else { "false" })
+        String.push_str(inout out, if fn_info.params[i].type_spec.is_const { "true" } else { "false" })
         String.push_str(inout out, "}")
     }
     String.push_str(inout out, "]}")
-}
-
-fn is_direct_header_path(p: Str) -> bool {
-    if !os.file_exists(p) {
-        return false
-    }
-    let fname = manifest.path_filename(p)
-    if fname == "stria.toml" {
-        return false
-    }
-    !manifest.ends_with(fname, ".stria")
-}
-
-fn parse_c_header_contents(
-    header_text: Str,
-    inout records: Vec[HeaderRecord],
-    inout enums: Vec[HeaderEnum],
-    inout typedefs: Vec[HeaderTypedef],
-    inout funcs: Vec[HeaderFunc],
-    inout macros: Vec[HeaderMacro],
-) needs Alloc {
-    let clean = strip_c_comments(header_text)
-    let text = String.as_str(clean)
-    let n = Slice.len(text)
-
-    // 1. Collect simple object-like #define macros and strip preprocessor lines.
-    var no_pp = String.with_capacity(n)
-    var pos: usize = 0usize
-    loop {
-        if pos >= n { break }
-        let lstart = pos
-        var lend = pos
-        loop {
-            if (lend >= n) or (text[lend] == '\n') { break }
-            lend = lend + 1usize
-        }
-        pos = if lend >= n { n } else { lend + 1usize }
-        let line = manifest.trim(Slice.sub(text, lstart, lend))
-        if Slice.len(line) == 0usize { continue }
-        if line[0usize] == '#' {
-            if manifest.starts_with(line, "#define ") or manifest.starts_with(line, "#define\t") {
-                let rest = manifest.trim(Slice.sub(line, 8usize, Slice.len(line)))
-                let rn = Slice.len(rest)
-                var sp_idx: usize = 0usize
-                loop {
-                    if (sp_idx >= rn) or (rest[sp_idx] == ' ') or (rest[sp_idx] == '\t') or (rest[sp_idx] == '(') { break }
-                    sp_idx = sp_idx + 1usize
-                }
-                if (sp_idx > 0usize) and ((sp_idx >= rn) or (rest[sp_idx] != '(')) {
-                    let mname = Slice.sub(rest, 0usize, sp_idx)
-                    let mval = manifest.trim(Slice.sub(rest, sp_idx, rn))
-                    if Slice.len(mval) > 0usize {
-                        match unquote_simple_str(mval) {
-                            .Some(sv) => {
-                                Vec.push(inout macros, HeaderMacro.{ name: String.from_str(mname), kind: 2u8, int_val: 0i64, uint_val: 0u64, str_val: move sv })
-                            }
-                            .None => {
-                                let (ok_int, is_u, iv, uv) = parse_c_int_literal(mval)
-                                if ok_int {
-                                    Vec.push(inout macros, HeaderMacro.{ name: String.from_str(mname), kind: if is_u { 1u8 } else { 0u8 }, int_val: iv, uint_val: uv, str_val: String.new() })
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            continue
-        }
-        String.push_str(inout no_pp, line)
-        String.push_str(inout no_pp, "\n")
-    }
-
-    // 2. Split top-level declarations by ';' at brace depth 0 (unwrapping namespace/extern blocks).
-    parse_header_block(String.as_str(no_pp), 0u32, inout records, inout enums, inout typedefs, inout funcs)
-}
-
-fn parse_header_func_tokens(
-    in toks: Vec[String],
-    start: usize,
-    end: usize,
-    owner: Str,
-) -> Option[HeaderFunc] needs Alloc {
-    var lparen = end
-    var rparen = end
-    var pdepth: i32 = 0
-    for ti in start..end {
-        let tk = String.as_str(toks[ti])
-        if tk == "(" {
-            if pdepth == 0 { lparen = ti }
-            pdepth = pdepth + 1
-        } else if tk == ")" {
-            if pdepth > 0 { pdepth = pdepth - 1 }
-            if (pdepth == 0) and (lparen < end) {
-                rparen = ti
-                break
-            }
-        }
-    }
-    if (lparen <= start) or (lparen >= rparen) or (rparen >= end) {
-        return Option.[HeaderFunc].None
-    }
-    let fn_name = String.as_str(toks[lparen - 1usize])
-    if (Slice.len(fn_name) == 0usize) or (!is_c_ident_start(fn_name[0usize])) {
-        return Option.[HeaderFunc].None
-    }
-    let has_owner = Slice.len(owner) > 0usize
-    let is_dtor = has_owner and ((lparen >= (start + 2usize)) and (String.as_str(toks[lparen - 2usize]) == "~"))
-    let is_ctor = has_owner and (!is_dtor) and (fn_name == owner)
-    var is_static = false
-    let ret_end = if is_dtor { lparen - 2usize } else { lparen - 1usize }
-    for ti in start..ret_end {
-        if String.as_str(toks[ti]) == "static" { is_static = true }
-    }
-    var ret_ty = String.from_str("void")
-    var ret_ref = false
-    if (!is_ctor) and (!is_dtor) {
-        if ret_end <= start {
-            return Option.[HeaderFunc].None
-        }
-        let (rt, _, rr) = map_c_type_tokens(toks, start, ret_end)
-        ret_ty = move rt
-        ret_ref = rr
-    }
-    var params = Vec.[HeaderParam].new()
-    var is_variadic = false
-    let empty_void = ((rparen - lparen) == 1usize) or
-        (((rparen - lparen) == 2usize) and (String.as_str(toks[lparen + 1usize]) == "void"))
-    if !empty_void {
-        var pstart = lparen + 1usize
-        loop {
-            if pstart >= rparen { break }
-            var pend = pstart
-            loop {
-                if (pend >= rparen) or (String.as_str(toks[pend]) == ",") { break }
-                pend = pend + 1usize
-            }
-            if pend > pstart {
-                if String.as_str(toks[pstart]) == "..." {
-                    is_variadic = true
-                } else {
-                    let last_t = String.as_str(toks[pend - 1usize])
-                    let has_pname = (pend >= (pstart + 2usize)) and (last_t != "*") and (last_t != "&") and (last_t != "const")
-                    let ty_end = if has_pname { pend - 1usize } else { pend }
-                    let (pty, pconst, pref) = map_c_type_tokens(toks, pstart, ty_end)
-                    let pname = if has_pname { String.from_str(last_t) } else { String.new() }
-                    Vec.push(inout params, HeaderParam.{ name: move pname, ty: move pty, is_ref: pref, is_const: pconst })
-                }
-            }
-            pstart = pend + 1usize
-        }
-    }
-    var is_const = false
-    var is_noexcept = false
-    var is_deleted = false
-    for ti in (rparen + 1usize)..end {
-        let tk = String.as_str(toks[ti])
-        if tk == "const" { is_const = true }
-        else if tk == "noexcept" { is_noexcept = true }
-        else if tk == "delete" { is_deleted = true }
-    }
-    Option.[HeaderFunc].Some(HeaderFunc.{
-        name: String.from_str(fn_name),
-        owner: String.from_str(owner),
-        is_ctor: is_ctor,
-        is_dtor: is_dtor,
-        is_const: is_const,
-        is_deleted: is_deleted,
-        is_static: is_static,
-        is_noexcept: is_noexcept,
-        is_variadic: is_variadic,
-        is_ref: ret_ref,
-        return_type: move ret_ty,
-        params: move params,
-    })
-}
-
-fn parse_header_block(
-    body: Str,
-    depth: u32,
-    inout records: Vec[HeaderRecord],
-    inout enums: Vec[HeaderEnum],
-    inout typedefs: Vec[HeaderTypedef],
-    inout funcs: Vec[HeaderFunc],
-) needs Alloc {
-    if depth >= 8u32 { return }
-    let bn = Slice.len(body)
-    var stmt_start: usize = 0usize
-    var brace_depth: i32 = 0
-    var open_pos: usize = bn
-    var i: usize = 0usize
-    loop {
-        if i >= bn { break }
-        let ch = body[i]
-        if (ch == '"') or (ch == '\'') {
-            let quote = ch
-            i = i + 1usize
-            loop {
-                if i >= bn { break }
-                if (body[i] == '\\') and ((i + 1usize) < bn) {
-                    i = i + 2usize
-                    continue
-                }
-                if body[i] == quote {
-                    i = i + 1usize
-                    break
-                }
-                i = i + 1usize
-            }
-            continue
-        }
-        if ch == '{' {
-            if brace_depth == 0 { open_pos = i }
-            brace_depth = brace_depth + 1
-        } else if ch == '}' {
-            if brace_depth > 0 { brace_depth = brace_depth - 1 }
-            if (brace_depth == 0) and (open_pos < i) {
-                let head = manifest.trim(Slice.sub(body, stmt_start, open_pos))
-                if manifest.starts_with(head, "namespace ") or (head == "namespace") or manifest.starts_with(head, "extern ") {
-                    let inner = Slice.sub(body, open_pos + 1usize, i)
-                    parse_header_block(inner, depth + 1u32, inout records, inout enums, inout typedefs, inout funcs)
-                    stmt_start = i + 1usize
-                    open_pos = bn
-                } else if (!manifest.starts_with(head, "struct")) and (!manifest.starts_with(head, "union")) and
-                    (!manifest.starts_with(head, "class")) and (!manifest.starts_with(head, "enum")) and
-                    (!manifest.starts_with(head, "typedef")) and contains_substr(head, "(") {
-                    parse_one_header_decl(head, inout records, inout enums, inout typedefs, inout funcs)
-                    stmt_start = i + 1usize
-                    open_pos = bn
-                }
-            }
-        } else if (ch == ';') and (brace_depth == 0) {
-            let decl_str = manifest.trim(Slice.sub(body, stmt_start, i))
-            stmt_start = i + 1usize
-            open_pos = bn
-            parse_one_header_decl(decl_str, inout records, inout enums, inout typedefs, inout funcs)
-        }
-        i = i + 1usize
-    }
-}
-
-fn parse_one_header_decl(
-    decl_str: Str,
-    inout records: Vec[HeaderRecord],
-    inout enums: Vec[HeaderEnum],
-    inout typedefs: Vec[HeaderTypedef],
-    inout funcs: Vec[HeaderFunc],
-) needs Alloc {
-    let toks = tokenize_c_decl(decl_str)
-    let tn = Vec.len(toks)
-    if tn < 2usize { return }
-    let t0 = String.as_str(toks[0usize])
-
-    // Find top-level '{' and matching '}' if present.
-    var lbrace = tn
-    var rbrace = tn
-    var depth: i32 = 0
-    for ti in 0usize..tn {
-        let tk = String.as_str(toks[ti])
-        if tk == "{" {
-            if depth == 0 { lbrace = ti }
-            depth = depth + 1
-        } else if tk == "}" {
-            if depth > 0 { depth = depth - 1 }
-            if depth == 0 { rbrace = ti }
-        }
-    }
-
-    let is_typedef = t0 == "typedef"
-    let head_idx = if is_typedef { 1usize } else { 0usize }
-    if head_idx >= tn { return }
-    let head = String.as_str(toks[head_idx])
-
-    if (head == "struct") or (head == "union") or (head == "class") {
-        let is_union = head == "union"
-        let is_class = head == "class"
-        var rec_name = String.new()
-        if (rbrace < tn) and ((rbrace + 1usize) < tn) and is_typedef {
-            rec_name = String.from_str(String.as_str(toks[rbrace + 1usize]))
-        } else if (head_idx + 1usize) < lbrace {
-            rec_name = String.from_str(String.as_str(toks[head_idx + 1usize]))
-        } else if is_typedef and (tn >= 3usize) {
-            rec_name = String.from_str(String.as_str(toks[tn - 1usize]))
-        }
-        if String.is_empty(rec_name) { return }
-        let is_opaque = lbrace == tn
-        var fields = Vec.[HeaderField].new()
-        var ctors = Vec.[HeaderFunc].new()
-        var methods = Vec.[HeaderFunc].new()
-        var is_pub = !is_class
-        if (!is_opaque) and (lbrace < rbrace) {
-            var cur = lbrace + 1usize
-            loop {
-                if cur >= rbrace { break }
-                if (String.as_str(toks[cur]) == "public") and ((cur + 1usize) < rbrace) and (String.as_str(toks[cur + 1usize]) == ":") {
-                    is_pub = true
-                    cur = cur + 2usize
-                    continue
-                }
-                if ((String.as_str(toks[cur]) == "private") or (String.as_str(toks[cur]) == "protected")) and
-                    ((cur + 1usize) < rbrace) and (String.as_str(toks[cur + 1usize]) == ":") {
-                    is_pub = false
-                    cur = cur + 2usize
-                    continue
-                }
-                var end_tok = cur
-                var sig_end = cur
-                var has_lp = false
-                var bdepth: i32 = 0
-                var saw_body = false
-                loop {
-                    if end_tok >= rbrace { break }
-                    let tk = String.as_str(toks[end_tok])
-                    if tk == "(" {
-                        if bdepth == 0 { has_lp = true }
-                    } else if tk == "{" {
-                        if bdepth == 0 {
-                            sig_end = end_tok
-                            saw_body = true
-                        }
-                        bdepth = bdepth + 1
-                    } else if tk == "}" {
-                        if bdepth > 0 { bdepth = bdepth - 1 }
-                        if (bdepth == 0) and saw_body {
-                            end_tok = end_tok + 1usize
-                            break
-                        }
-                    } else if (tk == ";") and (bdepth == 0) {
-                        sig_end = end_tok
-                        end_tok = end_tok + 1usize
-                        break
-                    }
-                    end_tok = end_tok + 1usize
-                }
-                if has_lp {
-                    let mend = if saw_body or (sig_end > cur) { sig_end } else { end_tok }
-                    match parse_header_func_tokens(toks, cur, mend, String.as_str(rec_name)) {
-                        .Some(mf) => {
-                            if mf.is_ctor {
-                                Vec.push(inout ctors, move mf)
-                            } else {
-                                Vec.push(inout methods, move mf)
-                            }
-                        }
-                        .None => {}
-                    }
-                } else if (!saw_body) and (sig_end >= (cur + 2usize)) {
-                    var name_idx = sig_end - 1usize
-                    if (String.as_str(toks[name_idx]) == "]") and (name_idx >= (cur + 3usize)) {
-                        // Parse simple fixed-size array field `T name[N];`.
-                        var lb = name_idx
-                        loop {
-                            if (lb <= cur) or (String.as_str(toks[lb]) == "[") { break }
-                            lb = lb - 1usize
-                        }
-                        if lb > cur { name_idx = lb - 1usize }
-                    }
-                    if name_idx > cur {
-                        let fname = String.as_str(toks[name_idx])
-                        let (ft, _, fref) = map_c_type_tokens(toks, cur, name_idx)
-                        Vec.push(inout fields, HeaderField.{ name: String.from_str(fname), ty: move ft, is_public: is_pub, is_ref: fref })
-                    }
-                }
-                cur = if end_tok > cur { end_tok } else { rbrace }
-            }
-        }
-        Vec.push(
-            inout records,
-            HeaderRecord.{
-                name: move rec_name,
-                kind: String.from_str(head),
-                is_union: is_union,
-                is_opaque: is_opaque,
-                trivially_copyable: !is_opaque,
-                standard_layout: !is_opaque,
-                fields: move fields,
-                ctors: move ctors,
-                methods: move methods,
-            },
-        )
-        return
-    }
-
-    if (head == "enum") and (lbrace < rbrace) and (rbrace < tn) {
-        var idx = head_idx + 1usize
-        var is_scoped = false
-        if (idx < lbrace) and ((String.as_str(toks[idx]) == "class") or (String.as_str(toks[idx]) == "struct")) {
-            is_scoped = true
-            idx = idx + 1usize
-        }
-        var ename = String.new()
-        var underlying = String.new()
-        var colon_idx = lbrace
-        for ci in idx..lbrace {
-            if String.as_str(toks[ci]) == ":" {
-                colon_idx = ci
-                break
-            }
-        }
-        if (colon_idx < lbrace) and ((colon_idx + 1usize) < lbrace) {
-            let (ut, _, _) = map_c_type_tokens(toks, colon_idx + 1usize, lbrace)
-            underlying = move ut
-        }
-        if (rbrace + 1usize) < tn {
-            ename = String.from_str(String.as_str(toks[rbrace + 1usize]))
-        } else if idx < colon_idx {
-            ename = String.from_str(String.as_str(toks[idx]))
-        }
-        if String.is_empty(ename) { return }
-        var vals = Vec.[HeaderEnumVal].new()
-        var next_val: i64 = 0i64
-        var cur = lbrace + 1usize
-        loop {
-            if cur >= rbrace { break }
-            var comma = cur
-            loop {
-                if (comma >= rbrace) or (String.as_str(toks[comma]) == ",") { break }
-                comma = comma + 1usize
-            }
-            if comma > cur {
-                let vname = String.as_str(toks[cur])
-                var v = next_val
-                if ((cur + 2usize) < comma) and (String.as_str(toks[cur + 1usize]) == "=") {
-                    let t_rhs = String.as_str(toks[cur + 2usize])
-                    var lit_str = String.new()
-                    if ((t_rhs == "-") or (t_rhs == "+")) and ((cur + 3usize) < comma) {
-                        String.push_str(inout lit_str, t_rhs)
-                        String.push_str(inout lit_str, String.as_str(toks[cur + 3usize]))
-                    } else {
-                        String.push_str(inout lit_str, t_rhs)
-                    }
-                    let (ok_i, _, iv, uv) = parse_c_int_literal(String.as_str(lit_str))
-                    if ok_i {
-                        v = if iv != 0i64 { iv } else { i64.trunc(uv) }
-                    }
-                }
-                Vec.push(inout vals, HeaderEnumVal.{ name: String.from_str(vname), value: v })
-                next_val = v + 1i64
-            }
-            cur = if comma < rbrace { comma + 1usize } else { rbrace }
-        }
-        Vec.push(inout enums, HeaderEnum.{ name: move ename, is_scoped: is_scoped, underlying_type: move underlying, values: move vals })
-        return
-    }
-
-    if is_typedef and (lbrace == tn) and (tn >= 3usize) {
-        let td_name = String.as_str(toks[tn - 1usize])
-        let (tgt, _, _) = map_c_type_tokens(toks, 1usize, tn - 1usize)
-        Vec.push(inout typedefs, HeaderTypedef.{ name: String.from_str(td_name), target: move tgt })
-        return
-    }
-
-    // Function prototype.
-    match parse_header_func_tokens(toks, 0usize, tn, "") {
-        .Some(f) => { Vec.push(inout funcs, move f) }
-        .None => {}
-    }
 }
 
 fn contains_str_vec(in v: Vec[String], needle: Str) -> bool {
@@ -4420,6 +3588,38 @@ fn contains_str_vec(in v: Vec[String], needle: Str) -> bool {
         if String.as_str(v[i]) == needle { return true }
     }
     false
+}
+
+fn push_manifest_header_request(
+    hname: Str,
+    in entry_dirs: Vec[String],
+    pkg_root: Str,
+    in extra_dirs: Vec[String],
+    inout seen_headers: Vec[String],
+    inout requests: Vec[c_header.HeaderRequest],
+) needs Alloc {
+    if contains_str_vec(seen_headers, hname) {
+        return
+    }
+    Vec.push(inout seen_headers, String.from_str(hname))
+    var dirs = Vec.[String].new()
+    let hdc = Vec.len(entry_dirs)
+    for j in 0usize..hdc {
+        let d = String.as_str(entry_dirs[j])
+        if manifest.is_safe_relative_path(d) {
+            Vec.push(inout dirs, manifest.path_join(pkg_root, d))
+        }
+    }
+    let inc_cnt = Vec.len(extra_dirs)
+    for j in 0usize..inc_cnt {
+        let d = String.as_str(extra_dirs[j])
+        if (Slice.len(d) > 0usize) and (d[0usize] == '/') {
+            Vec.push(inout dirs, String.from_str(d))
+        } else {
+            Vec.push(inout dirs, manifest.path_join(pkg_root, d))
+        }
+    }
+    Vec.push(inout requests, c_header.HeaderRequest.{ header_name: String.from_str(hname), include_dirs: move dirs })
 }
 
 pub fn query_header(
@@ -4457,8 +3657,8 @@ pub fn query_header(
         }
     }
 
-    var requests = Vec.[HeaderRequest].new()
-    if is_direct_header_path(path) {
+    var requests = Vec.[c_header.HeaderRequest].new()
+    if c_header.is_direct_header_path(path) {
         let resolved = manifest.path_abs(path)
         let parent = manifest.path_parent(String.as_str(resolved))
         var dirs = Vec.[String].new()
@@ -4476,7 +3676,7 @@ pub fn query_header(
                 }
             }
         }
-        Vec.push(inout requests, HeaderRequest.{ header_name: String.from_str(manifest.path_filename(String.as_str(resolved))), include_dirs: move dirs })
+        Vec.push(inout requests, c_header.HeaderRequest.{ header_name: String.from_str(manifest.path_filename(String.as_str(resolved))), include_dirs: move dirs })
     } else {
         var sm = source.new()
         var strings = intern.new()
@@ -4498,52 +3698,26 @@ pub fn query_header(
             if !is_cpp {
                 let hc = Vec.len(prog.manifest_data.c_headers)
                 for i in 0usize..hc {
-                    let hname = String.as_str(prog.manifest_data.c_headers[i].header)
-                    if !contains_str_vec(seen_headers, hname) {
-                        Vec.push(inout seen_headers, String.from_str(hname))
-                        var dirs = Vec.[String].new()
-                        let hdc = Vec.len(prog.manifest_data.c_headers[i].include_dirs)
-                        for j in 0usize..hdc {
-                            let d = String.as_str(prog.manifest_data.c_headers[i].include_dirs[j])
-                            if manifest.is_safe_relative_path(d) {
-                                Vec.push(inout dirs, manifest.path_join(pkg_root, d))
-                            }
-                        }
-                        for j in 0usize..inc_cnt {
-                            let d = String.as_str(include_dirs[j])
-                            if (Slice.len(d) > 0usize) and (d[0usize] == '/') {
-                                Vec.push(inout dirs, String.from_str(d))
-                            } else {
-                                Vec.push(inout dirs, manifest.path_join(pkg_root, d))
-                            }
-                        }
-                        Vec.push(inout requests, HeaderRequest.{ header_name: String.from_str(hname), include_dirs: move dirs })
-                    }
+                    push_manifest_header_request(
+                        String.as_str(prog.manifest_data.c_headers[i].header),
+                        prog.manifest_data.c_headers[i].include_dirs,
+                        pkg_root,
+                        include_dirs,
+                        inout seen_headers,
+                        inout requests,
+                    )
                 }
             } else {
                 let hc = Vec.len(prog.manifest_data.cpp_headers)
                 for i in 0usize..hc {
-                    let hname = String.as_str(prog.manifest_data.cpp_headers[i].header)
-                    if !contains_str_vec(seen_headers, hname) {
-                        Vec.push(inout seen_headers, String.from_str(hname))
-                        var dirs = Vec.[String].new()
-                        let hdc = Vec.len(prog.manifest_data.cpp_headers[i].include_dirs)
-                        for j in 0usize..hdc {
-                            let d = String.as_str(prog.manifest_data.cpp_headers[i].include_dirs[j])
-                            if manifest.is_safe_relative_path(d) {
-                                Vec.push(inout dirs, manifest.path_join(pkg_root, d))
-                            }
-                        }
-                        for j in 0usize..inc_cnt {
-                            let d = String.as_str(include_dirs[j])
-                            if (Slice.len(d) > 0usize) and (d[0usize] == '/') {
-                                Vec.push(inout dirs, String.from_str(d))
-                            } else {
-                                Vec.push(inout dirs, manifest.path_join(pkg_root, d))
-                            }
-                        }
-                        Vec.push(inout requests, HeaderRequest.{ header_name: String.from_str(hname), include_dirs: move dirs })
-                    }
+                    push_manifest_header_request(
+                        String.as_str(prog.manifest_data.cpp_headers[i].header),
+                        prog.manifest_data.cpp_headers[i].include_dirs,
+                        pkg_root,
+                        include_dirs,
+                        inout seen_headers,
+                        inout requests,
+                    )
                 }
             }
         }
@@ -4565,7 +3739,7 @@ pub fn query_header(
                 }
                 let sym = pool.names[usize.from(decl)]
                 if sym == intern.INVALID_SYM { continue }
-                match unquote_simple_str(intern.get(strings, sym)) {
+                match c_header.unquote_c_string(intern.get(strings, sym)) {
                     .Some(hname_s) => {
                         let hname = String.as_str(hname_s)
                         if (Slice.len(hname) > 0usize) and (!contains_str_vec(seen_headers, hname)) {
@@ -4580,7 +3754,7 @@ pub fn query_header(
                             for j in 0usize..inc_cnt {
                                 Vec.push(inout dirs, String.from_str(String.as_str(include_dirs[j])))
                             }
-                            Vec.push(inout requests, HeaderRequest.{ header_name: String.from_str(hname), include_dirs: move dirs })
+                            Vec.push(inout requests, c_header.HeaderRequest.{ header_name: String.from_str(hname), include_dirs: move dirs })
                         }
                     }
                     .None => {}
@@ -4602,7 +3776,7 @@ pub fn query_header(
 
     let rc = Vec.len(requests)
     for hi in 0usize..rc {
-        let resolved_opt = resolve_header_file(requests[hi])
+        let resolved_opt = c_header.resolve_header_file(requests[hi])
         var resolved_path = String.new()
         match move resolved_opt {
             .Some(rp) => { resolved_path = move rp }
@@ -4621,12 +3795,7 @@ pub fn query_header(
             }
         }
 
-        var records = Vec.[HeaderRecord].new()
-        var enums = Vec.[HeaderEnum].new()
-        var typedefs = Vec.[HeaderTypedef].new()
-        var funcs = Vec.[HeaderFunc].new()
-        var macros = Vec.[HeaderMacro].new()
-        parse_c_header_contents(String.as_str(content), inout records, inout enums, inout typedefs, inout funcs, inout macros)
+        let parsed = c_header.parse_header(String.as_str(content))
 
         if hi > 0usize { String.push_str(inout json, ",") }
         String.push_str(inout json, "{\"header\":")
@@ -4640,14 +3809,14 @@ pub fn query_header(
 
         String.push_str(inout json, ",\"records\":[")
         var first_rec = true
-        let rec_cnt = Vec.len(records)
+        let rec_cnt = Vec.len(parsed.records)
         for ri in 0usize..rec_cnt {
-            var rec_matches = contains_substr(String.as_str(records[ri].name), filter)
-            let ctc = Vec.len(records[ri].ctors)
-            let mtc = Vec.len(records[ri].methods)
+            var rec_matches = contains_substr(String.as_str(parsed.records[ri].name), filter)
+            let ctc = Vec.len(parsed.records[ri].ctors)
+            let mtc = Vec.len(parsed.records[ri].methods)
             if !rec_matches {
                 for ci in 0usize..ctc {
-                    if contains_substr(String.as_str(records[ri].ctors[ci].name), filter) {
+                    if contains_substr(String.as_str(parsed.records[ri].ctors[ci].name), filter) {
                         rec_matches = true
                         break
                     }
@@ -4655,7 +3824,7 @@ pub fn query_header(
             }
             if !rec_matches {
                 for mi in 0usize..mtc {
-                    if contains_substr(String.as_str(records[ri].methods[mi].name), filter) {
+                    if contains_substr(String.as_str(parsed.records[ri].methods[mi].name), filter) {
                         rec_matches = true
                         break
                     }
@@ -4665,55 +3834,55 @@ pub fn query_header(
             if !first_rec { String.push_str(inout json, ",") }
             first_rec = false
             String.push_str(inout json, "{\"name\":")
-            diag.push_json_escaped(inout json, String.as_str(records[ri].name))
+            diag.push_json_escaped(inout json, String.as_str(parsed.records[ri].name))
             String.push_str(inout json, ",\"kind\":")
-            diag.push_json_escaped(inout json, String.as_str(records[ri].kind))
+            diag.push_json_escaped(inout json, String.as_str(parsed.records[ri].kind))
             String.push_str(inout json, ",\"is_union\":")
-            String.push_str(inout json, if records[ri].is_union { "true" } else { "false" })
+            String.push_str(inout json, if parsed.records[ri].is_union { "true" } else { "false" })
             String.push_str(inout json, ",\"is_opaque\":")
-            String.push_str(inout json, if records[ri].is_opaque { "true" } else { "false" })
+            String.push_str(inout json, if parsed.records[ri].is_opaque { "true" } else { "false" })
             String.push_str(inout json, ",\"trivially_copyable\":")
-            String.push_str(inout json, if records[ri].trivially_copyable { "true" } else { "false" })
+            String.push_str(inout json, if parsed.records[ri].trivially_copyable { "true" } else { "false" })
             String.push_str(inout json, ",\"standard_layout\":")
-            String.push_str(inout json, if records[ri].standard_layout { "true" } else { "false" })
+            String.push_str(inout json, if parsed.records[ri].standard_layout { "true" } else { "false" })
             String.push_str(inout json, ",\"fields\":[")
-            let fc = Vec.len(records[ri].fields)
+            let fc = Vec.len(parsed.records[ri].fields)
             for fi in 0usize..fc {
                 if fi > 0usize { String.push_str(inout json, ",") }
                 String.push_str(inout json, "{\"name\":")
-                diag.push_json_escaped(inout json, String.as_str(records[ri].fields[fi].name))
+                diag.push_json_escaped(inout json, String.as_str(parsed.records[ri].fields[fi].name))
                 String.push_str(inout json, ",\"type\":")
-                diag.push_json_escaped(inout json, String.as_str(records[ri].fields[fi].ty))
+                diag.push_json_escaped(inout json, String.as_str(parsed.records[ri].fields[fi].type_spec.display_type))
                 String.push_str(inout json, ",\"is_public\":")
-                String.push_str(inout json, if records[ri].fields[fi].is_public { "true" } else { "false" })
+                String.push_str(inout json, if parsed.records[ri].fields[fi].is_public { "true" } else { "false" })
                 String.push_str(inout json, ",\"is_ref\":")
-                String.push_str(inout json, if records[ri].fields[fi].is_ref { "true}" } else { "false}" })
+                String.push_str(inout json, if parsed.records[ri].fields[fi].type_spec.is_ref { "true}" } else { "false}" })
             }
             String.push_str(inout json, "],\"ctors\":[")
             for ci in 0usize..ctc {
                 if ci > 0usize { String.push_str(inout json, ",") }
-                append_c_func_json(inout json, records[ri].ctors[ci], true)
+                append_c_func_json(inout json, parsed.records[ri].ctors[ci], true)
             }
             String.push_str(inout json, "],\"methods\":[")
             for mi in 0usize..mtc {
                 if mi > 0usize { String.push_str(inout json, ",") }
-                append_c_func_json(inout json, records[ri].methods[mi], true)
+                append_c_func_json(inout json, parsed.records[ri].methods[mi], true)
             }
             String.push_str(inout json, "]}")
-            let rline = String.fmt("  {} {}\n", String.as_str(records[ri].kind), String.as_str(records[ri].name))
+            let rline = String.fmt("  {} {}\n", String.as_str(parsed.records[ri].kind), String.as_str(parsed.records[ri].name))
             String.push_str(inout human, String.as_str(rline))
         }
         String.push_str(inout json, "]")
 
         String.push_str(inout json, ",\"enums\":[")
         var first_enum = true
-        let ec = Vec.len(enums)
+        let ec = Vec.len(parsed.enums)
         for ei in 0usize..ec {
-            var matches = contains_substr(String.as_str(enums[ei].name), filter)
-            let vc = Vec.len(enums[ei].values)
+            var matches = contains_substr(String.as_str(parsed.enums[ei].name), filter)
+            let vc = Vec.len(parsed.enums[ei].values)
             if !matches {
                 for vi in 0usize..vc {
-                    if contains_substr(String.as_str(enums[ei].values[vi].name), filter) {
+                    if contains_substr(String.as_str(parsed.enums[ei].values[vi].name), filter) {
                         matches = true
                         break
                     }
@@ -4723,81 +3892,81 @@ pub fn query_header(
             if !first_enum { String.push_str(inout json, ",") }
             first_enum = false
             String.push_str(inout json, "{\"name\":")
-            diag.push_json_escaped(inout json, String.as_str(enums[ei].name))
+            diag.push_json_escaped(inout json, String.as_str(parsed.enums[ei].name))
             String.push_str(inout json, ",\"is_scoped\":")
-            String.push_str(inout json, if enums[ei].is_scoped { "true" } else { "false" })
-            if !String.is_empty(enums[ei].underlying_type) {
+            String.push_str(inout json, if parsed.enums[ei].is_scoped { "true" } else { "false" })
+            if !String.is_empty(parsed.enums[ei].underlying_type) {
                 String.push_str(inout json, ",\"underlying_type\":")
-                diag.push_json_escaped(inout json, String.as_str(enums[ei].underlying_type))
+                diag.push_json_escaped(inout json, String.as_str(parsed.enums[ei].underlying_type))
             }
             String.push_str(inout json, ",\"enumerators\":[")
             for vi in 0usize..vc {
                 if vi > 0usize { String.push_str(inout json, ",") }
                 String.push_str(inout json, "{\"name\":")
-                diag.push_json_escaped(inout json, String.as_str(enums[ei].values[vi].name))
+                diag.push_json_escaped(inout json, String.as_str(parsed.enums[ei].values[vi].name))
                 String.push_str(inout json, ",\"value\":")
-                push_i64_dec(inout json, enums[ei].values[vi].value)
+                push_i64_dec(inout json, parsed.enums[ei].values[vi].value)
                 String.push_str(inout json, "}")
             }
             String.push_str(inout json, "]}")
-            let eline = String.fmt("  enum {} ({} enumerators)\n", String.as_str(enums[ei].name), vc)
+            let eline = String.fmt("  enum {} ({} enumerators)\n", String.as_str(parsed.enums[ei].name), vc)
             String.push_str(inout human, String.as_str(eline))
         }
         String.push_str(inout json, "]")
 
         String.push_str(inout json, ",\"typedefs\":[")
         var first_td = true
-        let tdc = Vec.len(typedefs)
+        let tdc = Vec.len(parsed.typedefs)
         for ti in 0usize..tdc {
-            if !contains_substr(String.as_str(typedefs[ti].name), filter) { continue }
+            if !contains_substr(String.as_str(parsed.typedefs[ti].name), filter) { continue }
             if !first_td { String.push_str(inout json, ",") }
             first_td = false
             String.push_str(inout json, "{\"name\":")
-            diag.push_json_escaped(inout json, String.as_str(typedefs[ti].name))
+            diag.push_json_escaped(inout json, String.as_str(parsed.typedefs[ti].name))
             String.push_str(inout json, ",\"target\":")
-            diag.push_json_escaped(inout json, String.as_str(typedefs[ti].target))
+            diag.push_json_escaped(inout json, String.as_str(parsed.typedefs[ti].target))
             String.push_str(inout json, "}")
-            let tdline = String.fmt("  typedef {} = {}\n", String.as_str(typedefs[ti].name), String.as_str(typedefs[ti].target))
+            let tdline = String.fmt("  typedef {} = {}\n", String.as_str(parsed.typedefs[ti].name), String.as_str(parsed.typedefs[ti].target))
             String.push_str(inout human, String.as_str(tdline))
         }
         String.push_str(inout json, "]")
 
         String.push_str(inout json, ",\"functions\":[")
         var first_fn = true
-        let fnc = Vec.len(funcs)
+        let fnc = Vec.len(parsed.funcs)
         for fi in 0usize..fnc {
-            if !contains_substr(String.as_str(funcs[fi].name), filter) { continue }
+            if !contains_substr(String.as_str(parsed.funcs[fi].name), filter) { continue }
             if !first_fn { String.push_str(inout json, ",") }
             first_fn = false
-            append_c_func_json(inout json, funcs[fi], false)
-            let fl = String.fmt("  fn {}(...) -> {}\n", String.as_str(funcs[fi].name), String.as_str(funcs[fi].return_type))
+            append_c_func_json(inout json, parsed.funcs[fi], false)
+            let fl = String.fmt("  fn {}(...) -> {}\n", String.as_str(parsed.funcs[fi].name), String.as_str(parsed.funcs[fi].return_spec.display_type))
             String.push_str(inout human, String.as_str(fl))
         }
         String.push_str(inout json, "]")
 
         String.push_str(inout json, ",\"macros\":[")
         var first_m = true
-        let mc_cnt = Vec.len(macros)
+        let mc_cnt = Vec.len(parsed.macros)
         for mi in 0usize..mc_cnt {
-            if !contains_substr(String.as_str(macros[mi].name), filter) { continue }
+            if !contains_substr(String.as_str(parsed.macros[mi].name), filter) { continue }
             if !first_m { String.push_str(inout json, ",") }
             first_m = false
             String.push_str(inout json, "{\"name\":")
-            diag.push_json_escaped(inout json, String.as_str(macros[mi].name))
-            if macros[mi].kind == 0u8 {
+            diag.push_json_escaped(inout json, String.as_str(parsed.macros[mi].name))
+            if parsed.macros[mi].kind == c_header.MACRO_INT {
                 String.push_str(inout json, ",\"kind\":\"int\",\"value\":")
-                push_i64_dec(inout json, macros[mi].int_val)
-                let ml = String.fmt("  #define {} {}\n", String.as_str(macros[mi].name), macros[mi].int_val)
+                push_i64_dec(inout json, parsed.macros[mi].int_val)
+                let ml = String.fmt("  #define {} {}\n", String.as_str(parsed.macros[mi].name), parsed.macros[mi].int_val)
                 String.push_str(inout human, String.as_str(ml))
-            } else if macros[mi].kind == 1u8 {
+            } else if parsed.macros[mi].kind == c_header.MACRO_UINT {
                 String.push_str(inout json, ",\"kind\":\"uint\",\"value\":")
-                diag.push_u64_dec(inout json, macros[mi].uint_val)
-                let ml = String.fmt("  #define {} {}\n", String.as_str(macros[mi].name), macros[mi].uint_val)
+                diag.push_u64_dec(inout json, parsed.macros[mi].uint_val)
+                let ml = String.fmt("  #define {} {}\n", String.as_str(parsed.macros[mi].name), parsed.macros[mi].uint_val)
                 String.push_str(inout human, String.as_str(ml))
             } else {
                 String.push_str(inout json, ",\"kind\":\"string\",\"value\":")
-                diag.push_json_escaped(inout json, String.as_str(macros[mi].str_val))
-                let ml = String.fmt("  #define {} \"{}\"\n", String.as_str(macros[mi].name), String.as_str(macros[mi].str_val))
+                diag.push_json_escaped(inout json, String.as_str(parsed.macros[mi].str_val))
+                let ml = String.fmt("  #define {} \"{}\"\n", String.as_str(parsed.macros[mi].name), String.as_str(parsed.macros[mi].str_val))
                 String.push_str(inout human, String.as_str(ml))
             }
             String.push_str(inout json, "}")
@@ -5091,29 +4260,24 @@ test "query safety validators and checked formatting helpers" {
     assert(!is_safe_system_path("-I/tmp"))
     assert(!is_safe_system_path("../escape"))
     assert(!is_safe_system_path("foo\\bar"))
-    let (oct_ok, _, oct_i, _) = parse_c_int_literal("0755")
+    let (oct_ok, _, oct_i, _) = c_header.parse_c_int_literal("0755")
     assert(oct_ok and (oct_i == 493i64))
-    let (bad_oct, _, _, _) = parse_c_int_literal("08")
+    let (bad_oct, _, _, _) = c_header.parse_c_int_literal("08")
     assert(!bad_oct)
-    let (neg_ovf, _, _, _) = parse_c_int_literal("-9223372036854775809")
+    let (neg_ovf, _, _, _) = c_header.parse_c_int_literal("-9223372036854775809")
     assert(!neg_ovf)
-    let (neg_min_ok, _, neg_min_v, _) = parse_c_int_literal("-9223372036854775808")
+    let (neg_min_ok, _, neg_min_v, _) = c_header.parse_c_int_literal("-9223372036854775808")
     assert(neg_min_ok and (neg_min_v == (-9223372036854775807i64 - 1i64)))
 
-    var recs = Vec.[HeaderRecord].new()
-    var ens = Vec.[HeaderEnum].new()
-    var tds = Vec.[HeaderTypedef].new()
-    var fns = Vec.[HeaderFunc].new()
-    var macs = Vec.[HeaderMacro].new()
     let hdr_sample = "enum class Err : uint16_t { NEG = -1, ZERO = 0 };\nstruct Foo { Foo(int x); int get() const { return 1; } };\nstatic inline int helper(int v) { return v; }\n"
-    parse_c_header_contents(hdr_sample, inout recs, inout ens, inout tds, inout fns, inout macs)
-    assert(Vec.len(ens) == 1usize)
-    assert(String.as_str(ens[0usize].underlying_type) == "u16")
-    assert((Vec.len(ens[0usize].values) == 2usize) and (ens[0usize].values[0usize].value == -1i64))
-    assert(Vec.len(recs) == 1usize)
-    assert(Vec.len(recs[0usize].ctors) == 1usize)
-    assert((Vec.len(recs[0usize].methods) == 1usize) and (String.as_str(recs[0usize].methods[0usize].name) == "get"))
-    assert((Vec.len(fns) == 1usize) and (String.as_str(fns[0usize].name) == "helper"))
+    let parsed = c_header.parse_header(hdr_sample)
+    assert(Vec.len(parsed.enums) == 1usize)
+    assert(String.as_str(parsed.enums[0usize].underlying_type) == "u16")
+    assert((Vec.len(parsed.enums[0usize].values) == 2usize) and (parsed.enums[0usize].values[0usize].value == -1i64))
+    assert(Vec.len(parsed.records) == 1usize)
+    assert(Vec.len(parsed.records[0usize].ctors) == 1usize)
+    assert((Vec.len(parsed.records[0usize].methods) == 1usize) and (String.as_str(parsed.records[0usize].methods[0usize].name) == "get"))
+    assert((Vec.len(parsed.funcs) == 1usize) and (String.as_str(parsed.funcs[0usize].name) == "helper"))
 
     let hex_val = hex_u64_prefixed(0x0123456789abcdefu64)
     assert(String.as_str(hex_val) == "0x0123456789abcdef")
