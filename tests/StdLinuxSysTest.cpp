@@ -77,10 +77,8 @@ TEST(StdLinuxSysTest, NewStdLinuxSysModulesPassStriaTest)
         const char* filterSuffix;
     };
     const PortableCase portableCases[] = {
-        {"sys/timer_heap.stria", ""},
-        {"sys/dirs.stria", "portable"},
-        {"sys/cpu.stria", "portable"},
-        {"sys/term.stria", "portable"},
+        {"hash/xxhash.stria", ""},     {"sys/timer_heap.stria", ""},   {"sys/dirs.stria", "portable"},
+        {"sys/cpu.stria", "portable"}, {"sys/term.stria", "portable"},
     };
     for (const auto& tc : portableCases) {
         SCOPED_TRACE(tc.relPath);
@@ -477,9 +475,9 @@ TEST(StdLinuxSysTest, SelfHostGen2TypechecksAllNewStdLinuxSysModules)
     ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
 
     const char* modules[] = {
-        "os/linux.stria",     "os/posix.stria",       "os/signals.stria", "sys/epoll.stria",
-        "sys/io_uring.stria", "sys/timer_heap.stria", "sys/watch.stria",  "sys/mmap.stria",
-        "sys/flock.stria",    "sys/dirs.stria",       "sys/cpu.stria",    "sys/term.stria",
+        "hash/xxhash.stria", "net/unix.stria",     "os/linux.stria",       "os/posix.stria",  "os/signals.stria",
+        "sys/epoll.stria",   "sys/io_uring.stria", "sys/timer_heap.stria", "sys/watch.stria", "sys/mmap.stria",
+        "sys/flock.stria",   "sys/dirs.stria",     "sys/cpu.stria",        "sys/term.stria",
     };
     for (const char* mod : modules) {
         SCOPED_TRACE(mod);
@@ -821,6 +819,365 @@ fn main() {
         EXPECT_NE(trNat.stderrText.find("rt_sigaction(SIGUSR1"), std::string::npos) << trNat.stderrText;
         EXPECT_NE(trNat.stderrText.find("rt_sigaction(SIGWINCH"), std::string::npos) << trNat.stderrText;
     }
+}
+
+TEST(StdLinuxSysTest, PosixPtyScmRightsCloseRangeAndXxHashC11AndNative)
+{
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
+    const auto dir = StriaTest::makeUniqueTempDir("stria_pty_scm_xxhash");
+    ASSERT_FALSE(dir.empty());
+    const StriaTest::TempDirGuard guard(dir);
+
+    ASSERT_TRUE(StriaTest::writeTextFile(guard.path() / "stria.toml", R"(
+[package]
+name = "pty_scm_xxhash"
+version = "0.1.0"
+)"));
+
+    ASSERT_TRUE(StriaTest::writeTextFile(guard.path() / "src/main.stria", R"(
+module main
+
+import std/hash/xxhash as xxhash
+import std/net/unix as unix
+import std/os/linux as linux
+import std/sys/term as term
+
+@flat
+struct IoBuf {
+    bytes: [u8; 32],
+}
+
+@flat
+struct ChunkBuf {
+    bytes: [u8; 256],
+}
+
+fn contains_bytes(haystack: view [u8], needle: view [u8]) -> bool {
+    let hn = Slice.len(haystack)
+    let nn = Slice.len(needle)
+    if nn == 0usize {
+        return true
+    }
+    if nn > hn {
+        return false
+    }
+    let limit = (hn - nn) + 1usize
+    for i in 0usize..limit {
+        if Slice.sub(haystack, i, i + nn) == needle {
+            return true
+        }
+    }
+    false
+}
+
+fn make_sanity(n: usize) -> Vec[u8] needs Alloc {
+    var out = Vec.[u8].with_capacity(n)
+    for i in 0usize..n {
+        let v = (u64.from(i) *% 0x9E3779B1u64) >> 24u64
+        Vec.push(inout out, u8.trunc(v & 0xFFu64))
+    }
+    move out
+}
+
+fn main() needs Alloc {
+    // UnixStream.pair() + SCM_RIGHTS descriptor passing with FD_CLOEXEC check.
+    let (a0, b0) = unix.UnixStream.pair() catch |_| {
+        assert(false)
+        (unix.UnixStream.{ fd: -1 }, unix.UnixStream.{ fd: -1 })
+    }
+    var sa = a0
+    var sb = b0
+
+    let (p_rc, pr, pw) = linux.pipe2(linux.O_CLOEXEC)
+    assert(p_rc == 0)
+    let send_arr: [i32; 1] = [pw]
+    let sent = unix.UnixStream.send_fds(in sa, "pass", Slice.as_view(send_arr)) catch |_| {
+        assert(false)
+        0usize
+    }
+    assert(sent == 4usize)
+
+    var pbuf = IoBuf.{ ..zeroed }
+    var psub = Slice.sub(Slice.as_mut(inout pbuf.bytes), 0usize, 4usize)
+    var recv_fds = Vec.[i32].new()
+    let got = unix.UnixStream.recv_fds(in sb, inout psub, inout recv_fds) catch |_| {
+        assert(false)
+        0usize
+    }
+    assert(got == 4usize)
+    assert(Slice.sub(Slice.as_view(pbuf.bytes), 0usize, 4usize) == "pass")
+    assert(Vec.len(recv_fds) == 1usize)
+
+    let dup_pw = recv_fds[0usize]
+    assert((dup_pw >= 0) and (dup_pw != pw))
+    let fl = linux.fcntl_getfd(dup_pw)
+    assert((fl >= 0) and ((fl & linux.FD_CLOEXEC) != 0))
+    assert(linux.write(dup_pw, "pipe-fd") == 7i64)
+
+    var rbuf = IoBuf.{ ..zeroed }
+    let rn = linux.read(pr, Slice.sub(Slice.as_mut(inout rbuf.bytes), 0usize, 7usize))
+    assert(rn == 7i64)
+    assert(Slice.sub(Slice.as_view(rbuf.bytes), 0usize, 7usize) == "pipe-fd")
+
+    assert(linux.close(dup_pw) == 0)
+    assert(unix.UnixStream.close(inout sa) == 0)
+    assert(unix.UnixStream.close(inout sb) == 0)
+
+    // close_fds_from closes high duplicated descriptors while keeping low descriptors open.
+    let hi0 = linux.fcntl_dupfd_cloexec(pr, 230)
+    let hi1 = linux.fcntl_dupfd_cloexec(pw, 231)
+    assert((hi0 >= 230) and (hi1 >= 231))
+    let _ = (term.close_fds_from(230) catch |_| {
+        assert(false)
+    })
+    assert(linux.fcntl_getfd(hi0) == -linux.EBADF)
+    assert(linux.fcntl_getfd(hi1) == -linux.EBADF)
+    assert(linux.fcntl_getfd(pr) >= 0)
+    assert(linux.fcntl_getfd(pw) >= 0)
+    assert(linux.close(pr) == 0)
+    assert(linux.close(pw) == 0)
+
+    // Pty.open() + pixel WindowSize round-trip + IUTF8 + tcflush + packet mode + Pty.spawn lifecycle.
+    var pty_restricted = false
+    var pty = term.Pty.open() catch |e| {
+        if (e == linux.EPERM) or (e == linux.ENOENT) {
+            pty_restricted = true
+        } else {
+            assert(false)
+        }
+        term.Pty.{ master: -1, slave: -1 }
+    }
+    if !pty_restricted {
+        let want_ws = term.WindowSize.{ rows: 40u16, cols: 120u16, xpixel: 960u16, ypixel: 640u16 }
+        let _ = (term.set_window_size(pty.master, want_ws) catch |_| {
+            assert(false)
+        })
+        let got_ws = term.window_size(pty.master) catch |_| {
+            assert(false)
+            term.WindowSize.{ rows: 0u16, cols: 0u16, xpixel: 0u16, ypixel: 0u16 }
+        }
+        assert(
+            (got_ws.rows == 40u16) and
+            (got_ws.cols == 120u16) and
+            (got_ws.xpixel == 960u16) and
+            (got_ws.ypixel == 640u16),
+        )
+
+        let orig = term.Termios.get(pty.slave) catch |_| {
+            assert(false)
+            term.Termios.{ ..zeroed }
+        }
+        var raw = term.Termios.make_raw(orig)
+        raw.c_iflag = raw.c_iflag | term.IUTF8
+        let _ = (term.Termios.set(pty.slave, in raw) catch |_| {
+            assert(false)
+        })
+        let got_t = term.Termios.get(pty.slave) catch |_| {
+            assert(false)
+            term.Termios.{ ..zeroed }
+        }
+        assert((got_t.c_iflag & term.IUTF8) != 0u32)
+
+        assert(linux.write(pty.master, "m2s") == 3i64)
+        var sbuf = IoBuf.{ ..zeroed }
+        let sn = linux.read(pty.slave, Slice.sub(Slice.as_mut(inout sbuf.bytes), 0usize, 3usize))
+        assert(sn == 3i64)
+        assert(Slice.sub(Slice.as_view(sbuf.bytes), 0usize, 3usize) == "m2s")
+
+        assert(linux.write(pty.slave, "s2m") == 3i64)
+        var mbuf = IoBuf.{ ..zeroed }
+        let mn = linux.read(pty.master, Slice.sub(Slice.as_mut(inout mbuf.bytes), 0usize, 3usize))
+        assert(mn == 3i64)
+        assert(Slice.sub(Slice.as_view(mbuf.bytes), 0usize, 3usize) == "s2m")
+
+        let _ = (term.tcflush(pty.master, term.TCIOFLUSH) catch |_| {
+            assert(false)
+        })
+        let _ = (term.tcdrain(pty.master) catch |_| {
+            assert(false)
+        })
+        let _ = (term.set_packet_mode(pty.master, true) catch |_| {
+            assert(false)
+        })
+        assert(linux.write(pty.slave, "pk") == 2i64)
+        var pkbuf = IoBuf.{ ..zeroed }
+        var pks = Slice.sub(Slice.as_mut(inout pkbuf.bytes), 0usize, 3usize)
+        let pkn = term.Pty.read(in pty, inout pks) catch |_| {
+            assert(false)
+            0usize
+        }
+        assert((pkn == 3usize) and (pkbuf.bytes[0usize] == term.TIOCPKT_DATA))
+        assert(Slice.sub(Slice.as_view(pkbuf.bytes), 1usize, 3usize) == "pk")
+        let _ = (term.set_packet_mode(pty.master, false) catch |_| {
+            assert(false)
+        })
+
+        assert(term.Pty.close(inout pty) == 0)
+
+        // Verify O_CLOEXEC error pipe returns exact ENOENT for missing binary.
+        let missing_opts = term.PtySpawnOptions.new("/nonexistent_stria_e2e_pty_bin_000")
+        var got_enoent = false
+        let _ = (term.Pty.spawn(in missing_opts) catch |e| {
+            assert(e == linux.ENOENT)
+            got_enoent = true
+            term.PtyChild.{
+                pty: term.Pty.{ master: -1, slave: -1 },
+                pid: -1,
+                reaped: true,
+                status: term.PtyExitStatus.{ ..zeroed },
+            }
+        })
+        assert(got_enoent)
+
+        // Verify killpg rejects pgid <= 1.
+        assert(linux.killpg(1, 0) == -linux.EINVAL)
+
+        // Verify Pty.spawn executes /bin/sh with work_dir, clear_env, env, umask, nofile_limit, nonblock_master, and signal_group lifecycle.
+        var sh_opts = term.PtySpawnOptions.new("/bin/sh")
+        term.PtySpawnOptions.arg(inout sh_opts, "-c")
+        term.PtySpawnOptions.arg(
+            inout sh_opts,
+            "stty size; echo \"UMASK=$(umask) NOFILE=$(ulimit -n) PWD=$(pwd) TAG=$STRIA_E2E_TAG HOME=[$HOME]\"; echo hello; read _done",
+        )
+        term.PtySpawnOptions.clear_env(inout sh_opts)
+        term.PtySpawnOptions.env(inout sh_opts, "PATH", "/usr/bin:/bin")
+        term.PtySpawnOptions.env(inout sh_opts, "STRIA_E2E_TAG", "v99")
+        term.PtySpawnOptions.work_dir(inout sh_opts, "/tmp")
+        term.PtySpawnOptions.window_size(
+            inout sh_opts,
+            term.WindowSize.{ rows: 35u16, cols: 100u16, xpixel: 700u16, ypixel: 500u16 },
+        )
+        term.PtySpawnOptions.umask(inout sh_opts, 63u32)
+        term.PtySpawnOptions.nofile_limit(inout sh_opts, 512u64)
+        term.PtySpawnOptions.nonblock_master(inout sh_opts, true)
+        var child = term.Pty.spawn(in sh_opts) catch |_| {
+            assert(false)
+            term.PtyChild.{
+                pty: term.Pty.{ master: -1, slave: -1 },
+                pid: -1,
+                reaped: true,
+                status: term.PtyExitStatus.{ ..zeroed },
+            }
+        }
+        assert((linux.fcntl_getfl(child.pty.master) & linux.O_NONBLOCK) != 0)
+        var out = Vec.[u8].new()
+        var chunk = ChunkBuf.{ ..zeroed }
+        var saw_hello = false
+        loop {
+            var cm = Slice.as_mut(inout chunk.bytes)
+            var got_eagain = false
+            let nr = term.PtyChild.read(in child, inout cm) catch |e| {
+                if e == linux.EAGAIN {
+                    got_eagain = true
+                } else {
+                    assert(false)
+                }
+                0usize
+            }
+            if got_eagain {
+                let _ = linux.poll2(child.pty.master, linux.POLLIN, -1, 0, 1000)
+                continue
+            }
+            if nr == 0usize {
+                break
+            }
+            Vec.extend_from_slice(inout out, Slice.sub(Slice.as_view(chunk.bytes), 0usize, nr))
+            if !saw_hello and contains_bytes(Vec.as_slice(out), "hello") {
+                saw_hello = true
+                let fg = term.tcgetpgrp(child.pty.master) catch |_| {
+                    assert(false)
+                    -1
+                }
+                assert(fg == child.pid)
+                let _ = (term.PtyChild.signal_group(in child, 0) catch |_| {
+                    assert(false)
+                })
+                let tw = term.PtyChild.try_wait(inout child) catch |_| {
+                    assert(false)
+                    Option.[term.PtyExitStatus].None
+                }
+                match tw {
+                    .Some(_) => assert(false),
+                    .None => {},
+                }
+                let _ = (term.PtyChild.write_all(in child, "\n") catch |_| {
+                    assert(false)
+                })
+            }
+        }
+        assert(saw_hello)
+        let out_v = Vec.as_slice(out)
+        assert(contains_bytes(out_v, "35 100"))
+        assert(contains_bytes(out_v, "UMASK=0077 NOFILE=512 PWD=/tmp TAG=v99 HOME=[]"))
+        let st = term.PtyChild.wait(inout child) catch |_| {
+            assert(false)
+            term.PtyExitStatus.{ ..zeroed }
+        }
+        assert(st.exited and (st.code == 0))
+        var reaped_esrch = false
+        let _ = (term.PtyChild.signal_group(in child, 0) catch |e| {
+            assert(e == linux.ESRCH)
+            reaped_esrch = true
+        })
+        assert(reaped_esrch)
+        assert(term.PtyChild.close(inout child) == 0)
+    }
+
+    // std/hash/xxhash exact reference vectors across XXH64 and XXH3_64bits.
+    let seed: u64 = 0x9E3779B185EBCA8Du64
+    let full = make_sanity(2240usize)
+    let fv = Vec.as_slice(full)
+
+    assert(xxhash.xxh64("", 0u64) == 0xEF46DB3751D8E999u64)
+    assert(xxhash.xxh64(Slice.sub(fv, 0usize, 2240usize), 0u64) == 0x6B4AA7E90F1D0FD3u64)
+    assert(xxhash.xxh64(Slice.sub(fv, 0usize, 2240usize), seed) == 0x84D86FC80C7A5E0Cu64)
+
+    var h64 = xxhash.Xxh64.new(seed)
+    xxhash.Xxh64.update(inout h64, Slice.sub(fv, 0usize, 17usize))
+    xxhash.Xxh64.update(inout h64, Slice.sub(fv, 17usize, 512usize))
+    xxhash.Xxh64.update(inout h64, Slice.sub(fv, 512usize, 2240usize))
+    assert(xxhash.Xxh64.finish(in h64) == 0x84D86FC80C7A5E0Cu64)
+
+    assert(xxhash.xxh3_64("") == 0x2D06800538D394C2u64)
+    assert(xxhash.xxh3_64(Slice.sub(fv, 0usize, 14usize)) == 0x5B4842739AE45963u64)
+    assert(xxhash.xxh3_64(Slice.sub(fv, 0usize, 240usize)) == 0x5EB2467C8C9E3969u64)
+    assert(xxhash.xxh3_64(Slice.sub(fv, 0usize, 256usize)) == 0x1369AAF85F8B805Au64)
+    assert(xxhash.xxh3_64(Slice.sub(fv, 0usize, 2240usize)) == 0x5900F228C434C07Cu64)
+    assert(xxhash.xxh3_64_with_seed(Slice.sub(fv, 0usize, 2240usize), seed) == 0x09ECF29E8997F80Cu64)
+
+    var h3 = xxhash.Xxh3.with_seed(seed)
+    xxhash.Xxh3.update(inout h3, Slice.sub(fv, 0usize, 13usize))
+    xxhash.Xxh3.update(inout h3, Slice.sub(fv, 13usize, 257usize))
+    xxhash.Xxh3.update(inout h3, Slice.sub(fv, 257usize, 1025usize))
+    xxhash.Xxh3.update(inout h3, Slice.sub(fv, 1025usize, 2240usize))
+    assert(xxhash.Xxh3.finish(in h3) == 0x09ECF29E8997F80Cu64)
+
+    io.println("pty-scm-xxhash-ok")
+}
+)"));
+
+    const auto cPath = guard.path() / "pty_scm_xxhash.c";
+    const ProcResult emitRes = runCommand({STRIA_BIN_PATH, "emit-c", guard.path().string(), "-o", cPath.string()});
+    ASSERT_EQ(emitRes.exitCode, 0) << emitRes.stderrText;
+    EXPECT_TRUE(emitRes.stderrText.empty()) << emitRes.stderrText;
+    compileAndRunStrictC11(cPath, guard.path(), "pty-scm-xxhash-ok\n", "pty_scm_xxhash_cc");
+
+    const auto selfHost = StriaTest::ensureSelfHostNative();
+    ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
+    const auto nativeBin = guard.path() / "pty_scm_xxhash_native";
+    {
+        const StriaTest::ScopedSetEnv setStd("STRIA_STD_DIR", selfHost->stdDir.string());
+        const StriaTest::ScopedSetEnv emptyPath("PATH", "");
+        const ProcResult bNat =
+            runCommand({selfHost->native.string(), "build-native", guard.path().string(), "-o", nativeBin.string()});
+        ASSERT_EQ(bNat.exitCode, 0) << bNat.stderrText;
+        EXPECT_TRUE(bNat.stderrText.empty()) << bNat.stderrText;
+    }
+
+    const ProcResult rNat = runCommand({nativeBin.string()});
+    ASSERT_EQ(rNat.exitCode, 0) << rNat.stderrText;
+    EXPECT_TRUE(rNat.stderrText.empty()) << rNat.stderrText;
+    EXPECT_EQ(rNat.stdoutText, "pty-scm-xxhash-ok\n");
 }
 #endif
 
