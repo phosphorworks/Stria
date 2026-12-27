@@ -539,6 +539,20 @@ bool extractOptionalString(const JsonValue& args, std::string_view key, std::str
     return true;
 }
 
+bool extractOptionalBool(const JsonValue& args, std::string_view key, bool& out, std::string& errOut)
+{
+    const JsonValue* v = args.find(key);
+    if (v == nullptr || v->kind == JsonValue::Kind::Null) {
+        return true;
+    }
+    if (v->kind != JsonValue::Kind::Bool) {
+        errOut = "parameter '" + std::string(key) + "' must be a boolean";
+        return false;
+    }
+    out = v->boolVal;
+    return true;
+}
+
 bool extractOptionalStringArray(const JsonValue& args, std::string_view key, std::vector<std::string>& out,
                                 std::string& errOut)
 {
@@ -566,12 +580,12 @@ std::string buildToolsListJson()
 {
     return R"({"tools":[)"
            R"({"name":"stria_check","description":"Type-check and validate a Stria file or project, returning structured JSON diagnostics.","inputSchema":{"type":"object","properties":{"path":{"type":"string","description":"Path to a .stria file, project directory, or stria.toml."}},"required":["path"],"additionalProperties":false}},)"
-           R"({"name":"stria_query_symbols","description":"List modules and declared symbols (functions, types, caps, capsets, consts, tests) with exact spans.","inputSchema":{"type":"object","properties":{"path":{"type":"string","description":"Path to a .stria file, project directory, or stria.toml."},"module":{"type":"string","description":"Optional module path filter."},"filter":{"type":"string","description":"Optional substring filter on symbol names."}},"required":["path"],"additionalProperties":false}},)"
+           R"({"name":"stria_query_symbols","description":"List modules and declared symbols (functions, types, caps, capsets, consts, tests) with exact spans.","inputSchema":{"type":"object","properties":{"path":{"type":"string","description":"Path to a .stria file, project directory, or stria.toml."},"module":{"type":"string","description":"Optional module path filter."},"filter":{"type":"string","description":"Optional substring or /regex/ filter on symbol names."},"regex":{"type":"boolean","description":"When true, treat 'filter' as a linear-time regular expression."}},"required":["path"],"additionalProperties":false}},)"
            R"({"name":"stria_query_type","description":"Inspect a Stria type, function, const, or capability with traits, layout summary, and members.","inputSchema":{"type":"object","properties":{"path":{"type":"string","description":"Path to a .stria file, project directory, or stria.toml."},"name":{"type":"string","description":"Bare or module-qualified symbol name."},"module":{"type":"string","description":"Optional module path filter."}},"required":["path","name"],"additionalProperties":false}},)"
            R"({"name":"stria_query_layout","description":"Inspect exact byte and bit layout, padding holes, alignment, and ABI hash of a Stria type.","inputSchema":{"type":"object","properties":{"path":{"type":"string","description":"Path to a .stria file, project directory, or stria.toml."},"type_name":{"type":"string","description":"Bare or module-qualified type name."},"module":{"type":"string","description":"Optional module path filter."}},"required":["path","type_name"],"additionalProperties":false}},)"
            R"({"name":"stria_query_cap_trace","description":"Trace direct and transitive capability requirements for a Stria function across calls and discharge scopes.","inputSchema":{"type":"object","properties":{"path":{"type":"string","description":"Path to a .stria file, project directory, or stria.toml."},"fn_name":{"type":"string","description":"Bare or module-qualified function name."},"cap":{"type":"string","description":"Optional capability name to filter chains."},"module":{"type":"string","description":"Optional module path filter."}},"required":["path","fn_name"],"additionalProperties":false}},)"
-           R"({"name":"stria_query_c","description":"Inspect C structs, enums, typedefs, functions, and macros from a project or direct .h header.","inputSchema":{"type":"object","properties":{"path":{"type":"string","description":"Path to a Stria project/file or direct C header."},"filter":{"type":"string","description":"Optional substring filter."},"include_dirs":{"type":"array","items":{"type":"string"},"description":"Optional safe include directories."},"defines":{"type":"array","items":{"type":"string"},"description":"Optional preprocessor defines (NAME or NAME=VALUE)."}},"required":["path"],"additionalProperties":false}},)"
-           R"({"name":"stria_query_cpp","description":"Inspect C++ classes, structs, enums, typedefs, functions, methods, and macros from a project or direct .hpp header.","inputSchema":{"type":"object","properties":{"path":{"type":"string","description":"Path to a Stria project/file or direct C++ header."},"std":{"type":"string","description":"Optional C++ standard (e.g. c++23, c++20)."},"filter":{"type":"string","description":"Optional substring filter."},"include_dirs":{"type":"array","items":{"type":"string"},"description":"Optional safe include directories."},"defines":{"type":"array","items":{"type":"string"},"description":"Optional preprocessor defines (NAME or NAME=VALUE)."}},"required":["path"],"additionalProperties":false}},)"
+           R"({"name":"stria_query_c","description":"Inspect C structs, enums, typedefs, functions, and macros from a project or direct .h header.","inputSchema":{"type":"object","properties":{"path":{"type":"string","description":"Path to a Stria project/file or direct C header."},"filter":{"type":"string","description":"Optional substring or /regex/ filter."},"regex":{"type":"boolean","description":"When true, treat 'filter' as a linear-time regular expression."},"include_dirs":{"type":"array","items":{"type":"string"},"description":"Optional safe include directories."},"defines":{"type":"array","items":{"type":"string"},"description":"Optional preprocessor defines (NAME or NAME=VALUE)."}},"required":["path"],"additionalProperties":false}},)"
+           R"({"name":"stria_query_cpp","description":"Inspect C++ classes, structs, enums, typedefs, functions, methods, and macros from a project or direct .hpp header.","inputSchema":{"type":"object","properties":{"path":{"type":"string","description":"Path to a Stria project/file or direct C++ header."},"std":{"type":"string","description":"Optional C++ standard (e.g. c++23, c++20)."},"filter":{"type":"string","description":"Optional substring or /regex/ filter."},"regex":{"type":"boolean","description":"When true, treat 'filter' as a linear-time regular expression."},"include_dirs":{"type":"array","items":{"type":"string"},"description":"Optional safe include directories."},"defines":{"type":"array","items":{"type":"string"},"description":"Optional preprocessor defines (NAME or NAME=VALUE)."}},"required":["path"],"additionalProperties":false}},)"
            R"({"name":"stria_query_ir","description":"Inspect lowered SoA RVSDG IR regions, nodes, and GVN/CSE, constant-folding, and bounds-check elimination counts.","inputSchema":{"type":"object","properties":{"path":{"type":"string","description":"Path to a .stria file, project directory, or stria.toml."},"fn_name":{"type":"string","description":"Optional bare or module-qualified function name."},"module":{"type":"string","description":"Optional module path filter."}},"required":["path"],"additionalProperties":false}})"
            R"(]})";
 }
@@ -721,7 +735,8 @@ std::optional<std::string> handleMcpRequest(std::string_view jsonLine)
             SymbolsQueryOptions opts;
             if (!extractRequiredString(args, "path", opts.path, paramErr)
                 || !extractOptionalString(args, "module", opts.moduleFilter, paramErr)
-                || !extractOptionalString(args, "filter", opts.nameFilter, paramErr)) {
+                || !extractOptionalString(args, "filter", opts.nameFilter, paramErr)
+                || !extractOptionalBool(args, "regex", opts.filterIsRegex, paramErr)) {
                 return makeJsonRpcError(idVal, -32602, "Invalid params: " + paramErr);
             }
             if (hasEmbeddedNul(opts.path)) {
@@ -783,6 +798,7 @@ std::optional<std::string> handleMcpRequest(std::string_view jsonLine)
             opts.lang = (toolName == "stria_query_cpp") ? CIndexLang::Cpp : CIndexLang::C;
             if (!extractRequiredString(args, "path", opts.path, paramErr)
                 || !extractOptionalString(args, "filter", opts.filter, paramErr)
+                || !extractOptionalBool(args, "regex", opts.filterIsRegex, paramErr)
                 || !extractOptionalStringArray(args, "include_dirs", opts.includeDirs, paramErr)
                 || !extractOptionalStringArray(args, "defines", opts.defines, paramErr)) {
                 return makeJsonRpcError(idVal, -32602, "Invalid params: " + paramErr);

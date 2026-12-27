@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Phosphor Works Team
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include "LinearRegex.h"
 #include "McpServer.h"
 #include "Query.h"
 #include "TestHelpers.h"
@@ -1691,6 +1692,374 @@ TEST(QueryMcpTest, McpStdioSubprocessBothFramingModes)
         JsonValue inner;
         ASSERT_TRUE(parseJson(textVal->strVal, inner, err)) << err;
         expectBoolField(inner, "ok", true);
+    }
+}
+
+TEST(QueryMcpTest, QuerySymbolsHeaderAndMcpRegexParityAndReDoSSafety)
+{
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
+    const auto root = StriaTest::makeUniqueTempDir("stria_query_regex");
+    ASSERT_FALSE(root.empty());
+    const StriaTest::TempDirGuard guard(root);
+
+    const auto progPath = guard.path() / "demo.stria";
+    ASSERT_TRUE(StriaTest::writeTextFile(progPath, R"(module demo
+
+pub const MAX_WIRE_LEN: u32 = 64u32
+
+pub struct WireHeader {
+    magic: u32,
+}
+
+pub struct WireFooter {
+    crc: u32,
+}
+
+pub struct OtherBox {
+    v: i32,
+}
+
+pub fn math_add(a: i32, b: i32) -> i32 {
+    a + b
+}
+
+pub fn math_mul(a: i32, b: i32) -> i32 {
+    a * b
+}
+
+pub fn math_sub(a: i32, b: i32) -> i32 {
+    a - b
+}
+
+pub fn helper_x() -> i32 {
+    0
+}
+
+pub fn aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa() -> i32 {
+    1
+}
+
+test "math_add_case" {
+    assert(math_add(1, 2) == 3)
+}
+
+test "other_case" {
+    assert(helper_x() == 0)
+}
+)"));
+
+    const auto hdrPath = guard.path() / "math_api.h";
+    ASSERT_TRUE(StriaTest::writeTextFile(hdrPath, R"(#define WIRE_MAGIC 1
+int math_add(int a, int b);
+int math_mul(int a, int b);
+int other_fn(void);
+)"));
+
+    auto verifyCompiler = [&](const std::string& binPath, std::string_view label) {
+        SCOPED_TRACE(std::string(label));
+
+        // 1. Anchored alternation via `--filter-regex`, `--filter /.../`, and `--filter ... --regex`.
+        const std::vector<std::vector<std::string>> mathCmds = {
+            {binPath, "query", "symbols", progPath.string(), "--filter-regex", "^math_(add|mul)$", "--json"},
+            {binPath, "query", "symbols", progPath.string(), "--filter-regex=^math_(add|mul)$", "--json"},
+            {binPath, "query", "symbols", progPath.string(), "--filter", "/^math_(add|mul)$/", "--json"},
+            {binPath, "query", "symbols", progPath.string(), "--filter", "^math_(add|mul)$", "--regex", "--json"},
+        };
+        for (const auto& cmd : mathCmds) {
+            const ProcResult r = runCommand(cmd);
+            ASSERT_EQ(r.exitCode, 0) << r.stdoutText << "\n" << r.stderrText;
+            JsonValue j;
+            std::string err;
+            ASSERT_TRUE(parseJson(r.stdoutText, j, err)) << err << "\n" << r.stdoutText;
+            expectBoolField(j, "ok", true);
+            const JsonValue* mods = getField(j, "modules", JsonValue::Kind::Array);
+            ASSERT_NE(mods, nullptr);
+            ASSERT_EQ(mods->arrVal.size(), 1U);
+            const JsonValue* fns = getField(mods->arrVal[0], "functions", JsonValue::Kind::Array);
+            const JsonValue* types = getField(mods->arrVal[0], "types", JsonValue::Kind::Array);
+            const JsonValue* tests = getField(mods->arrVal[0], "tests", JsonValue::Kind::Array);
+            ASSERT_NE(fns, nullptr);
+            ASSERT_NE(types, nullptr);
+            ASSERT_NE(tests, nullptr);
+            EXPECT_EQ(fns->arrVal.size(), 2U) << r.stdoutText;
+            EXPECT_TRUE(types->arrVal.empty()) << r.stdoutText;
+            EXPECT_TRUE(tests->arrVal.empty()) << r.stdoutText;
+            EXPECT_NE(r.stdoutText.find("\"name\":\"math_add\""), std::string::npos);
+            EXPECT_NE(r.stdoutText.find("\"name\":\"math_mul\""), std::string::npos);
+            EXPECT_EQ(r.stdoutText.find("\"name\":\"math_sub\""), std::string::npos);
+            EXPECT_EQ(r.stdoutText.find("\"name\":\"helper_x\""), std::string::npos);
+        }
+
+        // 2. `/pattern/` matching struct types via alternation.
+        {
+            const ProcResult r = runCommand(
+                {binPath, "query", "symbols", progPath.string(), "--filter", "/^Wire(Header|Footer)$/", "--json"});
+            ASSERT_EQ(r.exitCode, 0) << r.stdoutText << "\n" << r.stderrText;
+            JsonValue j;
+            std::string err;
+            ASSERT_TRUE(parseJson(r.stdoutText, j, err)) << err;
+            expectBoolField(j, "ok", true);
+            const JsonValue* mods = getField(j, "modules", JsonValue::Kind::Array);
+            ASSERT_NE(mods, nullptr);
+            ASSERT_EQ(mods->arrVal.size(), 1U);
+            const JsonValue* types = getField(mods->arrVal[0], "types", JsonValue::Kind::Array);
+            ASSERT_NE(types, nullptr);
+            EXPECT_EQ(types->arrVal.size(), 2U) << r.stdoutText;
+            EXPECT_NE(r.stdoutText.find("\"name\":\"WireHeader\""), std::string::npos);
+            EXPECT_NE(r.stdoutText.find("\"name\":\"WireFooter\""), std::string::npos);
+            EXPECT_EQ(r.stdoutText.find("\"name\":\"OtherBox\""), std::string::npos);
+        }
+
+        // 3. Anchored module-qualified test symbol match.
+        {
+            const ProcResult r = runCommand(
+                {binPath, "query", "symbols", progPath.string(), "--filter-regex", "^demo::math_add_case$", "--json"});
+            ASSERT_EQ(r.exitCode, 0) << r.stdoutText << "\n" << r.stderrText;
+            JsonValue j;
+            std::string err;
+            ASSERT_TRUE(parseJson(r.stdoutText, j, err)) << err;
+            const JsonValue* mods = getField(j, "modules", JsonValue::Kind::Array);
+            ASSERT_NE(mods, nullptr);
+            ASSERT_EQ(mods->arrVal.size(), 1U);
+            const JsonValue* tests = getField(mods->arrVal[0], "tests", JsonValue::Kind::Array);
+            ASSERT_NE(tests, nullptr);
+            ASSERT_EQ(tests->arrVal.size(), 1U);
+            expectStrField(tests->arrVal[0], "name", "math_add_case");
+        }
+
+        // 4. Literal substring `--filter` remains backwards-compatible.
+        {
+            const ProcResult r =
+                runCommand({binPath, "query", "symbols", progPath.string(), "--filter", "Wire", "--json"});
+            ASSERT_EQ(r.exitCode, 0) << r.stderrText;
+            EXPECT_NE(r.stdoutText.find("\"name\":\"WireHeader\""), std::string::npos);
+            EXPECT_NE(r.stdoutText.find("\"name\":\"WireFooter\""), std::string::npos);
+            EXPECT_EQ(r.stdoutText.find("\"name\":\"OtherBox\""), std::string::npos);
+        }
+
+        // 5. Invalid regex patterns fail with exit 1 and structured error (JSON and human).
+        {
+            const ProcResult badJson =
+                runCommand({binPath, "query", "symbols", progPath.string(), "--filter-regex", "[unclosed", "--json"});
+            EXPECT_EQ(badJson.exitCode, 1);
+            JsonValue j;
+            std::string err;
+            ASSERT_TRUE(parseJson(badJson.stdoutText, j, err)) << err << "\n" << badJson.stdoutText;
+            expectBoolField(j, "ok", false);
+            const JsonValue* e = getField(j, "error", JsonValue::Kind::String);
+            ASSERT_NE(e, nullptr);
+            EXPECT_NE(e->strVal.find("invalid regex filter"), std::string::npos) << e->strVal;
+
+            const ProcResult badSlash =
+                runCommand({binPath, "query", "symbols", progPath.string(), "--filter", "/(unclosed/"});
+            EXPECT_EQ(badSlash.exitCode, 1);
+            EXPECT_NE(badSlash.stderrText.find("invalid regex filter"), std::string::npos) << badSlash.stderrText;
+        }
+
+        // 6. Rejects invalid flag combinations cleanly.
+        {
+            EXPECT_EQ(runCommand({binPath, "query", "symbols", progPath.string(), "--regex", "--json"}).exitCode, 1);
+            EXPECT_EQ(runCommand({binPath, "query", "symbols", progPath.string(), "--filter", "Wire", "--filter-regex",
+                                  "Wire", "--json"})
+                          .exitCode,
+                      1);
+            EXPECT_EQ(runCommand({binPath, "query", "type", progPath.string(), "WireHeader", "--filter-regex", "Wire"})
+                          .exitCode,
+                      1);
+        }
+
+        // 7. ReDoS-safe pathological pattern finishes in linear time against 31-'a' symbol name.
+        {
+            const ProcResult redos =
+                runCommand({binPath, "query", "symbols", progPath.string(), "--filter-regex", "^(a+)+b$", "--json"});
+            ASSERT_EQ(redos.exitCode, 0) << redos.stderrText;
+            JsonValue j;
+            std::string err;
+            ASSERT_TRUE(parseJson(redos.stdoutText, j, err)) << err;
+            expectBoolField(j, "ok", true);
+            const JsonValue* mods = getField(j, "modules", JsonValue::Kind::Array);
+            ASSERT_NE(mods, nullptr);
+            EXPECT_TRUE(mods->arrVal.empty()) << redos.stdoutText;
+        }
+
+        // 8. `stria query c` regex filtering parity.
+        {
+            const ProcResult r =
+                runCommand({binPath, "query", "c", hdrPath.string(), "--filter-regex", "^math_(add|mul)$", "--json"});
+            ASSERT_EQ(r.exitCode, 0) << r.stdoutText << "\n" << r.stderrText;
+            JsonValue j;
+            std::string err;
+            ASSERT_TRUE(parseJson(r.stdoutText, j, err)) << err;
+            expectBoolField(j, "ok", true);
+            EXPECT_NE(r.stdoutText.find("\"name\":\"math_add\""), std::string::npos);
+            EXPECT_NE(r.stdoutText.find("\"name\":\"math_mul\""), std::string::npos);
+            EXPECT_EQ(r.stdoutText.find("\"name\":\"other_fn\""), std::string::npos);
+        }
+
+        // 9. `stria mcp` `stria_query_symbols` with `"regex": true`, invalid regex, and non-bool `"regex"`.
+        {
+            std::string progJson;
+            Stria::appendJsonString(progJson, progPath.string());
+            std::string ndjson;
+            ndjson +=
+                "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":"
+                "\"stria_query_symbols\",\"arguments\":{\"path\":"
+                + progJson + ",\"filter\":\"^math_(add|mul)$\",\"regex\":true}}}\n";
+            ndjson +=
+                "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":"
+                "\"stria_query_symbols\",\"arguments\":{\"path\":"
+                + progJson + ",\"filter\":\"[bad\",\"regex\":true}}}\n";
+            ndjson +=
+                "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":"
+                "\"stria_query_symbols\",\"arguments\":{\"path\":"
+                + progJson + ",\"filter\":\"math\",\"regex\":\"yes\"}}}\n";
+
+            const ProcResult mcpRes = runCommandWithStdin({binPath, "mcp"}, ndjson);
+            ASSERT_EQ(mcpRes.exitCode, 0) << mcpRes.stderrText;
+            const auto lines = splitNonEmptyLines(mcpRes.stdoutText);
+            ASSERT_EQ(lines.size(), 3U) << mcpRes.stdoutText;
+
+            JsonValue j1;
+            JsonValue j2;
+            JsonValue j3;
+            std::string err;
+            ASSERT_TRUE(parseJson(lines[0], j1, err)) << err;
+            const JsonValue* res1 = getField(j1, "result", JsonValue::Kind::Object);
+            ASSERT_NE(res1, nullptr);
+            expectBoolField(*res1, "isError", false);
+            const JsonValue* c1 = getArrayElem(*res1, "content", 0, JsonValue::Kind::Object);
+            ASSERT_NE(c1, nullptr);
+            const JsonValue* t1 = getField(*c1, "text", JsonValue::Kind::String);
+            ASSERT_NE(t1, nullptr);
+            EXPECT_NE(t1->strVal.find("\"name\":\"math_add\""), std::string::npos);
+            EXPECT_NE(t1->strVal.find("\"name\":\"math_mul\""), std::string::npos);
+            EXPECT_EQ(t1->strVal.find("\"name\":\"math_sub\""), std::string::npos);
+
+            ASSERT_TRUE(parseJson(lines[1], j2, err)) << err;
+            const JsonValue* res2 = getField(j2, "result", JsonValue::Kind::Object);
+            ASSERT_NE(res2, nullptr);
+            expectBoolField(*res2, "isError", true);
+            const JsonValue* c2 = getArrayElem(*res2, "content", 0, JsonValue::Kind::Object);
+            ASSERT_NE(c2, nullptr);
+            const JsonValue* t2 = getField(*c2, "text", JsonValue::Kind::String);
+            ASSERT_NE(t2, nullptr);
+            EXPECT_NE(t2->strVal.find("invalid regex filter"), std::string::npos);
+
+            ASSERT_TRUE(parseJson(lines[2], j3, err)) << err;
+            const JsonValue* e3 = getField(j3, "error", JsonValue::Kind::Object);
+            ASSERT_NE(e3, nullptr);
+            expectIntField(*e3, "code", -32602);
+        }
+    };
+
+    verifyCompiler(STRIA_BOOTSTRAP_BIN_PATH, "stria-bootstrap");
+
+#if defined(__linux__) && defined(__x86_64__)
+    const auto selfHost = StriaTest::ensureSelfHostNative();
+    ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
+    verifyCompiler(selfHost->native.string(), "self-hosted stria");
+#endif
+}
+
+TEST(QueryMcpTest, LinearRegexEngineLimitsUtf8FindAndFilterParsing)
+{
+    // 1. Default-constructed and moved-from LinearRegex never read out of bounds.
+    {
+        Stria::LinearRegex emptyRe;
+        EXPECT_FALSE(emptyRe.isMatch(""));
+        EXPECT_FALSE(emptyRe.isMatch("abc"));
+        EXPECT_FALSE(emptyRe.find("abc").has_value());
+
+        auto compiled = Stria::LinearRegex::compile("abc");
+        ASSERT_TRUE(compiled.has_value()) << compiled.error();
+        Stria::LinearRegex movedRe = std::move(*compiled);
+        EXPECT_TRUE(movedRe.isMatch("xxabcyy"));
+        EXPECT_FALSE(compiled->isMatch("abc"));
+        EXPECT_FALSE(compiled->find("abc").has_value());
+    }
+
+    // 2. Leftmost-first find(), greedy vs lazy, anchors, and word boundaries.
+    {
+        auto greedy = Stria::LinearRegex::compile("a.*b");
+        ASSERT_TRUE(greedy.has_value()) << greedy.error();
+        const auto gm = greedy->find("axbxb");
+        ASSERT_TRUE(gm.has_value());
+        EXPECT_EQ(gm->start, 0U);
+        EXPECT_EQ(gm->end, 5U);
+
+        auto lazy = Stria::LinearRegex::compile("a.*?b");
+        ASSERT_TRUE(lazy.has_value()) << lazy.error();
+        const auto lm = lazy->find("axbxb");
+        ASSERT_TRUE(lm.has_value());
+        EXPECT_EQ(lm->start, 0U);
+        EXPECT_EQ(lm->end, 3U);
+
+        auto wb = Stria::LinearRegex::compile("\\bcat\\b");
+        ASSERT_TRUE(wb.has_value()) << wb.error();
+        EXPECT_TRUE(wb->isMatch("a cat!"));
+        EXPECT_FALSE(wb->isMatch("scatter"));
+        const auto wm = wb->find("a cat!");
+        ASSERT_TRUE(wm.has_value());
+        EXPECT_EQ(wm->start, 2U);
+        EXPECT_EQ(wm->end, 5U);
+    }
+
+    // 3. Nested zero-instruction compile-step limits fail cleanly without hanging.
+    {
+        const auto zeroGroup = Stria::LinearRegex::compile("((((((?:){1000}){1000}){1000}){1000}){1000}){1000}");
+        ASSERT_FALSE(zeroGroup.has_value());
+        EXPECT_EQ(zeroGroup.error(), "compiled regular expression exceeds program size limit");
+
+        const auto zeroAtom = Stria::LinearRegex::compile("(((((a{0}){1000}){1000}){1000}){1000}){1000}");
+        ASSERT_FALSE(zeroAtom.has_value());
+        EXPECT_EQ(zeroAtom.error(), "compiled regular expression exceeds program size limit");
+    }
+
+    // 4. Invalid UTF-8 in patterns fails cleanly. Invalid UTF-8 in haystacks steps safely.
+    {
+        const std::string badPat{'a', static_cast<char>(0xFF), 'b'};
+        const auto badCompile = Stria::LinearRegex::compile(badPat);
+        ASSERT_FALSE(badCompile.has_value());
+        EXPECT_EQ(badCompile.error(), "pattern contains invalid UTF-8 bytes");
+
+        const std::string rawHaystack{'a', static_cast<char>(0xFF), 'b', static_cast<char>(0xC3), 'c'};
+        auto reB = Stria::LinearRegex::compile("b");
+        ASSERT_TRUE(reB.has_value()) << reB.error();
+        const auto mb = reB->find(rawHaystack);
+        ASSERT_TRUE(mb.has_value());
+        EXPECT_EQ(mb->start, 2U);
+        EXPECT_EQ(mb->end, 3U);
+    }
+
+    // 5. parseFilterPattern edge cases preserve literal `/`, `//`, and `std/mem::`.
+    {
+        const auto pSlash = Stria::parseFilterPattern("/", false);
+        EXPECT_EQ(pSlash.pattern, "/");
+        EXPECT_FALSE(pSlash.isRegex);
+
+        const auto pDoubleSlash = Stria::parseFilterPattern("//", false);
+        EXPECT_EQ(pDoubleSlash.pattern, "//");
+        EXPECT_FALSE(pDoubleSlash.isRegex);
+
+        const auto pStdMem = Stria::parseFilterPattern("std/mem::", false);
+        EXPECT_EQ(pStdMem.pattern, "std/mem::");
+        EXPECT_FALSE(pStdMem.isRegex);
+
+        const auto pRegex = Stria::parseFilterPattern("/foo/", false);
+        EXPECT_EQ(pRegex.pattern, "foo");
+        EXPECT_TRUE(pRegex.isRegex);
+
+        const auto pSingleChar = Stria::parseFilterPattern("/a/", false);
+        EXPECT_EQ(pSingleChar.pattern, "a");
+        EXPECT_TRUE(pSingleChar.isRegex);
+
+        const auto pForced = Stria::parseFilterPattern("/keep/", true);
+        EXPECT_EQ(pForced.pattern, "/keep/");
+        EXPECT_TRUE(pForced.isRegex);
+
+        const auto pForcedEmpty = Stria::parseFilterPattern("", true);
+        EXPECT_EQ(pForcedEmpty.pattern, "");
+        EXPECT_TRUE(pForcedEmpty.isRegex);
     }
 }
 

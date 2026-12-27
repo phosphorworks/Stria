@@ -52,6 +52,7 @@ add_library(stria_core STATIC
     src/EmitAarch64.cpp
     src/EmitWasm32.cpp
     src/EmitNative.cpp
+    src/LinearRegex.cpp
     src/Query.cpp
     src/McpServer.cpp
 )
