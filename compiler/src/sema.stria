@@ -11523,6 +11523,99 @@ fn check_cap_method_call(
     types.TY_ERROR
 }
 
+fn roots_alias(in ck: Checker, a: u32, b: u32) -> bool needs Alloc {
+    if (a == 0u32) or (b == 0u32) {
+        return false
+    }
+    if a == b {
+        return true
+    }
+    var a_chain = Vec.[u32].new()
+    var cur = a
+    var hops: u32 = 0u32
+    loop {
+        if (cur == 0u32) or (hops >= 64u32) { break }
+        if vec_contains_u32(a_chain, cur) { break }
+        Vec.push(inout a_chain, cur)
+        if usize.from(cur) < Vec.len(ck.local_origin_root) {
+            cur = ck.local_origin_root[usize.from(cur)]
+        } else {
+            break
+        }
+        hops = hops + 1u32
+    }
+    var b_seen = Vec.[u32].new()
+    cur = b
+    hops = 0u32
+    loop {
+        if (cur == 0u32) or (hops >= 64u32) { break }
+        if vec_contains_u32(a_chain, cur) {
+            return true
+        }
+        if vec_contains_u32(b_seen, cur) { break }
+        Vec.push(inout b_seen, cur)
+        if usize.from(cur) < Vec.len(ck.local_origin_root) {
+            cur = ck.local_origin_root[usize.from(cur)]
+        } else {
+            break
+        }
+        hops = hops + 1u32
+    }
+    false
+}
+
+fn extract_mut_slice_or_array_elem(
+    in ck: Checker,
+    dt: u32,
+    sp: source.Span,
+    fn_label: Str,
+    in strings: intern.StringInterner,
+    inout diags: diag.DiagBag,
+) -> u32 needs Alloc {
+    if (dt == types.TY_ERROR) or (dt == types.TY_NEVER) {
+        return types.TY_ERROR
+    }
+    let dk = types.kind_of(ck.out[0usize].types, dt)
+    if (dk == types.TK_VIEW_SLICE) and
+        ck.out[0usize].types.view_slices[usize.from(types.payload_of(ck.out[0usize].types, dt))].is_mut {
+        return ck.out[0usize].types.view_slices[usize.from(types.payload_of(ck.out[0usize].types, dt))].elem
+    }
+    if dk == types.TK_ARRAY {
+        return ck.out[0usize].types.arrays[usize.from(types.payload_of(ck.out[0usize].types, dt))].elem
+    }
+    let got_s = types.format_type(ck.out[0usize].types, dt, strings)
+    let msg = String.fmt("'{}' destination must be a mutable slice ('view mut [T]') or array, got '{}'", fn_label, String.as_str(got_s))
+    diag.error(inout diags, "E_SEMA_TYPE_MISMATCH", sp, String.as_str(msg))
+    types.TY_ERROR
+}
+
+fn extract_readable_slice_elem(
+    in ck: Checker,
+    st: u32,
+    sp: source.Span,
+    fn_label: Str,
+    in strings: intern.StringInterner,
+    inout diags: diag.DiagBag,
+) -> u32 needs Alloc {
+    if (st == types.TY_ERROR) or (st == types.TY_NEVER) {
+        return types.TY_ERROR
+    }
+    if st == types.TY_STR {
+        return types.TY_U8
+    }
+    let sk = types.kind_of(ck.out[0usize].types, st)
+    if sk == types.TK_VIEW_SLICE {
+        return ck.out[0usize].types.view_slices[usize.from(types.payload_of(ck.out[0usize].types, st))].elem
+    }
+    if sk == types.TK_ARRAY {
+        return ck.out[0usize].types.arrays[usize.from(types.payload_of(ck.out[0usize].types, st))].elem
+    }
+    let got_s = types.format_type(ck.out[0usize].types, st, strings)
+    let msg = String.fmt("'{}' source must be a slice, array or Str, got '{}'", fn_label, String.as_str(got_s))
+    diag.error(inout diags, "E_SEMA_TYPE_MISMATCH", sp, String.as_str(msg))
+    types.TY_ERROR
+}
+
 fn check_slice_builtin(
     inout ck: Checker,
     in pool: ast.AstPool,
@@ -11590,49 +11683,171 @@ fn check_slice_builtin(
         ck.node_origin_root[usize.from(expr)] = root_local_of_expr(ck, pool, a0)
         return st
     }
-    if ((mname == "copy") and (arg_count == 2u32)) or ((mname == "copy_at") and (arg_count == 3u32)) {
+    if mname == "copy" {
+        if arg_count != 2u32 {
+            diag.error(inout diags, "E_SEMA_CALL_ARITY", sp, "'Slice.copy' takes 2 arguments: `Slice.copy(inout dst, src)`")
+            for ai in 0u32..arg_count {
+                let _ = check_expr(inout ck, pool, prog, pool.a[usize.from(list_item(pool, arg_start, ai))], types.TY_ERROR, inout strings, inout diags)
+            }
+            return types.TY_USIZE
+        }
         let a0 = list_item(pool, arg_start, 0u32)
         if (pool.flags[usize.from(a0)] & ast.FLAG_INOUT) == 0u32 {
             diag.error(inout diags, "E_SEMA_INOUT_REQUIRED", ast.span_of(pool, a0), "'Slice.copy' destination requires 'inout'")
         }
         let d_expr = pool.a[usize.from(a0)]
-        let _ = check_expr(inout ck, pool, prog, d_expr, types.TY_ERROR, inout strings, inout diags)
-        let dlid = check_mutable_place(ck, pool, d_expr, strings, inout diags)
-        let src_idx = if mname == "copy" { 1u32 } else { 2u32 }
-        if mname == "copy_at" {
-            let _ = check_expr(inout ck, pool, prog, pool.a[usize.from(list_item(pool, arg_start, 1u32))], types.TY_USIZE, inout strings, inout diags)
+        let dt = check_expr(inout ck, pool, prog, d_expr, types.TY_ERROR, inout strings, inout diags)
+        let dlid = if dt == types.TY_NEVER { 0u32 } else { check_mutable_place(ck, pool, d_expr, strings, inout diags) }
+        let elem = extract_mut_slice_or_array_elem(ck, dt, ast.span_of(pool, a0), "Slice.copy", strings, inout diags)
+        if (elem != types.TY_ERROR) and (!types.is_plain(ck.out[0usize].types, elem)) {
+            let got_s = types.format_type(ck.out[0usize].types, elem, strings)
+            let msg = String.fmt("'Slice.copy' requires a 'Plain' element type, got '{}'", String.as_str(got_s))
+            diag.error(inout diags, "E_SEMA_NOT_PLAIN", ast.span_of(pool, a0), String.as_str(msg))
         }
-        let s_expr = pool.a[usize.from(list_item(pool, arg_start, src_idx))]
-        let _ = check_expr(inout ck, pool, prog, s_expr, types.TY_ERROR, inout strings, inout diags)
+        let a1 = list_item(pool, arg_start, 1u32)
+        if (pool.flags[usize.from(a1)] & ast.FLAG_INOUT) != 0u32 {
+            diag.error(inout diags, "E_SEMA_INOUT_UNEXPECTED", ast.span_of(pool, a1), "argument to 'Slice.copy' must not be marked 'inout'")
+        }
+        let s_expr = pool.a[usize.from(a1)]
+        let src_hint = if (elem != types.TY_ERROR) and (pool.kinds[usize.from(s_expr)] == ast.NODE_ARRAY_EXPR) {
+            types.intern_array(inout ck.out[0usize].types, elem, u64.from(pool.b[usize.from(s_expr)]))
+        } else {
+            types.TY_ERROR
+        }
+        let st = check_expr(inout ck, pool, prog, s_expr, src_hint, inout strings, inout diags)
+        let src_elem = extract_readable_slice_elem(ck, st, ast.span_of(pool, a1), "Slice.copy", strings, inout diags)
+        if (elem != types.TY_ERROR) and (src_elem != types.TY_ERROR) and (elem != src_elem) {
+            let dst_s = types.format_type(ck.out[0usize].types, elem, strings)
+            let src_s = types.format_type(ck.out[0usize].types, src_elem, strings)
+            let msg = String.fmt("'Slice.copy' element type mismatch: destination has '{}', source has '{}'", String.as_str(dst_s), String.as_str(src_s))
+            diag.error(inout diags, "E_SEMA_TYPE_MISMATCH", ast.span_of(pool, a1), String.as_str(msg))
+        }
         let slid = root_local_of_expr(ck, pool, s_expr)
-        if (dlid > 0u32) and (slid > 0u32) {
-            let sorig = ck.local_origin_root[usize.from(slid)]
-            let dorig = ck.local_origin_root[usize.from(dlid)]
-            if (dlid == slid) or (dlid == sorig) or ((dorig > 0u32) and ((dorig == slid) or (dorig == sorig))) {
-                diag.error(inout diags, "E_SEMA_ALIAS_CONFLICT", sp, "conflicting mutable and immutable slice borrow in 'Slice.copy'")
-            }
+        if roots_alias(ck, dlid, slid) {
+            diag.error(inout diags, "E_SEMA_ALIAS_CONFLICT", sp, "conflicting mutable and immutable slice borrow in 'Slice.copy'")
         }
         invalidate_borrows_of(inout ck, dlid, true)
-        set_node(inout ck, expr, types.TY_USIZE, if mname == "copy" { TGT_SLICE_COPY } else { TGT_SLICE_COPY_AT }, 0u32)
-        return types.TY_USIZE
+        let res = if (dt == types.TY_NEVER) or (st == types.TY_NEVER) { types.TY_NEVER } else { types.TY_USIZE }
+        set_node(inout ck, expr, res, TGT_SLICE_COPY, elem)
+        return res
     }
-    if (mname == "fill") and (arg_count == 2u32) {
+    if mname == "copy_at" {
+        if arg_count != 5u32 {
+            diag.error(inout diags, "E_SEMA_CALL_ARITY", sp, "'Slice.copy_at' takes 5 arguments: `Slice.copy_at(inout dst, dst_off, src, src_off, count)`")
+            for ai in 0u32..arg_count {
+                let _ = check_expr(inout ck, pool, prog, pool.a[usize.from(list_item(pool, arg_start, ai))], types.TY_ERROR, inout strings, inout diags)
+            }
+            return types.TY_UNIT
+        }
+        let a0 = list_item(pool, arg_start, 0u32)
+        if (pool.flags[usize.from(a0)] & ast.FLAG_INOUT) == 0u32 {
+            diag.error(inout diags, "E_SEMA_INOUT_REQUIRED", ast.span_of(pool, a0), "'Slice.copy_at' destination requires 'inout'")
+        }
+        let d_expr = pool.a[usize.from(a0)]
+        let dt = check_expr(inout ck, pool, prog, d_expr, types.TY_ERROR, inout strings, inout diags)
+        let dlid = if dt == types.TY_NEVER { 0u32 } else { check_mutable_place(ck, pool, d_expr, strings, inout diags) }
+        let elem = extract_mut_slice_or_array_elem(ck, dt, ast.span_of(pool, a0), "Slice.copy_at", strings, inout diags)
+        if (elem != types.TY_ERROR) and (!types.is_plain(ck.out[0usize].types, elem)) {
+            let got_s = types.format_type(ck.out[0usize].types, elem, strings)
+            let msg = String.fmt("'Slice.copy_at' requires a 'Plain' element type, got '{}'", String.as_str(got_s))
+            diag.error(inout diags, "E_SEMA_NOT_PLAIN", ast.span_of(pool, a0), String.as_str(msg))
+        }
+        let a1 = list_item(pool, arg_start, 1u32)
+        if (pool.flags[usize.from(a1)] & ast.FLAG_INOUT) != 0u32 {
+            diag.error(inout diags, "E_SEMA_INOUT_UNEXPECTED", ast.span_of(pool, a1), "argument to 'Slice.copy_at' must not be marked 'inout'")
+        }
+        let do_expr = pool.a[usize.from(a1)]
+        let do_ty = check_expr(inout ck, pool, prog, do_expr, types.TY_USIZE, inout strings, inout diags)
+        check_assignable(ck, types.TY_USIZE, do_ty, ast.span_of(pool, do_expr), "'Slice.copy_at' dst_off", strings, inout diags)
+        if roots_alias(ck, dlid, root_local_of_expr(ck, pool, do_expr)) {
+            diag.error(inout diags, "E_SEMA_ALIAS_CONFLICT", ast.span_of(pool, a1), "conflicting mutable and immutable borrow in 'Slice.copy_at'")
+        }
+        let a2 = list_item(pool, arg_start, 2u32)
+        if (pool.flags[usize.from(a2)] & ast.FLAG_INOUT) != 0u32 {
+            diag.error(inout diags, "E_SEMA_INOUT_UNEXPECTED", ast.span_of(pool, a2), "argument to 'Slice.copy_at' must not be marked 'inout'")
+        }
+        let s_expr = pool.a[usize.from(a2)]
+        let src_hint = if (elem != types.TY_ERROR) and (pool.kinds[usize.from(s_expr)] == ast.NODE_ARRAY_EXPR) {
+            types.intern_array(inout ck.out[0usize].types, elem, u64.from(pool.b[usize.from(s_expr)]))
+        } else {
+            types.TY_ERROR
+        }
+        let st = check_expr(inout ck, pool, prog, s_expr, src_hint, inout strings, inout diags)
+        let src_elem = extract_readable_slice_elem(ck, st, ast.span_of(pool, a2), "Slice.copy_at", strings, inout diags)
+        if (elem != types.TY_ERROR) and (src_elem != types.TY_ERROR) and (elem != src_elem) {
+            let dst_s = types.format_type(ck.out[0usize].types, elem, strings)
+            let src_s = types.format_type(ck.out[0usize].types, src_elem, strings)
+            let msg = String.fmt("'Slice.copy_at' element type mismatch: destination has '{}', source has '{}'", String.as_str(dst_s), String.as_str(src_s))
+            diag.error(inout diags, "E_SEMA_TYPE_MISMATCH", ast.span_of(pool, a2), String.as_str(msg))
+        }
+        let slid = root_local_of_expr(ck, pool, s_expr)
+        if roots_alias(ck, dlid, slid) {
+            diag.error(inout diags, "E_SEMA_ALIAS_CONFLICT", sp, "conflicting mutable and immutable slice borrow in 'Slice.copy_at'")
+        }
+        let a3 = list_item(pool, arg_start, 3u32)
+        if (pool.flags[usize.from(a3)] & ast.FLAG_INOUT) != 0u32 {
+            diag.error(inout diags, "E_SEMA_INOUT_UNEXPECTED", ast.span_of(pool, a3), "argument to 'Slice.copy_at' must not be marked 'inout'")
+        }
+        let so_expr = pool.a[usize.from(a3)]
+        let so_ty = check_expr(inout ck, pool, prog, so_expr, types.TY_USIZE, inout strings, inout diags)
+        check_assignable(ck, types.TY_USIZE, so_ty, ast.span_of(pool, so_expr), "'Slice.copy_at' src_off", strings, inout diags)
+        if roots_alias(ck, dlid, root_local_of_expr(ck, pool, so_expr)) {
+            diag.error(inout diags, "E_SEMA_ALIAS_CONFLICT", ast.span_of(pool, a3), "conflicting mutable and immutable borrow in 'Slice.copy_at'")
+        }
+        let a4 = list_item(pool, arg_start, 4u32)
+        if (pool.flags[usize.from(a4)] & ast.FLAG_INOUT) != 0u32 {
+            diag.error(inout diags, "E_SEMA_INOUT_UNEXPECTED", ast.span_of(pool, a4), "argument to 'Slice.copy_at' must not be marked 'inout'")
+        }
+        let cn_expr = pool.a[usize.from(a4)]
+        let cn_ty = check_expr(inout ck, pool, prog, cn_expr, types.TY_USIZE, inout strings, inout diags)
+        check_assignable(ck, types.TY_USIZE, cn_ty, ast.span_of(pool, cn_expr), "'Slice.copy_at' count", strings, inout diags)
+        if roots_alias(ck, dlid, root_local_of_expr(ck, pool, cn_expr)) {
+            diag.error(inout diags, "E_SEMA_ALIAS_CONFLICT", ast.span_of(pool, a4), "conflicting mutable and immutable borrow in 'Slice.copy_at'")
+        }
+        invalidate_borrows_of(inout ck, dlid, true)
+        let diverged = (dt == types.TY_NEVER) or (do_ty == types.TY_NEVER) or (st == types.TY_NEVER) or
+            (so_ty == types.TY_NEVER) or (cn_ty == types.TY_NEVER)
+        let res = if diverged { types.TY_NEVER } else { types.TY_UNIT }
+        set_node(inout ck, expr, res, TGT_SLICE_COPY_AT, elem)
+        return res
+    }
+    if mname == "fill" {
+        if arg_count != 2u32 {
+            diag.error(inout diags, "E_SEMA_CALL_ARITY", sp, "'Slice.fill' takes 2 arguments: `Slice.fill(inout dst, val)`")
+            for ai in 0u32..arg_count {
+                let _ = check_expr(inout ck, pool, prog, pool.a[usize.from(list_item(pool, arg_start, ai))], types.TY_ERROR, inout strings, inout diags)
+            }
+            return types.TY_UNIT
+        }
         let a0 = list_item(pool, arg_start, 0u32)
         if (pool.flags[usize.from(a0)] & ast.FLAG_INOUT) == 0u32 {
             diag.error(inout diags, "E_SEMA_INOUT_REQUIRED", ast.span_of(pool, a0), "'Slice.fill' requires 'inout'")
         }
         let d_expr = pool.a[usize.from(a0)]
         let dt = check_expr(inout ck, pool, prog, d_expr, types.TY_ERROR, inout strings, inout diags)
-        let dlid = check_mutable_place(ck, pool, d_expr, strings, inout diags)
-        invalidate_borrows_of(inout ck, dlid, true)
-        let elem = if types.kind_of(ck.out[0usize].types, dt) == types.TK_VIEW_SLICE {
-            ck.out[0usize].types.view_slices[usize.from(types.payload_of(ck.out[0usize].types, dt))].elem
-        } else {
-            types.TY_ERROR
+        let dlid = if dt == types.TY_NEVER { 0u32 } else { check_mutable_place(ck, pool, d_expr, strings, inout diags) }
+        let elem = extract_mut_slice_or_array_elem(ck, dt, ast.span_of(pool, a0), "Slice.fill", strings, inout diags)
+        if (elem != types.TY_ERROR) and (!types.is_plain(ck.out[0usize].types, elem)) {
+            let got_s = types.format_type(ck.out[0usize].types, elem, strings)
+            let msg = String.fmt("'Slice.fill' requires a 'Plain' element type, got '{}'", String.as_str(got_s))
+            diag.error(inout diags, "E_SEMA_NOT_PLAIN", ast.span_of(pool, a0), String.as_str(msg))
         }
-        let _ = check_expr(inout ck, pool, prog, pool.a[usize.from(list_item(pool, arg_start, 1u32))], elem, inout strings, inout diags)
-        set_node(inout ck, expr, types.TY_UNIT, TGT_SLICE_FILL, 0u32)
-        return types.TY_UNIT
+        let a1 = list_item(pool, arg_start, 1u32)
+        if (pool.flags[usize.from(a1)] & ast.FLAG_INOUT) != 0u32 {
+            diag.error(inout diags, "E_SEMA_INOUT_UNEXPECTED", ast.span_of(pool, a1), "argument to 'Slice.fill' must not be marked 'inout'")
+        }
+        let val_expr = pool.a[usize.from(a1)]
+        let val_ty = check_expr(inout ck, pool, prog, val_expr, elem, inout strings, inout diags)
+        if elem != types.TY_ERROR {
+            check_assignable(ck, elem, val_ty, ast.span_of(pool, val_expr), "'Slice.fill' value", strings, inout diags)
+        }
+        if roots_alias(ck, dlid, root_local_of_expr(ck, pool, val_expr)) {
+            diag.error(inout diags, "E_SEMA_ALIAS_CONFLICT", ast.span_of(pool, a1), "conflicting mutable and immutable borrow in 'Slice.fill'")
+        }
+        invalidate_borrows_of(inout ck, dlid, true)
+        let res = if (dt == types.TY_NEVER) or (val_ty == types.TY_NEVER) { types.TY_NEVER } else { types.TY_UNIT }
+        set_node(inout ck, expr, res, TGT_SLICE_FILL, elem)
+        return res
     }
     diag.error(inout diags, "E_SEMA_UNKNOWN_FN", sp, "unknown 'Slice' operation")
     types.TY_ERROR
