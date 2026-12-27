@@ -477,13 +477,13 @@ TEST(QueryMcpTest, QuerySymbolsTypeAndLayoutOnLayoutsSimdAndCImportOverlay)
         expectBoolField(*traits, "share", true);
         const JsonValue* layout = getField(root, "layout", JsonValue::Kind::Object);
         ASSERT_NE(layout, nullptr);
-        expectIntField(*layout, "size", 12);
+        expectIntField(*layout, "size", 8);
         expectIntField(*layout, "align", 4);
         EXPECT_NE(layout->find("abi_hash"), nullptr);
         EXPECT_NE(getField(*layout, "abi_hash_hex", JsonValue::Kind::String), nullptr);
     }
 
-    // 3. `stria query layout --json` on PaddedKey (padding holes + abi_hash)
+    // 3. `stria query layout --json` on PaddedKey (reordered fields, trailing pad, and abi_hash)
     {
         const ProcResult r =
             runCommand({STRIA_BIN_PATH, "query", "layout", layoutsPath.string(), "PaddedKey", "--json"});
@@ -494,7 +494,7 @@ TEST(QueryMcpTest, QuerySymbolsTypeAndLayoutOnLayoutsSimdAndCImportOverlay)
         ASSERT_TRUE(parseJson(r.stdoutText, root, err)) << err;
         expectBoolField(root, "ok", true);
         expectStrField(root, "layout_kind", "default");
-        expectIntField(root, "size", 12);
+        expectIntField(root, "size", 8);
         expectIntField(root, "align", 4);
         expectBoolField(root, "zero_pad", true);
         expectBoolField(root, "is_union", false);
@@ -502,20 +502,17 @@ TEST(QueryMcpTest, QuerySymbolsTypeAndLayoutOnLayoutsSimdAndCImportOverlay)
 
         const JsonValue* fields = getField(root, "fields", JsonValue::Kind::Array);
         ASSERT_NE(fields, nullptr);
-        ASSERT_EQ(fields->arrVal.size(), 5U); // tag, pad(3), id, kind, pad(2)
-        expectStrField(fields->arrVal[0], "name", "tag");
+        ASSERT_EQ(fields->arrVal.size(), 4U); // id, kind, tag, pad(1)
+        expectStrField(fields->arrVal[0], "name", "id");
         expectIntField(fields->arrVal[0], "byte_offset", 0);
-        expectStrField(fields->arrVal[1], "name", "<padding>");
-        expectBoolField(fields->arrVal[1], "is_padding", true);
-        expectIntField(fields->arrVal[1], "byte_offset", 1);
-        expectIntField(fields->arrVal[1], "size", 3);
-        expectStrField(fields->arrVal[2], "name", "id");
-        expectIntField(fields->arrVal[2], "byte_offset", 4);
-        expectStrField(fields->arrVal[3], "name", "kind");
-        expectIntField(fields->arrVal[3], "byte_offset", 8);
-        expectStrField(fields->arrVal[4], "name", "<padding>");
-        expectIntField(fields->arrVal[4], "byte_offset", 10);
-        expectIntField(fields->arrVal[4], "size", 2);
+        expectStrField(fields->arrVal[1], "name", "kind");
+        expectIntField(fields->arrVal[1], "byte_offset", 4);
+        expectStrField(fields->arrVal[2], "name", "tag");
+        expectIntField(fields->arrVal[2], "byte_offset", 6);
+        expectStrField(fields->arrVal[3], "name", "<padding>");
+        expectBoolField(fields->arrVal[3], "is_padding", true);
+        expectIntField(fields->arrVal[3], "byte_offset", 7);
+        expectIntField(fields->arrVal[3], "size", 1);
     }
 
     // 4. Packed bitfields: WireHeader
@@ -1653,7 +1650,7 @@ TEST(QueryMcpTest, McpStdioSubprocessBothFramingModes)
         ASSERT_NE(textVal, nullptr);
         JsonValue inner;
         ASSERT_TRUE(parseJson(textVal->strVal, inner, err)) << err;
-        expectIntField(inner, "size", 12);
+        expectIntField(inner, "size", 8);
     }
 
     // 2. End-to-end piped Content-Length framed session against `stria mcp`

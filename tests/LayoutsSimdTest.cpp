@@ -201,9 +201,11 @@ struct CCompat {
 }
 
 static_assert(size_of.[GenPadded[u32]]() == 8usize)
-static_assert(offset_of.[GenPadded[u32], val]() == 4usize)
+static_assert(offset_of.[GenPadded[u32], val]() == 0usize)
+static_assert(offset_of.[GenPadded[u32], tag]() == 4usize)
 static_assert(size_of.[GenPadded[u64]]() == 16usize)
-static_assert(offset_of.[GenPadded[u64], val]() == 8usize)
+static_assert(offset_of.[GenPadded[u64], val]() == 0usize)
+static_assert(offset_of.[GenPadded[u64], tag]() == 8usize)
 static_assert(size_of.[GenStd140[f32]]() == 16usize)
 static_assert(offset_of.[GenStd140[f32x4], item]() == 16usize)
 static_assert(size_of.[GenStd140[f32x4]]() == 32usize)
@@ -224,10 +226,11 @@ fn main() {
     let g2 = GenPadded.[u32].{ tag: 1u8, val: 42u32 }
     assert(g1 == g2)
     let bytes = bitcast.[[u8; 8]](g1)
-    assert(bytes[0] == 1u8)
-    assert(bytes[1] == 0u8)
-    assert(bytes[2] == 0u8)
-    assert(bytes[3] == 0u8)
+    assert(bytes[0] == 42u8)
+    assert(bytes[4] == 1u8)
+    assert(bytes[5] == 0u8)
+    assert(bytes[6] == 0u8)
+    assert(bytes[7] == 0u8)
 
     var pkt = OuterPacket.{
         inner: InnerBits.{ flag: true, code: 5u3, half: 12 },
@@ -1049,6 +1052,781 @@ fn main() {
         EXPECT_TRUE(emitRes.stderrText.empty()) << emitRes.stderrText;
         compileAndRunLayoutsSimdC11(cPath, guard.path(), "18\n", "layout_imp");
     }
+}
+
+TEST(LayoutsSimdTest, ReordersDefaultStructFieldsAcrossC11AndNativeBackends)
+{
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
+
+    const char* src = R"(
+module reorder_check
+
+@flat @zero_pad @abi_hash
+pub struct Compact {
+    a: u8,
+    b: u64,
+    c: u8,
+    d: u32,
+    e: u8,
+}
+
+@flat @repr(C)
+pub struct ReprCExact {
+    a: u8,
+    b: u64,
+    c: u8,
+    d: u32,
+    e: u8,
+}
+
+@flat @packed
+pub struct PackedExact {
+    a: u8,
+    b: u64,
+    c: u8,
+    d: u32,
+    e: u8,
+}
+
+@flat @zero_pad @align(64)
+pub struct AlignedCompact {
+    a: u8,
+    b: u64,
+    c: u8,
+    d: u32,
+    e: u8,
+}
+
+@flat
+pub struct SameAlign {
+    small: u8,
+    big: [u8; 7],
+    mid: [u8; 3],
+}
+
+@flat
+pub struct Tight {
+    a: u8,
+    b: u32,
+    c: u8,
+    d: u16,
+}
+
+@flat
+pub struct NestedOuter {
+    lead: u8,
+    inner: Compact,
+    tail: u16,
+}
+
+@flat
+pub enum ReorderedPayload {
+    Empty,
+    Full(u8, Compact),
+}
+
+@flat
+pub struct Pair[A: Plain, B: Plain] {
+    first: A,
+    second: B,
+}
+
+@flat
+pub struct WithUnit {
+    u: (),
+    big: u64,
+    flag: bool,
+}
+
+const CONST_COMPACT: Compact = Compact.{
+    a: 13u8,
+    b: 0x0102030405060708u64,
+    c: 29u8,
+    d: 0x11223344u32,
+    e: 47u8,
+}
+
+// Reordered default struct shrinks from 32 bytes to 16 bytes.
+static_assert(size_of.[Compact]() == 16usize)
+static_assert(align_of.[Compact]() == 8usize)
+static_assert(offset_of.[Compact, b]() == 0usize)
+static_assert(offset_of.[Compact, d]() == 8usize)
+static_assert(offset_of.[Compact, a]() == 12usize)
+static_assert(offset_of.[Compact, c]() == 13usize)
+static_assert(offset_of.[Compact, e]() == 14usize)
+
+// @repr(C) preserves declaration order and 32-byte size.
+static_assert(size_of.[ReprCExact]() == 32usize)
+static_assert(align_of.[ReprCExact]() == 8usize)
+static_assert(offset_of.[ReprCExact, a]() == 0usize)
+static_assert(offset_of.[ReprCExact, b]() == 8usize)
+static_assert(offset_of.[ReprCExact, c]() == 16usize)
+static_assert(offset_of.[ReprCExact, d]() == 20usize)
+static_assert(offset_of.[ReprCExact, e]() == 24usize)
+
+// @packed preserves declaration order with 1-byte alignment and 15-byte size.
+static_assert(size_of.[PackedExact]() == 15usize)
+static_assert(align_of.[PackedExact]() == 1usize)
+static_assert(offset_of.[PackedExact, a]() == 0usize)
+static_assert(offset_of.[PackedExact, b]() == 1usize)
+static_assert(offset_of.[PackedExact, c]() == 9usize)
+static_assert(offset_of.[PackedExact, d]() == 10usize)
+static_assert(offset_of.[PackedExact, e]() == 14usize)
+
+// @zero_pad @align(64) raises struct alignment while still reordering fields inside.
+static_assert(size_of.[AlignedCompact]() == 64usize)
+static_assert(align_of.[AlignedCompact]() == 64usize)
+static_assert(offset_of.[AlignedCompact, b]() == 0usize)
+static_assert(offset_of.[AlignedCompact, d]() == 8usize)
+static_assert(offset_of.[AlignedCompact, a]() == 12usize)
+static_assert(offset_of.[AlignedCompact, c]() == 13usize)
+static_assert(offset_of.[AlignedCompact, e]() == 14usize)
+
+// Equal alignment fields sort by descending byte size.
+static_assert(size_of.[SameAlign]() == 11usize)
+static_assert(align_of.[SameAlign]() == 1usize)
+static_assert(offset_of.[SameAlign, big]() == 0usize)
+static_assert(offset_of.[SameAlign, mid]() == 7usize)
+static_assert(offset_of.[SameAlign, small]() == 10usize)
+
+// Reordering eliminates padding so a non-@zero_pad @flat struct becomes BitValid.
+static_assert(size_of.[Tight]() == 8usize)
+static_assert(align_of.[Tight]() == 4usize)
+static_assert(offset_of.[Tight, b]() == 0usize)
+static_assert(offset_of.[Tight, d]() == 4usize)
+static_assert(offset_of.[Tight, a]() == 6usize)
+static_assert(offset_of.[Tight, c]() == 7usize)
+
+// Nested reordered struct places inner (align 8, size 16) first, then tail (align 2), then lead (align 1).
+static_assert(size_of.[NestedOuter]() == 24usize)
+static_assert(align_of.[NestedOuter]() == 8usize)
+static_assert(offset_of.[NestedOuter, inner]() == 0usize)
+static_assert(offset_of.[NestedOuter, tail]() == 16usize)
+static_assert(offset_of.[NestedOuter, lead]() == 18usize)
+
+// Generic struct reorders per instantiation alignment.
+static_assert(size_of.[Pair[u8, u64]]() == 16usize)
+static_assert(offset_of.[Pair[u8, u64], second]() == 0usize)
+static_assert(offset_of.[Pair[u8, u64], first]() == 8usize)
+static_assert(size_of.[Pair[u64, u8]]() == 16usize)
+static_assert(offset_of.[Pair[u64, u8], first]() == 0usize)
+static_assert(offset_of.[Pair[u64, u8], second]() == 8usize)
+
+// Unit field reorders after aligned fields and keeps declaration tie-break before bool.
+static_assert(size_of.[WithUnit]() == 16usize)
+static_assert(offset_of.[WithUnit, big]() == 0usize)
+static_assert(offset_of.[WithUnit, u]() == 8usize)
+static_assert(offset_of.[WithUnit, flag]() == 9usize)
+
+fn next_step(inout log: u64, tag: u64) -> u64 {
+    log = (log * 10u64) + tag
+    tag
+}
+
+fn check_compact(c: Compact) -> u64 {
+    u64.from(c.a) + c.b + u64.from(c.c) + u64.from(c.d) + u64.from(c.e)
+}
+
+fn main() {
+    // Module-level const of a reordered struct.
+    let cc = CONST_COMPACT
+    assert(cc.a == 13u8)
+    assert(cc.b == 0x0102030405060708u64)
+    assert(cc.c == 29u8)
+    assert(cc.d == 0x11223344u32)
+    assert(cc.e == 47u8)
+
+    var log: u64 = 0u64
+    var c = Compact.{
+        a: u8.trunc(next_step(inout log, 1u64)),
+        b: next_step(inout log, 2u64) * 1000u64,
+        c: u8.trunc(next_step(inout log, 3u64)),
+        d: u32.trunc(next_step(inout log, 4u64) * 100u64),
+        e: u8.trunc(next_step(inout log, 5u64)),
+    }
+    assert(log == 12345u64)
+    assert(c.a == 1u8)
+    assert(c.b == 2000u64)
+    assert(c.c == 3u8)
+    assert(c.d == 400u32)
+    assert(c.e == 5u8)
+    assert(check_compact(c) == 2409u64)
+
+    c.a = 11u8
+    c.b = 22000u64
+    c.c = 33u8
+    c.d = 4400u32
+    c.e = 55u8
+    assert(check_compact(c) == 26499u64)
+
+    let raw = bitcast.[[u8; 16]](c)
+    assert(raw[12] == 11u8)
+    assert(raw[13] == 33u8)
+    assert(raw[14] == 55u8)
+    assert(raw[15] == 0u8)
+
+    // Struct destructuring and match pattern binding on a reordered struct.
+    let Compact { a: da, b: db, c: dc, d: dd, e: de } = c
+    assert(da == 11u8)
+    assert(db == 22000u64)
+    assert(dc == 33u8)
+    assert(dd == 4400u32)
+    assert(de == 55u8)
+    let matched = match c {
+        Compact { a: 11u8, b: mb, d: md, .. } => mb + u64.from(md),
+        _ => 0u64,
+    }
+    assert(matched == 26400u64)
+
+    // @zero_pad @align(64) combined on a reordered struct.
+    let ac = AlignedCompact.{ a: 1u8, b: 0x0807060504030201u64, c: 2u8, d: 0x04030201u32, e: 3u8 }
+    let ac_bytes = bitcast.[[u8; 64]](ac)
+    assert(ac_bytes[0] == 1u8)
+    assert(ac_bytes[8] == 1u8)
+    assert(ac_bytes[12] == 1u8)
+    assert(ac_bytes[13] == 2u8)
+    assert(ac_bytes[14] == 3u8)
+    for zi in 15usize..64usize {
+        assert(ac_bytes[zi] == 0u8)
+    }
+
+    // Equal-alignment secondary descending-size sort key.
+    let sa = SameAlign.{
+        small: 99u8,
+        big: [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8],
+        mid: [10u8, 20u8, 30u8],
+    }
+    let sa_bytes = bitcast.[[u8; 11]](sa)
+    assert(sa_bytes[0] == 1u8)
+    assert(sa_bytes[6] == 7u8)
+    assert(sa_bytes[7] == 10u8)
+    assert(sa_bytes[9] == 30u8)
+    assert(sa_bytes[10] == 99u8)
+
+    // Padding-free reordered @flat struct satisfies BitValid without @zero_pad.
+    let tight = Tight.{ a: 0xAAu8, b: 0x04030201u32, c: 0xBBu8, d: 0x0605u16 }
+    let tight_bytes = bitcast.[[u8; 8]](tight)
+    assert(tight_bytes[0] == 0x01u8)
+    assert(tight_bytes[3] == 0x04u8)
+    assert(tight_bytes[4] == 0x05u8)
+    assert(tight_bytes[5] == 0x06u8)
+    assert(tight_bytes[6] == 0xAAu8)
+    assert(tight_bytes[7] == 0xBBu8)
+
+    let rc = ReprCExact.{ a: 7u8, b: 9000u64, c: 8u8, d: 500u32, e: 9u8 }
+    assert(rc.a == 7u8)
+    assert(rc.b == 9000u64)
+    assert(rc.c == 8u8)
+    assert(rc.d == 500u32)
+    assert(rc.e == 9u8)
+
+    var outer = NestedOuter.{ lead: 4u8, inner: c, tail: 777u16 }
+    assert(outer.lead == 4u8)
+    assert(outer.inner.b == 22000u64)
+    assert(outer.inner.d == 4400u32)
+    assert(outer.tail == 777u16)
+    outer.inner.c = 99u8
+    assert(outer.inner.c == 99u8)
+
+    let ev = ReorderedPayload.Full(6u8, outer.inner)
+    let extracted = match ev {
+        .Empty => 0u64,
+        .Full(k, inner) => u64.from(k) + u64.from(inner.c) + inner.b,
+    }
+    assert(extracted == 22105u64)
+
+    let p1 = Pair.[u8, u64].{ first: 17u8, second: 9999u64 }
+    let p2 = Pair.[u64, u8].{ first: 8888u64, second: 23u8 }
+    assert(p1.first == 17u8)
+    assert(p1.second == 9999u64)
+    assert(p2.first == 8888u64)
+    assert(p2.second == 23u8)
+
+    let wu = WithUnit.{ u: (), big: 123456u64, flag: true }
+    assert(wu.big == 123456u64)
+    assert(wu.flag)
+
+    io.println(size_of.[Compact]())
+    io.println(size_of.[ReprCExact]())
+    io.println(log)
+    io.println(extracted)
+    io.println(abi_hash.[Compact]())
+}
+)";
+
+    // 1. Bootstrap C11 compile + strict GCC/Clang execution and emitted C field order check.
+    std::string expectedStdout;
+    {
+        const auto res = checkLayoutsSimdSource(src);
+        ASSERT_FALSE(res.diags.hasErrors()) << res.diags.renderHuman(res.sources);
+
+        Stria::TypeId compactTid = Stria::kErrorType;
+        for (Stria::TypeId tid : res.sema.types.allStructTypes()) {
+            if (res.strings.view(res.sema.types.structInfo(tid).name) == "Compact") {
+                compactTid = tid;
+                break;
+            }
+        }
+        ASSERT_NE(compactTid, Stria::kErrorType);
+        const uint64_t expectedHash = res.sema.types.abiHashOf(compactTid, res.strings);
+        ASSERT_NE(expectedHash, 0ULL);
+        expectedStdout = "16\n32\n12345\n22105\n" + std::to_string(expectedHash) + "\n";
+
+        Stria::DiagSink emitDiags;
+        const std::string cSrc = Stria::emitC11(res.ast, res.root, res.strings, res.sema, emitDiags, &res.sources);
+        ASSERT_FALSE(emitDiags.hasErrors()) << emitDiags.renderHuman(res.sources);
+
+        // Verify emitted C struct declares Compact fields in physical order (b, d, a, c, e).
+        const size_t compactDef = cSrc.find("_Compact {");
+        ASSERT_NE(compactDef, std::string::npos);
+        const size_t compactEnd = cSrc.find("};", compactDef);
+        ASSERT_NE(compactEnd, std::string::npos);
+        const std::string compactBody = cSrc.substr(compactDef, compactEnd - compactDef);
+        const size_t posB = compactBody.find("f_b;");
+        const size_t posD = compactBody.find("f_d;");
+        const size_t posA = compactBody.find("f_a;");
+        const size_t posC = compactBody.find("f_c;");
+        const size_t posE = compactBody.find("f_e;");
+        ASSERT_NE(posB, std::string::npos);
+        ASSERT_NE(posD, std::string::npos);
+        ASSERT_NE(posA, std::string::npos);
+        ASSERT_NE(posC, std::string::npos);
+        ASSERT_NE(posE, std::string::npos);
+        EXPECT_LT(posB, posD);
+        EXPECT_LT(posD, posA);
+        EXPECT_LT(posA, posC);
+        EXPECT_LT(posC, posE);
+
+        // Verify ReprCExact preserves declaration order (a, b, c, d, e).
+        const size_t reprDef = cSrc.find("_ReprCExact {");
+        ASSERT_NE(reprDef, std::string::npos);
+        const size_t reprEnd = cSrc.find("};", reprDef);
+        ASSERT_NE(reprEnd, std::string::npos);
+        const std::string reprBody = cSrc.substr(reprDef, reprEnd - reprDef);
+        const size_t rPosA = reprBody.find("f_a;");
+        const size_t rPosB = reprBody.find("f_b;");
+        const size_t rPosC = reprBody.find("f_c;");
+        const size_t rPosD = reprBody.find("f_d;");
+        const size_t rPosE = reprBody.find("f_e;");
+        ASSERT_NE(rPosA, std::string::npos);
+        ASSERT_NE(rPosB, std::string::npos);
+        ASSERT_NE(rPosC, std::string::npos);
+        ASSERT_NE(rPosD, std::string::npos);
+        ASSERT_NE(rPosE, std::string::npos);
+        EXPECT_LT(rPosA, rPosB);
+        EXPECT_LT(rPosB, rPosC);
+        EXPECT_LT(rPosC, rPosD);
+        EXPECT_LT(rPosD, rPosE);
+
+        const auto dir = StriaTest::makeUniqueTempDir("stria_reorder_c11");
+        ASSERT_FALSE(dir.empty());
+        const StriaTest::TempDirGuard guard(dir);
+        const auto cPath = guard.path() / "reorder.c";
+        ASSERT_TRUE(StriaTest::writeTextFile(cPath, cSrc));
+        compileAndRunLayoutsSimdC11(cPath, guard.path(), expectedStdout, "reorder_cc");
+
+        // 2. Verify `stria query layout --json` reports physical order and sizes accurately.
+        const auto srcPath = guard.path() / "reorder.stria";
+        ASSERT_TRUE(StriaTest::writeTextFile(srcPath, src));
+        const ProcResult qRes = runCommand({STRIA_BIN_PATH, "query", "layout", srcPath.string(), "Compact", "--json"});
+        ASSERT_EQ(qRes.exitCode, 0) << qRes.stderrText << qRes.stdoutText;
+        EXPECT_TRUE(qRes.stderrText.empty()) << qRes.stderrText;
+        EXPECT_NE(qRes.stdoutText.find("\"size\":16"), std::string::npos) << qRes.stdoutText;
+        EXPECT_NE(qRes.stdoutText.find("\"align\":8"), std::string::npos) << qRes.stdoutText;
+        const size_t qPosB = qRes.stdoutText.find("\"name\":\"b\"");
+        const size_t qPosD = qRes.stdoutText.find("\"name\":\"d\"");
+        const size_t qPosA = qRes.stdoutText.find("\"name\":\"a\"");
+        const size_t qPosC = qRes.stdoutText.find("\"name\":\"c\"");
+        const size_t qPosE = qRes.stdoutText.find("\"name\":\"e\"");
+        ASSERT_NE(qPosB, std::string::npos);
+        ASSERT_NE(qPosD, std::string::npos);
+        ASSERT_NE(qPosA, std::string::npos);
+        ASSERT_NE(qPosC, std::string::npos);
+        ASSERT_NE(qPosE, std::string::npos);
+        EXPECT_LT(qPosB, qPosD);
+        EXPECT_LT(qPosD, qPosA);
+        EXPECT_LT(qPosA, qPosC);
+        EXPECT_LT(qPosC, qPosE);
+    }
+
+    // 3. Wasm32 reordered struct layout emission and execution parity.
+    const char* wasmSrc = R"(
+module reorder_wasm
+
+@flat
+pub struct Compact {
+    a: u8,
+    b: u64,
+    c: u8,
+    d: u32,
+    e: u8,
+}
+
+@flat @repr(C)
+pub struct ReprCExact {
+    a: u8,
+    b: u64,
+    c: u8,
+    d: u32,
+    e: u8,
+}
+
+@flat
+pub struct SameAlign {
+    small: u8,
+    big: [u8; 7],
+    mid: [u8; 3],
+}
+
+pub fn check_wasm_reorder() -> i32 {
+    var c = Compact.{ a: 11u8, b: 22000u64, c: 33u8, d: 4400u32, e: 55u8 }
+    c.c = 44u8
+    let rc = ReprCExact.{ a: 1u8, b: 200u64, c: 2u8, d: 30u32, e: 3u8 }
+    let sa = SameAlign.{
+        small: 9u8,
+        big: [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8],
+        mid: [10u8, 20u8, 30u8],
+    }
+    let total = u64.from(c.a) + c.b + u64.from(c.c) + u64.from(c.d) + u64.from(c.e) +
+        u64.from(rc.a) + rc.b + u64.from(rc.c) + u64.from(rc.d) + u64.from(rc.e) +
+        u64.from(sa.small) + u64.from(sa.big[6]) + u64.from(sa.mid[2])
+    i32.trunc(total)
+}
+
+pub fn main() -> i32 {
+    check_wasm_reorder()
+}
+)";
+    {
+        const auto dir = StriaTest::makeUniqueTempDir("stria_reorder_wasm");
+        ASSERT_FALSE(dir.empty());
+        const StriaTest::TempDirGuard guard(dir);
+        const auto wasmSrcPath = guard.path() / "reorder_wasm.stria";
+        const auto bootWasmPath = guard.path() / "boot.wasm";
+        ASSERT_TRUE(StriaTest::writeTextFile(wasmSrcPath, wasmSrc));
+
+        const ProcResult bootBuild =
+            runCommand({STRIA_BIN_PATH, "build", wasmSrcPath.string(), "--target=wasm32", "-o", bootWasmPath.string()});
+        ASSERT_EQ(bootBuild.exitCode, 0) << bootBuild.stderrText << bootBuild.stdoutText;
+        EXPECT_TRUE(bootBuild.stderrText.empty()) << bootBuild.stderrText;
+
+        if (StriaTest::hasExecutableInPath("node")) {
+            const auto jsPath = guard.path() / "check_wasm.mjs";
+            ASSERT_TRUE(StriaTest::writeTextFile(jsPath, R"(
+import fs from 'node:fs';
+const bytes = fs.readFileSync(process.argv[2]);
+if (!WebAssembly.validate(bytes)) { process.exit(2); }
+const { instance } = await WebAssembly.instantiate(bytes, {});
+const got = instance.exports.main();
+if (got !== 26792) {
+    console.error('got=' + got);
+    process.exit(3);
+}
+)"));
+            const ProcResult nodeRes = runCommand({"node", jsPath.string(), bootWasmPath.string()});
+            ASSERT_EQ(nodeRes.exitCode, 0) << nodeRes.stderrText << nodeRes.stdoutText;
+        }
+    }
+
+#if defined(__linux__) && defined(__x86_64__)
+    // 4. Self-hosted compiler parity: gen2 emit-c, gen2 wasm32, and self-hosted native x86-64.
+    {
+        const auto selfHost = StriaTest::ensureSelfHostNative();
+        ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
+
+        const StriaTest::ScopedSetEnv setStd("STRIA_STD_DIR", selfHost->stdDir.string());
+        const auto dir = StriaTest::makeUniqueTempDir("stria_reorder_selfhost");
+        ASSERT_FALSE(dir.empty());
+        const StriaTest::TempDirGuard guard(dir);
+
+        // The native backend does not support @packed structs. Test all non-packed cases end-to-end.
+        const char* nativeSrc = R"(
+module reorder_native
+
+@flat @zero_pad @abi_hash
+pub struct Compact {
+    a: u8,
+    b: u64,
+    c: u8,
+    d: u32,
+    e: u8,
+}
+
+@flat @repr(C)
+pub struct ReprCExact {
+    a: u8,
+    b: u64,
+    c: u8,
+    d: u32,
+    e: u8,
+}
+
+@flat @zero_pad @align(64)
+pub struct AlignedCompact {
+    a: u8,
+    b: u64,
+    c: u8,
+    d: u32,
+    e: u8,
+}
+
+@flat
+pub struct SameAlign {
+    small: u8,
+    big: [u8; 7],
+    mid: [u8; 3],
+}
+
+@flat
+pub struct Tight {
+    a: u8,
+    b: u32,
+    c: u8,
+    d: u16,
+}
+
+@flat
+pub struct NestedOuter {
+    lead: u8,
+    inner: Compact,
+    tail: u16,
+}
+
+@flat
+pub enum ReorderedPayload {
+    Empty,
+    Full(u8, Compact),
+}
+
+@flat
+pub struct Pair[A: Plain, B: Plain] {
+    first: A,
+    second: B,
+}
+
+@flat
+pub struct WithUnit {
+    u: (),
+    big: u64,
+    flag: bool,
+}
+
+const CONST_COMPACT: Compact = Compact.{
+    a: 13u8,
+    b: 0x0102030405060708u64,
+    c: 29u8,
+    d: 0x11223344u32,
+    e: 47u8,
+}
+
+static_assert(size_of.[Compact]() == 16usize)
+static_assert(offset_of.[Compact, b]() == 0usize)
+static_assert(offset_of.[Compact, d]() == 8usize)
+static_assert(offset_of.[Compact, a]() == 12usize)
+static_assert(offset_of.[Compact, c]() == 13usize)
+static_assert(offset_of.[Compact, e]() == 14usize)
+
+static_assert(size_of.[ReprCExact]() == 32usize)
+static_assert(offset_of.[ReprCExact, a]() == 0usize)
+static_assert(offset_of.[ReprCExact, b]() == 8usize)
+static_assert(offset_of.[ReprCExact, c]() == 16usize)
+static_assert(offset_of.[ReprCExact, d]() == 20usize)
+static_assert(offset_of.[ReprCExact, e]() == 24usize)
+
+static_assert(size_of.[AlignedCompact]() == 64usize)
+static_assert(align_of.[AlignedCompact]() == 64usize)
+static_assert(offset_of.[AlignedCompact, b]() == 0usize)
+static_assert(offset_of.[AlignedCompact, a]() == 12usize)
+
+static_assert(size_of.[SameAlign]() == 11usize)
+static_assert(offset_of.[SameAlign, big]() == 0usize)
+static_assert(offset_of.[SameAlign, mid]() == 7usize)
+static_assert(offset_of.[SameAlign, small]() == 10usize)
+
+static_assert(size_of.[Tight]() == 8usize)
+static_assert(offset_of.[Tight, b]() == 0usize)
+static_assert(offset_of.[Tight, d]() == 4usize)
+static_assert(offset_of.[Tight, a]() == 6usize)
+static_assert(offset_of.[Tight, c]() == 7usize)
+
+static_assert(size_of.[NestedOuter]() == 24usize)
+static_assert(offset_of.[NestedOuter, inner]() == 0usize)
+static_assert(offset_of.[NestedOuter, tail]() == 16usize)
+static_assert(offset_of.[NestedOuter, lead]() == 18usize)
+
+static_assert(offset_of.[Pair[u8, u64], second]() == 0usize)
+static_assert(offset_of.[Pair[u8, u64], first]() == 8usize)
+static_assert(offset_of.[Pair[u64, u8], first]() == 0usize)
+static_assert(offset_of.[Pair[u64, u8], second]() == 8usize)
+
+static_assert(offset_of.[WithUnit, big]() == 0usize)
+static_assert(offset_of.[WithUnit, u]() == 8usize)
+static_assert(offset_of.[WithUnit, flag]() == 9usize)
+
+fn next_step(inout log: u64, tag: u64) -> u64 {
+    log = (log * 10u64) + tag
+    tag
+}
+
+fn check_compact(c: Compact) -> u64 {
+    u64.from(c.a) + c.b + u64.from(c.c) + u64.from(c.d) + u64.from(c.e)
+}
+
+fn main() {
+    // Module-level const of a reordered struct exercises serialize_const_bytes in native codegen.
+    let cc = CONST_COMPACT
+    assert(cc.a == 13u8)
+    assert(cc.b == 0x0102030405060708u64)
+    assert(cc.c == 29u8)
+    assert(cc.d == 0x11223344u32)
+    assert(cc.e == 47u8)
+
+    var log: u64 = 0u64
+    var c = Compact.{
+        a: u8.trunc(next_step(inout log, 1u64)),
+        b: next_step(inout log, 2u64) * 1000u64,
+        c: u8.trunc(next_step(inout log, 3u64)),
+        d: u32.trunc(next_step(inout log, 4u64) * 100u64),
+        e: u8.trunc(next_step(inout log, 5u64)),
+    }
+    assert(log == 12345u64)
+    assert(check_compact(c) == 2409u64)
+
+    c.a = 11u8
+    c.b = 22000u64
+    c.c = 33u8
+    c.d = 4400u32
+    c.e = 55u8
+    assert(check_compact(c) == 26499u64)
+
+    let Compact { a: da, b: db, c: dc, d: dd, e: de } = c
+    assert(da == 11u8)
+    assert(db == 22000u64)
+    assert(dc == 33u8)
+    assert(dd == 4400u32)
+    assert(de == 55u8)
+    let matched = match c {
+        Compact { a: 11u8, b: mb, d: md, .. } => mb + u64.from(md),
+        _ => 0u64,
+    }
+    assert(matched == 26400u64)
+
+    let ac = AlignedCompact.{ a: 1u8, b: 0x0807060504030201u64, c: 2u8, d: 0x04030201u32, e: 3u8 }
+    let ac_bytes = bitcast.[[u8; 64]](ac)
+    assert(ac_bytes[0] == 1u8)
+    assert(ac_bytes[8] == 1u8)
+    assert(ac_bytes[12] == 1u8)
+    assert(ac_bytes[13] == 2u8)
+    assert(ac_bytes[14] == 3u8)
+    for zi in 15usize..64usize {
+        assert(ac_bytes[zi] == 0u8)
+    }
+
+    let sa = SameAlign.{
+        small: 99u8,
+        big: [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8],
+        mid: [10u8, 20u8, 30u8],
+    }
+    let sa_bytes = bitcast.[[u8; 11]](sa)
+    assert(sa_bytes[0] == 1u8)
+    assert(sa_bytes[6] == 7u8)
+    assert(sa_bytes[7] == 10u8)
+    assert(sa_bytes[9] == 30u8)
+    assert(sa_bytes[10] == 99u8)
+
+    let tight = Tight.{ a: 0xAAu8, b: 0x04030201u32, c: 0xBBu8, d: 0x0605u16 }
+    let tight_bytes = bitcast.[[u8; 8]](tight)
+    assert(tight_bytes[0] == 0x01u8)
+    assert(tight_bytes[3] == 0x04u8)
+    assert(tight_bytes[4] == 0x05u8)
+    assert(tight_bytes[5] == 0x06u8)
+    assert(tight_bytes[6] == 0xAAu8)
+    assert(tight_bytes[7] == 0xBBu8)
+
+    let rc = ReprCExact.{ a: 7u8, b: 9000u64, c: 8u8, d: 500u32, e: 9u8 }
+    assert(rc.a == 7u8)
+    assert(rc.b == 9000u64)
+    assert(rc.c == 8u8)
+    assert(rc.d == 500u32)
+    assert(rc.e == 9u8)
+
+    var outer = NestedOuter.{ lead: 4u8, inner: c, tail: 777u16 }
+    outer.inner.c = 99u8
+    let ev = ReorderedPayload.Full(6u8, outer.inner)
+    let extracted = match ev {
+        .Empty => 0u64,
+        .Full(k, inner) => u64.from(k) + u64.from(inner.c) + inner.b,
+    }
+    assert(extracted == 22105u64)
+
+    let p1 = Pair.[u8, u64].{ first: 17u8, second: 9999u64 }
+    let p2 = Pair.[u64, u8].{ first: 8888u64, second: 23u8 }
+    assert(p1.first == 17u8)
+    assert(p1.second == 9999u64)
+    assert(p2.first == 8888u64)
+    assert(p2.second == 23u8)
+
+    let wu = WithUnit.{ u: (), big: 123456u64, flag: true }
+    assert(wu.big == 123456u64)
+    assert(wu.flag)
+
+    io.println(size_of.[Compact]())
+    io.println(size_of.[ReprCExact]())
+    io.println(log)
+    io.println(extracted)
+    io.println(abi_hash.[Compact]())
+}
+)";
+        const auto fullPath = guard.path() / "full.stria";
+        const auto nativePath = guard.path() / "native.stria";
+        const auto wasmSrcPath = guard.path() / "reorder_wasm.stria";
+        ASSERT_TRUE(StriaTest::writeTextFile(fullPath, src));
+        ASSERT_TRUE(StriaTest::writeTextFile(nativePath, nativeSrc));
+        ASSERT_TRUE(StriaTest::writeTextFile(wasmSrcPath, wasmSrc));
+
+        // Self-hosted gen2 C11 emission + strict GCC/Clang compile + run (including exact abi_hash parity).
+        const auto gen2C = guard.path() / "gen2.c";
+        const ProcResult gen2Emit =
+            runCommand({selfHost->gen2.string(), "emit-c", fullPath.string(), "-o", gen2C.string()});
+        ASSERT_EQ(gen2Emit.exitCode, 0) << gen2Emit.stderrText;
+        EXPECT_TRUE(gen2Emit.stderrText.empty()) << gen2Emit.stderrText;
+        compileAndRunLayoutsSimdC11(gen2C, guard.path(), expectedStdout, "reorder_gen2");
+
+        // Self-hosted gen2 Wasm32 emission + Node V8 validation/execution.
+        const auto gen2Wasm = guard.path() / "gen2.wasm";
+        const ProcResult gen2WasmBuild = runCommand({selfHost->gen2.string(), "build-native", wasmSrcPath.string(),
+                                                     "--target=wasm32", "-o", gen2Wasm.string()});
+        ASSERT_EQ(gen2WasmBuild.exitCode, 0) << gen2WasmBuild.stderrText << gen2WasmBuild.stdoutText;
+        EXPECT_TRUE(gen2WasmBuild.stderrText.empty()) << gen2WasmBuild.stderrText;
+        if (StriaTest::hasExecutableInPath("node")) {
+            const auto jsPath = guard.path() / "check_gen2_wasm.mjs";
+            ASSERT_TRUE(StriaTest::writeTextFile(jsPath, R"(
+import fs from 'node:fs';
+const bytes = fs.readFileSync(process.argv[2]);
+if (!WebAssembly.validate(bytes)) { process.exit(2); }
+const { instance } = await WebAssembly.instantiate(bytes, {});
+const got = instance.exports.main();
+if (got !== 26792) {
+    console.error('got=' + got);
+    process.exit(3);
+}
+)"));
+            const ProcResult nodeRes = runCommand({"node", jsPath.string(), gen2Wasm.string()});
+            ASSERT_EQ(nodeRes.exitCode, 0) << nodeRes.stderrText << nodeRes.stdoutText;
+        }
+
+        // Self-hosted native x86-64 compile + run (including const struct rodata + exact abi_hash parity).
+        const auto nativeBin = guard.path() / "reorder_native";
+        const ProcResult natBuild = runCommand(
+            {selfHost->native.string(), "build", "--backend=native", nativePath.string(), "-o", nativeBin.string()});
+        ASSERT_EQ(natBuild.exitCode, 0) << natBuild.stderrText << natBuild.stdoutText;
+        EXPECT_TRUE(natBuild.stderrText.empty()) << natBuild.stderrText;
+        const ProcResult natRun = runCommand({nativeBin.string()});
+        ASSERT_EQ(natRun.exitCode, 0) << natRun.stderrText;
+        EXPECT_TRUE(natRun.stderrText.empty()) << natRun.stderrText;
+        EXPECT_EQ(natRun.stdoutText, expectedStdout);
+    }
+#endif
 }
 
 } // namespace

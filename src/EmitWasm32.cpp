@@ -555,16 +555,45 @@ private:
     {
         WasmStructLayout layout;
         const auto& si = m_sema.types.structInfo(ty);
+        const size_t n = si.fields.size();
+        std::vector<uint32_t> fieldAligns;
+        std::vector<uint32_t> fieldSizes;
+        std::vector<uint32_t> physicalOrder;
+        fieldAligns.reserve(n);
+        fieldSizes.reserve(n);
+        physicalOrder.reserve(n);
+        for (size_t i = 0; i < n; ++i) {
+            fieldAligns.push_back(memTypeAlign(si.fields[i].type));
+            fieldSizes.push_back(memTypeSize(si.fields[i].type));
+            physicalOrder.push_back(static_cast<uint32_t>(i));
+        }
+        // Reorder default structs by descending alignment, descending size, and declaration index.
+        const bool reorderFields = (si.layoutKind == StructLayoutKind::Default) && !si.isExternC && !si.isCppByValue
+            && !si.isUnion && !si.isOpaque && !si.isCppOpaque;
+        if (reorderFields && n > 1U) {
+            std::sort(physicalOrder.begin(), physicalOrder.end(), [&](uint32_t a, uint32_t b) {
+                if (fieldAligns[a] != fieldAligns[b]) {
+                    return fieldAligns[a] > fieldAligns[b];
+                }
+                if (fieldSizes[a] != fieldSizes[b]) {
+                    return fieldSizes[a] > fieldSizes[b];
+                }
+                return a < b;
+            });
+        }
         uint32_t off = 0U;
         uint32_t maxAl = 1U;
-        layout.fieldOffsets.reserve(si.fields.size());
-        for (const auto& f : si.fields) {
-            const uint32_t al = memTypeAlign(f.type);
-            const uint32_t sz = memTypeSize(f.type);
+        layout.fieldOffsets.resize(n, 0U);
+        for (uint32_t idx : physicalOrder) {
+            const uint32_t al = fieldAligns[idx];
+            const uint32_t sz = fieldSizes[idx];
             maxAl = std::max(maxAl, al);
             off = alignUpU32(off, al);
-            layout.fieldOffsets.push_back(off);
+            layout.fieldOffsets[idx] = off;
             off += sz;
+        }
+        if (si.explicitAlign > static_cast<uint64_t>(maxAl)) {
+            maxAl = static_cast<uint32_t>(si.explicitAlign);
         }
         layout.align = maxAl;
         layout.size = std::max<uint32_t>(alignUpU32(off, maxAl), 1U);
