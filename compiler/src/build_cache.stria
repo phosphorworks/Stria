@@ -977,7 +977,463 @@ pub fn store_check_cache_stamp(stamp_path: Str, in st: CheckCacheStamp) -> bool 
     os.write_file_atomic(stamp_path, String.as_str(text))
 }
 
+fn is_ascii_alpha(c: u8) -> bool {
+    ((c >= 'A') and (c <= 'Z')) or ((c >= 'a') and (c <= 'z'))
+}
+
+// Escapes a path for GNU Make and Ninja depfiles (space, tab, #, $, target :, and trailing backslashes).
+pub fn escape_depfile_path(p: Str, is_target: bool) -> String needs Alloc {
+    let n = Slice.len(p)
+    var out = String.with_capacity(n + 8usize)
+    var backslashes: usize = 0usize
+    for i in 0usize..n {
+        let c = p[i]
+        if c == '\\' {
+            backslashes = backslashes + 1usize
+            String.push_str(inout out, "\\")
+        } else {
+            let is_drive_colon = is_target and (c == ':') and (i == 1usize) and is_ascii_alpha(p[0usize])
+            let escape_colon = is_target and (c == ':') and (!is_drive_colon)
+            if (c == ' ') or (c == '\t') or (c == '#') or escape_colon {
+                for _ in 0usize..backslashes {
+                    String.push_str(inout out, "\\")
+                }
+                String.push_str(inout out, "\\")
+                String.push_str(inout out, Slice.sub(p, i, i + 1usize))
+                backslashes = 0usize
+            } else {
+                backslashes = 0usize
+                if c == '$' {
+                    String.push_str(inout out, "$$")
+                } else {
+                    String.push_str(inout out, Slice.sub(p, i, i + 1usize))
+                }
+            }
+        }
+    }
+    for _ in 0usize..backslashes {
+        String.push_str(inout out, "\\")
+    }
+    move out
+}
+
+fn push_dep_if_file(p: Str, inout deps: Vec[String]) needs Alloc {
+    if (Slice.len(p) == 0usize) or (!os.file_exists(p)) {
+        return
+    }
+    let abs = manifest.path_abs(p)
+    if !String.is_empty(abs) {
+        Vec.push(inout deps, move abs)
+    }
+}
+
+fn unquote_header_lit(raw: Str) -> Option[String] needs Alloc {
+    let n = Slice.len(raw)
+    if (n < 2usize) or (raw[0usize] != '"') or (raw[n - 1usize] != '"') {
+        return Option.[String].None
+    }
+    var out = String.with_capacity(n - 2usize)
+    var i: usize = 1usize
+    let end = n - 1usize
+    loop {
+        if i >= end {
+            break
+        }
+        let c = raw[i]
+        if (c == '\\') and ((i + 1usize) < end) {
+            i = i + 1usize
+            let e = raw[i]
+            if e == 'n' {
+                String.push_str(inout out, "\n")
+            } else if e == 'r' {
+                String.push_str(inout out, "\r")
+            } else if e == 't' {
+                String.push_str(inout out, "\t")
+            } else {
+                String.push_str(inout out, Slice.sub(raw, i, i + 1usize))
+            }
+        } else {
+            String.push_str(inout out, Slice.sub(raw, i, i + 1usize))
+        }
+        i = i + 1usize
+    }
+    Option.[String].Some(move out)
+}
+
+fn add_resolved_header_dep(
+    root_dir: Str,
+    header_name: Str,
+    in include_dirs: Vec[String],
+    in prog: modules.Program,
+    module_glob: Str,
+    inout deps: Vec[String],
+) needs Alloc {
+    if Slice.len(header_name) == 0usize {
+        return
+    }
+    if fpath.is_absolute(header_name) {
+        push_dep_if_file(header_name, inout deps)
+        return
+    }
+    let inc_n = Vec.len(include_dirs)
+    for i in 0usize..inc_n {
+        let inc = String.as_str(include_dirs[i])
+        let base = if fpath.is_absolute(inc) {
+            String.from_str(inc)
+        } else {
+            manifest.path_join(root_dir, inc)
+        }
+        let cand = manifest.path_join(String.as_str(base), header_name)
+        if os.file_exists(String.as_str(cand)) {
+            push_dep_if_file(String.as_str(cand), inout deps)
+            return
+        }
+    }
+    let mc = Vec.len(prog.modules)
+    for mi in 0usize..mc {
+        let fp = String.as_str(prog.modules[mi].file_path)
+        if Slice.len(fp) == 0usize {
+            continue
+        }
+        let glob_ok = if Slice.len(module_glob) == 0usize {
+            true
+        } else {
+            manifest.match_module_glob(module_glob, String.as_str(prog.modules[mi].path_str)) or
+                manifest.match_module_glob(module_glob, String.as_str(prog.modules[mi].local_path))
+        }
+        if !glob_ok {
+            continue
+        }
+        let parent = manifest.path_parent(fp)
+        let cand = manifest.path_join(parent, header_name)
+        if os.file_exists(String.as_str(cand)) {
+            push_dep_if_file(String.as_str(cand), inout deps)
+            return
+        }
+    }
+    if Slice.len(root_dir) > 0usize {
+        let cand = manifest.path_join(root_dir, header_name)
+        if os.file_exists(String.as_str(cand)) {
+            push_dep_if_file(String.as_str(cand), inout deps)
+        }
+    }
+}
+
+fn add_direct_import_header_dep(
+    in lm: modules.LoadedModule,
+    fallback_root_dir: Str,
+    header_name: Str,
+    inout deps: Vec[String],
+) needs Alloc {
+    if Slice.len(header_name) == 0usize {
+        return
+    }
+    if fpath.is_absolute(header_name) {
+        push_dep_if_file(header_name, inout deps)
+        return
+    }
+    let fp = String.as_str(lm.file_path)
+    if Slice.len(fp) > 0usize {
+        let parent = manifest.path_parent(fp)
+        let cand = manifest.path_join(parent, header_name)
+        if os.file_exists(String.as_str(cand)) {
+            push_dep_if_file(String.as_str(cand), inout deps)
+            return
+        }
+    }
+    let pkg_root = String.as_str(lm.package_root)
+    if Slice.len(pkg_root) > 0usize {
+        let cand = manifest.path_join(pkg_root, header_name)
+        if os.file_exists(String.as_str(cand)) {
+            push_dep_if_file(String.as_str(cand), inout deps)
+            return
+        }
+    }
+    if Slice.len(fallback_root_dir) > 0usize {
+        let cand = manifest.path_join(fallback_root_dir, header_name)
+        if os.file_exists(String.as_str(cand)) {
+            push_dep_if_file(String.as_str(cand), inout deps)
+        }
+    }
+}
+
+fn add_manifest_ffi_deps(in m: manifest.Manifest, in prog: modules.Program, inout raw: Vec[String]) needs Alloc {
+    let root_dir = String.as_str(m.root_dir)
+    if Slice.len(root_dir) == 0usize {
+        return
+    }
+    let ch_n = Vec.len(m.c_headers)
+    for ci in 0usize..ch_n {
+        add_resolved_header_dep(
+            root_dir,
+            String.as_str(m.c_headers[ci].header),
+            m.c_headers[ci].include_dirs,
+            prog,
+            String.as_str(m.c_headers[ci].module_name),
+            inout raw,
+        )
+    }
+    let cpph_n = Vec.len(m.cpp_headers)
+    for ci in 0usize..cpph_n {
+        add_resolved_header_dep(
+            root_dir,
+            String.as_str(m.cpp_headers[ci].header),
+            m.cpp_headers[ci].include_dirs,
+            prog,
+            String.as_str(m.cpp_headers[ci].module_name),
+            inout raw,
+        )
+    }
+    let cs_n = Vec.len(m.c_sources)
+    for si in 0usize..cs_n {
+        let fn_n = Vec.len(m.c_sources[si].files)
+        for fi in 0usize..fn_n {
+            let f = String.as_str(m.c_sources[si].files[fi])
+            let fp = if fpath.is_absolute(f) {
+                String.from_str(f)
+            } else {
+                manifest.path_join(root_dir, f)
+            }
+            push_dep_if_file(String.as_str(fp), inout raw)
+        }
+    }
+}
+
+fn str_vec_contains(in xs: Vec[String], needle: Str) -> bool {
+    let n = Vec.len(xs)
+    for i in 0usize..n {
+        if String.as_str(xs[i]) == needle {
+            return true
+        }
+    }
+    false
+}
+
+// Collects every source file, manifest, lockfile, and resolved FFI header for a program in sorted unique order.
+pub fn collect_depfile_inputs(
+    in prog: modules.Program,
+    in pool: ast.AstPool,
+    in strings: intern.StringInterner,
+) -> Vec[String] needs Alloc {
+    var raw = Vec.[String].new()
+    var seen_pkg_manifests = Vec.[String].new()
+    var manifest_root_dir = String.new()
+
+    if prog.has_manifest {
+        let root_mf = manifest.path_abs(String.as_str(prog.manifest_data.manifest_path))
+        if !String.is_empty(root_mf) {
+            Vec.push(inout seen_pkg_manifests, String.from_str(String.as_str(root_mf)))
+        }
+        manifest_root_dir = String.from_str(String.as_str(prog.manifest_data.root_dir))
+    }
+
+    let mcount = Vec.len(prog.modules)
+    for mi in 0usize..mcount {
+        let fp = String.as_str(prog.modules[mi].file_path)
+        if Slice.len(fp) > 0usize {
+            let abs = manifest.path_abs(fp)
+            if !String.is_empty(abs) {
+                Vec.push(inout raw, move abs)
+            }
+        }
+        if !String.is_empty(prog.modules[mi].package_root) {
+            let pkg_root = String.as_str(prog.modules[mi].package_root)
+            let pkg_mf = manifest.path_join(pkg_root, "stria.toml")
+            if os.file_exists(String.as_str(pkg_mf)) {
+                let abs_mf = manifest.path_abs(String.as_str(pkg_mf))
+                let abs_mf_s = String.as_str(abs_mf)
+                push_dep_if_file(abs_mf_s, inout raw)
+                if !str_vec_contains(seen_pkg_manifests, abs_mf_s) {
+                    Vec.push(inout seen_pkg_manifests, String.from_str(abs_mf_s))
+                    var tmp_diags = diag.new()
+                    let dep_m = manifest.load_manifest(abs_mf_s, inout tmp_diags)
+                    if dep_m.valid {
+                        add_manifest_ffi_deps(dep_m, prog, inout raw)
+                    }
+                }
+            }
+            let pkg_lock = manifest.path_join(pkg_root, "stria.lock")
+            push_dep_if_file(String.as_str(pkg_lock), inout raw)
+        }
+
+        // Inspect cimport and cppimport AST declarations for local headers.
+        let froot = prog.modules[mi].file_root
+        let ridx = usize.from(froot)
+        if (froot != ast.INVALID_NODE) and (ridx < Vec.len(pool.kinds)) {
+            let start = pool.a[ridx]
+            let count = pool.b[ridx]
+            for di in 0u32..count {
+                let lpos = usize.from(start) + usize.from(di)
+                if lpos >= Vec.len(pool.lists) {
+                    break
+                }
+                let decl = pool.lists[lpos]
+                let didx = usize.from(decl)
+                if (decl == ast.INVALID_NODE) or (didx >= Vec.len(pool.kinds)) {
+                    continue
+                }
+                let nk = pool.kinds[didx]
+                if (nk != ast.NODE_CIMPORT_DECL) and (nk != ast.NODE_CPPIMPORT_DECL) {
+                    continue
+                }
+                let sym = pool.names[didx]
+                if sym == intern.INVALID_SYM {
+                    continue
+                }
+                match unquote_header_lit(intern.get(strings, sym)) {
+                    .Some(hdr) => {
+                        add_direct_import_header_dep(
+                            prog.modules[mi],
+                            String.as_str(manifest_root_dir),
+                            String.as_str(hdr),
+                            inout raw,
+                        )
+                    }
+                    .None => {}
+                }
+            }
+        }
+    }
+
+    if prog.has_manifest {
+        push_dep_if_file(String.as_str(prog.manifest_data.manifest_path), inout raw)
+        let root_dir = String.as_str(prog.manifest_data.root_dir)
+        if Slice.len(root_dir) > 0usize {
+            let lock_p = manifest.path_join(root_dir, "stria.lock")
+            push_dep_if_file(String.as_str(lock_p), inout raw)
+            match manifest.find_workspace_root(root_dir) {
+                .Some(ws_mf) => {
+                    let ws_mf_s = String.as_str(ws_mf)
+                    push_dep_if_file(ws_mf_s, inout raw)
+                    let ws_dir = manifest.path_parent(ws_mf_s)
+                    if Slice.len(ws_dir) > 0usize {
+                        let ws_lock = manifest.path_join(ws_dir, "stria.lock")
+                        push_dep_if_file(String.as_str(ws_lock), inout raw)
+                    }
+                }
+                .None => {}
+            }
+            let dep_n = Vec.len(prog.manifest_data.path_deps)
+            for di in 0usize..dep_n {
+                let dep_mf = manifest.path_join(String.as_str(prog.manifest_data.path_deps[di].path), "stria.toml")
+                if os.file_exists(String.as_str(dep_mf)) {
+                    let abs_mf = manifest.path_abs(String.as_str(dep_mf))
+                    let abs_mf_s = String.as_str(abs_mf)
+                    push_dep_if_file(abs_mf_s, inout raw)
+                    if !str_vec_contains(seen_pkg_manifests, abs_mf_s) {
+                        Vec.push(inout seen_pkg_manifests, String.from_str(abs_mf_s))
+                        var tmp_diags = diag.new()
+                        let dep_m = manifest.load_manifest(abs_mf_s, inout tmp_diags)
+                        if dep_m.valid {
+                            add_manifest_ffi_deps(dep_m, prog, inout raw)
+                        }
+                    }
+                }
+            }
+            add_manifest_ffi_deps(prog.manifest_data, prog, inout raw)
+        }
+    }
+
+    let order = sort_string_indices(raw)
+    var out = Vec.[String].with_capacity(Vec.len(order))
+    var prev = String.new()
+    for oi in 0usize..Vec.len(order) {
+        let cur = String.as_str(raw[order[oi]])
+        if (!String.is_empty(prev)) and (String.as_str(prev) == cur) {
+            continue
+        }
+        prev = String.from_str(cur)
+        Vec.push(inout out, String.from_str(cur))
+    }
+    move out
+}
+
+fn touch_file_mtime(file_path: Str) -> bool {
+    let fd = linux.openat(linux.AT_FDCWD, file_path, linux.O_RDWR | linux.O_CLOEXEC | linux.O_NONBLOCK, 0u32)
+    if fd < 0 {
+        return false
+    }
+    let (sz, mode) = linux.fstat_size_and_mode(fd)
+    if (sz < 0i64) or ((mode & linux.S_IFMT) != linux.S_IFREG) {
+        let _ = linux.close(fd)
+        return false
+    }
+    var ok = false
+    if sz > 0i64 {
+        var one: [u8; 1] = [0u8]
+        var mv = Slice.as_mut(inout one)
+        if linux.pread(fd, inout mv, 0i64) == 1i64 {
+            ok = linux.pwrite(fd, Slice.as_view(one), 0i64) == 1i64
+        }
+    } else {
+        ok = linux.ftruncate(fd, 0i64) == 0
+    }
+    let _ = linux.close(fd)
+    ok
+}
+
+// Advances stale output and header mtimes on warm build-cache hits so Make and Ninja do not loop.
+pub fn refresh_stale_output_mtimes(in deps: Vec[String], out_path: Str, has_header: bool, header_path: Str) {
+    var has_max = false
+    var max_dep_ns: i64 = 0i64
+    let n = Vec.len(deps)
+    for i in 0usize..n {
+        let (rc, _, _, mtime_ns) = linux.stat_info(String.as_str(deps[i]), true)
+        if (rc == 0) and ((!has_max) or (mtime_ns > max_dep_ns)) {
+            max_dep_ns = mtime_ns
+            has_max = true
+        }
+    }
+    if !has_max {
+        return
+    }
+    if Slice.len(out_path) > 0usize {
+        let (rc, _, _, out_ns) = linux.stat_info(out_path, true)
+        if (rc == 0) and (out_ns < max_dep_ns) {
+            let _ = touch_file_mtime(out_path)
+        }
+    }
+    if has_header and (Slice.len(header_path) > 0usize) {
+        let (rc, _, _, hdr_ns) = linux.stat_info(header_path, true)
+        if (rc == 0) and (hdr_ns < max_dep_ns) {
+            let _ = touch_file_mtime(header_path)
+        }
+    }
+}
+
+// Writes a GNU Make and Ninja compatible depfile atomically from precollected inputs.
+pub fn write_depfile_from_inputs(depfile_path: Str, output_target: Str, in deps: Vec[String]) -> bool needs Alloc {
+    var content = escape_depfile_path(output_target, true)
+    String.push_str(inout content, ":")
+    let n = Vec.len(deps)
+    for i in 0usize..n {
+        String.push_str(inout content, " ")
+        let esc = escape_depfile_path(String.as_str(deps[i]), false)
+        String.push_str(inout content, String.as_str(esc))
+    }
+    String.push_str(inout content, "\n")
+    os.write_file_atomic(depfile_path, String.as_str(content))
+}
+
+// Writes a GNU Make and Ninja compatible depfile atomically.
+pub fn write_depfile(
+    depfile_path: Str,
+    output_target: Str,
+    in prog: modules.Program,
+    in pool: ast.AstPool,
+    in strings: intern.StringInterner,
+) -> bool needs Alloc {
+    let deps = collect_depfile_inputs(prog, pool, strings)
+    write_depfile_from_inputs(depfile_path, output_target, deps)
+}
+
 test "build cache stamp roundtrip validation and file hashing" {
+    let esc_dep = escape_depfile_path("/tmp/a b\tc#1$d\\", false)
+    assert(String.as_str(esc_dep) == "/tmp/a\\ b\\\tc\\#1$$d\\\\")
+    let esc_tgt = escape_depfile_path("/tmp/out:1.a", true)
+    assert(String.as_str(esc_tgt) == "/tmp/out\\:1.a")
+    let esc_win = escape_depfile_path("C:/out:1.lib", true)
+    assert(String.as_str(esc_win) == "C:/out\\:1.lib")
     let empty_h = sha256_hex("")
     assert(String.as_str(empty_h) == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
     let abc_h = sha256_hex("abc")
