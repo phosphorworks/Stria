@@ -27,7 +27,7 @@ struct RandSeedBuf {
 }
 
 @flat
-struct PipeChunkBuf {
+pub struct PipeChunkBuf {
     bytes: [u8; 4096],
 }
 
@@ -36,6 +36,19 @@ pub struct ExecCapture {
     exit_code: i32,
     stdout: String,
     stderr: String,
+}
+
+pub struct StdinReader {
+    buf: PipeChunkBuf,
+    pos: usize,
+    len: usize,
+    eof: bool,
+}
+
+pub struct StdinLineResult {
+    ok: bool,
+    exceeded: bool,
+    line: String,
 }
 
 @flat
@@ -353,6 +366,124 @@ pub fn write_stdout(data: Str) -> bool {
 
 pub fn write_stderr(data: Str) -> bool {
     write_all_fd(2, data)
+}
+
+pub fn stdin_reader_new() -> StdinReader {
+    StdinReader.{
+        buf: PipeChunkBuf.{ ..zeroed },
+        pos: 0usize,
+        len: 0usize,
+        eof: false,
+    }
+}
+
+fn stdin_refill(inout r: StdinReader) -> bool {
+    if r.eof {
+        return false
+    }
+    let nr = linux.read(0, Slice.as_mut(inout r.buf.bytes))
+    if nr <= 0i64 {
+        r.eof = true
+        r.pos = 0usize
+        r.len = 0usize
+        return false
+    }
+    r.pos = 0usize
+    r.len = usize.trunc(nr)
+    true
+}
+
+pub fn stdin_read_line(inout r: StdinReader, max_bytes: usize) -> StdinLineResult needs Alloc {
+    var out = String.with_capacity(128usize)
+    var saw_any = false
+    var exceeded = false
+    loop {
+        if r.pos >= r.len {
+            if !stdin_refill(inout r) {
+                break
+            }
+        }
+        saw_any = true
+        let chunk_start = r.pos
+        var scan = chunk_start
+        var found_nl = false
+        loop {
+            if scan >= r.len {
+                break
+            }
+            if r.buf.bytes[scan] == '\n' {
+                found_nl = true
+                break
+            }
+            scan = scan + 1usize
+        }
+        let seg_len = scan - chunk_start
+        if seg_len > 0usize {
+            let cur_len = String.len(out)
+            if cur_len < max_bytes {
+                let avail = max_bytes - cur_len
+                let take = if seg_len <= avail { seg_len } else { avail }
+                if take > 0usize {
+                    let v = Slice.sub(Slice.as_view(r.buf.bytes), chunk_start, chunk_start + take)
+                    String.push_str(inout out, v)
+                }
+                if seg_len > avail {
+                    exceeded = true
+                }
+            } else {
+                exceeded = true
+            }
+        }
+        if found_nl {
+            r.pos = scan + 1usize
+            break
+        }
+        r.pos = r.len
+    }
+    if !saw_any {
+        return StdinLineResult.{ ok: false, exceeded: false, line: move out }
+    }
+    var trim_cr = false
+    var trim_len: usize = 0usize
+    if !exceeded {
+        let final_s = String.as_str(out)
+        let flen = Slice.len(final_s)
+        if (flen > 0usize) and (final_s[flen - 1usize] == '\r') {
+            trim_cr = true
+            trim_len = flen - 1usize
+        }
+    }
+    if trim_cr {
+        let trimmed = String.from_str(Slice.sub(String.as_str(out), 0usize, trim_len))
+        return StdinLineResult.{ ok: true, exceeded: exceeded, line: move trimmed }
+    }
+    StdinLineResult.{ ok: true, exceeded: exceeded, line: move out }
+}
+
+pub fn stdin_read_exact(inout r: StdinReader, count: usize, max_bytes: usize) -> Option[String] needs Alloc {
+    if count > max_bytes {
+        return Option.[String].None
+    }
+    let init_cap = if count < 65536usize { count } else { 65536usize }
+    var out = String.with_capacity(init_cap)
+    var rem = count
+    loop {
+        if rem == 0usize {
+            return Option.[String].Some(move out)
+        }
+        if r.pos >= r.len {
+            if !stdin_refill(inout r) {
+                return Option.[String].None
+            }
+        }
+        let avail = r.len - r.pos
+        let take = if rem <= avail { rem } else { avail }
+        let v = Slice.sub(Slice.as_view(r.buf.bytes), r.pos, r.pos + take)
+        String.push_str(inout out, v)
+        r.pos = r.pos + take
+        rem = rem - take
+    }
+    Option.[String].Some(move out)
 }
 
 pub fn write_file(path: Str, data: Str) -> bool {

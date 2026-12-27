@@ -11,8 +11,11 @@ import fmt
 import intern
 import lexer
 import lint
+import lsp
+import mcp
 import modules
 import parser
+import query
 import rvsdg
 import sema
 import source
@@ -35,7 +38,15 @@ fn print_usage() {
     let _ = os.write_stderr("  stria_selfhost new [--lib] [--name <pkg>] <dir>\n")
     let _ = os.write_stderr("  stria_selfhost fmt [--check] <path>...\n")
     let _ = os.write_stderr("  stria_selfhost lint [--fix] [--dry-run] [--json] <path>...\n")
-    let _ = os.write_stderr("  stria_selfhost query ir <file.stria | dir | stria.toml> [fn_name] [--json]\n")
+    let _ = os.write_stderr("  stria_selfhost query symbols <path> [--module <mod>] [--filter <substr>] [--json]\n")
+    let _ = os.write_stderr("  stria_selfhost query type <path> <name> [--module <mod>] [--json]\n")
+    let _ = os.write_stderr("  stria_selfhost query layout <path> <TypeName> [--module <mod>] [--json]\n")
+    let _ = os.write_stderr("  stria_selfhost query cap-trace <path> <fn_name> [--cap <CapName>] [--module <mod>] [--json]\n")
+    let _ = os.write_stderr("  stria_selfhost query ir <path> [fn_name] [--module <mod>] [--json]\n")
+    let _ = os.write_stderr("  stria_selfhost query c <path_or_header> [--filter <substr>] [--include-dir <dir>] [--define <K=V>] [--json]\n")
+    let _ = os.write_stderr("  stria_selfhost query cpp <path_or_header> [--std <c++23|c++20>] [--filter <substr>] [--include-dir <dir>] [--define <K=V>] [--json]\n")
+    let _ = os.write_stderr("  stria_selfhost lsp\n")
+    let _ = os.write_stderr("  stria_selfhost mcp\n")
 }
 
 fn load_source_file(inout sm: source.SourceMap, path: Str, inout diags: diag.DiagBag) -> u32 needs Alloc {
@@ -368,57 +379,6 @@ fn run_build_native(target: Str, out_path: Str, target_triple: Str, emit_obj: bo
     0
 }
 
-fn run_query_ir(target: Str, filter_fn: Str, json_mode: bool) -> i32 needs Alloc {
-    var sm = source.new()
-    var strings = intern.new()
-    var diags = diag.new()
-    var pool = ast.new()
-
-    let prog = modules.load_program(target, inout sm, inout strings, inout pool, inout diags)
-    var rendered = String.new()
-    var matched_ok = true
-    if (!diag.has_errors(diags)) and (prog.entry_module_id != modules.INVALID_MOD) {
-        let sr = sema.check_program(inout pool, prog, inout strings, inout diags)
-        if !diag.has_errors(diags) {
-            let rm = rvsdg.build_and_optimize(pool, strings, sr)
-            let opt_rendered = if json_mode {
-                rvsdg.format_ir_json(rm, prog, sr, strings, filter_fn)
-            } else {
-                rvsdg.format_ir_human(rm, prog, sr, strings, filter_fn)
-            }
-            match move opt_rendered {
-                .Some(txt) => {
-                    rendered = move txt
-                }
-                .None => {
-                    matched_ok = false
-                    let msg = String.fmt("no function named '{}'", filter_fn)
-                    diag.error(inout diags, "E_QUERY_UNKNOWN_FN", source.span_invalid(), String.as_str(msg))
-                }
-            }
-        }
-    }
-
-    let ok = (!diag.has_errors(diags)) and matched_ok
-    if !ok {
-        if json_mode {
-            var out = String.with_capacity(256usize)
-            String.push_str(inout out, "{\"ok\":false,\"diagnostics\":")
-            diag.push_diagnostics_json_array(inout out, diags, sm)
-            String.push_str(inout out, "}\n")
-            let _ = os.write_stdout(String.as_str(out))
-        } else {
-            let report = diag.render_human(diags, sm)
-            let _ = os.write_stderr(String.as_str(report))
-        }
-        return 1
-    }
-    if !os.write_stdout(String.as_str(rendered)) {
-        return 1
-    }
-    0
-}
-
 fn main(args: view [Str]) -> i32 needs Alloc {
     let argc = Slice.len(args)
     if argc < 2usize {
@@ -448,6 +408,15 @@ fn main(args: view [Str]) -> i32 needs Alloc {
     }
     if cmd == "test" {
         return cli_workflows.run_test(args)
+    }
+    if cmd == "query" {
+        return query.run_query(args)
+    }
+    if cmd == "lsp" {
+        return lsp.run_lsp(args)
+    }
+    if cmd == "mcp" {
+        return mcp.run_mcp(args)
     }
     if cmd == "emit-c" {
         var target = ""
@@ -561,33 +530,6 @@ fn main(args: view [Str]) -> i32 needs Alloc {
             return 1
         }
         return run_build_native(target, out_path, target_triple, emit_obj)
-    }
-    if cmd == "query" {
-        if (argc < 4usize) or (args[2usize] != "ir") {
-            print_usage()
-            return 1
-        }
-        var json_mode = false
-        var pos_indices = Vec.[usize].new()
-        var i: usize = 3usize
-        loop {
-            if i >= argc { break }
-            let arg = args[i]
-            if arg == "--json" {
-                json_mode = true
-            } else {
-                Vec.push(inout pos_indices, i)
-            }
-            i = i + 1usize
-        }
-        let pn = Vec.len(pos_indices)
-        if (pn < 1usize) or (pn > 2usize) {
-            print_usage()
-            return 1
-        }
-        let target = args[pos_indices[0usize]]
-        let filter_fn = if pn == 2usize { args[pos_indices[1usize]] } else { "" }
-        return run_query_ir(target, filter_fn, json_mode)
     }
 
     var json_mode = false
