@@ -1,0 +1,1249 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+module lint
+
+import ast
+import diag
+import fmt
+import intern
+import lexer
+import parser
+import source
+import sys/os as os
+import token
+
+pub struct LintEdit {
+    offset: u32,
+    length: u32,
+    replacement: String,
+}
+
+pub struct LintDiag {
+    file: String,
+    line: u32,
+    col: u32,
+    code: String,
+    severity: String,
+    message: String,
+    fixable: bool,
+    fixed: bool,
+    edit: LintEdit,
+}
+
+pub struct LintFileResult {
+    diagnostics: Vec[LintDiag],
+    updated_content: String,
+    content_changed: bool,
+    has_syntax_errors: bool,
+    fixed_count: u32,
+}
+
+@flat
+struct ByteRange {
+    start: u32,
+    end: u32,
+}
+
+struct SeenImport {
+    mod_path: String,
+    alias: String,
+}
+
+fn empty_edit() -> LintEdit needs Alloc {
+    LintEdit.{ offset: 0u32, length: 0u32, replacement: String.new() }
+}
+
+fn last_path_segment(p: Str) -> Str {
+    let n = Slice.len(p)
+    var i = n
+    loop {
+        if i == 0usize {
+            return p
+        }
+        i = i - 1usize
+        if p[i] == '/' {
+            return Slice.sub(p, i + 1usize, n)
+        }
+    }
+    p
+}
+
+fn is_whitespace_only(text: Str) -> bool {
+    let n = Slice.len(text)
+    for i in 0usize..n {
+        let c = text[i]
+        if (c != ' ') and (c != '\t') and (c != '\n') and (c != '\r') {
+            return false
+        }
+    }
+    true
+}
+
+fn find_substr(hay: Str, needle: Str) -> Option[usize] {
+    let hn = Slice.len(hay)
+    let nn = Slice.len(needle)
+    if nn == 0usize {
+        return Option.[usize].Some(0usize)
+    }
+    if nn > hn {
+        return Option.[usize].None
+    }
+    let limit = (hn - nn) + 1usize
+    for i in 0usize..limit {
+        if Slice.sub(hay, i, i + nn) == needle {
+            return Option.[usize].Some(i)
+        }
+    }
+    Option.[usize].None
+}
+
+fn is_simple_for_negation(in pool: ast.AstPool, node: u32) -> bool {
+    let idx = usize.from(node)
+    if (node == ast.INVALID_NODE) or (idx >= Vec.len(pool.kinds)) {
+        return false
+    }
+    let k = pool.kinds[idx]
+    (k == ast.NODE_IDENT_EXPR) or (k == ast.NODE_LITERAL_EXPR) or (k == ast.NODE_CALL_EXPR) or
+        (k == ast.NODE_INDEX_EXPR) or (k == ast.NODE_FIELD_EXPR) or (k == ast.NODE_TUPLE_INDEX_EXPR) or
+        (k == ast.NODE_TUPLE_EXPR) or (k == ast.NODE_TRY_EXPR)
+}
+
+fn check_bool_literal(in pool: ast.AstPool, node: u32) -> (bool, bool) {
+    let idx = usize.from(node)
+    if (node == ast.INVALID_NODE) or (idx >= Vec.len(pool.kinds)) or (pool.kinds[idx] != ast.NODE_LITERAL_EXPR) {
+        return (false, false)
+    }
+    let tk = u8.trunc(pool.c[idx])
+    if tk == token.TOK_KW_TRUE {
+        return (true, true)
+    }
+    if tk == token.TOK_KW_FALSE {
+        return (true, false)
+    }
+    (false, false)
+}
+
+fn token_end_index(in tokens: token.TokenPool) -> usize {
+    var end = Vec.len(tokens.kinds)
+    loop {
+        if (end <= 1usize) or (tokens.kinds[end - 1usize] != token.TOK_EOF) {
+            break
+        }
+        end = end - 1usize
+    }
+    end
+}
+
+fn find_token_starting_at(in tokens: token.TokenPool, tok_end: usize, offset: u32) -> usize {
+    if tok_end <= 1usize {
+        return 0usize
+    }
+    var lo: usize = 1usize
+    var hi: usize = tok_end
+    loop {
+        if lo >= hi {
+            break
+        }
+        let mid = lo + ((hi - lo) / 2usize)
+        if tokens.offs[mid] < offset {
+            lo = mid + 1usize
+        } else {
+            hi = mid
+        }
+    }
+    if (lo < tok_end) and (tokens.offs[lo] == offset) {
+        return lo
+    }
+    0usize
+}
+
+fn find_token_ending_at(in tokens: token.TokenPool, tok_end: usize, end_offset: u32) -> usize {
+    if (tok_end <= 1usize) or (end_offset == 0u32) {
+        return 0usize
+    }
+    var lo: usize = 1usize
+    var hi: usize = tok_end
+    loop {
+        if lo >= hi {
+            break
+        }
+        let mid = lo + ((hi - lo) / 2usize)
+        if tokens.offs[mid] < end_offset {
+            lo = mid + 1usize
+        } else {
+            hi = mid
+        }
+    }
+    if lo <= 1usize {
+        return 0usize
+    }
+    let idx = lo - 1usize
+    if (tokens.offs[idx] + tokens.lens[idx]) == end_offset {
+        return idx
+    }
+    0usize
+}
+
+fn has_single_enclosing_parens(in tokens: token.TokenPool, first_tok: usize, last_tok: usize) -> bool {
+    if (first_tok == 0usize) or (last_tok <= first_tok) {
+        return false
+    }
+    if (tokens.kinds[first_tok] != token.TOK_LPAREN) or (tokens.kinds[last_tok] != token.TOK_RPAREN) {
+        return false
+    }
+    var bal: i32 = 0
+    for t in first_tok..last_tok {
+        if tokens.kinds[t] == token.TOK_LPAREN {
+            bal = bal + 1
+        } else if tokens.kinds[t] == token.TOK_RPAREN {
+            bal = bal - 1
+        }
+        if bal <= 0 {
+            return false
+        }
+    }
+    bal == 1
+}
+
+fn inside_literal(in ranges: Vec[ByteRange], off: u32) -> bool {
+    let n = Vec.len(ranges)
+    if n == 0usize {
+        return false
+    }
+    var lo: usize = 0usize
+    var hi: usize = n
+    loop {
+        if lo >= hi {
+            break
+        }
+        let mid = lo + ((hi - lo) / 2usize)
+        if ranges[mid].start <= off {
+            lo = mid + 1usize
+        } else {
+            hi = mid
+        }
+    }
+    if lo == 0usize {
+        return false
+    }
+    let r = ranges[lo - 1usize]
+    (off >= r.start) and (off < r.end)
+}
+
+fn push_syntax_diags(
+    in bag: diag.DiagBag,
+    in sm: source.SourceMap,
+    file_path: Str,
+    inout out: Vec[LintDiag],
+) needs Alloc {
+    let n = Vec.len(bag.items)
+    for i in 0usize..n {
+        if bag.items[i].severity != diag.SEV_ERROR {
+            continue
+        }
+        let lc = source.line_col(sm, bag.items[i].span)
+        Vec.push(
+            inout out,
+            LintDiag.{
+                file: String.from_str(file_path),
+                line: lc.line,
+                col: lc.col,
+                code: String.from_str(String.as_str(bag.items[i].code)),
+                severity: String.from_str("error"),
+                message: String.from_str(String.as_str(bag.items[i].message)),
+                fixable: false,
+                fixed: false,
+                edit: empty_edit(),
+            },
+        )
+    }
+}
+
+fn make_warning_diag(
+    in sm: source.SourceMap,
+    fid: u32,
+    file_path: Str,
+    offset: u32,
+    code: Str,
+    msg: Str,
+    fixable: bool,
+    move edit: LintEdit,
+    inout out: Vec[LintDiag],
+) needs Alloc {
+    let lc = source.line_col(sm, source.span_new(fid, offset, 1u32))
+    Vec.push(
+        inout out,
+        LintDiag.{
+            file: String.from_str(file_path),
+            line: lc.line,
+            col: lc.col,
+            code: String.from_str(code),
+            severity: String.from_str("warning"),
+            message: String.from_str(msg),
+            fixable: fixable,
+            fixed: false,
+            edit: move edit,
+        },
+    )
+}
+
+fn cmp_diag(in a: LintDiag, in b: LintDiag) -> i32 {
+    if a.line != b.line {
+        return if a.line < b.line { -1 } else { 1 }
+    }
+    if a.col != b.col {
+        return if a.col < b.col { -1 } else { 1 }
+    }
+    fmt.cmp_str(String.as_str(a.code), String.as_str(b.code))
+}
+
+fn sort_diags(inout diags: Vec[LintDiag]) needs Alloc {
+    let n = Vec.len(diags)
+    if n < 2usize {
+        return
+    }
+    var order = Vec.[usize].with_capacity(n)
+    var scratch = Vec.[usize].with_capacity(n)
+    for i in 0usize..n {
+        Vec.push(inout order, i)
+        Vec.push(inout scratch, i)
+    }
+    var width: usize = 1usize
+    loop {
+        if width >= n {
+            break
+        }
+        var left: usize = 0usize
+        loop {
+            if left >= n {
+                break
+            }
+            let mid_raw = left + width
+            let mid = if mid_raw < n { mid_raw } else { n }
+            let right_raw = left + (width * 2usize)
+            let right = if right_raw < n { right_raw } else { n }
+            var i = left
+            var j = mid
+            var k = left
+            loop {
+                if (i >= mid) or (j >= right) {
+                    break
+                }
+                if cmp_diag(diags[order[i]], diags[order[j]]) <= 0 {
+                    scratch[k] = order[i]
+                    i = i + 1usize
+                } else {
+                    scratch[k] = order[j]
+                    j = j + 1usize
+                }
+                k = k + 1usize
+            }
+            loop {
+                if i >= mid { break }
+                scratch[k] = order[i]
+                i = i + 1usize
+                k = k + 1usize
+            }
+            loop {
+                if j >= right { break }
+                scratch[k] = order[j]
+                j = j + 1usize
+                k = k + 1usize
+            }
+            left = right
+        }
+        for idx in 0usize..n {
+            order[idx] = scratch[idx]
+        }
+        width = width * 2usize
+    }
+
+    var sorted = Vec.[LintDiag].with_capacity(n)
+    for i in 0usize..n {
+        let src = order[i]
+        Vec.push(
+            inout sorted,
+            LintDiag.{
+                file: String.from_str(String.as_str(diags[src].file)),
+                line: diags[src].line,
+                col: diags[src].col,
+                code: String.from_str(String.as_str(diags[src].code)),
+                severity: String.from_str(String.as_str(diags[src].severity)),
+                message: String.from_str(String.as_str(diags[src].message)),
+                fixable: diags[src].fixable,
+                fixed: diags[src].fixed,
+                edit: LintEdit.{
+                    offset: diags[src].edit.offset,
+                    length: diags[src].edit.length,
+                    replacement: String.from_str(String.as_str(diags[src].edit.replacement)),
+                },
+            },
+        )
+    }
+    diags = move sorted
+}
+
+fn run_single_lint_pass(file_path: Str, content: Str, inout out: Vec[LintDiag]) -> bool needs Alloc {
+    Vec.clear(inout out)
+    var sm = source.new()
+    var strings = intern.new()
+    var diags = diag.new()
+    let fid = source.add_file_str(inout sm, file_path, content)
+    let tokens = lexer.lex_file(fid, sm, inout strings, inout diags)
+
+    if diag.has_errors(diags) {
+        push_syntax_diags(diags, sm, file_path, inout out)
+        return true
+    }
+
+    var pool = ast.new()
+    var parse_diags = diag.new()
+    let file_root = parser.parse_file(tokens, sm, inout strings, inout pool, inout parse_diags)
+    if diag.has_errors(parse_diags) {
+        push_syntax_diags(parse_diags, sm, file_path, inout out)
+        return true
+    }
+
+    let src = source.file_bytes(sm, fid)
+    let len = u32.trunc(Slice.len(src))
+    let tok_end = token_end_index(tokens)
+
+    // Collect string and byte literal byte ranges so the tab check skips tabs inside literals.
+    var literal_ranges = Vec.[ByteRange].new()
+    var ti: usize = 1usize
+    loop {
+        if ti >= tok_end {
+            break
+        }
+        let kind = tokens.kinds[ti]
+        if (kind == token.TOK_STRING_LIT) or (kind == token.TOK_BYTE_LIT) {
+            Vec.push(inout literal_ranges, ByteRange.{ start: tokens.offs[ti], end: tokens.offs[ti] + tokens.lens[ti] })
+        }
+        ti = ti + 1usize
+    }
+
+    // 1. Line-based checks: trailing whitespace and hard tabs outside literals.
+    var line_start: u32 = 0u32
+    loop {
+        if line_start > len {
+            break
+        }
+        var line_end = line_start
+        loop {
+            if (line_end >= len) or (src[usize.from(line_end)] == '\n') {
+                break
+            }
+            line_end = line_end + 1u32
+        }
+        var content_end = line_end
+        if (content_end > line_start) and (src[usize.from(content_end - 1u32)] == '\r') {
+            content_end = content_end - 1u32
+        }
+        var trim_end = content_end
+        loop {
+            if trim_end <= line_start {
+                break
+            }
+            let ch = src[usize.from(trim_end - 1u32)]
+            if (ch == ' ') or (ch == '\t') {
+                trim_end = trim_end - 1u32
+            } else {
+                break
+            }
+        }
+        if trim_end < content_end {
+            make_warning_diag(
+                sm,
+                fid,
+                file_path,
+                trim_end,
+                "W_LINT_TRAILING_WHITESPACE",
+                "trailing whitespace at end of line",
+                true,
+                LintEdit.{ offset: trim_end, length: content_end - trim_end, replacement: String.new() },
+                inout out,
+            )
+        }
+        var p = line_start
+        loop {
+            if p >= trim_end {
+                break
+            }
+            if (src[usize.from(p)] == '\t') and (!inside_literal(literal_ranges, p)) {
+                make_warning_diag(
+                    sm,
+                    fid,
+                    file_path,
+                    p,
+                    "W_LINT_HARD_TAB",
+                    "hard tab character outside literal",
+                    true,
+                    LintEdit.{ offset: p, length: 1u32, replacement: String.from_str("    ") },
+                    inout out,
+                )
+            }
+            p = p + 1u32
+        }
+        if line_end >= len {
+            break
+        }
+        line_start = line_end + 1u32
+    }
+
+    // 2. Duplicate imports in the same module.
+    let fr_idx = usize.from(file_root)
+    if (file_root != ast.INVALID_NODE) and (fr_idx < Vec.len(pool.kinds)) and (pool.kinds[fr_idx] == ast.NODE_FILE) {
+        let start = pool.a[fr_idx]
+        let count = pool.b[fr_idx]
+        var seen_imports = Vec.[SeenImport].new()
+        for i in 0u32..count {
+            let lidx = usize.from(start) + usize.from(i)
+            if lidx >= Vec.len(pool.lists) {
+                break
+            }
+            let decl = pool.lists[lidx]
+            let didx = usize.from(decl)
+            if (decl == ast.INVALID_NODE) or (didx >= Vec.len(pool.kinds)) or (pool.kinds[didx] != ast.NODE_IMPORT_DECL) {
+                continue
+            }
+            let name_sym = pool.names[didx]
+            if name_sym == intern.INVALID_SYM {
+                continue
+            }
+            let mod_path = intern.get(strings, name_sym)
+            let alias = if pool.a[didx] != intern.INVALID_SYM {
+                intern.get(strings, pool.a[didx])
+            } else {
+                last_path_segment(mod_path)
+            }
+
+            var seen_mod = false
+            var exact_dup = false
+            let sn = Vec.len(seen_imports)
+            for si in 0usize..sn {
+                if String.as_str(seen_imports[si].mod_path) == mod_path {
+                    seen_mod = true
+                    if String.as_str(seen_imports[si].alias) == alias {
+                        exact_dup = true
+                    }
+                }
+            }
+            if seen_mod {
+                let sp = ast.span_of(pool, decl)
+                var fixable = false
+                var edit = empty_edit()
+                if exact_dup and (sp.off <= len) and ((u64.from(sp.off) + u64.from(sp.len)) <= u64.from(len)) {
+                    var del_start = sp.off
+                    loop {
+                        if (del_start == 0u32) or (src[usize.from(del_start - 1u32)] == '\n') {
+                            break
+                        }
+                        del_start = del_start - 1u32
+                    }
+                    var del_end = sp.off + sp.len
+                    loop {
+                        if del_end >= len {
+                            break
+                        }
+                        let ch = src[usize.from(del_end)]
+                        if (ch == ' ') or (ch == '\t') or (ch == '\r') {
+                            del_end = del_end + 1u32
+                        } else {
+                            break
+                        }
+                    }
+                    let prefix_clean = is_whitespace_only(Slice.sub(src, usize.from(del_start), usize.from(sp.off)))
+                    let suffix_ends_line = (del_end == len) or (src[usize.from(del_end)] == '\n')
+                    if prefix_clean and suffix_ends_line {
+                        if (del_end < len) and (src[usize.from(del_end)] == '\n') {
+                            del_end = del_end + 1u32
+                        }
+                        fixable = true
+                        edit = LintEdit.{ offset: del_start, length: del_end - del_start, replacement: String.new() }
+                    }
+                }
+                let msg = String.fmt("duplicate import of module '{}'", mod_path)
+                make_warning_diag(
+                    sm,
+                    fid,
+                    file_path,
+                    sp.off,
+                    "W_LINT_DUPLICATE_IMPORT",
+                    String.as_str(msg),
+                    fixable,
+                    move edit,
+                    inout out,
+                )
+            }
+            Vec.push(
+                inout seen_imports,
+                SeenImport.{ mod_path: String.from_str(mod_path), alias: String.from_str(alias) },
+            )
+        }
+    }
+
+    // 3. Redundant boolean comparisons (token-balanced) and empty `else {}` blocks.
+    let node_len = Vec.len(pool.kinds)
+    var ni: usize = 1usize
+    loop {
+        if ni >= node_len {
+            break
+        }
+        let kind = pool.kinds[ni]
+        if (kind == ast.NODE_BINARY_EXPR) and (u8.trunc(pool.c[ni]) == token.TOK_EQ_EQ) {
+            let lhs = pool.a[ni]
+            let rhs = pool.b[ni]
+            let full_span = ast.span_of(pool, u32.trunc(ni))
+            let op_off = pool.extra[ni]
+            let op_tok = find_token_starting_at(tokens, tok_end, op_off)
+            if (op_tok == 0usize) or (tokens.kinds[op_tok] != token.TOK_EQ_EQ) {
+                ni = ni + 1usize
+                continue
+            }
+
+            let (rhs_is_bool, rhs_bool) = check_bool_literal(pool, rhs)
+            let (lhs_is_bool, lhs_bool) = check_bool_literal(pool, lhs)
+            if rhs_is_bool {
+                let lhs_span = ast.span_of(pool, lhs)
+                let rhs_span = ast.span_of(pool, rhs)
+                let rhs_tok = find_token_starting_at(tokens, tok_end, rhs_span.off)
+                let lhs_first_tok = find_token_starting_at(tokens, tok_end, lhs_span.off)
+                let lhs_last_tok = find_token_ending_at(tokens, tok_end, lhs_span.off + lhs_span.len)
+                var balanced = (rhs_tok == (op_tok + 1usize)) and (lhs_first_tok != 0usize) and
+                    (lhs_last_tok != 0usize) and (lhs_first_tok <= lhs_last_tok) and (lhs_last_tok < op_tok)
+                if balanced {
+                    var t = lhs_last_tok + 1usize
+                    loop {
+                        if t >= op_tok {
+                            break
+                        }
+                        if tokens.kinds[t] != token.TOK_RPAREN {
+                            balanced = false
+                            break
+                        }
+                        t = t + 1usize
+                    }
+                }
+                var lhs_start_tok = lhs_first_tok
+                if balanced {
+                    var needed_opens: i32 = 0
+                    var t = op_tok - 1usize
+                    loop {
+                        if tokens.kinds[t] == token.TOK_RPAREN {
+                            needed_opens = needed_opens + 1
+                        } else if tokens.kinds[t] == token.TOK_LPAREN {
+                            needed_opens = needed_opens - 1
+                            if needed_opens < 0 {
+                                balanced = false
+                                break
+                            }
+                        }
+                        if t == lhs_first_tok {
+                            break
+                        }
+                        t = t - 1usize
+                    }
+                    loop {
+                        if (!balanced) or (needed_opens <= 0) {
+                            break
+                        }
+                        if (lhs_start_tok > 1usize) and (tokens.kinds[lhs_start_tok - 1usize] == token.TOK_LPAREN) {
+                            lhs_start_tok = lhs_start_tok - 1usize
+                            needed_opens = needed_opens - 1
+                        } else {
+                            balanced = false
+                        }
+                    }
+                }
+                if balanced {
+                    let lhs_end_tok = op_tok - 1usize
+                    let lhs_start_byte = tokens.offs[lhs_start_tok]
+                    let lhs_end_byte = tokens.offs[lhs_end_tok] + tokens.lens[lhs_end_tok]
+                    let rhs_end_byte = tokens.offs[rhs_tok] + tokens.lens[rhs_tok]
+                    if rhs_bool {
+                        make_warning_diag(
+                            sm,
+                            fid,
+                            file_path,
+                            lhs_start_byte,
+                            "W_LINT_REDUNDANT_BOOL_CMP",
+                            "redundant boolean comparison '== true'",
+                            true,
+                            LintEdit.{ offset: lhs_end_byte, length: rhs_end_byte - lhs_end_byte, replacement: String.new() },
+                            inout out,
+                        )
+                    } else {
+                        let lhs_text = Slice.sub(src, usize.from(lhs_start_byte), usize.from(lhs_end_byte))
+                        let already_wrapped = has_single_enclosing_parens(tokens, lhs_start_tok, lhs_end_tok)
+                        let repl = if already_wrapped or is_simple_for_negation(pool, lhs) {
+                            String.fmt("!{}", lhs_text)
+                        } else {
+                            String.fmt("!({})", lhs_text)
+                        }
+                        make_warning_diag(
+                            sm,
+                            fid,
+                            file_path,
+                            lhs_start_byte,
+                            "W_LINT_REDUNDANT_BOOL_CMP",
+                            "redundant boolean comparison '== false'",
+                            true,
+                            LintEdit.{ offset: lhs_start_byte, length: rhs_end_byte - lhs_start_byte, replacement: move repl },
+                            inout out,
+                        )
+                    }
+                } else {
+                    let msg = if rhs_bool {
+                        "redundant boolean comparison '== true'"
+                    } else {
+                        "redundant boolean comparison '== false'"
+                    }
+                    make_warning_diag(
+                        sm,
+                        fid,
+                        file_path,
+                        full_span.off,
+                        "W_LINT_REDUNDANT_BOOL_CMP",
+                        msg,
+                        false,
+                        empty_edit(),
+                        inout out,
+                    )
+                }
+            } else if lhs_is_bool {
+                let lhs_span = ast.span_of(pool, lhs)
+                let rhs_span = ast.span_of(pool, rhs)
+                let lhs_tok = find_token_starting_at(tokens, tok_end, lhs_span.off)
+                let rhs_first_tok = find_token_starting_at(tokens, tok_end, rhs_span.off)
+                let rhs_last_tok = find_token_ending_at(tokens, tok_end, rhs_span.off + rhs_span.len)
+                var balanced = (lhs_tok != 0usize) and ((lhs_tok + 1usize) == op_tok) and
+                    (rhs_first_tok != 0usize) and (rhs_last_tok != 0usize) and
+                    (op_tok < rhs_first_tok) and (rhs_first_tok <= rhs_last_tok)
+                if balanced {
+                    var t = op_tok + 1usize
+                    loop {
+                        if t >= rhs_first_tok {
+                            break
+                        }
+                        if tokens.kinds[t] != token.TOK_LPAREN {
+                            balanced = false
+                            break
+                        }
+                        t = t + 1usize
+                    }
+                }
+                var rhs_end_tok = rhs_last_tok
+                if balanced {
+                    var needed_closes: i32 = 0
+                    var t = op_tok + 1usize
+                    loop {
+                        if t > rhs_last_tok {
+                            break
+                        }
+                        if tokens.kinds[t] == token.TOK_LPAREN {
+                            needed_closes = needed_closes + 1
+                        } else if tokens.kinds[t] == token.TOK_RPAREN {
+                            needed_closes = needed_closes - 1
+                            if needed_closes < 0 {
+                                balanced = false
+                                break
+                            }
+                        }
+                        t = t + 1usize
+                    }
+                    loop {
+                        if (!balanced) or (needed_closes <= 0) {
+                            break
+                        }
+                        if ((rhs_end_tok + 1usize) < tok_end) and (tokens.kinds[rhs_end_tok + 1usize] == token.TOK_RPAREN) {
+                            rhs_end_tok = rhs_end_tok + 1usize
+                            needed_closes = needed_closes - 1
+                        } else {
+                            balanced = false
+                        }
+                    }
+                }
+                if balanced {
+                    let rhs_start_tok = op_tok + 1usize
+                    let lhs_start_byte = tokens.offs[lhs_tok]
+                    let rhs_start_byte = tokens.offs[rhs_start_tok]
+                    let rhs_end_byte = tokens.offs[rhs_end_tok] + tokens.lens[rhs_end_tok]
+                    if lhs_bool {
+                        make_warning_diag(
+                            sm,
+                            fid,
+                            file_path,
+                            lhs_start_byte,
+                            "W_LINT_REDUNDANT_BOOL_CMP",
+                            "redundant boolean comparison 'true =='",
+                            true,
+                            LintEdit.{ offset: lhs_start_byte, length: rhs_start_byte - lhs_start_byte, replacement: String.new() },
+                            inout out,
+                        )
+                    } else {
+                        let rhs_text = Slice.sub(src, usize.from(rhs_start_byte), usize.from(rhs_end_byte))
+                        let already_wrapped = has_single_enclosing_parens(tokens, rhs_start_tok, rhs_end_tok)
+                        let repl = if already_wrapped or is_simple_for_negation(pool, rhs) {
+                            String.fmt("!{}", rhs_text)
+                        } else {
+                            String.fmt("!({})", rhs_text)
+                        }
+                        make_warning_diag(
+                            sm,
+                            fid,
+                            file_path,
+                            lhs_start_byte,
+                            "W_LINT_REDUNDANT_BOOL_CMP",
+                            "redundant boolean comparison 'false =='",
+                            true,
+                            LintEdit.{ offset: lhs_start_byte, length: rhs_end_byte - lhs_start_byte, replacement: move repl },
+                            inout out,
+                        )
+                    }
+                } else {
+                    let msg = if lhs_bool {
+                        "redundant boolean comparison 'true =='"
+                    } else {
+                        "redundant boolean comparison 'false =='"
+                    }
+                    make_warning_diag(
+                        sm,
+                        fid,
+                        file_path,
+                        full_span.off,
+                        "W_LINT_REDUNDANT_BOOL_CMP",
+                        msg,
+                        false,
+                        empty_edit(),
+                        inout out,
+                    )
+                }
+            }
+        } else if kind == ast.NODE_IF_EXPR {
+            let then_blk = pool.b[ni]
+            let else_branch = pool.c[ni]
+            let eb_idx = usize.from(else_branch)
+            if (else_branch == ast.INVALID_NODE) or (eb_idx >= node_len) or (pool.kinds[eb_idx] != ast.NODE_BLOCK) {
+                ni = ni + 1usize
+                continue
+            }
+            if pool.b[eb_idx] != 0u32 {
+                ni = ni + 1usize
+                continue
+            }
+            let else_span = ast.span_of(pool, else_branch)
+            if (else_span.len < 2u32) or ((u64.from(else_span.off) + u64.from(else_span.len)) > u64.from(len)) {
+                ni = ni + 1usize
+                continue
+            }
+            let e_off = usize.from(else_span.off)
+            let e_end = usize.from(else_span.off + else_span.len)
+            if (src[e_off] != '{') or (src[e_end - 1usize] != '}') {
+                ni = ni + 1usize
+                continue
+            }
+            let inside = Slice.sub(src, e_off + 1usize, e_end - 1usize)
+            if !is_whitespace_only(inside) {
+                ni = ni + 1usize
+                continue
+            }
+
+            var fixable = false
+            var edit = empty_edit()
+            if (then_blk != ast.INVALID_NODE) and (usize.from(then_blk) < node_len) {
+                let then_span = ast.span_of(pool, then_blk)
+                let then_end = then_span.off + then_span.len
+                if then_end <= else_span.off {
+                    let between = Slice.sub(src, usize.from(then_end), usize.from(else_span.off))
+                    match find_substr(between, "else") {
+                        .Some(ep) => {
+                            let before_else = Slice.sub(between, 0usize, ep)
+                            let after_else = Slice.sub(between, ep + 4usize, Slice.len(between))
+                            if is_whitespace_only(before_else) and is_whitespace_only(after_else) {
+                                fixable = true
+                                edit = LintEdit.{
+                                    offset: then_end,
+                                    length: (else_span.off + else_span.len) - then_end,
+                                    replacement: String.new(),
+                                }
+                            }
+                        }
+                        .None => {}
+                    }
+                }
+            }
+            make_warning_diag(
+                sm,
+                fid,
+                file_path,
+                else_span.off,
+                "W_LINT_EMPTY_ELSE",
+                "empty 'else {}' block",
+                fixable,
+                move edit,
+                inout out,
+            )
+        }
+        ni = ni + 1usize
+    }
+
+    sort_diags(inout out)
+    false
+}
+
+fn sort_edit_indices(in diags: Vec[LintDiag], inout indices: Vec[usize]) {
+    let n = Vec.len(indices)
+    if n < 2usize {
+        return
+    }
+    var i: usize = 1usize
+    loop {
+        if i >= n {
+            break
+        }
+        let key = indices[i]
+        let key_off = diags[key].edit.offset
+        let key_len = diags[key].edit.length
+        var j = i
+        loop {
+            if j == 0usize {
+                break
+            }
+            let prev = indices[j - 1usize]
+            let prev_off = diags[prev].edit.offset
+            let prev_len = diags[prev].edit.length
+            let should_swap = (prev_off > key_off) or ((prev_off == key_off) and (prev_len < key_len))
+            if !should_swap {
+                break
+            }
+            indices[j] = prev
+            j = j - 1usize
+        }
+        indices[j] = key
+        i = i + 1usize
+    }
+}
+
+fn apply_selected_edits(
+    cur_s: Str,
+    in diags: Vec[LintDiag],
+    in selected: Vec[usize],
+) -> String needs Alloc {
+    let cur_len = Slice.len(cur_s)
+    var next_buf = String.with_capacity(cur_len + 64usize)
+    var cursor: usize = 0usize
+    let scnt = Vec.len(selected)
+    for si in 0usize..scnt {
+        let idx = selected[si]
+        let off = usize.from(diags[idx].edit.offset)
+        let elen = usize.from(diags[idx].edit.length)
+        if off > cursor {
+            String.push_str(inout next_buf, Slice.sub(cur_s, cursor, off))
+        }
+        String.push_str(inout next_buf, String.as_str(diags[idx].edit.replacement))
+        cursor = off + elen
+    }
+    if cursor < cur_len {
+        String.push_str(inout next_buf, Slice.sub(cur_s, cursor, cur_len))
+    }
+    next_buf
+}
+
+pub fn lint_stria_source(file_path: Str, content: Str, apply_fixes: bool) -> LintFileResult needs Alloc {
+    var updated = String.from_str(content)
+    var content_changed = false
+    var fixed_count: u32 = 0u32
+
+    if !apply_fixes {
+        var pass_diags = Vec.[LintDiag].new()
+        let has_syn = run_single_lint_pass(file_path, content, inout pass_diags)
+        return LintFileResult.{
+            diagnostics: move pass_diags,
+            updated_content: move updated,
+            content_changed: false,
+            has_syntax_errors: has_syn,
+            fixed_count: 0u32,
+        }
+    }
+
+    for pass_idx in 0u32..4u32 {
+        var pass_diags = Vec.[LintDiag].new()
+        let has_syn = run_single_lint_pass(file_path, String.as_str(updated), inout pass_diags)
+        if has_syn {
+            if pass_idx == 0u32 {
+                content_changed = false
+                fixed_count = 0u32
+            }
+            return LintFileResult.{
+                diagnostics: move pass_diags,
+                updated_content: move updated,
+                content_changed: content_changed,
+                has_syntax_errors: true,
+                fixed_count: fixed_count,
+            }
+        }
+        let dcount = Vec.len(pass_diags)
+        var fix_indices = Vec.[usize].new()
+        for i in 0usize..dcount {
+            if pass_diags[i].fixable {
+                Vec.push(inout fix_indices, i)
+            }
+        }
+        if Vec.len(fix_indices) == 0usize {
+            return LintFileResult.{
+                diagnostics: move pass_diags,
+                updated_content: move updated,
+                content_changed: content_changed,
+                has_syntax_errors: false,
+                fixed_count: fixed_count,
+            }
+        }
+
+        sort_edit_indices(pass_diags, inout fix_indices)
+
+        let cur_len = String.len(updated)
+        var selected = Vec.[usize].new()
+        var last_end: u32 = 0u32
+        let fcnt = Vec.len(fix_indices)
+        for fi in 0usize..fcnt {
+            let idx = fix_indices[fi]
+            let off = pass_diags[idx].edit.offset
+            let elen = pass_diags[idx].edit.length
+            if (usize.from(off) + usize.from(elen)) > cur_len {
+                continue
+            }
+            if (Vec.len(selected) > 0usize) and (off < last_end) {
+                continue
+            }
+            Vec.push(inout selected, idx)
+            last_end = off + elen
+        }
+        if Vec.len(selected) == 0usize {
+            return LintFileResult.{
+                diagnostics: move pass_diags,
+                updated_content: move updated,
+                content_changed: content_changed,
+                has_syntax_errors: false,
+                fixed_count: fixed_count,
+            }
+        }
+
+        let scnt = Vec.len(selected)
+        let next_buf = apply_selected_edits(String.as_str(updated), pass_diags, selected)
+        updated = move next_buf
+        fixed_count = fixed_count + u32.trunc(scnt)
+        content_changed = true
+    }
+
+    var final_diags = Vec.[LintDiag].new()
+    let final_syn = run_single_lint_pass(file_path, String.as_str(updated), inout final_diags)
+    LintFileResult.{
+        diagnostics: move final_diags,
+        updated_content: move updated,
+        content_changed: content_changed,
+        has_syntax_errors: final_syn,
+        fixed_count: fixed_count,
+    }
+}
+
+pub fn render_lint_human(in diags: Vec[LintDiag], dry_run: bool) -> String needs Alloc {
+    var out = String.with_capacity(256usize)
+    let n = Vec.len(diags)
+    for i in 0usize..n {
+        String.push_str(inout out, String.as_str(diags[i].file))
+        String.push_str(inout out, ":")
+        diag.push_u32_dec(inout out, diags[i].line)
+        String.push_str(inout out, ":")
+        diag.push_u32_dec(inout out, diags[i].col)
+        String.push_str(inout out, ": ")
+        String.push_str(inout out, String.as_str(diags[i].severity))
+        String.push_str(inout out, " [")
+        String.push_str(inout out, String.as_str(diags[i].code))
+        String.push_str(inout out, "]: ")
+        String.push_str(inout out, String.as_str(diags[i].message))
+        if dry_run and diags[i].fixable {
+            String.push_str(inout out, " (autofix available)")
+        }
+        String.push_str(inout out, "\n")
+    }
+    out
+}
+
+pub fn render_lint_json(in diags: Vec[LintDiag], fixed_count: u32, dry_run: bool, ok: bool) -> String needs Alloc {
+    var out = String.with_capacity(256usize)
+    String.push_str(inout out, "{\"ok\":")
+    String.push_str(inout out, if ok { "true" } else { "false" })
+    String.push_str(inout out, ",\"fixed\":")
+    diag.push_u32_dec(inout out, fixed_count)
+    String.push_str(inout out, ",\"dry_run\":")
+    String.push_str(inout out, if dry_run { "true" } else { "false" })
+    String.push_str(inout out, ",\"diagnostics\":[")
+    let n = Vec.len(diags)
+    for i in 0usize..n {
+        if i > 0usize {
+            String.push_str(inout out, ",")
+        }
+        String.push_str(inout out, "{\"file\":")
+        diag.push_json_escaped(inout out, String.as_str(diags[i].file))
+        String.push_str(inout out, ",\"line\":")
+        diag.push_u32_dec(inout out, diags[i].line)
+        String.push_str(inout out, ",\"col\":")
+        diag.push_u32_dec(inout out, diags[i].col)
+        String.push_str(inout out, ",\"code\":")
+        diag.push_json_escaped(inout out, String.as_str(diags[i].code))
+        String.push_str(inout out, ",\"severity\":")
+        diag.push_json_escaped(inout out, String.as_str(diags[i].severity))
+        String.push_str(inout out, ",\"message\":")
+        diag.push_json_escaped(inout out, String.as_str(diags[i].message))
+        String.push_str(inout out, ",\"fixable\":")
+        String.push_str(inout out, if diags[i].fixable { "true" } else { "false" })
+        String.push_str(inout out, ",\"fixed\":")
+        String.push_str(inout out, if diags[i].fixed { "true" } else { "false" })
+        if diags[i].fixable {
+            String.push_str(inout out, ",\"replacement\":")
+            diag.push_json_escaped(inout out, String.as_str(diags[i].edit.replacement))
+        }
+        String.push_str(inout out, "}")
+    }
+    String.push_str(inout out, "]}\n")
+    out
+}
+
+pub fn run_lint(args: view [Str]) -> i32 needs Alloc {
+    let argc = Slice.len(args)
+    var fix_mode = false
+    var dry_run = false
+    var json_mode = false
+    var inputs = Vec.[String].new()
+    for i in 2usize..argc {
+        let arg = args[i]
+        if arg == "--fix" {
+            fix_mode = true
+        } else if arg == "--dry-run" {
+            dry_run = true
+        } else if arg == "--json" {
+            json_mode = true
+        } else if (Slice.len(arg) > 0usize) and (arg[0usize] == '-') {
+            let msg = String.fmt("stria lint: unknown flag '{}'\n", arg)
+            let _ = os.write_stderr(String.as_str(msg))
+            return 1
+        } else {
+            Vec.push(inout inputs, String.from_str(arg))
+        }
+    }
+    if Vec.len(inputs) == 0usize {
+        let _ = os.write_stderr("stria lint: expected at least one <file.stria | dir>\n")
+        return 1
+    }
+
+    let collected = fmt.collect_stria_files(inputs)
+    if !collected.ok {
+        let msg = String.fmt("stria lint: {}\n", String.as_str(collected.error))
+        let _ = os.write_stderr(String.as_str(msg))
+        return 1
+    }
+
+    var all_diags = Vec.[LintDiag].new()
+    var total_fixed: u32 = 0u32
+    let apply_fixes = fix_mode and (!dry_run)
+    let fcount = Vec.len(collected.files)
+    for fi in 0usize..fcount {
+        let file = String.as_str(collected.files[fi])
+        let maybe_orig = os.read_file_string(file)
+        var original = String.new()
+        match move maybe_orig {
+            .Some(s) => { original = move s }
+            .None => {
+                let msg = String.fmt("stria lint: failed to open '{}'\n", file)
+                let _ = os.write_stderr(String.as_str(msg))
+                return 1
+            }
+        }
+        let res = lint_stria_source(file, String.as_str(original), apply_fixes)
+        if apply_fixes and (!res.has_syntax_errors) and res.content_changed {
+            if !os.write_file_atomic(file, String.as_str(res.updated_content)) {
+                let msg = String.fmt("stria lint: failed to write '{}'\n", file)
+                let _ = os.write_stderr(String.as_str(msg))
+                return 1
+            }
+        }
+        total_fixed = total_fixed + res.fixed_count
+        let dn = Vec.len(res.diagnostics)
+        for di in 0usize..dn {
+            Vec.push(
+                inout all_diags,
+                LintDiag.{
+                    file: String.from_str(String.as_str(res.diagnostics[di].file)),
+                    line: res.diagnostics[di].line,
+                    col: res.diagnostics[di].col,
+                    code: String.from_str(String.as_str(res.diagnostics[di].code)),
+                    severity: String.from_str(String.as_str(res.diagnostics[di].severity)),
+                    message: String.from_str(String.as_str(res.diagnostics[di].message)),
+                    fixable: res.diagnostics[di].fixable,
+                    fixed: res.diagnostics[di].fixed,
+                    edit: LintEdit.{
+                        offset: res.diagnostics[di].edit.offset,
+                        length: res.diagnostics[di].edit.length,
+                        replacement: String.from_str(String.as_str(res.diagnostics[di].edit.replacement)),
+                    },
+                },
+            )
+        }
+    }
+
+    let ok = Vec.len(all_diags) == 0usize
+    if json_mode {
+        let js = render_lint_json(all_diags, total_fixed, dry_run, ok)
+        let _ = os.write_stdout(String.as_str(js))
+    } else if !ok {
+        let human = render_lint_human(all_diags, dry_run)
+        let _ = os.write_stdout(String.as_str(human))
+    }
+    if ok { 0 } else { 1 }
+}
+
+test "lint detects all 5 rules renders json and safely autofixes preserving literals" {
+    let dirty =
+        "module lint_case\n\nimport std/core\nimport std/core\n\nfn check_flags(a: bool, b: bool) -> i32 {   \n\tlet literal_tab = \"a\tb\"\n    let _ = literal_tab\n    if a == true {\n        let _ = 1\n    } else {}\n    if (a and b) == false {\n        return 1\n    }\n    if false == b {\n        return 2\n    }\n    0\n}\n"
+
+    let dry = lint_stria_source("lint_case.stria", dirty, false)
+    assert(!dry.has_syntax_errors)
+    let js = render_lint_json(dry.diagnostics, dry.fixed_count, true, false)
+    let jss = String.as_str(js)
+    match find_substr(jss, "W_LINT_TRAILING_WHITESPACE") { .Some(_) => {}, .None => assert(false) }
+    match find_substr(jss, "W_LINT_HARD_TAB") { .Some(_) => {}, .None => assert(false) }
+    match find_substr(jss, "W_LINT_DUPLICATE_IMPORT") { .Some(_) => {}, .None => assert(false) }
+    match find_substr(jss, "W_LINT_REDUNDANT_BOOL_CMP") { .Some(_) => {}, .None => assert(false) }
+    match find_substr(jss, "W_LINT_EMPTY_ELSE") { .Some(_) => {}, .None => assert(false) }
+
+    let fixed = lint_stria_source("lint_case.stria", dirty, true)
+    assert(!fixed.has_syntax_errors)
+    assert(fixed.content_changed)
+    assert(fixed.fixed_count >= 5u32)
+    assert(Vec.len(fixed.diagnostics) == 0usize)
+    let fs = String.as_str(fixed.updated_content)
+    match find_substr(fs, "let literal_tab = \"a\tb\"") { .Some(_) => {}, .None => assert(false) }
+    match find_substr(fs, "if !(a and b)") { .Some(_) => {}, .None => assert(false) }
+    match find_substr(fs, "if !b") { .Some(_) => {}, .None => assert(false) }
+    match find_substr(fs, "== true") { .Some(_) => assert(false), .None => {} }
+    match find_substr(fs, "else {}") { .Some(_) => assert(false), .None => {} }
+}
+
+test "lint balances parens with comments and refuses syntax-broken files" {
+    let paren_src =
+        "module paren_cases\nfn f(a: bool, b: bool) -> i32 {\n    if ((a) and b) == false {\n        return 1\n    }\n    if false == ((a) and b) {\n        return 2\n    }\n    if a {\n        return 3\n    } else { // keep comment\n    }\n    0\n}\n"
+    let res = lint_stria_source("paren_cases.stria", paren_src, true)
+    assert(!res.has_syntax_errors)
+    assert(Vec.len(res.diagnostics) == 0usize)
+    let rs = String.as_str(res.updated_content)
+    match find_substr(rs, "if !((a) and b) {") { .Some(_) => {}, .None => assert(false) }
+    match find_substr(rs, "// keep comment") { .Some(_) => {}, .None => assert(false) }
+
+    let broken = "module bad\nfn f(a: i32, b: i32) -> bool {\n    a | b == true\n}\n"
+    let bad_res = lint_stria_source("bad.stria", broken, true)
+    assert(bad_res.has_syntax_errors)
+    assert(!bad_res.content_changed)
+    assert(bad_res.fixed_count == 0u32)
+    assert(String.as_str(bad_res.updated_content) == broken)
+}
