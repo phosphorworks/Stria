@@ -98,6 +98,9 @@ enum class TargetKind : uint8_t {
     TableIsAlive,
     CPtrNull,
     CPtrIsNull,
+    CPtrFromAddr,
+    CPtrToAddr,
+    CPtrAsCStr,
     IdNull,
     VecNew,
     VecWithCapacity,
@@ -388,6 +391,7 @@ struct FnDeclInfo
     uint32_t ensuresResultLocalId = 0;
     std::string externSymbol;
     std::string externLinkLib;
+    uint32_t externVariadicAfter = 0;
 };
 
 struct ConstValue

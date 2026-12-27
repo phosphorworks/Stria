@@ -4084,7 +4084,10 @@ private:
                 if (fn.params.empty()) {
                     m_out << "void";
                 } else {
-                    for (size_t i = 0; i < fn.params.size(); ++i) {
+                    const bool hasVariadic = fn.externVariadicAfter > 0 && fn.externVariadicAfter < fn.params.size();
+                    const size_t fixedCount =
+                        hasVariadic ? static_cast<size_t>(fn.externVariadicAfter) : fn.params.size();
+                    for (size_t i = 0; i < fixedCount; ++i) {
                         if (i > 0) {
                             m_out << ", ";
                         }
@@ -4092,6 +4095,9 @@ private:
                         if (passParamByPtr(fn.params[i].type, fn.params[i].mode)) {
                             m_out << '*';
                         }
+                    }
+                    if (hasVariadic) {
+                        m_out << ", ...";
                     }
                 }
                 m_out << ");\n";
@@ -10981,6 +10987,14 @@ private:
         if (tk == TargetKind::CPtrNull) {
             return "((" + cType(static_cast<TypeId>(target)) + ")NULL)";
         }
+        if (tk == TargetKind::CPtrFromAddr) {
+            const NodeId argExpr = m_ast.a[listItem(s, 0)];
+            const std::string av = emitExpr(argExpr, out, ind);
+            if (m_sema.nodeTypes[argExpr] == kNeverType || av.empty()) {
+                return {};
+            }
+            return "((" + cType(static_cast<TypeId>(target)) + ")(uintptr_t)(" + av + "))";
+        }
         if (tk == TargetKind::CPtrIsNull) {
             const NodeId argExpr = m_ast.a[listItem(s, 0)];
             const std::string av = emitExpr(argExpr, out, ind);
@@ -10988,6 +11002,22 @@ private:
                 return {};
             }
             return "((" + av + ") == NULL)";
+        }
+        if (tk == TargetKind::CPtrToAddr) {
+            const NodeId argExpr = m_ast.a[listItem(s, 0)];
+            const std::string av = emitExpr(argExpr, out, ind);
+            if (m_sema.nodeTypes[argExpr] == kNeverType || av.empty()) {
+                return {};
+            }
+            return "((uint64_t)(uintptr_t)(" + av + "))";
+        }
+        if (tk == TargetKind::CPtrAsCStr) {
+            const NodeId argExpr = m_ast.a[listItem(s, 0)];
+            const std::string av = emitExpr(argExpr, out, ind);
+            if (m_sema.nodeTypes[argExpr] == kNeverType || av.empty()) {
+                return {};
+            }
+            return "((stria_cstr)(" + av + "))";
         }
         if (tk == TargetKind::BuiltinErrorTraceLen) {
             const NodeId argExpr = m_ast.a[listItem(s, 0)];

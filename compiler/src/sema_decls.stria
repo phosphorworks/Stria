@@ -17,6 +17,42 @@ import sys/os as os
 import token
 import types
 
+fn is_valid_c_identifier(s: Str) -> bool {
+    let n = Slice.len(s)
+    if n == 0usize {
+        return false
+    }
+    let first = s[0usize]
+    let first_ok = ((first >= 'a') and (first <= 'z')) or ((first >= 'A') and (first <= 'Z')) or (first == '_')
+    if !first_ok {
+        return false
+    }
+    for i in 0usize..n {
+        let c = s[i]
+        let ok = ((c >= 'a') and (c <= 'z')) or ((c >= 'A') and (c <= 'Z')) or ((c >= '0') and (c <= '9')) or (c == '_')
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+fn is_safe_link_lib_name(s: Str) -> bool {
+    let n = Slice.len(s)
+    if (n == 0usize) or (s[0usize] == '-') {
+        return false
+    }
+    for i in 0usize..n {
+        let c = s[i]
+        let ok = ((c >= 'a') and (c <= 'z')) or ((c >= 'A') and (c <= 'Z')) or ((c >= '0') and (c <= '9')) or
+            (c == '_') or (c == '-') or (c == '.') or (c == '+')
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
 pub fn eval_const_u64(
     inout ck: sema_model.Checker,
     in pool: ast.AstPool,
@@ -1915,8 +1951,10 @@ pub fn register_module_decls(
                     .None => {}
                 }
                 let fidx = u32.trunc(Vec.len(ck.out[0usize].fns))
-                let has_body = pool.extra[usize.from(decl)] != ast.INVALID_NODE
+                var has_body = pool.extra[usize.from(decl)] != ast.INVALID_NODE
                 var is_extern = false
+                var extern_sym = String.from_str(intern.get(strings, name_sym))
+                var extern_variadic_after: u32 = 0u32
                 var is_kernel = false
                 let ls = pool.a[usize.from(decl)]
                 let lc = pool.b[usize.from(decl)]
@@ -1924,8 +1962,83 @@ pub fn register_module_decls(
                     let anode = sema_model.list_item(pool, ls, ai)
                     if (anode != ast.INVALID_NODE) and (pool.kinds[usize.from(anode)] == ast.NODE_ATTR) {
                         let an = intern.get(strings, pool.names[usize.from(anode)])
-                        if an == "extern" { is_extern = true }
-                        else if an == "kernel" { is_kernel = true }
+                        if an == "extern" {
+                            is_extern = true
+                            if has_body {
+                                diag.error(inout diags, "E_SEMA_EXTERN_INVALID", sp, "'@extern(\"C\")' function cannot have a body")
+                                has_body = false
+                            }
+                            let _ = sema_model.check_ffi_quarantine(prog, mod_id, sp, "'@extern(\"C\")' declaration", inout diags)
+                            var saw_abi = false
+                            var abi_is_c = false
+                            let aas = pool.a[usize.from(anode)]
+                            let aac = pool.b[usize.from(anode)]
+                            for aj in 0u32..aac {
+                                let arg = sema_model.list_item(pool, aas, aj)
+                                if (arg == ast.INVALID_NODE) or (pool.kinds[usize.from(arg)] != ast.NODE_ATTR_ARG) {
+                                    continue
+                                }
+                                let key_sym = pool.names[usize.from(arg)]
+                                let val_node = pool.a[usize.from(arg)]
+                                let is_str_lit = (val_node != ast.INVALID_NODE) and
+                                    (pool.kinds[usize.from(val_node)] == ast.NODE_LITERAL_EXPR) and
+                                    (pool.c[usize.from(val_node)] == u32.from(token.TOK_STRING_LIT))
+                                if key_sym == intern.INVALID_SYM {
+                                    if saw_abi or (!is_str_lit) {
+                                        diag.error(inout diags, "E_SEMA_EXTERN_INVALID", ast.span_of(pool, arg), "'@extern' expects a single ABI string argument \"C\"")
+                                    } else {
+                                        saw_abi = true
+                                        let abi_val = sema_model.unquote_string_literal(intern.get(strings, pool.names[usize.from(val_node)]))
+                                        abi_is_c = String.as_str(abi_val) == "C"
+                                    }
+                                } else {
+                                    let key_str = intern.get(strings, key_sym)
+                                    if key_str == "symbol" {
+                                        if !is_str_lit {
+                                            diag.error(inout diags, "E_SEMA_EXTERN_INVALID", ast.span_of(pool, arg), "'@extern' `symbol` must be a valid C identifier string literal")
+                                        } else {
+                                            let sym_val = sema_model.unquote_string_literal(intern.get(strings, pool.names[usize.from(val_node)]))
+                                            if !is_valid_c_identifier(String.as_str(sym_val)) {
+                                                diag.error(inout diags, "E_SEMA_EXTERN_INVALID", ast.span_of(pool, arg), "'@extern' `symbol` must be a valid C identifier string literal")
+                                            } else {
+                                                extern_sym = move sym_val
+                                            }
+                                        }
+                                    } else if key_str == "link" {
+                                        if !is_str_lit {
+                                            diag.error(inout diags, "E_SEMA_EXTERN_INVALID", ast.span_of(pool, arg), "'@extern' `link` must be a valid library name string literal")
+                                        } else {
+                                            let link_val = sema_model.unquote_string_literal(intern.get(strings, pool.names[usize.from(val_node)]))
+                                            if !is_safe_link_lib_name(String.as_str(link_val)) {
+                                                diag.error(inout diags, "E_SEMA_EXTERN_INVALID", ast.span_of(pool, arg), "'@extern' `link` must be a valid library name string literal")
+                                            }
+                                        }
+                                    } else if key_str == "variadic_after" {
+                                        let is_int_lit = (val_node != ast.INVALID_NODE) and
+                                            (pool.kinds[usize.from(val_node)] == ast.NODE_LITERAL_EXPR) and
+                                            (pool.c[usize.from(val_node)] == u32.from(token.TOK_INT_LIT))
+                                        if !is_int_lit {
+                                            diag.error(inout diags, "E_SEMA_EXTERN_INVALID", ast.span_of(pool, arg), "'@extern' `variadic_after` must be a positive integer literal")
+                                        } else {
+                                            let lit_text = String.from_str(intern.get(strings, pool.names[usize.from(val_node)]))
+                                            let parsed = sema_model.parse_int_literal(inout ck, String.as_str(lit_text))
+                                            if (!parsed.ok) or (parsed.val < 1u64) or (parsed.val > 0xFFFF_FFFFu64) {
+                                                diag.error(inout diags, "E_SEMA_EXTERN_INVALID", ast.span_of(pool, arg), "'@extern' `variadic_after` must be a positive integer literal")
+                                            } else {
+                                                extern_variadic_after = u32.trunc(parsed.val)
+                                            }
+                                        }
+                                    } else {
+                                        diag.error(inout diags, "E_SEMA_EXTERN_INVALID", ast.span_of(pool, arg), "unknown '@extern' attribute argument")
+                                    }
+                                }
+                            }
+                            if (!saw_abi) or (!abi_is_c) {
+                                diag.error(inout diags, "E_SEMA_EXTERN_INVALID", ast.span_of(pool, anode), "'@extern' only supports the \"C\" ABI")
+                            }
+                        } else if an == "kernel" {
+                            is_kernel = true
+                        }
                     }
                 }
                 let is_tailcall = sema_model.validate_tailcall_attr(pool, decl, strings, inout diags)
@@ -1976,7 +2089,8 @@ pub fn register_module_decls(
                         requires_exprs: Vec.[u32].new(),
                         ensures_exprs: Vec.[u32].new(),
                         ensures_result_local_id: 0u32,
-                        extern_symbol: String.from_str(intern.get(strings, name_sym)),
+                        extern_symbol: move extern_sym,
+                        extern_variadic_after: extern_variadic_after,
                     },
                 )
                 Vec.push(inout ck.envs[m].fn_names, name_sym)
@@ -2265,6 +2379,25 @@ pub fn resolve_all_decls(
         ck.out[0usize].fns[i].needs_caps = move needs_caps
         ck.out[0usize].fns[i].fail_types = move fail_types
         ck.out[0usize].fns[i].error_type = ety
+
+        if ck.out[0usize].fns[i].is_extern_c {
+            if Vec.len(ck.out[0usize].fns[i].fail_types) > 0usize {
+                diag.error(inout diags, "E_SEMA_EXTERN_INVALID", ast.span_of(pool, decl), "'@extern(\"C\")' function cannot declare a 'fails' clause")
+            }
+            let va = ck.out[0usize].fns[i].extern_variadic_after
+            if (va > 0u32) and (usize.from(va) >= Vec.len(ck.out[0usize].fns[i].params)) {
+                diag.error(inout diags, "E_SEMA_EXTERN_INVALID", ast.span_of(pool, decl), "'@extern' `variadic_after` must be between 1 and parameter count minus 1")
+                ck.out[0usize].fns[i].extern_variadic_after = 0u32
+            }
+            for ci in 0usize..Vec.len(ck.out[0usize].fns[i].needs_caps) {
+                if ck.out[0usize].fns[i].needs_caps[ci] != sema_model.CAP_FFI {
+                    diag.error(inout diags, "E_SEMA_EXTERN_INVALID", ast.span_of(pool, decl), "'@extern(\"C\")' function can only require `needs Ffi`")
+                }
+            }
+            var ext_caps = Vec.[u32].new()
+            Vec.push(inout ext_caps, sema_model.CAP_FFI)
+            ck.out[0usize].fns[i].needs_caps = move ext_caps
+        }
 
         // Validate @kernel signature rules and collect workgroup, FP mode, and bindings.
         if ck.out[0usize].fns[i].is_kernel {
@@ -2919,6 +3052,7 @@ pub fn instantiate_generic_fn(
             ensures_exprs: Vec.[u32].new(),
             ensures_result_local_id: 0u32,
             extern_symbol: String.new(),
+            extern_variadic_after: 0u32,
         },
     )
 

@@ -2015,7 +2015,8 @@ private:
         if (modId < m_modules.size()) {
             const auto& env = m_modules[modId];
             if (env.isStd
-                && (env.pathStr == "std/os/linux" || env.pathStr == "std/os/freebsd" || env.pathStr == "std/os/signals"
+                && (env.pathStr == "std/os/linux" || env.pathStr == "std/os/freebsd" || env.pathStr == "std/os/macos"
+                    || env.pathStr == "std/os/windows" || env.pathStr == "std/os/signals"
                     || env.pathStr == "std/sys/io_uring" || env.pathStr == "std/sys/mmap"
                     || env.pathStr == "std/rand/entropy")) {
                 return true;
@@ -2027,7 +2028,8 @@ private:
         const std::string modName = (modId < m_modules.size()) ? m_modules[modId].pathStr : std::string{};
         m_diags.error(
             "E_SEMA_FFI_QUARANTINE", sp, std::string(construct) + " is forbidden in module '" + modName + "'",
-            "use `std/os/linux`, `std/os/freebsd`, or add this module to `[package] ffi_modules` in stria.toml");
+            "use `std/os/linux`, `std/os/freebsd`, `std/os/macos`, `std/os/windows`, or add this module to `[package] "
+            "ffi_modules` in stria.toml");
         return false;
     }
 
@@ -2719,6 +2721,7 @@ private:
         std::string abiStr;
         std::string symbolStr;
         std::string linkStr;
+        uint32_t variadicAfter = 0;
         for (uint32_t i = 0; i < ac; ++i) {
             const NodeId argNode = listItem(as, i);
             if (argNode == kInvalidNode || m_ast.kinds[argNode] != NodeKind::AttrArg) {
@@ -2754,6 +2757,18 @@ private:
                     } else {
                         linkStr = std::move(valStr);
                     }
+                } else if (key == "variadic_after") {
+                    uint64_t vaCount = 0;
+                    const bool isIntLit = (valNode != kInvalidNode && m_ast.kinds[valNode] == NodeKind::LiteralExpr
+                                           && static_cast<TokenKind>(m_ast.c[valNode]) == TokenKind::IntLit
+                                           && parseConstIntMagnitude(m_strings.view(m_ast.names[valNode]), vaCount));
+                    if (!isIntLit || vaCount < 1ULL || vaCount >= fn.params.size()) {
+                        m_diags.error(
+                            "E_SEMA_EXTERN_INVALID", m_ast.spans[argNode],
+                            "'@extern' `variadic_after` must be an integer between 1 and parameter count minus 1");
+                    } else {
+                        variadicAfter = static_cast<uint32_t>(vaCount);
+                    }
                 } else {
                     m_diags.error("E_SEMA_EXTERN_INVALID", m_ast.spans[argNode],
                                   "unknown '@extern' attribute argument '" + std::string(key) + "'");
@@ -2776,6 +2791,7 @@ private:
         fn.isExternC = true;
         fn.externSymbol = symbolStr.empty() ? fnName : std::move(symbolStr);
         fn.externLinkLib = std::move(linkStr);
+        fn.externVariadicAfter = variadicAfter;
         if (!fn.externLinkLib.empty() && isSafeLinkLibName(fn.externLinkLib)
             && std::find(m_out.externLinkLibs.begin(), m_out.externLinkLibs.end(), fn.externLinkLib)
                 == m_out.externLinkLibs.end()) {
@@ -18684,29 +18700,51 @@ private:
                 if (modNode != kInvalidNode && m_ast.kinds[modNode] == NodeKind::IdentExpr) {
                     if (m_strings.view(m_ast.names[modNode]) == "CPtr") {
                         const std::string_view methodName = m_strings.view(m_ast.names[gBase]);
-                        if (methodName == "null" || methodName == "null_mut") {
-                            (void)checkFfiAccess(m_curMod, m_ast.spans[id], "'CPtr.null'");
+                        if (methodName == "null" || methodName == "null_mut" || methodName == "from_addr"
+                            || methodName == "from_addr_mut") {
+                            const bool isFromAddr = (methodName == "from_addr" || methodName == "from_addr_mut");
+                            (void)checkFfiAccess(m_curMod, m_ast.spans[id],
+                                                 isFromAddr ? "'CPtr.from_addr'" : "'CPtr.null'");
                             if (gc != 1) {
                                 m_diags.error("E_SEMA_GENERIC_ARITY", m_ast.spans[callee],
                                               "'CPtr." + std::string(methodName) + "' requires 1 type argument");
                                 return kErrorType;
                             }
-                            if (c != 0) {
+                            const uint32_t expectedArgs = isFromAddr ? 1U : 0U;
+                            if (c != expectedArgs) {
                                 m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[id],
-                                              "'CPtr." + std::string(methodName) + "' takes 0 arguments");
+                                              "'CPtr." + std::string(methodName) + "' takes "
+                                                  + std::to_string(expectedArgs) + " argument"
+                                                  + (expectedArgs == 1U ? "" : "s"));
+                                for (uint32_t i = 0; i < c; ++i) {
+                                    (void)checkExpr(m_ast.a[listItem(s, i)], kErrorType);
+                                }
+                                return kErrorType;
+                            }
+                            bool diverged = false;
+                            if (isFromAddr) {
+                                const NodeId arg = listItem(s, 0);
+                                const TypeId at = checkExpr(m_ast.a[arg], kU64Type);
+                                if (at == kNeverType) {
+                                    diverged = true;
+                                } else if (at != kErrorType) {
+                                    checkAssignable(kU64Type, at, m_ast.spans[arg], "'CPtr.from_addr'");
+                                }
                             }
                             const NodeId tArg = listItem(gs, 0);
-                            bool isMut = (methodName == "null_mut") || ((m_ast.flags[tArg] & kFlagTypeArgMut) != 0);
+                            bool isMut = (methodName == "null_mut") || (methodName == "from_addr_mut")
+                                || ((m_ast.flags[tArg] & kFlagTypeArgMut) != 0);
                             const TypeId pointee = resolveType(tArg, /*allowTypeArgMut=*/true);
-                            if (!isMut && m_out.types.kindOf(expected) == TypeKind::CPtr
+                            if (!isFromAddr && !isMut && m_out.types.kindOf(expected) == TypeKind::CPtr
                                 && m_out.types.cPtrInfo(expected).isMut
                                 && m_out.types.cPtrInfo(expected).pointee == pointee) {
                                 isMut = true;
                             }
                             const TypeId ptrTy =
                                 (pointee == kErrorType) ? kErrorType : m_out.types.internCPtr(pointee, isMut);
-                            setNode(id, ptrTy, TargetKind::CPtrNull, ptrTy);
-                            return ptrTy;
+                            const TypeId res = diverged ? kNeverType : ptrTy;
+                            setNode(id, res, isFromAddr ? TargetKind::CPtrFromAddr : TargetKind::CPtrNull, ptrTy);
+                            return res;
                         }
                     }
                     if (m_strings.view(m_ast.names[modNode]) == "vec") {
@@ -20060,22 +20098,35 @@ private:
                     return kErrorType;
                 }
 
-                if (qname == "CPtr" && mname == "is_null") {
-                    (void)checkFfiAccess(m_curMod, m_ast.spans[id], "'CPtr.is_null'");
-                    if (c != 1) {
-                        m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[id], "'CPtr.is_null' takes 1 argument");
-                        return kBoolType;
+                if (qname == "CPtr") {
+                    if (mname == "is_null" || mname == "to_addr" || mname == "as_cstr") {
+                        const bool isToAddr = (mname == "to_addr");
+                        const bool isAsCStr = (mname == "as_cstr");
+                        const TypeId retTy = isToAddr ? kU64Type : (isAsCStr ? kCStrType : kBoolType);
+                        const char* what = isToAddr ? "'CPtr.to_addr'" : isAsCStr ? "'CPtr.as_cstr'" : "'CPtr.is_null'";
+                        (void)checkFfiAccess(m_curMod, m_ast.spans[id], what);
+                        if (c != 1) {
+                            m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[id],
+                                          "'CPtr." + std::string(mname) + "' takes 1 argument");
+                            return retTy;
+                        }
+                        const NodeId arg = listItem(s, 0);
+                        const TypeId at = checkExpr(m_ast.a[arg], kErrorType);
+                        if (at != kErrorType && at != kNeverType && m_out.types.kindOf(at) != TypeKind::CPtr) {
+                            m_diags.error("E_SEMA_TYPE_MISMATCH", m_ast.spans[arg],
+                                          "'CPtr." + std::string(mname) + "' expects a `CPtr[T]` argument, got '"
+                                              + m_out.types.format(at, m_strings) + "'");
+                        }
+                        const TypeId res = (at == kNeverType) ? kNeverType : retTy;
+                        const TargetKind tk = isToAddr ? TargetKind::CPtrToAddr
+                            : isAsCStr                 ? TargetKind::CPtrAsCStr
+                                                       : TargetKind::CPtrIsNull;
+                        setNode(id, res, tk, 0);
+                        return res;
                     }
-                    const NodeId arg = listItem(s, 0);
-                    const TypeId at = checkExpr(m_ast.a[arg], kErrorType);
-                    if (at != kErrorType && at != kNeverType && m_out.types.kindOf(at) != TypeKind::CPtr) {
-                        m_diags.error("E_SEMA_TYPE_MISMATCH", m_ast.spans[arg],
-                                      "'CPtr.is_null' expects a `CPtr[T]` argument, got '"
-                                          + m_out.types.format(at, m_strings) + "'");
-                    }
-                    const TypeId res = (at == kNeverType) ? kNeverType : kBoolType;
-                    setNode(id, res, TargetKind::CPtrIsNull, 0);
-                    return res;
+                    m_diags.error("E_SEMA_UNKNOWN_METHOD", m_ast.spans[id],
+                                  "unknown CPtr method 'CPtr." + std::string(mname) + "'");
+                    return kErrorType;
                 }
 
                 if (qname == "ErrorTrace" && (mname == "len" || mname == "print")) {
