@@ -441,6 +441,407 @@ TEST(SelfHostSemaTest, RejectsSemanticOwnershipCapabilityAndQuarantineErrors)
     }
 }
 
+TEST(SelfHostSemaTest, PreservesPerFunctionLocalStateAndTypePropCacheAcrossFunctions)
+{
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
+    const auto dir = StriaTest::makeUniqueTempDir("stria_selfhost_sema_perf_reg");
+    ASSERT_FALSE(dir.empty());
+    const StriaTest::TempDirGuard guard(dir);
+
+    const auto compilers = StriaTest::detectCCompilers();
+    ASSERT_FALSE(compilers.empty());
+    const auto selfHost = StriaTest::ensureSelfHostGen2(compilers[0]);
+    ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
+    const std::filesystem::path& binPath = selfHost->gen2;
+
+    struct NegCase
+    {
+        const char* name;
+        const char* source;
+        const char* expectedCode;
+        const char* secondExpectedCode;
+    };
+
+    const NegCase negCases[] = {
+        {"bad_linear_branch.stria",
+         "module t\n"
+         "linear struct Token { id: i32 }\n"
+         "fn consume(move tok: Token) {\n"
+         "    let _ = Token.unpack(move tok)\n"
+         "}\n"
+         "fn warmup1() -> i32 {\n"
+         "    let a = 1i32\n"
+         "    let b = 2i32\n"
+         "    let c = 3i32\n"
+         "    let d = 4i32\n"
+         "    a + b + c + d\n"
+         "}\n"
+         "fn warmup2(x: i32) -> i32 {\n"
+         "    if x > 0i32 and x < 10i32 {\n"
+         "        let y = x + 1i32\n"
+         "        y\n"
+         "    } else {\n"
+         "        let z = x - 1i32\n"
+         "        z\n"
+         "    }\n"
+         "}\n"
+         "fn bad_linear_branch(cond: bool) {\n"
+         "    let tok = Token.{ id: 7i32 }\n"
+         "    if cond {\n"
+         "        consume(move tok)\n"
+         "    }\n"
+         "    consume(move tok)\n"
+         "}\n",
+         "E_SEMA_LINEAR_BRANCH_MISMATCH", nullptr},
+        {"bad_loop_move.stria",
+         "module t\n"
+         "struct Boxed { v: i32 }\n"
+         "fn take(move b: Boxed) { let _ = b.v }\n"
+         "fn filler() -> i32 {\n"
+         "    let a = 1i32\n"
+         "    let b = 2i32\n"
+         "    a + b\n"
+         "}\n"
+         "fn bad_loop_move() {\n"
+         "    let b = Boxed.{ v: 1i32 }\n"
+         "    for _ in 0i32..3i32 {\n"
+         "        take(move b)\n"
+         "    }\n"
+         "}\n",
+         "E_SEMA_USE_AFTER_MOVE", nullptr},
+        {"bad_branch_borrow.stria",
+         "module t\n"
+         "fn filler() -> i32 {\n"
+         "    let a = 1i32\n"
+         "    let b = 2i32\n"
+         "    a + b\n"
+         "}\n"
+         "fn bad_branch_borrow(cond: bool) needs Alloc {\n"
+         "    var xs = Vec.[i32].new()\n"
+         "    Vec.push(inout xs, 1i32)\n"
+         "    let view_xs = Vec.as_slice(xs)\n"
+         "    if cond {\n"
+         "        Vec.push(inout xs, 2i32)\n"
+         "    }\n"
+         "    let _ = view_xs[0usize]\n"
+         "}\n",
+         "E_SEMA_ALIAS_CONFLICT", nullptr},
+        {"bad_errdefer_after_move.stria",
+         "module t\n"
+         "struct Err { code: i32 }\n"
+         "linear struct Token { id: i32 }\n"
+         "fn consume(move tok: Token) {\n"
+         "    let _ = Token.unpack(move tok)\n"
+         "}\n"
+         "fn step() fails Err {\n"
+         "    fail Err.{ code: 1i32 }\n"
+         "}\n"
+         "fn filler() -> i32 {\n"
+         "    let a = 1i32\n"
+         "    let b = 2i32\n"
+         "    a + b\n"
+         "}\n"
+         "fn bad_errdefer_after_move() fails Err {\n"
+         "    let tok = Token.{ id: 9i32 }\n"
+         "    errdefer consume(move tok)\n"
+         "    consume(move tok)\n"
+         "    step()?\n"
+         "}\n",
+         "E_SEMA_DEFER_USE_AFTER_MOVE", nullptr},
+        {"bad_defer_invalidated_borrow.stria",
+         "module t\n"
+         "fn use_slice(s: view [i32]) -> usize { Slice.len(s) }\n"
+         "fn filler() -> i32 {\n"
+         "    let a = 1i32\n"
+         "    let b = 2i32\n"
+         "    a + b\n"
+         "}\n"
+         "fn bad_defer_invalidated_borrow() needs Alloc {\n"
+         "    var xs = Vec.[i32].new()\n"
+         "    Vec.push(inout xs, 1i32)\n"
+         "    let view_xs = Vec.as_slice(xs)\n"
+         "    defer { let _ = use_slice(view_xs) }\n"
+         "    Vec.push(inout xs, 2i32)\n"
+         "}\n",
+         "E_SEMA_ALIAS_CONFLICT", nullptr},
+        {"bad_closure_move.stria",
+         "module t\n"
+         "struct Boxed { v: i32 }\n"
+         "fn take(move b: Boxed) { let _ = b.v }\n"
+         "fn filler() -> i32 {\n"
+         "    let a = 1i32\n"
+         "    let b = 2i32\n"
+         "    a + b\n"
+         "}\n"
+         "fn bad_closure_move() {\n"
+         "    let b = Boxed.{ v: 5i32 }\n"
+         "    let f: par fn once() = par || { take(move b) }\n"
+         "    let _ = b.v\n"
+         "    f()\n"
+         "}\n",
+         "E_SEMA_USE_AFTER_MOVE", nullptr},
+        {"flat_enum_forward_cache.stria",
+         "module t\n"
+         "@flat\n"
+         "enum Tag { Hold(Outer) }\n"
+         "@flat\n"
+         "struct Outer { inner: Inner }\n"
+         "struct Inner { items: Vec[i32] }\n"
+         "fn main() {}\n",
+         "E_SEMA_LAYOUT_INVALID", "E_SEMA_NOT_PLAIN"},
+        {"flat_enum_non_flat_payload.stria",
+         "module t\n"
+         "struct Inner { items: Vec[i32] }\n"
+         "@flat\n"
+         "enum Tag { Hold(Inner) }\n"
+         "fn main() {}\n",
+         "E_SEMA_LAYOUT_INVALID", nullptr},
+        {"bad_return_defer_borrow.stria",
+         "module t\n"
+         "fn use_slice(s: view [i32]) -> usize { Slice.len(s) }\n"
+         "fn filler() -> i32 {\n"
+         "    let a = 1i32\n"
+         "    let b = 2i32\n"
+         "    a + b\n"
+         "}\n"
+         "fn bad_return_defer_borrow() needs Alloc {\n"
+         "    var xs = Vec.[i32].new()\n"
+         "    Vec.push(inout xs, 1i32)\n"
+         "    let view_xs = Vec.as_slice(xs)\n"
+         "    defer { let _ = use_slice(view_xs) }\n"
+         "    Vec.push(inout xs, 2i32)\n"
+         "    return\n"
+         "}\n",
+         "E_SEMA_ALIAS_CONFLICT", nullptr},
+        {"bad_break_defer_uam.stria",
+         "module t\n"
+         "fn eat(move s: String) { let _ = String.len(s) }\n"
+         "fn filler() -> i32 {\n"
+         "    let a = 1i32\n"
+         "    let b = 2i32\n"
+         "    a + b\n"
+         "}\n"
+         "fn bad_break_defer_uam() needs Alloc {\n"
+         "    let s = String.from_str(\"abc\")\n"
+         "    for _ in 0i32..3i32 {\n"
+         "        defer { let _ = String.len(s) }\n"
+         "        eat(move s)\n"
+         "        break\n"
+         "    }\n"
+         "}\n",
+         "E_SEMA_DEFER_USE_AFTER_MOVE", nullptr},
+        {"bad_double_errdefer_move.stria",
+         "module t\n"
+         "struct Err { code: i32 }\n"
+         "linear struct Token { id: i32 }\n"
+         "fn consume(move tok: Token) {\n"
+         "    let _ = Token.unpack(move tok)\n"
+         "}\n"
+         "fn step() fails Err {\n"
+         "    fail Err.{ code: 1i32 }\n"
+         "}\n"
+         "fn filler() -> i32 {\n"
+         "    let a = 1i32\n"
+         "    let b = 2i32\n"
+         "    a + b\n"
+         "}\n"
+         "fn bad_double_errdefer_move() fails Err {\n"
+         "    let tok = Token.{ id: 9i32 }\n"
+         "    errdefer consume(move tok)\n"
+         "    errdefer consume(move tok)\n"
+         "    step()?\n"
+         "    consume(move tok)\n"
+         "}\n",
+         "E_SEMA_DEFER_USE_AFTER_MOVE", nullptr},
+        {"bad_defer_read_after_move.stria",
+         "module t\n"
+         "fn eat(move s: String) { let _ = String.len(s) }\n"
+         "fn filler() -> i32 {\n"
+         "    let a = 1i32\n"
+         "    let b = 2i32\n"
+         "    a + b\n"
+         "}\n"
+         "fn bad_defer_read_after_move() needs Alloc {\n"
+         "    let s = String.from_str(\"abc\")\n"
+         "    defer { let _ = String.len(s) }\n"
+         "    eat(move s)\n"
+         "}\n",
+         "E_SEMA_DEFER_USE_AFTER_MOVE", nullptr},
+        {"bad_nested_defer_inner_local_uam.stria",
+         "module t\n"
+         "fn eat(move s: String) { let _ = String.len(s) }\n"
+         "fn filler() -> i32 {\n"
+         "    let a = 1i32\n"
+         "    let b = 2i32\n"
+         "    a + b\n"
+         "}\n"
+         "fn bad_nested_defer_inner_local_uam() needs Alloc {\n"
+         "    defer {\n"
+         "        let s = String.from_str(\"x\")\n"
+         "        defer eat(move s)\n"
+         "        eat(move s)\n"
+         "    }\n"
+         "}\n",
+         "E_SEMA_DEFER_USE_AFTER_MOVE", nullptr},
+        {"flat_struct_forward_cache_inv.stria",
+         "module t\n"
+         "@flat\n"
+         "struct Outer { inner: Inner }\n"
+         "@flat\n"
+         "struct Inner { items: Vec[i32] }\n"
+         "fn take(move o: Outer) { let _ = Vec.len(o.inner.items) }\n"
+         "fn main() needs Alloc {\n"
+         "    let o = Outer.{ inner: Inner.{ items: Vec.[i32].new() } }\n"
+         "    take(move o)\n"
+         "    let _ = Vec.len(o.inner.items)\n"
+         "}\n",
+         "E_SEMA_NOT_PLAIN", "E_SEMA_USE_AFTER_MOVE"},
+        {"generic_holder_uam.stria",
+         "module t\n"
+         "struct Box[T] { val: T }\n"
+         "struct Holder[T] { first: Box[T], second: Vec[T] }\n"
+         "fn take(move h: Holder[i32]) { let _ = h.first.val }\n"
+         "fn main() needs Alloc {\n"
+         "    let h = Holder.[i32].{ first: Box.[i32].{ val: 1i32 }, second: Vec.[i32].new() }\n"
+         "    take(move h)\n"
+         "    let _ = h.first.val\n"
+         "}\n",
+         "E_SEMA_USE_AFTER_MOVE", nullptr},
+    };
+
+    for (const auto& tc : negCases) {
+        const auto filePath = guard.path() / tc.name;
+        if (!StriaTest::writeTextFile(filePath, tc.source)) {
+            ADD_FAILURE() << "failed to write " << filePath;
+            continue;
+        }
+        const ProcResult r = runCommand({binPath.string(), "check", filePath.string(), "--json"});
+        EXPECT_NE(r.exitCode, 0) << tc.name << " stdout:\n" << r.stdoutText;
+        EXPECT_TRUE(r.stderrText.empty()) << tc.name << " stderr:\n" << r.stderrText;
+        if (!isValidJson(r.stdoutText)) {
+            ADD_FAILURE() << tc.name << " invalid JSON:\n" << r.stdoutText;
+            continue;
+        }
+        EXPECT_NE(r.stdoutText.find("\"ok\":false"), std::string::npos) << tc.name << " stdout:\n" << r.stdoutText;
+        EXPECT_NE(r.stdoutText.find(std::string("\"code\":\"") + tc.expectedCode + "\""), std::string::npos)
+            << tc.name << " stdout:\n"
+            << r.stdoutText;
+        if (tc.secondExpectedCode != nullptr) {
+            EXPECT_NE(r.stdoutText.find(std::string("\"code\":\"") + tc.secondExpectedCode + "\""), std::string::npos)
+                << tc.name << " stdout:\n"
+                << r.stdoutText;
+        }
+    }
+
+    struct PosCase
+    {
+        const char* name;
+        const char* source;
+    };
+
+    const PosCase posCases[] = {
+        {"defer_consumes_linear.stria",
+         "module t\n"
+         "linear struct Token { id: i32 }\n"
+         "fn consume(move tok: Token) {\n"
+         "    let _ = Token.unpack(move tok)\n"
+         "}\n"
+         "fn filler() -> i32 {\n"
+         "    let a = 1i32\n"
+         "    let b = 2i32\n"
+         "    a + b\n"
+         "}\n"
+         "fn defer_consumes_linear() {\n"
+         "    let tok = Token.{ id: 9i32 }\n"
+         "    defer consume(move tok)\n"
+         "}\n"},
+        {"generic_holder_ok.stria",
+         "module t\n"
+         "struct Box[T] { val: T }\n"
+         "struct Holder[T] { first: Box[T], second: Vec[T] }\n"
+         "fn take(move h: Holder[i32]) { let _ = h.first.val }\n"
+         "fn main() needs Alloc {\n"
+         "    let h = Holder.[i32].{ first: Box.[i32].{ val: 1i32 }, second: Vec.[i32].new() }\n"
+         "    take(move h)\n"
+         "}\n"},
+        {"lambda_inside_outer_errdefer_ok.stria",
+         "module t\n"
+         "struct Err { code: i32 }\n"
+         "linear struct Token { id: i32 }\n"
+         "fn consume(move tok: Token) {\n"
+         "    let _ = Token.unpack(move tok)\n"
+         "}\n"
+         "fn step() fails Err {\n"
+         "    fail Err.{ code: 1i32 }\n"
+         "}\n"
+         "fn filler() -> i32 {\n"
+         "    let a = 1i32\n"
+         "    let b = 2i32\n"
+         "    a + b\n"
+         "}\n"
+         "fn ok_lambda_with_outer_errdefer() fails Err {\n"
+         "    let tok = Token.{ id: 9i32 }\n"
+         "    errdefer consume(move tok)\n"
+         "    consume(move tok)\n"
+         "    let f: fn() fails Err = || fails Err {\n"
+         "        step()?\n"
+         "    }\n"
+         "    let _ = f\n"
+         "}\n"},
+        {"nested_defer_in_errdefer_ok.stria",
+         "module t\n"
+         "struct Err { code: i32 }\n"
+         "fn use_slice(s: view [i32]) -> usize { Slice.len(s) }\n"
+         "fn filler() -> i32 {\n"
+         "    let a = 1i32\n"
+         "    let b = 2i32\n"
+         "    a + b\n"
+         "}\n"
+         "fn ok_nested_defer_in_errdefer() needs Alloc fails Err {\n"
+         "    var xs = Vec.[i32].new()\n"
+         "    Vec.push(inout xs, 1i32)\n"
+         "    let view_xs = Vec.as_slice(xs)\n"
+         "    errdefer {\n"
+         "        defer { let _ = use_slice(view_xs) }\n"
+         "    }\n"
+         "    Vec.push(inout xs, 2i32)\n"
+         "}\n"},
+        {"nested_defer_consumes_inner_linear_ok.stria",
+         "module t\n"
+         "linear struct Token { id: i32 }\n"
+         "fn consume(move tok: Token) {\n"
+         "    let _ = Token.unpack(move tok)\n"
+         "}\n"
+         "fn filler() -> i32 {\n"
+         "    let a = 1i32\n"
+         "    let b = 2i32\n"
+         "    a + b\n"
+         "}\n"
+         "fn ok_nested_defer_consumes_inner_linear() {\n"
+         "    defer {\n"
+         "        let tok = Token.{ id: 1i32 }\n"
+         "        defer consume(move tok)\n"
+         "    }\n"
+         "}\n"},
+    };
+
+    for (const auto& tc : posCases) {
+        const auto filePath = guard.path() / tc.name;
+        if (!StriaTest::writeTextFile(filePath, tc.source)) {
+            ADD_FAILURE() << "failed to write " << filePath;
+            continue;
+        }
+        const ProcResult r = runCommand({binPath.string(), "check", filePath.string(), "--json"});
+        EXPECT_EQ(r.exitCode, 0) << tc.name << " stdout:\n" << r.stdoutText << "\nstderr:\n" << r.stderrText;
+        EXPECT_TRUE(r.stderrText.empty()) << tc.name << " stderr:\n" << r.stderrText;
+        if (!isValidJson(r.stdoutText)) {
+            ADD_FAILURE() << tc.name << " invalid JSON:\n" << r.stdoutText;
+            continue;
+        }
+        EXPECT_NE(r.stdoutText.find("\"ok\":true"), std::string::npos) << tc.name << " stdout:\n" << r.stdoutText;
+    }
+}
+
 #endif
 
 } // namespace SelfHostSemaDetail
