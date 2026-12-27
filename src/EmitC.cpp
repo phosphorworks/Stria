@@ -3,6 +3,7 @@
 
 #include "EmitC.h"
 
+#include "EscapeAnalysis.h"
 #include "Lexer.h"
 #include "Manifest.h"
 #include "Rvsdg.h"
@@ -357,6 +358,7 @@ private:
     std::vector<LoopTarget> m_loops;
     std::unordered_map<CapId, std::string> m_capVarNames;
     std::unordered_map<uint32_t, CaptureMode> m_curLambdaCaptures;
+    EscapeAnalysisResult m_escape;
     TypeId m_curReturnType = kUnitType;
     TypeId m_curErrorType = kErrorType;
     std::string m_curFnName;
@@ -436,6 +438,29 @@ private:
     std::string localCName(uint32_t lid) const
     {
         return "l_" + std::to_string(lid) + "_" + std::string(m_strings.view(m_sema.locals[lid].name));
+    }
+
+    std::string localSbufName(uint32_t lid) const
+    {
+        return localCName(lid) + "_sbuf";
+    }
+
+    const PromotedLocalInfo* promotedLocalInfo(uint32_t lid) const
+    {
+        const auto it = m_escape.promoted.find(lid);
+        return (it != m_escape.promoted.end()) ? &it->second : nullptr;
+    }
+
+    uint32_t promotedLocalOfNode(NodeId n) const
+    {
+        if (n == kInvalidNode || n >= m_ast.kinds.size() || m_ast.kinds[n] != NodeKind::IdentExpr) {
+            return 0U;
+        }
+        if (m_sema.nodeTargetKinds[n] != TargetKind::Local) {
+            return 0U;
+        }
+        const uint32_t lid = m_sema.nodeTargets[n];
+        return m_escape.promoted.contains(lid) ? lid : 0U;
     }
 
     bool passParamByPtr(TypeId ty, ParamMode mode) const
@@ -1148,6 +1173,53 @@ private:
               << "STRIA_MAYBE_UNUSED static inline void stria_string_drop(stria_string* s) {\n"
               << "    if (!s) return;\n"
               << "    free(s->data); s->data = NULL; s->len = 0u; s->cap = 0u;\n"
+              << "}\n"
+              << "STRIA_MAYBE_UNUSED static inline stria_string stria_string_with_capacity_stack(size_t cap, "
+                 "uint8_t* sbuf, size_t scap) {\n"
+              << "    if (cap <= scap) return (stria_string){ sbuf, 0u, scap };\n"
+              << "    return stria_string_with_capacity(cap);\n"
+              << "}\n"
+              << "STRIA_MAYBE_UNUSED static inline void stria_string_reserve_stack(stria_string* s, size_t extra, "
+                 "uint8_t* sbuf) {\n"
+              << "    if (STRIA_UNLIKELY(extra > SIZE_MAX - s->len)) { stria_trap(\"out of memory\"); }\n"
+              << "    size_t need = s->len + extra;\n"
+              << "    if (need <= s->cap) return;\n"
+              << "    size_t next_cap = (s->cap == 0u) ? 16u : s->cap;\n"
+              << "    while (next_cap < need) {\n"
+              << "        if (next_cap > SIZE_MAX / 2u) { next_cap = need; break; }\n"
+              << "        next_cap *= 2u;\n"
+              << "    }\n"
+              << "    uint8_t* np = NULL;\n"
+              << "    if (s->data == sbuf) {\n"
+              << "        np = (uint8_t*)malloc(next_cap);\n"
+              << "        if (STRIA_UNLIKELY(!np)) { stria_trap(\"out of memory\"); }\n"
+              << "        if (s->len > 0u) { memcpy(np, sbuf, s->len); }\n"
+              << "    } else {\n"
+              << "        np = (uint8_t*)realloc(s->data, next_cap);\n"
+              << "        if (STRIA_UNLIKELY(!np)) { stria_trap(\"out of memory\"); }\n"
+              << "    }\n"
+              << "    s->data = np;\n"
+              << "    s->cap = next_cap;\n"
+              << "}\n"
+              << "STRIA_MAYBE_UNUSED static inline void stria_string_push_bytes_stack(stria_string* s, const void* "
+                 "src, size_t n, uint8_t* sbuf) {\n"
+              << "    if (n == 0u) return;\n"
+              << "    stria_string_reserve_stack(s, n, sbuf);\n"
+              << "    memcpy(s->data + s->len, src, n);\n"
+              << "    s->len += n;\n"
+              << "}\n"
+              << "STRIA_MAYBE_UNUSED static inline stria_string stria_string_from_str_stack(stria_str src, uint8_t* "
+                 "sbuf, size_t scap) {\n"
+              << "    if (src.len <= scap) {\n"
+              << "        if (src.len > 0u) { memcpy(sbuf, src.data, src.len); }\n"
+              << "        return (stria_string){ sbuf, src.len, scap };\n"
+              << "    }\n"
+              << "    return stria_string_from_str(src);\n"
+              << "}\n"
+              << "STRIA_MAYBE_UNUSED static inline void stria_string_drop_stack(stria_string* s, uint8_t* sbuf) {\n"
+              << "    if (!s) return;\n"
+              << "    if (s->data != sbuf) { free(s->data); }\n"
+              << "    s->data = NULL; s->len = 0u; s->cap = 0u;\n"
               << "}\n\n"
               << "STRIA_MAYBE_UNUSED static inline stria_bump_arena stria_bump_arena_new(size_t cap) {\n"
               << "    if (cap == 0u) return (stria_bump_arena){ NULL, 0u, 0u };\n"
@@ -2629,7 +2701,16 @@ private:
                 m_out << "    if (v->data) { for (size_t i = v->len; i-- > 0;) { " << dropFnName(elem)
                       << "(&v->data[i]); } }\n";
             }
-            m_out << "    free(v->data); v->data = NULL; v->len = 0u; v->cap = 0u;\n}\n\n";
+            m_out << "    free(v->data); v->data = NULL; v->len = 0u; v->cap = 0u;\n}\n"
+                  << "STRIA_MAYBE_UNUSED static inline void " << dropFnName(tid) << "_stack(" << cType(tid) << "* v, "
+                  << cType(elem) << "* sbuf) {\n"
+                  << "    if (!v) return;\n";
+            if (m_sema.types.needsDrop(elem)) {
+                m_out << "    if (v->data) { for (size_t i = v->len; i-- > 0;) { " << dropFnName(elem)
+                      << "(&v->data[i]); } }\n";
+            }
+            m_out << "    if (v->data != sbuf) { free(v->data); }\n"
+                  << "    v->data = NULL; v->len = 0u; v->cap = 0u;\n}\n\n";
         } else if (k == TypeKind::TableRow) {
             const auto& ti = m_sema.types.tableInfo(m_sema.types.tableRowTarget(tid));
             for (const auto& c : ti.cols) {
@@ -3002,6 +3083,37 @@ private:
                       << "    res.value = v->data[--v->len];\n"
                       << "    return res;\n}\n";
             }
+            m_out << "STRIA_MAYBE_UNUSED static inline " << vn << " " << vn << "_with_capacity_stack(size_t cap, " << en
+                  << "* sbuf, size_t scap) {\n"
+                  << "    if (cap <= scap) return (" << vn << "){ sbuf, 0u, scap };\n"
+                  << "    return " << vn << "_with_capacity(cap);\n}\n"
+                  << "STRIA_MAYBE_UNUSED static inline void " << vn << "_reserve_stack(" << vn << "* v, size_t extra, "
+                  << en << "* sbuf) {\n"
+                  << "    if (STRIA_UNLIKELY(extra > SIZE_MAX - v->len)) { stria_trap(\"out of memory\"); }\n"
+                  << "    size_t need = v->len + extra;\n"
+                  << "    if (need <= v->cap) return;\n"
+                  << "    size_t next_cap = (v->cap == 0u) ? 8u : v->cap;\n"
+                  << "    while (next_cap < need) {\n"
+                  << "        if (next_cap > SIZE_MAX / 2u) { next_cap = need; break; }\n"
+                  << "        next_cap *= 2u;\n"
+                  << "    }\n"
+                  << "    " << en << "* np = NULL;\n"
+                  << "    if (v->data == sbuf) {\n"
+                  << "        np = (" << en << "*)malloc(stria_checked_mul_size(next_cap, sizeof(" << en << ")));\n"
+                  << "        if (STRIA_UNLIKELY(!np)) { stria_trap(\"out of memory\"); }\n"
+                  << "        if (v->len > 0u) { memcpy(np, sbuf, stria_checked_mul_size(v->len, sizeof(" << en
+                  << "))); }\n"
+                  << "    } else {\n"
+                  << "        np = (" << en << "*)realloc(v->data, stria_checked_mul_size(next_cap, sizeof(" << en
+                  << ")));\n"
+                  << "        if (STRIA_UNLIKELY(!np)) { stria_trap(\"out of memory\"); }\n"
+                  << "    }\n"
+                  << "    v->data = np;\n"
+                  << "    v->cap = next_cap;\n}\n"
+                  << "STRIA_MAYBE_UNUSED static inline void " << vn << "_push_stack(" << vn << "* v, " << en << " val, "
+                  << en << "* sbuf) {\n"
+                  << "    if (v->len == v->cap) { " << vn << "_reserve_stack(v, 1u, sbuf); }\n"
+                  << "    v->data[v->len++] = val;\n}\n";
             if (m_sema.types.isPlain(elem)) {
                 m_out << "STRIA_MAYBE_UNUSED static inline void " << vn << "_resize(" << vn << "* v, size_t new_len, "
                       << en << " fill) {\n"
@@ -3010,10 +3122,23 @@ private:
                       << "        for (size_t i = v->len; i < new_len; ++i) { v->data[i] = fill; }\n"
                       << "    }\n"
                       << "    v->len = new_len;\n}\n"
+                      << "STRIA_MAYBE_UNUSED static inline void " << vn << "_resize_stack(" << vn
+                      << "* v, size_t new_len, " << en << " fill, " << en << "* sbuf) {\n"
+                      << "    if (new_len > v->len) {\n"
+                      << "        " << vn << "_reserve_stack(v, new_len - v->len, sbuf);\n"
+                      << "        for (size_t i = v->len; i < new_len; ++i) { v->data[i] = fill; }\n"
+                      << "    }\n"
+                      << "    v->len = new_len;\n}\n"
                       << "STRIA_MAYBE_UNUSED static inline void " << vn << "_extend_from_ptr(" << vn << "* v, const "
                       << en << "* src, size_t n) {\n"
                       << "    if (n == 0u) return;\n"
                       << "    " << vn << "_reserve(v, n);\n"
+                      << "    memcpy(v->data + v->len, src, stria_checked_mul_size(n, sizeof(" << en << ")));\n"
+                      << "    v->len += n;\n}\n"
+                      << "STRIA_MAYBE_UNUSED static inline void " << vn << "_extend_from_ptr_stack(" << vn
+                      << "* v, const " << en << "* src, size_t n, " << en << "* sbuf) {\n"
+                      << "    if (n == 0u) return;\n"
+                      << "    " << vn << "_reserve_stack(v, n, sbuf);\n"
                       << "    memcpy(v->data + v->len, src, stria_checked_mul_size(n, sizeof(" << en << ")));\n"
                       << "    v->len += n;\n}\n";
             }
@@ -4473,6 +4598,7 @@ private:
             m_fnEnvDecls.str("");
             m_fnEnvDecls.clear();
             const NodeId body = m_ast.d[fn.declNode];
+            m_escape = analyzeFunctionEscape(m_ast, m_sema, body, fnIdx);
             const bool returnsVal = (fn.returnType != kUnitType && fn.returnType != kNeverType);
             if (fn.isTailCall) {
                 bodyCode << "stria_tco_entry:;\n";
@@ -4505,6 +4631,7 @@ private:
             }
             m_out << m_fnEnvDecls.str();
             m_out << bodyCode.str();
+            m_escape.promoted.clear();
             m_scopes.pop_back();
             m_inKernel = false;
             m_curTailCallFnIdx = std::numeric_limits<uint32_t>::max();
@@ -4587,6 +4714,7 @@ private:
             m_fnEnvDecls.str("");
             m_fnEnvDecls.clear();
             const NodeId body = m_ast.d[lam.exprNode];
+            m_escape = analyzeFunctionEscape(m_ast, m_sema, body);
             const bool returnsVal = (lam.returnType != kUnitType && lam.returnType != kNeverType);
             resetLineDirectiveState();
             const std::string tail = (m_ast.kinds[body] == NodeKind::Block) ? emitBlock(body, returnsVal, bodyCode, 1)
@@ -4624,6 +4752,7 @@ private:
             }
             m_out << m_fnEnvDecls.str();
             m_out << bodyCode.str();
+            m_escape.promoted.clear();
             m_scopes.pop_back();
             m_curLambdaCaptures.clear();
             m_out << "}\n\n";
@@ -4666,11 +4795,13 @@ private:
             m_fnEnvDecls.str("");
             m_fnEnvDecls.clear();
             const NodeId body = m_ast.a[ti.declNode];
+            m_escape = analyzeFunctionEscape(m_ast, m_sema, body);
             resetLineDirectiveState();
             (void)emitBlock(body, false, bodyCode, 1);
             if (m_sema.nodeTypes[body] != kNeverType) {
                 emitCleanupsRange(bodyCode, 0, 1, /*isErrorExit=*/false);
             }
+            m_escape.promoted.clear();
             m_out << m_fnEnvDecls.str();
             m_out << bodyCode.str();
             m_scopes.pop_back();
@@ -5770,7 +5901,18 @@ private:
                     indent(out, ind);
                     out << "stria_env_drop_" << item.dropEnvLamId << "(&" << item.dropTmpName << ");\n";
                 } else if (item.dropLocalId != 0) {
-                    emitDropCall(out, localCName(item.dropLocalId), item.dropType, ind);
+                    if (const auto* pi = promotedLocalInfo(item.dropLocalId)) {
+                        indent(out, ind);
+                        if (pi->isString) {
+                            out << "stria_string_drop_stack(&" << localCName(item.dropLocalId) << ", "
+                                << localSbufName(item.dropLocalId) << ");\n";
+                        } else {
+                            out << dropFnName(item.dropType) << "_stack(&" << localCName(item.dropLocalId) << ", "
+                                << localSbufName(item.dropLocalId) << ");\n";
+                        }
+                    } else {
+                        emitDropCall(out, localCName(item.dropLocalId), item.dropType, ind);
+                    }
                 } else if (!item.dropTmpName.empty()) {
                     emitDropCall(out, item.dropTmpName, item.dropType, ind);
                 }
@@ -5816,6 +5958,50 @@ private:
         return result;
     }
 
+    bool emitPromotedLocalDecl(uint32_t lid, const PromotedLocalInfo& pi, NodeId init, std::ostringstream& out,
+                               uint32_t ind)
+    {
+        const TargetKind tk = m_sema.nodeTargetKinds[init];
+        const uint32_t s = m_ast.a[init];
+        std::string argVal;
+        if (tk == TargetKind::VecWithCapacity || tk == TargetKind::StringWithCapacity
+            || tk == TargetKind::StringFromStr) {
+            const NodeId argExpr = m_ast.a[listItem(s, 0)];
+            argVal = emitExpr(argExpr, out, ind);
+            if (m_sema.nodeTypes[argExpr] == kNeverType || argVal.empty()) {
+                return false;
+            }
+        }
+        const std::string lnm = localCName(lid);
+        const std::string sbuf = localSbufName(lid);
+        const std::string capStr = std::to_string(pi.initCap) + "u";
+        indent(out, ind);
+        if (pi.isString) {
+            out << "uint8_t " << sbuf << "[" << pi.initCap << "];\n";
+        } else {
+            out << cType(pi.elemType) << " " << sbuf << "[" << pi.initCap << "];\n";
+        }
+        indent(out, ind);
+        if (tk == TargetKind::VecNew) {
+            out << cType(pi.type) << " " << lnm << " = { " << sbuf << ", 0u, " << capStr << " };\n";
+        } else if (tk == TargetKind::VecWithCapacity) {
+            out << cType(pi.type) << " " << lnm << " = " << cType(pi.type) << "_with_capacity_stack(" << argVal << ", "
+                << sbuf << ", " << capStr << ");\n";
+        } else if (tk == TargetKind::StringNew) {
+            out << "stria_string " << lnm << " = { " << sbuf << ", 0u, " << capStr << " };\n";
+        } else if (tk == TargetKind::StringWithCapacity) {
+            out << "stria_string " << lnm << " = stria_string_with_capacity_stack(" << argVal << ", " << sbuf << ", "
+                << capStr << ");\n";
+        } else {
+            out << "stria_string " << lnm << " = stria_string_from_str_stack(" << argVal << ", " << sbuf << ", "
+                << capStr << ");\n";
+        }
+        indent(out, ind);
+        out << "(void)" << lnm << ";\n";
+        m_scopes.back().push_back(CleanupItem::makeDropLocal(lid, pi.type));
+        return true;
+    }
+
     std::string emitStmt(NodeId st, bool wantValue, std::ostringstream& out, uint32_t ind)
     {
         if (st != kInvalidNode && st < m_ast.spans.size()) {
@@ -5825,6 +6011,16 @@ private:
         case NodeKind::LetStmt: {
             const NodeId pat = m_ast.a[st];
             const NodeId init = m_ast.c[st];
+            if (pat != kInvalidNode && m_ast.kinds[pat] == NodeKind::PatternPath
+                && m_sema.nodeTargetKinds[pat] == TargetKind::Local) {
+                const uint32_t lid = m_sema.nodeTargets[pat];
+                if (const auto* pi = promotedLocalInfo(lid)) {
+                    if (!emitPromotedLocalDecl(lid, *pi, init, out, ind)) {
+                        return {};
+                    }
+                    return "((stria_unit){0})";
+                }
+            }
             const std::string val = emitMoveOrExpr(init, out, ind);
             if (m_sema.nodeTypes[init] == kNeverType || val.empty()) {
                 return {};
@@ -5836,6 +6032,12 @@ private:
             const uint32_t lid = m_sema.nodeTargets[st];
             const TypeId ty = m_sema.locals[lid].type;
             const NodeId init = m_ast.b[st];
+            if (const auto* pi = promotedLocalInfo(lid)) {
+                if (!emitPromotedLocalDecl(lid, *pi, init, out, ind)) {
+                    return {};
+                }
+                return "((stria_unit){0})";
+            }
             const std::string val = emitMoveOrExpr(init, out, ind);
             if (m_sema.nodeTypes[init] == kNeverType || val.empty()) {
                 return {};
@@ -9206,8 +9408,15 @@ private:
                 return {};
             }
             const TypeId vt = static_cast<TypeId>(target);
+            const uint32_t plid = promotedLocalOfNode(vNode);
             indent(out, ind);
-            out << cType(vt) << (tk == TargetKind::VecPush ? "_push(&(" : "_reserve(&(") << vp << "), " << av << ");\n";
+            if (plid != 0U) {
+                out << cType(vt) << (tk == TargetKind::VecPush ? "_push_stack(&(" : "_reserve_stack(&(") << vp << "), "
+                    << av << ", " << localSbufName(plid) << ");\n";
+            } else {
+                out << cType(vt) << (tk == TargetKind::VecPush ? "_push(&(" : "_reserve(&(") << vp << "), " << av
+                    << ");\n";
+            }
             return "((stria_unit){0})";
         }
         if (tk == TargetKind::VecPop || tk == TargetKind::VecClear) {
@@ -9250,8 +9459,14 @@ private:
                 return {};
             }
             const TypeId vt = static_cast<TypeId>(target);
+            const uint32_t plid = promotedLocalOfNode(vNode);
             indent(out, ind);
-            out << cType(vt) << "_resize(&(" << vp << "), " << nv << ", " << fv << ");\n";
+            if (plid != 0U) {
+                out << cType(vt) << "_resize_stack(&(" << vp << "), " << nv << ", " << fv << ", " << localSbufName(plid)
+                    << ");\n";
+            } else {
+                out << cType(vt) << "_resize(&(" << vp << "), " << nv << ", " << fv << ");\n";
+            }
             return "((stria_unit){0})";
         }
         if (tk == TargetKind::VecExtendFromSlice) {
@@ -9273,9 +9488,15 @@ private:
             out << cType(st) << " " << sTmp << " = " << sv << ";\n";
             const TypeId vt = static_cast<TypeId>(target);
             const TypeId elem = m_sema.types.vecInfo(vt).elem;
+            const uint32_t plid = promotedLocalOfNode(vNode);
             indent(out, ind);
-            out << cType(vt) << "_extend_from_ptr(&(" << vp << "), (const " << cType(elem) << "*)" << sTmp << ".data, "
-                << sTmp << ".len);\n";
+            if (plid != 0U) {
+                out << cType(vt) << "_extend_from_ptr_stack(&(" << vp << "), (const " << cType(elem) << "*)" << sTmp
+                    << ".data, " << sTmp << ".len, " << localSbufName(plid) << ");\n";
+            } else {
+                out << cType(vt) << "_extend_from_ptr(&(" << vp << "), (const " << cType(elem) << "*)" << sTmp
+                    << ".data, " << sTmp << ".len);\n";
+            }
             return "((stria_unit){0})";
         }
         if (tk == TargetKind::VecAsSlice || tk == TargetKind::VecAsMutSlice || tk == TargetKind::TempVecAsSlice
@@ -9348,8 +9569,14 @@ private:
             const std::string pTmp = freshTmp();
             indent(out, ind);
             out << "stria_str " << pTmp << " = " << pv << ";\n";
+            const uint32_t plid = promotedLocalOfNode(sNode);
             indent(out, ind);
-            out << "stria_string_push_bytes(&(" << sp << "), " << pTmp << ".data, " << pTmp << ".len);\n";
+            if (plid != 0U) {
+                out << "stria_string_push_bytes_stack(&(" << sp << "), " << pTmp << ".data, " << pTmp << ".len, "
+                    << localSbufName(plid) << ");\n";
+            } else {
+                out << "stria_string_push_bytes(&(" << sp << "), " << pTmp << ".data, " << pTmp << ".len);\n";
+            }
             return "((stria_unit){0})";
         }
         if (tk == TargetKind::StringAsStr || tk == TargetKind::StringAsBytes) {

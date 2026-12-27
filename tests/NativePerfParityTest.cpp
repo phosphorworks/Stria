@@ -3283,6 +3283,576 @@ fn main() -> i32 {
     }
 }
 
+TEST(NativePerfParityTest, EscapeAnalysisStackPromotionZeroHeapAndSoundness)
+{
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
+    const auto selfHost = StriaTest::ensureSelfHostNative();
+    ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
+    const auto compilers = StriaTest::detectCCompilers();
+    ASSERT_FALSE(compilers.empty());
+
+    const auto dir = StriaTest::makeUniqueTempDir("stria_escape_stack_promo");
+    ASSERT_FALSE(dir.empty());
+    const StriaTest::TempDirGuard guard(dir);
+
+    // Full behavioral, heap spill, unwind, droppable element, boundary, and closure parity suite.
+    constexpr std::string_view kFullSrc = R"(module escape_parity
+
+struct Holder {
+    v: Vec[i64],
+}
+
+@flat @align(16)
+struct Align16 {
+    a: u64,
+    b: u64,
+}
+
+@flat
+struct Trio24 {
+    a: i64,
+    b: i64,
+    c: i64,
+}
+
+enum MyErr {
+    Boom(i32),
+}
+
+fn peek_vec(in v: Vec[i64]) -> i64 {
+    var acc: i64 = 0i64
+    let n = Vec.len(v)
+    for i in 0usize..n {
+        acc = acc +% v[i]
+    }
+    acc
+}
+
+fn mut_vec_user(inout v: Vec[i64], count: i64) needs Alloc {
+    for i in 0i64..count {
+        Vec.push(inout v, i *% 3i64)
+    }
+}
+
+fn consume_vec(v: Vec[i64]) -> usize {
+    Vec.len(v)
+}
+
+fn stack_within_cap(n: i64) -> i64 needs Alloc {
+    var v = Vec.[i64].new()
+    for i in 0i64..n {
+        Vec.push(inout v, i *% 10i64)
+    }
+    v[2usize] = 777i64
+    let extra: [i64; 3] = [1i64, 2i64, 3i64]
+    Vec.extend_from_slice(inout v, Slice.as_view(extra))
+    let popped = match Vec.pop(inout v) {
+        .Some(x) => x,
+        .None => -1i64,
+    }
+    var b = Vec.[u8].with_capacity(64usize)
+    Vec.resize(inout b, 12usize, 5u8)
+    var s = String.from_str("hello")
+    String.push_str(inout s, "_stack")
+    var s2 = String.with_capacity(32usize)
+    String.push_str(inout s2, "hello_stack")
+    let eq = if s == s2 { 1i64 } else { 0i64 }
+    let sum = peek_vec(in v)
+    let sl = Vec.as_slice(v)
+    let out = sum +% popped +% i64.trunc(Slice.len(sl)) +% i64.trunc(Vec.len(b)) +% i64.from(b[11usize]) +%
+        i64.trunc(String.len(s)) +% eq
+    Vec.clear(inout v)
+    String.clear(inout s)
+    out +% i64.trunc(Vec.len(v)) +% i64.trunc(String.len(s))
+}
+
+fn seamless_heap_spill() -> i64 needs Alloc {
+    // Vec[i64] starts on the 256-byte stack buffer and spills past element 32.
+    var v = Vec.[i64].new()
+    for i in 0i64..500i64 {
+        Vec.push(inout v, (i *% 7i64) +% 3i64)
+    }
+    // String starts on the 256-byte stack buffer and spills past 256 bytes.
+    var s = String.from_str("seed:")
+    for _ in 0i32..100i32 {
+        String.push_str(inout s, "0123456789")
+    }
+    // Initial with_capacity above 256 bytes allocates on the heap immediately.
+    var big_cap = Vec.[i64].with_capacity(128usize)
+    for i in 0i64..80i64 {
+        Vec.push(inout big_cap, i)
+    }
+    // Initial from_str above 256 bytes allocates on the heap immediately.
+    let big_str = String.from_str(String.as_str(s))
+    v[0usize] +% v[31usize] +% v[32usize] +% v[499usize] +% i64.trunc(String.len(s)) +%
+        i64.trunc(String.len(big_str)) +% big_cap[79usize]
+}
+
+fn maybe_fail(flag: bool) -> i64 fails MyErr {
+    if flag {
+        fail MyErr.Boom(19)
+    }
+    11i64
+}
+
+fn control_flow_and_drops(trigger_err: bool, spill_early: bool, inout log: i64) -> i64 needs Alloc fails MyErr {
+    var s = String.from_str("outer_promoted")
+    if spill_early {
+        for _ in 0i32..40i32 {
+            String.push_str(inout s, "abcdefghij")
+        }
+    }
+    defer { log = log +% i64.trunc(String.len(s)) }
+
+    var acc: i64 = 0i64
+    for i in 0i64..10i64 {
+        var lv = Vec.[i64].new()
+        var ls = String.new()
+        let count = if (i % 2i64) == 0i64 { 6i64 } else { 80i64 }
+        for j in 0i64..count {
+            Vec.push(inout lv, i +% j)
+            String.push_str(inout ls, "xy")
+        }
+        if i == 3i64 {
+            acc = acc +% lv[50usize]
+            continue
+        }
+        if i == 7i64 {
+            acc = acc +% lv[79usize] +% i64.trunc(String.len(ls))
+            break
+        }
+        acc = acc +% lv[0usize] +% i64.trunc(Vec.len(lv))
+    }
+
+    // The outer Vec stays on the 256-byte stack buffer while each inner String drops on exit.
+    var vs = Vec.[String].new()
+    for _ in 0i32..6i32 {
+        var elem = String.from_str("inner_str_")
+        String.push_str(inout elem, "payload_that_owns_heap_bytes")
+        Vec.push(inout vs, move elem)
+    }
+    acc = acc +% i64.trunc(Vec.len(vs)) +% i64.trunc(String.len(vs[5usize]))
+
+    let k = maybe_fail(trigger_err)?
+    if !spill_early {
+        return acc +% k +% i64.trunc(String.len(s))
+    }
+    acc +% k +% i64.trunc(String.len(s)) +% 5i64
+}
+
+fn boundary_and_gvn_cases() -> i64 needs Alloc {
+    var a16 = Vec.[Align16].new()
+    for i in 0u64..20u64 {
+        Vec.push(inout a16, Align16.{ a: i, b: i *% 2u64 })
+    }
+    let r_a16 = i64.trunc(a16[0usize].a +% a16[15usize].b +% a16[16usize].a +% a16[19usize].b)
+
+    var v24 = Vec.[Trio24].new()
+    for i in 0i64..10i64 {
+        Vec.push(inout v24, Trio24.{ a: i, b: i +% 1i64, c: i +% 2i64 })
+    }
+    assert(Vec.len(v24) == 10usize)
+    for i in 10i64..13i64 {
+        Vec.push(inout v24, Trio24.{ a: i, b: i +% 1i64, c: i +% 2i64 })
+    }
+    let r_v24 = v24[0usize].a +% v24[9usize].c +% v24[10usize].a +% v24[12usize].c
+
+    let k256 = "0123456701234567012345670123456701234567012345670123456701234567012345670123456701234567012345670123456701234567012345670123456701234567012345670123456701234567012345670123456701234567012345670123456701234567012345670123456701234567012345670123456701234567"
+    var s256 = String.from_str(k256)
+    assert(String.len(s256) == 256usize)
+    String.push_str(inout s256, "Z")
+    let sv256 = String.as_str(s256)
+    let r_s256 = i64.trunc(String.len(s256)) +% i64.from(sv256[0usize]) +% i64.from(sv256[255usize]) +%
+        i64.from(sv256[256usize])
+
+    var arr: [i64; 2] = [10i64, 20i64]
+    let before = arr[0usize]
+    var vc = Vec.[i64].with_capacity({
+        arr[0usize] = 99i64
+        40usize
+    })
+    let cap_exact = Vec.capacity(vc)
+    assert(cap_exact == 40usize)
+    let after = arr[0usize]
+    let r_cap = before +% i64.trunc(cap_exact) +% after
+
+    r_a16 +% r_v24 +% r_s256 +% r_cap
+}
+
+fn escape_return_vec() -> Vec[i64] needs Alloc {
+    var ret_v = Vec.[i64].new()
+    Vec.push(inout ret_v, 41i64)
+    Vec.push(inout ret_v, 59i64)
+    ret_v
+}
+
+fn escape_return_str() -> String needs Alloc {
+    var ret_s = String.from_str("returned")
+    String.push_str(inout ret_s, "_string")
+    ret_s
+}
+
+fn negative_soundness() -> i64 needs Alloc {
+    let rv = escape_return_vec()
+    let rs = escape_return_str()
+
+    var moved_into_struct = Vec.[i64].new()
+    Vec.push(inout moved_into_struct, 12i64)
+    let h = Holder.{ v: move moved_into_struct }
+
+    var passed_inout = Vec.[i64].new()
+    mut_vec_user(inout passed_inout, 64i64)
+
+    var passed_byval = Vec.[i64].new()
+    Vec.push(inout passed_byval, 9i64)
+    let c_len = consume_vec(move passed_byval)
+
+    var reassigned_v = Vec.[i64].new()
+    Vec.push(inout reassigned_v, 1i64)
+    reassigned_v = Vec.[i64].with_capacity(40usize)
+    Vec.push(inout reassigned_v, 22i64)
+
+    var captured_v = Vec.[i64].new()
+    Vec.push(inout captured_v, 88i64)
+    let lam: fn() -> i64 = || -> i64 { captured_v[0usize] +% i64.trunc(Vec.len(captured_v)) }
+
+    rv[0usize] +% rv[1usize] +% i64.trunc(String.len(rs)) +% h.v[0usize] +% passed_inout[63usize] +%
+        i64.trunc(c_len) +% reassigned_v[0usize] +% lam()
+}
+
+fn capturing_closures_test(base: i64) -> i64 {
+    var acc: i64 = base
+    let mult: i64 = 3i64
+    var step: fn mut(i64) -> i64 = |d: i64| -> i64 {
+        acc = acc +% (d *% mult)
+        acc
+    }
+    let a = step(4i64)
+    let b = step(5i64)
+    a +% b +% acc
+}
+
+fn main() -> i32 needs Alloc {
+    io.println(stack_within_cap(20i64))
+    io.println(seamless_heap_spill())
+    var log1: i64 = 0i64
+    let r1 = control_flow_and_drops(false, false, inout log1) catch |e| {
+        match e { .Boom(code) => -i64.from(code) }
+    }
+    io.println(r1)
+    io.println(log1)
+    var log2: i64 = 0i64
+    let r2 = control_flow_and_drops(true, true, inout log2) catch |e| {
+        match e { .Boom(code) => -i64.from(code) }
+    }
+    io.println(r2)
+    io.println(log2)
+    io.println(negative_soundness())
+    io.println(capturing_closures_test(10i64))
+    io.println(boundary_and_gvn_cases())
+    0
+}
+)";
+    constexpr std::string_view kExpectedStdout = "2714\n6035\n570\n14\n-19\n414\n428\n96\n718\n";
+
+    const auto fullSrc = guard.path() / "escape_full.stria";
+    const auto bootC = guard.path() / "escape_boot.c";
+    const auto selfC = guard.path() / "escape_self.c";
+    const auto natBin = guard.path() / "escape_nat";
+    ASSERT_TRUE(StriaTest::writeTextFile(fullSrc, kFullSrc));
+
+    // Emit C11 from both compilers and native ELF64 from the self-hosted compiler.
+    const ProcResult bootEmit = runCommand({STRIA_BIN_PATH, "emit-c", fullSrc.string(), "-o", bootC.string()});
+    ASSERT_EQ(bootEmit.exitCode, 0) << bootEmit.stderrText;
+    const ProcResult selfEmit =
+        runCommand({selfHost->native.string(), "emit-c", fullSrc.string(), "-o", selfC.string()});
+    ASSERT_EQ(selfEmit.exitCode, 0) << selfEmit.stderrText;
+    const ProcResult natBuild =
+        runCommand({selfHost->native.string(), "build-native", fullSrc.string(), "-o", natBin.string()});
+    ASSERT_EQ(natBuild.exitCode, 0) << natBuild.stderrText;
+
+    // Verify that emitted C11 uses stack helpers at call sites for promoted locals and never for escaping locals.
+    for (const auto& cPath : {bootC, selfC}) {
+        std::string cBytes;
+        ASSERT_TRUE(readFileBytes(cPath, cBytes)) << cPath;
+        const std::string_view src(cBytes);
+        EXPECT_NE(src.find("_push_stack(&("), std::string_view::npos) << cPath;
+        EXPECT_NE(src.find("stria_string_push_bytes_stack(&("), std::string_view::npos) << cPath;
+        EXPECT_NE(src.find("stria_string_drop_stack(&"), std::string_view::npos) << cPath;
+        EXPECT_NE(src.find("_v_sbuf["), std::string_view::npos) << cPath;
+        EXPECT_NE(src.find("_s_sbuf["), std::string_view::npos) << cPath;
+        EXPECT_EQ(src.find("ret_v_sbuf"), std::string_view::npos) << cPath;
+        EXPECT_EQ(src.find("ret_s_sbuf"), std::string_view::npos) << cPath;
+        EXPECT_EQ(src.find("moved_into_struct_sbuf"), std::string_view::npos) << cPath;
+        EXPECT_EQ(src.find("passed_inout_sbuf"), std::string_view::npos) << cPath;
+        EXPECT_EQ(src.find("passed_byval_sbuf"), std::string_view::npos) << cPath;
+        EXPECT_EQ(src.find("reassigned_v_sbuf"), std::string_view::npos) << cPath;
+        EXPECT_EQ(src.find("captured_v_sbuf"), std::string_view::npos) << cPath;
+    }
+
+    const ProcResult natRun = runCommand({natBin.string()});
+    ASSERT_EQ(natRun.exitCode, 0) << natRun.stderrText;
+    EXPECT_EQ(natRun.stdoutText, kExpectedStdout);
+
+    // Compile both C11 outputs with every detected compiler and verify parity with native ELF64.
+    for (size_t ci = 0; ci < compilers.size(); ++ci) {
+        const std::string& cc = compilers[ci];
+        for (const auto& [tag, cPath] :
+             std::vector<std::pair<std::string, std::filesystem::path>>{{"boot", bootC}, {"self", selfC}}) {
+            const auto binPath = guard.path() / ("escape_" + tag + "_" + std::to_string(ci));
+            const ProcResult ccRes = runCommand({cc, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", cPath.string(),
+                                                 "-o", binPath.string(), "-lm", "-pthread"});
+            ASSERT_EQ(ccRes.exitCode, 0) << cc << " " << tag << ":\n" << ccRes.stderrText;
+            const ProcResult runRes = runCommand({binPath.string()});
+            ASSERT_EQ(runRes.exitCode, 0) << cc << " " << tag << ":\n" << runRes.stderrText;
+            EXPECT_EQ(runRes.stdoutText, kExpectedStdout) << cc << " " << tag;
+
+            // Run both C11 outputs under ASan and UBSan to catch invalid frees and leaks.
+            const auto asanBin = guard.path() / ("escape_" + tag + "_asan_" + std::to_string(ci));
+            const ProcResult ccAsan =
+                runCommand({cc, "-std=c11", "-O1", "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
+                            "-fno-omit-frame-pointer", cPath.string(), "-o", asanBin.string(), "-lm", "-pthread"});
+            if (ccAsan.exitCode == 0) {
+                const ProcResult asanRun = runCommand({asanBin.string()});
+                ASSERT_EQ(asanRun.exitCode, 0) << cc << " " << tag << ":\n" << asanRun.stderrText;
+                EXPECT_TRUE(asanRun.stderrText.empty()) << cc << " " << tag << ":\n" << asanRun.stderrText;
+                EXPECT_EQ(asanRun.stdoutText, kExpectedStdout) << cc << " " << tag;
+            }
+        }
+    }
+
+    // Verify errdefer unwind with promoted String locals under both C11 emitters.
+    constexpr std::string_view kErrDeferSrc = R"(module errdefer_promo
+
+enum E { Fail }
+
+fn trip(flag: bool) -> i64 fails E {
+    if flag { fail E.Fail }
+    7i64
+}
+
+fn run_errdefer(flag: bool, spill: bool, inout log: i64) -> i64 needs Alloc fails E {
+    var s = String.from_str("errdefer_test")
+    if spill {
+        for _ in 0i32..40i32 { String.push_str(inout s, "0123456789") }
+    }
+    errdefer { log = log +% i64.trunc(String.len(s)) +% 1000i64 }
+    let v = trip(flag)?
+    v +% i64.trunc(String.len(s))
+}
+
+fn main() -> i32 needs Alloc {
+    var l1: i64 = 0i64
+    let r1 = run_errdefer(true, false, inout l1) catch |_| { -1i64 }
+    var l2: i64 = 0i64
+    let r2 = run_errdefer(true, true, inout l2) catch |_| { -2i64 }
+    var l3: i64 = 0i64
+    let r3 = run_errdefer(false, false, inout l3) catch |_| { -3i64 }
+    if (r1 == -1i64) and (l1 == 1013i64) and (r2 == -2i64) and (l2 == 1413i64) and (r3 == 20i64) and (l3 == 0i64) {
+        0
+    } else {
+        1
+    }
+}
+)";
+    const auto edSrc = guard.path() / "errdefer_promo.stria";
+    const auto edBootC = guard.path() / "ed_boot.c";
+    const auto edSelfC = guard.path() / "ed_self.c";
+    ASSERT_TRUE(StriaTest::writeTextFile(edSrc, kErrDeferSrc));
+    ASSERT_EQ(runCommand({STRIA_BIN_PATH, "emit-c", edSrc.string(), "-o", edBootC.string()}).exitCode, 0);
+    ASSERT_EQ(runCommand({selfHost->native.string(), "emit-c", edSrc.string(), "-o", edSelfC.string()}).exitCode, 0);
+    for (const auto& cPath : {edBootC, edSelfC}) {
+        std::string cBytes;
+        ASSERT_TRUE(readFileBytes(cPath, cBytes)) << cPath;
+        const std::string_view src(cBytes);
+        EXPECT_NE(src.find("_s_sbuf["), std::string_view::npos) << cPath;
+        EXPECT_NE(src.find("stria_string_drop_stack(&"), std::string_view::npos) << cPath;
+    }
+    for (size_t ci = 0; ci < compilers.size(); ++ci) {
+        const std::string& cc = compilers[ci];
+        for (const auto& [idx, cPath] :
+             std::vector<std::pair<int, std::filesystem::path>>{{0, edBootC}, {1, edSelfC}}) {
+            const auto edBin = guard.path() / ("ed_bin_" + std::to_string(ci) + "_" + std::to_string(idx));
+            const ProcResult ccEd = runCommand({cc, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", cPath.string(),
+                                                "-o", edBin.string(), "-lm", "-pthread"});
+            ASSERT_EQ(ccEd.exitCode, 0) << cc << ":\n" << ccEd.stderrText;
+            const ProcResult edRun = runCommand({edBin.string()});
+            ASSERT_EQ(edRun.exitCode, 0) << cc << ":\n" << edRun.stderrText;
+
+            const auto edAsanBin = guard.path() / ("ed_asan_" + std::to_string(ci) + "_" + std::to_string(idx));
+            const ProcResult ccEdAsan =
+                runCommand({cc, "-std=c11", "-O1", "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
+                            "-fno-omit-frame-pointer", cPath.string(), "-o", edAsanBin.string(), "-lm", "-pthread"});
+            if (ccEdAsan.exitCode == 0) {
+                const ProcResult edAsanRun = runCommand({edAsanBin.string()});
+                ASSERT_EQ(edAsanRun.exitCode, 0) << cc << ":\n" << edAsanRun.stderrText;
+                EXPECT_TRUE(edAsanRun.stderrText.empty()) << cc << ":\n" << edAsanRun.stderrText;
+            }
+        }
+    }
+
+    // Prove zero heap allocations across 10,000 loop iterations for both C11 emitters and native x86-64.
+    constexpr std::string_view kZeroHeapSrc = R"(module zero_heap_proof
+
+fn escape_control(flag: bool) -> i64 needs Alloc {
+    var emark: u64 = 0x6b82d4u64
+    var ev = Vec.[i64].new()
+    if flag {
+        Vec.push(inout ev, 7i64)
+        ev = Vec.[i64].new()
+    }
+    let out = i64.trunc(Vec.len(ev))
+    emark = emark ^ 0x6b82d4u64
+    out +% bitcast.[i64](emark)
+}
+
+fn main() -> i32 needs Alloc {
+    var mark: u64 = 0x5a71c3u64
+    var acc: i64 = 0i64
+    for i in 0i64..10000i64 {
+        var v = Vec.[i64].new()
+        for j in 0i64..16i64 {
+            Vec.push(inout v, i +% j)
+        }
+        var s = String.from_str("zero_")
+        String.push_str(inout s, "heap_alloc")
+        acc = acc +% v[0usize] +% v[15usize] +% i64.trunc(String.len(s))
+    }
+    mark = mark ^ 0x5a71c3u64
+    acc = acc +% bitcast.[i64](mark) +% escape_control(false)
+    if acc == 100290000i64 { 0 } else { 1 }
+}
+)";
+    constexpr std::string_view kSpillWrapSrc = R"(module spill_wrap_control
+
+fn main() -> i32 needs Alloc {
+    var v = Vec.[i64].new()
+    for i in 0i64..50i64 {
+        Vec.push(inout v, i)
+    }
+    if Vec.len(v) == 50usize { 0 } else { 1 }
+}
+)";
+    constexpr std::string_view kAllocWrapC = R"(
+#include <stddef.h>
+#include <stdio.h>
+#include <stdlib.h>
+void* __real_malloc(size_t n);
+void* __real_calloc(size_t a, size_t b);
+void* __real_realloc(void* p, size_t n);
+void __real_free(void* p);
+static size_t g_alloc_calls = 0;
+void* __wrap_malloc(size_t n) { ++g_alloc_calls; return __real_malloc(n); }
+void* __wrap_calloc(size_t a, size_t b) { ++g_alloc_calls; return __real_calloc(a, b); }
+void* __wrap_realloc(void* p, size_t n) { ++g_alloc_calls; return __real_realloc(p, n); }
+void __wrap_free(void* p) { if (p) ++g_alloc_calls; __real_free(p); }
+__attribute__((destructor)) static void check_zero_allocs(void) {
+    if (g_alloc_calls != 0) {
+        fprintf(stderr, "unexpected heap allocations: %zu\n", g_alloc_calls);
+        _Exit(99);
+    }
+}
+)";
+    const auto zhSrc = guard.path() / "zero_heap.stria";
+    const auto spSrc = guard.path() / "spill_wrap.stria";
+    const auto wrapC = guard.path() / "alloc_wrap.c";
+    const auto zhBootC = guard.path() / "zh_boot.c";
+    const auto zhSelfC = guard.path() / "zh_self.c";
+    const auto spBootC = guard.path() / "sp_boot.c";
+    const auto zhNatBin = guard.path() / "zh_nat";
+    ASSERT_TRUE(StriaTest::writeTextFile(zhSrc, kZeroHeapSrc));
+    ASSERT_TRUE(StriaTest::writeTextFile(spSrc, kSpillWrapSrc));
+    ASSERT_TRUE(StriaTest::writeTextFile(wrapC, kAllocWrapC));
+
+    ASSERT_EQ(runCommand({STRIA_BIN_PATH, "emit-c", zhSrc.string(), "-o", zhBootC.string()}).exitCode, 0);
+    ASSERT_EQ(runCommand({selfHost->native.string(), "emit-c", zhSrc.string(), "-o", zhSelfC.string()}).exitCode, 0);
+    ASSERT_EQ(runCommand({STRIA_BIN_PATH, "emit-c", spSrc.string(), "-o", spBootC.string()}).exitCode, 0);
+    ASSERT_EQ(runCommand({selfHost->native.string(), "build-native", zhSrc.string(), "-o", zhNatBin.string()}).exitCode,
+              0);
+
+    for (size_t ci = 0; ci < compilers.size(); ++ci) {
+        const std::string& cc = compilers[ci];
+        for (const auto& [tag, cIn] :
+             std::vector<std::pair<std::string, std::filesystem::path>>{{"boot", zhBootC}, {"self", zhSelfC}}) {
+            const auto binOut = guard.path() / ("zh_" + tag + "_" + std::to_string(ci));
+            const ProcResult ccWrap =
+                runCommand({cc, "-std=c11", "-O2", "-fno-builtin-malloc", "-fno-builtin-calloc", "-fno-builtin-realloc",
+                            "-fno-builtin-free", cIn.string(), wrapC.string(), "-Wl,--wrap=malloc", "-Wl,--wrap=calloc",
+                            "-Wl,--wrap=realloc", "-Wl,--wrap=free", "-o", binOut.string(), "-lm", "-pthread"});
+            ASSERT_EQ(ccWrap.exitCode, 0) << cc << " " << tag << ":\n" << ccWrap.stderrText;
+            const ProcResult zhRun = runCommand({binOut.string()});
+            ASSERT_EQ(zhRun.exitCode, 0) << cc << " " << tag << ":\n" << zhRun.stderrText;
+        }
+        // Negative control proves that --wrap intercepts heap allocations when a promoted Vec spills.
+        const auto spBin = guard.path() / ("sp_ctrl_" + std::to_string(ci));
+        const ProcResult ccSpill =
+            runCommand({cc, "-std=c11", "-O2", "-fno-builtin-malloc", "-fno-builtin-calloc", "-fno-builtin-realloc",
+                        "-fno-builtin-free", spBootC.string(), wrapC.string(), "-Wl,--wrap=malloc", "-Wl,--wrap=calloc",
+                        "-Wl,--wrap=realloc", "-Wl,--wrap=free", "-o", spBin.string(), "-lm", "-pthread"});
+        ASSERT_EQ(ccSpill.exitCode, 0) << cc << ":\n" << ccSpill.stderrText;
+        const ProcResult spRun = runCommand({spBin.string()});
+        EXPECT_EQ(spRun.exitCode, 99) << cc << ":\n" << spRun.stderrText;
+    }
+
+    const ProcResult zhNatRun = runCommand({zhNatBin.string()});
+    ASSERT_EQ(zhNatRun.exitCode, 0) << zhNatRun.stderrText;
+    if (StriaTest::hasExecutableInPath("objdump")) {
+        const ProcResult disRes = runCommand({"objdump", "-D", "-b", "binary", "-m", "i386:x86-64", "-M", "intel",
+                                              "--adjust-vma=0x400000", zhNatBin.string()});
+        ASSERT_EQ(disRes.exitCode, 0) << disRes.stderrText;
+        auto hasAdjacentStackDrop = [](std::string_view win) -> bool {
+            std::vector<std::string_view> lines;
+            size_t pos = 0U;
+            while (pos < win.size()) {
+                const size_t nl = win.find('\n', pos);
+                lines.push_back((nl == std::string_view::npos) ? win.substr(pos) : win.substr(pos, nl - pos));
+                if (nl == std::string_view::npos) {
+                    break;
+                }
+                pos = nl + 1U;
+            }
+            for (size_t i = 0; i + 2U < lines.size(); ++i) {
+                if (lines[i].find("lea    rdi,[rbp-") != std::string_view::npos
+                    && lines[i + 1U].find("lea    rsi,[rbp-") != std::string_view::npos
+                    && lines[i + 2U].find("call   ") != std::string_view::npos) {
+                    return true;
+                }
+            }
+            return false;
+        };
+
+        const size_t p1 = disRes.stdoutText.find("0x5a71c3");
+        ASSERT_NE(p1, std::string::npos) << "expected entry sentinel 0x5a71c3 in zero_heap_proof";
+        const size_t p2 = disRes.stdoutText.find("0x5a71c3", p1 + 8U);
+        ASSERT_NE(p2, std::string::npos) << "expected exit sentinel 0x5a71c3 in zero_heap_proof";
+        const std::string_view promoWin(disRes.stdoutText.data() + p1, p2 - p1);
+        EXPECT_NE(promoWin.find("lea    rdx,[rbp-"), std::string_view::npos)
+            << "expected stack_buf_ptr in rdx for rt.vec_push_slot_stack:\n"
+            << promoWin;
+        EXPECT_TRUE(hasAdjacentStackDrop(promoWin)) << "expected adjacent lea rdi/lea rsi/call for rt.drop_buf_stack:\n"
+                                                    << promoWin;
+
+        const size_t e1 = disRes.stdoutText.find("0x6b82d4");
+        ASSERT_NE(e1, std::string::npos) << "expected entry sentinel 0x6b82d4 in escape_control";
+        const size_t e2 = disRes.stdoutText.find("0x6b82d4", e1 + 8U);
+        ASSERT_NE(e2, std::string::npos) << "expected exit sentinel 0x6b82d4 in escape_control";
+        const std::string_view escWin(disRes.stdoutText.data() + e1, e2 - e1);
+        EXPECT_EQ(escWin.find("lea    rdx,[rbp-"), std::string_view::npos)
+            << "escaping Vec must not pass a stack buffer to vec_push_slot_stack:\n"
+            << escWin;
+        EXPECT_FALSE(hasAdjacentStackDrop(escWin)) << "escaping Vec must not pass a stack buffer to drop_buf_stack:\n"
+                                                   << escWin;
+    }
+    if (StriaTest::hasExecutableInPath("strace")) {
+        const ProcResult traceRes = runCommand({"strace", "-e", "trace=mmap,munmap", zhNatBin.string()});
+        if (traceRes.exitCode == 0 && traceRes.stderrText.find("exited with 0") != std::string::npos) {
+            EXPECT_EQ(traceRes.stderrText.find("mmap("), std::string::npos)
+                << "expected zero mmap heap allocations in native zero_heap_proof:\n"
+                << traceRes.stderrText;
+        }
+    }
+}
+
 #endif
 
 } // namespace NativePerfParityDetail
