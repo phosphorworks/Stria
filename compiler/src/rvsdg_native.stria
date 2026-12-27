@@ -530,8 +530,60 @@ pub fn emit_parallel_moves(
 }
 
 // ============================================================================
-// 3. Extended Inlining Analysis (Supporting inout Scalar/Struct Params & 2-Level Calls)
+// 3. Multi-Level Trace Inlining Analysis (Depth <= 3, Single-Caller Boost, Cycle-Safe)
 // ============================================================================
+
+pub const MAX_INLINE_DEPTH: u8 = 3u8
+pub const MAX_INLINE_RAW_NODES: u32 = 44u32
+pub const MAX_INLINE_SINGLE_CALLER_NODES: u32 = 64u32
+pub const MAX_INLINE_EXPANDED_NODES: u32 = 96u32
+pub const MAX_INLINE_SINGLE_CALLER_EXPANDED: u32 = 128u32
+
+pub struct InlineAnalysis {
+    cands: Vec[u8],       // 0 = not inlineable, 1..3 = max inline expansion depth
+    node_costs: Vec[u32], // total expanded AST node cost
+}
+
+pub struct CallerInlinePlan {
+    all_approved: bool,
+    approved_call_nodes: Vec[u32],
+}
+
+pub fn empty_caller_inline_plan() -> CallerInlinePlan needs Alloc {
+    CallerInlinePlan.{
+        all_approved: true,
+        approved_call_nodes: Vec.[u32].new(),
+    }
+}
+
+pub fn disabled_caller_inline_plan() -> CallerInlinePlan needs Alloc {
+    CallerInlinePlan.{
+        all_approved: false,
+        approved_call_nodes: Vec.[u32].new(),
+    }
+}
+
+pub fn is_call_site_inlined(
+    in inline_cands: Vec[u8],
+    in plan: CallerInlinePlan,
+    call_node: u32,
+    callee_fi: usize,
+    cur_fn: usize,
+) -> bool {
+    if (callee_fi == cur_fn) or (callee_fi >= Vec.len(inline_cands)) or (inline_cands[callee_fi] == 0u8) {
+        return false
+    }
+    if plan.all_approved {
+        return true
+    }
+    let n = Vec.len(plan.approved_call_nodes)
+    for i in 0usize..n {
+        if plan.approved_call_nodes[i] == call_node {
+            return true
+        }
+    }
+    false
+}
 
 pub fn is_inline_pure_builtin(tk: u8) -> bool {
     (tk == sema.TGT_BUILTIN_SIZE_OF) or (tk == sema.TGT_BUILTIN_ALIGN_OF) or
@@ -558,18 +610,219 @@ pub fn is_inline_len_or_ptr(tk: u8) -> bool {
         (tk == sema.TGT_SYS_CSTR_PTR)
 }
 
+fn count_calls_walk_expr(
+    in pool: ast.AstPool,
+    in sr: sema.SemaResult,
+    id: u32,
+    inout counts: Vec[u32],
+) {
+    if id == ast.INVALID_NODE { return }
+    let idx = usize.from(id)
+    let nk = pool.kinds[idx]
+    let tk = node_tk(sr, id)
+    let tgt = node_tgt(sr, id)
+
+    if tk == sema.TGT_FN_VALUE {
+        let fi = usize.from(tgt)
+        if fi < Vec.len(counts) {
+            counts[fi] = counts[fi] +| 2u32
+        }
+    }
+    if (nk == ast.NODE_LITERAL_EXPR) or (nk == ast.NODE_IDENT_EXPR) or (nk == ast.NODE_DOT_VARIANT_EXPR) {
+        return
+    }
+    if (nk == ast.NODE_UNARY_EXPR) or (nk == ast.NODE_MOVE_EXPR) or (nk == ast.NODE_FIELD_EXPR) or
+        (nk == ast.NODE_TUPLE_INDEX_EXPR) or (nk == ast.NODE_TRY_EXPR) or (nk == ast.NODE_FAIL_EXPR) {
+        count_calls_walk_expr(pool, sr, pool.a[idx], inout counts)
+        return
+    }
+    if (nk == ast.NODE_BINARY_EXPR) or (nk == ast.NODE_COALESCE_EXPR) or (nk == ast.NODE_RANGE_EXPR) or
+        (nk == ast.NODE_INDEX_EXPR) or (nk == ast.NODE_CATCH_EXPR) {
+        count_calls_walk_expr(pool, sr, pool.a[idx], inout counts)
+        count_calls_walk_expr(pool, sr, pool.b[idx], inout counts)
+        return
+    }
+    if (nk == ast.NODE_TRUST_EXPR) or (nk == ast.NODE_LOOP_EXPR) {
+        count_calls_walk_block(pool, sr, pool.a[idx], inout counts)
+        return
+    }
+    if nk == ast.NODE_BLOCK {
+        count_calls_walk_block(pool, sr, id, inout counts)
+        return
+    }
+    if nk == ast.NODE_IF_EXPR {
+        count_calls_walk_expr(pool, sr, pool.a[idx], inout counts)
+        count_calls_walk_block(pool, sr, pool.b[idx], inout counts)
+        let en = pool.c[idx]
+        if en != ast.INVALID_NODE {
+            if pool.kinds[usize.from(en)] == ast.NODE_BLOCK {
+                count_calls_walk_block(pool, sr, en, inout counts)
+            } else {
+                count_calls_walk_expr(pool, sr, en, inout counts)
+            }
+        }
+        return
+    }
+    if nk == ast.NODE_MATCH_EXPR {
+        count_calls_walk_expr(pool, sr, pool.c[idx], inout counts)
+        let as_ = pool.a[idx]
+        let ac = pool.b[idx]
+        for ai in 0u32..ac {
+            let arm = list_item(pool, as_, ai)
+            count_calls_walk_expr(pool, sr, pool.b[usize.from(arm)], inout counts)
+            let body = pool.c[usize.from(arm)]
+            if body != ast.INVALID_NODE {
+                if pool.kinds[usize.from(body)] == ast.NODE_BLOCK {
+                    count_calls_walk_block(pool, sr, body, inout counts)
+                } else {
+                    count_calls_walk_expr(pool, sr, body, inout counts)
+                }
+            }
+        }
+        return
+    }
+    if nk == ast.NODE_STRUCT_LIT_EXPR {
+        let fs = pool.a[idx]
+        let fc = pool.b[idx]
+        for fi in 0u32..fc {
+            let finit = list_item(pool, fs, fi)
+            count_calls_walk_expr(pool, sr, pool.a[usize.from(finit)], inout counts)
+        }
+        return
+    }
+    if (nk == ast.NODE_TUPLE_EXPR) or (nk == ast.NODE_ARRAY_EXPR) {
+        let es = pool.a[idx]
+        let ec = pool.b[idx]
+        for ei in 0u32..ec {
+            count_calls_walk_expr(pool, sr, list_item(pool, es, ei), inout counts)
+        }
+        return
+    }
+    if nk == ast.NODE_GENERIC_APPLY_EXPR {
+        count_calls_walk_expr(pool, sr, pool.c[idx], inout counts)
+        return
+    }
+    if nk == ast.NODE_LAMBDA_EXPR {
+        let lbody = pool.extra[idx]
+        if lbody != ast.INVALID_NODE {
+            if pool.kinds[usize.from(lbody)] == ast.NODE_BLOCK {
+                count_calls_walk_block(pool, sr, lbody, inout counts)
+            } else {
+                count_calls_walk_expr(pool, sr, lbody, inout counts)
+            }
+        }
+        return
+    }
+    if nk == ast.NODE_CALL_EXPR {
+        if tk == sema.TGT_FN {
+            let fi = usize.from(tgt)
+            if fi < Vec.len(counts) {
+                counts[fi] = counts[fi] +| 1u32
+            }
+        }
+        count_calls_walk_expr(pool, sr, pool.c[idx], inout counts)
+        let s = pool.a[idx]
+        let c = pool.b[idx]
+        for ai in 0u32..c {
+            let arg = list_item(pool, s, ai)
+            count_calls_walk_expr(pool, sr, pool.a[usize.from(arg)], inout counts)
+        }
+        if tk == sema.TGT_TABLE_EACH {
+            let ti = usize.from(tgt)
+            if ti < Vec.len(sr.table_eaches) {
+                count_calls_walk_expr(pool, sr, sr.table_eaches[ti].table_expr, inout counts)
+                count_calls_walk_expr(pool, sr, sr.table_eaches[ti].lambda_expr, inout counts)
+            }
+        }
+    }
+}
+
+fn count_calls_walk_block(
+    in pool: ast.AstPool,
+    in sr: sema.SemaResult,
+    blk: u32,
+    inout counts: Vec[u32],
+) {
+    if blk == ast.INVALID_NODE { return }
+    let bi = usize.from(blk)
+    let st_s = pool.a[bi]
+    let st_c = pool.b[bi]
+    for i in 0u32..st_c {
+        let st = list_item(pool, st_s, i)
+        let si = usize.from(st)
+        let k = pool.kinds[si]
+        if k == ast.NODE_LET_STMT {
+            count_calls_walk_expr(pool, sr, pool.c[si], inout counts)
+        } else if k == ast.NODE_VAR_STMT {
+            count_calls_walk_expr(pool, sr, pool.b[si], inout counts)
+        } else if k == ast.NODE_ASSIGN_STMT {
+            count_calls_walk_expr(pool, sr, pool.a[si], inout counts)
+            count_calls_walk_expr(pool, sr, pool.b[si], inout counts)
+        } else if k == ast.NODE_FOR_STMT {
+            count_calls_walk_expr(pool, sr, pool.b[si], inout counts)
+            count_calls_walk_block(pool, sr, pool.c[si], inout counts)
+        } else if k == ast.NODE_WITH_STMT {
+            let bs = pool.a[si]
+            let bc = pool.b[si]
+            for bi2 in 0u32..bc {
+                let bind = list_item(pool, bs, bi2)
+                count_calls_walk_expr(pool, sr, pool.a[usize.from(bind)], inout counts)
+            }
+            count_calls_walk_block(pool, sr, pool.c[si], inout counts)
+        } else if (k == ast.NODE_RETURN_STMT) or (k == ast.NODE_BREAK_STMT) or (k == ast.NODE_EXPR_STMT) or
+            (k == ast.NODE_DEFER_STMT) or (k == ast.NODE_ERRDEFER_STMT) {
+            count_calls_walk_expr(pool, sr, pool.a[si], inout counts)
+        } else if (k == ast.NODE_SCOPE_STMT) or (k == ast.NODE_WEAK_STMT) {
+            count_calls_walk_block(pool, sr, pool.a[si], inout counts)
+            count_calls_walk_block(pool, sr, pool.b[si], inout counts)
+        } else if k == ast.NODE_BLOCK {
+            count_calls_walk_block(pool, sr, st, inout counts)
+        }
+    }
+}
+
+fn compute_fn_call_counts(
+    in pool: ast.AstPool,
+    in sr: sema.SemaResult,
+) -> Vec[u32] needs Alloc {
+    let fn_count = Vec.len(sr.fns)
+    var counts = Vec.[u32].with_capacity(fn_count)
+    Vec.resize(inout counts, fn_count, 0u32)
+    let use_reach = sr.entry_main_fn_idx != sema.INVALID_INDEX
+    let reach = if use_reach {
+        compute_reachability(pool, sr)
+    } else {
+        Reachability.{ fns: Vec.[u8].new(), lambdas: Vec.[u8].new() }
+    }
+    for fi in 0usize..fn_count {
+        if use_reach and (reach.fns[fi] == 0u8) { continue }
+        if (!sr.fns[fi].has_body) or sr.fns[fi].is_extern_c or sr.fns[fi].is_overlay_wrapper or sr.fns[fi].is_kernel {
+            continue
+        }
+        let body = pool.extra[usize.from(sr.fns[fi].decl_node)]
+        count_calls_walk_block(pool, sr, body, inout counts)
+    }
+    counts
+}
+
 fn scan_ext_inline_expr(
     in pool: ast.AstPool,
     in sr: sema.SemaResult,
     in prev_cands: Vec[u8],
+    in prev_costs: Vec[u32],
     self_fi: usize,
     id: u32,
     allow_agg_root: bool,
-    inout budget: u32,
+    inout raw_nodes: u32,
+    inout exp_nodes: u32,
+    inout max_callee_depth: u8,
+    max_raw: u32,
+    max_exp: u32,
 ) -> bool {
     if id == ast.INVALID_NODE { return true }
-    if budget == 0u32 { return false }
-    budget = budget - 1u32
+    raw_nodes = raw_nodes + 1u32
+    exp_nodes = exp_nodes + 1u32
+    if (raw_nodes > max_raw) or (exp_nodes > max_exp) { return false }
     let idx = usize.from(id)
     let nk = pool.kinds[idx]
     let ty = unwrap_distinct(sr.types, node_ty(sr, id))
@@ -577,12 +830,25 @@ fn scan_ext_inline_expr(
     if (!allow_agg_root) and is_aggregate_ty(sr.types, ty) { return false }
 
     if (nk == ast.NODE_LITERAL_EXPR) or (nk == ast.NODE_IDENT_EXPR) or (nk == ast.NODE_DOT_VARIANT_EXPR) {
+        if (nk == ast.NODE_IDENT_EXPR) and (node_tk(sr, id) == sema.TGT_CONST) and is_aggregate_ty(sr.types, ty) {
+            return false
+        }
         return true
     }
     if (nk == ast.NODE_UNARY_EXPR) or (nk == ast.NODE_MOVE_EXPR) {
-        return scan_ext_inline_expr(pool, sr, prev_cands, self_fi, pool.a[idx], false, inout budget)
+        return scan_ext_inline_expr(
+            pool, sr, prev_cands, prev_costs, self_fi, pool.a[idx], false,
+            inout raw_nodes, inout exp_nodes, inout max_callee_depth, max_raw, max_exp,
+        )
     }
     if nk == ast.NODE_FIELD_EXPR {
+        let ftk = node_tk(sr, id)
+        if (ftk == sema.TGT_CONST) or (ftk == sema.TGT_ENUM_VARIANT) {
+            if (ftk == sema.TGT_CONST) and is_aggregate_ty(sr.types, ty) {
+                return false
+            }
+            return true
+        }
         let base = pool.a[idx]
         if (base != ast.INVALID_NODE) and (pool.kinds[usize.from(base)] == ast.NODE_IDENT_EXPR) and
             (node_tk(sr, base) == sema.TGT_LOCAL) {
@@ -594,21 +860,41 @@ fn scan_ext_inline_expr(
     if nk == ast.NODE_BINARY_EXPR {
         let lty = unwrap_distinct(sr.types, node_ty(sr, pool.a[idx]))
         if is_aggregate_ty(sr.types, lty) { return false }
-        return scan_ext_inline_expr(pool, sr, prev_cands, self_fi, pool.a[idx], false, inout budget) and
-            scan_ext_inline_expr(pool, sr, prev_cands, self_fi, pool.b[idx], false, inout budget)
+        return scan_ext_inline_expr(
+            pool, sr, prev_cands, prev_costs, self_fi, pool.a[idx], false,
+            inout raw_nodes, inout exp_nodes, inout max_callee_depth, max_raw, max_exp,
+        ) and scan_ext_inline_expr(
+            pool, sr, prev_cands, prev_costs, self_fi, pool.b[idx], false,
+            inout raw_nodes, inout exp_nodes, inout max_callee_depth, max_raw, max_exp,
+        )
     }
     if nk == ast.NODE_BLOCK {
-        return scan_ext_inline_block(pool, sr, prev_cands, self_fi, id, inout budget)
+        return scan_ext_inline_block(
+            pool, sr, prev_cands, prev_costs, self_fi, id,
+            inout raw_nodes, inout exp_nodes, inout max_callee_depth, max_raw, max_exp,
+        )
     }
     if nk == ast.NODE_IF_EXPR {
-        if !scan_ext_inline_expr(pool, sr, prev_cands, self_fi, pool.a[idx], false, inout budget) { return false }
-        if !scan_ext_inline_block(pool, sr, prev_cands, self_fi, pool.b[idx], inout budget) { return false }
+        if !scan_ext_inline_expr(
+            pool, sr, prev_cands, prev_costs, self_fi, pool.a[idx], false,
+            inout raw_nodes, inout exp_nodes, inout max_callee_depth, max_raw, max_exp,
+        ) { return false }
+        if !scan_ext_inline_block(
+            pool, sr, prev_cands, prev_costs, self_fi, pool.b[idx],
+            inout raw_nodes, inout exp_nodes, inout max_callee_depth, max_raw, max_exp,
+        ) { return false }
         let en = pool.c[idx]
         if en != ast.INVALID_NODE {
             if pool.kinds[usize.from(en)] == ast.NODE_BLOCK {
-                return scan_ext_inline_block(pool, sr, prev_cands, self_fi, en, inout budget)
+                return scan_ext_inline_block(
+                    pool, sr, prev_cands, prev_costs, self_fi, en,
+                    inout raw_nodes, inout exp_nodes, inout max_callee_depth, max_raw, max_exp,
+                )
             }
-            return scan_ext_inline_expr(pool, sr, prev_cands, self_fi, en, false, inout budget)
+            return scan_ext_inline_expr(
+                pool, sr, prev_cands, prev_costs, self_fi, en, false,
+                inout raw_nodes, inout exp_nodes, inout max_callee_depth, max_raw, max_exp,
+            )
         }
         return true
     }
@@ -616,7 +902,16 @@ fn scan_ext_inline_expr(
         let tk = node_tk(sr, id)
         if tk == sema.TGT_FN {
             let callee = usize.from(node_tgt(sr, id))
-            if (callee == self_fi) or (callee >= Vec.len(prev_cands)) or (prev_cands[callee] == 0u8) {
+            if (callee == self_fi) or (callee >= Vec.len(prev_cands)) or (prev_cands[callee] == 0u8) or
+                (prev_cands[callee] >= MAX_INLINE_DEPTH) {
+                return false
+            }
+            let cdepth = prev_cands[callee]
+            if cdepth > max_callee_depth {
+                max_callee_depth = cdepth
+            }
+            exp_nodes = exp_nodes + prev_costs[callee]
+            if exp_nodes > max_exp {
                 return false
             }
             let s = pool.a[idx]
@@ -631,7 +926,10 @@ fn scan_ext_inline_expr(
                         return false
                     }
                 }
-                if !scan_ext_inline_expr(pool, sr, prev_cands, self_fi, ae, is_io, inout budget) {
+                if !scan_ext_inline_expr(
+                    pool, sr, prev_cands, prev_costs, self_fi, ae, is_io,
+                    inout raw_nodes, inout exp_nodes, inout max_callee_depth, max_raw, max_exp,
+                ) {
                     return false
                 }
             }
@@ -655,7 +953,10 @@ fn scan_ext_inline_expr(
         for ai in 0u32..c {
             let arg = list_item(pool, s, ai)
             if (pool.flags[usize.from(arg)] & ast.FLAG_INOUT) != 0u32 { return false }
-            if !scan_ext_inline_expr(pool, sr, prev_cands, self_fi, pool.a[usize.from(arg)], allow_arg_agg, inout budget) {
+            if !scan_ext_inline_expr(
+                pool, sr, prev_cands, prev_costs, self_fi, pool.a[usize.from(arg)], allow_arg_agg,
+                inout raw_nodes, inout exp_nodes, inout max_callee_depth, max_raw, max_exp,
+            ) {
                 return false
             }
         }
@@ -668,17 +969,23 @@ fn scan_ext_inline_block(
     in pool: ast.AstPool,
     in sr: sema.SemaResult,
     in prev_cands: Vec[u8],
+    in prev_costs: Vec[u32],
     self_fi: usize,
     blk: u32,
-    inout budget: u32,
+    inout raw_nodes: u32,
+    inout exp_nodes: u32,
+    inout max_callee_depth: u8,
+    max_raw: u32,
+    max_exp: u32,
 ) -> bool {
     if blk == ast.INVALID_NODE { return true }
     let bi = usize.from(blk)
     let st_s = pool.a[bi]
     let st_c = pool.b[bi]
     for i in 0u32..st_c {
-        if budget == 0u32 { return false }
-        budget = budget - 1u32
+        raw_nodes = raw_nodes + 1u32
+        exp_nodes = exp_nodes + 1u32
+        if (raw_nodes > max_raw) or (exp_nodes > max_exp) { return false }
         let st = list_item(pool, st_s, i)
         let si = usize.from(st)
         let k = pool.kinds[si]
@@ -687,12 +994,18 @@ fn scan_ext_inline_block(
             if (pat == ast.INVALID_NODE) or (node_tk(sr, pat) != sema.TGT_LOCAL) { return false }
             let pty = unwrap_distinct(sr.types, node_ty(sr, pat))
             if is_aggregate_ty(sr.types, pty) or types.needs_drop(sr.types, pty) { return false }
-            if !scan_ext_inline_expr(pool, sr, prev_cands, self_fi, pool.c[si], false, inout budget) { return false }
+            if !scan_ext_inline_expr(
+                pool, sr, prev_cands, prev_costs, self_fi, pool.c[si], false,
+                inout raw_nodes, inout exp_nodes, inout max_callee_depth, max_raw, max_exp,
+            ) { return false }
         } else if k == ast.NODE_VAR_STMT {
             let lid = node_tgt(sr, st)
             let vty = unwrap_distinct(sr.types, sr.locals[usize.from(lid)].ty)
             if is_aggregate_ty(sr.types, vty) or types.needs_drop(sr.types, vty) { return false }
-            if !scan_ext_inline_expr(pool, sr, prev_cands, self_fi, pool.b[si], false, inout budget) { return false }
+            if !scan_ext_inline_expr(
+                pool, sr, prev_cands, prev_costs, self_fi, pool.b[si], false,
+                inout raw_nodes, inout exp_nodes, inout max_callee_depth, max_raw, max_exp,
+            ) { return false }
         } else if k == ast.NODE_ASSIGN_STMT {
             let lhs = pool.a[si]
             let lk = pool.kinds[usize.from(lhs)]
@@ -707,9 +1020,20 @@ fn scan_ext_inline_block(
                 }
             }
             if !lhs_ok { return false }
-            if !scan_ext_inline_expr(pool, sr, prev_cands, self_fi, pool.b[si], false, inout budget) { return false }
+            if !scan_ext_inline_expr(
+                pool, sr, prev_cands, prev_costs, self_fi, pool.b[si], false,
+                inout raw_nodes, inout exp_nodes, inout max_callee_depth, max_raw, max_exp,
+            ) { return false }
         } else if (k == ast.NODE_RETURN_STMT) or (k == ast.NODE_EXPR_STMT) {
-            if !scan_ext_inline_expr(pool, sr, prev_cands, self_fi, pool.a[si], false, inout budget) { return false }
+            if !scan_ext_inline_expr(
+                pool, sr, prev_cands, prev_costs, self_fi, pool.a[si], false,
+                inout raw_nodes, inout exp_nodes, inout max_callee_depth, max_raw, max_exp,
+            ) { return false }
+        } else if k == ast.NODE_BLOCK {
+            if !scan_ext_inline_block(
+                pool, sr, prev_cands, prev_costs, self_fi, st,
+                inout raw_nodes, inout exp_nodes, inout max_callee_depth, max_raw, max_exp,
+            ) { return false }
         } else {
             return false
         }
@@ -717,23 +1041,29 @@ fn scan_ext_inline_block(
     true
 }
 
-// Computes inlineable functions (including small helpers taking inout scalar/small-struct params
-// and calling other inline candidates, such as rotl64 + xoshiro_next).
-// Encoding: 0 = not inlineable, 1 = pure scalar-value leaf, 2 = extended (inout struct/scalar or 2-level).
-pub fn compute_extended_inline_candidates(
+// Computes multi-level acyclic inlineable functions (depth 1..3, single-caller budget boost).
+// Direct and mutual recursion cycles can never reach a finite bottom-up depth and stay 0.
+pub fn compute_inline_analysis(
     in pool: ast.AstPool,
     in sr: sema.SemaResult,
-) -> Vec[u8] needs Alloc {
+) -> InlineAnalysis needs Alloc {
     let fn_count = Vec.len(sr.fns)
+    let call_counts = compute_fn_call_counts(pool, sr)
     var out = Vec.[u8].with_capacity(fn_count)
     Vec.resize(inout out, fn_count, 0u8)
+    var costs = Vec.[u32].with_capacity(fn_count)
+    Vec.resize(inout costs, fn_count, 0u32)
 
-    for _ in 0u32..2u32 {
+    for _ in 0u32..3u32 {
         var next = Vec.[u8].with_capacity(fn_count)
         Vec.extend_from_slice(inout next, Vec.as_slice(out))
+        var next_costs = Vec.[u32].with_capacity(fn_count)
+        Vec.extend_from_slice(inout next_costs, Vec.as_slice(costs))
         for fi in 0usize..fn_count {
+            if out[fi] != 0u8 { continue }
             if fi == usize.from(sr.entry_main_fn_idx) { continue }
-            if (!sr.fns[fi].has_body) or sr.fns[fi].is_extern_c or sr.fns[fi].is_overlay_wrapper or sr.fns[fi].is_kernel or sr.fns[fi].is_tailcall {
+            if (!sr.fns[fi].has_body) or sr.fns[fi].is_extern_c or sr.fns[fi].is_overlay_wrapper or
+                sr.fns[fi].is_kernel or sr.fns[fi].is_tailcall {
                 continue
             }
             if (Vec.len(sr.fns[fi].needs_caps) != 0usize) or (sr.fns[fi].error_type != types.TY_ERROR) {
@@ -742,10 +1072,9 @@ pub fn compute_extended_inline_candidates(
             let ret_ty = unwrap_distinct(sr.types, sr.fns[fi].return_type)
             if is_aggregate_ty(sr.types, ret_ty) or types.needs_drop(sr.types, ret_ty) { continue }
             let pcount = Vec.len(sr.fns[fi].params)
-            if pcount > 4usize { continue }
+            if pcount > 6usize { continue }
 
             var params_ok = true
-            var has_ptr_param = false
             for pi in 0usize..pcount {
                 let param = sr.fns[fi].params[pi]
                 let pty = unwrap_distinct(sr.types, param.ty)
@@ -755,7 +1084,6 @@ pub fn compute_extended_inline_candidates(
                 }
                 let by_ptr = types.is_param_passed_by_ptr(sr.types, pty, param.mode)
                 if by_ptr {
-                    has_ptr_param = true
                     if (!is_scalar_gp_ty(sr.types, pty)) and (!is_struct_sroa_type(sr.types, pty)) {
                         params_ok = false
                         break
@@ -767,15 +1095,268 @@ pub fn compute_extended_inline_candidates(
             }
             if !params_ok { continue }
 
+            let single_caller = call_counts[fi] == 1u32
+            let max_raw = if single_caller { MAX_INLINE_SINGLE_CALLER_NODES } else { MAX_INLINE_RAW_NODES }
+            let max_exp = if single_caller { MAX_INLINE_SINGLE_CALLER_EXPANDED } else { MAX_INLINE_EXPANDED_NODES }
             let body = pool.extra[usize.from(sr.fns[fi].decl_node)]
-            var budget: u32 = 64u32
-            if scan_ext_inline_block(pool, sr, out, fi, body, inout budget) {
-                next[fi] = if has_ptr_param { 2u8 } else { 1u8 }
+            var raw_nodes: u32 = 0u32
+            var exp_nodes: u32 = 0u32
+            var max_callee_depth: u8 = 0u8
+            if scan_ext_inline_block(
+                pool, sr, out, costs, fi, body,
+                inout raw_nodes, inout exp_nodes, inout max_callee_depth, max_raw, max_exp,
+            ) {
+                let depth = max_callee_depth + 1u8
+                if depth <= MAX_INLINE_DEPTH {
+                    next[fi] = depth
+                    next_costs[fi] = if exp_nodes == 0u32 { 1u32 } else { exp_nodes }
+                }
             }
         }
         out = move next
+        costs = move next_costs
     }
+    InlineAnalysis.{ cands: move out, node_costs: move costs }
+}
+
+pub fn compute_extended_inline_candidates(
+    in pool: ast.AstPool,
+    in sr: sema.SemaResult,
+) -> Vec[u8] needs Alloc {
+    let info = compute_inline_analysis(pool, sr)
+    var out = Vec.[u8].with_capacity(Vec.len(info.cands))
+    Vec.extend_from_slice(inout out, Vec.as_slice(info.cands))
     out
+}
+
+@flat
+struct CallerInlineSite {
+    call_node: u32,
+    cost: u32,
+    loop_depth: u32,
+}
+
+fn collect_caller_inline_sites_expr(
+    in pool: ast.AstPool,
+    in sr: sema.SemaResult,
+    in info: InlineAnalysis,
+    caller_fi: usize,
+    id: u32,
+    loop_depth: u32,
+    inout sites: Vec[CallerInlineSite],
+) needs Alloc {
+    if id == ast.INVALID_NODE { return }
+    let idx = usize.from(id)
+    let nk = pool.kinds[idx]
+    if (nk == ast.NODE_LITERAL_EXPR) or (nk == ast.NODE_IDENT_EXPR) or (nk == ast.NODE_DOT_VARIANT_EXPR) or
+        (nk == ast.NODE_LAMBDA_EXPR) {
+        return
+    }
+    if (nk == ast.NODE_UNARY_EXPR) or (nk == ast.NODE_MOVE_EXPR) or (nk == ast.NODE_FIELD_EXPR) or
+        (nk == ast.NODE_TUPLE_INDEX_EXPR) or (nk == ast.NODE_TRY_EXPR) or (nk == ast.NODE_FAIL_EXPR) {
+        collect_caller_inline_sites_expr(pool, sr, info, caller_fi, pool.a[idx], loop_depth, inout sites)
+        return
+    }
+    if (nk == ast.NODE_BINARY_EXPR) or (nk == ast.NODE_COALESCE_EXPR) or (nk == ast.NODE_RANGE_EXPR) or
+        (nk == ast.NODE_INDEX_EXPR) or (nk == ast.NODE_CATCH_EXPR) {
+        collect_caller_inline_sites_expr(pool, sr, info, caller_fi, pool.a[idx], loop_depth, inout sites)
+        collect_caller_inline_sites_expr(pool, sr, info, caller_fi, pool.b[idx], loop_depth, inout sites)
+        return
+    }
+    if nk == ast.NODE_TRUST_EXPR {
+        collect_caller_inline_sites_block(pool, sr, info, caller_fi, pool.a[idx], loop_depth, inout sites)
+        return
+    }
+    if nk == ast.NODE_BLOCK {
+        collect_caller_inline_sites_block(pool, sr, info, caller_fi, id, loop_depth, inout sites)
+        return
+    }
+    if nk == ast.NODE_LOOP_EXPR {
+        collect_caller_inline_sites_block(pool, sr, info, caller_fi, pool.a[idx], loop_depth + 1u32, inout sites)
+        return
+    }
+    if nk == ast.NODE_IF_EXPR {
+        collect_caller_inline_sites_expr(pool, sr, info, caller_fi, pool.a[idx], loop_depth, inout sites)
+        collect_caller_inline_sites_block(pool, sr, info, caller_fi, pool.b[idx], loop_depth, inout sites)
+        let en = pool.c[idx]
+        if en != ast.INVALID_NODE {
+            if pool.kinds[usize.from(en)] == ast.NODE_BLOCK {
+                collect_caller_inline_sites_block(pool, sr, info, caller_fi, en, loop_depth, inout sites)
+            } else {
+                collect_caller_inline_sites_expr(pool, sr, info, caller_fi, en, loop_depth, inout sites)
+            }
+        }
+        return
+    }
+    if nk == ast.NODE_MATCH_EXPR {
+        collect_caller_inline_sites_expr(pool, sr, info, caller_fi, pool.c[idx], loop_depth, inout sites)
+        let as_ = pool.a[idx]
+        let ac = pool.b[idx]
+        for ai in 0u32..ac {
+            let arm = list_item(pool, as_, ai)
+            collect_caller_inline_sites_expr(pool, sr, info, caller_fi, pool.b[usize.from(arm)], loop_depth, inout sites)
+            let body = pool.c[usize.from(arm)]
+            if body != ast.INVALID_NODE {
+                if pool.kinds[usize.from(body)] == ast.NODE_BLOCK {
+                    collect_caller_inline_sites_block(pool, sr, info, caller_fi, body, loop_depth, inout sites)
+                } else {
+                    collect_caller_inline_sites_expr(pool, sr, info, caller_fi, body, loop_depth, inout sites)
+                }
+            }
+        }
+        return
+    }
+    if nk == ast.NODE_STRUCT_LIT_EXPR {
+        let fs = pool.a[idx]
+        let fc = pool.b[idx]
+        for fi in 0u32..fc {
+            let finit = list_item(pool, fs, fi)
+            collect_caller_inline_sites_expr(pool, sr, info, caller_fi, pool.a[usize.from(finit)], loop_depth, inout sites)
+        }
+        return
+    }
+    if (nk == ast.NODE_TUPLE_EXPR) or (nk == ast.NODE_ARRAY_EXPR) {
+        let es = pool.a[idx]
+        let ec = pool.b[idx]
+        for ei in 0u32..ec {
+            collect_caller_inline_sites_expr(pool, sr, info, caller_fi, list_item(pool, es, ei), loop_depth, inout sites)
+        }
+        return
+    }
+    if nk == ast.NODE_GENERIC_APPLY_EXPR {
+        collect_caller_inline_sites_expr(pool, sr, info, caller_fi, pool.c[idx], loop_depth, inout sites)
+        return
+    }
+    if nk == ast.NODE_CALL_EXPR {
+        let tk = node_tk(sr, id)
+        let tgt = node_tgt(sr, id)
+        if tk == sema.TGT_FN {
+            let fi = usize.from(tgt)
+            if (fi != caller_fi) and (fi < Vec.len(info.cands)) and (info.cands[fi] != 0u8) {
+                Vec.push(
+                    inout sites,
+                    CallerInlineSite.{ call_node: id, cost: info.node_costs[fi], loop_depth: loop_depth },
+                )
+            }
+        }
+        collect_caller_inline_sites_expr(pool, sr, info, caller_fi, pool.c[idx], loop_depth, inout sites)
+        let s = pool.a[idx]
+        let c = pool.b[idx]
+        for ai in 0u32..c {
+            let arg = list_item(pool, s, ai)
+            collect_caller_inline_sites_expr(pool, sr, info, caller_fi, pool.a[usize.from(arg)], loop_depth, inout sites)
+        }
+        if tk == sema.TGT_TABLE_EACH {
+            let ti = usize.from(tgt)
+            if ti < Vec.len(sr.table_eaches) {
+                collect_caller_inline_sites_expr(pool, sr, info, caller_fi, sr.table_eaches[ti].table_expr, loop_depth, inout sites)
+                let lam = sr.table_eaches[ti].lambda_expr
+                if (lam != ast.INVALID_NODE) and (node_tk(sr, lam) == sema.TGT_LAMBDA) {
+                    let lbody = pool.extra[usize.from(sr.lambdas[usize.from(node_tgt(sr, lam))].expr_node)]
+                    if lbody != ast.INVALID_NODE {
+                        if pool.kinds[usize.from(lbody)] == ast.NODE_BLOCK {
+                            collect_caller_inline_sites_block(pool, sr, info, caller_fi, lbody, loop_depth + 1u32, inout sites)
+                        } else {
+                            collect_caller_inline_sites_expr(pool, sr, info, caller_fi, lbody, loop_depth + 1u32, inout sites)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn collect_caller_inline_sites_block(
+    in pool: ast.AstPool,
+    in sr: sema.SemaResult,
+    in info: InlineAnalysis,
+    caller_fi: usize,
+    blk: u32,
+    loop_depth: u32,
+    inout sites: Vec[CallerInlineSite],
+) needs Alloc {
+    if blk == ast.INVALID_NODE { return }
+    let bi = usize.from(blk)
+    let st_s = pool.a[bi]
+    let st_c = pool.b[bi]
+    for i in 0u32..st_c {
+        let st = list_item(pool, st_s, i)
+        let si = usize.from(st)
+        let k = pool.kinds[si]
+        if k == ast.NODE_LET_STMT {
+            collect_caller_inline_sites_expr(pool, sr, info, caller_fi, pool.c[si], loop_depth, inout sites)
+        } else if k == ast.NODE_VAR_STMT {
+            collect_caller_inline_sites_expr(pool, sr, info, caller_fi, pool.b[si], loop_depth, inout sites)
+        } else if k == ast.NODE_ASSIGN_STMT {
+            collect_caller_inline_sites_expr(pool, sr, info, caller_fi, pool.a[si], loop_depth, inout sites)
+            collect_caller_inline_sites_expr(pool, sr, info, caller_fi, pool.b[si], loop_depth, inout sites)
+        } else if k == ast.NODE_FOR_STMT {
+            collect_caller_inline_sites_expr(pool, sr, info, caller_fi, pool.b[si], loop_depth, inout sites)
+            collect_caller_inline_sites_block(pool, sr, info, caller_fi, pool.c[si], loop_depth + 1u32, inout sites)
+        } else if k == ast.NODE_WITH_STMT {
+            let bs = pool.a[si]
+            let bc = pool.b[si]
+            for bi2 in 0u32..bc {
+                let bind = list_item(pool, bs, bi2)
+                collect_caller_inline_sites_expr(pool, sr, info, caller_fi, pool.a[usize.from(bind)], loop_depth, inout sites)
+            }
+            collect_caller_inline_sites_block(pool, sr, info, caller_fi, pool.c[si], loop_depth, inout sites)
+        } else if (k == ast.NODE_RETURN_STMT) or (k == ast.NODE_BREAK_STMT) or (k == ast.NODE_EXPR_STMT) or
+            (k == ast.NODE_DEFER_STMT) or (k == ast.NODE_ERRDEFER_STMT) {
+            collect_caller_inline_sites_expr(pool, sr, info, caller_fi, pool.a[si], loop_depth, inout sites)
+        } else if (k == ast.NODE_SCOPE_STMT) or (k == ast.NODE_WEAK_STMT) {
+            collect_caller_inline_sites_block(pool, sr, info, caller_fi, pool.a[si], loop_depth, inout sites)
+            collect_caller_inline_sites_block(pool, sr, info, caller_fi, pool.b[si], loop_depth, inout sites)
+        } else if k == ast.NODE_BLOCK {
+            collect_caller_inline_sites_block(pool, sr, info, caller_fi, st, loop_depth, inout sites)
+        }
+    }
+}
+
+// Bounds total inlined AST nodes per caller function so SROA, regalloc, and codegen stay in sync.
+pub fn compute_caller_inline_plan(
+    in pool: ast.AstPool,
+    in sr: sema.SemaResult,
+    in info: InlineAnalysis,
+    caller_fi: usize,
+    max_inlined_nodes: u32,
+) -> CallerInlinePlan needs Alloc {
+    var sites = Vec.[CallerInlineSite].new()
+    let body = pool.extra[usize.from(sr.fns[caller_fi].decl_node)]
+    collect_caller_inline_sites_block(pool, sr, info, caller_fi, body, 0u32, inout sites)
+    let n = Vec.len(sites)
+    var total_cost: u32 = 0u32
+    for i in 0usize..n {
+        total_cost = total_cost +| sites[i].cost
+    }
+    if total_cost <= max_inlined_nodes {
+        return CallerInlinePlan.{ all_approved: true, approved_call_nodes: Vec.[u32].new() }
+    }
+    // Sort by loop_depth descending, then cost ascending, then call_node ascending.
+    for i in 1usize..n {
+        let key = sites[i]
+        var j = i
+        loop {
+            if j == 0usize { break }
+            let prev = sites[j - 1usize]
+            let before = (key.loop_depth > prev.loop_depth) or
+                ((key.loop_depth == prev.loop_depth) and (key.cost < prev.cost)) or
+                ((key.loop_depth == prev.loop_depth) and (key.cost == prev.cost) and (key.call_node < prev.call_node))
+            if !before { break }
+            sites[j] = prev
+            j = j - 1usize
+        }
+        sites[j] = key
+    }
+    var approved = Vec.[u32].new()
+    var used: u32 = 0u32
+    for i in 0usize..n {
+        if (used +| sites[i].cost) <= max_inlined_nodes {
+            used = used +| sites[i].cost
+            Vec.push(inout approved, sites[i].call_node)
+        }
+    }
+    CallerInlinePlan.{ all_approved: false, approved_call_nodes: move approved }
 }
 
 // ============================================================================
@@ -1002,6 +1583,7 @@ fn sroa_scan_expr(
     in pool: ast.AstPool,
     in sr: sema.SemaResult,
     in inline_cands: Vec[u8],
+    in inline_plan: CallerInlinePlan,
     in ro_param_slice: Vec[u8],
     cur_fn: usize,
     id: u32,
@@ -1042,64 +1624,64 @@ fn sroa_scan_expr(
                 }
             }
         }
-        sroa_scan_expr(pool, sr, inline_cands, ro_param_slice, cur_fn, base, inout kinds)
+        sroa_scan_expr(pool, sr, inline_cands, inline_plan, ro_param_slice, cur_fn, base, inout kinds)
         return
     }
     if (nk == ast.NODE_UNARY_EXPR) or (nk == ast.NODE_MOVE_EXPR) or (nk == ast.NODE_TUPLE_INDEX_EXPR) or
         (nk == ast.NODE_TRY_EXPR) or (nk == ast.NODE_FAIL_EXPR) {
-        sroa_scan_expr(pool, sr, inline_cands, ro_param_slice, cur_fn, pool.a[idx], inout kinds)
+        sroa_scan_expr(pool, sr, inline_cands, inline_plan, ro_param_slice, cur_fn, pool.a[idx], inout kinds)
         return
     }
     if (nk == ast.NODE_BINARY_EXPR) or (nk == ast.NODE_COALESCE_EXPR) or (nk == ast.NODE_RANGE_EXPR) or
         (nk == ast.NODE_CATCH_EXPR) {
-        sroa_scan_expr(pool, sr, inline_cands, ro_param_slice, cur_fn, pool.a[idx], inout kinds)
-        sroa_scan_expr(pool, sr, inline_cands, ro_param_slice, cur_fn, pool.b[idx], inout kinds)
+        sroa_scan_expr(pool, sr, inline_cands, inline_plan, ro_param_slice, cur_fn, pool.a[idx], inout kinds)
+        sroa_scan_expr(pool, sr, inline_cands, inline_plan, ro_param_slice, cur_fn, pool.b[idx], inout kinds)
         return
     }
     if nk == ast.NODE_INDEX_EXPR {
         // Indexing a slice only reads its ptr and len.
-        sroa_scan_expr(pool, sr, inline_cands, ro_param_slice, cur_fn, pool.a[idx], inout kinds)
-        sroa_scan_expr(pool, sr, inline_cands, ro_param_slice, cur_fn, pool.b[idx], inout kinds)
+        sroa_scan_expr(pool, sr, inline_cands, inline_plan, ro_param_slice, cur_fn, pool.a[idx], inout kinds)
+        sroa_scan_expr(pool, sr, inline_cands, inline_plan, ro_param_slice, cur_fn, pool.b[idx], inout kinds)
         return
     }
     if nk == ast.NODE_TRUST_EXPR {
-        sroa_scan_block(pool, sr, inline_cands, ro_param_slice, cur_fn, pool.a[idx], inout kinds)
+        sroa_scan_block(pool, sr, inline_cands, inline_plan, ro_param_slice, cur_fn, pool.a[idx], inout kinds)
         return
     }
     if nk == ast.NODE_BLOCK {
-        sroa_scan_block(pool, sr, inline_cands, ro_param_slice, cur_fn, id, inout kinds)
+        sroa_scan_block(pool, sr, inline_cands, inline_plan, ro_param_slice, cur_fn, id, inout kinds)
         return
     }
     if nk == ast.NODE_LOOP_EXPR {
-        sroa_scan_block(pool, sr, inline_cands, ro_param_slice, cur_fn, pool.a[idx], inout kinds)
+        sroa_scan_block(pool, sr, inline_cands, inline_plan, ro_param_slice, cur_fn, pool.a[idx], inout kinds)
         return
     }
     if nk == ast.NODE_IF_EXPR {
-        sroa_scan_expr(pool, sr, inline_cands, ro_param_slice, cur_fn, pool.a[idx], inout kinds)
-        sroa_scan_block(pool, sr, inline_cands, ro_param_slice, cur_fn, pool.b[idx], inout kinds)
+        sroa_scan_expr(pool, sr, inline_cands, inline_plan, ro_param_slice, cur_fn, pool.a[idx], inout kinds)
+        sroa_scan_block(pool, sr, inline_cands, inline_plan, ro_param_slice, cur_fn, pool.b[idx], inout kinds)
         let en = pool.c[idx]
         if en != ast.INVALID_NODE {
             if pool.kinds[usize.from(en)] == ast.NODE_BLOCK {
-                sroa_scan_block(pool, sr, inline_cands, ro_param_slice, cur_fn, en, inout kinds)
+                sroa_scan_block(pool, sr, inline_cands, inline_plan, ro_param_slice, cur_fn, en, inout kinds)
             } else {
-                sroa_scan_expr(pool, sr, inline_cands, ro_param_slice, cur_fn, en, inout kinds)
+                sroa_scan_expr(pool, sr, inline_cands, inline_plan, ro_param_slice, cur_fn, en, inout kinds)
             }
         }
         return
     }
     if nk == ast.NODE_MATCH_EXPR {
-        sroa_scan_expr(pool, sr, inline_cands, ro_param_slice, cur_fn, pool.c[idx], inout kinds)
+        sroa_scan_expr(pool, sr, inline_cands, inline_plan, ro_param_slice, cur_fn, pool.c[idx], inout kinds)
         let as_ = pool.a[idx]
         let ac = pool.b[idx]
         for ai in 0u32..ac {
             let arm = list_item(pool, as_, ai)
-            sroa_scan_expr(pool, sr, inline_cands, ro_param_slice, cur_fn, pool.b[usize.from(arm)], inout kinds)
+            sroa_scan_expr(pool, sr, inline_cands, inline_plan, ro_param_slice, cur_fn, pool.b[usize.from(arm)], inout kinds)
             let body = pool.c[usize.from(arm)]
             if body != ast.INVALID_NODE {
                 if pool.kinds[usize.from(body)] == ast.NODE_BLOCK {
-                    sroa_scan_block(pool, sr, inline_cands, ro_param_slice, cur_fn, body, inout kinds)
+                    sroa_scan_block(pool, sr, inline_cands, inline_plan, ro_param_slice, cur_fn, body, inout kinds)
                 } else {
-                    sroa_scan_expr(pool, sr, inline_cands, ro_param_slice, cur_fn, body, inout kinds)
+                    sroa_scan_expr(pool, sr, inline_cands, inline_plan, ro_param_slice, cur_fn, body, inout kinds)
                 }
             }
         }
@@ -1110,7 +1692,7 @@ fn sroa_scan_expr(
         let fc = pool.b[idx]
         for fi in 0u32..fc {
             let finit = list_item(pool, fs, fi)
-            sroa_scan_expr(pool, sr, inline_cands, ro_param_slice, cur_fn, pool.a[usize.from(finit)], inout kinds)
+            sroa_scan_expr(pool, sr, inline_cands, inline_plan, ro_param_slice, cur_fn, pool.a[usize.from(finit)], inout kinds)
         }
         return
     }
@@ -1118,12 +1700,12 @@ fn sroa_scan_expr(
         let es = pool.a[idx]
         let ec = pool.b[idx]
         for ei in 0u32..ec {
-            sroa_scan_expr(pool, sr, inline_cands, ro_param_slice, cur_fn, list_item(pool, es, ei), inout kinds)
+            sroa_scan_expr(pool, sr, inline_cands, inline_plan, ro_param_slice, cur_fn, list_item(pool, es, ei), inout kinds)
         }
         return
     }
     if nk == ast.NODE_GENERIC_APPLY_EXPR {
-        sroa_scan_expr(pool, sr, inline_cands, ro_param_slice, cur_fn, pool.c[idx], inout kinds)
+        sroa_scan_expr(pool, sr, inline_cands, inline_plan, ro_param_slice, cur_fn, pool.c[idx], inout kinds)
         return
     }
     if nk == ast.NODE_LAMBDA_EXPR {
@@ -1139,13 +1721,13 @@ fn sroa_scan_expr(
         return
     }
     if nk == ast.NODE_CALL_EXPR {
-        sroa_scan_expr(pool, sr, inline_cands, ro_param_slice, cur_fn, pool.c[idx], inout kinds)
+        sroa_scan_expr(pool, sr, inline_cands, inline_plan, ro_param_slice, cur_fn, pool.c[idx], inout kinds)
         let tk = node_tk(sr, id)
         let tgt = node_tgt(sr, id)
         let s = pool.a[idx]
         let c = pool.b[idx]
-        let is_inlined_fn = (tk == sema.TGT_FN) and (usize.from(tgt) != cur_fn) and
-            (usize.from(tgt) < Vec.len(inline_cands)) and (inline_cands[usize.from(tgt)] != 0u8)
+        let is_inlined_fn = (tk == sema.TGT_FN) and
+            is_call_site_inlined(inline_cands, inline_plan, id, usize.from(tgt), cur_fn)
         let fn_pcount = if (tk == sema.TGT_FN) and (usize.from(tgt) < Vec.len(sr.fns)) {
             Vec.len(sr.fns[usize.from(tgt)].params)
         } else {
@@ -1182,24 +1764,24 @@ fn sroa_scan_expr(
                 if root != 0u32 {
                     sroa_disqualify(inout kinds, root)
                 }
-                sroa_scan_expr(pool, sr, inline_cands, ro_param_slice, cur_fn, ae, inout kinds)
+                sroa_scan_expr(pool, sr, inline_cands, inline_plan, ro_param_slice, cur_fn, ae, inout kinds)
             } else {
                 // Allow Slice.as_view(ref_view.field) where ref_view is SROA_REF_VIEW.
-                sroa_scan_expr(pool, sr, inline_cands, ro_param_slice, cur_fn, ae, inout kinds)
+                sroa_scan_expr(pool, sr, inline_cands, inline_plan, ro_param_slice, cur_fn, ae, inout kinds)
             }
         }
         if tk == sema.TGT_TABLE_EACH {
             let ti = usize.from(tgt)
             if ti < Vec.len(sr.table_eaches) {
-                sroa_scan_expr(pool, sr, inline_cands, ro_param_slice, cur_fn, sr.table_eaches[ti].table_expr, inout kinds)
+                sroa_scan_expr(pool, sr, inline_cands, inline_plan, ro_param_slice, cur_fn, sr.table_eaches[ti].table_expr, inout kinds)
                 let lam = sr.table_eaches[ti].lambda_expr
                 if (lam != ast.INVALID_NODE) and (node_tk(sr, lam) == sema.TGT_LAMBDA) {
                     let lbody = pool.extra[usize.from(sr.lambdas[usize.from(node_tgt(sr, lam))].expr_node)]
                     if lbody != ast.INVALID_NODE {
                         if pool.kinds[usize.from(lbody)] == ast.NODE_BLOCK {
-                            sroa_scan_block(pool, sr, inline_cands, ro_param_slice, cur_fn, lbody, inout kinds)
+                            sroa_scan_block(pool, sr, inline_cands, inline_plan, ro_param_slice, cur_fn, lbody, inout kinds)
                         } else {
-                            sroa_scan_expr(pool, sr, inline_cands, ro_param_slice, cur_fn, lbody, inout kinds)
+                            sroa_scan_expr(pool, sr, inline_cands, inline_plan, ro_param_slice, cur_fn, lbody, inout kinds)
                         }
                     }
                 }
@@ -1215,6 +1797,7 @@ fn sroa_scan_block(
     in pool: ast.AstPool,
     in sr: sema.SemaResult,
     in inline_cands: Vec[u8],
+    in inline_plan: CallerInlinePlan,
     in ro_param_slice: Vec[u8],
     cur_fn: usize,
     blk: u32,
@@ -1267,7 +1850,7 @@ fn sroa_scan_block(
                 (node_tk(sr, init) == sema.TGT_LOCAL) and
                 (kinds[usize.from(node_tgt(sr, init))] == SROA_STRUCT)
             if !init_is_struct_local {
-                sroa_scan_expr(pool, sr, inline_cands, ro_param_slice, cur_fn, init, inout kinds)
+                sroa_scan_expr(pool, sr, inline_cands, inline_plan, ro_param_slice, cur_fn, init, inout kinds)
             }
         } else if k == ast.NODE_VAR_STMT {
             let lid = node_tgt(sr, st)
@@ -1286,7 +1869,7 @@ fn sroa_scan_block(
                 (node_tk(sr, init) == sema.TGT_LOCAL) and
                 (kinds[usize.from(node_tgt(sr, init))] == SROA_STRUCT)
             if !init_is_struct_local {
-                sroa_scan_expr(pool, sr, inline_cands, ro_param_slice, cur_fn, init, inout kinds)
+                sroa_scan_expr(pool, sr, inline_cands, inline_plan, ro_param_slice, cur_fn, init, inout kinds)
             }
         } else if k == ast.NODE_ASSIGN_STMT {
             let lhs = pool.a[si]
@@ -1310,32 +1893,32 @@ fn sroa_scan_block(
                 (node_tk(sr, rhs) == sema.TGT_LOCAL) and
                 (kinds[usize.from(node_tgt(sr, rhs))] == SROA_STRUCT)
             if (!lhs_is_sroa_local) and (!lhs_is_sroa_field) {
-                sroa_scan_expr(pool, sr, inline_cands, ro_param_slice, cur_fn, lhs, inout kinds)
+                sroa_scan_expr(pool, sr, inline_cands, inline_plan, ro_param_slice, cur_fn, lhs, inout kinds)
             }
             if !rhs_is_sroa_struct {
-                sroa_scan_expr(pool, sr, inline_cands, ro_param_slice, cur_fn, rhs, inout kinds)
+                sroa_scan_expr(pool, sr, inline_cands, inline_plan, ro_param_slice, cur_fn, rhs, inout kinds)
             }
         } else if k == ast.NODE_FOR_STMT {
-            sroa_scan_expr(pool, sr, inline_cands, ro_param_slice, cur_fn, pool.b[si], inout kinds)
-            sroa_scan_block(pool, sr, inline_cands, ro_param_slice, cur_fn, pool.c[si], inout kinds)
+            sroa_scan_expr(pool, sr, inline_cands, inline_plan, ro_param_slice, cur_fn, pool.b[si], inout kinds)
+            sroa_scan_block(pool, sr, inline_cands, inline_plan, ro_param_slice, cur_fn, pool.c[si], inout kinds)
         } else if k == ast.NODE_WITH_STMT {
             let bs = pool.a[si]
             let bc = pool.b[si]
             for bi2 in 0u32..bc {
                 let bind = list_item(pool, bs, bi2)
-                sroa_scan_expr(pool, sr, inline_cands, ro_param_slice, cur_fn, pool.a[usize.from(bind)], inout kinds)
+                sroa_scan_expr(pool, sr, inline_cands, inline_plan, ro_param_slice, cur_fn, pool.a[usize.from(bind)], inout kinds)
             }
-            sroa_scan_block(pool, sr, inline_cands, ro_param_slice, cur_fn, pool.c[si], inout kinds)
+            sroa_scan_block(pool, sr, inline_cands, inline_plan, ro_param_slice, cur_fn, pool.c[si], inout kinds)
         } else if (k == ast.NODE_RETURN_STMT) or (k == ast.NODE_BREAK_STMT) or (k == ast.NODE_EXPR_STMT) or
             (k == ast.NODE_DEFER_STMT) or (k == ast.NODE_ERRDEFER_STMT) {
-            sroa_scan_expr(pool, sr, inline_cands, ro_param_slice, cur_fn, pool.a[si], inout kinds)
+            sroa_scan_expr(pool, sr, inline_cands, inline_plan, ro_param_slice, cur_fn, pool.a[si], inout kinds)
         } else if (k == ast.NODE_SCOPE_STMT) or (k == ast.NODE_WEAK_STMT) {
-            sroa_scan_block(pool, sr, inline_cands, ro_param_slice, cur_fn, pool.a[si], inout kinds)
-            sroa_scan_block(pool, sr, inline_cands, ro_param_slice, cur_fn, pool.b[si], inout kinds)
+            sroa_scan_block(pool, sr, inline_cands, inline_plan, ro_param_slice, cur_fn, pool.a[si], inout kinds)
+            sroa_scan_block(pool, sr, inline_cands, inline_plan, ro_param_slice, cur_fn, pool.b[si], inout kinds)
         } else if k == ast.NODE_CONTINUE_STMT {
             // No subexpressions.
         } else if k == ast.NODE_BLOCK {
-            sroa_scan_block(pool, sr, inline_cands, ro_param_slice, cur_fn, st, inout kinds)
+            sroa_scan_block(pool, sr, inline_cands, inline_plan, ro_param_slice, cur_fn, st, inout kinds)
         } else {
             sroa_disqualify_structs_and_views(inout kinds)
         }
@@ -1348,6 +1931,7 @@ pub fn analyze_function_sroa(
     in pool: ast.AstPool,
     in sr: sema.SemaResult,
     in inline_cands: Vec[u8],
+    in inline_plan: CallerInlinePlan,
     fidx: usize,
 ) -> SroaAnalysis needs Alloc {
     let local_count = Vec.len(sr.locals)
@@ -1381,7 +1965,7 @@ pub fn analyze_function_sroa(
 
     let decl = sr.fns[fidx].decl_node
     let body = pool.extra[usize.from(decl)]
-    sroa_scan_block(pool, sr, inline_cands, ro_param_slice, fidx, body, inout kinds)
+    sroa_scan_block(pool, sr, inline_cands, inline_plan, ro_param_slice, fidx, body, inout kinds)
 
     var fcounts = Vec.[u8].with_capacity(local_count)
     Vec.resize(inout fcounts, local_count, 0u8)
@@ -1461,6 +2045,25 @@ pub fn bce_clear(inout st: BceState) {
     Vec.clear(inout st.len_alias_slice)
     Vec.clear(inout st.min_len_slice)
     Vec.clear(inout st.min_len_val)
+}
+
+pub fn bce_clone(in st: BceState) -> BceState needs Alloc {
+    var out = new_bce_state()
+    Vec.extend_from_slice(inout out.facts, Vec.as_slice(st.facts))
+    Vec.extend_from_slice(inout out.len_alias_var, Vec.as_slice(st.len_alias_var))
+    Vec.extend_from_slice(inout out.len_alias_slice, Vec.as_slice(st.len_alias_slice))
+    Vec.extend_from_slice(inout out.min_len_slice, Vec.as_slice(st.min_len_slice))
+    Vec.extend_from_slice(inout out.min_len_val, Vec.as_slice(st.min_len_val))
+    out
+}
+
+pub fn bce_copy_from(inout dst: BceState, in src: BceState) needs Alloc {
+    bce_clear(inout dst)
+    Vec.extend_from_slice(inout dst.facts, Vec.as_slice(src.facts))
+    Vec.extend_from_slice(inout dst.len_alias_var, Vec.as_slice(src.len_alias_var))
+    Vec.extend_from_slice(inout dst.len_alias_slice, Vec.as_slice(src.len_alias_slice))
+    Vec.extend_from_slice(inout dst.min_len_slice, Vec.as_slice(src.min_len_slice))
+    Vec.extend_from_slice(inout dst.min_len_val, Vec.as_slice(src.min_len_val))
 }
 
 @flat

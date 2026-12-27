@@ -1083,7 +1083,10 @@ fn main() -> i32 needs Alloc {
     for (const auto& tc : trapCases) {
         const auto tSrc = guard.path() / (std::string(tc.name) + ".stria");
         const auto tBin = guard.path() / (std::string(tc.name) + "_bin");
-        EXPECT_TRUE(StriaTest::writeTextFile(tSrc, tc.src)) << tc.name;
+        if (!StriaTest::writeTextFile(tSrc, tc.src)) {
+            ADD_FAILURE() << tc.name << ": failed to write source file";
+            continue;
+        }
         const ProcResult tb =
             runCommand({selfHost->native.string(), "build-native", tSrc.string(), "-o", tBin.string()});
         EXPECT_EQ(tb.exitCode, 0) << tc.name << ": " << tb.stderrText;
@@ -1094,6 +1097,770 @@ fn main() -> i32 needs Alloc {
         EXPECT_NE(tr.exitCode, 0) << tc.name << " did not trap (stdout: " << tr.stdoutText << ")";
         EXPECT_NE(tr.stderrText.find("bounds"), std::string::npos) << tc.name << " stderr: " << tr.stderrText;
     }
+}
+
+TEST(NativePerfParityTest, MultiLevelTraceInliningAndDisassembly)
+{
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
+    const auto selfHost = StriaTest::ensureSelfHostNative();
+    ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
+
+    const auto dir = StriaTest::makeUniqueTempDir("stria_native_perf_multilevel_inline");
+    ASSERT_FALSE(dir.empty());
+    const StriaTest::TempDirGuard guard(dir);
+
+    constexpr std::string_view kInlineSrc = R"(module multilevel_inline
+
+// Leaf helper (depth 1) with an early return to verify inner return-label isolation.
+fn leaf_step(x: u64, k: u64) -> u64 {
+    let t = (x ^ k) +% 17u64
+    if (t & 7u64) == 0u64 {
+        return t +% 101u64
+    }
+    t +% (x >> 3u64)
+}
+
+// Mid helper (depth 2) calling leaf_step twice (including nested arg leaf_step(leaf_step(...))).
+fn mid_step(a: u64, b: u64) -> u64 {
+    let u = leaf_step(a, b)
+    if (u & 31u64) == 5u64 {
+        return u ^ 0x55u64
+    }
+    leaf_step(u, a +% 3u64)
+}
+
+// Top helper (depth 3) calling mid_step.
+fn top_step(a: u64, b: u64) -> u64 {
+    let m = mid_step(a, b)
+    m +% (b ^ 0x13u64)
+}
+
+// Single-caller private helper (~48 AST nodes > multi-caller cap, <= single-caller cap 64).
+fn single_caller_mix(x: u64, y: u64) -> u64 {
+    let a0 = x ^ 0x111u64
+    let a1 = y +% 0x222u64
+    let a2 = (a0 +% a1) ^ (a0 >> 2u64)
+    let a3 = (a2 *% 3u64) +% (a1 << 1u64)
+    let a4 = a3 ^ (a2 >> 3u64)
+    let a5 = (a4 +% a0) ^ (a1 +% 7u64)
+    let a6 = a5 +% (a3 & 0xFFu64)
+    a6 ^ a4
+}
+
+// The inliner must stop at mutual recursion cycles.
+fn ping_small(n: u64, acc: u64) -> u64 {
+    if n == 0u64 {
+        return acc
+    }
+    pong_small(n - 1u64, acc +% n)
+}
+
+fn pong_small(n: u64, acc: u64) -> u64 {
+    if n == 0u64 {
+        return acc +% 1u64
+    }
+    ping_small(n - 1u64, acc +% (n *% 2u64))
+}
+
+fn hot_inline_loop(n: u64) -> u64 {
+    var acc: u64 = 0x51a7c3u64
+    for i in 0u64..n {
+        let v = top_step(acc, i)
+        let w = single_caller_mix(v, i +% 1u64)
+        acc = (acc +% w) ^ 0x51a7c3u64
+    }
+    acc
+}
+
+fn main() -> i32 {
+    io.println(hot_inline_loop(256u64))
+    io.println(leaf_step(leaf_step(19u64, 5u64), 11u64))
+    io.println(ping_small(40u64, 0u64))
+    io.println(pong_small(41u64, 0u64))
+    0
+}
+)";
+
+    const auto srcPath = guard.path() / "multilevel_inline.stria";
+    const auto natBin = guard.path() / "multilevel_inline_nat";
+    const auto cBin = guard.path() / "multilevel_inline_c11";
+    ASSERT_TRUE(StriaTest::writeTextFile(srcPath, kInlineSrc));
+
+    const ProcResult natBuild =
+        runCommand({selfHost->native.string(), "build-native", srcPath.string(), "-o", natBin.string()});
+    ASSERT_EQ(natBuild.exitCode, 0) << natBuild.stderrText;
+    const ProcResult cBuild = runCommand({STRIA_BIN_PATH, "build", srcPath.string(), "-o", cBin.string()});
+    ASSERT_EQ(cBuild.exitCode, 0) << cBuild.stderrText;
+
+    const ProcResult natRun = runCommand({natBin.string()});
+    const ProcResult cRun = runCommand({cBin.string()});
+    ASSERT_EQ(natRun.exitCode, 0) << natRun.stderrText;
+    ASSERT_EQ(cRun.exitCode, 0) << cRun.stderrText;
+    EXPECT_EQ(natRun.stdoutText, cRun.stdoutText);
+
+    if (StriaTest::hasExecutableInPath("objdump")) {
+        const ProcResult disRes = runCommand({"objdump", "-D", "-b", "binary", "-m", "i386:x86-64", "-M", "intel",
+                                              "--adjust-vma=0x400000", natBin.string()});
+        ASSERT_EQ(disRes.exitCode, 0) << disRes.stderrText;
+        // Locate the hot_inline_loop body between the first and second 0x51a7c3 sentinel immediates.
+        const size_t firstMark = disRes.stdoutText.find("0x51a7c3");
+        ASSERT_NE(firstMark, std::string::npos) << "expected sentinel 0x51a7c3 in hot_inline_loop";
+        const size_t secondMark = disRes.stdoutText.find("0x51a7c3", firstMark + 8U);
+        ASSERT_NE(secondMark, std::string::npos) << "expected loop-body sentinel 0x51a7c3 in hot_inline_loop";
+        const std::string_view loopWindow(disRes.stdoutText.data() + firstMark, secondMark - firstMark);
+        EXPECT_EQ(loopWindow.find("\tcall"), std::string_view::npos)
+            << "expected zero call instructions inside hot_inline_loop after 3-level + single-caller inlining:\n"
+            << loopWindow;
+        EXPECT_EQ(loopWindow.find(" call "), std::string_view::npos) << "loop window:\n" << loopWindow;
+    }
+}
+
+TEST(NativePerfParityTest, LoopWeightedRegallocAndConstantRematerialization)
+{
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
+    const auto selfHost = StriaTest::ensureSelfHostNative();
+    ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
+
+    const auto dir = StriaTest::makeUniqueTempDir("stria_native_perf_loop_regalloc");
+    ASSERT_FALSE(dir.empty());
+    const StriaTest::TempDirGuard guard(dir);
+
+    constexpr std::string_view kRegallocSrc = R"(module loop_regalloc
+
+fn pressure_kernel(seed: u64, iters: u64) -> u64 {
+    // 12 outer cold locals live across the inner loop.
+    let o0 = seed +% 1u64
+    let o1 = seed +% 2u64
+    let o2 = seed +% 3u64
+    let o3 = seed +% 4u64
+    let o4 = seed +% 5u64
+    let o5 = seed +% 6u64
+    let o6 = seed +% 7u64
+    let o7 = seed +% 8u64
+    let o8 = seed +% 9u64
+    let o9 = seed +% 10u64
+    let o10 = seed +% 11u64
+    let o11 = seed +% 12u64
+
+    // Immutable small integer constants eligible for rematerialization (must not burn registers).
+    let k_zero = 0u64
+    let k_add = 13u64
+    let k_xor = 0x3377a5u64
+    let k_shift = 3u64
+
+    var a = seed ^ k_zero
+    var b = seed +% k_add
+    var c = seed +% 29u64
+    for i in 0u64..iters {
+        let t = a
+        a = (t +% b +% k_add) ^ k_xor
+        b = (b +% c +% i) ^ (a >> k_shift)
+        c = c +% (b & 0xFFu64) +% k_add
+    }
+
+    a +% b +% c +% o0 +% o1 +% o2 +% o3 +% o4 +% o5 +% o6 +% o7 +% o8 +% o9 +% o10 +% o11
+}
+
+fn main() -> i32 {
+    io.println(pressure_kernel(12345u64, 512u64))
+    io.println(pressure_kernel(987654321u64, 1024u64))
+    0
+}
+)";
+
+    const auto srcPath = guard.path() / "loop_regalloc.stria";
+    const auto natBin = guard.path() / "loop_regalloc_nat";
+    const auto cBin = guard.path() / "loop_regalloc_c11";
+    ASSERT_TRUE(StriaTest::writeTextFile(srcPath, kRegallocSrc));
+
+    const ProcResult natBuild =
+        runCommand({selfHost->native.string(), "build-native", srcPath.string(), "-o", natBin.string()});
+    ASSERT_EQ(natBuild.exitCode, 0) << natBuild.stderrText;
+    const ProcResult cBuild = runCommand({STRIA_BIN_PATH, "build", srcPath.string(), "-o", cBin.string()});
+    ASSERT_EQ(cBuild.exitCode, 0) << cBuild.stderrText;
+
+    const ProcResult natRun = runCommand({natBin.string()});
+    const ProcResult cRun = runCommand({cBin.string()});
+    ASSERT_EQ(natRun.exitCode, 0) << natRun.stderrText;
+    ASSERT_EQ(cRun.exitCode, 0) << cRun.stderrText;
+    EXPECT_EQ(natRun.stdoutText, cRun.stdoutText);
+
+    if (StriaTest::hasExecutableInPath("objdump")) {
+        const ProcResult disRes = runCommand({"objdump", "-D", "-b", "binary", "-m", "i386:x86-64", "-M", "intel",
+                                              "--adjust-vma=0x400000", natBin.string()});
+        ASSERT_EQ(disRes.exitCode, 0) << disRes.stderrText;
+        const size_t markPos = disRes.stdoutText.find("0x3377a5");
+        ASSERT_NE(markPos, std::string::npos) << "expected rematerialized constant 0x3377a5 in inner loop";
+        const size_t winStart = (markPos > 200U) ? (markPos - 200U) : 0U;
+        const size_t winLen = std::min<size_t>(650U, disRes.stdoutText.size() - winStart);
+        const std::string_view hotWindow(disRes.stdoutText.data() + winStart, winLen);
+        // Inner-loop variables (a, b, c, i) stay in registers while cold outer locals (o0..o11) spill cleanly.
+        EXPECT_LE(countRbpMemoryAccesses(hotWindow), 4U) << "inner loop window:\n" << hotWindow;
+    }
+}
+
+TEST(NativePerfParityTest, ColdPathTrapOutliningFastPathAndTraps)
+{
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
+    const auto selfHost = StriaTest::ensureSelfHostNative();
+    ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
+
+    const auto dir = StriaTest::makeUniqueTempDir("stria_native_perf_cold_traps");
+    ASSERT_FALSE(dir.empty());
+    const StriaTest::TempDirGuard guard(dir);
+
+    constexpr std::string_view kFastSrc = R"(module cold_trap_fast
+
+fn checked_sum(xs: view [u64], limit: usize) -> u64 {
+    var total: u64 = 0u64
+    var i: usize = 0usize
+    loop {
+        if i >= limit { break }
+        let v = xs[i]
+        total = total + v + 0x29b1du64
+        i = i + 1usize
+    }
+    let sub = Slice.sub(xs, 1usize, limit)
+    assert(Slice.len(sub) == (limit - 1usize))
+    total + sub[0usize]
+}
+
+fn main() -> i32 {
+    let arr: [u64; 6] = [10u64, 20u64, 30u64, 40u64, 50u64, 60u64]
+    io.println(checked_sum(Slice.as_view(arr), 6usize))
+    0
+}
+)";
+
+    const auto fastSrc = guard.path() / "cold_fast.stria";
+    const auto fastNat = guard.path() / "cold_fast_nat";
+    const auto fastC = guard.path() / "cold_fast_c11";
+    ASSERT_TRUE(StriaTest::writeTextFile(fastSrc, kFastSrc));
+
+    const ProcResult natBuild =
+        runCommand({selfHost->native.string(), "build-native", fastSrc.string(), "-o", fastNat.string()});
+    ASSERT_EQ(natBuild.exitCode, 0) << natBuild.stderrText;
+    const ProcResult cBuild = runCommand({STRIA_BIN_PATH, "build", fastSrc.string(), "-o", fastC.string()});
+    ASSERT_EQ(cBuild.exitCode, 0) << cBuild.stderrText;
+
+    const ProcResult natRun = runCommand({fastNat.string()});
+    const ProcResult cRun = runCommand({fastC.string()});
+    ASSERT_EQ(natRun.exitCode, 0) << natRun.stderrText;
+    ASSERT_EQ(cRun.exitCode, 0) << cRun.stderrText;
+    EXPECT_EQ(natRun.stdoutText, cRun.stdoutText);
+
+    if (StriaTest::hasExecutableInPath("objdump")) {
+        const ProcResult disRes = runCommand({"objdump", "-D", "-b", "binary", "-m", "i386:x86-64", "-M", "intel",
+                                              "--adjust-vma=0x400000", fastNat.string()});
+        ASSERT_EQ(disRes.exitCode, 0) << disRes.stderrText;
+        const size_t markPos = disRes.stdoutText.find("0x29b1d");
+        ASSERT_NE(markPos, std::string::npos) << "expected sentinel 0x29b1d in checked_sum loop";
+        const size_t winStart = (markPos > 220U) ? (markPos - 220U) : 0U;
+        const size_t winLen = std::min<size_t>(420U, disRes.stdoutText.size() - winStart);
+        const std::string_view hotWindow(disRes.stdoutText.data() + winStart, winLen);
+        // Check that no inline trap-message setup or call sits inside the hot loop body.
+        EXPECT_EQ(hotWindow.find("lea    rdi,[rip+"), std::string_view::npos) << "hot loop:\n" << hotWindow;
+        EXPECT_EQ(hotWindow.find("\tcall"), std::string_view::npos) << "hot loop:\n" << hotWindow;
+        // Check that an outlined cold-trap stub follows checked_sum's epilogue ret.
+        const size_t retPos = disRes.stdoutText.find("\tret", markPos);
+        ASSERT_NE(retPos, std::string::npos) << "expected ret after checked_sum loop";
+        const size_t coldLen = std::min<size_t>(600U, disRes.stdoutText.size() - retPos);
+        const std::string_view coldWindow(disRes.stdoutText.data() + retPos, coldLen);
+        EXPECT_NE(coldWindow.find("lea    rdi,[rip+"), std::string_view::npos)
+            << "expected outlined cold-trap stub after checked_sum ret:\n"
+            << coldWindow;
+    }
+
+    struct OutlinedTrapCase
+    {
+        const char* name;
+        std::string_view src;
+        std::string_view expectedMsg;
+    };
+    const OutlinedTrapCase trapCases[] = {
+        {
+            "cold_oob",
+            R"(module trap_cold_oob
+fn read_at(xs: view [u64], idx: usize) -> u64 { xs[idx] }
+fn main() -> i32 {
+    let arr: [u64; 3] = [1u64, 2u64, 3u64]
+    io.println(read_at(Slice.as_view(arr), 5usize))
+    0
+}
+)",
+            "stria trap: index out of bounds",
+        },
+        {
+            "cold_overflow",
+            R"(module trap_cold_ovf
+fn add_checked(a: i64, b: i64) -> i64 { a + b }
+fn main() -> i32 {
+    io.println(add_checked(9223372036854775807i64, 1i64))
+    0
+}
+)",
+            "stria trap: integer overflow",
+        },
+        {
+            "cold_div0",
+            R"(module trap_cold_div0
+fn div_i8(a: i8, b: i8) -> i8 { a / b }
+fn main() -> i32 {
+    io.println(div_i8(10i8, 0i8))
+    0
+}
+)",
+            "stria trap: division by zero",
+        },
+        {
+            "cold_range",
+            R"(module trap_cold_range
+fn bad_sub(xs: view [u64], a: usize, b: usize) -> usize { Slice.len(Slice.sub(xs, a, b)) }
+fn main() -> i32 {
+    let arr: [u64; 3] = [1u64, 2u64, 3u64]
+    io.println(bad_sub(Slice.as_view(arr), 2usize, 1usize))
+    0
+}
+)",
+            "stria trap: slice range invalid",
+        },
+        {
+            "cold_assert",
+            R"(module trap_cold_assert
+fn check_pos(x: i64) -> i64 {
+    assert(x > 0i64)
+    x
+}
+fn main() -> i32 {
+    io.println(check_pos(-1i64))
+    0
+}
+)",
+            "stria trap: assertion failed",
+        },
+    };
+
+    for (const auto& tc : trapCases) {
+        const auto tSrc = guard.path() / (std::string(tc.name) + ".stria");
+        const auto tBin = guard.path() / (std::string(tc.name) + "_bin");
+        if (!StriaTest::writeTextFile(tSrc, tc.src)) {
+            ADD_FAILURE() << tc.name << ": failed to write source file";
+            continue;
+        }
+        const ProcResult tb =
+            runCommand({selfHost->native.string(), "build-native", tSrc.string(), "-o", tBin.string()});
+        EXPECT_EQ(tb.exitCode, 0) << tc.name << ": " << tb.stderrText;
+        if (tb.exitCode != 0) {
+            continue;
+        }
+        const ProcResult tr = runCommand({tBin.string()});
+        EXPECT_NE(tr.exitCode, 0) << tc.name << " did not trap";
+        EXPECT_NE(tr.stderrText.find(tc.expectedMsg), std::string::npos) << tc.name << " stderr: " << tr.stderrText;
+    }
+}
+
+TEST(NativePerfParityTest, SiblingTailCallMutualRecursionAndStackSafety)
+{
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
+    const auto selfHost = StriaTest::ensureSelfHostNative();
+    ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
+
+    const auto dir = StriaTest::makeUniqueTempDir("stria_native_perf_sibling_tco");
+    ASSERT_FALSE(dir.empty());
+    const StriaTest::TempDirGuard guard(dir);
+
+    // 1. Deep 500,000-depth mutual tail recursion (even <-> odd and 3-way 4-arg cycle) in O(1) stack space.
+    constexpr std::string_view kDeepMutualSrc = R"(module sibling_tco_deep
+
+fn is_even_tail(n: u64) -> u64 {
+    if n == 0u64 {
+        return 0x55aa7711u64
+    }
+    return is_odd_tail(n - 1u64)
+}
+
+fn is_odd_tail(n: u64) -> u64 {
+    if n == 0u64 {
+        return 0u64
+    }
+    return is_even_tail(n - 1u64)
+}
+
+fn cycle_a(n: u64, x: u64, y: u64, z: u64) -> u64 {
+    if n == 0u64 {
+        return x +% y +% z
+    }
+    cycle_b(n - 1u64, y, z, x +% 1u64)
+}
+
+fn cycle_b(n: u64, x: u64, y: u64, z: u64) -> u64 {
+    if n == 0u64 {
+        return x +% y +% z
+    }
+    cycle_c(n - 1u64, z, x, y +% 2u64)
+}
+
+fn cycle_c(n: u64, x: u64, y: u64, z: u64) -> u64 {
+    if n == 0u64 {
+        return x +% y +% z
+    }
+    cycle_a(n - 1u64, y +% 3u64, z, x)
+}
+
+fn main() -> i32 {
+    io.println(is_even_tail(500000u64))
+    io.println(is_odd_tail(500000u64))
+    io.println(is_even_tail(500001u64))
+    io.println(is_odd_tail(500001u64))
+    io.println(cycle_a(300000u64, 1u64, 2u64, 3u64))
+    0
+}
+)";
+
+    const auto deepSrc = guard.path() / "sibling_tco_deep.stria";
+    const auto deepBin = guard.path() / "sibling_tco_deep_nat";
+    ASSERT_TRUE(StriaTest::writeTextFile(deepSrc, kDeepMutualSrc));
+
+    const ProcResult deepBuild =
+        runCommand({selfHost->native.string(), "build-native", deepSrc.string(), "-o", deepBin.string()});
+    ASSERT_EQ(deepBuild.exitCode, 0) << deepBuild.stderrText;
+
+    const ProcResult deepRun = runCommand({deepBin.string()});
+    ASSERT_EQ(deepRun.exitCode, 0) << "500k mutual tail-call failed: " << deepRun.stderrText;
+    // Expect 0x55aa7711 (1437234961) for even checks and 600006 for cycle_a(300000, 1, 2, 3).
+    EXPECT_EQ(deepRun.stdoutText, "1437234961\n0\n0\n1437234961\n600006\n");
+
+    if (StriaTest::hasExecutableInPath("objdump")) {
+        const ProcResult disRes = runCommand({"objdump", "-D", "-b", "binary", "-m", "i386:x86-64", "-M", "intel",
+                                              "--adjust-vma=0x400000", deepBin.string()});
+        ASSERT_EQ(disRes.exitCode, 0) << disRes.stderrText;
+        const size_t markPos = disRes.stdoutText.find("0x55aa7711");
+        ASSERT_NE(markPos, std::string::npos) << "expected sentinel 0x55aa7711 in is_even_tail";
+        const size_t winLen = std::min<size_t>(500U, disRes.stdoutText.size() - markPos);
+        const std::string_view fnWindow(disRes.stdoutText.data() + markPos, winLen);
+        const bool hasJmp =
+            (fnWindow.find("\tjmp") != std::string_view::npos) || (fnWindow.find(" jmp ") != std::string_view::npos);
+        EXPECT_TRUE(hasJmp) << "expected direct sibling tail-call jmp in is_even_tail:\n" << fnWindow;
+        EXPECT_EQ(fnWindow.find("\tcall"), std::string_view::npos) << "expected no call instruction in is_even_tail:\n"
+                                                                   << fnWindow;
+    }
+
+    // Verify C11 parity and stack safety for inout locals, local array views, and pending defers.
+    // These calls must stay normal calls so the callee never reads a freed caller frame.
+    constexpr std::string_view kSafetySrc = R"(module sibling_tco_safety
+
+fn clobber_and_read_inout(inout x: u64) -> u64 {
+    // Allocate a large local array to overwrite any prematurely freed caller stack frame.
+    var scratch: [u64; 32] = [
+        1u64, 2u64, 3u64, 4u64, 5u64, 6u64, 7u64, 8u64,
+        9u64, 10u64, 11u64, 12u64, 13u64, 14u64, 15u64, 16u64,
+        17u64, 18u64, 19u64, 20u64, 21u64, 22u64, 23u64, 24u64,
+        25u64, 26u64, 27u64, 28u64, 29u64, 30u64, 31u64, 32u64,
+    ]
+    x = x +% scratch[15usize]
+    x
+}
+
+fn caller_with_inout_tail(seed: u64) -> u64 {
+    var local_x: u64 = seed +% 100u64
+    return clobber_and_read_inout(inout local_x)
+}
+
+fn clobber_and_sum_view(xs: view [u64]) -> u64 {
+    var scratch: [u64; 32] = [
+        99u64, 99u64, 99u64, 99u64, 99u64, 99u64, 99u64, 99u64,
+        99u64, 99u64, 99u64, 99u64, 99u64, 99u64, 99u64, 99u64,
+        99u64, 99u64, 99u64, 99u64, 99u64, 99u64, 99u64, 99u64,
+        99u64, 99u64, 99u64, 99u64, 99u64, 99u64, 99u64, 99u64,
+    ]
+    var sum: u64 = 0u64
+    for i in 0usize..Slice.len(xs) {
+        sum = sum +% xs[i] +% (scratch[i] & 0u64)
+    }
+    sum
+}
+
+fn caller_with_view_tail(a: u64, b: u64) -> u64 {
+    let arr: [u64; 4] = [a, b, a +% b, (a *% 3u64) +% b]
+    return clobber_and_sum_view(Slice.as_view(arr))
+}
+
+fn add_seven(x: u64) -> u64 {
+    if x == 999999u64 {
+        return 0u64
+    }
+    var dummy: [u64; 8] = [1u64, 2u64, 3u64, 4u64, 5u64, 6u64, 7u64, 8u64]
+    x +% dummy[6usize]
+}
+
+fn caller_with_defer_tail(x: u64) -> u64 {
+    defer {
+        io.println("defer_ran")
+    }
+    return add_seven(x)
+}
+
+fn even_small(n: u64) -> u64 {
+    if n == 0u64 { 1u64 } else { odd_small(n - 1u64) }
+}
+
+fn odd_small(n: u64) -> u64 {
+    if n == 0u64 { 0u64 } else { even_small(n - 1u64) }
+}
+
+fn main() -> i32 {
+    io.println(caller_with_inout_tail(42u64))
+    io.println(caller_with_view_tail(10u64, 25u64))
+    io.println(caller_with_defer_tail(35u64))
+    io.println(even_small(400u64))
+    io.println(odd_small(400u64))
+    0
+}
+)";
+
+    const auto safeSrc = guard.path() / "sibling_tco_safety.stria";
+    const auto safeNat = guard.path() / "sibling_tco_safety_nat";
+    const auto safeC = guard.path() / "sibling_tco_safety_c11";
+    ASSERT_TRUE(StriaTest::writeTextFile(safeSrc, kSafetySrc));
+
+    const ProcResult safeNatBuild =
+        runCommand({selfHost->native.string(), "build-native", safeSrc.string(), "-o", safeNat.string()});
+    ASSERT_EQ(safeNatBuild.exitCode, 0) << safeNatBuild.stderrText;
+    const ProcResult safeCBuild = runCommand({STRIA_BIN_PATH, "build", safeSrc.string(), "-o", safeC.string()});
+    ASSERT_EQ(safeCBuild.exitCode, 0) << safeCBuild.stderrText;
+
+    const ProcResult safeNatRun = runCommand({safeNat.string()});
+    const ProcResult safeCRun = runCommand({safeC.string()});
+    ASSERT_EQ(safeNatRun.exitCode, 0) << safeNatRun.stderrText;
+    ASSERT_EQ(safeCRun.exitCode, 0) << safeCRun.stderrText;
+    EXPECT_EQ(safeNatRun.stdoutText, safeCRun.stdoutText);
+    EXPECT_NE(safeNatRun.stdoutText.find("defer_ran\n"), std::string::npos);
+}
+
+TEST(NativePerfParityTest, TailPosLoopUnitConstInlineXmmAndInoutForwardingRegressions)
+{
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
+    const auto selfHost = StriaTest::ensureSelfHostNative();
+    ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
+
+    const auto dir = StriaTest::makeUniqueTempDir("stria_native_perf_regressions");
+    ASSERT_FALSE(dir.empty());
+    const StriaTest::TempDirGuard guard(dir);
+
+    // Verify loop tail-position isolation, unit/const inline register safety, XMM tail calls, and 3-level inout
+    // forwarding.
+    constexpr std::string_view kRegSrc = R"(module native_tail_inline_regressions
+
+const CONST_STR_ARR: [Str; 3] = ["alpha", "beta", "gamma"]
+const CONST_LABEL: Str = "stria_const_str"
+
+@flat
+struct Pair2 {
+    a: u64,
+    b: u64,
+}
+
+fn emit_item(v: u64) {
+    io.println(v)
+}
+
+fn run_all_slice(xs: view [u64]) {
+    for x in xs {
+        emit_item(x)
+    }
+}
+
+fn run_all_array(xs: [u64; 4]) {
+    for x in xs {
+        emit_item(x)
+    }
+}
+
+fn unit_local_inline_helper(x: u64, y: u64, z: u64) -> u64 {
+    let u: () = ()
+    var u2: () = u
+    u2 = ()
+    let _ = u2
+    (x +% y) ^ (z +% 19u64)
+}
+
+fn const_len_helper(x: u64, y: u64) -> u64 {
+    let n_arr = u64.from(Slice.len(CONST_STR_ARR))
+    let n_str = u64.from(Slice.len(CONST_LABEL))
+    (x +% n_arr) ^ (y +% n_str)
+}
+
+fn caller_reg_preservation(seed: u64) -> u64 {
+    var r0 = seed +% 1u64
+    var r1 = seed +% 2u64
+    var r2 = seed +% 3u64
+    var r3 = seed +% 4u64
+    var r4 = seed +% 5u64
+    var r5 = seed +% 6u64
+    for i in 0u64..16u64 {
+        let a = unit_local_inline_helper(r0 +% i, r1 ^ i, r2 +% 7u64)
+        let b = const_len_helper(r3 +% a, r4 ^ r5)
+        r0 = r0 +% a
+        r1 = r1 ^ b
+        r2 = r2 +% (r3 & 0xFFu64)
+        r3 = r3 +% (r4 & 0xFFu64)
+        r4 = r4 +% (r5 & 0xFFu64)
+        r5 = r5 ^ (a +% b)
+    }
+    r0 +% r1 +% r2 +% r3 +% r4 +% r5
+}
+
+fn fwd_leaf(inout p: Pair2, inout acc: u64, k: u64) -> u64 {
+    p.a = p.a +% k
+    p.b = p.b ^ (k +% 3u64)
+    acc = acc +% p.a +% p.b
+    p.a ^ p.b
+}
+
+fn fwd_mid(inout p: Pair2, inout acc: u64, k: u64) -> u64 {
+    let t = fwd_leaf(inout p, inout acc, k +% 1u64)
+    p.a = p.a +% 2u64
+    t +% p.b
+}
+
+fn fwd_top(inout p: Pair2, inout acc: u64, k: u64) -> u64 {
+    let m = fwd_mid(inout p, inout acc, k +% 5u64)
+    acc = acc +% m
+    m
+}
+
+fn test_three_level_inout() -> u64 {
+    var p = Pair2.{ a: 10u64, b: 20u64 }
+    var acc: u64 = 3u64
+    var sum: u64 = 0u64
+    for i in 0u64..12u64 {
+        sum = sum +% fwd_top(inout p, inout acc, i)
+    }
+    sum +% acc +% p.a +% p.b
+}
+
+fn ping_f64(n: u64, a: f64, b: f64) -> f64 {
+    if n == 0u64 {
+        return a + b
+    }
+    pong_f64(n - 1u64, b, a + 0.5)
+}
+
+fn pong_f64(n: u64, a: f64, b: f64) -> f64 {
+    if n == 0u64 {
+        return a + b
+    }
+    ping_f64(n - 1u64, b, a + 0.25)
+}
+
+fn ping_simd(n: u64, a: u8x16, b: u8x16) -> u8x16 {
+    if n == 0u64 {
+        return a +% b
+    }
+    pong_simd(n - 1u64, b, a +% u8x16.splat(1u8))
+}
+
+fn pong_simd(n: u64, a: u8x16, b: u8x16) -> u8x16 {
+    if n == 0u64 {
+        return a +% b
+    }
+    ping_simd(n - 1u64, b, a +% u8x16.splat(2u8))
+}
+
+fn main() -> i32 {
+    let arr: [u64; 4] = [11u64, 22u64, 33u64, 44u64]
+    run_all_slice(Slice.as_view(arr))
+    run_all_array(arr)
+    io.println(caller_reg_preservation(77u64))
+    io.println(test_three_level_inout())
+    io.println(i64.trunc(ping_f64(400u64, 1.0, 2.0) * 4.0))
+    let sv = ping_simd(400u64, u8x16.splat(3u8), u8x16.splat(5u8))
+    var out_buf: [u8; 16] = [
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    ]
+    var out_sl = Slice.as_mut(inout out_buf)
+    u8x16.store(inout out_sl, 0usize, sv)
+    io.println(u64.from(out_buf[0usize]))
+    io.println(u64.from(out_buf[15usize]))
+    0
+}
+)";
+
+    const auto regSrc = guard.path() / "regressions.stria";
+    const auto regNat = guard.path() / "regressions_nat";
+    const auto regC = guard.path() / "regressions_c11";
+    ASSERT_TRUE(StriaTest::writeTextFile(regSrc, kRegSrc));
+
+    const ProcResult regNatBuild =
+        runCommand({selfHost->native.string(), "build-native", regSrc.string(), "-o", regNat.string()});
+    ASSERT_EQ(regNatBuild.exitCode, 0) << regNatBuild.stderrText;
+    const ProcResult regCBuild = runCommand({STRIA_BIN_PATH, "build", regSrc.string(), "-o", regC.string()});
+    ASSERT_EQ(regCBuild.exitCode, 0) << regCBuild.stderrText;
+
+    const ProcResult regNatRun = runCommand({regNat.string()});
+    const ProcResult regCRun = runCommand({regC.string()});
+    ASSERT_EQ(regNatRun.exitCode, 0) << regNatRun.stderrText;
+    ASSERT_EQ(regCRun.exitCode, 0) << regCRun.stderrText;
+    EXPECT_EQ(regNatRun.stdoutText, regCRun.stdoutText);
+    EXPECT_NE(regNatRun.stdoutText.find("11\n22\n33\n44\n11\n22\n33\n44\n"), std::string::npos);
+
+    // Verify deep 200,000-depth f64 and u8x16 mutual tail recursion runs in constant stack space.
+    constexpr std::string_view kDeepXmmSrc = R"(module deep_xmm_tco
+
+fn ping_f64(n: u64, a: f64, b: f64) -> f64 {
+    if n == 0u64 {
+        return a + b
+    }
+    pong_f64(n - 1u64, b, a + 0.5)
+}
+
+fn pong_f64(n: u64, a: f64, b: f64) -> f64 {
+    if n == 0u64 {
+        return a + b
+    }
+    ping_f64(n - 1u64, b, a + 0.25)
+}
+
+fn ping_simd(n: u64, a: u8x16, b: u8x16) -> u8x16 {
+    if n == 0u64 {
+        return a +% b
+    }
+    pong_simd(n - 1u64, b, a +% u8x16.splat(1u8))
+}
+
+fn pong_simd(n: u64, a: u8x16, b: u8x16) -> u8x16 {
+    if n == 0u64 {
+        return a +% b
+    }
+    ping_simd(n - 1u64, b, a +% u8x16.splat(2u8))
+}
+
+fn main() -> i32 {
+    io.println(i64.trunc(ping_f64(200000u64, 1.0, 2.0) * 4.0))
+    let sv = ping_simd(200000u64, u8x16.splat(3u8), u8x16.splat(5u8))
+    var out_buf: [u8; 16] = [
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    ]
+    var out_sl = Slice.as_mut(inout out_buf)
+    u8x16.store(inout out_sl, 0usize, sv)
+    io.println(u64.from(out_buf[0usize]))
+    io.println(u64.from(out_buf[15usize]))
+    0
+}
+)";
+
+    const auto xmmSrc = guard.path() / "deep_xmm_tco.stria";
+    const auto xmmBin = guard.path() / "deep_xmm_tco_nat";
+    ASSERT_TRUE(StriaTest::writeTextFile(xmmSrc, kDeepXmmSrc));
+    const ProcResult xmmBuild =
+        runCommand({selfHost->native.string(), "build-native", xmmSrc.string(), "-o", xmmBin.string()});
+    ASSERT_EQ(xmmBuild.exitCode, 0) << xmmBuild.stderrText;
+    const ProcResult xmmRun = runCommand({xmmBin.string()});
+    ASSERT_EQ(xmmRun.exitCode, 0) << "deep XMM mutual tail-call failed: " << xmmRun.stderrText;
+    // Expect 75003.0 * 4 = 300012 for ping_f64 and lane value (8 + 300000) mod 256 = 232 in lanes 0 and 15.
+    EXPECT_EQ(xmmRun.stdoutText, "300012\n232\n232\n");
 }
 
 #endif
