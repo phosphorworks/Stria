@@ -6,6 +6,7 @@
 #include "EscapeAnalysis.h"
 #include "Lexer.h"
 #include "Manifest.h"
+#include "RangeAnalysis.h"
 #include "Rvsdg.h"
 #include "SpirvEmit.h"
 
@@ -366,7 +367,9 @@ private:
     RvsdgModule m_rvsdg;
     std::vector<uint32_t> m_kernelSpirvWordCounts;
     bool m_inKernel = false;
+    uint32_t m_curFnIdx = std::numeric_limits<uint32_t>::max();
     uint32_t m_curTailCallFnIdx = std::numeric_limits<uint32_t>::max();
+    RangeState m_range;
     FileId m_lastLineFile = kInvalidFile;
     uint32_t m_lastLineNo = 0;
 
@@ -4779,6 +4782,125 @@ private:
         m_out << "}\n\n";
     }
 
+    NodeId blockTailExpr(NodeId blk) const
+    {
+        if (blk == kInvalidNode || m_ast.kinds[blk] != NodeKind::Block) {
+            return kInvalidNode;
+        }
+        const uint32_t stS = m_ast.a[blk];
+        const uint32_t stC = m_ast.b[blk];
+        if (stC == 0U) {
+            return kInvalidNode;
+        }
+        for (uint32_t i = 0; i < stC; ++i) {
+            const NodeKind sk = m_ast.kinds[listItem(stS, i)];
+            if (sk == NodeKind::DeferStmt || sk == NodeKind::ErrDeferStmt) {
+                return kInvalidNode;
+            }
+        }
+        const NodeId last = listItem(stS, stC - 1U);
+        if (last == kInvalidNode) {
+            return kInvalidNode;
+        }
+        if (m_ast.kinds[last] == NodeKind::ExprStmt) {
+            return m_ast.a[last];
+        }
+        if (m_ast.kinds[last] == NodeKind::Block) {
+            return blockTailExpr(last);
+        }
+        return kInvalidNode;
+    }
+
+    void emitFnRequires(uint32_t fnIdx, std::ostringstream& out, uint32_t ind)
+    {
+        if (fnIdx >= m_sema.fns.size()) {
+            return;
+        }
+        const bool hasClosures = !m_sema.lambdas.empty();
+        for (NodeId reqExpr : m_sema.fns[fnIdx].requiresExprs) {
+            const bool proven = RangeDetail::isCondProvenTrue(m_range, m_ast, m_sema, m_strings, reqExpr);
+            if (!proven) {
+                const std::string cond = emitExpr(reqExpr, out, ind);
+                if (m_sema.nodeTypes[reqExpr] != kNeverType && !cond.empty()) {
+                    indent(out, ind);
+                    out << "if (STRIA_UNLIKELY(!(" << cond << "))) { stria_trap(\"precondition failed\"); }\n";
+                }
+            }
+            RangeDetail::recordCondFacts(m_range, m_ast, m_sema, m_strings, reqExpr, false);
+            RangeDetail::invalidateMutatedInExpr(m_range, m_ast, m_sema, reqExpr, hasClosures);
+        }
+    }
+
+    void emitFnEnsures(uint32_t fnIdx, NodeId retExpr, const std::string& retCVal, bool hasRetVal,
+                       std::ostringstream& out, uint32_t ind)
+    {
+        if (fnIdx >= m_sema.fns.size()) {
+            return;
+        }
+        const auto& fn = m_sema.fns[fnIdx];
+        if (fn.ensuresExprs.empty()) {
+            return;
+        }
+        const bool hasClosures = !m_sema.lambdas.empty();
+        const uint32_t resLid = fn.ensuresResultLocalId;
+        const IntRange retR = (hasRetVal && retExpr != kInvalidNode)
+            ? RangeDetail::evalExprRange(m_range, m_ast, m_sema, m_strings, retExpr)
+            : IntRange{};
+        const uint32_t retAliasLid =
+            (hasRetVal && retExpr != kInvalidNode && m_ast.kinds[retExpr] == NodeKind::IdentExpr
+             && m_sema.nodeTargetKinds[retExpr] == TargetKind::Local)
+            ? m_sema.nodeTargets[retExpr]
+            : 0U;
+
+        bool anyUnproven = false;
+        for (NodeId ensExpr : fn.ensuresExprs) {
+            if (!RangeDetail::isCondProvenTrue(m_range, m_ast, m_sema, m_strings, ensExpr, resLid, retR, retAliasLid)) {
+                anyUnproven = true;
+                break;
+            }
+        }
+        if (!anyUnproven) {
+            return;
+        }
+
+        const uint32_t savedCurFnIdx = m_curFnIdx;
+        m_curFnIdx = std::numeric_limits<uint32_t>::max();
+        RangeState saved = m_range.cloneCompact();
+        if (hasRetVal && resLid != 0U) {
+            if (retR.valid) {
+                m_range.recordIntRange(resLid, retR);
+            }
+            if (retAliasLid != 0U) {
+                m_range.recordEqLocal(resLid, retAliasLid);
+            }
+        }
+        indent(out, ind);
+        out << "{\n";
+        if (hasRetVal && resLid != 0U) {
+            indent(out, ind + 1);
+            out << cType(fn.returnType) << " " << localCName(resLid) << " = " << retCVal << ";\n";
+            indent(out, ind + 1);
+            out << "(void)" << localCName(resLid) << ";\n";
+        }
+        for (NodeId ensExpr : fn.ensuresExprs) {
+            const bool proven =
+                RangeDetail::isCondProvenTrue(m_range, m_ast, m_sema, m_strings, ensExpr, resLid, retR, retAliasLid);
+            if (!proven) {
+                const std::string cond = emitExpr(ensExpr, out, ind + 1);
+                if (m_sema.nodeTypes[ensExpr] != kNeverType && !cond.empty()) {
+                    indent(out, ind + 1);
+                    out << "if (STRIA_UNLIKELY(!(" << cond << "))) { stria_trap(\"postcondition failed\"); }\n";
+                }
+            }
+            RangeDetail::recordCondFacts(m_range, m_ast, m_sema, m_strings, ensExpr, false);
+            RangeDetail::invalidateMutatedInExpr(m_range, m_ast, m_sema, ensExpr, hasClosures);
+        }
+        indent(out, ind);
+        out << "}\n";
+        m_range = std::move(saved);
+        m_curFnIdx = savedCurFnIdx;
+    }
+
     void emitFnBodies()
     {
         for (uint32_t fnIdx = 0; fnIdx < m_sema.fns.size(); ++fnIdx) {
@@ -4797,8 +4919,10 @@ private:
             m_curReturnType = fn.returnType;
             m_curErrorType = fn.errorType;
             m_curFnName = std::string(m_strings.view(fn.name));
+            m_curFnIdx = fnIdx;
             m_inKernel = fn.isKernel;
             m_curTailCallFnIdx = fn.isTailCall ? fnIdx : std::numeric_limits<uint32_t>::max();
+            m_range.clear();
             m_scopes.clear();
             m_loops.clear();
             m_capVarNames.clear();
@@ -4849,6 +4973,7 @@ private:
                 bodyCode << "stria_tco_entry:;\n";
             }
             resetLineDirectiveState();
+            emitFnRequires(fnIdx, bodyCode, 1);
             const std::string tail = emitBlock(body, returnsVal, bodyCode, 1);
 
             if (fn.errorType != kErrorType) {
@@ -4858,8 +4983,10 @@ private:
                              << "    " << resTmp << ".is_err = false;\n";
                     if (returnsVal) {
                         bodyCode << "    " << resTmp << ".u.ok = " << tail << ";\n";
+                        emitFnEnsures(fnIdx, blockTailExpr(body), resTmp + ".u.ok", true, bodyCode, 1);
                     } else {
                         bodyCode << "    " << resTmp << ".u.ok = ((stria_unit){0});\n";
+                        emitFnEnsures(fnIdx, kInvalidNode, "", false, bodyCode, 1);
                     }
                     emitCleanupsRange(bodyCode, 0, 1, /*isErrorExit=*/false);
                     bodyCode << "    return " << resTmp << ";\n";
@@ -4868,10 +4995,12 @@ private:
                 if (m_sema.nodeTypes[body] != kNeverType && !tail.empty()) {
                     const std::string retTmp = freshTmp();
                     bodyCode << "    " << cType(fn.returnType) << " " << retTmp << " = " << tail << ";\n";
+                    emitFnEnsures(fnIdx, blockTailExpr(body), retTmp, true, bodyCode, 1);
                     emitCleanupsRange(bodyCode, 0, 1, /*isErrorExit=*/false);
                     bodyCode << "    return " << retTmp << ";\n";
                 }
             } else if (m_sema.nodeTypes[body] != kNeverType && !tail.empty()) {
+                emitFnEnsures(fnIdx, kInvalidNode, "", false, bodyCode, 1);
                 emitCleanupsRange(bodyCode, 0, 1, /*isErrorExit=*/false);
             }
             m_out << m_fnEnvDecls.str();
@@ -4879,7 +5008,9 @@ private:
             m_escape.promoted.clear();
             m_scopes.pop_back();
             m_inKernel = false;
+            m_curFnIdx = std::numeric_limits<uint32_t>::max();
             m_curTailCallFnIdx = std::numeric_limits<uint32_t>::max();
+            m_range.clear();
             m_out << "}\n\n";
             if (isExactKernel) {
                 m_out << "#if defined(__clang__)\n"
@@ -4897,6 +5028,8 @@ private:
             m_curReturnType = lam.returnType;
             m_curErrorType = lam.errorType;
             m_curFnName = "<lambda>";
+            m_curFnIdx = std::numeric_limits<uint32_t>::max();
+            m_range.clear();
             m_scopes.clear();
             m_loops.clear();
             m_capVarNames.clear();
@@ -6256,11 +6389,12 @@ private:
         case NodeKind::LetStmt: {
             const NodeId pat = m_ast.a[st];
             const NodeId init = m_ast.c[st];
+            uint32_t letLid = 0;
             if (pat != kInvalidNode && m_ast.kinds[pat] == NodeKind::PatternPath
                 && m_sema.nodeTargetKinds[pat] == TargetKind::Local) {
-                const uint32_t lid = m_sema.nodeTargets[pat];
-                if (const auto* pi = promotedLocalInfo(lid)) {
-                    if (!emitPromotedLocalDecl(lid, *pi, init, out, ind)) {
+                letLid = m_sema.nodeTargets[pat];
+                if (const auto* pi = promotedLocalInfo(letLid)) {
+                    if (!emitPromotedLocalDecl(letLid, *pi, init, out, ind)) {
                         return {};
                     }
                     return "((stria_unit){0})";
@@ -6271,6 +6405,9 @@ private:
                 return {};
             }
             emitBindPattern(pat, val, m_sema.nodeTypes[pat], out, ind);
+            if (letLid != 0) {
+                RangeDetail::recordLetFacts(m_range, m_ast, m_sema, m_strings, letLid, init);
+            }
             return "((stria_unit){0})";
         }
         case NodeKind::VarStmt: {
@@ -6294,6 +6431,7 @@ private:
             if (m_sema.types.needsDrop(ty)) {
                 m_scopes.back().push_back(CleanupItem::makeDropLocal(lid, ty));
             }
+            RangeDetail::recordLetFacts(m_range, m_ast, m_sema, m_strings, lid, init);
             return "((stria_unit){0})";
         }
         case NodeKind::AssignStmt: {
@@ -6301,6 +6439,35 @@ private:
             const NodeId rhs = m_ast.b[st];
             const TypeId lhsTy = m_sema.nodeTypes[lhs];
             const TypeId rhsTy = m_sema.nodeTypes[rhs];
+            const uint32_t rootMut = RangeDetail::placeRootLocal(m_ast, m_sema, lhs);
+            const bool isDirectLocal = (lhs != kInvalidNode && m_ast.kinds[lhs] == NodeKind::IdentExpr
+                                        && m_sema.nodeTargetKinds[lhs] == TargetKind::Local);
+            IntRange assignNewR;
+            uint32_t assignAliasLid = 0;
+            if (isDirectLocal && rootMut != 0 && RangeDetail::isSideEffectFreeExpr(m_ast, m_sema, rhs)) {
+                assignNewR = RangeDetail::evalExprRange(m_range, m_ast, m_sema, m_strings, rhs);
+                if (m_ast.kinds[rhs] == NodeKind::IdentExpr && m_sema.nodeTargetKinds[rhs] == TargetKind::Local) {
+                    const uint32_t src = m_sema.nodeTargets[rhs];
+                    if (src != rootMut) {
+                        assignAliasLid = src;
+                    }
+                }
+            }
+            auto applyAssignRangeUpdate = [&]() {
+                if (rootMut != 0) {
+                    m_range.invalidateLocal(rootMut);
+                    if (isDirectLocal) {
+                        if (assignNewR.valid) {
+                            m_range.recordIntRange(rootMut, assignNewR);
+                        }
+                        if (assignAliasLid != 0) {
+                            m_range.recordEqLocal(rootMut, assignAliasLid);
+                        }
+                    }
+                } else if (!RangeDetail::isIndexedPlace(m_ast, lhs)) {
+                    m_range.clear();
+                }
+            };
             // Handle @packed struct field writes (including nested @packed structs) and strided std140 array writes.
             if (lhs != kInvalidNode && m_ast.kinds[lhs] == NodeKind::FieldExpr) {
                 const NodeId base = m_ast.a[lhs];
@@ -6308,6 +6475,7 @@ private:
                 if (m_sema.types.kindOf(bt) == TypeKind::Struct
                     && m_sema.types.structInfo(bt).layoutKind == StructLayoutKind::Packed) {
                     emitPackedFieldAssign(lhs, rhs, out, ind);
+                    applyAssignRangeUpdate();
                     return "((stria_unit){0})";
                 }
                 if (isStridedStd140Field(bt, m_ast.names[lhs])) {
@@ -6327,6 +6495,7 @@ private:
                     indent(out, ind);
                     out << cType(bt) << "_set_" << m_strings.view(m_ast.names[lhs]) << "(" << bPtr << ", " << rval
                         << ");\n";
+                    applyAssignRangeUpdate();
                     return "((stria_unit){0})";
                 }
             }
@@ -6348,6 +6517,7 @@ private:
             }
             indent(out, ind);
             out << "(*" << pTmp << ") = " << rval << ";\n";
+            applyAssignRangeUpdate();
             return "((stria_unit){0})";
         }
         case NodeKind::DeferStmt:
@@ -6588,6 +6758,9 @@ private:
                     }
                     indent(out, ind);
                     out << resTy << " " << rt << "; " << rt << ".is_err = false; " << rt << ".u.ok = " << v << ";\n";
+                    if (m_curFnIdx != std::numeric_limits<uint32_t>::max()) {
+                        emitFnEnsures(m_curFnIdx, valNode, rt + ".u.ok", true, out, ind);
+                    }
                 } else {
                     if (valNode != kInvalidNode) {
                         const std::string v = emitMoveOrExpr(valNode, out, ind);
@@ -6599,6 +6772,9 @@ private:
                     indent(out, ind);
                     out << resTy << " " << rt << "; " << rt << ".is_err = false; " << rt
                         << ".u.ok = ((stria_unit){0});\n";
+                    if (m_curFnIdx != std::numeric_limits<uint32_t>::max()) {
+                        emitFnEnsures(m_curFnIdx, kInvalidNode, "", false, out, ind);
+                    }
                 }
                 emitCleanupsRange(out, 0, ind, /*isErrorExit=*/false);
                 indent(out, ind);
@@ -6613,6 +6789,9 @@ private:
                 const std::string rt = freshTmp();
                 indent(out, ind);
                 out << cType(m_curReturnType) << " " << rt << " = " << v << ";\n";
+                if (m_curFnIdx != std::numeric_limits<uint32_t>::max()) {
+                    emitFnEnsures(m_curFnIdx, valNode, rt, true, out, ind);
+                }
                 emitCleanupsRange(out, 0, ind, /*isErrorExit=*/false);
                 indent(out, ind);
                 out << "return " << rt << ";\n";
@@ -6623,6 +6802,9 @@ private:
                         return {};
                     }
                     emitDiscardValue(out, v, m_sema.nodeTypes[valNode], ind);
+                }
+                if (m_curFnIdx != std::numeric_limits<uint32_t>::max()) {
+                    emitFnEnsures(m_curFnIdx, kInvalidNode, "", false, out, ind);
                 }
                 emitCleanupsRange(out, 0, ind, /*isErrorExit=*/false);
                 indent(out, ind);
@@ -6697,12 +6879,34 @@ private:
         if (iter != kInvalidNode && m_ast.kinds[iter] == NodeKind::RangeExpr) {
             const TypeId elemTy = m_sema.nodeTypes[iter];
             const bool inclusive = (m_ast.flags[iter] & kFlagInclusive) != 0;
-            const std::string lo = emitExpr(m_ast.a[iter], out, ind);
-            if (m_sema.nodeTypes[m_ast.a[iter]] == kNeverType || lo.empty()) {
+            const NodeId loNode = m_ast.a[iter];
+            const NodeId hiNode = m_ast.b[iter];
+            const bool hasClosures = !m_sema.lambdas.empty();
+            const uint32_t forIndLid = (pat != kInvalidNode && m_sema.nodeTargetKinds[pat] == TargetKind::Local)
+                ? m_sema.nodeTargets[pat]
+                : 0U;
+            const IntRange forStartR = (forIndLid != 0 && RangeDetail::isSideEffectFreeExpr(m_ast, m_sema, loNode))
+                ? RangeDetail::evalExprRange(m_range, m_ast, m_sema, m_strings, loNode)
+                : IntRange{};
+            const bool forStartMut =
+                (loNode != kInvalidNode && m_ast.kinds[loNode] == NodeKind::IdentExpr
+                 && m_sema.nodeTargetKinds[loNode] == TargetKind::Local
+                 && (RangeDetail::isLocalMutatedInExpr(m_ast, m_sema, hiNode, m_sema.nodeTargets[loNode], hasClosures)
+                     || RangeDetail::isLocalMutatedInBlock(m_ast, m_sema, body, m_sema.nodeTargets[loNode],
+                                                           hasClosures)));
+            const bool forEndMut =
+                (hiNode != kInvalidNode && m_ast.kinds[hiNode] == NodeKind::IdentExpr
+                 && m_sema.nodeTargetKinds[hiNode] == TargetKind::Local
+                 && RangeDetail::isLocalMutatedInBlock(m_ast, m_sema, body, m_sema.nodeTargets[hiNode], hasClosures));
+            const std::string lo = emitExpr(loNode, out, ind);
+            if (m_sema.nodeTypes[loNode] == kNeverType || lo.empty()) {
                 return;
             }
-            const std::string hi = emitExpr(m_ast.b[iter], out, ind);
-            if (m_sema.nodeTypes[m_ast.b[iter]] == kNeverType || hi.empty() || elemTy == kNeverType) {
+            const IntRange forEndR = (forIndLid != 0 && RangeDetail::isSideEffectFreeExpr(m_ast, m_sema, hiNode))
+                ? RangeDetail::evalExprRange(m_range, m_ast, m_sema, m_strings, hiNode)
+                : IntRange{};
+            const std::string hi = emitExpr(hiNode, out, ind);
+            if (m_sema.nodeTypes[hiNode] == kNeverType || hi.empty() || elemTy == kNeverType) {
                 indent(out, ind);
                 out << "(void)(" << lo << ");\n";
                 return;
@@ -6718,10 +6922,18 @@ private:
             out << "for (" << cType(elemTy) << " " << iv << " = " << lo << "; " << iv << (inclusive ? " <= " : " < ")
                 << hiTmp << "; ) {\n";
 
+            RangeState savedRange = m_range.cloneCompact();
+            RangeDetail::invalidateMutatedInBlock(m_range, m_ast, m_sema, body, hasClosures);
+            if (forIndLid != 0) {
+                RangeDetail::recordForRangeFacts(m_range, m_ast, m_sema, forIndLid, loNode, hiNode, inclusive,
+                                                 forStartR, forEndR, forStartMut, forEndMut);
+            }
             m_scopes.emplace_back();
             m_loops.push_back(LoopTarget{kInvalidSym, brk, cont, m_scopes.size() - 1, false, false});
             emitBindPattern(pat, iv, elemTy, out, ind + 2);
             (void)emitBlock(body, false, out, ind + 2);
+            m_range = std::move(savedRange);
+            RangeDetail::invalidateMutatedInBlock(m_range, m_ast, m_sema, body, hasClosures);
             const bool usedBrk = m_loops.back().usedBreak;
             const bool usedCont = m_loops.back().usedContinue;
             m_loops.pop_back();
@@ -6842,6 +7054,9 @@ private:
                 out << "if (!" << aliveExpr << ") { ++" << iv << "; continue; }\n";
             }
 
+            const bool hasClosures = !m_sema.lambdas.empty();
+            RangeState savedRange = m_range.cloneCompact();
+            RangeDetail::invalidateMutatedInBlock(m_range, m_ast, m_sema, body, hasClosures);
             m_scopes.emplace_back();
             m_loops.push_back(LoopTarget{kInvalidSym, brk, cont, m_scopes.size() - 1, false, false});
             if (isInoutFor) {
@@ -6856,6 +7071,8 @@ private:
                 emitBindPattern(pat, elemValExpr, elemTy, out, ind + 2);
             }
             (void)emitBlock(body, false, out, ind + 2);
+            m_range = std::move(savedRange);
+            RangeDetail::invalidateMutatedInBlock(m_range, m_ast, m_sema, body, hasClosures);
             const bool usedBrk = m_loops.back().usedBreak;
             const bool usedCont = m_loops.back().usedContinue;
             m_loops.pop_back();
@@ -7487,6 +7704,8 @@ private:
                 && static_cast<TokenKind>(m_ast.c[inner]) == TokenKind::IntLit && m_sema.types.isSignedInt(ty)) {
                 return emitSignedNegIntLiteral(m_strings.view(m_ast.names[inner]), ty);
             }
+            const bool noOvf = (op == TokenKind::Minus)
+                && RangeDetail::isNegOverflowFree(m_range, m_ast, m_sema, m_strings, inner, ty);
             const std::string v = emitExpr(inner, out, ind);
             if (m_sema.nodeTypes[inner] == kNeverType) {
                 return {};
@@ -7508,6 +7727,9 @@ private:
                     return cType(ty) + "_neg(" + v + ")";
                 }
                 if (m_sema.types.isSignedInt(ty)) {
+                    if (noOvf) {
+                        return "((" + cType(ty) + ")(-(" + v + ")))";
+                    }
                     return std::string("stria_neg_") + typeShortTag(m_sema.types.kindOf(ty)) + "(" + v + ")";
                 }
                 return "(-" + v + ")";
@@ -7555,7 +7777,9 @@ private:
             indent(out, ind + 1);
             out << resultCType(m_curReturnType, m_curErrorType) << " " << outRes << "; " << outRes << ".is_err = true; "
                 << outRes << ".u.err = " << dstErr << ";\n";
+            RangeState savedTryRange = m_range.cloneCompact();
             emitCleanupsRange(out, 0, ind + 1, /*isErrorExit=*/true);
+            m_range = std::move(savedTryRange);
             indent(out, ind + 1);
             out << "return " << outRes << ";\n";
             indent(out, ind);
@@ -7620,6 +7844,7 @@ private:
                 indent(out, ind + 1);
                 out << "(void)" << localCName(ci.traceLocalId) << ";\n";
             }
+            RangeState savedCatchRange = m_range.cloneCompact();
             const std::string hv = emitMoveOrExpr(handler, out, ind + 1);
             if (m_sema.nodeTypes[handler] != kNeverType) {
                 if (hasVal && !hv.empty()) {
@@ -7631,9 +7856,17 @@ private:
             m_scopes.pop_back();
             indent(out, ind);
             out << "}\n";
+            m_range = std::move(savedCatchRange);
+            const bool hasClosuresCatch = !m_sema.lambdas.empty();
+            if (m_ast.kinds[handler] == NodeKind::Block) {
+                RangeDetail::invalidateMutatedInBlock(m_range, m_ast, m_sema, handler, hasClosuresCatch);
+            } else {
+                RangeDetail::invalidateMutatedInExpr(m_range, m_ast, m_sema, handler, hasClosuresCatch);
+            }
             return hasVal ? outVal : "((stria_unit){0})";
         }
         case NodeKind::CoalesceExpr: {
+            const NodeId fbNode = m_ast.b[id];
             const std::string optVal = emitMoveOrExpr(m_ast.a[id], out, ind);
             if (m_sema.nodeTypes[m_ast.a[id]] == kNeverType) {
                 return {};
@@ -7651,23 +7884,30 @@ private:
             out << resTmp << " = " << optTmp << ".value;\n";
             indent(out, ind);
             out << "} else {\n";
-            const std::string fb = emitMoveOrExpr(m_ast.b[id], out, ind + 1);
-            if (m_sema.nodeTypes[m_ast.b[id]] != kNeverType) {
+            RangeState savedCoRange = m_range.cloneCompact();
+            const std::string fb = emitMoveOrExpr(fbNode, out, ind + 1);
+            if (m_sema.nodeTypes[fbNode] != kNeverType) {
                 indent(out, ind + 1);
                 out << resTmp << " = " << fb << ";\n";
             }
             indent(out, ind);
             out << "}\n";
+            m_range = std::move(savedCoRange);
+            RangeDetail::invalidateMutatedInExpr(m_range, m_ast, m_sema, fbNode, !m_sema.lambdas.empty());
             return resTmp;
         }
         case NodeKind::Block:
             return emitBlock(id, ty != kUnitType && ty != kNeverType, out, ind);
         case NodeKind::IfExpr: {
-            const std::string cond = emitExpr(m_ast.a[id], out, ind);
-            if (m_sema.nodeTypes[m_ast.a[id]] == kNeverType) {
+            const NodeId condNode = m_ast.a[id];
+            const NodeId thenNode = m_ast.b[id];
+            const NodeId elseNode = m_ast.c[id];
+            const bool hasClosures = !m_sema.lambdas.empty();
+            const std::string cond = emitExpr(condNode, out, ind);
+            if (m_sema.nodeTypes[condNode] == kNeverType) {
                 return {};
             }
-            const bool hasValue = (ty != kUnitType && ty != kNeverType && m_ast.c[id] != kInvalidNode);
+            const bool hasValue = (ty != kUnitType && ty != kNeverType && elseNode != kInvalidNode);
             std::string resTmp;
             if (hasValue) {
                 resTmp = freshTmp();
@@ -7679,27 +7919,60 @@ private:
             out << "bool " << condTmp << " = " << cond << ";\n";
             indent(out, ind);
             out << "if (" << condTmp << ") {\n";
-            const std::string tv = emitBlock(m_ast.b[id], hasValue, out, ind + 1);
-            const bool thenProduces = (m_sema.nodeTypes[m_ast.b[id]] != kNeverType && !tv.empty());
+            RangeState savedRange = m_range.cloneCompact();
+            RangeDetail::recordCondFacts(m_range, m_ast, m_sema, m_strings, condNode, false);
+            RangeDetail::invalidateMutatedInExpr(m_range, m_ast, m_sema, condNode, hasClosures);
+            const std::string tv = emitBlock(thenNode, hasValue, out, ind + 1);
+            const bool thenProduces = (m_sema.nodeTypes[thenNode] != kNeverType && !tv.empty());
             if (hasValue && thenProduces) {
                 indent(out, ind + 1);
                 out << resTmp << " = " << tv << ";\n";
             }
-            bool elseProduces = (m_ast.c[id] == kInvalidNode);
-            if (m_ast.c[id] != kInvalidNode) {
+            m_range = savedRange.cloneCompact();
+            bool elseProduces = (elseNode == kInvalidNode);
+            if (elseNode != kInvalidNode) {
                 indent(out, ind);
                 out << "} else {\n";
-                const NodeId en = m_ast.c[id];
-                const std::string ev = (m_ast.kinds[en] == NodeKind::Block) ? emitBlock(en, hasValue, out, ind + 1)
-                                                                            : emitMoveOrExpr(en, out, ind + 1);
-                elseProduces = (m_sema.nodeTypes[en] != kNeverType && !ev.empty());
+                RangeDetail::recordCondFacts(m_range, m_ast, m_sema, m_strings, condNode, true);
+                RangeDetail::invalidateMutatedInExpr(m_range, m_ast, m_sema, condNode, hasClosures);
+                const std::string ev = (m_ast.kinds[elseNode] == NodeKind::Block)
+                    ? emitBlock(elseNode, hasValue, out, ind + 1)
+                    : emitMoveOrExpr(elseNode, out, ind + 1);
+                elseProduces = (m_sema.nodeTypes[elseNode] != kNeverType && !ev.empty());
                 if (hasValue && elseProduces) {
                     indent(out, ind + 1);
                     out << resTmp << " = " << ev << ";\n";
                 }
+                m_range = savedRange.cloneCompact();
             }
             indent(out, ind);
             out << "}\n";
+            const bool thenDiv = RangeDetail::isBlockDiverging(m_ast, m_sema, thenNode);
+            const bool elseDiv = (elseNode != kInvalidNode) && RangeDetail::isBlockDiverging(m_ast, m_sema, elseNode);
+            if (thenDiv && !elseDiv) {
+                RangeDetail::recordCondFacts(m_range, m_ast, m_sema, m_strings, condNode, true);
+                RangeDetail::invalidateMutatedInExpr(m_range, m_ast, m_sema, condNode, hasClosures);
+                if (elseNode != kInvalidNode) {
+                    if (m_ast.kinds[elseNode] == NodeKind::Block) {
+                        RangeDetail::invalidateMutatedInBlock(m_range, m_ast, m_sema, elseNode, hasClosures);
+                    } else {
+                        RangeDetail::invalidateMutatedInExpr(m_range, m_ast, m_sema, elseNode, hasClosures);
+                    }
+                }
+            } else if (elseDiv && !thenDiv) {
+                RangeDetail::recordCondFacts(m_range, m_ast, m_sema, m_strings, condNode, false);
+                RangeDetail::invalidateMutatedInExpr(m_range, m_ast, m_sema, condNode, hasClosures);
+                RangeDetail::invalidateMutatedInBlock(m_range, m_ast, m_sema, thenNode, hasClosures);
+            } else {
+                RangeDetail::invalidateMutatedInBlock(m_range, m_ast, m_sema, thenNode, hasClosures);
+                if (elseNode != kInvalidNode) {
+                    if (m_ast.kinds[elseNode] == NodeKind::Block) {
+                        RangeDetail::invalidateMutatedInBlock(m_range, m_ast, m_sema, elseNode, hasClosures);
+                    } else {
+                        RangeDetail::invalidateMutatedInExpr(m_range, m_ast, m_sema, elseNode, hasClosures);
+                    }
+                }
+            }
             if (!thenProduces && !elseProduces) {
                 return {};
             }
@@ -7709,8 +7982,13 @@ private:
             const std::string brk = freshLabel("brk");
             const std::string cont = freshLabel("cont");
             std::ostringstream loopBody;
+            const bool hasClosures = !m_sema.lambdas.empty();
+            RangeState savedRange = m_range.cloneCompact();
+            RangeDetail::invalidateMutatedInBlock(m_range, m_ast, m_sema, m_ast.a[id], hasClosures);
             m_loops.push_back(LoopTarget{m_ast.names[id], brk, cont, m_scopes.size(), false, false});
             (void)emitBlock(m_ast.a[id], false, loopBody, ind + 1);
+            m_range = std::move(savedRange);
+            RangeDetail::invalidateMutatedInBlock(m_range, m_ast, m_sema, m_ast.a[id], hasClosures);
             const bool usedBrk = m_loops.back().usedBreak;
             const bool usedCont = m_loops.back().usedContinue;
             m_loops.pop_back();
@@ -8352,8 +8630,11 @@ private:
             }
             return "(" + sTmp + ".data[stria_bounds_check(" + idx + ", " + sTmp + ".len)])";
         }
-        case NodeKind::CallExpr:
-            return emitCallExpr(id, out, ind);
+        case NodeKind::CallExpr: {
+            const std::string rv = emitCallExpr(id, out, ind);
+            RangeDetail::invalidateMutatedInExpr(m_range, m_ast, m_sema, id, !m_sema.lambdas.empty());
+            return rv;
+        }
         case NodeKind::LambdaExpr: {
             const uint32_t lamIdx = m_sema.nodeTargets[id];
             const auto& lam = m_sema.lambdas[lamIdx];
@@ -8564,6 +8845,7 @@ private:
         const TypeId ty = m_sema.nodeTypes[id];
 
         if (op == TokenKind::KwAnd || op == TokenKind::KwOr) {
+            const bool hasClosures = !m_sema.lambdas.empty();
             const std::string lv = emitExpr(lhs, out, ind);
             if (lt == kNeverType) {
                 return {};
@@ -8573,7 +8855,12 @@ private:
             out << "bool " << res << " = " << lv << ";\n";
             indent(out, ind);
             out << "if (" << (op == TokenKind::KwAnd ? res : "!" + res) << ") {\n";
+            RangeState savedRange = m_range.cloneCompact();
+            RangeDetail::recordCondFacts(m_range, m_ast, m_sema, m_strings, lhs, op == TokenKind::KwOr);
+            RangeDetail::invalidateMutatedInExpr(m_range, m_ast, m_sema, lhs, hasClosures);
             const std::string rv = emitExpr(rhs, out, ind + 1);
+            m_range = std::move(savedRange);
+            RangeDetail::invalidateMutatedInExpr(m_range, m_ast, m_sema, rhs, hasClosures);
             if (rt != kNeverType) {
                 indent(out, ind + 1);
                 out << res << " = " << rv << ";\n";
@@ -8582,6 +8869,10 @@ private:
             out << "}\n";
             return res;
         }
+
+        const bool noOvf = RangeDetail::isBinopOverflowFree(m_range, m_ast, m_sema, m_strings, lhs, rhs, op, lt);
+        const bool divSafe = (op == TokenKind::Slash || op == TokenKind::Percent)
+            && RangeDetail::isDivRemSafe(m_range, m_ast, m_sema, m_strings, lhs, rhs, lt);
 
         std::string lv = emitExpr(lhs, out, ind);
         if (lt == kNeverType) {
@@ -8741,14 +9032,29 @@ private:
         if (m_sema.types.isInt(lt)) {
             switch (op) {
             case TokenKind::Plus:
+                if (noOvf) {
+                    return "((" + cType(lt) + ")((" + lv + ") + (" + rv + ")))";
+                }
                 return std::string("stria_add_") + tag + "(" + lv + ", " + rv + ")";
             case TokenKind::Minus:
+                if (noOvf) {
+                    return "((" + cType(lt) + ")((" + lv + ") - (" + rv + ")))";
+                }
                 return std::string("stria_sub_") + tag + "(" + lv + ", " + rv + ")";
             case TokenKind::Star:
+                if (noOvf) {
+                    return "((" + cType(lt) + ")((" + lv + ") * (" + rv + ")))";
+                }
                 return std::string("stria_mul_") + tag + "(" + lv + ", " + rv + ")";
             case TokenKind::Slash:
+                if (divSafe) {
+                    return "((" + cType(lt) + ")((" + lv + ") / (" + rv + ")))";
+                }
                 return std::string("stria_div_") + tag + "(" + lv + ", " + rv + ")";
             case TokenKind::Percent:
+                if (divSafe) {
+                    return "((" + cType(lt) + ")((" + lv + ") % (" + rv + ")))";
+                }
                 return std::string("stria_mod_") + tag + "(" + lv + ", " + rv + ")";
             case TokenKind::PlusPercent:
                 return std::string("stria_wadd_") + tag + "(" + lv + ", " + rv + ")";
@@ -8933,6 +9239,8 @@ private:
             }
             indent(out, ind);
             out << "stria_assert(" << cond << ");\n";
+            RangeDetail::recordCondFacts(m_range, m_ast, m_sema, m_strings, argExpr, false);
+            RangeDetail::invalidateMutatedInExpr(m_range, m_ast, m_sema, argExpr, !m_sema.lambdas.empty());
             return "((stria_unit){0})";
         }
         if (tk == TargetKind::BuiltinPrintln || tk == TargetKind::BuiltinPrint) {
@@ -11701,9 +12009,12 @@ private:
         const std::string endLbl = freshLabel("mend");
         bool usedEnd = false;
 
+        const bool hasClosures = !m_sema.lambdas.empty();
+        RangeState savedRange = m_range.cloneCompact();
         const uint32_t s = m_ast.a[id];
         const uint32_t c = m_ast.b[id];
         for (uint32_t i = 0; i < c; ++i) {
+            m_range = savedRange.cloneCompact();
             const NodeId arm = listItem(s, i);
             const NodeId pat = m_ast.a[arm];
             const NodeId guard = m_ast.b[arm];
@@ -11762,10 +12073,13 @@ private:
                     out << "bool " << guardTmp << " = " << gv << ";\n";
                     indent(out, ind + 2);
                     out << "if (" << guardTmp << ") {\n";
+                    RangeDetail::recordCondFacts(m_range, m_ast, m_sema, m_strings, guard, false);
+                    RangeDetail::invalidateMutatedInExpr(m_range, m_ast, m_sema, guard, hasClosures);
                     emitArmCommitAndBody(ind + 3);
                     indent(out, ind + 2);
                     out << "}\n";
                 }
+                RangeDetail::invalidateMutatedInExpr(savedRange, m_ast, m_sema, guard, hasClosures);
             } else {
                 emitArmCommitAndBody(ind + 2);
             }
@@ -11775,6 +12089,8 @@ private:
             out << "}\n";
         }
         m_scopes.pop_back();
+        m_range = std::move(savedRange);
+        RangeDetail::invalidateMutatedInExpr(m_range, m_ast, m_sema, id, hasClosures);
         indent(out, ind);
         out << "stria_trap(\"non-exhaustive match at runtime\");\n";
         if (usedEnd) {

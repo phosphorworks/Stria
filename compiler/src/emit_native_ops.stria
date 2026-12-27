@@ -26,6 +26,8 @@ pub fn emit_scalar_gp_binop_regs(
     is_signed: bool,
     bits: u32,
     res_ty: u32,
+    no_ovf: bool,
+    div_safe: bool,
     sp: source.Span,
     inout diags: diag.DiagBag,
 ) -> bool needs Alloc {
@@ -150,23 +152,45 @@ pub fn emit_scalar_gp_binop_regs(
         return true
     }
 
-    // Checked trapping +, -, *.
+    // Checked trapping +, -, * (eliding overflow trap when statically proven non-overflowing).
     if (op == token.TOK_PLUS) or (op == token.TOK_MINUS) {
         if bits == 64u32 {
             if op == token.TOK_PLUS { x86_64.add_rr64(inout em.cb, x86_64.RAX, rhs_reg) } else { x86_64.sub_rr64(inout em.cb, x86_64.RAX, rhs_reg) }
-            emit_native_model.emit_jcc_cold_overflow(inout em, if is_signed { x86_64.CC_O } else { x86_64.CC_B })
+            if !no_ovf {
+                emit_native_model.emit_jcc_cold_overflow(inout em, if is_signed { x86_64.CC_O } else { x86_64.CC_B })
+            }
         } else if bits == 32u32 {
             if op == token.TOK_PLUS { x86_64.add_rr32(inout em.cb, x86_64.RAX, rhs_reg) } else { x86_64.sub_rr32(inout em.cb, x86_64.RAX, rhs_reg) }
-            emit_native_model.emit_jcc_cold_overflow(inout em, if is_signed { x86_64.CC_O } else { x86_64.CC_B })
+            if !no_ovf {
+                emit_native_model.emit_jcc_cold_overflow(inout em, if is_signed { x86_64.CC_O } else { x86_64.CC_B })
+            }
             emit_native_model.emit_normalize_int_rax_from32(inout em, sr.types, res_ty)
         } else {
             if op == token.TOK_PLUS { x86_64.add_rr64(inout em.cb, x86_64.RAX, rhs_reg) } else { x86_64.sub_rr64(inout em.cb, x86_64.RAX, rhs_reg) }
-            if is_signed { emit_native_model.emit_checked_signed_range(inout em, bits) } else { emit_native_model.emit_checked_unsigned_range(inout em, bits) }
+            if no_ovf {
+                emit_native_model.emit_normalize_int_rax(inout em, sr.types, res_ty)
+            } else if is_signed {
+                emit_native_model.emit_checked_signed_range(inout em, bits)
+            } else {
+                emit_native_model.emit_checked_unsigned_range(inout em, bits)
+            }
         }
         return true
     }
 
     if op == token.TOK_STAR {
+        if no_ovf {
+            if bits == 64u32 {
+                x86_64.imul_rr64(inout em.cb, x86_64.RAX, rhs_reg)
+            } else if bits == 32u32 {
+                x86_64.imul_rr32(inout em.cb, x86_64.RAX, rhs_reg)
+                emit_native_model.emit_normalize_int_rax_from32(inout em, sr.types, res_ty)
+            } else {
+                x86_64.imul_rr64(inout em.cb, x86_64.RAX, rhs_reg)
+                emit_native_model.emit_normalize_int_rax(inout em, sr.types, res_ty)
+            }
+            return true
+        }
         if is_signed {
             if bits == 64u32 {
                 x86_64.imul_rr64(inout em.cb, x86_64.RAX, rhs_reg)
@@ -194,8 +218,32 @@ pub fn emit_scalar_gp_binop_regs(
         return true
     }
 
-    // Checked trapping / and % via compact shared runtime stubs (preserving R8..R11, RDI, RSI, XMM4..XMM15).
+    // Checked trapping / and % (inline unchecked div/idiv when statically proven trap-free).
     if (op == token.TOK_SLASH) or (op == token.TOK_PERCENT) {
+        if div_safe {
+            if is_signed {
+                x86_64.cqo(inout em.cb)
+                x86_64.idiv_r64(inout em.cb, x86_64.RCX)
+                if op == token.TOK_PERCENT {
+                    x86_64.mov_rr64(inout em.cb, x86_64.RAX, x86_64.RDX)
+                }
+                if bits == 32u32 {
+                    x86_64.movsx_r64_r32(inout em.cb, x86_64.RAX, x86_64.RAX)
+                } else if bits < 32u32 {
+                    emit_native_model.emit_normalize_int_rax(inout em, sr.types, res_ty)
+                }
+            } else {
+                x86_64.xor_rr32(inout em.cb, x86_64.RDX, x86_64.RDX)
+                x86_64.div_r64(inout em.cb, x86_64.RCX)
+                if op == token.TOK_PERCENT {
+                    x86_64.mov_rr64(inout em.cb, x86_64.RAX, x86_64.RDX)
+                }
+                if bits != 64u32 {
+                    emit_native_model.emit_normalize_int_rax(inout em, sr.types, res_ty)
+                }
+            }
+            return true
+        }
         if is_signed and (bits == 64u32) {
             x86_64.call_label(inout em.cb, if op == token.TOK_SLASH { rt.idiv64 } else { rt.irem64 })
             return true
@@ -241,6 +289,7 @@ pub fn emit_scalar_unary_op(
     in sr: sema.SemaResult,
     op: u8,
     ty: u32,
+    no_ovf: bool,
     sp: source.Span,
     inout diags: diag.DiagBag,
 ) -> bool needs Alloc {
@@ -273,14 +322,22 @@ pub fn emit_scalar_unary_op(
         let bits = emit_native_model.int_bit_width(sr.types, ty)
         if bits == 64u32 {
             x86_64.neg_r64(inout em.cb, x86_64.RAX)
-            emit_native_model.emit_jcc_cold_overflow(inout em, x86_64.CC_O)
+            if !no_ovf {
+                emit_native_model.emit_jcc_cold_overflow(inout em, x86_64.CC_O)
+            }
         } else if bits == 32u32 {
             x86_64.neg_r32(inout em.cb, x86_64.RAX)
-            emit_native_model.emit_jcc_cold_overflow(inout em, x86_64.CC_O)
+            if !no_ovf {
+                emit_native_model.emit_jcc_cold_overflow(inout em, x86_64.CC_O)
+            }
             x86_64.movsx_r64_r32(inout em.cb, x86_64.RAX, x86_64.RAX)
         } else {
             x86_64.neg_r64(inout em.cb, x86_64.RAX)
-            emit_native_model.emit_checked_signed_range(inout em, bits)
+            if no_ovf {
+                emit_native_model.emit_normalize_int_rax(inout em, sr.types, ty)
+            } else {
+                emit_native_model.emit_checked_signed_range(inout em, bits)
+            }
         }
         return true
     }

@@ -383,6 +383,9 @@ struct FnDeclInfo
     bool isKernel = false;
     uint32_t kernelIdx = 0;
     bool isTailCall = false;
+    std::vector<NodeId> requiresExprs;
+    std::vector<NodeId> ensuresExprs;
+    uint32_t ensuresResultLocalId = 0;
     std::string externSymbol;
     std::string externLinkLib;
 };

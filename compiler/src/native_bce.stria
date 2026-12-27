@@ -1,17 +1,32 @@
 // SPDX-FileCopyrightText: 2026 Phosphor Works Team
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// Fail-closed window and slice-length bounds-check elimination (BCE) fact tracker.
+// Fail-closed window, slice-length, and integer range-value fact tracker shared by native and C11 backends.
 
 module native_bce
 
-// Represents a mathematically proven non-overflowing bound:
+import ast
+import captures
+import intern
+import sema
+import token
+import types
+
+// Represents a mathematically proven non-overflowing bound or local relation:
 //   kind == 0 (BCE_WINDOW):    idx_lid + window_k <= len(slice_lid)
 //   kind == 1 (BCE_EXACT_LEN): len(slice_lid) == idx_lid
 //   kind == 2 (BCE_GE_LOCAL):  idx_lid >= slice_lid (unsigned)
+//   kind == 3 (BCE_LT_LOCAL):  idx_lid < slice_lid  (window_k != 0 => signed)
+//   kind == 4 (BCE_LE_LOCAL):  idx_lid <= slice_lid (window_k != 0 => signed)
+//   kind == 5 (BCE_EQ_LOCAL):  idx_lid == slice_lid
+//   kind == 6 (BCE_NE_LOCAL):  idx_lid != slice_lid
 pub const BCE_WINDOW: u8 = 0u8
 pub const BCE_EXACT_LEN: u8 = 1u8
 pub const BCE_GE_LOCAL: u8 = 2u8
+pub const BCE_LT_LOCAL: u8 = 3u8
+pub const BCE_LE_LOCAL: u8 = 4u8
+pub const BCE_EQ_LOCAL: u8 = 5u8
+pub const BCE_NE_LOCAL: u8 = 6u8
 
 @flat
 pub struct BceFact {
@@ -21,12 +36,43 @@ pub struct BceFact {
     kind: u8,
 }
 
+@flat
+pub struct RangeFact {
+    lid: u32,
+    is_signed: bool,
+    non_zero: bool,
+    not_neg_one: bool,
+    lo_s: i64,
+    hi_s: i64,
+    lo_u: u64,
+    hi_u: u64,
+}
+
+@flat
+pub struct IntRange {
+    valid: bool,
+    is_signed: bool,
+    bits: u32,
+    non_zero: bool,
+    not_neg_one: bool,
+    lo_s: i64,
+    hi_s: i64,
+    lo_u: u64,
+    hi_u: u64,
+}
+
 pub struct BceState {
     facts: Vec[BceFact],
     len_alias_var: Vec[u32],   // immutable local holding Slice.len(slice_lid)
     len_alias_slice: Vec[u32], // corresponding slice_lid
     min_len_slice: Vec[u32],   // slice_lid known to satisfy len(slice_lid) >= min_len_val
     min_len_val: Vec[u64],
+    range_facts: Vec[RangeFact],
+    portable_ptr_width: bool,
+}
+
+pub struct BceMark {
+    saved: BceState,
 }
 
 pub fn new_bce_state() -> BceState needs Alloc {
@@ -36,7 +82,15 @@ pub fn new_bce_state() -> BceState needs Alloc {
         len_alias_slice: Vec.[u32].with_capacity(8usize),
         min_len_slice: Vec.[u32].with_capacity(8usize),
         min_len_val: Vec.[u64].with_capacity(8usize),
+        range_facts: Vec.[RangeFact].with_capacity(16usize),
+        portable_ptr_width: false,
     }
+}
+
+pub fn new_portable_bce_state() -> BceState needs Alloc {
+    var st = new_bce_state()
+    st.portable_ptr_width = true
+    st
 }
 
 pub fn bce_clear(inout st: BceState) {
@@ -45,57 +99,82 @@ pub fn bce_clear(inout st: BceState) {
     Vec.clear(inout st.len_alias_slice)
     Vec.clear(inout st.min_len_slice)
     Vec.clear(inout st.min_len_val)
+    Vec.clear(inout st.range_facts)
 }
 
 pub fn bce_clone(in st: BceState) -> BceState needs Alloc {
     var out = new_bce_state()
-    Vec.extend_from_slice(inout out.facts, Vec.as_slice(st.facts))
-    Vec.extend_from_slice(inout out.len_alias_var, Vec.as_slice(st.len_alias_var))
-    Vec.extend_from_slice(inout out.len_alias_slice, Vec.as_slice(st.len_alias_slice))
-    Vec.extend_from_slice(inout out.min_len_slice, Vec.as_slice(st.min_len_slice))
-    Vec.extend_from_slice(inout out.min_len_val, Vec.as_slice(st.min_len_val))
+    out.portable_ptr_width = st.portable_ptr_width
+    let fn_n = Vec.len(st.facts)
+    for i in 0usize..fn_n {
+        let f = st.facts[i]
+        if (f.idx_lid != 0u32) or (f.slice_lid != 0u32) {
+            Vec.push(inout out.facts, f)
+        }
+    }
+    let an = Vec.len(st.len_alias_var)
+    for i in 0usize..an {
+        if st.len_alias_var[i] != 0u32 {
+            Vec.push(inout out.len_alias_var, st.len_alias_var[i])
+            Vec.push(inout out.len_alias_slice, st.len_alias_slice[i])
+        }
+    }
+    let mn = Vec.len(st.min_len_slice)
+    for i in 0usize..mn {
+        if st.min_len_slice[i] != 0u32 {
+            Vec.push(inout out.min_len_slice, st.min_len_slice[i])
+            Vec.push(inout out.min_len_val, st.min_len_val[i])
+        }
+    }
+    let rn = Vec.len(st.range_facts)
+    for i in 0usize..rn {
+        let rf = st.range_facts[i]
+        if rf.lid != 0u32 {
+            Vec.push(inout out.range_facts, rf)
+        }
+    }
     out
 }
 
 pub fn bce_copy_from(inout dst: BceState, in src: BceState) needs Alloc {
     bce_clear(inout dst)
-    Vec.extend_from_slice(inout dst.facts, Vec.as_slice(src.facts))
-    Vec.extend_from_slice(inout dst.len_alias_var, Vec.as_slice(src.len_alias_var))
-    Vec.extend_from_slice(inout dst.len_alias_slice, Vec.as_slice(src.len_alias_slice))
-    Vec.extend_from_slice(inout dst.min_len_slice, Vec.as_slice(src.min_len_slice))
-    Vec.extend_from_slice(inout dst.min_len_val, Vec.as_slice(src.min_len_val))
-}
-
-@flat
-pub struct BceMark {
-    facts_len: usize,
-    alias_len: usize,
-    min_len: usize,
-}
-
-pub fn bce_mark(in st: BceState) -> BceMark {
-    BceMark.{
-        facts_len: Vec.len(st.facts),
-        alias_len: Vec.len(st.len_alias_var),
-        min_len: Vec.len(st.min_len_slice),
+    dst.portable_ptr_width = src.portable_ptr_width
+    let fn_n = Vec.len(src.facts)
+    for i in 0usize..fn_n {
+        let f = src.facts[i]
+        if (f.idx_lid != 0u32) or (f.slice_lid != 0u32) {
+            Vec.push(inout dst.facts, f)
+        }
+    }
+    let an = Vec.len(src.len_alias_var)
+    for i in 0usize..an {
+        if src.len_alias_var[i] != 0u32 {
+            Vec.push(inout dst.len_alias_var, src.len_alias_var[i])
+            Vec.push(inout dst.len_alias_slice, src.len_alias_slice[i])
+        }
+    }
+    let mn = Vec.len(src.min_len_slice)
+    for i in 0usize..mn {
+        if src.min_len_slice[i] != 0u32 {
+            Vec.push(inout dst.min_len_slice, src.min_len_slice[i])
+            Vec.push(inout dst.min_len_val, src.min_len_val[i])
+        }
+    }
+    let rn = Vec.len(src.range_facts)
+    for i in 0usize..rn {
+        let rf = src.range_facts[i]
+        if rf.lid != 0u32 {
+            Vec.push(inout dst.range_facts, rf)
+        }
     }
 }
 
-pub fn bce_restore(inout st: BceState, m: BceMark) {
-    loop {
-        if Vec.len(st.facts) <= m.facts_len { break }
-        let _ = Vec.pop(inout st.facts)
-    }
-    loop {
-        if Vec.len(st.len_alias_var) <= m.alias_len { break }
-        let _ = Vec.pop(inout st.len_alias_var)
-        let _ = Vec.pop(inout st.len_alias_slice)
-    }
-    loop {
-        if Vec.len(st.min_len_slice) <= m.min_len { break }
-        let _ = Vec.pop(inout st.min_len_slice)
-        let _ = Vec.pop(inout st.min_len_val)
-    }
+pub fn bce_mark(in st: BceState) -> BceMark needs Alloc {
+    BceMark.{ saved: bce_clone(st) }
+}
+
+pub fn bce_restore(inout st: BceState, in m: BceMark) needs Alloc {
+    bce_copy_from(inout st, m.saved)
 }
 
 pub fn bce_record_len_alias(inout st: BceState, var_lid: u32, slice_lid: u32) needs Alloc {
@@ -105,6 +184,7 @@ pub fn bce_record_len_alias(inout st: BceState, var_lid: u32, slice_lid: u32) ne
 }
 
 pub fn bce_resolve_len_alias(in st: BceState, var_lid: u32) -> u32 {
+    if var_lid == 0u32 { return 0u32 }
     var i = Vec.len(st.len_alias_var)
     loop {
         if i == 0usize { break }
@@ -123,6 +203,7 @@ pub fn bce_record_min_len(inout st: BceState, slice_lid: u32, min_k: u64) needs 
 }
 
 pub fn bce_has_min_len(in st: BceState, slice_lid: u32, need_k: u64) -> bool {
+    if slice_lid == 0u32 { return false }
     let n = Vec.len(st.min_len_slice)
     for i in 0usize..n {
         if (st.min_len_slice[i] == slice_lid) and (st.min_len_val[i] >= need_k) {
@@ -130,6 +211,18 @@ pub fn bce_has_min_len(in st: BceState, slice_lid: u32, need_k: u64) -> bool {
         }
     }
     false
+}
+
+pub fn bce_max_min_len(in st: BceState, slice_lid: u32) -> u64 {
+    if slice_lid == 0u32 { return 0u64 }
+    var best: u64 = 0u64
+    let n = Vec.len(st.min_len_slice)
+    for i in 0usize..n {
+        if (st.min_len_slice[i] == slice_lid) and (st.min_len_val[i] > best) {
+            best = st.min_len_val[i]
+        }
+    }
+    best
 }
 
 pub fn bce_record_window(inout st: BceState, idx_lid: u32, slice_lid: u32, window_k: u64) needs Alloc {
@@ -156,45 +249,117 @@ pub fn bce_record_ge_local(inout st: BceState, lhs_lid: u32, rhs_lid: u32) needs
     )
 }
 
-// Removes all facts and aliases referencing a mutated local (fail-closed soundness).
+pub fn bce_record_lt_local(inout st: BceState, lhs_lid: u32, rhs_lid: u32, is_signed: bool) needs Alloc {
+    if (lhs_lid == 0u32) or (rhs_lid == 0u32) or (lhs_lid == rhs_lid) { return }
+    Vec.push(
+        inout st.facts,
+        BceFact.{ idx_lid: lhs_lid, slice_lid: rhs_lid, window_k: if is_signed { 1u64 } else { 0u64 }, kind: BCE_LT_LOCAL },
+    )
+}
+
+pub fn bce_record_le_local(inout st: BceState, lhs_lid: u32, rhs_lid: u32, is_signed: bool) needs Alloc {
+    if (lhs_lid == 0u32) or (rhs_lid == 0u32) or (lhs_lid == rhs_lid) { return }
+    Vec.push(
+        inout st.facts,
+        BceFact.{ idx_lid: lhs_lid, slice_lid: rhs_lid, window_k: if is_signed { 1u64 } else { 0u64 }, kind: BCE_LE_LOCAL },
+    )
+}
+
+pub fn bce_record_eq_local(inout st: BceState, lhs_lid: u32, rhs_lid: u32) needs Alloc {
+    if (lhs_lid == 0u32) or (rhs_lid == 0u32) or (lhs_lid == rhs_lid) { return }
+    Vec.push(
+        inout st.facts,
+        BceFact.{ idx_lid: lhs_lid, slice_lid: rhs_lid, window_k: 0u64, kind: BCE_EQ_LOCAL },
+    )
+}
+
+pub fn bce_record_ne_local(inout st: BceState, lhs_lid: u32, rhs_lid: u32) needs Alloc {
+    if (lhs_lid == 0u32) or (rhs_lid == 0u32) or (lhs_lid == rhs_lid) { return }
+    Vec.push(
+        inout st.facts,
+        BceFact.{ idx_lid: lhs_lid, slice_lid: rhs_lid, window_k: 0u64, kind: BCE_NE_LOCAL },
+    )
+}
+
+pub fn bce_record_range_s(
+    inout st: BceState,
+    lid: u32,
+    lo_s: i64,
+    hi_s: i64,
+    non_zero: bool,
+    not_neg_one: bool,
+) needs Alloc {
+    if (lid == 0u32) or (lo_s > hi_s) { return }
+    Vec.push(
+        inout st.range_facts,
+        RangeFact.{
+            lid: lid,
+            is_signed: true,
+            non_zero: non_zero or (lo_s > 0i64) or (hi_s < 0i64),
+            not_neg_one: not_neg_one or (lo_s > -1i64) or (hi_s < -1i64),
+            lo_s: lo_s,
+            hi_s: hi_s,
+            lo_u: 0u64,
+            hi_u: 0u64,
+        },
+    )
+}
+
+pub fn bce_record_range_u(inout st: BceState, lid: u32, lo_u: u64, hi_u: u64, non_zero: bool) needs Alloc {
+    if (lid == 0u32) or (lo_u > hi_u) { return }
+    Vec.push(
+        inout st.range_facts,
+        RangeFact.{
+            lid: lid,
+            is_signed: false,
+            non_zero: non_zero or (lo_u > 0u64),
+            not_neg_one: true,
+            lo_s: 0i64,
+            hi_s: 0i64,
+            lo_u: lo_u,
+            hi_u: hi_u,
+        },
+    )
+}
+
+pub fn bce_record_int_range(inout st: BceState, lid: u32, r: IntRange) needs Alloc {
+    if (!r.valid) or (lid == 0u32) { return }
+    if r.is_signed {
+        bce_record_range_s(inout st, lid, r.lo_s, r.hi_s, r.non_zero, r.not_neg_one)
+    } else {
+        bce_record_range_u(inout st, lid, r.lo_u, r.hi_u, r.non_zero)
+    }
+}
+
+// Tombstones all facts and aliases referencing a mutated local (fail-closed and mark/restore safe).
 pub fn bce_invalidate_local(inout st: BceState, lid: u32) {
     if lid == 0u32 { return }
-    var i: usize = 0usize
-    loop {
-        if i >= Vec.len(st.facts) { break }
+    let fn_n = Vec.len(st.facts)
+    for i in 0usize..fn_n {
         let f = st.facts[i]
         if (f.idx_lid == lid) or (f.slice_lid == lid) {
-            let last = Vec.len(st.facts) - 1usize
-            st.facts[i] = st.facts[last]
-            let _ = Vec.pop(inout st.facts)
-        } else {
-            i = i + 1usize
+            st.facts[i].idx_lid = 0u32
+            st.facts[i].slice_lid = 0u32
         }
     }
-    var ai: usize = 0usize
-    loop {
-        if ai >= Vec.len(st.len_alias_var) { break }
+    let an = Vec.len(st.len_alias_var)
+    for ai in 0usize..an {
         if (st.len_alias_var[ai] == lid) or (st.len_alias_slice[ai] == lid) {
-            let last = Vec.len(st.len_alias_var) - 1usize
-            st.len_alias_var[ai] = st.len_alias_var[last]
-            st.len_alias_slice[ai] = st.len_alias_slice[last]
-            let _ = Vec.pop(inout st.len_alias_var)
-            let _ = Vec.pop(inout st.len_alias_slice)
-        } else {
-            ai = ai + 1usize
+            st.len_alias_var[ai] = 0u32
+            st.len_alias_slice[ai] = 0u32
         }
     }
-    var mi: usize = 0usize
-    loop {
-        if mi >= Vec.len(st.min_len_slice) { break }
+    let mn = Vec.len(st.min_len_slice)
+    for mi in 0usize..mn {
         if st.min_len_slice[mi] == lid {
-            let last = Vec.len(st.min_len_slice) - 1usize
-            st.min_len_slice[mi] = st.min_len_slice[last]
-            st.min_len_val[mi] = st.min_len_val[last]
-            let _ = Vec.pop(inout st.min_len_slice)
-            let _ = Vec.pop(inout st.min_len_val)
-        } else {
-            mi = mi + 1usize
+            st.min_len_slice[mi] = 0u32
+            st.min_len_val[mi] = 0u64
+        }
+    }
+    let rn = Vec.len(st.range_facts)
+    for ri in 0usize..rn {
+        if st.range_facts[ri].lid == lid {
+            st.range_facts[ri].lid = 0u32
         }
     }
 }
@@ -238,12 +403,2321 @@ pub fn bce_is_ge_local(in st: BceState, lhs_lid: u32, rhs_lid: u32) -> bool {
     if (lhs_lid == 0u32) or (rhs_lid == 0u32) {
         return false
     }
+    if lhs_lid == rhs_lid {
+        return true
+    }
     let n = Vec.len(st.facts)
     for i in 0usize..n {
         let f = st.facts[i]
         if (f.kind == BCE_GE_LOCAL) and (f.idx_lid == lhs_lid) and (f.slice_lid == rhs_lid) {
             return true
         }
+        if ((f.kind == BCE_LE_LOCAL) or (f.kind == BCE_LT_LOCAL)) and (f.window_k == 0u64) and
+            (f.idx_lid == rhs_lid) and (f.slice_lid == lhs_lid) {
+            return true
+        }
+        if (f.kind == BCE_EQ_LOCAL) and
+            (((f.idx_lid == lhs_lid) and (f.slice_lid == rhs_lid)) or ((f.idx_lid == rhs_lid) and (f.slice_lid == lhs_lid))) {
+            return true
+        }
     }
     false
+}
+
+pub fn bce_is_lt_local(in st: BceState, lhs_lid: u32, rhs_lid: u32, is_signed: bool) -> bool {
+    if (lhs_lid == 0u32) or (rhs_lid == 0u32) or (lhs_lid == rhs_lid) {
+        return false
+    }
+    let want_s: u64 = if is_signed { 1u64 } else { 0u64 }
+    let n = Vec.len(st.facts)
+    for i in 0usize..n {
+        let f = st.facts[i]
+        if (f.kind == BCE_LT_LOCAL) and (f.window_k == want_s) and (f.idx_lid == lhs_lid) and (f.slice_lid == rhs_lid) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn bce_is_le_local(in st: BceState, lhs_lid: u32, rhs_lid: u32, is_signed: bool) -> bool {
+    if (lhs_lid == 0u32) or (rhs_lid == 0u32) {
+        return false
+    }
+    if lhs_lid == rhs_lid {
+        return true
+    }
+    let want_s: u64 = if is_signed { 1u64 } else { 0u64 }
+    let n = Vec.len(st.facts)
+    for i in 0usize..n {
+        let f = st.facts[i]
+        if ((f.kind == BCE_LE_LOCAL) or (f.kind == BCE_LT_LOCAL)) and (f.window_k == want_s) and
+            (f.idx_lid == lhs_lid) and (f.slice_lid == rhs_lid) {
+            return true
+        }
+        if (f.kind == BCE_EQ_LOCAL) and
+            (((f.idx_lid == lhs_lid) and (f.slice_lid == rhs_lid)) or ((f.idx_lid == rhs_lid) and (f.slice_lid == lhs_lid))) {
+            return true
+        }
+        if (!is_signed) and (f.kind == BCE_GE_LOCAL) and (f.idx_lid == rhs_lid) and (f.slice_lid == lhs_lid) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn bce_is_eq_local(in st: BceState, lhs_lid: u32, rhs_lid: u32) -> bool {
+    if (lhs_lid == 0u32) or (rhs_lid == 0u32) {
+        return false
+    }
+    if lhs_lid == rhs_lid {
+        return true
+    }
+    let n = Vec.len(st.facts)
+    for i in 0usize..n {
+        let f = st.facts[i]
+        if (f.kind == BCE_EQ_LOCAL) and
+            (((f.idx_lid == lhs_lid) and (f.slice_lid == rhs_lid)) or ((f.idx_lid == rhs_lid) and (f.slice_lid == lhs_lid))) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn bce_is_ne_local(in st: BceState, lhs_lid: u32, rhs_lid: u32) -> bool {
+    if (lhs_lid == 0u32) or (rhs_lid == 0u32) or (lhs_lid == rhs_lid) {
+        return false
+    }
+    let n = Vec.len(st.facts)
+    for i in 0usize..n {
+        let f = st.facts[i]
+        if (f.kind == BCE_NE_LOCAL) and
+            (((f.idx_lid == lhs_lid) and (f.slice_lid == rhs_lid)) or ((f.idx_lid == rhs_lid) and (f.slice_lid == lhs_lid))) {
+            return true
+        }
+        if (f.kind == BCE_LT_LOCAL) and
+            (((f.idx_lid == lhs_lid) and (f.slice_lid == rhs_lid)) or ((f.idx_lid == rhs_lid) and (f.slice_lid == lhs_lid))) {
+            return true
+        }
+    }
+    false
+}
+
+// ============================================================================
+// Overflow-Safe 64-Bit Interval Arithmetic Helpers
+// ============================================================================
+
+pub fn i64_min_val() -> i64 {
+    bitcast.[i64](0x8000000000000000u64)
+}
+
+pub fn i64_max_val() -> i64 {
+    0x7FFFFFFFFFFFFFFFi64
+}
+
+pub fn type_min_i64(bits: u32) -> i64 {
+    if bits == 8u32 { return -128i64 }
+    if bits == 16u32 { return -32768i64 }
+    if bits == 32u32 { return -2147483648i64 }
+    i64_min_val()
+}
+
+pub fn type_max_i64(bits: u32) -> i64 {
+    if bits == 8u32 { return 127i64 }
+    if bits == 16u32 { return 32767i64 }
+    if bits == 32u32 { return 2147483647i64 }
+    i64_max_val()
+}
+
+pub fn type_max_u64(bits: u32) -> u64 {
+    if bits == 8u32 { return 255u64 }
+    if bits == 16u32 { return 65535u64 }
+    if bits == 32u32 { return 4294967295u64 }
+    0xFFFFFFFFFFFFFFFFu64
+}
+
+pub fn checked_add_i64(a: i64, b: i64) -> (bool, i64) {
+    if b > 0i64 {
+        if a > (i64_max_val() - b) { return (false, 0i64) }
+    } else if b < 0i64 {
+        if a < (i64_min_val() - b) { return (false, 0i64) }
+    }
+    (true, a +% b)
+}
+
+pub fn checked_sub_i64(a: i64, b: i64) -> (bool, i64) {
+    if b > 0i64 {
+        if a < (i64_min_val() + b) { return (false, 0i64) }
+    } else if b < 0i64 {
+        if a > (i64_max_val() + b) { return (false, 0i64) }
+    }
+    (true, a -% b)
+}
+
+pub fn checked_mul_i64(a: i64, b: i64) -> (bool, i64) {
+    if (a == 0i64) or (b == 0i64) { return (true, 0i64) }
+    if a == 1i64 { return (true, b) }
+    if b == 1i64 { return (true, a) }
+    let imin = i64_min_val()
+    if a == -1i64 {
+        if b == imin { return (false, 0i64) }
+        return (true, 0i64 -% b)
+    }
+    if b == -1i64 {
+        if a == imin { return (false, 0i64) }
+        return (true, 0i64 -% a)
+    }
+    if (a == imin) or (b == imin) { return (false, 0i64) }
+    let neg = (a < 0i64) != (b < 0i64)
+    let ua = if a < 0i64 { bitcast.[u64](0i64 -% a) } else { bitcast.[u64](a) }
+    let ub = if b < 0i64 { bitcast.[u64](0i64 -% b) } else { bitcast.[u64](b) }
+    let lim = if neg { 0x8000000000000000u64 } else { 0x7FFFFFFFFFFFFFFFu64 }
+    if ua > (lim / ub) { return (false, 0i64) }
+    let prod = ua *% ub
+    if neg {
+        if prod == 0x8000000000000000u64 { return (true, imin) }
+        return (true, 0i64 -% bitcast.[i64](prod))
+    }
+    (true, bitcast.[i64](prod))
+}
+
+pub fn checked_add_u64(a: u64, b: u64) -> (bool, u64) {
+    if a > (0xFFFFFFFFFFFFFFFFu64 - b) { return (false, 0u64) }
+    (true, a +% b)
+}
+
+pub fn checked_sub_u64(a: u64, b: u64) -> (bool, u64) {
+    if a < b { return (false, 0u64) }
+    (true, a -% b)
+}
+
+pub fn checked_mul_u64(a: u64, b: u64) -> (bool, u64) {
+    if (a == 0u64) or (b == 0u64) { return (true, 0u64) }
+    if a > (0xFFFFFFFFFFFFFFFFu64 / b) { return (false, 0u64) }
+    (true, a *% b)
+}
+
+pub fn int_range_invalid() -> IntRange {
+    IntRange.{
+        valid: false,
+        is_signed: false,
+        bits: 0u32,
+        non_zero: false,
+        not_neg_one: false,
+        lo_s: 0i64,
+        hi_s: 0i64,
+        lo_u: 0u64,
+        hi_u: 0u64,
+    }
+}
+
+pub fn int_range_full(is_signed: bool, bits: u32) -> IntRange {
+    if is_signed {
+        IntRange.{
+            valid: true,
+            is_signed: true,
+            bits: bits,
+            non_zero: false,
+            not_neg_one: false,
+            lo_s: type_min_i64(bits),
+            hi_s: type_max_i64(bits),
+            lo_u: 0u64,
+            hi_u: 0u64,
+        }
+    } else {
+        IntRange.{
+            valid: true,
+            is_signed: false,
+            bits: bits,
+            non_zero: false,
+            not_neg_one: true,
+            lo_s: 0i64,
+            hi_s: 0i64,
+            lo_u: 0u64,
+            hi_u: type_max_u64(bits),
+        }
+    }
+}
+
+pub fn int_range_normalize(r: IntRange) -> IntRange {
+    if !r.valid { return r }
+    if r.is_signed {
+        var lo = r.lo_s
+        var hi = r.hi_s
+        let tmin = type_min_i64(r.bits)
+        let tmax = type_max_i64(r.bits)
+        if lo < tmin { lo = tmin }
+        if hi > tmax { hi = tmax }
+        if lo > hi { return int_range_full(true, r.bits) }
+        var nz = r.non_zero or (lo > 0i64) or (hi < 0i64)
+        var nn1 = r.not_neg_one or (lo > -1i64) or (hi < -1i64)
+        if nz and (lo == 0i64) and (lo < tmax) { lo = 1i64 }
+        if nz and (hi == 0i64) and (hi > tmin) { hi = -1i64 }
+        if nn1 and (lo == -1i64) and (lo < tmax) { lo = 0i64 }
+        if nn1 and (hi == -1i64) and (hi > tmin) { hi = -2i64 }
+        if nz and (lo == 0i64) and (lo < tmax) { lo = 1i64 }
+        if lo > hi { return int_range_full(true, r.bits) }
+        nz = nz or (lo > 0i64) or (hi < 0i64)
+        nn1 = nn1 or (lo > -1i64) or (hi < -1i64)
+        return IntRange.{
+            valid: true,
+            is_signed: true,
+            bits: r.bits,
+            non_zero: nz,
+            not_neg_one: nn1,
+            lo_s: lo,
+            hi_s: hi,
+            lo_u: 0u64,
+            hi_u: 0u64,
+        }
+    }
+    var lo = r.lo_u
+    var hi = r.hi_u
+    let tmax = type_max_u64(r.bits)
+    if hi > tmax { hi = tmax }
+    if lo > hi { return int_range_full(false, r.bits) }
+    var nz = r.non_zero or (lo > 0u64)
+    if nz and (lo == 0u64) and (lo < tmax) { lo = 1u64 }
+    if lo > hi { return int_range_full(false, r.bits) }
+    nz = nz or (lo > 0u64)
+    IntRange.{
+        valid: true,
+        is_signed: false,
+        bits: r.bits,
+        non_zero: nz,
+        not_neg_one: true,
+        lo_s: 0i64,
+        hi_s: 0i64,
+        lo_u: lo,
+        hi_u: hi,
+    }
+}
+
+pub fn int_range_union(a: IntRange, b: IntRange) -> IntRange {
+    if (!a.valid) or (!b.valid) or (a.is_signed != b.is_signed) or (a.bits != b.bits) {
+        return int_range_invalid()
+    }
+    if a.is_signed {
+        let lo = if a.lo_s < b.lo_s { a.lo_s } else { b.lo_s }
+        let hi = if a.hi_s > b.hi_s { a.hi_s } else { b.hi_s }
+        return int_range_normalize(IntRange.{
+            valid: true,
+            is_signed: true,
+            bits: a.bits,
+            non_zero: a.non_zero and b.non_zero,
+            not_neg_one: a.not_neg_one and b.not_neg_one,
+            lo_s: lo,
+            hi_s: hi,
+            lo_u: 0u64,
+            hi_u: 0u64,
+        })
+    }
+    let lo = if a.lo_u < b.lo_u { a.lo_u } else { b.lo_u }
+    let hi = if a.hi_u > b.hi_u { a.hi_u } else { b.hi_u }
+    int_range_normalize(IntRange.{
+        valid: true,
+        is_signed: false,
+        bits: a.bits,
+        non_zero: a.non_zero and b.non_zero,
+        not_neg_one: true,
+        lo_s: 0i64,
+        hi_s: 0i64,
+        lo_u: lo,
+        hi_u: hi,
+    })
+}
+
+fn query_local_range_depth(in st: BceState, lid: u32, is_signed: bool, bits: u32, depth: u32) -> IntRange {
+    var r = int_range_full(is_signed, bits)
+    if lid == 0u32 { return r }
+
+    // 1. Intersect direct RangeFact entries for lid.
+    let rn = Vec.len(st.range_facts)
+    for i in 0usize..rn {
+        let rf = st.range_facts[i]
+        if (rf.lid != lid) or (rf.is_signed != is_signed) { continue }
+        if is_signed {
+            if rf.lo_s > r.lo_s { r.lo_s = rf.lo_s }
+            if rf.hi_s < r.hi_s { r.hi_s = rf.hi_s }
+            if rf.non_zero { r.non_zero = true }
+            if rf.not_neg_one { r.not_neg_one = true }
+        } else {
+            if rf.lo_u > r.lo_u { r.lo_u = rf.lo_u }
+            if rf.hi_u < r.hi_u { r.hi_u = rf.hi_u }
+            if rf.non_zero { r.non_zero = true }
+        }
+    }
+
+    // 2. Unsigned slice-length alias min_len tightening.
+    if !is_signed {
+        let slid = bce_resolve_len_alias(st, lid)
+        if slid != 0u32 {
+            let mk = bce_max_min_len(st, slid)
+            if mk > r.lo_u { r.lo_u = mk }
+        }
+    }
+
+    r = int_range_normalize(r)
+
+    // 3. Single-hop relational bound tightening (LT, LE, EQ, NE, GE).
+    if depth == 0u32 {
+        let want_s: u64 = if is_signed { 1u64 } else { 0u64 }
+        let tmin_s = type_min_i64(bits)
+        let tmax_s = type_max_i64(bits)
+        let tmax_u = type_max_u64(bits)
+        let fn_n = Vec.len(st.facts)
+        for i in 0usize..fn_n {
+            let f = st.facts[i]
+            if (f.idx_lid == 0u32) or (f.slice_lid == 0u32) { continue }
+            if (f.kind == BCE_LT_LOCAL) and (f.window_k == want_s) {
+                if f.idx_lid == lid {
+                    let other = query_local_range_depth(st, f.slice_lid, is_signed, bits, 1u32)
+                    if is_signed {
+                        if other.hi_s > tmin_s {
+                            let ub = other.hi_s -% 1i64
+                            if ub < r.hi_s { r.hi_s = ub }
+                        }
+                    } else if other.hi_u > 0u64 {
+                        let ub = other.hi_u -% 1u64
+                        if ub < r.hi_u { r.hi_u = ub }
+                    }
+                } else if f.slice_lid == lid {
+                    let other = query_local_range_depth(st, f.idx_lid, is_signed, bits, 1u32)
+                    if is_signed {
+                        if other.lo_s < tmax_s {
+                            let lb = other.lo_s +% 1i64
+                            if lb > r.lo_s { r.lo_s = lb }
+                        }
+                    } else if other.lo_u < tmax_u {
+                        let lb = other.lo_u +% 1u64
+                        if lb > r.lo_u { r.lo_u = lb }
+                    }
+                }
+            } else if (f.kind == BCE_LE_LOCAL) and (f.window_k == want_s) {
+                if f.idx_lid == lid {
+                    let other = query_local_range_depth(st, f.slice_lid, is_signed, bits, 1u32)
+                    if is_signed {
+                        if other.hi_s < r.hi_s { r.hi_s = other.hi_s }
+                    } else if other.hi_u < r.hi_u {
+                        r.hi_u = other.hi_u
+                    }
+                } else if f.slice_lid == lid {
+                    let other = query_local_range_depth(st, f.idx_lid, is_signed, bits, 1u32)
+                    if is_signed {
+                        if other.lo_s > r.lo_s { r.lo_s = other.lo_s }
+                    } else if other.lo_u > r.lo_u {
+                        r.lo_u = other.lo_u
+                    }
+                }
+            } else if (!is_signed) and (f.kind == BCE_GE_LOCAL) {
+                if f.idx_lid == lid {
+                    let other = query_local_range_depth(st, f.slice_lid, false, bits, 1u32)
+                    if other.lo_u > r.lo_u { r.lo_u = other.lo_u }
+                } else if f.slice_lid == lid {
+                    let other = query_local_range_depth(st, f.idx_lid, false, bits, 1u32)
+                    if other.hi_u < r.hi_u { r.hi_u = other.hi_u }
+                }
+            } else if f.kind == BCE_EQ_LOCAL {
+                var olid: u32 = 0u32
+                if f.idx_lid == lid { olid = f.slice_lid }
+                else if f.slice_lid == lid { olid = f.idx_lid }
+                if olid != 0u32 {
+                    let other = query_local_range_depth(st, olid, is_signed, bits, 1u32)
+                    if is_signed {
+                        if other.lo_s > r.lo_s { r.lo_s = other.lo_s }
+                        if other.hi_s < r.hi_s { r.hi_s = other.hi_s }
+                        if other.non_zero { r.non_zero = true }
+                        if other.not_neg_one { r.not_neg_one = true }
+                    } else {
+                        if other.lo_u > r.lo_u { r.lo_u = other.lo_u }
+                        if other.hi_u < r.hi_u { r.hi_u = other.hi_u }
+                        if other.non_zero { r.non_zero = true }
+                    }
+                }
+            } else if f.kind == BCE_NE_LOCAL {
+                var olid: u32 = 0u32
+                if f.idx_lid == lid { olid = f.slice_lid }
+                else if f.slice_lid == lid { olid = f.idx_lid }
+                if olid != 0u32 {
+                    let other = query_local_range_depth(st, olid, is_signed, bits, 1u32)
+                    if is_signed {
+                        if (other.lo_s == 0i64) and (other.hi_s == 0i64) { r.non_zero = true }
+                        if (other.lo_s == -1i64) and (other.hi_s == -1i64) { r.not_neg_one = true }
+                    } else if (other.lo_u == 0u64) and (other.hi_u == 0u64) {
+                        r.non_zero = true
+                    }
+                }
+            } else if (!is_signed) and (f.kind == BCE_WINDOW) and (f.idx_lid == lid) and (f.window_k >= 1u64) {
+                // idx + window_k <= len(slice) <= T::MAX  =>  idx <= T::MAX - window_k.
+                if f.window_k <= tmax_u {
+                    let ub = tmax_u -% f.window_k
+                    if ub < r.hi_u { r.hi_u = ub }
+                }
+            }
+        }
+        r = int_range_normalize(r)
+    }
+    r
+}
+
+pub fn bce_query_local_range(in st: BceState, lid: u32, is_signed: bool, bits: u32) -> IntRange {
+    query_local_range_depth(st, lid, is_signed, bits, 0u32)
+}
+
+// ============================================================================
+// Shared AST Type, Constant, Purity, Range, and Contract Proof Analysis
+// ============================================================================
+
+fn bce_list_item(in pool: ast.AstPool, start: u32, idx: u32) -> u32 {
+    let pos = usize.from(start) + usize.from(idx)
+    if pos < Vec.len(pool.lists) { pool.lists[pos] } else { ast.INVALID_NODE }
+}
+
+fn bce_node_ty(in sr: sema.SemaResult, id: u32) -> u32 {
+    let idx = usize.from(id)
+    if idx < Vec.len(sr.node_types) { sr.node_types[idx] } else { types.TY_ERROR }
+}
+
+fn bce_node_tk(in sr: sema.SemaResult, id: u32) -> u8 {
+    let idx = usize.from(id)
+    if idx < Vec.len(sr.node_target_kinds) { sr.node_target_kinds[idx] } else { sema.TGT_NONE }
+}
+
+fn bce_node_tgt(in sr: sema.SemaResult, id: u32) -> u32 {
+    let idx = usize.from(id)
+    if idx < Vec.len(sr.node_targets) { sr.node_targets[idx] } else { 0u32 }
+}
+
+fn bce_unwrap_distinct(in tp: types.TypePool, ty: u32) -> u32 {
+    var cur = ty
+    for _ in 0u32..16u32 {
+        if types.kind_of(tp, cur) != types.TK_DISTINCT { return cur }
+        cur = tp.distincts[usize.from(types.payload_of(tp, cur))].underlying
+    }
+    cur
+}
+
+// Returns (is_std_int_le64, is_signed, bits). Excludes i128/u128, bitfields, floats, bool, and aggregates.
+pub fn bce_int_type_info(in tp: types.TypePool, ty: u32) -> (bool, bool, u32) {
+    let k = types.kind_of(tp, bce_unwrap_distinct(tp, ty))
+    if k == types.TK_I8 { return (true, true, 8u32) }
+    if k == types.TK_I16 { return (true, true, 16u32) }
+    if k == types.TK_I32 { return (true, true, 32u32) }
+    if (k == types.TK_I64) or (k == types.TK_ISIZE) { return (true, true, 64u32) }
+    if k == types.TK_U8 { return (true, false, 8u32) }
+    if k == types.TK_U16 { return (true, false, 16u32) }
+    if k == types.TK_U32 { return (true, false, 32u32) }
+    if (k == types.TK_U64) or (k == types.TK_USIZE) { return (true, false, 64u32) }
+    (false, false, 0u32)
+}
+
+fn bce_norm_const(is_signed: bool, bits: u32, raw: u64) -> u64 {
+    if is_signed {
+        if bits == 8u32 { return bitcast.[u64](i64.from(bitcast.[i8](u8.trunc(raw)))) }
+        if bits == 16u32 { return bitcast.[u64](i64.from(bitcast.[i16](u16.trunc(raw)))) }
+        if bits == 32u32 { return bitcast.[u64](i64.from(bitcast.[i32](u32.trunc(raw)))) }
+        return raw
+    }
+    raw & type_max_u64(bits)
+}
+
+pub fn bce_try_eval_const_int(
+    in pool: ast.AstPool,
+    in sr: sema.SemaResult,
+    in strings: intern.StringInterner,
+    id: u32,
+) -> (bool, u64) {
+    if id == ast.INVALID_NODE { return (false, 0u64) }
+    let idx = usize.from(id)
+    let nk = pool.kinds[idx]
+    let (ok_i, is_s, bits) = bce_int_type_info(sr.types, bce_node_ty(sr, id))
+    if !ok_i { return (false, 0u64) }
+    if nk == ast.NODE_LITERAL_EXPR {
+        let ltk = u8.trunc(pool.c[idx])
+        if ltk == token.TOK_INT_LIT {
+            let raw = captures.parse_u64_lit(intern.get(strings, pool.names[idx]))
+            return (true, bce_norm_const(is_s, bits, raw))
+        }
+        if ltk == token.TOK_BYTE_LIT {
+            let b = u64.from(captures.decode_byte_lit(intern.get(strings, pool.names[idx])))
+            return (true, bce_norm_const(is_s, bits, b))
+        }
+        return (false, 0u64)
+    }
+    if nk == ast.NODE_UNARY_EXPR {
+        let op = u8.trunc(pool.c[idx])
+        let inner = pool.a[idx]
+        if (op == token.TOK_MINUS) and is_s and (inner != ast.INVALID_NODE) and
+            (pool.kinds[usize.from(inner)] == ast.NODE_LITERAL_EXPR) and
+            (u8.trunc(pool.c[usize.from(inner)]) == token.TOK_INT_LIT) {
+            let mag = captures.parse_u64_lit(intern.get(strings, pool.names[usize.from(inner)]))
+            let neg_u = 0u64 -% mag
+            return (true, bce_norm_const(true, bits, neg_u))
+        }
+        return (false, 0u64)
+    }
+    if nk == ast.NODE_IDENT_EXPR {
+        let tk = bce_node_tk(sr, id)
+        if tk == sema.TGT_CONST_PARAM {
+            let v = sr.const_param_values[usize.from(bce_node_tgt(sr, id))]
+            return (true, bce_norm_const(is_s, bits, v))
+        }
+        if tk == sema.TGT_CONST {
+            let ci = usize.from(bce_node_tgt(sr, id))
+            let vi = sr.consts[ci].val_idx
+            if usize.from(vi) < Vec.len(sr.const_vals) {
+                let cv = sr.const_vals[usize.from(vi)]
+                if cv.kind == sema.CV_SIGNED {
+                    return (true, bce_norm_const(is_s, bits, bitcast.[u64](cv.signed_val)))
+                }
+                if cv.kind == sema.CV_UNSIGNED {
+                    return (true, bce_norm_const(is_s, bits, cv.unsigned_val))
+                }
+            }
+        }
+    }
+    (false, 0u64)
+}
+
+pub fn bce_extract_len_base_local(in pool: ast.AstPool, in sr: sema.SemaResult, expr: u32) -> u32 {
+    if (expr == ast.INVALID_NODE) or (pool.kinds[usize.from(expr)] != ast.NODE_CALL_EXPR) {
+        return 0u32
+    }
+    let tk = bce_node_tk(sr, expr)
+    if (tk != sema.TGT_SLICE_LEN) and (tk != sema.TGT_VEC_LEN) and (tk != sema.TGT_STRING_LEN) and
+        (tk != sema.TGT_TEMP_VEC_LEN) and (tk != sema.TGT_TEMP_STR_LEN) {
+        return 0u32
+    }
+    if pool.b[usize.from(expr)] != 1u32 { return 0u32 }
+    let arg = bce_list_item(pool, pool.a[usize.from(expr)], 0u32)
+    let ae = pool.a[usize.from(arg)]
+    if (ae != ast.INVALID_NODE) and (pool.kinds[usize.from(ae)] == ast.NODE_IDENT_EXPR) and
+        (bce_node_tk(sr, ae) == sema.TGT_LOCAL) {
+        return bce_node_tgt(sr, ae)
+    }
+    0u32
+}
+
+pub fn bce_resolve_len_expr_slice_lid(in st: BceState, in pool: ast.AstPool, in sr: sema.SemaResult, expr: u32) -> u32 {
+    if expr == ast.INVALID_NODE { return 0u32 }
+    let direct = bce_extract_len_base_local(pool, sr, expr)
+    if direct != 0u32 { return direct }
+    if (pool.kinds[usize.from(expr)] == ast.NODE_IDENT_EXPR) and (bce_node_tk(sr, expr) == sema.TGT_LOCAL) {
+        return bce_resolve_len_alias(st, bce_node_tgt(sr, expr))
+    }
+    0u32
+}
+
+pub fn bce_place_root_local(in pool: ast.AstPool, in sr: sema.SemaResult, id: u32) -> u32 {
+    if id == ast.INVALID_NODE { return 0u32 }
+    let idx = usize.from(id)
+    let nk = pool.kinds[idx]
+    if (nk == ast.NODE_IDENT_EXPR) and (bce_node_tk(sr, id) == sema.TGT_LOCAL) {
+        return bce_node_tgt(sr, id)
+    }
+    if (nk == ast.NODE_FIELD_EXPR) or (nk == ast.NODE_TUPLE_INDEX_EXPR) or (nk == ast.NODE_MOVE_EXPR) {
+        return bce_place_root_local(pool, sr, pool.a[idx])
+    }
+    0u32
+}
+
+pub fn bce_is_indexed_place(in pool: ast.AstPool, id: u32) -> bool {
+    var cur = id
+    for _ in 0u32..32u32 {
+        if cur == ast.INVALID_NODE { return false }
+        let nk = pool.kinds[usize.from(cur)]
+        if nk == ast.NODE_INDEX_EXPR { return true }
+        if (nk == ast.NODE_FIELD_EXPR) or (nk == ast.NODE_TUPLE_INDEX_EXPR) or (nk == ast.NODE_MOVE_EXPR) {
+            cur = pool.a[usize.from(cur)]
+        } else {
+            return false
+        }
+    }
+    false
+}
+
+// Returns true when expr has no calls, mutations, or side effects (may still trap on checked ops).
+pub fn bce_is_side_effect_free_expr(in pool: ast.AstPool, in sr: sema.SemaResult, id: u32) -> bool {
+    bce_is_side_effect_free_depth(pool, sr, id, 0u32)
+}
+
+fn bce_is_side_effect_free_depth(in pool: ast.AstPool, in sr: sema.SemaResult, id: u32, depth: u32) -> bool {
+    if (id == ast.INVALID_NODE) or (depth > 24u32) { return false }
+    let idx = usize.from(id)
+    let nk = pool.kinds[idx]
+    if (nk == ast.NODE_LITERAL_EXPR) or (nk == ast.NODE_DOT_VARIANT_EXPR) { return true }
+    if nk == ast.NODE_IDENT_EXPR {
+        let tk = bce_node_tk(sr, id)
+        return (tk == sema.TGT_LOCAL) or (tk == sema.TGT_CONST) or (tk == sema.TGT_CONST_PARAM)
+    }
+    if (nk == ast.NODE_UNARY_EXPR) or (nk == ast.NODE_FIELD_EXPR) or (nk == ast.NODE_TUPLE_INDEX_EXPR) {
+        return bce_is_side_effect_free_depth(pool, sr, pool.a[idx], depth + 1u32)
+    }
+    if nk == ast.NODE_BINARY_EXPR {
+        return bce_is_side_effect_free_depth(pool, sr, pool.a[idx], depth + 1u32) and
+            bce_is_side_effect_free_depth(pool, sr, pool.b[idx], depth + 1u32)
+    }
+    if nk == ast.NODE_CALL_EXPR {
+        let tk = bce_node_tk(sr, id)
+        let pure_builtin = (tk == sema.TGT_SLICE_LEN) or (tk == sema.TGT_VEC_LEN) or
+            (tk == sema.TGT_STRING_LEN) or (tk == sema.TGT_TEMP_VEC_LEN) or (tk == sema.TGT_TEMP_STR_LEN) or
+            (tk == sema.TGT_BUILTIN_CAST_FROM) or (tk == sema.TGT_BUILTIN_CAST_TRUNC) or
+            (tk == sema.TGT_BUILTIN_SIZE_OF) or (tk == sema.TGT_BUILTIN_ALIGN_OF) or
+            (tk == sema.TGT_DISTINCT_RAW) or (tk == sema.TGT_DISTINCT_NEW)
+        if !pure_builtin { return false }
+        let s = pool.a[idx]
+        let c = pool.b[idx]
+        for ai in 0u32..c {
+            let arg = bce_list_item(pool, s, ai)
+            if (pool.flags[usize.from(arg)] & ast.FLAG_INOUT) != 0u32 { return false }
+            if !bce_is_side_effect_free_depth(pool, sr, pool.a[usize.from(arg)], depth + 1u32) { return false }
+        }
+        return true
+    }
+    false
+}
+
+// Evaluates a sound conservative IntRange for an integer expression under the active BceState.
+pub fn bce_eval_expr_range(
+    in st: BceState,
+    in pool: ast.AstPool,
+    in sr: sema.SemaResult,
+    in strings: intern.StringInterner,
+    id: u32,
+    result_lid: u32,
+    result_range: IntRange,
+    depth: u32,
+) -> IntRange needs Alloc {
+    if id == ast.INVALID_NODE { return int_range_invalid() }
+    let ty = bce_unwrap_distinct(sr.types, bce_node_ty(sr, id))
+    let (ok_i, is_s, bits) = bce_int_type_info(sr.types, ty)
+    if !ok_i { return int_range_invalid() }
+    if depth > 12u32 { return int_range_full(is_s, bits) }
+
+    // 1. Constant folding.
+    let (is_c, cval) = bce_try_eval_const_int(pool, sr, strings, id)
+    if is_c {
+        if is_s {
+            let sv = bitcast.[i64](cval)
+            return int_range_normalize(IntRange.{
+                valid: true,
+                is_signed: true,
+                bits: bits,
+                non_zero: sv != 0i64,
+                not_neg_one: sv != -1i64,
+                lo_s: sv,
+                hi_s: sv,
+                lo_u: 0u64,
+                hi_u: 0u64,
+            })
+        }
+        return int_range_normalize(IntRange.{
+            valid: true,
+            is_signed: false,
+            bits: bits,
+            non_zero: cval != 0u64,
+            not_neg_one: true,
+            lo_s: 0i64,
+            hi_s: 0i64,
+            lo_u: cval,
+            hi_u: cval,
+        })
+    }
+
+    let idx = usize.from(id)
+    let nk = pool.kinds[idx]
+
+    // 2. Local variable lookup (including synthetic ensures `result` binding).
+    if (nk == ast.NODE_IDENT_EXPR) and (bce_node_tk(sr, id) == sema.TGT_LOCAL) {
+        let lid = bce_node_tgt(sr, id)
+        if (result_lid != 0u32) and (lid == result_lid) and result_range.valid and
+            (result_range.is_signed == is_s) and (result_range.bits == bits) {
+            return int_range_normalize(result_range)
+        }
+        return bce_query_local_range(st, lid, is_s, bits)
+    }
+
+    // 3. Widening casts (`T.from(x)`) and slice lengths (`Slice.len(s)`).
+    if nk == ast.NODE_CALL_EXPR {
+        let tk = bce_node_tk(sr, id)
+        if (tk == sema.TGT_SLICE_LEN) or (tk == sema.TGT_VEC_LEN) or (tk == sema.TGT_STRING_LEN) or
+            (tk == sema.TGT_TEMP_VEC_LEN) or (tk == sema.TGT_TEMP_STR_LEN) {
+            let slid = bce_extract_len_base_local(pool, sr, id)
+            var r = int_range_full(false, bits)
+            if slid != 0u32 {
+                let mk = bce_max_min_len(st, slid)
+                if mk > r.lo_u { r.lo_u = mk }
+            }
+            return int_range_normalize(r)
+        }
+        if (tk == sema.TGT_BUILTIN_CAST_FROM) and (pool.b[idx] == 1u32) {
+            let arg = bce_list_item(pool, pool.a[idx], 0u32)
+            let ae = pool.a[usize.from(arg)]
+            let src_r = bce_eval_expr_range(st, pool, sr, strings, ae, result_lid, result_range, depth + 1u32)
+            if src_r.valid {
+                if (!src_r.is_signed) and (!is_s) and (src_r.bits <= bits) {
+                    return int_range_normalize(IntRange.{
+                        valid: true,
+                        is_signed: false,
+                        bits: bits,
+                        non_zero: src_r.non_zero,
+                        not_neg_one: true,
+                        lo_s: 0i64,
+                        hi_s: 0i64,
+                        lo_u: src_r.lo_u,
+                        hi_u: src_r.hi_u,
+                    })
+                }
+                if src_r.is_signed and is_s and (src_r.bits <= bits) {
+                    return int_range_normalize(IntRange.{
+                        valid: true,
+                        is_signed: true,
+                        bits: bits,
+                        non_zero: src_r.non_zero,
+                        not_neg_one: src_r.not_neg_one,
+                        lo_s: src_r.lo_s,
+                        hi_s: src_r.hi_s,
+                        lo_u: 0u64,
+                        hi_u: 0u64,
+                    })
+                }
+                if (!src_r.is_signed) and is_s and (src_r.bits < bits) {
+                    return int_range_normalize(IntRange.{
+                        valid: true,
+                        is_signed: true,
+                        bits: bits,
+                        non_zero: src_r.non_zero,
+                        not_neg_one: true,
+                        lo_s: bitcast.[i64](src_r.lo_u),
+                        hi_s: bitcast.[i64](src_r.hi_u),
+                        lo_u: 0u64,
+                        hi_u: 0u64,
+                    })
+                }
+            }
+            return int_range_full(is_s, bits)
+        }
+        if ((tk == sema.TGT_DISTINCT_RAW) or (tk == sema.TGT_DISTINCT_NEW)) and (pool.b[idx] == 1u32) {
+            let arg = bce_list_item(pool, pool.a[idx], 0u32)
+            return bce_eval_expr_range(st, pool, sr, strings, pool.a[usize.from(arg)], result_lid, result_range, depth + 1u32)
+        }
+        return int_range_full(is_s, bits)
+    }
+
+    // 4. Unary negation (checked `-x`: traps on T::MIN, so any returning value is in [-hi, -lo] clamped to T).
+    if nk == ast.NODE_UNARY_EXPR {
+        let op = u8.trunc(pool.c[idx])
+        if (op == token.TOK_MINUS) and is_s {
+            let ir = bce_eval_expr_range(st, pool, sr, strings, pool.a[idx], result_lid, result_range, depth + 1u32)
+            if ir.valid {
+                let (ok_lo, nlo) = checked_sub_i64(0i64, ir.hi_s)
+                let (ok_hi, nhi) = checked_sub_i64(0i64, ir.lo_s)
+                let tmin = type_min_i64(bits)
+                let tmax = type_max_i64(bits)
+                let lo = if ok_lo and (nlo >= tmin) { nlo } else { tmin }
+                let hi = if ok_hi and (nhi <= tmax) { nhi } else { tmax }
+                if lo <= hi {
+                    return int_range_normalize(IntRange.{
+                        valid: true,
+                        is_signed: true,
+                        bits: bits,
+                        non_zero: ir.non_zero,
+                        not_neg_one: false,
+                        lo_s: lo,
+                        hi_s: hi,
+                        lo_u: 0u64,
+                        hi_u: 0u64,
+                    })
+                }
+            }
+        }
+        return int_range_full(is_s, bits)
+    }
+
+    // 5. Binary expressions (only when both operands have same integer type and no side effects).
+    if nk == ast.NODE_BINARY_EXPR {
+        let op = u8.trunc(pool.c[idx])
+        let lhs_n = pool.a[idx]
+        let rhs_n = pool.b[idx]
+        if (!bce_is_side_effect_free_expr(pool, sr, lhs_n)) or (!bce_is_side_effect_free_expr(pool, sr, rhs_n)) {
+            return int_range_full(is_s, bits)
+        }
+        let rl = bce_eval_expr_range(st, pool, sr, strings, lhs_n, result_lid, result_range, depth + 1u32)
+        let rr = bce_eval_expr_range(st, pool, sr, strings, rhs_n, result_lid, result_range, depth + 1u32)
+        if (!rl.valid) or (!rr.valid) or (rl.is_signed != is_s) or (rr.is_signed != is_s) or (rl.bits != bits) or (rr.bits != bits) {
+            return int_range_full(is_s, bits)
+        }
+
+        // Checked + (traps on overflow, so surviving result stays inside [max(Tmin, la+lb), min(Tmax, ha+hb)]).
+        if op == token.TOK_PLUS {
+            if is_s {
+                let tmin = type_min_i64(bits)
+                let tmax = type_max_i64(bits)
+                let (ok_lo, slo) = checked_add_i64(rl.lo_s, rr.lo_s)
+                let (ok_hi, shi) = checked_add_i64(rl.hi_s, rr.hi_s)
+                var lo = tmin
+                if ok_lo {
+                    if slo > tmax { return int_range_full(true, bits) }
+                    if slo > tmin { lo = slo }
+                } else if (rl.lo_s > 0i64) and (rr.lo_s > 0i64) {
+                    return int_range_full(true, bits)
+                }
+                var hi = tmax
+                if ok_hi {
+                    if shi < tmin { return int_range_full(true, bits) }
+                    if shi < tmax { hi = shi }
+                } else if (rl.hi_s < 0i64) and (rr.hi_s < 0i64) {
+                    return int_range_full(true, bits)
+                }
+                if lo <= hi {
+                    return int_range_normalize(IntRange.{
+                        valid: true, is_signed: true, bits: bits, non_zero: false, not_neg_one: false,
+                        lo_s: lo, hi_s: hi, lo_u: 0u64, hi_u: 0u64,
+                    })
+                }
+            } else {
+                let tmax = type_max_u64(bits)
+                let (ok_lo, ulo) = checked_add_u64(rl.lo_u, rr.lo_u)
+                if (!ok_lo) or (ulo > tmax) { return int_range_full(false, bits) }
+                let (ok_hi, uhi) = checked_add_u64(rl.hi_u, rr.hi_u)
+                let hi = if ok_hi and (uhi <= tmax) { uhi } else { tmax }
+                if ulo <= hi {
+                    return int_range_normalize(IntRange.{
+                        valid: true, is_signed: false, bits: bits, non_zero: false, not_neg_one: true,
+                        lo_s: 0i64, hi_s: 0i64, lo_u: ulo, hi_u: hi,
+                    })
+                }
+            }
+            return int_range_full(is_s, bits)
+        }
+
+        // Checked - (traps on overflow/underflow).
+        if op == token.TOK_MINUS {
+            if is_s {
+                let tmin = type_min_i64(bits)
+                let tmax = type_max_i64(bits)
+                let (ok_lo, slo) = checked_sub_i64(rl.lo_s, rr.hi_s)
+                let (ok_hi, shi) = checked_sub_i64(rl.hi_s, rr.lo_s)
+                var lo = tmin
+                if ok_lo {
+                    if slo > tmax { return int_range_full(true, bits) }
+                    if slo > tmin { lo = slo }
+                } else if (rl.lo_s > 0i64) and (rr.hi_s < 0i64) {
+                    return int_range_full(true, bits)
+                }
+                var hi = tmax
+                if ok_hi {
+                    if shi < tmin { return int_range_full(true, bits) }
+                    if shi < tmax { hi = shi }
+                } else if (rl.hi_s < 0i64) and (rr.lo_s > 0i64) {
+                    return int_range_full(true, bits)
+                }
+                if lo <= hi {
+                    return int_range_normalize(IntRange.{
+                        valid: true, is_signed: true, bits: bits, non_zero: false, not_neg_one: false,
+                        lo_s: lo, hi_s: hi, lo_u: 0u64, hi_u: 0u64,
+                    })
+                }
+            } else {
+                let (ok_lo, ulo) = checked_sub_u64(rl.lo_u, rr.hi_u)
+                let lo = if ok_lo { ulo } else { 0u64 }
+                let (ok_hi, uhi) = checked_sub_u64(rl.hi_u, rr.lo_u)
+                if !ok_hi { return int_range_full(false, bits) }
+                if lo <= uhi {
+                    return int_range_normalize(IntRange.{
+                        valid: true, is_signed: false, bits: bits, non_zero: false, not_neg_one: true,
+                        lo_s: 0i64, hi_s: 0i64, lo_u: lo, hi_u: uhi,
+                    })
+                }
+            }
+            return int_range_full(is_s, bits)
+        }
+
+        // Checked * (traps on overflow).
+        if op == token.TOK_STAR {
+            if is_s {
+                let tmin = type_min_i64(bits)
+                let tmax = type_max_i64(bits)
+                if (rl.lo_s >= 0i64) and (rr.lo_s >= 0i64) {
+                    let (ok_lo, plo) = checked_mul_i64(rl.lo_s, rr.lo_s)
+                    if (!ok_lo) or (plo > tmax) { return int_range_full(true, bits) }
+                    let (ok_hi, phi) = checked_mul_i64(rl.hi_s, rr.hi_s)
+                    let hi = if ok_hi and (phi <= tmax) { phi } else { tmax }
+                    if plo <= hi {
+                        return int_range_normalize(IntRange.{
+                            valid: true, is_signed: true, bits: bits, non_zero: false, not_neg_one: false,
+                            lo_s: plo, hi_s: hi, lo_u: 0u64, hi_u: 0u64,
+                        })
+                    }
+                } else {
+                    let (ok1, p1) = checked_mul_i64(rl.lo_s, rr.lo_s)
+                    let (ok2, p2) = checked_mul_i64(rl.lo_s, rr.hi_s)
+                    let (ok3, p3) = checked_mul_i64(rl.hi_s, rr.lo_s)
+                    let (ok4, p4) = checked_mul_i64(rl.hi_s, rr.hi_s)
+                    if ok1 and ok2 and ok3 and ok4 {
+                        var lo = p1
+                        if p2 < lo { lo = p2 }
+                        if p3 < lo { lo = p3 }
+                        if p4 < lo { lo = p4 }
+                        var hi = p1
+                        if p2 > hi { hi = p2 }
+                        if p3 > hi { hi = p3 }
+                        if p4 > hi { hi = p4 }
+                        if (lo >= tmin) and (hi <= tmax) {
+                            return int_range_normalize(IntRange.{
+                                valid: true, is_signed: true, bits: bits, non_zero: false, not_neg_one: false,
+                                lo_s: lo, hi_s: hi, lo_u: 0u64, hi_u: 0u64,
+                            })
+                        }
+                    }
+                }
+            } else {
+                let tmax = type_max_u64(bits)
+                let (ok_lo, plo) = checked_mul_u64(rl.lo_u, rr.lo_u)
+                if (!ok_lo) or (plo > tmax) { return int_range_full(false, bits) }
+                let (ok_hi, phi) = checked_mul_u64(rl.hi_u, rr.hi_u)
+                let hi = if ok_hi and (phi <= tmax) { phi } else { tmax }
+                if plo <= hi {
+                    return int_range_normalize(IntRange.{
+                        valid: true, is_signed: false, bits: bits, non_zero: false, not_neg_one: true,
+                        lo_s: 0i64, hi_s: 0i64, lo_u: plo, hi_u: hi,
+                    })
+                }
+            }
+            return int_range_full(is_s, bits)
+        }
+
+        // Checked / and % for non-negative dividends and positive divisors.
+        if op == token.TOK_SLASH {
+            if (!is_s) and (rr.lo_u >= 1u64) {
+                let lo = rl.lo_u / rr.hi_u
+                let hi = rl.hi_u / rr.lo_u
+                return int_range_normalize(IntRange.{
+                    valid: true, is_signed: false, bits: bits, non_zero: false, not_neg_one: true,
+                    lo_s: 0i64, hi_s: 0i64, lo_u: lo, hi_u: hi,
+                })
+            }
+            if is_s and (rl.lo_s >= 0i64) and (rr.lo_s >= 1i64) {
+                let lo = rl.lo_s / rr.hi_s
+                let hi = rl.hi_s / rr.lo_s
+                return int_range_normalize(IntRange.{
+                    valid: true, is_signed: true, bits: bits, non_zero: false, not_neg_one: true,
+                    lo_s: lo, hi_s: hi, lo_u: 0u64, hi_u: 0u64,
+                })
+            }
+        }
+        if op == token.TOK_PERCENT {
+            if (!is_s) and (rr.lo_u >= 1u64) {
+                let max_rem = rr.hi_u -% 1u64
+                let hi = if rl.hi_u < max_rem { rl.hi_u } else { max_rem }
+                return int_range_normalize(IntRange.{
+                    valid: true, is_signed: false, bits: bits, non_zero: false, not_neg_one: true,
+                    lo_s: 0i64, hi_s: 0i64, lo_u: 0u64, hi_u: hi,
+                })
+            }
+            if is_s and (rl.lo_s >= 0i64) and (rr.lo_s >= 1i64) {
+                let max_rem = rr.hi_s -% 1i64
+                let hi = if rl.hi_s < max_rem { rl.hi_s } else { max_rem }
+                return int_range_normalize(IntRange.{
+                    valid: true, is_signed: true, bits: bits, non_zero: false, not_neg_one: true,
+                    lo_s: 0i64, hi_s: hi, lo_u: 0u64, hi_u: 0u64,
+                })
+            }
+        }
+
+        // Bitwise & and right shift >>.
+        if op == token.TOK_AMP {
+            if !is_s {
+                let hi = if rl.hi_u < rr.hi_u { rl.hi_u } else { rr.hi_u }
+                return int_range_normalize(IntRange.{
+                    valid: true, is_signed: false, bits: bits, non_zero: false, not_neg_one: true,
+                    lo_s: 0i64, hi_s: 0i64, lo_u: 0u64, hi_u: hi,
+                })
+            }
+            if (rl.lo_s >= 0i64) or (rr.lo_s >= 0i64) {
+                var hi = type_max_i64(bits)
+                if (rl.lo_s >= 0i64) and (rl.hi_s < hi) { hi = rl.hi_s }
+                if (rr.lo_s >= 0i64) and (rr.hi_s < hi) { hi = rr.hi_s }
+                return int_range_normalize(IntRange.{
+                    valid: true, is_signed: true, bits: bits, non_zero: false, not_neg_one: true,
+                    lo_s: 0i64, hi_s: hi, lo_u: 0u64, hi_u: 0u64,
+                })
+            }
+        }
+        if op == token.TOK_SHR {
+            if !is_s {
+                let (rc_ok, rcv) = bce_try_eval_const_int(pool, sr, strings, rhs_n)
+                if rc_ok {
+                    let sh = rcv & u64.from(bits - 1u32)
+                    return int_range_normalize(IntRange.{
+                        valid: true, is_signed: false, bits: bits, non_zero: false, not_neg_one: true,
+                        lo_s: 0i64, hi_s: 0i64, lo_u: rl.lo_u >> sh, hi_u: rl.hi_u >> sh,
+                    })
+                }
+                return int_range_normalize(IntRange.{
+                    valid: true, is_signed: false, bits: bits, non_zero: false, not_neg_one: true,
+                    lo_s: 0i64, hi_s: 0i64, lo_u: 0u64, hi_u: rl.hi_u,
+                })
+            }
+            if rl.lo_s >= 0i64 {
+                return int_range_normalize(IntRange.{
+                    valid: true, is_signed: true, bits: bits, non_zero: false, not_neg_one: true,
+                    lo_s: 0i64, hi_s: rl.hi_s, lo_u: 0u64, hi_u: 0u64,
+                })
+            }
+        }
+        return int_range_full(is_s, bits)
+    }
+
+    // 6. Pure `if cond { a } else { b }` expression value join under branch guards.
+    if (nk == ast.NODE_IF_EXPR) and (depth < 4u32) {
+        let cond_n = pool.a[idx]
+        let then_n = pool.b[idx]
+        let else_n = pool.c[idx]
+        if (else_n != ast.INVALID_NODE) and bce_is_side_effect_free_expr(pool, sr, cond_n) {
+            if bce_is_cond_proven_depth(st, pool, sr, strings, cond_n, false, result_lid, result_range, 0u32, depth + 1u32) {
+                return bce_eval_expr_range(st, pool, sr, strings, then_n, result_lid, result_range, depth + 1u32)
+            }
+            if bce_is_cond_proven_depth(st, pool, sr, strings, cond_n, true, result_lid, result_range, 0u32, depth + 1u32) {
+                return bce_eval_expr_range(st, pool, sr, strings, else_n, result_lid, result_range, depth + 1u32)
+            }
+            var then_st = bce_clone(st)
+            bce_record_cond_facts(inout then_st, pool, sr, strings, cond_n, false)
+            let tr = bce_eval_expr_range(then_st, pool, sr, strings, then_n, result_lid, result_range, depth + 1u32)
+            var else_st = bce_clone(st)
+            bce_record_cond_facts(inout else_st, pool, sr, strings, cond_n, true)
+            let er = bce_eval_expr_range(else_st, pool, sr, strings, else_n, result_lid, result_range, depth + 1u32)
+            let joined = int_range_union(tr, er)
+            if joined.valid { return joined }
+        }
+        return int_range_full(is_s, bits)
+    }
+
+    // 7. Single-expression block `{ expr }`.
+    if nk == ast.NODE_BLOCK {
+        let st_c = pool.b[idx]
+        if st_c == 1u32 {
+            let st0 = bce_list_item(pool, pool.a[idx], 0u32)
+            if (st0 != ast.INVALID_NODE) and (pool.kinds[usize.from(st0)] == ast.NODE_EXPR_STMT) {
+                return bce_eval_expr_range(st, pool, sr, strings, pool.a[usize.from(st0)], result_lid, result_range, depth + 1u32)
+            }
+        }
+    }
+
+    int_range_full(is_s, bits)
+}
+
+// Records provably-safe window, relational, and range facts implied by `cond_node` (or `!cond_node`).
+pub fn bce_record_cond_facts(
+    inout st: BceState,
+    in pool: ast.AstPool,
+    in sr: sema.SemaResult,
+    in strings: intern.StringInterner,
+    cond_node: u32,
+    negated: bool,
+) needs Alloc {
+    if cond_node == ast.INVALID_NODE { return }
+    let idx = usize.from(cond_node)
+    let nk = pool.kinds[idx]
+    if nk == ast.NODE_UNARY_EXPR {
+        if u8.trunc(pool.c[idx]) == token.TOK_BANG {
+            bce_record_cond_facts(inout st, pool, sr, strings, pool.a[idx], !negated)
+        }
+        return
+    }
+    if nk != ast.NODE_BINARY_EXPR { return }
+    let op = u8.trunc(pool.c[idx])
+    let lhs = pool.a[idx]
+    let rhs = pool.b[idx]
+
+    if (!negated) and (op == token.TOK_KW_AND) {
+        bce_record_cond_facts(inout st, pool, sr, strings, lhs, false)
+        bce_invalidate_mutated_in_expr_state(inout st, pool, sr, rhs, true)
+        bce_record_cond_facts(inout st, pool, sr, strings, rhs, false)
+        return
+    }
+    if negated and (op == token.TOK_KW_OR) {
+        bce_record_cond_facts(inout st, pool, sr, strings, lhs, true)
+        bce_invalidate_mutated_in_expr_state(inout st, pool, sr, rhs, true)
+        bce_record_cond_facts(inout st, pool, sr, strings, rhs, true)
+        return
+    }
+
+    // Normalize negated comparisons.
+    var eff_op = op
+    if negated {
+        if op == token.TOK_LT { eff_op = token.TOK_GT_EQ }
+        else if op == token.TOK_LT_EQ { eff_op = token.TOK_GT }
+        else if op == token.TOK_GT { eff_op = token.TOK_LT_EQ }
+        else if op == token.TOK_GT_EQ { eff_op = token.TOK_LT }
+        else if op == token.TOK_EQ_EQ { eff_op = token.TOK_BANG_EQ }
+        else if op == token.TOK_BANG_EQ { eff_op = token.TOK_EQ_EQ }
+        else { return }
+    } else if (op != token.TOK_LT) and (op != token.TOK_LT_EQ) and (op != token.TOK_GT) and
+        (op != token.TOK_GT_EQ) and (op != token.TOK_EQ_EQ) and (op != token.TOK_BANG_EQ) {
+        return
+    }
+
+    // Both operands must be side-effect-free and share the same standard integer type (<= 64-bit).
+    if (!bce_is_side_effect_free_expr(pool, sr, lhs)) or (!bce_is_side_effect_free_expr(pool, sr, rhs)) {
+        return
+    }
+    let lty = bce_unwrap_distinct(sr.types, bce_node_ty(sr, lhs))
+    let rty = bce_unwrap_distinct(sr.types, bce_node_ty(sr, rhs))
+    if lty != rty { return }
+    let (ok_i, is_s, bits) = bce_int_type_info(sr.types, lty)
+    if !ok_i { return }
+
+    // 1. Unsigned slice-length and window BCE patterns.
+    if !is_s {
+        if eff_op == token.TOK_GT_EQ {
+            let slid = bce_resolve_len_expr_slice_lid(st, pool, sr, lhs)
+            if slid != 0u32 {
+                let (rok, rk) = bce_try_eval_const_int(pool, sr, strings, rhs)
+                if rok and (rk > 0u64) { bce_record_min_len(inout st, slid, rk) }
+            }
+        }
+        if eff_op == token.TOK_LT_EQ {
+            let slid = bce_resolve_len_expr_slice_lid(st, pool, sr, rhs)
+            if slid != 0u32 {
+                let (lok, lk) = bce_try_eval_const_int(pool, sr, strings, lhs)
+                if lok and (lk > 0u64) { bce_record_min_len(inout st, slid, lk) }
+            }
+        }
+        if eff_op == token.TOK_LT {
+            let slid = bce_resolve_len_expr_slice_lid(st, pool, sr, rhs)
+            if (slid != 0u32) and (lhs != ast.INVALID_NODE) and (pool.kinds[usize.from(lhs)] == ast.NODE_IDENT_EXPR) and
+                (bce_node_tk(sr, lhs) == sema.TGT_LOCAL) {
+                bce_record_window(inout st, bce_node_tgt(sr, lhs), slid, 1u64)
+            }
+        }
+        if (eff_op == token.TOK_LT_EQ) and (lhs != ast.INVALID_NODE) and
+            (pool.kinds[usize.from(lhs)] == ast.NODE_IDENT_EXPR) and (bce_node_tk(sr, lhs) == sema.TGT_LOCAL) and
+            (rhs != ast.INVALID_NODE) and (pool.kinds[usize.from(rhs)] == ast.NODE_BINARY_EXPR) {
+            let rop = u8.trunc(pool.c[usize.from(rhs)])
+            if (rop == token.TOK_MINUS) or (rop == token.TOK_MINUS_PERCENT) {
+                let slid = bce_resolve_len_expr_slice_lid(st, pool, sr, pool.a[usize.from(rhs)])
+                if slid != 0u32 {
+                    let (kok, kv) = bce_try_eval_const_int(pool, sr, strings, pool.b[usize.from(rhs)])
+                    if kok and (kv > 0u64) and ((rop == token.TOK_MINUS) or bce_has_min_len(st, slid, kv)) {
+                        bce_record_window(inout st, bce_node_tgt(sr, lhs), slid, kv)
+                    }
+                }
+            }
+        }
+        if (eff_op == token.TOK_LT_EQ) and (lhs != ast.INVALID_NODE) and
+            (pool.kinds[usize.from(lhs)] == ast.NODE_BINARY_EXPR) and
+            (u8.trunc(pool.c[usize.from(lhs)]) == token.TOK_PLUS) {
+            let slid = bce_resolve_len_expr_slice_lid(st, pool, sr, rhs)
+            let ilhs = pool.a[usize.from(lhs)]
+            if (slid != 0u32) and (ilhs != ast.INVALID_NODE) and
+                (pool.kinds[usize.from(ilhs)] == ast.NODE_IDENT_EXPR) and (bce_node_tk(sr, ilhs) == sema.TGT_LOCAL) {
+                let (kok, kv) = bce_try_eval_const_int(pool, sr, strings, pool.b[usize.from(lhs)])
+                if kok and (kv > 0u64) {
+                    bce_record_window(inout st, bce_node_tgt(sr, ilhs), slid, kv)
+                }
+            }
+        }
+    }
+
+    let lhs_is_loc = (lhs != ast.INVALID_NODE) and (pool.kinds[usize.from(lhs)] == ast.NODE_IDENT_EXPR) and
+        (bce_node_tk(sr, lhs) == sema.TGT_LOCAL)
+    let rhs_is_loc = (rhs != ast.INVALID_NODE) and (pool.kinds[usize.from(rhs)] == ast.NODE_IDENT_EXPR) and
+        (bce_node_tk(sr, rhs) == sema.TGT_LOCAL)
+    let (lhs_is_c, lhs_c) = bce_try_eval_const_int(pool, sr, strings, lhs)
+    let (rhs_is_c, rhs_c) = bce_try_eval_const_int(pool, sr, strings, rhs)
+
+    // 2. Local vs Local relational facts (`x < y`, `x <= y`, `x == y`, `x != y`).
+    if lhs_is_loc and rhs_is_loc {
+        let llid = bce_node_tgt(sr, lhs)
+        let rlid = bce_node_tgt(sr, rhs)
+        if eff_op == token.TOK_LT {
+            bce_record_lt_local(inout st, llid, rlid, is_s)
+        } else if eff_op == token.TOK_LT_EQ {
+            bce_record_le_local(inout st, llid, rlid, is_s)
+            if !is_s { bce_record_ge_local(inout st, rlid, llid) }
+        } else if eff_op == token.TOK_GT {
+            bce_record_lt_local(inout st, rlid, llid, is_s)
+        } else if eff_op == token.TOK_GT_EQ {
+            bce_record_le_local(inout st, rlid, llid, is_s)
+            if !is_s { bce_record_ge_local(inout st, llid, rlid) }
+        } else if eff_op == token.TOK_EQ_EQ {
+            bce_record_eq_local(inout st, llid, rlid)
+        } else if eff_op == token.TOK_BANG_EQ {
+            bce_record_ne_local(inout st, llid, rlid)
+        }
+        return
+    }
+
+    // 3. Local vs Constant (`x op C` or `C op x`).
+    var var_lid: u32 = 0u32
+    var cmp_op: u8 = eff_op
+    var cval: u64 = 0u64
+    var has_var_const = false
+    if lhs_is_loc and rhs_is_c {
+        var_lid = bce_node_tgt(sr, lhs)
+        cval = rhs_c
+        has_var_const = true
+    } else if rhs_is_loc and lhs_is_c {
+        var_lid = bce_node_tgt(sr, rhs)
+        cval = lhs_c
+        has_var_const = true
+        if eff_op == token.TOK_LT { cmp_op = token.TOK_GT }
+        else if eff_op == token.TOK_LT_EQ { cmp_op = token.TOK_GT_EQ }
+        else if eff_op == token.TOK_GT { cmp_op = token.TOK_LT }
+        else if eff_op == token.TOK_GT_EQ { cmp_op = token.TOK_LT_EQ }
+    }
+    if has_var_const {
+        if is_s {
+            let cs = bitcast.[i64](cval)
+            let tmin = type_min_i64(bits)
+            let tmax = type_max_i64(bits)
+            if cmp_op == token.TOK_EQ_EQ {
+                bce_record_range_s(inout st, var_lid, cs, cs, cs != 0i64, cs != -1i64)
+            } else if cmp_op == token.TOK_BANG_EQ {
+                if cs == 0i64 {
+                    bce_record_range_s(inout st, var_lid, tmin, tmax, true, false)
+                } else if cs == -1i64 {
+                    bce_record_range_s(inout st, var_lid, tmin, tmax, false, true)
+                }
+            } else if cmp_op == token.TOK_LT {
+                if cs > tmin { bce_record_range_s(inout st, var_lid, tmin, cs -% 1i64, false, false) }
+            } else if cmp_op == token.TOK_LT_EQ {
+                bce_record_range_s(inout st, var_lid, tmin, cs, false, false)
+            } else if cmp_op == token.TOK_GT {
+                if cs < tmax { bce_record_range_s(inout st, var_lid, cs +% 1i64, tmax, false, false) }
+            } else if cmp_op == token.TOK_GT_EQ {
+                bce_record_range_s(inout st, var_lid, cs, tmax, false, false)
+            }
+        } else {
+            let tmax = type_max_u64(bits)
+            if cmp_op == token.TOK_EQ_EQ {
+                bce_record_range_u(inout st, var_lid, cval, cval, cval != 0u64)
+            } else if cmp_op == token.TOK_BANG_EQ {
+                if cval == 0u64 {
+                    bce_record_range_u(inout st, var_lid, 1u64, tmax, true)
+                }
+            } else if cmp_op == token.TOK_LT {
+                if cval > 0u64 { bce_record_range_u(inout st, var_lid, 0u64, cval -% 1u64, false) }
+            } else if cmp_op == token.TOK_LT_EQ {
+                bce_record_range_u(inout st, var_lid, 0u64, cval, false)
+            } else if cmp_op == token.TOK_GT {
+                if cval < tmax { bce_record_range_u(inout st, var_lid, cval +% 1u64, tmax, true) }
+            } else if cmp_op == token.TOK_GT_EQ {
+                bce_record_range_u(inout st, var_lid, cval, tmax, cval > 0u64)
+            }
+        }
+        return
+    }
+
+    // 4. Local vs general pure expression (e.g., `i < Slice.len(s)` or `i < p.count` -> `i <= T::MAX - 1`).
+    if lhs_is_loc {
+        let llid = bce_node_tgt(sr, lhs)
+        let rr = bce_eval_expr_range(st, pool, sr, strings, rhs, 0u32, int_range_invalid(), 0u32)
+        if rr.valid {
+            if is_s {
+                let tmin = type_min_i64(bits)
+                let tmax = type_max_i64(bits)
+                if (eff_op == token.TOK_LT) and (rr.hi_s > tmin) {
+                    bce_record_range_s(inout st, llid, tmin, rr.hi_s -% 1i64, false, false)
+                } else if eff_op == token.TOK_LT_EQ {
+                    bce_record_range_s(inout st, llid, tmin, rr.hi_s, false, false)
+                } else if (eff_op == token.TOK_GT) and (rr.lo_s < tmax) {
+                    bce_record_range_s(inout st, llid, rr.lo_s +% 1i64, tmax, false, false)
+                } else if eff_op == token.TOK_GT_EQ {
+                    bce_record_range_s(inout st, llid, rr.lo_s, tmax, false, false)
+                }
+            } else {
+                let tmax = type_max_u64(bits)
+                if (eff_op == token.TOK_LT) and (rr.hi_u > 0u64) {
+                    bce_record_range_u(inout st, llid, 0u64, rr.hi_u -% 1u64, false)
+                } else if eff_op == token.TOK_LT_EQ {
+                    bce_record_range_u(inout st, llid, 0u64, rr.hi_u, false)
+                } else if (eff_op == token.TOK_GT) and (rr.lo_u < tmax) {
+                    bce_record_range_u(inout st, llid, rr.lo_u +% 1u64, tmax, true)
+                } else if eff_op == token.TOK_GT_EQ {
+                    bce_record_range_u(inout st, llid, rr.lo_u, tmax, rr.lo_u > 0u64)
+                }
+            }
+        }
+    } else if rhs_is_loc {
+        let rlid = bce_node_tgt(sr, rhs)
+        let rl = bce_eval_expr_range(st, pool, sr, strings, lhs, 0u32, int_range_invalid(), 0u32)
+        if rl.valid {
+            if is_s {
+                let tmin = type_min_i64(bits)
+                let tmax = type_max_i64(bits)
+                if (eff_op == token.TOK_GT) and (rl.hi_s > tmin) {
+                    bce_record_range_s(inout st, rlid, tmin, rl.hi_s -% 1i64, false, false)
+                } else if eff_op == token.TOK_GT_EQ {
+                    bce_record_range_s(inout st, rlid, tmin, rl.hi_s, false, false)
+                } else if (eff_op == token.TOK_LT) and (rl.lo_s < tmax) {
+                    bce_record_range_s(inout st, rlid, rl.lo_s +% 1i64, tmax, false, false)
+                } else if eff_op == token.TOK_LT_EQ {
+                    bce_record_range_s(inout st, rlid, rl.lo_s, tmax, false, false)
+                }
+            } else {
+                let tmax = type_max_u64(bits)
+                if (eff_op == token.TOK_GT) and (rl.hi_u > 0u64) {
+                    bce_record_range_u(inout st, rlid, 0u64, rl.hi_u -% 1u64, false)
+                } else if eff_op == token.TOK_GT_EQ {
+                    bce_record_range_u(inout st, rlid, 0u64, rl.hi_u, false)
+                } else if (eff_op == token.TOK_LT) and (rl.lo_u < tmax) {
+                    bce_record_range_u(inout st, rlid, rl.lo_u +% 1u64, tmax, true)
+                } else if eff_op == token.TOK_LT_EQ {
+                    bce_record_range_u(inout st, rlid, rl.lo_u, tmax, rl.lo_u > 0u64)
+                }
+            }
+        }
+    }
+}
+
+// Records range and alias facts for `let lid = init` or `var lid = init`.
+pub fn bce_record_let_range_facts(
+    inout st: BceState,
+    in pool: ast.AstPool,
+    in sr: sema.SemaResult,
+    in strings: intern.StringInterner,
+    lid: u32,
+    init: u32,
+) needs Alloc {
+    if (lid == 0u32) or (init == ast.INVALID_NODE) { return }
+    // Track Slice.len(s) aliases for immutable locals.
+    if (usize.from(lid) < Vec.len(sr.locals)) and (!sr.locals[usize.from(lid)].is_mut) {
+        let len_base = bce_extract_len_base_local(pool, sr, init)
+        if len_base != 0u32 {
+            bce_record_len_alias(inout st, lid, len_base)
+        }
+    }
+    let lty = bce_unwrap_distinct(sr.types, sr.locals[usize.from(lid)].ty)
+    let (ok_i, is_s, bits) = bce_int_type_info(sr.types, lty)
+    if !ok_i { return }
+    // Copy local alias `let y = x`.
+    if (pool.kinds[usize.from(init)] == ast.NODE_IDENT_EXPR) and (bce_node_tk(sr, init) == sema.TGT_LOCAL) {
+        let src_lid = bce_node_tgt(sr, init)
+        let r = bce_query_local_range(st, src_lid, is_s, bits)
+        bce_record_int_range(inout st, lid, r)
+        bce_record_eq_local(inout st, lid, src_lid)
+        return
+    }
+    if bce_is_side_effect_free_expr(pool, sr, init) {
+        let r = bce_eval_expr_range(st, pool, sr, strings, init, 0u32, int_range_invalid(), 0u32)
+        if r.valid and (r.is_signed == is_s) and (r.bits == bits) {
+            bce_record_int_range(inout st, lid, r)
+        }
+    }
+}
+
+// Records proven induction-variable bounds for `for ind_lid in start_expr..end_expr` (or `..=`).
+// Caller must pass `start_r` and `end_r` evaluated BEFORE invalidating loop-mutated locals.
+pub fn bce_record_for_range_facts(
+    inout st: BceState,
+    in pool: ast.AstPool,
+    in sr: sema.SemaResult,
+    ind_lid: u32,
+    start_expr: u32,
+    end_expr: u32,
+    is_inclusive: bool,
+    start_r: IntRange,
+    end_r: IntRange,
+    start_mutated: bool,
+    end_mutated: bool,
+) needs Alloc {
+    if ind_lid == 0u32 { return }
+    let ity = bce_unwrap_distinct(sr.types, sr.locals[usize.from(ind_lid)].ty)
+    let (ok_i, is_s, bits) = bce_int_type_info(sr.types, ity)
+    if !ok_i { return }
+    let sr_eff = if start_r.valid and (start_r.is_signed == is_s) and (start_r.bits == bits) {
+        start_r
+    } else {
+        int_range_full(is_s, bits)
+    }
+    let er_eff = if end_r.valid and (end_r.is_signed == is_s) and (end_r.bits == bits) {
+        end_r
+    } else {
+        int_range_full(is_s, bits)
+    }
+
+    if is_s {
+        let tmin = type_min_i64(bits)
+        let lo = sr_eff.lo_s
+        if is_inclusive {
+            if lo <= er_eff.hi_s {
+                bce_record_range_s(inout st, ind_lid, lo, er_eff.hi_s, false, false)
+            }
+        } else if er_eff.hi_s > tmin {
+            let hi = er_eff.hi_s -% 1i64
+            if lo <= hi {
+                bce_record_range_s(inout st, ind_lid, lo, hi, false, false)
+            }
+        }
+    } else {
+        let lo = sr_eff.lo_u
+        if is_inclusive {
+            if lo <= er_eff.hi_u {
+                bce_record_range_u(inout st, ind_lid, lo, er_eff.hi_u, lo > 0u64)
+            }
+        } else if er_eff.hi_u > 0u64 {
+            let hi = er_eff.hi_u -% 1u64
+            if lo <= hi {
+                bce_record_range_u(inout st, ind_lid, lo, hi, lo > 0u64)
+            }
+        }
+    }
+
+    if (!start_mutated) and (start_expr != ast.INVALID_NODE) and
+        (pool.kinds[usize.from(start_expr)] == ast.NODE_IDENT_EXPR) and (bce_node_tk(sr, start_expr) == sema.TGT_LOCAL) {
+        bce_record_le_local(inout st, bce_node_tgt(sr, start_expr), ind_lid, is_s)
+    }
+    if (!end_mutated) and (end_expr != ast.INVALID_NODE) and
+        (pool.kinds[usize.from(end_expr)] == ast.NODE_IDENT_EXPR) and (bce_node_tk(sr, end_expr) == sema.TGT_LOCAL) {
+        let end_lid = bce_node_tgt(sr, end_expr)
+        if is_inclusive {
+            bce_record_le_local(inout st, ind_lid, end_lid, is_s)
+        } else {
+            bce_record_lt_local(inout st, ind_lid, end_lid, is_s)
+        }
+    }
+}
+
+// ============================================================================
+// Arithmetic Overflow & Division/Modulo Elision Proofs
+// ============================================================================
+
+fn bce_proof_bits(in st: BceState, in tp: types.TypePool, ty: u32, bits: u32) -> u32 {
+    if st.portable_ptr_width {
+        let k = types.kind_of(tp, bce_unwrap_distinct(tp, ty))
+        if (k == types.TK_USIZE) or (k == types.TK_ISIZE) {
+            return 32u32
+        }
+    }
+    bits
+}
+
+fn bce_has_any_upper_lt_rel(in st: BceState, lid: u32, is_signed: bool) -> bool {
+    if lid == 0u32 { return false }
+    let want_aux = if is_signed { 1u64 } else { 0u64 }
+    let n = Vec.len(st.facts)
+    for i in 0usize..n {
+        let f = st.facts[i]
+        if (f.kind == BCE_LT_LOCAL) and (f.idx_lid == lid) and (f.slice_lid != 0u32) and (f.window_k == want_aux) {
+            return true
+        }
+        if (!is_signed) and (f.kind == BCE_WINDOW) and (f.idx_lid == lid) and (f.slice_lid != 0u32) and (f.window_k >= 1u64) {
+            return true
+        }
+    }
+    false
+}
+
+fn bce_has_any_lower_gt_rel(in st: BceState, lid: u32, is_signed: bool) -> bool {
+    if lid == 0u32 { return false }
+    let want_aux = if is_signed { 1u64 } else { 0u64 }
+    let n = Vec.len(st.facts)
+    for i in 0usize..n {
+        let f = st.facts[i]
+        if (f.kind == BCE_LT_LOCAL) and (f.slice_lid == lid) and (f.idx_lid != 0u32) and (f.window_k == want_aux) {
+            return true
+        }
+    }
+    false
+}
+
+// Returns true when checked `+`, `-`, or `*` on `lhs_node` and `rhs_node` cannot overflow.
+pub fn bce_is_binop_overflow_free(
+    in st: BceState,
+    in pool: ast.AstPool,
+    in sr: sema.SemaResult,
+    in strings: intern.StringInterner,
+    lhs_node: u32,
+    rhs_node: u32,
+    op: u8,
+    ty: u32,
+) -> bool needs Alloc {
+    let (ok_i, is_s, bits) = bce_int_type_info(sr.types, ty)
+    if !ok_i { return false }
+    if (!bce_is_side_effect_free_expr(pool, sr, lhs_node)) or (!bce_is_side_effect_free_expr(pool, sr, rhs_node)) {
+        return false
+    }
+
+    // Fast relational check for unsigned subtraction `a - b` when `a >= b` is proven.
+    if (op == token.TOK_MINUS) and (!is_s) and
+        (lhs_node != ast.INVALID_NODE) and (pool.kinds[usize.from(lhs_node)] == ast.NODE_IDENT_EXPR) and
+        (bce_node_tk(sr, lhs_node) == sema.TGT_LOCAL) and
+        (rhs_node != ast.INVALID_NODE) and (pool.kinds[usize.from(rhs_node)] == ast.NODE_IDENT_EXPR) and
+        (bce_node_tk(sr, rhs_node) == sema.TGT_LOCAL) {
+        if bce_is_ge_local(st, bce_node_tgt(sr, lhs_node), bce_node_tgt(sr, rhs_node)) {
+            return true
+        }
+    }
+
+    // Width-independent relational proofs for +1 and -1 steps.
+    if op == token.TOK_PLUS {
+        if (lhs_node != ast.INVALID_NODE) and (pool.kinds[usize.from(lhs_node)] == ast.NODE_IDENT_EXPR) and
+            (bce_node_tk(sr, lhs_node) == sema.TGT_LOCAL) {
+            let (rc_ok, rcv) = bce_try_eval_const_int(pool, sr, strings, rhs_node)
+            if rc_ok and (rcv == 1u64) and bce_has_any_upper_lt_rel(st, bce_node_tgt(sr, lhs_node), is_s) {
+                return true
+            }
+        }
+        if (rhs_node != ast.INVALID_NODE) and (pool.kinds[usize.from(rhs_node)] == ast.NODE_IDENT_EXPR) and
+            (bce_node_tk(sr, rhs_node) == sema.TGT_LOCAL) {
+            let (lc_ok, lcv) = bce_try_eval_const_int(pool, sr, strings, lhs_node)
+            if lc_ok and (lcv == 1u64) and bce_has_any_upper_lt_rel(st, bce_node_tgt(sr, rhs_node), is_s) {
+                return true
+            }
+        }
+    }
+    if op == token.TOK_MINUS {
+        if (lhs_node != ast.INVALID_NODE) and (pool.kinds[usize.from(lhs_node)] == ast.NODE_IDENT_EXPR) and
+            (bce_node_tk(sr, lhs_node) == sema.TGT_LOCAL) {
+            let (rc_ok, rcv) = bce_try_eval_const_int(pool, sr, strings, rhs_node)
+            if rc_ok and (rcv == 1u64) and bce_has_any_lower_gt_rel(st, bce_node_tgt(sr, lhs_node), is_s) {
+                return true
+            }
+        }
+    }
+
+    let pbits = bce_proof_bits(st, sr.types, ty, bits)
+    let rl = bce_eval_expr_range(st, pool, sr, strings, lhs_node, 0u32, int_range_invalid(), 0u32)
+    let rr = bce_eval_expr_range(st, pool, sr, strings, rhs_node, 0u32, int_range_invalid(), 0u32)
+    if (!rl.valid) or (!rr.valid) or (rl.is_signed != is_s) or (rr.is_signed != is_s) or (rl.bits != bits) or (rr.bits != bits) {
+        return false
+    }
+
+    if op == token.TOK_PLUS {
+        if is_s {
+            let (ok_lo, lo) = checked_add_i64(rl.lo_s, rr.lo_s)
+            let (ok_hi, hi) = checked_add_i64(rl.hi_s, rr.hi_s)
+            return ok_lo and ok_hi and (lo >= type_min_i64(pbits)) and (hi <= type_max_i64(pbits))
+        }
+        let (ok_hi, hi) = checked_add_u64(rl.hi_u, rr.hi_u)
+        return ok_hi and (hi <= type_max_u64(pbits))
+    }
+
+    if op == token.TOK_MINUS {
+        if is_s {
+            let (ok_lo, lo) = checked_sub_i64(rl.lo_s, rr.hi_s)
+            let (ok_hi, hi) = checked_sub_i64(rl.hi_s, rr.lo_s)
+            return ok_lo and ok_hi and (lo >= type_min_i64(pbits)) and (hi <= type_max_i64(pbits))
+        }
+        let (ok_lo, _) = checked_sub_u64(rl.lo_u, rr.hi_u)
+        let (ok_hi, hi) = checked_sub_u64(rl.hi_u, rr.lo_u)
+        return ok_lo and ok_hi and (hi <= type_max_u64(pbits))
+    }
+
+    if op == token.TOK_STAR {
+        if is_s {
+            let (ok1, p1) = checked_mul_i64(rl.lo_s, rr.lo_s)
+            let (ok2, p2) = checked_mul_i64(rl.lo_s, rr.hi_s)
+            let (ok3, p3) = checked_mul_i64(rl.hi_s, rr.lo_s)
+            let (ok4, p4) = checked_mul_i64(rl.hi_s, rr.hi_s)
+            if !(ok1 and ok2 and ok3 and ok4) { return false }
+            let tmin = type_min_i64(pbits)
+            let tmax = type_max_i64(pbits)
+            return (p1 >= tmin) and (p1 <= tmax) and (p2 >= tmin) and (p2 <= tmax) and
+                (p3 >= tmin) and (p3 <= tmax) and (p4 >= tmin) and (p4 <= tmax)
+        }
+        let (ok_hi, hi) = checked_mul_u64(rl.hi_u, rr.hi_u)
+        return ok_hi and (hi <= type_max_u64(pbits))
+    }
+
+    false
+}
+
+// Returns true when `/` or `%` on `lhs_node` and `rhs_node` cannot trap.
+// Unsigned requires rhs != 0. Signed requires rhs != 0 and either rhs != -1 or lhs != T::MIN.
+pub fn bce_is_div_rem_safe(
+    in st: BceState,
+    in pool: ast.AstPool,
+    in sr: sema.SemaResult,
+    in strings: intern.StringInterner,
+    lhs_node: u32,
+    rhs_node: u32,
+    ty: u32,
+) -> bool needs Alloc {
+    let (ok_i, is_s, bits) = bce_int_type_info(sr.types, ty)
+    if !ok_i { return false }
+    if (!bce_is_side_effect_free_expr(pool, sr, lhs_node)) or (!bce_is_side_effect_free_expr(pool, sr, rhs_node)) {
+        return false
+    }
+    let rr = bce_eval_expr_range(st, pool, sr, strings, rhs_node, 0u32, int_range_invalid(), 0u32)
+    if (!rr.valid) or (rr.is_signed != is_s) or (rr.bits != bits) or (!rr.non_zero) {
+        return false
+    }
+    if !is_s {
+        return true
+    }
+    if rr.not_neg_one {
+        return true
+    }
+    let pbits = bce_proof_bits(st, sr.types, ty, bits)
+    let rl = bce_eval_expr_range(st, pool, sr, strings, lhs_node, 0u32, int_range_invalid(), 0u32)
+    rl.valid and rl.is_signed and (rl.bits == bits) and (rl.lo_s > type_min_i64(pbits))
+}
+
+// Returns true when unary `-inner_node` on signed integer `ty` cannot overflow (inner != T::MIN).
+pub fn bce_is_neg_overflow_free(
+    in st: BceState,
+    in pool: ast.AstPool,
+    in sr: sema.SemaResult,
+    in strings: intern.StringInterner,
+    inner_node: u32,
+    ty: u32,
+) -> bool needs Alloc {
+    let (ok_i, is_s, bits) = bce_int_type_info(sr.types, ty)
+    if (!ok_i) or (!is_s) { return false }
+    if !bce_is_side_effect_free_expr(pool, sr, inner_node) { return false }
+    let pbits = bce_proof_bits(st, sr.types, ty, bits)
+    let ir = bce_eval_expr_range(st, pool, sr, strings, inner_node, 0u32, int_range_invalid(), 0u32)
+    ir.valid and ir.is_signed and (ir.bits == bits) and (ir.lo_s > type_min_i64(pbits))
+}
+
+// ============================================================================
+// Contract (`requires` / `ensures`) Predicate Proof
+// ============================================================================
+
+fn bce_is_expr_trap_free_depth(
+    in st: BceState,
+    in pool: ast.AstPool,
+    in sr: sema.SemaResult,
+    in strings: intern.StringInterner,
+    id: u32,
+    depth: u32,
+) -> bool needs Alloc {
+    if (id == ast.INVALID_NODE) or (depth > 20u32) { return false }
+    let idx = usize.from(id)
+    let nk = pool.kinds[idx]
+    if (nk == ast.NODE_LITERAL_EXPR) or (nk == ast.NODE_DOT_VARIANT_EXPR) { return true }
+    if nk == ast.NODE_IDENT_EXPR {
+        let tk = bce_node_tk(sr, id)
+        return (tk == sema.TGT_LOCAL) or (tk == sema.TGT_CONST) or (tk == sema.TGT_CONST_PARAM)
+    }
+    if nk == ast.NODE_UNARY_EXPR {
+        let op = u8.trunc(pool.c[idx])
+        let inner = pool.a[idx]
+        if (op == token.TOK_BANG) or (op == token.TOK_TILDE) {
+            return bce_is_expr_trap_free_depth(st, pool, sr, strings, inner, depth + 1u32)
+        }
+        if op == token.TOK_MINUS {
+            let (is_c, _) = bce_try_eval_const_int(pool, sr, strings, id)
+            if is_c { return true }
+            return bce_is_expr_trap_free_depth(st, pool, sr, strings, inner, depth + 1u32) and
+                bce_is_neg_overflow_free(st, pool, sr, strings, inner, bce_node_ty(sr, id))
+        }
+        return false
+    }
+    if nk == ast.NODE_BINARY_EXPR {
+        let op = u8.trunc(pool.c[idx])
+        let lhs = pool.a[idx]
+        let rhs = pool.b[idx]
+        if (!bce_is_expr_trap_free_depth(st, pool, sr, strings, lhs, depth + 1u32)) or
+            (!bce_is_expr_trap_free_depth(st, pool, sr, strings, rhs, depth + 1u32)) {
+            return false
+        }
+        if (op == token.TOK_EQ_EQ) or (op == token.TOK_BANG_EQ) or (op == token.TOK_LT) or
+            (op == token.TOK_LT_EQ) or (op == token.TOK_GT) or (op == token.TOK_GT_EQ) or
+            (op == token.TOK_KW_AND) or (op == token.TOK_KW_OR) or (op == token.TOK_AMP) or
+            (op == token.TOK_PIPE) or (op == token.TOK_CARET) or (op == token.TOK_SHL) or
+            (op == token.TOK_SHR) or (op == token.TOK_PLUS_PERCENT) or (op == token.TOK_MINUS_PERCENT) or
+            (op == token.TOK_STAR_PERCENT) or (op == token.TOK_PLUS_PIPE) or (op == token.TOK_MINUS_PIPE) {
+            return true
+        }
+        let lty = bce_node_ty(sr, lhs)
+        if (op == token.TOK_PLUS) or (op == token.TOK_MINUS) or (op == token.TOK_STAR) {
+            return bce_is_binop_overflow_free(st, pool, sr, strings, lhs, rhs, op, lty)
+        }
+        if (op == token.TOK_SLASH) or (op == token.TOK_PERCENT) {
+            return bce_is_div_rem_safe(st, pool, sr, strings, lhs, rhs, lty)
+        }
+        return false
+    }
+    if nk == ast.NODE_CALL_EXPR {
+        let tk = bce_node_tk(sr, id)
+        let ok_call = (tk == sema.TGT_SLICE_LEN) or (tk == sema.TGT_VEC_LEN) or
+            (tk == sema.TGT_STRING_LEN) or (tk == sema.TGT_TEMP_VEC_LEN) or (tk == sema.TGT_TEMP_STR_LEN) or
+            (tk == sema.TGT_BUILTIN_CAST_FROM) or (tk == sema.TGT_BUILTIN_CAST_TRUNC) or
+            (tk == sema.TGT_BUILTIN_SIZE_OF) or (tk == sema.TGT_BUILTIN_ALIGN_OF) or
+            (tk == sema.TGT_DISTINCT_RAW) or (tk == sema.TGT_DISTINCT_NEW)
+        if !ok_call { return false }
+        let s = pool.a[idx]
+        let c = pool.b[idx]
+        for ai in 0u32..c {
+            let arg = bce_list_item(pool, s, ai)
+            if (pool.flags[usize.from(arg)] & ast.FLAG_INOUT) != 0u32 { return false }
+            if !bce_is_expr_trap_free_depth(st, pool, sr, strings, pool.a[usize.from(arg)], depth + 1u32) {
+                return false
+            }
+        }
+        return true
+    }
+    false
+}
+
+fn bce_resolve_ident_lid(in pool: ast.AstPool, in sr: sema.SemaResult, expr: u32, result_lid: u32, result_val_lid: u32) -> u32 {
+    if (expr != ast.INVALID_NODE) and (pool.kinds[usize.from(expr)] == ast.NODE_IDENT_EXPR) and
+        (bce_node_tk(sr, expr) == sema.TGT_LOCAL) {
+        let lid = bce_node_tgt(sr, expr)
+        if (result_lid != 0u32) and (lid == result_lid) and (result_val_lid != 0u32) {
+            return result_val_lid
+        }
+        return lid
+    }
+    0u32
+}
+
+fn bce_prove_cmp(
+    in st: BceState,
+    in pool: ast.AstPool,
+    in sr: sema.SemaResult,
+    in strings: intern.StringInterner,
+    lhs: u32,
+    rhs: u32,
+    op: u8,
+    result_lid: u32,
+    result_range: IntRange,
+    result_val_lid: u32,
+) -> bool needs Alloc {
+    let lty = bce_unwrap_distinct(sr.types, bce_node_ty(sr, lhs))
+    let rty = bce_unwrap_distinct(sr.types, bce_node_ty(sr, rhs))
+    if lty != rty { return false }
+    let (ok_i, is_s, bits) = bce_int_type_info(sr.types, lty)
+    if !ok_i { return false }
+
+    // 1. Relational local proof.
+    let llid = bce_resolve_ident_lid(pool, sr, lhs, result_lid, result_val_lid)
+    let rlid = bce_resolve_ident_lid(pool, sr, rhs, result_lid, result_val_lid)
+    if (llid != 0u32) and (rlid != 0u32) {
+        if op == token.TOK_LT {
+            if bce_is_lt_local(st, llid, rlid, is_s) { return true }
+        } else if op == token.TOK_LT_EQ {
+            if bce_is_le_local(st, llid, rlid, is_s) { return true }
+        } else if op == token.TOK_GT {
+            if bce_is_lt_local(st, rlid, llid, is_s) { return true }
+        } else if op == token.TOK_GT_EQ {
+            if bce_is_le_local(st, rlid, llid, is_s) { return true }
+        } else if op == token.TOK_EQ_EQ {
+            if bce_is_eq_local(st, llid, rlid) { return true }
+        } else if op == token.TOK_BANG_EQ {
+            if bce_is_ne_local(st, llid, rlid) { return true }
+        }
+    }
+
+    // 2. Slice window / min_len proof (e.g., `idx < Slice.len(s)` or `Slice.len(s) >= K`).
+    if !is_s {
+        if (op == token.TOK_LT) and (llid != 0u32) {
+            let slid = bce_resolve_len_expr_slice_lid(st, pool, sr, rhs)
+            if (slid != 0u32) and bce_is_window_proven(st, slid, llid, 0u64, 1u64) {
+                return true
+            }
+        }
+        if op == token.TOK_GT_EQ {
+            let slid = bce_resolve_len_expr_slice_lid(st, pool, sr, lhs)
+            let (rok, rk) = bce_try_eval_const_int(pool, sr, strings, rhs)
+            if (slid != 0u32) and rok and ((rk == 0u64) or bce_has_min_len(st, slid, rk)) {
+                return true
+            }
+        }
+        if op == token.TOK_LT_EQ {
+            let slid = bce_resolve_len_expr_slice_lid(st, pool, sr, rhs)
+            let (lok, lk) = bce_try_eval_const_int(pool, sr, strings, lhs)
+            if (slid != 0u32) and lok and ((lk == 0u64) or bce_has_min_len(st, slid, lk)) {
+                return true
+            }
+        }
+    }
+
+    // 3. Interval range proof.
+    let rl = bce_eval_expr_range(st, pool, sr, strings, lhs, result_lid, result_range, 0u32)
+    let rr = bce_eval_expr_range(st, pool, sr, strings, rhs, result_lid, result_range, 0u32)
+    if (!rl.valid) or (!rr.valid) or (rl.is_signed != is_s) or (rr.is_signed != is_s) or (rl.bits != bits) or (rr.bits != bits) {
+        return false
+    }
+    if is_s {
+        if op == token.TOK_LT { return rl.hi_s < rr.lo_s }
+        if op == token.TOK_LT_EQ { return rl.hi_s <= rr.lo_s }
+        if op == token.TOK_GT { return rl.lo_s > rr.hi_s }
+        if op == token.TOK_GT_EQ { return rl.lo_s >= rr.hi_s }
+        if op == token.TOK_EQ_EQ { return (rl.lo_s == rl.hi_s) and (rr.lo_s == rr.hi_s) and (rl.lo_s == rr.lo_s) }
+        if op == token.TOK_BANG_EQ {
+            if (rl.hi_s < rr.lo_s) or (rl.lo_s > rr.hi_s) { return true }
+            if rl.non_zero and (rr.lo_s == 0i64) and (rr.hi_s == 0i64) { return true }
+            if rr.non_zero and (rl.lo_s == 0i64) and (rl.hi_s == 0i64) { return true }
+            if rl.not_neg_one and (rr.lo_s == -1i64) and (rr.hi_s == -1i64) { return true }
+            if rr.not_neg_one and (rl.lo_s == -1i64) and (rl.hi_s == -1i64) { return true }
+        }
+        return false
+    }
+    if op == token.TOK_LT { return rl.hi_u < rr.lo_u }
+    if op == token.TOK_LT_EQ { return rl.hi_u <= rr.lo_u }
+    if op == token.TOK_GT { return rl.lo_u > rr.hi_u }
+    if op == token.TOK_GT_EQ { return rl.lo_u >= rr.hi_u }
+    if op == token.TOK_EQ_EQ { return (rl.lo_u == rl.hi_u) and (rr.lo_u == rr.hi_u) and (rl.lo_u == rr.lo_u) }
+    if op == token.TOK_BANG_EQ {
+        if (rl.hi_u < rr.lo_u) or (rl.lo_u > rr.hi_u) { return true }
+        if rl.non_zero and (rr.hi_u == 0u64) { return true }
+        if rr.non_zero and (rl.hi_u == 0u64) { return true }
+    }
+    false
+}
+
+fn bce_is_cond_proven_depth(
+    in st: BceState,
+    in pool: ast.AstPool,
+    in sr: sema.SemaResult,
+    in strings: intern.StringInterner,
+    cond_node: u32,
+    negated: bool,
+    result_lid: u32,
+    result_range: IntRange,
+    result_val_lid: u32,
+    depth: u32,
+) -> bool needs Alloc {
+    if (cond_node == ast.INVALID_NODE) or (depth > 16u32) { return false }
+    let idx = usize.from(cond_node)
+    let nk = pool.kinds[idx]
+    if nk == ast.NODE_LITERAL_EXPR {
+        let ltk = u8.trunc(pool.c[idx])
+        if ltk == token.TOK_KW_TRUE { return !negated }
+        if ltk == token.TOK_KW_FALSE { return negated }
+        return false
+    }
+    if nk == ast.NODE_UNARY_EXPR {
+        if u8.trunc(pool.c[idx]) == token.TOK_BANG {
+            return bce_is_cond_proven_depth(st, pool, sr, strings, pool.a[idx], !negated, result_lid, result_range, result_val_lid, depth + 1u32)
+        }
+        return false
+    }
+    if nk != ast.NODE_BINARY_EXPR { return false }
+    let op = u8.trunc(pool.c[idx])
+    let lhs = pool.a[idx]
+    let rhs = pool.b[idx]
+    if (!negated) and (op == token.TOK_KW_AND) {
+        return bce_is_cond_proven_depth(st, pool, sr, strings, lhs, false, result_lid, result_range, result_val_lid, depth + 1u32) and
+            bce_is_cond_proven_depth(st, pool, sr, strings, rhs, false, result_lid, result_range, result_val_lid, depth + 1u32)
+    }
+    if (!negated) and (op == token.TOK_KW_OR) {
+        return bce_is_cond_proven_depth(st, pool, sr, strings, lhs, false, result_lid, result_range, result_val_lid, depth + 1u32) or
+            bce_is_cond_proven_depth(st, pool, sr, strings, rhs, false, result_lid, result_range, result_val_lid, depth + 1u32)
+    }
+    if negated and (op == token.TOK_KW_OR) {
+        return bce_is_cond_proven_depth(st, pool, sr, strings, lhs, true, result_lid, result_range, result_val_lid, depth + 1u32) and
+            bce_is_cond_proven_depth(st, pool, sr, strings, rhs, true, result_lid, result_range, result_val_lid, depth + 1u32)
+    }
+    if negated and (op == token.TOK_KW_AND) {
+        return bce_is_cond_proven_depth(st, pool, sr, strings, lhs, true, result_lid, result_range, result_val_lid, depth + 1u32) or
+            bce_is_cond_proven_depth(st, pool, sr, strings, rhs, true, result_lid, result_range, result_val_lid, depth + 1u32)
+    }
+    var eff_op = op
+    if negated {
+        if op == token.TOK_LT { eff_op = token.TOK_GT_EQ }
+        else if op == token.TOK_LT_EQ { eff_op = token.TOK_GT }
+        else if op == token.TOK_GT { eff_op = token.TOK_LT_EQ }
+        else if op == token.TOK_GT_EQ { eff_op = token.TOK_LT }
+        else if op == token.TOK_EQ_EQ { eff_op = token.TOK_BANG_EQ }
+        else if op == token.TOK_BANG_EQ { eff_op = token.TOK_EQ_EQ }
+        else { return false }
+    } else if (op != token.TOK_LT) and (op != token.TOK_LT_EQ) and (op != token.TOK_GT) and
+        (op != token.TOK_GT_EQ) and (op != token.TOK_EQ_EQ) and (op != token.TOK_BANG_EQ) {
+        return false
+    }
+    bce_prove_cmp(st, pool, sr, strings, lhs, rhs, eff_op, result_lid, result_range, result_val_lid)
+}
+
+// Returns true iff `cond_node` is side-effect-free, trap-free, and mathematically proven to evaluate to `true`.
+pub fn bce_is_cond_proven_true(
+    in st: BceState,
+    in pool: ast.AstPool,
+    in sr: sema.SemaResult,
+    in strings: intern.StringInterner,
+    cond_node: u32,
+    result_lid: u32,
+    result_range: IntRange,
+    result_val_lid: u32,
+) -> bool needs Alloc {
+    if !bce_is_expr_trap_free_depth(st, pool, sr, strings, cond_node, 0u32) {
+        return false
+    }
+    bce_is_cond_proven_depth(st, pool, sr, strings, cond_node, false, result_lid, result_range, result_val_lid, 0u32)
+}
+
+// Returns true when `blk` unconditionally diverges (return, break, continue, fail, or assert(false)).
+pub fn bce_is_block_diverging(in pool: ast.AstPool, in sr: sema.SemaResult, blk: u32) -> bool {
+    if blk == ast.INVALID_NODE { return false }
+    if bce_node_ty(sr, blk) == types.TY_NEVER { return true }
+    let bi = usize.from(blk)
+    if pool.kinds[bi] != ast.NODE_BLOCK { return false }
+    let st_s = pool.a[bi]
+    let st_c = pool.b[bi]
+    if st_c == 0u32 { return false }
+    let last = bce_list_item(pool, st_s, st_c - 1u32)
+    let lk = pool.kinds[usize.from(last)]
+    if (lk == ast.NODE_RETURN_STMT) or (lk == ast.NODE_BREAK_STMT) or (lk == ast.NODE_CONTINUE_STMT) {
+        return true
+    }
+    if lk == ast.NODE_EXPR_STMT {
+        let e = pool.a[usize.from(last)]
+        if e != ast.INVALID_NODE {
+            if bce_node_ty(sr, e) == types.TY_NEVER { return true }
+            if (pool.kinds[usize.from(e)] == ast.NODE_CALL_EXPR) and (bce_node_tk(sr, e) == sema.TGT_BUILTIN_ASSERT) and
+                (pool.b[usize.from(e)] == 1u32) {
+                let arg = bce_list_item(pool, pool.a[usize.from(e)], 0u32)
+                let ae = pool.a[usize.from(arg)]
+                if (ae != ast.INVALID_NODE) and (pool.kinds[usize.from(ae)] == ast.NODE_LITERAL_EXPR) and
+                    (u8.trunc(pool.c[usize.from(ae)]) == token.TOK_KW_FALSE) {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+// Fail-closed invalidation of all facts referencing locals mutated anywhere in `id` (shared by C11 and native).
+pub fn bce_invalidate_mutated_in_expr_state(
+    inout st: BceState,
+    in pool: ast.AstPool,
+    in sr: sema.SemaResult,
+    id: u32,
+    has_closures: bool,
+) {
+    if id == ast.INVALID_NODE { return }
+    let idx = usize.from(id)
+    let nk = pool.kinds[idx]
+    if (nk == ast.NODE_LITERAL_EXPR) or (nk == ast.NODE_IDENT_EXPR) or (nk == ast.NODE_DOT_VARIANT_EXPR) {
+        return
+    }
+    if (nk == ast.NODE_UNARY_EXPR) or (nk == ast.NODE_MOVE_EXPR) or (nk == ast.NODE_FIELD_EXPR) or
+        (nk == ast.NODE_TUPLE_INDEX_EXPR) or (nk == ast.NODE_TRY_EXPR) or (nk == ast.NODE_FAIL_EXPR) {
+        bce_invalidate_mutated_in_expr_state(inout st, pool, sr, pool.a[idx], has_closures)
+        return
+    }
+    if (nk == ast.NODE_BINARY_EXPR) or (nk == ast.NODE_COALESCE_EXPR) or (nk == ast.NODE_RANGE_EXPR) or
+        (nk == ast.NODE_INDEX_EXPR) or (nk == ast.NODE_CATCH_EXPR) {
+        bce_invalidate_mutated_in_expr_state(inout st, pool, sr, pool.a[idx], has_closures)
+        bce_invalidate_mutated_in_expr_state(inout st, pool, sr, pool.b[idx], has_closures)
+        return
+    }
+    if nk == ast.NODE_GENERIC_APPLY_EXPR {
+        bce_invalidate_mutated_in_expr_state(inout st, pool, sr, pool.c[idx], has_closures)
+        return
+    }
+    if (nk == ast.NODE_TRUST_EXPR) or (nk == ast.NODE_LOOP_EXPR) {
+        bce_invalidate_mutated_in_block_state(inout st, pool, sr, pool.a[idx], has_closures)
+        return
+    }
+    if nk == ast.NODE_BLOCK {
+        bce_invalidate_mutated_in_block_state(inout st, pool, sr, id, has_closures)
+        return
+    }
+    if nk == ast.NODE_IF_EXPR {
+        bce_invalidate_mutated_in_expr_state(inout st, pool, sr, pool.a[idx], has_closures)
+        bce_invalidate_mutated_in_block_state(inout st, pool, sr, pool.b[idx], has_closures)
+        let el = pool.c[idx]
+        if el != ast.INVALID_NODE {
+            if pool.kinds[usize.from(el)] == ast.NODE_BLOCK {
+                bce_invalidate_mutated_in_block_state(inout st, pool, sr, el, has_closures)
+            } else {
+                bce_invalidate_mutated_in_expr_state(inout st, pool, sr, el, has_closures)
+            }
+        }
+        return
+    }
+    if nk == ast.NODE_MATCH_EXPR {
+        bce_invalidate_mutated_in_expr_state(inout st, pool, sr, pool.c[idx], has_closures)
+        let as_ = pool.a[idx]
+        let ac = pool.b[idx]
+        for ai in 0u32..ac {
+            let arm = bce_list_item(pool, as_, ai)
+            bce_invalidate_mutated_in_expr_state(inout st, pool, sr, pool.b[usize.from(arm)], has_closures)
+            let body = pool.c[usize.from(arm)]
+            if body != ast.INVALID_NODE {
+                if pool.kinds[usize.from(body)] == ast.NODE_BLOCK {
+                    bce_invalidate_mutated_in_block_state(inout st, pool, sr, body, has_closures)
+                } else {
+                    bce_invalidate_mutated_in_expr_state(inout st, pool, sr, body, has_closures)
+                }
+            }
+        }
+        return
+    }
+    if nk == ast.NODE_STRUCT_LIT_EXPR {
+        let fs = pool.a[idx]
+        let fc = pool.b[idx]
+        for fi in 0u32..fc {
+            let finit = bce_list_item(pool, fs, fi)
+            bce_invalidate_mutated_in_expr_state(inout st, pool, sr, pool.a[usize.from(finit)], has_closures)
+        }
+        return
+    }
+    if (nk == ast.NODE_TUPLE_EXPR) or (nk == ast.NODE_ARRAY_EXPR) {
+        let es = pool.a[idx]
+        let ec = pool.b[idx]
+        for ei in 0u32..ec {
+            bce_invalidate_mutated_in_expr_state(inout st, pool, sr, bce_list_item(pool, es, ei), has_closures)
+        }
+        return
+    }
+    if nk == ast.NODE_LAMBDA_EXPR {
+        let lbody = pool.extra[idx]
+        if lbody != ast.INVALID_NODE {
+            if pool.kinds[usize.from(lbody)] == ast.NODE_BLOCK {
+                bce_invalidate_mutated_in_block_state(inout st, pool, sr, lbody, has_closures)
+            } else {
+                bce_invalidate_mutated_in_expr_state(inout st, pool, sr, lbody, has_closures)
+            }
+        }
+        return
+    }
+    if nk == ast.NODE_CALL_EXPR {
+        bce_invalidate_mutated_in_expr_state(inout st, pool, sr, pool.c[idx], has_closures)
+        let tk = bce_node_tk(sr, id)
+        if (tk == sema.TGT_CLOSURE_CALL) or (tk == sema.TGT_CAP_CALL) or ((tk == sema.TGT_FN) and has_closures) {
+            bce_clear(inout st)
+            return
+        }
+        let s = pool.a[idx]
+        let c = pool.b[idx]
+        for ai in 0u32..c {
+            let arg = bce_list_item(pool, s, ai)
+            let ae = pool.a[usize.from(arg)]
+            if (pool.flags[usize.from(arg)] & ast.FLAG_INOUT) != 0u32 {
+                if !((tk == sema.TGT_SIMD_OP) and (ai == 0u32)) {
+                    let root = bce_place_root_local(pool, sr, ae)
+                    if root != 0u32 {
+                        bce_invalidate_local(inout st, root)
+                    } else if !bce_is_indexed_place(pool, ae) {
+                        bce_clear(inout st)
+                    }
+                }
+            }
+            bce_invalidate_mutated_in_expr_state(inout st, pool, sr, ae, has_closures)
+        }
+        if tk == sema.TGT_TABLE_EACH {
+            let ti = usize.from(bce_node_tgt(sr, id))
+            if ti < Vec.len(sr.table_eaches) {
+                bce_invalidate_mutated_in_expr_state(inout st, pool, sr, sr.table_eaches[ti].table_expr, has_closures)
+                let lam = sr.table_eaches[ti].lambda_expr
+                if (lam != ast.INVALID_NODE) and (bce_node_tk(sr, lam) == sema.TGT_LAMBDA) {
+                    let lbody = pool.extra[usize.from(sr.lambdas[usize.from(bce_node_tgt(sr, lam))].expr_node)]
+                    if lbody != ast.INVALID_NODE {
+                        if pool.kinds[usize.from(lbody)] == ast.NODE_BLOCK {
+                            bce_invalidate_mutated_in_block_state(inout st, pool, sr, lbody, has_closures)
+                        } else {
+                            bce_invalidate_mutated_in_expr_state(inout st, pool, sr, lbody, has_closures)
+                        }
+                    }
+                }
+            }
+        }
+        return
+    }
+    bce_clear(inout st)
+}
+
+fn bce_invalidate_pattern_locals_state(inout st: BceState, in pool: ast.AstPool, in sr: sema.SemaResult, pat: u32) {
+    if pat == ast.INVALID_NODE { return }
+    let pi = usize.from(pat)
+    let pk = pool.kinds[pi]
+    if bce_node_tk(sr, pat) == sema.TGT_LOCAL {
+        bce_invalidate_local(inout st, bce_node_tgt(sr, pat))
+        return
+    }
+    if (pk == ast.NODE_PATTERN_PATH) or (pk == ast.NODE_PATTERN_DOT_VARIANT) or
+        (pk == ast.NODE_PATTERN_TUPLE) or (pk == ast.NODE_PATTERN_OR) {
+        let s = pool.a[pi]
+        let c = pool.b[pi]
+        for i in 0u32..c {
+            bce_invalidate_pattern_locals_state(inout st, pool, sr, bce_list_item(pool, s, i))
+        }
+        return
+    }
+    if pk == ast.NODE_PATTERN_STRUCT {
+        let s = pool.a[pi]
+        let c = pool.b[pi]
+        for i in 0u32..c {
+            let pf = bce_list_item(pool, s, i)
+            if pf != ast.INVALID_NODE {
+                bce_invalidate_pattern_locals_state(inout st, pool, sr, pool.a[usize.from(pf)])
+            }
+        }
+    }
+}
+
+pub fn bce_invalidate_mutated_in_block_state(
+    inout st: BceState,
+    in pool: ast.AstPool,
+    in sr: sema.SemaResult,
+    blk: u32,
+    has_closures: bool,
+) {
+    if blk == ast.INVALID_NODE { return }
+    let bi = usize.from(blk)
+    let st_s = pool.a[bi]
+    let st_c = pool.b[bi]
+    for i in 0u32..st_c {
+        let snode = bce_list_item(pool, st_s, i)
+        let si = usize.from(snode)
+        let k = pool.kinds[si]
+        if k == ast.NODE_LET_STMT {
+            bce_invalidate_pattern_locals_state(inout st, pool, sr, pool.a[si])
+            bce_invalidate_mutated_in_expr_state(inout st, pool, sr, pool.c[si], has_closures)
+        } else if k == ast.NODE_VAR_STMT {
+            bce_invalidate_local(inout st, bce_node_tgt(sr, snode))
+            bce_invalidate_mutated_in_expr_state(inout st, pool, sr, pool.b[si], has_closures)
+        } else if k == ast.NODE_ASSIGN_STMT {
+            let root = bce_place_root_local(pool, sr, pool.a[si])
+            if root != 0u32 {
+                bce_invalidate_local(inout st, root)
+            } else if !bce_is_indexed_place(pool, pool.a[si]) {
+                bce_clear(inout st)
+            }
+            bce_invalidate_mutated_in_expr_state(inout st, pool, sr, pool.a[si], has_closures)
+            bce_invalidate_mutated_in_expr_state(inout st, pool, sr, pool.b[si], has_closures)
+        } else if k == ast.NODE_FOR_STMT {
+            bce_invalidate_pattern_locals_state(inout st, pool, sr, pool.a[si])
+            bce_invalidate_mutated_in_expr_state(inout st, pool, sr, pool.b[si], has_closures)
+            bce_invalidate_mutated_in_block_state(inout st, pool, sr, pool.c[si], has_closures)
+        } else if k == ast.NODE_WITH_STMT {
+            let bs = pool.a[si]
+            let bc = pool.b[si]
+            for bi2 in 0u32..bc {
+                let bind = bce_list_item(pool, bs, bi2)
+                bce_invalidate_mutated_in_expr_state(inout st, pool, sr, pool.a[usize.from(bind)], has_closures)
+            }
+            bce_invalidate_mutated_in_block_state(inout st, pool, sr, pool.c[si], has_closures)
+        } else if (k == ast.NODE_RETURN_STMT) or (k == ast.NODE_BREAK_STMT) or (k == ast.NODE_EXPR_STMT) or
+            (k == ast.NODE_DEFER_STMT) or (k == ast.NODE_ERRDEFER_STMT) {
+            bce_invalidate_mutated_in_expr_state(inout st, pool, sr, pool.a[si], has_closures)
+        } else if k == ast.NODE_SCOPE_STMT {
+            bce_invalidate_mutated_in_block_state(inout st, pool, sr, pool.a[si], has_closures)
+        } else if k == ast.NODE_WEAK_STMT {
+            bce_invalidate_mutated_in_expr_state(inout st, pool, sr, pool.a[si], has_closures)
+            bce_invalidate_mutated_in_block_state(inout st, pool, sr, pool.b[si], has_closures)
+            bce_invalidate_mutated_in_block_state(inout st, pool, sr, pool.c[si], has_closures)
+        } else if k == ast.NODE_CONTINUE_STMT {
+            // No mutations.
+        } else if k == ast.NODE_BLOCK {
+            bce_invalidate_mutated_in_block_state(inout st, pool, sr, snode, has_closures)
+        } else {
+            bce_clear(inout st)
+        }
+    }
+}
+
+// Returns true when `target_lid` may be mutated anywhere in `blk` (fail-closed).
+pub fn bce_is_local_mutated_in_block(
+    in pool: ast.AstPool,
+    in sr: sema.SemaResult,
+    blk: u32,
+    target_lid: u32,
+    has_closures: bool,
+) -> bool {
+    if (blk == ast.INVALID_NODE) or (target_lid == 0u32) { return false }
+    let bi = usize.from(blk)
+    let st_s = pool.a[bi]
+    let st_c = pool.b[bi]
+    for i in 0u32..st_c {
+        let snode = bce_list_item(pool, st_s, i)
+        let si = usize.from(snode)
+        let k = pool.kinds[si]
+        if k == ast.NODE_LET_STMT {
+            if bce_is_local_mutated_in_expr(pool, sr, pool.c[si], target_lid, has_closures) { return true }
+        } else if k == ast.NODE_VAR_STMT {
+            if bce_node_tgt(sr, snode) == target_lid { return true }
+            if bce_is_local_mutated_in_expr(pool, sr, pool.b[si], target_lid, has_closures) { return true }
+        } else if k == ast.NODE_ASSIGN_STMT {
+            if bce_place_root_local(pool, sr, pool.a[si]) == target_lid { return true }
+            if bce_is_local_mutated_in_expr(pool, sr, pool.a[si], target_lid, has_closures) { return true }
+            if bce_is_local_mutated_in_expr(pool, sr, pool.b[si], target_lid, has_closures) { return true }
+        } else if k == ast.NODE_FOR_STMT {
+            if bce_is_local_mutated_in_expr(pool, sr, pool.b[si], target_lid, has_closures) { return true }
+            if bce_is_local_mutated_in_block(pool, sr, pool.c[si], target_lid, has_closures) { return true }
+        } else if (k == ast.NODE_RETURN_STMT) or (k == ast.NODE_BREAK_STMT) or (k == ast.NODE_EXPR_STMT) or
+            (k == ast.NODE_DEFER_STMT) or (k == ast.NODE_ERRDEFER_STMT) {
+            if bce_is_local_mutated_in_expr(pool, sr, pool.a[si], target_lid, has_closures) { return true }
+        } else if k == ast.NODE_BLOCK {
+            if bce_is_local_mutated_in_block(pool, sr, snode, target_lid, has_closures) { return true }
+        } else if k != ast.NODE_CONTINUE_STMT {
+            return true
+        }
+    }
+    false
+}
+
+pub fn bce_is_local_mutated_in_expr(
+    in pool: ast.AstPool,
+    in sr: sema.SemaResult,
+    id: u32,
+    target_lid: u32,
+    has_closures: bool,
+) -> bool {
+    if (id == ast.INVALID_NODE) or (target_lid == 0u32) { return false }
+    let idx = usize.from(id)
+    let nk = pool.kinds[idx]
+    if (nk == ast.NODE_LITERAL_EXPR) or (nk == ast.NODE_IDENT_EXPR) or (nk == ast.NODE_DOT_VARIANT_EXPR) {
+        return false
+    }
+    if (nk == ast.NODE_UNARY_EXPR) or (nk == ast.NODE_MOVE_EXPR) or (nk == ast.NODE_FIELD_EXPR) or
+        (nk == ast.NODE_TUPLE_INDEX_EXPR) or (nk == ast.NODE_TRY_EXPR) or (nk == ast.NODE_FAIL_EXPR) {
+        return bce_is_local_mutated_in_expr(pool, sr, pool.a[idx], target_lid, has_closures)
+    }
+    if (nk == ast.NODE_BINARY_EXPR) or (nk == ast.NODE_COALESCE_EXPR) or (nk == ast.NODE_RANGE_EXPR) or
+        (nk == ast.NODE_INDEX_EXPR) or (nk == ast.NODE_CATCH_EXPR) {
+        return bce_is_local_mutated_in_expr(pool, sr, pool.a[idx], target_lid, has_closures) or
+            bce_is_local_mutated_in_expr(pool, sr, pool.b[idx], target_lid, has_closures)
+    }
+    if nk == ast.NODE_BLOCK {
+        return bce_is_local_mutated_in_block(pool, sr, id, target_lid, has_closures)
+    }
+    if (nk == ast.NODE_LOOP_EXPR) or (nk == ast.NODE_TRUST_EXPR) {
+        return bce_is_local_mutated_in_block(pool, sr, pool.a[idx], target_lid, has_closures)
+    }
+    if nk == ast.NODE_IF_EXPR {
+        if bce_is_local_mutated_in_expr(pool, sr, pool.a[idx], target_lid, has_closures) { return true }
+        if bce_is_local_mutated_in_block(pool, sr, pool.b[idx], target_lid, has_closures) { return true }
+        let el = pool.c[idx]
+        if el != ast.INVALID_NODE {
+            if pool.kinds[usize.from(el)] == ast.NODE_BLOCK {
+                return bce_is_local_mutated_in_block(pool, sr, el, target_lid, has_closures)
+            }
+            return bce_is_local_mutated_in_expr(pool, sr, el, target_lid, has_closures)
+        }
+        return false
+    }
+    if nk == ast.NODE_CALL_EXPR {
+        if bce_is_local_mutated_in_expr(pool, sr, pool.c[idx], target_lid, has_closures) { return true }
+        let tk = bce_node_tk(sr, id)
+        if (tk == sema.TGT_CLOSURE_CALL) or (tk == sema.TGT_CAP_CALL) or ((tk == sema.TGT_FN) and has_closures) { return true }
+        let s = pool.a[idx]
+        let c = pool.b[idx]
+        for ai in 0u32..c {
+            let arg = bce_list_item(pool, s, ai)
+            let ae = pool.a[usize.from(arg)]
+            if ((pool.flags[usize.from(arg)] & ast.FLAG_INOUT) != 0u32) and (bce_place_root_local(pool, sr, ae) == target_lid) {
+                return true
+            }
+            if bce_is_local_mutated_in_expr(pool, sr, ae, target_lid, has_closures) { return true }
+        }
+        if tk == sema.TGT_TABLE_EACH {
+            let ti = usize.from(bce_node_tgt(sr, id))
+            if ti < Vec.len(sr.table_eaches) {
+                if bce_is_local_mutated_in_expr(pool, sr, sr.table_eaches[ti].table_expr, target_lid, has_closures) {
+                    return true
+                }
+                let lam = sr.table_eaches[ti].lambda_expr
+                if (lam != ast.INVALID_NODE) and (bce_node_tk(sr, lam) == sema.TGT_LAMBDA) {
+                    let lbody = pool.extra[usize.from(sr.lambdas[usize.from(bce_node_tgt(sr, lam))].expr_node)]
+                    if lbody != ast.INVALID_NODE {
+                        if pool.kinds[usize.from(lbody)] == ast.NODE_BLOCK {
+                            return bce_is_local_mutated_in_block(pool, sr, lbody, target_lid, has_closures)
+                        }
+                        return bce_is_local_mutated_in_expr(pool, sr, lbody, target_lid, has_closures)
+                    }
+                }
+            }
+            return true
+        }
+        return false
+    }
+    true
 }

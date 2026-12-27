@@ -15,6 +15,7 @@ import emit_c_types
 import escape
 import intern
 import modules
+import native_bce
 import rvsdg
 import sema
 import source
@@ -154,6 +155,144 @@ fn emit_block(
     result
 }
 
+fn c_block_tail_expr(in pool: ast.AstPool, blk: u32) -> u32 {
+    if (blk == ast.INVALID_NODE) or (pool.kinds[usize.from(blk)] != ast.NODE_BLOCK) {
+        return ast.INVALID_NODE
+    }
+    let bi = usize.from(blk)
+    let st_s = pool.a[bi]
+    let st_c = pool.b[bi]
+    if st_c == 0u32 { return ast.INVALID_NODE }
+    for i in 0u32..st_c {
+        let sk = pool.kinds[usize.from(emit_c_model.list_item(pool, st_s, i))]
+        if (sk == ast.NODE_DEFER_STMT) or (sk == ast.NODE_ERRDEFER_STMT) {
+            return ast.INVALID_NODE
+        }
+    }
+    let last = emit_c_model.list_item(pool, st_s, st_c - 1u32)
+    let lk = pool.kinds[usize.from(last)]
+    if lk == ast.NODE_EXPR_STMT {
+        return pool.a[usize.from(last)]
+    }
+    if lk == ast.NODE_BLOCK {
+        return c_block_tail_expr(pool, last)
+    }
+    ast.INVALID_NODE
+}
+
+fn emit_c_fn_requires(
+    inout em: emit_c_model.Emitter,
+    in pool: ast.AstPool,
+    in sr: sema.SemaResult,
+    in rm: rvsdg.RvsdgModule,
+    in sm: source.SourceMap,
+    in strings: intern.StringInterner,
+    fi: usize,
+    inout dst: String,
+    ind: u32,
+    inout diags: diag.DiagBag,
+) needs Alloc {
+    let has_closures = Vec.len(sr.lambdas) > 0usize
+    let rn = Vec.len(sr.fns[fi].requires_exprs)
+    for ri in 0usize..rn {
+        let req_expr = sr.fns[fi].requires_exprs[ri]
+        let proven = native_bce.bce_is_cond_proven_true(
+            em.bce, pool, sr, strings, req_expr, 0u32, native_bce.int_range_invalid(), 0u32,
+        )
+        if !proven {
+            let cond = emit_expr(inout em, pool, sr, rm, sm, strings, req_expr, inout dst, ind, inout diags)
+            if (emit_c_model.node_ty(sr, req_expr) != types.TY_NEVER) and (!String.is_empty(cond)) {
+                emit_c_model.push_indent(inout dst, ind)
+                emit_c_model.push_owned(inout dst, String.fmt("if (STRIA_UNLIKELY(!({}))) {{ stria_trap(\"precondition failed\"); }}\n", String.as_str(cond)))
+            }
+        }
+        native_bce.bce_record_cond_facts(inout em.bce, pool, sr, strings, req_expr, false)
+        native_bce.bce_invalidate_mutated_in_expr_state(inout em.bce, pool, sr, req_expr, has_closures)
+    }
+}
+
+fn emit_c_fn_ensures(
+    inout em: emit_c_model.Emitter,
+    in pool: ast.AstPool,
+    in sr: sema.SemaResult,
+    in rm: rvsdg.RvsdgModule,
+    in sm: source.SourceMap,
+    in strings: intern.StringInterner,
+    fi: usize,
+    ret_expr: u32,
+    ret_c_val: Str,
+    has_ret_val: bool,
+    inout dst: String,
+    ind: u32,
+    inout diags: diag.DiagBag,
+) needs Alloc {
+    let en = Vec.len(sr.fns[fi].ensures_exprs)
+    if en == 0usize { return }
+    let has_closures = Vec.len(sr.lambdas) > 0usize
+    let res_lid = sr.fns[fi].ensures_result_local_id
+    let ret_r = if has_ret_val and (ret_expr != ast.INVALID_NODE) {
+        native_bce.bce_eval_expr_range(em.bce, pool, sr, strings, ret_expr, 0u32, native_bce.int_range_invalid(), 0u32)
+    } else {
+        native_bce.int_range_invalid()
+    }
+    let ret_alias_lid = if has_ret_val and (ret_expr != ast.INVALID_NODE) and
+        (pool.kinds[usize.from(ret_expr)] == ast.NODE_IDENT_EXPR) and
+        (emit_c_model.node_tk(sr, ret_expr) == sema.TGT_LOCAL) {
+        emit_c_model.node_tgt(sr, ret_expr)
+    } else {
+        0u32
+    }
+
+    var any_unproven = false
+    for ei in 0usize..en {
+        let ens_expr = sr.fns[fi].ensures_exprs[ei]
+        if !native_bce.bce_is_cond_proven_true(em.bce, pool, sr, strings, ens_expr, res_lid, ret_r, ret_alias_lid) {
+            any_unproven = true
+            break
+        }
+    }
+    if !any_unproven { return }
+
+    let saved_cur_fn_idx = em.cur_fn_idx
+    em.cur_fn_idx = usize.from(sema.INVALID_INDEX)
+    let bce_saved = native_bce.bce_clone(em.bce)
+    if has_ret_val and (res_lid != 0u32) {
+        if ret_r.valid {
+            native_bce.bce_record_int_range(inout em.bce, res_lid, ret_r)
+        }
+        if ret_alias_lid != 0u32 {
+            native_bce.bce_record_eq_local(inout em.bce, res_lid, ret_alias_lid)
+        }
+    }
+    emit_c_model.push_indent(inout dst, ind)
+    String.push_str(inout dst, "{\n")
+    if has_ret_val and (res_lid != 0u32) {
+        let rct = emit_c_model.c_type(sr.types, strings, sr.fns[fi].return_type)
+        let rnm = emit_c_model.local_c_name(sr, strings, res_lid)
+        emit_c_model.push_indent(inout dst, ind + 1u32)
+        emit_c_model.push_owned(inout dst, String.fmt("{} {} = {};\n", String.as_str(rct), String.as_str(rnm), ret_c_val))
+        emit_c_model.push_indent(inout dst, ind + 1u32)
+        emit_c_model.push_owned(inout dst, String.fmt("(void){};\n", String.as_str(rnm)))
+    }
+    for ei in 0usize..en {
+        let ens_expr = sr.fns[fi].ensures_exprs[ei]
+        let proven = native_bce.bce_is_cond_proven_true(em.bce, pool, sr, strings, ens_expr, res_lid, ret_r, ret_alias_lid)
+        if !proven {
+            let cond = emit_expr(inout em, pool, sr, rm, sm, strings, ens_expr, inout dst, ind + 1u32, inout diags)
+            if (emit_c_model.node_ty(sr, ens_expr) != types.TY_NEVER) and (!String.is_empty(cond)) {
+                emit_c_model.push_indent(inout dst, ind + 1u32)
+                emit_c_model.push_owned(inout dst, String.fmt("if (STRIA_UNLIKELY(!({}))) {{ stria_trap(\"postcondition failed\"); }}\n", String.as_str(cond)))
+            }
+        }
+        native_bce.bce_record_cond_facts(inout em.bce, pool, sr, strings, ens_expr, false)
+        native_bce.bce_invalidate_mutated_in_expr_state(inout em.bce, pool, sr, ens_expr, has_closures)
+    }
+    emit_c_model.push_indent(inout dst, ind)
+    String.push_str(inout dst, "}\n")
+    native_bce.bce_copy_from(inout em.bce, bce_saved)
+    em.cur_fn_idx = saved_cur_fn_idx
+}
+
 fn emit_packed_field_assign(
     inout em: emit_c_model.Emitter,
     in pool: ast.AstPool,
@@ -221,8 +360,31 @@ fn emit_for_stmt(
         let inclusive = (pool.flags[usize.from(iter)] & ast.FLAG_INCLUSIVE) != 0u32
         let lo_node = pool.a[usize.from(iter)]
         let hi_node = pool.b[usize.from(iter)]
+        let has_closures = Vec.len(sr.lambdas) > 0usize
+        let for_ind_lid = if (pat != ast.INVALID_NODE) and (emit_c_model.node_tk(sr, pat) == sema.TGT_LOCAL) {
+            emit_c_model.node_tgt(sr, pat)
+        } else {
+            0u32
+        }
+        let for_start_r = if (for_ind_lid != 0u32) and native_bce.bce_is_side_effect_free_expr(pool, sr, lo_node) {
+            native_bce.bce_eval_expr_range(em.bce, pool, sr, strings, lo_node, 0u32, native_bce.int_range_invalid(), 0u32)
+        } else {
+            native_bce.int_range_invalid()
+        }
+        let for_start_mut = (lo_node != ast.INVALID_NODE) and (pool.kinds[usize.from(lo_node)] == ast.NODE_IDENT_EXPR) and
+            (emit_c_model.node_tk(sr, lo_node) == sema.TGT_LOCAL) and
+            (native_bce.bce_is_local_mutated_in_expr(pool, sr, hi_node, emit_c_model.node_tgt(sr, lo_node), has_closures) or
+                native_bce.bce_is_local_mutated_in_block(pool, sr, body, emit_c_model.node_tgt(sr, lo_node), has_closures))
+        let for_end_mut = (hi_node != ast.INVALID_NODE) and (pool.kinds[usize.from(hi_node)] == ast.NODE_IDENT_EXPR) and
+            (emit_c_model.node_tk(sr, hi_node) == sema.TGT_LOCAL) and
+            native_bce.bce_is_local_mutated_in_block(pool, sr, body, emit_c_model.node_tgt(sr, hi_node), has_closures)
         let lo = emit_expr(inout em, pool, sr, rm, sm, strings, lo_node, inout dst, ind, inout diags)
         if (emit_c_model.node_ty(sr, lo_node) == types.TY_NEVER) or String.is_empty(lo) { return }
+        let for_end_r = if (for_ind_lid != 0u32) and native_bce.bce_is_side_effect_free_expr(pool, sr, hi_node) {
+            native_bce.bce_eval_expr_range(em.bce, pool, sr, strings, hi_node, 0u32, native_bce.int_range_invalid(), 0u32)
+        } else {
+            native_bce.int_range_invalid()
+        }
         let hi = emit_expr(inout em, pool, sr, rm, sm, strings, hi_node, inout dst, ind, inout diags)
         if (emit_c_model.node_ty(sr, hi_node) == types.TY_NEVER) or String.is_empty(hi) or (elem_ty == types.TY_NEVER) {
             emit_c_model.push_indent(inout dst, ind)
@@ -239,6 +401,14 @@ fn emit_for_stmt(
         emit_c_model.push_indent(inout dst, ind + 1u32)
         emit_c_model.push_owned(inout dst, String.fmt("for ({} {} = {}; {} {} {}; ) {{\n", String.as_str(ect), String.as_str(iv), String.as_str(lo), String.as_str(iv), if inclusive { "<=" } else { "<" }, String.as_str(hi_tmp)))
 
+        let bce_saved = native_bce.bce_clone(em.bce)
+        native_bce.bce_invalidate_mutated_in_block_state(inout em.bce, pool, sr, body, has_closures)
+        if for_ind_lid != 0u32 {
+            native_bce.bce_record_for_range_facts(
+                inout em.bce, pool, sr, for_ind_lid, lo_node, hi_node, inclusive,
+                for_start_r, for_end_r, for_start_mut, for_end_mut,
+            )
+        }
         emit_c_model.push_scope(inout em)
         let loop_depth = Vec.len(em.scopes) - 1usize
         Vec.push(inout em.loops, emit_c_model.LoopTarget.{
@@ -253,6 +423,8 @@ fn emit_for_stmt(
         })
         emit_c_patterns.emit_bind_pattern(inout em, pool, sr, strings, pat, String.as_str(iv), elem_ty, inout dst, ind + 2u32, true)
         let _ = emit_block(inout em, pool, sr, rm, sm, strings, body, false, inout dst, ind + 2u32, inout diags)
+        native_bce.bce_copy_from(inout em.bce, bce_saved)
+        native_bce.bce_invalidate_mutated_in_block_state(inout em.bce, pool, sr, body, has_closures)
         let ln = Vec.len(em.loops)
         let used_brk = em.loops[ln - 1usize].used_break
         let used_cont = em.loops[ln - 1usize].used_continue
@@ -444,7 +616,11 @@ fn emit_for_stmt(
         } else {
             emit_c_patterns.emit_bind_pattern(inout em, pool, sr, strings, pat, String.as_str(elem_val_expr), elem_ty, inout dst, ind + 2u32, false)
         }
+        let bce_saved = native_bce.bce_clone(em.bce)
+        native_bce.bce_invalidate_mutated_in_block_state(inout em.bce, pool, sr, body, true)
         let _ = emit_block(inout em, pool, sr, rm, sm, strings, body, false, inout dst, ind + 2u32, inout diags)
+        native_bce.bce_copy_from(inout em.bce, bce_saved)
+        native_bce.bce_invalidate_mutated_in_block_state(inout em.bce, pool, sr, body, true)
         let ln = Vec.len(em.loops)
         let used_brk = em.loops[ln - 1usize].used_break
         let used_cont = em.loops[ln - 1usize].used_continue
@@ -542,6 +718,9 @@ fn emit_stmt(
             return String.new()
         }
         emit_c_patterns.emit_bind_pattern(inout em, pool, sr, strings, pat, String.as_str(val), emit_c_model.node_ty(sr, pat), inout dst, ind, true)
+        if (pat != ast.INVALID_NODE) and (emit_c_model.node_tk(sr, pat) == sema.TGT_LOCAL) {
+            native_bce.bce_record_let_range_facts(inout em.bce, pool, sr, strings, emit_c_model.node_tgt(sr, pat), init)
+        }
         return String.from_str("((stria_unit){0})")
     }
     if k == ast.NODE_VAR_STMT {
@@ -570,6 +749,7 @@ fn emit_stmt(
         if types.needs_drop(sr.types, ty) {
             emit_c_model.push_cleanup(inout em, emit_c_model.make_drop_local(lid, ty))
         }
+        native_bce.bce_record_let_range_facts(inout em.bce, pool, sr, strings, lid, init)
         return String.from_str("((stria_unit){0})")
     }
     if k == ast.NODE_ASSIGN_STMT {
@@ -577,11 +757,31 @@ fn emit_stmt(
         let rhs = pool.b[si]
         let lhs_ty = emit_c_model.node_ty(sr, lhs)
         let rhs_ty = emit_c_model.node_ty(sr, rhs)
+        let root_mut = native_bce.bce_place_root_local(pool, sr, lhs)
+        let is_direct_local = (lhs != ast.INVALID_NODE) and (pool.kinds[usize.from(lhs)] == ast.NODE_IDENT_EXPR) and
+            (emit_c_model.node_tk(sr, lhs) == sema.TGT_LOCAL)
+        var assign_new_r = native_bce.int_range_invalid()
+        var assign_alias_lid: u32 = 0u32
+        if is_direct_local and (root_mut != 0u32) and native_bce.bce_is_side_effect_free_expr(pool, sr, rhs) {
+            assign_new_r = native_bce.bce_eval_expr_range(em.bce, pool, sr, strings, rhs, 0u32, native_bce.int_range_invalid(), 0u32)
+            if (rhs != ast.INVALID_NODE) and (pool.kinds[usize.from(rhs)] == ast.NODE_IDENT_EXPR) and
+                (emit_c_model.node_tk(sr, rhs) == sema.TGT_LOCAL) {
+                let src_lid = emit_c_model.node_tgt(sr, rhs)
+                if src_lid != root_mut {
+                    assign_alias_lid = src_lid
+                }
+            }
+        }
         if (lhs != ast.INVALID_NODE) and (pool.kinds[usize.from(lhs)] == ast.NODE_FIELD_EXPR) {
             let base = pool.a[usize.from(lhs)]
             let bt = emit_c_model.node_ty(sr, base)
             if (types.kind_of(sr.types, bt) == types.TK_STRUCT) and (sr.types.structs[usize.from(types.payload_of(sr.types, bt))].layout_kind == types.LAYOUT_PACKED) {
                 emit_packed_field_assign(inout em, pool, sr, rm, sm, strings, lhs, rhs, inout dst, ind, inout diags)
+                if root_mut != 0u32 {
+                    native_bce.bce_invalidate_local(inout em.bce, root_mut)
+                } else if !native_bce.bce_is_indexed_place(pool, lhs) {
+                    native_bce.bce_clear(inout em.bce)
+                }
                 return String.from_str("((stria_unit){0})")
             }
             if emit_c_model.is_strided_std140_field(sr.types, bt, pool.names[usize.from(lhs)]) {
@@ -600,6 +800,11 @@ fn emit_stmt(
                 let fnm = intern.get(strings, pool.names[usize.from(lhs)])
                 emit_c_model.push_indent(inout dst, ind)
                 emit_c_model.push_owned(inout dst, String.fmt("{}_set_{}({}, {});\n", String.as_str(bct), fnm, String.as_str(b_ptr), String.as_str(rval)))
+                if root_mut != 0u32 {
+                    native_bce.bce_invalidate_local(inout em.bce, root_mut)
+                } else if !native_bce.bce_is_indexed_place(pool, lhs) {
+                    native_bce.bce_clear(inout em.bce)
+                }
                 return String.from_str("((stria_unit){0})")
             }
         }
@@ -621,6 +826,19 @@ fn emit_stmt(
         }
         emit_c_model.push_indent(inout dst, ind)
         emit_c_model.push_owned(inout dst, String.fmt("(*{}) = {};\n", String.as_str(p_tmp), String.as_str(rval)))
+        if root_mut != 0u32 {
+            native_bce.bce_invalidate_local(inout em.bce, root_mut)
+            if is_direct_local {
+                if assign_new_r.valid {
+                    native_bce.bce_record_int_range(inout em.bce, root_mut, assign_new_r)
+                }
+                if assign_alias_lid != 0u32 {
+                    native_bce.bce_record_eq_local(inout em.bce, root_mut, assign_alias_lid)
+                }
+            }
+        } else if !native_bce.bce_is_indexed_place(pool, lhs) {
+            native_bce.bce_clear(inout em.bce)
+        }
         return String.from_str("((stria_unit){0})")
     }
     if k == ast.NODE_DEFER_STMT {
@@ -739,6 +957,11 @@ fn emit_stmt(
                 if (emit_c_model.node_ty(sr, val_node) == types.TY_NEVER) or String.is_empty(v) { return String.new() }
                 emit_c_model.push_indent(inout dst, ind)
                 emit_c_model.push_owned(inout dst, String.fmt("{} {}; {}.is_err = false; {}.u.ok = {};\n", String.as_str(res_ty), String.as_str(rt), String.as_str(rt), String.as_str(rt), String.as_str(v)))
+                if em.cur_fn_idx != usize.from(sema.INVALID_INDEX) {
+                    let cfi = em.cur_fn_idx
+                    let ok_val = String.fmt("{}.u.ok", String.as_str(rt))
+                    emit_c_fn_ensures(inout em, pool, sr, rm, sm, strings, cfi, val_node, String.as_str(ok_val), true, inout dst, ind, inout diags)
+                }
             } else {
                 if val_node != ast.INVALID_NODE {
                     let v = emit_move_or_expr(inout em, pool, sr, rm, sm, strings, val_node, inout dst, ind, inout diags)
@@ -747,6 +970,10 @@ fn emit_stmt(
                 }
                 emit_c_model.push_indent(inout dst, ind)
                 emit_c_model.push_owned(inout dst, String.fmt("{} {}; {}.is_err = false; {}.u.ok = ((stria_unit){{0}});\n", String.as_str(res_ty), String.as_str(rt), String.as_str(rt), String.as_str(rt)))
+                if em.cur_fn_idx != usize.from(sema.INVALID_INDEX) {
+                    let cfi = em.cur_fn_idx
+                    emit_c_fn_ensures(inout em, pool, sr, rm, sm, strings, cfi, ast.INVALID_NODE, "", false, inout dst, ind, inout diags)
+                }
             }
             emit_cleanups_range(inout em, pool, sr, rm, sm, strings, inout dst, 0usize, ind, false, inout diags)
             emit_c_model.push_indent(inout dst, ind)
@@ -760,6 +987,10 @@ fn emit_stmt(
             let rct = emit_c_model.c_type(sr.types, strings, em.cur_return_type)
             emit_c_model.push_indent(inout dst, ind)
             emit_c_model.push_owned(inout dst, String.fmt("{} {} = {};\n", String.as_str(rct), String.as_str(rt), String.as_str(v)))
+            if em.cur_fn_idx != usize.from(sema.INVALID_INDEX) {
+                let cfi = em.cur_fn_idx
+                emit_c_fn_ensures(inout em, pool, sr, rm, sm, strings, cfi, val_node, String.as_str(rt), true, inout dst, ind, inout diags)
+            }
             emit_cleanups_range(inout em, pool, sr, rm, sm, strings, inout dst, 0usize, ind, false, inout diags)
             emit_c_model.push_indent(inout dst, ind)
             emit_c_model.push_owned(inout dst, String.fmt("return {};\n", String.as_str(rt)))
@@ -768,6 +999,10 @@ fn emit_stmt(
                 let v = emit_move_or_expr(inout em, pool, sr, rm, sm, strings, val_node, inout dst, ind, inout diags)
                 if (emit_c_model.node_ty(sr, val_node) == types.TY_NEVER) or String.is_empty(v) { return String.new() }
                 emit_c_model.emit_discard_value(inout em, sr.types, strings, inout dst, String.as_str(v), emit_c_model.node_ty(sr, val_node), ind)
+            }
+            if em.cur_fn_idx != usize.from(sema.INVALID_INDEX) {
+                let cfi = em.cur_fn_idx
+                emit_c_fn_ensures(inout em, pool, sr, rm, sm, strings, cfi, ast.INVALID_NODE, "", false, inout dst, ind, inout diags)
             }
             emit_cleanups_range(inout em, pool, sr, rm, sm, strings, inout dst, 0usize, ind, false, inout diags)
             emit_c_model.push_indent(inout dst, ind)
@@ -1071,9 +1306,12 @@ fn emit_match_expr(
     let end_lbl = emit_c_model.fresh_label(inout em, "mend")
     var used_end = false
 
+    let has_closures = Vec.len(sr.lambdas) > 0usize
+    var bce_saved = native_bce.bce_clone(em.bce)
     let s = pool.a[idx]
     let c = pool.b[idx]
     for i in 0u32..c {
+        native_bce.bce_copy_from(inout em.bce, bce_saved)
         let arm = emit_c_model.list_item(pool, s, i)
         let ai = usize.from(arm)
         let pat = pool.a[ai]
@@ -1110,6 +1348,8 @@ fn emit_match_expr(
                 emit_c_model.push_owned(inout dst, String.fmt("bool {} = {};\n", String.as_str(guard_tmp), String.as_str(gv)))
                 emit_c_model.push_indent(inout dst, ind + 2u32)
                 emit_c_model.push_owned(inout dst, String.fmt("if ({}) {{\n", String.as_str(guard_tmp)))
+                native_bce.bce_record_cond_facts(inout em.bce, pool, sr, strings, guard, false)
+                native_bce.bce_invalidate_mutated_in_expr_state(inout em.bce, pool, sr, guard, has_closures)
                 emit_c_model.push_scope(inout em)
                 let arm_depth = Vec.len(em.scopes) - 1usize
                 for li in 0usize..Vec.len(arm_locals) {
@@ -1139,6 +1379,7 @@ fn emit_match_expr(
                 emit_c_model.push_indent(inout dst, ind + 2u32)
                 String.push_str(inout dst, "}\n")
             }
+            native_bce.bce_invalidate_mutated_in_expr_state(inout bce_saved, pool, sr, guard, has_closures)
         } else {
             emit_c_model.push_scope(inout em)
             let arm_depth = Vec.len(em.scopes) - 1usize
@@ -1173,6 +1414,8 @@ fn emit_match_expr(
         String.push_str(inout dst, "}\n")
     }
     emit_c_model.pop_scope(inout em)
+    native_bce.bce_copy_from(inout em.bce, bce_saved)
+    native_bce.bce_invalidate_mutated_in_expr_state(inout em.bce, pool, sr, id, has_closures)
     emit_c_model.push_indent(inout dst, ind)
     String.push_str(inout dst, "stria_trap(\"non-exhaustive match at runtime\");\n")
     if used_end {
@@ -1204,6 +1447,7 @@ fn emit_binary_expr(
     let ty = emit_c_model.node_ty(sr, id)
 
     if (op == token.TOK_KW_AND) or (op == token.TOK_KW_OR) {
+        let has_closures = Vec.len(sr.lambdas) > 0usize
         let lv = emit_expr(inout em, pool, sr, rm, sm, strings, lhs, inout dst, ind, inout diags)
         if lt == types.TY_NEVER { return String.new() }
         let res = emit_c_model.fresh_tmp(inout em)
@@ -1215,7 +1459,12 @@ fn emit_binary_expr(
         } else {
             emit_c_model.push_owned(inout dst, String.fmt("if (!{}) {{\n", String.as_str(res)))
         }
+        let bce_saved = native_bce.bce_clone(em.bce)
+        native_bce.bce_record_cond_facts(inout em.bce, pool, sr, strings, lhs, op == token.TOK_KW_OR)
+        native_bce.bce_invalidate_mutated_in_expr_state(inout em.bce, pool, sr, lhs, has_closures)
         let rv = emit_expr(inout em, pool, sr, rm, sm, strings, rhs, inout dst, ind + 1u32, inout diags)
+        native_bce.bce_copy_from(inout em.bce, bce_saved)
+        native_bce.bce_invalidate_mutated_in_expr_state(inout em.bce, pool, sr, rhs, has_closures)
         if rt != types.TY_NEVER {
             emit_c_model.push_indent(inout dst, ind + 1u32)
             emit_c_model.push_owned(inout dst, String.fmt("{} = {};\n", String.as_str(res), String.as_str(rv)))
@@ -1224,6 +1473,10 @@ fn emit_binary_expr(
         String.push_str(inout dst, "}\n")
         return res
     }
+
+    let no_ovf = native_bce.bce_is_binop_overflow_free(em.bce, pool, sr, strings, lhs, rhs, op, lt)
+    let div_safe = ((op == token.TOK_SLASH) or (op == token.TOK_PERCENT)) and
+        native_bce.bce_is_div_rem_safe(em.bce, pool, sr, strings, lhs, rhs, lt)
 
     var lv = emit_expr(inout em, pool, sr, rm, sm, strings, lhs, inout dst, ind, inout diags)
     if lt == types.TY_NEVER { return String.new() }
@@ -1255,7 +1508,7 @@ fn emit_binary_expr(
         rv = String.from_str(String.as_str(rhs_drop_tmp))
     }
 
-    emit_c_builtins.emit_binary_op_body(inout em, sr, strings, op, lt, rt, ty, String.as_str(lv), String.as_str(rv), String.as_str(lhs_drop_tmp), String.as_str(rhs_drop_tmp), inout dst, ind)
+    emit_c_builtins.emit_binary_op_body(inout em, sr, strings, op, lt, rt, ty, String.as_str(lv), String.as_str(rv), String.as_str(lhs_drop_tmp), String.as_str(rhs_drop_tmp), no_ovf, div_safe, inout dst, ind)
 }
 
 fn emit_expr(
@@ -1304,9 +1557,10 @@ fn emit_expr(
         if (op == token.TOK_MINUS) and (inner != ast.INVALID_NODE) and (pool.kinds[usize.from(inner)] == ast.NODE_LITERAL_EXPR) and (u8.trunc(pool.c[usize.from(inner)]) == token.TOK_INT_LIT) and types.is_signed_int(sr.types, ty) {
             return emit_c_model.emit_signed_neg_int_literal(sr.types, strings, intern.get(strings, pool.names[usize.from(inner)]), ty)
         }
+        let no_ovf = (op == token.TOK_MINUS) and native_bce.bce_is_neg_overflow_free(em.bce, pool, sr, strings, inner, ty)
         let v = emit_expr(inout em, pool, sr, rm, sm, strings, inner, inout dst, ind, inout diags)
         if emit_c_model.node_ty(sr, inner) == types.TY_NEVER { return String.new() }
-        return emit_c_builtins.emit_unary_op_body(sr, strings, op, ty, String.as_str(v))
+        return emit_c_builtins.emit_unary_op_body(sr, strings, op, ty, String.as_str(v), no_ovf)
     }
     if k == ast.NODE_BINARY_EXPR {
         return emit_binary_expr(inout em, pool, sr, rm, sm, strings, id, inout dst, ind, inout diags)
@@ -1360,7 +1614,9 @@ fn emit_expr(
         let mrct = emit_c_model.result_c_type(cur_ret, cur_err)
         emit_c_model.push_indent(inout dst, ind + 1u32)
         emit_c_model.push_owned(inout dst, String.fmt("{} {}; {}.is_err = true; {}.u.err = {};\n", String.as_str(mrct), String.as_str(out_res), String.as_str(out_res), String.as_str(out_res), String.as_str(dst_err)))
+        let bce_try_saved = native_bce.bce_clone(em.bce)
         emit_cleanups_range(inout em, pool, sr, rm, sm, strings, inout dst, 0usize, ind + 1u32, true, inout diags)
+        native_bce.bce_copy_from(inout em.bce, bce_try_saved)
         emit_c_model.push_indent(inout dst, ind + 1u32)
         emit_c_model.push_owned(inout dst, String.fmt("return {};\n", String.as_str(out_res)))
         emit_c_model.push_indent(inout dst, ind)
@@ -1430,6 +1686,7 @@ fn emit_expr(
             emit_c_model.push_indent(inout dst, ind + 1u32)
             emit_c_model.push_owned(inout dst, String.fmt("(void){};\n", String.as_str(tlnm)))
         }
+        let bce_catch_saved = native_bce.bce_clone(em.bce)
         let hv = emit_move_or_expr(inout em, pool, sr, rm, sm, strings, handler, inout dst, ind + 1u32, inout diags)
         if emit_c_model.node_ty(sr, handler) != types.TY_NEVER {
             if has_val and (!String.is_empty(hv)) {
@@ -1441,6 +1698,13 @@ fn emit_expr(
         emit_c_model.pop_scope(inout em)
         emit_c_model.push_indent(inout dst, ind)
         String.push_str(inout dst, "}\n")
+        native_bce.bce_copy_from(inout em.bce, bce_catch_saved)
+        let has_closures_catch = Vec.len(sr.lambdas) > 0usize
+        if pool.kinds[usize.from(handler)] == ast.NODE_BLOCK {
+            native_bce.bce_invalidate_mutated_in_block_state(inout em.bce, pool, sr, handler, has_closures_catch)
+        } else {
+            native_bce.bce_invalidate_mutated_in_expr_state(inout em.bce, pool, sr, handler, has_closures_catch)
+        }
         if has_val { return out_val }
         return String.from_str("((stria_unit){0})")
     }
@@ -1463,6 +1727,7 @@ fn emit_expr(
         emit_c_model.push_owned(inout dst, String.fmt("{} = {}.value;\n", String.as_str(res_tmp), String.as_str(opt_tmp)))
         emit_c_model.push_indent(inout dst, ind)
         String.push_str(inout dst, "} else {\n")
+        let bce_co_saved = native_bce.bce_clone(em.bce)
         let fb = emit_move_or_expr(inout em, pool, sr, rm, sm, strings, rhs, inout dst, ind + 1u32, inout diags)
         if emit_c_model.node_ty(sr, rhs) != types.TY_NEVER {
             emit_c_model.push_indent(inout dst, ind + 1u32)
@@ -1470,6 +1735,8 @@ fn emit_expr(
         }
         emit_c_model.push_indent(inout dst, ind)
         String.push_str(inout dst, "}\n")
+        native_bce.bce_copy_from(inout em.bce, bce_co_saved)
+        native_bce.bce_invalidate_mutated_in_expr_state(inout em.bce, pool, sr, rhs, Vec.len(sr.lambdas) > 0usize)
         return res_tmp
     }
     if k == ast.NODE_BLOCK {
@@ -1479,6 +1746,7 @@ fn emit_expr(
         let cond_node = pool.a[idx]
         let then_node = pool.b[idx]
         let else_node = pool.c[idx]
+        let has_closures = Vec.len(sr.lambdas) > 0usize
         let cond = emit_expr(inout em, pool, sr, rm, sm, strings, cond_node, inout dst, ind, inout diags)
         if emit_c_model.node_ty(sr, cond_node) == types.TY_NEVER { return String.new() }
         let has_value = (ty != types.TY_UNIT) and (ty != types.TY_NEVER) and (else_node != ast.INVALID_NODE)
@@ -1494,14 +1762,20 @@ fn emit_expr(
         emit_c_model.push_owned(inout dst, String.fmt("bool {} = {};\n", String.as_str(cond_tmp), String.as_str(cond)))
         emit_c_model.push_indent(inout dst, ind)
         emit_c_model.push_owned(inout dst, String.fmt("if ({}) {{\n", String.as_str(cond_tmp)))
+        let bce_saved = native_bce.bce_clone(em.bce)
+        native_bce.bce_record_cond_facts(inout em.bce, pool, sr, strings, cond_node, false)
+        native_bce.bce_invalidate_mutated_in_expr_state(inout em.bce, pool, sr, cond_node, has_closures)
         let tv = emit_block(inout em, pool, sr, rm, sm, strings, then_node, has_value, inout dst, ind + 1u32, inout diags)
         if has_value and (emit_c_model.node_ty(sr, then_node) != types.TY_NEVER) and (!String.is_empty(tv)) {
             emit_c_model.push_indent(inout dst, ind + 1u32)
             emit_c_model.push_owned(inout dst, String.fmt("{} = {};\n", String.as_str(res_tmp), String.as_str(tv)))
         }
+        native_bce.bce_copy_from(inout em.bce, bce_saved)
         if else_node != ast.INVALID_NODE {
             emit_c_model.push_indent(inout dst, ind)
             String.push_str(inout dst, "} else {\n")
+            native_bce.bce_record_cond_facts(inout em.bce, pool, sr, strings, cond_node, true)
+            native_bce.bce_invalidate_mutated_in_expr_state(inout em.bce, pool, sr, cond_node, has_closures)
             let ev = if pool.kinds[usize.from(else_node)] == ast.NODE_BLOCK {
                 emit_block(inout em, pool, sr, rm, sm, strings, else_node, has_value, inout dst, ind + 1u32, inout diags)
             } else {
@@ -1511,9 +1785,36 @@ fn emit_expr(
                 emit_c_model.push_indent(inout dst, ind + 1u32)
                 emit_c_model.push_owned(inout dst, String.fmt("{} = {};\n", String.as_str(res_tmp), String.as_str(ev)))
             }
+            native_bce.bce_copy_from(inout em.bce, bce_saved)
         }
         emit_c_model.push_indent(inout dst, ind)
         String.push_str(inout dst, "}\n")
+        let then_div = native_bce.bce_is_block_diverging(pool, sr, then_node)
+        let else_div = (else_node != ast.INVALID_NODE) and native_bce.bce_is_block_diverging(pool, sr, else_node)
+        if then_div and (!else_div) {
+            native_bce.bce_record_cond_facts(inout em.bce, pool, sr, strings, cond_node, true)
+            native_bce.bce_invalidate_mutated_in_expr_state(inout em.bce, pool, sr, cond_node, has_closures)
+            if else_node != ast.INVALID_NODE {
+                if pool.kinds[usize.from(else_node)] == ast.NODE_BLOCK {
+                    native_bce.bce_invalidate_mutated_in_block_state(inout em.bce, pool, sr, else_node, has_closures)
+                } else {
+                    native_bce.bce_invalidate_mutated_in_expr_state(inout em.bce, pool, sr, else_node, has_closures)
+                }
+            }
+        } else if else_div and (!then_div) {
+            native_bce.bce_record_cond_facts(inout em.bce, pool, sr, strings, cond_node, false)
+            native_bce.bce_invalidate_mutated_in_expr_state(inout em.bce, pool, sr, cond_node, has_closures)
+            native_bce.bce_invalidate_mutated_in_block_state(inout em.bce, pool, sr, then_node, has_closures)
+        } else {
+            native_bce.bce_invalidate_mutated_in_block_state(inout em.bce, pool, sr, then_node, has_closures)
+            if else_node != ast.INVALID_NODE {
+                if pool.kinds[usize.from(else_node)] == ast.NODE_BLOCK {
+                    native_bce.bce_invalidate_mutated_in_block_state(inout em.bce, pool, sr, else_node, has_closures)
+                } else {
+                    native_bce.bce_invalidate_mutated_in_expr_state(inout em.bce, pool, sr, else_node, has_closures)
+                }
+            }
+        }
         if has_value { return res_tmp }
         return String.from_str("((stria_unit){0})")
     }
@@ -1540,7 +1841,12 @@ fn emit_expr(
             result_var: String.from_str(String.as_str(res_tmp)),
             result_type: ty,
         })
+        let has_closures = Vec.len(sr.lambdas) > 0usize
+        let bce_saved = native_bce.bce_clone(em.bce)
+        native_bce.bce_invalidate_mutated_in_block_state(inout em.bce, pool, sr, pool.a[idx], has_closures)
         let _ = emit_block(inout em, pool, sr, rm, sm, strings, pool.a[idx], false, inout loop_body, ind + 1u32, inout diags)
+        native_bce.bce_copy_from(inout em.bce, bce_saved)
+        native_bce.bce_invalidate_mutated_in_block_state(inout em.bce, pool, sr, pool.a[idx], has_closures)
         let ln = Vec.len(em.loops)
         let used_brk = em.loops[ln - 1usize].used_break
         let used_cont = em.loops[ln - 1usize].used_continue
@@ -1917,7 +2223,9 @@ fn emit_expr(
         return emit_c_builtins.emit_kernel_or_bce_index_expr(inout em, sr, strings, String.as_str(data_e), String.as_str(len_e), String.as_str(iv), ty, emit_c_model.is_proven_in_bounds(rm, id), inout dst, ind)
     }
     if k == ast.NODE_CALL_EXPR {
-        return emit_call_expr(inout em, pool, sr, rm, sm, strings, id, inout dst, ind, inout diags)
+        let rv = emit_call_expr(inout em, pool, sr, rm, sm, strings, id, inout dst, ind, inout diags)
+        native_bce.bce_invalidate_mutated_in_expr_state(inout em.bce, pool, sr, id, Vec.len(sr.lambdas) > 0usize)
+        return rv
     }
     if k == ast.NODE_LAMBDA_EXPR {
         return emit_c_builtins.emit_lambda_env_init(inout em, sr, strings, usize.from(emit_c_model.node_tgt(sr, id)), ty, inout dst, ind)
@@ -2105,6 +2413,8 @@ fn emit_call_expr(
         if emit_c_model.node_ty(sr, arg_expr) == types.TY_NEVER { return String.new() }
         emit_c_model.push_indent(inout dst, ind)
         emit_c_model.push_owned(inout dst, String.fmt("stria_assert({});\n", String.as_str(cond)))
+        native_bce.bce_record_cond_facts(inout em.bce, pool, sr, strings, arg_expr, false)
+        native_bce.bce_invalidate_mutated_in_expr_state(inout em.bce, pool, sr, arg_expr, Vec.len(sr.lambdas) > 0usize)
         return String.from_str("((stria_unit){0})")
     }
     if (tk == sema.TGT_BUILTIN_PRINTLN) or (tk == sema.TGT_BUILTIN_PRINT) or (tk == sema.TGT_BUILTIN_EPRINTLN) {
@@ -3561,7 +3871,9 @@ fn emit_fn_bodies(
         em.cur_return_type = ret_ty
         em.cur_error_type = err_ty
         em.cur_fn_name = String.from_str(intern.get(strings, sr.fns[fi].name))
+        em.cur_fn_idx = fi
         em.in_kernel = sr.fns[fi].is_kernel
+        native_bce.bce_clear(inout em.bce)
         Vec.clear(inout em.scopes)
         Vec.clear(inout em.loops)
         Vec.clear(inout em.cap_ids)
@@ -3604,6 +3916,7 @@ fn emit_fn_bodies(
         if sr.fns[fi].is_tailcall {
             String.push_str(inout body_code, "stria_tco_entry:;\n")
         }
+        emit_c_fn_requires(inout em, pool, sr, rm, sm, strings, fi, inout body_code, 1u32, inout diags)
         let body = pool.extra[usize.from(sr.fns[fi].decl_node)]
         em.cur_escape = escape.analyze_function(pool, sr, body, fi, true)
         let returns_val = (ret_ty != types.TY_UNIT) and (ret_ty != types.TY_NEVER)
@@ -3615,8 +3928,11 @@ fn emit_fn_bodies(
                 emit_c_model.push_owned(inout body_code, String.fmt("    {} {};\n    {}.is_err = false;\n", String.as_str(rct), String.as_str(res_tmp), String.as_str(res_tmp)))
                 if returns_val {
                     emit_c_model.push_owned(inout body_code, String.fmt("    {}.u.ok = {};\n", String.as_str(res_tmp), String.as_str(tail)))
+                    let ok_val = String.fmt("{}.u.ok", String.as_str(res_tmp))
+                    emit_c_fn_ensures(inout em, pool, sr, rm, sm, strings, fi, c_block_tail_expr(pool, body), String.as_str(ok_val), true, inout body_code, 1u32, inout diags)
                 } else {
                     emit_c_model.push_owned(inout body_code, String.fmt("    {}.u.ok = ((stria_unit){{0}});\n", String.as_str(res_tmp)))
+                    emit_c_fn_ensures(inout em, pool, sr, rm, sm, strings, fi, ast.INVALID_NODE, "", false, inout body_code, 1u32, inout diags)
                 }
                 emit_cleanups_range(inout em, pool, sr, rm, sm, strings, inout body_code, 0usize, 1u32, false, inout diags)
                 emit_c_model.push_owned(inout body_code, String.fmt("    return {};\n", String.as_str(res_tmp)))
@@ -3626,16 +3942,20 @@ fn emit_fn_bodies(
                 let ret_tmp = emit_c_model.fresh_tmp(inout em)
                 let rct = emit_c_model.c_type(sr.types, strings, ret_ty)
                 emit_c_model.push_owned(inout body_code, String.fmt("    {} {} = {};\n", String.as_str(rct), String.as_str(ret_tmp), String.as_str(tail)))
+                emit_c_fn_ensures(inout em, pool, sr, rm, sm, strings, fi, c_block_tail_expr(pool, body), String.as_str(ret_tmp), true, inout body_code, 1u32, inout diags)
                 emit_cleanups_range(inout em, pool, sr, rm, sm, strings, inout body_code, 0usize, 1u32, false, inout diags)
                 emit_c_model.push_owned(inout body_code, String.fmt("    return {};\n", String.as_str(ret_tmp)))
             }
         } else if (emit_c_model.node_ty(sr, body) != types.TY_NEVER) and (!String.is_empty(tail)) {
+            emit_c_fn_ensures(inout em, pool, sr, rm, sm, strings, fi, ast.INVALID_NODE, "", false, inout body_code, 1u32, inout diags)
             emit_cleanups_range(inout em, pool, sr, rm, sm, strings, inout body_code, 0usize, 1u32, false, inout diags)
         }
         let fn_env_copy = String.from_str(String.as_str(em.fn_env_decls))
         String.push_str(inout em.out, String.as_str(fn_env_copy))
         String.push_str(inout em.out, String.as_str(body_code))
         em.cur_escape = escape.empty_result()
+        em.cur_fn_idx = usize.from(sema.INVALID_INDEX)
+        native_bce.bce_clear(inout em.bce)
         emit_c_model.pop_scope(inout em)
         em.in_kernel = false
         String.push_str(inout em.out, "}\n\n")
@@ -3661,7 +3981,9 @@ fn emit_lambda_bodies(
         em.cur_return_type = ret_ty
         em.cur_error_type = err_ty
         em.cur_fn_name = String.from_str("<lambda>")
+        em.cur_fn_idx = usize.from(sema.INVALID_INDEX)
         em.in_kernel = false
+        native_bce.bce_clear(inout em.bce)
         Vec.clear(inout em.scopes)
         Vec.clear(inout em.loops)
         Vec.clear(inout em.cap_ids)

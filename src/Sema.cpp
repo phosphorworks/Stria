@@ -1959,6 +1959,9 @@ private:
     std::unordered_set<NodeId> m_activeKernelPushDecls;
     uint32_t m_deferDepth = 0;
     size_t m_deferLoopFloor = 0;
+    bool m_inContract = false;
+    uint32_t m_contractLocalLimit = 0;
+    std::unordered_set<uint32_t> m_fnMovedOnReturn;
     size_t m_fnScopeFloor = 0;
     TypeId m_curReturnType = kUnitType;
 
@@ -9254,7 +9257,7 @@ private:
             : isExplicitIn                  ? ParamMode::InBorrow
                                             : ParamMode::In;
         const bool byPtr = isInoutParam || (isParam && !isMut && isParamPassedByPtr(m_out.types, type, mode));
-        const bool inBorrow = isParam && !isMut && isExplicitIn;
+        const bool inBorrow = !isMut && isExplicitIn;
         m_out.locals.push_back(LocalInfo{name, type, sp, isMut, isInoutParam, isParam, byPtr, inBorrow});
         const size_t fnCount = m_out.locals.size() - m_fnLocalBase;
         const size_t idx = static_cast<size_t>(id - m_fnLocalBase);
@@ -10200,6 +10203,39 @@ private:
             }
         }
 
+        // Type-check requires(...) at entry and collect ensures(...) for post-body checking.
+        m_inContract = false;
+        m_contractLocalLimit = 0;
+        m_fnMovedOnReturn.clear();
+        std::vector<NodeId> reqExprs;
+        std::vector<NodeId> ensExprs;
+        for (uint32_t i = 0; i < c; ++i) {
+            const NodeId item = listItem(s, i);
+            if (item == kInvalidNode || m_ast.kinds[item] != NodeKind::Contract) {
+                continue;
+            }
+            const NodeId expr = m_ast.a[item];
+            if (expr == kInvalidNode) {
+                continue;
+            }
+            const std::string_view cname = m_strings.view(m_ast.names[item]);
+            if (cname == "requires") {
+                const std::vector<uint8_t> savedMovedReq = m_moved;
+                const uint32_t prevContractLimit = m_contractLocalLimit;
+                m_contractLocalLimit = static_cast<uint32_t>(m_out.locals.size());
+                m_inContract = true;
+                const TypeId cty = checkExpr(expr, kBoolType);
+                m_inContract = false;
+                m_contractLocalLimit = prevContractLimit;
+                restoreMovedPrefix(savedMovedReq);
+                checkAssignable(kBoolType, cty, m_ast.spans[expr], "'requires' contract");
+                reqExprs.push_back(expr);
+            } else if (cname == "ensures") {
+                ensExprs.push_back(expr);
+            }
+        }
+        m_out.fns[fnIdx].requiresExprs = std::move(reqExprs);
+
         const NodeId body = m_ast.d[decl];
         const TypeId bodyTy = checkBlock(body, m_curReturnType);
         if (m_curReturnType != kUnitType) {
@@ -10209,7 +10245,39 @@ private:
         if (m_out.fns[fnIdx].isTailCall) {
             verifyTailCallBody(fnIdx, body);
         }
+        if (!ensExprs.empty()) {
+            const std::vector<uint8_t> savedMoved = m_moved;
+            if (bodyTy == kNeverType) {
+                std::fill(m_moved.begin(), m_moved.end(), uint8_t{0});
+            }
+            for (uint32_t movedLid : m_fnMovedOnReturn) {
+                setLocalMoved(movedLid, true);
+            }
+            pushScope();
+            if (m_curReturnType != kUnitType && m_curReturnType != kNeverType && m_curReturnType != kErrorType) {
+                const SymId resSym = m_strings.intern("result");
+                const uint32_t resLid = addLocal(resSym, m_curReturnType, m_ast.spans[decl], /*isMut=*/false,
+                                                 /*isInout=*/false, /*isParam=*/false, /*isExplicitIn=*/true);
+                m_out.locals[resLid].isInBorrow = true;
+                m_out.fns[fnIdx].ensuresResultLocalId = resLid;
+            }
+            const uint32_t prevContractLimit = m_contractLocalLimit;
+            m_contractLocalLimit = static_cast<uint32_t>(m_out.locals.size());
+            m_inContract = true;
+            for (NodeId expr : ensExprs) {
+                const TypeId cty = checkExpr(expr, kBoolType);
+                checkAssignable(kBoolType, cty, m_ast.spans[expr], "'ensures' contract");
+            }
+            m_inContract = false;
+            m_contractLocalLimit = prevContractLimit;
+            m_out.fns[fnIdx].ensuresExprs = std::move(ensExprs);
+            popScope(m_ast.spans[decl], /*checkNormalExit=*/false);
+            restoreMovedPrefix(savedMoved);
+        }
         popScope(m_ast.spans[body], /*checkNormalExit=*/bodyTy != kNeverType);
+        m_fnMovedOnReturn.clear();
+        m_inContract = false;
+        m_contractLocalLimit = 0;
         m_curFnIdx = std::numeric_limits<uint32_t>::max();
         m_inKernel = false;
         m_curFailTypes.clear();
@@ -11118,6 +11186,10 @@ private:
             return resTy;
         }
         case NodeKind::ReturnStmt: {
+            if (m_inContract) {
+                m_diags.error("E_SEMA_CONTRACT_CONTROL_FLOW", m_ast.spans[st],
+                              "'return' is forbidden inside a 'requires' or 'ensures' contract");
+            }
             if (m_deferDepth > 0) {
                 m_diags.error("E_SEMA_DEFER_CONTROL_FLOW", m_ast.spans[st],
                               "'return' is forbidden inside a 'defer' or 'errdefer' statement");
@@ -11156,12 +11228,23 @@ private:
                               "expected return value of type '" + m_out.types.format(m_curReturnType, m_strings) + "'");
             }
             if (valTy != kNeverType) {
+                if (m_lambdaStack.empty() && m_curFnIdx < m_out.fns.size()) {
+                    for (const auto& p : m_out.fns[m_curFnIdx].params) {
+                        if (p.localId != 0 && localMoved(p.localId)) {
+                            m_fnMovedOnReturn.insert(p.localId);
+                        }
+                    }
+                }
                 (void)checkExitEdge(m_fnScopeFloor, /*isErrorExit=*/false, m_ast.spans[st]);
             }
             setNode(st, kNeverType);
             return kNeverType;
         }
         case NodeKind::BreakStmt: {
+            if (m_inContract) {
+                m_diags.error("E_SEMA_CONTRACT_CONTROL_FLOW", m_ast.spans[st],
+                              "'break' is forbidden inside a 'requires' or 'ensures' contract");
+            }
             const SymId label = m_ast.names[st];
             bool hasLoop = false;
             size_t lfIdx = 0;
@@ -11212,6 +11295,10 @@ private:
             return kNeverType;
         }
         case NodeKind::ContinueStmt: {
+            if (m_inContract) {
+                m_diags.error("E_SEMA_CONTRACT_CONTROL_FLOW", m_ast.spans[st],
+                              "'continue' is forbidden inside a 'requires' or 'ensures' contract");
+            }
             const SymId label = m_ast.names[st];
             if (m_loops.empty()) {
                 m_diags.error("E_SEMA_OUTSIDE_LOOP", m_ast.spans[st], "'continue' is only valid inside a loop");
@@ -11726,11 +11813,16 @@ private:
                     m_diags.error("E_SEMA_MOVE_FROM_INOUT", m_ast.spans[expr],
                                   "cannot move out of 'inout' parameter '"
                                       + std::string(m_strings.view(m_out.locals[lid].name)) + "'");
+                } else if ((m_inContract || (m_contractLocalLimit != 0 && lid < m_contractLocalLimit))
+                           && (m_out.locals[lid].isParam || m_out.locals[lid].isInBorrow)) {
+                    m_diags.error("E_SEMA_CONTRACT_MOVE", m_ast.spans[expr],
+                                  "cannot move out of parameter or 'result' '"
+                                      + std::string(m_strings.view(m_out.locals[lid].name)) + "' inside a contract");
                 } else if ((m_out.types.isLinear(m_out.locals[lid].type) || m_out.locals[lid].isPassedByPtr
                             || m_out.locals[lid].isInBorrow)
-                           && m_out.locals[lid].isParam && !m_out.locals[lid].isMut) {
+                           && (m_out.locals[lid].isParam || m_out.locals[lid].isInBorrow) && !m_out.locals[lid].isMut) {
                     m_diags.error("E_SEMA_MOVE_FROM_IN", m_ast.spans[expr],
-                                  "cannot move out of borrowed 'in' parameter '"
+                                  "cannot move out of borrowed value '"
                                       + std::string(m_strings.view(m_out.locals[lid].name)) + "'",
                                   "declare the parameter as `move "
                                       + std::string(m_strings.view(m_out.locals[lid].name)) + ": ...`");
@@ -12249,6 +12341,10 @@ private:
         case NodeKind::BinaryExpr:
             return checkBinaryExpr(id, expected);
         case NodeKind::FailExpr: {
+            if (m_inContract) {
+                m_diags.error("E_SEMA_CONTRACT_CONTROL_FLOW", m_ast.spans[id],
+                              "'fail' is forbidden inside a 'requires' or 'ensures' contract");
+            }
             if (m_deferDepth > 0) {
                 m_diags.error("E_SEMA_DEFER_CONTROL_FLOW", m_ast.spans[id],
                               "'fail' is forbidden inside a 'defer' or 'errdefer' statement");
@@ -12308,6 +12404,10 @@ private:
             return kNeverType;
         }
         case NodeKind::TryExpr: {
+            if (m_inContract) {
+                m_diags.error("E_SEMA_CONTRACT_CONTROL_FLOW", m_ast.spans[id],
+                              "'?' is forbidden inside a 'requires' or 'ensures' contract");
+            }
             if (m_deferDepth > 0) {
                 m_diags.error("E_SEMA_DEFER_CONTROL_FLOW", m_ast.spans[id],
                               "'?' is forbidden inside a 'defer' or 'errdefer' statement");
@@ -13503,6 +13603,7 @@ private:
         std::vector<CallArgTracker> savedMutatedTrackers = std::move(m_mutatedTrackers);
         const uint32_t savedDeferDepth = m_deferDepth;
         const size_t savedDeferLoopFloor = m_deferLoopFloor;
+        const bool savedInContract = m_inContract;
         const size_t savedFnScopeFloor = m_fnScopeFloor;
         const std::unordered_set<CapId> savedActiveCaps = m_activeCaps;
         const std::vector<uint8_t> savedMoved = m_moved;
@@ -13518,6 +13619,7 @@ private:
         m_mutatedTrackers.clear();
         m_deferDepth = 0;
         m_deferLoopFloor = 0;
+        m_inContract = false;
         m_fnScopeFloor = m_scopes.size();
         for (CapId cid : lamNeedsCaps) {
             (void)checkForbiddenCap(cid, m_ast.spans[id], "closure");
@@ -13616,6 +13718,7 @@ private:
         m_mutatedTrackers = std::move(savedMutatedTrackers);
         m_deferDepth = savedDeferDepth;
         m_deferLoopFloor = savedDeferLoopFloor;
+        m_inContract = savedInContract;
         m_fnScopeFloor = savedFnScopeFloor;
         m_activeCaps = savedActiveCaps;
         restoreMovedPrefix(savedMoved);
@@ -13686,7 +13789,11 @@ private:
                               "closures cannot capture 'ScopeHandle' or 'Task' value '" + lname + "'");
             }
             if (cm == CaptureMode::Move) {
-                if (frame.kind != ClosureKind::ParFnOnce) {
+                if (m_contractLocalLimit != 0 && lid < m_contractLocalLimit
+                    && (m_out.locals[lid].isParam || m_out.locals[lid].isInBorrow)) {
+                    m_diags.error("E_SEMA_CONTRACT_MOVE", csp,
+                                  "cannot move out of parameter or 'result' '" + lname + "' inside a contract");
+                } else if (frame.kind != ClosureKind::ParFnOnce) {
                     m_diags.error("E_SEMA_CLOSURE_MOVE_CAPTURE", csp,
                                   "multi-call closure cannot move outer value '" + lname + "'",
                                   "use `par fn once` for single-shot move captures");
