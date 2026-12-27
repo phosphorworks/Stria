@@ -278,12 +278,13 @@ std::string extractWasmFunctionBody(std::string_view bytes, uint32_t fnIdx)
     return {};
 }
 
-bool bytesContainSeq(std::string_view haystack, std::initializer_list<uint8_t> needle)
+size_t countByteSeq(std::string_view haystack, std::initializer_list<uint8_t> needle)
 {
     if (needle.size() == 0U || needle.size() > haystack.size()) {
-        return false;
+        return 0U;
     }
     const std::vector<uint8_t> pat(needle);
+    size_t count = 0U;
     for (size_t i = 0; i + pat.size() <= haystack.size(); ++i) {
         bool match = true;
         for (size_t j = 0; j < pat.size(); ++j) {
@@ -293,10 +294,15 @@ bool bytesContainSeq(std::string_view haystack, std::initializer_list<uint8_t> n
             }
         }
         if (match) {
-            return true;
+            ++count;
         }
     }
-    return false;
+    return count;
+}
+
+bool bytesContainSeq(std::string_view haystack, std::initializer_list<uint8_t> needle)
+{
+    return countByteSeq(haystack, needle) > 0U;
 }
 
 void verifyPe32PlusExecutable(const std::filesystem::path& pePath)
@@ -2624,7 +2630,7 @@ fn main() -> i32 {
     }
 
 #if defined(__linux__) && defined(__x86_64__)
-    // 4. Self-hosted gen2 and native parity for aarch64-freebsd-elf + fail-closed x86_64-freebsd-elf check.
+    // 4. Self-hosted gen2 and native parity for aarch64-freebsd-elf and x86_64-freebsd-elf.
     const auto compilers = StriaTest::detectCCompilers();
     ASSERT_FALSE(compilers.empty());
     const auto selfHostGen2 = StriaTest::ensureSelfHostGen2(compilers[0]);
@@ -2638,9 +2644,9 @@ fn main() -> i32 {
     ASSERT_EQ(rGen2Arm.exitCode, 0) << rGen2Arm.stderrText;
     EXPECT_TRUE(rGen2Arm.stderrText.empty()) << rGen2Arm.stderrText;
     std::string gen2ArmBytes;
-    uint64_t gen2Off = 0ULL;
-    uint64_t gen2End = 0ULL;
-    ASSERT_NO_FATAL_FAILURE(verifyFreeBsdElf64(gen2ArmPath, 183U, gen2ArmBytes, gen2Off, gen2End));
+    uint64_t gen2ArmOff = 0ULL;
+    uint64_t gen2ArmEnd = 0ULL;
+    ASSERT_NO_FATAL_FAILURE(verifyFreeBsdElf64(gen2ArmPath, 183U, gen2ArmBytes, gen2ArmOff, gen2ArmEnd));
     EXPECT_EQ(gen2ArmBytes, armBytes) << "gen2 aarch64-freebsd-elf output must match bootstrap byte-for-byte";
 
     const auto natArmPath = guard.path() / "native_arm64_freebsd";
@@ -2654,22 +2660,105 @@ fn main() -> i32 {
     ASSERT_NO_FATAL_FAILURE(verifyFreeBsdElf64(natArmPath, 183U, natArmBytes, natOff, natEnd));
     EXPECT_EQ(natArmBytes, armBytes) << "self-hosted native aarch64-freebsd-elf output must match bootstrap";
 
-    // Self-hosted x86_64-freebsd-elf must fail closed cleanly rather than emit a Linux binary.
-    const auto gen2X64Bad = guard.path() / "gen2_x64_freebsd_unsup";
-    const ProcResult rGen2X64 = runCommand({selfHostGen2->gen2.string(), "build-native", srcPath.string(),
-                                            "--target=x86_64-freebsd-elf", "-o", gen2X64Bad.string()});
-    EXPECT_NE(rGen2X64.exitCode, 0);
-    EXPECT_NE(rGen2X64.stderrText.find("E_TARGET_UNSUPPORTED"), std::string::npos) << rGen2X64.stderrText;
-    EXPECT_FALSE(std::filesystem::exists(gen2X64Bad));
+    // Self-hosted x86_64-freebsd-elf emits a full FreeBSD 14 static ELF64 with FreeBSD runtime syscalls,
+    // and gen2 and native self-hosted compilers match byte-for-byte.
+    const auto natX64Path = guard.path() / "native_x64_freebsd";
+    const ProcResult rNatX64 = runCommand({selfHostNative->native.string(), "build-native", srcPath.string(),
+                                           "--target=x86_64-freebsd-elf", "-o", natX64Path.string()});
+    ASSERT_EQ(rNatX64.exitCode, 0) << rNatX64.stderrText;
+    EXPECT_TRUE(rNatX64.stderrText.empty()) << rNatX64.stderrText;
+    std::string natX64Bytes;
+    uint64_t natX64Off = 0ULL;
+    uint64_t natX64End = 0ULL;
+    ASSERT_NO_FATAL_FAILURE(verifyFreeBsdElf64(natX64Path, 62U, natX64Bytes, natX64Off, natX64End));
+    EXPECT_EQ(readLe16(natX64Bytes, 56U), 4U) << "expected PT_NOTE + 3 PT_LOAD program headers";
+    ASSERT_GT(natX64End, natX64Off);
+    ASSERT_LE(natX64End, natX64Bytes.size());
 
-    // Self-hosted --emit-obj on aarch64-freebsd-elf must fail closed cleanly.
-    const auto gen2ArmObjBad = guard.path() / "gen2_arm64_freebsd_bad.o";
-    const ProcResult rGen2ArmObj =
-        runCommand({selfHostGen2->gen2.string(), "build-native", srcPath.string(), "--target=aarch64-freebsd-elf",
-                    "--emit-obj", "-o", gen2ArmObjBad.string()});
-    EXPECT_NE(rGen2ArmObj.exitCode, 0);
-    EXPECT_NE(rGen2ArmObj.stderrText.find("E_TARGET_UNSUPPORTED"), std::string::npos) << rGen2ArmObj.stderrText;
-    EXPECT_FALSE(std::filesystem::exists(gen2ArmObjBad));
+    const auto gen2X64Path = guard.path() / "gen2_x64_freebsd";
+    const ProcResult rGen2X64 = runCommand({selfHostGen2->gen2.string(), "build-native", srcPath.string(),
+                                            "--target=x86_64-freebsd-elf", "-o", gen2X64Path.string()});
+    ASSERT_EQ(rGen2X64.exitCode, 0) << rGen2X64.stderrText;
+    EXPECT_TRUE(rGen2X64.stderrText.empty()) << rGen2X64.stderrText;
+    std::string gen2X64Bytes;
+    uint64_t gen2X64Off = 0ULL;
+    uint64_t gen2X64End = 0ULL;
+    ASSERT_NO_FATAL_FAILURE(verifyFreeBsdElf64(gen2X64Path, 62U, gen2X64Bytes, gen2X64Off, gen2X64End));
+    EXPECT_EQ(gen2X64Bytes, natX64Bytes) << "gen2 and native x86_64-freebsd-elf outputs must match byte-for-byte";
+
+    const std::string_view natX64Text(natX64Bytes.data() + natX64Off, static_cast<size_t>(natX64End - natX64Off));
+    // FreeBSD amd64 _start loads argc from [rdi] and argv from [rdi + 8].
+    EXPECT_TRUE(bytesContainSeq(natX64Text, {0x4CU, 0x8BU, 0x27U, 0x4CU, 0x8DU, 0x6FU, 0x08U}))
+        << "expected FreeBSD _start argc/argv load from rdi";
+    // FreeBSD SYS_exit (1) + syscall.
+    EXPECT_TRUE(bytesContainSeq(natX64Text, {0xB8U, 0x01U, 0x00U, 0x00U, 0x00U, 0x0FU, 0x05U}))
+        << "expected FreeBSD SYS_exit (1) + syscall";
+    // FreeBSD SYS_write (4) + syscall + JAE +3 + neg rax.
+    EXPECT_TRUE(bytesContainSeq(natX64Text,
+                                {0xB8U, 0x04U, 0x00U, 0x00U, 0x00U, 0x0FU, 0x05U, 0x0FU, 0x83U, 0x03U, 0x00U, 0x00U,
+                                 0x00U, 0x48U, 0xF7U, 0xD8U}))
+        << "expected FreeBSD SYS_write (4) + CF error normalization";
+    // FreeBSD MAP_PRIVATE | MAP_ANON (0x1002 in r10d) and SYS_mmap (477) + syscall.
+    EXPECT_TRUE(bytesContainSeq(natX64Text, {0x41U, 0xBAU, 0x02U, 0x10U, 0x00U, 0x00U}))
+        << "expected FreeBSD MAP_PRIVATE | MAP_ANON (0x1002)";
+    EXPECT_TRUE(bytesContainSeq(natX64Text, {0xB8U, 0xDDU, 0x01U, 0x00U, 0x00U, 0x0FU, 0x05U}))
+        << "expected FreeBSD SYS_mmap (477) + syscall";
+    // FreeBSD SYS_munmap (73) + syscall, SYS_sigaction (416) + syscall, and SIGSTOP = 17 guard (cmp edi, 17).
+    EXPECT_TRUE(bytesContainSeq(natX64Text, {0xB8U, 0x49U, 0x00U, 0x00U, 0x00U, 0x0FU, 0x05U}))
+        << "expected FreeBSD SYS_munmap (73) + syscall";
+    EXPECT_TRUE(bytesContainSeq(natX64Text, {0xB8U, 0xA0U, 0x01U, 0x00U, 0x00U, 0x0FU, 0x05U}))
+        << "expected FreeBSD SYS_sigaction (416) + syscall";
+    EXPECT_TRUE(bytesContainSeq(natX64Text, {0x83U, 0xFFU, 0x11U}))
+        << "expected FreeBSD SIGSTOP = 17 guard (cmp edi, 17)";
+    // Must not emit Linux SYS_exit_group (231), SYS_rt_sigreturn (15), SA_RESTORER (0x04000000), or Linux vDSO strings.
+    EXPECT_FALSE(bytesContainSeq(natX64Text, {0xB8U, 0xE7U, 0x00U, 0x00U, 0x00U, 0x0FU, 0x05U}))
+        << "self-hosted FreeBSD x86-64 must not emit Linux SYS_exit_group (231)";
+    EXPECT_FALSE(bytesContainSeq(natX64Text, {0xB8U, 0x0FU, 0x00U, 0x00U, 0x00U, 0x0FU, 0x05U}))
+        << "self-hosted FreeBSD x86-64 must not emit Linux SYS_rt_sigreturn (15)";
+    EXPECT_FALSE(bytesContainSeq(natX64Text, {0xB8U, 0x00U, 0x00U, 0x00U, 0x04U}))
+        << "self-hosted FreeBSD x86-64 must not emit Linux SA_RESTORER (0x04000000)";
+    EXPECT_EQ(natX64Bytes.find("__vdso_clock_gettime"), std::string::npos)
+        << "self-hosted FreeBSD x86-64 must not embed Linux vDSO symbols";
+
+    if (StriaTest::hasExecutableInPath("llvm-objdump")) {
+        const uint64_t entry = readLe64(natX64Bytes, 24);
+        std::ostringstream startFlag;
+        startFlag << "--start-address=0x" << std::hex << entry;
+        const ProcResult dis =
+            runCommand({"llvm-objdump", "-d", "--triple=x86_64-unknown-freebsd", startFlag.str(), natX64Path.string()});
+        ASSERT_EQ(dis.exitCode, 0) << dis.stderrText;
+        EXPECT_EQ(dis.stdoutText.find("<unknown>"), std::string::npos) << dis.stdoutText;
+        EXPECT_NE(dis.stdoutText.find("syscall"), std::string::npos) << dis.stdoutText;
+        EXPECT_NE(dis.stdoutText.find("jae"), std::string::npos) << dis.stdoutText;
+        EXPECT_NE(dis.stdoutText.find("negq"), std::string::npos) << dis.stdoutText;
+    }
+
+    // Self-hosted x86_64-freebsd-elf with main(args: view [Str]) also builds cleanly.
+    const auto argsSrcPath = guard.path() / "freebsd_args.stria";
+    const auto natX64ArgsPath = guard.path() / "native_x64_freebsd_args";
+    ASSERT_TRUE(StriaTest::writeTextFile(argsSrcPath, R"(module fbsd_args
+fn main(args: view [Str]) -> i32 {
+    i32.trunc(Slice.len(args))
+}
+)"));
+    const ProcResult rNatX64Args = runCommand({selfHostNative->native.string(), "build", argsSrcPath.string(),
+                                               "--target=x86_64-freebsd-elf", "-o", natX64ArgsPath.string()});
+    ASSERT_EQ(rNatX64Args.exitCode, 0) << rNatX64Args.stderrText;
+    EXPECT_TRUE(rNatX64Args.stderrText.empty()) << rNatX64Args.stderrText;
+    std::string natX64ArgsBytes;
+    uint64_t natX64ArgsOff = 0ULL;
+    uint64_t natX64ArgsEnd = 0ULL;
+    ASSERT_NO_FATAL_FAILURE(verifyFreeBsdElf64(natX64ArgsPath, 62U, natX64ArgsBytes, natX64ArgsOff, natX64ArgsEnd));
+
+    // Self-hosted --emit-obj on both FreeBSD ELF targets must fail closed cleanly.
+    for (const char* tgt : {"x86_64-freebsd-elf", "aarch64-freebsd-elf"}) {
+        const auto natObjBad = guard.path() / (std::string("nat_") + tgt + "_bad.o");
+        const ProcResult rNatObj = runCommand({selfHostNative->native.string(), "build-native", srcPath.string(),
+                                               std::string("--target=") + tgt, "--emit-obj", "-o", natObjBad.string()});
+        EXPECT_NE(rNatObj.exitCode, 0);
+        EXPECT_NE(rNatObj.stderrText.find("E_TARGET_UNSUPPORTED"), std::string::npos) << rNatObj.stderrText;
+        EXPECT_FALSE(std::filesystem::exists(natObjBad));
+    }
 #endif
 }
 
@@ -2744,19 +2833,31 @@ fn main() -> i32 {
         ASSERT_EQ(chk.exitCode, 0) << "stdout:\n" << chk.stdoutText << "\nstderr:\n" << chk.stderrText;
         EXPECT_TRUE(chk.stderrText.empty()) << chk.stderrText;
 
-        // 2. Emitting C11 for a program calling std/os/freebsd wrappers succeeds and compiles cleanly.
+        // 2. Emitting C11 for a program calling std/os/freebsd wrappers succeeds, carries FreeBSD syscall support,
+        //    and compiles cleanly with every detected C11 compiler.
         const auto emittedC = guard.path() / ("use_freebsd_" + label + ".c");
-        const auto emittedBin = guard.path() / ("use_freebsd_" + label);
         const ProcResult emitRes = runCommand({binPath, "emit-c", usePath.string(), "-o", emittedC.string()});
         ASSERT_EQ(emitRes.exitCode, 0) << "stdout:\n" << emitRes.stdoutText << "\nstderr:\n" << emitRes.stderrText;
         EXPECT_TRUE(emitRes.stderrText.empty()) << emitRes.stderrText;
 
-        const ProcResult ccRes = runCommand({compilers[0], "-std=c11", "-Wall", "-Wextra", "-Wpedantic", "-Werror",
-                                             "-O1", "-pthread", emittedC.string(), "-o", emittedBin.string(), "-lm"});
-        ASSERT_EQ(ccRes.exitCode, 0) << ccRes.stderrText;
-        const ProcResult runRes = runCommand({emittedBin.string()});
-        ASSERT_EQ(runRes.exitCode, 0) << runRes.stderrText;
-        EXPECT_TRUE(runRes.stderrText.empty()) << runRes.stderrText;
+        std::string emittedCText;
+        ASSERT_TRUE(readBinaryFile(emittedC, emittedCText));
+        EXPECT_NE(emittedCText.find("#elif defined(__FreeBSD__)"), std::string::npos);
+        EXPECT_NE(emittedCText.find("#define _ISOC11_SOURCE"), std::string::npos);
+        EXPECT_NE(emittedCText.find("__asm__ __volatile__(\"syscall\\n\\tjnc 1f\\n\\tnegq %0\\n\\t1:\""),
+                  std::string::npos);
+        EXPECT_NE(emittedCText.find("extern off_t __syscall(int64_t number, ...);"), std::string::npos);
+
+        for (size_t ci = 0; ci < compilers.size(); ++ci) {
+            const auto emittedBin = guard.path() / ("use_freebsd_" + label + "_" + std::to_string(ci));
+            const ProcResult ccRes =
+                runCommand({compilers[ci], "-std=c11", "-Wall", "-Wextra", "-Wpedantic", "-Werror", "-O1", "-pthread",
+                            emittedC.string(), "-o", emittedBin.string(), "-lm"});
+            ASSERT_EQ(ccRes.exitCode, 0) << compilers[ci] << ":\n" << ccRes.stderrText;
+            const ProcResult runRes = runCommand({emittedBin.string()});
+            ASSERT_EQ(runRes.exitCode, 0) << runRes.stderrText;
+            EXPECT_TRUE(runRes.stderrText.empty()) << runRes.stderrText;
+        }
 
         // 3. Inline unit tests in std/os/freebsd.stria pass without invoking FreeBSD syscalls.
         const ProcResult unitRes =
@@ -2783,6 +2884,204 @@ fn main() -> i32 {
         EXPECT_NE(spoofRes.exitCode, 0);
         EXPECT_NE(spoofRes.stderrText.find("E_SEMA_FFI_QUARANTINE"), std::string::npos) << spoofRes.stderrText;
     }
+
+#if defined(__linux__) && defined(__x86_64__)
+    // 5. Self-hosted native x86_64-freebsd-elf compiles std/os/freebsd wrappers cleanly into a valid FreeBSD ELF64.
+    const auto selfHostNative = StriaTest::ensureSelfHostNative(compilers[0]);
+    ASSERT_TRUE(selfHostNative.has_value()) << selfHostNative.error();
+
+    const auto fullFreeBsdSrc = guard.path() / "use_freebsd_native.stria";
+    ASSERT_TRUE(StriaTest::writeTextFile(fullFreeBsdSrc, R"(module use_freebsd_native
+
+import std/os/freebsd as freebsd
+
+fn main() -> i32 {
+    let pid = freebsd.getpid()
+    let nw = freebsd.write(1, "freebsd\n")
+    let ok = freebsd.decode_result(nw) catch |e| {
+        return e
+    }
+    let ts = freebsd.clock_monotonic_ns()
+    let _ = freebsd.nanosleep_ns(1000i64)
+    var rnd: [u8; 8] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    var rsl = Slice.as_mut(inout rnd)
+    let _ = freebsd.getrandom(inout rsl, 0u32)
+    let mres = freebsd.mmap(0u64, 4096usize, freebsd.PROT_READ | freebsd.PROT_WRITE,
+                            freebsd.MAP_PRIVATE | freebsd.MAP_ANON, -1, 0i64)
+    if (mres.0 == 0) and (mres.1 != 0u64) {
+        let _ = freebsd.munmap(mres.1, 4096usize)
+    }
+    if (pid < 0) or (ok < 0i64) or (ts < 0i64) {
+        freebsd.exit(1)
+    }
+    0
+}
+)"));
+    const auto fullFreeBsdBin = guard.path() / "use_freebsd_native_x64";
+    const ProcResult natFbsd = runCommand({selfHostNative->native.string(), "build-native", fullFreeBsdSrc.string(),
+                                           "--target=x86_64-freebsd-elf", "-o", fullFreeBsdBin.string()});
+    ASSERT_EQ(natFbsd.exitCode, 0) << natFbsd.stderrText;
+    EXPECT_TRUE(natFbsd.stderrText.empty()) << natFbsd.stderrText;
+
+    std::string natFbsdBytes;
+    uint64_t natFbsdOff = 0ULL;
+    uint64_t natFbsdEnd = 0ULL;
+    ASSERT_NO_FATAL_FAILURE(verifyFreeBsdElf64(fullFreeBsdBin, 62U, natFbsdBytes, natFbsdOff, natFbsdEnd));
+    ASSERT_GT(natFbsdEnd, natFbsdOff);
+    ASSERT_LE(natFbsdEnd, natFbsdBytes.size());
+    const std::string_view natFbsdText(natFbsdBytes.data() + natFbsdOff, static_cast<size_t>(natFbsdEnd - natFbsdOff));
+
+    // Compare against a minimal FreeBSD binary with no Sys.syscall* calls so this check fails if
+    // emit_sys_syscall_from_slots stops emitting FreeBSD CF=1 error normalization.
+    const auto baseFbsdSrc = guard.path() / "base_freebsd_native.stria";
+    ASSERT_TRUE(StriaTest::writeTextFile(baseFbsdSrc, "module base_fbsd\nfn main() -> i32 { 0 }\n"));
+    const auto baseFbsdBin = guard.path() / "base_freebsd_native_x64";
+    const ProcResult natBase = runCommand({selfHostNative->native.string(), "build-native", baseFbsdSrc.string(),
+                                           "--target=x86_64-freebsd-elf", "-o", baseFbsdBin.string()});
+    ASSERT_EQ(natBase.exitCode, 0) << natBase.stderrText;
+    std::string baseFbsdBytes;
+    uint64_t baseFbsdOff = 0ULL;
+    uint64_t baseFbsdEnd = 0ULL;
+    ASSERT_NO_FATAL_FAILURE(verifyFreeBsdElf64(baseFbsdBin, 62U, baseFbsdBytes, baseFbsdOff, baseFbsdEnd));
+    ASSERT_GT(baseFbsdEnd, baseFbsdOff);
+    ASSERT_LE(baseFbsdEnd, baseFbsdBytes.size());
+    const std::string_view baseFbsdText(baseFbsdBytes.data() + baseFbsdOff,
+                                        static_cast<size_t>(baseFbsdEnd - baseFbsdOff));
+
+    const std::initializer_list<uint8_t> kCfNormSeq = {0x0FU, 0x05U, 0x0FU, 0x83U, 0x03U, 0x00U,
+                                                       0x00U, 0x00U, 0x48U, 0xF7U, 0xD8U};
+    const size_t baseCfCount = countByteSeq(baseFbsdText, kCfNormSeq);
+    const size_t fullCfCount = countByteSeq(natFbsdText, kCfNormSeq);
+    EXPECT_EQ(baseCfCount, 3U)
+        << "expected 3 runtime-stub CF error normalizations (write_all, sig_install, sig_restore)";
+    EXPECT_GE(fullCfCount, baseCfCount + 8U)
+        << "expected additional FreeBSD Sys.syscall* CF error normalizations beyond runtime stubs";
+    EXPECT_EQ(natFbsdBytes.find("__vdso_clock_gettime"), std::string::npos);
+#endif
+}
+
+TEST(NativeTargetsTest, UnitFailsWithInoutEarlyReturnNativeAndC11)
+{
+#if !defined(__linux__) || !defined(__x86_64__)
+    GTEST_SKIP() << "Native x86-64 execution requires Linux x86-64 host";
+#else
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
+    const auto dir = StriaTest::makeUniqueTempDir("stria_unit_fails_inout");
+    ASSERT_FALSE(dir.empty());
+    const StriaTest::TempDirGuard guard(dir);
+
+    const auto compilers = StriaTest::detectCCompilers();
+    ASSERT_FALSE(compilers.empty());
+    const auto selfHostNative = StriaTest::ensureSelfHostNative(compilers[0]);
+    ASSERT_TRUE(selfHostNative.has_value()) << selfHostNative.error();
+
+    const auto inoutTrySrc = guard.path() / "unit_fails_inout_try.stria";
+    ASSERT_TRUE(StriaTest::writeTextFile(inoutTrySrc, R"(module unit_fails_inout_try
+
+struct Pair {
+    a: i32,
+    b: i32,
+}
+
+fn check_pos(v: i32) -> i32 fails i32 {
+    if v < 0 {
+        fail -v
+    }
+    v * 2
+}
+
+fn check_unit(v: i32) fails i32 {
+    if v < 0 {
+        fail -v
+    }
+}
+
+fn mut_scalar_before_try(inout x: i32, v: i32) fails i32 {
+    x = x + 10
+    let r = check_pos(v)?
+    x = x + r
+}
+
+fn mut_scalar_chain(inout x: i32, v1: i32, v2: i32) fails i32 {
+    mut_scalar_before_try(inout x, v1)?
+    check_unit(v2)?
+    x = x + 1
+}
+
+fn mut_slice_try(inout buf: view mut [u8], off: usize, v: i32) fails i32 {
+    let r = check_pos(v)?
+    buf[off] = u8.trunc(r & 0xFF)
+}
+
+fn mut_struct_try(inout p: Pair, v1: i32, v2: i32) fails i32 {
+    p.a = p.a + check_pos(v1)?
+    p.b = p.b + check_pos(v2)?
+}
+
+fn mut_vec_with_cleanup(inout out: Vec[i32], v: i32) needs Alloc fails i32 {
+    var tmp = String.from_str("hello")
+    String.push_str(inout tmp, "_world")
+    let r = check_pos(v)?
+    Vec.push(inout out, r + i32.trunc(String.len(tmp)))
+}
+
+fn main() -> i32 needs Alloc {
+    var x: i32 = 5
+    var err_code: i32 = 0
+    mut_scalar_chain(inout x, 3, 4) catch |e| { err_code = e }
+    if (err_code != 0) or (x != 22) { return 1 }
+
+    err_code = 0
+    mut_scalar_chain(inout x, 2, -7) catch |e| { err_code = e }
+    if (err_code != 7) or (x != 36) { return 2 }
+
+    err_code = 0
+    mut_scalar_before_try(inout x, -9) catch |e| { err_code = e }
+    if (err_code != 9) or (x != 46) { return 3 }
+
+    var arr: [u8; 4] = [0u8, 0u8, 0u8, 0u8]
+    var sl = Slice.as_mut(inout arr)
+    err_code = 0
+    mut_slice_try(inout sl, 2usize, 15) catch |e| { err_code = e }
+    if (err_code != 0) or (arr[2usize] != 30u8) { return 4 }
+    err_code = 0
+    mut_slice_try(inout sl, 1usize, -11) catch |e| { err_code = e }
+    if (err_code != 11) or (arr[1usize] != 0u8) { return 5 }
+
+    var p = Pair.{ a: 1, b: 2 }
+    err_code = 0
+    mut_struct_try(inout p, 5, -13) catch |e| { err_code = e }
+    if (err_code != 13) or (p.a != 11) or (p.b != 2) { return 6 }
+
+    var v = Vec.[i32].new()
+    err_code = 0
+    mut_vec_with_cleanup(inout v, 4) catch |e| { err_code = e }
+    if (err_code != 0) or (Vec.len(v) != 1usize) or (v[0usize] != 19) { return 7 }
+    err_code = 0
+    mut_vec_with_cleanup(inout v, -21) catch |e| { err_code = e }
+    if (err_code != 21) or (Vec.len(v) != 1usize) { return 8 }
+    0
+}
+)"));
+
+    const auto inoutNativeBin = guard.path() / "unit_fails_inout_native";
+    const ProcResult buildInoutNative = runCommand(
+        {selfHostNative->native.string(), "build-native", inoutTrySrc.string(), "-o", inoutNativeBin.string()});
+    ASSERT_EQ(buildInoutNative.exitCode, 0) << buildInoutNative.stderrText;
+    const ProcResult runInoutNative = runCommand({inoutNativeBin.string()});
+    ASSERT_EQ(runInoutNative.exitCode, 0) << runInoutNative.stderrText;
+
+    const auto inoutC = guard.path() / "unit_fails_inout.c";
+    const auto inoutCBin = guard.path() / "unit_fails_inout_c";
+    const ProcResult emitInoutC =
+        runCommand({selfHostNative->native.string(), "emit-c", inoutTrySrc.string(), "-o", inoutC.string()});
+    ASSERT_EQ(emitInoutC.exitCode, 0) << emitInoutC.stderrText;
+    const ProcResult ccInout = runCommand({compilers[0], "-std=c11", "-Wall", "-Wextra", "-Wpedantic", "-Werror", "-O1",
+                                           "-pthread", inoutC.string(), "-o", inoutCBin.string(), "-lm"});
+    ASSERT_EQ(ccInout.exitCode, 0) << ccInout.stderrText;
+    const ProcResult runInoutC = runCommand({inoutCBin.string()});
+    ASSERT_EQ(runInoutC.exitCode, 0) << runInoutC.stderrText;
+#endif
 }
 
 } // namespace NativeTargetsDetail

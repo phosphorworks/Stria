@@ -2319,9 +2319,9 @@ fn emit_call_expr_inner(
     let target = emit_native_model.node_tgt(sr, id)
     let ty = emit_native_model.unwrap_distinct(sr.types, emit_native_model.node_ty(sr, id))
 
-    // 1. Direct Linux x86-64 syscall intrinsics (with user-space vDSO fast path).
+    // 1. Direct x86-64 syscall intrinsics (with Linux user-space vDSO fast path).
     if tk == sema.TGT_SYS_SYSCALL {
-        if c >= 1u32 {
+        if (em.target_os == emit_native_model.TARGET_OS_LINUX) and (c >= 1u32) {
             let nr_expr = pool.a[usize.from(emit_native_model.list_item(pool, s, 0u32))]
             match emit_native_model.try_eval_const_gp(pool, sr, strings, nr_expr) {
                 .Some(nr) => {
@@ -8408,12 +8408,12 @@ fn emit_function(
     true
 }
 
-// Emits a standalone static Linux x86-64 ELF64 executable directly from SemaResult and RvsdgModule.
-pub fn emit_program_native_elf64(
+fn emit_program_native_elf64_for_os(
     in pool: ast.AstPool,
     in strings: intern.StringInterner,
     in sr: sema.SemaResult,
     in rm: rvsdg.RvsdgModule,
+    target_os: u8,
     inout diags: diag.DiagBag,
 ) -> Vec[u8] needs Alloc {
     if (sr.entry_main_fn_idx == sema.INVALID_INDEX) or (usize.from(sr.entry_main_fn_idx) >= Vec.len(sr.fns)) {
@@ -8427,7 +8427,7 @@ pub fn emit_program_native_elf64(
     }
 
     let inline_info = rvsdg_native.compute_inline_analysis(pool, sr)
-    var em = emit_native_model.new_native_emitter(sr, inline_info)
+    var em = emit_native_model.new_native_emitter_for_os(sr, inline_info, target_os)
     let fn_count = Vec.len(sr.fns)
     let const_count = Vec.len(sr.consts)
 
@@ -8472,13 +8472,40 @@ pub fn emit_program_native_elf64(
 
     // Reserve .bss for slab allocator state, ELF auxv/vDSO state, and signal flag/active tables.
     let payload = emit_native_model.build_x86_64_payload(em.cb, Vec.as_slice(em.rodata), rvsdg_native.BSS_TOTAL_SIZE, 0u32)
-    match obj_formats.build_elf64_executable(payload) {
+    let built = if target_os == emit_native_model.TARGET_OS_FREEBSD {
+        obj_formats.build_elf64_freebsd_executable(payload)
+    } else {
+        obj_formats.build_elf64_executable(payload)
+    }
+    match move built {
         .Some(img) => img,
         .None => {
             diag.error(inout diags, "E_EMIT_NATIVE", source.span_invalid(), "cannot encode ELF64 executable image")
             Vec.[u8].new()
         }
     }
+}
+
+// Emits a standalone static Linux x86-64 ELF64 executable directly from SemaResult and RvsdgModule.
+pub fn emit_program_native_elf64(
+    in pool: ast.AstPool,
+    in strings: intern.StringInterner,
+    in sr: sema.SemaResult,
+    in rm: rvsdg.RvsdgModule,
+    inout diags: diag.DiagBag,
+) -> Vec[u8] needs Alloc {
+    emit_program_native_elf64_for_os(pool, strings, sr, rm, emit_native_model.TARGET_OS_LINUX, inout diags)
+}
+
+// Emits a standalone static FreeBSD 14 x86-64 ELF64 executable directly from SemaResult and RvsdgModule.
+pub fn emit_program_native_freebsd_elf64(
+    in pool: ast.AstPool,
+    in strings: intern.StringInterner,
+    in sr: sema.SemaResult,
+    in rm: rvsdg.RvsdgModule,
+    inout diags: diag.DiagBag,
+) -> Vec[u8] needs Alloc {
+    emit_program_native_elf64_for_os(pool, strings, sr, rm, emit_native_model.TARGET_OS_FREEBSD, inout diags)
 }
 
 // Emits standalone x86-64 machine code payload for Win64 PE32+/COFF and SysV macOS Mach-O 64 containers.
@@ -8516,5 +8543,11 @@ test "emit_native compiles minimal program to valid ELF64 bytes" {
     assert(!diag.has_errors(diags))
     assert(Vec.len(elf) >= 4096usize)
     assert((elf[0usize] == 0x7Fu8) and (elf[1usize] == 'E') and (elf[2usize] == 'L') and (elf[3usize] == 'F'))
-    assert((elf[16usize] == 2u8) and (elf[18usize] == 62u8))
+    assert((elf[7usize] == 0u8) and (elf[16usize] == 2u8) and (elf[18usize] == 62u8))
+
+    let fbsd = emit_program_native_freebsd_elf64(pool, strings, sr, rm, inout diags)
+    assert(!diag.has_errors(diags))
+    assert(Vec.len(fbsd) >= 4096usize)
+    assert((fbsd[0usize] == 0x7Fu8) and (fbsd[1usize] == 'E') and (fbsd[2usize] == 'L') and (fbsd[3usize] == 'F'))
+    assert((fbsd[7usize] == 9u8) and (fbsd[16usize] == 2u8) and (fbsd[18usize] == 62u8))
 }

@@ -18,6 +18,8 @@ pub const ELF_EHDR_SIZE: u64 = 64u64
 pub const ELF_PHDR_SIZE: u64 = 56u64
 // Exact .text file offset for a 3-segment SysV ELF64 executable (code, rodata, rw/bss): align_up(64 + 3*56, 16) = 240.
 pub const TEXT_FILE_OFF_3SEG: u32 = 240u32
+// Exact .text file offset for a 4-segment FreeBSD ELF64 executable (PT_NOTE + code, rodata, rw/bss): align_up(64 + 4*56 + 24, 16) = 320.
+pub const TEXT_FILE_OFF_FREEBSD_4SEG: u32 = 320u32
 
 pub const ELF_ET_EXEC: u16 = 2u16
 pub const ELF_EM_X86_64: u16 = 62u16
@@ -350,6 +352,9 @@ pub fn build_elf64_executable_for_os(in payload: MachinePayload, os_abi: u8) -> 
         .None => { return Option.[Vec[u8]].None }
     }
     if (!is_freebsd) and (phnum == 3u16) and (text_file_off != u64.from(TEXT_FILE_OFF_3SEG)) {
+        return Option.[Vec[u8]].None
+    }
+    if is_freebsd and (phnum == 4u16) and (text_file_off != u64.from(TEXT_FILE_OFF_FREEBSD_4SEG)) {
         return Option.[Vec[u8]].None
     }
     if text_len > (0xFFFFFFFFFFFFFFFFu64 - text_file_off) {
@@ -1474,6 +1479,51 @@ test "obj_formats emits valid static x86-64 ELF64 headers, rodata, and rw fixups
     let rw_disp_raw = bin.read_u32_le(view3, usize.from(TEXT_FILE_OFF_3SEG) + 10usize)
     let rw_disp = i64.from(bitcast.[i32](rw_disp_raw))
     assert((i64.trunc(entry3 + 14u64) + rw_disp) == i64.trunc(p2_vaddr + 64u64))
+
+    // 4-segment FreeBSD x86-64 executable (code, rodata, bss, PT_NOTE) with TEXT_FILE_OFF_FREEBSD_4SEG,
+    // x86_rodata_fixups, and x86_rw_fixups.
+    var ro_fixups_fb = Vec.[X86RodataFixup].new()
+    Vec.push(inout ro_fixups_fb, X86RodataFixup.{ patch_offset: 3u32, next_ip_offset: 7u32, rodata_offset: 4u32 })
+    var rw_fixups_fb = Vec.[X86RwFixup].new()
+    Vec.push(inout rw_fixups_fb, X86RwFixup.{ patch_offset: 10u32, next_ip_offset: 14u32, rw_offset: 64u32 })
+    let payload_fb4 = MachinePayload.{
+        arch: ARCH_X86_64,
+        text: copy_bytes(Vec.as_slice(code_bytes)),
+        rodata: copy_bytes(rodata_str),
+        data: Vec.[u8].new(),
+        bss_size: 256u64,
+        entry_offset: 0u32,
+        symbols: Vec.[ObjSymbol].new(),
+        x86_rodata_fixups: move ro_fixups_fb,
+        x86_rw_fixups: move rw_fixups_fb,
+        arm64_rodata_fixups: Vec.[Arm64RodataFixup].new(),
+    }
+    var img_fb = Vec.[u8].new()
+    match build_elf64_freebsd_executable(payload_fb4) {
+        .Some(v) => { img_fb = move v }
+        .None => assert(false),
+    }
+    let view_fb = Vec.as_slice(img_fb)
+    assert(view_fb[7usize] == ELF_OSABI_FREEBSD)
+    assert(bin.read_u16_le(view_fb, 56usize) == 4u16)
+    let entry_fb = bin.read_u64_le(view_fb, 24usize)
+    assert(entry_fb == ELF_BASE_VADDR + u64.from(TEXT_FILE_OFF_FREEBSD_4SEG))
+
+    let fb_p1_vaddr = bin.read_u64_le(view_fb, 64usize + 56usize + 16usize)
+    let fb_p2_vaddr = bin.read_u64_le(view_fb, 64usize + (2usize * 56usize) + 16usize)
+    let fb_note_base = 64usize + (3usize * 56usize)
+    assert(bin.read_u32_le(view_fb, fb_note_base) == ELF_PT_NOTE)
+    let fb_note_off = usize.trunc(bin.read_u64_le(view_fb, fb_note_base + 8usize))
+    assert(fb_note_off == 288usize)
+    assert(bin.read_u32_le(view_fb, fb_note_off) == 8u32)
+    assert(bin.read_u32_le(view_fb, fb_note_off + 4usize) == 4u32)
+    assert(bin.read_u32_le(view_fb, fb_note_off + 8usize) == 1u32)
+    assert(bin.read_u32_le(view_fb, fb_note_off + 20usize) == 1400000u32)
+
+    let fb_ro_disp = i64.from(bitcast.[i32](bin.read_u32_le(view_fb, usize.from(TEXT_FILE_OFF_FREEBSD_4SEG) + 3usize)))
+    assert((i64.trunc(entry_fb + 7u64) + fb_ro_disp) == i64.trunc(fb_p1_vaddr + 4u64))
+    let fb_rw_disp = i64.from(bitcast.[i32](bin.read_u32_le(view_fb, usize.from(TEXT_FILE_OFF_FREEBSD_4SEG) + 10usize)))
+    assert((i64.trunc(entry_fb + 14u64) + fb_rw_disp) == i64.trunc(fb_p2_vaddr + 64u64))
 
     // Reject missing rodata, out-of-range entry offset, and missing or out-of-range rw segment.
     var bad_ro = Vec.[X86RodataFixup].new()

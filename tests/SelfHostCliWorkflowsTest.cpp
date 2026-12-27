@@ -451,6 +451,21 @@ fn main() -> i32 {
         ASSERT_EQ(execNative.exitCode, 0) << execNative.stderrText;
         EXPECT_EQ(execNative.stdoutText, "43\n");
 
+        // Cross-compile to x86_64-freebsd-elf with empty PATH and verify FreeBSD ELF64 OS/ABI header.
+        const auto freebsdOut = guard.path() / "out" / "calc_freebsd";
+        const ProcResult bFreeBsd = runCommand({selfHost->native.string(), "build", projDir.string(), "--target",
+                                                "x86_64-freebsd-elf", "-o", freebsdOut.string()});
+        ASSERT_EQ(bFreeBsd.exitCode, 0) << bFreeBsd.stderrText;
+        EXPECT_TRUE(bFreeBsd.stderrText.empty()) << bFreeBsd.stderrText;
+        std::string fbsdBytes;
+        ASSERT_TRUE(readFileBytes(freebsdOut, fbsdBytes));
+        ASSERT_GE(fbsdBytes.size(), 64U);
+        EXPECT_EQ(fbsdBytes.substr(0, 4),
+                  std::string("\x7f"
+                              "ELF",
+                              4));
+        EXPECT_EQ(static_cast<uint8_t>(fbsdBytes[7]), 9U);
+
         // Reject incompatible combinations of native-only and C-only flags.
         const ProcResult badTargetCc = runCommand(
             {selfHost->native.string(), "build", projDir.string(), "--target", "x86_64-linux-elf", "--cc", "cc"});

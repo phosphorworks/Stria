@@ -17,6 +17,11 @@ import token
 import types
 import x86_64
 
+// Target ELF operating system for x86-64 native codegen.
+pub const TARGET_OS_LINUX: u8 = 0u8
+
+pub const TARGET_OS_FREEBSD: u8 = 1u8
+
 // Cleanup item kinds for LIFO scope exit execution.
 pub const CLEANUP_DEFER: u8 = 0u8
 
@@ -192,6 +197,7 @@ pub struct RuntimeLabels {
 }
 
 pub struct NativeEmitter {
+    target_os: u8,
     cb: x86_64.CodeBuf,
     rodata: Vec[u8],
     ro_str_keys: Vec[String],
@@ -669,9 +675,14 @@ pub fn alloc_slot(inout em: NativeEmitter, size: u64, al: u64) -> i32 {
     0 - i32.trunc(next)
 }
 
-// Aligns hot loop headers to a 32-byte runtime VMA boundary using the 3-segment ELF .text offset.
+// Aligns hot loop headers to a 32-byte runtime VMA boundary using the target ELF .text offset.
 pub fn emit_align_loop(inout em: NativeEmitter) needs Alloc {
-    x86_64.emit_align_nop_at(inout em.cb, obj_formats.TEXT_FILE_OFF_3SEG & 31u32, 32u32, 0u32)
+    let text_off = if em.target_os == TARGET_OS_FREEBSD {
+        obj_formats.TEXT_FILE_OFF_FREEBSD_4SEG
+    } else {
+        obj_formats.TEXT_FILE_OFF_3SEG
+    }
+    x86_64.emit_align_nop_at(inout em.cb, text_off & 31u32, 32u32, 0u32)
 }
 
 // Copies n bytes from [src_reg] to [dst_reg]. Preserves nothing in RAX/RCX/RDX/RSI/RDI/R8..R11.
@@ -1758,10 +1769,11 @@ pub fn build_x86_64_payload(
     }
 }
 
-// Allocates emitter buffers, labels, per-local tables, and shared read-only constants.
-pub fn new_native_emitter(
+// Allocates emitter buffers, labels, per-local tables, and shared read-only constants for a target OS.
+pub fn new_native_emitter_for_os(
     in sr: sema.SemaResult,
     in inline_info: rvsdg_native.InlineAnalysis,
+    target_os: u8,
 ) -> NativeEmitter needs Alloc {
     var cb = x86_64.new_buf()
     let rt = RuntimeLabels.{
@@ -1886,6 +1898,7 @@ pub fn new_native_emitter(
     Vec.resize(inout const_rodata_offs, const_count, x86_64.INVALID_POS)
 
     var em = NativeEmitter.{
+        target_os: target_os,
         cb: move cb,
         rodata: Vec.[u8].with_capacity(512usize),
         ro_str_keys: Vec.[String].new(),
@@ -1950,9 +1963,14 @@ pub fn new_native_emitter(
     // Seed shared read-only constants in .rodata.
     let ro_true = add_rodata_cstr(inout em, "true").off
     let ro_false = add_rodata_cstr(inout em, "false").off
-    let ro_vdso_clk = add_rodata_cstr(inout em, "__vdso_clock_gettime").off
-    let ro_vdso_gtod = add_rodata_cstr(inout em, "__vdso_gettimeofday").off
-    let ro_vdso_getcpu = add_rodata_cstr(inout em, "__vdso_getcpu").off
+    var ro_vdso_clk: u32 = 0u32
+    var ro_vdso_gtod: u32 = 0u32
+    var ro_vdso_getcpu: u32 = 0u32
+    if target_os == TARGET_OS_LINUX {
+        ro_vdso_clk = add_rodata_cstr(inout em, "__vdso_clock_gettime").off
+        ro_vdso_gtod = add_rodata_cstr(inout em, "__vdso_gettimeofday").off
+        ro_vdso_getcpu = add_rodata_cstr(inout em, "__vdso_getcpu").off
+    }
     let ro_f32_sign = add_rodata_u128_pair(inout em, 0x0000000080000000u64, 0u64)
     let ro_f64_sign = add_rodata_u128_pair(inout em, 0x8000000000000000u64, 0u64)
     let ro_f32_i32_min = add_rodata_u32(inout em, bitcast.[u32](-2147483648.0f32))
@@ -1975,4 +1993,12 @@ pub fn new_native_emitter(
     em.rt.ro_f64_i64_min_off = ro_f64_i64_min
     em.rt.ro_f64_i64_max_off = ro_f64_i64_max
     em
+}
+
+// Allocates emitter state targeting Linux x86-64.
+pub fn new_native_emitter(
+    in sr: sema.SemaResult,
+    in inline_info: rvsdg_native.InlineAnalysis,
+) -> NativeEmitter needs Alloc {
+    new_native_emitter_for_os(sr, inline_info, TARGET_OS_LINUX)
 }
