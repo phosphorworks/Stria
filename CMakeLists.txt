@@ -92,6 +92,7 @@ if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING)
         tests/SelfHostFrontendTest.cpp
         tests/SelfHostSemaTest.cpp
         tests/SelfHostBootstrapTest.cpp
+        tests/SelfHostCliWorkflowsTest.cpp
         tests/NativeX86BackendTest.cpp
         tests/NativeTargetsTest.cpp
         tests/NativeOptimizerTest.cpp

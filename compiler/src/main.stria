@@ -4,15 +4,14 @@
 module main
 
 import ast
+import cli_workflows
 import diag
-import emit_aarch64
 import emit_c
-import emit_native
-import emit_wasm32
+import fmt
 import intern
 import lexer
+import lint
 import modules
-import obj_formats
 import parser
 import rvsdg
 import sema
@@ -30,6 +29,12 @@ fn print_usage() {
     let _ = os.write_stderr("  stria_selfhost check <file.stria | dir | stria.toml> [--json]\n")
     let _ = os.write_stderr("  stria_selfhost emit-c <file.stria | dir | stria.toml> [-o <out.c>] [--lib] [--emit-header <out.h>]\n")
     let _ = os.write_stderr("  stria_selfhost build-native <file.stria | dir | stria.toml> -o <out_exe> [--target <target>] [--emit-obj]\n")
+    let _ = os.write_stderr("  stria_selfhost build [path] [-o <out>] [--backend=native|c] [--target <triple>] [--release] [--emit-lib]\n")
+    let _ = os.write_stderr("  stria_selfhost run [path] [--backend=native|c] [-- <args>...]\n")
+    let _ = os.write_stderr("  stria_selfhost test [path] [--filter <sub|mod::>] [--list] [--json] [--backend=native|c]\n")
+    let _ = os.write_stderr("  stria_selfhost new [--lib] [--name <pkg>] <dir>\n")
+    let _ = os.write_stderr("  stria_selfhost fmt [--check] <path>...\n")
+    let _ = os.write_stderr("  stria_selfhost lint [--fix] [--dry-run] [--json] <path>...\n")
     let _ = os.write_stderr("  stria_selfhost query ir <file.stria | dir | stria.toml> [fn_name] [--json]\n")
 }
 
@@ -242,45 +247,6 @@ fn run_check(target: Str, json_mode: bool) -> i32 needs Alloc {
     if ok and write_ok { 0 } else { 1 }
 }
 
-fn file_path_stem(path: Str) -> Str {
-    let n = Slice.len(path)
-    var base_start: usize = 0usize
-    for i in 0usize..n {
-        if (path[i] == 47u8) or (path[i] == 92u8) {
-            base_start = i + 1usize
-        }
-    }
-    let base = Slice.sub(path, base_start, n)
-    let bn = Slice.len(base)
-    var last_dot = bn
-    for i in 0usize..bn {
-        if base[i] == 46u8 {
-            last_dot = i
-        }
-    }
-    if (last_dot > 0usize) and (last_dot < bn) {
-        return Slice.sub(base, 0usize, last_dot)
-    }
-    base
-}
-
-fn derive_export_prefix(in prog: modules.Program) -> String needs Alloc {
-    if prog.has_manifest and (!String.is_empty(prog.manifest_data.package_name)) {
-        return String.from_str(String.as_str(prog.manifest_data.package_name))
-    }
-    let eid = usize.from(prog.entry_module_id)
-    if eid < Vec.len(prog.modules) {
-        if !String.is_empty(prog.modules[eid].path_str) {
-            return String.from_str(String.as_str(prog.modules[eid].path_str))
-        }
-        let stem = file_path_stem(String.as_str(prog.modules[eid].file_path))
-        if Slice.len(stem) > 0usize {
-            return String.from_str(stem)
-        }
-    }
-    String.from_str("stria_lib")
-}
-
 fn run_emit_c(
     target: Str,
     out_path: Str,
@@ -301,7 +267,7 @@ fn run_emit_c(
         let sr = sema.check_program(inout pool, prog, inout strings, inout diags)
         if !diag.has_errors(diags) {
             let rm = rvsdg.build_and_optimize(pool, strings, sr)
-            let prefix = derive_export_prefix(prog)
+            let prefix = cli_workflows.derive_export_prefix(prog)
             if lib_mode {
                 c_code = emit_c.emit_program_c11_lib(pool, strings, sr, rm, sm, String.as_str(prefix), inout diags)
             } else {
@@ -345,20 +311,8 @@ fn run_emit_c(
     0
 }
 
-fn is_valid_native_target(t: Str) -> bool {
-    (t == "x86_64-linux-elf") or (t == "aarch64-linux-elf") or (t == "wasm32") or (t == "wasm64") or
-    (t == "x86_64-windows-pe") or (t == "x86_64-windows-coff") or
-    (t == "aarch64-macos-macho") or (t == "x86_64-macos-macho")
-}
-
-fn target_is_executable(t: Str, emit_obj: bool) -> bool {
-    if emit_obj { return false }
-    (t == "x86_64-linux-elf") or (t == "aarch64-linux-elf") or
-    (t == "x86_64-windows-pe") or (t == "aarch64-macos-macho") or (t == "x86_64-macos-macho")
-}
-
 fn run_build_native(target: Str, out_path: Str, target_triple: Str, emit_obj: bool) -> i32 needs Alloc {
-    if !is_valid_native_target(target_triple) {
+    if !cli_workflows.is_valid_native_target(target_triple) {
         let msg = String.fmt(
             "error: unknown target '{}' (supported: x86_64-linux-elf, aarch64-linux-elf, wasm32, wasm64, x86_64-windows-pe, x86_64-windows-coff, aarch64-macos-macho, x86_64-macos-macho)\n",
             target_triple,
@@ -382,55 +336,7 @@ fn run_build_native(target: Str, out_path: Str, target_triple: Str, emit_obj: bo
     if (!diag.has_errors(diags)) and (prog.entry_module_id != modules.INVALID_MOD) {
         let sr = sema.check_program(inout pool, prog, inout strings, inout diags)
         if !diag.has_errors(diags) {
-            if target_triple == "x86_64-linux-elf" {
-                let rm = rvsdg.build_and_optimize(pool, strings, sr)
-                out_bytes = emit_native.emit_program_native_elf64(pool, strings, sr, rm, inout diags)
-            } else if target_triple == "aarch64-linux-elf" {
-                out_bytes = emit_aarch64.emit_program_aarch64_elf64(pool, strings, sr, inout diags)
-            } else if target_triple == "wasm32" {
-                out_bytes = emit_wasm32.emit_program_wasm32(pool, strings, sr, inout diags)
-            } else if target_triple == "wasm64" {
-                out_bytes = emit_wasm32.emit_program_wasm64(pool, strings, sr, inout diags)
-            } else if target_triple == "aarch64-macos-macho" {
-                match emit_aarch64.emit_program_aarch64_payload(pool, strings, sr, false, emit_obj, inout diags) {
-                    .Some(payload) => {
-                        let built = if emit_obj {
-                            obj_formats.build_macho64_object(payload)
-                        } else {
-                            obj_formats.build_macho64_executable(payload)
-                        }
-                        match move built {
-                            .Some(b) => { out_bytes = move b }
-                            .None => {
-                                diag.error(inout diags, "E_EMIT_NATIVE", source.span_invalid(), "cannot encode Mach-O 64 ARM64 image")
-                            }
-                        }
-                    }
-                    .None => {}
-                }
-            } else if (target_triple == "x86_64-windows-pe") or (target_triple == "x86_64-windows-coff") or (target_triple == "x86_64-macos-macho") {
-                let want_obj = emit_obj or (target_triple == "x86_64-windows-coff")
-                let is_win64 = (target_triple == "x86_64-windows-pe") or (target_triple == "x86_64-windows-coff")
-                let win_entry = (target_triple == "x86_64-windows-pe") and (!want_obj)
-                match emit_native.emit_program_x86_64_container_payload(pool, strings, sr, is_win64, win_entry, inout diags) {
-                    .Some(payload) => {
-                        let built = if target_triple == "x86_64-macos-macho" {
-                            if want_obj { obj_formats.build_macho64_object(payload) } else { obj_formats.build_macho64_executable(payload) }
-                        } else if want_obj {
-                            obj_formats.build_coff_object(payload)
-                        } else {
-                            obj_formats.build_pe32plus_executable(payload)
-                        }
-                        match move built {
-                            .Some(b) => { out_bytes = move b }
-                            .None => {
-                                diag.error(inout diags, "E_EMIT_NATIVE", source.span_invalid(), "cannot encode target binary image")
-                            }
-                        }
-                    }
-                    .None => {}
-                }
-            }
+            out_bytes = cli_workflows.emit_native_bytes(pool, strings, sr, target_triple, emit_obj, inout diags)
         }
     }
 
@@ -449,7 +355,7 @@ fn run_build_native(target: Str, out_path: Str, target_triple: Str, emit_obj: bo
         return 1
     }
 
-    let write_ok = if target_is_executable(target_triple, emit_obj) {
+    let write_ok = if cli_workflows.target_is_executable(target_triple, emit_obj) {
         os.write_executable_file(out_path, Vec.as_slice(out_bytes))
     } else {
         os.write_file(out_path, Vec.as_slice(out_bytes))
@@ -521,6 +427,28 @@ fn main(args: view [Str]) -> i32 needs Alloc {
     }
 
     let cmd = args[1usize]
+    if (cmd == "--help") or (cmd == "-h") {
+        print_usage()
+        return 0
+    }
+    if cmd == "fmt" {
+        return fmt.run_fmt(args)
+    }
+    if cmd == "lint" {
+        return lint.run_lint(args)
+    }
+    if cmd == "new" {
+        return cli_workflows.run_new(args)
+    }
+    if cmd == "build" {
+        return cli_workflows.run_build(args)
+    }
+    if cmd == "run" {
+        return cli_workflows.run_run(args)
+    }
+    if cmd == "test" {
+        return cli_workflows.run_test(args)
+    }
     if cmd == "emit-c" {
         var target = ""
         var has_target = false
