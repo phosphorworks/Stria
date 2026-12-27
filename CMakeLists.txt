@@ -19,6 +19,7 @@ endif()
 option(BUILD_TESTING "Build the test suite" OFF)
 option(STRIA_INSTALL_BOOTSTRAP "Install the C++ bootstrap seed compiler as stria-bootstrap" OFF)
 include(CTest)
+include(CMakePackageConfigHelpers)
 include(GNUInstallDirs)
 
 add_library(stria_warnings INTERFACE)
@@ -239,6 +240,30 @@ install(DIRECTORY std
     PATTERN ".stria-cache" EXCLUDE
 )
 
+set(STRIA_INSTALL_CMAKEDIR "${CMAKE_INSTALL_LIBDIR}/cmake/Stria")
+set(STRIA_INSTALL_BINDIR "${CMAKE_INSTALL_BINDIR}")
+set(STRIA_INSTALL_STDDIR "${CMAKE_INSTALL_DATADIR}/stria/std")
+
+configure_package_config_file(
+    "${CMAKE_CURRENT_SOURCE_DIR}/cmake/StriaConfig.cmake.in"
+    "${CMAKE_CURRENT_BINARY_DIR}/StriaConfig.cmake"
+    INSTALL_DESTINATION "${STRIA_INSTALL_CMAKEDIR}"
+    PATH_VARS STRIA_INSTALL_BINDIR STRIA_INSTALL_STDDIR
+)
+
+write_basic_package_version_file(
+    "${CMAKE_CURRENT_BINARY_DIR}/StriaConfigVersion.cmake"
+    VERSION "${PROJECT_VERSION}"
+    COMPATIBILITY SameMajorVersion
+)
+
+install(FILES
+    "${CMAKE_CURRENT_BINARY_DIR}/StriaConfig.cmake"
+    "${CMAKE_CURRENT_BINARY_DIR}/StriaConfigVersion.cmake"
+    "${CMAKE_CURRENT_SOURCE_DIR}/cmake/StriaHelpers.cmake"
+    DESTINATION "${STRIA_INSTALL_CMAKEDIR}"
+)
+
 if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING)
     find_package(GTest REQUIRED)
     include(GoogleTest)
@@ -301,6 +326,7 @@ if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING)
         STRIA_BOOTSTRAP_BIN_PATH="$<TARGET_FILE:stria-bootstrap>"
         STRIA_SELFHOST_BIN_PATH="${STRIA_SELFHOST_BIN}"
         STRIA_SELFHOST_STAMP_PATH="${STRIA_SELFHOST_STAMP}"
+        STRIA_INSTALL_CMAKEDIR="${STRIA_INSTALL_CMAKEDIR}"
         STRIA_TEST_CACHE_DIR="${CMAKE_CURRENT_BINARY_DIR}/test_selfhost_cache"
     )
     target_link_libraries(stria_tests PRIVATE stria_core stria_warnings GTest::gtest)

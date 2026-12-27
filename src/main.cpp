@@ -904,12 +904,12 @@ void printUsage()
         << "  stria check [--incremental] [--no-cache] [--offline] [--override <name>=<path>] [--cache-dir <dir>] "
            "[--json] <file.stria | dir | stria.toml>...\n"
         << "  stria emit-c <file.stria | dir | stria.toml> [-o <out.c>] [--lib] [--emit-header <out.h>] "
-           "[--symbols] [--offline] [--override <name>=<path>]\n"
+           "[--depfile <out.d>] [--symbols] [--offline] [--override <name>=<path>]\n"
         << "  stria build <file.stria | dir | stria.toml> [-o <output>] [--target <target>] [--emit-obj] "
-           "[--emit <exe|staticlib|cdylib>] [--emit-header <out.h>] [--cc <compiler>] [--cache-dir <dir>] "
-           "[--no-cache] [--keep-c] [--symbols] [--offline] [--override <name>=<path>]\n"
+           "[--emit <exe|staticlib|cdylib>] [--emit-header <out.h>] [--depfile <out.d>] [--cc <compiler>] "
+           "[--cache-dir <dir>] [--no-cache] [--keep-c] [--symbols] [--offline] [--override <name>=<path>]\n"
         << "  stria build-native <file.stria | dir | stria.toml> -o <output> [--target <target>] [--emit-obj] "
-           "[--cache-dir <dir>] [--no-cache] [--offline] [--override <name>=<path>]\n"
+           "[--depfile <out.d>] [--cache-dir <dir>] [--no-cache] [--offline] [--override <name>=<path>]\n"
         << "  stria run <file.stria | dir | stria.toml> [--cc <compiler>] [--cache-dir <dir>] [--no-cache] "
            "[--symbols] [--offline] [--override <name>=<path>] [-- <args>...]\n"
         << "  stria test <file.stria | dir | stria.toml> [--filter <substr|/regex/> | --filter-regex <regex>] [--list] "
@@ -1238,15 +1238,298 @@ bool compileAndLinkProgram(const std::string& cc, const std::filesystem::path& c
     return spawnAndWait(linkArgs, errOut) == 0;
 }
 
+std::string escapeDepfilePath(std::string_view path, bool isTarget = false)
+{
+    std::string out;
+    out.reserve(path.size() + 8U);
+    size_t backslashes = 0;
+    for (size_t i = 0; i < path.size(); ++i) {
+        const char c = path[i];
+        if (c == '\\') {
+            ++backslashes;
+            out.push_back(c);
+            continue;
+        }
+        const bool isDriveColon = (isTarget && c == ':' && i == 1U
+                                   && ((path[0] >= 'A' && path[0] <= 'Z') || (path[0] >= 'a' && path[0] <= 'z')));
+        if (c == ' ' || c == '\t' || c == '#' || (isTarget && c == ':' && !isDriveColon)) {
+            out.append(backslashes, '\\');
+            out.push_back('\\');
+            out.push_back(c);
+            backslashes = 0;
+            continue;
+        }
+        backslashes = 0;
+        if (c == '$') {
+            out.append("$$");
+        } else {
+            out.push_back(c);
+        }
+    }
+    if (backslashes > 0U) {
+        out.append(backslashes, '\\');
+    }
+    return out;
+}
+
+std::string normalizeDepPath(const std::filesystem::path& path)
+{
+    if (path.empty()) {
+        return {};
+    }
+    std::error_code ec;
+    const auto abs = std::filesystem::absolute(path, ec);
+    const std::filesystem::path base = ec ? path : abs;
+    std::string norm = base.lexically_normal().string();
+    while (norm.size() > 1U && norm.back() == '/') {
+        norm.pop_back();
+    }
+    return norm;
+}
+
+void addResolvedHeaderDep(const std::filesystem::path& rootDir, std::string_view headerName,
+                          const std::vector<std::string>& includeDirs, const Stria::Program& program,
+                          std::string_view moduleGlob, std::set<std::string>& outDeps)
+{
+    if (headerName.empty()) {
+        return;
+    }
+    std::error_code ec;
+    auto tryAdd = [&](const std::filesystem::path& cand) -> bool {
+        ec.clear();
+        if (std::filesystem::is_regular_file(cand, ec) && !ec) {
+            const std::string norm = normalizeDepPath(cand);
+            if (!norm.empty()) {
+                outDeps.insert(norm);
+            }
+            return true;
+        }
+        return false;
+    };
+
+    const std::filesystem::path headerPath(headerName);
+    if (headerPath.is_absolute()) {
+        (void)tryAdd(headerPath);
+        return;
+    }
+    for (const auto& inc : includeDirs) {
+        const std::filesystem::path incPath(inc);
+        const std::filesystem::path base = incPath.is_absolute() ? incPath : (rootDir / incPath);
+        if (tryAdd(base / headerPath)) {
+            return;
+        }
+    }
+    for (const auto& lm : program.modules) {
+        if (lm.filePath.empty()) {
+            continue;
+        }
+        if (!moduleGlob.empty() && !Stria::matchModuleGlob(moduleGlob, lm.pathStr)
+            && !Stria::matchModuleGlob(moduleGlob, lm.packageLocalPath)) {
+            continue;
+        }
+        if (tryAdd(lm.filePath.parent_path() / headerPath)) {
+            return;
+        }
+    }
+    if (!rootDir.empty()) {
+        (void)tryAdd(rootDir / headerPath);
+    }
+}
+
+void addDirectImportHeaderDep(const Stria::LoadedModule& lm, const std::filesystem::path& fallbackRootDir,
+                              std::string_view headerName, std::set<std::string>& outDeps)
+{
+    if (headerName.empty()) {
+        return;
+    }
+    std::error_code ec;
+    auto tryAdd = [&](const std::filesystem::path& cand) -> bool {
+        ec.clear();
+        if (std::filesystem::is_regular_file(cand, ec) && !ec) {
+            const std::string norm = normalizeDepPath(cand);
+            if (!norm.empty()) {
+                outDeps.insert(norm);
+            }
+            return true;
+        }
+        return false;
+    };
+
+    const std::filesystem::path headerPath(headerName);
+    if (headerPath.is_absolute()) {
+        (void)tryAdd(headerPath);
+        return;
+    }
+    if (!lm.filePath.empty() && tryAdd(lm.filePath.parent_path() / headerPath)) {
+        return;
+    }
+    if (!lm.packageRoot.empty() && tryAdd(lm.packageRoot / headerPath)) {
+        return;
+    }
+    if (!fallbackRootDir.empty()) {
+        (void)tryAdd(fallbackRootDir / headerPath);
+    }
+}
+
+std::vector<std::string> collectDepfileInputs(const Stria::Program& program, const Stria::AstPool& ast,
+                                              const Stria::StringPool& strings)
+{
+    std::set<std::string> deps;
+    std::error_code ec;
+    auto addIfRegularFile = [&](const std::filesystem::path& p) {
+        if (p.empty()) {
+            return;
+        }
+        ec.clear();
+        if (std::filesystem::is_regular_file(p, ec) && !ec) {
+            const std::string norm = normalizeDepPath(p);
+            if (!norm.empty()) {
+                deps.insert(norm);
+            }
+        }
+    };
+
+    const std::filesystem::path manifestRoot = program.manifest ? program.manifest->rootDir : std::filesystem::path{};
+
+    for (const auto& lm : program.modules) {
+        if (!lm.filePath.empty()) {
+            const std::string norm = normalizeDepPath(lm.filePath);
+            if (!norm.empty()) {
+                deps.insert(norm);
+            }
+        }
+        if (!lm.packageRoot.empty()) {
+            addIfRegularFile(lm.packageRoot / "stria.toml");
+            addIfRegularFile(lm.packageRoot / "stria.lock");
+            for (const auto& ch : lm.cHeaders) {
+                addResolvedHeaderDep(lm.packageRoot, ch.header, ch.includeDirs, program, ch.module, deps);
+            }
+            for (const auto& cpph : lm.cppHeaders) {
+                addResolvedHeaderDep(lm.packageRoot, cpph.header, cpph.includeDirs, program, cpph.module, deps);
+            }
+            for (const auto& cs : lm.cSources) {
+                for (const auto& f : cs.files) {
+                    const std::filesystem::path fp(f);
+                    addIfRegularFile(fp.is_absolute() ? fp : (lm.packageRoot / fp));
+                }
+            }
+        }
+        if (lm.fileRoot != Stria::kInvalidNode && lm.fileRoot < ast.kinds.size()) {
+            const uint32_t start = ast.a[lm.fileRoot];
+            const uint32_t count = ast.b[lm.fileRoot];
+            for (uint32_t di = 0; di < count; ++di) {
+                const uint64_t idx = static_cast<uint64_t>(start) + static_cast<uint64_t>(di);
+                if (idx >= ast.listPool.size()) {
+                    break;
+                }
+                const Stria::NodeId decl = ast.listPool[static_cast<size_t>(idx)];
+                if (decl >= ast.kinds.size()) {
+                    continue;
+                }
+                const Stria::NodeKind nk = ast.kinds[decl];
+                if (nk != Stria::NodeKind::CImportDecl && nk != Stria::NodeKind::CppImportDecl) {
+                    continue;
+                }
+                const Stria::SymId sym = ast.names[decl];
+                if (sym == Stria::kInvalidSym) {
+                    continue;
+                }
+                std::string hdrName;
+                if (Stria::unquoteStringLit(strings.view(sym), hdrName) && !hdrName.empty()) {
+                    addDirectImportHeaderDep(lm, manifestRoot, hdrName, deps);
+                }
+            }
+        }
+    }
+
+    if (program.manifest) {
+        const auto& m = *program.manifest;
+        addIfRegularFile(m.manifestPath);
+        if (!m.rootDir.empty()) {
+            addIfRegularFile(m.rootDir / "stria.lock");
+            if (const auto wsManifest = Stria::findWorkspaceRoot(m.rootDir)) {
+                addIfRegularFile(*wsManifest);
+                addIfRegularFile(wsManifest->parent_path() / "stria.lock");
+            }
+            for (const auto& dep : m.pathDeps) {
+                if (!dep.path.empty()) {
+                    addIfRegularFile(dep.path / "stria.toml");
+                }
+            }
+            for (const auto& ch : m.cHeaders) {
+                addResolvedHeaderDep(m.rootDir, ch.header, ch.includeDirs, program, ch.module, deps);
+            }
+            for (const auto& cpph : m.cppHeaders) {
+                addResolvedHeaderDep(m.rootDir, cpph.header, cpph.includeDirs, program, cpph.module, deps);
+            }
+            for (const auto& cs : m.cSources) {
+                for (const auto& f : cs.files) {
+                    const std::filesystem::path fp(f);
+                    addIfRegularFile(fp.is_absolute() ? fp : (m.rootDir / fp));
+                }
+            }
+        }
+    }
+
+    return std::vector<std::string>(deps.begin(), deps.end());
+}
+
+void refreshStaleOutputMtimes(const std::vector<std::string>& deps, const std::vector<std::filesystem::path>& outputs)
+{
+    std::error_code ec;
+    bool hasMaxDep = false;
+    std::filesystem::file_time_type maxDepMtime{};
+    for (const auto& dep : deps) {
+        ec.clear();
+        const auto t = std::filesystem::last_write_time(dep, ec);
+        if (!ec && (!hasMaxDep || t > maxDepMtime)) {
+            maxDepMtime = t;
+            hasMaxDep = true;
+        }
+    }
+    if (!hasMaxDep) {
+        return;
+    }
+    const auto now = std::filesystem::file_time_type::clock::now();
+    const auto targetTime = (now > maxDepMtime) ? now : maxDepMtime;
+    for (const auto& out : outputs) {
+        if (out.empty()) {
+            continue;
+        }
+        ec.clear();
+        const auto outMtime = std::filesystem::last_write_time(out, ec);
+        if (!ec && outMtime < maxDepMtime) {
+            ec.clear();
+            std::filesystem::last_write_time(out, targetTime, ec);
+        }
+    }
+}
+
+bool writeDepfile(const std::filesystem::path& depfilePath, const std::filesystem::path& outputTarget,
+                  const std::vector<std::string>& deps, std::string& errOut)
+{
+    std::string content = escapeDepfilePath(outputTarget.string(), /*isTarget=*/true);
+    content.push_back(':');
+    for (const auto& dep : deps) {
+        content.push_back(' ');
+        content.append(escapeDepfilePath(dep, /*isTarget=*/false));
+    }
+    content.push_back('\n');
+    return writeFileText(depfilePath, content, errOut);
+}
+
 bool compileToC(const std::string& path, Stria::SourceManager& sources, Stria::StringPool& strings,
                 Stria::DiagSink& diags, std::string& outC, std::string& defaultOutName, NativeBuildInfo& outBuildInfo,
                 bool libraryMode = false, std::string* outHeader = nullptr, const Stria::LoadOptions& loadOpts = {},
-                bool emitLineDirectives = false)
+                bool emitLineDirectives = false, std::vector<std::string>* outDeps = nullptr)
 {
     Stria::AstPool ast;
     Stria::Program program;
     if (!Stria::loadProgram(path, sources, strings, ast, diags, program, loadOpts)) {
         return false;
+    }
+    if (outDeps != nullptr) {
+        *outDeps = collectDepfileInputs(program, ast, strings);
     }
     std::string exportPrefix;
     if (program.manifest && !program.manifest->packageName.empty()) {
@@ -1303,7 +1586,7 @@ bool writeBinaryOutputFile(const std::filesystem::path& outPath, const std::vect
 
 int runNativeEmitBuild(std::string_view cmdLabel, const std::string& inputPath, const std::string& outputPath,
                        Stria::NativeTarget target, bool emitObj, const Stria::LoadOptions& loadOpts,
-                       const std::filesystem::path& cacheDir, bool noCache)
+                       const std::filesystem::path& cacheDir, bool noCache, const std::string& depfilePath = {})
 {
     Stria::SourceManager sources;
     Stria::StringPool strings;
@@ -1355,6 +1638,15 @@ int runNativeEmitBuild(std::string_view cmdLabel, const std::string& inputPath, 
         cacheKey ? Stria::buildStampPath(cacheDir, binPath) : std::filesystem::path{};
     if (cacheKey && diags.diagnostics().empty()
         && Stria::verifyBuildCacheHit(stampPath, *cacheKey, binPath, requireExec)) {
+        if (!depfilePath.empty()) {
+            const auto deps = collectDepfileInputs(program, ast, strings);
+            std::string depErr;
+            if (!writeDepfile(depfilePath, binPath, deps, depErr)) {
+                std::cerr << "stria " << cmdLabel << ": " << depErr << '\n';
+                return 1;
+            }
+            refreshStaleOutputMtimes(deps, {binPath});
+        }
         return 0;
     }
 
@@ -1385,6 +1677,13 @@ int runNativeEmitBuild(std::string_view cmdLabel, const std::string& inputPath, 
     if (!writeBinaryOutputFile(binPath, *emitted, requireExec, ioErr)) {
         std::cerr << "stria " << cmdLabel << ": " << ioErr << '\n';
         return 1;
+    }
+    if (!depfilePath.empty()) {
+        std::string depErr;
+        if (!writeDepfile(depfilePath, binPath, collectDepfileInputs(program, ast, strings), depErr)) {
+            std::cerr << "stria " << cmdLabel << ": " << depErr << '\n';
+            return 1;
+        }
     }
     if (cacheKey && diags.diagnostics().empty()) {
         (void)Stria::storeBuildCacheStamp(stampPath, *cacheKey, binPath);
@@ -1622,6 +1921,8 @@ int main(int argc, char** argv)
         std::string emitCppPath;
         std::string emitHeaderPath;
         bool emitHeaderFlag = false;
+        std::string depfilePath;
+        bool depfileFlag = false;
         bool libMode = false;
         bool symbols = false;
         Stria::LoadOptions loadOpts;
@@ -1673,6 +1974,16 @@ int main(int argc, char** argv)
             } else if (arg.starts_with("--emit-header=")) {
                 emitHeaderFlag = true;
                 emitHeaderPath = std::string(arg.substr(14));
+            } else if (arg == "--depfile") {
+                if (i + 1 >= argc) {
+                    std::cerr << "stria emit-c: missing value for '--depfile'\n";
+                    return 1;
+                }
+                depfileFlag = true;
+                depfilePath = argv[++i];
+            } else if (arg.starts_with("--depfile=")) {
+                depfileFlag = true;
+                depfilePath = std::string(arg.substr(10));
             } else if (arg.starts_with("-")) {
                 std::cerr << "stria emit-c: unknown flag '" << arg << "'\n";
                 return 1;
@@ -1685,6 +1996,10 @@ int main(int argc, char** argv)
         }
         if (emitHeaderFlag && emitHeaderPath.empty()) {
             std::cerr << "stria emit-c: '--emit-header' requires a non-empty path\n";
+            return 1;
+        }
+        if (depfileFlag && depfilePath.empty()) {
+            std::cerr << "stria emit-c: '--depfile' requires a non-empty path\n";
             return 1;
         }
         if (emitHeaderFlag && !libMode) {
@@ -1702,37 +2017,46 @@ int main(int argc, char** argv)
         std::string headerCode;
         std::string defaultOutName;
         NativeBuildInfo buildInfo;
+        std::vector<std::string> depInputs;
         if (!compileToC(inputPath, sources, strings, diags, cCode, defaultOutName, buildInfo, libMode,
-                        emitHeaderPath.empty() ? nullptr : &headerCode, loadOpts, symbols)) {
+                        emitHeaderPath.empty() ? nullptr : &headerCode, loadOpts, symbols,
+                        depfileFlag ? &depInputs : nullptr)) {
             std::cerr << diags.renderHuman(sources);
             return 1;
         }
         if (!diags.diagnostics().empty()) {
             std::cerr << diags.renderHuman(sources);
         }
+        std::string ioErr;
         if (outputPath.empty()) {
             std::cout << cCode;
         } else {
-            std::ofstream out(outputPath, std::ios::binary);
-            out << cCode;
-            if (!out.good()) {
-                std::cerr << "stria emit-c: failed to write '" << outputPath << "'\n";
+            if (!writeFileText(outputPath, cCode, ioErr)) {
+                std::cerr << "stria emit-c: " << ioErr << '\n';
                 return 1;
             }
         }
         if (!emitCppPath.empty()) {
-            std::ofstream cppOut(emitCppPath, std::ios::binary);
-            cppOut << buildInfo.cppBridgeSource;
-            if (!cppOut.good()) {
-                std::cerr << "stria emit-c: failed to write '" << emitCppPath << "'\n";
+            if (!writeFileText(emitCppPath, buildInfo.cppBridgeSource, ioErr)) {
+                std::cerr << "stria emit-c: " << ioErr << '\n';
                 return 1;
             }
         }
         if (!emitHeaderPath.empty()) {
-            std::ofstream hdrOut(emitHeaderPath, std::ios::binary);
-            hdrOut << headerCode;
-            if (!hdrOut.good()) {
-                std::cerr << "stria emit-c: failed to write '" << emitHeaderPath << "'\n";
+            if (!writeFileText(emitHeaderPath, headerCode, ioErr)) {
+                std::cerr << "stria emit-c: " << ioErr << '\n';
+                return 1;
+            }
+        }
+        if (depfileFlag) {
+            const std::filesystem::path depTarget = !outputPath.empty()
+                ? std::filesystem::path(outputPath)
+                : (!emitHeaderPath.empty()
+                       ? std::filesystem::path(emitHeaderPath)
+                       : std::filesystem::path((defaultOutName.empty() ? std::string("a.out") : defaultOutName)
+                                               + ".c"));
+            if (!writeDepfile(depfilePath, depTarget, depInputs, ioErr)) {
+                std::cerr << "stria emit-c: " << ioErr << '\n';
                 return 1;
             }
         }
@@ -1744,6 +2068,8 @@ int main(int argc, char** argv)
         std::string outputPath;
         std::string targetArg = "x86_64-linux-elf";
         std::string cacheDirArg;
+        std::string depfilePath;
+        bool depfileFlag = false;
         bool emitObj = false;
         bool noCache = false;
         Stria::LoadOptions loadOpts;
@@ -1766,6 +2092,16 @@ int main(int argc, char** argv)
                 targetArg = std::string(arg.substr(9));
             } else if (arg == "--emit-obj") {
                 emitObj = true;
+            } else if (arg == "--depfile") {
+                if (i + 1 >= argc) {
+                    std::cerr << "stria build-native: missing value for '--depfile'\n";
+                    return 1;
+                }
+                depfileFlag = true;
+                depfilePath = argv[++i];
+            } else if (arg.starts_with("--depfile=")) {
+                depfileFlag = true;
+                depfilePath = std::string(arg.substr(10));
             } else if (arg == "--cache-dir") {
                 if (i + 1 >= argc) {
                     std::cerr << "stria build-native: missing value for '--cache-dir'\n";
@@ -1806,6 +2142,10 @@ int main(int argc, char** argv)
                 return 1;
             }
         }
+        if (depfileFlag && depfilePath.empty()) {
+            std::cerr << "stria build-native: '--depfile' requires a non-empty path\n";
+            return 1;
+        }
         if (inputPath.empty()) {
             std::cerr << "stria build-native: expected <file.stria | dir | stria.toml>\n";
             return 1;
@@ -1823,7 +2163,7 @@ int main(int argc, char** argv)
         const auto cacheDir = Stria::resolveProjectCacheDir(projRoot, cacheDirArg);
         const Stria::ScopedCacheDirOverride cacheScope(cacheDir);
         return runNativeEmitBuild("build-native", inputPath, outputPath, *parsedTarget, emitObj, loadOpts, cacheDir,
-                                  noCache);
+                                  noCache, depfilePath);
     }
 
     if (cmd == "build" || cmd == "run") {
@@ -1835,6 +2175,8 @@ int main(int argc, char** argv)
         bool emitObj = false;
         std::string emitHeaderPath;
         bool emitHeaderFlag = false;
+        std::string depfilePath;
+        bool depfileFlag = false;
         std::string cc = "cc";
         bool ccFlag = false;
         std::string cacheDirArg;
@@ -1911,6 +2253,16 @@ int main(int argc, char** argv)
             } else if (!isRun && arg.starts_with("--emit-header=")) {
                 emitHeaderFlag = true;
                 emitHeaderPath = std::string(arg.substr(14));
+            } else if (!isRun && arg == "--depfile") {
+                if (i + 1 >= argc) {
+                    std::cerr << "stria " << cmd << ": missing value for '--depfile'\n";
+                    return 1;
+                }
+                depfileFlag = true;
+                depfilePath = argv[++i];
+            } else if (!isRun && arg.starts_with("--depfile=")) {
+                depfileFlag = true;
+                depfilePath = std::string(arg.substr(10));
             } else if (arg == "--cc") {
                 if (i + 1 >= argc) {
                     std::cerr << "stria " << cmd << ": missing value for '--cc'\n";
@@ -1966,6 +2318,10 @@ int main(int argc, char** argv)
             std::cerr << "stria " << cmd << ": '--emit-header' requires a non-empty path\n";
             return 1;
         }
+        if (depfileFlag && depfilePath.empty()) {
+            std::cerr << "stria " << cmd << ": '--depfile' requires a non-empty path\n";
+            return 1;
+        }
         if (emitHeaderFlag && emitKind == EmitKind::Exe) {
             std::cerr << "stria " << cmd << ": '--emit-header' requires '--emit staticlib' or '--emit cdylib'\n";
             return 1;
@@ -1992,7 +2348,8 @@ int main(int argc, char** argv)
                 std::cerr << "stria " << cmd << ": " << parsedTarget.error() << '\n';
                 return 1;
             }
-            return runNativeEmitBuild(cmd, inputPath, outputPath, *parsedTarget, emitObj, loadOpts, cacheDir, noCache);
+            return runNativeEmitBuild(cmd, inputPath, outputPath, *parsedTarget, emitObj, loadOpts, cacheDir, noCache,
+                                      depfilePath);
         }
 
         const bool libraryMode = (emitKind != EmitKind::Exe);
@@ -2077,6 +2434,15 @@ int main(int argc, char** argv)
                 const auto stampPath = Stria::buildStampPath(cacheDir, persistentOutPath);
                 if (Stria::verifyBuildCacheHit(stampPath, *cacheKey, persistentOutPath,
                                                /*requireExecutable=*/emitKind == EmitKind::Exe, emitHeaderPath)) {
+                    if (depfileFlag) {
+                        const auto deps = collectDepfileInputs(program, ast, strings);
+                        std::string depErr;
+                        if (!writeDepfile(depfilePath, persistentOutPath, deps, depErr)) {
+                            std::cerr << "stria " << cmd << ": " << depErr << '\n';
+                            return 1;
+                        }
+                        refreshStaleOutputMtimes(deps, {persistentOutPath, std::filesystem::path(emitHeaderPath)});
+                    }
                     return 0;
                 }
             }
@@ -2114,14 +2480,19 @@ int main(int argc, char** argv)
         const TempDirGuard guard(tmpDir);
 
         const std::filesystem::path binPath = isRun ? (tmpDir / "program") : persistentOutPath;
-        const std::filesystem::path cPath = keepC ? std::filesystem::path(binPath.string() + ".c") : (tmpDir / "out.c");
-        {
-            std::ofstream out(cPath, std::ios::binary);
-            out << cCode;
-            if (!out.good()) {
-                std::cerr << "stria " << cmd << ": failed to write '" << cPath.string() << "'\n";
+        if (binPath.has_parent_path()) {
+            std::error_code dirEc;
+            std::filesystem::create_directories(binPath.parent_path(), dirEc);
+            if (dirEc) {
+                std::cerr << "stria " << cmd << ": failed to create directory '" << binPath.parent_path().string()
+                          << "': " << dirEc.message() << '\n';
                 return 1;
             }
+        }
+        const std::filesystem::path cPath = keepC ? std::filesystem::path(binPath.string() + ".c") : (tmpDir / "out.c");
+        if (!writeFileText(cPath, cCode, err)) {
+            std::cerr << "stria " << cmd << ": " << err << '\n';
+            return 1;
         }
 
         if (!compileAndLinkProgram(cc, cPath, binPath, tmpDir, buildInfo, err, emitKind, symbols)) {
@@ -2132,10 +2503,16 @@ int main(int argc, char** argv)
         }
 
         if (!emitHeaderPath.empty()) {
-            std::ofstream hdrOut(emitHeaderPath, std::ios::binary);
-            hdrOut << headerCode;
-            if (!hdrOut.good()) {
-                std::cerr << "stria " << cmd << ": failed to write '" << emitHeaderPath << "'\n";
+            if (!writeFileText(emitHeaderPath, headerCode, err)) {
+                std::cerr << "stria " << cmd << ": " << err << '\n';
+                return 1;
+            }
+        }
+
+        if (!isRun && depfileFlag) {
+            std::string depErr;
+            if (!writeDepfile(depfilePath, binPath, collectDepfileInputs(program, ast, strings), depErr)) {
+                std::cerr << "stria " << cmd << ": " << depErr << '\n';
                 return 1;
             }
         }

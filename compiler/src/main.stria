@@ -34,9 +34,9 @@ fn print_usage() {
     let _ = os.write_stderr("  stria parse <file.stria> [--json]\n")
     let _ = os.write_stderr("  stria check-syntax <file1.stria> [file2.stria ...] [--json]\n")
     let _ = os.write_stderr("  stria check <file.stria | dir | stria.toml> [--cache-dir <dir>] [--no-cache] [--offline] [--override <name>=<path>] [--json]\n")
-    let _ = os.write_stderr("  stria emit-c <file.stria | dir | stria.toml> [-o <out.c>] [--lib] [--emit-header <out.h>] [--offline] [--override <name>=<path>]\n")
-    let _ = os.write_stderr("  stria build-native <file.stria | dir | stria.toml> -o <out_exe> [--target <target>] [--emit-obj] [--cache-dir <dir>] [--no-cache] [--offline] [--override <name>=<path>]\n")
-    let _ = os.write_stderr("  stria build [path] [-o <out>] [--backend=native|c] [--target <triple>] [--release] [--emit-lib] [--cache-dir <dir>] [--no-cache] [--offline] [--override <name>=<path>]\n")
+    let _ = os.write_stderr("  stria emit-c <file.stria | dir | stria.toml> [-o <out.c>] [--lib] [--emit-header <out.h>] [--depfile <out.d>] [--offline] [--override <name>=<path>]\n")
+    let _ = os.write_stderr("  stria build-native <file.stria | dir | stria.toml> -o <out_exe> [--target <target>] [--emit-obj] [--depfile <out.d>] [--cache-dir <dir>] [--no-cache] [--offline] [--override <name>=<path>]\n")
+    let _ = os.write_stderr("  stria build [path] [-o <out>] [--backend=native|c] [--target <triple>] [--release] [--emit <exe|staticlib|cdylib>] [--emit-lib] [--emit-header <out.h>] [--depfile <out.d>] [--cache-dir <dir>] [--no-cache] [--offline] [--override <name>=<path>]\n")
     let _ = os.write_stderr("  stria run [path] [--backend=native|c] [--cache-dir <dir>] [--no-cache] [--offline] [--override <name>=<path>] [-- <args>...]\n")
     let _ = os.write_stderr("  stria test [path] [--filter <sub|/regex/> | --filter-regex <regex>] [--list] [--json] [--backend=native|c] [--offline] [--override <name>=<path>]\n")
     let _ = os.write_stderr("  stria lock [project_dir] [--offline]\n")
@@ -381,6 +381,8 @@ fn run_emit_c(
     lib_mode: bool,
     header_path: Str,
     has_header_path: bool,
+    depfile_path: Str,
+    has_depfile: bool,
     in load_opts: modules.LoadOptions,
 ) -> i32 needs Alloc {
     var sm = source.new()
@@ -418,7 +420,7 @@ fn run_emit_c(
     }
 
     if has_header_path {
-        if !os.write_file(header_path, String.as_str(header_code)) {
+        if !os.write_file_atomic(header_path, String.as_str(header_code)) {
             let msg = String.fmt("error: cannot write header file '{}'\n", header_path)
             let _ = os.write_stderr(String.as_str(msg))
             return 1
@@ -426,15 +428,42 @@ fn run_emit_c(
     }
 
     if has_out_path {
-        if !os.write_file(out_path, String.as_str(c_code)) {
+        if !os.write_file_atomic(out_path, String.as_str(c_code)) {
             let msg = String.fmt("error: cannot write output file '{}'\n", out_path)
             let _ = os.write_stderr(String.as_str(msg))
             return 1
         }
-        return 0
-    }
-    if !os.write_stdout(String.as_str(c_code)) {
+    } else if !os.write_stdout(String.as_str(c_code)) {
         return 1
+    }
+
+    if has_depfile {
+        var default_name = String.new()
+        if prog.has_manifest and (!String.is_empty(prog.manifest_data.package_name)) {
+            default_name = String.from_str(String.as_str(prog.manifest_data.package_name))
+        } else {
+            let eid = usize.from(prog.entry_module_id)
+            if eid < Vec.len(prog.modules) {
+                let stem = manifest.path_stem(String.as_str(prog.modules[eid].file_path))
+                if Slice.len(stem) > 0usize {
+                    default_name = String.from_str(stem)
+                }
+            }
+        }
+        let dep_target = if has_out_path {
+            String.from_str(out_path)
+        } else if has_header_path {
+            String.from_str(header_path)
+        } else if !String.is_empty(default_name) {
+            String.fmt("{}.c", String.as_str(default_name))
+        } else {
+            String.from_str("a.out.c")
+        }
+        if !build_cache.write_depfile(depfile_path, String.as_str(dep_target), prog, pool, strings) {
+            let msg = String.fmt("stria emit-c: cannot write depfile '{}'\n", depfile_path)
+            let _ = os.write_stderr(String.as_str(msg))
+            return 1
+        }
     }
     0
 }
@@ -444,6 +473,8 @@ fn run_build_native(
     out_path: Str,
     target_triple: Str,
     emit_obj: bool,
+    depfile_path: Str,
+    has_depfile: bool,
     cache_dir_arg: Str,
     no_cache: bool,
     in load_opts: modules.LoadOptions,
@@ -523,6 +554,15 @@ fn run_build_native(
             false,
             "",
         ) {
+            if has_depfile {
+                let deps = build_cache.collect_depfile_inputs(prog, pool, strings)
+                if !build_cache.write_depfile_from_inputs(depfile_path, out_path, deps) {
+                    let msg = String.fmt("stria build-native: cannot write depfile '{}'\n", depfile_path)
+                    let _ = os.write_stderr(String.as_str(msg))
+                    return 1
+                }
+                build_cache.refresh_stale_output_mtimes(deps, out_path, false, "")
+            }
             return 0
         }
     }
@@ -548,6 +588,12 @@ fn run_build_native(
         return 1
     }
 
+    if !os.ensure_parent_dirs(out_path) {
+        let msg = String.fmt("error: cannot create output directory for '{}'\n", out_path)
+        let _ = os.write_stderr(String.as_str(msg))
+        return 1
+    }
+
     let write_ok = if req_exec {
         os.write_executable_file(out_path, Vec.as_slice(out_bytes))
     } else {
@@ -557,6 +603,13 @@ fn run_build_native(
         let msg = String.fmt("error: cannot write output '{}'\n", out_path)
         let _ = os.write_stderr(String.as_str(msg))
         return 1
+    }
+    if has_depfile {
+        if !build_cache.write_depfile(depfile_path, out_path, prog, pool, strings) {
+            let msg = String.fmt("stria build-native: cannot write depfile '{}'\n", depfile_path)
+            let _ = os.write_stderr(String.as_str(msg))
+            return 1
+        }
     }
     if (Vec.len(diags.items) == 0usize) and has_cache_dir and has_cache_key {
         let _ = build_cache.store_build_cache_stamp(String.as_str(stamp_path), String.as_str(cache_key), out_path, false, "")
@@ -617,6 +670,8 @@ fn main(args: view [Str]) -> i32 needs Alloc {
         var lib_mode = false
         var header_path = ""
         var has_header = false
+        var depfile_path = ""
+        var has_depfile = false
         var offline = false
         var overrides = Vec.[lockfile.DepOverride].new()
         var i: usize = 2usize
@@ -645,6 +700,18 @@ fn main(args: view [Str]) -> i32 needs Alloc {
             } else if (Slice.len(arg) >= 14usize) and (Slice.sub(arg, 0usize, 14usize) == "--emit-header=") {
                 header_path = Slice.sub(arg, 14usize, Slice.len(arg))
                 has_header = true
+                i = i + 1usize
+            } else if arg == "--depfile" {
+                if (i + 1usize) >= argc {
+                    let _ = os.write_stderr("stria emit-c: missing value for '--depfile'\n")
+                    return 1
+                }
+                depfile_path = args[i + 1usize]
+                has_depfile = true
+                i = i + 2usize
+            } else if (Slice.len(arg) >= 10usize) and (Slice.sub(arg, 0usize, 10usize) == "--depfile=") {
+                depfile_path = Slice.sub(arg, 10usize, Slice.len(arg))
+                has_depfile = true
                 i = i + 1usize
             } else if arg == "--offline" {
                 offline = true
@@ -688,6 +755,10 @@ fn main(args: view [Str]) -> i32 needs Alloc {
             let _ = os.write_stderr("error: '--emit-header' requires a non-empty path\n")
             return 1
         }
+        if has_depfile and (Slice.len(depfile_path) == 0usize) {
+            let _ = os.write_stderr("stria emit-c: '--depfile' requires a non-empty path\n")
+            return 1
+        }
         if has_header and (!lib_mode) {
             let _ = os.write_stderr("error: '--emit-header' requires '--lib'\n")
             return 1
@@ -697,7 +768,17 @@ fn main(args: view [Str]) -> i32 needs Alloc {
             return 1
         }
         let load_opts = modules.LoadOptions.{ offline: offline, overrides: move overrides }
-        return run_emit_c(target, out_path, has_out, lib_mode, header_path, has_header, load_opts)
+        return run_emit_c(
+            target,
+            out_path,
+            has_out,
+            lib_mode,
+            header_path,
+            has_header,
+            depfile_path,
+            has_depfile,
+            load_opts,
+        )
     }
     if cmd == "build-native" {
         var target = ""
@@ -706,6 +787,8 @@ fn main(args: view [Str]) -> i32 needs Alloc {
         var has_out = false
         var target_triple = "x86_64-linux-elf"
         var emit_obj = false
+        var depfile_path = ""
+        var has_depfile = false
         var cache_dir_arg = ""
         var no_cache = false
         var offline = false
@@ -734,6 +817,18 @@ fn main(args: view [Str]) -> i32 needs Alloc {
                 i = i + 1usize
             } else if arg == "--emit-obj" {
                 emit_obj = true
+                i = i + 1usize
+            } else if arg == "--depfile" {
+                if (i + 1usize) >= argc {
+                    let _ = os.write_stderr("stria build-native: missing value for '--depfile'\n")
+                    return 1
+                }
+                depfile_path = args[i + 1usize]
+                has_depfile = true
+                i = i + 2usize
+            } else if (Slice.len(arg) >= 10usize) and (Slice.sub(arg, 0usize, 10usize) == "--depfile=") {
+                depfile_path = Slice.sub(arg, 10usize, Slice.len(arg))
+                has_depfile = true
                 i = i + 1usize
             } else if arg == "--cache-dir" {
                 if (i + 1usize) >= argc {
@@ -786,12 +881,26 @@ fn main(args: view [Str]) -> i32 needs Alloc {
                 return 1
             }
         }
+        if has_depfile and (Slice.len(depfile_path) == 0usize) {
+            let _ = os.write_stderr("stria build-native: '--depfile' requires a non-empty path\n")
+            return 1
+        }
         if (!has_target) or (!has_out) {
             print_usage()
             return 1
         }
         let load_opts = modules.LoadOptions.{ offline: offline, overrides: move overrides }
-        return run_build_native(target, out_path, target_triple, emit_obj, cache_dir_arg, no_cache, load_opts)
+        return run_build_native(
+            target,
+            out_path,
+            target_triple,
+            emit_obj,
+            depfile_path,
+            has_depfile,
+            cache_dir_arg,
+            no_cache,
+            load_opts,
+        )
     }
 
     var json_mode = false

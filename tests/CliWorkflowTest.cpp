@@ -8,11 +8,15 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
+#include <chrono>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <set>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace CliWorkflowDetail {
@@ -986,4 +990,684 @@ members = ["../ext_helper"]
     ASSERT_EQ(dottedLock.exitCode, 0) << dottedLock.stderrText;
     EXPECT_NE(readText(dottedProj / "stria.lock").find("name = \"foo.bar\""), std::string::npos);
     EXPECT_EQ(StriaTest::runCommand({STRIA_BIN_PATH, "check", "--offline", dottedProj.string()}).exitCode, 0);
+}
+
+namespace CliWorkflowDetail {
+
+struct ParsedDepfile
+{
+    bool ok = false;
+    std::string target;
+    std::vector<std::string> deps;
+};
+
+ParsedDepfile parseMakeDepfile(std::string_view text)
+{
+    ParsedDepfile out;
+    while (!text.empty() && (text.back() == '\n' || text.back() == '\r')) {
+        text.remove_suffix(1U);
+    }
+
+    // Locate the first unescaped colon terminating the target path.
+    size_t colon = std::string_view::npos;
+    for (size_t i = 0; i < text.size(); ++i) {
+        if (text[i] == '\\' && i + 1U < text.size()) {
+            ++i;
+            continue;
+        }
+        if (text[i] == ':') {
+            colon = i;
+            break;
+        }
+    }
+    if (colon == std::string_view::npos) {
+        return out;
+    }
+
+    auto unescapeField = [](std::string_view raw, bool isTarget) -> std::string {
+        std::string res;
+        res.reserve(raw.size());
+        for (size_t i = 0; i < raw.size(); ++i) {
+            if (raw[i] == '\\' && i + 1U < raw.size()
+                && (raw[i + 1U] == ' ' || raw[i + 1U] == '\t' || raw[i + 1U] == '#'
+                    || (isTarget && raw[i + 1U] == ':'))) {
+                res.push_back(raw[++i]);
+            } else if (raw[i] == '$' && i + 1U < raw.size() && raw[i + 1U] == '$') {
+                res.push_back('$');
+                ++i;
+            } else {
+                res.push_back(raw[i]);
+            }
+        }
+        return res;
+    };
+
+    out.target = unescapeField(text.substr(0, colon), /*isTarget=*/true);
+    size_t i = colon + 1U;
+    while (i < text.size()) {
+        while (i < text.size() && text[i] == ' ') {
+            ++i;
+        }
+        if (i >= text.size()) {
+            break;
+        }
+        std::string cur;
+        while (i < text.size()) {
+            if (text[i] == '\\' && i + 1U < text.size()
+                && (text[i + 1U] == ' ' || text[i + 1U] == '\t' || text[i + 1U] == '#')) {
+                cur.push_back(text[++i]);
+                ++i;
+                continue;
+            }
+            if (text[i] == '$' && i + 1U < text.size() && text[i + 1U] == '$') {
+                cur.push_back('$');
+                i += 2U;
+                continue;
+            }
+            if (text[i] == ' ') {
+                break;
+            }
+            cur.push_back(text[i++]);
+        }
+        if (!cur.empty()) {
+            out.deps.push_back(std::move(cur));
+        }
+    }
+    out.ok = true;
+    return out;
+}
+
+std::string normalizeAbsPath(const std::filesystem::path& path)
+{
+    std::error_code ec;
+    const auto abs = std::filesystem::absolute(path, ec);
+    std::string norm = (ec ? path : abs).lexically_normal().string();
+    while (norm.size() > 1U && norm.back() == '/') {
+        norm.pop_back();
+    }
+    return norm;
+}
+
+void verifyDepfileWorkflowForCompiler(const std::string& compilerBin, const std::filesystem::path& rootDir,
+                                      const std::string& cc)
+{
+    const auto cacheDir = rootDir / "cache";
+
+    // Test a multi-module project in a path with spaces, manifest, lockfile, C headers, and std import.
+    const auto ffiProj = rootDir / "proj with space";
+    const auto ffiToml = ffiProj / "stria.toml";
+    const auto ffiLock = ffiProj / "stria.lock";
+    const auto ffiHdr = ffiProj / "inc" / "tiny.h";
+    const auto localHdr = ffiProj / "src" / "local_only.h";
+    const auto ffiHelper = ffiProj / "src" / "helper.stria";
+    const auto ffiMain = ffiProj / "src" / "main.stria";
+
+    ASSERT_TRUE(StriaTest::writeTextFile(ffiToml, R"(# SPDX-FileCopyrightText: 2026 Phosphor Works Team
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+[package]
+name = "dep_ffi_demo"
+version = "0.1.0"
+edition = "2026"
+entry = "src/main.stria"
+ffi_modules = ["main"]
+
+[[c_headers]]
+module = "main"
+header = "tiny.h"
+include_dirs = ["inc"]
+)"));
+    ASSERT_TRUE(StriaTest::writeTextFile(ffiLock, "version = 1\n"));
+    ASSERT_TRUE(StriaTest::writeTextFile(ffiHdr, "#pragma once\n#define TINY_DEP_VAL 7\n"));
+    ASSERT_TRUE(StriaTest::writeTextFile(localHdr, "#pragma once\n#define LOCAL_DEP_VAL 3\n"));
+    ASSERT_TRUE(StriaTest::writeTextFile(ffiHelper, R"(module helper
+
+pub fn bump(x: i32) -> i32 {
+    x + 3
+}
+)"));
+    ASSERT_TRUE(StriaTest::writeTextFile(ffiMain, R"(module main
+
+import helper
+import std/hash/fnv as fnv
+cimport "tiny.h" as tiny
+cimport "local_only.h" as local_c
+
+fn main() -> i32 {
+    let h = fnv.hash_bytes("abc")
+    if h != 0u64 {
+        return helper.bump(tiny.TINY_DEP_VAL) - 7 - local_c.LOCAL_DEP_VAL
+    }
+    1
+}
+)"));
+
+    const auto outC = rootDir / "out dir" / "emitted.c";
+    const auto emitDep = rootDir / "nested_deps" / "sub" / "emitted.d";
+    const auto emitRes = StriaTest::runCommand({
+        compilerBin,
+        "emit-c",
+        ffiProj.string(),
+        "-o",
+        outC.string(),
+        "--depfile",
+        emitDep.string(),
+    });
+    ASSERT_EQ(emitRes.exitCode, 0) << compilerBin << " stderr:\n" << emitRes.stderrText;
+    ASSERT_TRUE(std::filesystem::is_regular_file(emitDep));
+
+    const std::string emitDepText = readText(emitDep);
+    EXPECT_NE(emitDepText.find("proj\\ with\\ space"), std::string::npos) << emitDepText;
+    EXPECT_NE(emitDepText.find("out\\ dir/emitted.c:"), std::string::npos) << emitDepText;
+
+    const ParsedDepfile parsedEmit = parseMakeDepfile(emitDepText);
+    ASSERT_TRUE(parsedEmit.ok) << emitDepText;
+    EXPECT_EQ(parsedEmit.target, outC.string());
+    EXPECT_TRUE(std::is_sorted(parsedEmit.deps.begin(), parsedEmit.deps.end())) << emitDepText;
+    {
+        const std::set<std::string> uniqueDeps(parsedEmit.deps.begin(), parsedEmit.deps.end());
+        EXPECT_EQ(uniqueDeps.size(), parsedEmit.deps.size()) << emitDepText;
+        EXPECT_TRUE(uniqueDeps.contains(normalizeAbsPath(ffiMain))) << emitDepText;
+        EXPECT_TRUE(uniqueDeps.contains(normalizeAbsPath(ffiHelper))) << emitDepText;
+        EXPECT_TRUE(uniqueDeps.contains(normalizeAbsPath(ffiToml))) << emitDepText;
+        EXPECT_TRUE(uniqueDeps.contains(normalizeAbsPath(ffiLock))) << emitDepText;
+        EXPECT_TRUE(uniqueDeps.contains(normalizeAbsPath(ffiHdr))) << emitDepText;
+        EXPECT_TRUE(uniqueDeps.contains(normalizeAbsPath(localHdr))) << emitDepText;
+        bool hasStdFnv = false;
+        for (const auto& d : uniqueDeps) {
+            if (d.ends_with("/hash/fnv.stria")) {
+                hasStdFnv = true;
+                break;
+            }
+        }
+        EXPECT_TRUE(hasStdFnv) << emitDepText;
+    }
+
+    // Verify space, hash, dollar, and target colon escaping via --depfile=<path>.
+    const auto specialDir = rootDir / "esc dir #1 $var";
+    const auto specialSrc = specialDir / "entry_file.stria";
+    const auto specialC = specialDir / "out:1 #1 $var.c";
+    const auto specialDep = rootDir / "deep_dep_dir" / "sub" / "special.d";
+    ASSERT_TRUE(StriaTest::writeTextFile(specialSrc, "module custom_mod\nfn main() -> i32 { 0 }\n"));
+    const auto specialRes = StriaTest::runCommand({
+        compilerBin,
+        "emit-c",
+        specialSrc.string(),
+        "-o",
+        specialC.string(),
+        "--depfile=" + specialDep.string(),
+    });
+    ASSERT_EQ(specialRes.exitCode, 0) << compilerBin << " stderr:\n" << specialRes.stderrText;
+    const std::string specialText = readText(specialDep);
+    EXPECT_NE(specialText.find("esc\\ dir\\ \\#1\\ $$var/entry_file.stria"), std::string::npos) << specialText;
+    EXPECT_NE(specialText.find("out\\:1\\ \\#1\\ $$var.c:"), std::string::npos) << specialText;
+    const ParsedDepfile parsedSpecial = parseMakeDepfile(specialText);
+    ASSERT_TRUE(parsedSpecial.ok) << specialText;
+    EXPECT_EQ(parsedSpecial.target, specialC.string());
+
+    // Verify emit-c stdout mode derives the depfile target from package name or file stem.
+    const auto stdoutStemDep = rootDir / "stdout_stem.d";
+    const auto stdoutStemRes = StriaTest::runCommand({
+        compilerBin,
+        "emit-c",
+        specialSrc.string(),
+        "--depfile",
+        stdoutStemDep.string(),
+    });
+    ASSERT_EQ(stdoutStemRes.exitCode, 0) << compilerBin << " stderr:\n" << stdoutStemRes.stderrText;
+    const ParsedDepfile parsedStdoutStem = parseMakeDepfile(readText(stdoutStemDep));
+    ASSERT_TRUE(parsedStdoutStem.ok) << readText(stdoutStemDep);
+    EXPECT_EQ(parsedStdoutStem.target, "entry_file.c");
+
+    const auto stdoutPkgDep = rootDir / "stdout_pkg.d";
+    const auto stdoutPkgRes = StriaTest::runCommand({
+        compilerBin,
+        "emit-c",
+        ffiProj.string(),
+        "--depfile",
+        stdoutPkgDep.string(),
+    });
+    ASSERT_EQ(stdoutPkgRes.exitCode, 0) << compilerBin << " stderr:\n" << stdoutPkgRes.stderrText;
+    const ParsedDepfile parsedStdoutPkg = parseMakeDepfile(readText(stdoutPkgDep));
+    ASSERT_TRUE(parsedStdoutPkg.ok) << readText(stdoutPkgDep);
+    EXPECT_EQ(parsedStdoutPkg.target, "dep_ffi_demo.c");
+
+    // Verify staticlib, header, warm build-cache depfile refresh, and stale output mtime advancement.
+    const auto libProj = rootDir / "cached lib proj";
+    const auto libToml = libProj / "stria.toml";
+    const auto libHelper = libProj / "src" / "helper.stria";
+    const auto libEntry = libProj / "src" / "lib.stria";
+    ASSERT_TRUE(StriaTest::writeTextFile(libToml, R"([package]
+name = "cached_lib"
+version = "0.1.0"
+edition = "2026"
+entry = "src/lib.stria"
+)"));
+    ASSERT_TRUE(StriaTest::writeTextFile(libHelper, R"(module helper
+
+pub fn factor() -> i32 {
+    6
+}
+)"));
+    ASSERT_TRUE(StriaTest::writeTextFile(libEntry, R"(module cached_lib
+
+import helper
+
+pub fn mul_factor(x: i32) -> i32 {
+    x * helper.factor()
+}
+)"));
+
+    const auto staticOut = rootDir / "lib_out" / "libcached_lib.a";
+    const auto headerOut = rootDir / "lib_out" / "include" / "cached_lib.h";
+    const auto buildDep = rootDir / "dep_only_dir" / "nested" / "cached_lib.d";
+    const std::vector<std::string> buildArgs = {
+        compilerBin,
+        "build",
+        libProj.string(),
+        "--emit",
+        "staticlib",
+        "--emit-header",
+        headerOut.string(),
+        "--depfile",
+        buildDep.string(),
+        "--cache-dir",
+        cacheDir.string(),
+        "--cc",
+        cc,
+        "-o",
+        staticOut.string(),
+    };
+
+    const auto coldBuild = StriaTest::runCommand(buildArgs);
+    ASSERT_EQ(coldBuild.exitCode, 0) << compilerBin << " stderr:\n" << coldBuild.stderrText;
+    ASSERT_TRUE(std::filesystem::is_regular_file(staticOut));
+    ASSERT_TRUE(std::filesystem::is_regular_file(headerOut));
+    ASSERT_TRUE(std::filesystem::is_regular_file(buildDep));
+
+    const std::string coldDepText = readText(buildDep);
+    const ParsedDepfile parsedCold = parseMakeDepfile(coldDepText);
+    ASSERT_TRUE(parsedCold.ok) << coldDepText;
+    EXPECT_EQ(parsedCold.target, staticOut.string());
+    EXPECT_TRUE(std::is_sorted(parsedCold.deps.begin(), parsedCold.deps.end())) << coldDepText;
+    {
+        const std::set<std::string> uniqueDeps(parsedCold.deps.begin(), parsedCold.deps.end());
+        EXPECT_EQ(uniqueDeps.size(), parsedCold.deps.size()) << coldDepText;
+        EXPECT_TRUE(uniqueDeps.contains(normalizeAbsPath(libEntry))) << coldDepText;
+        EXPECT_TRUE(uniqueDeps.contains(normalizeAbsPath(libHelper))) << coldDepText;
+        EXPECT_TRUE(uniqueDeps.contains(normalizeAbsPath(libToml))) << coldDepText;
+    }
+
+    // Delete the depfile, backdate outputs behind an input, and confirm a warm cache hit refreshes both.
+    std::error_code fsEc;
+    ASSERT_TRUE(std::filesystem::remove(buildDep, fsEc)) << fsEc.message();
+    ASSERT_FALSE(std::filesystem::exists(buildDep));
+    const auto staleOutTime = std::filesystem::file_time_type::clock::now() - std::chrono::seconds(5);
+    std::filesystem::last_write_time(staticOut, staleOutTime, fsEc);
+    ASSERT_FALSE(fsEc) << fsEc.message();
+    std::filesystem::last_write_time(headerOut, staleOutTime, fsEc);
+    ASSERT_FALSE(fsEc) << fsEc.message();
+    const auto inputMtime = std::filesystem::last_write_time(libHelper, fsEc);
+    ASSERT_FALSE(fsEc) << fsEc.message();
+    ASSERT_LT(staleOutTime, inputMtime);
+
+    const auto warmBuild = StriaTest::runCommand(buildArgs);
+    ASSERT_EQ(warmBuild.exitCode, 0) << compilerBin << " warm stderr:\n" << warmBuild.stderrText;
+    ASSERT_TRUE(std::filesystem::is_regular_file(buildDep));
+    EXPECT_EQ(readText(buildDep), coldDepText);
+    EXPECT_GE(std::filesystem::last_write_time(staticOut, fsEc), inputMtime);
+    EXPECT_GE(std::filesystem::last_write_time(headerOut, fsEc), inputMtime);
+
+    // Verify native build-native cold build and warm cache hit depfile refresh.
+    const auto nativeProj = rootDir / "native proj";
+    const auto nativeToml = nativeProj / "stria.toml";
+    const auto nativeHelper = nativeProj / "src" / "helper.stria";
+    const auto nativeMain = nativeProj / "src" / "main.stria";
+    ASSERT_TRUE(StriaTest::writeTextFile(nativeToml, R"([package]
+name = "native_dep"
+version = "0.1.0"
+edition = "2026"
+entry = "src/main.stria"
+)"));
+    ASSERT_TRUE(StriaTest::writeTextFile(nativeHelper, "module helper\npub fn val() -> i32 { 0 }\n"));
+    ASSERT_TRUE(
+        StriaTest::writeTextFile(nativeMain, "module main\nimport helper\nfn main() -> i32 { helper.val() }\n"));
+
+    const auto nativeOut = rootDir / "native_out" / "native_dep";
+    const auto nativeDep = rootDir / "native_dep_dir" / "nested" / "native_dep.d";
+    const std::vector<std::string> nativeArgs = {
+        compilerBin,        "build-native", nativeProj.string(), "-o", nativeOut.string(), "--depfile",
+        nativeDep.string(), "--cache-dir",  cacheDir.string(),
+    };
+    const auto coldNative = StriaTest::runCommand(nativeArgs);
+    ASSERT_EQ(coldNative.exitCode, 0) << compilerBin << " stderr:\n" << coldNative.stderrText;
+    ASSERT_TRUE(std::filesystem::is_regular_file(nativeDep));
+    const std::string coldNativeDep = readText(nativeDep);
+    const ParsedDepfile parsedNative = parseMakeDepfile(coldNativeDep);
+    ASSERT_TRUE(parsedNative.ok) << coldNativeDep;
+    EXPECT_EQ(parsedNative.target, nativeOut.string());
+    EXPECT_TRUE(std::is_sorted(parsedNative.deps.begin(), parsedNative.deps.end())) << coldNativeDep;
+    {
+        const std::set<std::string> uniqueDeps(parsedNative.deps.begin(), parsedNative.deps.end());
+        EXPECT_TRUE(uniqueDeps.contains(normalizeAbsPath(nativeMain))) << coldNativeDep;
+        EXPECT_TRUE(uniqueDeps.contains(normalizeAbsPath(nativeHelper))) << coldNativeDep;
+        EXPECT_TRUE(uniqueDeps.contains(normalizeAbsPath(nativeToml))) << coldNativeDep;
+    }
+
+    ASSERT_TRUE(std::filesystem::remove(nativeDep, fsEc)) << fsEc.message();
+    const auto warmNative = StriaTest::runCommand(nativeArgs);
+    ASSERT_EQ(warmNative.exitCode, 0) << compilerBin << " warm native stderr:\n" << warmNative.stderrText;
+    ASSERT_TRUE(std::filesystem::is_regular_file(nativeDep));
+    EXPECT_EQ(readText(nativeDep), coldNativeDep);
+
+    // Reject missing values, empty values, and unwritable directory paths for --depfile.
+    const auto badDepDir = rootDir / "existing_dep_dir";
+    ASSERT_TRUE(std::filesystem::create_directories(badDepDir, fsEc)) << fsEc.message();
+    const std::vector<std::vector<std::string>> invalidInvocations = {
+        {compilerBin, "build", libProj.string(), "--depfile"},
+        {compilerBin, "build", libProj.string(), "--depfile="},
+        {compilerBin, "build", libProj.string(), "--depfile", ""},
+        {compilerBin, "build", libProj.string(), "--emit", "staticlib", "-o", staticOut.string(), "--depfile",
+         badDepDir.string(), "--cache-dir", cacheDir.string(), "--cc", cc},
+        {compilerBin, "emit-c", libProj.string(), "--depfile"},
+        {compilerBin, "emit-c", libProj.string(), "--depfile="},
+        {compilerBin, "emit-c", libProj.string(), "--depfile", ""},
+        {compilerBin, "emit-c", libProj.string(), "-o", (rootDir / "bad_emit.c").string(), "--depfile",
+         badDepDir.string()},
+        {compilerBin, "build-native", nativeProj.string(), "-o", nativeOut.string(), "--depfile"},
+        {compilerBin, "build-native", nativeProj.string(), "-o", nativeOut.string(), "--depfile="},
+        {compilerBin, "build-native", nativeProj.string(), "-o", nativeOut.string(), "--depfile", ""},
+        {compilerBin, "build-native", nativeProj.string(), "-o", nativeOut.string(), "--depfile", badDepDir.string(),
+         "--cache-dir", cacheDir.string()},
+    };
+    for (const auto& cmdArgs : invalidInvocations) {
+        const auto res = StriaTest::runCommand(cmdArgs);
+        EXPECT_NE(res.exitCode, 0) << compilerBin << " unexpectedly accepted invalid --depfile";
+        EXPECT_FALSE(res.stderrText.empty()) << compilerBin << " emitted empty stderr for invalid --depfile";
+    }
+}
+
+} // namespace CliWorkflowDetail
+
+TEST(CliWorkflowTest, DepfileEmissionEscapingCacheRefreshAndValidation)
+{
+    using namespace CliWorkflowDetail;
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
+    const StriaTest::ScopedUnsetEnv unsetCacheEnv("STRIA_CACHE_DIR");
+
+    const auto compilers = StriaTest::detectCCompilers();
+    if (compilers.empty() || !StriaTest::hasExecutableInPath("ar")) {
+        GTEST_SKIP() << "missing host C compiler or archiver 'ar'";
+    }
+    const std::string cc = compilers[0];
+
+    const auto root = StriaTest::makeUniqueTempDir("stria_depfile_test");
+    ASSERT_FALSE(root.empty());
+    const StriaTest::TempDirGuard guard(root);
+
+    const auto xdgCache = guard.path() / "xdg_cache";
+    const ScopedSetEnv setXdg("XDG_CACHE_HOME", xdgCache.string());
+
+    ASSERT_NO_FATAL_FAILURE(verifyDepfileWorkflowForCompiler(STRIA_BIN_PATH, guard.path() / "bootstrap", cc));
+
+#if defined(__linux__) && defined(__x86_64__)
+    const auto selfHost = StriaTest::ensureSelfHostNative();
+    ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
+    ASSERT_NO_FATAL_FAILURE(verifyDepfileWorkflowForCompiler(selfHost->native.string(), guard.path() / "selfhost", cc));
+#endif
+}
+
+TEST(CliWorkflowTest, CMakeStriaAddLibraryConsumerAndIncrementalRebuild)
+{
+    using namespace CliWorkflowDetail;
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
+    const StriaTest::ScopedUnsetEnv unsetDestdir("DESTDIR");
+    const StriaTest::ScopedUnsetEnv unsetCacheEnv("STRIA_CACHE_DIR");
+    const StriaTest::ScopedUnsetEnv unsetGen("CMAKE_GENERATOR");
+
+    const auto compilers = StriaTest::detectCCompilers();
+    if (compilers.empty() || !StriaTest::hasExecutableInPath("ar")) {
+        GTEST_SKIP() << "missing host C compiler or archiver 'ar'";
+    }
+
+    const auto root = StriaTest::makeUniqueTempDir("stria_cmake_consumer");
+    ASSERT_FALSE(root.empty());
+    const StriaTest::TempDirGuard guard(root);
+
+    const auto xdgCache = guard.path() / "xdg_cache";
+    const ScopedSetEnv setXdg("XDG_CACHE_HOME", xdgCache.string());
+    const auto prefixDir = guard.path() / "prefix";
+    const auto cacheDir = guard.path() / "stria_cache";
+    const ScopedSetEnv setCache("STRIA_CACHE_DIR", cacheDir.string());
+
+    // Install Stria into a temporary prefix.
+    const auto installRes =
+        StriaTest::runCommand({STRIA_CMAKE_COMMAND, "--install", STRIA_BUILD_DIR, "--prefix", prefixDir.string()});
+    ASSERT_EQ(installRes.exitCode, 0) << "stdout:\n" << installRes.stdoutText << "\nstderr:\n" << installRes.stderrText;
+
+    ASSERT_TRUE(std::filesystem::is_regular_file(prefixDir / "bin" / "stria"));
+    ASSERT_TRUE(std::filesystem::is_regular_file(prefixDir / "share" / "stria" / "std" / "core.stria"));
+
+    const auto cfgDir = prefixDir / STRIA_INSTALL_CMAKEDIR;
+    ASSERT_TRUE(std::filesystem::is_regular_file(cfgDir / "StriaConfig.cmake")) << cfgDir;
+    EXPECT_TRUE(std::filesystem::is_regular_file(cfgDir / "StriaConfigVersion.cmake"));
+    EXPECT_TRUE(std::filesystem::is_regular_file(cfgDir / "StriaHelpers.cmake"));
+
+    // Create a C++23 consumer project using STATIC, SHARED, cross-subdirectory linking, and manifest link_libs.
+    const auto consumerSrc = guard.path() / "consumer_src";
+    const auto consumerBuild = guard.path() / "consumer_build";
+    const auto striaPkg = consumerSrc / "stria_pkg";
+    const auto sharedPkg = consumerSrc / "shared_pkg";
+    const auto helperFile = striaPkg / "src" / "helper.stria";
+
+    ASSERT_TRUE(StriaTest::writeTextFile(striaPkg / "stria.toml", R"(# SPDX-FileCopyrightText: 2026 Phosphor Works Team
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+[package]
+name = "demo_stria"
+version = "0.1.0"
+edition = "2026"
+entry = "src/lib.stria"
+)"));
+    ASSERT_TRUE(StriaTest::writeTextFile(helperFile, R"(// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+module helper
+
+pub fn offset_value() -> i32 {
+    10
+}
+)"));
+    ASSERT_TRUE(
+        StriaTest::writeTextFile(striaPkg / "src" / "lib.stria", R"(// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+module demo_stria
+
+import helper
+
+pub fn compute_total(x: i32) -> i32 {
+    x + helper.offset_value()
+}
+)"));
+
+    ASSERT_TRUE(StriaTest::writeTextFile(sharedPkg / "stria.toml", R"(# SPDX-FileCopyrightText: 2026 Phosphor Works Team
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+[package]
+name = "shared_stria"
+version = "0.1.0"
+edition = "2026"
+entry = "src/lib.stria"
+
+# Verify commented link_libs lines inside non-header sections stay ignored.
+[test]
+# link_libs = ["bogus"]
+no_tests = "ok"
+
+[[c_headers]]
+module = "shared_stria"
+header = "math.h"
+link_libs = ["m"] # trailing comment
+)"));
+    ASSERT_TRUE(
+        StriaTest::writeTextFile(sharedPkg / "src" / "lib.stria", R"(// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+module shared_stria
+
+pub fn triple(x: i32) -> i32 {
+    x * 3
+}
+)"));
+
+    ASSERT_TRUE(StriaTest::writeTextFile(consumerSrc / "app" / "main.cpp", R"(#include "demo_stria.h"
+#include "shared_stria.h"
+
+#include <cstdio>
+
+int main()
+{
+    std::printf("total=%d shared=%d\n",
+                static_cast<int>(demo_stria_compute_total(32)),
+                static_cast<int>(shared_stria_triple(7)));
+    return 0;
+}
+)"));
+    ASSERT_TRUE(StriaTest::writeTextFile(consumerSrc / "app" / "CMakeLists.txt", R"cmake(
+add_executable(consumer_app main.cpp)
+target_link_libraries(consumer_app PRIVATE demo_stria shared_stria)
+)cmake"));
+
+    ASSERT_TRUE(StriaTest::writeTextFile(consumerSrc / "CMakeLists.txt", R"cmake(cmake_minimum_required(VERSION 3.25)
+project(stria_cmake_consumer LANGUAGES CXX)
+
+set(CMAKE_CXX_STANDARD 23)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
+find_package(Stria CONFIG REQUIRED)
+
+if(NOT TARGET Stria::stria)
+    message(FATAL_ERROR "Expected Stria::stria imported target")
+endif()
+if(NOT EXISTS "${STRIA_EXECUTABLE}")
+    message(FATAL_ERROR "Expected STRIA_EXECUTABLE to exist")
+endif()
+if(NOT IS_DIRECTORY "${STRIA_STD_DIR}")
+    message(FATAL_ERROR "Expected STRIA_STD_DIR directory to exist")
+endif()
+get_target_property(_stria_prop_std Stria::stria STRIA_STD_DIR)
+if(NOT _stria_prop_std STREQUAL "${STRIA_STD_DIR}")
+    message(FATAL_ERROR "Expected STRIA_STD_DIR property on Stria::stria")
+endif()
+
+stria_add_library(demo_stria
+    STATIC
+    SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/stria_pkg"
+    HEADER demo_stria.h
+    RELEASE
+)
+
+stria_add_library(shared_stria
+    SHARED
+    SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shared_pkg/src/lib.stria"
+    HEADER shared_stria.h
+)
+
+get_target_property(_shared_link_libs shared_stria INTERFACE_LINK_LIBRARIES)
+if(NOT _shared_link_libs MATCHES "(^|;)m($|;)")
+    message(FATAL_ERROR "Expected link_libs from stria.toml in INTERFACE_LINK_LIBRARIES, got: ${_shared_link_libs}")
+endif()
+
+add_subdirectory(app)
+)cmake"));
+
+    const bool hasNinja = StriaTest::hasExecutableInPath("ninja");
+    const std::vector<std::string> cfgArgs = {
+        STRIA_CMAKE_COMMAND,
+        "-S",
+        consumerSrc.string(),
+        "-B",
+        consumerBuild.string(),
+        "-DCMAKE_PREFIX_PATH=" + prefixDir.string(),
+        "-G",
+        hasNinja ? "Ninja" : "Unix Makefiles",
+    };
+
+    const auto cfgRes = StriaTest::runCommand(cfgArgs);
+    ASSERT_EQ(cfgRes.exitCode, 0) << "configure stdout:\n" << cfgRes.stdoutText << "\nstderr:\n" << cfgRes.stderrText;
+
+    const auto build1Res = StriaTest::runCommand({STRIA_CMAKE_COMMAND, "--build", consumerBuild.string()});
+    ASSERT_EQ(build1Res.exitCode, 0) << "build1 stdout:\n"
+                                     << build1Res.stdoutText << "\nstderr:\n"
+                                     << build1Res.stderrText;
+
+    const auto consumerExe = consumerBuild / "app" / "consumer_app";
+    ASSERT_TRUE(std::filesystem::is_regular_file(consumerExe));
+    const auto run1Res = StriaTest::runCommand({consumerExe.string()});
+    ASSERT_EQ(run1Res.exitCode, 0) << run1Res.stderrText;
+    EXPECT_EQ(run1Res.stdoutText, "total=42 shared=21\n");
+
+    const auto depfile = consumerBuild / "stria_demo_stria" / "demo_stria.d";
+    const auto staticLibPath = consumerBuild / "stria_demo_stria" / "libdemo_stria.a";
+    ASSERT_TRUE(std::filesystem::is_regular_file(depfile));
+    EXPECT_NE(readText(depfile).find("helper.stria"), std::string::npos) << readText(depfile);
+
+    // Edit helper.stria without altering library mtime so Ninja relies on .ninja_deps.
+    std::error_code tsEc;
+    const auto prevLibMtime = std::filesystem::last_write_time(staticLibPath, tsEc);
+    ASSERT_FALSE(tsEc) << tsEc.message();
+    ASSERT_TRUE(StriaTest::writeTextFile(helperFile, R"(// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+module helper
+
+pub fn offset_value() -> i32 {
+    100
+}
+)"));
+    {
+        const auto curMtime = std::filesystem::last_write_time(helperFile, tsEc);
+        ASSERT_FALSE(tsEc) << tsEc.message();
+        if (curMtime <= prevLibMtime) {
+            std::filesystem::last_write_time(helperFile, prevLibMtime + std::chrono::seconds(2), tsEc);
+            ASSERT_FALSE(tsEc) << tsEc.message();
+        }
+    }
+
+    const auto build2Res = StriaTest::runCommand({STRIA_CMAKE_COMMAND, "--build", consumerBuild.string()});
+    ASSERT_EQ(build2Res.exitCode, 0) << "build2 stdout:\n"
+                                     << build2Res.stdoutText << "\nstderr:\n"
+                                     << build2Res.stderrText;
+
+    const auto run2Res = StriaTest::runCommand({consumerExe.string()});
+    ASSERT_EQ(run2Res.exitCode, 0) << run2Res.stderrText;
+    EXPECT_EQ(run2Res.stdoutText, "total=132 shared=21\n");
+
+    // Touch unchanged helper.stria and verify warm cache refresh prevents rebuild loops.
+    const auto postBuild2LibMtime = std::filesystem::last_write_time(staticLibPath, tsEc);
+    ASSERT_FALSE(tsEc) << tsEc.message();
+    const auto touchNow = std::filesystem::file_time_type::clock::now();
+    if (touchNow > postBuild2LibMtime) {
+        std::filesystem::last_write_time(helperFile, touchNow, tsEc);
+        ASSERT_FALSE(tsEc) << tsEc.message();
+    } else {
+        const auto staleTime = postBuild2LibMtime - std::chrono::seconds(2);
+        std::filesystem::last_write_time(staticLibPath, staleTime, tsEc);
+        ASSERT_FALSE(tsEc) << tsEc.message();
+    }
+
+    const auto build3Res = StriaTest::runCommand({STRIA_CMAKE_COMMAND, "--build", consumerBuild.string()});
+    ASSERT_EQ(build3Res.exitCode, 0) << "build3 stdout:\n"
+                                     << build3Res.stdoutText << "\nstderr:\n"
+                                     << build3Res.stderrText;
+
+    const auto build4Res = StriaTest::runCommand({STRIA_CMAKE_COMMAND, "--build", consumerBuild.string()});
+    ASSERT_EQ(build4Res.exitCode, 0) << "build4 stdout:\n"
+                                     << build4Res.stdoutText << "\nstderr:\n"
+                                     << build4Res.stderrText;
+    if (hasNinja) {
+        EXPECT_NE(build4Res.stdoutText.find("no work to do"), std::string::npos) << build4Res.stdoutText;
+    }
 }

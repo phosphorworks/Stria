@@ -35,7 +35,7 @@ This repository holds the self-hosted `stria` compiler in `compiler/` and the C+
 | `tests/` | `stria_tests` GoogleTest suite covering the bootstrap seed, self-hosted compiler, native backends, CLI tooling, LSP, MCP and staged install |
 | `examples/` | Runnable single-file and multi-module `.stria` programs checked and executed by the test suite |
 | `docs/` | `SPEC.llm.md` (canonical Stria v0.3 specification), `DESIGN.md` (compiler architecture) and `README.md` (index) |
-| `cmake/` | `StriaDependencies.cmake` for the shared CI pin check |
+| `cmake/` | `StriaDependencies.cmake` for the shared CI pin check, `StriaConfig.cmake.in` and `StriaHelpers.cmake` (`stria_add_library`) |
 
 ## Build and test
 
@@ -48,8 +48,9 @@ cmake --workflow --preset asan
 - CMake compiles `stria-bootstrap`, emits C11 for `compiler/`, builds a first-generation seed and produces
   `build/stria`. On Linux x86-64, `build/stria` is a static zero-libc ELF64 binary. On other hosts, CMake compiles
   `build/stria` from second-generation C11.
-- `cmake --install` installs `bin/stria` and `share/stria/std`. To install `bin/stria-bootstrap` alongside `stria`,
-  pass `-DSTRIA_INSTALL_BOOTSTRAP=ON` during configure.
+- `cmake --install` installs `bin/stria`, `share/stria/std` and the CMake package files (`StriaConfig.cmake`,
+  `StriaConfigVersion.cmake`, `StriaHelpers.cmake`) under `${CMAKE_INSTALL_LIBDIR}/cmake/Stria`. To install
+  `bin/stria-bootstrap` alongside `stria`, pass `-DSTRIA_INSTALL_BOOTSTRAP=ON` during configure.
 - Target warnings use `-Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wno-sign-conversion` on GCC and Clang.
 - CI runs `cpp-ci.yml` on Arch with GCC and Clang, pin checks, `clang-format` lint and staged install.
 - The compiler, tests and docs are GPL-3.0-or-later. Configuration files are CC0-1.0.

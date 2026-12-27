@@ -35,7 +35,8 @@ seed (`stria-bootstrap`), the standard library and the language specification.
 
 ## Install
 
-Stria has no binary packages yet. Build from source and install `bin/stria` and `share/stria/std` with CMake:
+Stria has no binary packages yet. Build from source and install `bin/stria`, `share/stria/std` and the CMake package
+files (`StriaConfig.cmake` and `StriaHelpers.cmake`) under `lib/cmake/Stria` with CMake:
 
 ```sh
 cmake --preset release
