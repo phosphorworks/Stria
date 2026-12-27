@@ -10,8 +10,11 @@
 #include <gtest/gtest.h>
 
 #include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
 
-namespace {
+namespace ParserTestDetail {
 
 using namespace Stria;
 
@@ -523,4 +526,87 @@ impl[T: Plain + Printable] Printable for Item[T] {
     EXPECT_TRUE(sawExpectedFn) << badImpl.diags.renderHuman(badImpl.sources);
 }
 
-} // namespace
+TEST(ParserTest, CompactStorageAndSlabStringPoolStability)
+{
+    static_assert(sizeof(TokenKind) == 1);
+    static_assert(sizeof(NodeKind) == 1);
+    static_assert(sizeof(Span) == 12);
+    static_assert(sizeof(LineCol) == 8);
+    static_assert(sizeof(NodeList) == 8);
+
+    StringPool strings;
+    const SymId emptyA = strings.intern("");
+    const SymId emptyB = strings.intern("");
+    EXPECT_EQ(emptyA, emptyB);
+    EXPECT_TRUE(strings.view(emptyA).empty());
+
+    const SymId first = strings.intern("alpha_identifier_longer_than_sso");
+    const std::string_view firstView = strings.view(first);
+    const char* firstPtr = firstView.data();
+
+    for (int i = 0; i < 4000; ++i) {
+        const std::string s = "ident_slab_entry_" + std::to_string(i);
+        const SymId id = strings.intern(s);
+        EXPECT_EQ(strings.view(id), s);
+    }
+
+    // Earlier string_view pointers must remain valid across slab and slot table growth.
+    EXPECT_EQ(strings.view(first).data(), firstPtr);
+    EXPECT_EQ(strings.view(first), "alpha_identifier_longer_than_sso");
+    EXPECT_GT(strings.arenaBytes(), ByteSlabArena::kDefaultSlabSize);
+    EXPECT_GE(strings.slabCount(), 2U);
+    EXPECT_LE(strings.slabCount(), 4U);
+
+    // Oversized strings (> 64 KiB) get a dedicated slab without disturbing prior slabs.
+    const std::string huge(70000U, 'z');
+    const SymId hugeId = strings.intern(huge);
+    EXPECT_EQ(strings.view(hugeId), huge);
+    EXPECT_EQ(strings.view(first).data(), firstPtr);
+
+    // Moving StringPool preserves interned storage and deduplication.
+    StringPool moved = std::move(strings);
+    EXPECT_EQ(moved.view(first).data(), firstPtr);
+    EXPECT_EQ(moved.intern("alpha_identifier_longer_than_sso"), first);
+    EXPECT_EQ(moved.intern(huge), hugeId);
+
+    StringPool movedAssign;
+    movedAssign = std::move(moved);
+    EXPECT_EQ(movedAssign.view(first).data(), firstPtr);
+    EXPECT_EQ(movedAssign.intern("alpha_identifier_longer_than_sso"), first);
+    EXPECT_EQ(movedAssign.intern(huge), hugeId);
+}
+
+TEST(ParserTest, MultiFileReserveScratchReuseAndSubtreeClone)
+{
+    SourceManager sources;
+    StringPool strings;
+    AstPool ast;
+    DiagSink diags;
+
+    std::vector<NodeId> roots;
+    for (int m = 0; m < 8; ++m) {
+        std::string src = "module pkg/mod" + std::to_string(m) + "\n";
+        src += "@flat pub struct Box" + std::to_string(m) + "[T: Plain] { v: T }\n";
+        src += "pub fn f" + std::to_string(m) + "(a: (u32), b: (u32, u32)) -> u32 {\n";
+        src += "    let (x) = (a)\n";
+        src += "    let y = ((x + 1u32) * (b.0 + b.1)) |> g(_, 2u32)\n";
+        src += "    match y { 0u32 | 1u32 => { y + 1u32 }, _ => y }\n";
+        src += "}\n";
+        const FileId fid = sources.addFile("mod" + std::to_string(m) + ".stria", src);
+        const TokenPool toks = lexFile(fid, sources, strings, diags);
+        ASSERT_FALSE(diags.hasErrors()) << diags.renderHuman(sources);
+        const NodeId root = parseFile(toks, sources, strings, ast, diags);
+        ASSERT_FALSE(diags.hasErrors()) << diags.renderHuman(sources);
+        ASSERT_NE(root, kInvalidNode);
+        roots.push_back(root);
+    }
+
+    EXPECT_GT(ast.nodeCount(), 200U);
+    const std::string beforeDump = dumpAst(ast, roots.back(), strings);
+    const NodeId cloned = cloneSubtree(ast, roots.back());
+    ASSERT_NE(cloned, kInvalidNode);
+    ASSERT_NE(cloned, roots.back());
+    EXPECT_EQ(dumpAst(ast, cloned, strings), beforeDump);
+}
+
+} // namespace ParserTestDetail

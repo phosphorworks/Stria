@@ -20,12 +20,14 @@ struct Span
     uint32_t offset = 0;
     uint32_t length = 0;
 };
+static_assert(sizeof(Span) == 12, "Span must stay compact with zero padding");
 
 struct LineCol
 {
     uint32_t line = 1;
     uint32_t col = 1;
 };
+static_assert(sizeof(LineCol) == 8, "LineCol must stay compact with zero padding");
 
 struct SourceFile
 {

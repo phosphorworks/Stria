@@ -32,10 +32,99 @@ struct SymSpan {
     span: source.Span,
 }
 
-@flat
 struct ParserState {
     pos: u32,
     group_depth: u32,
+    scratch: Vec[u32],
+    op_syms: Vec[u32],
+    sym_underscore: u32,
+    sym_requires: u32,
+    sym_ensures: u32,
+    sym_cold: u32,
+    sym_extern: u32,
+}
+
+fn parser_state_new() -> ParserState needs Alloc {
+    var scratch = Vec.[u32].with_capacity(256usize)
+    var op_syms = Vec.[u32].with_capacity(112usize)
+    Vec.resize(inout op_syms, 112usize, intern.INVALID_SYM)
+    ParserState.{
+        pos: 1u32,
+        group_depth: 0u32,
+        scratch: move scratch,
+        op_syms: move op_syms,
+        sym_underscore: intern.INVALID_SYM,
+        sym_requires: intern.INVALID_SYM,
+        sym_ensures: intern.INVALID_SYM,
+        sym_cold: intern.INVALID_SYM,
+        sym_extern: intern.INVALID_SYM,
+    }
+}
+
+fn flush_scratch(inout st: ParserState, inout pool: ast.AstPool, mark: usize) -> ast.NodeList needs Alloc {
+    let end = Vec.len(st.scratch)
+    if end <= mark {
+        return ast.NodeList.{ start: 0u32, count: 0u32 }
+    }
+    let slice = Slice.sub(Vec.as_slice(st.scratch), mark, end)
+    let list = ast.add_list(inout pool, slice)
+    Vec.resize(inout st.scratch, mark, 0u32)
+    list
+}
+
+fn truncate_scratch(inout st: ParserState, mark: usize) needs Alloc {
+    if Vec.len(st.scratch) > mark {
+        Vec.resize(inout st.scratch, mark, 0u32)
+    }
+}
+
+fn op_sym(inout st: ParserState, inout strings: intern.StringInterner, op: u8) -> u32 needs Alloc {
+    let idx = usize.from(op)
+    if idx < Vec.len(st.op_syms) {
+        let cached = st.op_syms[idx]
+        if cached != intern.INVALID_SYM {
+            return cached
+        }
+        let s = intern.intern(inout strings, token.kind_name(op))
+        st.op_syms[idx] = s
+        return s
+    }
+    intern.intern(inout strings, token.kind_name(op))
+}
+
+fn sym_underscore(inout st: ParserState, inout strings: intern.StringInterner) -> u32 needs Alloc {
+    if st.sym_underscore == intern.INVALID_SYM {
+        st.sym_underscore = intern.intern(inout strings, "_")
+    }
+    st.sym_underscore
+}
+
+fn sym_requires(inout st: ParserState, inout strings: intern.StringInterner) -> u32 needs Alloc {
+    if st.sym_requires == intern.INVALID_SYM {
+        st.sym_requires = intern.intern(inout strings, "requires")
+    }
+    st.sym_requires
+}
+
+fn sym_ensures(inout st: ParserState, inout strings: intern.StringInterner) -> u32 needs Alloc {
+    if st.sym_ensures == intern.INVALID_SYM {
+        st.sym_ensures = intern.intern(inout strings, "ensures")
+    }
+    st.sym_ensures
+}
+
+fn sym_cold(inout st: ParserState, inout strings: intern.StringInterner) -> u32 needs Alloc {
+    if st.sym_cold == intern.INVALID_SYM {
+        st.sym_cold = intern.intern(inout strings, "cold")
+    }
+    st.sym_cold
+}
+
+fn sym_extern(inout st: ParserState, inout strings: intern.StringInterner) -> u32 needs Alloc {
+    if st.sym_extern == intern.INVALID_SYM {
+        st.sym_extern = intern.intern(inout strings, "extern")
+    }
+    st.sym_extern
 }
 
 fn bin_op_info(k: u8) -> BinOpInfo {
@@ -130,7 +219,7 @@ fn find_simple_decimal_dot(text: Str) -> usize {
     dot
 }
 
-fn peek(st: ParserState, in tokens: token.TokenPool, delta: u32) -> u8 {
+fn peek(in st: ParserState, in tokens: token.TokenPool, delta: u32) -> u8 {
     let idx = usize.from(st.pos) + usize.from(delta)
     if idx >= Vec.len(tokens.kinds) {
         return token.TOK_EOF
@@ -138,24 +227,24 @@ fn peek(st: ParserState, in tokens: token.TokenPool, delta: u32) -> u8 {
     tokens.kinds[idx]
 }
 
-fn at_eof(st: ParserState, in tokens: token.TokenPool) -> bool {
+fn at_eof(in st: ParserState, in tokens: token.TokenPool) -> bool {
     peek(st, tokens, 0u32) == token.TOK_EOF
 }
 
-fn check(st: ParserState, in tokens: token.TokenPool, k: u8) -> bool {
+fn check(in st: ParserState, in tokens: token.TokenPool, k: u8) -> bool {
     peek(st, tokens, 0u32) == k
 }
 
-fn check_next(st: ParserState, in tokens: token.TokenPool, k: u8) -> bool {
+fn check_next(in st: ParserState, in tokens: token.TokenPool, k: u8) -> bool {
     peek(st, tokens, 1u32) == k
 }
 
-fn stmt_terminated_by_newline(st: ParserState, in tokens: token.TokenPool) -> bool {
+fn stmt_terminated_by_newline(in st: ParserState, in tokens: token.TokenPool) -> bool {
     (st.group_depth == 0u32) and token.preceded_by_newline(tokens, st.pos)
 }
 
 fn check_ident_text(
-    st: ParserState,
+    in st: ParserState,
     in tokens: token.TokenPool,
     in strings: intern.StringInterner,
     text: Str,
@@ -168,7 +257,7 @@ fn check_ident_text(
     intern.equals_str(strings, tokens.syms[idx], text)
 }
 
-fn cur_span(st: ParserState, in tokens: token.TokenPool) -> source.Span {
+fn cur_span(in st: ParserState, in tokens: token.TokenPool) -> source.Span {
     let n = Vec.len(tokens.kinds)
     if n == 0usize {
         return source.span_invalid()
@@ -177,7 +266,7 @@ fn cur_span(st: ParserState, in tokens: token.TokenPool) -> source.Span {
     token.span_of(tokens, idx)
 }
 
-fn prev_span(st: ParserState, in tokens: token.TokenPool) -> source.Span {
+fn prev_span(in st: ParserState, in tokens: token.TokenPool) -> source.Span {
     let idx = if st.pos > 1u32 { st.pos - 1u32 } else { 1u32 }
     token.span_of(tokens, idx)
 }
@@ -199,7 +288,7 @@ fn match_tok(inout st: ParserState, in tokens: token.TokenPool, k: u8) -> bool {
 }
 
 fn error_here(
-    st: ParserState,
+    in st: ParserState,
     in tokens: token.TokenPool,
     inout diags: diag.DiagBag,
     code: Str,
@@ -262,6 +351,9 @@ fn parse_mod_path(
     if head == intern.INVALID_SYM {
         return intern.INVALID_SYM
     }
+    if !check(st, tokens, token.TOK_SLASH) {
+        return head
+    }
     var full = String.from_str(intern.get(strings, head))
     loop {
         if !match_tok(inout st, tokens, token.TOK_SLASH) {
@@ -287,6 +379,9 @@ fn parse_qualified_path(
     let head = expect_ident(inout st, tokens, inout diags, "in path")
     if head == intern.INVALID_SYM {
         return SymSpan.{ sym: intern.INVALID_SYM, span: start }
+    }
+    if !(check(st, tokens, token.TOK_DOT) and check_next(st, tokens, token.TOK_IDENT)) {
+        return SymSpan.{ sym: head, span: start }
     }
     var full = String.from_str(intern.get(strings, head))
     loop {
@@ -336,15 +431,14 @@ fn parse_import_decl(
     ast.add(inout pool, nk, source.span_merge(start, prev_span(st, tokens)), target, 0u32, alias, 0u32, 0u32, 0u32)
 }
 
-fn parse_attrs(
+fn parse_attrs_into_scratch(
     inout st: ParserState,
     in tokens: token.TokenPool,
     in sm: source.SourceMap,
     inout strings: intern.StringInterner,
     inout pool: ast.AstPool,
     inout diags: diag.DiagBag,
-) -> Vec[u32] needs Alloc {
-    var attrs = Vec.[u32].new()
+) needs Alloc {
     loop {
         if !check(st, tokens, token.TOK_AT) {
             break
@@ -356,14 +450,15 @@ fn parse_attrs(
             let tok = advance(inout st, tokens)
             name = tokens.syms[usize.from(tok)]
         } else if check(st, tokens, token.TOK_KW_COLD) {
-            name = intern.intern(inout strings, "cold")
+            name = sym_cold(inout st, inout strings)
             let _ = advance(inout st, tokens)
         } else {
             error_here(st, tokens, inout diags, "E_PARSE_EXPECTED_IDENT", "expected attribute name after '@'")
         }
-        var args = Vec.[u32].new()
+        var list = ast.NodeList.{ start: 0u32, count: 0u32 }
         if match_tok(inout st, tokens, token.TOK_LPAREN) {
             st.group_depth = st.group_depth + 1u32
+            let args_mark = Vec.len(st.scratch)
             loop {
                 if check(st, tokens, token.TOK_RPAREN) or at_eof(st, tokens) {
                     break
@@ -387,15 +482,15 @@ fn parse_attrs(
                     0u32,
                     0u32,
                 )
-                Vec.push(inout args, arg_node)
+                Vec.push(inout st.scratch, arg_node)
                 if !match_tok(inout st, tokens, token.TOK_COMMA) {
                     break
                 }
             }
             st.group_depth = st.group_depth - 1u32
             let _ = expect_tok(inout st, tokens, inout diags, token.TOK_RPAREN, "closing attribute arguments")
+            list = flush_scratch(inout st, inout pool, args_mark)
         }
-        let list = ast.add_list(inout pool, Vec.as_slice(args))
         let attr_node = ast.add(
             inout pool,
             ast.NODE_ATTR,
@@ -407,22 +502,20 @@ fn parse_attrs(
             0u32,
             0u32,
         )
-        Vec.push(inout attrs, attr_node)
+        Vec.push(inout st.scratch, attr_node)
     }
-    attrs
 }
 
-fn parse_gen_params(
+fn parse_gen_params_into_scratch(
     inout st: ParserState,
     in tokens: token.TokenPool,
     in sm: source.SourceMap,
     inout strings: intern.StringInterner,
     inout pool: ast.AstPool,
     inout diags: diag.DiagBag,
-) -> Vec[u32] needs Alloc {
-    var params = Vec.[u32].new()
+) needs Alloc {
     if !match_tok(inout st, tokens, token.TOK_LBRACKET) {
-        return params
+        return
     }
     st.group_depth = st.group_depth + 1u32
     if check(st, tokens, token.TOK_RBRACKET) {
@@ -450,7 +543,7 @@ fn parse_gen_params(
                 ty,
                 0u32,
             )
-            Vec.push(inout params, gp)
+            Vec.push(inout st.scratch, gp)
         } else {
             if match_tok(inout st, tokens, token.TOK_KW_ERR) {
                 f = f | ast.FLAG_ERR
@@ -458,25 +551,26 @@ fn parse_gen_params(
                 f = f | ast.FLAG_LINEAR
             }
             let name = expect_ident(inout st, tokens, inout diags, "as generic parameter name")
-            var bounds = Vec.[u32].new()
+            var b_list = ast.NodeList.{ start: 0u32, count: 0u32 }
             if match_tok(inout st, tokens, token.TOK_COLON) {
+                let bounds_mark = Vec.len(st.scratch)
                 loop {
                     let bp = parse_qualified_path(inout st, tokens, inout strings, inout diags)
                     if bp.sym == intern.INVALID_SYM {
                         break
                     }
                     let b_node = ast.add(inout pool, ast.NODE_BOUND, bp.span, bp.sym, 0u32, 0u32, 0u32, 0u32, 0u32)
-                    Vec.push(inout bounds, b_node)
+                    Vec.push(inout st.scratch, b_node)
                     if !match_tok(inout st, tokens, token.TOK_PLUS) {
                         break
                     }
                 }
+                b_list = flush_scratch(inout st, inout pool, bounds_mark)
             }
             var def_ty: u32 = ast.INVALID_NODE
             if match_tok(inout st, tokens, token.TOK_EQ) {
                 def_ty = parse_type(inout st, tokens, sm, inout strings, inout pool, inout diags, false)
             }
-            let b_list = ast.add_list(inout pool, Vec.as_slice(bounds))
             let gp = ast.add(
                 inout pool,
                 ast.NODE_GEN_PARAM,
@@ -488,7 +582,7 @@ fn parse_gen_params(
                 def_ty,
                 0u32,
             )
-            Vec.push(inout params, gp)
+            Vec.push(inout st.scratch, gp)
         }
         if !match_tok(inout st, tokens, token.TOK_COMMA) {
             break
@@ -496,7 +590,6 @@ fn parse_gen_params(
     }
     st.group_depth = st.group_depth - 1u32
     let _ = expect_tok(inout st, tokens, inout diags, token.TOK_RBRACKET, "closing generic parameters")
-    params
 }
 
 fn parse_needs_clause(
@@ -505,7 +598,6 @@ fn parse_needs_clause(
     inout strings: intern.StringInterner,
     inout pool: ast.AstPool,
     inout diags: diag.DiagBag,
-    inout out: Vec[u32],
 ) needs Alloc {
     if !match_tok(inout st, tokens, token.TOK_KW_NEEDS) {
         return
@@ -515,11 +607,11 @@ fn parse_needs_clause(
             let sp = cur_span(st, tokens)
             let _ = advance(inout st, tokens)
             let node = ast.add(inout pool, ast.NODE_NEEDS_ITEM, sp, intern.INVALID_SYM, ast.FLAG_REST, 0u32, 0u32, 0u32, 0u32)
-            Vec.push(inout out, node)
+            Vec.push(inout st.scratch, node)
         } else {
             let cap_path = parse_qualified_path(inout st, tokens, inout strings, inout diags)
             let node = ast.add(inout pool, ast.NODE_NEEDS_ITEM, cap_path.span, cap_path.sym, 0u32, 0u32, 0u32, 0u32, 0u32)
-            Vec.push(inout out, node)
+            Vec.push(inout st.scratch, node)
         }
         if !match_tok(inout st, tokens, token.TOK_COMMA) {
             break
@@ -534,7 +626,6 @@ fn parse_fails_clause(
     inout strings: intern.StringInterner,
     inout pool: ast.AstPool,
     inout diags: diag.DiagBag,
-    inout out: Vec[u32],
 ) needs Alloc {
     if !match_tok(inout st, tokens, token.TOK_KW_FAILS) {
         return
@@ -554,7 +645,7 @@ fn parse_fails_clause(
                 0u32,
                 0u32,
             )
-            Vec.push(inout out, node)
+            Vec.push(inout st.scratch, node)
         } else {
             let start = cur_span(st, tokens)
             let err_ty = parse_type(inout st, tokens, sm, inout strings, inout pool, inout diags, false)
@@ -569,7 +660,7 @@ fn parse_fails_clause(
                 0u32,
                 0u32,
             )
-            Vec.push(inout out, node)
+            Vec.push(inout st.scratch, node)
         }
         if !match_tok(inout st, tokens, token.TOK_PIPE) {
             break
@@ -586,16 +677,14 @@ fn parse_fn_decl(
     inout diags: diag.DiagBag,
     flag_bits: u32,
     require_body: bool,
-    attrs: view [u32],
+    item_mark: usize,
+    attr_end: usize,
 ) -> u32 needs Alloc {
     let start = cur_span(st, tokens)
     let _ = expect_tok(inout st, tokens, inout diags, token.TOK_KW_FN, "at function declaration")
     let name = expect_ident(inout st, tokens, inout diags, "as function name")
 
-    var items = Vec.[u32].new()
-    Vec.extend_from_slice(inout items, attrs)
-    let gen_params = parse_gen_params(inout st, tokens, sm, inout strings, inout pool, inout diags)
-    Vec.extend_from_slice(inout items, Vec.as_slice(gen_params))
+    parse_gen_params_into_scratch(inout st, tokens, sm, inout strings, inout pool, inout diags)
 
     if expect_tok(inout st, tokens, inout diags, token.TOK_LPAREN, "starting parameter list") {
         st.group_depth = st.group_depth + 1u32
@@ -629,7 +718,7 @@ fn parse_fn_decl(
                 0u32,
                 0u32,
             )
-            Vec.push(inout items, p_node)
+            Vec.push(inout st.scratch, p_node)
             if !match_tok(inout st, tokens, token.TOK_COMMA) {
                 break
             }
@@ -643,8 +732,8 @@ fn parse_fn_decl(
         ret_ty = parse_type(inout st, tokens, sm, inout strings, inout pool, inout diags, true)
     }
 
-    parse_needs_clause(inout st, tokens, inout strings, inout pool, inout diags, inout items)
-    parse_fails_clause(inout st, tokens, sm, inout strings, inout pool, inout diags, inout items)
+    parse_needs_clause(inout st, tokens, inout strings, inout pool, inout diags)
+    parse_fails_clause(inout st, tokens, sm, inout strings, inout pool, inout diags)
 
     loop {
         if !(check(st, tokens, token.TOK_KW_REQUIRES) or check(st, tokens, token.TOK_KW_ENSURES)) {
@@ -658,7 +747,7 @@ fn parse_fn_decl(
         let expr = parse_expr(inout st, tokens, sm, inout strings, inout pool, inout diags, false)
         st.group_depth = st.group_depth - 1u32
         let _ = expect_tok(inout st, tokens, inout diags, token.TOK_RPAREN, "closing contract expression")
-        let cname = intern.intern(inout strings, if is_req { "requires" } else { "ensures" })
+        let cname = if is_req { sym_requires(inout st, inout strings) } else { sym_ensures(inout st, inout strings) }
         let c_node = ast.add(
             inout pool,
             ast.NODE_CONTRACT,
@@ -670,16 +759,18 @@ fn parse_fn_decl(
             0u32,
             0u32,
         )
-        Vec.push(inout items, c_node)
+        Vec.push(inout st.scratch, c_node)
     }
 
     var has_extern_attr = false
-    let attr_len = Slice.len(attrs)
-    for i in 0usize..attr_len {
-        let a_id = usize.from(attrs[i])
-        if (pool.kinds[a_id] == ast.NODE_ATTR) and intern.equals_str(strings, pool.names[a_id], "extern") {
-            has_extern_attr = true
-            break
+    if attr_end > item_mark {
+        let ext_sym = sym_extern(inout st, inout strings)
+        for i in item_mark..attr_end {
+            let a_id = usize.from(st.scratch[i])
+            if (pool.kinds[a_id] == ast.NODE_ATTR) and (pool.names[a_id] == ext_sym) {
+                has_extern_attr = true
+                break
+            }
         }
     }
 
@@ -690,7 +781,7 @@ fn parse_fn_decl(
         }
     }
 
-    let list = ast.add_list(inout pool, Vec.as_slice(items))
+    let list = flush_scratch(inout st, inout pool, item_mark)
     ast.add(
         inout pool,
         ast.NODE_FN_DECL,
@@ -712,16 +803,13 @@ fn parse_struct_decl(
     inout pool: ast.AstPool,
     inout diags: diag.DiagBag,
     flag_bits: u32,
-    attrs: view [u32],
+    item_mark: usize,
 ) -> u32 needs Alloc {
     let start = cur_span(st, tokens)
     let _ = expect_tok(inout st, tokens, inout diags, token.TOK_KW_STRUCT, "at struct declaration")
     let name = expect_ident(inout st, tokens, inout diags, "as struct name")
 
-    var fields = Vec.[u32].new()
-    Vec.extend_from_slice(inout fields, attrs)
-    let gen_params = parse_gen_params(inout st, tokens, sm, inout strings, inout pool, inout diags)
-    Vec.extend_from_slice(inout fields, Vec.as_slice(gen_params))
+    parse_gen_params_into_scratch(inout st, tokens, sm, inout strings, inout pool, inout diags)
 
     if expect_tok(inout st, tokens, inout diags, token.TOK_LBRACE, "opening struct body") {
         loop {
@@ -746,14 +834,14 @@ fn parse_struct_decl(
                 0u32,
                 0u32,
             )
-            Vec.push(inout fields, f_node)
+            Vec.push(inout st.scratch, f_node)
             if !match_tok(inout st, tokens, token.TOK_COMMA) {
                 break
             }
         }
         let _ = expect_tok(inout st, tokens, inout diags, token.TOK_RBRACE, "closing struct body")
     }
-    let list = ast.add_list(inout pool, Vec.as_slice(fields))
+    let list = flush_scratch(inout st, inout pool, item_mark)
     ast.add(
         inout pool,
         ast.NODE_STRUCT_DECL,
@@ -775,14 +863,12 @@ fn parse_table_decl(
     inout pool: ast.AstPool,
     inout diags: diag.DiagBag,
     flag_bits: u32,
-    attrs: view [u32],
+    item_mark: usize,
 ) -> u32 needs Alloc {
     let start = cur_span(st, tokens)
     let _ = expect_tok(inout st, tokens, inout diags, token.TOK_KW_TABLE, "at table declaration")
     let name = expect_ident(inout st, tokens, inout diags, "as table name")
 
-    var cols = Vec.[u32].new()
-    Vec.extend_from_slice(inout cols, attrs)
     if expect_tok(inout st, tokens, inout diags, token.TOK_LBRACE, "opening table body") {
         loop {
             if check(st, tokens, token.TOK_RBRACE) or at_eof(st, tokens) {
@@ -810,14 +896,14 @@ fn parse_table_decl(
                 0u32,
                 0u32,
             )
-            Vec.push(inout cols, c_node)
+            Vec.push(inout st.scratch, c_node)
             if !match_tok(inout st, tokens, token.TOK_COMMA) {
                 break
             }
         }
         let _ = expect_tok(inout st, tokens, inout diags, token.TOK_RBRACE, "closing table body")
     }
-    let list = ast.add_list(inout pool, Vec.as_slice(cols))
+    let list = flush_scratch(inout st, inout pool, item_mark)
     ast.add(
         inout pool,
         ast.NODE_TABLE_DECL,
@@ -839,16 +925,13 @@ fn parse_enum_decl(
     inout pool: ast.AstPool,
     inout diags: diag.DiagBag,
     flag_bits: u32,
-    attrs: view [u32],
+    item_mark: usize,
 ) -> u32 needs Alloc {
     let start = cur_span(st, tokens)
     let _ = expect_tok(inout st, tokens, inout diags, token.TOK_KW_ENUM, "at enum declaration")
     let name = expect_ident(inout st, tokens, inout diags, "as enum name")
 
-    var variants = Vec.[u32].new()
-    Vec.extend_from_slice(inout variants, attrs)
-    let gen_params = parse_gen_params(inout st, tokens, sm, inout strings, inout pool, inout diags)
-    Vec.extend_from_slice(inout variants, Vec.as_slice(gen_params))
+    parse_gen_params_into_scratch(inout st, tokens, sm, inout strings, inout pool, inout diags)
 
     var repr_sym: u32 = intern.INVALID_SYM
     if match_tok(inout st, tokens, token.TOK_COLON) {
@@ -865,9 +948,10 @@ fn parse_enum_decl(
             if v_name == intern.INVALID_SYM {
                 break
             }
-            var payload = Vec.[u32].new()
+            var pl = ast.NodeList.{ start: 0u32, count: 0u32 }
             if match_tok(inout st, tokens, token.TOK_LPAREN) {
                 st.group_depth = st.group_depth + 1u32
+                let payload_mark = Vec.len(st.scratch)
                 if check(st, tokens, token.TOK_RPAREN) {
                     error_here(st, tokens, inout diags, "E_PARSE_EMPTY_LIST", "enum variant payload cannot be empty")
                 }
@@ -876,15 +960,15 @@ fn parse_enum_decl(
                         break
                     }
                     let pt = parse_type(inout st, tokens, sm, inout strings, inout pool, inout diags, false)
-                    Vec.push(inout payload, pt)
+                    Vec.push(inout st.scratch, pt)
                     if !match_tok(inout st, tokens, token.TOK_COMMA) {
                         break
                     }
                 }
                 st.group_depth = st.group_depth - 1u32
                 let _ = expect_tok(inout st, tokens, inout diags, token.TOK_RPAREN, "closing variant payload")
+                pl = flush_scratch(inout st, inout pool, payload_mark)
             }
-            let pl = ast.add_list(inout pool, Vec.as_slice(payload))
             let v_node = ast.add(
                 inout pool,
                 ast.NODE_VARIANT,
@@ -896,14 +980,14 @@ fn parse_enum_decl(
                 0u32,
                 0u32,
             )
-            Vec.push(inout variants, v_node)
+            Vec.push(inout st.scratch, v_node)
             if !match_tok(inout st, tokens, token.TOK_COMMA) {
                 break
             }
         }
         let _ = expect_tok(inout st, tokens, inout diags, token.TOK_RBRACE, "closing enum body")
     }
-    let list = ast.add_list(inout pool, Vec.as_slice(variants))
+    let list = flush_scratch(inout st, inout pool, item_mark)
     ast.add(
         inout pool,
         ast.NODE_ENUM_DECL,
@@ -925,22 +1009,19 @@ fn parse_type_decl(
     inout pool: ast.AstPool,
     inout diags: diag.DiagBag,
     in_flags: u32,
-    attrs: view [u32],
+    item_mark: usize,
 ) -> u32 needs Alloc {
     let start = cur_span(st, tokens)
     var flag_bits = in_flags
     let _ = expect_tok(inout st, tokens, inout diags, token.TOK_KW_TYPE, "at type declaration")
     let name = expect_ident(inout st, tokens, inout diags, "as type alias name")
-    var meta = Vec.[u32].new()
-    Vec.extend_from_slice(inout meta, attrs)
-    let gen_params = parse_gen_params(inout st, tokens, sm, inout strings, inout pool, inout diags)
-    Vec.extend_from_slice(inout meta, Vec.as_slice(gen_params))
+    parse_gen_params_into_scratch(inout st, tokens, sm, inout strings, inout pool, inout diags)
     let _ = expect_tok(inout st, tokens, inout diags, token.TOK_EQ, "in type declaration")
     if match_tok(inout st, tokens, token.TOK_KW_DISTINCT) {
         flag_bits = flag_bits | ast.FLAG_DISTINCT
     }
     let target = parse_type(inout st, tokens, sm, inout strings, inout pool, inout diags, false)
-    let list = ast.add_list(inout pool, Vec.as_slice(meta))
+    let list = flush_scratch(inout st, inout pool, item_mark)
     ast.add(
         inout pool,
         ast.NODE_TYPE_DECL,
@@ -962,20 +1043,20 @@ fn parse_cap_decl(
     inout pool: ast.AstPool,
     inout diags: diag.DiagBag,
     flag_bits: u32,
-    attrs: view [u32],
+    item_mark: usize,
 ) -> u32 needs Alloc {
     let start = cur_span(st, tokens)
     let _ = expect_tok(inout st, tokens, inout diags, token.TOK_KW_CAP, "at capability declaration")
     let name = expect_ident(inout st, tokens, inout diags, "as capability name")
 
-    var sigs = Vec.[u32].new()
-    Vec.extend_from_slice(inout sigs, attrs)
     if expect_tok(inout st, tokens, inout diags, token.TOK_LBRACE, "opening cap body") {
         loop {
             if check(st, tokens, token.TOK_RBRACE) or at_eof(st, tokens) {
                 break
             }
-            let m_attrs = parse_attrs(inout st, tokens, sm, inout strings, inout pool, inout diags)
+            let m_mark = Vec.len(st.scratch)
+            parse_attrs_into_scratch(inout st, tokens, sm, inout strings, inout pool, inout diags)
+            let m_attr_end = Vec.len(st.scratch)
             var m_flags: u32 = 0u32
             if match_tok(inout st, tokens, token.TOK_KW_MUT) {
                 m_flags = m_flags | ast.FLAG_MUT
@@ -990,10 +1071,12 @@ fn parse_cap_decl(
                     inout diags,
                     m_flags,
                     false,
-                    Vec.as_slice(m_attrs),
+                    m_mark,
+                    m_attr_end,
                 )
-                Vec.push(inout sigs, sig)
+                Vec.push(inout st.scratch, sig)
             } else {
+                truncate_scratch(inout st, m_mark)
                 error_here(st, tokens, inout diags, "E_PARSE_EXPECTED_FN", "expected method signature inside 'cap'")
                 if (!check(st, tokens, token.TOK_RBRACE)) and (!at_eof(st, tokens)) {
                     let _ = advance(inout st, tokens)
@@ -1002,7 +1085,7 @@ fn parse_cap_decl(
         }
         let _ = expect_tok(inout st, tokens, inout diags, token.TOK_RBRACE, "closing cap body")
     }
-    let list = ast.add_list(inout pool, Vec.as_slice(sigs))
+    let list = flush_scratch(inout st, inout pool, item_mark)
     ast.add(
         inout pool,
         ast.NODE_CAP_DECL,
@@ -1024,20 +1107,20 @@ fn parse_trait_decl(
     inout pool: ast.AstPool,
     inout diags: diag.DiagBag,
     flag_bits: u32,
-    attrs: view [u32],
+    item_mark: usize,
 ) -> u32 needs Alloc {
     let start = cur_span(st, tokens)
     let _ = expect_tok(inout st, tokens, inout diags, token.TOK_KW_TRAIT, "at trait declaration")
     let name = expect_ident(inout st, tokens, inout diags, "as trait name")
 
-    var items = Vec.[u32].new()
-    Vec.extend_from_slice(inout items, attrs)
     if expect_tok(inout st, tokens, inout diags, token.TOK_LBRACE, "opening trait body") {
         loop {
             if check(st, tokens, token.TOK_RBRACE) or at_eof(st, tokens) {
                 break
             }
-            let m_attrs = parse_attrs(inout st, tokens, sm, inout strings, inout pool, inout diags)
+            let m_mark = Vec.len(st.scratch)
+            parse_attrs_into_scratch(inout st, tokens, sm, inout strings, inout pool, inout diags)
+            let m_attr_end = Vec.len(st.scratch)
             var m_flags: u32 = 0u32
             if match_tok(inout st, tokens, token.TOK_KW_PUB) {
                 m_flags = m_flags | ast.FLAG_PUB
@@ -1052,10 +1135,12 @@ fn parse_trait_decl(
                     inout diags,
                     m_flags,
                     false,
-                    Vec.as_slice(m_attrs),
+                    m_mark,
+                    m_attr_end,
                 )
-                Vec.push(inout items, sig)
+                Vec.push(inout st.scratch, sig)
             } else {
+                truncate_scratch(inout st, m_mark)
                 error_here(st, tokens, inout diags, "E_PARSE_EXPECTED_FN", "expected method signature inside 'trait'")
                 if (!check(st, tokens, token.TOK_RBRACE)) and (!at_eof(st, tokens)) {
                     let _ = advance(inout st, tokens)
@@ -1064,7 +1149,7 @@ fn parse_trait_decl(
         }
         let _ = expect_tok(inout st, tokens, inout diags, token.TOK_RBRACE, "closing trait body")
     }
-    let list = ast.add_list(inout pool, Vec.as_slice(items))
+    let list = flush_scratch(inout st, inout pool, item_mark)
     ast.add(
         inout pool,
         ast.NODE_TRAIT_DECL,
@@ -1086,14 +1171,11 @@ fn parse_impl_decl(
     inout pool: ast.AstPool,
     inout diags: diag.DiagBag,
     flag_bits: u32,
-    attrs: view [u32],
+    item_mark: usize,
 ) -> u32 needs Alloc {
     let start = cur_span(st, tokens)
     let _ = expect_tok(inout st, tokens, inout diags, token.TOK_KW_IMPL, "at impl declaration")
-    var items = Vec.[u32].new()
-    Vec.extend_from_slice(inout items, attrs)
-    let gen_params = parse_gen_params(inout st, tokens, sm, inout strings, inout pool, inout diags)
-    Vec.extend_from_slice(inout items, Vec.as_slice(gen_params))
+    parse_gen_params_into_scratch(inout st, tokens, sm, inout strings, inout pool, inout diags)
 
     let first_type = parse_type(inout st, tokens, sm, inout strings, inout pool, inout diags, false)
     var trait_node: u32 = ast.INVALID_NODE
@@ -1108,7 +1190,9 @@ fn parse_impl_decl(
             if check(st, tokens, token.TOK_RBRACE) or at_eof(st, tokens) {
                 break
             }
-            let m_attrs = parse_attrs(inout st, tokens, sm, inout strings, inout pool, inout diags)
+            let m_mark = Vec.len(st.scratch)
+            parse_attrs_into_scratch(inout st, tokens, sm, inout strings, inout pool, inout diags)
+            let m_attr_end = Vec.len(st.scratch)
             var m_flags: u32 = 0u32
             if match_tok(inout st, tokens, token.TOK_KW_PUB) {
                 m_flags = m_flags | ast.FLAG_PUB
@@ -1123,10 +1207,12 @@ fn parse_impl_decl(
                     inout diags,
                     m_flags,
                     true,
-                    Vec.as_slice(m_attrs),
+                    m_mark,
+                    m_attr_end,
                 )
-                Vec.push(inout items, mfn)
+                Vec.push(inout st.scratch, mfn)
             } else {
+                truncate_scratch(inout st, m_mark)
                 error_here(st, tokens, inout diags, "E_PARSE_EXPECTED_FN", "expected method declaration inside 'impl'")
                 if (!check(st, tokens, token.TOK_RBRACE)) and (!at_eof(st, tokens)) {
                     let _ = advance(inout st, tokens)
@@ -1135,7 +1221,7 @@ fn parse_impl_decl(
         }
         let _ = expect_tok(inout st, tokens, inout diags, token.TOK_RBRACE, "closing impl body")
     }
-    let list = ast.add_list(inout pool, Vec.as_slice(items))
+    let list = flush_scratch(inout st, inout pool, item_mark)
     ast.add(
         inout pool,
         ast.NODE_IMPL_DECL,
@@ -1156,23 +1242,21 @@ fn parse_capset_decl(
     inout pool: ast.AstPool,
     inout diags: diag.DiagBag,
     flag_bits: u32,
-    attrs: view [u32],
+    item_mark: usize,
 ) -> u32 needs Alloc {
     let start = cur_span(st, tokens)
     let _ = expect_tok(inout st, tokens, inout diags, token.TOK_KW_CAPSET, "at capset declaration")
     let name = expect_ident(inout st, tokens, inout diags, "as capset name")
     let _ = expect_tok(inout st, tokens, inout diags, token.TOK_EQ, "in capset declaration")
-    var members = Vec.[u32].new()
-    Vec.extend_from_slice(inout members, attrs)
     loop {
         let p = parse_qualified_path(inout st, tokens, inout strings, inout diags)
         let m_node = ast.add(inout pool, ast.NODE_NEEDS_ITEM, p.span, p.sym, 0u32, 0u32, 0u32, 0u32, 0u32)
-        Vec.push(inout members, m_node)
+        Vec.push(inout st.scratch, m_node)
         if !match_tok(inout st, tokens, token.TOK_COMMA) {
             break
         }
     }
-    let list = ast.add_list(inout pool, Vec.as_slice(members))
+    let list = flush_scratch(inout st, inout pool, item_mark)
     ast.add(
         inout pool,
         ast.NODE_CAPSET_DECL,
@@ -1275,7 +1359,7 @@ fn parse_overlay_decl(
         error_here(st, tokens, inout diags, "E_PARSE_EXPECTED_STRING", "expected header string literal in overlay")
     }
 
-    var items = Vec.[u32].new()
+    let items_mark = Vec.len(st.scratch)
     if expect_tok(inout st, tokens, inout diags, token.TOK_LBRACE, "opening overlay block") {
         loop {
             if check(st, tokens, token.TOK_RBRACE) or at_eof(st, tokens) {
@@ -1330,7 +1414,7 @@ fn parse_overlay_decl(
                     0u32,
                     0u32,
                 )
-                Vec.push(inout items, item_node)
+                Vec.push(inout st.scratch, item_node)
             } else {
                 error_here(
                     st,
@@ -1344,7 +1428,7 @@ fn parse_overlay_decl(
         }
         let _ = expect_tok(inout st, tokens, inout diags, token.TOK_RBRACE, "closing overlay block")
     }
-    let list = ast.add_list(inout pool, Vec.as_slice(items))
+    let list = flush_scratch(inout st, inout pool, items_mark)
     ast.add(
         inout pool,
         ast.NODE_OVERLAY_DECL,
@@ -1367,7 +1451,10 @@ fn parse_top_decl(
     inout diags: diag.DiagBag,
 ) -> u32 needs Alloc {
     let start = cur_span(st, tokens)
-    let attrs = parse_attrs(inout st, tokens, sm, inout strings, inout pool, inout diags)
+    let attr_mark = Vec.len(st.scratch)
+    parse_attrs_into_scratch(inout st, tokens, sm, inout strings, inout pool, inout diags)
+    let attr_end = Vec.len(st.scratch)
+    let has_attrs = attr_end > attr_mark
 
     var flag_bits: u32 = 0u32
     if match_tok(inout st, tokens, token.TOK_KW_PUB) {
@@ -1386,9 +1473,10 @@ fn parse_top_decl(
     }
 
     if check_ident_text(st, tokens, strings, "static_assert", 0u32) and check_next(st, tokens, token.TOK_LPAREN) {
-        if (!Vec.is_empty(attrs)) or ((flag_bits & ast.FLAG_PUB) != 0u32) {
+        if has_attrs or ((flag_bits & ast.FLAG_PUB) != 0u32) {
             error_here(st, tokens, inout diags, "E_PARSE_UNEXPECTED_ATTR", "'static_assert' declaration cannot have attributes or 'pub'")
         }
+        truncate_scratch(inout st, attr_mark)
         let _ = advance(inout st, tokens)
         let _ = expect_tok(inout st, tokens, inout diags, token.TOK_LPAREN, "opening 'static_assert' condition")
         st.group_depth = st.group_depth + 1u32
@@ -1410,50 +1498,51 @@ fn parse_top_decl(
 
     let k = peek(st, tokens, 0u32)
     if k == token.TOK_KW_FN {
-        return parse_fn_decl(inout st, tokens, sm, inout strings, inout pool, inout diags, flag_bits, true, Vec.as_slice(attrs))
+        return parse_fn_decl(inout st, tokens, sm, inout strings, inout pool, inout diags, flag_bits, true, attr_mark, attr_end)
     }
     if (k == token.TOK_KW_VIEW) and check_next(st, tokens, token.TOK_KW_STRUCT) {
         let _ = advance(inout st, tokens)
-        return parse_struct_decl(inout st, tokens, sm, inout strings, inout pool, inout diags, flag_bits | ast.FLAG_VIEW, Vec.as_slice(attrs))
+        return parse_struct_decl(inout st, tokens, sm, inout strings, inout pool, inout diags, flag_bits | ast.FLAG_VIEW, attr_mark)
     }
     if k == token.TOK_KW_LINEAR {
         if check_next(st, tokens, token.TOK_KW_STRUCT) {
             let _ = advance(inout st, tokens)
-            return parse_struct_decl(inout st, tokens, sm, inout strings, inout pool, inout diags, flag_bits | ast.FLAG_LINEAR, Vec.as_slice(attrs))
+            return parse_struct_decl(inout st, tokens, sm, inout strings, inout pool, inout diags, flag_bits | ast.FLAG_LINEAR, attr_mark)
         }
         if check_next(st, tokens, token.TOK_KW_ENUM) {
             let _ = advance(inout st, tokens)
-            return parse_enum_decl(inout st, tokens, sm, inout strings, inout pool, inout diags, flag_bits | ast.FLAG_LINEAR, Vec.as_slice(attrs))
+            return parse_enum_decl(inout st, tokens, sm, inout strings, inout pool, inout diags, flag_bits | ast.FLAG_LINEAR, attr_mark)
         }
     }
     if k == token.TOK_KW_STRUCT {
-        return parse_struct_decl(inout st, tokens, sm, inout strings, inout pool, inout diags, flag_bits, Vec.as_slice(attrs))
+        return parse_struct_decl(inout st, tokens, sm, inout strings, inout pool, inout diags, flag_bits, attr_mark)
     }
     if k == token.TOK_KW_TABLE {
-        return parse_table_decl(inout st, tokens, sm, inout strings, inout pool, inout diags, flag_bits, Vec.as_slice(attrs))
+        return parse_table_decl(inout st, tokens, sm, inout strings, inout pool, inout diags, flag_bits, attr_mark)
     }
     if k == token.TOK_KW_ENUM {
-        return parse_enum_decl(inout st, tokens, sm, inout strings, inout pool, inout diags, flag_bits, Vec.as_slice(attrs))
+        return parse_enum_decl(inout st, tokens, sm, inout strings, inout pool, inout diags, flag_bits, attr_mark)
     }
     if k == token.TOK_KW_TYPE {
-        return parse_type_decl(inout st, tokens, sm, inout strings, inout pool, inout diags, flag_bits, Vec.as_slice(attrs))
+        return parse_type_decl(inout st, tokens, sm, inout strings, inout pool, inout diags, flag_bits, attr_mark)
     }
     if (k == token.TOK_KW_PAR) and check_next(st, tokens, token.TOK_KW_CAP) {
         let _ = advance(inout st, tokens)
-        return parse_cap_decl(inout st, tokens, sm, inout strings, inout pool, inout diags, flag_bits | ast.FLAG_PAR, Vec.as_slice(attrs))
+        return parse_cap_decl(inout st, tokens, sm, inout strings, inout pool, inout diags, flag_bits | ast.FLAG_PAR, attr_mark)
     }
     if k == token.TOK_KW_CAP {
-        return parse_cap_decl(inout st, tokens, sm, inout strings, inout pool, inout diags, flag_bits, Vec.as_slice(attrs))
+        return parse_cap_decl(inout st, tokens, sm, inout strings, inout pool, inout diags, flag_bits, attr_mark)
     }
     if k == token.TOK_KW_CAPSET {
-        return parse_capset_decl(inout st, tokens, inout strings, inout pool, inout diags, flag_bits, Vec.as_slice(attrs))
+        return parse_capset_decl(inout st, tokens, inout strings, inout pool, inout diags, flag_bits, attr_mark)
     }
     if k == token.TOK_KW_TRAIT {
-        return parse_trait_decl(inout st, tokens, sm, inout strings, inout pool, inout diags, flag_bits, Vec.as_slice(attrs))
+        return parse_trait_decl(inout st, tokens, sm, inout strings, inout pool, inout diags, flag_bits, attr_mark)
     }
     if k == token.TOK_KW_IMPL {
-        return parse_impl_decl(inout st, tokens, sm, inout strings, inout pool, inout diags, flag_bits, Vec.as_slice(attrs))
+        return parse_impl_decl(inout st, tokens, sm, inout strings, inout pool, inout diags, flag_bits, attr_mark)
     }
+    truncate_scratch(inout st, attr_mark)
     if k == token.TOK_KW_CONST {
         return parse_const_decl(inout st, tokens, sm, inout strings, inout pool, inout diags, flag_bits)
     }
@@ -1572,13 +1661,14 @@ fn parse_type(
 
     if match_tok(inout st, tokens, token.TOK_LPAREN) {
         st.group_depth = st.group_depth + 1u32
-        var elems = Vec.[u32].new()
+        let elems_mark = Vec.len(st.scratch)
         var saw_comma = false
         loop {
             if check(st, tokens, token.TOK_RPAREN) or at_eof(st, tokens) {
                 break
             }
-            Vec.push(inout elems, parse_type(inout st, tokens, sm, inout strings, inout pool, inout diags, false))
+            let elem_ty = parse_type(inout st, tokens, sm, inout strings, inout pool, inout diags, false)
+            Vec.push(inout st.scratch, elem_ty)
             if match_tok(inout st, tokens, token.TOK_COMMA) {
                 saw_comma = true
             } else {
@@ -1587,10 +1677,12 @@ fn parse_type(
         }
         st.group_depth = st.group_depth - 1u32
         let _ = expect_tok(inout st, tokens, inout diags, token.TOK_RPAREN, "closing tuple/grouped type")
-        if (Vec.len(elems) == 1usize) and (!saw_comma) {
-            return elems[0usize]
+        if (Vec.len(st.scratch) == (elems_mark + 1usize)) and (!saw_comma) {
+            let single = st.scratch[elems_mark]
+            truncate_scratch(inout st, elems_mark)
+            return single
         }
-        let list = ast.add_list(inout pool, Vec.as_slice(elems))
+        let list = flush_scratch(inout st, inout pool, elems_mark)
         return ast.add(
             inout pool,
             ast.NODE_TYPE_TUPLE,
@@ -1608,7 +1700,8 @@ fn parse_type(
         check(st, tokens, token.TOK_KW_FN) or
         check(st, tokens, token.TOK_KW_PAR) or
         check(st, tokens, token.TOK_KW_OWN) {
-        var items = parse_attrs(inout st, tokens, sm, inout strings, inout pool, inout diags)
+        let items_mark = Vec.len(st.scratch)
+        parse_attrs_into_scratch(inout st, tokens, sm, inout strings, inout pool, inout diags)
         var f: u32 = 0u32
         if match_tok(inout st, tokens, token.TOK_KW_PAR) {
             f = f | ast.FLAG_PAR
@@ -1657,7 +1750,7 @@ fn parse_type(
                     0u32,
                     0u32,
                 )
-                Vec.push(inout items, p_node)
+                Vec.push(inout st.scratch, p_node)
                 if !match_tok(inout st, tokens, token.TOK_COMMA) {
                     break
                 }
@@ -1670,10 +1763,10 @@ fn parse_type(
             r_ty = parse_type(inout st, tokens, sm, inout strings, inout pool, inout diags, true)
         }
         if !in_ret_type {
-            parse_needs_clause(inout st, tokens, inout strings, inout pool, inout diags, inout items)
-            parse_fails_clause(inout st, tokens, sm, inout strings, inout pool, inout diags, inout items)
+            parse_needs_clause(inout st, tokens, inout strings, inout pool, inout diags)
+            parse_fails_clause(inout st, tokens, sm, inout strings, inout pool, inout diags)
         }
-        let list = ast.add_list(inout pool, Vec.as_slice(items))
+        let list = flush_scratch(inout st, inout pool, items_mark)
         return ast.add(
             inout pool,
             ast.NODE_TYPE_FN,
@@ -1699,9 +1792,10 @@ fn parse_type_path(
     inout diags: diag.DiagBag,
 ) -> u32 needs Alloc {
     let q = parse_qualified_path(inout st, tokens, inout strings, inout diags)
-    var args = Vec.[u32].new()
+    var list = ast.NodeList.{ start: 0u32, count: 0u32 }
     if match_tok(inout st, tokens, token.TOK_LBRACKET) {
         st.group_depth = st.group_depth + 1u32
+        let args_mark = Vec.len(st.scratch)
         if check(st, tokens, token.TOK_RBRACKET) {
             error_here(st, tokens, inout diags, "E_PARSE_EMPTY_LIST", "generic type argument list cannot be empty")
         }
@@ -1709,15 +1803,16 @@ fn parse_type_path(
             if check(st, tokens, token.TOK_RBRACKET) or at_eof(st, tokens) {
                 break
             }
-            Vec.push(inout args, parse_type_arg(inout st, tokens, sm, inout strings, inout pool, inout diags))
+            let arg_node = parse_type_arg(inout st, tokens, sm, inout strings, inout pool, inout diags)
+            Vec.push(inout st.scratch, arg_node)
             if !match_tok(inout st, tokens, token.TOK_COMMA) {
                 break
             }
         }
         st.group_depth = st.group_depth - 1u32
         let _ = expect_tok(inout st, tokens, inout diags, token.TOK_RBRACKET, "closing generic type arguments")
+        list = flush_scratch(inout st, inout pool, args_mark)
     }
-    let list = ast.add_list(inout pool, Vec.as_slice(args))
     ast.add(
         inout pool,
         ast.NODE_TYPE_PATH,
@@ -1789,14 +1884,15 @@ fn parse_block(
     let start = cur_span(st, tokens)
     let saved_group = st.group_depth
     st.group_depth = 0u32
-    var stmts = Vec.[u32].new()
+    let stmts_mark = Vec.len(st.scratch)
     if expect_tok(inout st, tokens, inout diags, token.TOK_LBRACE, "opening block") {
         loop {
             if check(st, tokens, token.TOK_RBRACE) or at_eof(st, tokens) {
                 break
             }
             let before = st.pos
-            Vec.push(inout stmts, parse_stmt(inout st, tokens, sm, inout strings, inout pool, inout diags))
+            let stmt_node = parse_stmt(inout st, tokens, sm, inout strings, inout pool, inout diags)
+            Vec.push(inout st.scratch, stmt_node)
             if (st.pos == before) and (!check(st, tokens, token.TOK_RBRACE)) and (!at_eof(st, tokens)) {
                 let _ = advance(inout st, tokens)
             }
@@ -1804,7 +1900,7 @@ fn parse_block(
         let _ = expect_tok(inout st, tokens, inout diags, token.TOK_RBRACE, "closing block")
     }
     st.group_depth = saved_group
-    let list = ast.add_list(inout pool, Vec.as_slice(stmts))
+    let list = flush_scratch(inout st, inout pool, stmts_mark)
     ast.add(
         inout pool,
         ast.NODE_BLOCK,
@@ -1818,7 +1914,7 @@ fn parse_block(
     )
 }
 
-fn looks_like_while_loop(st: ParserState, in tokens: token.TokenPool, in strings: intern.StringInterner) -> bool {
+fn looks_like_while_loop(in st: ParserState, in tokens: token.TokenPool, in strings: intern.StringInterner) -> bool {
     if !check_ident_text(st, tokens, strings, "while", 0u32) {
         return false
     }
@@ -1964,7 +2060,7 @@ fn parse_stmt(
     }
     if k == token.TOK_KW_WITH {
         let _ = advance(inout st, tokens)
-        var binds = Vec.[u32].new()
+        let binds_mark = Vec.len(st.scratch)
         loop {
             let cap_path = parse_qualified_path(inout st, tokens, inout strings, inout diags)
             let _ = expect_tok(inout st, tokens, inout diags, token.TOK_EQ, "in 'with' capability binding")
@@ -1984,13 +2080,13 @@ fn parse_stmt(
                 0u32,
                 0u32,
             )
-            Vec.push(inout binds, bind_node)
+            Vec.push(inout st.scratch, bind_node)
             if !match_tok(inout st, tokens, token.TOK_COMMA) {
                 break
             }
         }
         let body = parse_block(inout st, tokens, sm, inout strings, inout pool, inout diags)
-        let list = ast.add_list(inout pool, Vec.as_slice(binds))
+        let list = flush_scratch(inout st, inout pool, binds_mark)
         return ast.add(
             inout pool,
             ast.NODE_WITH_STMT,
@@ -2214,15 +2310,15 @@ fn parse_lambda(
     }
     let _ = expect_tok(inout st, tokens, inout diags, token.TOK_PIPE, "starting lambda parameter list")
     st.group_depth = st.group_depth + 1u32
-    var lparams = Vec.[u32].new()
+    let lparams_mark = Vec.len(st.scratch)
     loop {
         if check(st, tokens, token.TOK_PIPE) or at_eof(st, tokens) {
             break
         }
         let p_start = cur_span(st, tokens)
         if match_tok(inout st, tokens, token.TOK_UNDERSCORE) {
-            let under = intern.intern(inout strings, "_")
-            Vec.push(inout lparams, ast.add(inout pool, ast.NODE_PARAM, p_start, under, 0u32, 0u32, 0u32, 0u32, 0u32))
+            let under = sym_underscore(inout st, inout strings)
+            Vec.push(inout st.scratch, ast.add(inout pool, ast.NODE_PARAM, p_start, under, 0u32, 0u32, 0u32, 0u32, 0u32))
         } else {
             var pf: u32 = 0u32
             if match_tok(inout st, tokens, token.TOK_KW_IN) {
@@ -2251,7 +2347,7 @@ fn parse_lambda(
                 0u32,
                 0u32,
             )
-            Vec.push(inout lparams, p_node)
+            Vec.push(inout st.scratch, p_node)
         }
         if !match_tok(inout st, tokens, token.TOK_COMMA) {
             break
@@ -2264,15 +2360,15 @@ fn parse_lambda(
     var must_be_block = false
     if match_tok(inout st, tokens, token.TOK_ARROW) {
         ret_ty = parse_type(inout st, tokens, sm, inout strings, inout pool, inout diags, true)
-        parse_needs_clause(inout st, tokens, inout strings, inout pool, inout diags, inout lparams)
-        parse_fails_clause(inout st, tokens, sm, inout strings, inout pool, inout diags, inout lparams)
+        parse_needs_clause(inout st, tokens, inout strings, inout pool, inout diags)
+        parse_fails_clause(inout st, tokens, sm, inout strings, inout pool, inout diags)
         must_be_block = true
     } else if check(st, tokens, token.TOK_KW_NEEDS) {
-        parse_needs_clause(inout st, tokens, inout strings, inout pool, inout diags, inout lparams)
-        parse_fails_clause(inout st, tokens, sm, inout strings, inout pool, inout diags, inout lparams)
+        parse_needs_clause(inout st, tokens, inout strings, inout pool, inout diags)
+        parse_fails_clause(inout st, tokens, sm, inout strings, inout pool, inout diags)
         must_be_block = true
     } else if check(st, tokens, token.TOK_KW_FAILS) {
-        parse_fails_clause(inout st, tokens, sm, inout strings, inout pool, inout diags, inout lparams)
+        parse_fails_clause(inout st, tokens, sm, inout strings, inout pool, inout diags)
         must_be_block = true
     }
 
@@ -2281,7 +2377,7 @@ fn parse_lambda(
     } else {
         parse_expr(inout st, tokens, sm, inout strings, inout pool, inout diags, false)
     }
-    let list = ast.add_list(inout pool, Vec.as_slice(lparams))
+    let list = flush_scratch(inout st, inout pool, lparams_mark)
     ast.add(
         inout pool,
         ast.NODE_LAMBDA_EXPR,
@@ -2312,7 +2408,7 @@ fn parse_catch_expr(
         if check(st, tokens, token.TOK_IDENT) or check(st, tokens, token.TOK_UNDERSCORE) {
             let is_under = check(st, tokens, token.TOK_UNDERSCORE)
             let tok = advance(inout st, tokens)
-            err_sym = if is_under { intern.intern(inout strings, "_") } else { tokens.syms[usize.from(tok)] }
+            err_sym = if is_under { sym_underscore(inout st, inout strings) } else { tokens.syms[usize.from(tok)] }
         } else {
             error_here(st, tokens, inout diags, "E_PARSE_EXPECTED_IDENT", "expected error binding after 'catch |'")
         }
@@ -2321,7 +2417,7 @@ fn parse_catch_expr(
             if check(st, tokens, token.TOK_IDENT) or check(st, tokens, token.TOK_UNDERSCORE) {
                 let is_under = check(st, tokens, token.TOK_UNDERSCORE)
                 let tok = advance(inout st, tokens)
-                trace_sym = if is_under { intern.intern(inout strings, "_") } else { tokens.syms[usize.from(tok)] }
+                trace_sym = if is_under { sym_underscore(inout st, inout strings) } else { tokens.syms[usize.from(tok)] }
             } else {
                 error_here(st, tokens, inout diags, "E_PARSE_EXPECTED_IDENT", "expected trace binding after ',' in 'catch'")
             }
@@ -2354,15 +2450,16 @@ fn parse_pipe_rhs(
 ) -> u32 needs Alloc {
     let pf = parse_postfix_ex(inout st, tokens, sm, inout strings, inout pool, inout diags, false, true)
     let rhs = pf.expr
-    var try_wrappers = Vec.[u32].new()
+    let try_mark = Vec.len(st.scratch)
     var core = rhs
     for _ in 0u32..pf.trailing_try_count {
         if (core == ast.INVALID_NODE) or (pool.kinds[usize.from(core)] != ast.NODE_TRY_EXPR) {
             break
         }
-        Vec.push(inout try_wrappers, core)
+        Vec.push(inout st.scratch, core)
         core = pool.a[usize.from(core)]
     }
+    let try_end = Vec.len(st.scratch)
 
     var result_core: u32 = ast.INVALID_NODE
     if (!pf.is_paren_base) and (core != ast.INVALID_NODE) and (pool.kinds[usize.from(core)] == ast.NODE_CALL_EXPR) {
@@ -2401,14 +2498,14 @@ fn parse_pipe_rhs(
             pool.span_len[ci] = msp.len
             result_core = core
         } else {
-            var new_args = Vec.[u32].with_capacity(usize.from(arg_count) + 1usize)
+            let args_mark = Vec.len(st.scratch)
             let lhs_sp = ast.span_of(pool, lhs)
             let lhs_arg = ast.add(inout pool, ast.NODE_CALL_ARG, lhs_sp, intern.INVALID_SYM, 0u32, lhs, 0u32, 0u32, 0u32)
-            Vec.push(inout new_args, lhs_arg)
+            Vec.push(inout st.scratch, lhs_arg)
             for i in 0u32..arg_count {
-                Vec.push(inout new_args, pool.lists[usize.from(arg_start) + usize.from(i)])
+                Vec.push(inout st.scratch, pool.lists[usize.from(arg_start) + usize.from(i)])
             }
-            let nl = ast.add_list(inout pool, Vec.as_slice(new_args))
+            let nl = flush_scratch(inout st, inout pool, args_mark)
             pool.a[ci] = nl.start
             pool.b[ci] = nl.count
             let msp = source.span_merge(ast.span_of(pool, lhs), ast.span_of(pool, core))
@@ -2418,21 +2515,21 @@ fn parse_pipe_rhs(
             result_core = core
         }
     } else {
+        let args_mark = Vec.len(st.scratch)
         let lhs_sp = ast.span_of(pool, lhs)
         let lhs_arg = ast.add(inout pool, ast.NODE_CALL_ARG, lhs_sp, intern.INVALID_SYM, 0u32, lhs, 0u32, 0u32, 0u32)
-        var one_arg = Vec.[u32].with_capacity(1usize)
-        Vec.push(inout one_arg, lhs_arg)
-        let nl = ast.add_list(inout pool, Vec.as_slice(one_arg))
+        Vec.push(inout st.scratch, lhs_arg)
+        let nl = flush_scratch(inout st, inout pool, args_mark)
         let csp = source.span_merge(ast.span_of(pool, lhs), ast.span_of(pool, core))
         result_core = ast.add(inout pool, ast.NODE_CALL_EXPR, csp, intern.INVALID_SYM, 0u32, nl.start, nl.count, core, 0u32)
     }
 
     var wrapped = result_core
-    var wi = Vec.len(try_wrappers)
+    var wi = try_end
     loop {
-        if wi == 0usize { break }
+        if wi <= try_mark { break }
         wi = wi - 1usize
-        let tn = try_wrappers[wi]
+        let tn = st.scratch[wi]
         let ti = usize.from(tn)
         pool.a[ti] = wrapped
         let wsp = source.span_merge(ast.span_of(pool, lhs), ast.span_of(pool, tn))
@@ -2441,6 +2538,7 @@ fn parse_pipe_rhs(
         pool.span_len[ti] = wsp.len
         wrapped = tn
     }
+    truncate_scratch(inout st, try_mark)
     wrapped
 }
 
@@ -2472,7 +2570,7 @@ fn parse_coalesce_expr(
     lhs
 }
 
-fn tokens_are_adjacent(st: ParserState, in tokens: token.TokenPool) -> bool {
+fn tokens_are_adjacent(in st: ParserState, in tokens: token.TokenPool) -> bool {
     let i0 = usize.from(st.pos)
     let i1 = i0 + 1usize
     if i1 >= Vec.len(tokens.offs) {
@@ -2535,13 +2633,13 @@ fn parse_bin_expr(
             let _ = advance(inout st, tokens)
             let _ = advance(inout st, tokens)
             let rhs = parse_bin_expr(inout st, tokens, sm, inout strings, inout pool, inout diags, 2u8, PREC_AND, false)
-            let op_sym = intern.intern(inout strings, "'and'")
+            let op_sym_id = op_sym(inout st, inout strings, token.TOK_KW_AND)
             let bsp = source.span_merge(ast.span_of(pool, lhs), ast.span_of(pool, rhs))
             lhs = ast.add(
                 inout pool,
                 ast.NODE_BINARY_EXPR,
                 bsp,
-                op_sym,
+                op_sym_id,
                 0u32,
                 lhs,
                 rhs,
@@ -2576,13 +2674,13 @@ fn parse_bin_expr(
             let _ = advance(inout st, tokens)
             let _ = advance(inout st, tokens)
             let rhs = parse_bin_expr(inout st, tokens, sm, inout strings, inout pool, inout diags, 2u8, PREC_OR, false)
-            let op_sym = intern.intern(inout strings, "'or'")
+            let op_sym_id = op_sym(inout st, inout strings, token.TOK_KW_OR)
             let bsp = source.span_merge(ast.span_of(pool, lhs), ast.span_of(pool, rhs))
             lhs = ast.add(
                 inout pool,
                 ast.NODE_BINARY_EXPR,
                 bsp,
-                op_sym,
+                op_sym_id,
                 0u32,
                 lhs,
                 rhs,
@@ -2613,13 +2711,13 @@ fn parse_bin_expr(
         let rhs = parse_bin_expr(inout st, tokens, sm, inout strings, inout pool, inout diags, next_min, info.family, false)
         let nk = if info.family == PREC_RANGE { ast.NODE_RANGE_EXPR } else { ast.NODE_BINARY_EXPR }
         let f = if op == token.TOK_DOT_DOT_EQ { ast.FLAG_INCLUSIVE } else { 0u32 }
-        let op_sym = intern.intern(inout strings, token.kind_name(op))
+        let op_sym_id = op_sym(inout st, inout strings, op)
         let bsp = source.span_merge(ast.span_of(pool, lhs), ast.span_of(pool, rhs))
         lhs = ast.add(
             inout pool,
             nk,
             bsp,
-            op_sym,
+            op_sym_id,
             f,
             lhs,
             rhs,
@@ -2658,13 +2756,13 @@ fn parse_unary_expr(
     if (k == token.TOK_MINUS) or (k == token.TOK_BANG) or (k == token.TOK_TILDE) {
         let _ = advance(inout st, tokens)
         let operand = parse_unary_expr(inout st, tokens, sm, inout strings, inout pool, inout diags, false)
-        let op_sym = intern.intern(inout strings, token.kind_name(k))
+        let op_sym_id = op_sym(inout st, inout strings, k)
         let usp = source.span_merge(start, ast.span_of(pool, operand))
         return ast.add(
             inout pool,
             ast.NODE_UNARY_EXPR,
             usp,
-            op_sym,
+            op_sym_id,
             0u32,
             operand,
             0u32,
@@ -2812,10 +2910,10 @@ fn parse_postfix_ex(
             }
             if check_next(st, tokens, token.TOK_FLOAT_LIT) {
                 let flt_sym = tokens.syms[usize.from(st.pos + 1u32)]
-                let flt_copy = String.from_str(intern.get(strings, flt_sym))
-                let flt_str = String.as_str(flt_copy)
-                let dot = find_simple_decimal_dot(flt_str)
+                let dot = find_simple_decimal_dot(intern.get(strings, flt_sym))
                 if dot > 0usize {
+                    let flt_copy = String.from_str(intern.get(strings, flt_sym))
+                    let flt_str = String.as_str(flt_copy)
                     sanitize_inner_pipe_placeholder(inout inner_ph_call, inout pool, inout diags)
                     let _ = advance(inout st, tokens)
                     let ftok = advance(inout st, tokens)
@@ -2864,7 +2962,7 @@ fn parse_postfix_ex(
                 let _ = advance(inout st, tokens)
                 let _ = advance(inout st, tokens)
                 st.group_depth = st.group_depth + 1u32
-                var targs = Vec.[u32].new()
+                let targs_mark = Vec.len(st.scratch)
                 if check(st, tokens, token.TOK_RBRACKET) {
                     error_here(st, tokens, inout diags, "E_PARSE_EMPTY_LIST", "generic argument list cannot be empty")
                 }
@@ -2872,14 +2970,15 @@ fn parse_postfix_ex(
                     if check(st, tokens, token.TOK_RBRACKET) or at_eof(st, tokens) {
                         break
                     }
-                    Vec.push(inout targs, parse_type_arg(inout st, tokens, sm, inout strings, inout pool, inout diags))
+                    let arg_node = parse_type_arg(inout st, tokens, sm, inout strings, inout pool, inout diags)
+                    Vec.push(inout st.scratch, arg_node)
                     if !match_tok(inout st, tokens, token.TOK_COMMA) {
                         break
                     }
                 }
                 st.group_depth = st.group_depth - 1u32
                 let _ = expect_tok(inout st, tokens, inout diags, token.TOK_RBRACKET, "closing generic arguments")
-                let list = ast.add_list(inout pool, Vec.as_slice(targs))
+                let list = flush_scratch(inout st, inout pool, targs_mark)
                 let gsp = source.span_merge(ast.span_of(pool, expr), prev_span(st, tokens))
                 expr = ast.add(
                     inout pool,
@@ -2902,7 +3001,7 @@ fn parse_postfix_ex(
                 let _ = advance(inout st, tokens)
                 st.group_depth = st.group_depth + 1u32
                 var sf: u32 = 0u32
-                var inits = Vec.[u32].new()
+                let inits_mark = Vec.len(st.scratch)
                 if check(st, tokens, token.TOK_DOT_DOT) and check_next(st, tokens, token.TOK_KW_ZEROED) {
                     let _ = advance(inout st, tokens)
                     let _ = advance(inout st, tokens)
@@ -2936,7 +3035,7 @@ fn parse_postfix_ex(
                             0u32,
                             0u32,
                         )
-                        Vec.push(inout inits, fi_node)
+                        Vec.push(inout st.scratch, fi_node)
                         if !match_tok(inout st, tokens, token.TOK_COMMA) {
                             break
                         }
@@ -2944,7 +3043,7 @@ fn parse_postfix_ex(
                 }
                 st.group_depth = st.group_depth - 1u32
                 let _ = expect_tok(inout st, tokens, inout diags, token.TOK_RBRACE, "closing struct literal")
-                let list = ast.add_list(inout pool, Vec.as_slice(inits))
+                let list = flush_scratch(inout st, inout pool, inits_mark)
                 let ssp = source.span_merge(ast.span_of(pool, expr), prev_span(st, tokens))
                 expr = ast.add(
                     inout pool,
@@ -2988,7 +3087,7 @@ fn parse_postfix_ex(
         if match_tok(inout st, tokens, token.TOK_LPAREN) {
             sanitize_inner_pipe_placeholder(inout inner_ph_call, inout pool, inout diags)
             st.group_depth = st.group_depth + 1u32
-            var args = Vec.[u32].new()
+            let args_mark = Vec.len(st.scratch)
             var this_call_ph = false
             loop {
                 if check(st, tokens, token.TOK_RPAREN) or at_eof(st, tokens) {
@@ -3026,7 +3125,7 @@ fn parse_postfix_ex(
                         0u32,
                         0u32,
                     )
-                    Vec.push(inout args, arg_node)
+                    Vec.push(inout st.scratch, arg_node)
                     this_call_ph = true
                 } else {
                     let val = parse_expr(inout st, tokens, sm, inout strings, inout pool, inout diags, false)
@@ -3041,7 +3140,7 @@ fn parse_postfix_ex(
                         0u32,
                         0u32,
                     )
-                    Vec.push(inout args, arg_node)
+                    Vec.push(inout st.scratch, arg_node)
                 }
                 if !match_tok(inout st, tokens, token.TOK_COMMA) {
                     break
@@ -3049,7 +3148,7 @@ fn parse_postfix_ex(
             }
             st.group_depth = st.group_depth - 1u32
             let _ = expect_tok(inout st, tokens, inout diags, token.TOK_RPAREN, "closing call arguments")
-            let list = ast.add_list(inout pool, Vec.as_slice(args))
+            let list = flush_scratch(inout st, inout pool, args_mark)
             let csp = source.span_merge(ast.span_of(pool, expr), prev_span(st, tokens))
             expr = ast.add(
                 inout pool,
@@ -3208,13 +3307,14 @@ fn parse_primary(
     if k == token.TOK_LPAREN {
         let _ = advance(inout st, tokens)
         st.group_depth = st.group_depth + 1u32
-        var elems = Vec.[u32].new()
+        let elems_mark = Vec.len(st.scratch)
         var saw_comma = false
         loop {
             if check(st, tokens, token.TOK_RPAREN) or at_eof(st, tokens) {
                 break
             }
-            Vec.push(inout elems, parse_expr(inout st, tokens, sm, inout strings, inout pool, inout diags, false))
+            let expr_node = parse_expr(inout st, tokens, sm, inout strings, inout pool, inout diags, false)
+            Vec.push(inout st.scratch, expr_node)
             if match_tok(inout st, tokens, token.TOK_COMMA) {
                 saw_comma = true
             } else {
@@ -3223,10 +3323,12 @@ fn parse_primary(
         }
         st.group_depth = st.group_depth - 1u32
         let _ = expect_tok(inout st, tokens, inout diags, token.TOK_RPAREN, "closing parenthesized/tuple expression")
-        if (Vec.len(elems) == 1usize) and (!saw_comma) {
-            return elems[0usize]
+        if (Vec.len(st.scratch) == (elems_mark + 1usize)) and (!saw_comma) {
+            let single = st.scratch[elems_mark]
+            truncate_scratch(inout st, elems_mark)
+            return single
         }
-        let list = ast.add_list(inout pool, Vec.as_slice(elems))
+        let list = flush_scratch(inout st, inout pool, elems_mark)
         return ast.add(
             inout pool,
             ast.NODE_TUPLE_EXPR,
@@ -3242,19 +3344,20 @@ fn parse_primary(
     if k == token.TOK_LBRACKET {
         let _ = advance(inout st, tokens)
         st.group_depth = st.group_depth + 1u32
-        var elems = Vec.[u32].new()
+        let elems_mark = Vec.len(st.scratch)
         loop {
             if check(st, tokens, token.TOK_RBRACKET) or at_eof(st, tokens) {
                 break
             }
-            Vec.push(inout elems, parse_expr(inout st, tokens, sm, inout strings, inout pool, inout diags, false))
+            let expr_node = parse_expr(inout st, tokens, sm, inout strings, inout pool, inout diags, false)
+            Vec.push(inout st.scratch, expr_node)
             if !match_tok(inout st, tokens, token.TOK_COMMA) {
                 break
             }
         }
         st.group_depth = st.group_depth - 1u32
         let _ = expect_tok(inout st, tokens, inout diags, token.TOK_RBRACKET, "closing array literal")
-        let list = ast.add_list(inout pool, Vec.as_slice(elems))
+        let list = flush_scratch(inout st, inout pool, elems_mark)
         return ast.add(
             inout pool,
             ast.NODE_ARRAY_EXPR,
@@ -3317,7 +3420,7 @@ fn parse_match_expr(
     let start = cur_span(st, tokens)
     let _ = expect_tok(inout st, tokens, inout diags, token.TOK_KW_MATCH, "at 'match'")
     let scrut = parse_expr(inout st, tokens, sm, inout strings, inout pool, inout diags, false)
-    var arms = Vec.[u32].new()
+    let arms_mark = Vec.len(st.scratch)
     if expect_tok(inout st, tokens, inout diags, token.TOK_LBRACE, "opening match body") {
         loop {
             if check(st, tokens, token.TOK_RBRACE) or at_eof(st, tokens) {
@@ -3352,14 +3455,14 @@ fn parse_match_expr(
                 body,
                 0u32,
             )
-            Vec.push(inout arms, arm_node)
+            Vec.push(inout st.scratch, arm_node)
             if (st.pos == before) and (!check(st, tokens, token.TOK_RBRACE)) and (!at_eof(st, tokens)) {
                 let _ = advance(inout st, tokens)
             }
         }
         let _ = expect_tok(inout st, tokens, inout diags, token.TOK_RBRACE, "closing match body")
     }
-    let list = ast.add_list(inout pool, Vec.as_slice(arms))
+    let list = flush_scratch(inout st, inout pool, arms_mark)
     ast.add(
         inout pool,
         ast.NODE_MATCH_EXPR,
@@ -3385,15 +3488,16 @@ fn parse_pattern(
     if !check(st, tokens, token.TOK_PIPE) {
         return first
     }
-    var alts = Vec.[u32].new()
-    Vec.push(inout alts, first)
+    let alts_mark = Vec.len(st.scratch)
+    Vec.push(inout st.scratch, first)
     loop {
         if !match_tok(inout st, tokens, token.TOK_PIPE) {
             break
         }
-        Vec.push(inout alts, parse_pattern_atom(inout st, tokens, sm, inout strings, inout pool, inout diags))
+        let alt_pat = parse_pattern_atom(inout st, tokens, sm, inout strings, inout pool, inout diags)
+        Vec.push(inout st.scratch, alt_pat)
     }
-    let list = ast.add_list(inout pool, Vec.as_slice(alts))
+    let list = flush_scratch(inout st, inout pool, alts_mark)
     let or_sp = source.span_merge(ast.span_of(pool, first), prev_span(st, tokens))
     ast.add(
         inout pool,
@@ -3454,22 +3558,24 @@ fn parse_pattern_atom(
     }
     if match_tok(inout st, tokens, token.TOK_DOT) {
         let v = expect_ident(inout st, tokens, inout diags, "as variant pattern after '.'")
-        var subs = Vec.[u32].new()
+        var list = ast.NodeList.{ start: 0u32, count: 0u32 }
         if match_tok(inout st, tokens, token.TOK_LPAREN) {
             st.group_depth = st.group_depth + 1u32
+            let subs_mark = Vec.len(st.scratch)
             loop {
                 if check(st, tokens, token.TOK_RPAREN) or at_eof(st, tokens) {
                     break
                 }
-                Vec.push(inout subs, parse_pattern(inout st, tokens, sm, inout strings, inout pool, inout diags))
+                let sub_pat = parse_pattern(inout st, tokens, sm, inout strings, inout pool, inout diags)
+                Vec.push(inout st.scratch, sub_pat)
                 if !match_tok(inout st, tokens, token.TOK_COMMA) {
                     break
                 }
             }
             st.group_depth = st.group_depth - 1u32
             let _ = expect_tok(inout st, tokens, inout diags, token.TOK_RPAREN, "closing variant pattern")
+            list = flush_scratch(inout st, inout pool, subs_mark)
         }
-        let list = ast.add_list(inout pool, Vec.as_slice(subs))
         return ast.add(
             inout pool,
             ast.NODE_PATTERN_DOT_VARIANT,
@@ -3484,13 +3590,14 @@ fn parse_pattern_atom(
     }
     if match_tok(inout st, tokens, token.TOK_LPAREN) {
         st.group_depth = st.group_depth + 1u32
-        var subs = Vec.[u32].new()
+        let subs_mark = Vec.len(st.scratch)
         var saw_comma = false
         loop {
             if check(st, tokens, token.TOK_RPAREN) or at_eof(st, tokens) {
                 break
             }
-            Vec.push(inout subs, parse_pattern(inout st, tokens, sm, inout strings, inout pool, inout diags))
+            let sub_pat = parse_pattern(inout st, tokens, sm, inout strings, inout pool, inout diags)
+            Vec.push(inout st.scratch, sub_pat)
             if match_tok(inout st, tokens, token.TOK_COMMA) {
                 saw_comma = true
             } else {
@@ -3499,10 +3606,12 @@ fn parse_pattern_atom(
         }
         st.group_depth = st.group_depth - 1u32
         let _ = expect_tok(inout st, tokens, inout diags, token.TOK_RPAREN, "closing tuple pattern")
-        if (Vec.len(subs) == 1usize) and (!saw_comma) {
-            return subs[0usize]
+        if (Vec.len(st.scratch) == (subs_mark + 1usize)) and (!saw_comma) {
+            let single = st.scratch[subs_mark]
+            truncate_scratch(inout st, subs_mark)
+            return single
         }
-        let list = ast.add_list(inout pool, Vec.as_slice(subs))
+        let list = flush_scratch(inout st, inout pool, subs_mark)
         return ast.add(
             inout pool,
             ast.NODE_PATTERN_TUPLE,
@@ -3520,7 +3629,7 @@ fn parse_pattern_atom(
         if match_tok(inout st, tokens, token.TOK_LBRACE) {
             st.group_depth = st.group_depth + 1u32
             var sf: u32 = 0u32
-            var fields = Vec.[u32].new()
+            let fields_mark = Vec.len(st.scratch)
             loop {
                 if check(st, tokens, token.TOK_RBRACE) or at_eof(st, tokens) {
                     break
@@ -3552,14 +3661,14 @@ fn parse_pattern_atom(
                     0u32,
                     0u32,
                 )
-                Vec.push(inout fields, pf)
+                Vec.push(inout st.scratch, pf)
                 if !match_tok(inout st, tokens, token.TOK_COMMA) {
                     break
                 }
             }
             st.group_depth = st.group_depth - 1u32
             let _ = expect_tok(inout st, tokens, inout diags, token.TOK_RBRACE, "closing struct pattern")
-            let flist = ast.add_list(inout pool, Vec.as_slice(fields))
+            let flist = flush_scratch(inout st, inout pool, fields_mark)
             return ast.add(
                 inout pool,
                 ast.NODE_PATTERN_STRUCT,
@@ -3572,22 +3681,24 @@ fn parse_pattern_atom(
                 0u32,
             )
         }
-        var subs = Vec.[u32].new()
+        var list = ast.NodeList.{ start: 0u32, count: 0u32 }
         if match_tok(inout st, tokens, token.TOK_LPAREN) {
             st.group_depth = st.group_depth + 1u32
+            let subs_mark = Vec.len(st.scratch)
             loop {
                 if check(st, tokens, token.TOK_RPAREN) or at_eof(st, tokens) {
                     break
                 }
-                Vec.push(inout subs, parse_pattern(inout st, tokens, sm, inout strings, inout pool, inout diags))
+                let sub_pat = parse_pattern(inout st, tokens, sm, inout strings, inout pool, inout diags)
+                Vec.push(inout st.scratch, sub_pat)
                 if !match_tok(inout st, tokens, token.TOK_COMMA) {
                     break
                 }
             }
             st.group_depth = st.group_depth - 1u32
             let _ = expect_tok(inout st, tokens, inout diags, token.TOK_RPAREN, "closing path pattern")
+            list = flush_scratch(inout st, inout pool, subs_mark)
         }
-        let list = ast.add_list(inout pool, Vec.as_slice(subs))
         return ast.add(
             inout pool,
             ast.NODE_PATTERN_PATH,
@@ -3613,9 +3724,22 @@ pub fn parse_file(
     inout pool: ast.AstPool,
     inout diags: diag.DiagBag,
 ) -> u32 needs Alloc {
-    var st = ParserState.{ pos: 1u32, group_depth: 0u32 }
+    let tok_count = usize.from(token.count(tokens))
+    let q5 = tok_count / 5usize
+    let r5 = tok_count % 5usize
+    if ast.node_count(pool) == 0u32 {
+        let est_nodes = (q5 * 4usize) + ((r5 * 4usize) / 5usize) + 16usize
+        let est_lists = (q5 * 3usize) + ((r5 * 3usize) / 5usize) + 16usize
+        ast.reserve_additional(inout pool, est_nodes, est_lists)
+    } else {
+        let est_nodes = (q5 * 3usize) + ((r5 * 3usize) / 5usize)
+        let est_lists = (q5 * 2usize) + ((r5 * 2usize) / 5usize)
+        ast.reserve_additional(inout pool, est_nodes, est_lists)
+    }
+
+    var st = parser_state_new()
     let start_span = cur_span(st, tokens)
-    var items = Vec.[u32].new()
+    let items_mark = Vec.len(st.scratch)
 
     var mod_sym: u32 = intern.INVALID_SYM
     if check(st, tokens, token.TOK_KW_MODULE) {
@@ -3632,17 +3756,20 @@ pub fn parse_file(
         if check(st, tokens, token.TOK_KW_IMPORT) or
             check(st, tokens, token.TOK_KW_CIMPORT) or
             check(st, tokens, token.TOK_KW_CPPIMPORT) {
-            Vec.push(inout items, parse_import_decl(inout st, tokens, inout strings, inout pool, inout diags))
+            let imp_node = parse_import_decl(inout st, tokens, inout strings, inout pool, inout diags)
+            Vec.push(inout st.scratch, imp_node)
         } else {
             let before = st.pos
-            Vec.push(inout items, parse_top_decl(inout st, tokens, sm, inout strings, inout pool, inout diags))
+            let decl_node = parse_top_decl(inout st, tokens, sm, inout strings, inout pool, inout diags)
+            Vec.push(inout st.scratch, decl_node)
             if (st.pos == before) and (!at_eof(st, tokens)) {
                 let _ = advance(inout st, tokens)
             }
         }
     }
 
-    let list = ast.add_list(inout pool, Vec.as_slice(items))
+    let list = flush_scratch(inout st, inout pool, items_mark)
+    assert(Vec.len(st.scratch) == 0usize)
     ast.add(
         inout pool,
         ast.NODE_FILE,
@@ -3699,4 +3826,30 @@ test "parser enforces strict operator precedence and anti-prior checks" {
     let t4 = lexer.lex_file(fid4, sm, inout strings, inout diags)
     let _ = parse_file(t4, sm, inout strings, inout pool, inout diags)
     assert(diag.has_code(diags, "E_PRIOR_WHILE_LOOP"))
+}
+
+test "parser reuses scratch stack across nested constructs and recovery" {
+    var sm = source.new()
+    var strings = intern.new()
+    var diags = diag.new()
+    var pool = ast.new()
+
+    let src = "module scratch_test\n@flat pub struct S[T: Plain] { x: (T), y: (T, u32) }\npub fn pipe_and_match(a: u32, b: (u32, u32)) -> u32 {\n    let (v) = (a + b.0)\n    let r = (v + 1u32) |> f(_, 2u32)\n    match r { 0u32 | 1u32 => { r }, _ => v }\n}\n"
+    let fid = source.add_file_str(inout sm, "scratch.stria", src)
+    let toks = lexer.lex_file(fid, sm, inout strings, inout diags)
+    let root = parse_file(toks, sm, inout strings, inout pool, inout diags)
+    assert(!diag.has_errors(diags))
+    assert(root != ast.INVALID_NODE)
+    assert(pool.b[usize.from(root)] == 2u32)
+
+    // Malformed declarations with attributes must leave the scratch stack clean.
+    let bad_fid = source.add_file_str(inout sm, "bad_attr.stria", "module b\n@flat const X: u32 = 1u32\n@flat static_assert(true)\nimpl Foo { @cold let x = 1\n fn ok() {} }\n")
+    let bad_toks = lexer.lex_file(bad_fid, sm, inout strings, inout diags)
+    let bad_root = parse_file(bad_toks, sm, inout strings, inout pool, inout diags)
+    assert(diag.has_errors(diags))
+    assert(bad_root != ast.INVALID_NODE)
+    assert(pool.b[usize.from(bad_root)] == 3u32)
+    let impl_node = pool.lists[usize.from(pool.a[usize.from(bad_root)] + 2u32)]
+    assert(pool.kinds[usize.from(impl_node)] == ast.NODE_IMPL_DECL)
+    assert(pool.b[usize.from(impl_node)] == 1u32)
 }

@@ -3,9 +3,34 @@
 
 #include "Ast.h"
 
+#include <algorithm>
 #include <sstream>
 
 namespace Stria {
+
+namespace {
+
+template<typename T>
+void reservePoolVec(std::vector<T>& v, size_t extra, size_t freshThreshold)
+{
+    if (extra == 0U || extra > v.max_size() - v.size()) {
+        return;
+    }
+    const size_t need = v.size() + extra;
+    if (need <= v.capacity()) {
+        return;
+    }
+    // Fresh pools allocate an exact estimate. Multi-file growth doubles capacity to keep amortized O(1).
+    if (v.size() <= freshThreshold) {
+        v.reserve(need);
+    } else {
+        const size_t cap = v.capacity();
+        const size_t doubled = (cap <= v.max_size() / 2U) ? (cap * 2U) : v.max_size();
+        v.reserve(std::max(need, doubled));
+    }
+}
+
+} // namespace
 
 AstPool::AstPool()
 {
@@ -18,6 +43,23 @@ AstPool::AstPool()
     b.push_back(0);
     c.push_back(0);
     d.push_back(0);
+}
+
+void AstPool::reserveAdditional(size_t extraNodes, size_t extraListItems)
+{
+    if (extraNodes > 0U) {
+        reservePoolVec(kinds, extraNodes, 1U);
+        reservePoolVec(spans, extraNodes, 1U);
+        reservePoolVec(names, extraNodes, 1U);
+        reservePoolVec(flags, extraNodes, 1U);
+        reservePoolVec(a, extraNodes, 1U);
+        reservePoolVec(b, extraNodes, 1U);
+        reservePoolVec(c, extraNodes, 1U);
+        reservePoolVec(d, extraNodes, 1U);
+    }
+    if (extraListItems > 0U) {
+        reservePoolVec(listPool, extraListItems, 0U);
+    }
 }
 
 NodeId AstPool::add(NodeKind kind, Span span, SymId name, uint32_t flagBits, uint32_t fa, uint32_t fb, uint32_t fc,
@@ -35,7 +77,7 @@ NodeId AstPool::add(NodeKind kind, Span span, SymId name, uint32_t flagBits, uin
     return id;
 }
 
-NodeList AstPool::addList(const std::vector<NodeId>& items)
+NodeList AstPool::addList(std::span<const NodeId> items)
 {
     if (items.empty()) {
         return NodeList{0, 0};
@@ -43,6 +85,11 @@ NodeList AstPool::addList(const std::vector<NodeId>& items)
     const auto start = static_cast<uint32_t>(listPool.size());
     listPool.insert(listPool.end(), items.begin(), items.end());
     return NodeList{start, static_cast<uint32_t>(items.size())};
+}
+
+NodeList AstPool::addList(const std::vector<NodeId>& items)
+{
+    return addList(std::span<const NodeId>(items));
 }
 
 uint32_t AstPool::nodeCount() const
@@ -418,7 +465,9 @@ std::string dumpAst(const AstPool& ast, NodeId root, const StringPool& strings)
     return out.str();
 }
 
-NodeId cloneSubtree(AstPool& ast, NodeId root)
+namespace {
+
+NodeId cloneSubtreeImpl(AstPool& ast, NodeId root, std::vector<NodeId>& scratch)
 {
     if (root == kInvalidNode || root >= ast.kinds.size()) {
         return kInvalidNode;
@@ -438,17 +487,18 @@ NodeId cloneSubtree(AstPool& ast, NodeId root)
         if (count == 0) {
             return NodeList{0, 0};
         }
-        std::vector<NodeId> cloned;
-        cloned.reserve(count);
+        const size_t mark = scratch.size();
         for (uint32_t i = 0; i < count; ++i) {
             const uint64_t pos = static_cast<uint64_t>(start) + static_cast<uint64_t>(i);
             if (pos >= ast.listPool.size()) {
                 break;
             }
             const NodeId orig = ast.listPool[static_cast<size_t>(pos)];
-            cloned.push_back(cloneSubtree(ast, orig));
+            scratch.push_back(cloneSubtreeImpl(ast, orig, scratch));
         }
-        return ast.addList(cloned);
+        const NodeList nl = ast.addList(std::span<const NodeId>(scratch.data() + mark, scratch.size() - mark));
+        scratch.resize(mark);
+        return nl;
     };
 
     switch (kind) {
@@ -482,8 +532,8 @@ NodeId cloneSubtree(AstPool& ast, NodeId root)
         const NodeList nl = cloneList(fa, fb);
         fa = nl.start;
         fb = nl.count;
-        fc = cloneSubtree(ast, fc);
-        fd = cloneSubtree(ast, fd);
+        fc = cloneSubtreeImpl(ast, fc, scratch);
+        fd = cloneSubtreeImpl(ast, fd, scratch);
         break;
     }
     case NodeKind::GenParam:
@@ -493,7 +543,7 @@ NodeId cloneSubtree(AstPool& ast, NodeId root)
         const NodeList nl = cloneList(fa, fb);
         fa = nl.start;
         fb = nl.count;
-        fc = cloneSubtree(ast, fc);
+        fc = cloneSubtreeImpl(ast, fc, scratch);
         break;
     }
     case NodeKind::CallExpr:
@@ -506,7 +556,7 @@ NodeId cloneSubtree(AstPool& ast, NodeId root)
         const NodeList nl = cloneList(fa, fb);
         fa = nl.start;
         fb = nl.count;
-        fc = cloneSubtree(ast, fc);
+        fc = cloneSubtreeImpl(ast, fc, scratch);
         break;
     }
     case NodeKind::MatchArm:
@@ -514,9 +564,9 @@ NodeId cloneSubtree(AstPool& ast, NodeId root)
     case NodeKind::ForStmt:
     case NodeKind::WeakStmt:
     case NodeKind::LetStmt: {
-        fa = cloneSubtree(ast, fa);
-        fb = cloneSubtree(ast, fb);
-        fc = cloneSubtree(ast, fc);
+        fa = cloneSubtreeImpl(ast, fa, scratch);
+        fb = cloneSubtreeImpl(ast, fb, scratch);
+        fc = cloneSubtreeImpl(ast, fc, scratch);
         break;
     }
     case NodeKind::VarStmt:
@@ -529,8 +579,8 @@ NodeId cloneSubtree(AstPool& ast, NodeId root)
     case NodeKind::TypeArray:
     case NodeKind::ConstDecl: {
         // BinaryExpr stores TokenKind in c; CatchExpr stores SymIds in c/d; leave fc/fd untouched.
-        fa = cloneSubtree(ast, fa);
-        fb = cloneSubtree(ast, fb);
+        fa = cloneSubtreeImpl(ast, fa, scratch);
+        fb = cloneSubtreeImpl(ast, fb, scratch);
         break;
     }
     case NodeKind::UnaryExpr:
@@ -561,7 +611,7 @@ NodeId cloneSubtree(AstPool& ast, NodeId root)
     case NodeKind::FailsItem:
     case NodeKind::PatternField: {
         // UnaryExpr stores TokenKind in c; leave fc untouched.
-        fa = cloneSubtree(ast, fa);
+        fa = cloneSubtreeImpl(ast, fa, scratch);
         break;
     }
     default:
@@ -571,6 +621,15 @@ NodeId cloneSubtree(AstPool& ast, NodeId root)
     }
 
     return ast.add(kind, span, name, flagBits, fa, fb, fc, fd);
+}
+
+} // namespace
+
+NodeId cloneSubtree(AstPool& ast, NodeId root)
+{
+    std::vector<NodeId> scratch;
+    scratch.reserve(32U);
+    return cloneSubtreeImpl(ast, root, scratch);
 }
 
 } // namespace Stria

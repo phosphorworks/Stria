@@ -190,6 +190,24 @@ pub fn new() -> AstPool needs Alloc {
     }
 }
 
+pub fn reserve_additional(inout pool: AstPool, extra_nodes: usize, extra_list_items: usize) needs Alloc {
+    if extra_nodes > 0usize {
+        Vec.reserve(inout pool.kinds, extra_nodes)
+        Vec.reserve(inout pool.names, extra_nodes)
+        Vec.reserve(inout pool.a, extra_nodes)
+        Vec.reserve(inout pool.b, extra_nodes)
+        Vec.reserve(inout pool.c, extra_nodes)
+        Vec.reserve(inout pool.flags, extra_nodes)
+        Vec.reserve(inout pool.span_file, extra_nodes)
+        Vec.reserve(inout pool.span_off, extra_nodes)
+        Vec.reserve(inout pool.span_len, extra_nodes)
+        Vec.reserve(inout pool.extra, extra_nodes)
+    }
+    if extra_list_items > 0usize {
+        Vec.reserve(inout pool.lists, extra_list_items)
+    }
+}
+
 pub fn add(
     inout pool: AstPool,
     kind: u8,
@@ -216,8 +234,11 @@ pub fn add(
 }
 
 pub fn add_list(inout pool: AstPool, items: view [u32]) -> NodeList needs Alloc {
-    let start = u32.trunc(Vec.len(pool.lists))
     let count = u32.trunc(Slice.len(items))
+    if count == 0u32 {
+        return NodeList.{ start: 0u32, count: 0u32 }
+    }
+    let start = u32.trunc(Vec.len(pool.lists))
     Vec.extend_from_slice(inout pool.lists, items)
     NodeList.{ start: start, count: count }
 }
@@ -241,11 +262,17 @@ pub fn node_count(in pool: AstPool) -> u32 {
 
 const MAX_CLONE_DEPTH: u32 = 512u32
 
-fn clone_node_list_depth(inout pool: AstPool, start: u32, count: u32, depth: u32) -> NodeList needs Alloc {
+fn clone_node_list_depth(
+    inout pool: AstPool,
+    inout scratch: Vec[u32],
+    start: u32,
+    count: u32,
+    depth: u32,
+) -> NodeList needs Alloc {
     if (count == 0u32) or (depth >= MAX_CLONE_DEPTH) {
         return NodeList.{ start: 0u32, count: 0u32 }
     }
-    var cloned = Vec.[u32].with_capacity(usize.from(count))
+    let mark = Vec.len(scratch)
     let total = Vec.len(pool.lists)
     for i in 0u32..count {
         let pos = usize.from(start) + usize.from(i)
@@ -253,12 +280,16 @@ fn clone_node_list_depth(inout pool: AstPool, start: u32, count: u32, depth: u32
             break
         }
         let orig = pool.lists[pos]
-        Vec.push(inout cloned, clone_subtree_depth(inout pool, orig, depth + 1u32))
+        let cloned_child = clone_subtree_depth(inout pool, inout scratch, orig, depth + 1u32)
+        Vec.push(inout scratch, cloned_child)
     }
-    add_list(inout pool, Vec.as_slice(cloned))
+    let end = Vec.len(scratch)
+    let nl = add_list(inout pool, Slice.sub(Vec.as_slice(scratch), mark, end))
+    Vec.resize(inout scratch, mark, 0u32)
+    nl
 }
 
-fn clone_subtree_depth(inout pool: AstPool, root: u32, depth: u32) -> u32 needs Alloc {
+fn clone_subtree_depth(inout pool: AstPool, inout scratch: Vec[u32], root: u32, depth: u32) -> u32 needs Alloc {
     let idx = usize.from(root)
     if (root == INVALID_NODE) or (idx >= Vec.len(pool.kinds)) or (depth >= MAX_CLONE_DEPTH) {
         return INVALID_NODE
@@ -301,29 +332,29 @@ fn clone_subtree_depth(inout pool: AstPool, root: u32, depth: u32) -> u32 needs 
 
     let next_depth = depth + 1u32
     if has_list_ab {
-        let nl = clone_node_list_depth(inout pool, fa, fb, next_depth)
+        let nl = clone_node_list_depth(inout pool, inout scratch, fa, fb, next_depth)
         fa = nl.start
         fb = nl.count
     } else if has_list_ab_cd {
-        let nl = clone_node_list_depth(inout pool, fa, fb, next_depth)
+        let nl = clone_node_list_depth(inout pool, inout scratch, fa, fb, next_depth)
         fa = nl.start
         fb = nl.count
-        fc = clone_subtree_depth(inout pool, fc, next_depth)
-        fd = clone_subtree_depth(inout pool, fd, next_depth)
+        fc = clone_subtree_depth(inout pool, inout scratch, fc, next_depth)
+        fd = clone_subtree_depth(inout pool, inout scratch, fd, next_depth)
     } else if has_list_ab_c {
-        let nl = clone_node_list_depth(inout pool, fa, fb, next_depth)
+        let nl = clone_node_list_depth(inout pool, inout scratch, fa, fb, next_depth)
         fa = nl.start
         fb = nl.count
-        fc = clone_subtree_depth(inout pool, fc, next_depth)
+        fc = clone_subtree_depth(inout pool, inout scratch, fc, next_depth)
     } else if has_abc {
-        fa = clone_subtree_depth(inout pool, fa, next_depth)
-        fb = clone_subtree_depth(inout pool, fb, next_depth)
-        fc = clone_subtree_depth(inout pool, fc, next_depth)
+        fa = clone_subtree_depth(inout pool, inout scratch, fa, next_depth)
+        fb = clone_subtree_depth(inout pool, inout scratch, fb, next_depth)
+        fc = clone_subtree_depth(inout pool, inout scratch, fc, next_depth)
     } else if has_ab {
-        fa = clone_subtree_depth(inout pool, fa, next_depth)
-        fb = clone_subtree_depth(inout pool, fb, next_depth)
+        fa = clone_subtree_depth(inout pool, inout scratch, fa, next_depth)
+        fb = clone_subtree_depth(inout pool, inout scratch, fb, next_depth)
     } else if has_a {
-        fa = clone_subtree_depth(inout pool, fa, next_depth)
+        fa = clone_subtree_depth(inout pool, inout scratch, fa, next_depth)
     }
 
     add(inout pool, kind, sp, name, flag_bits, fa, fb, fc, fd)
@@ -331,7 +362,8 @@ fn clone_subtree_depth(inout pool: AstPool, root: u32, depth: u32) -> u32 needs 
 
 // Clones an AST subtree so each generic function instantiation owns distinct node ids.
 pub fn clone_subtree(inout pool: AstPool, root: u32) -> u32 needs Alloc {
-    clone_subtree_depth(inout pool, root, 0u32)
+    var scratch = Vec.[u32].with_capacity(32usize)
+    clone_subtree_depth(inout pool, inout scratch, root, 0u32)
 }
 
 test "ast pool stores SoA nodes and node lists" {
@@ -358,4 +390,21 @@ test "ast pool stores SoA nodes and node lists" {
     let child_copy = pool.lists[usize.from(pool.a[usize.from(blk_copy)])]
     assert(child_copy != n1)
     assert(pool.names[usize.from(child_copy)] == 7u32)
+
+    reserve_additional(inout pool, 64usize, 32usize)
+    var empty_ids = Vec.[u32].new()
+    let empty_list = add_list(inout pool, Vec.as_slice(empty_ids))
+    assert((empty_list.start == 0u32) and (empty_list.count == 0u32))
+
+    // Nested list clone exercises the reusable scratch stack across recursion levels.
+    var outer_ids = Vec.[u32].new()
+    Vec.push(inout outer_ids, blk)
+    let outer_list = add_list(inout pool, Vec.as_slice(outer_ids))
+    let outer_blk = add(inout pool, NODE_BLOCK, sp, intern.INVALID_SYM, 0u32, outer_list.start, outer_list.count, 0u32, 0u32)
+    let outer_copy = clone_subtree(inout pool, outer_blk)
+    assert(outer_copy != outer_blk)
+    let inner_copy = pool.lists[usize.from(pool.a[usize.from(outer_copy)])]
+    assert((inner_copy != blk) and (pool.kinds[usize.from(inner_copy)] == NODE_BLOCK))
+    let leaf_copy = pool.lists[usize.from(pool.a[usize.from(inner_copy)])]
+    assert((leaf_copy != n1) and (pool.names[usize.from(leaf_copy)] == 7u32))
 }
