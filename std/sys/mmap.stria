@@ -7,6 +7,7 @@ module std/sys/mmap
 
 import std/os/linux as linux
 
+pub const PAGE_SIZE: usize = 4096usize
 pub const PROT_NONE: i32 = linux.PROT_NONE
 pub const PROT_READ: i32 = linux.PROT_READ
 pub const PROT_WRITE: i32 = linux.PROT_WRITE
@@ -16,6 +17,16 @@ pub const MAP_PRIVATE: i32 = linux.MAP_PRIVATE
 pub const MAP_ANONYMOUS: i32 = linux.MAP_ANONYMOUS
 pub const MFD_CLOEXEC: u32 = linux.MFD_CLOEXEC
 pub const MFD_ALLOW_SEALING: u32 = linux.MFD_ALLOW_SEALING
+pub const MADV_NORMAL: i32 = linux.MADV_NORMAL
+pub const MADV_RANDOM: i32 = linux.MADV_RANDOM
+pub const MADV_SEQUENTIAL: i32 = linux.MADV_SEQUENTIAL
+pub const MADV_WILLNEED: i32 = linux.MADV_WILLNEED
+pub const MADV_DONTNEED: i32 = linux.MADV_DONTNEED
+pub const MADV_FREE: i32 = linux.MADV_FREE
+
+const PAGE_MASK: usize = 4095usize
+const MAX_USIZE: usize = 0xFFFF_FFFF_FFFF_FFFFusize
+const MAX_U64: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
 
 // Handle to an anonymous Linux memfd file descriptor.
 @flat
@@ -35,6 +46,21 @@ pub struct Mapping {
 @flat
 struct OneByteBuf {
     bytes: [u8; 1],
+}
+
+@flat @align(4)
+struct U32Buf {
+    bytes: [u8; 4],
+}
+
+@flat @align(8)
+struct U64Buf {
+    bytes: [u8; 8],
+}
+
+@flat @align(8)
+struct PageCopyBuf {
+    bytes: [u8; 4096],
 }
 
 @flat
@@ -101,6 +127,11 @@ impl MemFd {
 }
 
 impl Mapping {
+    // Returns an inactive empty Mapping handle.
+    pub fn empty() -> Mapping {
+        Mapping.{ addr: 0u64, len: 0usize, prot: PROT_NONE }
+    }
+
     // Maps len anonymous private bytes with protection mask prot.
     pub fn map_anonymous(len: usize, prot: i32) -> Mapping fails i32 {
         if len == 0usize {
@@ -176,6 +207,173 @@ impl Mapping {
         }
         let nr = Sys.raw_copy_from(inout dst, m.addr +% u64.from(off), n)
         assert(nr == n)
+    }
+
+    // Reads a little-endian u32 at bounds-checked offset off in mapping m.
+    pub fn read_u32(in m: Mapping, off: usize) -> u32 {
+        assert((m.addr != 0u64) and (off <= m.len) and (4usize <= (m.len - off)) and ((m.prot & PROT_READ) != 0))
+        var b = U32Buf.{ ..zeroed }
+        var bm = Slice.as_mut(inout b.bytes)
+        let nr = Sys.raw_copy_from(inout bm, m.addr +% u64.from(off), 4usize)
+        assert(nr == 4usize)
+        u32.from(b.bytes[0usize]) |
+        (u32.from(b.bytes[1usize]) << 8u32) |
+        (u32.from(b.bytes[2usize]) << 16u32) |
+        (u32.from(b.bytes[3usize]) << 24u32)
+    }
+
+    // Writes a little-endian u32 v at bounds-checked offset off in mapping m.
+    pub fn write_u32(inout m: Mapping, off: usize, v: u32) {
+        assert((m.addr != 0u64) and (off <= m.len) and (4usize <= (m.len - off)) and ((m.prot & PROT_WRITE) != 0))
+        var b = U32Buf.{ ..zeroed }
+        b.bytes[0usize] = u8.trunc(v & 0xFFu32)
+        b.bytes[1usize] = u8.trunc((v >> 8u32) & 0xFFu32)
+        b.bytes[2usize] = u8.trunc((v >> 16u32) & 0xFFu32)
+        b.bytes[3usize] = u8.trunc((v >> 24u32) & 0xFFu32)
+        let nw = Sys.raw_copy_to(m.addr +% u64.from(off), Slice.as_view(b.bytes), 4usize)
+        assert(nw == 4usize)
+    }
+
+    // Reads a little-endian u64 at bounds-checked offset off in mapping m.
+    pub fn read_u64(in m: Mapping, off: usize) -> u64 {
+        assert((m.addr != 0u64) and (off <= m.len) and (8usize <= (m.len - off)) and ((m.prot & PROT_READ) != 0))
+        var b = U64Buf.{ ..zeroed }
+        var bm = Slice.as_mut(inout b.bytes)
+        let nr = Sys.raw_copy_from(inout bm, m.addr +% u64.from(off), 8usize)
+        assert(nr == 8usize)
+        var acc: u64 = 0u64
+        for i in 0usize..8usize {
+            acc = acc | (u64.from(b.bytes[i]) << u64.from(i * 8usize))
+        }
+        acc
+    }
+
+    // Writes a little-endian u64 v at bounds-checked offset off in mapping m.
+    pub fn write_u64(inout m: Mapping, off: usize, v: u64) {
+        assert((m.addr != 0u64) and (off <= m.len) and (8usize <= (m.len - off)) and ((m.prot & PROT_WRITE) != 0))
+        var b = U64Buf.{ ..zeroed }
+        for i in 0usize..8usize {
+            b.bytes[i] = u8.trunc((v >> u64.from(i * 8usize)) & 0xFFu64)
+        }
+        let nw = Sys.raw_copy_to(m.addr +% u64.from(off), Slice.as_view(b.bytes), 8usize)
+        assert(nw == 8usize)
+    }
+
+    // Copies len bytes from src at src_off into dst at dst_off with overlap safety.
+    pub fn copy_between(inout dst: Mapping, dst_off: usize, in src: Mapping, src_off: usize, len: usize) {
+        assert((dst.addr != 0u64) and (src.addr != 0u64))
+        assert((dst_off <= dst.len) and (len <= (dst.len - dst_off)) and ((dst.prot & PROT_WRITE) != 0))
+        assert((src_off <= src.len) and (len <= (src.len - src_off)) and ((src.prot & PROT_READ) != 0))
+        if len == 0usize {
+            return
+        }
+        assert(u64.from(dst_off) <= (MAX_U64 - dst.addr))
+        assert(u64.from(src_off) <= (MAX_U64 - src.addr))
+        let dst_start = dst.addr + u64.from(dst_off)
+        let src_start = src.addr + u64.from(src_off)
+        let len_u64 = u64.from(len)
+        assert(len_u64 <= (MAX_U64 - dst_start))
+        assert(len_u64 <= (MAX_U64 - src_start))
+        if dst_start == src_start {
+            return
+        }
+        var scratch = PageCopyBuf.{ ..zeroed }
+        let overlap_fwd = (dst_start > src_start) and (dst_start < (src_start + len_u64))
+        if overlap_fwd {
+            var rem: usize = len
+            loop {
+                if rem == 0usize {
+                    break
+                }
+                let step = if rem > PAGE_SIZE { PAGE_SIZE } else { rem }
+                let chunk_off = rem - step
+                var sm = Slice.sub(Slice.as_mut(inout scratch.bytes), 0usize, step)
+                let nr = Sys.raw_copy_from(inout sm, src_start + u64.from(chunk_off), step)
+                assert(nr == step)
+                let nw = Sys.raw_copy_to(
+                    dst_start + u64.from(chunk_off),
+                    Slice.sub(Slice.as_view(scratch.bytes), 0usize, step),
+                    step,
+                )
+                assert(nw == step)
+                rem = chunk_off
+            }
+            return
+        }
+        var done: usize = 0usize
+        loop {
+            if done >= len {
+                break
+            }
+            let rem = len - done
+            let step = if rem > PAGE_SIZE { PAGE_SIZE } else { rem }
+            var sm = Slice.sub(Slice.as_mut(inout scratch.bytes), 0usize, step)
+            let nr = Sys.raw_copy_from(inout sm, src_start + u64.from(done), step)
+            assert(nr == step)
+            let nw = Sys.raw_copy_to(
+                dst_start + u64.from(done),
+                Slice.sub(Slice.as_view(scratch.bytes), 0usize, step),
+                step,
+            )
+            assert(nw == step)
+            done = done + step
+        }
+    }
+
+    // Advises the kernel on whole 4096-byte pages strictly inside [offset, offset + len).
+    // Excludes partial boundary pages so live data outside the range stays intact.
+    pub fn advise(in m: Mapping, offset: usize, len: usize, advice: i32) -> i64 {
+        if (m.addr == 0u64) or (m.len == 0usize) or ((m.addr & u64.from(PAGE_MASK)) != 0u64) {
+            return -i64.from(linux.EINVAL)
+        }
+        if (offset > m.len) or (len > (m.len - offset)) {
+            return -i64.from(linux.EINVAL)
+        }
+        if len == 0usize {
+            return 0i64
+        }
+        let end = offset + len
+        if offset > (MAX_USIZE - PAGE_MASK) {
+            return 0i64
+        }
+        let aligned_start = (offset + PAGE_MASK) & ~PAGE_MASK
+        let aligned_end = end & ~PAGE_MASK
+        if aligned_start >= aligned_end {
+            return 0i64
+        }
+        if u64.from(aligned_start) > (MAX_U64 - m.addr) {
+            return -i64.from(linux.EINVAL)
+        }
+        let start_addr = usize.trunc(m.addr +% u64.from(aligned_start))
+        linux.madvise(start_addr, aligned_end - aligned_start, advice)
+    }
+
+    // Releases whole 4096-byte pages strictly inside [offset, offset + len) via MADV_DONTNEED.
+    pub fn dontneed_range(in m: Mapping, offset: usize, len: usize) -> i64 {
+        Mapping.advise(in m, offset, len, MADV_DONTNEED)
+    }
+
+    // Releases unused tail pages beyond keep_bytes (rounded up to 4096 bytes) via MADV_DONTNEED.
+    // Returns 0 when nothing beyond the live prefix needs trimming.
+    pub fn trim_tail(in m: Mapping, keep_bytes: usize) -> i64 {
+        if (m.addr == 0u64) or (m.len == 0usize) or ((m.addr & u64.from(PAGE_MASK)) != 0u64) {
+            return -i64.from(linux.EINVAL)
+        }
+        if keep_bytes >= m.len {
+            return 0i64
+        }
+        if keep_bytes > (MAX_USIZE - PAGE_MASK) {
+            return 0i64
+        }
+        let aligned_keep = (keep_bytes + PAGE_MASK) & ~PAGE_MASK
+        if aligned_keep >= m.len {
+            return 0i64
+        }
+        if u64.from(aligned_keep) > (MAX_U64 - m.addr) {
+            return -i64.from(linux.EINVAL)
+        }
+        let trim_addr = usize.trunc(m.addr +% u64.from(aligned_keep))
+        linux.madvise(trim_addr, m.len - aligned_keep, MADV_DONTNEED)
     }
 
     // Unmaps mapping m and clears its address, length, and protection mask.
@@ -351,4 +549,88 @@ test "memfd shared mapping anonymous mapping protect and error checks work" {
     Mapping.copy_out(in am, 128usize, inout anon_s)
     assert(Slice.sub(Slice.as_view(anon_out.bytes), 0usize, 9usize) == "anon-data")
     assert(Mapping.unmap(inout am) == 0)
+}
+
+test "mapping advise dontneed_range trim_tail and typed accessors enforce bounds" {
+    let empty = Mapping.empty()
+    assert(Mapping.advise(in empty, 0usize, 4096usize, MADV_DONTNEED) == -i64.from(linux.EINVAL))
+    assert(Mapping.trim_tail(in empty, 0usize) == -i64.from(linux.EINVAL))
+
+    // Map 2 MiB anonymous private pages and touch every page.
+    let total: usize = 2usize * 1024usize * 1024usize
+    var big = Mapping.map_anonymous(total, PROT_READ | PROT_WRITE) catch |_| {
+        assert(false)
+        Mapping.empty()
+    }
+    var off: usize = 0usize
+    loop {
+        if off >= total {
+            break
+        }
+        Mapping.write_byte(inout big, off, 0xA5u8)
+        Mapping.write_u64(inout big, off + 8usize, 0x1122_3344_5566_7788u64 +% u64.from(off))
+        off = off + PAGE_SIZE
+    }
+
+    // Bounds and overflow validation on advise.
+    assert(Mapping.advise(in big, total + 1usize, 0usize, MADV_DONTNEED) == -i64.from(linux.EINVAL))
+    assert(Mapping.advise(in big, 4096usize, total, MADV_DONTNEED) == -i64.from(linux.EINVAL))
+    assert(Mapping.advise(in big, MAX_USIZE, 16usize, MADV_DONTNEED) == -i64.from(linux.EINVAL))
+    assert(Mapping.advise(in big, 0usize, 0usize, MADV_DONTNEED) == 0i64)
+
+    // Partial-page range [1, 8191) rounds inward to [4096, 4096) and preserves both pages.
+    assert(Mapping.dontneed_range(in big, 1usize, 8190usize) == 0i64)
+    assert(Mapping.read_byte(in big, 0usize) == 0xA5u8)
+    assert(Mapping.read_byte(in big, 4096usize) == 0xA5u8)
+
+    // Range [1, 12286) rounds inward to [4096, 8192), zeroing page 1 while keeping pages 0 and 2.
+    assert(Mapping.dontneed_range(in big, 1usize, 12285usize) == 0i64)
+    assert(Mapping.read_byte(in big, 0usize) == 0xA5u8)
+    assert(Mapping.read_byte(in big, 4096usize) == 0u8)
+    assert(Mapping.read_u64(in big, 4096usize + 8usize) == 0u64)
+    assert(Mapping.read_byte(in big, 8192usize) == 0xA5u8)
+
+    // Re-dirty page 1, then trim_tail keeping 5000 bytes (rounds up to 8192 bytes).
+    Mapping.write_byte(inout big, 4096usize, 0x5Cu8)
+    Mapping.write_u32(inout big, 4100usize, 0xDEAD_BEEFu32)
+    assert(Mapping.trim_tail(in big, total) == 0i64)
+    assert(Mapping.trim_tail(in big, total + 4096usize) == 0i64)
+    assert(Mapping.trim_tail(in big, 5000usize) == 0i64)
+
+    // First two pages survive intact, and all tail pages read back as zero.
+    assert(Mapping.read_byte(in big, 0usize) == 0xA5u8)
+    assert(Mapping.read_u64(in big, 8usize) == 0x1122_3344_5566_7788u64)
+    assert(Mapping.read_byte(in big, 4096usize) == 0x5Cu8)
+    assert(Mapping.read_u32(in big, 4100usize) == 0xDEAD_BEEFu32)
+
+    var tail_off: usize = 8192usize
+    loop {
+        if tail_off >= total {
+            break
+        }
+        assert(Mapping.read_byte(in big, tail_off) == 0u8)
+        assert(Mapping.read_u64(in big, tail_off + 8usize) == 0u64)
+        tail_off = tail_off + PAGE_SIZE
+    }
+
+    // Verify copy_between across two mappings and with overlapping ranges.
+    var dst = Mapping.map_anonymous(12288usize, PROT_READ | PROT_WRITE) catch |_| {
+        assert(false)
+        Mapping.empty()
+    }
+    Mapping.copy_between(inout dst, 0usize, in big, 0usize, 8192usize)
+    assert(Mapping.read_byte(in dst, 0usize) == 0xA5u8)
+    assert(Mapping.read_u64(in dst, 8usize) == 0x1122_3344_5566_7788u64)
+    assert(Mapping.read_byte(in dst, 4096usize) == 0x5Cu8)
+    assert(Mapping.read_u32(in dst, 4100usize) == 0xDEAD_BEEFu32)
+
+    let dst_alias = dst
+    Mapping.copy_between(inout dst, 2048usize, in dst_alias, 0usize, 8192usize)
+    assert(Mapping.read_byte(in dst, 2048usize) == 0xA5u8)
+    assert(Mapping.read_u64(in dst, 2056usize) == 0x1122_3344_5566_7788u64)
+    assert(Mapping.read_byte(in dst, 6144usize) == 0x5Cu8)
+    assert(Mapping.read_u32(in dst, 6148usize) == 0xDEAD_BEEFu32)
+
+    assert(Mapping.unmap(inout dst) == 0)
+    assert(Mapping.unmap(inout big) == 0)
 }
