@@ -3,6 +3,7 @@
 
 #include "Formatter.h"
 #include "Linter.h"
+#include "Lockfile.h"
 #include "TestHelpers.h"
 
 #include <gtest/gtest.h>
@@ -831,4 +832,158 @@ TEST(CliWorkflowTest, XdgFallbackNewEdgeCasesAndTestCliValidation)
     EXPECT_NE(StriaTest::runCommand({STRIA_BIN_PATH, "test", "--seeds", "0", slashDir.string()}).exitCode, 0);
     EXPECT_NE(StriaTest::runCommand({STRIA_BIN_PATH, "test", "--replay", "", slashDir.string()}).exitCode, 0);
     EXPECT_NE(StriaTest::runCommand({STRIA_BIN_PATH, "test", "--replay=", slashDir.string()}).exitCode, 0);
+}
+
+TEST(CliWorkflowTest, WorkspaceSharedLockAndOfflineCheck)
+{
+    using namespace CliWorkflowDetail;
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
+
+    const auto root = StriaTest::makeUniqueTempDir("stria_cli_ws");
+    ASSERT_FALSE(root.empty());
+    const StriaTest::TempDirGuard guard(root);
+
+    const auto cacheDir = guard.path() / "cache";
+    const ScopedSetEnv setCache("STRIA_CACHE_DIR", cacheDir.string());
+
+    const auto extDir = guard.path() / "ext_helper";
+    ASSERT_TRUE(StriaTest::writeTextFile(extDir / "stria.toml", R"([package]
+name = "ext_helper"
+version = "0.1.0"
+edition = "2026"
+)"));
+    ASSERT_TRUE(StriaTest::writeTextFile(extDir / "src" / "lib.stria", R"(module ext_helper
+
+pub fn triple(x: i32) -> i32 {
+    x * 3
+}
+)"));
+
+    const auto wsDir = guard.path() / "ws";
+    ASSERT_TRUE(StriaTest::writeTextFile(wsDir / "stria.toml", R"([workspace]
+members = ["crates/liba", "crates/appb"]
+)"));
+
+    const auto libaDir = wsDir / "crates" / "liba";
+    ASSERT_TRUE(StriaTest::writeTextFile(libaDir / "stria.toml", R"([package]
+name = "liba"
+version = "0.1.0"
+edition = "2026"
+
+[dependencies]
+ext_helper = { path = "../../../ext_helper" }
+)"));
+    ASSERT_TRUE(StriaTest::writeTextFile(libaDir / "src" / "lib.stria", R"(module liba
+
+import ext_helper
+
+pub fn compute(x: i32) -> i32 {
+    ext_helper.triple(x) + 1
+}
+)"));
+
+    const auto appbDir = wsDir / "crates" / "appb";
+    ASSERT_TRUE(StriaTest::writeTextFile(appbDir / "stria.toml", R"([package]
+name = "appb"
+version = "0.1.0"
+edition = "2026"
+entry = "src/main.stria"
+
+[dependencies]
+liba = { path = "../liba" }
+ext_helper = { path = "../../../ext_helper" }
+)"));
+    ASSERT_TRUE(StriaTest::writeTextFile(appbDir / "src" / "main.stria", R"(module main
+
+import liba
+
+fn main() -> i32 {
+    io.println(liba.compute(6))
+    0
+}
+)"));
+
+    const auto lockRes = StriaTest::runCommand({STRIA_BIN_PATH, "lock", wsDir.string()});
+    ASSERT_EQ(lockRes.exitCode, 0) << lockRes.stderrText;
+    EXPECT_TRUE(std::filesystem::exists(wsDir / "stria.lock"));
+    EXPECT_FALSE(std::filesystem::exists(libaDir / "stria.lock"));
+    EXPECT_FALSE(std::filesystem::exists(appbDir / "stria.lock"));
+
+    EXPECT_EQ(StriaTest::runCommand({STRIA_BIN_PATH, "lock", "--offline", wsDir.string()}).exitCode, 0);
+    EXPECT_EQ(StriaTest::runCommand({STRIA_BIN_PATH, "lock", "--offline", appbDir.string()}).exitCode, 0);
+    EXPECT_EQ(StriaTest::runCommand({STRIA_BIN_PATH, "check", "--offline", wsDir.string()}).exitCode, 0);
+    EXPECT_EQ(StriaTest::runCommand({STRIA_BIN_PATH, "check", "--offline", appbDir.string()}).exitCode, 0);
+
+    // Tampering with a shared dependency causes `--offline` check to fail with E_LOCK_DIGEST_MISMATCH.
+    ASSERT_TRUE(StriaTest::writeTextFile(extDir / "src" / "lib.stria", R"(module ext_helper
+
+pub fn triple(x: i32) -> i32 {
+    x * 9
+}
+)"));
+    const auto tamperCheck = StriaTest::runCommand({STRIA_BIN_PATH, "check", "--offline", appbDir.string()});
+    EXPECT_NE(tamperCheck.exitCode, 0);
+    EXPECT_NE(tamperCheck.stderrText.find("E_LOCK_DIGEST_MISMATCH"), std::string::npos) << tamperCheck.stderrText;
+
+    // Workspace member traversal outside workspace root is rejected.
+    const auto badWs = guard.path() / "bad_ws";
+    ASSERT_TRUE(StriaTest::writeTextFile(badWs / "stria.toml", R"([workspace]
+members = ["../ext_helper"]
+)"));
+    EXPECT_NE(StriaTest::runCommand({STRIA_BIN_PATH, "lock", badWs.string()}).exitCode, 0);
+
+    // Empty virtual workspace fails cleanly with "workspace has no members".
+    const auto emptyWs = guard.path() / "empty_ws";
+    ASSERT_TRUE(StriaTest::writeTextFile(emptyWs / "stria.toml", "[workspace]\nmembers = []\n"));
+    const auto emptyCheck = StriaTest::runCommand({STRIA_BIN_PATH, "check", emptyWs.string()});
+    EXPECT_NE(emptyCheck.exitCode, 0);
+    EXPECT_NE(emptyCheck.stderrText.find("workspace has no members"), std::string::npos) << emptyCheck.stderrText;
+
+    // Cache lookup must reject a locked digest when `stria.toml` specifies a different git `rev` source.
+    const auto staleProj = guard.path() / "stale_cache_proj";
+    const auto dummyPkg = guard.path() / "dummy_cached";
+    ASSERT_TRUE(StriaTest::writeTextFile(dummyPkg / "stria.toml", "[package]\nname = \"gdep\"\nversion = \"0.1.0\"\n"));
+    ASSERT_TRUE(StriaTest::writeTextFile(dummyPkg / "src" / "lib.stria", "module gdep\npub fn x() -> i32 { 1 }\n"));
+    const auto dig = Stria::computeDependencyDigest(dummyPkg);
+    ASSERT_TRUE(dig.has_value());
+    ASSERT_TRUE(dig->starts_with("sha256:"));
+    const std::string digHex = dig->substr(7U);
+    const auto cachedDir = cacheDir / "pkg" / digHex;
+    ASSERT_TRUE(
+        StriaTest::writeTextFile(cachedDir / "stria.toml", "[package]\nname = \"gdep\"\nversion = \"0.1.0\"\n"));
+    ASSERT_TRUE(StriaTest::writeTextFile(cachedDir / "src" / "lib.stria", "module gdep\npub fn x() -> i32 { 1 }\n"));
+
+    const std::string oldRev = "1111111111111111111111111111111111111111";
+    const std::string newRev = "2222222222222222222222222222222222222222";
+    ASSERT_TRUE(StriaTest::writeTextFile(
+        staleProj / "stria.toml",
+        "[package]\nname = \"stale_proj\"\nversion = \"0.1.0\"\n[dependencies]\ngdep = { git = "
+        "\"https://example.invalid/gdep.git\", rev = \""
+            + newRev + "\" }\n"));
+    ASSERT_TRUE(StriaTest::writeTextFile(staleProj / "src" / "main.stria",
+                                         "module main\nimport gdep\nfn main() -> i32 { gdep.x() - 1 }\n"));
+    ASSERT_TRUE(StriaTest::writeTextFile(
+        staleProj / "stria.lock",
+        "version = 1\n\n[[package]]\nname = \"gdep\"\nsource = \"git+https://example.invalid/gdep.git#" + oldRev
+            + "\"\ndigest = \"" + *dig + "\"\n"));
+
+    // Must fail even without `--offline` (cached dir belongs to oldRev, not newRev) and with `--offline`.
+    EXPECT_NE(StriaTest::runCommand({STRIA_BIN_PATH, "check", staleProj.string()}).exitCode, 0);
+    EXPECT_NE(StriaTest::runCommand({STRIA_BIN_PATH, "check", "--offline", staleProj.string()}).exitCode, 0);
+
+    // Bootstrap parser must accept quoted dotted dependency keys written by `stria pkg add`.
+    const auto dottedDepDir = guard.path() / "dotted_dep";
+    ASSERT_TRUE(
+        StriaTest::writeTextFile(dottedDepDir / "stria.toml", "[package]\nname = \"foo.bar\"\nversion = \"0.1.0\"\n"));
+    ASSERT_TRUE(
+        StriaTest::writeTextFile(dottedDepDir / "src" / "lib.stria", "module foo_bar\npub fn n() -> i32 { 7 }\n"));
+    const auto dottedProj = guard.path() / "dotted_proj";
+    ASSERT_TRUE(StriaTest::writeTextFile(dottedProj / "stria.toml",
+                                         "[package]\nname = \"dotted_proj\"\nversion = \"0.1.0\"\n\n"
+                                         "[dependencies]\n\"foo.bar\" = { path = \"../dotted_dep\" }\n"));
+    ASSERT_TRUE(StriaTest::writeTextFile(dottedProj / "src" / "main.stria", "module main\nfn main() -> i32 { 0 }\n"));
+    const auto dottedLock = StriaTest::runCommand({STRIA_BIN_PATH, "lock", dottedProj.string()});
+    ASSERT_EQ(dottedLock.exitCode, 0) << dottedLock.stderrText;
+    EXPECT_NE(readText(dottedProj / "stria.lock").find("name = \"foo.bar\""), std::string::npos);
+    EXPECT_EQ(StriaTest::runCommand({STRIA_BIN_PATH, "check", "--offline", dottedProj.string()}).exitCode, 0);
 }

@@ -7,12 +7,25 @@ import ast
 import diag
 import intern
 import lexer
+import lockfile
 import manifest
 import parser
 import source
 import sys/os as os
 
 pub const INVALID_MOD: u32 = 4294967295u32
+
+pub struct LoadOptions {
+    offline: bool,
+    overrides: Vec[lockfile.DepOverride],
+}
+
+pub fn default_load_options() -> LoadOptions needs Alloc {
+    LoadOptions.{
+        offline: false,
+        overrides: Vec.[lockfile.DepOverride].new(),
+    }
+}
 
 @flat
 pub struct ModuleImport {
@@ -176,6 +189,10 @@ struct LoaderState {
     entry_base_dir: String,
     std_dir: String,
     overlay_paths: Vec[String],
+    offline: bool,
+    overrides: Vec[lockfile.DepOverride],
+    dep_manifest_dirs: Vec[String],
+    dep_manifests: Vec[manifest.Manifest],
     loaded_keys: Vec[String],
     loaded_ids: Vec[u32],
     loaded_declared: Vec[String],
@@ -212,25 +229,148 @@ struct ResolvedImport {
     path: String,
     is_std: bool,
     src_root: String,
+    pkg_root: String,
     dep_alias: String,
 }
 
+fn find_cached_dep_manifest(in st: LoaderState, dep_root: Str) -> Option[usize] {
+    for i in 0usize..Vec.len(st.dep_manifest_dirs) {
+        if String.as_str(st.dep_manifest_dirs[i]) == dep_root {
+            return Option.[usize].Some(i)
+        }
+    }
+    Option.[usize].None
+}
+
+fn ensure_dep_manifest_cached(
+    inout st: LoaderState,
+    in root_manifest: manifest.Manifest,
+    dep_root: Str,
+    inout diags: diag.DiagBag,
+) -> Option[usize] needs Alloc {
+    let canon = os.canonicalize(dep_root)
+    let canon_s = String.as_str(canon)
+    match find_cached_dep_manifest(st, canon_s) {
+        .Some(idx) => { return Option.[usize].Some(idx) }
+        .None => {}
+    }
+    let mf_path = manifest.path_join(canon_s, "stria.toml")
+    if !os.file_exists(String.as_str(mf_path)) {
+        return Option.[usize].None
+    }
+    var m = manifest.load_manifest(String.as_str(mf_path), inout diags)
+    if !m.valid {
+        return Option.[usize].None
+    }
+    if !lockfile.resolve_dep_manifest_with_root(inout m, root_manifest, st.overrides, st.offline, inout diags) {
+        return Option.[usize].None
+    }
+    let idx = Vec.len(st.dep_manifests)
+    Vec.push(inout st.dep_manifest_dirs, move canon)
+    Vec.push(inout st.dep_manifests, move m)
+    Option.[usize].Some(idx)
+}
+
+fn try_resolve_dep_in_list(
+    inout st: LoaderState,
+    in root_manifest: manifest.Manifest,
+    in path_deps: Vec[manifest.PathDep],
+    first_seg: Str,
+    has_rest: bool,
+    rest: Str,
+    inout diags: diag.DiagBag,
+) -> ResolvedImport needs Alloc {
+    let dep_n = Vec.len(path_deps)
+    for di in 0usize..dep_n {
+        if String.as_str(path_deps[di].alias) == first_seg {
+            let dep_root = String.as_str(path_deps[di].path)
+            var dep_src = String.new()
+            match ensure_dep_manifest_cached(inout st, root_manifest, dep_root, inout diags) {
+                .Some(didx) => {
+                    dep_src = manifest.path_join(
+                        String.as_str(st.dep_manifests[didx].root_dir),
+                        String.as_str(st.dep_manifests[didx].src_dir),
+                    )
+                }
+                .None => {
+                    let dep_src_cand = manifest.path_join(dep_root, "src")
+                    if os.is_dir(String.as_str(dep_src_cand)) {
+                        dep_src = move dep_src_cand
+                    } else {
+                        dep_src = String.from_str(dep_root)
+                    }
+                }
+            }
+            if !has_rest {
+                let c1 = manifest.path_join(String.as_str(dep_src), "lib.stria")
+                if file_available_in(st.overlay_paths, String.as_str(c1)) {
+                    return ResolvedImport.{
+                        found: true,
+                        path: manifest.path_normalize(String.as_str(c1)),
+                        is_std: false,
+                        src_root: move dep_src,
+                        pkg_root: String.from_str(dep_root),
+                        dep_alias: String.from_str(first_seg),
+                    }
+                }
+                var f2 = String.from_str(first_seg)
+                String.push_str(inout f2, ".stria")
+                let c2 = manifest.path_join(String.as_str(dep_src), String.as_str(f2))
+                if file_available_in(st.overlay_paths, String.as_str(c2)) {
+                    return ResolvedImport.{
+                        found: true,
+                        path: manifest.path_normalize(String.as_str(c2)),
+                        is_std: false,
+                        src_root: move dep_src,
+                        pkg_root: String.from_str(dep_root),
+                        dep_alias: String.from_str(first_seg),
+                    }
+                }
+            } else {
+                var rf = String.from_str(rest)
+                String.push_str(inout rf, ".stria")
+                let c1 = manifest.path_join(String.as_str(dep_src), String.as_str(rf))
+                if file_available_in(st.overlay_paths, String.as_str(c1)) {
+                    return ResolvedImport.{
+                        found: true,
+                        path: manifest.path_normalize(String.as_str(c1)),
+                        is_std: false,
+                        src_root: move dep_src,
+                        pkg_root: String.from_str(dep_root),
+                        dep_alias: String.from_str(first_seg),
+                    }
+                }
+            }
+        }
+    }
+    ResolvedImport.{
+        found: false,
+        path: String.new(),
+        is_std: false,
+        src_root: String.new(),
+        pkg_root: String.new(),
+        dep_alias: String.new(),
+    }
+}
+
 fn resolve_import_file(
-    in st: LoaderState,
+    inout st: LoaderState,
     in prog: Program,
     mod_path: Str,
     importer_dir: Str,
     owner_src_root: Str,
+    owner_pkg_root: Str,
     owner_dep_alias: Str,
+    inout diags: diag.DiagBag,
 ) -> ResolvedImport needs Alloc {
     if !is_valid_module_path(mod_path) {
-        return ResolvedImport.{ found: false, path: String.new(), is_std: false, src_root: String.new(), dep_alias: String.new() }
+        return ResolvedImport.{ found: false, path: String.new(), is_std: false, src_root: String.new(), pkg_root: String.new(), dep_alias: String.new() }
     }
     var rel_stria = String.from_str(mod_path)
     String.push_str(inout rel_stria, ".stria")
 
     if prog.has_manifest {
-        // Check path dependencies from [dependencies].
+        // Check dependencies from owning package's [dependencies] (or root manifest).
         var slash_idx: usize = Slice.len(mod_path)
         for i in 0usize..Slice.len(mod_path) {
             if mod_path[i] == '/' {
@@ -246,53 +386,34 @@ fn resolve_import_file(
             ""
         }
 
-        let dep_n = Vec.len(prog.manifest_data.path_deps)
-        for di in 0usize..dep_n {
-            if String.as_str(prog.manifest_data.path_deps[di].alias) == first_seg {
-                let dep_root = String.as_str(prog.manifest_data.path_deps[di].path)
-                let dep_src_cand = manifest.path_join(dep_root, "src")
-                let dep_src = if os.is_dir(String.as_str(dep_src_cand)) {
-                    move dep_src_cand
-                } else {
-                    String.from_str(dep_root)
-                }
-                if !has_rest {
-                    let c1 = manifest.path_join(String.as_str(dep_src), "lib.stria")
-                    if file_available_in(st.overlay_paths, String.as_str(c1)) {
-                        return ResolvedImport.{
-                            found: true,
-                            path: manifest.path_normalize(String.as_str(c1)),
-                            is_std: false,
-                            src_root: move dep_src,
-                            dep_alias: String.from_str(first_seg),
-                        }
+        let canon_owner = if Slice.len(owner_pkg_root) > 0usize { os.canonicalize(owner_pkg_root) } else { String.new() }
+        let canon_root = os.canonicalize(String.as_str(prog.manifest_data.root_dir))
+        if (Slice.len(owner_pkg_root) > 0usize) and (String.as_str(canon_owner) != String.as_str(canon_root)) {
+            match ensure_dep_manifest_cached(inout st, prog.manifest_data, owner_pkg_root, inout diags) {
+                .Some(midx) => {
+                    // Snapshot owning dependency's path_deps before passing `inout st`.
+                    let dep_count = Vec.len(st.dep_manifests[midx].path_deps)
+                    var sub_deps = Vec.[manifest.PathDep].with_capacity(dep_count)
+                    for sdi in 0usize..dep_count {
+                        Vec.push(
+                            inout sub_deps,
+                            manifest.PathDep.{
+                                alias: String.from_str(String.as_str(st.dep_manifests[midx].path_deps[sdi].alias)),
+                                path: String.from_str(String.as_str(st.dep_manifests[midx].path_deps[sdi].path)),
+                            },
+                        )
                     }
-                    var f2 = String.from_str(first_seg)
-                    String.push_str(inout f2, ".stria")
-                    let c2 = manifest.path_join(String.as_str(dep_src), String.as_str(f2))
-                    if file_available_in(st.overlay_paths, String.as_str(c2)) {
-                        return ResolvedImport.{
-                            found: true,
-                            path: manifest.path_normalize(String.as_str(c2)),
-                            is_std: false,
-                            src_root: move dep_src,
-                            dep_alias: String.from_str(first_seg),
-                        }
-                    }
-                } else {
-                    var rf = String.from_str(rest)
-                    String.push_str(inout rf, ".stria")
-                    let c1 = manifest.path_join(String.as_str(dep_src), String.as_str(rf))
-                    if file_available_in(st.overlay_paths, String.as_str(c1)) {
-                        return ResolvedImport.{
-                            found: true,
-                            path: manifest.path_normalize(String.as_str(c1)),
-                            is_std: false,
-                            src_root: move dep_src,
-                            dep_alias: String.from_str(first_seg),
-                        }
+                    let sub_res = try_resolve_dep_in_list(inout st, prog.manifest_data, sub_deps, first_seg, has_rest, rest, inout diags)
+                    if sub_res.found {
+                        return move sub_res
                     }
                 }
+                .None => {}
+            }
+        } else {
+            let root_res = try_resolve_dep_in_list(inout st, prog.manifest_data, prog.manifest_data.path_deps, first_seg, has_rest, rest, inout diags)
+            if root_res.found {
+                return move root_res
             }
         }
 
@@ -307,6 +428,7 @@ fn resolve_import_file(
                     path: manifest.path_normalize(String.as_str(c_std)),
                     is_std: true,
                     src_root: String.from_str(String.as_str(st.std_dir)),
+                    pkg_root: String.from_str(String.as_str(st.std_dir)),
                     dep_alias: String.new(),
                 }
             }
@@ -320,20 +442,27 @@ fn resolve_import_file(
                 path: manifest.path_normalize(String.as_str(c_src)),
                 is_std: false,
                 src_root: String.from_str(owner_src_root),
+                pkg_root: String.from_str(owner_pkg_root),
                 dep_alias: String.from_str(owner_dep_alias),
             }
         }
-        let c_root = manifest.path_join(String.as_str(prog.manifest_data.root_dir), String.as_str(rel_stria))
+        let fallback_root = if Slice.len(owner_pkg_root) > 0usize {
+            owner_pkg_root
+        } else {
+            String.as_str(prog.manifest_data.root_dir)
+        }
+        let c_root = manifest.path_join(fallback_root, String.as_str(rel_stria))
         if file_available_in(st.overlay_paths, String.as_str(c_root)) {
             return ResolvedImport.{
                 found: true,
                 path: manifest.path_normalize(String.as_str(c_root)),
                 is_std: false,
                 src_root: String.from_str(owner_src_root),
-                dep_alias: String.new(),
+                pkg_root: String.from_str(fallback_root),
+                dep_alias: String.from_str(owner_dep_alias),
             }
         }
-        return ResolvedImport.{ found: false, path: String.new(), is_std: false, src_root: String.new(), dep_alias: String.new() }
+        return ResolvedImport.{ found: false, path: String.new(), is_std: false, src_root: String.new(), pkg_root: String.new(), dep_alias: String.new() }
     }
 
     // Standalone file std/<name> lookup.
@@ -347,6 +476,7 @@ fn resolve_import_file(
                 path: manifest.path_normalize(String.as_str(c_std)),
                 is_std: true,
                 src_root: String.from_str(String.as_str(st.std_dir)),
+                pkg_root: String.from_str(String.as_str(st.std_dir)),
                 dep_alias: String.new(),
             }
         }
@@ -360,6 +490,7 @@ fn resolve_import_file(
                 path: manifest.path_normalize(String.as_str(c_base)),
                 is_std: false,
                 src_root: String.from_str(owner_src_root),
+                pkg_root: String.from_str(owner_pkg_root),
                 dep_alias: String.from_str(owner_dep_alias),
             }
         }
@@ -371,6 +502,7 @@ fn resolve_import_file(
             path: manifest.path_normalize(String.as_str(c_entry)),
             is_std: false,
             src_root: String.from_str(String.as_str(st.entry_base_dir)),
+            pkg_root: String.from_str(String.as_str(st.entry_base_dir)),
             dep_alias: String.new(),
         }
     }
@@ -381,10 +513,11 @@ fn resolve_import_file(
             path: manifest.path_normalize(String.as_str(c_local)),
             is_std: false,
             src_root: String.from_str(owner_src_root),
+            pkg_root: String.from_str(owner_pkg_root),
             dep_alias: String.from_str(owner_dep_alias),
         }
     }
-    ResolvedImport.{ found: false, path: String.new(), is_std: false, src_root: String.new(), dep_alias: String.new() }
+    ResolvedImport.{ found: false, path: String.new(), is_std: false, src_root: String.new(), pkg_root: String.new(), dep_alias: String.new() }
 }
 
 fn find_loaded_module(in st: LoaderState, key: Str) -> Option[u32] {
@@ -440,6 +573,7 @@ fn load_recursive(
     file_path: Str,
     expected_mod: Str,
     owner_src_root: Str,
+    owner_pkg_root: Str,
     owner_dep_alias: Str,
     is_std: bool,
     import_span: source.Span,
@@ -570,7 +704,16 @@ fn load_recursive(
         Vec.push(inout seen_aliases, alias_sym)
 
         let imp_dir = manifest.path_parent(file_path)
-        let res = resolve_import_file(st, prog, String.as_str(target_str), imp_dir, owner_src_root, owner_dep_alias)
+        let res = resolve_import_file(
+            inout st,
+            prog,
+            String.as_str(target_str),
+            imp_dir,
+            owner_src_root,
+            owner_pkg_root,
+            owner_dep_alias,
+            inout diags,
+        )
         if !res.found {
             let msg = String.fmt("cannot find module '{}'", String.as_str(target_str))
             diag.error(inout diags, "E_MOD_NOT_FOUND", ast.span_of(pool, decl), String.as_str(msg))
@@ -589,6 +732,7 @@ fn load_recursive(
             String.as_str(res.path),
             String.as_str(target_str),
             String.as_str(res.src_root),
+            String.as_str(res.pkg_root),
             String.as_str(res.dep_alias),
             res.is_std,
             import_span,
@@ -759,10 +903,11 @@ fn resolve_default_entry(in m: manifest.Manifest, in overlay_paths: Vec[String])
     main_cand
 }
 
-pub fn load_program_with_overlays(
+pub fn load_program_with_overlays_and_options(
     entry_input: Str,
     overlay_paths: view [String],
     overlay_texts: view [String],
+    in opts: LoadOptions,
     inout sm: source.SourceMap,
     inout strings: intern.StringInterner,
     inout pool: ast.AstPool,
@@ -820,14 +965,35 @@ pub fn load_program_with_overlays(
         }
     }
 
+    if prog.has_manifest {
+        if !lockfile.resolve_manifest_deps_for_load(inout prog.manifest_data, opts.overrides, opts.offline, inout diags) {
+            return prog
+        }
+    }
+
     let norm_entry = manifest.path_normalize(String.as_str(entry_file))
     let entry_base = String.from_str(manifest.path_parent(String.as_str(norm_entry)))
     let std_dir = resolve_std_dir(String.as_str(entry_base))
+
+    var ov_copy = Vec.[lockfile.DepOverride].with_capacity(Vec.len(opts.overrides))
+    for oi in 0usize..Vec.len(opts.overrides) {
+        Vec.push(
+            inout ov_copy,
+            lockfile.DepOverride.{
+                name: String.from_str(String.as_str(opts.overrides[oi].name)),
+                path: String.from_str(String.as_str(opts.overrides[oi].path)),
+            },
+        )
+    }
 
     var st = LoaderState.{
         entry_base_dir: String.from_str(String.as_str(entry_base)),
         std_dir: move std_dir,
         overlay_paths: move norm_ov_paths,
+        offline: opts.offline,
+        overrides: move ov_copy,
+        dep_manifest_dirs: Vec.[String].new(),
+        dep_manifests: Vec.[manifest.Manifest].new(),
         loaded_keys: Vec.[String].new(),
         loaded_ids: Vec.[u32].new(),
         loaded_declared: Vec.[String].new(),
@@ -837,6 +1003,11 @@ pub fn load_program_with_overlays(
 
     let root_src_dir = if prog.has_manifest {
         manifest.path_join(String.as_str(prog.manifest_data.root_dir), String.as_str(prog.manifest_data.src_dir))
+    } else {
+        String.from_str(String.as_str(entry_base))
+    }
+    let root_pkg_dir = if prog.has_manifest {
+        String.from_str(String.as_str(prog.manifest_data.root_dir))
     } else {
         String.from_str(String.as_str(entry_base))
     }
@@ -853,6 +1024,7 @@ pub fn load_program_with_overlays(
         String.as_str(norm_entry),
         "",
         String.as_str(root_src_dir),
+        String.as_str(root_pkg_dir),
         "",
         entry_is_std,
         source.span_invalid(),
@@ -869,8 +1041,31 @@ pub fn load_program_with_overlays(
     prog
 }
 
-pub fn load_program(
+pub fn load_program_with_overlays(
     entry_input: Str,
+    overlay_paths: view [String],
+    overlay_texts: view [String],
+    inout sm: source.SourceMap,
+    inout strings: intern.StringInterner,
+    inout pool: ast.AstPool,
+    inout diags: diag.DiagBag,
+) -> Program needs Alloc {
+    let opts = default_load_options()
+    load_program_with_overlays_and_options(
+        entry_input,
+        overlay_paths,
+        overlay_texts,
+        opts,
+        inout sm,
+        inout strings,
+        inout pool,
+        inout diags,
+    )
+}
+
+pub fn load_program_with_options(
+    entry_input: Str,
+    in opts: LoadOptions,
     inout sm: source.SourceMap,
     inout strings: intern.StringInterner,
     inout pool: ast.AstPool,
@@ -878,15 +1073,27 @@ pub fn load_program(
 ) -> Program needs Alloc {
     let empty_paths = Vec.[String].new()
     let empty_texts = Vec.[String].new()
-    load_program_with_overlays(
+    load_program_with_overlays_and_options(
         entry_input,
         Vec.as_slice(empty_paths),
         Vec.as_slice(empty_texts),
+        opts,
         inout sm,
         inout strings,
         inout pool,
         inout diags,
     )
+}
+
+pub fn load_program(
+    entry_input: Str,
+    inout sm: source.SourceMap,
+    inout strings: intern.StringInterner,
+    inout pool: ast.AstPool,
+    inout diags: diag.DiagBag,
+) -> Program needs Alloc {
+    let opts = default_load_options()
+    load_program_with_options(entry_input, opts, inout sm, inout strings, inout pool, inout diags)
 }
 
 pub fn program_from_single_source(

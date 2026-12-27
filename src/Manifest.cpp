@@ -3,11 +3,14 @@
 
 #include "Manifest.h"
 
+#include <algorithm>
 #include <cctype>
 #include <charconv>
 #include <fstream>
 #include <sstream>
 #include <system_error>
+#include <unordered_map>
+#include <unordered_set>
 
 namespace Stria {
 
@@ -70,6 +73,12 @@ bool parseTomlString(std::string_view s, std::string& out)
             }
             const char next = s[++i];
             switch (next) {
+            case 'b':
+                out.push_back('\b');
+                break;
+            case 'f':
+                out.push_back('\f');
+                break;
             case 'n':
                 out.push_back('\n');
                 break;
@@ -85,6 +94,47 @@ bool parseTomlString(std::string_view s, std::string& out)
             case '"':
                 out.push_back('"');
                 break;
+            case 'u':
+            case 'U': {
+                const size_t digits = (next == 'u') ? 4U : 8U;
+                if (i + digits + 1U >= s.size()) {
+                    return false;
+                }
+                uint32_t cp = 0;
+                for (size_t d = 0; d < digits; ++d) {
+                    const char h = s[++i];
+                    uint32_t v = 0;
+                    if (h >= '0' && h <= '9') {
+                        v = static_cast<uint32_t>(h - '0');
+                    } else if (h >= 'a' && h <= 'f') {
+                        v = static_cast<uint32_t>(h - 'a' + 10);
+                    } else if (h >= 'A' && h <= 'F') {
+                        v = static_cast<uint32_t>(h - 'A' + 10);
+                    } else {
+                        return false;
+                    }
+                    cp = (cp << 4U) | v;
+                }
+                if (cp > 0x10FFFFU || (cp >= 0xD800U && cp <= 0xDFFFU)) {
+                    return false;
+                }
+                if (cp <= 0x7FU) {
+                    out.push_back(static_cast<char>(cp));
+                } else if (cp <= 0x7FFU) {
+                    out.push_back(static_cast<char>(0xC0U | (cp >> 6U)));
+                    out.push_back(static_cast<char>(0x80U | (cp & 0x3FU)));
+                } else if (cp <= 0xFFFFU) {
+                    out.push_back(static_cast<char>(0xE0U | (cp >> 12U)));
+                    out.push_back(static_cast<char>(0x80U | ((cp >> 6U) & 0x3FU)));
+                    out.push_back(static_cast<char>(0x80U | (cp & 0x3FU)));
+                } else {
+                    out.push_back(static_cast<char>(0xF0U | (cp >> 18U)));
+                    out.push_back(static_cast<char>(0x80U | ((cp >> 12U) & 0x3FU)));
+                    out.push_back(static_cast<char>(0x80U | ((cp >> 6U) & 0x3FU)));
+                    out.push_back(static_cast<char>(0x80U | (cp & 0x3FU)));
+                }
+                break;
+            }
             default:
                 return false;
             }
@@ -97,18 +147,382 @@ bool parseTomlString(std::string_view s, std::string& out)
     return true;
 }
 
-bool isValidPackageName(std::string_view name)
+bool parseTomlKey(std::string_view raw, std::string& out)
 {
-    if (name.empty() || name == "." || name == ".." || name.front() == '-' || name.front() == '.') {
+    raw = trimView(raw);
+    if (raw.empty()) {
         return false;
     }
-    for (char c : name) {
-        const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
-            || c == '-' || c == '.';
+    if (raw.front() == '"') {
+        return parseTomlString(raw, out);
+    }
+    if (raw.front() == '\'') {
+        if (raw.size() < 2U || raw.back() != '\'') {
+            return false;
+        }
+        const std::string_view inner = raw.substr(1U, raw.size() - 2U);
+        if (inner.find('\'') != std::string_view::npos) {
+            return false;
+        }
+        out.assign(inner);
+        return true;
+    }
+    for (char c : raw) {
+        const bool ok =
+            (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-';
         if (!ok) {
             return false;
         }
     }
+    out.assign(raw);
+    return true;
+}
+
+size_t findUnquotedChar(std::string_view s, char target, bool findLast = false)
+{
+    bool inDouble = false;
+    bool inSingle = false;
+    bool esc = false;
+    size_t found = std::string_view::npos;
+    for (size_t i = 0; i < s.size(); ++i) {
+        const char c = s[i];
+        if (inDouble) {
+            if (esc) {
+                esc = false;
+            } else if (c == '\\') {
+                esc = true;
+            } else if (c == '"') {
+                inDouble = false;
+            }
+        } else if (inSingle) {
+            if (c == '\'') {
+                inSingle = false;
+            }
+        } else {
+            if (c == target) {
+                if (!findLast) {
+                    return i;
+                }
+                found = i;
+            } else if (c == '"') {
+                inDouble = true;
+            } else if (c == '\'') {
+                inSingle = true;
+            }
+        }
+    }
+    return found;
+}
+
+std::string toLowerAscii(std::string_view s)
+{
+    std::string out(s);
+    for (char& c : out) {
+        if (c >= 'A' && c <= 'Z') {
+            c = static_cast<char>(c - 'A' + 'a');
+        }
+    }
+    return out;
+}
+
+bool pathIsStrictlyInside(const std::filesystem::path& child, const std::filesystem::path& root)
+{
+    std::error_code rootEc;
+    const auto canonRoot = std::filesystem::weakly_canonical(root, rootEc);
+    if (rootEc) {
+        return false;
+    }
+    std::error_code childEc;
+    const auto canonChild = std::filesystem::weakly_canonical(child, childEc);
+    if (childEc) {
+        return false;
+    }
+
+    std::string rStr = canonRoot.generic_string();
+    std::string cStr = canonChild.generic_string();
+    while (rStr.size() > 1U && rStr.back() == '/') {
+        rStr.pop_back();
+    }
+    while (cStr.size() > 1U && cStr.back() == '/') {
+        cStr.pop_back();
+    }
+    if (cStr == rStr) {
+        return false;
+    }
+    if (rStr == "/") {
+        return cStr.size() > 1U && cStr.front() == '/';
+    }
+    return cStr.size() > rStr.size() + 1U && cStr.starts_with(rStr) && cStr[rStr.size()] == '/';
+}
+
+// Parse `{ k = "v", ... }` inline table of string values, rejecting duplicate keys.
+bool parseInlineStringTable(std::string_view s, std::vector<std::pair<std::string, std::string>>& out)
+{
+    out.clear();
+    s = trimView(s);
+    if (s.size() < 2 || s.front() != '{' || s.back() != '}') {
+        return false;
+    }
+    s.remove_prefix(1);
+    s.remove_suffix(1);
+
+    std::unordered_set<std::string> seenKeys;
+    size_t pos = 0;
+    while (pos < s.size()) {
+        while (pos < s.size() && std::isspace(static_cast<unsigned char>(s[pos]))) {
+            ++pos;
+        }
+        if (pos >= s.size()) {
+            break;
+        }
+        const size_t eq = s.find('=', pos);
+        if (eq == std::string_view::npos) {
+            return false;
+        }
+        const std::string_view key = trimView(s.substr(pos, eq - pos));
+        if (key.empty() || !seenKeys.insert(std::string(key)).second) {
+            return false;
+        }
+        pos = eq + 1;
+        while (pos < s.size() && std::isspace(static_cast<unsigned char>(s[pos]))) {
+            ++pos;
+        }
+        if (pos >= s.size() || s[pos] != '"') {
+            if (key == "path" || key == "git" || key == "rev" || key == "url" || key == "sha256" || key == "registry"
+                || key == "version" || key == "package" || key == "index" || key == "branch" || key == "tag") {
+                return false;
+            }
+            // Skip non-string metadata values (e.g. `features = [...]`) while respecting brackets/braces/quotes.
+            int bracketDepth = 0;
+            int braceDepth = 0;
+            bool inStr = false;
+            bool esc = false;
+            while (pos < s.size()) {
+                const char c = s[pos++];
+                if (inStr) {
+                    if (esc) {
+                        esc = false;
+                    } else if (c == '\\') {
+                        esc = true;
+                    } else if (c == '"') {
+                        inStr = false;
+                    }
+                } else if (c == '"') {
+                    inStr = true;
+                } else if (c == '[') {
+                    ++bracketDepth;
+                } else if (c == ']') {
+                    if (bracketDepth > 0) {
+                        --bracketDepth;
+                    }
+                } else if (c == '{') {
+                    ++braceDepth;
+                } else if (c == '}') {
+                    if (braceDepth > 0) {
+                        --braceDepth;
+                    }
+                } else if (c == ',' && bracketDepth == 0 && braceDepth == 0) {
+                    break;
+                }
+            }
+            continue;
+        }
+        const size_t vStart = pos++;
+        bool esc = false;
+        bool closed = false;
+        while (pos < s.size()) {
+            const char c = s[pos++];
+            if (esc) {
+                esc = false;
+            } else if (c == '\\') {
+                esc = true;
+            } else if (c == '"') {
+                closed = true;
+                break;
+            }
+        }
+        if (!closed) {
+            return false;
+        }
+        std::string val;
+        if (!parseTomlString(s.substr(vStart, pos - vStart), val)) {
+            return false;
+        }
+        out.emplace_back(std::string(key), std::move(val));
+        while (pos < s.size() && std::isspace(static_cast<unsigned char>(s[pos]))) {
+            ++pos;
+        }
+        if (pos < s.size()) {
+            if (s[pos] != ',') {
+                return false;
+            }
+            ++pos;
+        }
+    }
+    return !out.empty();
+}
+
+bool finalizeDependencyEntry(const std::filesystem::path& manifestPath, uint32_t errLine, std::string_view alias,
+                             const std::vector<std::pair<std::string, std::string>>& fields, Manifest& out,
+                             DiagSink& diags)
+{
+    if (!isValidPackageName(alias)) {
+        diags.error("E_MANIFEST_PARSE", Span{},
+                    manifestPath.string() + ":" + std::to_string(errLine) + ": invalid dependency name '"
+                        + std::string(alias) + "'");
+        return false;
+    }
+
+    std::unordered_map<std::string, std::string> kv;
+    for (const auto& [k, v] : fields) {
+        if (!kv.emplace(k, v).second) {
+            diags.error("E_MANIFEST_PARSE", Span{},
+                        manifestPath.string() + ":" + std::to_string(errLine) + ": duplicate key '" + k
+                            + "' in dependency '" + std::string(alias) + "'");
+            return false;
+        }
+    }
+
+    const bool hasPath = kv.contains("path");
+    const bool hasGit = kv.contains("git");
+    const bool hasUrl = kv.contains("url");
+    const bool hasRegistry = kv.contains("registry");
+    const int kindCount = (hasPath ? 1 : 0) + (hasGit ? 1 : 0) + (hasUrl ? 1 : 0) + (hasRegistry ? 1 : 0);
+    if (kindCount != 1) {
+        diags.error("E_MANIFEST_PARSE", Span{},
+                    manifestPath.string() + ":" + std::to_string(errLine) + ": dependency '" + std::string(alias)
+                        + "' must specify exactly one of 'path', 'git', 'url', or 'registry'");
+        return false;
+    }
+
+    DependencySpec spec;
+    spec.alias = std::string(alias);
+
+    if (hasPath) {
+        for (const auto& [k, v] : kv) {
+            if (k != "path") {
+                diags.error("E_MANIFEST_PARSE", Span{},
+                            manifestPath.string() + ":" + std::to_string(errLine) + ": unexpected key '" + k
+                                + "' in path dependency '" + spec.alias + "'");
+                return false;
+            }
+        }
+        const std::string& relPath = kv["path"];
+        if (relPath.empty()) {
+            diags.error("E_MANIFEST_PARSE", Span{},
+                        manifestPath.string() + ":" + std::to_string(errLine) + ": empty 'path' for dependency '"
+                            + spec.alias + "'");
+            return false;
+        }
+        std::filesystem::path depRoot = out.rootDir / relPath;
+        std::error_code depEc;
+        const auto depCanon = std::filesystem::weakly_canonical(depRoot, depEc);
+        spec.kind = DepKind::Path;
+        spec.rawPath = relPath;
+        spec.path = depEc ? depRoot : depCanon;
+        out.pathDeps.push_back(PathDependency{spec.alias, spec.path});
+        out.deps.push_back(std::move(spec));
+        return true;
+    }
+
+    if (hasGit) {
+        for (const auto& [k, v] : kv) {
+            if (k != "git" && k != "rev") {
+                diags.error("E_MANIFEST_PARSE", Span{},
+                            manifestPath.string() + ":" + std::to_string(errLine) + ": unsupported key '" + k
+                                + "' in git dependency '" + spec.alias + "' (git dependencies require pinned 'rev')");
+                return false;
+            }
+        }
+        const std::string& gitUrl = kv["git"];
+        if (!isSafeGitUrl(gitUrl)) {
+            diags.error("E_MANIFEST_PARSE", Span{},
+                        manifestPath.string() + ":" + std::to_string(errLine) + ": invalid git URL '" + gitUrl
+                            + "' for dependency '" + spec.alias + "'");
+            return false;
+        }
+        const auto revIt = kv.find("rev");
+        if (revIt == kv.end() || !isValidHexString(revIt->second, 40U)) {
+            diags.error("E_MANIFEST_PARSE", Span{},
+                        manifestPath.string() + ":" + std::to_string(errLine) + ": git dependency '" + spec.alias
+                            + "' requires a pinned 40-character hexadecimal 'rev'");
+            return false;
+        }
+        spec.kind = DepKind::Git;
+        spec.gitUrl = gitUrl;
+        spec.rev = toLowerAscii(revIt->second);
+        out.deps.push_back(std::move(spec));
+        return true;
+    }
+
+    if (hasUrl) {
+        for (const auto& [k, v] : kv) {
+            if (k != "url" && k != "sha256") {
+                diags.error("E_MANIFEST_PARSE", Span{},
+                            manifestPath.string() + ":" + std::to_string(errLine) + ": unexpected key '" + k
+                                + "' in url dependency '" + spec.alias + "'");
+                return false;
+            }
+        }
+        const std::string& url = kv["url"];
+        if (!isSafeArchiveUrl(url)) {
+            diags.error("E_MANIFEST_PARSE", Span{},
+                        manifestPath.string() + ":" + std::to_string(errLine) + ": invalid archive URL '" + url
+                            + "' for dependency '" + spec.alias + "'");
+            return false;
+        }
+        const auto shaIt = kv.find("sha256");
+        if (shaIt == kv.end() || !isValidHexString(shaIt->second, 64U)) {
+            diags.error("E_MANIFEST_PARSE", Span{},
+                        manifestPath.string() + ":" + std::to_string(errLine) + ": url dependency '" + spec.alias
+                            + "' requires a pinned 64-character hexadecimal 'sha256'");
+            return false;
+        }
+        spec.kind = DepKind::Url;
+        spec.url = url;
+        spec.sha256 = toLowerAscii(shaIt->second);
+        out.deps.push_back(std::move(spec));
+        return true;
+    }
+
+    // Registry dependency
+    for (const auto& [k, v] : kv) {
+        if (k != "registry" && k != "version" && k != "package") {
+            diags.error("E_MANIFEST_PARSE", Span{},
+                        manifestPath.string() + ":" + std::to_string(errLine) + ": unexpected key '" + k
+                            + "' in registry dependency '" + spec.alias + "'");
+            return false;
+        }
+    }
+    const std::string& regName = kv["registry"];
+    if (!isValidPackageName(regName)) {
+        diags.error("E_MANIFEST_PARSE", Span{},
+                    manifestPath.string() + ":" + std::to_string(errLine) + ": invalid registry name '" + regName
+                        + "' for dependency '" + spec.alias + "'");
+        return false;
+    }
+    const auto verIt = kv.find("version");
+    if (verIt == kv.end() || !isValidSemver(verIt->second)) {
+        diags.error("E_MANIFEST_PARSE", Span{},
+                    manifestPath.string() + ":" + std::to_string(errLine) + ": registry dependency '" + spec.alias
+                        + "' requires a valid SemVer 'version'");
+        return false;
+    }
+    std::string pkgName = spec.alias;
+    if (const auto pkgIt = kv.find("package"); pkgIt != kv.end()) {
+        if (!isValidPackageName(pkgIt->second)) {
+            diags.error("E_MANIFEST_PARSE", Span{},
+                        manifestPath.string() + ":" + std::to_string(errLine) + ": invalid package name '"
+                            + pkgIt->second + "' for dependency '" + spec.alias + "'");
+            return false;
+        }
+        pkgName = pkgIt->second;
+    }
+    spec.kind = DepKind::Registry;
+    spec.registry = regName;
+    spec.version = verIt->second;
+    spec.package = std::move(pkgName);
+    out.deps.push_back(std::move(spec));
     return true;
 }
 
@@ -190,103 +604,6 @@ bool parseTomlStringArray(std::string_view s, std::vector<std::string>& out)
     return true;
 }
 
-// Parse `{ path = "..." }` inline table for `[dependencies]`.
-bool parseInlinePathTable(std::string_view s, std::string& pathOut)
-{
-    s = trimView(s);
-    if (s.size() < 2 || s.front() != '{' || s.back() != '}') {
-        return false;
-    }
-    s.remove_prefix(1);
-    s.remove_suffix(1);
-    bool foundPath = false;
-
-    size_t pos = 0;
-    while (pos < s.size()) {
-        while (pos < s.size() && std::isspace(static_cast<unsigned char>(s[pos]))) {
-            ++pos;
-        }
-        if (pos >= s.size()) {
-            break;
-        }
-        const size_t eq = s.find('=', pos);
-        if (eq == std::string_view::npos) {
-            return false;
-        }
-        const std::string_view key = trimView(s.substr(pos, eq - pos));
-        pos = eq + 1;
-        while (pos < s.size() && std::isspace(static_cast<unsigned char>(s[pos]))) {
-            ++pos;
-        }
-        if (pos >= s.size() || s[pos] != '"') {
-            // Skip non-string values while respecting nested brackets, braces and quotes.
-            int bracketDepth = 0;
-            int braceDepth = 0;
-            bool inStr = false;
-            bool esc = false;
-            while (pos < s.size()) {
-                const char c = s[pos++];
-                if (inStr) {
-                    if (esc) {
-                        esc = false;
-                    } else if (c == '\\') {
-                        esc = true;
-                    } else if (c == '"') {
-                        inStr = false;
-                    }
-                } else if (c == '"') {
-                    inStr = true;
-                } else if (c == '[') {
-                    ++bracketDepth;
-                } else if (c == ']') {
-                    if (bracketDepth > 0) {
-                        --bracketDepth;
-                    }
-                } else if (c == '{') {
-                    ++braceDepth;
-                } else if (c == '}') {
-                    if (braceDepth > 0) {
-                        --braceDepth;
-                    }
-                } else if (c == ',' && bracketDepth == 0 && braceDepth == 0) {
-                    break;
-                }
-            }
-            continue;
-        }
-        const size_t vStart = pos++;
-        bool esc = false;
-        while (pos < s.size()) {
-            const char c = s[pos++];
-            if (esc) {
-                esc = false;
-            } else if (c == '\\') {
-                esc = true;
-            } else if (c == '"') {
-                break;
-            }
-        }
-        std::string val;
-        if (!parseTomlString(s.substr(vStart, pos - vStart), val)) {
-            return false;
-        }
-        if (key == "path") {
-            pathOut = std::move(val);
-            foundPath = true;
-        }
-        while (pos < s.size() && std::isspace(static_cast<unsigned char>(s[pos]))) {
-            ++pos;
-        }
-        if (pos < s.size()) {
-            if (s[pos] != ',') {
-                return false;
-            }
-            ++pos;
-        }
-    }
-    return foundPath;
-}
-
 std::vector<std::string_view> splitSegments(std::string_view s)
 {
     std::vector<std::string_view> segs;
@@ -349,7 +666,11 @@ bool loadManifest(const std::filesystem::path& path, Manifest& out, DiagSink& di
     enum class Section : uint8_t {
         Root,
         Package,
+        Workspace,
+        Registries,
+        Vendor,
         Dependencies,
+        DepSubtable,
         DepRule,
         CHeader,
         CSource,
@@ -366,6 +687,28 @@ bool loadManifest(const std::filesystem::path& path, Manifest& out, DiagSink& di
     int openBrackets = 0;
     int openBraces = 0;
     bool hasExplicitSrcDir = false;
+    std::string activeDepSubAlias;
+    uint32_t activeDepSubLine = 0;
+    std::vector<std::pair<std::string, std::string>> activeDepSubFields;
+    std::unordered_set<std::string> seenDepAliases;
+    std::unordered_set<std::string> seenRegistryNames;
+
+    auto flushDepSubtable = [&]() -> bool {
+        if (activeDepSubAlias.empty()) {
+            return true;
+        }
+        if (!seenDepAliases.insert(activeDepSubAlias).second) {
+            diags.error("E_MANIFEST_PARSE", Span{},
+                        path.string() + ":" + std::to_string(activeDepSubLine) + ": duplicate dependency '"
+                            + activeDepSubAlias + "'");
+            return false;
+        }
+        const bool ok =
+            finalizeDependencyEntry(path, activeDepSubLine, activeDepSubAlias, activeDepSubFields, out, diags);
+        activeDepSubAlias.clear();
+        activeDepSubFields.clear();
+        return ok;
+    };
 
     while (std::getline(in, rawLine)) {
         ++lineNo;
@@ -393,6 +736,9 @@ bool loadManifest(const std::filesystem::path& path, Manifest& out, DiagSink& di
         const uint32_t errLine = stmtStartLine;
 
         if (line.starts_with("[[") && line.ends_with("]]")) {
+            if (!flushDepSubtable()) {
+                return false;
+            }
             const std::string_view secName = trimView(line.substr(2, line.size() - 4));
             if (secName == "dep_rules") {
                 section = Section::DepRule;
@@ -413,11 +759,34 @@ bool loadManifest(const std::filesystem::path& path, Manifest& out, DiagSink& di
         }
 
         if (line.starts_with('[') && line.ends_with(']')) {
+            if (!flushDepSubtable()) {
+                return false;
+            }
             const std::string_view secName = trimView(line.substr(1, line.size() - 2));
             if (secName == "package") {
                 section = Section::Package;
+            } else if (secName == "workspace") {
+                section = Section::Workspace;
+                out.hasWorkspace = true;
+            } else if (secName == "registries") {
+                section = Section::Registries;
+            } else if (secName == "vendor") {
+                section = Section::Vendor;
             } else if (secName == "dependencies") {
                 section = Section::Dependencies;
+            } else if (secName.starts_with("dependencies.")) {
+                const std::string_view rawSubAlias = trimView(secName.substr(13));
+                std::string subAlias;
+                if (rawSubAlias.empty() || !parseTomlKey(rawSubAlias, subAlias) || subAlias.empty()) {
+                    diags.error("E_MANIFEST_PARSE", Span{},
+                                path.string() + ":" + std::to_string(errLine) + ": invalid dependency table name '"
+                                    + std::string(rawSubAlias) + "'");
+                    return false;
+                }
+                section = Section::DepSubtable;
+                activeDepSubAlias = std::move(subAlias);
+                activeDepSubLine = errLine;
+                activeDepSubFields.clear();
             } else if (secName == "test") {
                 section = Section::Test;
             } else {
@@ -426,7 +795,7 @@ bool loadManifest(const std::filesystem::path& path, Manifest& out, DiagSink& di
             continue;
         }
 
-        const size_t eq = line.find('=');
+        const size_t eq = findUnquotedChar(line, '=');
         if (eq == std::string_view::npos) {
             diags.error("E_MANIFEST_PARSE", Span{},
                         path.string() + ":" + std::to_string(errLine) + ": expected 'key = value' in stria.toml");
@@ -488,27 +857,188 @@ bool loadManifest(const std::filesystem::path& path, Manifest& out, DiagSink& di
                     return false;
                 }
             }
+        } else if (section == Section::Workspace) {
+            if (key == "members") {
+                std::vector<std::string> members;
+                if (!parseTomlStringArray(val, members)) {
+                    diags.error("E_MANIFEST_PARSE", Span{},
+                                path.string() + ":" + std::to_string(errLine)
+                                    + ": expected string array for 'workspace.members'");
+                    return false;
+                }
+                std::unordered_set<std::string> seenMembers;
+                std::unordered_set<std::string> seenCanonMembers;
+                out.workspaceMembers.clear();
+                for (const auto& mPath : members) {
+                    if (!isSafeRelativePath(mPath)) {
+                        diags.error("E_MANIFEST_PARSE", Span{},
+                                    path.string() + ":" + std::to_string(errLine) + ": unsafe workspace member path '"
+                                        + mPath + "'");
+                        return false;
+                    }
+                    const std::filesystem::path fullMember = out.rootDir / mPath;
+                    if (!pathIsStrictlyInside(fullMember, out.rootDir)) {
+                        diags.error("E_MANIFEST_PARSE", Span{},
+                                    path.string() + ":" + std::to_string(errLine) + ": workspace member path '" + mPath
+                                        + "' escapes workspace root");
+                        return false;
+                    }
+                    std::error_code memEc;
+                    const auto canonMember = std::filesystem::weakly_canonical(fullMember, memEc);
+                    if (memEc) {
+                        diags.error("E_MANIFEST_PARSE", Span{},
+                                    path.string() + ":" + std::to_string(errLine)
+                                        + ": failed to canonicalize workspace member '" + mPath + "'");
+                        return false;
+                    }
+                    std::string normKey = std::filesystem::path(mPath).lexically_normal().generic_string();
+                    while (normKey.size() > 1U && normKey.back() == '/') {
+                        normKey.pop_back();
+                    }
+                    if (!seenMembers.insert(normKey).second
+                        || !seenCanonMembers.insert(canonMember.generic_string()).second) {
+                        diags.error("E_MANIFEST_PARSE", Span{},
+                                    path.string() + ":" + std::to_string(errLine) + ": duplicate workspace member '"
+                                        + mPath + "'");
+                        return false;
+                    }
+                    out.workspaceMembers.push_back(normKey);
+                }
+            }
+        } else if (section == Section::Vendor) {
+            if (key == "dir") {
+                std::string dirVal;
+                if (!parseTomlString(val, dirVal) || !isSafeRelativePath(dirVal)) {
+                    diags.error("E_MANIFEST_PARSE", Span{},
+                                path.string() + ":" + std::to_string(errLine)
+                                    + ": expected safe relative path string for 'vendor.dir'");
+                    return false;
+                }
+                const std::filesystem::path fullVendor = out.rootDir / dirVal;
+                if (!pathIsStrictlyInside(fullVendor, out.rootDir)) {
+                    diags.error("E_MANIFEST_PARSE", Span{},
+                                path.string() + ":" + std::to_string(errLine) + ": vendor directory '" + dirVal
+                                    + "' escapes project root");
+                    return false;
+                }
+                out.vendorDir = std::filesystem::path(dirVal).lexically_normal().generic_string();
+                out.hasVendorDir = true;
+            }
+        } else if (section == Section::Registries) {
+            std::string regName;
+            if (!parseTomlKey(key, regName) || !isValidPackageName(regName)) {
+                diags.error("E_MANIFEST_PARSE", Span{},
+                            path.string() + ":" + std::to_string(errLine) + ": invalid registry name '"
+                                + std::string(key) + "'");
+                return false;
+            }
+            if (!seenRegistryNames.insert(regName).second) {
+                diags.error("E_MANIFEST_PARSE", Span{},
+                            path.string() + ":" + std::to_string(errLine) + ": duplicate registry '" + regName + "'");
+                return false;
+            }
+            RegistrySpec reg;
+            reg.name = std::move(regName);
+            if (val.starts_with('"')) {
+                std::string urlStr;
+                if (!parseTomlString(val, urlStr) || !isSafeGitUrl(urlStr)) {
+                    diags.error("E_MANIFEST_PARSE", Span{},
+                                path.string() + ":" + std::to_string(errLine) + ": invalid registry index URL for '"
+                                    + reg.name + "'");
+                    return false;
+                }
+                reg.indexUrl = std::move(urlStr);
+                reg.isLocalPath = false;
+            } else {
+                std::vector<std::pair<std::string, std::string>> fields;
+                if (!parseInlineStringTable(val, fields)) {
+                    diags.error("E_MANIFEST_PARSE", Span{},
+                                path.string() + ":" + std::to_string(errLine) + ": invalid registry specification for '"
+                                    + reg.name + "'");
+                    return false;
+                }
+                std::unordered_map<std::string, std::string> kv(fields.begin(), fields.end());
+                const bool hasPath = kv.contains("path");
+                const bool hasIndex = kv.contains("index");
+                const bool hasGit = kv.contains("git");
+                if ((hasPath ? 1 : 0) + (hasIndex ? 1 : 0) + (hasGit ? 1 : 0) != 1 || kv.size() != 1U) {
+                    diags.error("E_MANIFEST_PARSE", Span{},
+                                path.string() + ":" + std::to_string(errLine) + ": registry '" + reg.name
+                                    + "' must specify exactly one of 'index', 'git', or 'path'");
+                    return false;
+                }
+                if (hasPath) {
+                    const std::string& pStr = kv["path"];
+                    if (pStr.empty() || pStr.front() == '-') {
+                        diags.error("E_MANIFEST_PARSE", Span{},
+                                    path.string() + ":" + std::to_string(errLine) + ": invalid path for registry '"
+                                        + reg.name + "'");
+                        return false;
+                    }
+                    std::filesystem::path regRoot = out.rootDir / pStr;
+                    std::error_code regEc;
+                    const auto regCanon = std::filesystem::weakly_canonical(regRoot, regEc);
+                    reg.localPath = regEc ? regRoot : regCanon;
+                    reg.isLocalPath = true;
+                } else {
+                    const std::string& uStr = hasIndex ? kv["index"] : kv["git"];
+                    if (!isSafeGitUrl(uStr)) {
+                        diags.error("E_MANIFEST_PARSE", Span{},
+                                    path.string() + ":" + std::to_string(errLine) + ": invalid git/index URL for '"
+                                        + reg.name + "'");
+                        return false;
+                    }
+                    reg.indexUrl = uStr;
+                    reg.isLocalPath = false;
+                }
+            }
+            out.registries.push_back(std::move(reg));
         } else if (section == Section::Dependencies) {
-            std::string_view depAlias = key;
-            std::string relPath;
-            if (key.ends_with(".path")) {
-                depAlias = trimView(key.substr(0, key.size() - 5));
-                if (depAlias.empty() || !parseTomlString(val, relPath)) {
+            std::string depAlias;
+            std::vector<std::pair<std::string, std::string>> fields;
+            const size_t lastDot = findUnquotedChar(key, '.', /*findLast=*/true);
+            if (lastDot != std::string_view::npos && trimView(key.substr(lastDot + 1U)) == "path") {
+                const std::string_view rawAlias = trimView(key.substr(0, lastDot));
+                std::string relPath;
+                if (!parseTomlKey(rawAlias, depAlias) || depAlias.empty() || !parseTomlString(val, relPath)) {
                     diags.error("E_MANIFEST_PARSE", Span{},
                                 path.string() + ":" + std::to_string(errLine) + ": expected string for '"
                                     + std::string(key) + "'");
                     return false;
                 }
-            } else if (!parseInlinePathTable(val, relPath)) {
+                fields.emplace_back("path", std::move(relPath));
+            } else {
+                if (!parseTomlKey(key, depAlias) || depAlias.empty()) {
+                    diags.error("E_MANIFEST_PARSE", Span{},
+                                path.string() + ":" + std::to_string(errLine) + ": invalid dependency key '"
+                                    + std::string(key) + "'");
+                    return false;
+                }
+                if (!parseInlineStringTable(val, fields)) {
+                    diags.error("E_MANIFEST_PARSE", Span{},
+                                path.string() + ":" + std::to_string(errLine)
+                                    + ": expected inline dependency table for '" + std::string(key) + "'");
+                    return false;
+                }
+            }
+            if (!seenDepAliases.insert(depAlias).second) {
                 diags.error("E_MANIFEST_PARSE", Span{},
-                            path.string() + ":" + std::to_string(errLine)
-                                + ": expected `{ path = \"...\" }` for dependency '" + std::string(key) + "'");
+                            path.string() + ":" + std::to_string(errLine) + ": duplicate dependency '" + depAlias
+                                + "'");
                 return false;
             }
-            std::filesystem::path depRoot = out.rootDir / relPath;
-            std::error_code depEc;
-            const auto depCanon = std::filesystem::weakly_canonical(depRoot, depEc);
-            out.pathDeps.push_back(PathDependency{std::string(depAlias), depEc ? depRoot : depCanon});
+            if (!finalizeDependencyEntry(path, errLine, depAlias, fields, out, diags)) {
+                return false;
+            }
+        } else if (section == Section::DepSubtable) {
+            std::string strVal;
+            if (!parseTomlString(val, strVal)) {
+                diags.error("E_MANIFEST_PARSE", Span{},
+                            path.string() + ":" + std::to_string(errLine) + ": expected string value for '"
+                                + std::string(key) + "' in [dependencies." + activeDepSubAlias + "]");
+                return false;
+            }
+            activeDepSubFields.emplace_back(std::string(key), std::move(strVal));
         } else if (section == Section::DepRule) {
             auto& rule = out.depRules.back();
             if (key == "from") {
@@ -771,6 +1301,10 @@ bool loadManifest(const std::filesystem::path& path, Manifest& out, DiagSink& di
         return false;
     }
 
+    if (!flushDepSubtable()) {
+        return false;
+    }
+
     if (!hasExplicitSrcDir) {
         std::error_code dirEc;
         if (!std::filesystem::is_directory(out.rootDir / "src", dirEc)) {
@@ -811,6 +1345,52 @@ std::optional<std::filesystem::path> findManifestUpward(const std::filesystem::p
     return std::nullopt;
 }
 
+std::optional<std::filesystem::path> findWorkspaceRoot(const std::filesystem::path& startDir)
+{
+    std::error_code ec;
+    std::filesystem::path seed = startDir;
+    if (seed.empty()) {
+        seed = std::filesystem::current_path(ec);
+        if (ec || seed.empty()) {
+            return std::nullopt;
+        }
+    }
+    std::filesystem::path targetDir = std::filesystem::weakly_canonical(seed, ec);
+    if (ec || targetDir.empty()) {
+        targetDir = seed;
+    }
+    if (!std::filesystem::is_directory(targetDir, ec)) {
+        targetDir = targetDir.parent_path();
+    }
+
+    std::filesystem::path cur = targetDir;
+    while (!cur.empty()) {
+        const auto candidate = cur / "stria.toml";
+        if (std::filesystem::is_regular_file(candidate, ec)) {
+            Manifest m;
+            DiagSink tmpDiags;
+            if (loadManifest(candidate, m, tmpDiags) && m.hasWorkspace) {
+                if (cur == targetDir) {
+                    return candidate;
+                }
+                for (const auto& mem : m.workspaceMembers) {
+                    std::error_code mEc;
+                    const auto memCanon = std::filesystem::weakly_canonical(m.rootDir / mem, mEc);
+                    if (!mEc && memCanon == targetDir) {
+                        return candidate;
+                    }
+                }
+            }
+        }
+        const auto parent = cur.parent_path();
+        if (parent == cur) {
+            break;
+        }
+        cur = parent;
+    }
+    return std::nullopt;
+}
+
 bool matchModuleGlob(std::string_view pattern, std::string_view modPath)
 {
     if (pattern.empty() || modPath.empty()) {
@@ -819,6 +1399,226 @@ bool matchModuleGlob(std::string_view pattern, std::string_view modPath)
     const auto patSegs = splitSegments(pattern);
     const auto modSegs = splitSegments(modPath);
     return matchSegments(patSegs, modSegs);
+}
+
+bool isValidPackageName(std::string_view name)
+{
+    if (name.empty() || name == "." || name == ".." || name.front() == '-' || name.front() == '.') {
+        return false;
+    }
+    for (char c : name) {
+        const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
+            || c == '-' || c == '.';
+        if (!ok) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool isValidHexString(std::string_view value, size_t expectedLen)
+{
+    if (value.size() != expectedLen) {
+        return false;
+    }
+    for (char c : value) {
+        const bool ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+        if (!ok) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool hasValidUrlAuthority(std::string_view value, size_t schemeLen, bool isFileScheme)
+{
+    if (value.size() <= schemeLen) {
+        return false;
+    }
+    if (isFileScheme) {
+        return value[schemeLen] != '-';
+    }
+    size_t authEnd = schemeLen;
+    while (authEnd < value.size() && value[authEnd] != '/' && value[authEnd] != '?' && value[authEnd] != '#') {
+        ++authEnd;
+    }
+    if (authEnd <= schemeLen) {
+        return false;
+    }
+    size_t hostStart = schemeLen;
+    for (size_t i = schemeLen; i < authEnd; ++i) {
+        if (value[i] == '@') {
+            hostStart = i + 1U;
+        }
+    }
+    if (hostStart >= authEnd || value[hostStart] == '-') {
+        return false;
+    }
+    return true;
+}
+
+bool isSafeGitUrl(std::string_view value)
+{
+    if (value.empty() || value.front() == '-') {
+        return false;
+    }
+    if (value.starts_with("ext::") || value.find("::") != std::string_view::npos) {
+        return false;
+    }
+    size_t schemeLen = 0;
+    bool isFile = false;
+    if (value.starts_with("https://")) {
+        schemeLen = 8U;
+    } else if (value.starts_with("http://")) {
+        schemeLen = 7U;
+    } else if (value.starts_with("ssh://")) {
+        schemeLen = 6U;
+    } else if (value.starts_with("git://")) {
+        schemeLen = 6U;
+    } else if (value.starts_with("file://")) {
+        schemeLen = 7U;
+        isFile = true;
+    } else {
+        return false;
+    }
+    if (!hasValidUrlAuthority(value, schemeLen, isFile)) {
+        return false;
+    }
+    for (char c : value) {
+        const unsigned char uc = static_cast<unsigned char>(c);
+        if (uc <= 0x20U || uc == 0x7FU || c == '"' || c == '\'' || c == '`' || c == ';') {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool isSafeArchiveUrl(std::string_view value)
+{
+    if (value.empty() || value.front() == '-') {
+        return false;
+    }
+    size_t schemeLen = 0;
+    bool isFile = false;
+    if (value.starts_with("https://")) {
+        schemeLen = 8U;
+    } else if (value.starts_with("http://")) {
+        schemeLen = 7U;
+    } else if (value.starts_with("file://")) {
+        schemeLen = 7U;
+        isFile = true;
+    } else {
+        return false;
+    }
+    if (!hasValidUrlAuthority(value, schemeLen, isFile)) {
+        return false;
+    }
+    for (char c : value) {
+        const unsigned char uc = static_cast<unsigned char>(c);
+        if (uc <= 0x20U || uc == 0x7FU || c == '"' || c == '\'' || c == '`' || c == ';') {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool isSemverIdentChar(char c)
+{
+    return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '-';
+}
+
+bool parseSemverDotIdents(std::string_view value, size_t start, size_t end, bool disallowNumericLeadingZero)
+{
+    if (start >= end) {
+        return false;
+    }
+    size_t pos = start;
+    while (pos < end) {
+        const size_t idStart = pos;
+        bool allDigits = true;
+        while (pos < end && value[pos] != '.') {
+            const char c = value[pos];
+            if (!isSemverIdentChar(c)) {
+                return false;
+            }
+            if (c < '0' || c > '9') {
+                allDigits = false;
+            }
+            ++pos;
+        }
+        const size_t idLen = pos - idStart;
+        if (idLen == 0U) {
+            return false;
+        }
+        if (disallowNumericLeadingZero && allDigits && idLen > 1U && value[idStart] == '0') {
+            return false;
+        }
+        if (pos == end) {
+            return true;
+        }
+        ++pos;
+        if (pos >= end) {
+            return false;
+        }
+    }
+    return false;
+}
+
+bool isValidSemver(std::string_view value)
+{
+    if (value.empty() || value.size() > 128U) {
+        return false;
+    }
+    size_t pos = 0;
+    auto parseNumPart = [&]() -> bool {
+        if (pos >= value.size() || value[pos] < '0' || value[pos] > '9') {
+            return false;
+        }
+        const size_t start = pos;
+        while (pos < value.size() && value[pos] >= '0' && value[pos] <= '9') {
+            ++pos;
+        }
+        if (pos - start > 1U && value[start] == '0') {
+            return false;
+        }
+        return true;
+    };
+    if (!parseNumPart()) {
+        return false;
+    }
+    if (pos >= value.size() || value[pos++] != '.') {
+        return false;
+    }
+    if (!parseNumPart()) {
+        return false;
+    }
+    if (pos >= value.size() || value[pos++] != '.') {
+        return false;
+    }
+    if (!parseNumPart()) {
+        return false;
+    }
+    if (pos == value.size()) {
+        return true;
+    }
+    if (value[pos] == '-') {
+        const size_t preStart = pos + 1U;
+        size_t preEnd = preStart;
+        while (preEnd < value.size() && value[preEnd] != '+') {
+            ++preEnd;
+        }
+        if (!parseSemverDotIdents(value, preStart, preEnd, true)) {
+            return false;
+        }
+        pos = preEnd;
+        if (pos == value.size()) {
+            return true;
+        }
+    }
+    if (value[pos] == '+') {
+        return parseSemverDotIdents(value, pos + 1U, value.size(), false);
+    }
+    return false;
 }
 
 bool isSafeFfiIdentifier(std::string_view value)

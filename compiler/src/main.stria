@@ -5,6 +5,7 @@ module main
 
 import ast
 import build_cache
+import cli_pkg
 import cli_workflows
 import diag
 import emit_c
@@ -12,7 +13,9 @@ import fmt
 import intern
 import lexer
 import lint
+import lockfile
 import lsp
+import manifest
 import mcp
 import modules
 import parser
@@ -30,12 +33,14 @@ fn print_usage() {
     let _ = os.write_stderr("  stria lex <file.stria> [--json]\n")
     let _ = os.write_stderr("  stria parse <file.stria> [--json]\n")
     let _ = os.write_stderr("  stria check-syntax <file1.stria> [file2.stria ...] [--json]\n")
-    let _ = os.write_stderr("  stria check <file.stria | dir | stria.toml> [--cache-dir <dir>] [--no-cache] [--json]\n")
-    let _ = os.write_stderr("  stria emit-c <file.stria | dir | stria.toml> [-o <out.c>] [--lib] [--emit-header <out.h>]\n")
-    let _ = os.write_stderr("  stria build-native <file.stria | dir | stria.toml> -o <out_exe> [--target <target>] [--emit-obj] [--cache-dir <dir>] [--no-cache]\n")
-    let _ = os.write_stderr("  stria build [path] [-o <out>] [--backend=native|c] [--target <triple>] [--release] [--emit-lib] [--cache-dir <dir>] [--no-cache]\n")
-    let _ = os.write_stderr("  stria run [path] [--backend=native|c] [--cache-dir <dir>] [--no-cache] [-- <args>...]\n")
-    let _ = os.write_stderr("  stria test [path] [--filter <sub|mod::>] [--list] [--json] [--backend=native|c]\n")
+    let _ = os.write_stderr("  stria check <file.stria | dir | stria.toml> [--cache-dir <dir>] [--no-cache] [--offline] [--override <name>=<path>] [--json]\n")
+    let _ = os.write_stderr("  stria emit-c <file.stria | dir | stria.toml> [-o <out.c>] [--lib] [--emit-header <out.h>] [--offline] [--override <name>=<path>]\n")
+    let _ = os.write_stderr("  stria build-native <file.stria | dir | stria.toml> -o <out_exe> [--target <target>] [--emit-obj] [--cache-dir <dir>] [--no-cache] [--offline] [--override <name>=<path>]\n")
+    let _ = os.write_stderr("  stria build [path] [-o <out>] [--backend=native|c] [--target <triple>] [--release] [--emit-lib] [--cache-dir <dir>] [--no-cache] [--offline] [--override <name>=<path>]\n")
+    let _ = os.write_stderr("  stria run [path] [--backend=native|c] [--cache-dir <dir>] [--no-cache] [--offline] [--override <name>=<path>] [-- <args>...]\n")
+    let _ = os.write_stderr("  stria test [path] [--filter <sub|mod::>] [--list] [--json] [--backend=native|c] [--offline] [--override <name>=<path>]\n")
+    let _ = os.write_stderr("  stria lock [project_dir] [--offline]\n")
+    let _ = os.write_stderr("  stria pkg <add|remove|update|tree|vendor|lock> [args...]\n")
     let _ = os.write_stderr("  stria new [--lib] [--name <pkg>] <dir>\n")
     let _ = os.write_stderr("  stria fmt [--check] <path>...\n")
     let _ = os.write_stderr("  stria lint [--fix] [--dry-run] [--json] <path>...\n")
@@ -213,7 +218,7 @@ fn run_check_syntax(args: view [Str], path_indices: view [usize], json_mode: boo
     if ok and write_ok { 0 } else { 1 }
 }
 
-fn run_check(target: Str, json_mode: bool, cache_dir_arg: Str, no_cache: bool) -> i32 needs Alloc {
+fn run_check_single(target: Str, json_mode: bool, cache_dir_arg: Str, no_cache: bool, in load_opts: modules.LoadOptions) -> i32 needs Alloc {
     var sm = source.new()
     var strings = intern.new()
     var diags = diag.new()
@@ -222,7 +227,7 @@ fn run_check(target: Str, json_mode: bool, cache_dir_arg: Str, no_cache: bool) -
     var type_count: u64 = 0u64
     var fn_count: u64 = 0u64
 
-    let prog = modules.load_program(target, inout sm, inout strings, inout pool, inout diags)
+    let prog = modules.load_program_with_options(target, load_opts, inout sm, inout strings, inout pool, inout diags)
     mod_count = u64.from(Vec.len(prog.modules))
     if (!diag.has_errors(diags)) and (prog.entry_module_id != modules.INVALID_MOD) {
         var has_cache_dir = false
@@ -327,6 +332,48 @@ fn run_check(target: Str, json_mode: bool, cache_dir_arg: Str, no_cache: bool) -
     if ok and write_ok { 0 } else { 1 }
 }
 
+fn run_check(target: Str, json_mode: bool, cache_dir_arg: Str, no_cache: bool, in load_opts: modules.LoadOptions) -> i32 needs Alloc {
+    var cand_mf = String.new()
+    if os.is_dir(target) {
+        cand_mf = manifest.path_join(target, "stria.toml")
+    } else if manifest.path_filename(target) == "stria.toml" {
+        cand_mf = String.from_str(target)
+    }
+    if (!String.is_empty(cand_mf)) and os.file_exists(String.as_str(cand_mf)) {
+        var ws_diags = diag.new()
+        let ws_m = manifest.load_manifest(String.as_str(cand_mf), inout ws_diags)
+        if ws_m.valid and manifest.is_virtual_workspace(ws_m) {
+            if Vec.len(ws_m.workspace_members) == 0usize {
+                if json_mode {
+                    let _ = os.write_stdout("{\"ok\":false,\"modules\":0,\"types\":0,\"fns\":0,\"diagnostics\":[{\"code\":\"E_WORKSPACE_EMPTY\",\"severity\":\"error\",\"message\":\"workspace has no members\"}]}\n")
+                } else {
+                    let _ = os.write_stderr("stria check: workspace has no members\n")
+                }
+                return 1
+            }
+            if json_mode {
+                let _ = os.write_stdout("[")
+            }
+            var final_rc: i32 = 0
+            for mi in 0usize..Vec.len(ws_m.workspace_members) {
+                if json_mode and (mi > 0usize) {
+                    let _ = os.write_stdout(",")
+                }
+                let mem_dir = manifest.path_join(String.as_str(ws_m.root_dir), String.as_str(ws_m.workspace_members[mi]))
+                let rc = run_check_single(String.as_str(mem_dir), json_mode, cache_dir_arg, no_cache, load_opts)
+                if rc != 0 {
+                    final_rc = rc
+                }
+            }
+            if json_mode {
+                let _ = os.write_stdout("]\n")
+            }
+            return final_rc
+        }
+    }
+    run_check_single(target, json_mode, cache_dir_arg, no_cache, load_opts)
+}
+
 fn run_emit_c(
     target: Str,
     out_path: Str,
@@ -334,13 +381,14 @@ fn run_emit_c(
     lib_mode: bool,
     header_path: Str,
     has_header_path: bool,
+    in load_opts: modules.LoadOptions,
 ) -> i32 needs Alloc {
     var sm = source.new()
     var strings = intern.new()
     var diags = diag.new()
     var pool = ast.new()
 
-    let prog = modules.load_program(target, inout sm, inout strings, inout pool, inout diags)
+    let prog = modules.load_program_with_options(target, load_opts, inout sm, inout strings, inout pool, inout diags)
     var c_code = String.new()
     var header_code = String.new()
     if (!diag.has_errors(diags)) and (prog.entry_module_id != modules.INVALID_MOD) {
@@ -398,6 +446,7 @@ fn run_build_native(
     emit_obj: bool,
     cache_dir_arg: Str,
     no_cache: bool,
+    in load_opts: modules.LoadOptions,
 ) -> i32 needs Alloc {
     if !cli_workflows.is_valid_native_target(target_triple) {
         let msg = String.fmt(
@@ -419,7 +468,7 @@ fn run_build_native(
     var diags = diag.new()
     var pool = ast.new()
 
-    let prog = modules.load_program(target, inout sm, inout strings, inout pool, inout diags)
+    let prog = modules.load_program_with_options(target, load_opts, inout sm, inout strings, inout pool, inout diags)
     if diag.has_errors(diags) or (prog.entry_module_id == modules.INVALID_MOD) {
         let report = diag.render_human(diags, sm)
         let _ = os.write_stderr(String.as_str(report))
@@ -545,6 +594,12 @@ fn main(args: view [Str]) -> i32 needs Alloc {
     if cmd == "test" {
         return cli_workflows.run_test(args)
     }
+    if cmd == "lock" {
+        return lockfile.run_lock(args)
+    }
+    if cmd == "pkg" {
+        return cli_pkg.run_pkg(args)
+    }
     if cmd == "query" {
         return query.run_query(args)
     }
@@ -562,6 +617,8 @@ fn main(args: view [Str]) -> i32 needs Alloc {
         var lib_mode = false
         var header_path = ""
         var has_header = false
+        var offline = false
+        var overrides = Vec.[lockfile.DepOverride].new()
         var i: usize = 2usize
         loop {
             if i >= argc { break }
@@ -589,6 +646,31 @@ fn main(args: view [Str]) -> i32 needs Alloc {
                 header_path = Slice.sub(arg, 14usize, Slice.len(arg))
                 has_header = true
                 i = i + 1usize
+            } else if arg == "--offline" {
+                offline = true
+                i = i + 1usize
+            } else if arg == "--override" {
+                if (i + 1usize) >= argc {
+                    let _ = os.write_stderr("stria emit-c: missing value for '--override'\n")
+                    return 1
+                }
+                let parsed = lockfile.parse_dep_override_arg(args[i + 1usize])
+                if !parsed.ok {
+                    let msg = String.fmt("stria emit-c: {}: {}\n", String.as_str(parsed.code), String.as_str(parsed.message))
+                    let _ = os.write_stderr(String.as_str(msg))
+                    return 1
+                }
+                lockfile.set_dep_override(inout overrides, parsed.item)
+                i = i + 2usize
+            } else if (Slice.len(arg) >= 11usize) and (Slice.sub(arg, 0usize, 11usize) == "--override=") {
+                let parsed = lockfile.parse_dep_override_arg(Slice.sub(arg, 11usize, Slice.len(arg)))
+                if !parsed.ok {
+                    let msg = String.fmt("stria emit-c: {}: {}\n", String.as_str(parsed.code), String.as_str(parsed.message))
+                    let _ = os.write_stderr(String.as_str(msg))
+                    return 1
+                }
+                lockfile.set_dep_override(inout overrides, parsed.item)
+                i = i + 1usize
             } else if (Slice.len(arg) > 0usize) and (arg[0usize] == 45u8) {
                 let msg = String.fmt("error: unknown flag '{}'\n", arg)
                 let _ = os.write_stderr(String.as_str(msg))
@@ -614,7 +696,8 @@ fn main(args: view [Str]) -> i32 needs Alloc {
             print_usage()
             return 1
         }
-        return run_emit_c(target, out_path, has_out, lib_mode, header_path, has_header)
+        let load_opts = modules.LoadOptions.{ offline: offline, overrides: move overrides }
+        return run_emit_c(target, out_path, has_out, lib_mode, header_path, has_header, load_opts)
     }
     if cmd == "build-native" {
         var target = ""
@@ -625,6 +708,8 @@ fn main(args: view [Str]) -> i32 needs Alloc {
         var emit_obj = false
         var cache_dir_arg = ""
         var no_cache = false
+        var offline = false
+        var overrides = Vec.[lockfile.DepOverride].new()
         var i: usize = 2usize
         loop {
             if i >= argc { break }
@@ -663,6 +748,31 @@ fn main(args: view [Str]) -> i32 needs Alloc {
             } else if arg == "--no-cache" {
                 no_cache = true
                 i = i + 1usize
+            } else if arg == "--offline" {
+                offline = true
+                i = i + 1usize
+            } else if arg == "--override" {
+                if (i + 1usize) >= argc {
+                    let _ = os.write_stderr("stria build-native: missing value for '--override'\n")
+                    return 1
+                }
+                let parsed = lockfile.parse_dep_override_arg(args[i + 1usize])
+                if !parsed.ok {
+                    let msg = String.fmt("stria build-native: {}: {}\n", String.as_str(parsed.code), String.as_str(parsed.message))
+                    let _ = os.write_stderr(String.as_str(msg))
+                    return 1
+                }
+                lockfile.set_dep_override(inout overrides, parsed.item)
+                i = i + 2usize
+            } else if (Slice.len(arg) >= 11usize) and (Slice.sub(arg, 0usize, 11usize) == "--override=") {
+                let parsed = lockfile.parse_dep_override_arg(Slice.sub(arg, 11usize, Slice.len(arg)))
+                if !parsed.ok {
+                    let msg = String.fmt("stria build-native: {}: {}\n", String.as_str(parsed.code), String.as_str(parsed.message))
+                    let _ = os.write_stderr(String.as_str(msg))
+                    return 1
+                }
+                lockfile.set_dep_override(inout overrides, parsed.item)
+                i = i + 1usize
             } else if (Slice.len(arg) > 0usize) and (arg[0usize] == 45u8) {
                 let msg = String.fmt("error: unknown flag '{}'\n", arg)
                 let _ = os.write_stderr(String.as_str(msg))
@@ -680,12 +790,15 @@ fn main(args: view [Str]) -> i32 needs Alloc {
             print_usage()
             return 1
         }
-        return run_build_native(target, out_path, target_triple, emit_obj, cache_dir_arg, no_cache)
+        let load_opts = modules.LoadOptions.{ offline: offline, overrides: move overrides }
+        return run_build_native(target, out_path, target_triple, emit_obj, cache_dir_arg, no_cache, load_opts)
     }
 
     var json_mode = false
     var cache_dir_arg = ""
     var no_cache = false
+    var offline = false
+    var overrides = Vec.[lockfile.DepOverride].new()
     var path_indices = Vec.[usize].new()
     var i: usize = 2usize
     loop {
@@ -708,6 +821,31 @@ fn main(args: view [Str]) -> i32 needs Alloc {
             i = i + 1usize
         } else if (cmd == "check") and (arg == "--no-cache") {
             no_cache = true
+            i = i + 1usize
+        } else if (cmd == "check") and (arg == "--offline") {
+            offline = true
+            i = i + 1usize
+        } else if (cmd == "check") and (arg == "--override") {
+            if (i + 1usize) >= argc {
+                let _ = os.write_stderr("stria check: missing value for '--override'\n")
+                return 1
+            }
+            let parsed = lockfile.parse_dep_override_arg(args[i + 1usize])
+            if !parsed.ok {
+                let msg = String.fmt("stria check: {}: {}\n", String.as_str(parsed.code), String.as_str(parsed.message))
+                let _ = os.write_stderr(String.as_str(msg))
+                return 1
+            }
+            lockfile.set_dep_override(inout overrides, parsed.item)
+            i = i + 2usize
+        } else if (cmd == "check") and (Slice.len(arg) >= 11usize) and (Slice.sub(arg, 0usize, 11usize) == "--override=") {
+            let parsed = lockfile.parse_dep_override_arg(Slice.sub(arg, 11usize, Slice.len(arg)))
+            if !parsed.ok {
+                let msg = String.fmt("stria check: {}: {}\n", String.as_str(parsed.code), String.as_str(parsed.message))
+                let _ = os.write_stderr(String.as_str(msg))
+                return 1
+            }
+            lockfile.set_dep_override(inout overrides, parsed.item)
             i = i + 1usize
         } else {
             Vec.push(inout path_indices, i)
@@ -742,7 +880,8 @@ fn main(args: view [Str]) -> i32 needs Alloc {
             print_usage()
             return 1
         }
-        return run_check(args[path_indices[0usize]], json_mode, cache_dir_arg, no_cache)
+        let load_opts = modules.LoadOptions.{ offline: offline, overrides: move overrides }
+        return run_check(args[path_indices[0usize]], json_mode, cache_dir_arg, no_cache, load_opts)
     }
 
     print_usage()

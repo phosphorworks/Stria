@@ -15,6 +15,7 @@
 #include <cerrno>
 #include <charconv>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <random>
@@ -418,29 +419,221 @@ struct ResolvedDep
     std::filesystem::path dir;
     std::string source;
     bool overridden = false;
+    bool registryPrefixMatch = false;
 };
+
+std::optional<std::filesystem::path> checkSafeVendoredCandidate(const std::filesystem::path& rootDir,
+                                                                const std::filesystem::path& baseDir,
+                                                                std::string_view alias)
+{
+    if (!isValidPackageName(alias)) {
+        return std::nullopt;
+    }
+    std::error_code rootEc;
+    const auto canonRoot = std::filesystem::weakly_canonical(rootDir, rootEc);
+    if (rootEc) {
+        return std::nullopt;
+    }
+    std::string rootStr = canonRoot.generic_string();
+    while (rootStr.size() > 1U && rootStr.back() == '/') {
+        rootStr.pop_back();
+    }
+    auto isStrictlyUnderRoot = [&](const std::filesystem::path& p) -> std::optional<std::filesystem::path> {
+        std::error_code ec;
+        const auto canonP = std::filesystem::weakly_canonical(p, ec);
+        if (ec) {
+            return std::nullopt;
+        }
+        std::string pStr = canonP.generic_string();
+        while (pStr.size() > 1U && pStr.back() == '/') {
+            pStr.pop_back();
+        }
+        if (pStr == rootStr) {
+            return std::nullopt;
+        }
+        const bool inside = (rootStr == "/")
+            ? (pStr.size() > 1U && pStr.front() == '/')
+            : (pStr.size() > rootStr.size() + 1U && pStr.starts_with(rootStr) && pStr[rootStr.size()] == '/');
+        if (!inside) {
+            return std::nullopt;
+        }
+        return canonP;
+    };
+
+    std::error_code baseEc;
+    const auto baseSt = std::filesystem::symlink_status(baseDir, baseEc);
+    if (baseEc || std::filesystem::is_symlink(baseSt) || !std::filesystem::is_directory(baseSt)) {
+        return std::nullopt;
+    }
+    if (!isStrictlyUnderRoot(baseDir).has_value()) {
+        return std::nullopt;
+    }
+
+    const auto cand = baseDir / std::string(alias);
+    std::error_code candEc;
+    const auto candSt = std::filesystem::symlink_status(cand, candEc);
+    if (candEc || std::filesystem::is_symlink(candSt) || !std::filesystem::is_directory(candSt)) {
+        return std::nullopt;
+    }
+    return isStrictlyUnderRoot(cand);
+}
+
+std::optional<std::filesystem::path> findVendoredDepDir(const Manifest& lockRoot, std::string_view alias)
+{
+    if (lockRoot.hasVendorDir && !lockRoot.vendorDir.empty()) {
+        const auto base = lockRoot.rootDir / lockRoot.vendorDir;
+        if (auto found = checkSafeVendoredCandidate(lockRoot.rootDir, base, alias); found.has_value()) {
+            return found;
+        }
+    }
+    const auto defBase = lockRoot.rootDir / "vendor";
+    return checkSafeVendoredCandidate(lockRoot.rootDir, defBase, alias);
+}
+
+std::string formatRegistrySourcePrefix(const DependencySpec& dep)
+{
+    const std::string& pkgName = dep.package.empty() ? dep.alias : dep.package;
+    return "registry+" + dep.registry + ":" + pkgName + "@" + dep.version + "+";
+}
+
+std::optional<std::filesystem::path> findCachedPkgDirByHex(std::string_view shaHex)
+{
+    if (shaHex.size() != 64U) {
+        return std::nullopt;
+    }
+    const auto cacheRoot = resolvePackageCacheRoot();
+    if (cacheRoot.empty()) {
+        return std::nullopt;
+    }
+    std::error_code ec;
+    const auto cand = cacheRoot / std::string(shaHex);
+    if (std::filesystem::is_directory(cand, ec) && !ec) {
+        return canonicalOrSelf(cand);
+    }
+    return std::nullopt;
+}
+
+std::expected<Manifest, LockError> resolveEffectiveRootManifest(const Manifest& manifest)
+{
+    if (manifest.hasWorkspace) {
+        return manifest;
+    }
+    if (const auto wsPath = findWorkspaceRoot(manifest.rootDir); wsPath.has_value()) {
+        Manifest wsManifest;
+        DiagSink wsDiags;
+        if (!loadManifest(*wsPath, wsManifest, wsDiags)) {
+            std::string detail = "failed to load workspace manifest '" + wsPath->string() + "'";
+            if (!wsDiags.diagnostics().empty()) {
+                detail += ": " + wsDiags.diagnostics().front().message;
+            }
+            return std::unexpected(LockError{"E_LOCK_MANIFEST", std::move(detail)});
+        }
+        return wsManifest;
+    }
+    return manifest;
+}
 
 std::expected<std::vector<ResolvedDep>, LockError>
 collectDependencies(const Manifest& rootManifest,
-                    const std::unordered_map<std::string, std::filesystem::path>& depOverrides)
+                    const std::unordered_map<std::string, std::filesystem::path>& depOverrides,
+                    const Lockfile* existingLock = nullptr)
 {
+    auto effRootExp = resolveEffectiveRootManifest(rootManifest);
+    if (!effRootExp) {
+        return std::unexpected(effRootExp.error());
+    }
+    const Manifest& lockRoot = *effRootExp;
+
+    std::unordered_map<std::string, const LockPackage*> lockedByName;
+    if (existingLock != nullptr) {
+        for (const auto& pkg : existingLock->packages) {
+            lockedByName.emplace(pkg.name, &pkg);
+        }
+    }
+
     std::vector<ResolvedDep> collected;
-    std::unordered_map<std::string, std::filesystem::path> seenNames;
+    std::unordered_map<std::string, std::pair<std::filesystem::path, std::string>> seenNames;
     std::unordered_set<std::string> visitedDirs;
-    visitedDirs.insert(canonicalOrSelf(rootManifest.rootDir).string());
 
     auto visitManifest = [&](auto& self, const Manifest& curManifest) -> std::expected<void, LockError> {
-        for (const auto& dep : curManifest.pathDeps) {
-            std::filesystem::path depDir = dep.path;
+        for (const auto& dep : curManifest.deps) {
+            std::filesystem::path depDir;
+            std::string depSource;
             bool isOverridden = false;
+            bool isRegPrefix = false;
+
             if (const auto ovIt = depOverrides.find(dep.alias); ovIt != depOverrides.end()) {
                 depDir = ovIt->second;
                 isOverridden = true;
+                depSource = formatSourceSpec(lockRoot.rootDir, canonicalOrSelf(depDir));
+            } else if (dep.kind == DepKind::Path) {
+                depDir = dep.path;
+                depSource = formatSourceSpec(lockRoot.rootDir, canonicalOrSelf(depDir));
+                std::error_code dirEc;
+                if (!std::filesystem::is_directory(depDir, dirEc) || dirEc) {
+                    if (const auto vDir = findVendoredDepDir(lockRoot, dep.alias); vDir.has_value()) {
+                        depDir = *vDir;
+                    }
+                }
+            } else if (dep.kind == DepKind::Git) {
+                depSource = "git+" + dep.gitUrl + "#" + dep.rev;
+                if (const auto vDir = findVendoredDepDir(lockRoot, dep.alias); vDir.has_value()) {
+                    depDir = *vDir;
+                } else if (const auto lIt = lockedByName.find(dep.alias); lIt != lockedByName.end()
+                           && lIt->second->source == depSource && lIt->second->digest.starts_with("sha256:")) {
+                    const auto hex = std::string_view(lIt->second->digest).substr(7U);
+                    if (const auto cDir = findCachedPkgDirByHex(hex); cDir.has_value()) {
+                        depDir = *cDir;
+                    }
+                }
+            } else if (dep.kind == DepKind::Url) {
+                depSource = "url+" + dep.url + "#sha256:" + dep.sha256;
+                if (const auto vDir = findVendoredDepDir(lockRoot, dep.alias); vDir.has_value()) {
+                    depDir = *vDir;
+                } else if (const auto cDir = findCachedPkgDirByHex(dep.sha256); cDir.has_value()) {
+                    depDir = *cDir;
+                } else if (const auto lIt = lockedByName.find(dep.alias); lIt != lockedByName.end()
+                           && lIt->second->source == depSource && lIt->second->digest.starts_with("sha256:")) {
+                    const auto hex = std::string_view(lIt->second->digest).substr(7U);
+                    if (const auto cDir2 = findCachedPkgDirByHex(hex); cDir2.has_value()) {
+                        depDir = *cDir2;
+                    }
+                }
+            } else {
+                // Registry dependency
+                const std::string regPrefix = formatRegistrySourcePrefix(dep);
+                depSource = regPrefix;
+                isRegPrefix = true;
+                if (const auto vDir = findVendoredDepDir(lockRoot, dep.alias); vDir.has_value()) {
+                    depDir = *vDir;
+                }
+                if (const auto lIt = lockedByName.find(dep.alias); lIt != lockedByName.end()) {
+                    const std::string& lSrc = lIt->second->source;
+                    if (lSrc.starts_with(regPrefix)) {
+                        depSource = lSrc;
+                        isRegPrefix = false;
+                        if (depDir.empty()) {
+                            const auto shaPos = lSrc.rfind("#sha256:");
+                            if (shaPos != std::string::npos) {
+                                const auto archHex = std::string_view(lSrc).substr(shaPos + 8U);
+                                if (const auto cDir = findCachedPkgDirByHex(archHex); cDir.has_value()) {
+                                    depDir = *cDir;
+                                }
+                            }
+                            if (depDir.empty() && lIt->second->digest.starts_with("sha256:")) {
+                                const auto hex = std::string_view(lIt->second->digest).substr(7U);
+                                if (const auto cDir = findCachedPkgDirByHex(hex); cDir.has_value()) {
+                                    depDir = *cDir;
+                                }
+                            }
+                        }
+                    }
+                }
             }
-            const auto canonDep = canonicalOrSelf(depDir);
 
+            const auto canonDep = depDir.empty() ? std::filesystem::path{} : canonicalOrSelf(depDir);
             std::error_code ec;
-            if (!std::filesystem::is_directory(canonDep, ec) || ec) {
+            if (canonDep.empty() || !std::filesystem::is_directory(canonDep, ec) || ec) {
                 return std::unexpected(
                     LockError{"E_LOCK_DEP_MISSING",
                               "dependency '" + dep.alias + "' directory does not exist: '" + depDir.string() + "'"});
@@ -448,21 +641,21 @@ collectDependencies(const Manifest& rootManifest,
 
             const auto existing = seenNames.find(dep.alias);
             if (existing != seenNames.end()) {
-                if (existing->second != canonDep) {
+                if (existing->second.first != canonDep || existing->second.second != depSource) {
                     return std::unexpected(LockError{"E_LOCK_CONFLICT",
-                                                     "conflicting paths for dependency '" + dep.alias + "': '"
-                                                         + existing->second.string() + "' vs '" + canonDep.string()
-                                                         + "'"});
+                                                     "conflicting specifications for dependency '" + dep.alias + "': '"
+                                                         + existing->second.second + "' vs '" + depSource + "'"});
                 }
                 continue;
             }
-            seenNames.emplace(dep.alias, canonDep);
+            seenNames.emplace(dep.alias, std::make_pair(canonDep, depSource));
 
             ResolvedDep rd;
             rd.name = dep.alias;
             rd.dir = canonDep;
-            rd.source = formatSourceSpec(rootManifest.rootDir, canonDep);
+            rd.source = depSource;
             rd.overridden = isOverridden;
+            rd.registryPrefixMatch = isRegPrefix;
             collected.push_back(std::move(rd));
 
             if (!visitedDirs.insert(canonDep.string()).second) {
@@ -488,8 +681,38 @@ collectDependencies(const Manifest& rootManifest,
         return {};
     };
 
-    if (auto res = visitManifest(visitManifest, rootManifest); !res) {
+    visitedDirs.insert(canonicalOrSelf(lockRoot.rootDir).string());
+    if (auto res = visitManifest(visitManifest, lockRoot); !res) {
         return std::unexpected(res.error());
+    }
+
+    if (lockRoot.hasWorkspace) {
+        for (const auto& memRel : lockRoot.workspaceMembers) {
+            const auto memDir = canonicalOrSelf(lockRoot.rootDir / memRel);
+            const auto memManifestPath = memDir / "stria.toml";
+            std::error_code mfEc;
+            if (!std::filesystem::is_regular_file(memManifestPath, mfEc) || mfEc) {
+                return std::unexpected(LockError{"E_LOCK_MANIFEST",
+                                                 "workspace member '" + memRel + "' is missing stria.toml at '"
+                                                     + memManifestPath.string() + "'"});
+            }
+            Manifest memManifest;
+            DiagSink memDiags;
+            if (!loadManifest(memManifestPath, memManifest, memDiags)) {
+                std::string detail = "failed to load workspace member manifest '" + memManifestPath.string() + "'";
+                if (!memDiags.diagnostics().empty()) {
+                    detail += ": " + memDiags.diagnostics().front().message;
+                }
+                return std::unexpected(LockError{"E_LOCK_MANIFEST", std::move(detail)});
+            }
+            if (memManifest.hasWorkspace) {
+                return std::unexpected(LockError{
+                    "E_LOCK_MANIFEST", "nested [workspace] is not allowed in workspace member '" + memRel + "'"});
+            }
+            if (auto sub = visitManifest(visitManifest, memManifest); !sub) {
+                return std::unexpected(sub.error());
+            }
+        }
     }
 
     std::sort(collected.begin(), collected.end(), [](const ResolvedDep& a, const ResolvedDep& b) {
@@ -533,8 +756,13 @@ std::expected<std::string, LockError> computeDependencyDigest(const std::filesys
         return std::unexpected(
             LockError{"E_LOCK_IO", "failed to scan dependency directory '" + canonDir.string() + "': " + ec.message()});
     }
+    static constexpr int kMaxWalkDepth = 64;
     const std::filesystem::recursive_directory_iterator end;
     while (it != end) {
+        if (it.depth() >= kMaxWalkDepth) {
+            return std::unexpected(LockError{
+                "E_LOCK_IO", "dependency directory '" + canonDir.string() + "' exceeds maximum nesting depth (64)"});
+        }
         const auto& entry = *it;
         std::error_code entryEc;
         if (entry.is_symlink(entryEc) || entryEc) {
@@ -582,9 +810,44 @@ std::expected<std::string, LockError> computeDependencyDigest(const std::filesys
     return "sha256:" + sha.finalHex();
 }
 
+std::filesystem::path resolvePackageCacheRoot()
+{
+    if (const char* envDir = std::getenv("STRIA_CACHE_DIR"); envDir != nullptr && envDir[0] != '\0') {
+        return std::filesystem::path(envDir) / "pkg";
+    }
+    if (const char* xdg = std::getenv("XDG_CACHE_HOME"); xdg != nullptr && xdg[0] != '\0') {
+        const std::filesystem::path xdgPath(xdg);
+        if (xdgPath.is_absolute()) {
+            return xdgPath / "stria" / "pkg";
+        }
+    }
+    if (const char* home = std::getenv("HOME"); home != nullptr && home[0] != '\0') {
+        const std::filesystem::path homePath(home);
+        if (homePath.is_absolute()) {
+            return homePath / ".cache" / "stria" / "pkg";
+        }
+    }
+    return {};
+}
+
+std::filesystem::path resolveLockfilePath(const Manifest& manifest)
+{
+    if (!manifest.hasWorkspace) {
+        if (const auto wsPath = findWorkspaceRoot(manifest.rootDir); wsPath.has_value()) {
+            return wsPath->parent_path() / "stria.lock";
+        }
+    }
+    return manifest.rootDir / "stria.lock";
+}
+
 std::expected<Lockfile, LockError> buildLockfile(const Manifest& manifest)
 {
-    auto deps = LockfileDetail::collectDependencies(manifest, {});
+    const auto lockPath = resolveLockfilePath(manifest);
+    std::optional<Lockfile> existingLock;
+    if (auto loaded = loadLockfile(lockPath); loaded.has_value()) {
+        existingLock = std::move(*loaded);
+    }
+    auto deps = LockfileDetail::collectDependencies(manifest, {}, existingLock ? &(*existingLock) : nullptr);
     if (!deps) {
         return std::unexpected(deps.error());
     }
@@ -899,13 +1162,13 @@ std::expected<void, LockError>
 verifyLockfileOffline(const Manifest& manifest,
                       const std::unordered_map<std::string, std::filesystem::path>& depOverrides)
 {
-    const auto lockPath = manifest.rootDir / "stria.lock";
+    const auto lockPath = resolveLockfilePath(manifest);
     auto lock = loadLockfile(lockPath);
     if (!lock) {
         return std::unexpected(lock.error());
     }
 
-    auto deps = LockfileDetail::collectDependencies(manifest, depOverrides);
+    auto deps = LockfileDetail::collectDependencies(manifest, depOverrides, &(*lock));
     if (!deps) {
         return std::unexpected(deps.error());
     }
@@ -930,7 +1193,9 @@ verifyLockfileOffline(const Manifest& manifest,
                                                  + "' is declared in stria.toml but missing from '" + lockPath.string()
                                                  + "' (run 'stria lock' to update)"});
         }
-        if (it->second->source != dep.source) {
+        const bool sourceMatches =
+            dep.registryPrefixMatch ? it->second->source.starts_with(dep.source) : (it->second->source == dep.source);
+        if (!sourceMatches) {
             return std::unexpected(LockError{"E_LOCK_SOURCE_MISMATCH",
                                              "dependency '" + dep.name + "' source mismatch against '"
                                                  + lockPath.string() + "' (expected '" + it->second->source + "', got '"
@@ -958,6 +1223,94 @@ verifyLockfileOffline(const Manifest& manifest,
         }
     }
 
+    return {};
+}
+
+std::expected<void, LockError>
+resolveManifestDependencies(Manifest& manifest,
+                            const std::unordered_map<std::string, std::filesystem::path>& depOverrides, bool offline,
+                            const Manifest* rootContext)
+{
+    const Manifest& contextManifest = rootContext ? *rootContext : manifest;
+    if (offline && rootContext == nullptr) {
+        if (auto verify = verifyLockfileOffline(manifest, depOverrides); !verify) {
+            return verify;
+        }
+    }
+
+    auto effRootExp = LockfileDetail::resolveEffectiveRootManifest(contextManifest);
+    if (!effRootExp) {
+        return std::unexpected(effRootExp.error());
+    }
+    const Manifest& lockRoot = *effRootExp;
+
+    const auto lockPath = resolveLockfilePath(contextManifest);
+    std::optional<Lockfile> lock;
+    if (auto loaded = loadLockfile(lockPath); loaded.has_value()) {
+        lock = std::move(*loaded);
+    }
+
+    std::unordered_map<std::string, const LockPackage*> lockedByName;
+    if (lock) {
+        for (const auto& pkg : lock->packages) {
+            lockedByName.emplace(pkg.name, &pkg);
+        }
+    }
+
+    manifest.pathDeps.clear();
+    for (const auto& dep : manifest.deps) {
+        std::filesystem::path resolvedDir;
+        if (const auto ovIt = depOverrides.find(dep.alias); ovIt != depOverrides.end()) {
+            resolvedDir = LockfileDetail::canonicalOrSelf(ovIt->second);
+        } else if (dep.kind == DepKind::Path) {
+            resolvedDir = dep.path;
+            std::error_code ec;
+            if (!std::filesystem::is_directory(resolvedDir, ec) || ec) {
+                if (const auto vDir = LockfileDetail::findVendoredDepDir(lockRoot, dep.alias); vDir.has_value()) {
+                    resolvedDir = *vDir;
+                }
+            }
+        } else {
+            if (const auto vDir = LockfileDetail::findVendoredDepDir(lockRoot, dep.alias); vDir.has_value()) {
+                resolvedDir = *vDir;
+            } else if (dep.kind == DepKind::Url) {
+                if (const auto cDir = LockfileDetail::findCachedPkgDirByHex(dep.sha256); cDir.has_value()) {
+                    resolvedDir = *cDir;
+                }
+            }
+            if (resolvedDir.empty()) {
+                if (const auto lIt = lockedByName.find(dep.alias); lIt != lockedByName.end()) {
+                    bool sourceMatches = false;
+                    if (dep.kind == DepKind::Git) {
+                        sourceMatches = (lIt->second->source == ("git+" + dep.gitUrl + "#" + dep.rev));
+                    } else if (dep.kind == DepKind::Url) {
+                        sourceMatches = (lIt->second->source == ("url+" + dep.url + "#sha256:" + dep.sha256));
+                    } else if (dep.kind == DepKind::Registry) {
+                        sourceMatches =
+                            lIt->second->source.starts_with(LockfileDetail::formatRegistrySourcePrefix(dep));
+                    }
+                    if (sourceMatches) {
+                        const auto shaPos = lIt->second->source.rfind("#sha256:");
+                        if (shaPos != std::string::npos) {
+                            const auto archHex = std::string_view(lIt->second->source).substr(shaPos + 8U);
+                            if (const auto cDir = LockfileDetail::findCachedPkgDirByHex(archHex); cDir.has_value()) {
+                                resolvedDir = *cDir;
+                            }
+                        }
+                        if (resolvedDir.empty() && lIt->second->digest.starts_with("sha256:")) {
+                            const auto hex = std::string_view(lIt->second->digest).substr(7U);
+                            if (const auto cDir = LockfileDetail::findCachedPkgDirByHex(hex); cDir.has_value()) {
+                                resolvedDir = *cDir;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if (!resolvedDir.empty()) {
+            manifest.pathDeps.push_back(PathDependency{dep.alias, resolvedDir});
+        }
+    }
     return {};
 }
 

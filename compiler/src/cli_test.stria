@@ -7,6 +7,7 @@ import ast
 import diag
 import intern
 import lexer
+import lockfile
 import manifest
 import modules
 import parser
@@ -44,6 +45,8 @@ pub struct TestCliOptions {
     has_cc: bool,
     no_tests_policy: String,
     has_no_tests_cli: bool,
+    offline: bool,
+    overrides: Vec[lockfile.DepOverride],
 }
 
 pub struct PreparedTestHarness {
@@ -183,6 +186,8 @@ fn empty_test_cli_options() -> TestCliOptions needs Alloc {
         has_cc: false,
         no_tests_policy: String.from_str("ok"),
         has_no_tests_cli: false,
+        offline: false,
+        overrides: Vec.[lockfile.DepOverride].new(),
     }
 }
 
@@ -198,6 +203,8 @@ pub fn parse_test_args(args: view [Str]) -> TestCliOptions needs Alloc {
     var has_cc = false
     var no_tests_policy = "ok"
     var has_no_tests_cli = false
+    var offline = false
+    var overrides = Vec.[lockfile.DepOverride].new()
 
     for k in 2usize..argc {
         if args[k] == "--json" {
@@ -274,6 +281,32 @@ pub fn parse_test_args(args: view [Str]) -> TestCliOptions needs Alloc {
             no_tests_policy = Slice.sub(arg, 11usize, Slice.len(arg))
             has_no_tests_cli = true
             i = i + 1usize
+        } else if arg == "--offline" {
+            offline = true
+            i = i + 1usize
+        } else if arg == "--override" {
+            if (i + 1usize) >= argc {
+                emit_test_error(json_mode, "missing value for '--override'")
+                return empty_test_cli_options()
+            }
+            let parsed = lockfile.parse_dep_override_arg(args[i + 1usize])
+            if !parsed.ok {
+                let msg = String.fmt("{}: {}", String.as_str(parsed.code), String.as_str(parsed.message))
+                emit_test_error(json_mode, String.as_str(msg))
+                return empty_test_cli_options()
+            }
+            lockfile.set_dep_override(inout overrides, parsed.item)
+            i = i + 2usize
+        } else if manifest.starts_with(arg, "--override=") {
+            let val = Slice.sub(arg, 11usize, Slice.len(arg))
+            let parsed = lockfile.parse_dep_override_arg(val)
+            if !parsed.ok {
+                let msg = String.fmt("{}: {}", String.as_str(parsed.code), String.as_str(parsed.message))
+                emit_test_error(json_mode, String.as_str(msg))
+                return empty_test_cli_options()
+            }
+            lockfile.set_dep_override(inout overrides, parsed.item)
+            i = i + 1usize
         } else if (Slice.len(arg) > 0usize) and (arg[0usize] == '-') {
             let msg = String.fmt("unknown flag '{}'", arg)
             emit_test_error(json_mode, String.as_str(msg))
@@ -310,6 +343,8 @@ pub fn parse_test_args(args: view [Str]) -> TestCliOptions needs Alloc {
         has_cc: has_cc,
         no_tests_policy: String.from_str(no_tests_policy),
         has_no_tests_cli: has_no_tests_cli,
+        offline: offline,
+        overrides: move overrides,
     }
 }
 
@@ -519,7 +554,21 @@ pub fn prepare_test_harness(
     let filter = String.as_str(opts.filter)
     let json_mode = opts.json_mode
 
-    var prog = modules.load_program(input_path, inout sm, inout strings, inout pool, inout diags)
+    var ov_copy = Vec.[lockfile.DepOverride].with_capacity(Vec.len(opts.overrides))
+    for oi in 0usize..Vec.len(opts.overrides) {
+        Vec.push(
+            inout ov_copy,
+            lockfile.DepOverride.{
+                name: String.from_str(String.as_str(opts.overrides[oi].name)),
+                path: String.from_str(String.as_str(opts.overrides[oi].path)),
+            },
+        )
+    }
+    let load_opts = modules.LoadOptions.{
+        offline: opts.offline,
+        overrides: move ov_copy,
+    }
+    var prog = modules.load_program_with_options(input_path, load_opts, inout sm, inout strings, inout pool, inout diags)
     if diag.has_errors(diags) or (prog.entry_module_id == modules.INVALID_MOD) {
         if diag.has_errors(diags) {
             emit_test_diags(json_mode, diags, sm)

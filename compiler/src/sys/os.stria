@@ -262,6 +262,17 @@ pub fn write_file(path: Str, data: Str) -> bool {
     ok
 }
 
+pub fn write_file_nofollow(path: Str, data: view [u8]) -> bool {
+    let flags = linux.O_WRONLY | linux.O_CREAT | linux.O_TRUNC | linux.O_NOFOLLOW | linux.O_CLOEXEC
+    let fd = linux.openat(linux.AT_FDCWD, path, flags, 0x1A4u32) // 0644
+    if fd < 0 {
+        return false
+    }
+    let ok = write_all_fd(fd, data)
+    let closed = linux.close(fd) == 0
+    ok and closed
+}
+
 pub fn write_executable_file(path: Str, data: view [u8]) -> bool {
     let flags = linux.O_WRONLY | linux.O_CREAT | linux.O_TRUNC | linux.O_CLOEXEC
     let fd = linux.openat(linux.AT_FDCWD, path, flags, 0x1EDu32) // 0755
@@ -393,6 +404,185 @@ pub fn remove_dir_all(p: Str) -> bool needs Alloc {
         ok = false
     })
     ok
+}
+
+pub fn rename_path(from: Str, to: Str) -> bool {
+    var ok = true
+    let _ = (fs.rename(from, to) catch |_| {
+        ok = false
+    })
+    ok
+}
+
+pub fn read_link(p: Str) -> Option[String] needs Alloc {
+    var buf_cap: usize = 512usize
+    loop {
+        var buf = Vec.[u8].with_capacity(buf_cap)
+        Vec.resize(inout buf, buf_cap, 0u8)
+        var s = Vec.as_mut_slice(inout buf)
+        let n = linux.readlinkat(linux.AT_FDCWD, p, inout s)
+        if n < 0i64 {
+            return Option.[String].None
+        }
+        let nu = usize.trunc(n)
+        if nu < buf_cap {
+            let res = String.from_str(Slice.sub(Vec.as_slice(buf), 0usize, nu))
+            return Option.[String].Some(move res)
+        }
+        if buf_cap >= 65536usize {
+            return Option.[String].None
+        }
+        buf_cap = buf_cap * 2usize
+    }
+}
+
+fn pop_path_segment(in cur: String) -> String needs Alloc {
+    let s = String.as_str(cur)
+    let n = Slice.len(s)
+    if n <= 1usize {
+        return String.from_str("/")
+    }
+    var i = n
+    loop {
+        if i == 0usize {
+            return String.from_str("/")
+        }
+        i = i - 1usize
+        if s[i] == '/' {
+            if i == 0usize {
+                return String.from_str("/")
+            }
+            return String.from_str(Slice.sub(s, 0usize, i))
+        }
+    }
+    String.from_str("/")
+}
+
+// Weakly canonicalizes a path component-by-component, resolving symlinks before collapsing `..`.
+// Returns None if cwd fails or symlink resolution exceeds 40 hops.
+pub fn canonicalize_checked(p: Str) -> Option[String] needs Alloc {
+    if Slice.len(p) == 0usize {
+        return Option.[String].None
+    }
+    var pending = if path.is_absolute(p) {
+        String.from_str(p)
+    } else {
+        match cwd() {
+            .Some(c) => path.join(String.as_str(c), p),
+            .None => { return Option.[String].None }
+        }
+    }
+    var resolved = String.from_str("/")
+    var pos: usize = 0usize
+    var hops: u32 = 0u32
+    loop {
+        let pend_s = String.as_str(pending)
+        let n = Slice.len(pend_s)
+        loop {
+            if (pos < n) and (pend_s[pos] == '/') {
+                pos = pos + 1usize
+            } else {
+                break
+            }
+        }
+        if pos >= n {
+            break
+        }
+        var end = pos
+        loop {
+            if (end < n) and (pend_s[end] != '/') {
+                end = end + 1usize
+            } else {
+                break
+            }
+        }
+        let seg = Slice.sub(pend_s, pos, end)
+        pos = end
+        if seg == "." {
+            continue
+        }
+        if seg == ".." {
+            resolved = pop_path_segment(resolved)
+            continue
+        }
+        let next_path = if String.as_str(resolved) == "/" {
+            String.fmt("/{}", seg)
+        } else {
+            String.fmt("{}/{}", String.as_str(resolved), seg)
+        }
+        match read_link(String.as_str(next_path)) {
+            .Some(target) => {
+                hops = hops + 1u32
+                if hops > 40u32 {
+                    return Option.[String].None
+                }
+                let t_s = String.as_str(target)
+                var rest_start = pos
+                loop {
+                    if (rest_start < n) and (pend_s[rest_start] == '/') {
+                        rest_start = rest_start + 1usize
+                    } else {
+                        break
+                    }
+                }
+                let next_pending = if rest_start < n {
+                    let rem = Slice.sub(pend_s, rest_start, n)
+                    if (Slice.len(t_s) > 0usize) and (t_s[Slice.len(t_s) - 1usize] == '/') {
+                        String.fmt("{}{}", t_s, rem)
+                    } else {
+                        String.fmt("{}/{}", t_s, rem)
+                    }
+                } else {
+                    String.from_str(t_s)
+                }
+                if path.is_absolute(t_s) {
+                    resolved = String.from_str("/")
+                }
+                pending = move next_pending
+                pos = 0usize
+            }
+            .None => {
+                resolved = move next_path
+            }
+        }
+    }
+    Option.[String].Some(move resolved)
+}
+
+// Weakly canonicalizes a path, falling back to lexical normalization only if canonicalize_checked fails.
+pub fn canonicalize(p: Str) -> String needs Alloc {
+    match canonicalize_checked(p) {
+        .Some(c) => move c,
+        .None => path.normalize(p),
+    }
+}
+
+pub fn make_temp_dir_in(parent_dir: Str, prefix: Str) -> Option[String] needs Alloc {
+    let plen = Slice.len(prefix)
+    if (plen == 0usize) or (Slice.len(parent_dir) == 0usize) {
+        return Option.[String].None
+    }
+    for i in 0usize..plen {
+        if (prefix[i] == '/') or (prefix[i] == 0u8) {
+            return Option.[String].None
+        }
+    }
+    if !mkdir_all(parent_dir) {
+        return Option.[String].None
+    }
+    let pid = i64.from(linux.getpid())
+    for attempt in 0u32..32u32 {
+        let leaf = String.fmt("{}_{}_{}_{}", prefix, pid, attempt, rand_u64())
+        let cand = path.join(parent_dir, String.as_str(leaf))
+        let rc = linux.mkdirat(linux.AT_FDCWD, String.as_str(cand), 0x1C0u32) // 0700
+        if rc == 0 {
+            return Option.[String].Some(move cand)
+        }
+        if rc != -linux.EEXIST {
+            return Option.[String].None
+        }
+    }
+    Option.[String].None
 }
 
 pub fn write_file_atomic(file_path: Str, data: Str) -> bool needs Alloc {

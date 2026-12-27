@@ -25,6 +25,36 @@ struct PathDependency
     std::filesystem::path path;
 };
 
+enum class DepKind : uint8_t {
+    Path,
+    Git,
+    Url,
+    Registry,
+};
+
+struct DependencySpec
+{
+    std::string alias;
+    DepKind kind = DepKind::Path;
+    std::filesystem::path path;
+    std::string rawPath;
+    std::string gitUrl;
+    std::string rev;
+    std::string url;
+    std::string sha256;
+    std::string registry;
+    std::string version;
+    std::string package;
+};
+
+struct RegistrySpec
+{
+    std::string name;
+    std::string indexUrl;
+    std::filesystem::path localPath;
+    bool isLocalPath = false;
+};
+
 struct CHeaderEntry
 {
     std::string module;
@@ -63,6 +93,12 @@ struct Manifest
     std::vector<std::string> ffiModules;
     std::vector<std::string> allowFfiDeps;
     std::vector<PathDependency> pathDeps;
+    std::vector<DependencySpec> deps;
+    std::vector<RegistrySpec> registries;
+    bool hasWorkspace = false;
+    std::vector<std::string> workspaceMembers;
+    std::string vendorDir;
+    bool hasVendorDir = false;
     std::vector<DepRule> depRules;
     std::vector<CHeaderEntry> cHeaders;
     std::vector<CSourceEntry> cSources;
@@ -71,6 +107,11 @@ struct Manifest
     uint32_t truncateDiff = 4096;
     std::filesystem::path rootDir;
     std::filesystem::path manifestPath;
+
+    [[nodiscard]] bool isVirtualWorkspace() const
+    {
+        return hasWorkspace && packageName.empty();
+    }
 };
 
 // Parse a `stria.toml` project manifest file.
@@ -79,10 +120,19 @@ bool loadManifest(const std::filesystem::path& path, Manifest& out, DiagSink& di
 // Search upward from `startDir` for the nearest `stria.toml`.
 std::optional<std::filesystem::path> findManifestUpward(const std::filesystem::path& startDir);
 
+// Search upward from `startDir` for an enclosing `[workspace]` manifest that lists `startDir` as a member
+// (or is itself the workspace root).
+std::optional<std::filesystem::path> findWorkspaceRoot(const std::filesystem::path& startDir);
+
 // Match a slash-separated module path (e.g. `core/math/vec2`) against a glob pattern (`core/**`, `sys/*`, `ui/view`).
 bool matchModuleGlob(std::string_view pattern, std::string_view modPath);
 
-// Validate safe FFI identifiers, preprocessor defines, C++ standards and paths.
+// Validate safe FFI identifiers, preprocessor defines, C++ standards, package names, URLs and paths.
+bool isValidPackageName(std::string_view value);
+bool isValidHexString(std::string_view value, size_t expectedLen);
+bool isSafeGitUrl(std::string_view value);
+bool isSafeArchiveUrl(std::string_view value);
+bool isValidSemver(std::string_view value);
 bool isSafeFfiIdentifier(std::string_view value);
 bool isSafeDefineString(std::string_view value);
 bool isSafeCppStd(std::string_view value);

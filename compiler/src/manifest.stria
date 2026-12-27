@@ -10,9 +10,35 @@ import std/text/str as tstr
 import std/toml as toml
 import sys/os as os
 
+pub const DEP_PATH: u8 = 0u8
+pub const DEP_GIT: u8 = 1u8
+pub const DEP_URL: u8 = 2u8
+pub const DEP_REGISTRY: u8 = 3u8
+
 pub struct PathDep {
     alias: String,
     path: String,
+}
+
+pub struct DepSpec {
+    alias: String,
+    kind: u8,
+    path: String,
+    raw_path: String,
+    git_url: String,
+    rev: String,
+    url: String,
+    sha256: String,
+    registry: String,
+    version: String,
+    package_name: String,
+}
+
+pub struct RegistrySpec {
+    name: String,
+    index_url: String,
+    local_path: String,
+    is_local_path: bool,
 }
 
 pub struct DepRule {
@@ -55,6 +81,12 @@ pub struct Manifest {
     ffi_modules: Vec[String],
     allow_ffi_deps: Vec[String],
     path_deps: Vec[PathDep],
+    deps: Vec[DepSpec],
+    registries: Vec[RegistrySpec],
+    has_workspace: bool,
+    workspace_members: Vec[String],
+    vendor_dir: String,
+    has_vendor_dir: bool,
     dep_rules: Vec[DepRule],
     c_headers: Vec[CHeaderEntry],
     c_sources: Vec[CSourceEntry],
@@ -76,6 +108,12 @@ pub fn empty() -> Manifest needs Alloc {
         ffi_modules: Vec.[String].new(),
         allow_ffi_deps: Vec.[String].new(),
         path_deps: Vec.[PathDep].new(),
+        deps: Vec.[DepSpec].new(),
+        registries: Vec.[RegistrySpec].new(),
+        has_workspace: false,
+        workspace_members: Vec.[String].new(),
+        vendor_dir: String.new(),
+        has_vendor_dir: false,
         dep_rules: Vec.[DepRule].new(),
         c_headers: Vec.[CHeaderEntry].new(),
         c_sources: Vec.[CSourceEntry].new(),
@@ -85,6 +123,10 @@ pub fn empty() -> Manifest needs Alloc {
         root_dir: String.new(),
         manifest_path: String.new(),
     }
+}
+
+pub fn is_virtual_workspace(in m: Manifest) -> bool {
+    m.has_workspace and String.is_empty(m.package_name)
 }
 
 pub fn trim(s: Str) -> Str {
@@ -320,6 +362,261 @@ pub fn is_safe_cpp_std(value: Str) -> bool {
     true
 }
 
+pub fn is_valid_hex_string(value: Str, expected_len: usize) -> bool {
+    if Slice.len(value) != expected_len {
+        return false
+    }
+    for i in 0usize..expected_len {
+        let c = value[i]
+        let ok = ((c >= '0') and (c <= '9')) or ((c >= 'a') and (c <= 'f')) or ((c >= 'A') and (c <= 'F'))
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+pub fn to_lower_ascii(s: Str) -> String needs Alloc {
+    let n = Slice.len(s)
+    var buf = Vec.[u8].with_capacity(n)
+    for i in 0usize..n {
+        let c = s[i]
+        if (c >= 'A') and (c <= 'Z') {
+            Vec.push(inout buf, c + 32u8)
+        } else {
+            Vec.push(inout buf, c)
+        }
+    }
+    String.from_str(Vec.as_slice(buf))
+}
+
+fn has_valid_url_authority(value: Str, scheme_len: usize, is_file_scheme: bool) -> bool {
+    let n = Slice.len(value)
+    if n <= scheme_len {
+        return false
+    }
+    if is_file_scheme {
+        // Require a non-empty path after file:// and reject leading '-'
+        return value[scheme_len] != '-'
+    }
+    // Extract authority up to first '/', '?', or '#'.
+    var auth_end = scheme_len
+    loop {
+        if auth_end >= n {
+            break
+        }
+        let c = value[auth_end]
+        if (c == '/') or (c == '?') or (c == '#') {
+            break
+        }
+        auth_end = auth_end + 1usize
+    }
+    if auth_end <= scheme_len {
+        return false
+    }
+    // Strip optional userinfo up to last '@'.
+    var host_start = scheme_len
+    for i in scheme_len..auth_end {
+        if value[i] == '@' {
+            host_start = i + 1usize
+        }
+    }
+    if host_start >= auth_end {
+        return false
+    }
+    if value[host_start] == '-' {
+        return false
+    }
+    true
+}
+
+pub fn is_safe_git_url(value: Str) -> bool {
+    let n = Slice.len(value)
+    if (n == 0usize) or (value[0usize] == '-') {
+        return false
+    }
+    if starts_with(value, "ext::") or tstr.contains(value, "::") {
+        return false
+    }
+    var scheme_len: usize = 0usize
+    var is_file = false
+    if starts_with(value, "https://") {
+        scheme_len = 8usize
+    } else if starts_with(value, "http://") {
+        scheme_len = 7usize
+    } else if starts_with(value, "ssh://") {
+        scheme_len = 6usize
+    } else if starts_with(value, "git://") {
+        scheme_len = 6usize
+    } else if starts_with(value, "file://") {
+        scheme_len = 7usize
+        is_file = true
+    } else {
+        return false
+    }
+    if !has_valid_url_authority(value, scheme_len, is_file) {
+        return false
+    }
+    for i in 0usize..n {
+        let c = value[i]
+        if (c <= 0x20u8) or (c == 0x7Fu8) or (c == '"') or (c == '\'') or (c == '`') or (c == ';') {
+            return false
+        }
+    }
+    true
+}
+
+pub fn is_safe_archive_url(value: Str) -> bool {
+    let n = Slice.len(value)
+    if (n == 0usize) or (value[0usize] == '-') {
+        return false
+    }
+    var scheme_len: usize = 0usize
+    var is_file = false
+    if starts_with(value, "https://") {
+        scheme_len = 8usize
+    } else if starts_with(value, "http://") {
+        scheme_len = 7usize
+    } else if starts_with(value, "file://") {
+        scheme_len = 7usize
+        is_file = true
+    } else {
+        return false
+    }
+    if !has_valid_url_authority(value, scheme_len, is_file) {
+        return false
+    }
+    for i in 0usize..n {
+        let c = value[i]
+        if (c <= 0x20u8) or (c == 0x7Fu8) or (c == '"') or (c == '\'') or (c == '`') or (c == ';') {
+            return false
+        }
+    }
+    true
+}
+
+fn is_semver_ident_char(c: u8) -> bool {
+    ((c >= '0') and (c <= '9')) or ((c >= 'a') and (c <= 'z')) or ((c >= 'A') and (c <= 'Z')) or (c == '-')
+}
+
+fn parse_semver_dot_idents(value: Str, start: usize, end: usize, disallow_numeric_leading_zero: bool) -> bool {
+    if start >= end {
+        return false
+    }
+    var pos = start
+    loop {
+        if pos >= end {
+            return false
+        }
+        let id_start = pos
+        var all_digits = true
+        loop {
+            if (pos >= end) or (value[pos] == '.') {
+                break
+            }
+            let c = value[pos]
+            if !is_semver_ident_char(c) {
+                return false
+            }
+            if (c < '0') or (c > '9') {
+                all_digits = false
+            }
+            pos = pos + 1usize
+        }
+        let id_len = pos - id_start
+        if id_len == 0usize {
+            return false
+        }
+        if disallow_numeric_leading_zero and all_digits and (id_len > 1usize) and (value[id_start] == '0') {
+            return false
+        }
+        if pos == end {
+            return true
+        }
+        // Advance past '.' and require another identifier.
+        pos = pos + 1usize
+        if pos >= end {
+            return false
+        }
+    }
+    false
+}
+
+pub fn is_valid_semver(value: Str) -> bool {
+    let n = Slice.len(value)
+    if (n == 0usize) or (n > 128usize) {
+        return false
+    }
+    var pos: usize = 0usize
+    for part in 0u32..3u32 {
+        if (pos >= n) or (value[pos] < '0') or (value[pos] > '9') {
+            return false
+        }
+        let start = pos
+        loop {
+            if (pos >= n) or (value[pos] < '0') or (value[pos] > '9') {
+                break
+            }
+            pos = pos + 1usize
+        }
+        if ((pos - start) > 1usize) and (value[start] == '0') {
+            return false
+        }
+        if part < 2u32 {
+            if (pos >= n) or (value[pos] != '.') {
+                return false
+            }
+            pos = pos + 1usize
+        }
+    }
+    if pos == n {
+        return true
+    }
+    if value[pos] == '-' {
+        let pre_start = pos + 1usize
+        var pre_end = pre_start
+        loop {
+            if (pre_end >= n) or (value[pre_end] == '+') {
+                break
+            }
+            pre_end = pre_end + 1usize
+        }
+        if !parse_semver_dot_idents(value, pre_start, pre_end, true) {
+            return false
+        }
+        pos = pre_end
+        if pos == n {
+            return true
+        }
+    }
+    if value[pos] == '+' {
+        return parse_semver_dot_idents(value, pos + 1usize, n, false)
+    }
+    false
+}
+
+pub fn path_is_strictly_inside(child: Str, root: Str) -> bool needs Alloc {
+    let canon_root = match os.canonicalize_checked(root) {
+        .Some(r) => move r,
+        .None => { return false }
+    }
+    let canon_child = match os.canonicalize_checked(child) {
+        .Some(c) => move c,
+        .None => { return false }
+    }
+    let rs = String.as_str(canon_root)
+    let cs = String.as_str(canon_child)
+    let rlen = Slice.len(rs)
+    let clen = Slice.len(cs)
+    if (rlen == 0usize) or (clen == 0usize) or (cs == rs) {
+        return false
+    }
+    if rs == "/" {
+        return (clen > 1usize) and (cs[0usize] == '/')
+    }
+    (clen > (rlen + 1usize)) and starts_with(cs, rs) and (cs[rlen] == '/')
+}
+
 fn manifest_err(inout diags: diag.DiagBag, path: Str, detail: Str) needs Alloc {
     let msg = String.fmt("{}: {}", path, detail)
     diag.error(inout diags, "E_MANIFEST_PARSE", source.span_invalid(), String.as_str(msg))
@@ -476,6 +773,188 @@ fn parse_package_table(in doc: toml.TomlDoc, tbl_id: u32, path: Str, inout m: Ma
     read_arr_field(doc, tbl_id, "allow_ffi_deps", inout m.allow_ffi_deps, path, "expected string array for 'package.allow_ffi_deps'", inout diags)
 }
 
+fn vec_contains_str(in xs: Vec[String], needle: Str) -> bool {
+    let n = Vec.len(xs)
+    for i in 0usize..n {
+        if String.as_str(xs[i]) == needle {
+            return true
+        }
+    }
+    false
+}
+
+fn parse_workspace_table(in doc: toml.TomlDoc, tbl_id: u32, path: Str, inout m: Manifest, inout diags: diag.DiagBag) -> bool needs Alloc {
+    if toml.TomlDoc.kind(doc, tbl_id) != toml.ValKind.Table {
+        manifest_err(inout diags, path, "expected table for 'workspace'")
+        return false
+    }
+    m.has_workspace = true
+    var raw_members = Vec.[String].new()
+    if !read_arr_field(doc, tbl_id, "members", inout raw_members, path, "expected string array for 'workspace.members'", inout diags) {
+        return false
+    }
+    Vec.clear(inout m.workspace_members)
+    var seen_canon = Vec.[String].new()
+    let root_owned = String.from_str(String.as_str(m.root_dir))
+    let root_s = String.as_str(root_owned)
+    for i in 0usize..Vec.len(raw_members) {
+        let mem = String.as_str(raw_members[i])
+        if !is_safe_relative_path(mem) {
+            manifest_err(inout diags, path, "unsafe workspace member path in 'workspace.members'")
+            return false
+        }
+        let full = path_join(root_s, mem)
+        if !path_is_strictly_inside(String.as_str(full), root_s) {
+            manifest_err(inout diags, path, "workspace member path escapes workspace root")
+            return false
+        }
+        let canon_mem = match os.canonicalize_checked(String.as_str(full)) {
+            .Some(c) => move c,
+            .None => {
+                manifest_err(inout diags, path, "failed to canonicalize workspace member path")
+                return false
+            }
+        }
+        let norm_mem = path_normalize(mem)
+        if vec_contains_str(m.workspace_members, String.as_str(norm_mem)) or
+            vec_contains_str(seen_canon, String.as_str(canon_mem)) {
+            manifest_err(inout diags, path, "duplicate workspace member in 'workspace.members'")
+            return false
+        }
+        Vec.push(inout seen_canon, move canon_mem)
+        Vec.push(inout m.workspace_members, move norm_mem)
+    }
+    true
+}
+
+fn parse_vendor_table(in doc: toml.TomlDoc, tbl_id: u32, path: Str, inout m: Manifest, inout diags: diag.DiagBag) -> bool needs Alloc {
+    if toml.TomlDoc.kind(doc, tbl_id) != toml.ValKind.Table {
+        manifest_err(inout diags, path, "expected table for 'vendor'")
+        return false
+    }
+    var found = false
+    var dir_val = String.new()
+    if !read_opt_str(doc, tbl_id, "dir", inout dir_val, inout found) {
+        manifest_err(inout diags, path, "expected string for 'vendor.dir'")
+        return false
+    }
+    if found {
+        let ds = String.as_str(dir_val)
+        if !is_safe_relative_path(ds) {
+            manifest_err(inout diags, path, "unsafe path for 'vendor.dir'")
+            return false
+        }
+        let root_s = String.as_str(m.root_dir)
+        let full = path_join(root_s, ds)
+        if !path_is_strictly_inside(String.as_str(full), root_s) {
+            manifest_err(inout diags, path, "'vendor.dir' escapes project root")
+            return false
+        }
+        m.vendor_dir = path_normalize(ds)
+        m.has_vendor_dir = true
+    }
+    true
+}
+
+fn parse_registries_table(in doc: toml.TomlDoc, tbl_id: u32, path: Str, inout m: Manifest, inout diags: diag.DiagBag) -> bool needs Alloc {
+    if toml.TomlDoc.kind(doc, tbl_id) != toml.ValKind.Table {
+        manifest_err(inout diags, path, "expected table for 'registries'")
+        return false
+    }
+    for i in 0usize..toml.TomlDoc.table_len(doc, tbl_id) {
+        let reg_name = toml.TomlDoc.table_key_at(doc, tbl_id, i) ?? ""
+        let reg_val = toml.TomlDoc.table_val_at(doc, tbl_id, i) ?? toml.TOML_NONE
+        if !is_valid_package_name(reg_name) {
+            manifest_err(inout diags, path, "invalid registry name in 'registries'")
+            return false
+        }
+        if reg_val == toml.TOML_NONE {
+            manifest_err(inout diags, path, "invalid registry entry in 'registries'")
+            return false
+        }
+        let kind = toml.TomlDoc.kind(doc, reg_val)
+        if kind == toml.ValKind.String {
+            let url_s = toml.TomlDoc.as_str(doc, reg_val) ?? ""
+            if !is_safe_git_url(url_s) {
+                manifest_err(inout diags, path, "invalid registry index URL")
+                return false
+            }
+            Vec.push(
+                inout m.registries,
+                RegistrySpec.{
+                    name: String.from_str(reg_name),
+                    index_url: String.from_str(url_s),
+                    local_path: String.new(),
+                    is_local_path: false,
+                },
+            )
+        } else if kind == toml.ValKind.Table {
+            var has_path = false
+            var has_index = false
+            var has_git = false
+            var path_s = String.new()
+            var index_s = String.new()
+            var git_s = String.new()
+            if !read_opt_str(doc, reg_val, "path", inout path_s, inout has_path) {
+                manifest_err(inout diags, path, "expected string for registry 'path'")
+                return false
+            }
+            if !read_opt_str(doc, reg_val, "index", inout index_s, inout has_index) {
+                manifest_err(inout diags, path, "expected string for registry 'index'")
+                return false
+            }
+            if !read_opt_str(doc, reg_val, "git", inout git_s, inout has_git) {
+                manifest_err(inout diags, path, "expected string for registry 'git'")
+                return false
+            }
+            let src_cnt = (if has_path { 1u32 } else { 0u32 }) +
+            (if has_index { 1u32 } else { 0u32 }) +
+            (if has_git { 1u32 } else { 0u32 })
+            if (src_cnt != 1u32) or (toml.TomlDoc.table_len(doc, reg_val) != 1usize) {
+                manifest_err(inout diags, path, "registry must specify exactly one of 'index', 'git', or 'path'")
+                return false
+            }
+            if has_path {
+                let ps = String.as_str(path_s)
+                if (Slice.len(ps) == 0usize) or (ps[0usize] == '-') {
+                    manifest_err(inout diags, path, "invalid path for registry")
+                    return false
+                }
+                let joined = path_join(String.as_str(m.root_dir), ps)
+                let norm = path_normalize(String.as_str(joined))
+                Vec.push(
+                    inout m.registries,
+                    RegistrySpec.{
+                        name: String.from_str(reg_name),
+                        index_url: String.new(),
+                        local_path: move norm,
+                        is_local_path: true,
+                    },
+                )
+            } else {
+                let url_s = if has_index { String.as_str(index_s) } else { String.as_str(git_s) }
+                if !is_safe_git_url(url_s) {
+                    manifest_err(inout diags, path, "invalid git/index URL for registry")
+                    return false
+                }
+                Vec.push(
+                    inout m.registries,
+                    RegistrySpec.{
+                        name: String.from_str(reg_name),
+                        index_url: String.from_str(url_s),
+                        local_path: String.new(),
+                        is_local_path: false,
+                    },
+                )
+            }
+        } else {
+            manifest_err(inout diags, path, "expected string or table for registry entry")
+            return false
+        }
+    }
+    true
+}
+
 fn parse_dependencies_table(in doc: toml.TomlDoc, tbl_id: u32, path: Str, inout m: Manifest, inout diags: diag.DiagBag) -> bool needs Alloc {
     if toml.TomlDoc.kind(doc, tbl_id) != toml.ValKind.Table {
         manifest_err(inout diags, path, "expected table for 'dependencies'")
@@ -484,31 +963,226 @@ fn parse_dependencies_table(in doc: toml.TomlDoc, tbl_id: u32, path: Str, inout 
     for i in 0usize..toml.TomlDoc.table_len(doc, tbl_id) {
         let dep_alias = toml.TomlDoc.table_key_at(doc, tbl_id, i) ?? ""
         let dep_val = toml.TomlDoc.table_val_at(doc, tbl_id, i) ?? toml.TOML_NONE
-        if Slice.len(dep_alias) == 0usize {
-            manifest_err(inout diags, path, "expected non-empty dependency alias")
+        if !is_valid_package_name(dep_alias) {
+            manifest_err(inout diags, path, "invalid dependency alias")
             return false
         }
         if (dep_val == toml.TOML_NONE) or (toml.TomlDoc.kind(doc, dep_val) != toml.ValKind.Table) {
-            manifest_err(inout diags, path, "expected '{ path = \"...\" }' for dependency")
+            manifest_err(inout diags, path, "expected dependency table for dependency")
             return false
         }
-        let path_id = match toml.TomlDoc.get_key(doc, dep_val, "path") {
-            .Some(pid) => pid,
-            .None => {
-                manifest_err(inout diags, path, "expected '{ path = \"...\" }' for dependency")
+
+        var has_path = false
+        var has_git = false
+        var has_rev = false
+        var has_url = false
+        var has_sha256 = false
+        var has_registry = false
+        var has_version = false
+        var has_pkg = false
+        var path_v = String.new()
+        var git_v = String.new()
+        var rev_v = String.new()
+        var url_v = String.new()
+        var sha256_v = String.new()
+        var reg_v = String.new()
+        var ver_v = String.new()
+        var pkg_v = String.new()
+
+        if !read_opt_str(doc, dep_val, "path", inout path_v, inout has_path) {
+            manifest_err(inout diags, path, "expected string for dependency 'path'")
+            return false
+        }
+        if !read_opt_str(doc, dep_val, "git", inout git_v, inout has_git) {
+            manifest_err(inout diags, path, "expected string for dependency 'git'")
+            return false
+        }
+        if !read_opt_str(doc, dep_val, "rev", inout rev_v, inout has_rev) {
+            manifest_err(inout diags, path, "expected string for dependency 'rev'")
+            return false
+        }
+        if !read_opt_str(doc, dep_val, "url", inout url_v, inout has_url) {
+            manifest_err(inout diags, path, "expected string for dependency 'url'")
+            return false
+        }
+        if !read_opt_str(doc, dep_val, "sha256", inout sha256_v, inout has_sha256) {
+            manifest_err(inout diags, path, "expected string for dependency 'sha256'")
+            return false
+        }
+        if !read_opt_str(doc, dep_val, "registry", inout reg_v, inout has_registry) {
+            manifest_err(inout diags, path, "expected string for dependency 'registry'")
+            return false
+        }
+        if !read_opt_str(doc, dep_val, "version", inout ver_v, inout has_version) {
+            manifest_err(inout diags, path, "expected string for dependency 'version'")
+            return false
+        }
+        if !read_opt_str(doc, dep_val, "package", inout pkg_v, inout has_pkg) {
+            manifest_err(inout diags, path, "expected string for dependency 'package'")
+            return false
+        }
+
+        let src_cnt = (if has_path { 1u32 } else { 0u32 }) +
+        (if has_git { 1u32 } else { 0u32 }) +
+        (if has_url { 1u32 } else { 0u32 }) +
+        (if has_registry { 1u32 } else { 0u32 })
+        if src_cnt != 1u32 {
+            manifest_err(inout diags, path, "dependency must specify exactly one of 'path', 'git', 'url', or 'registry'")
+            return false
+        }
+
+        if has_path {
+            if has_rev or has_sha256 or has_version or has_pkg or String.is_empty(path_v) {
+                manifest_err(inout diags, path, "invalid path dependency specification")
                 return false
             }
-        }
-        let rel_path = match toml.TomlDoc.as_str(doc, path_id) {
-            .Some(s) => s,
-            .None => {
-                manifest_err(inout diags, path, "expected string for dependency path")
+            for ki in 0usize..toml.TomlDoc.table_len(doc, dep_val) {
+                let k = toml.TomlDoc.table_key_at(doc, dep_val, ki) ?? ""
+                if (k != "path") and (k != "features") {
+                    manifest_err(inout diags, path, "unsupported key in path dependency")
+                    return false
+                }
+            }
+            let rel_path = String.as_str(path_v)
+            let joined = path_join(String.as_str(m.root_dir), rel_path)
+            let norm = path_normalize(String.as_str(joined))
+            let norm_copy = String.from_str(String.as_str(norm))
+            Vec.push(inout m.path_deps, PathDep.{ alias: String.from_str(dep_alias), path: move norm_copy })
+            Vec.push(
+                inout m.deps,
+                DepSpec.{
+                    alias: String.from_str(dep_alias),
+                    kind: DEP_PATH,
+                    path: move norm,
+                    raw_path: move path_v,
+                    git_url: String.new(),
+                    rev: String.new(),
+                    url: String.new(),
+                    sha256: String.new(),
+                    registry: String.new(),
+                    version: String.new(),
+                    package_name: String.new(),
+                },
+            )
+        } else if has_git {
+            if has_sha256 or has_version or has_pkg {
+                manifest_err(inout diags, path, "unexpected key in git dependency")
                 return false
             }
+            for ki in 0usize..toml.TomlDoc.table_len(doc, dep_val) {
+                let k = toml.TomlDoc.table_key_at(doc, dep_val, ki) ?? ""
+                if (k != "git") and (k != "rev") {
+                    manifest_err(inout diags, path, "unsupported key in git dependency (git dependencies require pinned 'rev')")
+                    return false
+                }
+            }
+            if !is_safe_git_url(String.as_str(git_v)) {
+                manifest_err(inout diags, path, "invalid git URL for dependency")
+                return false
+            }
+            if (!has_rev) or (!is_valid_hex_string(String.as_str(rev_v), 40usize)) {
+                manifest_err(inout diags, path, "git dependency requires a pinned 40-character hexadecimal 'rev'")
+                return false
+            }
+            let rev_low = to_lower_ascii(String.as_str(rev_v))
+            Vec.push(
+                inout m.deps,
+                DepSpec.{
+                    alias: String.from_str(dep_alias),
+                    kind: DEP_GIT,
+                    path: String.new(),
+                    raw_path: String.new(),
+                    git_url: move git_v,
+                    rev: move rev_low,
+                    url: String.new(),
+                    sha256: String.new(),
+                    registry: String.new(),
+                    version: String.new(),
+                    package_name: String.new(),
+                },
+            )
+        } else if has_url {
+            if has_rev or has_version or has_pkg {
+                manifest_err(inout diags, path, "unexpected key in url dependency")
+                return false
+            }
+            for ki in 0usize..toml.TomlDoc.table_len(doc, dep_val) {
+                let k = toml.TomlDoc.table_key_at(doc, dep_val, ki) ?? ""
+                if (k != "url") and (k != "sha256") {
+                    manifest_err(inout diags, path, "unexpected key in url dependency")
+                    return false
+                }
+            }
+            if !is_safe_archive_url(String.as_str(url_v)) {
+                manifest_err(inout diags, path, "invalid archive URL for dependency")
+                return false
+            }
+            if (!has_sha256) or (!is_valid_hex_string(String.as_str(sha256_v), 64usize)) {
+                manifest_err(inout diags, path, "url dependency requires a pinned 64-character hexadecimal 'sha256'")
+                return false
+            }
+            let sha_low = to_lower_ascii(String.as_str(sha256_v))
+            Vec.push(
+                inout m.deps,
+                DepSpec.{
+                    alias: String.from_str(dep_alias),
+                    kind: DEP_URL,
+                    path: String.new(),
+                    raw_path: String.new(),
+                    git_url: String.new(),
+                    rev: String.new(),
+                    url: move url_v,
+                    sha256: move sha_low,
+                    registry: String.new(),
+                    version: String.new(),
+                    package_name: String.new(),
+                },
+            )
+        } else {
+            if has_rev or has_sha256 {
+                manifest_err(inout diags, path, "unexpected key in registry dependency")
+                return false
+            }
+            for ki in 0usize..toml.TomlDoc.table_len(doc, dep_val) {
+                let k = toml.TomlDoc.table_key_at(doc, dep_val, ki) ?? ""
+                if (k != "registry") and (k != "version") and (k != "package") {
+                    manifest_err(inout diags, path, "unexpected key in registry dependency")
+                    return false
+                }
+            }
+            if !is_valid_package_name(String.as_str(reg_v)) {
+                manifest_err(inout diags, path, "invalid registry name for dependency")
+                return false
+            }
+            if (!has_version) or (!is_valid_semver(String.as_str(ver_v))) {
+                manifest_err(inout diags, path, "registry dependency requires a valid SemVer 'version'")
+                return false
+            }
+            var target_pkg = String.from_str(dep_alias)
+            if has_pkg {
+                if !is_valid_package_name(String.as_str(pkg_v)) {
+                    manifest_err(inout diags, path, "invalid package name for registry dependency")
+                    return false
+                }
+                target_pkg = move pkg_v
+            }
+            Vec.push(
+                inout m.deps,
+                DepSpec.{
+                    alias: String.from_str(dep_alias),
+                    kind: DEP_REGISTRY,
+                    path: String.new(),
+                    raw_path: String.new(),
+                    git_url: String.new(),
+                    rev: String.new(),
+                    url: String.new(),
+                    sha256: String.new(),
+                    registry: move reg_v,
+                    version: move ver_v,
+                    package_name: move target_pkg,
+                },
+            )
         }
-        let joined = path_join(String.as_str(m.root_dir), rel_path)
-        let norm = path_normalize(String.as_str(joined))
-        Vec.push(inout m.path_deps, PathDep.{ alias: String.from_str(dep_alias), path: move norm })
     }
     true
 }
@@ -696,6 +1370,18 @@ pub fn parse_manifest_text(text: Str, path: Str, inout diags: diag.DiagBag) -> M
         .Some(id) => { if !parse_package_table(doc, id, path, inout m, inout has_explicit_src_dir, inout diags) { return m } }
         .None => {}
     }
+    match toml.TomlDoc.get_key(doc, root, "workspace") {
+        .Some(id) => { if !parse_workspace_table(doc, id, path, inout m, inout diags) { return m } }
+        .None => {}
+    }
+    match toml.TomlDoc.get_key(doc, root, "vendor") {
+        .Some(id) => { if !parse_vendor_table(doc, id, path, inout m, inout diags) { return m } }
+        .None => {}
+    }
+    match toml.TomlDoc.get_key(doc, root, "registries") {
+        .Some(id) => { if !parse_registries_table(doc, id, path, inout m, inout diags) { return m } }
+        .None => {}
+    }
     match toml.TomlDoc.get_key(doc, root, "dependencies") {
         .Some(id) => { if !parse_dependencies_table(doc, id, path, inout m, inout diags) { return m } }
         .None => {}
@@ -761,6 +1447,48 @@ pub fn find_manifest_upward(start_dir: Str) -> Option[String] needs Alloc {
         let cand = path_join(String.as_str(cur), "stria.toml")
         if os.file_exists(String.as_str(cand)) {
             return Option.[String].Some(move cand)
+        }
+        let parent = path_parent(String.as_str(cur))
+        if (Slice.len(parent) == 0usize) or (parent == String.as_str(cur)) {
+            break
+        }
+        cur = String.from_str(parent)
+    }
+    Option.[String].None
+}
+
+pub fn find_workspace_root(start_dir: Str) -> Option[String] needs Alloc {
+    var target_dir = if Slice.len(start_dir) == 0usize {
+        os.canonicalize(".")
+    } else {
+        os.canonicalize(start_dir)
+    }
+    if !os.is_dir(String.as_str(target_dir)) {
+        let p = path_parent(String.as_str(target_dir))
+        target_dir = String.from_str(p)
+    }
+    let target_s = String.as_str(target_dir)
+    var cur = String.from_str(target_s)
+    loop {
+        if String.is_empty(cur) {
+            break
+        }
+        let cand = path_join(String.as_str(cur), "stria.toml")
+        if os.file_exists(String.as_str(cand)) {
+            var tmp_diags = diag.new()
+            let m = load_manifest(String.as_str(cand), inout tmp_diags)
+            if m.valid and m.has_workspace {
+                if String.as_str(cur) == target_s {
+                    return Option.[String].Some(move cand)
+                }
+                for i in 0usize..Vec.len(m.workspace_members) {
+                    let mem_full = path_join(String.as_str(m.root_dir), String.as_str(m.workspace_members[i]))
+                    let mem_canon = os.canonicalize(String.as_str(mem_full))
+                    if String.as_str(mem_canon) == target_s {
+                        return Option.[String].Some(move cand)
+                    }
+                }
+            }
         }
         let parent = path_parent(String.as_str(cur))
         if (Slice.len(parent) == 0usize) or (parent == String.as_str(cur)) {
@@ -938,4 +1666,63 @@ test "manifest rejects invalid toml bad types duplicate keys and unsafe fields" 
     assert(is_safe_cpp_std("c++23"))
     assert(is_safe_cpp_std("gnu++20"))
     assert(!is_safe_cpp_std("c++"))
+}
+
+test "manifest parses workspace vendor registries and pinned remote dependencies" {
+    let ws_toml = "[workspace]\nmembers = [\"crates/a\", \"crates/b\"]\n[vendor]\ndir = \"vendor\"\n[registries]\nmain = { index = \"file:///tmp/index\" }\n"
+    var d_ws = diag.new()
+    let m_ws = parse_manifest_text(ws_toml, "/ws/stria.toml", inout d_ws)
+    assert(m_ws.valid)
+    assert(is_virtual_workspace(m_ws))
+    assert(Vec.len(m_ws.workspace_members) == 2usize)
+    assert(String.as_str(m_ws.workspace_members[0usize]) == "crates/a")
+    assert(String.as_str(m_ws.workspace_members[1usize]) == "crates/b")
+    assert(m_ws.has_vendor_dir)
+    assert(String.as_str(m_ws.vendor_dir) == "vendor")
+    assert(Vec.len(m_ws.registries) == 1usize)
+    assert(String.as_str(m_ws.registries[0usize].name) == "main")
+
+    let deps_toml = "[package]\nname = \"app\"\n[registries]\ncorp = { path = \"../reg\" }\n[dependencies]\nloc = { path = \"../loc\" }\ngdep = { git = \"https://example.invalid/repo.git\", rev = \"0123456789abcdef0123456789abcdef01234567\" }\nudep = { url = \"https://example.invalid/pkg.tar.gz\", sha256 = \"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\" }\nrdep = { registry = \"corp\", version = \"1.2.3\" }\n"
+    var d_deps = diag.new()
+    let m_deps = parse_manifest_text(deps_toml, "/app/stria.toml", inout d_deps)
+    assert(m_deps.valid)
+    assert(Vec.len(m_deps.deps) == 4usize)
+    assert(m_deps.deps[0usize].kind == DEP_PATH)
+    assert(m_deps.deps[1usize].kind == DEP_GIT)
+    assert(m_deps.deps[2usize].kind == DEP_URL)
+    assert(m_deps.deps[3usize].kind == DEP_REGISTRY)
+
+    let bad_pkg_cases: [Str; 15] = [
+        "[workspace]\nmembers = [\"../escape\"]\n",
+        "[workspace]\nmembers = [\"/abs/member\"]\n",
+        "[workspace]\nmembers = [\"a\", \"a\"]\n",
+        "[vendor]\ndir = \"../outside\"\n",
+        "[dependencies]\ng = { git = \"https://example.invalid/r.git\" }\n",
+        "[dependencies]\ng = { git = \"https://example.invalid/r.git\", rev = \"deadbeef\" }\n",
+        "[dependencies]\ng = { git = \"--upload-pack=evil\", rev = \"0123456789abcdef0123456789abcdef01234567\" }\n",
+        "[dependencies]\ng = { git = \"ext::sh -c evil\", rev = \"0123456789abcdef0123456789abcdef01234567\" }\n",
+        "[dependencies]\ng = { git = \"ssh://-oProxyCommand=evil/r.git\", rev = \"0123456789abcdef0123456789abcdef01234567\" }\n",
+        "[dependencies]\ng = { git = \"ssh://user@-badhost/r.git\", rev = \"0123456789abcdef0123456789abcdef01234567\" }\n",
+        "[dependencies]\ng = { git = \"https://\", rev = \"0123456789abcdef0123456789abcdef01234567\" }\n",
+        "[dependencies]\nu = { url = \"https://example.invalid/a.tar.gz\" }\n",
+        "[dependencies]\nu = { url = \"https://example.invalid/a.tar.gz\", sha256 = \"nothex\" }\n",
+        "[dependencies]\np = { path = \"../p\", branch = \"main\" }\n",
+        "[dependencies]\nr = { registry = \"corp\", version = \"1.0.0-01\" }\n",
+    ]
+    for i in 0usize..15usize {
+        var d = diag.new()
+        let bm = parse_manifest_text(bad_pkg_cases[i], "/app/stria.toml", inout d)
+        assert(!bm.valid)
+        assert(diag.has_errors(d))
+    }
+
+    assert(is_valid_semver("1.0.0"))
+    assert(is_valid_semver("1.0.0-alpha.1+build.001"))
+    assert(!is_valid_semver("1.0.0-.."))
+    assert(!is_valid_semver("1.0.0-+"))
+    assert(!is_valid_semver("1.0.0+a+b"))
+    assert(!is_valid_semver("1.0.0-01"))
+    assert(!is_safe_archive_url("https://"))
+    assert(!is_safe_archive_url("https://-evil/a.tar.gz"))
+    assert(!is_safe_git_url("file://"))
 }
