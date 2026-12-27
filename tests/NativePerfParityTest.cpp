@@ -2656,6 +2656,633 @@ fn main() -> i32 {
     }
 }
 
+TEST(NativePerfParityTest, BranchlessCmovSelectAndNegativeSoundness)
+{
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
+    const auto selfHost = StriaTest::ensureSelfHostNative();
+    ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
+
+    const auto dir = StriaTest::makeUniqueTempDir("stria_native_perf_cmov");
+    ASSERT_FALSE(dir.empty());
+    const StriaTest::TempDirGuard guard(dir);
+
+    constexpr std::string_view kCmovSrc = R"(module cmov_parity
+
+fn min_i8(a: i8, b: i8) -> i8 { if a < b { a } else { b } }
+fn max_i8(a: i8, b: i8) -> i8 { if a > b { a } else { b } }
+fn clamp_i8(x: i8, lo: i8, hi: i8) -> i8 { if x < lo { lo } else if x > hi { hi } else { x } }
+
+fn min_u8(a: u8, b: u8) -> u8 { if a < b { a } else { b } }
+fn max_u8(a: u8, b: u8) -> u8 { if a > b { a } else { b } }
+fn clamp_u8(x: u8, lo: u8, hi: u8) -> u8 { if x < lo { lo } else if x > hi { hi } else { x } }
+
+fn min_i16(a: i16, b: i16) -> i16 { if a < b { a } else { b } }
+fn max_u16(a: u16, b: u16) -> u16 { if a > b { a } else { b } }
+fn clamp_i32(x: i32, lo: i32, hi: i32) -> i32 { if x < lo { lo } else if x > hi { hi } else { x } }
+fn clamp_u32(x: u32, lo: u32, hi: u32) -> u32 { if x < lo { lo } else if x > hi { hi } else { x } }
+
+fn clamp_i64_marked(x: i64, lo: i64, hi: i64) -> i64 {
+    var mark: u64 = 0x51a7c3u64
+    let r = if x < lo { lo } else if x > hi { hi } else { x }
+    mark = mark ^ 0x51a7c3u64
+    r +% bitcast.[i64](mark)
+}
+
+fn clamp_u64(x: u64, lo: u64, hi: u64) -> u64 {
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+fn select_bool_and_ord(flag: bool, a: i64, b: i64) -> i64 {
+    let s0 = if flag { a } else { b }
+    let s1 = if !flag { 0i64 } else { 1i64 }
+    let s1b = if flag { 1i64 } else { 0i64 }
+    let s2 = if a < b { -1i64 } else if a > b { 1i64 } else { 0i64 }
+    let s3 = if a == b { 0i64 } else { 99i64 }
+    let s4 = if a != b { 77i64 } else { 0i64 }
+    let s5 = if !(a < b) { a } else { b }
+    let n_u8: u8 = if flag { 1u8 } else { 0u8 }
+    let n_i32: i32 = if a < b { 0 } else { 1 }
+    s0 +% s1 +% s1b +% s2 +% s3 +% s4 +% s5 +% i64.from(n_u8) +% i64.from(n_i32)
+}
+
+fn side_flag(inout hits: i64, a: i64) -> bool {
+    hits = hits +% 1i64
+    a > 0i64
+}
+
+fn select_call_cond(inout hits: i64, a: i64, b: i64) -> i64 {
+    if side_flag(inout hits, a) { a +% 3i64 } else { b -% 5i64 }
+}
+
+// Block condition mutates a scalar local read by compound arms. Evaluate the condition first.
+fn select_mutating_block_cond(init_x: i64, thresh: i64) -> i64 {
+    var x: i64 = init_x
+    let r = if {
+        x = x +% 10i64
+        x > thresh
+    } {
+        x +% 1i64
+    } else {
+        x +% 2i64
+    }
+    r +% (x *% 100i64)
+}
+
+fn clobber_regs(v: i64) -> i64 {
+    var acc = v *% 3i64 +% 7i64
+    for i in 0i64..6i64 {
+        acc = (acc ^ (acc >> 5)) +% i
+    }
+    acc
+}
+
+// Verify spilled locals still lower cleanly to branchless cmov with exact parity.
+fn spilled_select(a: i64, b: i64, lo: i64, hi: i64) -> i64 {
+    var p0 = clobber_regs(a)
+    var p1 = clobber_regs(b)
+    var p2 = clobber_regs(lo)
+    var p3 = clobber_regs(hi)
+    var p4 = clobber_regs(a +% b)
+    var p5 = clobber_regs(lo +% hi)
+    let c = if a < b { a +% 3i64 } else { b -% 5i64 }
+    let d = if a < lo { lo } else if a > hi { hi } else { a }
+    c +% d +% p0 +% p1 +% p2 +% p3 +% p4 +% p5
+}
+
+// Trapping arms stay branchy and never execute speculatively.
+fn safe_index(xs: view [u64], i: usize) -> u64 {
+    if i < Slice.len(xs) { xs[i] } else { 0u64 }
+}
+
+fn safe_div(x: i64, d: i64) -> i64 {
+    if d != 0i64 { x / d } else { -1i64 }
+}
+
+fn safe_checked_add(a: i32, b: i32) -> i32 {
+    if a < 1000 { a + b } else { 0 }
+}
+
+fn safe_checked_neg(x: i64) -> i64 {
+    if x > -9223372036854775807i64 { -x } else { 0i64 }
+}
+
+fn main() -> i32 {
+    io.println(min_i8(-128i8, 127i8))
+    io.println(min_i8(127i8, -128i8))
+    io.println(max_i8(-128i8, 127i8))
+    io.println(max_i8(127i8, -128i8))
+    io.println(clamp_i8(-100i8, -50i8, 50i8))
+    io.println(clamp_i8(100i8, -50i8, 50i8))
+    io.println(clamp_i8(7i8, -50i8, 50i8))
+
+    io.println(min_u8(200u8, 40u8))
+    io.println(min_u8(40u8, 200u8))
+    io.println(max_u8(200u8, 40u8))
+    io.println(max_u8(40u8, 200u8))
+    io.println(clamp_u8(10u8, 20u8, 200u8))
+    io.println(clamp_u8(250u8, 20u8, 200u8))
+    io.println(clamp_u8(99u8, 20u8, 200u8))
+
+    io.println(min_i16(-32768i16, 32767i16))
+    io.println(min_i16(32767i16, -32768i16))
+    io.println(max_u16(65535u16, 12u16))
+    io.println(max_u16(12u16, 65535u16))
+    io.println(clamp_i32(-2147483648, -100, 100))
+    io.println(clamp_i32(2147483647, -100, 100))
+    io.println(clamp_i32(19, -100, 100))
+    io.println(clamp_u32(0x80000000u32, 10u32, 0x7FFFFFFFu32))
+    io.println(clamp_u32(5u32, 10u32, 0xFFFFFFFFu32))
+    io.println(clamp_u32(77u32, 10u32, 0x7FFFFFFFu32))
+
+    io.println(clamp_i64_marked(-9000000000000i64, -1000i64, 1000i64))
+    io.println(clamp_i64_marked(9000000000000i64, -1000i64, 1000i64))
+    io.println(clamp_i64_marked(42i64, -1000i64, 1000i64))
+    io.println(clamp_u64(0xFFFFFFFFFFFFFFFFu64, 10u64, 0x8000000000000000u64))
+    io.println(clamp_u64(5u64, 10u64, 0x8000000000000000u64))
+    io.println(clamp_u64(12345u64, 10u64, 0x8000000000000000u64))
+
+    io.println(select_bool_and_ord(true, 10i64, 20i64))
+    io.println(select_bool_and_ord(false, 20i64, 10i64))
+    io.println(select_bool_and_ord(true, 15i64, 15i64))
+    io.println(spilled_select(10i64, 20i64, 5i64, 15i64))
+    io.println(spilled_select(30i64, 5i64, 10i64, 25i64))
+
+    var hits: i64 = 0i64
+    io.println(select_call_cond(inout hits, 5i64, 10i64))
+    io.println(select_call_cond(inout hits, -5i64, 10i64))
+    io.println(hits)
+    io.println(select_mutating_block_cond(1i64, 5i64))
+    io.println(select_mutating_block_cond(1i64, 20i64))
+
+    let arr: [u64; 3] = [11u64, 22u64, 33u64]
+    io.println(safe_index(Slice.as_view(arr), 1usize))
+    io.println(safe_index(Slice.as_view(arr), 3usize))
+    io.println(safe_index(Slice.as_view(arr), 999999usize))
+    io.println(safe_div(100i64, 4i64))
+    io.println(safe_div(100i64, 0i64))
+    io.println(safe_checked_add(10, 20))
+    io.println(safe_checked_add(2147483647, 10))
+    io.println(safe_checked_neg(42i64))
+    io.println(safe_checked_neg(-9223372036854775808i64))
+    0
+}
+)";
+
+    const auto srcPath = guard.path() / "cmov.stria";
+    const auto natBin = guard.path() / "cmov_nat";
+    const auto cBin = guard.path() / "cmov_c11";
+    ASSERT_TRUE(StriaTest::writeTextFile(srcPath, kCmovSrc));
+
+    const ProcResult natBuild =
+        runCommand({selfHost->native.string(), "build-native", srcPath.string(), "-o", natBin.string()});
+    ASSERT_EQ(natBuild.exitCode, 0) << natBuild.stderrText;
+    const ProcResult cBuild = runCommand({STRIA_BIN_PATH, "build", srcPath.string(), "-o", cBin.string()});
+    ASSERT_EQ(cBuild.exitCode, 0) << cBuild.stderrText;
+
+    const ProcResult natRun = runCommand({natBin.string()});
+    const ProcResult cRun = runCommand({cBin.string()});
+    ASSERT_EQ(natRun.exitCode, 0) << natRun.stderrText;
+    ASSERT_EQ(cRun.exitCode, 0) << cRun.stderrText;
+    EXPECT_EQ(natRun.stdoutText, cRun.stdoutText);
+
+    if (StriaTest::hasExecutableInPath("objdump")) {
+        const ProcResult disRes = runCommand({"objdump", "-D", "-b", "binary", "-m", "i386:x86-64", "-M", "intel",
+                                              "--adjust-vma=0x400000", natBin.string()});
+        ASSERT_EQ(disRes.exitCode, 0) << disRes.stderrText;
+        const size_t m1 = disRes.stdoutText.find("0x51a7c3");
+        ASSERT_NE(m1, std::string::npos) << "expected entry sentinel 0x51a7c3 in clamp_i64_marked";
+        const size_t m2 = disRes.stdoutText.find("0x51a7c3", m1 + 8U);
+        ASSERT_NE(m2, std::string::npos) << "expected exit sentinel 0x51a7c3 in clamp_i64_marked";
+        const std::string_view fnWin(disRes.stdoutText.data() + m1, m2 - m1);
+        EXPECT_NE(fnWin.find("cmov"), std::string_view::npos)
+            << "expected branchless cmov instructions in clamp_i64_marked:\n"
+            << fnWin;
+    }
+}
+
+TEST(NativePerfParityTest, PeepholeRflagsSafetyLoopAlignmentAndCompactFrame)
+{
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
+    const auto selfHost = StriaTest::ensureSelfHostNative();
+    ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
+
+    const auto dir = StriaTest::makeUniqueTempDir("stria_native_perf_peephole");
+    ASSERT_FALSE(dir.empty());
+    const StriaTest::TempDirGuard guard(dir);
+
+    constexpr std::string_view kPeepSrc = R"(module peephole_align_frame
+
+fn rflags_zero_safety(a: i64, b: i64, u: u64) -> u64 {
+    let c0 = if a < b { 0i64 } else { 123i64 }
+    let c1 = if a < b { 456i64 } else { 0i64 }
+    let c2 = if a == b { 0i64 } else { 789i64 }
+    let c3 = if a != b { 0i64 } else { 321i64 }
+    let sat_hi = u +| 10u64
+    let sat_lo = u -| 10u64
+    bitcast.[u64](c0 +% c1 +% c2 +% c3) ^ sat_hi ^ sat_lo
+}
+
+fn lea_affine_marked(x: u64, y: u64) -> u64 {
+    var mark: u64 = 0x62c4e1u64
+    let t2 = (x *% 2u64) +% 7u64
+    let t3 = (x *% 3u64) +% 11u64
+    let t4 = (x *% 4u64) -% 5u64
+    let t5 = (x *% 5u64) +% 13u64
+    let t8 = (x *% 8u64) +% 19u64
+    let t9 = (x *% 9u64) -% 3u64
+    let sh1 = (x << 1u64) +% 5u64
+    let sh2 = (x << 2u64) -% 9u64
+    let sh3 = (x << 3u64) +% 17u64
+    let s1 = (x +% y) +% 23u64
+    let s2 = (x *% 4u64) +% y
+    let s3 = y +% (x *% 8u64)
+    mark = mark ^ 0x62c4e1u64
+    t2 ^ t3 ^ t4 ^ t5 ^ t8 ^ t9 ^ sh1 ^ sh2 ^ sh3 ^ s1 ^ s2 ^ s3 ^ mark
+}
+
+fn lea_signed_edge_cases(x: i64, y: i64) -> i64 {
+    let a = (x *% 3i64) +% 7i64
+    let b = (x *% 5i64) -% -2147483648i64
+    let c = (x +% y) -% -2147483648i64
+    let d = (x << 2i64) +% 31i64
+    a +% b +% c +% d
+}
+
+@flat @zero_pad
+struct ColdBuf96 {
+    data: [u8; 96],
+}
+
+fn bump_u64(inout acc: u64, d: u64) {
+    acc = acc +% d
+}
+
+// Exercises inout hot local, 16-byte-aligned hot SIMD local with odd callee-saved regs, and cold buffers.
+fn hot_inout_and_simd16_packing(xs: view [u64], inout out_acc: u64, n: usize) -> u64 {
+    var cold_a = ColdBuf96.{ ..zeroed }
+    cold_a.data[0usize] = 7u8
+    var vhot = u8x16.splat(3u8)
+    var k0: u64 = 1u64
+    var k1: u64 = 2u64
+    var k2: u64 = 3u64
+    for i in 0usize..n {
+        let x = xs[i]
+        let v = (x *% 1103515245u64) +% 12345u64
+        k0 = k0 +% v
+        k1 = k1 ^ v
+        k2 = k2 +% (v >> 4)
+        vhot = vhot +% u8x16.splat(u8.trunc(v & 7u64))
+        bump_u64(inout out_acc, v & 0xFFu64)
+    }
+    let lanes = bitcast.[[u64; 2]](vhot)
+    out_acc +% k0 +% k1 +% k2 +% lanes[0usize] +% lanes[1usize] +% u64.from(cold_a.data[0usize])
+}
+
+// Exercises unused parameter skipping across >6 GP, >8 XMM, float, and SIMD128 ABI slots.
+fn unused_param_abi_parity(
+    u0: u64,
+    used_gp1: u64,
+    u2: u64,
+    u3: u64,
+    u4: u64,
+    u5: u64,
+    u6_stk: u64,
+    used_gp7_stk: u64,
+    f0: f64,
+    used_f1: f64,
+    f2: f32,
+    f3: f64,
+    f4: f64,
+    f5: f64,
+    f6: f64,
+    f7: f64,
+    f8_stk: f64,
+    used_f9_stk: f64,
+    v_unused_stk: u8x16,
+    used_gp_tail: u64,
+) -> u64 {
+    let fsum = i64.trunc(used_f1 + used_f9_stk)
+    used_gp1 +% used_gp7_stk +% used_gp_tail +% bitcast.[u64](fsum)
+}
+
+// Large cold buffers before a hot loop must not push hot spilled locals past [rbp - 0x80].
+fn hot_loop_compact_frame(xs: view [u64], n: usize) -> u64 {
+    var cold_a = ColdBuf96.{ ..zeroed }
+    var cold_b = ColdBuf96.{ ..zeroed }
+    cold_a.data[0usize] = 3u8
+    cold_b.data[0usize] = 5u8
+
+    var k0: u64 = 1u64
+    var k1: u64 = 2u64
+    var k2: u64 = 3u64
+    var k3: u64 = 4u64
+    var k4: u64 = 5u64
+    var hot_prev: u8 = 255u8
+    var hot_acc: u64 = 0x73d2a9u64
+    var i: usize = 0usize
+    loop {
+        if (i >= n) or (hot_acc == 0u64) {
+            break
+        }
+        let x = xs[i]
+        let v = (x *% 1103515245u64) +% 12345u64
+        let s3 = v >> 3
+        let s5 = v >> 5
+        let s7 = v >> 7
+        let s9 = v >> 9
+        k0 = k0 +% v
+        k1 = k1 ^ s3
+        k2 = k2 +% s5
+        k3 = k3 ^ s7
+        k4 = k4 +% s9
+        let b = u8.trunc(v & 0xFFu64)
+        if b != hot_prev {
+            let bu = u64.from(b)
+            hot_acc = hot_acc +% bu
+            hot_prev = b
+        }
+        i = i +% 1usize
+    }
+    (hot_acc ^ 0x73d2a9u64) +% k0 +% k1 +% k2 +% k3 +% k4 +% u64.from(cold_a.data[0usize]) +% u64.from(cold_b.data[0usize])
+}
+
+fn main() -> i32 {
+    io.println(rflags_zero_safety(1i64, 5i64, 0u64))
+    io.println(rflags_zero_safety(5i64, 1i64, 0xFFFFFFFFFFFFFFFCu64))
+    io.println(rflags_zero_safety(5i64, 5i64, 50u64))
+    io.println(lea_affine_marked(17u64, 29u64))
+    io.println(lea_affine_marked(0x123456u64, 0x789ABCu64))
+    io.println(lea_signed_edge_cases(-9223372036854775808i64, 9223372036854775807i64))
+    io.println(lea_signed_edge_cases(123456789i64, -987654321i64))
+    let arr: [u64; 8] = [10u64, 20u64, 30u64, 40u64, 50u64, 60u64, 70u64, 80u64]
+    io.println(hot_loop_compact_frame(Slice.as_view(arr), 8usize))
+    var out_acc: u64 = 11u64
+    io.println(hot_inout_and_simd16_packing(Slice.as_view(arr), inout out_acc, 8usize))
+    io.println(out_acc)
+    io.println(unused_param_abi_parity(
+        1u64, 100u64, 2u64, 3u64, 4u64, 5u64, 6u64, 200u64,
+        1.0, 12.5, 2.0f32, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 30.5,
+        u8x16.splat(9u8), 300u64,
+    ))
+    0
+}
+)";
+
+    const auto srcPath = guard.path() / "peephole.stria";
+    const auto natBin = guard.path() / "peephole_nat";
+    const auto cBin = guard.path() / "peephole_c11";
+    ASSERT_TRUE(StriaTest::writeTextFile(srcPath, kPeepSrc));
+
+    const ProcResult natBuild =
+        runCommand({selfHost->native.string(), "build-native", srcPath.string(), "-o", natBin.string()});
+    ASSERT_EQ(natBuild.exitCode, 0) << natBuild.stderrText;
+    const ProcResult cBuild = runCommand({STRIA_BIN_PATH, "build", srcPath.string(), "-o", cBin.string()});
+    ASSERT_EQ(cBuild.exitCode, 0) << cBuild.stderrText;
+
+    const ProcResult natRun = runCommand({natBin.string()});
+    const ProcResult cRun = runCommand({cBin.string()});
+    ASSERT_EQ(natRun.exitCode, 0) << natRun.stderrText;
+    ASSERT_EQ(cRun.exitCode, 0) << cRun.stderrText;
+    EXPECT_EQ(natRun.stdoutText, cRun.stdoutText);
+
+    if (StriaTest::hasExecutableInPath("objdump")) {
+        const ProcResult disRes = runCommand({"objdump", "-D", "-b", "binary", "-m", "i386:x86-64", "-M", "intel",
+                                              "--adjust-vma=0x400000", natBin.string()});
+        ASSERT_EQ(disRes.exitCode, 0) << disRes.stderrText;
+
+        // 1. Verify LEA folding and absence of 10-byte movabs for small constants in lea_affine_marked.
+        const size_t l1 = disRes.stdoutText.find("0x62c4e1");
+        ASSERT_NE(l1, std::string::npos) << "expected entry sentinel 0x62c4e1 in lea_affine_marked";
+        const size_t l2 = disRes.stdoutText.find("0x62c4e1", l1 + 8U);
+        ASSERT_NE(l2, std::string::npos) << "expected exit sentinel 0x62c4e1 in lea_affine_marked";
+        const std::string_view leaWin(disRes.stdoutText.data() + l1, l2 - l1);
+        EXPECT_NE(leaWin.find("lea"), std::string_view::npos) << "expected LEA affine folding in lea_affine_marked";
+        EXPECT_EQ(leaWin.find("movabs"), std::string_view::npos)
+            << "expected no 10-byte movabs for small constants in lea_affine_marked:\n"
+            << leaWin;
+
+        // 2. Verify hot loop header 32-byte alignment and disp8 [rbp-0x..] hot spill packing.
+        const size_t h1 = disRes.stdoutText.find("0x73d2a9");
+        ASSERT_NE(h1, std::string::npos) << "expected entry sentinel 0x73d2a9 in hot_loop_compact_frame";
+        const size_t h2 = disRes.stdoutText.find("0x73d2a9", h1 + 8U);
+        ASSERT_NE(h2, std::string::npos) << "expected exit sentinel 0x73d2a9 in hot_loop_compact_frame";
+        const std::string_view hotWin(disRes.stdoutText.data() + h1, h2 - h1);
+
+        auto parseHex = [](std::string_view s) -> uint64_t {
+            uint64_t v = 0U;
+            for (const char ch : s) {
+                if (ch >= '0' && ch <= '9') {
+                    v = (v << 4U) | static_cast<uint64_t>(ch - '0');
+                } else if (ch >= 'a' && ch <= 'f') {
+                    v = (v << 4U) | static_cast<uint64_t>(10 + (ch - 'a'));
+                } else if (ch >= 'A' && ch <= 'F') {
+                    v = (v << 4U) | static_cast<uint64_t>(10 + (ch - 'A'));
+                } else {
+                    break;
+                }
+            }
+            return v;
+        };
+
+        bool foundAlignedLoopTarget = false;
+        bool foundDisp8HotSpill = false;
+        bool foundDisp32InHotLoop = false;
+        bool hotAccExitLoadIsDisp8 = false;
+        std::string_view prevLine;
+        size_t pos = 0U;
+        while (pos < hotWin.size()) {
+            const size_t nl = hotWin.find('\n', pos);
+            const size_t end = (nl == std::string_view::npos) ? hotWin.size() : nl;
+            const std::string_view line = hotWin.substr(pos, end - pos);
+            // Check for a backward branch (`jb`/`jne`/`jl`/`jmp`) targeting a 32-byte aligned address.
+            const size_t colon = line.find(':');
+            if (colon != std::string_view::npos) {
+                size_t aStart = 0U;
+                while (aStart < colon && line[aStart] == ' ') {
+                    ++aStart;
+                }
+                const uint64_t curAddr = parseHex(line.substr(aStart, colon - aStart));
+                const size_t target0x = line.find("0x4");
+                if (target0x != std::string_view::npos
+                    && (line.find("\tjb ") != std::string_view::npos || line.find("\tjne ") != std::string_view::npos
+                        || line.find("\tjl ") != std::string_view::npos
+                        || line.find("\tjmp ") != std::string_view::npos)) {
+                    const uint64_t tgtAddr = parseHex(line.substr(target0x + 2U));
+                    if (tgtAddr > 0x400000U && tgtAddr < curAddr && ((tgtAddr & 0x1FU) == 0U)) {
+                        foundAlignedLoopTarget = true;
+                    }
+                }
+            }
+            // Check that hot spilled locals inside the loop stay in disp8 and never spill past -0x80.
+            const size_t rbpIdx = line.find("[rbp-0x");
+            if (rbpIdx != std::string_view::npos) {
+                const uint64_t disp = parseHex(line.substr(rbpIdx + 7U));
+                if (disp > 0U && disp <= 0x80U) {
+                    foundDisp8HotSpill = true;
+                } else if (disp > 0x80U) {
+                    foundDisp32InHotLoop = true;
+                }
+            }
+            if (nl == std::string_view::npos) {
+                const size_t prevRbp = prevLine.find("[rbp-0x");
+                if (prevRbp != std::string_view::npos) {
+                    const uint64_t disp = parseHex(prevLine.substr(prevRbp + 7U));
+                    if (disp > 0U && disp <= 0x80U) {
+                        hotAccExitLoadIsDisp8 = true;
+                    }
+                }
+                break;
+            }
+            prevLine = line;
+            pos = nl + 1U;
+        }
+        EXPECT_TRUE(foundAlignedLoopTarget)
+            << "expected 32-byte aligned hot loop header target in hot_loop_compact_frame:\n"
+            << hotWin;
+        EXPECT_TRUE(foundDisp8HotSpill)
+            << "expected hot spilled locals inside [-0x80, -1] disp8 in hot_loop_compact_frame:\n"
+            << hotWin;
+        EXPECT_TRUE(hotAccExitLoadIsDisp8)
+            << "expected hot_acc declared after cold buffers to load from disp8 before exit xor:\n"
+            << hotWin;
+        EXPECT_FALSE(foundDisp32InHotLoop)
+            << "expected zero disp32 (> 0x80) stack spills inside hot_loop_compact_frame hot loop:\n"
+            << hotWin;
+    }
+}
+
+TEST(NativePerfParityTest, DirectClosureSpecializationAndInlining)
+{
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
+    const auto selfHost = StriaTest::ensureSelfHostNative();
+    ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
+
+    const auto dir = StriaTest::makeUniqueTempDir("stria_native_perf_closure");
+    ASSERT_FALSE(dir.empty());
+    const StriaTest::TempDirGuard guard(dir);
+
+    constexpr std::string_view kClosSrc = R"(module closure_spec_parity
+
+fn apply_i64(f: fn(i64) -> i64, x: i64) -> i64 {
+    f(x)
+}
+
+fn apply_with_unused(_u: i64, f: fn(i64) -> i64, x: i64) -> i64 {
+    f(x)
+}
+
+fn apply_pair(f: fn(i64, i64) -> i64, a: i64, b: i64) -> i64 {
+    f(a, b)
+}
+
+fn call_mut_fn(inout f: fn mut(i64) -> i64, x: i64) -> i64 {
+    f(x)
+}
+
+fn direct_closures_marked(a: i64, b: i64) -> i64 {
+    var mark: u64 = 0x49e2b5u64
+    let f = |x: i64| -> i64 { (x *% 3i64) +% 5i64 }
+    let r0 = f(a)
+    let k: i64 = b +% 17i64
+    let g = |x: i64| -> i64 { x +% k }
+    let r1 = g(a)
+    let h = g
+    let r2 = h(a +% 2i64)
+    var acc: i64 = 10i64
+    var bump = |d: i64| { acc = acc +% d }
+    bump(3i64)
+    bump(7i64)
+    let r3 = apply_i64(|x: i64| -> i64 { (x *% 2i64) +% 1i64 }, a)
+    let r4 = apply_i64(g, b)
+    let r5 = (|x: i64| -> i64 { x +% k })(a)
+    let r6 = apply_i64(|x: i64| -> i64 { x +% k }, b)
+    let r7 = apply_with_unused(99i64, f, a)
+    let wild_lam: fn(i64, i64) -> i64 = |_, y| { y +% 4i64 }
+    let r8 = wild_lam(123i64, b) +% apply_pair(|_, y| { y +% 6i64 }, 456i64, a)
+    mark = mark ^ 0x49e2b5u64
+    r0 +% r1 +% r2 +% acc +% r3 +% r4 +% r5 +% r6 +% r7 +% r8 +% bitcast.[i64](mark)
+}
+
+fn dynamic_closure_fallback(flag: bool, x: i64) -> i64 {
+    let f1 = |v: i64| -> i64 { v +% 100i64 }
+    let f2 = |v: i64| -> i64 { v *% 7i64 }
+    let chosen = if flag { f1 } else { f2 }
+    var mut_f = |v: i64| -> i64 { v +% 1i64 }
+    if flag {
+        mut_f = |v: i64| -> i64 { v *% 11i64 }
+    }
+    // Reassign a var closure inside a nested capturing lambda and inside a defer block.
+    var lam_reassigned = |v: i64| -> i64 { v +% 2i64 }
+    var setter = || {
+        lam_reassigned = |v: i64| -> i64 { v *% 5i64 }
+    }
+    if flag {
+        setter()
+    }
+    var defer_reassigned = |v: i64| -> i64 { v +% 3i64 }
+    {
+        defer {
+            if flag {
+                defer_reassigned = |v: i64| -> i64 { v *% 13i64 }
+            }
+        }
+    }
+    // Helper with an inout fn mut parameter must not be mis-specialized as a by-value helper.
+    var state: i64 = 1i64
+    var stateful: fn mut(i64) -> i64 = |v: i64| -> i64 {
+        state = state +% v
+        state
+    }
+    let m0 = call_mut_fn(inout stateful, x)
+    let m1 = call_mut_fn(inout stateful, 2i64)
+    chosen(x) +% mut_f(x) +% lam_reassigned(x) +% defer_reassigned(x) +% m0 +% m1
+}
+
+fn main() -> i32 {
+    io.println(direct_closures_marked(11i64, 23i64))
+    io.println(direct_closures_marked(-7i64, 41i64))
+    io.println(dynamic_closure_fallback(true, 9i64))
+    io.println(dynamic_closure_fallback(false, 9i64))
+    0
+}
+)";
+
+    const auto srcPath = guard.path() / "closure.stria";
+    const auto natBin = guard.path() / "closure_nat";
+    const auto cBin = guard.path() / "closure_c11";
+    ASSERT_TRUE(StriaTest::writeTextFile(srcPath, kClosSrc));
+
+    const ProcResult natBuild =
+        runCommand({selfHost->native.string(), "build-native", srcPath.string(), "-o", natBin.string()});
+    ASSERT_EQ(natBuild.exitCode, 0) << natBuild.stderrText;
+    const ProcResult cBuild = runCommand({STRIA_BIN_PATH, "build", srcPath.string(), "-o", cBin.string()});
+    ASSERT_EQ(cBuild.exitCode, 0) << cBuild.stderrText;
+
+    const ProcResult natRun = runCommand({natBin.string()});
+    const ProcResult cRun = runCommand({cBin.string()});
+    ASSERT_EQ(natRun.exitCode, 0) << natRun.stderrText;
+    ASSERT_EQ(cRun.exitCode, 0) << cRun.stderrText;
+    EXPECT_EQ(natRun.stdoutText, cRun.stdoutText);
+
+    if (StriaTest::hasExecutableInPath("objdump")) {
+        const ProcResult disRes = runCommand({"objdump", "-D", "-b", "binary", "-m", "i386:x86-64", "-M", "intel",
+                                              "--adjust-vma=0x400000", natBin.string()});
+        ASSERT_EQ(disRes.exitCode, 0) << disRes.stderrText;
+        const size_t c1 = disRes.stdoutText.find("0x49e2b5");
+        ASSERT_NE(c1, std::string::npos) << "expected entry sentinel 0x49e2b5 in direct_closures_marked";
+        const size_t c2 = disRes.stdoutText.find("0x49e2b5", c1 + 8U);
+        ASSERT_NE(c2, std::string::npos) << "expected exit sentinel 0x49e2b5 in direct_closures_marked";
+        const std::string_view closWin(disRes.stdoutText.data() + c1, c2 - c1);
+        // Known local and helper-passed closures must never emit indirect register calls (`call r11`/`call rax`).
+        EXPECT_EQ(closWin.find("call   r"), std::string_view::npos)
+            << "expected zero indirect register calls in direct_closures_marked:\n"
+            << closWin;
+        EXPECT_EQ(closWin.find("call\tr"), std::string_view::npos)
+            << "expected zero indirect register calls in direct_closures_marked:\n"
+            << closWin;
+    }
+}
+
 #endif
 
 } // namespace NativePerfParityDetail

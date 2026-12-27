@@ -5233,6 +5233,687 @@ pub fn check_dead_store_in_block(
 }
 
 // ============================================================================
+// Branchless cmovcc Purity and Cost Analysis
+// ============================================================================
+
+pub const MAX_CMOV_ARM_NODES: u32 = 6u32
+pub const MAX_CMOV_CHAIN_NODES: u32 = 12u32
+
+// Returns true when id is a pure, trap-free, side-effect-free scalar GP expression
+// within max_nodes AST nodes that can execute speculatively for branchless cmovcc.
+pub fn is_cmov_safe_pure_gp_expr(
+    in pool: ast.AstPool,
+    in sr: sema.SemaResult,
+    id: u32,
+    inout nodes: u32,
+    max_nodes: u32,
+) -> bool {
+    if id == ast.INVALID_NODE { return false }
+    nodes = nodes + 1u32
+    if nodes > max_nodes { return false }
+    let idx = usize.from(id)
+    let nk = pool.kinds[idx]
+    let ty = unwrap_distinct(sr.types, node_ty(sr, id))
+    if !is_scalar_gp_ty(sr.types, ty) { return false }
+    if (nk == ast.NODE_LITERAL_EXPR) or (nk == ast.NODE_DOT_VARIANT_EXPR) {
+        return true
+    }
+    if nk == ast.NODE_IDENT_EXPR {
+        let tk = node_tk(sr, id)
+        return (tk == sema.TGT_LOCAL) or (tk == sema.TGT_CONST) or (tk == sema.TGT_CONST_PARAM)
+    }
+    if nk == ast.NODE_UNARY_EXPR {
+        let op = u8.trunc(pool.c[idx])
+        let inner = pool.a[idx]
+        if (op == token.TOK_BANG) or (op == token.TOK_TILDE) {
+            return is_cmov_safe_pure_gp_expr(pool, sr, inner, inout nodes, max_nodes)
+        }
+        // Negated integer literals (e.g. -1, -128i8) lower to an immediate load and never trap.
+        if (op == token.TOK_MINUS) and (inner != ast.INVALID_NODE) and
+            (pool.kinds[usize.from(inner)] == ast.NODE_LITERAL_EXPR) and
+            (u8.trunc(pool.c[usize.from(inner)]) == token.TOK_INT_LIT) and
+            types.is_signed_int(sr.types, ty) {
+            return true
+        }
+        return false
+    }
+    if nk == ast.NODE_BINARY_EXPR {
+        let op = u8.trunc(pool.c[idx])
+        let lhs = pool.a[idx]
+        let rhs = pool.b[idx]
+        let safe_alu = (op == token.TOK_PLUS_PERCENT) or (op == token.TOK_MINUS_PERCENT) or
+            (op == token.TOK_STAR_PERCENT) or (op == token.TOK_PLUS_PIPE) or (op == token.TOK_MINUS_PIPE) or
+            (op == token.TOK_AMP) or (op == token.TOK_PIPE) or (op == token.TOK_CARET) or
+            (op == token.TOK_SHL) or (op == token.TOK_SHR)
+        let safe_cmp = (op == token.TOK_EQ_EQ) or (op == token.TOK_BANG_EQ) or (op == token.TOK_LT) or
+            (op == token.TOK_LT_EQ) or (op == token.TOK_GT) or (op == token.TOK_GT_EQ)
+        if safe_alu or safe_cmp {
+            return is_cmov_safe_pure_gp_expr(pool, sr, lhs, inout nodes, max_nodes) and
+                is_cmov_safe_pure_gp_expr(pool, sr, rhs, inout nodes, max_nodes)
+        }
+        return false
+    }
+    if nk == ast.NODE_CALL_EXPR {
+        let tk = node_tk(sr, id)
+        if ((tk == sema.TGT_BUILTIN_CAST_FROM) or (tk == sema.TGT_BUILTIN_CAST_TRUNC)) and (pool.b[idx] == 1u32) {
+            let ae = pool.a[usize.from(list_item(pool, pool.a[idx], 0u32))]
+            return is_cmov_safe_pure_gp_expr(pool, sr, ae, inout nodes, max_nodes)
+        }
+        return false
+    }
+    if nk == ast.NODE_IF_EXPR {
+        let cond = pool.a[idx]
+        let then_blk = pool.b[idx]
+        let else_n = pool.c[idx]
+        if (else_n == ast.INVALID_NODE) or (then_blk == ast.INVALID_NODE) { return false }
+        if (pool.kinds[usize.from(then_blk)] != ast.NODE_BLOCK) or (pool.b[usize.from(then_blk)] != 1u32) {
+            return false
+        }
+        let t_st = list_item(pool, pool.a[usize.from(then_blk)], 0u32)
+        if pool.kinds[usize.from(t_st)] != ast.NODE_EXPR_STMT { return false }
+        let t_ex = pool.a[usize.from(t_st)]
+        if !is_cmov_safe_pure_gp_expr(pool, sr, cond, inout nodes, max_nodes) { return false }
+        if !is_cmov_safe_pure_gp_expr(pool, sr, t_ex, inout nodes, max_nodes) { return false }
+        if pool.kinds[usize.from(else_n)] == ast.NODE_BLOCK {
+            if pool.b[usize.from(else_n)] != 1u32 { return false }
+            let e_st = list_item(pool, pool.a[usize.from(else_n)], 0u32)
+            if pool.kinds[usize.from(e_st)] != ast.NODE_EXPR_STMT { return false }
+            return is_cmov_safe_pure_gp_expr(pool, sr, pool.a[usize.from(e_st)], inout nodes, max_nodes)
+        }
+        if pool.kinds[usize.from(else_n)] == ast.NODE_IF_EXPR {
+            return is_cmov_safe_pure_gp_expr(pool, sr, else_n, inout nodes, max_nodes)
+        }
+        return false
+    }
+    false
+}
+
+// Extracts the single expression from a 1-statement block or returns a nested if-expression.
+pub fn extract_cmov_arm_expr(in pool: ast.AstPool, arm_node: u32) -> u32 {
+    if arm_node == ast.INVALID_NODE { return ast.INVALID_NODE }
+    let ak = pool.kinds[usize.from(arm_node)]
+    if ak == ast.NODE_BLOCK {
+        if pool.b[usize.from(arm_node)] != 1u32 { return ast.INVALID_NODE }
+        let st = list_item(pool, pool.a[usize.from(arm_node)], 0u32)
+        if pool.kinds[usize.from(st)] != ast.NODE_EXPR_STMT { return ast.INVALID_NODE }
+        return pool.a[usize.from(st)]
+    }
+    if ak == ast.NODE_IF_EXPR {
+        return arm_node
+    }
+    ast.INVALID_NODE
+}
+
+// Returns true when an if-else expression can lower cleanly to branchless cmovcc/setcc.
+pub fn can_lower_if_to_cmov(
+    in pool: ast.AstPool,
+    in sr: sema.SemaResult,
+    if_node: u32,
+) -> bool {
+    if if_node == ast.INVALID_NODE { return false }
+    let idx = usize.from(if_node)
+    if pool.kinds[idx] != ast.NODE_IF_EXPR { return false }
+    let ty = unwrap_distinct(sr.types, node_ty(sr, if_node))
+    if !is_scalar_gp_ty(sr.types, ty) { return false }
+    let then_node = pool.b[idx]
+    let else_node = pool.c[idx]
+    if (then_node == ast.INVALID_NODE) or (else_node == ast.INVALID_NODE) { return false }
+    if (pool.kinds[usize.from(then_node)] != ast.NODE_BLOCK) or (pool.b[usize.from(then_node)] != 1u32) {
+        return false
+    }
+    let t_ex = extract_cmov_arm_expr(pool, then_node)
+    let e_ex = extract_cmov_arm_expr(pool, else_node)
+    if (t_ex == ast.INVALID_NODE) or (e_ex == ast.INVALID_NODE) { return false }
+    var t_nodes: u32 = 0u32
+    if !is_cmov_safe_pure_gp_expr(pool, sr, t_ex, inout t_nodes, MAX_CMOV_ARM_NODES) {
+        return false
+    }
+    let e_budget = if pool.kinds[usize.from(else_node)] == ast.NODE_IF_EXPR {
+        MAX_CMOV_CHAIN_NODES
+    } else {
+        MAX_CMOV_ARM_NODES
+    }
+    var e_nodes: u32 = 0u32
+    is_cmov_safe_pure_gp_expr(pool, sr, e_ex, inout e_nodes, e_budget)
+}
+
+// ============================================================================
+// Direct Closure Specialization and Leaf Lambda Inline Analysis
+// ============================================================================
+
+pub const INVALID_LAMBDA_ID: u32 = 0xFFFFFFFFu32
+
+fn mark_closure_mutated_place(
+    in pool: ast.AstPool,
+    in sr: sema.SemaResult,
+    id: u32,
+    inout known: Vec[u32],
+    inout mutated: Vec[u8],
+) {
+    if id == ast.INVALID_NODE { return }
+    let idx = usize.from(id)
+    let nk = pool.kinds[idx]
+    if (nk == ast.NODE_IDENT_EXPR) and (node_tk(sr, id) == sema.TGT_LOCAL) {
+        let li = usize.from(node_tgt(sr, id))
+        if li < Vec.len(known) {
+            known[li] = INVALID_LAMBDA_ID
+        }
+        if li < Vec.len(mutated) {
+            mutated[li] = 1u8
+        }
+        return
+    }
+    if (nk == ast.NODE_FIELD_EXPR) or (nk == ast.NODE_TUPLE_INDEX_EXPR) or (nk == ast.NODE_MOVE_EXPR) {
+        mark_closure_mutated_place(pool, sr, pool.a[idx], inout known, inout mutated)
+    }
+}
+
+fn scan_known_closures_expr(
+    in pool: ast.AstPool,
+    in sr: sema.SemaResult,
+    id: u32,
+    inout known: Vec[u32],
+    inout mutated: Vec[u8],
+) {
+    if id == ast.INVALID_NODE { return }
+    let idx = usize.from(id)
+    let nk = pool.kinds[idx]
+    if (nk == ast.NODE_UNARY_EXPR) or (nk == ast.NODE_MOVE_EXPR) or (nk == ast.NODE_TRY_EXPR) or
+        (nk == ast.NODE_FAIL_EXPR) or (nk == ast.NODE_FIELD_EXPR) or (nk == ast.NODE_TUPLE_INDEX_EXPR) {
+        scan_known_closures_expr(pool, sr, pool.a[idx], inout known, inout mutated)
+        return
+    }
+    if (nk == ast.NODE_BINARY_EXPR) or (nk == ast.NODE_INDEX_EXPR) or (nk == ast.NODE_COALESCE_EXPR) or
+        (nk == ast.NODE_RANGE_EXPR) or (nk == ast.NODE_CATCH_EXPR) {
+        scan_known_closures_expr(pool, sr, pool.a[idx], inout known, inout mutated)
+        scan_known_closures_expr(pool, sr, pool.b[idx], inout known, inout mutated)
+        return
+    }
+    if (nk == ast.NODE_TRUST_EXPR) or (nk == ast.NODE_LOOP_EXPR) {
+        scan_known_closures_block(pool, sr, pool.a[idx], inout known, inout mutated)
+        return
+    }
+    if nk == ast.NODE_CALL_EXPR {
+        scan_known_closures_expr(pool, sr, pool.c[idx], inout known, inout mutated)
+        let s = pool.a[idx]
+        let c = pool.b[idx]
+        for ai in 0u32..c {
+            let arg = list_item(pool, s, ai)
+            let ae = pool.a[usize.from(arg)]
+            if (pool.flags[usize.from(arg)] & ast.FLAG_INOUT) != 0u32 {
+                mark_closure_mutated_place(pool, sr, ae, inout known, inout mutated)
+            }
+            scan_known_closures_expr(pool, sr, ae, inout known, inout mutated)
+        }
+        if node_tk(sr, id) == sema.TGT_TABLE_EACH {
+            let ti = usize.from(node_tgt(sr, id))
+            if ti < Vec.len(sr.table_eaches) {
+                scan_known_closures_expr(pool, sr, sr.table_eaches[ti].table_expr, inout known, inout mutated)
+                scan_known_closures_expr(pool, sr, sr.table_eaches[ti].lambda_expr, inout known, inout mutated)
+            }
+        }
+        return
+    }
+    if nk == ast.NODE_GENERIC_APPLY_EXPR {
+        scan_known_closures_expr(pool, sr, pool.c[idx], inout known, inout mutated)
+        return
+    }
+    if nk == ast.NODE_LAMBDA_EXPR {
+        let lbody = pool.extra[idx]
+        if lbody != ast.INVALID_NODE {
+            if pool.kinds[usize.from(lbody)] == ast.NODE_BLOCK {
+                scan_known_closures_block(pool, sr, lbody, inout known, inout mutated)
+            } else {
+                scan_known_closures_expr(pool, sr, lbody, inout known, inout mutated)
+            }
+        }
+        return
+    }
+    if nk == ast.NODE_BLOCK {
+        scan_known_closures_block(pool, sr, id, inout known, inout mutated)
+        return
+    }
+    if nk == ast.NODE_IF_EXPR {
+        scan_known_closures_expr(pool, sr, pool.a[idx], inout known, inout mutated)
+        scan_known_closures_block(pool, sr, pool.b[idx], inout known, inout mutated)
+        let en = pool.c[idx]
+        if en != ast.INVALID_NODE {
+            if pool.kinds[usize.from(en)] == ast.NODE_BLOCK {
+                scan_known_closures_block(pool, sr, en, inout known, inout mutated)
+            } else {
+                scan_known_closures_expr(pool, sr, en, inout known, inout mutated)
+            }
+        }
+        return
+    }
+    if nk == ast.NODE_MATCH_EXPR {
+        scan_known_closures_expr(pool, sr, pool.c[idx], inout known, inout mutated)
+        let arm_s = pool.a[idx]
+        let arm_c = pool.b[idx]
+        for ai in 0u32..arm_c {
+            let arm = list_item(pool, arm_s, ai)
+            scan_known_closures_expr(pool, sr, pool.b[usize.from(arm)], inout known, inout mutated)
+            let arm_body = pool.c[usize.from(arm)]
+            if arm_body != ast.INVALID_NODE {
+                if pool.kinds[usize.from(arm_body)] == ast.NODE_BLOCK {
+                    scan_known_closures_block(pool, sr, arm_body, inout known, inout mutated)
+                } else {
+                    scan_known_closures_expr(pool, sr, arm_body, inout known, inout mutated)
+                }
+            }
+        }
+        return
+    }
+    if (nk == ast.NODE_ARRAY_EXPR) or (nk == ast.NODE_TUPLE_EXPR) {
+        let s = pool.a[idx]
+        let c = pool.b[idx]
+        for i in 0u32..c {
+            scan_known_closures_expr(pool, sr, list_item(pool, s, i), inout known, inout mutated)
+        }
+        return
+    }
+    if nk == ast.NODE_STRUCT_LIT_EXPR {
+        let s = pool.a[idx]
+        let c = pool.b[idx]
+        for i in 0u32..c {
+            let fld = list_item(pool, s, i)
+            scan_known_closures_expr(pool, sr, pool.a[usize.from(fld)], inout known, inout mutated)
+        }
+        return
+    }
+}
+
+fn scan_known_closures_block(
+    in pool: ast.AstPool,
+    in sr: sema.SemaResult,
+    blk: u32,
+    inout known: Vec[u32],
+    inout mutated: Vec[u8],
+) {
+    if blk == ast.INVALID_NODE { return }
+    let bi = usize.from(blk)
+    let st_s = pool.a[bi]
+    let st_c = pool.b[bi]
+    for i in 0u32..st_c {
+        let st = list_item(pool, st_s, i)
+        let si = usize.from(st)
+        let k = pool.kinds[si]
+        if k == ast.NODE_LET_STMT {
+            let pat = pool.a[si]
+            let init = pool.c[si]
+            scan_known_closures_expr(pool, sr, init, inout known, inout mutated)
+            if (pat != ast.INVALID_NODE) and (node_tk(sr, pat) == sema.TGT_LOCAL) and (init != ast.INVALID_NODE) {
+                let lid = node_tgt(sr, pat)
+                let li = usize.from(lid)
+                if (li < Vec.len(known)) and (li < Vec.len(sr.locals)) and (!sr.locals[li].is_mut) {
+                    let ik = pool.kinds[usize.from(init)]
+                    if ik == ast.NODE_LAMBDA_EXPR {
+                        known[li] = node_tgt(sr, init)
+                    } else if (ik == ast.NODE_IDENT_EXPR) and (node_tk(sr, init) == sema.TGT_LOCAL) {
+                        let sli = usize.from(node_tgt(sr, init))
+                        if (sli < Vec.len(known)) and (sli < Vec.len(sr.locals)) and (!sr.locals[sli].is_mut) and
+                            (known[sli] != INVALID_LAMBDA_ID) {
+                            known[li] = known[sli]
+                        }
+                    }
+                }
+            }
+        } else if k == ast.NODE_VAR_STMT {
+            let lid = node_tgt(sr, st)
+            let li = usize.from(lid)
+            let init = pool.b[si]
+            scan_known_closures_expr(pool, sr, init, inout known, inout mutated)
+            if (li < Vec.len(known)) and (init != ast.INVALID_NODE) and (pool.kinds[usize.from(init)] == ast.NODE_LAMBDA_EXPR) {
+                if mutated[li] == 0u8 {
+                    known[li] = node_tgt(sr, init)
+                }
+            }
+        } else if k == ast.NODE_ASSIGN_STMT {
+            mark_closure_mutated_place(pool, sr, pool.a[si], inout known, inout mutated)
+            scan_known_closures_expr(pool, sr, pool.a[si], inout known, inout mutated)
+            scan_known_closures_expr(pool, sr, pool.b[si], inout known, inout mutated)
+        } else if (k == ast.NODE_RETURN_STMT) or (k == ast.NODE_BREAK_STMT) or (k == ast.NODE_EXPR_STMT) or
+            (k == ast.NODE_DEFER_STMT) or (k == ast.NODE_ERRDEFER_STMT) {
+            scan_known_closures_expr(pool, sr, pool.a[si], inout known, inout mutated)
+        } else if k == ast.NODE_WITH_STMT {
+            let bs = pool.a[si]
+            let bc = pool.b[si]
+            for bi2 in 0u32..bc {
+                let bind = list_item(pool, bs, bi2)
+                scan_known_closures_expr(pool, sr, pool.a[usize.from(bind)], inout known, inout mutated)
+            }
+            scan_known_closures_block(pool, sr, pool.c[si], inout known, inout mutated)
+        } else if (k == ast.NODE_SCOPE_STMT) or (k == ast.NODE_WEAK_STMT) {
+            scan_known_closures_block(pool, sr, pool.a[si], inout known, inout mutated)
+            scan_known_closures_block(pool, sr, pool.b[si], inout known, inout mutated)
+        } else if k == ast.NODE_FOR_STMT {
+            scan_known_closures_expr(pool, sr, pool.b[si], inout known, inout mutated)
+            scan_known_closures_block(pool, sr, pool.c[si], inout known, inout mutated)
+        } else if k == ast.NODE_BLOCK {
+            scan_known_closures_block(pool, sr, st, inout known, inout mutated)
+        }
+    }
+}
+
+// Identifies locals in body that hold a single statically known, never-reassigned lambda id.
+pub fn analyze_known_closures(
+    in pool: ast.AstPool,
+    in sr: sema.SemaResult,
+    body: u32,
+    local_count: usize,
+) -> Vec[u32] needs Alloc {
+    var known = Vec.[u32].with_capacity(local_count)
+    Vec.resize(inout known, local_count, INVALID_LAMBDA_ID)
+    var mutated = Vec.[u8].with_capacity(local_count)
+    Vec.resize(inout mutated, local_count, 0u8)
+    if body != ast.INVALID_NODE {
+        if pool.kinds[usize.from(body)] == ast.NODE_BLOCK {
+            scan_known_closures_block(pool, sr, body, inout known, inout mutated)
+        } else {
+            scan_known_closures_expr(pool, sr, body, inout known, inout mutated)
+        }
+    }
+    for i in 0usize..local_count {
+        if mutated[i] != 0u8 {
+            known[i] = INVALID_LAMBDA_ID
+        }
+    }
+    known
+}
+
+fn scan_leaf_lambda_expr(
+    in pool: ast.AstPool,
+    in sr: sema.SemaResult,
+    id: u32,
+    inout nodes: u32,
+    max_nodes: u32,
+) -> bool {
+    if id == ast.INVALID_NODE { return true }
+    nodes = nodes + 1u32
+    if nodes > max_nodes { return false }
+    let idx = usize.from(id)
+    let nk = pool.kinds[idx]
+    let ty = unwrap_distinct(sr.types, node_ty(sr, id))
+    if is_aggregate_ty(sr.types, ty) or types.needs_drop(sr.types, ty) { return false }
+    if (nk == ast.NODE_LITERAL_EXPR) or (nk == ast.NODE_DOT_VARIANT_EXPR) { return true }
+    if nk == ast.NODE_IDENT_EXPR {
+        let tk = node_tk(sr, id)
+        return (tk == sema.TGT_LOCAL) or (tk == sema.TGT_CONST) or (tk == sema.TGT_CONST_PARAM)
+    }
+    if nk == ast.NODE_UNARY_EXPR {
+        return scan_leaf_lambda_expr(pool, sr, pool.a[idx], inout nodes, max_nodes)
+    }
+    if nk == ast.NODE_BINARY_EXPR {
+        return scan_leaf_lambda_expr(pool, sr, pool.a[idx], inout nodes, max_nodes) and
+            scan_leaf_lambda_expr(pool, sr, pool.b[idx], inout nodes, max_nodes)
+    }
+    if nk == ast.NODE_CALL_EXPR {
+        let tk = node_tk(sr, id)
+        if !is_inline_pure_builtin(tk) { return false }
+        let s = pool.a[idx]
+        let c = pool.b[idx]
+        for ai in 0u32..c {
+            let arg = list_item(pool, s, ai)
+            if !scan_leaf_lambda_expr(pool, sr, pool.a[usize.from(arg)], inout nodes, max_nodes) {
+                return false
+            }
+        }
+        return true
+    }
+    if nk == ast.NODE_IF_EXPR {
+        if !scan_leaf_lambda_expr(pool, sr, pool.a[idx], inout nodes, max_nodes) { return false }
+        if !scan_leaf_lambda_block(pool, sr, pool.b[idx], inout nodes, max_nodes) { return false }
+        let en = pool.c[idx]
+        if en != ast.INVALID_NODE {
+            if pool.kinds[usize.from(en)] == ast.NODE_BLOCK {
+                return scan_leaf_lambda_block(pool, sr, en, inout nodes, max_nodes)
+            }
+            return scan_leaf_lambda_expr(pool, sr, en, inout nodes, max_nodes)
+        }
+        return true
+    }
+    if nk == ast.NODE_BLOCK {
+        return scan_leaf_lambda_block(pool, sr, id, inout nodes, max_nodes)
+    }
+    false
+}
+
+fn scan_leaf_lambda_block(
+    in pool: ast.AstPool,
+    in sr: sema.SemaResult,
+    blk: u32,
+    inout nodes: u32,
+    max_nodes: u32,
+) -> bool {
+    if blk == ast.INVALID_NODE { return true }
+    let bi = usize.from(blk)
+    let st_s = pool.a[bi]
+    let st_c = pool.b[bi]
+    for i in 0u32..st_c {
+        nodes = nodes + 1u32
+        if nodes > max_nodes { return false }
+        let st = list_item(pool, st_s, i)
+        let si = usize.from(st)
+        let k = pool.kinds[si]
+        if k == ast.NODE_LET_STMT {
+            let pat = pool.a[si]
+            if (pat == ast.INVALID_NODE) or (node_tk(sr, pat) != sema.TGT_LOCAL) { return false }
+            let pty = unwrap_distinct(sr.types, node_ty(sr, pat))
+            if is_aggregate_ty(sr.types, pty) or types.needs_drop(sr.types, pty) { return false }
+            if !scan_leaf_lambda_expr(pool, sr, pool.c[si], inout nodes, max_nodes) { return false }
+        } else if k == ast.NODE_VAR_STMT {
+            let lid = node_tgt(sr, st)
+            let vty = unwrap_distinct(sr.types, sr.locals[usize.from(lid)].ty)
+            if is_aggregate_ty(sr.types, vty) or types.needs_drop(sr.types, vty) { return false }
+            if !scan_leaf_lambda_expr(pool, sr, pool.b[si], inout nodes, max_nodes) { return false }
+        } else if k == ast.NODE_ASSIGN_STMT {
+            let lhs = pool.a[si]
+            if (lhs == ast.INVALID_NODE) or (pool.kinds[usize.from(lhs)] != ast.NODE_IDENT_EXPR) or
+                (node_tk(sr, lhs) != sema.TGT_LOCAL) {
+                return false
+            }
+            if is_aggregate_ty(sr.types, node_ty(sr, lhs)) { return false }
+            if !scan_leaf_lambda_expr(pool, sr, pool.b[si], inout nodes, max_nodes) { return false }
+        } else if (k == ast.NODE_RETURN_STMT) or (k == ast.NODE_EXPR_STMT) {
+            if !scan_leaf_lambda_expr(pool, sr, pool.a[si], inout nodes, max_nodes) { return false }
+        } else if k == ast.NODE_BLOCK {
+            if !scan_leaf_lambda_block(pool, sr, st, inout nodes, max_nodes) { return false }
+        } else {
+            return false
+        }
+    }
+    true
+}
+
+// Returns true when lam_id is a small, non-escaping leaf lambda eligible for direct inlining.
+pub fn is_inlineable_leaf_lambda(
+    in pool: ast.AstPool,
+    in sr: sema.SemaResult,
+    lam_id: usize,
+) -> bool {
+    if lam_id >= Vec.len(sr.lambdas) { return false }
+    if sr.lambdas[lam_id].error_type != types.TY_ERROR { return false }
+    let ret_ty = unwrap_distinct(sr.types, sr.lambdas[lam_id].return_type)
+    if is_aggregate_ty(sr.types, ret_ty) or types.needs_drop(sr.types, ret_ty) { return false }
+    let pcount = Vec.len(sr.lambdas[lam_id].params)
+    if pcount > 4usize { return false }
+    for pi in 0usize..pcount {
+        let p = sr.lambdas[lam_id].params[pi]
+        let pty = unwrap_distinct(sr.types, p.ty)
+        if types.is_param_passed_by_ptr(sr.types, pty, p.mode) { return false }
+        if is_aggregate_ty(sr.types, pty) or types.needs_drop(sr.types, pty) { return false }
+    }
+    let body = pool.extra[usize.from(sr.lambdas[lam_id].expr_node)]
+    if body == ast.INVALID_NODE { return false }
+    var nodes: u32 = 0u32
+    if pool.kinds[usize.from(body)] == ast.NODE_BLOCK {
+        return scan_leaf_lambda_block(pool, sr, body, inout nodes, 16u32)
+    }
+    scan_leaf_lambda_expr(pool, sr, body, inout nodes, 16u32)
+}
+
+fn scan_closure_helper_expr(
+    in pool: ast.AstPool,
+    in sr: sema.SemaResult,
+    self_fi: usize,
+    id: u32,
+    inout nodes: u32,
+    max_nodes: u32,
+) -> bool {
+    if id == ast.INVALID_NODE { return true }
+    nodes = nodes + 1u32
+    if nodes > max_nodes { return false }
+    let idx = usize.from(id)
+    let nk = pool.kinds[idx]
+    let ty = unwrap_distinct(sr.types, node_ty(sr, id))
+    if is_aggregate_ty(sr.types, ty) or types.needs_drop(sr.types, ty) { return false }
+    if (nk == ast.NODE_LITERAL_EXPR) or (nk == ast.NODE_DOT_VARIANT_EXPR) { return true }
+    if nk == ast.NODE_IDENT_EXPR {
+        let tk = node_tk(sr, id)
+        return (tk == sema.TGT_LOCAL) or (tk == sema.TGT_CONST) or (tk == sema.TGT_CONST_PARAM)
+    }
+    if nk == ast.NODE_UNARY_EXPR {
+        return scan_closure_helper_expr(pool, sr, self_fi, pool.a[idx], inout nodes, max_nodes)
+    }
+    if nk == ast.NODE_BINARY_EXPR {
+        return scan_closure_helper_expr(pool, sr, self_fi, pool.a[idx], inout nodes, max_nodes) and
+            scan_closure_helper_expr(pool, sr, self_fi, pool.b[idx], inout nodes, max_nodes)
+    }
+    if nk == ast.NODE_CALL_EXPR {
+        let tk = node_tk(sr, id)
+        let s = pool.a[idx]
+        let c = pool.b[idx]
+        if tk == sema.TGT_CLOSURE_CALL {
+            // Allow calling a fn-typed parameter directly without letting it escape as a value.
+            let callee = pool.c[idx]
+            if (callee == ast.INVALID_NODE) or (pool.kinds[usize.from(callee)] != ast.NODE_IDENT_EXPR) or
+                (node_tk(sr, callee) != sema.TGT_LOCAL) {
+                return false
+            }
+            for ai in 0u32..c {
+                let arg = list_item(pool, s, ai)
+                if (pool.flags[usize.from(arg)] & ast.FLAG_INOUT) != 0u32 { return false }
+                if !scan_closure_helper_expr(pool, sr, self_fi, pool.a[usize.from(arg)], inout nodes, max_nodes) {
+                    return false
+                }
+            }
+            return true
+        }
+        if is_inline_pure_builtin(tk) {
+            for ai in 0u32..c {
+                let arg = list_item(pool, s, ai)
+                if !scan_closure_helper_expr(pool, sr, self_fi, pool.a[usize.from(arg)], inout nodes, max_nodes) {
+                    return false
+                }
+            }
+            return true
+        }
+        return false
+    }
+    if nk == ast.NODE_IF_EXPR {
+        if !scan_closure_helper_expr(pool, sr, self_fi, pool.a[idx], inout nodes, max_nodes) { return false }
+        if !scan_closure_helper_block(pool, sr, self_fi, pool.b[idx], inout nodes, max_nodes) { return false }
+        let en = pool.c[idx]
+        if en != ast.INVALID_NODE {
+            if pool.kinds[usize.from(en)] == ast.NODE_BLOCK {
+                return scan_closure_helper_block(pool, sr, self_fi, en, inout nodes, max_nodes)
+            }
+            return scan_closure_helper_expr(pool, sr, self_fi, en, inout nodes, max_nodes)
+        }
+        return true
+    }
+    if nk == ast.NODE_BLOCK {
+        return scan_closure_helper_block(pool, sr, self_fi, id, inout nodes, max_nodes)
+    }
+    false
+}
+
+fn scan_closure_helper_block(
+    in pool: ast.AstPool,
+    in sr: sema.SemaResult,
+    self_fi: usize,
+    blk: u32,
+    inout nodes: u32,
+    max_nodes: u32,
+) -> bool {
+    if blk == ast.INVALID_NODE { return true }
+    let bi = usize.from(blk)
+    let st_s = pool.a[bi]
+    let st_c = pool.b[bi]
+    for i in 0u32..st_c {
+        nodes = nodes + 1u32
+        if nodes > max_nodes { return false }
+        let st = list_item(pool, st_s, i)
+        let si = usize.from(st)
+        let k = pool.kinds[si]
+        if k == ast.NODE_LET_STMT {
+            let pat = pool.a[si]
+            if (pat == ast.INVALID_NODE) or (node_tk(sr, pat) != sema.TGT_LOCAL) { return false }
+            let pty = unwrap_distinct(sr.types, node_ty(sr, pat))
+            if is_aggregate_ty(sr.types, pty) or types.needs_drop(sr.types, pty) { return false }
+            if !scan_closure_helper_expr(pool, sr, self_fi, pool.c[si], inout nodes, max_nodes) { return false }
+        } else if k == ast.NODE_VAR_STMT {
+            let lid = node_tgt(sr, st)
+            let vty = unwrap_distinct(sr.types, sr.locals[usize.from(lid)].ty)
+            if is_aggregate_ty(sr.types, vty) or types.needs_drop(sr.types, vty) { return false }
+            if !scan_closure_helper_expr(pool, sr, self_fi, pool.b[si], inout nodes, max_nodes) { return false }
+        } else if k == ast.NODE_ASSIGN_STMT {
+            let lhs = pool.a[si]
+            if (lhs == ast.INVALID_NODE) or (pool.kinds[usize.from(lhs)] != ast.NODE_IDENT_EXPR) or
+                (node_tk(sr, lhs) != sema.TGT_LOCAL) {
+                return false
+            }
+            if is_aggregate_ty(sr.types, node_ty(sr, lhs)) { return false }
+            if !scan_closure_helper_expr(pool, sr, self_fi, pool.b[si], inout nodes, max_nodes) { return false }
+        } else if (k == ast.NODE_RETURN_STMT) or (k == ast.NODE_EXPR_STMT) {
+            if !scan_closure_helper_expr(pool, sr, self_fi, pool.a[si], inout nodes, max_nodes) { return false }
+        } else if k == ast.NODE_BLOCK {
+            if !scan_closure_helper_block(pool, sr, self_fi, st, inout nodes, max_nodes) { return false }
+        } else {
+            return false
+        }
+    }
+    true
+}
+
+// Returns true when fidx is a small helper accepting a fn-typed parameter that only invokes it directly.
+pub fn is_inlineable_closure_helper(
+    in pool: ast.AstPool,
+    in sr: sema.SemaResult,
+    fidx: usize,
+) -> bool {
+    if fidx >= Vec.len(sr.fns) { return false }
+    if fidx == usize.from(sr.entry_main_fn_idx) { return false }
+    if (!sr.fns[fidx].has_body) or sr.fns[fidx].is_extern_c or sr.fns[fidx].is_overlay_wrapper or
+        sr.fns[fidx].is_kernel or sr.fns[fidx].is_tailcall {
+        return false
+    }
+    if (Vec.len(sr.fns[fidx].needs_caps) != 0usize) or (sr.fns[fidx].error_type != types.TY_ERROR) {
+        return false
+    }
+    let ret_ty = unwrap_distinct(sr.types, sr.fns[fidx].return_type)
+    if is_aggregate_ty(sr.types, ret_ty) or types.needs_drop(sr.types, ret_ty) { return false }
+    let pcount = Vec.len(sr.fns[fidx].params)
+    if pcount > 6usize { return false }
+    var has_fn_param = false
+    for pi in 0usize..pcount {
+        let p = sr.fns[fidx].params[pi]
+        let pty = unwrap_distinct(sr.types, p.ty)
+        if types.needs_drop(sr.types, pty) { return false }
+        if types.is_param_passed_by_ptr(sr.types, pty, p.mode) { return false }
+        if types.kind_of(sr.types, pty) == types.TK_FN_TYPE {
+            has_fn_param = true
+            continue
+        }
+        if is_aggregate_ty(sr.types, pty) { return false }
+    }
+    if !has_fn_param { return false }
+    let body = pool.extra[usize.from(sr.fns[fidx].decl_node)]
+    var nodes: u32 = 0u32
+    scan_closure_helper_block(pool, sr, fidx, body, inout nodes, 16u32)
+}
+
+// ============================================================================
 // Inline Unit Tests
 // ============================================================================
 

@@ -277,6 +277,7 @@ fn emit_mem_sib(inout cb: CodeBuf, reg_field: u8, base: u8, idx: u8, scale: u8, 
 // ============================================================================
 
 pub fn mov_rr64(inout cb: CodeBuf, dst: u8, src: u8) needs Alloc {
+    if dst == src { return }
     emit_rex(inout cb, true, src, 0u8, dst, false)
     emit_u8(inout cb, 0x89u8)
     emit_modrm(inout cb, 3u8, src, dst)
@@ -315,6 +316,11 @@ pub fn mov_ri64(inout cb: CodeBuf, dst: u8, imm: u64) needs Alloc {
         return
     }
     mov_ri64_abs(inout cb, dst, imm)
+}
+
+// Loads a 64-bit immediate without modifying EFLAGS.
+pub fn mov_ri64_preserve_flags(inout cb: CodeBuf, dst: u8, imm: u64) needs Alloc {
+    mov_ri64(inout cb, dst, imm)
 }
 
 // Loads a 64-bit immediate using xor r32, r32 for zero (clobbers EFLAGS).
@@ -377,14 +383,14 @@ pub fn mov_mr64_sib(inout cb: CodeBuf, base: u8, idx: u8, scale: u8, disp: i32, 
 }
 
 pub fn movzx_r64_m8(inout cb: CodeBuf, dst: u8, base: u8, disp: i32) needs Alloc {
-    emit_rex(inout cb, true, dst, 0u8, base, false)
+    emit_rex(inout cb, false, dst, 0u8, base, false)
     emit_u8(inout cb, 0x0Fu8)
     emit_u8(inout cb, 0xB6u8)
     emit_mem_disp(inout cb, dst, base, disp)
 }
 
 pub fn movzx_r64_m8_sib(inout cb: CodeBuf, dst: u8, base: u8, idx: u8, scale: u8, disp: i32) needs Alloc {
-    emit_rex(inout cb, true, dst, idx, base, false)
+    emit_rex(inout cb, false, dst, idx, base, false)
     emit_u8(inout cb, 0x0Fu8)
     emit_u8(inout cb, 0xB6u8)
     emit_mem_sib(inout cb, dst, base, idx, scale, disp)
@@ -446,7 +452,7 @@ pub fn mov_mr16_sib(inout cb: CodeBuf, base: u8, idx: u8, scale: u8, disp: i32, 
 }
 
 pub fn movzx_r64_m16_sib(inout cb: CodeBuf, dst: u8, base: u8, idx: u8, scale: u8, disp: i32) needs Alloc {
-    emit_rex(inout cb, true, dst, idx, base, false)
+    emit_rex(inout cb, false, dst, idx, base, false)
     emit_u8(inout cb, 0x0Fu8)
     emit_u8(inout cb, 0xB7u8)
     emit_mem_sib(inout cb, dst, base, idx, scale, disp)
@@ -473,7 +479,7 @@ pub fn movsx_r64_m32_sib(inout cb: CodeBuf, dst: u8, base: u8, idx: u8, scale: u
 }
 
 pub fn movzx_r64_m16(inout cb: CodeBuf, dst: u8, base: u8, disp: i32) needs Alloc {
-    emit_rex(inout cb, true, dst, 0u8, base, false)
+    emit_rex(inout cb, false, dst, 0u8, base, false)
     emit_u8(inout cb, 0x0Fu8)
     emit_u8(inout cb, 0xB7u8)
     emit_mem_disp(inout cb, dst, base, disp)
@@ -500,14 +506,15 @@ pub fn movsx_r64_m32(inout cb: CodeBuf, dst: u8, base: u8, disp: i32) needs Allo
 }
 
 pub fn movzx_r64_r8(inout cb: CodeBuf, dst: u8, src: u8) needs Alloc {
-    emit_rex(inout cb, true, dst, 0u8, src, false)
+    let need_rex = (src >= 4u8) and (src <= 7u8)
+    emit_rex(inout cb, false, dst, 0u8, src, need_rex)
     emit_u8(inout cb, 0x0Fu8)
     emit_u8(inout cb, 0xB6u8)
     emit_modrm(inout cb, 3u8, dst, src)
 }
 
 pub fn movzx_r64_r16(inout cb: CodeBuf, dst: u8, src: u8) needs Alloc {
-    emit_rex(inout cb, true, dst, 0u8, src, false)
+    emit_rex(inout cb, false, dst, 0u8, src, false)
     emit_u8(inout cb, 0x0Fu8)
     emit_u8(inout cb, 0xB7u8)
     emit_modrm(inout cb, 3u8, dst, src)
@@ -543,6 +550,19 @@ pub fn lea_rm64_sib(inout cb: CodeBuf, dst: u8, base: u8, idx: u8, scale: u8, di
     emit_rex(inout cb, true, dst, idx, base, false)
     emit_u8(inout cb, 0x8Du8)
     emit_mem_sib(inout cb, dst, base, idx, scale, disp)
+}
+
+// Emits lea dst, [idx * scale + disp32] without a base register.
+pub fn lea_rm64_scaled_disp(inout cb: CodeBuf, dst: u8, idx: u8, scale: u8, disp: i32) needs Alloc {
+    if (idx == RSP) or ((scale != 1u8) and (scale != 2u8) and (scale != 4u8) and (scale != 8u8)) {
+        cb.has_error = true
+        return
+    }
+    emit_rex(inout cb, true, dst, idx, 0u8, false)
+    emit_u8(inout cb, 0x8Du8)
+    emit_modrm(inout cb, 0u8, dst, 4u8)
+    emit_sib(inout cb, scale_to_bits(scale), idx, 5u8)
+    emit_i32(inout cb, disp)
 }
 
 // Emits lea dst, [rip + disp32] and records a .rodata relocation fixup.
@@ -889,22 +909,36 @@ pub fn test_ri32(inout cb: CodeBuf, lhs: u8, imm: u32) needs Alloc {
     emit_u32(inout cb, imm)
 }
 
-// Emits canonical multi-byte NOPs to align the next emitted instruction to align_bytes (power of two).
-pub fn align_code(inout cb: CodeBuf, align_bytes: u32) needs Alloc {
-    if align_bytes <= 1u32 { return }
-    let mask = align_bytes - 1u32
-    let rem = pos(cb) & mask
+// Emits canonical 1..9-byte multi-byte NOPs to align (pos(cb) + base_offset) to align (power of two).
+// When max_pad is non-zero, skips padding if the required pad distance exceeds max_pad bytes.
+pub fn emit_align_nop_at(inout cb: CodeBuf, base_offset: u32, align: u32, max_pad: u32) needs Alloc {
+    if align <= 1u32 { return }
+    let mask = align - 1u32
+    if (align & mask) != 0u32 {
+        cb.has_error = true
+        return
+    }
+    let rem = (pos(cb) +% base_offset) & mask
     if rem == 0u32 { return }
-    var pad = align_bytes - rem
+    var pad = align - rem
+    if (max_pad != 0u32) and (pad > max_pad) { return }
     loop {
         if pad == 0u32 { break }
-        if pad >= 8u32 {
+        if pad >= 9u32 {
+            emit_u8(inout cb, 0x66u8)
             emit_u8(inout cb, 0x0Fu8)
             emit_u8(inout cb, 0x1Fu8)
             emit_u8(inout cb, 0x84u8)
             emit_u8(inout cb, 0x00u8)
             emit_u32(inout cb, 0u32)
-            pad = pad - 8u32
+            pad = pad - 9u32
+        } else if pad == 8u32 {
+            emit_u8(inout cb, 0x0Fu8)
+            emit_u8(inout cb, 0x1Fu8)
+            emit_u8(inout cb, 0x84u8)
+            emit_u8(inout cb, 0x00u8)
+            emit_u32(inout cb, 0u32)
+            pad = 0u32
         } else if pad == 7u32 {
             emit_u8(inout cb, 0x0Fu8)
             emit_u8(inout cb, 0x1Fu8)
@@ -946,6 +980,16 @@ pub fn align_code(inout cb: CodeBuf, align_bytes: u32) needs Alloc {
             pad = 0u32
         }
     }
+}
+
+// Emits canonical 1..9-byte multi-byte NOPs to align the next instruction to align bytes.
+pub fn emit_align_nop(inout cb: CodeBuf, align: u32) needs Alloc {
+    emit_align_nop_at(inout cb, 0u32, align, 0u32)
+}
+
+// Emits canonical multi-byte NOPs to align the next emitted instruction to align_bytes (power of two).
+pub fn align_code(inout cb: CodeBuf, align_bytes: u32) needs Alloc {
+    emit_align_nop(inout cb, align_bytes)
 }
 
 pub fn setcc(inout cb: CodeBuf, cc: u8, dst: u8) needs Alloc {
@@ -1071,11 +1115,17 @@ fn emit_sse_xm(inout cb: CodeBuf, prefix: u8, opcode: u8, dst_xmm: u8, base: u8,
     emit_mem_disp(inout cb, dst_xmm, base, disp)
 }
 
-pub fn movss_xx(inout cb: CodeBuf, dst: u8, src: u8) needs Alloc { emit_sse_xx(inout cb, 0xF3u8, 0x10u8, dst, src) }
+pub fn movss_xx(inout cb: CodeBuf, dst: u8, src: u8) needs Alloc {
+    if dst == src { return }
+    emit_sse_xx(inout cb, 0xF3u8, 0x10u8, dst, src)
+}
 pub fn movss_xm(inout cb: CodeBuf, dst: u8, base: u8, disp: i32) needs Alloc { emit_sse_xm(inout cb, 0xF3u8, 0x10u8, dst, base, disp) }
 pub fn movss_mx(inout cb: CodeBuf, base: u8, disp: i32, src: u8) needs Alloc { emit_sse_xm(inout cb, 0xF3u8, 0x11u8, src, base, disp) }
 
-pub fn movsd_xx(inout cb: CodeBuf, dst: u8, src: u8) needs Alloc { emit_sse_xx(inout cb, 0xF2u8, 0x10u8, dst, src) }
+pub fn movsd_xx(inout cb: CodeBuf, dst: u8, src: u8) needs Alloc {
+    if dst == src { return }
+    emit_sse_xx(inout cb, 0xF2u8, 0x10u8, dst, src)
+}
 pub fn movsd_xm(inout cb: CodeBuf, dst: u8, base: u8, disp: i32) needs Alloc { emit_sse_xm(inout cb, 0xF2u8, 0x10u8, dst, base, disp) }
 pub fn movsd_mx(inout cb: CodeBuf, base: u8, disp: i32, src: u8) needs Alloc { emit_sse_xm(inout cb, 0xF2u8, 0x11u8, src, base, disp) }
 
@@ -1115,7 +1165,10 @@ pub fn movq_xx(inout cb: CodeBuf, dst_xmm: u8, src_xmm: u8) needs Alloc {
     emit_sse_xx(inout cb, 0xF3u8, 0x7Eu8, dst_xmm, src_xmm)
 }
 
-pub fn movdqu_xx(inout cb: CodeBuf, dst: u8, src: u8) needs Alloc { emit_sse_xx(inout cb, 0xF3u8, 0x6Fu8, dst, src) }
+pub fn movdqu_xx(inout cb: CodeBuf, dst: u8, src: u8) needs Alloc {
+    if dst == src { return }
+    emit_sse_xx(inout cb, 0xF3u8, 0x6Fu8, dst, src)
+}
 pub fn movdqu_xm(inout cb: CodeBuf, dst: u8, base: u8, disp: i32) needs Alloc { emit_sse_xm(inout cb, 0xF3u8, 0x6Fu8, dst, base, disp) }
 pub fn movdqu_mx(inout cb: CodeBuf, base: u8, disp: i32, src: u8) needs Alloc { emit_sse_xm(inout cb, 0xF3u8, 0x7Fu8, src, base, disp) }
 
@@ -1628,4 +1681,110 @@ test "x86_64 cpuid xgetbv vzeroupper and vex256 avx2 fma encoders" {
         (br.bytes[3usize] == 0x58u8) and (br.bytes[4usize] == 0xC1u8))
     assert((br.bytes[5usize] == 0xC4u8) and (br.bytes[6usize] == 0xE3u8) and (br.bytes[7usize] == 0x7Du8) and
         (br.bytes[8usize] == 0x39u8) and (br.bytes[9usize] == 0xC1u8) and (br.bytes[10usize] == 0x01u8))
+}
+
+test "x86_64 cmovcc, emit_align_nop, movzx32, lea_scaled_disp, and self-move elision" {
+    // Verify cmovcc64 encodings across all standard condition codes and extended registers.
+    var cm = new_buf()
+    cmovcc64(inout cm, CC_E, RAX, RCX)   // 48 0F 44 C1
+    cmovcc64(inout cm, CC_NE, RDX, RSI)  // 48 0F 45 D6
+    cmovcc64(inout cm, CC_L, R8, R9)     // 4D 0F 4C C1
+    cmovcc64(inout cm, CC_LE, R10, RAX)  // 4C 0F 4E D0
+    cmovcc64(inout cm, CC_G, RAX, R11)   // 49 0F 4F C3
+    cmovcc64(inout cm, CC_GE, RDI, RBX)  // 48 0F 4D FB
+    cmovcc64(inout cm, CC_B, RCX, RDX)   // 48 0F 42 CA
+    cmovcc64(inout cm, CC_BE, RSI, RDI)  // 48 0F 46 F7
+    cmovcc64(inout cm, CC_A, R12, R13)   // 4D 0F 47 E5
+    cmovcc64(inout cm, CC_AE, R14, R15)  // 4D 0F 43 F7
+    assert(Vec.len(cm.bytes) == 40usize)
+    assert((cm.bytes[0usize] == 0x48u8) and (cm.bytes[1usize] == 0x0Fu8) and (cm.bytes[2usize] == 0x44u8) and (cm.bytes[3usize] == 0xC1u8))
+    assert((cm.bytes[4usize] == 0x48u8) and (cm.bytes[5usize] == 0x0Fu8) and (cm.bytes[6usize] == 0x45u8) and (cm.bytes[7usize] == 0xD6u8))
+    assert((cm.bytes[8usize] == 0x4Du8) and (cm.bytes[9usize] == 0x0Fu8) and (cm.bytes[10usize] == 0x4Cu8) and (cm.bytes[11usize] == 0xC1u8))
+    assert((cm.bytes[12usize] == 0x4Cu8) and (cm.bytes[13usize] == 0x0Fu8) and (cm.bytes[14usize] == 0x4Eu8) and (cm.bytes[15usize] == 0xD0u8))
+    assert((cm.bytes[16usize] == 0x49u8) and (cm.bytes[17usize] == 0x0Fu8) and (cm.bytes[18usize] == 0x4Fu8) and (cm.bytes[19usize] == 0xC3u8))
+    assert((cm.bytes[20usize] == 0x48u8) and (cm.bytes[21usize] == 0x0Fu8) and (cm.bytes[22usize] == 0x4Du8) and (cm.bytes[23usize] == 0xFBu8))
+    assert((cm.bytes[24usize] == 0x48u8) and (cm.bytes[25usize] == 0x0Fu8) and (cm.bytes[26usize] == 0x42u8) and (cm.bytes[27usize] == 0xCAu8))
+    assert((cm.bytes[28usize] == 0x48u8) and (cm.bytes[29usize] == 0x0Fu8) and (cm.bytes[30usize] == 0x46u8) and (cm.bytes[31usize] == 0xF7u8))
+    assert((cm.bytes[32usize] == 0x4Du8) and (cm.bytes[33usize] == 0x0Fu8) and (cm.bytes[34usize] == 0x47u8) and (cm.bytes[35usize] == 0xE5u8))
+    assert((cm.bytes[36usize] == 0x4Du8) and (cm.bytes[37usize] == 0x0Fu8) and (cm.bytes[38usize] == 0x43u8) and (cm.bytes[39usize] == 0xF7u8))
+
+    // Verify canonical 1..9-byte multi-byte NOP encodings emitted by emit_align_nop.
+    var n1 = new_buf()
+    for _ in 0u32..15u32 { nop(inout n1) }
+    emit_align_nop(inout n1, 16u32)
+    assert((Vec.len(n1.bytes) == 16usize) and (n1.bytes[15usize] == 0x90u8))
+
+    var n2 = new_buf()
+    for _ in 0u32..14u32 { nop(inout n2) }
+    emit_align_nop(inout n2, 16u32)
+    assert((Vec.len(n2.bytes) == 16usize) and (n2.bytes[14usize] == 0x66u8) and (n2.bytes[15usize] == 0x90u8))
+
+    var n3 = new_buf()
+    for _ in 0u32..13u32 { nop(inout n3) }
+    emit_align_nop(inout n3, 16u32)
+    assert((Vec.len(n3.bytes) == 16usize) and (n3.bytes[13usize] == 0x0Fu8) and (n3.bytes[14usize] == 0x1Fu8) and (n3.bytes[15usize] == 0x00u8))
+
+    var n4 = new_buf()
+    for _ in 0u32..12u32 { nop(inout n4) }
+    emit_align_nop(inout n4, 16u32)
+    assert((Vec.len(n4.bytes) == 16usize) and (n4.bytes[12usize] == 0x0Fu8) and (n4.bytes[13usize] == 0x1Fu8) and
+        (n4.bytes[14usize] == 0x40u8) and (n4.bytes[15usize] == 0x00u8))
+
+    var n5 = new_buf()
+    for _ in 0u32..11u32 { nop(inout n5) }
+    emit_align_nop(inout n5, 16u32)
+    assert((Vec.len(n5.bytes) == 16usize) and (n5.bytes[11usize] == 0x0Fu8) and (n5.bytes[12usize] == 0x1Fu8) and
+        (n5.bytes[13usize] == 0x44u8) and (n5.bytes[14usize] == 0x00u8) and (n5.bytes[15usize] == 0x00u8))
+
+    var n6 = new_buf()
+    for _ in 0u32..10u32 { nop(inout n6) }
+    emit_align_nop(inout n6, 16u32)
+    assert((Vec.len(n6.bytes) == 16usize) and (n6.bytes[10usize] == 0x66u8) and (n6.bytes[11usize] == 0x0Fu8) and
+        (n6.bytes[12usize] == 0x1Fu8) and (n6.bytes[13usize] == 0x44u8) and (n6.bytes[14usize] == 0x00u8) and (n6.bytes[15usize] == 0x00u8))
+
+    var n7 = new_buf()
+    for _ in 0u32..9u32 { nop(inout n7) }
+    emit_align_nop(inout n7, 16u32)
+    assert((Vec.len(n7.bytes) == 16usize) and (n7.bytes[9usize] == 0x0Fu8) and (n7.bytes[10usize] == 0x1Fu8) and
+        (n7.bytes[11usize] == 0x80u8) and (n7.bytes[12usize] == 0x00u8) and (n7.bytes[15usize] == 0x00u8))
+
+    var n8 = new_buf()
+    for _ in 0u32..8u32 { nop(inout n8) }
+    emit_align_nop(inout n8, 16u32)
+    assert((Vec.len(n8.bytes) == 16usize) and (n8.bytes[8usize] == 0x0Fu8) and (n8.bytes[9usize] == 0x1Fu8) and
+        (n8.bytes[10usize] == 0x84u8) and (n8.bytes[11usize] == 0x00u8) and (n8.bytes[15usize] == 0x00u8))
+
+    var n9 = new_buf()
+    for _ in 0u32..7u32 { nop(inout n9) }
+    emit_align_nop(inout n9, 16u32)
+    assert((Vec.len(n9.bytes) == 16usize) and (n9.bytes[7usize] == 0x66u8) and (n9.bytes[8usize] == 0x0Fu8) and
+        (n9.bytes[9usize] == 0x1Fu8) and (n9.bytes[10usize] == 0x84u8) and (n9.bytes[11usize] == 0x00u8) and (n9.bytes[15usize] == 0x00u8))
+
+    // Verify 32-byte alignment with base_offset = 16 (matching ELF .text at 0x4000F0).
+    var a32 = new_buf()
+    nop(inout a32)
+    emit_align_nop_at(inout a32, 16u32, 32u32, 0u32)
+    assert(((pos(a32) + 16u32) & 31u32) == 0u32)
+    assert(!a32.has_error)
+
+    // Verify self-move elision, preserve-flags zero load, 32-bit zero-extending mov, movzx, and lea_scaled_disp.
+    var pp = new_buf()
+    mov_rr64(inout pp, RAX, RAX)
+    movss_xx(inout pp, XMM0, XMM0)
+    movsd_xx(inout pp, XMM1, XMM1)
+    movdqu_xx(inout pp, XMM2, XMM2)
+    assert(Vec.len(pp.bytes) == 0usize)
+
+    mov_ri64_preserve_flags(inout pp, RAX, 0u64) // B8 00 00 00 00
+    assert((Vec.len(pp.bytes) == 5usize) and (pp.bytes[0usize] == 0xB8u8))
+
+    var mz = new_buf()
+    movzx_r64_r8(inout mz, RAX, RAX) // 0F B6 C0 (3 bytes)
+    movzx_r64_r8(inout mz, RAX, RDI) // 40 0F B6 C7 (4 bytes)
+    lea_rm64_scaled_disp(inout mz, RAX, RDI, 4u8, 16) // 48 8D 04 BD 10 00 00 00 (8 bytes)
+    assert(Vec.len(mz.bytes) == 15usize)
+    assert((mz.bytes[0usize] == 0x0Fu8) and (mz.bytes[1usize] == 0xB6u8) and (mz.bytes[2usize] == 0xC0u8))
+    assert((mz.bytes[3usize] == 0x40u8) and (mz.bytes[4usize] == 0x0Fu8) and (mz.bytes[5usize] == 0xB6u8) and (mz.bytes[6usize] == 0xC7u8))
+    assert((mz.bytes[7usize] == 0x48u8) and (mz.bytes[8usize] == 0x8Du8) and (mz.bytes[9usize] == 0x04u8) and
+        (mz.bytes[10usize] == 0xBDu8) and (mz.bytes[11usize] == 0x10u8))
 }
