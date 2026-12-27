@@ -2012,7 +2012,8 @@ private:
             const auto& env = m_modules[modId];
             if (env.isStd
                 && (env.pathStr == "std/os/linux" || env.pathStr == "std/os/freebsd" || env.pathStr == "std/os/signals"
-                    || env.pathStr == "std/sys/io_uring" || env.pathStr == "std/sys/mmap")) {
+                    || env.pathStr == "std/sys/io_uring" || env.pathStr == "std/sys/mmap"
+                    || env.pathStr == "std/rand/entropy")) {
                 return true;
             }
             if (m_hasManifest && !env.isStd && isFfiAllowedInModule(modId)) {
@@ -19511,7 +19512,7 @@ private:
                     }
                     (void)checkSysIntrinsicAccess(m_curMod, m_ast.spans[id], "'Sys." + std::string(mname) + "'");
                     m_out.usesSyscall = true;
-                    const bool allowFirstInout = (mname == "raw_copy_from");
+                    const bool allowFirstInout = (mname == "raw_copy_from" || mname == "os_entropy");
                     for (uint32_t i = 0; i < c; ++i) {
                         const NodeId arg = listItem(s, i);
                         if (allowFirstInout && i == 0) {
@@ -19716,6 +19717,38 @@ private:
                             : (mname == "signal_flag_take")                     ? TargetKind::SysSignalFlagTake
                                                                                 : TargetKind::SysSignalFlagRestore;
                         setNode(id, res, stk, 0);
+                        return res;
+                    }
+                    if (mname == "os_entropy") {
+                        if (c != 1) {
+                            m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[id], "'Sys.os_entropy' takes 1 argument");
+                            return kI64Type;
+                        }
+                        const NodeId arg0 = listItem(s, 0);
+                        if ((m_ast.flags[arg0] & kFlagInout) == 0) {
+                            m_diags.error("E_SEMA_INOUT_REQUIRED", m_ast.spans[arg0],
+                                          "first argument to 'Sys.os_entropy' must be passed as `inout`");
+                        }
+                        const NodeId dstExpr = m_ast.a[arg0];
+                        const TypeId mutU8Slice = m_out.types.internViewSlice(kU8Type, true);
+                        const TypeId at0 = checkExpr(dstExpr, mutU8Slice);
+                        const uint32_t lid = checkMutablePlace(dstExpr);
+                        checkPinnedBorrowConflict(lid, std::numeric_limits<uint32_t>::max(), /*isMut=*/true,
+                                                  m_ast.spans[arg0]);
+                        recordMutatedLocal(lid, m_ast.spans[arg0]);
+                        recordLambdaCapture(lid, CaptureMode::Inout, m_ast.spans[arg0]);
+                        if (at0 != kErrorType && at0 != kNeverType) {
+                            const bool isMutU8 = (m_out.types.kindOf(at0) == TypeKind::ViewSlice
+                                                  && m_out.types.viewSliceInfo(at0).elem == kU8Type
+                                                  && m_out.types.viewSliceInfo(at0).isMut);
+                            if (!isMutU8) {
+                                m_diags.error("E_SEMA_TYPE_MISMATCH", m_ast.spans[arg0],
+                                              "'Sys.os_entropy' expects `view mut [u8]`, got '"
+                                                  + m_out.types.format(at0, m_strings) + "'");
+                            }
+                        }
+                        const TypeId res = (at0 == kNeverType) ? kNeverType : kI64Type;
+                        setNode(id, res, TargetKind::SysOsEntropy, 0);
                         return res;
                     }
                     m_diags.error("E_SEMA_UNKNOWN_METHOD", m_ast.spans[id],
