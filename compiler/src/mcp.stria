@@ -1,0 +1,1270 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+module mcp
+
+import diag
+import query
+import sys/os as os
+
+pub const MCP_MAX_MESSAGE_BYTES: usize = 4194304usize // 4 MiB
+pub const MAX_JSON_DEPTH: u32 = 64u32
+const MAX_HEADERS_PER_FRAME: usize = 64usize
+const MAX_HEADER_LINE_BYTES: usize = 8192usize
+const STRIA_VERSION: Str = "0.1.0"
+
+pub const JSON_INVALID: u32 = 4294967295u32
+pub const JSON_NULL: u8 = 0u8
+pub const JSON_BOOL: u8 = 1u8
+pub const JSON_INT: u8 = 2u8
+pub const JSON_UINT: u8 = 3u8
+pub const JSON_DOUBLE: u8 = 4u8
+pub const JSON_STRING: u8 = 5u8
+pub const JSON_ARRAY: u8 = 6u8
+pub const JSON_OBJECT: u8 = 7u8
+
+pub struct JsonDoc {
+    kinds: Vec[u8],
+    bool_vals: Vec[bool],
+    int_vals: Vec[i64],
+    uint_vals: Vec[u64],
+    str_indices: Vec[u32],
+    child_starts: Vec[u32],
+    child_counts: Vec[u32],
+    strings: Vec[String],
+    arr_elems: Vec[u32],
+    obj_key_strs: Vec[u32],
+    obj_val_ids: Vec[u32],
+}
+
+pub struct JsonParseResult {
+    ok: bool,
+    root: u32,
+    error: String,
+    doc: JsonDoc,
+}
+
+@flat
+struct JsonParserState {
+    pos: usize,
+    depth: u32,
+}
+
+pub fn json_doc_new() -> JsonDoc needs Alloc {
+    JsonDoc.{
+        kinds: Vec.[u8].with_capacity(32usize),
+        bool_vals: Vec.[bool].with_capacity(32usize),
+        int_vals: Vec.[i64].with_capacity(32usize),
+        uint_vals: Vec.[u64].with_capacity(32usize),
+        str_indices: Vec.[u32].with_capacity(32usize),
+        child_starts: Vec.[u32].with_capacity(32usize),
+        child_counts: Vec.[u32].with_capacity(32usize),
+        strings: Vec.[String].with_capacity(16usize),
+        arr_elems: Vec.[u32].new(),
+        obj_key_strs: Vec.[u32].new(),
+        obj_val_ids: Vec.[u32].new(),
+    }
+}
+
+fn json_add_node(inout doc: JsonDoc, kind: u8) -> u32 needs Alloc {
+    let id = u32.trunc(Vec.len(doc.kinds))
+    Vec.push(inout doc.kinds, kind)
+    Vec.push(inout doc.bool_vals, false)
+    Vec.push(inout doc.int_vals, 0i64)
+    Vec.push(inout doc.uint_vals, 0u64)
+    Vec.push(inout doc.str_indices, JSON_INVALID)
+    Vec.push(inout doc.child_starts, 0u32)
+    Vec.push(inout doc.child_counts, 0u32)
+    id
+}
+
+fn json_add_string(inout doc: JsonDoc, move s: String) -> u32 needs Alloc {
+    let idx = u32.trunc(Vec.len(doc.strings))
+    Vec.push(inout doc.strings, move s)
+    idx
+}
+
+pub fn json_kind(in doc: JsonDoc, node: u32) -> u8 {
+    if (node == JSON_INVALID) or (usize.from(node) >= Vec.len(doc.kinds)) {
+        return JSON_NULL
+    }
+    doc.kinds[usize.from(node)]
+}
+
+pub fn json_str(in doc: JsonDoc, node: u32) -> Str {
+    if (node == JSON_INVALID) or (usize.from(node) >= Vec.len(doc.kinds)) {
+        return ""
+    }
+    let sidx = doc.str_indices[usize.from(node)]
+    if (sidx == JSON_INVALID) or (usize.from(sidx) >= Vec.len(doc.strings)) {
+        return ""
+    }
+    String.as_str(doc.strings[usize.from(sidx)])
+}
+
+pub fn json_find(in doc: JsonDoc, obj_node: u32, key: Str) -> u32 {
+    if (obj_node == JSON_INVALID) or (usize.from(obj_node) >= Vec.len(doc.kinds)) {
+        return JSON_INVALID
+    }
+    if doc.kinds[usize.from(obj_node)] != JSON_OBJECT {
+        return JSON_INVALID
+    }
+    let start = usize.from(doc.child_starts[usize.from(obj_node)])
+    let count = usize.from(doc.child_counts[usize.from(obj_node)])
+    let max_k = Vec.len(doc.obj_key_strs)
+    let max_v = Vec.len(doc.obj_val_ids)
+    for i in 0usize..count {
+        let pos = start + i
+        if (pos >= max_k) or (pos >= max_v) { break }
+        let ks = doc.obj_key_strs[pos]
+        if (usize.from(ks) < Vec.len(doc.strings)) and (String.as_str(doc.strings[usize.from(ks)]) == key) {
+            return doc.obj_val_ids[pos]
+        }
+    }
+    JSON_INVALID
+}
+
+pub fn json_arr_len(in doc: JsonDoc, arr_node: u32) -> usize {
+    if (arr_node == JSON_INVALID) or (usize.from(arr_node) >= Vec.len(doc.kinds)) {
+        return 0usize
+    }
+    if doc.kinds[usize.from(arr_node)] != JSON_ARRAY {
+        return 0usize
+    }
+    usize.from(doc.child_counts[usize.from(arr_node)])
+}
+
+pub fn json_arr_at(in doc: JsonDoc, arr_node: u32, idx: usize) -> u32 {
+    if (arr_node == JSON_INVALID) or (usize.from(arr_node) >= Vec.len(doc.kinds)) {
+        return JSON_INVALID
+    }
+    if doc.kinds[usize.from(arr_node)] != JSON_ARRAY {
+        return JSON_INVALID
+    }
+    let count = usize.from(doc.child_counts[usize.from(arr_node)])
+    if idx >= count {
+        return JSON_INVALID
+    }
+    let pos = usize.from(doc.child_starts[usize.from(arr_node)]) + idx
+    if pos >= Vec.len(doc.arr_elems) {
+        return JSON_INVALID
+    }
+    doc.arr_elems[pos]
+}
+
+pub fn json_as_u32(in doc: JsonDoc, node: u32) -> Option[u32] {
+    if (node == JSON_INVALID) or (usize.from(node) >= Vec.len(doc.kinds)) {
+        return Option.[u32].None
+    }
+    let k = doc.kinds[usize.from(node)]
+    if k == JSON_INT {
+        let iv = doc.int_vals[usize.from(node)]
+        if (iv >= 0i64) and (iv <= 4294967295i64) {
+            return Option.[u32].Some(u32.trunc(iv))
+        }
+        return Option.[u32].None
+    }
+    if k == JSON_UINT {
+        let uv = doc.uint_vals[usize.from(node)]
+        if uv <= 4294967295u64 {
+            return Option.[u32].Some(u32.trunc(uv))
+        }
+    }
+    Option.[u32].None
+}
+
+fn push_utf8_cp(inout out: String, cp: u32) needs Alloc {
+    if cp <= 0x7Fu32 {
+        var b: [u8; 1] = [u8.trunc(cp)]
+        String.push_str(inout out, Slice.as_view(b))
+    } else if cp <= 0x7FFu32 {
+        var b: [u8; 2] = [
+            u8.trunc(0xC0u32 | ((cp >> 6u32) & 0x1Fu32)),
+            u8.trunc(0x80u32 | (cp & 0x3Fu32)),
+        ]
+        String.push_str(inout out, Slice.as_view(b))
+    } else if cp <= 0xFFFFu32 {
+        var b: [u8; 3] = [
+            u8.trunc(0xE0u32 | ((cp >> 12u32) & 0x0Fu32)),
+            u8.trunc(0x80u32 | ((cp >> 6u32) & 0x3Fu32)),
+            u8.trunc(0x80u32 | (cp & 0x3Fu32)),
+        ]
+        String.push_str(inout out, Slice.as_view(b))
+    } else if cp <= 0x10FFFFu32 {
+        var b: [u8; 4] = [
+            u8.trunc(0xF0u32 | ((cp >> 18u32) & 0x07u32)),
+            u8.trunc(0x80u32 | ((cp >> 12u32) & 0x3Fu32)),
+            u8.trunc(0x80u32 | ((cp >> 6u32) & 0x3Fu32)),
+            u8.trunc(0x80u32 | (cp & 0x3Fu32)),
+        ]
+        String.push_str(inout out, Slice.as_view(b))
+    }
+}
+
+fn jp_skip_ws(input: Str, inout st: JsonParserState) {
+    let n = Slice.len(input)
+    loop {
+        if st.pos >= n { break }
+        let c = input[st.pos]
+        if (c == ' ') or (c == '\t') or (c == '\r') or (c == '\n') {
+            st.pos = st.pos + 1usize
+        } else {
+            break
+        }
+    }
+}
+
+fn jp_parse_hex4(input: Str, inout st: JsonParserState) -> Option[u32] {
+    if (st.pos + 4usize) > Slice.len(input) {
+        return Option.[u32].None
+    }
+    var val: u32 = 0u32
+    for _ in 0usize..4usize {
+        let c = input[st.pos]
+        st.pos = st.pos + 1usize
+        var d: u32 = 0u32
+        if (c >= '0') and (c <= '9') {
+            d = u32.from(c - '0')
+        } else if (c >= 'a') and (c <= 'f') {
+            d = 10u32 + u32.from(c - 'a')
+        } else if (c >= 'A') and (c <= 'F') {
+            d = 10u32 + u32.from(c - 'A')
+        } else {
+            return Option.[u32].None
+        }
+        val = (val << 4u32) | d
+    }
+    Option.[u32].Some(val)
+}
+
+fn jp_parse_string(input: Str, inout st: JsonParserState, inout err_msg: String) -> Option[String] needs Alloc {
+    let n = Slice.len(input)
+    if (st.pos >= n) or (input[st.pos] != '"') {
+        err_msg = String.from_str("expected '\"'")
+        return Option.[String].None
+    }
+    st.pos = st.pos + 1usize
+    var out = String.with_capacity(32usize)
+    var run_start = st.pos
+    loop {
+        if st.pos >= n {
+            err_msg = String.from_str("unterminated JSON string")
+            return Option.[String].None
+        }
+        let c = input[st.pos]
+        if c == '"' {
+            if st.pos > run_start {
+                String.push_str(inout out, Slice.sub(input, run_start, st.pos))
+            }
+            st.pos = st.pos + 1usize
+            return Option.[String].Some(move out)
+        }
+        if c < 0x20u8 {
+            err_msg = String.from_str("unescaped control character in JSON string")
+            return Option.[String].None
+        }
+        if c != '\\' {
+            st.pos = st.pos + 1usize
+            continue
+        }
+        if st.pos > run_start {
+            String.push_str(inout out, Slice.sub(input, run_start, st.pos))
+        }
+        st.pos = st.pos + 1usize
+        if st.pos >= n {
+            err_msg = String.from_str("unterminated escape sequence in JSON string")
+            return Option.[String].None
+        }
+        let esc = input[st.pos]
+        st.pos = st.pos + 1usize
+        if esc == '"' {
+            String.push_str(inout out, "\"")
+        } else if esc == '\\' {
+            String.push_str(inout out, "\\")
+        } else if esc == '/' {
+            String.push_str(inout out, "/")
+        } else if esc == 'b' {
+            var b: [u8; 1] = [0x08u8]
+            String.push_str(inout out, Slice.as_view(b))
+        } else if esc == 'f' {
+            var b: [u8; 1] = [0x0Cu8]
+            String.push_str(inout out, Slice.as_view(b))
+        } else if esc == 'n' {
+            String.push_str(inout out, "\n")
+        } else if esc == 'r' {
+            String.push_str(inout out, "\r")
+        } else if esc == 't' {
+            String.push_str(inout out, "\t")
+        } else if esc == 'u' {
+            var cp: u32 = 0u32
+            match jp_parse_hex4(input, inout st) {
+                .Some(v) => { cp = v }
+                .None => {
+                    err_msg = String.from_str("invalid \\uXXXX escape in JSON string")
+                    return Option.[String].None
+                }
+            }
+            if (cp >= 0xD800u32) and (cp <= 0xDBFFu32) {
+                if ((st.pos + 2usize) > n) or (input[st.pos] != '\\') or (input[st.pos + 1usize] != 'u') {
+                    err_msg = String.from_str("unpaired high surrogate in JSON string")
+                    return Option.[String].None
+                }
+                st.pos = st.pos + 2usize
+                match jp_parse_hex4(input, inout st) {
+                    .Some(low) => {
+                        if (low < 0xDC00u32) or (low > 0xDFFFu32) {
+                            err_msg = String.from_str("invalid low surrogate in JSON string")
+                            return Option.[String].None
+                        }
+                        cp = 0x10000u32 + (((cp - 0xD800u32) << 10u32) | (low - 0xDC00u32))
+                    }
+                    .None => {
+                        err_msg = String.from_str("invalid low surrogate in JSON string")
+                        return Option.[String].None
+                    }
+                }
+            } else if (cp >= 0xDC00u32) and (cp <= 0xDFFFu32) {
+                err_msg = String.from_str("unexpected low surrogate in JSON string")
+                return Option.[String].None
+            }
+            push_utf8_cp(inout out, cp)
+        } else {
+            err_msg = String.from_str("invalid escape sequence in JSON string")
+            return Option.[String].None
+        }
+        run_start = st.pos
+    }
+    Option.[String].None
+}
+
+fn is_json_digit(c: u8) -> bool {
+    (c >= '0') and (c <= '9')
+}
+
+fn jp_parse_number(input: Str, inout st: JsonParserState, inout doc: JsonDoc, inout err_msg: String) -> u32 needs Alloc {
+    let n = Slice.len(input)
+    let start = st.pos
+    var is_neg = false
+    if (st.pos < n) and (input[st.pos] == '-') {
+        is_neg = true
+        st.pos = st.pos + 1usize
+    }
+    if (st.pos >= n) or (!is_json_digit(input[st.pos])) {
+        err_msg = String.from_str("invalid JSON number")
+        return JSON_INVALID
+    }
+    if input[st.pos] == '0' {
+        st.pos = st.pos + 1usize
+        if (st.pos < n) and is_json_digit(input[st.pos]) {
+            err_msg = String.from_str("leading zeros are not allowed in JSON numbers")
+            return JSON_INVALID
+        }
+    } else {
+        loop {
+            if (st.pos >= n) or (!is_json_digit(input[st.pos])) { break }
+            st.pos = st.pos + 1usize
+        }
+    }
+    var is_float = false
+    if (st.pos < n) and (input[st.pos] == '.') {
+        is_float = true
+        st.pos = st.pos + 1usize
+        if (st.pos >= n) or (!is_json_digit(input[st.pos])) {
+            err_msg = String.from_str("invalid fractional JSON number")
+            return JSON_INVALID
+        }
+        loop {
+            if (st.pos >= n) or (!is_json_digit(input[st.pos])) { break }
+            st.pos = st.pos + 1usize
+        }
+    }
+    if (st.pos < n) and ((input[st.pos] == 'e') or (input[st.pos] == 'E')) {
+        is_float = true
+        st.pos = st.pos + 1usize
+        if (st.pos < n) and ((input[st.pos] == '+') or (input[st.pos] == '-')) {
+            st.pos = st.pos + 1usize
+        }
+        if (st.pos >= n) or (!is_json_digit(input[st.pos])) {
+            err_msg = String.from_str("invalid exponent in JSON number")
+            return JSON_INVALID
+        }
+        loop {
+            if (st.pos >= n) or (!is_json_digit(input[st.pos])) { break }
+            st.pos = st.pos + 1usize
+        }
+    }
+
+    let tok = Slice.sub(input, start, st.pos)
+    if !is_float {
+        let dig_start = if is_neg { 1usize } else { 0usize }
+        let tn = Slice.len(tok)
+        var uv: u64 = 0u64
+        var overflow = false
+        for i in dig_start..tn {
+            let d = u64.from(tok[i] - '0')
+            if uv > ((18446744073709551615u64 - d) / 10u64) {
+                overflow = true
+                break
+            }
+            uv = (uv * 10u64) + d
+        }
+        if !overflow {
+            if is_neg {
+                if uv <= 9223372036854775808u64 {
+                    let nid = json_add_node(inout doc, JSON_INT)
+                    doc.int_vals[usize.from(nid)] = 0i64 -% i64.trunc(uv)
+                    return nid
+                }
+            } else if uv <= 9223372036854775807u64 {
+                let nid = json_add_node(inout doc, JSON_INT)
+                doc.int_vals[usize.from(nid)] = i64.trunc(uv)
+                return nid
+            } else {
+                let nid = json_add_node(inout doc, JSON_UINT)
+                doc.uint_vals[usize.from(nid)] = uv
+                return nid
+            }
+        }
+    }
+
+    let dv = os.parse_f64(tok)
+    let bits = bitcast.[u64](dv)
+    if (bits & 0x7FF0000000000000u64) == 0x7FF0000000000000u64 {
+        err_msg = String.from_str("JSON number out of range")
+        return JSON_INVALID
+    }
+    json_add_node(inout doc, JSON_DOUBLE)
+}
+
+fn jp_parse_array(input: Str, inout st: JsonParserState, inout doc: JsonDoc, inout err_msg: String) -> u32 needs Alloc {
+    if st.depth >= MAX_JSON_DEPTH {
+        err_msg = String.from_str("JSON nesting depth exceeds limit")
+        return JSON_INVALID
+    }
+    st.depth = st.depth + 1u32
+    st.pos = st.pos + 1usize // '['
+    let nid = json_add_node(inout doc, JSON_ARRAY)
+    jp_skip_ws(input, inout st)
+    let n = Slice.len(input)
+    if (st.pos < n) and (input[st.pos] == ']') {
+        st.pos = st.pos + 1usize
+        st.depth = st.depth - 1u32
+        return nid
+    }
+    var elems = Vec.[u32].new()
+    loop {
+        jp_skip_ws(input, inout st)
+        let elem = jp_parse_value(input, inout st, inout doc, inout err_msg)
+        if elem == JSON_INVALID {
+            st.depth = st.depth - 1u32
+            return JSON_INVALID
+        }
+        Vec.push(inout elems, elem)
+        jp_skip_ws(input, inout st)
+        if st.pos >= n {
+            err_msg = String.from_str("unterminated JSON array")
+            st.depth = st.depth - 1u32
+            return JSON_INVALID
+        }
+        if input[st.pos] == ']' {
+            st.pos = st.pos + 1usize
+            break
+        }
+        if input[st.pos] != ',' {
+            err_msg = String.from_str("expected ',' or ']' in JSON array")
+            st.depth = st.depth - 1u32
+            return JSON_INVALID
+        }
+        st.pos = st.pos + 1usize
+    }
+    let start = u32.trunc(Vec.len(doc.arr_elems))
+    let cnt = Vec.len(elems)
+    for i in 0usize..cnt {
+        Vec.push(inout doc.arr_elems, elems[i])
+    }
+    doc.child_starts[usize.from(nid)] = start
+    doc.child_counts[usize.from(nid)] = u32.trunc(cnt)
+    st.depth = st.depth - 1u32
+    nid
+}
+
+fn jp_parse_object(input: Str, inout st: JsonParserState, inout doc: JsonDoc, inout err_msg: String) -> u32 needs Alloc {
+    if st.depth >= MAX_JSON_DEPTH {
+        err_msg = String.from_str("JSON nesting depth exceeds limit")
+        return JSON_INVALID
+    }
+    st.depth = st.depth + 1u32
+    st.pos = st.pos + 1usize // '{'
+    let nid = json_add_node(inout doc, JSON_OBJECT)
+    jp_skip_ws(input, inout st)
+    let n = Slice.len(input)
+    if (st.pos < n) and (input[st.pos] == '}') {
+        st.pos = st.pos + 1usize
+        st.depth = st.depth - 1u32
+        return nid
+    }
+    var keys = Vec.[u32].new()
+    var vals = Vec.[u32].new()
+    loop {
+        jp_skip_ws(input, inout st)
+        var key_str = String.new()
+        match jp_parse_string(input, inout st, inout err_msg) {
+            .Some(ks) => { key_str = move ks }
+            .None => {
+                st.depth = st.depth - 1u32
+                return JSON_INVALID
+            }
+        }
+        jp_skip_ws(input, inout st)
+        if (st.pos >= n) or (input[st.pos] != ':') {
+            err_msg = String.from_str("expected ':' after JSON object key")
+            st.depth = st.depth - 1u32
+            return JSON_INVALID
+        }
+        st.pos = st.pos + 1usize
+        jp_skip_ws(input, inout st)
+        let val_node = jp_parse_value(input, inout st, inout doc, inout err_msg)
+        if val_node == JSON_INVALID {
+            st.depth = st.depth - 1u32
+            return JSON_INVALID
+        }
+        let kidx = json_add_string(inout doc, move key_str)
+        Vec.push(inout keys, kidx)
+        Vec.push(inout vals, val_node)
+        jp_skip_ws(input, inout st)
+        if st.pos >= n {
+            err_msg = String.from_str("unterminated JSON object")
+            st.depth = st.depth - 1u32
+            return JSON_INVALID
+        }
+        if input[st.pos] == '}' {
+            st.pos = st.pos + 1usize
+            break
+        }
+        if input[st.pos] != ',' {
+            err_msg = String.from_str("expected ',' or '}' in JSON object")
+            st.depth = st.depth - 1u32
+            return JSON_INVALID
+        }
+        st.pos = st.pos + 1usize
+    }
+    let start = u32.trunc(Vec.len(doc.obj_key_strs))
+    let cnt = Vec.len(keys)
+    for i in 0usize..cnt {
+        Vec.push(inout doc.obj_key_strs, keys[i])
+        Vec.push(inout doc.obj_val_ids, vals[i])
+    }
+    doc.child_starts[usize.from(nid)] = start
+    doc.child_counts[usize.from(nid)] = u32.trunc(cnt)
+    st.depth = st.depth - 1u32
+    nid
+}
+
+fn jp_parse_value(input: Str, inout st: JsonParserState, inout doc: JsonDoc, inout err_msg: String) -> u32 needs Alloc {
+    jp_skip_ws(input, inout st)
+    let n = Slice.len(input)
+    if st.pos >= n {
+        err_msg = String.from_str("unexpected end of JSON input")
+        return JSON_INVALID
+    }
+    let c = input[st.pos]
+    if c == '{' { return jp_parse_object(input, inout st, inout doc, inout err_msg) }
+    if c == '[' { return jp_parse_array(input, inout st, inout doc, inout err_msg) }
+    if c == '"' {
+        match jp_parse_string(input, inout st, inout err_msg) {
+            .Some(s) => {
+                let sidx = json_add_string(inout doc, move s)
+                let nid = json_add_node(inout doc, JSON_STRING)
+                doc.str_indices[usize.from(nid)] = sidx
+                return nid
+            }
+            .None => { return JSON_INVALID }
+        }
+    }
+    if (c == '-') or is_json_digit(c) {
+        return jp_parse_number(input, inout st, inout doc, inout err_msg)
+    }
+    if ((st.pos + 4usize) <= n) and (Slice.sub(input, st.pos, st.pos + 4usize) == "true") {
+        st.pos = st.pos + 4usize
+        let nid = json_add_node(inout doc, JSON_BOOL)
+        doc.bool_vals[usize.from(nid)] = true
+        return nid
+    }
+    if ((st.pos + 5usize) <= n) and (Slice.sub(input, st.pos, st.pos + 5usize) == "false") {
+        st.pos = st.pos + 5usize
+        let nid = json_add_node(inout doc, JSON_BOOL)
+        doc.bool_vals[usize.from(nid)] = false
+        return nid
+    }
+    if ((st.pos + 4usize) <= n) and (Slice.sub(input, st.pos, st.pos + 4usize) == "null") {
+        st.pos = st.pos + 4usize
+        return json_add_node(inout doc, JSON_NULL)
+    }
+    err_msg = String.from_str("unexpected character in JSON input")
+    JSON_INVALID
+}
+
+pub fn parse_json(input: Str, max_bytes: usize) -> JsonParseResult needs Alloc {
+    if Slice.len(input) > max_bytes {
+        return JsonParseResult.{
+            ok: false,
+            root: JSON_INVALID,
+            error: String.from_str("message exceeds maximum size limit"),
+            doc: json_doc_new(),
+        }
+    }
+    var st = JsonParserState.{ pos: 0usize, depth: 0u32 }
+    var doc = json_doc_new()
+    var err_msg = String.new()
+    jp_skip_ws(input, inout st)
+    let root = jp_parse_value(input, inout st, inout doc, inout err_msg)
+    if root == JSON_INVALID {
+        return JsonParseResult.{
+            ok: false,
+            root: JSON_INVALID,
+            error: move err_msg,
+            doc: move doc,
+        }
+    }
+    jp_skip_ws(input, inout st)
+    if st.pos != Slice.len(input) {
+        return JsonParseResult.{
+            ok: false,
+            root: JSON_INVALID,
+            error: String.from_str("unexpected trailing characters after JSON value"),
+            doc: move doc,
+        }
+    }
+    JsonParseResult.{
+        ok: true,
+        root: root,
+        error: String.new(),
+        doc: move doc,
+    }
+}
+
+pub fn is_valid_jsonrpc_id(in doc: JsonDoc, id_node: u32) -> bool {
+    if id_node == JSON_INVALID {
+        return true
+    }
+    let k = json_kind(doc, id_node)
+    (k == JSON_NULL) or (k == JSON_INT) or (k == JSON_UINT) or (k == JSON_STRING)
+}
+
+pub fn append_json_id(inout out: String, in doc: JsonDoc, id_node: u32) needs Alloc {
+    if (id_node == JSON_INVALID) or (usize.from(id_node) >= Vec.len(doc.kinds)) {
+        String.push_str(inout out, "null")
+        return
+    }
+    let k = doc.kinds[usize.from(id_node)]
+    if k == JSON_INT {
+        query.push_i64_dec(inout out, doc.int_vals[usize.from(id_node)])
+    } else if k == JSON_UINT {
+        diag.push_u64_dec(inout out, doc.uint_vals[usize.from(id_node)])
+    } else if k == JSON_STRING {
+        diag.push_json_escaped(inout out, json_str(doc, id_node))
+    } else {
+        String.push_str(inout out, "null")
+    }
+}
+
+pub fn make_jsonrpc_error_null(code: i32, msg: Str) -> String needs Alloc {
+    var out = String.with_capacity(Slice.len(msg) + 64usize)
+    String.push_str(inout out, "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":")
+    query.push_i64_dec(inout out, i64.from(code))
+    String.push_str(inout out, ",\"message\":")
+    diag.push_json_escaped(inout out, msg)
+    String.push_str(inout out, "}}")
+    out
+}
+
+pub fn make_jsonrpc_error(in doc: JsonDoc, id_node: u32, code: i32, msg: Str) -> String needs Alloc {
+    var out = String.with_capacity(Slice.len(msg) + 64usize)
+    String.push_str(inout out, "{\"jsonrpc\":\"2.0\",\"id\":")
+    append_json_id(inout out, doc, id_node)
+    String.push_str(inout out, ",\"error\":{\"code\":")
+    query.push_i64_dec(inout out, i64.from(code))
+    String.push_str(inout out, ",\"message\":")
+    diag.push_json_escaped(inout out, msg)
+    String.push_str(inout out, "}}")
+    out
+}
+
+pub fn make_jsonrpc_result(in doc: JsonDoc, id_node: u32, result_json: Str) -> String needs Alloc {
+    var out = String.with_capacity(Slice.len(result_json) + 48usize)
+    String.push_str(inout out, "{\"jsonrpc\":\"2.0\",\"id\":")
+    append_json_id(inout out, doc, id_node)
+    String.push_str(inout out, ",\"result\":")
+    String.push_str(inout out, result_json)
+    String.push_str(inout out, "}")
+    out
+}
+
+pub fn make_jsonrpc_notification(method: Str, params_json: Str) -> String needs Alloc {
+    var out = String.with_capacity(Slice.len(method) + Slice.len(params_json) + 48usize)
+    String.push_str(inout out, "{\"jsonrpc\":\"2.0\",\"method\":")
+    diag.push_json_escaped(inout out, method)
+    String.push_str(inout out, ",\"params\":")
+    String.push_str(inout out, params_json)
+    String.push_str(inout out, "}")
+    out
+}
+
+fn ascii_lower(c: u8) -> u8 {
+    if (c >= 'A') and (c <= 'Z') { c + 32u8 } else { c }
+}
+
+pub fn starts_with_ci(s: Str, prefix: Str) -> bool {
+    let sn = Slice.len(s)
+    let pn = Slice.len(prefix)
+    if sn < pn {
+        return false
+    }
+    for i in 0usize..pn {
+        if ascii_lower(s[i]) != ascii_lower(prefix[i]) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn parse_content_length_value(raw: Str, max_bytes: usize) -> Option[usize] {
+    let n = Slice.len(raw)
+    var lo: usize = 0usize
+    var hi = n
+    loop {
+        if (lo >= hi) or ((raw[lo] != ' ') and (raw[lo] != '\t')) { break }
+        lo = lo + 1usize
+    }
+    loop {
+        if (hi <= lo) or ((raw[hi - 1usize] != ' ') and (raw[hi - 1usize] != '\t')) { break }
+        hi = hi - 1usize
+    }
+    if lo >= hi {
+        return Option.[usize].None
+    }
+    var val: u64 = 0u64
+    let max_u64 = u64.from(max_bytes)
+    for i in lo..hi {
+        let c = raw[i]
+        if (c < '0') or (c > '9') {
+            return Option.[usize].None
+        }
+        let d = u64.from(c - '0')
+        if (d > max_u64) or (val > ((max_u64 - d) / 10u64)) {
+            return Option.[usize].None
+        }
+        val = (val * 10u64) + d
+    }
+    if val > max_u64 {
+        return Option.[usize].None
+    }
+    Option.[usize].Some(usize.trunc(val))
+}
+
+fn make_mcp_tool_result(in doc: JsonDoc, id_node: u32, payload: Str, is_error: bool) -> String needs Alloc {
+    var body = String.with_capacity(Slice.len(payload) + 64usize)
+    String.push_str(inout body, "{\"content\":[{\"type\":\"text\",\"text\":")
+    diag.push_json_escaped(inout body, payload)
+    String.push_str(inout body, "}],\"isError\":")
+    String.push_str(inout body, if is_error { "true}" } else { "false}" })
+    make_jsonrpc_result(doc, id_node, String.as_str(body))
+}
+
+fn make_mcp_tool_error_json(msg: Str) -> String needs Alloc {
+    var out = String.with_capacity(Slice.len(msg) + 32usize)
+    String.push_str(inout out, "{\"ok\":false,\"error\":")
+    diag.push_json_escaped(inout out, msg)
+    String.push_str(inout out, "}\n")
+    out
+}
+
+fn extract_required_string(in doc: JsonDoc, args_node: u32, key: Str, inout out: String, inout err_out: String) -> bool needs Alloc {
+    let v = json_find(doc, args_node, key)
+    if (v == JSON_INVALID) or (json_kind(doc, v) != JSON_STRING) or (Slice.len(json_str(doc, v)) == 0usize) {
+        err_out = String.fmt("missing or invalid required string parameter '{}'", key)
+        return false
+    }
+    out = String.from_str(json_str(doc, v))
+    true
+}
+
+fn extract_optional_string(in doc: JsonDoc, args_node: u32, key: Str, inout out: String, inout err_out: String) -> bool needs Alloc {
+    let v = json_find(doc, args_node, key)
+    if (v == JSON_INVALID) or (json_kind(doc, v) == JSON_NULL) {
+        return true
+    }
+    if json_kind(doc, v) != JSON_STRING {
+        err_out = String.fmt("parameter '{}' must be a string", key)
+        return false
+    }
+    out = String.from_str(json_str(doc, v))
+    true
+}
+
+fn extract_optional_string_array(in doc: JsonDoc, args_node: u32, key: Str, inout out: Vec[String], inout err_out: String) -> bool needs Alloc {
+    let v = json_find(doc, args_node, key)
+    if (v == JSON_INVALID) or (json_kind(doc, v) == JSON_NULL) {
+        return true
+    }
+    if json_kind(doc, v) != JSON_ARRAY {
+        err_out = String.fmt("parameter '{}' must be an array of strings", key)
+        return false
+    }
+    Vec.clear(inout out)
+    let len = json_arr_len(doc, v)
+    for i in 0usize..len {
+        let elem = json_arr_at(doc, v, i)
+        if json_kind(doc, elem) != JSON_STRING {
+            err_out = String.fmt("every element of '{}' must be a string", key)
+            return false
+        }
+        Vec.push(inout out, String.from_str(json_str(doc, elem)))
+    }
+    true
+}
+
+fn build_tools_list_json() -> String needs Alloc {
+    var out = String.with_capacity(2048usize)
+    String.push_str(inout out, "{\"tools\":[")
+    String.push_str(inout out, "{\"name\":\"stria_check\",\"description\":\"Type-check and validate a Stria file or project, returning structured JSON diagnostics.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"Path to a .stria file, project directory, or stria.toml.\"}},\"required\":[\"path\"],\"additionalProperties\":false}},")
+    String.push_str(inout out, "{\"name\":\"stria_query_symbols\",\"description\":\"List modules and declared symbols (functions, types, caps, capsets, consts, tests) with exact spans.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"Path to a .stria file, project directory, or stria.toml.\"},\"module\":{\"type\":\"string\",\"description\":\"Optional module path filter.\"},\"filter\":{\"type\":\"string\",\"description\":\"Optional substring filter on symbol names.\"}},\"required\":[\"path\"],\"additionalProperties\":false}},")
+    String.push_str(inout out, "{\"name\":\"stria_query_type\",\"description\":\"Inspect a Stria type, function, const, or capability with traits, layout summary, and members.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"Path to a .stria file, project directory, or stria.toml.\"},\"name\":{\"type\":\"string\",\"description\":\"Bare or module-qualified symbol name.\"},\"module\":{\"type\":\"string\",\"description\":\"Optional module path filter.\"}},\"required\":[\"path\",\"name\"],\"additionalProperties\":false}},")
+    String.push_str(inout out, "{\"name\":\"stria_query_layout\",\"description\":\"Inspect exact byte and bit layout, padding holes, alignment, and ABI hash of a Stria type.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"Path to a .stria file, project directory, or stria.toml.\"},\"type_name\":{\"type\":\"string\",\"description\":\"Bare or module-qualified type name.\"},\"module\":{\"type\":\"string\",\"description\":\"Optional module path filter.\"}},\"required\":[\"path\",\"type_name\"],\"additionalProperties\":false}},")
+    String.push_str(inout out, "{\"name\":\"stria_query_cap_trace\",\"description\":\"Trace direct and transitive capability requirements for a Stria function across calls and discharge scopes.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"Path to a .stria file, project directory, or stria.toml.\"},\"fn_name\":{\"type\":\"string\",\"description\":\"Bare or module-qualified function name.\"},\"cap\":{\"type\":\"string\",\"description\":\"Optional capability name to filter chains.\"},\"module\":{\"type\":\"string\",\"description\":\"Optional module path filter.\"}},\"required\":[\"path\",\"fn_name\"],\"additionalProperties\":false}},")
+    String.push_str(inout out, "{\"name\":\"stria_query_c\",\"description\":\"Inspect C structs, enums, typedefs, functions, and macros from a project or direct .h header.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"Path to a Stria project/file or direct C header.\"},\"filter\":{\"type\":\"string\",\"description\":\"Optional substring filter.\"},\"include_dirs\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"description\":\"Optional safe include directories.\"},\"defines\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"description\":\"Optional preprocessor defines (NAME or NAME=VALUE).\"}},\"required\":[\"path\"],\"additionalProperties\":false}},")
+    String.push_str(inout out, "{\"name\":\"stria_query_cpp\",\"description\":\"Inspect C++ classes, structs, enums, typedefs, functions, methods, and macros from a project or direct .hpp header.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"Path to a Stria project/file or direct C++ header.\"},\"std\":{\"type\":\"string\",\"description\":\"Optional C++ standard (e.g. c++23, c++20).\"},\"filter\":{\"type\":\"string\",\"description\":\"Optional substring filter.\"},\"include_dirs\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"description\":\"Optional safe include directories.\"},\"defines\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"description\":\"Optional preprocessor defines (NAME or NAME=VALUE).\"}},\"required\":[\"path\"],\"additionalProperties\":false}},")
+    String.push_str(inout out, "{\"name\":\"stria_query_ir\",\"description\":\"Inspect lowered SoA RVSDG IR regions, nodes, and GVN/CSE, constant-folding, and bounds-check elimination counts.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"Path to a .stria file, project directory, or stria.toml.\"},\"fn_name\":{\"type\":\"string\",\"description\":\"Optional bare or module-qualified function name.\"},\"module\":{\"type\":\"string\",\"description\":\"Optional module path filter.\"}},\"required\":[\"path\"],\"additionalProperties\":false}}")
+    String.push_str(inout out, "]}")
+    out
+}
+
+pub fn handle_mcp_request(json_line: Str) -> Option[String] needs Alloc {
+    if Slice.len(json_line) > MCP_MAX_MESSAGE_BYTES {
+        return Option.[String].Some(make_jsonrpc_error_null(-32700, "Parse error: message exceeds maximum size limit"))
+    }
+    let parsed = parse_json(json_line, MCP_MAX_MESSAGE_BYTES)
+    if !parsed.ok {
+        let msg = String.fmt("Parse error: {}", String.as_str(parsed.error))
+        return Option.[String].Some(make_jsonrpc_error_null(-32700, String.as_str(msg)))
+    }
+    if json_kind(parsed.doc, parsed.root) != JSON_OBJECT {
+        return Option.[String].Some(make_jsonrpc_error_null(-32600, "Invalid Request: expected JSON object"))
+    }
+    let id_node = json_find(parsed.doc, parsed.root, "id")
+    if !is_valid_jsonrpc_id(parsed.doc, id_node) {
+        return Option.[String].Some(make_jsonrpc_error_null(-32600, "Invalid Request: invalid 'id' type"))
+    }
+    let jsonrpc_node = json_find(parsed.doc, parsed.root, "jsonrpc")
+    if (jsonrpc_node == JSON_INVALID) or (json_kind(parsed.doc, jsonrpc_node) != JSON_STRING) or
+        (json_str(parsed.doc, jsonrpc_node) != "2.0") {
+        return Option.[String].Some(make_jsonrpc_error(parsed.doc, id_node, -32600, "Invalid Request: missing or unsupported 'jsonrpc' version"))
+    }
+    let method_node = json_find(parsed.doc, parsed.root, "method")
+    if (method_node == JSON_INVALID) or (json_kind(parsed.doc, method_node) != JSON_STRING) or
+        (Slice.len(json_str(parsed.doc, method_node)) == 0usize) {
+        return Option.[String].Some(make_jsonrpc_error(parsed.doc, id_node, -32600, "Invalid Request: missing 'method'"))
+    }
+
+    let method = json_str(parsed.doc, method_node)
+    let is_notification = id_node == JSON_INVALID
+
+    if is_notification and (Slice.len(method) >= 14usize) and (Slice.sub(method, 0usize, 14usize) == "notifications/") {
+        return Option.[String].None
+    }
+
+    if method == "initialize" {
+        if is_notification { return Option.[String].None }
+        var res = String.from_str("{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"stria\",\"version\":")
+        diag.push_json_escaped(inout res, STRIA_VERSION)
+        String.push_str(inout res, "}}")
+        return Option.[String].Some(make_jsonrpc_result(parsed.doc, id_node, String.as_str(res)))
+    }
+
+    if method == "ping" {
+        if is_notification { return Option.[String].None }
+        return Option.[String].Some(make_jsonrpc_result(parsed.doc, id_node, "{}"))
+    }
+
+    if method == "tools/list" {
+        if is_notification { return Option.[String].None }
+        let tools_json = build_tools_list_json()
+        return Option.[String].Some(make_jsonrpc_result(parsed.doc, id_node, String.as_str(tools_json)))
+    }
+
+    if method == "tools/call" {
+        if is_notification { return Option.[String].None }
+        let params = json_find(parsed.doc, parsed.root, "params")
+        if (params == JSON_INVALID) or (json_kind(parsed.doc, params) != JSON_OBJECT) {
+            return Option.[String].Some(make_jsonrpc_error(parsed.doc, id_node, -32602, "Invalid params: expected 'params' object"))
+        }
+        let name_val = json_find(parsed.doc, params, "name")
+        if (name_val == JSON_INVALID) or (json_kind(parsed.doc, name_val) != JSON_STRING) or
+            (Slice.len(json_str(parsed.doc, name_val)) == 0usize) {
+            return Option.[String].Some(make_jsonrpc_error(parsed.doc, id_node, -32602, "Invalid params: missing tool 'name'"))
+        }
+        let args_val = json_find(parsed.doc, params, "arguments")
+        if (args_val != JSON_INVALID) and (json_kind(parsed.doc, args_val) != JSON_OBJECT) {
+            return Option.[String].Some(make_jsonrpc_error(parsed.doc, id_node, -32602, "Invalid params: 'arguments' must be an object"))
+        }
+        let tool_name = json_str(parsed.doc, name_val)
+        var param_err = String.new()
+
+        if tool_name == "stria_check" {
+            var path = String.new()
+            if !extract_required_string(parsed.doc, args_val, "path", inout path, inout param_err) {
+                let msg = String.fmt("Invalid params: {}", String.as_str(param_err))
+                return Option.[String].Some(make_jsonrpc_error(parsed.doc, id_node, -32602, String.as_str(msg)))
+            }
+            if query.has_embedded_nul(String.as_str(path)) {
+                let err_j = make_mcp_tool_error_json("invalid path containing embedded NUL byte")
+                return Option.[String].Some(make_mcp_tool_result(parsed.doc, id_node, String.as_str(err_j), true))
+            }
+            let qr = query.query_check(String.as_str(path))
+            return Option.[String].Some(make_mcp_tool_result(parsed.doc, id_node, String.as_str(qr.json), false))
+        }
+
+        if tool_name == "stria_query_symbols" {
+            var path = String.new()
+            var mod_filter = String.new()
+            var name_filter = String.new()
+            if (!extract_required_string(parsed.doc, args_val, "path", inout path, inout param_err)) or
+                (!extract_optional_string(parsed.doc, args_val, "module", inout mod_filter, inout param_err)) or
+                (!extract_optional_string(parsed.doc, args_val, "filter", inout name_filter, inout param_err)) {
+                let msg = String.fmt("Invalid params: {}", String.as_str(param_err))
+                return Option.[String].Some(make_jsonrpc_error(parsed.doc, id_node, -32602, String.as_str(msg)))
+            }
+            if query.has_embedded_nul(String.as_str(path)) {
+                let err_j = make_mcp_tool_error_json("invalid path containing embedded NUL byte")
+                return Option.[String].Some(make_mcp_tool_result(parsed.doc, id_node, String.as_str(err_j), true))
+            }
+            let qr = query.query_symbols(String.as_str(path), String.as_str(mod_filter), String.as_str(name_filter))
+            return Option.[String].Some(make_mcp_tool_result(parsed.doc, id_node, String.as_str(qr.json), !qr.ok))
+        }
+
+        if tool_name == "stria_query_type" {
+            var path = String.new()
+            var sym_name = String.new()
+            var mod_filter = String.new()
+            if (!extract_required_string(parsed.doc, args_val, "path", inout path, inout param_err)) or
+                (!extract_required_string(parsed.doc, args_val, "name", inout sym_name, inout param_err)) or
+                (!extract_optional_string(parsed.doc, args_val, "module", inout mod_filter, inout param_err)) {
+                let msg = String.fmt("Invalid params: {}", String.as_str(param_err))
+                return Option.[String].Some(make_jsonrpc_error(parsed.doc, id_node, -32602, String.as_str(msg)))
+            }
+            if query.has_embedded_nul(String.as_str(path)) {
+                let err_j = make_mcp_tool_error_json("invalid path containing embedded NUL byte")
+                return Option.[String].Some(make_mcp_tool_result(parsed.doc, id_node, String.as_str(err_j), true))
+            }
+            let qr = query.query_type(String.as_str(path), String.as_str(sym_name), String.as_str(mod_filter))
+            return Option.[String].Some(make_mcp_tool_result(parsed.doc, id_node, String.as_str(qr.json), !qr.ok))
+        }
+
+        if tool_name == "stria_query_layout" {
+            var path = String.new()
+            var type_name = String.new()
+            var mod_filter = String.new()
+            if (!extract_required_string(parsed.doc, args_val, "path", inout path, inout param_err)) or
+                (!extract_required_string(parsed.doc, args_val, "type_name", inout type_name, inout param_err)) or
+                (!extract_optional_string(parsed.doc, args_val, "module", inout mod_filter, inout param_err)) {
+                let msg = String.fmt("Invalid params: {}", String.as_str(param_err))
+                return Option.[String].Some(make_jsonrpc_error(parsed.doc, id_node, -32602, String.as_str(msg)))
+            }
+            if query.has_embedded_nul(String.as_str(path)) {
+                let err_j = make_mcp_tool_error_json("invalid path containing embedded NUL byte")
+                return Option.[String].Some(make_mcp_tool_result(parsed.doc, id_node, String.as_str(err_j), true))
+            }
+            let qr = query.query_layout(String.as_str(path), String.as_str(type_name), String.as_str(mod_filter))
+            return Option.[String].Some(make_mcp_tool_result(parsed.doc, id_node, String.as_str(qr.json), !qr.ok))
+        }
+
+        if tool_name == "stria_query_cap_trace" {
+            var path = String.new()
+            var fn_name = String.new()
+            var cap_filter = String.new()
+            var mod_filter = String.new()
+            if (!extract_required_string(parsed.doc, args_val, "path", inout path, inout param_err)) or
+                (!extract_required_string(parsed.doc, args_val, "fn_name", inout fn_name, inout param_err)) or
+                (!extract_optional_string(parsed.doc, args_val, "cap", inout cap_filter, inout param_err)) or
+                (!extract_optional_string(parsed.doc, args_val, "module", inout mod_filter, inout param_err)) {
+                let msg = String.fmt("Invalid params: {}", String.as_str(param_err))
+                return Option.[String].Some(make_jsonrpc_error(parsed.doc, id_node, -32602, String.as_str(msg)))
+            }
+            if query.has_embedded_nul(String.as_str(path)) {
+                let err_j = make_mcp_tool_error_json("invalid path containing embedded NUL byte")
+                return Option.[String].Some(make_mcp_tool_result(parsed.doc, id_node, String.as_str(err_j), true))
+            }
+            let qr = query.query_cap_trace(String.as_str(path), String.as_str(fn_name), String.as_str(cap_filter), String.as_str(mod_filter))
+            return Option.[String].Some(make_mcp_tool_result(parsed.doc, id_node, String.as_str(qr.json), !qr.ok))
+        }
+
+        if (tool_name == "stria_query_c") or (tool_name == "stria_query_cpp") {
+            let is_cpp = tool_name == "stria_query_cpp"
+            var path = String.new()
+            var filter = String.new()
+            var cpp_std = String.from_str("c++23")
+            var inc_dirs = Vec.[String].new()
+            var defs = Vec.[String].new()
+            if (!extract_required_string(parsed.doc, args_val, "path", inout path, inout param_err)) or
+                (!extract_optional_string(parsed.doc, args_val, "filter", inout filter, inout param_err)) or
+                (!extract_optional_string_array(parsed.doc, args_val, "include_dirs", inout inc_dirs, inout param_err)) or
+                (!extract_optional_string_array(parsed.doc, args_val, "defines", inout defs, inout param_err)) {
+                let msg = String.fmt("Invalid params: {}", String.as_str(param_err))
+                return Option.[String].Some(make_jsonrpc_error(parsed.doc, id_node, -32602, String.as_str(msg)))
+            }
+            if query.has_embedded_nul(String.as_str(path)) {
+                let err_j = make_mcp_tool_error_json("invalid path containing embedded NUL byte")
+                return Option.[String].Some(make_mcp_tool_result(parsed.doc, id_node, String.as_str(err_j), true))
+            }
+            if is_cpp {
+                if !extract_optional_string(parsed.doc, args_val, "std", inout cpp_std, inout param_err) {
+                    let msg = String.fmt("Invalid params: {}", String.as_str(param_err))
+                    return Option.[String].Some(make_jsonrpc_error(parsed.doc, id_node, -32602, String.as_str(msg)))
+                }
+                if (!String.is_empty(cpp_std)) and (!query.is_safe_cpp_std(String.as_str(cpp_std))) {
+                    let msg = String.fmt("unsafe C++ standard '{}'", String.as_str(cpp_std))
+                    let err_j = make_mcp_tool_error_json(String.as_str(msg))
+                    return Option.[String].Some(make_mcp_tool_result(parsed.doc, id_node, String.as_str(err_j), true))
+                }
+            }
+            let idc = Vec.len(inc_dirs)
+            for i in 0usize..idc {
+                let d = String.as_str(inc_dirs[i])
+                if !query.is_safe_system_path(d) {
+                    let msg = String.fmt("unsafe include directory '{}'", d)
+                    let err_j = make_mcp_tool_error_json(String.as_str(msg))
+                    return Option.[String].Some(make_mcp_tool_result(parsed.doc, id_node, String.as_str(err_j), true))
+                }
+            }
+            let dfc = Vec.len(defs)
+            for i in 0usize..dfc {
+                let df = String.as_str(defs[i])
+                if !query.is_safe_define_string(df) {
+                    let msg = String.fmt("unsafe preprocessor define '{}'", df)
+                    let err_j = make_mcp_tool_error_json(String.as_str(msg))
+                    return Option.[String].Some(make_mcp_tool_result(parsed.doc, id_node, String.as_str(err_j), true))
+                }
+            }
+            let qr = query.query_header(is_cpp, String.as_str(path), String.as_str(cpp_std), String.as_str(filter), inc_dirs, defs)
+            return Option.[String].Some(make_mcp_tool_result(parsed.doc, id_node, String.as_str(qr.json), !qr.ok))
+        }
+
+        if tool_name == "stria_query_ir" {
+            var path = String.new()
+            var fn_name = String.new()
+            var mod_filter = String.new()
+            if (!extract_required_string(parsed.doc, args_val, "path", inout path, inout param_err)) or
+                (!extract_optional_string(parsed.doc, args_val, "fn_name", inout fn_name, inout param_err)) or
+                (!extract_optional_string(parsed.doc, args_val, "module", inout mod_filter, inout param_err)) {
+                let msg = String.fmt("Invalid params: {}", String.as_str(param_err))
+                return Option.[String].Some(make_jsonrpc_error(parsed.doc, id_node, -32602, String.as_str(msg)))
+            }
+            if query.has_embedded_nul(String.as_str(path)) {
+                let err_j = make_mcp_tool_error_json("invalid path containing embedded NUL byte")
+                return Option.[String].Some(make_mcp_tool_result(parsed.doc, id_node, String.as_str(err_j), true))
+            }
+            let qr = query.query_ir(String.as_str(path), String.as_str(fn_name), String.as_str(mod_filter))
+            return Option.[String].Some(make_mcp_tool_result(parsed.doc, id_node, String.as_str(qr.json), !qr.ok))
+        }
+
+        let unk = String.fmt("Invalid params: unknown tool '{}'", tool_name)
+        return Option.[String].Some(make_jsonrpc_error(parsed.doc, id_node, -32602, String.as_str(unk)))
+    }
+
+    if is_notification {
+        return Option.[String].None
+    }
+    let nf = String.fmt("Method not found: {}", method)
+    Option.[String].Some(make_jsonrpc_error(parsed.doc, id_node, -32601, String.as_str(nf)))
+}
+
+fn emit_mcp_frame(payload: Str, use_content_length: bool) needs Alloc {
+    if use_content_length {
+        var hdr = String.with_capacity(Slice.len(payload) + 32usize)
+        String.push_str(inout hdr, "Content-Length: ")
+        diag.push_u64_dec(inout hdr, u64.from(Slice.len(payload)))
+        String.push_str(inout hdr, "\r\n\r\n")
+        String.push_str(inout hdr, payload)
+        let _ = os.write_stdout(String.as_str(hdr))
+    } else {
+        var line = String.with_capacity(Slice.len(payload) + 1usize)
+        String.push_str(inout line, payload)
+        String.push_str(inout line, "\n")
+        let _ = os.write_stdout(String.as_str(line))
+    }
+}
+
+fn trim_leading_ws(s: Str) -> Str {
+    let n = Slice.len(s)
+    var i: usize = 0usize
+    loop {
+        if i >= n { break }
+        let c = s[i]
+        if (c == ' ') or (c == '\t') or (c == '\r') or (c == '\n') {
+            i = i + 1usize
+        } else {
+            break
+        }
+    }
+    Slice.sub(s, i, n)
+}
+
+fn parse_mcp_header_line(
+    raw_hdr: Str,
+    inout have_len: bool,
+    inout content_len: usize,
+    inout bad_header: bool,
+) {
+    let hdr = trim_leading_ws(raw_hdr)
+    if !starts_with_ci(hdr, "content-length:") {
+        return
+    }
+    if have_len {
+        bad_header = true
+        return
+    }
+    let val = Slice.sub(hdr, 15usize, Slice.len(hdr))
+    match parse_content_length_value(val, MCP_MAX_MESSAGE_BYTES) {
+        .Some(parsed) => {
+            content_len = parsed
+            have_len = true
+        }
+        .None => {
+            bad_header = true
+        }
+    }
+}
+
+pub fn run_mcp(args: view [Str]) -> i32 needs Alloc {
+    if Slice.len(args) > 2usize {
+        let msg = String.fmt("stria mcp: unexpected argument '{}'\n", args[2usize])
+        let _ = os.write_stderr(String.as_str(msg))
+        return 1
+    }
+
+    var reader = os.stdin_reader_new()
+    var content_length_mode = false
+
+    loop {
+        let lr = os.stdin_read_line(inout reader, MCP_MAX_MESSAGE_BYTES)
+        if !lr.ok {
+            break
+        }
+        if lr.exceeded {
+            let err_resp = make_jsonrpc_error_null(-32700, "Parse error: message exceeds maximum size limit")
+            emit_mcp_frame(String.as_str(err_resp), content_length_mode)
+            continue
+        }
+
+        let trimmed = trim_leading_ws(String.as_str(lr.line))
+        if Slice.len(trimmed) == 0usize {
+            continue
+        }
+
+        if starts_with_ci(trimmed, "content-length:") or starts_with_ci(trimmed, "content-type:") {
+            content_length_mode = true
+            var have_len = false
+            var content_len: usize = 0usize
+            var bad_header = false
+            var header_count: usize = 1usize
+            var saw_header_end = false
+
+            parse_mcp_header_line(trimmed, inout have_len, inout content_len, inout bad_header)
+
+            loop {
+                let hlr = os.stdin_read_line(inout reader, MAX_HEADER_LINE_BYTES)
+                if !hlr.ok {
+                    break
+                }
+                if hlr.exceeded {
+                    bad_header = true
+                }
+                if String.is_empty(hlr.line) {
+                    saw_header_end = true
+                    break
+                }
+                header_count = header_count + 1usize
+                if header_count > MAX_HEADERS_PER_FRAME {
+                    bad_header = true
+                    break
+                }
+                parse_mcp_header_line(String.as_str(hlr.line), inout have_len, inout content_len, inout bad_header)
+            }
+
+            if bad_header {
+                let err_resp = make_jsonrpc_error_null(-32700, "Parse error: invalid or oversized Content-Length header")
+                emit_mcp_frame(String.as_str(err_resp), true)
+                break
+            }
+            if !saw_header_end {
+                break
+            }
+            if !have_len {
+                let err_resp = make_jsonrpc_error_null(-32700, "Parse error: missing Content-Length header")
+                emit_mcp_frame(String.as_str(err_resp), true)
+                break
+            }
+
+            let maybe_body = os.stdin_read_exact(inout reader, content_len, MCP_MAX_MESSAGE_BYTES)
+            match move maybe_body {
+                .Some(body) => {
+                    match handle_mcp_request(String.as_str(body)) {
+                        .Some(resp) => { emit_mcp_frame(String.as_str(resp), true) }
+                        .None => {}
+                    }
+                }
+                .None => {
+                    break
+                }
+            }
+        } else {
+            match handle_mcp_request(trimmed) {
+                .Some(resp) => { emit_mcp_frame(String.as_str(resp), false) }
+                .None => {}
+            }
+        }
+    }
+
+    0
+}
+
+test "json parser handles rfc8259 strings surrogates numbers and mcp dispatch" {
+    let p1 = parse_json("{\"a\":1,\"b\":\"hi\\u0021\\uD83D\\uDE00\",\"c\":[true,false,null,-7]}", MCP_MAX_MESSAGE_BYTES)
+    assert(p1.ok)
+    assert(json_kind(p1.doc, p1.root) == JSON_OBJECT)
+    let b_node = json_find(p1.doc, p1.root, "b")
+    assert(json_kind(p1.doc, b_node) == JSON_STRING)
+    assert(json_str(p1.doc, b_node) == "hi!\xF0\x9F\x98\x80")
+    let c_node = json_find(p1.doc, p1.root, "c")
+    assert(json_arr_len(p1.doc, c_node) == 4usize)
+    let neg_node = json_arr_at(p1.doc, c_node, 3usize)
+    assert(p1.doc.int_vals[usize.from(neg_node)] == -7i64)
+
+    let bad_zero = parse_json("01", MCP_MAX_MESSAGE_BYTES)
+    assert(!bad_zero.ok)
+    let bad_surr = parse_json("\"\\uD800\"", MCP_MAX_MESSAGE_BYTES)
+    assert(!bad_surr.ok)
+
+    let init_resp = handle_mcp_request("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}")
+    match move init_resp {
+        .Some(s) => {
+            assert(query.contains_substr(String.as_str(s), "\"protocolVersion\":\"2024-11-05\""))
+        }
+        .None => assert(false),
+    }
+
+    let notif = handle_mcp_request("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}")
+    match move notif {
+        .Some(_) => assert(false),
+        .None => {},
+    }
+
+    let list_resp = handle_mcp_request("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}")
+    match move list_resp {
+        .Some(s) => {
+            assert(query.contains_substr(String.as_str(s), "\"stria_check\""))
+            assert(query.contains_substr(String.as_str(s), "\"stria_query_ir\""))
+        }
+        .None => assert(false),
+    }
+}
