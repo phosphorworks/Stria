@@ -3,8 +3,20 @@
 
 module std/mem
 
+import std/traits as traits
+
 @extern("C")
 fn strlen(s: CStr) -> usize needs Ffi
+
+const MAX_USIZE: usize = 0xFFFF_FFFF_FFFF_FFFFusize
+const FIXED_BASE_ADDR: usize = 0x1000_0000usize
+const TEST_BASE_ADDR: usize = 0x2000_0000usize
+const DEFAULT_TEST_CAP: usize = 65536usize
+const DEFAULT_TEST_RECORDS: usize = 1024usize
+const RECORD_UNUSED: u8 = 0u8
+const RECORD_LIVE: u8 = 1u8
+const RECORD_FREED: u8 = 2u8
+const FREE_POISON_BYTE: u8 = 0xAAu8
 
 pub fn is_power_of_two(n: usize) -> bool {
     (n > 0usize) and ((n & (n - 1usize)) == 0usize)
@@ -19,6 +31,18 @@ pub fn align_up(val: usize, align: usize) -> usize {
     assert(is_power_of_two(align))
     let mask = align - 1usize
     (val + mask) & ~mask
+}
+
+// Rounds val up to the nearest multiple of power-of-two align, returning None on invalid align or overflow.
+pub fn checked_align_up(val: usize, align: usize) -> Option[usize] {
+    if !is_power_of_two(align) {
+        return Option.[usize].None
+    }
+    let mask = align - 1usize
+    if val > (MAX_USIZE - mask) {
+        return Option.[usize].None
+    }
+    Option.[usize].Some((val + mask) & ~mask)
 }
 
 pub fn eq_bytes(a: view [u8], b: view [u8]) -> bool {
@@ -52,6 +76,1007 @@ pub fn c_strlen(s: CStr) -> usize {
     }
 }
 
+// Errors reported by Allocator operations and allocation diagnostics.
+pub enum AllocError {
+    OutOfMemory,
+    InvalidSize,
+    InvalidAlign,
+    InvalidPointer,
+    DoubleFree,
+    SizeMismatch,
+    AlignMismatch,
+    TooLarge,
+    OutOfBounds,
+    LeakedMemory,
+}
+
+impl traits.Eq for AllocError {
+    pub fn eq(in a: Self, in b: Self) -> bool {
+        a == b
+    }
+}
+
+// Describes one allocated memory region returned by an Allocator.
+@flat
+pub struct AllocBlock {
+    ptr: usize,
+    size: usize,
+    align: usize,
+}
+
+impl AllocBlock {
+    // Returns an empty sentinel block descriptor.
+    pub fn empty() -> AllocBlock {
+        AllocBlock.{ ptr: 0usize, size: 0usize, align: 1usize }
+    }
+
+    // Returns true when this block carries zero bytes.
+    pub fn is_empty(in self: Self) -> bool {
+        self.size == 0usize
+    }
+}
+
+impl traits.Eq for AllocBlock {
+    pub fn eq(in a: Self, in b: Self) -> bool {
+        (a.ptr == b.ptr) and (a.size == b.size) and (a.align == b.align)
+    }
+}
+
+// Counters and high-water marks for allocator diagnostics and testing.
+@flat
+pub struct AllocStats {
+    alloc_count: usize,
+    free_count: usize,
+    realloc_count: usize,
+    live_allocs: usize,
+    live_bytes: usize,
+    peak_bytes: usize,
+    failed_allocs: usize,
+}
+
+impl AllocStats {
+    // Returns zeroed allocator statistics.
+    pub fn zero() -> AllocStats {
+        AllocStats.{
+            alloc_count: 0usize,
+            free_count: 0usize,
+            realloc_count: 0usize,
+            live_allocs: 0usize,
+            live_bytes: 0usize,
+            peak_bytes: 0usize,
+            failed_allocs: 0usize,
+        }
+    }
+}
+
+impl traits.Eq for AllocStats {
+    pub fn eq(in a: Self, in b: Self) -> bool {
+        (a.alloc_count == b.alloc_count) and (a.free_count == b.free_count) and
+            (a.realloc_count == b.realloc_count) and (a.live_allocs == b.live_allocs) and
+            (a.live_bytes == b.live_bytes) and (a.peak_bytes == b.peak_bytes) and
+            (a.failed_allocs == b.failed_allocs)
+    }
+}
+
+// Static allocator contract supporting aligned allocation, reallocation, free, and bounds-checked byte I/O.
+pub trait Allocator {
+    fn alloc(inout self: Self, size: usize, align: usize) -> AllocBlock fails AllocError
+    fn realloc(inout self: Self, block: AllocBlock, new_size: usize, new_align: usize) -> AllocBlock fails AllocError
+    fn free(inout self: Self, block: AllocBlock) fails AllocError
+    fn read_bytes(in self: Self, block: AllocBlock, offset: usize, inout dst: view mut [u8]) fails AllocError
+    fn write_bytes(inout self: Self, block: AllocBlock, offset: usize, src: view [u8]) fails AllocError
+}
+
+@flat
+struct ZeroChunk64 {
+    bytes: [u8; 64],
+}
+
+// Allocates size bytes aligned to align through any Allocator implementation.
+pub fn alloc_aligned[A: Allocator](inout a: A, size: usize, align: usize) -> AllocBlock fails AllocError {
+    A.alloc(inout a, size, align)?
+}
+
+// Allocates size bytes with default 8-byte alignment through any Allocator implementation.
+pub fn alloc_bytes[A: Allocator](inout a: A, size: usize) -> AllocBlock fails AllocError {
+    A.alloc(inout a, size, 8usize)?
+}
+
+// Allocates size bytes aligned to align and zero-fills every byte before returning.
+pub fn alloc_zeroed[A: Allocator](inout a: A, size: usize, align: usize) -> AllocBlock fails AllocError {
+    let blk = A.alloc(inout a, size, align)?
+    let zeros = ZeroChunk64.{ ..zeroed }
+    var done: usize = 0usize
+    loop {
+        if done >= size {
+            break
+        }
+        let rem = size - done
+        let step = if rem > 64usize { 64usize } else { rem }
+        let chunk = Slice.sub(Slice.as_view(zeros.bytes), 0usize, step)
+        var write_failed = false
+        var write_err = AllocError.OutOfBounds
+        let _ = (A.write_bytes(inout a, blk, done, chunk) catch |e| {
+            write_failed = true
+            write_err = e
+        })
+        if write_failed {
+            let _ = (A.free(inout a, blk) catch |_| {})
+            fail write_err
+        }
+        done = done + step
+    }
+    blk
+}
+
+// Allocates a block sized to src with align and copies src into it.
+pub fn alloc_copy[A: Allocator](inout a: A, src: view [u8], align: usize) -> AllocBlock fails AllocError {
+    let n = Slice.len(src)
+    if n == 0usize {
+        fail AllocError.InvalidSize
+    }
+    let blk = A.alloc(inout a, n, align)?
+    var write_failed = false
+    var write_err = AllocError.OutOfBounds
+    let _ = (A.write_bytes(inout a, blk, 0usize, src) catch |e| {
+        write_failed = true
+        write_err = e
+    })
+    if write_failed {
+        let _ = (A.free(inout a, blk) catch |_| {})
+        fail write_err
+    }
+    blk
+}
+
+// Resizes block to new_size bytes aligned to new_align through any Allocator implementation.
+pub fn realloc_block[A: Allocator](
+    inout a: A,
+    block: AllocBlock,
+    new_size: usize,
+    new_align: usize,
+) -> AllocBlock fails AllocError {
+    A.realloc(inout a, block, new_size, new_align)?
+}
+
+// Releases block through any Allocator implementation.
+pub fn free_block[A: Allocator](inout a: A, block: AllocBlock) fails AllocError {
+    A.free(inout a, block)?
+}
+
+// Reads bytes from block at offset into dst through any Allocator implementation.
+pub fn read_block[A: Allocator](
+    in a: A,
+    block: AllocBlock,
+    offset: usize,
+    inout dst: view mut [u8],
+) fails AllocError {
+    A.read_bytes(in a, block, offset, inout dst)?
+}
+
+// Writes src into block at offset through any Allocator implementation.
+pub fn write_block[A: Allocator](inout a: A, block: AllocBlock, offset: usize, src: view [u8]) fails AllocError {
+    A.write_bytes(inout a, block, offset, src)?
+}
+
+fn copy_buf_overlap(inout buf: Vec[u8], dst_off: usize, src_off: usize, len: usize) {
+    if (len == 0usize) or (dst_off == src_off) {
+        return
+    }
+    if (dst_off > src_off) and (dst_off < (src_off + len)) {
+        var rem = len
+        loop {
+            if rem == 0usize {
+                break
+            }
+            rem = rem - 1usize
+            buf[dst_off + rem] = buf[src_off + rem]
+        }
+    } else {
+        for i in 0usize..len {
+            buf[dst_off + i] = buf[src_off + i]
+        }
+    }
+}
+
+fn record_stats_alloc(inout stats: AllocStats, size: usize) {
+    stats.alloc_count = stats.alloc_count + 1usize
+    stats.live_allocs = stats.live_allocs + 1usize
+    stats.live_bytes = stats.live_bytes + size
+    if stats.live_bytes > stats.peak_bytes {
+        stats.peak_bytes = stats.live_bytes
+    }
+}
+
+fn record_stats_realloc(inout stats: AllocStats, old_size: usize, new_size: usize) {
+    stats.realloc_count = stats.realloc_count + 1usize
+    if stats.live_bytes >= old_size {
+        stats.live_bytes = (stats.live_bytes - old_size) + new_size
+    } else {
+        stats.live_bytes = new_size
+    }
+    if stats.live_bytes > stats.peak_bytes {
+        stats.peak_bytes = stats.live_bytes
+    }
+}
+
+fn record_stats_free(inout stats: AllocStats, size: usize) {
+    stats.free_count = stats.free_count + 1usize
+    if stats.live_allocs > 0usize {
+        stats.live_allocs = stats.live_allocs - 1usize
+    }
+    if stats.live_bytes >= size {
+        stats.live_bytes = stats.live_bytes - size
+    } else {
+        stats.live_bytes = 0usize
+    }
+}
+
+// Fixed-capacity bump allocator backed by a fixed byte buffer with LIFO last-block reuse.
+pub struct FixedBufferAllocator {
+    buf: Vec[u8],
+    buf_cap: usize,
+    offset: usize,
+    last_start: usize,
+    last_end: usize,
+    last_prev_offset: usize,
+    has_last: bool,
+    stats: AllocStats,
+}
+
+fn fixed_validate_block(in a: FixedBufferAllocator, block: AllocBlock) -> usize fails AllocError {
+    if block.size == 0usize {
+        fail AllocError.InvalidSize
+    }
+    if !is_power_of_two(block.align) {
+        fail AllocError.InvalidAlign
+    }
+    if (block.ptr < FIXED_BASE_ADDR) or ((block.ptr & (block.align - 1usize)) != 0usize) {
+        fail AllocError.InvalidPointer
+    }
+    let off = block.ptr - FIXED_BASE_ADDR
+    if (off > a.offset) or (block.size > (a.offset - off)) {
+        fail AllocError.InvalidPointer
+    }
+    off
+}
+
+impl FixedBufferAllocator {
+    // Creates a FixedBufferAllocator with a fixed zeroed backing buffer of capacity bytes.
+    pub fn new(capacity: usize) -> FixedBufferAllocator needs Alloc {
+        var buf = Vec.[u8].with_capacity(capacity)
+        if capacity > 0usize {
+            Vec.resize(inout buf, capacity, 0u8)
+        }
+        FixedBufferAllocator.{
+            buf: move buf,
+            buf_cap: capacity,
+            offset: 0usize,
+            last_start: 0usize,
+            last_end: 0usize,
+            last_prev_offset: 0usize,
+            has_last: false,
+            stats: AllocStats.zero(),
+        }
+    }
+
+    // Wraps a caller-provided backing byte buffer without allocating additional memory.
+    pub fn from_vec(move buf: Vec[u8]) -> FixedBufferAllocator {
+        let byte_cap = Vec.len(buf)
+        FixedBufferAllocator.{
+            buf: move buf,
+            buf_cap: byte_cap,
+            offset: 0usize,
+            last_start: 0usize,
+            last_end: 0usize,
+            last_prev_offset: 0usize,
+            has_last: false,
+            stats: AllocStats.zero(),
+        }
+    }
+
+    // Consumes the allocator and returns its underlying backing buffer.
+    pub fn into_vec(move a: FixedBufferAllocator) -> Vec[u8] {
+        let FixedBufferAllocator { buf, .. } = move a
+        move buf
+    }
+
+    // Resets the bump cursor to 0 and clears live counters while keeping historical totals.
+    pub fn reset(inout a: FixedBufferAllocator) {
+        a.offset = 0usize
+        a.last_start = 0usize
+        a.last_end = 0usize
+        a.last_prev_offset = 0usize
+        a.has_last = false
+        a.stats.live_allocs = 0usize
+        a.stats.live_bytes = 0usize
+    }
+
+    // Returns the fixed capacity of the backing buffer in bytes.
+    pub fn capacity(in a: FixedBufferAllocator) -> usize {
+        a.buf_cap
+    }
+
+    // Returns the number of bytes currently occupied from the start of the backing buffer.
+    pub fn used_bytes(in a: FixedBufferAllocator) -> usize {
+        a.offset
+    }
+
+    // Returns the number of unallocated bytes remaining at the tail of the backing buffer.
+    pub fn remaining_bytes(in a: FixedBufferAllocator) -> usize {
+        a.buf_cap - a.offset
+    }
+
+    // Returns a snapshot of allocator statistics.
+    pub fn stats(in a: FixedBufferAllocator) -> AllocStats {
+        a.stats
+    }
+
+    // Returns the byte offset inside the backing buffer for a valid live block, or None.
+    pub fn offset_of(in a: FixedBufferAllocator, block: AllocBlock) -> Option[usize] {
+        let off = fixed_validate_block(in a, block) catch |_| {
+            return Option.[usize].None
+        }
+        Option.[usize].Some(off)
+    }
+}
+
+impl Allocator for FixedBufferAllocator {
+    pub fn alloc(inout self: Self, size: usize, align: usize) -> AllocBlock fails AllocError {
+        if size == 0usize {
+            self.stats.failed_allocs = self.stats.failed_allocs + 1usize
+            fail AllocError.InvalidSize
+        }
+        if !is_power_of_two(align) {
+            self.stats.failed_allocs = self.stats.failed_allocs + 1usize
+            fail AllocError.InvalidAlign
+        }
+        if align > FIXED_BASE_ADDR {
+            self.stats.failed_allocs = self.stats.failed_allocs + 1usize
+            fail AllocError.OutOfMemory
+        }
+        let aligned_off = match checked_align_up(self.offset, align) {
+            .Some(v) => v,
+            .None => {
+                self.stats.failed_allocs = self.stats.failed_allocs + 1usize
+                fail AllocError.OutOfMemory
+            }
+        }
+        if (aligned_off > self.buf_cap) or (size > (self.buf_cap - aligned_off)) {
+            self.stats.failed_allocs = self.stats.failed_allocs + 1usize
+            fail AllocError.OutOfMemory
+        }
+        let prev = self.offset
+        self.offset = aligned_off + size
+        self.last_start = aligned_off
+        self.last_end = aligned_off + size
+        self.last_prev_offset = prev
+        self.has_last = true
+        record_stats_alloc(inout self.stats, size)
+        AllocBlock.{ ptr: FIXED_BASE_ADDR + aligned_off, size: size, align: align }
+    }
+
+    pub fn realloc(
+        inout self: Self,
+        block: AllocBlock,
+        new_size: usize,
+        new_align: usize,
+    ) -> AllocBlock fails AllocError {
+        if new_size == 0usize {
+            self.stats.failed_allocs = self.stats.failed_allocs + 1usize
+            fail AllocError.InvalidSize
+        }
+        if !is_power_of_two(new_align) {
+            self.stats.failed_allocs = self.stats.failed_allocs + 1usize
+            fail AllocError.InvalidAlign
+        }
+        let old_off = fixed_validate_block(in self, block)?
+        if new_align > FIXED_BASE_ADDR {
+            self.stats.failed_allocs = self.stats.failed_allocs + 1usize
+            fail AllocError.OutOfMemory
+        }
+        let is_last = self.has_last and (old_off == self.last_start) and ((old_off + block.size) == self.last_end)
+        if is_last {
+            if (block.ptr & (new_align - 1usize)) == 0usize {
+                if new_size > (self.buf_cap - old_off) {
+                    self.stats.failed_allocs = self.stats.failed_allocs + 1usize
+                    fail AllocError.OutOfMemory
+                }
+                self.offset = old_off + new_size
+                self.last_end = old_off + new_size
+                record_stats_realloc(inout self.stats, block.size, new_size)
+                return AllocBlock.{ ptr: block.ptr, size: new_size, align: new_align }
+            }
+            let reloc_off = match checked_align_up(self.last_prev_offset, new_align) {
+                .Some(v) => v,
+                .None => {
+                    self.stats.failed_allocs = self.stats.failed_allocs + 1usize
+                    fail AllocError.OutOfMemory
+                }
+            }
+            if (reloc_off > self.buf_cap) or (new_size > (self.buf_cap - reloc_off)) {
+                self.stats.failed_allocs = self.stats.failed_allocs + 1usize
+                fail AllocError.OutOfMemory
+            }
+            let copy_len = if block.size < new_size { block.size } else { new_size }
+            copy_buf_overlap(inout self.buf, reloc_off, old_off, copy_len)
+            self.offset = reloc_off + new_size
+            self.last_start = reloc_off
+            self.last_end = reloc_off + new_size
+            record_stats_realloc(inout self.stats, block.size, new_size)
+            return AllocBlock.{ ptr: FIXED_BASE_ADDR + reloc_off, size: new_size, align: new_align }
+        }
+        if (new_size <= block.size) and ((block.ptr & (new_align - 1usize)) == 0usize) {
+            record_stats_realloc(inout self.stats, block.size, new_size)
+            return AllocBlock.{ ptr: block.ptr, size: new_size, align: new_align }
+        }
+        let new_off = match checked_align_up(self.offset, new_align) {
+            .Some(v) => v,
+            .None => {
+                self.stats.failed_allocs = self.stats.failed_allocs + 1usize
+                fail AllocError.OutOfMemory
+            }
+        }
+        if (new_off > self.buf_cap) or (new_size > (self.buf_cap - new_off)) {
+            self.stats.failed_allocs = self.stats.failed_allocs + 1usize
+            fail AllocError.OutOfMemory
+        }
+        let copy_len = if block.size < new_size { block.size } else { new_size }
+        copy_buf_overlap(inout self.buf, new_off, old_off, copy_len)
+        let prev = self.offset
+        self.offset = new_off + new_size
+        self.last_start = new_off
+        self.last_end = new_off + new_size
+        self.last_prev_offset = prev
+        self.has_last = true
+        record_stats_realloc(inout self.stats, block.size, new_size)
+        AllocBlock.{ ptr: FIXED_BASE_ADDR + new_off, size: new_size, align: new_align }
+    }
+
+    pub fn free(inout self: Self, block: AllocBlock) fails AllocError {
+        let off = fixed_validate_block(in self, block)?
+        let is_last = self.has_last and (off == self.last_start) and ((off + block.size) == self.last_end)
+        if is_last {
+            self.offset = self.last_prev_offset
+            self.last_start = 0usize
+            self.last_end = 0usize
+            self.last_prev_offset = 0usize
+            self.has_last = false
+        }
+        record_stats_free(inout self.stats, block.size)
+    }
+
+    pub fn read_bytes(in self: Self, block: AllocBlock, offset: usize, inout dst: view mut [u8]) fails AllocError {
+        let base_off = fixed_validate_block(in self, block)?
+        let n = Slice.len(dst)
+        if (offset > block.size) or (n > (block.size - offset)) {
+            fail AllocError.OutOfBounds
+        }
+        let start = base_off + offset
+        for i in 0usize..n {
+            dst[i] = self.buf[start + i]
+        }
+    }
+
+    pub fn write_bytes(inout self: Self, block: AllocBlock, offset: usize, src: view [u8]) fails AllocError {
+        let base_off = fixed_validate_block(in self, block)?
+        let n = Slice.len(src)
+        if (offset > block.size) or (n > (block.size - offset)) {
+            fail AllocError.OutOfBounds
+        }
+        let start = base_off + offset
+        for i in 0usize..n {
+            self.buf[start + i] = src[i]
+        }
+    }
+}
+
+@flat
+struct AllocRecord {
+    ptr: usize,
+    offset: usize,
+    size: usize,
+    align: usize,
+    state: u8,
+}
+
+// Diagnostic allocator that tracks every live allocation, detects misuse, checks leaks, and injects OOM faults.
+pub struct TestingAllocator {
+    buf: Vec[u8],
+    buf_cap: usize,
+    bump_offset: usize,
+    records: Vec[AllocRecord],
+    record_cap: usize,
+    record_used: usize,
+    recycle_cursor: usize,
+    alloc_attempts: usize,
+    fail_at: Option[usize],
+    double_free_count: usize,
+    invalid_free_count: usize,
+    stats: AllocStats,
+}
+
+fn testing_find_record(in a: TestingAllocator, ptr: usize) -> Option[usize] {
+    for i in 0usize..a.record_used {
+        let rec = a.records[i]
+        if (rec.state != RECORD_UNUSED) and (rec.ptr == ptr) {
+            return Option.[usize].Some(i)
+        }
+    }
+    Option.[usize].None
+}
+
+fn testing_clear_freed_ptr(inout a: TestingAllocator, ptr: usize) {
+    for i in 0usize..a.record_used {
+        if (a.records[i].state == RECORD_FREED) and (a.records[i].ptr == ptr) {
+            a.records[i].state = RECORD_UNUSED
+            a.records[i].ptr = 0usize
+        }
+    }
+}
+
+fn testing_acquire_record_slot(inout a: TestingAllocator) -> Option[usize] {
+    if a.record_used < a.record_cap {
+        let idx = a.record_used
+        a.record_used = a.record_used + 1usize
+        return Option.[usize].Some(idx)
+    }
+    for i in 0usize..a.record_cap {
+        if a.records[i].state == RECORD_UNUSED {
+            return Option.[usize].Some(i)
+        }
+    }
+    if a.record_cap == 0usize {
+        return Option.[usize].None
+    }
+    for step in 0usize..a.record_cap {
+        let idx = (a.recycle_cursor + step) % a.record_cap
+        if a.records[idx].state == RECORD_FREED {
+            a.recycle_cursor = (idx + 1usize) % a.record_cap
+            return Option.[usize].Some(idx)
+        }
+    }
+    Option.[usize].None
+}
+
+fn testing_range_free(in a: TestingAllocator, cand: usize, size: usize) -> bool {
+    if (cand > a.buf_cap) or (size > (a.buf_cap - cand)) {
+        return false
+    }
+    let cand_end = cand + size
+    for i in 0usize..a.record_used {
+        let rec = a.records[i]
+        if rec.state == RECORD_LIVE {
+            let rec_end = rec.offset + rec.size
+            if (cand < rec_end) and (rec.offset < cand_end) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+fn testing_find_space(inout a: TestingAllocator, size: usize, align: usize) -> Option[usize] {
+    match checked_align_up(a.bump_offset, align) {
+        .Some(off) => {
+            if testing_range_free(in a, off, size) {
+                if (off + size) > a.bump_offset {
+                    a.bump_offset = off + size
+                }
+                return Option.[usize].Some(off)
+            }
+        }
+        .None => {},
+    }
+    if testing_range_free(in a, 0usize, size) {
+        if size > a.bump_offset {
+            a.bump_offset = size
+        }
+        return Option.[usize].Some(0usize)
+    }
+    for i in 0usize..a.record_used {
+        let rec = a.records[i]
+        if rec.state == RECORD_LIVE {
+            let after = rec.offset + rec.size
+            match checked_align_up(after, align) {
+                .Some(cand) => {
+                    if testing_range_free(in a, cand, size) {
+                        if (cand + size) > a.bump_offset {
+                            a.bump_offset = cand + size
+                        }
+                        return Option.[usize].Some(cand)
+                    }
+                }
+                .None => {},
+            }
+        }
+    }
+    Option.[usize].None
+}
+
+fn testing_poison_range(inout a: TestingAllocator, off: usize, size: usize) {
+    for i in 0usize..size {
+        a.buf[off + i] = FREE_POISON_BYTE
+    }
+}
+
+fn testing_check_oom(inout a: TestingAllocator) -> bool {
+    let attempt = a.alloc_attempts
+    a.alloc_attempts = attempt + 1usize
+    match a.fail_at {
+        .Some(limit) => attempt >= limit,
+        .None => false,
+    }
+}
+
+fn testing_validate_live(inout a: TestingAllocator, block: AllocBlock) -> usize fails AllocError {
+    if block.size == 0usize {
+        a.invalid_free_count = a.invalid_free_count + 1usize
+        fail AllocError.InvalidSize
+    }
+    if !is_power_of_two(block.align) {
+        a.invalid_free_count = a.invalid_free_count + 1usize
+        fail AllocError.InvalidAlign
+    }
+    let idx = match testing_find_record(in a, block.ptr) {
+        .Some(i) => i,
+        .None => {
+            a.invalid_free_count = a.invalid_free_count + 1usize
+            fail AllocError.InvalidPointer
+        }
+    }
+    let rec = a.records[idx]
+    if rec.state == RECORD_FREED {
+        a.double_free_count = a.double_free_count + 1usize
+        a.invalid_free_count = a.invalid_free_count + 1usize
+        fail AllocError.DoubleFree
+    }
+    if rec.size != block.size {
+        a.invalid_free_count = a.invalid_free_count + 1usize
+        fail AllocError.SizeMismatch
+    }
+    if rec.align != block.align {
+        a.invalid_free_count = a.invalid_free_count + 1usize
+        fail AllocError.AlignMismatch
+    }
+    idx
+}
+
+fn testing_validate_live_ro(in a: TestingAllocator, block: AllocBlock) -> usize fails AllocError {
+    if block.size == 0usize {
+        fail AllocError.InvalidSize
+    }
+    if !is_power_of_two(block.align) {
+        fail AllocError.InvalidAlign
+    }
+    let idx = match testing_find_record(in a, block.ptr) {
+        .Some(i) => i,
+        .None => fail AllocError.InvalidPointer,
+    }
+    let rec = a.records[idx]
+    if rec.state == RECORD_FREED {
+        fail AllocError.InvalidPointer
+    }
+    if rec.size != block.size {
+        fail AllocError.SizeMismatch
+    }
+    if rec.align != block.align {
+        fail AllocError.AlignMismatch
+    }
+    idx
+}
+
+impl TestingAllocator {
+    // Creates a TestingAllocator with default capacity (64 KiB backing, 1024 tracking slots).
+    pub fn new() -> TestingAllocator needs Alloc {
+        TestingAllocator.with_capacity(DEFAULT_TEST_CAP, DEFAULT_TEST_RECORDS)
+    }
+
+    // Creates a TestingAllocator with explicit backing byte capacity and tracking record capacity.
+    pub fn with_capacity(byte_cap: usize, max_records: usize) -> TestingAllocator needs Alloc {
+        var buf = Vec.[u8].with_capacity(byte_cap)
+        if byte_cap > 0usize {
+            Vec.resize(inout buf, byte_cap, 0u8)
+        }
+        var recs = Vec.[AllocRecord].with_capacity(max_records)
+        if max_records > 0usize {
+            Vec.resize(inout recs, max_records, AllocRecord.{ ..zeroed })
+        }
+        TestingAllocator.{
+            buf: move buf,
+            buf_cap: byte_cap,
+            bump_offset: 0usize,
+            records: move recs,
+            record_cap: max_records,
+            record_used: 0usize,
+            recycle_cursor: 0usize,
+            alloc_attempts: 0usize,
+            fail_at: Option.[usize].None,
+            double_free_count: 0usize,
+            invalid_free_count: 0usize,
+            stats: AllocStats.zero(),
+        }
+    }
+
+    // Configures deterministic OOM injection to allow remaining more attempts and fail subsequent ones.
+    pub fn fail_after(inout a: TestingAllocator, remaining: usize) {
+        let limit = if remaining > (MAX_USIZE - a.alloc_attempts) {
+            MAX_USIZE
+        } else {
+            a.alloc_attempts + remaining
+        }
+        a.fail_at = Option.[usize].Some(limit)
+    }
+
+    // Configures deterministic OOM injection starting at 0-based allocation attempt index.
+    pub fn set_fail_at(inout a: TestingAllocator, attempt_index: usize) {
+        a.fail_at = Option.[usize].Some(attempt_index)
+    }
+
+    // Disables deterministic OOM injection.
+    pub fn clear_fail(inout a: TestingAllocator) {
+        a.fail_at = Option.[usize].None
+    }
+
+    // Returns true if any tracked allocations have not been freed.
+    pub fn has_leaks(in a: TestingAllocator) -> bool {
+        a.stats.live_allocs > 0usize
+    }
+
+    // Fails with AllocError.LeakedMemory if any tracked allocations remain live.
+    pub fn check_leaks(in a: TestingAllocator) fails AllocError {
+        if a.stats.live_allocs > 0usize {
+            fail AllocError.LeakedMemory
+        }
+    }
+
+    // Returns a snapshot of allocator statistics.
+    pub fn stats(in a: TestingAllocator) -> AllocStats {
+        a.stats
+    }
+
+    // Returns the number of detected double-free attempts.
+    pub fn double_free_count(in a: TestingAllocator) -> usize {
+        a.double_free_count
+    }
+
+    // Returns the total number of detected invalid free/realloc attempts (including double frees).
+    pub fn invalid_free_count(in a: TestingAllocator) -> usize {
+        a.invalid_free_count
+    }
+
+    // Returns the number of allocation/reallocation attempts counted for OOM injection.
+    pub fn alloc_attempts(in a: TestingAllocator) -> usize {
+        a.alloc_attempts
+    }
+
+    // Returns the number of currently live tracked allocations.
+    pub fn live_count(in a: TestingAllocator) -> usize {
+        a.stats.live_allocs
+    }
+
+    // Returns true when block matches a currently live tracked allocation.
+    pub fn is_live(in a: TestingAllocator, block: AllocBlock) -> bool {
+        let _ = (testing_validate_live_ro(in a, block) catch |_| {
+            return false
+        })
+        true
+    }
+
+    // Resets backing state, tracking records, OOM injection, and counters to a clean state.
+    pub fn reset(inout a: TestingAllocator) {
+        for i in 0usize..a.record_used {
+            a.records[i] = AllocRecord.{ ..zeroed }
+        }
+        a.bump_offset = 0usize
+        a.record_used = 0usize
+        a.recycle_cursor = 0usize
+        a.alloc_attempts = 0usize
+        a.fail_at = Option.[usize].None
+        a.double_free_count = 0usize
+        a.invalid_free_count = 0usize
+        a.stats = AllocStats.zero()
+    }
+}
+
+impl Allocator for TestingAllocator {
+    pub fn alloc(inout self: Self, size: usize, align: usize) -> AllocBlock fails AllocError {
+        if size == 0usize {
+            self.stats.failed_allocs = self.stats.failed_allocs + 1usize
+            fail AllocError.InvalidSize
+        }
+        if !is_power_of_two(align) {
+            self.stats.failed_allocs = self.stats.failed_allocs + 1usize
+            fail AllocError.InvalidAlign
+        }
+        if testing_check_oom(inout self) {
+            self.stats.failed_allocs = self.stats.failed_allocs + 1usize
+            fail AllocError.OutOfMemory
+        }
+        if align > TEST_BASE_ADDR {
+            self.stats.failed_allocs = self.stats.failed_allocs + 1usize
+            fail AllocError.OutOfMemory
+        }
+        if self.stats.live_allocs >= self.record_cap {
+            self.stats.failed_allocs = self.stats.failed_allocs + 1usize
+            fail AllocError.OutOfMemory
+        }
+        let off = match testing_find_space(inout self, size, align) {
+            .Some(o) => o,
+            .None => {
+                self.stats.failed_allocs = self.stats.failed_allocs + 1usize
+                fail AllocError.OutOfMemory
+            }
+        }
+        let ptr = TEST_BASE_ADDR + off
+        testing_clear_freed_ptr(inout self, ptr)
+        let rec_idx = match testing_acquire_record_slot(inout self) {
+            .Some(i) => i,
+            .None => {
+                self.stats.failed_allocs = self.stats.failed_allocs + 1usize
+                fail AllocError.OutOfMemory
+            }
+        }
+        self.records[rec_idx] = AllocRecord.{
+            ptr: ptr,
+            offset: off,
+            size: size,
+            align: align,
+            state: RECORD_LIVE,
+        }
+        record_stats_alloc(inout self.stats, size)
+        AllocBlock.{ ptr: ptr, size: size, align: align }
+    }
+
+    pub fn realloc(
+        inout self: Self,
+        block: AllocBlock,
+        new_size: usize,
+        new_align: usize,
+    ) -> AllocBlock fails AllocError {
+        if new_size == 0usize {
+            self.stats.failed_allocs = self.stats.failed_allocs + 1usize
+            fail AllocError.InvalidSize
+        }
+        if !is_power_of_two(new_align) {
+            self.stats.failed_allocs = self.stats.failed_allocs + 1usize
+            fail AllocError.InvalidAlign
+        }
+        let old_idx = testing_validate_live(inout self, block)?
+        if testing_check_oom(inout self) {
+            self.stats.failed_allocs = self.stats.failed_allocs + 1usize
+            fail AllocError.OutOfMemory
+        }
+        if new_align > TEST_BASE_ADDR {
+            self.stats.failed_allocs = self.stats.failed_allocs + 1usize
+            fail AllocError.OutOfMemory
+        }
+        let old_off = self.records[old_idx].offset
+        let new_off = match testing_find_space(inout self, new_size, new_align) {
+            .Some(o) => o,
+            .None => {
+                if (new_size <= block.size) and ((block.ptr & (new_align - 1usize)) == 0usize) {
+                    if new_size < block.size {
+                        testing_poison_range(inout self, old_off + new_size, block.size - new_size)
+                    }
+                    self.records[old_idx].size = new_size
+                    self.records[old_idx].align = new_align
+                    record_stats_realloc(inout self.stats, block.size, new_size)
+                    return AllocBlock.{ ptr: block.ptr, size: new_size, align: new_align }
+                }
+                self.stats.failed_allocs = self.stats.failed_allocs + 1usize
+                fail AllocError.OutOfMemory
+            }
+        }
+        let copy_len = if block.size < new_size { block.size } else { new_size }
+        copy_buf_overlap(inout self.buf, new_off, old_off, copy_len)
+        testing_poison_range(inout self, old_off, block.size)
+
+        let new_ptr = TEST_BASE_ADDR + new_off
+        testing_clear_freed_ptr(inout self, new_ptr)
+        match testing_acquire_record_slot(inout self) {
+            .Some(new_idx) => {
+                self.records[old_idx].state = RECORD_FREED
+                self.records[new_idx] = AllocRecord.{
+                    ptr: new_ptr,
+                    offset: new_off,
+                    size: new_size,
+                    align: new_align,
+                    state: RECORD_LIVE,
+                }
+            }
+            .None => {
+                self.records[old_idx] = AllocRecord.{
+                    ptr: new_ptr,
+                    offset: new_off,
+                    size: new_size,
+                    align: new_align,
+                    state: RECORD_LIVE,
+                }
+            }
+        }
+        record_stats_realloc(inout self.stats, block.size, new_size)
+        AllocBlock.{ ptr: new_ptr, size: new_size, align: new_align }
+    }
+
+    pub fn free(inout self: Self, block: AllocBlock) fails AllocError {
+        let idx = testing_validate_live(inout self, block)?
+        let off = self.records[idx].offset
+        let sz = self.records[idx].size
+        testing_poison_range(inout self, off, sz)
+        self.records[idx].state = RECORD_FREED
+        record_stats_free(inout self.stats, sz)
+    }
+
+    pub fn read_bytes(in self: Self, block: AllocBlock, offset: usize, inout dst: view mut [u8]) fails AllocError {
+        let idx = testing_validate_live_ro(in self, block)?
+        let n = Slice.len(dst)
+        if (offset > block.size) or (n > (block.size - offset)) {
+            fail AllocError.OutOfBounds
+        }
+        let start = self.records[idx].offset + offset
+        for i in 0usize..n {
+            dst[i] = self.buf[start + i]
+        }
+    }
+
+    pub fn write_bytes(inout self: Self, block: AllocBlock, offset: usize, src: view [u8]) fails AllocError {
+        let idx = testing_validate_live_ro(in self, block)?
+        let n = Slice.len(src)
+        if (offset > block.size) or (n > (block.size - offset)) {
+            fail AllocError.OutOfBounds
+        }
+        let start = self.records[idx].offset + offset
+        for i in 0usize..n {
+            self.buf[start + i] = src[i]
+        }
+    }
+}
+
+@flat
+struct TestBuf64 {
+    data: [u8; 64],
+}
+
+fn generic_exercise_allocator[A: Allocator](inout a: A) fails AllocError {
+    let b1 = A.alloc(inout a, 12usize, 8usize)?
+    assert(b1.ptr != 0usize)
+    assert(b1.size == 12usize)
+    assert(b1.align == 8usize)
+    assert((b1.ptr & 7usize) == 0usize)
+    A.write_bytes(inout a, b1, 0usize, "stria-alloc!")?
+
+    let b2 = A.realloc(inout a, b1, 32usize, 16usize)?
+    assert(b2.size == 32usize)
+    assert(b2.align == 16usize)
+    assert((b2.ptr & 15usize) == 0usize)
+    var out = TestBuf64.{ ..zeroed }
+    var out_s = Slice.sub(Slice.as_mut(inout out.data), 0usize, 12usize)
+    A.read_bytes(in a, b2, 0usize, inout out_s)?
+    assert(eq_bytes(Slice.sub(Slice.as_view(out.data), 0usize, 12usize), "stria-alloc!"))
+
+    // Verify alloc_zeroed zeroes all bytes and alloc_copy copies payload cleanly.
+    let z = alloc_zeroed.[A](inout a, 24usize, 16usize)?
+    assert((z.ptr & 15usize) == 0usize)
+    var zbuf = TestBuf64.{ ..zeroed }
+    var zs = Slice.sub(Slice.as_mut(inout zbuf.data), 0usize, 24usize)
+    fill_bytes(inout zs, 0xFFu8)
+    A.read_bytes(in a, z, 0usize, inout zs)?
+    for i in 0usize..24usize {
+        assert(zbuf.data[i] == 0u8)
+    }
+
+    let c = alloc_copy.[A](inout a, "copied-payload", 8usize)?
+    var cbuf = TestBuf64.{ ..zeroed }
+    var cs = Slice.sub(Slice.as_mut(inout cbuf.data), 0usize, 14usize)
+    A.read_bytes(in a, c, 0usize, inout cs)?
+    assert(eq_bytes(Slice.sub(Slice.as_view(cbuf.data), 0usize, 14usize), "copied-payload"))
+
+    A.free(inout a, c)?
+    A.free(inout a, z)?
+    A.free(inout a, b2)?
+}
+
 struct TestBuf8 {
     data: [u8; 8],
 }
@@ -68,6 +1093,21 @@ test "alignment helpers" {
     assert(align_up(1usize, 16usize) == 16usize)
     assert(align_up(64usize, 16usize) == 64usize)
     assert(align_up(65usize, 16usize) == 80usize)
+
+    // checked_align_up edge cases: 0, non-power-of-two, 1 << 63, and near MAX_USIZE.
+    match checked_align_up(16usize, 0usize) { .Some(_) => assert(false), .None => {} }
+    match checked_align_up(16usize, 3usize) { .Some(_) => assert(false), .None => {} }
+    let hi_align = 1usize << 63usize
+    match checked_align_up(0usize, hi_align) { .Some(v) => assert(v == 0usize), .None => assert(false) }
+    match checked_align_up(1usize, hi_align) { .Some(v) => assert(v == hi_align), .None => assert(false) }
+    match checked_align_up(hi_align + 1usize, hi_align) { .Some(_) => assert(false), .None => {} }
+    match checked_align_up(MAX_USIZE, 1usize) { .Some(v) => assert(v == MAX_USIZE), .None => assert(false) }
+    match checked_align_up(MAX_USIZE, 2usize) { .Some(_) => assert(false), .None => {} }
+    match checked_align_up(MAX_USIZE - 15usize, 16usize) {
+        .Some(v) => assert(v == (MAX_USIZE - 15usize)),
+        .None => assert(false),
+    }
+    match checked_align_up(MAX_USIZE - 14usize, 16usize) { .Some(_) => assert(false), .None => {} }
 }
 
 test "byte slice operations and c_strlen" {
@@ -96,4 +1136,485 @@ test "byte slice operations and c_strlen" {
 
     assert(c_strlen("hello") == 5usize)
     assert(c_strlen("") == 0usize)
+}
+
+test "fixed buffer allocator alignment lifo reuse oom and reset" {
+    var fba = FixedBufferAllocator.new(128usize)
+    assert(FixedBufferAllocator.capacity(in fba) == 128usize)
+    assert(FixedBufferAllocator.used_bytes(in fba) == 0usize)
+    assert(FixedBufferAllocator.remaining_bytes(in fba) == 128usize)
+
+    // Invalid size and non-power-of-two alignment fail cleanly.
+    var saw_bad_size = false
+    let _ = (FixedBufferAllocator.alloc(inout fba, 0usize, 8usize) catch |e| {
+        assert(e == AllocError.InvalidSize)
+        saw_bad_size = true
+        AllocBlock.empty()
+    })
+    assert(saw_bad_size)
+
+    var saw_bad_align = false
+    let _ = (FixedBufferAllocator.alloc(inout fba, 8usize, 6usize) catch |e| {
+        assert(e == AllocError.InvalidAlign)
+        saw_bad_align = true
+        AllocBlock.empty()
+    })
+    assert(saw_bad_align)
+
+    // Aligned allocations + LIFO free reclaims both payload and padding.
+    let b1 = FixedBufferAllocator.alloc(inout fba, 3usize, 1usize) catch |_| {
+        assert(false)
+        AllocBlock.empty()
+    }
+    assert(FixedBufferAllocator.used_bytes(in fba) == 3usize)
+    let b2 = FixedBufferAllocator.alloc(inout fba, 16usize, 16usize) catch |_| {
+        assert(false)
+        AllocBlock.empty()
+    }
+    assert((b2.ptr & 15usize) == 0usize)
+    assert(FixedBufferAllocator.used_bytes(in fba) == 32usize)
+    let _ = (FixedBufferAllocator.write_bytes(inout fba, b2, 0usize, "0123456789abcdef") catch |_| {
+        assert(false)
+    })
+
+    // LIFO in-place realloc grows last block without moving ptr.
+    let b2_grown = FixedBufferAllocator.realloc(inout fba, b2, 32usize, 16usize) catch |_| {
+        assert(false)
+        AllocBlock.empty()
+    }
+    assert(b2_grown.ptr == b2.ptr)
+    assert(FixedBufferAllocator.used_bytes(in fba) == 48usize)
+    var rbuf = TestBuf64.{ ..zeroed }
+    var rs = Slice.sub(Slice.as_mut(inout rbuf.data), 0usize, 16usize)
+    let _ = (FixedBufferAllocator.read_bytes(in fba, b2_grown, 0usize, inout rs) catch |_| {
+        assert(false)
+    })
+    assert(eq_bytes(Slice.sub(Slice.as_view(rbuf.data), 0usize, 16usize), "0123456789abcdef"))
+
+    // LIFO free on last block rewinds cursor back to b1's end (3 bytes).
+    let _ = (FixedBufferAllocator.free(inout fba, b2_grown) catch |_| {
+        assert(false)
+    })
+    assert(FixedBufferAllocator.used_bytes(in fba) == 3usize)
+    assert(FixedBufferAllocator.remaining_bytes(in fba) == 125usize)
+
+    // Exact capacity fill succeeds and 1 more byte fails with OutOfMemory.
+    let b3 = FixedBufferAllocator.alloc(inout fba, 125usize, 1usize) catch |_| {
+        assert(false)
+        AllocBlock.empty()
+    }
+    assert(b3.size == 125usize)
+    assert(FixedBufferAllocator.remaining_bytes(in fba) == 0usize)
+    var saw_oom = false
+    let _ = (FixedBufferAllocator.alloc(inout fba, 1usize, 1usize) catch |e| {
+        assert(e == AllocError.OutOfMemory)
+        saw_oom = true
+        AllocBlock.empty()
+    })
+    assert(saw_oom)
+
+    // Non-last realloc falls back to bump (after reset) and preserves bytes.
+    FixedBufferAllocator.reset(inout fba)
+    assert(FixedBufferAllocator.used_bytes(in fba) == 0usize)
+    assert(FixedBufferAllocator.remaining_bytes(in fba) == 128usize)
+    let first = FixedBufferAllocator.alloc(inout fba, 8usize, 8usize) catch |_| {
+        assert(false)
+        AllocBlock.empty()
+    }
+    let _ = (FixedBufferAllocator.write_bytes(inout fba, first, 0usize, "abcdefgh") catch |_| {
+        assert(false)
+    })
+    let second = FixedBufferAllocator.alloc(inout fba, 8usize, 8usize) catch |_| {
+        assert(false)
+        AllocBlock.empty()
+    }
+    assert(second.ptr > first.ptr)
+    let first_grown = FixedBufferAllocator.realloc(inout fba, first, 24usize, 16usize) catch |_| {
+        assert(false)
+        AllocBlock.empty()
+    }
+    assert(first_grown.ptr != first.ptr)
+    assert((first_grown.ptr & 15usize) == 0usize)
+    var fbuf = TestBuf64.{ ..zeroed }
+    var fs = Slice.sub(Slice.as_mut(inout fbuf.data), 0usize, 8usize)
+    let _ = (FixedBufferAllocator.read_bytes(in fba, first_grown, 0usize, inout fs) catch |_| {
+        assert(false)
+    })
+    assert(eq_bytes(Slice.sub(Slice.as_view(fbuf.data), 0usize, 8usize), "abcdefgh"))
+
+    // Caller-provided backing buffer via from_vec / into_vec.
+    var backing = Vec.[u8].new()
+    Vec.resize(inout backing, 64usize, 0u8)
+    var fba2 = FixedBufferAllocator.from_vec(move backing)
+    assert(FixedBufferAllocator.capacity(in fba2) == 64usize)
+    let blk = FixedBufferAllocator.alloc(inout fba2, 64usize, 64usize) catch |_| {
+        assert(false)
+        AllocBlock.empty()
+    }
+    assert((blk.ptr & 63usize) == 0usize)
+    let returned_buf = FixedBufferAllocator.into_vec(move fba2)
+    assert(Vec.len(returned_buf) == 64usize)
+
+    // LIFO realloc with new_align > old_align relocates from last_prev_offset and preserves bytes.
+    FixedBufferAllocator.reset(inout fba)
+    let p1 = FixedBufferAllocator.alloc(inout fba, 3usize, 1usize) catch |_| {
+        assert(false)
+        AllocBlock.empty()
+    }
+    assert(p1.size == 3usize)
+    let p2 = FixedBufferAllocator.alloc(inout fba, 12usize, 1usize) catch |_| {
+        assert(false)
+        AllocBlock.empty()
+    }
+    let _ = (FixedBufferAllocator.write_bytes(inout fba, p2, 0usize, "align-reloc!") catch |_| {
+        assert(false)
+    })
+    let p2_aligned = FixedBufferAllocator.realloc(inout fba, p2, 24usize, 16usize) catch |_| {
+        assert(false)
+        AllocBlock.empty()
+    }
+    assert((p2_aligned.ptr & 15usize) == 0usize)
+    assert(FixedBufferAllocator.used_bytes(in fba) == 40usize)
+    var abuf = TestBuf64.{ ..zeroed }
+    var as_s = Slice.sub(Slice.as_mut(inout abuf.data), 0usize, 12usize)
+    let _ = (FixedBufferAllocator.read_bytes(in fba, p2_aligned, 0usize, inout as_s) catch |_| {
+        assert(false)
+    })
+    assert(eq_bytes(Slice.sub(Slice.as_view(abuf.data), 0usize, 12usize), "align-reloc!"))
+
+    // Alignment larger than FIXED_BASE_ADDR fails cleanly with OutOfMemory.
+    var saw_huge_align = false
+    let _ = (FixedBufferAllocator.alloc(inout fba, 8usize, 1usize << 30usize) catch |e| {
+        assert(e == AllocError.OutOfMemory)
+        saw_huge_align = true
+        AllocBlock.empty()
+    })
+    assert(saw_huge_align)
+}
+
+test "testing allocator tracks stats leaks double frees size mismatches and oom injection" {
+    var ta = TestingAllocator.new()
+    assert(!TestingAllocator.has_leaks(in ta))
+    let _ = (TestingAllocator.check_leaks(in ta) catch |_| {
+        assert(false)
+    })
+
+    let a = TestingAllocator.alloc(inout ta, 24usize, 8usize) catch |_| {
+        assert(false)
+        AllocBlock.empty()
+    }
+    let b = TestingAllocator.alloc(inout ta, 40usize, 16usize) catch |_| {
+        assert(false)
+        AllocBlock.empty()
+    }
+    assert((b.ptr & 15usize) == 0usize)
+    assert(TestingAllocator.has_leaks(in ta))
+    var leak_caught = false
+    let _ = (TestingAllocator.check_leaks(in ta) catch |e| {
+        assert(e == AllocError.LeakedMemory)
+        leak_caught = true
+    })
+    assert(leak_caught)
+
+    let st1 = TestingAllocator.stats(in ta)
+    assert(st1.alloc_count == 2usize)
+    assert(st1.live_allocs == 2usize)
+    assert(st1.live_bytes == 64usize)
+    assert(st1.peak_bytes == 64usize)
+
+    // Size mismatch and align mismatch on free are caught without freeing the live block.
+    var bad_sz = false
+    let _ = (TestingAllocator.free(inout ta, AllocBlock.{ ptr: a.ptr, size: 16usize, align: a.align }) catch |e| {
+        assert(e == AllocError.SizeMismatch)
+        bad_sz = true
+    })
+    assert(bad_sz)
+
+    var bad_al = false
+    let _ = (TestingAllocator.free(inout ta, AllocBlock.{ ptr: a.ptr, size: a.size, align: 16usize }) catch |e| {
+        assert(e == AllocError.AlignMismatch)
+        bad_al = true
+    })
+    assert(bad_al)
+
+    // Invalid pointer rejected cleanly.
+    var bad_ptr = false
+    let _ = (TestingAllocator.free(inout ta, AllocBlock.{ ptr: 0x2000_9990usize, size: 16usize, align: 8usize }) catch |e| {
+        assert(e == AllocError.InvalidPointer)
+        bad_ptr = true
+    })
+    assert(bad_ptr)
+
+    // Valid free + double-free detection.
+    let _ = (TestingAllocator.free(inout ta, a) catch |_| {
+        assert(false)
+    })
+    assert(!TestingAllocator.is_live(in ta, a))
+    var dbl_free = false
+    let _ = (TestingAllocator.free(inout ta, a) catch |e| {
+        assert(e == AllocError.DoubleFree)
+        dbl_free = true
+    })
+    assert(dbl_free)
+    assert(TestingAllocator.double_free_count(in ta) == 1usize)
+
+    // Realloc updates live_bytes and peak_bytes and preserves bytes.
+    let _ = (TestingAllocator.write_bytes(inout ta, b, 0usize, "testing-realloc") catch |_| {
+        assert(false)
+    })
+    let b2 = TestingAllocator.realloc(inout ta, b, 96usize, 32usize) catch |_| {
+        assert(false)
+        AllocBlock.empty()
+    }
+    assert((b2.ptr & 31usize) == 0usize)
+    var rbuf = TestBuf64.{ ..zeroed }
+    var rs = Slice.sub(Slice.as_mut(inout rbuf.data), 0usize, 15usize)
+    let _ = (TestingAllocator.read_bytes(in ta, b2, 0usize, inout rs) catch |_| {
+        assert(false)
+    })
+    assert(eq_bytes(Slice.sub(Slice.as_view(rbuf.data), 0usize, 15usize), "testing-realloc"))
+    let st2 = TestingAllocator.stats(in ta)
+    assert(st2.realloc_count == 1usize)
+    assert(st2.live_allocs == 1usize)
+    assert(st2.live_bytes == 96usize)
+    assert(st2.peak_bytes == 96usize)
+
+    let _ = (TestingAllocator.free(inout ta, b2) catch |_| {
+        assert(false)
+    })
+    assert(!TestingAllocator.has_leaks(in ta))
+    let _ = (TestingAllocator.check_leaks(in ta) catch |_| {
+        assert(false)
+    })
+
+    // Deterministic OOM injection with fail_after(2) and clear_fail.
+    TestingAllocator.fail_after(inout ta, 2usize)
+    let o1 = TestingAllocator.alloc(inout ta, 16usize, 8usize) catch |_| {
+        assert(false)
+        AllocBlock.empty()
+    }
+    let o2 = TestingAllocator.alloc(inout ta, 16usize, 8usize) catch |_| {
+        assert(false)
+        AllocBlock.empty()
+    }
+    var oom3 = false
+    let _ = (TestingAllocator.alloc(inout ta, 16usize, 8usize) catch |e| {
+        assert(e == AllocError.OutOfMemory)
+        oom3 = true
+        AllocBlock.empty()
+    })
+    assert(oom3)
+    TestingAllocator.clear_fail(inout ta)
+    let o4 = TestingAllocator.alloc(inout ta, 16usize, 8usize) catch |_| {
+        assert(false)
+        AllocBlock.empty()
+    }
+    let _ = (TestingAllocator.free(inout ta, o1) catch |_| { assert(false) })
+    let _ = (TestingAllocator.free(inout ta, o2) catch |_| { assert(false) })
+    let _ = (TestingAllocator.free(inout ta, o4) catch |_| { assert(false) })
+    let _ = (TestingAllocator.check_leaks(in ta) catch |_| { assert(false) })
+}
+
+test "generic Allocator trait works across FixedBufferAllocator and TestingAllocator" {
+    var fba = FixedBufferAllocator.new(512usize)
+    let _ = (generic_exercise_allocator.[FixedBufferAllocator](inout fba) catch |_| {
+        assert(false)
+    })
+
+    var ta = TestingAllocator.new()
+    let _ = (generic_exercise_allocator.[TestingAllocator](inout ta) catch |_| {
+        assert(false)
+    })
+    let _ = (TestingAllocator.check_leaks(in ta) catch |_| {
+        assert(false)
+    })
+}
+
+test "testing allocator prevents overlap after gap reuse shrinks in place preserves tombstones and guards edge cases" {
+    // Regression 1: gap reclamation updates bump_offset so subsequent allocations never overlap.
+    var ta1 = TestingAllocator.with_capacity(64usize, 8usize)
+    let first48 = TestingAllocator.alloc(inout ta1, 48usize, 8usize) catch |_| {
+        assert(false)
+        AllocBlock.empty()
+    }
+    let _ = (TestingAllocator.write_bytes(inout ta1, first48, 0usize, "first-48-bytes!!") catch |_| {
+        assert(false)
+    })
+    let _ = (TestingAllocator.free(inout ta1, first48) catch |_| {
+        assert(false)
+    })
+    // Freed bytes are poisoned with FREE_POISON_BYTE (0xAA).
+    for i in 0usize..48usize {
+        assert(ta1.buf[i] == FREE_POISON_BYTE)
+    }
+
+    let full64 = TestingAllocator.alloc(inout ta1, 64usize, 8usize) catch |_| {
+        assert(false)
+        AllocBlock.empty()
+    }
+    let _ = (TestingAllocator.write_bytes(inout ta1, full64, 0usize, "0123456789abcdef") catch |_| {
+        assert(false)
+    })
+    // Buffer is 100% live, so a 16-byte allocation must fail with OutOfMemory and never overlap.
+    var overlap_oom = false
+    let _ = (TestingAllocator.alloc(inout ta1, 16usize, 8usize) catch |e| {
+        assert(e == AllocError.OutOfMemory)
+        overlap_oom = true
+        AllocBlock.empty()
+    })
+    assert(overlap_oom)
+
+    // Regression 2: in-place shrink works even when buffer is >50% full and poisons freed tail.
+    let shrunk32 = TestingAllocator.realloc(inout ta1, full64, 32usize, 8usize) catch |_| {
+        assert(false)
+        AllocBlock.empty()
+    }
+    assert(shrunk32.ptr == full64.ptr)
+    assert(shrunk32.size == 32usize)
+    for i in 32usize..64usize {
+        assert(ta1.buf[i] == FREE_POISON_BYTE)
+    }
+    var rbuf = TestBuf64.{ ..zeroed }
+    var rs = Slice.sub(Slice.as_mut(inout rbuf.data), 0usize, 16usize)
+    let _ = (TestingAllocator.read_bytes(in ta1, shrunk32, 0usize, inout rs) catch |_| {
+        assert(false)
+    })
+    assert(eq_bytes(Slice.sub(Slice.as_view(rbuf.data), 0usize, 16usize), "0123456789abcdef"))
+
+    // Reclaimed tail [32..64) can be allocated without overlapping shrunk32 [0..32).
+    let tail32 = TestingAllocator.alloc(inout ta1, 32usize, 8usize) catch |_| {
+        assert(false)
+        AllocBlock.empty()
+    }
+    assert(tail32.ptr == (shrunk32.ptr + 32usize))
+    let _ = (TestingAllocator.free(inout ta1, shrunk32) catch |_| { assert(false) })
+    let _ = (TestingAllocator.free(inout ta1, tail32) catch |_| { assert(false) })
+
+    // Reallocating a full 64-byte block down to 16 bytes (align 1) shrinks in place and frees [16..64).
+    let full64_b = TestingAllocator.alloc(inout ta1, 64usize, 8usize) catch |_| {
+        assert(false)
+        AllocBlock.empty()
+    }
+    let shrunk16 = TestingAllocator.realloc(inout ta1, full64_b, 16usize, 1usize) catch |_| {
+        assert(false)
+        AllocBlock.empty()
+    }
+    assert(shrunk16.ptr == full64_b.ptr)
+    assert(shrunk16.size == 16usize)
+    let tail48 = TestingAllocator.alloc(inout ta1, 48usize, 8usize) catch |_| {
+        assert(false)
+        AllocBlock.empty()
+    }
+    assert(tail48.ptr == (shrunk16.ptr + 16usize))
+    let _ = (TestingAllocator.free(inout ta1, shrunk16) catch |_| { assert(false) })
+    let _ = (TestingAllocator.free(inout ta1, tail48) catch |_| { assert(false) })
+    let _ = (TestingAllocator.check_leaks(in ta1) catch |_| { assert(false) })
+
+    // Regression 3: reusing a freed address clears its own tombstone before acquiring a slot,
+    // preserving unrelated pointers' DoubleFree tombstones.
+    var ta2 = TestingAllocator.with_capacity(32usize, 3usize)
+    let p0 = TestingAllocator.alloc(inout ta2, 8usize, 8usize) catch |_| {
+        assert(false)
+        AllocBlock.empty()
+    }
+    let p1 = TestingAllocator.alloc(inout ta2, 8usize, 8usize) catch |_| {
+        assert(false)
+        AllocBlock.empty()
+    }
+    let p2 = TestingAllocator.alloc(inout ta2, 16usize, 8usize) catch |_| {
+        assert(false)
+        AllocBlock.empty()
+    }
+    // Free slot 0 (off 0..8) and slot 2 (off 16..32) while keeping slot 1 (off 8..16) live.
+    let _ = (TestingAllocator.free(inout ta2, p0) catch |_| { assert(false) })
+    let _ = (TestingAllocator.free(inout ta2, p2) catch |_| { assert(false) })
+    // A 16-byte allocation can only fit at off 16 (p2.ptr, slot 2). It must claim slot 2
+    // instead of evicting slot 0 (p0's tombstone).
+    let p3 = TestingAllocator.alloc(inout ta2, 16usize, 8usize) catch |_| {
+        assert(false)
+        AllocBlock.empty()
+    }
+    assert(p3.ptr == p2.ptr)
+    var saw_p0_dbl = false
+    let _ = (TestingAllocator.free(inout ta2, p0) catch |e| {
+        assert(e == AllocError.DoubleFree)
+        saw_p0_dbl = true
+    })
+    assert(saw_p0_dbl)
+    // Reading or writing a freed block returns InvalidPointer (not DoubleFree).
+    var uaf_read = false
+    var one_s = Slice.sub(Slice.as_mut(inout rbuf.data), 0usize, 1usize)
+    let _ = (TestingAllocator.read_bytes(in ta2, p0, 0usize, inout one_s) catch |e| {
+        assert(e == AllocError.InvalidPointer)
+        uaf_read = true
+    })
+    assert(uaf_read)
+    var uaf_write = false
+    let _ = (TestingAllocator.write_bytes(inout ta2, p0, 0usize, "x") catch |e| {
+        assert(e == AllocError.InvalidPointer)
+        uaf_write = true
+    })
+    assert(uaf_write)
+
+    // Out-of-bounds read/write with offset = MAX_USIZE fails cleanly without overflow trap.
+    var oob_read = false
+    var one_s2 = Slice.sub(Slice.as_mut(inout rbuf.data), 0usize, 1usize)
+    let _ = (TestingAllocator.read_bytes(in ta2, p3, MAX_USIZE, inout one_s2) catch |e| {
+        assert(e == AllocError.OutOfBounds)
+        oob_read = true
+    })
+    assert(oob_read)
+    var oob_write = false
+    let _ = (TestingAllocator.write_bytes(inout ta2, p3, MAX_USIZE, "x") catch |e| {
+        assert(e == AllocError.OutOfBounds)
+        oob_write = true
+    })
+    assert(oob_write)
+    let _ = (TestingAllocator.free(inout ta2, p1) catch |_| { assert(false) })
+    let _ = (TestingAllocator.free(inout ta2, p3) catch |_| { assert(false) })
+    let _ = (TestingAllocator.check_leaks(in ta2) catch |_| { assert(false) })
+
+    // fail_after(0), set_fail_at(0), and OOM during realloc leave original block live and intact.
+    var ta3 = TestingAllocator.new()
+    TestingAllocator.set_fail_at(inout ta3, 0usize)
+    var fail_at_zero = false
+    let _ = (TestingAllocator.alloc(inout ta3, 16usize, 8usize) catch |e| {
+        assert(e == AllocError.OutOfMemory)
+        fail_at_zero = true
+        AllocBlock.empty()
+    })
+    assert(fail_at_zero)
+    TestingAllocator.clear_fail(inout ta3)
+
+    let live_blk = TestingAllocator.alloc(inout ta3, 16usize, 8usize) catch |_| {
+        assert(false)
+        AllocBlock.empty()
+    }
+    let _ = (TestingAllocator.write_bytes(inout ta3, live_blk, 0usize, "stays-intact!!!!") catch |_| {
+        assert(false)
+    })
+    TestingAllocator.fail_after(inout ta3, 0usize)
+    var fail_after_zero = false
+    let _ = (TestingAllocator.alloc(inout ta3, 16usize, 8usize) catch |e| {
+        assert(e == AllocError.OutOfMemory)
+        fail_after_zero = true
+        AllocBlock.empty()
+    })
+    assert(fail_after_zero)
+
+    var realloc_oom = false
+    let _ = (TestingAllocator.realloc(inout ta3, live_blk, 64usize, 16usize) catch |e| {
+        assert(e == AllocError.OutOfMemory)
+        realloc_oom = true
+        AllocBlock.empty()
+    })
+    assert(realloc_oom)
+    assert(TestingAllocator.is_live(in ta3, live_blk))
+    var intact_s = Slice.sub(Slice.as_mut(inout rbuf.data), 0usize, 16usize)
+    let _ = (TestingAllocator.read_bytes(in ta3, live_blk, 0usize, inout intact_s) catch |_| {
+        assert(false)
+    })
+    assert(eq_bytes(Slice.sub(Slice.as_view(rbuf.data), 0usize, 16usize), "stays-intact!!!!"))
+    let _ = (TestingAllocator.free(inout ta3, live_blk) catch |_| { assert(false) })
+    let _ = (TestingAllocator.check_leaks(in ta3) catch |_| { assert(false) })
 }
