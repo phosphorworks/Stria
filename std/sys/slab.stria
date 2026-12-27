@@ -1,0 +1,1379 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+module std/sys/slab
+
+// Targets Linux x86-64 via std/os/linux and std/sys/mmap.
+// Provides zero-libc, mmap-backed PageArena and size-class SlabAllocator.
+
+import std/os/linux as linux
+import std/sys/mmap as mmap
+
+pub const PAGE_SIZE: usize = mmap.PAGE_SIZE
+pub const SLAB_PAGE_SIZE: usize = 4096usize
+pub const NUM_SIZE_CLASSES: usize = 8usize
+pub const MAX_SLAB_ALLOC_SIZE: usize = 2048usize
+pub const HOT_SLABS_PER_CLASS: usize = 1usize
+
+const PAGE_MASK: usize = 4095usize
+const MAX_USIZE: usize = 0xFFFF_FFFF_FFFF_FFFFusize
+const NO_SLAB: u32 = 0xFFFF_FFFFu32
+const NO_SLOT: u16 = 0xFFFFu16
+
+// Descriptor table layout in desc_map (64 bytes per slab descriptor):
+//   +0  u64 addr         (page base address, 0 when descriptor is free)
+//   +8  u32 meta         (bits 0..7: cls, bits 8..15: flags, bits 16..31: live_count)
+//   +12 u32 cursor       (bits 0..15: bump_idx, bits 16..31: free_head)
+//   +16 u32 prev_avail   (also next_free_desc when descriptor is on free_desc_head)
+//   +20 u32 next_avail
+//   +24 u32 prev_all
+//   +28 u32 next_all
+//   +32 u64 alloc_bits[0..3] (256-bit occupancy bitmap for slots 0..255)
+const DESC_STRIDE: usize = 64usize
+const DESC_ADDR_OFF: usize = 0usize
+const DESC_META_OFF: usize = 8usize
+const DESC_CURSOR_OFF: usize = 12usize
+const DESC_PREV_AVAIL_OFF: usize = 16usize
+const DESC_NEXT_AVAIL_OFF: usize = 20usize
+const DESC_PREV_ALL_OFF: usize = 24usize
+const DESC_NEXT_ALL_OFF: usize = 28usize
+const DESC_BITS_OFF: usize = 32usize
+const DESC_NEXT_FREE_OFF: usize = 16usize
+
+const FLAG_ACTIVE: u32 = 1u32
+const FLAG_TRIMMED: u32 = 2u32
+const FLAG_IN_AVAIL: u32 = 4u32
+
+// Open-addressed hash table layout in hash_map (16 bytes per bucket):
+//   +0  u64 key_addr     (0 = empty, 1 = tombstone, else 4 KiB-aligned slab address)
+//   +8  u32 slab_idx
+//   +12 u32 pad
+const HASH_STRIDE: usize = 16usize
+const HASH_EMPTY: u64 = 0u64
+const HASH_TOMBSTONE: u64 = 1u64
+const INIT_DESC_CAP: u32 = 64u32
+const INIT_HASH_CAP: u32 = 256u32
+
+// Returns the slot size in bytes for class index cls (0..7 => 16..2048), or 0 if out of range.
+pub fn class_size(cls: usize) -> usize {
+    if cls >= NUM_SIZE_CLASSES {
+        return 0usize
+    }
+    16usize << cls
+}
+
+// Maps an allocation size in bytes (1..2048) to its size class index (0..7).
+pub fn size_to_class(size: usize) -> Option[usize] {
+    if (size == 0usize) or (size > MAX_SLAB_ALLOC_SIZE) {
+        return Option.[usize].None
+    }
+    if size <= 16usize {
+        return Option.[usize].Some(0usize)
+    }
+    if size <= 32usize {
+        return Option.[usize].Some(1usize)
+    }
+    if size <= 64usize {
+        return Option.[usize].Some(2usize)
+    }
+    if size <= 128usize {
+        return Option.[usize].Some(3usize)
+    }
+    if size <= 256usize {
+        return Option.[usize].Some(4usize)
+    }
+    if size <= 512usize {
+        return Option.[usize].Some(5usize)
+    }
+    if size <= 1024usize {
+        return Option.[usize].Some(6usize)
+    }
+    Option.[usize].Some(7usize)
+}
+
+fn slots_per_class(cls: usize) -> u16 {
+    u16.trunc(SLAB_PAGE_SIZE / class_size(cls))
+}
+
+fn is_pow2(n: usize) -> bool {
+    (n > 0usize) and ((n & (n - 1usize)) == 0usize)
+}
+
+// Zero-libc, mmap-backed bump arena with MADV_DONTNEED tail trimming.
+@flat
+pub struct PageArena {
+    mapping: mmap.Mapping,
+    offset: usize,
+}
+
+impl PageArena {
+    // Returns an inactive empty PageArena handle.
+    pub fn empty() -> PageArena {
+        PageArena.{ mapping: mmap.Mapping.empty(), offset: 0usize }
+    }
+
+    // Reserves at least reserve_bytes (rounded up to 4096-byte pages) of anonymous private memory.
+    pub fn new(reserve_bytes: usize) -> PageArena fails i32 {
+        if reserve_bytes == 0usize {
+            fail linux.EINVAL
+        }
+        if reserve_bytes > (MAX_USIZE - PAGE_MASK) {
+            fail linux.ENOMEM
+        }
+        let aligned_cap = (reserve_bytes + PAGE_MASK) & ~PAGE_MASK
+        let m = mmap.Mapping.map_anonymous(aligned_cap, mmap.PROT_READ | mmap.PROT_WRITE)?
+        PageArena.{ mapping: m, offset: 0usize }
+    }
+
+    // Bumps the arena by size bytes aligned to power-of-two align and returns the virtual address.
+    pub fn alloc(inout a: PageArena, size: usize, align: usize) -> usize fails i32 {
+        if (a.mapping.addr == 0u64) or (a.mapping.len == 0usize) or (a.offset > a.mapping.len) or (size == 0usize) {
+            fail linux.EINVAL
+        }
+        if !is_pow2(align) {
+            fail linux.EINVAL
+        }
+        let base = usize.trunc(a.mapping.addr)
+        if a.offset > (MAX_USIZE - base) {
+            fail linux.ENOMEM
+        }
+        let cur_addr = base + a.offset
+        let mask = align - 1usize
+        if cur_addr > (MAX_USIZE - mask) {
+            fail linux.ENOMEM
+        }
+        let aligned_addr = (cur_addr + mask) & ~mask
+        let aligned_off = aligned_addr - base
+        if (aligned_off > a.mapping.len) or (size > (a.mapping.len - aligned_off)) {
+            fail linux.ENOMEM
+        }
+        a.offset = aligned_off + size
+        aligned_addr
+    }
+
+    // Returns the base virtual address of the arena mapping, or 0 when destroyed.
+    pub fn base(in a: PageArena) -> usize {
+        usize.trunc(a.mapping.addr)
+    }
+
+    // Returns the number of bytes currently allocated from the arena.
+    pub fn used(in a: PageArena) -> usize {
+        a.offset
+    }
+
+    // Returns the total reserved byte capacity of the arena.
+    pub fn capacity(in a: PageArena) -> usize {
+        a.mapping.len
+    }
+
+    // Resets the bump cursor to 0 while keeping resident pages hot.
+    pub fn reset(inout a: PageArena) {
+        a.offset = 0usize
+    }
+
+    // Resets the bump cursor to 0 and releases pages beyond keep_hot_bytes via MADV_DONTNEED.
+    pub fn reset_and_trim(inout a: PageArena, keep_hot_bytes: usize) -> i64 {
+        a.offset = 0usize
+        mmap.Mapping.trim_tail(in a.mapping, keep_hot_bytes)
+    }
+
+    // Releases untouched tail pages beyond the current bump offset via MADV_DONTNEED.
+    pub fn trim_unused(in a: PageArena) -> i64 {
+        mmap.Mapping.trim_tail(in a.mapping, a.offset)
+    }
+
+    // Writes one byte at ptr if it lies inside the arena mapping.
+    pub fn write_byte(inout a: PageArena, ptr: usize, val: u8) -> bool {
+        if a.mapping.addr == 0u64 {
+            return false
+        }
+        let base = usize.trunc(a.mapping.addr)
+        if ptr < base {
+            return false
+        }
+        let off = ptr - base
+        if off >= a.mapping.len {
+            return false
+        }
+        mmap.Mapping.write_byte(inout a.mapping, off, val)
+        true
+    }
+
+    // Reads one byte at ptr if it lies inside the arena mapping.
+    pub fn read_byte(in a: PageArena, ptr: usize) -> Option[u8] {
+        if a.mapping.addr == 0u64 {
+            return Option.[u8].None
+        }
+        let base = usize.trunc(a.mapping.addr)
+        if ptr < base {
+            return Option.[u8].None
+        }
+        let off = ptr - base
+        if off >= a.mapping.len {
+            return Option.[u8].None
+        }
+        Option.[u8].Some(mmap.Mapping.read_byte(in a.mapping, off))
+    }
+
+    // Writes a little-endian u64 at ptr if [ptr, ptr + 8) lies inside the arena mapping.
+    pub fn write_u64(inout a: PageArena, ptr: usize, val: u64) -> bool {
+        if a.mapping.addr == 0u64 {
+            return false
+        }
+        let base = usize.trunc(a.mapping.addr)
+        if ptr < base {
+            return false
+        }
+        let off = ptr - base
+        if (off > a.mapping.len) or (8usize > (a.mapping.len - off)) {
+            return false
+        }
+        mmap.Mapping.write_u64(inout a.mapping, off, val)
+        true
+    }
+
+    // Reads a little-endian u64 at ptr if [ptr, ptr + 8) lies inside the arena mapping.
+    pub fn read_u64(in a: PageArena, ptr: usize) -> Option[u64] {
+        if a.mapping.addr == 0u64 {
+            return Option.[u64].None
+        }
+        let base = usize.trunc(a.mapping.addr)
+        if ptr < base {
+            return Option.[u64].None
+        }
+        let off = ptr - base
+        if (off > a.mapping.len) or (8usize > (a.mapping.len - off)) {
+            return Option.[u64].None
+        }
+        Option.[u64].Some(mmap.Mapping.read_u64(in a.mapping, off))
+    }
+
+    // Copies src into the arena at ptr if [ptr, ptr + len(src)) lies inside the arena mapping.
+    pub fn write_bytes(inout a: PageArena, ptr: usize, src: view [u8]) -> bool {
+        if a.mapping.addr == 0u64 {
+            return false
+        }
+        let base = usize.trunc(a.mapping.addr)
+        if ptr < base {
+            return false
+        }
+        let off = ptr - base
+        let n = Slice.len(src)
+        if (off > a.mapping.len) or (n > (a.mapping.len - off)) {
+            return false
+        }
+        mmap.Mapping.copy_in(inout a.mapping, off, src)
+        true
+    }
+
+    // Copies bytes from the arena at ptr into dst if [ptr, ptr + len(dst)) lies inside the mapping.
+    pub fn read_bytes(in a: PageArena, ptr: usize, inout dst: view mut [u8]) -> bool {
+        if a.mapping.addr == 0u64 {
+            return false
+        }
+        let base = usize.trunc(a.mapping.addr)
+        if ptr < base {
+            return false
+        }
+        let off = ptr - base
+        let n = Slice.len(dst)
+        if (off > a.mapping.len) or (n > (a.mapping.len - off)) {
+            return false
+        }
+        mmap.Mapping.copy_out(in a.mapping, off, inout dst)
+        true
+    }
+
+    // Unmaps the arena backing region and resets offset and capacity to 0.
+    pub fn destroy(inout a: PageArena) -> i32 {
+        a.offset = 0usize
+        mmap.Mapping.unmap(inout a.mapping)
+    }
+}
+
+// Descriptor and hash-table internal helpers for SlabAllocator.
+fn desc_base(idx: u32) -> usize {
+    usize.from(idx) * DESC_STRIDE
+}
+
+fn desc_read_u32(in dm: mmap.Mapping, idx: u32, field_off: usize) -> u32 {
+    mmap.Mapping.read_u32(in dm, desc_base(idx) + field_off)
+}
+
+fn desc_write_u32(inout dm: mmap.Mapping, idx: u32, field_off: usize, val: u32) {
+    mmap.Mapping.write_u32(inout dm, desc_base(idx) + field_off, val)
+}
+
+fn desc_read_u64(in dm: mmap.Mapping, idx: u32, field_off: usize) -> u64 {
+    mmap.Mapping.read_u64(in dm, desc_base(idx) + field_off)
+}
+
+fn desc_write_u64(inout dm: mmap.Mapping, idx: u32, field_off: usize, val: u64) {
+    mmap.Mapping.write_u64(inout dm, desc_base(idx) + field_off, val)
+}
+
+fn pack_meta(cls: usize, flags: u32, live_count: u16) -> u32 {
+    (u32.trunc(cls) & 0xFFu32) | ((flags & 0xFFu32) << 8u32) | (u32.from(live_count) << 16u32)
+}
+
+fn meta_cls(meta: u32) -> usize {
+    usize.from(meta & 0xFFu32)
+}
+
+fn meta_flags(meta: u32) -> u32 {
+    (meta >> 8u32) & 0xFFu32
+}
+
+fn meta_live(meta: u32) -> u16 {
+    u16.trunc((meta >> 16u32) & 0xFFFFu32)
+}
+
+fn pack_cursor(bump_idx: u16, free_head: u16) -> u32 {
+    u32.from(bump_idx) | (u32.from(free_head) << 16u32)
+}
+
+fn cursor_bump(cur: u32) -> u16 {
+    u16.trunc(cur & 0xFFFFu32)
+}
+
+fn cursor_free_head(cur: u32) -> u16 {
+    u16.trunc((cur >> 16u32) & 0xFFFFu32)
+}
+
+fn slab_mapping_from_addr(addr: u64) -> mmap.Mapping {
+    mmap.Mapping.{ addr: addr, len: SLAB_PAGE_SIZE, prot: mmap.PROT_READ | mmap.PROT_WRITE }
+}
+
+fn hash_page_addr(page_addr: u64) -> u64 {
+    let k = page_addr >> 12u64
+    let h1 = (k ^ (k >> 30u64)) *% 0xBF58_476D_1CE4_E5B9u64
+    let h2 = (h1 ^ (h1 >> 27u64)) *% 0x94D0_49BB_1331_11EBu64
+    h2 ^ (h2 >> 31u64)
+}
+
+fn hash_entry_off(slot: u32) -> usize {
+    usize.from(slot) * HASH_STRIDE
+}
+
+fn hash_lookup(in hm: mmap.Mapping, table_cap: u32, page_addr: u64) -> u32 {
+    if (table_cap == 0u32) or (hm.addr == 0u64) or (page_addr == HASH_EMPTY) or (page_addr == HASH_TOMBSTONE) {
+        return NO_SLAB
+    }
+    let mask = table_cap - 1u32
+    let start = u32.trunc(hash_page_addr(page_addr)) & mask
+    for probe in 0u32..table_cap {
+        let slot = (start +% probe) & mask
+        let off = hash_entry_off(slot)
+        let key = mmap.Mapping.read_u64(in hm, off)
+        if key == HASH_EMPTY {
+            return NO_SLAB
+        }
+        if key == page_addr {
+            return mmap.Mapping.read_u32(in hm, off + 8usize)
+        }
+    }
+    NO_SLAB
+}
+
+fn hash_insert_raw(inout hm: mmap.Mapping, table_cap: u32, page_addr: u64, slab_idx: u32) -> bool {
+    let mask = table_cap - 1u32
+    let start = u32.trunc(hash_page_addr(page_addr)) & mask
+    var first_tomb: u32 = NO_SLAB
+    for probe in 0u32..table_cap {
+        let slot = (start +% probe) & mask
+        let off = hash_entry_off(slot)
+        let key = mmap.Mapping.read_u64(in hm, off)
+        if key == HASH_EMPTY {
+            let target = if first_tomb != NO_SLAB { first_tomb } else { slot }
+            let toff = hash_entry_off(target)
+            mmap.Mapping.write_u64(inout hm, toff, page_addr)
+            mmap.Mapping.write_u32(inout hm, toff + 8usize, slab_idx)
+            return first_tomb != NO_SLAB
+        }
+        if (key == HASH_TOMBSTONE) and (first_tomb == NO_SLAB) {
+            first_tomb = slot
+        }
+    }
+    assert(first_tomb != NO_SLAB)
+    let toff = hash_entry_off(first_tomb)
+    mmap.Mapping.write_u64(inout hm, toff, page_addr)
+    mmap.Mapping.write_u32(inout hm, toff + 8usize, slab_idx)
+    true
+}
+
+// Zero-libc, mmap-backed size-class slab allocator (classes 16..2048 bytes, 4 KiB slabs).
+@flat
+pub struct SlabAllocator {
+    desc_map: mmap.Mapping,
+    desc_cap: u32,
+    desc_used: u32,
+    free_desc_head: u32,
+    hash_map: mmap.Mapping,
+    hash_cap: u32,
+    hash_live: u32,
+    hash_tombstones: u32,
+    avail_head: [u32; 8],
+    all_head: [u32; 8],
+    live_allocs: usize,
+    live_slabs: usize,
+}
+
+fn ensure_desc_capacity(inout s: SlabAllocator) -> i32 {
+    if (s.free_desc_head != NO_SLAB) or (s.desc_used < s.desc_cap) {
+        return 0
+    }
+    var new_cap: u32 = INIT_DESC_CAP
+    if s.desc_cap > 0u32 {
+        if s.desc_cap > 0x0100_0000u32 {
+            return linux.ENOMEM
+        }
+        new_cap = s.desc_cap * 2u32
+    }
+    let new_bytes = usize.from(new_cap) * DESC_STRIDE
+    var map_err: i32 = 0
+    var new_map = mmap.Mapping.map_anonymous(new_bytes, mmap.PROT_READ | mmap.PROT_WRITE) catch |e| {
+        map_err = e
+        mmap.Mapping.empty()
+    }
+    if map_err != 0 {
+        return map_err
+    }
+    if s.desc_cap > 0u32 {
+        let old_bytes = usize.from(s.desc_cap) * DESC_STRIDE
+        mmap.Mapping.copy_between(inout new_map, 0usize, in s.desc_map, 0usize, old_bytes)
+        let _ = mmap.Mapping.unmap(inout s.desc_map)
+    }
+    s.desc_map = new_map
+    s.desc_cap = new_cap
+    0
+}
+
+fn ensure_hash_capacity(inout s: SlabAllocator) -> i32 {
+    if s.hash_cap == 0u32 {
+        let bytes = usize.from(INIT_HASH_CAP) * HASH_STRIDE
+        var map_err: i32 = 0
+        let hm = mmap.Mapping.map_anonymous(bytes, mmap.PROT_READ | mmap.PROT_WRITE) catch |e| {
+            map_err = e
+            mmap.Mapping.empty()
+        }
+        if map_err != 0 {
+            return map_err
+        }
+        s.hash_map = hm
+        s.hash_cap = INIT_HASH_CAP
+        s.hash_live = 0u32
+        s.hash_tombstones = 0u32
+        return 0
+    }
+    let occupied = u64.from(s.hash_live) + u64.from(s.hash_tombstones) + 1u64
+    if (occupied * 2u64) <= u64.from(s.hash_cap) {
+        return 0
+    }
+    var new_cap = s.hash_cap
+    if ((u64.from(s.hash_live) + 1u64) * 4u64) > u64.from(s.hash_cap) {
+        if s.hash_cap > 0x0400_0000u32 {
+            return linux.ENOMEM
+        }
+        new_cap = s.hash_cap * 2u32
+    }
+    let new_bytes = usize.from(new_cap) * HASH_STRIDE
+    var map_err: i32 = 0
+    var new_hm = mmap.Mapping.map_anonymous(new_bytes, mmap.PROT_READ | mmap.PROT_WRITE) catch |e| {
+        map_err = e
+        mmap.Mapping.empty()
+    }
+    if map_err != 0 {
+        return map_err
+    }
+    for slot in 0u32..s.hash_cap {
+        let off = hash_entry_off(slot)
+        let key = mmap.Mapping.read_u64(in s.hash_map, off)
+        if (key != HASH_EMPTY) and (key != HASH_TOMBSTONE) {
+            let idx = mmap.Mapping.read_u32(in s.hash_map, off + 8usize)
+            let _ = hash_insert_raw(inout new_hm, new_cap, key, idx)
+        }
+    }
+    let _ = mmap.Mapping.unmap(inout s.hash_map)
+    s.hash_map = new_hm
+    s.hash_cap = new_cap
+    s.hash_tombstones = 0u32
+    0
+}
+
+fn hash_insert(inout s: SlabAllocator, page_addr: u64, slab_idx: u32) {
+    let table_cap = s.hash_cap
+    let reused_tomb = hash_insert_raw(inout s.hash_map, table_cap, page_addr, slab_idx)
+    if reused_tomb {
+        s.hash_tombstones = s.hash_tombstones - 1u32
+    }
+    s.hash_live = s.hash_live + 1u32
+}
+
+fn hash_remove(inout s: SlabAllocator, page_addr: u64) {
+    if (s.hash_cap == 0u32) or (s.hash_map.addr == 0u64) or (page_addr == HASH_EMPTY) or (page_addr == HASH_TOMBSTONE) {
+        return
+    }
+    let mask = s.hash_cap - 1u32
+    let start = u32.trunc(hash_page_addr(page_addr)) & mask
+    for probe in 0u32..s.hash_cap {
+        let slot = (start +% probe) & mask
+        let off = hash_entry_off(slot)
+        let key = mmap.Mapping.read_u64(in s.hash_map, off)
+        if key == HASH_EMPTY {
+            return
+        }
+        if key == page_addr {
+            mmap.Mapping.write_u64(inout s.hash_map, off, HASH_TOMBSTONE)
+            mmap.Mapping.write_u32(inout s.hash_map, off + 8usize, NO_SLAB)
+            s.hash_live = s.hash_live - 1u32
+            s.hash_tombstones = s.hash_tombstones + 1u32
+            return
+        }
+    }
+}
+
+fn list_push_avail(inout s: SlabAllocator, cls: usize, idx: u32) {
+    let old_head = s.avail_head[cls]
+    desc_write_u32(inout s.desc_map, idx, DESC_PREV_AVAIL_OFF, NO_SLAB)
+    desc_write_u32(inout s.desc_map, idx, DESC_NEXT_AVAIL_OFF, old_head)
+    if old_head != NO_SLAB {
+        desc_write_u32(inout s.desc_map, old_head, DESC_PREV_AVAIL_OFF, idx)
+    }
+    s.avail_head[cls] = idx
+    let meta = desc_read_u32(in s.desc_map, idx, DESC_META_OFF)
+    let flags = meta_flags(meta) | FLAG_IN_AVAIL
+    desc_write_u32(inout s.desc_map, idx, DESC_META_OFF, pack_meta(meta_cls(meta), flags, meta_live(meta)))
+}
+
+fn list_remove_avail(inout s: SlabAllocator, cls: usize, idx: u32) {
+    let prev = desc_read_u32(in s.desc_map, idx, DESC_PREV_AVAIL_OFF)
+    let next = desc_read_u32(in s.desc_map, idx, DESC_NEXT_AVAIL_OFF)
+    if prev != NO_SLAB {
+        desc_write_u32(inout s.desc_map, prev, DESC_NEXT_AVAIL_OFF, next)
+    } else {
+        s.avail_head[cls] = next
+    }
+    if next != NO_SLAB {
+        desc_write_u32(inout s.desc_map, next, DESC_PREV_AVAIL_OFF, prev)
+    }
+    desc_write_u32(inout s.desc_map, idx, DESC_PREV_AVAIL_OFF, NO_SLAB)
+    desc_write_u32(inout s.desc_map, idx, DESC_NEXT_AVAIL_OFF, NO_SLAB)
+    let meta = desc_read_u32(in s.desc_map, idx, DESC_META_OFF)
+    let flags = meta_flags(meta) & ~FLAG_IN_AVAIL
+    desc_write_u32(inout s.desc_map, idx, DESC_META_OFF, pack_meta(meta_cls(meta), flags, meta_live(meta)))
+}
+
+fn list_push_all(inout s: SlabAllocator, cls: usize, idx: u32) {
+    let old_head = s.all_head[cls]
+    desc_write_u32(inout s.desc_map, idx, DESC_PREV_ALL_OFF, NO_SLAB)
+    desc_write_u32(inout s.desc_map, idx, DESC_NEXT_ALL_OFF, old_head)
+    if old_head != NO_SLAB {
+        desc_write_u32(inout s.desc_map, old_head, DESC_PREV_ALL_OFF, idx)
+    }
+    s.all_head[cls] = idx
+}
+
+fn list_remove_all(inout s: SlabAllocator, cls: usize, idx: u32) {
+    let prev = desc_read_u32(in s.desc_map, idx, DESC_PREV_ALL_OFF)
+    let next = desc_read_u32(in s.desc_map, idx, DESC_NEXT_ALL_OFF)
+    if prev != NO_SLAB {
+        desc_write_u32(inout s.desc_map, prev, DESC_NEXT_ALL_OFF, next)
+    } else {
+        s.all_head[cls] = next
+    }
+    if next != NO_SLAB {
+        desc_write_u32(inout s.desc_map, next, DESC_PREV_ALL_OFF, prev)
+    }
+    desc_write_u32(inout s.desc_map, idx, DESC_PREV_ALL_OFF, NO_SLAB)
+    desc_write_u32(inout s.desc_map, idx, DESC_NEXT_ALL_OFF, NO_SLAB)
+}
+
+fn alloc_new_slab(inout s: SlabAllocator, cls: usize) -> u32 fails i32 {
+    let desc_rc = ensure_desc_capacity(inout s)
+    if desc_rc != 0 {
+        fail desc_rc
+    }
+    let hash_rc = ensure_hash_capacity(inout s)
+    if hash_rc != 0 {
+        fail hash_rc
+    }
+    let slab_m = mmap.Mapping.map_anonymous(SLAB_PAGE_SIZE, mmap.PROT_READ | mmap.PROT_WRITE)?
+    var idx: u32 = 0u32
+    if s.free_desc_head != NO_SLAB {
+        idx = s.free_desc_head
+        s.free_desc_head = desc_read_u32(in s.desc_map, idx, DESC_NEXT_FREE_OFF)
+    } else {
+        idx = s.desc_used
+        s.desc_used = s.desc_used + 1u32
+    }
+    desc_write_u64(inout s.desc_map, idx, DESC_ADDR_OFF, slab_m.addr)
+    desc_write_u32(inout s.desc_map, idx, DESC_META_OFF, pack_meta(cls, FLAG_ACTIVE, 0u16))
+    desc_write_u32(inout s.desc_map, idx, DESC_CURSOR_OFF, pack_cursor(0u16, NO_SLOT))
+    desc_write_u32(inout s.desc_map, idx, DESC_PREV_AVAIL_OFF, NO_SLAB)
+    desc_write_u32(inout s.desc_map, idx, DESC_NEXT_AVAIL_OFF, NO_SLAB)
+    desc_write_u32(inout s.desc_map, idx, DESC_PREV_ALL_OFF, NO_SLAB)
+    desc_write_u32(inout s.desc_map, idx, DESC_NEXT_ALL_OFF, NO_SLAB)
+    for w in 0usize..4usize {
+        desc_write_u64(inout s.desc_map, idx, DESC_BITS_OFF + (w * 8usize), 0u64)
+    }
+    hash_insert(inout s, slab_m.addr, idx)
+    list_push_all(inout s, cls, idx)
+    list_push_avail(inout s, cls, idx)
+    s.live_slabs = s.live_slabs + 1usize
+    idx
+}
+
+// Resolves ptr to (ok, slab_addr, page_off, slot_size) if ptr is a live allocated slot.
+fn resolve_live_slot(in s: SlabAllocator, ptr: usize) -> (bool, u64, usize, usize) {
+    if (ptr < SLAB_PAGE_SIZE) or (s.desc_map.addr == 0u64) or (s.hash_cap == 0u32) {
+        return (false, 0u64, 0usize, 0usize)
+    }
+    let page_addr = u64.from(ptr & ~PAGE_MASK)
+    let page_off = ptr & PAGE_MASK
+    let idx = hash_lookup(in s.hash_map, s.hash_cap, page_addr)
+    if idx == NO_SLAB {
+        return (false, 0u64, 0usize, 0usize)
+    }
+    let stored_addr = desc_read_u64(in s.desc_map, idx, DESC_ADDR_OFF)
+    let meta = desc_read_u32(in s.desc_map, idx, DESC_META_OFF)
+    if (stored_addr != page_addr) or ((meta_flags(meta) & FLAG_ACTIVE) == 0u32) {
+        return (false, 0u64, 0usize, 0usize)
+    }
+    let cls = meta_cls(meta)
+    let slot_sz = class_size(cls)
+    if (slot_sz == 0usize) or ((page_off % slot_sz) != 0usize) {
+        return (false, 0u64, 0usize, 0usize)
+    }
+    let slot = page_off / slot_sz
+    let word = slot >> 6usize
+    let bit = 1u64 << u64.from(slot & 63usize)
+    let bits = desc_read_u64(in s.desc_map, idx, DESC_BITS_OFF + (word * 8usize))
+    if (bits & bit) == 0u64 {
+        return (false, 0u64, 0usize, 0usize)
+    }
+    (true, stored_addr, page_off, slot_sz)
+}
+
+impl SlabAllocator {
+    // Creates an empty SlabAllocator that maps metadata and slab pages on the first allocation.
+    pub fn new() -> SlabAllocator {
+        SlabAllocator.{
+            desc_map: mmap.Mapping.empty(),
+            desc_cap: 0u32,
+            desc_used: 0u32,
+            free_desc_head: NO_SLAB,
+            hash_map: mmap.Mapping.empty(),
+            hash_cap: 0u32,
+            hash_live: 0u32,
+            hash_tombstones: 0u32,
+            avail_head: [NO_SLAB, NO_SLAB, NO_SLAB, NO_SLAB, NO_SLAB, NO_SLAB, NO_SLAB, NO_SLAB],
+            all_head: [NO_SLAB, NO_SLAB, NO_SLAB, NO_SLAB, NO_SLAB, NO_SLAB, NO_SLAB, NO_SLAB],
+            live_allocs: 0usize,
+            live_slabs: 0usize,
+        }
+    }
+
+    // Allocates one slot from size class cls (0..7) in O(1) time and returns its virtual address.
+    pub fn alloc_class(inout s: SlabAllocator, cls: usize) -> usize fails i32 {
+        if cls >= NUM_SIZE_CLASSES {
+            fail linux.EINVAL
+        }
+        var idx = s.avail_head[cls]
+        if idx == NO_SLAB {
+            idx = alloc_new_slab(inout s, cls)?
+        }
+        let slab_addr = desc_read_u64(in s.desc_map, idx, DESC_ADDR_OFF)
+        let meta = desc_read_u32(in s.desc_map, idx, DESC_META_OFF)
+        let cur = desc_read_u32(in s.desc_map, idx, DESC_CURSOR_OFF)
+        var bump = cursor_bump(cur)
+        var fhead = cursor_free_head(cur)
+        let slot_sz = class_size(cls)
+        let total_slots = slots_per_class(cls)
+        let slab_m = slab_mapping_from_addr(slab_addr)
+
+        var slot: u16 = 0u16
+        if fhead != NO_SLOT {
+            slot = fhead
+            let next_free = mmap.Mapping.read_u32(in slab_m, usize.from(slot) * slot_sz)
+            fhead = u16.trunc(next_free & 0xFFFFu32)
+        } else {
+            assert(bump < total_slots)
+            slot = bump
+            bump = bump + 1u16
+        }
+
+        let slot_u = usize.from(slot)
+        let word = slot_u >> 6usize
+        let bit = 1u64 << u64.from(slot_u & 63usize)
+        let bits_off = DESC_BITS_OFF + (word * 8usize)
+        let old_bits = desc_read_u64(in s.desc_map, idx, bits_off)
+        assert((old_bits & bit) == 0u64)
+        desc_write_u64(inout s.desc_map, idx, bits_off, old_bits | bit)
+
+        let new_live = meta_live(meta) + 1u16
+        let new_flags = meta_flags(meta) & ~FLAG_TRIMMED
+        desc_write_u32(inout s.desc_map, idx, DESC_META_OFF, pack_meta(cls, new_flags, new_live))
+        desc_write_u32(inout s.desc_map, idx, DESC_CURSOR_OFF, pack_cursor(bump, fhead))
+        s.live_allocs = s.live_allocs + 1usize
+
+        if new_live == total_slots {
+            list_remove_avail(inout s, cls, idx)
+        }
+
+        usize.trunc(slab_addr) + (slot_u * slot_sz)
+    }
+
+    // Allocates one slot large enough for size bytes (1..2048) and returns its virtual address.
+    pub fn alloc(inout s: SlabAllocator, size: usize) -> usize fails i32 {
+        match size_to_class(size) {
+            .Some(cls) => SlabAllocator.alloc_class(inout s, cls)?,
+            .None => fail linux.EINVAL,
+        }
+    }
+
+    // Frees ptr belonging to size class cls in O(1) time.
+    // Returns false cleanly for null, out-of-slab, misaligned, wrong-class, or already-freed pointers.
+    pub fn free_class(inout s: SlabAllocator, ptr: usize, cls: usize) -> bool {
+        if (ptr < SLAB_PAGE_SIZE) or (cls >= NUM_SIZE_CLASSES) or (s.desc_map.addr == 0u64) or (s.hash_cap == 0u32) {
+            return false
+        }
+        let page_addr = u64.from(ptr & ~PAGE_MASK)
+        let page_off = ptr & PAGE_MASK
+        let idx = hash_lookup(in s.hash_map, s.hash_cap, page_addr)
+        if idx == NO_SLAB {
+            return false
+        }
+        let stored_addr = desc_read_u64(in s.desc_map, idx, DESC_ADDR_OFF)
+        let meta = desc_read_u32(in s.desc_map, idx, DESC_META_OFF)
+        if (stored_addr != page_addr) or ((meta_flags(meta) & FLAG_ACTIVE) == 0u32) {
+            return false
+        }
+        if meta_cls(meta) != cls {
+            return false
+        }
+        let slot_sz = class_size(cls)
+        if (page_off % slot_sz) != 0usize {
+            return false
+        }
+        let slot_u = page_off / slot_sz
+        let total_slots = slots_per_class(cls)
+        if slot_u >= usize.from(total_slots) {
+            return false
+        }
+        let word = slot_u >> 6usize
+        let bit = 1u64 << u64.from(slot_u & 63usize)
+        let bits_off = DESC_BITS_OFF + (word * 8usize)
+        let old_bits = desc_read_u64(in s.desc_map, idx, bits_off)
+        if (old_bits & bit) == 0u64 {
+            return false
+        }
+        desc_write_u64(inout s.desc_map, idx, bits_off, old_bits & ~bit)
+
+        let cur = desc_read_u32(in s.desc_map, idx, DESC_CURSOR_OFF)
+        let bump = cursor_bump(cur)
+        let old_fhead = cursor_free_head(cur)
+        var slab_m = slab_mapping_from_addr(stored_addr)
+        mmap.Mapping.write_u32(inout slab_m, page_off, u32.from(old_fhead))
+        desc_write_u32(inout s.desc_map, idx, DESC_CURSOR_OFF, pack_cursor(bump, u16.trunc(slot_u)))
+
+        let old_live = meta_live(meta)
+        let new_live = old_live - 1u16
+        let flags = meta_flags(meta)
+        desc_write_u32(inout s.desc_map, idx, DESC_META_OFF, pack_meta(cls, flags, new_live))
+        s.live_allocs = s.live_allocs - 1usize
+
+        if (old_live == total_slots) and ((flags & FLAG_IN_AVAIL) == 0u32) {
+            list_push_avail(inout s, cls, idx)
+        }
+        true
+    }
+
+    // Frees ptr allocated for size bytes (1..2048). Returns false cleanly for invalid pointers or sizes.
+    pub fn free(inout s: SlabAllocator, ptr: usize, size: usize) -> bool {
+        match size_to_class(size) {
+            .Some(cls) => SlabAllocator.free_class(inout s, ptr, cls),
+            .None => false,
+        }
+    }
+
+    // Releases completely empty slab pages across all classes.
+    // Keeps up to HOT_SLABS_PER_CLASS empty slabs per class trimmed via MADV_DONTNEED and unmaps excess empty slabs.
+    // Returns the number of empty slabs trimmed or unmapped.
+    pub fn trim(inout s: SlabAllocator) -> usize {
+        if s.desc_map.addr == 0u64 {
+            return 0usize
+        }
+        var released: usize = 0usize
+        for cls in 0usize..NUM_SIZE_CLASSES {
+            var kept_hot: usize = 0usize
+            var idx = s.all_head[cls]
+            loop {
+                if idx == NO_SLAB {
+                    break
+                }
+                let next_idx = desc_read_u32(in s.desc_map, idx, DESC_NEXT_ALL_OFF)
+                let meta = desc_read_u32(in s.desc_map, idx, DESC_META_OFF)
+                let live = meta_live(meta)
+                if live == 0u16 {
+                    let flags = meta_flags(meta)
+                    let slab_addr = desc_read_u64(in s.desc_map, idx, DESC_ADDR_OFF)
+                    var slab_m = slab_mapping_from_addr(slab_addr)
+                    if kept_hot < HOT_SLABS_PER_CLASS {
+                        kept_hot = kept_hot + 1usize
+                        if (flags & FLAG_TRIMMED) == 0u32 {
+                            let rc = mmap.Mapping.trim_tail(in slab_m, 0usize)
+                            if rc == 0i64 {
+                                desc_write_u32(inout s.desc_map, idx, DESC_CURSOR_OFF, pack_cursor(0u16, NO_SLOT))
+                                desc_write_u32(
+                                    inout s.desc_map,
+                                    idx,
+                                    DESC_META_OFF,
+                                    pack_meta(cls, flags | FLAG_TRIMMED, 0u16),
+                                )
+                                released = released + 1usize
+                            }
+                        }
+                    } else {
+                        if (flags & FLAG_IN_AVAIL) != 0u32 {
+                            list_remove_avail(inout s, cls, idx)
+                        }
+                        list_remove_all(inout s, cls, idx)
+                        hash_remove(inout s, slab_addr)
+                        let _ = mmap.Mapping.unmap(inout slab_m)
+                        desc_write_u64(inout s.desc_map, idx, DESC_ADDR_OFF, 0u64)
+                        desc_write_u32(inout s.desc_map, idx, DESC_META_OFF, 0u32)
+                        desc_write_u32(inout s.desc_map, idx, DESC_CURSOR_OFF, pack_cursor(0u16, NO_SLOT))
+                        let prev_free_desc = s.free_desc_head
+                        desc_write_u32(inout s.desc_map, idx, DESC_NEXT_FREE_OFF, prev_free_desc)
+                        s.free_desc_head = idx
+                        s.live_slabs = s.live_slabs - 1usize
+                        released = released + 1usize
+                    }
+                }
+                idx = next_idx
+            }
+        }
+        released
+    }
+
+    // Returns the number of currently live allocations across all size classes.
+    pub fn live_allocations(in s: SlabAllocator) -> usize {
+        s.live_allocs
+    }
+
+    // Returns the number of currently mapped slab pages across all size classes.
+    pub fn slab_count(in s: SlabAllocator) -> usize {
+        s.live_slabs
+    }
+
+    // Writes one byte at slot offset if ptr is a live allocated slot and offset < slot_size.
+    pub fn write_byte(inout s: SlabAllocator, ptr: usize, offset: usize, val: u8) -> bool {
+        let (ok, slab_addr, page_off, slot_sz) = resolve_live_slot(in s, ptr)
+        if (!ok) or (offset >= slot_sz) {
+            return false
+        }
+        var slab_m = slab_mapping_from_addr(slab_addr)
+        mmap.Mapping.write_byte(inout slab_m, page_off + offset, val)
+        true
+    }
+
+    // Reads one byte at slot offset if ptr is a live allocated slot and offset < slot_size.
+    pub fn read_byte(in s: SlabAllocator, ptr: usize, offset: usize) -> Option[u8] {
+        let (ok, slab_addr, page_off, slot_sz) = resolve_live_slot(in s, ptr)
+        if (!ok) or (offset >= slot_sz) {
+            return Option.[u8].None
+        }
+        let slab_m = slab_mapping_from_addr(slab_addr)
+        Option.[u8].Some(mmap.Mapping.read_byte(in slab_m, page_off + offset))
+    }
+
+    // Writes a little-endian u64 at slot offset if [offset, offset + 8) fits inside the live slot.
+    pub fn write_u64(inout s: SlabAllocator, ptr: usize, offset: usize, val: u64) -> bool {
+        let (ok, slab_addr, page_off, slot_sz) = resolve_live_slot(in s, ptr)
+        if (!ok) or (offset > slot_sz) or (8usize > (slot_sz - offset)) {
+            return false
+        }
+        var slab_m = slab_mapping_from_addr(slab_addr)
+        mmap.Mapping.write_u64(inout slab_m, page_off + offset, val)
+        true
+    }
+
+    // Reads a little-endian u64 at slot offset if [offset, offset + 8) fits inside the live slot.
+    pub fn read_u64(in s: SlabAllocator, ptr: usize, offset: usize) -> Option[u64] {
+        let (ok, slab_addr, page_off, slot_sz) = resolve_live_slot(in s, ptr)
+        if (!ok) or (offset > slot_sz) or (8usize > (slot_sz - offset)) {
+            return Option.[u64].None
+        }
+        let slab_m = slab_mapping_from_addr(slab_addr)
+        Option.[u64].Some(mmap.Mapping.read_u64(in slab_m, page_off + offset))
+    }
+
+    // Copies src into a live slot at offset if [offset, offset + len(src)) fits inside the slot.
+    pub fn write_bytes(inout s: SlabAllocator, ptr: usize, offset: usize, src: view [u8]) -> bool {
+        let (ok, slab_addr, page_off, slot_sz) = resolve_live_slot(in s, ptr)
+        let n = Slice.len(src)
+        if (!ok) or (offset > slot_sz) or (n > (slot_sz - offset)) {
+            return false
+        }
+        var slab_m = slab_mapping_from_addr(slab_addr)
+        mmap.Mapping.copy_in(inout slab_m, page_off + offset, src)
+        true
+    }
+
+    // Copies bytes from a live slot at offset into dst if [offset, offset + len(dst)) fits inside the slot.
+    pub fn read_bytes(in s: SlabAllocator, ptr: usize, offset: usize, inout dst: view mut [u8]) -> bool {
+        let (ok, slab_addr, page_off, slot_sz) = resolve_live_slot(in s, ptr)
+        let n = Slice.len(dst)
+        if (!ok) or (offset > slot_sz) or (n > (slot_sz - offset)) {
+            return false
+        }
+        let slab_m = slab_mapping_from_addr(slab_addr)
+        mmap.Mapping.copy_out(in slab_m, page_off + offset, inout dst)
+        true
+    }
+
+    // Unmaps all slab pages and metadata mappings cleanly. Safe to call more than once.
+    pub fn destroy(inout s: SlabAllocator) {
+        if s.desc_map.addr != 0u64 {
+            for cls in 0usize..NUM_SIZE_CLASSES {
+                var idx = s.all_head[cls]
+                loop {
+                    if idx == NO_SLAB {
+                        break
+                    }
+                    let next_idx = desc_read_u32(in s.desc_map, idx, DESC_NEXT_ALL_OFF)
+                    let slab_addr = desc_read_u64(in s.desc_map, idx, DESC_ADDR_OFF)
+                    if slab_addr != 0u64 {
+                        var slab_m = slab_mapping_from_addr(slab_addr)
+                        let _ = mmap.Mapping.unmap(inout slab_m)
+                    }
+                    idx = next_idx
+                }
+                s.avail_head[cls] = NO_SLAB
+                s.all_head[cls] = NO_SLAB
+            }
+            let _ = mmap.Mapping.unmap(inout s.desc_map)
+        }
+        if s.hash_map.addr != 0u64 {
+            let _ = mmap.Mapping.unmap(inout s.hash_map)
+        }
+        s.desc_cap = 0u32
+        s.desc_used = 0u32
+        s.free_desc_head = NO_SLAB
+        s.hash_cap = 0u32
+        s.hash_live = 0u32
+        s.hash_tombstones = 0u32
+        s.live_allocs = 0usize
+        s.live_slabs = 0usize
+    }
+}
+
+@flat
+struct PatternBuf {
+    bytes: [u8; 16],
+}
+
+test "page arena aligns allocations detects oom resets trims and destroys cleanly" {
+    var zero_err = false
+    let _ = (PageArena.new(0usize) catch |e| {
+        assert(e == linux.EINVAL)
+        zero_err = true
+        PageArena.empty()
+    })
+    assert(zero_err)
+
+    var arena = PageArena.new(12000usize) catch |_| {
+        assert(false)
+        PageArena.empty()
+    }
+    // 12000 rounds up to 12288 (3 pages).
+    assert(PageArena.capacity(in arena) == 12288usize)
+    assert(PageArena.used(in arena) == 0usize)
+
+    // Zero size, zero alignment, and non-power-of-two alignment fail with EINVAL.
+    var zero_size = false
+    let _ = (PageArena.alloc(inout arena, 0usize, 8usize) catch |e| {
+        assert(e == linux.EINVAL)
+        zero_size = true
+        0usize
+    })
+    assert(zero_size)
+
+    var zero_align = false
+    let _ = (PageArena.alloc(inout arena, 16usize, 0usize) catch |e| {
+        assert(e == linux.EINVAL)
+        zero_align = true
+        0usize
+    })
+    assert(zero_align)
+
+    var bad_align = false
+    let _ = (PageArena.alloc(inout arena, 16usize, 3usize) catch |e| {
+        assert(e == linux.EINVAL)
+        bad_align = true
+        0usize
+    })
+    assert(bad_align)
+
+    // Aligned allocations for 1, 8, 16, and 64 byte alignments.
+    let p1 = PageArena.alloc(inout arena, 1usize, 1usize) catch |_| {
+        assert(false)
+        0usize
+    }
+    let p8 = PageArena.alloc(inout arena, 13usize, 8usize) catch |_| {
+        assert(false)
+        0usize
+    }
+    let p16 = PageArena.alloc(inout arena, 24usize, 16usize) catch |_| {
+        assert(false)
+        0usize
+    }
+    let p64 = PageArena.alloc(inout arena, 64usize, 64usize) catch |_| {
+        assert(false)
+        0usize
+    }
+    assert((p8 & 7usize) == 0usize)
+    assert((p16 & 15usize) == 0usize)
+    assert((p64 & 63usize) == 0usize)
+    assert(p1 < p8)
+    assert(p8 < p16)
+    assert(p16 < p64)
+
+    assert(PageArena.write_byte(inout arena, p1, 0x33u8))
+    assert(PageArena.write_u64(inout arena, p8, 0xA1B2_C3D4_E5F6_0718u64))
+    assert(PageArena.write_bytes(inout arena, p64, "arena-hot-ok"))
+
+    // Touch pages 1 and 2 via a larger bump allocation.
+    let tail_ptr = PageArena.alloc(inout arena, 8192usize, 4096usize) catch |_| {
+        assert(false)
+        0usize
+    }
+    assert((tail_ptr & 4095usize) == 0usize)
+    assert(PageArena.write_u64(inout arena, tail_ptr, 0xDEAD_BEEF_CAFE_BABEu64))
+    assert(PageArena.write_u64(inout arena, tail_ptr + 4096usize, 0x1234_5678_9ABC_DEF0u64))
+
+    // Exceeding reserved capacity fails with ENOMEM without corrupting used offset.
+    let used_before_oom = PageArena.used(in arena)
+    var oom_hit = false
+    let _ = (PageArena.alloc(inout arena, 4096usize, 8usize) catch |e| {
+        assert(e == linux.ENOMEM)
+        oom_hit = true
+        0usize
+    })
+    assert(oom_hit)
+    assert(PageArena.used(in arena) == used_before_oom)
+
+    // Plain reset sets used back to 0 without discarding pages.
+    PageArena.reset(inout arena)
+    assert(PageArena.used(in arena) == 0usize)
+    match PageArena.read_u64(in arena, tail_ptr) {
+        .Some(v) => assert(v == 0xDEAD_BEEF_CAFE_BABEu64),
+        .None => assert(false),
+    }
+
+    // reset_and_trim(4096) preserves hot page 0 and discards pages 1..2 back to zero.
+    assert(PageArena.reset_and_trim(inout arena, 4096usize) == 0i64)
+    assert(PageArena.used(in arena) == 0usize)
+    assert(PageArena.capacity(in arena) == 12288usize)
+    match PageArena.read_byte(in arena, p1) {
+        .Some(v) => assert(v == 0x33u8),
+        .None => assert(false),
+    }
+    match PageArena.read_u64(in arena, p8) {
+        .Some(v) => assert(v == 0xA1B2_C3D4_E5F6_0718u64),
+        .None => assert(false),
+    }
+    var out = PatternBuf.{ ..zeroed }
+    var out_s = Slice.sub(Slice.as_mut(inout out.bytes), 0usize, 12usize)
+    assert(PageArena.read_bytes(in arena, p64, inout out_s))
+    assert(Slice.sub(Slice.as_view(out.bytes), 0usize, 12usize) == "arena-hot-ok")
+
+    match PageArena.read_u64(in arena, tail_ptr) {
+        .Some(v) => assert(v == 0u64),
+        .None => assert(false),
+    }
+    match PageArena.read_u64(in arena, tail_ptr + 4096usize) {
+        .Some(v) => assert(v == 0u64),
+        .None => assert(false),
+    }
+
+    assert(PageArena.destroy(inout arena) == 0)
+    assert(PageArena.destroy(inout arena) == 0)
+    assert(PageArena.capacity(in arena) == 0usize)
+}
+
+test "slab allocator handles all size classes reuse multi-page growth validation and trim" {
+    assert(class_size(0usize) == 16usize)
+    assert(class_size(7usize) == 2048usize)
+    assert(class_size(8usize) == 0usize)
+    match size_to_class(0usize) { .Some(_) => assert(false), .None => {} }
+    match size_to_class(2049usize) { .Some(_) => assert(false), .None => {} }
+
+    var slab = SlabAllocator.new()
+
+    // Invalid alloc sizes fail cleanly with EINVAL.
+    var bad_zero = false
+    let _ = (SlabAllocator.alloc(inout slab, 0usize) catch |e| {
+        assert(e == linux.EINVAL)
+        bad_zero = true
+        0usize
+    })
+    assert(bad_zero)
+    var bad_big = false
+    let _ = (SlabAllocator.alloc(inout slab, 2049usize) catch |e| {
+        assert(e == linux.EINVAL)
+        bad_big = true
+        0usize
+    })
+    assert(bad_big)
+
+    // Invalid free on empty allocator returns false without crashing.
+    assert(!SlabAllocator.free(inout slab, 0usize, 16usize))
+    assert(!SlabAllocator.free(inout slab, 0x1000usize, 16usize))
+    assert(!SlabAllocator.free_class(inout slab, 0x1000usize, 8usize))
+
+    // Allocate across all 8 size classes, write unique patterns, verify no corruption.
+    var class_ptrs = Vec.[usize].new()
+    var class_sizes = Vec.[usize].new()
+    for cls in 0usize..NUM_SIZE_CLASSES {
+        let req_sz = if cls == 0usize { 1usize } else { (16usize << cls) - 3usize }
+        let p = SlabAllocator.alloc(inout slab, req_sz) catch |_| {
+            assert(false)
+            0usize
+        }
+        assert(p != 0usize)
+        let tag = 0x9000_0000_0000_0000u64 | u64.from(cls)
+        assert(SlabAllocator.write_u64(inout slab, p, 0usize, tag))
+        let slot_sz = class_size(cls)
+        assert(SlabAllocator.write_u64(inout slab, p, slot_sz - 8usize, tag ^ 0x5555_AAAA_5555_AAAAu64))
+        // Writing past the slot boundary must fail cleanly.
+        assert(!SlabAllocator.write_byte(inout slab, p, slot_sz, 0xFFu8))
+        Vec.push(inout class_ptrs, p)
+        Vec.push(inout class_sizes, req_sz)
+    }
+    assert(SlabAllocator.live_allocations(in slab) == NUM_SIZE_CLASSES)
+
+    // Verify every slot across all 8 classes kept its exact pattern.
+    for cls in 0usize..NUM_SIZE_CLASSES {
+        let p = class_ptrs[cls]
+        let tag = 0x9000_0000_0000_0000u64 | u64.from(cls)
+        let slot_sz = class_size(cls)
+        match SlabAllocator.read_u64(in slab, p, 0usize) {
+            .Some(v) => assert(v == tag),
+            .None => assert(false),
+        }
+        match SlabAllocator.read_u64(in slab, p, slot_sz - 8usize) {
+            .Some(v) => assert(v == (tag ^ 0x5555_AAAA_5555_AAAAu64)),
+            .None => assert(false),
+        }
+    }
+
+    // Low-page sentinel addresses (1..4095) fail cleanly on free and read.
+    assert(!SlabAllocator.free(inout slab, 16usize, 16usize))
+    assert(!SlabAllocator.free(inout slab, 4095usize, 16usize))
+    match SlabAllocator.read_u64(in slab, 16usize, 0usize) {
+        .Some(_) => assert(false),
+        .None => {},
+    }
+    match SlabAllocator.read_u64(in slab, 4095usize, 0usize) {
+        .Some(_) => assert(false),
+        .None => {},
+    }
+
+    // Wrong-class, misaligned, and double-free checks.
+    assert(!SlabAllocator.free_class(inout slab, class_ptrs[0usize], 1usize))
+    assert(!SlabAllocator.free_class(inout slab, class_ptrs[0usize] + 3usize, 0usize))
+    assert(SlabAllocator.free(inout slab, class_ptrs[0usize], class_sizes[0usize]))
+    assert(!SlabAllocator.free(inout slab, class_ptrs[0usize], class_sizes[0usize]))
+
+    // LIFO O(1) reuse returns the freed slot immediately.
+    let reused = SlabAllocator.alloc_class(inout slab, 0usize) catch |_| {
+        assert(false)
+        0usize
+    }
+    assert(reused == class_ptrs[0usize])
+
+    // Multi-page growth (> 1000 allocations across 16-byte class: 1200 allocs = 5 slabs).
+    var bulk = Vec.[usize].new()
+    for i in 0usize..1200usize {
+        let p = SlabAllocator.alloc(inout slab, 16usize) catch |_| {
+            assert(false)
+            0usize
+        }
+        assert(SlabAllocator.write_u64(inout slab, p, 0usize, 0xB000_0000u64 +% u64.from(i)))
+        assert(SlabAllocator.write_u64(inout slab, p, 8usize, 0xC000_0000u64 +% u64.from(i)))
+        Vec.push(inout bulk, p)
+    }
+    for i in 0usize..1200usize {
+        let p = bulk[i]
+        match SlabAllocator.read_u64(in slab, p, 0usize) {
+            .Some(v) => assert(v == (0xB000_0000u64 +% u64.from(i))),
+            .None => assert(false),
+        }
+        match SlabAllocator.read_u64(in slab, p, 8usize) {
+            .Some(v) => assert(v == (0xC000_0000u64 +% u64.from(i))),
+            .None => assert(false),
+        }
+    }
+    let slabs_at_peak = SlabAllocator.slab_count(in slab)
+    assert(slabs_at_peak >= 12usize)
+
+    // Interleaved free of even indices, reallocate, then free all bulk slots.
+    for i in 0usize..600usize {
+        assert(SlabAllocator.free(inout slab, bulk[i * 2usize], 16usize))
+    }
+    for i in 0usize..600usize {
+        let p = SlabAllocator.alloc(inout slab, 16usize) catch |_| {
+            assert(false)
+            0usize
+        }
+        assert(SlabAllocator.write_u64(inout slab, p, 0usize, 0xD000_0000u64 +% u64.from(i)))
+        bulk[i * 2usize] = p
+    }
+    for i in 0usize..1200usize {
+        assert(SlabAllocator.free(inout slab, bulk[i], 16usize))
+    }
+
+    // Free the initial class-0 pointer so all class-0 slabs are empty while classes 1..7 stay live.
+    assert(SlabAllocator.free_class(inout slab, reused, 0usize))
+    let trimmed = SlabAllocator.trim(inout slab)
+    assert(trimmed >= 4usize)
+    assert(SlabAllocator.slab_count(in slab) < slabs_at_peak)
+
+    // Live allocations in classes 1..7 must be completely intact after trim.
+    for cls in 1usize..NUM_SIZE_CLASSES {
+        let p = class_ptrs[cls]
+        let tag = 0x9000_0000_0000_0000u64 | u64.from(cls)
+        match SlabAllocator.read_u64(in slab, p, 0usize) {
+            .Some(v) => assert(v == tag),
+            .None => assert(false),
+        }
+    }
+
+    // Reallocating from class 0 after trim reuses the hot MADV_DONTNEED slab cleanly.
+    let after_trim = SlabAllocator.alloc_class(inout slab, 0usize) catch |_| {
+        assert(false)
+        0usize
+    }
+    match SlabAllocator.read_u64(in slab, after_trim, 0usize) {
+        .Some(v) => assert(v == 0u64),
+        .None => assert(false),
+    }
+    assert(SlabAllocator.free_class(inout slab, after_trim, 0usize))
+
+    // Exercise descriptor table doubling (> 64 slabs) and tombstone/descriptor reuse via 2048-byte class.
+    var big_ptrs = Vec.[usize].new()
+    for i in 0usize..140usize {
+        let p = SlabAllocator.alloc(inout slab, 2048usize) catch |_| {
+            assert(false)
+            0usize
+        }
+        assert(SlabAllocator.write_u64(inout slab, p, 0usize, 0x7700_0000u64 +% u64.from(i)))
+        Vec.push(inout big_ptrs, p)
+    }
+    assert(SlabAllocator.slab_count(in slab) >= 70usize)
+    for i in 0usize..140usize {
+        match SlabAllocator.read_u64(in slab, big_ptrs[i], 0usize) {
+            .Some(v) => assert(v == (0x7700_0000u64 +% u64.from(i))),
+            .None => assert(false),
+        }
+        assert(SlabAllocator.free(inout slab, big_ptrs[i], 2048usize))
+    }
+    let big_trimmed = SlabAllocator.trim(inout slab)
+    assert(big_trimmed >= 69usize)
+
+    for cls in 1usize..NUM_SIZE_CLASSES {
+        assert(SlabAllocator.free(inout slab, class_ptrs[cls], class_sizes[cls]))
+    }
+    assert(SlabAllocator.live_allocations(in slab) == 0usize)
+
+    SlabAllocator.destroy(inout slab)
+    SlabAllocator.destroy(inout slab)
+    assert(SlabAllocator.slab_count(in slab) == 0usize)
+}
+
+test "slab allocator compacts tombstones and grows hash table" {
+    var slab = SlabAllocator.new()
+
+    // Hold temporary PROT_NONE spacers after each trim so subsequent rounds receive fresh virtual pages.
+    // This forces tombstones past half of hash_cap (256) at low live_slabs and proves same-size compaction runs.
+    var spacers = Vec.[mmap.Mapping].new()
+    var compaction_seen = false
+    for round in 0usize..12usize {
+        var round_ptrs = Vec.[usize].new()
+        for i in 0usize..60usize {
+            let tombs_before = slab.hash_tombstones
+            let p = SlabAllocator.alloc(inout slab, 2048usize) catch |_| {
+                assert(false)
+                0usize
+            }
+            if (tombs_before >= 64u32) and (slab.hash_tombstones == 0u32) {
+                compaction_seen = true
+            }
+            assert(SlabAllocator.write_u64(inout slab, p, 0usize, 0x3300_0000u64 +% u64.from((round * 100usize) + i)))
+            Vec.push(inout round_ptrs, p)
+        }
+        for i in 0usize..60usize {
+            match SlabAllocator.read_u64(in slab, round_ptrs[i], 0usize) {
+                .Some(v) => assert(v == (0x3300_0000u64 +% u64.from((round * 100usize) + i))),
+                .None => assert(false),
+            }
+            assert(SlabAllocator.free(inout slab, round_ptrs[i], 2048usize))
+        }
+        let released = SlabAllocator.trim(inout slab)
+        assert(released >= 29usize)
+        if compaction_seen {
+            break
+        }
+        // Plug each unmapped 4 KiB slab hole with a page spacer so the next round gets fresh addresses.
+        for _ in 0usize..32usize {
+            let spacer = mmap.Mapping.map_anonymous(PAGE_SIZE, mmap.PROT_NONE) catch |_| {
+                assert(false)
+                mmap.Mapping.empty()
+            }
+            Vec.push(inout spacers, spacer)
+        }
+    }
+    for si in 0usize..Vec.len(spacers) {
+        var sp = spacers[si]
+        assert(mmap.Mapping.unmap(inout sp) == 0)
+    }
+    assert(compaction_seen)
+    assert(slab.hash_cap == 256u32)
+
+    // Hold 140 live 2048-byte slabs simultaneously (280 allocations) to trigger 256 -> 512 hash growth.
+    var live_ptrs = Vec.[usize].new()
+    for i in 0usize..280usize {
+        let p = SlabAllocator.alloc(inout slab, 2048usize) catch |_| {
+            assert(false)
+            0usize
+        }
+        assert(SlabAllocator.write_u64(inout slab, p, 0usize, 0x4400_0000u64 +% u64.from(i)))
+        assert(SlabAllocator.write_u64(inout slab, p, 2040usize, 0x5500_0000u64 +% u64.from(i)))
+        Vec.push(inout live_ptrs, p)
+    }
+    assert(SlabAllocator.slab_count(in slab) >= 140usize)
+    assert(slab.hash_cap >= 512u32)
+    assert(!SlabAllocator.free(inout slab, 16usize, 2048usize))
+    assert(!SlabAllocator.free(inout slab, 4095usize, 2048usize))
+
+    for i in 0usize..280usize {
+        let p = live_ptrs[i]
+        match SlabAllocator.read_u64(in slab, p, 0usize) {
+            .Some(v) => assert(v == (0x4400_0000u64 +% u64.from(i))),
+            .None => assert(false),
+        }
+        match SlabAllocator.read_u64(in slab, p, 2040usize) {
+            .Some(v) => assert(v == (0x5500_0000u64 +% u64.from(i))),
+            .None => assert(false),
+        }
+        assert(SlabAllocator.free(inout slab, p, 2048usize))
+    }
+    assert(SlabAllocator.live_allocations(in slab) == 0usize)
+    let trimmed = SlabAllocator.trim(inout slab)
+    assert(trimmed >= 139usize)
+    assert(SlabAllocator.slab_count(in slab) == 1usize)
+
+    SlabAllocator.destroy(inout slab)
+    assert(SlabAllocator.slab_count(in slab) == 0usize)
+}

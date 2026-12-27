@@ -18,6 +18,7 @@ pub const SYS_IOCTL: i64 = 16i64
 pub const SYS_PREAD64: i64 = 17i64
 pub const SYS_PWRITE64: i64 = 18i64
 pub const SYS_SCHED_YIELD: i64 = 24i64
+pub const SYS_MADVISE: i64 = 28i64
 pub const SYS_DUP2: i64 = 33i64
 pub const SYS_NANOSLEEP: i64 = 35i64
 pub const SYS_GETPID: i64 = 39i64
@@ -109,6 +110,14 @@ pub const MAP_ANONYMOUS: i32 = 32
 pub const MAP_POPULATE: i32 = 0x8000
 pub const MFD_CLOEXEC: u32 = 1u32
 pub const MFD_ALLOW_SEALING: u32 = 2u32
+
+// Memory advice values for madvise on Linux x86-64.
+pub const MADV_NORMAL: i32 = 0
+pub const MADV_RANDOM: i32 = 1
+pub const MADV_SEQUENTIAL: i32 = 2
+pub const MADV_WILLNEED: i32 = 3
+pub const MADV_DONTNEED: i32 = 4
+pub const MADV_FREE: i32 = 8
 
 // Epoll creation, control, and event flags for Linux x86-64.
 pub const EPOLL_CLOEXEC: i32 = 0x80000
@@ -1736,6 +1745,18 @@ pub fn mprotect(addr: u64, len: usize, prot: i32) -> i32 {
     i32.trunc(Sys.syscall3(SYS_MPROTECT, bitcast.[i64](addr), i64.trunc(len), i64.from(prot)))
 }
 
+// Advises the kernel about expected access patterns for a virtual memory range.
+pub fn madvise(addr: usize, len: usize, advice: i32) -> i64 {
+    if (addr == 0usize) or (len == 0usize) or (len > MAX_I64_USIZE) {
+        return EINVAL_NEG
+    }
+    let addr_u64 = u64.from(addr)
+    if u64.from(len) > (MAX_U64 - addr_u64) {
+        return EINVAL_NEG
+    }
+    Sys.syscall3(SYS_MADVISE, bitcast.[i64](addr_u64), i64.trunc(len), i64.from(advice))
+}
+
 // Truncates or extends an open file descriptor to length bytes and retries EINTR.
 pub fn ftruncate(fd: i32, length: i64) -> i32 {
     if length < 0i64 {
@@ -2248,4 +2269,28 @@ test "linux mem_read mem_write pread pwrite ftruncate and tcgets reject boundary
     var sm4 = Slice.as_mut(inout small.bytes)
     assert(tcgets(0, inout sm4) == -EINVAL)
     assert(tcsets(0, TCSETS, Slice.as_view(small.bytes)) == -EINVAL)
+}
+
+test "madvise trims anonymous pages and rejects invalid bounds" {
+    assert(madvise(0usize, 4096usize, MADV_DONTNEED) == EINVAL_NEG)
+    assert(madvise(4096usize, 0usize, MADV_DONTNEED) == EINVAL_NEG)
+    assert(madvise(0xFFFF_FFFF_FFFF_F000usize, 8192usize, MADV_DONTNEED) == EINVAL_NEG)
+
+    let len: usize = 8192usize
+    let (mrc, addr) = mmap(0u64, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0i64)
+    assert((mrc == 0) and (addr != 0u64))
+
+    assert(mem_write_u32(addr, 0xCAFE_BABEu32) == 0)
+    assert(mem_write_u32(addr +% 4096u64, 0xDEAD_BEEFu32) == 0)
+
+    // Discard only the second page while preserving the first page.
+    let rc = madvise(usize.trunc(addr +% 4096u64), 4096usize, MADV_DONTNEED)
+    assert(rc == 0i64)
+
+    let (r0_rc, r0_val) = mem_read_u32(addr)
+    assert((r0_rc == 0) and (r0_val == 0xCAFE_BABEu32))
+    let (r1_rc, r1_val) = mem_read_u32(addr +% 4096u64)
+    assert((r1_rc == 0) and (r1_val == 0u32))
+
+    assert(munmap(addr, len) == 0)
 }
