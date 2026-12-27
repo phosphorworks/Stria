@@ -2250,7 +2250,7 @@ fn empty_type_layout() -> TypeLayout {
     TypeLayout.{ size: 0u64, align: 1u64, has_padding: false, valid: false }
 }
 
-fn unwrap_distinct(in pool: TypePool, id: u32) -> u32 {
+pub fn unwrap_distinct(in pool: TypePool, id: u32) -> u32 {
     var cur = id
     var steps: u32 = 0u32
     loop {
@@ -2263,10 +2263,43 @@ fn unwrap_distinct(in pool: TypePool, id: u32) -> u32 {
     cur
 }
 
-fn struct_layout_body(in pool: TypePool, id: u32, inout active: SmallTypeSet) -> StructLayout needs Alloc {
+pub fn enum_has_payload(in pool: TypePool, id: u32) -> bool {
+    let u = unwrap_distinct(pool, id)
+    if kind_of(pool, u) != TK_ENUM {
+        return false
+    }
+    let ep = usize.from(payload_of(pool, u))
+    let vn = Vec.len(pool.enums[ep].variants)
+    for i in 0usize..vn {
+        if Vec.len(pool.enums[ep].variants[i].payloads) > 0usize {
+            return true
+        }
+    }
+    false
+}
+
+pub fn is_simd_128(in pool: TypePool, id: u32) -> bool {
+    let u = unwrap_distinct(pool, id)
+    if kind_of(pool, u) != TK_SIMD_VEC {
+        return false
+    }
+    let sv = pool.simd_vecs[usize.from(payload_of(pool, u))]
+    let es = simd_elem_size(kind_of(pool, unwrap_distinct(pool, sv.elem)))
+    (es > 0u64) and ((es * u64.from(sv.lanes)) == 16u64)
+}
+
+fn effective_ptr_size(ptr_size: u64) -> u64 {
+    if ptr_size == 0u64 {
+        u64.from(size_of.[usize]())
+    } else {
+        ptr_size
+    }
+}
+
+fn struct_layout_body(in pool: TypePool, id: u32, inout active: SmallTypeSet, ptr_size: u64) -> StructLayout needs Alloc {
     let p = usize.from(payload_of(pool, id))
-    let ptr_sz = u64.from(size_of.[usize]())
-    let ptr_al = u64.from(align_of.[usize]())
+    let ptr_sz = effective_ptr_size(ptr_size)
+    let ptr_al = ptr_sz
 
     if pool.structs[p].is_opaque {
         return StructLayout.{
@@ -2300,7 +2333,7 @@ fn struct_layout_body(in pool: TypePool, id: u32, inout active: SmallTypeSet) ->
         var max_al: u64 = 1u64
         var has_pad = false
         for i in 0usize..fn_len {
-            let fl = layout_impl(pool, pool.structs[p].fields[i].ty, inout active)
+            let fl = layout_impl(pool, pool.structs[p].fields[i].ty, inout active, ptr_sz)
             if !fl.valid { return empty_struct_layout() }
             Vec.push(
                 inout res.fields,
@@ -2392,7 +2425,7 @@ fn struct_layout_body(in pool: TypePool, id: u32, inout active: SmallTypeSet) ->
                 let ai = pool.arrays[usize.from(payload_of(pool, ft))]
                 if ai.length == 0u64 { return empty_struct_layout() }
                 let et = unwrap_distinct(pool, ai.elem)
-                let el = layout_impl(pool, et, inout active)
+                let el = layout_impl(pool, et, inout active, ptr_sz)
                 if !el.valid { return empty_struct_layout() }
                 if is140 {
                     match align_up_u64(el.align, 16u64) {
@@ -2418,7 +2451,7 @@ fn struct_layout_body(in pool: TypePool, id: u32, inout active: SmallTypeSet) ->
                     .None => { return empty_struct_layout() }
                 }
             } else if fk == TK_STRUCT {
-                let nsl = struct_layout_impl(pool, ft, inout active)
+                let nsl = struct_layout_impl(pool, ft, inout active, ptr_sz)
                 if !nsl.valid { return empty_struct_layout() }
                 let zp = pool.structs[usize.from(payload_of(pool, ft))].is_zero_pad
                 if is140 {
@@ -2437,7 +2470,7 @@ fn struct_layout_body(in pool: TypePool, id: u32, inout active: SmallTypeSet) ->
                     field_pad = (!zp) and nsl.has_padding
                 }
             } else {
-                let fl = layout_impl(pool, ft, inout active)
+                let fl = layout_impl(pool, ft, inout active, ptr_sz)
                 if !fl.valid { return empty_struct_layout() }
                 f_size = fl.size
                 f_align = fl.align
@@ -2500,7 +2533,7 @@ fn struct_layout_body(in pool: TypePool, id: u32, inout active: SmallTypeSet) ->
     }
     var field_layouts = Vec.[TypeLayout].with_capacity(fn_len)
     for i in 0usize..fn_len {
-        let fl = layout_impl(pool, pool.structs[p].fields[i].ty, inout active)
+        let fl = layout_impl(pool, pool.structs[p].fields[i].ty, inout active, ptr_sz)
         if !fl.valid { return empty_struct_layout() }
         Vec.push(inout field_layouts, fl)
         Vec.push(inout res.physical_order, u32.trunc(i))
@@ -2582,19 +2615,19 @@ fn struct_layout_body(in pool: TypePool, id: u32, inout active: SmallTypeSet) ->
     res
 }
 
-fn struct_layout_impl(in pool: TypePool, id: u32, inout active: SmallTypeSet) -> StructLayout needs Alloc {
+fn struct_layout_impl(in pool: TypePool, id: u32, inout active: SmallTypeSet, ptr_size: u64) -> StructLayout needs Alloc {
     if kind_of(pool, id) != TK_STRUCT {
         return empty_struct_layout()
     }
     if !small_type_set_insert(inout active, id) {
         return empty_struct_layout()
     }
-    let res = struct_layout_body(pool, id, inout active)
+    let res = struct_layout_body(pool, id, inout active, ptr_size)
     small_type_set_pop(inout active)
     res
 }
 
-fn layout_primitive_fast(in pool: TypePool, id: u32, k: u8) -> Option[TypeLayout] {
+fn layout_primitive_fast(in pool: TypePool, id: u32, k: u8, ptr_size: u64) -> Option[TypeLayout] {
     if (k == TK_ERROR) or (k == TK_NEVER) { return Option.[TypeLayout].Some(empty_type_layout()) }
     if (k == TK_UNIT) or (k == TK_BOOL) or (k == TK_I8) or (k == TK_U8) {
         return Option.[TypeLayout].Some(TypeLayout.{ size: 1u64, align: 1u64, has_padding: false, valid: true })
@@ -2629,8 +2662,8 @@ fn layout_primitive_fast(in pool: TypePool, id: u32, k: u8) -> Option[TypeLayout
     if (k == TK_I128) or (k == TK_U128) {
         return Option.[TypeLayout].Some(TypeLayout.{ size: 16u64, align: 16u64, has_padding: false, valid: true })
     }
-    let ptr_sz = u64.from(size_of.[usize]())
-    let ptr_al = u64.from(align_of.[usize]())
+    let ptr_sz = effective_ptr_size(ptr_size)
+    let ptr_al = ptr_sz
     if (k == TK_ISIZE) or (k == TK_USIZE) or (k == TK_CSTR) or (k == TK_CPTR) {
         return Option.[TypeLayout].Some(TypeLayout.{ size: ptr_sz, align: ptr_al, has_padding: false, valid: true })
     }
@@ -2649,16 +2682,16 @@ fn layout_primitive_fast(in pool: TypePool, id: u32, k: u8) -> Option[TypeLayout
     Option.[TypeLayout].None
 }
 
-fn layout_composite_body(in pool: TypePool, id: u32, k: u8, inout active: SmallTypeSet) -> TypeLayout needs Alloc {
+fn layout_composite_body(in pool: TypePool, id: u32, k: u8, inout active: SmallTypeSet, ptr_size: u64) -> TypeLayout needs Alloc {
     if k == TK_ATOMIC {
-        return layout_impl(pool, pool.atomics[usize.from(payload_of(pool, id))], inout active)
+        return layout_impl(pool, pool.atomics[usize.from(payload_of(pool, id))], inout active, ptr_size)
     }
     if k == TK_DISTINCT {
-        return layout_impl(pool, pool.distincts[usize.from(payload_of(pool, id))].underlying, inout active)
+        return layout_impl(pool, pool.distincts[usize.from(payload_of(pool, id))].underlying, inout active, ptr_size)
     }
     if k == TK_ARRAY {
         let ai = pool.arrays[usize.from(payload_of(pool, id))]
-        let el = layout_impl(pool, ai.elem, inout active)
+        let el = layout_impl(pool, ai.elem, inout active, ptr_size)
         if !el.valid { return empty_type_layout() }
         let cnt = if ai.length == 0u64 { 1u64 } else { ai.length }
         match mul_u64(el.size, cnt) {
@@ -2673,7 +2706,7 @@ fn layout_composite_body(in pool: TypePool, id: u32, k: u8, inout active: SmallT
         var max_al: u64 = 1u64
         var has_pad = false
         for i in 0usize..en {
-            let el = layout_impl(pool, pool.tuples[p].elems[i], inout active)
+            let el = layout_impl(pool, pool.tuples[p].elems[i], inout active, ptr_size)
             if !el.valid { return empty_type_layout() }
             var aligned: u64 = 0u64
             match align_up_u64(offset, el.align) {
@@ -2697,7 +2730,7 @@ fn layout_composite_body(in pool: TypePool, id: u32, k: u8, inout active: SmallT
     }
     if k == TK_OPTION {
         let inner = pool.options[usize.from(payload_of(pool, id))]
-        let il = layout_impl(pool, inner, inout active)
+        let il = layout_impl(pool, inner, inout active, ptr_size)
         if !il.valid { return empty_type_layout() }
         let al = max_u64(1u64, il.align)
         var off: u64 = 0u64
@@ -2728,7 +2761,7 @@ fn layout_composite_body(in pool: TypePool, id: u32, k: u8, inout active: SmallT
             var v_off: u64 = 0u64
             var v_al: u64 = 1u64
             for j in 0usize..pn {
-                let pl = layout_impl(pool, pool.enums[p].variants[i].payloads[j], inout active)
+                let pl = layout_impl(pool, pool.enums[p].variants[i].payloads[j], inout active, ptr_size)
                 if !pl.valid { return empty_type_layout() }
                 var aligned: u64 = 0u64
                 match align_up_u64(v_off, pl.align) {
@@ -2776,52 +2809,69 @@ fn layout_composite_body(in pool: TypePool, id: u32, k: u8, inout active: SmallT
     empty_type_layout()
 }
 
-fn layout_impl(in pool: TypePool, id: u32, inout active: SmallTypeSet) -> TypeLayout needs Alloc {
+fn layout_impl(in pool: TypePool, id: u32, inout active: SmallTypeSet, ptr_size: u64) -> TypeLayout needs Alloc {
     let k = kind_of(pool, id)
     if k == TK_STRUCT {
-        let sl = struct_layout_impl(pool, id, inout active)
+        let sl = struct_layout_impl(pool, id, inout active, ptr_size)
         if !sl.valid { return empty_type_layout() }
         let zp = pool.structs[usize.from(payload_of(pool, id))].is_zero_pad
         return TypeLayout.{ size: sl.size, align: sl.align, has_padding: if zp { false } else { sl.has_padding }, valid: true }
     }
-    match layout_primitive_fast(pool, id, k) {
+    match layout_primitive_fast(pool, id, k, ptr_size) {
         .Some(tl) => { return tl }
         .None => {}
     }
     if !small_type_set_insert(inout active, id) {
         return empty_type_layout()
     }
-    let res = layout_composite_body(pool, id, k, inout active)
+    let res = layout_composite_body(pool, id, k, inout active, ptr_size)
     small_type_set_pop(inout active)
     res
 }
 
-pub fn struct_layout_of(in pool: TypePool, id: u32) -> StructLayout needs Alloc {
+pub fn struct_layout_of_for_ptr_size(in pool: TypePool, id: u32, ptr_size: u64) -> StructLayout needs Alloc {
     if kind_of(pool, id) != TK_STRUCT {
         return empty_struct_layout()
     }
     var visited = small_type_set_new()
-    struct_layout_impl(pool, id, inout visited)
+    struct_layout_impl(pool, id, inout visited, effective_ptr_size(ptr_size))
 }
 
-pub fn layout_of(in pool: TypePool, id: u32) -> TypeLayout needs Alloc {
+pub fn struct_layout_of(in pool: TypePool, id: u32) -> StructLayout needs Alloc {
+    struct_layout_of_for_ptr_size(pool, id, u64.from(size_of.[usize]()))
+}
+
+pub fn layout_of_for_ptr_size(in pool: TypePool, id: u32, ptr_size: u64) -> TypeLayout needs Alloc {
+    let ps = effective_ptr_size(ptr_size)
     let k = kind_of(pool, id)
-    match layout_primitive_fast(pool, id, k) {
+    match layout_primitive_fast(pool, id, k, ps) {
         .Some(tl) => { return tl }
         .None => {}
     }
     var visited = small_type_set_new()
-    layout_impl(pool, id, inout visited)
+    layout_impl(pool, id, inout visited, ps)
 }
 
-pub fn size_of_type(in pool: TypePool, id: u32) -> Option[u64] needs Alloc {
-    let l = layout_of(pool, id)
+pub fn layout_of(in pool: TypePool, id: u32) -> TypeLayout needs Alloc {
+    layout_of_for_ptr_size(pool, id, u64.from(size_of.[usize]()))
+}
+
+pub fn size_of_type_for_ptr_size(in pool: TypePool, id: u32, ptr_size: u64) -> Option[u64] needs Alloc {
+    let l = layout_of_for_ptr_size(pool, id, ptr_size)
     if l.valid { Option.[u64].Some(l.size) } else { Option.[u64].None }
 }
 
-pub fn align_of_type(in pool: TypePool, id: u32) -> Option[u64] needs Alloc {
-    let l = layout_of(pool, id)
+pub fn align_of_type_for_ptr_size(in pool: TypePool, id: u32, ptr_size: u64) -> Option[u64] needs Alloc {
+    let l = layout_of_for_ptr_size(pool, id, ptr_size)
     if l.valid { Option.[u64].Some(l.align) } else { Option.[u64].None }
+}
+
+pub fn size_of_type(in pool: TypePool, id: u32) -> Option[u64] needs Alloc {
+    size_of_type_for_ptr_size(pool, id, u64.from(size_of.[usize]()))
+}
+
+pub fn align_of_type(in pool: TypePool, id: u32) -> Option[u64] needs Alloc {
+    align_of_type_for_ptr_size(pool, id, u64.from(size_of.[usize]()))
 }
 
 pub fn offset_of_field(in pool: TypePool, struct_ty: u32, field_sym: u32) -> Option[u64] needs Alloc {
@@ -3758,4 +3808,157 @@ test "type pool traits layouts and formatting" {
     assert(!is_flat(pool, outer_ty))
     assert(!is_plain(pool, outer_ty))
     assert(needs_drop(pool, outer_ty))
+}
+
+test "pointer-width parameterized layouts match 32-bit and 64-bit abi rules" {
+    var strings = intern.new()
+    var pool = new()
+
+    // 1. Scalar pointer-width types, slices, pointers, and dynamic containers.
+    let ptr_u8 = intern_c_ptr(inout pool, TY_U8, false)
+    let slice_u8 = intern_view_slice(inout pool, TY_U8, false)
+    let vec_i32 = intern_vec(inout pool, TY_I32)
+
+    let l_usize_32 = layout_of_for_ptr_size(pool, TY_USIZE, 4u64)
+    let l_usize_64 = layout_of_for_ptr_size(pool, TY_USIZE, 8u64)
+    assert(l_usize_32.valid and (l_usize_32.size == 4u64) and (l_usize_32.align == 4u64))
+    assert(l_usize_64.valid and (l_usize_64.size == 8u64) and (l_usize_64.align == 8u64))
+
+    let l_isize_32 = layout_of_for_ptr_size(pool, TY_ISIZE, 4u64)
+    let l_isize_64 = layout_of_for_ptr_size(pool, TY_ISIZE, 8u64)
+    assert(l_isize_32.valid and (l_isize_32.size == 4u64) and (l_isize_32.align == 4u64))
+    assert(l_isize_64.valid and (l_isize_64.size == 8u64) and (l_isize_64.align == 8u64))
+
+    let l_ptr_32 = layout_of_for_ptr_size(pool, ptr_u8, 4u64)
+    let l_ptr_64 = layout_of_for_ptr_size(pool, ptr_u8, 8u64)
+    assert(l_ptr_32.valid and (l_ptr_32.size == 4u64) and (l_ptr_32.align == 4u64))
+    assert(l_ptr_64.valid and (l_ptr_64.size == 8u64) and (l_ptr_64.align == 8u64))
+
+    let l_slice_32 = layout_of_for_ptr_size(pool, slice_u8, 4u64)
+    let l_slice_64 = layout_of_for_ptr_size(pool, slice_u8, 8u64)
+    assert(l_slice_32.valid and (l_slice_32.size == 8u64) and (l_slice_32.align == 4u64))
+    assert(l_slice_64.valid and (l_slice_64.size == 16u64) and (l_slice_64.align == 8u64))
+
+    let l_vec_32 = layout_of_for_ptr_size(pool, vec_i32, 4u64)
+    let l_vec_64 = layout_of_for_ptr_size(pool, vec_i32, 8u64)
+    assert(l_vec_32.valid and (l_vec_32.size == 12u64) and (l_vec_32.align == 4u64))
+    assert(l_vec_64.valid and (l_vec_64.size == 24u64) and (l_vec_64.align == 8u64))
+
+    // 2. Non-@repr(C) struct reorders fields by pointer-width-dependent alignment and size.
+    let f0 = intern.intern(inout strings, "tag")
+    let f1 = intern.intern(inout strings, "ptr")
+    let f2 = intern.intern(inout strings, "wide")
+    var def_si = make_struct_info(intern.intern(inout strings, "PtrDef"), ast.INVALID_NODE, 0u32, true)
+    Vec.push(inout def_si.fields, FieldInfo.{ name: f0, ty: TY_U8, is_cold: false })
+    Vec.push(inout def_si.fields, FieldInfo.{ name: f1, ty: TY_USIZE, is_cold: false })
+    Vec.push(inout def_si.fields, FieldInfo.{ name: f2, ty: TY_U64, is_cold: false })
+    let def_ty = add_struct(inout pool, move def_si)
+
+    let d32 = struct_layout_of_for_ptr_size(pool, def_ty, 4u64)
+    assert(d32.valid and (d32.size == 16u64) and (d32.align == 8u64))
+    assert(d32.physical_order[0usize] == 2u32)
+    assert(d32.physical_order[1usize] == 1u32)
+    assert(d32.physical_order[2usize] == 0u32)
+    assert(d32.fields[2usize].byte_offset == 0u64)
+    assert(d32.fields[1usize].byte_offset == 8u64)
+    assert(d32.fields[0usize].byte_offset == 12u64)
+
+    let d64 = struct_layout_of_for_ptr_size(pool, def_ty, 8u64)
+    assert(d64.valid and (d64.size == 24u64) and (d64.align == 8u64))
+    assert(d64.physical_order[0usize] == 1u32)
+    assert(d64.physical_order[1usize] == 2u32)
+    assert(d64.physical_order[2usize] == 0u32)
+    assert(d64.fields[1usize].byte_offset == 0u64)
+    assert(d64.fields[2usize].byte_offset == 8u64)
+    assert(d64.fields[0usize].byte_offset == 16u64)
+
+    // 3. @repr(C) struct keeps declaration order under both 32-bit and 64-bit pointers.
+    var c_si = make_struct_info(intern.intern(inout strings, "PtrC"), ast.INVALID_NODE, 0u32, true)
+    c_si.layout_kind = LAYOUT_REPR_C
+    Vec.push(inout c_si.fields, FieldInfo.{ name: f0, ty: TY_U8, is_cold: false })
+    Vec.push(inout c_si.fields, FieldInfo.{ name: f1, ty: TY_USIZE, is_cold: false })
+    let c_ty = add_struct(inout pool, move c_si)
+
+    let c32 = struct_layout_of_for_ptr_size(pool, c_ty, 4u64)
+    assert(c32.valid and (c32.size == 8u64) and (c32.align == 4u64))
+    assert((c32.fields[0usize].byte_offset == 0u64) and (c32.fields[1usize].byte_offset == 4u64))
+
+    let c64 = struct_layout_of_for_ptr_size(pool, c_ty, 8u64)
+    assert(c64.valid and (c64.size == 16u64) and (c64.align == 8u64))
+    assert((c64.fields[0usize].byte_offset == 0u64) and (c64.fields[1usize].byte_offset == 8u64))
+
+    // 4. Tagged and payloadless enums reflect pointer width in payloads only.
+    var plain_ei = make_enum_info(intern.intern(inout strings, "PlainE"), ast.INVALID_NODE, 0u32, true)
+    Vec.push(
+        inout plain_ei.variants,
+        VariantInfo.{
+            name: intern.intern(inout strings, "A"),
+            payloads: Vec.[u32].new(),
+            value: 0i64,
+            has_explicit_value: false,
+        },
+    )
+    let plain_e = add_enum(inout pool, move plain_ei)
+    assert(!enum_has_payload(pool, plain_e))
+    let pe32 = layout_of_for_ptr_size(pool, plain_e, 4u64)
+    let pe64 = layout_of_for_ptr_size(pool, plain_e, 8u64)
+    assert(pe32.valid and (pe32.size == 4u64) and (pe32.align == 4u64))
+    assert(pe64.valid and (pe64.size == 4u64) and (pe64.align == 4u64))
+
+    var tagged_ei = make_enum_info(intern.intern(inout strings, "TaggedE"), ast.INVALID_NODE, 0u32, true)
+    var payloads = Vec.[u32].new()
+    Vec.push(inout payloads, TY_USIZE)
+    Vec.push(
+        inout tagged_ei.variants,
+        VariantInfo.{
+            name: intern.intern(inout strings, "Ptr"),
+            payloads: move payloads,
+            value: 0i64,
+            has_explicit_value: false,
+        },
+    )
+    let tagged_e = add_enum(inout pool, move tagged_ei)
+    assert(enum_has_payload(pool, tagged_e))
+    let te32 = layout_of_for_ptr_size(pool, tagged_e, 4u64)
+    let te64 = layout_of_for_ptr_size(pool, tagged_e, 8u64)
+    assert(te32.valid and (te32.size == 8u64) and (te32.align == 4u64))
+    assert(te64.valid and (te64.size == 16u64) and (te64.align == 8u64))
+
+    // 5. Shared SIMD 128-bit predicate, distinct unwrapping, and host pointer-width fallback.
+    let v4f32 = intern_simd_vec(inout pool, TY_F32, 4u32)
+    let v8f32 = intern_simd_vec(inout pool, TY_F32, 8u32)
+    assert(is_simd_128(pool, v4f32))
+    assert(!is_simd_128(pool, v8f32))
+
+    let dist_e = add_distinct(
+        inout pool,
+        DistinctInfo.{
+            name: intern.intern(inout strings, "TaggedAlias"),
+            decl_node: ast.INVALID_NODE,
+            module_id: 0u32,
+            is_pub: true,
+            is_generic_inst: false,
+            generic_args: Vec.[GenericArgDisplay].new(),
+            underlying: tagged_e,
+        },
+    )
+    assert(unwrap_distinct(pool, dist_e) == tagged_e)
+    assert(enum_has_payload(pool, dist_e))
+
+    let dist_v = add_distinct(
+        inout pool,
+        DistinctInfo.{
+            name: intern.intern(inout strings, "Vec4Alias"),
+            decl_node: ast.INVALID_NODE,
+            module_id: 0u32,
+            is_pub: true,
+            is_generic_inst: false,
+            generic_args: Vec.[GenericArgDisplay].new(),
+            underlying: v4f32,
+        },
+    )
+    assert(unwrap_distinct(pool, dist_v) == v4f32)
+    assert(is_simd_128(pool, dist_v))
+
+    assert(layout_of_for_ptr_size(pool, TY_USIZE, 0u64).size == u64.from(size_of.[usize]()))
 }
