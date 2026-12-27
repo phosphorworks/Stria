@@ -1,0 +1,864 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+module std/collections/stable_vec
+
+// Element capacity of chunk 0 (2^4 = 16). Each subsequent chunk doubles in size.
+pub const FIRST_CHUNK_CAP: usize = 16usize
+const FIRST_CHUNK_SHIFT: usize = 4usize
+
+// Maximum number of power-of-two chunks on 64-bit targets (chunks 0..47 hold 2^52 - 16 elements).
+pub const MAX_CHUNKS: usize = 48usize
+
+// Maximum number of power-of-two chunks on 32-bit targets (chunks 0..27 hold 2^32 - 16 elements).
+const MAX_CHUNKS_32: usize = 28usize
+
+// Maximum total elements addressable on 64-bit targets (2^52 - 16).
+pub const MAX_CAPACITY_64: u64 = (16u64 << 48u64) - 16u64
+
+// Returns the maximum number of chunks supported for the target usize width.
+pub fn max_chunks() -> usize {
+    if size_of.[usize]() >= 8usize {
+        MAX_CHUNKS
+    } else {
+        MAX_CHUNKS_32
+    }
+}
+
+// Returns the maximum total elements addressable for the target usize width without shift or addition overflow.
+pub fn max_capacity() -> usize {
+    if size_of.[usize]() >= 8usize {
+        usize.trunc(MAX_CAPACITY_64)
+    } else {
+        let half = FIRST_CHUNK_CAP << 27usize
+        (half - FIRST_CHUNK_CAP) + half
+    }
+}
+
+// Computes floor(log2(x)) for any nonzero 64-bit integer in O(1) time.
+fn floor_log2_u64(x: u64) -> usize {
+    var v = x
+    var r: usize = 0usize
+    if v >= 0x1_0000_0000u64 {
+        v = v >> 32u64
+        r = r + 32usize
+    }
+    if v >= 0x1_0000u64 {
+        v = v >> 16u64
+        r = r + 16usize
+    }
+    if v >= 0x100u64 {
+        v = v >> 8u64
+        r = r + 8usize
+    }
+    if v >= 0x10u64 {
+        v = v >> 4u64
+        r = r + 4usize
+    }
+    if v >= 0x4u64 {
+        v = v >> 2u64
+        r = r + 2usize
+    }
+    if v >= 0x2u64 {
+        r = r + 1usize
+    }
+    r
+}
+
+// Returns the fixed element capacity of chunk chunk_idx (16 << chunk_idx), or 0 if out of range.
+pub fn chunk_capacity_for(chunk_idx: usize) -> usize {
+    if chunk_idx >= max_chunks() {
+        return 0usize
+    }
+    FIRST_CHUNK_CAP << chunk_idx
+}
+
+// Maps logical index idx to its permanent (chunk_index, offset_in_chunk) in O(1) time.
+// Traps if idx >= max_capacity().
+pub fn locate(idx: usize) -> (usize, usize) {
+    assert(idx < max_capacity())
+    let shifted = idx + FIRST_CHUNK_CAP
+    let msb = floor_log2_u64(u64.from(shifted))
+    let chunk_idx = msb - FIRST_CHUNK_SHIFT
+    let offset = shifted - (1usize << msb)
+    (chunk_idx, offset)
+}
+
+// Chunked append-only vector with pointer-stable growth.
+// Chunks grow in powers of two (16, 32, 64, 128, ...) and never reallocate once created.
+// The chunk directory reserves max_chunks() slots on first allocation and never reallocates either.
+pub struct StableVec[T] {
+    chunks: Vec[Vec[T]],
+    len: usize,
+    total_cap: usize,
+}
+
+fn alloc_next_chunk[T](inout sv: StableVec[T]) needs Alloc {
+    let next_idx = Vec.len(sv.chunks)
+    let limit = max_chunks()
+    assert(next_idx < limit)
+    if Vec.capacity(sv.chunks) == 0usize {
+        Vec.reserve(inout sv.chunks, limit)
+    }
+    let chunk_cap = FIRST_CHUNK_CAP << next_idx
+    let chunk = Vec.[T].with_capacity(chunk_cap)
+    Vec.push(inout sv.chunks, move chunk)
+    sv.total_cap = sv.total_cap + chunk_cap
+}
+
+impl[T] StableVec[T] {
+    // Creates an empty StableVec with zero heap allocations.
+    pub fn new() -> Self {
+        Self.{
+            chunks: Vec.[Vec[T]].new(),
+            len: 0usize,
+            total_cap: 0usize,
+        }
+    }
+
+    // Creates an empty StableVec with enough preallocated chunks for at least min_cap elements.
+    pub fn with_capacity(min_cap: usize) -> Self needs Alloc {
+        assert(min_cap <= max_capacity())
+        var sv = Self.new()
+        loop {
+            if sv.total_cap >= min_cap {
+                break
+            }
+            alloc_next_chunk(inout sv)
+        }
+        move sv
+    }
+
+    // Returns the number of live elements stored in sv.
+    pub fn len(in sv: Self) -> usize {
+        sv.len
+    }
+
+    // Reports whether sv contains zero elements.
+    pub fn is_empty(in sv: Self) -> bool {
+        sv.len == 0usize
+    }
+
+    // Returns the total capacity across all currently allocated chunks.
+    pub fn capacity(in sv: Self) -> usize {
+        sv.total_cap
+    }
+
+    // Returns the number of currently allocated chunks.
+    pub fn chunk_count(in sv: Self) -> usize {
+        Vec.len(sv.chunks)
+    }
+
+    // Returns the number of live elements in chunk chunk_idx.
+    pub fn chunk_len(in sv: Self, chunk_idx: usize) -> usize {
+        assert(chunk_idx < Vec.len(sv.chunks))
+        Vec.len(sv.chunks[chunk_idx])
+    }
+
+    // Returns the fixed capacity of chunk chunk_idx.
+    pub fn chunk_capacity(in sv: Self, chunk_idx: usize) -> usize {
+        assert(chunk_idx < Vec.len(sv.chunks))
+        Vec.capacity(sv.chunks[chunk_idx])
+    }
+
+    // Returns an immutable slice view of all live elements in chunk chunk_idx.
+    pub fn chunk_slice(in sv: Self, chunk_idx: usize) -> view [T] {
+        assert(chunk_idx < Vec.len(sv.chunks))
+        Vec.as_slice(sv.chunks[chunk_idx])
+    }
+
+    // Returns a mutable slice view of all live elements in chunk chunk_idx.
+    pub fn chunk_mut_slice(inout sv: Self, chunk_idx: usize) -> view mut [T] {
+        assert(chunk_idx < Vec.len(sv.chunks))
+        Vec.as_mut_slice(inout sv.chunks[chunk_idx])
+    }
+
+    // Returns a single-element immutable slice view of element idx in its pinned chunk.
+    pub fn elem_slice(in sv: Self, idx: usize) -> view [T] {
+        assert(idx < sv.len)
+        let coords = locate(idx)
+        Slice.sub(Vec.as_slice(sv.chunks[coords.0]), coords.1, coords.1 + 1usize)
+    }
+
+    // Returns a single-element mutable slice view of element idx in its pinned chunk.
+    pub fn elem_mut_slice(inout sv: Self, idx: usize) -> view mut [T] {
+        assert(idx < sv.len)
+        let coords = locate(idx)
+        Slice.sub(Vec.as_mut_slice(inout sv.chunks[coords.0]), coords.1, coords.1 + 1usize)
+    }
+
+    // Preallocates chunks so sv can hold at least additional more elements without allocating.
+    pub fn reserve(inout sv: Self, additional: usize) needs Alloc {
+        assert(additional <= (max_capacity() - sv.len))
+        let needed = sv.len + additional
+        loop {
+            if sv.total_cap >= needed {
+                break
+            }
+            alloc_next_chunk(inout sv)
+        }
+    }
+
+    // Appends val to sv without relocating any existing element and returns its permanent index.
+    pub fn push(inout sv: Self, move val: T) -> usize needs Alloc {
+        assert(sv.len < max_capacity())
+        let idx = sv.len
+        let coords = locate(idx)
+        let ci = coords.0
+        if ci >= Vec.len(sv.chunks) {
+            assert(ci == Vec.len(sv.chunks))
+            alloc_next_chunk(inout sv)
+        }
+        assert(Vec.len(sv.chunks[ci]) < Vec.capacity(sv.chunks[ci]))
+        Vec.push(inout sv.chunks[ci], move val)
+        sv.len = idx + 1usize
+        idx
+    }
+
+    // Replaces the element at idx in place with val, returning false if idx is out of bounds.
+    pub fn set(inout sv: Self, idx: usize, move val: T) -> bool {
+        if idx >= sv.len {
+            return false
+        }
+        let coords = locate(idx)
+        sv.chunks[coords.0][coords.1] = move val
+        true
+    }
+
+    // Runs f with a shared borrow of element idx in O(1) time, or returns None if out of bounds.
+    pub fn with_ref[R](in sv: Self, idx: usize, f: fn(in T) -> R) -> Option[R] {
+        if idx >= sv.len {
+            return Option.[R].None
+        }
+        let coords = locate(idx)
+        Option.[R].Some(f(in sv.chunks[coords.0][coords.1]))
+    }
+
+    // Runs f with exclusive mutable access to element idx in O(1) time, or returns None if out of bounds.
+    pub fn with_mut[R](inout sv: Self, idx: usize, f: fn mut(inout T) -> R) -> Option[R] {
+        if idx >= sv.len {
+            return Option.[R].None
+        }
+        var cb = f
+        let coords = locate(idx)
+        Option.[R].Some(cb(inout sv.chunks[coords.0][coords.1]))
+    }
+
+    // Runs an allocating closure f with exclusive mutable access to element idx, or returns None if out of bounds.
+    pub fn with_mut_alloc[R](inout sv: Self, idx: usize, f: fn mut(inout T) -> R needs Alloc) -> Option[R] needs Alloc {
+        if idx >= sv.len {
+            return Option.[R].None
+        }
+        var cb = f
+        let coords = locate(idx)
+        Option.[R].Some(cb(inout sv.chunks[coords.0][coords.1]))
+    }
+
+    // Visits every live element in insertion order with its index and a shared borrow.
+    pub fn for_each(in sv: Self, f: fn mut(usize, in T)) {
+        var cb = f
+        var idx: usize = 0usize
+        let nc = Vec.len(sv.chunks)
+        for ci in 0usize..nc {
+            let clen = Vec.len(sv.chunks[ci])
+            for off in 0usize..clen {
+                cb(idx, in sv.chunks[ci][off])
+                idx = idx + 1usize
+            }
+        }
+    }
+
+    // Visits every live element in insertion order with its index and exclusive mutable access.
+    pub fn for_each_mut(inout sv: Self, f: fn mut(usize, inout T)) {
+        var cb = f
+        var idx: usize = 0usize
+        let nc = Vec.len(sv.chunks)
+        for ci in 0usize..nc {
+            let clen = Vec.len(sv.chunks[ci])
+            for off in 0usize..clen {
+                cb(idx, inout sv.chunks[ci][off])
+                idx = idx + 1usize
+            }
+        }
+    }
+
+    // Drops all live elements while retaining allocated chunks for reuse.
+    pub fn clear(inout sv: Self) {
+        var ci = Vec.len(sv.chunks)
+        loop {
+            if ci == 0usize {
+                break
+            }
+            ci = ci - 1usize
+            Vec.clear(inout sv.chunks[ci])
+        }
+        sv.len = 0usize
+    }
+
+    // Frees trailing empty chunks without moving any live elements.
+    pub fn shrink_to_fit(inout sv: Self) {
+        loop {
+            let nc = Vec.len(sv.chunks)
+            if nc == 0usize {
+                break
+            }
+            let last = nc - 1usize
+            if Vec.len(sv.chunks[last]) > 0usize {
+                break
+            }
+            let freed_cap = FIRST_CHUNK_CAP << last
+            let _ = Vec.pop(inout sv.chunks)
+            sv.total_cap = sv.total_cap - freed_cap
+        }
+    }
+
+    // Drops all live elements and frees every chunk and the chunk directory.
+    pub fn clear_and_free(inout sv: Self) {
+        sv.chunks = Vec.[Vec[T]].new()
+        sv.len = 0usize
+        sv.total_cap = 0usize
+    }
+}
+
+impl[T: Plain] StableVec[T] {
+    // Returns a copy of the Plain element at idx in O(1) time, or None if idx is out of bounds.
+    pub fn get(in sv: Self, idx: usize) -> Option[T] {
+        if idx >= sv.len {
+            return Option.[T].None
+        }
+        let coords = locate(idx)
+        Option.[T].Some(sv.chunks[coords.0][coords.1])
+    }
+
+    // Appends all elements from src without relocating any existing element.
+    pub fn extend_from_slice(inout sv: Self, src: view [T]) needs Alloc {
+        let n = Slice.len(src)
+        if n == 0usize {
+            return
+        }
+        Self.reserve(inout sv, n)
+        for i in 0usize..n {
+            let _ = Self.push(inout sv, src[i])
+        }
+    }
+}
+
+// ============================================================================
+// Inline unit tests
+// ============================================================================
+
+test "stable vec locate chunk math across boundaries" {
+    assert(chunk_capacity_for(0usize) == 16usize)
+    assert(chunk_capacity_for(1usize) == 32usize)
+    assert(chunk_capacity_for(2usize) == 64usize)
+    assert(chunk_capacity_for(3usize) == 128usize)
+    assert(chunk_capacity_for(4usize) == 256usize)
+    assert(chunk_capacity_for(5usize) == 512usize)
+    assert(chunk_capacity_for(6usize) == 1024usize)
+    assert(chunk_capacity_for(max_chunks()) == 0usize)
+    assert(chunk_capacity_for(max_chunks() + 1usize) == 0usize)
+    assert(chunk_capacity_for(MAX_CHUNKS + 1usize) == 0usize)
+
+    let c0 = locate(0usize)
+    assert((c0.0 == 0usize) and (c0.1 == 0usize))
+    let c15 = locate(15usize)
+    assert((c15.0 == 0usize) and (c15.1 == 15usize))
+
+    let c16 = locate(16usize)
+    assert((c16.0 == 1usize) and (c16.1 == 0usize))
+    let c47 = locate(47usize)
+    assert((c47.0 == 1usize) and (c47.1 == 31usize))
+
+    let c48 = locate(48usize)
+    assert((c48.0 == 2usize) and (c48.1 == 0usize))
+    let c111 = locate(111usize)
+    assert((c111.0 == 2usize) and (c111.1 == 63usize))
+
+    let c112 = locate(112usize)
+    assert((c112.0 == 3usize) and (c112.1 == 0usize))
+    let c239 = locate(239usize)
+    assert((c239.0 == 3usize) and (c239.1 == 127usize))
+
+    let c240 = locate(240usize)
+    assert((c240.0 == 4usize) and (c240.1 == 0usize))
+    let c495 = locate(495usize)
+    assert((c495.0 == 4usize) and (c495.1 == 255usize))
+
+    let c496 = locate(496usize)
+    assert((c496.0 == 5usize) and (c496.1 == 0usize))
+    let c1007 = locate(1007usize)
+    assert((c1007.0 == 5usize) and (c1007.1 == 511usize))
+
+    let c1008 = locate(1008usize)
+    assert((c1008.0 == 6usize) and (c1008.1 == 0usize))
+    let c2031 = locate(2031usize)
+    assert((c2031.0 == 6usize) and (c2031.1 == 1023usize))
+
+    // Exercise upper branches of floor_log2_u64 (>= 2^16 and >= 2^32) and the last addressable slot.
+    let c65536 = locate(65536usize)
+    assert((c65536.0 == 12usize) and (c65536.1 == 16usize))
+    let c100000 = locate(100000usize)
+    assert((c100000.0 == 12usize) and (c100000.1 == 34480usize))
+
+    if size_of.[usize]() >= 8usize {
+        assert(max_chunks() == MAX_CHUNKS)
+        assert(max_capacity() == usize.trunc(MAX_CAPACITY_64))
+        let c_hi32 = locate(usize.trunc(0x1_0000_0000u64))
+        assert((c_hi32.0 == 28usize) and (c_hi32.1 == 16usize))
+        assert(chunk_capacity_for(47usize) == usize.trunc(16u64 << 47u64))
+    }
+
+    let last_chunk = max_chunks() - 1usize
+    let last_cap = chunk_capacity_for(last_chunk)
+    let c_last = locate(max_capacity() - 1usize)
+    assert((c_last.0 == last_chunk) and (c_last.1 == (last_cap - 1usize)))
+}
+
+test "stable vec empty state with_capacity growth and boundary lookups" {
+    var empty = StableVec.[i32].new()
+    assert(StableVec.is_empty(in empty))
+    assert(StableVec.len(in empty) == 0usize)
+    assert(StableVec.capacity(in empty) == 0usize)
+    assert(StableVec.chunk_count(in empty) == 0usize)
+    match StableVec.get(in empty, 0usize) {
+        .Some(_) => assert(false),
+        .None => {},
+    }
+    assert(!StableVec.set(inout empty, 0usize, 7))
+    match StableVec.with_ref.[i32](in empty, 0usize, |in x| x) {
+        .Some(_) => assert(false),
+        .None => {},
+    }
+    match StableVec.with_mut.[i32](inout empty, 0usize, |inout x| x) {
+        .Some(_) => assert(false),
+        .None => {},
+    }
+
+    // with_capacity(0) allocates no chunks. with_capacity(50) allocates chunks 0, 1, and 2 (cap 112).
+    var pre0 = StableVec.[i32].with_capacity(0usize)
+    assert(StableVec.chunk_count(in pre0) == 0usize)
+    assert(StableVec.capacity(in pre0) == 0usize)
+
+    var pre50 = StableVec.[i32].with_capacity(50usize)
+    assert(StableVec.is_empty(in pre50))
+    assert(StableVec.chunk_count(in pre50) == 3usize)
+    assert(StableVec.capacity(in pre50) == 112usize)
+    assert(StableVec.chunk_capacity(in pre50, 0usize) == 16usize)
+    assert(StableVec.chunk_capacity(in pre50, 1usize) == 32usize)
+    assert(StableVec.chunk_capacity(in pre50, 2usize) == 64usize)
+
+    // Push 1100 elements across 7 chunks (16 + 32 + 64 + 128 + 256 + 512 + 1024 = 2032 capacity).
+    var sv = StableVec.[u64].new()
+    for i in 0usize..1100usize {
+        let idx = StableVec.push(inout sv, u64.from(i) * 10u64 + 3u64)
+        assert(idx == i)
+    }
+    assert(!StableVec.is_empty(in sv))
+    assert(StableVec.len(in sv) == 1100usize)
+    assert(StableVec.chunk_count(in sv) == 7usize)
+    assert(StableVec.capacity(in sv) == 2032usize)
+
+    // Verify every chunk kept its exact power-of-two capacity and expected live count.
+    assert((StableVec.chunk_capacity(in sv, 0usize) == 16usize) and (StableVec.chunk_len(in sv, 0usize) == 16usize))
+    assert((StableVec.chunk_capacity(in sv, 1usize) == 32usize) and (StableVec.chunk_len(in sv, 1usize) == 32usize))
+    assert((StableVec.chunk_capacity(in sv, 2usize) == 64usize) and (StableVec.chunk_len(in sv, 2usize) == 64usize))
+    assert((StableVec.chunk_capacity(in sv, 3usize) == 128usize) and (StableVec.chunk_len(in sv, 3usize) == 128usize))
+    assert((StableVec.chunk_capacity(in sv, 4usize) == 256usize) and (StableVec.chunk_len(in sv, 4usize) == 256usize))
+    assert((StableVec.chunk_capacity(in sv, 5usize) == 512usize) and (StableVec.chunk_len(in sv, 5usize) == 512usize))
+    assert((StableVec.chunk_capacity(in sv, 6usize) == 1024usize) and (StableVec.chunk_len(in sv, 6usize) == 92usize))
+
+    // Verify all 1100 elements and out-of-bounds guards.
+    for i in 0usize..1100usize {
+        match StableVec.get(in sv, i) {
+            .Some(v) => assert(v == ((u64.from(i) * 10u64) + 3u64)),
+            .None => assert(false),
+        }
+    }
+    match StableVec.get(in sv, 1100usize) {
+        .Some(_) => assert(false),
+        .None => {},
+    }
+    match StableVec.get(in sv, 999999usize) {
+        .Some(_) => assert(false),
+        .None => {},
+    }
+    assert(!StableVec.set(inout sv, 1100usize, 1u64))
+
+    // Mutate boundary indices via set, with_mut, and chunk_mut_slice.
+    assert(StableVec.set(inout sv, 0usize, 1000u64))
+    assert(StableVec.set(inout sv, 15usize, 1015u64))
+    assert(StableVec.set(inout sv, 16usize, 1016u64))
+    assert(StableVec.set(inout sv, 47usize, 1047u64))
+    assert(StableVec.set(inout sv, 48usize, 1048u64))
+    assert(StableVec.set(inout sv, 111usize, 1111u64))
+    assert(StableVec.set(inout sv, 112usize, 1112u64))
+    assert(StableVec.set(inout sv, 239usize, 1239u64))
+    assert(StableVec.set(inout sv, 240usize, 1240u64))
+    match StableVec.with_mut.[u64](inout sv, 496usize, |inout x| {
+        x = x + 100000u64
+        x
+    }) {
+        .Some(v) => assert(v == ((496u64 * 10u64) + 100003u64)),
+        .None => assert(false),
+    }
+    {
+        var cs2 = StableVec.chunk_mut_slice(inout sv, 2usize)
+        assert(Slice.len(cs2) == 64usize)
+        cs2[0usize] = 4848u64
+    }
+    match StableVec.get(in sv, 48usize) {
+        .Some(v) => assert(v == 4848u64),
+        .None => assert(false),
+    }
+    {
+        let cs0 = StableVec.chunk_slice(in sv, 0usize)
+        assert((Slice.len(cs0) == 16usize) and (cs0[0usize] == 1000u64) and (cs0[15usize] == 1015u64))
+    }
+
+    // Verify for_each visits all 1100 elements in strict index order.
+    var visited: usize = 0usize
+    StableVec.for_each(in sv, |idx, in val| {
+        assert(idx == visited)
+        if idx == 0usize {
+            assert(val == 1000u64)
+        }
+        visited = visited + 1usize
+    })
+    assert(visited == 1100usize)
+}
+
+test "stable vec clear reuse shrink_to_fit clear_and_free and extend" {
+    var sv = StableVec.[i32].new()
+    for i in 0..200 {
+        let _ = StableVec.push(inout sv, i)
+    }
+    assert(StableVec.len(in sv) == 200usize)
+    assert(StableVec.chunk_count(in sv) == 4usize)
+    assert(StableVec.capacity(in sv) == 240usize)
+
+    // Clear retains all 4 allocated chunks for reuse.
+    StableVec.clear(inout sv)
+    assert(StableVec.is_empty(in sv))
+    assert(StableVec.len(in sv) == 0usize)
+    assert(StableVec.chunk_count(in sv) == 4usize)
+    assert(StableVec.capacity(in sv) == 240usize)
+    match StableVec.get(in sv, 0usize) {
+        .Some(_) => assert(false),
+        .None => {},
+    }
+
+    // Repush into existing chunks without allocating new ones.
+    let batch: [i32; 4] = [10, 20, 30, 40]
+    for _ in 0..10 {
+        StableVec.extend_from_slice(inout sv, Slice.as_view(batch))
+    }
+    assert(StableVec.len(in sv) == 40usize)
+    assert(StableVec.chunk_count(in sv) == 4usize)
+    assert(StableVec.capacity(in sv) == 240usize)
+
+    // shrink_to_fit frees empty trailing chunks 2 and 3, keeping live chunks 0 and 1 intact.
+    StableVec.shrink_to_fit(inout sv)
+    assert(StableVec.len(in sv) == 40usize)
+    assert(StableVec.chunk_count(in sv) == 2usize)
+    assert(StableVec.capacity(in sv) == 48usize)
+    for i in 0usize..40usize {
+        match StableVec.get(in sv, i) {
+            .Some(v) => assert(v == batch[i % 4usize]),
+            .None => assert(false),
+        }
+    }
+
+    // clear_and_free releases everything back to zero capacity.
+    StableVec.clear_and_free(inout sv)
+    assert(StableVec.is_empty(in sv))
+    assert(StableVec.chunk_count(in sv) == 0usize)
+    assert(StableVec.capacity(in sv) == 0usize)
+
+    // Container remains usable after clear_and_free.
+    let idx = StableVec.push(inout sv, 777)
+    assert(idx == 0usize)
+    assert(StableVec.chunk_count(in sv) == 1usize)
+    match StableVec.get(in sv, 0usize) {
+        .Some(v) => assert(v == 777),
+        .None => assert(false),
+    }
+}
+
+test "stable vec owning String and Vec elements drop cleanly across growth clear and set" {
+    var strings = StableVec.[String].with_capacity(20usize)
+    assert(StableVec.chunk_count(in strings) == 2usize)
+    assert(StableVec.capacity(in strings) == 48usize)
+
+    for i in 0usize..260usize {
+        let s = String.fmt("entry-{}", i)
+        let idx = StableVec.push(inout strings, move s)
+        assert(idx == i)
+    }
+    assert(StableVec.len(in strings) == 260usize)
+    assert(StableVec.chunk_count(in strings) == 5usize)
+    assert(StableVec.capacity(in strings) == 496usize)
+
+    // Inspect owning String elements via with_ref and chunk_slice without copying ownership.
+    {
+        let s_chunk0 = StableVec.chunk_slice(in strings, 0usize)
+        assert((Slice.len(s_chunk0) == 16usize) and (String.as_str(s_chunk0[0usize]) == "entry-0"))
+    }
+    match StableVec.with_ref.[bool](in strings, 0usize, |in s| String.as_str(s) == "entry-0") {
+        .Some(ok) => assert(ok),
+        .None => assert(false),
+    }
+    match StableVec.with_ref.[bool](in strings, 259usize, |in s| String.as_str(s) == "entry-259") {
+        .Some(ok) => assert(ok),
+        .None => assert(false),
+    }
+
+    // Mutate an owning String in place via with_mut_alloc.
+    match StableVec.with_mut_alloc.[usize](inout strings, 48usize, |inout s| {
+        String.push_str(inout s, "-edited")
+        String.len(s)
+    }) {
+        .Some(n) => assert(n == 15usize),
+        .None => assert(false),
+    }
+    match StableVec.with_ref.[bool](in strings, 48usize, |in s| String.as_str(s) == "entry-48-edited") {
+        .Some(ok) => assert(ok),
+        .None => assert(false),
+    }
+
+    // Overwrite an existing owning String via set (old String drops cleanly) and test OOB set.
+    assert(StableVec.set(inout strings, 15usize, String.from_str("replaced-15")))
+    assert(!StableVec.set(inout strings, 260usize, String.from_str("dropped-oob")))
+    match StableVec.with_ref.[bool](in strings, 15usize, |in s| String.as_str(s) == "replaced-15") {
+        .Some(ok) => assert(ok),
+        .None => assert(false),
+    }
+
+    // Clear drops all 260 Strings cleanly and reuses chunks.
+    StableVec.clear(inout strings)
+    assert(StableVec.is_empty(in strings))
+    assert(StableVec.chunk_count(in strings) == 5usize)
+    let _ = StableVec.push(inout strings, String.from_str("reused-0"))
+    match StableVec.with_ref.[bool](in strings, 0usize, |in s| String.as_str(s) == "reused-0") {
+        .Some(ok) => assert(ok),
+        .None => assert(false),
+    }
+
+    // Nested Vec[i32] elements also drop cleanly on scope exit.
+    var lists = StableVec.[Vec[i32]].new()
+    for i in 0usize..70usize {
+        var row = Vec.[i32].with_capacity(4usize)
+        Vec.push(inout row, i32.trunc(i))
+        Vec.push(inout row, i32.trunc(i * 2usize))
+        let _ = StableVec.push(inout lists, move row)
+    }
+    assert(StableVec.len(in lists) == 70usize)
+    assert(StableVec.chunk_count(in lists) == 3usize)
+    match StableVec.with_ref.[i32](in lists, 69usize, |in r| r[0usize] + r[1usize]) {
+        .Some(sum) => assert(sum == 207),
+        .None => assert(false),
+    }
+    match StableVec.with_mut_alloc.[usize](inout lists, 0usize, |inout r| {
+        Vec.push(inout r, 99)
+        Vec.len(r)
+    }) {
+        .Some(n) => assert(n == 3usize),
+        .None => assert(false),
+    }
+    match StableVec.with_ref.[i32](in lists, 0usize, |in r| r[2usize]) {
+        .Some(v) => assert(v == 99),
+        .None => assert(false),
+    }
+}
+
+fn fallible_stable_vec_early_exit(trigger_err: bool) -> usize needs Alloc fails i32 {
+    var owned = StableVec.[String].new()
+    for i in 0usize..120usize {
+        let _ = StableVec.push(inout owned, String.fmt("raii-{}", i))
+    }
+    if trigger_err {
+        fail 42
+    }
+    StableVec.len(in owned)
+}
+
+test "stable vec elem_slice for_each_mut reserve and early-return RAII cleanup" {
+    var sv = StableVec.[u64].new()
+    StableVec.reserve(inout sv, 100usize)
+    assert(StableVec.chunk_count(in sv) == 3usize)
+    assert(StableVec.capacity(in sv) == 112usize)
+
+    // Push across 7 chunks (0..1200) and verify chunk capacities never reallocate.
+    for i in 0usize..1200usize {
+        let idx = StableVec.push(inout sv, u64.from(i))
+        assert(idx == i)
+        if i >= 16usize {
+            assert(StableVec.chunk_capacity(in sv, 0usize) == 16usize)
+        }
+        if i >= 48usize {
+            assert(StableVec.chunk_capacity(in sv, 1usize) == 32usize)
+        }
+        if i >= 112usize {
+            assert(StableVec.chunk_capacity(in sv, 2usize) == 64usize)
+        }
+    }
+    assert(StableVec.chunk_count(in sv) == 7usize)
+    assert(StableVec.capacity(in sv) == 2032usize)
+
+    // elem_slice and elem_mut_slice target exact single elements in pinned chunks.
+    {
+        let e15 = StableVec.elem_slice(in sv, 15usize)
+        let e16 = StableVec.elem_slice(in sv, 16usize)
+        let e240 = StableVec.elem_slice(in sv, 240usize)
+        assert((Slice.len(e15) == 1usize) and (e15[0usize] == 15u64))
+        assert((Slice.len(e16) == 1usize) and (e16[0usize] == 16u64))
+        assert((Slice.len(e240) == 1usize) and (e240[0usize] == 240u64))
+    }
+    {
+        var em = StableVec.elem_mut_slice(inout sv, 496usize)
+        assert(Slice.len(em) == 1usize)
+        em[0usize] = 49600u64
+    }
+    match StableVec.get(in sv, 496usize) {
+        .Some(v) => assert(v == 49600u64),
+        .None => assert(false),
+    }
+
+    // for_each_mut updates every element in place.
+    StableVec.for_each_mut(inout sv, |idx, inout v| {
+        if idx == 496usize {
+            v = 496u64
+        }
+        v = v + 1u64
+    })
+    for i in 0usize..1200usize {
+        match StableVec.get(in sv, i) {
+            .Some(v) => assert(v == (u64.from(i) + 1u64)),
+            .None => assert(false),
+        }
+    }
+
+    // Early error exit drops owned StableVec[String] cleanly via automatic RAII.
+    var saw_err: i32 = 0
+    let ok_or_zero = fallible_stable_vec_early_exit(true) catch |e| {
+        saw_err = e
+        0usize
+    }
+    assert((saw_err == 42) and (ok_or_zero == 0usize))
+    let ok_len = fallible_stable_vec_early_exit(false) catch |_e| { 0usize }
+    assert(ok_len == 120usize)
+}
+
+@flat
+struct WideRecord {
+    a: u64,
+    b: u64,
+    c: u64,
+    d: u64,
+    tag: u32,
+    flags: u32,
+}
+
+test "stable vec shrink_to_fit edge cases Unit elements and wide structs" {
+    // shrink_to_fit on a freshly created empty StableVec is a safe no-op.
+    var fresh = StableVec.[i32].new()
+    StableVec.shrink_to_fit(inout fresh)
+    assert(StableVec.is_empty(in fresh))
+    assert(StableVec.chunk_count(in fresh) == 0usize)
+    assert(StableVec.capacity(in fresh) == 0usize)
+
+    // shrink_to_fit after with_capacity(64) with len == 0 frees all chunks and allows later push.
+    var pre = StableVec.[i32].with_capacity(64usize)
+    assert(StableVec.chunk_count(in pre) == 3usize)
+    assert(StableVec.capacity(in pre) == 112usize)
+    StableVec.shrink_to_fit(inout pre)
+    assert(StableVec.chunk_count(in pre) == 0usize)
+    assert(StableVec.capacity(in pre) == 0usize)
+    assert(StableVec.push(inout pre, 11) == 0usize)
+    assert(StableVec.chunk_count(in pre) == 1usize)
+    assert(StableVec.capacity(in pre) == 16usize)
+
+    // shrink_to_fit after clear frees all chunks and allows subsequent push.
+    StableVec.clear(inout pre)
+    StableVec.shrink_to_fit(inout pre)
+    assert(StableVec.is_empty(in pre))
+    assert(StableVec.chunk_count(in pre) == 0usize)
+    assert(StableVec.capacity(in pre) == 0usize)
+    assert(StableVec.push(inout pre, 22) == 0usize)
+    match StableVec.get(in pre, 0usize) {
+        .Some(v) => assert(v == 22),
+        .None => assert(false),
+    }
+
+    // shrink_to_fit at an exact full-chunk boundary (len == 16) drops trailing empty chunks only.
+    var boundary = StableVec.[i32].with_capacity(100usize)
+    assert(StableVec.chunk_count(in boundary) == 3usize)
+    for i in 0..16 {
+        let _ = StableVec.push(inout boundary, i * 3)
+    }
+    StableVec.shrink_to_fit(inout boundary)
+    assert(StableVec.len(in boundary) == 16usize)
+    assert(StableVec.chunk_count(in boundary) == 1usize)
+    assert(StableVec.capacity(in boundary) == 16usize)
+    assert(StableVec.push(inout boundary, 48) == 16usize)
+    assert(StableVec.chunk_count(in boundary) == 2usize)
+    assert(StableVec.capacity(in boundary) == 48usize)
+    for i in 0usize..17usize {
+        match StableVec.get(in boundary, i) {
+            .Some(v) => assert(v == (i32.trunc(i) * 3)),
+            .None => assert(false),
+        }
+    }
+
+    // Zero-sized unit () elements work across chunk doublings.
+    var units = StableVec.[()].new()
+    for i in 0usize..60usize {
+        assert(StableVec.push(inout units, ()) == i)
+    }
+    assert(StableVec.len(in units) == 60usize)
+    assert(StableVec.chunk_count(in units) == 3usize)
+    assert(StableVec.capacity(in units) == 112usize)
+    match StableVec.get(in units, 59usize) {
+        .Some(_) => {},
+        .None => assert(false),
+    }
+    match StableVec.get(in units, 60usize) {
+        .Some(_) => assert(false),
+        .None => {},
+    }
+
+    // Large multi-field Plain structs work across multiple chunks.
+    var wide = StableVec.[WideRecord].new()
+    for i in 0usize..150usize {
+        let k = u64.from(i)
+        let rec = WideRecord.{
+            a: k,
+            b: k * 2u64,
+            c: k * 3u64,
+            d: k * 4u64,
+            tag: u32.trunc(i),
+            flags: u32.trunc(i & 0xFFusize),
+        }
+        assert(StableVec.push(inout wide, rec) == i)
+    }
+    assert(StableVec.len(in wide) == 150usize)
+    assert(StableVec.chunk_count(in wide) == 4usize)
+    assert(StableVec.capacity(in wide) == 240usize)
+    match StableVec.get(in wide, 112usize) {
+        .Some(r) => {
+            assert((r.a == 112u64) and (r.b == 224u64) and (r.c == 336u64) and (r.d == 448u64))
+            assert((r.tag == 112u32) and (r.flags == 112u32))
+        }
+        .None => assert(false),
+    }
+    match StableVec.with_mut.[u64](inout wide, 149usize, |inout r| {
+        r.d = 9999u64
+        r.d
+    }) {
+        .Some(v) => assert(v == 9999u64),
+        .None => assert(false),
+    }
+    match StableVec.get(in wide, 149usize) {
+        .Some(r) => assert(r.d == 9999u64),
+        .None => assert(false),
+    }
+}
