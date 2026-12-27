@@ -13,6 +13,7 @@ import sema_bounds
 import sema_decls
 import sema_model
 import source
+import std/collections/stable_vec as stable_vec
 import types
 
 fn pat_from_const_ast(
@@ -304,7 +305,8 @@ fn pat_from_ast(
         if !is_slice {
             return inner
         }
-        if (!is_mut) and (ck.pat_nodes[usize.from(inner)].kind == sema_model.PAT_CONCRETE) and (ck.pat_nodes[usize.from(inner)].concrete_type == types.TY_U8) {
+        let inner_pn = stable_vec.StableVec.elem_slice(ck.pat_nodes, usize.from(inner))[0usize]
+        if (!is_mut) and (inner_pn.kind == sema_model.PAT_CONCRETE) and (inner_pn.concrete_type == types.TY_U8) {
             return sema_bounds.pat_make_concrete(inout ck, types.TY_STR)
         }
         var args = Vec.[u32].new()
@@ -525,10 +527,11 @@ fn push_fail_pat_flattened(
 ) needs Alloc {
     if depth >= 32u32 { return }
     let idx = usize.from(pat_id)
-    if idx >= Vec.len(ck.pat_nodes) { return }
-    let pk = ck.pat_nodes[idx].kind
+    if idx >= stable_vec.StableVec.len(ck.pat_nodes) { return }
+    let pnode = stable_vec.StableVec.elem_slice(ck.pat_nodes, idx)[0usize]
+    let pk = pnode.kind
     if pk == sema_model.PAT_CONCRETE {
-        let ct = ck.pat_nodes[idx].concrete_type
+        let ct = pnode.concrete_type
         if types.kind_of(ck.out[0usize].types, ct) == types.TK_ERROR_UNION {
             let p = usize.from(types.payload_of(ck.out[0usize].types, ct))
             let vn = Vec.len(ck.out[0usize].types.error_unions[p].variants)
@@ -542,9 +545,9 @@ fn push_fail_pat_flattened(
             }
             return
         }
-    } else if (pk == sema_model.PAT_GENERIC_APP) and (ck.pat_nodes[idx].ctor_kind == sema_model.CTOR_ERROR_UNION) {
-        let a_start = ck.pat_nodes[idx].args_start
-        let a_count = ck.pat_nodes[idx].args_count
+    } else if (pk == sema_model.PAT_GENERIC_APP) and (pnode.ctor_kind == sema_model.CTOR_ERROR_UNION) {
+        let a_start = pnode.args_start
+        let a_count = pnode.args_count
         var subs = Vec.[u32].with_capacity(usize.from(a_count))
         for si in 0u32..a_count {
             Vec.push(inout subs, ck.pat_args[usize.from(a_start) + usize.from(si)])
@@ -621,8 +624,8 @@ pub fn process_all_impls(
                 target_pat = sema_bounds.pat_from_type(inout ck, concrete_target, 0u32)
             } else {
                 target_pat = pat_from_ast(inout ck, pool, prog, target_node, mod_id, Vec.as_slice(impl_gparams), 0u32, true, 0u32, inout strings, inout diags)
-                if (target_pat == 0u32) or (ck.pat_nodes[usize.from(target_pat)].kind == sema_model.PAT_INVALID) { continue }
-                if ck.pat_nodes[usize.from(target_pat)].kind == sema_model.PAT_PARAM_VAR {
+                if (target_pat == 0u32) or (stable_vec.StableVec.elem_slice(ck.pat_nodes, usize.from(target_pat))[0usize].kind == sema_model.PAT_INVALID) { continue }
+                if stable_vec.StableVec.elem_slice(ck.pat_nodes, usize.from(target_pat))[0usize].kind == sema_model.PAT_PARAM_VAR {
                     diag.error(inout diags, "E_SEMA_BLANKET_IMPL", ast.span_of(pool, target_node), "blanket 'impl' for bare generic parameter is forbidden")
                     continue
                 }
@@ -1350,24 +1353,28 @@ pub fn instantiate_generic_impl_method(
     inout diags: diag.DiagBag,
 ) -> u32 needs Alloc {
     let gp_count = Slice.len(gparams)
-    for ci in 0usize..Vec.len(ck.gen_fn_cache) {
-        if (ck.gen_fn_cache[ci].decl_node == decl) and (Vec.len(ck.gen_fn_cache[ci].arg_types) == gp_count) and
-            sema_model.effect_args_equal(ck.gen_fn_cache[ci].effect_args, effect_args) {
-            var same = true
-            for j in 0usize..gp_count {
-                if (ck.gen_fn_cache[ci].arg_types[j] != resolved_types[j]) or
-                    (ck.gen_fn_cache[ci].arg_consts[j] != resolved_consts[j]) {
-                    same = false
-                    break
+    let fc_chunks = stable_vec.StableVec.chunk_count(ck.gen_fn_cache)
+    for c_idx in 0usize..fc_chunks {
+        let chunk = stable_vec.StableVec.chunk_slice(ck.gen_fn_cache, c_idx)
+        for ci in 0usize..Slice.len(chunk) {
+            if (chunk[ci].decl_node == decl) and (Vec.len(chunk[ci].arg_types) == gp_count) and
+                sema_model.effect_args_equal(chunk[ci].effect_args, effect_args) {
+                var same = true
+                for j in 0usize..gp_count {
+                    if (chunk[ci].arg_types[j] != resolved_types[j]) or
+                        (chunk[ci].arg_consts[j] != resolved_consts[j]) {
+                        same = false
+                        break
+                    }
                 }
-            }
-            if same {
-                return ck.gen_fn_cache[ci].result_id
+                if same {
+                    return chunk[ci].result_id
+                }
             }
         }
     }
 
-    if (ck.inst_depth >= 64u32) or (Vec.len(ck.gen_fn_cache) >= 4096usize) {
+    if (ck.inst_depth >= 64u32) or (stable_vec.StableVec.len(ck.gen_fn_cache) >= 4096usize) {
         diag.error(inout diags, "E_SEMA_GENERIC_RECURSION", sp, "generic method instantiation depth limit exceeded")
         return sema_model.INVALID_INDEX
     }
@@ -1530,13 +1537,13 @@ pub fn instantiate_generic_impl_method(
     Vec.extend_from_slice(inout cache_types, resolved_types)
     var cache_consts = Vec.[u64].with_capacity(gp_count)
     Vec.extend_from_slice(inout cache_consts, resolved_consts)
-    Vec.push(
+    let _ = stable_vec.StableVec.push(
         inout ck.gen_fn_cache,
         sema_model.GenInstCache.{ decl_node: decl, arg_types: move cache_types, arg_consts: move cache_consts, effect_args: sema_model.copy_effect_args(effect_args), result_id: fidx },
     )
     if has_body {
         let next_depth = ck.inst_depth + 1u32
-        Vec.push(
+        let _ = stable_vec.StableVec.push(
             inout ck.pending_gen_fns,
             sema_model.PendingGenFn.{
                 fn_idx: fidx,

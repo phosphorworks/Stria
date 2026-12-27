@@ -934,6 +934,181 @@ fn main() -> i32 {
     }
 }
 
+TEST(SelfHostBootstrapTest, IndependentProcessesEmitByteIdenticalCAndNativeOutputs)
+{
+    const std::filesystem::path sourceRoot(STRIA_SOURCE_DIR);
+    const StriaTest::ScopedSetEnv pinStdDir("STRIA_STD_DIR", (sourceRoot / "std").string());
+    const StriaTest::ScopedSetEnv noCache("STRIA_NO_CACHE", "1");
+
+    const auto compilers = StriaTest::detectCCompilers();
+    ASSERT_FALSE(compilers.empty());
+
+    const auto selfHostNative = StriaTest::ensureSelfHostNative(compilers[0]);
+    ASSERT_TRUE(selfHostNative.has_value()) << selfHostNative.error();
+    const std::filesystem::path& striaBin = selfHostNative->native;
+
+    const auto dir = StriaTest::makeUniqueTempDir("stria_selfhost_det_seeds");
+    ASSERT_FALSE(dir.empty());
+    const StriaTest::TempDirGuard guard(dir);
+
+    // Build a multi-module package that exercises StableVec pools, StrMap.with_seed(0) rodata
+    // deduplication, generics, fmt calls, and fallible catch.
+    const auto pkgDir = guard.path() / "det_pkg";
+    ASSERT_TRUE(StriaTest::writeTextFile(
+        pkgDir / "stria.toml",
+        "[package]\nname = \"det_pkg\"\nversion = \"0.1.0\"\nedition = \"2026\"\nentry = \"src/main.stria\"\n"));
+
+    constexpr std::string_view kHelperSrc = R"(module helper
+
+pub enum HelperErr {
+    Zero,
+    Negative,
+}
+
+pub fn checked_scale[T](x: i64, factor: i64, tag: Str) -> i64 fails HelperErr {
+    let _ = tag
+    if x == 0i64 {
+        fail HelperErr.Zero
+    }
+    if x < 0i64 {
+        fail HelperErr.Negative
+    }
+    x *% factor
+}
+)";
+    ASSERT_TRUE(StriaTest::writeTextFile(pkgDir / "src" / "helper.stria", kHelperSrc));
+
+    constexpr std::string_view kMainSrc = R"(module main
+
+import helper
+import std/collections/stable_vec as stable_vec
+
+fn pick_label(i: usize) -> Str {
+    if (i % 5usize) == 0usize {
+        return "alpha_rodata_key"
+    }
+    if (i % 5usize) == 1usize {
+        return "beta_rodata_key"
+    }
+    if (i % 5usize) == 2usize {
+        return "gamma_rodata_key"
+    }
+    if (i % 5usize) == 3usize {
+        return ""
+    }
+    "delta_rodata_key"
+}
+
+fn main() -> i32 needs Alloc {
+    var pool = stable_vec.StableVec.[i64].new()
+    var sum: i64 = 0i64
+    for i in 0usize..40usize {
+        let lbl = pick_label(i)
+        let raw = i64.from(i) - 2i64
+        let v = helper.checked_scale.[u32](raw, 3i64, lbl) catch |_e| { 1i64 }
+        let _ = stable_vec.StableVec.push(inout pool, v)
+        sum = sum +% v
+    }
+    let msg = String.fmt("count={} sum={} tag={}", stable_vec.StableVec.len(in pool), sum, pick_label(0usize))
+    io.println(String.as_str(msg))
+    0
+}
+)";
+    ASSERT_TRUE(StriaTest::writeTextFile(pkgDir / "src" / "main.stria", kMainSrc));
+
+    // Two independent emit-c processes must produce byte-for-byte identical C11.
+    const auto cOutA = guard.path() / "det_a.c";
+    const auto cOutB = guard.path() / "det_b.c";
+    const ProcResult cResA = runCommand({striaBin.string(), "emit-c", pkgDir.string(), "-o", cOutA.string()});
+    const ProcResult cResB = runCommand({striaBin.string(), "emit-c", pkgDir.string(), "-o", cOutB.string()});
+    ASSERT_EQ(cResA.exitCode, 0) << cResA.stderrText;
+    ASSERT_EQ(cResB.exitCode, 0) << cResB.stderrText;
+    EXPECT_TRUE(cResA.stderrText.empty()) << cResA.stderrText;
+    EXPECT_TRUE(cResB.stderrText.empty()) << cResB.stderrText;
+
+    std::string cBytesA;
+    std::string cBytesB;
+    ASSERT_TRUE(readFileBytes(cOutA, cBytesA));
+    ASSERT_TRUE(readFileBytes(cOutB, cBytesB));
+    EXPECT_GT(cBytesA.size(), 1000U);
+    EXPECT_EQ(cBytesA, cBytesB) << "emit-c output varied across independent compiler processes";
+
+    // Two independent build-native processes must produce byte-for-byte identical ELF64 binaries.
+    const auto natOutA = guard.path() / "det_nat_a";
+    const auto natOutB = guard.path() / "det_nat_b";
+    const ProcResult natResA = runCommand({striaBin.string(), "build-native", pkgDir.string(), "-o", natOutA.string()});
+    const ProcResult natResB = runCommand({striaBin.string(), "build-native", pkgDir.string(), "-o", natOutB.string()});
+    ASSERT_EQ(natResA.exitCode, 0) << natResA.stderrText;
+    ASSERT_EQ(natResB.exitCode, 0) << natResB.stderrText;
+    EXPECT_TRUE(natResA.stderrText.empty()) << natResA.stderrText;
+    EXPECT_TRUE(natResB.stderrText.empty()) << natResB.stderrText;
+
+    std::string natBytesA;
+    std::string natBytesB;
+    ASSERT_TRUE(readFileBytes(natOutA, natBytesA));
+    ASSERT_TRUE(readFileBytes(natOutB, natBytesB));
+    EXPECT_GT(natBytesA.size(), 4096U);
+    EXPECT_EQ(natBytesA, natBytesB) << "build-native output varied across independent compiler processes";
+
+    // Execute the emitted native binary to confirm runtime correctness.
+    const ProcResult runNat = runCommand({natOutA.string()});
+    ASSERT_EQ(runNat.exitCode, 0) << runNat.stderrText;
+    EXPECT_TRUE(runNat.stderrText.empty()) << runNat.stderrText;
+    EXPECT_EQ(runNat.stdoutText, "count=40 sum=2112 tag=alpha_rodata_key\n");
+
+    // Two independent emit-c processes on a @kernel program exercising spirv_emit U64Map.with_seed(0)
+    // must produce byte-for-byte identical C11 (including embedded SPIR-V tables).
+    constexpr std::string_view kKernelDetSrc = R"(module det_kernel
+
+@flat @layout(std430)
+struct KernelParams {
+    scale: f32,
+    bias: f32,
+    count: u32,
+}
+
+@kernel(wg = (4, 1, 1), fp = .exact)
+fn saxpy_det(gid: u32, p: KernelParams, src: view [f32], dst: view mut [f32]) {
+    if gid < p.count {
+        let base = if gid == 0u32 { 0.0f32 } else { src[gid] }
+        dst[gid] = f32.fma(base, p.scale, p.bias)
+    }
+}
+
+fn main() -> i32 {
+    let spv = Kernel.spirv(saxpy_det)
+    io.println(Slice.len(spv))
+    0
+}
+)";
+    const auto kernelPath = guard.path() / "det_kernel.stria";
+    ASSERT_TRUE(StriaTest::writeTextFile(kernelPath, kKernelDetSrc));
+    const auto kcOutA = guard.path() / "det_kernel_a.c";
+    const auto kcOutB = guard.path() / "det_kernel_b.c";
+    const ProcResult kcResA = runCommand({striaBin.string(), "emit-c", kernelPath.string(), "-o", kcOutA.string()});
+    const ProcResult kcResB = runCommand({striaBin.string(), "emit-c", kernelPath.string(), "-o", kcOutB.string()});
+    ASSERT_EQ(kcResA.exitCode, 0) << kcResA.stderrText;
+    ASSERT_EQ(kcResB.exitCode, 0) << kcResB.stderrText;
+    EXPECT_TRUE(kcResA.stderrText.empty()) << kcResA.stderrText;
+    EXPECT_TRUE(kcResB.stderrText.empty()) << kcResB.stderrText;
+    std::string kcBytesA;
+    std::string kcBytesB;
+    ASSERT_TRUE(readFileBytes(kcOutA, kcBytesA));
+    ASSERT_TRUE(readFileBytes(kcOutB, kcBytesB));
+    EXPECT_GT(kcBytesA.size(), 1000U);
+    EXPECT_EQ(kcBytesA, kcBytesB) << "kernel SPIR-V emit-c output varied across independent compiler processes";
+
+    // Two independent check --json processes must produce byte-for-byte identical JSON.
+    const ProcResult chkA = runCommand({striaBin.string(), "check", "--json", pkgDir.string()});
+    const ProcResult chkB = runCommand({striaBin.string(), "check", "--json", pkgDir.string()});
+    ASSERT_EQ(chkA.exitCode, 0) << chkA.stderrText;
+    ASSERT_EQ(chkB.exitCode, 0) << chkB.stderrText;
+    EXPECT_TRUE(chkA.stderrText.empty()) << chkA.stderrText;
+    EXPECT_TRUE(chkB.stderrText.empty()) << chkB.stderrText;
+    EXPECT_NE(chkA.stdoutText.find("\"ok\":true"), std::string::npos) << chkA.stdoutText;
+    EXPECT_EQ(chkA.stdoutText, chkB.stdoutText);
+}
+
 #endif
 
 } // namespace SelfHostBootstrapDetail

@@ -9,6 +9,7 @@ import intern
 import modules
 import sema
 import source
+import std/collections/stable_vec as stable_vec
 import sys/os as os
 import token
 import types
@@ -104,7 +105,7 @@ pub const FLAG_SIGNED: u8 = 16u8
 pub struct RvsdgGraph {
     node_ops: Vec[u16],
     node_types: Vec[u32],
-    node_spans: Vec[source.Span],
+    node_spans: stable_vec.StableVec[source.Span],
     node_ast_ids: Vec[u32],
     node_regions: Vec[u32],
     node_input_start: Vec[u32],
@@ -172,7 +173,7 @@ pub fn new_graph() -> RvsdgGraph needs Alloc {
     var g = RvsdgGraph.{
         node_ops: Vec.[u16].with_capacity(64usize),
         node_types: Vec.[u32].with_capacity(64usize),
-        node_spans: Vec.[source.Span].with_capacity(64usize),
+        node_spans: stable_vec.StableVec.[source.Span].with_capacity(64usize),
         node_ast_ids: Vec.[u32].with_capacity(64usize),
         node_regions: Vec.[u32].with_capacity(64usize),
         node_input_start: Vec.[u32].with_capacity(64usize),
@@ -211,7 +212,7 @@ pub fn new_graph() -> RvsdgGraph needs Alloc {
     // Index 0 reserves the invalid sentinel for nodes and regions.
     Vec.push(inout g.node_ops, OP_INVALID)
     Vec.push(inout g.node_types, types.TY_ERROR)
-    Vec.push(inout g.node_spans, source.span_invalid())
+    let _ = stable_vec.StableVec.push(inout g.node_spans, source.span_invalid())
     Vec.push(inout g.node_ast_ids, ast.INVALID_NODE)
     Vec.push(inout g.node_regions, INVALID_REGION)
     Vec.push(inout g.node_input_start, 0u32)
@@ -289,7 +290,7 @@ pub fn add_node(
 
     Vec.push(inout g.node_ops, op)
     Vec.push(inout g.node_types, ty)
-    Vec.push(inout g.node_spans, sp)
+    let _ = stable_vec.StableVec.push(inout g.node_spans, sp)
     Vec.push(inout g.node_ast_ids, ast_node)
     Vec.push(inout g.node_regions, region)
     Vec.push(inout g.node_input_start, in_start)
@@ -574,9 +575,9 @@ fn signed_max_for_bits(bits: u32) -> i64 {
 
 fn is_commutative_op(op: u16) -> bool {
     (op == OP_ADD) or (op == OP_MUL) or (op == OP_WRAP_ADD) or (op == OP_WRAP_MUL) or
-    (op == OP_SAT_ADD) or (op == OP_BIT_AND) or (op == OP_BIT_OR) or (op == OP_BIT_XOR) or
-    (op == OP_EQ) or (op == OP_NE) or (op == OP_LOG_AND) or (op == OP_LOG_OR) or
-    (op == OP_FLOAT_MIN) or (op == OP_FLOAT_MAX) or (op == OP_SIMD_DOT)
+        (op == OP_SAT_ADD) or (op == OP_BIT_AND) or (op == OP_BIT_OR) or (op == OP_BIT_XOR) or
+        (op == OP_EQ) or (op == OP_NE) or (op == OP_LOG_AND) or (op == OP_LOG_OR) or
+        (op == OP_FLOAT_MIN) or (op == OP_FLOAT_MAX) or (op == OP_SIMD_DOT)
 }
 
 fn is_const_op(op: u16) -> bool {
@@ -725,8 +726,8 @@ fn collect_mutated_locals(inout b: Builder, in pool: ast.AstPool, in sr: sema.Se
                 mark_mut_local(inout b, sr.node_targets[li])
             } else if pool.kinds[li] != ast.NODE_INDEX_EXPR {
                 let root = root_local_of(pool, sr, lhs)
-                if (root != 0u32) and (usize.from(root) < Vec.len(sr.locals)) {
-                    if types.kind_of(sr.types, sr.locals[usize.from(root)].ty) != types.TK_VIEW_SLICE {
+                if (root != 0u32) and (usize.from(root) < sema.local_count(sr)) {
+                    if types.kind_of(sr.types, sema.local_at(sr, usize.from(root)).ty) != types.TK_VIEW_SLICE {
                         mark_mut_local(inout b, root)
                     }
                 }
@@ -944,7 +945,7 @@ fn bind_pattern(
     if (pk == ast.NODE_PATTERN_PATH) and (pi < Vec.len(sr.node_target_kinds)) and (sr.node_target_kinds[pi] == sema.TGT_LOCAL) {
         let lid = sr.node_targets[pi]
         if is_mut_local(b, lid) {
-            let _ = ensure_local_alloc(inout b, inout g, lid, sr.locals[usize.from(lid)].ty, ast.span_of(pool, pat), pat)
+            let _ = ensure_local_alloc(inout b, inout g, lid, sema.local_at(sr, usize.from(lid)).ty, ast.span_of(pool, pat), pat)
             b.state = add_node_2(inout g, region, OP_LOCAL_STORE, types.TY_UNIT, ast.span_of(pool, pat), pat, b.state, val, 0u64, lid, 0u32, 0u8)
         } else if usize.from(lid) < Vec.len(b.local_ssa) {
             b.local_ssa[usize.from(lid)] = val
@@ -1043,7 +1044,7 @@ fn lower_stmt(
         if (si < Vec.len(sr.node_target_kinds)) and (sr.node_target_kinds[si] == sema.TGT_LOCAL) and (val != INVALID_NODE) {
             let lid = sr.node_targets[si]
             mark_mut_local(inout b, lid)
-            let _ = ensure_local_alloc(inout b, inout g, lid, sr.locals[usize.from(lid)].ty, sp, st)
+            let _ = ensure_local_alloc(inout b, inout g, lid, sema.local_at(sr, usize.from(lid)).ty, sp, st)
             b.state = add_node_2(inout g, region, OP_LOCAL_STORE, types.TY_UNIT, sp, st, b.state, val, 0u64, lid, 0u32, 0u8)
         }
         return INVALID_NODE
@@ -1138,7 +1139,7 @@ fn lower_stmt(
             let lid = sr.node_targets[usize.from(cur)]
             let rhs_val = lower_expr(inout b, inout g, pool, strings, sr, region, rhs)
             if rhs_val != INVALID_NODE {
-                let _ = ensure_local_alloc(inout b, inout g, lid, sr.locals[usize.from(lid)].ty, ast.span_of(pool, cur), cur)
+                let _ = ensure_local_alloc(inout b, inout g, lid, sema.local_at(sr, usize.from(lid)).ty, ast.span_of(pool, cur), cur)
                 var fp_start: u32 = 0u32
                 let fp_count = u32.trunc(Vec.len(fpath))
                 if fp_count > 0u32 {
@@ -1226,7 +1227,7 @@ fn lower_stmt(
         if (pat != ast.INVALID_NODE) and (pool.kinds[usize.from(pat)] == ast.NODE_PATTERN_PATH) and
             (usize.from(pat) < Vec.len(sr.node_target_kinds)) and (sr.node_target_kinds[usize.from(pat)] == sema.TGT_LOCAL) {
             let lid = sr.node_targets[usize.from(pat)]
-            let elem_arg = add_node_0(inout g, theta_reg, OP_REGION_ARG, sr.locals[usize.from(lid)].ty, ast.span_of(pool, pat), pat, 0u64, lid, 0u32, FLAG_PURE)
+            let elem_arg = add_node_0(inout g, theta_reg, OP_REGION_ARG, sema.local_at(sr, usize.from(lid)).ty, ast.span_of(pool, pat), pat, 0u64, lid, 0u32, FLAG_PURE)
             if usize.from(lid) < Vec.len(b.local_ssa) {
                 b.local_ssa[usize.from(lid)] = elem_arg
             }
@@ -1812,7 +1813,7 @@ fn lower_function(
     fn_idx: u32,
 ) -> RvsdgFunction needs Alloc {
     let fi = usize.from(fn_idx)
-    builder_reset(inout b, Vec.len(sr.locals))
+    builder_reset(inout b, sema.local_count(sr))
     b.is_kernel = sr.fns[fi].is_kernel
     b.exact_fp = sr.fns[fi].is_kernel and (!sr.kernels[usize.from(sr.fns[fi].kernel_idx)].is_fast_gpu)
 
@@ -2210,8 +2211,8 @@ fn try_fold_constant(inout g: RvsdgGraph, in tp: types.TypePool, exact_fp: bool,
                 return true
             }
             let clamped = if (sb > 0i64) and (sa > (max_v - sb)) { max_v }
-                else if (sb < 0i64) and (sa < (min_v - sb)) { min_v }
-                else { sa + sb }
+            else if (sb < 0i64) and (sa < (min_v - sb)) { min_v }
+            else { sa + sb }
             mutate_to_const_int(inout g, n, bitcast.[u64](clamped) & mask, true)
             return true
         }
@@ -2221,8 +2222,8 @@ fn try_fold_constant(inout g: RvsdgGraph, in tp: types.TypePool, exact_fp: bool,
                 return true
             }
             let clamped = if (sb < 0i64) and (sa > (max_v + sb)) { max_v }
-                else if (sb > 0i64) and (sa < (min_v + sb)) { min_v }
-                else { sa - sb }
+            else if (sb > 0i64) and (sa < (min_v + sb)) { min_v }
+            else { sa - sb }
             mutate_to_const_int(inout g, n, bitcast.[u64](clamped) & mask, true)
             return true
         }
@@ -2452,7 +2453,7 @@ fn insert_const_int_before(
     let flags = FLAG_PURE | (if is_signed { FLAG_SIGNED } else { 0u8 })
     Vec.push(inout g.node_ops, OP_CONST_INT)
     Vec.push(inout g.node_types, ty)
-    Vec.push(inout g.node_spans, sp)
+    let _ = stable_vec.StableVec.push(inout g.node_spans, sp)
     Vec.push(inout g.node_ast_ids, ast.INVALID_NODE)
     Vec.push(inout g.node_regions, reg)
     Vec.push(inout g.node_input_start, in_start)
@@ -2853,7 +2854,7 @@ fn try_simplify_algebraic(
     let rhs_const = g.node_ops[rhs_i] == OP_CONST_INT
     let lc = if lhs_const { g.node_imm_u64[lhs_i] & mask } else { 0u64 }
     let rc = if rhs_const { g.node_imm_u64[rhs_i] & mask } else { 0u64 }
-    let sp = g.node_spans[ni]
+    let sp = stable_vec.StableVec.elem_slice(g.node_spans, ni)[0usize]
 
     // Div / DivOr / Rem / RemOr (ic == 2 or 3).
     if (op == OP_DIV) or (op == OP_DIV_OR) {
@@ -3805,7 +3806,7 @@ pub fn build_and_optimize(
     var fns = Vec.[RvsdgFunction].new()
     var proven = Vec.[u8].with_capacity(Vec.len(pool.kinds))
     Vec.resize(inout proven, Vec.len(pool.kinds), 0u8)
-    var b = new_builder(Vec.len(sr.locals))
+    var b = new_builder(sema.local_count(sr))
 
     var total_cse: u32 = 0u32
     var total_const: u32 = 0u32

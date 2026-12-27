@@ -16,6 +16,7 @@ import sema_model
 import sema_ownership
 import sema_traits
 import source
+import std/collections/stable_vec as stable_vec
 import token
 import types
 
@@ -180,6 +181,14 @@ pub type FnParamInfo = sema_model.FnParamInfo
 pub type FnInfo = sema_model.FnInfo
 pub type ConstInfo = sema_model.ConstInfo
 pub type LocalInfo = sema_model.LocalInfo
+
+pub fn local_count(in sr: SemaResult) -> usize {
+    sema_model.local_count(sr)
+}
+
+pub fn local_at(in sr: SemaResult, idx: usize) -> LocalInfo {
+    sema_model.local_at(sr, idx)
+}
 pub type CapMethodInfo = sema_model.CapMethodInfo
 pub type CapInfo = sema_model.CapInfo
 pub type CapsetInfo = sema_model.CapsetInfo
@@ -321,8 +330,8 @@ fn check_stmt(
         var sreg: u32 = 0u32
         if (init != ast.INVALID_NODE) and (usize.from(init) < Vec.len(ck.node_origin_root)) {
             orig_root = ck.node_origin_root[usize.from(init)]
-            if (orig_root > 0u32) and (usize.from(orig_root) < Vec.len(ck.out[0usize].locals)) {
-                orig_is_param = ck.out[0usize].locals[usize.from(orig_root)].is_param or sema_ownership.local_origin_is_param_of(ck, orig_root)
+            if (orig_root > 0u32) and (usize.from(orig_root) < sema_model.local_count(ck.out[0usize])) {
+                orig_is_param = sema_model.local_at(ck.out[0usize], usize.from(orig_root)).is_param or sema_ownership.local_origin_is_param_of(ck, orig_root)
             }
             sreg = ck.node_scratch_region[usize.from(init)]
         }
@@ -350,8 +359,8 @@ fn check_stmt(
         if (init != ast.INVALID_NODE) and (usize.from(init) < Vec.len(ck.node_origin_root)) {
             let orig = ck.node_origin_root[usize.from(init)]
             sema_ownership.set_local_origin_root(inout ck, lid, orig)
-            if (orig > 0u32) and (usize.from(orig) < Vec.len(ck.out[0usize].locals)) {
-                if ck.out[0usize].locals[usize.from(orig)].is_param or sema_ownership.local_origin_is_param_of(ck, orig) {
+            if (orig > 0u32) and (usize.from(orig) < sema_model.local_count(ck.out[0usize])) {
+                if sema_model.local_at(ck.out[0usize], usize.from(orig)).is_param or sema_ownership.local_origin_is_param_of(ck, orig) {
                     sema_ownership.set_local_origin_is_param(inout ck, lid, 1u8)
                 }
             }
@@ -375,8 +384,9 @@ fn check_stmt(
         sema_ownership.consume_value_if_affine(inout ck, pool, rhs, strings, inout diags)
         if sema_ownership.is_in_cur_fn(ck, root_lid) {
             let ri = usize.from(root_lid)
-            let is_ref_alias = ck.out[0usize].locals[ri].is_inout_param and (!ck.out[0usize].locals[ri].is_param)
-            let dest_depth = if ck.out[0usize].locals[ri].is_inout_param { 0u32 } else { sema_ownership.local_scope_depth_of(ck, root_lid) }
+            let rloc = sema_model.local_at(ck.out[0usize], ri)
+            let is_ref_alias = rloc.is_inout_param and (!rloc.is_param)
+            let dest_depth = if rloc.is_inout_param { 0u32 } else { sema_ownership.local_scope_depth_of(ck, root_lid) }
 
             // Reject assigning a shorter-lived view or inner scratch value into an outer variable or inout parameter.
             if (rhs != ast.INVALID_NODE) and (usize.from(rhs) < Vec.len(ck.node_origin_root)) {
@@ -551,7 +561,7 @@ fn check_stmt(
         let saved_lin = if had_lin { sema_model.copy_vec_u8(ck.local_linear_consumed) } else { Vec.[u8].new() }
         let saved_len = Vec.len(saved_moved)
         let scope_d = sema_ownership.current_scope_depth(ck)
-        let my_outer_limit = u32.trunc(Vec.len(ck.out[0usize].locals))
+        let my_outer_limit = u32.trunc(sema_model.local_count(ck.out[0usize]))
         let prev_outer_limit = ck.defer_outer_limit
         let entry_is_err = sk == ast.NODE_ERRDEFER_STMT
         if ck.defer_depth == 0u32 {
@@ -721,15 +731,15 @@ fn check_stmt(
             diag.error(inout diags, "E_SEMA_FOR_NON_PLAIN", ast.span_of(pool, pat), "'for' loop by value requires a Plain element type")
         }
 
-        let outer_limit = u32.trunc(Vec.len(ck.out[0usize].locals))
+        let outer_limit = u32.trunc(sema_model.local_count(ck.out[0usize]))
         let before_moved = sema_model.copy_vec_u8(ck.local_moved)
         sema_ownership.push_scope(inout ck)
         sema_match.bind_pattern(inout ck, pool, prog, pat, elem_ty, is_inout, 0u32, false, 0u32, inout strings, inout diags)
         if is_inout and (pat != ast.INVALID_NODE) and (usize.from(pat) < Vec.len(ck.out[0usize].node_target_kinds)) and
             (ck.out[0usize].node_target_kinds[usize.from(pat)] == sema_model.TGT_LOCAL) {
             let flid = ck.out[0usize].node_targets[usize.from(pat)]
-            if usize.from(flid) < Vec.len(ck.out[0usize].locals) {
-                ck.out[0usize].locals[usize.from(flid)].is_passed_by_ptr = true
+            if usize.from(flid) < sema_model.local_count(ck.out[0usize]) {
+                sema_model.set_local_passed_by_ptr(inout ck.out[0usize], usize.from(flid), true)
             }
         }
         let loop_depth = sema_ownership.current_scope_depth(ck)
@@ -748,11 +758,11 @@ fn check_stmt(
                 let before_m = before_moved[idx] != 0u8
                 let after_m = ck.local_moved[idx] != 0u8
                 if (!before_m) and after_m {
-                    let lname = intern.get(strings, ck.out[0usize].locals[usize.from(lid)].name)
+                    let lname = intern.get(strings, sema_model.local_at(ck.out[0usize], usize.from(lid)).name)
                     let msg = String.fmt("use of moved value '{}' across loop iterations", lname)
                     diag.error(inout diags, "E_SEMA_USE_AFTER_MOVE", sp, String.as_str(msg))
                 } else if before_m and (!after_m) and sema_ownership.is_owned_linear_local(ck, lid) {
-                    let lname = intern.get(strings, ck.out[0usize].locals[usize.from(lid)].name)
+                    let lname = intern.get(strings, sema_model.local_at(ck.out[0usize], usize.from(lid)).name)
                     let msg = String.fmt("linear binding '{}' is re-initialized inside loop without being consumed before next iteration", lname)
                     diag.error(inout diags, "E_SEMA_LINEAR_UNCONSUMED", sp, String.as_str(msg))
                 }
@@ -965,7 +975,7 @@ fn check_ident_expr(
                 diag.error(inout diags, "E_SEMA_ALIAS_CONFLICT", sp, String.as_str(msg))
             }
         }
-        let ty = ck.out[0usize].locals[li].ty
+        let ty = sema_model.local_at(ck.out[0usize], li).ty
         sema_model.set_node(inout ck, expr, ty, sema_model.TGT_LOCAL, lid)
         sema_model.ensure_node_slots(inout ck, expr)
         let orig_root = sema_ownership.local_origin_root_of(ck, lid)
@@ -1063,7 +1073,7 @@ fn check_match_expr(
     var unguarded_rows = Vec.[Vec[u32]].new()
     let sk = types.kind_of(ck.out[0usize].types, scrut_ty)
 
-    let outer_limit = u32.trunc(Vec.len(ck.out[0usize].locals))
+    let outer_limit = u32.trunc(sema_model.local_count(ck.out[0usize]))
     let had_lin = Vec.len(ck.fn_linear_locals) > 0usize
     let base_moved = sema_model.copy_vec_u8(ck.local_moved)
     let base_lin = if had_lin { sema_model.copy_vec_u8(ck.local_linear_consumed) } else { Vec.[u8].new() }
@@ -1294,7 +1304,7 @@ fn check_expr(
         let ct = check_expr(inout ck, pool, prog, cond, types.TY_BOOL, inout strings, inout diags)
         sema_model.check_assignable(ck, types.TY_BOOL, ct, ast.span_of(pool, cond), "'if' condition", strings, inout diags)
 
-        let outer_limit = u32.trunc(Vec.len(ck.out[0usize].locals))
+        let outer_limit = u32.trunc(sema_model.local_count(ck.out[0usize]))
         let had_lin = Vec.len(ck.fn_linear_locals) > 0usize
         let saved_moved = sema_model.copy_vec_u8(ck.local_moved)
         let saved_lin = if had_lin { sema_model.copy_vec_u8(ck.local_linear_consumed) } else { Vec.[u8].new() }
@@ -1376,7 +1386,7 @@ fn check_expr(
     if nk == ast.NODE_LOOP_EXPR {
         let label = pool.names[usize.from(expr)]
         let body = pool.a[usize.from(expr)]
-        let outer_limit = u32.trunc(Vec.len(ck.out[0usize].locals))
+        let outer_limit = u32.trunc(sema_model.local_count(ck.out[0usize]))
         let before_moved = sema_model.copy_vec_u8(ck.local_moved)
         let loop_depth = sema_ownership.current_scope_depth(ck)
         Vec.push(inout ck.loops, sema_model.LoopFrame.{ label: label, break_ty: hint, has_break_val: false, saw_break: false, saw_continue: false, scope_depth: loop_depth })
@@ -1397,11 +1407,11 @@ fn check_expr(
                 let before_m = before_moved[idx] != 0u8
                 let after_m = ck.local_moved[idx] != 0u8
                 if (!before_m) and after_m {
-                    let lname = intern.get(strings, ck.out[0usize].locals[usize.from(lid)].name)
+                    let lname = intern.get(strings, sema_model.local_at(ck.out[0usize], usize.from(lid)).name)
                     let msg = String.fmt("use of moved value '{}' across loop iterations", lname)
                     diag.error(inout diags, "E_SEMA_USE_AFTER_MOVE", sp, String.as_str(msg))
                 } else if before_m and (!after_m) and sema_ownership.is_owned_linear_local(ck, lid) {
-                    let lname = intern.get(strings, ck.out[0usize].locals[usize.from(lid)].name)
+                    let lname = intern.get(strings, sema_model.local_at(ck.out[0usize], usize.from(lid)).name)
                     let msg = String.fmt("linear binding '{}' is re-initialized inside loop without being consumed before next iteration", lname)
                     diag.error(inout diags, "E_SEMA_LINEAR_UNCONSUMED", sp, String.as_str(msg))
                 }
@@ -1799,11 +1809,10 @@ fn check_expr(
         if ht == types.TY_NEVER {
             sema_ownership.restore_move_state(inout ck, saved_moved, saved_lin, had_lin)
         }
-        let cidx = u32.trunc(Vec.len(ck.out[0usize].catches))
-        Vec.push(
+        let cidx = u32.trunc(stable_vec.StableVec.push(
             inout ck.out[0usize].catches,
             sema_model.CatchInfo.{ err_local_id: err_lid, trace_local_id: trace_lid, err_type: err_ty, ok_type: lt },
-        )
+        ))
         sema_model.set_node(inout ck, expr, lt, sema_model.TGT_NONE, cidx)
         return lt
     }
@@ -2658,7 +2667,7 @@ fn check_call_fn_args_impl(
             let lid = sema_ownership.check_mutable_place(ck, pool, arg_expr, strings, inout diags)
             if lid > 0u32 {
                 if sema_model.vec_contains_u32(mut_roots, lid) or sema_model.vec_contains_u32(read_roots, lid) {
-                    let msg = String.fmt("conflicting 'inout' borrow of '{}' in the same call", intern.get(strings, ck.out[0usize].locals[usize.from(lid)].name))
+                    let msg = String.fmt("conflicting 'inout' borrow of '{}' in the same call", intern.get(strings, sema_model.local_at(ck.out[0usize], usize.from(lid)).name))
                     diag.error(inout diags, "E_SEMA_ALIAS_CONFLICT", ast.span_of(pool, arg_node), String.as_str(msg))
                 }
                 Vec.push(inout mut_roots, lid)
@@ -2706,7 +2715,7 @@ fn check_call_fn_args_impl(
             let rlid = sema_ownership.root_local_of_expr(ck, pool, arg_expr)
             if rlid > 0u32 {
                 if sema_model.vec_contains_u32(mut_roots, rlid) {
-                    let msg = String.fmt("cannot borrow '{}' while it is also borrowed 'inout' in the same call", intern.get(strings, ck.out[0usize].locals[usize.from(rlid)].name))
+                    let msg = String.fmt("cannot borrow '{}' while it is also borrowed 'inout' in the same call", intern.get(strings, sema_model.local_at(ck.out[0usize], usize.from(rlid)).name))
                     diag.error(inout diags, "E_SEMA_ALIAS_CONFLICT", ast.span_of(pool, arg_node), String.as_str(msg))
                 }
                 Vec.push(inout read_roots, rlid)
@@ -2894,11 +2903,10 @@ fn check_fmt_call(
             dst_ty = ck.out[0usize].node_types[usize.from(dst_e)]
         }
     }
-    let fidx = u32.trunc(Vec.len(ck.out[0usize].fmt_calls))
-    Vec.push(
+    let fidx = u32.trunc(stable_vec.StableVec.push(
         inout ck.out[0usize].fmt_calls,
         sema_model.FmtCallInfo.{ segments: move segments, arg_types: move atypes, ret_type: ret_ty, dst_type: dst_ty },
-    )
+    ))
     sema_model.set_node(inout ck, call_expr, ret_ty, tgt_kind, fidx)
     ret_ty
 }
@@ -5993,7 +6001,7 @@ fn check_fn_body(
             let saved_moved_req = sema_model.copy_vec_u8(ck.local_moved)
             let saved_lin_req = sema_model.copy_vec_u8(ck.local_linear_consumed)
             let prev_contract_limit = ck.contract_local_limit
-            ck.contract_local_limit = u32.trunc(Vec.len(ck.out[0usize].locals))
+            ck.contract_local_limit = u32.trunc(sema_model.local_count(ck.out[0usize]))
             ck.in_contract = true
             let cty = check_expr(inout ck, pool, prog, expr, types.TY_BOOL, inout strings, inout diags)
             ck.in_contract = false
@@ -6046,7 +6054,7 @@ fn check_fn_body(
             ck.out[0usize].fns[fi].ensures_result_local_id = res_lid
         }
         let prev_contract_limit = ck.contract_local_limit
-        ck.contract_local_limit = u32.trunc(Vec.len(ck.out[0usize].locals))
+        ck.contract_local_limit = u32.trunc(sema_model.local_count(ck.out[0usize]))
         ck.in_contract = true
         for ei in 0usize..Vec.len(ens_exprs) {
             let expr = ens_exprs[ei]
@@ -6752,7 +6760,7 @@ fn check_generic_type_method_call(
     var inh_is = Vec.[usize].new()
     var inh_ms = Vec.[usize].new()
     for ii in 0usize..Vec.len(ck.inherent_impls) {
-        let pn = ck.pat_nodes[usize.from(ck.inherent_impls[ii].target_pat)]
+        let pn = stable_vec.StableVec.elem_slice(ck.pat_nodes, usize.from(ck.inherent_impls[ii].target_pat))[0usize]
         if (pn.kind != sema_model.PAT_GENERIC_APP) or (pn.ctor_kind != sema_model.CTOR_USER_DECL) or (pn.decl_node != generic_decl_node) {
             continue
         }
@@ -6813,7 +6821,7 @@ fn check_generic_type_method_call(
     var vis_ms = Vec.[usize].new()
     var priv_count: usize = 0usize
     for ii in 0usize..Vec.len(ck.trait_impls) {
-        let pn = ck.pat_nodes[usize.from(ck.trait_impls[ii].target_pat)]
+        let pn = stable_vec.StableVec.elem_slice(ck.pat_nodes, usize.from(ck.trait_impls[ii].target_pat))[0usize]
         if (pn.kind != sema_model.PAT_GENERIC_APP) or (pn.ctor_kind != sema_model.CTOR_USER_DECL) or (pn.decl_node != generic_decl_node) {
             continue
         }
@@ -6988,8 +6996,8 @@ pub fn check_program(
     // Drain instantiated generic function bodies with cloned AST subtrees.
     var gi: usize = 0usize
     loop {
-        if gi >= Vec.len(ck.pending_gen_fns) { break }
-        let fn_idx = ck.pending_gen_fns[gi].fn_idx
+        if gi >= stable_vec.StableVec.len(ck.pending_gen_fns) { break }
+        let fn_idx = stable_vec.StableVec.elem_slice(ck.pending_gen_fns, gi)[0usize].fn_idx
         let orig_decl = ck.out[0usize].fns[usize.from(fn_idx)].decl_node
         let cloned_decl = ast.clone_subtree(inout pool, orig_decl)
         ck.out[0usize].fns[usize.from(fn_idx)].decl_node = cloned_decl
@@ -7000,17 +7008,17 @@ pub fn check_program(
         let prev_self = ck.self_type
         let prev_depth = ck.inst_depth
         let prev_poly_fn = ck.in_poly_fails_fn
-        ck.self_type = ck.pending_gen_fns[gi].self_type
-        ck.inst_depth = ck.pending_gen_fns[gi].inst_depth
-        ck.in_poly_fails_fn = ck.pending_gen_fns[gi].has_poly_fails
-        let pn = Vec.len(ck.pending_gen_fns[gi].param_names)
+        ck.self_type = stable_vec.StableVec.elem_slice(ck.pending_gen_fns, gi)[0usize].self_type
+        ck.inst_depth = stable_vec.StableVec.elem_slice(ck.pending_gen_fns, gi)[0usize].inst_depth
+        ck.in_poly_fails_fn = stable_vec.StableVec.elem_slice(ck.pending_gen_fns, gi)[0usize].has_poly_fails
+        let pn = Vec.len(stable_vec.StableVec.elem_slice(ck.pending_gen_fns, gi)[0usize].param_names)
         for k in 0usize..pn {
-            let gname = ck.pending_gen_fns[gi].param_names[k]
-            let gty = ck.pending_gen_fns[gi].param_types[k]
-            let gic = ck.pending_gen_fns[gi].param_is_const[k]
-            let gcv = ck.pending_gen_fns[gi].param_const_vals[k]
-            let ggp = ck.pending_gen_fns[gi].param_gp_nodes[k]
-            let gmod = ck.pending_gen_fns[gi].param_gp_mods[k]
+            let gname = stable_vec.StableVec.elem_slice(ck.pending_gen_fns, gi)[0usize].param_names[k]
+            let gty = stable_vec.StableVec.elem_slice(ck.pending_gen_fns, gi)[0usize].param_types[k]
+            let gic = stable_vec.StableVec.elem_slice(ck.pending_gen_fns, gi)[0usize].param_is_const[k]
+            let gcv = stable_vec.StableVec.elem_slice(ck.pending_gen_fns, gi)[0usize].param_const_vals[k]
+            let ggp = stable_vec.StableVec.elem_slice(ck.pending_gen_fns, gi)[0usize].param_gp_nodes[k]
+            let gmod = stable_vec.StableVec.elem_slice(ck.pending_gen_fns, gi)[0usize].param_gp_mods[k]
             Vec.push(inout ck.gen_names, gname)
             Vec.push(inout ck.gen_types, gty)
             Vec.push(inout ck.gen_is_const, gic)
