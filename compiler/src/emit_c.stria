@@ -4,6 +4,7 @@
 module emit_c
 
 import ast
+import captures
 import diag
 import intern
 import modules
@@ -443,10 +444,6 @@ const CLEAN_ERRDEFER: u8 = 4u8
 const CLEAN_TRACE_RESET: u8 = 5u8
 const CLEAN_ARENA_RESTORE: u8 = 6u8
 
-const CAP_MODE_IN: u8 = 0u8
-const CAP_MODE_INOUT: u8 = 1u8
-const CAP_MODE_MOVE: u8 = 2u8
-
 struct CleanupItem {
     kind: u8,
     defer_expr: u32,
@@ -474,12 +471,6 @@ struct LoopTarget {
     result_type: u32,
 }
 
-struct LambdaCaptureData {
-    local_ids: Vec[u32],
-    modes: Vec[u8],
-    captured_caps: Vec[u32],
-}
-
 struct EmittedSliceView {
     data_expr: String,
     len_expr: String,
@@ -498,7 +489,7 @@ struct Emitter {
     cap_names: Vec[String],
     cur_lam_cap_locals: Vec[u32],
     cur_lam_cap_modes: Vec[u8],
-    lam_captures: Vec[LambdaCaptureData],
+    lam_captures: Vec[captures.LambdaCaptureData],
     cur_return_type: u32,
     cur_error_type: u32,
     cur_fn_name: String,
@@ -522,7 +513,7 @@ fn new_emitter() -> Emitter needs Alloc {
         cap_names: Vec.[String].new(),
         cur_lam_cap_locals: Vec.[u32].new(),
         cur_lam_cap_modes: Vec.[u8].new(),
-        lam_captures: Vec.[LambdaCaptureData].new(),
+        lam_captures: Vec.[captures.LambdaCaptureData].new(),
         cur_return_type: types.TY_UNIT,
         cur_error_type: types.TY_ERROR,
         cur_fn_name: String.new(),
@@ -611,12 +602,7 @@ fn get_cap_var(in em: Emitter, cid: u32) -> String needs Alloc {
 }
 
 fn cap_has_handler(in sr: sema.SemaResult, cid: u32) -> bool {
-    if cid == sema.CAP_SCRATCH { return true }
-    let idx = usize.from(cid)
-    if idx < Vec.len(sr.caps) {
-        return Vec.len(sr.caps[idx].methods) > 0usize
-    }
-    false
+    captures.cap_has_handler(sr, cid)
 }
 
 fn cap_c_type(cid: u32) -> String needs Alloc {
@@ -968,7 +954,7 @@ fn push_param_c_type(in tp: types.TypePool, in strings: intern.StringInterner, t
 fn local_ref(in em: Emitter, in sr: sema.SemaResult, in strings: intern.StringInterner, lid: u32) -> String needs Alloc {
     for i in 0usize..Vec.len(em.cur_lam_cap_locals) {
         if em.cur_lam_cap_locals[i] == lid {
-            if em.cur_lam_cap_modes[i] == CAP_MODE_MOVE {
+            if em.cur_lam_cap_modes[i] == captures.CAP_MODE_MOVE {
                 return local_c_name(sr, strings, lid)
             }
             var s = String.with_capacity(20usize)
@@ -1016,312 +1002,6 @@ fn vec_contains_u32(in v: Vec[u32], val: u32) -> bool {
     false
 }
 
-fn record_lambda_capture(inout data: LambdaCaptureData, lid: u32, mode: u8) needs Alloc {
-    if lid == 0u32 { return }
-    for i in 0usize..Vec.len(data.local_ids) {
-        if data.local_ids[i] == lid {
-            if mode == CAP_MODE_MOVE {
-                data.modes[i] = CAP_MODE_MOVE
-            } else if (mode == CAP_MODE_INOUT) and (data.modes[i] == CAP_MODE_IN) {
-                data.modes[i] = CAP_MODE_INOUT
-            }
-            return
-        }
-    }
-    Vec.push(inout data.local_ids, lid)
-    Vec.push(inout data.modes, mode)
-}
-
-fn collect_pattern_locals(in pool: ast.AstPool, in sr: sema.SemaResult, pat: u32, inout inner_locals: Vec[u32]) needs Alloc {
-    if pat == ast.INVALID_NODE { return }
-    let pk = pool.kinds[usize.from(pat)]
-    if (pk == ast.NODE_PATTERN_PATH) or (pk == ast.NODE_PATTERN_DOT_VARIANT) {
-        if node_tk(sr, pat) == sema.TGT_LOCAL {
-            let lid = node_tgt(sr, pat)
-            if (lid != 0u32) and (!vec_contains_u32(inner_locals, lid)) {
-                Vec.push(inout inner_locals, lid)
-            }
-            return
-        }
-        let s = pool.a[usize.from(pat)]
-        let c = pool.b[usize.from(pat)]
-        for i in 0u32..c {
-            collect_pattern_locals(pool, sr, list_item(pool, s, i), inout inner_locals)
-        }
-        return
-    }
-    if (pk == ast.NODE_PATTERN_TUPLE) or (pk == ast.NODE_PATTERN_OR) {
-        let s = pool.a[usize.from(pat)]
-        let c = pool.b[usize.from(pat)]
-        for i in 0u32..c {
-            collect_pattern_locals(pool, sr, list_item(pool, s, i), inout inner_locals)
-        }
-        return
-    }
-    if pk == ast.NODE_PATTERN_STRUCT {
-        let s = pool.a[usize.from(pat)]
-        let c = pool.b[usize.from(pat)]
-        for i in 0u32..c {
-            let fp = list_item(pool, s, i)
-            if fp != ast.INVALID_NODE {
-                collect_pattern_locals(pool, sr, pool.a[usize.from(fp)], inout inner_locals)
-            }
-        }
-    }
-}
-
-fn root_local_of_place(in pool: ast.AstPool, in sr: sema.SemaResult, nid: u32) -> u32 {
-    var cur = nid
-    loop {
-        if cur == ast.INVALID_NODE { return 0u32 }
-        let k = pool.kinds[usize.from(cur)]
-        if k == ast.NODE_IDENT_EXPR {
-            if node_tk(sr, cur) == sema.TGT_LOCAL {
-                return node_tgt(sr, cur)
-            }
-            return 0u32
-        }
-        if (k == ast.NODE_FIELD_EXPR) or (k == ast.NODE_TUPLE_INDEX_EXPR) or (k == ast.NODE_INDEX_EXPR) {
-            cur = pool.a[usize.from(cur)]
-        } else {
-            return 0u32
-        }
-    }
-}
-
-fn collect_lambda_body_captures(
-    in pool: ast.AstPool,
-    in sr: sema.SemaResult,
-    nid: u32,
-    inout inner_locals: Vec[u32],
-    inout data: LambdaCaptureData,
-) needs Alloc {
-    if nid == ast.INVALID_NODE { return }
-    let idx = usize.from(nid)
-    let k = pool.kinds[idx]
-    if k == ast.NODE_BLOCK {
-        let s = pool.a[idx]
-        let c = pool.b[idx]
-        for i in 0u32..c {
-            collect_lambda_body_captures(pool, sr, list_item(pool, s, i), inout inner_locals, inout data)
-        }
-        return
-    }
-    if k == ast.NODE_LET_STMT {
-        collect_lambda_body_captures(pool, sr, pool.c[idx], inout inner_locals, inout data)
-        collect_pattern_locals(pool, sr, pool.a[idx], inout inner_locals)
-        return
-    }
-    if k == ast.NODE_VAR_STMT {
-        collect_lambda_body_captures(pool, sr, pool.b[idx], inout inner_locals, inout data)
-        let lid = node_tgt(sr, nid)
-        if (lid != 0u32) and (!vec_contains_u32(inner_locals, lid)) {
-            Vec.push(inout inner_locals, lid)
-        }
-        return
-    }
-    if k == ast.NODE_ASSIGN_STMT {
-        let lhs = pool.a[idx]
-        let root_lid = root_local_of_place(pool, sr, lhs)
-        if (root_lid != 0u32) and (!vec_contains_u32(inner_locals, root_lid)) {
-            record_lambda_capture(inout data, root_lid, CAP_MODE_INOUT)
-        }
-        collect_lambda_body_captures(pool, sr, lhs, inout inner_locals, inout data)
-        collect_lambda_body_captures(pool, sr, pool.b[idx], inout inner_locals, inout data)
-        return
-    }
-    if (k == ast.NODE_DEFER_STMT) or (k == ast.NODE_ERRDEFER_STMT) or (k == ast.NODE_EXPR_STMT) or (k == ast.NODE_RETURN_STMT) or (k == ast.NODE_TRUST_EXPR) or (k == ast.NODE_LOOP_EXPR) {
-        collect_lambda_body_captures(pool, sr, pool.a[idx], inout inner_locals, inout data)
-        return
-    }
-    if k == ast.NODE_FOR_STMT {
-        collect_lambda_body_captures(pool, sr, pool.b[idx], inout inner_locals, inout data)
-        if (pool.flags[idx] & ast.FLAG_INOUT) != 0u32 {
-            let root_lid = root_local_of_place(pool, sr, pool.b[idx])
-            if (root_lid != 0u32) and (!vec_contains_u32(inner_locals, root_lid)) {
-                record_lambda_capture(inout data, root_lid, CAP_MODE_INOUT)
-            }
-        }
-        collect_pattern_locals(pool, sr, pool.a[idx], inout inner_locals)
-        collect_lambda_body_captures(pool, sr, pool.c[idx], inout inner_locals, inout data)
-        return
-    }
-    if k == ast.NODE_WITH_STMT {
-        let bs = pool.a[idx]
-        let bc = pool.b[idx]
-        for i in 0u32..bc {
-            let bind = list_item(pool, bs, i)
-            if bind != ast.INVALID_NODE {
-                let vn = pool.a[usize.from(bind)]
-                if node_tgt(sr, bind) == sema.CAP_SCRATCH {
-                    let root_lid = root_local_of_place(pool, sr, vn)
-                    if (root_lid != 0u32) and (!vec_contains_u32(inner_locals, root_lid)) {
-                        record_lambda_capture(inout data, root_lid, CAP_MODE_INOUT)
-                    }
-                }
-                collect_lambda_body_captures(pool, sr, vn, inout inner_locals, inout data)
-            }
-        }
-        collect_lambda_body_captures(pool, sr, pool.c[idx], inout inner_locals, inout data)
-        return
-    }
-    if k == ast.NODE_IDENT_EXPR {
-        if node_tk(sr, nid) == sema.TGT_LOCAL {
-            let lid = node_tgt(sr, nid)
-            if (lid != 0u32) and (!vec_contains_u32(inner_locals, lid)) {
-                record_lambda_capture(inout data, lid, CAP_MODE_IN)
-            }
-        }
-        return
-    }
-    if k == ast.NODE_MOVE_EXPR {
-        let inner = pool.a[idx]
-        if (inner != ast.INVALID_NODE) and (pool.kinds[usize.from(inner)] == ast.NODE_IDENT_EXPR) and (node_tk(sr, inner) == sema.TGT_LOCAL) {
-            let lid = node_tgt(sr, inner)
-            if (lid != 0u32) and (!vec_contains_u32(inner_locals, lid)) {
-                record_lambda_capture(inout data, lid, CAP_MODE_MOVE)
-            }
-            return
-        }
-        collect_lambda_body_captures(pool, sr, inner, inout inner_locals, inout data)
-        return
-    }
-    if (k == ast.NODE_UNARY_EXPR) or (k == ast.NODE_FAIL_EXPR) or (k == ast.NODE_TRY_EXPR) or (k == ast.NODE_FIELD_EXPR) or (k == ast.NODE_TUPLE_INDEX_EXPR) {
-        collect_lambda_body_captures(pool, sr, pool.a[idx], inout inner_locals, inout data)
-        return
-    }
-    if (k == ast.NODE_BINARY_EXPR) or (k == ast.NODE_RANGE_EXPR) or (k == ast.NODE_COALESCE_EXPR) or (k == ast.NODE_INDEX_EXPR) {
-        collect_lambda_body_captures(pool, sr, pool.a[idx], inout inner_locals, inout data)
-        collect_lambda_body_captures(pool, sr, pool.b[idx], inout inner_locals, inout data)
-        return
-    }
-    if k == ast.NODE_CATCH_EXPR {
-        collect_lambda_body_captures(pool, sr, pool.a[idx], inout inner_locals, inout data)
-        let cidx = usize.from(node_tgt(sr, nid))
-        if cidx < Vec.len(sr.catches) {
-            let el = sr.catches[cidx].err_local_id
-            if (el != 0u32) and (!vec_contains_u32(inner_locals, el)) {
-                Vec.push(inout inner_locals, el)
-            }
-            let tl = sr.catches[cidx].trace_local_id
-            if (tl != 0u32) and (!vec_contains_u32(inner_locals, tl)) {
-                Vec.push(inout inner_locals, tl)
-            }
-        }
-        collect_lambda_body_captures(pool, sr, pool.b[idx], inout inner_locals, inout data)
-        return
-    }
-    if k == ast.NODE_IF_EXPR {
-        collect_lambda_body_captures(pool, sr, pool.a[idx], inout inner_locals, inout data)
-        collect_lambda_body_captures(pool, sr, pool.b[idx], inout inner_locals, inout data)
-        collect_lambda_body_captures(pool, sr, pool.c[idx], inout inner_locals, inout data)
-        return
-    }
-    if k == ast.NODE_MATCH_EXPR {
-        collect_lambda_body_captures(pool, sr, pool.c[idx], inout inner_locals, inout data)
-        let s = pool.a[idx]
-        let c = pool.b[idx]
-        for i in 0u32..c {
-            let arm = list_item(pool, s, i)
-            if arm != ast.INVALID_NODE {
-                let ai = usize.from(arm)
-                collect_pattern_locals(pool, sr, pool.a[ai], inout inner_locals)
-                collect_lambda_body_captures(pool, sr, pool.b[ai], inout inner_locals, inout data)
-                collect_lambda_body_captures(pool, sr, pool.c[ai], inout inner_locals, inout data)
-            }
-        }
-        return
-    }
-    if (k == ast.NODE_TUPLE_EXPR) or (k == ast.NODE_ARRAY_EXPR) {
-        let s = pool.a[idx]
-        let c = pool.b[idx]
-        for i in 0u32..c {
-            collect_lambda_body_captures(pool, sr, list_item(pool, s, i), inout inner_locals, inout data)
-        }
-        return
-    }
-    if k == ast.NODE_STRUCT_LIT_EXPR {
-        let s = pool.a[idx]
-        let c = pool.b[idx]
-        for i in 0u32..c {
-            let fi = list_item(pool, s, i)
-            if fi != ast.INVALID_NODE {
-                collect_lambda_body_captures(pool, sr, pool.a[usize.from(fi)], inout inner_locals, inout data)
-            }
-        }
-        return
-    }
-    if k == ast.NODE_CALL_EXPR {
-        let tk = node_tk(sr, nid)
-        let tgt = node_tgt(sr, nid)
-        if tk == sema.TGT_CLOSURE_CALL {
-            collect_lambda_body_captures(pool, sr, pool.c[idx], inout inner_locals, inout data)
-        }
-        if (tk == sema.TGT_TEMP_VEC_WITH_CAPACITY) or (tk == sema.TGT_TEMP_VEC_PUSH) or
-            (tk == sema.TGT_TEMP_STR_FROM_STR) or (tk == sema.TGT_TEMP_STR_PUSH_STR) or
-            (tk == sema.TGT_FMT_TEMP_STR) {
-            if !vec_contains_u32(data.captured_caps, sema.CAP_SCRATCH) {
-                Vec.push(inout data.captured_caps, sema.CAP_SCRATCH)
-            }
-        }
-        if tk == sema.TGT_CAP_CALL {
-            let cc_idx = usize.from(tgt)
-            if cc_idx < Vec.len(sr.cap_calls) {
-                let cid = sr.cap_calls[cc_idx].cap_id
-                if cap_has_handler(sr, cid) and (!vec_contains_u32(data.captured_caps, cid)) {
-                    Vec.push(inout data.captured_caps, cid)
-                }
-            }
-        }
-        if tk == sema.TGT_FN {
-            let fi = usize.from(tgt)
-            if fi < Vec.len(sr.fns) {
-                for ci in 0usize..Vec.len(sr.fns[fi].needs_caps) {
-                    let cid = sr.fns[fi].needs_caps[ci]
-                    if cap_has_handler(sr, cid) and (!vec_contains_u32(data.captured_caps, cid)) {
-                        Vec.push(inout data.captured_caps, cid)
-                    }
-                }
-            }
-        }
-        let s = pool.a[idx]
-        let c = pool.b[idx]
-        for i in 0u32..c {
-            let arg = list_item(pool, s, i)
-            if arg != ast.INVALID_NODE {
-                let ae = pool.a[usize.from(arg)]
-                if (pool.flags[usize.from(arg)] & ast.FLAG_INOUT) != 0u32 {
-                    let root_lid = root_local_of_place(pool, sr, ae)
-                    if (root_lid != 0u32) and (!vec_contains_u32(inner_locals, root_lid)) {
-                        record_lambda_capture(inout data, root_lid, CAP_MODE_INOUT)
-                    }
-                } else if (pool.flags[usize.from(arg)] & ast.FLAG_MOVE) != 0u32 {
-                    let root_lid = root_local_of_place(pool, sr, ae)
-                    if (root_lid != 0u32) and (!vec_contains_u32(inner_locals, root_lid)) {
-                        record_lambda_capture(inout data, root_lid, CAP_MODE_MOVE)
-                    }
-                }
-                collect_lambda_body_captures(pool, sr, ae, inout inner_locals, inout data)
-            }
-        }
-        return
-    }
-    if k == ast.NODE_LAMBDA_EXPR {
-        let sub_lam_id = usize.from(node_tgt(sr, nid))
-        if sub_lam_id < Vec.len(sr.lambdas) {
-            let sub_body = pool.extra[usize.from(sr.lambdas[sub_lam_id].expr_node)]
-            var sub_inner = copy_vec_u32(inner_locals)
-            for pi in 0usize..Vec.len(sr.lambdas[sub_lam_id].params) {
-                let plid = sr.lambdas[sub_lam_id].params[pi].local_id
-                if (plid != 0u32) and (!vec_contains_u32(sub_inner, plid)) {
-                    Vec.push(inout sub_inner, plid)
-                }
-            }
-            collect_lambda_body_captures(pool, sr, sub_body, inout sub_inner, inout data)
-        }
-    }
-}
-
 fn analyze_program_metadata(inout em: Emitter, in pool: ast.AstPool, in sr: sema.SemaResult) needs Alloc {
     // Collect coerced function values in deterministic AST node order.
     let nc = Vec.len(sr.node_target_kinds)
@@ -1336,30 +1016,7 @@ fn analyze_program_metadata(inout em: Emitter, in pool: ast.AstPool, in sr: sema
 
     // Collect deterministic lambda captures and captured capabilities.
     for li in 0usize..Vec.len(sr.lambdas) {
-        var data = LambdaCaptureData.{
-            local_ids: Vec.[u32].new(),
-            modes: Vec.[u8].new(),
-            captured_caps: Vec.[u32].new(),
-        }
-        var inner_locals = Vec.[u32].new()
-        for pi in 0usize..Vec.len(sr.lambdas[li].params) {
-            let plid = sr.lambdas[li].params[pi].local_id
-            if plid != 0u32 {
-                Vec.push(inout inner_locals, plid)
-            }
-        }
-        let body = pool.extra[usize.from(sr.lambdas[li].expr_node)]
-        collect_lambda_body_captures(pool, sr, body, inout inner_locals, inout data)
-        // Filter out capabilities already passed via lambda needs_caps.
-        var filtered_caps = Vec.[u32].new()
-        for ci in 0usize..Vec.len(data.captured_caps) {
-            let cid = data.captured_caps[ci]
-            if !vec_contains_u32(sr.lambdas[li].needs_caps, cid) {
-                Vec.push(inout filtered_caps, cid)
-            }
-        }
-        data.captured_caps = move filtered_caps
-        Vec.push(inout em.lam_captures, move data)
+        Vec.push(inout em.lam_captures, captures.collect_lambda_captures(pool, sr, li))
     }
 }
 
@@ -1367,7 +1024,7 @@ fn lambda_has_drop_move(in em: Emitter, in sr: sema.SemaResult, lam_idx: usize) 
     if lam_idx >= Vec.len(em.lam_captures) { return false }
     let n = Vec.len(em.lam_captures[lam_idx].local_ids)
     for i in 0usize..n {
-        if em.lam_captures[lam_idx].modes[i] == CAP_MODE_MOVE {
+        if em.lam_captures[lam_idx].modes[i] == captures.CAP_MODE_MOVE {
             let lid = usize.from(em.lam_captures[lam_idx].local_ids[i])
             if (lid < Vec.len(sr.locals)) and types.needs_drop(sr.types, sr.locals[lid].ty) {
                 return true
@@ -2972,10 +2629,10 @@ fn emit_type_defs(inout em: Emitter, in sr: sema.SemaResult, in strings: intern.
                 let mode = em.lam_captures[li].modes[i]
                 let cty = sr.locals[usize.from(lid)].ty
                 let cs = c_type(sr.types, strings, cty)
-                if mode == CAP_MODE_IN {
+                if mode == captures.CAP_MODE_IN {
                     let non_const = types.is_interior_mut(sr.types, cty)
                     push_owned(inout em.out, String.fmt("    {}{}* c_{};\n", if non_const { "" } else { "const " }, String.as_str(cs), lid))
-                } else if mode == CAP_MODE_INOUT {
+                } else if mode == captures.CAP_MODE_INOUT {
                     push_owned(inout em.out, String.fmt("    {}* c_{};\n", String.as_str(cs), lid))
                 } else {
                     push_owned(inout em.out, String.fmt("    {} c_{};\n", String.as_str(cs), lid))
@@ -3199,7 +2856,7 @@ fn emit_drop_helpers(inout em: Emitter, in sr: sema.SemaResult, in strings: inte
         loop {
             if i == 0usize { break }
             i = i - 1usize
-            if em.lam_captures[li].modes[i] == CAP_MODE_MOVE {
+            if em.lam_captures[li].modes[i] == captures.CAP_MODE_MOVE {
                 let lid = em.lam_captures[li].local_ids[i]
                 let cty = sr.locals[usize.from(lid)].ty
                 if types.needs_drop(sr.types, cty) {
@@ -5994,7 +5651,7 @@ fn emit_match_expr(
         push_indent(inout dst, ind)
         String.push_str(inout dst, "{\n")
         var arm_locals = Vec.[u32].new()
-        collect_pattern_locals(pool, sr, pat, inout arm_locals)
+        captures.collect_pattern_locals(pool, sr, pat, inout arm_locals)
         for li in 0usize..Vec.len(arm_locals) {
             let lid = arm_locals[li]
             let lty = sr.locals[usize.from(lid)].ty
@@ -7223,7 +6880,7 @@ fn emit_expr(
             let mode = em.lam_captures[lam_idx].modes[ci]
             let cty = sr.locals[usize.from(lid)].ty
             let ref_s = local_ref(em, sr, strings, lid)
-            if (mode == CAP_MODE_IN) or (mode == CAP_MODE_INOUT) {
+            if (mode == captures.CAP_MODE_IN) or (mode == captures.CAP_MODE_INOUT) {
                 push_indent(inout dst, ind)
                 push_owned(inout dst, String.fmt("{}.c_{} = &({});\n", String.as_str(env_var), lid, String.as_str(ref_s)))
             } else {
@@ -7415,14 +7072,6 @@ fn emit_readable_slice_or_array(
     }
 }
 
-fn callee_method_name(in pool: ast.AstPool, in strings: intern.StringInterner, call_id: u32) -> Str {
-    let callee = pool.c[usize.from(call_id)]
-    if (callee != ast.INVALID_NODE) and (pool.kinds[usize.from(callee)] == ast.NODE_FIELD_EXPR) {
-        return intern.get(strings, pool.names[usize.from(callee)])
-    }
-    ""
-}
-
 fn atomic_order_c_name(in pool: ast.AstPool, in strings: intern.StringInterner, s: u32, c: u32, ord_arg_idx: u32) -> Str {
     if ord_arg_idx >= c { return "memory_order_seq_cst" }
     let on = pool.a[usize.from(list_item(pool, s, ord_arg_idx))]
@@ -7572,7 +7221,7 @@ fn emit_call_expr(
         return String.fmt("{}{}({}, {}, {})", pfx, tag, String.as_str(av), String.as_str(bv), String.as_str(fv))
     }
     if tk == sema.TGT_FLOAT_OP {
-        let mname = callee_method_name(pool, strings, id)
+        let mname = captures.callee_method_name(pool, strings, id)
         let is_f32 = target == types.TY_F32
         if mname == "fma" {
             let a_expr = pool.a[usize.from(list_item(pool, s, 0u32))]
@@ -7604,7 +7253,7 @@ fn emit_call_expr(
         }
     }
     if tk == sema.TGT_SIMD_OP {
-        let mname = callee_method_name(pool, strings, id)
+        let mname = captures.callee_method_name(pool, strings, id)
         let vt = c_type(sr.types, strings, target)
         let vts = String.as_str(vt)
         if mname == "new" {
@@ -8736,7 +8385,7 @@ fn emit_call_expr(
         return String.fmt("{}((int32_t)({}))", cfn, String.as_str(av))
     }
     if tk == sema.TGT_CPTR_OP {
-        let mname = callee_method_name(pool, strings, id)
+        let mname = captures.callee_method_name(pool, strings, id)
         if mname == "is_null" {
             let arg_expr = pool.a[usize.from(list_item(pool, s, 0u32))]
             let av = emit_expr(inout em, pool, sr, rm, sm, strings, arg_expr, inout dst, ind, inout diags)
@@ -9664,7 +9313,7 @@ fn emit_lambda_bodies(
         }
         push_scope(inout em)
         for ci in 0usize..cap_n {
-            if em.lam_captures[li].modes[ci] != CAP_MODE_MOVE { continue }
+            if em.lam_captures[li].modes[ci] != captures.CAP_MODE_MOVE { continue }
             let lid = em.lam_captures[li].local_ids[ci]
             let cty = sr.locals[usize.from(lid)].ty
             let cct = c_type(sr.types, strings, cty)

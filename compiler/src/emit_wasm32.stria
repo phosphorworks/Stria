@@ -4,6 +4,7 @@
 module emit_wasm32
 
 import ast
+import captures
 import diag
 import intern
 import modules
@@ -119,55 +120,33 @@ fn write_section(inout mod_bytes: Vec[u8], sec_id: u8, payload: view [u8]) needs
     Vec.extend_from_slice(inout mod_bytes, payload)
 }
 
-fn unwrap_distinct(in pool: types.TypePool, ty: u32) -> u32 {
-    var cur = ty
-    for _ in 0u32..16u32 {
-        if types.kind_of(pool, cur) == types.TK_DISTINCT {
-            cur = pool.distincts[usize.from(types.payload_of(pool, cur))].underlying
-        } else {
-            break
-        }
-    }
-    cur
-}
-
 fn is_unit_or_never(in pool: types.TypePool, ty: u32) -> bool {
-    let k = types.kind_of(pool, unwrap_distinct(pool, ty))
+    let k = types.kind_of(pool, types.unwrap_distinct(pool, ty))
     (k == types.TK_UNIT) or (k == types.TK_NEVER) or (k == types.TK_ERROR)
 }
 
 fn is_float(in pool: types.TypePool, ty: u32) -> bool {
-    let k = types.kind_of(pool, unwrap_distinct(pool, ty))
-    (k == types.TK_F32) or (k == types.TK_F64)
+    types.is_float(pool, types.unwrap_distinct(pool, ty))
 }
 
 fn is_scalar_gp(in pool: types.TypePool, ty: u32) -> bool {
-    let k = types.kind_of(pool, unwrap_distinct(pool, ty))
+    let k = types.kind_of(pool, types.unwrap_distinct(pool, ty))
     (k == types.TK_BOOL) or (k == types.TK_I8) or (k == types.TK_I16) or (k == types.TK_I32) or
-    (k == types.TK_I64) or (k == types.TK_ISIZE) or (k == types.TK_U8) or (k == types.TK_U16) or
-    (k == types.TK_U32) or (k == types.TK_U64) or (k == types.TK_USIZE) or (k == types.TK_CPTR) or
-    (k == types.TK_CSTR)
-}
-
-fn is_simd_128(in pool: types.TypePool, ty: u32) -> bool {
-    let u = unwrap_distinct(pool, ty)
-    if types.kind_of(pool, u) != types.TK_SIMD_VEC { return false }
-    let sv = pool.simd_vecs[usize.from(types.payload_of(pool, u))]
-    let ek = types.kind_of(pool, unwrap_distinct(pool, sv.elem))
-    let es = types.simd_elem_size(ek)
-    (es > 0u64) and ((es * u64.from(sv.lanes)) == 16u64)
+        (k == types.TK_I64) or (k == types.TK_ISIZE) or (k == types.TK_U8) or (k == types.TK_U16) or
+        (k == types.TK_U32) or (k == types.TK_U64) or (k == types.TK_USIZE) or (k == types.TK_CPTR) or
+        (k == types.TK_CSTR)
 }
 
 fn is_aggregate(in pool: types.TypePool, ty: u32) -> bool {
-    let u = unwrap_distinct(pool, ty)
-    if is_simd_128(pool, u) { return false }
+    let u = types.unwrap_distinct(pool, ty)
+    if types.is_simd_128(pool, u) { return false }
     let k = types.kind_of(pool, u)
     (k == types.TK_STRUCT) or (k == types.TK_ARRAY) or (k == types.TK_TUPLE)
 }
 
 fn wasm_val_type(in pool: types.TypePool, ty: u32, is_mem64: bool) -> u8 {
-    let u = unwrap_distinct(pool, ty)
-    if is_simd_128(pool, u) { return VAL_V128 }
+    let u = types.unwrap_distinct(pool, ty)
+    if types.is_simd_128(pool, u) { return VAL_V128 }
     let k = types.kind_of(pool, u)
     if (k == types.TK_BOOL) or (k == types.TK_I8) or (k == types.TK_I16) or (k == types.TK_I32) or
         (k == types.TK_U8) or (k == types.TK_U16) or (k == types.TK_U32) {
@@ -177,14 +156,7 @@ fn wasm_val_type(in pool: types.TypePool, ty: u32, is_mem64: bool) -> u8 {
         return if is_mem64 { VAL_I64 } else { VAL_I32 }
     }
     if k == types.TK_ENUM {
-        let ep = usize.from(types.payload_of(pool, u))
-        let nv = Vec.len(pool.enums[ep].variants)
-        for vi in 0usize..nv {
-            if Vec.len(pool.enums[ep].variants[vi].payloads) > 0usize {
-                return 0u8
-            }
-        }
-        return VAL_I32
+        return if types.enum_has_payload(pool, u) { 0u8 } else { VAL_I32 }
     }
     if (k == types.TK_I64) or (k == types.TK_U64) { return VAL_I64 }
     if k == types.TK_F32 { return VAL_F32 }
@@ -192,176 +164,18 @@ fn wasm_val_type(in pool: types.TypePool, ty: u32, is_mem64: bool) -> u8 {
     0u8
 }
 
-struct WasmStructLayout {
-    size: u32,
-    align: u32,
-    field_offsets: Vec[u32],
-}
-
-fn compute_struct_layout(in pool: types.TypePool, u: u32, is_mem64: bool) -> WasmStructLayout needs Alloc {
-    let sp = usize.from(types.payload_of(pool, u))
-    let nf = Vec.len(pool.structs[sp].fields)
-    var field_aligns = Vec.[u32].with_capacity(nf)
-    var field_sizes = Vec.[u32].with_capacity(nf)
-    var physical_order = Vec.[u32].with_capacity(nf)
-    for i in 0usize..nf {
-        let fty = pool.structs[sp].fields[i].ty
-        Vec.push(inout field_aligns, mem_type_align(pool, fty, is_mem64))
-        Vec.push(inout field_sizes, mem_type_size(pool, fty, is_mem64))
-        Vec.push(inout physical_order, u32.trunc(i))
-    }
-    // Reorder default structs by descending alignment, descending size, and declaration index.
-    let reorder_fields = (pool.structs[sp].layout_kind == types.LAYOUT_DEFAULT) and
-        (!pool.structs[sp].is_extern_c) and (!pool.structs[sp].is_union) and (!pool.structs[sp].is_opaque)
-    if reorder_fields and (nf > 1usize) {
-        var i = 1usize
-        loop {
-            if i >= nf { break }
-            let key = physical_order[i]
-            let ka = field_aligns[usize.from(key)]
-            let ks = field_sizes[usize.from(key)]
-            var j = i
-            loop {
-                if j == 0usize { break }
-                let prev = physical_order[j - 1usize]
-                let pa = field_aligns[usize.from(prev)]
-                let ps = field_sizes[usize.from(prev)]
-                let key_before_prev = if ka != pa {
-                    ka > pa
-                } else if ks != ps {
-                    ks > ps
-                } else {
-                    key < prev
-                }
-                if !key_before_prev { break }
-                physical_order[j] = prev
-                j = j - 1usize
-            }
-            physical_order[j] = key
-            i = i + 1usize
-        }
-    }
-    var offs = Vec.[u32].new()
-    Vec.resize(inout offs, nf, 0u32)
-    var off: u32 = 0u32
-    var max_al: u32 = 1u32
-    for pi in 0usize..nf {
-        let idx = usize.from(physical_order[pi])
-        let al = field_aligns[idx]
-        let sz = field_sizes[idx]
-        if al > max_al { max_al = al }
-        off = align_up_u32(off, al)
-        offs[idx] = off
-        off = off + sz
-    }
-    if pool.structs[sp].explicit_align > u64.from(max_al) {
-        max_al = u32.trunc(pool.structs[sp].explicit_align)
-    }
-    var total = align_up_u32(off, max_al)
-    if total == 0u32 { total = 1u32 }
-    WasmStructLayout.{ size: total, align: max_al, field_offsets: move offs }
+fn wasm_ptr_size(is_mem64: bool) -> u64 {
+    if is_mem64 { 8u64 } else { 4u64 }
 }
 
 fn mem_type_size(in pool: types.TypePool, ty: u32, is_mem64: bool) -> u32 needs Alloc {
-    let u = unwrap_distinct(pool, ty)
-    if is_simd_128(pool, u) { return 16u32 }
-    let k = types.kind_of(pool, u)
-    if (k == types.TK_BOOL) or (k == types.TK_I8) or (k == types.TK_U8) { return 1u32 }
-    if (k == types.TK_I16) or (k == types.TK_U16) { return 2u32 }
-    if (k == types.TK_ISIZE) or (k == types.TK_USIZE) or (k == types.TK_CPTR) or (k == types.TK_CSTR) {
-        return if is_mem64 { 8u32 } else { 4u32 }
-    }
-    if (k == types.TK_I64) or (k == types.TK_U64) or (k == types.TK_F64) { return 8u32 }
-    if k == types.TK_ARRAY {
-        let ai = pool.arrays[usize.from(types.payload_of(pool, u))]
-        return u32.trunc(ai.length) * mem_type_size(pool, ai.elem, is_mem64)
-    }
-    if k == types.TK_STRUCT {
-        let sl = compute_struct_layout(pool, u, is_mem64)
-        return sl.size
-    }
-    if k == types.TK_TUPLE {
-        let tp = usize.from(types.payload_of(pool, u))
-        let ne = Vec.len(pool.tuples[tp].elems)
-        var off: u32 = 0u32
-        var max_al: u32 = 1u32
-        for i in 0usize..ne {
-            let ety = pool.tuples[tp].elems[i]
-            let al = mem_type_align(pool, ety, is_mem64)
-            if al > max_al { max_al = al }
-            off = align_up_u32(off, al) + mem_type_size(pool, ety, is_mem64)
-        }
-        let total = align_up_u32(off, max_al)
-        return if total == 0u32 { 1u32 } else { total }
-    }
-    4u32
+    let tl = types.layout_of_for_ptr_size(pool, ty, wasm_ptr_size(is_mem64))
+    if tl.valid and (tl.size > 0u64) { u32.trunc(tl.size) } else { 1u32 }
 }
 
 fn mem_type_align(in pool: types.TypePool, ty: u32, is_mem64: bool) -> u32 needs Alloc {
-    let u = unwrap_distinct(pool, ty)
-    if is_simd_128(pool, u) { return 16u32 }
-    let k = types.kind_of(pool, u)
-    if (k == types.TK_BOOL) or (k == types.TK_I8) or (k == types.TK_U8) { return 1u32 }
-    if (k == types.TK_I16) or (k == types.TK_U16) { return 2u32 }
-    if (k == types.TK_ISIZE) or (k == types.TK_USIZE) or (k == types.TK_CPTR) or (k == types.TK_CSTR) {
-        return if is_mem64 { 8u32 } else { 4u32 }
-    }
-    if (k == types.TK_I64) or (k == types.TK_U64) or (k == types.TK_F64) { return 8u32 }
-    if k == types.TK_ARRAY {
-        let ai = pool.arrays[usize.from(types.payload_of(pool, u))]
-        return mem_type_align(pool, ai.elem, is_mem64)
-    }
-    if k == types.TK_STRUCT {
-        let sl = compute_struct_layout(pool, u, is_mem64)
-        return sl.align
-    }
-    if k == types.TK_TUPLE {
-        let tp = usize.from(types.payload_of(pool, u))
-        let ne = Vec.len(pool.tuples[tp].elems)
-        var max_al: u32 = 1u32
-        for i in 0usize..ne {
-            let al = mem_type_align(pool, pool.tuples[tp].elems[i], is_mem64)
-            if al > max_al { max_al = al }
-        }
-        return max_al
-    }
-    4u32
-}
-
-fn parse_u64_lit(raw: Str) -> u64 {
-    let n = Slice.len(raw)
-    var base: u64 = 10u64
-    var start: usize = 0usize
-    if (n >= 2usize) and (raw[0usize] == '0') {
-        if (raw[1usize] == 'x') or (raw[1usize] == 'X') {
-            base = 16u64
-            start = 2usize
-        }
-        else if (raw[1usize] == 'b') or (raw[1usize] == 'B') {
-            base = 2u64
-            start = 2usize
-        }
-        else if (raw[1usize] == 'o') or (raw[1usize] == 'O') {
-            base = 8u64
-            start = 2usize
-        }
-    }
-    var acc: u64 = 0u64
-    var i = start
-    loop {
-        if i >= n { break }
-        let c = raw[i]
-        i = i + 1usize
-        if c == 95u8 { continue }
-        var d: u64 = 99u64
-        if (c >= 48u8) and (c <= 57u8) { d = u64.from(c - 48u8) }
-        else if (base == 16u64) and (c >= 97u8) and (c <= 102u8) { d = u64.from(c - 87u8) }
-        else if (base == 16u64) and (c >= 65u8) and (c <= 70u8) { d = u64.from(c - 55u8) }
-        else { break }
-        if d >= base { break }
-        acc = (acc *% base) +% d
-    }
-    acc
+    let tl = types.layout_of_for_ptr_size(pool, ty, wasm_ptr_size(is_mem64))
+    if tl.valid and (tl.align > 0u64) { u32.trunc(tl.align) } else { 1u32 }
 }
 
 fn w_op(inout em: WasmEmitter, b: u8) needs Alloc {
@@ -468,22 +282,6 @@ fn w_v128_zero(inout em: WasmEmitter) needs Alloc {
     }
 }
 
-fn callee_method_name(in pool: ast.AstPool, in strings: intern.StringInterner, call_id: u32) -> Str {
-    let callee = pool.c[usize.from(call_id)]
-    if callee == ast.INVALID_NODE { return "" }
-    let ck = pool.kinds[usize.from(callee)]
-    if ck == ast.NODE_FIELD_EXPR {
-        return intern.get(strings, pool.names[usize.from(callee)])
-    }
-    if ck == ast.NODE_GENERIC_APPLY_EXPR {
-        let inner = pool.c[usize.from(callee)]
-        if (inner != ast.INVALID_NODE) and (pool.kinds[usize.from(inner)] == ast.NODE_FIELD_EXPR) {
-            return intern.get(strings, pool.names[usize.from(inner)])
-        }
-    }
-    ""
-}
-
 fn alloc_local(inout em: WasmEmitter, vt: u8) -> u32 needs Alloc {
     let idx = em.num_params + u32.trunc(Vec.len(em.extra_locals))
     Vec.push(inout em.extra_locals, vt)
@@ -499,8 +297,8 @@ fn alloc_frame_slot(inout em: WasmEmitter, sz: u32, al: u32) -> u32 {
 }
 
 fn emit_load_typed(inout em: WasmEmitter, in tpool: types.TypePool, sp: source.Span, ty: u32, off: u32, inout diags: diag.DiagBag) -> bool needs Alloc {
-    let u = unwrap_distinct(tpool, ty)
-    if is_simd_128(tpool, u) {
+    let u = types.unwrap_distinct(tpool, ty)
+    if types.is_simd_128(tpool, u) {
         w_simd_mem(inout em, 0u32, 4u32, off)
         return true
     }
@@ -551,8 +349,8 @@ fn emit_load_typed(inout em: WasmEmitter, in tpool: types.TypePool, sp: source.S
 }
 
 fn emit_store_typed(inout em: WasmEmitter, in tpool: types.TypePool, sp: source.Span, ty: u32, off: u32, inout diags: diag.DiagBag) -> bool needs Alloc {
-    let u = unwrap_distinct(tpool, ty)
-    if is_simd_128(tpool, u) {
+    let u = types.unwrap_distinct(tpool, ty)
+    if types.is_simd_128(tpool, u) {
         w_simd_mem(inout em, 11u32, 4u32, off)
         return true
     }
@@ -595,7 +393,7 @@ fn emit_store_typed(inout em: WasmEmitter, in tpool: types.TypePool, sp: source.
 }
 
 fn emit_narrow(inout em: WasmEmitter, in tpool: types.TypePool, ty: u32) needs Alloc {
-    let k = types.kind_of(tpool, unwrap_distinct(tpool, ty))
+    let k = types.kind_of(tpool, types.unwrap_distinct(tpool, ty))
     if k == types.TK_U8 {
         w_i32_const(inout em, 255)
         w_op(inout em, 0x71u8)
@@ -688,7 +486,7 @@ fn scan_addr_taken(inout em: WasmEmitter, in pool: ast.AstPool, in sr: sema.Sema
 fn register_local(inout em: WasmEmitter, in sr: sema.SemaResult, lid: usize) needs Alloc {
     if (lid == 0usize) or (lid >= Vec.len(sr.locals)) { return }
     if (em.local_wasm_idx[lid] != INVALID_IDX) or (em.local_mem_off[lid] != INVALID_IDX) { return }
-    let ty = unwrap_distinct(sr.types, sr.locals[lid].ty)
+    let ty = types.unwrap_distinct(sr.types, sr.locals[lid].ty)
     let m64 = em.is_mem64
     if is_aggregate(sr.types, ty) or (em.addr_taken[lid] != 0u8) {
         let sl = alloc_frame_slot(inout em, mem_type_size(sr.types, ty, m64), mem_type_align(sr.types, ty, m64))
@@ -732,12 +530,12 @@ fn collect_decls(inout em: WasmEmitter, in pool: ast.AstPool, in sr: sema.SemaRe
         return
     }
     if (k == ast.NODE_STRUCT_LIT_EXPR) or (k == ast.NODE_ARRAY_EXPR) {
-        let ty = unwrap_distinct(sr.types, sr.node_types[idx])
+        let ty = types.unwrap_distinct(sr.types, sr.node_types[idx])
         let sl = alloc_frame_slot(inout em, mem_type_size(sr.types, ty, m64), mem_type_align(sr.types, ty, m64))
         em.expr_mem_off[idx] = sl
     }
     if k == ast.NODE_CALL_EXPR {
-        let ty = unwrap_distinct(sr.types, sr.node_types[idx])
+        let ty = types.unwrap_distinct(sr.types, sr.node_types[idx])
         if is_aggregate(sr.types, ty) {
             let sl = alloc_frame_slot(inout em, mem_type_size(sr.types, ty, m64), mem_type_align(sr.types, ty, m64))
             em.expr_mem_off[idx] = sl
@@ -791,7 +589,7 @@ fn emit_restore_sp(inout em: WasmEmitter) needs Alloc {
 
 fn emit_simd_splat(inout em: WasmEmitter, in tpool: types.TypePool, sp: source.Span, vec_ty: u32, inout diags: diag.DiagBag) -> bool needs Alloc {
     let sv = tpool.simd_vecs[usize.from(types.payload_of(tpool, vec_ty))]
-    let ek = types.kind_of(tpool, unwrap_distinct(tpool, sv.elem))
+    let ek = types.kind_of(tpool, types.unwrap_distinct(tpool, sv.elem))
     if (ek == types.TK_F32) and (sv.lanes == 4u32) {
         w_simd_op(inout em, 19u32)
         return true
@@ -823,7 +621,7 @@ fn emit_simd_splat(inout em: WasmEmitter, in tpool: types.TypePool, sp: source.S
 
 fn emit_simd_extract_lane(inout em: WasmEmitter, in tpool: types.TypePool, sp: source.Span, vec_ty: u32, lane: u8, inout diags: diag.DiagBag) -> bool needs Alloc {
     let sv = tpool.simd_vecs[usize.from(types.payload_of(tpool, vec_ty))]
-    let ek = types.kind_of(tpool, unwrap_distinct(tpool, sv.elem))
+    let ek = types.kind_of(tpool, types.unwrap_distinct(tpool, sv.elem))
     if (ek == types.TK_F32) and (sv.lanes == 4u32) {
         w_simd_lane(inout em, 31u32, lane)
         return true
@@ -863,7 +661,7 @@ fn emit_simd_extract_lane(inout em: WasmEmitter, in tpool: types.TypePool, sp: s
 
 fn emit_simd_replace_lane(inout em: WasmEmitter, in tpool: types.TypePool, sp: source.Span, vec_ty: u32, lane: u8, inout diags: diag.DiagBag) -> bool needs Alloc {
     let sv = tpool.simd_vecs[usize.from(types.payload_of(tpool, vec_ty))]
-    let ek = types.kind_of(tpool, unwrap_distinct(tpool, sv.elem))
+    let ek = types.kind_of(tpool, types.unwrap_distinct(tpool, sv.elem))
     if (ek == types.TK_F32) and (sv.lanes == 4u32) {
         w_simd_lane(inout em, 32u32, lane)
         return true
@@ -903,7 +701,7 @@ fn emit_simd_lane_bounds_check(
     inout diags: diag.DiagBag,
 ) -> u32 needs Alloc {
     if !emit_expr(inout em, pool, sr, strings, idx_node, true, false, inout diags) { return INVALID_IDX }
-    let idx_ty = unwrap_distinct(sr.types, sr.node_types[usize.from(idx_node)])
+    let idx_ty = types.unwrap_distinct(sr.types, sr.node_types[usize.from(idx_node)])
     let idx_i32 = alloc_local(inout em, VAL_I32)
     if wasm_val_type(sr.types, idx_ty, em.is_mem64) == VAL_I64 {
         let idx64 = alloc_local(inout em, VAL_I64)
@@ -1056,7 +854,7 @@ fn try_emit_tail_call(
         let ae = pool.a[usize.from(pool.lists[usize.from(s + i)])]
         let by_ptr = (usize.from(i) < Vec.len(sr.fns[ci].params)) and
             ((sr.fns[ci].params[usize.from(i)].mode == types.PARAM_INOUT) or
-             is_aggregate(sr.types, sr.fns[ci].params[usize.from(i)].ty))
+                is_aggregate(sr.types, sr.fns[ci].params[usize.from(i)].ty))
         if by_ptr {
             if !emit_addr(inout em, pool, sr, strings, ae, inout diags) { return 2u8 }
         } else {
@@ -1102,7 +900,7 @@ fn emit_addr(
     }
     if k == ast.NODE_FIELD_EXPR {
         let base = pool.a[idx]
-        let bty = unwrap_distinct(sr.types, sr.node_types[usize.from(base)])
+        let bty = types.unwrap_distinct(sr.types, sr.node_types[usize.from(base)])
         if types.kind_of(sr.types, bty) != types.TK_STRUCT {
             em.failed = true
             diag.error(inout diags, diag_code(em), ast.span_of(pool, id), "unsupported field address in wasm")
@@ -1110,12 +908,17 @@ fn emit_addr(
         }
         if !emit_addr(inout em, pool, sr, strings, base, inout diags) { return false }
         let sp = usize.from(types.payload_of(sr.types, bty))
-        let sl = compute_struct_layout(sr.types, bty, m64)
+        let sl = types.struct_layout_of_for_ptr_size(sr.types, bty, wasm_ptr_size(m64))
         let fname = pool.names[idx]
         let nf = Vec.len(sr.types.structs[sp].fields)
+        if (!sl.valid) or (Vec.len(sl.fields) != nf) {
+            em.failed = true
+            diag.error(inout diags, diag_code(em), ast.span_of(pool, id), "unsupported struct layout in wasm")
+            return false
+        }
         for fi in 0usize..nf {
             if sr.types.structs[sp].fields[fi].name == fname {
-                let off = sl.field_offsets[fi]
+                let off = u32.trunc(sl.fields[fi].byte_offset)
                 if off > 0u32 {
                     w_ptr_const(inout em, u64.from(off))
                     w_ptr_add(inout em)
@@ -1130,7 +933,7 @@ fn emit_addr(
     if k == ast.NODE_INDEX_EXPR {
         let base = pool.a[idx]
         let idx_node = pool.b[idx]
-        let bty = unwrap_distinct(sr.types, sr.node_types[usize.from(base)])
+        let bty = types.unwrap_distinct(sr.types, sr.node_types[usize.from(base)])
         if types.kind_of(sr.types, bty) != types.TK_ARRAY {
             em.failed = true
             diag.error(inout diags, diag_code(em), ast.span_of(pool, id), "unsupported index base in wasm")
@@ -1139,7 +942,7 @@ fn emit_addr(
         let ai = sr.types.arrays[usize.from(types.payload_of(sr.types, bty))]
         if !emit_addr(inout em, pool, sr, strings, base, inout diags) { return false }
         if !emit_expr(inout em, pool, sr, strings, idx_node, true, false, inout diags) { return false }
-        let idx_ty = unwrap_distinct(sr.types, sr.node_types[usize.from(idx_node)])
+        let idx_ty = types.unwrap_distinct(sr.types, sr.node_types[usize.from(idx_node)])
         let idx_vt = wasm_val_type(sr.types, idx_ty, m64)
         let pvt = ptr_val_type(em)
         let idx_l = alloc_local(inout em, pvt)
@@ -1201,7 +1004,7 @@ fn emit_init_local(
     init: u32,
     inout diags: diag.DiagBag,
 ) -> bool needs Alloc {
-    let ty = unwrap_distinct(sr.types, sr.locals[lid].ty)
+    let ty = types.unwrap_distinct(sr.types, sr.locals[lid].ty)
     let moff = em.local_mem_off[lid]
     let m64 = em.is_mem64
     let pvt = ptr_val_type(em)
@@ -1276,12 +1079,12 @@ fn emit_stmt(
         let lhs = pool.a[idx]
         let rhs = pool.b[idx]
         let lhs_idx = usize.from(lhs)
-        let lhs_ty = unwrap_distinct(sr.types, sr.node_types[lhs_idx])
+        let lhs_ty = types.unwrap_distinct(sr.types, sr.node_types[lhs_idx])
         if (pool.kinds[lhs_idx] == ast.NODE_FIELD_EXPR) and (sr.node_target_kinds[lhs_idx] == sema.TGT_SIMD_LANE) {
             let base = pool.a[lhs_idx]
             let b_idx = usize.from(base)
-            let vec_ty = unwrap_distinct(sr.types, sr.node_types[b_idx])
-            if !is_simd_128(sr.types, vec_ty) {
+            let vec_ty = types.unwrap_distinct(sr.types, sr.node_types[b_idx])
+            if !types.is_simd_128(sr.types, vec_ty) {
                 em.failed = true
                 diag.error(inout diags, diag_code(em), ast.span_of(pool, st), "unsupported SIMD lane type in wasm")
                 return false
@@ -1316,11 +1119,11 @@ fn emit_stmt(
             w_simd_mem(inout em, 11u32, 4u32, 0u32)
             return true
         }
-        if (pool.kinds[lhs_idx] == ast.NODE_INDEX_EXPR) and is_simd_128(sr.types, sr.node_types[usize.from(pool.a[lhs_idx])]) {
+        if (pool.kinds[lhs_idx] == ast.NODE_INDEX_EXPR) and types.is_simd_128(sr.types, sr.node_types[usize.from(pool.a[lhs_idx])]) {
             let base = pool.a[lhs_idx]
             let idx_node = pool.b[lhs_idx]
             let b_idx = usize.from(base)
-            let vec_ty = unwrap_distinct(sr.types, sr.node_types[b_idx])
+            let vec_ty = types.unwrap_distinct(sr.types, sr.node_types[b_idx])
             let sv = sr.types.simd_vecs[usize.from(types.payload_of(sr.types, vec_ty))]
             if (pool.kinds[b_idx] == ast.NODE_IDENT_EXPR) and (sr.node_target_kinds[b_idx] == sema.TGT_LOCAL) {
                 let lid = usize.from(sr.node_targets[b_idx])
@@ -1470,7 +1273,7 @@ fn emit_stmt(
             return false
         }
         let inc = (pool.flags[usize.from(iter)] & ast.FLAG_INCLUSIVE) != 0u32
-        let elem_ty = unwrap_distinct(sr.types, sr.node_types[usize.from(iter)])
+        let elem_ty = types.unwrap_distinct(sr.types, sr.node_types[usize.from(iter)])
         let vt = wasm_val_type(sr.types, elem_ty, m64)
         if vt == 0u8 {
             em.failed = true
@@ -1618,7 +1421,7 @@ fn emit_expr(
     if id == ast.INVALID_NODE { return true }
     let idx = usize.from(id)
     let k = pool.kinds[idx]
-    let ty = unwrap_distinct(sr.types, sr.node_types[idx])
+    let ty = types.unwrap_distinct(sr.types, sr.node_types[idx])
     let produces_val = !is_unit_or_never(sr.types, ty)
     let m64 = em.is_mem64
     let pvt = ptr_val_type(em)
@@ -1693,7 +1496,7 @@ fn emit_expr(
             ok = true
         }
         else if tk == token.TOK_INT_LIT {
-            let v = parse_u64_lit(raw)
+            let v = captures.parse_u64_lit(raw)
             if wasm_val_type(sr.types, ty, m64) == VAL_I64 { w_i64_const(inout em, bitcast.[i64](v)) }
             else { w_i32_const(inout em, bitcast.[i32](u32.trunc(v))) }
             ok = true
@@ -1774,16 +1577,16 @@ fn emit_expr(
         let inner = pool.a[idx]
         if (op == token.TOK_MINUS) and (inner != ast.INVALID_NODE) and (pool.kinds[usize.from(inner)] == ast.NODE_LITERAL_EXPR) and
             (u8.trunc(pool.c[usize.from(inner)]) == token.TOK_INT_LIT) and types.is_signed_int(sr.types, ty) {
-            let mag = parse_u64_lit(intern.get(strings, pool.names[usize.from(inner)]))
+            let mag = captures.parse_u64_lit(intern.get(strings, pool.names[usize.from(inner)]))
             if wasm_val_type(sr.types, ty, m64) == VAL_I64 { w_i64_const(inout em, bitcast.[i64](0u64 -% mag)) }
             else { w_i32_const(inout em, bitcast.[i32](u32.trunc(0u64 -% mag))) }
             ok = true
         } else if op == token.TOK_MINUS {
-            if is_simd_128(sr.types, ty) {
+            if types.is_simd_128(sr.types, ty) {
                 ok = emit_expr(inout em, pool, sr, strings, inner, true, false, inout diags)
                 if ok {
                     let sv = sr.types.simd_vecs[usize.from(types.payload_of(sr.types, ty))]
-                    let ek = types.kind_of(sr.types, unwrap_distinct(sr.types, sv.elem))
+                    let ek = types.kind_of(sr.types, types.unwrap_distinct(sr.types, sv.elem))
                     if (ek == types.TK_F32) and (sv.lanes == 4u32) { w_simd_op(inout em, 0xE1u32) }
                     else if (ek == types.TK_F64) and (sv.lanes == 2u32) { w_simd_op(inout em, 0xEDu32) }
                     else if ((ek == types.TK_I32) or (ek == types.TK_U32)) and (sv.lanes == 4u32) { w_simd_op(inout em, 0xA1u32) }
@@ -1820,7 +1623,7 @@ fn emit_expr(
                     let vloc = alloc_local(inout em, VAL_I32)
                     w_local_tee(inout em, vloc)
                     if types.is_signed_int(sr.types, ty) {
-                        let dk = types.kind_of(sr.types, unwrap_distinct(sr.types, ty))
+                        let dk = types.kind_of(sr.types, types.unwrap_distinct(sr.types, ty))
                         var min_v: i32 = bitcast.[i32](0x80000000u32)
                         if dk == types.TK_I8 { min_v = -128 }
                         else if dk == types.TK_I16 { min_v = -32768 }
@@ -1845,7 +1648,7 @@ fn emit_expr(
         } else if op == token.TOK_TILDE {
             ok = emit_expr(inout em, pool, sr, strings, inner, true, false, inout diags)
             if ok {
-                if is_simd_128(sr.types, ty) {
+                if types.is_simd_128(sr.types, ty) {
                     w_simd_op(inout em, 0x4Du32) // v128.not
                 } else if wasm_val_type(sr.types, ty, m64) == VAL_I64 {
                     w_i64_const(inout em, -1i64)
@@ -1867,17 +1670,17 @@ fn emit_expr(
         }
     } else if (k == ast.NODE_FIELD_EXPR) and (sr.node_target_kinds[idx] == sema.TGT_SIMD_LANE) {
         let base = pool.a[idx]
-        let vec_ty = unwrap_distinct(sr.types, sr.node_types[usize.from(base)])
-        if is_simd_128(sr.types, vec_ty) {
+        let vec_ty = types.unwrap_distinct(sr.types, sr.node_types[usize.from(base)])
+        if types.is_simd_128(sr.types, vec_ty) {
             ok = emit_expr(inout em, pool, sr, strings, base, true, false, inout diags)
             if ok {
                 ok = emit_simd_extract_lane(inout em, sr.types, ast.span_of(pool, id), vec_ty, u8.trunc(sr.node_targets[idx]), inout diags)
             }
         }
-    } else if (k == ast.NODE_INDEX_EXPR) and is_simd_128(sr.types, sr.node_types[usize.from(pool.a[idx])]) {
+    } else if (k == ast.NODE_INDEX_EXPR) and types.is_simd_128(sr.types, sr.node_types[usize.from(pool.a[idx])]) {
         let base = pool.a[idx]
         let idx_node = pool.b[idx]
-        let vec_ty = unwrap_distinct(sr.types, sr.node_types[usize.from(base)])
+        let vec_ty = types.unwrap_distinct(sr.types, sr.node_types[usize.from(base)])
         let sv = sr.types.simd_vecs[usize.from(types.payload_of(sr.types, vec_ty))]
         let vec_l = alloc_local(inout em, VAL_V128)
         ok = emit_expr(inout em, pool, sr, strings, base, true, false, inout diags)
@@ -1912,10 +1715,15 @@ fn emit_expr(
         w_local_set(inout em, base_t)
         emit_memzero_const(inout em, base_t, mem_type_size(sr.types, ty, m64))
         let sp = usize.from(types.payload_of(sr.types, ty))
-        let sl = compute_struct_layout(sr.types, ty, m64)
+        let sl = types.struct_layout_of_for_ptr_size(sr.types, ty, wasm_ptr_size(m64))
         let s = pool.a[idx]
         let c = pool.b[idx]
         let nf = Vec.len(sr.types.structs[sp].fields)
+        if (!sl.valid) or (Vec.len(sl.fields) != nf) {
+            em.failed = true
+            diag.error(inout diags, diag_code(em), ast.span_of(pool, id), "unsupported struct layout in wasm")
+            return false
+        }
         ok = true
         for i in 0u32..c {
             let fi_node = pool.lists[usize.from(s + i)]
@@ -1923,7 +1731,7 @@ fn emit_expr(
             let fval = pool.a[usize.from(fi_node)]
             for fk in 0usize..nf {
                 if sr.types.structs[sp].fields[fk].name == fname {
-                    let foff = sl.field_offsets[fk]
+                    let foff = u32.trunc(sl.fields[fk].byte_offset)
                     let fty = sr.types.structs[sp].fields[fk].ty
                     if is_aggregate(sr.types, fty) {
                         let dst_t = alloc_local(inout em, pvt)
@@ -2012,8 +1820,8 @@ fn emit_binary(
     let op = u8.trunc(pool.c[idx])
     let lhs = pool.a[idx]
     let rhs = pool.b[idx]
-    let lt = unwrap_distinct(sr.types, sr.node_types[usize.from(lhs)])
-    let rt = unwrap_distinct(sr.types, sr.node_types[usize.from(rhs)])
+    let lt = types.unwrap_distinct(sr.types, sr.node_types[usize.from(lhs)])
+    let rt = types.unwrap_distinct(sr.types, sr.node_types[usize.from(rhs)])
     let m64 = em.is_mem64
 
     if (op == token.TOK_KW_AND) or (op == token.TOK_KW_OR) {
@@ -2035,12 +1843,12 @@ fn emit_binary(
         return true
     }
 
-    if is_simd_128(sr.types, lt) or is_simd_128(sr.types, rt) {
-        let lhs_vec = is_simd_128(sr.types, lt)
-        let rhs_vec = is_simd_128(sr.types, rt)
+    if types.is_simd_128(sr.types, lt) or types.is_simd_128(sr.types, rt) {
+        let lhs_vec = types.is_simd_128(sr.types, lt)
+        let rhs_vec = types.is_simd_128(sr.types, rt)
         let vec_ty = if lhs_vec { lt } else { rt }
         let sv = sr.types.simd_vecs[usize.from(types.payload_of(sr.types, vec_ty))]
-        let ek = types.kind_of(sr.types, unwrap_distinct(sr.types, sv.elem))
+        let ek = types.kind_of(sr.types, types.unwrap_distinct(sr.types, sv.elem))
         if !emit_expr(inout em, pool, sr, strings, lhs, true, false, inout diags) { return false }
         if (!lhs_vec) and rhs_vec {
             if !emit_simd_splat(inout em, sr.types, ast.span_of(pool, id), vec_ty, inout diags) { return false }
@@ -2754,7 +2562,7 @@ fn emit_call(
     if (tk == sema.TGT_BUILTIN_CAST_FROM) or (tk == sema.TGT_BUILTIN_CAST_TRUNC) or
         (tk == sema.TGT_BUILTIN_CAST_SAT) or (tk == sema.TGT_BUILTIN_BITCAST) {
         let ae = pool.a[usize.from(pool.lists[usize.from(s)])]
-        let src_ty = unwrap_distinct(sr.types, sr.node_types[usize.from(ae)])
+        let src_ty = types.unwrap_distinct(sr.types, sr.node_types[usize.from(ae)])
         if !emit_expr(inout em, pool, sr, strings, ae, true, false, inout diags) { return false }
         let svt = wasm_val_type(sr.types, src_ty, m64)
         let dvt = wasm_val_type(sr.types, ty, m64)
@@ -2963,7 +2771,7 @@ fn emit_call(
     }
 
     if tk == sema.TGT_FLOAT_OP {
-        let mname = callee_method_name(pool, strings, id)
+        let mname = captures.callee_method_name(pool, strings, id)
         let is_f64 = types.kind_of(sr.types, ty) == types.TK_F64
         if (mname == "sqrt") and (c == 1u32) {
             if !emit_expr(inout em, pool, sr, strings, pool.a[usize.from(pool.lists[usize.from(s)])], true, false, inout diags) { return false }
@@ -2989,19 +2797,19 @@ fn emit_call(
     }
 
     if tk == sema.TGT_SIMD_OP {
-        let mname = callee_method_name(pool, strings, id)
-        var vec_ty = unwrap_distinct(sr.types, target)
+        let mname = captures.callee_method_name(pool, strings, id)
+        var vec_ty = types.unwrap_distinct(sr.types, target)
         if (mname == "store") and (c == 3u32) {
             let ve = pool.a[usize.from(pool.lists[usize.from(s + 2u32)])]
-            vec_ty = unwrap_distinct(sr.types, sr.node_types[usize.from(ve)])
+            vec_ty = types.unwrap_distinct(sr.types, sr.node_types[usize.from(ve)])
         }
-        if !is_simd_128(sr.types, vec_ty) {
+        if !types.is_simd_128(sr.types, vec_ty) {
             em.failed = true
             diag.error(inout diags, diag_code(em), ast.span_of(pool, id), "unsupported SIMD width in wasm")
             return false
         }
         let sv = sr.types.simd_vecs[usize.from(types.payload_of(sr.types, vec_ty))]
-        let ek = types.kind_of(sr.types, unwrap_distinct(sr.types, sv.elem))
+        let ek = types.kind_of(sr.types, types.unwrap_distinct(sr.types, sv.elem))
         if (mname == "splat") and (c == 1u32) {
             if !emit_expr(inout em, pool, sr, strings, pool.a[usize.from(pool.lists[usize.from(s)])], true, false, inout diags) { return false }
             return emit_simd_splat(inout em, sr.types, ast.span_of(pool, id), vec_ty, inout diags)
@@ -3017,7 +2825,7 @@ fn emit_call(
         if ((mname == "load") and (c == 2u32)) or ((mname == "store") and (c == 3u32)) {
             let arr_e = pool.a[usize.from(pool.lists[usize.from(s)])]
             let off_e = pool.a[usize.from(pool.lists[usize.from(s + 1u32)])]
-            let arr_ty = unwrap_distinct(sr.types, sr.node_types[usize.from(arr_e)])
+            let arr_ty = types.unwrap_distinct(sr.types, sr.node_types[usize.from(arr_e)])
             if types.kind_of(sr.types, arr_ty) != types.TK_ARRAY {
                 em.failed = true
                 diag.error(inout diags, diag_code(em), ast.span_of(pool, id), "SIMD load/store requires a fixed-size array in wasm")
@@ -3030,7 +2838,7 @@ fn emit_call(
             w_local_set(inout em, base_l)
 
             if !emit_expr(inout em, pool, sr, strings, off_e, true, false, inout diags) { return false }
-            let off_ty = unwrap_distinct(sr.types, sr.node_types[usize.from(off_e)])
+            let off_ty = types.unwrap_distinct(sr.types, sr.node_types[usize.from(off_e)])
             let off_vt = wasm_val_type(sr.types, off_ty, m64)
             let off_ptr = alloc_local(inout em, pvt)
             if m64 {
@@ -3280,8 +3088,8 @@ fn emit_call(
         }
         if (mname == "select") and (c == 3u32) {
             let mask_e = pool.a[usize.from(pool.lists[usize.from(s)])]
-            let mask_ty = unwrap_distinct(sr.types, sr.node_types[usize.from(mask_e)])
-            if !is_simd_128(sr.types, mask_ty) {
+            let mask_ty = types.unwrap_distinct(sr.types, sr.node_types[usize.from(mask_e)])
+            if !types.is_simd_128(sr.types, mask_ty) {
                 em.failed = true
                 diag.error(inout diags, diag_code(em), ast.span_of(pool, id), "unsupported SIMD select mask type in wasm")
                 return false
@@ -3326,7 +3134,7 @@ fn emit_call(
             let ae = pool.a[usize.from(pool.lists[usize.from(s + i)])]
             let by_ptr = (usize.from(i) < Vec.len(sr.fns[ci].params)) and
                 ((sr.fns[ci].params[usize.from(i)].mode == types.PARAM_INOUT) or
-                 is_aggregate(sr.types, sr.fns[ci].params[usize.from(i)].ty))
+                    is_aggregate(sr.types, sr.fns[ci].params[usize.from(i)].ty))
             if by_ptr {
                 if !emit_addr(inout em, pool, sr, strings, ae, inout diags) { return false }
             } else {
@@ -3477,7 +3285,7 @@ fn emit_program_wasm(
         em.block_depth = 0u32
         em.has_sret = em.fn_has_sret[fi] != 0u8
         em.cur_fn_is_tailcall = sr.fns[fi].is_tailcall
-        em.cur_ret_ty = unwrap_distinct(sr.types, sr.fns[fi].return_type)
+        em.cur_ret_ty = types.unwrap_distinct(sr.types, sr.fns[fi].return_type)
 
         var pidx: u32 = if em.has_sret { 1u32 } else { 0u32 }
         let pn = Vec.len(sr.fns[fi].params)
