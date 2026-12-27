@@ -15,8 +15,11 @@ import parser
 import query
 import sema
 import source
+import std/encoding/percent as percent
 import std/json/doc as jdoc
 import std/json/parse as jparse
+import std/text/utf8 as utf8
+import std/utf16 as utf16
 import sys/os as os
 import token
 import types
@@ -166,18 +169,6 @@ fn session_new() -> LspSession needs Alloc {
     }
 }
 
-fn hex_digit_val(c: u8) -> i32 {
-    if (c >= '0') and (c <= '9') { return i32.from(c - '0') }
-    if (c >= 'a') and (c <= 'f') { return 10 + i32.from(c - 'a') }
-    if (c >= 'A') and (c <= 'F') { return 10 + i32.from(c - 'A') }
-    -1
-}
-
-fn hex_nibble_upper(v: u8) -> u8 {
-    let lo = v & 0x0Fu8
-    if lo < 10u8 { '0' + lo } else { 'A' + (lo - 10u8) }
-}
-
 fn is_ident_char(c: u8) -> bool {
     ((c >= 'a') and (c <= 'z')) or ((c >= 'A') and (c <= 'Z')) or ((c >= '0') and (c <= '9')) or (c == '_')
 }
@@ -190,61 +181,36 @@ pub fn decode_file_uri(uri: Str) -> Option[String] needs Alloc {
     if manifest.starts_with(rest, "localhost/") {
         rest = Slice.sub(rest, 9usize, Slice.len(rest))
     }
-    let rn = Slice.len(rest)
-    if (rn == 0usize) or (rest[0usize] != '/') {
+    if (Slice.len(rest) == 0usize) or (rest[0usize] != '/') {
         return Option.[String].None
     }
-    var out = String.with_capacity(rn)
-    var i: usize = 0usize
-    loop {
-        if i >= rn { break }
-        let c = rest[i]
-        if c == '%' {
-            if (i + 2usize) >= rn {
-                return Option.[String].None
-            }
-            let hi = hex_digit_val(rest[i + 1usize])
-            let lo = hex_digit_val(rest[i + 2usize])
-            if (hi < 0) or (lo < 0) {
-                return Option.[String].None
-            }
-            let b = u8.trunc((hi << 4) | lo)
-            if b == 0u8 {
-                return Option.[String].None
-            }
-            var one: [u8; 1] = [b]
-            String.push_str(inout out, Slice.as_view(one))
-            i = i + 3usize
-        } else if c == 0u8 {
+    var ok = true
+    let decoded = percent.decode(rest) catch |_| {
+        ok = false
+        String.new()
+    }
+    if !ok {
+        return Option.[String].None
+    }
+    let dec_s = String.as_str(decoded)
+    for i in 0usize..Slice.len(dec_s) {
+        if dec_s[i] == 0u8 {
             return Option.[String].None
-        } else {
-            String.push_str(inout out, Slice.sub(rest, i, i + 1usize))
-            i = i + 1usize
         }
     }
-    Option.[String].Some(manifest.path_normalize(String.as_str(out)))
+    Option.[String].Some(manifest.path_normalize(dec_s))
 }
 
 pub fn encode_file_uri(path: Str) -> String needs Alloc {
     let norm = manifest.path_normalize(path)
     let raw = String.as_str(norm)
-    let rn = Slice.len(raw)
-    var out = String.with_capacity(rn + 16usize)
+    let encoded = percent.encode_path(raw)
+    var out = String.with_capacity(String.len(encoded) + 8usize)
     String.push_str(inout out, "file://")
-    if (rn == 0usize) or (raw[0usize] != '/') {
+    if (Slice.len(raw) == 0usize) or (raw[0usize] != '/') {
         String.push_str(inout out, "/")
     }
-    for i in 0usize..rn {
-        let c = raw[i]
-        let unreserved = ((c >= 'A') and (c <= 'Z')) or ((c >= 'a') and (c <= 'z')) or
-            ((c >= '0') and (c <= '9')) or (c == '-') or (c == '.') or (c == '_') or (c == '~') or (c == '/')
-        if unreserved {
-            String.push_str(inout out, Slice.sub(raw, i, i + 1usize))
-        } else {
-            var esc: [u8; 3] = ['%', hex_nibble_upper(c >> 4u8), hex_nibble_upper(c)]
-            String.push_str(inout out, Slice.as_view(esc))
-        }
-    }
+    String.push_str(inout out, String.as_str(encoded))
     out
 }
 
@@ -262,34 +228,6 @@ fn append_range_json(inout out: String, r: LspRange) needs Alloc {
     String.push_str(inout out, ",\"end\":")
     append_pos_json(inout out, r.end)
     String.push_str(inout out, "}")
-}
-
-fn utf16_units_in_slice(s: Str) -> u32 {
-    var units: u32 = 0u32
-    let n = Slice.len(s)
-    var i: usize = 0usize
-    loop {
-        if i >= n { break }
-        let b = s[i]
-        let rem = n - i
-        if b < 0x80u8 {
-            units = units + 1u32
-            i = i + 1usize
-        } else if (b & 0xE0u8) == 0xC0u8 {
-            units = units + 1u32
-            i = i + (if rem < 2usize { rem } else { 2usize })
-        } else if (b & 0xF0u8) == 0xE0u8 {
-            units = units + 1u32
-            i = i + (if rem < 3usize { rem } else { 3usize })
-        } else if (b & 0xF8u8) == 0xF0u8 {
-            units = units + 2u32
-            i = i + (if rem < 4usize { rem } else { 4usize })
-        } else {
-            units = units + 1u32
-            i = i + 1usize
-        }
-    }
-    units
 }
 
 fn utf8_char_len(lead: u8) -> u32 {
@@ -325,8 +263,26 @@ fn offset_to_pos(in sm: source.SourceMap, file_id: u32, byte_off: u32) -> LspPos
     }
     let line_idx = if lo > 0usize { lo - 1usize } else { 0usize }
     let lstart = usize.from(sm.files[idx].line_starts[line_idx])
-    let prefix = Slice.sub(bytes, lstart, usize.from(clamped))
-    LspPos.{ line: u32.trunc(line_idx), character: utf16_units_in_slice(prefix) }
+    var end_byte = usize.from(clamped)
+    if (end_byte < Slice.len(bytes)) and (end_byte > lstart) and ((bytes[end_byte] & 0xC0u8) == 0x80u8) {
+        var back: usize = 1usize
+        loop {
+            if (back > 3usize) or (back > (end_byte - lstart)) {
+                break
+            }
+            let lead = end_byte - back
+            if (bytes[lead] & 0xC0u8) != 0x80u8 {
+                let dec = utf8.decode_next(bytes, lead)
+                if dec.ok and ((lead + dec.len) > end_byte) {
+                    end_byte = lead
+                }
+                break
+            }
+            back = back + 1usize
+        }
+    }
+    let prefix = Slice.sub(bytes, lstart, end_byte)
+    LspPos.{ line: u32.trunc(line_idx), character: u32.trunc(utf16.encoded_len(prefix)) }
 }
 
 fn pos_to_offset_in_text(text: Str, line0: u32, char0: u32) -> u32 {
@@ -424,7 +380,7 @@ fn end_of_text_pos(text: Str) -> LspPos {
             line_start = i + 1usize
         }
     }
-    LspPos.{ line: line, character: utf16_units_in_slice(Slice.sub(text, line_start, n)) }
+    LspPos.{ line: line, character: u32.trunc(utf16.encoded_len(Slice.sub(text, line_start, n))) }
 }
 
 fn find_name_span_in_decl(in sm: source.SourceMap, decl_span: source.Span, name: Str) -> source.Span {
@@ -523,10 +479,6 @@ fn find_str_idx(in v: Vec[String], key: Str) -> usize {
         }
     }
     INVALID_IDX
-}
-
-fn session_find_overlay_by_path(in s: LspSession, norm_path: Str) -> usize {
-    find_str_idx(s.overlay_paths, norm_path)
 }
 
 fn session_set_overlay(inout s: LspSession, uri: Str, canon_path: Str, text: Str) needs Alloc {
@@ -714,387 +666,38 @@ fn session_remove_uri_caches(inout s: LspSession, uri: Str) needs Alloc {
     }
 }
 
-// Overlay-aware module loader so unsaved editor buffers resolve across sibling and std modules.
-struct OvLoaderState {
-    entry_base_dir: String,
-    std_dir: String,
-    loaded_keys: Vec[String],
-    loaded_ids: Vec[u32],
-    active_keys: Vec[String],
-}
-
-struct OvResolvedImport {
-    found: bool,
-    path: String,
-    is_std: bool,
-    src_root: String,
-    dep_alias: String,
-}
-
-fn try_std_dir_lsp(cand: Str) -> Option[String] needs Alloc {
-    let norm = manifest.path_normalize(cand)
-    let core_p = manifest.path_join(String.as_str(norm), "core.stria")
-    if os.is_dir(String.as_str(norm)) and os.file_exists(String.as_str(core_p)) {
-        return Option.[String].Some(move norm)
-    }
-    Option.[String].None
-}
-
-fn resolve_std_dir_lsp(entry_dir: Str) -> String needs Alloc {
-    match os.get_env("STRIA_STD_DIR") {
-        .Some(v) => {
-            if (!String.is_empty(v)) and os.is_dir(String.as_str(v)) {
-                return manifest.path_abs(String.as_str(v))
-            }
-        }
-        .None => {}
-    }
-    match os.exe_path() {
-        .Some(ep) => {
-            let ed = manifest.path_parent(String.as_str(ep))
-            let c1 = manifest.path_join(ed, "../share/stria/std")
-            match try_std_dir_lsp(String.as_str(c1)) { .Some(f) => { return f } .None => {} }
-            let c2 = manifest.path_join(ed, "../std")
-            match try_std_dir_lsp(String.as_str(c2)) { .Some(f) => { return f } .None => {} }
-            let c3 = manifest.path_join(ed, "../../std")
-            match try_std_dir_lsp(String.as_str(c3)) { .Some(f) => { return f } .None => {} }
-            let c4 = manifest.path_join(ed, "std")
-            match try_std_dir_lsp(String.as_str(c4)) { .Some(f) => { return f } .None => {} }
-        }
-        .None => {}
-    }
-    var cur = manifest.path_abs(entry_dir)
-    var depth: u32 = 0u32
-    loop {
-        if String.is_empty(cur) or (depth >= 8u32) { break }
-        let cand = manifest.path_join(String.as_str(cur), "std")
-        match try_std_dir_lsp(String.as_str(cand)) { .Some(f) => { return f } .None => {} }
-        let next_cur = String.from_str(manifest.path_parent(String.as_str(cur)))
-        if String.is_empty(next_cur) or (String.as_str(next_cur) == String.as_str(cur)) { break }
-        cur = move next_cur
-        depth = depth + 1u32
-    }
-    String.new()
-}
-
-fn ov_file_available(in s: LspSession, path: Str) -> bool needs Alloc {
-    let norm = manifest.path_normalize(path)
-    if session_find_overlay_by_path(s, String.as_str(norm)) != INVALID_IDX {
-        return true
-    }
-    os.file_exists(String.as_str(norm))
-}
-
-fn ov_resolve_import(
-    in s: LspSession,
-    in st: OvLoaderState,
-    in prog: modules.Program,
-    mod_path: Str,
-    importer_dir: Str,
-    owner_src_root: Str,
-    owner_dep_alias: Str,
-) -> OvResolvedImport needs Alloc {
-    var rel = String.from_str(mod_path)
-    String.push_str(inout rel, ".stria")
-    let rel_s = String.as_str(rel)
-
-    if prog.has_manifest {
-        var slash_idx = Slice.len(mod_path)
-        for i in 0usize..Slice.len(mod_path) {
-            if mod_path[i] == '/' {
-                slash_idx = i
-                break
-            }
-        }
-        let first_seg = Slice.sub(mod_path, 0usize, slash_idx)
-        let has_rest = slash_idx < Slice.len(mod_path)
-        let rest = if has_rest { Slice.sub(mod_path, slash_idx + 1usize, Slice.len(mod_path)) } else { "" }
-        let dn = Vec.len(prog.manifest_data.path_deps)
-        for di in 0usize..dn {
-            if String.as_str(prog.manifest_data.path_deps[di].alias) == first_seg {
-                let droot = String.as_str(prog.manifest_data.path_deps[di].path)
-                let dsrc_c = manifest.path_join(droot, "src")
-                let dsrc = if os.is_dir(String.as_str(dsrc_c)) { move dsrc_c } else { String.from_str(droot) }
-                if !has_rest {
-                    let c1 = manifest.path_join(String.as_str(dsrc), "lib.stria")
-                    if ov_file_available(s, String.as_str(c1)) {
-                        return OvResolvedImport.{ found: true, path: manifest.path_normalize(String.as_str(c1)), is_std: false, src_root: move dsrc, dep_alias: String.from_str(first_seg) }
-                    }
-                    let f2 = String.fmt("{}.stria", first_seg)
-                    let c2 = manifest.path_join(String.as_str(dsrc), String.as_str(f2))
-                    if ov_file_available(s, String.as_str(c2)) {
-                        return OvResolvedImport.{ found: true, path: manifest.path_normalize(String.as_str(c2)), is_std: false, src_root: move dsrc, dep_alias: String.from_str(first_seg) }
-                    }
-                } else {
-                    let rf = String.fmt("{}.stria", rest)
-                    let c1 = manifest.path_join(String.as_str(dsrc), String.as_str(rf))
-                    if ov_file_available(s, String.as_str(c1)) {
-                        return OvResolvedImport.{ found: true, path: manifest.path_normalize(String.as_str(c1)), is_std: false, src_root: move dsrc, dep_alias: String.from_str(first_seg) }
-                    }
-                }
-            }
-        }
-    }
-
-    if manifest.starts_with(mod_path, "std/") and (!String.is_empty(st.std_dir)) {
-        let sub = String.fmt("{}.stria", Slice.sub(mod_path, 4usize, Slice.len(mod_path)))
-        let c_std = manifest.path_join(String.as_str(st.std_dir), String.as_str(sub))
-        if ov_file_available(s, String.as_str(c_std)) {
-            return OvResolvedImport.{ found: true, path: manifest.path_normalize(String.as_str(c_std)), is_std: true, src_root: String.from_str(String.as_str(st.std_dir)), dep_alias: String.new() }
-        }
-    }
-    if Slice.len(owner_src_root) > 0usize {
-        let c_src = manifest.path_join(owner_src_root, rel_s)
-        if ov_file_available(s, String.as_str(c_src)) {
-            return OvResolvedImport.{ found: true, path: manifest.path_normalize(String.as_str(c_src)), is_std: false, src_root: String.from_str(owner_src_root), dep_alias: String.from_str(owner_dep_alias) }
-        }
-    }
-    if prog.has_manifest {
-        let c_root = manifest.path_join(String.as_str(prog.manifest_data.root_dir), rel_s)
-        if ov_file_available(s, String.as_str(c_root)) {
-            return OvResolvedImport.{ found: true, path: manifest.path_normalize(String.as_str(c_root)), is_std: false, src_root: String.from_str(owner_src_root), dep_alias: String.new() }
-        }
-    }
-    let c_ent = manifest.path_join(String.as_str(st.entry_base_dir), rel_s)
-    if ov_file_available(s, String.as_str(c_ent)) {
-        return OvResolvedImport.{ found: true, path: manifest.path_normalize(String.as_str(c_ent)), is_std: false, src_root: String.from_str(String.as_str(st.entry_base_dir)), dep_alias: String.new() }
-    }
-    let c_loc = manifest.path_join(importer_dir, rel_s)
-    if ov_file_available(s, String.as_str(c_loc)) {
-        return OvResolvedImport.{ found: true, path: manifest.path_normalize(String.as_str(c_loc)), is_std: false, src_root: String.from_str(owner_src_root), dep_alias: String.from_str(owner_dep_alias) }
-    }
-    OvResolvedImport.{ found: false, path: String.new(), is_std: false, src_root: String.new(), dep_alias: String.new() }
-}
-
-fn last_mod_seg(p: Str) -> Str {
-    let n = Slice.len(p)
-    var i = n
-    loop {
-        if i == 0usize { return p }
-        i = i - 1usize
-        if p[i] == '/' { return Slice.sub(p, i + 1usize, n) }
-    }
-    p
-}
-
-fn ov_load_recursive(
-    in s: LspSession,
-    inout st: OvLoaderState,
-    inout sm: source.SourceMap,
-    inout strings: intern.StringInterner,
-    inout pool: ast.AstPool,
-    inout diags: diag.DiagBag,
-    inout prog: modules.Program,
-    file_path: Str,
-    owner_src_root: Str,
-    owner_dep_alias: Str,
-    is_std: bool,
-    import_span: source.Span,
-    depth: u32,
-) -> Option[u32] needs Alloc {
-    if depth >= 64u32 {
-        return Option.[u32].None
-    }
-    let key_s = manifest.path_normalize(file_path)
-    let key = String.as_str(key_s)
-
-    let lidx = find_str_idx(st.loaded_keys, key)
-    if lidx != INVALID_IDX {
-        return Option.[u32].Some(st.loaded_ids[lidx])
-    }
-    if find_str_idx(st.active_keys, key) != INVALID_IDX {
-        diag.error(inout diags, "E_MOD_CYCLE", import_span, "cyclic module import")
-        return Option.[u32].None
-    }
-
-    var fid = source.INVALID_FILE
-    let ov_idx = session_find_overlay_by_path(s, key)
-    if ov_idx != INVALID_IDX {
-        fid = source.add_file_str(inout sm, key, String.as_str(s.overlay_texts[ov_idx]))
-    } else {
-        match os.read_file(key) {
-            .Some(bytes) => { fid = source.add_file(inout sm, key, move bytes) }
-            .None => {
-                let msg = String.fmt("cannot read file '{}'", key)
-                diag.error(inout diags, "E_IO_READ", import_span, String.as_str(msg))
-                return Option.[u32].None
-            }
-        }
-    }
-
-    let toks = lexer.lex_file(fid, sm, inout strings, inout diags)
-    let file_root = parser.parse_file(toks, sm, inout strings, inout pool, inout diags)
-    if (file_root == ast.INVALID_NODE) or (pool.kinds[usize.from(file_root)] != ast.NODE_FILE) {
-        return Option.[u32].None
-    }
-
-    let decl_sym = pool.names[usize.from(file_root)]
-    let declared = if decl_sym != intern.INVALID_SYM {
-        String.from_str(intern.get(strings, decl_sym))
-    } else {
-        String.from_str(manifest.path_stem(key))
-    }
-    let full_path = if Slice.len(owner_dep_alias) > 0usize {
-        if String.as_str(declared) == owner_dep_alias {
-            String.from_str(owner_dep_alias)
-        } else {
-            String.fmt("{}/{}", owner_dep_alias, String.as_str(declared))
-        }
-    } else if is_std and (!manifest.starts_with(String.as_str(declared), "std/")) {
-        String.fmt("std/{}", String.as_str(declared))
-    } else {
-        String.from_str(String.as_str(declared))
-    }
-    let path_sym = intern.intern(inout strings, String.as_str(full_path))
-
-    Vec.push(inout st.active_keys, String.from_str(key))
-
-    let importer_dir = manifest.path_parent(key)
-    let decl_start = pool.a[usize.from(file_root)]
-    let decl_count = pool.b[usize.from(file_root)]
-    var mod_imports = Vec.[modules.ModuleImport].new()
-    for di in 0u32..decl_count {
-        let pos = usize.from(decl_start) + usize.from(di)
-        if pos >= Vec.len(pool.lists) { break }
-        let d = pool.lists[pos]
-        if (usize.from(d) >= Vec.len(pool.kinds)) or (pool.kinds[usize.from(d)] != ast.NODE_IMPORT_DECL) {
-            continue
-        }
-        let target_sym = pool.names[usize.from(d)]
-        if target_sym == intern.INVALID_SYM { continue }
-        let imp_path = String.from_str(intern.get(strings, target_sym))
-        let alias_sym = if pool.a[usize.from(d)] != intern.INVALID_SYM {
-            pool.a[usize.from(d)]
-        } else {
-            intern.intern(inout strings, last_mod_seg(String.as_str(imp_path)))
-        }
-        let imp_sp = ast.span_of(pool, d)
-        let res = ov_resolve_import(s, st, prog, String.as_str(imp_path), importer_dir, owner_src_root, owner_dep_alias)
-        if !res.found {
-            let msg = String.fmt("cannot resolve import '{}'", String.as_str(imp_path))
-            diag.error(inout diags, "E_MOD_NOT_FOUND", imp_sp, String.as_str(msg))
-            continue
-        }
-        match ov_load_recursive(
-            s,
-            inout st,
-            inout sm,
-            inout strings,
-            inout pool,
-            inout diags,
-            inout prog,
-            String.as_str(res.path),
-            String.as_str(res.src_root),
-            String.as_str(res.dep_alias),
-            res.is_std,
-            imp_sp,
-            depth + 1u32,
-        ) {
-            .Some(tgt_id) => {
-                Vec.push(inout mod_imports, modules.ModuleImport.{ alias: alias_sym, target_mod: tgt_id, span: imp_sp })
-            }
-            .None => {}
-        }
-    }
-
-    let _ = Vec.pop(inout st.active_keys)
-
-    let mod_id = u32.trunc(Vec.len(prog.modules))
-    let pkg_root = if prog.has_manifest {
-        String.from_str(String.as_str(prog.manifest_data.root_dir))
-    } else {
-        String.from_str(importer_dir)
-    }
-    Vec.push(
-        inout prog.modules,
-        modules.LoadedModule.{
-            id: mod_id,
-            path_str: move full_path,
-            local_path: move declared,
-            path_sym: path_sym,
-            file_path: String.from_str(key),
-            package_root: move pkg_root,
-            file_id: fid,
-            file_root: file_root,
-            is_std: is_std,
-            package_ffi_allowed: true,
-            imports: move mod_imports,
-        },
-    )
-    Vec.push(inout st.loaded_keys, String.from_str(key))
-    Vec.push(inout st.loaded_ids, mod_id)
-    Option.[u32].Some(mod_id)
-}
-
 fn analyze_uri(in s: LspSession, uri: Str, target_path: Str) -> AnalyzedDoc needs Alloc {
     var sm = source.new()
     var strings = intern.new()
     var pool = ast.new()
     var diags = diag.new()
-    var prog = modules.empty_program()
-
-    let norm_target = manifest.path_normalize(target_path)
-    let parent = manifest.path_parent(String.as_str(norm_target))
-    match manifest.find_manifest_upward(parent) {
-        .Some(mf) => {
-            var m_diags = diag.new()
-            let m = manifest.load_manifest(String.as_str(mf), inout m_diags)
-            if m.valid {
-                prog.has_manifest = true
-                prog.manifest_data = move m
-            }
-        }
-        .None => {}
-    }
-
-    let std_dir = resolve_std_dir_lsp(parent)
-    var st = OvLoaderState.{
-        entry_base_dir: String.from_str(parent),
-        std_dir: move std_dir,
-        loaded_keys: Vec.[String].new(),
-        loaded_ids: Vec.[u32].new(),
-        active_keys: Vec.[String].new(),
-    }
-    let root_src = if prog.has_manifest {
-        manifest.path_join(String.as_str(prog.manifest_data.root_dir), String.as_str(prog.manifest_data.src_dir))
-    } else {
-        String.from_str(parent)
-    }
-
-    match ov_load_recursive(
-        s,
-        inout st,
+    let norm_target = manifest.path_abs(target_path)
+    let prog = modules.load_program_with_overlays(
+        String.as_str(norm_target),
+        Vec.as_slice(s.overlay_paths),
+        Vec.as_slice(s.overlay_texts),
         inout sm,
         inout strings,
         inout pool,
         inout diags,
-        inout prog,
-        String.as_str(norm_target),
-        String.as_str(root_src),
-        "",
-        false,
-        source.span_invalid(),
-        0u32,
-    ) {
-        .Some(eid) => {
-            prog.entry_module_id = eid
-            let entry_fid = prog.modules[usize.from(eid)].file_id
-            let entry_root = prog.modules[usize.from(eid)].file_root
-            let sr = sema.check_program(inout pool, prog, inout strings, inout diags)
-            return AnalyzedDoc.{
-                sm: move sm,
-                strings: move strings,
-                pool: move pool,
-                diags: move diags,
-                prog: move prog,
-                sr: move sr,
-                target_file_id: entry_fid,
-                target_file_root: entry_root,
-                target_module_id: eid,
-                has_sema: true,
-            }
+    )
+    if (prog.entry_module_id != modules.INVALID_MOD) and (usize.from(prog.entry_module_id) < Vec.len(prog.modules)) {
+        let eid = prog.entry_module_id
+        let entry_fid = prog.modules[usize.from(eid)].file_id
+        let entry_root = prog.modules[usize.from(eid)].file_root
+        let sr = sema.check_program(inout pool, prog, inout strings, inout diags)
+        return AnalyzedDoc.{
+            sm: move sm,
+            strings: move strings,
+            pool: move pool,
+            diags: move diags,
+            prog: move prog,
+            sr: move sr,
+            target_file_id: entry_fid,
+            target_file_root: entry_root,
+            target_module_id: eid,
+            has_sema: true,
         }
-        .None => {}
     }
 
     // Locate or parse the single target file as a fallback.
@@ -3987,20 +3590,8 @@ fn find_module_const_type(in doc: AnalyzedDoc, name: Str) -> u32 {
 }
 
 fn add_canonical_keywords(inout items: Vec[CompletionItem], inout seen: Vec[String], prefix: Str) needs Alloc {
-    // All 60 canonical Stria reserved keywords synchronized with `src/Lexer.cpp`.
-    let kws: [Str; 60] = [
-        "as", "fn", "if", "in", "or",
-        "and", "cap", "err", "for", "let", "mut", "own", "par", "pub", "var",
-        "cold", "else", "enum", "fail", "impl", "loop", "move", "once", "race", "test", "true", "type", "view", "with",
-        "break", "catch", "const", "defer", "fails", "false", "inout", "match", "needs", "scope", "table", "trait", "trust",
-        "capset", "import", "linear", "module", "return", "struct", "zeroed",
-        "cimport", "ensures", "overlay", "upgrade",
-        "continue", "distinct", "errdefer", "requires",
-        "cppimport",
-        "independent",
-        "weak_section",
-    ]
-    for i in 0usize..60usize {
+    let kws = lexer.canonical_keywords()
+    for i in 0usize..lexer.CANONICAL_KEYWORD_COUNT {
         add_completion_item(inout items, inout seen, prefix, kws[i], 14, "keyword")
     }
 }
@@ -5022,9 +4613,9 @@ fn handle_lsp_message(inout s: LspSession, payload: Str, inout out_msgs: Vec[Str
         var has_text = false
         match session_load_text(s, uri_s) {
             .Some(t) => {
-            cur_text = move t
-            has_text = true
-        }
+                cur_text = move t
+                has_text = true
+            }
             .None => {}
         }
         let hash = if has_text { intern.hash_fnv1a(String.as_str(cur_text)) } else { 0u64 }
@@ -5220,11 +4811,98 @@ test "lsp uri codec utf16 positions and lifecycle initialize shutdown exit" {
         .Some(_) => assert(false),
         .None => {},
     }
+    match decode_file_uri("file:///tmp/%ZZ.stria") {
+        .Some(_) => assert(false),
+        .None => {},
+    }
+    match decode_file_uri("file:///tmp/%2") {
+        .Some(_) => assert(false),
+        .None => {},
+    }
+    match decode_file_uri("file:///tmp/a%00b.stria") {
+        .Some(_) => assert(false),
+        .None => {},
+    }
+    let nul_uri: [u8; 16] = [
+        'f', 'i', 'l', 'e', ':', '/', '/', '/', 't', 'm', 'p', '/', 'a', 0u8, 'b', 'c',
+    ]
+    match decode_file_uri(Slice.as_view(nul_uri)) {
+        .Some(_) => assert(false),
+        .None => {},
+    }
     let enc_uri = encode_file_uri("/tmp/hello world.stria")
     assert(String.as_str(enc_uri) == "file:///tmp/hello%20world.stria")
+    match decode_file_uri("file:///tmp/c++.stria") {
+        .Some(p) => assert(String.as_str(p) == "/tmp/c++.stria"),
+        .None => assert(false),
+    }
+    let cafe_path: [u8; 16] = [
+        '/', 't', 'm', 'p', '/', 'c', 'a', 'f', 0xC3u8, 0xA9u8, '.', 's', 't', 'r', 'i', 'a',
+    ]
+    let cafe_uri = encode_file_uri(Slice.as_view(cafe_path))
+    assert(String.as_str(cafe_uri) == "file:///tmp/caf%C3%A9.stria")
+    match decode_file_uri(String.as_str(cafe_uri)) {
+        .Some(p) => assert(String.as_str(p) == Slice.as_view(cafe_path)),
+        .None => assert(false),
+    }
 
-    // A 4-byte emoji counts as 2 UTF-16 code units.
-    assert(utf16_units_in_slice("a\xF0\x9F\x98\x80b") == 4u32)
+    // Verify ASCII, BMP, 4-byte emoji surrogate pair, and invalid UTF-8 fallback counts.
+    assert(utf16.encoded_len("abc") == 3usize)
+    assert(utf16.encoded_len("a\xF0\x9F\x98\x80b") == 4usize)
+    let bmp_and_invalid: [u8; 7] = [0xC3u8, 0xA9u8, 0xE2u8, 0x82u8, 0xACu8, 0xFFu8, 'z']
+    assert(utf16.encoded_len(Slice.as_view(bmp_and_invalid)) == 4usize)
+
+    // Verify offset_to_pos, end_of_text_pos, and span_to_range stay monotonic on mid-UTF-8 byte spans.
+    var pos_sm = source.new()
+    let utf_line: [u8; 11] = [
+        'a', 0xE2u8, 0x82u8, 0xACu8, 0xF0u8, 0x9Fu8, 0x98u8, 0x80u8, 0xFFu8, 'b', '\n',
+    ]
+    let utf_fid = source.add_file_str(inout pos_sm, "/__stria_virtual_pos/u.stria", Slice.as_view(utf_line))
+    let p_a = offset_to_pos(pos_sm, utf_fid, 1u32)
+    let p_euro_mid1 = offset_to_pos(pos_sm, utf_fid, 2u32)
+    let p_euro_mid2 = offset_to_pos(pos_sm, utf_fid, 3u32)
+    let p_after_euro = offset_to_pos(pos_sm, utf_fid, 4u32)
+    let p_emoji_mid1 = offset_to_pos(pos_sm, utf_fid, 5u32)
+    let p_emoji_mid2 = offset_to_pos(pos_sm, utf_fid, 6u32)
+    let p_emoji_mid3 = offset_to_pos(pos_sm, utf_fid, 7u32)
+    let p_after_emoji = offset_to_pos(pos_sm, utf_fid, 8u32)
+    let p_after_bad = offset_to_pos(pos_sm, utf_fid, 9u32)
+    let p_after_b = offset_to_pos(pos_sm, utf_fid, 10u32)
+    assert((p_a.line == 0u32) and (p_a.character == 1u32))
+    assert((p_euro_mid1.character == 1u32) and (p_euro_mid2.character == 1u32))
+    assert(p_after_euro.character == 2u32)
+    assert((p_emoji_mid1.character == 2u32) and (p_emoji_mid2.character == 2u32) and (p_emoji_mid3.character == 2u32))
+    assert(p_after_emoji.character == 4u32)
+    assert(p_after_bad.character == 5u32)
+    assert(p_after_b.character == 6u32)
+    let eot = end_of_text_pos("x\na\xF0\x9F\x98\x80b")
+    assert((eot.line == 1u32) and (eot.character == 4u32))
+    // 1-byte spans at every byte of the 3-byte char and 4-byte emoji must never invert start > end.
+    for off in 1u32..9u32 {
+        let r = span_to_range(pos_sm, source.span_new(utf_fid, off, 1u32))
+        assert((r.start.line == 0u32) and (r.end.line == 0u32))
+        assert(r.start.character <= r.end.character)
+    }
+    // Stray leading continuation bytes at offset 0 must not underflow during walk-back.
+    let cont_line: [u8; 4] = [0x80u8, 0x80u8, 0x80u8, 'x']
+    let cont_fid = source.add_file_str(inout pos_sm, "/__stria_virtual_pos/cont.stria", Slice.as_view(cont_line))
+    let pc1 = offset_to_pos(pos_sm, cont_fid, 1u32)
+    let pc2 = offset_to_pos(pos_sm, cont_fid, 2u32)
+    assert((pc1.line == 0u32) and (pc1.character == 1u32))
+    assert((pc2.line == 0u32) and (pc2.character == 2u32))
+    let rc1 = span_to_range(pos_sm, source.span_new(cont_fid, 1u32, 1u32))
+    let rc2 = span_to_range(pos_sm, source.span_new(cont_fid, 2u32, 1u32))
+    assert((rc1.start.character == 1u32) and (rc1.end.character == 2u32))
+    assert((rc2.start.character == 2u32) and (rc2.end.character == 3u32))
+
+    // Verify completion keywords derive from lexer.canonical_keywords().
+    var kw_items = Vec.[CompletionItem].new()
+    var kw_seen = Vec.[String].new()
+    add_canonical_keywords(inout kw_items, inout kw_seen, "")
+    assert(Vec.len(kw_items) == lexer.CANONICAL_KEYWORD_COUNT)
+    assert(find_str_idx(kw_seen, "race") != INVALID_IDX)
+    assert(find_str_idx(kw_seen, "impl") != INVALID_IDX)
+    assert(find_str_idx(kw_seen, "trait") != INVALID_IDX)
 
     var s = session_new()
     var out = Vec.[String].new()
