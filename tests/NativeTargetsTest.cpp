@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Phosphor Works Team
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include "ObjectFormats.h"
 #include "TestHelpers.h"
 
 #include <gtest/gtest.h>
@@ -2243,6 +2244,429 @@ console.log('TC_WASM_OK');
     const auto selfHost = StriaTest::ensureSelfHostGen2(compilers[0]);
     ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
     verifyCompiler(selfHost->gen2.string(), "gen2");
+#endif
+}
+
+void verifyFreeBsdElf64(const std::filesystem::path& exePath, uint16_t expectedMachine, std::string& bytesOut,
+                        uint64_t& textFileOffOut, uint64_t& textEndOut)
+{
+    ASSERT_TRUE(readBinaryFile(exePath, bytesOut)) << "cannot read " << exePath;
+    ASSERT_GE(bytesOut.size(), 64U + (2U * 56U) + 24U);
+
+    EXPECT_EQ(static_cast<uint8_t>(bytesOut[0]), 0x7FU);
+    EXPECT_EQ(bytesOut[1], 'E');
+    EXPECT_EQ(bytesOut[2], 'L');
+    EXPECT_EQ(bytesOut[3], 'F');
+    EXPECT_EQ(static_cast<uint8_t>(bytesOut[4]), 2U); // ELFCLASS64
+    EXPECT_EQ(static_cast<uint8_t>(bytesOut[5]), 1U); // ELFDATA2LSB
+    EXPECT_EQ(static_cast<uint8_t>(bytesOut[6]), 1U); // EV_CURRENT
+    EXPECT_EQ(static_cast<uint8_t>(bytesOut[7]), 9U); // ELFOSABI_FREEBSD
+    EXPECT_EQ(static_cast<uint8_t>(bytesOut[8]), 0U); // EI_ABIVERSION
+    EXPECT_EQ(readLe16(bytesOut, 16), 2U); // ET_EXEC
+    EXPECT_EQ(readLe16(bytesOut, 18), expectedMachine);
+
+    const uint64_t entry = readLe64(bytesOut, 24);
+    const uint64_t phoff = readLe64(bytesOut, 32);
+    const uint16_t phentsize = readLe16(bytesOut, 54);
+    const uint16_t phnum = readLe16(bytesOut, 56);
+    EXPECT_EQ(phoff, 64ULL);
+    EXPECT_EQ(phentsize, 56U);
+    ASSERT_GE(phnum, 2U);
+    ASSERT_GE(bytesOut.size(), phoff + (static_cast<uint64_t>(phnum) * phentsize));
+
+    bool entryCovered = false;
+    bool sawNote = false;
+    bool sawSeg0 = false;
+    uint64_t seg0Vaddr = 0ULL;
+    uint64_t seg0Filesz = 0ULL;
+    uint64_t seg0Memsz = 0ULL;
+    uint64_t noteOffset = 0ULL;
+    uint64_t noteVaddr = 0ULL;
+    uint64_t noteFilesz = 0ULL;
+    uint64_t noteMemsz = 0ULL;
+    textFileOffOut = 0ULL;
+    textEndOut = 0ULL;
+    const uint64_t expectedPageSize = (expectedMachine == 183U) ? 0x10000ULL : 0x1000ULL;
+
+    for (uint16_t i = 0; i < phnum; ++i) {
+        const size_t base = static_cast<size_t>(phoff) + (static_cast<size_t>(i) * phentsize);
+        const uint32_t pType = readLe32(bytesOut, base);
+        const uint32_t pFlags = readLe32(bytesOut, base + 4U);
+        const uint64_t pOffset = readLe64(bytesOut, base + 8U);
+        const uint64_t pVaddr = readLe64(bytesOut, base + 16U);
+        const uint64_t pPaddr = readLe64(bytesOut, base + 24U);
+        const uint64_t pFilesz = readLe64(bytesOut, base + 32U);
+        const uint64_t pMemsz = readLe64(bytesOut, base + 40U);
+        const uint64_t pAlign = readLe64(bytesOut, base + 48U);
+        EXPECT_EQ(pPaddr, pVaddr);
+
+        if (pType == 1U) { // PT_LOAD
+            ASSERT_LE(pOffset, bytesOut.size());
+            ASSERT_LE(pFilesz, bytesOut.size() - pOffset);
+            EXPECT_EQ(pAlign, expectedPageSize);
+            EXPECT_EQ(pOffset % pAlign, pVaddr % pAlign);
+            EXPECT_GE(pMemsz, pFilesz);
+            if (pOffset == 0ULL) {
+                sawSeg0 = true;
+                seg0Vaddr = pVaddr;
+                seg0Filesz = pFilesz;
+                seg0Memsz = pMemsz;
+            }
+            if ((pFlags & 1U) != 0U && entry >= pVaddr && (entry - pVaddr) < pMemsz) {
+                entryCovered = true;
+                textFileOffOut = pOffset + (entry - pVaddr);
+                textEndOut = pOffset + pFilesz;
+            }
+        } else if (pType == 4U) { // PT_NOTE
+            sawNote = true;
+            noteOffset = pOffset;
+            noteVaddr = pVaddr;
+            noteFilesz = pFilesz;
+            noteMemsz = pMemsz;
+            EXPECT_EQ(pFlags, 4U); // PF_R
+            EXPECT_EQ(pAlign, 4ULL);
+            EXPECT_EQ(pFilesz, 24ULL);
+            EXPECT_EQ(pMemsz, 24ULL);
+        }
+    }
+
+    EXPECT_TRUE(entryCovered);
+    ASSERT_TRUE(sawSeg0);
+    ASSERT_TRUE(sawNote);
+    EXPECT_GE(noteOffset, phoff + (static_cast<uint64_t>(phnum) * phentsize));
+    EXPECT_LE(noteOffset + noteFilesz, textFileOffOut);
+    EXPECT_LE(noteOffset + noteFilesz, seg0Filesz);
+    EXPECT_LE(noteOffset + noteFilesz, 4096ULL) << "FreeBSD PT_NOTE must lie in the first mapped page";
+    EXPECT_EQ(noteVaddr, seg0Vaddr + noteOffset);
+    EXPECT_LE(noteVaddr + noteMemsz, seg0Vaddr + seg0Memsz);
+    ASSERT_LE(noteOffset, bytesOut.size());
+    ASSERT_LE(24ULL, bytesOut.size() - noteOffset);
+
+    const size_t nOff = static_cast<size_t>(noteOffset);
+    EXPECT_EQ(readLe32(bytesOut, nOff), 8U); // n_namesz = strlen("FreeBSD") + 1
+    EXPECT_EQ(readLe32(bytesOut, nOff + 4U), 4U); // n_descsz = sizeof(uint32_t)
+    EXPECT_EQ(readLe32(bytesOut, nOff + 8U), 1U); // NT_FREEBSD_ABI_TAG
+    EXPECT_EQ(bytesOut.substr(nOff + 12U, 8U), std::string("FreeBSD\0", 8U));
+    EXPECT_EQ(readLe32(bytesOut, nOff + 20U), 1400000U); // FreeBSD 14.0 ABI version
+
+    struct stat st{};
+    ASSERT_EQ(::stat(exePath.c_str(), &st), 0);
+    EXPECT_NE(st.st_mode & S_IXUSR, 0U);
+
+    if (StriaTest::hasExecutableInPath("readelf")) {
+        const ProcResult re = runCommand({"readelf", "-h", "-l", "-n", exePath.string()});
+        ASSERT_EQ(re.exitCode, 0) << "readelf stderr:\n" << re.stderrText << "\nstdout:\n" << re.stdoutText;
+        EXPECT_TRUE(re.stderrText.empty()) << "unexpected readelf warning/error:\n" << re.stderrText;
+        EXPECT_NE(re.stdoutText.find("UNIX - FreeBSD"), std::string::npos) << re.stdoutText;
+        EXPECT_NE(re.stdoutText.find("NOTE"), std::string::npos) << re.stdoutText;
+        EXPECT_NE(re.stdoutText.find("FreeBSD"), std::string::npos) << re.stdoutText;
+        const bool hasAbiNoteTag = (re.stdoutText.find("NT_FREEBSD_ABI_TAG") != std::string::npos)
+            || (re.stdoutText.find("NT_VERSION") != std::string::npos);
+        EXPECT_TRUE(hasAbiNoteTag) << re.stdoutText;
+        const bool hasAbiVersion = (re.stdoutText.find("1400000") != std::string::npos)
+            || (re.stdoutText.find("c0 5c 15 00") != std::string::npos);
+        EXPECT_TRUE(hasAbiVersion) << re.stdoutText;
+    }
+
+    if (StriaTest::hasExecutableInPath("llvm-readelf")) {
+        const ProcResult lre = runCommand({"llvm-readelf", "-h", "-l", "-n", exePath.string()});
+        ASSERT_EQ(lre.exitCode, 0) << "llvm-readelf stderr:\n" << lre.stderrText << "\nstdout:\n" << lre.stdoutText;
+        EXPECT_TRUE(lre.stderrText.empty()) << "unexpected llvm-readelf warning/error:\n" << lre.stderrText;
+        EXPECT_NE(lre.stdoutText.find("UNIX - FreeBSD"), std::string::npos) << lre.stdoutText;
+        EXPECT_NE(lre.stdoutText.find("NT_FREEBSD_ABI_TAG"), std::string::npos) << lre.stdoutText;
+        EXPECT_NE(lre.stdoutText.find("ABI tag: 1400000"), std::string::npos) << lre.stdoutText;
+    }
+}
+
+TEST(NativeTargetsTest, FreeBsdX86_64AndAarch64ElfWithReadelfAndObjdump)
+{
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
+    const auto dir = StriaTest::makeUniqueTempDir("stria_target_freebsd");
+    ASSERT_FALSE(dir.empty());
+    const StriaTest::TempDirGuard guard(dir);
+
+    constexpr std::string_view kFreeBsdPrintSource = R"(module freebsd_demo
+
+pub fn sum_to(n: i32) -> i32 {
+    var acc: i32 = 0
+    for i in 1..=n {
+        acc = acc + i
+    }
+    acc
+}
+
+fn main() -> i32 {
+    io.println("freebsd ready")
+    sum_to(9) - 3
+}
+)";
+    constexpr std::string_view kFreeBsdNoRodataSource = R"(module freebsd_min
+
+fn main() -> i32 {
+    42
+}
+)";
+
+    const auto srcPath = guard.path() / "freebsd_demo.stria";
+    const auto minSrcPath = guard.path() / "freebsd_min.stria";
+    const auto x64Path = guard.path() / "demo_x64_freebsd";
+    const auto x64MinPath = guard.path() / "min_x64_freebsd";
+    const auto armPath = guard.path() / "demo_arm64_freebsd";
+    const auto armMinPath = guard.path() / "min_arm64_freebsd";
+    ASSERT_TRUE(StriaTest::writeTextFile(srcPath, kFreeBsdPrintSource));
+    ASSERT_TRUE(StriaTest::writeTextFile(minSrcPath, kFreeBsdNoRodataSource));
+
+    // Help output lists both FreeBSD targets.
+    const ProcResult helpRes = runCommand({STRIA_BIN_PATH, "--help"});
+    ASSERT_EQ(helpRes.exitCode, 0);
+    EXPECT_NE(helpRes.stdoutText.find("x86_64-freebsd-elf"), std::string::npos) << helpRes.stdoutText;
+    EXPECT_NE(helpRes.stdoutText.find("aarch64-freebsd-elf"), std::string::npos) << helpRes.stdoutText;
+
+    // 1. Bootstrap x86_64-freebsd-elf (with and without .rodata).
+    const ProcResult rX64 = runCommand(
+        {STRIA_BIN_PATH, "build-native", srcPath.string(), "--target=x86_64-freebsd-elf", "-o", x64Path.string()});
+    ASSERT_EQ(rX64.exitCode, 0) << rX64.stderrText;
+    EXPECT_TRUE(rX64.stderrText.empty()) << rX64.stderrText;
+
+    std::string x64Bytes;
+    uint64_t x64TextOff = 0ULL;
+    uint64_t x64TextEnd = 0ULL;
+    ASSERT_NO_FATAL_FAILURE(verifyFreeBsdElf64(x64Path, 62U, x64Bytes, x64TextOff, x64TextEnd));
+    ASSERT_GT(x64TextEnd, x64TextOff);
+    const std::string_view x64Text(x64Bytes.data() + x64TextOff, static_cast<size_t>(x64TextEnd - x64TextOff));
+    // Verify contiguous FreeBSD SYS_exit (1) + syscall sequence.
+    EXPECT_TRUE(bytesContainSeq(x64Text, {0xB8U, 0x01U, 0x00U, 0x00U, 0x00U, 0x0FU, 0x05U}))
+        << "expected contiguous FreeBSD SYS_exit (1) + syscall";
+    // Verify contiguous FreeBSD write_all syscall + rdx reload + JNC + neg rax + test rax, rax sequence.
+    EXPECT_TRUE(bytesContainSeq(x64Text, {0xB8U, 0x04U, 0x00U, 0x00U, 0x00U, 0xBFU, 0x01U, 0x00U, 0x00U,
+                                          0x00U, 0x4CU, 0x89U, 0xC2U, 0x0FU, 0x05U, 0x0FU, 0x83U, 0x03U,
+                                          0x00U, 0x00U, 0x00U, 0x48U, 0xF7U, 0xD8U, 0x48U, 0x85U, 0xC0U}))
+        << "expected contiguous FreeBSD SYS_write (4) + rdx reload + JNC + neg rax sequence";
+    // Verify contiguous -EINTR (-4) retry and short-write advance sequences.
+    EXPECT_TRUE(bytesContainSeq(
+        x64Text,
+        {0x48U, 0xB9U, 0xFCU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0x48U, 0x39U, 0xC8U, 0x0FU, 0x84U}))
+        << "expected contiguous -EINTR (-4) retry check";
+    EXPECT_TRUE(bytesContainSeq(x64Text, {0x48U, 0x01U, 0xC6U, 0x49U, 0x29U, 0xC0U, 0x0FU, 0x87U}))
+        << "expected contiguous short-write pointer/length advance loop";
+    EXPECT_FALSE(bytesContainSeq(x64Text, {0xB8U, 0xE7U, 0x00U, 0x00U, 0x00U}))
+        << "FreeBSD x86-64 must not emit Linux SYS_exit_group (231)";
+
+    if (StriaTest::hasExecutableInPath("llvm-objdump")) {
+        const uint64_t entry = readLe64(x64Bytes, 24);
+        std::ostringstream startFlag;
+        startFlag << "--start-address=0x" << std::hex << entry;
+        const ProcResult dis =
+            runCommand({"llvm-objdump", "-d", "--triple=x86_64-unknown-freebsd", startFlag.str(), x64Path.string()});
+        ASSERT_EQ(dis.exitCode, 0) << dis.stderrText;
+        EXPECT_EQ(dis.stdoutText.find("<unknown>"), std::string::npos) << dis.stdoutText;
+        EXPECT_NE(dis.stdoutText.find("syscall"), std::string::npos) << dis.stdoutText;
+        EXPECT_NE(dis.stdoutText.find("jae"), std::string::npos) << dis.stdoutText;
+        EXPECT_NE(dis.stdoutText.find("negq"), std::string::npos) << dis.stdoutText;
+    }
+
+    const ProcResult rX64Min = runCommand(
+        {STRIA_BIN_PATH, "build", minSrcPath.string(), "--target=x86_64-freebsd-elf", "-o", x64MinPath.string()});
+    ASSERT_EQ(rX64Min.exitCode, 0) << rX64Min.stderrText;
+    EXPECT_TRUE(rX64Min.stderrText.empty()) << rX64Min.stderrText;
+    std::string x64MinBytes;
+    uint64_t x64MinOff = 0ULL;
+    uint64_t x64MinEnd = 0ULL;
+    ASSERT_NO_FATAL_FAILURE(verifyFreeBsdElf64(x64MinPath, 62U, x64MinBytes, x64MinOff, x64MinEnd));
+
+    // 2. Bootstrap aarch64-freebsd-elf (with and without .rodata).
+    const ProcResult rArm = runCommand(
+        {STRIA_BIN_PATH, "build-native", srcPath.string(), "--target=aarch64-freebsd-elf", "-o", armPath.string()});
+    ASSERT_EQ(rArm.exitCode, 0) << rArm.stderrText;
+    EXPECT_TRUE(rArm.stderrText.empty()) << rArm.stderrText;
+
+    std::string armBytes;
+    uint64_t armTextOff = 0ULL;
+    uint64_t armTextEnd = 0ULL;
+    ASSERT_NO_FATAL_FAILURE(verifyFreeBsdElf64(armPath, 183U, armBytes, armTextOff, armTextEnd));
+    ASSERT_GT(armTextEnd, armTextOff);
+    EXPECT_EQ((armTextEnd - armTextOff) % 4ULL, 0ULL);
+
+    std::vector<uint32_t> armWords;
+    armWords.reserve(static_cast<size_t>((armTextEnd - armTextOff) / 4ULL));
+    for (size_t off = static_cast<size_t>(armTextOff); off + 4U <= static_cast<size_t>(armTextEnd); off += 4U) {
+        armWords.push_back(readLe32(armBytes, off));
+    }
+
+    auto hasWordSeq = [&](std::initializer_list<uint32_t> pat) -> bool {
+        const std::vector<uint32_t> seq(pat);
+        if (seq.empty() || seq.size() > armWords.size()) {
+            return false;
+        }
+        for (size_t i = 0; i + seq.size() <= armWords.size(); ++i) {
+            bool ok = true;
+            for (size_t j = 0; j < seq.size(); ++j) {
+                if (armWords[i + j] != seq[j]) {
+                    ok = false;
+                    break;
+                }
+            }
+            if (ok) {
+                return true;
+            }
+        }
+        return false;
+    };
+
+    bool sawRet = false;
+    bool sawLinuxExit = false;
+    bool sawLinuxWrite = false;
+    bool sawEintrRetry = false;
+    bool sawShortWriteAdvance = false;
+    for (size_t i = 0; i < armWords.size(); ++i) {
+        const uint32_t word = armWords[i];
+        if (word == 0xD65F03C0U) {
+            sawRet = true;
+        } else if (word == 0xD2800BC8U || word == 0xD2800BA8U) { // Linux SYS_exit_group (94) / SYS_exit (93)
+            sawLinuxExit = true;
+        } else if (word == 0xD2800808U) { // Linux SYS_write (64)
+            sawLinuxWrite = true;
+        }
+        if (word == 0x91001009U && i + 1U < armWords.size() && (armWords[i + 1U] & 0xFF00001FU) == 0xB4000009U) {
+            sawEintrRetry = true; // add x9, x0, #4 followed by cbz x9, loop
+        }
+        if (word == 0x8B00014AU && i + 2U < armWords.size() && armWords[i + 1U] == 0xEB00016BU
+            && (armWords[i + 2U] & 0xFF00001FU) == 0x54000008U) {
+            sawShortWriteAdvance = true; // add x10, x10, x0; subs x11, x11, x0; b.hi loop
+        }
+    }
+    EXPECT_TRUE(sawRet) << "expected AArch64 ret";
+    EXPECT_TRUE(hasWordSeq({0xD2800028U, 0xD4000001U})) << "expected contiguous FreeBSD SYS_exit (movz x8, #1; svc #0)";
+    EXPECT_TRUE(hasWordSeq(
+        {0xD2800020U, 0xAA0A03E1U, 0xAA0B03E2U, 0xD2800088U, 0xD4000001U, 0xCB0003E9U, 0x9A802120U, 0xF100001FU}))
+        << "expected contiguous FreeBSD SYS_write (4) + x1/x2 reload + svc #0 + carry csel + cmp sequence";
+    EXPECT_TRUE(sawEintrRetry) << "expected contiguous AArch64 -EINTR (-4) retry sequence";
+    EXPECT_TRUE(sawShortWriteAdvance) << "expected contiguous AArch64 short-write advance loop";
+    EXPECT_FALSE(sawLinuxExit) << "FreeBSD AArch64 must not emit Linux SYS_exit/SYS_exit_group (93/94)";
+    EXPECT_FALSE(sawLinuxWrite) << "FreeBSD AArch64 must not emit Linux SYS_write (64)";
+
+    if (StriaTest::hasExecutableInPath("llvm-objdump")) {
+        const uint64_t entry = readLe64(armBytes, 24);
+        std::ostringstream startFlag;
+        startFlag << "--start-address=0x" << std::hex << entry;
+        const ProcResult dis =
+            runCommand({"llvm-objdump", "-d", "--triple=aarch64-unknown-freebsd", startFlag.str(), armPath.string()});
+        ASSERT_EQ(dis.exitCode, 0) << dis.stderrText;
+        EXPECT_EQ(dis.stdoutText.find("<unknown>"), std::string::npos) << dis.stdoutText;
+        EXPECT_NE(dis.stdoutText.find("svc"), std::string::npos) << dis.stdoutText;
+        EXPECT_NE(dis.stdoutText.find("csel"), std::string::npos) << dis.stdoutText;
+        EXPECT_NE(dis.stdoutText.find("ret"), std::string::npos) << dis.stdoutText;
+    }
+
+    const ProcResult rArmMin = runCommand(
+        {STRIA_BIN_PATH, "build", minSrcPath.string(), "--target=aarch64-freebsd-elf", "-o", armMinPath.string()});
+    ASSERT_EQ(rArmMin.exitCode, 0) << rArmMin.stderrText;
+    EXPECT_TRUE(rArmMin.stderrText.empty()) << rArmMin.stderrText;
+    std::string armMinBytes;
+    uint64_t armMinOff = 0ULL;
+    uint64_t armMinEnd = 0ULL;
+    ASSERT_NO_FATAL_FAILURE(verifyFreeBsdElf64(armMinPath, 183U, armMinBytes, armMinOff, armMinEnd));
+
+    // 3. Reject --emit-obj cleanly for both FreeBSD ELF targets.
+    const auto badObj = guard.path() / "freebsd_bad.o";
+    for (const char* tgt : {"x86_64-freebsd-elf", "aarch64-freebsd-elf"}) {
+        const ProcResult rBadObj = runCommand(
+            {STRIA_BIN_PATH, "build-native", srcPath.string(), "--target", tgt, "--emit-obj", "-o", badObj.string()});
+        EXPECT_NE(rBadObj.exitCode, 0);
+        EXPECT_NE(rBadObj.stderrText.find("E_TARGET_UNSUPPORTED"), std::string::npos) << rBadObj.stderrText;
+        EXPECT_FALSE(std::filesystem::exists(badObj));
+    }
+
+    // 3b. Direct buildElf64FreeBsdExecutable unit coverage for 4 program headers
+    // (.text > 64 KiB + .rodata + .data + .bss + PT_NOTE) and invalid OS/ABI rejection.
+    for (const Stria::ObjArch arch : {Stria::ObjArch::X86_64, Stria::ObjArch::AArch64}) {
+        Stria::MachineCodePayload payload;
+        payload.arch = arch;
+        payload.text.assign(70000U, arch == Stria::ObjArch::AArch64 ? 0x1FU : 0x90U);
+        if (arch == Stria::ObjArch::AArch64) {
+            // Fill with valid AArch64 NOP words (0xD503201F) and trailing RET (0xD65F03C0).
+            for (size_t off = 0; off + 4U <= payload.text.size(); off += 4U) {
+                const uint32_t w = (off + 4U == payload.text.size()) ? 0xD65F03C0U : 0xD503201FU;
+                payload.text[off] = static_cast<uint8_t>(w & 0xFFU);
+                payload.text[off + 1U] = static_cast<uint8_t>((w >> 8U) & 0xFFU);
+                payload.text[off + 2U] = static_cast<uint8_t>((w >> 16U) & 0xFFU);
+                payload.text[off + 3U] = static_cast<uint8_t>((w >> 24U) & 0xFFU);
+            }
+        } else {
+            payload.text.back() = 0xC3U; // ret
+        }
+        payload.rodata = {'f', 'b', 's', 'd', '\0'};
+        payload.data = {0x01U, 0x02U, 0x03U, 0x04U};
+        payload.bssSize = 128ULL;
+        payload.entryOffset = 0U;
+
+        const auto badOs = Stria::buildElf64Executable(payload, static_cast<Stria::ElfOsAbi>(255U));
+        EXPECT_FALSE(badOs.has_value()) << "unsupported ELF OS/ABI must fail closed";
+
+        const auto built = Stria::buildElf64FreeBsdExecutable(payload);
+        ASSERT_TRUE(built.has_value()) << built.error();
+        const auto multiPath = guard.path() / (arch == Stria::ObjArch::AArch64 ? "fbsd_multi_arm64" : "fbsd_multi_x64");
+        {
+            std::ofstream out(multiPath, std::ios::binary | std::ios::trunc);
+            ASSERT_TRUE(out.good());
+            out.write(reinterpret_cast<const char*>(built->data()), static_cast<std::streamsize>(built->size()));
+            ASSERT_TRUE(out.good());
+        }
+        ASSERT_EQ(::chmod(multiPath.c_str(), 0755), 0);
+
+        std::string multiBytes;
+        uint64_t multiOff = 0ULL;
+        uint64_t multiEnd = 0ULL;
+        const uint16_t mach = (arch == Stria::ObjArch::AArch64) ? 183U : 62U;
+        ASSERT_NO_FATAL_FAILURE(verifyFreeBsdElf64(multiPath, mach, multiBytes, multiOff, multiEnd));
+        EXPECT_EQ(readLe16(multiBytes, 56U), 4U) << "expected 3 PT_LOAD + 1 PT_NOTE program headers";
+    }
+
+#if defined(__linux__) && defined(__x86_64__)
+    // 4. Self-hosted gen2 and native parity for aarch64-freebsd-elf + fail-closed x86_64-freebsd-elf check.
+    const auto compilers = StriaTest::detectCCompilers();
+    ASSERT_FALSE(compilers.empty());
+    const auto selfHost = StriaTest::ensureSelfHostNative(compilers[0]);
+    ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
+
+    const auto gen2ArmPath = guard.path() / "gen2_arm64_freebsd";
+    const ProcResult rGen2Arm = runCommand({selfHost->gen2.string(), "build-native", srcPath.string(),
+                                            "--target=aarch64-freebsd-elf", "-o", gen2ArmPath.string()});
+    ASSERT_EQ(rGen2Arm.exitCode, 0) << rGen2Arm.stderrText;
+    EXPECT_TRUE(rGen2Arm.stderrText.empty()) << rGen2Arm.stderrText;
+    std::string gen2ArmBytes;
+    uint64_t gen2Off = 0ULL;
+    uint64_t gen2End = 0ULL;
+    ASSERT_NO_FATAL_FAILURE(verifyFreeBsdElf64(gen2ArmPath, 183U, gen2ArmBytes, gen2Off, gen2End));
+    EXPECT_EQ(gen2ArmBytes, armBytes) << "gen2 aarch64-freebsd-elf output must match bootstrap byte-for-byte";
+
+    const auto natArmPath = guard.path() / "native_arm64_freebsd";
+    const ProcResult rNatArm = runCommand({selfHost->native.string(), "build-native", srcPath.string(),
+                                           "--target=aarch64-freebsd-elf", "-o", natArmPath.string()});
+    ASSERT_EQ(rNatArm.exitCode, 0) << rNatArm.stderrText;
+    EXPECT_TRUE(rNatArm.stderrText.empty()) << rNatArm.stderrText;
+    std::string natArmBytes;
+    uint64_t natOff = 0ULL;
+    uint64_t natEnd = 0ULL;
+    ASSERT_NO_FATAL_FAILURE(verifyFreeBsdElf64(natArmPath, 183U, natArmBytes, natOff, natEnd));
+    EXPECT_EQ(natArmBytes, armBytes) << "self-hosted native aarch64-freebsd-elf output must match bootstrap";
+
+    // Self-hosted x86_64-freebsd-elf must fail closed cleanly rather than emit a Linux binary.
+    const auto gen2X64Bad = guard.path() / "gen2_x64_freebsd_unsup";
+    const ProcResult rGen2X64 = runCommand({selfHost->gen2.string(), "build-native", srcPath.string(),
+                                            "--target=x86_64-freebsd-elf", "-o", gen2X64Bad.string()});
+    EXPECT_NE(rGen2X64.exitCode, 0);
+    EXPECT_NE(rGen2X64.stderrText.find("E_TARGET_UNSUPPORTED"), std::string::npos) << rGen2X64.stderrText;
+    EXPECT_FALSE(std::filesystem::exists(gen2X64Bad));
+
+    // Self-hosted --emit-obj on aarch64-freebsd-elf must fail closed cleanly.
+    const auto gen2ArmObjBad = guard.path() / "gen2_arm64_freebsd_bad.o";
+    const ProcResult rGen2ArmObj =
+        runCommand({selfHost->gen2.string(), "build-native", srcPath.string(), "--target=aarch64-freebsd-elf",
+                    "--emit-obj", "-o", gen2ArmObjBad.string()});
+    EXPECT_NE(rGen2ArmObj.exitCode, 0);
+    EXPECT_NE(rGen2ArmObj.stderrText.find("E_TARGET_UNSUPPORTED"), std::string::npos) << rGen2ArmObj.stderrText;
+    EXPECT_FALSE(std::filesystem::exists(gen2ArmObjBad));
 #endif
 }
 

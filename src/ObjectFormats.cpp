@@ -138,10 +138,13 @@ void pushMachOReloc(std::vector<uint8_t>& relocs, uint32_t rAddress, uint32_t rS
 
 } // namespace ObjectFormatsDetail
 
-std::expected<std::vector<uint8_t>, std::string> buildElf64Executable(const MachineCodePayload& payload)
+std::expected<std::vector<uint8_t>, std::string> buildElf64Executable(const MachineCodePayload& payload, ElfOsAbi osAbi)
 {
     using namespace ObjectFormatsDetail;
 
+    if (osAbi != ElfOsAbi::SysV && osAbi != ElfOsAbi::FreeBsd) {
+        return std::unexpected("unsupported ELF64 OS/ABI value");
+    }
     if (auto ok = validateArchFixups(payload); !ok) {
         return std::unexpected(ok.error());
     }
@@ -160,10 +163,15 @@ std::expected<std::vector<uint8_t>, std::string> buildElf64Executable(const Mach
     constexpr uint16_t kEmX86_64 = 62U;
     constexpr uint16_t kEmAArch64 = 183U;
     constexpr uint32_t kPtLoad = 1U;
+    constexpr uint32_t kPtNote = 4U;
     constexpr uint32_t kPfX = 1U;
     constexpr uint32_t kPfW = 2U;
     constexpr uint32_t kPfR = 4U;
+    constexpr uint64_t kFreeBsdAbiNoteSize = 24ULL;
+    constexpr uint32_t kNtFreeBsdAbiTag = 1U;
+    constexpr uint32_t kFreeBsdAbiVersion = 1400000U; // FreeBSD 14.0
 
+    const bool isFreeBsd = (osAbi == ElfOsAbi::FreeBsd);
     const bool hasRodata = !payload.rodata.empty();
     const bool hasRw = !payload.data.empty() || payload.bssSize > 0U;
 
@@ -174,9 +182,15 @@ std::expected<std::vector<uint8_t>, std::string> buildElf64Executable(const Mach
     if (hasRw) {
         ++phnum;
     }
+    if (isFreeBsd) {
+        ++phnum;
+    }
 
     const uint64_t headersEnd = kEhdrSize + (static_cast<uint64_t>(phnum) * kPhdrSize);
-    const auto textFileOffExp = checkedAlignUpU64(headersEnd, 16ULL);
+    const uint64_t noteFileOff = headersEnd;
+    const uint64_t noteVaddr = kBaseVaddr + noteFileOff;
+    const uint64_t textAlignBase = isFreeBsd ? (noteFileOff + kFreeBsdAbiNoteSize) : headersEnd;
+    const auto textFileOffExp = checkedAlignUpU64(textAlignBase, 16ULL);
     if (!textFileOffExp) {
         return std::unexpected(textFileOffExp.error());
     }
@@ -244,9 +258,9 @@ std::expected<std::vector<uint8_t>, std::string> buildElf64Executable(const Mach
     out.push_back(2U); // ELFCLASS64
     out.push_back(1U); // ELFDATA2LSB
     out.push_back(1U); // EV_CURRENT
-    out.push_back(0U); // ELFOSABI_NONE
+    out.push_back(static_cast<uint8_t>(osAbi)); // EI_OSABI
     for (int i = 0; i < 8; ++i) {
-        out.push_back(0U);
+        out.push_back(0U); // EI_ABIVERSION (0) and EI_PAD
     }
     pushU16Le(out, kEtExec);
     pushU16Le(out, payload.arch == ObjArch::AArch64 ? kEmAArch64 : kEmX86_64);
@@ -262,8 +276,8 @@ std::expected<std::vector<uint8_t>, std::string> buildElf64Executable(const Mach
     pushU16Le(out, 0U);
     pushU16Le(out, 0U);
 
-    auto pushPhdr = [&](uint32_t type, uint32_t flags, uint64_t offset, uint64_t vaddr, uint64_t filesz,
-                        uint64_t memsz) {
+    auto pushPhdr = [&](uint32_t type, uint32_t flags, uint64_t offset, uint64_t vaddr, uint64_t filesz, uint64_t memsz,
+                        uint64_t align) {
         pushU32Le(out, type);
         pushU32Le(out, flags);
         pushU64Le(out, offset);
@@ -271,15 +285,29 @@ std::expected<std::vector<uint8_t>, std::string> buildElf64Executable(const Mach
         pushU64Le(out, vaddr);
         pushU64Le(out, filesz);
         pushU64Le(out, memsz);
-        pushU64Le(out, pageSize);
+        pushU64Le(out, align);
     };
 
-    pushPhdr(kPtLoad, kPfR | kPfX, 0ULL, kBaseVaddr, seg0End, seg0End);
+    pushPhdr(kPtLoad, kPfR | kPfX, 0ULL, kBaseVaddr, seg0End, seg0End, pageSize);
     if (hasRodata) {
-        pushPhdr(kPtLoad, kPfR, rodataFileOff, rodataVaddr, payload.rodata.size(), payload.rodata.size());
+        pushPhdr(kPtLoad, kPfR, rodataFileOff, rodataVaddr, payload.rodata.size(), payload.rodata.size(), pageSize);
     }
     if (hasRw) {
-        pushPhdr(kPtLoad, kPfR | kPfW, rwFileOff, rwVaddr, payload.data.size(), payload.data.size() + payload.bssSize);
+        pushPhdr(kPtLoad, kPfR | kPfW, rwFileOff, rwVaddr, payload.data.size(), payload.data.size() + payload.bssSize,
+                 pageSize);
+    }
+    if (isFreeBsd) {
+        // Place PT_NOTE inside the first mapped page so the FreeBSD loader reads the ABI brand note.
+        pushPhdr(kPtNote, kPfR, noteFileOff, noteVaddr, kFreeBsdAbiNoteSize, kFreeBsdAbiNoteSize, 4ULL);
+    }
+
+    if (isFreeBsd) {
+        padTo(out, static_cast<size_t>(noteFileOff));
+        pushU32Le(out, 8U); // n_namesz: "FreeBSD\0"
+        pushU32Le(out, 4U); // n_descsz: u32 ABI version
+        pushU32Le(out, kNtFreeBsdAbiTag);
+        pushFixedName(out, "FreeBSD", 8U);
+        pushU32Le(out, kFreeBsdAbiVersion);
     }
 
     padTo(out, static_cast<size_t>(textFileOff));
@@ -295,6 +323,11 @@ std::expected<std::vector<uint8_t>, std::string> buildElf64Executable(const Mach
     }
 
     return out;
+}
+
+std::expected<std::vector<uint8_t>, std::string> buildElf64FreeBsdExecutable(const MachineCodePayload& payload)
+{
+    return buildElf64Executable(payload, ElfOsAbi::FreeBsd);
 }
 
 std::expected<std::vector<uint8_t>, std::string> buildPe32PlusExecutable(const MachineCodePayload& payload)

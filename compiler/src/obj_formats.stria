@@ -6,6 +6,9 @@ module obj_formats
 pub const ARCH_X86_64: u8 = 0u8
 pub const ARCH_AARCH64: u8 = 1u8
 
+pub const ELF_OSABI_SYSV: u8 = 0u8
+pub const ELF_OSABI_FREEBSD: u8 = 9u8
+
 pub struct ObjSymbol {
     name: String,
     offset: u32,
@@ -233,7 +236,10 @@ fn push_phdr(
     push_u64_le(inout out, p_align)
 }
 
-pub fn build_elf64_executable(in payload: MachinePayload) -> Option[Vec[u8]] needs Alloc {
+pub fn build_elf64_executable_for_os(in payload: MachinePayload, os_abi: u8) -> Option[Vec[u8]] needs Alloc {
+    if (os_abi != ELF_OSABI_SYSV) and (os_abi != ELF_OSABI_FREEBSD) {
+        return Option.[Vec[u8]].None
+    }
     if !validate_arch_fixups(payload) {
         return Option.[Vec[u8]].None
     }
@@ -242,10 +248,12 @@ pub fn build_elf64_executable(in payload: MachinePayload) -> Option[Vec[u8]] nee
         return Option.[Vec[u8]].None
     }
 
+    let is_freebsd = os_abi == ELF_OSABI_FREEBSD
     let base_vaddr: u64 = 0x400000u64
     let page_size: u64 = if payload.arch == ARCH_AARCH64 { 0x10000u64 } else { 0x1000u64 }
     let ehdr_size: u64 = 64u64
     let phdr_size: u64 = 56u64
+    let freebsd_note_size: u64 = 24u64
 
     let rodata_len = u64.from(Vec.len(payload.rodata))
     let data_len = u64.from(Vec.len(payload.data))
@@ -258,9 +266,20 @@ pub fn build_elf64_executable(in payload: MachinePayload) -> Option[Vec[u8]] nee
     var phnum: u16 = 1u16
     if has_rodata { phnum = phnum + 1u16 }
     if has_rw { phnum = phnum + 1u16 }
+    if is_freebsd { phnum = phnum + 1u16 }
 
     let headers_end = ehdr_size + (u64.from(phnum) * phdr_size)
-    let text_file_off = align_up(headers_end, 16u64)
+    let note_file_off = headers_end
+    let note_vaddr = base_vaddr + note_file_off
+    let text_align_base = if is_freebsd { note_file_off + freebsd_note_size } else { headers_end }
+    var text_file_off: u64 = 0u64
+    match checked_align_up(text_align_base, 16u64) {
+        .Some(v) => { text_file_off = v }
+        .None => { return Option.[Vec[u8]].None }
+    }
+    if text_len > (0xFFFFFFFFFFFFFFFFu64 - text_file_off) {
+        return Option.[Vec[u8]].None
+    }
     let text_vaddr = base_vaddr + text_file_off
     let entry_vaddr = text_vaddr + u64.from(payload.entry_offset)
     let seg0_end = text_file_off + text_len
@@ -273,16 +292,22 @@ pub fn build_elf64_executable(in payload: MachinePayload) -> Option[Vec[u8]] nee
             .Some(v) => { rodata_file_off = v }
             .None => { return Option.[Vec[u8]].None }
         }
+        if rodata_len > (0xFFFFFFFFFFFFFFFFu64 - rodata_file_off) {
+            return Option.[Vec[u8]].None
+        }
         rodata_vaddr = base_vaddr + rodata_file_off
         prev_end = rodata_file_off + rodata_len
     }
 
     var rw_file_off: u64 = 0u64
-    match checked_align_up(prev_end, page_size) {
-        .Some(v) => { rw_file_off = v }
-        .None => { return Option.[Vec[u8]].None }
+    var rw_vaddr: u64 = 0u64
+    if has_rw {
+        match checked_align_up(prev_end, page_size) {
+            .Some(v) => { rw_file_off = v }
+            .None => { return Option.[Vec[u8]].None }
+        }
+        rw_vaddr = base_vaddr + rw_file_off
     }
-    let rw_vaddr = base_vaddr + rw_file_off
 
     var text = copy_bytes(Vec.as_slice(payload.text))
     if payload.arch == ARCH_AARCH64 {
@@ -311,7 +336,7 @@ pub fn build_elf64_executable(in payload: MachinePayload) -> Option[Vec[u8]] nee
     Vec.push(inout out, 2u8) // ELFCLASS64
     Vec.push(inout out, 1u8) // ELFDATA2LSB
     Vec.push(inout out, 1u8) // EV_CURRENT
-    Vec.push(inout out, 0u8)
+    Vec.push(inout out, os_abi) // EI_OSABI
     for _ in 0usize..8usize {
         Vec.push(inout out, 0u8)
     }
@@ -337,6 +362,19 @@ pub fn build_elf64_executable(in payload: MachinePayload) -> Option[Vec[u8]] nee
     if has_rw {
         push_phdr(inout out, 1u32, 6u32, rw_file_off, rw_vaddr, data_len, data_len + payload.bss_size, page_size)
     }
+    if is_freebsd {
+        // Place PT_NOTE inside the first mapped page so the FreeBSD loader reads the ABI brand note.
+        push_phdr(inout out, 4u32, 4u32, note_file_off, note_vaddr, freebsd_note_size, freebsd_note_size, 4u64)
+    }
+
+    if is_freebsd {
+        pad_to(inout out, usize.trunc(note_file_off))
+        push_u32_le(inout out, 8u32) // n_namesz: "FreeBSD\0"
+        push_u32_le(inout out, 4u32) // n_descsz: u32 ABI version
+        push_u32_le(inout out, 1u32) // NT_FREEBSD_ABI_TAG
+        push_fixed_name(inout out, "FreeBSD", 8usize)
+        push_u32_le(inout out, 1400000u32) // FreeBSD 14.0 ABI version
+    }
 
     pad_to(inout out, usize.trunc(text_file_off))
     Vec.extend_from_slice(inout out, Vec.as_slice(text))
@@ -351,6 +389,14 @@ pub fn build_elf64_executable(in payload: MachinePayload) -> Option[Vec[u8]] nee
         }
     }
     Option.[Vec[u8]].Some(move out)
+}
+
+pub fn build_elf64_executable(in payload: MachinePayload) -> Option[Vec[u8]] needs Alloc {
+    build_elf64_executable_for_os(payload, ELF_OSABI_SYSV)
+}
+
+pub fn build_elf64_freebsd_executable(in payload: MachinePayload) -> Option[Vec[u8]] needs Alloc {
+    build_elf64_executable_for_os(payload, ELF_OSABI_FREEBSD)
 }
 
 pub fn build_pe32plus_executable(in payload: MachinePayload) -> Option[Vec[u8]] needs Alloc {
@@ -1157,7 +1203,35 @@ test "obj_formats builds valid PE32+, COFF, Mach-O 64, and AArch64 ELF64 images"
     }
     match build_elf64_executable(arm_payload) {
         .Some(elf) => {
-            assert((elf[0usize] == 0x7Fu8) and (elf[1usize] == 'E') and (elf[18usize] == 183u8))
+            assert((elf[0usize] == 0x7Fu8) and (elf[1usize] == 'E') and (elf[7usize] == 0u8) and (elf[18usize] == 183u8))
+        }
+        .None => assert(false),
+    }
+
+    match build_elf64_freebsd_executable(x64_payload) {
+        .Some(fbsd_x64) => {
+            assert((fbsd_x64[0usize] == 0x7Fu8) and (fbsd_x64[1usize] == 'E'))
+            assert((fbsd_x64[7usize] == 9u8) and (fbsd_x64[8usize] == 0u8))
+            assert(fbsd_x64[18usize] == 62u8)
+            assert(read_u32_le(Vec.as_slice(fbsd_x64), 120usize) == 4u32) // PT_NOTE
+            let note_off = usize.trunc(read_u32_le(Vec.as_slice(fbsd_x64), 128usize))
+            assert(read_u32_le(Vec.as_slice(fbsd_x64), note_off) == 8u32)
+            assert(read_u32_le(Vec.as_slice(fbsd_x64), note_off + 4usize) == 4u32)
+            assert(read_u32_le(Vec.as_slice(fbsd_x64), note_off + 8usize) == 1u32)
+            assert((fbsd_x64[note_off + 12usize] == 'F') and (fbsd_x64[note_off + 19usize] == 0u8))
+            assert(read_u32_le(Vec.as_slice(fbsd_x64), note_off + 20usize) == 1400000u32)
+        }
+        .None => assert(false),
+    }
+
+    match build_elf64_freebsd_executable(arm_payload) {
+        .Some(fbsd_arm) => {
+            assert((fbsd_arm[0usize] == 0x7Fu8) and (fbsd_arm[1usize] == 'E'))
+            assert((fbsd_arm[7usize] == 9u8) and (fbsd_arm[8usize] == 0u8))
+            assert(fbsd_arm[18usize] == 183u8)
+            assert(read_u32_le(Vec.as_slice(fbsd_arm), 120usize) == 4u32) // PT_NOTE
+            let note_off = usize.trunc(read_u32_le(Vec.as_slice(fbsd_arm), 128usize))
+            assert(read_u32_le(Vec.as_slice(fbsd_arm), note_off + 20usize) == 1400000u32)
         }
         .None => assert(false),
     }

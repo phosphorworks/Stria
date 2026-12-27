@@ -15,6 +15,11 @@ enum class ObjArch : uint8_t {
     AArch64,
 };
 
+enum class ElfOsAbi : uint8_t {
+    SysV = 0,
+    FreeBsd = 9,
+};
+
 struct ObjSymbol
 {
     std::string name;
@@ -49,7 +54,9 @@ struct MachineCodePayload
     std::vector<Arm64RodataFixup> arm64RodataFixups;
 };
 
-std::expected<std::vector<uint8_t>, std::string> buildElf64Executable(const MachineCodePayload& payload);
+std::expected<std::vector<uint8_t>, std::string> buildElf64Executable(const MachineCodePayload& payload,
+                                                                      ElfOsAbi osAbi = ElfOsAbi::SysV);
+std::expected<std::vector<uint8_t>, std::string> buildElf64FreeBsdExecutable(const MachineCodePayload& payload);
 std::expected<std::vector<uint8_t>, std::string> buildPe32PlusExecutable(const MachineCodePayload& payload);
 std::expected<std::vector<uint8_t>, std::string> buildCoffObject(const MachineCodePayload& payload);
 std::expected<std::vector<uint8_t>, std::string> buildMachO64Executable(const MachineCodePayload& payload);

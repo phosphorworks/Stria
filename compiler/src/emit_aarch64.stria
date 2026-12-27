@@ -49,6 +49,15 @@ const COND_LT: u8 = 0xBu8
 const COND_GT: u8 = 0xCu8
 const COND_LE: u8 = 0xDu8
 
+pub const TARGET_OS_LINUX: u8 = 0u8
+pub const TARGET_OS_FREEBSD: u8 = 1u8
+pub const TARGET_OS_MACOS: u8 = 2u8
+
+const LINUX_AARCH64_SYS_WRITE: u16 = 64u16
+const LINUX_AARCH64_SYS_EXIT_GROUP: u16 = 94u16
+const FREEBSD_AARCH64_SYS_EXIT: u16 = 1u16
+const FREEBSD_AARCH64_SYS_WRITE: u16 = 4u16
+
 const INVALID_POS: u32 = 0xFFFFFFFFu32
 const BR_B26: u8 = 0u8
 const BR_BL26: u8 = 1u8
@@ -87,7 +96,8 @@ struct Aarch64Emitter {
     sret_slot: u32,
     has_sret: bool,
     is_entry_main: bool,
-    allow_linux_syscalls: bool,
+    target_os: u8,
+    allow_elf_syscalls: bool,
     cur_ret_ty: u32,
     loops: Vec[LoopTarget],
     has_encode_error: bool,
@@ -2156,9 +2166,9 @@ fn emit_call(
     }
 
     if (tk == sema.TGT_BUILTIN_PRINT) or (tk == sema.TGT_BUILTIN_PRINTLN) {
-        if !em.allow_linux_syscalls {
+        if !em.allow_elf_syscalls {
             em.failed = true
-            diag.error(inout diags, "E_EMIT_AARCH64", ast.span_of(pool, id), "AArch64 print/println is only supported on Linux ELF executables")
+            diag.error(inout diags, "E_EMIT_AARCH64", ast.span_of(pool, id), "AArch64 print/println is only supported on Linux and FreeBSD ELF executables")
             return false
         }
         if c == 1u32 {
@@ -2166,12 +2176,42 @@ fn emit_call(
             if (pool.kinds[usize.from(ae)] == ast.NODE_LITERAL_EXPR) and (u8.trunc(pool.c[usize.from(ae)]) == token.TOK_STRING_LIT) {
                 var dec = unquote_str(intern.get(strings, pool.names[usize.from(ae)]))
                 if tk == sema.TGT_BUILTIN_PRINTLN { String.push_str(inout dec, "\n") }
-                let ro_off = add_rodata_str(inout em, String.as_str(dec))
-                a64_movz(inout em, X0, 1u16, 0u8, true)
-                a64_adrp_add_rodata(inout em, X1, ro_off)
-                a64_mov_imm64(inout em, X2, u64.from(String.len(dec)))
-                a64_movz(inout em, X8, 64u16, 0u8, true)
-                a64_svc0(inout em)
+                if String.len(dec) > 0usize {
+                    let ro_off = add_rodata_str(inout em, String.as_str(dec))
+                    let is_freebsd = em.target_os == TARGET_OS_FREEBSD
+                    let sys_write = if is_freebsd { FREEBSD_AARCH64_SYS_WRITE } else { LINUX_AARCH64_SYS_WRITE }
+                    let loop_lbl = new_label(inout em)
+                    let advance_lbl = new_label(inout em)
+                    let done_lbl = new_label(inout em)
+
+                    // Keep (cur_ptr, rem_len) in syscall-preserved registers (x10, x11).
+                    // FreeBSD cpu_set_syscall_retval clobbers x1, so reload x0..x2 and x8 every iteration.
+                    a64_adrp_add_rodata(inout em, X10, ro_off)
+                    a64_mov_imm64(inout em, X11, u64.from(String.len(dec)))
+                    bind_label(inout em, loop_lbl)
+                    a64_cbz(inout em, X11, done_lbl, true)
+                    a64_movz(inout em, X0, 1u16, 0u8, true)
+                    a64_mov_reg(inout em, X1, X10, true)
+                    a64_mov_reg(inout em, X2, X11, true)
+                    a64_movz(inout em, X8, sys_write, 0u8, true)
+                    a64_svc0(inout em)
+                    if is_freebsd {
+                        // FreeBSD sets carry flag C=1 with positive errno in X0 on failure. Normalize to -errno.
+                        a64_sub_reg(inout em, X9, XZR, X0, true)
+                        a64_csel(inout em, X0, X9, X0, COND_CS, true)
+                    }
+                    a64_cmp_imm12(inout em, X0, 0u16, true)
+                    a64_bcond(inout em, COND_GT, advance_lbl)
+                    // Retry on -EINTR (-4). Stop cleanly on 0 or any other error.
+                    a64_add_imm12(inout em, X9, X0, 4u16, true)
+                    a64_cbz(inout em, X9, loop_lbl, true)
+                    a64_b(inout em, done_lbl)
+                    bind_label(inout em, advance_lbl)
+                    a64_add_reg(inout em, X10, X10, X0, true)
+                    a64_subs_reg(inout em, X11, X11, X0, true)
+                    a64_bcond(inout em, COND_HI, loop_lbl)
+                    bind_label(inout em, done_lbl)
+                }
                 return true
             }
         }
@@ -2516,17 +2556,23 @@ fn patch_branches(inout em: Aarch64Emitter) -> bool {
     true
 }
 
-pub fn emit_program_aarch64_payload(
+pub fn emit_program_aarch64_payload_for_os(
     in pool: ast.AstPool,
     in strings: intern.StringInterner,
     in sr: sema.SemaResult,
-    emit_linux_start: bool,
+    target_os: u8,
     emit_obj_only: bool,
     inout diags: diag.DiagBag,
 ) -> Option[obj_formats.MachinePayload] needs Alloc {
+    if (target_os != TARGET_OS_LINUX) and (target_os != TARGET_OS_FREEBSD) and (target_os != TARGET_OS_MACOS) {
+        diag.error(inout diags, "E_EMIT_AARCH64", source.span_invalid(), "unsupported AArch64 target OS")
+        return Option.[obj_formats.MachinePayload].None
+    }
     let fn_count = Vec.len(sr.fns)
     let local_count = Vec.len(sr.locals)
     let node_count = Vec.len(pool.kinds)
+    let is_freebsd = target_os == TARGET_OS_FREEBSD
+    let emit_elf_start = ((target_os == TARGET_OS_LINUX) or is_freebsd) and (!emit_obj_only)
 
     var em = Aarch64Emitter.{
         bytes: Vec.[u8].with_capacity(1024usize),
@@ -2544,7 +2590,8 @@ pub fn emit_program_aarch64_payload(
         sret_slot: 0u32,
         has_sret: false,
         is_entry_main: false,
-        allow_linux_syscalls: emit_linux_start and (!emit_obj_only),
+        target_os: target_os,
+        allow_elf_syscalls: emit_elf_start,
         cur_ret_ty: types.TY_UNIT,
         loops: Vec.[LoopTarget].new(),
         has_encode_error: false,
@@ -2560,7 +2607,7 @@ pub fn emit_program_aarch64_payload(
     }
 
     var entry_offset: u32 = 0u32
-    if emit_linux_start and (!emit_obj_only) {
+    if emit_elf_start {
         if (sr.entry_main_fn_idx != sema.INVALID_INDEX) and (usize.from(sr.entry_main_fn_idx) < fn_count) {
             let main_i = usize.from(sr.entry_main_fn_idx)
             let main_lbl = em.fn_labels[main_i]
@@ -2571,7 +2618,8 @@ pub fn emit_program_aarch64_payload(
         } else {
             a64_movz(inout em, X0, 0u16, 0u8, true)
         }
-        a64_movz(inout em, X8, 94u16, 0u8, true) // SYS_exit_group
+        let sys_exit = if is_freebsd { FREEBSD_AARCH64_SYS_EXIT } else { LINUX_AARCH64_SYS_EXIT_GROUP }
+        a64_movz(inout em, X8, sys_exit, 0u8, true)
         a64_svc0(inout em)
     }
 
@@ -2628,7 +2676,7 @@ pub fn emit_program_aarch64_payload(
             let fname = intern.get(strings, sr.fns[fi].name)
             Vec.push(inout symbols, obj_formats.ObjSymbol.{ name: String.from_str(fname), offset: fn_pos, is_global: true })
         }
-        if (!emit_linux_start) and is_main {
+        if (target_os == TARGET_OS_MACOS) and is_main {
             entry_offset = fn_pos
         }
 
@@ -2727,18 +2775,50 @@ pub fn emit_program_aarch64_payload(
     })
 }
 
+pub fn emit_program_aarch64_payload(
+    in pool: ast.AstPool,
+    in strings: intern.StringInterner,
+    in sr: sema.SemaResult,
+    emit_linux_start: bool,
+    emit_obj_only: bool,
+    inout diags: diag.DiagBag,
+) -> Option[obj_formats.MachinePayload] needs Alloc {
+    let target_os = if emit_linux_start { TARGET_OS_LINUX } else { TARGET_OS_MACOS }
+    emit_program_aarch64_payload_for_os(pool, strings, sr, target_os, emit_obj_only, inout diags)
+}
+
 pub fn emit_program_aarch64_elf64(
     in pool: ast.AstPool,
     in strings: intern.StringInterner,
     in sr: sema.SemaResult,
     inout diags: diag.DiagBag,
 ) -> Vec[u8] needs Alloc {
-    match emit_program_aarch64_payload(pool, strings, sr, true, false, inout diags) {
+    match emit_program_aarch64_payload_for_os(pool, strings, sr, TARGET_OS_LINUX, false, inout diags) {
         .Some(payload) => {
             match obj_formats.build_elf64_executable(payload) {
                 .Some(img) => img,
                 .None => {
                     diag.error(inout diags, "E_EMIT_AARCH64", source.span_invalid(), "cannot build AArch64 ELF64 image")
+                    Vec.[u8].new()
+                }
+            }
+        }
+        .None => Vec.[u8].new(),
+    }
+}
+
+pub fn emit_program_aarch64_freebsd_elf64(
+    in pool: ast.AstPool,
+    in strings: intern.StringInterner,
+    in sr: sema.SemaResult,
+    inout diags: diag.DiagBag,
+) -> Vec[u8] needs Alloc {
+    match emit_program_aarch64_payload_for_os(pool, strings, sr, TARGET_OS_FREEBSD, false, inout diags) {
+        .Some(payload) => {
+            match obj_formats.build_elf64_freebsd_executable(payload) {
+                .Some(img) => img,
+                .None => {
+                    diag.error(inout diags, "E_EMIT_AARCH64", source.span_invalid(), "cannot build FreeBSD AArch64 ELF64 image")
                     Vec.[u8].new()
                 }
             }
@@ -2753,7 +2833,7 @@ test "emit_aarch64 compiles NEON and scalar program to ELF64 EM_AARCH64" {
     var diags = diag.new()
     var pool = ast.new()
 
-    let src = "module arm_test\npub fn neon_add(a: f32x4, b: f32x4) -> f32x4 { a + b }\nfn main() -> i32 {\n    let x = f32x4.splat(2.0f32)\n    let y = f32x4.splat(3.0f32)\n    let z = neon_add(x, y)\n    i32.trunc(z.x)\n}\n"
+    let src = "module arm_test\npub fn neon_add(a: f32x4, b: f32x4) -> f32x4 { a + b }\nfn main() -> i32 {\n    let x = f32x4.splat(2.0f32)\n    let y = f32x4.splat(3.0f32)\n    let z = neon_add(x, y)\n    io.println(\"ok\")\n    i32.trunc(z.x)\n}\n"
     let prog = modules.program_from_single_source("arm_test.stria", src, false, inout sm, inout strings, inout pool, inout diags)
     assert(!diag.has_errors(diags))
     let sr = sema.check_program(inout pool, prog, inout strings, inout diags)
@@ -2761,5 +2841,10 @@ test "emit_aarch64 compiles NEON and scalar program to ELF64 EM_AARCH64" {
     let elf = emit_program_aarch64_elf64(pool, strings, sr, inout diags)
     assert(!diag.has_errors(diags))
     assert(Vec.len(elf) >= 128usize)
-    assert((elf[0usize] == 0x7Fu8) and (elf[1usize] == 'E') and (elf[18usize] == 183u8))
+    assert((elf[0usize] == 0x7Fu8) and (elf[1usize] == 'E') and (elf[7usize] == 0u8) and (elf[18usize] == 183u8))
+
+    let fbsd = emit_program_aarch64_freebsd_elf64(pool, strings, sr, inout diags)
+    assert(!diag.has_errors(diags))
+    assert(Vec.len(fbsd) >= 128usize)
+    assert((fbsd[0usize] == 0x7Fu8) and (fbsd[1usize] == 'E') and (fbsd[7usize] == 9u8) and (fbsd[18usize] == 183u8))
 }
