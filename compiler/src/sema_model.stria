@@ -133,6 +133,7 @@ pub const TGT_SYS_SIGNAL_FLAG_CHECK: u8 = 112u8
 pub const TGT_SYS_SIGNAL_FLAG_TAKE: u8 = 113u8
 pub const TGT_SYS_SIGNAL_FLAG_RESTORE: u8 = 114u8
 pub const TGT_SYS_OS_ENTROPY: u8 = 115u8
+pub const TGT_WITH_ALLOC_BIND: u8 = 116u8
 
 // Kernel parameter binding kinds.
 pub const KPARAM_GLOBAL_ID_VEC3: u8 = 0u8
@@ -494,6 +495,16 @@ pub struct TestInfo {
     decl_node: u32,
 }
 
+@flat
+pub struct WithAllocBindInfo {
+    allocator_type: u32,
+    block_type: u32,
+    error_type: u32,
+    alloc_fn_idx: u32,
+    realloc_fn_idx: u32,
+    free_fn_idx: u32,
+}
+
 pub struct SemaResult {
     types: types.TypePool,
     node_types: Vec[u32],
@@ -522,6 +533,7 @@ pub struct SemaResult {
     lambdas: Vec[LambdaInfo],
     table_eaches: Vec[TableEachInfo],
     fmt_calls: stable_vec.StableVec[FmtCallInfo],
+    with_alloc_binds: Vec[WithAllocBindInfo],
     kernels: Vec[KernelInfo],
     tests: Vec[TestInfo],
 
@@ -612,6 +624,7 @@ pub fn make_sema_result(node_count: usize, entry_mod: u32) -> SemaResult needs A
         lambdas: Vec.[LambdaInfo].new(),
         table_eaches: Vec.[TableEachInfo].new(),
         fmt_calls: stable_vec.StableVec.[FmtCallInfo].new(),
+        with_alloc_binds: Vec.[WithAllocBindInfo].new(),
         kernels: Vec.[KernelInfo].new(),
         tests: Vec.[TestInfo].new(),
         c_error_type: types.TY_ERROR,
@@ -836,10 +849,15 @@ pub struct Checker {
     in_contract: bool,
     contract_local_limit: u32,
     in_lambda: bool,
+    cur_lambda_alloc_escape: bool,
     fn_moved_on_return: Vec[u32],
     fn_scope_floor: u32,
     for_place_write_ident: bool,
     active_caps: Vec[u32],
+    cap_scope_depth: Vec[u32],
+    alloc_scope_depths: Vec[u32],
+    alloc_return_boundary: usize,
+    active_pins: Vec[u32],
     active_scratch_region: u32,
     next_scratch_region: u32,
     scratch_region_depth: Vec[u32],
@@ -853,6 +871,8 @@ pub struct Checker {
     local_moved: Vec[u8],
     local_linear_consumed: Vec[u8],
     local_scope_depth: Vec[u32],
+    local_alloc_origin_depth: Vec[u32],
+    local_has_alloc_origin_depth: Vec[u8],
     local_origin_root: Vec[u32],
     local_origin_is_param: Vec[u8],
     fn_linear_locals: Vec[u32],
@@ -869,6 +889,7 @@ pub struct Checker {
     node_origin_root: Vec[u32],
     node_origin_is_temp: Vec[u8],
     node_scratch_region: Vec[u32],
+    node_closure_depth: Vec[u32],
     node_fallible_err: Vec[u32],
     node_is_tailcall: Vec[u8],
     node_poly_infallible_call: Vec[u8],
@@ -942,6 +963,8 @@ pub fn new_checker(node_count: usize, mod_count: usize, entry_mod: u32, inout st
     Vec.resize(inout node_origin_is_temp, node_count, 0u8)
     var node_scratch_region = Vec.[u32].with_capacity(node_count)
     Vec.resize(inout node_scratch_region, node_count, 0u32)
+    var node_closure_depth = Vec.[u32].with_capacity(node_count)
+    Vec.resize(inout node_closure_depth, node_count, 0u32)
     var node_fallible_err = Vec.[u32].with_capacity(node_count)
     Vec.resize(inout node_fallible_err, node_count, types.TY_ERROR)
     var node_is_tailcall = Vec.[u8].with_capacity(node_count)
@@ -1031,10 +1054,15 @@ pub fn new_checker(node_count: usize, mod_count: usize, entry_mod: u32, inout st
         in_contract: false,
         contract_local_limit: 0u32,
         in_lambda: false,
+        cur_lambda_alloc_escape: false,
         fn_moved_on_return: Vec.[u32].new(),
         fn_scope_floor: 0u32,
         for_place_write_ident: false,
         active_caps: Vec.[u32].new(),
+        cap_scope_depth: Vec.[u32].new(),
+        alloc_scope_depths: Vec.[u32].new(),
+        alloc_return_boundary: 0usize,
+        active_pins: Vec.[u32].new(),
         active_scratch_region: 0u32,
         next_scratch_region: 1u32,
         scratch_region_depth: move scratch_region_depth,
@@ -1046,6 +1074,8 @@ pub fn new_checker(node_count: usize, mod_count: usize, entry_mod: u32, inout st
         local_moved: Vec.[u8].new(),
         local_linear_consumed: Vec.[u8].new(),
         local_scope_depth: Vec.[u32].new(),
+        local_alloc_origin_depth: Vec.[u32].new(),
+        local_has_alloc_origin_depth: Vec.[u8].new(),
         local_origin_root: Vec.[u32].new(),
         local_origin_is_param: Vec.[u8].new(),
         fn_linear_locals: Vec.[u32].new(),
@@ -1058,6 +1088,7 @@ pub fn new_checker(node_count: usize, mod_count: usize, entry_mod: u32, inout st
         node_origin_root: move node_origin_root,
         node_origin_is_temp: move node_origin_is_temp,
         node_scratch_region: move node_scratch_region,
+        node_closure_depth: move node_closure_depth,
         node_fallible_err: move node_fallible_err,
         node_is_tailcall: move node_is_tailcall,
         node_poly_infallible_call: move node_poly_infallible_call,
@@ -1086,6 +1117,7 @@ pub fn ensure_node_slots(inout ck: Checker, node: u32) needs Alloc {
         Vec.resize(inout ck.node_origin_root, new_len, 0u32)
         Vec.resize(inout ck.node_origin_is_temp, new_len, 0u8)
         Vec.resize(inout ck.node_scratch_region, new_len, 0u32)
+        Vec.resize(inout ck.node_closure_depth, new_len, 0u32)
         Vec.resize(inout ck.node_fallible_err, new_len, types.TY_ERROR)
         Vec.resize(inout ck.node_is_tailcall, new_len, 0u8)
         Vec.resize(inout ck.node_poly_infallible_call, new_len, 0u8)
@@ -1135,8 +1167,50 @@ pub fn add_active_cap(inout ck: Checker, cid: u32) needs Alloc {
     }
 }
 
+pub fn cap_scope_depth_of(in ck: Checker, cid: u32) -> u32 {
+    let i = usize.from(cid)
+    if i < Vec.len(ck.cap_scope_depth) {
+        ck.cap_scope_depth[i]
+    } else {
+        0u32
+    }
+}
+
+pub fn set_cap_scope_depth(inout ck: Checker, cid: u32, depth: u32) needs Alloc {
+    let i = usize.from(cid)
+    if i >= Vec.len(ck.cap_scope_depth) {
+        Vec.resize(inout ck.cap_scope_depth, i + 1usize, 0u32)
+    }
+    ck.cap_scope_depth[i] = depth
+}
+
+pub fn is_outer_unsafe_user_cap_for_alloc(in ck: Checker, cid: u32) -> bool {
+    if Vec.len(ck.alloc_scope_depths) == 0usize { return false }
+    let ci = usize.from(cid)
+    if (ci >= Vec.len(ck.out[0usize].caps)) or ck.out[0usize].caps[ci].is_builtin {
+        return false
+    }
+    let alloc_depth = ck.alloc_scope_depths[Vec.len(ck.alloc_scope_depths) - 1usize]
+    cap_scope_depth_of(ck, cid) < alloc_depth
+}
+
 pub fn require_cap(inout ck: Checker, cid: u32, sp: source.Span, what: Str, inout diags: diag.DiagBag) needs Alloc {
+    if (Vec.len(ck.alloc_scope_depths) > 0usize) and ((cid == CAP_TASKS) or (cid == CAP_THREADS)) {
+        let cname = if usize.from(cid) < Vec.len(ck.out[0usize].caps) {
+            String.as_str(ck.out[0usize].caps[usize.from(cid)].name_str)
+        } else {
+            "<cap>"
+        }
+        let msg = String.fmt("capability '{}' used by {} is forbidden inside a 'with Alloc' block", cname, what)
+        diag.error(inout diags, "E_SEMA_ALLOC_CONCURRENT", sp, String.as_str(msg))
+        return
+    }
     if has_cap(ck, cid) {
+        if is_outer_unsafe_user_cap_for_alloc(ck, cid) {
+            let cname = String.as_str(ck.out[0usize].caps[usize.from(cid)].name_str)
+            let msg = String.fmt("cannot invoke outer mutable or heap-interacting capability '{}' inside a 'with Alloc' block", cname)
+            diag.error(inout diags, "E_SEMA_ALLOC_ESCAPE", sp, String.as_str(msg))
+        }
         return
     }
     let cname = if usize.from(cid) < Vec.len(ck.out[0usize].caps) {
@@ -1181,13 +1255,25 @@ pub fn check_sys_intrinsic_access(
     construct: Str,
     inout diags: diag.DiagBag,
 ) -> bool needs Alloc {
+    check_sys_intrinsic_access_ext(prog, mod_id, sp, construct, false, inout diags)
+}
+
+pub fn check_sys_intrinsic_access_ext(
+    in prog: modules.Program,
+    mod_id: u32,
+    sp: source.Span,
+    construct: Str,
+    allow_std_mem_ptr: bool,
+    inout diags: diag.DiagBag,
+) -> bool needs Alloc {
     if usize.from(mod_id) < Vec.len(prog.modules) {
         let mi = usize.from(mod_id)
         let ps = String.as_str(prog.modules[mi].path_str)
         if prog.modules[mi].is_std and
             ((ps == "std/os/linux") or (ps == "std/os/freebsd") or (ps == "std/os/macos") or
                 (ps == "std/os/windows") or (ps == "std/os/signals") or
-                (ps == "std/sys/io_uring") or (ps == "std/sys/mmap") or (ps == "std/rand/entropy")) {
+                (ps == "std/sys/io_uring") or (ps == "std/sys/mmap") or (ps == "std/rand/entropy") or
+                (allow_std_mem_ptr and (ps == "std/mem"))) {
             return true
         }
         if prog.has_manifest and (!prog.modules[mi].is_std) and prog.modules[mi].package_ffi_allowed {
@@ -1390,6 +1476,341 @@ fn contains_temp_arena_impl(in pool: types.TypePool, ty: u32, inout visited: Sem
     }
     sema_small_set_pop(inout visited)
     res
+}
+
+fn contains_heap_alloc_impl(in pool: types.TypePool, ty: u32, inout visited: SemaSmallSet) -> bool {
+    if ty == types.TY_ERROR { return false }
+    let k = types.kind_of(pool, ty)
+    if (k == types.TK_VEC) or (k == types.TK_STRING) or (k == types.TK_TABLE) or
+        (k == types.TK_BUMP_ARENA) or (k == types.TK_WEAK_LOCK) or (k == types.TK_TASK) {
+        return true
+    }
+    if k == types.TK_FN_TYPE {
+        let ck = pool.fn_types[usize.from(types.payload_of(pool, ty))].kind
+        return (ck == types.CLOSURE_OWN_FN) or (ck == types.CLOSURE_OWN_FN_MUT) or (ck == types.CLOSURE_OWN_FN_ONCE)
+    }
+    if k == types.TK_VIEW_SLICE {
+        let vs = pool.view_slices[usize.from(types.payload_of(pool, ty))]
+        return vs.is_mut and contains_heap_alloc_impl(pool, vs.elem, inout visited)
+    }
+    if (k != types.TK_OPTION) and (k != types.TK_TUPLE) and (k != types.TK_STRUCT) and
+        (k != types.TK_TABLE_ROW) and (k != types.TK_ARRAY) and (k != types.TK_DISTINCT) and
+        (k != types.TK_ENUM) and (k != types.TK_ERROR_UNION) {
+        return false
+    }
+    if !sema_small_set_insert(inout visited, ty) { return false }
+    var res = false
+    if k == types.TK_OPTION {
+        res = contains_heap_alloc_impl(pool, pool.options[usize.from(types.payload_of(pool, ty))], inout visited)
+    } else if k == types.TK_ARRAY {
+        res = contains_heap_alloc_impl(pool, pool.arrays[usize.from(types.payload_of(pool, ty))].elem, inout visited)
+    } else if k == types.TK_DISTINCT {
+        res = contains_heap_alloc_impl(pool, pool.distincts[usize.from(types.payload_of(pool, ty))].underlying, inout visited)
+    } else if k == types.TK_TUPLE {
+        let p = usize.from(types.payload_of(pool, ty))
+        for i in 0usize..Vec.len(pool.tuples[p].elems) {
+            if contains_heap_alloc_impl(pool, pool.tuples[p].elems[i], inout visited) {
+                res = true
+                break
+            }
+        }
+    } else if k == types.TK_STRUCT {
+        let p = usize.from(types.payload_of(pool, ty))
+        for i in 0usize..Vec.len(pool.structs[p].fields) {
+            if contains_heap_alloc_impl(pool, pool.structs[p].fields[i].ty, inout visited) {
+                res = true
+                break
+            }
+        }
+    } else if k == types.TK_TABLE_ROW {
+        let tbl_ty = pool.table_row_targets[usize.from(types.payload_of(pool, ty))]
+        let tp = usize.from(types.payload_of(pool, tbl_ty))
+        for i in 0usize..Vec.len(pool.tables[tp].cols) {
+            if contains_heap_alloc_impl(pool, pool.tables[tp].cols[i].ty, inout visited) {
+                res = true
+                break
+            }
+        }
+    } else if k == types.TK_ENUM {
+        let p = usize.from(types.payload_of(pool, ty))
+        let vn = Vec.len(pool.enums[p].variants)
+        for i in 0usize..vn {
+            let pn = Vec.len(pool.enums[p].variants[i].payloads)
+            for j in 0usize..pn {
+                if contains_heap_alloc_impl(pool, pool.enums[p].variants[i].payloads[j], inout visited) {
+                    res = true
+                    break
+                }
+            }
+            if res { break }
+        }
+    } else if k == types.TK_ERROR_UNION {
+        let p = usize.from(types.payload_of(pool, ty))
+        let vn = Vec.len(pool.error_unions[p].variants)
+        for i in 0usize..vn {
+            if contains_heap_alloc_impl(pool, pool.error_unions[p].variants[i], inout visited) {
+                res = true
+                break
+            }
+        }
+    }
+    sema_small_set_pop(inout visited)
+    res
+}
+
+pub fn contains_heap_alloc(in pool: types.TypePool, ty: u32) -> bool {
+    let k = types.kind_of(pool, ty)
+    if (k == types.TK_VEC) or (k == types.TK_STRING) or (k == types.TK_TABLE) or
+        (k == types.TK_BUMP_ARENA) or (k == types.TK_WEAK_LOCK) or (k == types.TK_TASK) {
+        return true
+    }
+    if k == types.TK_FN_TYPE {
+        let ck = pool.fn_types[usize.from(types.payload_of(pool, ty))].kind
+        return (ck == types.CLOSURE_OWN_FN) or (ck == types.CLOSURE_OWN_FN_MUT) or (ck == types.CLOSURE_OWN_FN_ONCE)
+    }
+    if (k != types.TK_OPTION) and (k != types.TK_TUPLE) and (k != types.TK_STRUCT) and
+        (k != types.TK_TABLE_ROW) and (k != types.TK_ARRAY) and (k != types.TK_DISTINCT) and
+        (k != types.TK_ENUM) and (k != types.TK_ERROR_UNION) and (k != types.TK_VIEW_SLICE) {
+        return false
+    }
+    var visited = sema_small_set_new()
+    contains_heap_alloc_impl(pool, ty, inout visited)
+}
+
+fn contains_mut_view_of_heap_alloc_impl(in pool: types.TypePool, ty: u32, inout visited: SemaSmallSet) -> bool {
+    if ty == types.TY_ERROR { return false }
+    let k = types.kind_of(pool, ty)
+    if k == types.TK_VIEW_SLICE {
+        let vs = pool.view_slices[usize.from(types.payload_of(pool, ty))]
+        return vs.is_mut and contains_heap_alloc(pool, vs.elem)
+    }
+    if k == types.TK_WEAK_LOCK {
+        return contains_heap_alloc(pool, pool.weak_locks[usize.from(types.payload_of(pool, ty))])
+    }
+    if (k != types.TK_OPTION) and (k != types.TK_TUPLE) and (k != types.TK_STRUCT) and
+        (k != types.TK_TABLE_ROW) and (k != types.TK_ARRAY) and (k != types.TK_DISTINCT) and
+        (k != types.TK_ENUM) and (k != types.TK_ERROR_UNION) {
+        return false
+    }
+    if !sema_small_set_insert(inout visited, ty) { return false }
+    var res = false
+    if k == types.TK_OPTION {
+        res = contains_mut_view_of_heap_alloc_impl(pool, pool.options[usize.from(types.payload_of(pool, ty))], inout visited)
+    } else if k == types.TK_ARRAY {
+        res = contains_mut_view_of_heap_alloc_impl(pool, pool.arrays[usize.from(types.payload_of(pool, ty))].elem, inout visited)
+    } else if k == types.TK_DISTINCT {
+        res = contains_mut_view_of_heap_alloc_impl(pool, pool.distincts[usize.from(types.payload_of(pool, ty))].underlying, inout visited)
+    } else if k == types.TK_TUPLE {
+        let p = usize.from(types.payload_of(pool, ty))
+        for i in 0usize..Vec.len(pool.tuples[p].elems) {
+            if contains_mut_view_of_heap_alloc_impl(pool, pool.tuples[p].elems[i], inout visited) {
+                res = true
+                break
+            }
+        }
+    } else if k == types.TK_STRUCT {
+        let p = usize.from(types.payload_of(pool, ty))
+        for i in 0usize..Vec.len(pool.structs[p].fields) {
+            if contains_mut_view_of_heap_alloc_impl(pool, pool.structs[p].fields[i].ty, inout visited) {
+                res = true
+                break
+            }
+        }
+    } else if k == types.TK_TABLE_ROW {
+        let tbl_ty = pool.table_row_targets[usize.from(types.payload_of(pool, ty))]
+        let tp = usize.from(types.payload_of(pool, tbl_ty))
+        for i in 0usize..Vec.len(pool.tables[tp].cols) {
+            if contains_mut_view_of_heap_alloc_impl(pool, pool.tables[tp].cols[i].ty, inout visited) {
+                res = true
+                break
+            }
+        }
+    } else if k == types.TK_ENUM {
+        let p = usize.from(types.payload_of(pool, ty))
+        let vn = Vec.len(pool.enums[p].variants)
+        for i in 0usize..vn {
+            let pn = Vec.len(pool.enums[p].variants[i].payloads)
+            for j in 0usize..pn {
+                if contains_mut_view_of_heap_alloc_impl(pool, pool.enums[p].variants[i].payloads[j], inout visited) {
+                    res = true
+                    break
+                }
+            }
+            if res { break }
+        }
+    } else if k == types.TK_ERROR_UNION {
+        let p = usize.from(types.payload_of(pool, ty))
+        let vn = Vec.len(pool.error_unions[p].variants)
+        for i in 0usize..vn {
+            if contains_mut_view_of_heap_alloc_impl(pool, pool.error_unions[p].variants[i], inout visited) {
+                res = true
+                break
+            }
+        }
+    }
+    sema_small_set_pop(inout visited)
+    res
+}
+
+pub fn contains_mut_view_of_heap_alloc(in pool: types.TypePool, ty: u32) -> bool {
+    var visited = sema_small_set_new()
+    contains_mut_view_of_heap_alloc_impl(pool, ty, inout visited)
+}
+
+fn contains_fn_type_impl(in pool: types.TypePool, ty: u32, inout visited: SemaSmallSet) -> bool {
+    if ty == types.TY_ERROR { return false }
+    let k = types.kind_of(pool, ty)
+    if k == types.TK_FN_TYPE { return true }
+    if (k != types.TK_OPTION) and (k != types.TK_TUPLE) and (k != types.TK_STRUCT) and
+        (k != types.TK_TABLE_ROW) and (k != types.TK_ARRAY) and (k != types.TK_VIEW_SLICE) and
+        (k != types.TK_DISTINCT) and (k != types.TK_ENUM) and (k != types.TK_ERROR_UNION) {
+        return false
+    }
+    if !sema_small_set_insert(inout visited, ty) { return false }
+    var res = false
+    if k == types.TK_OPTION {
+        res = contains_fn_type_impl(pool, pool.options[usize.from(types.payload_of(pool, ty))], inout visited)
+    } else if k == types.TK_ARRAY {
+        res = contains_fn_type_impl(pool, pool.arrays[usize.from(types.payload_of(pool, ty))].elem, inout visited)
+    } else if k == types.TK_VIEW_SLICE {
+        res = contains_fn_type_impl(pool, pool.view_slices[usize.from(types.payload_of(pool, ty))].elem, inout visited)
+    } else if k == types.TK_DISTINCT {
+        res = contains_fn_type_impl(pool, pool.distincts[usize.from(types.payload_of(pool, ty))].underlying, inout visited)
+    } else if k == types.TK_TUPLE {
+        let p = usize.from(types.payload_of(pool, ty))
+        for i in 0usize..Vec.len(pool.tuples[p].elems) {
+            if contains_fn_type_impl(pool, pool.tuples[p].elems[i], inout visited) {
+                res = true
+                break
+            }
+        }
+    } else if k == types.TK_STRUCT {
+        let p = usize.from(types.payload_of(pool, ty))
+        for i in 0usize..Vec.len(pool.structs[p].fields) {
+            if contains_fn_type_impl(pool, pool.structs[p].fields[i].ty, inout visited) {
+                res = true
+                break
+            }
+        }
+    } else if k == types.TK_TABLE_ROW {
+        let tbl_ty = pool.table_row_targets[usize.from(types.payload_of(pool, ty))]
+        let tp = usize.from(types.payload_of(pool, tbl_ty))
+        for i in 0usize..Vec.len(pool.tables[tp].cols) {
+            if contains_fn_type_impl(pool, pool.tables[tp].cols[i].ty, inout visited) {
+                res = true
+                break
+            }
+        }
+    } else if k == types.TK_ENUM {
+        let p = usize.from(types.payload_of(pool, ty))
+        let vn = Vec.len(pool.enums[p].variants)
+        for i in 0usize..vn {
+            let pn = Vec.len(pool.enums[p].variants[i].payloads)
+            for j in 0usize..pn {
+                if contains_fn_type_impl(pool, pool.enums[p].variants[i].payloads[j], inout visited) {
+                    res = true
+                    break
+                }
+            }
+            if res { break }
+        }
+    } else if k == types.TK_ERROR_UNION {
+        let p = usize.from(types.payload_of(pool, ty))
+        let vn = Vec.len(pool.error_unions[p].variants)
+        for i in 0usize..vn {
+            if contains_fn_type_impl(pool, pool.error_unions[p].variants[i], inout visited) {
+                res = true
+                break
+            }
+        }
+    }
+    sema_small_set_pop(inout visited)
+    res
+}
+
+pub fn contains_fn_type(in pool: types.TypePool, ty: u32) -> bool {
+    var visited = sema_small_set_new()
+    contains_fn_type_impl(pool, ty, inout visited)
+}
+
+fn contains_non_escaping_fn_impl(in pool: types.TypePool, ty: u32, inout visited: SemaSmallSet) -> bool {
+    if ty == types.TY_ERROR { return false }
+    let k = types.kind_of(pool, ty)
+    if k == types.TK_FN_TYPE {
+        let ck = pool.fn_types[usize.from(types.payload_of(pool, ty))].kind
+        return (ck == types.CLOSURE_FN) or (ck == types.CLOSURE_FN_MUT) or
+            (ck == types.CLOSURE_PAR_FN) or (ck == types.CLOSURE_PAR_FN_ONCE)
+    }
+    if (k != types.TK_OPTION) and (k != types.TK_TUPLE) and (k != types.TK_STRUCT) and
+        (k != types.TK_TABLE_ROW) and (k != types.TK_ARRAY) and (k != types.TK_VIEW_SLICE) and
+        (k != types.TK_DISTINCT) and (k != types.TK_ENUM) and (k != types.TK_ERROR_UNION) {
+        return false
+    }
+    if !sema_small_set_insert(inout visited, ty) { return false }
+    var res = false
+    if k == types.TK_OPTION {
+        res = contains_non_escaping_fn_impl(pool, pool.options[usize.from(types.payload_of(pool, ty))], inout visited)
+    } else if k == types.TK_ARRAY {
+        res = contains_non_escaping_fn_impl(pool, pool.arrays[usize.from(types.payload_of(pool, ty))].elem, inout visited)
+    } else if k == types.TK_VIEW_SLICE {
+        res = contains_non_escaping_fn_impl(pool, pool.view_slices[usize.from(types.payload_of(pool, ty))].elem, inout visited)
+    } else if k == types.TK_DISTINCT {
+        res = contains_non_escaping_fn_impl(pool, pool.distincts[usize.from(types.payload_of(pool, ty))].underlying, inout visited)
+    } else if k == types.TK_TUPLE {
+        let p = usize.from(types.payload_of(pool, ty))
+        for i in 0usize..Vec.len(pool.tuples[p].elems) {
+            if contains_non_escaping_fn_impl(pool, pool.tuples[p].elems[i], inout visited) {
+                res = true
+                break
+            }
+        }
+    } else if k == types.TK_STRUCT {
+        let p = usize.from(types.payload_of(pool, ty))
+        for i in 0usize..Vec.len(pool.structs[p].fields) {
+            if contains_non_escaping_fn_impl(pool, pool.structs[p].fields[i].ty, inout visited) {
+                res = true
+                break
+            }
+        }
+    } else if k == types.TK_TABLE_ROW {
+        let tbl_ty = pool.table_row_targets[usize.from(types.payload_of(pool, ty))]
+        let tp = usize.from(types.payload_of(pool, tbl_ty))
+        for i in 0usize..Vec.len(pool.tables[tp].cols) {
+            if contains_non_escaping_fn_impl(pool, pool.tables[tp].cols[i].ty, inout visited) {
+                res = true
+                break
+            }
+        }
+    } else if k == types.TK_ENUM {
+        let p = usize.from(types.payload_of(pool, ty))
+        let vn = Vec.len(pool.enums[p].variants)
+        for i in 0usize..vn {
+            let pn = Vec.len(pool.enums[p].variants[i].payloads)
+            for j in 0usize..pn {
+                if contains_non_escaping_fn_impl(pool, pool.enums[p].variants[i].payloads[j], inout visited) {
+                    res = true
+                    break
+                }
+            }
+            if res { break }
+        }
+    } else if k == types.TK_ERROR_UNION {
+        let p = usize.from(types.payload_of(pool, ty))
+        let vn = Vec.len(pool.error_unions[p].variants)
+        for i in 0usize..vn {
+            if contains_non_escaping_fn_impl(pool, pool.error_unions[p].variants[i], inout visited) {
+                res = true
+                break
+            }
+        }
+    }
+    sema_small_set_pop(inout visited)
+    res
+}
+
+pub fn contains_non_escaping_fn(in pool: types.TypePool, ty: u32) -> bool {
+    var visited = sema_small_set_new()
+    contains_non_escaping_fn_impl(pool, ty, inout visited)
 }
 
 pub fn contains_temp_arena(in pool: types.TypePool, ty: u32) -> bool {

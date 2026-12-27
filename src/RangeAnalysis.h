@@ -2523,7 +2523,18 @@ inline void invalidateMutatedInBlock(RangeState& st, const AstPool& ast, const S
         case NodeKind::WithStmt:
             for (uint32_t bi = 0; bi < ast.b[snode]; ++bi) {
                 const NodeId bind = listItem(ast, ast.a[snode], bi);
-                invalidateMutatedInExpr(st, ast, sema, ast.a[bind], hasClosures);
+                if (bind != kInvalidNode && bind < ast.a.size() && bind < sema.nodeTargetKinds.size()) {
+                    const TargetKind btk = sema.nodeTargetKinds[bind];
+                    if (btk == TargetKind::WithAllocBind || sema.nodeTargets[bind] == kCapScratch) {
+                        const uint32_t root = placeRootLocal(ast, sema, ast.a[bind]);
+                        if (root != 0U) {
+                            st.invalidateLocal(root);
+                        } else {
+                            st.clear();
+                        }
+                    }
+                    invalidateMutatedInExpr(st, ast, sema, ast.a[bind], hasClosures);
+                }
             }
             invalidateMutatedInBlock(st, ast, sema, ast.c[snode], hasClosures);
             break;

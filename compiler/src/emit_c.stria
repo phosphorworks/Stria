@@ -80,6 +80,9 @@ fn emit_cleanups_range(
             } else if k == emit_c_model.CLEAN_ARENA_RESTORE {
                 emit_c_model.push_indent(inout dst, ind)
                 emit_c_model.push_owned(inout dst, String.fmt("{}->len = {};\n", String.as_str(snap[i].tmp_name), String.as_str(snap[i].extra_name)))
+            } else if k == emit_c_model.CLEAN_ALLOC_RESTORE {
+                emit_c_model.push_indent(inout dst, ind)
+                emit_c_model.push_owned(inout dst, String.fmt("stria_tls_alloc_hook = {};\n", String.as_str(snap[i].tmp_name)))
             } else if k == emit_c_model.CLEAN_DROP_ENV {
                 emit_c_model.push_indent(inout dst, ind)
                 emit_c_model.push_owned(inout dst, String.fmt("stria_env_drop_{}(&{});\n", snap[i].drop_env_lam_id, String.as_str(snap[i].tmp_name)))
@@ -873,12 +876,29 @@ fn emit_stmt(
         var staged_ptrs = Vec.[String].new()
         var restore_ptrs = Vec.[String].new()
         var restore_marks = Vec.[String].new()
+        var staged_alloc_ctxs = Vec.[String].new()
+        var staged_alloc_bidxs = Vec.[u32].new()
         var diverged = false
         for i in 0u32..bc {
             let bind = emit_c_model.list_item(pool, bs, i)
             if (bind == ast.INVALID_NODE) or (pool.kinds[usize.from(bind)] != ast.NODE_CAP_BIND) { continue }
-            let cid = emit_c_model.node_tgt(sr, bind)
+            let btk = emit_c_model.node_tk(sr, bind)
             let val_node = pool.a[usize.from(bind)]
+            if btk == sema.TGT_WITH_ALLOC_BIND {
+                let bind_idx = emit_c_model.node_tgt(sr, bind)
+                let alloc_pl = emit_place(inout em, pool, sr, rm, sm, strings, val_node, inout dst, ind + 1u32, false, inout diags)
+                if (emit_c_model.node_ty(sr, val_node) == types.TY_NEVER) or String.is_empty(alloc_pl) {
+                    diverged = true
+                    break
+                }
+                let ctx_var = emit_c_model.fresh_tmp(inout em)
+                emit_c_model.push_indent(inout dst, ind + 1u32)
+                emit_c_model.push_owned(inout dst, String.fmt("void* {} = (void*)&({});\n", String.as_str(ctx_var), String.as_str(alloc_pl)))
+                Vec.push(inout staged_alloc_ctxs, move ctx_var)
+                Vec.push(inout staged_alloc_bidxs, bind_idx)
+                continue
+            }
+            let cid = emit_c_model.node_tgt(sr, bind)
             if cid == sema.CAP_SCRATCH {
                 let arena_pl = emit_place(inout em, pool, sr, rm, sm, strings, val_node, inout dst, ind + 1u32, false, inout diags)
                 if (emit_c_model.node_ty(sr, val_node) == types.TY_NEVER) or String.is_empty(arena_pl) {
@@ -930,7 +950,30 @@ fn emit_stmt(
             for i in 0usize..Vec.len(restore_ptrs) {
                 emit_c_model.push_cleanup(inout em, emit_c_model.make_arena_restore(String.as_str(restore_ptrs[i]), String.as_str(restore_marks[i])))
             }
+            for i in 0usize..Vec.len(staged_alloc_ctxs) {
+                let saved_var = emit_c_model.fresh_tmp(inout em)
+                let bidx = staged_alloc_bidxs[i]
+                emit_c_model.push_indent(inout dst, ind + 1u32)
+                emit_c_model.push_owned(inout dst, String.fmt("stria_alloc_hook {} = stria_tls_alloc_hook;\n", String.as_str(saved_var)))
+                emit_c_model.push_indent(inout dst, ind + 1u32)
+                emit_c_model.push_owned(
+                    inout dst,
+                    String.fmt(
+                        "stria_tls_alloc_hook = (stria_alloc_hook){{ {}, stria_alloc_tramp_alloc_{}, stria_alloc_tramp_realloc_{}, stria_alloc_tramp_free_{} }};\n",
+                        String.as_str(staged_alloc_ctxs[i]),
+                        bidx,
+                        bidx,
+                        bidx,
+                    ),
+                )
+                emit_c_model.push_cleanup(inout em, emit_c_model.make_alloc_restore(String.as_str(saved_var)))
+            }
+            let prev_env_floor = em.env_drop_floor
+            if Vec.len(staged_alloc_ctxs) > 0usize {
+                em.env_drop_floor = with_depth
+            }
             let bv = emit_block(inout em, pool, sr, rm, sm, strings, body, has_val, inout dst, ind + 1u32, inout diags)
+            em.env_drop_floor = prev_env_floor
             if emit_c_model.node_ty(sr, body) != types.TY_NEVER {
                 if has_val and (!String.is_empty(bv)) {
                     emit_c_model.push_indent(inout dst, ind + 1u32)
@@ -3896,6 +3939,7 @@ fn emit_fn_bodies(
         em.in_kernel = sr.fns[fi].is_kernel
         native_bce.bce_clear(inout em.bce)
         Vec.clear(inout em.scopes)
+        em.env_drop_floor = 0usize
         Vec.clear(inout em.loops)
         Vec.clear(inout em.cap_ids)
         Vec.clear(inout em.cap_names)
@@ -4006,6 +4050,7 @@ fn emit_lambda_bodies(
         em.in_kernel = false
         native_bce.bce_clear(inout em.bce)
         Vec.clear(inout em.scopes)
+        em.env_drop_floor = 0usize
         Vec.clear(inout em.loops)
         Vec.clear(inout em.cap_ids)
         Vec.clear(inout em.cap_names)
@@ -4148,6 +4193,7 @@ pub fn emit_program_c11(
     emit_c_model.emit_consts(inout em, pool, sr, strings)
     emit_c_types.emit_kernel_spirv_data(inout em, pool, sr, rm, strings, inout diags)
     emit_c_types.emit_fn_prototypes(inout em, sr, strings)
+    emit_c_types.emit_with_alloc_trampolines(inout em, sr, strings)
     emit_fn_bodies(inout em, pool, sr, rm, sm, strings, inout diags)
     emit_lambda_bodies(inout em, pool, sr, rm, sm, strings, inout diags)
     emit_c_types.emit_main_wrapper(inout em, sr, strings)
@@ -4175,6 +4221,7 @@ pub fn emit_program_c11_lib(
     emit_c_model.emit_consts(inout em, pool, sr, strings)
     emit_c_types.emit_kernel_spirv_data(inout em, pool, sr, rm, strings, inout diags)
     emit_c_types.emit_fn_prototypes(inout em, sr, strings)
+    emit_c_types.emit_with_alloc_trampolines(inout em, sr, strings)
     emit_fn_bodies(inout em, pool, sr, rm, sm, strings, inout diags)
     emit_lambda_bodies(inout em, pool, sr, rm, sm, strings, inout diags)
     emit_c_header.emit_c_library_exports(inout em, pool, sr, strings, inout diags)

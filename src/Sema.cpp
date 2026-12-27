@@ -1931,6 +1931,9 @@ private:
     std::unordered_map<NodeId, uint32_t> m_nodeScratchRegion;
     ScratchRegionMap m_localScratchRegion; // Sparse map of locals with non-zero scratch regions.
     std::unordered_map<CapId, size_t> m_capScopeDepth;
+    std::vector<size_t> m_allocScopeDepths;
+    size_t m_allocReturnBoundary = 0;
+    std::unordered_map<uint32_t, size_t> m_localAllocOriginDepth;
     std::vector<LoopFrame> m_loops;
     std::vector<CallArgTracker> m_callArgTrackers;
     std::vector<CallArgTracker> m_mutatedTrackers;
@@ -2010,7 +2013,7 @@ private:
         return false;
     }
 
-    bool checkSysIntrinsicAccess(uint32_t modId, Span sp, std::string_view construct)
+    bool checkSysIntrinsicAccess(uint32_t modId, Span sp, std::string_view construct, bool allowStdMemPointer = false)
     {
         if (modId < m_modules.size()) {
             const auto& env = m_modules[modId];
@@ -2018,7 +2021,7 @@ private:
                 && (env.pathStr == "std/os/linux" || env.pathStr == "std/os/freebsd" || env.pathStr == "std/os/macos"
                     || env.pathStr == "std/os/windows" || env.pathStr == "std/os/signals"
                     || env.pathStr == "std/sys/io_uring" || env.pathStr == "std/sys/mmap"
-                    || env.pathStr == "std/rand/entropy")) {
+                    || env.pathStr == "std/rand/entropy" || (allowStdMemPointer && env.pathStr == "std/mem"))) {
                 return true;
             }
             if (m_hasManifest && !env.isStd && isFfiAllowedInModule(modId)) {
@@ -3568,6 +3571,11 @@ private:
         if (valNode == kInvalidNode || valTy == kNeverType || valTy == kErrorType) {
             return;
         }
+        if (m_allocScopeDepths.size() > m_allocReturnBoundary && containsHeapAlloc(valTy)) {
+            m_diags.error("E_SEMA_ALLOC_ESCAPE", sp,
+                          std::string(isFail ? "cannot fail with" : "cannot return") + " heap-allocated value of type '"
+                              + m_out.types.format(valTy, m_strings) + "' out of a 'with Alloc' block");
+        }
         const uint32_t sreg = nodeScratchRegion(valNode);
         if (sreg != 0) {
             const size_t regDepth = scratchRegionDepth(sreg);
@@ -3689,6 +3697,495 @@ private:
         default:
             break;
         }
+    }
+
+    bool containsHeapAllocImpl(TypeId tid, SemaSmallTypeSet& visited) const
+    {
+        if (tid == kErrorType || !visited.insert(tid)) {
+            return false;
+        }
+        switch (m_out.types.kindOf(tid)) {
+        case TypeKind::Vec:
+        case TypeKind::String:
+        case TypeKind::Table:
+        case TypeKind::BumpArena:
+        case TypeKind::WeakLock:
+        case TypeKind::Task:
+            return true;
+        case TypeKind::FnType: {
+            const ClosureKind ck = m_out.types.fnTypeInfo(tid).kind;
+            return ck == ClosureKind::OwnFn || ck == ClosureKind::OwnFnMut || ck == ClosureKind::OwnFnOnce;
+        }
+        case TypeKind::ViewSlice: {
+            const auto& vs = m_out.types.viewSliceInfo(tid);
+            return vs.isMut && containsHeapAllocImpl(vs.elem, visited);
+        }
+        case TypeKind::Struct:
+            for (const auto& f : m_out.types.structInfo(tid).fields) {
+                if (containsHeapAllocImpl(f.type, visited)) {
+                    return true;
+                }
+            }
+            return false;
+        case TypeKind::TableRow:
+            for (const auto& c : m_out.types.tableInfo(m_out.types.tableRowTarget(tid)).cols) {
+                if (containsHeapAllocImpl(c.type, visited)) {
+                    return true;
+                }
+            }
+            return false;
+        case TypeKind::Tuple:
+            for (TypeId e : m_out.types.tupleInfo(tid).elems) {
+                if (containsHeapAllocImpl(e, visited)) {
+                    return true;
+                }
+            }
+            return false;
+        case TypeKind::Array:
+            return containsHeapAllocImpl(m_out.types.arrayInfo(tid).elem, visited);
+        case TypeKind::Option:
+            return containsHeapAllocImpl(m_out.types.optionInfo(tid).inner, visited);
+        case TypeKind::Distinct:
+            return containsHeapAllocImpl(m_out.types.distinctInfo(tid).underlying, visited);
+        case TypeKind::Enum:
+            for (const auto& v : m_out.types.enumInfo(tid).variants) {
+                for (TypeId pt : v.payloads) {
+                    if (containsHeapAllocImpl(pt, visited)) {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        case TypeKind::ErrorUnion:
+            for (TypeId v : m_out.types.errorUnionInfo(tid).variants) {
+                if (containsHeapAllocImpl(v, visited)) {
+                    return true;
+                }
+            }
+            return false;
+        default:
+            return false;
+        }
+    }
+
+    bool containsHeapAlloc(TypeId tid) const
+    {
+        switch (m_out.types.kindOf(tid)) {
+        case TypeKind::Vec:
+        case TypeKind::String:
+        case TypeKind::Table:
+        case TypeKind::BumpArena:
+        case TypeKind::WeakLock:
+        case TypeKind::Task:
+            return true;
+        case TypeKind::FnType: {
+            const ClosureKind ck = m_out.types.fnTypeInfo(tid).kind;
+            return ck == ClosureKind::OwnFn || ck == ClosureKind::OwnFnMut || ck == ClosureKind::OwnFnOnce;
+        }
+        case TypeKind::ViewSlice:
+        case TypeKind::Struct:
+        case TypeKind::TableRow:
+        case TypeKind::Tuple:
+        case TypeKind::Array:
+        case TypeKind::Option:
+        case TypeKind::Distinct:
+        case TypeKind::Enum:
+        case TypeKind::ErrorUnion: {
+            SemaSmallTypeSet visited;
+            return containsHeapAllocImpl(tid, visited);
+        }
+        default:
+            return false;
+        }
+    }
+
+    bool containsMutViewOfHeapAllocImpl(TypeId tid, SemaSmallTypeSet& visited) const
+    {
+        if (tid == kErrorType || !visited.insert(tid)) {
+            return false;
+        }
+        switch (m_out.types.kindOf(tid)) {
+        case TypeKind::ViewSlice: {
+            const auto& vs = m_out.types.viewSliceInfo(tid);
+            return vs.isMut && containsHeapAlloc(vs.elem);
+        }
+        case TypeKind::WeakLock:
+            return containsHeapAlloc(m_out.types.weakLockInfo(tid).inner);
+        case TypeKind::Struct:
+            for (const auto& f : m_out.types.structInfo(tid).fields) {
+                if (containsMutViewOfHeapAllocImpl(f.type, visited)) {
+                    return true;
+                }
+            }
+            return false;
+        case TypeKind::TableRow:
+            for (const auto& c : m_out.types.tableInfo(m_out.types.tableRowTarget(tid)).cols) {
+                if (containsMutViewOfHeapAllocImpl(c.type, visited)) {
+                    return true;
+                }
+            }
+            return false;
+        case TypeKind::Tuple:
+            for (TypeId e : m_out.types.tupleInfo(tid).elems) {
+                if (containsMutViewOfHeapAllocImpl(e, visited)) {
+                    return true;
+                }
+            }
+            return false;
+        case TypeKind::Array:
+            return containsMutViewOfHeapAllocImpl(m_out.types.arrayInfo(tid).elem, visited);
+        case TypeKind::Option:
+            return containsMutViewOfHeapAllocImpl(m_out.types.optionInfo(tid).inner, visited);
+        case TypeKind::Distinct:
+            return containsMutViewOfHeapAllocImpl(m_out.types.distinctInfo(tid).underlying, visited);
+        case TypeKind::Enum:
+            for (const auto& v : m_out.types.enumInfo(tid).variants) {
+                for (TypeId pt : v.payloads) {
+                    if (containsMutViewOfHeapAllocImpl(pt, visited)) {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        case TypeKind::ErrorUnion:
+            for (TypeId v : m_out.types.errorUnionInfo(tid).variants) {
+                if (containsMutViewOfHeapAllocImpl(v, visited)) {
+                    return true;
+                }
+            }
+            return false;
+        default:
+            return false;
+        }
+    }
+
+    bool containsMutViewOfHeapAlloc(TypeId tid) const
+    {
+        SemaSmallTypeSet visited;
+        return containsMutViewOfHeapAllocImpl(tid, visited);
+    }
+
+    bool containsFnTypeImpl(TypeId tid, SemaSmallTypeSet& visited) const
+    {
+        if (tid == kErrorType || !visited.insert(tid)) {
+            return false;
+        }
+        switch (m_out.types.kindOf(tid)) {
+        case TypeKind::FnType:
+            return true;
+        case TypeKind::Struct:
+            for (const auto& f : m_out.types.structInfo(tid).fields) {
+                if (containsFnTypeImpl(f.type, visited)) {
+                    return true;
+                }
+            }
+            return false;
+        case TypeKind::TableRow:
+            for (const auto& c : m_out.types.tableInfo(m_out.types.tableRowTarget(tid)).cols) {
+                if (containsFnTypeImpl(c.type, visited)) {
+                    return true;
+                }
+            }
+            return false;
+        case TypeKind::Tuple:
+            for (TypeId e : m_out.types.tupleInfo(tid).elems) {
+                if (containsFnTypeImpl(e, visited)) {
+                    return true;
+                }
+            }
+            return false;
+        case TypeKind::Array:
+            return containsFnTypeImpl(m_out.types.arrayInfo(tid).elem, visited);
+        case TypeKind::ViewSlice:
+            return containsFnTypeImpl(m_out.types.viewSliceInfo(tid).elem, visited);
+        case TypeKind::Option:
+            return containsFnTypeImpl(m_out.types.optionInfo(tid).inner, visited);
+        case TypeKind::Distinct:
+            return containsFnTypeImpl(m_out.types.distinctInfo(tid).underlying, visited);
+        case TypeKind::Enum:
+            for (const auto& v : m_out.types.enumInfo(tid).variants) {
+                for (TypeId pt : v.payloads) {
+                    if (containsFnTypeImpl(pt, visited)) {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        case TypeKind::ErrorUnion:
+            for (TypeId v : m_out.types.errorUnionInfo(tid).variants) {
+                if (containsFnTypeImpl(v, visited)) {
+                    return true;
+                }
+            }
+            return false;
+        default:
+            return false;
+        }
+    }
+
+    bool containsFnType(TypeId tid) const
+    {
+        SemaSmallTypeSet visited;
+        return containsFnTypeImpl(tid, visited);
+    }
+
+    bool isStatelessOrLocalLambdaExpr(NodeId expr) const
+    {
+        while (expr != kInvalidNode && expr < m_ast.kinds.size() && m_ast.kinds[expr] == NodeKind::MoveExpr) {
+            expr = m_ast.a[expr];
+        }
+        if (expr == kInvalidNode || expr >= m_ast.kinds.size()) {
+            return false;
+        }
+        if (m_ast.kinds[expr] == NodeKind::LambdaExpr) {
+            return true;
+        }
+        if (expr < m_out.nodeTargetKinds.size()) {
+            const TargetKind tk = m_out.nodeTargetKinds[expr];
+            if (tk == TargetKind::Fn || tk == TargetKind::FnValue) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void checkWithAllocClosureUse(NodeId expr, TypeId ty)
+    {
+        if (m_allocScopeDepths.empty() || expr == kInvalidNode || ty == kErrorType || ty == kNeverType) {
+            return;
+        }
+        if (m_out.types.kindOf(ty) != TypeKind::FnType || isStatelessOrLocalLambdaExpr(expr)) {
+            return;
+        }
+        if (minAllocOriginDepthOfExpr(expr) < m_allocScopeDepths.back()) {
+            m_diags.error("E_SEMA_ALLOC_ESCAPE", m_ast.spans[expr],
+                          "cannot call outer closure inside a 'with Alloc' block");
+        }
+    }
+
+    void checkWithAllocCallArg(NodeId argExpr, TypeId argTy, TypeId paramTy)
+    {
+        if (m_allocScopeDepths.empty() || argExpr == kInvalidNode || argTy == kNeverType || argTy == kErrorType) {
+            return;
+        }
+        const size_t allocDepth = m_allocScopeDepths.back();
+        if (containsMutViewOfHeapAlloc(argTy) || containsMutViewOfHeapAlloc(paramTy)) {
+            if (minAllocOriginDepthOfExpr(argExpr) < allocDepth) {
+                m_diags.error("E_SEMA_ALLOC_ESCAPE", m_ast.spans[argExpr],
+                              "cannot pass outer mutable view or WeakLock of heap-allocated type '"
+                                  + m_out.types.format(argTy, m_strings) + "' into a call inside a 'with Alloc' block");
+            }
+        }
+        if (!isStatelessOrLocalLambdaExpr(argExpr) && (containsFnType(argTy) || containsFnType(paramTy))) {
+            if (minAllocOriginDepthOfExpr(argExpr) < allocDepth) {
+                m_diags.error("E_SEMA_ALLOC_ESCAPE", m_ast.spans[argExpr],
+                              "cannot pass outer closure value into a call inside a 'with Alloc' block");
+            }
+        }
+    }
+
+    size_t effectiveAllocDepthOfLocal(uint32_t lid) const
+    {
+        if (lid == 0 || lid >= m_out.locals.size()) {
+            return 0;
+        }
+        if (const auto it = m_localAllocOriginDepth.find(lid); it != m_localAllocOriginDepth.end()) {
+            return it->second;
+        }
+        if (m_out.locals[lid].isInoutParam) {
+            return 0;
+        }
+        return localScopeDepthOf(lid);
+    }
+
+    void propagatePatternAllocOriginDepth(NodeId pat, size_t depth)
+    {
+        if (pat == kInvalidNode) {
+            return;
+        }
+        switch (m_ast.kinds[pat]) {
+        case NodeKind::PatternPath:
+            if (m_out.nodeTargetKinds[pat] == TargetKind::Local) {
+                const uint32_t lid = m_out.nodeTargets[pat];
+                if (lid != 0) {
+                    m_localAllocOriginDepth[lid] = depth;
+                }
+            } else {
+                for (uint32_t i = 0; i < m_ast.b[pat]; ++i) {
+                    propagatePatternAllocOriginDepth(listItem(m_ast.a[pat], i), depth);
+                }
+            }
+            break;
+        case NodeKind::PatternDotVariant:
+        case NodeKind::PatternTuple:
+        case NodeKind::PatternStruct:
+        case NodeKind::PatternOr:
+            for (uint32_t i = 0; i < m_ast.b[pat]; ++i) {
+                propagatePatternAllocOriginDepth(listItem(m_ast.a[pat], i), depth);
+            }
+            break;
+        case NodeKind::PatternField:
+            propagatePatternAllocOriginDepth(m_ast.a[pat], depth);
+            break;
+        default:
+            break;
+        }
+    }
+
+    size_t minAllocOriginDepthOfLocalRec(uint32_t lid, std::unordered_set<uint32_t>& vis) const
+    {
+        if (lid == 0 || lid >= m_out.locals.size()) {
+            return 0;
+        }
+        if (!vis.insert(lid).second) {
+            return std::numeric_limits<size_t>::max();
+        }
+        const TypeId lty = m_out.locals[lid].type;
+        const bool hasExplicit = m_localAllocOriginDepth.find(lid) != m_localAllocOriginDepth.end();
+        size_t best = effectiveAllocDepthOfLocal(lid);
+        if (hasExplicit && containsFnType(lty) && !containsMutViewOfHeapAlloc(lty)) {
+            return best;
+        }
+        const auto bit = m_localBorrowOrigins.find(lid);
+        if (bit != m_localBorrowOrigins.end() && !bit->second.empty()) {
+            for (const auto& bo : bit->second) {
+                best = std::min(best, minAllocOriginDepthOfLocalRec(bo.ownerLocalId, vis));
+            }
+        } else if (!hasExplicit && (containsMutViewOfHeapAlloc(lty) || containsFnType(lty))) {
+            return 0;
+        }
+        return best;
+    }
+
+    size_t minAllocOriginDepthOfExpr(NodeId expr) const
+    {
+        while (expr != kInvalidNode && expr < m_ast.kinds.size() && m_ast.kinds[expr] == NodeKind::MoveExpr) {
+            expr = m_ast.a[expr];
+        }
+        if (expr == kInvalidNode) {
+            return 0;
+        }
+        bool found = false;
+        size_t best = std::numeric_limits<size_t>::max();
+        std::unordered_set<uint32_t> vis;
+        const uint32_t rl = rootLocalOf(expr);
+        if (rl != 0) {
+            if (rl < m_out.locals.size() && m_localAllocOriginDepth.find(rl) != m_localAllocOriginDepth.end()
+                && containsFnType(m_out.locals[rl].type) && !containsMutViewOfHeapAlloc(m_out.locals[rl].type)) {
+                return effectiveAllocDepthOfLocal(rl);
+            }
+            best = std::min(best, minAllocOriginDepthOfLocalRec(rl, vis));
+            found = true;
+        }
+        if (const auto bit = m_nodeBorrowOrigins.find(expr); bit != m_nodeBorrowOrigins.end()) {
+            for (const auto& bo : bit->second) {
+                best = std::min(best, minAllocOriginDepthOfLocalRec(bo.ownerLocalId, vis));
+                found = true;
+            }
+        }
+        return found ? best : 0;
+    }
+
+    size_t minAllocOriginDepthOfPlace(NodeId place, uint32_t rootLocal, bool crossedViewSlice) const
+    {
+        if (!crossedViewSlice) {
+            return effectiveAllocDepthOfLocal(rootLocal);
+        }
+        bool found = false;
+        size_t best = std::numeric_limits<size_t>::max();
+        std::unordered_set<uint32_t> vis;
+        if (rootLocal != 0) {
+            best = std::min(best, minAllocOriginDepthOfLocalRec(rootLocal, vis));
+            found = true;
+        }
+        NodeId cur = place;
+        while (cur != kInvalidNode && cur < m_ast.kinds.size()) {
+            const NodeKind nk = m_ast.kinds[cur];
+            if (nk == NodeKind::IndexExpr) {
+                const NodeId base = m_ast.a[cur];
+                if (base != kInvalidNode && base < m_out.nodeTypes.size()
+                    && m_out.types.kindOf(m_out.nodeTypes[base]) == TypeKind::ViewSlice) {
+                    best = std::min(best, minAllocOriginDepthOfExpr(base));
+                    found = true;
+                }
+                cur = base;
+            } else if (nk == NodeKind::FieldExpr || nk == NodeKind::TupleIndexExpr) {
+                cur = m_ast.a[cur];
+            } else {
+                break;
+            }
+        }
+        return found ? best : 0;
+    }
+
+    bool isOuterUnsafeUserCapForAlloc(CapId capId) const
+    {
+        if (m_allocScopeDepths.empty() || capId >= m_out.caps.size() || m_out.caps[capId].isBuiltin) {
+            return false;
+        }
+        const auto dit = m_capScopeDepth.find(capId);
+        const size_t capDepth = (dit != m_capScopeDepth.end()) ? dit->second : 0;
+        return capDepth < m_allocScopeDepths.back();
+    }
+
+    TraitId findStdMemAllocatorTrait() const
+    {
+        for (TraitId tid = 0; tid < m_out.traits.size(); ++tid) {
+            const auto& tr = m_out.traits[tid];
+            if (tr.nameStr == "Allocator" && tr.moduleId < m_modules.size() && m_modules[tr.moduleId].isStd
+                && m_modules[tr.moduleId].pathStr == "std/mem") {
+                return tid;
+            }
+        }
+        return kInvalidTrait;
+    }
+
+    bool resolveWithAllocBind(TypeId valTy, Span sp, WithAllocBindInfo& outInfo)
+    {
+        if (valTy == kErrorType || valTy == kNeverType) {
+            return false;
+        }
+        const TraitId allocTid = findStdMemAllocatorTrait();
+        uint32_t matchedImplIdx = 0;
+        std::vector<TypeId> implTypeArgs;
+        std::vector<uint64_t> implConstArgs;
+        if (allocTid == kInvalidTrait
+            || !satisfiesTrait(valTy, allocTid, &matchedImplIdx, &implTypeArgs, &implConstArgs)) {
+            m_diags.error("E_SEMA_BOUND_VIOLATION", sp,
+                          "type '" + m_out.types.format(valTy, m_strings)
+                              + "' does not implement 'std/mem.Allocator' required by 'with Alloc'");
+            return false;
+        }
+        const auto& imp = m_traitImpls[matchedImplIdx];
+        auto resolveMethod = [&](std::string_view mname) -> uint32_t {
+            for (const auto& me : imp.methods) {
+                if (m_strings.view(me.name) != mname) {
+                    continue;
+                }
+                if (!me.isGeneric) {
+                    return me.concreteFnIdx;
+                }
+                return instantiateGenericFn(me.tmpl, implTypeArgs, implConstArgs, sp);
+            }
+            return std::numeric_limits<uint32_t>::max();
+        };
+        const uint32_t allocFn = resolveMethod("alloc");
+        const uint32_t reallocFn = resolveMethod("realloc");
+        const uint32_t freeFn = resolveMethod("free");
+        if (allocFn == std::numeric_limits<uint32_t>::max() || reallocFn == std::numeric_limits<uint32_t>::max()
+            || freeFn == std::numeric_limits<uint32_t>::max()) {
+            m_diags.error("E_SEMA_BOUND_VIOLATION", sp,
+                          "'std/mem.Allocator' impl for '" + m_out.types.format(valTy, m_strings)
+                              + "' is missing required 'alloc', 'realloc', or 'free' method");
+            return false;
+        }
+        outInfo.allocatorType = valTy;
+        outInfo.blockType = m_out.fns[allocFn].returnType;
+        outInfo.errorType = m_out.fns[allocFn].errorType;
+        outInfo.allocFnIdx = allocFn;
+        outInfo.reallocFnIdx = reallocFn;
+        outInfo.freeFnIdx = freeFn;
+        return true;
     }
 
     bool containsTempArenaImpl(TypeId tid, SemaSmallTypeSet& visited) const
@@ -9515,6 +10012,11 @@ private:
                               "add `needs " + capName + "` to the enclosing function or bind it with `with " + capName
                                   + " = ... { ... }`");
             } else {
+                if (isOuterUnsafeUserCapForAlloc(capId)) {
+                    m_diags.error("E_SEMA_ALLOC_ESCAPE", callSpan,
+                                  "cannot invoke outer mutable or heap-interacting capability '"
+                                      + m_out.caps[capId].nameStr + "' inside a 'with Alloc' block");
+                }
                 recordLambdaCapCapture(capId, callSpan);
             }
         }
@@ -10165,6 +10667,9 @@ private:
         m_curErrorType = m_out.fns[fnIdx].errorType;
         m_activeCaps.clear();
         m_capScopeDepth.clear();
+        m_allocScopeDepths.clear();
+        m_allocReturnBoundary = 0;
+        m_localAllocOriginDepth.clear();
         for (CapId cid : m_out.fns[fnIdx].needsCaps) {
             m_activeCaps.insert(cid);
         }
@@ -10509,6 +11014,9 @@ private:
         m_curErrorType = kErrorType;
         m_activeCaps = {kCapAlloc, kCapTasks, kCapThreads, kCapBlocking, kCapClock, kCapRng};
         m_capScopeDepth.clear();
+        m_allocScopeDepths.clear();
+        m_allocReturnBoundary = 0;
+        m_localAllocOriginDepth.clear();
         m_loops.clear();
         m_liveLinearTempScopes.clear();
         m_scopeBlocks.clear();
@@ -10573,8 +11081,9 @@ private:
             if (containsNonEscapingFn(result)) {
                 tailDepth = nodeClosureDepth(lastStmt);
                 if (tailDepth >= blockDepth) {
+                    const bool isAllocBlock = !m_allocScopeDepths.empty() && blockDepth == m_allocScopeDepths.back();
                     m_diags.error(
-                        "E_SEMA_VIEW_ESCAPE", m_ast.spans[lastStmt],
+                        isAllocBlock ? "E_SEMA_ALLOC_ESCAPE" : "E_SEMA_VIEW_ESCAPE", m_ast.spans[lastStmt],
                         "non-escaping closure captures a local or capability that does not outlive this block");
                     tailDepth = 0;
                 }
@@ -10693,6 +11202,12 @@ private:
                     }
                 }
             }
+            if (bindTy != kErrorType && bindTy != kNeverType
+                && (containsFnType(bindTy) || containsMutViewOfHeapAlloc(bindTy))) {
+                const size_t initAllocDepth =
+                    isStatelessOrLocalLambdaExpr(init) ? m_scopes.size() : minAllocOriginDepthOfExpr(init);
+                propagatePatternAllocOriginDepth(pat, initAllocDepth);
+            }
             const TypeId stmtTy = (initTy == kNeverType) ? kNeverType : kUnitType;
             setNode(st, stmtTy);
             return stmtTy;
@@ -10724,6 +11239,11 @@ private:
                 if (collectClosureCapturesFromExpr(init, caps)) {
                     m_localClosureCaptures[lid] = std::move(caps);
                 }
+            }
+            if (bindTy != kErrorType && bindTy != kNeverType
+                && (containsFnType(bindTy) || containsMutViewOfHeapAlloc(bindTy))) {
+                m_localAllocOriginDepth[lid] =
+                    isStatelessOrLocalLambdaExpr(init) ? m_scopes.size() : minAllocOriginDepthOfExpr(init);
             }
             setNode(st, (initTy == kNeverType) ? kNeverType : bindTy, TargetKind::Local, lid);
             return (initTy == kNeverType) ? kNeverType : kUnitType;
@@ -10777,6 +11297,14 @@ private:
                         }
                     }
                 }
+            }
+
+            if (rhsTy != kErrorType && rhsTy != kNeverType && rootLocal != 0
+                && (containsFnType(rhsTy) || containsMutViewOfHeapAlloc(rhsTy))) {
+                const size_t rhsAllocDepth =
+                    isStatelessOrLocalLambdaExpr(rhs) ? m_scopes.size() : minAllocOriginDepthOfExpr(rhs);
+                const size_t curDepth = effectiveAllocDepthOfLocal(rootLocal);
+                m_localAllocOriginDepth[rootLocal] = std::min(curDepth, rhsAllocDepth);
             }
 
             if (!isBareIdent && rootLocal != 0 && rhsMutated.contains(rootLocal)) {
@@ -10947,6 +11475,7 @@ private:
             std::vector<CapId> boundCaps;
             bool diverged = false;
             uint32_t newScratchRegion = 0;
+            bool hasAllocBind = false;
             size_t pushedPins = 0;
             for (uint32_t i = 0; i < bc; ++i) {
                 const NodeId bind = listItem(bs, i);
@@ -10958,6 +11487,44 @@ private:
                 const NodeId valNode = m_ast.a[bind];
                 if (cid == kInvalidCap) {
                     (void)checkExpr(valNode, kErrorType);
+                    continue;
+                }
+                if (cid == kCapAlloc) {
+                    const TypeId valTy = checkExpr(valNode, kErrorType);
+                    if (valTy == kNeverType) {
+                        diverged = true;
+                    }
+                    const PlaceMutInfo allocPm = inspectPlaceMutability(valNode);
+                    const uint32_t allocLid = checkMutablePlace(valNode, /*allowOuterAllocBind=*/true);
+                    if (allocPm.crossedViewSlice || allocLid == 0) {
+                        m_diags.error("E_SEMA_INVALID_PLACE", m_ast.spans[valNode],
+                                      "'with Alloc' requires a direct mutable local or field place, not a view slice "
+                                      "element");
+                    } else if (!m_allocScopeDepths.empty() && valTy != kErrorType && containsHeapAlloc(valTy)
+                               && effectiveAllocDepthOfLocal(allocLid) >= m_allocScopeDepths.back()) {
+                        m_diags.error("E_SEMA_ALLOC_ESCAPE", m_ast.spans[valNode],
+                                      "cannot bind heap-owning allocator created inside an enclosing 'with Alloc' "
+                                      "block");
+                    }
+                    checkPinnedBorrowConflict(allocLid, std::numeric_limits<uint32_t>::max(), /*isMut=*/true,
+                                              m_ast.spans[valNode]);
+                    recordMutatedLocal(allocLid, m_ast.spans[valNode], std::numeric_limits<uint32_t>::max(),
+                                       "borrowed by 'with Alloc'");
+                    recordLambdaCapture(allocLid, CaptureMode::Inout, m_ast.spans[valNode]);
+                    if (allocLid != 0) {
+                        m_activePins.push_back(ActivePin{allocLid, true, "'with Alloc'", 0});
+                        ++pushedPins;
+                    }
+                    WithAllocBindInfo bindInfo{};
+                    if (resolveWithAllocBind(valTy, m_ast.spans[valNode], bindInfo)) {
+                        const auto bindIdx = static_cast<uint32_t>(m_out.withAllocBinds.size());
+                        m_out.withAllocBinds.push_back(bindInfo);
+                        setNode(bind, valTy, TargetKind::WithAllocBind, bindIdx);
+                    } else {
+                        setNode(bind, kErrorType, TargetKind::CapHandlerLit, cid);
+                    }
+                    hasAllocBind = true;
+                    boundCaps.push_back(cid);
                     continue;
                 }
                 if (cid == kCapScratch) {
@@ -10978,7 +11545,7 @@ private:
                         diverged = true;
                     }
                     checkAssignable(kBumpArenaType, valTy, m_ast.spans[valNode], "'with Scratch' arena binding");
-                    const uint32_t arenaLid = checkMutablePlace(valNode);
+                    const uint32_t arenaLid = checkMutablePlace(valNode, /*allowOuterAllocBind=*/true);
                     checkPinnedBorrowConflict(arenaLid, std::numeric_limits<uint32_t>::max(), /*isMut=*/true,
                                               m_ast.spans[valNode]);
                     m_checkingWithScratchTarget = true;
@@ -11055,7 +11622,24 @@ private:
                 m_activeScratchRegion = newScratchRegion;
                 m_scratchRegionScopeDepth[newScratchRegion] = withBlockDepth;
             }
+            if (hasAllocBind) {
+                m_allocScopeDepths.push_back(withBlockDepth);
+                m_forbiddenCapStack.push_back(ForbiddenCapFrame{{kCapTasks, kCapThreads},
+                                                                "E_SEMA_ALLOC_CONCURRENT",
+                                                                "inside a 'with Alloc' block",
+                                                                /*forbidMutUserCaps=*/false});
+            }
             const TypeId bodyTy = checkBlock(body, isTail ? expected : kUnitType);
+            if (hasAllocBind && isTail && bodyTy != kNeverType && bodyTy != kErrorType) {
+                if (containsHeapAlloc(bodyTy)) {
+                    m_diags.error("E_SEMA_ALLOC_ESCAPE", m_ast.spans[body],
+                                  "heap-allocated value of type '" + m_out.types.format(bodyTy, m_strings)
+                                      + "' cannot escape its 'with Alloc' block");
+                } else if (containsNonEscapingFn(bodyTy) && nodeClosureDepth(body) >= withBlockDepth) {
+                    m_diags.error("E_SEMA_ALLOC_ESCAPE", m_ast.spans[body],
+                                  "closure referencing 'with Alloc' state cannot escape its 'with Alloc' block");
+                }
+            }
             if (newScratchRegion != 0 && isTail && bodyTy != kNeverType && bodyTy != kErrorType) {
                 const uint32_t bodyReg = nodeScratchRegion(body);
                 if (bodyReg == newScratchRegion || containsTempArena(bodyTy)) {
@@ -11063,6 +11647,10 @@ private:
                                   "scratch arena value of type '" + m_out.types.format(bodyTy, m_strings)
                                       + "' cannot escape its 'with Scratch' block");
                 }
+            }
+            if (hasAllocBind) {
+                m_forbiddenCapStack.pop_back();
+                m_allocScopeDepths.pop_back();
             }
             m_activeCaps = savedCaps;
             m_capScopeDepth = savedCapDepth;
@@ -11167,6 +11755,8 @@ private:
             pushScope();
             const uint32_t dataLid = addLocal(dataName, innerTy, m_ast.spans[st], /*isMut=*/true,
                                               /*isInoutParam=*/true, /*isParam=*/false);
+            m_localAllocOriginDepth[dataLid] =
+                (lockRoot != 0) ? effectiveAllocDepthOfLocal(lockRoot) : minAllocOriginDepthOfExpr(lockExpr);
             if (lockRoot != 0) {
                 m_activeWeakLocks.push_back(lockRoot);
             }
@@ -11289,6 +11879,12 @@ private:
             }
             if (hasLoop && brkValTy != kNeverType) {
                 const size_t targetDepth = m_loops[lfIdx].scopeDepth;
+                if (!m_allocScopeDepths.empty() && targetDepth < m_allocScopeDepths.back() && brkValTy != kErrorType
+                    && containsHeapAlloc(brkValTy)) {
+                    m_diags.error("E_SEMA_ALLOC_ESCAPE", m_ast.spans[m_ast.a[st] != kInvalidNode ? m_ast.a[st] : st],
+                                  "cannot break with heap-allocated value of type '"
+                                      + m_out.types.format(brkValTy, m_strings) + "' out of a 'with Alloc' block");
+                }
                 BorrowInvMap afterBreakInv;
                 const std::vector<uint8_t> afterBreak =
                     checkExitEdge(targetDepth, /*isErrorExit=*/false, m_ast.spans[st], &afterBreakInv);
@@ -11360,6 +11956,10 @@ private:
             const NodeId body = m_ast.c[st];
             const bool isInoutFor = (m_ast.flags[st] & kFlagInout) != 0;
             const bool isIndependent = (m_ast.flags[st] & kFlagIndependent) != 0;
+            if (isIndependent && !m_allocScopeDepths.empty()) {
+                m_diags.error("E_SEMA_ALLOC_CONCURRENT", m_ast.spans[st],
+                              "'independent for' is forbidden inside a 'with Alloc' block");
+            }
             TypeId elemTy = kErrorType;
             bool iterDiverged = false;
             uint32_t iterInoutGuardRoot = 0;
@@ -11487,6 +12087,7 @@ private:
                     const uint32_t lid = addLocal(m_ast.names[pat], elemTy, m_ast.spans[pat], /*isMut=*/true,
                                                   /*isInoutParam=*/true, /*isParam=*/false);
                     forBindLid = lid;
+                    m_localAllocOriginDepth[lid] = minAllocOriginDepthOfExpr(iter);
                     if (!iterBorrowOrigins.empty()) {
                         m_localBorrowOrigins[lid] = iterBorrowOrigins;
                     }
@@ -11784,7 +12385,7 @@ private:
         return PlaceMutInfo{};
     }
 
-    uint32_t checkMutablePlace(NodeId place)
+    uint32_t checkMutablePlace(NodeId place, bool allowOuterAllocBind = false)
     {
         const PlaceMutInfo info = inspectPlaceMutability(place);
         if (!info.isPlace) {
@@ -11800,6 +12401,17 @@ private:
                               "cannot mutate immutable binding '"
                                   + std::string(m_strings.view(m_out.locals[info.rootLocal].name)) + "'",
                               "declare the variable with `var` or pass the parameter as `inout`");
+            }
+        }
+        if (!allowOuterAllocBind && !m_allocScopeDepths.empty() && place < m_out.nodeTypes.size()) {
+            const TypeId placeTy = m_out.nodeTypes[place];
+            if (placeTy != kErrorType && containsHeapAlloc(placeTy)) {
+                const size_t destDepth = minAllocOriginDepthOfPlace(place, info.rootLocal, info.crossedViewSlice);
+                if (destDepth < m_allocScopeDepths.back()) {
+                    m_diags.error("E_SEMA_ALLOC_ESCAPE", m_ast.spans[place],
+                                  "cannot mutate outer heap-allocated value of type '"
+                                      + m_out.types.format(placeTy, m_strings) + "' inside a 'with Alloc' block");
+                }
             }
         }
         return info.rootLocal;
@@ -11843,6 +12455,15 @@ private:
                                   "declare the parameter as `move "
                                       + std::string(m_strings.view(m_out.locals[lid].name)) + ": ...`");
                 } else {
+                    if (!m_allocScopeDepths.empty() && containsHeapAlloc(ty)) {
+                        const size_t srcDepth = effectiveAllocDepthOfLocal(lid);
+                        if (srcDepth < m_allocScopeDepths.back()) {
+                            m_diags.error("E_SEMA_ALLOC_ESCAPE", m_ast.spans[expr],
+                                          "cannot move outer heap-allocated value '"
+                                              + std::string(m_strings.view(m_out.locals[lid].name))
+                                              + "' into a 'with Alloc' block");
+                        }
+                    }
                     checkPinnedBorrowConflict(lid, std::numeric_limits<uint32_t>::max(), /*isMut=*/true,
                                               m_ast.spans[expr]);
                     setLocalMoved(lid, true);
@@ -12452,6 +13073,12 @@ private:
                 return okTy;
             }
             const TypeId calleeErrTy = fit->second;
+            if (m_allocScopeDepths.size() > m_allocReturnBoundary && calleeErrTy != kErrorType
+                && containsHeapAlloc(calleeErrTy)) {
+                m_diags.error("E_SEMA_ALLOC_ESCAPE", m_ast.spans[id],
+                              "cannot propagate heap-allocated error of type '"
+                                  + m_out.types.format(calleeErrTy, m_strings) + "' out of a 'with Alloc' block");
+            }
             if (!m_lambdaStack.empty() && m_lambdaStack.back().inferFails) {
                 appendFlattenedErrorType(calleeErrTy, m_lambdaStack.back().inferredFailTypes);
                 appendFlattenedErrorType(calleeErrTy, m_curFailTypes);
@@ -13497,6 +14124,10 @@ private:
         }
 
         const bool hasPar = (lf & kFlagPar) != 0;
+        if (hasPar && !m_allocScopeDepths.empty()) {
+            m_diags.error("E_SEMA_ALLOC_CONCURRENT", m_ast.spans[id],
+                          "'par' closures are forbidden inside a 'with Alloc' block");
+        }
         ClosureKind kind = ClosureKind::Fn;
         bool kindIsInferred = false;
         if (hasExpFn && !inferKindHint) {
@@ -13621,6 +14252,7 @@ private:
         const size_t savedDeferLoopFloor = m_deferLoopFloor;
         const bool savedInContract = m_inContract;
         const size_t savedFnScopeFloor = m_fnScopeFloor;
+        const size_t savedAllocReturnBoundary = m_allocReturnBoundary;
         const std::unordered_set<CapId> savedActiveCaps = m_activeCaps;
         const std::vector<uint8_t> savedMoved = m_moved;
         const size_t outerLocalLimit = m_out.locals.size();
@@ -13637,6 +14269,7 @@ private:
         m_deferLoopFloor = 0;
         m_inContract = false;
         m_fnScopeFloor = m_scopes.size();
+        m_allocReturnBoundary = m_allocScopeDepths.size();
         for (CapId cid : lamNeedsCaps) {
             (void)checkForbiddenCap(cid, m_ast.spans[id], "closure");
             m_activeCaps.insert(cid);
@@ -13736,6 +14369,7 @@ private:
         m_deferLoopFloor = savedDeferLoopFloor;
         m_inContract = savedInContract;
         m_fnScopeFloor = savedFnScopeFloor;
+        m_allocReturnBoundary = savedAllocReturnBoundary;
         m_activeCaps = savedActiveCaps;
         restoreMovedPrefix(savedMoved);
 
@@ -13885,12 +14519,19 @@ private:
             if (cap.mode != CaptureMode::Move && hasLocalScopeDepth(cap.localId)) {
                 maxCapDepth = std::max(maxCapDepth, localScopeDepthOf(cap.localId));
             }
+            if (!m_allocScopeDepths.empty() && cap.localId < m_out.locals.size()
+                && containsHeapAlloc(m_out.locals[cap.localId].type)) {
+                maxCapDepth = std::max(maxCapDepth, m_allocScopeDepths.back());
+            }
             if (const size_t capDepth = localClosureCapDepthOf(cap.localId); capDepth != 0) {
                 maxCapDepth = std::max(maxCapDepth, capDepth);
             }
             if (const uint32_t sreg = localScratchRegionOf(cap.localId); sreg != 0) {
                 lamScratchRegion = deeperScratchRegion(lamScratchRegion, sreg);
             }
+        }
+        if (!m_allocScopeDepths.empty() && finalRetTy != kErrorType && containsHeapAlloc(finalRetTy)) {
+            maxCapDepth = std::max(maxCapDepth, m_allocScopeDepths.back());
         }
         for (CapId cid : frame.capturedCapOrder) {
             if (const auto dit = m_capScopeDepth.find(cid); dit != m_capScopeDepth.end()) {
@@ -15727,6 +16368,8 @@ private:
         const bool calleeNeedsScratch = std::find(needsCaps.begin(), needsCaps.end(), kCapScratch) != needsCaps.end();
         for (uint32_t i = 0; i < n && i < params.size(); ++i) {
             const NodeId argNode = listItem(argStart, i);
+            const NodeId argExpr = m_ast.a[argNode];
+            checkWithAllocCallArg(argExpr, argTypes[i], params[i].type);
             if (params[i].mode == ParamMode::Inout) {
                 checkInoutAssignable(params[i].type, argTypes[i], m_ast.spans[argNode],
                                      "argument '" + std::string(m_strings.view(params[i].name)) + "'");
@@ -16080,6 +16723,10 @@ private:
 
     TypeId checkScopeSpawnCall(NodeId id, uint32_t s, uint32_t c)
     {
+        if (!m_allocScopeDepths.empty()) {
+            m_diags.error("E_SEMA_ALLOC_CONCURRENT", m_ast.spans[id],
+                          "'Scope.spawn' is forbidden inside a 'with Alloc' block");
+        }
         m_out.usesConcurrency = true;
         if (c != 2) {
             m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[id],
@@ -16788,6 +17435,7 @@ private:
             diverged = true;
         } else if (lamTy != kErrorType) {
             if (m_out.types.kindOf(lamTy) == TypeKind::FnType) {
+                checkWithAllocClosureUse(lamExpr, lamTy);
                 const auto& actFti = m_out.types.fnTypeInfo(lamTy);
                 const bool sigOk = canCoerceClosureKind(actFti.kind, expFti.kind)
                     && actFti.paramTypes == expFti.paramTypes
@@ -19852,8 +20500,12 @@ private:
                         m_diags.error("E_SEMA_KERNEL_UNSUPPORTED_CALL", m_ast.spans[id],
                                       "'Sys." + std::string(mname) + "' is not allowed inside @kernel");
                     }
-                    (void)checkSysIntrinsicAccess(m_curMod, m_ast.spans[id], "'Sys." + std::string(mname) + "'");
-                    m_out.usesSyscall = true;
+                    const bool isPtrIntrinsic = (mname == "slice_ptr" || mname == "mut_slice_ptr");
+                    (void)checkSysIntrinsicAccess(m_curMod, m_ast.spans[id], "'Sys." + std::string(mname) + "'",
+                                                  /*allowStdMemPointer=*/isPtrIntrinsic);
+                    if (!isPtrIntrinsic && mname != "cstr_ptr") {
+                        m_out.usesSyscall = true;
+                    }
                     const bool allowFirstInout = (mname == "raw_copy_from" || mname == "os_entropy");
                     for (uint32_t i = 0; i < c; ++i) {
                         const NodeId arg = listItem(s, i);
@@ -20553,6 +21205,7 @@ private:
                 const FnTypeInfo fti = m_out.types.fnTypeInfo(calleeTy);
                 std::unordered_set<uint32_t> initMutRoots = std::move(calleeTracker.mutLocals);
                 std::unordered_set<uint32_t> initReadRoots = std::move(calleeTracker.locals);
+                checkWithAllocClosureUse(callee, calleeTy);
                 if (fti.kind == ClosureKind::FnMut) {
                     const PlaceMutInfo pm = inspectPlaceMutability(callee);
                     if (pm.isPlace) {
@@ -20827,6 +21480,7 @@ private:
                     readRoots.insert(other);
                 }
                 checkInoutAssignable(param.type, at, m_ast.spans[argExpr], "call argument");
+                checkWithAllocCallArg(argExpr, at, param.type);
             } else {
                 if (argInout) {
                     m_diags.error("E_SEMA_INOUT_UNEXPECTED", m_ast.spans[argNode],
@@ -20860,6 +21514,7 @@ private:
                     readRoots.insert(usedLid);
                 }
                 checkAssignable(param.type, at, m_ast.spans[argExpr], "call argument");
+                checkWithAllocCallArg(argExpr, at, param.type);
                 const bool isInMode = (param.mode == ParamMode::In || param.mode == ParamMode::InBorrow);
                 if (isInMode && at != kNeverType && at != kErrorType && m_out.types.isLinear(param.type)) {
                     if (m_ast.kinds[argExpr] == NodeKind::MoveExpr || !inspectPlaceMutability(argExpr).isPlace) {

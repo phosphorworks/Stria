@@ -8,9 +8,7 @@ import std/traits as traits
 @extern("C")
 fn strlen(s: CStr) -> usize needs Ffi
 
-const MAX_USIZE: usize = 0xFFFF_FFFF_FFFF_FFFFusize
-const FIXED_BASE_ADDR: usize = 0x1000_0000usize
-const TEST_BASE_ADDR: usize = 0x2000_0000usize
+const MAX_USIZE: usize = ~0usize
 const DEFAULT_TEST_CAP: usize = 65536usize
 const DEFAULT_TEST_RECORDS: usize = 1024usize
 const RECORD_UNUSED: u8 = 0u8
@@ -324,6 +322,13 @@ pub struct FixedBufferAllocator {
     stats: AllocStats,
 }
 
+fn buf_base_addr(in buf: Vec[u8]) -> usize {
+    if Vec.len(buf) == 0usize {
+        return 0usize
+    }
+    usize.trunc(u64.trunc(Sys.slice_ptr(Vec.as_slice(buf))))
+}
+
 fn fixed_validate_block(in a: FixedBufferAllocator, block: AllocBlock) -> usize fails AllocError {
     if block.size == 0usize {
         fail AllocError.InvalidSize
@@ -331,10 +336,11 @@ fn fixed_validate_block(in a: FixedBufferAllocator, block: AllocBlock) -> usize 
     if !is_power_of_two(block.align) {
         fail AllocError.InvalidAlign
     }
-    if (block.ptr < FIXED_BASE_ADDR) or ((block.ptr & (block.align - 1usize)) != 0usize) {
+    let base = buf_base_addr(in a.buf)
+    if (base == 0usize) or (block.ptr < base) or ((block.ptr & (block.align - 1usize)) != 0usize) {
         fail AllocError.InvalidPointer
     }
-    let off = block.ptr - FIXED_BASE_ADDR
+    let off = block.ptr - base
     if (off > a.offset) or (block.size > (a.offset - off)) {
         fail AllocError.InvalidPointer
     }
@@ -431,17 +437,19 @@ impl Allocator for FixedBufferAllocator {
             self.stats.failed_allocs = self.stats.failed_allocs + 1usize
             fail AllocError.InvalidAlign
         }
-        if align > FIXED_BASE_ADDR {
+        let base = buf_base_addr(in self.buf)
+        if (base == 0usize) or (self.offset > (MAX_USIZE - base)) {
             self.stats.failed_allocs = self.stats.failed_allocs + 1usize
             fail AllocError.OutOfMemory
         }
-        let aligned_off = match checked_align_up(self.offset, align) {
+        let aligned_addr = match checked_align_up(base + self.offset, align) {
             .Some(v) => v,
             .None => {
                 self.stats.failed_allocs = self.stats.failed_allocs + 1usize
                 fail AllocError.OutOfMemory
             }
         }
+        let aligned_off = aligned_addr - base
         if (aligned_off > self.buf_cap) or (size > (self.buf_cap - aligned_off)) {
             self.stats.failed_allocs = self.stats.failed_allocs + 1usize
             fail AllocError.OutOfMemory
@@ -453,7 +461,7 @@ impl Allocator for FixedBufferAllocator {
         self.last_prev_offset = prev
         self.has_last = true
         record_stats_alloc(inout self.stats, size)
-        AllocBlock.{ ptr: FIXED_BASE_ADDR + aligned_off, size: size, align: align }
+        AllocBlock.{ ptr: aligned_addr, size: size, align: align }
     }
 
     pub fn realloc(
@@ -471,10 +479,7 @@ impl Allocator for FixedBufferAllocator {
             fail AllocError.InvalidAlign
         }
         let old_off = fixed_validate_block(in self, block)?
-        if new_align > FIXED_BASE_ADDR {
-            self.stats.failed_allocs = self.stats.failed_allocs + 1usize
-            fail AllocError.OutOfMemory
-        }
+        let base = buf_base_addr(in self.buf)
         let is_last = self.has_last and (old_off == self.last_start) and ((old_off + block.size) == self.last_end)
         if is_last {
             if (block.ptr & (new_align - 1usize)) == 0usize {
@@ -487,13 +492,18 @@ impl Allocator for FixedBufferAllocator {
                 record_stats_realloc(inout self.stats, block.size, new_size)
                 return AllocBlock.{ ptr: block.ptr, size: new_size, align: new_align }
             }
-            let reloc_off = match checked_align_up(self.last_prev_offset, new_align) {
+            if self.last_prev_offset > (MAX_USIZE - base) {
+                self.stats.failed_allocs = self.stats.failed_allocs + 1usize
+                fail AllocError.OutOfMemory
+            }
+            let reloc_addr = match checked_align_up(base + self.last_prev_offset, new_align) {
                 .Some(v) => v,
                 .None => {
                     self.stats.failed_allocs = self.stats.failed_allocs + 1usize
                     fail AllocError.OutOfMemory
                 }
             }
+            let reloc_off = reloc_addr - base
             if (reloc_off > self.buf_cap) or (new_size > (self.buf_cap - reloc_off)) {
                 self.stats.failed_allocs = self.stats.failed_allocs + 1usize
                 fail AllocError.OutOfMemory
@@ -504,19 +514,24 @@ impl Allocator for FixedBufferAllocator {
             self.last_start = reloc_off
             self.last_end = reloc_off + new_size
             record_stats_realloc(inout self.stats, block.size, new_size)
-            return AllocBlock.{ ptr: FIXED_BASE_ADDR + reloc_off, size: new_size, align: new_align }
+            return AllocBlock.{ ptr: reloc_addr, size: new_size, align: new_align }
         }
         if (new_size <= block.size) and ((block.ptr & (new_align - 1usize)) == 0usize) {
             record_stats_realloc(inout self.stats, block.size, new_size)
             return AllocBlock.{ ptr: block.ptr, size: new_size, align: new_align }
         }
-        let new_off = match checked_align_up(self.offset, new_align) {
+        if self.offset > (MAX_USIZE - base) {
+            self.stats.failed_allocs = self.stats.failed_allocs + 1usize
+            fail AllocError.OutOfMemory
+        }
+        let new_addr = match checked_align_up(base + self.offset, new_align) {
             .Some(v) => v,
             .None => {
                 self.stats.failed_allocs = self.stats.failed_allocs + 1usize
                 fail AllocError.OutOfMemory
             }
         }
+        let new_off = new_addr - base
         if (new_off > self.buf_cap) or (new_size > (self.buf_cap - new_off)) {
             self.stats.failed_allocs = self.stats.failed_allocs + 1usize
             fail AllocError.OutOfMemory
@@ -530,7 +545,7 @@ impl Allocator for FixedBufferAllocator {
         self.last_prev_offset = prev
         self.has_last = true
         record_stats_realloc(inout self.stats, block.size, new_size)
-        AllocBlock.{ ptr: FIXED_BASE_ADDR + new_off, size: new_size, align: new_align }
+        AllocBlock.{ ptr: new_addr, size: new_size, align: new_align }
     }
 
     pub fn free(inout self: Self, block: AllocBlock) fails AllocError {
@@ -657,37 +672,53 @@ fn testing_range_free(in a: TestingAllocator, cand: usize, size: usize) -> bool 
 }
 
 fn testing_find_space(inout a: TestingAllocator, size: usize, align: usize) -> Option[usize] {
-    match checked_align_up(a.bump_offset, align) {
-        .Some(off) => {
-            if testing_range_free(in a, off, size) {
-                if (off + size) > a.bump_offset {
-                    a.bump_offset = off + size
+    let base = buf_base_addr(in a.buf)
+    if base == 0usize {
+        return Option.[usize].None
+    }
+    if a.bump_offset <= (MAX_USIZE - base) {
+        match checked_align_up(base + a.bump_offset, align) {
+            .Some(addr) => {
+                let off = addr - base
+                if testing_range_free(in a, off, size) {
+                    if (off + size) > a.bump_offset {
+                        a.bump_offset = off + size
+                    }
+                    return Option.[usize].Some(off)
                 }
-                return Option.[usize].Some(off)
+            }
+            .None => {},
+        }
+    }
+    match checked_align_up(base, align) {
+        .Some(addr0) => {
+            let off0 = addr0 - base
+            if testing_range_free(in a, off0, size) {
+                if (off0 + size) > a.bump_offset {
+                    a.bump_offset = off0 + size
+                }
+                return Option.[usize].Some(off0)
             }
         }
         .None => {},
-    }
-    if testing_range_free(in a, 0usize, size) {
-        if size > a.bump_offset {
-            a.bump_offset = size
-        }
-        return Option.[usize].Some(0usize)
     }
     for i in 0usize..a.record_used {
         let rec = a.records[i]
         if rec.state == RECORD_LIVE {
             let after = rec.offset + rec.size
-            match checked_align_up(after, align) {
-                .Some(cand) => {
-                    if testing_range_free(in a, cand, size) {
-                        if (cand + size) > a.bump_offset {
-                            a.bump_offset = cand + size
+            if after <= (MAX_USIZE - base) {
+                match checked_align_up(base + after, align) {
+                    .Some(cand_addr) => {
+                        let cand = cand_addr - base
+                        if testing_range_free(in a, cand, size) {
+                            if (cand + size) > a.bump_offset {
+                                a.bump_offset = cand + size
+                            }
+                            return Option.[usize].Some(cand)
                         }
-                        return Option.[usize].Some(cand)
                     }
+                    .None => {},
                 }
-                .None => {},
             }
         }
     }
@@ -893,14 +924,11 @@ impl Allocator for TestingAllocator {
             self.stats.failed_allocs = self.stats.failed_allocs + 1usize
             fail AllocError.OutOfMemory
         }
-        if align > TEST_BASE_ADDR {
-            self.stats.failed_allocs = self.stats.failed_allocs + 1usize
-            fail AllocError.OutOfMemory
-        }
         if self.stats.live_allocs >= self.record_cap {
             self.stats.failed_allocs = self.stats.failed_allocs + 1usize
             fail AllocError.OutOfMemory
         }
+        let base = buf_base_addr(in self.buf)
         let off = match testing_find_space(inout self, size, align) {
             .Some(o) => o,
             .None => {
@@ -908,7 +936,7 @@ impl Allocator for TestingAllocator {
                 fail AllocError.OutOfMemory
             }
         }
-        let ptr = TEST_BASE_ADDR + off
+        let ptr = base + off
         testing_clear_freed_ptr(inout self, ptr)
         let rec_idx = match testing_acquire_record_slot(inout self) {
             .Some(i) => i,
@@ -947,10 +975,7 @@ impl Allocator for TestingAllocator {
             self.stats.failed_allocs = self.stats.failed_allocs + 1usize
             fail AllocError.OutOfMemory
         }
-        if new_align > TEST_BASE_ADDR {
-            self.stats.failed_allocs = self.stats.failed_allocs + 1usize
-            fail AllocError.OutOfMemory
-        }
+        let base = buf_base_addr(in self.buf)
         let old_off = self.records[old_idx].offset
         let new_off = match testing_find_space(inout self, new_size, new_align) {
             .Some(o) => o,
@@ -972,7 +997,7 @@ impl Allocator for TestingAllocator {
         copy_buf_overlap(inout self.buf, new_off, old_off, copy_len)
         testing_poison_range(inout self, old_off, block.size)
 
-        let new_ptr = TEST_BASE_ADDR + new_off
+        let new_ptr = base + new_off
         testing_clear_freed_ptr(inout self, new_ptr)
         match testing_acquire_record_slot(inout self) {
             .Some(new_idx) => {
@@ -1094,10 +1119,10 @@ test "alignment helpers" {
     assert(align_up(64usize, 16usize) == 64usize)
     assert(align_up(65usize, 16usize) == 80usize)
 
-    // checked_align_up edge cases: 0, non-power-of-two, 1 << 63, and near MAX_USIZE.
+    // checked_align_up edge cases: 0, non-power-of-two, highest power of two, and near MAX_USIZE.
     match checked_align_up(16usize, 0usize) { .Some(_) => assert(false), .None => {} }
     match checked_align_up(16usize, 3usize) { .Some(_) => assert(false), .None => {} }
-    let hi_align = 1usize << 63usize
+    let hi_align = (MAX_USIZE >> 1usize) + 1usize
     match checked_align_up(0usize, hi_align) { .Some(v) => assert(v == 0usize), .None => assert(false) }
     match checked_align_up(1usize, hi_align) { .Some(v) => assert(v == hi_align), .None => assert(false) }
     match checked_align_up(hi_align + 1usize, hi_align) { .Some(_) => assert(false), .None => {} }
@@ -1244,16 +1269,16 @@ test "fixed buffer allocator alignment lifo reuse oom and reset" {
 
     // Caller-provided backing buffer via from_vec / into_vec.
     var backing = Vec.[u8].new()
-    Vec.resize(inout backing, 64usize, 0u8)
+    Vec.resize(inout backing, 128usize, 0u8)
     var fba2 = FixedBufferAllocator.from_vec(move backing)
-    assert(FixedBufferAllocator.capacity(in fba2) == 64usize)
-    let blk = FixedBufferAllocator.alloc(inout fba2, 64usize, 64usize) catch |_| {
+    assert(FixedBufferAllocator.capacity(in fba2) == 128usize)
+    let blk = FixedBufferAllocator.alloc(inout fba2, 64usize, 16usize) catch |_| {
         assert(false)
         AllocBlock.empty()
     }
-    assert((blk.ptr & 63usize) == 0usize)
+    assert((blk.ptr & 15usize) == 0usize)
     let returned_buf = FixedBufferAllocator.into_vec(move fba2)
-    assert(Vec.len(returned_buf) == 64usize)
+    assert(Vec.len(returned_buf) == 128usize)
 
     // LIFO realloc with new_align > old_align relocates from last_prev_offset and preserves bytes.
     FixedBufferAllocator.reset(inout fba)
@@ -1282,9 +1307,10 @@ test "fixed buffer allocator alignment lifo reuse oom and reset" {
     })
     assert(eq_bytes(Slice.sub(Slice.as_view(abuf.data), 0usize, 12usize), "align-reloc!"))
 
-    // Alignment larger than FIXED_BASE_ADDR fails cleanly with OutOfMemory.
+    // Alignment larger than backing buffer capacity fails cleanly with OutOfMemory.
     var saw_huge_align = false
-    let _ = (FixedBufferAllocator.alloc(inout fba, 8usize, 1usize << 30usize) catch |e| {
+    let huge_align = (MAX_USIZE >> 2usize) + 1usize
+    let _ = (FixedBufferAllocator.alloc(inout fba, 8usize, huge_align) catch |e| {
         assert(e == AllocError.OutOfMemory)
         saw_huge_align = true
         AllocBlock.empty()

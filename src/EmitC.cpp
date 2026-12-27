@@ -205,6 +205,7 @@ public:
         emitConsts();
         emitKernelSpirvData();
         emitFnPrototypes();
+        emitWithAllocTrampolines();
         emitConcurrencyHelpers();
         emitFnBodies();
         emitLambdaBodies();
@@ -266,6 +267,7 @@ private:
         std::string scopeFinishVar;
         std::string arenaRestorePtr;
         std::string arenaRestoreMark;
+        std::string allocRestoreVar;
         std::unordered_map<CapId, std::string> capVarNames;
 
         static CleanupItem makeDefer(NodeId expr, std::unordered_map<CapId, std::string> caps)
@@ -332,6 +334,12 @@ private:
             item.arenaRestoreMark = std::move(markVar);
             return item;
         }
+        static CleanupItem makeAllocRestore(std::string savedHookVar)
+        {
+            CleanupItem item;
+            item.allocRestoreVar = std::move(savedHookVar);
+            return item;
+        }
     };
 
     struct LoopTarget
@@ -364,6 +372,7 @@ private:
     TypeId m_curErrorType = kErrorType;
     std::string m_curFnName;
     size_t m_cleanupFloor = 0;
+    size_t m_envDropFloor = 0;
     RvsdgModule m_rvsdg;
     std::vector<uint32_t> m_kernelSpirvWordCounts;
     bool m_inKernel = false;
@@ -828,6 +837,9 @@ private:
               << "#include <stdint.h>\n"
               << "#include <stdio.h>\n"
               << "#include <stdlib.h>\n"
+              << "#ifdef _WIN32\n"
+              << "#include <malloc.h>\n"
+              << "#endif\n"
               << "#include <string.h>\n"
               << "#include <time.h>\n";
         if (m_opts.testRunner) {
@@ -1363,13 +1375,99 @@ private:
               << "    if (STRIA_UNLIKELY(__builtin_mul_overflow(a, b, &r))) { stria_trap(\"out of memory\"); }\n"
               << "    return r;\n"
               << "}\n\n"
+              << "typedef struct stria_alloc_hook {\n"
+              << "    void* ctx;\n"
+              << "    void* (*alloc_fn)(void* ctx, size_t size, size_t align);\n"
+              << "    void* (*realloc_fn)(void* ctx, void* ptr, size_t old_size, size_t new_size, size_t align);\n"
+              << "    void (*free_fn)(void* ctx, void* ptr, size_t size, size_t align);\n"
+              << "} stria_alloc_hook;\n"
+              << "STRIA_MAYBE_UNUSED static _Thread_local stria_alloc_hook stria_tls_alloc_hook = { NULL, NULL, NULL, "
+                 "NULL };\n\n"
+              << "STRIA_MAYBE_UNUSED static inline void* stria_aligned_alloc_default(size_t bytes, size_t align) {\n"
+              << "    if (align < 64u) align = 64u;\n"
+              << "    size_t mask = align - 1u;\n"
+              << "    if (STRIA_UNLIKELY(bytes > SIZE_MAX - mask)) { stria_trap(\"out of memory\"); }\n"
+              << "    size_t sz = (bytes == 0u) ? align : ((bytes + mask) & ~mask);\n"
+              << "#ifdef _WIN32\n"
+              << "    void* p = _aligned_malloc(sz, align);\n"
+              << "#else\n"
+              << "    void* p = aligned_alloc(align, sz);\n"
+              << "#endif\n"
+              << "    if (STRIA_UNLIKELY(!p)) { stria_trap(\"out of memory\"); }\n"
+              << "    return p;\n"
+              << "}\n"
+              << "STRIA_MAYBE_UNUSED static inline void* stria_alloc(size_t size, size_t align) {\n"
+              << "    if (size == 0u) return NULL;\n"
+              << "    if (align == 0u) align = 1u;\n"
+              << "    if (STRIA_UNLIKELY(stria_tls_alloc_hook.alloc_fn != NULL)) {\n"
+              << "        void* p = stria_tls_alloc_hook.alloc_fn(stria_tls_alloc_hook.ctx, size, align);\n"
+              << "        if (STRIA_UNLIKELY(!p)) { stria_trap(\"out of memory\"); }\n"
+              << "        return p;\n"
+              << "    }\n"
+              << "    if (align > _Alignof(max_align_t)) {\n"
+              << "        return stria_aligned_alloc_default(size, align);\n"
+              << "    }\n"
+              << "    void* p = malloc(size);\n"
+              << "    if (STRIA_UNLIKELY(!p)) { stria_trap(\"out of memory\"); }\n"
+              << "    return p;\n"
+              << "}\n"
+              << "STRIA_MAYBE_UNUSED static inline void stria_free(void* ptr, size_t size, size_t align) {\n"
+              << "    if (!ptr) return;\n"
+              << "    if (align == 0u) align = 1u;\n"
+              << "    if (STRIA_UNLIKELY(stria_tls_alloc_hook.free_fn != NULL)) {\n"
+              << "        stria_tls_alloc_hook.free_fn(stria_tls_alloc_hook.ctx, ptr, size, align);\n"
+              << "        return;\n"
+              << "    }\n"
+              << "    (void)size;\n"
+              << "#ifdef _WIN32\n"
+              << "    if (align > _Alignof(max_align_t)) {\n"
+              << "        _aligned_free(ptr);\n"
+              << "        return;\n"
+              << "    }\n"
+              << "#endif\n"
+              << "    free(ptr);\n"
+              << "}\n"
+              << "STRIA_MAYBE_UNUSED static inline void* stria_realloc(void* ptr, size_t old_size, size_t new_size, "
+                 "size_t align) {\n"
+              << "    if (!ptr) return stria_alloc(new_size, align);\n"
+              << "    if (new_size == 0u) {\n"
+              << "        stria_free(ptr, old_size, align);\n"
+              << "        return NULL;\n"
+              << "    }\n"
+              << "    if (align == 0u) align = 1u;\n"
+              << "    if (STRIA_UNLIKELY(stria_tls_alloc_hook.realloc_fn != NULL)) {\n"
+              << "        void* np = stria_tls_alloc_hook.realloc_fn(stria_tls_alloc_hook.ctx, ptr, old_size, "
+                 "new_size, align);\n"
+              << "        if (STRIA_UNLIKELY(!np)) { stria_trap(\"out of memory\"); }\n"
+              << "        return np;\n"
+              << "    }\n"
+              << "    if (align > _Alignof(max_align_t)) {\n"
+              << "        void* np = stria_aligned_alloc_default(new_size, align);\n"
+              << "        size_t copy_n = (old_size < new_size) ? old_size : new_size;\n"
+              << "        if (copy_n > 0u) { memcpy(np, ptr, copy_n); }\n"
+              << "#ifdef _WIN32\n"
+              << "        _aligned_free(ptr);\n"
+              << "#else\n"
+              << "        free(ptr);\n"
+              << "#endif\n"
+              << "        return np;\n"
+              << "    }\n"
+              << "    (void)old_size;\n"
+              << "    void* np = realloc(ptr, new_size);\n"
+              << "    if (STRIA_UNLIKELY(!np)) { stria_trap(\"out of memory\"); }\n"
+              << "    return np;\n"
+              << "}\n"
               << "STRIA_MAYBE_UNUSED static inline void* stria_aligned_alloc64(size_t bytes) {\n"
               << "    if (STRIA_UNLIKELY(bytes > SIZE_MAX - 63u)) { stria_trap(\"out of memory\"); }\n"
-              << "    size_t sz = (bytes == 0) ? 64u : ((bytes + 63u) & ~(size_t)63u);\n"
-              << "    void* p = aligned_alloc(64u, sz);\n"
-              << "    if (STRIA_UNLIKELY(!p)) { stria_trap(\"out of memory\"); }\n"
+              << "    size_t sz = (bytes == 0u) ? 64u : ((bytes + 63u) & ~(size_t)63u);\n"
+              << "    void* p = stria_alloc(sz, 64u);\n"
               << "    memset(p, 0, sz);\n"
               << "    return p;\n"
+              << "}\n"
+              << "STRIA_MAYBE_UNUSED static inline void stria_aligned_free64(void* ptr, size_t orig_bytes) {\n"
+              << "    if (!ptr) return;\n"
+              << "    size_t sz = (orig_bytes == 0u) ? 64u : ((orig_bytes + 63u) & ~(size_t)63u);\n"
+              << "    stria_free(ptr, sz, 64u);\n"
               << "}\n\n"
               << "STRIA_MAYBE_UNUSED static inline bool stria_str_eq(stria_str a, stria_str b) {\n"
               << "    return a.len == b.len && (a.len == 0 || memcmp(a.data, b.data, a.len) == 0);\n"
@@ -1382,8 +1480,7 @@ private:
               << "}\n"
               << "STRIA_MAYBE_UNUSED static inline stria_string stria_string_with_capacity(size_t cap) {\n"
               << "    if (cap == 0u) return (stria_string){ NULL, 0u, 0u };\n"
-              << "    uint8_t* p = (uint8_t*)malloc(cap);\n"
-              << "    if (STRIA_UNLIKELY(!p)) { stria_trap(\"out of memory\"); }\n"
+              << "    uint8_t* p = (uint8_t*)stria_alloc(cap, 1u);\n"
               << "    return (stria_string){ p, 0u, cap };\n"
               << "}\n"
               << "STRIA_MAYBE_UNUSED static inline void stria_string_reserve(stria_string* s, size_t extra) {\n"
@@ -1395,8 +1492,7 @@ private:
               << "        if (next_cap > SIZE_MAX / 2u) { next_cap = need; break; }\n"
               << "        next_cap *= 2u;\n"
               << "    }\n"
-              << "    uint8_t* np = (uint8_t*)realloc(s->data, next_cap);\n"
-              << "    if (STRIA_UNLIKELY(!np)) { stria_trap(\"out of memory\"); }\n"
+              << "    uint8_t* np = (uint8_t*)stria_realloc(s->data, s->cap, next_cap, 1u);\n"
               << "    s->data = np;\n"
               << "    s->cap = next_cap;\n"
               << "}\n"
@@ -1420,7 +1516,7 @@ private:
               << "}\n"
               << "STRIA_MAYBE_UNUSED static inline void stria_string_drop(stria_string* s) {\n"
               << "    if (!s) return;\n"
-              << "    free(s->data); s->data = NULL; s->len = 0u; s->cap = 0u;\n"
+              << "    stria_free(s->data, s->cap, 1u); s->data = NULL; s->len = 0u; s->cap = 0u;\n"
               << "}\n"
               << "STRIA_MAYBE_UNUSED static inline stria_string stria_string_with_capacity_stack(size_t cap, "
                  "uint8_t* sbuf, size_t scap) {\n"
@@ -1439,12 +1535,10 @@ private:
               << "    }\n"
               << "    uint8_t* np = NULL;\n"
               << "    if (s->data == sbuf) {\n"
-              << "        np = (uint8_t*)malloc(next_cap);\n"
-              << "        if (STRIA_UNLIKELY(!np)) { stria_trap(\"out of memory\"); }\n"
+              << "        np = (uint8_t*)stria_alloc(next_cap, 1u);\n"
               << "        if (s->len > 0u) { memcpy(np, sbuf, s->len); }\n"
               << "    } else {\n"
-              << "        np = (uint8_t*)realloc(s->data, next_cap);\n"
-              << "        if (STRIA_UNLIKELY(!np)) { stria_trap(\"out of memory\"); }\n"
+              << "        np = (uint8_t*)stria_realloc(s->data, s->cap, next_cap, 1u);\n"
               << "    }\n"
               << "    s->data = np;\n"
               << "    s->cap = next_cap;\n"
@@ -1466,7 +1560,7 @@ private:
               << "}\n"
               << "STRIA_MAYBE_UNUSED static inline void stria_string_drop_stack(stria_string* s, uint8_t* sbuf) {\n"
               << "    if (!s) return;\n"
-              << "    if (s->data != sbuf) { free(s->data); }\n"
+              << "    if (s->data != sbuf) { stria_free(s->data, s->cap, 1u); }\n"
               << "    s->data = NULL; s->len = 0u; s->cap = 0u;\n"
               << "}\n\n"
               << "STRIA_MAYBE_UNUSED static inline stria_bump_arena stria_bump_arena_new(size_t cap) {\n"
@@ -1476,7 +1570,7 @@ private:
               << "}\n"
               << "STRIA_MAYBE_UNUSED static inline void stria_bump_arena_drop(stria_bump_arena* a) {\n"
               << "    if (!a) return;\n"
-              << "    free(a->data); a->data = NULL; a->len = 0u; a->cap = 0u;\n"
+              << "    stria_aligned_free64(a->data, a->cap); a->data = NULL; a->len = 0u; a->cap = 0u;\n"
               << "}\n"
               << "STRIA_MAYBE_UNUSED static inline void* stria_arena_alloc(stria_bump_arena* a, size_t size, size_t "
                  "align) {\n"
@@ -2623,14 +2717,16 @@ private:
                   << "    " << ct << "_inner* inner;\n"
                   << "};\n"
                   << "STRIA_MAYBE_UNUSED static inline " << ct << " " << ct << "_new(" << ci << " val) {\n"
-                  << "    " << ct << "_inner* in = (" << ct << "_inner*)calloc(1u, sizeof(" << ct << "_inner));\n"
-                  << "    if (!in) { stria_trap(\"out of memory\"); }\n"
+                  << "    " << ct << "_inner* in = (" << ct << "_inner*)stria_alloc(sizeof(" << ct
+                  << "_inner), _Alignof(" << ct << "_inner));\n"
+                  << "    memset(in, 0, sizeof(" << ct << "_inner));\n"
                   << "    pthread_mutexattr_t attr;\n"
-                  << "    if (pthread_mutexattr_init(&attr) != 0) { free(in); stria_trap(\"WeakLock init failed\"); }\n"
+                  << "    if (pthread_mutexattr_init(&attr) != 0) { stria_free(in, sizeof(" << ct
+                  << "_inner), _Alignof(" << ct << "_inner)); stria_trap(\"WeakLock init failed\"); }\n"
                   << "    if (pthread_mutexattr_settype(&attr, PTHREAD_MUTEX_ERRORCHECK) != 0\n"
                   << "        || pthread_mutex_init(&in->mu, &attr) != 0) {\n"
                   << "        pthread_mutexattr_destroy(&attr);\n"
-                  << "        free(in);\n"
+                  << "        stria_free(in, sizeof(" << ct << "_inner), _Alignof(" << ct << "_inner));\n"
                   << "        stria_trap(\"WeakLock init failed\");\n"
                   << "    }\n"
                   << "    pthread_mutexattr_destroy(&attr);\n"
@@ -2928,11 +3024,14 @@ private:
                     m_out << "    if (t->" << cn << " && t->_alive) { for (size_t i = 0; i < t->len; ++i) { "
                           << "if (t->_alive[i]) { " << dropFnName(c.type) << "(&t->" << cn << "[i]); } } }\n";
                 }
-                m_out << "    free(t->" << cn << "); t->" << cn << " = NULL;\n";
+                m_out << "    stria_aligned_free64(t->" << cn << ", stria_checked_mul_size(t->cap, sizeof("
+                      << cType(c.type) << "))); t->" << cn << " = NULL;\n";
             }
-            m_out << "    free(t->_gen); t->_gen = NULL;\n"
-                  << "    free(t->_alive); t->_alive = NULL;\n"
-                  << "    free(t->_free); t->_free = NULL;\n"
+            m_out << "    stria_aligned_free64(t->_gen, stria_checked_mul_size(t->cap, sizeof(uint32_t))); t->_gen = "
+                     "NULL;\n"
+                  << "    stria_aligned_free64(t->_alive, t->cap); t->_alive = NULL;\n"
+                  << "    stria_free(t->_free, stria_checked_mul_size(t->_free_cap, sizeof(uint32_t)), "
+                     "_Alignof(uint32_t)); t->_free = NULL;\n"
                   << "    t->len = 0u; t->cap = 0u; t->_alive_count = 0u; t->_free_len = 0u; t->_free_cap = 0u;\n}\n\n";
         } else if (k == TypeKind::String) {
             m_out << "STRIA_MAYBE_UNUSED static inline void " << dropFnName(tid) << "(stria_string* s) {\n"
@@ -2949,7 +3048,8 @@ private:
                 m_out << "    if (v->data) { for (size_t i = v->len; i-- > 0;) { " << dropFnName(elem)
                       << "(&v->data[i]); } }\n";
             }
-            m_out << "    free(v->data); v->data = NULL; v->len = 0u; v->cap = 0u;\n}\n"
+            m_out << "    stria_free(v->data, stria_checked_mul_size(v->cap, sizeof(" << cType(elem) << ")), "
+                  << "_Alignof(" << cType(elem) << ")); v->data = NULL; v->len = 0u; v->cap = 0u;\n}\n"
                   << "STRIA_MAYBE_UNUSED static inline void " << dropFnName(tid) << "_stack(" << cType(tid) << "* v, "
                   << cType(elem) << "* sbuf) {\n"
                   << "    if (!v) return;\n";
@@ -2957,7 +3057,8 @@ private:
                 m_out << "    if (v->data) { for (size_t i = v->len; i-- > 0;) { " << dropFnName(elem)
                       << "(&v->data[i]); } }\n";
             }
-            m_out << "    if (v->data != sbuf) { free(v->data); }\n"
+            m_out << "    if (v->data != sbuf) { stria_free(v->data, stria_checked_mul_size(v->cap, sizeof("
+                  << cType(elem) << ")), _Alignof(" << cType(elem) << ")); }\n"
                   << "    v->data = NULL; v->len = 0u; v->cap = 0u;\n}\n\n";
         } else if (k == TypeKind::TableRow) {
             const auto& ti = m_sema.types.tableInfo(m_sema.types.tableRowTarget(tid));
@@ -3075,7 +3176,8 @@ private:
                 m_out << "    " << dropFnName(inner) << "(&in->val);\n";
             }
             m_out << "    pthread_mutex_destroy(&in->mu);\n"
-                  << "    free(in);\n}\n\n";
+                  << "    stria_free(in, sizeof(" << cType(tid) << "_inner), _Alignof(" << cType(tid)
+                  << "_inner));\n}\n\n";
         } else if (k == TypeKind::ErrorUnion) {
             const auto& eu = m_sema.types.errorUnionInfo(tid);
             for (TypeId vt : eu.variants) {
@@ -3172,17 +3274,19 @@ private:
                      "sizeof(uint32_t)));\n"
                   << "    if (t->len > 0u && t->_gen) memcpy(ng, t->_gen, stria_checked_mul_size(t->len, "
                      "sizeof(uint32_t)));\n"
-                  << "    free(t->_gen); t->_gen = ng;\n"
+                  << "    stria_aligned_free64(t->_gen, stria_checked_mul_size(t->cap, sizeof(uint32_t))); t->_gen = "
+                     "ng;\n"
                   << "    uint8_t* na = (uint8_t*)stria_aligned_alloc64(next_cap);\n"
                   << "    if (t->len > 0u && t->_alive) memcpy(na, t->_alive, t->len);\n"
-                  << "    free(t->_alive); t->_alive = na;\n";
+                  << "    stria_aligned_free64(t->_alive, t->cap); t->_alive = na;\n";
             for (const auto& c : ti.cols) {
                 const std::string cn = "c_" + std::string(m_strings.view(c.name));
                 m_out << "    " << cType(c.type) << "* nc_" << m_strings.view(c.name) << " = (" << cType(c.type)
                       << "*)stria_aligned_alloc64(stria_checked_mul_size(next_cap, sizeof(" << cType(c.type) << ")));\n"
                       << "    if (t->len > 0u && t->" << cn << ") memcpy(nc_" << m_strings.view(c.name) << ", t->" << cn
                       << ", stria_checked_mul_size(t->len, sizeof(" << cType(c.type) << ")));\n"
-                      << "    free(t->" << cn << ");\n"
+                      << "    stria_aligned_free64(t->" << cn << ", stria_checked_mul_size(t->cap, sizeof("
+                      << cType(c.type) << ")));\n"
                       << "    t->" << cn << " = nc_" << m_strings.view(c.name) << ";\n";
             }
             m_out << "    t->cap = next_cap;\n}\n\n";
@@ -3247,23 +3351,23 @@ private:
                     m_out << "    " << dropFnName(c.type) << "(&t->" << cn << "[idx]);\n";
                 }
             }
-            m_out << "    t->_alive[idx] = 0u;\n"
-                  << "    if (t->_alive_count > 0u) t->_alive_count--;\n"
-                  << "    t->epoch++;\n"
-                  << "    if (t->_gen[idx] < UINT32_MAX) {\n"
-                  << "        t->_gen[idx] += 1u;\n"
-                  << "        if (t->_free_len == t->_free_cap) {\n"
-                  << "            if (t->_free_cap > SIZE_MAX / 2u) { stria_trap(\"out of memory\"); }\n"
-                  << "            size_t nc = (t->_free_cap == 0u) ? 16u : t->_free_cap * 2u;\n"
-                  << "            uint32_t* nf = (uint32_t*)realloc(t->_free, stria_checked_mul_size(nc, "
-                     "sizeof(uint32_t)));\n"
-                  << "            if (STRIA_UNLIKELY(!nf)) { stria_trap(\"out of memory\"); }\n"
-                  << "            t->_free = nf;\n"
-                  << "            t->_free_cap = nc;\n"
-                  << "        }\n"
-                  << "        t->_free[t->_free_len++] = (uint32_t)idx;\n"
-                  << "    }\n"
-                  << "    return true;\n}\n\n";
+            m_out
+                << "    t->_alive[idx] = 0u;\n"
+                << "    if (t->_alive_count > 0u) t->_alive_count--;\n"
+                << "    t->epoch++;\n"
+                << "    if (t->_gen[idx] < UINT32_MAX) {\n"
+                << "        t->_gen[idx] += 1u;\n"
+                << "        if (t->_free_len == t->_free_cap) {\n"
+                << "            if (t->_free_cap > SIZE_MAX / 2u) { stria_trap(\"out of memory\"); }\n"
+                << "            size_t nc = (t->_free_cap == 0u) ? 16u : t->_free_cap * 2u;\n"
+                << "            uint32_t* nf = (uint32_t*)stria_realloc(t->_free, stria_checked_mul_size(t->_free_cap, "
+                   "sizeof(uint32_t)), stria_checked_mul_size(nc, sizeof(uint32_t)), _Alignof(uint32_t));\n"
+                << "            t->_free = nf;\n"
+                << "            t->_free_cap = nc;\n"
+                << "        }\n"
+                << "        t->_free[t->_free_len++] = (uint32_t)idx;\n"
+                << "    }\n"
+                << "    return true;\n}\n\n";
 
             const TypeId rowTy = findInternedTableRow(tid);
             const TypeId optRowTy = (rowTy != kErrorType) ? findInternedOption(rowTy) : kErrorType;
@@ -3294,8 +3398,8 @@ private:
                   << "    return (" << vn << "){ NULL, 0u, 0u };\n}\n"
                   << "STRIA_MAYBE_UNUSED static inline " << vn << " " << vn << "_with_capacity(size_t cap) {\n"
                   << "    if (cap == 0u) return (" << vn << "){ NULL, 0u, 0u };\n"
-                  << "    " << en << "* p = (" << en << "*)malloc(stria_checked_mul_size(cap, sizeof(" << en << ")));\n"
-                  << "    if (STRIA_UNLIKELY(!p)) { stria_trap(\"out of memory\"); }\n"
+                  << "    " << en << "* p = (" << en << "*)stria_alloc(stria_checked_mul_size(cap, sizeof(" << en
+                  << ")), _Alignof(" << en << "));\n"
                   << "    return (" << vn << "){ p, 0u, cap };\n}\n"
                   << "STRIA_MAYBE_UNUSED static inline void " << vn << "_reserve(" << vn << "* v, size_t extra) {\n"
                   << "    if (STRIA_UNLIKELY(extra > SIZE_MAX - v->len)) { stria_trap(\"out of memory\"); }\n"
@@ -3306,9 +3410,9 @@ private:
                   << "        if (next_cap > SIZE_MAX / 2u) { next_cap = need; break; }\n"
                   << "        next_cap *= 2u;\n"
                   << "    }\n"
-                  << "    " << en << "* np = (" << en << "*)realloc(v->data, stria_checked_mul_size(next_cap, sizeof("
-                  << en << ")));\n"
-                  << "    if (STRIA_UNLIKELY(!np)) { stria_trap(\"out of memory\"); }\n"
+                  << "    " << en << "* np = (" << en << "*)stria_realloc(v->data, stria_checked_mul_size(v->cap, "
+                  << "sizeof(" << en << ")), stria_checked_mul_size(next_cap, sizeof(" << en << ")), _Alignof(" << en
+                  << "));\n"
                   << "    v->data = np;\n"
                   << "    v->cap = next_cap;\n}\n"
                   << "STRIA_MAYBE_UNUSED static inline void " << vn << "_push(" << vn << "* v, " << en << " val) {\n"
@@ -3347,14 +3451,13 @@ private:
                   << "    }\n"
                   << "    " << en << "* np = NULL;\n"
                   << "    if (v->data == sbuf) {\n"
-                  << "        np = (" << en << "*)malloc(stria_checked_mul_size(next_cap, sizeof(" << en << ")));\n"
-                  << "        if (STRIA_UNLIKELY(!np)) { stria_trap(\"out of memory\"); }\n"
+                  << "        np = (" << en << "*)stria_alloc(stria_checked_mul_size(next_cap, sizeof(" << en
+                  << ")), _Alignof(" << en << "));\n"
                   << "        if (v->len > 0u) { memcpy(np, sbuf, stria_checked_mul_size(v->len, sizeof(" << en
                   << "))); }\n"
                   << "    } else {\n"
-                  << "        np = (" << en << "*)realloc(v->data, stria_checked_mul_size(next_cap, sizeof(" << en
-                  << ")));\n"
-                  << "        if (STRIA_UNLIKELY(!np)) { stria_trap(\"out of memory\"); }\n"
+                  << "        np = (" << en << "*)stria_realloc(v->data, stria_checked_mul_size(v->cap, sizeof(" << en
+                  << ")), stria_checked_mul_size(next_cap, sizeof(" << en << ")), _Alignof(" << en << "));\n"
                   << "    }\n"
                   << "    v->data = np;\n"
                   << "    v->cap = next_cap;\n}\n"
@@ -4222,6 +4325,61 @@ private:
         }
     }
 
+    void emitWithAllocTrampolines()
+    {
+        for (size_t i = 0; i < m_sema.withAllocBinds.size(); ++i) {
+            const auto& bind = m_sema.withAllocBinds[i];
+            if (bind.allocatorType == kErrorType || bind.allocFnIdx >= m_sema.fns.size()
+                || bind.reallocFnIdx >= m_sema.fns.size() || bind.freeFnIdx >= m_sema.fns.size()) {
+                continue;
+            }
+            const std::string allocCty = cType(bind.allocatorType);
+            const std::string blkCty = cType(bind.blockType);
+            const std::string allocResCty =
+                cFnReturnType(m_sema.fns[bind.allocFnIdx].returnType, m_sema.fns[bind.allocFnIdx].errorType);
+            const std::string reallocResCty =
+                cFnReturnType(m_sema.fns[bind.reallocFnIdx].returnType, m_sema.fns[bind.reallocFnIdx].errorType);
+            const std::string freeResCty =
+                cFnReturnType(m_sema.fns[bind.freeFnIdx].returnType, m_sema.fns[bind.freeFnIdx].errorType);
+            const std::string allocFn = fnCName(bind.allocFnIdx);
+            const std::string reallocFn = fnCName(bind.reallocFnIdx);
+            const std::string freeFn = fnCName(bind.freeFnIdx);
+
+            m_out << "STRIA_MAYBE_UNUSED static void* stria_alloc_tramp_alloc_" << i
+                  << "(void* ctx, size_t size, size_t align) {\n"
+                  << "    stria_alloc_hook _saved = stria_tls_alloc_hook;\n"
+                  << "    size_t _saved_trace = stria_tls_trace_len;\n"
+                  << "    stria_tls_alloc_hook = (stria_alloc_hook){ NULL, NULL, NULL, NULL };\n"
+                  << "    " << allocResCty << " _r = " << allocFn << "((" << allocCty << "*)ctx, size, align);\n"
+                  << "    stria_tls_alloc_hook = _saved;\n"
+                  << "    if (_r.is_err) { stria_tls_trace_len = _saved_trace; return NULL; }\n"
+                  << "    return (void*)(uintptr_t)_r.u.ok.f_ptr;\n"
+                  << "}\n"
+                  << "STRIA_MAYBE_UNUSED static void* stria_alloc_tramp_realloc_" << i
+                  << "(void* ctx, void* ptr, size_t old_size, size_t new_size, size_t align) {\n"
+                  << "    stria_alloc_hook _saved = stria_tls_alloc_hook;\n"
+                  << "    size_t _saved_trace = stria_tls_trace_len;\n"
+                  << "    stria_tls_alloc_hook = (stria_alloc_hook){ NULL, NULL, NULL, NULL };\n"
+                  << "    " << blkCty << " _blk = { (size_t)(uintptr_t)ptr, old_size, align };\n"
+                  << "    " << reallocResCty << " _r = " << reallocFn << "((" << allocCty
+                  << "*)ctx, _blk, new_size, align);\n"
+                  << "    stria_tls_alloc_hook = _saved;\n"
+                  << "    if (_r.is_err) { stria_tls_trace_len = _saved_trace; return NULL; }\n"
+                  << "    return (void*)(uintptr_t)_r.u.ok.f_ptr;\n"
+                  << "}\n"
+                  << "STRIA_MAYBE_UNUSED static void stria_alloc_tramp_free_" << i
+                  << "(void* ctx, void* ptr, size_t size, size_t align) {\n"
+                  << "    stria_alloc_hook _saved = stria_tls_alloc_hook;\n"
+                  << "    size_t _saved_trace = stria_tls_trace_len;\n"
+                  << "    stria_tls_alloc_hook = (stria_alloc_hook){ NULL, NULL, NULL, NULL };\n"
+                  << "    " << blkCty << " _blk = { (size_t)(uintptr_t)ptr, size, align };\n"
+                  << "    " << freeResCty << " _r = " << freeFn << "((" << allocCty << "*)ctx, _blk);\n"
+                  << "    stria_tls_alloc_hook = _saved;\n"
+                  << "    if (_r.is_err) { stria_tls_trace_len = _saved_trace; }\n"
+                  << "}\n\n";
+        }
+    }
+
     void emitConcurrencyHelpers()
     {
         for (TypeId tid : m_sema.types.allTaskTypes()) {
@@ -4930,6 +5088,7 @@ private:
             m_curTailCallFnIdx = fn.isTailCall ? fnIdx : std::numeric_limits<uint32_t>::max();
             m_range.clear();
             m_scopes.clear();
+            m_envDropFloor = 0;
             m_loops.clear();
             m_capVarNames.clear();
             for (CapId cid : fn.needsCaps) {
@@ -5037,6 +5196,7 @@ private:
             m_curFnIdx = std::numeric_limits<uint32_t>::max();
             m_range.clear();
             m_scopes.clear();
+            m_envDropFloor = 0;
             m_loops.clear();
             m_capVarNames.clear();
             m_curLambdaCaptures.clear();
@@ -5159,6 +5319,7 @@ private:
             m_curErrorType = kErrorType;
             m_curFnName = ti.modulePath + "::" + ti.name;
             m_scopes.clear();
+            m_envDropFloor = 0;
             m_loops.clear();
             m_capVarNames.clear();
             m_curLambdaCaptures.clear();
@@ -6281,6 +6442,9 @@ private:
                 } else if (!item.arenaRestorePtr.empty()) {
                     indent(out, ind);
                     out << item.arenaRestorePtr << "->len = " << item.arenaRestoreMark << ";\n";
+                } else if (!item.allocRestoreVar.empty()) {
+                    indent(out, ind);
+                    out << "stria_tls_alloc_hook = " << item.allocRestoreVar << ";\n";
                 } else if (item.isDropEnv) {
                     indent(out, ind);
                     out << "stria_env_drop_" << item.dropEnvLamId << "(&" << item.dropTmpName << ");\n";
@@ -6549,14 +6713,29 @@ private:
             out << "{\n";
             std::vector<std::pair<CapId, std::string>> stagedCaps;
             std::vector<std::pair<std::string, std::string>> scratchRestores;
+            std::vector<std::pair<std::string, uint32_t>> stagedAllocs;
             bool diverged = false;
             for (uint32_t i = 0; i < bc; ++i) {
                 const NodeId bind = listItem(bs, i);
                 if (bind == kInvalidNode || m_ast.kinds[bind] != NodeKind::CapBind) {
                     continue;
                 }
-                const CapId cid = m_sema.nodeTargets[bind];
+                const TargetKind btk = m_sema.nodeTargetKinds[bind];
                 const NodeId valNode = m_ast.a[bind];
+                if (btk == TargetKind::WithAllocBind) {
+                    const uint32_t bindIdx = m_sema.nodeTargets[bind];
+                    const std::string allocPlace = emitPlace(valNode, out, ind + 1);
+                    if (m_sema.nodeTypes[valNode] == kNeverType || allocPlace.empty()) {
+                        diverged = true;
+                        break;
+                    }
+                    const std::string ctxVar = freshTmp();
+                    indent(out, ind + 1);
+                    out << "void* " << ctxVar << " = (void*)&(" << allocPlace << ");\n";
+                    stagedAllocs.emplace_back(ctxVar, bindIdx);
+                    continue;
+                }
+                const CapId cid = m_sema.nodeTargets[bind];
                 if (cid == kCapScratch) {
                     const std::string arenaPlace = emitPlace(valNode, out, ind + 1);
                     if (m_sema.nodeTypes[valNode] == kNeverType || arenaPlace.empty()) {
@@ -6604,7 +6783,22 @@ private:
                 for (const auto& [ptrVar, markVar] : scratchRestores) {
                     m_scopes.back().push_back(CleanupItem::makeArenaRestore(ptrVar, markVar));
                 }
+                for (const auto& [ctxVar, bindIdx] : stagedAllocs) {
+                    const std::string savedVar = freshTmp();
+                    indent(out, ind + 1);
+                    out << "stria_alloc_hook " << savedVar << " = stria_tls_alloc_hook;\n";
+                    indent(out, ind + 1);
+                    out << "stria_tls_alloc_hook = (stria_alloc_hook){ " << ctxVar << ", stria_alloc_tramp_alloc_"
+                        << bindIdx << ", stria_alloc_tramp_realloc_" << bindIdx << ", stria_alloc_tramp_free_"
+                        << bindIdx << " };\n";
+                    m_scopes.back().push_back(CleanupItem::makeAllocRestore(savedVar));
+                }
+                const size_t prevEnvDropFloor = m_envDropFloor;
+                if (!stagedAllocs.empty()) {
+                    m_envDropFloor = withDepth;
+                }
                 const std::string bv = emitBlock(body, hasVal, out, ind + 1);
+                m_envDropFloor = prevEnvDropFloor;
                 if (m_sema.nodeTypes[body] != kNeverType) {
                     if (hasVal && !bv.empty()) {
                         indent(out, ind + 1);
@@ -8676,7 +8870,8 @@ private:
             if (hasDropMove) {
                 indent(out, ind);
                 out << envVar << "._consumed = false;\n";
-                const size_t dropScope = (m_cleanupFloor < m_scopes.size()) ? m_cleanupFloor : 0;
+                const size_t envFloor = std::max(m_cleanupFloor, m_envDropFloor);
+                const size_t dropScope = (envFloor < m_scopes.size()) ? envFloor : 0;
                 m_scopes[dropScope].push_back(CleanupItem::makeDropEnv(envVar, lamIdx));
             }
             return "((" + cType(ty) + "){ stria_lam_" + std::to_string(lamIdx) + ", &" + envVar + " })";

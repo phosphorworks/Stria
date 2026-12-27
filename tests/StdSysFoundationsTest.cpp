@@ -55,7 +55,6 @@ std::string moduleFilterForRelPath(std::string_view relPath)
     return "std/" + std::string(relPath) + "::";
 }
 
-#if defined(__linux__) && defined(__x86_64__)
 void compileAndRunStrictC11(const std::filesystem::path& cPath, const std::filesystem::path& workDir,
                             std::string_view expectedStdout, const std::string& binPrefix)
 {
@@ -84,7 +83,6 @@ void compileAndRunStrictC11(const std::filesystem::path& cPath, const std::files
         EXPECT_EQ(ccRun.stdoutText, expectedStdout) << compilers[i];
     }
 }
-#endif
 
 TEST(StdSysFoundationsTest, NewStdSysModulesPassStriaTest)
 {
@@ -1360,6 +1358,644 @@ fn main() needs Alloc {
     EXPECT_TRUE(rNat.stderrText.empty()) << rNat.stderrText;
     EXPECT_EQ(rNat.stdoutText, "allocator-trait-ok\n");
 }
+
+TEST(StdSysFoundationsTest, ScopedWithAllocRunsAllStandardAllocatorsNestedExitsAndOomAcrossC11AndNative)
+{
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
+    const auto dir = StriaTest::makeUniqueTempDir("stria_scoped_with_alloc");
+    ASSERT_FALSE(dir.empty());
+    const StriaTest::TempDirGuard guard(dir);
+
+    ASSERT_TRUE(StriaTest::writeTextFile(guard.path() / "stria.toml", R"(
+[package]
+name = "scopedalloc"
+version = "0.1.0"
+)"));
+
+    ASSERT_TRUE(StriaTest::writeTextFile(guard.path() / "src/main.stria", R"(
+module main
+
+import std/mem as mem
+import std/sys/slab as slab
+
+enum PlainErr {
+    Stop,
+}
+
+fn alloc_workload(n: i64) -> i64 needs Alloc {
+    var xs = Vec.[i64].new()
+    for i in 0i64..n {
+        Vec.push(inout xs, (i * 3i64) + 1i64)
+    }
+    var s = String.from_str("hello")
+    String.push_str(inout s, "-scoped-alloc")
+    var sum: i64 = i64.trunc(String.len(s))
+    for i in 0usize..Vec.len(xs) {
+        sum = sum + xs[i]
+    }
+    sum
+}
+
+fn no_alloc_signature_uses_page_arena() -> i64 {
+    var arena = slab.PageArena.new(65536usize) catch |_| {
+        assert(false)
+        slab.PageArena.empty()
+    }
+    let total: i64 = {
+        with Alloc = arena {
+            var v = Vec.[i64].new()
+            for i in 1i64..=10i64 {
+                Vec.push(inout v, i)
+            }
+            var s = String.from_str("page-arena-ok")
+            String.push_str(inout s, "!")
+            var acc: i64 = i64.trunc(String.len(s))
+            for i in 0usize..Vec.len(v) {
+                acc = acc + v[i]
+            }
+            acc + alloc_workload(6i64)
+        }
+    }
+    assert(slab.PageArena.used(in arena) > 0usize)
+    assert(slab.PageArena.destroy(inout arena) == 0)
+    total
+}
+
+fn verify_fixed_buffer_scoped() needs Alloc {
+    var fba = mem.FixedBufferAllocator.new(16384usize)
+    let res: i64 = {
+        with Alloc = fba {
+            var v = Vec.[i64].new()
+            for i in 0i64..20i64 {
+                Vec.push(inout v, i * 2i64)
+            }
+            var s = String.from_str("fixed-buf")
+            String.push_str(inout s, "-works")
+            var acc: i64 = i64.trunc(String.len(s))
+            for i in 0usize..Vec.len(v) {
+                acc = acc + v[i]
+            }
+            acc
+        }
+    }
+    assert(res == 395i64)
+    let st = mem.FixedBufferAllocator.stats(in fba)
+    assert(st.alloc_count >= 2usize)
+    assert(st.free_count == st.alloc_count)
+    assert(st.live_allocs == 0usize)
+    assert(st.live_bytes == 0usize)
+}
+
+fn verify_testing_allocator_scoped() needs Alloc {
+    var ta = mem.TestingAllocator.with_capacity(32768usize, 256usize)
+    let res: i64 = {
+        with Alloc = ta {
+            var v = Vec.[i64].new()
+            for i in 0i64..30i64 {
+                Vec.push(inout v, i)
+            }
+            var s = String.from_str("testing")
+            String.push_str(inout s, "-zero-leaks")
+            var sum: i64 = i64.trunc(String.len(s))
+            for i in 0usize..Vec.len(v) {
+                sum = sum + v[i]
+            }
+            sum
+        }
+    }
+    assert(res == 453i64)
+    let st = mem.TestingAllocator.stats(in ta)
+    assert(st.alloc_count >= 2usize)
+    assert(st.free_count == st.alloc_count)
+    assert(st.live_allocs == 0usize)
+    assert(st.live_bytes == 0usize)
+    let _ = (mem.TestingAllocator.check_leaks(in ta) catch |_| {
+        assert(false)
+    })
+}
+
+fn verify_slab_allocator_scoped() {
+    var sa = slab.SlabAllocator.new()
+    let res: i64 = {
+        with Alloc = sa {
+            var v = Vec.[i64].new()
+            for i in 1i64..=16i64 {
+                Vec.push(inout v, i * 10i64)
+            }
+            var s = String.from_str("slab")
+            String.push_str(inout s, "-scoped")
+            var acc: i64 = i64.trunc(String.len(s))
+            for i in 0usize..Vec.len(v) {
+                acc = acc + v[i]
+            }
+            acc
+        }
+    }
+    assert(res == 1371i64)
+    assert(slab.SlabAllocator.live_allocations(in sa) == 0usize)
+    slab.SlabAllocator.destroy(inout sa)
+}
+
+fn nested_early_return(inout outer: mem.TestingAllocator, inout inner: mem.TestingAllocator) -> i64 {
+    with Alloc = outer {
+        var ov = Vec.[i64].new()
+        Vec.push(inout ov, 100i64)
+        with Alloc = inner {
+            var iv = Vec.[i64].new()
+            Vec.push(inout iv, 23i64)
+            return ov[0usize] + iv[0usize]
+        }
+    }
+    0i64
+}
+
+fn nested_try_exit(inout outer: mem.TestingAllocator, inout inner: mem.TestingAllocator) -> i64 fails PlainErr {
+    with Alloc = outer {
+        var ov = Vec.[i64].new()
+        Vec.push(inout ov, 5i64)
+        with Alloc = inner {
+            var iv = Vec.[i64].new()
+            Vec.push(inout iv, 6i64)
+            let _ = (if Vec.len(iv) == 1usize { fail PlainErr.Stop } else { 0i64 })
+        }
+    }
+    0i64
+}
+
+fn fail_plain() -> i64 fails PlainErr {
+    fail PlainErr.Stop
+}
+
+fn nested_qmark_exit(inout outer: mem.TestingAllocator, inout inner: mem.TestingAllocator) -> i64 fails PlainErr {
+    with Alloc = outer {
+        var ov = Vec.[i64].new()
+        Vec.push(inout ov, 7i64)
+        with Alloc = inner {
+            var iv = Vec.[i64].new()
+            Vec.push(inout iv, 8i64)
+            let x = fail_plain()?
+            return x + ov[0usize] + iv[0usize]
+        }
+    }
+    0i64
+}
+
+fn verify_nested_and_all_exits() needs Alloc {
+    var outer = mem.TestingAllocator.with_capacity(32768usize, 256usize)
+    var inner = mem.TestingAllocator.with_capacity(32768usize, 256usize)
+
+    // 1. Normal nested exit restores outer allocator before post-inner allocations.
+    let normal_sum: i64 = {
+        with Alloc = outer {
+            var before_v = Vec.[i64].new()
+            Vec.push(inout before_v, 10i64)
+            let inner_val: i64 = {
+                with Alloc = inner {
+                    var iv = Vec.[i64].new()
+                    for i in 0i64..12i64 {
+                        Vec.push(inout iv, i)
+                    }
+                    iv[11usize]
+                }
+            }
+            var after_v = Vec.[i64].new()
+            Vec.push(inout after_v, 20i64)
+            before_v[0usize] + inner_val + after_v[0usize]
+        }
+    }
+    assert(normal_sum == 41i64)
+    assert(mem.TestingAllocator.stats(in outer).alloc_count >= 2usize)
+    assert(mem.TestingAllocator.stats(in inner).alloc_count >= 1usize)
+    let _ = (mem.TestingAllocator.check_leaks(in outer) catch |_| { assert(false) })
+    let _ = (mem.TestingAllocator.check_leaks(in inner) catch |_| { assert(false) })
+
+    // 2. Early return from nested with Alloc drops inner under inner, outer under outer.
+    let early = nested_early_return(inout outer, inout inner)
+    assert(early == 123i64)
+    let _ = (mem.TestingAllocator.check_leaks(in outer) catch |_| { assert(false) })
+    let _ = (mem.TestingAllocator.check_leaks(in inner) catch |_| { assert(false) })
+
+    // 3. Break out of loop inside nested with Alloc restores both hooks cleanly.
+    var broke_val: i64 = 0i64
+    loop {
+        with Alloc = outer {
+            var ov = Vec.[i64].new()
+            Vec.push(inout ov, 30i64)
+            with Alloc = inner {
+                var iv = Vec.[i64].new()
+                Vec.push(inout iv, 12i64)
+                broke_val = ov[0usize] + iv[0usize]
+                break
+            }
+        }
+    }
+    assert(broke_val == 42i64)
+    let _ = (mem.TestingAllocator.check_leaks(in outer) catch |_| { assert(false) })
+    let _ = (mem.TestingAllocator.check_leaks(in inner) catch |_| { assert(false) })
+
+    // 4. fail and '?' propagation out of nested with Alloc restore hooks and free cleanly.
+    var saw_fail = false
+    let _ = (nested_try_exit(inout outer, inout inner) catch |_| {
+        saw_fail = true
+        0i64
+    })
+    assert(saw_fail)
+    let _ = (mem.TestingAllocator.check_leaks(in outer) catch |_| { assert(false) })
+    let _ = (mem.TestingAllocator.check_leaks(in inner) catch |_| { assert(false) })
+
+    var saw_qmark = false
+    let _ = (nested_qmark_exit(inout outer, inout inner) catch |_| {
+        saw_qmark = true
+        0i64
+    })
+    assert(saw_qmark)
+    let _ = (mem.TestingAllocator.check_leaks(in outer) catch |_| { assert(false) })
+    let _ = (mem.TestingAllocator.check_leaks(in inner) catch |_| { assert(false) })
+}
+
+fn main() needs Alloc {
+    let page_sum = no_alloc_signature_uses_page_arena()
+    assert(page_sum == 138i64)
+    verify_fixed_buffer_scoped()
+    verify_testing_allocator_scoped()
+    verify_slab_allocator_scoped()
+    verify_nested_and_all_exits()
+    io.println("scoped-with-alloc-ok")
+}
+)"));
+
+    // 1. C11 backend (stria build + stria emit-c + strict C11 GCC/Clang + sanitizers).
+    const auto c11Bin = guard.path() / "scoped_alloc_c11";
+    const ProcResult bC11 = runCommand({STRIA_BIN_PATH, "build", guard.path().string(), "-o", c11Bin.string()});
+    ASSERT_EQ(bC11.exitCode, 0) << bC11.stderrText;
+    EXPECT_TRUE(bC11.stderrText.empty()) << bC11.stderrText;
+
+    const ProcResult rC11 = runCommand({c11Bin.string()});
+    ASSERT_EQ(rC11.exitCode, 0) << rC11.stderrText;
+    EXPECT_TRUE(rC11.stderrText.empty()) << rC11.stderrText;
+    EXPECT_EQ(rC11.stdoutText, "scoped-with-alloc-ok\n");
+
+    const auto cPath = guard.path() / "scoped_alloc.c";
+    const ProcResult emitRes = runCommand({STRIA_BIN_PATH, "emit-c", guard.path().string(), "-o", cPath.string()});
+    ASSERT_EQ(emitRes.exitCode, 0) << emitRes.stderrText;
+    EXPECT_TRUE(emitRes.stderrText.empty()) << emitRes.stderrText;
+    compileAndRunStrictC11(cPath, guard.path(), "scoped-with-alloc-ok\n", "scoped_alloc_cc");
+
+    // 2. Self-hosted C11 emitter + native x86-64 backend (zero-libc ELF64 executable with empty PATH).
+    const auto selfHost = StriaTest::ensureSelfHostNative();
+    ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
+    const auto selfCPath = guard.path() / "scoped_alloc_self.c";
+    {
+        const StriaTest::ScopedSetEnv setStd("STRIA_STD_DIR", selfHost->stdDir.string());
+        const ProcResult selfEmit =
+            runCommand({selfHost->native.string(), "emit-c", guard.path().string(), "-o", selfCPath.string()});
+        ASSERT_EQ(selfEmit.exitCode, 0) << selfEmit.stderrText;
+        EXPECT_TRUE(selfEmit.stderrText.empty()) << selfEmit.stderrText;
+    }
+    compileAndRunStrictC11(selfCPath, guard.path(), "scoped-with-alloc-ok\n", "scoped_alloc_self_cc");
+
+    const auto nativeBin = guard.path() / "scoped_alloc_native";
+    {
+        const StriaTest::ScopedSetEnv setStd("STRIA_STD_DIR", selfHost->stdDir.string());
+        const StriaTest::ScopedSetEnv emptyPath("PATH", "");
+        const ProcResult bNat =
+            runCommand({selfHost->native.string(), "build-native", guard.path().string(), "-o", nativeBin.string()});
+        ASSERT_EQ(bNat.exitCode, 0) << bNat.stderrText;
+        EXPECT_TRUE(bNat.stderrText.empty()) << bNat.stderrText;
+    }
+
+    const ProcResult rNat = runCommand({nativeBin.string()});
+    ASSERT_EQ(rNat.exitCode, 0) << rNat.stderrText;
+    EXPECT_TRUE(rNat.stderrText.empty()) << rNat.stderrText;
+    EXPECT_EQ(rNat.stdoutText, "scoped-with-alloc-ok\n");
+
+    // 3. Deterministic OOM injection (`fail_after(1)`) traps cleanly on the second allocation on C11 and native x86-64.
+    const auto oomDir = StriaTest::makeUniqueTempDir("stria_scoped_alloc_oom");
+    ASSERT_FALSE(oomDir.empty());
+    const StriaTest::TempDirGuard oomGuard(oomDir);
+    ASSERT_TRUE(StriaTest::writeTextFile(oomGuard.path() / "stria.toml", R"(
+[package]
+name = "scopedoom"
+version = "0.1.0"
+)"));
+    ASSERT_TRUE(StriaTest::writeTextFile(oomGuard.path() / "src/main.stria", R"(
+module main
+
+import std/mem as mem
+
+fn main() needs Alloc {
+    var ta = mem.TestingAllocator.with_capacity(4096usize, 64usize)
+    mem.TestingAllocator.fail_after(inout ta, 1usize)
+    with Alloc = ta {
+        var v1 = Vec.[i64].new()
+        Vec.push(inout v1, 11i64)
+        var v2 = Vec.[i64].new()
+        Vec.push(inout v2, 22i64)
+        io.println(v1[0usize] + v2[0usize])
+    }
+}
+)"));
+
+    const auto oomC11Bin = oomGuard.path() / "oom_c11";
+    const ProcResult bOomC11 =
+        runCommand({STRIA_BIN_PATH, "build", oomGuard.path().string(), "-o", oomC11Bin.string()});
+    ASSERT_EQ(bOomC11.exitCode, 0) << bOomC11.stderrText;
+    const ProcResult rOomC11 = runCommand({oomC11Bin.string()});
+    EXPECT_NE(rOomC11.exitCode, 0) << "C11 OOM must trap cleanly";
+    EXPECT_NE(rOomC11.stderrText.find("out of memory"), std::string::npos) << rOomC11.stderrText;
+
+    const auto oomNatBin = oomGuard.path() / "oom_native";
+    {
+        const StriaTest::ScopedSetEnv setStd("STRIA_STD_DIR", selfHost->stdDir.string());
+        const StriaTest::ScopedSetEnv emptyPath("PATH", "");
+        const ProcResult bOomNat =
+            runCommand({selfHost->native.string(), "build-native", oomGuard.path().string(), "-o", oomNatBin.string()});
+        ASSERT_EQ(bOomNat.exitCode, 0) << bOomNat.stderrText;
+    }
+    const ProcResult rOomNat = runCommand({oomNatBin.string()});
+    EXPECT_NE(rOomNat.exitCode, 0) << "native x86-64 OOM must trap cleanly";
+    EXPECT_NE(rOomNat.stderrText.find("allocation failed"), std::string::npos) << rOomNat.stderrText;
+}
 #endif
+
+TEST(StdSysFoundationsTest, ScopedWithAllocPortableUserAllocatorTableClosureAndEdgeCases)
+{
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
+    const auto dir = StriaTest::makeUniqueTempDir("stria_scoped_alloc_portable");
+    ASSERT_FALSE(dir.empty());
+    const StriaTest::TempDirGuard guard(dir);
+
+    ASSERT_TRUE(StriaTest::writeTextFile(guard.path() / "stria.toml", R"(
+[package]
+name = "scopedportable"
+version = "0.1.0"
+)"));
+
+    // Portable program: user-defined impl Allocator, holder-field SROA disqualification, 64-byte aligned Table &
+    // BumpArena, inner `for inout`, direct recursion, unreachable fn + `test` block `with Alloc`.
+    ASSERT_TRUE(StriaTest::writeTextFile(guard.path() / "src/main.stria", R"(
+module main
+
+import std/io as io
+import std/mem as mem
+
+table Point {
+    x: i64,
+    y: i64,
+}
+
+struct UserWrapAlloc {
+    inner: mem.FixedBufferAllocator,
+    calls: usize,
+}
+
+impl UserWrapAlloc {
+    pub fn new(byte_cap: usize) -> UserWrapAlloc needs Alloc {
+        UserWrapAlloc.{ inner: mem.FixedBufferAllocator.new(byte_cap), calls: 0usize }
+    }
+}
+
+impl mem.Allocator for UserWrapAlloc {
+    pub fn alloc(inout self: Self, size: usize, align: usize) -> mem.AllocBlock fails mem.AllocError {
+        self.calls = self.calls + 1usize
+        mem.FixedBufferAllocator.alloc(inout self.inner, size, align)?
+    }
+
+    pub fn realloc(
+        inout self: Self,
+        block: mem.AllocBlock,
+        new_size: usize,
+        new_align: usize,
+    ) -> mem.AllocBlock fails mem.AllocError {
+        self.calls = self.calls + 1usize
+        mem.FixedBufferAllocator.realloc(inout self.inner, block, new_size, new_align)?
+    }
+
+    pub fn free(inout self: Self, block: mem.AllocBlock) fails mem.AllocError {
+        mem.FixedBufferAllocator.free(inout self.inner, block)?
+    }
+
+    pub fn read_bytes(in self: Self, block: mem.AllocBlock, offset: usize, inout dst: view mut [u8]) fails mem.AllocError {
+        mem.FixedBufferAllocator.read_bytes(in self.inner, block, offset, inout dst)?
+    }
+
+    pub fn write_bytes(inout self: Self, block: mem.AllocBlock, offset: usize, src: view [u8]) fails mem.AllocError {
+        mem.FixedBufferAllocator.write_bytes(inout self.inner, block, offset, src)?
+    }
+}
+
+struct SmallAllocHolder {
+    a: mem.FixedBufferAllocator,
+    tag: i64,
+}
+
+fn unreachable_with_alloc() needs Alloc {
+    var unused_ta = mem.TestingAllocator.with_capacity(1024usize, 16usize)
+    with Alloc = unused_ta {
+        var v = Vec.[i64].new()
+        Vec.push(inout v, 99i64)
+    }
+}
+
+fn recursive_with_alloc(n: i64, inout ta: mem.TestingAllocator) -> i64 {
+    if n <= 0i64 {
+        return 0i64
+    }
+    let step: i64 = {
+        with Alloc = ta {
+            var v = Vec.[i64].new()
+            Vec.push(inout v, n)
+            v[0usize]
+        }
+    }
+    step + recursive_with_alloc(n - 1i64, inout ta)
+}
+
+test "scoped with Alloc inside test block compiles cleanly in non-test builds" {
+    var ta = mem.TestingAllocator.with_capacity(4096usize, 32usize)
+    with Alloc = ta {
+        var v = Vec.[i64].new()
+        Vec.push(inout v, 1i64)
+        assert(v[0usize] == 1i64)
+    }
+    let _ = (mem.TestingAllocator.check_leaks(in ta) catch |_| { assert(false) })
+}
+
+fn main() needs Alloc {
+    // 1. User-defined impl mem.Allocator.
+    var uwa = UserWrapAlloc.new(16384usize)
+    let usum: i64 = {
+        with Alloc = uwa {
+            var v = Vec.[i64].new()
+            for i in 1i64..6i64 {
+                Vec.push(inout v, i * 2i64)
+            }
+            var acc: i64 = 0i64
+            for i in 0usize..Vec.len(v) {
+                acc = acc + v[i]
+            }
+            acc
+        }
+    }
+    assert(usum == 30i64)
+    assert(uwa.calls >= 1usize)
+
+    // 2. Field place on struct local (`with Alloc = holder.a`) exercises SROA disqualification + BCE/GVN invalidation.
+    var holder = SmallAllocHolder.{ a: mem.FixedBufferAllocator.new(8192usize), tag: 7i64 }
+    let hlen: i64 = {
+        with Alloc = holder.a {
+            var s = String.from_str("holder-ok")
+            i64.from(String.len(s))
+        }
+    }
+    let hval = hlen + holder.tag
+    assert(hval == 16i64)
+    assert(mem.FixedBufferAllocator.stats(in holder.a).alloc_count >= 1usize)
+    assert(mem.FixedBufferAllocator.used_bytes(in holder.a) == 0usize)
+
+    // 3. 64-byte aligned Table & BumpArena + inner `for inout` + multi-binding `with Alloc, Scratch`.
+    var ta = mem.TestingAllocator.with_capacity(131072usize, 256usize)
+    var outer_arena = BumpArena.new(4096usize)
+    let tbl_sum: i64 = {
+        with Alloc = ta, Scratch = inout outer_arena {
+            var pts = Point.new(4usize)
+            let p0 = Table.insert(inout pts, Point.{ x: 10i64, y: 20i64 })
+            let p1 = Table.insert(inout pts, Point.{ x: 30i64, y: 40i64 })
+            assert(Table.is_alive(pts, p0))
+            assert(Table.is_alive(pts, p1))
+            var inner_arena = BumpArena.new(512usize)
+            var inner_vecs: [Vec[i64]; 2] = [Vec.[i64].new(), Vec.[i64].new()]
+            for inout iv in inner_vecs {
+                Vec.push(inout iv, 5i64)
+            }
+            let _ = inner_arena
+            i64.from(Table.len(pts)) + inner_vecs[0usize][0usize] + inner_vecs[1usize][0usize]
+        }
+    }
+    assert(tbl_sum == 12i64)
+    let st = mem.TestingAllocator.stats(in ta)
+    assert(st.alloc_count >= 5usize)
+    assert(st.live_bytes == 0usize)
+    let _ = (mem.TestingAllocator.check_leaks(in ta) catch |_| { assert(false) })
+
+    // 4. Direct recursive function containing `with Alloc`.
+    let rsum = recursive_with_alloc(4i64, inout ta)
+    assert(rsum == 10i64)
+    let _ = (mem.TestingAllocator.check_leaks(in ta) catch |_| { assert(false) })
+
+    io.println("portable-scoped-alloc-ok")
+}
+)"));
+
+    const auto c11Path = guard.path() / "portable.c";
+    const ProcResult emitRes = runCommand({STRIA_BIN_PATH, "emit-c", guard.path().string(), "-o", c11Path.string()});
+    ASSERT_EQ(emitRes.exitCode, 0) << emitRes.stderrText;
+    EXPECT_TRUE(emitRes.stderrText.empty()) << emitRes.stderrText;
+    compileAndRunStrictC11(c11Path, guard.path(), "portable-scoped-alloc-ok\n", "portable_scoped_cc");
+
+#if defined(__linux__) && defined(__x86_64__)
+    const auto selfHost = StriaTest::ensureSelfHostNative();
+    ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
+    const auto selfCPath = guard.path() / "portable_self.c";
+    {
+        const StriaTest::ScopedSetEnv setStd("STRIA_STD_DIR", selfHost->stdDir.string());
+        const ProcResult selfEmit =
+            runCommand({selfHost->native.string(), "emit-c", guard.path().string(), "-o", selfCPath.string()});
+        ASSERT_EQ(selfEmit.exitCode, 0) << selfEmit.stderrText;
+        EXPECT_TRUE(selfEmit.stderrText.empty()) << selfEmit.stderrText;
+    }
+    compileAndRunStrictC11(selfCPath, guard.path(), "portable-scoped-alloc-ok\n", "portable_scoped_self_cc");
+
+    const auto natBin = guard.path() / "portable_native";
+    {
+        const StriaTest::ScopedSetEnv setStd("STRIA_STD_DIR", selfHost->stdDir.string());
+        const StriaTest::ScopedSetEnv emptyPath("PATH", "");
+        const ProcResult bNat =
+            runCommand({selfHost->native.string(), "build-native", guard.path().string(), "-o", natBin.string()});
+        ASSERT_EQ(bNat.exitCode, 0) << bNat.stderrText;
+        EXPECT_TRUE(bNat.stderrText.empty()) << bNat.stderrText;
+    }
+    const ProcResult rNat = runCommand({natBin.string()});
+    ASSERT_EQ(rNat.exitCode, 0) << rNat.stderrText;
+    EXPECT_TRUE(rNat.stderrText.empty()) << rNat.stderrText;
+    EXPECT_EQ(rNat.stdoutText, "portable-scoped-alloc-ok\n");
+#endif
+
+    // C11-specific runtime checks: inner `fn mut` closure capturing a scoped `Vec`, WeakLock allocation/free under
+    // `TestingAllocator`, and multi-binding `with Alloc = ta, UserCap = ...` staging order.
+    // Note: `own fn` / `own fn once` heap closures are currently rejected by Sema with `E_SEMA_UNSUPPORTED` and
+    // `par fn once` is rejected inside `with Alloc` with `E_SEMA_ALLOC_CONCURRENT`. Both C11 emitters already wire
+    // `m_envDropFloor` / `env_drop_floor` to drop move-captured closure envs before hook restoration once enabled.
+    const auto c11ExtraDir = StriaTest::makeUniqueTempDir("stria_scoped_alloc_c11_extra");
+    ASSERT_FALSE(c11ExtraDir.empty());
+    const StriaTest::TempDirGuard extraGuard(c11ExtraDir);
+    ASSERT_TRUE(StriaTest::writeTextFile(extraGuard.path() / "stria.toml", R"(
+[package]
+name = "scopedc11extra"
+version = "0.1.0"
+)"));
+    ASSERT_TRUE(StriaTest::writeTextFile(extraGuard.path() / "src/main.stria", R"(
+module main
+
+import std/io as io
+import std/mem as mem
+
+cap TagCap {
+    fn tag() -> i64
+}
+
+fn tag_seven() -> i64 {
+    7i64
+}
+
+fn alloc_outer_tag() -> i64 needs Alloc {
+    // Runs under the outer allocator, NOT under `ta`, because all `with` bindings are staged before installing `ta`.
+    var tmp = Vec.[i64].new()
+    Vec.push(inout tmp, 7i64)
+    tmp[0usize]
+}
+
+fn main() needs Alloc {
+    let outer_offset: i64 = 10i64
+    var ta = mem.TestingAllocator.with_capacity(65536usize, 128usize)
+    let out: i64 = {
+        with Alloc = ta, TagCap = {
+            assert(alloc_outer_tag() == 7i64)
+            TagCap.{ tag: tag_seven }
+        } {
+            let local_cb = |x: i64| -> i64 { x + outer_offset }
+            let top_cb: fn() -> i64 = tag_seven
+            assert(local_cb(5i64) + top_cb() == 22i64)
+            var v = Vec.[i64].new()
+            Vec.push(inout v, 35i64)
+            var bump: fn mut(i64) needs Alloc = |delta: i64| needs Alloc {
+                Vec.push(inout v, delta)
+            }
+            bump(5i64)
+            let wl = WeakLock.new(10i64)
+            var wl_val: i64 = 0i64
+            weak_section(wl) {} upgrade |inout d| {
+                d = d + 1i64
+                wl_val = d
+            }
+            TagCap.tag() + wl_val + v[0usize] + v[1usize]
+        }
+    }
+    assert(out == 58i64)
+    let st = mem.TestingAllocator.stats(in ta)
+    assert(st.alloc_count == 2usize)
+    assert(st.live_bytes == 0usize)
+    let _ = (mem.TestingAllocator.check_leaks(in ta) catch |_| { assert(false) })
+    io.println("c11-extra-scoped-alloc-ok")
+}
+)"));
+
+    const auto extraCPath = extraGuard.path() / "extra.c";
+    const ProcResult extraEmit =
+        runCommand({STRIA_BIN_PATH, "emit-c", extraGuard.path().string(), "-o", extraCPath.string()});
+    ASSERT_EQ(extraEmit.exitCode, 0) << extraEmit.stderrText;
+    EXPECT_TRUE(extraEmit.stderrText.empty()) << extraEmit.stderrText;
+    compileAndRunStrictC11(extraCPath, extraGuard.path(), "c11-extra-scoped-alloc-ok\n", "extra_scoped_cc");
+}
 
 } // namespace StdSysFoundationsDetail

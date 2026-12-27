@@ -161,6 +161,7 @@ enum class TargetKind : uint8_t {
     SysSignalFlagTake,
     SysSignalFlagRestore,
     SysOsEntropy,
+    WithAllocBind,
 };
 
 using CapId = uint32_t;
@@ -601,6 +602,16 @@ struct OverlayWrapperInfo
     bool includeCRetInResult = false;
 };
 
+struct WithAllocBindInfo
+{
+    TypeId allocatorType = kErrorType;
+    TypeId blockType = kErrorType;
+    TypeId errorType = kErrorType;
+    uint32_t allocFnIdx = std::numeric_limits<uint32_t>::max();
+    uint32_t reallocFnIdx = std::numeric_limits<uint32_t>::max();
+    uint32_t freeFnIdx = std::numeric_limits<uint32_t>::max();
+};
+
 struct SemaResult
 {
     TypePool types;
@@ -629,6 +640,7 @@ struct SemaResult
     std::vector<WeakStmtInfo> weakStmts; // Indexed by nodeTargets on WeakStmt nodes.
     std::vector<TableEachInfo> tableEaches; // Indexed by nodeTargets for TableEach / TableParEach.
     std::vector<FmtCallInfo> fmtCalls; // Indexed by nodeTargets for FmtString / FmtTempStr / FmtTo.
+    std::vector<WithAllocBindInfo> withAllocBinds; // Indexed by nodeTargets when TargetKind::WithAllocBind.
     std::vector<KernelInfo> kernels; // Indexed by FnDeclInfo::kernelIdx and KernelDispatchCpu/KernelSpirv nodeTargets.
     std::vector<TestDeclInfo> tests;
     std::vector<std::string> externLinkLibs;

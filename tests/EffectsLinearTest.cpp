@@ -1234,4 +1234,607 @@ TEST(EffectsLinearTest, CapsetAndErrorSetAliasesParityC11NativeAndFmt)
 #endif
 }
 
+TEST(EffectsLinearTest, ScopedWithAllocEnforcesRegionEscapeExclusivityAndConcurrencyInBothCompilers)
+{
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
+    const auto dir = StriaTest::makeUniqueTempDir("stria_with_alloc_sema");
+    ASSERT_FALSE(dir.empty());
+    const StriaTest::TempDirGuard guard(dir);
+
+#if defined(__linux__) && defined(__x86_64__)
+    const auto selfHost = StriaTest::ensureSelfHostNative();
+    ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
+#endif
+
+    struct NegCase
+    {
+        const char* name;
+        const char* src;
+        const char* expectedCode;
+    };
+
+    const NegCase negCases[] = {
+        {"return_vec_tail",
+         "module m\n"
+         "import std/mem as mem\n"
+         "fn bad() -> Vec[i64] needs Alloc {\n"
+         "    var ta = mem.TestingAllocator.new()\n"
+         "    with Alloc = ta {\n"
+         "        var v = Vec.[i64].new()\n"
+         "        Vec.push(inout v, 1i64)\n"
+         "        move v\n"
+         "    }\n"
+         "}\n"
+         "fn main() {}\n",
+         "E_SEMA_ALLOC_ESCAPE"},
+        {"return_string_tail",
+         "module m\n"
+         "import std/mem as mem\n"
+         "fn bad() -> String needs Alloc {\n"
+         "    var ta = mem.TestingAllocator.new()\n"
+         "    with Alloc = ta {\n"
+         "        String.from_str(\"escaped\")\n"
+         "    }\n"
+         "}\n"
+         "fn main() {}\n",
+         "E_SEMA_ALLOC_ESCAPE"},
+        {"return_struct_with_vec_tail",
+         "module m\n"
+         "import std/mem as mem\n"
+         "struct Holder { xs: Vec[i64] }\n"
+         "fn bad() -> Holder needs Alloc {\n"
+         "    var ta = mem.TestingAllocator.new()\n"
+         "    with Alloc = ta {\n"
+         "        var v = Vec.[i64].new()\n"
+         "        Vec.push(inout v, 7i64)\n"
+         "        Holder.{ xs: move v }\n"
+         "    }\n"
+         "}\n"
+         "fn main() {}\n",
+         "E_SEMA_ALLOC_ESCAPE"},
+        {"early_return_vec",
+         "module m\n"
+         "import std/mem as mem\n"
+         "fn bad() -> Vec[i64] needs Alloc {\n"
+         "    var ta = mem.TestingAllocator.new()\n"
+         "    with Alloc = ta {\n"
+         "        var v = Vec.[i64].new()\n"
+         "        Vec.push(inout v, 9i64)\n"
+         "        return move v\n"
+         "    }\n"
+         "    Vec.[i64].new()\n"
+         "}\n"
+         "fn main() {}\n",
+         "E_SEMA_ALLOC_ESCAPE"},
+        {"fail_owning_error",
+         "module m\n"
+         "import std/mem as mem\n"
+         "struct HeapErr { msg: String }\n"
+         "fn bad() -> i64 needs Alloc fails HeapErr {\n"
+         "    var ta = mem.TestingAllocator.new()\n"
+         "    with Alloc = ta {\n"
+         "        fail HeapErr.{ msg: String.from_str(\"boom\") }\n"
+         "    }\n"
+         "    0i64\n"
+         "}\n"
+         "fn main() {}\n",
+         "E_SEMA_ALLOC_ESCAPE"},
+        {"try_owning_error",
+         "module m\n"
+         "import std/mem as mem\n"
+         "struct HeapErr { msg: String }\n"
+         "fn inner() -> i64 needs Alloc fails HeapErr {\n"
+         "    fail HeapErr.{ msg: String.from_str(\"boom\") }\n"
+         "}\n"
+         "fn bad() -> i64 needs Alloc fails HeapErr {\n"
+         "    var ta = mem.TestingAllocator.new()\n"
+         "    with Alloc = ta {\n"
+         "        let _ = inner()?\n"
+         "    }\n"
+         "    0i64\n"
+         "}\n"
+         "fn main() {}\n",
+         "E_SEMA_ALLOC_ESCAPE"},
+        {"break_vec_out_of_with_alloc",
+         "module m\n"
+         "import std/mem as mem\n"
+         "fn bad() needs Alloc {\n"
+         "    var ta = mem.TestingAllocator.new()\n"
+         "    let _ = loop {\n"
+         "        with Alloc = ta {\n"
+         "            var v = Vec.[i64].new()\n"
+         "            Vec.push(inout v, 1i64)\n"
+         "            break move v\n"
+         "        }\n"
+         "    }\n"
+         "}\n"
+         "fn main() {}\n",
+         "E_SEMA_ALLOC_ESCAPE"},
+        {"assign_inner_vec_to_outer_var",
+         "module m\n"
+         "import std/mem as mem\n"
+         "fn bad() needs Alloc {\n"
+         "    var outer = Vec.[i64].new()\n"
+         "    var ta = mem.TestingAllocator.new()\n"
+         "    with Alloc = ta {\n"
+         "        var inner = Vec.[i64].new()\n"
+         "        Vec.push(inout inner, 42i64)\n"
+         "        outer = move inner\n"
+         "    }\n"
+         "    assert(Vec.len(outer) == 1usize)\n"
+         "}\n"
+         "fn main() {}\n",
+         "E_SEMA_ALLOC_ESCAPE"},
+        {"push_outer_vec_inside_with_alloc",
+         "module m\n"
+         "import std/mem as mem\n"
+         "fn bad() needs Alloc {\n"
+         "    var outer = Vec.[i64].new()\n"
+         "    var ta = mem.TestingAllocator.new()\n"
+         "    with Alloc = ta {\n"
+         "        Vec.push(inout outer, 42i64)\n"
+         "    }\n"
+         "    assert(Vec.len(outer) == 1usize)\n"
+         "}\n"
+         "fn main() {}\n",
+         "E_SEMA_ALLOC_ESCAPE"},
+        {"assign_inout_param_string",
+         "module m\n"
+         "import std/mem as mem\n"
+         "fn bad(inout out_s: String) needs Alloc {\n"
+         "    var ta = mem.TestingAllocator.new()\n"
+         "    with Alloc = ta {\n"
+         "        out_s = String.from_str(\"escaped\")\n"
+         "    }\n"
+         "}\n"
+         "fn main() {}\n",
+         "E_SEMA_ALLOC_ESCAPE"},
+        {"move_outer_vec_into_with_alloc",
+         "module m\n"
+         "import std/mem as mem\n"
+         "fn bad() needs Alloc {\n"
+         "    var outer = Vec.[i64].new()\n"
+         "    Vec.push(inout outer, 1i64)\n"
+         "    var ta = mem.TestingAllocator.new()\n"
+         "    with Alloc = ta {\n"
+         "        let stolen = move outer\n"
+         "        assert(Vec.len(stolen) == 1usize)\n"
+         "    }\n"
+         "}\n"
+         "fn main() {}\n",
+         "E_SEMA_ALLOC_ESCAPE"},
+        {"read_borrowed_allocator_inside_body",
+         "module m\n"
+         "import std/mem as mem\n"
+         "fn bad() needs Alloc {\n"
+         "    var ta = mem.TestingAllocator.new()\n"
+         "    with Alloc = ta {\n"
+         "        let _ = mem.TestingAllocator.live_count(in ta)\n"
+         "    }\n"
+         "}\n"
+         "fn main() {}\n",
+         "E_SEMA_ALIAS_CONFLICT"},
+        {"mutate_borrowed_allocator_inside_body",
+         "module m\n"
+         "import std/mem as mem\n"
+         "fn bad() needs Alloc {\n"
+         "    var ta = mem.TestingAllocator.new()\n"
+         "    with Alloc = ta {\n"
+         "        mem.TestingAllocator.reset(inout ta)\n"
+         "    }\n"
+         "}\n"
+         "fn main() {}\n",
+         "E_SEMA_ALIAS_CONFLICT"},
+        {"par_closure_inside_with_alloc",
+         "module m\n"
+         "import std/mem as mem\n"
+         "fn bad() needs Alloc {\n"
+         "    var ta = mem.TestingAllocator.new()\n"
+         "    with Alloc = ta {\n"
+         "        let _ = par || -> i64 { 1i64 }\n"
+         "    }\n"
+         "}\n"
+         "fn main() {}\n",
+         "E_SEMA_ALLOC_CONCURRENT"},
+        {"scope_inside_with_alloc",
+         "module m\n"
+         "import std/mem as mem\n"
+         "fn bad() needs Alloc, Tasks {\n"
+         "    var ta = mem.TestingAllocator.new()\n"
+         "    with Alloc = ta {\n"
+         "        scope |s| {\n"
+         "            let _ = s\n"
+         "        }\n"
+         "    }\n"
+         "}\n"
+         "fn main() {}\n",
+         "E_SEMA_ALLOC_CONCURRENT"},
+        {"independent_for_inside_with_alloc",
+         "module m\n"
+         "import std/mem as mem\n"
+         "fn bad() needs Alloc {\n"
+         "    var ta = mem.TestingAllocator.new()\n"
+         "    with Alloc = ta {\n"
+         "        independent for i in 0..4 {\n"
+         "            let _ = i\n"
+         "        }\n"
+         "    }\n"
+         "}\n"
+         "fn main() {}\n",
+         "E_SEMA_ALLOC_CONCURRENT"},
+        {"non_allocator_type",
+         "module m\n"
+         "import std/mem as mem\n"
+         "struct NotAnAlloc { x: i64 }\n"
+         "fn bad() {\n"
+         "    var na = NotAnAlloc.{ x: 1i64 }\n"
+         "    with Alloc = na {\n"
+         "        let _ = mem.align_up(8usize, 8usize)\n"
+         "    }\n"
+         "}\n"
+         "fn main() {}\n",
+         "E_SEMA_BOUND_VIOLATION"},
+        {"immutable_allocator_binding",
+         "module m\n"
+         "import std/mem as mem\n"
+         "fn bad() needs Alloc {\n"
+         "    let ta = mem.TestingAllocator.new()\n"
+         "    with Alloc = ta {\n"
+         "        var v = Vec.[i64].new()\n"
+         "        Vec.push(inout v, 1i64)\n"
+         "    }\n"
+         "}\n"
+         "fn main() {}\n",
+         "E_SEMA_IMMUTABLE_ASSIGN"},
+        {"return_mut_view_of_vec_tail",
+         "module m\n"
+         "import std/mem as mem\n"
+         "fn bad() needs Alloc {\n"
+         "    var ta = mem.TestingAllocator.new()\n"
+         "    let _ = {\n"
+         "        with Alloc = ta {\n"
+         "            var inner: [Vec[i64]; 1] = [Vec.[i64].new()]\n"
+         "            Slice.as_mut(inout inner)\n"
+         "        }\n"
+         "    }\n"
+         "}\n"
+         "fn main() {}\n",
+         "E_SEMA_ALLOC_ESCAPE"},
+        {"mutate_outer_vec_through_mut_view_slice",
+         "module m\n"
+         "import std/mem as mem\n"
+         "fn bad() needs Alloc {\n"
+         "    var outer: [Vec[i64]; 1] = [Vec.[i64].new()]\n"
+         "    let s: view mut [Vec[i64]] = Slice.as_mut(inout outer)\n"
+         "    var ta = mem.TestingAllocator.new()\n"
+         "    with Alloc = ta {\n"
+         "        Vec.push(inout s[0usize], 1i64)\n"
+         "    }\n"
+         "}\n"
+         "fn main() {}\n",
+         "E_SEMA_ALLOC_ESCAPE"},
+        {"pass_outer_mut_view_of_vec_to_call",
+         "module m\n"
+         "import std/mem as mem\n"
+         "fn touch(s: view mut [Vec[i64]]) needs Alloc {\n"
+         "    Vec.push(inout s[0usize], 1i64)\n"
+         "}\n"
+         "fn bad() needs Alloc {\n"
+         "    var outer: [Vec[i64]; 1] = [Vec.[i64].new()]\n"
+         "    let s: view mut [Vec[i64]] = Slice.as_mut(inout outer)\n"
+         "    var ta = mem.TestingAllocator.new()\n"
+         "    with Alloc = ta {\n"
+         "        touch(s)\n"
+         "    }\n"
+         "}\n"
+         "fn main() {}\n",
+         "E_SEMA_ALLOC_ESCAPE"},
+        {"call_outer_fn_mut_closure",
+         "module m\n"
+         "import std/mem as mem\n"
+         "fn bad() needs Alloc {\n"
+         "    var outer = Vec.[i64].new()\n"
+         "    var f: fn mut(i64) needs Alloc = |x: i64| needs Alloc { Vec.push(inout outer, x) }\n"
+         "    var ta = mem.TestingAllocator.new()\n"
+         "    with Alloc = ta {\n"
+         "        f(7i64)\n"
+         "    }\n"
+         "}\n"
+         "fn main() {}\n",
+         "E_SEMA_ALLOC_ESCAPE"},
+        {"call_outer_mut_user_cap",
+         "module m\n"
+         "import std/mem as mem\n"
+         "cap Sink { mut fn push(x: i64) }\n"
+         "fn bad() needs Alloc, Sink {\n"
+         "    var ta = mem.TestingAllocator.new()\n"
+         "    with Alloc = ta {\n"
+         "        Sink.push(1i64)\n"
+         "    }\n"
+         "}\n"
+         "fn main() {}\n",
+         "E_SEMA_ALLOC_ESCAPE"},
+        {"call_outer_heap_user_cap",
+         "module m\n"
+         "import std/mem as mem\n"
+         "cap BoxCap { fn take(move v: Vec[i64]) }\n"
+         "fn bad() needs Alloc, BoxCap {\n"
+         "    var ta = mem.TestingAllocator.new()\n"
+         "    with Alloc = ta {\n"
+         "        var v = Vec.[i64].new()\n"
+         "        Vec.push(inout v, 1i64)\n"
+         "        BoxCap.take(move v)\n"
+         "    }\n"
+         "}\n"
+         "fn main() {}\n",
+         "E_SEMA_ALLOC_ESCAPE"},
+        {"for_inout_outer_array_of_vec",
+         "module m\n"
+         "import std/mem as mem\n"
+         "fn bad() needs Alloc {\n"
+         "    var outer: [Vec[i64]; 1] = [Vec.[i64].new()]\n"
+         "    var ta = mem.TestingAllocator.new()\n"
+         "    with Alloc = ta {\n"
+         "        for inout v in outer {\n"
+         "            Vec.push(inout v, 1i64)\n"
+         "        }\n"
+         "    }\n"
+         "}\n"
+         "fn main() {}\n",
+         "E_SEMA_ALLOC_ESCAPE"},
+        {"weak_section_outer_vec",
+         "module m\n"
+         "import std/mem as mem\n"
+         "fn bad() needs Alloc {\n"
+         "    let wl = WeakLock.new(Vec.[i64].new())\n"
+         "    var ta = mem.TestingAllocator.new()\n"
+         "    with Alloc = ta {\n"
+         "        weak_section(wl) {} upgrade |inout v| {\n"
+         "            Vec.push(inout v, 1i64)\n"
+         "        }\n"
+         "    }\n"
+         "}\n"
+         "fn main() {}\n",
+         "E_SEMA_ALLOC_ESCAPE"},
+        {"bind_with_alloc_through_view_slice",
+         "module m\n"
+         "import std/mem as mem\n"
+         "fn bad() needs Alloc {\n"
+         "    var arr: [mem.TestingAllocator; 1] = [mem.TestingAllocator.new()]\n"
+         "    let s = Slice.as_mut(inout arr)\n"
+         "    with Alloc = s[0usize] {\n"
+         "        var v = Vec.[i64].new()\n"
+         "        Vec.push(inout v, 1i64)\n"
+         "    }\n"
+         "}\n"
+         "fn main() {}\n",
+         "E_SEMA_INVALID_PLACE"},
+        {"bind_inner_heap_allocator_nested",
+         "module m\n"
+         "import std/mem as mem\n"
+         "fn bad() needs Alloc {\n"
+         "    var outer = mem.TestingAllocator.new()\n"
+         "    with Alloc = outer {\n"
+         "        var inner = mem.TestingAllocator.with_capacity(4096usize, 64usize)\n"
+         "        with Alloc = inner {\n"
+         "            var v = Vec.[i64].new()\n"
+         "            Vec.push(inout v, 1i64)\n"
+         "        }\n"
+         "    }\n"
+         "}\n"
+         "fn main() {}\n",
+         "E_SEMA_ALLOC_ESCAPE"},
+        {"lambda_needs_tasks_inside_with_alloc",
+         "module m\n"
+         "import std/mem as mem\n"
+         "fn bad() needs Alloc, Tasks {\n"
+         "    var ta = mem.TestingAllocator.new()\n"
+         "    with Alloc = ta {\n"
+         "        let _ = || needs Tasks { () }\n"
+         "    }\n"
+         "}\n"
+         "fn main() {}\n",
+         "E_SEMA_ALLOC_CONCURRENT"},
+        {"non_escaping_closure_returning_vec_escapes_with_alloc",
+         "module m\n"
+         "import std/mem as mem\n"
+         "fn bad() needs Alloc {\n"
+         "    var ta = mem.TestingAllocator.new()\n"
+         "    let _ = {\n"
+         "        with Alloc = ta {\n"
+         "            || -> Vec[i64] needs Alloc { Vec.[i64].new() }\n"
+         "        }\n"
+         "    }\n"
+         "}\n"
+         "fn main() {}\n",
+         "E_SEMA_ALLOC_ESCAPE"},
+        {"pass_outer_weaklock_vec_by_in_borrow",
+         "module m\n"
+         "import std/mem as mem\n"
+         "fn touch_wl(in wl: WeakLock[Vec[i64]]) needs Alloc {\n"
+         "    weak_section(wl) {} upgrade |inout v| {\n"
+         "        Vec.push(inout v, 1i64)\n"
+         "    }\n"
+         "}\n"
+         "fn bad() needs Alloc {\n"
+         "    let outer_wl = WeakLock.new(Vec.[i64].new())\n"
+         "    var ta = mem.TestingAllocator.new()\n"
+         "    with Alloc = ta {\n"
+         "        touch_wl(outer_wl)\n"
+         "    }\n"
+         "}\n"
+         "fn main() {}\n",
+         "E_SEMA_ALLOC_ESCAPE"},
+        {"call_outer_fn_capturing_weaklock",
+         "module m\n"
+         "import std/mem as mem\n"
+         "fn bad() needs Alloc {\n"
+         "    let outer_wl = WeakLock.new(Vec.[i64].new())\n"
+         "    let f: fn() needs Alloc = || needs Alloc {\n"
+         "        weak_section(outer_wl) {} upgrade |inout v| {\n"
+         "            Vec.push(inout v, 1i64)\n"
+         "        }\n"
+         "    }\n"
+         "    var ta = mem.TestingAllocator.new()\n"
+         "    with Alloc = ta {\n"
+         "        f()\n"
+         "    }\n"
+         "}\n"
+         "fn main() {}\n",
+         "E_SEMA_ALLOC_ESCAPE"},
+        {"pass_outer_fn_mut_to_helper",
+         "module m\n"
+         "import std/mem as mem\n"
+         "fn invoke_mut(inout cb: fn mut(i64) needs Alloc) needs Alloc {\n"
+         "    cb(1i64)\n"
+         "}\n"
+         "fn bad() needs Alloc {\n"
+         "    var outer = Vec.[i64].new()\n"
+         "    var f: fn mut(i64) needs Alloc = |x: i64| needs Alloc { Vec.push(inout outer, x) }\n"
+         "    var ta = mem.TestingAllocator.new()\n"
+         "    with Alloc = ta {\n"
+         "        invoke_mut(inout f)\n"
+         "    }\n"
+         "}\n"
+         "fn main() {}\n",
+         "E_SEMA_ALLOC_ESCAPE"},
+        {"pass_outer_fn_mut_to_table_each",
+         "module m\n"
+         "import std/mem as mem\n"
+         "table Row { x: i64 }\n"
+         "fn bad() needs Alloc {\n"
+         "    var outer = Vec.[i64].new()\n"
+         "    var f: fn mut(Id[Row], inout i64) needs Alloc = |_, inout x: i64| needs Alloc {\n"
+         "        Vec.push(inout outer, x)\n"
+         "    }\n"
+         "    var ta = mem.TestingAllocator.new()\n"
+         "    with Alloc = ta {\n"
+         "        var t = Row.new(2usize)\n"
+         "        let _ = Table.insert(inout t, Row.{ x: 5i64 })\n"
+         "        Table.each(inout t.col.x, f)\n"
+         "    }\n"
+         "}\n"
+         "fn main() {}\n",
+         "E_SEMA_ALLOC_ESCAPE"},
+        {"call_outer_non_mut_user_cap",
+         "module m\n"
+         "import std/mem as mem\n"
+         "cap Reader { fn ping() -> i64 }\n"
+         "fn bad() needs Alloc, Reader {\n"
+         "    var ta = mem.TestingAllocator.new()\n"
+         "    with Alloc = ta {\n"
+         "        let _ = Reader.ping()\n"
+         "    }\n"
+         "}\n"
+         "fn main() {}\n",
+         "E_SEMA_ALLOC_ESCAPE"},
+        {"pass_outer_mut_view_to_generic_fn",
+         "module m\n"
+         "import std/mem as mem\n"
+         "fn escape_gen[T](x: T) {\n"
+         "    let _ = x\n"
+         "}\n"
+         "fn bad() needs Alloc {\n"
+         "    var outer: [Vec[i64]; 1] = [Vec.[i64].new()]\n"
+         "    let s: view mut [Vec[i64]] = Slice.as_mut(inout outer)\n"
+         "    var ta = mem.TestingAllocator.new()\n"
+         "    with Alloc = ta {\n"
+         "        escape_gen(s)\n"
+         "    }\n"
+         "}\n"
+         "fn main() {}\n",
+         "E_SEMA_ALLOC_ESCAPE"},
+        {"struct_wrapped_non_escaping_closure_escapes_with_alloc",
+         "module m\n"
+         "import std/mem as mem\n"
+         "view struct WrapFn { f: fn() -> Vec[i64] needs Alloc }\n"
+         "fn bad() needs Alloc {\n"
+         "    var ta = mem.TestingAllocator.new()\n"
+         "    let _ = {\n"
+         "        with Alloc = ta {\n"
+         "            WrapFn.{ f: || -> Vec[i64] needs Alloc { Vec.[i64].new() } }\n"
+         "        }\n"
+         "    }\n"
+         "}\n"
+         "fn main() {}\n",
+         "E_SEMA_ALLOC_ESCAPE"},
+        {"rebind_param_fn_inside_with_alloc",
+         "module m\n"
+         "import std/mem as mem\n"
+         "fn bad(param_f: fn() needs Alloc) needs Alloc {\n"
+         "    var ta = mem.TestingAllocator.new()\n"
+         "    with Alloc = ta {\n"
+         "        let f2 = param_f\n"
+         "        f2()\n"
+         "    }\n"
+         "}\n"
+         "fn main() {}\n",
+         "E_SEMA_ALLOC_ESCAPE"},
+        {"assign_outer_fn_to_var_inside_with_alloc",
+         "module m\n"
+         "import std/mem as mem\n"
+         "fn bad() needs Alloc {\n"
+         "    let outer_wl = WeakLock.new(Vec.[i64].new())\n"
+         "    let outer_f: fn() needs Alloc = || needs Alloc {\n"
+         "        weak_section(outer_wl) {} upgrade |inout v| {\n"
+         "            Vec.push(inout v, 1i64)\n"
+         "        }\n"
+         "    }\n"
+         "    var ta = mem.TestingAllocator.new()\n"
+         "    with Alloc = ta {\n"
+         "        var cb: fn() needs Alloc = || needs Alloc {}\n"
+         "        cb = outer_f\n"
+         "        cb()\n"
+         "    }\n"
+         "}\n"
+         "fn main() {}\n",
+         "E_SEMA_ALLOC_ESCAPE"},
+        {"match_option_outer_fn_inside_with_alloc",
+         "module m\n"
+         "import std/mem as mem\n"
+         "fn bad(opt_outer_fn: Option[fn() needs Alloc]) needs Alloc {\n"
+         "    var ta = mem.TestingAllocator.new()\n"
+         "    with Alloc = ta {\n"
+         "        match opt_outer_fn {\n"
+         "            .Some(f2) => { f2() }\n"
+         "            .None => {}\n"
+         "        }\n"
+         "    }\n"
+         "}\n"
+         "fn main() {}\n",
+         "E_SEMA_ALLOC_ESCAPE"},
+        {"struct_wrap_param_fn_inside_with_alloc",
+         "module m\n"
+         "import std/mem as mem\n"
+         "view struct WrapFn { f: fn() needs Alloc }\n"
+         "fn bad(param_f: fn() needs Alloc) needs Alloc {\n"
+         "    var ta = mem.TestingAllocator.new()\n"
+         "    with Alloc = ta {\n"
+         "        let w = WrapFn.{ f: param_f }\n"
+         "        w.f()\n"
+         "    }\n"
+         "}\n"
+         "fn main() {}\n",
+         "E_SEMA_ALLOC_ESCAPE"},
+    };
+
+    for (const auto& nc : negCases) {
+        const auto casePath = guard.path() / (std::string(nc.name) + ".stria");
+        ASSERT_TRUE(StriaTest::writeTextFile(casePath, nc.src));
+
+        const ProcResult bootChk = runCommand({STRIA_BIN_PATH, "check", casePath.string()});
+        EXPECT_NE(bootChk.exitCode, 0) << "bootstrap case=" << nc.name;
+        EXPECT_NE(bootChk.stderrText.find(nc.expectedCode), std::string::npos) << "bootstrap case=" << nc.name << "\n"
+                                                                               << bootChk.stderrText;
+
+#if defined(__linux__) && defined(__x86_64__)
+        const StriaTest::ScopedSetEnv setStd("STRIA_STD_DIR", selfHost->stdDir.string());
+        const ProcResult selfChk = runCommand({selfHost->native.string(), "check", casePath.string()});
+        EXPECT_NE(selfChk.exitCode, 0) << "selfhost case=" << nc.name;
+        EXPECT_NE(selfChk.stderrText.find(nc.expectedCode), std::string::npos) << "selfhost case=" << nc.name << "\n"
+                                                                               << selfChk.stderrText;
+#endif
+    }
+}
+
 } // namespace
