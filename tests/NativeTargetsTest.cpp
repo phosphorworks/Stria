@@ -3084,4 +3084,631 @@ fn main() -> i32 needs Alloc {
 #endif
 }
 
+constexpr std::string_view kWasmPersistentSoaSimSource = R"(module wasm_persistent_soa_sim
+
+table Boids {
+    x: f32,
+    y: f32,
+    vx: f32,
+    vy: f32,
+}
+
+table Entities {
+    val: i32,
+    tag: u8,
+}
+
+struct Sim {
+    boids: Boids,
+    fb: Vec[u8],
+    width: u32,
+    height: u32,
+    frame: u32,
+}
+
+pub fn sim_size() -> usize {
+    size_of.[Sim]()
+}
+
+pub fn init_sim(n: usize, w: u32, h: u32) -> Sim needs Alloc {
+    var b = Boids.new(n)
+    for i in 0usize..n {
+        let fi = f32.from(i)
+        Table.push(inout b, Boids.{
+            x: fi,
+            y: fi * 0.5f32,
+            vx: 1.0f32,
+            vy: 0.5f32,
+        })
+    }
+    let fb_bytes = usize.from(w) * usize.from(h) * 4usize
+    var fb = Vec.[u8].with_capacity(fb_bytes)
+    Vec.resize(inout fb, fb_bytes, 0u8)
+    Sim.{
+        boids: move b,
+        fb: move fb,
+        width: w,
+        height: h,
+        frame: 0u32,
+    }
+}
+
+pub fn step_sim(inout sim: Sim, dt: f32) needs Alloc {
+    let n = Table.len(sim.boids)
+    let dt_v = f32x4.splat(dt)
+    var i: usize = 0usize
+    loop {
+        if (i + 4usize) > n {
+            break
+        }
+        let x4 = f32x4.load(sim.boids.col.x, i)
+        let vx4 = f32x4.load(sim.boids.col.vx, i)
+        let nx4 = x4 + (vx4 * dt_v)
+        f32x4.store(inout sim.boids.col.x, i, nx4)
+
+        let y4 = f32x4.load(sim.boids.col.y, i)
+        let vy4 = f32x4.load(sim.boids.col.vy, i)
+        let ny4 = y4 + (vy4 * dt_v)
+        f32x4.store(inout sim.boids.col.y, i, ny4)
+        i = i + 4usize
+    }
+
+    // Clear RGBA framebuffer to dark background (10, 20, 30, 255) via Slice.fill + pixel writes.
+    var fb_sl = Vec.as_mut_slice(inout sim.fb)
+    Slice.fill(inout fb_sl, 0u8)
+    let w = usize.from(sim.width)
+    let h = usize.from(sim.height)
+    let total_px = w * h
+    for p in 0usize..total_px {
+        let base = p * 4usize
+        sim.fb[base + 0usize] = 10u8
+        sim.fb[base + 1usize] = 20u8
+        sim.fb[base + 2usize] = 30u8
+        sim.fb[base + 3usize] = 255u8
+    }
+
+    // Plot each boid into the persistent RGBA framebuffer.
+    for bi in 0usize..n {
+        let xi = i32.trunc(sim.boids.col.x[bi])
+        let yi = i32.trunc(sim.boids.col.y[bi])
+        if (xi >= 0) and (yi >= 0) {
+            let ux = usize.from(xi)
+            let uy = usize.from(yi)
+            if (ux < w) and (uy < h) {
+                let off = ((uy * w) + ux) * 4usize
+                sim.fb[off + 0usize] = 255u8
+                sim.fb[off + 1usize] = u8.trunc(100u32 + (sim.frame * 10u32))
+                sim.fb[off + 2usize] = 64u8
+                sim.fb[off + 3usize] = 255u8
+            }
+        }
+    }
+
+    // Allocate and drop a temporary scratch Vec every frame to prove zero heap leak across steps.
+    var scratch = Vec.[f32].with_capacity(64usize)
+    for k in 0usize..32usize {
+        Vec.push(inout scratch, f32.from(k) * dt)
+    }
+    Vec.clear(inout scratch)
+    sim.frame = sim.frame + 1u32
+}
+
+pub fn fb_ptr(in sim: Sim) -> i64 {
+    Sys.slice_ptr(Vec.as_slice(sim.fb))
+}
+
+pub fn fb_slice(in sim: Sim) -> view [u8] {
+    Vec.as_slice(sim.fb)
+}
+
+pub fn fb_len(in sim: Sim) -> usize {
+    Vec.len(sim.fb)
+}
+
+pub fn boid_count(in sim: Sim) -> usize {
+    Table.len(sim.boids)
+}
+
+pub fn boid_x(in sim: Sim, idx: usize) -> f32 {
+    sim.boids.col.x[idx]
+}
+
+pub fn boid_y(in sim: Sim, idx: usize) -> f32 {
+    sim.boids.col.y[idx]
+}
+
+pub fn sim_frame(in sim: Sim) -> u32 {
+    sim.frame
+}
+
+pub fn destroy_sim(move sim: Sim) {}
+
+pub fn churn_vecs(iters: u32) -> i32 needs Alloc {
+    var acc: i32 = 0
+    for it in 0u32..iters {
+        var v = Vec.[i32].new()
+        for k in 0i32..64i32 {
+            Vec.push(inout v, k + i32.trunc(it))
+        }
+        let popped = Vec.pop(inout v) ?? -1
+        acc = acc + popped
+        var extra = [1, 2, 3, 4]
+        Vec.extend_from_slice(inout v, Slice.as_view(extra))
+        Vec.resize(inout v, 16usize, 0)
+        acc = acc + i32.trunc(Vec.len(v))
+        Vec.clear(inout v)
+    }
+    acc
+}
+
+@align(64)
+struct Aligned64 {
+    a: [u8; 16],
+}
+
+table OwnedRows {
+    id: u32,
+    items: Vec[i32],
+}
+
+fn check_align64_inner() -> i64 {
+    var x = Aligned64.{ a: [10u8, 20u8, 30u8, 40u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8] }
+    let ptr = Sys.slice_ptr(Slice.as_view(x.a))
+    if (ptr & 63i64) != 0i64 { return -1i64 }
+    i64.from(u32.from(x.a[0]) + u32.from(x.a[3]))
+}
+
+pub fn test_align64_stack_and_sp_restore() -> i64 {
+    // Shift $sp by 16 bytes so entry $sp into check_align64_inner is not 64-byte aligned.
+    var pad = [1u32, 2u32, 3u32, 4u32]
+    var acc: i64 = 0i64
+    // Run 2000 times: any $sp restore drift would exhaust the 64 KiB shadow stack and trap.
+    for _ in 0u32..2000u32 {
+        let r = check_align64_inner()
+        if r < 0i64 { return r }
+        acc = acc + r
+    }
+    acc + i64.from(pad[0] + pad[3])
+}
+
+fn make_vec_with_items(n: usize) -> Vec[i32] needs Alloc {
+    var v = Vec.[i32].with_capacity(n)
+    for k in 0usize..n {
+        Vec.push(inout v, i32.trunc(k) + 1)
+    }
+    v
+}
+
+fn make_f32_vec(n: usize) -> Vec[f32] needs Alloc {
+    var v = Vec.[f32].with_capacity(n)
+    for k in 0usize..n {
+        Vec.push(inout v, f32.from(k) + 1.0)
+    }
+    v
+}
+
+fn make_boids_table(n: usize) -> Boids needs Alloc {
+    var b = Boids.new(n)
+    for k in 0usize..n {
+        let fk = f32.from(k)
+        let _ = Table.push(inout b, Boids.{ x: fk + 2.0, y: fk, vx: 1.0, vy: 0.5 })
+    }
+    b
+}
+
+fn sum_vec_in(in v: Vec[i32]) -> i32 {
+    var s: i32 = 0
+    let n = Vec.len(v)
+    for i in 0usize..n {
+        s = s + v[i]
+    }
+    s
+}
+
+pub fn test_nested_owning_containers(iters: u32) -> i32 needs Alloc {
+    var acc: i32 = 0
+    for _ in 0u32..iters {
+        // Vec[Vec[i32]] owning element drop.
+        var vv = Vec.[Vec[i32]].with_capacity(4usize)
+        Vec.push(inout vv, make_vec_with_items(16usize))
+        Vec.push(inout vv, make_vec_with_items(16usize))
+        acc = acc + vv[0][3] + vv[1][5]
+        Vec.clear(inout vv)
+
+        // Table with Vec[i32] column: insert, remove (drops column), and Table drop.
+        var tbl = OwnedRows.new(4usize)
+        let r0 = Table.insert(inout tbl, OwnedRows.{ id: 1u32, items: make_vec_with_items(16usize) })
+        let _ = Table.insert(inout tbl, OwnedRows.{ id: 2u32, items: make_vec_with_items(16usize) })
+        if !Table.remove(inout tbl, r0) { return -1 }
+        acc = acc + i32.trunc(Table.len(tbl))
+
+        // Standalone TableRow with owning Vec[i32] column must drop cleanly.
+        let standalone_row = OwnedRows.{ id: 9u32, items: make_vec_with_items(16usize) }
+        acc = acc + standalone_row.items[0]
+    }
+    acc
+}
+
+pub fn test_borrow_discard_and_move(iters: u32) -> i32 needs Alloc {
+    var acc: i32 = 0
+    for _ in 0u32..iters {
+        var s = init_sim(4usize, 4u32, 4u32)
+        // Borrowing a live field into an `in` param or Vec.len must leave s.fb alive.
+        if Vec.len(s.fb) != 64usize { return -1 }
+        s.fb[0] = 77u8
+
+        var vecs = Vec.[Vec[i32]].new()
+        Vec.push(inout vecs, make_vec_with_items(8usize))
+        // Borrowing a live Vec element into an `in` param must leave vecs[0] alive.
+        let elem_sum = sum_vec_in(vecs[0])
+        if Vec.len(vecs[0]) != 8usize { return -2 }
+        acc = acc + vecs[0][2] + (elem_sum - 36)
+
+        // Moving s must zero the source slot so dropping s does not double-free.
+        var moved_sim = move s
+        if Vec.len(moved_sim.fb) != 64usize { return -3 }
+        acc = acc + i32.from(moved_sim.fb[0])
+        moved_sim.fb[1] = 88u8
+
+        // Discarding a live owning local via wildcard must not double-free at scope exit.
+        let discarded_live = make_vec_with_items(8usize)
+        let _ = discarded_live
+    }
+    acc
+}
+
+pub fn test_rvalue_temp_drops(iters: u32) -> i32 needs Alloc {
+    var acc: i32 = 0
+    for _ in 0u32..iters {
+        // Rvalue owning Vec passed to `in` parameter.
+        acc = acc + sum_vec_in(make_vec_with_items(8usize))
+        // Discarded rvalue owning Vec must drop immediately.
+        let _ = make_vec_with_items(16usize)
+        // Rvalue owning struct field projection.
+        let fr = init_sim(4usize, 4u32, 4u32).frame
+        acc = acc + i32.trunc(fr)
+        // Rvalue owning array [Vec[i32]; 2] through Slice.len, plus rvalue Vec indexing and Vec.len.
+        acc = acc + i32.trunc(Slice.len([make_vec_with_items(8usize), make_vec_with_items(8usize)]))
+        acc = acc + make_vec_with_items(16usize)[3]
+        acc = acc + i32.trunc(Vec.len(make_vec_with_items(16usize)))
+        // Rvalue owning Table through Table.len, Table.is_alive, and t.col.<field>.
+        acc = acc + i32.trunc(Table.len(make_boids_table(8usize)))
+        if Table.is_alive(make_boids_table(8usize), Id.[Boids].NULL) { return -1 }
+        let fv = make_f32_vec(8usize)
+        let v4 = f32x4.load(Vec.as_slice(fv), 0usize)
+        acc = acc + i32.trunc(v4.x)
+        acc = acc + i32.trunc(make_boids_table(8usize).col.x[0])
+    }
+    acc
+}
+
+pub fn test_option_none_vec(iters: u32) -> i32 needs Alloc {
+    var acc: i32 = 0
+    for _ in 0u32..iters {
+        let _ = Option.[Vec[i32]].None
+        let o: Option[Vec[i32]] = Option.[Vec[i32]].None
+        let v = o ?? make_vec_with_items(8usize)
+        acc = acc + sum_vec_in(v)
+    }
+    acc
+}
+
+@tailcall
+pub fn test_tailcall_rvalue_temp(n: u32, acc: i32) -> i32 needs Alloc {
+    if n == 0u32 {
+        return acc
+    }
+    test_tailcall_rvalue_temp(n - 1u32, acc + sum_vec_in(make_vec_with_items(8usize)))
+}
+
+pub fn trap_sparse_col() -> i32 needs Alloc {
+    var t = Entities.new(4usize)
+    let id0 = Table.insert(inout t, Entities.{ val: 10, tag: 1u8 })
+    let _ = Table.insert(inout t, Entities.{ val: 20, tag: 2u8 })
+    let _ = Table.remove(inout t, id0)
+    // Table is now sparse (alive_count != len), so col access must trap.
+    t.col.val[0]
+}
+
+pub fn trap_simd_oob() -> f32 needs Alloc {
+    let v = make_f32_vec(8usize)
+    let r = f32x4.load(Vec.as_slice(v), 5usize)
+    r.x
+}
+
+pub fn trap_simd_short() -> f32 needs Alloc {
+    let v = make_f32_vec(2usize)
+    let r = f32x4.load(Vec.as_slice(v), 0usize)
+    r.x
+}
+
+pub fn trap_slice_sub_oob() -> usize needs Alloc {
+    let v = make_vec_with_items(4usize)
+    Slice.len(Slice.sub(Vec.as_slice(v), 2usize, 10usize))
+}
+
+pub fn test_table_lifecycle() -> i32 needs Alloc {
+    var t = Entities.new(4usize)
+    let id0 = Table.insert(inout t, Entities.{ val: 100, tag: 1u8 })
+    let id1 = Table.insert(inout t, Entities.{ val: 200, tag: 2u8 })
+    let id2 = Table.insert(inout t, Entities.{ val: 300, tag: 3u8 })
+    if Table.len(t) != 3usize { return -1 }
+    if !Table.is_alive(t, id1) { return -2 }
+    if !Table.remove(inout t, id1) { return -3 }
+    if Table.is_alive(t, id1) { return -4 }
+    if Table.len(t) != 2usize { return -5 }
+    // Re-insert reuses the tombstoned slot with a bumped generation. Stale id1 remains dead.
+    let id3 = Table.insert(inout t, Entities.{ val: 400, tag: 4u8 })
+    if Table.is_alive(t, id1) { return -6 }
+    if !Table.is_alive(t, id3) { return -7 }
+    let r0 = Table.get(t, id0) ?? Entities.{ val: -10, tag: 0u8 }
+    let r1 = Table.get(t, id1) ?? Entities.{ val: -20, tag: 0u8 }
+    let r2 = Table.get(t, id2) ?? Entities.{ val: -30, tag: 0u8 }
+    let r3 = Table.get(t, id3) ?? Entities.{ val: -40, tag: 0u8 }
+    r0.val + r1.val + r2.val + r3.val
+}
+
+fn main() -> i32 needs Alloc {
+    test_table_lifecycle()
+}
+)";
+
+void runOptionalWasmValidate(const std::filesystem::path& wasmPath)
+{
+    if (!StriaTest::hasExecutableInPath("wasm-validate")) {
+        return;
+    }
+    const ProcResult val = runCommand({"wasm-validate", "--enable-all", wasmPath.string()});
+    ASSERT_EQ(val.exitCode, 0) << "wasm-validate failed:\n" << val.stderrText;
+}
+
+void runNodePersistentSoaSim(const std::filesystem::path& wasmPath, const std::filesystem::path& workDir, bool isMem64)
+{
+    if (!StriaTest::hasExecutableInPath("node")) {
+        return;
+    }
+    const auto scriptPath = workDir / (isMem64 ? "verify_soa_sim_64.mjs" : "verify_soa_sim_32.mjs");
+    const std::string ptrCast = isMem64 ? "BigInt" : "Number";
+    const std::string js =
+        "import fs from 'node:fs';\n"
+        "const bytes = fs.readFileSync(process.argv[2]);\n"
+        "if (!WebAssembly.validate(bytes)) { console.error('WebAssembly.validate failed'); process.exit(2); }\n"
+        "const { instance } = await WebAssembly.instantiate(bytes, {});\n"
+        "const ex = instance.exports;\n"
+        "const P = (n) => " + ptrCast + "(n);\n"
+        "const check = (name, got, want) => {\n"
+        "    if (got !== want) { console.error(`${name}: got=${got} want=${want}`); process.exit(3); }\n"
+        "};\n"
+        "const checkNear = (name, got, want) => {\n"
+        "    if (Math.abs(got - want) > 1e-4) { console.error(`${name}: got=${got} want=${want}`); process.exit(3); }\n"
+        "};\n"
+        "// 1. Verify Table insert/remove/is_alive/get/slot-reuse lifecycle.\n"
+        "// r0=100, r1(stale)=-20, r2=300, r3=400 => 780.\n"
+        "check('table_lifecycle', ex.test_table_lifecycle(), 780);\n"
+        "// 2. Allocate persistent Sim state in linear memory and run multiple steps.\n"
+        "const simSize = Number(ex.sim_size());\n"
+        "if (simSize < 32) { console.error(`unexpected sim_size=${simSize}`); process.exit(3); }\n"
+        "const simPtr = ex.__stria_alloc(P(simSize), P(16));\n"
+        "if (Number(simPtr) < 131072) { console.error(`heap ptr collided with stack: ${simPtr}`); process.exit(3); }\n"
+        "const W = 16, H = 16, N = 8;\n"
+        "ex.init_sim(simPtr, P(N), W, H);\n"
+        "check('boid_count', Number(ex.boid_count(simPtr)), N);\n"
+        "check('fb_len', Number(ex.fb_len(simPtr)), W * H * 4);\n"
+        "checkNear('init_x0', ex.boid_x(simPtr, P(0)), 0.0);\n"
+        "checkNear('init_x5', ex.boid_x(simPtr, P(5)), 5.0);\n"
+        "// Step 1 (dt=1.0): x[0]=1.0, y[0]=0.5 -> pixel (1,0) gets (255, 100, 64, 255).\n"
+        "ex.step_sim(simPtr, 1.0);\n"
+        "check('frame1', ex.sim_frame(simPtr), 1);\n"
+        "checkNear('step1_x0', ex.boid_x(simPtr, P(0)), 1.0);\n"
+        "checkNear('step1_x7', ex.boid_x(simPtr, P(7)), 8.0);\n"
+        "let fbOff = Number(ex.fb_ptr(simPtr));\n"
+        "const slSlot = ex.__stria_alloc(P(16), P(8));\n"
+        "ex.fb_slice(slSlot, simPtr);\n"
+        "const slView = new DataView(ex.memory.buffer, Number(slSlot), 16);\n"
+        "const slData = " + std::string(isMem64 ? "Number(slView.getBigUint64(0, true))" : "slView.getUint32(0, true)") + ";\n"
+        "const slLen = " + std::string(isMem64 ? "Number(slView.getBigUint64(8, true))" : "slView.getUint32(4, true)") + ";\n"
+        "check('fb_slice_data_eq_ptr', slData, fbOff);\n"
+        "check('fb_slice_len', slLen, W * H * 4);\n"
+        "ex.__stria_free(slSlot);\n"
+        "let fb = new Uint8ClampedArray(ex.memory.buffer, fbOff, W * H * 4);\n"
+        "check('px0_bg_r', fb[0], 10);\n"
+        "check('px0_bg_a', fb[3], 255);\n"
+        "check('px1_boid_r', fb[4], 255);\n"
+        "check('px1_boid_g', fb[5], 100);\n"
+        "check('px1_boid_b', fb[6], 64);\n"
+        "check('px1_boid_a', fb[7], 255);\n"
+        "// Step 2 (dt=1.0): x[0]=2.0, y[0]=1.0 -> pixel (2,1) gets (255, 110, 64, 255).\n"
+        "ex.step_sim(simPtr, 1.0);\n"
+        "check('frame2', ex.sim_frame(simPtr), 2);\n"
+        "checkNear('step2_x0', ex.boid_x(simPtr, P(0)), 2.0);\n"
+        "checkNear('step2_y0', ex.boid_y(simPtr, P(0)), 1.0);\n"
+        "fbOff = Number(ex.fb_ptr(simPtr));\n"
+        "fb = new Uint8ClampedArray(ex.memory.buffer, fbOff, W * H * 4);\n"
+        "const px21 = (1 * W + 2) * 4;\n"
+        "check('px21_boid_r', fb[px21 + 0], 255);\n"
+        "check('px21_boid_g', fb[px21 + 1], 110);\n"
+        "check('px21_boid_b', fb[px21 + 2], 64);\n"
+        "check('px21_boid_a', fb[px21 + 3], 255);\n"
+        "// 3. Repeated steps & heavy Vec churn must NOT grow linear memory (free-list reuse).\n"
+        "ex.churn_vecs(8);\n"
+        "const memBefore = ex.memory.buffer.byteLength;\n"
+        "for (let s = 0; s < 50; ++s) { ex.step_sim(simPtr, 0.25); }\n"
+        "const churnSum = ex.churn_vecs(200);\n"
+        "// Each iter: popped = 63 + it, len = 16 => sum_{it=0..199} (79 + it) = 200*79 + 19900 = 35700.\n"
+        "check('churn_sum', churnSum, 35700);\n"
+        "const memAfter = ex.memory.buffer.byteLength;\n"
+        "check('no_memory_leak', memAfter, memBefore);\n"
+        "// 4. Clean destroy + free, then verify allocator reuses freed block cleanly.\n"
+        "ex.destroy_sim(simPtr);\n"
+        "ex.__stria_free(simPtr);\n"
+        "const simPtr2 = ex.__stria_alloc(P(simSize), P(16));\n"
+        "if (Number(simPtr2) <= 0) { console.error('realloc after free failed'); process.exit(3); }\n"
+        "ex.__stria_free(simPtr2);\n"
+        "check('no_leak_after_free_reuse', ex.memory.buffer.byteLength, memBefore);\n"
+        "// 5. Test align > 16 (32 and 64) alloc/realloc/free + @align(64) stack local.\n"
+        "for (const al of [32, 64]) {\n"
+        "    const p = ex.__stria_alloc(P(48), P(al));\n"
+        "    check(`align_${al}_mod`, Number(p) % al, 0);\n"
+        "    let u8v = new Uint8Array(ex.memory.buffer, Number(p), 48);\n"
+        "    for (let i = 0; i < 48; ++i) { u8v[i] = (i * 7 + al) & 0xFF; }\n"
+        "    const p2 = ex.__stria_realloc(p, P(192), P(al));\n"
+        "    check(`realloc_align_${al}_mod`, Number(p2) % al, 0);\n"
+        "    u8v = new Uint8Array(ex.memory.buffer, Number(p2), 48);\n"
+        "    for (let i = 0; i < 48; ++i) { check(`realloc_align_${al}_b${i}`, u8v[i], (i * 7 + al) & 0xFF); }\n"
+        "    ex.__stria_free(p2);\n"
+        "}\n"
+        "// 2000 * (10 + 40) + (1 + 4) = 100005.\n"
+        "check('align64_stack', Number(ex.test_align64_stack_and_sp_restore()), 100005);\n"
+        "// 6. Test __stria_free validation and post-coalesce double-free trap.\n"
+        "const mustTrap = (name, fn) => {\n"
+        "    let trapped = false;\n"
+        "    try { fn(); } catch (e) { trapped = e instanceof WebAssembly.RuntimeError; }\n"
+        "    if (!trapped) { console.error(`${name}: expected trap`); process.exit(3); }\n"
+        "};\n"
+        "ex.__stria_free(P(0)); // Null free is a no-op.\n"
+        "mustTrap('free_lt16', () => ex.__stria_free(P(8)));\n"
+        "mustTrap('free_static_region_1024', () => ex.__stria_free(P(1024)));\n"
+        "mustTrap('free_stack_region', () => ex.__stria_free(P(65536)));\n"
+        "mustTrap('free_init_sp', () => ex.__stria_free(P(131072)));\n"
+        "mustTrap('free_oob', () => ex.__stria_free(P(0x70000000)));\n"
+        "const c1 = ex.__stria_alloc(P(8192), P(16));\n"
+        "const c2 = ex.__stria_alloc(P(8192), P(16));\n"
+        "check('c2_adjacent_to_c1', Number(c2), Number(c1) + 8192 + 16);\n"
+        "mustTrap('free_unaligned', () => ex.__stria_free(c1 + P(4)));\n"
+        "ex.__stria_free(c1);\n"
+        "ex.__stria_free(c2); // Backward coalesces with c1.\n"
+        "mustTrap('double_free_coalesced_c2', () => ex.__stria_free(c2));\n"
+        "mustTrap('double_free_c1', () => ex.__stria_free(c1));\n"
+        "const c3 = ex.__stria_alloc(P(8192), P(16));\n"
+        "if (Number(c3) <= 0) { console.error('alloc after double-free guard failed'); process.exit(3); }\n"
+        "ex.__stria_free(c3);\n"
+        "// 7. Test owning elements inside Vec[Vec], Table with Vec col, TableRow drop, borrow discard, move, Option.None, tailcall temps, and rvalue temps.\n"
+        "check('nested_warmup', ex.test_nested_owning_containers(2), 2 * (4 + 6 + 1 + 1));\n"
+        "check('borrow_move_warmup', ex.test_borrow_discard_and_move(2), 2 * (3 + 77));\n"
+        "check('rvalue_warmup', ex.test_rvalue_temp_drops(2), 2 * (36 + 0 + 2 + 4 + 16 + 8 + 1 + 2));\n"
+        "check('option_none_warmup', ex.test_option_none_vec(2), 2 * 36);\n"
+        "check('tailcall_temp_warmup', ex.test_tailcall_rvalue_temp(2, 0), 2 * 36);\n"
+        "const memStable = ex.memory.buffer.byteLength;\n"
+        "check('nested_100', ex.test_nested_owning_containers(100), 100 * 12);\n"
+        "check('borrow_move_100', ex.test_borrow_discard_and_move(100), 100 * 80);\n"
+        "check('rvalue_100', ex.test_rvalue_temp_drops(100), 100 * 69);\n"
+        "check('option_none_100', ex.test_option_none_vec(100), 100 * 36);\n"
+        "check('tailcall_temp_100', ex.test_tailcall_rvalue_temp(100, 0), 100 * 36);\n"
+        "check('zero_page_growth_owning_and_rvalues', ex.memory.buffer.byteLength, memStable);\n"
+        "// 8. Test sparse t.col.<field>, SIMD OOB, and Slice.sub OOB traps.\n"
+        "mustTrap('trap_sparse_col', () => ex.trap_sparse_col());\n"
+        "mustTrap('trap_simd_oob', () => ex.trap_simd_oob());\n"
+        "mustTrap('trap_simd_short', () => ex.trap_simd_short());\n"
+        "mustTrap('trap_slice_sub_oob', () => ex.trap_slice_sub_oob());\n"
+        "console.log('WASM_SOA_SIM_OK');\n";
+    ASSERT_TRUE(StriaTest::writeTextFile(scriptPath, js));
+    const ProcResult run = runCommand({"node", scriptPath.string(), wasmPath.string()});
+    ASSERT_EQ(run.exitCode, 0) << "stdout:\n" << run.stdoutText << "\nstderr:\n" << run.stderrText;
+    EXPECT_NE(run.stdoutText.find("WASM_SOA_SIM_OK"), std::string::npos) << run.stdoutText;
+}
+
+TEST(NativeTargetsTest, WasmPersistentHeapVecTableSoaSimBootstrapAndSelfHost)
+{
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
+    const auto dir = StriaTest::makeUniqueTempDir("stria_target_wasm_soa_sim");
+    ASSERT_FALSE(dir.empty());
+    const StriaTest::TempDirGuard guard(dir);
+
+    const auto pkgDir = guard.path() / "pkg";
+    const auto srcPath = pkgDir / "src" / "main.stria";
+    ASSERT_TRUE(StriaTest::writeTextFile(pkgDir / "stria.toml", R"([package]
+name = "wasm_persistent_soa_sim"
+version = "0.1.0"
+edition = "2026"
+entry = "src/main.stria"
+ffi_modules = ["wasm_persistent_soa_sim"]
+)"));
+    ASSERT_TRUE(StriaTest::writeTextFile(srcPath, kWasmPersistentSoaSimSource));
+
+    const std::vector<std::string> expectedExports = {
+        "memory",
+        "main",
+        "sim_size",
+        "init_sim",
+        "step_sim",
+        "fb_ptr",
+        "fb_slice",
+        "fb_len",
+        "boid_count",
+        "boid_x",
+        "boid_y",
+        "sim_frame",
+        "destroy_sim",
+        "churn_vecs",
+        "test_align64_stack_and_sp_restore",
+        "test_nested_owning_containers",
+        "test_borrow_discard_and_move",
+        "test_rvalue_temp_drops",
+        "test_option_none_vec",
+        "test_tailcall_rvalue_temp",
+        "trap_sparse_col",
+        "trap_simd_oob",
+        "trap_simd_short",
+        "trap_slice_sub_oob",
+        "test_table_lifecycle",
+        "__stria_alloc",
+        "__stria_free",
+        "__stria_realloc",
+    };
+
+    // 1. Bootstrap compiler: wasm32 and wasm64.
+    const auto bootWasm32 = guard.path() / "soa_sim_boot32.wasm";
+    const ProcResult b32 =
+        runCommand({STRIA_BIN_PATH, "build-native", pkgDir.string(), "--target", "wasm32", "-o", bootWasm32.string()});
+    ASSERT_EQ(b32.exitCode, 0) << b32.stderrText;
+    EXPECT_TRUE(b32.stderrText.empty()) << b32.stderrText;
+    std::string boot32Bytes;
+    ASSERT_NO_FATAL_FAILURE(verifyWasmBinaryStructure(bootWasm32, boot32Bytes, expectedExports, false));
+    ASSERT_NO_FATAL_FAILURE(runOptionalWasmValidate(bootWasm32));
+    ASSERT_NO_FATAL_FAILURE(runNodePersistentSoaSim(bootWasm32, guard.path(), false));
+    if (StriaTest::hasExecutableInPath("wasmtime")) {
+        const ProcResult wt = runCommand({"wasmtime", "--invoke", "main", bootWasm32.string()});
+        ASSERT_EQ(wt.exitCode, 0) << wt.stderrText;
+        EXPECT_NE(wt.stdoutText.find("780"), std::string::npos) << wt.stdoutText;
+    }
+
+    const auto bootWasm64 = guard.path() / "soa_sim_boot64.wasm";
+    const ProcResult b64 =
+        runCommand({STRIA_BIN_PATH, "build-native", pkgDir.string(), "--target", "wasm64", "-o", bootWasm64.string()});
+    ASSERT_EQ(b64.exitCode, 0) << b64.stderrText;
+    EXPECT_TRUE(b64.stderrText.empty()) << b64.stderrText;
+    std::string boot64Bytes;
+    ASSERT_NO_FATAL_FAILURE(verifyWasmBinaryStructure(bootWasm64, boot64Bytes, expectedExports, true));
+    ASSERT_NO_FATAL_FAILURE(runOptionalWasmValidate(bootWasm64));
+    ASSERT_NO_FATAL_FAILURE(runNodePersistentSoaSim(bootWasm64, guard.path(), true));
+
+#if defined(__linux__) && defined(__x86_64__)
+    // 2. Self-hosted native compiler: wasm32 and wasm64 dual-compiler parity.
+    const auto compilers = StriaTest::detectCCompilers();
+    ASSERT_FALSE(compilers.empty());
+    const auto selfHostNative = StriaTest::ensureSelfHostNative(compilers[0]);
+    ASSERT_TRUE(selfHostNative.has_value()) << selfHostNative.error();
+
+    const auto selfWasm32 = guard.path() / "soa_sim_self32.wasm";
+    const ProcResult s32 = runCommand({selfHostNative->native.string(), "build-native", pkgDir.string(), "--target",
+                                       "wasm32", "-o", selfWasm32.string()});
+    ASSERT_EQ(s32.exitCode, 0) << s32.stderrText;
+    EXPECT_TRUE(s32.stderrText.empty()) << s32.stderrText;
+    std::string self32Bytes;
+    ASSERT_NO_FATAL_FAILURE(verifyWasmBinaryStructure(selfWasm32, self32Bytes, expectedExports, false));
+    ASSERT_NO_FATAL_FAILURE(runOptionalWasmValidate(selfWasm32));
+    ASSERT_NO_FATAL_FAILURE(runNodePersistentSoaSim(selfWasm32, guard.path(), false));
+
+    const auto selfWasm64 = guard.path() / "soa_sim_self64.wasm";
+    const ProcResult s64 = runCommand({selfHostNative->native.string(), "build-native", pkgDir.string(), "--target",
+                                       "wasm64", "-o", selfWasm64.string()});
+    ASSERT_EQ(s64.exitCode, 0) << s64.stderrText;
+    EXPECT_TRUE(s64.stderrText.empty()) << s64.stderrText;
+    std::string self64Bytes;
+    ASSERT_NO_FATAL_FAILURE(verifyWasmBinaryStructure(selfWasm64, self64Bytes, expectedExports, true));
+    ASSERT_NO_FATAL_FAILURE(runOptionalWasmValidate(selfWasm64));
+    ASSERT_NO_FATAL_FAILURE(runNodePersistentSoaSim(selfWasm64, guard.path(), true));
+#endif
+}
+
 } // namespace NativeTargetsDetail
