@@ -7,6 +7,7 @@
 #include "CacheDir.h"
 #include "Diag.h"
 #include "Lexer.h"
+#include "LinearRegex.h"
 #include "Manifest.h"
 #include "ModuleGraph.h"
 #include "Rvsdg.h"
@@ -846,6 +847,40 @@ bool containsSubstr(std::string_view haystack, std::string_view needle)
     return haystack.find(needle) != std::string_view::npos;
 }
 
+struct CompiledNameFilter
+{
+    std::string effectiveFilter;
+    std::optional<LinearRegex> regex;
+
+    [[nodiscard]] bool active() const
+    {
+        return !effectiveFilter.empty();
+    }
+
+    [[nodiscard]] bool matches(std::string_view text) const
+    {
+        if (regex.has_value()) {
+            return regex->isMatch(text);
+        }
+        return containsSubstr(text, effectiveFilter);
+    }
+};
+
+std::expected<CompiledNameFilter, std::string> compileNameFilter(std::string_view raw, bool forceRegex)
+{
+    const ParsedFilterPattern parsed = parseFilterPattern(raw, forceRegex);
+    CompiledNameFilter out;
+    out.effectiveFilter = parsed.pattern;
+    if (parsed.isRegex) {
+        auto compiled = LinearRegex::compile(parsed.pattern);
+        if (!compiled) {
+            return std::unexpected("invalid regex filter: " + compiled.error());
+        }
+        out.regex = std::move(*compiled);
+    }
+    return out;
+}
+
 std::string formatCTypeRef(const CTypeRef& t)
 {
     std::string out;
@@ -1415,6 +1450,12 @@ bool isDirectHeaderPath(const std::filesystem::path& p)
 
 QueryResult querySymbols(const SymbolsQueryOptions& opts)
 {
+    const auto compiledFilter = compileNameFilter(opts.nameFilter, opts.filterIsRegex);
+    if (!compiledFilter) {
+        return makeQueryError(compiledFilter.error());
+    }
+    const CompiledNameFilter& nameFilter = *compiledFilter;
+
     LoadedCheckedProgram lcp;
     std::string err;
     if (!loadAndCheckForQuery(opts.path, lcp, err)) {
@@ -1454,8 +1495,7 @@ QueryResult querySymbols(const SymbolsQueryOptions& opts)
                 continue;
             }
             const std::string_view fnName = lcp.strings.view(fn.name);
-            if (!containsSubstr(fnName, opts.nameFilter)
-                && !containsSubstr(lm.pathStr + "." + std::string(fnName), opts.nameFilter)) {
+            if (!nameFilter.matches(fnName) && !nameFilter.matches(lm.pathStr + "." + std::string(fnName))) {
                 continue;
             }
             fns.push_back(fi);
@@ -1478,7 +1518,7 @@ QueryResult querySymbols(const SymbolsQueryOptions& opts)
                 continue;
             }
             const std::string name(lcp.strings.view(si.name));
-            if (!containsSubstr(name, opts.nameFilter) && !containsSubstr(lm.pathStr + "." + name, opts.nameFilter)) {
+            if (!nameFilter.matches(name) && !nameFilter.matches(lm.pathStr + "." + name)) {
                 continue;
             }
             typeEntries.push_back(TypeEntry{name,
@@ -1494,7 +1534,7 @@ QueryResult querySymbols(const SymbolsQueryOptions& opts)
                 continue;
             }
             const std::string name(lcp.strings.view(ti.name));
-            if (!containsSubstr(name, opts.nameFilter) && !containsSubstr(lm.pathStr + "." + name, opts.nameFilter)) {
+            if (!nameFilter.matches(name) && !nameFilter.matches(lm.pathStr + "." + name)) {
                 continue;
             }
             typeEntries.push_back(
@@ -1506,7 +1546,7 @@ QueryResult querySymbols(const SymbolsQueryOptions& opts)
                 continue;
             }
             const std::string name(lcp.strings.view(ei.name));
-            if (!containsSubstr(name, opts.nameFilter) && !containsSubstr(lm.pathStr + "." + name, opts.nameFilter)) {
+            if (!nameFilter.matches(name) && !nameFilter.matches(lm.pathStr + "." + name)) {
                 continue;
             }
             typeEntries.push_back(TypeEntry{name,
@@ -1522,7 +1562,7 @@ QueryResult querySymbols(const SymbolsQueryOptions& opts)
                 continue;
             }
             const std::string name(lcp.strings.view(di.name));
-            if (!containsSubstr(name, opts.nameFilter) && !containsSubstr(lm.pathStr + "." + name, opts.nameFilter)) {
+            if (!nameFilter.matches(name) && !nameFilter.matches(lm.pathStr + "." + name)) {
                 continue;
             }
             typeEntries.push_back(TypeEntry{name,
@@ -1537,7 +1577,7 @@ QueryResult querySymbols(const SymbolsQueryOptions& opts)
                 continue;
             }
             const std::string name(lcp.strings.view(ta.name));
-            if (!containsSubstr(name, opts.nameFilter) && !containsSubstr(lm.pathStr + "." + name, opts.nameFilter)) {
+            if (!nameFilter.matches(name) && !nameFilter.matches(lm.pathStr + "." + name)) {
                 continue;
             }
             typeEntries.push_back(TypeEntry{name,
@@ -1554,8 +1594,7 @@ QueryResult querySymbols(const SymbolsQueryOptions& opts)
             if (cap.isBuiltin || cap.moduleId != modId) {
                 continue;
             }
-            if (!containsSubstr(cap.nameStr, opts.nameFilter)
-                && !containsSubstr(lm.pathStr + "." + cap.nameStr, opts.nameFilter)) {
+            if (!nameFilter.matches(cap.nameStr) && !nameFilter.matches(lm.pathStr + "." + cap.nameStr)) {
                 continue;
             }
             capIndices.push_back(ci);
@@ -1568,7 +1607,7 @@ QueryResult querySymbols(const SymbolsQueryOptions& opts)
                 continue;
             }
             const std::string name(lcp.strings.view(cs.name));
-            if (!containsSubstr(name, opts.nameFilter) && !containsSubstr(lm.pathStr + "." + name, opts.nameFilter)) {
+            if (!nameFilter.matches(name) && !nameFilter.matches(lm.pathStr + "." + name)) {
                 continue;
             }
             capsetIndices.push_back(csi);
@@ -1581,7 +1620,7 @@ QueryResult querySymbols(const SymbolsQueryOptions& opts)
                 continue;
             }
             const std::string name(lcp.strings.view(c.name));
-            if (!containsSubstr(name, opts.nameFilter) && !containsSubstr(lm.pathStr + "." + name, opts.nameFilter)) {
+            if (!nameFilter.matches(name) && !nameFilter.matches(lm.pathStr + "." + name)) {
                 continue;
             }
             constIndices.push_back(ki);
@@ -1593,15 +1632,14 @@ QueryResult querySymbols(const SymbolsQueryOptions& opts)
             if (t.moduleId != modId) {
                 continue;
             }
-            if (!containsSubstr(t.name, opts.nameFilter)
-                && !containsSubstr(lm.pathStr + "::" + t.name, opts.nameFilter)) {
+            if (!nameFilter.matches(t.name) && !nameFilter.matches(lm.pathStr + "::" + t.name)) {
                 continue;
             }
             testIndices.push_back(ti);
         }
 
-        if (!opts.nameFilter.empty() && fns.empty() && typeEntries.empty() && capIndices.empty()
-            && capsetIndices.empty() && constIndices.empty() && testIndices.empty()) {
+        if (nameFilter.active() && fns.empty() && typeEntries.empty() && capIndices.empty() && capsetIndices.empty()
+            && constIndices.empty() && testIndices.empty()) {
             continue;
         }
 
@@ -3106,6 +3144,12 @@ QueryResult queryHeader(const HeaderQueryOptions& opts)
         }
     }
 
+    const auto compiledFilter = compileNameFilter(opts.filter, opts.filterIsRegex);
+    if (!compiledFilter) {
+        return makeQueryError(compiledFilter.error());
+    }
+    const CompiledNameFilter& nameFilter = *compiledFilter;
+
     std::vector<CIndexRequest> requests;
     const std::filesystem::path inputPath(opts.path);
     std::error_code ec;
@@ -3295,10 +3339,10 @@ QueryResult queryHeader(const HeaderQueryOptions& opts)
         json += ",\"records\":[";
         bool firstRec = true;
         for (const auto& r : idx.records) {
-            bool matches = containsSubstr(r.name, opts.filter);
+            bool matches = nameFilter.matches(r.name);
             if (!matches) {
                 for (const auto& m : r.methods) {
-                    if (containsSubstr(m.name, opts.filter)) {
+                    if (nameFilter.matches(m.name)) {
                         matches = true;
                         break;
                     }
@@ -3306,7 +3350,7 @@ QueryResult queryHeader(const HeaderQueryOptions& opts)
             }
             if (!matches) {
                 for (const auto& c : r.ctors) {
-                    if (containsSubstr(c.name, opts.filter)) {
+                    if (nameFilter.matches(c.name)) {
                         matches = true;
                         break;
                     }
@@ -3384,10 +3428,10 @@ QueryResult queryHeader(const HeaderQueryOptions& opts)
         json += ",\"enums\":[";
         bool firstEnum = true;
         for (const auto& e : idx.enums) {
-            bool matches = containsSubstr(e.name, opts.filter);
+            bool matches = nameFilter.matches(e.name);
             if (!matches) {
                 for (const auto& v : e.values) {
-                    if (containsSubstr(v.name, opts.filter)) {
+                    if (nameFilter.matches(v.name)) {
                         matches = true;
                         break;
                     }
@@ -3430,7 +3474,7 @@ QueryResult queryHeader(const HeaderQueryOptions& opts)
         json += ",\"typedefs\":[";
         bool firstTd = true;
         for (const auto& td : idx.typedefs) {
-            if (!containsSubstr(td.name, opts.filter)) {
+            if (!nameFilter.matches(td.name)) {
                 continue;
             }
             if (!firstTd) {
@@ -3450,7 +3494,7 @@ QueryResult queryHeader(const HeaderQueryOptions& opts)
         json += ",\"functions\":[";
         bool firstFn = true;
         for (const auto& fn : idx.functions) {
-            if (!containsSubstr(fn.name, opts.filter)) {
+            if (!nameFilter.matches(fn.name)) {
                 continue;
             }
             if (!firstFn) {
@@ -3476,7 +3520,7 @@ QueryResult queryHeader(const HeaderQueryOptions& opts)
         json += ",\"macros\":[";
         bool firstMacro = true;
         for (const auto& m : idx.macros) {
-            if (!containsSubstr(m.name, opts.filter)) {
+            if (!nameFilter.matches(m.name)) {
                 continue;
             }
             if (!firstMacro) {

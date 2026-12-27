@@ -1756,6 +1756,122 @@ test "sum matches" {
     }
 }
 
+TEST(SelfHostCliWorkflowsTest, TestFilterRegexDelimiterAndLiteralBackwardsCompatibility)
+{
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
+    const auto selfHost = StriaTest::ensureSelfHostNative();
+    ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
+
+    const auto root = StriaTest::makeUniqueTempDir("stria_sh_cli_test_regex");
+    ASSERT_FALSE(root.empty());
+    const StriaTest::TempDirGuard guard(root);
+
+    const auto projDir = guard.path() / "regex_proj";
+    ASSERT_TRUE(StriaTest::writeTextFile(projDir / "stria.toml", R"([package]
+name = "regex_proj"
+version = "0.1.0"
+edition = "2026"
+entry = "src/main.stria"
+)"));
+    ASSERT_TRUE(StriaTest::writeTextFile(projDir / "src" / "main.stria", R"stria(module main
+
+fn main() -> i32 {
+    0
+}
+
+test "math_add" {
+    assert(1 + 2 == 3)
+}
+
+test "math_mul" {
+    assert(2 * 3 == 6)
+}
+
+test "math_sub" {
+    assert(5 - 2 == 3)
+}
+
+test "other.case (v1)" {
+    assert(true)
+}
+
+test "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" {
+    assert(true)
+}
+)stria"));
+
+    const auto cacheDir = guard.path() / "cache";
+    const StriaTest::ScopedSetEnv pinCache("STRIA_CACHE_DIR", cacheDir.string());
+
+    auto verifyTestRegex = [&](const std::string& binPath, std::string_view label) {
+        SCOPED_TRACE(std::string(label));
+
+        // 1. Explicit `--filter-regex` selects exact anchored alternation.
+        const ProcResult listRe = runCommand(
+            {binPath, "test", "--list", "--json", "--filter-regex", "^main::math_(add|mul)$", projDir.string()});
+        ASSERT_EQ(listRe.exitCode, 0) << listRe.stdoutText << "\n" << listRe.stderrText;
+        EXPECT_NE(listRe.stdoutText.find("\"ok\":true"), std::string::npos) << listRe.stdoutText;
+        EXPECT_NE(listRe.stdoutText.find("\"main::math_add\""), std::string::npos) << listRe.stdoutText;
+        EXPECT_NE(listRe.stdoutText.find("\"main::math_mul\""), std::string::npos) << listRe.stdoutText;
+        EXPECT_EQ(listRe.stdoutText.find("math_sub"), std::string::npos) << listRe.stdoutText;
+        EXPECT_EQ(listRe.stdoutText.find("other.case"), std::string::npos) << listRe.stdoutText;
+
+        const ProcResult runRe =
+            runCommand({binPath, "test", "--filter-regex=^main::math_(add|mul)$", projDir.string()});
+        ASSERT_EQ(runRe.exitCode, 0) << runRe.stdoutText << "\n" << runRe.stderrText;
+        EXPECT_NE(runRe.stdoutText.find("PASS main::math_add"), std::string::npos) << runRe.stdoutText;
+        EXPECT_NE(runRe.stdoutText.find("PASS main::math_mul"), std::string::npos) << runRe.stdoutText;
+        EXPECT_EQ(runRe.stdoutText.find("math_sub"), std::string::npos) << runRe.stdoutText;
+        EXPECT_NE(runRe.stdoutText.find("2 passed, 0 failed"), std::string::npos) << runRe.stdoutText;
+
+        // 2. `/pattern/` syntax in `--filter` selects all matching tests.
+        const ProcResult runSlash = runCommand({binPath, "test", "--filter", "/^main::math_/", projDir.string()});
+        ASSERT_EQ(runSlash.exitCode, 0) << runSlash.stdoutText << "\n" << runSlash.stderrText;
+        EXPECT_NE(runSlash.stdoutText.find("PASS main::math_add"), std::string::npos) << runSlash.stdoutText;
+        EXPECT_NE(runSlash.stdoutText.find("PASS main::math_mul"), std::string::npos) << runSlash.stdoutText;
+        EXPECT_NE(runSlash.stdoutText.find("PASS main::math_sub"), std::string::npos) << runSlash.stdoutText;
+        EXPECT_EQ(runSlash.stdoutText.find("other.case"), std::string::npos) << runSlash.stdoutText;
+        EXPECT_NE(runSlash.stdoutText.find("3 passed, 0 failed"), std::string::npos) << runSlash.stdoutText;
+
+        // 3. Literal `--filter` stays 100% backwards-compatible (`.` and `(` are literal, not regex).
+        const ProcResult litMatch =
+            runCommand({binPath, "test", "--list", "--filter", "other.case (v1)", projDir.string()});
+        ASSERT_EQ(litMatch.exitCode, 0) << litMatch.stderrText;
+        EXPECT_EQ(litMatch.stdoutText, "main::other.case (v1)\n");
+
+        const ProcResult litNoWildcard =
+            runCommand({binPath, "test", "--list", "--filter", "otherXcase", projDir.string()});
+        ASSERT_EQ(litNoWildcard.exitCode, 0) << litNoWildcard.stderrText;
+        EXPECT_TRUE(litNoWildcard.stdoutText.empty()) << litNoWildcard.stdoutText;
+
+        // 4. Invalid regex fails with exit 1 in both human and JSON modes.
+        const ProcResult badHuman =
+            runCommand({binPath, "test", "--list", "--filter-regex", "[unclosed", projDir.string()});
+        EXPECT_EQ(badHuman.exitCode, 1);
+        EXPECT_NE(badHuman.stderrText.find("invalid regex filter"), std::string::npos) << badHuman.stderrText;
+
+        const ProcResult badJson =
+            runCommand({binPath, "test", "--list", "--json", "--filter", "/(unclosed/", projDir.string()});
+        EXPECT_EQ(badJson.exitCode, 1);
+        EXPECT_NE(badJson.stdoutText.find("\"ok\":false"), std::string::npos) << badJson.stdoutText;
+        EXPECT_NE(badJson.stdoutText.find("invalid regex filter"), std::string::npos) << badJson.stdoutText;
+
+        // 5. Combining `--filter` and `--filter-regex` fails with exit 1.
+        const ProcResult conflict =
+            runCommand({binPath, "test", "--list", "--filter", "math", "--filter-regex", "math", projDir.string()});
+        EXPECT_EQ(conflict.exitCode, 1);
+
+        // 6. ReDoS-safe linear-time evaluation against 31-'a' test name.
+        const ProcResult redos =
+            runCommand({binPath, "test", "--list", "--filter-regex", "^(a+)+b$", projDir.string()});
+        ASSERT_EQ(redos.exitCode, 0) << redos.stderrText;
+        EXPECT_TRUE(redos.stdoutText.empty()) << redos.stdoutText;
+    };
+
+    verifyTestRegex(STRIA_BOOTSTRAP_BIN_PATH, "stria-bootstrap");
+    verifyTestRegex(selfHost->native.string(), "self-hosted stria");
+}
+
 #endif // defined(__linux__) && defined(__x86_64__)
 
 } // namespace SelfHostCliWorkflowsDetail

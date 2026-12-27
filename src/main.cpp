@@ -9,6 +9,7 @@
 #include "EmitNative.h"
 #include "Formatter.h"
 #include "Lexer.h"
+#include "LinearRegex.h"
 #include "Linter.h"
 #include "Lockfile.h"
 #include "LspServer.h"
@@ -911,7 +912,8 @@ void printUsage()
            "[--cache-dir <dir>] [--no-cache] [--offline] [--override <name>=<path>]\n"
         << "  stria run <file.stria | dir | stria.toml> [--cc <compiler>] [--cache-dir <dir>] [--no-cache] "
            "[--symbols] [--offline] [--override <name>=<path>] [-- <args>...]\n"
-        << "  stria test <file.stria | dir | stria.toml> [--filter <substr>] [--list] [--failed] [--slowest <N>] "
+        << "  stria test <file.stria | dir | stria.toml> [--filter <substr|/regex/> | --filter-regex <regex>] [--list] "
+           "[--failed] [--slowest <N>] "
            "[--seed <u64>] [--seeds <N>] [--fuzz <N>] [--replay <last|seed|path>] [--cache-dir <dir>] "
            "[--no-tests=error|ok|warn] [--cc <compiler>] [--symbols] [--offline] [--override <name>=<path>] "
            "[--json]\n"
@@ -919,14 +921,17 @@ void printUsage()
         << "  stria new <dir> [--lib] [--name <pkg>]\n"
         << "  stria fmt [--check] <file.stria | dir>...\n"
         << "  stria lint [--fix] [--dry-run] [--json] <file.stria | dir>...\n"
-        << "  stria query symbols <path> [--module <mod>] [--filter <substr>] [--json]\n"
+        << "  stria query symbols <path> [--module <mod>] [--filter <substr|/regex/>] [--filter-regex <regex>] "
+           "[--regex] [--json]\n"
         << "  stria query type <path> <name> [--module <mod>] [--json]\n"
         << "  stria query layout <path> <TypeName> [--module <mod>] [--json]\n"
         << "  stria query cap-trace <path> <fn_name> [--cap <CapName>] [--module <mod>] [--json]\n"
         << "  stria query ir <path> [fn_name] [--module <mod>] [--json]\n"
-        << "  stria query c <path_or_header> [--filter <substr>] [--include-dir <dir>] [--define <K=V>] "
+        << "  stria query c <path_or_header> [--filter <substr|/regex/>] [--filter-regex <regex>] [--regex] "
+           "[--include-dir <dir>] [--define <K=V>] "
            "[--json]\n"
-        << "  stria query cpp <path_or_header> [--std <c++23|c++20>] [--filter <substr>] [--include-dir <dir>] "
+        << "  stria query cpp <path_or_header> [--std <c++23|c++20>] [--filter <substr|/regex/>] "
+           "[--filter-regex <regex>] [--regex] [--include-dir <dir>] "
            "[--define <K=V>] [--json]\n"
         << "  stria lsp\n"
         << "  stria mcp\n"
@@ -2158,6 +2163,8 @@ int main(int argc, char** argv)
         std::string inputPath;
         std::string filter;
         bool hasFilterCli = false;
+        bool hasLiteralFilterCli = false;
+        bool hasRegexFilterCli = false;
         std::string noTestsCli;
         bool hasNoTestsCli = false;
         std::string cc = "cc";
@@ -2194,10 +2201,24 @@ int main(int argc, char** argv)
                 } else {
                     filter = argv[++i];
                     hasFilterCli = true;
+                    hasLiteralFilterCli = true;
                 }
             } else if (arg.starts_with("--filter=")) {
                 filter = std::string(arg.substr(9));
                 hasFilterCli = true;
+                hasLiteralFilterCli = true;
+            } else if (arg == "--filter-regex") {
+                if (i + 1 >= argc) {
+                    diags.error("E_CLI_MISSING_VALUE", Stria::Span{}, "missing value for '--filter-regex'");
+                } else {
+                    filter = argv[++i];
+                    hasFilterCli = true;
+                    hasRegexFilterCli = true;
+                }
+            } else if (arg.starts_with("--filter-regex=")) {
+                filter = std::string(arg.substr(15));
+                hasFilterCli = true;
+                hasRegexFilterCli = true;
             } else if (arg == "--no-tests") {
                 if (i + 1 >= argc) {
                     diags.error("E_CLI_MISSING_VALUE", Stria::Span{}, "missing value for '--no-tests'");
@@ -2310,6 +2331,9 @@ int main(int argc, char** argv)
                 diags.error("E_CLI_EXTRA_ARG", Stria::Span{}, "unexpected extra argument '" + std::string(arg) + "'");
             }
         }
+        if (hasLiteralFilterCli && hasRegexFilterCli) {
+            diags.error("E_CLI_CONFLICTING_FLAGS", Stria::Span{}, "cannot combine '--filter' and '--filter-regex'");
+        }
         if (hasReplayCli && replayArg.empty()) {
             diags.error("E_CLI_INVALID_VALUE", Stria::Span{}, "'--replay' requires a non-empty seed, 'last', or path");
         }
@@ -2369,6 +2393,31 @@ int main(int argc, char** argv)
             }
         }
 
+        std::string effectiveFilter = filter;
+        std::optional<Stria::LinearRegex> compiledFilterRegex;
+        if (!diags.hasErrors() && hasFilterCli) {
+            const Stria::ParsedFilterPattern parsedFilter = Stria::parseFilterPattern(filter, hasRegexFilterCli);
+            effectiveFilter = parsedFilter.pattern;
+            if (parsedFilter.isRegex) {
+                auto re = Stria::LinearRegex::compile(parsedFilter.pattern);
+                if (!re) {
+                    diags.error("E_CLI_INVALID_REGEX", Stria::Span{}, "invalid regex filter: " + re.error());
+                } else {
+                    compiledFilterRegex = std::move(*re);
+                }
+            }
+        }
+        auto matchesTestFilter = [&](std::string_view fullName, std::string_view testName) -> bool {
+            if (compiledFilterRegex.has_value()) {
+                return compiledFilterRegex->isMatch(fullName) || compiledFilterRegex->isMatch(testName);
+            }
+            if (!effectiveFilter.empty()) {
+                return fullName.find(effectiveFilter) != std::string_view::npos
+                    || testName.find(effectiveFilter) != std::string_view::npos;
+            }
+            return true;
+        };
+
         const std::unordered_set<std::string> prevFailed =
             failedOnly ? readLastTestRunFailed(cacheDir) : std::unordered_set<std::string>{};
 
@@ -2426,8 +2475,7 @@ int main(int argc, char** argv)
                         }
                     }
                     const std::string fullName = lm.pathStr.empty() ? testName : (lm.pathStr + "::" + testName);
-                    if (!filter.empty() && fullName.find(filter) == std::string::npos
-                        && testName.find(filter) == std::string::npos) {
+                    if (!matchesTestFilter(fullName, testName)) {
                         continue;
                     }
                     if (failedOnly && !prevFailed.contains(fullName)) {
@@ -2484,8 +2532,7 @@ int main(int argc, char** argv)
             }
             programHasAnyTest = true;
             const std::string fullName = ti.modulePath.empty() ? ti.name : (ti.modulePath + "::" + ti.name);
-            if (!filter.empty() && fullName.find(filter) == std::string::npos
-                && ti.name.find(filter) == std::string::npos) {
+            if (!matchesTestFilter(fullName, ti.name)) {
                 continue;
             }
             if (failedOnly && !prevFailed.contains(fullName)) {
@@ -2620,7 +2667,7 @@ int main(int argc, char** argv)
         // Persist last test run failed set for `--failed`.
         {
             std::set<std::string> nextFailed;
-            if (failedOnly || !filter.empty()) {
+            if (failedOnly || !effectiveFilter.empty() || compiledFilterRegex.has_value()) {
                 const auto existingFailed = readLastTestRunFailed(cacheDir);
                 for (const auto& name : existingFailed) {
                     if (!passedNameSet.contains(name)) {
@@ -3054,6 +3101,9 @@ int main(int argc, char** argv)
         bool jsonMode = false;
         std::string moduleFilter;
         std::string nameFilter;
+        bool hasFilterFlag = false;
+        bool hasFilterRegexFlag = false;
+        bool hasRegexFlag = false;
         std::string capFilter;
         std::string cppStd = "c++23";
         std::vector<std::string> includeDirs;
@@ -3098,11 +3148,32 @@ int main(int argc, char** argv)
                 if (!takeOptVal(i, arg, nameFilter)) {
                     return emitCliError(anyJsonFlag, "missing value for '--filter'");
                 }
+                hasFilterFlag = true;
             } else if (arg.starts_with("--filter=")) {
                 if (!allowFilter) {
                     return rejectFlagForSub("--filter");
                 }
                 nameFilter = std::string(arg.substr(9));
+                hasFilterFlag = true;
+            } else if (arg == "--filter-regex") {
+                if (!allowFilter) {
+                    return rejectFlagForSub("--filter-regex");
+                }
+                if (!takeOptVal(i, arg, nameFilter)) {
+                    return emitCliError(anyJsonFlag, "missing value for '--filter-regex'");
+                }
+                hasFilterRegexFlag = true;
+            } else if (arg.starts_with("--filter-regex=")) {
+                if (!allowFilter) {
+                    return rejectFlagForSub("--filter-regex");
+                }
+                nameFilter = std::string(arg.substr(15));
+                hasFilterRegexFlag = true;
+            } else if (arg == "--regex") {
+                if (!allowFilter) {
+                    return rejectFlagForSub("--regex");
+                }
+                hasRegexFlag = true;
             } else if (arg == "--cap") {
                 if (!allowCap) {
                     return rejectFlagForSub("--cap");
@@ -3162,6 +3233,14 @@ int main(int argc, char** argv)
             }
         }
 
+        if (hasFilterFlag && hasFilterRegexFlag) {
+            return emitCliError(anyJsonFlag, "cannot combine '--filter' and '--filter-regex'");
+        }
+        if (hasRegexFlag && !hasFilterFlag && !hasFilterRegexFlag) {
+            return emitCliError(anyJsonFlag, "flag '--regex' requires '--filter'");
+        }
+        const bool filterIsRegex = hasFilterRegexFlag || hasRegexFlag;
+
         auto finishQuery = [&](const Stria::QueryResult& res) -> int {
             if (jsonMode) {
                 std::cout << res.json;
@@ -3177,8 +3256,8 @@ int main(int argc, char** argv)
             if (positional.size() != 1) {
                 return emitCliError(anyJsonFlag, "expected: stria query symbols <path>");
             }
-            return finishQuery(
-                Stria::querySymbols(Stria::SymbolsQueryOptions{positional[0], moduleFilter, nameFilter}));
+            return finishQuery(Stria::querySymbols(
+                Stria::SymbolsQueryOptions{positional[0], moduleFilter, nameFilter, filterIsRegex}));
         }
         if (sub == "type") {
             if (positional.size() != 2) {
@@ -3216,6 +3295,7 @@ int main(int argc, char** argv)
             hopts.path = positional[0];
             hopts.cppStd = cppStd;
             hopts.filter = nameFilter;
+            hopts.filterIsRegex = filterIsRegex;
             hopts.includeDirs = std::move(includeDirs);
             hopts.defines = std::move(defines);
             return finishQuery(Stria::queryHeader(hopts));

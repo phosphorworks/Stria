@@ -26,6 +26,7 @@ struct SymbolsQueryOptions
     std::string path;
     std::string moduleFilter;
     std::string nameFilter;
+    bool filterIsRegex = false;
 };
 
 struct TypeQueryOptions
@@ -56,6 +57,7 @@ struct HeaderQueryOptions
     std::string path;
     std::string cppStd = "c++23";
     std::string filter;
+    bool filterIsRegex = false;
     std::vector<std::string> includeDirs;
     std::vector<std::string> defines;
 };
