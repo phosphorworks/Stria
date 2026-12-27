@@ -64,6 +64,7 @@ enum class NodeKind : uint8_t {
     TypeView,
     TypeArray,
     TypeTuple,
+    TypeErrorUnion,
     TypeFn,
 
     // Statements

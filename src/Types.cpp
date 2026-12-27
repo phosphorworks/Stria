@@ -1324,6 +1324,33 @@ TypeLayout layoutOfImpl(const TypePool& pool, TypeId id, TypesSmallTypeSet& acti
         }
         return TypeLayout{finalSize, structAlign, true, true};
     }
+    case TypeKind::ErrorUnion: {
+        const auto& eu = pool.errorUnionInfo(id);
+        if (eu.variants.empty()) {
+            return TypeLayout{4, 4, false, true};
+        }
+        uint64_t unionSize = 0;
+        uint64_t unionAlign = 1;
+        for (TypeId vt : eu.variants) {
+            const TypeLayout vl = layoutOfImpl(pool, vt, active);
+            if (!vl.valid) {
+                return TypeLayout{};
+            }
+            unionAlign = std::max(unionAlign, vl.align);
+            unionSize = std::max(unionSize, vl.size);
+        }
+        uint64_t paddedUnionSize = 0;
+        uint64_t unionOffset = 0;
+        uint64_t endOffset = 0;
+        const uint64_t structAlign = std::max<uint64_t>(4ULL, unionAlign);
+        uint64_t finalSize = 0;
+        if (!alignUpChecked(unionSize, unionAlign, paddedUnionSize) || !alignUpChecked(4ULL, unionAlign, unionOffset)
+            || !addCheckedU64(unionOffset, paddedUnionSize, endOffset)
+            || !alignUpChecked(endOffset, structAlign, finalSize)) {
+            return TypeLayout{};
+        }
+        return TypeLayout{finalSize, structAlign, true, true};
+    }
     default:
         return TypeLayout{};
     }

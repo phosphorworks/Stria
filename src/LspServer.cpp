@@ -366,6 +366,123 @@ bool extractPosition(const JsonValue& params, uint32_t& lineOut, uint32_t& charO
     return toU32(lineVal, lineOut) && toU32(charVal, charOut);
 }
 
+bool extractRange(const JsonValue& params, LspRange& rangeOut)
+{
+    const JsonValue* rangeObj = params.find("range");
+    if (rangeObj == nullptr || rangeObj->kind != JsonValue::Kind::Object) {
+        return false;
+    }
+    const JsonValue* startObj = rangeObj->find("start");
+    const JsonValue* endObj = rangeObj->find("end");
+    if (startObj == nullptr || startObj->kind != JsonValue::Kind::Object || endObj == nullptr
+        || endObj->kind != JsonValue::Kind::Object) {
+        return false;
+    }
+    auto readPos = [](const JsonValue& obj, LspPosition& posOut) -> bool {
+        const JsonValue* lv = obj.find("line");
+        const JsonValue* cv = obj.find("character");
+        if (lv == nullptr || cv == nullptr) {
+            return false;
+        }
+        auto toU32 = [](const JsonValue* v, uint32_t& dst) -> bool {
+            if (v->kind == JsonValue::Kind::Int && v->intVal >= 0
+                && v->intVal <= static_cast<int64_t>(std::numeric_limits<uint32_t>::max())) {
+                dst = static_cast<uint32_t>(v->intVal);
+                return true;
+            }
+            if (v->kind == JsonValue::Kind::Uint
+                && v->uintVal <= static_cast<uint64_t>(std::numeric_limits<uint32_t>::max())) {
+                dst = static_cast<uint32_t>(v->uintVal);
+                return true;
+            }
+            return false;
+        };
+        return toU32(lv, posOut.line) && toU32(cv, posOut.character);
+    };
+    return readPos(*startObj, rangeOut.start) && readPos(*endObj, rangeOut.end);
+}
+
+bool posLess(LspPosition a, LspPosition b)
+{
+    return a.line < b.line || (a.line == b.line && a.character < b.character);
+}
+
+bool rangesOverlap(const LspRange& a, const LspRange& b)
+{
+    return !posLess(a.end, b.start) && !posLess(b.end, a.start);
+}
+
+bool extractQuotedAfter(std::string_view text, std::string_view prefix, std::string& out)
+{
+    const size_t pos = text.find(prefix);
+    if (pos == std::string_view::npos) {
+        return false;
+    }
+    const size_t start = pos + prefix.size();
+    const size_t end = text.find('\'', start);
+    if (end == std::string_view::npos || end <= start) {
+        return false;
+    }
+    out.assign(text.substr(start, end - start));
+    return true;
+}
+
+uint32_t findFnCloseParenEnd(const SourceFile& sf, uint32_t fnStartOff, uint32_t bodyStartOff)
+{
+    const std::string_view text = sf.content;
+    const size_t limit = std::min<size_t>(bodyStartOff, text.size());
+    size_t i = std::min<size_t>(fnStartOff, limit);
+    uint32_t bracketDepth = 0;
+    uint32_t parenDepth = 0;
+    bool inParams = false;
+    while (i < limit) {
+        const char ch = text[i];
+        if (ch == '/' && i + 1 < limit && text[i + 1] == '/') {
+            i += 2;
+            while (i < limit && text[i] != '\n') {
+                ++i;
+            }
+            continue;
+        }
+        if (ch == '"' || ch == '\'') {
+            const char q = ch;
+            ++i;
+            while (i < limit && text[i] != q) {
+                if (text[i] == '\\' && i + 1 < limit) {
+                    i += 2;
+                } else {
+                    ++i;
+                }
+            }
+            if (i < limit) {
+                ++i;
+            }
+            continue;
+        }
+        if (!inParams) {
+            if (ch == '[') {
+                ++bracketDepth;
+            } else if (ch == ']' && bracketDepth > 0) {
+                --bracketDepth;
+            } else if (ch == '(' && bracketDepth == 0) {
+                inParams = true;
+                parenDepth = 1;
+            }
+        } else {
+            if (ch == '(') {
+                ++parenDepth;
+            } else if (ch == ')') {
+                --parenDepth;
+                if (parenDepth == 0) {
+                    return static_cast<uint32_t>(i + 1);
+                }
+            }
+        }
+        ++i;
+    }
+    return bodyStartOff;
+}
+
 std::string formatFnSig(const FnDeclInfo& fn, const SemaResult& sema, const StringPool& strings)
 {
     std::string sig;
@@ -752,6 +869,22 @@ std::string formatAstType(const AstPool& ast, const StringPool& strings, NodeId 
             out += formatAstType(ast, strings, ast.listPool[static_cast<size_t>(idx)]);
         }
         out.push_back(')');
+        return out;
+    }
+    if (k == NodeKind::TypeErrorUnion) {
+        std::string out;
+        const uint32_t ts = ast.a[tyNode];
+        const uint32_t tc = ast.b[tyNode];
+        for (uint32_t i = 0; i < tc; ++i) {
+            const uint64_t idx = static_cast<uint64_t>(ts) + static_cast<uint64_t>(i);
+            if (idx >= ast.listPool.size()) {
+                break;
+            }
+            if (i > 0U) {
+                out += " | ";
+            }
+            out += formatAstType(ast, strings, ast.listPool[static_cast<size_t>(idx)]);
+        }
         return out;
     }
     if (k == NodeKind::TypeFn) {
@@ -2550,6 +2683,353 @@ struct AnalyzedDoc
     bool hasSema = false;
 };
 
+bool findImportAliasForModule(const AnalyzedDoc& doc, uint32_t ownerModId, std::string& aliasOut)
+{
+    if (doc.targetModuleId >= doc.program.modules.size()) {
+        return false;
+    }
+    const auto& mod = doc.program.modules[doc.targetModuleId];
+    for (const auto& imp : mod.imports) {
+        if (imp.targetModuleId == ownerModId && imp.alias != kInvalidSym) {
+            aliasOut = std::string(doc.strings.view(imp.alias));
+            return true;
+        }
+    }
+    return false;
+}
+
+std::optional<std::string> formatCapForTargetModule(const AnalyzedDoc& doc, CapId cid)
+{
+    if (cid >= doc.sema.caps.size()) {
+        return std::nullopt;
+    }
+    const auto& cap = doc.sema.caps[cid];
+    if (cap.isBuiltin || cap.moduleId == doc.targetModuleId) {
+        return cap.nameStr;
+    }
+    std::string alias;
+    if (findImportAliasForModule(doc, cap.moduleId, alias)) {
+        return alias + "." + cap.nameStr;
+    }
+    return std::nullopt;
+}
+
+bool containsNonEscapingCstrOrClosure(const TypePool& types, TypeId tid, uint32_t depth = 0U)
+{
+    if (tid == kErrorType || depth >= 32U) {
+        return false;
+    }
+    switch (types.kindOf(tid)) {
+    case TypeKind::CStr:
+        return true;
+    case TypeKind::FnType: {
+        const ClosureKind ck = types.fnTypeInfo(tid).kind;
+        return ck != ClosureKind::OwnFn && ck != ClosureKind::OwnFnMut && ck != ClosureKind::OwnFnOnce;
+    }
+    case TypeKind::Struct:
+        for (const auto& f : types.structInfo(tid).fields) {
+            if (containsNonEscapingCstrOrClosure(types, f.type, depth + 1U)) {
+                return true;
+            }
+        }
+        return false;
+    case TypeKind::Enum:
+        for (const auto& v : types.enumInfo(tid).variants) {
+            for (TypeId pt : v.payloads) {
+                if (containsNonEscapingCstrOrClosure(types, pt, depth + 1U)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    case TypeKind::Distinct:
+        return containsNonEscapingCstrOrClosure(types, types.distinctInfo(tid).underlying, depth + 1U);
+    case TypeKind::Option:
+        return containsNonEscapingCstrOrClosure(types, types.optionInfo(tid).inner, depth + 1U);
+    case TypeKind::Vec:
+        return containsNonEscapingCstrOrClosure(types, types.vecInfo(tid).elem, depth + 1U);
+    case TypeKind::Array:
+        return containsNonEscapingCstrOrClosure(types, types.arrayInfo(tid).elem, depth + 1U);
+    case TypeKind::Tuple:
+        for (TypeId e : types.tupleInfo(tid).elems) {
+            if (containsNonEscapingCstrOrClosure(types, e, depth + 1U)) {
+                return true;
+            }
+        }
+        return false;
+    case TypeKind::ErrorUnion:
+        for (TypeId v : types.errorUnionInfo(tid).variants) {
+            if (containsNonEscapingCstrOrClosure(types, v, depth + 1U)) {
+                return true;
+            }
+        }
+        return false;
+    default:
+        return false;
+    }
+}
+
+std::optional<std::string> formatTypeForTargetModuleImpl(const AnalyzedDoc& doc, TypeId tid, uint32_t depth)
+{
+    if (tid == kErrorType || depth >= 32U) {
+        return std::nullopt;
+    }
+    auto formatNominal = [&](SymId nameSym, uint32_t ownerModId, bool isGenInst,
+                             const std::vector<GenericArgDisplay>& genArgs) -> std::optional<std::string> {
+        std::string out;
+        if (ownerModId != doc.targetModuleId) {
+            std::string alias;
+            if (!findImportAliasForModule(doc, ownerModId, alias)) {
+                return std::nullopt;
+            }
+            out = alias + ".";
+        }
+        out += doc.strings.view(nameSym);
+        if (isGenInst && !genArgs.empty()) {
+            out.push_back('[');
+            for (size_t i = 0; i < genArgs.size(); ++i) {
+                if (i > 0U) {
+                    out += ", ";
+                }
+                if (genArgs[i].isConst) {
+                    out += std::to_string(genArgs[i].constVal);
+                } else {
+                    auto argStr = formatTypeForTargetModuleImpl(doc, genArgs[i].typeVal, depth + 1U);
+                    if (!argStr) {
+                        return std::nullopt;
+                    }
+                    out += *argStr;
+                }
+            }
+            out.push_back(']');
+        }
+        return out;
+    };
+
+    switch (doc.sema.types.kindOf(tid)) {
+    case TypeKind::Struct: {
+        const auto& si = doc.sema.types.structInfo(tid);
+        if (si.declNode == kInvalidNode && doc.strings.view(si.name) == "CError") {
+            return std::string("CError");
+        }
+        return formatNominal(si.name, si.moduleId, si.isGenericInst, si.genericArgs);
+    }
+    case TypeKind::Enum: {
+        const auto& ei = doc.sema.types.enumInfo(tid);
+        return formatNominal(ei.name, ei.moduleId, ei.isGenericInst, ei.genericArgs);
+    }
+    case TypeKind::Distinct: {
+        const auto& di = doc.sema.types.distinctInfo(tid);
+        return formatNominal(di.name, di.moduleId, di.isGenericInst, di.genericArgs);
+    }
+    case TypeKind::Option: {
+        auto inner = formatTypeForTargetModuleImpl(doc, doc.sema.types.optionInfo(tid).inner, depth + 1U);
+        if (!inner) {
+            return std::nullopt;
+        }
+        return "Option[" + *inner + "]";
+    }
+    case TypeKind::Vec: {
+        auto elem = formatTypeForTargetModuleImpl(doc, doc.sema.types.vecInfo(tid).elem, depth + 1U);
+        if (!elem) {
+            return std::nullopt;
+        }
+        return "Vec[" + *elem + "]";
+    }
+    case TypeKind::Array: {
+        const auto& ai = doc.sema.types.arrayInfo(tid);
+        auto elem = formatTypeForTargetModuleImpl(doc, ai.elem, depth + 1U);
+        if (!elem) {
+            return std::nullopt;
+        }
+        return "[" + *elem + "; " + std::to_string(ai.length) + "]";
+    }
+    case TypeKind::Tuple: {
+        const auto& elems = doc.sema.types.tupleInfo(tid).elems;
+        if (elems.empty()) {
+            return std::string("()");
+        }
+        std::string out = "(";
+        for (size_t i = 0; i < elems.size(); ++i) {
+            if (i > 0U) {
+                out += ", ";
+            }
+            auto es = formatTypeForTargetModuleImpl(doc, elems[i], depth + 1U);
+            if (!es) {
+                return std::nullopt;
+            }
+            out += *es;
+        }
+        if (elems.size() == 1U) {
+            out.push_back(',');
+        }
+        out.push_back(')');
+        return out;
+    }
+    case TypeKind::Id: {
+        auto tbl = formatTypeForTargetModuleImpl(doc, doc.sema.types.idInfo(tid).tableType, depth + 1U);
+        if (!tbl) {
+            return std::nullopt;
+        }
+        return "Id[" + *tbl + "]";
+    }
+    case TypeKind::Table: {
+        const auto& ti = doc.sema.types.tableInfo(tid);
+        return formatNominal(ti.name, ti.moduleId, false, {});
+    }
+    case TypeKind::ErrorUnion: {
+        const auto& vars = doc.sema.types.errorUnionInfo(tid).variants;
+        std::string out;
+        for (size_t i = 0; i < vars.size(); ++i) {
+            if (i > 0U) {
+                out += " | ";
+            }
+            auto vs = formatTypeForTargetModuleImpl(doc, vars[i], depth + 1U);
+            if (!vs) {
+                return std::nullopt;
+            }
+            out += *vs;
+        }
+        return out;
+    }
+    default:
+        return doc.sema.types.format(tid, doc.strings);
+    }
+}
+
+std::optional<std::string> formatTypeForTargetModule(const AnalyzedDoc& doc, TypeId tid)
+{
+    return formatTypeForTargetModuleImpl(doc, tid, 0U);
+}
+
+bool isSpanInsideNestedLambda(const AnalyzedDoc& doc, NodeId fnNode, Span diagSpan)
+{
+    if (fnNode == kInvalidNode || fnNode >= doc.ast.d.size()) {
+        return false;
+    }
+    const NodeId body = doc.ast.d[fnNode];
+    if (body == kInvalidNode || body >= doc.ast.spans.size()) {
+        return false;
+    }
+    const Span bsp = doc.ast.spans[body];
+    if (bsp.file != doc.targetFileId) {
+        return false;
+    }
+    const uint32_t bStart = bsp.offset;
+    const uint32_t bEnd = bsp.offset + bsp.length;
+    for (NodeId nid = 1U; nid < doc.ast.kinds.size(); ++nid) {
+        if (doc.ast.kinds[nid] != NodeKind::LambdaExpr) {
+            continue;
+        }
+        const Span lsp = doc.ast.spans[nid];
+        if (lsp.file != doc.targetFileId) {
+            continue;
+        }
+        const uint32_t lStart = lsp.offset;
+        const uint32_t lEnd = lsp.offset + lsp.length;
+        if (lStart >= bStart && lEnd <= bEnd && diagSpan.offset >= lStart && diagSpan.offset <= lEnd) {
+            return true;
+        }
+    }
+    return false;
+}
+
+CapId resolveCapFromCallAtSpan(const AnalyzedDoc& doc, Span diagSpan, std::string_view rawCap)
+{
+    constexpr CapId kNoCap = std::numeric_limits<CapId>::max();
+    for (NodeId nid = 1U; nid < doc.ast.kinds.size(); ++nid) {
+        const Span nsp = doc.ast.spans[nid];
+        if (nsp.file != doc.targetFileId || nsp.offset != diagSpan.offset || nsp.length != diagSpan.length) {
+            continue;
+        }
+        if (nid >= doc.sema.nodeTargetKinds.size() || nid >= doc.sema.nodeTargets.size()) {
+            continue;
+        }
+        const TargetKind tk = doc.sema.nodeTargetKinds[nid];
+        const uint32_t tgt = doc.sema.nodeTargets[nid];
+        if (tk == TargetKind::Fn && tgt < doc.sema.fns.size()) {
+            for (CapId cid : doc.sema.fns[tgt].needsCaps) {
+                if (cid < doc.sema.caps.size() && doc.sema.caps[cid].nameStr == rawCap) {
+                    return cid;
+                }
+            }
+        } else if (tk == TargetKind::CapCall && tgt < doc.sema.capCalls.size()) {
+            const CapId cid = doc.sema.capCalls[tgt].capId;
+            if (cid < doc.sema.caps.size() && doc.sema.caps[cid].nameStr == rawCap) {
+                return cid;
+            }
+        } else if (tk == TargetKind::ClosureCall && doc.ast.kinds[nid] == NodeKind::CallExpr) {
+            const NodeId callee = doc.ast.c[nid];
+            if (callee != kInvalidNode && callee < doc.sema.nodeTypes.size()) {
+                const TypeId cty = doc.sema.nodeTypes[callee];
+                if (cty != kErrorType && doc.sema.types.kindOf(cty) == TypeKind::FnType) {
+                    for (CapId cid : doc.sema.types.fnTypeInfo(cty).needsCaps) {
+                        if (cid < doc.sema.caps.size() && doc.sema.caps[cid].nameStr == rawCap) {
+                            return cid;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return kNoCap;
+}
+
+NodeId findEnclosingFnDecl(const AnalyzedDoc& doc, Span diagSpan)
+{
+    if (doc.targetFileRoot == kInvalidNode || doc.targetFileRoot >= doc.ast.kinds.size()
+        || doc.ast.kinds[doc.targetFileRoot] != NodeKind::File) {
+        return kInvalidNode;
+    }
+    NodeId best = kInvalidNode;
+    uint32_t bestLen = std::numeric_limits<uint32_t>::max();
+    auto checkFn = [&](NodeId fnNode) {
+        if (fnNode == kInvalidNode || fnNode >= doc.ast.kinds.size() || doc.ast.kinds[fnNode] != NodeKind::FnDecl) {
+            return;
+        }
+        const NodeId body = doc.ast.d[fnNode];
+        if (body == kInvalidNode || body >= doc.ast.spans.size()) {
+            return;
+        }
+        const Span bsp = doc.ast.spans[body];
+        if (bsp.file != doc.targetFileId) {
+            return;
+        }
+        const uint32_t bStart = bsp.offset;
+        const uint32_t bEnd = bsp.offset + bsp.length;
+        if (diagSpan.offset >= bStart && diagSpan.offset <= bEnd && bsp.length <= bestLen) {
+            best = fnNode;
+            bestLen = bsp.length;
+        }
+    };
+    const uint32_t fs = doc.ast.a[doc.targetFileRoot];
+    const uint32_t fc = doc.ast.b[doc.targetFileRoot];
+    for (uint32_t i = 0; i < fc; ++i) {
+        const uint64_t pos = static_cast<uint64_t>(fs) + static_cast<uint64_t>(i);
+        if (pos >= doc.ast.listPool.size()) {
+            break;
+        }
+        const NodeId decl = doc.ast.listPool[static_cast<size_t>(pos)];
+        if (decl >= doc.ast.kinds.size()) {
+            continue;
+        }
+        if (doc.ast.kinds[decl] == NodeKind::FnDecl) {
+            checkFn(decl);
+        } else if (doc.ast.kinds[decl] == NodeKind::ImplDecl) {
+            const uint32_t ms = doc.ast.a[decl];
+            const uint32_t mc = doc.ast.b[decl];
+            for (uint32_t j = 0; j < mc; ++j) {
+                const uint64_t mpos = static_cast<uint64_t>(ms) + static_cast<uint64_t>(j);
+                if (mpos >= doc.ast.listPool.size()) {
+                    break;
+                }
+                checkFn(doc.ast.listPool[static_cast<size_t>(mpos)]);
+            }
+        }
+    }
+    return best;
+}
+
 struct CachedDocEntry
 {
     uint64_t contentHash = 0;
@@ -2675,7 +3155,8 @@ public:
                               R"("definitionProvider":true,)"
                               R"("documentSymbolProvider":true,)"
                               R"("completionProvider":{"triggerCharacters":[".","/"]},)"
-                              R"("documentFormattingProvider":true)"
+                              R"("documentFormattingProvider":true,)"
+                              R"("codeActionProvider":{"codeActionKinds":["quickfix"]})"
                               R"(},"serverInfo":{"name":"stria-lsp","version":)";
             appendJsonString(res, STRIA_VERSION);
             res += "}}";
@@ -2692,7 +3173,7 @@ public:
         if (params == nullptr || params->kind != JsonValue::Kind::Object) {
             if (method == "textDocument/hover" || method == "textDocument/definition"
                 || method == "textDocument/documentSymbol" || method == "textDocument/completion"
-                || method == "textDocument/formatting") {
+                || method == "textDocument/formatting" || method == "textDocument/codeAction") {
                 outMessages.push_back(makeJsonRpcError(idVal, -32602, "Invalid params: expected 'params' object"));
                 return;
             }
@@ -2718,6 +3199,10 @@ public:
         }
         if (method == "textDocument/formatting") {
             outMessages.push_back(handleFormatting(idVal, *params));
+            return;
+        }
+        if (method == "textDocument/codeAction") {
+            outMessages.push_back(handleCodeAction(idVal, *params));
             return;
         }
 
@@ -5319,6 +5804,391 @@ private:
         res += ",\"newText\":";
         appendJsonString(res, formatted);
         res += "}]";
+        return makeJsonRpcResult(idVal, res);
+    }
+
+    std::string handleCodeAction(const JsonValue* idVal, const JsonValue& params)
+    {
+        std::string uri;
+        LspRange reqRange{};
+        if (!extractTextDocUri(params, uri) || !extractRange(params, reqRange)) {
+            return makeJsonRpcError(idVal, -32602, "Invalid params: expected textDocument.uri and range");
+        }
+        const auto targetPath = decodeCanonicalUri(uri);
+        if (!targetPath) {
+            return makeJsonRpcError(idVal, -32602, "Invalid params: invalid file URI");
+        }
+
+        // Respect optional `context.only` filter when present and non-empty.
+        if (const JsonValue* ctx = params.find("context"); ctx != nullptr && ctx->kind == JsonValue::Kind::Object) {
+            if (const JsonValue* only = ctx->find("only");
+                only != nullptr && only->kind == JsonValue::Kind::Array && !only->arrVal.empty()) {
+                bool allowsQuickfix = false;
+                for (const auto& k : only->arrVal) {
+                    if (k.kind == JsonValue::Kind::String && (k.strVal.empty() || k.strVal == "quickfix")) {
+                        allowsQuickfix = true;
+                        break;
+                    }
+                }
+                if (!allowsQuickfix) {
+                    return makeJsonRpcResult(idVal, "[]");
+                }
+            }
+        }
+
+        const std::shared_ptr<const AnalyzedDoc> docPtr = getOrAnalyzeDoc(uri, *targetPath, /*forceRefresh=*/false);
+        if (!docPtr || !docPtr->hasSema || docPtr->targetFileId == kInvalidFile
+            || docPtr->targetFileRoot == kInvalidNode) {
+            return makeJsonRpcResult(idVal, "[]");
+        }
+        const AnalyzedDoc& doc = *docPtr;
+        const SourceFile& sf = doc.sources.file(doc.targetFileId);
+
+        struct ActionEntry
+        {
+            std::string title;
+            uint32_t insertOff = 0;
+            std::string newText;
+            const Diagnostic* diag = nullptr;
+            LspRange diagRange{};
+        };
+
+        auto isAsciiSpace = [](char ch) {
+            return ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r';
+        };
+
+        auto findFnInfo = [&](NodeId fnNode) -> const FnDeclInfo* {
+            for (const auto& fn : doc.sema.fns) {
+                if (fn.declNode == fnNode && !fn.isGenericInst) {
+                    return &fn;
+                }
+            }
+            return nullptr;
+        };
+
+        auto spanEndOff = [&](NodeId nid) -> uint32_t {
+            if (nid == kInvalidNode || nid >= doc.ast.spans.size()) {
+                return 0U;
+            }
+            const Span sp = doc.ast.spans[nid];
+            return std::min<uint32_t>(sp.offset + sp.length, static_cast<uint32_t>(sf.content.size()));
+        };
+
+        std::vector<ActionEntry> actions;
+        std::unordered_set<std::string> dedupKeys;
+
+        for (const auto& d : doc.diags.diagnostics()) {
+            if (d.span.file != doc.targetFileId) {
+                continue;
+            }
+            if (d.code != "E_SEMA_MISSING_CAP" && d.code != "E_SEMA_UNHANDLED_ERROR"
+                && d.code != "E_SEMA_FAIL_IN_INFALLIBLE") {
+                continue;
+            }
+            const LspRange dRange = spanToRange(doc.sources, d.span);
+            if (!rangesOverlap(reqRange, dRange)) {
+                continue;
+            }
+            const NodeId fnNode = findEnclosingFnDecl(doc, d.span);
+            if (fnNode == kInvalidNode) {
+                continue;
+            }
+            const FnDeclInfo* fnInfo = findFnInfo(fnNode);
+            if (fnInfo != nullptr && fnInfo->isKernel) {
+                continue;
+            }
+
+            const NodeId retTy = doc.ast.c[fnNode];
+            const NodeId body = doc.ast.d[fnNode];
+            const uint32_t fnStart = doc.ast.spans[fnNode].offset;
+            const uint32_t bodyStart = doc.ast.spans[body].offset;
+
+            NodeId lastNeeds = kInvalidNode;
+            NodeId lastNonRestNeeds = kInvalidNode;
+            NodeId firstRestNeeds = kInvalidNode;
+            NodeId lastNonRestFails = kInvalidNode;
+            NodeId firstRestFails = kInvalidNode;
+            std::unordered_set<std::string> existingNeedsText;
+            std::unordered_set<std::string> existingFailsText;
+
+            const uint32_t ps = doc.ast.a[fnNode];
+            const uint32_t pc = doc.ast.b[fnNode];
+            for (uint32_t i = 0; i < pc; ++i) {
+                const uint64_t pos = static_cast<uint64_t>(ps) + static_cast<uint64_t>(i);
+                if (pos >= doc.ast.listPool.size()) {
+                    break;
+                }
+                const NodeId item = doc.ast.listPool[static_cast<size_t>(pos)];
+                if (item == kInvalidNode || item >= doc.ast.kinds.size()) {
+                    continue;
+                }
+                if (doc.ast.kinds[item] == NodeKind::NeedsItem) {
+                    lastNeeds = item;
+                    if ((doc.ast.flags[item] & kFlagRest) != 0U) {
+                        if (firstRestNeeds == kInvalidNode) {
+                            firstRestNeeds = item;
+                        }
+                    } else {
+                        lastNonRestNeeds = item;
+                        if (doc.ast.names[item] != kInvalidSym) {
+                            existingNeedsText.emplace(doc.strings.view(doc.ast.names[item]));
+                        }
+                    }
+                } else if (doc.ast.kinds[item] == NodeKind::FailsItem) {
+                    if ((doc.ast.flags[item] & kFlagRest) != 0U) {
+                        if (firstRestFails == kInvalidNode) {
+                            firstRestFails = item;
+                        }
+                    } else {
+                        lastNonRestFails = item;
+                        existingFailsText.insert(formatAstType(doc.ast, doc.strings, doc.ast.a[item]));
+                    }
+                }
+            }
+
+            if (d.code == "E_SEMA_MISSING_CAP") {
+                std::string rawCap;
+                if (!extractQuotedAfter(d.message, "requires capability '", rawCap)) {
+                    continue;
+                }
+                constexpr CapId kNoCap = std::numeric_limits<CapId>::max();
+                CapId matchedCap = resolveCapFromCallAtSpan(doc, d.span, rawCap);
+                if (matchedCap == kNoCap) {
+                    for (CapId cid = 0; cid < doc.sema.caps.size() && cid < 8U; ++cid) {
+                        if (doc.sema.caps[cid].nameStr == rawCap) {
+                            matchedCap = cid;
+                            break;
+                        }
+                    }
+                }
+                if (matchedCap == kNoCap) {
+                    for (CapId cid = 8U; cid < doc.sema.caps.size(); ++cid) {
+                        if (doc.sema.caps[cid].moduleId == doc.targetModuleId && doc.sema.caps[cid].nameStr == rawCap) {
+                            matchedCap = cid;
+                            break;
+                        }
+                    }
+                }
+                if (matchedCap == kNoCap) {
+                    for (CapId cid = 8U; cid < doc.sema.caps.size(); ++cid) {
+                        if (doc.sema.caps[cid].nameStr == rawCap) {
+                            std::string alias;
+                            if (findImportAliasForModule(doc, doc.sema.caps[cid].moduleId, alias)) {
+                                matchedCap = cid;
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                if (matchedCap == kNoCap) {
+                    continue;
+                }
+                const bool isEntryMain = (doc.targetModuleId == doc.program.entryModuleId)
+                    && (fnInfo == nullptr || !fnInfo->isImplMethod)
+                    && (doc.ast.names[fnNode] != kInvalidSym && doc.strings.view(doc.ast.names[fnNode]) == "main");
+                if (isEntryMain && (!doc.sema.caps[matchedCap].isBuiltin || matchedCap == 1U)) {
+                    continue;
+                }
+                if (fnInfo != nullptr
+                    && std::find(fnInfo->needsCaps.begin(), fnInfo->needsCaps.end(), matchedCap)
+                        != fnInfo->needsCaps.end()) {
+                    continue;
+                }
+                const auto capTextOpt = formatCapForTargetModule(doc, matchedCap);
+                if (!capTextOpt || capTextOpt->empty() || existingNeedsText.contains(*capTextOpt)) {
+                    continue;
+                }
+                const std::string& capText = *capTextOpt;
+                const std::string key = std::to_string(fnNode) + ":needs:" + capText;
+                if (!dedupKeys.insert(key).second) {
+                    continue;
+                }
+
+                uint32_t insertOff = 0U;
+                std::string newText;
+                if (lastNonRestNeeds != kInvalidNode) {
+                    insertOff = spanEndOff(lastNonRestNeeds);
+                    newText = ", " + capText;
+                } else if (firstRestNeeds != kInvalidNode) {
+                    insertOff = doc.ast.spans[firstRestNeeds].offset;
+                    newText = capText + ", ";
+                } else {
+                    insertOff =
+                        (retTy != kInvalidNode) ? spanEndOff(retTy) : findFnCloseParenEnd(sf, fnStart, bodyStart);
+                    newText = " needs " + capText;
+                    if (insertOff < sf.content.size() && !isAsciiSpace(sf.content[insertOff])) {
+                        newText.push_back(' ');
+                    }
+                }
+                actions.push_back(ActionEntry{"Add `needs " + capText + "` to function signature", insertOff,
+                                              std::move(newText), &d, dRange});
+            } else {
+                // E_SEMA_UNHANDLED_ERROR or E_SEMA_FAIL_IN_INFALLIBLE.
+                if (isSpanInsideNestedLambda(doc, fnNode, d.span)) {
+                    continue;
+                }
+                std::vector<TypeId> candidateErrs;
+                for (NodeId nid = 1U; nid < doc.ast.kinds.size(); ++nid) {
+                    if (doc.ast.spans[nid].file != doc.targetFileId) {
+                        continue;
+                    }
+                    if (doc.ast.kinds[nid] == NodeKind::TryExpr && doc.ast.spans[nid].offset == d.span.offset
+                        && doc.ast.spans[nid].length == d.span.length) {
+                        const TypeId et = (nid < doc.sema.nodeTargets.size()) ? doc.sema.nodeTargets[nid] : kErrorType;
+                        if (et != kErrorType && et != kNeverType) {
+                            if (doc.sema.types.kindOf(et) == TypeKind::ErrorUnion) {
+                                for (TypeId v : doc.sema.types.errorUnionInfo(et).variants) {
+                                    candidateErrs.push_back(v);
+                                }
+                            } else {
+                                candidateErrs.push_back(et);
+                            }
+                            if (!candidateErrs.empty()) {
+                                break;
+                            }
+                        }
+                    }
+                    if (doc.ast.kinds[nid] == NodeKind::FailExpr) {
+                        const NodeId valNode = doc.ast.a[nid];
+                        const bool matchesFail =
+                            (doc.ast.spans[nid].offset == d.span.offset && doc.ast.spans[nid].length == d.span.length);
+                        const bool matchesVal = (valNode != kInvalidNode && valNode < doc.ast.spans.size()
+                                                 && doc.ast.spans[valNode].offset == d.span.offset
+                                                 && doc.ast.spans[valNode].length == d.span.length);
+                        if (matchesFail || matchesVal) {
+                            const TypeId et = (valNode != kInvalidNode && valNode < doc.sema.nodeTypes.size())
+                                ? doc.sema.nodeTypes[valNode]
+                                : kErrorType;
+                            if (et != kErrorType && et != kNeverType) {
+                                if (doc.sema.types.kindOf(et) == TypeKind::ErrorUnion) {
+                                    for (TypeId v : doc.sema.types.errorUnionInfo(et).variants) {
+                                        candidateErrs.push_back(v);
+                                    }
+                                } else {
+                                    candidateErrs.push_back(et);
+                                }
+                                if (!candidateErrs.empty()) {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                std::vector<std::string> errNames;
+                bool unnameableErr = false;
+                for (TypeId et : candidateErrs) {
+                    if (!doc.sema.types.isAffine(et) || containsNonEscapingCstrOrClosure(doc.sema.types, et)) {
+                        continue;
+                    }
+                    if (fnInfo != nullptr
+                        && std::find(fnInfo->failTypes.begin(), fnInfo->failTypes.end(), et)
+                            != fnInfo->failTypes.end()) {
+                        continue;
+                    }
+                    const auto enameOpt = formatTypeForTargetModule(doc, et);
+                    if (!enameOpt || enameOpt->empty()) {
+                        unnameableErr = true;
+                        continue;
+                    }
+                    const std::string& ename = *enameOpt;
+                    if (!existingFailsText.contains(ename)
+                        && std::find(errNames.begin(), errNames.end(), ename) == errNames.end()) {
+                        errNames.push_back(ename);
+                    }
+                }
+                if (unnameableErr) {
+                    continue;
+                }
+                if (errNames.empty() && candidateErrs.empty()) {
+                    std::string parsedErr;
+                    if (extractQuotedAfter(d.message, "error type '", parsedErr)
+                        && !existingFailsText.contains(parsedErr)) {
+                        errNames.push_back(std::move(parsedErr));
+                    }
+                }
+                if (errNames.empty()) {
+                    continue;
+                }
+
+                std::string errText;
+                for (size_t i = 0; i < errNames.size(); ++i) {
+                    if (i > 0U) {
+                        errText += " | ";
+                    }
+                    errText += errNames[i];
+                }
+
+                const std::string key = std::to_string(fnNode) + ":fails:" + errText;
+                if (!dedupKeys.insert(key).second) {
+                    continue;
+                }
+
+                uint32_t insertOff = 0U;
+                std::string newText;
+                if (lastNonRestFails != kInvalidNode) {
+                    insertOff = spanEndOff(lastNonRestFails);
+                    newText = " | " + errText;
+                } else if (firstRestFails != kInvalidNode) {
+                    insertOff = doc.ast.spans[firstRestFails].offset;
+                    newText = errText + " | ";
+                } else {
+                    if (lastNeeds != kInvalidNode) {
+                        insertOff = spanEndOff(lastNeeds);
+                    } else if (retTy != kInvalidNode) {
+                        insertOff = spanEndOff(retTy);
+                    } else {
+                        insertOff = findFnCloseParenEnd(sf, fnStart, bodyStart);
+                    }
+                    newText = " fails " + errText;
+                    if (insertOff < sf.content.size() && !isAsciiSpace(sf.content[insertOff])) {
+                        newText.push_back(' ');
+                    }
+                }
+                actions.push_back(ActionEntry{"Add `fails " + errText + "` to function signature", insertOff,
+                                              std::move(newText), &d, dRange});
+            }
+        }
+
+        std::string res = "[";
+        for (size_t i = 0; i < actions.size(); ++i) {
+            if (i > 0U) {
+                res.push_back(',');
+            }
+            const auto& act = actions[i];
+            const LspPosition editPos = offsetToPosition(sf, act.insertOff);
+            const LspRange editRange{editPos, editPos};
+            res += "{\"title\":";
+            appendJsonString(res, act.title);
+            res += ",\"kind\":\"quickfix\",\"isPreferred\":true,\"diagnostics\":[";
+            if (act.diag != nullptr) {
+                int sev = 1;
+                if (act.diag->severity == Severity::Warning) {
+                    sev = 2;
+                } else if (act.diag->severity == Severity::Note) {
+                    sev = 3;
+                }
+                res += "{\"range\":";
+                appendRangeJson(res, act.diagRange);
+                res += ",\"severity\":" + std::to_string(sev);
+                if (!act.diag->code.empty()) {
+                    res += ",\"code\":";
+                    appendJsonString(res, act.diag->code);
+                }
+                res += ",\"source\":\"stria\",\"message\":";
+                appendJsonString(res, act.diag->message);
+                res.push_back('}');
+            }
+            res += "],\"edit\":{\"changes\":{";
+            appendJsonString(res, uri);
+            res += ":[{\"range\":";
+            appendRangeJson(res, editRange);
+            res += ",\"newText\":";
+            appendJsonString(res, act.newText);
+            res += "}]}}}";
+        }
+        res.push_back(']');
         return makeJsonRpcResult(idVal, res);
     }
 };

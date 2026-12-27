@@ -368,7 +368,7 @@ pub fn pat_from_type(inout ck: sema_model.Checker, tid: u32, depth: u32) -> u32 
             let vty = ck.out[0usize].types.error_unions[p].variants[i]
             Vec.push(inout args, pat_from_type(inout ck, vty, depth + 1u32))
         }
-        return pat_make_app(inout ck, sema_model.CTOR_TUPLE, ast.INVALID_NODE, false, Vec.as_slice(args))
+        return pat_make_app(inout ck, sema_model.CTOR_ERROR_UNION, ast.INVALID_NODE, false, Vec.as_slice(args))
     }
     pat_make_concrete(inout ck, tid)
 }
@@ -477,6 +477,33 @@ pub fn pat_equal(in ck: sema_model.Checker, a: u32, b: u32, depth: u32) -> bool 
         if ck.pat_caps[usize.from(pa.caps_start + i)] != ck.pat_caps[usize.from(pb.caps_start + i)] {
             return false
         }
+    }
+    if pa.ctor_kind == sema_model.CTOR_ERROR_UNION {
+        for i in 0u32..pa.args_count {
+            let ca = ck.pat_args[usize.from(pa.args_start + i)]
+            var found_a = false
+            for j in 0u32..pb.args_count {
+                let cb = ck.pat_args[usize.from(pb.args_start + j)]
+                if pat_equal(ck, ca, cb, depth + 1u32) {
+                    found_a = true
+                    break
+                }
+            }
+            if !found_a { return false }
+        }
+        for j in 0u32..pb.args_count {
+            let cb = ck.pat_args[usize.from(pb.args_start + j)]
+            var found_b = false
+            for i in 0u32..pa.args_count {
+                let ca = ck.pat_args[usize.from(pa.args_start + i)]
+                if pat_equal(ck, ca, cb, depth + 1u32) {
+                    found_b = true
+                    break
+                }
+            }
+            if !found_b { return false }
+        }
+        return true
     }
     for i in 0u32..pa.args_count {
         let ca = ck.pat_args[usize.from(pa.args_start + i)]
@@ -835,21 +862,58 @@ fn pat_match_concrete_rec(
         if ck.pat_nodes[usize.from(err_ap)].kind == sema_model.PAT_NONE {
             return false
         }
-        if (types.kind_of(ck.out[0usize].types, err_ty) == types.TK_ERROR_UNION) and
-            (ck.pat_nodes[usize.from(err_ap)].kind == sema_model.PAT_GENERIC_APP) and
-            (ck.pat_nodes[usize.from(err_ap)].ctor_kind == sema_model.CTOR_TUPLE) {
-            let ep_idx = usize.from(types.payload_of(ck.out[0usize].types, err_ty))
-            let ev_n = Vec.len(ck.out[0usize].types.error_unions[ep_idx].variants)
-            if ev_n != usize.from(ck.pat_nodes[usize.from(err_ap)].args_count) { return false }
-            let eas = ck.pat_nodes[usize.from(err_ap)].args_start
-            for i in 0usize..ev_n {
-                if !pat_match_concrete_rec(ck, ck.pat_args[usize.from(eas + u32.trunc(i))], ck.out[0usize].types.error_unions[ep_idx].variants[i], inout bound_mask, inout bound_types, inout bound_consts, depth + 1u32) {
-                    return false
-                }
-            }
-            return true
-        }
         return pat_match_concrete_rec(ck, err_ap, err_ty, inout bound_mask, inout bound_types, inout bound_consts, depth + 1u32)
+    }
+    if (pn.ctor_kind == sema_model.CTOR_ERROR_UNION) and (tk == types.TK_ERROR_UNION) {
+        let ev_n = Vec.len(ck.out[0usize].types.error_unions[p].variants)
+        if ev_n != usize.from(pn.args_count) { return false }
+        var used = Vec.[u8].with_capacity(ev_n)
+        Vec.resize(inout used, ev_n, 0u8)
+        return pat_match_error_union_set(ck, pn.args_start, pn.args_count, p, 0u32, inout used, inout bound_mask, inout bound_types, inout bound_consts, depth + 1u32)
+    }
+    false
+}
+
+fn pat_match_error_union_set(
+    in ck: sema_model.Checker,
+    args_start: u32,
+    args_count: u32,
+    eu_payload: usize,
+    pi: u32,
+    inout used: Vec[u8],
+    inout bound_mask: Vec[u8],
+    inout bound_types: Vec[u32],
+    inout bound_consts: Vec[u64],
+    depth: u32,
+) -> bool needs Alloc {
+    if pi >= args_count {
+        return true
+    }
+    let pat_arg = ck.pat_args[usize.from(args_start + pi)]
+    let ev_n = Vec.len(ck.out[0usize].types.error_unions[eu_payload].variants)
+    let bm_n = Vec.len(bound_mask)
+    for vi in 0usize..ev_n {
+        if used[vi] != 0u8 { continue }
+        var saved_mask = Vec.[u8].with_capacity(bm_n)
+        var saved_types = Vec.[u32].with_capacity(bm_n)
+        var saved_consts = Vec.[u64].with_capacity(bm_n)
+        for bi in 0usize..bm_n {
+            Vec.push(inout saved_mask, bound_mask[bi])
+            Vec.push(inout saved_types, bound_types[bi])
+            Vec.push(inout saved_consts, bound_consts[bi])
+        }
+        if pat_match_concrete_rec(ck, pat_arg, ck.out[0usize].types.error_unions[eu_payload].variants[vi], inout bound_mask, inout bound_types, inout bound_consts, depth + 1u32) {
+            used[vi] = 1u8
+            if pat_match_error_union_set(ck, args_start, args_count, eu_payload, pi + 1u32, inout used, inout bound_mask, inout bound_types, inout bound_consts, depth) {
+                return true
+            }
+            used[vi] = 0u8
+        }
+        for bi in 0usize..bm_n {
+            bound_mask[bi] = saved_mask[bi]
+            bound_types[bi] = saved_types[bi]
+            bound_consts[bi] = saved_consts[bi]
+        }
     }
     false
 }

@@ -717,6 +717,19 @@ fn format_ast_type(in pool: ast.AstPool, in strings: intern.StringInterner, ty_n
         String.push_str(inout out, ")")
         return out
     }
+    if k == ast.NODE_TYPE_ERROR_UNION {
+        var out = String.new()
+        let ts = pool.a[iu]
+        let tc = pool.b[iu]
+        for i in 0u32..tc {
+            let pos = usize.from(ts) + usize.from(i)
+            if pos >= Vec.len(pool.lists) { break }
+            if i > 0u32 { String.push_str(inout out, " | ") }
+            let sub = format_ast_type(pool, strings, pool.lists[pos], depth + 1u32)
+            String.push_str(inout out, String.as_str(sub))
+        }
+        return out
+    }
     if k == ast.NODE_TYPE_FN {
         return String.from_str("fn(...)")
     }
@@ -4093,6 +4106,837 @@ pub fn compute_completions(
     }
 
     items
+}
+
+fn ca_pos_less(a: lsp_protocol.LspPos, b: lsp_protocol.LspPos) -> bool {
+    (a.line < b.line) or ((a.line == b.line) and (a.character < b.character))
+}
+
+fn ca_ranges_overlap(a: lsp_protocol.LspRange, b: lsp_protocol.LspRange) -> bool {
+    (!ca_pos_less(a.end, b.start)) and (!ca_pos_less(b.end, a.start))
+}
+
+fn ca_is_ascii_space(ch: u8) -> bool {
+    (ch == ' ') or (ch == '\t') or (ch == '\n') or (ch == '\r')
+}
+
+fn ca_extract_quoted_after(text: Str, prefix: Str) -> Option[String] needs Alloc {
+    let tn = Slice.len(text)
+    let pn = Slice.len(prefix)
+    if (pn == 0usize) or (tn < pn) {
+        return Option.[String].None
+    }
+    let lim = (tn - pn) + 1usize
+    for i in 0usize..lim {
+        if Slice.sub(text, i, i + pn) == prefix {
+            let start = i + pn
+            var end = start
+            loop {
+                if (end >= tn) or (text[end] == '\'') {
+                    break
+                }
+                end = end + 1usize
+            }
+            if (end < tn) and (end > start) {
+                return Option.[String].Some(String.from_str(Slice.sub(text, start, end)))
+            }
+            return Option.[String].None
+        }
+    }
+    Option.[String].None
+}
+
+fn ca_find_import_alias(in doc: AnalyzedDoc, owner_mod_id: u32) -> Option[String] needs Alloc {
+    let tmi = usize.from(doc.target_module_id)
+    if tmi >= Vec.len(doc.prog.modules) {
+        return Option.[String].None
+    }
+    let ic = Vec.len(doc.prog.modules[tmi].imports)
+    for i in 0usize..ic {
+        let imp = doc.prog.modules[tmi].imports[i]
+        if (imp.target_mod == owner_mod_id) and (imp.alias != intern.INVALID_SYM) {
+            return Option.[String].Some(String.from_str(intern.get(doc.strings, imp.alias)))
+        }
+    }
+    Option.[String].None
+}
+
+fn ca_format_cap_for_target(in doc: AnalyzedDoc, cid: u32) -> Option[String] needs Alloc {
+    let cu = usize.from(cid)
+    if cu >= Vec.len(doc.sr.caps) {
+        return Option.[String].None
+    }
+    let cname = String.as_str(doc.sr.caps[cu].name_str)
+    if doc.sr.caps[cu].is_builtin or (doc.sr.caps[cu].module_id == doc.target_module_id) {
+        return Option.[String].Some(String.from_str(cname))
+    }
+    match ca_find_import_alias(doc, doc.sr.caps[cu].module_id) {
+        .Some(al) => Option.[String].Some(String.fmt("{}.{}", String.as_str(al), cname)),
+        .None => Option.[String].None,
+    }
+}
+
+fn ca_contains_non_escaping_cstr_or_closure(in tpool: types.TypePool, tid: u32, depth: u32) -> bool {
+    if (tid == types.TY_ERROR) or (depth >= 32u32) {
+        return false
+    }
+    let tk = types.kind_of(tpool, tid)
+    if tk == types.TK_CSTR {
+        return true
+    }
+    if tk == types.TK_FN_TYPE {
+        let ck = tpool.fn_types[usize.from(types.payload_of(tpool, tid))].kind
+        return (ck != types.CLOSURE_OWN_FN) and (ck != types.CLOSURE_OWN_FN_MUT) and (ck != types.CLOSURE_OWN_FN_ONCE)
+    }
+    if tk == types.TK_STRUCT {
+        let p = usize.from(types.payload_of(tpool, tid))
+        let fn_cnt = Vec.len(tpool.structs[p].fields)
+        for i in 0usize..fn_cnt {
+            if ca_contains_non_escaping_cstr_or_closure(tpool, tpool.structs[p].fields[i].ty, depth + 1u32) {
+                return true
+            }
+        }
+        return false
+    }
+    if tk == types.TK_ENUM {
+        let p = usize.from(types.payload_of(tpool, tid))
+        let vn = Vec.len(tpool.enums[p].variants)
+        for i in 0usize..vn {
+            let pn = Vec.len(tpool.enums[p].variants[i].payloads)
+            for j in 0usize..pn {
+                if ca_contains_non_escaping_cstr_or_closure(tpool, tpool.enums[p].variants[i].payloads[j], depth + 1u32) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+    if tk == types.TK_DISTINCT {
+        return ca_contains_non_escaping_cstr_or_closure(tpool, tpool.distincts[usize.from(types.payload_of(tpool, tid))].underlying, depth + 1u32)
+    }
+    if tk == types.TK_OPTION {
+        return ca_contains_non_escaping_cstr_or_closure(tpool, tpool.options[usize.from(types.payload_of(tpool, tid))], depth + 1u32)
+    }
+    if tk == types.TK_VEC {
+        return ca_contains_non_escaping_cstr_or_closure(tpool, tpool.vecs[usize.from(types.payload_of(tpool, tid))], depth + 1u32)
+    }
+    if tk == types.TK_ARRAY {
+        return ca_contains_non_escaping_cstr_or_closure(tpool, tpool.arrays[usize.from(types.payload_of(tpool, tid))].elem, depth + 1u32)
+    }
+    if tk == types.TK_TUPLE {
+        let p = usize.from(types.payload_of(tpool, tid))
+        let en = Vec.len(tpool.tuples[p].elems)
+        for i in 0usize..en {
+            if ca_contains_non_escaping_cstr_or_closure(tpool, tpool.tuples[p].elems[i], depth + 1u32) {
+                return true
+            }
+        }
+        return false
+    }
+    if tk == types.TK_ERROR_UNION {
+        let p = usize.from(types.payload_of(tpool, tid))
+        let vn = Vec.len(tpool.error_unions[p].variants)
+        for i in 0usize..vn {
+            if ca_contains_non_escaping_cstr_or_closure(tpool, tpool.error_unions[p].variants[i], depth + 1u32) {
+                return true
+            }
+        }
+        return false
+    }
+    false
+}
+
+fn ca_format_nominal_for_target(
+    in doc: AnalyzedDoc,
+    name_sym: u32,
+    owner_mod: u32,
+    is_gen_inst: bool,
+    gen_args: view [types.GenericArgDisplay],
+    depth: u32,
+) -> Option[String] needs Alloc {
+    var out = String.new()
+    if owner_mod != doc.target_module_id {
+        match ca_find_import_alias(doc, owner_mod) {
+            .Some(al) => {
+                String.push_str(inout out, String.as_str(al))
+                String.push_str(inout out, ".")
+            }
+            .None => { return Option.[String].None }
+        }
+    }
+    String.push_str(inout out, intern.get(doc.strings, name_sym))
+    let gn = Slice.len(gen_args)
+    if is_gen_inst and (gn > 0usize) {
+        String.push_str(inout out, "[")
+        for i in 0usize..gn {
+            if i > 0usize { String.push_str(inout out, ", ") }
+            if gen_args[i].is_const {
+                let cs = String.fmt("{}", gen_args[i].const_val)
+                String.push_str(inout out, String.as_str(cs))
+            } else {
+                match ca_format_type_for_target_rec(doc, gen_args[i].type_val, depth + 1u32) {
+                    .Some(s) => { String.push_str(inout out, String.as_str(s)) }
+                    .None => { return Option.[String].None }
+                }
+            }
+        }
+        String.push_str(inout out, "]")
+    }
+    Option.[String].Some(move out)
+}
+
+fn ca_format_type_for_target_rec(in doc: AnalyzedDoc, tid: u32, depth: u32) -> Option[String] needs Alloc {
+    if (tid == types.TY_ERROR) or (depth >= 32u32) {
+        return Option.[String].None
+    }
+    let tk = types.kind_of(doc.sr.types, tid)
+    let p = usize.from(types.payload_of(doc.sr.types, tid))
+    if tk == types.TK_STRUCT {
+        let name_sym = doc.sr.types.structs[p].name
+        if (doc.sr.types.structs[p].decl_node == ast.INVALID_NODE) and (intern.get(doc.strings, name_sym) == "CError") {
+            return Option.[String].Some(String.from_str("CError"))
+        }
+        return ca_format_nominal_for_target(
+            doc,
+            name_sym,
+            doc.sr.types.structs[p].module_id,
+            doc.sr.types.structs[p].is_generic_inst,
+            Vec.as_slice(doc.sr.types.structs[p].generic_args),
+            depth,
+        )
+    }
+    if tk == types.TK_ENUM {
+        return ca_format_nominal_for_target(
+            doc,
+            doc.sr.types.enums[p].name,
+            doc.sr.types.enums[p].module_id,
+            doc.sr.types.enums[p].is_generic_inst,
+            Vec.as_slice(doc.sr.types.enums[p].generic_args),
+            depth,
+        )
+    }
+    if tk == types.TK_DISTINCT {
+        return ca_format_nominal_for_target(
+            doc,
+            doc.sr.types.distincts[p].name,
+            doc.sr.types.distincts[p].module_id,
+            doc.sr.types.distincts[p].is_generic_inst,
+            Vec.as_slice(doc.sr.types.distincts[p].generic_args),
+            depth,
+        )
+    }
+    if tk == types.TK_TABLE {
+        var empty_ga = Vec.[types.GenericArgDisplay].new()
+        return ca_format_nominal_for_target(doc, doc.sr.types.tables[p].name, doc.sr.types.tables[p].module_id, false, Vec.as_slice(empty_ga), depth)
+    }
+    if tk == types.TK_OPTION {
+        match ca_format_type_for_target_rec(doc, doc.sr.types.options[p], depth + 1u32) {
+            .Some(inner) => { return Option.[String].Some(String.fmt("Option[{}]", String.as_str(inner))) }
+            .None => { return Option.[String].None }
+        }
+    }
+    if tk == types.TK_VEC {
+        match ca_format_type_for_target_rec(doc, doc.sr.types.vecs[p], depth + 1u32) {
+            .Some(elem) => { return Option.[String].Some(String.fmt("Vec[{}]", String.as_str(elem))) }
+            .None => { return Option.[String].None }
+        }
+    }
+    if tk == types.TK_ARRAY {
+        match ca_format_type_for_target_rec(doc, doc.sr.types.arrays[p].elem, depth + 1u32) {
+            .Some(elem) => { return Option.[String].Some(String.fmt("[{}; {}]", String.as_str(elem), doc.sr.types.arrays[p].length)) }
+            .None => { return Option.[String].None }
+        }
+    }
+    if tk == types.TK_TUPLE {
+        let en = Vec.len(doc.sr.types.tuples[p].elems)
+        if en == 0usize {
+            return Option.[String].Some(String.from_str("()"))
+        }
+        var out = String.from_str("(")
+        for i in 0usize..en {
+            if i > 0usize { String.push_str(inout out, ", ") }
+            match ca_format_type_for_target_rec(doc, doc.sr.types.tuples[p].elems[i], depth + 1u32) {
+                .Some(es) => { String.push_str(inout out, String.as_str(es)) }
+                .None => { return Option.[String].None }
+            }
+        }
+        if en == 1usize { String.push_str(inout out, ",") }
+        String.push_str(inout out, ")")
+        return Option.[String].Some(move out)
+    }
+    if tk == types.TK_ID {
+        match ca_format_type_for_target_rec(doc, doc.sr.types.ids[p], depth + 1u32) {
+            .Some(tbl) => { return Option.[String].Some(String.fmt("Id[{}]", String.as_str(tbl))) }
+            .None => { return Option.[String].None }
+        }
+    }
+    if tk == types.TK_ERROR_UNION {
+        let vn = Vec.len(doc.sr.types.error_unions[p].variants)
+        var out = String.new()
+        for i in 0usize..vn {
+            if i > 0usize { String.push_str(inout out, " | ") }
+            match ca_format_type_for_target_rec(doc, doc.sr.types.error_unions[p].variants[i], depth + 1u32) {
+                .Some(vs) => { String.push_str(inout out, String.as_str(vs)) }
+                .None => { return Option.[String].None }
+            }
+        }
+        return Option.[String].Some(move out)
+    }
+    Option.[String].Some(types.format_type(doc.sr.types, tid, doc.strings))
+}
+
+fn ca_format_type_for_target(in doc: AnalyzedDoc, tid: u32) -> Option[String] needs Alloc {
+    ca_format_type_for_target_rec(doc, tid, 0u32)
+}
+
+fn ca_is_span_inside_nested_lambda(in doc: AnalyzedDoc, fn_node: u32, diag_sp: source.Span) -> bool {
+    let fn_u = usize.from(fn_node)
+    if (fn_node == ast.INVALID_NODE) or (fn_u >= Vec.len(doc.pool.extra)) {
+        return false
+    }
+    let body = doc.pool.extra[fn_u]
+    if (body == ast.INVALID_NODE) or (usize.from(body) >= Vec.len(doc.pool.kinds)) {
+        return false
+    }
+    let bsp = ast.span_of(doc.pool, body)
+    if bsp.file_id != doc.target_file_id {
+        return false
+    }
+    let b_start = bsp.off
+    let b_end = bsp.off + bsp.len
+    let nc = Vec.len(doc.pool.kinds)
+    for nid_u in 1usize..nc {
+        if doc.pool.kinds[nid_u] != ast.NODE_LAMBDA_EXPR { continue }
+        let lsp = ast.span_of(doc.pool, u32.trunc(nid_u))
+        if lsp.file_id != doc.target_file_id { continue }
+        let l_start = lsp.off
+        let l_end = lsp.off + lsp.len
+        if (l_start >= b_start) and (l_end <= b_end) and (diag_sp.off >= l_start) and (diag_sp.off <= l_end) {
+            return true
+        }
+    }
+    false
+}
+
+fn ca_resolve_cap_from_call_at_span(in doc: AnalyzedDoc, diag_sp: source.Span, raw_cap: Str) -> u32 {
+    let nc = Vec.len(doc.pool.kinds)
+    let tk_n = Vec.len(doc.sr.node_target_kinds)
+    let tg_n = Vec.len(doc.sr.node_targets)
+    let nt_n = Vec.len(doc.sr.node_types)
+    for nid_u in 1usize..nc {
+        let nsp = ast.span_of(doc.pool, u32.trunc(nid_u))
+        if (nsp.file_id != doc.target_file_id) or (nsp.off != diag_sp.off) or (nsp.len != diag_sp.len) {
+            continue
+        }
+        if (nid_u >= tk_n) or (nid_u >= tg_n) { continue }
+        let tk = doc.sr.node_target_kinds[nid_u]
+        let tgt = doc.sr.node_targets[nid_u]
+        if (tk == sema.TGT_FN) and (usize.from(tgt) < Vec.len(doc.sr.fns)) {
+            let fni = usize.from(tgt)
+            let cap_cnt = Vec.len(doc.sr.fns[fni].needs_caps)
+            for ci in 0usize..cap_cnt {
+                let cid = doc.sr.fns[fni].needs_caps[ci]
+                if (usize.from(cid) < Vec.len(doc.sr.caps)) and (String.as_str(doc.sr.caps[usize.from(cid)].name_str) == raw_cap) {
+                    return cid
+                }
+            }
+        } else if (tk == sema.TGT_CAP_CALL) and (usize.from(tgt) < Vec.len(doc.sr.cap_calls)) {
+            let cid = doc.sr.cap_calls[usize.from(tgt)].cap_id
+            if (usize.from(cid) < Vec.len(doc.sr.caps)) and (String.as_str(doc.sr.caps[usize.from(cid)].name_str) == raw_cap) {
+                return cid
+            }
+        } else if (tk == sema.TGT_CLOSURE_CALL) and (doc.pool.kinds[nid_u] == ast.NODE_CALL_EXPR) {
+            let callee = doc.pool.c[nid_u]
+            if (callee != ast.INVALID_NODE) and (usize.from(callee) < nt_n) {
+                let cty = doc.sr.node_types[usize.from(callee)]
+                if (cty != types.TY_ERROR) and (types.kind_of(doc.sr.types, cty) == types.TK_FN_TYPE) {
+                    let fp = usize.from(types.payload_of(doc.sr.types, cty))
+                    let cap_cnt = Vec.len(doc.sr.types.fn_types[fp].needs_caps)
+                    for ci in 0usize..cap_cnt {
+                        let cid = doc.sr.types.fn_types[fp].needs_caps[ci]
+                        if (usize.from(cid) < Vec.len(doc.sr.caps)) and (String.as_str(doc.sr.caps[usize.from(cid)].name_str) == raw_cap) {
+                            return cid
+                        }
+                    }
+                }
+            }
+        }
+    }
+    4294967295u32
+}
+
+fn ca_find_enclosing_fn(in doc: AnalyzedDoc, diag_sp: source.Span) -> u32 {
+    let root = doc.target_file_root
+    if (root == ast.INVALID_NODE) or (usize.from(root) >= Vec.len(doc.pool.kinds)) or
+        (doc.pool.kinds[usize.from(root)] != ast.NODE_FILE) {
+        return ast.INVALID_NODE
+    }
+    var best: u32 = ast.INVALID_NODE
+    var best_len: u32 = 4294967295u32
+    let fs = doc.pool.a[usize.from(root)]
+    let fc = doc.pool.b[usize.from(root)]
+    for i in 0u32..fc {
+        let pos = usize.from(fs) + usize.from(i)
+        if pos >= Vec.len(doc.pool.lists) { break }
+        let decl = doc.pool.lists[pos]
+        let du = usize.from(decl)
+        if du >= Vec.len(doc.pool.kinds) { continue }
+        let dk = doc.pool.kinds[du]
+        if dk == ast.NODE_FN_DECL {
+            let body = doc.pool.extra[du]
+            if (body != ast.INVALID_NODE) and (usize.from(body) < Vec.len(doc.pool.kinds)) {
+                let bsp = ast.span_of(doc.pool, body)
+                if (bsp.file_id == doc.target_file_id) and (diag_sp.off >= bsp.off) and
+                    (diag_sp.off <= (bsp.off + bsp.len)) and (bsp.len <= best_len) {
+                    best = decl
+                    best_len = bsp.len
+                }
+            }
+        } else if dk == ast.NODE_IMPL_DECL {
+            let ms = doc.pool.a[du]
+            let mc = doc.pool.b[du]
+            for j in 0u32..mc {
+                let mpos = usize.from(ms) + usize.from(j)
+                if mpos >= Vec.len(doc.pool.lists) { break }
+                let mfn = doc.pool.lists[mpos]
+                let mu = usize.from(mfn)
+                if (mu >= Vec.len(doc.pool.kinds)) or (doc.pool.kinds[mu] != ast.NODE_FN_DECL) { continue }
+                let body = doc.pool.extra[mu]
+                if (body != ast.INVALID_NODE) and (usize.from(body) < Vec.len(doc.pool.kinds)) {
+                    let bsp = ast.span_of(doc.pool, body)
+                    if (bsp.file_id == doc.target_file_id) and (diag_sp.off >= bsp.off) and
+                        (diag_sp.off <= (bsp.off + bsp.len)) and (bsp.len <= best_len) {
+                        best = mfn
+                        best_len = bsp.len
+                    }
+                }
+            }
+        }
+    }
+    best
+}
+
+fn ca_find_fn_close_paren_end(text: Str, fn_start_off: u32, body_start_off: u32) -> u32 {
+    let tlen = Slice.len(text)
+    let limit = if usize.from(body_start_off) < tlen { usize.from(body_start_off) } else { tlen }
+    var i = if usize.from(fn_start_off) < limit { usize.from(fn_start_off) } else { limit }
+    var bracket_depth: u32 = 0u32
+    var paren_depth: u32 = 0u32
+    var in_params = false
+    loop {
+        if i >= limit { break }
+        let ch = text[i]
+        if (ch == '/') and ((i + 1usize) < limit) and (text[i + 1usize] == '/') {
+            i = i + 2usize
+            loop {
+                if (i >= limit) or (text[i] == '\n') { break }
+                i = i + 1usize
+            }
+            continue
+        }
+        if (ch == '"') or (ch == '\'') {
+            let q = ch
+            i = i + 1usize
+            loop {
+                if (i >= limit) or (text[i] == q) { break }
+                if (text[i] == '\\') and ((i + 1usize) < limit) {
+                    i = i + 2usize
+                } else {
+                    i = i + 1usize
+                }
+            }
+            if i < limit { i = i + 1usize }
+            continue
+        }
+        if !in_params {
+            if ch == '[' {
+                bracket_depth = bracket_depth + 1u32
+            } else if (ch == ']') and (bracket_depth > 0u32) {
+                bracket_depth = bracket_depth - 1u32
+            } else if (ch == '(') and (bracket_depth == 0u32) {
+                in_params = true
+                paren_depth = 1u32
+            }
+        } else {
+            if ch == '(' {
+                paren_depth = paren_depth + 1u32
+            } else if ch == ')' {
+                paren_depth = paren_depth - 1u32
+                if paren_depth == 0u32 {
+                    return u32.trunc(i + 1usize)
+                }
+            }
+        }
+        i = i + 1usize
+    }
+    body_start_off
+}
+
+fn ca_vec_contains_u32(in v: Vec[u32], val: u32) -> bool {
+    let n = Vec.len(v)
+    for i in 0usize..n {
+        if v[i] == val { return true }
+    }
+    false
+}
+
+fn ca_span_end_off(in pool: ast.AstPool, nid: u32, text_len: u32) -> u32 {
+    if (nid == ast.INVALID_NODE) or (usize.from(nid) >= Vec.len(pool.kinds)) {
+        return 0u32
+    }
+    let sp = ast.span_of(pool, nid)
+    let end = sp.off + sp.len
+    if end < text_len { end } else { text_len }
+}
+
+pub fn build_code_actions_json(
+    in doc: AnalyzedDoc,
+    uri: Str,
+    req_range: lsp_protocol.LspRange,
+    allows_quickfix: bool,
+) -> String needs Alloc {
+    if (!allows_quickfix) or (!doc.has_sema) or (doc.target_file_id == source.INVALID_FILE) or
+        (doc.target_file_root == ast.INVALID_NODE) or (!source.valid_file(doc.sm, doc.target_file_id)) {
+        return String.from_str("[]")
+    }
+    let text = source.file_bytes(doc.sm, doc.target_file_id)
+    let text_len = u32.trunc(Slice.len(text))
+
+    var res = String.with_capacity(256usize)
+    String.push_str(inout res, "[")
+    var emitted: usize = 0usize
+    var dedup_keys = Vec.[String].new()
+
+    let dc = Vec.len(doc.diags.items)
+    for di in 0usize..dc {
+        let d_sp = doc.diags.items[di].span
+        if d_sp.file_id != doc.target_file_id { continue }
+        let code = String.as_str(doc.diags.items[di].code)
+        let is_cap = code == "E_SEMA_MISSING_CAP"
+        let is_err = (code == "E_SEMA_UNHANDLED_ERROR") or (code == "E_SEMA_FAIL_IN_INFALLIBLE")
+        if (!is_cap) and (!is_err) { continue }
+
+        let d_range = lsp_protocol.span_to_range(doc.sm, d_sp)
+        if !ca_ranges_overlap(req_range, d_range) { continue }
+
+        let fn_node = ca_find_enclosing_fn(doc, d_sp)
+        if fn_node == ast.INVALID_NODE { continue }
+
+        // Find matching Sema FnInfo if present.
+        var fn_idx: usize = lsp_protocol.INVALID_IDX
+        let fnc = Vec.len(doc.sr.fns)
+        for fi in 0usize..fnc {
+            if (doc.sr.fns[fi].decl_node == fn_node) and (!doc.sr.fns[fi].is_generic_inst) {
+                fn_idx = fi
+                break
+            }
+        }
+        if (fn_idx != lsp_protocol.INVALID_IDX) and doc.sr.fns[fn_idx].is_kernel {
+            continue
+        }
+
+        let fn_u = usize.from(fn_node)
+        let ret_ty = doc.pool.c[fn_u]
+        let body = doc.pool.extra[fn_u]
+        let fn_start = ast.span_of(doc.pool, fn_node).off
+        let body_start = ast.span_of(doc.pool, body).off
+
+        var last_needs: u32 = ast.INVALID_NODE
+        var last_non_rest_needs: u32 = ast.INVALID_NODE
+        var first_rest_needs: u32 = ast.INVALID_NODE
+        var last_non_rest_fails: u32 = ast.INVALID_NODE
+        var first_rest_fails: u32 = ast.INVALID_NODE
+        var existing_needs = Vec.[String].new()
+        var existing_fails = Vec.[String].new()
+
+        let ps = doc.pool.a[fn_u]
+        let pc = doc.pool.b[fn_u]
+        for pi in 0u32..pc {
+            let ppos = usize.from(ps) + usize.from(pi)
+            if ppos >= Vec.len(doc.pool.lists) { break }
+            let item = doc.pool.lists[ppos]
+            let iu = usize.from(item)
+            if (item == ast.INVALID_NODE) or (iu >= Vec.len(doc.pool.kinds)) { continue }
+            let ik = doc.pool.kinds[iu]
+            if ik == ast.NODE_NEEDS_ITEM {
+                last_needs = item
+                if (doc.pool.flags[iu] & ast.FLAG_REST) != 0u32 {
+                    if first_rest_needs == ast.INVALID_NODE { first_rest_needs = item }
+                } else {
+                    last_non_rest_needs = item
+                    if doc.pool.names[iu] != intern.INVALID_SYM {
+                        Vec.push(inout existing_needs, String.from_str(intern.get(doc.strings, doc.pool.names[iu])))
+                    }
+                }
+            } else if ik == ast.NODE_FAILS_ITEM {
+                if (doc.pool.flags[iu] & ast.FLAG_REST) != 0u32 {
+                    if first_rest_fails == ast.INVALID_NODE { first_rest_fails = item }
+                } else {
+                    last_non_rest_fails = item
+                    Vec.push(inout existing_fails, format_ast_type(doc.pool, doc.strings, doc.pool.a[iu], 0u32))
+                }
+            }
+        }
+
+        var act_title = String.new()
+        var insert_off: u32 = 0u32
+        var new_text = String.new()
+        var have_action = false
+
+        if is_cap {
+            let msg_s = String.as_str(doc.diags.items[di].message)
+            let raw_cap = match ca_extract_quoted_after(msg_s, "requires capability '") {
+                .Some(s) => move s,
+                .None => { continue }
+            }
+            let raw_cap_s = String.as_str(raw_cap)
+            var matched_cap: u32 = ca_resolve_cap_from_call_at_span(doc, d_sp, raw_cap_s)
+            let cap_n = Vec.len(doc.sr.caps)
+            if matched_cap == 4294967295u32 {
+                let builtin_lim = if cap_n < 8usize { cap_n } else { 8usize }
+                for ci in 0usize..builtin_lim {
+                    if String.as_str(doc.sr.caps[ci].name_str) == raw_cap_s {
+                        matched_cap = u32.trunc(ci)
+                        break
+                    }
+                }
+            }
+            if matched_cap == 4294967295u32 {
+                for ci in 8usize..cap_n {
+                    if (doc.sr.caps[ci].module_id == doc.target_module_id) and
+                        (String.as_str(doc.sr.caps[ci].name_str) == raw_cap_s) {
+                        matched_cap = u32.trunc(ci)
+                        break
+                    }
+                }
+            }
+            if matched_cap == 4294967295u32 {
+                for ci in 8usize..cap_n {
+                    if String.as_str(doc.sr.caps[ci].name_str) == raw_cap_s {
+                        match ca_find_import_alias(doc, doc.sr.caps[ci].module_id) {
+                            .Some(_) => {
+                                matched_cap = u32.trunc(ci)
+                                break
+                            }
+                            .None => {}
+                        }
+                    }
+                }
+            }
+
+            if matched_cap == 4294967295u32 {
+                continue
+            }
+            let is_impl_m = (fn_idx != lsp_protocol.INVALID_IDX) and doc.sr.fns[fn_idx].is_impl_method
+            let is_entry_main = (doc.target_module_id == doc.prog.entry_module_id) and (!is_impl_m) and
+                (doc.pool.names[fn_u] != intern.INVALID_SYM) and (intern.get(doc.strings, doc.pool.names[fn_u]) == "main")
+            if is_entry_main and ((!doc.sr.caps[usize.from(matched_cap)].is_builtin) or (matched_cap == 1u32)) {
+                continue
+            }
+            if (fn_idx != lsp_protocol.INVALID_IDX) and
+                ca_vec_contains_u32(doc.sr.fns[fn_idx].needs_caps, matched_cap) {
+                continue
+            }
+
+            let cap_text = match ca_format_cap_for_target(doc, matched_cap) {
+                .Some(ct) => move ct,
+                .None => { continue }
+            }
+            let cap_s = String.as_str(cap_text)
+            if (Slice.len(cap_s) == 0usize) or (lsp_protocol.find_str_idx(existing_needs, cap_s) != lsp_protocol.INVALID_IDX) {
+                continue
+            }
+            let dkey = String.fmt("{}:needs:{}", fn_node, cap_s)
+            if lsp_protocol.find_str_idx(dedup_keys, String.as_str(dkey)) != lsp_protocol.INVALID_IDX {
+                continue
+            }
+            Vec.push(inout dedup_keys, move dkey)
+
+            if last_non_rest_needs != ast.INVALID_NODE {
+                insert_off = ca_span_end_off(doc.pool, last_non_rest_needs, text_len)
+                new_text = String.fmt(", {}", cap_s)
+            } else if first_rest_needs != ast.INVALID_NODE {
+                insert_off = ast.span_of(doc.pool, first_rest_needs).off
+                new_text = String.fmt("{}, ", cap_s)
+            } else {
+                insert_off = if ret_ty != ast.INVALID_NODE {
+                    ca_span_end_off(doc.pool, ret_ty, text_len)
+                } else {
+                    ca_find_fn_close_paren_end(text, fn_start, body_start)
+                }
+                new_text = String.fmt(" needs {}", cap_s)
+                if (usize.from(insert_off) < Slice.len(text)) and (!ca_is_ascii_space(text[usize.from(insert_off)])) {
+                    String.push_str(inout new_text, " ")
+                }
+            }
+            act_title = String.fmt("Add `needs {}` to function signature", cap_s)
+            have_action = true
+        } else {
+            // E_SEMA_UNHANDLED_ERROR or E_SEMA_FAIL_IN_INFALLIBLE.
+            if ca_is_span_inside_nested_lambda(doc, fn_node, d_sp) {
+                continue
+            }
+            var cand_errs = Vec.[u32].new()
+            let nc = Vec.len(doc.pool.kinds)
+            for nid_u in 1usize..nc {
+                let nsp = ast.span_of(doc.pool, u32.trunc(nid_u))
+                if nsp.file_id != doc.target_file_id { continue }
+                let nk = doc.pool.kinds[nid_u]
+                if (nk == ast.NODE_TRY_EXPR) and (nsp.off == d_sp.off) and (nsp.len == d_sp.len) {
+                    let et = if nid_u < Vec.len(doc.sr.node_targets) { doc.sr.node_targets[nid_u] } else { types.TY_ERROR }
+                    if (et != types.TY_ERROR) and (et != types.TY_NEVER) {
+                        if types.kind_of(doc.sr.types, et) == types.TK_ERROR_UNION {
+                            let p = usize.from(types.payload_of(doc.sr.types, et))
+                            let vn = Vec.len(doc.sr.types.error_unions[p].variants)
+                            for vi in 0usize..vn {
+                                Vec.push(inout cand_errs, doc.sr.types.error_unions[p].variants[vi])
+                            }
+                        } else {
+                            Vec.push(inout cand_errs, et)
+                        }
+                        if Vec.len(cand_errs) > 0usize { break }
+                    }
+                }
+                if nk == ast.NODE_FAIL_EXPR {
+                    let val_node = doc.pool.a[nid_u]
+                    let match_fail = (nsp.off == d_sp.off) and (nsp.len == d_sp.len)
+                    var match_val = false
+                    if (val_node != ast.INVALID_NODE) and (usize.from(val_node) < nc) {
+                        let vsp = ast.span_of(doc.pool, val_node)
+                        match_val = (vsp.file_id == doc.target_file_id) and (vsp.off == d_sp.off) and (vsp.len == d_sp.len)
+                    }
+                    if match_fail or match_val {
+                        let et = if (val_node != ast.INVALID_NODE) and (usize.from(val_node) < Vec.len(doc.sr.node_types)) {
+                            doc.sr.node_types[usize.from(val_node)]
+                        } else {
+                            types.TY_ERROR
+                        }
+                        if (et != types.TY_ERROR) and (et != types.TY_NEVER) {
+                            if types.kind_of(doc.sr.types, et) == types.TK_ERROR_UNION {
+                                let p = usize.from(types.payload_of(doc.sr.types, et))
+                                let vn = Vec.len(doc.sr.types.error_unions[p].variants)
+                                for vi in 0usize..vn {
+                                    Vec.push(inout cand_errs, doc.sr.types.error_unions[p].variants[vi])
+                                }
+                            } else {
+                                Vec.push(inout cand_errs, et)
+                            }
+                            if Vec.len(cand_errs) > 0usize { break }
+                        }
+                    }
+                }
+            }
+
+            var err_names = Vec.[String].new()
+            var unnameable_err = false
+            let cn = Vec.len(cand_errs)
+            for ci in 0usize..cn {
+                let et = cand_errs[ci]
+                if (!types.is_affine(doc.sr.types, et)) or ca_contains_non_escaping_cstr_or_closure(doc.sr.types, et, 0u32) {
+                    continue
+                }
+                if (fn_idx != lsp_protocol.INVALID_IDX) and ca_vec_contains_u32(doc.sr.fns[fn_idx].fail_types, et) {
+                    continue
+                }
+                match ca_format_type_for_target(doc, et) {
+                    .Some(ename) => {
+                        let es = String.as_str(ename)
+                        if (Slice.len(es) == 0usize) {
+                            unnameable_err = true
+                        } else if (lsp_protocol.find_str_idx(existing_fails, es) == lsp_protocol.INVALID_IDX) and
+                            (lsp_protocol.find_str_idx(err_names, es) == lsp_protocol.INVALID_IDX) {
+                            Vec.push(inout err_names, move ename)
+                        }
+                    }
+                    .None => { unnameable_err = true }
+                }
+            }
+            if unnameable_err {
+                continue
+            }
+            if (Vec.len(err_names) == 0usize) and (Vec.len(cand_errs) == 0usize) {
+                match ca_extract_quoted_after(String.as_str(doc.diags.items[di].message), "error type '") {
+                    .Some(pe) => {
+                        if lsp_protocol.find_str_idx(existing_fails, String.as_str(pe)) == lsp_protocol.INVALID_IDX {
+                            Vec.push(inout err_names, move pe)
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            if Vec.len(err_names) == 0usize {
+                continue
+            }
+
+            var err_text = String.new()
+            let en_cnt = Vec.len(err_names)
+            for ei in 0usize..en_cnt {
+                if ei > 0usize { String.push_str(inout err_text, " | ") }
+                String.push_str(inout err_text, String.as_str(err_names[ei]))
+            }
+            let err_s = String.as_str(err_text)
+            let dkey = String.fmt("{}:fails:{}", fn_node, err_s)
+            if lsp_protocol.find_str_idx(dedup_keys, String.as_str(dkey)) != lsp_protocol.INVALID_IDX {
+                continue
+            }
+            Vec.push(inout dedup_keys, move dkey)
+
+            if last_non_rest_fails != ast.INVALID_NODE {
+                insert_off = ca_span_end_off(doc.pool, last_non_rest_fails, text_len)
+                new_text = String.fmt(" | {}", err_s)
+            } else if first_rest_fails != ast.INVALID_NODE {
+                insert_off = ast.span_of(doc.pool, first_rest_fails).off
+                new_text = String.fmt("{} | ", err_s)
+            } else {
+                insert_off = if last_needs != ast.INVALID_NODE {
+                    ca_span_end_off(doc.pool, last_needs, text_len)
+                } else if ret_ty != ast.INVALID_NODE {
+                    ca_span_end_off(doc.pool, ret_ty, text_len)
+                } else {
+                    ca_find_fn_close_paren_end(text, fn_start, body_start)
+                }
+                new_text = String.fmt(" fails {}", err_s)
+                if (usize.from(insert_off) < Slice.len(text)) and (!ca_is_ascii_space(text[usize.from(insert_off)])) {
+                    String.push_str(inout new_text, " ")
+                }
+            }
+            act_title = String.fmt("Add `fails {}` to function signature", err_s)
+            have_action = true
+        }
+
+        if have_action {
+            if emitted > 0usize { String.push_str(inout res, ",") }
+            emitted = emitted + 1usize
+            let edit_pos = lsp_protocol.offset_to_pos(doc.sm, doc.target_file_id, insert_off)
+            let edit_range = lsp_protocol.LspRange.{ start: edit_pos, end: edit_pos }
+            var sev: u32 = 1u32
+            if doc.diags.items[di].severity == diag.SEV_WARNING { sev = 2u32 }
+            else if doc.diags.items[di].severity == diag.SEV_NOTE { sev = 3u32 }
+
+            String.push_str(inout res, "{\"title\":")
+            diag.push_json_escaped(inout res, String.as_str(act_title))
+            String.push_str(inout res, ",\"kind\":\"quickfix\",\"isPreferred\":true,\"diagnostics\":[{\"range\":")
+            lsp_protocol.append_range_json(inout res, d_range)
+            String.push_str(inout res, ",\"severity\":")
+            diag.push_u32_dec(inout res, sev)
+            if !String.is_empty(doc.diags.items[di].code) {
+                String.push_str(inout res, ",\"code\":")
+                diag.push_json_escaped(inout res, String.as_str(doc.diags.items[di].code))
+            }
+            String.push_str(inout res, ",\"source\":\"stria\",\"message\":")
+            diag.push_json_escaped(inout res, String.as_str(doc.diags.items[di].message))
+            String.push_str(inout res, "}],\"edit\":{\"changes\":{")
+            diag.push_json_escaped(inout res, uri)
+            String.push_str(inout res, ":[{\"range\":")
+            lsp_protocol.append_range_json(inout res, edit_range)
+            String.push_str(inout res, ",\"newText\":")
+            diag.push_json_escaped(inout res, String.as_str(new_text))
+            String.push_str(inout res, "}]}}}")
+        }
+    }
+
+    String.push_str(inout res, "]")
+    res
 }
 
 test "lsp features completion keywords and cursor context" {

@@ -921,4 +921,317 @@ fn main() {
     EXPECT_NE(badUnpack.stderrText.find("E_SEMA_PRIVATE_UNPACK"), std::string::npos) << badUnpack.stderrText;
 }
 
+TEST(EffectsLinearTest, CapsetAndErrorSetAliasesParityC11NativeAndFmt)
+{
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
+#if defined(__linux__) && defined(__x86_64__)
+    const auto selfHost = StriaTest::ensureSelfHostNative();
+    ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
+#endif
+
+    const auto dir = StriaTest::makeUniqueTempDir("stria_aliases_parity");
+    ASSERT_FALSE(dir.empty());
+    const StriaTest::TempDirGuard guard(dir);
+
+    ASSERT_TRUE(
+        StriaTest::writeTextFile(guard.path() / "stria.toml", "[package]\nname = \"aliasapp\"\nversion = \"0.1.0\"\n"));
+
+    const std::string defsSrc =
+        "module defs\n"
+        "\n"
+        "pub enum IoErr {\n"
+        "    Closed,\n"
+        "    Timeout(i32),\n"
+        "}\n"
+        "\n"
+        "pub enum ParseErr {\n"
+        "    BadByte,\n"
+        "    Detail(String),\n"
+        "}\n"
+        "\n"
+        "pub enum NetErr {\n"
+        "    Reset,\n"
+        "}\n"
+        "\n"
+        "// Forward-referenced nested error-set alias.\n"
+        "pub type AllErr = CoreErr | NetErr\n"
+        "pub type CoreErr = IoErr | ParseErr\n"
+        "\n"
+        "// Forward-referenced nested capset alias.\n"
+        "pub capset FullCaps = BaseCaps, Clock\n"
+        "pub capset BaseCaps = Alloc\n"
+        "\n"
+        "pub trait Loader {\n"
+        "    fn load(k: i32) -> i32 needs BaseCaps fails CoreErr\n"
+        "    fn check_cb(cb: fn(i32) -> i32 fails IoErr | ParseErr) -> i32 fails AllErr\n"
+        "}\n"
+        "\n"
+        "pub struct MemLoader {\n"
+        "    bias: i32,\n"
+        "}\n"
+        "\n"
+        "// Trait impl uses reversed variant order and expanded forms matching the alias declarations.\n"
+        "impl Loader for MemLoader {\n"
+        "    pub fn load(k: i32) -> i32 needs Alloc fails ParseErr | IoErr {\n"
+        "        if k == 0 {\n"
+        "            fail IoErr.Timeout(42)\n"
+        "        }\n"
+        "        if k < 0 {\n"
+        "            fail ParseErr.Detail(String.from_str(\"bad\"))\n"
+        "        }\n"
+        "        let s = String.from_str(\"ok\")\n"
+        "        k + i32.trunc(String.len(s))\n"
+        "    }\n"
+        "    pub fn check_cb(cb: fn(i32) -> i32 fails ParseErr | IoErr) -> i32 fails NetErr | CoreErr {\n"
+        "        cb(1)?\n"
+        "    }\n"
+        "}\n"
+        "\n"
+        "pub fn fetch(k: i32) -> i32 needs FullCaps fails AllErr {\n"
+        "    if k == 99 {\n"
+        "        fail NetErr.Reset\n"
+        "    }\n"
+        "    MemLoader.load(k)?\n"
+        "}\n";
+
+    const std::string mainSrc =
+        "module main\n"
+        "\n"
+        "import defs\n"
+        "\n"
+        "enum LocalErr {\n"
+        "    Denied,\n"
+        "}\n"
+        "\n"
+        "type AppErr = defs.AllErr | LocalErr\n"
+        "capset AppCaps = defs.FullCaps, Rng\n"
+        "\n"
+        "struct ErrBox {\n"
+        "    tag: i32,\n"
+        "    last: AppErr,\n"
+        "}\n"
+        "\n"
+        "static_assert(size_of.[AppErr]() == 40usize)\n"
+        "static_assert(align_of.[AppErr]() == 8usize)\n"
+        "static_assert(size_of.[ErrBox]() == 48usize)\n"
+        "\n"
+        "fn run_case(k: i32) -> i32 needs AppCaps fails AppErr {\n"
+        "    if k == -99 {\n"
+        "        fail LocalErr.Denied\n"
+        "    }\n"
+        "    defs.fetch(k)?\n"
+        "}\n"
+        "\n"
+        "fn eval_case(k: i32) -> i32 needs AppCaps {\n"
+        "    run_case(k) catch |e| {\n"
+        "        let boxed = ErrBox.{ tag: 1, last: move e }\n"
+        "        let ErrBox { tag: _, last } = move boxed\n"
+        "        match last {\n"
+        "            defs.IoErr(ie) => match ie {\n"
+        "                .Closed => 100,\n"
+        "                .Timeout(ms) => 100 + ms,\n"
+        "            },\n"
+        "            defs.ParseErr(pe) => match pe {\n"
+        "                .BadByte => 200,\n"
+        "                .Detail(msg) => 200 + i32.trunc(String.len(msg)),\n"
+        "            },\n"
+        "            defs.NetErr(_) => 300,\n"
+        "            LocalErr(_) => 400,\n"
+        "        }\n"
+        "    }\n"
+        "}\n"
+        "\n"
+        "fn main() needs Alloc, Clock, Rng {\n"
+        "    io.println(i32.trunc(size_of.[AppErr]()))\n"
+        "    io.println(i32.trunc(size_of.[ErrBox]()))\n"
+        "    io.println(eval_case(5))\n"
+        "    io.println(eval_case(0))\n"
+        "    io.println(eval_case(-1))\n"
+        "    io.println(eval_case(99))\n"
+        "    io.println(eval_case(-99))\n"
+        "}\n";
+
+    ASSERT_TRUE(StriaTest::writeTextFile(guard.path() / "src/defs.stria", defsSrc));
+    ASSERT_TRUE(StriaTest::writeTextFile(guard.path() / "src/main.stria", mainSrc));
+
+    // Formatter round-trip parity across both compilers.
+    const ProcResult fmtBoot = runCommand({STRIA_BIN_PATH, "fmt", "--check", guard.path().string()});
+    EXPECT_EQ(fmtBoot.exitCode, 0) << fmtBoot.stderrText;
+#if defined(__linux__) && defined(__x86_64__)
+    const ProcResult fmtSelf = runCommand({selfHost->native.string(), "fmt", "--check", guard.path().string()});
+    EXPECT_EQ(fmtSelf.exitCode, 0) << fmtSelf.stderrText;
+#endif
+
+    // C11 (bootstrap) and native x86-64 (self-hosted) execution parity.
+    const std::string expectedOut = "40\n48\n7\n142\n203\n300\n400\n";
+    const ProcResult bootRun = runCommand({STRIA_BIN_PATH, "run", guard.path().string()});
+    ASSERT_EQ(bootRun.exitCode, 0) << bootRun.stderrText;
+    EXPECT_EQ(bootRun.stdoutText, expectedOut);
+
+#if defined(__linux__) && defined(__x86_64__)
+    const ProcResult selfRun = runCommand({selfHost->native.string(), "run", guard.path().string()});
+    ASSERT_EQ(selfRun.exitCode, 0) << selfRun.stderrText;
+    EXPECT_EQ(selfRun.stdoutText, expectedOut);
+#endif
+
+    // Check a nested forward-referenced user capset on both compilers and run it via C11.
+    const auto userCapPath = guard.path() / "user_cap_nested.stria";
+    ASSERT_TRUE(StriaTest::writeTextFile(userCapPath,
+                                         "module ucap\n"
+                                         "cap Meter { fn bump(n: i32) }\n"
+                                         "capset Outer = Inner, Clock\n"
+                                         "capset Inner = Meter, Alloc\n"
+                                         "fn sink(n: i32) { io.println(n + 1) }\n"
+                                         "fn work(x: i32) needs Outer {\n"
+                                         "    let _ = String.from_str(\"ok\")\n"
+                                         "    let _ = Clock.now_ns()\n"
+                                         "    Meter.bump(x)\n"
+                                         "}\n"
+                                         "fn main() needs Alloc, Clock {\n"
+                                         "    with Meter = Meter.{ bump: sink } { work(41) }\n"
+                                         "}\n"));
+#if defined(__linux__) && defined(__x86_64__)
+    const ProcResult ucapSelfChk = runCommand({selfHost->native.string(), "check", userCapPath.string()});
+    EXPECT_EQ(ucapSelfChk.exitCode, 0) << ucapSelfChk.stderrText;
+#endif
+    const ProcResult ucapBootRun = runCommand({STRIA_BIN_PATH, "run", userCapPath.string()});
+    ASSERT_EQ(ucapBootRun.exitCode, 0) << ucapBootRun.stderrText;
+    EXPECT_EQ(ucapBootRun.stdoutText, "42\n");
+
+    // Negative Sema parity across both compilers.
+    struct NegCase
+    {
+        const char* name;
+        const char* src;
+        const char* expectedCode;
+    };
+    const std::vector<NegCase> negCases = {
+        {"cyclic_capset",
+         "module m\n"
+         "capset A = B\n"
+         "capset B = A\n"
+         "fn main() {}\n",
+         "E_SEMA_CYCLIC_CAPSET"},
+        {"cyclic_errset",
+         "module m\n"
+         "enum E { X }\n"
+         "type A = B | E\n"
+         "type B = A | E\n"
+         "fn main() {}\n",
+         "E_SEMA_CYCLIC_TYPE"},
+        {"cyclic_generic_errset",
+         "module m\n"
+         "enum E { X }\n"
+         "type Loop[T] = Loop[T] | E\n"
+         "fn f() fails Loop[i32] {}\n"
+         "fn main() {}\n",
+         "E_SEMA_CYCLIC_TYPE"},
+        {"view_errset",
+         "module m\n"
+         "enum E { X }\n"
+         "type Bad = Str | E\n"
+         "fn main() {}\n",
+         "E_SEMA_INVALID_ERROR_TYPE"},
+        {"enum_view_payload_errset",
+         "module m\n"
+         "enum E { X }\n"
+         "enum ViewPayload { Msg(Str) }\n"
+         "type Bad = ViewPayload | E\n"
+         "fn main() {}\n",
+         "E_SEMA_INVALID_ERROR_TYPE"},
+        {"distinct_view_errset",
+         "module m\n"
+         "enum E { X }\n"
+         "type BadView = distinct Str\n"
+         "type Bad = BadView | E\n"
+         "fn main() {}\n",
+         "E_SEMA_INVALID_ERROR_TYPE"},
+        {"linear_errset",
+         "module m\n"
+         "enum E { X }\n"
+         "linear struct Tok { id: i32 }\n"
+         "type Bad = Tok | E\n"
+         "fn main() {}\n",
+         "E_SEMA_INVALID_ERROR_TYPE"},
+        {"linear_field_wrap_errset",
+         "module m\n"
+         "enum E { X }\n"
+         "linear struct Tok { id: i32 }\n"
+         "linear struct Wrap { t: Tok }\n"
+         "type Bad = Wrap | E\n"
+         "fn main() {}\n",
+         "E_SEMA_INVALID_ERROR_TYPE"},
+        {"distinct_errset",
+         "module m\n"
+         "enum E1 { X }\n"
+         "enum E2 { Y }\n"
+         "type Bad = distinct E1 | E2\n"
+         "fn main() {}\n",
+         "E_PARSE_DISTINCT_UNION"},
+        {"distinct_over_errset_alias",
+         "module m\n"
+         "enum E1 { X }\n"
+         "enum E2 { Y }\n"
+         "type Both = E1 | E2\n"
+         "type Bad = distinct Both\n"
+         "fn main() {}\n",
+         "E_SEMA_INVALID_DISTINCT"},
+        {"non_exhaustive_errset",
+         "module m\n"
+         "enum E1 { X }\n"
+         "enum E2 { Y }\n"
+         "type Both = E1 | E2\n"
+         "fn f() -> i32 fails Both { fail E1.X }\n"
+         "fn main() {\n"
+         "    let _ = f() catch |e| match e {\n"
+         "        E1(_) => 1,\n"
+         "    }\n"
+         "}\n",
+         "E_SEMA_NON_EXHAUSTIVE_MATCH"},
+    };
+
+    for (const auto& nc : negCases) {
+        const auto casePath = guard.path() / (std::string(nc.name) + ".stria");
+        ASSERT_TRUE(StriaTest::writeTextFile(casePath, nc.src));
+
+        const ProcResult bootChk = runCommand({STRIA_BIN_PATH, "check", casePath.string()});
+        EXPECT_NE(bootChk.exitCode, 0) << "bootstrap case=" << nc.name;
+        EXPECT_NE(bootChk.stderrText.find(nc.expectedCode), std::string::npos) << "bootstrap case=" << nc.name << "\n"
+                                                                               << bootChk.stderrText;
+
+#if defined(__linux__) && defined(__x86_64__)
+        const ProcResult selfChk = runCommand({selfHost->native.string(), "check", casePath.string()});
+        EXPECT_NE(selfChk.exitCode, 0) << "selfhost case=" << nc.name;
+        EXPECT_NE(selfChk.stderrText.find(nc.expectedCode), std::string::npos) << "selfhost case=" << nc.name << "\n"
+                                                                               << selfChk.stderrText;
+#endif
+    }
+
+    // Both compilers reject a private error-set alias across modules.
+    const auto privDir = StriaTest::makeUniqueTempDir("stria_priv_errset");
+    ASSERT_FALSE(privDir.empty());
+    const StriaTest::TempDirGuard privGuard(privDir);
+    ASSERT_TRUE(StriaTest::writeTextFile(privGuard.path() / "stria.toml",
+                                         "[package]\nname = \"priverr\"\nversion = \"0.1.0\"\n"));
+    ASSERT_TRUE(StriaTest::writeTextFile(privGuard.path() / "src/priv.stria",
+                                         "module priv\n"
+                                         "pub enum E1 { A }\n"
+                                         "pub enum E2 { B }\n"
+                                         "type SecretErr = E1 | E2\n"));
+    ASSERT_TRUE(StriaTest::writeTextFile(privGuard.path() / "src/main.stria",
+                                         "module main\n"
+                                         "import priv\n"
+                                         "fn f() fails priv.SecretErr { fail priv.E1.A }\n"
+                                         "fn main() {}\n"));
+    const ProcResult privBoot = runCommand({STRIA_BIN_PATH, "check", privGuard.path().string()});
+    EXPECT_NE(privBoot.exitCode, 0);
+    EXPECT_NE(privBoot.stderrText.find("E_SEMA_PRIVATE_ITEM"), std::string::npos) << privBoot.stderrText;
+
+#if defined(__linux__) && defined(__x86_64__)
+    const ProcResult privSelf = runCommand({selfHost->native.string(), "check", privGuard.path().string()});
+    EXPECT_NE(privSelf.exitCode, 0);
+    EXPECT_NE(privSelf.stderrText.find("E_SEMA_PRIVATE_ITEM"), std::string::npos) << privSelf.stderrText;
+#endif
+}
+
 } // namespace
