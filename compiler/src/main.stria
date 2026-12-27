@@ -4,6 +4,7 @@
 module main
 
 import ast
+import build_cache
 import cli_workflows
 import diag
 import emit_c
@@ -29,11 +30,11 @@ fn print_usage() {
     let _ = os.write_stderr("  stria lex <file.stria> [--json]\n")
     let _ = os.write_stderr("  stria parse <file.stria> [--json]\n")
     let _ = os.write_stderr("  stria check-syntax <file1.stria> [file2.stria ...] [--json]\n")
-    let _ = os.write_stderr("  stria check <file.stria | dir | stria.toml> [--json]\n")
+    let _ = os.write_stderr("  stria check <file.stria | dir | stria.toml> [--cache-dir <dir>] [--no-cache] [--json]\n")
     let _ = os.write_stderr("  stria emit-c <file.stria | dir | stria.toml> [-o <out.c>] [--lib] [--emit-header <out.h>]\n")
-    let _ = os.write_stderr("  stria build-native <file.stria | dir | stria.toml> -o <out_exe> [--target <target>] [--emit-obj]\n")
-    let _ = os.write_stderr("  stria build [path] [-o <out>] [--backend=native|c] [--target <triple>] [--release] [--emit-lib]\n")
-    let _ = os.write_stderr("  stria run [path] [--backend=native|c] [-- <args>...]\n")
+    let _ = os.write_stderr("  stria build-native <file.stria | dir | stria.toml> -o <out_exe> [--target <target>] [--emit-obj] [--cache-dir <dir>] [--no-cache]\n")
+    let _ = os.write_stderr("  stria build [path] [-o <out>] [--backend=native|c] [--target <triple>] [--release] [--emit-lib] [--cache-dir <dir>] [--no-cache]\n")
+    let _ = os.write_stderr("  stria run [path] [--backend=native|c] [--cache-dir <dir>] [--no-cache] [-- <args>...]\n")
     let _ = os.write_stderr("  stria test [path] [--filter <sub|mod::>] [--list] [--json] [--backend=native|c]\n")
     let _ = os.write_stderr("  stria new [--lib] [--name <pkg>] <dir>\n")
     let _ = os.write_stderr("  stria fmt [--check] <path>...\n")
@@ -212,7 +213,7 @@ fn run_check_syntax(args: view [Str], path_indices: view [usize], json_mode: boo
     if ok and write_ok { 0 } else { 1 }
 }
 
-fn run_check(target: Str, json_mode: bool) -> i32 needs Alloc {
+fn run_check(target: Str, json_mode: bool, cache_dir_arg: Str, no_cache: bool) -> i32 needs Alloc {
     var sm = source.new()
     var strings = intern.new()
     var diags = diag.new()
@@ -224,9 +225,77 @@ fn run_check(target: Str, json_mode: bool) -> i32 needs Alloc {
     let prog = modules.load_program(target, inout sm, inout strings, inout pool, inout diags)
     mod_count = u64.from(Vec.len(prog.modules))
     if (!diag.has_errors(diags)) and (prog.entry_module_id != modules.INVALID_MOD) {
-        let res = sema.check_program(inout pool, prog, inout strings, inout diags)
-        type_count = u64.from(types.count(res.types))
-        fn_count = u64.from(Vec.len(res.fns))
+        var has_cache_dir = false
+        var cache_dir = String.new()
+        match build_cache.resolve_project_cache_dir(prog, target, cache_dir_arg) {
+            .Some(cd) => {
+                has_cache_dir = true
+                cache_dir = move cd
+            }
+            .None => {}
+        }
+
+        var has_cache_key = false
+        var cache_key = String.new()
+        if has_cache_dir {
+            let req = build_cache.BuildCacheRequest.{
+                command: String.from_str("check"),
+                backend: String.new(),
+                target_triple: String.new(),
+                emit_kind: String.new(),
+                emit_obj: false,
+                release_mode: false,
+                debug_symbols: false,
+                keep_c: false,
+                has_header: false,
+                header_path: String.new(),
+                export_prefix: String.new(),
+                cc_arg: String.new(),
+            }
+            match build_cache.compute_build_cache_key(prog, pool, sm, strings, req, no_cache, String.as_str(cache_dir)) {
+                .Some(k) => {
+                    has_cache_key = true
+                    cache_key = move k
+                }
+                .None => {}
+            }
+        }
+
+        var cache_hit = false
+        var stamp_path = String.new()
+        if has_cache_dir and has_cache_key {
+            stamp_path = build_cache.check_stamp_path(String.as_str(cache_dir), target)
+            if Vec.len(diags.items) == 0usize {
+                match build_cache.verify_check_cache_hit(String.as_str(stamp_path), String.as_str(cache_key)) {
+                    .Some(hit) => {
+                        mod_count = hit.module_count
+                        type_count = hit.type_count
+                        fn_count = hit.fn_count
+                        cache_hit = true
+                    }
+                    .None => {}
+                }
+            }
+        }
+
+        if !cache_hit {
+            let res = sema.check_program(inout pool, prog, inout strings, inout diags)
+            type_count = u64.from(types.count(res.types))
+            fn_count = u64.from(Vec.len(res.fns))
+            if has_cache_dir and has_cache_key {
+                if Vec.len(diags.items) == 0usize {
+                    let st = build_cache.CheckCacheStamp.{
+                        input_hash: String.from_str(String.as_str(cache_key)),
+                        module_count: mod_count,
+                        type_count: type_count,
+                        fn_count: fn_count,
+                    }
+                    let _ = build_cache.store_check_cache_stamp(String.as_str(stamp_path), st)
+                } else {
+                    let _ = os.remove_file(String.as_str(stamp_path))
+                }
+            }
+        }
     }
 
     let ok = !diag.has_errors(diags)
@@ -322,7 +391,14 @@ fn run_emit_c(
     0
 }
 
-fn run_build_native(target: Str, out_path: Str, target_triple: Str, emit_obj: bool) -> i32 needs Alloc {
+fn run_build_native(
+    target: Str,
+    out_path: Str,
+    target_triple: Str,
+    emit_obj: bool,
+    cache_dir_arg: Str,
+    no_cache: bool,
+) -> i32 needs Alloc {
     if !cli_workflows.is_valid_native_target(target_triple) {
         let msg = String.fmt(
             "error: unknown target '{}' (supported: {})\n",
@@ -344,12 +420,68 @@ fn run_build_native(target: Str, out_path: Str, target_triple: Str, emit_obj: bo
     var pool = ast.new()
 
     let prog = modules.load_program(target, inout sm, inout strings, inout pool, inout diags)
-    var out_bytes = Vec.[u8].new()
-    if (!diag.has_errors(diags)) and (prog.entry_module_id != modules.INVALID_MOD) {
-        let sr = sema.check_program(inout pool, prog, inout strings, inout diags)
-        if !diag.has_errors(diags) {
-            out_bytes = cli_workflows.emit_native_bytes(pool, strings, sr, target_triple, emit_obj, inout diags)
+    if diag.has_errors(diags) or (prog.entry_module_id == modules.INVALID_MOD) {
+        let report = diag.render_human(diags, sm)
+        let _ = os.write_stderr(String.as_str(report))
+        return 1
+    }
+
+    let req_exec = cli_workflows.target_is_executable(target_triple, emit_obj)
+    var has_cache_dir = false
+    var cache_dir = String.new()
+    match build_cache.resolve_project_cache_dir(prog, target, cache_dir_arg) {
+        .Some(cd) => {
+            has_cache_dir = true
+            cache_dir = move cd
         }
+        .None => {}
+    }
+
+    var has_cache_key = false
+    var cache_key = String.new()
+    var stamp_path = String.new()
+    if has_cache_dir {
+        let req = build_cache.BuildCacheRequest.{
+            command: String.from_str("build-native"),
+            backend: String.from_str("native"),
+            target_triple: String.from_str(target_triple),
+            emit_kind: String.from_str(if emit_obj { "obj" } else { "exe" }),
+            emit_obj: emit_obj,
+            release_mode: false,
+            debug_symbols: false,
+            keep_c: false,
+            has_header: false,
+            header_path: String.new(),
+            export_prefix: String.new(),
+            cc_arg: String.new(),
+        }
+        match build_cache.compute_build_cache_key(prog, pool, sm, strings, req, no_cache, String.as_str(cache_dir)) {
+            .Some(k) => {
+                has_cache_key = true
+                cache_key = move k
+                stamp_path = build_cache.build_stamp_path(String.as_str(cache_dir), out_path)
+            }
+            .None => {}
+        }
+    }
+
+    if has_cache_dir and has_cache_key and (Vec.len(diags.items) == 0usize) {
+        if build_cache.verify_build_cache_hit(
+            String.as_str(stamp_path),
+            String.as_str(cache_key),
+            out_path,
+            req_exec,
+            false,
+            "",
+        ) {
+            return 0
+        }
+    }
+
+    var out_bytes = Vec.[u8].new()
+    let sr = sema.check_program(inout pool, prog, inout strings, inout diags)
+    if !diag.has_errors(diags) {
+        out_bytes = cli_workflows.emit_native_bytes(pool, strings, sr, target_triple, emit_obj, inout diags)
     }
 
     if diag.has_errors(diags) {
@@ -367,7 +499,7 @@ fn run_build_native(target: Str, out_path: Str, target_triple: Str, emit_obj: bo
         return 1
     }
 
-    let write_ok = if cli_workflows.target_is_executable(target_triple, emit_obj) {
+    let write_ok = if req_exec {
         os.write_executable_file(out_path, Vec.as_slice(out_bytes))
     } else {
         os.write_file(out_path, Vec.as_slice(out_bytes))
@@ -376,6 +508,9 @@ fn run_build_native(target: Str, out_path: Str, target_triple: Str, emit_obj: bo
         let msg = String.fmt("error: cannot write output '{}'\n", out_path)
         let _ = os.write_stderr(String.as_str(msg))
         return 1
+    }
+    if (Vec.len(diags.items) == 0usize) and has_cache_dir and has_cache_key {
+        let _ = build_cache.store_build_cache_stamp(String.as_str(stamp_path), String.as_str(cache_key), out_path, false, "")
     }
     0
 }
@@ -488,6 +623,8 @@ fn main(args: view [Str]) -> i32 needs Alloc {
         var has_out = false
         var target_triple = "x86_64-linux-elf"
         var emit_obj = false
+        var cache_dir_arg = ""
+        var no_cache = false
         var i: usize = 2usize
         loop {
             if i >= argc { break }
@@ -513,6 +650,19 @@ fn main(args: view [Str]) -> i32 needs Alloc {
             } else if arg == "--emit-obj" {
                 emit_obj = true
                 i = i + 1usize
+            } else if arg == "--cache-dir" {
+                if (i + 1usize) >= argc {
+                    let _ = os.write_stderr("error: missing value for '--cache-dir'\n")
+                    return 1
+                }
+                cache_dir_arg = args[i + 1usize]
+                i = i + 2usize
+            } else if (Slice.len(arg) >= 12usize) and (Slice.sub(arg, 0usize, 12usize) == "--cache-dir=") {
+                cache_dir_arg = Slice.sub(arg, 12usize, Slice.len(arg))
+                i = i + 1usize
+            } else if arg == "--no-cache" {
+                no_cache = true
+                i = i + 1usize
             } else if (Slice.len(arg) > 0usize) and (arg[0usize] == 45u8) {
                 let msg = String.fmt("error: unknown flag '{}'\n", arg)
                 let _ = os.write_stderr(String.as_str(msg))
@@ -530,10 +680,12 @@ fn main(args: view [Str]) -> i32 needs Alloc {
             print_usage()
             return 1
         }
-        return run_build_native(target, out_path, target_triple, emit_obj)
+        return run_build_native(target, out_path, target_triple, emit_obj, cache_dir_arg, no_cache)
     }
 
     var json_mode = false
+    var cache_dir_arg = ""
+    var no_cache = false
     var path_indices = Vec.[usize].new()
     var i: usize = 2usize
     loop {
@@ -543,10 +695,24 @@ fn main(args: view [Str]) -> i32 needs Alloc {
         let arg = args[i]
         if arg == "--json" {
             json_mode = true
+            i = i + 1usize
+        } else if (cmd == "check") and (arg == "--cache-dir") {
+            if (i + 1usize) >= argc {
+                let _ = os.write_stderr("error: missing value for '--cache-dir'\n")
+                return 1
+            }
+            cache_dir_arg = args[i + 1usize]
+            i = i + 2usize
+        } else if (cmd == "check") and (Slice.len(arg) >= 12usize) and (Slice.sub(arg, 0usize, 12usize) == "--cache-dir=") {
+            cache_dir_arg = Slice.sub(arg, 12usize, Slice.len(arg))
+            i = i + 1usize
+        } else if (cmd == "check") and (arg == "--no-cache") {
+            no_cache = true
+            i = i + 1usize
         } else {
             Vec.push(inout path_indices, i)
+            i = i + 1usize
         }
-        i = i + 1usize
     }
 
     let path_count = Vec.len(path_indices)
@@ -576,7 +742,7 @@ fn main(args: view [Str]) -> i32 needs Alloc {
             print_usage()
             return 1
         }
-        return run_check(args[path_indices[0usize]], json_mode)
+        return run_check(args[path_indices[0usize]], json_mode, cache_dir_arg, no_cache)
     }
 
     print_usage()

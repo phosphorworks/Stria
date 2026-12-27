@@ -32,6 +32,7 @@ add_library(stria_core STATIC
     src/Source.cpp
     src/Diag.cpp
     src/CacheDir.cpp
+    src/BuildCache.cpp
     src/Lexer.cpp
     src/Ast.cpp
     src/Parser.cpp
@@ -164,6 +165,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux"
             ${STRIA_SELFHOST_C_LINK_FLAGS}
         COMMAND ${CMAKE_COMMAND} -E env
             "STRIA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std"
+            "STRIA_NO_CACHE=1"
             "PATH="
             "${STRIA_SELFHOST_BUILD_DIR}/stria_gen1"
             build-native "${STRIA_SELFHOST_STAGE_COMPILER}"
@@ -275,6 +277,7 @@ if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING)
         tests/StdEventMathTest.cpp
         tests/StdCliTestingTest.cpp
         tests/CliWorkflowTest.cpp
+        tests/BuildCacheTest.cpp
         tests/CliToolingTest.cpp
         tests/LspServerTest.cpp
         tests/StdCoreFoundationsTest.cpp

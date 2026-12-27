@@ -1,0 +1,111 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+#pragma once
+
+#include "Ast.h"
+#include "ModuleGraph.h"
+#include "Source.h"
+
+#include <cstdint>
+#include <filesystem>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+
+namespace Stria {
+
+// Inputs that determine a single cached build, run, or check invocation.
+struct BuildCacheRequest
+{
+    std::string command;
+    std::string backend;
+    std::string targetTriple;
+    std::string emitKind;
+    bool emitObj = false;
+    bool releaseMode = false;
+    bool debugSymbols = false;
+    bool keepC = false;
+    bool hasHeader = false;
+    std::string headerPath;
+    std::string exportPrefix;
+    std::string ccArg;
+    bool offline = false;
+    std::unordered_map<std::string, std::filesystem::path> depOverrides;
+};
+
+// Parsed fields of a build or run cache stamp file.
+struct BuildCacheStamp
+{
+    std::string inputHash;
+    std::string outputHash;
+    std::string headerHash;
+};
+
+// Parsed fields of a check cache stamp file.
+struct CheckCacheStamp
+{
+    std::string inputHash;
+    uint64_t moduleCount = 0;
+    uint64_t typeCount = 0;
+    uint64_t fnCount = 0;
+};
+
+// Return true when CLI flags or STRIA_NO_CACHE=1 disable the build cache.
+bool isBuildCacheDisabled(bool cliNoCache);
+
+// Return true when the program uses external C or C++ FFI.
+// Projects with c_headers, c_sources, cpp_headers, cimport, cppimport, overlay, or @extern
+// bypass the build cache conservatively because C and C++ headers can include arbitrary files.
+bool programHasExternalFfi(const Program& program, const AstPool& ast, const StringPool& strings);
+
+// Compute the lowercase SHA-256 hex digest of a regular file, or nullopt on error.
+std::optional<std::string> sha256RegularFileHex(const std::filesystem::path& path);
+
+// Compute the lowercase SHA-256 hex digest of the running compiler executable.
+// Uses /proc/self/exe on Linux, _NSGetExecutablePath on macOS, sysctl on FreeBSD, and
+// GetModuleFileNameW on Windows. Returns nullopt if unreadable so callers fail closed.
+std::optional<std::string> runningCompilerFingerprint(const std::filesystem::path& cacheDir = {});
+
+// Compute the content-hashed build cache key for a loaded program and request.
+// Returns nullopt when the caller must bypass the cache.
+std::optional<std::string> computeBuildCacheKey(const Program& program, const AstPool& ast,
+                                                const SourceManager& sources, const StringPool& strings,
+                                                const BuildCacheRequest& req, bool cliNoCache,
+                                                const std::filesystem::path& cacheDir = {});
+
+// Return the cache stamp path for a persistent build output file inside cacheDir.
+std::filesystem::path buildStampPath(const std::filesystem::path& cacheDir, const std::filesystem::path& outputPath);
+
+// Return the cached executable and stamp paths for `stria run` inside cacheDir.
+// Returns an empty path when inputHash is not a 64-character lowercase hexadecimal digest.
+std::filesystem::path runCachedBinPath(const std::filesystem::path& cacheDir, std::string_view inputHash);
+std::filesystem::path runCachedStampPath(const std::filesystem::path& cacheDir, std::string_view inputHash);
+
+// Return the cache stamp path for `stria check` inside cacheDir.
+std::filesystem::path checkStampPath(const std::filesystem::path& cacheDir, const std::filesystem::path& inputPath);
+
+// Verify a build cache stamp against expectedInputHash and the on-disk output artifact.
+bool verifyBuildCacheHit(const std::filesystem::path& stampPath, std::string_view expectedInputHash,
+                         const std::filesystem::path& outputPath, bool requireExecutable,
+                         const std::filesystem::path& headerPath = {});
+
+// Write a build cache stamp atomically. Ignores I/O errors and returns false on failure.
+bool storeBuildCacheStamp(const std::filesystem::path& stampPath, std::string_view inputHash,
+                          const std::filesystem::path& outputPath, const std::filesystem::path& headerPath = {});
+
+// Copy a compiled `stria run` executable into cacheDir atomically and write its stamp.
+bool storeRunCachedArtifact(const std::filesystem::path& cacheDir, std::string_view inputHash,
+                            const std::filesystem::path& builtBinPath);
+
+// Verify and store check cache stamps.
+std::optional<CheckCacheStamp> verifyCheckCacheHit(const std::filesystem::path& stampPath,
+                                                   std::string_view expectedInputHash);
+bool storeCheckCacheStamp(const std::filesystem::path& stampPath, const CheckCacheStamp& stamp);
+
+// Format and parse build cache stamp text.
+std::string formatBuildStamp(const BuildCacheStamp& stamp);
+std::optional<BuildCacheStamp> parseBuildStamp(std::string_view text);
+
+} // namespace Stria
