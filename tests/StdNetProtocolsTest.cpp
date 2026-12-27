@@ -338,6 +338,191 @@ fn main() needs Alloc, Tasks {
 }
 )";
 
+constexpr std::string_view kHttpRegexAndStableDomMainSrc = R"stria(
+module main
+
+import std/collections/stable_vec as svec
+import std/http as http
+import std/json/doc as jdoc
+import std/json/format as jfmt
+import std/json/parse as jparse
+import std/regex as regex
+import std/toml as toml
+
+fn main() needs Alloc {
+    // 1. std/http literal and linear-time std/regex routing with full-path anchoring and RFC 9112 targets.
+    var router = http.Router.new()
+    http.Router.add_literal(inout router, "GET", "/users/me", 1u32)
+    http.Router.add_regex(inout router, "GET", "^/users/([0-9]+)/posts/([a-z0-9-]+)$", 2u32) catch |_| {
+        assert(false)
+        return
+    }
+    http.Router.add_regex(inout router, "POST", "^/users/([0-9]+)/posts/([a-z0-9-]+)$", 3u32) catch |_| {
+        assert(false)
+        return
+    }
+    http.Router.add_regex(inout router, "GET", "/users/([0-9]+)", 5u32) catch |_| {
+        assert(false)
+        return
+    }
+    http.Router.add_regex(inout router, "*", "^/files/(a+)+b$", 4u32) catch |_| {
+        assert(false)
+        return
+    }
+
+    var saw_bad_re = false
+    http.Router.add_regex(inout router, "GET", "^/bad/([0-9+", 99u32) catch |e| {
+        saw_bad_re = (e == regex.RegexError.UnclosedClass) or (e == regex.RegexError.UnclosedGroup)
+    }
+    assert(saw_bad_re)
+    assert(http.Router.len(in router) == 5usize)
+
+    let raw_req: Str = "GET /users/42/posts/stable-dom?fmt=json#top HTTP/1.1\r\nHost: localhost\r\n\r\n"
+    let req = http.Request.parse(raw_req) catch |_| {
+        assert(false)
+        return
+    }
+    match http.Router.match_request(in router, in req) {
+        .Some(m) => {
+            assert(http.RouteMatch.route_id(in m) == 2u32)
+            assert(http.RouteMatch.is_regex(in m))
+            assert(http.RouteMatch.param_count(in m) == 2usize)
+            match http.RouteMatch.param(in m, 1usize, String.as_str(req.target)) {
+                .Some(uid) => assert(uid == "42"),
+                .None => assert(false),
+            }
+            match http.RouteMatch.param(in m, 2usize, String.as_str(req.target)) {
+                .Some(slug) => assert(slug == "stable-dom"),
+                .None => assert(false),
+            }
+        }
+        .None => assert(false),
+    }
+
+    // Unanchored regex patterns reject prefix/suffix smuggling and match RFC 9112 absolute-form targets.
+    let abs_target: Str = "http://example.com/users/77?expand=1#sec"
+    match http.Router.match_route(in router, "GET", abs_target) {
+        .Some(m) => {
+            assert(http.RouteMatch.route_id(in m) == 5u32)
+            match http.RouteMatch.param(in m, 1usize, abs_target) {
+                .Some(uid) => assert(uid == "77"),
+                .None => assert(false),
+            }
+        }
+        .None => assert(false),
+    }
+    match http.Router.match_route(in router, "GET", "/evil/users/77/admin") {
+        .Some(_) => assert(false),
+        .None => {},
+    }
+
+    match http.Router.match_route(in router, "GET", "/users/me") {
+        .Some(m) => assert((http.RouteMatch.route_id(in m) == 1u32) and (!http.RouteMatch.is_regex(in m))),
+        .None => assert(false),
+    }
+    match http.Router.match_route(in router, "DELETE", "/users/42/posts/stable-dom") {
+        .Some(_) => assert(false),
+        .None => {},
+    }
+
+    var redos_target = String.with_capacity(100usize)
+    String.push_str(inout redos_target, "/files/")
+    for _ in 0usize..80usize {
+        String.push_str(inout redos_target, "a")
+    }
+    match http.Router.match_route(in router, "GET", String.as_str(redos_target)) {
+        .Some(_) => assert(false),
+        .None => {},
+    }
+    String.push_str(inout redos_target, "b")
+    match http.Router.match_route(in router, "PUT", String.as_str(redos_target)) {
+        .Some(m) => assert(http.RouteMatch.route_id(in m) == 4u32),
+        .None => assert(false),
+    }
+
+    // 2. std/json StableVec-backed multi-chunk DOM parse and format round-trip across nodes, object_entries, and array_items.
+    var json_src = String.with_capacity(4096usize)
+    String.push_str(inout json_src, "{\"arr\":[")
+    for i in 0usize..80usize {
+        if i > 0usize {
+            String.push_str(inout json_src, ",")
+        }
+        let elem = String.fmt("{}", i * 2usize)
+        String.push_str(inout json_src, String.as_str(elem))
+    }
+    String.push_str(inout json_src, "]")
+    for i in 0usize..80usize {
+        let kv = String.fmt(",\"item_{}\":{}", i, i * 5usize)
+        String.push_str(inout json_src, String.as_str(kv))
+    }
+    String.push_str(inout json_src, "}")
+    let jparsed = jparse.parse(String.as_str(json_src)) catch |_| {
+        assert(false)
+        return
+    }
+    assert(svec.StableVec.chunk_count(in jparsed.nodes) >= 4usize)
+    assert(svec.StableVec.chunk_capacity(in jparsed.nodes, 0usize) == 16usize)
+    assert(svec.StableVec.chunk_count(in jparsed.array_items) >= 3usize)
+    assert(svec.StableVec.chunk_capacity(in jparsed.array_items, 0usize) == 16usize)
+    assert(svec.StableVec.chunk_count(in jparsed.object_entries) >= 3usize)
+    assert(svec.StableVec.chunk_capacity(in jparsed.object_entries, 0usize) == 16usize)
+    let jformatted = jfmt.to_string(in jparsed)
+    let jreparsed = jparse.parse(String.as_str(jformatted)) catch |_| {
+        assert(false)
+        return
+    }
+    let jroot = jdoc.JsonDoc.root(in jreparsed)
+    assert(jdoc.JsonDoc.object_len(in jreparsed, jroot) == 81usize)
+    match jdoc.JsonDoc.get_i64(in jreparsed, jroot, "item_79") {
+        .Some(v) => assert(v == 395i64),
+        .None => assert(false),
+    }
+    match jdoc.JsonDoc.object_get(in jreparsed, jroot, "arr") {
+        .Some(arr_id) => {
+            assert(jdoc.JsonDoc.array_len(in jreparsed, arr_id) == 80usize)
+            match jdoc.JsonDoc.array_get(in jreparsed, arr_id, 79usize) {
+                .Some(eid) => match jdoc.JsonDoc.as_i64(in jreparsed, eid) {
+                    .Some(v) => assert(v == 158i64),
+                    .None => assert(false),
+                },
+                .None => assert(false),
+            }
+        }
+        .None => assert(false),
+    }
+
+    // 3. std/toml StableVec-backed multi-chunk DOM parse and format round-trip.
+    var toml_src = String.with_capacity(2048usize)
+    String.push_str(inout toml_src, "[routes]\n")
+    for i in 0usize..80usize {
+        let line = String.fmt("r{} = {}\n", i, i + 100usize)
+        String.push_str(inout toml_src, String.as_str(line))
+    }
+    let tparsed = toml.TomlDoc.parse(String.as_str(toml_src)) catch |_| {
+        assert(false)
+        return
+    }
+    assert(svec.StableVec.chunk_count(in tparsed.nodes) >= 3usize)
+    assert(svec.StableVec.chunk_capacity(in tparsed.nodes, 0usize) == 16usize)
+    assert(svec.StableVec.chunk_count(in tparsed.table_entries) >= 3usize)
+    assert(svec.StableVec.chunk_capacity(in tparsed.table_entries, 0usize) == 16usize)
+    let tformatted = toml.TomlDoc.format(in tparsed)
+    let treparsed = toml.TomlDoc.parse(String.as_str(tformatted)) catch |_| {
+        assert(false)
+        return
+    }
+    match toml.TomlDoc.get_path(in treparsed, "routes.r79") {
+        .Some(id) => match toml.TomlDoc.as_i64(in treparsed, id) {
+            .Some(v) => assert(v == 179i64),
+            .None => assert(false),
+        },
+        .None => assert(false),
+    }
+
+    io.println("http regex and stable dom ok")
+}
+)stria";
+
 void compileAndRunStrictC11(const std::filesystem::path& cPath, const std::filesystem::path& workDir,
                             std::string_view expectedStdout, const std::string& binPrefix)
 {
@@ -461,6 +646,50 @@ version = "0.1.0"
     EXPECT_TRUE(progRes.stderrText.empty()) << progRes.stderrText;
     EXPECT_NE(progRes.stdoutText.find("\"ok\":true"), std::string::npos) << progRes.stdoutText;
     EXPECT_NE(progRes.stdoutText.find("\"diagnostics\":[]"), std::string::npos) << progRes.stdoutText;
+}
+
+TEST(StdNetProtocolsTest, HttpRegexRoutingAndStableDomEndToEndC11AndNative)
+{
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
+    const auto dir = StriaTest::makeUniqueTempDir("stria_http_regex_stable_dom");
+    ASSERT_FALSE(dir.empty());
+    const StriaTest::TempDirGuard guard(dir);
+
+    ASSERT_TRUE(StriaTest::writeTextFile(guard.path() / "stria.toml", R"(
+[package]
+name = "httproutedom"
+version = "0.1.0"
+)"));
+    ASSERT_TRUE(StriaTest::writeTextFile(guard.path() / "src/main.stria", kHttpRegexAndStableDomMainSrc));
+
+    const ProcResult runRes = runCommand({STRIA_BIN_PATH, "run", guard.path().string()});
+    ASSERT_EQ(runRes.exitCode, 0) << "stderr:\n" << runRes.stderrText;
+    EXPECT_TRUE(runRes.stderrText.empty()) << runRes.stderrText;
+    EXPECT_EQ(runRes.stdoutText, "http regex and stable dom ok\n");
+
+    const auto cPath = guard.path() / "httproutedom.c";
+    const ProcResult emitRes = runCommand({STRIA_BIN_PATH, "emit-c", guard.path().string(), "-o", cPath.string()});
+    ASSERT_EQ(emitRes.exitCode, 0) << emitRes.stderrText;
+    EXPECT_TRUE(emitRes.stderrText.empty()) << emitRes.stderrText;
+    compileAndRunStrictC11(cPath, guard.path(), "http regex and stable dom ok\n", "httproutedom_cc");
+
+    const auto selfHost = StriaTest::ensureSelfHostNative();
+    ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
+
+    const StriaTest::ScopedSetEnv setStd("STRIA_STD_DIR", selfHost->stdDir.string());
+    const auto nativeBin = guard.path() / "httproutedom_native";
+    {
+        const StriaTest::ScopedSetEnv emptyPath("PATH", "");
+        const ProcResult buildRes =
+            runCommand({selfHost->native.string(), "build-native", guard.path().string(), "-o", nativeBin.string()});
+        ASSERT_EQ(buildRes.exitCode, 0) << buildRes.stdoutText << "\n" << buildRes.stderrText;
+        EXPECT_TRUE(buildRes.stderrText.empty()) << buildRes.stderrText;
+    }
+
+    const ProcResult nativeRun = runCommand({nativeBin.string()});
+    EXPECT_EQ(nativeRun.exitCode, 0) << nativeRun.stdoutText << "\n" << nativeRun.stderrText;
+    EXPECT_TRUE(nativeRun.stderrText.empty()) << nativeRun.stderrText;
+    EXPECT_EQ(nativeRun.stdoutText, "http regex and stable dom ok\n");
 }
 #endif
 

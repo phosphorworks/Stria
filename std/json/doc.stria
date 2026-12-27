@@ -3,6 +3,8 @@
 
 module std/json/doc
 
+import std/collections/stable_vec as svec
+
 pub const JSON_NONE: u32 = 0xFFFFFFFFu32
 
 pub enum JsonKind {
@@ -50,17 +52,15 @@ pub struct JsonObjectEntry {
 }
 
 pub struct JsonDoc {
-    nodes: Vec[JsonNode],
+    nodes: svec.StableVec[JsonNode],
     strings: Vec[u8],
-    array_items: Vec[JsonArrayItem],
-    object_entries: Vec[JsonObjectEntry],
+    array_items: svec.StableVec[JsonArrayItem],
+    object_entries: svec.StableVec[JsonObjectEntry],
     root: u32,
 }
 
 fn push_node(inout doc: JsonDoc, node: JsonNode) -> u32 needs Alloc {
-    let id = u32.trunc(Vec.len(doc.nodes))
-    Vec.push(inout doc.nodes, node)
-    id
+    u32.trunc(svec.StableVec.push(inout doc.nodes, node))
 }
 
 fn store_str_bytes(inout doc: JsonDoc, s: Str) -> (usize, usize) needs Alloc {
@@ -79,13 +79,13 @@ fn entry_key_eq(in doc: JsonDoc, entry: JsonObjectEntry, key: Str) -> bool {
 }
 
 impl JsonDoc {
-    // Creates an empty flat-pool JSON document with root unset.
+    // Creates an empty chunked-pool JSON document with root unset.
     pub fn new() -> JsonDoc {
         JsonDoc.{
-            nodes: Vec.[JsonNode].new(),
+            nodes: svec.StableVec.[JsonNode].new(),
             strings: Vec.[u8].new(),
-            array_items: Vec.[JsonArrayItem].new(),
-            object_entries: Vec.[JsonObjectEntry].new(),
+            array_items: svec.StableVec.[JsonArrayItem].new(),
+            object_entries: svec.StableVec.[JsonObjectEntry].new(),
             root: JSON_NONE,
         }
     }
@@ -168,6 +168,23 @@ impl JsonDoc {
         })
     }
 
+    // Appends an exact signed 64-bit JSON integer node for negative zero (-0) and returns its node identifier.
+    pub fn add_neg_zero(inout doc: JsonDoc) -> u32 needs Alloc {
+        push_node(inout doc, JsonNode.{
+            kind: JsonKind.Number,
+            num_kind: JsonNumKind.Int,
+            bool_val: false,
+            num_val: bitcast.[f64](0x8000000000000000u64),
+            int_val: 0i64,
+            uint_val: 0u64,
+            str_off: 0usize,
+            str_len: 0usize,
+            head: JSON_NONE,
+            tail: JSON_NONE,
+            count: 0usize,
+        })
+    }
+
     // Appends an exact unsigned 64-bit JSON integer node and returns its node identifier.
     pub fn add_u64(inout doc: JsonDoc, v: u64) -> u32 needs Alloc {
         push_node(inout doc, JsonNode.{
@@ -240,74 +257,93 @@ impl JsonDoc {
     // Appends elem_id to the end of array node arr_id.
     pub fn array_push(inout doc: JsonDoc, arr_id: u32, elem_id: u32) needs Alloc {
         let idx = usize.from(arr_id)
-        assert(doc.nodes[idx].kind == JsonKind.Array)
-        let item_idx = u32.trunc(Vec.len(doc.array_items))
-        Vec.push(inout doc.array_items, JsonArrayItem.{ val: elem_id, next: JSON_NONE })
-        let prev_tail = doc.nodes[idx].tail
-        if prev_tail == JSON_NONE {
-            doc.nodes[idx].head = item_idx
-        } else {
-            doc.array_items[usize.from(prev_tail)].next = item_idx
+        let arr_node = match svec.StableVec.get(in doc.nodes, idx) {
+            .Some(n) => n,
+            .None => {
+                assert(false)
+                return
+            }
         }
-        doc.nodes[idx].tail = item_idx
-        doc.nodes[idx].count = doc.nodes[idx].count + 1usize
+        assert(arr_node.kind == JsonKind.Array)
+        let item_idx = u32.trunc(svec.StableVec.push(inout doc.array_items, JsonArrayItem.{ val: elem_id, next: JSON_NONE }))
+        let prev_tail = arr_node.tail
+        if prev_tail == JSON_NONE {
+            var ns = svec.StableVec.elem_mut_slice(inout doc.nodes, idx)
+            ns[0usize].head = item_idx
+            ns[0usize].tail = item_idx
+            ns[0usize].count = ns[0usize].count + 1usize
+        } else {
+            {
+                var ps = svec.StableVec.elem_mut_slice(inout doc.array_items, usize.from(prev_tail))
+                ps[0usize].next = item_idx
+            }
+            {
+                var ns = svec.StableVec.elem_mut_slice(inout doc.nodes, idx)
+                ns[0usize].tail = item_idx
+                ns[0usize].count = ns[0usize].count + 1usize
+            }
+        }
     }
 
     // Returns the element count of array node arr_id.
     pub fn array_len(in doc: JsonDoc, arr_id: u32) -> usize {
-        let idx = usize.from(arr_id)
-        if (idx >= Vec.len(doc.nodes)) or (doc.nodes[idx].kind != JsonKind.Array) {
-            return 0usize
+        match svec.StableVec.get(in doc.nodes, usize.from(arr_id)) {
+            .Some(node) => if node.kind == JsonKind.Array { node.count } else { 0usize },
+            .None => 0usize,
         }
-        doc.nodes[idx].count
     }
 
     // Returns the first item cursor of array node arr_id, or JSON_NONE when empty or invalid.
     pub fn array_head(in doc: JsonDoc, arr_id: u32) -> u32 {
-        let idx = usize.from(arr_id)
-        if (idx >= Vec.len(doc.nodes)) or (doc.nodes[idx].kind != JsonKind.Array) {
-            return JSON_NONE
+        match svec.StableVec.get(in doc.nodes, usize.from(arr_id)) {
+            .Some(node) => if node.kind == JsonKind.Array { node.head } else { JSON_NONE },
+            .None => JSON_NONE,
         }
-        doc.nodes[idx].head
     }
 
     // Returns the element node identifier at array item cursor cur, or JSON_NONE when out of range.
     pub fn array_item_val(in doc: JsonDoc, cur: u32) -> u32 {
-        let idx = usize.from(cur)
-        if idx >= Vec.len(doc.array_items) {
-            return JSON_NONE
+        match svec.StableVec.get(in doc.array_items, usize.from(cur)) {
+            .Some(item) => item.val,
+            .None => JSON_NONE,
         }
-        doc.array_items[idx].val
     }
 
     // Returns the next array item cursor after cur, or JSON_NONE at the end or out of range.
     pub fn array_item_next(in doc: JsonDoc, cur: u32) -> u32 {
-        let idx = usize.from(cur)
-        if idx >= Vec.len(doc.array_items) {
-            return JSON_NONE
+        match svec.StableVec.get(in doc.array_items, usize.from(cur)) {
+            .Some(item) => item.next,
+            .None => JSON_NONE,
         }
-        doc.array_items[idx].next
     }
 
     // Returns the node identifier at index elem_idx of array node arr_id, or None.
     pub fn array_get(in doc: JsonDoc, arr_id: u32, elem_idx: usize) -> Option[u32] {
-        let idx = usize.from(arr_id)
-        if (idx >= Vec.len(doc.nodes)) or (doc.nodes[idx].kind != JsonKind.Array) {
+        let node = match svec.StableVec.get(in doc.nodes, usize.from(arr_id)) {
+            .Some(n) => n,
+            .None => {
+                return Option.[u32].None
+            }
+        }
+        if (node.kind != JsonKind.Array) or (elem_idx >= node.count) {
             return Option.[u32].None
         }
-        if elem_idx >= doc.nodes[idx].count {
-            return Option.[u32].None
-        }
-        var cur = doc.nodes[idx].head
+        var cur = node.head
         var pos: usize = 0usize
         loop {
             if cur == JSON_NONE {
                 return Option.[u32].None
             }
-            if pos == elem_idx {
-                return Option.[u32].Some(doc.array_items[usize.from(cur)].val)
+            let item = match svec.StableVec.get(in doc.array_items, usize.from(cur)) {
+                .Some(it) => it,
+                .None => {
+                    return Option.[u32].None
+                }
             }
-            cur = doc.array_items[usize.from(cur)].next
+            if pos == elem_idx {
+                return Option.[u32].Some(item.val)
+            }
+            cur = item.next
             pos = pos + 1usize
         }
     }
@@ -315,84 +351,145 @@ impl JsonDoc {
     // Appends a new key-value entry to object node obj_id without checking for duplicates and returns its entry index.
     pub fn object_append_entry(inout doc: JsonDoc, obj_id: u32, key: Str, val_id: u32) -> u32 needs Alloc {
         let idx = usize.from(obj_id)
-        assert(doc.nodes[idx].kind == JsonKind.Object)
+        let obj_node = match svec.StableVec.get(in doc.nodes, idx) {
+            .Some(n) => n,
+            .None => {
+                assert(false)
+                return JSON_NONE
+            }
+        }
+        assert(obj_node.kind == JsonKind.Object)
         let loc = store_str_bytes(inout doc, key)
-        let entry_idx = u32.trunc(Vec.len(doc.object_entries))
-        Vec.push(inout doc.object_entries, JsonObjectEntry.{
+        let entry_idx = u32.trunc(svec.StableVec.push(inout doc.object_entries, JsonObjectEntry.{
             key_off: loc.0,
             key_len: loc.1,
             val: val_id,
             next: JSON_NONE,
-        })
-        let prev_tail = doc.nodes[idx].tail
+        }))
+        let prev_tail = obj_node.tail
         if prev_tail == JSON_NONE {
-            doc.nodes[idx].head = entry_idx
+            var ns = svec.StableVec.elem_mut_slice(inout doc.nodes, idx)
+            ns[0usize].head = entry_idx
+            ns[0usize].tail = entry_idx
+            ns[0usize].count = ns[0usize].count + 1usize
         } else {
-            doc.object_entries[usize.from(prev_tail)].next = entry_idx
+            {
+                var ps = svec.StableVec.elem_mut_slice(inout doc.object_entries, usize.from(prev_tail))
+                ps[0usize].next = entry_idx
+            }
+            {
+                var ns = svec.StableVec.elem_mut_slice(inout doc.nodes, idx)
+                ns[0usize].tail = entry_idx
+                ns[0usize].count = ns[0usize].count + 1usize
+            }
         }
-        doc.nodes[idx].tail = entry_idx
-        doc.nodes[idx].count = doc.nodes[idx].count + 1usize
         entry_idx
     }
 
     // Updates the value node identifier of an existing object entry in place.
     pub fn object_update_entry_val(inout doc: JsonDoc, entry_idx: u32, val_id: u32) {
         let eidx = usize.from(entry_idx)
-        if eidx < Vec.len(doc.object_entries) {
-            doc.object_entries[eidx].val = val_id
+        if eidx < svec.StableVec.len(in doc.object_entries) {
+            var es = svec.StableVec.elem_mut_slice(inout doc.object_entries, eidx)
+            es[0usize].val = val_id
+        }
+    }
+
+    // Returns the first entry cursor of object node obj_id, or JSON_NONE when empty or invalid.
+    pub fn object_head(in doc: JsonDoc, obj_id: u32) -> u32 {
+        match svec.StableVec.get(in doc.nodes, usize.from(obj_id)) {
+            .Some(node) => if node.kind == JsonKind.Object { node.head } else { JSON_NONE },
+            .None => JSON_NONE,
         }
     }
 
     // Borrows the stored key string of object entry entry_idx, or "" when out of range.
     pub fn object_entry_key(in doc: JsonDoc, entry_idx: u32) -> Str {
-        let eidx = usize.from(entry_idx)
-        if eidx >= Vec.len(doc.object_entries) {
-            return ""
+        match svec.StableVec.get(in doc.object_entries, usize.from(entry_idx)) {
+            .Some(entry) => Slice.sub(Vec.as_slice(doc.strings), entry.key_off, entry.key_off + entry.key_len),
+            .None => "",
         }
-        let entry = doc.object_entries[eidx]
-        Slice.sub(Vec.as_slice(doc.strings), entry.key_off, entry.key_off + entry.key_len)
+    }
+
+    // Returns the value node identifier of object entry entry_idx, or JSON_NONE when out of range.
+    pub fn object_entry_val(in doc: JsonDoc, entry_idx: u32) -> u32 {
+        match svec.StableVec.get(in doc.object_entries, usize.from(entry_idx)) {
+            .Some(entry) => entry.val,
+            .None => JSON_NONE,
+        }
+    }
+
+    // Returns the next object entry cursor after entry_idx, or JSON_NONE at the end or out of range.
+    pub fn object_entry_next(in doc: JsonDoc, entry_idx: u32) -> u32 {
+        match svec.StableVec.get(in doc.object_entries, usize.from(entry_idx)) {
+            .Some(entry) => entry.next,
+            .None => JSON_NONE,
+        }
     }
 
     // Sets key on object node obj_id to val_id, updating an existing entry in place when present.
     pub fn object_set(inout doc: JsonDoc, obj_id: u32, key: Str, val_id: u32) needs Alloc {
         let idx = usize.from(obj_id)
-        assert(doc.nodes[idx].kind == JsonKind.Object)
-        var cur = doc.nodes[idx].head
+        let obj_node = match svec.StableVec.get(in doc.nodes, idx) {
+            .Some(n) => n,
+            .None => {
+                assert(false)
+                return
+            }
+        }
+        assert(obj_node.kind == JsonKind.Object)
+        var cur = obj_node.head
         loop {
             if cur == JSON_NONE {
                 break
             }
             let eidx = usize.from(cur)
-            if entry_key_eq(doc, doc.object_entries[eidx], key) {
-                doc.object_entries[eidx].val = val_id
+            let entry = match svec.StableVec.get(in doc.object_entries, eidx) {
+                .Some(e) => e,
+                .None => {
+                    break
+                }
+            }
+            if entry_key_eq(doc, entry, key) {
+                var es = svec.StableVec.elem_mut_slice(inout doc.object_entries, eidx)
+                es[0usize].val = val_id
                 return
             }
-            cur = doc.object_entries[eidx].next
+            cur = entry.next
         }
         let _ = JsonDoc.object_append_entry(inout doc, obj_id, key, val_id)
     }
 
     // Returns the number of key-value entries in object node obj_id.
     pub fn object_len(in doc: JsonDoc, obj_id: u32) -> usize {
-        let idx = usize.from(obj_id)
-        if (idx >= Vec.len(doc.nodes)) or (doc.nodes[idx].kind != JsonKind.Object) {
-            return 0usize
+        match svec.StableVec.get(in doc.nodes, usize.from(obj_id)) {
+            .Some(node) => if node.kind == JsonKind.Object { node.count } else { 0usize },
+            .None => 0usize,
         }
-        doc.nodes[idx].count
     }
 
     // Looks up key in object node obj_id and returns its value node identifier, or None.
     pub fn object_get(in doc: JsonDoc, obj_id: u32, key: Str) -> Option[u32] {
-        let idx = usize.from(obj_id)
-        if (idx >= Vec.len(doc.nodes)) or (doc.nodes[idx].kind != JsonKind.Object) {
+        let node = match svec.StableVec.get(in doc.nodes, usize.from(obj_id)) {
+            .Some(n) => n,
+            .None => {
+                return Option.[u32].None
+            }
+        }
+        if node.kind != JsonKind.Object {
             return Option.[u32].None
         }
-        var cur = doc.nodes[idx].head
+        var cur = node.head
         loop {
             if cur == JSON_NONE {
                 return Option.[u32].None
             }
-            let entry = doc.object_entries[usize.from(cur)]
+            let entry = match svec.StableVec.get(in doc.object_entries, usize.from(cur)) {
+                .Some(e) => e,
+                .None => {
+                    return Option.[u32].None
+                }
+            }
             if entry_key_eq(doc, entry, key) {
                 return Option.[u32].Some(entry.val)
             }
@@ -400,75 +497,106 @@ impl JsonDoc {
         }
     }
 
+    // Returns a copy of node id, or None when id is out of range.
+    pub fn node_at(in doc: JsonDoc, id: u32) -> Option[JsonNode] {
+        svec.StableVec.get(in doc.nodes, usize.from(id))
+    }
+
     // Returns the JsonKind of node id, or Null when id is out of range.
     pub fn node_kind(in doc: JsonDoc, id: u32) -> JsonKind {
-        let idx = usize.from(id)
-        if idx >= Vec.len(doc.nodes) {
-            return JsonKind.Null
+        match svec.StableVec.get(in doc.nodes, usize.from(id)) {
+            .Some(node) => node.kind,
+            .None => JsonKind.Null,
         }
-        doc.nodes[idx].kind
     }
 
     // Returns true when node id is a valid JSON null node.
     pub fn is_null(in doc: JsonDoc, id: u32) -> bool {
-        let idx = usize.from(id)
-        (idx < Vec.len(doc.nodes)) and (doc.nodes[idx].kind == JsonKind.Null)
+        match svec.StableVec.get(in doc.nodes, usize.from(id)) {
+            .Some(node) => node.kind == JsonKind.Null,
+            .None => false,
+        }
     }
 
     // Returns true when node id stores an exact integer representable as i64.
     pub fn is_int(in doc: JsonDoc, id: u32) -> bool {
-        let idx = usize.from(id)
-        if (idx >= Vec.len(doc.nodes)) or (doc.nodes[idx].kind != JsonKind.Number) {
+        let node = match svec.StableVec.get(in doc.nodes, usize.from(id)) {
+            .Some(n) => n,
+            .None => {
+                return false
+            }
+        }
+        if node.kind != JsonKind.Number {
             return false
         }
-        match doc.nodes[idx].num_kind {
+        match node.num_kind {
             .Int => true,
-            .Uint => doc.nodes[idx].uint_val <= 9223372036854775807u64,
+            .Uint => node.uint_val <= 9223372036854775807u64,
             .Float => false,
         }
     }
 
     // Returns true when node id stores an exact integer representable as u64.
     pub fn is_uint(in doc: JsonDoc, id: u32) -> bool {
-        let idx = usize.from(id)
-        if (idx >= Vec.len(doc.nodes)) or (doc.nodes[idx].kind != JsonKind.Number) {
+        let node = match svec.StableVec.get(in doc.nodes, usize.from(id)) {
+            .Some(n) => n,
+            .None => {
+                return false
+            }
+        }
+        if node.kind != JsonKind.Number {
             return false
         }
-        match doc.nodes[idx].num_kind {
+        match node.num_kind {
             .Uint => true,
-            .Int => doc.nodes[idx].int_val >= 0i64,
+            .Int => node.int_val >= 0i64,
             .Float => false,
         }
     }
 
     // Extracts the boolean value of node id, or None when id is not a Bool.
     pub fn as_bool(in doc: JsonDoc, id: u32) -> Option[bool] {
-        let idx = usize.from(id)
-        if (idx >= Vec.len(doc.nodes)) or (doc.nodes[idx].kind != JsonKind.Bool) {
+        let node = match svec.StableVec.get(in doc.nodes, usize.from(id)) {
+            .Some(n) => n,
+            .None => {
+                return Option.[bool].None
+            }
+        }
+        if node.kind != JsonKind.Bool {
             return Option.[bool].None
         }
-        Option.[bool].Some(doc.nodes[idx].bool_val)
+        Option.[bool].Some(node.bool_val)
     }
 
     // Extracts the numeric value of node id, or None when id is not a Number.
     pub fn as_number(in doc: JsonDoc, id: u32) -> Option[f64] {
-        let idx = usize.from(id)
-        if (idx >= Vec.len(doc.nodes)) or (doc.nodes[idx].kind != JsonKind.Number) {
+        let node = match svec.StableVec.get(in doc.nodes, usize.from(id)) {
+            .Some(n) => n,
+            .None => {
+                return Option.[f64].None
+            }
+        }
+        if node.kind != JsonKind.Number {
             return Option.[f64].None
         }
-        Option.[f64].Some(doc.nodes[idx].num_val)
+        Option.[f64].Some(node.num_val)
     }
 
     // Extracts the exact signed 64-bit integer value of node id, or None when not representable.
     pub fn as_i64(in doc: JsonDoc, id: u32) -> Option[i64] {
-        let idx = usize.from(id)
-        if (idx >= Vec.len(doc.nodes)) or (doc.nodes[idx].kind != JsonKind.Number) {
+        let node = match svec.StableVec.get(in doc.nodes, usize.from(id)) {
+            .Some(n) => n,
+            .None => {
+                return Option.[i64].None
+            }
+        }
+        if node.kind != JsonKind.Number {
             return Option.[i64].None
         }
-        match doc.nodes[idx].num_kind {
-            .Int => Option.[i64].Some(doc.nodes[idx].int_val),
+        match node.num_kind {
+            .Int => Option.[i64].Some(node.int_val),
             .Uint => {
-                let uv = doc.nodes[idx].uint_val
+                let uv = node.uint_val
                 if uv <= 9223372036854775807u64 {
                     return Option.[i64].Some(i64.trunc(uv))
                 }
@@ -480,14 +608,19 @@ impl JsonDoc {
 
     // Extracts the exact unsigned 64-bit integer value of node id, or None when not representable.
     pub fn as_u64(in doc: JsonDoc, id: u32) -> Option[u64] {
-        let idx = usize.from(id)
-        if (idx >= Vec.len(doc.nodes)) or (doc.nodes[idx].kind != JsonKind.Number) {
+        let node = match svec.StableVec.get(in doc.nodes, usize.from(id)) {
+            .Some(n) => n,
+            .None => {
+                return Option.[u64].None
+            }
+        }
+        if node.kind != JsonKind.Number {
             return Option.[u64].None
         }
-        match doc.nodes[idx].num_kind {
-            .Uint => Option.[u64].Some(doc.nodes[idx].uint_val),
+        match node.num_kind {
+            .Uint => Option.[u64].Some(node.uint_val),
             .Int => {
-                let iv = doc.nodes[idx].int_val
+                let iv = node.int_val
                 if iv >= 0i64 {
                     return Option.[u64].Some(u64.trunc(iv))
                 }
@@ -512,13 +645,16 @@ impl JsonDoc {
 
     // Borrows the UTF-8 string value of node id, or None when id is not a String.
     pub fn as_str(in doc: JsonDoc, id: u32) -> Option[Str] {
-        let idx = usize.from(id)
-        if (idx >= Vec.len(doc.nodes)) or (doc.nodes[idx].kind != JsonKind.String) {
+        let node = match svec.StableVec.get(in doc.nodes, usize.from(id)) {
+            .Some(n) => n,
+            .None => {
+                return Option.[Str].None
+            }
+        }
+        if node.kind != JsonKind.String {
             return Option.[Str].None
         }
-        let off = doc.nodes[idx].str_off
-        let len = doc.nodes[idx].str_len
-        Option.[Str].Some(Slice.sub(Vec.as_slice(doc.strings), off, off + len))
+        Option.[Str].Some(Slice.sub(Vec.as_slice(doc.strings), node.str_off, node.str_off + node.str_len))
     }
 
     // Looks up key on object obj_id and borrows its String value, or None.
@@ -678,4 +814,70 @@ test "json doc builder accessors and in-place object update" {
     assert(JsonDoc.array_head(doc, JSON_NONE) == JSON_NONE)
     assert(JsonDoc.array_item_val(doc, JSON_NONE) == JSON_NONE)
     assert(JsonDoc.array_item_next(doc, JSON_NONE) == JSON_NONE)
+}
+
+test "json doc stable vec multi-chunk growth keeps chunk capacities fixed" {
+    var doc = JsonDoc.new()
+    let arr = JsonDoc.add_array(inout doc)
+    let obj = JsonDoc.add_object(inout doc)
+    for i in 0usize..200usize {
+        let nid = JsonDoc.add_i64(inout doc, i64.from(i) * 3i64)
+        JsonDoc.array_push(inout doc, arr, nid)
+        let k = String.fmt("k{}", i)
+        let _ = JsonDoc.object_append_entry(inout doc, obj, String.as_str(k), nid)
+    }
+    JsonDoc.set_root(inout doc, obj)
+
+    // 202 nodes span 4 chunks (16 + 32 + 64 + 128 = 240). Earlier chunks never reallocate.
+    assert(svec.StableVec.chunk_count(in doc.nodes) == 4usize)
+    assert(svec.StableVec.chunk_capacity(in doc.nodes, 0usize) == 16usize)
+    assert(svec.StableVec.chunk_capacity(in doc.nodes, 1usize) == 32usize)
+    assert(svec.StableVec.chunk_count(in doc.array_items) == 4usize)
+    assert(svec.StableVec.chunk_capacity(in doc.array_items, 0usize) == 16usize)
+    assert(svec.StableVec.chunk_count(in doc.object_entries) == 4usize)
+    assert(svec.StableVec.chunk_capacity(in doc.object_entries, 0usize) == 16usize)
+    assert(JsonDoc.array_len(doc, arr) == 200usize)
+    assert(JsonDoc.object_len(doc, obj) == 200usize)
+
+    match JsonDoc.array_get(doc, arr, 0usize) {
+        .Some(id) => match JsonDoc.as_i64(doc, id) {
+            .Some(v) => assert(v == 0i64),
+            .None => assert(false),
+        },
+        .None => assert(false),
+    }
+    match JsonDoc.array_get(doc, arr, 199usize) {
+        .Some(id) => match JsonDoc.as_i64(doc, id) {
+            .Some(v) => assert(v == 597i64),
+            .None => assert(false),
+        },
+        .None => assert(false),
+    }
+    match JsonDoc.get_i64(doc, obj, "k199") {
+        .Some(v) => assert(v == 597i64),
+        .None => assert(false),
+    }
+
+    // Invalid, out-of-range, and non-object identifiers return sentinel or None results.
+    assert(JsonDoc.object_head(doc, JSON_NONE) == JSON_NONE)
+    assert(JsonDoc.object_head(doc, arr) == JSON_NONE)
+    assert(JsonDoc.object_head(doc, 999999u32) == JSON_NONE)
+    assert(JsonDoc.object_entry_key(doc, JSON_NONE) == "")
+    assert(JsonDoc.object_entry_key(doc, 999999u32) == "")
+    assert(JsonDoc.object_entry_val(doc, JSON_NONE) == JSON_NONE)
+    assert(JsonDoc.object_entry_val(doc, 999999u32) == JSON_NONE)
+    assert(JsonDoc.object_entry_next(doc, JSON_NONE) == JSON_NONE)
+    assert(JsonDoc.object_entry_next(doc, 999999u32) == JSON_NONE)
+    match JsonDoc.node_at(doc, JSON_NONE) {
+        .Some(_) => assert(false),
+        .None => {},
+    }
+    match JsonDoc.node_at(doc, 999999u32) {
+        .Some(_) => assert(false),
+        .None => {},
+    }
+    match JsonDoc.node_at(doc, obj) {
+        .Some(n) => assert((n.kind == JsonKind.Object) and (n.count == 200usize)),
+        .None => assert(false),
+    }
 }

@@ -8,6 +8,7 @@ module std/http
 import std/fmt as fmt
 import std/net/addr as addr
 import std/net/tcp as tcp
+import std/regex as regex
 import std/text/str as str
 
 pub const MAX_HEADERS: usize = 128usize
@@ -1155,6 +1156,239 @@ impl Response {
     }
 }
 
+// Distinguishes exact literal path routes from compiled std/regex routes.
+pub enum RouteKind {
+    Literal,
+    Regex,
+}
+
+// A single registered HTTP route entry inside a Router.
+pub struct Route {
+    id: u32,
+    method: String,
+    pattern: String,
+    kind: RouteKind,
+    regex_idx: usize,
+}
+
+// Result of matching an HTTP method and target against a Router.
+pub struct RouteMatch {
+    route_id: u32,
+    route_index: usize,
+    kind: RouteKind,
+    captures: regex.Captures,
+}
+
+// Priority-ordered HTTP router supporting exact literal paths and linear-time std/regex patterns.
+pub struct Router {
+    routes: Vec[Route],
+    compiled_regexes: Vec[regex.Regex],
+}
+
+fn is_scheme_alpha(b: u8) -> bool {
+    ((b >= 'A') and (b <= 'Z')) or ((b >= 'a') and (b <= 'z'))
+}
+
+fn is_scheme_cont(b: u8) -> bool {
+    is_scheme_alpha(b) or ((b >= '0') and (b <= '9')) or (b == '+') or (b == '-') or (b == '.')
+}
+
+// Returns the normalized path of an HTTP request target with query and fragment stripped.
+// Supports RFC 9112 origin-form and absolute-form targets.
+pub fn target_path(target: Str) -> Str {
+    let n = Slice.len(target)
+    var start: usize = 0usize
+    if (n > 0usize) and (target[0usize] != '/') and is_scheme_alpha(target[0usize]) {
+        var si: usize = 1usize
+        loop {
+            if (si >= n) or (!is_scheme_cont(target[si])) {
+                break
+            }
+            si = si + 1usize
+        }
+        if ((si + 2usize) < n) and (target[si] == ':') and (target[si + 1usize] == '/') and (target[si + 2usize] == '/') {
+            var p = si + 3usize
+            loop {
+                if (p >= n) or (target[p] == '/') or (target[p] == '?') or (target[p] == '#') {
+                    break
+                }
+                p = p + 1usize
+            }
+            if (p >= n) or (target[p] != '/') {
+                return "/"
+            }
+            start = p
+        }
+    }
+    for i in start..n {
+        let b = target[i]
+        if (b == '?') or (b == '#') {
+            return Slice.sub(target, start, i)
+        }
+    }
+    if start == 0usize {
+        target
+    } else {
+        Slice.sub(target, start, n)
+    }
+}
+
+fn route_method_matches(route_method: Str, req_method: Str) -> bool {
+    if Slice.len(req_method) == 0usize {
+        return false
+    }
+    if (Slice.len(route_method) == 0usize) or (route_method == "*") {
+        return true
+    }
+    route_method == req_method
+}
+
+fn make_literal_captures(path_len: usize) -> regex.Captures needs Alloc {
+    var starts = Vec.[usize].with_capacity(1usize)
+    var ends = Vec.[usize].with_capacity(1usize)
+    var matched = Vec.[bool].with_capacity(1usize)
+    Vec.push(inout starts, 0usize)
+    Vec.push(inout ends, path_len)
+    Vec.push(inout matched, true)
+    regex.Captures.{
+        starts: move starts,
+        ends: move ends,
+        matched: move matched,
+    }
+}
+
+impl RouteMatch {
+    // Returns the caller-supplied route identifier of the matched route.
+    pub fn route_id(in m: Self) -> u32 {
+        m.route_id
+    }
+
+    // Returns the 0-based registration index of the matched route.
+    pub fn route_index(in m: Self) -> usize {
+        m.route_index
+    }
+
+    // Returns RouteKind.Literal or RouteKind.Regex for the matched route.
+    pub fn kind(in m: Self) -> RouteKind {
+        m.kind
+    }
+
+    // Returns true when the matched route uses a compiled regular expression.
+    pub fn is_regex(in m: Self) -> bool {
+        m.kind == RouteKind.Regex
+    }
+
+    // Returns the number of captured path parameters excluding group 0.
+    pub fn param_count(in m: Self) -> usize {
+        let total = regex.Captures.len(in m.captures)
+        if total > 0usize {
+            total - 1usize
+        } else {
+            0usize
+        }
+    }
+
+    // Extracts captured group group_idx (1-based for parameters, 0 for full match) from target.
+    pub fn param(in m: Self, group_idx: usize, target: Str) -> Option[Str] {
+        regex.Captures.get_str(in m.captures, group_idx, target_path(target))
+    }
+}
+
+impl Router {
+    // Creates an empty HTTP Router.
+    pub fn new() -> Router {
+        Router.{
+            routes: Vec.[Route].new(),
+            compiled_regexes: Vec.[regex.Regex].new(),
+        }
+    }
+
+    // Returns the number of routes registered in r.
+    pub fn len(in r: Self) -> usize {
+        Vec.len(r.routes)
+    }
+
+    // Returns true when r has no registered routes.
+    pub fn is_empty(in r: Self) -> bool {
+        Vec.len(r.routes) == 0usize
+    }
+
+    // Registers an exact literal path route evaluated in registration order.
+    // match_route compares path against target_path(target), so path must exclude query and fragment parts.
+    // Pass "*" or "" as method to match any non-empty HTTP method.
+    pub fn add_literal(inout r: Self, method: Str, path: Str, id: u32) needs Alloc {
+        Vec.push(inout r.routes, Route.{
+            id: id,
+            method: String.from_str(method),
+            pattern: String.from_str(path),
+            kind: RouteKind.Literal,
+            regex_idx: 0usize,
+        })
+    }
+
+    // Compiles pattern with linear-time std/regex and registers a regex route in registration order.
+    // Anchors pattern to match the full normalized target_path(target) while keeping 1-based capture groups.
+    // Pass "*" or "" as method to match any non-empty HTTP method.
+    pub fn add_regex(inout r: Self, method: Str, pattern: Str, id: u32) needs Alloc fails regex.RegexError {
+        let _ = regex.Regex.compile(pattern)?
+        var wrapped = String.with_capacity(Slice.len(pattern) + 6usize)
+        String.push_str(inout wrapped, "^(?:")
+        String.push_str(inout wrapped, pattern)
+        String.push_str(inout wrapped, ")$")
+        let compiled = regex.Regex.compile(String.as_str(wrapped))?
+        let re_idx = Vec.len(r.compiled_regexes)
+        Vec.push(inout r.compiled_regexes, move compiled)
+        Vec.push(inout r.routes, Route.{
+            id: id,
+            method: String.from_str(method),
+            pattern: String.from_str(pattern),
+            kind: RouteKind.Regex,
+            regex_idx: re_idx,
+        })
+    }
+
+    // Dispatches method and target against registered routes in priority order, returning captures on match.
+    pub fn match_route(in r: Self, method: Str, target: Str) -> Option[RouteMatch] needs Alloc {
+        let path = target_path(target)
+        let n = Vec.len(r.routes)
+        for i in 0usize..n {
+            if !route_method_matches(String.as_str(r.routes[i].method), method) {
+                continue
+            }
+            if r.routes[i].kind == RouteKind.Literal {
+                if String.as_str(r.routes[i].pattern) == path {
+                    let caps = make_literal_captures(Slice.len(path))
+                    return Option.[RouteMatch].Some(RouteMatch.{
+                        route_id: r.routes[i].id,
+                        route_index: i,
+                        kind: RouteKind.Literal,
+                        captures: move caps,
+                    })
+                }
+            } else {
+                let re_idx = r.routes[i].regex_idx
+                match regex.Regex.captures(in r.compiled_regexes[re_idx], path) {
+                    .Some(caps) => {
+                        return Option.[RouteMatch].Some(RouteMatch.{
+                            route_id: r.routes[i].id,
+                            route_index: i,
+                            kind: RouteKind.Regex,
+                            captures: move caps,
+                        })
+                    }
+                    .None => {},
+                }
+            }
+        }
+        Option.[RouteMatch].None
+    }
+
+    // Dispatches req using its HTTP method and request target.
+    pub fn match_request(in r: Self, in req: Request) -> Option[RouteMatch] needs Alloc {
+        Router.match_route(in r, String.as_str(req.method), String.as_str(req.target))
+    }
+}
+
 fn empty_request() -> Request {
     Request.{
         method: String.new(),
@@ -1466,4 +1700,311 @@ test "http11 framing header validation chunked encoding body limits and loopback
     }
 
     assert(tcp.TcpListener.close(inout listener) == 0)
+}
+
+test "http router literal and regex dispatch captures priority 404 errors and redos safety" {
+    var router = Router.new()
+    assert(Router.is_empty(in router))
+    assert(Router.len(in router) == 0usize)
+
+    // Register literal /users/me before general regex routes to verify priority order.
+    Router.add_literal(inout router, "GET", "/users/me", 10u32)
+    Router.add_literal(inout router, "GET", "/", 11u32)
+    Router.add_literal(inout router, "OPTIONS", "*", 12u32)
+    Router.add_regex(inout router, "GET", "^/users/([0-9]+)/posts/([a-z0-9-]+)$", 20u32) catch |_| {
+        assert(false)
+    }
+    Router.add_regex(inout router, "POST", "^/users/([0-9]+)/posts/([a-z0-9-]+)$", 21u32) catch |_| {
+        assert(false)
+    }
+    Router.add_regex(inout router, "GET", "/users/([0-9]+)", 25u32) catch |_| {
+        assert(false)
+    }
+    Router.add_regex(inout router, "GET", "/a|/b", 26u32) catch |_| {
+        assert(false)
+    }
+    Router.add_regex(inout router, "GET", "/items/([0-9]+)(?:/([a-z]+))?", 27u32) catch |_| {
+        assert(false)
+    }
+    Router.add_regex(inout router, "GET", "^/users/([a-z0-9-]+)$", 30u32) catch |_| {
+        assert(false)
+    }
+    Router.add_regex(inout router, "*", "^/files/(a+)+b$", 40u32) catch |_| {
+        assert(false)
+    }
+    Router.add_regex(inout router, "", "/health/([a-z]+)", 41u32) catch |_| {
+        assert(false)
+    }
+    assert((!Router.is_empty(in router)) and (Router.len(in router) == 11usize))
+
+    // Exact literal match takes priority over later regex routes and strips query strings.
+    let me_target: Str = "/users/me?expand=profile"
+    match Router.match_route(in router, "GET", me_target) {
+        .Some(m) => {
+            assert(RouteMatch.route_id(in m) == 10u32)
+            assert(RouteMatch.route_index(in m) == 0usize)
+            assert(RouteMatch.kind(in m) == RouteKind.Literal)
+            assert(!RouteMatch.is_regex(in m))
+            assert(RouteMatch.param_count(in m) == 0usize)
+            match RouteMatch.param(in m, 0usize, me_target) {
+                .Some(p0) => assert(p0 == "/users/me"),
+                .None => assert(false),
+            }
+            match RouteMatch.param(in m, 1usize, me_target) {
+                .Some(_) => assert(false),
+                .None => {},
+            }
+        }
+        .None => assert(false),
+    }
+
+    // Regex route extracts both captured path parameters and strips query and fragment parts.
+    let post_target: Str = "/users/42/posts/hello-stria-2026?draft=false#top"
+    match Router.match_route(in router, "GET", post_target) {
+        .Some(m) => {
+            assert(RouteMatch.route_id(in m) == 20u32)
+            assert(RouteMatch.route_index(in m) == 3usize)
+            assert(RouteMatch.is_regex(in m))
+            assert(RouteMatch.param_count(in m) == 2usize)
+            match RouteMatch.param(in m, 1usize, post_target) {
+                .Some(uid) => assert(uid == "42"),
+                .None => assert(false),
+            }
+            match RouteMatch.param(in m, 2usize, post_target) {
+                .Some(slug) => assert(slug == "hello-stria-2026"),
+                .None => assert(false),
+            }
+        }
+        .None => assert(false),
+    }
+
+    // Fragment stripping works when no query string appears in the target.
+    let frag_target: Str = "/users/99/posts/frag-only#section"
+    match Router.match_route(in router, "GET", frag_target) {
+        .Some(m) => {
+            assert(RouteMatch.route_id(in m) == 20u32)
+            match RouteMatch.param(in m, 2usize, frag_target) {
+                .Some(slug) => assert(slug == "frag-only"),
+                .None => assert(false),
+            }
+        }
+        .None => assert(false),
+    }
+
+    // Unanchored regex patterns match full paths only and reject prefix or suffix smuggling.
+    match Router.match_route(in router, "GET", "/users/42") {
+        .Some(m) => {
+            assert(RouteMatch.route_id(in m) == 25u32)
+            match RouteMatch.param(in m, 1usize, "/users/42") {
+                .Some(uid) => assert(uid == "42"),
+                .None => assert(false),
+            }
+        }
+        .None => assert(false),
+    }
+    match Router.match_route(in router, "GET", "/evil/users/42/admin") {
+        .Some(_) => assert(false),
+        .None => {},
+    }
+    match Router.match_route(in router, "GET", "/users/42/admin") {
+        .Some(_) => assert(false),
+        .None => {},
+    }
+
+    // Ungrouped alternation anchors both branches cleanly.
+    match Router.match_route(in router, "GET", "/a") {
+        .Some(m) => assert(RouteMatch.route_id(in m) == 26u32),
+        .None => assert(false),
+    }
+    match Router.match_route(in router, "GET", "/b") {
+        .Some(m) => assert(RouteMatch.route_id(in m) == 26u32),
+        .None => assert(false),
+    }
+    match Router.match_route(in router, "GET", "/a/admin") {
+        .Some(_) => assert(false),
+        .None => {},
+    }
+    match Router.match_route(in router, "GET", "/prefix/b") {
+        .Some(_) => assert(false),
+        .None => {},
+    }
+
+    // Optional capture group reports total parameter slots and returns None when omitted.
+    let item_short: Str = "/items/17"
+    match Router.match_route(in router, "GET", item_short) {
+        .Some(m) => {
+            assert(RouteMatch.route_id(in m) == 27u32)
+            assert(RouteMatch.param_count(in m) == 2usize)
+            match RouteMatch.param(in m, 1usize, item_short) {
+                .Some(iid) => assert(iid == "17"),
+                .None => assert(false),
+            }
+            match RouteMatch.param(in m, 2usize, item_short) {
+                .Some(_) => assert(false),
+                .None => {},
+            }
+        }
+        .None => assert(false),
+    }
+    let item_full: Str = "/items/17/edit"
+    match Router.match_route(in router, "GET", item_full) {
+        .Some(m) => {
+            assert(RouteMatch.route_id(in m) == 27u32)
+            match RouteMatch.param(in m, 2usize, item_full) {
+                .Some(act) => assert(act == "edit"),
+                .None => assert(false),
+            }
+        }
+        .None => assert(false),
+    }
+
+    // RFC 9112 absolute-form targets extract the normalized path and preserve capture offsets.
+    assert(target_path("http://example.com/users/42?a=1#top") == "/users/42")
+    assert(target_path("https://example.com:8443/users/me#top") == "/users/me")
+    assert(target_path("http://example.com") == "/")
+    assert(target_path("http://example.com?a=1#top") == "/")
+    assert(target_path("") == "")
+    assert(target_path("?a=1") == "")
+    assert(target_path("*") == "*")
+    assert(target_path("1bad://example.com/x") == "1bad://example.com/x")
+
+    let abs_user: Str = "http://example.com/users/42?a=1#top"
+    match Router.match_route(in router, "GET", abs_user) {
+        .Some(m) => {
+            assert(RouteMatch.route_id(in m) == 25u32)
+            match RouteMatch.param(in m, 1usize, abs_user) {
+                .Some(uid) => assert(uid == "42"),
+                .None => assert(false),
+            }
+        }
+        .None => assert(false),
+    }
+    match Router.match_route(in router, "GET", "http://example.com") {
+        .Some(m) => assert(RouteMatch.route_id(in m) == 11u32),
+        .None => assert(false),
+    }
+
+    // Method matching enforces case sensitivity and rejects empty request methods.
+    match Router.match_route(in router, "POST", "/users/7/posts/update-1") {
+        .Some(m) => {
+            assert(RouteMatch.route_id(in m) == 21u32)
+            match RouteMatch.param(in m, 1usize, "/users/7/posts/update-1") {
+                .Some(uid) => assert(uid == "7"),
+                .None => assert(false),
+            }
+        }
+        .None => assert(false),
+    }
+    match Router.match_route(in router, "DELETE", "/users/7/posts/update-1") {
+        .Some(_) => assert(false),
+        .None => {},
+    }
+    match Router.match_route(in router, "get", "/users/me") {
+        .Some(_) => assert(false),
+        .None => {},
+    }
+    match Router.match_route(in router, "HEAD", "/health/live") {
+        .Some(m) => {
+            assert(RouteMatch.route_id(in m) == 41u32)
+            match RouteMatch.param(in m, 1usize, "/health/live") {
+                .Some(state) => assert(state == "live"),
+                .None => assert(false),
+            }
+        }
+        .None => assert(false),
+    }
+    match Router.match_route(in router, "", "/health/live") {
+        .Some(_) => assert(false),
+        .None => {},
+    }
+    match Router.match_route(in router, "", "/files/ab") {
+        .Some(_) => assert(false),
+        .None => {},
+    }
+
+    // Asterisk-form OPTIONS * matches its literal route while empty and query-only targets miss.
+    match Router.match_route(in router, "OPTIONS", "*") {
+        .Some(m) => assert(RouteMatch.route_id(in m) == 12u32),
+        .None => assert(false),
+    }
+    match Router.match_route(in router, "GET", "") {
+        .Some(_) => assert(false),
+        .None => {},
+    }
+    match Router.match_route(in router, "GET", "?a=1") {
+        .Some(_) => assert(false),
+        .None => {},
+    }
+
+    // Lower-priority regex matches non-literal /users/<handle> and integrates with Request.parse.
+    let raw_req: Str = "GET /users/alice-99 HTTP/1.1\r\nHost: localhost\r\n\r\n"
+    let parsed_req = Request.parse(raw_req) catch |_| {
+        assert(false)
+        empty_request()
+    }
+    match Router.match_request(in router, in parsed_req) {
+        .Some(m) => {
+            assert(RouteMatch.route_id(in m) == 30u32)
+            match RouteMatch.param(in m, 1usize, String.as_str(parsed_req.target)) {
+                .Some(handle) => assert(handle == "alice-99"),
+                .None => assert(false),
+            }
+        }
+        .None => assert(false),
+    }
+
+    // Unknown paths, wrong methods on literal routes, and non-numeric IDs return None.
+    match Router.match_route(in router, "GET", "/missing/path") {
+        .Some(_) => assert(false),
+        .None => {},
+    }
+    match Router.match_route(in router, "POST", "/users/me") {
+        .Some(_) => assert(false),
+        .None => {},
+    }
+    match Router.match_route(in router, "GET", "/users/abc/posts/slug") {
+        .Some(_) => assert(false),
+        .None => {},
+    }
+
+    // Invalid regex patterns propagate RegexError without mutating the router.
+    var saw_unclosed = false
+    Router.add_regex(inout router, "GET", "^/broken/([0-9+", 99u32) catch |e| {
+        saw_unclosed = (e == regex.RegexError.UnclosedClass) or (e == regex.RegexError.UnclosedGroup)
+    }
+    assert(saw_unclosed)
+    assert(Router.len(in router) == 11usize)
+
+    var saw_dangling = false
+    Router.add_regex(inout router, "GET", "^/bad/(+*quant)", 100u32) catch |e| {
+        saw_dangling = e == regex.RegexError.DanglingQuantifier
+    }
+    assert(saw_dangling)
+    assert(Router.len(in router) == 11usize)
+
+    var saw_unmatched = false
+    Router.add_regex(inout router, "GET", "/users/)", 101u32) catch |e| {
+        saw_unmatched = e == regex.RegexError.UnmatchedParen
+    }
+    assert(saw_unmatched)
+    assert(Router.len(in router) == 11usize)
+
+    // ReDoS-safe pathological path completes in linear time via Thompson NFA / PikeVM.
+    var redos_path = String.with_capacity(120usize)
+    String.push_str(inout redos_path, "/files/")
+    for _ in 0usize..100usize {
+        String.push_str(inout redos_path, "a")
+    }
+    match Router.match_route(in router, "PUT", String.as_str(redos_path)) {
+        .Some(_) => assert(false),
+        .None => {},
+    }
+    String.push_str(inout redos_path, "b")
+    match Router.match_route(in router, "PUT", String.as_str(redos_path)) {
+        .Some(m) => {
+            assert(RouteMatch.route_id(in m) == 40u32)
+            assert(RouteMatch.param_count(in m) == 1usize)
+        }
+        .None => assert(false),
+    }
 }
