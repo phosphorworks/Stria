@@ -199,8 +199,7 @@ fn big_sub(inout a: BigUint, in b: BigUint) {
     big_trim(inout a)
 }
 
-// Parses a decimal floating-point string into an exact IEEE-754 binary64 value.
-pub fn parse_f64(text: Str) -> f64 fails FloatParseError {
+fn parse_f64_impl(text: Str, allow_sep: bool) -> f64 fails FloatParseError {
     let end = Slice.len(text)
     if end == 0usize {
         fail FloatParseError.Empty
@@ -223,6 +222,8 @@ pub fn parse_f64(text: Str) -> f64 fails FloatParseError {
     var num = big_zero()
     var seen_dot = false
     var seen_any_digit = false
+    var in_digit_run = false
+    var last_was_sep = false
     var seen_nonzero = false
     var sig_digits: u32 = 0u32
     var exp10: i64 = 0i64
@@ -233,16 +234,25 @@ pub fn parse_f64(text: Str) -> f64 fails FloatParseError {
             break
         }
         let ch = text[i]
+        if ch == '_' {
+            if (!allow_sep) or (!in_digit_run) {
+                fail FloatParseError.InvalidSyntax
+            }
+            last_was_sep = true
+            i = i + 1usize
+            continue
+        }
         if ch == '.' {
-            if seen_dot {
+            if seen_dot or last_was_sep {
                 fail FloatParseError.InvalidSyntax
             }
             seen_dot = true
+            in_digit_run = false
             i = i + 1usize
             continue
         }
         if (ch == 'e') or (ch == 'E') {
-            if !seen_any_digit {
+            if (!seen_any_digit) or last_was_sep {
                 fail FloatParseError.InvalidSyntax
             }
             i = i + 1usize
@@ -254,14 +264,24 @@ pub fn parse_f64(text: Str) -> f64 fails FloatParseError {
                 i = i + 1usize
             }
             var seen_exp_digit = false
+            var exp_last_sep = false
             var exp_mag: i64 = 0i64
             loop {
                 if i >= end {
                     break
                 }
                 let ec = text[i]
+                if ec == '_' {
+                    if (!allow_sep) or (!seen_exp_digit) {
+                        fail FloatParseError.InvalidSyntax
+                    }
+                    exp_last_sep = true
+                    i = i + 1usize
+                    continue
+                }
                 if (ec >= '0') and (ec <= '9') {
                     seen_exp_digit = true
+                    exp_last_sep = false
                     if exp_mag < 1000000000000i64 {
                         exp_mag = (exp_mag * 10i64) + i64.from(ec - '0')
                     }
@@ -270,7 +290,7 @@ pub fn parse_f64(text: Str) -> f64 fails FloatParseError {
                     fail FloatParseError.InvalidSyntax
                 }
             }
-            if !seen_exp_digit {
+            if (!seen_exp_digit) or exp_last_sep {
                 fail FloatParseError.InvalidSyntax
             }
             if exp_neg {
@@ -282,6 +302,8 @@ pub fn parse_f64(text: Str) -> f64 fails FloatParseError {
         }
         if (ch >= '0') and (ch <= '9') {
             seen_any_digit = true
+            in_digit_run = true
+            last_was_sep = false
             let d = u32.from(ch - '0')
             if (!seen_nonzero) and (d == 0u32) {
                 if seen_dot {
@@ -310,7 +332,7 @@ pub fn parse_f64(text: Str) -> f64 fails FloatParseError {
         }
     }
 
-    if !seen_any_digit {
+    if (!seen_any_digit) or last_was_sep {
         fail FloatParseError.InvalidSyntax
     }
 
@@ -410,6 +432,16 @@ pub fn parse_f64(text: Str) -> f64 fails FloatParseError {
     bitcast.[f64](bits)
 }
 
+// Parses a decimal floating-point string into an exact IEEE-754 binary64 value.
+pub fn parse_f64(text: Str) -> f64 fails FloatParseError {
+    parse_f64_impl(text, false)?
+}
+
+// Parses a decimal floating-point string that allows underscore separators inside digit runs.
+pub fn parse_f64_with_underscores(text: Str) -> f64 fails FloatParseError {
+    parse_f64_impl(text, true)?
+}
+
 test "parse_i64 parse_u64 and exact ieee754 parse_f64" {
     let iv = parse_i64("-77") catch |_| 0i64
     assert(iv == -77i64)
@@ -468,5 +500,35 @@ test "parse_i64 parse_u64 and exact ieee754 parse_f64" {
             _ => 0.0,
         }
         assert(code == 2.0)
+    }
+
+    let strict_sep = parse_f64("1_000.5") catch |e| match e {
+        .InvalidSyntax => 3.0,
+        _ => 0.0,
+    }
+    assert(strict_sep == 3.0)
+
+    let with_sep = parse_f64_with_underscores("1_000.5_0e+1_0") catch |_| 0.0
+    assert(with_sep == 1000.5e10)
+
+    let bad_sep: [Str; 11] = [
+        "_-1.0",
+        "_-1e400",
+        "_1.0",
+        "-_1.0",
+        "1e_+2",
+        "1e+_2",
+        "1e_2",
+        "1_.0",
+        "1._0",
+        "1.0_",
+        "1e1_",
+    ]
+    for i in 0usize..11usize {
+        let code = parse_f64_with_underscores(bad_sep[i]) catch |e| match e {
+            .InvalidSyntax => 4.0,
+            _ => 0.0,
+        }
+        assert(code == 4.0)
     }
 }

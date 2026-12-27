@@ -7,6 +7,8 @@ module std/fs/ops
 
 import std/fs/path as path
 import std/os/linux as linux
+import std/os/posix as posix
+import std/rand/entropy as entropy
 
 pub enum FsError {
     NotFound,
@@ -17,6 +19,7 @@ pub enum FsError {
     DirectoryNotEmpty,
     InvalidInput,
     NameTooLong,
+    FileTooLarge,
     Other(i32),
 }
 
@@ -37,7 +40,7 @@ pub struct Metadata {
 
 @flat
 struct IoChunkBuf {
-    bytes: [u8; 4096],
+    bytes: [u8; 16384],
 }
 
 @flat @align(8)
@@ -80,6 +83,9 @@ fn map_errno(rc: i32) -> FsError {
     }
     if code == linux.ENAMETOOLONG {
         return FsError.NameTooLong
+    }
+    if code == linux.EFBIG {
+        return FsError.FileTooLarge
     }
     FsError.Other(code)
 }
@@ -138,19 +144,28 @@ pub fn is_dir(p: Str) -> bool {
     linux.stat_kind(p) == 2
 }
 
-// Reads the complete byte contents of file p.
-pub fn read_file(p: Str) -> Vec[u8] needs Alloc fails FsError {
+fn read_file_impl(p: Str, bounded: bool, max_bytes: usize) -> Vec[u8] needs Alloc fails FsError {
     let fd = linux.openat(linux.AT_FDCWD, p, linux.O_RDONLY | linux.O_CLOEXEC, 0u32)
     if fd < 0 {
         fail map_errno(fd)
     }
     let (sz, mode) = linux.fstat_size_and_mode(fd)
-    if (sz >= 0i64) and ((mode & linux.S_IFMT) == linux.S_IFDIR) {
+    if sz < 0i64 {
+        let _ = linux.close(fd)
+        fail map_errno(i32.trunc(sz))
+    }
+    let ftype = mode & linux.S_IFMT
+    if ftype == linux.S_IFDIR {
         let _ = linux.close(fd)
         fail FsError.IsADirectory
     }
+    if bounded and (ftype == linux.S_IFREG) and (u64.trunc(sz) > u64.from(max_bytes)) {
+        let _ = linux.close(fd)
+        fail FsError.FileTooLarge
+    }
     let raw_cap = if sz > 0i64 { usize.trunc(sz) } else { 0usize }
-    let init_cap = if raw_cap > MAX_READ_INIT_CAP { MAX_READ_INIT_CAP } else { raw_cap }
+    let capped_cap = if bounded and (raw_cap > max_bytes) { max_bytes } else { raw_cap }
+    let init_cap = if capped_cap > MAX_READ_INIT_CAP { MAX_READ_INIT_CAP } else { capped_cap }
     var out = Vec.[u8].with_capacity(init_cap)
     var chunk = IoChunkBuf.{ ..zeroed }
     loop {
@@ -163,10 +178,24 @@ pub fn read_file(p: Str) -> Vec[u8] needs Alloc fails FsError {
             break
         }
         let got = usize.trunc(nr)
+        if bounded and (got > (max_bytes - Vec.len(out))) {
+            let _ = linux.close(fd)
+            fail FsError.FileTooLarge
+        }
         Vec.extend_from_slice(inout out, Slice.sub(Slice.as_view(chunk.bytes), 0usize, got))
     }
     let _ = linux.close(fd)
     move out
+}
+
+// Reads the complete byte contents of file p.
+pub fn read_file(p: Str) -> Vec[u8] needs Alloc fails FsError {
+    read_file_impl(p, false, 0usize)?
+}
+
+// Reads file p into memory, failing with FileTooLarge when its size exceeds max_bytes.
+pub fn read_file_bounded(p: Str, max_bytes: usize) -> Vec[u8] needs Alloc fails FsError {
+    read_file_impl(p, true, max_bytes)?
 }
 
 // Reads the complete contents of file p into a String.
@@ -176,21 +205,9 @@ pub fn read_to_string(p: Str) -> String needs Alloc fails FsError {
 }
 
 fn write_all_fd(fd: i32, data: view [u8]) fails FsError {
-    let total = Slice.len(data)
-    var off: usize = 0usize
-    loop {
-        if off >= total {
-            break
-        }
-        let nw = linux.write(fd, Slice.sub(data, off, total))
-        if nw < 0i64 {
-            fail map_errno(i32.trunc(nw))
-        }
-        if nw == 0i64 {
-            fail FsError.Other(linux.EIO)
-        }
-        off = off + usize.trunc(nw)
-    }
+    let _ = (posix.write_all(fd, data) catch |e| {
+        fail map_errno(e)
+    })
 }
 
 // Creates or truncates file p and writes all bytes of data.
@@ -238,7 +255,7 @@ pub fn mkdir(p: Str) fails FsError {
 }
 
 // Creates directory p and all missing parent directories.
-pub fn mkdir_all(p: Str) needs Alloc fails FsError {
+pub fn mkdir_all(p: Str) fails FsError {
     let n = Slice.len(p)
     if n == 0usize {
         fail FsError.InvalidInput
@@ -395,9 +412,28 @@ fn remove_dir_all_depth(p: Str, depth: usize) needs Alloc fails FsError {
     }
 }
 
+fn ends_with_dot_segment(p: Str) -> bool {
+    let n = Slice.len(p)
+    if (n >= 2usize) and (p[n - 2usize] == '/') and (p[n - 1usize] == '.') {
+        return true
+    }
+    if (n >= 3usize) and (p[n - 3usize] == '/') and (p[n - 2usize] == '.') and (p[n - 1usize] == '.') {
+        return true
+    }
+    false
+}
+
 // Removes a file, symbolic link, or directory tree at p without following symlinks.
 pub fn remove_dir_all(p: Str) needs Alloc fails FsError {
     let clean = strip_trailing_slashes(p)
+    if (Slice.len(clean) == 0usize) or (clean == "/") or (clean == ".") or (clean == "..") or ends_with_dot_segment(clean) {
+        fail FsError.InvalidInput
+    }
+    let norm = path.normalize(clean)
+    let norm_s = String.as_str(norm)
+    if (norm_s == "/") or (norm_s == ".") or (norm_s == "..") {
+        fail FsError.InvalidInput
+    }
     remove_dir_all_depth(clean, 0usize)?
 }
 
@@ -415,23 +451,13 @@ fn make_test_root() -> String needs Alloc {
         .None => String.from_str("/tmp"),
     }
     var seed = RandSeedBuf.{ ..zeroed }
-    var filled: usize = 0usize
-    loop {
-        if filled >= 8usize {
-            break
-        }
-        var sm = Slice.sub(Slice.as_mut(inout seed.bytes), filled, 8usize)
-        let nr = linux.getrandom(inout sm, 0u32)
-        if nr <= 0i64 {
-            break
-        }
-        filled = filled + usize.trunc(nr)
-    }
+    var sm = Slice.as_mut(inout seed.bytes)
+    let ok = entropy.fill(inout sm)
     var r: u64 = 0u64
     for i in 0usize..8usize {
         r = (r << 8u64) | u64.from(seed.bytes[i])
     }
-    if filled < 8usize {
+    if !ok {
         r = r ^ bitcast.[u64](linux.clock_monotonic_ns())
     }
     let leaf = String.fmt("stria_fs_ops_{}_{}", i64.from(linux.getpid()), r)
@@ -571,6 +597,120 @@ test "fs ops rejects empty mkdir_all and unlinks trailing-slash symlink safely" 
     })
     assert(!exists(String.as_str(link_path)))
     assert(is_file(String.as_str(keep_file)))
+
+    let _ = (remove_dir_all(root_s) catch |_| {
+        assert(false)
+    })
+    assert(!exists(root_s))
+}
+
+test "fs ops guards remove_dir_all roots and enforces read_file_bounded limit" {
+    let unsafe_paths: [Str; 15] = [
+        "",
+        "/",
+        "///",
+        ".",
+        "./",
+        "..",
+        "../",
+        "/.",
+        "/..",
+        "./.",
+        "./..",
+        "sub/.",
+        "sub/..",
+        "/./",
+        "sub/../",
+    ]
+    for i in 0usize..15usize {
+        var rejected = false
+        let _ = (remove_dir_all(unsafe_paths[i]) catch |e| {
+            match e {
+                .InvalidInput => {
+                    rejected = true
+                }
+                _ => assert(false),
+            }
+        })
+        assert(rejected)
+    }
+
+    let root = make_test_root()
+    let root_s = String.as_str(root)
+    let _ = (mkdir(root_s) catch |_| {
+        assert(false)
+    })
+    let f = path.join(root_s, "bounded.txt")
+    let _ = (write_file(String.as_str(f), "0123456789") catch |_| {
+        assert(false)
+    })
+
+    let exact = read_file_bounded(String.as_str(f), 10usize) catch |_| {
+        assert(false)
+        Vec.[u8].new()
+    }
+    assert(Vec.as_slice(exact) == "0123456789")
+
+    var too_large = false
+    let _ = (read_file_bounded(String.as_str(f), 9usize) catch |e| {
+        match e {
+            .FileTooLarge => {
+                too_large = true
+                Vec.[u8].new()
+            }
+            _ => {
+                assert(false)
+                Vec.[u8].new()
+            }
+        }
+    })
+    assert(too_large)
+
+    // Exercise the streaming read-loop cap where fstat reports size 0.
+    var dev_zero_too_large = false
+    let _ = (read_file_bounded("/dev/zero", 64usize) catch |e| {
+        match e {
+            .FileTooLarge => {
+                dev_zero_too_large = true
+                Vec.[u8].new()
+            }
+            _ => {
+                assert(false)
+                Vec.[u8].new()
+            }
+        }
+    })
+    assert(dev_zero_too_large)
+
+    var proc_one_too_large = false
+    let _ = (read_file_bounded("/proc/self/cmdline", 1usize) catch |e| {
+        match e {
+            .FileTooLarge => {
+                proc_one_too_large = true
+                Vec.[u8].new()
+            }
+            _ => {
+                assert(false)
+                Vec.[u8].new()
+            }
+        }
+    })
+    assert(proc_one_too_large)
+
+    var proc_zero_too_large = false
+    let _ = (read_file_bounded("/proc/self/cmdline", 0usize) catch |e| {
+        match e {
+            .FileTooLarge => {
+                proc_zero_too_large = true
+                Vec.[u8].new()
+            }
+            _ => {
+                assert(false)
+                Vec.[u8].new()
+            }
+        }
+    })
+    assert(proc_zero_too_large)
 
     let _ = (remove_dir_all(root_s) catch |_| {
         assert(false)
