@@ -6,6 +6,7 @@ module emit_c
 import ast
 import captures
 import diag
+import escape
 import intern
 import modules
 import rvsdg
@@ -490,6 +491,7 @@ struct Emitter {
     cur_lam_cap_locals: Vec[u32],
     cur_lam_cap_modes: Vec[u8],
     lam_captures: Vec[captures.LambdaCaptureData],
+    cur_escape: escape.EscapeResult,
     cur_return_type: u32,
     cur_error_type: u32,
     cur_fn_name: String,
@@ -514,6 +516,7 @@ fn new_emitter() -> Emitter needs Alloc {
         cur_lam_cap_locals: Vec.[u32].new(),
         cur_lam_cap_modes: Vec.[u8].new(),
         lam_captures: Vec.[captures.LambdaCaptureData].new(),
+        cur_escape: escape.empty_result(),
         cur_return_type: types.TY_UNIT,
         cur_error_type: types.TY_ERROR,
         cur_fn_name: String.new(),
@@ -1570,7 +1573,32 @@ fn emit_prelude(inout em: Emitter, in sr: sema.SemaResult) needs Alloc {
     String.push_str(inout em.out, "STRIA_MAYBE_UNUSED static inline bool stria_string_eq(stria_string a, stria_string b) {\n")
     String.push_str(inout em.out, "    return a.len == b.len && (a.len == 0u || memcmp(a.data, b.data, a.len) == 0);\n}\n")
     String.push_str(inout em.out, "STRIA_MAYBE_UNUSED static inline void stria_string_drop(stria_string* s) {\n")
-    String.push_str(inout em.out, "    if (!s) return;\n    free(s->data); s->data = NULL; s->len = 0u; s->cap = 0u;\n}\n\n")
+    String.push_str(inout em.out, "    if (!s) return;\n    free(s->data); s->data = NULL; s->len = 0u; s->cap = 0u;\n}\n")
+    String.push_str(inout em.out, "STRIA_MAYBE_UNUSED static inline stria_string stria_string_with_capacity_stack(size_t cap, uint8_t* sbuf, size_t scap) {\n")
+    String.push_str(inout em.out, "    if (cap <= scap) return (stria_string){ sbuf, 0u, scap };\n    return stria_string_with_capacity(cap);\n}\n")
+    String.push_str(inout em.out, "STRIA_MAYBE_UNUSED static inline void stria_string_reserve_stack(stria_string* s, size_t extra, uint8_t* sbuf) {\n")
+    String.push_str(inout em.out, "    if (STRIA_UNLIKELY(extra > SIZE_MAX - s->len)) { stria_trap(\"out of memory\"); }\n")
+    String.push_str(inout em.out, "    size_t need = s->len + extra;\n    if (need <= s->cap) return;\n")
+    String.push_str(inout em.out, "    size_t next_cap = (s->cap == 0u) ? 16u : s->cap;\n")
+    String.push_str(inout em.out, "    while (next_cap < need) {\n")
+    String.push_str(inout em.out, "        if (next_cap > SIZE_MAX / 2u) { next_cap = need; break; }\n        next_cap *= 2u;\n    }\n")
+    String.push_str(inout em.out, "    uint8_t* np = NULL;\n")
+    String.push_str(inout em.out, "    if (s->data == sbuf) {\n")
+    String.push_str(inout em.out, "        np = (uint8_t*)malloc(next_cap);\n")
+    String.push_str(inout em.out, "        if (STRIA_UNLIKELY(!np)) { stria_trap(\"out of memory\"); }\n")
+    String.push_str(inout em.out, "        if (s->len > 0u) { memcpy(np, sbuf, s->len); }\n")
+    String.push_str(inout em.out, "    } else {\n")
+    String.push_str(inout em.out, "        np = (uint8_t*)realloc(s->data, next_cap);\n")
+    String.push_str(inout em.out, "        if (STRIA_UNLIKELY(!np)) { stria_trap(\"out of memory\"); }\n    }\n")
+    String.push_str(inout em.out, "    s->data = np;\n    s->cap = next_cap;\n}\n")
+    String.push_str(inout em.out, "STRIA_MAYBE_UNUSED static inline void stria_string_push_bytes_stack(stria_string* s, const void* src, size_t n, uint8_t* sbuf) {\n")
+    String.push_str(inout em.out, "    if (n == 0u) return;\n    stria_string_reserve_stack(s, n, sbuf);\n")
+    String.push_str(inout em.out, "    memcpy(s->data + s->len, src, n);\n    s->len += n;\n}\n")
+    String.push_str(inout em.out, "STRIA_MAYBE_UNUSED static inline stria_string stria_string_from_str_stack(stria_str src, uint8_t* sbuf, size_t scap) {\n")
+    String.push_str(inout em.out, "    if (src.len <= scap) {\n        if (src.len > 0u) { memcpy(sbuf, src.data, src.len); }\n        return (stria_string){ sbuf, src.len, scap };\n    }\n")
+    String.push_str(inout em.out, "    return stria_string_from_str(src);\n}\n")
+    String.push_str(inout em.out, "STRIA_MAYBE_UNUSED static inline void stria_string_drop_stack(stria_string* s, uint8_t* sbuf) {\n")
+    String.push_str(inout em.out, "    if (!s) return;\n    if (s->data != sbuf) { free(s->data); }\n    s->data = NULL; s->len = 0u; s->cap = 0u;\n}\n\n")
 
     String.push_str(inout em.out, "STRIA_MAYBE_UNUSED static inline stria_bump_arena stria_bump_arena_new(size_t cap) {\n")
     String.push_str(inout em.out, "    if (cap == 0u) return (stria_bump_arena){ NULL, 0u, 0u };\n")
@@ -2704,7 +2732,14 @@ fn emit_drop_helper_recursive(
             let edf = drop_fn_name(elem)
             push_owned(inout em.out, String.fmt("    if (v->data) {{ for (size_t i = v->len; i-- > 0;) {{ {}(&v->data[i]); }} }}\n", String.as_str(edf)))
         }
-        String.push_str(inout em.out, "    free(v->data); v->data = NULL; v->len = 0u; v->cap = 0u;\n}\n\n")
+        String.push_str(inout em.out, "    free(v->data); v->data = NULL; v->len = 0u; v->cap = 0u;\n}\n")
+        let ect = c_type(tp, strings, elem)
+        push_owned(inout em.out, String.fmt("STRIA_MAYBE_UNUSED static inline void {}_stack({}* v, {}* sbuf) {{\n    if (!v) return;\n", String.as_str(dfn), String.as_str(ct), String.as_str(ect)))
+        if types.needs_drop(tp, elem) {
+            let edf = drop_fn_name(elem)
+            push_owned(inout em.out, String.fmt("    if (v->data) {{ for (size_t i = v->len; i-- > 0;) {{ {}(&v->data[i]); }} }}\n", String.as_str(edf)))
+        }
+        String.push_str(inout em.out, "    if (v->data != sbuf) { free(v->data); }\n    v->data = NULL; v->len = 0u; v->cap = 0u;\n}\n\n")
         return
     }
     if k == types.TK_TABLE_ROW {
@@ -2981,9 +3016,14 @@ fn emit_container_helpers(inout em: Emitter, in sr: sema.SemaResult, in strings:
             let opt_cn = c_type(sr.types, strings, opt_elem)
             push_owned(inout em.out, String.fmt("STRIA_MAYBE_UNUSED static inline {} {}_pop({}* v) {{\n    {} res;\n    memset(&res, 0, sizeof(res));\n    if (v->len == 0u) return res;\n    res.has_value = true;\n    res.value = v->data[--v->len];\n    return res;\n}}\n", String.as_str(opt_cn), vn, vn, String.as_str(opt_cn)))
         }
+        push_owned(inout em.out, String.fmt("STRIA_MAYBE_UNUSED static inline {} {}_with_capacity_stack(size_t cap, {}* sbuf, size_t scap) {{\n    if (cap <= scap) return ({}){{ sbuf, 0u, scap }};\n    return {}_with_capacity(cap);\n}}\n", vn, vn, en, vn, vn))
+        push_owned(inout em.out, String.fmt("STRIA_MAYBE_UNUSED static inline void {}_reserve_stack({}* v, size_t extra, {}* sbuf) {{\n    if (STRIA_UNLIKELY(extra > SIZE_MAX - v->len)) {{ stria_trap(\"out of memory\"); }}\n    size_t need = v->len + extra;\n    if (need <= v->cap) return;\n    size_t next_cap = (v->cap == 0u) ? 8u : v->cap;\n    while (next_cap < need) {{\n        if (next_cap > SIZE_MAX / 2u) {{ next_cap = need; break; }}\n        next_cap *= 2u;\n    }}\n    {}* np = NULL;\n    if (v->data == sbuf) {{\n        np = ({}*)malloc(stria_checked_mul_size(next_cap, sizeof({})));\n        if (STRIA_UNLIKELY(!np)) {{ stria_trap(\"out of memory\"); }}\n        if (v->len > 0u) {{ memcpy(np, sbuf, stria_checked_mul_size(v->len, sizeof({}))); }}\n    }} else {{\n        np = ({}*)realloc(v->data, stria_checked_mul_size(next_cap, sizeof({})));\n        if (STRIA_UNLIKELY(!np)) {{ stria_trap(\"out of memory\"); }}\n    }}\n    v->data = np;\n    v->cap = next_cap;\n}}\n", vn, vn, en, en, en, en, en, en, en))
+        push_owned(inout em.out, String.fmt("STRIA_MAYBE_UNUSED static inline void {}_push_stack({}* v, {} val, {}* sbuf) {{\n    if (v->len == v->cap) {{ {}_reserve_stack(v, 1u, sbuf); }}\n    v->data[v->len++] = val;\n}}\n", vn, vn, en, en, vn))
         if types.is_plain(sr.types, elem) {
             push_owned(inout em.out, String.fmt("STRIA_MAYBE_UNUSED static inline void {}_resize({}* v, size_t new_len, {} fill) {{\n    if (new_len > v->len) {{\n        {}_reserve(v, new_len - v->len);\n        for (size_t i = v->len; i < new_len; ++i) {{ v->data[i] = fill; }}\n    }}\n    v->len = new_len;\n}}\n", vn, vn, en, vn))
+            push_owned(inout em.out, String.fmt("STRIA_MAYBE_UNUSED static inline void {}_resize_stack({}* v, size_t new_len, {} fill, {}* sbuf) {{\n    if (new_len > v->len) {{\n        {}_reserve_stack(v, new_len - v->len, sbuf);\n        for (size_t i = v->len; i < new_len; ++i) {{ v->data[i] = fill; }}\n    }}\n    v->len = new_len;\n}}\n", vn, vn, en, en, vn))
             push_owned(inout em.out, String.fmt("STRIA_MAYBE_UNUSED static inline void {}_extend_from_ptr({}* v, const {}* src, size_t n) {{\n    if (n == 0u) return;\n    {}_reserve(v, n);\n    memcpy(v->data + v->len, src, stria_checked_mul_size(n, sizeof({})));\n    v->len += n;\n}}\n", vn, vn, en, vn, en))
+            push_owned(inout em.out, String.fmt("STRIA_MAYBE_UNUSED static inline void {}_extend_from_ptr_stack({}* v, const {}* src, size_t n, {}* sbuf) {{\n    if (n == 0u) return;\n    {}_reserve_stack(v, n, sbuf);\n    memcpy(v->data + v->len, src, stria_checked_mul_size(n, sizeof({})));\n    v->len += n;\n}}\n", vn, vn, en, en, vn, en))
         }
         String.push_str(inout em.out, "\n")
     }
@@ -4069,8 +4109,23 @@ fn emit_cleanups_range(
                 push_indent(inout dst, ind)
                 push_owned(inout dst, String.fmt("stria_env_drop_{}(&{});\n", snap[i].drop_env_lam_id, String.as_str(snap[i].tmp_name)))
             } else if k == CLEAN_DROP_LOCAL {
-                let lnm = local_c_name(sr, strings, snap[i].drop_local_id)
-                emit_drop_call(sr.types, inout dst, String.as_str(lnm), snap[i].drop_type, ind)
+                let dlid = snap[i].drop_local_id
+                let lnm = local_c_name(sr, strings, dlid)
+                match escape.find_promoted(em.cur_escape, dlid) {
+                    .Some(pi) => {
+                        let sbuf = local_sbuf_name(sr, strings, dlid)
+                        push_indent(inout dst, ind)
+                        if pi.is_string {
+                            push_owned(inout dst, String.fmt("stria_string_drop_stack(&{}, {});\n", String.as_str(lnm), String.as_str(sbuf)))
+                        } else {
+                            let df = drop_fn_name(snap[i].drop_type)
+                            push_owned(inout dst, String.fmt("{}_stack(&{}, {});\n", String.as_str(df), String.as_str(lnm), String.as_str(sbuf)))
+                        }
+                    }
+                    .None => {
+                        emit_drop_call(sr.types, inout dst, String.as_str(lnm), snap[i].drop_type, ind)
+                    }
+                }
             } else if k == CLEAN_DROP_TMP {
                 emit_drop_call(sr.types, inout dst, String.as_str(snap[i].tmp_name), snap[i].drop_type, ind)
             }
@@ -4731,6 +4786,82 @@ fn emit_for_stmt(
     diag.error(inout diags, "E_CODEGEN_UNSUPPORTED", ast.span_of(pool, st), "unsupported iterable in for loop")
 }
 
+fn local_sbuf_name(in sr: sema.SemaResult, in strings: intern.StringInterner, lid: u32) -> String needs Alloc {
+    var s = local_c_name(sr, strings, lid)
+    String.push_str(inout s, "_sbuf")
+    s
+}
+
+fn promoted_local_of_node(in em: Emitter, in pool: ast.AstPool, in sr: sema.SemaResult, nid: u32) -> u32 {
+    if (nid == ast.INVALID_NODE) or (usize.from(nid) >= Vec.len(pool.kinds)) or
+        (pool.kinds[usize.from(nid)] != ast.NODE_IDENT_EXPR) {
+        return 0u32
+    }
+    if node_tk(sr, nid) != sema.TGT_LOCAL {
+        return 0u32
+    }
+    let lid = node_tgt(sr, nid)
+    if escape.is_promoted(em.cur_escape, lid) {
+        lid
+    } else {
+        0u32
+    }
+}
+
+fn emit_promoted_local_decl(
+    inout em: Emitter,
+    in pool: ast.AstPool,
+    in sr: sema.SemaResult,
+    in rm: rvsdg.RvsdgModule,
+    in sm: source.SourceMap,
+    in strings: intern.StringInterner,
+    lid: u32,
+    pi: escape.PromotedLocal,
+    init: u32,
+    inout dst: String,
+    ind: u32,
+    inout diags: diag.DiagBag,
+) -> bool needs Alloc {
+    let tk = node_tk(sr, init)
+    let s = pool.a[usize.from(init)]
+    var arg_val = String.new()
+    if (tk == sema.TGT_VEC_WITH_CAPACITY) or (tk == sema.TGT_STRING_WITH_CAPACITY) or
+        (tk == sema.TGT_STRING_FROM_STR) {
+        let arg_expr = pool.a[usize.from(list_item(pool, s, 0u32))]
+        arg_val = emit_expr(inout em, pool, sr, rm, sm, strings, arg_expr, inout dst, ind, inout diags)
+        if (node_ty(sr, arg_expr) == types.TY_NEVER) or String.is_empty(arg_val) {
+            return false
+        }
+    }
+    let lnm = local_c_name(sr, strings, lid)
+    let sbuf = local_sbuf_name(sr, strings, lid)
+    push_indent(inout dst, ind)
+    if pi.is_string {
+        push_owned(inout dst, String.fmt("uint8_t {}[{}];\n", String.as_str(sbuf), pi.init_cap))
+    } else {
+        let ect = c_type(sr.types, strings, pi.elem_ty)
+        push_owned(inout dst, String.fmt("{} {}[{}];\n", String.as_str(ect), String.as_str(sbuf), pi.init_cap))
+    }
+    push_indent(inout dst, ind)
+    if tk == sema.TGT_VEC_NEW {
+        let ct = c_type(sr.types, strings, pi.ty)
+        push_owned(inout dst, String.fmt("{} {} = {{ {}, 0u, {}u }};\n", String.as_str(ct), String.as_str(lnm), String.as_str(sbuf), pi.init_cap))
+    } else if tk == sema.TGT_VEC_WITH_CAPACITY {
+        let ct = c_type(sr.types, strings, pi.ty)
+        push_owned(inout dst, String.fmt("{} {} = {}_with_capacity_stack({}, {}, {}u);\n", String.as_str(ct), String.as_str(lnm), String.as_str(ct), String.as_str(arg_val), String.as_str(sbuf), pi.init_cap))
+    } else if tk == sema.TGT_STRING_NEW {
+        push_owned(inout dst, String.fmt("stria_string {} = {{ {}, 0u, {}u }};\n", String.as_str(lnm), String.as_str(sbuf), pi.init_cap))
+    } else if tk == sema.TGT_STRING_WITH_CAPACITY {
+        push_owned(inout dst, String.fmt("stria_string {} = stria_string_with_capacity_stack({}, {}, {}u);\n", String.as_str(lnm), String.as_str(arg_val), String.as_str(sbuf), pi.init_cap))
+    } else {
+        push_owned(inout dst, String.fmt("stria_string {} = stria_string_from_str_stack({}, {}, {}u);\n", String.as_str(lnm), String.as_str(arg_val), String.as_str(sbuf), pi.init_cap))
+    }
+    push_indent(inout dst, ind)
+    push_owned(inout dst, String.fmt("(void){};\n", String.as_str(lnm)))
+    push_cleanup(inout em, make_drop_local(lid, pi.ty))
+    true
+}
+
 fn emit_stmt(
     inout em: Emitter,
     in pool: ast.AstPool,
@@ -4750,6 +4881,19 @@ fn emit_stmt(
     if k == ast.NODE_LET_STMT {
         let pat = pool.a[si]
         let init = pool.c[si]
+        if (pat != ast.INVALID_NODE) and (pool.kinds[usize.from(pat)] == ast.NODE_PATTERN_PATH) and
+            (node_tk(sr, pat) == sema.TGT_LOCAL) {
+            let lid = node_tgt(sr, pat)
+            match escape.find_promoted(em.cur_escape, lid) {
+                .Some(pi) => {
+                    if !emit_promoted_local_decl(inout em, pool, sr, rm, sm, strings, lid, pi, init, inout dst, ind, inout diags) {
+                        return String.new()
+                    }
+                    return String.from_str("((stria_unit){0})")
+                }
+                .None => {}
+            }
+        }
         let val = emit_move_or_expr(inout em, pool, sr, rm, sm, strings, init, inout dst, ind, inout diags)
         if (node_ty(sr, init) == types.TY_NEVER) or String.is_empty(val) {
             return String.new()
@@ -4761,6 +4905,15 @@ fn emit_stmt(
         let lid = node_tgt(sr, st)
         let ty = sr.locals[usize.from(lid)].ty
         let init = pool.b[si]
+        match escape.find_promoted(em.cur_escape, lid) {
+            .Some(pi) => {
+                if !emit_promoted_local_decl(inout em, pool, sr, rm, sm, strings, lid, pi, init, inout dst, ind, inout diags) {
+                    return String.new()
+                }
+                return String.from_str("((stria_unit){0})")
+            }
+            .None => {}
+        }
         let val = emit_move_or_expr(inout em, pool, sr, rm, sm, strings, init, inout dst, ind, inout diags)
         if (node_ty(sr, init) == types.TY_NEVER) or String.is_empty(val) {
             return String.new()
@@ -7850,8 +8003,14 @@ fn emit_call_expr(
             return String.new()
         }
         let vct = c_type(sr.types, strings, target)
+        let plid = promoted_local_of_node(em, pool, sr, v_node)
         push_indent(inout dst, ind)
-        push_owned(inout dst, String.fmt("{}{}(&({}), {});\n", String.as_str(vct), if tk == sema.TGT_VEC_PUSH { "_push" } else { "_reserve" }, String.as_str(vp), String.as_str(av)))
+        if plid != 0u32 {
+            let sbuf = local_sbuf_name(sr, strings, plid)
+            push_owned(inout dst, String.fmt("{}{}(&({}), {}, {});\n", String.as_str(vct), if tk == sema.TGT_VEC_PUSH { "_push_stack" } else { "_reserve_stack" }, String.as_str(vp), String.as_str(av), String.as_str(sbuf)))
+        } else {
+            push_owned(inout dst, String.fmt("{}{}(&({}), {});\n", String.as_str(vct), if tk == sema.TGT_VEC_PUSH { "_push" } else { "_reserve" }, String.as_str(vp), String.as_str(av)))
+        }
         return String.from_str("((stria_unit){0})")
     }
     if (tk == sema.TGT_VEC_POP) or (tk == sema.TGT_VEC_CLEAR) {
@@ -7881,8 +8040,14 @@ fn emit_call_expr(
         let fv = emit_expr(inout em, pool, sr, rm, sm, strings, f_node, inout dst, ind, inout diags)
         if (node_ty(sr, f_node) == types.TY_NEVER) or String.is_empty(fv) { return String.new() }
         let vct = c_type(sr.types, strings, target)
+        let plid = promoted_local_of_node(em, pool, sr, v_node)
         push_indent(inout dst, ind)
-        push_owned(inout dst, String.fmt("{}_resize(&({}), {}, {});\n", String.as_str(vct), String.as_str(vp), String.as_str(nv), String.as_str(fv)))
+        if plid != 0u32 {
+            let sbuf = local_sbuf_name(sr, strings, plid)
+            push_owned(inout dst, String.fmt("{}_resize_stack(&({}), {}, {}, {});\n", String.as_str(vct), String.as_str(vp), String.as_str(nv), String.as_str(fv), String.as_str(sbuf)))
+        } else {
+            push_owned(inout dst, String.fmt("{}_resize(&({}), {}, {});\n", String.as_str(vct), String.as_str(vp), String.as_str(nv), String.as_str(fv)))
+        }
         return String.from_str("((stria_unit){0})")
     }
     if tk == sema.TGT_VEC_EXTEND_FROM_SLICE {
@@ -7900,8 +8065,14 @@ fn emit_call_expr(
         let elem = sr.types.vecs[usize.from(types.payload_of(sr.types, target))]
         let vct = c_type(sr.types, strings, target)
         let ect = c_type(sr.types, strings, elem)
+        let plid = promoted_local_of_node(em, pool, sr, v_node)
         push_indent(inout dst, ind)
-        push_owned(inout dst, String.fmt("{}_extend_from_ptr(&({}), (const {}*){}.data, {}.len);\n", String.as_str(vct), String.as_str(vp), String.as_str(ect), String.as_str(s_tmp), String.as_str(s_tmp)))
+        if plid != 0u32 {
+            let sbuf = local_sbuf_name(sr, strings, plid)
+            push_owned(inout dst, String.fmt("{}_extend_from_ptr_stack(&({}), (const {}*){}.data, {}.len, {});\n", String.as_str(vct), String.as_str(vp), String.as_str(ect), String.as_str(s_tmp), String.as_str(s_tmp), String.as_str(sbuf)))
+        } else {
+            push_owned(inout dst, String.fmt("{}_extend_from_ptr(&({}), (const {}*){}.data, {}.len);\n", String.as_str(vct), String.as_str(vp), String.as_str(ect), String.as_str(s_tmp), String.as_str(s_tmp)))
+        }
         return String.from_str("((stria_unit){0})")
     }
     if (tk == sema.TGT_VEC_AS_SLICE) or (tk == sema.TGT_VEC_AS_MUT_SLICE) or (tk == sema.TGT_TEMP_VEC_AS_SLICE) or (tk == sema.TGT_TEMP_VEC_AS_MUT_SLICE) {
@@ -7965,8 +8136,14 @@ fn emit_call_expr(
         let p_tmp = fresh_tmp(inout em)
         push_indent(inout dst, ind)
         push_owned(inout dst, String.fmt("stria_str {} = {};\n", String.as_str(p_tmp), String.as_str(pv)))
+        let plid = promoted_local_of_node(em, pool, sr, s_node)
         push_indent(inout dst, ind)
-        push_owned(inout dst, String.fmt("stria_string_push_bytes(&({}), {}.data, {}.len);\n", String.as_str(sp), String.as_str(p_tmp), String.as_str(p_tmp)))
+        if plid != 0u32 {
+            let sbuf = local_sbuf_name(sr, strings, plid)
+            push_owned(inout dst, String.fmt("stria_string_push_bytes_stack(&({}), {}.data, {}.len, {});\n", String.as_str(sp), String.as_str(p_tmp), String.as_str(p_tmp), String.as_str(sbuf)))
+        } else {
+            push_owned(inout dst, String.fmt("stria_string_push_bytes(&({}), {}.data, {}.len);\n", String.as_str(sp), String.as_str(p_tmp), String.as_str(p_tmp)))
+        }
         return String.from_str("((stria_unit){0})")
     }
     if (tk == sema.TGT_STRING_AS_STR) or (tk == sema.TGT_STRING_AS_BYTES) {
@@ -9221,6 +9398,7 @@ fn emit_fn_bodies(
             String.push_str(inout body_code, "stria_tco_entry:;\n")
         }
         let body = pool.extra[usize.from(sr.fns[fi].decl_node)]
+        em.cur_escape = escape.analyze_function(pool, sr, body, fi, true)
         let returns_val = (ret_ty != types.TY_UNIT) and (ret_ty != types.TY_NEVER)
         let tail = emit_block(inout em, pool, sr, rm, sm, strings, body, returns_val, inout body_code, 1u32, inout diags)
         if err_ty != types.TY_ERROR {
@@ -9250,6 +9428,7 @@ fn emit_fn_bodies(
         let fn_env_copy = String.from_str(String.as_str(em.fn_env_decls))
         String.push_str(inout em.out, String.as_str(fn_env_copy))
         String.push_str(inout em.out, String.as_str(body_code))
+        em.cur_escape = escape.empty_result()
         pop_scope(inout em)
         em.in_kernel = false
         String.push_str(inout em.out, "}\n\n")
@@ -9343,6 +9522,7 @@ fn emit_lambda_bodies(
         var body_code = String.with_capacity(256usize)
         String.clear(inout em.fn_env_decls)
         let body = pool.extra[usize.from(sr.lambdas[li].expr_node)]
+        em.cur_escape = escape.analyze_function(pool, sr, body, 0usize, false)
         let returns_val = (ret_ty != types.TY_UNIT) and (ret_ty != types.TY_NEVER)
         let tail = if pool.kinds[usize.from(body)] == ast.NODE_BLOCK {
             emit_block(inout em, pool, sr, rm, sm, strings, body, returns_val, inout body_code, 1u32, inout diags)
@@ -9379,6 +9559,7 @@ fn emit_lambda_bodies(
         let lam_env_copy = String.from_str(String.as_str(em.fn_env_decls))
         String.push_str(inout em.out, String.as_str(lam_env_copy))
         String.push_str(inout em.out, String.as_str(body_code))
+        em.cur_escape = escape.empty_result()
         pop_scope(inout em)
         Vec.clear(inout em.cur_lam_cap_locals)
         Vec.clear(inout em.cur_lam_cap_modes)

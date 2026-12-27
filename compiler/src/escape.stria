@@ -1,0 +1,901 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+module escape
+
+import ast
+import diag
+import intern
+import modules
+import sema
+import source
+import token
+import types
+
+pub const STACK_PROMO_BUF_BYTES: u64 = 256u64
+pub const STACK_PROMO_MAX_ELEM_SIZE: u64 = 64u64
+pub const STACK_PROMO_MAX_ELEM_ALIGN: u64 = 16u64
+pub const STACK_PROMO_FN_BUDGET_BYTES: u64 = 1024u64
+
+const STATE_NONE: u8 = 0u8
+const STATE_CANDIDATE: u8 = 1u8
+const STATE_ESCAPED: u8 = 2u8
+
+@flat
+pub struct PromotedLocal {
+    local_id: u32,
+    ty: u32,
+    elem_ty: u32,
+    init_cap: u64,
+    is_string: bool,
+}
+
+pub struct EscapeResult {
+    promoted: Vec[PromotedLocal],
+}
+
+pub fn empty_result() -> EscapeResult needs Alloc {
+    EscapeResult.{ promoted: Vec.[PromotedLocal].new() }
+}
+
+pub fn find_promoted(in res: EscapeResult, lid: u32) -> Option[PromotedLocal] {
+    if lid == 0u32 {
+        return .None
+    }
+    let n = Vec.len(res.promoted)
+    for i in 0usize..n {
+        if res.promoted[i].local_id == lid {
+            return .Some(res.promoted[i])
+        }
+    }
+    .None
+}
+
+pub fn is_promoted(in res: EscapeResult, lid: u32) -> bool {
+    match find_promoted(res, lid) {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+struct Analyzer {
+    self_fn_idx: usize,
+    check_recursion: bool,
+    direct_recursive: bool,
+    states: Vec[u8],
+    cand_order: Vec[u32],
+    cand_infos: Vec[PromotedLocal],
+}
+
+fn list_item(in pool: ast.AstPool, start: u32, idx: u32) -> u32 {
+    let pos = usize.from(start) + usize.from(idx)
+    if pos < Vec.len(pool.lists) {
+        pool.lists[pos]
+    } else {
+        ast.INVALID_NODE
+    }
+}
+
+fn node_tk(in sr: sema.SemaResult, nid: u32) -> u8 {
+    let i = usize.from(nid)
+    if i < Vec.len(sr.node_target_kinds) {
+        sr.node_target_kinds[i]
+    } else {
+        sema.TGT_NONE
+    }
+}
+
+fn node_tgt(in sr: sema.SemaResult, nid: u32) -> u32 {
+    let i = usize.from(nid)
+    if i < Vec.len(sr.node_targets) {
+        sr.node_targets[i]
+    } else {
+        0u32
+    }
+}
+
+fn node_ty(in sr: sema.SemaResult, nid: u32) -> u32 {
+    let i = usize.from(nid)
+    if i < Vec.len(sr.node_types) {
+        sr.node_types[i]
+    } else {
+        types.TY_ERROR
+    }
+}
+
+fn is_stack_promo_init(tk: u8) -> bool {
+    (tk == sema.TGT_VEC_NEW) or (tk == sema.TGT_VEC_WITH_CAPACITY) or (tk == sema.TGT_STRING_NEW) or
+        (tk == sema.TGT_STRING_WITH_CAPACITY) or (tk == sema.TGT_STRING_FROM_STR)
+}
+
+fn is_safe_readonly_container_call(tk: u8) -> bool {
+    (tk == sema.TGT_VEC_LEN) or (tk == sema.TGT_VEC_CAPACITY) or (tk == sema.TGT_VEC_IS_EMPTY) or
+        (tk == sema.TGT_VEC_AS_SLICE) or (tk == sema.TGT_STRING_LEN) or (tk == sema.TGT_STRING_IS_EMPTY) or
+        (tk == sema.TGT_STRING_AS_STR) or (tk == sema.TGT_STRING_AS_BYTES)
+}
+
+fn is_safe_mutating_container_call(tk: u8) -> bool {
+    (tk == sema.TGT_VEC_PUSH) or (tk == sema.TGT_VEC_POP) or (tk == sema.TGT_VEC_CLEAR) or
+        (tk == sema.TGT_VEC_RESERVE) or (tk == sema.TGT_VEC_RESIZE) or (tk == sema.TGT_VEC_EXTEND_FROM_SLICE) or
+        (tk == sema.TGT_STRING_PUSH_STR) or (tk == sema.TGT_STRING_CLEAR)
+}
+
+fn mark_escaped(inout az: Analyzer, lid: u32) {
+    let idx = usize.from(lid)
+    if (idx < Vec.len(az.states)) and (az.states[idx] == STATE_CANDIDATE) {
+        az.states[idx] = STATE_ESCAPED
+    }
+}
+
+fn escape_all_candidates(inout az: Analyzer) {
+    let n = Vec.len(az.cand_order)
+    for i in 0usize..n {
+        let lid = usize.from(az.cand_order[i])
+        if lid < Vec.len(az.states) {
+            az.states[lid] = STATE_ESCAPED
+        }
+    }
+}
+
+fn direct_candidate_local(in az: Analyzer, in pool: ast.AstPool, in sr: sema.SemaResult, nid: u32) -> u32 {
+    if nid == ast.INVALID_NODE {
+        return 0u32
+    }
+    let idx = usize.from(nid)
+    if (idx >= Vec.len(pool.kinds)) or (pool.kinds[idx] != ast.NODE_IDENT_EXPR) {
+        return 0u32
+    }
+    if node_tk(sr, nid) != sema.TGT_LOCAL {
+        return 0u32
+    }
+    let lid = node_tgt(sr, nid)
+    let li = usize.from(lid)
+    if (lid != 0u32) and (li < Vec.len(az.states)) and (az.states[li] == STATE_CANDIDATE) {
+        return lid
+    }
+    0u32
+}
+
+fn find_cand_info_is_string(in az: Analyzer, lid: u32) -> bool {
+    let n = Vec.len(az.cand_infos)
+    for i in 0usize..n {
+        if az.cand_infos[i].local_id == lid {
+            return az.cand_infos[i].is_string
+        }
+    }
+    false
+}
+
+fn try_add_candidate(
+    inout az: Analyzer,
+    in pool: ast.AstPool,
+    in sr: sema.SemaResult,
+    lid: u32,
+    init: u32,
+) needs Alloc {
+    let li = usize.from(lid)
+    if (lid == 0u32) or (li >= Vec.len(sr.locals)) or sr.locals[li].is_param {
+        return
+    }
+    if (init == ast.INVALID_NODE) or (usize.from(init) >= Vec.len(pool.kinds)) {
+        return
+    }
+    if pool.kinds[usize.from(init)] != ast.NODE_CALL_EXPR {
+        return
+    }
+    if !is_stack_promo_init(node_tk(sr, init)) {
+        return
+    }
+    let ty = sr.locals[li].ty
+    let tk = types.kind_of(sr.types, ty)
+    var elem_ty = types.TY_U8
+    var init_cap = STACK_PROMO_BUF_BYTES
+    var is_str = false
+    if tk == types.TK_STRING {
+        is_str = true
+    } else if tk == types.TK_VEC {
+        let p = usize.from(types.payload_of(sr.types, ty))
+        if p >= Vec.len(sr.types.vecs) {
+            return
+        }
+        elem_ty = sr.types.vecs[p]
+        let elem_u = types.unwrap_distinct(sr.types, elem_ty)
+        let elem_k = types.kind_of(sr.types, elem_u)
+        if (elem_k == types.TK_OPTION) or (elem_k == types.TK_ATOMIC) {
+            return
+        }
+        let sz_opt = types.size_of_type(sr.types, elem_ty)
+        let al_opt = types.align_of_type(sr.types, elem_ty)
+        var esz: u64 = 0u64
+        var eal: u64 = 0u64
+        match sz_opt {
+            .Some(v) => { esz = v }
+            .None => { return }
+        }
+        match al_opt {
+            .Some(v) => { eal = v }
+            .None => { return }
+        }
+        if (esz == 0u64) or (esz > STACK_PROMO_MAX_ELEM_SIZE) or (eal == 0u64) or (eal > STACK_PROMO_MAX_ELEM_ALIGN) {
+            return
+        }
+        init_cap = STACK_PROMO_BUF_BYTES / esz
+        if init_cap == 0u64 {
+            return
+        }
+    } else {
+        return
+    }
+    if az.states[li] != STATE_NONE {
+        az.states[li] = STATE_ESCAPED
+        return
+    }
+    az.states[li] = STATE_CANDIDATE
+    Vec.push(inout az.cand_order, lid)
+    Vec.push(
+        inout az.cand_infos,
+        PromotedLocal.{
+            local_id: lid,
+            ty: ty,
+            elem_ty: elem_ty,
+            init_cap: init_cap,
+            is_string: is_str,
+        },
+    )
+}
+
+fn collect_candidates(inout az: Analyzer, in pool: ast.AstPool, in sr: sema.SemaResult, nid: u32) needs Alloc {
+    if (nid == ast.INVALID_NODE) or az.direct_recursive {
+        return
+    }
+    let idx = usize.from(nid)
+    if idx >= Vec.len(pool.kinds) {
+        return
+    }
+    let k = pool.kinds[idx]
+    if k == ast.NODE_BLOCK {
+        let s = pool.a[idx]
+        let c = pool.b[idx]
+        for i in 0u32..c {
+            collect_candidates(inout az, pool, sr, list_item(pool, s, i))
+        }
+        return
+    }
+    if k == ast.NODE_LET_STMT {
+        let pat = pool.a[idx]
+        let init = pool.c[idx]
+        if (pat != ast.INVALID_NODE) and (usize.from(pat) < Vec.len(pool.kinds)) and
+            (pool.kinds[usize.from(pat)] == ast.NODE_PATTERN_PATH) and (node_tk(sr, pat) == sema.TGT_LOCAL) {
+            try_add_candidate(inout az, pool, sr, node_tgt(sr, pat), init)
+        }
+        collect_candidates(inout az, pool, sr, init)
+        return
+    }
+    if k == ast.NODE_VAR_STMT {
+        let lid = node_tgt(sr, nid)
+        let init = pool.b[idx]
+        try_add_candidate(inout az, pool, sr, lid, init)
+        collect_candidates(inout az, pool, sr, init)
+        return
+    }
+    if (k == ast.NODE_ASSIGN_STMT) or (k == ast.NODE_BINARY_EXPR) or (k == ast.NODE_RANGE_EXPR) or
+        (k == ast.NODE_COALESCE_EXPR) or (k == ast.NODE_CATCH_EXPR) or (k == ast.NODE_INDEX_EXPR) {
+        collect_candidates(inout az, pool, sr, pool.a[idx])
+        collect_candidates(inout az, pool, sr, pool.b[idx])
+        return
+    }
+    if (k == ast.NODE_DEFER_STMT) or (k == ast.NODE_ERRDEFER_STMT) or (k == ast.NODE_RETURN_STMT) or
+        (k == ast.NODE_BREAK_STMT) or (k == ast.NODE_EXPR_STMT) or (k == ast.NODE_TRUST_EXPR) or
+        (k == ast.NODE_LOOP_EXPR) or (k == ast.NODE_SCOPE_STMT) or (k == ast.NODE_UNARY_EXPR) or
+        (k == ast.NODE_MOVE_EXPR) or (k == ast.NODE_FAIL_EXPR) or (k == ast.NODE_TRY_EXPR) or
+        (k == ast.NODE_FIELD_EXPR) or (k == ast.NODE_TUPLE_INDEX_EXPR) {
+        collect_candidates(inout az, pool, sr, pool.a[idx])
+        return
+    }
+    if k == ast.NODE_WITH_STMT {
+        let s = pool.a[idx]
+        let c = pool.b[idx]
+        for i in 0u32..c {
+            let bind = list_item(pool, s, i)
+            if bind != ast.INVALID_NODE {
+                collect_candidates(inout az, pool, sr, pool.a[usize.from(bind)])
+            }
+        }
+        collect_candidates(inout az, pool, sr, pool.c[idx])
+        return
+    }
+    if (k == ast.NODE_WEAK_STMT) or (k == ast.NODE_IF_EXPR) {
+        collect_candidates(inout az, pool, sr, pool.a[idx])
+        collect_candidates(inout az, pool, sr, pool.b[idx])
+        collect_candidates(inout az, pool, sr, pool.c[idx])
+        return
+    }
+    if k == ast.NODE_FOR_STMT {
+        collect_candidates(inout az, pool, sr, pool.b[idx])
+        collect_candidates(inout az, pool, sr, pool.c[idx])
+        return
+    }
+    if k == ast.NODE_MATCH_EXPR {
+        collect_candidates(inout az, pool, sr, pool.c[idx])
+        let s = pool.a[idx]
+        let c = pool.b[idx]
+        for i in 0u32..c {
+            let arm = list_item(pool, s, i)
+            if arm != ast.INVALID_NODE {
+                let ai = usize.from(arm)
+                collect_candidates(inout az, pool, sr, pool.b[ai])
+                collect_candidates(inout az, pool, sr, pool.c[ai])
+            }
+        }
+        return
+    }
+    if (k == ast.NODE_TUPLE_EXPR) or (k == ast.NODE_ARRAY_EXPR) {
+        let s = pool.a[idx]
+        let c = pool.b[idx]
+        for i in 0u32..c {
+            collect_candidates(inout az, pool, sr, list_item(pool, s, i))
+        }
+        return
+    }
+    if k == ast.NODE_STRUCT_LIT_EXPR {
+        let s = pool.a[idx]
+        let c = pool.b[idx]
+        for i in 0u32..c {
+            let fi = list_item(pool, s, i)
+            if fi != ast.INVALID_NODE {
+                collect_candidates(inout az, pool, sr, pool.a[usize.from(fi)])
+            }
+        }
+        return
+    }
+    if k == ast.NODE_CALL_EXPR {
+        let tk = node_tk(sr, nid)
+        if az.check_recursion and (tk == sema.TGT_FN) and (usize.from(node_tgt(sr, nid)) == az.self_fn_idx) {
+            az.direct_recursive = true
+            return
+        }
+        if (tk == sema.TGT_CLOSURE_CALL) or (tk == sema.TGT_NONE) {
+            collect_candidates(inout az, pool, sr, pool.c[idx])
+        }
+        let s = pool.a[idx]
+        let c = pool.b[idx]
+        for i in 0u32..c {
+            let arg = list_item(pool, s, i)
+            if arg != ast.INVALID_NODE {
+                collect_candidates(inout az, pool, sr, pool.a[usize.from(arg)])
+            }
+        }
+    }
+}
+
+fn walk_escape_all(inout az: Analyzer, in pool: ast.AstPool, in sr: sema.SemaResult, nid: u32) {
+    if nid == ast.INVALID_NODE {
+        return
+    }
+    let idx = usize.from(nid)
+    if idx >= Vec.len(pool.kinds) {
+        return
+    }
+    let k = pool.kinds[idx]
+    if k == ast.NODE_IDENT_EXPR {
+        if node_tk(sr, nid) == sema.TGT_LOCAL {
+            mark_escaped(inout az, node_tgt(sr, nid))
+        }
+        return
+    }
+    if (k == ast.NODE_BLOCK) or (k == ast.NODE_TUPLE_EXPR) or (k == ast.NODE_ARRAY_EXPR) {
+        let s = pool.a[idx]
+        let c = pool.b[idx]
+        for i in 0u32..c {
+            walk_escape_all(inout az, pool, sr, list_item(pool, s, i))
+        }
+        return
+    }
+    if k == ast.NODE_LET_STMT {
+        walk_escape_all(inout az, pool, sr, pool.c[idx])
+        return
+    }
+    if k == ast.NODE_VAR_STMT {
+        walk_escape_all(inout az, pool, sr, pool.b[idx])
+        return
+    }
+    if (k == ast.NODE_ASSIGN_STMT) or (k == ast.NODE_BINARY_EXPR) or (k == ast.NODE_RANGE_EXPR) or
+        (k == ast.NODE_COALESCE_EXPR) or (k == ast.NODE_CATCH_EXPR) or (k == ast.NODE_INDEX_EXPR) {
+        walk_escape_all(inout az, pool, sr, pool.a[idx])
+        walk_escape_all(inout az, pool, sr, pool.b[idx])
+        return
+    }
+    if (k == ast.NODE_DEFER_STMT) or (k == ast.NODE_ERRDEFER_STMT) or (k == ast.NODE_RETURN_STMT) or
+        (k == ast.NODE_BREAK_STMT) or (k == ast.NODE_EXPR_STMT) or (k == ast.NODE_TRUST_EXPR) or
+        (k == ast.NODE_LOOP_EXPR) or (k == ast.NODE_SCOPE_STMT) or (k == ast.NODE_UNARY_EXPR) or
+        (k == ast.NODE_MOVE_EXPR) or (k == ast.NODE_FAIL_EXPR) or (k == ast.NODE_TRY_EXPR) or
+        (k == ast.NODE_FIELD_EXPR) or (k == ast.NODE_TUPLE_INDEX_EXPR) {
+        walk_escape_all(inout az, pool, sr, pool.a[idx])
+        return
+    }
+    if k == ast.NODE_WITH_STMT {
+        let s = pool.a[idx]
+        let c = pool.b[idx]
+        for i in 0u32..c {
+            let bind = list_item(pool, s, i)
+            if bind != ast.INVALID_NODE {
+                walk_escape_all(inout az, pool, sr, pool.a[usize.from(bind)])
+            }
+        }
+        walk_escape_all(inout az, pool, sr, pool.c[idx])
+        return
+    }
+    if (k == ast.NODE_WEAK_STMT) or (k == ast.NODE_IF_EXPR) {
+        walk_escape_all(inout az, pool, sr, pool.a[idx])
+        walk_escape_all(inout az, pool, sr, pool.b[idx])
+        walk_escape_all(inout az, pool, sr, pool.c[idx])
+        return
+    }
+    if k == ast.NODE_FOR_STMT {
+        walk_escape_all(inout az, pool, sr, pool.b[idx])
+        walk_escape_all(inout az, pool, sr, pool.c[idx])
+        return
+    }
+    if k == ast.NODE_MATCH_EXPR {
+        walk_escape_all(inout az, pool, sr, pool.c[idx])
+        let s = pool.a[idx]
+        let c = pool.b[idx]
+        for i in 0u32..c {
+            let arm = list_item(pool, s, i)
+            if arm != ast.INVALID_NODE {
+                let ai = usize.from(arm)
+                walk_escape_all(inout az, pool, sr, pool.b[ai])
+                walk_escape_all(inout az, pool, sr, pool.c[ai])
+            }
+        }
+        return
+    }
+    if k == ast.NODE_STRUCT_LIT_EXPR {
+        let s = pool.a[idx]
+        let c = pool.b[idx]
+        for i in 0u32..c {
+            let fi = list_item(pool, s, i)
+            if fi != ast.INVALID_NODE {
+                walk_escape_all(inout az, pool, sr, pool.a[usize.from(fi)])
+            }
+        }
+        return
+    }
+    if k == ast.NODE_CALL_EXPR {
+        let tk = node_tk(sr, nid)
+        if (tk == sema.TGT_CLOSURE_CALL) or (tk == sema.TGT_NONE) {
+            walk_escape_all(inout az, pool, sr, pool.c[idx])
+        }
+        let s = pool.a[idx]
+        let c = pool.b[idx]
+        for i in 0u32..c {
+            let arg = list_item(pool, s, i)
+            if arg != ast.INVALID_NODE {
+                walk_escape_all(inout az, pool, sr, pool.a[usize.from(arg)])
+            }
+        }
+        return
+    }
+    if k == ast.NODE_LAMBDA_EXPR {
+        walk_escape_all(inout az, pool, sr, pool.extra[idx])
+        return
+    }
+    if (k == ast.NODE_CONTINUE_STMT) or (k == ast.NODE_LITERAL_EXPR) or (k == ast.NODE_DOT_VARIANT_EXPR) or
+        (k == ast.NODE_GENERIC_APPLY_EXPR) {
+        return
+    }
+    // Unknown AST nodes disqualify all candidates.
+    escape_all_candidates(inout az)
+}
+
+fn is_allowlisted_call_arg(
+    in az: Analyzer,
+    in sr: sema.SemaResult,
+    call_node: u32,
+    arg_idx: u32,
+    arg_flags: u32,
+    cand_lid: u32,
+) -> bool {
+    let tk = node_tk(sr, call_node)
+    if (arg_idx == 0u32) and is_safe_readonly_container_call(tk) and
+        ((arg_flags & (ast.FLAG_INOUT | ast.FLAG_MOVE)) == 0u32) {
+        return true
+    }
+    if (arg_idx == 0u32) and is_safe_mutating_container_call(tk) and ((arg_flags & ast.FLAG_MOVE) == 0u32) {
+        return true
+    }
+    if (arg_idx == 0u32) and ((tk == sema.TGT_BUILTIN_PRINT) or (tk == sema.TGT_BUILTIN_PRINTLN) or
+        (tk == sema.TGT_BUILTIN_EPRINTLN)) and ((arg_flags & (ast.FLAG_INOUT | ast.FLAG_MOVE)) == 0u32) {
+        return true
+    }
+    if tk == sema.TGT_FN {
+        let fidx = usize.from(node_tgt(sr, call_node))
+        if fidx < Vec.len(sr.fns) {
+            let is_plain_fn = (!sr.fns[fidx].is_extern_c) and (!sr.fns[fidx].is_from_header) and
+                (!sr.fns[fidx].is_overlay_wrapper) and (!sr.fns[fidx].is_kernel)
+            let ai = usize.from(arg_idx)
+            if is_plain_fn and (ai < Vec.len(sr.fns[fidx].params)) and
+                (sr.fns[fidx].params[ai].mode == types.PARAM_IN_BORROW) and
+                ((arg_flags & (ast.FLAG_INOUT | ast.FLAG_MOVE)) == 0u32) {
+                return true
+            }
+        }
+    }
+    if ((tk == sema.TGT_FMT_STRING) or (tk == sema.TGT_FMT_TEMP_STR)) and (arg_idx >= 1u32) {
+        if find_cand_info_is_string(az, cand_lid) and ((arg_flags & (ast.FLAG_INOUT | ast.FLAG_MOVE)) == 0u32) {
+            return true
+        }
+    }
+    if (tk == sema.TGT_FMT_TO) and (arg_idx >= 2u32) {
+        if find_cand_info_is_string(az, cand_lid) and ((arg_flags & (ast.FLAG_INOUT | ast.FLAG_MOVE)) == 0u32) {
+            return true
+        }
+    }
+    false
+}
+
+fn walk_call_args_normal(inout az: Analyzer, in pool: ast.AstPool, in sr: sema.SemaResult, call_node: u32) {
+    let ci = usize.from(call_node)
+    let s = pool.a[ci]
+    let c = pool.b[ci]
+    for i in 0u32..c {
+        let arg = list_item(pool, s, i)
+        if arg != ast.INVALID_NODE {
+            walk_normal(inout az, pool, sr, pool.a[usize.from(arg)])
+        }
+    }
+}
+
+fn walk_normal(inout az: Analyzer, in pool: ast.AstPool, in sr: sema.SemaResult, nid: u32) {
+    if nid == ast.INVALID_NODE {
+        return
+    }
+    let idx = usize.from(nid)
+    if idx >= Vec.len(pool.kinds) {
+        return
+    }
+    let k = pool.kinds[idx]
+    if k == ast.NODE_IDENT_EXPR {
+        if node_tk(sr, nid) == sema.TGT_LOCAL {
+            mark_escaped(inout az, node_tgt(sr, nid))
+        }
+        return
+    }
+    if k == ast.NODE_BLOCK {
+        let s = pool.a[idx]
+        let c = pool.b[idx]
+        for i in 0u32..c {
+            walk_normal(inout az, pool, sr, list_item(pool, s, i))
+        }
+        return
+    }
+    if k == ast.NODE_LET_STMT {
+        let pat = pool.a[idx]
+        let init = pool.c[idx]
+        if (pat != ast.INVALID_NODE) and (usize.from(pat) < Vec.len(pool.kinds)) and
+            (pool.kinds[usize.from(pat)] == ast.NODE_PATTERN_PATH) and (node_tk(sr, pat) == sema.TGT_LOCAL) {
+            let lid = usize.from(node_tgt(sr, pat))
+            if (lid < Vec.len(az.states)) and (az.states[lid] == STATE_CANDIDATE) and (init != ast.INVALID_NODE) and
+                (pool.kinds[usize.from(init)] == ast.NODE_CALL_EXPR) {
+                walk_call_args_normal(inout az, pool, sr, init)
+                return
+            }
+        }
+        walk_normal(inout az, pool, sr, init)
+        return
+    }
+    if k == ast.NODE_VAR_STMT {
+        let lid = usize.from(node_tgt(sr, nid))
+        let init = pool.b[idx]
+        if (lid < Vec.len(az.states)) and (az.states[lid] == STATE_CANDIDATE) and (init != ast.INVALID_NODE) and
+            (pool.kinds[usize.from(init)] == ast.NODE_CALL_EXPR) {
+            walk_call_args_normal(inout az, pool, sr, init)
+            return
+        }
+        walk_normal(inout az, pool, sr, init)
+        return
+    }
+    if k == ast.NODE_ASSIGN_STMT {
+        let lhs = pool.a[idx]
+        let rhs = pool.b[idx]
+        walk_normal(inout az, pool, sr, rhs)
+        if (lhs != ast.INVALID_NODE) and (usize.from(lhs) < Vec.len(pool.kinds)) and
+            (pool.kinds[usize.from(lhs)] == ast.NODE_IDENT_EXPR) {
+            walk_escape_all(inout az, pool, sr, lhs)
+        } else {
+            walk_normal(inout az, pool, sr, lhs)
+        }
+        return
+    }
+    if k == ast.NODE_BINARY_EXPR {
+        let op = u8.trunc(pool.c[idx])
+        let lhs = pool.a[idx]
+        let rhs = pool.b[idx]
+        if ((op == token.TOK_EQ_EQ) or (op == token.TOK_BANG_EQ)) and
+            (types.kind_of(sr.types, node_ty(sr, lhs)) == types.TK_STRING) {
+            if direct_candidate_local(az, pool, sr, lhs) == 0u32 {
+                walk_normal(inout az, pool, sr, lhs)
+            }
+            if direct_candidate_local(az, pool, sr, rhs) == 0u32 {
+                walk_normal(inout az, pool, sr, rhs)
+            }
+            return
+        }
+        walk_normal(inout az, pool, sr, lhs)
+        walk_normal(inout az, pool, sr, rhs)
+        return
+    }
+    if k == ast.NODE_INDEX_EXPR {
+        let base = pool.a[idx]
+        let idx_e = pool.b[idx]
+        if direct_candidate_local(az, pool, sr, base) == 0u32 {
+            walk_normal(inout az, pool, sr, base)
+        }
+        walk_normal(inout az, pool, sr, idx_e)
+        return
+    }
+    if k == ast.NODE_CALL_EXPR {
+        let tk = node_tk(sr, nid)
+        if (tk == sema.TGT_CLOSURE_CALL) or (tk == sema.TGT_NONE) {
+            walk_normal(inout az, pool, sr, pool.c[idx])
+        }
+        let s = pool.a[idx]
+        let c = pool.b[idx]
+        for i in 0u32..c {
+            let arg = list_item(pool, s, i)
+            if arg == ast.INVALID_NODE {
+                continue
+            }
+            let ae = pool.a[usize.from(arg)]
+            let af = pool.flags[usize.from(arg)]
+            let clid = direct_candidate_local(az, pool, sr, ae)
+            if (clid != 0u32) and is_allowlisted_call_arg(az, sr, nid, i, af, clid) {
+                continue
+            }
+            walk_normal(inout az, pool, sr, ae)
+        }
+        return
+    }
+    if (k == ast.NODE_DEFER_STMT) or (k == ast.NODE_ERRDEFER_STMT) or (k == ast.NODE_RETURN_STMT) or
+        (k == ast.NODE_BREAK_STMT) or (k == ast.NODE_EXPR_STMT) or (k == ast.NODE_TRUST_EXPR) or
+        (k == ast.NODE_LOOP_EXPR) or (k == ast.NODE_SCOPE_STMT) or (k == ast.NODE_UNARY_EXPR) or
+        (k == ast.NODE_MOVE_EXPR) or (k == ast.NODE_FAIL_EXPR) or (k == ast.NODE_TRY_EXPR) or
+        (k == ast.NODE_FIELD_EXPR) or (k == ast.NODE_TUPLE_INDEX_EXPR) {
+        walk_normal(inout az, pool, sr, pool.a[idx])
+        return
+    }
+    if (k == ast.NODE_RANGE_EXPR) or (k == ast.NODE_COALESCE_EXPR) or (k == ast.NODE_CATCH_EXPR) {
+        walk_normal(inout az, pool, sr, pool.a[idx])
+        walk_normal(inout az, pool, sr, pool.b[idx])
+        return
+    }
+    if k == ast.NODE_WITH_STMT {
+        let s = pool.a[idx]
+        let c = pool.b[idx]
+        for i in 0u32..c {
+            let bind = list_item(pool, s, i)
+            if bind != ast.INVALID_NODE {
+                walk_normal(inout az, pool, sr, pool.a[usize.from(bind)])
+            }
+        }
+        walk_normal(inout az, pool, sr, pool.c[idx])
+        return
+    }
+    if (k == ast.NODE_WEAK_STMT) or (k == ast.NODE_IF_EXPR) {
+        walk_normal(inout az, pool, sr, pool.a[idx])
+        walk_normal(inout az, pool, sr, pool.b[idx])
+        walk_normal(inout az, pool, sr, pool.c[idx])
+        return
+    }
+    if k == ast.NODE_FOR_STMT {
+        walk_normal(inout az, pool, sr, pool.b[idx])
+        walk_normal(inout az, pool, sr, pool.c[idx])
+        return
+    }
+    if k == ast.NODE_MATCH_EXPR {
+        walk_normal(inout az, pool, sr, pool.c[idx])
+        let s = pool.a[idx]
+        let c = pool.b[idx]
+        for i in 0u32..c {
+            let arm = list_item(pool, s, i)
+            if arm != ast.INVALID_NODE {
+                let ai = usize.from(arm)
+                walk_normal(inout az, pool, sr, pool.b[ai])
+                walk_normal(inout az, pool, sr, pool.c[ai])
+            }
+        }
+        return
+    }
+    if (k == ast.NODE_TUPLE_EXPR) or (k == ast.NODE_ARRAY_EXPR) {
+        let s = pool.a[idx]
+        let c = pool.b[idx]
+        for i in 0u32..c {
+            walk_normal(inout az, pool, sr, list_item(pool, s, i))
+        }
+        return
+    }
+    if k == ast.NODE_STRUCT_LIT_EXPR {
+        let s = pool.a[idx]
+        let c = pool.b[idx]
+        for i in 0u32..c {
+            let fi = list_item(pool, s, i)
+            if fi != ast.INVALID_NODE {
+                walk_normal(inout az, pool, sr, pool.a[usize.from(fi)])
+            }
+        }
+        return
+    }
+    if k == ast.NODE_LAMBDA_EXPR {
+        walk_escape_all(inout az, pool, sr, pool.extra[idx])
+        return
+    }
+    if (k == ast.NODE_CONTINUE_STMT) or (k == ast.NODE_LITERAL_EXPR) or (k == ast.NODE_DOT_VARIANT_EXPR) or
+        (k == ast.NODE_GENERIC_APPLY_EXPR) {
+        return
+    }
+    // Unknown AST nodes disqualify all candidates.
+    escape_all_candidates(inout az)
+}
+
+pub fn analyze_function(
+    in pool: ast.AstPool,
+    in sr: sema.SemaResult,
+    body: u32,
+    self_fn_idx: usize,
+    check_recursion: bool,
+) -> EscapeResult needs Alloc {
+    var out = empty_result()
+    let local_n = Vec.len(sr.locals)
+    if (body == ast.INVALID_NODE) or (local_n == 0usize) {
+        return out
+    }
+    var states = Vec.[u8].with_capacity(local_n)
+    Vec.resize(inout states, local_n, STATE_NONE)
+    var az = Analyzer.{
+        self_fn_idx: self_fn_idx,
+        check_recursion: check_recursion,
+        direct_recursive: false,
+        states: move states,
+        cand_order: Vec.[u32].new(),
+        cand_infos: Vec.[PromotedLocal].new(),
+    }
+    collect_candidates(inout az, pool, sr, body)
+    if az.direct_recursive or (Vec.len(az.cand_order) == 0usize) {
+        return out
+    }
+    walk_normal(inout az, pool, sr, body)
+    var used_bytes: u64 = 0u64
+    let n = Vec.len(az.cand_infos)
+    for i in 0usize..n {
+        let info = az.cand_infos[i]
+        let li = usize.from(info.local_id)
+        if (li < Vec.len(az.states)) and (az.states[li] == STATE_CANDIDATE) and
+            ((used_bytes + STACK_PROMO_BUF_BYTES) <= STACK_PROMO_FN_BUDGET_BYTES) {
+            Vec.push(inout out.promoted, info)
+            used_bytes = used_bytes + STACK_PROMO_BUF_BYTES
+        }
+    }
+    out
+}
+
+fn has_promoted_named(in res: EscapeResult, in sr: sema.SemaResult, in strings: intern.StringInterner, name: Str) -> bool {
+    let n = Vec.len(res.promoted)
+    for i in 0usize..n {
+        let li = usize.from(res.promoted[i].local_id)
+        if (li < Vec.len(sr.locals)) and (intern.get(strings, sr.locals[li].name) == name) {
+            return true
+        }
+    }
+    false
+}
+
+fn find_fn_idx_by_name(in sr: sema.SemaResult, in strings: intern.StringInterner, name: Str) -> usize {
+    for fi in 0usize..Vec.len(sr.fns) {
+        if intern.get(strings, sr.fns[fi].name) == name {
+            return fi
+        }
+    }
+    Vec.len(sr.fns)
+}
+
+test "escape analysis promotes non-escaping containers and rejects escaping uses" {
+    var sm = source.new()
+    var strings = intern.new()
+    var pool = ast.new()
+    var diags = diag.new()
+    var src = String.new()
+    String.push_str(inout src, "module esc_test\n")
+    String.push_str(inout src, "struct Holder { v: Vec[i64], }\n")
+    String.push_str(inout src, "struct Big { a: [u64; 12], }\n")
+    String.push_str(inout src, "fn peek_vec(in v: Vec[i64]) -> usize { Vec.len(v) }\n")
+    String.push_str(inout src, "fn eat_vec(v: Vec[i64]) -> usize { Vec.len(v) }\n")
+    String.push_str(inout src, "fn mut_vec(inout v: Vec[i64]) needs Alloc { Vec.push(inout v, 1) }\n")
+    String.push_str(inout src, "fn safe_ops() -> i64 needs Alloc {\n")
+    String.push_str(inout src, "    var v = Vec.[i64].new()\n")
+    String.push_str(inout src, "    Vec.push(inout v, 10)\n")
+    String.push_str(inout src, "    Vec.push(inout v, 20)\n")
+    String.push_str(inout src, "    v[0usize] = 30\n")
+    String.push_str(inout src, "    let n = peek_vec(in v)\n")
+    String.push_str(inout src, "    var s = String.from_str(\"hi\")\n")
+    String.push_str(inout src, "    String.push_str(inout s, \"!\")\n")
+    String.push_str(inout src, "    let eq = s == s\n")
+    String.push_str(inout src, "    let slen = String.len(s)\n")
+    String.push_str(inout src, "    let sv = Vec.as_slice(v)\n")
+    String.push_str(inout src, "    i64.trunc(n + slen + Slice.len(sv)) + v[0usize] + if eq { 1 } else { 0 }\n")
+    String.push_str(inout src, "}\n")
+    String.push_str(inout src, "fn escape_return() -> Vec[i64] needs Alloc {\n")
+    String.push_str(inout src, "    var ret_v = Vec.[i64].new()\n")
+    String.push_str(inout src, "    Vec.push(inout ret_v, 7)\n")
+    String.push_str(inout src, "    ret_v\n")
+    String.push_str(inout src, "}\n")
+    String.push_str(inout src, "fn escape_modes() -> usize needs Alloc {\n")
+    String.push_str(inout src, "    var moved_v = Vec.[i64].new()\n")
+    String.push_str(inout src, "    let n0 = eat_vec(move moved_v)\n")
+    String.push_str(inout src, "    var inout_v = Vec.[i64].new()\n")
+    String.push_str(inout src, "    mut_vec(inout inout_v)\n")
+    String.push_str(inout src, "    var reass_v = Vec.[i64].new()\n")
+    String.push_str(inout src, "    reass_v = Vec.[i64].new()\n")
+    String.push_str(inout src, "    var struct_v = Vec.[i64].new()\n")
+    String.push_str(inout src, "    let h = Holder.{ v: move struct_v }\n")
+    String.push_str(inout src, "    var cap_v = Vec.[i64].new()\n")
+    String.push_str(inout src, "    let f: fn() -> usize = || -> usize { Vec.len(cap_v) }\n")
+    String.push_str(inout src, "    var big_v = Vec.[Big].new()\n")
+    String.push_str(inout src, "    var mut_slice_v = Vec.[i64].new()\n")
+    String.push_str(inout src, "    let _ = Vec.as_mut_slice(inout mut_slice_v)\n")
+    String.push_str(inout src, "    n0 + Vec.len(inout_v) + Vec.len(reass_v) + Vec.len(h.v) + f() + Vec.len(big_v) + Vec.len(mut_slice_v)\n")
+    String.push_str(inout src, "}\n")
+    String.push_str(inout src, "fn budget_cap() -> usize needs Alloc {\n")
+    String.push_str(inout src, "    var v1 = Vec.[u8].new()\n")
+    String.push_str(inout src, "    var v2 = Vec.[u8].new()\n")
+    String.push_str(inout src, "    var v3 = Vec.[u8].new()\n")
+    String.push_str(inout src, "    var v4 = Vec.[u8].new()\n")
+    String.push_str(inout src, "    var v5 = Vec.[u8].new()\n")
+    String.push_str(inout src, "    Vec.push(inout v1, 1u8)\n")
+    String.push_str(inout src, "    Vec.push(inout v2, 2u8)\n")
+    String.push_str(inout src, "    Vec.push(inout v3, 3u8)\n")
+    String.push_str(inout src, "    Vec.push(inout v4, 4u8)\n")
+    String.push_str(inout src, "    Vec.push(inout v5, 5u8)\n")
+    String.push_str(inout src, "    Vec.len(v1) + Vec.len(v2) + Vec.len(v3) + Vec.len(v4) + Vec.len(v5)\n")
+    String.push_str(inout src, "}\n")
+    String.push_str(inout src, "fn rec_fn(k: i32) -> usize needs Alloc {\n")
+    String.push_str(inout src, "    var rv = Vec.[i64].new()\n")
+    String.push_str(inout src, "    Vec.push(inout rv, i64.from(k))\n")
+    String.push_str(inout src, "    if k > 0 { Vec.len(rv) + rec_fn(k - 1) } else { Vec.len(rv) }\n")
+    String.push_str(inout src, "}\n")
+    let prog = modules.program_from_single_source("esc_test.stria", String.as_str(src), true, inout sm, inout strings, inout pool, inout diags)
+    let sr = sema.check_program(inout pool, prog, inout strings, inout diags)
+    assert(!diag.has_errors(diags))
+
+    let safe_fi = find_fn_idx_by_name(sr, strings, "safe_ops")
+    assert(safe_fi < Vec.len(sr.fns))
+    let safe_res = analyze_function(pool, sr, pool.extra[usize.from(sr.fns[safe_fi].decl_node)], safe_fi, true)
+    assert(has_promoted_named(safe_res, sr, strings, "v"))
+    assert(has_promoted_named(safe_res, sr, strings, "s"))
+    assert(Vec.len(safe_res.promoted) == 2usize)
+
+    let ret_fi = find_fn_idx_by_name(sr, strings, "escape_return")
+    let ret_res = analyze_function(pool, sr, pool.extra[usize.from(sr.fns[ret_fi].decl_node)], ret_fi, true)
+    assert(Vec.len(ret_res.promoted) == 0usize)
+
+    let esc_fi = find_fn_idx_by_name(sr, strings, "escape_modes")
+    let esc_res = analyze_function(pool, sr, pool.extra[usize.from(sr.fns[esc_fi].decl_node)], esc_fi, true)
+    assert(!has_promoted_named(esc_res, sr, strings, "moved_v"))
+    assert(!has_promoted_named(esc_res, sr, strings, "inout_v"))
+    assert(!has_promoted_named(esc_res, sr, strings, "reass_v"))
+    assert(!has_promoted_named(esc_res, sr, strings, "struct_v"))
+    assert(!has_promoted_named(esc_res, sr, strings, "cap_v"))
+    assert(!has_promoted_named(esc_res, sr, strings, "big_v"))
+    assert(!has_promoted_named(esc_res, sr, strings, "mut_slice_v"))
+    assert(Vec.len(esc_res.promoted) == 0usize)
+
+    let bud_fi = find_fn_idx_by_name(sr, strings, "budget_cap")
+    let bud_res = analyze_function(pool, sr, pool.extra[usize.from(sr.fns[bud_fi].decl_node)], bud_fi, true)
+    assert(Vec.len(bud_res.promoted) == 4usize)
+    assert(has_promoted_named(bud_res, sr, strings, "v1"))
+    assert(has_promoted_named(bud_res, sr, strings, "v4"))
+    assert(!has_promoted_named(bud_res, sr, strings, "v5"))
+
+    let rec_fi = find_fn_idx_by_name(sr, strings, "rec_fn")
+    let rec_res = analyze_function(pool, sr, pool.extra[usize.from(sr.fns[rec_fi].decl_node)], rec_fi, true)
+    assert(Vec.len(rec_res.promoted) == 0usize)
+}
