@@ -231,6 +231,11 @@ struct NativeEmitter {
     gvn: rvsdg_native.GvnState,
     has_closures: bool,
     local_captured: Vec[u8],
+    local_known_lambda: Vec[u32],
+    hot_slot_lids: Vec[u32],
+    hot_slot_sizes: Vec[u64],
+    hot_slot_aligns: Vec[u64],
+    param_unused: Vec[u8],
     failed: bool,
 }
 
@@ -814,6 +819,11 @@ fn alloc_slot(inout em: NativeEmitter, size: u64, al: u64) -> i32 {
     0 - i32.trunc(next)
 }
 
+// Aligns hot loop headers to a 32-byte runtime VMA boundary using the 3-segment ELF .text offset.
+fn emit_align_loop(inout em: NativeEmitter) needs Alloc {
+    x86_64.emit_align_nop_at(inout em.cb, elf64.TEXT_FILE_OFF_3SEG & 31u32, 32u32, 0u32)
+}
+
 // Copies n bytes from [src_reg] to [dst_reg]. Preserves nothing in RAX/RCX/RDX/RSI/RDI/R8..R11.
 fn emit_copy_bytes(inout em: NativeEmitter, dst_reg: u8, src_reg: u8, n: u64) needs Alloc {
     let rt = em.rt
@@ -1077,6 +1087,13 @@ fn emit_move_and_normalize_reg(inout em: NativeEmitter, in pool: types.TypePool,
 
 // Normalizes a scalar GP register in RAX to the exact width and signedness of ty.
 fn emit_normalize_int_rax(inout em: NativeEmitter, in pool: types.TypePool, ty: u32) needs Alloc {
+    emit_normalize_int_reg(inout em, pool, ty, x86_64.RAX)
+}
+
+// Normalizes RAX after a 32-bit operation that already zero-extended EAX into RAX.
+fn emit_normalize_int_rax_from32(inout em: NativeEmitter, in pool: types.TypePool, ty: u32) needs Alloc {
+    let k = types.kind_of(pool, unwrap_distinct(pool, ty))
+    if (k == types.TK_U32) or (k == types.TK_ENUM) { return }
     emit_normalize_int_reg(inout em, pool, ty, x86_64.RAX)
 }
 
@@ -2521,6 +2538,7 @@ struct RegScan {
     uses_scratch: bool,
     has_closures: bool,
     local_captured: Vec[u8],
+    for_inout_local: Vec[u8],
 }
 
 fn scan_is_call_inlined(in rs: RegScan, in inline_cands: Vec[u8], call_node: u32, callee_fi: usize, cur_fn: usize) -> bool {
@@ -3404,6 +3422,9 @@ fn scan_expr_regalloc(inout rs: RegScan, in pool: ast.AstPool, in sr: sema.SemaR
                     let col_idx = usize.from(col_ref.col_index)
                     let cty = sr.types.tables[tp].cols[col_idx].ty
                     let by_ptr = col_ref.is_inout or types.is_param_passed_by_ptr(sr.types, cty, param.mode)
+                    if by_ptr and (usize.from(param.local_id) < Vec.len(rs.for_inout_local)) {
+                        rs.for_inout_local[usize.from(param.local_id)] = 1u8
+                    }
                     scan_touch_local(inout rs, sr, param.local_id, by_ptr)
                     if (!by_ptr) and is_aggregate(sr.types, cty) and (type_size(sr.types, cty) > 32u64) {
                         scan_record_call(inout rs)
@@ -3833,6 +3854,9 @@ fn scan_stmt_regalloc(inout rs: RegScan, in pool: ast.AstPool, in sr: sema.SemaR
         rs.loop_depth = rs.loop_depth + 1u32
         if (!is_range) and (pat != ast.INVALID_NODE) and (node_tk(sr, pat) == sema.TGT_LOCAL) {
             let plid = node_tgt(sr, pat)
+            if is_inout and (usize.from(plid) < Vec.len(rs.for_inout_local)) {
+                rs.for_inout_local[usize.from(plid)] = 1u8
+            }
             scan_touch_local(inout rs, sr, plid, is_inout)
             let pty = unwrap_distinct(sr.types, sr.locals[usize.from(plid)].ty)
             if (!is_inout) and (!is_scalar_gp(sr.types, pty)) and (!is_scalar_float(sr.types, pty)) and (!is_simd_128(sr.types, pty)) {
@@ -4131,6 +4155,10 @@ fn analyze_function_regalloc(
     Vec.resize(inout rs_const_val, local_count, 0u64)
     var rs_local_captured = Vec.[u8].with_capacity(local_count)
     Vec.resize(inout rs_local_captured, local_count, 0u8)
+    var rs_for_inout_local = Vec.[u8].with_capacity(local_count)
+    Vec.resize(inout rs_for_inout_local, local_count, 0u8)
+    var param_by_ptr = Vec.[u8].with_capacity(local_count)
+    Vec.resize(inout param_by_ptr, local_count, 0u8)
     var rs_inline_nodes = Vec.[u32].with_capacity(Vec.len(em.cur_inline_plan.approved_call_nodes))
     Vec.extend_from_slice(inout rs_inline_nodes, Vec.as_slice(em.cur_inline_plan.approved_call_nodes))
 
@@ -4198,6 +4226,7 @@ fn analyze_function_regalloc(
         uses_scratch: uses_scratch,
         has_closures: false,
         local_captured: move rs_local_captured,
+        for_inout_local: move rs_for_inout_local,
     }
 
     // Touch function parameters at position 0, then advance pos so loop close extends them.
@@ -4208,6 +4237,9 @@ fn analyze_function_regalloc(
             rs.has_closures = true
         }
         let by_ptr = types.is_param_passed_by_ptr(sr.types, pty, param.mode)
+        if by_ptr and (usize.from(param.local_id) < local_count) {
+            param_by_ptr[usize.from(param.local_id)] = 1u8
+        }
         scan_touch_local(inout rs, sr, param.local_id, by_ptr)
     }
     rs.pos = 1u32
@@ -4503,6 +4535,170 @@ fn analyze_function_regalloc(
                 let assigned = xmm_pool[chosen_ri]
                 em.local_xmm_reg[cli] = assigned
                 xmm_intervals[ii].reg = assigned
+            }
+        }
+    }
+
+    // 3. Identify unused non-drop parameters so the prologue skips dead stack slots and stores.
+    Vec.clear(inout em.param_unused)
+    Vec.resize(inout em.param_unused, pcount, 0u8)
+    if !sr.fns[fidx].is_tailcall {
+        for pi in 0usize..pcount {
+            let param = sr.fns[fidx].params[pi]
+            let li = usize.from(param.local_id)
+            let pty = unwrap_distinct(sr.types, param.ty)
+            let by_ptr = types.is_param_passed_by_ptr(sr.types, pty, param.mode)
+            if (!by_ptr) and (!types.needs_drop(sr.types, pty)) and (li < local_count) and
+                (rs.touch_count[li] <= 1u32) and (rs.addr_taken[li] == 0u8) and (rs.local_captured[li] == 0u8) and
+                (em.local_reg[li] == REG_NONE) and (em.local_xmm_reg[li] == REG_NONE) and
+                (em.sroa_kind[li] == rvsdg_native.SROA_NONE) {
+                em.param_unused[pi] = 1u8
+            }
+        }
+    }
+
+    // 4. Compute hot-first stack-frame pre-packing order for spilled small locals and SROA virtuals
+    //    so loop-hot spills stay within [-0x80, -1] (disp8) without alignment padding waste.
+    Vec.clear(inout em.hot_slot_lids)
+    Vec.clear(inout em.hot_slot_sizes)
+    Vec.clear(inout em.hot_slot_aligns)
+    var cand_lid = Vec.[u32].new()
+    var cand_weight = Vec.[u32].new()
+    var cand_touch = Vec.[u32].new()
+    var cand_hot = Vec.[u8].new()
+    var cand_sz = Vec.[u64].new()
+    var cand_al = Vec.[u64].new()
+    let sroa_limit = local_count + usize.from(sroa.total_virtuals)
+    for si in 0usize..seen_n {
+        let lid = rs.seen_locals[si]
+        let li = usize.from(lid)
+        if (lid == 0u32) or (li >= sroa_limit) { continue }
+        if (em.local_reg[li] != REG_NONE) or (em.local_xmm_reg[li] != REG_NONE) { continue }
+        if rs.touch_count[li] < 2u32 { continue }
+        var sz: u64 = 8u64
+        var al: u64 = 8u64
+        if li < local_count {
+            if (em.local_const_valid[li] != 0u8) or (em.sroa_kind[li] != rvsdg_native.SROA_NONE) { continue }
+            if (li < Vec.len(em.len_alias_virtual)) and (em.len_alias_virtual[li] != 0u32) { continue }
+            if rs.for_inout_local[li] != 0u8 { continue }
+            let pty = unwrap_distinct(sr.types, sr.locals[li].ty)
+            if is_unit_or_never(sr.types, pty) { continue }
+            if param_by_ptr[li] != 0u8 {
+                sz = 8u64
+                al = 8u64
+            } else {
+                sz = type_size(sr.types, pty)
+                al = type_align(sr.types, pty)
+                if (sz == 0u64) or (sz > 16u64) { continue }
+            }
+        }
+        let is_loop_hot: u8 = if rs.weight[li] > rs.touch_count[li] { 1u8 } else { 0u8 }
+        Vec.push(inout cand_lid, lid)
+        Vec.push(inout cand_weight, rs.weight[li])
+        Vec.push(inout cand_touch, rs.touch_count[li])
+        Vec.push(inout cand_hot, is_loop_hot)
+        Vec.push(inout cand_sz, sz)
+        Vec.push(inout cand_al, al)
+    }
+
+    let cn = Vec.len(cand_lid)
+    if cn > 0usize {
+        // Insertion sort candidates: loop-hot first, then weight desc, touch desc, size asc, lid asc.
+        for i in 1usize..cn {
+            let klid = cand_lid[i]
+            let kw = cand_weight[i]
+            let kt = cand_touch[i]
+            let kh = cand_hot[i]
+            let ksz = cand_sz[i]
+            let kal = cand_al[i]
+            var j = i
+            loop {
+                if j == 0usize { break }
+                let pm = j - 1usize
+                var before = false
+                if kh != cand_hot[pm] {
+                    before = kh > cand_hot[pm]
+                } else if kw != cand_weight[pm] {
+                    before = kw > cand_weight[pm]
+                } else if kt != cand_touch[pm] {
+                    before = kt > cand_touch[pm]
+                } else if ksz != cand_sz[pm] {
+                    before = ksz < cand_sz[pm]
+                } else {
+                    before = klid < cand_lid[pm]
+                }
+                if !before { break }
+                cand_lid[j] = cand_lid[pm]
+                cand_weight[j] = cand_weight[pm]
+                cand_touch[j] = cand_touch[pm]
+                cand_hot[j] = cand_hot[pm]
+                cand_sz[j] = cand_sz[pm]
+                cand_al[j] = cand_al[pm]
+                j = pm
+            }
+            cand_lid[j] = klid
+            cand_weight[j] = kw
+            cand_touch[j] = kt
+            cand_hot[j] = kh
+            cand_sz[j] = ksz
+            cand_al[j] = kal
+        }
+
+        // Select the hottest prefix that fits in the disp8 frame budget and group by alignment to avoid padding.
+        let base_bytes = u32.trunc(Vec.len(em.cur_used_regs) * 8usize)
+        let disp8_budget: u32 = if base_bytes < 128u32 { 128u32 - base_bytes } else { 0u32 }
+        var fit_bytes: u32 = 0u32
+        var fit_n: usize = 0usize
+        for i in 0usize..cn {
+            let s32 = u32.trunc(cand_sz[i])
+            if (fit_bytes + s32) <= disp8_budget {
+                fit_bytes = fit_bytes + s32
+                fit_n = i + 1usize
+            } else {
+                break
+            }
+        }
+        var emitted_mask = Vec.[u8].with_capacity(cn)
+        Vec.resize(inout emitted_mask, cn, 0u8)
+
+        // If callee-saved count is odd (base_bytes % 16 == 8) and a 16-byte hot slot exists, emit one 8-byte slot first.
+        var has_16_hot = false
+        for i in 0usize..fit_n {
+            if cand_al[i] >= 16u64 {
+                has_16_hot = true
+                break
+            }
+        }
+        if has_16_hot and ((base_bytes & 15u32) == 8u32) {
+            for i in 0usize..fit_n {
+                if (emitted_mask[i] == 0u8) and (cand_al[i] == 8u64) and (cand_sz[i] == 8u64) {
+                    emitted_mask[i] = 1u8
+                    Vec.push(inout em.hot_slot_lids, cand_lid[i])
+                    Vec.push(inout em.hot_slot_sizes, cand_sz[i])
+                    Vec.push(inout em.hot_slot_aligns, cand_al[i])
+                    break
+                }
+            }
+        }
+        // Emit hot disp8 prefix in descending alignment order (16, 8, 4, 2, 1) for zero padding waste.
+        var al_tiers: [u64; 5] = [16u64, 8u64, 4u64, 2u64, 1u64]
+        for ti in 0usize..5usize {
+            let target_al = al_tiers[ti]
+            for i in 0usize..fit_n {
+                if (emitted_mask[i] == 0u8) and (cand_al[i] == target_al) {
+                    emitted_mask[i] = 1u8
+                    Vec.push(inout em.hot_slot_lids, cand_lid[i])
+                    Vec.push(inout em.hot_slot_sizes, cand_sz[i])
+                    Vec.push(inout em.hot_slot_aligns, cand_al[i])
+                }
+            }
+        }
+        for i in 0usize..fit_n {
+            if emitted_mask[i] == 0u8 {
+                emitted_mask[i] = 1u8
+                Vec.push(inout em.hot_slot_lids, cand_lid[i])
+                Vec.push(inout em.hot_slot_sizes, cand_sz[i])
+                Vec.push(inout em.hot_slot_aligns, cand_al[i])
             }
         }
     }
@@ -6809,9 +7005,17 @@ fn emit_index_addr(
         match idx_const {
             .Some(cv) => {
                 if !proven {
-                    x86_64.mov_ri64(inout em.cb, x86_64.RAX, cv)
-                    x86_64.cmp_rr64(inout em.cb, x86_64.RAX, x86_64.RDX)
-                    emit_jcc_cold_oob(inout em, x86_64.CC_AE)
+                    if cv == 0u64 {
+                        x86_64.test_rr64(inout em.cb, x86_64.RDX, x86_64.RDX)
+                        emit_jcc_cold_oob(inout em, x86_64.CC_E)
+                    } else if cv <= 0x7FFFFFFFu64 {
+                        x86_64.cmp_ri64(inout em.cb, x86_64.RDX, i32.trunc(cv))
+                        emit_jcc_cold_oob(inout em, x86_64.CC_BE)
+                    } else {
+                        x86_64.mov_ri64_fast(inout em.cb, x86_64.RAX, cv)
+                        x86_64.cmp_rr64(inout em.cb, x86_64.RAX, x86_64.RDX)
+                        emit_jcc_cold_oob(inout em, x86_64.CC_AE)
+                    }
                 }
                 let byte_off = cv *% esz
                 if byte_off == 0u64 {
@@ -7700,6 +7904,348 @@ fn is_rcx_free_after_def(
     true
 }
 
+// Extracts a register-backed term `r`, `r *% k` (k in 2,3,4,5,8,9), or `r << 1..3`.
+fn extract_lea_reg_term(
+    in em: NativeEmitter,
+    in pool: ast.AstPool,
+    in sr: sema.SemaResult,
+    in strings: intern.StringInterner,
+    id: u32,
+) -> (bool, u8, u8) {
+    if id == ast.INVALID_NODE { return (false, REG_NONE, 0u8) }
+    let r = local_reg_of(em, pool, sr, id)
+    if (r != REG_NONE) and (r != x86_64.RSP) {
+        return (true, r, 1u8)
+    }
+    let idx = usize.from(id)
+    if pool.kinds[idx] != ast.NODE_BINARY_EXPR {
+        return (false, REG_NONE, 0u8)
+    }
+    let op = u8.trunc(pool.c[idx])
+    let a = pool.a[idx]
+    let b = pool.b[idx]
+    if op == token.TOK_STAR_PERCENT {
+        match try_eval_const_gp_em(em, pool, sr, strings, b) {
+            .Some(cv) => {
+                if (cv == 2u64) or (cv == 3u64) or (cv == 4u64) or (cv == 5u64) or (cv == 8u64) or (cv == 9u64) {
+                    let ra = local_reg_of(em, pool, sr, a)
+                    if (ra != REG_NONE) and (ra != x86_64.RSP) {
+                        return (true, ra, u8.trunc(cv))
+                    }
+                }
+            }
+            .None => {}
+        }
+        match try_eval_const_gp_em(em, pool, sr, strings, a) {
+            .Some(cv) => {
+                if (cv == 2u64) or (cv == 3u64) or (cv == 4u64) or (cv == 5u64) or (cv == 8u64) or (cv == 9u64) {
+                    let rb = local_reg_of(em, pool, sr, b)
+                    if (rb != REG_NONE) and (rb != x86_64.RSP) {
+                        return (true, rb, u8.trunc(cv))
+                    }
+                }
+            }
+            .None => {}
+        }
+        return (false, REG_NONE, 0u8)
+    }
+    if op == token.TOK_SHL {
+        match try_eval_const_gp_em(em, pool, sr, strings, b) {
+            .Some(cv) => {
+                let sh = cv & 63u64
+                if (sh >= 1u64) and (sh <= 3u64) {
+                    let ra = local_reg_of(em, pool, sr, a)
+                    if (ra != REG_NONE) and (ra != x86_64.RSP) {
+                        return (true, ra, u8.trunc(1u64 << sh))
+                    }
+                }
+            }
+            .None => {}
+        }
+    }
+    (false, REG_NONE, 0u8)
+}
+
+fn emit_lea_mult_disp(inout cb: x86_64.CodeBuf, dst: u8, rx: u8, mult: u8, disp: i32) needs Alloc {
+    if mult == 1u8 {
+        if disp == 0 {
+            x86_64.mov_rr64(inout cb, dst, rx)
+        } else {
+            x86_64.lea_rm64(inout cb, dst, rx, disp)
+        }
+    } else if mult == 2u8 {
+        x86_64.lea_rm64_sib(inout cb, dst, rx, rx, 1u8, disp)
+    } else if mult == 3u8 {
+        x86_64.lea_rm64_sib(inout cb, dst, rx, rx, 2u8, disp)
+    } else if mult == 5u8 {
+        x86_64.lea_rm64_sib(inout cb, dst, rx, rx, 4u8, disp)
+    } else if mult == 9u8 {
+        x86_64.lea_rm64_sib(inout cb, dst, rx, rx, 8u8, disp)
+    } else {
+        // mult == 4 or 8: [rx * mult + disp32]
+        x86_64.lea_rm64_scaled_disp(inout cb, dst, rx, mult, disp)
+    }
+}
+
+fn is_sib_scale_u8(m: u8) -> bool {
+    (m == 1u8) or (m == 2u8) or (m == 4u8) or (m == 8u8)
+}
+
+// Extracts (matched, reg, scale, disp) for `x +% c`, `x -% c`, or `c +% x` where x is a register term.
+fn extract_lea_reg_plus_disp(
+    in em: NativeEmitter,
+    in pool: ast.AstPool,
+    in sr: sema.SemaResult,
+    in strings: intern.StringInterner,
+    id: u32,
+) -> (bool, u8, u8, i32) {
+    if id == ast.INVALID_NODE { return (false, REG_NONE, 0u8, 0) }
+    let idx = usize.from(id)
+    if pool.kinds[idx] != ast.NODE_BINARY_EXPR { return (false, REG_NONE, 0u8, 0) }
+    let op = u8.trunc(pool.c[idx])
+    if (op != token.TOK_PLUS_PERCENT) and (op != token.TOK_MINUS_PERCENT) {
+        return (false, REG_NONE, 0u8, 0)
+    }
+    let a = pool.a[idx]
+    let b = pool.b[idx]
+    match try_eval_const_gp_em(em, pool, sr, strings, b) {
+        .Some(cv) => {
+            match try_const_alu_i32(cv) {
+                .Some(im) => {
+                    if (op == token.TOK_PLUS_PERCENT) or (im != -2147483648) {
+                        let disp = if op == token.TOK_PLUS_PERCENT { im } else { 0 - im }
+                        let (ok, rx, m) = extract_lea_reg_term(em, pool, sr, strings, a)
+                        if ok and is_sib_scale_u8(m) {
+                            return (true, rx, m, disp)
+                        }
+                    }
+                }
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+    if op == token.TOK_PLUS_PERCENT {
+        match try_eval_const_gp_em(em, pool, sr, strings, a) {
+            .Some(cv) => {
+                match try_const_alu_i32(cv) {
+                    .Some(im) => {
+                        let (ok, rx, m) = extract_lea_reg_term(em, pool, sr, strings, b)
+                        if ok and is_sib_scale_u8(m) {
+                            return (true, rx, m, im)
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            .None => {}
+        }
+    }
+    (false, REG_NONE, 0u8, 0)
+}
+
+// Folds 64-bit wrapping affine expressions (`x * 2/3/4/5/8/9 + c`, `x + y + c`, `y + x * 2/4/8 + c`) into a single LEA.
+// Returns (handled, ok).
+fn try_emit_lea_binary_expr(
+    inout em: NativeEmitter,
+    in pool: ast.AstPool,
+    in sr: sema.SemaResult,
+    in rm: rvsdg.RvsdgModule,
+    in strings: intern.StringInterner,
+    lhs_node: u32,
+    rhs_node: u32,
+    op: u8,
+    inout diags: diag.DiagBag,
+) -> (bool, bool) needs Alloc {
+    if op == token.TOK_STAR_PERCENT {
+        match try_eval_const_gp_em(em, pool, sr, strings, rhs_node) {
+            .Some(cv) => {
+                if (cv == 2u64) or (cv == 3u64) or (cv == 5u64) or (cv == 9u64) {
+                    let rx = local_reg_of(em, pool, sr, lhs_node)
+                    if (rx != REG_NONE) and (rx != x86_64.RSP) {
+                        emit_lea_mult_disp(inout em.cb, x86_64.RAX, rx, u8.trunc(cv), 0)
+                        return (true, true)
+                    }
+                    if cv != 2u64 {
+                        if !emit_expr(inout em, pool, sr, rm, strings, lhs_node, inout diags) { return (true, false) }
+                        emit_lea_mult_disp(inout em.cb, x86_64.RAX, x86_64.RAX, u8.trunc(cv), 0)
+                        return (true, true)
+                    }
+                }
+            }
+            .None => {}
+        }
+        match try_eval_const_gp_em(em, pool, sr, strings, lhs_node) {
+            .Some(cv) => {
+                if (cv == 2u64) or (cv == 3u64) or (cv == 5u64) or (cv == 9u64) {
+                    let rx = local_reg_of(em, pool, sr, rhs_node)
+                    if (rx != REG_NONE) and (rx != x86_64.RSP) {
+                        emit_lea_mult_disp(inout em.cb, x86_64.RAX, rx, u8.trunc(cv), 0)
+                        return (true, true)
+                    }
+                    if cv != 2u64 {
+                        if !emit_expr(inout em, pool, sr, rm, strings, rhs_node, inout diags) { return (true, false) }
+                        emit_lea_mult_disp(inout em.cb, x86_64.RAX, x86_64.RAX, u8.trunc(cv), 0)
+                        return (true, true)
+                    }
+                }
+            }
+            .None => {}
+        }
+        return (false, true)
+    }
+
+    if (op != token.TOK_PLUS_PERCENT) and (op != token.TOK_MINUS_PERCENT) {
+        return (false, true)
+    }
+
+    // 1. Fold `(other) +/-% imm32` or `imm32 +% (other)` into a single LEA.
+    var has_imm = false
+    var disp: i32 = 0
+    var other: u32 = ast.INVALID_NODE
+    match try_eval_const_gp_em(em, pool, sr, strings, rhs_node) {
+        .Some(cv) => {
+            match try_const_alu_i32(cv) {
+                .Some(im) => {
+                    if (op == token.TOK_PLUS_PERCENT) or (im != -2147483648) {
+                        has_imm = true
+                        disp = if op == token.TOK_PLUS_PERCENT { im } else { 0 - im }
+                        other = lhs_node
+                    }
+                }
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+    if (!has_imm) and (op == token.TOK_PLUS_PERCENT) {
+        match try_eval_const_gp_em(em, pool, sr, strings, lhs_node) {
+            .Some(cv) => {
+                match try_const_alu_i32(cv) {
+                    .Some(im) => {
+                        has_imm = true
+                        disp = im
+                        other = rhs_node
+                    }
+                    .None => {}
+                }
+            }
+            .None => {}
+        }
+    }
+    if has_imm and (other != ast.INVALID_NODE) {
+        let (ok_t, rx, mult) = extract_lea_reg_term(em, pool, sr, strings, other)
+        if ok_t {
+            emit_lea_mult_disp(inout em.cb, x86_64.RAX, rx, mult, disp)
+            return (true, true)
+        }
+        let oi = usize.from(other)
+        if pool.kinds[oi] == ast.NODE_BINARY_EXPR {
+            let oop = u8.trunc(pool.c[oi])
+            let oa = pool.a[oi]
+            let ob = pool.b[oi]
+            if oop == token.TOK_STAR_PERCENT {
+                var mul_expr: u32 = ast.INVALID_NODE
+                var mul_k: u8 = 0u8
+                match try_eval_const_gp_em(em, pool, sr, strings, ob) {
+                    .Some(cv) => {
+                        if (cv == 2u64) or (cv == 3u64) or (cv == 4u64) or (cv == 5u64) or (cv == 8u64) or (cv == 9u64) {
+                            mul_expr = oa
+                            mul_k = u8.trunc(cv)
+                        }
+                    }
+                    .None => {}
+                }
+                if mul_k == 0u8 {
+                    match try_eval_const_gp_em(em, pool, sr, strings, oa) {
+                        .Some(cv) => {
+                            if (cv == 2u64) or (cv == 3u64) or (cv == 4u64) or (cv == 5u64) or (cv == 8u64) or (cv == 9u64) {
+                                mul_expr = ob
+                                mul_k = u8.trunc(cv)
+                            }
+                        }
+                        .None => {}
+                    }
+                }
+                if mul_k != 0u8 {
+                    if !emit_expr(inout em, pool, sr, rm, strings, mul_expr, inout diags) { return (true, false) }
+                    emit_lea_mult_disp(inout em.cb, x86_64.RAX, x86_64.RAX, mul_k, disp)
+                    return (true, true)
+                }
+            }
+            if oop == token.TOK_SHL {
+                match try_eval_const_gp_em(em, pool, sr, strings, ob) {
+                    .Some(cv) => {
+                        let sh = cv & 63u64
+                        if (sh >= 1u64) and (sh <= 3u64) {
+                            if !emit_expr(inout em, pool, sr, rm, strings, oa, inout diags) { return (true, false) }
+                            emit_lea_mult_disp(inout em.cb, x86_64.RAX, x86_64.RAX, u8.trunc(1u64 << sh), disp)
+                            return (true, true)
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            if oop == token.TOK_PLUS_PERCENT {
+                let (oka, ra, ma) = extract_lea_reg_term(em, pool, sr, strings, oa)
+                let (okb, rb, mb) = extract_lea_reg_term(em, pool, sr, strings, ob)
+                if oka and okb {
+                    if (ma == 1u8) and is_sib_scale_u8(mb) {
+                        x86_64.lea_rm64_sib(inout em.cb, x86_64.RAX, ra, rb, mb, disp)
+                        return (true, true)
+                    }
+                    if (mb == 1u8) and is_sib_scale_u8(ma) {
+                        x86_64.lea_rm64_sib(inout em.cb, x86_64.RAX, rb, ra, ma, disp)
+                        return (true, true)
+                    }
+                }
+                if okb and (mb == 1u8) and is_pure_gp_no_clobber(pool, sr, oa) {
+                    if !emit_expr(inout em, pool, sr, rm, strings, oa, inout diags) { return (true, false) }
+                    x86_64.lea_rm64_sib(inout em.cb, x86_64.RAX, rb, x86_64.RAX, 1u8, disp)
+                    return (true, true)
+                }
+                if oka and (ma == 1u8) and is_pure_gp_no_clobber(pool, sr, ob) {
+                    if !emit_expr(inout em, pool, sr, rm, strings, ob, inout diags) { return (true, false) }
+                    x86_64.lea_rm64_sib(inout em.cb, x86_64.RAX, ra, x86_64.RAX, 1u8, disp)
+                    return (true, true)
+                }
+            }
+        }
+        return (false, true)
+    }
+
+    // 2. Fold `(x +/-% c) +% y`, `y +% (x +/-% c)`, and `(x *% 2/4/8) +% y` into a single LEA.
+    if op == token.TOK_PLUS_PERCENT {
+        let (okl, rl, ml) = extract_lea_reg_term(em, pool, sr, strings, lhs_node)
+        let (okr, rr, mr) = extract_lea_reg_term(em, pool, sr, strings, rhs_node)
+        if okl and okr {
+            if (ml == 1u8) and is_sib_scale_u8(mr) {
+                x86_64.lea_rm64_sib(inout em.cb, x86_64.RAX, rl, rr, mr, 0)
+                return (true, true)
+            }
+            if (mr == 1u8) and is_sib_scale_u8(ml) {
+                x86_64.lea_rm64_sib(inout em.cb, x86_64.RAX, rr, rl, ml, 0)
+                return (true, true)
+            }
+        }
+        if okr and (mr == 1u8) {
+            let (ok_ld, lreg_d, lm_d, ldisp) = extract_lea_reg_plus_disp(em, pool, sr, strings, lhs_node)
+            if ok_ld {
+                x86_64.lea_rm64_sib(inout em.cb, x86_64.RAX, rr, lreg_d, lm_d, ldisp)
+                return (true, true)
+            }
+        }
+        if okl and (ml == 1u8) {
+            let (ok_rd, rreg_d, rm_d, rdisp) = extract_lea_reg_plus_disp(em, pool, sr, strings, rhs_node)
+            if ok_rd {
+                x86_64.lea_rm64_sib(inout em.cb, x86_64.RAX, rl, rreg_d, rm_d, rdisp)
+                return (true, true)
+            }
+        }
+    }
+    (false, true)
+}
+
 fn emit_binary_expr(
     inout em: NativeEmitter,
     in pool: ast.AstPool,
@@ -7965,6 +8511,14 @@ fn emit_binary_expr(
     let is_cmp = (op == token.TOK_EQ_EQ) or (op == token.TOK_BANG_EQ) or (op == token.TOK_LT) or
         (op == token.TOK_LT_EQ) or (op == token.TOK_GT) or (op == token.TOK_GT_EQ)
 
+    // Fold 64-bit wrapping affine arithmetic into a single LEA instruction.
+    if bits == 64u32 {
+        let (lea_done, lea_ok) = try_emit_lea_binary_expr(inout em, pool, sr, rm, strings, lhs_node, rhs_node, op, inout diags)
+        if lea_done {
+            return lea_ok
+        }
+    }
+
     // Fold immediate ALU, shift, power-of-two mul/div/rem, and algebraic identities without stack spills.
     var rhs_reg = x86_64.RCX
     let needs_rcx = (op == token.TOK_SHL) or (op == token.TOK_SHR) or (op == token.TOK_SLASH) or (op == token.TOK_PERCENT)
@@ -8006,15 +8560,23 @@ fn emit_binary_expr(
             if (op == token.TOK_STAR_PERCENT) and is_power_of_two_gt1_u64(cval_m) {
                 if !emit_expr(inout em, pool, sr, rm, strings, lhs_node, inout diags) { return false }
                 let sh = ctz_u64_native(cval_m)
-                if bits == 64u32 { x86_64.shl_ri64(inout em.cb, x86_64.RAX, sh) } else { x86_64.shl_ri32(inout em.cb, x86_64.RAX, sh) }
-                emit_normalize_int_rax(inout em, sr.types, res_ty)
+                if bits == 64u32 {
+                    x86_64.shl_ri64(inout em.cb, x86_64.RAX, sh)
+                } else {
+                    x86_64.shl_ri32(inout em.cb, x86_64.RAX, sh)
+                    emit_normalize_int_rax_from32(inout em, sr.types, res_ty)
+                }
                 return true
             }
             if (!is_signed) and (op == token.TOK_SLASH) and is_power_of_two_gt1_u64(cval_m) {
                 if !emit_expr(inout em, pool, sr, rm, strings, lhs_node, inout diags) { return false }
                 let sh = ctz_u64_native(cval_m)
-                if bits == 64u32 { x86_64.shr_ri64(inout em.cb, x86_64.RAX, sh) } else { x86_64.shr_ri32(inout em.cb, x86_64.RAX, sh) }
-                emit_normalize_int_rax(inout em, sr.types, res_ty)
+                if bits == 64u32 {
+                    x86_64.shr_ri64(inout em.cb, x86_64.RAX, sh)
+                } else {
+                    x86_64.shr_ri32(inout em.cb, x86_64.RAX, sh)
+                    emit_normalize_int_rax_from32(inout em, sr.types, res_ty)
+                }
                 return true
             }
             if (!is_signed) and (op == token.TOK_PERCENT) and is_power_of_two_gt1_u64(cval_m) {
@@ -8063,8 +8625,10 @@ fn emit_binary_expr(
                     } else {
                         if bits == 64u32 { x86_64.shr_ri64(inout em.cb, x86_64.RAX, sh) } else { x86_64.shr_ri32(inout em.cb, x86_64.RAX, sh) }
                     }
+                    if bits != 64u32 {
+                        emit_normalize_int_rax_from32(inout em, sr.types, res_ty)
+                    }
                 }
-                emit_normalize_int_rax(inout em, sr.types, res_ty)
                 return true
             }
             match try_const_alu_i32(cval) {
@@ -8095,8 +8659,8 @@ fn emit_binary_expr(
                         } else {
                             if op == token.TOK_PLUS_PERCENT { x86_64.add_ri32(inout em.cb, x86_64.RAX, imm32) }
                             else { x86_64.sub_ri32(inout em.cb, x86_64.RAX, imm32) }
+                            emit_normalize_int_rax_from32(inout em, sr.types, res_ty)
                         }
-                        emit_normalize_int_rax(inout em, sr.types, res_ty)
                         return true
                     }
                     if (op == token.TOK_PLUS) or (op == token.TOK_MINUS) {
@@ -8121,7 +8685,7 @@ fn emit_binary_expr(
                         } else if bits == 32u32 {
                             if op == token.TOK_PLUS { x86_64.add_ri32(inout em.cb, x86_64.RAX, imm32) } else { x86_64.sub_ri32(inout em.cb, x86_64.RAX, imm32) }
                             emit_jcc_cold_overflow(inout em, if is_signed { x86_64.CC_O } else { x86_64.CC_B })
-                            emit_normalize_int_rax(inout em, sr.types, res_ty)
+                            emit_normalize_int_rax_from32(inout em, sr.types, res_ty)
                         } else {
                             if op == token.TOK_PLUS { x86_64.add_ri64(inout em.cb, x86_64.RAX, imm32) } else { x86_64.sub_ri64(inout em.cb, x86_64.RAX, imm32) }
                             if is_signed { emit_checked_signed_range(inout em, bits) } else { emit_checked_unsigned_range(inout em, bits) }
@@ -8133,7 +8697,7 @@ fn emit_binary_expr(
             }
             // Load constant RHS values that require RCX (mul, div, rem, sat, or wide imm64) without spilling LHS.
             if !emit_expr(inout em, pool, sr, rm, strings, lhs_node, inout diags) { return false }
-            x86_64.mov_ri64(inout em.cb, x86_64.RCX, cval)
+            x86_64.mov_ri64_fast(inout em.cb, x86_64.RCX, cval)
         }
         .None => {
             let rreg = local_reg_of(em, pool, sr, rhs_node)
@@ -8233,24 +8797,38 @@ fn emit_binary_expr(
         } else {
             if bits == 64u32 { x86_64.shr_cl64(inout em.cb, x86_64.RAX) } else { x86_64.shr_cl32(inout em.cb, x86_64.RAX) }
         }
-        emit_normalize_int_rax(inout em, sr.types, res_ty)
+        if bits != 64u32 {
+            emit_normalize_int_rax_from32(inout em, sr.types, res_ty)
+        }
         return true
     }
 
     // Wrapping arithmetic (+%, -%, *%).
     if op == token.TOK_PLUS_PERCENT {
-        if bits == 64u32 { x86_64.add_rr64(inout em.cb, x86_64.RAX, rhs_reg) } else { x86_64.add_rr32(inout em.cb, x86_64.RAX, rhs_reg) }
-        emit_normalize_int_rax(inout em, sr.types, res_ty)
+        if bits == 64u32 {
+            x86_64.add_rr64(inout em.cb, x86_64.RAX, rhs_reg)
+        } else {
+            x86_64.add_rr32(inout em.cb, x86_64.RAX, rhs_reg)
+            emit_normalize_int_rax_from32(inout em, sr.types, res_ty)
+        }
         return true
     }
     if op == token.TOK_MINUS_PERCENT {
-        if bits == 64u32 { x86_64.sub_rr64(inout em.cb, x86_64.RAX, rhs_reg) } else { x86_64.sub_rr32(inout em.cb, x86_64.RAX, rhs_reg) }
-        emit_normalize_int_rax(inout em, sr.types, res_ty)
+        if bits == 64u32 {
+            x86_64.sub_rr64(inout em.cb, x86_64.RAX, rhs_reg)
+        } else {
+            x86_64.sub_rr32(inout em.cb, x86_64.RAX, rhs_reg)
+            emit_normalize_int_rax_from32(inout em, sr.types, res_ty)
+        }
         return true
     }
     if op == token.TOK_STAR_PERCENT {
-        if bits == 64u32 { x86_64.imul_rr64(inout em.cb, x86_64.RAX, rhs_reg) } else { x86_64.imul_rr32(inout em.cb, x86_64.RAX, rhs_reg) }
-        emit_normalize_int_rax(inout em, sr.types, res_ty)
+        if bits == 64u32 {
+            x86_64.imul_rr64(inout em.cb, x86_64.RAX, rhs_reg)
+        } else {
+            x86_64.imul_rr32(inout em.cb, x86_64.RAX, rhs_reg)
+            emit_normalize_int_rax_from32(inout em, sr.types, res_ty)
+        }
         return true
     }
 
@@ -8271,7 +8849,7 @@ fn emit_binary_expr(
         if op == token.TOK_PLUS_PIPE {
             if bits == 64u32 {
                 x86_64.add_rr64(inout em.cb, x86_64.RAX, rhs_reg)
-                x86_64.mov_ri64_abs(inout em.cb, x86_64.RDX, 0xFFFFFFFFFFFFFFFFu64)
+                x86_64.mov_ri64_preserve_flags(inout em.cb, x86_64.RDX, 0xFFFFFFFFFFFFFFFFu64)
                 x86_64.cmovcc64(inout em.cb, x86_64.CC_B, x86_64.RAX, x86_64.RDX)
             } else if bits == 32u32 {
                 x86_64.add_rr32(inout em.cb, x86_64.RAX, rhs_reg)
@@ -8304,7 +8882,7 @@ fn emit_binary_expr(
         } else if bits == 32u32 {
             if op == token.TOK_PLUS { x86_64.add_rr32(inout em.cb, x86_64.RAX, rhs_reg) } else { x86_64.sub_rr32(inout em.cb, x86_64.RAX, rhs_reg) }
             emit_jcc_cold_overflow(inout em, if is_signed { x86_64.CC_O } else { x86_64.CC_B })
-            emit_normalize_int_rax(inout em, sr.types, res_ty)
+            emit_normalize_int_rax_from32(inout em, sr.types, res_ty)
         } else {
             if op == token.TOK_PLUS { x86_64.add_rr64(inout em.cb, x86_64.RAX, rhs_reg) } else { x86_64.sub_rr64(inout em.cb, x86_64.RAX, rhs_reg) }
             if is_signed { emit_checked_signed_range(inout em, bits) } else { emit_checked_unsigned_range(inout em, bits) }
@@ -8402,9 +8980,8 @@ fn emit_unary_expr(
         (u8.trunc(pool.c[usize.from(inner)]) == token.TOK_INT_LIT) and
         types.is_signed_int(sr.types, ty) {
         let mag = parse_int_lit_u64(intern.get(strings, pool.names[usize.from(inner)]))
-        let neg_u = 0u64 -% mag
-        x86_64.mov_ri64(inout em.cb, x86_64.RAX, neg_u)
-        emit_normalize_int_rax(inout em, sr.types, ty)
+        let neg_u = normalize_const_gp_u64(sr.types, ty, 0u64 -% mag)
+        x86_64.mov_ri64_fast(inout em.cb, x86_64.RAX, neg_u)
         return true
     }
 
@@ -8983,7 +9560,10 @@ fn emit_inlined_call(
 
     var callee_lids = Vec.[u32].with_capacity(pcount + 4usize)
     for pi in 0usize..pcount {
-        Vec.push(inout callee_lids, sr.fns[fidx].params[pi].local_id)
+        let lid = sr.fns[fidx].params[pi].local_id
+        if lid != 0u32 {
+            Vec.push(inout callee_lids, lid)
+        }
     }
     collect_inline_locals_block(pool, sr, callee_body, inout callee_lids)
 
@@ -9019,11 +9599,14 @@ fn emit_inlined_call(
         em.sroa_alias_lid[li] = 0u32
     }
     for pi in 0usize..pcount {
-        let li = usize.from(sr.fns[fidx].params[pi].local_id)
-        em.local_slots[li] = arg_slots[pi]
-        em.local_reg[li] = arg_regs[pi]
-        em.local_is_ptr[li] = arg_is_ptr[pi]
-        em.sroa_alias_lid[li] = arg_alias_lid[pi]
+        let lid = sr.fns[fidx].params[pi].local_id
+        if lid != 0u32 {
+            let li = usize.from(lid)
+            em.local_slots[li] = arg_slots[pi]
+            em.local_reg[li] = arg_regs[pi]
+            em.local_is_ptr[li] = arg_is_ptr[pi]
+            em.sroa_alias_lid[li] = arg_alias_lid[pi]
+        }
     }
 
     // Assign zero-spill GP registers to inline locals (popped from cur_unused_caller_gp, plus RDX/RCX at depth 0).
@@ -9128,6 +9711,401 @@ fn emit_inlined_call(
         if pi_pop == 0usize { break }
         pi_pop = pi_pop - 1usize
         Vec.push(inout em.cur_unused_caller_gp, frame_popped_regs[pi_pop])
+    }
+    ok
+}
+
+fn resolve_known_lambda_id(
+    in em: NativeEmitter,
+    in pool: ast.AstPool,
+    in sr: sema.SemaResult,
+    node: u32,
+) -> u32 {
+    if node == ast.INVALID_NODE { return rvsdg_native.INVALID_LAMBDA_ID }
+    let idx = usize.from(node)
+    let nk = pool.kinds[idx]
+    if nk == ast.NODE_LAMBDA_EXPR {
+        return node_tgt(sr, node)
+    }
+    if (nk == ast.NODE_IDENT_EXPR) and (node_tk(sr, node) == sema.TGT_LOCAL) {
+        let li = usize.from(node_tgt(sr, node))
+        if li < Vec.len(em.local_known_lambda) {
+            return em.local_known_lambda[li]
+        }
+    }
+    rvsdg_native.INVALID_LAMBDA_ID
+}
+
+// Inlines a small, non-capturing leaf lambda directly at a known closure call site.
+fn emit_inlined_leaf_lambda(
+    inout em: NativeEmitter,
+    in pool: ast.AstPool,
+    in sr: sema.SemaResult,
+    in rm: rvsdg.RvsdgModule,
+    in strings: intern.StringInterner,
+    s: u32,
+    lam_id: usize,
+    ret_ty: u32,
+    inout diags: diag.DiagBag,
+) -> bool needs Alloc {
+    let pcount = Vec.len(sr.lambdas[lam_id].params)
+    let body = pool.extra[usize.from(sr.lambdas[lam_id].expr_node)]
+
+    var arg_slots = Vec.[i32].with_capacity(pcount)
+    var arg_regs = Vec.[u8].with_capacity(pcount)
+    var frame_popped_regs = Vec.[u8].new()
+    for pi in 0usize..pcount {
+        let param = sr.lambdas[lam_id].params[pi]
+        let pty = unwrap_distinct(sr.types, param.ty)
+        let ae = pool.a[usize.from(list_item(pool, s, u32.trunc(pi)))]
+        if !emit_expr(inout em, pool, sr, rm, strings, ae, inout diags) { return false }
+        Vec.push(inout arg_regs, REG_NONE)
+        if is_unit_or_never(sr.types, pty) {
+            Vec.push(inout arg_slots, 0)
+        } else if is_scalar_float(sr.types, pty) {
+            let slot = alloc_slot(inout em, 8u64, 8u64)
+            if types.kind_of(sr.types, pty) == types.TK_F32 {
+                x86_64.movss_mx(inout em.cb, x86_64.RBP, slot, x86_64.XMM0)
+            } else {
+                x86_64.movsd_mx(inout em.cb, x86_64.RBP, slot, x86_64.XMM0)
+            }
+            Vec.push(inout arg_slots, slot)
+        } else if is_simd_128(sr.types, pty) {
+            let slot = alloc_slot(inout em, 16u64, 16u64)
+            x86_64.movdqu_mx(inout em.cb, x86_64.RBP, slot, x86_64.XMM0)
+            Vec.push(inout arg_slots, slot)
+        } else {
+            let slot = alloc_slot(inout em, 8u64, 8u64)
+            emit_store_scalar_gp(inout em, sr.types, pty, x86_64.RBP, slot, x86_64.RAX)
+            Vec.push(inout arg_slots, slot)
+        }
+    }
+    for pi in 0usize..pcount {
+        if Vec.len(em.cur_unused_caller_gp) == 0usize { break }
+        let param = sr.lambdas[lam_id].params[pi]
+        let pty = unwrap_distinct(sr.types, param.ty)
+        if (param.local_id != 0u32) and is_scalar_gp(sr.types, pty) and (arg_slots[pi] != 0) {
+            let top_i = Vec.len(em.cur_unused_caller_gp) - 1usize
+            let preg = em.cur_unused_caller_gp[top_i]
+            let _ = Vec.pop(inout em.cur_unused_caller_gp)
+            Vec.push(inout frame_popped_regs, preg)
+            emit_load_scalar_gp(inout em, sr.types, pty, preg, x86_64.RBP, arg_slots[pi])
+            arg_regs[pi] = preg
+        }
+    }
+
+    var lam_lids = Vec.[u32].with_capacity(pcount + 4usize)
+    for pi in 0usize..pcount {
+        let lid = sr.lambdas[lam_id].params[pi].local_id
+        if lid != 0u32 { Vec.push(inout lam_lids, lid) }
+    }
+    if (body != ast.INVALID_NODE) and (pool.kinds[usize.from(body)] == ast.NODE_BLOCK) {
+        collect_inline_locals_block(pool, sr, body, inout lam_lids)
+    } else {
+        collect_inline_locals_expr(pool, sr, body, inout lam_lids)
+    }
+
+    let cl_n = Vec.len(lam_lids)
+    let cval_len = Vec.len(em.local_const_valid)
+    let kl_len = Vec.len(em.local_known_lambda)
+    var saved_slots = Vec.[i32].with_capacity(cl_n)
+    var saved_regs = Vec.[u8].with_capacity(cl_n)
+    var saved_xregs = Vec.[u8].with_capacity(cl_n)
+    var saved_ptrs = Vec.[u8].with_capacity(cl_n)
+    var saved_aliases = Vec.[u32].with_capacity(cl_n)
+    var saved_cvalid = Vec.[u8].with_capacity(cl_n)
+    var saved_cvals = Vec.[u64].with_capacity(cl_n)
+    var saved_klams = Vec.[u32].with_capacity(cl_n)
+    for ci in 0usize..cl_n {
+        let li = usize.from(lam_lids[ci])
+        Vec.push(inout saved_slots, em.local_slots[li])
+        Vec.push(inout saved_regs, em.local_reg[li])
+        Vec.push(inout saved_xregs, em.local_xmm_reg[li])
+        Vec.push(inout saved_ptrs, em.local_is_ptr[li])
+        Vec.push(inout saved_aliases, em.sroa_alias_lid[li])
+        if li < cval_len {
+            Vec.push(inout saved_cvalid, em.local_const_valid[li])
+            Vec.push(inout saved_cvals, em.local_const_val[li])
+            em.local_const_valid[li] = 0u8
+            em.local_const_val[li] = 0u64
+        } else {
+            Vec.push(inout saved_cvalid, 0u8)
+            Vec.push(inout saved_cvals, 0u64)
+        }
+        if li < kl_len {
+            Vec.push(inout saved_klams, em.local_known_lambda[li])
+            em.local_known_lambda[li] = rvsdg_native.INVALID_LAMBDA_ID
+        } else {
+            Vec.push(inout saved_klams, rvsdg_native.INVALID_LAMBDA_ID)
+        }
+        em.local_slots[li] = 0
+        em.local_reg[li] = REG_NONE
+        em.local_xmm_reg[li] = REG_NONE
+        em.local_is_ptr[li] = 0u8
+        em.sroa_alias_lid[li] = 0u32
+    }
+    for pi in 0usize..pcount {
+        let lid = sr.lambdas[lam_id].params[pi].local_id
+        if lid != 0u32 {
+            let li = usize.from(lid)
+            em.local_slots[li] = arg_slots[pi]
+            em.local_reg[li] = arg_regs[pi]
+            em.local_is_ptr[li] = 0u8
+        }
+    }
+
+    let saved_ret_ty = em.cur_ret_ty
+    let saved_err_ty = em.cur_err_ty
+    let saved_sret_slot = em.cur_sret_slot
+    let saved_ep_lbl = em.cur_epilogue_lbl
+    let saved_ret_floor = em.cur_return_cleanup_floor
+    let saved_tail_pos = em.cur_tail_pos
+    let saved_bce = rvsdg_native.bce_clone(em.bce)
+    let saved_gvn = rvsdg_native.gvn_mark(em.gvn)
+    let inline_done = x86_64.new_label(inout em.cb)
+
+    em.cur_ret_ty = ret_ty
+    em.cur_err_ty = types.TY_ERROR
+    em.cur_sret_slot = 0
+    em.cur_epilogue_lbl = inline_done
+    em.cur_return_cleanup_floor = u32.trunc(Vec.len(em.cleanups))
+    em.cur_tail_pos = false
+    em.last_emitted_tailcall = false
+    em.inline_depth = em.inline_depth + 1u32
+    rvsdg_native.bce_clear(inout em.bce)
+
+    let want_tail = !is_unit_or_never(sr.types, ret_ty)
+    let ok = if (body != ast.INVALID_NODE) and (pool.kinds[usize.from(body)] == ast.NODE_BLOCK) {
+        emit_block(inout em, pool, sr, rm, strings, body, want_tail, inout diags)
+    } else {
+        emit_move_or_expr(inout em, pool, sr, rm, strings, body, inout diags)
+    }
+    x86_64.bind_label(inout em.cb, inline_done)
+
+    em.inline_depth = em.inline_depth - 1u32
+    rvsdg_native.gvn_restore(inout em.gvn, saved_gvn)
+    rvsdg_native.bce_copy_from(inout em.bce, saved_bce)
+    em.cur_ret_ty = saved_ret_ty
+    em.cur_err_ty = saved_err_ty
+    em.cur_sret_slot = saved_sret_slot
+    em.cur_epilogue_lbl = saved_ep_lbl
+    em.cur_return_cleanup_floor = saved_ret_floor
+    em.cur_tail_pos = saved_tail_pos
+    em.last_emitted_tailcall = false
+
+    var ri = cl_n
+    loop {
+        if ri == 0usize { break }
+        ri = ri - 1usize
+        let li = usize.from(lam_lids[ri])
+        em.local_slots[li] = saved_slots[ri]
+        em.local_reg[li] = saved_regs[ri]
+        em.local_xmm_reg[li] = saved_xregs[ri]
+        em.local_is_ptr[li] = saved_ptrs[ri]
+        em.sroa_alias_lid[li] = saved_aliases[ri]
+        if li < cval_len {
+            em.local_const_valid[li] = saved_cvalid[ri]
+            em.local_const_val[li] = saved_cvals[ri]
+        }
+        if li < kl_len {
+            em.local_known_lambda[li] = saved_klams[ri]
+        }
+    }
+    var pi_pop = Vec.len(frame_popped_regs)
+    loop {
+        if pi_pop == 0usize { break }
+        pi_pop = pi_pop - 1usize
+        Vec.push(inout em.cur_unused_caller_gp, frame_popped_regs[pi_pop])
+    }
+    ok
+}
+
+// Inlines a small helper that accepts a known lambda parameter so its closure calls lower directly.
+fn emit_inlined_closure_helper(
+    inout em: NativeEmitter,
+    in pool: ast.AstPool,
+    in sr: sema.SemaResult,
+    in rm: rvsdg.RvsdgModule,
+    in strings: intern.StringInterner,
+    s: u32,
+    fidx: usize,
+    ret_ty: u32,
+    inout diags: diag.DiagBag,
+) -> bool needs Alloc {
+    let pcount = Vec.len(sr.fns[fidx].params)
+    let callee_body = pool.extra[usize.from(sr.fns[fidx].decl_node)]
+
+    var arg_slots = Vec.[i32].with_capacity(pcount)
+    var arg_known_lams = Vec.[u32].with_capacity(pcount)
+    for pi in 0usize..pcount {
+        let param = sr.fns[fidx].params[pi]
+        let pty = unwrap_distinct(sr.types, param.ty)
+        let ae = pool.a[usize.from(list_item(pool, s, u32.trunc(pi)))]
+        if types.kind_of(sr.types, pty) == types.TK_FN_TYPE {
+            let klid = resolve_known_lambda_id(em, pool, sr, ae)
+            Vec.push(inout arg_known_lams, klid)
+            var need_slot = true
+            if (klid != rvsdg_native.INVALID_LAMBDA_ID) and (usize.from(klid) < Vec.len(sr.lambdas)) {
+                var caps = Vec.[u32].new()
+                collect_native_lambda_captures(pool, sr, usize.from(klid), inout caps)
+                if Vec.len(caps) == 0usize {
+                    need_slot = false
+                }
+            }
+            if need_slot {
+                if !emit_expr(inout em, pool, sr, rm, strings, ae, inout diags) { return false }
+                let slot = alloc_slot(inout em, 16u64, 8u64)
+                x86_64.lea_rm64(inout em.cb, x86_64.RDI, x86_64.RBP, slot)
+                emit_copy_bytes(inout em, x86_64.RDI, x86_64.RAX, 16u64)
+                Vec.push(inout arg_slots, slot)
+            } else {
+                Vec.push(inout arg_slots, 0)
+            }
+        } else if is_unit_or_never(sr.types, pty) {
+            if !emit_expr(inout em, pool, sr, rm, strings, ae, inout diags) { return false }
+            Vec.push(inout arg_slots, 0)
+            Vec.push(inout arg_known_lams, rvsdg_native.INVALID_LAMBDA_ID)
+        } else if is_scalar_float(sr.types, pty) {
+            if !emit_expr(inout em, pool, sr, rm, strings, ae, inout diags) { return false }
+            let slot = alloc_slot(inout em, 8u64, 8u64)
+            if types.kind_of(sr.types, pty) == types.TK_F32 {
+                x86_64.movss_mx(inout em.cb, x86_64.RBP, slot, x86_64.XMM0)
+            } else {
+                x86_64.movsd_mx(inout em.cb, x86_64.RBP, slot, x86_64.XMM0)
+            }
+            Vec.push(inout arg_slots, slot)
+            Vec.push(inout arg_known_lams, rvsdg_native.INVALID_LAMBDA_ID)
+        } else if is_simd_128(sr.types, pty) {
+            if !emit_expr(inout em, pool, sr, rm, strings, ae, inout diags) { return false }
+            let slot = alloc_slot(inout em, 16u64, 16u64)
+            x86_64.movdqu_mx(inout em.cb, x86_64.RBP, slot, x86_64.XMM0)
+            Vec.push(inout arg_slots, slot)
+            Vec.push(inout arg_known_lams, rvsdg_native.INVALID_LAMBDA_ID)
+        } else {
+            if !emit_expr(inout em, pool, sr, rm, strings, ae, inout diags) { return false }
+            let slot = alloc_slot(inout em, 8u64, 8u64)
+            emit_store_scalar_gp(inout em, sr.types, pty, x86_64.RBP, slot, x86_64.RAX)
+            Vec.push(inout arg_slots, slot)
+            Vec.push(inout arg_known_lams, rvsdg_native.INVALID_LAMBDA_ID)
+        }
+    }
+
+    var callee_lids = Vec.[u32].with_capacity(pcount + 4usize)
+    for pi in 0usize..pcount {
+        let lid = sr.fns[fidx].params[pi].local_id
+        if lid != 0u32 {
+            Vec.push(inout callee_lids, lid)
+        }
+    }
+    collect_inline_locals_block(pool, sr, callee_body, inout callee_lids)
+
+    let cl_n = Vec.len(callee_lids)
+    let cval_len = Vec.len(em.local_const_valid)
+    let kl_len = Vec.len(em.local_known_lambda)
+    var saved_slots = Vec.[i32].with_capacity(cl_n)
+    var saved_regs = Vec.[u8].with_capacity(cl_n)
+    var saved_xregs = Vec.[u8].with_capacity(cl_n)
+    var saved_ptrs = Vec.[u8].with_capacity(cl_n)
+    var saved_aliases = Vec.[u32].with_capacity(cl_n)
+    var saved_cvalid = Vec.[u8].with_capacity(cl_n)
+    var saved_cvals = Vec.[u64].with_capacity(cl_n)
+    var saved_klams = Vec.[u32].with_capacity(cl_n)
+    for ci in 0usize..cl_n {
+        let li = usize.from(callee_lids[ci])
+        Vec.push(inout saved_slots, em.local_slots[li])
+        Vec.push(inout saved_regs, em.local_reg[li])
+        Vec.push(inout saved_xregs, em.local_xmm_reg[li])
+        Vec.push(inout saved_ptrs, em.local_is_ptr[li])
+        Vec.push(inout saved_aliases, em.sroa_alias_lid[li])
+        if li < cval_len {
+            Vec.push(inout saved_cvalid, em.local_const_valid[li])
+            Vec.push(inout saved_cvals, em.local_const_val[li])
+            em.local_const_valid[li] = 0u8
+            em.local_const_val[li] = 0u64
+        } else {
+            Vec.push(inout saved_cvalid, 0u8)
+            Vec.push(inout saved_cvals, 0u64)
+        }
+        if li < kl_len {
+            Vec.push(inout saved_klams, em.local_known_lambda[li])
+            em.local_known_lambda[li] = rvsdg_native.INVALID_LAMBDA_ID
+        } else {
+            Vec.push(inout saved_klams, rvsdg_native.INVALID_LAMBDA_ID)
+        }
+        em.local_slots[li] = 0
+        em.local_reg[li] = REG_NONE
+        em.local_xmm_reg[li] = REG_NONE
+        em.local_is_ptr[li] = 0u8
+        em.sroa_alias_lid[li] = 0u32
+    }
+    for pi in 0usize..pcount {
+        let lid = sr.fns[fidx].params[pi].local_id
+        if lid != 0u32 {
+            let li = usize.from(lid)
+            em.local_slots[li] = arg_slots[pi]
+            if li < kl_len {
+                em.local_known_lambda[li] = arg_known_lams[pi]
+            }
+        }
+    }
+
+    let saved_ret_ty = em.cur_ret_ty
+    let saved_err_ty = em.cur_err_ty
+    let saved_sret_slot = em.cur_sret_slot
+    let saved_ep_lbl = em.cur_epilogue_lbl
+    let saved_ret_floor = em.cur_return_cleanup_floor
+    let saved_fn_idx = em.cur_fn_idx
+    let saved_tail_pos = em.cur_tail_pos
+    let saved_bce = rvsdg_native.bce_clone(em.bce)
+    let saved_gvn = rvsdg_native.gvn_mark(em.gvn)
+    let inline_done = x86_64.new_label(inout em.cb)
+
+    em.cur_ret_ty = ret_ty
+    em.cur_err_ty = types.TY_ERROR
+    em.cur_sret_slot = 0
+    em.cur_epilogue_lbl = inline_done
+    em.cur_return_cleanup_floor = u32.trunc(Vec.len(em.cleanups))
+    em.cur_fn_idx = fidx
+    em.cur_tail_pos = false
+    em.last_emitted_tailcall = false
+    em.inline_depth = em.inline_depth + 1u32
+    rvsdg_native.bce_clear(inout em.bce)
+    Vec.push(inout em.inline_stack, fidx)
+
+    let want_tail = !is_unit_or_never(sr.types, ret_ty)
+    let ok = emit_block(inout em, pool, sr, rm, strings, callee_body, want_tail, inout diags)
+    x86_64.bind_label(inout em.cb, inline_done)
+
+    let _ = Vec.pop(inout em.inline_stack)
+    em.inline_depth = em.inline_depth - 1u32
+    rvsdg_native.gvn_restore(inout em.gvn, saved_gvn)
+    rvsdg_native.bce_copy_from(inout em.bce, saved_bce)
+    em.cur_fn_idx = saved_fn_idx
+    em.cur_ret_ty = saved_ret_ty
+    em.cur_err_ty = saved_err_ty
+    em.cur_sret_slot = saved_sret_slot
+    em.cur_epilogue_lbl = saved_ep_lbl
+    em.cur_return_cleanup_floor = saved_ret_floor
+    em.cur_tail_pos = saved_tail_pos
+    em.last_emitted_tailcall = false
+
+    var ri = cl_n
+    loop {
+        if ri == 0usize { break }
+        ri = ri - 1usize
+        let li = usize.from(callee_lids[ri])
+        em.local_slots[li] = saved_slots[ri]
+        em.local_reg[li] = saved_regs[ri]
+        em.local_xmm_reg[li] = saved_xregs[ri]
+        em.local_is_ptr[li] = saved_ptrs[ri]
+        em.sroa_alias_lid[li] = saved_aliases[ri]
+        if li < cval_len {
+            em.local_const_valid[li] = saved_cvalid[ri]
+            em.local_const_val[li] = saved_cvals[ri]
+        }
+        if li < kl_len {
+            em.local_known_lambda[li] = saved_klams[ri]
+        }
     }
     ok
 }
@@ -11549,7 +12527,7 @@ fn emit_call_expr_inner(
             x86_64.mov_mr64(inout em.cb, x86_64.RBP, cslot, x86_64.RCX)
         }
 
-        x86_64.align_code(inout em.cb, 16u32)
+        emit_align_loop(inout em)
         x86_64.bind_label(inout em.cb, head_lbl)
         x86_64.mov_rm64(inout em.cb, x86_64.RAX, x86_64.RBP, idx_slot)
         x86_64.mov_rm64(inout em.cb, x86_64.RCX, x86_64.RBP, len_slot)
@@ -11853,6 +12831,26 @@ fn emit_call_expr_inner(
             return emit_inlined_call(inout em, pool, sr, rm, strings, id, s, fidx, ret_ty, inout diags)
         }
 
+        // Direct closure specialization through small higher-order helpers taking a known lambda.
+        if (em.inline_depth < 2u32) and (!vec_contains_usize(em.inline_stack, fidx)) and
+            rvsdg_native.is_inlineable_closure_helper(pool, sr, fidx) {
+            var has_known_lam_arg = false
+            let hpcount = Vec.len(sr.fns[fidx].params)
+            for hpi in 0usize..hpcount {
+                let hpty = unwrap_distinct(sr.types, sr.fns[fidx].params[hpi].ty)
+                if types.kind_of(sr.types, hpty) == types.TK_FN_TYPE {
+                    let hae = pool.a[usize.from(list_item(pool, s, u32.trunc(hpi)))]
+                    if resolve_known_lambda_id(em, pool, sr, hae) != rvsdg_native.INVALID_LAMBDA_ID {
+                        has_known_lam_arg = true
+                        break
+                    }
+                }
+            }
+            if has_known_lam_arg {
+                return emit_inlined_closure_helper(inout em, pool, sr, rm, strings, s, fidx, ret_ty, inout diags)
+            }
+        }
+
         // Direct sibling tail-call lowering (`jmp rel32`) in tail position with zero pending cleanups.
         if call_tail_pos and can_emit_sibling_tailcall(em, pool, sr, id, fidx) {
             return emit_sibling_tailcall(inout em, pool, sr, rm, strings, s, fidx, inout diags)
@@ -12020,17 +13018,53 @@ fn emit_call_expr_inner(
         return true
     }
 
-    // 18. Indirect closure / function-value call (`{fn_ptr, env_ptr}` with env_ptr in R10).
+    // 18. Closure / function-value call (`{fn_ptr, env_ptr}` with env_ptr in R10).
+    //     Specializes known non-escaping lambdas to direct `call rel32` or leaf inlining.
     if tk == sema.TGT_CLOSURE_CALL {
         let fn_ty = unwrap_distinct(sr.types, target)
         let fp = usize.from(types.payload_of(sr.types, fn_ty))
         let ret_ty = unwrap_distinct(sr.types, sr.types.fn_types[fp].ret_type)
         let ferr_ty = sr.types.fn_types[fp].error_type
         let callee_node = pool.c[idx]
-        if !emit_expr(inout em, pool, sr, rm, strings, callee_node, inout diags) { return false }
-        let clos_slot = alloc_slot(inout em, 16u64, 8u64)
-        x86_64.lea_rm64(inout em.cb, x86_64.RDI, x86_64.RBP, clos_slot)
-        emit_copy_bytes(inout em, x86_64.RDI, x86_64.RAX, 16u64)
+
+        let known_lam = resolve_known_lambda_id(em, pool, sr, callee_node)
+        let has_known_lam = (known_lam != rvsdg_native.INVALID_LAMBDA_ID) and (usize.from(known_lam) < Vec.len(em.lam_labels))
+        var known_cap_n: usize = 0usize
+        var direct_env_slot: i32 = 0
+        var direct_env_lid: u32 = 0u32
+        var clos_slot: i32 = 0
+        if has_known_lam {
+            let klam_idx = usize.from(known_lam)
+            var cap_lids = Vec.[u32].new()
+            collect_native_lambda_captures(pool, sr, klam_idx, inout cap_lids)
+            known_cap_n = Vec.len(cap_lids)
+            if (known_cap_n == 0usize) and (ferr_ty == types.TY_ERROR) and (em.inline_depth < 2u32) and
+                rvsdg_native.is_inlineable_leaf_lambda(pool, sr, klam_idx) {
+                return emit_inlined_leaf_lambda(inout em, pool, sr, rm, strings, s, klam_idx, ret_ty, inout diags)
+            }
+            if known_cap_n > 0usize {
+                if (pool.kinds[usize.from(callee_node)] == ast.NODE_IDENT_EXPR) and (node_tk(sr, callee_node) == sema.TGT_LOCAL) {
+                    direct_env_lid = node_tgt(sr, callee_node)
+                } else {
+                    direct_env_slot = alloc_slot(inout em, u64.from(known_cap_n) * 8u64, 8u64)
+                    for ci in 0usize..known_cap_n {
+                        let clid = cap_lids[ci]
+                        let cslot = ensure_local_slot(inout em, sr, clid)
+                        if em.local_is_ptr[usize.from(clid)] != 0u8 {
+                            x86_64.mov_rm64(inout em.cb, x86_64.RAX, x86_64.RBP, cslot)
+                        } else {
+                            x86_64.lea_rm64(inout em.cb, x86_64.RAX, x86_64.RBP, cslot)
+                        }
+                        x86_64.mov_mr64(inout em.cb, x86_64.RBP, direct_env_slot + i32.trunc(ci * 8usize), x86_64.RAX)
+                    }
+                }
+            }
+        } else {
+            if !emit_expr(inout em, pool, sr, rm, strings, callee_node, inout diags) { return false }
+            clos_slot = alloc_slot(inout em, 16u64, 8u64)
+            x86_64.lea_rm64(inout em.cb, x86_64.RDI, x86_64.RBP, clos_slot)
+            emit_copy_bytes(inout em, x86_64.RDI, x86_64.RAX, 16u64)
+        }
 
         let ret_is_agg = is_aggregate(sr.types, ret_ty) or (ferr_ty != types.TY_ERROR)
         var sret_slot: i32 = 0
@@ -12169,9 +13203,27 @@ fn emit_call_expr_inner(
             else if xk == 1u8 { x86_64.movsd_xm(inout em.cb, xreg, x86_64.RBP, xmm_slots[xi]) }
             else { x86_64.movdqu_xm(inout em.cb, xreg, x86_64.RBP, xmm_slots[xi]) }
         }
-        x86_64.mov_rm64(inout em.cb, x86_64.R11, x86_64.RBP, clos_slot)
-        x86_64.mov_rm64(inout em.cb, x86_64.R10, x86_64.RBP, clos_slot + 8)
-        x86_64.call_r(inout em.cb, x86_64.R11)
+        if has_known_lam {
+            if known_cap_n == 0usize {
+                x86_64.xor_rr32(inout em.cb, x86_64.R10, x86_64.R10)
+            } else if direct_env_lid != 0u32 {
+                let cslot = ensure_local_slot(inout em, sr, direct_env_lid)
+                if em.local_is_ptr[usize.from(direct_env_lid)] != 0u8 {
+                    x86_64.mov_rm64(inout em.cb, x86_64.R11, x86_64.RBP, cslot)
+                    x86_64.mov_rm64(inout em.cb, x86_64.R10, x86_64.R11, 8)
+                } else {
+                    x86_64.mov_rm64(inout em.cb, x86_64.R10, x86_64.RBP, cslot + 8)
+                }
+            } else {
+                x86_64.lea_rm64(inout em.cb, x86_64.R10, x86_64.RBP, direct_env_slot)
+            }
+            let llbl = em.lam_labels[usize.from(known_lam)]
+            x86_64.call_label(inout em.cb, llbl)
+        } else {
+            x86_64.mov_rm64(inout em.cb, x86_64.R11, x86_64.RBP, clos_slot)
+            x86_64.mov_rm64(inout em.cb, x86_64.R10, x86_64.RBP, clos_slot + 8)
+            x86_64.call_r(inout em.cb, x86_64.R11)
+        }
         if aligned_stk > 0u32 {
             x86_64.add_ri64(inout em.cb, x86_64.RSP, i32.trunc(aligned_stk))
         }
@@ -12696,17 +13748,21 @@ fn emit_const_value(
         let cv = sr.const_vals[usize.from(val_idx)]
         if is_scalar_gp(sr.types, ty) {
             if cv.kind == sema.CV_BOOL {
-                x86_64.mov_ri32(inout em.cb, x86_64.RAX, if cv.bool_val { 1u32 } else { 0u32 })
+                if cv.bool_val {
+                    x86_64.mov_ri32(inout em.cb, x86_64.RAX, 1u32)
+                } else {
+                    x86_64.xor_rr32(inout em.cb, x86_64.RAX, x86_64.RAX)
+                }
                 return true
             }
             if cv.kind == sema.CV_SIGNED {
-                x86_64.mov_ri64(inout em.cb, x86_64.RAX, bitcast.[u64](cv.signed_val))
-                emit_normalize_int_rax(inout em, sr.types, ty)
+                let nv = normalize_const_gp_u64(sr.types, ty, bitcast.[u64](cv.signed_val))
+                x86_64.mov_ri64_fast(inout em.cb, x86_64.RAX, nv)
                 return true
             }
             if (cv.kind == sema.CV_UNSIGNED) or (cv.kind == sema.CV_ENUM) {
-                x86_64.mov_ri64(inout em.cb, x86_64.RAX, cv.unsigned_val)
-                emit_normalize_int_rax(inout em, sr.types, ty)
+                let nv = normalize_const_gp_u64(sr.types, ty, cv.unsigned_val)
+                x86_64.mov_ri64_fast(inout em.cb, x86_64.RAX, nv)
                 return true
             }
             if cv.kind == sema.CV_STR {
@@ -12747,6 +13803,355 @@ fn emit_const_value(
     true
 }
 
+// Returns true when loading id into a GP register never clobbers RFLAGS or other registers.
+fn is_flags_preserving_gp_arm(
+    in em: NativeEmitter,
+    in pool: ast.AstPool,
+    in sr: sema.SemaResult,
+    in strings: intern.StringInterner,
+    id: u32,
+) -> bool {
+    if id == ast.INVALID_NODE { return false }
+    if local_reg_of(em, pool, sr, id) != REG_NONE { return true }
+    match try_eval_const_gp_em(em, pool, sr, strings, id) {
+        .Some(_) => { return true }
+        .None => {}
+    }
+    let idx = usize.from(id)
+    let nk = pool.kinds[idx]
+    if (nk == ast.NODE_IDENT_EXPR) and (node_tk(sr, id) == sema.TGT_LOCAL) {
+        let lid = node_tgt(sr, id)
+        let rlid = resolve_sroa_lid(em, lid)
+        if rlid != lid { return true }
+        return sroa_kind_of(em, lid) == rvsdg_native.SROA_NONE
+    }
+    if nk == ast.NODE_FIELD_EXPR {
+        let base = pool.a[idx]
+        if (base != ast.INVALID_NODE) and (pool.kinds[usize.from(base)] == ast.NODE_IDENT_EXPR) and
+            (node_tk(sr, base) == sema.TGT_LOCAL) {
+            let blid = node_tgt(sr, base)
+            if sroa_kind_of(em, blid) == rvsdg_native.SROA_STRUCT {
+                let bty = unwrap_distinct(sr.types, node_ty(sr, base))
+                match rvsdg_native.struct_field_index_by_sym(sr.types, bty, pool.names[idx]) {
+                    .Some(_) => { return true }
+                    .None => {}
+                }
+            }
+        }
+    }
+    false
+}
+
+// Emits a flags-preserving load of a simple scalar GP expression into dst (never uses xor).
+fn emit_load_flags_preserving_gp(
+    inout em: NativeEmitter,
+    in pool: ast.AstPool,
+    in sr: sema.SemaResult,
+    in strings: intern.StringInterner,
+    id: u32,
+    dst: u8,
+) needs Alloc {
+    let lreg = local_reg_of(em, pool, sr, id)
+    if lreg != REG_NONE {
+        x86_64.mov_rr64(inout em.cb, dst, lreg)
+        return
+    }
+    match try_eval_const_gp_em(em, pool, sr, strings, id) {
+        .Some(cv) => {
+            x86_64.mov_ri64_preserve_flags(inout em.cb, dst, cv)
+            return
+        }
+        .None => {}
+    }
+    let idx = usize.from(id)
+    let nk = pool.kinds[idx]
+    let ty = unwrap_distinct(sr.types, node_ty(sr, id))
+    if (nk == ast.NODE_IDENT_EXPR) and (node_tk(sr, id) == sema.TGT_LOCAL) {
+        let lid = node_tgt(sr, id)
+        let rlid = resolve_sroa_lid(em, lid)
+        if rlid != lid {
+            let vslot = if em.local_slots[usize.from(rlid)] != 0 {
+                em.local_slots[usize.from(rlid)]
+            } else {
+                let ns = alloc_slot(inout em, 8u64, 8u64)
+                em.local_slots[usize.from(rlid)] = ns
+                ns
+            }
+            x86_64.mov_rm64(inout em.cb, dst, x86_64.RBP, vslot)
+            return
+        }
+        let slot = ensure_local_slot(inout em, sr, lid)
+        if em.local_is_ptr[usize.from(lid)] != 0u8 {
+            x86_64.mov_rm64(inout em.cb, dst, x86_64.RBP, slot)
+            emit_load_scalar_gp(inout em, sr.types, ty, dst, dst, 0)
+        } else {
+            emit_load_scalar_gp(inout em, sr.types, ty, dst, x86_64.RBP, slot)
+        }
+        return
+    }
+    if nk == ast.NODE_FIELD_EXPR {
+        let base = pool.a[idx]
+        let blid = node_tgt(sr, base)
+        let bty = unwrap_distinct(sr.types, node_ty(sr, base))
+        match rvsdg_native.struct_field_index_by_sym(sr.types, bty, pool.names[idx]) {
+            .Some(fi) => {
+                emit_sroa_load_field(inout em, blid, fi, dst)
+            }
+            .None => {}
+        }
+    }
+}
+
+fn cmp_op_to_cc(op: u8, is_signed: bool) -> u8 {
+    if op == token.TOK_EQ_EQ { return x86_64.CC_E }
+    if op == token.TOK_BANG_EQ { return x86_64.CC_NE }
+    if op == token.TOK_LT { return if is_signed { x86_64.CC_L } else { x86_64.CC_B } }
+    if op == token.TOK_LT_EQ { return if is_signed { x86_64.CC_LE } else { x86_64.CC_BE } }
+    if op == token.TOK_GT { return if is_signed { x86_64.CC_G } else { x86_64.CC_A } }
+    if is_signed { x86_64.CC_GE } else { x86_64.CC_AE }
+}
+
+// Evaluates cond_node and sets RFLAGS so condition cc is true when cond_node is true.
+fn emit_cmov_cond_flags(
+    inout em: NativeEmitter,
+    in pool: ast.AstPool,
+    in sr: sema.SemaResult,
+    in rm: rvsdg.RvsdgModule,
+    in strings: intern.StringInterner,
+    cond_node: u32,
+    inout diags: diag.DiagBag,
+) -> (bool, u8) needs Alloc {
+    let idx = usize.from(cond_node)
+    let nk = pool.kinds[idx]
+    if (nk == ast.NODE_UNARY_EXPR) and (u8.trunc(pool.c[idx]) == token.TOK_BANG) {
+        let (ok, cc) = emit_cmov_cond_flags(inout em, pool, sr, rm, strings, pool.a[idx], inout diags)
+        return (ok, invert_cc(cc))
+    }
+    if nk == ast.NODE_BINARY_EXPR {
+        let op = u8.trunc(pool.c[idx])
+        let is_cmp = (op == token.TOK_EQ_EQ) or (op == token.TOK_BANG_EQ) or (op == token.TOK_LT) or
+            (op == token.TOK_LT_EQ) or (op == token.TOK_GT) or (op == token.TOK_GT_EQ)
+        let lhs = pool.a[idx]
+        let rhs = pool.b[idx]
+        let lty = unwrap_distinct(sr.types, node_ty(sr, lhs))
+        if is_cmp and is_scalar_gp(sr.types, lty) {
+            let cc = cmp_op_to_cc(op, types.is_signed_int(sr.types, lty))
+            let lreg = local_reg_of(em, pool, sr, lhs)
+            let rreg = local_reg_of(em, pool, sr, rhs)
+            let rconst = try_eval_const_gp_em(em, pool, sr, strings, rhs)
+            var has_imm = false
+            var imm32: i32 = 0
+            match rconst {
+                .Some(cv) => {
+                    match try_const_alu_i32(cv) {
+                        .Some(im) => {
+                            has_imm = true
+                            imm32 = im
+                        }
+                        .None => {}
+                    }
+                }
+                .None => {}
+            }
+            if (lreg != REG_NONE) and (rreg != REG_NONE) {
+                x86_64.cmp_rr64(inout em.cb, lreg, rreg)
+                return (true, cc)
+            }
+            if (lreg != REG_NONE) and has_imm {
+                if (imm32 == 0) and ((op == token.TOK_EQ_EQ) or (op == token.TOK_BANG_EQ)) {
+                    x86_64.test_rr64(inout em.cb, lreg, lreg)
+                } else {
+                    x86_64.cmp_ri64(inout em.cb, lreg, imm32)
+                }
+                return (true, cc)
+            }
+            if has_imm {
+                if !emit_expr(inout em, pool, sr, rm, strings, lhs, inout diags) { return (false, cc) }
+                if (imm32 == 0) and ((op == token.TOK_EQ_EQ) or (op == token.TOK_BANG_EQ)) {
+                    x86_64.test_rr64(inout em.cb, x86_64.RAX, x86_64.RAX)
+                } else {
+                    x86_64.cmp_ri64(inout em.cb, x86_64.RAX, imm32)
+                }
+                return (true, cc)
+            }
+            if rreg != REG_NONE {
+                if !emit_expr(inout em, pool, sr, rm, strings, lhs, inout diags) { return (false, cc) }
+                x86_64.cmp_rr64(inout em.cb, x86_64.RAX, rreg)
+                return (true, cc)
+            }
+            if is_flags_preserving_gp_arm(em, pool, sr, strings, rhs) {
+                if !emit_expr(inout em, pool, sr, rm, strings, lhs, inout diags) { return (false, cc) }
+                emit_load_flags_preserving_gp(inout em, pool, sr, strings, rhs, x86_64.RCX)
+                x86_64.cmp_rr64(inout em.cb, x86_64.RAX, x86_64.RCX)
+                return (true, cc)
+            }
+            let l_slot = alloc_slot(inout em, 8u64, 8u64)
+            if !emit_expr(inout em, pool, sr, rm, strings, lhs, inout diags) { return (false, cc) }
+            x86_64.mov_mr64(inout em.cb, x86_64.RBP, l_slot, x86_64.RAX)
+            if !emit_expr(inout em, pool, sr, rm, strings, rhs, inout diags) { return (false, cc) }
+            x86_64.mov_rm64(inout em.cb, x86_64.RCX, x86_64.RBP, l_slot)
+            x86_64.cmp_rr64(inout em.cb, x86_64.RCX, x86_64.RAX)
+            return (true, cc)
+        }
+    }
+    let creg = local_reg_of(em, pool, sr, cond_node)
+    if creg != REG_NONE {
+        x86_64.test_rr32(inout em.cb, creg, creg)
+        return (true, x86_64.CC_NE)
+    }
+    if !emit_expr(inout em, pool, sr, rm, strings, cond_node, inout diags) { return (false, x86_64.CC_NE) }
+    x86_64.test_rr32(inout em.cb, x86_64.RAX, x86_64.RAX)
+    (true, x86_64.CC_NE)
+}
+
+// Lowers a pure, trap-free scalar GP if-else (including else-if chains) to branchless cmovcc/setcc.
+fn emit_general_if_cmov(
+    inout em: NativeEmitter,
+    in pool: ast.AstPool,
+    in sr: sema.SemaResult,
+    in rm: rvsdg.RvsdgModule,
+    in strings: intern.StringInterner,
+    cond_node: u32,
+    t_ex: u32,
+    e_ex: u32,
+    inout diags: diag.DiagBag,
+) -> bool needs Alloc {
+    let t_fp = is_flags_preserving_gp_arm(em, pool, sr, strings, t_ex)
+    let e_fp = is_flags_preserving_gp_arm(em, pool, sr, strings, e_ex)
+
+    // Path 1 loads both arms without modifying RFLAGS and needs no stack spills.
+    if t_fp and e_fp {
+        let (ok, true_cc) = emit_cmov_cond_flags(inout em, pool, sr, rm, strings, cond_node, inout diags)
+        if !ok { return false }
+        // Fold `if cond { 1 } else { 0 }` and `if cond { 0 } else { 1 }` directly to setcc + movzx.
+        match try_eval_const_gp_em(em, pool, sr, strings, t_ex) {
+            .Some(tv) => {
+                match try_eval_const_gp_em(em, pool, sr, strings, e_ex) {
+                    .Some(ev) => {
+                        if (tv == 1u64) and (ev == 0u64) {
+                            x86_64.setcc(inout em.cb, true_cc, x86_64.RAX)
+                            x86_64.movzx_r64_r8(inout em.cb, x86_64.RAX, x86_64.RAX)
+                            return true
+                        }
+                        if (tv == 0u64) and (ev == 1u64) {
+                            x86_64.setcc(inout em.cb, invert_cc(true_cc), x86_64.RAX)
+                            x86_64.movzx_r64_r8(inout em.cb, x86_64.RAX, x86_64.RAX)
+                            return true
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            .None => {}
+        }
+        let t_reg = local_reg_of(em, pool, sr, t_ex)
+        let e_reg = local_reg_of(em, pool, sr, e_ex)
+        if e_reg != REG_NONE {
+            emit_load_flags_preserving_gp(inout em, pool, sr, strings, t_ex, x86_64.RAX)
+            x86_64.cmovcc64(inout em.cb, invert_cc(true_cc), x86_64.RAX, e_reg)
+            return true
+        }
+        if t_reg != REG_NONE {
+            emit_load_flags_preserving_gp(inout em, pool, sr, strings, e_ex, x86_64.RAX)
+            x86_64.cmovcc64(inout em.cb, true_cc, x86_64.RAX, t_reg)
+            return true
+        }
+        emit_load_flags_preserving_gp(inout em, pool, sr, strings, e_ex, x86_64.RAX)
+        emit_load_flags_preserving_gp(inout em, pool, sr, strings, t_ex, x86_64.RCX)
+        x86_64.cmovcc64(inout em.cb, true_cc, x86_64.RAX, x86_64.RCX)
+        return true
+    }
+
+    // Path 2 evaluates the compound arm in RAX, compares in RCX and RDX, and selects with cmovcc.
+    if (t_fp or e_fp) and (pool.kinds[usize.from(cond_node)] == ast.NODE_BINARY_EXPR) {
+        let cop = u8.trunc(pool.c[usize.from(cond_node)])
+        let is_cmp = (cop == token.TOK_EQ_EQ) or (cop == token.TOK_BANG_EQ) or (cop == token.TOK_LT) or
+            (cop == token.TOK_LT_EQ) or (cop == token.TOK_GT) or (cop == token.TOK_GT_EQ)
+        let c_lhs = pool.a[usize.from(cond_node)]
+        let c_rhs = pool.b[usize.from(cond_node)]
+        let c_lty = unwrap_distinct(sr.types, node_ty(sr, c_lhs))
+        if is_cmp and is_scalar_gp(sr.types, c_lty) and
+            is_flags_preserving_gp_arm(em, pool, sr, strings, c_lhs) and
+            is_flags_preserving_gp_arm(em, pool, sr, strings, c_rhs) {
+            let compound_ex = if t_fp { e_ex } else { t_ex }
+            let simple_ex = if t_fp { t_ex } else { e_ex }
+            if !emit_expr(inout em, pool, sr, rm, strings, compound_ex, inout diags) { return false }
+            let cl_reg = local_reg_of(em, pool, sr, c_lhs)
+            let cr_reg = local_reg_of(em, pool, sr, c_rhs)
+            var l_use = cl_reg
+            if l_use == REG_NONE {
+                emit_load_flags_preserving_gp(inout em, pool, sr, strings, c_lhs, x86_64.RCX)
+                l_use = x86_64.RCX
+            }
+            var emitted_cmp = false
+            if cr_reg != REG_NONE {
+                x86_64.cmp_rr64(inout em.cb, l_use, cr_reg)
+                emitted_cmp = true
+            } else {
+                match try_eval_const_gp_em(em, pool, sr, strings, c_rhs) {
+                    .Some(cv) => {
+                        match try_const_alu_i32(cv) {
+                            .Some(im) => {
+                                if (im == 0) and ((cop == token.TOK_EQ_EQ) or (cop == token.TOK_BANG_EQ)) {
+                                    x86_64.test_rr64(inout em.cb, l_use, l_use)
+                                } else {
+                                    x86_64.cmp_ri64(inout em.cb, l_use, im)
+                                }
+                                emitted_cmp = true
+                            }
+                            .None => {}
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            if !emitted_cmp {
+                emit_load_flags_preserving_gp(inout em, pool, sr, strings, c_rhs, x86_64.RDX)
+                x86_64.cmp_rr64(inout em.cb, l_use, x86_64.RDX)
+            }
+            let true_cc = cmp_op_to_cc(cop, types.is_signed_int(sr.types, c_lty))
+            let cmov_cc = if t_fp { true_cc } else { invert_cc(true_cc) }
+            let s_reg = local_reg_of(em, pool, sr, simple_ex)
+            if s_reg != REG_NONE {
+                x86_64.cmovcc64(inout em.cb, cmov_cc, x86_64.RAX, s_reg)
+            } else {
+                emit_load_flags_preserving_gp(inout em, pool, sr, strings, simple_ex, x86_64.RCX)
+                x86_64.cmovcc64(inout em.cb, cmov_cc, x86_64.RAX, x86_64.RCX)
+            }
+            return true
+        }
+    }
+
+    // Path 3 handles general pure compound arms. Evaluate arms before cond only when cond is pure.
+    var cond_nodes: u32 = 0u32
+    if rvsdg_native.is_cmov_safe_pure_gp_expr(pool, sr, cond_node, inout cond_nodes, rvsdg_native.MAX_CMOV_CHAIN_NODES) {
+        let t_slot = alloc_slot(inout em, 8u64, 8u64)
+        let e_slot = alloc_slot(inout em, 8u64, 8u64)
+        if !emit_expr(inout em, pool, sr, rm, strings, t_ex, inout diags) { return false }
+        x86_64.mov_mr64(inout em.cb, x86_64.RBP, t_slot, x86_64.RAX)
+        if !emit_expr(inout em, pool, sr, rm, strings, e_ex, inout diags) { return false }
+        x86_64.mov_mr64(inout em.cb, x86_64.RBP, e_slot, x86_64.RAX)
+        let (ok, true_cc) = emit_cmov_cond_flags(inout em, pool, sr, rm, strings, cond_node, inout diags)
+        if !ok { return false }
+        x86_64.mov_rm64(inout em.cb, x86_64.RAX, x86_64.RBP, e_slot)
+        x86_64.mov_rm64(inout em.cb, x86_64.RCX, x86_64.RBP, t_slot)
+        x86_64.cmovcc64(inout em.cb, true_cc, x86_64.RAX, x86_64.RCX)
+        return true
+    }
+    let c_slot = alloc_slot(inout em, 8u64, 8u64)
+    let t_slot = alloc_slot(inout em, 8u64, 8u64)
+    if !emit_expr(inout em, pool, sr, rm, strings, cond_node, inout diags) { return false }
+    x86_64.mov_mr64(inout em.cb, x86_64.RBP, c_slot, x86_64.RAX)
+    if !emit_expr(inout em, pool, sr, rm, strings, t_ex, inout diags) { return false }
+    x86_64.mov_mr64(inout em.cb, x86_64.RBP, t_slot, x86_64.RAX)
+    if !emit_expr(inout em, pool, sr, rm, strings, e_ex, inout diags) { return false }
+    x86_64.mov_rm64(inout em.cb, x86_64.RCX, x86_64.RBP, t_slot)
+    x86_64.mov_rm64(inout em.cb, x86_64.RDX, x86_64.RBP, c_slot)
+    x86_64.test_rr32(inout em.cb, x86_64.RDX, x86_64.RDX)
+    x86_64.cmovcc64(inout em.cb, x86_64.CC_NE, x86_64.RAX, x86_64.RCX)
+    true
+}
+
 fn emit_expr(
     inout em: NativeEmitter,
     in pool: ast.AstPool,
@@ -12779,7 +14184,7 @@ fn emit_expr(
         }
         if ltk == token.TOK_BYTE_LIT {
             let b = decode_byte_lit(intern.get(strings, pool.names[idx]))
-            x86_64.mov_ri32(inout em.cb, x86_64.RAX, u32.from(b))
+            x86_64.mov_ri64_fast(inout em.cb, x86_64.RAX, u64.from(b))
             return true
         }
         if ltk == token.TOK_INT_LIT {
@@ -12797,8 +14202,8 @@ fn emit_expr(
                 }
                 return true
             }
-            x86_64.mov_ri64(inout em.cb, x86_64.RAX, v)
-            emit_normalize_int_rax(inout em, sr.types, ty)
+            let nv = normalize_const_gp_u64(sr.types, ty, v)
+            x86_64.mov_ri64_fast(inout em.cb, x86_64.RAX, nv)
             return true
         }
         if ltk == token.TOK_FLOAT_LIT {
@@ -12824,7 +14229,7 @@ fn emit_expr(
             let slot = alloc_slot(inout em, 16u64, 8u64)
             x86_64.lea_rip_rodata(inout em.cb, x86_64.RCX, ro.off)
             x86_64.mov_mr64(inout em.cb, x86_64.RBP, slot, x86_64.RCX)
-            x86_64.mov_ri64(inout em.cb, x86_64.RDX, u64.from(ro.len))
+            x86_64.mov_ri64_fast(inout em.cb, x86_64.RDX, u64.from(ro.len))
             x86_64.mov_mr64(inout em.cb, x86_64.RBP, slot + 8, x86_64.RDX)
             x86_64.lea_rm64(inout em.cb, x86_64.RAX, x86_64.RBP, slot)
             return true
@@ -12940,7 +14345,7 @@ fn emit_expr(
             return emit_const_value(inout em, sr, usize.from(node_tgt(sr, id)), ast.span_of(pool, id), inout diags)
         }
         if tk == sema.TGT_CONST_PARAM {
-            x86_64.mov_ri64(inout em.cb, x86_64.RAX, sr.const_param_values[usize.from(node_tgt(sr, id))])
+            x86_64.mov_ri64_fast(inout em.cb, x86_64.RAX, sr.const_param_values[usize.from(node_tgt(sr, id))])
             return true
         }
         if tk == sema.TGT_FN_VALUE {
@@ -12997,7 +14402,7 @@ fn emit_expr(
         if tk == sema.TGT_ENUM_VARIANT {
             let vidx = node_tgt(sr, id)
             if !enum_has_payload(sr.types, ty) {
-                x86_64.mov_ri32(inout em.cb, x86_64.RAX, vidx)
+                x86_64.mov_ri64_fast(inout em.cb, x86_64.RAX, u64.from(vidx))
                 return true
             }
             let sz = type_size(sr.types, ty)
@@ -13049,7 +14454,7 @@ fn emit_expr(
         if tk == sema.TGT_ENUM_VARIANT {
             let vidx = node_tgt(sr, id)
             if !enum_has_payload(sr.types, ty) {
-                x86_64.mov_ri32(inout em.cb, x86_64.RAX, vidx)
+                x86_64.mov_ri64_fast(inout em.cb, x86_64.RAX, u64.from(vidx))
                 return true
             }
             let sz = type_size(sr.types, ty)
@@ -13556,6 +14961,15 @@ fn emit_expr(
             }
         }
 
+        // Generalized branchless cmovcc/setcc for pure, trap-free scalar GP if-else and else-if chains.
+        if scalar_val and (else_node != ast.INVALID_NODE) and rvsdg_native.can_lower_if_to_cmov(pool, sr, id) {
+            let t_ex = rvsdg_native.extract_cmov_arm_expr(pool, then_node)
+            let e_ex = rvsdg_native.extract_cmov_arm_expr(pool, else_node)
+            if (t_ex != ast.INVALID_NODE) and (e_ex != ast.INVALID_NODE) {
+                return emit_general_if_cmov(inout em, pool, sr, rm, strings, cond_node, t_ex, e_ex, inout diags)
+            }
+        }
+
         var res_slot: i32 = 0
         if has_val and (!scalar_val) {
             res_slot = alloc_slot(inout em, type_size(sr.types, ty), type_align(sr.types, ty))
@@ -13943,7 +15357,7 @@ fn emit_expr(
                     x86_64.mov_mr64(inout em.cb, x86_64.RBP, ucnt_slot, x86_64.RAX)
                 }
 
-                x86_64.align_code(inout em.cb, 16u32)
+                emit_align_loop(inout em)
                 x86_64.bind_label(inout em.cb, unroll_head)
                 let bst_s_cw = pool.a[usize.from(body)]
                 let bst_c_cw = pool.b[usize.from(body)]
@@ -14021,7 +15435,7 @@ fn emit_expr(
                     rvsdg_native.gvn_restore(inout em.gvn, gvn_loop_saved)
                     return false
                 }
-                x86_64.align_code(inout em.cb, 16u32)
+                emit_align_loop(inout em)
                 x86_64.bind_label(inout em.cb, head_lbl)
                 let gvn_rot_body = rvsdg_native.gvn_mark(em.gvn)
                 record_bce_facts_from_cond(inout em, pool, sr, strings, rotate_cond, true)
@@ -14042,7 +15456,7 @@ fn emit_expr(
                 x86_64.bind_label(inout em.cb, brk_lbl)
             }
         } else {
-            x86_64.align_code(inout em.cb, 16u32)
+            emit_align_loop(inout em)
             x86_64.bind_label(inout em.cb, cont_lbl)
             if !emit_block(inout em, pool, sr, rm, strings, body, false, inout diags) {
                 let _ = Vec.pop(inout em.loops)
@@ -15226,7 +16640,7 @@ fn emit_vectorized_loop_core(
     }
 
     let avx2_loop = x86_64.new_label(inout em.cb)
-    x86_64.align_code(inout em.cb, 16u32)
+    emit_align_loop(inout em)
     x86_64.bind_label(inout em.cb, avx2_loop)
 
     if is_float and (elem_size == 4u8) {
@@ -15373,7 +16787,7 @@ fn emit_vectorized_loop_core(
         }
 
         let sse2_loop = x86_64.new_label(inout em.cb)
-        x86_64.align_code(inout em.cb, 16u32)
+        emit_align_loop(inout em)
         x86_64.bind_label(inout em.cb, sse2_loop)
 
         if is_float and (elem_size == 4u8) {
@@ -15900,7 +17314,7 @@ fn emit_for_stmt(
                         x86_64.cmp_rr64(inout em.cb, ind_reg, x86_64.RCX)
                     }
                     x86_64.jcc_label(inout em.cb, exit_cc, brk_lbl)
-                    x86_64.align_code(inout em.cb, 16u32)
+                    emit_align_loop(inout em)
                     x86_64.bind_label(inout em.cb, head_lbl)
                 } else {
                     // 2. Hoist running pointers for non-SIB or non-SROA indexed bases.
@@ -15998,7 +17412,7 @@ fn emit_for_stmt(
 
                         let bce_unroll = rvsdg_native.bce_mark(em.bce)
                         bce_invalidate_mutated_in_block(inout em, pool, sr, body)
-                        x86_64.align_code(inout em.cb, 16u32)
+                        emit_align_loop(inout em)
                         x86_64.bind_label(inout em.cb, unroll_head)
                         let uf_n = u32.from(uf)
                         for ui in 0u32..uf_n {
@@ -16066,7 +17480,7 @@ fn emit_for_stmt(
                     }
 
                     // Emit scalar / remainder body with active_iv_ptrs, then step IV pointers by elem_size.
-                    x86_64.align_code(inout em.cb, 16u32)
+                    emit_align_loop(inout em)
                     x86_64.bind_label(inout em.cb, head_lbl)
                     let bce_loop = rvsdg_native.bce_mark(em.bce)
                     bce_invalidate_mutated_in_block(inout em, pool, sr, body)
@@ -16144,7 +17558,7 @@ fn emit_for_stmt(
                     return true
                 }
             } else {
-                x86_64.align_code(inout em.cb, 16u32)
+                emit_align_loop(inout em)
                 x86_64.bind_label(inout em.cb, head_lbl)
                 if end_mode == 1u8 {
                     x86_64.cmp_ri64(inout em.cb, ind_reg, end_imm)
@@ -16259,7 +17673,7 @@ fn emit_for_stmt(
             }
 
             let head_lbl = x86_64.new_label(inout em.cb)
-            x86_64.align_code(inout em.cb, 16u32)
+            emit_align_loop(inout em)
             x86_64.bind_label(inout em.cb, head_lbl)
             let bce_loop = rvsdg_native.bce_mark(em.bce)
             let gvn_w_loop = rvsdg_native.gvn_mark(em.gvn)
@@ -16414,7 +17828,7 @@ fn emit_for_stmt(
     x86_64.mov_mr64(inout em.cb, x86_64.RBP, cur_ptr_slot, x86_64.RCX)
 
     let head_lbl = x86_64.new_label(inout em.cb)
-    x86_64.align_code(inout em.cb, 16u32)
+    emit_align_loop(inout em)
     x86_64.bind_label(inout em.cb, head_lbl)
     let bce_loop = rvsdg_native.bce_mark(em.bce)
     let gvn_sl_loop = rvsdg_native.gvn_mark(em.gvn)
@@ -17031,6 +18445,10 @@ fn emit_stmt_inner(
                     x86_64.movdqu_mx(inout em.cb, x86_64.RBP, lslot, x86_64.XMM0)
                 }
             }
+            return true
+        }
+        if (pat != ast.INVALID_NODE) and (pool.kinds[usize.from(pat)] == ast.NODE_PATTERN_WILD) and
+            (!types.needs_drop(sr.types, pat_ty)) {
             return true
         }
         let tmp_slot = alloc_slot(inout em, type_size(sr.types, pat_ty), type_align(sr.types, pat_ty))
@@ -18045,6 +19463,10 @@ fn emit_lambda_function(
     Vec.clear(inout em.active_iv_ptrs)
     em.has_closures = true
     Vec.clear(inout em.local_captured)
+    Vec.clear(inout em.local_known_lambda)
+    let lk_body = pool.extra[usize.from(expr)]
+    let lk_map = rvsdg_native.analyze_known_closures(pool, sr, lk_body, Vec.len(sr.locals))
+    Vec.extend_from_slice(inout em.local_known_lambda, Vec.as_slice(lk_map))
     em.cur_inline_plan = rvsdg_native.disabled_caller_inline_plan()
     Vec.clear(inout em.inline_stack)
     Vec.clear(inout em.cur_cold_traps)
@@ -18319,6 +19741,21 @@ fn emit_function(
     em.cur_fn_idx = fidx
     em.inline_depth = 0u32
     em.cur_frame_bytes = u32.trunc(saved_n * 8usize)
+    // Pre-assign hot spilled locals closest to RBP inside [-0x80, -1] (disp8) before prologue temps and cold slots.
+    let hot_n = Vec.len(em.hot_slot_lids)
+    for hi in 0usize..hot_n {
+        let hlid = em.hot_slot_lids[hi]
+        let hli = usize.from(hlid)
+        if (hli < Vec.len(em.local_slots)) and (em.local_slots[hli] == 0) {
+            let hsz = em.hot_slot_sizes[hi]
+            let hal = em.hot_slot_aligns[hi]
+            let hslot = alloc_slot(inout em, hsz, hal)
+            em.local_slots[hli] = hslot
+        }
+    }
+    Vec.clear(inout em.local_known_lambda)
+    let fn_known_lams = rvsdg_native.analyze_known_closures(pool, sr, body, Vec.len(sr.locals))
+    Vec.extend_from_slice(inout em.local_known_lambda, Vec.as_slice(fn_known_lams))
     em.cur_ret_ty = ret_ty
     em.cur_err_ty = err_ty
     em.cur_sret_slot = 0
@@ -18375,8 +19812,27 @@ fn emit_function(
         if !check_native_type(inout em, sr.types, pty, ast.span_of(pool, decl), inout diags) { return false }
         let by_ptr = types.is_param_passed_by_ptr(sr.types, pty, param.mode)
         let p_sroa = sroa_kind_of(em, lid)
+        if (pi < Vec.len(em.param_unused)) and (em.param_unused[pi] != 0u8) {
+            em.local_is_ptr[usize.from(lid)] = 0u8
+            if is_scalar_float(sr.types, pty) {
+                if xmm_idx < 8usize { xmm_idx = xmm_idx + 1usize } else { cur_stk_off = cur_stk_off + 8u32 }
+            } else if is_simd_128(sr.types, pty) {
+                if xmm_idx < 8usize {
+                    xmm_idx = xmm_idx + 1usize
+                } else {
+                    cur_stk_off = align_up_u32(cur_stk_off, 16u32) + 16u32
+                }
+            } else if !is_unit_or_never(sr.types, pty) {
+                if gp_idx < 6usize { gp_idx = gp_idx + 1usize } else { cur_stk_off = cur_stk_off + 8u32 }
+            }
+            continue
+        }
         if by_ptr {
-            let pslot = alloc_slot(inout em, 8u64, 8u64)
+            let pslot = if em.local_slots[usize.from(lid)] != 0 {
+                em.local_slots[usize.from(lid)]
+            } else {
+                alloc_slot(inout em, 8u64, 8u64)
+            }
             em.local_slots[usize.from(lid)] = pslot
             em.local_is_ptr[usize.from(lid)] = 1u8
             if gp_idx < 6usize {
@@ -18855,6 +20311,11 @@ pub fn emit_program_native_elf64(
         gvn: rvsdg_native.new_gvn_state(),
         has_closures: false,
         local_captured: Vec.[u8].new(),
+        local_known_lambda: Vec.[u32].new(),
+        hot_slot_lids: Vec.[u32].new(),
+        hot_slot_sizes: Vec.[u64].new(),
+        hot_slot_aligns: Vec.[u64].new(),
+        param_unused: Vec.[u8].new(),
         failed: false,
     }
 
