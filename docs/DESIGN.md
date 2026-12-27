@@ -4,9 +4,10 @@
 # Stria compiler design
 
 This page explains the architecture, soundness invariants and compiler pipeline of Stria. Compiler contributors and
-systems developers read it to understand how the language rules lower to native code. The compiler implements lexing,
-SoA AST construction, strict LL(2) parsing, semantic and ownership checking, C11 and C++23 bridge emission, JSON
-diagnostics and compiler queries.
+systems developers read it to understand how the language rules lower to native code. The unified self-hosted `stria`
+compiler implements lexing, SoA AST construction, strict LL(2) parsing, semantic checking and ownership checking. It
+also implements native code generation, C11 emission, formatting, linting, JSON diagnostics, compiler queries, LSP and
+MCP.
 
 ## Design goals
 
@@ -112,22 +113,27 @@ flowchart LR
     SRC[".stria + stria.toml<br/>+ cached .cidx"]
     FE["Strict LL(2) frontend<br/>Zero-malloc SoA pools<br/>Prior-aware error recovery"]
     CHK["Definition-hashed checker<br/>MVS, view, Scratch, linear"]
-    ORACLE["Compiler oracle<br/>stria check --json<br/>stria mcp / query"]
+    ORACLE["Compiler tooling<br/>stria check --json<br/>stria query / lsp / mcp"]
     IR["Unified SoA RVSDG IR<br/>Hash-consed CSE, state edges"]
-    BE1["Stage 0/1: Split C11/C23<br/>Cached FFI bridges + pure TUs"]
-    BE2["Stage 2: Native direct<br/>ELF64, PE, Mach-O + SIMD"]
+    BE1["C backend (--backend=c)<br/>ISO C11 + C++23 FFI bridges"]
+    BE2["Native backend (default)<br/>ELF64, Wasm, PE, Mach-O"]
     GPU["@kernel dual target<br/>SPIR-V + CPU runner"]
 
     SRC --> FE --> CHK
     CHK --> ORACLE
     CHK --> IR
     IR --> BE1
-    IR -.-> BE2
+    IR --> BE2
     IR --> GPU
 ```
 
-| Stage | Compiler source | Backend and link | External tools |
+| Binary | Source | Role and backend | External tools |
 | --- | --- | --- | --- |
-| Stage 0 | C++23 with SoA pools | Split C11/C23 (`@packed` lowered to shift/mask, `@zero_pad` explicit `_padN` fields) | Host GCC or Clang, isolated `.cidx` helper on C/C++ cache miss |
-| Stage 1 | Stria | Split C11/C23 with 3-stage fixed-point verification | Host GCC or Clang |
-| Stage 2 | Stria | Direct ELF64, PE and Mach-O emission with SPIR-V `@kernel` emitter | Zero for pure Linux and Windows builds, host linker for external `.so`/`.dylib`/`.dll`, Mach-O `libSystem.B.dylib` fixups and ad-hoc `LC_CODE_SIGNATURE` |
+| `stria-bootstrap` | C++23 (`src/`) with SoA pools | Bootstrap seed compiler that emits ISO C11 to build `compiler/` | Host C++23 and C11 compiler, optional `.cidx` helper on C/C++ cache miss |
+| `stria` | Stria (`compiler/src/`) | Unified self-hosted compiler with direct ELF64, Wasm, PE and Mach-O emission by default and `--backend=c` for C11/C++23 interop | Zero for pure native builds, host C/C++ compiler with `--backend=c` |
+
+During a build, CMake compiles `stria-bootstrap` and emits C11 for `compiler/src/` into a staging directory inside the
+build tree. CMake then compiles a first-generation seed binary and emits the unified `stria` binary. On Linux x86-64,
+`stria` is a standalone static ELF64 executable with no libc dependency. On other host platforms, the seed emits
+second-generation C11 and compiles `stria` with the host C11 compiler. The installed `bin/stria` binary locates
+`../share/stria/std` relative to its executable path.
