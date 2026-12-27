@@ -5,6 +5,7 @@ module cli_workflows
 
 import ast
 import build_cache
+import cli_test
 import diag
 import emit_aarch64
 import emit_c
@@ -15,35 +16,15 @@ import lexer
 import manifest
 import modules
 import obj_formats
-import parser
 import rvsdg
 import sema
 import source
-import std/text/str as tstr
 import sys/os as os
 import token
-
-const BACKEND_AUTO: u8 = 0u8
-const BACKEND_NATIVE: u8 = 1u8
-const BACKEND_C: u8 = 2u8
 
 const EMIT_EXE: u8 = 0u8
 const EMIT_STATICLIB: u8 = 1u8
 const EMIT_CDYLIB: u8 = 2u8
-
-struct DiscoveredTest {
-    mod_id: u32,
-    decl_node: u32,
-    test_name: String,
-    full_name: String,
-}
-
-struct TestExecResult {
-    name: String,
-    passed: bool,
-    duration_ns: u64,
-    error: String,
-}
 
 pub fn supported_native_targets_str() -> Str {
     "x86_64-linux-elf, aarch64-linux-elf, x86_64-freebsd-elf, aarch64-freebsd-elf, wasm32, wasm64, x86_64-windows-pe, x86_64-windows-coff, aarch64-macos-macho, x86_64-macos-macho"
@@ -123,76 +104,6 @@ fn sanitize_module_ident(pkg_name: Str) -> String needs Alloc {
     if !is_single_ident(String.as_str(out)) {
         let prefixed = String.fmt("pkg_{}", String.as_str(out))
         out = move prefixed
-    }
-    out
-}
-
-fn hex_val(c: u8) -> i32 {
-    if (c >= '0') and (c <= '9') {
-        return i32.from(c - '0')
-    }
-    if (c >= 'a') and (c <= 'f') {
-        return 10 + i32.from(c - 'a')
-    }
-    if (c >= 'A') and (c <= 'F') {
-        return 10 + i32.from(c - 'A')
-    }
-    -1
-}
-
-fn unquote_string_literal(raw: Str) -> String needs Alloc {
-    let n = Slice.len(raw)
-    if (n < 2usize) or (raw[0usize] != '"') or (raw[n - 1usize] != '"') {
-        return String.from_str(raw)
-    }
-    var out = String.with_capacity(n - 2usize)
-    var i: usize = 1usize
-    let end = n - 1usize
-    loop {
-        if i >= end {
-            break
-        }
-        let c = raw[i]
-        if (c == '\\') and ((i + 1usize) < end) {
-            let esc = raw[i + 1usize]
-            if esc == 'n' {
-                String.push_str(inout out, "\n")
-                i = i + 2usize
-            } else if esc == 'r' {
-                String.push_str(inout out, "\r")
-                i = i + 2usize
-            } else if esc == 't' {
-                String.push_str(inout out, "\t")
-                i = i + 2usize
-            } else if esc == '\\' {
-                String.push_str(inout out, "\\")
-                i = i + 2usize
-            } else if esc == '"' {
-                String.push_str(inout out, "\"")
-                i = i + 2usize
-            } else if esc == '0' {
-                var z: [u8; 1] = [0u8]
-                String.push_str(inout out, Slice.as_view(z))
-                i = i + 2usize
-            } else if (esc == 'x') and ((i + 3usize) < end) {
-                let h1 = hex_val(raw[i + 2usize])
-                let h2 = hex_val(raw[i + 3usize])
-                if (h1 >= 0) and (h2 >= 0) {
-                    var b: [u8; 1] = [u8.trunc((h1 * 16) + h2)]
-                    String.push_str(inout out, Slice.as_view(b))
-                    i = i + 4usize
-                } else {
-                    String.push_str(inout out, Slice.sub(raw, i, i + 1usize))
-                    i = i + 1usize
-                }
-            } else {
-                String.push_str(inout out, Slice.sub(raw, i + 1usize, i + 2usize))
-                i = i + 2usize
-            }
-        } else {
-            String.push_str(inout out, Slice.sub(raw, i, i + 1usize))
-            i = i + 1usize
-        }
     }
     out
 }
@@ -587,16 +498,6 @@ fn compile_c11_output(
     true
 }
 
-fn parse_backend_value(val: Str) -> (bool, u8) {
-    if val == "native" {
-        return (true, BACKEND_NATIVE)
-    }
-    if val == "c" {
-        return (true, BACKEND_C)
-    }
-    (false, BACKEND_AUTO)
-}
-
 fn parse_emit_value(val: Str) -> (bool, u8) {
     if val == "exe" {
         return (true, EMIT_EXE)
@@ -689,7 +590,7 @@ fn build_single_artifact(
         return 1
     }
     let has_c_only_flags = (emit_kind != EMIT_EXE) or has_header or has_cc_flag or keep_c or symbols
-    if (backend_mode == BACKEND_NATIVE) and has_c_only_flags {
+    if (backend_mode == cli_test.BACKEND_NATIVE) and has_c_only_flags {
         let msg = String.fmt("stria {}: '--backend=native' cannot be combined with C-only library or compiler flags\n", cmd_label)
         let _ = os.write_stderr(String.as_str(msg))
         return 1
@@ -699,7 +600,7 @@ fn build_single_artifact(
         let _ = os.write_stderr(String.as_str(msg))
         return 1
     }
-    if (backend_mode == BACKEND_C) and (has_target_flag or emit_obj) {
+    if (backend_mode == cli_test.BACKEND_C) and (has_target_flag or emit_obj) {
         let msg = String.fmt("stria {}: '--backend=c' cannot be combined with '--target' or '--emit-obj'\n", cmd_label)
         let _ = os.write_stderr(String.as_str(msg))
         return 1
@@ -733,9 +634,9 @@ fn build_single_artifact(
     }
 
     let ast_ffi = build_cache.program_has_external_ffi(prog, pool, strings)
-    let pre_use_c = if backend_mode == BACKEND_C {
+    let pre_use_c = if backend_mode == cli_test.BACKEND_C {
         true
-    } else if backend_mode == BACKEND_NATIVE {
+    } else if backend_mode == cli_test.BACKEND_NATIVE {
         false
     } else if has_target_flag or emit_obj {
         false
@@ -813,9 +714,9 @@ fn build_single_artifact(
 
     let uses_ffi = program_uses_ffi(prog, pool, strings, sr)
     let needs_c = has_c_only_flags or uses_ffi
-    let use_c = if backend_mode == BACKEND_C {
+    let use_c = if backend_mode == cli_test.BACKEND_C {
         true
-    } else if backend_mode == BACKEND_NATIVE {
+    } else if backend_mode == cli_test.BACKEND_NATIVE {
         false
     } else if has_target_flag or emit_obj {
         false
@@ -1068,7 +969,7 @@ pub fn run_build(args: view [Str]) -> i32 needs Alloc {
     var has_input = false
     var out_path = ""
     var has_out = false
-    var backend_mode: u8 = BACKEND_AUTO
+    var backend_mode: u8 = cli_test.BACKEND_AUTO
     var target_triple = "x86_64-linux-elf"
     var has_target = false
     var emit_kind: u8 = EMIT_EXE
@@ -1102,7 +1003,7 @@ pub fn run_build(args: view [Str]) -> i32 needs Alloc {
                 let _ = os.write_stderr("stria build: missing value for '--backend'\n")
                 return 1
             }
-            let (ok, b) = parse_backend_value(args[i + 1usize])
+            let (ok, b) = cli_test.parse_backend_value(args[i + 1usize])
             if !ok {
                 let msg = String.fmt("stria build: invalid --backend value '{}' (expected native or c)\n", args[i + 1usize])
                 let _ = os.write_stderr(String.as_str(msg))
@@ -1112,7 +1013,7 @@ pub fn run_build(args: view [Str]) -> i32 needs Alloc {
             i = i + 2usize
         } else if manifest.starts_with(arg, "--backend=") {
             let val = Slice.sub(arg, 10usize, Slice.len(arg))
-            let (ok, b) = parse_backend_value(val)
+            let (ok, b) = cli_test.parse_backend_value(val)
             if !ok {
                 let msg = String.fmt("stria build: invalid --backend value '{}' (expected native or c)\n", val)
                 let _ = os.write_stderr(String.as_str(msg))
@@ -1248,7 +1149,7 @@ pub fn run_run(args: view [Str]) -> i32 needs Alloc {
     let argc = Slice.len(args)
     var input_path = "."
     var has_input = false
-    var backend_mode: u8 = BACKEND_AUTO
+    var backend_mode: u8 = cli_test.BACKEND_AUTO
     var cc_arg = "cc"
     var has_cc = false
     var release_mode = false
@@ -1279,7 +1180,7 @@ pub fn run_run(args: view [Str]) -> i32 needs Alloc {
                 let _ = os.write_stderr("stria run: missing value for '--backend'\n")
                 return 1
             }
-            let (ok, b) = parse_backend_value(args[i + 1usize])
+            let (ok, b) = cli_test.parse_backend_value(args[i + 1usize])
             if !ok {
                 let msg = String.fmt("stria run: invalid --backend value '{}' (expected native or c)\n", args[i + 1usize])
                 let _ = os.write_stderr(String.as_str(msg))
@@ -1289,7 +1190,7 @@ pub fn run_run(args: view [Str]) -> i32 needs Alloc {
             i = i + 2usize
         } else if manifest.starts_with(arg, "--backend=") {
             let val = Slice.sub(arg, 10usize, Slice.len(arg))
-            let (ok, b) = parse_backend_value(val)
+            let (ok, b) = cli_test.parse_backend_value(val)
             if !ok {
                 let msg = String.fmt("stria run: invalid --backend value '{}' (expected native or c)\n", val)
                 let _ = os.write_stderr(String.as_str(msg))
@@ -1344,7 +1245,7 @@ pub fn run_run(args: view [Str]) -> i32 needs Alloc {
     }
 
     let has_c_only_flags = has_cc or symbols
-    if (backend_mode == BACKEND_NATIVE) and has_c_only_flags {
+    if (backend_mode == cli_test.BACKEND_NATIVE) and has_c_only_flags {
         let _ = os.write_stderr("stria run: '--backend=native' cannot be combined with C-only library or compiler flags\n")
         return 1
     }
@@ -1362,9 +1263,9 @@ pub fn run_run(args: view [Str]) -> i32 needs Alloc {
     }
 
     let ast_ffi = build_cache.program_has_external_ffi(prog, pool, strings)
-    let pre_use_c = if backend_mode == BACKEND_C {
+    let pre_use_c = if backend_mode == cli_test.BACKEND_C {
         true
-    } else if backend_mode == BACKEND_NATIVE {
+    } else if backend_mode == cli_test.BACKEND_NATIVE {
         false
     } else {
         has_c_only_flags or ast_ffi
@@ -1433,9 +1334,9 @@ pub fn run_run(args: view [Str]) -> i32 needs Alloc {
     }
 
     let uses_ffi = program_uses_ffi(prog, pool, strings, sr)
-    let use_c = if backend_mode == BACKEND_C {
+    let use_c = if backend_mode == cli_test.BACKEND_C {
         true
-    } else if backend_mode == BACKEND_NATIVE {
+    } else if backend_mode == cli_test.BACKEND_NATIVE {
         false
     } else {
         has_c_only_flags or uses_ffi
@@ -1522,324 +1423,9 @@ pub fn run_run(args: view [Str]) -> i32 needs Alloc {
     child_rc
 }
 
-fn push_ms_3dec(inout out: String, dur_ns: u64) needs Alloc {
-    let total_us = dur_ns / 1000u64
-    let ms = total_us / 1000u64
-    let frac = total_us % 1000u64
-    diag.push_u64_dec(inout out, ms)
-    String.push_str(inout out, ".")
-    if frac < 10u64 {
-        String.push_str(inout out, "00")
-    } else if frac < 100u64 {
-        String.push_str(inout out, "0")
-    }
-    diag.push_u64_dec(inout out, frac)
-}
-
-fn emit_test_error(json_mode: bool, msg: Str) needs Alloc {
-    if json_mode {
-        var out = String.with_capacity(128usize)
-        String.push_str(inout out, "{\"ok\":false,\"error\":")
-        diag.push_json_escaped(inout out, msg)
-        String.push_str(inout out, "}\n")
-        let _ = os.write_stdout(String.as_str(out))
-    } else {
-        let line = String.fmt("stria test: {}\n", msg)
-        let _ = os.write_stderr(String.as_str(line))
-    }
-}
-
-fn make_test_wrapper_fn(
-    inout pool: ast.AstPool,
-    inout strings: intern.StringInterner,
-    fn_name: Str,
-    body_node: u32,
-    sp: source.Span,
-) -> u32 needs Alloc {
-    var items = Vec.[u32].with_capacity(6usize)
-    let c_alloc = ast.add(inout pool, ast.NODE_NEEDS_ITEM, sp, intern.intern(inout strings, "Alloc"), 0u32, 0u32, 0u32, 0u32, 0u32)
-    let c_tasks = ast.add(inout pool, ast.NODE_NEEDS_ITEM, sp, intern.intern(inout strings, "Tasks"), 0u32, 0u32, 0u32, 0u32, 0u32)
-    let c_threads = ast.add(inout pool, ast.NODE_NEEDS_ITEM, sp, intern.intern(inout strings, "Threads"), 0u32, 0u32, 0u32, 0u32, 0u32)
-    let c_blocking = ast.add(inout pool, ast.NODE_NEEDS_ITEM, sp, intern.intern(inout strings, "Blocking"), 0u32, 0u32, 0u32, 0u32, 0u32)
-    let c_clock = ast.add(inout pool, ast.NODE_NEEDS_ITEM, sp, intern.intern(inout strings, "Clock"), 0u32, 0u32, 0u32, 0u32, 0u32)
-    let c_rng = ast.add(inout pool, ast.NODE_NEEDS_ITEM, sp, intern.intern(inout strings, "Rng"), 0u32, 0u32, 0u32, 0u32, 0u32)
-    Vec.push(inout items, c_alloc)
-    Vec.push(inout items, c_tasks)
-    Vec.push(inout items, c_threads)
-    Vec.push(inout items, c_blocking)
-    Vec.push(inout items, c_clock)
-    Vec.push(inout items, c_rng)
-    let list = ast.add_list(inout pool, Vec.as_slice(items))
-    ast.add(
-        inout pool,
-        ast.NODE_FN_DECL,
-        sp,
-        intern.intern(inout strings, fn_name),
-        ast.FLAG_PUB,
-        list.start,
-        list.count,
-        ast.INVALID_NODE,
-        body_node,
-    )
-}
-
-fn contains_u32(in xs: Vec[u32], val: u32) -> bool {
-    let n = Vec.len(xs)
-    for i in 0usize..n {
-        if xs[i] == val {
-            return true
-        }
-    }
-    false
-}
-
-fn vec_string_contains(in xs: Vec[String], needle: Str) -> bool {
-    let n = Vec.len(xs)
-    for i in 0usize..n {
-        if String.as_str(xs[i]) == needle {
-            return true
-        }
-    }
-    false
-}
-
-fn module_path_taken(in prog: modules.Program, name: Str) -> bool {
-    let n = Vec.len(prog.modules)
-    for i in 0usize..n {
-        if (String.as_str(prog.modules[i].path_str) == name) or
-            (String.as_str(prog.modules[i].local_path) == name) {
-            return true
-        }
-    }
-    false
-}
-
-fn module_has_top_level_name(
-    in pool: ast.AstPool,
-    in strings: intern.StringInterner,
-    root: u32,
-    name: Str,
-) -> bool {
-    let ridx = usize.from(root)
-    if (root == ast.INVALID_NODE) or (ridx >= Vec.len(pool.kinds)) {
-        return false
-    }
-    let start = pool.a[ridx]
-    let count = pool.b[ridx]
-    for di in 0u32..count {
-        let lidx = usize.from(start) + usize.from(di)
-        if lidx >= Vec.len(pool.lists) {
-            break
-        }
-        let decl = pool.lists[lidx]
-        let didx = usize.from(decl)
-        if (decl == ast.INVALID_NODE) or (didx >= Vec.len(pool.kinds)) {
-            continue
-        }
-        if (pool.names[didx] != intern.INVALID_SYM) and intern.equals_str(strings, pool.names[didx], name) {
-            return true
-        }
-    }
-    false
-}
-
-fn pick_unique_harness_mod_name(in prog: modules.Program) -> String needs Alloc {
-    let base = "__stria_test_harness"
-    if !module_path_taken(prog, base) {
-        return String.from_str(base)
-    }
-    var nonce: u64 = 1u64
-    loop {
-        let cand = String.fmt("{}_{}", base, nonce)
-        if !module_path_taken(prog, String.as_str(cand)) {
-            return cand
-        }
-        nonce = nonce + 1u64
-    }
-}
-
-fn import_alias_available(
-    in prog: modules.Program,
-    harness_mod_name: Str,
-    in used_aliases: Vec[String],
-    cand: Str,
-) -> bool {
-    (cand != harness_mod_name) and
-        (!module_path_taken(prog, cand)) and
-        (!vec_string_contains(used_aliases, cand))
-}
-
-fn pick_unique_import_alias(
-    in prog: modules.Program,
-    harness_mod_name: Str,
-    in used_aliases: Vec[String],
-    mid: u32,
-) -> String needs Alloc {
-    let base = String.fmt("__stria_tm_{}", mid)
-    if import_alias_available(prog, harness_mod_name, used_aliases, String.as_str(base)) {
-        return base
-    }
-    var nonce: u64 = 1u64
-    loop {
-        let cand = String.fmt("__stria_tm_{}_{}", mid, nonce)
-        if import_alias_available(prog, harness_mod_name, used_aliases, String.as_str(cand)) {
-            return cand
-        }
-        nonce = nonce + 1u64
-    }
-}
-
-fn wrapper_fn_name_available(
-    in pool: ast.AstPool,
-    in strings: intern.StringInterner,
-    root: u32,
-    in used_names: Vec[String],
-    cand: Str,
-) -> bool {
-    (!module_has_top_level_name(pool, strings, root, cand)) and (!vec_string_contains(used_names, cand))
-}
-
-fn pick_unique_wrapper_fn_name(
-    in pool: ast.AstPool,
-    in strings: intern.StringInterner,
-    root: u32,
-    in used_names: Vec[String],
-    ti: usize,
-) -> String needs Alloc {
-    let base = String.fmt("__stria_harness_test_{}", ti)
-    if wrapper_fn_name_available(pool, strings, root, used_names, String.as_str(base)) {
-        return base
-    }
-    var nonce: u64 = 1u64
-    loop {
-        let cand = String.fmt("__stria_harness_test_{}_{}", ti, nonce)
-        if wrapper_fn_name_available(pool, strings, root, used_names, String.as_str(cand)) {
-            return cand
-        }
-        nonce = nonce + 1u64
-    }
-}
-
-fn find_mod_alias_index(in test_mods: Vec[u32], mid: u32) -> usize {
-    let n = Vec.len(test_mods)
-    for i in 0usize..n {
-        if test_mods[i] == mid {
-            return i
-        }
-    }
-    0usize
-}
-
 pub fn run_test(args: view [Str]) -> i32 needs Alloc {
-    let argc = Slice.len(args)
-    var input_path = "."
-    var has_input = false
-    var filter = ""
-    var list_only = false
-    var json_mode = false
-    var backend_mode: u8 = BACKEND_AUTO
-    var cc_arg = "cc"
-    var has_cc = false
-    var no_tests_policy = "ok"
-    var has_no_tests_cli = false
-
-    for k in 2usize..argc {
-        if args[k] == "--json" {
-            json_mode = true
-        }
-    }
-
-    var i: usize = 2usize
-    loop {
-        if i >= argc {
-            break
-        }
-        let arg = args[i]
-        if arg == "--list" {
-            list_only = true
-            i = i + 1usize
-        } else if arg == "--json" {
-            json_mode = true
-            i = i + 1usize
-        } else if arg == "--filter" {
-            if (i + 1usize) >= argc {
-                emit_test_error(json_mode, "missing value for '--filter'")
-                return 1
-            }
-            filter = args[i + 1usize]
-            i = i + 2usize
-        } else if manifest.starts_with(arg, "--filter=") {
-            filter = Slice.sub(arg, 9usize, Slice.len(arg))
-            i = i + 1usize
-        } else if arg == "--backend" {
-            if (i + 1usize) >= argc {
-                emit_test_error(json_mode, "missing value for '--backend'")
-                return 1
-            }
-            let (ok, b) = parse_backend_value(args[i + 1usize])
-            if !ok {
-                let msg = String.fmt("invalid --backend value '{}' (expected native or c)", args[i + 1usize])
-                emit_test_error(json_mode, String.as_str(msg))
-                return 1
-            }
-            backend_mode = b
-            i = i + 2usize
-        } else if manifest.starts_with(arg, "--backend=") {
-            let val = Slice.sub(arg, 10usize, Slice.len(arg))
-            let (ok, b) = parse_backend_value(val)
-            if !ok {
-                let msg = String.fmt("invalid --backend value '{}' (expected native or c)", val)
-                emit_test_error(json_mode, String.as_str(msg))
-                return 1
-            }
-            backend_mode = b
-            i = i + 1usize
-        } else if arg == "--cc" {
-            if (i + 1usize) >= argc {
-                emit_test_error(json_mode, "missing value for '--cc'")
-                return 1
-            }
-            cc_arg = args[i + 1usize]
-            has_cc = true
-            i = i + 2usize
-        } else if manifest.starts_with(arg, "--cc=") {
-            cc_arg = Slice.sub(arg, 5usize, Slice.len(arg))
-            has_cc = true
-            i = i + 1usize
-        } else if arg == "--no-tests" {
-            if (i + 1usize) >= argc {
-                emit_test_error(json_mode, "missing value for '--no-tests'")
-                return 1
-            }
-            no_tests_policy = args[i + 1usize]
-            has_no_tests_cli = true
-            i = i + 2usize
-        } else if manifest.starts_with(arg, "--no-tests=") {
-            no_tests_policy = Slice.sub(arg, 11usize, Slice.len(arg))
-            has_no_tests_cli = true
-            i = i + 1usize
-        } else if (Slice.len(arg) > 0usize) and (arg[0usize] == '-') {
-            let msg = String.fmt("unknown flag '{}'", arg)
-            emit_test_error(json_mode, String.as_str(msg))
-            return 1
-        } else if !has_input {
-            input_path = arg
-            has_input = true
-            i = i + 1usize
-        } else {
-            let msg = String.fmt("unexpected extra argument '{}'", arg)
-            emit_test_error(json_mode, String.as_str(msg))
-            return 1
-        }
-    }
-
-    if (backend_mode == BACKEND_NATIVE) and has_cc {
-        emit_test_error(json_mode, "'--backend=native' cannot be combined with '--cc'")
-        return 1
-    }
-    if has_no_tests_cli and (no_tests_policy != "error") and (no_tests_policy != "ok") and (no_tests_policy != "warn") {
-        let msg = String.fmt("invalid value '{}' for '--no-tests' (expected 'error', 'ok', or 'warn')", no_tests_policy)
-        emit_test_error(json_mode, String.as_str(msg))
+    let opts = cli_test.parse_test_args(args)
+    if !opts.ok {
         return 1
     }
 
@@ -1848,303 +1434,25 @@ pub fn run_test(args: view [Str]) -> i32 needs Alloc {
     var diags = diag.new()
     var pool = ast.new()
 
-    var prog = modules.load_program(input_path, inout sm, inout strings, inout pool, inout diags)
-    if diag.has_errors(diags) or (prog.entry_module_id == modules.INVALID_MOD) {
-        if diag.has_errors(diags) {
-            if json_mode {
-                let js = diag.render_json(diags, sm)
-                let _ = os.write_stdout(String.as_str(js))
-            } else {
-                let report = diag.render_human(diags, sm)
-                let _ = os.write_stderr(String.as_str(report))
-            }
-        } else {
-            emit_test_error(json_mode, "failed to load program")
-        }
-        return 1
+    let prep = cli_test.prepare_test_harness(opts, inout sm, inout strings, inout pool, inout diags)
+    if !prep.ready {
+        return prep.exit_code
     }
 
-    var effective_no_tests = String.from_str("ok")
-    if has_no_tests_cli {
-        effective_no_tests = String.from_str(no_tests_policy)
-    } else if prog.has_manifest and (!String.is_empty(prog.manifest_data.no_tests)) {
-        effective_no_tests = String.from_str(String.as_str(prog.manifest_data.no_tests))
-    }
-
-    let entry_idx = usize.from(prog.entry_module_id)
-    let entry_is_std = (entry_idx < Vec.len(prog.modules)) and prog.modules[entry_idx].is_std
-
-    var discovered = Vec.[DiscoveredTest].new()
-    let mcount = Vec.len(prog.modules)
-    for mi in 0usize..mcount {
-        if prog.modules[mi].is_std and (!entry_is_std) {
-            continue
-        }
-        let root = prog.modules[mi].file_root
-        let ridx = usize.from(root)
-        if (root == ast.INVALID_NODE) or (ridx >= Vec.len(pool.kinds)) {
-            continue
-        }
-        let mod_path = String.as_str(prog.modules[mi].path_str)
-        let start = pool.a[ridx]
-        let count = pool.b[ridx]
-        for di in 0u32..count {
-            let lidx = usize.from(start) + usize.from(di)
-            if lidx >= Vec.len(pool.lists) {
-                break
-            }
-            let decl = pool.lists[lidx]
-            let didx = usize.from(decl)
-            if (decl == ast.INVALID_NODE) or (didx >= Vec.len(pool.kinds)) or (pool.kinds[didx] != ast.NODE_TEST_DECL) {
-                continue
-            }
-            let raw_name = if pool.names[didx] != intern.INVALID_SYM {
-                intern.get(strings, pool.names[didx])
-            } else {
-                ""
-            }
-            let tname = unquote_string_literal(raw_name)
-            let full_name = if Slice.len(mod_path) == 0usize {
-                String.from_str(String.as_str(tname))
-            } else {
-                String.fmt("{}::{}", mod_path, String.as_str(tname))
-            }
-            if (Slice.len(filter) > 0usize) and
-                (!tstr.contains(String.as_str(full_name), filter)) and
-                (!tstr.contains(String.as_str(tname), filter)) {
-                continue
-            }
-            Vec.push(
-                inout discovered,
-                DiscoveredTest.{
-                    mod_id: u32.trunc(mi),
-                    decl_node: decl,
-                    test_name: move tname,
-                    full_name: move full_name,
-                },
-            )
-        }
-    }
-
-    let sel_count = Vec.len(discovered)
-    if list_only {
-        if sel_count == 0usize {
-            if String.as_str(effective_no_tests) == "error" {
-                diag.error(inout diags, "E_TEST_NONE", source.span_invalid(), "no tests matched")
-                if json_mode {
-                    let js = diag.render_json(diags, sm)
-                    let _ = os.write_stdout(String.as_str(js))
-                } else {
-                    let report = diag.render_human(diags, sm)
-                    let _ = os.write_stderr(String.as_str(report))
-                }
-                return 1
-            }
-            if (String.as_str(effective_no_tests) == "warn") and (!json_mode) {
-                let _ = os.write_stderr("warning: no tests matched\n")
-            }
-        }
-        if json_mode {
-            var out = String.with_capacity(256usize)
-            String.push_str(inout out, "{\"ok\":true,\"tests\":[")
-            for k in 0usize..sel_count {
-                if k > 0usize {
-                    String.push_str(inout out, ",")
-                }
-                diag.push_json_escaped(inout out, String.as_str(discovered[k].full_name))
-            }
-            String.push_str(inout out, "]}\n")
-            let _ = os.write_stdout(String.as_str(out))
-        } else {
-            for k in 0usize..sel_count {
-                let line = String.fmt("{}\n", String.as_str(discovered[k].full_name))
-                let _ = os.write_stdout(String.as_str(line))
-            }
-        }
-        return 0
-    }
-
-    if sel_count == 0usize {
-        if String.as_str(effective_no_tests) == "error" {
-            diag.error(inout diags, "E_TEST_NONE", source.span_invalid(), "no tests matched")
-            if json_mode {
-                let js = diag.render_json(diags, sm)
-                let _ = os.write_stdout(String.as_str(js))
-            } else {
-                let report = diag.render_human(diags, sm)
-                let _ = os.write_stderr(String.as_str(report))
-            }
-            return 1
-        }
-        if (String.as_str(effective_no_tests) == "warn") and (!json_mode) {
-            let _ = os.write_stderr("warning: no tests matched\n")
-        }
-        if json_mode {
-            let _ = os.write_stdout("{\"ok\":true,\"passed\":0,\"failed\":0,\"tests\":[]}\n")
-        } else {
-            let _ = os.write_stdout("test result: ok. 0 passed, 0 failed\n")
-        }
-        return 0
-    }
-
-    let ast_ffi = build_cache.program_has_external_ffi(prog, pool, strings)
-    let use_c = if backend_mode == BACKEND_C {
+    let ast_ffi = build_cache.program_has_external_ffi(prep.prog, pool, strings)
+    let use_c = if opts.backend_mode == cli_test.BACKEND_C {
         true
-    } else if backend_mode == BACKEND_NATIVE {
+    } else if opts.backend_mode == cli_test.BACKEND_NATIVE {
         false
     } else {
-        has_cc or ast_ffi
+        opts.has_cc or ast_ffi
     }
-
-    // Choose collision-free harness module, import aliases, and test wrapper names.
-    var test_mods = Vec.[u32].new()
-    for ti in 0usize..sel_count {
-        let mid = discovered[ti].mod_id
-        if !contains_u32(test_mods, mid) {
-            Vec.push(inout test_mods, mid)
-        }
-    }
-
-    let harness_mod_name = pick_unique_harness_mod_name(prog)
-    let tm_cnt = Vec.len(test_mods)
-    var mod_aliases = Vec.[String].with_capacity(tm_cnt)
-    for tmi in 0usize..tm_cnt {
-        let alias_name = pick_unique_import_alias(prog, String.as_str(harness_mod_name), mod_aliases, test_mods[tmi])
-        Vec.push(inout mod_aliases, move alias_name)
-    }
-
-    var wrapper_fn_names = Vec.[String].with_capacity(sel_count)
-    for ti in 0usize..sel_count {
-        let mid = discovered[ti].mod_id
-        let root = prog.modules[usize.from(mid)].file_root
-        let chosen = pick_unique_wrapper_fn_name(pool, strings, root, wrapper_fn_names, ti)
-        Vec.push(inout wrapper_fn_names, move chosen)
-    }
-
-    // Convert each selected NODE_TEST_DECL in its owning module into a pub wrapper fn.
-    for tmi in 0usize..tm_cnt {
-        let mid = test_mods[tmi]
-        let root = prog.modules[usize.from(mid)].file_root
-        let ridx = usize.from(root)
-        let start = pool.a[ridx]
-        let count = pool.b[ridx]
-        var new_decls = Vec.[u32].with_capacity(usize.from(count))
-        for di in 0u32..count {
-            let decl = pool.lists[usize.from(start) + usize.from(di)]
-            var matched_ti = sel_count
-            for ti in 0usize..sel_count {
-                if (discovered[ti].mod_id == mid) and (discovered[ti].decl_node == decl) {
-                    matched_ti = ti
-                    break
-                }
-            }
-            if matched_ti < sel_count {
-                let body = pool.a[usize.from(decl)]
-                let sp = ast.span_of(pool, decl)
-                let wfn = make_test_wrapper_fn(
-                    inout pool,
-                    inout strings,
-                    String.as_str(wrapper_fn_names[matched_ti]),
-                    body,
-                    sp,
-                )
-                Vec.push(inout new_decls, wfn)
-            } else {
-                Vec.push(inout new_decls, decl)
-            }
-        }
-        let nl = ast.add_list(inout pool, Vec.as_slice(new_decls))
-        pool.a[ridx] = nl.start
-        pool.b[ridx] = nl.count
-    }
-
-    // Synthesize an entry harness module that dispatches one test by argv[1] index.
-    var hsrc = String.with_capacity(512usize)
-    let mod_hdr = String.fmt("module {}\n", String.as_str(harness_mod_name))
-    String.push_str(inout hsrc, String.as_str(mod_hdr))
-    String.push_str(inout hsrc, "fn main(args: view [Str]) -> i32 needs Alloc, Tasks, Threads, Blocking, Clock, Rng {\n")
-    String.push_str(inout hsrc, "    if Slice.len(args) < 2usize {\n        return 2\n    }\n    let sel = args[1usize]\n")
-    for ti in 0usize..sel_count {
-        let mid = discovered[ti].mod_id
-        let aidx = find_mod_alias_index(test_mods, mid)
-        let call_line = String.fmt(
-            "    if sel == \"{}\" {{\n        {}.{}()\n        return 0\n    }}\n",
-            ti,
-            String.as_str(mod_aliases[aidx]),
-            String.as_str(wrapper_fn_names[ti]),
-        )
-        String.push_str(inout hsrc, String.as_str(call_line))
-    }
-    String.push_str(inout hsrc, "    2\n}\n")
-
-    let hfid = source.add_file_str(inout sm, "<test_harness>", String.as_str(hsrc))
-    let htoks = lexer.lex_file(hfid, sm, inout strings, inout diags)
-    let hroot = parser.parse_file(htoks, sm, inout strings, inout pool, inout diags)
-    if diag.has_errors(diags) or (hroot == ast.INVALID_NODE) {
-        if diag.has_errors(diags) {
-            if json_mode {
-                let js = diag.render_json(diags, sm)
-                let _ = os.write_stdout(String.as_str(js))
-            } else {
-                let report = diag.render_human(diags, sm)
-                let _ = os.write_stderr(String.as_str(report))
-            }
-        } else {
-            emit_test_error(json_mode, "failed to parse synthetic test harness")
-        }
-        return 1
-    }
-
-    var himports = Vec.[modules.ModuleImport].with_capacity(tm_cnt)
-    for tmi in 0usize..tm_cnt {
-        let mid = test_mods[tmi]
-        let alias_sym = intern.intern(inout strings, String.as_str(mod_aliases[tmi]))
-        Vec.push(
-            inout himports,
-            modules.ModuleImport.{ alias: alias_sym, target_mod: mid, span: source.span_invalid() },
-        )
-    }
-
-    let hmod_id = u32.trunc(Vec.len(prog.modules))
-    let hpath_sym = intern.intern(inout strings, String.as_str(harness_mod_name))
-    let hmod_copy1 = String.from_str(String.as_str(harness_mod_name))
-    let hmod_copy2 = String.from_str(String.as_str(harness_mod_name))
-    Vec.push(
-        inout prog.modules,
-        modules.LoadedModule.{
-            id: hmod_id,
-            path_str: move hmod_copy1,
-            local_path: move hmod_copy2,
-            path_sym: hpath_sym,
-            file_path: String.from_str("<test_harness>"),
-            package_root: String.new(),
-            file_id: hfid,
-            file_root: hroot,
-            is_std: false,
-            package_ffi_allowed: true,
-            imports: move himports,
-        },
-    )
-    prog.entry_module_id = hmod_id
-
-    let sr = sema.check_program(inout pool, prog, inout strings, inout diags)
-    if diag.has_errors(diags) {
-        if json_mode {
-            let js = diag.render_json(diags, sm)
-            let _ = os.write_stdout(String.as_str(js))
-        } else {
-            let report = diag.render_human(diags, sm)
-            let _ = os.write_stderr(String.as_str(report))
-        }
-        return 1
-    }
-
-    let final_use_c = use_c or ((backend_mode == BACKEND_AUTO) and (program_uses_ffi(prog, pool, strings, sr) or (Vec.len(sr.cap_calls) > 0usize)))
+    let final_use_c = use_c or ((opts.backend_mode == cli_test.BACKEND_AUTO) and (program_uses_ffi(prep.prog, pool, strings, prep.sr) or (Vec.len(prep.sr.cap_calls) > 0usize)))
 
     let tmp_dir = match os.make_temp_dir("stria_test") {
         .Some(d) => move d,
         .None => {
-            emit_test_error(json_mode, "failed to create temporary directory")
+            cli_test.emit_test_error(opts.json_mode, "failed to create temporary directory")
             return 1
         }
     }
@@ -2155,16 +1463,16 @@ pub fn run_test(args: view [Str]) -> i32 needs Alloc {
     if final_use_c {
         var c_err = String.new()
         built_ok = compile_c11_output(
-            prog,
+            prep.prog,
             pool,
             strings,
-            sr,
+            prep.sr,
             sm,
             String.as_str(bin_path),
             EMIT_EXE,
             "",
             false,
-            cc_arg,
+            String.as_str(opts.cc_arg),
             false,
             false,
             false,
@@ -2174,137 +1482,36 @@ pub fn run_test(args: view [Str]) -> i32 needs Alloc {
         if !built_ok {
             let _ = os.remove_dir_all(tmp_s)
             if diag.has_errors(diags) {
-                if json_mode {
-                    let js = diag.render_json(diags, sm)
-                    let _ = os.write_stdout(String.as_str(js))
-                } else {
-                    let report = diag.render_human(diags, sm)
-                    let _ = os.write_stderr(String.as_str(report))
-                }
+                cli_test.emit_test_diags(opts.json_mode, diags, sm)
             } else if !String.is_empty(c_err) {
-                emit_test_error(json_mode, String.as_str(c_err))
+                cli_test.emit_test_error(opts.json_mode, String.as_str(c_err))
             } else {
-                emit_test_error(json_mode, "C compiler/linker failed")
+                cli_test.emit_test_error(opts.json_mode, "C compiler/linker failed")
             }
             return 1
         }
     } else {
-        let out_bytes = emit_native_bytes(pool, strings, sr, "x86_64-linux-elf", false, inout diags)
+        let out_bytes = emit_native_bytes(pool, strings, prep.sr, "x86_64-linux-elf", false, inout diags)
         if diag.has_errors(diags) or (Vec.len(out_bytes) == 0usize) {
             let _ = os.remove_dir_all(tmp_s)
             if diag.has_errors(diags) {
-                if json_mode {
-                    let js = diag.render_json(diags, sm)
-                    let _ = os.write_stdout(String.as_str(js))
-                } else {
-                    let report = diag.render_human(diags, sm)
-                    let _ = os.write_stderr(String.as_str(report))
-                }
+                cli_test.emit_test_diags(opts.json_mode, diags, sm)
             } else {
-                emit_test_error(json_mode, "native emitter produced empty output")
+                cli_test.emit_test_error(opts.json_mode, "native emitter produced empty output")
             }
             return 1
         }
         built_ok = os.write_executable_file(String.as_str(bin_path), Vec.as_slice(out_bytes))
         if !built_ok {
             let _ = os.remove_dir_all(tmp_s)
-            emit_test_error(json_mode, "failed to write test harness executable")
+            cli_test.emit_test_error(opts.json_mode, "failed to write test harness executable")
             return 1
         }
     }
 
-    var results = Vec.[TestExecResult].with_capacity(sel_count)
-    var passed_cnt: u64 = 0u64
-    var failed_cnt: u64 = 0u64
-
-    for ti in 0usize..sel_count {
-        var run_args = Vec.[String].with_capacity(1usize)
-        Vec.push(inout run_args, String.fmt("{}", ti))
-        let t0 = os.clock_monotonic_ns()
-        let exec_res = os.spawn_capture_strings(String.as_str(bin_path), run_args)
-        let t1 = os.clock_monotonic_ns()
-        let dur_ns = if (t0 >= 0i64) and (t1 >= t0) { u64.trunc(t1 - t0) } else { 0u64 }
-
-        let passed = exec_res.ok and (exec_res.exit_code == 0)
-        let fname = String.as_str(discovered[ti].full_name)
-        var err_msg = String.new()
-        if passed {
-            passed_cnt = passed_cnt + 1u64
-            if !json_mode {
-                if !String.is_empty(exec_res.stdout) {
-                    let _ = os.write_stdout(String.as_str(exec_res.stdout))
-                }
-                let line = String.fmt("PASS {}\n", fname)
-                let _ = os.write_stdout(String.as_str(line))
-            }
-        } else {
-            failed_cnt = failed_cnt + 1u64
-            let trimmed_err = tstr.trim_end(String.as_str(exec_res.stderr))
-            if Slice.len(trimmed_err) > 0usize {
-                err_msg = String.from_str(trimmed_err)
-            } else if exec_res.ok {
-                err_msg = String.fmt("test exited with status {}", exec_res.exit_code)
-            } else {
-                err_msg = String.from_str("failed to spawn test harness")
-            }
-            if !json_mode {
-                if !String.is_empty(exec_res.stdout) {
-                    let _ = os.write_stdout(String.as_str(exec_res.stdout))
-                }
-                let line = String.fmt("FAIL {}\n", fname)
-                let _ = os.write_stdout(String.as_str(line))
-                let eline = String.fmt("  {}\n", String.as_str(err_msg))
-                let _ = os.write_stderr(String.as_str(eline))
-            }
-        }
-        Vec.push(
-            inout results,
-            TestExecResult.{
-                name: String.from_str(fname),
-                passed: passed,
-                duration_ns: dur_ns,
-                error: move err_msg,
-            },
-        )
-    }
-
+    let rc = cli_test.execute_and_report(String.as_str(bin_path), prep.discovered, opts.json_mode)
     let _ = os.remove_dir_all(tmp_s)
-
-    let all_ok = failed_cnt == 0u64
-    if json_mode {
-        var js = String.with_capacity(256usize)
-        String.push_str(inout js, "{\"ok\":")
-        String.push_str(inout js, if all_ok { "true" } else { "false" })
-        String.push_str(inout js, ",\"passed\":")
-        diag.push_u64_dec(inout js, passed_cnt)
-        String.push_str(inout js, ",\"failed\":")
-        diag.push_u64_dec(inout js, failed_cnt)
-        String.push_str(inout js, ",\"tests\":[")
-        let rn = Vec.len(results)
-        for ri in 0usize..rn {
-            if ri > 0usize {
-                String.push_str(inout js, ",")
-            }
-            String.push_str(inout js, "{\"name\":")
-            diag.push_json_escaped(inout js, String.as_str(results[ri].name))
-            String.push_str(inout js, ",\"passed\":")
-            String.push_str(inout js, if results[ri].passed { "true" } else { "false" })
-            String.push_str(inout js, ",\"duration_ms\":")
-            push_ms_3dec(inout js, results[ri].duration_ns)
-            if (!results[ri].passed) and (!String.is_empty(results[ri].error)) {
-                String.push_str(inout js, ",\"error\":")
-                diag.push_json_escaped(inout js, String.as_str(results[ri].error))
-            }
-            String.push_str(inout js, "}")
-        }
-        String.push_str(inout js, "]}\n")
-        let _ = os.write_stdout(String.as_str(js))
-    } else {
-        let status = if all_ok { "ok" } else { "FAILED" }
-        let summary = String.fmt("test result: {}. {} passed, {} failed\n", status, passed_cnt, failed_cnt)
-        let _ = os.write_stdout(String.as_str(summary))
-    }
-    if all_ok { 0 } else { 1 }
+    rc
 }
 
 test "cli workflow helpers validate package names module idents and string unquoting" {
@@ -2326,9 +1533,9 @@ test "cli workflow helpers validate package names module idents and string unquo
     let m4 = sanitize_module_ident("test")
     assert(String.as_str(m4) == "pkg_test")
 
-    let u1 = unquote_string_literal("\"hello\\nworld\"")
+    let u1 = cli_test.unquote_string_literal("\"hello\\nworld\"")
     assert(String.as_str(u1) == "hello\nworld")
-    let u2 = unquote_string_literal("\"a\\\"b\\\\c\"")
+    let u2 = cli_test.unquote_string_literal("\"a\\\"b\\\\c\"")
     assert(String.as_str(u2) == "a\"b\\c")
     assert(is_safe_output_stem("demo"))
     assert(!is_safe_output_stem("../bad"))
