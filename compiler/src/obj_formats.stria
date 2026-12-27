@@ -3,11 +3,31 @@
 
 module obj_formats
 
+import std/encoding/bin as bin
+
 pub const ARCH_X86_64: u8 = 0u8
 pub const ARCH_AARCH64: u8 = 1u8
 
 pub const ELF_OSABI_SYSV: u8 = 0u8
 pub const ELF_OSABI_FREEBSD: u8 = 9u8
+
+pub const ELF_BASE_VADDR: u64 = 0x400000u64
+pub const ELF_PAGE_SIZE_X86_64: u64 = 0x1000u64
+pub const ELF_PAGE_SIZE_AARCH64: u64 = 0x10000u64
+pub const ELF_EHDR_SIZE: u64 = 64u64
+pub const ELF_PHDR_SIZE: u64 = 56u64
+// Exact .text file offset for a 3-segment SysV ELF64 executable (code, rodata, rw/bss): align_up(64 + 3*56, 16) = 240.
+pub const TEXT_FILE_OFF_3SEG: u32 = 240u32
+
+pub const ELF_ET_EXEC: u16 = 2u16
+pub const ELF_EM_X86_64: u16 = 62u16
+pub const ELF_EM_AARCH64: u16 = 183u16
+pub const ELF_PT_LOAD: u32 = 1u32
+pub const ELF_PT_NOTE: u32 = 4u32
+
+pub const ELF_PF_X: u32 = 1u32
+pub const ELF_PF_W: u32 = 2u32
+pub const ELF_PF_R: u32 = 4u32
 
 pub struct ObjSymbol {
     name: String,
@@ -20,6 +40,13 @@ pub struct X86RodataFixup {
     patch_offset: u32,
     next_ip_offset: u32,
     rodata_offset: u32,
+}
+
+@flat
+pub struct X86RwFixup {
+    patch_offset: u32,
+    next_ip_offset: u32,
+    rw_offset: u32,
 }
 
 @flat
@@ -38,6 +65,7 @@ pub struct MachinePayload {
     entry_offset: u32,
     symbols: Vec[ObjSymbol],
     x86_rodata_fixups: Vec[X86RodataFixup],
+    x86_rw_fixups: Vec[X86RwFixup],
     arm64_rodata_fixups: Vec[Arm64RodataFixup],
 }
 
@@ -69,17 +97,21 @@ fn fits_u32(v: u64) -> bool {
 }
 
 fn validate_arch_fixups(in payload: MachinePayload) -> bool {
+    if (payload.arch != ARCH_X86_64) and (payload.arch != ARCH_AARCH64) {
+        return false
+    }
     if (payload.arch == ARCH_X86_64) and (Vec.len(payload.arm64_rodata_fixups) > 0usize) {
         return false
     }
-    if (payload.arch == ARCH_AARCH64) and (Vec.len(payload.x86_rodata_fixups) > 0usize) {
+    if (payload.arch == ARCH_AARCH64) and
+        ((Vec.len(payload.x86_rodata_fixups) > 0usize) or (Vec.len(payload.x86_rw_fixups) > 0usize)) {
         return false
     }
     true
 }
 
 fn push_macho_reloc(
-    inout relocs: Vec[u8],
+    inout relocs: bin.BinWriter,
     r_address: u32,
     r_symbolnum: u32,
     pcrel: bool,
@@ -87,70 +119,69 @@ fn push_macho_reloc(
     is_extern: bool,
     r_type: u8,
 ) needs Alloc {
-    push_u32_le(inout relocs, r_address)
+    bin.BinWriter.write_u32_le(inout relocs, r_address)
     var bits = r_symbolnum & 0x00FFFFFFu32
     if pcrel { bits = bits | (1u32 << 24u32) }
     bits = bits | ((u32.from(r_length) & 3u32) << 25u32)
     if is_extern { bits = bits | (1u32 << 27u32) }
     bits = bits | ((u32.from(r_type) & 0xFu32) << 28u32)
-    push_u32_le(inout relocs, bits)
+    bin.BinWriter.write_u32_le(inout relocs, bits)
 }
 
-fn push_u16_le(inout out: Vec[u8], v: u16) needs Alloc {
-    Vec.push(inout out, u8.trunc(v & 0xFFu16))
-    Vec.push(inout out, u8.trunc((v >> 8u16) & 0xFFu16))
-}
-
-fn push_u32_le(inout out: Vec[u8], v: u32) needs Alloc {
-    Vec.push(inout out, u8.trunc(v & 0xFFu32))
-    Vec.push(inout out, u8.trunc((v >> 8u32) & 0xFFu32))
-    Vec.push(inout out, u8.trunc((v >> 16u32) & 0xFFu32))
-    Vec.push(inout out, u8.trunc((v >> 24u32) & 0xFFu32))
-}
-
-fn push_u64_le(inout out: Vec[u8], v: u64) needs Alloc {
-    push_u32_le(inout out, u32.trunc(v & 0xFFFFFFFFu64))
-    push_u32_le(inout out, u32.trunc((v >> 32u64) & 0xFFFFFFFFu64))
-}
-
-fn push_fixed_name(inout out: Vec[u8], s: Str, width: usize) needs Alloc {
+fn push_fixed_name(inout out: bin.BinWriter, s: Str, width: usize) needs Alloc {
     let n = Slice.len(s)
     for i in 0usize..width {
         if i < n {
-            Vec.push(inout out, s[i])
+            bin.BinWriter.write_u8(inout out, s[i])
         } else {
-            Vec.push(inout out, 0u8)
+            bin.BinWriter.write_u8(inout out, 0u8)
         }
     }
 }
 
-fn pad_to(inout out: Vec[u8], target_len: usize) needs Alloc {
+fn pad_to(inout out: bin.BinWriter, target_len: usize) needs Alloc {
     loop {
-        if Vec.len(out) >= target_len {
+        if bin.BinWriter.len(out) >= target_len {
             break
         }
-        Vec.push(inout out, 0u8)
+        bin.BinWriter.write_u8(inout out, 0u8)
     }
-}
-
-fn read_u32_le(bytes: view [u8], off: usize) -> u32 {
-    u32.from(bytes[off]) |
-    (u32.from(bytes[off + 1usize]) << 8u32) |
-    (u32.from(bytes[off + 2usize]) << 16u32) |
-    (u32.from(bytes[off + 3usize]) << 24u32)
-}
-
-fn patch_u32_le(inout buf: Vec[u8], off: usize, v: u32) {
-    buf[off] = u8.trunc(v & 0xFFu32)
-    buf[off + 1usize] = u8.trunc((v >> 8u32) & 0xFFu32)
-    buf[off + 2usize] = u8.trunc((v >> 16u32) & 0xFFu32)
-    buf[off + 3usize] = u8.trunc((v >> 24u32) & 0xFFu32)
 }
 
 fn copy_bytes(src: view [u8]) -> Vec[u8] needs Alloc {
     var dst = Vec.[u8].with_capacity(Slice.len(src))
     Vec.extend_from_slice(inout dst, src)
     dst
+}
+
+fn patch_x86_rip32(
+    inout text_mut: view mut [u8],
+    patch_offset: u32,
+    next_ip_offset: u32,
+    text_vaddr: u64,
+    target_va: u64,
+) -> bool {
+    let next_off = u64.from(next_ip_offset)
+    if next_off > (0xFFFFFFFFFFFFFFFFu64 - text_vaddr) {
+        return false
+    }
+    let next_va = text_vaddr + next_off
+    var disp_u32: u32 = 0u32
+    if target_va >= next_va {
+        let delta = target_va - next_va
+        if delta > 2147483647u64 {
+            return false
+        }
+        disp_u32 = u32.trunc(delta)
+    } else {
+        let delta = next_va - target_va
+        if delta > 2147483648u64 {
+            return false
+        }
+        disp_u32 = 0u32 -% u32.trunc(delta)
+    }
+    bin.write_u32_le(inout text_mut, usize.from(patch_offset), disp_u32)
+    true
 }
 
 fn patch_x86_rodata(
@@ -162,19 +193,51 @@ fn patch_x86_rodata(
 ) -> bool {
     let tlen = u64.from(Vec.len(text))
     let n = Slice.len(fixups)
+    var text_mut = Vec.as_mut_slice(inout text)
     for i in 0usize..n {
         let fx = fixups[i]
         if (rodata_size == 0u64) or (u64.from(fx.rodata_offset) > rodata_size) or
             ((u64.from(fx.patch_offset) + 4u64) > tlen) or (u64.from(fx.next_ip_offset) > tlen) {
             return false
         }
-        let target_va = rodata_vaddr + u64.from(fx.rodata_offset)
-        let next_va = text_vaddr + u64.from(fx.next_ip_offset)
-        let disp = i64.trunc(target_va) - i64.trunc(next_va)
-        if (disp < -2147483648i64) or (disp > 2147483647i64) {
+        if !patch_x86_rip32(
+            inout text_mut,
+            fx.patch_offset,
+            fx.next_ip_offset,
+            text_vaddr,
+            rodata_vaddr + u64.from(fx.rodata_offset),
+        ) {
             return false
         }
-        patch_u32_le(inout text, usize.from(fx.patch_offset), bitcast.[u32](i32.trunc(disp)))
+    }
+    true
+}
+
+fn patch_x86_rw(
+    inout text: Vec[u8],
+    fixups: view [X86RwFixup],
+    text_vaddr: u64,
+    rw_vaddr: u64,
+    rw_memsz: u64,
+) -> bool {
+    let tlen = u64.from(Vec.len(text))
+    let n = Slice.len(fixups)
+    var text_mut = Vec.as_mut_slice(inout text)
+    for i in 0usize..n {
+        let fx = fixups[i]
+        if (rw_memsz == 0u64) or (u64.from(fx.rw_offset) >= rw_memsz) or
+            ((u64.from(fx.patch_offset) + 4u64) > tlen) or (u64.from(fx.next_ip_offset) > tlen) {
+            return false
+        }
+        if !patch_x86_rip32(
+            inout text_mut,
+            fx.patch_offset,
+            fx.next_ip_offset,
+            text_vaddr,
+            rw_vaddr + u64.from(fx.rw_offset),
+        ) {
+            return false
+        }
     }
     true
 }
@@ -188,6 +251,7 @@ fn patch_arm64_rodata(
 ) -> bool {
     let tlen = u64.from(Vec.len(text))
     let n = Slice.len(fixups)
+    var text_mut = Vec.as_mut_slice(inout text)
     for i in 0usize..n {
         let fx = fixups[i]
         if (rodata_size == 0u64) or (u64.from(fx.rodata_offset) > rodata_size) or
@@ -206,18 +270,26 @@ fn patch_arm64_rodata(
         let imm = u32.trunc(bitcast.[u64](page_delta))
         let immlo = imm & 3u32
         let immhi = (imm >> 2u32) & 0x7FFFFu32
-        let adrp_word = read_u32_le(Vec.as_slice(text), usize.from(fx.adrp_offset))
-        patch_u32_le(inout text, usize.from(fx.adrp_offset), (adrp_word & 0x9F00001Fu32) | (immlo << 29u32) | (immhi << 5u32))
+        let adrp_word = bin.read_u32_le(Slice.as_view(text_mut), usize.from(fx.adrp_offset))
+        bin.write_u32_le(
+            inout text_mut,
+            usize.from(fx.adrp_offset),
+            (adrp_word & 0x9F00001Fu32) | (immlo << 29u32) | (immhi << 5u32),
+        )
 
         let page_off = u32.trunc(target_va & 0xFFFu64)
-        let add_word = read_u32_le(Vec.as_slice(text), usize.from(fx.add_offset))
-        patch_u32_le(inout text, usize.from(fx.add_offset), (add_word & 0xFFC003FFu32) | (page_off << 10u32))
+        let add_word = bin.read_u32_le(Slice.as_view(text_mut), usize.from(fx.add_offset))
+        bin.write_u32_le(
+            inout text_mut,
+            usize.from(fx.add_offset),
+            (add_word & 0xFFC003FFu32) | (page_off << 10u32),
+        )
     }
     true
 }
 
 fn push_phdr(
-    inout out: Vec[u8],
+    inout out: bin.BinWriter,
     p_type: u32,
     p_flags: u32,
     p_offset: u64,
@@ -226,16 +298,18 @@ fn push_phdr(
     p_memsz: u64,
     p_align: u64,
 ) needs Alloc {
-    push_u32_le(inout out, p_type)
-    push_u32_le(inout out, p_flags)
-    push_u64_le(inout out, p_offset)
-    push_u64_le(inout out, p_vaddr)
-    push_u64_le(inout out, p_vaddr)
-    push_u64_le(inout out, p_filesz)
-    push_u64_le(inout out, p_memsz)
-    push_u64_le(inout out, p_align)
+    bin.BinWriter.write_u32_le(inout out, p_type)
+    bin.BinWriter.write_u32_le(inout out, p_flags)
+    bin.BinWriter.write_u64_le(inout out, p_offset)
+    bin.BinWriter.write_u64_le(inout out, p_vaddr)
+    bin.BinWriter.write_u64_le(inout out, p_vaddr)
+    bin.BinWriter.write_u64_le(inout out, p_filesz)
+    bin.BinWriter.write_u64_le(inout out, p_memsz)
+    bin.BinWriter.write_u64_le(inout out, p_align)
 }
 
+// Builds a standalone static ELF64 executable image for Linux or FreeBSD.
+// Resolves .rodata and .data/.bss fixups against final segment virtual addresses.
 pub fn build_elf64_executable_for_os(in payload: MachinePayload, os_abi: u8) -> Option[Vec[u8]] needs Alloc {
     if (os_abi != ELF_OSABI_SYSV) and (os_abi != ELF_OSABI_FREEBSD) {
         return Option.[Vec[u8]].None
@@ -249,10 +323,7 @@ pub fn build_elf64_executable_for_os(in payload: MachinePayload, os_abi: u8) -> 
     }
 
     let is_freebsd = os_abi == ELF_OSABI_FREEBSD
-    let base_vaddr: u64 = 0x400000u64
-    let page_size: u64 = if payload.arch == ARCH_AARCH64 { 0x10000u64 } else { 0x1000u64 }
-    let ehdr_size: u64 = 64u64
-    let phdr_size: u64 = 56u64
+    let page_size: u64 = if payload.arch == ARCH_AARCH64 { ELF_PAGE_SIZE_AARCH64 } else { ELF_PAGE_SIZE_X86_64 }
     let freebsd_note_size: u64 = 24u64
 
     let rodata_len = u64.from(Vec.len(payload.rodata))
@@ -260,29 +331,36 @@ pub fn build_elf64_executable_for_os(in payload: MachinePayload, os_abi: u8) -> 
     if data_len > (0xFFFFFFFFFFFFFFFFu64 - payload.bss_size) {
         return Option.[Vec[u8]].None
     }
+    let rw_memsz = data_len + payload.bss_size
     let has_rodata = rodata_len > 0u64
-    let has_rw = (data_len > 0u64) or (payload.bss_size > 0u64)
+    let has_rw = rw_memsz > 0u64
 
     var phnum: u16 = 1u16
     if has_rodata { phnum = phnum + 1u16 }
     if has_rw { phnum = phnum + 1u16 }
     if is_freebsd { phnum = phnum + 1u16 }
 
-    let headers_end = ehdr_size + (u64.from(phnum) * phdr_size)
+    let headers_end = ELF_EHDR_SIZE + (u64.from(phnum) * ELF_PHDR_SIZE)
     let note_file_off = headers_end
-    let note_vaddr = base_vaddr + note_file_off
+    let note_vaddr = ELF_BASE_VADDR + note_file_off
     let text_align_base = if is_freebsd { note_file_off + freebsd_note_size } else { headers_end }
     var text_file_off: u64 = 0u64
     match checked_align_up(text_align_base, 16u64) {
         .Some(v) => { text_file_off = v }
         .None => { return Option.[Vec[u8]].None }
     }
+    if (!is_freebsd) and (phnum == 3u16) and (text_file_off != u64.from(TEXT_FILE_OFF_3SEG)) {
+        return Option.[Vec[u8]].None
+    }
     if text_len > (0xFFFFFFFFFFFFFFFFu64 - text_file_off) {
         return Option.[Vec[u8]].None
     }
-    let text_vaddr = base_vaddr + text_file_off
-    let entry_vaddr = text_vaddr + u64.from(payload.entry_offset)
     let seg0_end = text_file_off + text_len
+    if seg0_end > (0xFFFFFFFFFFFFFFFFu64 - ELF_BASE_VADDR) {
+        return Option.[Vec[u8]].None
+    }
+    let text_vaddr = ELF_BASE_VADDR + text_file_off
+    let entry_vaddr = text_vaddr + u64.from(payload.entry_offset)
 
     var rodata_file_off: u64 = 0u64
     var rodata_vaddr: u64 = 0u64
@@ -292,10 +370,14 @@ pub fn build_elf64_executable_for_os(in payload: MachinePayload, os_abi: u8) -> 
             .Some(v) => { rodata_file_off = v }
             .None => { return Option.[Vec[u8]].None }
         }
-        if rodata_len > (0xFFFFFFFFFFFFFFFFu64 - rodata_file_off) {
+        if (rodata_file_off > (0xFFFFFFFFFFFFFFFFu64 - ELF_BASE_VADDR)) or
+            (rodata_len > (0xFFFFFFFFFFFFFFFFu64 - rodata_file_off)) {
             return Option.[Vec[u8]].None
         }
-        rodata_vaddr = base_vaddr + rodata_file_off
+        rodata_vaddr = ELF_BASE_VADDR + rodata_file_off
+        if rodata_len > (0xFFFFFFFFFFFFFFFFu64 - rodata_vaddr) {
+            return Option.[Vec[u8]].None
+        }
         prev_end = rodata_file_off + rodata_len
     }
 
@@ -306,7 +388,14 @@ pub fn build_elf64_executable_for_os(in payload: MachinePayload, os_abi: u8) -> 
             .Some(v) => { rw_file_off = v }
             .None => { return Option.[Vec[u8]].None }
         }
-        rw_vaddr = base_vaddr + rw_file_off
+        if (rw_file_off > (0xFFFFFFFFFFFFFFFFu64 - ELF_BASE_VADDR)) or
+            (data_len > (0xFFFFFFFFFFFFFFFFu64 - rw_file_off)) {
+            return Option.[Vec[u8]].None
+        }
+        rw_vaddr = ELF_BASE_VADDR + rw_file_off
+        if rw_memsz > (0xFFFFFFFFFFFFFFFFu64 - rw_vaddr) {
+            return Option.[Vec[u8]].None
+        }
     }
 
     var text = copy_bytes(Vec.as_slice(payload.text))
@@ -316,6 +405,9 @@ pub fn build_elf64_executable_for_os(in payload: MachinePayload, os_abi: u8) -> 
         }
     } else {
         if !patch_x86_rodata(inout text, Vec.as_slice(payload.x86_rodata_fixups), text_vaddr, rodata_vaddr, rodata_len) {
+            return Option.[Vec[u8]].None
+        }
+        if !patch_x86_rw(inout text, Vec.as_slice(payload.x86_rw_fixups), text_vaddr, rw_vaddr, rw_memsz) {
             return Option.[Vec[u8]].None
         }
     }
@@ -328,67 +420,80 @@ pub fn build_elf64_executable_for_os(in payload: MachinePayload, os_abi: u8) -> 
         seg0_end
     }
 
-    var out = Vec.[u8].with_capacity(usize.trunc(total_size))
-    Vec.push(inout out, 0x7Fu8)
-    Vec.push(inout out, 'E')
-    Vec.push(inout out, 'L')
-    Vec.push(inout out, 'F')
-    Vec.push(inout out, 2u8) // ELFCLASS64
-    Vec.push(inout out, 1u8) // ELFDATA2LSB
-    Vec.push(inout out, 1u8) // EV_CURRENT
-    Vec.push(inout out, os_abi) // EI_OSABI
+    var out = bin.BinWriter.with_capacity(usize.trunc(total_size))
+    // Elf64_Ehdr (64 bytes).
+    bin.BinWriter.write_u8(inout out, 0x7Fu8)
+    bin.BinWriter.write_u8(inout out, 'E')
+    bin.BinWriter.write_u8(inout out, 'L')
+    bin.BinWriter.write_u8(inout out, 'F')
+    bin.BinWriter.write_u8(inout out, 2u8) // ELFCLASS64
+    bin.BinWriter.write_u8(inout out, 1u8) // ELFDATA2LSB
+    bin.BinWriter.write_u8(inout out, 1u8) // EV_CURRENT
+    bin.BinWriter.write_u8(inout out, os_abi) // EI_OSABI
     for _ in 0usize..8usize {
-        Vec.push(inout out, 0u8)
+        bin.BinWriter.write_u8(inout out, 0u8)
     }
-    push_u16_le(inout out, 2u16) // ET_EXEC
-    let machine: u16 = if payload.arch == ARCH_AARCH64 { 183u16 } else { 62u16 }
-    push_u16_le(inout out, machine)
-    push_u32_le(inout out, 1u32)
-    push_u64_le(inout out, entry_vaddr)
-    push_u64_le(inout out, ehdr_size)
-    push_u64_le(inout out, 0u64)
-    push_u32_le(inout out, 0u32)
-    push_u16_le(inout out, 64u16)
-    push_u16_le(inout out, 56u16)
-    push_u16_le(inout out, phnum)
-    push_u16_le(inout out, 0u16)
-    push_u16_le(inout out, 0u16)
-    push_u16_le(inout out, 0u16)
+    bin.BinWriter.write_u16_le(inout out, ELF_ET_EXEC)
+    let machine: u16 = if payload.arch == ARCH_AARCH64 { ELF_EM_AARCH64 } else { ELF_EM_X86_64 }
+    bin.BinWriter.write_u16_le(inout out, machine)
+    bin.BinWriter.write_u32_le(inout out, 1u32) // EV_CURRENT
+    bin.BinWriter.write_u64_le(inout out, entry_vaddr)
+    bin.BinWriter.write_u64_le(inout out, ELF_EHDR_SIZE) // e_phoff
+    bin.BinWriter.write_u64_le(inout out, 0u64) // e_shoff
+    bin.BinWriter.write_u32_le(inout out, 0u32) // e_flags
+    bin.BinWriter.write_u16_le(inout out, u16.trunc(ELF_EHDR_SIZE))
+    bin.BinWriter.write_u16_le(inout out, u16.trunc(ELF_PHDR_SIZE))
+    bin.BinWriter.write_u16_le(inout out, phnum)
+    bin.BinWriter.write_u16_le(inout out, 0u16) // e_shentsize
+    bin.BinWriter.write_u16_le(inout out, 0u16) // e_shnum
+    bin.BinWriter.write_u16_le(inout out, 0u16) // e_shstrndx
 
-    push_phdr(inout out, 1u32, 5u32, 0u64, base_vaddr, seg0_end, seg0_end, page_size)
+    // PT_LOAD segment 0: ELF headers and .text (PF_R | PF_X).
+    push_phdr(inout out, ELF_PT_LOAD, ELF_PF_R | ELF_PF_X, 0u64, ELF_BASE_VADDR, seg0_end, seg0_end, page_size)
+    // PT_LOAD segment 1: .rodata (PF_R).
     if has_rodata {
-        push_phdr(inout out, 1u32, 4u32, rodata_file_off, rodata_vaddr, rodata_len, rodata_len, page_size)
+        push_phdr(inout out, ELF_PT_LOAD, ELF_PF_R, rodata_file_off, rodata_vaddr, rodata_len, rodata_len, page_size)
     }
+    // PT_LOAD segment 2: .data and .bss (PF_R | PF_W).
     if has_rw {
-        push_phdr(inout out, 1u32, 6u32, rw_file_off, rw_vaddr, data_len, data_len + payload.bss_size, page_size)
+        push_phdr(
+            inout out,
+            ELF_PT_LOAD,
+            ELF_PF_R | ELF_PF_W,
+            rw_file_off,
+            rw_vaddr,
+            data_len,
+            rw_memsz,
+            page_size,
+        )
     }
     if is_freebsd {
         // Place PT_NOTE inside the first mapped page so the FreeBSD loader reads the ABI brand note.
-        push_phdr(inout out, 4u32, 4u32, note_file_off, note_vaddr, freebsd_note_size, freebsd_note_size, 4u64)
+        push_phdr(inout out, ELF_PT_NOTE, ELF_PF_R, note_file_off, note_vaddr, freebsd_note_size, freebsd_note_size, 4u64)
     }
 
     if is_freebsd {
         pad_to(inout out, usize.trunc(note_file_off))
-        push_u32_le(inout out, 8u32) // n_namesz: "FreeBSD\0"
-        push_u32_le(inout out, 4u32) // n_descsz: u32 ABI version
-        push_u32_le(inout out, 1u32) // NT_FREEBSD_ABI_TAG
+        bin.BinWriter.write_u32_le(inout out, 8u32) // n_namesz: "FreeBSD\0"
+        bin.BinWriter.write_u32_le(inout out, 4u32) // n_descsz: u32 ABI version
+        bin.BinWriter.write_u32_le(inout out, 1u32) // NT_FREEBSD_ABI_TAG
         push_fixed_name(inout out, "FreeBSD", 8usize)
-        push_u32_le(inout out, 1400000u32) // FreeBSD 14.0 ABI version
+        bin.BinWriter.write_u32_le(inout out, 1400000u32) // FreeBSD 14.0 ABI version
     }
 
     pad_to(inout out, usize.trunc(text_file_off))
-    Vec.extend_from_slice(inout out, Vec.as_slice(text))
+    bin.BinWriter.write_bytes(inout out, Vec.as_slice(text))
     if has_rodata {
         pad_to(inout out, usize.trunc(rodata_file_off))
-        Vec.extend_from_slice(inout out, Vec.as_slice(payload.rodata))
+        bin.BinWriter.write_bytes(inout out, Vec.as_slice(payload.rodata))
     }
     if has_rw {
         pad_to(inout out, usize.trunc(rw_file_off))
         if data_len > 0u64 {
-            Vec.extend_from_slice(inout out, Vec.as_slice(payload.data))
+            bin.BinWriter.write_bytes(inout out, Vec.as_slice(payload.data))
         }
     }
-    Option.[Vec[u8]].Some(move out)
+    Option.[Vec[u8]].Some(bin.BinWriter.to_vec(out))
 }
 
 pub fn build_elf64_executable(in payload: MachinePayload) -> Option[Vec[u8]] needs Alloc {
@@ -403,7 +508,7 @@ pub fn build_pe32plus_executable(in payload: MachinePayload) -> Option[Vec[u8]] 
     if (payload.arch != ARCH_X86_64) or (!validate_arch_fixups(payload)) {
         return Option.[Vec[u8]].None
     }
-    if (Vec.len(payload.data) > 0usize) or (payload.bss_size > 0u64) {
+    if (Vec.len(payload.data) > 0usize) or (payload.bss_size > 0u64) or (Vec.len(payload.x86_rw_fixups) > 0usize) {
         return Option.[Vec[u8]].None
     }
     let text_len = u64.from(Vec.len(payload.text))
@@ -477,103 +582,103 @@ pub fn build_pe32plus_executable(in payload: MachinePayload) -> Option[Vec[u8]] 
     } else {
         usize.from(text_raw_off + text_raw_size)
     }
-    var out = Vec.[u8].with_capacity(total_size)
+    var out = bin.BinWriter.with_capacity(total_size)
 
     // DOS header + e_lfanew = 0x80.
-    push_u16_le(inout out, 0x5A4Du16)
+    bin.BinWriter.write_u16_le(inout out, 0x5A4Du16)
     pad_to(inout out, 0x3Cusize)
-    push_u32_le(inout out, pe_off)
+    bin.BinWriter.write_u32_le(inout out, pe_off)
     pad_to(inout out, usize.from(pe_off))
 
     // PE\0\0 signature.
-    Vec.push(inout out, 'P')
-    Vec.push(inout out, 'E')
-    Vec.push(inout out, 0u8)
-    Vec.push(inout out, 0u8)
+    bin.BinWriter.write_u8(inout out, 'P')
+    bin.BinWriter.write_u8(inout out, 'E')
+    bin.BinWriter.write_u8(inout out, 0u8)
+    bin.BinWriter.write_u8(inout out, 0u8)
 
     // COFF File Header (20 bytes).
-    push_u16_le(inout out, 0x8664u16) // IMAGE_FILE_MACHINE_AMD64
-    push_u16_le(inout out, num_sections)
-    push_u32_le(inout out, 0u32)
-    push_u32_le(inout out, 0u32)
-    push_u32_le(inout out, 0u32)
-    push_u16_le(inout out, opt_hdr_size)
-    push_u16_le(inout out, 0x0022u16)
+    bin.BinWriter.write_u16_le(inout out, 0x8664u16) // IMAGE_FILE_MACHINE_AMD64
+    bin.BinWriter.write_u16_le(inout out, num_sections)
+    bin.BinWriter.write_u32_le(inout out, 0u32)
+    bin.BinWriter.write_u32_le(inout out, 0u32)
+    bin.BinWriter.write_u32_le(inout out, 0u32)
+    bin.BinWriter.write_u16_le(inout out, opt_hdr_size)
+    bin.BinWriter.write_u16_le(inout out, 0x0022u16)
 
     // Optional Header PE32+ (240 bytes).
-    push_u16_le(inout out, 0x020Bu16) // PE32+
-    Vec.push(inout out, 14u8)
-    Vec.push(inout out, 0u8)
-    push_u32_le(inout out, text_raw_size)
-    push_u32_le(inout out, rdata_raw_size)
-    push_u32_le(inout out, 0u32)
-    push_u32_le(inout out, text_rva + payload.entry_offset)
-    push_u32_le(inout out, text_rva)
-    push_u64_le(inout out, image_base)
-    push_u32_le(inout out, sec_align)
-    push_u32_le(inout out, file_align)
-    push_u16_le(inout out, 6u16)
-    push_u16_le(inout out, 0u16)
-    push_u16_le(inout out, 0u16)
-    push_u16_le(inout out, 0u16)
-    push_u16_le(inout out, 6u16)
-    push_u16_le(inout out, 0u16)
-    push_u32_le(inout out, 0u32)
-    push_u32_le(inout out, size_of_image)
-    push_u32_le(inout out, size_of_headers)
-    push_u32_le(inout out, 0u32)
-    push_u16_le(inout out, 3u16) // IMAGE_SUBSYSTEM_WINDOWS_CUI
-    push_u16_le(inout out, 0x8160u16)
-    push_u64_le(inout out, 0x100000u64)
-    push_u64_le(inout out, 0x1000u64)
-    push_u64_le(inout out, 0x100000u64)
-    push_u64_le(inout out, 0x1000u64)
-    push_u32_le(inout out, 0u32)
-    push_u32_le(inout out, 16u32)
+    bin.BinWriter.write_u16_le(inout out, 0x020Bu16) // PE32+
+    bin.BinWriter.write_u8(inout out, 14u8)
+    bin.BinWriter.write_u8(inout out, 0u8)
+    bin.BinWriter.write_u32_le(inout out, text_raw_size)
+    bin.BinWriter.write_u32_le(inout out, rdata_raw_size)
+    bin.BinWriter.write_u32_le(inout out, 0u32)
+    bin.BinWriter.write_u32_le(inout out, text_rva + payload.entry_offset)
+    bin.BinWriter.write_u32_le(inout out, text_rva)
+    bin.BinWriter.write_u64_le(inout out, image_base)
+    bin.BinWriter.write_u32_le(inout out, sec_align)
+    bin.BinWriter.write_u32_le(inout out, file_align)
+    bin.BinWriter.write_u16_le(inout out, 6u16)
+    bin.BinWriter.write_u16_le(inout out, 0u16)
+    bin.BinWriter.write_u16_le(inout out, 0u16)
+    bin.BinWriter.write_u16_le(inout out, 0u16)
+    bin.BinWriter.write_u16_le(inout out, 6u16)
+    bin.BinWriter.write_u16_le(inout out, 0u16)
+    bin.BinWriter.write_u32_le(inout out, 0u32)
+    bin.BinWriter.write_u32_le(inout out, size_of_image)
+    bin.BinWriter.write_u32_le(inout out, size_of_headers)
+    bin.BinWriter.write_u32_le(inout out, 0u32)
+    bin.BinWriter.write_u16_le(inout out, 3u16) // IMAGE_SUBSYSTEM_WINDOWS_CUI
+    bin.BinWriter.write_u16_le(inout out, 0x8160u16)
+    bin.BinWriter.write_u64_le(inout out, 0x100000u64)
+    bin.BinWriter.write_u64_le(inout out, 0x1000u64)
+    bin.BinWriter.write_u64_le(inout out, 0x100000u64)
+    bin.BinWriter.write_u64_le(inout out, 0x1000u64)
+    bin.BinWriter.write_u32_le(inout out, 0u32)
+    bin.BinWriter.write_u32_le(inout out, 16u32)
     for _ in 0usize..16usize {
-        push_u64_le(inout out, 0u64)
+        bin.BinWriter.write_u64_le(inout out, 0u64)
     }
 
     // .text section header.
     push_fixed_name(inout out, ".text", 8usize)
-    push_u32_le(inout out, text_vsize)
-    push_u32_le(inout out, text_rva)
-    push_u32_le(inout out, text_raw_size)
-    push_u32_le(inout out, text_raw_off)
-    push_u32_le(inout out, 0u32)
-    push_u32_le(inout out, 0u32)
-    push_u16_le(inout out, 0u16)
-    push_u16_le(inout out, 0u16)
-    push_u32_le(inout out, 0x60000020u32)
+    bin.BinWriter.write_u32_le(inout out, text_vsize)
+    bin.BinWriter.write_u32_le(inout out, text_rva)
+    bin.BinWriter.write_u32_le(inout out, text_raw_size)
+    bin.BinWriter.write_u32_le(inout out, text_raw_off)
+    bin.BinWriter.write_u32_le(inout out, 0u32)
+    bin.BinWriter.write_u32_le(inout out, 0u32)
+    bin.BinWriter.write_u16_le(inout out, 0u16)
+    bin.BinWriter.write_u16_le(inout out, 0u16)
+    bin.BinWriter.write_u32_le(inout out, 0x60000020u32)
 
     if has_rdata {
         push_fixed_name(inout out, ".rdata", 8usize)
-        push_u32_le(inout out, rdata_vsize)
-        push_u32_le(inout out, rdata_rva)
-        push_u32_le(inout out, rdata_raw_size)
-        push_u32_le(inout out, rdata_raw_off)
-        push_u32_le(inout out, 0u32)
-        push_u32_le(inout out, 0u32)
-        push_u16_le(inout out, 0u16)
-        push_u16_le(inout out, 0u16)
-        push_u32_le(inout out, 0x40000040u32)
+        bin.BinWriter.write_u32_le(inout out, rdata_vsize)
+        bin.BinWriter.write_u32_le(inout out, rdata_rva)
+        bin.BinWriter.write_u32_le(inout out, rdata_raw_size)
+        bin.BinWriter.write_u32_le(inout out, rdata_raw_off)
+        bin.BinWriter.write_u32_le(inout out, 0u32)
+        bin.BinWriter.write_u32_le(inout out, 0u32)
+        bin.BinWriter.write_u16_le(inout out, 0u16)
+        bin.BinWriter.write_u16_le(inout out, 0u16)
+        bin.BinWriter.write_u32_le(inout out, 0x40000040u32)
     }
 
     pad_to(inout out, usize.from(text_raw_off))
-    Vec.extend_from_slice(inout out, Vec.as_slice(text))
+    bin.BinWriter.write_bytes(inout out, Vec.as_slice(text))
     pad_to(inout out, usize.from(text_raw_off + text_raw_size))
     if has_rdata {
         pad_to(inout out, usize.from(rdata_raw_off))
-        Vec.extend_from_slice(inout out, Vec.as_slice(payload.rodata))
+        bin.BinWriter.write_bytes(inout out, Vec.as_slice(payload.rodata))
         pad_to(inout out, usize.from(rdata_raw_off + rdata_raw_size))
     }
 
-    Option.[Vec[u8]].Some(move out)
+    Option.[Vec[u8]].Some(bin.BinWriter.to_vec(out))
 }
 
 fn push_coff_symbol(
-    inout symtab: Vec[u8],
-    inout strtab: Vec[u8],
+    inout symtab: bin.BinWriter,
+    inout strtab_body: bin.BinWriter,
     name: Str,
     value: u32,
     section_num: u16,
@@ -584,24 +689,24 @@ fn push_coff_symbol(
     if n <= 8usize {
         push_fixed_name(inout symtab, name, 8usize)
     } else {
-        let str_off = u32.trunc(Vec.len(strtab))
-        Vec.extend_from_slice(inout strtab, name)
-        Vec.push(inout strtab, 0u8)
-        push_u32_le(inout symtab, 0u32)
-        push_u32_le(inout symtab, str_off)
+        let str_off = u32.trunc(4usize + bin.BinWriter.len(strtab_body))
+        bin.BinWriter.write_bytes(inout strtab_body, name)
+        bin.BinWriter.write_u8(inout strtab_body, 0u8)
+        bin.BinWriter.write_u32_le(inout symtab, 0u32)
+        bin.BinWriter.write_u32_le(inout symtab, str_off)
     }
-    push_u32_le(inout symtab, value)
-    push_u16_le(inout symtab, section_num)
-    push_u16_le(inout symtab, sym_type)
-    Vec.push(inout symtab, storage_class)
-    Vec.push(inout symtab, 0u8)
+    bin.BinWriter.write_u32_le(inout symtab, value)
+    bin.BinWriter.write_u16_le(inout symtab, section_num)
+    bin.BinWriter.write_u16_le(inout symtab, sym_type)
+    bin.BinWriter.write_u8(inout symtab, storage_class)
+    bin.BinWriter.write_u8(inout symtab, 0u8)
 }
 
 pub fn build_coff_object(in payload: MachinePayload) -> Option[Vec[u8]] needs Alloc {
     if (payload.arch != ARCH_X86_64) or (!validate_arch_fixups(payload)) {
         return Option.[Vec[u8]].None
     }
-    if (Vec.len(payload.data) > 0usize) or (payload.bss_size > 0u64) {
+    if (Vec.len(payload.data) > 0usize) or (payload.bss_size > 0u64) or (Vec.len(payload.x86_rw_fixups) > 0usize) {
         return Option.[Vec[u8]].None
     }
     let text_len = Vec.len(payload.text)
@@ -622,6 +727,7 @@ pub fn build_coff_object(in payload: MachinePayload) -> Option[Vec[u8]] needs Al
     let text_raw_size = u32.trunc(text_len)
 
     var text = copy_bytes(Vec.as_slice(payload.text))
+    var text_mut = Vec.as_mut_slice(inout text)
     var rel_types = Vec.[u16].with_capacity(nrel)
     for i in 0usize..nrel {
         let fx = payload.x86_rodata_fixups[i]
@@ -635,7 +741,7 @@ pub fn build_coff_object(in payload: MachinePayload) -> Option[Vec[u8]] needs Al
             return Option.[Vec[u8]].None
         }
         Vec.push(inout rel_types, 0x0004u16 + u16.trunc(delta))
-        patch_u32_le(inout text, usize.from(fx.patch_offset), fx.rodata_offset)
+        bin.write_u32_le(inout text_mut, usize.from(fx.patch_offset), fx.rodata_offset)
     }
 
     let text_reloc_off = if nrel > 0usize { text_raw_off + text_raw_size } else { 0u32 }
@@ -654,89 +760,98 @@ pub fn build_coff_object(in payload: MachinePayload) -> Option[Vec[u8]] needs Al
     }
     let symtab_off = u32.trunc(symtab_off_64)
 
-    var strtab = Vec.[u8].with_capacity(64usize)
-    push_u32_le(inout strtab, 4u32)
+    var strtab_body = bin.BinWriter.with_capacity(64usize)
 
     let sec_sym_count: u32 = if has_rdata { 2u32 } else { 1u32 }
     let sym_count = sec_sym_count + u32.trunc(Vec.len(payload.symbols))
-    var symtab = Vec.[u8].with_capacity(usize.from(sym_count) * 18usize)
+    var symtab = bin.BinWriter.with_capacity(usize.from(sym_count) * 18usize)
 
-    push_coff_symbol(inout symtab, inout strtab, ".text", 0u32, 1u16, 0u16, 3u8)
+    push_coff_symbol(inout symtab, inout strtab_body, ".text", 0u32, 1u16, 0u16, 3u8)
     if has_rdata {
-        push_coff_symbol(inout symtab, inout strtab, ".rdata", 0u32, 2u16, 0u16, 3u8)
+        push_coff_symbol(inout symtab, inout strtab_body, ".rdata", 0u32, 2u16, 0u16, 3u8)
     }
     let nsyms = Vec.len(payload.symbols)
     for i in 0usize..nsyms {
-        if (usize.from(payload.symbols[i].offset) > text_len) or (!fits_u32(u64.from(Vec.len(strtab)))) {
+        let strtab_total = 4u64 + u64.from(bin.BinWriter.len(strtab_body))
+        if (usize.from(payload.symbols[i].offset) > text_len) or (!fits_u32(strtab_total)) {
             return Option.[Vec[u8]].None
         }
         let sc: u8 = if payload.symbols[i].is_global { 2u8 } else { 3u8 }
-        push_coff_symbol(inout symtab, inout strtab, String.as_str(payload.symbols[i].name), payload.symbols[i].offset, 1u16, 0x0020u16, sc)
+        push_coff_symbol(
+            inout symtab,
+            inout strtab_body,
+            String.as_str(payload.symbols[i].name),
+            payload.symbols[i].offset,
+            1u16,
+            0x0020u16,
+            sc,
+        )
     }
-    if !fits_u32(u64.from(Vec.len(strtab))) {
+    let final_strtab_len = 4u64 + u64.from(bin.BinWriter.len(strtab_body))
+    if !fits_u32(final_strtab_len) {
         return Option.[Vec[u8]].None
     }
-    let strtab_len = u32.trunc(Vec.len(strtab))
-    patch_u32_le(inout strtab, 0usize, strtab_len)
+    let strtab_len = u32.trunc(final_strtab_len)
 
-    var out = Vec.[u8].with_capacity(usize.from(symtab_off) + Vec.len(symtab) + Vec.len(strtab))
-    push_u16_le(inout out, 0x8664u16)
-    push_u16_le(inout out, num_sections)
-    push_u32_le(inout out, 0u32)
-    push_u32_le(inout out, symtab_off)
-    push_u32_le(inout out, sym_count)
-    push_u16_le(inout out, 0u16)
-    push_u16_le(inout out, 0u16)
+    var out = bin.BinWriter.with_capacity(usize.from(symtab_off) + bin.BinWriter.len(symtab) + usize.from(strtab_len))
+    bin.BinWriter.write_u16_le(inout out, 0x8664u16)
+    bin.BinWriter.write_u16_le(inout out, num_sections)
+    bin.BinWriter.write_u32_le(inout out, 0u32)
+    bin.BinWriter.write_u32_le(inout out, symtab_off)
+    bin.BinWriter.write_u32_le(inout out, sym_count)
+    bin.BinWriter.write_u16_le(inout out, 0u16)
+    bin.BinWriter.write_u16_le(inout out, 0u16)
 
     // .text section header.
     push_fixed_name(inout out, ".text", 8usize)
-    push_u32_le(inout out, 0u32)
-    push_u32_le(inout out, 0u32)
-    push_u32_le(inout out, text_raw_size)
-    push_u32_le(inout out, text_raw_off)
-    push_u32_le(inout out, text_reloc_off)
-    push_u32_le(inout out, 0u32)
-    push_u16_le(inout out, u16.trunc(nrel))
-    push_u16_le(inout out, 0u16)
-    push_u32_le(inout out, 0x60500020u32)
+    bin.BinWriter.write_u32_le(inout out, 0u32)
+    bin.BinWriter.write_u32_le(inout out, 0u32)
+    bin.BinWriter.write_u32_le(inout out, text_raw_size)
+    bin.BinWriter.write_u32_le(inout out, text_raw_off)
+    bin.BinWriter.write_u32_le(inout out, text_reloc_off)
+    bin.BinWriter.write_u32_le(inout out, 0u32)
+    bin.BinWriter.write_u16_le(inout out, u16.trunc(nrel))
+    bin.BinWriter.write_u16_le(inout out, 0u16)
+    bin.BinWriter.write_u32_le(inout out, 0x60500020u32)
 
     if has_rdata {
         push_fixed_name(inout out, ".rdata", 8usize)
-        push_u32_le(inout out, 0u32)
-        push_u32_le(inout out, 0u32)
-        push_u32_le(inout out, rdata_raw_size)
-        push_u32_le(inout out, rdata_raw_off)
-        push_u32_le(inout out, 0u32)
-        push_u32_le(inout out, 0u32)
-        push_u16_le(inout out, 0u16)
-        push_u16_le(inout out, 0u16)
-        push_u32_le(inout out, 0x40500040u32)
+        bin.BinWriter.write_u32_le(inout out, 0u32)
+        bin.BinWriter.write_u32_le(inout out, 0u32)
+        bin.BinWriter.write_u32_le(inout out, rdata_raw_size)
+        bin.BinWriter.write_u32_le(inout out, rdata_raw_off)
+        bin.BinWriter.write_u32_le(inout out, 0u32)
+        bin.BinWriter.write_u32_le(inout out, 0u32)
+        bin.BinWriter.write_u16_le(inout out, 0u16)
+        bin.BinWriter.write_u16_le(inout out, 0u16)
+        bin.BinWriter.write_u32_le(inout out, 0x40500040u32)
     }
 
     pad_to(inout out, usize.from(text_raw_off))
-    Vec.extend_from_slice(inout out, Vec.as_slice(text))
+    bin.BinWriter.write_bytes(inout out, Vec.as_slice(text))
     for i in 0usize..nrel {
         let fx = payload.x86_rodata_fixups[i]
-        push_u32_le(inout out, fx.patch_offset)
-        push_u32_le(inout out, 1u32)
-        push_u16_le(inout out, rel_types[i])
+        bin.BinWriter.write_u32_le(inout out, fx.patch_offset)
+        bin.BinWriter.write_u32_le(inout out, 1u32)
+        bin.BinWriter.write_u16_le(inout out, rel_types[i])
     }
     if has_rdata {
         pad_to(inout out, usize.from(rdata_raw_off))
-        Vec.extend_from_slice(inout out, Vec.as_slice(payload.rodata))
+        bin.BinWriter.write_bytes(inout out, Vec.as_slice(payload.rodata))
     }
     pad_to(inout out, usize.from(symtab_off))
-    Vec.extend_from_slice(inout out, Vec.as_slice(symtab))
-    Vec.extend_from_slice(inout out, Vec.as_slice(strtab))
+    bin.BinWriter.write_bytes(inout out, bin.BinWriter.as_slice(symtab))
+    bin.BinWriter.write_u32_le(inout out, strtab_len)
+    bin.BinWriter.write_bytes(inout out, bin.BinWriter.as_slice(strtab_body))
 
-    Option.[Vec[u8]].Some(move out)
+    Option.[Vec[u8]].Some(bin.BinWriter.to_vec(out))
 }
 
 pub fn build_macho64_executable(in payload: MachinePayload) -> Option[Vec[u8]] needs Alloc {
     if !validate_arch_fixups(payload) {
         return Option.[Vec[u8]].None
     }
-    if (Vec.len(payload.data) > 0usize) or (payload.bss_size > 0u64) {
+    if (Vec.len(payload.data) > 0usize) or (payload.bss_size > 0u64) or (Vec.len(payload.x86_rw_fixups) > 0usize) {
         return Option.[Vec[u8]].None
     }
     let text_len = u64.from(Vec.len(payload.text))
@@ -788,115 +903,115 @@ pub fn build_macho64_executable(in payload: MachinePayload) -> Option[Vec[u8]] n
         }
     }
 
-    var out = Vec.[u8].with_capacity(usize.trunc(text_seg_size))
+    var out = bin.BinWriter.with_capacity(usize.trunc(text_seg_size))
     // mach_header_64
-    push_u32_le(inout out, 0xFEEDFACFu32)
-    push_u32_le(inout out, if is_arm64 { 0x0100000Cu32 } else { 0x01000007u32 })
-    push_u32_le(inout out, if is_arm64 { 0u32 } else { 3u32 })
-    push_u32_le(inout out, 2u32) // MH_EXECUTE
-    push_u32_le(inout out, 5u32) // ncmds
-    push_u32_le(inout out, sizeofcmds)
-    push_u32_le(inout out, 0x00200085u32) // MH_NOUNDEFS | MH_DYLDLINK | MH_TWOLEVEL | MH_PIE
-    push_u32_le(inout out, 0u32)
+    bin.BinWriter.write_u32_le(inout out, 0xFEEDFACFu32)
+    bin.BinWriter.write_u32_le(inout out, if is_arm64 { 0x0100000Cu32 } else { 0x01000007u32 })
+    bin.BinWriter.write_u32_le(inout out, if is_arm64 { 0u32 } else { 3u32 })
+    bin.BinWriter.write_u32_le(inout out, 2u32) // MH_EXECUTE
+    bin.BinWriter.write_u32_le(inout out, 5u32) // ncmds
+    bin.BinWriter.write_u32_le(inout out, sizeofcmds)
+    bin.BinWriter.write_u32_le(inout out, 0x00200085u32) // MH_NOUNDEFS | MH_DYLDLINK | MH_TWOLEVEL | MH_PIE
+    bin.BinWriter.write_u32_le(inout out, 0u32)
 
     // LC_SEGMENT_64 __PAGEZERO
-    push_u32_le(inout out, 0x19u32)
-    push_u32_le(inout out, pagezero_sz)
+    bin.BinWriter.write_u32_le(inout out, 0x19u32)
+    bin.BinWriter.write_u32_le(inout out, pagezero_sz)
     push_fixed_name(inout out, "__PAGEZERO", 16usize)
-    push_u64_le(inout out, 0u64)
-    push_u64_le(inout out, text_base)
-    push_u64_le(inout out, 0u64)
-    push_u64_le(inout out, 0u64)
-    push_u32_le(inout out, 0u32)
-    push_u32_le(inout out, 0u32)
-    push_u32_le(inout out, 0u32)
-    push_u32_le(inout out, 0u32)
+    bin.BinWriter.write_u64_le(inout out, 0u64)
+    bin.BinWriter.write_u64_le(inout out, text_base)
+    bin.BinWriter.write_u64_le(inout out, 0u64)
+    bin.BinWriter.write_u64_le(inout out, 0u64)
+    bin.BinWriter.write_u32_le(inout out, 0u32)
+    bin.BinWriter.write_u32_le(inout out, 0u32)
+    bin.BinWriter.write_u32_le(inout out, 0u32)
+    bin.BinWriter.write_u32_le(inout out, 0u32)
 
     // LC_SEGMENT_64 __TEXT
-    push_u32_le(inout out, 0x19u32)
-    push_u32_le(inout out, text_cmd_sz)
+    bin.BinWriter.write_u32_le(inout out, 0x19u32)
+    bin.BinWriter.write_u32_le(inout out, text_cmd_sz)
     push_fixed_name(inout out, "__TEXT", 16usize)
-    push_u64_le(inout out, text_base)
-    push_u64_le(inout out, text_seg_size)
-    push_u64_le(inout out, 0u64)
-    push_u64_le(inout out, text_seg_size)
-    push_u32_le(inout out, 5u32)
-    push_u32_le(inout out, 5u32)
-    push_u32_le(inout out, nsects)
-    push_u32_le(inout out, 0u32)
+    bin.BinWriter.write_u64_le(inout out, text_base)
+    bin.BinWriter.write_u64_le(inout out, text_seg_size)
+    bin.BinWriter.write_u64_le(inout out, 0u64)
+    bin.BinWriter.write_u64_le(inout out, text_seg_size)
+    bin.BinWriter.write_u32_le(inout out, 5u32)
+    bin.BinWriter.write_u32_le(inout out, 5u32)
+    bin.BinWriter.write_u32_le(inout out, nsects)
+    bin.BinWriter.write_u32_le(inout out, 0u32)
 
     // __TEXT,__text
     push_fixed_name(inout out, "__text", 16usize)
     push_fixed_name(inout out, "__TEXT", 16usize)
-    push_u64_le(inout out, text_vmaddr)
-    push_u64_le(inout out, text_len)
-    push_u32_le(inout out, text_file_off)
-    push_u32_le(inout out, if is_arm64 { 2u32 } else { 4u32 })
-    push_u32_le(inout out, 0u32)
-    push_u32_le(inout out, 0u32)
-    push_u32_le(inout out, 0x80000400u32)
-    push_u32_le(inout out, 0u32)
-    push_u32_le(inout out, 0u32)
-    push_u32_le(inout out, 0u32)
+    bin.BinWriter.write_u64_le(inout out, text_vmaddr)
+    bin.BinWriter.write_u64_le(inout out, text_len)
+    bin.BinWriter.write_u32_le(inout out, text_file_off)
+    bin.BinWriter.write_u32_le(inout out, if is_arm64 { 2u32 } else { 4u32 })
+    bin.BinWriter.write_u32_le(inout out, 0u32)
+    bin.BinWriter.write_u32_le(inout out, 0u32)
+    bin.BinWriter.write_u32_le(inout out, 0x80000400u32)
+    bin.BinWriter.write_u32_le(inout out, 0u32)
+    bin.BinWriter.write_u32_le(inout out, 0u32)
+    bin.BinWriter.write_u32_le(inout out, 0u32)
 
     if has_rodata {
         push_fixed_name(inout out, "__const", 16usize)
         push_fixed_name(inout out, "__TEXT", 16usize)
-        push_u64_le(inout out, rodata_vmaddr)
-        push_u64_le(inout out, rodata_len)
-        push_u32_le(inout out, rodata_file_off)
-        push_u32_le(inout out, 4u32)
-        push_u32_le(inout out, 0u32)
-        push_u32_le(inout out, 0u32)
-        push_u32_le(inout out, 0u32)
-        push_u32_le(inout out, 0u32)
-        push_u32_le(inout out, 0u32)
-        push_u32_le(inout out, 0u32)
+        bin.BinWriter.write_u64_le(inout out, rodata_vmaddr)
+        bin.BinWriter.write_u64_le(inout out, rodata_len)
+        bin.BinWriter.write_u32_le(inout out, rodata_file_off)
+        bin.BinWriter.write_u32_le(inout out, 4u32)
+        bin.BinWriter.write_u32_le(inout out, 0u32)
+        bin.BinWriter.write_u32_le(inout out, 0u32)
+        bin.BinWriter.write_u32_le(inout out, 0u32)
+        bin.BinWriter.write_u32_le(inout out, 0u32)
+        bin.BinWriter.write_u32_le(inout out, 0u32)
+        bin.BinWriter.write_u32_le(inout out, 0u32)
     }
 
     // LC_LOAD_DYLINKER
-    let dylinker_start = Vec.len(out)
-    push_u32_le(inout out, 0x0Eu32)
-    push_u32_le(inout out, dylinker_sz)
-    push_u32_le(inout out, 12u32)
-    Vec.extend_from_slice(inout out, dyld_path)
-    Vec.push(inout out, 0u8)
+    let dylinker_start = bin.BinWriter.len(out)
+    bin.BinWriter.write_u32_le(inout out, 0x0Eu32)
+    bin.BinWriter.write_u32_le(inout out, dylinker_sz)
+    bin.BinWriter.write_u32_le(inout out, 12u32)
+    bin.BinWriter.write_bytes(inout out, dyld_path)
+    bin.BinWriter.write_u8(inout out, 0u8)
     pad_to(inout out, dylinker_start + usize.from(dylinker_sz))
 
     // LC_LOAD_DYLIB (/usr/lib/libSystem.B.dylib)
-    let dylib_start = Vec.len(out)
-    push_u32_le(inout out, 0x0Cu32)
-    push_u32_le(inout out, dylib_sz)
-    push_u32_le(inout out, 24u32)
-    push_u32_le(inout out, 2u32)
-    push_u32_le(inout out, 0x00010000u32)
-    push_u32_le(inout out, 0x00010000u32)
-    Vec.extend_from_slice(inout out, libsys_path)
-    Vec.push(inout out, 0u8)
+    let dylib_start = bin.BinWriter.len(out)
+    bin.BinWriter.write_u32_le(inout out, 0x0Cu32)
+    bin.BinWriter.write_u32_le(inout out, dylib_sz)
+    bin.BinWriter.write_u32_le(inout out, 24u32)
+    bin.BinWriter.write_u32_le(inout out, 2u32)
+    bin.BinWriter.write_u32_le(inout out, 0x00010000u32)
+    bin.BinWriter.write_u32_le(inout out, 0x00010000u32)
+    bin.BinWriter.write_bytes(inout out, libsys_path)
+    bin.BinWriter.write_u8(inout out, 0u8)
     pad_to(inout out, dylib_start + usize.from(dylib_sz))
 
     // LC_MAIN
-    push_u32_le(inout out, 0x80000028u32)
-    push_u32_le(inout out, main_cmd_sz)
-    push_u64_le(inout out, u64.from(text_file_off) + u64.from(payload.entry_offset))
-    push_u64_le(inout out, 0u64)
+    bin.BinWriter.write_u32_le(inout out, 0x80000028u32)
+    bin.BinWriter.write_u32_le(inout out, main_cmd_sz)
+    bin.BinWriter.write_u64_le(inout out, u64.from(text_file_off) + u64.from(payload.entry_offset))
+    bin.BinWriter.write_u64_le(inout out, 0u64)
 
     pad_to(inout out, usize.from(text_file_off))
-    Vec.extend_from_slice(inout out, Vec.as_slice(text))
+    bin.BinWriter.write_bytes(inout out, Vec.as_slice(text))
     if has_rodata {
         pad_to(inout out, usize.from(rodata_file_off))
-        Vec.extend_from_slice(inout out, Vec.as_slice(payload.rodata))
+        bin.BinWriter.write_bytes(inout out, Vec.as_slice(payload.rodata))
     }
     pad_to(inout out, usize.trunc(text_seg_size))
 
-    Option.[Vec[u8]].Some(move out)
+    Option.[Vec[u8]].Some(bin.BinWriter.to_vec(out))
 }
 
 pub fn build_macho64_object(in payload: MachinePayload) -> Option[Vec[u8]] needs Alloc {
     if !validate_arch_fixups(payload) {
         return Option.[Vec[u8]].None
     }
-    if (Vec.len(payload.data) > 0usize) or (payload.bss_size > 0u64) {
+    if (Vec.len(payload.data) > 0usize) or (payload.bss_size > 0u64) or (Vec.len(payload.x86_rw_fixups) > 0usize) {
         return Option.[Vec[u8]].None
     }
     let text_len = u64.from(Vec.len(payload.text))
@@ -928,32 +1043,32 @@ pub fn build_macho64_object(in payload: MachinePayload) -> Option[Vec[u8]] needs
     }
     let seg_file_size = seg_end - u64.from(text_file_off)
 
-    var strtab = Vec.[u8].with_capacity(64usize)
-    Vec.push(inout strtab, 0u8)
+    var strtab = bin.BinWriter.with_capacity(64usize)
+    bin.BinWriter.write_u8(inout strtab, 0u8)
     let nsyms_in = Vec.len(payload.symbols)
     let need_arm64_rodata_sym = is_arm64 and (Vec.len(payload.arm64_rodata_fixups) > 0usize)
-    var symtab = Vec.[u8].with_capacity((nsyms_in + 1usize) * 16usize)
+    var symtab = bin.BinWriter.with_capacity((nsyms_in + 1usize) * 16usize)
     var nsyms: u32 = 0u32
     for i in 0usize..nsyms_in {
         if u64.from(payload.symbols[i].offset) > text_len {
             return Option.[Vec[u8]].None
         }
-        if !fits_u32(u64.from(Vec.len(strtab))) {
+        if !fits_u32(u64.from(bin.BinWriter.len(strtab))) {
             return Option.[Vec[u8]].None
         }
-        let strx = u32.trunc(Vec.len(strtab))
-        Vec.push(inout strtab, 95u8) // '_'
-        Vec.extend_from_slice(inout strtab, String.as_str(payload.symbols[i].name))
-        Vec.push(inout strtab, 0u8)
-        if !fits_u32(u64.from(Vec.len(strtab))) {
+        let strx = u32.trunc(bin.BinWriter.len(strtab))
+        bin.BinWriter.write_u8(inout strtab, 95u8) // '_'
+        bin.BinWriter.write_bytes(inout strtab, String.as_str(payload.symbols[i].name))
+        bin.BinWriter.write_u8(inout strtab, 0u8)
+        if !fits_u32(u64.from(bin.BinWriter.len(strtab))) {
             return Option.[Vec[u8]].None
         }
 
-        push_u32_le(inout symtab, strx)
-        Vec.push(inout symtab, if payload.symbols[i].is_global { 0x0Fu8 } else { 0x0Eu8 })
-        Vec.push(inout symtab, 1u8)
-        push_u16_le(inout symtab, 0u16)
-        push_u64_le(inout symtab, u64.from(payload.symbols[i].offset))
+        bin.BinWriter.write_u32_le(inout symtab, strx)
+        bin.BinWriter.write_u8(inout symtab, if payload.symbols[i].is_global { 0x0Fu8 } else { 0x0Eu8 })
+        bin.BinWriter.write_u8(inout symtab, 1u8)
+        bin.BinWriter.write_u16_le(inout symtab, 0u16)
+        bin.BinWriter.write_u64_le(inout symtab, u64.from(payload.symbols[i].offset))
         nsyms = nsyms + 1u32
     }
 
@@ -963,28 +1078,29 @@ pub fn build_macho64_object(in payload: MachinePayload) -> Option[Vec[u8]] needs
             return Option.[Vec[u8]].None
         }
         rodata_sym_idx = nsyms
-        if !fits_u32(u64.from(Vec.len(strtab))) {
+        if !fits_u32(u64.from(bin.BinWriter.len(strtab))) {
             return Option.[Vec[u8]].None
         }
-        let strx = u32.trunc(Vec.len(strtab))
-        Vec.extend_from_slice(inout strtab, "L_stria_rodata")
-        Vec.push(inout strtab, 0u8)
-        if !fits_u32(u64.from(Vec.len(strtab))) {
+        let strx = u32.trunc(bin.BinWriter.len(strtab))
+        bin.BinWriter.write_bytes(inout strtab, "L_stria_rodata")
+        bin.BinWriter.write_u8(inout strtab, 0u8)
+        if !fits_u32(u64.from(bin.BinWriter.len(strtab))) {
             return Option.[Vec[u8]].None
         }
-        push_u32_le(inout symtab, strx)
-        Vec.push(inout symtab, 0x0Eu8) // N_SECT local
-        Vec.push(inout symtab, 2u8) // __const
-        push_u16_le(inout symtab, 0u16)
-        push_u64_le(inout symtab, rodata_vmaddr)
+        bin.BinWriter.write_u32_le(inout symtab, strx)
+        bin.BinWriter.write_u8(inout symtab, 0x0Eu8) // N_SECT local
+        bin.BinWriter.write_u8(inout symtab, 2u8) // __const
+        bin.BinWriter.write_u16_le(inout symtab, 0u16)
+        bin.BinWriter.write_u64_le(inout symtab, rodata_vmaddr)
         nsyms = nsyms + 1u32
     }
 
     var text = copy_bytes(Vec.as_slice(payload.text))
-    var text_relocs = Vec.[u8].new()
+    var text_relocs = bin.BinWriter.new()
     var nreloc: u32 = 0u32
     if is_arm64 {
         let nf = Vec.len(payload.arm64_rodata_fixups)
+        var text_mut = Vec.as_mut_slice(inout text)
         for i in 0usize..nf {
             let fx = payload.arm64_rodata_fixups[i]
             if (!has_rodata) or (u64.from(fx.rodata_offset) > rodata_len) or
@@ -993,10 +1109,10 @@ pub fn build_macho64_object(in payload: MachinePayload) -> Option[Vec[u8]] needs
                 (fx.rodata_offset >= 8388608u32) {
                 return Option.[Vec[u8]].None
             }
-            let adrp_word = read_u32_le(Vec.as_slice(text), usize.from(fx.adrp_offset))
-            patch_u32_le(inout text, usize.from(fx.adrp_offset), adrp_word & 0x9F00001Fu32)
-            let add_word = read_u32_le(Vec.as_slice(text), usize.from(fx.add_offset))
-            patch_u32_le(inout text, usize.from(fx.add_offset), add_word & 0xFFC003FFu32)
+            let adrp_word = bin.read_u32_le(Slice.as_view(text_mut), usize.from(fx.adrp_offset))
+            bin.write_u32_le(inout text_mut, usize.from(fx.adrp_offset), adrp_word & 0x9F00001Fu32)
+            let add_word = bin.read_u32_le(Slice.as_view(text_mut), usize.from(fx.add_offset))
+            bin.write_u32_le(inout text_mut, usize.from(fx.add_offset), add_word & 0xFFC003FFu32)
 
             if fx.rodata_offset != 0u32 {
                 push_macho_reloc(inout text_relocs, fx.adrp_offset, fx.rodata_offset, false, 2u8, false, 10u8)
@@ -1042,12 +1158,12 @@ pub fn build_macho64_object(in payload: MachinePayload) -> Option[Vec[u8]] needs
             return Option.[Vec[u8]].None
         }
         reloff = u32.trunc(reloff_64)
-        after_relocs = reloff_64 + u64.from(Vec.len(text_relocs))
+        after_relocs = reloff_64 + u64.from(bin.BinWriter.len(text_relocs))
     }
 
     let symoff_64 = align_up(after_relocs, 8u64)
-    let stroff_64 = symoff_64 + u64.from(Vec.len(symtab))
-    let strsize_64 = align_up(u64.from(Vec.len(strtab)), 4u64)
+    let stroff_64 = symoff_64 + u64.from(bin.BinWriter.len(symtab))
+    let strsize_64 = align_up(u64.from(bin.BinWriter.len(strtab)), 4u64)
     if (!fits_u32(symoff_64)) or (!fits_u32(stroff_64)) or (!fits_u32(strsize_64)) {
         return Option.[Vec[u8]].None
     }
@@ -1056,78 +1172,78 @@ pub fn build_macho64_object(in payload: MachinePayload) -> Option[Vec[u8]] needs
     let strsize = u32.trunc(strsize_64)
     pad_to(inout strtab, usize.from(strsize))
 
-    var out = Vec.[u8].with_capacity(usize.from(stroff) + Vec.len(strtab))
-    push_u32_le(inout out, 0xFEEDFACFu32)
-    push_u32_le(inout out, if is_arm64 { 0x0100000Cu32 } else { 0x01000007u32 })
-    push_u32_le(inout out, if is_arm64 { 0u32 } else { 3u32 })
-    push_u32_le(inout out, 1u32) // MH_OBJECT
-    push_u32_le(inout out, 2u32) // LC_SEGMENT_64, LC_SYMTAB
-    push_u32_le(inout out, sizeofcmds)
-    push_u32_le(inout out, 0u32) // flags = 0 (no MH_SUBSECTIONS_VIA_SYMBOLS)
-    push_u32_le(inout out, 0u32)
+    var out = bin.BinWriter.with_capacity(usize.from(stroff) + bin.BinWriter.len(strtab))
+    bin.BinWriter.write_u32_le(inout out, 0xFEEDFACFu32)
+    bin.BinWriter.write_u32_le(inout out, if is_arm64 { 0x0100000Cu32 } else { 0x01000007u32 })
+    bin.BinWriter.write_u32_le(inout out, if is_arm64 { 0u32 } else { 3u32 })
+    bin.BinWriter.write_u32_le(inout out, 1u32) // MH_OBJECT
+    bin.BinWriter.write_u32_le(inout out, 2u32) // LC_SEGMENT_64, LC_SYMTAB
+    bin.BinWriter.write_u32_le(inout out, sizeofcmds)
+    bin.BinWriter.write_u32_le(inout out, 0u32) // flags = 0 (no MH_SUBSECTIONS_VIA_SYMBOLS)
+    bin.BinWriter.write_u32_le(inout out, 0u32)
 
-    push_u32_le(inout out, 0x19u32)
-    push_u32_le(inout out, seg_cmd_sz)
+    bin.BinWriter.write_u32_le(inout out, 0x19u32)
+    bin.BinWriter.write_u32_le(inout out, seg_cmd_sz)
     push_fixed_name(inout out, "", 16usize)
-    push_u64_le(inout out, 0u64)
-    push_u64_le(inout out, seg_file_size)
-    push_u64_le(inout out, u64.from(text_file_off))
-    push_u64_le(inout out, seg_file_size)
-    push_u32_le(inout out, 7u32)
-    push_u32_le(inout out, 7u32)
-    push_u32_le(inout out, nsects)
-    push_u32_le(inout out, 0u32)
+    bin.BinWriter.write_u64_le(inout out, 0u64)
+    bin.BinWriter.write_u64_le(inout out, seg_file_size)
+    bin.BinWriter.write_u64_le(inout out, u64.from(text_file_off))
+    bin.BinWriter.write_u64_le(inout out, seg_file_size)
+    bin.BinWriter.write_u32_le(inout out, 7u32)
+    bin.BinWriter.write_u32_le(inout out, 7u32)
+    bin.BinWriter.write_u32_le(inout out, nsects)
+    bin.BinWriter.write_u32_le(inout out, 0u32)
 
     push_fixed_name(inout out, "__text", 16usize)
     push_fixed_name(inout out, "__TEXT", 16usize)
-    push_u64_le(inout out, 0u64)
-    push_u64_le(inout out, text_len)
-    push_u32_le(inout out, text_file_off)
-    push_u32_le(inout out, if is_arm64 { 2u32 } else { 4u32 })
-    push_u32_le(inout out, reloff)
-    push_u32_le(inout out, nreloc)
-    push_u32_le(inout out, 0x80000400u32)
-    push_u32_le(inout out, 0u32)
-    push_u32_le(inout out, 0u32)
-    push_u32_le(inout out, 0u32)
+    bin.BinWriter.write_u64_le(inout out, 0u64)
+    bin.BinWriter.write_u64_le(inout out, text_len)
+    bin.BinWriter.write_u32_le(inout out, text_file_off)
+    bin.BinWriter.write_u32_le(inout out, if is_arm64 { 2u32 } else { 4u32 })
+    bin.BinWriter.write_u32_le(inout out, reloff)
+    bin.BinWriter.write_u32_le(inout out, nreloc)
+    bin.BinWriter.write_u32_le(inout out, 0x80000400u32)
+    bin.BinWriter.write_u32_le(inout out, 0u32)
+    bin.BinWriter.write_u32_le(inout out, 0u32)
+    bin.BinWriter.write_u32_le(inout out, 0u32)
 
     if has_rodata {
         push_fixed_name(inout out, "__const", 16usize)
         push_fixed_name(inout out, "__TEXT", 16usize)
-        push_u64_le(inout out, rodata_vmaddr)
-        push_u64_le(inout out, rodata_len)
-        push_u32_le(inout out, rodata_file_off)
-        push_u32_le(inout out, 4u32)
-        push_u32_le(inout out, 0u32)
-        push_u32_le(inout out, 0u32)
-        push_u32_le(inout out, 0u32)
-        push_u32_le(inout out, 0u32)
-        push_u32_le(inout out, 0u32)
-        push_u32_le(inout out, 0u32)
+        bin.BinWriter.write_u64_le(inout out, rodata_vmaddr)
+        bin.BinWriter.write_u64_le(inout out, rodata_len)
+        bin.BinWriter.write_u32_le(inout out, rodata_file_off)
+        bin.BinWriter.write_u32_le(inout out, 4u32)
+        bin.BinWriter.write_u32_le(inout out, 0u32)
+        bin.BinWriter.write_u32_le(inout out, 0u32)
+        bin.BinWriter.write_u32_le(inout out, 0u32)
+        bin.BinWriter.write_u32_le(inout out, 0u32)
+        bin.BinWriter.write_u32_le(inout out, 0u32)
+        bin.BinWriter.write_u32_le(inout out, 0u32)
     }
 
-    push_u32_le(inout out, 0x02u32) // LC_SYMTAB
-    push_u32_le(inout out, sym_cmd_sz)
-    push_u32_le(inout out, symoff)
-    push_u32_le(inout out, nsyms)
-    push_u32_le(inout out, stroff)
-    push_u32_le(inout out, strsize)
+    bin.BinWriter.write_u32_le(inout out, 0x02u32) // LC_SYMTAB
+    bin.BinWriter.write_u32_le(inout out, sym_cmd_sz)
+    bin.BinWriter.write_u32_le(inout out, symoff)
+    bin.BinWriter.write_u32_le(inout out, nsyms)
+    bin.BinWriter.write_u32_le(inout out, stroff)
+    bin.BinWriter.write_u32_le(inout out, strsize)
 
     pad_to(inout out, usize.from(text_file_off))
-    Vec.extend_from_slice(inout out, Vec.as_slice(text))
+    bin.BinWriter.write_bytes(inout out, Vec.as_slice(text))
     if has_rodata {
         pad_to(inout out, usize.from(rodata_file_off))
-        Vec.extend_from_slice(inout out, Vec.as_slice(payload.rodata))
+        bin.BinWriter.write_bytes(inout out, Vec.as_slice(payload.rodata))
     }
     if nreloc > 0u32 {
         pad_to(inout out, usize.from(reloff))
-        Vec.extend_from_slice(inout out, Vec.as_slice(text_relocs))
+        bin.BinWriter.write_bytes(inout out, bin.BinWriter.as_slice(text_relocs))
     }
     pad_to(inout out, usize.from(symoff))
-    Vec.extend_from_slice(inout out, Vec.as_slice(symtab))
-    Vec.extend_from_slice(inout out, Vec.as_slice(strtab))
+    bin.BinWriter.write_bytes(inout out, bin.BinWriter.as_slice(symtab))
+    bin.BinWriter.write_bytes(inout out, bin.BinWriter.as_slice(strtab))
 
-    Option.[Vec[u8]].Some(move out)
+    Option.[Vec[u8]].Some(bin.BinWriter.to_vec(out))
 }
 
 test "obj_formats builds valid PE32+, COFF, Mach-O 64, and AArch64 ELF64 images" {
@@ -1151,6 +1267,7 @@ test "obj_formats builds valid PE32+, COFF, Mach-O 64, and AArch64 ELF64 images"
         entry_offset: 0u32,
         symbols: move syms,
         x86_rodata_fixups: Vec.[X86RodataFixup].new(),
+        x86_rw_fixups: Vec.[X86RwFixup].new(),
         arm64_rodata_fixups: Vec.[Arm64RodataFixup].new(),
     }
 
@@ -1171,39 +1288,41 @@ test "obj_formats builds valid PE32+, COFF, Mach-O 64, and AArch64 ELF64 images"
 
     match build_macho64_executable(x64_payload) {
         .Some(macho) => {
-            assert(read_u32_le(Vec.as_slice(macho), 0usize) == 0xFEEDFACFu32)
-            assert(read_u32_le(Vec.as_slice(macho), 4usize) == 0x01000007u32)
+            assert(bin.read_u32_le(Vec.as_slice(macho), 0usize) == 0xFEEDFACFu32)
+            assert(bin.read_u32_le(Vec.as_slice(macho), 4usize) == 0x01000007u32)
         }
         .None => assert(false),
     }
 
     match build_macho64_object(x64_payload) {
         .Some(mobj) => {
-            assert(read_u32_le(Vec.as_slice(mobj), 0usize) == 0xFEEDFACFu32)
-            assert(read_u32_le(Vec.as_slice(mobj), 12usize) == 1u32)
+            assert(bin.read_u32_le(Vec.as_slice(mobj), 0usize) == 0xFEEDFACFu32)
+            assert(bin.read_u32_le(Vec.as_slice(mobj), 12usize) == 1u32)
         }
         .None => assert(false),
     }
 
-    var arm_text = Vec.[u8].new()
-    push_u32_le(inout arm_text, 0xD2800540u32) // movz x0, #42
-    push_u32_le(inout arm_text, 0xD65F03C0u32) // ret
+    var arm_w = bin.BinWriter.new()
+    bin.BinWriter.write_u32_le(inout arm_w, 0xD2800540u32) // movz x0, #42
+    bin.BinWriter.write_u32_le(inout arm_w, 0xD65F03C0u32) // ret
     var arm_syms = Vec.[ObjSymbol].new()
     Vec.push(inout arm_syms, ObjSymbol.{ name: String.from_str("main"), offset: 0u32, is_global: true })
     let arm_payload = MachinePayload.{
         arch: ARCH_AARCH64,
-        text: move arm_text,
+        text: bin.BinWriter.to_vec(arm_w),
         rodata: Vec.[u8].new(),
         data: Vec.[u8].new(),
         bss_size: 0u64,
         entry_offset: 0u32,
         symbols: move arm_syms,
         x86_rodata_fixups: Vec.[X86RodataFixup].new(),
+        x86_rw_fixups: Vec.[X86RwFixup].new(),
         arm64_rodata_fixups: Vec.[Arm64RodataFixup].new(),
     }
     match build_elf64_executable(arm_payload) {
         .Some(elf) => {
             assert((elf[0usize] == 0x7Fu8) and (elf[1usize] == 'E') and (elf[7usize] == 0u8) and (elf[18usize] == 183u8))
+            assert(bin.read_u64_le(Vec.as_slice(elf), 112usize) == ELF_PAGE_SIZE_AARCH64)
         }
         .None => assert(false),
     }
@@ -1213,13 +1332,13 @@ test "obj_formats builds valid PE32+, COFF, Mach-O 64, and AArch64 ELF64 images"
             assert((fbsd_x64[0usize] == 0x7Fu8) and (fbsd_x64[1usize] == 'E'))
             assert((fbsd_x64[7usize] == 9u8) and (fbsd_x64[8usize] == 0u8))
             assert(fbsd_x64[18usize] == 62u8)
-            assert(read_u32_le(Vec.as_slice(fbsd_x64), 120usize) == 4u32) // PT_NOTE
-            let note_off = usize.trunc(read_u32_le(Vec.as_slice(fbsd_x64), 128usize))
-            assert(read_u32_le(Vec.as_slice(fbsd_x64), note_off) == 8u32)
-            assert(read_u32_le(Vec.as_slice(fbsd_x64), note_off + 4usize) == 4u32)
-            assert(read_u32_le(Vec.as_slice(fbsd_x64), note_off + 8usize) == 1u32)
+            assert(bin.read_u32_le(Vec.as_slice(fbsd_x64), 120usize) == ELF_PT_NOTE)
+            let note_off = usize.trunc(bin.read_u32_le(Vec.as_slice(fbsd_x64), 128usize))
+            assert(bin.read_u32_le(Vec.as_slice(fbsd_x64), note_off) == 8u32)
+            assert(bin.read_u32_le(Vec.as_slice(fbsd_x64), note_off + 4usize) == 4u32)
+            assert(bin.read_u32_le(Vec.as_slice(fbsd_x64), note_off + 8usize) == 1u32)
             assert((fbsd_x64[note_off + 12usize] == 'F') and (fbsd_x64[note_off + 19usize] == 0u8))
-            assert(read_u32_le(Vec.as_slice(fbsd_x64), note_off + 20usize) == 1400000u32)
+            assert(bin.read_u32_le(Vec.as_slice(fbsd_x64), note_off + 20usize) == 1400000u32)
         }
         .None => assert(false),
     }
@@ -1229,10 +1348,286 @@ test "obj_formats builds valid PE32+, COFF, Mach-O 64, and AArch64 ELF64 images"
             assert((fbsd_arm[0usize] == 0x7Fu8) and (fbsd_arm[1usize] == 'E'))
             assert((fbsd_arm[7usize] == 9u8) and (fbsd_arm[8usize] == 0u8))
             assert(fbsd_arm[18usize] == 183u8)
-            assert(read_u32_le(Vec.as_slice(fbsd_arm), 120usize) == 4u32) // PT_NOTE
-            let note_off = usize.trunc(read_u32_le(Vec.as_slice(fbsd_arm), 128usize))
-            assert(read_u32_le(Vec.as_slice(fbsd_arm), note_off + 20usize) == 1400000u32)
+            assert(bin.read_u32_le(Vec.as_slice(fbsd_arm), 120usize) == ELF_PT_NOTE)
+            let note_off = usize.trunc(bin.read_u32_le(Vec.as_slice(fbsd_arm), 128usize))
+            assert(bin.read_u32_le(Vec.as_slice(fbsd_arm), note_off + 20usize) == 1400000u32)
         }
         .None => assert(false),
+    }
+}
+
+test "obj_formats emits valid static x86-64 ELF64 headers, rodata, and rw fixups" {
+    // Emit: lea rsi, [rip+0]; lea rax, [rip+0]; mov eax, 231; xor edi, edi; syscall.
+    var code = bin.BinWriter.new()
+    bin.BinWriter.write_u8(inout code, 0x48u8)
+    bin.BinWriter.write_u8(inout code, 0x8Du8)
+    bin.BinWriter.write_u8(inout code, 0x35u8)
+    bin.BinWriter.write_u32_le(inout code, 0u32) // rodata fixup at offset 3, next_ip 7
+    bin.BinWriter.write_u8(inout code, 0x48u8)
+    bin.BinWriter.write_u8(inout code, 0x8Du8)
+    bin.BinWriter.write_u8(inout code, 0x05u8)
+    bin.BinWriter.write_u32_le(inout code, 0u32) // rw fixup at offset 10, next_ip 14
+    bin.BinWriter.write_u8(inout code, 0xB8u8)
+    bin.BinWriter.write_u32_le(inout code, 231u32)
+    bin.BinWriter.write_u8(inout code, 0x31u8)
+    bin.BinWriter.write_u8(inout code, 0xFFu8)
+    bin.BinWriter.write_u8(inout code, 0x0Fu8)
+    bin.BinWriter.write_u8(inout code, 0x05u8)
+    let code_bytes = bin.BinWriter.to_vec(code)
+
+    let rodata_str = "ABCDhello\n"
+    var ro_fixups = Vec.[X86RodataFixup].new()
+    Vec.push(inout ro_fixups, X86RodataFixup.{ patch_offset: 3u32, next_ip_offset: 7u32, rodata_offset: 4u32 })
+
+    // 2-segment executable (code + rodata) without .bss.
+    let payload_2seg = MachinePayload.{
+        arch: ARCH_X86_64,
+        text: copy_bytes(Vec.as_slice(code_bytes)),
+        rodata: copy_bytes(rodata_str),
+        data: Vec.[u8].new(),
+        bss_size: 0u64,
+        entry_offset: 0u32,
+        symbols: Vec.[ObjSymbol].new(),
+        x86_rodata_fixups: move ro_fixups,
+        x86_rw_fixups: Vec.[X86RwFixup].new(),
+        arm64_rodata_fixups: Vec.[Arm64RodataFixup].new(),
+    }
+    var img2 = Vec.[u8].new()
+    match build_elf64_executable(payload_2seg) {
+        .Some(v) => { img2 = move v }
+        .None => assert(false),
+    }
+    let view2 = Vec.as_slice(img2)
+    assert(Slice.len(view2) >= 4096usize + Slice.len(rodata_str))
+    assert((view2[0usize] == 0x7Fu8) and (view2[1usize] == 'E') and (view2[2usize] == 'L') and (view2[3usize] == 'F'))
+    assert((view2[4usize] == 2u8) and (view2[5usize] == 1u8))
+    assert(bin.read_u16_le(view2, 16usize) == ELF_ET_EXEC)
+    assert(bin.read_u16_le(view2, 18usize) == ELF_EM_X86_64)
+    assert(bin.read_u64_le(view2, 32usize) == ELF_EHDR_SIZE)
+    assert(bin.read_u16_le(view2, 56usize) == 2u16)
+
+    let entry2 = bin.read_u64_le(view2, 24usize)
+    let text_off2 = align_up(ELF_EHDR_SIZE + (2u64 * ELF_PHDR_SIZE), 16u64)
+    assert(entry2 == ELF_BASE_VADDR + text_off2)
+
+    let p0_type = bin.read_u32_le(view2, 64usize)
+    let p0_flags = bin.read_u32_le(view2, 68usize)
+    let p0_off = bin.read_u64_le(view2, 72usize)
+    let p0_vaddr = bin.read_u64_le(view2, 80usize)
+    assert(p0_type == ELF_PT_LOAD)
+    assert(p0_flags == (ELF_PF_R | ELF_PF_X))
+    assert((p0_off % ELF_PAGE_SIZE_X86_64) == (p0_vaddr % ELF_PAGE_SIZE_X86_64))
+
+    let p1_base = 64usize + 56usize
+    let p1_type = bin.read_u32_le(view2, p1_base)
+    let p1_flags = bin.read_u32_le(view2, p1_base + 4usize)
+    let p1_off = bin.read_u64_le(view2, p1_base + 8usize)
+    let p1_vaddr = bin.read_u64_le(view2, p1_base + 16usize)
+    assert(p1_type == ELF_PT_LOAD)
+    assert(p1_flags == ELF_PF_R)
+    assert((p1_off % ELF_PAGE_SIZE_X86_64) == (p1_vaddr % ELF_PAGE_SIZE_X86_64))
+
+    let ro_disp_raw = bin.read_u32_le(view2, usize.trunc(text_off2) + 3usize)
+    let ro_disp = i64.from(bitcast.[i32](ro_disp_raw))
+    assert((i64.trunc(entry2 + 7u64) + ro_disp) == i64.trunc(p1_vaddr + 4u64))
+
+    // 3-segment executable (code, rodata, bss) with TEXT_FILE_OFF_3SEG and x86_rw_fixups.
+    var ro_fixups3 = Vec.[X86RodataFixup].new()
+    Vec.push(inout ro_fixups3, X86RodataFixup.{ patch_offset: 3u32, next_ip_offset: 7u32, rodata_offset: 4u32 })
+    var rw_fixups3 = Vec.[X86RwFixup].new()
+    Vec.push(inout rw_fixups3, X86RwFixup.{ patch_offset: 10u32, next_ip_offset: 14u32, rw_offset: 64u32 })
+    let payload_3seg = MachinePayload.{
+        arch: ARCH_X86_64,
+        text: copy_bytes(Vec.as_slice(code_bytes)),
+        rodata: copy_bytes(rodata_str),
+        data: Vec.[u8].new(),
+        bss_size: 256u64,
+        entry_offset: 0u32,
+        symbols: Vec.[ObjSymbol].new(),
+        x86_rodata_fixups: move ro_fixups3,
+        x86_rw_fixups: move rw_fixups3,
+        arm64_rodata_fixups: Vec.[Arm64RodataFixup].new(),
+    }
+    var img3 = Vec.[u8].new()
+    match build_elf64_executable(payload_3seg) {
+        .Some(v) => { img3 = move v }
+        .None => assert(false),
+    }
+    let view3 = Vec.as_slice(img3)
+    assert(bin.read_u16_le(view3, 56usize) == 3u16)
+    let entry3 = bin.read_u64_le(view3, 24usize)
+    assert(entry3 == ELF_BASE_VADDR + u64.from(TEXT_FILE_OFF_3SEG))
+
+    let p2_base = 64usize + (2usize * 56usize)
+    let p2_type = bin.read_u32_le(view3, p2_base)
+    let p2_flags = bin.read_u32_le(view3, p2_base + 4usize)
+    let p2_off = bin.read_u64_le(view3, p2_base + 8usize)
+    let p2_vaddr = bin.read_u64_le(view3, p2_base + 16usize)
+    let p2_filesz = bin.read_u64_le(view3, p2_base + 32usize)
+    let p2_memsz = bin.read_u64_le(view3, p2_base + 40usize)
+    assert(p2_type == ELF_PT_LOAD)
+    assert(p2_flags == (ELF_PF_R | ELF_PF_W))
+    assert((p2_off % ELF_PAGE_SIZE_X86_64) == (p2_vaddr % ELF_PAGE_SIZE_X86_64))
+    assert(p2_filesz == 0u64)
+    assert(p2_memsz == 256u64)
+
+    let rw_disp_raw = bin.read_u32_le(view3, usize.from(TEXT_FILE_OFF_3SEG) + 10usize)
+    let rw_disp = i64.from(bitcast.[i32](rw_disp_raw))
+    assert((i64.trunc(entry3 + 14u64) + rw_disp) == i64.trunc(p2_vaddr + 64u64))
+
+    // Reject missing rodata, out-of-range entry offset, and missing or out-of-range rw segment.
+    var bad_ro = Vec.[X86RodataFixup].new()
+    Vec.push(inout bad_ro, X86RodataFixup.{ patch_offset: 3u32, next_ip_offset: 7u32, rodata_offset: 0u32 })
+    let no_rodata = MachinePayload.{
+        arch: ARCH_X86_64,
+        text: copy_bytes(Vec.as_slice(code_bytes)),
+        rodata: Vec.[u8].new(),
+        data: Vec.[u8].new(),
+        bss_size: 0u64,
+        entry_offset: 0u32,
+        symbols: Vec.[ObjSymbol].new(),
+        x86_rodata_fixups: move bad_ro,
+        x86_rw_fixups: Vec.[X86RwFixup].new(),
+        arm64_rodata_fixups: Vec.[Arm64RodataFixup].new(),
+    }
+    match build_elf64_executable(no_rodata) {
+        .Some(_) => assert(false),
+        .None => {}
+    }
+
+    let bad_entry = MachinePayload.{
+        arch: ARCH_X86_64,
+        text: copy_bytes(Vec.as_slice(code_bytes)),
+        rodata: copy_bytes(rodata_str),
+        data: Vec.[u8].new(),
+        bss_size: 0u64,
+        entry_offset: 999u32,
+        symbols: Vec.[ObjSymbol].new(),
+        x86_rodata_fixups: Vec.[X86RodataFixup].new(),
+        x86_rw_fixups: Vec.[X86RwFixup].new(),
+        arm64_rodata_fixups: Vec.[Arm64RodataFixup].new(),
+    }
+    match build_elf64_executable(bad_entry) {
+        .Some(_) => assert(false),
+        .None => {}
+    }
+
+    var bad_rw = Vec.[X86RwFixup].new()
+    Vec.push(inout bad_rw, X86RwFixup.{ patch_offset: 10u32, next_ip_offset: 14u32, rw_offset: 256u32 })
+    let oob_rw = MachinePayload.{
+        arch: ARCH_X86_64,
+        text: copy_bytes(Vec.as_slice(code_bytes)),
+        rodata: Vec.[u8].new(),
+        data: Vec.[u8].new(),
+        bss_size: 256u64,
+        entry_offset: 0u32,
+        symbols: Vec.[ObjSymbol].new(),
+        x86_rodata_fixups: Vec.[X86RodataFixup].new(),
+        x86_rw_fixups: move bad_rw,
+        arm64_rodata_fixups: Vec.[Arm64RodataFixup].new(),
+    }
+    match build_elf64_executable(oob_rw) {
+        .Some(_) => assert(false),
+        .None => {}
+    }
+
+    // Reject missing rw segment when x86_rw_fixups is non-empty, across ELF64 and all non-ELF formats.
+    var no_rw_fixups = Vec.[X86RwFixup].new()
+    Vec.push(inout no_rw_fixups, X86RwFixup.{ patch_offset: 10u32, next_ip_offset: 14u32, rw_offset: 0u32 })
+    let no_rw = MachinePayload.{
+        arch: ARCH_X86_64,
+        text: copy_bytes(Vec.as_slice(code_bytes)),
+        rodata: Vec.[u8].new(),
+        data: Vec.[u8].new(),
+        bss_size: 0u64,
+        entry_offset: 0u32,
+        symbols: Vec.[ObjSymbol].new(),
+        x86_rodata_fixups: Vec.[X86RodataFixup].new(),
+        x86_rw_fixups: move no_rw_fixups,
+        arm64_rodata_fixups: Vec.[Arm64RodataFixup].new(),
+    }
+    match build_elf64_executable(no_rw) {
+        .Some(_) => assert(false),
+        .None => {}
+    }
+    match build_pe32plus_executable(no_rw) {
+        .Some(_) => assert(false),
+        .None => {}
+    }
+    match build_coff_object(no_rw) {
+        .Some(_) => assert(false),
+        .None => {}
+    }
+    match build_macho64_executable(no_rw) {
+        .Some(_) => assert(false),
+        .None => {}
+    }
+    match build_macho64_object(no_rw) {
+        .Some(_) => assert(false),
+        .None => {}
+    }
+
+    // Reject x86_rw_fixups on AArch64 ELF64.
+    var arm_bad_rw = Vec.[X86RwFixup].new()
+    Vec.push(inout arm_bad_rw, X86RwFixup.{ patch_offset: 0u32, next_ip_offset: 4u32, rw_offset: 0u32 })
+    let arm_with_x86_rw = MachinePayload.{
+        arch: ARCH_AARCH64,
+        text: copy_bytes(Vec.as_slice(code_bytes)),
+        rodata: Vec.[u8].new(),
+        data: Vec.[u8].new(),
+        bss_size: 64u64,
+        entry_offset: 0u32,
+        symbols: Vec.[ObjSymbol].new(),
+        x86_rodata_fixups: Vec.[X86RodataFixup].new(),
+        x86_rw_fixups: move arm_bad_rw,
+        arm64_rodata_fixups: Vec.[Arm64RodataFixup].new(),
+    }
+    match build_elf64_executable(arm_with_x86_rw) {
+        .Some(_) => assert(false),
+        .None => {}
+    }
+
+    // Reject unknown arch values fail-closed.
+    let unknown_arch = MachinePayload.{
+        arch: 99u8,
+        text: copy_bytes(Vec.as_slice(code_bytes)),
+        rodata: Vec.[u8].new(),
+        data: Vec.[u8].new(),
+        bss_size: 0u64,
+        entry_offset: 0u32,
+        symbols: Vec.[ObjSymbol].new(),
+        x86_rodata_fixups: Vec.[X86RodataFixup].new(),
+        x86_rw_fixups: Vec.[X86RwFixup].new(),
+        arm64_rodata_fixups: Vec.[Arm64RodataFixup].new(),
+    }
+    match build_elf64_executable(unknown_arch) {
+        .Some(_) => assert(false),
+        .None => {}
+    }
+    match build_macho64_executable(unknown_arch) {
+        .Some(_) => assert(false),
+        .None => {}
+    }
+    match build_macho64_object(unknown_arch) {
+        .Some(_) => assert(false),
+        .None => {}
+    }
+
+    // Reject bss_size that overflows the rw segment virtual address range.
+    let bss_overflow = MachinePayload.{
+        arch: ARCH_X86_64,
+        text: copy_bytes(Vec.as_slice(code_bytes)),
+        rodata: Vec.[u8].new(),
+        data: Vec.[u8].new(),
+        bss_size: 0xFFFFFFFFFFFF0000u64,
+        entry_offset: 0u32,
+        symbols: Vec.[ObjSymbol].new(),
+        x86_rodata_fixups: Vec.[X86RodataFixup].new(),
+        x86_rw_fixups: Vec.[X86RwFixup].new(),
+        arm64_rodata_fixups: Vec.[Arm64RodataFixup].new(),
+    }
+    match build_elf64_executable(bss_overflow) {
+        .Some(_) => assert(false),
+        .None => {}
     }
 }

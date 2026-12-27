@@ -5,7 +5,6 @@ module emit_native
 
 import ast
 import diag
-import elf64
 import intern
 import modules
 import obj_formats
@@ -821,7 +820,7 @@ fn alloc_slot(inout em: NativeEmitter, size: u64, al: u64) -> i32 {
 
 // Aligns hot loop headers to a 32-byte runtime VMA boundary using the 3-segment ELF .text offset.
 fn emit_align_loop(inout em: NativeEmitter) needs Alloc {
-    x86_64.emit_align_nop_at(inout em.cb, elf64.TEXT_FILE_OFF_3SEG & 31u32, 32u32, 0u32)
+    x86_64.emit_align_nop_at(inout em.cb, obj_formats.TEXT_FILE_OFF_3SEG & 31u32, 32u32, 0u32)
 }
 
 // Copies n bytes from [src_reg] to [dst_reg]. Preserves nothing in RAX/RCX/RDX/RSI/RDI/R8..R11.
@@ -20386,16 +20385,61 @@ pub fn emit_program_native_elf64(
         return Vec.[u8].new()
     }
 
-    let empty_data = ""
-    var rodata_copy = Vec.[u8].with_capacity(Vec.len(em.rodata))
-    Vec.extend_from_slice(inout rodata_copy, Vec.as_slice(em.rodata))
     // Reserve .bss for slab allocator state, ELF auxv/vDSO state, and signal flag/active tables.
-    match elf64.build_executable(inout em.cb, 0u32, Vec.as_slice(rodata_copy), empty_data, rvsdg_native.BSS_TOTAL_SIZE) {
+    let payload = build_x86_64_payload(em.cb, Vec.as_slice(em.rodata), rvsdg_native.BSS_TOTAL_SIZE, 0u32)
+    match obj_formats.build_elf64_executable(payload) {
         .Some(img) => img,
         .None => {
             diag.error(inout diags, "E_EMIT_NATIVE", source.span_invalid(), "cannot encode ELF64 executable image")
             Vec.[u8].new()
         }
+    }
+}
+
+fn build_x86_64_payload(
+    in cb: x86_64.CodeBuf,
+    rodata: view [u8],
+    bss_size: u64,
+    entry_offset: u32,
+) -> obj_formats.MachinePayload needs Alloc {
+    var ro_fixups = Vec.[obj_formats.X86RodataFixup].with_capacity(Vec.len(cb.rodata_fixups))
+    let rfn = Vec.len(cb.rodata_fixups)
+    for i in 0usize..rfn {
+        let fx = cb.rodata_fixups[i]
+        Vec.push(inout ro_fixups, obj_formats.X86RodataFixup.{
+            patch_offset: fx.patch_offset,
+            next_ip_offset: fx.next_ip_offset,
+            rodata_offset: fx.rodata_offset,
+        })
+    }
+
+    var rw_fixups = Vec.[obj_formats.X86RwFixup].with_capacity(Vec.len(cb.rw_fixups))
+    let rwfn = Vec.len(cb.rw_fixups)
+    for i in 0usize..rwfn {
+        let fx = cb.rw_fixups[i]
+        Vec.push(inout rw_fixups, obj_formats.X86RwFixup.{
+            patch_offset: fx.patch_offset,
+            next_ip_offset: fx.next_ip_offset,
+            rw_offset: fx.rw_offset,
+        })
+    }
+
+    var text_copy = Vec.[u8].with_capacity(Vec.len(cb.bytes))
+    Vec.extend_from_slice(inout text_copy, Vec.as_slice(cb.bytes))
+    var rodata_copy = Vec.[u8].with_capacity(Slice.len(rodata))
+    Vec.extend_from_slice(inout rodata_copy, rodata)
+
+    obj_formats.MachinePayload.{
+        arch: obj_formats.ARCH_X86_64,
+        text: move text_copy,
+        rodata: move rodata_copy,
+        data: Vec.[u8].new(),
+        bss_size: bss_size,
+        entry_offset: entry_offset,
+        symbols: Vec.[obj_formats.ObjSymbol].new(),
+        x86_rodata_fixups: move ro_fixups,
+        x86_rw_fixups: move rw_fixups,
+        arm64_rodata_fixups: Vec.[obj_formats.Arm64RodataFixup].new(),
     }
 }
 
@@ -22462,33 +22506,9 @@ pub fn emit_program_x86_64_container_payload(
         return Option.[obj_formats.MachinePayload].None
     }
 
-    var ro_fixups = Vec.[obj_formats.X86RodataFixup].with_capacity(Vec.len(cx.cb.rodata_fixups))
-    let rfn = Vec.len(cx.cb.rodata_fixups)
-    for i in 0usize..rfn {
-        let fx = cx.cb.rodata_fixups[i]
-        Vec.push(inout ro_fixups, obj_formats.X86RodataFixup.{
-            patch_offset: fx.patch_offset,
-            next_ip_offset: fx.next_ip_offset,
-            rodata_offset: fx.rodata_offset,
-        })
-    }
-
-    var text_copy = Vec.[u8].with_capacity(Vec.len(cx.cb.bytes))
-    Vec.extend_from_slice(inout text_copy, Vec.as_slice(cx.cb.bytes))
-    var rodata_copy = Vec.[u8].with_capacity(Vec.len(cx.rodata))
-    Vec.extend_from_slice(inout rodata_copy, Vec.as_slice(cx.rodata))
-
-    Option.[obj_formats.MachinePayload].Some(obj_formats.MachinePayload.{
-        arch: obj_formats.ARCH_X86_64,
-        text: move text_copy,
-        rodata: move rodata_copy,
-        data: Vec.[u8].new(),
-        bss_size: 0u64,
-        entry_offset: entry_offset,
-        symbols: move symbols,
-        x86_rodata_fixups: move ro_fixups,
-        arm64_rodata_fixups: Vec.[obj_formats.Arm64RodataFixup].new(),
-    })
+    var payload = build_x86_64_payload(cx.cb, Vec.as_slice(cx.rodata), 0u64, entry_offset)
+    payload.symbols = move symbols
+    Option.[obj_formats.MachinePayload].Some(move payload)
 }
 
 test "emit_native compiles minimal program to valid ELF64 bytes" {
