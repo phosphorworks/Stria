@@ -5,6 +5,8 @@
 
 #include "Manifest.h"
 
+#include <array>
+#include <cstddef>
 #include <cstdint>
 #include <expected>
 #include <filesystem>
@@ -33,6 +35,32 @@ struct LockError
 {
     std::string code;
     std::string message;
+};
+
+// Streaming FIPS 180-4 SHA-256 hasher with O(1) memory footprint.
+class Sha256
+{
+public:
+    Sha256();
+
+    void reset();
+    void update(const uint8_t* data, size_t len);
+    void update(std::string_view sv);
+    void updateU64(uint64_t v);
+    std::string finalHex();
+
+private:
+    static constexpr uint32_t rotr(uint32_t x, unsigned n)
+    {
+        return (x >> n) | (x << (32U - n));
+    }
+
+    void transform(const uint8_t block[64]);
+
+    std::array<uint32_t, 8> m_state{};
+    std::array<uint8_t, 64> m_buf{};
+    uint64_t m_bitCount = 0;
+    size_t m_bufLen = 0;
 };
 
 // Compute a FIPS 180-4 SHA-256 digest encoded as 64 lowercase hexadecimal characters.

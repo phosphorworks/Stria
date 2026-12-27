@@ -4,6 +4,7 @@
 module cli_workflows
 
 import ast
+import build_cache
 import diag
 import emit_aarch64
 import emit_c
@@ -231,75 +232,13 @@ fn derive_default_out_stem(in prog: modules.Program, input_path: Str) -> String 
     String.from_str("a.out")
 }
 
-fn fn_has_extern_attr(in pool: ast.AstPool, in strings: intern.StringInterner, decl: u32) -> bool {
-    let idx = usize.from(decl)
-    if (decl == ast.INVALID_NODE) or (idx >= Vec.len(pool.kinds)) {
-        return false
-    }
-    let start = pool.a[idx]
-    let count = pool.b[idx]
-    for i in 0u32..count {
-        let lidx = usize.from(start) + usize.from(i)
-        if lidx >= Vec.len(pool.lists) {
-            break
-        }
-        let item = pool.lists[lidx]
-        let iidx = usize.from(item)
-        if (item != ast.INVALID_NODE) and (iidx < Vec.len(pool.kinds)) and (pool.kinds[iidx] == ast.NODE_ATTR) {
-            if intern.equals_str(strings, pool.names[iidx], "extern") {
-                return true
-            }
-        }
-    }
-    false
-}
-
-fn program_ast_uses_ffi(in prog: modules.Program, in pool: ast.AstPool, in strings: intern.StringInterner) -> bool {
-    if prog.has_manifest {
-        if (Vec.len(prog.manifest_data.c_headers) > 0usize) or
-            (Vec.len(prog.manifest_data.c_sources) > 0usize) or
-            (Vec.len(prog.manifest_data.cpp_headers) > 0usize) {
-            return true
-        }
-    }
-    let mcount = Vec.len(prog.modules)
-    for mi in 0usize..mcount {
-        let root = prog.modules[mi].file_root
-        let ridx = usize.from(root)
-        if (root == ast.INVALID_NODE) or (ridx >= Vec.len(pool.kinds)) {
-            continue
-        }
-        let start = pool.a[ridx]
-        let count = pool.b[ridx]
-        for di in 0u32..count {
-            let lidx = usize.from(start) + usize.from(di)
-            if lidx >= Vec.len(pool.lists) {
-                break
-            }
-            let decl = pool.lists[lidx]
-            let didx = usize.from(decl)
-            if (decl == ast.INVALID_NODE) or (didx >= Vec.len(pool.kinds)) {
-                continue
-            }
-            let dk = pool.kinds[didx]
-            if (dk == ast.NODE_CIMPORT_DECL) or (dk == ast.NODE_CPPIMPORT_DECL) {
-                return true
-            }
-            if (dk == ast.NODE_FN_DECL) and fn_has_extern_attr(pool, strings, decl) {
-                return true
-            }
-        }
-    }
-    false
-}
-
 fn program_uses_ffi(
     in prog: modules.Program,
     in pool: ast.AstPool,
     in strings: intern.StringInterner,
     in sr: sema.SemaResult,
 ) -> bool {
-    if program_ast_uses_ffi(prog, pool, strings) {
+    if build_cache.program_has_external_ffi(prog, pool, strings) {
         return true
     }
     if (Vec.len(sr.c_include_headers) > 0usize) or (Vec.len(sr.c_overlay_infos) > 0usize) {
@@ -384,24 +323,6 @@ pub fn emit_native_bytes(
     move out_bytes
 }
 
-fn resolve_c_compiler(requested_cc: Str) -> Option[String] needs Alloc {
-    match os.resolve_in_path(requested_cc) {
-        .Some(p) => { return Option.[String].Some(move p) }
-        .None => {}
-    }
-    if requested_cc == "cc" {
-        match os.resolve_in_path("gcc") {
-            .Some(p) => { return Option.[String].Some(move p) }
-            .None => {}
-        }
-        match os.resolve_in_path("clang") {
-            .Some(p) => { return Option.[String].Some(move p) }
-            .None => {}
-        }
-    }
-    Option.[String].None
-}
-
 fn push_arg(inout args: Vec[String], s: Str) needs Alloc {
     Vec.push(inout args, String.from_str(s))
 }
@@ -439,7 +360,7 @@ fn compile_c11_output(
         return false
     }
 
-    let cc_bin = match resolve_c_compiler(cc_arg) {
+    let cc_bin = match build_cache.resolve_c_compiler(cc_arg) {
         .Some(p) => move p,
         .None => {
             err_out = String.fmt("cannot find C compiler '{}'", cc_arg)
@@ -689,6 +610,54 @@ fn parse_emit_value(val: Str) -> (bool, u8) {
     (false, EMIT_EXE)
 }
 
+fn emit_kind_name(emit_kind: u8) -> Str {
+    if emit_kind == EMIT_STATICLIB {
+        return "staticlib"
+    }
+    if emit_kind == EMIT_CDYLIB {
+        return "cdylib"
+    }
+    "exe"
+}
+
+fn resolve_output_path(
+    in prog: modules.Program,
+    input_path: Str,
+    out_path_arg: Str,
+    has_out_path: bool,
+    use_c: bool,
+    emit_kind: u8,
+    target_triple: Str,
+    emit_obj: bool,
+) -> String needs Alloc {
+    if has_out_path {
+        return String.from_str(out_path_arg)
+    }
+    let stem = derive_default_out_stem(prog, input_path)
+    if use_c {
+        if emit_kind == EMIT_STATICLIB {
+            return String.fmt("lib{}.a", String.as_str(stem))
+        }
+        if emit_kind == EMIT_CDYLIB {
+            return String.fmt("lib{}.so", String.as_str(stem))
+        }
+        return move stem
+    }
+    if (target_triple == "wasm32") or (target_triple == "wasm64") {
+        return String.fmt("{}.wasm", String.as_str(stem))
+    }
+    if (target_triple == "x86_64-windows-coff") or ((target_triple == "x86_64-windows-pe") and emit_obj) {
+        return String.fmt("{}.obj", String.as_str(stem))
+    }
+    if target_triple == "x86_64-windows-pe" {
+        return String.fmt("{}.exe", String.as_str(stem))
+    }
+    if emit_obj {
+        return String.fmt("{}.o", String.as_str(stem))
+    }
+    move stem
+}
+
 fn build_single_artifact(
     cmd_label: Str,
     input_path: Str,
@@ -706,6 +675,8 @@ fn build_single_artifact(
     release_mode: bool,
     keep_c: bool,
     symbols: bool,
+    cache_dir_arg: Str,
+    no_cache: bool,
 ) -> i32 needs Alloc {
     if has_header and (Slice.len(header_path) == 0usize) {
         let msg = String.fmt("stria {}: '--emit-header' requires a non-empty path\n", cmd_label)
@@ -761,6 +732,78 @@ fn build_single_artifact(
         return 1
     }
 
+    let ast_ffi = build_cache.program_has_external_ffi(prog, pool, strings)
+    let pre_use_c = if backend_mode == BACKEND_C {
+        true
+    } else if backend_mode == BACKEND_NATIVE {
+        false
+    } else if has_target_flag or emit_obj {
+        false
+    } else {
+        has_c_only_flags or ast_ffi
+    }
+    let pre_out = resolve_output_path(
+        prog,
+        input_path,
+        out_path_arg,
+        has_out_path,
+        pre_use_c,
+        emit_kind,
+        target_triple,
+        emit_obj,
+    )
+
+    var has_cache_dir = false
+    var cache_dir = String.new()
+    match build_cache.resolve_project_cache_dir(prog, input_path, cache_dir_arg) {
+        .Some(cd) => {
+            has_cache_dir = true
+            cache_dir = move cd
+        }
+        .None => {}
+    }
+
+    var has_cache_key = false
+    var cache_key = String.new()
+    if has_cache_dir {
+        let cache_req = build_cache.BuildCacheRequest.{
+            command: String.from_str(cmd_label),
+            backend: String.from_str(if pre_use_c { "c" } else { "native" }),
+            target_triple: String.from_str(if pre_use_c { "" } else { target_triple }),
+            emit_kind: String.from_str(if pre_use_c { emit_kind_name(emit_kind) } else if emit_obj { "obj" } else { "exe" }),
+            emit_obj: emit_obj,
+            release_mode: release_mode,
+            debug_symbols: symbols,
+            keep_c: keep_c,
+            has_header: has_header,
+            header_path: String.from_str(header_path),
+            export_prefix: if emit_kind != EMIT_EXE { derive_export_prefix(prog) } else { String.new() },
+            cc_arg: String.from_str(cc_arg),
+        }
+        match build_cache.compute_build_cache_key(prog, pool, sm, strings, cache_req, no_cache, String.as_str(cache_dir)) {
+            .Some(k) => {
+                has_cache_key = true
+                cache_key = move k
+            }
+            .None => {}
+        }
+    }
+
+    if has_cache_dir and has_cache_key and (Vec.len(diags.items) == 0usize) {
+        let stamp_path = build_cache.build_stamp_path(String.as_str(cache_dir), String.as_str(pre_out))
+        let req_exec = if pre_use_c { emit_kind == EMIT_EXE } else { target_is_executable(target_triple, emit_obj) }
+        if build_cache.verify_build_cache_hit(
+            String.as_str(stamp_path),
+            String.as_str(cache_key),
+            String.as_str(pre_out),
+            req_exec,
+            has_header,
+            header_path,
+        ) {
+            return 0
+        }
+    }
+
     let sr = sema.check_program(inout pool, prog, inout strings, inout diags)
     if diag.has_errors(diags) {
         let report = diag.render_human(diags, sm)
@@ -768,7 +811,8 @@ fn build_single_artifact(
         return 1
     }
 
-    let needs_c = has_c_only_flags or program_uses_ffi(prog, pool, strings, sr)
+    let uses_ffi = program_uses_ffi(prog, pool, strings, sr)
+    let needs_c = has_c_only_flags or uses_ffi
     let use_c = if backend_mode == BACKEND_C {
         true
     } else if backend_mode == BACKEND_NATIVE {
@@ -779,33 +823,16 @@ fn build_single_artifact(
         needs_c
     }
 
-    var resolved_out = String.new()
-    if has_out_path {
-        resolved_out = String.from_str(out_path_arg)
-    } else {
-        let stem = derive_default_out_stem(prog, input_path)
-        if use_c {
-            if emit_kind == EMIT_STATICLIB {
-                resolved_out = String.fmt("lib{}.a", String.as_str(stem))
-            } else if emit_kind == EMIT_CDYLIB {
-                resolved_out = String.fmt("lib{}.so", String.as_str(stem))
-            } else {
-                resolved_out = move stem
-            }
-        } else {
-            if (target_triple == "wasm32") or (target_triple == "wasm64") {
-                resolved_out = String.fmt("{}.wasm", String.as_str(stem))
-            } else if (target_triple == "x86_64-windows-coff") or ((target_triple == "x86_64-windows-pe") and emit_obj) {
-                resolved_out = String.fmt("{}.obj", String.as_str(stem))
-            } else if target_triple == "x86_64-windows-pe" {
-                resolved_out = String.fmt("{}.exe", String.as_str(stem))
-            } else if emit_obj {
-                resolved_out = String.fmt("{}.o", String.as_str(stem))
-            } else {
-                resolved_out = move stem
-            }
-        }
-    }
+    let resolved_out = resolve_output_path(
+        prog,
+        input_path,
+        out_path_arg,
+        has_out_path,
+        use_c,
+        emit_kind,
+        target_triple,
+        emit_obj,
+    )
 
     if use_c {
         var c_err = String.new()
@@ -838,6 +865,15 @@ fn build_single_artifact(
         if Vec.len(diags.items) > 0usize {
             let report = diag.render_human(diags, sm)
             let _ = os.write_stderr(String.as_str(report))
+        } else if has_cache_dir and has_cache_key and (!uses_ffi) and (use_c == pre_use_c) {
+            let stamp_path = build_cache.build_stamp_path(String.as_str(cache_dir), String.as_str(resolved_out))
+            let _ = build_cache.store_build_cache_stamp(
+                String.as_str(stamp_path),
+                String.as_str(cache_key),
+                String.as_str(resolved_out),
+                has_header,
+                header_path,
+            )
         }
         return 0
     }
@@ -871,6 +907,16 @@ fn build_single_artifact(
         let msg = String.fmt("stria {}: cannot write output '{}'\n", cmd_label, String.as_str(resolved_out))
         let _ = os.write_stderr(String.as_str(msg))
         return 1
+    }
+    if (Vec.len(diags.items) == 0usize) and has_cache_dir and has_cache_key and (!uses_ffi) and (use_c == pre_use_c) {
+        let stamp_path = build_cache.build_stamp_path(String.as_str(cache_dir), String.as_str(resolved_out))
+        let _ = build_cache.store_build_cache_stamp(
+            String.as_str(stamp_path),
+            String.as_str(cache_key),
+            String.as_str(resolved_out),
+            false,
+            "",
+        )
     }
     0
 }
@@ -983,7 +1029,7 @@ pub fn run_new(args: view [Str]) -> i32 needs Alloc {
         entry_rel,
     )
     let gitignore_content =
-        "# SPDX-FileCopyrightText: 2026 Phosphor Works Team\n# SPDX-License-Identifier: CC0-1.0\n\n/build/\n*.o\n*.a\n*.so\n"
+    "# SPDX-FileCopyrightText: 2026 Phosphor Works Team\n# SPDX-License-Identifier: CC0-1.0\n\n/build/\n*.o\n*.a\n*.so\n"
 
     let src_content = if is_lib {
         String.fmt(
@@ -1034,6 +1080,8 @@ pub fn run_build(args: view [Str]) -> i32 needs Alloc {
     var release_mode = false
     var keep_c = false
     var symbols = false
+    var cache_dir_arg = ""
+    var no_cache = false
 
     var i: usize = 2usize
     loop {
@@ -1146,6 +1194,19 @@ pub fn run_build(args: view [Str]) -> i32 needs Alloc {
         } else if arg == "--symbols" {
             symbols = true
             i = i + 1usize
+        } else if arg == "--cache-dir" {
+            if (i + 1usize) >= argc {
+                let _ = os.write_stderr("stria build: missing value for '--cache-dir'\n")
+                return 1
+            }
+            cache_dir_arg = args[i + 1usize]
+            i = i + 2usize
+        } else if manifest.starts_with(arg, "--cache-dir=") {
+            cache_dir_arg = Slice.sub(arg, 12usize, Slice.len(arg))
+            i = i + 1usize
+        } else if arg == "--no-cache" {
+            no_cache = true
+            i = i + 1usize
         } else if (Slice.len(arg) > 0usize) and (arg[0usize] == '-') {
             let msg = String.fmt("stria build: unknown flag '{}'\n", arg)
             let _ = os.write_stderr(String.as_str(msg))
@@ -1178,6 +1239,8 @@ pub fn run_build(args: view [Str]) -> i32 needs Alloc {
         release_mode,
         keep_c,
         symbols,
+        cache_dir_arg,
+        no_cache,
     )
 }
 
@@ -1190,6 +1253,8 @@ pub fn run_run(args: view [Str]) -> i32 needs Alloc {
     var has_cc = false
     var release_mode = false
     var symbols = false
+    var cache_dir_arg = ""
+    var no_cache = false
     var fwd_args = Vec.[String].new()
 
     var i: usize = 2usize
@@ -1250,6 +1315,19 @@ pub fn run_run(args: view [Str]) -> i32 needs Alloc {
         } else if arg == "--symbols" {
             symbols = true
             i = i + 1usize
+        } else if arg == "--cache-dir" {
+            if (i + 1usize) >= argc {
+                let _ = os.write_stderr("stria run: missing value for '--cache-dir'\n")
+                return 1
+            }
+            cache_dir_arg = args[i + 1usize]
+            i = i + 2usize
+        } else if manifest.starts_with(arg, "--cache-dir=") {
+            cache_dir_arg = Slice.sub(arg, 12usize, Slice.len(arg))
+            i = i + 1usize
+        } else if arg == "--no-cache" {
+            no_cache = true
+            i = i + 1usize
         } else if (Slice.len(arg) > 0usize) and (arg[0usize] == '-') {
             let msg = String.fmt("stria run: unknown flag '{}'\n", arg)
             let _ = os.write_stderr(String.as_str(msg))
@@ -1265,6 +1343,104 @@ pub fn run_run(args: view [Str]) -> i32 needs Alloc {
         }
     }
 
+    let has_c_only_flags = has_cc or symbols
+    if (backend_mode == BACKEND_NATIVE) and has_c_only_flags {
+        let _ = os.write_stderr("stria run: '--backend=native' cannot be combined with C-only library or compiler flags\n")
+        return 1
+    }
+
+    var sm = source.new()
+    var strings = intern.new()
+    var diags = diag.new()
+    var pool = ast.new()
+
+    let prog = modules.load_program(input_path, inout sm, inout strings, inout pool, inout diags)
+    if diag.has_errors(diags) or (prog.entry_module_id == modules.INVALID_MOD) {
+        let report = diag.render_human(diags, sm)
+        let _ = os.write_stderr(String.as_str(report))
+        return 1
+    }
+
+    let ast_ffi = build_cache.program_has_external_ffi(prog, pool, strings)
+    let pre_use_c = if backend_mode == BACKEND_C {
+        true
+    } else if backend_mode == BACKEND_NATIVE {
+        false
+    } else {
+        has_c_only_flags or ast_ffi
+    }
+
+    var has_cache_dir = false
+    var cache_dir = String.new()
+    match build_cache.resolve_project_cache_dir(prog, input_path, cache_dir_arg) {
+        .Some(cd) => {
+            has_cache_dir = true
+            cache_dir = move cd
+        }
+        .None => {}
+    }
+
+    var has_cache_key = false
+    var cache_key = String.new()
+    if has_cache_dir {
+        let cache_req = build_cache.BuildCacheRequest.{
+            command: String.from_str("run"),
+            backend: String.from_str(if pre_use_c { "c" } else { "native" }),
+            target_triple: String.from_str(if pre_use_c { "" } else { "x86_64-linux-elf" }),
+            emit_kind: String.from_str("exe"),
+            emit_obj: false,
+            release_mode: release_mode,
+            debug_symbols: symbols,
+            keep_c: false,
+            has_header: false,
+            header_path: String.new(),
+            export_prefix: String.new(),
+            cc_arg: String.from_str(cc_arg),
+        }
+        match build_cache.compute_build_cache_key(prog, pool, sm, strings, cache_req, no_cache, String.as_str(cache_dir)) {
+            .Some(k) => {
+                has_cache_key = true
+                cache_key = move k
+            }
+            .None => {}
+        }
+    }
+
+    if has_cache_dir and has_cache_key and (Vec.len(diags.items) == 0usize) {
+        let cached_bin = build_cache.run_cached_bin_path(String.as_str(cache_dir), String.as_str(cache_key))
+        let cached_stamp = build_cache.run_cached_stamp_path(String.as_str(cache_dir), String.as_str(cache_key))
+        if (!String.is_empty(cached_bin)) and (!String.is_empty(cached_stamp)) and
+            build_cache.verify_build_cache_hit(
+            String.as_str(cached_stamp),
+            String.as_str(cache_key),
+            String.as_str(cached_bin),
+            true,
+            false,
+            "",
+        ) {
+            let (ok_spawn, child_rc) = os.spawn_wait_strings(String.as_str(cached_bin), fwd_args)
+            if ok_spawn {
+                return child_rc
+            }
+        }
+    }
+
+    let sr = sema.check_program(inout pool, prog, inout strings, inout diags)
+    if diag.has_errors(diags) {
+        let report = diag.render_human(diags, sm)
+        let _ = os.write_stderr(String.as_str(report))
+        return 1
+    }
+
+    let uses_ffi = program_uses_ffi(prog, pool, strings, sr)
+    let use_c = if backend_mode == BACKEND_C {
+        true
+    } else if backend_mode == BACKEND_NATIVE {
+        false
+    } else {
+        has_c_only_flags or uses_ffi
+    }
+
     let tmp_dir = match os.make_temp_dir("stria_run") {
         .Some(d) => move d,
         .None => {
@@ -1275,27 +1451,66 @@ pub fn run_run(args: view [Str]) -> i32 needs Alloc {
     let tmp_s = String.as_str(tmp_dir)
     let bin_path = manifest.path_join(tmp_s, "program")
 
-    let brc = build_single_artifact(
-        "run",
-        input_path,
-        String.as_str(bin_path),
-        true,
-        backend_mode,
-        "x86_64-linux-elf",
-        false,
-        EMIT_EXE,
-        false,
-        "",
-        false,
-        cc_arg,
-        has_cc,
-        release_mode,
-        false,
-        symbols,
-    )
-    if brc != 0 {
-        let _ = os.remove_dir_all(tmp_s)
-        return brc
+    if use_c {
+        var c_err = String.new()
+        if !compile_c11_output(
+            prog,
+            pool,
+            strings,
+            sr,
+            sm,
+            String.as_str(bin_path),
+            EMIT_EXE,
+            "",
+            false,
+            cc_arg,
+            release_mode,
+            false,
+            symbols,
+            inout diags,
+            inout c_err,
+        ) {
+            let _ = os.remove_dir_all(tmp_s)
+            if diag.has_errors(diags) {
+                let report = diag.render_human(diags, sm)
+                let _ = os.write_stderr(String.as_str(report))
+            } else if !String.is_empty(c_err) {
+                let msg = String.fmt("stria run: {}\n", String.as_str(c_err))
+                let _ = os.write_stderr(String.as_str(msg))
+            }
+            return 1
+        }
+        if Vec.len(diags.items) > 0usize {
+            let report = diag.render_human(diags, sm)
+            let _ = os.write_stderr(String.as_str(report))
+        }
+    } else {
+        let out_bytes = emit_native_bytes(pool, strings, sr, "x86_64-linux-elf", false, inout diags)
+        if diag.has_errors(diags) {
+            let _ = os.remove_dir_all(tmp_s)
+            let report = diag.render_human(diags, sm)
+            let _ = os.write_stderr(String.as_str(report))
+            return 1
+        }
+        if Vec.len(diags.items) > 0usize {
+            let report = diag.render_human(diags, sm)
+            let _ = os.write_stderr(String.as_str(report))
+        }
+        if Vec.len(out_bytes) == 0usize {
+            let _ = os.remove_dir_all(tmp_s)
+            let _ = os.write_stderr("stria run: native emitter produced empty output\n")
+            return 1
+        }
+        if !os.write_executable_file(String.as_str(bin_path), Vec.as_slice(out_bytes)) {
+            let _ = os.remove_dir_all(tmp_s)
+            let msg = String.fmt("stria run: cannot write output '{}'\n", String.as_str(bin_path))
+            let _ = os.write_stderr(String.as_str(msg))
+            return 1
+        }
+    }
+
+    if (Vec.len(diags.items) == 0usize) and has_cache_dir and has_cache_key and (!uses_ffi) and (use_c == pre_use_c) {
+        let _ = build_cache.store_run_cached_artifact(String.as_str(cache_dir), String.as_str(cache_key), String.as_str(bin_path))
     }
 
     let (ok_spawn, child_rc) = os.spawn_wait_strings(String.as_str(bin_path), fwd_args)
@@ -1772,7 +1987,7 @@ pub fn run_test(args: view [Str]) -> i32 needs Alloc {
         return 0
     }
 
-    let ast_ffi = program_ast_uses_ffi(prog, pool, strings)
+    let ast_ffi = build_cache.program_has_external_ffi(prog, pool, strings)
     let use_c = if backend_mode == BACKEND_C {
         true
     } else if backend_mode == BACKEND_NATIVE {
