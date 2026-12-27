@@ -743,4 +743,272 @@ fn f() -> i32 {
     }
 }
 
+TEST(SemaTest, PreservesPerFunctionLocalStateAndTypePropCacheAcrossFunctions)
+{
+    // Linear branch mismatch in a later function after earlier functions allocate locals (m_fnLocalBase > 1).
+    {
+        const auto res = checkSource(R"stria(
+module t
+linear struct Token { id: i32 }
+fn consume(move tok: Token) {
+    let _ = Token.unpack(move tok)
+}
+fn warmup1() -> i32 {
+    let a = 1i32
+    let b = 2i32
+    let c = 3i32
+    let d = 4i32
+    a + b + c + d
+}
+fn warmup2(x: i32) -> i32 {
+    if x > 0i32 and x < 10i32 {
+        let y = x + 1i32
+        y
+    } else {
+        let z = x - 1i32
+        z
+    }
+}
+fn bad_linear_branch(cond: bool) {
+    let tok = Token.{ id: 7i32 }
+    if cond {
+        consume(move tok)
+    }
+    consume(move tok)
+}
+)stria");
+        ASSERT_TRUE(res.diags.hasErrors());
+        bool sawMismatch = false;
+        for (const auto& d : res.diags.diagnostics()) {
+            if (d.code == "E_SEMA_LINEAR_BRANCH_MISMATCH") {
+                sawMismatch = true;
+            }
+        }
+        EXPECT_TRUE(sawMismatch);
+    }
+
+    // Loop back-edge affine move in a later function after earlier functions allocate locals.
+    {
+        const auto res = checkSource(R"stria(
+module t
+struct Boxed { v: i32 }
+fn take(move b: Boxed) { let _ = b.v }
+fn filler() -> i32 {
+    let a = 1i32
+    let b = 2i32
+    a + b
+}
+fn bad_loop_move() {
+    let b = Boxed.{ v: 1i32 }
+    for _ in 0i32..3i32 {
+        take(move b)
+    }
+}
+)stria");
+        ASSERT_TRUE(res.diags.hasErrors());
+        EXPECT_EQ(res.diags.diagnostics()[0].code, "E_SEMA_MOVE_IN_LOOP");
+    }
+
+    // Sparse borrow invalidation across branch merge in a later function (m_fnLocalBase > 1).
+    {
+        const auto res = checkSource(R"stria(
+module t
+fn filler() -> i32 {
+    let a = 1i32
+    let b = 2i32
+    a + b
+}
+fn bad_branch_borrow(cond: bool) needs Alloc {
+    var xs = Vec.[i32].new()
+    Vec.push(inout xs, 1i32)
+    let view_xs = Vec.as_slice(xs)
+    if cond {
+        Vec.push(inout xs, 2i32)
+    }
+    let _ = view_xs[0usize]
+}
+)stria");
+        ASSERT_TRUE(res.diags.hasErrors());
+        EXPECT_EQ(res.diags.diagnostics()[0].code, "E_SEMA_ALIAS_CONFLICT");
+    }
+
+    // `defer` / `errdefer` simulation in checkExitEdge/popScope with m_fnLocalBase > 1.
+    {
+        const auto okRes = checkSource(R"stria(
+module t
+linear struct Token { id: i32 }
+fn consume(move tok: Token) {
+    let _ = Token.unpack(move tok)
+}
+fn filler() -> i32 {
+    let a = 1i32
+    let b = 2i32
+    a + b
+}
+fn defer_consumes_linear() {
+    let tok = Token.{ id: 9i32 }
+    defer consume(move tok)
+}
+)stria");
+        EXPECT_FALSE(okRes.diags.hasErrors()) << okRes.diags.renderHuman(okRes.sources);
+    }
+    {
+        const auto res = checkSource(R"stria(
+module t
+struct Err { code: i32 }
+linear struct Token { id: i32 }
+fn consume(move tok: Token) {
+    let _ = Token.unpack(move tok)
+}
+fn step() fails Err {
+    fail Err.{ code: 1i32 }
+}
+fn filler() -> i32 {
+    let a = 1i32
+    let b = 2i32
+    a + b
+}
+fn bad_errdefer_after_move() fails Err {
+    let tok = Token.{ id: 9i32 }
+    errdefer consume(move tok)
+    consume(move tok)
+    step()?
+}
+)stria");
+        ASSERT_TRUE(res.diags.hasErrors());
+        bool sawDeferUam = false;
+        for (const auto& d : res.diags.diagnostics()) {
+            if (d.code == "E_SEMA_DEFER_USE_AFTER_MOVE") {
+                sawDeferUam = true;
+            }
+        }
+        EXPECT_TRUE(sawDeferUam) << res.diags.renderHuman(res.sources);
+    }
+    {
+        const auto res = checkSource(R"stria(
+module t
+fn use_slice(s: view [i32]) -> usize { Slice.len(s) }
+fn filler() -> i32 {
+    let a = 1i32
+    let b = 2i32
+    a + b
+}
+fn bad_defer_invalidated_borrow() needs Alloc {
+    var xs = Vec.[i32].new()
+    Vec.push(inout xs, 1i32)
+    let view_xs = Vec.as_slice(xs)
+    defer { let _ = use_slice(view_xs) }
+    Vec.push(inout xs, 2i32)
+}
+)stria");
+        ASSERT_TRUE(res.diags.hasErrors());
+        EXPECT_EQ(res.diags.diagnostics()[0].code, "E_SEMA_ALIAS_CONFLICT") << res.diags.renderHuman(res.sources);
+    }
+
+    // Nested closure capturing and moving an outer local in a later function (m_fnLocalBase > 1).
+    {
+        const auto res = checkSource(R"stria(
+module t
+struct Boxed { v: i32 }
+fn take(move b: Boxed) { let _ = b.v }
+fn filler() -> i32 {
+    let a = 1i32
+    let b = 2i32
+    a + b
+}
+fn bad_closure_move() {
+    let b = Boxed.{ v: 5i32 }
+    let f: par fn once() = par || { take(move b) }
+    let _ = b.v
+    f()
+}
+)stria");
+        ASSERT_TRUE(res.diags.hasErrors());
+        EXPECT_EQ(res.diags.diagnostics()[0].code, "E_SEMA_USE_AFTER_MOVE") << res.diags.renderHuman(res.sources);
+    }
+
+    // Direct TypePool cache invalidation check: mutating a referenced struct invalidates cached properties.
+    {
+        TypePool pool;
+        StringPool strings;
+        StructInfo innerInfo;
+        innerInfo.name = strings.intern("Inner");
+        innerInfo.isFlat = true;
+        const TypeId innerTy = pool.addStruct(std::move(innerInfo));
+
+        StructInfo outerInfo;
+        outerInfo.name = strings.intern("Outer");
+        outerInfo.isFlat = true;
+        outerInfo.fields.push_back(FieldInfo{strings.intern("inner"), innerTy, false});
+        const TypeId outerTy = pool.addStruct(std::move(outerInfo));
+
+        EXPECT_TRUE(pool.isFlat(outerTy));
+        EXPECT_TRUE(pool.isPlain(outerTy));
+        EXPECT_FALSE(pool.needsDrop(outerTy));
+
+        pool.structInfo(innerTy).fields.push_back(FieldInfo{strings.intern("items"), pool.internVec(kI32Type), false});
+        pool.invalidatePropertyCache();
+
+        EXPECT_FALSE(pool.isFlat(outerTy));
+        EXPECT_FALSE(pool.isPlain(outerTy));
+        EXPECT_TRUE(pool.needsDrop(outerTy));
+    }
+
+    // Forward-referenced @flat enum caches isFlat(Outer) == true before Outer/Inner fields populate.
+    {
+        auto res = checkSource(R"stria(
+module t
+@flat
+enum Tag { Hold(Outer) }
+@flat
+struct Outer { inner: Inner }
+struct Inner { items: Vec[i32] }
+fn main() {}
+)stria");
+        ASSERT_TRUE(res.diags.hasErrors());
+        bool sawLayoutInvalid = false;
+        for (const auto& d : res.diags.diagnostics()) {
+            if (d.code == "E_SEMA_LAYOUT_INVALID") {
+                sawLayoutInvalid = true;
+            }
+        }
+        EXPECT_TRUE(sawLayoutInvalid) << res.diags.renderHuman(res.sources);
+        const auto outerIt = res.sema.typeByName.find(res.strings.intern("Outer"));
+        ASSERT_NE(outerIt, res.sema.typeByName.end());
+        EXPECT_FALSE(res.sema.types.isFlat(outerIt->second));
+        EXPECT_FALSE(res.sema.types.isPlain(outerIt->second));
+        EXPECT_TRUE(res.sema.types.needsDrop(outerIt->second));
+    }
+
+    // Generic struct instantiation invalidates TypePool property cache during field resolution.
+    {
+        auto res = checkSource(R"stria(
+module t
+struct Box[T] { val: T }
+struct Holder[T] { first: Box[T], second: Vec[T] }
+fn take(move h: Holder[i32]) { let _ = h.first.val }
+fn main() needs Alloc {
+    let h = Holder.[i32].{ first: Box.[i32].{ val: 1i32 }, second: Vec.[i32].new() }
+    take(move h)
+}
+)stria");
+        EXPECT_FALSE(res.diags.hasErrors()) << res.diags.renderHuman(res.sources);
+    }
+    {
+        auto res = checkSource(R"stria(
+module t
+struct Box[T] { val: T }
+struct Holder[T] { first: Box[T], second: Vec[T] }
+fn take(move h: Holder[i32]) { let _ = h.first.val }
+fn main() needs Alloc {
+    let h = Holder.[i32].{ first: Box.[i32].{ val: 1i32 }, second: Vec.[i32].new() }
+    take(move h)
+    let _ = h.first.val
+}
+)stria");
+        ASSERT_TRUE(res.diags.hasErrors());
+        EXPECT_EQ(res.diags.diagnostics()[0].code, "E_SEMA_USE_AFTER_MOVE") << res.diags.renderHuman(res.sources);
+    }
+}
+
 } // namespace

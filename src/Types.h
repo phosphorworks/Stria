@@ -504,12 +504,17 @@ public:
     }
 
     std::string format(TypeId id, const StringPool& strings) const;
+    void invalidatePropertyCache();
 
 private:
     TypeId pushType(TypeKind kind, uint32_t payloadIdx = 0);
+    bool cachedProp(TypeId id, uint32_t validBit, uint32_t valBit, bool (*compute)(const TypePool&, TypeId)) const;
 
     std::vector<TypeKind> m_kinds;
     std::vector<uint32_t> m_payload;
+    uint64_t m_mutationEpoch = 1;
+    mutable uint64_t m_propCacheEpoch = 0;
+    mutable std::vector<uint32_t> m_propCache;
 
     std::vector<StructInfo> m_structs;
     std::vector<TableInfo> m_tables;
