@@ -399,10 +399,14 @@ fn main() {
     // Run `stria test std/mem.stria` to verify std/mem uses Slice.copy & Slice.fill cleanly.
     const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
     const auto memPath = std::filesystem::path(STRIA_SOURCE_DIR) / "std" / "mem.stria";
-    const ProcResult testRes = runCommand({STRIA_BIN_PATH, "test", memPath.string()});
+    const ProcResult testRes =
+        runCommand({STRIA_BIN_PATH, "test", memPath.string(), "--filter", "std/mem::", "--no-tests=error"});
     ASSERT_EQ(testRes.exitCode, 0) << "stderr:\n" << testRes.stderrText;
     EXPECT_TRUE(testRes.stderrText.empty()) << testRes.stderrText;
-    EXPECT_NE(testRes.stdoutText.find("test result: ok. 2 passed, 0 failed"), std::string::npos) << testRes.stdoutText;
+    EXPECT_NE(testRes.stdoutText.find("PASS std/mem::byte slice operations and c_strlen"), std::string::npos)
+        << testRes.stdoutText;
+    EXPECT_NE(testRes.stdoutText.find("test result: ok."), std::string::npos) << testRes.stdoutText;
+    EXPECT_NE(testRes.stdoutText.find("0 failed"), std::string::npos) << testRes.stdoutText;
 }
 
 TEST(PerfIntrinsicsTest, VerifiesSimdLoadStoreAllSpellingsAndImportedAlias)

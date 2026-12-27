@@ -96,7 +96,7 @@ TEST(StdSysFoundationsTest, NewStdSysModulesPassStriaTest)
     const auto stdDir = std::filesystem::path(STRIA_SOURCE_DIR) / "std";
 
     const char* portableModules[] = {
-        "fs/path.stria", "time/duration.stria", "net/addr.stria", "sync/atomic.stria", "sync/mutex.stria",
+        "mem.stria", "fs/path.stria", "time/duration.stria", "net/addr.stria", "sync/atomic.stria", "sync/mutex.stria",
     };
     for (const char* mod : portableModules) {
         SCOPED_TRACE(mod);
@@ -434,11 +434,11 @@ TEST(StdSysFoundationsTest, SelfHostGen2TypechecksAllNewStdSysModules)
     ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
 
     const char* modules[] = {
-        "os/linux.stria",        "fs/path.stria",       "fs/ops.stria",           "io/buf_reader.stria",
-        "io/buf_writer.stria",   "time/duration.stria", "time/instant.stria",     "env/vars.stria",
-        "process/command.stria", "sync/atomic.stria",   "sync/mutex.stria",       "sync/channel.stria",
-        "sync/wait_group.stria", "net/addr.stria",      "net/tcp.stria",          "net/udp.stria",
-        "net/unix.stria",        "sys/slab.stria",      "testing/temp_dir.stria",
+        "mem.stria",           "os/linux.stria",        "fs/path.stria",       "fs/ops.stria",
+        "io/buf_reader.stria", "io/buf_writer.stria",   "time/duration.stria", "time/instant.stria",
+        "env/vars.stria",      "process/command.stria", "sync/atomic.stria",   "sync/mutex.stria",
+        "sync/channel.stria",  "sync/wait_group.stria", "net/addr.stria",      "net/tcp.stria",
+        "net/udp.stria",       "net/unix.stria",        "sys/slab.stria",      "testing/temp_dir.stria",
     };
     for (const char* mod : modules) {
         SCOPED_TRACE(mod);
@@ -1011,6 +1011,354 @@ fn main() {
     ASSERT_EQ(rNat.exitCode, 0) << rNat.stderrText;
     EXPECT_TRUE(rNat.stderrText.empty()) << rNat.stderrText;
     EXPECT_EQ(rNat.stdoutText, "slab-arena-trim-ok\n");
+}
+
+TEST(StdSysFoundationsTest, AllocatorTraitAndStandardAllocatorsC11AndNative)
+{
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
+    const auto dir = StriaTest::makeUniqueTempDir("stria_allocator_trait");
+    ASSERT_FALSE(dir.empty());
+    const StriaTest::TempDirGuard guard(dir);
+
+    ASSERT_TRUE(StriaTest::writeTextFile(guard.path() / "stria.toml", R"(
+[package]
+name = "allocator_trait_test"
+version = "0.1.0"
+)"));
+
+    ASSERT_TRUE(StriaTest::writeTextFile(guard.path() / "src/main.stria", R"(
+module main
+
+import std/mem as mem
+import std/sys/slab as slab
+
+@flat
+struct ReadBuf64 {
+    bytes: [u8; 64],
+}
+
+fn use_allocator[A: mem.Allocator](inout a: A) fails mem.AllocError {
+    let b1 = A.alloc(inout a, 16usize, 8usize)?
+    assert(b1.ptr != 0usize)
+    assert(b1.size == 16usize)
+    assert(b1.align == 8usize)
+    assert((b1.ptr & 7usize) == 0usize)
+    A.write_bytes(inout a, b1, 0usize, "0123456789ABCDEF")?
+
+    let b2 = A.realloc(inout a, b1, 48usize, 32usize)?
+    assert(b2.size == 48usize)
+    assert(b2.align == 32usize)
+    assert((b2.ptr & 31usize) == 0usize)
+    var rbuf = ReadBuf64.{ ..zeroed }
+    var rs = Slice.sub(Slice.as_mut(inout rbuf.bytes), 0usize, 16usize)
+    A.read_bytes(in a, b2, 0usize, inout rs)?
+    assert(mem.eq_bytes(Slice.sub(Slice.as_view(rbuf.bytes), 0usize, 16usize), "0123456789ABCDEF"))
+
+    let z = mem.alloc_zeroed.[A](inout a, 40usize, 16usize)?
+    assert((z.ptr & 15usize) == 0usize)
+    var zbuf = ReadBuf64.{ ..zeroed }
+    var zs = Slice.sub(Slice.as_mut(inout zbuf.bytes), 0usize, 40usize)
+    mem.fill_bytes(inout zs, 0xEEu8)
+    A.read_bytes(in a, z, 0usize, inout zs)?
+    for i in 0usize..40usize {
+        assert(zbuf.bytes[i] == 0u8)
+    }
+
+    let c = mem.alloc_copy.[A](inout a, "stria-trait-copy", 16usize)?
+    assert((c.ptr & 15usize) == 0usize)
+    var cbuf = ReadBuf64.{ ..zeroed }
+    var cs = Slice.sub(Slice.as_mut(inout cbuf.bytes), 0usize, 16usize)
+    A.read_bytes(in a, c, 0usize, inout cs)?
+    assert(mem.eq_bytes(Slice.sub(Slice.as_view(cbuf.bytes), 0usize, 16usize), "stria-trait-copy"))
+
+    A.free(inout a, c)?
+    A.free(inout a, z)?
+    A.free(inout a, b2)?
+}
+
+fn verify_page_arena_allocator() {
+    var arena = slab.PageArena.new(8192usize) catch |_| {
+        assert(false)
+        slab.PageArena.empty()
+    }
+    let b1 = mem.alloc_aligned.[slab.PageArena](inout arena, 12usize, 8usize) catch |_| {
+        assert(false)
+        mem.AllocBlock.empty()
+    }
+    let _ = (mem.write_block.[slab.PageArena](inout arena, b1, 0usize, "page-realloc") catch |_| {
+        assert(false)
+    })
+    let b2 = mem.alloc_aligned.[slab.PageArena](inout arena, 16usize, 16usize) catch |_| {
+        assert(false)
+        mem.AllocBlock.empty()
+    }
+    assert(b2.ptr > b1.ptr)
+    let b1_moved = mem.realloc_block.[slab.PageArena](inout arena, b1, 96usize, 64usize) catch |_| {
+        assert(false)
+        mem.AllocBlock.empty()
+    }
+    assert(b1_moved.ptr != b1.ptr)
+    assert((b1_moved.ptr & 63usize) == 0usize)
+    var rbuf = ReadBuf64.{ ..zeroed }
+    var rs = Slice.sub(Slice.as_mut(inout rbuf.bytes), 0usize, 12usize)
+    let _ = (mem.read_block.[slab.PageArena](in arena, b1_moved, 0usize, inout rs) catch |_| {
+        assert(false)
+    })
+    assert(mem.eq_bytes(Slice.sub(Slice.as_view(rbuf.bytes), 0usize, 12usize), "page-realloc"))
+
+    let _ = (mem.free_block.[slab.PageArena](inout arena, b1_moved) catch |_| {
+        assert(false)
+    })
+    slab.PageArena.reset(inout arena)
+    assert(slab.PageArena.used(in arena) == 0usize)
+    let _ = (use_allocator.[slab.PageArena](inout arena) catch |_| {
+        assert(false)
+    })
+    assert(slab.PageArena.destroy(inout arena) == 0)
+}
+
+fn verify_fixed_buffer_allocator() needs Alloc {
+    var fba = mem.FixedBufferAllocator.new(256usize)
+    assert(mem.FixedBufferAllocator.capacity(in fba) == 256usize)
+    assert(mem.FixedBufferAllocator.used_bytes(in fba) == 0usize)
+    assert(mem.FixedBufferAllocator.remaining_bytes(in fba) == 256usize)
+
+    let a = mem.FixedBufferAllocator.alloc(inout fba, 5usize, 1usize) catch |_| {
+        assert(false)
+        mem.AllocBlock.empty()
+    }
+    let b = mem.FixedBufferAllocator.alloc(inout fba, 16usize, 16usize) catch |_| {
+        assert(false)
+        mem.AllocBlock.empty()
+    }
+    assert((b.ptr & 15usize) == 0usize)
+    let _ = (mem.FixedBufferAllocator.write_bytes(inout fba, b, 0usize, "lifo-block-bytes") catch |_| {
+        assert(false)
+    })
+
+    // LIFO in-place grow preserves ptr and bytes.
+    let b_grown = mem.FixedBufferAllocator.realloc(inout fba, b, 48usize, 16usize) catch |_| {
+        assert(false)
+        mem.AllocBlock.empty()
+    }
+    assert(b_grown.ptr == b.ptr)
+    var rbuf = ReadBuf64.{ ..zeroed }
+    var rs = Slice.sub(Slice.as_mut(inout rbuf.bytes), 0usize, 16usize)
+    let _ = (mem.FixedBufferAllocator.read_bytes(in fba, b_grown, 0usize, inout rs) catch |_| {
+        assert(false)
+    })
+    assert(mem.eq_bytes(Slice.sub(Slice.as_view(rbuf.bytes), 0usize, 16usize), "lifo-block-bytes"))
+
+    // LIFO free rewinds offset back to end of a (5 bytes).
+    let _ = (mem.FixedBufferAllocator.free(inout fba, b_grown) catch |_| {
+        assert(false)
+    })
+    assert(mem.FixedBufferAllocator.used_bytes(in fba) == 5usize)
+    assert(mem.FixedBufferAllocator.remaining_bytes(in fba) == 251usize)
+
+    // Exhaust exact remaining capacity, then observe OutOfMemory.
+    let fill = mem.FixedBufferAllocator.alloc(inout fba, 251usize, 1usize) catch |_| {
+        assert(false)
+        mem.AllocBlock.empty()
+    }
+    assert(fill.size == 251usize)
+    assert(mem.FixedBufferAllocator.remaining_bytes(in fba) == 0usize)
+    var oom = false
+    let _ = (mem.FixedBufferAllocator.alloc(inout fba, 1usize, 1usize) catch |e| {
+        assert(e == mem.AllocError.OutOfMemory)
+        oom = true
+        mem.AllocBlock.empty()
+    })
+    assert(oom)
+
+    // Reset and run generic trait workload.
+    mem.FixedBufferAllocator.reset(inout fba)
+    assert(mem.FixedBufferAllocator.used_bytes(in fba) == 0usize)
+    let _ = (use_allocator.[mem.FixedBufferAllocator](inout fba) catch |_| {
+        assert(false)
+    })
+    assert(a.size == 5usize)
+}
+
+fn verify_testing_allocator() needs Alloc {
+    var ta = mem.TestingAllocator.with_capacity(512usize, 64usize)
+    let _ = (use_allocator.[mem.TestingAllocator](inout ta) catch |_| {
+        assert(false)
+    })
+    assert(!mem.TestingAllocator.has_leaks(in ta))
+    let _ = (mem.TestingAllocator.check_leaks(in ta) catch |_| {
+        assert(false)
+    })
+
+    // Peak bytes, leak detection, size-mismatch, double-free, and deterministic OOM at step N.
+    let p = mem.TestingAllocator.alloc(inout ta, 64usize, 16usize) catch |_| {
+        assert(false)
+        mem.AllocBlock.empty()
+    }
+    assert(mem.TestingAllocator.has_leaks(in ta))
+    var leaked = false
+    let _ = (mem.TestingAllocator.check_leaks(in ta) catch |e| {
+        assert(e == mem.AllocError.LeakedMemory)
+        leaked = true
+    })
+    assert(leaked)
+
+    var bad_sz = false
+    let _ = (mem.TestingAllocator.free(inout ta, mem.AllocBlock.{ ptr: p.ptr, size: 32usize, align: p.align }) catch |e| {
+        assert(e == mem.AllocError.SizeMismatch)
+        bad_sz = true
+    })
+    assert(bad_sz)
+
+    let _ = (mem.TestingAllocator.free(inout ta, p) catch |_| {
+        assert(false)
+    })
+    var dbl = false
+    let _ = (mem.TestingAllocator.free(inout ta, p) catch |e| {
+        assert(e == mem.AllocError.DoubleFree)
+        dbl = true
+    })
+    assert(dbl)
+
+    // Deterministic OOM injection via set_fail_at and fail_after.
+    let base_attempts = mem.TestingAllocator.alloc_attempts(in ta)
+    mem.TestingAllocator.set_fail_at(inout ta, base_attempts + 1usize)
+    let ok_blk = mem.TestingAllocator.alloc(inout ta, 16usize, 8usize) catch |_| {
+        assert(false)
+        mem.AllocBlock.empty()
+    }
+    var injected_oom = false
+    let _ = (mem.TestingAllocator.alloc(inout ta, 16usize, 8usize) catch |e| {
+        assert(e == mem.AllocError.OutOfMemory)
+        injected_oom = true
+        mem.AllocBlock.empty()
+    })
+    assert(injected_oom)
+    mem.TestingAllocator.clear_fail(inout ta)
+    let _ = (mem.TestingAllocator.free(inout ta, ok_blk) catch |_| {
+        assert(false)
+    })
+
+    // Repeated alloc+free cycles past initial 512-byte bump cursor verify gap reclamation.
+    for _ in 0usize..24usize {
+        let blk = mem.TestingAllocator.alloc(inout ta, 48usize, 16usize) catch |_| {
+            assert(false)
+            mem.AllocBlock.empty()
+        }
+        assert((blk.ptr & 15usize) == 0usize)
+        let _ = (mem.TestingAllocator.free(inout ta, blk) catch |_| {
+            assert(false)
+        })
+    }
+    let st = mem.TestingAllocator.stats(in ta)
+    assert(st.peak_bytes >= 64usize)
+    assert(st.failed_allocs >= 1usize)
+    let _ = (mem.TestingAllocator.check_leaks(in ta) catch |_| {
+        assert(false)
+    })
+}
+
+fn verify_slab_allocator_trait() {
+    var sa = slab.SlabAllocator.new()
+    let _ = (use_allocator.[slab.SlabAllocator](inout sa) catch |_| {
+        assert(false)
+    })
+    assert(slab.SlabAllocator.live_allocations(in sa) == 0usize)
+
+    // Oversized request rejected cleanly with TooLarge.
+    var too_big = false
+    let _ = (mem.alloc_aligned.[slab.SlabAllocator](inout sa, 4096usize, 8usize) catch |e| {
+        assert(e == mem.AllocError.TooLarge)
+        too_big = true
+        mem.AllocBlock.empty()
+    })
+    assert(too_big)
+
+    // Strict alignment class selection + same-class and cross-class realloc + LIFO reuse.
+    let s1 = mem.alloc_aligned.[slab.SlabAllocator](inout sa, 10usize, 64usize) catch |_| {
+        assert(false)
+        mem.AllocBlock.empty()
+    }
+    assert((s1.ptr & 63usize) == 0usize)
+    let _ = (mem.write_block.[slab.SlabAllocator](inout sa, s1, 0usize, "slab-trait") catch |_| {
+        assert(false)
+    })
+    let s2 = mem.realloc_block.[slab.SlabAllocator](inout sa, s1, 32usize, 64usize) catch |_| {
+        assert(false)
+        mem.AllocBlock.empty()
+    }
+    assert(s2.ptr == s1.ptr)
+    let s3 = mem.realloc_block.[slab.SlabAllocator](inout sa, s2, 512usize, 256usize) catch |_| {
+        assert(false)
+        mem.AllocBlock.empty()
+    }
+    assert(s3.ptr != s2.ptr)
+    assert((s3.ptr & 255usize) == 0usize)
+    var rbuf = ReadBuf64.{ ..zeroed }
+    var rs = Slice.sub(Slice.as_mut(inout rbuf.bytes), 0usize, 10usize)
+    let _ = (mem.read_block.[slab.SlabAllocator](in sa, s3, 0usize, inout rs) catch |_| {
+        assert(false)
+    })
+    assert(mem.eq_bytes(Slice.sub(Slice.as_view(rbuf.bytes), 0usize, 10usize), "slab-trait"))
+
+    let _ = (mem.free_block.[slab.SlabAllocator](inout sa, s3) catch |_| {
+        assert(false)
+    })
+    let s4 = mem.alloc_aligned.[slab.SlabAllocator](inout sa, 512usize, 256usize) catch |_| {
+        assert(false)
+        mem.AllocBlock.empty()
+    }
+    assert(s4.ptr == s3.ptr)
+    let _ = (mem.free_block.[slab.SlabAllocator](inout sa, s4) catch |_| {
+        assert(false)
+    })
+    assert(slab.SlabAllocator.live_allocations(in sa) == 0usize)
+    slab.SlabAllocator.destroy(inout sa)
+}
+
+fn main() needs Alloc {
+    verify_page_arena_allocator()
+    verify_fixed_buffer_allocator()
+    verify_testing_allocator()
+    verify_slab_allocator_trait()
+    io.println("allocator-trait-ok")
+}
+)"));
+
+    // 1. C11 backend (stria build + stria emit-c + strict C11 GCC/Clang + sanitizers).
+    const auto c11Bin = guard.path() / "allocator_trait_c11";
+    const ProcResult bC11 = runCommand({STRIA_BIN_PATH, "build", guard.path().string(), "-o", c11Bin.string()});
+    ASSERT_EQ(bC11.exitCode, 0) << bC11.stderrText;
+    EXPECT_TRUE(bC11.stderrText.empty()) << bC11.stderrText;
+
+    const ProcResult rC11 = runCommand({c11Bin.string()});
+    ASSERT_EQ(rC11.exitCode, 0) << rC11.stderrText;
+    EXPECT_TRUE(rC11.stderrText.empty()) << rC11.stderrText;
+    EXPECT_EQ(rC11.stdoutText, "allocator-trait-ok\n");
+
+    const auto cPath = guard.path() / "allocator_trait.c";
+    const ProcResult emitRes = runCommand({STRIA_BIN_PATH, "emit-c", guard.path().string(), "-o", cPath.string()});
+    ASSERT_EQ(emitRes.exitCode, 0) << emitRes.stderrText;
+    EXPECT_TRUE(emitRes.stderrText.empty()) << emitRes.stderrText;
+    compileAndRunStrictC11(cPath, guard.path(), "allocator-trait-ok\n", "allocator_trait_cc");
+
+    // 2. Self-hosted native x86-64 backend (zero-libc ELF64 executable with empty PATH).
+    const auto selfHost = StriaTest::ensureSelfHostNative();
+    ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
+    const auto nativeBin = guard.path() / "allocator_trait_native";
+    {
+        const StriaTest::ScopedSetEnv setStd("STRIA_STD_DIR", selfHost->stdDir.string());
+        const StriaTest::ScopedSetEnv emptyPath("PATH", "");
+        const ProcResult bNat =
+            runCommand({selfHost->native.string(), "build-native", guard.path().string(), "-o", nativeBin.string()});
+        ASSERT_EQ(bNat.exitCode, 0) << bNat.stderrText;
+        EXPECT_TRUE(bNat.stderrText.empty()) << bNat.stderrText;
+    }
+
+    const ProcResult rNat = runCommand({nativeBin.string()});
+    ASSERT_EQ(rNat.exitCode, 0) << rNat.stderrText;
+    EXPECT_TRUE(rNat.stderrText.empty()) << rNat.stderrText;
+    EXPECT_EQ(rNat.stdoutText, "allocator-trait-ok\n");
 }
 #endif
 

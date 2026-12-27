@@ -6,6 +6,7 @@ module std/sys/slab
 // Targets Linux x86-64 via std/os/linux and std/sys/mmap.
 // Provides zero-libc, mmap-backed PageArena and size-class SlabAllocator.
 
+import std/mem as mem
 import std/os/linux as linux
 import std/sys/mmap as mmap
 
@@ -288,6 +289,125 @@ impl PageArena {
     pub fn destroy(inout a: PageArena) -> i32 {
         a.offset = 0usize
         mmap.Mapping.unmap(inout a.mapping)
+    }
+}
+
+fn page_arena_validate_block(in a: PageArena, block: mem.AllocBlock) -> usize fails mem.AllocError {
+    if block.size == 0usize {
+        fail mem.AllocError.InvalidSize
+    }
+    if !mem.is_power_of_two(block.align) {
+        fail mem.AllocError.InvalidAlign
+    }
+    if (a.mapping.addr == 0u64) or (a.mapping.len == 0usize) or (a.offset > a.mapping.len) {
+        fail mem.AllocError.InvalidPointer
+    }
+    let base = usize.trunc(a.mapping.addr)
+    if (block.ptr < base) or ((block.ptr & (block.align - 1usize)) != 0usize) {
+        fail mem.AllocError.InvalidPointer
+    }
+    let off = block.ptr - base
+    if (off > a.offset) or (block.size > (a.offset - off)) {
+        fail mem.AllocError.InvalidPointer
+    }
+    off
+}
+
+impl mem.Allocator for PageArena {
+    pub fn alloc(inout self: Self, size: usize, align: usize) -> mem.AllocBlock fails mem.AllocError {
+        if size == 0usize {
+            fail mem.AllocError.InvalidSize
+        }
+        if !mem.is_power_of_two(align) {
+            fail mem.AllocError.InvalidAlign
+        }
+        var failed = false
+        let ptr = PageArena.alloc(inout self, size, align) catch |_| {
+            failed = true
+            0usize
+        }
+        if failed {
+            fail mem.AllocError.OutOfMemory
+        }
+        mem.AllocBlock.{ ptr: ptr, size: size, align: align }
+    }
+
+    pub fn realloc(
+        inout self: Self,
+        block: mem.AllocBlock,
+        new_size: usize,
+        new_align: usize,
+    ) -> mem.AllocBlock fails mem.AllocError {
+        if new_size == 0usize {
+            fail mem.AllocError.InvalidSize
+        }
+        if !mem.is_power_of_two(new_align) {
+            fail mem.AllocError.InvalidAlign
+        }
+        let old_off = page_arena_validate_block(in self, block)?
+        // Tail block with satisfied alignment can grow or shrink in place.
+        if ((old_off + block.size) == self.offset) and ((block.ptr & (new_align - 1usize)) == 0usize) {
+            if new_size > (self.mapping.len - old_off) {
+                fail mem.AllocError.OutOfMemory
+            }
+            self.offset = old_off + new_size
+            return mem.AllocBlock.{ ptr: block.ptr, size: new_size, align: new_align }
+        }
+        // Non-tail shrink with satisfied alignment preserves data in place.
+        if (new_size <= block.size) and ((block.ptr & (new_align - 1usize)) == 0usize) {
+            return mem.AllocBlock.{ ptr: block.ptr, size: new_size, align: new_align }
+        }
+        // Bump-allocate a fresh aligned region and copy old bytes into it.
+        var failed = false
+        let new_ptr = PageArena.alloc(inout self, new_size, new_align) catch |_| {
+            failed = true
+            0usize
+        }
+        if failed {
+            fail mem.AllocError.OutOfMemory
+        }
+        let base = usize.trunc(self.mapping.addr)
+        let new_off = new_ptr - base
+        let copy_len = if block.size < new_size { block.size } else { new_size }
+        let src_map = self.mapping
+        mmap.Mapping.copy_between(inout self.mapping, new_off, in src_map, old_off, copy_len)
+        mem.AllocBlock.{ ptr: new_ptr, size: new_size, align: new_align }
+    }
+
+    pub fn free(inout self: Self, block: mem.AllocBlock) fails mem.AllocError {
+        let _ = page_arena_validate_block(in self, block)?
+    }
+
+    pub fn read_bytes(
+        in self: Self,
+        block: mem.AllocBlock,
+        offset: usize,
+        inout dst: view mut [u8],
+    ) fails mem.AllocError {
+        let _ = page_arena_validate_block(in self, block)?
+        let n = Slice.len(dst)
+        if (offset > block.size) or (n > (block.size - offset)) {
+            fail mem.AllocError.OutOfBounds
+        }
+        if !PageArena.read_bytes(in self, block.ptr + offset, inout dst) {
+            fail mem.AllocError.InvalidPointer
+        }
+    }
+
+    pub fn write_bytes(
+        inout self: Self,
+        block: mem.AllocBlock,
+        offset: usize,
+        src: view [u8],
+    ) fails mem.AllocError {
+        let _ = page_arena_validate_block(in self, block)?
+        let n = Slice.len(src)
+        if (offset > block.size) or (n > (block.size - offset)) {
+            fail mem.AllocError.OutOfBounds
+        }
+        if !PageArena.write_bytes(inout self, block.ptr + offset, src) {
+            fail mem.AllocError.InvalidPointer
+        }
     }
 }
 
@@ -968,6 +1088,215 @@ impl SlabAllocator {
     }
 }
 
+fn slab_effective_class(size: usize, align: usize) -> usize fails mem.AllocError {
+    if size == 0usize {
+        fail mem.AllocError.InvalidSize
+    }
+    if !mem.is_power_of_two(align) {
+        fail mem.AllocError.InvalidAlign
+    }
+    let eff_size = if size >= align { size } else { align }
+    if eff_size > MAX_SLAB_ALLOC_SIZE {
+        fail mem.AllocError.TooLarge
+    }
+    match size_to_class(eff_size) {
+        .Some(cls) => cls,
+        .None => fail mem.AllocError.TooLarge,
+    }
+}
+
+fn slab_classify_inactive_ptr(in s: SlabAllocator, ptr: usize, expected_cls: usize) -> mem.AllocError {
+    if (ptr < SLAB_PAGE_SIZE) or (s.desc_map.addr == 0u64) or (s.hash_cap == 0u32) {
+        return mem.AllocError.InvalidPointer
+    }
+    let page_addr = u64.from(ptr & ~PAGE_MASK)
+    let page_off = ptr & PAGE_MASK
+    let idx = hash_lookup(in s.hash_map, s.hash_cap, page_addr)
+    if idx == NO_SLAB {
+        return mem.AllocError.InvalidPointer
+    }
+    let stored_addr = desc_read_u64(in s.desc_map, idx, DESC_ADDR_OFF)
+    let meta = desc_read_u32(in s.desc_map, idx, DESC_META_OFF)
+    if (stored_addr != page_addr) or ((meta_flags(meta) & FLAG_ACTIVE) == 0u32) {
+        return mem.AllocError.InvalidPointer
+    }
+    let slab_cls = meta_cls(meta)
+    let slot_sz = class_size(slab_cls)
+    if (slot_sz == 0usize) or ((page_off % slot_sz) != 0usize) {
+        return mem.AllocError.InvalidPointer
+    }
+    let slot_u = page_off / slot_sz
+    let bump = usize.from(cursor_bump(desc_read_u32(in s.desc_map, idx, DESC_CURSOR_OFF)))
+    if slot_u < bump {
+        if slab_cls == expected_cls {
+            return mem.AllocError.DoubleFree
+        }
+        return mem.AllocError.SizeMismatch
+    }
+    mem.AllocError.InvalidPointer
+}
+
+// Implements mem.Allocator for SlabAllocator across size classes 16..2048 bytes.
+// Requests with size > 2048 or align > 2048 fail cleanly with mem.AllocError.TooLarge.
+// Every slot in class cls is aligned to class_size(cls) >= max(size, align) on 4 KiB-aligned pages.
+impl mem.Allocator for SlabAllocator {
+    pub fn alloc(inout self: Self, size: usize, align: usize) -> mem.AllocBlock fails mem.AllocError {
+        let cls = slab_effective_class(size, align)?
+        var failed = false
+        let ptr = SlabAllocator.alloc_class(inout self, cls) catch |_| {
+            failed = true
+            0usize
+        }
+        if failed {
+            fail mem.AllocError.OutOfMemory
+        }
+        mem.AllocBlock.{ ptr: ptr, size: size, align: align }
+    }
+
+    pub fn realloc(
+        inout self: Self,
+        block: mem.AllocBlock,
+        new_size: usize,
+        new_align: usize,
+    ) -> mem.AllocBlock fails mem.AllocError {
+        let new_cls = slab_effective_class(new_size, new_align)?
+        let old_cls = slab_effective_class(block.size, block.align)?
+        if (block.ptr & (block.align - 1usize)) != 0usize {
+            fail mem.AllocError.InvalidPointer
+        }
+        let (ok, old_slab_addr, old_page_off, live_slot_sz) = resolve_live_slot(in self, block.ptr)
+        if !ok {
+            fail slab_classify_inactive_ptr(in self, block.ptr, old_cls)
+        }
+        if live_slot_sz != class_size(old_cls) {
+            fail mem.AllocError.SizeMismatch
+        }
+        if new_cls == old_cls {
+            return mem.AllocBlock.{ ptr: block.ptr, size: new_size, align: new_align }
+        }
+        var failed = false
+        let new_ptr = SlabAllocator.alloc_class(inout self, new_cls) catch |_| {
+            failed = true
+            0usize
+        }
+        if failed {
+            fail mem.AllocError.OutOfMemory
+        }
+        let (new_ok, new_slab_addr, new_page_off, _) = resolve_live_slot(in self, new_ptr)
+        assert(new_ok)
+        let copy_len = if block.size < new_size { block.size } else { new_size }
+        let src_m = slab_mapping_from_addr(old_slab_addr)
+        var dst_m = slab_mapping_from_addr(new_slab_addr)
+        mmap.Mapping.copy_between(inout dst_m, new_page_off, in src_m, old_page_off, copy_len)
+        let freed = SlabAllocator.free_class(inout self, block.ptr, old_cls)
+        assert(freed)
+        mem.AllocBlock.{ ptr: new_ptr, size: new_size, align: new_align }
+    }
+
+    pub fn free(inout self: Self, block: mem.AllocBlock) fails mem.AllocError {
+        let cls = slab_effective_class(block.size, block.align)?
+        if (block.ptr & (block.align - 1usize)) != 0usize {
+            fail mem.AllocError.InvalidPointer
+        }
+        let (ok, _, _, live_slot_sz) = resolve_live_slot(in self, block.ptr)
+        if !ok {
+            fail slab_classify_inactive_ptr(in self, block.ptr, cls)
+        }
+        if live_slot_sz != class_size(cls) {
+            fail mem.AllocError.SizeMismatch
+        }
+        if !SlabAllocator.free_class(inout self, block.ptr, cls) {
+            fail mem.AllocError.InvalidPointer
+        }
+    }
+
+    pub fn read_bytes(
+        in self: Self,
+        block: mem.AllocBlock,
+        offset: usize,
+        inout dst: view mut [u8],
+    ) fails mem.AllocError {
+        let cls = slab_effective_class(block.size, block.align)?
+        if (block.ptr & (block.align - 1usize)) != 0usize {
+            fail mem.AllocError.InvalidPointer
+        }
+        let (ok, slab_addr, page_off, live_slot_sz) = resolve_live_slot(in self, block.ptr)
+        if !ok {
+            fail mem.AllocError.InvalidPointer
+        }
+        if live_slot_sz != class_size(cls) {
+            fail mem.AllocError.SizeMismatch
+        }
+        let n = Slice.len(dst)
+        if (offset > block.size) or (n > (block.size - offset)) {
+            fail mem.AllocError.OutOfBounds
+        }
+        let slab_m = slab_mapping_from_addr(slab_addr)
+        mmap.Mapping.copy_out(in slab_m, page_off + offset, inout dst)
+    }
+
+    pub fn write_bytes(
+        inout self: Self,
+        block: mem.AllocBlock,
+        offset: usize,
+        src: view [u8],
+    ) fails mem.AllocError {
+        let cls = slab_effective_class(block.size, block.align)?
+        if (block.ptr & (block.align - 1usize)) != 0usize {
+            fail mem.AllocError.InvalidPointer
+        }
+        let (ok, slab_addr, page_off, live_slot_sz) = resolve_live_slot(in self, block.ptr)
+        if !ok {
+            fail mem.AllocError.InvalidPointer
+        }
+        if live_slot_sz != class_size(cls) {
+            fail mem.AllocError.SizeMismatch
+        }
+        let n = Slice.len(src)
+        if (offset > block.size) or (n > (block.size - offset)) {
+            fail mem.AllocError.OutOfBounds
+        }
+        var slab_m = slab_mapping_from_addr(slab_addr)
+        mmap.Mapping.copy_in(inout slab_m, page_off + offset, src)
+    }
+}
+
+@flat
+struct TraitTestBuf64 {
+    bytes: [u8; 64],
+}
+
+fn use_allocator[A: mem.Allocator](inout a: A) fails mem.AllocError {
+    let b1 = A.alloc(inout a, 14usize, 8usize)?
+    assert(b1.ptr != 0usize)
+    assert(b1.size == 14usize)
+    assert((b1.ptr & 7usize) == 0usize)
+    A.write_bytes(inout a, b1, 0usize, "generic-alloc!")?
+
+    // Realloc grows and increases alignment while preserving initial bytes.
+    let b2 = A.realloc(inout a, b1, 48usize, 32usize)?
+    assert(b2.size == 48usize)
+    assert((b2.ptr & 31usize) == 0usize)
+    var rbuf = TraitTestBuf64.{ ..zeroed }
+    var rs = Slice.sub(Slice.as_mut(inout rbuf.bytes), 0usize, 14usize)
+    A.read_bytes(in a, b2, 0usize, inout rs)?
+    assert(mem.eq_bytes(Slice.sub(Slice.as_view(rbuf.bytes), 0usize, 14usize), "generic-alloc!"))
+
+    // Generic zeroed allocation through std/mem helper.
+    let z = mem.alloc_zeroed.[A](inout a, 32usize, 16usize)?
+    assert((z.ptr & 15usize) == 0usize)
+    var zbuf = TraitTestBuf64.{ ..zeroed }
+    var zs = Slice.sub(Slice.as_mut(inout zbuf.bytes), 0usize, 32usize)
+    mem.fill_bytes(inout zs, 0xCCu8)
+    A.read_bytes(in a, z, 0usize, inout zs)?
+    for i in 0usize..32usize {
+        assert(zbuf.bytes[i] == 0u8)
+    }
+
+    A.free(inout a, z)?
+    A.free(inout a, b2)?
+}
+
 @flat
 struct PatternBuf {
     bytes: [u8; 16],
@@ -1376,4 +1705,290 @@ test "slab allocator compacts tombstones and grows hash table" {
 
     SlabAllocator.destroy(inout slab)
     assert(SlabAllocator.slab_count(in slab) == 0usize)
+}
+
+test "page arena implements mem Allocator trait with alignment realloc and reset" {
+    var arena = PageArena.new(8192usize) catch |_| {
+        assert(false)
+        PageArena.empty()
+    }
+
+    let b1 = mem.alloc_aligned.[PageArena](inout arena, 10usize, 8usize) catch |_| {
+        assert(false)
+        mem.AllocBlock.empty()
+    }
+    assert((b1.ptr & 7usize) == 0usize)
+    let _ = (mem.write_block.[PageArena](inout arena, b1, 0usize, "arena-data") catch |_| {
+        assert(false)
+    })
+
+    // Allocate a second block so realloc of b1 must bump to a new aligned region and copy bytes.
+    let b2 = mem.alloc_aligned.[PageArena](inout arena, 16usize, 16usize) catch |_| {
+        assert(false)
+        mem.AllocBlock.empty()
+    }
+    assert((b2.ptr & 15usize) == 0usize)
+
+    let b1_big = mem.realloc_block.[PageArena](inout arena, b1, 64usize, 64usize) catch |_| {
+        assert(false)
+        mem.AllocBlock.empty()
+    }
+    assert(b1_big.ptr != b1.ptr)
+    assert((b1_big.ptr & 63usize) == 0usize)
+    var rbuf = TraitTestBuf64.{ ..zeroed }
+    var rs = Slice.sub(Slice.as_mut(inout rbuf.bytes), 0usize, 10usize)
+    let _ = (mem.read_block.[PageArena](in arena, b1_big, 0usize, inout rs) catch |_| {
+        assert(false)
+    })
+    assert(mem.eq_bytes(Slice.sub(Slice.as_view(rbuf.bytes), 0usize, 10usize), "arena-data"))
+
+    // Tail in-place grow and shrink preserve ptr and update used offset.
+    let used_before_grow = PageArena.used(in arena)
+    let tail_grown = mem.realloc_block.[PageArena](inout arena, b1_big, 96usize, 64usize) catch |_| {
+        assert(false)
+        mem.AllocBlock.empty()
+    }
+    assert(tail_grown.ptr == b1_big.ptr)
+    assert(PageArena.used(in arena) == (used_before_grow + 32usize))
+
+    let tail_shrunk = mem.realloc_block.[PageArena](inout arena, tail_grown, 16usize, 64usize) catch |_| {
+        assert(false)
+        mem.AllocBlock.empty()
+    }
+    assert(tail_shrunk.ptr == b1_big.ptr)
+    assert(PageArena.used(in arena) == (used_before_grow - 48usize))
+    var rs2 = Slice.sub(Slice.as_mut(inout rbuf.bytes), 0usize, 10usize)
+    let _ = (mem.read_block.[PageArena](in arena, tail_shrunk, 0usize, inout rs2) catch |_| {
+        assert(false)
+    })
+    assert(mem.eq_bytes(Slice.sub(Slice.as_view(rbuf.bytes), 0usize, 10usize), "arena-data"))
+
+    // Stricter new_align on tail block bumps to a freshly aligned region and preserves bytes.
+    let tail_unaligned = mem.alloc_aligned.[PageArena](inout arena, 12usize, 8usize) catch |_| {
+        assert(false)
+        mem.AllocBlock.empty()
+    }
+    let _ = (mem.write_block.[PageArena](inout arena, tail_unaligned, 0usize, "align-bump!!") catch |_| {
+        assert(false)
+    })
+    let tail_realigned = mem.realloc_block.[PageArena](inout arena, tail_unaligned, 24usize, 256usize) catch |_| {
+        assert(false)
+        mem.AllocBlock.empty()
+    }
+    assert((tail_realigned.ptr & 255usize) == 0usize)
+    var rs3 = Slice.sub(Slice.as_mut(inout rbuf.bytes), 0usize, 12usize)
+    let _ = (mem.read_block.[PageArena](in arena, tail_realigned, 0usize, inout rs3) catch |_| {
+        assert(false)
+    })
+    assert(mem.eq_bytes(Slice.sub(Slice.as_view(rbuf.bytes), 0usize, 12usize), "align-bump!!"))
+
+    // Free validates the block without moving the cursor. Reset reclaims the bump offset.
+    let _ = (mem.free_block.[PageArena](inout arena, tail_realigned) catch |_| {
+        assert(false)
+    })
+    assert(PageArena.used(in arena) > 0usize)
+    PageArena.reset(inout arena)
+    assert(PageArena.used(in arena) == 0usize)
+
+    // Operations on stale blocks after reset fail cleanly with InvalidPointer.
+    var stale_free = false
+    let _ = (mem.free_block.[PageArena](inout arena, tail_realigned) catch |e| {
+        assert(e == mem.AllocError.InvalidPointer)
+        stale_free = true
+    })
+    assert(stale_free)
+    var stale_read = false
+    var rs4 = Slice.sub(Slice.as_mut(inout rbuf.bytes), 0usize, 4usize)
+    let _ = (mem.read_block.[PageArena](in arena, tail_realigned, 0usize, inout rs4) catch |e| {
+        assert(e == mem.AllocError.InvalidPointer)
+        stale_read = true
+    })
+    assert(stale_read)
+
+    // Operations after destroy fail cleanly (OutOfMemory on alloc, InvalidPointer on free/write).
+    assert(PageArena.destroy(inout arena) == 0)
+    var destroyed_alloc = false
+    let _ = (mem.alloc_aligned.[PageArena](inout arena, 16usize, 8usize) catch |e| {
+        assert(e == mem.AllocError.OutOfMemory)
+        destroyed_alloc = true
+        mem.AllocBlock.empty()
+    })
+    assert(destroyed_alloc)
+    var destroyed_write = false
+    let _ = (mem.write_block.[PageArena](inout arena, tail_realigned, 0usize, "x") catch |e| {
+        assert(e == mem.AllocError.InvalidPointer)
+        destroyed_write = true
+    })
+    assert(destroyed_write)
+}
+
+test "slab allocator implements mem Allocator trait with reuse bounds and realloc" {
+    var sa = SlabAllocator.new()
+
+    // Oversized size and oversized align fail cleanly with TooLarge.
+    var over_sz = false
+    let _ = (mem.alloc_aligned.[SlabAllocator](inout sa, 2049usize, 8usize) catch |e| {
+        assert(e == mem.AllocError.TooLarge)
+        over_sz = true
+        mem.AllocBlock.empty()
+    })
+    assert(over_sz)
+
+    var over_align = false
+    let _ = (mem.alloc_aligned.[SlabAllocator](inout sa, 16usize, 4096usize) catch |e| {
+        assert(e == mem.AllocError.TooLarge)
+        over_align = true
+        mem.AllocBlock.empty()
+    })
+    assert(over_align)
+
+    // Alignment > size selects a slab class large enough to guarantee strict alignment.
+    let aligned_blk = mem.alloc_aligned.[SlabAllocator](inout sa, 12usize, 64usize) catch |_| {
+        assert(false)
+        mem.AllocBlock.empty()
+    }
+    assert((aligned_blk.ptr & 63usize) == 0usize)
+    let _ = (mem.write_block.[SlabAllocator](inout sa, aligned_blk, 0usize, "slab-payload") catch |_| {
+        assert(false)
+    })
+
+    // Same-class realloc stays in place with zero copy.
+    let same_cls = mem.realloc_block.[SlabAllocator](inout sa, aligned_blk, 48usize, 64usize) catch |_| {
+        assert(false)
+        mem.AllocBlock.empty()
+    }
+    assert(same_cls.ptr == aligned_blk.ptr)
+
+    // Cross-class realloc moves to a larger slab class and preserves bytes.
+    let bigger = mem.realloc_block.[SlabAllocator](inout sa, same_cls, 200usize, 128usize) catch |_| {
+        assert(false)
+        mem.AllocBlock.empty()
+    }
+    assert(bigger.ptr != same_cls.ptr)
+    assert((bigger.ptr & 127usize) == 0usize)
+    var rbuf = TraitTestBuf64.{ ..zeroed }
+    var rs = Slice.sub(Slice.as_mut(inout rbuf.bytes), 0usize, 12usize)
+    let _ = (mem.read_block.[SlabAllocator](in sa, bigger, 0usize, inout rs) catch |_| {
+        assert(false)
+    })
+    assert(mem.eq_bytes(Slice.sub(Slice.as_view(rbuf.bytes), 0usize, 12usize), "slab-payload"))
+
+    // Oversized realloc leaves the existing block live and untouched.
+    var over_realloc = false
+    let _ = (mem.realloc_block.[SlabAllocator](inout sa, bigger, 4096usize, 8usize) catch |e| {
+        assert(e == mem.AllocError.TooLarge)
+        over_realloc = true
+        mem.AllocBlock.empty()
+    })
+    assert(over_realloc)
+    assert(SlabAllocator.live_allocations(in sa) == 1usize)
+
+    // SizeMismatch, InvalidPointer, and OutOfBounds checks on live and freed slab blocks.
+    let wrong_sz_blk = mem.AllocBlock.{ ptr: bigger.ptr, size: 16usize, align: 8usize }
+    var slab_sz_mismatch_free = false
+    let _ = (mem.free_block.[SlabAllocator](inout sa, wrong_sz_blk) catch |e| {
+        assert(e == mem.AllocError.SizeMismatch)
+        slab_sz_mismatch_free = true
+    })
+    assert(slab_sz_mismatch_free)
+    var slab_sz_mismatch_read = false
+    var ms_s = Slice.sub(Slice.as_mut(inout rbuf.bytes), 0usize, 4usize)
+    let _ = (mem.read_block.[SlabAllocator](in sa, wrong_sz_blk, 0usize, inout ms_s) catch |e| {
+        assert(e == mem.AllocError.SizeMismatch)
+        slab_sz_mismatch_read = true
+    })
+    assert(slab_sz_mismatch_read)
+    var slab_sz_mismatch_write = false
+    let _ = (mem.write_block.[SlabAllocator](inout sa, wrong_sz_blk, 0usize, "abcd") catch |e| {
+        assert(e == mem.AllocError.SizeMismatch)
+        slab_sz_mismatch_write = true
+    })
+    assert(slab_sz_mismatch_write)
+    var slab_oob_read = false
+    var oob_s = Slice.sub(Slice.as_mut(inout rbuf.bytes), 0usize, 4usize)
+    let _ = (mem.read_block.[SlabAllocator](in sa, bigger, MAX_USIZE, inout oob_s) catch |e| {
+        assert(e == mem.AllocError.OutOfBounds)
+        slab_oob_read = true
+    })
+    assert(slab_oob_read)
+    var slab_oob_write = false
+    let _ = (mem.write_block.[SlabAllocator](inout sa, bigger, bigger.size, "x") catch |e| {
+        assert(e == mem.AllocError.OutOfBounds)
+        slab_oob_write = true
+    })
+    assert(slab_oob_write)
+    var slab_bad_ptr = false
+    let _ = (mem.free_block.[SlabAllocator](inout sa, mem.AllocBlock.{ ptr: 0x2000usize, size: 16usize, align: 8usize }) catch |e| {
+        assert(e == mem.AllocError.InvalidPointer)
+        slab_bad_ptr = true
+    })
+    assert(slab_bad_ptr)
+
+    // Free and LIFO reuse + double-free detection.
+    let _ = (mem.free_block.[SlabAllocator](inout sa, bigger) catch |_| {
+        assert(false)
+    })
+    assert(SlabAllocator.live_allocations(in sa) == 0usize)
+    var dbl = false
+    let _ = (mem.free_block.[SlabAllocator](inout sa, bigger) catch |e| {
+        assert(e == mem.AllocError.DoubleFree)
+        dbl = true
+    })
+    assert(dbl)
+
+    // Reading or writing a freed slab block returns InvalidPointer (not DoubleFree).
+    var slab_uaf_read = false
+    var uaf_s = Slice.sub(Slice.as_mut(inout rbuf.bytes), 0usize, 4usize)
+    let _ = (mem.read_block.[SlabAllocator](in sa, bigger, 0usize, inout uaf_s) catch |e| {
+        assert(e == mem.AllocError.InvalidPointer)
+        slab_uaf_read = true
+    })
+    assert(slab_uaf_read)
+    var slab_uaf_write = false
+    let _ = (mem.write_block.[SlabAllocator](inout sa, bigger, 0usize, "x") catch |e| {
+        assert(e == mem.AllocError.InvalidPointer)
+        slab_uaf_write = true
+    })
+    assert(slab_uaf_write)
+
+    let reused = mem.alloc_aligned.[SlabAllocator](inout sa, 200usize, 128usize) catch |_| {
+        assert(false)
+        mem.AllocBlock.empty()
+    }
+    assert(reused.ptr == bigger.ptr)
+    let _ = (mem.free_block.[SlabAllocator](inout sa, reused) catch |_| {
+        assert(false)
+    })
+    SlabAllocator.destroy(inout sa)
+}
+
+test "generic use_allocator works polymorphically across all four standard allocators" {
+    var arena = PageArena.new(8192usize) catch |_| {
+        assert(false)
+        PageArena.empty()
+    }
+    let _ = (use_allocator.[PageArena](inout arena) catch |_| {
+        assert(false)
+    })
+    assert(PageArena.destroy(inout arena) == 0)
+
+    var fba = mem.FixedBufferAllocator.new(512usize)
+    let _ = (use_allocator.[mem.FixedBufferAllocator](inout fba) catch |_| {
+        assert(false)
+    })
+
+    var ta = mem.TestingAllocator.new()
+    let _ = (use_allocator.[mem.TestingAllocator](inout ta) catch |_| {
+        assert(false)
+    })
+    let _ = (mem.TestingAllocator.check_leaks(in ta) catch |_| {
+        assert(false)
+    })
+
+    var sa = SlabAllocator.new()
+    let _ = (use_allocator.[SlabAllocator](inout sa) catch |_| {
+        assert(false)
+    })
+    assert(SlabAllocator.live_allocations(in sa) == 0usize)
+    SlabAllocator.destroy(inout sa)
 }
