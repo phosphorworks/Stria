@@ -1863,6 +1863,799 @@ fn main() -> i32 {
     EXPECT_EQ(xmmRun.stdoutText, "300012\n232\n232\n");
 }
 
+TEST(NativePerfParityTest, IvStrengthReductionAndCountedLoopUnrolling)
+{
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
+    const auto selfHost = StriaTest::ensureSelfHostNative();
+    ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
+
+    const auto dir = StriaTest::makeUniqueTempDir("stria_native_perf_iv_unroll");
+    ASSERT_FALSE(dir.empty());
+    const StriaTest::TempDirGuard guard(dir);
+
+    constexpr std::string_view kIvUnrollSrc = R"(module iv_unroll_parity
+
+@flat
+struct Vec3 {
+    x: u64,
+    y: u64,
+    z: u64,
+}
+
+// Non-SIB 24-byte stride loop exercising IV pointer strength reduction and 4x unrolling.
+fn sum_vec3_stride24(xs: view [Vec3]) -> u64 {
+    var acc: u64 = 0x41b7c9u64
+    let n = Slice.len(xs)
+    for i in 0usize..n {
+        acc = acc +% xs[i].x +% (xs[i].y *% 3u64) +% xs[i].z
+    }
+    acc ^ 0x41b7c9u64
+}
+
+// Counted while-style loop (`loop { if i >= end { break } ... i = i + 1 }`) with 4x unrolling.
+fn while_counted_mix(xs: view [u64], limit: usize) -> u64 {
+    var acc: u64 = 17u64
+    var i: usize = 0usize
+    loop {
+        if i >= limit { break }
+        acc = (acc +% xs[i]) ^ u64.from(i)
+        i = i + 1usize
+    }
+    acc
+}
+
+// Slice element iteration (`for v in xs`) with running pointer stepping.
+fn iter_vec3_slice(xs: view [Vec3]) -> u64 {
+    var total: u64 = 0u64
+    for v in xs {
+        total = total +% v.x +% v.y +% v.z
+    }
+    total
+}
+
+@flat
+struct Big6 {
+    a: u64,
+    b: u64,
+    c: u64,
+    d: u64,
+    e: u64,
+    f: u64,
+}
+
+// Counted while-style loop assigning a 48-byte struct (> 32B memcpy helper) must stay sound.
+fn while_big_struct_copy(dst: view mut [Big6], src: view [Big6], n: usize) -> u64 {
+    var i: usize = 0usize
+    loop {
+        if i >= n { break }
+        dst[i] = src[i]
+        i = i + 1usize
+    }
+    var sum: u64 = 0u64
+    for k in 0usize..n {
+        sum = sum +% dst[k].a +% dst[k].f
+    }
+    sum
+}
+
+// Loop declaring a local sub-slice inside the body must not hoist that local as a pre-loop IV pointer.
+fn loop_inner_slice_decl(xs: view [Vec3], n: usize) -> u64 {
+    var acc: u64 = 0u64
+    for i in 0usize..n {
+        let sub = Slice.sub(xs, i, n)
+        acc = acc +% sub[0usize].x +% sub[0usize].z
+    }
+    acc
+}
+
+// Signed negative-to-positive and empty/reversed ranges verify trip-count overflow safety.
+fn signed_range_sum(lo: i64, hi: i64) -> i64 {
+    var sum: i64 = 0i64
+    for i in lo..hi {
+        sum = sum +% (i *% 3i64) +% 1i64
+    }
+    sum
+}
+
+fn signed_i8_range_sum(lo: i8, hi: i8) -> i64 {
+    var sum: i64 = 0i64
+    for i in lo..hi {
+        sum = sum +% i64.from(i)
+    }
+    sum
+}
+
+fn main() -> i32 needs Alloc {
+    var v3 = Vec.[Vec3].with_capacity(1000usize)
+    var u64s = Vec.[u64].with_capacity(1000usize)
+    for k in 0usize..1000usize {
+        let ku = u64.from(k)
+        Vec.push(inout v3, Vec3.{ x: ku +% 1u64, y: (ku *% 5u64) +% 2u64, z: ku ^ 0x5Au64 })
+        Vec.push(inout u64s, (ku *% 11u64) +% 7u64)
+    }
+    let v3_all = Vec.as_slice(v3)
+    let u64_all = Vec.as_slice(u64s)
+
+    let lengths: [usize; 15] = [
+        0usize, 1usize, 2usize, 3usize, 4usize, 5usize, 7usize, 8usize,
+        15usize, 16usize, 17usize, 63usize, 64usize, 65usize, 1000usize,
+    ]
+    for li in 0usize..15usize {
+        let n = lengths[li]
+        let sv3 = Slice.sub(v3_all, 0usize, n)
+        let su64 = Slice.sub(u64_all, 0usize, n)
+        io.println(sum_vec3_stride24(sv3))
+        io.println(while_counted_mix(su64, n))
+        io.println(iter_vec3_slice(sv3))
+    }
+
+    io.println(signed_range_sum(-17i64, 19i64))
+    io.println(signed_range_sum(-5i64, -5i64))
+    io.println(signed_range_sum(10i64, 5i64))
+    io.println(signed_range_sum(-100i64, -99i64))
+    io.println(signed_i8_range_sum(-128i8, 127i8))
+    io.println(signed_i8_range_sum(-3i8, 5i8))
+
+    var big_src = Vec.[Big6].with_capacity(12usize)
+    var big_dst = Vec.[Big6].with_capacity(12usize)
+    for k in 0usize..12usize {
+        let ku = u64.from(k)
+        Vec.push(inout big_src, Big6.{ a: ku +% 1u64, b: ku +% 2u64, c: ku +% 3u64, d: ku +% 4u64, e: ku +% 5u64, f: ku +% 6u64 })
+        Vec.push(inout big_dst, Big6.{ a: 0u64, b: 0u64, c: 0u64, d: 0u64, e: 0u64, f: 0u64 })
+    }
+    io.println(while_big_struct_copy(Vec.as_mut_slice(inout big_dst), Vec.as_slice(big_src), 12usize))
+    io.println(loop_inner_slice_decl(Slice.sub(v3_all, 0usize, 16usize), 16usize))
+    0
+}
+)";
+
+    const auto srcPath = guard.path() / "iv_unroll.stria";
+    const auto natBin = guard.path() / "iv_unroll_nat";
+    const auto cBin = guard.path() / "iv_unroll_c11";
+    ASSERT_TRUE(StriaTest::writeTextFile(srcPath, kIvUnrollSrc));
+
+    const ProcResult natBuild =
+        runCommand({selfHost->native.string(), "build-native", srcPath.string(), "-o", natBin.string()});
+    ASSERT_EQ(natBuild.exitCode, 0) << natBuild.stderrText;
+    const ProcResult cBuild = runCommand({STRIA_BIN_PATH, "build", srcPath.string(), "-o", cBin.string()});
+    ASSERT_EQ(cBuild.exitCode, 0) << cBuild.stderrText;
+
+    const ProcResult natRun = runCommand({natBin.string()});
+    const ProcResult cRun = runCommand({cBin.string()});
+    ASSERT_EQ(natRun.exitCode, 0) << natRun.stderrText;
+    ASSERT_EQ(cRun.exitCode, 0) << cRun.stderrText;
+    EXPECT_EQ(natRun.stdoutText, cRun.stdoutText);
+
+    if (StriaTest::hasExecutableInPath("objdump")) {
+        const ProcResult disRes = runCommand({"objdump", "-D", "-b", "binary", "-m", "i386:x86-64", "-M", "intel",
+                                              "--adjust-vma=0x400000", natBin.string()});
+        ASSERT_EQ(disRes.exitCode, 0) << disRes.stderrText;
+        // Locate sum_vec3_stride24 between its two 0x41b7c9 sentinel immediates.
+        const size_t firstMark = disRes.stdoutText.find("0x41b7c9");
+        ASSERT_NE(firstMark, std::string::npos) << "expected sentinel 0x41b7c9 in sum_vec3_stride24";
+        const size_t secondMark = disRes.stdoutText.find("0x41b7c9", firstMark + 8U);
+        ASSERT_NE(secondMark, std::string::npos) << "expected exit sentinel 0x41b7c9 in sum_vec3_stride24";
+        const std::string_view fnWindow(disRes.stdoutText.data() + firstMark, secondMark - firstMark);
+        // Verify 4x unrolled add step 0x60 and scalar tail add step 0x18 on separate add lines.
+        auto hasAddStep = [](std::string_view win, std::string_view imm) -> bool {
+            size_t pos = 0U;
+            while (pos < win.size()) {
+                const size_t nl = win.find('\n', pos);
+                const size_t end = (nl == std::string_view::npos) ? win.size() : nl;
+                const std::string_view line = win.substr(pos, end - pos);
+                const bool isAdd =
+                    (line.find("\tadd ") != std::string_view::npos) || (line.find(" add ") != std::string_view::npos);
+                if (isAdd && (line.find(imm) != std::string_view::npos)) {
+                    return true;
+                }
+                if (nl == std::string_view::npos) {
+                    break;
+                }
+                pos = nl + 1U;
+            }
+            return false;
+        };
+        const bool hasPtrStep96 = hasAddStep(fnWindow, ",0x60");
+        const bool hasPtrStep24 = hasAddStep(fnWindow, ",0x18");
+        EXPECT_TRUE(hasPtrStep96 && hasPtrStep24)
+            << "expected 4x unrolled 0x60 and tail 0x18 IV pointer steps in sum_vec3_stride24:\n"
+            << fnWindow;
+    }
+}
+
+TEST(NativePerfParityTest, AutoVectorizationAvx2DispatchAndAliasFallback)
+{
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
+    const auto selfHost = StriaTest::ensureSelfHostNative();
+    ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
+
+    const auto dir = StriaTest::makeUniqueTempDir("stria_native_perf_autovec_avx2");
+    ASSERT_FALSE(dir.empty());
+    const StriaTest::TempDirGuard guard(dir);
+
+    constexpr std::string_view kVecSrc = R"(module autovec_avx2_parity
+
+table Particle {
+    a: i32,
+    b: i32,
+    out: i32,
+    fx: f64,
+    fy: f64,
+    fout: f64,
+}
+
+fn u8_stencil_sat(dst: view mut [u8], src: view [u8], decay: view [u8], n: usize) {
+    for i in 0usize..n {
+        dst[i] = src[i +% 1usize] -| decay[i]
+    }
+}
+
+fn u8_add_wrap_scalar(dst: view mut [u8], src: view [u8], k: u8, n: usize) {
+    for i in 0usize..n {
+        dst[i] = src[i] +% k
+    }
+}
+
+fn i32_affine_map(dst: view mut [i32], a: view [i32], b: view [i32], k: i32, n: usize) {
+    for i in 0usize..n {
+        dst[i] = (a[i] *% k) +% b[i]
+    }
+}
+
+fn i32_add_map(dst: view mut [i32], a: view [i32], b: view [i32], n: usize) {
+    for i in 0usize..n {
+        dst[i] = a[i] +% b[i]
+    }
+}
+
+fn i32_reduce_sum(a: view [i32], n: usize) -> i32 {
+    var s: i32 = 13
+    for i in 0usize..n {
+        s = s +% a[i]
+    }
+    s
+}
+
+fn u64_reduce_xor(a: view [u64], n: usize) -> u64 {
+    var acc: u64 = 0x12345678u64
+    for i in 0usize..n {
+        acc = acc ^ a[i]
+    }
+    acc
+}
+
+fn u8_reduce_sum_u64(a: view [u8], n: usize) -> u64 {
+    var acc: u64 = 5u64
+    for i in 0usize..n {
+        acc = acc +% u64.from(a[i])
+    }
+    acc
+}
+
+fn f32_affine_map(dst: view mut [f32], a: view [f32], b: view [f32], k: f32, n: usize) {
+    for i in 0usize..n {
+        dst[i] = (a[i] * k) + b[i]
+    }
+}
+
+fn f64_sub_map(dst: view mut [f64], a: view [f64], b: view [f64], n: usize) {
+    for i in 0usize..n {
+        dst[i] = a[i] - b[i]
+    }
+}
+
+// Verify loop-carried recurrence `buf[i + 1] = buf[i] +% 1` fails alias check and falls back to scalar.
+fn aliased_self_recurrence(buf: view mut [i32], n: usize) {
+    for i in 0usize..n {
+        buf[i +% 1usize] = buf[i] +% 1
+    }
+}
+
+// Verify pointer-backed `for inout` accumulator stays scalar and updates every output element.
+fn reduce_into_inout_elem(out: view mut [i32], mat: view [i32], n: usize) {
+    for inout acc in out {
+        for i in 0usize..n {
+            acc = acc +% mat[i]
+        }
+    }
+}
+
+fn side_effect_tick(inout hits: u64, i: usize) -> u64 {
+    hits = hits +% u64.from(i) +% 1u64
+    hits
+}
+
+// Verify two-statement loops with an unused side-effecting let or local sub-slice never drop the let.
+fn two_stmt_side_effect_and_subslice(
+    dst: view mut [i32],
+    a: view [i32],
+    b: view [i32],
+    inout hits: u64,
+    n: usize,
+) {
+    for i in 0usize..n {
+        let unused_side = side_effect_tick(inout hits, i)
+        dst[i] = a[i] +% b[i]
+    }
+    for i in 0usize..n {
+        let sub = Slice.sub(a, i, n)
+        dst[i] = dst[i] +% sub[0usize]
+    }
+}
+
+fn main() -> i32 needs Alloc {
+    var u8_src = Vec.[u8].with_capacity(140usize)
+    var u8_dec = Vec.[u8].with_capacity(140usize)
+    var u8_dst = Vec.[u8].with_capacity(140usize)
+    var i32_a = Vec.[i32].with_capacity(140usize)
+    var i32_b = Vec.[i32].with_capacity(140usize)
+    var i32_dst = Vec.[i32].with_capacity(140usize)
+    var u64_a = Vec.[u64].with_capacity(140usize)
+    var f32_a = Vec.[f32].with_capacity(140usize)
+    var f32_b = Vec.[f32].with_capacity(140usize)
+    var f32_dst = Vec.[f32].with_capacity(140usize)
+    var f64_a = Vec.[f64].with_capacity(140usize)
+    var f64_b = Vec.[f64].with_capacity(140usize)
+    var f64_dst = Vec.[f64].with_capacity(140usize)
+
+    for i in 0usize..140usize {
+        let iu = u64.from(i)
+        Vec.push(inout u8_src, u8.trunc((iu *% 13u64 +% 7u64) & 255u64))
+        Vec.push(inout u8_dec, u8.trunc((iu *% 5u64) & 31u64))
+        Vec.push(inout u8_dst, 0u8)
+        Vec.push(inout i32_a, i32.trunc(iu) *% 7 -% 50)
+        Vec.push(inout i32_b, i32.trunc(iu) *% 3 +% 11)
+        Vec.push(inout i32_dst, 0)
+        Vec.push(inout u64_a, (iu *% 0x9E3779B97F4A7C15u64) ^ (iu << 3u64))
+        Vec.push(inout f32_a, f32.trunc(f64.from(iu) * 0.25 - 5.5))
+        Vec.push(inout f32_b, f32.trunc(f64.from(iu) * 0.125 + 1.75))
+        Vec.push(inout f32_dst, 0.0f32)
+        Vec.push(inout f64_a, f64.from(iu) * 0.375 - 10.25)
+        Vec.push(inout f64_b, f64.from(iu) * 0.125 + 2.5)
+        Vec.push(inout f64_dst, 0.0)
+    }
+
+    // Sweep every tail length 0..35 plus larger sizes 63, 64, 65, 131.
+    var test_lens = Vec.[usize].with_capacity(40usize)
+    for n in 0usize..36usize {
+        Vec.push(inout test_lens, n)
+    }
+    Vec.push(inout test_lens, 63usize)
+    Vec.push(inout test_lens, 64usize)
+    Vec.push(inout test_lens, 65usize)
+    Vec.push(inout test_lens, 131usize)
+
+    var checksum: u64 = 0u64
+    for ti in 0usize..Vec.len(test_lens) {
+        let n = test_lens[ti]
+        u8_stencil_sat(Vec.as_mut_slice(inout u8_dst), Vec.as_slice(u8_src), Vec.as_slice(u8_dec), n)
+        for j in 0usize..n {
+            checksum = (checksum *% 31u64) +% u64.from(u8_dst[j])
+        }
+        u8_add_wrap_scalar(Vec.as_mut_slice(inout u8_dst), Vec.as_slice(u8_src), 19u8, n)
+        for j in 0usize..n {
+            checksum = (checksum *% 31u64) ^ u64.from(u8_dst[j])
+        }
+
+        i32_affine_map(Vec.as_mut_slice(inout i32_dst), Vec.as_slice(i32_a), Vec.as_slice(i32_b), -3, n)
+        for j in 0usize..n {
+            checksum = checksum +% u64.from(bitcast.[u32](i32_dst[j]))
+        }
+        i32_add_map(Vec.as_mut_slice(inout i32_dst), Vec.as_slice(i32_a), Vec.as_slice(i32_b), n)
+        for j in 0usize..n {
+            checksum = checksum ^ u64.from(bitcast.[u32](i32_dst[j]))
+        }
+        checksum = checksum +% u64.from(bitcast.[u32](i32_reduce_sum(Vec.as_slice(i32_a), n)))
+        checksum = checksum ^ u64_reduce_xor(Vec.as_slice(u64_a), n)
+        checksum = checksum +% u8_reduce_sum_u64(Vec.as_slice(u8_src), n)
+
+        f32_affine_map(Vec.as_mut_slice(inout f32_dst), Vec.as_slice(f32_a), Vec.as_slice(f32_b), 1.5f32, n)
+        for j in 0usize..n {
+            checksum = (checksum *% 17u64) ^ u64.from(bitcast.[u32](f32_dst[j]))
+        }
+        f64_sub_map(Vec.as_mut_slice(inout f64_dst), Vec.as_slice(f64_a), Vec.as_slice(f64_b), n)
+        for j in 0usize..n {
+            checksum = (checksum *% 13u64) ^ bitcast.[u64](f64_dst[j])
+        }
+    }
+    io.println(checksum)
+
+    // Verify loop-carried recurrence `buf[i + 1] = buf[i] +% 1` preserves sequential semantics.
+    var abuf: [i32; 70] = [
+        1, 3, 5, 7, 9, 11, 13, 15, 17, 19,
+        21, 23, 25, 27, 29, 31, 33, 35, 37, 39,
+        41, 43, 45, 47, 49, 51, 53, 55, 57, 59,
+        61, 63, 65, 67, 69, 71, 73, 75, 77, 79,
+        81, 83, 85, 87, 89, 91, 93, 95, 97, 99,
+        101, 103, 105, 107, 109, 111, 113, 115, 117, 119,
+        121, 123, 125, 127, 129, 131, 133, 135, 137, 139,
+    ]
+    aliased_self_recurrence(Slice.as_mut(inout abuf), 64usize)
+    io.println(abuf[0usize])
+    io.println(abuf[32usize])
+    io.println(abuf[64usize])
+
+    // Verify pointer-backed `for inout` accumulator and two-statement let guards match C11.
+    var red_out: [i32; 4] = [1, 2, 3, 4]
+    reduce_into_inout_elem(Slice.as_mut(inout red_out), Vec.as_slice(i32_a), 64usize)
+    io.println(red_out[0usize])
+    io.println(red_out[3usize])
+    var hits: u64 = 0u64
+    two_stmt_side_effect_and_subslice(
+        Vec.as_mut_slice(inout i32_dst), Vec.as_slice(i32_a), Vec.as_slice(i32_b), inout hits, 40usize,
+    )
+    io.println(hits)
+    io.println(i32_dst[0usize])
+    io.println(i32_dst[39usize])
+
+    // SoA Table.each dense auto-vectorization + sparse (post-remove) fallback.
+    var tbl = Particle.new(67usize)
+    var remove_id = Id.[Particle].NULL
+    for i in 0usize..67usize {
+        let id = Table.insert(inout tbl, Particle.{
+            a: i32.trunc(i) *% 3 +% 1,
+            b: i32.trunc(i) *% 2 -% 5,
+            out: 0,
+            fx: f64.from(u64.from(i)) * 0.5,
+            fy: f64.from(u64.from(i)) * 0.25 + 1.0,
+            fout: 0.0,
+        })
+        if i == 17usize {
+            remove_id = id
+        }
+    }
+    Table.each(in tbl.col.a, in tbl.col.b, inout tbl.col.out, |_, a, b, inout o| {
+        o = a +% b
+    })
+    Table.each(in tbl.col.fx, inout tbl.col.fout, |_, fx, inout fo| {
+        fo = fx * 2.5
+    })
+    Table.each(in tbl.col.fx, in tbl.col.fy, inout tbl.col.fout, |_, fx, fy, inout fo| {
+        fo = fx + (-fy)
+    })
+    var tbl_sum: i32 = 0
+    Table.each(in tbl.col.out, |_, o| {
+        tbl_sum = tbl_sum +% o
+    })
+    io.println(tbl_sum)
+
+    // Remove one row to make table sparse and verify exact fallback parity.
+    let _ = Table.remove(inout tbl, remove_id)
+    Table.each(in tbl.col.a, in tbl.col.b, inout tbl.col.out, |_, a, b, inout o| {
+        o = a -% b
+    })
+    var sparse_sum: i32 = 0
+    Table.each(in tbl.col.out, |_, o| {
+        sparse_sum = sparse_sum +% o
+    })
+    io.println(sparse_sum)
+    var fsum_bits: u64 = 0u64
+    Table.each(in tbl.col.fout, |_, fo| {
+        fsum_bits = fsum_bits ^ bitcast.[u64](fo)
+    })
+    io.println(fsum_bits)
+    0
+}
+)";
+
+    const auto srcPath = guard.path() / "autovec_avx2.stria";
+    const auto natBin = guard.path() / "autovec_avx2_nat";
+    const auto cBin = guard.path() / "autovec_avx2_c11";
+    ASSERT_TRUE(StriaTest::writeTextFile(srcPath, kVecSrc));
+
+    const ProcResult natBuild =
+        runCommand({selfHost->native.string(), "build-native", srcPath.string(), "-o", natBin.string()});
+    ASSERT_EQ(natBuild.exitCode, 0) << natBuild.stderrText;
+    const ProcResult cBuild = runCommand({STRIA_BIN_PATH, "build", srcPath.string(), "-o", cBin.string()});
+    ASSERT_EQ(cBuild.exitCode, 0) << cBuild.stderrText;
+
+    const ProcResult natRun = runCommand({natBin.string()});
+    const ProcResult cRun = runCommand({cBin.string()});
+    ASSERT_EQ(natRun.exitCode, 0) << natRun.stderrText;
+    ASSERT_EQ(cRun.exitCode, 0) << cRun.stderrText;
+    EXPECT_EQ(natRun.stdoutText, cRun.stdoutText);
+
+    if (StriaTest::hasExecutableInPath("objdump")) {
+        const ProcResult disRes = runCommand({"objdump", "-D", "-b", "binary", "-m", "i386:x86-64", "-M", "intel",
+                                              "--adjust-vma=0x400000", natBin.string()});
+        ASSERT_EQ(disRes.exitCode, 0) << disRes.stderrText;
+        EXPECT_NE(disRes.stdoutText.find("cpuid"), std::string::npos) << "expected cpuid probe in _start";
+        EXPECT_NE(disRes.stdoutText.find("xgetbv"), std::string::npos) << "expected xgetbv probe in _start";
+        EXPECT_NE(disRes.stdoutText.find("vmovdqu"), std::string::npos) << "expected AVX2 vmovdqu in vectorized loop";
+        EXPECT_NE(disRes.stdoutText.find("vpaddd"), std::string::npos) << "expected AVX2 vpaddd in vectorized loop";
+        EXPECT_NE(disRes.stdoutText.find("vpsubusb"), std::string::npos) << "expected AVX2 vpsubusb in u8 stencil";
+        EXPECT_NE(disRes.stdoutText.find("vmovups"), std::string::npos) << "expected AVX2 vmovups in f32 map";
+        EXPECT_NE(disRes.stdoutText.find("vmulps"), std::string::npos) << "expected AVX2 vmulps in f32 affine map";
+        EXPECT_NE(disRes.stdoutText.find("vsubpd"), std::string::npos) << "expected AVX2 vsubpd in f64 map";
+        EXPECT_NE(disRes.stdoutText.find("vzeroupper"), std::string::npos) << "expected vzeroupper on AVX2 exit";
+    }
+}
+
+TEST(NativePerfParityTest, CrossBlockGvnAndDeadStoreElimination)
+{
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
+    const auto selfHost = StriaTest::ensureSelfHostNative();
+    ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
+
+    const auto dir = StriaTest::makeUniqueTempDir("stria_native_perf_gvn_dse");
+    ASSERT_FALSE(dir.empty());
+    const StriaTest::TempDirGuard guard(dir);
+
+    constexpr std::string_view kGvnDseSrc = R"(module gvn_dse_parity
+
+@flat
+struct Pair {
+    a: u64,
+    b: u64,
+}
+
+@flat
+struct BigVal {
+    x0: u64,
+    x1: u64,
+    x2: u64,
+    x3: u64,
+    x4: u64,
+    x5: u64,
+}
+
+fn bump_counter(inout cnt: u64, delta: u64) -> u64 {
+    cnt = cnt +% delta
+    cnt *% 3u64
+}
+
+// Cross-block GVN across diamond branches (including commutative reuse and mutation isolation).
+fn gvn_diamond(a: u64, b: u64, flag: bool) -> u64 {
+    var x = a
+    let base = x *% b
+    var res: u64 = 0u64
+    if flag {
+        // Reuses commutative b *% x from dominating parent block, then mutates x.
+        res = (b *% x) +% 11u64
+        x = x +% 5u64
+        res = res +% (x *% b)
+    } else {
+        // Must still see dominating parent x *% b cleanly (unaffected by then-branch mutation).
+        res = (b *% x) +% 29u64
+    }
+    // Post-merge must recompute x *% b because then-branch mutated x.
+    res +% base +% (x *% b)
+}
+
+// Reuse preheader invariant arithmetic and slice length across the loop body.
+fn gvn_loop_preheader(xs: view [u64], a: u64, b: u64) -> u64 {
+    let inv = a *% b
+    let n = Slice.len(xs)
+    var acc: u64 = 0x53c9e7u64
+    for i in 0usize..n {
+        acc = acc +% xs[i] +% (b *% a) +% u64.from(Slice.len(xs))
+    }
+    (acc ^ 0x53c9e7u64) +% inv
+}
+
+// Eliminate dead stores on scalar locals, SROA struct fields, and diamond overwrites.
+fn dse_positive_cases(a: u64, b: u64, cond: bool) -> u64 {
+    var x: u64 = 0x112233u64
+    x = 0x445566u64
+    x = a +% b
+
+    var p = Pair.{ a: 1u64, b: b }
+    p.a = 0x778899u64
+    p.a = a *% 5u64
+
+    var y: u64 = 0x55aa55u64
+    if cond {
+        y = a ^ 7u64
+    } else {
+        y = b ^ 13u64
+    }
+    x +% p.a +% p.b +% y
+}
+
+// Keep evaluating a side-effecting RHS even when the store to x is dead.
+fn dse_side_effect_rhs(inout cnt: u64, k: u64) -> u64 {
+    var x: u64 = 1u64
+    x = bump_counter(inout cnt, k)
+    x = 42u64
+    x +% cnt
+}
+
+// Keep inout parameter stores that execute before an early return.
+fn dse_inout_early_return(inout out: u64, flag: bool) -> u64 {
+    out = 101u64
+    if flag {
+        return out
+    }
+    out = 202u64
+    out
+}
+
+// Keep local stores that remain visible on an early return or trap path.
+fn dse_early_return_visible(a: u64, d: u64, flag: bool) -> u64 {
+    var x: u64 = a +% 10u64
+    if flag {
+        return x
+    }
+    let q = 1000u64 / d
+    x = q +% 1u64
+    x
+}
+
+// Invalidate memory-dependent GVN loads after slice and struct stores.
+fn gvn_mem_store_invalidation(xs: view mut [u64], inout p: Pair) -> u64 {
+    let v1 = xs[0usize]
+    xs[0usize] = v1 +% 77u64
+    let v2 = xs[0usize]
+
+    let f1 = p.a
+    p.a = f1 +% 33u64
+    let f2 = p.a
+    v1 +% v2 +% f1 +% f2
+}
+
+// Keep slice element stores intact during local dead-store elimination.
+fn dse_slice_store_preserved(dst: view mut [u64]) -> u64 {
+    dst[0usize] = 55u64
+    let mid = dst[0usize]
+    dst[0usize] = 88u64
+    mid +% dst[0usize]
+}
+
+// Prevent rotated loop headers from caching loop-mutated fields across iterations.
+fn gvn_rotated_loop_field_mutation(inout p: Pair) -> u64 {
+    var steps: u64 = 0u64
+    loop {
+        if p.a == 0u64 {
+            break
+        }
+        if p.a == 2u64 {
+            p.b = p.b +% 100u64
+        }
+        p.a = p.a - 1u64
+        steps = steps +% 1u64
+    }
+    steps +% p.b
+}
+
+// Invalidate cached slice loads after a SIMD vector store to the same buffer.
+fn gvn_simd_store_invalidation(seed: u8) -> u64 {
+    var buf: [u8; 16] = [
+        seed, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8,
+        8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8,
+    ]
+    let before = buf[0usize]
+    var sl = Slice.as_mut(inout buf)
+    u8x16.store(inout sl, 0usize, u8x16.splat(seed +% 40u8))
+    let after = buf[0usize]
+    u64.from(before) +% (u64.from(after) *% 256u64)
+}
+
+// Invalidate GVN register holders across wildcard loops, match bindings, and tuple destructuring.
+fn gvn_wildcard_match_tuple_invalidation(a: u64, b: u64, opt: Option[u64]) -> u64 {
+    let k1 = a +% b
+    var acc: u64 = k1
+    for _ in 0usize..5usize {
+        acc = acc +% (a +% b)
+    }
+    let mval = match opt {
+        .Some(v) => v +% (a +% b),
+        .None => a +% b,
+    }
+    let (p, q) = (a *% 2u64, b *% 3u64)
+    acc +% mval +% p +% q +% (a +% b)
+}
+
+// Invalidate caller-saved GVN register holders across if branches using Str equality or >32B struct copies.
+fn gvn_if_aggregate_eq_and_copy(a: u64, b: u64, s1: Str, s2: Str, big: BigVal, flag: bool) -> u64 {
+    let c0 = a +% 1u64
+    let c1 = a +% 2u64
+    let c2 = a +% 3u64
+    let c3 = a +% 4u64
+    let c4 = a +% 5u64
+    let prod = a *% b
+    var extra: u64 = 0u64
+    if flag {
+        if s1 == s2 {
+            extra = extra +% 10u64
+        }
+    }
+    let after_eq = (b *% a) +% extra
+    var copy_sum: u64 = 0u64
+    if flag {
+        let copy = big
+        copy_sum = copy.x0 +% copy.x5
+    }
+    prod +% after_eq +% copy_sum +% (b *% a) +% c0 +% c1 +% c2 +% c3 +% c4
+}
+
+fn main() -> i32 {
+    io.println(gvn_diamond(13u64, 7u64, true))
+    io.println(gvn_diamond(13u64, 7u64, false))
+
+    let arr: [u64; 6] = [10u64, 20u64, 30u64, 40u64, 50u64, 60u64]
+    io.println(gvn_loop_preheader(Slice.as_view(arr), 9u64, 11u64))
+
+    io.println(dse_positive_cases(17u64, 23u64, true))
+    io.println(dse_positive_cases(17u64, 23u64, false))
+
+    var cnt: u64 = 10u64
+    io.println(dse_side_effect_rhs(inout cnt, 5u64))
+    io.println(cnt)
+
+    var io_val: u64 = 0u64
+    io.println(dse_inout_early_return(inout io_val, true))
+    io.println(io_val)
+    io.println(dse_inout_early_return(inout io_val, false))
+    io.println(io_val)
+
+    io.println(dse_early_return_visible(5u64, 4u64, true))
+    io.println(dse_early_return_visible(5u64, 4u64, false))
+
+    var m_arr: [u64; 2] = [12u64, 34u64]
+    var mp = Pair.{ a: 5u64, b: 9u64 }
+    io.println(gvn_mem_store_invalidation(Slice.as_mut(inout m_arr), inout mp))
+
+    var a_arr: [u64; 2] = [1u64, 2u64]
+    io.println(dse_slice_store_preserved(Slice.as_mut(inout a_arr)))
+
+    var rp = Pair.{ a: 6u64, b: 3u64 }
+    io.println(gvn_rotated_loop_field_mutation(inout rp))
+
+    io.println(gvn_simd_store_invalidation(7u8))
+    io.println(gvn_wildcard_match_tuple_invalidation(11u64, 19u64, Option.[u64].Some(42u64)))
+    io.println(gvn_wildcard_match_tuple_invalidation(11u64, 19u64, Option.[u64].None))
+
+    let bv = BigVal.{ x0: 100u64, x1: 200u64, x2: 300u64, x3: 400u64, x4: 500u64, x5: 600u64 }
+    io.println(gvn_if_aggregate_eq_and_copy(7u64, 13u64, "alpha", "alpha", bv, true))
+    io.println(gvn_if_aggregate_eq_and_copy(7u64, 13u64, "alpha", "beta", bv, true))
+    io.println(gvn_if_aggregate_eq_and_copy(7u64, 13u64, "alpha", "alpha", bv, false))
+    0
+}
+)";
+
+    const auto srcPath = guard.path() / "gvn_dse.stria";
+    const auto natBin = guard.path() / "gvn_dse_nat";
+    const auto cBin = guard.path() / "gvn_dse_c11";
+    ASSERT_TRUE(StriaTest::writeTextFile(srcPath, kGvnDseSrc));
+
+    const ProcResult natBuild =
+        runCommand({selfHost->native.string(), "build-native", srcPath.string(), "-o", natBin.string()});
+    ASSERT_EQ(natBuild.exitCode, 0) << natBuild.stderrText;
+    const ProcResult cBuild = runCommand({STRIA_BIN_PATH, "build", srcPath.string(), "-o", cBin.string()});
+    ASSERT_EQ(cBuild.exitCode, 0) << cBuild.stderrText;
+
+    const ProcResult natRun = runCommand({natBin.string()});
+    const ProcResult cRun = runCommand({cBin.string()});
+    ASSERT_EQ(natRun.exitCode, 0) << natRun.stderrText;
+    ASSERT_EQ(cRun.exitCode, 0) << cRun.stderrText;
+    EXPECT_EQ(natRun.stdoutText, cRun.stdoutText);
+
+    if (StriaTest::hasExecutableInPath("objdump")) {
+        const ProcResult disRes = runCommand({"objdump", "-D", "-b", "binary", "-m", "i386:x86-64", "-M", "intel",
+                                              "--adjust-vma=0x400000", natBin.string()});
+        ASSERT_EQ(disRes.exitCode, 0) << disRes.stderrText;
+        // Verify GVN eliminated redundant `b *% a` multiplication inside `gvn_loop_preheader`.
+        const size_t gvnMark1 = disRes.stdoutText.find("0x53c9e7");
+        ASSERT_NE(gvnMark1, std::string::npos) << "expected entry sentinel 0x53c9e7 in gvn_loop_preheader";
+        const size_t gvnMark2 = disRes.stdoutText.find("0x53c9e7", gvnMark1 + 8U);
+        ASSERT_NE(gvnMark2, std::string::npos) << "expected exit sentinel 0x53c9e7 in gvn_loop_preheader";
+        const std::string_view gvnLoopWindow(disRes.stdoutText.data() + gvnMark1, gvnMark2 - gvnMark1);
+        EXPECT_EQ(gvnLoopWindow.find("imul"), std::string_view::npos)
+            << "expected zero imul inside gvn_loop_preheader loop after GVN reuse:\n"
+            << gvnLoopWindow;
+
+        // Verify DSE eliminates dead pure initializers 0x112233, 0x445566, 0x778899, and 0x55aa55.
+        EXPECT_EQ(disRes.stdoutText.find("0x112233"), std::string::npos)
+            << "expected dead store 0x112233 to be eliminated";
+        EXPECT_EQ(disRes.stdoutText.find("0x445566"), std::string::npos)
+            << "expected dead store 0x445566 to be eliminated";
+        EXPECT_EQ(disRes.stdoutText.find("0x778899"), std::string::npos)
+            << "expected SROA field dead store 0x778899 to be eliminated";
+        EXPECT_EQ(disRes.stdoutText.find("0x55aa55"), std::string::npos)
+            << "expected diamond dead store 0x55aa55 to be eliminated";
+    }
+}
+
 #endif
 
 } // namespace NativePerfParityDetail

@@ -79,6 +79,16 @@ struct LoopBoundInfo {
 }
 
 @flat
+struct ActiveIvPtr {
+    slice_lid: u32,
+    ind_lid: u32,
+    elem_size: u64,
+    ptr_reg: u8,
+    ptr_slot: i32,
+    step_off: u64,
+}
+
+@flat
 struct DeferredParamMove {
     lid: u32,
     ty: u32,
@@ -216,7 +226,9 @@ struct NativeEmitter {
     scope_floors: Vec[u32],
     loops: Vec[LoopInfo],
     active_bounds: Vec[LoopBoundInfo],
+    active_iv_ptrs: Vec[ActiveIvPtr],
     bce: rvsdg_native.BceState,
+    gvn: rvsdg_native.GvnState,
     has_closures: bool,
     local_captured: Vec[u8],
     failed: bool,
@@ -844,6 +856,7 @@ fn emit_copy_bytes(inout em: NativeEmitter, dst_reg: u8, src_reg: u8, n: u64) ne
     }
     x86_64.mov_ri64(inout em.cb, x86_64.RDX, n)
     x86_64.call_label(inout em.cb, rt.memcpy)
+    rvsdg_native.gvn_invalidate_caller_saved_regs(inout em.gvn)
 }
 
 fn emit_zero_bytes(inout em: NativeEmitter, dst_reg: u8, n: u64) needs Alloc {
@@ -878,6 +891,7 @@ fn emit_zero_bytes(inout em: NativeEmitter, dst_reg: u8, n: u64) needs Alloc {
     x86_64.xor_rr32(inout em.cb, x86_64.RSI, x86_64.RSI)
     x86_64.mov_ri64(inout em.cb, x86_64.RDX, n)
     x86_64.call_label(inout em.cb, rt.memset)
+    rvsdg_native.gvn_invalidate_caller_saved_regs(inout em.gvn)
 }
 
 // Loads a scalar GP value from [base + disp] into dst with proper sign/zero extension.
@@ -4729,6 +4743,8 @@ fn emit_runtime_stubs(inout em: NativeEmitter, in sr: sema.SemaResult) needs All
     x86_64.and_ri64(inout em.cb, x86_64.RSP, -16)
     // Capture Linux ELF auxv (AT_PAGESZ, AT_HWCAP, AT_HWCAP2, AT_SYSINFO_EHDR) and resolve vDSO symbols.
     rvsdg_native.emit_auxv_capture_in_start(inout em.cb, rt.vdso_init)
+    // Probe CPUID + XGETBV for AVX2/FMA support and cache result in .bss.
+    rvsdg_native.emit_cpuid_detect_in_start(inout em.cb)
 
     let main_idx = sr.entry_main_fn_idx
     let main_lbl = em.fn_labels[usize.from(main_idx)]
@@ -6366,6 +6382,8 @@ fn materialize_const_to_addr(
 fn emit_drop_at_slot(inout em: NativeEmitter, in sr: sema.SemaResult, ty: u32, base_slot: i32) needs Alloc {
     let rt = em.rt
     if !types.needs_drop(sr.types, ty) { return }
+    rvsdg_native.gvn_invalidate_caller_saved_regs(inout em.gvn)
+    rvsdg_native.gvn_bump_mem_epoch(inout em.gvn)
     let u = unwrap_distinct(sr.types, ty)
     let k = types.kind_of(sr.types, u)
     if (k == types.TK_STRING) or (k == types.TK_BUMP_ARENA) {
@@ -6679,6 +6697,40 @@ fn emit_index_addr(
     let idx_reg = local_reg_of(em, pool, sr, index_node)
     let idx_const = try_eval_const_gp_em(em, pool, sr, strings, index_node)
     let idx_ty = node_ty(sr, index_node)
+
+    // Reuse a strength-reduced running pointer `[iv_ptr + (off + step_off) * esz]` when proven in-bounds.
+    if proven and (Vec.len(em.active_iv_ptrs) > 0usize) and (base_node != ast.INVALID_NODE) and
+        (pool.kinds[usize.from(base_node)] == ast.NODE_IDENT_EXPR) and (node_tk(sr, base_node) == sema.TGT_LOCAL) {
+        let blid = node_tgt(sr, base_node)
+        let ibo_iv = extract_index_base_off(pool, sr, strings, index_node)
+        if ibo_iv.valid {
+            match find_active_iv_ptr(em, blid, ibo_iv.lid) {
+                .Some(ivi) => {
+                    let iv = em.active_iv_ptrs[ivi]
+                    if iv.elem_size == esz {
+                        let total_off = (ibo_iv.off +% iv.step_off) *% esz
+                        if total_off <= 2147483647u64 {
+                            let disp = i32.trunc(total_off)
+                            if iv.ptr_reg != REG_NONE {
+                                if disp == 0 {
+                                    x86_64.mov_rr64(inout em.cb, x86_64.RAX, iv.ptr_reg)
+                                } else {
+                                    x86_64.lea_rm64(inout em.cb, x86_64.RAX, iv.ptr_reg, disp)
+                                }
+                            } else {
+                                x86_64.mov_rm64(inout em.cb, x86_64.RAX, x86_64.RBP, iv.ptr_slot)
+                                if disp != 0 {
+                                    x86_64.lea_rm64(inout em.cb, x86_64.RAX, x86_64.RAX, disp)
+                                }
+                            }
+                            return true
+                        }
+                    }
+                }
+                .None => {}
+            }
+        }
+    }
 
     // Ultra-fast path when base is an SROA_SLICE local: ptr & len are already in GP regs/slots.
     let base_is_sroa_slice = (base_node != ast.INVALID_NODE) and (pool.kinds[usize.from(base_node)] == ast.NODE_IDENT_EXPR) and
@@ -7089,6 +7141,7 @@ fn emit_eq_addrs(
         x86_64.mov_ri32(inout em.cb, x86_64.RAX, 1u32)
         return true
     }
+    rvsdg_native.gvn_invalidate_caller_saved_regs(inout em.gvn)
     if (k == types.TK_STR) or (k == types.TK_STRING) or (k == types.TK_TEMP_STR) {
         x86_64.mov_rm64(inout em.cb, x86_64.R8, x86_64.RBP, lhs_ptr_slot)
         x86_64.mov_rm64(inout em.cb, x86_64.RDI, x86_64.R8, 0)
@@ -7675,7 +7728,14 @@ fn emit_binary_expr(
         } else {
             x86_64.jcc_label(inout em.cb, x86_64.CC_NE, sc_done)
         }
-        if !emit_expr(inout em, pool, sr, rm, strings, rhs_node, inout diags) { return false }
+        let gvn_sc = rvsdg_native.gvn_mark(em.gvn)
+        let rhs_ok = emit_expr(inout em, pool, sr, rm, strings, rhs_node, inout diags)
+        rvsdg_native.gvn_restore(inout em.gvn, gvn_sc)
+        if !rhs_ok { return false }
+        gvn_invalidate_mutated_in_expr(inout em, pool, sr, rhs_node)
+        if rvsdg_native.expr_may_write_mem_or_call(pool, sr, rhs_node) {
+            gvn_invalidate_mem_and_caller_regs(inout em)
+        }
         x86_64.bind_label(inout em.cb, sc_done)
         x86_64.test_rr32(inout em.cb, x86_64.RAX, x86_64.RAX)
         x86_64.setcc(inout em.cb, x86_64.CC_NE, x86_64.RAX)
@@ -9349,8 +9409,15 @@ fn emit_call_expr(
         let s = pool.a[idx]
         let c = pool.b[idx]
         let tk = node_tk(sr, id)
+        if !rvsdg_native.is_inline_pure_builtin(tk) {
+            rvsdg_native.gvn_invalidate_caller_saved_regs(inout em.gvn)
+            rvsdg_native.gvn_bump_mem_epoch(inout em.gvn)
+        } else if tk == sema.TGT_SIMD_OP {
+            rvsdg_native.gvn_bump_mem_epoch(inout em.gvn)
+        }
         if (tk == sema.TGT_CLOSURE_CALL) or ((tk == sema.TGT_FN) and em.has_closures) {
             rvsdg_native.bce_clear(inout em.bce)
+            rvsdg_native.gvn_clear(inout em.gvn)
         } else {
             for ai in 0u32..c {
                 let arg = list_item(pool, s, ai)
@@ -9362,6 +9429,7 @@ fn emit_call_expr(
                     let root = place_root_local(pool, sr, ae)
                     if root != 0u32 {
                         rvsdg_native.bce_invalidate_local(inout em.bce, root)
+                        gvn_invalidate_local_and_reg(inout em, root)
                     } else if !is_indexed_element_place(pool, ae) {
                         rvsdg_native.bce_clear(inout em.bce)
                     }
@@ -11357,32 +11425,146 @@ fn emit_call_expr_inner(
         let tp = usize.from(types.payload_of(sr.types, tbl_ty))
         let tp_slot = alloc_slot(inout em, 8u64, 8u64)
         let idx_slot = alloc_slot(inout em, 8u64, 8u64)
+        let len_slot = alloc_slot(inout em, 8u64, 8u64)
+        let alive_slot = alloc_slot(inout em, 8u64, 8u64)
         if !emit_place_addr(inout em, pool, sr, rm, strings, tbl_expr, inout diags) { return false }
         x86_64.mov_mr64(inout em.cb, x86_64.RBP, tp_slot, x86_64.RAX)
+        x86_64.mov_rm64(inout em.cb, x86_64.RCX, x86_64.RAX, 0) // t.len
+        x86_64.mov_mr64(inout em.cb, x86_64.RBP, len_slot, x86_64.RCX)
+        x86_64.mov_rm64(inout em.cb, x86_64.RDX, x86_64.RAX, 40) // t._alive
+        x86_64.mov_mr64(inout em.cb, x86_64.RBP, alive_slot, x86_64.RDX)
         x86_64.xor_rr32(inout em.cb, x86_64.RAX, x86_64.RAX)
         x86_64.mov_mr64(inout em.cb, x86_64.RBP, idx_slot, x86_64.RAX)
 
         let head_lbl = x86_64.new_label(inout em.cb)
         let next_lbl = x86_64.new_label(inout em.cb)
         let done_lbl = x86_64.new_label(inout em.cb)
+        // Skip loop entirely when table is empty or _alive is null.
+        x86_64.test_rr64(inout em.cb, x86_64.RCX, x86_64.RCX)
+        x86_64.jcc_label(inout em.cb, x86_64.CC_E, done_lbl)
+        x86_64.test_rr64(inout em.cb, x86_64.RDX, x86_64.RDX)
+        x86_64.jcc_label(inout em.cb, x86_64.CC_E, done_lbl)
+
+        // Dense SoA Table.each AVX2/SSE2 auto-vectorization when _alive_count == len.
+        if em.inline_depth == 0u32 {
+            let vtbl = rvsdg_native.analyze_table_each_vectorization(
+                pool, sr, te_idx, lam_idx, em.local_captured, em.local_is_ptr,
+            )
+            if vtbl.kind != rvsdg_native.VEC_KIND_NONE {
+                let tbl_scalar_init = x86_64.new_label(inout em.cb)
+                let is_red = vtbl.kind == rvsdg_native.VEC_KIND_REDUCE
+                let has_s2 = vtbl.kind == rvsdg_native.VEC_KIND_MAP_BIN
+                let has_sc = vtbl.kind == rvsdg_native.VEC_KIND_MAP_SCALAR
+                let min_l: i32 = if (!vtbl.is_float) and (vtbl.op == rvsdg_native.VEC_OP_MUL) {
+                    8
+                } else if vtbl.elem_size == 1u8 { 16 } else if vtbl.elem_size == 2u8 { 8 } else if vtbl.elem_size == 4u8 { 4 } else { 2 }
+                x86_64.mov_rm64(inout em.cb, x86_64.RDX, x86_64.RBP, tp_slot)
+                x86_64.mov_rm64(inout em.cb, x86_64.RAX, x86_64.RDX, 0)  // t.len
+                x86_64.mov_rm64(inout em.cb, x86_64.RCX, x86_64.RDX, 24) // t._alive_count
+                x86_64.cmp_rr64(inout em.cb, x86_64.RAX, x86_64.RCX)
+                x86_64.jcc_label(inout em.cb, x86_64.CC_NE, tbl_scalar_init)
+                x86_64.cmp_ri64(inout em.cb, x86_64.RAX, min_l)
+                x86_64.jcc_label(inout em.cb, x86_64.CC_B, tbl_scalar_init)
+
+                let rem_s = alloc_slot(inout em, 8u64, 8u64)
+                let done_s = alloc_slot(inout em, 8u64, 8u64)
+                x86_64.mov_mr64(inout em.cb, x86_64.RBP, rem_s, x86_64.RAX)
+                var dp_s: i32 = 0
+                if !is_red {
+                    dp_s = alloc_slot(inout em, 8u64, 8u64)
+                    x86_64.mov_rm64(inout em.cb, x86_64.RCX, x86_64.RDX, 72 + i32.trunc(usize.from(vtbl.dst_col) * 8usize))
+                    x86_64.mov_mr64(inout em.cb, x86_64.RBP, dp_s, x86_64.RCX)
+                }
+                let s1_s = alloc_slot(inout em, 8u64, 8u64)
+                x86_64.mov_rm64(inout em.cb, x86_64.RCX, x86_64.RDX, 72 + i32.trunc(usize.from(vtbl.src1_col) * 8usize))
+                x86_64.mov_mr64(inout em.cb, x86_64.RBP, s1_s, x86_64.RCX)
+                var s2_s: i32 = 0
+                if has_s2 {
+                    s2_s = alloc_slot(inout em, 8u64, 8u64)
+                    x86_64.mov_rm64(inout em.cb, x86_64.RCX, x86_64.RDX, 72 + i32.trunc(usize.from(vtbl.src2_col) * 8usize))
+                    x86_64.mov_mr64(inout em.cb, x86_64.RBP, s2_s, x86_64.RCX)
+                }
+                var sc_s: i32 = 0
+                if has_sc {
+                    sc_s = alloc_slot(inout em, 8u64, 8u64)
+                    if !emit_expr(inout em, pool, sr, rm, strings, vtbl.scalar_node, inout diags) { return false }
+                    if vtbl.is_float {
+                        if vtbl.elem_size == 4u8 { x86_64.movss_mx(inout em.cb, x86_64.RBP, sc_s, x86_64.XMM0) }
+                        else { x86_64.movsd_mx(inout em.cb, x86_64.RBP, sc_s, x86_64.XMM0) }
+                    } else {
+                        x86_64.mov_mr64(inout em.cb, x86_64.RBP, sc_s, x86_64.RAX)
+                    }
+                }
+                var acc_s: i32 = 0
+                if is_red {
+                    acc_s = alloc_slot(inout em, 8u64, 8u64)
+                    let areg = em.local_reg[usize.from(vtbl.acc_lid)]
+                    if areg != REG_NONE {
+                        x86_64.mov_mr64(inout em.cb, x86_64.RBP, acc_s, areg)
+                    } else {
+                        let aslot = ensure_local_slot(inout em, sr, vtbl.acc_lid)
+                        emit_load_scalar_gp(inout em, sr.types, vtbl.elem_ty, x86_64.RAX, x86_64.RBP, aslot)
+                        x86_64.mov_mr64(inout em.cb, x86_64.RBP, acc_s, x86_64.RAX)
+                    }
+                }
+                emit_vectorized_loop_core(
+                    inout em, sr.types, vtbl.kind, vtbl.op, vtbl.op2, vtbl.elem_ty, vtbl.elem_size,
+                    vtbl.is_float, vtbl.scalar_on_left, dp_s, s1_s, s2_s, sc_s, rem_s, done_s, acc_s,
+                )
+                x86_64.mov_rm64(inout em.cb, x86_64.RAX, x86_64.RBP, done_s)
+                x86_64.mov_mr64(inout em.cb, x86_64.RBP, idx_slot, x86_64.RAX)
+                if is_red {
+                    let areg = em.local_reg[usize.from(vtbl.acc_lid)]
+                    if areg != REG_NONE {
+                        x86_64.mov_rm64(inout em.cb, areg, x86_64.RBP, acc_s)
+                    } else {
+                        let aslot = ensure_local_slot(inout em, sr, vtbl.acc_lid)
+                        x86_64.mov_rm64(inout em.cb, x86_64.RAX, x86_64.RBP, acc_s)
+                        emit_store_scalar_gp(inout em, sr.types, vtbl.elem_ty, x86_64.RBP, aslot, x86_64.RAX)
+                    }
+                    gvn_invalidate_local_and_reg(inout em, vtbl.acc_lid)
+                }
+                x86_64.bind_label(inout em.cb, tbl_scalar_init)
+            }
+        }
+
+        // IV strength-reduced column pointers hoisted before the scalar Table.each loop.
+        let pcount = Vec.len(sr.lambdas[lam_idx].params)
+        let col_n = Vec.len(sr.table_eaches[te_idx].cols)
+        var col_ptr_slots = Vec.[i32].with_capacity(col_n)
+        var col_strides = Vec.[u64].with_capacity(col_n)
+        for ci in 0usize..col_n {
+            let col_ref = sr.table_eaches[te_idx].cols[ci]
+            let col_idx = usize.from(col_ref.col_index)
+            let cty = sr.types.tables[tp].cols[col_idx].ty
+            let csz = type_size(sr.types, cty)
+            let cslot = alloc_slot(inout em, 8u64, 8u64)
+            Vec.push(inout col_ptr_slots, cslot)
+            Vec.push(inout col_strides, csz)
+            x86_64.mov_rm64(inout em.cb, x86_64.RAX, x86_64.RBP, idx_slot)
+            if csz != 1u64 { x86_64.imul_rri64(inout em.cb, x86_64.RAX, x86_64.RAX, i32.trunc(csz)) }
+            x86_64.mov_rm64(inout em.cb, x86_64.R8, x86_64.RBP, tp_slot)
+            x86_64.mov_rm64(inout em.cb, x86_64.RCX, x86_64.R8, 72 + i32.trunc(col_idx * 8usize))
+            x86_64.add_rr64(inout em.cb, x86_64.RCX, x86_64.RAX)
+            x86_64.mov_mr64(inout em.cb, x86_64.RBP, cslot, x86_64.RCX)
+        }
+
+        x86_64.align_code(inout em.cb, 16u32)
         x86_64.bind_label(inout em.cb, head_lbl)
         x86_64.mov_rm64(inout em.cb, x86_64.RAX, x86_64.RBP, idx_slot)
-        x86_64.mov_rm64(inout em.cb, x86_64.R8, x86_64.RBP, tp_slot)
-        x86_64.mov_rm64(inout em.cb, x86_64.RCX, x86_64.R8, 0) // t.len
+        x86_64.mov_rm64(inout em.cb, x86_64.RCX, x86_64.RBP, len_slot)
         x86_64.cmp_rr64(inout em.cb, x86_64.RAX, x86_64.RCX)
         x86_64.jcc_label(inout em.cb, x86_64.CC_AE, done_lbl)
-        x86_64.mov_rm64(inout em.cb, x86_64.R9, x86_64.R8, 40) // _alive
-        x86_64.test_rr64(inout em.cb, x86_64.R9, x86_64.R9)
-        x86_64.jcc_label(inout em.cb, x86_64.CC_E, next_lbl)
+        x86_64.mov_rm64(inout em.cb, x86_64.R9, x86_64.RBP, alive_slot)
         x86_64.movzx_r64_m8_sib(inout em.cb, x86_64.RDX, x86_64.R9, x86_64.RAX, 1u8, 0)
         x86_64.test_rr32(inout em.cb, x86_64.RDX, x86_64.RDX)
         x86_64.jcc_label(inout em.cb, x86_64.CC_E, next_lbl)
 
-        // Bind lambda parameters: param 0 is row index, params 1.. are requested columns.
-        let pcount = Vec.len(sr.lambdas[lam_idx].params)
+        // Bind lambda parameters: param 0 is row index, params 1.. use running column pointers.
         if pcount > 0usize {
             let lid0 = sr.lambdas[lam_idx].params[0usize].local_id
             if lid0 != 0u32 {
+                gvn_invalidate_local_and_reg(inout em, lid0)
                 em.local_is_ptr[usize.from(lid0)] = 0u8
                 let lreg0 = em.local_reg[usize.from(lid0)]
                 if lreg0 != REG_NONE {
@@ -11394,20 +11576,16 @@ fn emit_call_expr_inner(
                 }
             }
         }
-        let col_n = Vec.len(sr.table_eaches[te_idx].cols)
         for ci in 0usize..col_n {
             if (ci + 1usize) >= pcount { break }
             let param = sr.lambdas[lam_idx].params[ci + 1usize]
             if param.local_id == 0u32 { continue }
+            gvn_invalidate_local_and_reg(inout em, param.local_id)
             let col_ref = sr.table_eaches[te_idx].cols[ci]
             let col_idx = usize.from(col_ref.col_index)
             let cty = sr.types.tables[tp].cols[col_idx].ty
-            let csz = type_size(sr.types, cty)
-            x86_64.mov_rm64(inout em.cb, x86_64.RAX, x86_64.RBP, idx_slot)
-            if csz != 1u64 { x86_64.imul_rri64(inout em.cb, x86_64.RAX, x86_64.RAX, i32.trunc(csz)) }
-            x86_64.mov_rm64(inout em.cb, x86_64.R8, x86_64.RBP, tp_slot)
-            x86_64.mov_rm64(inout em.cb, x86_64.RSI, x86_64.R8, 72 + i32.trunc(col_idx * 8usize))
-            x86_64.add_rr64(inout em.cb, x86_64.RSI, x86_64.RAX)
+            let csz = col_strides[ci]
+            x86_64.mov_rm64(inout em.cb, x86_64.RSI, x86_64.RBP, col_ptr_slots[ci])
             if col_ref.is_inout or types.is_param_passed_by_ptr(sr.types, cty, param.mode) {
                 let pslot = alloc_slot(inout em, 8u64, 8u64)
                 em.local_slots[usize.from(param.local_id)] = pslot
@@ -11438,11 +11616,15 @@ fn emit_call_expr_inner(
 
         let lam_body = pool.extra[usize.from(sr.lambdas[lam_idx].expr_node)]
         let bce_tbl = rvsdg_native.bce_mark(em.bce)
+        let gvn_tbl = rvsdg_native.gvn_mark(em.gvn)
         if pool.kinds[usize.from(lam_body)] == ast.NODE_BLOCK {
             bce_invalidate_mutated_in_block(inout em, pool, sr, lam_body)
+            gvn_invalidate_mutated_in_block(inout em, pool, sr, lam_body)
         } else {
             bce_invalidate_mutated_in_expr(inout em, pool, sr, lam_body)
+            gvn_invalidate_mutated_in_expr(inout em, pool, sr, lam_body)
         }
+        gvn_invalidate_mem_and_caller_regs(inout em)
         let saved_ep = em.cur_epilogue_lbl
         let saved_ret = em.cur_ret_ty
         let saved_ret_floor = em.cur_return_cleanup_floor
@@ -11458,14 +11640,26 @@ fn emit_call_expr_inner(
         em.cur_ret_ty = saved_ret
         em.cur_return_cleanup_floor = saved_ret_floor
         rvsdg_native.bce_restore(inout em.bce, bce_tbl)
+        rvsdg_native.gvn_restore(inout em.gvn, gvn_tbl)
         if pool.kinds[usize.from(lam_body)] == ast.NODE_BLOCK {
             bce_invalidate_mutated_in_block(inout em, pool, sr, lam_body)
+            gvn_invalidate_mutated_in_block(inout em, pool, sr, lam_body)
         } else {
             bce_invalidate_mutated_in_expr(inout em, pool, sr, lam_body)
+            gvn_invalidate_mutated_in_expr(inout em, pool, sr, lam_body)
         }
+        gvn_invalidate_mem_and_caller_regs(inout em)
         if !bok { return false }
 
         x86_64.bind_label(inout em.cb, next_lbl)
+        for ci in 0usize..col_n {
+            let csz = col_strides[ci]
+            if csz != 0u64 {
+                x86_64.mov_rm64(inout em.cb, x86_64.RAX, x86_64.RBP, col_ptr_slots[ci])
+                x86_64.add_ri64(inout em.cb, x86_64.RAX, i32.trunc(csz))
+                x86_64.mov_mr64(inout em.cb, x86_64.RBP, col_ptr_slots[ci], x86_64.RAX)
+            }
+        }
         x86_64.mov_rm64(inout em.cb, x86_64.RAX, x86_64.RBP, idx_slot)
         x86_64.add_ri64(inout em.cb, x86_64.RAX, 1)
         x86_64.mov_mr64(inout em.cb, x86_64.RBP, idx_slot, x86_64.RAX)
@@ -12905,15 +13099,23 @@ fn emit_expr(
                 }
             }
         }
+        if try_emit_gvn_hit(inout em, pool, sr, strings, id) {
+            return true
+        }
         if !emit_place_addr(inout em, pool, sr, rm, strings, id, inout diags) { return false }
         emit_load_from_addr(inout em, sr.types, ty, x86_64.RAX)
+        gvn_cache_repeated_rax(inout em, pool, sr, strings, id)
         return true
     }
 
     // Tuple indexing (pair.0).
     if nk == ast.NODE_TUPLE_INDEX_EXPR {
+        if try_emit_gvn_hit(inout em, pool, sr, strings, id) {
+            return true
+        }
         if !emit_place_addr(inout em, pool, sr, rm, strings, id, inout diags) { return false }
         emit_load_from_addr(inout em, sr.types, ty, x86_64.RAX)
+        gvn_cache_repeated_rax(inout em, pool, sr, strings, id)
         return true
     }
 
@@ -12948,6 +13150,9 @@ fn emit_expr(
             .None => {}
         }
         // Direct SIB scalar GP load from SROA_SLICE: 1 instruction `movzx rax, byte [ptr + idx * scale + disp]`.
+        if is_scalar_gp(sr.types, ty) and try_emit_gvn_hit(inout em, pool, sr, strings, id) {
+            return true
+        }
         let base_node = pool.a[idx]
         let index_node = pool.b[idx]
         if is_scalar_gp(sr.types, ty) and (base_node != ast.INVALID_NODE) and
@@ -13004,6 +13209,9 @@ fn emit_expr(
         }
         if !emit_index_addr(inout em, pool, sr, rm, strings, id, inout diags) { return false }
         emit_load_from_addr(inout em, sr.types, ty, x86_64.RAX)
+        if is_scalar_gp(sr.types, ty) {
+            gvn_cache_repeated_rax(inout em, pool, sr, strings, id)
+        }
         return true
     }
 
@@ -13112,18 +13320,38 @@ fn emit_expr(
     }
 
     if nk == ast.NODE_BINARY_EXPR {
-        return emit_binary_expr(inout em, pool, sr, rm, strings, id, inout diags)
+        if try_emit_gvn_hit(inout em, pool, sr, strings, id) {
+            return true
+        }
+        if !emit_binary_expr(inout em, pool, sr, rm, strings, id, inout diags) { return false }
+        gvn_cache_repeated_rax(inout em, pool, sr, strings, id)
+        return true
     }
     if nk == ast.NODE_UNARY_EXPR {
-        return emit_unary_expr(inout em, pool, sr, rm, strings, id, inout diags)
+        if try_emit_gvn_hit(inout em, pool, sr, strings, id) {
+            return true
+        }
+        if !emit_unary_expr(inout em, pool, sr, rm, strings, id, inout diags) { return false }
+        gvn_cache_repeated_rax(inout em, pool, sr, strings, id)
+        return true
     }
     if nk == ast.NODE_MOVE_EXPR {
         em.cur_tail_pos = in_tail
         return emit_move_or_expr(inout em, pool, sr, rm, strings, id, inout diags)
     }
     if nk == ast.NODE_CALL_EXPR {
+        let ctk = node_tk(sr, id)
+        if ((ctk == sema.TGT_SLICE_LEN) or (ctk == sema.TGT_VEC_LEN) or (ctk == sema.TGT_STRING_LEN) or
+            (ctk == sema.TGT_TABLE_LEN)) and try_emit_gvn_hit(inout em, pool, sr, strings, id) {
+            return true
+        }
         em.cur_tail_pos = in_tail
-        return emit_call_expr(inout em, pool, sr, rm, strings, id, inout diags)
+        if !emit_call_expr(inout em, pool, sr, rm, strings, id, inout diags) { return false }
+        if (ctk == sema.TGT_SLICE_LEN) or (ctk == sema.TGT_VEC_LEN) or (ctk == sema.TGT_STRING_LEN) or
+            (ctk == sema.TGT_TABLE_LEN) {
+            gvn_cache_repeated_rax(inout em, pool, sr, strings, id)
+        }
+        return true
     }
     if nk == ast.NODE_TRUST_EXPR {
         em.cur_tail_pos = in_tail
@@ -13160,7 +13388,14 @@ fn emit_expr(
         }
         x86_64.jmp_label(inout em.cb, done_lbl)
         x86_64.bind_label(inout em.cb, none_lbl)
-        if !emit_move_or_expr(inout em, pool, sr, rm, strings, rhs_node, inout diags) { return false }
+        let gvn_co = rvsdg_native.gvn_mark(em.gvn)
+        let co_ok = emit_move_or_expr(inout em, pool, sr, rm, strings, rhs_node, inout diags)
+        rvsdg_native.gvn_restore(inout em.gvn, gvn_co)
+        if !co_ok { return false }
+        gvn_invalidate_mutated_in_expr(inout em, pool, sr, rhs_node)
+        if rvsdg_native.expr_may_write_mem_or_call(pool, sr, rhs_node) {
+            gvn_invalidate_mem_and_caller_regs(inout em)
+        }
         if has_val {
             x86_64.lea_rm64(inout em.cb, x86_64.RDI, x86_64.RBP, res_slot)
             emit_store_result_to_addr(inout em, sr.types, ty, x86_64.RDI)
@@ -13331,17 +13566,27 @@ fn emit_expr(
         if !emit_branch_if_false(inout em, pool, sr, rm, strings, cond_node, else_lbl, inout diags) { return false }
 
         let bce_saved = rvsdg_native.bce_mark(em.bce)
+        var gvn_pre_entries = Vec.[rvsdg_native.GvnEntry].with_capacity(Vec.len(em.gvn.entries))
+        Vec.extend_from_slice(inout gvn_pre_entries, Vec.as_slice(em.gvn.entries))
+        let gvn_pre_epoch = em.gvn.mem_epoch
         record_bce_facts_from_cond(inout em, pool, sr, strings, cond_node, false)
         em.cur_tail_pos = in_tail and (Vec.len(em.cleanups) == 0usize) and ((!has_val) or scalar_val)
         if !emit_block(inout em, pool, sr, rm, strings, then_node, has_val, inout diags) {
             em.cur_tail_pos = false
             rvsdg_native.bce_restore(inout em.bce, bce_saved)
+            Vec.clear(inout em.gvn.entries)
+            Vec.extend_from_slice(inout em.gvn.entries, Vec.as_slice(gvn_pre_entries))
+            em.gvn.mem_epoch = gvn_pre_epoch
             return false
         }
         let then_tailcalled = em.last_emitted_tailcall
         em.cur_tail_pos = false
         em.last_emitted_tailcall = false
         rvsdg_native.bce_restore(inout em.bce, bce_saved)
+        // Restore parent GVN state before entering else so then-only mutations do not pollute else.
+        Vec.clear(inout em.gvn.entries)
+        Vec.extend_from_slice(inout em.gvn.entries, Vec.as_slice(gvn_pre_entries))
+        em.gvn.mem_epoch = gvn_pre_epoch
 
         let then_diverges = is_block_diverging(pool, sr, then_node) or then_tailcalled
         if has_val and (!scalar_val) and (!then_tailcalled) and (node_ty(sr, then_node) != types.TY_NEVER) {
@@ -13368,22 +13613,41 @@ fn emit_expr(
             em.cur_tail_pos = false
             em.last_emitted_tailcall = false
             rvsdg_native.bce_restore(inout em.bce, bce_else)
+            Vec.clear(inout em.gvn.entries)
+            Vec.extend_from_slice(inout em.gvn.entries, Vec.as_slice(gvn_pre_entries))
+            em.gvn.mem_epoch = gvn_pre_epoch
             if !ok { return false }
             if has_val and (!scalar_val) and (!else_tailcalled) and (node_ty(sr, else_node) != types.TY_NEVER) {
                 x86_64.lea_rm64(inout em.cb, res_addr_reg, x86_64.RBP, res_slot)
                 emit_store_result_to_addr(inout em, sr.types, ty, res_addr_reg)
             }
             bce_invalidate_mutated_in_block(inout em, pool, sr, then_node)
+            gvn_invalidate_mutated_in_block(inout em, pool, sr, then_node)
+            if rvsdg_native.block_may_write_mem_or_call(pool, sr, then_node) {
+                gvn_invalidate_mem_and_caller_regs(inout em)
+            }
             if ek == ast.NODE_BLOCK {
                 bce_invalidate_mutated_in_block(inout em, pool, sr, else_node)
+                gvn_invalidate_mutated_in_block(inout em, pool, sr, else_node)
+                if rvsdg_native.block_may_write_mem_or_call(pool, sr, else_node) {
+                    gvn_invalidate_mem_and_caller_regs(inout em)
+                }
             } else {
                 bce_invalidate_mutated_in_expr(inout em, pool, sr, else_node)
+                gvn_invalidate_mutated_in_expr(inout em, pool, sr, else_node)
+                if rvsdg_native.expr_may_write_mem_or_call(pool, sr, else_node) {
+                    gvn_invalidate_mem_and_caller_regs(inout em)
+                }
             }
         } else if then_diverges {
             // When `if cond { break/return }` has no else, `!cond` dominates the rest of the enclosing block.
             record_bce_facts_from_cond(inout em, pool, sr, strings, cond_node, true)
         } else {
             bce_invalidate_mutated_in_block(inout em, pool, sr, then_node)
+            gvn_invalidate_mutated_in_block(inout em, pool, sr, then_node)
+            if rvsdg_native.block_may_write_mem_or_call(pool, sr, then_node) {
+                gvn_invalidate_mem_and_caller_regs(inout em)
+            }
         }
         x86_64.bind_label(inout em.cb, end_lbl)
         if has_val and (!scalar_val) {
@@ -13432,6 +13696,7 @@ fn emit_expr(
                 },
             )
         }
+        let gvn_match_m = rvsdg_native.gvn_mark(em.gvn)
         for ai in 0u32..arms_c {
             let arm = list_item(pool, arms_s, ai)
             let pat = pool.a[usize.from(arm)]
@@ -13443,6 +13708,7 @@ fn emit_expr(
                 pop_scope_discard(inout em)
                 return false
             }
+            gvn_invalidate_pattern_locals(inout em, pool, sr, pat)
 
             let bce_arm = rvsdg_native.bce_mark(em.bce)
             if guard != ast.INVALID_NODE {
@@ -13513,12 +13779,14 @@ fn emit_expr(
             }
             pop_scope_discard(inout em)
             rvsdg_native.bce_restore(inout em.bce, bce_arm)
+            rvsdg_native.gvn_restore(inout em.gvn, gvn_match_m)
             if !arm_tailcalled {
                 x86_64.jmp_label(inout em.cb, end_lbl)
             }
             x86_64.bind_label(inout em.cb, next_arm)
             if guard != ast.INVALID_NODE {
                 bce_invalidate_mutated_in_expr(inout em, pool, sr, guard)
+                gvn_invalidate_mutated_in_expr(inout em, pool, sr, guard)
             }
         }
         let unreach_lbl = cold_trap_unreachable(inout em)
@@ -13526,6 +13794,8 @@ fn emit_expr(
         x86_64.bind_label(inout em.cb, end_lbl)
         pop_scope_discard(inout em)
         bce_invalidate_mutated_in_expr(inout em, pool, sr, id)
+        gvn_invalidate_mutated_in_expr(inout em, pool, sr, id)
+        gvn_invalidate_mem_and_caller_regs(inout em)
         if has_val {
             x86_64.lea_rm64(inout em.cb, x86_64.RDI, x86_64.RBP, res_slot)
             emit_load_from_addr(inout em, sr.types, ty, x86_64.RDI)
@@ -13543,7 +13813,12 @@ fn emit_expr(
             res_slot = alloc_slot(inout em, type_size(sr.types, ty), type_align(sr.types, ty))
         }
         let bce_saved = rvsdg_native.bce_mark(em.bce)
+        let gvn_loop_saved = rvsdg_native.gvn_mark(em.gvn)
         bce_invalidate_mutated_in_block(inout em, pool, sr, body)
+        gvn_invalidate_mutated_in_block(inout em, pool, sr, body)
+        if rvsdg_native.block_may_write_mem_or_call(pool, sr, body) {
+            gvn_invalidate_mem_and_caller_regs(inout em)
+        }
 
         // Check for bottom-test loop rotation: `loop { if exit_cond { break } ... }` with no block cleanups.
         var rotate_cond = ast.INVALID_NODE
@@ -13607,33 +13882,172 @@ fn emit_expr(
             },
         )
         if rotate_cond != ast.INVALID_NODE {
-            let head_lbl = x86_64.new_label(inout em.cb)
-            if !emit_branch_cond(inout em, pool, sr, rm, strings, rotate_cond, brk_lbl, true, inout diags) {
-                let _ = Vec.pop(inout em.loops)
-                rvsdg_native.bce_restore(inout em.bce, bce_saved)
-                return false
+            let cw = if em.inline_depth == 0u32 {
+                rvsdg_native.analyze_counted_while_loop(pool, sr, strings, body, rotate_cond)
+            } else {
+                rvsdg_native.CountedWhilePlan.{
+                    matched: false, ind_lid: 0u32, end_expr: ast.INVALID_NODE,
+                    step_val: 0u64, is_wrapping_step: false, is_signed: false, unroll_factor: rvsdg_native.UNROLL_NONE,
+                }
             }
-            x86_64.align_code(inout em.cb, 16u32)
-            x86_64.bind_label(inout em.cb, head_lbl)
-            record_bce_facts_from_cond(inout em, pool, sr, strings, rotate_cond, true)
-            if !emit_block_range(inout em, pool, sr, rm, strings, body, 1u32, false, inout diags) {
-                let _ = Vec.pop(inout em.loops)
-                rvsdg_native.bce_restore(inout em.bce, bce_saved)
-                return false
+            let cw_ind_reg = if cw.matched and (usize.from(cw.ind_lid) < Vec.len(em.local_reg)) {
+                em.local_reg[usize.from(cw.ind_lid)]
+            } else {
+                REG_NONE
             }
-            x86_64.bind_label(inout em.cb, cont_lbl)
-            if !emit_branch_cond(inout em, pool, sr, rm, strings, rotate_cond, head_lbl, false, inout diags) {
-                let _ = Vec.pop(inout em.loops)
-                rvsdg_native.bce_restore(inout em.bce, bce_saved)
-                return false
+            if cw.matched and (cw_ind_reg != REG_NONE) and (cw.unroll_factor >= 2u8) {
+                let tail_check_lbl = x86_64.new_label(inout em.cb)
+                let unroll_head = x86_64.new_label(inout em.cb)
+                let head_lbl = x86_64.new_label(inout em.cb)
+                let gvn_hdr_pre = rvsdg_native.gvn_mark(em.gvn)
+                let hdr_ok = emit_branch_cond(inout em, pool, sr, rm, strings, rotate_cond, brk_lbl, true, inout diags)
+                rvsdg_native.gvn_restore(inout em.gvn, gvn_hdr_pre)
+                if !hdr_ok {
+                    let _ = Vec.pop(inout em.loops)
+                    rvsdg_native.bce_restore(inout em.bce, bce_saved)
+                    rvsdg_native.gvn_restore(inout em.gvn, gvn_loop_saved)
+                    return false
+                }
+                // Compute overflow-safe unsigned trip count rem = (u64)end - (u64)i.
+                let gvn_end_pre = rvsdg_native.gvn_mark(em.gvn)
+                let end_ok = emit_expr(inout em, pool, sr, rm, strings, cw.end_expr, inout diags)
+                rvsdg_native.gvn_restore(inout em.gvn, gvn_end_pre)
+                if !end_ok {
+                    let _ = Vec.pop(inout em.loops)
+                    rvsdg_native.bce_restore(inout em.bce, bce_saved)
+                    rvsdg_native.gvn_restore(inout em.gvn, gvn_loop_saved)
+                    return false
+                }
+                x86_64.sub_rr64(inout em.cb, x86_64.RAX, cw_ind_reg)
+                let sh_u: u8 = if cw.unroll_factor == rvsdg_native.UNROLL_4X { 2u8 } else { 1u8 }
+                x86_64.shr_ri64(inout em.cb, x86_64.RAX, sh_u)
+                x86_64.test_rr64(inout em.cb, x86_64.RAX, x86_64.RAX)
+                x86_64.jcc_label(inout em.cb, x86_64.CC_E, tail_check_lbl)
+                var ucnt_reg = REG_NONE
+                var ucnt_slot: i32 = 0
+                let cw_un_n = Vec.len(em.cur_unused_caller_gp)
+                for ui_c in 0usize..cw_un_n {
+                    let cr = em.cur_unused_caller_gp[ui_c]
+                    if (cr == x86_64.R10) or (cr == x86_64.R8) or (cr == x86_64.R9) {
+                        ucnt_reg = cr
+                        let last_u = cw_un_n - 1usize
+                        em.cur_unused_caller_gp[ui_c] = em.cur_unused_caller_gp[last_u]
+                        let _ = Vec.pop(inout em.cur_unused_caller_gp)
+                        break
+                    }
+                }
+                if ucnt_reg != REG_NONE {
+                    x86_64.mov_rr64(inout em.cb, ucnt_reg, x86_64.RAX)
+                } else {
+                    ucnt_slot = alloc_slot(inout em, 8u64, 8u64)
+                    x86_64.mov_mr64(inout em.cb, x86_64.RBP, ucnt_slot, x86_64.RAX)
+                }
+
+                x86_64.align_code(inout em.cb, 16u32)
+                x86_64.bind_label(inout em.cb, unroll_head)
+                let bst_s_cw = pool.a[usize.from(body)]
+                let bst_c_cw = pool.b[usize.from(body)]
+                let uf_n = u32.from(cw.unroll_factor)
+                for ui in 0u32..uf_n {
+                    let bce_ui = rvsdg_native.bce_mark(em.bce)
+                    let gvn_ui = rvsdg_native.gvn_mark(em.gvn)
+                    record_bce_facts_from_cond(inout em, pool, sr, strings, rotate_cond, true)
+                    for si_u in 1u32..(bst_c_cw - 1u32) {
+                        let st_u = list_item(pool, bst_s_cw, si_u)
+                        if !emit_stmt(inout em, pool, sr, rm, strings, st_u, false, inout diags) {
+                            if ucnt_reg != REG_NONE {
+                                Vec.push(inout em.cur_unused_caller_gp, ucnt_reg)
+                            }
+                            let _ = Vec.pop(inout em.loops)
+                            rvsdg_native.bce_restore(inout em.bce, bce_saved)
+                            rvsdg_native.gvn_restore(inout em.gvn, gvn_loop_saved)
+                            return false
+                        }
+                    }
+                    x86_64.inc_r64(inout em.cb, cw_ind_reg)
+                    rvsdg_native.bce_restore(inout em.bce, bce_ui)
+                    rvsdg_native.gvn_restore(inout em.gvn, gvn_ui)
+                    gvn_invalidate_local_and_reg(inout em, cw.ind_lid)
+                    gvn_invalidate_mutated_in_block(inout em, pool, sr, body)
+                    if rvsdg_native.block_may_write_mem_or_call(pool, sr, body) {
+                        gvn_invalidate_mem_and_caller_regs(inout em)
+                    }
+                }
+                if ucnt_reg != REG_NONE {
+                    x86_64.dec_r64(inout em.cb, ucnt_reg)
+                    Vec.push(inout em.cur_unused_caller_gp, ucnt_reg)
+                } else {
+                    x86_64.dec_m64(inout em.cb, x86_64.RBP, ucnt_slot)
+                }
+                x86_64.jcc_label(inout em.cb, x86_64.CC_NE, unroll_head)
+
+                // Scalar remainder epilogue.
+                x86_64.bind_label(inout em.cb, tail_check_lbl)
+                let gvn_tc_pre = rvsdg_native.gvn_mark(em.gvn)
+                let tc_ok = emit_branch_cond(inout em, pool, sr, rm, strings, rotate_cond, brk_lbl, true, inout diags)
+                rvsdg_native.gvn_restore(inout em.gvn, gvn_tc_pre)
+                if !tc_ok {
+                    let _ = Vec.pop(inout em.loops)
+                    rvsdg_native.bce_restore(inout em.bce, bce_saved)
+                    rvsdg_native.gvn_restore(inout em.gvn, gvn_loop_saved)
+                    return false
+                }
+                x86_64.bind_label(inout em.cb, head_lbl)
+                let gvn_tail_body = rvsdg_native.gvn_mark(em.gvn)
+                record_bce_facts_from_cond(inout em, pool, sr, strings, rotate_cond, true)
+                if !emit_block_range(inout em, pool, sr, rm, strings, body, 1u32, false, inout diags) {
+                    let _ = Vec.pop(inout em.loops)
+                    rvsdg_native.bce_restore(inout em.bce, bce_saved)
+                    rvsdg_native.gvn_restore(inout em.gvn, gvn_loop_saved)
+                    return false
+                }
+                x86_64.bind_label(inout em.cb, cont_lbl)
+                rvsdg_native.gvn_restore(inout em.gvn, gvn_tail_body)
+                if !emit_branch_cond(inout em, pool, sr, rm, strings, rotate_cond, head_lbl, false, inout diags) {
+                    let _ = Vec.pop(inout em.loops)
+                    rvsdg_native.bce_restore(inout em.bce, bce_saved)
+                    rvsdg_native.gvn_restore(inout em.gvn, gvn_loop_saved)
+                    return false
+                }
+                x86_64.bind_label(inout em.cb, brk_lbl)
+            } else {
+                let head_lbl = x86_64.new_label(inout em.cb)
+                let gvn_hdr_pre = rvsdg_native.gvn_mark(em.gvn)
+                let hdr_ok = emit_branch_cond(inout em, pool, sr, rm, strings, rotate_cond, brk_lbl, true, inout diags)
+                rvsdg_native.gvn_restore(inout em.gvn, gvn_hdr_pre)
+                if !hdr_ok {
+                    let _ = Vec.pop(inout em.loops)
+                    rvsdg_native.bce_restore(inout em.bce, bce_saved)
+                    rvsdg_native.gvn_restore(inout em.gvn, gvn_loop_saved)
+                    return false
+                }
+                x86_64.align_code(inout em.cb, 16u32)
+                x86_64.bind_label(inout em.cb, head_lbl)
+                let gvn_rot_body = rvsdg_native.gvn_mark(em.gvn)
+                record_bce_facts_from_cond(inout em, pool, sr, strings, rotate_cond, true)
+                if !emit_block_range(inout em, pool, sr, rm, strings, body, 1u32, false, inout diags) {
+                    let _ = Vec.pop(inout em.loops)
+                    rvsdg_native.bce_restore(inout em.bce, bce_saved)
+                    rvsdg_native.gvn_restore(inout em.gvn, gvn_loop_saved)
+                    return false
+                }
+                x86_64.bind_label(inout em.cb, cont_lbl)
+                rvsdg_native.gvn_restore(inout em.gvn, gvn_rot_body)
+                if !emit_branch_cond(inout em, pool, sr, rm, strings, rotate_cond, head_lbl, false, inout diags) {
+                    let _ = Vec.pop(inout em.loops)
+                    rvsdg_native.bce_restore(inout em.bce, bce_saved)
+                    rvsdg_native.gvn_restore(inout em.gvn, gvn_loop_saved)
+                    return false
+                }
+                x86_64.bind_label(inout em.cb, brk_lbl)
             }
-            x86_64.bind_label(inout em.cb, brk_lbl)
         } else {
             x86_64.align_code(inout em.cb, 16u32)
             x86_64.bind_label(inout em.cb, cont_lbl)
             if !emit_block(inout em, pool, sr, rm, strings, body, false, inout diags) {
                 let _ = Vec.pop(inout em.loops)
                 rvsdg_native.bce_restore(inout em.bce, bce_saved)
+                rvsdg_native.gvn_restore(inout em.gvn, gvn_loop_saved)
                 return false
             }
             x86_64.jmp_label(inout em.cb, cont_lbl)
@@ -13641,7 +14055,12 @@ fn emit_expr(
         }
         let _ = Vec.pop(inout em.loops)
         rvsdg_native.bce_restore(inout em.bce, bce_saved)
+        rvsdg_native.gvn_restore(inout em.gvn, gvn_loop_saved)
         bce_invalidate_mutated_in_block(inout em, pool, sr, body)
+        gvn_invalidate_mutated_in_block(inout em, pool, sr, body)
+        if rvsdg_native.block_may_write_mem_or_call(pool, sr, body) {
+            gvn_invalidate_mem_and_caller_regs(inout em)
+        }
         if has_val {
             x86_64.lea_rm64(inout em.cb, x86_64.RDI, x86_64.RBP, res_slot)
             emit_load_from_addr(inout em, sr.types, ty, x86_64.RDI)
@@ -13817,14 +14236,27 @@ fn emit_expr(
         } else if types.needs_drop(sr.types, err_ty) {
             emit_drop_at_slot(inout em, sr, err_ty, res_slot + res_poff)
         }
+        let gvn_catch = rvsdg_native.gvn_mark(em.gvn)
         let h_ok = if pool.kinds[usize.from(handler)] == ast.NODE_BLOCK {
             emit_block(inout em, pool, sr, rm, strings, handler, has_val, inout diags)
         } else {
             emit_move_or_expr(inout em, pool, sr, rm, strings, handler, inout diags)
         }
+        rvsdg_native.gvn_restore(inout em.gvn, gvn_catch)
         if !h_ok {
             pop_scope_discard(inout em)
             return false
+        }
+        if pool.kinds[usize.from(handler)] == ast.NODE_BLOCK {
+            gvn_invalidate_mutated_in_block(inout em, pool, sr, handler)
+            if rvsdg_native.block_may_write_mem_or_call(pool, sr, handler) {
+                gvn_invalidate_mem_and_caller_regs(inout em)
+            }
+        } else {
+            gvn_invalidate_mutated_in_expr(inout em, pool, sr, handler)
+            if rvsdg_native.expr_may_write_mem_or_call(pool, sr, handler) {
+                gvn_invalidate_mem_and_caller_regs(inout em)
+            }
         }
         if has_val and (node_ty(sr, handler) != types.TY_NEVER) {
             x86_64.lea_rm64(inout em.cb, x86_64.RDI, x86_64.RBP, out_slot)
@@ -13998,17 +14430,29 @@ fn emit_branch_cond(
             if !branch_on_true {
                 if !emit_branch_cond(inout em, pool, sr, rm, strings, lhs_node, target_lbl, false, inout diags) { return false }
                 let bce_sc = rvsdg_native.bce_mark(em.bce)
+                let gvn_sc = rvsdg_native.gvn_mark(em.gvn)
                 record_bce_facts_from_cond(inout em, pool, sr, strings, lhs_node, false)
                 let ok_sc = emit_branch_cond(inout em, pool, sr, rm, strings, rhs_node, target_lbl, false, inout diags)
                 rvsdg_native.bce_restore(inout em.bce, bce_sc)
+                rvsdg_native.gvn_restore(inout em.gvn, gvn_sc)
+                gvn_invalidate_mutated_in_expr(inout em, pool, sr, rhs_node)
+                if rvsdg_native.expr_may_write_mem_or_call(pool, sr, rhs_node) {
+                    gvn_invalidate_mem_and_caller_regs(inout em)
+                }
                 return ok_sc
             }
             let fall_lbl = x86_64.new_label(inout em.cb)
             if !emit_branch_cond(inout em, pool, sr, rm, strings, lhs_node, fall_lbl, false, inout diags) { return false }
             let bce_sc = rvsdg_native.bce_mark(em.bce)
+            let gvn_sc = rvsdg_native.gvn_mark(em.gvn)
             record_bce_facts_from_cond(inout em, pool, sr, strings, lhs_node, false)
             let ok_sc = emit_branch_cond(inout em, pool, sr, rm, strings, rhs_node, target_lbl, true, inout diags)
             rvsdg_native.bce_restore(inout em.bce, bce_sc)
+            rvsdg_native.gvn_restore(inout em.gvn, gvn_sc)
+            gvn_invalidate_mutated_in_expr(inout em, pool, sr, rhs_node)
+            if rvsdg_native.expr_may_write_mem_or_call(pool, sr, rhs_node) {
+                gvn_invalidate_mem_and_caller_regs(inout em)
+            }
             if !ok_sc { return false }
             x86_64.bind_label(inout em.cb, fall_lbl)
             return true
@@ -14017,17 +14461,29 @@ fn emit_branch_cond(
             if branch_on_true {
                 if !emit_branch_cond(inout em, pool, sr, rm, strings, lhs_node, target_lbl, true, inout diags) { return false }
                 let bce_sc = rvsdg_native.bce_mark(em.bce)
+                let gvn_sc = rvsdg_native.gvn_mark(em.gvn)
                 record_bce_facts_from_cond(inout em, pool, sr, strings, lhs_node, true)
                 let ok_sc = emit_branch_cond(inout em, pool, sr, rm, strings, rhs_node, target_lbl, true, inout diags)
                 rvsdg_native.bce_restore(inout em.bce, bce_sc)
+                rvsdg_native.gvn_restore(inout em.gvn, gvn_sc)
+                gvn_invalidate_mutated_in_expr(inout em, pool, sr, rhs_node)
+                if rvsdg_native.expr_may_write_mem_or_call(pool, sr, rhs_node) {
+                    gvn_invalidate_mem_and_caller_regs(inout em)
+                }
                 return ok_sc
             }
             let fall_lbl = x86_64.new_label(inout em.cb)
             if !emit_branch_cond(inout em, pool, sr, rm, strings, lhs_node, fall_lbl, true, inout diags) { return false }
             let bce_sc = rvsdg_native.bce_mark(em.bce)
+            let gvn_sc = rvsdg_native.gvn_mark(em.gvn)
             record_bce_facts_from_cond(inout em, pool, sr, strings, lhs_node, true)
             let ok_sc = emit_branch_cond(inout em, pool, sr, rm, strings, rhs_node, target_lbl, false, inout diags)
             rvsdg_native.bce_restore(inout em.bce, bce_sc)
+            rvsdg_native.gvn_restore(inout em.gvn, gvn_sc)
+            gvn_invalidate_mutated_in_expr(inout em, pool, sr, rhs_node)
+            if rvsdg_native.expr_may_write_mem_or_call(pool, sr, rhs_node) {
+                gvn_invalidate_mem_and_caller_regs(inout em)
+            }
             if !ok_sc { return false }
             x86_64.bind_label(inout em.cb, fall_lbl)
             return true
@@ -14129,6 +14585,1094 @@ fn emit_branch_if_false(
     inout diags: diag.DiagBag,
 ) -> bool needs Alloc {
     emit_branch_cond(inout em, pool, sr, rm, strings, cond_node, false_lbl, false, inout diags)
+}
+
+// ============================================================================
+// Cross-Block GVN, IV Strength Reduction, and AVX2/SSE2 Auto-Vectorization
+// ============================================================================
+
+fn gvn_invalidate_mem_and_caller_regs(inout em: NativeEmitter) {
+    rvsdg_native.gvn_invalidate_caller_saved_regs(inout em.gvn)
+    rvsdg_native.gvn_bump_mem_epoch(inout em.gvn)
+}
+
+fn gvn_invalidate_pattern_locals(inout em: NativeEmitter, in pool: ast.AstPool, in sr: sema.SemaResult, pat: u32) {
+    if pat == ast.INVALID_NODE { return }
+    let pi = usize.from(pat)
+    let pk = pool.kinds[pi]
+    if (pk == ast.NODE_PATTERN_PATH) or (pk == ast.NODE_PATTERN_DOT_VARIANT) {
+        if node_tk(sr, pat) == sema.TGT_LOCAL {
+            gvn_invalidate_local_and_reg(inout em, node_tgt(sr, pat))
+            return
+        }
+        let s = pool.a[pi]
+        let c = pool.b[pi]
+        for i in 0u32..c {
+            gvn_invalidate_pattern_locals(inout em, pool, sr, list_item(pool, s, i))
+        }
+        return
+    }
+    if (pk == ast.NODE_PATTERN_TUPLE) or (pk == ast.NODE_PATTERN_OR) {
+        let s = pool.a[pi]
+        let c = pool.b[pi]
+        for i in 0u32..c {
+            gvn_invalidate_pattern_locals(inout em, pool, sr, list_item(pool, s, i))
+        }
+        return
+    }
+    if pk == ast.NODE_PATTERN_STRUCT {
+        let s = pool.a[pi]
+        let c = pool.b[pi]
+        for i in 0u32..c {
+            let fp = list_item(pool, s, i)
+            if fp != ast.INVALID_NODE {
+                gvn_invalidate_pattern_locals(inout em, pool, sr, pool.a[usize.from(fp)])
+            }
+        }
+    }
+}
+
+fn gvn_invalidate_local_and_reg(inout em: NativeEmitter, lid: u32) {
+    if lid == 0u32 { return }
+    rvsdg_native.gvn_invalidate_local(inout em.gvn, lid)
+    let li = usize.from(lid)
+    if li < Vec.len(em.local_reg) {
+        let r = em.local_reg[li]
+        if r != REG_NONE {
+            rvsdg_native.gvn_invalidate_reg(inout em.gvn, r)
+        }
+    }
+    if (li < Vec.len(em.sroa_kind)) and (em.sroa_kind[li] != rvsdg_native.SROA_NONE) {
+        let fc = usize.from(em.sroa_fcount[li])
+        for fi in 0usize..fc {
+            let sr_reg = sroa_reg_of(em, lid, fi)
+            if sr_reg != REG_NONE {
+                rvsdg_native.gvn_invalidate_reg(inout em.gvn, sr_reg)
+            }
+        }
+    }
+}
+
+fn gvn_invalidate_mutated_in_expr(inout em: NativeEmitter, in pool: ast.AstPool, in sr: sema.SemaResult, id: u32) {
+    if id == ast.INVALID_NODE { return }
+    let idx = usize.from(id)
+    let nk = pool.kinds[idx]
+    if (nk == ast.NODE_LITERAL_EXPR) or (nk == ast.NODE_IDENT_EXPR) or (nk == ast.NODE_DOT_VARIANT_EXPR) {
+        return
+    }
+    if (nk == ast.NODE_UNARY_EXPR) or (nk == ast.NODE_MOVE_EXPR) or (nk == ast.NODE_FIELD_EXPR) or
+        (nk == ast.NODE_TUPLE_INDEX_EXPR) or (nk == ast.NODE_TRY_EXPR) or (nk == ast.NODE_FAIL_EXPR) {
+        gvn_invalidate_mutated_in_expr(inout em, pool, sr, pool.a[idx])
+        return
+    }
+    if (nk == ast.NODE_BINARY_EXPR) or (nk == ast.NODE_COALESCE_EXPR) or (nk == ast.NODE_RANGE_EXPR) or
+        (nk == ast.NODE_INDEX_EXPR) or (nk == ast.NODE_CATCH_EXPR) {
+        gvn_invalidate_mutated_in_expr(inout em, pool, sr, pool.a[idx])
+        gvn_invalidate_mutated_in_expr(inout em, pool, sr, pool.b[idx])
+        return
+    }
+    if (nk == ast.NODE_TRUST_EXPR) or (nk == ast.NODE_LOOP_EXPR) {
+        gvn_invalidate_mutated_in_block(inout em, pool, sr, pool.a[idx])
+        return
+    }
+    if nk == ast.NODE_BLOCK {
+        gvn_invalidate_mutated_in_block(inout em, pool, sr, id)
+        return
+    }
+    if nk == ast.NODE_IF_EXPR {
+        gvn_invalidate_mutated_in_expr(inout em, pool, sr, pool.a[idx])
+        gvn_invalidate_mutated_in_block(inout em, pool, sr, pool.b[idx])
+        let en = pool.c[idx]
+        if en != ast.INVALID_NODE {
+            if pool.kinds[usize.from(en)] == ast.NODE_BLOCK {
+                gvn_invalidate_mutated_in_block(inout em, pool, sr, en)
+            } else {
+                gvn_invalidate_mutated_in_expr(inout em, pool, sr, en)
+            }
+        }
+        return
+    }
+    if nk == ast.NODE_MATCH_EXPR {
+        gvn_invalidate_mutated_in_expr(inout em, pool, sr, pool.c[idx])
+        let as_ = pool.a[idx]
+        let ac = pool.b[idx]
+        for ai in 0u32..ac {
+            let arm = list_item(pool, as_, ai)
+            gvn_invalidate_pattern_locals(inout em, pool, sr, pool.a[usize.from(arm)])
+            gvn_invalidate_mutated_in_expr(inout em, pool, sr, pool.b[usize.from(arm)])
+            let body = pool.c[usize.from(arm)]
+            if body != ast.INVALID_NODE {
+                if pool.kinds[usize.from(body)] == ast.NODE_BLOCK {
+                    gvn_invalidate_mutated_in_block(inout em, pool, sr, body)
+                } else {
+                    gvn_invalidate_mutated_in_expr(inout em, pool, sr, body)
+                }
+            }
+        }
+        return
+    }
+    if nk == ast.NODE_CALL_EXPR {
+        let tk = node_tk(sr, id)
+        if !rvsdg_native.is_inline_pure_builtin(tk) {
+            rvsdg_native.gvn_invalidate_caller_saved_regs(inout em.gvn)
+            rvsdg_native.gvn_bump_mem_epoch(inout em.gvn)
+        } else if tk == sema.TGT_SIMD_OP {
+            rvsdg_native.gvn_bump_mem_epoch(inout em.gvn)
+        }
+        let s = pool.a[idx]
+        let c = pool.b[idx]
+        for ai in 0u32..c {
+            let arg = list_item(pool, s, ai)
+            let ae = pool.a[usize.from(arg)]
+            if (pool.flags[usize.from(arg)] & ast.FLAG_INOUT) != 0u32 {
+                let root = place_root_local(pool, sr, ae)
+                if root != 0u32 {
+                    gvn_invalidate_local_and_reg(inout em, root)
+                }
+            }
+            gvn_invalidate_mutated_in_expr(inout em, pool, sr, ae)
+        }
+        if tk == sema.TGT_TABLE_EACH {
+            let ti = usize.from(node_tgt(sr, id))
+            if ti < Vec.len(sr.table_eaches) {
+                let lam = sr.table_eaches[ti].lambda_expr
+                if (lam != ast.INVALID_NODE) and (node_tk(sr, lam) == sema.TGT_LAMBDA) {
+                    let li_t = usize.from(node_tgt(sr, lam))
+                    let pc_t = Vec.len(sr.lambdas[li_t].params)
+                    for pi_t in 0usize..pc_t {
+                        gvn_invalidate_local_and_reg(inout em, sr.lambdas[li_t].params[pi_t].local_id)
+                    }
+                    let lbody = pool.extra[usize.from(sr.lambdas[li_t].expr_node)]
+                    if lbody != ast.INVALID_NODE {
+                        if pool.kinds[usize.from(lbody)] == ast.NODE_BLOCK {
+                            gvn_invalidate_mutated_in_block(inout em, pool, sr, lbody)
+                        } else {
+                            gvn_invalidate_mutated_in_expr(inout em, pool, sr, lbody)
+                        }
+                    }
+                }
+            }
+        }
+        return
+    }
+    if nk == ast.NODE_STRUCT_LIT_EXPR {
+        let fs = pool.a[idx]
+        let fc = pool.b[idx]
+        for fi in 0u32..fc {
+            let finit = list_item(pool, fs, fi)
+            gvn_invalidate_mutated_in_expr(inout em, pool, sr, pool.a[usize.from(finit)])
+        }
+        return
+    }
+    if (nk == ast.NODE_TUPLE_EXPR) or (nk == ast.NODE_ARRAY_EXPR) {
+        let es = pool.a[idx]
+        let ec = pool.b[idx]
+        for ei in 0u32..ec {
+            gvn_invalidate_mutated_in_expr(inout em, pool, sr, list_item(pool, es, ei))
+        }
+        return
+    }
+    rvsdg_native.gvn_bump_mem_epoch(inout em.gvn)
+}
+
+fn gvn_invalidate_mutated_in_block(inout em: NativeEmitter, in pool: ast.AstPool, in sr: sema.SemaResult, blk: u32) {
+    if blk == ast.INVALID_NODE { return }
+    let bi = usize.from(blk)
+    let st_s = pool.a[bi]
+    let st_c = pool.b[bi]
+    for i in 0u32..st_c {
+        let st = list_item(pool, st_s, i)
+        let si = usize.from(st)
+        let k = pool.kinds[si]
+        if k == ast.NODE_LET_STMT {
+            let pat = pool.a[si]
+            gvn_invalidate_pattern_locals(inout em, pool, sr, pat)
+            gvn_invalidate_mutated_in_expr(inout em, pool, sr, pool.c[si])
+        } else if k == ast.NODE_VAR_STMT {
+            gvn_invalidate_local_and_reg(inout em, node_tgt(sr, st))
+            gvn_invalidate_mutated_in_expr(inout em, pool, sr, pool.b[si])
+        } else if k == ast.NODE_ASSIGN_STMT {
+            let lhs = pool.a[si]
+            let root = place_root_local(pool, sr, lhs)
+            if root != 0u32 {
+                gvn_invalidate_local_and_reg(inout em, root)
+            }
+            if (pool.kinds[usize.from(lhs)] != ast.NODE_IDENT_EXPR) or (node_tk(sr, lhs) != sema.TGT_LOCAL) {
+                rvsdg_native.gvn_bump_mem_epoch(inout em.gvn)
+            }
+            gvn_invalidate_mutated_in_expr(inout em, pool, sr, lhs)
+            gvn_invalidate_mutated_in_expr(inout em, pool, sr, pool.b[si])
+        } else if k == ast.NODE_FOR_STMT {
+            let pat = pool.a[si]
+            gvn_invalidate_pattern_locals(inout em, pool, sr, pat)
+            let wn = Vec.len(em.wild_for_nodes)
+            for wi in 0usize..wn {
+                if em.wild_for_nodes[wi] == st {
+                    let wvl = usize.from(em.wild_for_vlids[wi])
+                    if wvl < Vec.len(em.local_reg) {
+                        let wreg = em.local_reg[wvl]
+                        if wreg != REG_NONE {
+                            rvsdg_native.gvn_invalidate_reg(inout em.gvn, wreg)
+                        }
+                    }
+                    break
+                }
+            }
+            gvn_invalidate_mutated_in_expr(inout em, pool, sr, pool.b[si])
+            gvn_invalidate_mutated_in_block(inout em, pool, sr, pool.c[si])
+        } else if (k == ast.NODE_RETURN_STMT) or (k == ast.NODE_BREAK_STMT) or (k == ast.NODE_EXPR_STMT) {
+            gvn_invalidate_mutated_in_expr(inout em, pool, sr, pool.a[si])
+        } else if k == ast.NODE_BLOCK {
+            gvn_invalidate_mutated_in_block(inout em, pool, sr, st)
+        } else if k != ast.NODE_CONTINUE_STMT {
+            rvsdg_native.gvn_invalidate_caller_saved_regs(inout em.gvn)
+            rvsdg_native.gvn_bump_mem_epoch(inout em.gvn)
+        }
+    }
+}
+
+// Reuses an already-computed value from a dominating block when `id` hits in GVN.
+fn try_emit_gvn_hit(
+    inout em: NativeEmitter,
+    in pool: ast.AstPool,
+    in sr: sema.SemaResult,
+    in strings: intern.StringInterner,
+    id: u32,
+) -> bool needs Alloc {
+    if (em.inline_depth != 0u32) or (Vec.len(em.gvn.entries) == 0usize) {
+        return false
+    }
+    let (ok, key, _) = rvsdg_native.gvn_build_expr_key(pool, sr, strings, em.gvn, id)
+    if !ok { return false }
+    match rvsdg_native.gvn_lookup(em.gvn, key) {
+        .Some(ei) => {
+            let e = em.gvn.entries[ei]
+            if e.holder_kind == rvsdg_native.GVN_HOLDER_SLOT {
+                x86_64.mov_rm64(inout em.cb, x86_64.RAX, x86_64.RBP, e.holder_slot)
+                return true
+            }
+            if e.holder_kind == rvsdg_native.GVN_HOLDER_LOCAL {
+                if e.holder_reg != REG_NONE {
+                    x86_64.mov_rr64(inout em.cb, x86_64.RAX, e.holder_reg)
+                    return true
+                }
+                let ty = unwrap_distinct(sr.types, sr.locals[usize.from(e.holder_lid)].ty)
+                emit_load_scalar_gp(inout em, sr.types, ty, x86_64.RAX, x86_64.RBP, e.holder_slot)
+                return true
+            }
+            false
+        }
+        .None => false,
+    }
+}
+
+// Caches RAX into a dedicated stack slot when `id` is a repeated pure/load GVN expression.
+fn gvn_cache_repeated_rax(
+    inout em: NativeEmitter,
+    in pool: ast.AstPool,
+    in sr: sema.SemaResult,
+    in strings: intern.StringInterner,
+    id: u32,
+) needs Alloc {
+    if em.inline_depth != 0u32 { return }
+    let (ok, key, is_mem) = rvsdg_native.gvn_build_expr_key(pool, sr, strings, em.gvn, id)
+    if !ok { return }
+    if !rvsdg_native.gvn_is_repeated_key(em.gvn, key) { return }
+    match rvsdg_native.gvn_lookup(em.gvn, key) {
+        .Some(_) => { return }
+        .None => {}
+    }
+    let cslot = alloc_slot(inout em, 8u64, 8u64)
+    x86_64.mov_mr64(inout em.cb, x86_64.RBP, cslot, x86_64.RAX)
+    let _ = rvsdg_native.gvn_record(inout em.gvn, key, is_mem, rvsdg_native.GVN_HOLDER_SLOT, 0u32, REG_NONE, cslot)
+}
+
+// Records a scalar GP local `lid` as holding the value of `expr` in GVN when safe.
+fn gvn_record_local_binding(
+    inout em: NativeEmitter,
+    in pool: ast.AstPool,
+    in sr: sema.SemaResult,
+    in strings: intern.StringInterner,
+    lid: u32,
+    expr: u32,
+) needs Alloc {
+    if (em.inline_depth != 0u32) or (lid == 0u32) or (expr == ast.INVALID_NODE) { return }
+    let li = usize.from(lid)
+    if (li >= Vec.len(sr.locals)) or (li >= Vec.len(em.local_reg)) { return }
+    if sr.locals[li].is_inout_param or sr.locals[li].is_passed_by_ptr or (em.local_is_ptr[li] != 0u8) { return }
+    if (li < Vec.len(em.local_captured)) and (em.local_captured[li] != 0u8) { return }
+    if (li < Vec.len(em.local_const_valid)) and (em.local_const_valid[li] != 0u8) { return }
+    let ty = unwrap_distinct(sr.types, sr.locals[li].ty)
+    if !is_scalar_gp(sr.types, ty) { return }
+    let (ok, key, is_mem) = rvsdg_native.gvn_build_expr_key(pool, sr, strings, em.gvn, expr)
+    if !ok { return }
+    // Never record self-referential updates like `x = x +% 1`.
+    let lid64 = u64.from(lid)
+    if ((key.k1 == rvsdg_native.GVN_OP_LOCAL) and (key.v1 == lid64)) or
+        ((key.k2 == rvsdg_native.GVN_OP_LOCAL) and (key.v2 == lid64)) {
+        return
+    }
+    let lreg = em.local_reg[li]
+    let lslot = em.local_slots[li]
+    if (lreg == REG_NONE) and (lslot == 0) { return }
+    let _ = rvsdg_native.gvn_record(inout em.gvn, key, is_mem, rvsdg_native.GVN_HOLDER_LOCAL, lid, lreg, lslot)
+}
+
+// Finds an active IV strength-reduced running pointer matching (slice_lid, ind_lid).
+fn find_active_iv_ptr(in em: NativeEmitter, slice_lid: u32, ind_lid: u32) -> Option[usize] {
+    var i = Vec.len(em.active_iv_ptrs)
+    loop {
+        if i == 0usize { break }
+        i = i - 1usize
+        let iv = em.active_iv_ptrs[i]
+        if (iv.slice_lid == slice_lid) and (iv.ind_lid == ind_lid) {
+            return Option.[usize].Some(i)
+        }
+    }
+    Option.[usize].None
+}
+
+// Loads a slice/array/Vec/TempVec local's base data pointer and length into stack slots.
+fn emit_slice_local_ptr_len(
+    inout em: NativeEmitter,
+    in sr: sema.SemaResult,
+    slid: u32,
+    ptr_slot: i32,
+    len_slot: i32,
+) needs Alloc {
+    let sk = sroa_kind_of(em, slid)
+    if sk == rvsdg_native.SROA_SLICE {
+        emit_sroa_load_field(inout em, slid, 0usize, x86_64.RAX)
+        x86_64.mov_mr64(inout em.cb, x86_64.RBP, ptr_slot, x86_64.RAX)
+        emit_sroa_load_field(inout em, slid, 1usize, x86_64.RAX)
+        x86_64.mov_mr64(inout em.cb, x86_64.RBP, len_slot, x86_64.RAX)
+        return
+    }
+    let li = usize.from(slid)
+    let bty = unwrap_distinct(sr.types, sr.locals[li].ty)
+    let bk = types.kind_of(sr.types, bty)
+    if bk == types.TK_ARRAY {
+        let lslot = ensure_local_slot(inout em, sr, slid)
+        if em.local_is_ptr[li] != 0u8 {
+            x86_64.mov_rm64(inout em.cb, x86_64.RAX, x86_64.RBP, lslot)
+        } else {
+            x86_64.lea_rm64(inout em.cb, x86_64.RAX, x86_64.RBP, lslot)
+        }
+        x86_64.mov_mr64(inout em.cb, x86_64.RBP, ptr_slot, x86_64.RAX)
+        let alen = sr.types.arrays[usize.from(types.payload_of(sr.types, bty))].length
+        x86_64.mov_ri64(inout em.cb, x86_64.RAX, alen)
+        x86_64.mov_mr64(inout em.cb, x86_64.RBP, len_slot, x86_64.RAX)
+        return
+    }
+    let lslot = ensure_local_slot(inout em, sr, slid)
+    if em.local_is_ptr[li] != 0u8 {
+        x86_64.mov_rm64(inout em.cb, x86_64.RAX, x86_64.RBP, lslot)
+    } else {
+        x86_64.lea_rm64(inout em.cb, x86_64.RAX, x86_64.RBP, lslot)
+    }
+    x86_64.mov_rm64(inout em.cb, x86_64.RCX, x86_64.RAX, 0)
+    x86_64.mov_mr64(inout em.cb, x86_64.RBP, ptr_slot, x86_64.RCX)
+    x86_64.mov_rm64(inout em.cb, x86_64.RDX, x86_64.RAX, 8)
+    x86_64.mov_mr64(inout em.cb, x86_64.RBP, len_slot, x86_64.RDX)
+}
+
+fn emit_avx2_vec_op(inout cb: x86_64.CodeBuf, op: u8, elem_size: u8, is_float: bool, dst: u8, s1: u8, s2: u8) needs Alloc {
+    if is_float {
+        if elem_size == 4u8 {
+            if op == rvsdg_native.VEC_OP_ADD { x86_64.vaddps(inout cb, dst, s1, s2) }
+            else if op == rvsdg_native.VEC_OP_SUB { x86_64.vsubps(inout cb, dst, s1, s2) }
+            else { x86_64.vmulps(inout cb, dst, s1, s2) }
+        } else {
+            if op == rvsdg_native.VEC_OP_ADD { x86_64.vaddpd(inout cb, dst, s1, s2) }
+            else if op == rvsdg_native.VEC_OP_SUB { x86_64.vsubpd(inout cb, dst, s1, s2) }
+            else { x86_64.vmulpd(inout cb, dst, s1, s2) }
+        }
+        return
+    }
+    if op == rvsdg_native.VEC_OP_ADD {
+        if elem_size == 1u8 { x86_64.vpaddb(inout cb, dst, s1, s2) }
+        else if elem_size == 2u8 { x86_64.vpaddw(inout cb, dst, s1, s2) }
+        else if elem_size == 4u8 { x86_64.vpaddd(inout cb, dst, s1, s2) }
+        else { x86_64.vpaddq(inout cb, dst, s1, s2) }
+    } else if op == rvsdg_native.VEC_OP_SUB {
+        if elem_size == 1u8 { x86_64.vpsubb(inout cb, dst, s1, s2) }
+        else if elem_size == 2u8 { x86_64.vpsubw(inout cb, dst, s1, s2) }
+        else if elem_size == 4u8 { x86_64.vpsubd(inout cb, dst, s1, s2) }
+        else { x86_64.vpsubq(inout cb, dst, s1, s2) }
+    } else if op == rvsdg_native.VEC_OP_MUL {
+        x86_64.vpmulld(inout cb, dst, s1, s2)
+    } else if op == rvsdg_native.VEC_OP_AND {
+        x86_64.vpand(inout cb, dst, s1, s2)
+    } else if op == rvsdg_native.VEC_OP_OR {
+        x86_64.vpor(inout cb, dst, s1, s2)
+    } else if op == rvsdg_native.VEC_OP_XOR {
+        x86_64.vpxor(inout cb, dst, s1, s2)
+    } else if op == rvsdg_native.VEC_OP_ADD_SAT_U8 {
+        x86_64.vpaddusb(inout cb, dst, s1, s2)
+    } else if op == rvsdg_native.VEC_OP_SUB_SAT_U8 {
+        x86_64.vpsubusb(inout cb, dst, s1, s2)
+    }
+}
+
+fn emit_sse2_vec_op(inout cb: x86_64.CodeBuf, op: u8, elem_size: u8, is_float: bool, dst: u8, src: u8) needs Alloc {
+    if is_float {
+        if elem_size == 4u8 {
+            if op == rvsdg_native.VEC_OP_ADD { x86_64.addps(inout cb, dst, src) }
+            else if op == rvsdg_native.VEC_OP_SUB { x86_64.subps(inout cb, dst, src) }
+            else { x86_64.mulps(inout cb, dst, src) }
+        } else {
+            if op == rvsdg_native.VEC_OP_ADD { x86_64.addpd(inout cb, dst, src) }
+            else if op == rvsdg_native.VEC_OP_SUB { x86_64.subpd(inout cb, dst, src) }
+            else { x86_64.mulpd(inout cb, dst, src) }
+        }
+        return
+    }
+    if op == rvsdg_native.VEC_OP_ADD {
+        if elem_size == 1u8 { x86_64.paddb(inout cb, dst, src) }
+        else if elem_size == 2u8 { x86_64.paddw(inout cb, dst, src) }
+        else if elem_size == 4u8 { x86_64.paddd(inout cb, dst, src) }
+        else { x86_64.paddq(inout cb, dst, src) }
+    } else if op == rvsdg_native.VEC_OP_SUB {
+        if elem_size == 1u8 { x86_64.psubb(inout cb, dst, src) }
+        else if elem_size == 2u8 { x86_64.psubw(inout cb, dst, src) }
+        else if elem_size == 4u8 { x86_64.psubd(inout cb, dst, src) }
+        else { x86_64.psubq(inout cb, dst, src) }
+    } else if op == rvsdg_native.VEC_OP_AND {
+        x86_64.pand(inout cb, dst, src)
+    } else if op == rvsdg_native.VEC_OP_OR {
+        x86_64.por(inout cb, dst, src)
+    } else if op == rvsdg_native.VEC_OP_XOR {
+        x86_64.pxor(inout cb, dst, src)
+    } else if op == rvsdg_native.VEC_OP_ADD_SAT_U8 {
+        x86_64.paddusb(inout cb, dst, src)
+    } else if op == rvsdg_native.VEC_OP_SUB_SAT_U8 {
+        x86_64.psubusb(inout cb, dst, src)
+    }
+}
+
+// Horizontally reduces XMM0 (128-bit) into RAX and combines it into [rbp + acc_val_slot].
+fn emit_sse2_hreduce_into_slot(
+    inout em: NativeEmitter,
+    in ts: types.TypePool,
+    op: u8,
+    elem_ty: u32,
+    elem_size: u8,
+    is_u8_to_u64: bool,
+    acc_val_slot: i32,
+) needs Alloc {
+    let eff_sz: u8 = if is_u8_to_u64 { 8u8 } else { elem_size }
+    if eff_sz == 8u8 {
+        x86_64.pshufd(inout em.cb, x86_64.XMM1, x86_64.XMM0, 0x4Eu8)
+        emit_sse2_vec_op(inout em.cb, op, 8u8, false, x86_64.XMM0, x86_64.XMM1)
+        x86_64.movq_rx(inout em.cb, x86_64.RAX, x86_64.XMM0)
+    } else if eff_sz == 4u8 {
+        x86_64.pshufd(inout em.cb, x86_64.XMM1, x86_64.XMM0, 0x4Eu8)
+        emit_sse2_vec_op(inout em.cb, op, 4u8, false, x86_64.XMM0, x86_64.XMM1)
+        x86_64.pshufd(inout em.cb, x86_64.XMM1, x86_64.XMM0, 0xB1u8)
+        emit_sse2_vec_op(inout em.cb, op, 4u8, false, x86_64.XMM0, x86_64.XMM1)
+        x86_64.movd_rx(inout em.cb, x86_64.RAX, x86_64.XMM0)
+    } else if eff_sz == 2u8 {
+        x86_64.movdqu_xx(inout em.cb, x86_64.XMM1, x86_64.XMM0)
+        x86_64.psrldq(inout em.cb, x86_64.XMM1, 8u8)
+        emit_sse2_vec_op(inout em.cb, op, 2u8, false, x86_64.XMM0, x86_64.XMM1)
+        x86_64.movdqu_xx(inout em.cb, x86_64.XMM1, x86_64.XMM0)
+        x86_64.psrldq(inout em.cb, x86_64.XMM1, 4u8)
+        emit_sse2_vec_op(inout em.cb, op, 2u8, false, x86_64.XMM0, x86_64.XMM1)
+        x86_64.movdqu_xx(inout em.cb, x86_64.XMM1, x86_64.XMM0)
+        x86_64.psrldq(inout em.cb, x86_64.XMM1, 2u8)
+        emit_sse2_vec_op(inout em.cb, op, 2u8, false, x86_64.XMM0, x86_64.XMM1)
+        x86_64.movd_rx(inout em.cb, x86_64.RAX, x86_64.XMM0)
+    } else {
+        x86_64.movdqu_xx(inout em.cb, x86_64.XMM1, x86_64.XMM0)
+        x86_64.psrldq(inout em.cb, x86_64.XMM1, 8u8)
+        emit_sse2_vec_op(inout em.cb, op, 1u8, false, x86_64.XMM0, x86_64.XMM1)
+        x86_64.movdqu_xx(inout em.cb, x86_64.XMM1, x86_64.XMM0)
+        x86_64.psrldq(inout em.cb, x86_64.XMM1, 4u8)
+        emit_sse2_vec_op(inout em.cb, op, 1u8, false, x86_64.XMM0, x86_64.XMM1)
+        x86_64.movdqu_xx(inout em.cb, x86_64.XMM1, x86_64.XMM0)
+        x86_64.psrldq(inout em.cb, x86_64.XMM1, 2u8)
+        emit_sse2_vec_op(inout em.cb, op, 1u8, false, x86_64.XMM0, x86_64.XMM1)
+        x86_64.movdqu_xx(inout em.cb, x86_64.XMM1, x86_64.XMM0)
+        x86_64.psrldq(inout em.cb, x86_64.XMM1, 1u8)
+        emit_sse2_vec_op(inout em.cb, op, 1u8, false, x86_64.XMM0, x86_64.XMM1)
+        x86_64.movd_rx(inout em.cb, x86_64.RAX, x86_64.XMM0)
+    }
+    x86_64.mov_rm64(inout em.cb, x86_64.RDX, x86_64.RBP, acc_val_slot)
+    if op == rvsdg_native.VEC_OP_ADD {
+        x86_64.add_rr64(inout em.cb, x86_64.RAX, x86_64.RDX)
+    } else if op == rvsdg_native.VEC_OP_XOR {
+        x86_64.xor_rr64(inout em.cb, x86_64.RAX, x86_64.RDX)
+    } else if op == rvsdg_native.VEC_OP_AND {
+        x86_64.and_rr64(inout em.cb, x86_64.RAX, x86_64.RDX)
+    } else if op == rvsdg_native.VEC_OP_OR {
+        x86_64.or_rr64(inout em.cb, x86_64.RAX, x86_64.RDX)
+    }
+    if !is_u8_to_u64 {
+        emit_normalize_int_rax(inout em, ts, elem_ty)
+    }
+    x86_64.mov_mr64(inout em.cb, x86_64.RBP, acc_val_slot, x86_64.RAX)
+}
+
+// Emits a CPUID-dispatched 256-bit AVX2 loop with 128-bit SSE2 fallback, preserving all
+// caller registers via stack save slots and emitting vzeroupper on AVX2 exit.
+fn emit_vectorized_loop_core(
+    inout em: NativeEmitter,
+    in ts: types.TypePool,
+    plan_kind: u8,
+    op: u8,
+    op2: u8,
+    elem_ty: u32,
+    elem_size: u8,
+    is_float: bool,
+    scalar_on_left: bool,
+    dst_ptr_slot: i32,
+    src1_ptr_slot: i32,
+    src2_ptr_slot: i32,
+    scalar_val_slot: i32,
+    rem_slot: i32,
+    done_cnt_slot: i32,
+    acc_val_slot: i32,
+) needs Alloc {
+    let is_reduce = (plan_kind == rvsdg_native.VEC_KIND_REDUCE) or (plan_kind == rvsdg_native.VEC_KIND_REDUCE_U8_U64)
+    let is_u8_u64 = plan_kind == rvsdg_native.VEC_KIND_REDUCE_U8_U64
+    let has_src2 = (plan_kind == rvsdg_native.VEC_KIND_MAP_BIN) or (plan_kind == rvsdg_native.VEC_KIND_MAP_AFFINE)
+    let has_scalar = (plan_kind == rvsdg_native.VEC_KIND_MAP_SCALAR) or (plan_kind == rvsdg_native.VEC_KIND_MAP_AFFINE)
+
+    // Save borrowed GP registers so all live outer locals remain untouched.
+    let sv_rsi = alloc_slot(inout em, 8u64, 8u64)
+    let sv_rdi = alloc_slot(inout em, 8u64, 8u64)
+    let sv_r8 = alloc_slot(inout em, 8u64, 8u64)
+    let sv_r9 = alloc_slot(inout em, 8u64, 8u64)
+    let sv_r10 = alloc_slot(inout em, 8u64, 8u64)
+    let sv_r11 = alloc_slot(inout em, 8u64, 8u64)
+    x86_64.mov_mr64(inout em.cb, x86_64.RBP, sv_rsi, x86_64.RSI)
+    x86_64.mov_mr64(inout em.cb, x86_64.RBP, sv_rdi, x86_64.RDI)
+    x86_64.mov_mr64(inout em.cb, x86_64.RBP, sv_r8, x86_64.R8)
+    x86_64.mov_mr64(inout em.cb, x86_64.RBP, sv_r9, x86_64.R9)
+    x86_64.mov_mr64(inout em.cb, x86_64.RBP, sv_r10, x86_64.R10)
+    x86_64.mov_mr64(inout em.cb, x86_64.RBP, sv_r11, x86_64.R11)
+
+    if !is_reduce {
+        x86_64.mov_rm64(inout em.cb, x86_64.RDI, x86_64.RBP, dst_ptr_slot)
+    }
+    x86_64.mov_rm64(inout em.cb, x86_64.RSI, x86_64.RBP, src1_ptr_slot)
+    if has_src2 {
+        x86_64.mov_rm64(inout em.cb, x86_64.R8, x86_64.RBP, src2_ptr_slot)
+    }
+    x86_64.mov_rm64(inout em.cb, x86_64.R9, x86_64.RBP, rem_slot)
+    x86_64.xor_rr32(inout em.cb, x86_64.R10, x86_64.R10) // done_cnt = 0
+
+    let sse2_entry = x86_64.new_label(inout em.cb)
+    let vec_done = x86_64.new_label(inout em.cb)
+
+    let avx_lanes: i32 = if elem_size == 1u8 { 32 } else if elem_size == 2u8 { 16 } else if elem_size == 4u8 { 8 } else { 4 }
+    let avx_shift: u8 = if elem_size == 1u8 { 5u8 } else if elem_size == 2u8 { 4u8 } else if elem_size == 4u8 { 3u8 } else { 2u8 }
+    let sse_lanes: i32 = avx_lanes / 2
+    let sse_shift: u8 = avx_shift - 1u8
+
+    // 1. Check the cached CPUID flag and branch to SSE2 when AVX2/FMA is unavailable.
+    x86_64.lea_rip_rw(inout em.cb, x86_64.R11, 0u32)
+    x86_64.cmp_m8_i8(inout em.cb, x86_64.R11, i32.trunc(rvsdg_native.BSS_CPU_AVX2_FMA_OFF), 0u8)
+    x86_64.jcc_label(inout em.cb, x86_64.CC_E, sse2_entry)
+    x86_64.cmp_ri64(inout em.cb, x86_64.R9, avx_lanes)
+    x86_64.jcc_label(inout em.cb, x86_64.CC_B, sse2_entry)
+
+    // 2. AVX2 256-bit main loop.
+    x86_64.mov_rr64(inout em.cb, x86_64.RCX, x86_64.R9)
+    x86_64.shr_ri64(inout em.cb, x86_64.RCX, avx_shift)
+    x86_64.mov_rr64(inout em.cb, x86_64.RDX, x86_64.RCX)
+    x86_64.shl_ri64(inout em.cb, x86_64.RDX, avx_shift)
+    x86_64.add_rr64(inout em.cb, x86_64.R10, x86_64.RDX)
+    x86_64.sub_rr64(inout em.cb, x86_64.R9, x86_64.RDX)
+
+    if has_scalar {
+        if is_float {
+            if elem_size == 4u8 {
+                x86_64.movss_xm(inout em.cb, x86_64.XMM3, x86_64.RBP, scalar_val_slot)
+                x86_64.vbroadcastss(inout em.cb, x86_64.YMM3, x86_64.XMM3)
+            } else {
+                x86_64.movsd_xm(inout em.cb, x86_64.XMM3, x86_64.RBP, scalar_val_slot)
+                x86_64.vbroadcastsd(inout em.cb, x86_64.YMM3, x86_64.XMM3)
+            }
+        } else if elem_size == 1u8 {
+            x86_64.mov_rm32(inout em.cb, x86_64.RAX, x86_64.RBP, scalar_val_slot)
+            x86_64.movd_xr(inout em.cb, x86_64.XMM3, x86_64.RAX)
+            x86_64.vpbroadcastb(inout em.cb, x86_64.YMM3, x86_64.XMM3)
+        } else if elem_size == 2u8 {
+            x86_64.mov_rm32(inout em.cb, x86_64.RAX, x86_64.RBP, scalar_val_slot)
+            x86_64.movd_xr(inout em.cb, x86_64.XMM3, x86_64.RAX)
+            x86_64.vpbroadcastw(inout em.cb, x86_64.YMM3, x86_64.XMM3)
+        } else if elem_size == 4u8 {
+            x86_64.mov_rm32(inout em.cb, x86_64.RAX, x86_64.RBP, scalar_val_slot)
+            x86_64.movd_xr(inout em.cb, x86_64.XMM3, x86_64.RAX)
+            x86_64.vpbroadcastd(inout em.cb, x86_64.YMM3, x86_64.XMM3)
+        } else {
+            x86_64.mov_rm64(inout em.cb, x86_64.RAX, x86_64.RBP, scalar_val_slot)
+            x86_64.movq_xr(inout em.cb, x86_64.XMM3, x86_64.RAX)
+            x86_64.vpbroadcastq(inout em.cb, x86_64.YMM3, x86_64.XMM3)
+        }
+    }
+    if is_reduce {
+        if (!is_u8_u64) and (op == rvsdg_native.VEC_OP_AND) {
+            x86_64.mov_ri64(inout em.cb, x86_64.RAX, 0xFFFFFFFFFFFFFFFFu64)
+            x86_64.movq_xr(inout em.cb, x86_64.XMM0, x86_64.RAX)
+            x86_64.vpbroadcastq(inout em.cb, x86_64.YMM0, x86_64.XMM0)
+        } else {
+            x86_64.vpxor(inout em.cb, x86_64.YMM0, x86_64.YMM0, x86_64.YMM0)
+        }
+        if is_u8_u64 {
+            x86_64.vpxor(inout em.cb, x86_64.YMM2, x86_64.YMM2, x86_64.YMM2)
+        }
+    }
+
+    let avx2_loop = x86_64.new_label(inout em.cb)
+    x86_64.align_code(inout em.cb, 16u32)
+    x86_64.bind_label(inout em.cb, avx2_loop)
+
+    if is_float and (elem_size == 4u8) {
+        x86_64.vmovups_ym(inout em.cb, x86_64.YMM1, x86_64.RSI, 0)
+    } else if is_float and (elem_size == 8u8) {
+        x86_64.vmovupd_ym(inout em.cb, x86_64.YMM1, x86_64.RSI, 0)
+    } else {
+        x86_64.vmovdqu_ym(inout em.cb, x86_64.YMM1, x86_64.RSI, 0)
+    }
+
+    if plan_kind == rvsdg_native.VEC_KIND_COPY {
+        if is_float and (elem_size == 4u8) {
+            x86_64.vmovups_my(inout em.cb, x86_64.RDI, 0, x86_64.YMM1)
+        } else if is_float and (elem_size == 8u8) {
+            x86_64.vmovupd_my(inout em.cb, x86_64.RDI, 0, x86_64.YMM1)
+        } else {
+            x86_64.vmovdqu_my(inout em.cb, x86_64.RDI, 0, x86_64.YMM1)
+        }
+    } else if plan_kind == rvsdg_native.VEC_KIND_MAP_BIN {
+        if is_float and (elem_size == 4u8) {
+            x86_64.vmovups_ym(inout em.cb, x86_64.YMM2, x86_64.R8, 0)
+        } else if is_float and (elem_size == 8u8) {
+            x86_64.vmovupd_ym(inout em.cb, x86_64.YMM2, x86_64.R8, 0)
+        } else {
+            x86_64.vmovdqu_ym(inout em.cb, x86_64.YMM2, x86_64.R8, 0)
+        }
+        emit_avx2_vec_op(inout em.cb, op, elem_size, is_float, x86_64.YMM1, x86_64.YMM1, x86_64.YMM2)
+        if is_float and (elem_size == 4u8) {
+            x86_64.vmovups_my(inout em.cb, x86_64.RDI, 0, x86_64.YMM1)
+        } else if is_float and (elem_size == 8u8) {
+            x86_64.vmovupd_my(inout em.cb, x86_64.RDI, 0, x86_64.YMM1)
+        } else {
+            x86_64.vmovdqu_my(inout em.cb, x86_64.RDI, 0, x86_64.YMM1)
+        }
+    } else if plan_kind == rvsdg_native.VEC_KIND_MAP_SCALAR {
+        if scalar_on_left {
+            emit_avx2_vec_op(inout em.cb, op, elem_size, is_float, x86_64.YMM1, x86_64.YMM3, x86_64.YMM1)
+        } else {
+            emit_avx2_vec_op(inout em.cb, op, elem_size, is_float, x86_64.YMM1, x86_64.YMM1, x86_64.YMM3)
+        }
+        if is_float and (elem_size == 4u8) {
+            x86_64.vmovups_my(inout em.cb, x86_64.RDI, 0, x86_64.YMM1)
+        } else if is_float and (elem_size == 8u8) {
+            x86_64.vmovupd_my(inout em.cb, x86_64.RDI, 0, x86_64.YMM1)
+        } else {
+            x86_64.vmovdqu_my(inout em.cb, x86_64.RDI, 0, x86_64.YMM1)
+        }
+    } else if plan_kind == rvsdg_native.VEC_KIND_MAP_AFFINE {
+        if is_float and (elem_size == 4u8) {
+            x86_64.vmovups_ym(inout em.cb, x86_64.YMM2, x86_64.R8, 0)
+        } else if is_float and (elem_size == 8u8) {
+            x86_64.vmovupd_ym(inout em.cb, x86_64.YMM2, x86_64.R8, 0)
+        } else {
+            x86_64.vmovdqu_ym(inout em.cb, x86_64.YMM2, x86_64.R8, 0)
+        }
+        // Keep mul + add separate for IEEE-754 bit-exact C11 parity on f32/f64.
+        emit_avx2_vec_op(inout em.cb, op, elem_size, is_float, x86_64.YMM1, x86_64.YMM1, x86_64.YMM3)
+        emit_avx2_vec_op(inout em.cb, op2, elem_size, is_float, x86_64.YMM1, x86_64.YMM1, x86_64.YMM2)
+        if is_float and (elem_size == 4u8) {
+            x86_64.vmovups_my(inout em.cb, x86_64.RDI, 0, x86_64.YMM1)
+        } else if is_float and (elem_size == 8u8) {
+            x86_64.vmovupd_my(inout em.cb, x86_64.RDI, 0, x86_64.YMM1)
+        } else {
+            x86_64.vmovdqu_my(inout em.cb, x86_64.RDI, 0, x86_64.YMM1)
+        }
+    } else if is_u8_u64 {
+        x86_64.vpsadbw(inout em.cb, x86_64.YMM1, x86_64.YMM1, x86_64.YMM2)
+        x86_64.vpaddq(inout em.cb, x86_64.YMM0, x86_64.YMM0, x86_64.YMM1)
+    } else if plan_kind == rvsdg_native.VEC_KIND_REDUCE {
+        emit_avx2_vec_op(inout em.cb, op, elem_size, false, x86_64.YMM0, x86_64.YMM0, x86_64.YMM1)
+    }
+
+    x86_64.add_ri64(inout em.cb, x86_64.RSI, 32)
+    if !is_reduce { x86_64.add_ri64(inout em.cb, x86_64.RDI, 32) }
+    if has_src2 { x86_64.add_ri64(inout em.cb, x86_64.R8, 32) }
+    x86_64.dec_r64(inout em.cb, x86_64.RCX)
+    x86_64.jcc_label(inout em.cb, x86_64.CC_NE, avx2_loop)
+
+    if is_reduce {
+        x86_64.vextracti128(inout em.cb, x86_64.XMM1, x86_64.YMM0, 1u8)
+        x86_64.vzeroupper(inout em.cb)
+        let r_sz: u8 = if is_u8_u64 { 8u8 } else { elem_size }
+        emit_sse2_vec_op(inout em.cb, op, r_sz, false, x86_64.XMM0, x86_64.XMM1)
+        emit_sse2_hreduce_into_slot(inout em, ts, op, elem_ty, elem_size, is_u8_u64, acc_val_slot)
+    } else {
+        x86_64.vzeroupper(inout em.cb)
+    }
+
+    // 3. 128-bit SSE2 fallback / tail-vector path (skip integer 32-bit multiply which requires SSE4.1 pmulld).
+    x86_64.bind_label(inout em.cb, sse2_entry)
+    let can_sse2 = is_float or (op != rvsdg_native.VEC_OP_MUL)
+    if can_sse2 {
+        x86_64.cmp_ri64(inout em.cb, x86_64.R9, sse_lanes)
+        x86_64.jcc_label(inout em.cb, x86_64.CC_B, vec_done)
+
+        x86_64.mov_rr64(inout em.cb, x86_64.RCX, x86_64.R9)
+        x86_64.shr_ri64(inout em.cb, x86_64.RCX, sse_shift)
+        x86_64.mov_rr64(inout em.cb, x86_64.RDX, x86_64.RCX)
+        x86_64.shl_ri64(inout em.cb, x86_64.RDX, sse_shift)
+        x86_64.add_rr64(inout em.cb, x86_64.R10, x86_64.RDX)
+        x86_64.sub_rr64(inout em.cb, x86_64.R9, x86_64.RDX)
+
+        if has_scalar {
+            if is_float {
+                if elem_size == 4u8 {
+                    x86_64.movss_xm(inout em.cb, x86_64.XMM3, x86_64.RBP, scalar_val_slot)
+                    x86_64.shufps(inout em.cb, x86_64.XMM3, x86_64.XMM3, 0u8)
+                } else {
+                    x86_64.movsd_xm(inout em.cb, x86_64.XMM3, x86_64.RBP, scalar_val_slot)
+                    x86_64.unpcklpd(inout em.cb, x86_64.XMM3, x86_64.XMM3)
+                }
+            } else if elem_size == 1u8 {
+                x86_64.mov_rm32(inout em.cb, x86_64.RAX, x86_64.RBP, scalar_val_slot)
+                x86_64.movd_xr(inout em.cb, x86_64.XMM3, x86_64.RAX)
+                x86_64.punpcklbw(inout em.cb, x86_64.XMM3, x86_64.XMM3)
+                x86_64.punpcklwd(inout em.cb, x86_64.XMM3, x86_64.XMM3)
+                x86_64.pshufd(inout em.cb, x86_64.XMM3, x86_64.XMM3, 0u8)
+            } else if elem_size == 2u8 {
+                x86_64.mov_rm32(inout em.cb, x86_64.RAX, x86_64.RBP, scalar_val_slot)
+                x86_64.movd_xr(inout em.cb, x86_64.XMM3, x86_64.RAX)
+                x86_64.punpcklwd(inout em.cb, x86_64.XMM3, x86_64.XMM3)
+                x86_64.pshufd(inout em.cb, x86_64.XMM3, x86_64.XMM3, 0u8)
+            } else if elem_size == 4u8 {
+                x86_64.mov_rm32(inout em.cb, x86_64.RAX, x86_64.RBP, scalar_val_slot)
+                x86_64.movd_xr(inout em.cb, x86_64.XMM3, x86_64.RAX)
+                x86_64.pshufd(inout em.cb, x86_64.XMM3, x86_64.XMM3, 0u8)
+            } else {
+                x86_64.mov_rm64(inout em.cb, x86_64.RAX, x86_64.RBP, scalar_val_slot)
+                x86_64.movq_xr(inout em.cb, x86_64.XMM3, x86_64.RAX)
+                x86_64.punpcklqdq(inout em.cb, x86_64.XMM3, x86_64.XMM3)
+            }
+        }
+        if is_reduce {
+            if (!is_u8_u64) and (op == rvsdg_native.VEC_OP_AND) {
+                x86_64.mov_ri64(inout em.cb, x86_64.RAX, 0xFFFFFFFFFFFFFFFFu64)
+                x86_64.movq_xr(inout em.cb, x86_64.XMM0, x86_64.RAX)
+                x86_64.punpcklqdq(inout em.cb, x86_64.XMM0, x86_64.XMM0)
+            } else {
+                x86_64.pxor(inout em.cb, x86_64.XMM0, x86_64.XMM0)
+            }
+            if is_u8_u64 {
+                x86_64.pxor(inout em.cb, x86_64.XMM2, x86_64.XMM2)
+            }
+        }
+
+        let sse2_loop = x86_64.new_label(inout em.cb)
+        x86_64.align_code(inout em.cb, 16u32)
+        x86_64.bind_label(inout em.cb, sse2_loop)
+
+        if is_float and (elem_size == 4u8) {
+            x86_64.movups_xm(inout em.cb, x86_64.XMM1, x86_64.RSI, 0)
+        } else if is_float and (elem_size == 8u8) {
+            x86_64.movupd_xm(inout em.cb, x86_64.XMM1, x86_64.RSI, 0)
+        } else {
+            x86_64.movdqu_xm(inout em.cb, x86_64.XMM1, x86_64.RSI, 0)
+        }
+
+        if plan_kind == rvsdg_native.VEC_KIND_COPY {
+            if is_float and (elem_size == 4u8) { x86_64.movups_mx(inout em.cb, x86_64.RDI, 0, x86_64.XMM1) }
+            else if is_float and (elem_size == 8u8) { x86_64.movupd_mx(inout em.cb, x86_64.RDI, 0, x86_64.XMM1) }
+            else { x86_64.movdqu_mx(inout em.cb, x86_64.RDI, 0, x86_64.XMM1) }
+        } else if plan_kind == rvsdg_native.VEC_KIND_MAP_BIN {
+            if is_float and (elem_size == 4u8) { x86_64.movups_xm(inout em.cb, x86_64.XMM2, x86_64.R8, 0) }
+            else if is_float and (elem_size == 8u8) { x86_64.movupd_xm(inout em.cb, x86_64.XMM2, x86_64.R8, 0) }
+            else { x86_64.movdqu_xm(inout em.cb, x86_64.XMM2, x86_64.R8, 0) }
+            emit_sse2_vec_op(inout em.cb, op, elem_size, is_float, x86_64.XMM1, x86_64.XMM2)
+            if is_float and (elem_size == 4u8) { x86_64.movups_mx(inout em.cb, x86_64.RDI, 0, x86_64.XMM1) }
+            else if is_float and (elem_size == 8u8) { x86_64.movupd_mx(inout em.cb, x86_64.RDI, 0, x86_64.XMM1) }
+            else { x86_64.movdqu_mx(inout em.cb, x86_64.RDI, 0, x86_64.XMM1) }
+        } else if plan_kind == rvsdg_native.VEC_KIND_MAP_SCALAR {
+            if scalar_on_left {
+                x86_64.movdqu_xx(inout em.cb, x86_64.XMM2, x86_64.XMM3)
+                emit_sse2_vec_op(inout em.cb, op, elem_size, is_float, x86_64.XMM2, x86_64.XMM1)
+                if is_float and (elem_size == 4u8) { x86_64.movups_mx(inout em.cb, x86_64.RDI, 0, x86_64.XMM2) }
+                else if is_float and (elem_size == 8u8) { x86_64.movupd_mx(inout em.cb, x86_64.RDI, 0, x86_64.XMM2) }
+                else { x86_64.movdqu_mx(inout em.cb, x86_64.RDI, 0, x86_64.XMM2) }
+            } else {
+                emit_sse2_vec_op(inout em.cb, op, elem_size, is_float, x86_64.XMM1, x86_64.XMM3)
+                if is_float and (elem_size == 4u8) { x86_64.movups_mx(inout em.cb, x86_64.RDI, 0, x86_64.XMM1) }
+                else if is_float and (elem_size == 8u8) { x86_64.movupd_mx(inout em.cb, x86_64.RDI, 0, x86_64.XMM1) }
+                else { x86_64.movdqu_mx(inout em.cb, x86_64.RDI, 0, x86_64.XMM1) }
+            }
+        } else if plan_kind == rvsdg_native.VEC_KIND_MAP_AFFINE {
+            if is_float and (elem_size == 4u8) { x86_64.movups_xm(inout em.cb, x86_64.XMM2, x86_64.R8, 0) }
+            else { x86_64.movupd_xm(inout em.cb, x86_64.XMM2, x86_64.R8, 0) }
+            emit_sse2_vec_op(inout em.cb, op, elem_size, true, x86_64.XMM1, x86_64.XMM3)
+            emit_sse2_vec_op(inout em.cb, op2, elem_size, true, x86_64.XMM1, x86_64.XMM2)
+            if elem_size == 4u8 { x86_64.movups_mx(inout em.cb, x86_64.RDI, 0, x86_64.XMM1) }
+            else { x86_64.movupd_mx(inout em.cb, x86_64.RDI, 0, x86_64.XMM1) }
+        } else if is_u8_u64 {
+            x86_64.psadbw(inout em.cb, x86_64.XMM1, x86_64.XMM2)
+            x86_64.paddq(inout em.cb, x86_64.XMM0, x86_64.XMM1)
+        } else if plan_kind == rvsdg_native.VEC_KIND_REDUCE {
+            emit_sse2_vec_op(inout em.cb, op, elem_size, false, x86_64.XMM0, x86_64.XMM1)
+        }
+
+        x86_64.add_ri64(inout em.cb, x86_64.RSI, 16)
+        if !is_reduce { x86_64.add_ri64(inout em.cb, x86_64.RDI, 16) }
+        if has_src2 { x86_64.add_ri64(inout em.cb, x86_64.R8, 16) }
+        x86_64.dec_r64(inout em.cb, x86_64.RCX)
+        x86_64.jcc_label(inout em.cb, x86_64.CC_NE, sse2_loop)
+
+        if is_reduce {
+            emit_sse2_hreduce_into_slot(inout em, ts, op, elem_ty, elem_size, is_u8_u64, acc_val_slot)
+        }
+    }
+
+    x86_64.bind_label(inout em.cb, vec_done)
+    x86_64.mov_mr64(inout em.cb, x86_64.RBP, rem_slot, x86_64.R9)
+    x86_64.mov_mr64(inout em.cb, x86_64.RBP, done_cnt_slot, x86_64.R10)
+
+    // Restore all borrowed GP registers.
+    x86_64.mov_rm64(inout em.cb, x86_64.RSI, x86_64.RBP, sv_rsi)
+    x86_64.mov_rm64(inout em.cb, x86_64.RDI, x86_64.RBP, sv_rdi)
+    x86_64.mov_rm64(inout em.cb, x86_64.R8, x86_64.RBP, sv_r8)
+    x86_64.mov_rm64(inout em.cb, x86_64.R9, x86_64.RBP, sv_r9)
+    x86_64.mov_rm64(inout em.cb, x86_64.R10, x86_64.RBP, sv_r10)
+    x86_64.mov_rm64(inout em.cb, x86_64.R11, x86_64.RBP, sv_r11)
+}
+
+// Emits bounds checks, alias checks, and the AVX2/SSE2 loop for a counted `for` loop.
+// Advances `ind_reg` by the vectorized count and falls through to `scalar_lbl` for any remainder.
+fn emit_vectorized_for_fastpath(
+    inout em: NativeEmitter,
+    in pool: ast.AstPool,
+    in sr: sema.SemaResult,
+    in rm: rvsdg.RvsdgModule,
+    in strings: intern.StringInterner,
+    plan: rvsdg_native.VecLoopPlan,
+    ind_reg: u8,
+    end_mode: u8,
+    end_imm: i32,
+    end_reg: u8,
+    end_slot: i32,
+    is_signed_ind: bool,
+    scalar_lbl: u32,
+    inout diags: diag.DiagBag,
+) -> bool needs Alloc {
+    let is_reduce = (plan.kind == rvsdg_native.VEC_KIND_REDUCE) or (plan.kind == rvsdg_native.VEC_KIND_REDUCE_U8_U64)
+    let is_u8_u64 = plan.kind == rvsdg_native.VEC_KIND_REDUCE_U8_U64
+    let has_src2 = (plan.kind == rvsdg_native.VEC_KIND_MAP_BIN) or (plan.kind == rvsdg_native.VEC_KIND_MAP_AFFINE)
+    let has_scalar = (plan.kind == rvsdg_native.VEC_KIND_MAP_SCALAR) or (plan.kind == rvsdg_native.VEC_KIND_MAP_AFFINE)
+    let shift_esz: u8 = if plan.elem_size == 1u8 { 0u8 } else if plan.elem_size == 2u8 { 1u8 } else if plan.elem_size == 4u8 { 2u8 } else { 3u8 }
+
+    // Reject negative signed starts on the vectorized fast path so OOB trapping stays exact.
+    if is_signed_ind {
+        x86_64.test_rr64(inout em.cb, ind_reg, ind_reg)
+        x86_64.jcc_label(inout em.cb, x86_64.CC_S, scalar_lbl)
+    }
+
+    // Load end into RAX, compute rem = end - start, and guard minimum vector width.
+    let end_val_slot = alloc_slot(inout em, 8u64, 8u64)
+    let rem_slot = alloc_slot(inout em, 8u64, 8u64)
+    let done_cnt_slot = alloc_slot(inout em, 8u64, 8u64)
+    let bytes_slot = alloc_slot(inout em, 8u64, 8u64)
+    if end_mode == 1u8 {
+        x86_64.mov_ri64(inout em.cb, x86_64.RAX, u64.from(bitcast.[u32](end_imm)))
+        if end_imm < 0 {
+            x86_64.movsx_r64_r32(inout em.cb, x86_64.RAX, x86_64.RAX)
+        }
+    } else if end_mode == 2u8 {
+        x86_64.mov_rr64(inout em.cb, x86_64.RAX, end_reg)
+    } else {
+        x86_64.mov_rm64(inout em.cb, x86_64.RAX, x86_64.RBP, end_slot)
+    }
+    if is_signed_ind {
+        x86_64.test_rr64(inout em.cb, x86_64.RAX, x86_64.RAX)
+        x86_64.jcc_label(inout em.cb, x86_64.CC_S, scalar_lbl)
+    }
+    x86_64.mov_mr64(inout em.cb, x86_64.RBP, end_val_slot, x86_64.RAX)
+    x86_64.sub_rr64(inout em.cb, x86_64.RAX, ind_reg)
+    let min_lanes: i32 = if (!plan.is_float) and (plan.op == rvsdg_native.VEC_OP_MUL) {
+        8
+    } else if plan.elem_size == 1u8 {
+        16
+    } else if plan.elem_size == 2u8 {
+        8
+    } else if plan.elem_size == 4u8 {
+        4
+    } else {
+        2
+    }
+    x86_64.cmp_ri64(inout em.cb, x86_64.RAX, min_lanes)
+    x86_64.jcc_label(inout em.cb, x86_64.CC_B, scalar_lbl)
+    x86_64.mov_mr64(inout em.cb, x86_64.RBP, rem_slot, x86_64.RAX)
+    if shift_esz != 0u8 {
+        x86_64.shl_ri64(inout em.cb, x86_64.RAX, shift_esz)
+    }
+    x86_64.mov_mr64(inout em.cb, x86_64.RBP, bytes_slot, x86_64.RAX)
+
+    // Load slice/array/Vec pointers and lengths, and verify runtime bounds for [start + off .. end + off).
+    var dst_ptr_slot: i32 = 0
+    var dst_len_slot: i32 = 0
+    if !is_reduce {
+        dst_ptr_slot = alloc_slot(inout em, 8u64, 8u64)
+        dst_len_slot = alloc_slot(inout em, 8u64, 8u64)
+        emit_slice_local_ptr_len(inout em, sr, plan.dst_lid, dst_ptr_slot, dst_len_slot)
+        x86_64.mov_rm64(inout em.cb, x86_64.RAX, x86_64.RBP, end_val_slot)
+        if plan.dst_off != 0u64 {
+            x86_64.mov_rr64(inout em.cb, x86_64.RCX, x86_64.RAX)
+            x86_64.add_ri64(inout em.cb, x86_64.RCX, i32.trunc(plan.dst_off))
+            x86_64.cmp_rr64(inout em.cb, x86_64.RCX, x86_64.RAX)
+            x86_64.jcc_label(inout em.cb, x86_64.CC_B, scalar_lbl)
+            x86_64.mov_rr64(inout em.cb, x86_64.RAX, x86_64.RCX)
+        }
+        x86_64.cmp_rm64(inout em.cb, x86_64.RAX, x86_64.RBP, dst_len_slot)
+        x86_64.jcc_label(inout em.cb, x86_64.CC_A, scalar_lbl)
+        // Advance dst_ptr by (ind_reg + dst_off) * elem_size.
+        x86_64.mov_rm64(inout em.cb, x86_64.RCX, x86_64.RBP, dst_ptr_slot)
+        x86_64.lea_rm64_sib(inout em.cb, x86_64.RCX, x86_64.RCX, ind_reg, plan.elem_size, i32.trunc(plan.dst_off *% u64.from(plan.elem_size)))
+        x86_64.mov_mr64(inout em.cb, x86_64.RBP, dst_ptr_slot, x86_64.RCX)
+    }
+
+    let src1_ptr_slot = alloc_slot(inout em, 8u64, 8u64)
+    let src1_len_slot = alloc_slot(inout em, 8u64, 8u64)
+    emit_slice_local_ptr_len(inout em, sr, plan.src1_lid, src1_ptr_slot, src1_len_slot)
+    x86_64.mov_rm64(inout em.cb, x86_64.RAX, x86_64.RBP, end_val_slot)
+    if plan.src1_off != 0u64 {
+        x86_64.mov_rr64(inout em.cb, x86_64.RCX, x86_64.RAX)
+        x86_64.add_ri64(inout em.cb, x86_64.RCX, i32.trunc(plan.src1_off))
+        x86_64.cmp_rr64(inout em.cb, x86_64.RCX, x86_64.RAX)
+        x86_64.jcc_label(inout em.cb, x86_64.CC_B, scalar_lbl)
+        x86_64.mov_rr64(inout em.cb, x86_64.RAX, x86_64.RCX)
+    }
+    x86_64.cmp_rm64(inout em.cb, x86_64.RAX, x86_64.RBP, src1_len_slot)
+    x86_64.jcc_label(inout em.cb, x86_64.CC_A, scalar_lbl)
+    x86_64.mov_rm64(inout em.cb, x86_64.RCX, x86_64.RBP, src1_ptr_slot)
+    x86_64.lea_rm64_sib(inout em.cb, x86_64.RCX, x86_64.RCX, ind_reg, plan.elem_size, i32.trunc(plan.src1_off *% u64.from(plan.elem_size)))
+    x86_64.mov_mr64(inout em.cb, x86_64.RBP, src1_ptr_slot, x86_64.RCX)
+
+    var src2_ptr_slot: i32 = 0
+    if has_src2 {
+        src2_ptr_slot = alloc_slot(inout em, 8u64, 8u64)
+        let src2_len_slot = alloc_slot(inout em, 8u64, 8u64)
+        emit_slice_local_ptr_len(inout em, sr, plan.src2_lid, src2_ptr_slot, src2_len_slot)
+        x86_64.mov_rm64(inout em.cb, x86_64.RAX, x86_64.RBP, end_val_slot)
+        if plan.src2_off != 0u64 {
+            x86_64.mov_rr64(inout em.cb, x86_64.RCX, x86_64.RAX)
+            x86_64.add_ri64(inout em.cb, x86_64.RCX, i32.trunc(plan.src2_off))
+            x86_64.cmp_rr64(inout em.cb, x86_64.RCX, x86_64.RAX)
+            x86_64.jcc_label(inout em.cb, x86_64.CC_B, scalar_lbl)
+            x86_64.mov_rr64(inout em.cb, x86_64.RAX, x86_64.RCX)
+        }
+        x86_64.cmp_rm64(inout em.cb, x86_64.RAX, x86_64.RBP, src2_len_slot)
+        x86_64.jcc_label(inout em.cb, x86_64.CC_A, scalar_lbl)
+        x86_64.mov_rm64(inout em.cb, x86_64.RCX, x86_64.RBP, src2_ptr_slot)
+        x86_64.lea_rm64_sib(inout em.cb, x86_64.RCX, x86_64.RCX, ind_reg, plan.elem_size, i32.trunc(plan.src2_off *% u64.from(plan.elem_size)))
+        x86_64.mov_mr64(inout em.cb, x86_64.RBP, src2_ptr_slot, x86_64.RCX)
+    }
+
+    // Verify dst and src ranges do not overlap, or share the exact same base when offsets match.
+    if !is_reduce {
+        if (plan.dst_lid != plan.src1_lid) or (plan.dst_off != plan.src1_off) {
+            let a1_ok = x86_64.new_label(inout em.cb)
+            x86_64.mov_rm64(inout em.cb, x86_64.RAX, x86_64.RBP, dst_ptr_slot)
+            x86_64.mov_rm64(inout em.cb, x86_64.RCX, x86_64.RBP, src1_ptr_slot)
+            if plan.dst_off == plan.src1_off {
+                x86_64.cmp_rr64(inout em.cb, x86_64.RAX, x86_64.RCX)
+                x86_64.jcc_label(inout em.cb, x86_64.CC_E, a1_ok)
+            }
+            x86_64.mov_rr64(inout em.cb, x86_64.RDX, x86_64.RAX)
+            x86_64.add_rm64(inout em.cb, x86_64.RDX, x86_64.RBP, bytes_slot)
+            x86_64.cmp_rr64(inout em.cb, x86_64.RDX, x86_64.RCX)
+            x86_64.jcc_label(inout em.cb, x86_64.CC_BE, a1_ok)
+            x86_64.mov_rr64(inout em.cb, x86_64.RDX, x86_64.RCX)
+            x86_64.add_rm64(inout em.cb, x86_64.RDX, x86_64.RBP, bytes_slot)
+            x86_64.cmp_rr64(inout em.cb, x86_64.RDX, x86_64.RAX)
+            x86_64.jcc_label(inout em.cb, x86_64.CC_BE, a1_ok)
+            x86_64.jmp_label(inout em.cb, scalar_lbl)
+            x86_64.bind_label(inout em.cb, a1_ok)
+        }
+        if has_src2 and ((plan.dst_lid != plan.src2_lid) or (plan.dst_off != plan.src2_off)) {
+            let a2_ok = x86_64.new_label(inout em.cb)
+            x86_64.mov_rm64(inout em.cb, x86_64.RAX, x86_64.RBP, dst_ptr_slot)
+            x86_64.mov_rm64(inout em.cb, x86_64.RCX, x86_64.RBP, src2_ptr_slot)
+            if plan.dst_off == plan.src2_off {
+                x86_64.cmp_rr64(inout em.cb, x86_64.RAX, x86_64.RCX)
+                x86_64.jcc_label(inout em.cb, x86_64.CC_E, a2_ok)
+            }
+            x86_64.mov_rr64(inout em.cb, x86_64.RDX, x86_64.RAX)
+            x86_64.add_rm64(inout em.cb, x86_64.RDX, x86_64.RBP, bytes_slot)
+            x86_64.cmp_rr64(inout em.cb, x86_64.RDX, x86_64.RCX)
+            x86_64.jcc_label(inout em.cb, x86_64.CC_BE, a2_ok)
+            x86_64.mov_rr64(inout em.cb, x86_64.RDX, x86_64.RCX)
+            x86_64.add_rm64(inout em.cb, x86_64.RDX, x86_64.RBP, bytes_slot)
+            x86_64.cmp_rr64(inout em.cb, x86_64.RDX, x86_64.RAX)
+            x86_64.jcc_label(inout em.cb, x86_64.CC_BE, a2_ok)
+            x86_64.jmp_label(inout em.cb, scalar_lbl)
+            x86_64.bind_label(inout em.cb, a2_ok)
+        }
+    }
+
+    // Evaluate loop-invariant scalar operand if present.
+    var scalar_val_slot: i32 = 0
+    if has_scalar {
+        scalar_val_slot = alloc_slot(inout em, 8u64, 8u64)
+        if !emit_expr(inout em, pool, sr, rm, strings, plan.scalar_node, inout diags) { return false }
+        if plan.is_float {
+            if plan.elem_size == 4u8 {
+                x86_64.movss_mx(inout em.cb, x86_64.RBP, scalar_val_slot, x86_64.XMM0)
+            } else {
+                x86_64.movsd_mx(inout em.cb, x86_64.RBP, scalar_val_slot, x86_64.XMM0)
+            }
+        } else {
+            x86_64.mov_mr64(inout em.cb, x86_64.RBP, scalar_val_slot, x86_64.RAX)
+        }
+    }
+
+    // Load initial accumulator value into acc_val_slot for reductions.
+    var acc_val_slot: i32 = 0
+    var acc_ty = plan.elem_ty
+    if is_reduce {
+        acc_val_slot = alloc_slot(inout em, 8u64, 8u64)
+        acc_ty = unwrap_distinct(sr.types, sr.locals[usize.from(plan.acc_lid)].ty)
+        let acc_reg = em.local_reg[usize.from(plan.acc_lid)]
+        if acc_reg != REG_NONE {
+            x86_64.mov_mr64(inout em.cb, x86_64.RBP, acc_val_slot, acc_reg)
+        } else {
+            let aslot = ensure_local_slot(inout em, sr, plan.acc_lid)
+            emit_load_scalar_gp(inout em, sr.types, acc_ty, x86_64.RAX, x86_64.RBP, aslot)
+            x86_64.mov_mr64(inout em.cb, x86_64.RBP, acc_val_slot, x86_64.RAX)
+        }
+    }
+
+    emit_vectorized_loop_core(
+        inout em, sr.types, plan.kind, plan.op, plan.op2, plan.elem_ty, plan.elem_size,
+        plan.is_float, plan.scalar_on_left, dst_ptr_slot, src1_ptr_slot, src2_ptr_slot,
+        scalar_val_slot, rem_slot, done_cnt_slot, acc_val_slot,
+    )
+
+    // Advance induction variable by done_cnt and write back reduction accumulator.
+    x86_64.add_rm64(inout em.cb, ind_reg, x86_64.RBP, done_cnt_slot)
+    if is_reduce {
+        let acc_reg = em.local_reg[usize.from(plan.acc_lid)]
+        if acc_reg != REG_NONE {
+            x86_64.mov_rm64(inout em.cb, acc_reg, x86_64.RBP, acc_val_slot)
+        } else {
+            let aslot = ensure_local_slot(inout em, sr, plan.acc_lid)
+            x86_64.mov_rm64(inout em.cb, x86_64.RAX, x86_64.RBP, acc_val_slot)
+            emit_store_scalar_gp(inout em, sr.types, acc_ty, x86_64.RBP, aslot, x86_64.RAX)
+        }
+        gvn_invalidate_local_and_reg(inout em, plan.acc_lid)
+    } else {
+        rvsdg_native.gvn_bump_mem_epoch(inout em.gvn)
+    }
+    true
 }
 
 // ============================================================================
@@ -14258,9 +15802,10 @@ fn emit_for_stmt(
 
         // Keep register-allocated induction variables directly in their GP registers.
         var ind_reg: u8 = REG_NONE
+        var ind_lid_for: u32 = 0u32
         if (pat != ast.INVALID_NODE) and (node_tk(sr, pat) == sema.TGT_LOCAL) {
-            let lid = node_tgt(sr, pat)
-            ind_reg = em.local_reg[usize.from(lid)]
+            ind_lid_for = node_tgt(sr, pat)
+            ind_reg = em.local_reg[usize.from(ind_lid_for)]
         }
         if ind_reg != REG_NONE {
             if !emit_expr(inout em, pool, sr, rm, strings, start_expr, inout diags) {
@@ -14268,6 +15813,7 @@ fn emit_for_stmt(
                 return false
             }
             x86_64.mov_rr64(inout em.cb, ind_reg, x86_64.RAX)
+            gvn_invalidate_local_and_reg(inout em, ind_lid_for)
 
             var end_mode: u8 = 0u8 // 0=slot, 1=imm32, 2=reg
             var end_imm: i32 = 0
@@ -14305,9 +15851,16 @@ fn emit_for_stmt(
                 x86_64.mov_mr64(inout em.cb, x86_64.RBP, end_slot, x86_64.RAX)
             }
 
+            let gvn_for_saved = rvsdg_native.gvn_mark(em.gvn)
+            gvn_invalidate_local_and_reg(inout em, ind_lid_for)
+            gvn_invalidate_mutated_in_block(inout em, pool, sr, body)
+            if rvsdg_native.block_may_write_mem_or_call(pool, sr, body) {
+                gvn_invalidate_mem_and_caller_regs(inout em)
+            }
+
             let head_lbl = x86_64.new_label(inout em.cb)
             if !inclusive {
-                // Guard the rotated loop once before entry and use one conditional back-edge at the latch.
+                // Guard the rotated loop once before entry.
                 if end_mode == 1u8 {
                     x86_64.cmp_ri64(inout em.cb, ind_reg, end_imm)
                 } else if end_mode == 2u8 {
@@ -14317,8 +15870,279 @@ fn emit_for_stmt(
                     x86_64.cmp_rr64(inout em.cb, ind_reg, x86_64.RCX)
                 }
                 x86_64.jcc_label(inout em.cb, exit_cc, brk_lbl)
-                x86_64.align_code(inout em.cb, 16u32)
-                x86_64.bind_label(inout em.cb, head_lbl)
+
+                // 1. Auto-vectorization dispatch (AVX2 256-bit / SSE2 128-bit + scalar remainder).
+                let vec_plan = if (em.inline_depth == 0u32) and (ind_lid_for != 0u32) and (!is_inout) {
+                    rvsdg_native.analyze_for_vectorization(
+                        pool, sr, strings, body, ind_lid_for, em.local_captured, em.local_is_ptr,
+                    )
+                } else {
+                    rvsdg_native.empty_vec_loop_plan()
+                }
+                if vec_plan.kind != rvsdg_native.VEC_KIND_NONE {
+                    let scalar_tail_lbl = x86_64.new_label(inout em.cb)
+                    if !emit_vectorized_for_fastpath(
+                        inout em, pool, sr, rm, strings, vec_plan, ind_reg,
+                        end_mode, end_imm, end_reg, end_slot, is_signed, scalar_tail_lbl, inout diags,
+                    ) {
+                        rvsdg_native.gvn_restore(inout em.gvn, gvn_for_saved)
+                        if pushed_bound { let _ = Vec.pop(inout em.active_bounds) }
+                        return false
+                    }
+                    x86_64.bind_label(inout em.cb, scalar_tail_lbl)
+                    // Exit if vectorized path processed every element.
+                    if end_mode == 1u8 {
+                        x86_64.cmp_ri64(inout em.cb, ind_reg, end_imm)
+                    } else if end_mode == 2u8 {
+                        x86_64.cmp_rr64(inout em.cb, ind_reg, end_reg)
+                    } else {
+                        x86_64.mov_rm64(inout em.cb, x86_64.RCX, x86_64.RBP, end_slot)
+                        x86_64.cmp_rr64(inout em.cb, ind_reg, x86_64.RCX)
+                    }
+                    x86_64.jcc_label(inout em.cb, exit_cc, brk_lbl)
+                    x86_64.align_code(inout em.cb, 16u32)
+                    x86_64.bind_label(inout em.cb, head_lbl)
+                } else {
+                    // 2. Hoist running pointers for non-SIB or non-SROA indexed bases.
+                    let iv_base_len = Vec.len(em.active_iv_ptrs)
+                    let uf = if (em.inline_depth == 0u32) and (ind_lid_for != 0u32) and (!is_inout) {
+                        rvsdg_native.analyze_loop_unroll_factor(pool, sr, body)
+                    } else {
+                        rvsdg_native.UNROLL_NONE
+                    }
+                    var iv_borrowed_regs = Vec.[u8].new()
+                    if (em.inline_depth == 0u32) and (ind_lid_for != 0u32) and (!is_inout) {
+                        let iv_cands = rvsdg_native.collect_iv_slice_candidates(
+                            pool, sr, strings, body, ind_lid_for,
+                            em.sroa_kind, em.sroa_vbase, em.local_reg, em.local_captured,
+                        )
+                        let can_borrow_reg = (uf >= 2u8) and (!rvsdg_native.block_may_write_mem_or_call(pool, sr, body))
+                        for ci in 0usize..Vec.len(iv_cands) {
+                            let c = iv_cands[ci]
+                            let ps = alloc_slot(inout em, 8u64, 8u64)
+                            let ls = alloc_slot(inout em, 8u64, 8u64)
+                            emit_slice_local_ptr_len(inout em, sr, c.slice_lid, ps, ls)
+                            // Initialize running pointer to base_ptr + ind_reg * elem_size.
+                            x86_64.mov_rm64(inout em.cb, x86_64.RCX, x86_64.RBP, ps)
+                            rvsdg_native.emit_scaled_index_lea(inout em.cb, x86_64.RAX, x86_64.RCX, ind_reg, c.elem_size, 0)
+                            var chosen_reg = REG_NONE
+                            if can_borrow_reg and (c.elem_size <= 32u64) {
+                                let un_n = Vec.len(em.cur_unused_caller_gp)
+                                for ui_r in 0usize..un_n {
+                                    let cr = em.cur_unused_caller_gp[ui_r]
+                                    if (cr == x86_64.R10) or (cr == x86_64.R8) or (cr == x86_64.R9) {
+                                        chosen_reg = cr
+                                        let last_u = un_n - 1usize
+                                        em.cur_unused_caller_gp[ui_r] = em.cur_unused_caller_gp[last_u]
+                                        let _ = Vec.pop(inout em.cur_unused_caller_gp)
+                                        Vec.push(inout iv_borrowed_regs, cr)
+                                        break
+                                    }
+                                }
+                            }
+                            if chosen_reg != REG_NONE {
+                                x86_64.mov_rr64(inout em.cb, chosen_reg, x86_64.RAX)
+                            } else {
+                                x86_64.mov_mr64(inout em.cb, x86_64.RBP, ps, x86_64.RAX)
+                            }
+                            Vec.push(
+                                inout em.active_iv_ptrs,
+                                ActiveIvPtr.{
+                                    slice_lid: c.slice_lid,
+                                    ind_lid: ind_lid_for,
+                                    elem_size: c.elem_size,
+                                    ptr_reg: chosen_reg,
+                                    ptr_slot: ps,
+                                    step_off: 0u64,
+                                },
+                            )
+                        }
+                    }
+
+                    // 3. 4x / 2x counted loop unrolling with overflow-safe trip count and scalar tail.
+                    if uf >= 2u8 {
+                        let tail_check_lbl = x86_64.new_label(inout em.cb)
+                        let unroll_head = x86_64.new_label(inout em.cb)
+                        if end_mode == 1u8 {
+                            x86_64.mov_ri64(inout em.cb, x86_64.RAX, u64.from(bitcast.[u32](end_imm)))
+                            if end_imm < 0 { x86_64.movsx_r64_r32(inout em.cb, x86_64.RAX, x86_64.RAX) }
+                        } else if end_mode == 2u8 {
+                            x86_64.mov_rr64(inout em.cb, x86_64.RAX, end_reg)
+                        } else {
+                            x86_64.mov_rm64(inout em.cb, x86_64.RAX, x86_64.RBP, end_slot)
+                        }
+                        x86_64.sub_rr64(inout em.cb, x86_64.RAX, ind_reg)
+                        let sh_u: u8 = if uf == rvsdg_native.UNROLL_4X { 2u8 } else { 1u8 }
+                        x86_64.shr_ri64(inout em.cb, x86_64.RAX, sh_u)
+                        x86_64.test_rr64(inout em.cb, x86_64.RAX, x86_64.RAX)
+                        x86_64.jcc_label(inout em.cb, x86_64.CC_E, tail_check_lbl)
+                        var ucnt_reg = REG_NONE
+                        var ucnt_slot: i32 = 0
+                        let uf_un_n = Vec.len(em.cur_unused_caller_gp)
+                        for ui_c in 0usize..uf_un_n {
+                            let cr = em.cur_unused_caller_gp[ui_c]
+                            if (cr == x86_64.R10) or (cr == x86_64.R8) or (cr == x86_64.R9) {
+                                ucnt_reg = cr
+                                let last_u = uf_un_n - 1usize
+                                em.cur_unused_caller_gp[ui_c] = em.cur_unused_caller_gp[last_u]
+                                let _ = Vec.pop(inout em.cur_unused_caller_gp)
+                                break
+                            }
+                        }
+                        if ucnt_reg != REG_NONE {
+                            x86_64.mov_rr64(inout em.cb, ucnt_reg, x86_64.RAX)
+                        } else {
+                            ucnt_slot = alloc_slot(inout em, 8u64, 8u64)
+                            x86_64.mov_mr64(inout em.cb, x86_64.RBP, ucnt_slot, x86_64.RAX)
+                        }
+
+                        let bce_unroll = rvsdg_native.bce_mark(em.bce)
+                        bce_invalidate_mutated_in_block(inout em, pool, sr, body)
+                        x86_64.align_code(inout em.cb, 16u32)
+                        x86_64.bind_label(inout em.cb, unroll_head)
+                        let uf_n = u32.from(uf)
+                        for ui in 0u32..uf_n {
+                            for ivi in iv_base_len..Vec.len(em.active_iv_ptrs) {
+                                em.active_iv_ptrs[ivi].step_off = u64.from(ui)
+                            }
+                            let gvn_ui = rvsdg_native.gvn_mark(em.gvn)
+                            if !emit_block(inout em, pool, sr, rm, strings, body, false, inout diags) {
+                                if ucnt_reg != REG_NONE {
+                                    Vec.push(inout em.cur_unused_caller_gp, ucnt_reg)
+                                }
+                                loop {
+                                    if Vec.len(em.active_iv_ptrs) <= iv_base_len { break }
+                                    let _ = Vec.pop(inout em.active_iv_ptrs)
+                                }
+                                for bi_r in 0usize..Vec.len(iv_borrowed_regs) {
+                                    Vec.push(inout em.cur_unused_caller_gp, iv_borrowed_regs[bi_r])
+                                }
+                                rvsdg_native.bce_restore(inout em.bce, bce_unroll)
+                                rvsdg_native.gvn_restore(inout em.gvn, gvn_for_saved)
+                                if pushed_bound { let _ = Vec.pop(inout em.active_bounds) }
+                                return false
+                            }
+                            x86_64.inc_r64(inout em.cb, ind_reg)
+                            rvsdg_native.gvn_restore(inout em.gvn, gvn_ui)
+                            gvn_invalidate_local_and_reg(inout em, ind_lid_for)
+                            gvn_invalidate_mutated_in_block(inout em, pool, sr, body)
+                            if rvsdg_native.block_may_write_mem_or_call(pool, sr, body) {
+                                gvn_invalidate_mem_and_caller_regs(inout em)
+                            }
+                        }
+                        // Advance IV pointers once by uf * elem_size per unrolled chunk.
+                        for ivi in iv_base_len..Vec.len(em.active_iv_ptrs) {
+                            em.active_iv_ptrs[ivi].step_off = 0u64
+                            let iv = em.active_iv_ptrs[ivi]
+                            let step_bytes = i32.trunc(iv.elem_size * u64.from(uf))
+                            if iv.ptr_reg != REG_NONE {
+                                x86_64.add_ri64(inout em.cb, iv.ptr_reg, step_bytes)
+                            } else {
+                                x86_64.mov_rm64(inout em.cb, x86_64.RAX, x86_64.RBP, iv.ptr_slot)
+                                x86_64.add_ri64(inout em.cb, x86_64.RAX, step_bytes)
+                                x86_64.mov_mr64(inout em.cb, x86_64.RBP, iv.ptr_slot, x86_64.RAX)
+                            }
+                        }
+                        if ucnt_reg != REG_NONE {
+                            x86_64.dec_r64(inout em.cb, ucnt_reg)
+                            Vec.push(inout em.cur_unused_caller_gp, ucnt_reg)
+                        } else {
+                            x86_64.dec_m64(inout em.cb, x86_64.RBP, ucnt_slot)
+                        }
+                        x86_64.jcc_label(inout em.cb, x86_64.CC_NE, unroll_head)
+                        rvsdg_native.bce_restore(inout em.bce, bce_unroll)
+
+                        // Scalar remainder epilogue check.
+                        x86_64.bind_label(inout em.cb, tail_check_lbl)
+                        if end_mode == 1u8 {
+                            x86_64.cmp_ri64(inout em.cb, ind_reg, end_imm)
+                        } else if end_mode == 2u8 {
+                            x86_64.cmp_rr64(inout em.cb, ind_reg, end_reg)
+                        } else {
+                            x86_64.mov_rm64(inout em.cb, x86_64.RCX, x86_64.RBP, end_slot)
+                            x86_64.cmp_rr64(inout em.cb, ind_reg, x86_64.RCX)
+                        }
+                        x86_64.jcc_label(inout em.cb, exit_cc, brk_lbl)
+                    }
+
+                    // Emit scalar / remainder body with active_iv_ptrs, then step IV pointers by elem_size.
+                    x86_64.align_code(inout em.cb, 16u32)
+                    x86_64.bind_label(inout em.cb, head_lbl)
+                    let bce_loop = rvsdg_native.bce_mark(em.bce)
+                    bce_invalidate_mutated_in_block(inout em, pool, sr, body)
+                    push_scope(inout em)
+                    let loop_floor = em.scope_floors[Vec.len(em.scope_floors) - 1usize]
+                    Vec.push(
+                        inout em.loops,
+                        LoopInfo.{
+                            label: pool.names[si],
+                            break_label: brk_lbl,
+                            continue_label: cont_lbl,
+                            cleanup_depth: loop_floor,
+                            result_ty: types.TY_UNIT,
+                            result_slot: 0,
+                            has_result: false,
+                        },
+                    )
+                    if !emit_block(inout em, pool, sr, rm, strings, body, false, inout diags) {
+                        let _ = Vec.pop(inout em.loops)
+                        pop_scope_discard(inout em)
+                        loop {
+                            if Vec.len(em.active_iv_ptrs) <= iv_base_len { break }
+                            let _ = Vec.pop(inout em.active_iv_ptrs)
+                        }
+                        for bi_r in 0usize..Vec.len(iv_borrowed_regs) {
+                            Vec.push(inout em.cur_unused_caller_gp, iv_borrowed_regs[bi_r])
+                        }
+                        rvsdg_native.bce_restore(inout em.bce, bce_loop)
+                        rvsdg_native.gvn_restore(inout em.gvn, gvn_for_saved)
+                        if pushed_bound { let _ = Vec.pop(inout em.active_bounds) }
+                        return false
+                    }
+                    x86_64.bind_label(inout em.cb, cont_lbl)
+                    emit_cleanups_down_to(inout em, pool, sr, rm, strings, loop_floor, inout diags)
+                    let _ = Vec.pop(inout em.loops)
+                    pop_scope_discard(inout em)
+                    for ivi in iv_base_len..Vec.len(em.active_iv_ptrs) {
+                        let iv = em.active_iv_ptrs[ivi]
+                        let step_bytes = i32.trunc(iv.elem_size)
+                        if iv.ptr_reg != REG_NONE {
+                            x86_64.add_ri64(inout em.cb, iv.ptr_reg, step_bytes)
+                        } else {
+                            x86_64.mov_rm64(inout em.cb, x86_64.RAX, x86_64.RBP, iv.ptr_slot)
+                            x86_64.add_ri64(inout em.cb, x86_64.RAX, step_bytes)
+                            x86_64.mov_mr64(inout em.cb, x86_64.RBP, iv.ptr_slot, x86_64.RAX)
+                        }
+                    }
+                    loop {
+                        if Vec.len(em.active_iv_ptrs) <= iv_base_len { break }
+                        let _ = Vec.pop(inout em.active_iv_ptrs)
+                    }
+                    for bi_r in 0usize..Vec.len(iv_borrowed_regs) {
+                        Vec.push(inout em.cur_unused_caller_gp, iv_borrowed_regs[bi_r])
+                    }
+                    rvsdg_native.bce_restore(inout em.bce, bce_loop)
+                    rvsdg_native.gvn_restore(inout em.gvn, gvn_for_saved)
+                    bce_invalidate_mutated_in_block(inout em, pool, sr, body)
+                    gvn_invalidate_local_and_reg(inout em, ind_lid_for)
+                    gvn_invalidate_mutated_in_block(inout em, pool, sr, body)
+                    if rvsdg_native.block_may_write_mem_or_call(pool, sr, body) {
+                        gvn_invalidate_mem_and_caller_regs(inout em)
+                    }
+                    if pushed_bound { let _ = Vec.pop(inout em.active_bounds) }
+                    x86_64.inc_r64(inout em.cb, ind_reg)
+                    if end_mode == 1u8 {
+                        x86_64.cmp_ri64(inout em.cb, ind_reg, end_imm)
+                    } else if end_mode == 2u8 {
+                        x86_64.cmp_rr64(inout em.cb, ind_reg, end_reg)
+                    } else {
+                        x86_64.mov_rm64(inout em.cb, x86_64.RCX, x86_64.RBP, end_slot)
+                        x86_64.cmp_rr64(inout em.cb, ind_reg, x86_64.RCX)
+                    }
+                    x86_64.jcc_label(inout em.cb, invert_cc(exit_cc), head_lbl)
+                    x86_64.bind_label(inout em.cb, brk_lbl)
+                    return true
+                }
             } else {
                 x86_64.align_code(inout em.cb, 16u32)
                 x86_64.bind_label(inout em.cb, head_lbl)
@@ -14353,6 +16177,7 @@ fn emit_for_stmt(
                 let _ = Vec.pop(inout em.loops)
                 pop_scope_discard(inout em)
                 rvsdg_native.bce_restore(inout em.bce, bce_loop)
+                rvsdg_native.gvn_restore(inout em.gvn, gvn_for_saved)
                 if pushed_bound { let _ = Vec.pop(inout em.active_bounds) }
                 return false
             }
@@ -14361,7 +16186,13 @@ fn emit_for_stmt(
             let _ = Vec.pop(inout em.loops)
             pop_scope_discard(inout em)
             rvsdg_native.bce_restore(inout em.bce, bce_loop)
+            rvsdg_native.gvn_restore(inout em.gvn, gvn_for_saved)
             bce_invalidate_mutated_in_block(inout em, pool, sr, body)
+            gvn_invalidate_local_and_reg(inout em, ind_lid_for)
+            gvn_invalidate_mutated_in_block(inout em, pool, sr, body)
+            if rvsdg_native.block_may_write_mem_or_call(pool, sr, body) {
+                gvn_invalidate_mem_and_caller_regs(inout em)
+            }
             if pushed_bound { let _ = Vec.pop(inout em.active_bounds) }
 
             if !inclusive {
@@ -14422,6 +16253,7 @@ fn emit_for_stmt(
             x86_64.jcc_label(inout em.cb, if is_signed { x86_64.CC_LE } else { x86_64.CC_E }, brk_lbl)
             if cnt_reg != REG_NONE {
                 x86_64.mov_rr64(inout em.cb, cnt_reg, x86_64.RAX)
+                rvsdg_native.gvn_invalidate_reg(inout em.gvn, cnt_reg)
             } else {
                 x86_64.mov_mr64(inout em.cb, x86_64.RBP, cnt_slot, x86_64.RAX)
             }
@@ -14430,7 +16262,12 @@ fn emit_for_stmt(
             x86_64.align_code(inout em.cb, 16u32)
             x86_64.bind_label(inout em.cb, head_lbl)
             let bce_loop = rvsdg_native.bce_mark(em.bce)
+            let gvn_w_loop = rvsdg_native.gvn_mark(em.gvn)
             bce_invalidate_mutated_in_block(inout em, pool, sr, body)
+            gvn_invalidate_mutated_in_block(inout em, pool, sr, body)
+            if rvsdg_native.block_may_write_mem_or_call(pool, sr, body) {
+                gvn_invalidate_mem_and_caller_regs(inout em)
+            }
             push_scope(inout em)
             let loop_floor = em.scope_floors[Vec.len(em.scope_floors) - 1usize]
             Vec.push(
@@ -14449,6 +16286,7 @@ fn emit_for_stmt(
                 let _ = Vec.pop(inout em.loops)
                 pop_scope_discard(inout em)
                 rvsdg_native.bce_restore(inout em.bce, bce_loop)
+                rvsdg_native.gvn_restore(inout em.gvn, gvn_w_loop)
                 if pushed_bound { let _ = Vec.pop(inout em.active_bounds) }
                 return false
             }
@@ -14457,7 +16295,15 @@ fn emit_for_stmt(
             let _ = Vec.pop(inout em.loops)
             pop_scope_discard(inout em)
             rvsdg_native.bce_restore(inout em.bce, bce_loop)
+            rvsdg_native.gvn_restore(inout em.gvn, gvn_w_loop)
             bce_invalidate_mutated_in_block(inout em, pool, sr, body)
+            gvn_invalidate_mutated_in_block(inout em, pool, sr, body)
+            if cnt_reg != REG_NONE {
+                rvsdg_native.gvn_invalidate_reg(inout em.gvn, cnt_reg)
+            }
+            if rvsdg_native.block_may_write_mem_or_call(pool, sr, body) {
+                gvn_invalidate_mem_and_caller_regs(inout em)
+            }
             if pushed_bound { let _ = Vec.pop(inout em.active_bounds) }
 
             if cnt_reg != REG_NONE {
@@ -14486,7 +16332,12 @@ fn emit_for_stmt(
         let head_lbl = x86_64.new_label(inout em.cb)
         x86_64.bind_label(inout em.cb, head_lbl)
         let bce_loop = rvsdg_native.bce_mark(em.bce)
+        let gvn_f_loop = rvsdg_native.gvn_mark(em.gvn)
         bce_invalidate_mutated_in_block(inout em, pool, sr, body)
+        gvn_invalidate_mutated_in_block(inout em, pool, sr, body)
+        if rvsdg_native.block_may_write_mem_or_call(pool, sr, body) {
+            gvn_invalidate_mem_and_caller_regs(inout em)
+        }
         x86_64.mov_rm64(inout em.cb, x86_64.RAX, x86_64.RBP, cur_slot)
         x86_64.mov_rm64(inout em.cb, x86_64.RCX, x86_64.RBP, end_slot)
         x86_64.cmp_rr64(inout em.cb, x86_64.RAX, x86_64.RCX)
@@ -14496,6 +16347,7 @@ fn emit_for_stmt(
         let loop_floor = em.scope_floors[Vec.len(em.scope_floors) - 1usize]
         if (pat != ast.INVALID_NODE) and (node_tk(sr, pat) == sema.TGT_LOCAL) {
             let lid = node_tgt(sr, pat)
+            gvn_invalidate_local_and_reg(inout em, lid)
             let lslot = ensure_local_slot(inout em, sr, lid)
             x86_64.mov_rm64(inout em.cb, x86_64.RAX, x86_64.RBP, cur_slot)
             emit_store_scalar_gp(inout em, sr.types, elem_ty, x86_64.RBP, lslot, x86_64.RAX)
@@ -14516,6 +16368,7 @@ fn emit_for_stmt(
             let _ = Vec.pop(inout em.loops)
             pop_scope_discard(inout em)
             rvsdg_native.bce_restore(inout em.bce, bce_loop)
+            rvsdg_native.gvn_restore(inout em.gvn, gvn_f_loop)
             if pushed_bound { let _ = Vec.pop(inout em.active_bounds) }
             return false
         }
@@ -14524,7 +16377,12 @@ fn emit_for_stmt(
         let _ = Vec.pop(inout em.loops)
         pop_scope_discard(inout em)
         rvsdg_native.bce_restore(inout em.bce, bce_loop)
+        rvsdg_native.gvn_restore(inout em.gvn, gvn_f_loop)
         bce_invalidate_mutated_in_block(inout em, pool, sr, body)
+        gvn_invalidate_mutated_in_block(inout em, pool, sr, body)
+        if rvsdg_native.block_may_write_mem_or_call(pool, sr, body) {
+            gvn_invalidate_mem_and_caller_regs(inout em)
+        }
         if pushed_bound { let _ = Vec.pop(inout em.active_bounds) }
 
         if inclusive {
@@ -14541,32 +16399,38 @@ fn emit_for_stmt(
         return true
     }
 
-    // Slice / array / Vec / TempVec iteration.
+    // Slice / array / Vec / TempVec iteration with IV pointer strength reduction (ptr += esz, dec rem).
     let sl = emit_readable_slice_slots(inout em, pool, sr, rm, strings, iter, inout diags)
     if !sl.ok { return false }
     let elem_ty = slice_elem_type(sr.types, node_ty(sr, iter))
     let esz = type_size(sr.types, elem_ty)
-    let idx_slot = alloc_slot(inout em, 8u64, 8u64)
-    x86_64.xor_rr32(inout em.cb, x86_64.RAX, x86_64.RAX)
-    x86_64.mov_mr64(inout em.cb, x86_64.RBP, idx_slot, x86_64.RAX)
+    let rem_slot = alloc_slot(inout em, 8u64, 8u64)
+    let cur_ptr_slot = alloc_slot(inout em, 8u64, 8u64)
+    x86_64.mov_rm64(inout em.cb, x86_64.RAX, x86_64.RBP, sl.len_slot)
+    x86_64.test_rr64(inout em.cb, x86_64.RAX, x86_64.RAX)
+    x86_64.jcc_label(inout em.cb, x86_64.CC_E, brk_lbl)
+    x86_64.mov_mr64(inout em.cb, x86_64.RBP, rem_slot, x86_64.RAX)
+    x86_64.mov_rm64(inout em.cb, x86_64.RCX, x86_64.RBP, sl.ptr_slot)
+    x86_64.mov_mr64(inout em.cb, x86_64.RBP, cur_ptr_slot, x86_64.RCX)
 
     let head_lbl = x86_64.new_label(inout em.cb)
+    x86_64.align_code(inout em.cb, 16u32)
     x86_64.bind_label(inout em.cb, head_lbl)
     let bce_loop = rvsdg_native.bce_mark(em.bce)
+    let gvn_sl_loop = rvsdg_native.gvn_mark(em.gvn)
     bce_invalidate_mutated_in_block(inout em, pool, sr, body)
-    x86_64.mov_rm64(inout em.cb, x86_64.RAX, x86_64.RBP, idx_slot)
-    x86_64.mov_rm64(inout em.cb, x86_64.RCX, x86_64.RBP, sl.len_slot)
-    x86_64.cmp_rr64(inout em.cb, x86_64.RAX, x86_64.RCX)
-    x86_64.jcc_label(inout em.cb, x86_64.CC_AE, brk_lbl)
+    gvn_invalidate_mutated_in_block(inout em, pool, sr, body)
+    if rvsdg_native.block_may_write_mem_or_call(pool, sr, body) {
+        gvn_invalidate_mem_and_caller_regs(inout em)
+    }
 
     push_scope(inout em)
     let loop_floor = em.scope_floors[Vec.len(em.scope_floors) - 1usize]
-    if esz != 1u64 { x86_64.imul_rri64(inout em.cb, x86_64.RAX, x86_64.RAX, i32.trunc(esz)) }
-    x86_64.mov_rm64(inout em.cb, x86_64.RDX, x86_64.RBP, sl.ptr_slot)
-    x86_64.add_rr64(inout em.cb, x86_64.RAX, x86_64.RDX)
+    x86_64.mov_rm64(inout em.cb, x86_64.RAX, x86_64.RBP, cur_ptr_slot)
 
     if (pat != ast.INVALID_NODE) and (node_tk(sr, pat) == sema.TGT_LOCAL) {
         let lid = node_tgt(sr, pat)
+        gvn_invalidate_local_and_reg(inout em, lid)
         if is_inout {
             let pslot = alloc_slot(inout em, 8u64, 8u64)
             em.local_slots[usize.from(lid)] = pslot
@@ -14610,6 +16474,7 @@ fn emit_for_stmt(
         let _ = Vec.pop(inout em.loops)
         pop_scope_discard(inout em)
         rvsdg_native.bce_restore(inout em.bce, bce_loop)
+        rvsdg_native.gvn_restore(inout em.gvn, gvn_sl_loop)
         return false
     }
     x86_64.bind_label(inout em.cb, cont_lbl)
@@ -14617,12 +16482,25 @@ fn emit_for_stmt(
     let _ = Vec.pop(inout em.loops)
     pop_scope_discard(inout em)
     rvsdg_native.bce_restore(inout em.bce, bce_loop)
+    rvsdg_native.gvn_restore(inout em.gvn, gvn_sl_loop)
     bce_invalidate_mutated_in_block(inout em, pool, sr, body)
+    gvn_invalidate_mutated_in_block(inout em, pool, sr, body)
+    if rvsdg_native.block_may_write_mem_or_call(pool, sr, body) {
+        gvn_invalidate_mem_and_caller_regs(inout em)
+    }
 
-    x86_64.mov_rm64(inout em.cb, x86_64.RAX, x86_64.RBP, idx_slot)
-    x86_64.add_ri64(inout em.cb, x86_64.RAX, 1)
-    x86_64.mov_mr64(inout em.cb, x86_64.RBP, idx_slot, x86_64.RAX)
-    x86_64.jmp_label(inout em.cb, head_lbl)
+    if esz != 0u64 {
+        x86_64.mov_rm64(inout em.cb, x86_64.RAX, x86_64.RBP, cur_ptr_slot)
+        if esz <= 2147483647u64 {
+            x86_64.add_ri64(inout em.cb, x86_64.RAX, i32.trunc(esz))
+        } else {
+            x86_64.mov_ri64(inout em.cb, x86_64.RCX, esz)
+            x86_64.add_rr64(inout em.cb, x86_64.RAX, x86_64.RCX)
+        }
+        x86_64.mov_mr64(inout em.cb, x86_64.RBP, cur_ptr_slot, x86_64.RAX)
+    }
+    x86_64.dec_m64(inout em.cb, x86_64.RBP, rem_slot)
+    x86_64.jcc_label(inout em.cb, x86_64.CC_NE, head_lbl)
     x86_64.bind_label(inout em.cb, brk_lbl)
     true
 }
@@ -14831,6 +16709,50 @@ fn try_match_const_u8_slice_store(
 }
 
 fn emit_stmt(
+    inout em: NativeEmitter,
+    in pool: ast.AstPool,
+    in sr: sema.SemaResult,
+    in rm: rvsdg.RvsdgModule,
+    in strings: intern.StringInterner,
+    st: u32,
+    want_val: bool,
+    inout diags: diag.DiagBag,
+) -> bool needs Alloc {
+    let ok = emit_stmt_inner(inout em, pool, sr, rm, strings, st, want_val, inout diags)
+    if ok and (em.inline_depth == 0u32) {
+        let si = usize.from(st)
+        let k = pool.kinds[si]
+        if k == ast.NODE_LET_STMT {
+            let pat = pool.a[si]
+            if (pat != ast.INVALID_NODE) and (node_tk(sr, pat) == sema.TGT_LOCAL) {
+                let lid = node_tgt(sr, pat)
+                gvn_invalidate_local_and_reg(inout em, lid)
+                gvn_record_local_binding(inout em, pool, sr, strings, lid, pool.c[si])
+            } else {
+                rvsdg_native.gvn_clear(inout em.gvn)
+            }
+        } else if k == ast.NODE_VAR_STMT {
+            let lid = node_tgt(sr, st)
+            gvn_invalidate_local_and_reg(inout em, lid)
+            gvn_record_local_binding(inout em, pool, sr, strings, lid, pool.b[si])
+        } else if k == ast.NODE_ASSIGN_STMT {
+            let lhs = pool.a[si]
+            let rhs = pool.b[si]
+            let root = place_root_local(pool, sr, lhs)
+            if root != 0u32 {
+                gvn_invalidate_local_and_reg(inout em, root)
+            }
+            if (pool.kinds[usize.from(lhs)] == ast.NODE_IDENT_EXPR) and (node_tk(sr, lhs) == sema.TGT_LOCAL) {
+                gvn_record_local_binding(inout em, pool, sr, strings, node_tgt(sr, lhs), rhs)
+            } else {
+                rvsdg_native.gvn_bump_mem_epoch(inout em.gvn)
+            }
+        }
+    }
+    ok
+}
+
+fn emit_stmt_inner(
     inout em: NativeEmitter,
     in pool: ast.AstPool,
     in sr: sema.SemaResult,
@@ -15982,6 +17904,7 @@ fn emit_block_range(
                     let w16 = u16.from(c0.val) | (u16.from(c1.val) << 8u16)
                     x86_64.mov_m16_sib_i16(inout em.cb, breg, ireg, 1u8, 0, w16)
                     x86_64.mov_m8_sib_i8(inout em.cb, breg, ireg, 1u8, 2, c2.val)
+                    rvsdg_native.gvn_bump_mem_epoch(inout em.gvn)
                     i = i + 3u32
                     continue
                 }
@@ -15990,6 +17913,36 @@ fn emit_block_range(
         let st = list_item(pool, st_s, i)
         let is_last = (i + 1u32) == st_c
         let st_want = is_last and has_tail_val
+        // Eliminate dead stores to non-escaping locals or SROA fields overwritten before any read.
+        if (!st_want) and (em.inline_depth == 0u32) {
+            let dse = rvsdg_native.check_dead_store_in_block(
+                pool, sr, em.sroa_kind, em.local_captured, em.local_is_ptr, st_s, st_c, i,
+            )
+            if dse != rvsdg_native.DSE_KEEP {
+                let dsi = usize.from(st)
+                let dsk = pool.kinds[dsi]
+                if dse == rvsdg_native.DSE_EVAL_RHS_ONLY {
+                    let drhs = pool.b[dsi]
+                    if !emit_expr(inout em, pool, sr, rm, strings, drhs, inout diags) {
+                        pop_scope_discard(inout em)
+                        return false
+                    }
+                }
+                if dsk == ast.NODE_VAR_STMT {
+                    let dlid = node_tgt(sr, st)
+                    rvsdg_native.bce_invalidate_local(inout em.bce, dlid)
+                    gvn_invalidate_local_and_reg(inout em, dlid)
+                } else if dsk == ast.NODE_ASSIGN_STMT {
+                    let dlid = place_root_local(pool, sr, pool.a[dsi])
+                    if dlid != 0u32 {
+                        rvsdg_native.bce_invalidate_local(inout em.bce, dlid)
+                        gvn_invalidate_local_and_reg(inout em, dlid)
+                    }
+                }
+                i = i + 1u32
+                continue
+            }
+        }
         em.cur_tail_pos = blk_tail and is_last and (Vec.len(em.cleanups) == 0usize)
         em.last_emitted_tailcall = false
         if !emit_stmt(inout em, pool, sr, rm, strings, st, st_want, inout diags) {
@@ -16088,6 +18041,8 @@ fn emit_lambda_function(
     Vec.clear(inout em.diff_alias_base)
     Vec.clear(inout em.diff_alias_delta)
     rvsdg_native.bce_clear(inout em.bce)
+    rvsdg_native.gvn_clear(inout em.gvn)
+    Vec.clear(inout em.active_iv_ptrs)
     em.has_closures = true
     Vec.clear(inout em.local_captured)
     em.cur_inline_plan = rvsdg_native.disabled_caller_inline_plan()
@@ -16376,7 +18331,9 @@ fn emit_function(
     Vec.clear(inout em.scope_floors)
     Vec.clear(inout em.loops)
     Vec.clear(inout em.active_bounds)
+    Vec.clear(inout em.active_iv_ptrs)
     rvsdg_native.bce_clear(inout em.bce)
+    rvsdg_native.gvn_prepare_function(inout em.gvn, pool, sr, strings, body)
     Vec.clear(inout em.diff_alias_dst)
     Vec.clear(inout em.diff_alias_base)
     Vec.clear(inout em.diff_alias_delta)
@@ -16893,7 +18850,9 @@ pub fn emit_program_native_elf64(
         scope_floors: Vec.[u32].new(),
         loops: Vec.[LoopInfo].new(),
         active_bounds: Vec.[LoopBoundInfo].new(),
+        active_iv_ptrs: Vec.[ActiveIvPtr].new(),
         bce: rvsdg_native.new_bce_state(),
+        gvn: rvsdg_native.new_gvn_state(),
         has_closures: false,
         local_captured: Vec.[u8].new(),
         failed: false,
