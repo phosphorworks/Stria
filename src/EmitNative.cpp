@@ -52,8 +52,14 @@ constexpr uint8_t kCcG = 0xF;
 
 constexpr uint32_t kInvalidLabelPos = 0xFFFFFFFFU;
 
+constexpr uint32_t kLinuxX64SysWrite = 1U;
+constexpr uint32_t kLinuxX64SysExitGroup = 231U;
+constexpr uint32_t kFreeBsdX64SysExit = 1U;
+constexpr uint32_t kFreeBsdX64SysWrite = 4U;
+
 enum class X64Abi : uint8_t {
     SysVLinux = 0,
+    SysVFreeBsd,
     SysVMacos,
     Win64,
 };
@@ -710,7 +716,7 @@ public:
         }
 
         uint32_t entryOffset = 0U;
-        if (!m_emitObj && m_abi == X64Abi::SysVLinux) {
+        if (!m_emitObj && (m_abi == X64Abi::SysVLinux || m_abi == X64Abi::SysVFreeBsd)) {
             if (m_sema.entryMainFnIdx < m_sema.fns.size()) {
                 m_cb.callLabel(m_fnLabels[m_sema.entryMainFnIdx]);
                 const TypeId rt = unwrapDistinct(m_sema.fns[m_sema.entryMainFnIdx].returnType);
@@ -722,7 +728,8 @@ public:
             } else {
                 m_cb.xorRR(kRdi, kRdi, false);
             }
-            m_cb.movRI32(kRax, 231U); // SYS_exit_group
+            const uint32_t sysExit = (m_abi == X64Abi::SysVFreeBsd) ? kFreeBsdX64SysExit : kLinuxX64SysExitGroup;
+            m_cb.movRI32(kRax, sysExit);
             m_cb.syscall();
         } else if (!m_emitObj && m_abi == X64Abi::Win64) {
             // Win64 entry stub: allocate 40-byte stack alignment + shadow space, call main, return exit code in EAX.
@@ -2061,7 +2068,7 @@ private:
         }
 
         if (tk == TargetKind::BuiltinPrint || tk == TargetKind::BuiltinPrintln) {
-            if (m_abi == X64Abi::SysVLinux && !m_emitObj && argCount == 1U) {
+            if ((m_abi == X64Abi::SysVLinux || m_abi == X64Abi::SysVFreeBsd) && !m_emitObj && argCount == 1U) {
                 const NodeId argExpr = m_ast.a[m_ast.listPool[argStart]];
                 if (m_ast.kinds[argExpr] == NodeKind::LiteralExpr
                     && static_cast<TokenKind>(m_ast.c[argExpr]) == TokenKind::StringLit) {
@@ -2069,12 +2076,44 @@ private:
                     if (tk == TargetKind::BuiltinPrintln) {
                         decoded.push_back('\n');
                     }
-                    const uint32_t off = addRodataString(decoded);
-                    m_cb.movRI32(kRax, 1U); // SYS_write
-                    m_cb.movRI32(kRdi, 1U); // stdout
-                    m_cb.leaRipRodata(kRsi, off);
-                    m_cb.movRI64(kRdx, decoded.size());
-                    m_cb.syscall();
+                    if (!decoded.empty()) {
+                        const uint32_t off = addRodataString(decoded);
+                        const bool isFreeBsd = (m_abi == X64Abi::SysVFreeBsd);
+                        const uint32_t loopLbl = m_cb.newLabel();
+                        const uint32_t advanceLbl = m_cb.newLabel();
+                        const uint32_t doneLbl = m_cb.newLabel();
+
+                        // Keep (cur_ptr, rem_len) in syscall-preserved registers (rsi, r8).
+                        // FreeBSD cpu_set_syscall_retval clobbers rdx, so reload rdx every iteration.
+                        m_cb.leaRipRodata(kRsi, off);
+                        m_cb.movRI64(kR8, decoded.size());
+                        m_cb.bindLabel(loopLbl);
+                        m_cb.testRR(kR8, kR8, true);
+                        m_cb.jccLabel(kCcE, doneLbl);
+                        m_cb.movRI32(kRax, isFreeBsd ? kFreeBsdX64SysWrite : kLinuxX64SysWrite);
+                        m_cb.movRI32(kRdi, 1U); // stdout
+                        m_cb.movRR(kRdx, kR8, true);
+                        m_cb.syscall();
+                        if (isFreeBsd) {
+                            // FreeBSD sets CF=1 with positive errno in RAX on failure. Normalize to -errno.
+                            const uint32_t okLbl = m_cb.newLabel();
+                            m_cb.jccLabel(kCcAe, okLbl);
+                            m_cb.negR(kRax, true);
+                            m_cb.bindLabel(okLbl);
+                        }
+                        m_cb.testRR(kRax, kRax, true);
+                        m_cb.jccLabel(kCcG, advanceLbl);
+                        // Retry on -EINTR (-4). Stop cleanly on 0 or any other error.
+                        m_cb.movRI64(kRcx, static_cast<uint64_t>(static_cast<int64_t>(-4)));
+                        m_cb.cmpRR(kRax, kRcx, true);
+                        m_cb.jccLabel(kCcE, loopLbl);
+                        m_cb.jmpLabel(doneLbl);
+                        m_cb.bindLabel(advanceLbl);
+                        m_cb.addRR(kRsi, kRax, true);
+                        m_cb.subRR(kR8, kRax, true);
+                        m_cb.jccLabel(kCcA, loopLbl);
+                        m_cb.bindLabel(doneLbl);
+                    }
                     return true;
                 }
             }
@@ -2581,6 +2620,12 @@ std::expected<NativeTarget, std::string> parseNativeTarget(std::string_view name
     if (name == "aarch64-linux-elf") {
         return NativeTarget::Aarch64LinuxElf;
     }
+    if (name == "x86_64-freebsd-elf") {
+        return NativeTarget::X86_64FreeBsdElf;
+    }
+    if (name == "aarch64-freebsd-elf") {
+        return NativeTarget::Aarch64FreeBsdElf;
+    }
     if (name == "wasm32") {
         return NativeTarget::Wasm32;
     }
@@ -2600,8 +2645,9 @@ std::expected<NativeTarget, std::string> parseNativeTarget(std::string_view name
         return NativeTarget::X86_64MacosMacho;
     }
     return std::unexpected("unknown target '" + std::string(name)
-                           + "' (supported: x86_64-linux-elf, aarch64-linux-elf, wasm32, wasm64, x86_64-windows-pe, "
-                             "x86_64-windows-coff, aarch64-macos-macho, x86_64-macos-macho)");
+                           + "' (supported: x86_64-linux-elf, aarch64-linux-elf, x86_64-freebsd-elf, "
+                             "aarch64-freebsd-elf, wasm32, wasm64, x86_64-windows-pe, x86_64-windows-coff, "
+                             "aarch64-macos-macho, x86_64-macos-macho)");
 }
 
 std::string_view nativeTargetName(NativeTarget target)
@@ -2611,6 +2657,10 @@ std::string_view nativeTargetName(NativeTarget target)
         return "x86_64-linux-elf";
     case NativeTarget::Aarch64LinuxElf:
         return "aarch64-linux-elf";
+    case NativeTarget::X86_64FreeBsdElf:
+        return "x86_64-freebsd-elf";
+    case NativeTarget::Aarch64FreeBsdElf:
+        return "aarch64-freebsd-elf";
     case NativeTarget::Wasm32:
         return "wasm32";
     case NativeTarget::Wasm64:
@@ -2635,6 +2685,8 @@ bool isExecutableOutput(NativeTarget target, bool emitObj)
     switch (target) {
     case NativeTarget::X86_64LinuxElf:
     case NativeTarget::Aarch64LinuxElf:
+    case NativeTarget::X86_64FreeBsdElf:
+    case NativeTarget::Aarch64FreeBsdElf:
     case NativeTarget::X86_64WindowsPe:
     case NativeTarget::Aarch64MacosMacho:
     case NativeTarget::X86_64MacosMacho:
@@ -2675,6 +2727,27 @@ std::expected<std::vector<uint8_t>, std::string> emitProgramNative(const AstPool
         }
         return emitProgramAarch64Elf64(ast, strings, sema, diags);
     }
+    case NativeTarget::X86_64FreeBsdElf: {
+        if (opts.emitObj) {
+            const std::string msg = "target 'x86_64-freebsd-elf' does not support '--emit-obj'";
+            diags.error("E_TARGET_UNSUPPORTED", Span{}, msg);
+            return std::unexpected(msg);
+        }
+        X64Emitter emitter(ast, strings, sema, diags, X64Abi::SysVFreeBsd, false);
+        auto payload = emitter.run();
+        if (!payload) {
+            return std::unexpected(payload.error());
+        }
+        return buildElf64FreeBsdExecutable(*payload);
+    }
+    case NativeTarget::Aarch64FreeBsdElf: {
+        if (opts.emitObj) {
+            const std::string msg = "target 'aarch64-freebsd-elf' does not support '--emit-obj'";
+            diags.error("E_TARGET_UNSUPPORTED", Span{}, msg);
+            return std::unexpected(msg);
+        }
+        return emitProgramAarch64FreeBsdElf64(ast, strings, sema, diags);
+    }
     case NativeTarget::Wasm32: {
         if (opts.emitObj) {
             const std::string msg = "target 'wasm32' does not support '--emit-obj'";
@@ -2710,7 +2783,7 @@ std::expected<std::vector<uint8_t>, std::string> emitProgramNative(const AstPool
     }
     case NativeTarget::Aarch64MacosMacho: {
         Aarch64EmitOptions aopts;
-        aopts.emitLinuxStart = false;
+        aopts.targetOs = Aarch64TargetOs::MacOs;
         aopts.emitObjectOnly = opts.emitObj;
         auto payload = emitProgramAarch64Payload(ast, strings, sema, diags, aopts);
         if (!payload) {

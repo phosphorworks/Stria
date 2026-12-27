@@ -16,9 +16,15 @@
 
 namespace Stria {
 
+enum class Aarch64TargetOs : uint8_t {
+    Linux = 0,
+    FreeBsd,
+    MacOs,
+};
+
 struct Aarch64EmitOptions
 {
-    bool emitLinuxStart = true;
+    Aarch64TargetOs targetOs = Aarch64TargetOs::Linux;
     bool emitObjectOnly = false;
 };
 
@@ -28,5 +34,8 @@ std::expected<MachineCodePayload, std::string> emitProgramAarch64Payload(const A
 
 std::expected<std::vector<uint8_t>, std::string> emitProgramAarch64Elf64(const AstPool& ast, const StringPool& strings,
                                                                          const SemaResult& sema, DiagSink& diags);
+
+std::expected<std::vector<uint8_t>, std::string>
+emitProgramAarch64FreeBsdElf64(const AstPool& ast, const StringPool& strings, const SemaResult& sema, DiagSink& diags);
 
 } // namespace Stria

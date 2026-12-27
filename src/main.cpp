@@ -929,7 +929,11 @@ void printUsage()
               << "  stria lsp\n"
               << "  stria mcp\n"
               << "  stria dump-ast <file.stria>\n"
-              << "  stria --version\n";
+              << "  stria --version\n"
+              << "\nTargets:\n"
+              << "  x86_64-linux-elf, aarch64-linux-elf, x86_64-freebsd-elf, aarch64-freebsd-elf,\n"
+              << "  wasm32, wasm64, x86_64-windows-pe, x86_64-windows-coff,\n"
+              << "  aarch64-macos-macho, x86_64-macos-macho\n";
 }
 
 bool isSafeOutputStem(std::string_view name)

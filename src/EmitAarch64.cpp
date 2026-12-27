@@ -58,6 +58,11 @@ constexpr uint8_t kCondLe = 0xD; // Signed <=
 
 constexpr uint32_t kInvalidLabelPos = 0xFFFFFFFFU;
 
+constexpr uint16_t kLinuxAarch64SysWrite = 64U;
+constexpr uint16_t kLinuxAarch64SysExitGroup = 94U;
+constexpr uint16_t kFreeBsdAarch64SysExit = 1U;
+constexpr uint16_t kFreeBsdAarch64SysWrite = 4U;
+
 enum class ArmBranchKind : uint8_t {
     B26 = 0,
     BL26,
@@ -858,8 +863,10 @@ public:
         }
 
         uint32_t entryOffset = 0U;
-        if (m_opts.emitLinuxStart && !m_opts.emitObjectOnly) {
-            // Emit Linux AArch64 _start: call main, then SYS_exit_group (94) via svc #0.
+        const bool isFreeBsd = (m_opts.targetOs == Aarch64TargetOs::FreeBsd);
+        const bool emitElfStart = (m_opts.targetOs == Aarch64TargetOs::Linux || isFreeBsd) && !m_opts.emitObjectOnly;
+        if (emitElfStart) {
+            // Emit ELF AArch64 _start: call main, then exit via svc #0.
             if (m_sema.entryMainFnIdx < m_sema.fns.size()) {
                 m_cb.blLabel(m_fnLabels[m_sema.entryMainFnIdx]);
                 const TypeId retTy = unwrapDistinct(m_sema.fns[m_sema.entryMainFnIdx].returnType);
@@ -869,7 +876,7 @@ public:
             } else {
                 m_cb.movz(kX0, 0U, 0U, true);
             }
-            m_cb.movz(kX8, 94U, 0U, true); // SYS_exit_group
+            m_cb.movz(kX8, isFreeBsd ? kFreeBsdAarch64SysExit : kLinuxAarch64SysExitGroup, 0U, true);
             m_cb.svc0();
         }
 
@@ -887,7 +894,7 @@ public:
             if (!emitFunction(fi, symbols)) {
                 return std::unexpected(m_errorMsg);
             }
-            if (!m_opts.emitLinuxStart && fi == m_sema.entryMainFnIdx) {
+            if (m_opts.targetOs == Aarch64TargetOs::MacOs && fi == m_sema.entryMainFnIdx) {
                 entryOffset = m_cb.labels[m_fnLabels[fi]];
             }
         }
@@ -2397,8 +2404,11 @@ private:
         }
 
         if (tk == TargetKind::BuiltinPrint || tk == TargetKind::BuiltinPrintln) {
-            if (!m_opts.emitLinuxStart || m_opts.emitObjectOnly) {
-                fail(m_ast.spans[id], "AArch64 print/println is only supported on Linux ELF executables");
+            const bool isFreeBsd = (m_opts.targetOs == Aarch64TargetOs::FreeBsd);
+            const bool allowElfSyscalls =
+                (m_opts.targetOs == Aarch64TargetOs::Linux || isFreeBsd) && !m_opts.emitObjectOnly;
+            if (!allowElfSyscalls) {
+                fail(m_ast.spans[id], "AArch64 print/println is only supported on Linux and FreeBSD ELF executables");
                 return false;
             }
             if (argCount == 1U) {
@@ -2410,12 +2420,40 @@ private:
                     if (tk == TargetKind::BuiltinPrintln) {
                         decoded.push_back('\n');
                     }
-                    const uint32_t off = addRodataString(decoded);
-                    m_cb.movz(kX0, 1U, 0U, true); // fd = stdout
-                    m_cb.adrpAddRodata(kX1, off);
-                    m_cb.movImm64(kX2, decoded.size());
-                    m_cb.movz(kX8, 64U, 0U, true); // SYS_write
-                    m_cb.svc0();
+                    if (!decoded.empty()) {
+                        const uint32_t off = addRodataString(decoded);
+                        const uint32_t loopLbl = m_cb.newLabel();
+                        const uint32_t advanceLbl = m_cb.newLabel();
+                        const uint32_t doneLbl = m_cb.newLabel();
+
+                        // Keep (cur_ptr, rem_len) in syscall-preserved registers (x10, x11).
+                        // FreeBSD cpu_set_syscall_retval clobbers x1, so reload x0..x2 and x8 every iteration.
+                        m_cb.adrpAddRodata(kX10, off);
+                        m_cb.movImm64(kX11, decoded.size());
+                        m_cb.bindLabel(loopLbl);
+                        m_cb.cbzLabel(kX11, doneLbl, true);
+                        m_cb.movz(kX0, 1U, 0U, true); // fd = stdout
+                        m_cb.movReg(kX1, kX10, true);
+                        m_cb.movReg(kX2, kX11, true);
+                        m_cb.movz(kX8, isFreeBsd ? kFreeBsdAarch64SysWrite : kLinuxAarch64SysWrite, 0U, true);
+                        m_cb.svc0();
+                        if (isFreeBsd) {
+                            // FreeBSD sets carry flag C=1 with positive errno in X0 on failure. Normalize to -errno.
+                            m_cb.subReg(kX9, kXzr, kX0, true);
+                            m_cb.csel(kX0, kX9, kX0, kCondCs, true);
+                        }
+                        m_cb.cmpImm12(kX0, 0U, true);
+                        m_cb.bCondLabel(kCondGt, advanceLbl);
+                        // Retry on -EINTR (-4). Stop cleanly on 0 or any other error.
+                        m_cb.addImm12(kX9, kX0, 4U, true);
+                        m_cb.cbzLabel(kX9, loopLbl, true);
+                        m_cb.bLabel(doneLbl);
+                        m_cb.bindLabel(advanceLbl);
+                        m_cb.addReg(kX10, kX10, kX0, true);
+                        m_cb.subsReg(kX11, kX11, kX0, true);
+                        m_cb.bCondLabel(kCondHi, loopLbl);
+                        m_cb.bindLabel(doneLbl);
+                    }
                     return true;
                 }
             }
@@ -2997,13 +3035,26 @@ std::expected<std::vector<uint8_t>, std::string> emitProgramAarch64Elf64(const A
                                                                          const SemaResult& sema, DiagSink& diags)
 {
     Aarch64EmitOptions opts;
-    opts.emitLinuxStart = true;
+    opts.targetOs = Aarch64TargetOs::Linux;
     opts.emitObjectOnly = false;
     auto payload = emitProgramAarch64Payload(ast, strings, sema, diags, opts);
     if (!payload) {
         return std::unexpected(payload.error());
     }
     return buildElf64Executable(*payload);
+}
+
+std::expected<std::vector<uint8_t>, std::string>
+emitProgramAarch64FreeBsdElf64(const AstPool& ast, const StringPool& strings, const SemaResult& sema, DiagSink& diags)
+{
+    Aarch64EmitOptions opts;
+    opts.targetOs = Aarch64TargetOs::FreeBsd;
+    opts.emitObjectOnly = false;
+    auto payload = emitProgramAarch64Payload(ast, strings, sema, diags, opts);
+    if (!payload) {
+        return std::unexpected(payload.error());
+    }
+    return buildElf64FreeBsdExecutable(*payload);
 }
 
 } // namespace Stria

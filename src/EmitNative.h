@@ -19,6 +19,8 @@ namespace Stria {
 enum class NativeTarget : uint8_t {
     X86_64LinuxElf = 0,
     Aarch64LinuxElf,
+    X86_64FreeBsdElf,
+    Aarch64FreeBsdElf,
     Wasm32,
     Wasm64,
     X86_64WindowsPe,
