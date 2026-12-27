@@ -1,0 +1,1749 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// C11 type definitions, drop and container helpers, kernel SPIR-V tables, prototypes, and entry wrappers.
+
+module emit_c_types
+
+import ast
+import captures
+import diag
+import emit_c_model
+import intern
+import rvsdg
+import sema
+import spirv_emit
+import types
+
+fn emit_simd_sat_fn(
+    inout out: String,
+    vt: Str,
+    et: Str,
+    uty: Str,
+    tag: Str,
+    n: u32,
+    bits: u32,
+    is_signed: bool,
+    is_sub: bool,
+) needs Alloc {
+    let total_bytes = n * (bits / 8u32)
+    let is_pow2_bytes = (total_bytes > 0u32) and ((total_bytes & (total_bytes - 1u32)) == 0u32)
+    let has_sse2_sat = is_pow2_bytes and ((bits == 8u32) or (bits == 16u32)) and (total_bytes >= 16u32) and ((total_bytes % 16u32) == 0u32)
+    let op_name = if is_sub { "_ssub" } else { "_sadd" }
+    let scalar_fn = if is_sub { "stria_ssub_" } else { "stria_sadd_" }
+
+    String.push_str(inout out, "STRIA_MAYBE_UNUSED static inline ")
+    String.push_str(inout out, vt)
+    String.push_str(inout out, " ")
+    String.push_str(inout out, vt)
+    String.push_str(inout out, op_name)
+    String.push_str(inout out, "(")
+    String.push_str(inout out, vt)
+    String.push_str(inout out, " a, ")
+    String.push_str(inout out, vt)
+    String.push_str(inout out, " b) {\n    ")
+    String.push_str(inout out, vt)
+    String.push_str(inout out, " r;\n")
+    if !is_pow2_bytes {
+        String.push_str(inout out, "    for (size_t i = 0; i < ")
+        emit_c_model.append_u64_dec(inout out, u64.from(n))
+        String.push_str(inout out, "u; ++i) { r.v[i] = ")
+        String.push_str(inout out, scalar_fn)
+        String.push_str(inout out, tag)
+        String.push_str(inout out, "(a.v[i], b.v[i]); }\n    return r;\n}\n")
+        return
+    }
+    if has_sse2_sat {
+        let sse_fn = if bits == 8u32 {
+            if is_signed {
+                if is_sub { "_mm_subs_epi8" } else { "_mm_adds_epi8" }
+            } else if is_sub {
+                "_mm_subs_epu8"
+            } else {
+                "_mm_adds_epu8"
+            }
+        } else if is_signed {
+            if is_sub { "_mm_subs_epi16" } else { "_mm_adds_epi16" }
+        } else if is_sub {
+            "_mm_subs_epu16"
+        } else {
+            "_mm_adds_epu16"
+        }
+        let chunks = total_bytes / 16u32
+        let elems_per_chunk = 16u32 / (bits / 8u32)
+        String.push_str(inout out, "#if defined(__SSE2__)\n")
+        for ci in 0u32..chunks {
+            let off = ci * elems_per_chunk
+            String.push_str(inout out, "    {\n        __m128i va, vb, vr;\n        memcpy(&va, a.v + ")
+            emit_c_model.append_u64_dec(inout out, u64.from(off))
+            String.push_str(inout out, "u, 16u);\n        memcpy(&vb, b.v + ")
+            emit_c_model.append_u64_dec(inout out, u64.from(off))
+            String.push_str(inout out, "u, 16u);\n        vr = ")
+            String.push_str(inout out, sse_fn)
+            String.push_str(inout out, "(va, vb);\n        memcpy(r.v + ")
+            emit_c_model.append_u64_dec(inout out, u64.from(off))
+            String.push_str(inout out, "u, &vr, 16u);\n    }\n")
+        }
+        String.push_str(inout out, "#elif defined(__GNUC__) || defined(__clang__)\n")
+    } else {
+        String.push_str(inout out, "#if defined(__GNUC__) || defined(__clang__)\n")
+    }
+    String.push_str(inout out, "    __extension__ typedef ")
+    String.push_str(inout out, uty)
+    String.push_str(inout out, " stria_gvu __attribute__((vector_size(")
+    emit_c_model.append_u64_dec(inout out, u64.from(total_bytes))
+    String.push_str(inout out, ")));\n")
+    if !is_signed {
+        String.push_str(inout out, "    stria_gvu va, vb, vr;\n    memcpy(&va, a.v, sizeof(va));\n    memcpy(&vb, b.v, sizeof(vb));\n")
+        if is_sub {
+            String.push_str(inout out, "    vr = (va - vb) & (stria_gvu)(va > vb);\n")
+        } else {
+            String.push_str(inout out, "    vr = va + vb;\n    vr |= (stria_gvu)(vr < va);\n")
+        }
+        String.push_str(inout out, "    memcpy(r.v, &vr, sizeof(vr));\n")
+    } else {
+        let signed_max_lit = if bits == 8u32 {
+            "0x7fu"
+        } else if bits == 16u32 {
+            "0x7fffu"
+        } else if bits == 32u32 {
+            "0x7fffffffu"
+        } else {
+            "0x7fffffffffffffffULL"
+        }
+        String.push_str(inout out, "    __extension__ typedef ")
+        String.push_str(inout out, et)
+        String.push_str(inout out, " stria_gvs __attribute__((vector_size(")
+        emit_c_model.append_u64_dec(inout out, u64.from(total_bytes))
+        String.push_str(inout out, ")));\n    stria_gvu ua, ub, ur, sat, ov;\n    stria_gvs sa, sb, sr;\n    stria_gvs zero = {0};\n")
+        String.push_str(inout out, "    memcpy(&ua, a.v, sizeof(ua));\n    memcpy(&ub, b.v, sizeof(ub));\n    ur = ")
+        String.push_str(inout out, if is_sub { "ua - ub" } else { "ua + ub" })
+        String.push_str(inout out, ";\n    memcpy(&sa, &ua, sizeof(sa));\n    memcpy(&sb, &ub, sizeof(sb));\n    memcpy(&sr, &ur, sizeof(sr));\n    ov = (stria_gvu)(")
+        String.push_str(inout out, if is_sub { "((sa ^ sb) & (sa ^ sr))" } else { "((sa ^ sr) & (sb ^ sr))" })
+        String.push_str(inout out, " < zero);\n    sat = (")
+        String.push_str(inout out, uty)
+        String.push_str(inout out, ")")
+        String.push_str(inout out, signed_max_lit)
+        String.push_str(inout out, " + (ua >> ")
+        emit_c_model.append_u64_dec(inout out, u64.from(bits - 1u32))
+        String.push_str(inout out, "u);\n    ur = (ur & ~ov) | (sat & ov);\n    memcpy(r.v, &ur, sizeof(ur));\n")
+    }
+    String.push_str(inout out, "#else\n    for (size_t i = 0; i < ")
+    emit_c_model.append_u64_dec(inout out, u64.from(n))
+    String.push_str(inout out, "u; ++i) { r.v[i] = ")
+    String.push_str(inout out, scalar_fn)
+    String.push_str(inout out, tag)
+    String.push_str(inout out, "(a.v[i], b.v[i]); }\n#endif\n    return r;\n}\n")
+}
+
+fn emit_simd_helpers(inout em: emit_c_model.Emitter, in tp: types.TypePool, in strings: intern.StringInterner, tid: u32) needs Alloc {
+    let p = usize.from(types.payload_of(tp, tid))
+    let elem = tp.simd_vecs[p].elem
+    let n = tp.simd_vecs[p].lanes
+    let vt_s = emit_c_model.c_type(tp, strings, tid)
+    let et_s = emit_c_model.c_type(tp, strings, elem)
+    let vt = String.as_str(vt_s)
+    let et = String.as_str(et_s)
+    let ek = types.kind_of(tp, elem)
+    let is_flt = types.is_float(tp, elem)
+    let is_f32 = ek == types.TK_F32
+    let is_signed = types.is_signed_int(tp, elem)
+
+    String.push_str(inout em.out, "STRIA_MAYBE_UNUSED static inline ")
+    String.push_str(inout em.out, vt)
+    String.push_str(inout em.out, " ")
+    String.push_str(inout em.out, vt)
+    String.push_str(inout em.out, "_splat(")
+    String.push_str(inout em.out, et)
+    String.push_str(inout em.out, " x) {\n    ")
+    String.push_str(inout em.out, vt)
+    String.push_str(inout em.out, " r;\n    for (size_t i = 0; i < ")
+    emit_c_model.append_u64_dec(inout em.out, u64.from(n))
+    String.push_str(inout em.out, "u; ++i) { r.v[i] = x; }\n    return r;\n}\n")
+
+    String.push_str(inout em.out, "STRIA_MAYBE_UNUSED static inline bool ")
+    String.push_str(inout em.out, vt)
+    String.push_str(inout em.out, "_eq(")
+    String.push_str(inout em.out, vt)
+    String.push_str(inout em.out, " a, ")
+    String.push_str(inout em.out, vt)
+    String.push_str(inout em.out, " b) {\n    for (size_t i = 0; i < ")
+    emit_c_model.append_u64_dec(inout em.out, u64.from(n))
+    String.push_str(inout em.out, "u; ++i) { if (a.v[i] != b.v[i]) return false; }\n    return true;\n}\n")
+
+    if is_flt {
+        let fmin_fn = if is_f32 { "fminf" } else { "fmin" }
+        let fmax_fn = if is_f32 { "fmaxf" } else { "fmax" }
+        let fabs_fn = if is_f32 { "fabsf" } else { "fabs" }
+        let fma_fn = if is_f32 { "fmaf" } else { "fma" }
+        let zero_lit = if is_f32 { "0.0f" } else { "0.0" }
+        emit_c_model.push_owned(inout em.out, String.fmt("STRIA_MAYBE_UNUSED static inline {} {}_add({} a, {} b) {{ {} r; for (size_t i = 0; i < {}u; ++i) r.v[i] = a.v[i] + b.v[i]; return r; }}\n", vt, vt, vt, vt, vt, n))
+        emit_c_model.push_owned(inout em.out, String.fmt("STRIA_MAYBE_UNUSED static inline {} {}_sub({} a, {} b) {{ {} r; for (size_t i = 0; i < {}u; ++i) r.v[i] = a.v[i] - b.v[i]; return r; }}\n", vt, vt, vt, vt, vt, n))
+        emit_c_model.push_owned(inout em.out, String.fmt("STRIA_MAYBE_UNUSED static inline {} {}_mul({} a, {} b) {{ {} r; for (size_t i = 0; i < {}u; ++i) r.v[i] = a.v[i] * b.v[i]; return r; }}\n", vt, vt, vt, vt, vt, n))
+        emit_c_model.push_owned(inout em.out, String.fmt("STRIA_MAYBE_UNUSED static inline {} {}_div({} a, {} b) {{ {} r; for (size_t i = 0; i < {}u; ++i) r.v[i] = a.v[i] / b.v[i]; return r; }}\n", vt, vt, vt, vt, vt, n))
+        emit_c_model.push_owned(inout em.out, String.fmt("STRIA_MAYBE_UNUSED static inline {} {}_scale({} a, {} s) {{ {} r; for (size_t i = 0; i < {}u; ++i) r.v[i] = a.v[i] * s; return r; }}\n", vt, vt, vt, et, vt, n))
+        emit_c_model.push_owned(inout em.out, String.fmt("STRIA_MAYBE_UNUSED static inline {} {}_neg({} a) {{ {} r; for (size_t i = 0; i < {}u; ++i) r.v[i] = -a.v[i]; return r; }}\n", vt, vt, vt, vt, n))
+        emit_c_model.push_owned(inout em.out, String.fmt("STRIA_MAYBE_UNUSED static inline {} {}_min({} a, {} b) {{ {} r; for (size_t i = 0; i < {}u; ++i) r.v[i] = {}(a.v[i], b.v[i]); return r; }}\n", vt, vt, vt, vt, vt, n, fmin_fn))
+        emit_c_model.push_owned(inout em.out, String.fmt("STRIA_MAYBE_UNUSED static inline {} {}_max({} a, {} b) {{ {} r; for (size_t i = 0; i < {}u; ++i) r.v[i] = {}(a.v[i], b.v[i]); return r; }}\n", vt, vt, vt, vt, vt, n, fmax_fn))
+        emit_c_model.push_owned(inout em.out, String.fmt("STRIA_MAYBE_UNUSED static inline {} {}_abs({} a) {{ {} r; for (size_t i = 0; i < {}u; ++i) r.v[i] = {}(a.v[i]); return r; }}\n", vt, vt, vt, vt, n, fabs_fn))
+        emit_c_model.push_owned(inout em.out, String.fmt("STRIA_MAYBE_UNUSED static inline {} {}_fma({} a, {} b, {} c) {{ {} r; for (size_t i = 0; i < {}u; ++i) r.v[i] = {}(a.v[i], b.v[i], c.v[i]); return r; }}\n", vt, vt, vt, vt, vt, vt, n, fma_fn))
+        emit_c_model.push_owned(inout em.out, String.fmt("STRIA_MAYBE_UNUSED static inline {} {}_dot({} a, {} b) {{ {} acc = {}; for (size_t i = 0; i < {}u; ++i) acc += a.v[i] * b.v[i]; return acc; }}\n", et, vt, vt, vt, et, zero_lit, n))
+        emit_c_model.push_owned(inout em.out, String.fmt("STRIA_MAYBE_UNUSED static inline {} {}_sum({} a) {{ {} acc = {}; for (size_t i = 0; i < {}u; ++i) acc += a.v[i]; return acc; }}\n\n", et, vt, vt, et, zero_lit, n))
+        return
+    }
+
+    let tag = emit_c_model.type_short_tag(ek)
+    let uty = emit_c_model.unsigned_c_type_for_int_kind(ek)
+    let bits = emit_c_model.elem_bits_for_simd_kind(ek)
+    emit_c_model.push_owned(inout em.out, String.fmt("STRIA_MAYBE_UNUSED static inline {} {}_wadd({} a, {} b) {{ {} r; for (size_t i = 0; i < {}u; ++i) r.v[i] = stria_wadd_{}(a.v[i], b.v[i]); return r; }}\n", vt, vt, vt, vt, vt, n, tag))
+    emit_c_model.push_owned(inout em.out, String.fmt("STRIA_MAYBE_UNUSED static inline {} {}_wsub({} a, {} b) {{ {} r; for (size_t i = 0; i < {}u; ++i) r.v[i] = stria_wsub_{}(a.v[i], b.v[i]); return r; }}\n", vt, vt, vt, vt, vt, n, tag))
+    emit_c_model.push_owned(inout em.out, String.fmt("STRIA_MAYBE_UNUSED static inline {} {}_wmul({} a, {} b) {{ {} r; for (size_t i = 0; i < {}u; ++i) r.v[i] = stria_wmul_{}(a.v[i], b.v[i]); return r; }}\n", vt, vt, vt, vt, vt, n, tag))
+    emit_simd_sat_fn(inout em.out, vt, et, uty, tag, n, bits, is_signed, false)
+    emit_simd_sat_fn(inout em.out, vt, et, uty, tag, n, bits, is_signed, true)
+    emit_c_model.push_owned(inout em.out, String.fmt("STRIA_MAYBE_UNUSED static inline {} {}_bitand({} a, {} b) {{ {} r; for (size_t i = 0; i < {}u; ++i) r.v[i] = ({})(({})a.v[i] & ({})b.v[i]); return r; }}\n", vt, vt, vt, vt, vt, n, et, uty, uty))
+    emit_c_model.push_owned(inout em.out, String.fmt("STRIA_MAYBE_UNUSED static inline {} {}_bitor({} a, {} b) {{ {} r; for (size_t i = 0; i < {}u; ++i) r.v[i] = ({})(({})a.v[i] | ({})b.v[i]); return r; }}\n", vt, vt, vt, vt, vt, n, et, uty, uty))
+    emit_c_model.push_owned(inout em.out, String.fmt("STRIA_MAYBE_UNUSED static inline {} {}_bitxor({} a, {} b) {{ {} r; for (size_t i = 0; i < {}u; ++i) r.v[i] = ({})(({})a.v[i] ^ ({})b.v[i]); return r; }}\n", vt, vt, vt, vt, vt, n, et, uty, uty))
+    emit_c_model.push_owned(inout em.out, String.fmt("STRIA_MAYBE_UNUSED static inline {} {}_bitnot({} a) {{ {} r; for (size_t i = 0; i < {}u; ++i) r.v[i] = ({})(~({})a.v[i]); return r; }}\n", vt, vt, vt, vt, n, et, uty))
+    emit_c_model.push_owned(inout em.out, String.fmt("STRIA_MAYBE_UNUSED static inline {} {}_min({} a, {} b) {{ {} r; for (size_t i = 0; i < {}u; ++i) r.v[i] = (a.v[i] < b.v[i]) ? a.v[i] : b.v[i]; return r; }}\n", vt, vt, vt, vt, vt, n))
+    emit_c_model.push_owned(inout em.out, String.fmt("STRIA_MAYBE_UNUSED static inline {} {}_max({} a, {} b) {{ {} r; for (size_t i = 0; i < {}u; ++i) r.v[i] = (a.v[i] > b.v[i]) ? a.v[i] : b.v[i]; return r; }}\n", vt, vt, vt, vt, vt, n))
+    emit_c_model.push_owned(inout em.out, String.fmt("STRIA_MAYBE_UNUSED static inline {} {}_sum({} a) {{ {} acc = 0; for (size_t i = 0; i < {}u; ++i) acc = stria_wadd_{}(acc, a.v[i]); return acc; }}\n", et, vt, vt, et, n, tag))
+    emit_c_model.push_owned(inout em.out, String.fmt("STRIA_MAYBE_UNUSED static inline uint32_t {}_bitmask({} a) {{ uint32_t m = 0u; for (size_t i = 0; i < {}u; ++i) {{ {} u = 0; memcpy(&u, &a.v[i], sizeof(u)); m |= ((uint32_t)((u >> {}u) & 1u)) << i; }} return m; }}\n", vt, vt, n, uty, bits - 1u32))
+    if is_signed {
+        let smin = emit_c_model.signed_min_macro_for_kind(ek)
+        let smax = emit_c_model.signed_max_macro_for_kind(ek)
+        emit_c_model.push_owned(inout em.out, String.fmt("STRIA_MAYBE_UNUSED static inline {} {}_abs({} a) {{ {} r; for (size_t i = 0; i < {}u; ++i) {{ if (a.v[i] == {}) {{ r.v[i] = {}; }} else if (a.v[i] < 0) {{ r.v[i] = ({})(-a.v[i]); }} else {{ r.v[i] = a.v[i]; }} }} return r; }}\n", vt, vt, vt, vt, n, smin, smax, et))
+    }
+    String.push_str(inout em.out, "\n")
+}
+
+fn emit_value_eq_check(
+    inout out: String,
+    in tp: types.TypePool,
+    in strings: intern.StringInterner,
+    a_expr: Str,
+    b_expr: Str,
+    tid: u32,
+    ind: u32,
+    depth: u32,
+) needs Alloc {
+    let k = types.kind_of(tp, tid)
+    if (k == types.TK_UNIT) or (k == types.TK_ERROR) or (k == types.TK_NEVER) { return }
+    let p = usize.from(types.payload_of(tp, tid))
+    if k == types.TK_DISTINCT {
+        let na = String.fmt("({}).v", a_expr)
+        let nb = String.fmt("({}).v", b_expr)
+        emit_value_eq_check(inout out, tp, strings, String.as_str(na), String.as_str(nb), tp.distincts[p].underlying, ind, depth)
+        return
+    }
+    if k == types.TK_SIMD_VEC {
+        let ct = emit_c_model.c_type(tp, strings, tid)
+        emit_c_model.push_indent(inout out, ind)
+        emit_c_model.push_owned(inout out, String.fmt("if (!{}_eq({}, {})) return false;\n", String.as_str(ct), a_expr, b_expr))
+        return
+    }
+    if k == types.TK_ID {
+        emit_c_model.push_indent(inout out, ind)
+        emit_c_model.push_owned(inout out, String.fmt("if (({}).slot != ({}).slot || ({}).gen != ({}).gen) return false;\n", a_expr, b_expr, a_expr, b_expr))
+        return
+    }
+    if types.is_endian_int(tp, tid) {
+        let ct = emit_c_model.c_type(tp, strings, tid)
+        emit_c_model.push_indent(inout out, ind)
+        emit_c_model.push_owned(inout out, String.fmt("{{ {} _ea{} = ({}); {} _eb{} = ({}); if (memcmp(&_ea{}, &_eb{}, sizeof(_ea{})) != 0) return false; }}\n", String.as_str(ct), depth, a_expr, String.as_str(ct), depth, b_expr, depth, depth, depth))
+        return
+    }
+    if k == types.TK_ARRAY {
+        let ai = tp.arrays[p]
+        let iv = String.fmt("_i{}", depth)
+        emit_c_model.push_indent(inout out, ind)
+        emit_c_model.push_owned(inout out, String.fmt("for (size_t {} = 0; {} < {}u; ++{}) {{\n", String.as_str(iv), String.as_str(iv), ai.length, String.as_str(iv)))
+        let na = String.fmt("({}).data[{}]", a_expr, String.as_str(iv))
+        let nb = String.fmt("({}).data[{}]", b_expr, String.as_str(iv))
+        emit_value_eq_check(inout out, tp, strings, String.as_str(na), String.as_str(nb), ai.elem, ind + 1u32, depth + 1u32)
+        emit_c_model.push_indent(inout out, ind)
+        String.push_str(inout out, "}\n")
+        return
+    }
+    if k == types.TK_TUPLE {
+        for i in 0usize..Vec.len(tp.tuples[p].elems) {
+            let na = String.fmt("({}).f{}", a_expr, i)
+            let nb = String.fmt("({}).f{}", b_expr, i)
+            emit_value_eq_check(inout out, tp, strings, String.as_str(na), String.as_str(nb), tp.tuples[p].elems[i], ind, depth + 1u32)
+        }
+        return
+    }
+    if k == types.TK_OPTION {
+        let inner = tp.options[p]
+        emit_c_model.push_indent(inout out, ind)
+        emit_c_model.push_owned(inout out, String.fmt("if (({}).has_value != ({}).has_value) return false;\n", a_expr, b_expr))
+        emit_c_model.push_indent(inout out, ind)
+        emit_c_model.push_owned(inout out, String.fmt("if (({}).has_value) {{\n", a_expr))
+        let na = String.fmt("({}).value", a_expr)
+        let nb = String.fmt("({}).value", b_expr)
+        emit_value_eq_check(inout out, tp, strings, String.as_str(na), String.as_str(nb), inner, ind + 1u32, depth + 1u32)
+        emit_c_model.push_indent(inout out, ind)
+        String.push_str(inout out, "}\n")
+        return
+    }
+    if k == types.TK_ENUM {
+        if tp.enums[p].is_open_extern_c {
+            emit_c_model.push_indent(inout out, ind)
+            emit_c_model.push_owned(inout out, String.fmt("if ((int64_t)({}) != (int64_t)({})) return false;\n", a_expr, b_expr))
+            return
+        }
+        emit_c_model.push_indent(inout out, ind)
+        emit_c_model.push_owned(inout out, String.fmt("if (({}).tag != ({}).tag) return false;\n", a_expr, b_expr))
+        return
+    }
+    if k == types.TK_STRUCT {
+        let sl = types.struct_layout_of(tp, tid)
+        let ct = emit_c_model.c_type(tp, strings, tid)
+        if tp.structs[p].layout_kind == types.LAYOUT_PACKED {
+            for i in 0usize..Vec.len(tp.structs[p].fields) {
+                let fnm = intern.get(strings, tp.structs[p].fields[i].name)
+                let na = String.fmt("{}_get_{}({})", String.as_str(ct), fnm, a_expr)
+                let nb = String.fmt("{}_get_{}({})", String.as_str(ct), fnm, b_expr)
+                emit_value_eq_check(inout out, tp, strings, String.as_str(na), String.as_str(nb), tp.structs[p].fields[i].ty, ind, depth + 1u32)
+            }
+            return
+        }
+        for i in 0usize..Vec.len(tp.structs[p].fields) {
+            let fnm = intern.get(strings, tp.structs[p].fields[i].name)
+            if sl.valid and (i < Vec.len(sl.fields)) and sl.fields[i].is_strided_std140_array {
+                var ft = tp.structs[p].fields[i].ty
+                loop {
+                    if types.kind_of(tp, ft) != types.TK_DISTINCT { break }
+                    ft = tp.distincts[usize.from(types.payload_of(tp, ft))].underlying
+                }
+                let ai = tp.arrays[usize.from(types.payload_of(tp, ft))]
+                let iv = String.fmt("_i{}", depth)
+                emit_c_model.push_indent(inout out, ind)
+                emit_c_model.push_owned(inout out, String.fmt("for (size_t {} = 0; {} < {}u; ++{}) {{\n", String.as_str(iv), String.as_str(iv), ai.length, String.as_str(iv)))
+                let na = String.fmt("({}).f_{}[{}].v", a_expr, fnm, String.as_str(iv))
+                let nb = String.fmt("({}).f_{}[{}].v", b_expr, fnm, String.as_str(iv))
+                emit_value_eq_check(inout out, tp, strings, String.as_str(na), String.as_str(nb), ai.elem, ind + 1u32, depth + 1u32)
+                emit_c_model.push_indent(inout out, ind)
+                String.push_str(inout out, "}\n")
+            } else {
+                let na = String.fmt("({}).f_{}", a_expr, fnm)
+                let nb = String.fmt("({}).f_{}", b_expr, fnm)
+                emit_value_eq_check(inout out, tp, strings, String.as_str(na), String.as_str(nb), tp.structs[p].fields[i].ty, ind, depth + 1u32)
+            }
+        }
+        return
+    }
+    emit_c_model.push_indent(inout out, ind)
+    emit_c_model.push_owned(inout out, String.fmt("if (({}) != ({})) return false;\n", a_expr, b_expr))
+}
+
+fn emit_packed_field_helpers(inout em: emit_c_model.Emitter, in tp: types.TypePool, in strings: intern.StringInterner, tid: u32, in sl: types.StructLayout) needs Alloc {
+    let p = usize.from(types.payload_of(tp, tid))
+    let ct_s = emit_c_model.c_type(tp, strings, tid)
+    let ct = String.as_str(ct_s)
+    let n = Vec.len(tp.structs[p].fields)
+    for i in 0usize..n {
+        if i >= Vec.len(sl.fields) { break }
+        let f_name = intern.get(strings, tp.structs[p].fields[i].name)
+        let f_ty = tp.structs[p].fields[i].ty
+        let fl = sl.fields[i]
+        let fty_s = emit_c_model.c_type(tp, strings, f_ty)
+        let fty = String.as_str(fty_s)
+        let fk = types.kind_of(tp, f_ty)
+
+        emit_c_model.push_owned(inout em.out, String.fmt("STRIA_MAYBE_UNUSED static inline {} {}_get_{}({} s) {{\n", fty, ct, f_name, ct))
+        if fk == types.TK_BOOL {
+            emit_c_model.push_owned(inout em.out, String.fmt("    return stria_bits_read(s._bytes, {}u, 1u) != 0u;\n", fl.bit_offset))
+        } else if (fk == types.TK_BIT_UINT) or types.is_unsigned_int(tp, f_ty) {
+            emit_c_model.push_owned(inout em.out, String.fmt("    return ({})stria_bits_read(s._bytes, {}u, {}u);\n", fty, fl.bit_offset, fl.bit_width))
+        } else if types.is_signed_int(tp, f_ty) {
+            let uty = emit_c_model.unsigned_c_type_for_int_kind(fk)
+            emit_c_model.push_owned(inout em.out, String.fmt("    {} u = ({})stria_bits_read(s._bytes, {}u, {}u);\n    {} out = 0;\n    memcpy(&out, &u, sizeof(out));\n    return out;\n", uty, uty, fl.bit_offset, fl.bit_width, fty))
+        } else if fk == types.TK_F32 {
+            emit_c_model.push_owned(inout em.out, String.fmt("    uint32_t u = (uint32_t)stria_bits_read(s._bytes, {}u, 32u);\n    float out = 0.0f;\n    memcpy(&out, &u, 4u);\n    return out;\n", fl.bit_offset))
+        } else if fk == types.TK_F64 {
+            emit_c_model.push_owned(inout em.out, String.fmt("    uint64_t u = stria_bits_read(s._bytes, {}u, 64u);\n    double out = 0.0;\n    memcpy(&out, &u, 8u);\n    return out;\n", fl.bit_offset))
+        } else if types.is_endian_int(tp, f_ty) {
+            emit_c_model.push_owned(inout em.out, String.fmt("    {} out = {{0}};\n    stria_bits_copy(out.bytes, 0u, s._bytes, {}u, {}u);\n    return out;\n", fty, fl.bit_offset, fl.bit_width))
+        } else if fk == types.TK_STRUCT {
+            emit_c_model.push_owned(inout em.out, String.fmt("    {} out = {{0}};\n    stria_bits_copy(out._bytes, 0u, s._bytes, {}u, {}u);\n    return out;\n", fty, fl.bit_offset, fl.bit_width))
+        }
+        String.push_str(inout em.out, "}\n")
+
+        emit_c_model.push_owned(inout em.out, String.fmt("STRIA_MAYBE_UNUSED static inline void {}_set_{}({}* s, {} val) {{\n", ct, f_name, ct, fty))
+        if fk == types.TK_BOOL {
+            emit_c_model.push_owned(inout em.out, String.fmt("    stria_bits_write(s->_bytes, {}u, 1u, val ? 1ULL : 0ULL);\n", fl.bit_offset))
+        } else if (fk == types.TK_BIT_UINT) or types.is_unsigned_int(tp, f_ty) {
+            emit_c_model.push_owned(inout em.out, String.fmt("    stria_bits_write(s->_bytes, {}u, {}u, (uint64_t)val);\n", fl.bit_offset, fl.bit_width))
+        } else if types.is_signed_int(tp, f_ty) {
+            let uty = emit_c_model.unsigned_c_type_for_int_kind(fk)
+            emit_c_model.push_owned(inout em.out, String.fmt("    {} u = 0;\n    memcpy(&u, &val, sizeof(u));\n    stria_bits_write(s->_bytes, {}u, {}u, (uint64_t)u);\n", uty, fl.bit_offset, fl.bit_width))
+        } else if fk == types.TK_F32 {
+            emit_c_model.push_owned(inout em.out, String.fmt("    uint32_t u = 0;\n    memcpy(&u, &val, 4u);\n    stria_bits_write(s->_bytes, {}u, 32u, (uint64_t)u);\n", fl.bit_offset))
+        } else if fk == types.TK_F64 {
+            emit_c_model.push_owned(inout em.out, String.fmt("    uint64_t u = 0;\n    memcpy(&u, &val, 8u);\n    stria_bits_write(s->_bytes, {}u, 64u, u);\n", fl.bit_offset))
+        } else if types.is_endian_int(tp, f_ty) {
+            emit_c_model.push_owned(inout em.out, String.fmt("    stria_bits_copy(s->_bytes, {}u, val.bytes, 0u, {}u);\n", fl.bit_offset, fl.bit_width))
+        } else if fk == types.TK_STRUCT {
+            emit_c_model.push_owned(inout em.out, String.fmt("    stria_bits_copy(s->_bytes, {}u, val._bytes, 0u, {}u);\n", fl.bit_offset, fl.bit_width))
+        }
+        String.push_str(inout em.out, "}\n")
+    }
+    String.push_str(inout em.out, "\n")
+}
+
+fn emit_type_def_recursive(
+    inout em: emit_c_model.Emitter,
+    in tp: types.TypePool,
+    in strings: intern.StringInterner,
+    tid: u32,
+    inout emitted: Vec[u8],
+) needs Alloc {
+    let idx = usize.from(tid)
+    if (tid == types.TY_ERROR) or (idx >= Vec.len(emitted)) or (emitted[idx] != 0u8) {
+        return
+    }
+    let k = types.kind_of(tp, tid)
+    let p = usize.from(types.payload_of(tp, tid))
+    if k == types.TK_SIMD_VEC {
+        emitted[idx] = 1u8
+        let sv = tp.simd_vecs[p]
+        let lay = types.layout_of(tp, tid)
+        let vt = emit_c_model.c_type(tp, strings, tid)
+        let et = emit_c_model.c_type(tp, strings, sv.elem)
+        emit_c_model.push_owned(inout em.out, String.fmt("struct {} {{\n    _Alignas({}) {} v[{}];\n}};\n", String.as_str(vt), lay.align, String.as_str(et), sv.lanes))
+        emit_c_model.push_owned(inout em.out, String.fmt("_Static_assert(sizeof({}) == {}u, \"simd size mismatch\");\n", String.as_str(vt), lay.size))
+        emit_c_model.push_owned(inout em.out, String.fmt("_Static_assert(_Alignof({}) == {}u, \"simd align mismatch\");\n\n", String.as_str(vt), lay.align))
+        emit_simd_helpers(inout em, tp, strings, tid)
+        return
+    }
+    if k == types.TK_STRUCT {
+        emitted[idx] = 1u8
+        if tp.structs[p].is_extern_c and (!tp.structs[p].is_opaque) {
+            return
+        }
+        let ct = emit_c_model.c_type(tp, strings, tid)
+        if tp.structs[p].is_opaque {
+            emit_c_model.push_owned(inout em.out, String.fmt("struct {} {{\n    void* ptr;\n}};\n\n", String.as_str(ct)))
+            return
+        }
+        let fn_len = Vec.len(tp.structs[p].fields)
+        for fi in 0usize..fn_len {
+            emit_type_def_recursive(inout em, tp, strings, tp.structs[p].fields[fi].ty, inout emitted)
+        }
+        let sl = types.struct_layout_of(tp, tid)
+        if (tp.structs[p].layout_kind == types.LAYOUT_PACKED) and sl.valid {
+            emit_c_model.push_owned(inout em.out, String.fmt("struct {} {{\n    uint8_t _bytes[{}];\n}};\n", String.as_str(ct), sl.size))
+            emit_c_model.push_owned(inout em.out, String.fmt("_Static_assert(sizeof({}) == {}u, \"packed size mismatch\");\n", String.as_str(ct), sl.size))
+            emit_c_model.push_owned(inout em.out, String.fmt("_Static_assert(_Alignof({}) == 1u, \"packed align mismatch\");\n\n", String.as_str(ct)))
+            emit_packed_field_helpers(inout em, tp, strings, tid, sl)
+        } else {
+            let explicit_layout = tp.structs[p].is_zero_pad or
+                (tp.structs[p].layout_kind == types.LAYOUT_STD140) or
+                (tp.structs[p].layout_kind == types.LAYOUT_STD430) or
+                (tp.structs[p].explicit_align != 0u64)
+            emit_c_model.push_owned(inout em.out, String.fmt("struct {} {{\n", String.as_str(ct)))
+            if fn_len == 0usize {
+                if explicit_layout and sl.valid and (sl.align > 1u64) {
+                    emit_c_model.push_owned(inout em.out, String.fmt("    _Alignas({}) uint8_t _empty;\n", sl.align))
+                } else {
+                    String.push_str(inout em.out, "    uint8_t _empty;\n")
+                }
+                if explicit_layout and sl.valid and (sl.size > 1u64) {
+                    emit_c_model.push_owned(inout em.out, String.fmt("    uint8_t _pad0[{}];\n", sl.size - 1u64))
+                }
+            } else if explicit_layout and sl.valid and (Vec.len(sl.fields) == fn_len) {
+                var cursor: u64 = 0u64
+                var pad_idx: u32 = 0u32
+                let has_order = Vec.len(sl.physical_order) == fn_len
+                for pi in 0usize..fn_len {
+                    let i = if has_order { usize.from(sl.physical_order[pi]) } else { pi }
+                    let f_ty = tp.structs[p].fields[i].ty
+                    let f_nm = intern.get(strings, tp.structs[p].fields[i].name)
+                    let fl = sl.fields[i]
+                    if fl.byte_offset > cursor {
+                        emit_c_model.push_owned(inout em.out, String.fmt("    uint8_t _pad{}[{}];\n", pad_idx, fl.byte_offset - cursor))
+                        pad_idx = pad_idx + 1u32
+                        cursor = fl.byte_offset
+                    }
+                    let align_pfx = if (pi == 0usize) and (sl.align > 1u64) {
+                        String.fmt("_Alignas({}) ", sl.align)
+                    } else {
+                        String.new()
+                    }
+                    if fl.is_strided_std140_array {
+                        var ft = f_ty
+                        loop {
+                            if types.kind_of(tp, ft) != types.TK_DISTINCT { break }
+                            ft = tp.distincts[usize.from(types.payload_of(tp, ft))].underlying
+                        }
+                        let ai = tp.arrays[usize.from(types.payload_of(tp, ft))]
+                        let elem_sz = types.layout_of(tp, ai.elem).size
+                        let ec = emit_c_model.c_type(tp, strings, ai.elem)
+                        emit_c_model.push_owned(inout em.out, String.fmt("    {}struct {{ _Alignas({}) {} v; uint8_t _pad[{}]; }} f_{}[{}];\n", String.as_str(align_pfx), fl.align, String.as_str(ec), fl.array_stride - elem_sz, f_nm, ai.length))
+                        cursor = cursor + fl.byte_size
+                    } else {
+                        let fc = emit_c_model.c_type(tp, strings, f_ty)
+                        emit_c_model.push_owned(inout em.out, String.fmt("    {}{} f_{};\n", String.as_str(align_pfx), String.as_str(fc), f_nm))
+                        let cfl = types.layout_of(tp, f_ty)
+                        cursor = cursor + (if cfl.valid { cfl.size } else { fl.byte_size })
+                    }
+                }
+                if sl.size > cursor {
+                    emit_c_model.push_owned(inout em.out, String.fmt("    uint8_t _pad{}[{}];\n", pad_idx, sl.size - cursor))
+                }
+            } else if sl.valid and (Vec.len(sl.physical_order) == fn_len) {
+                for pi in 0usize..fn_len {
+                    let i = usize.from(sl.physical_order[pi])
+                    let fc = emit_c_model.c_type(tp, strings, tp.structs[p].fields[i].ty)
+                    let f_nm = intern.get(strings, tp.structs[p].fields[i].name)
+                    emit_c_model.push_owned(inout em.out, String.fmt("    {} f_{};\n", String.as_str(fc), f_nm))
+                }
+            } else {
+                for i in 0usize..fn_len {
+                    let fc = emit_c_model.c_type(tp, strings, tp.structs[p].fields[i].ty)
+                    let f_nm = intern.get(strings, tp.structs[p].fields[i].name)
+                    emit_c_model.push_owned(inout em.out, String.fmt("    {} f_{};\n", String.as_str(fc), f_nm))
+                }
+            }
+            String.push_str(inout em.out, "};\n")
+            if explicit_layout and sl.valid {
+                emit_c_model.push_owned(inout em.out, String.fmt("_Static_assert(sizeof({}) == {}u, \"layout size mismatch\");\n", String.as_str(ct), sl.size))
+                emit_c_model.push_owned(inout em.out, String.fmt("_Static_assert(_Alignof({}) == {}u, \"layout align mismatch\");\n", String.as_str(ct), sl.align))
+                for i in 0usize..fn_len {
+                    if i < Vec.len(sl.fields) {
+                        let f_nm = intern.get(strings, tp.structs[p].fields[i].name)
+                        emit_c_model.push_owned(inout em.out, String.fmt("_Static_assert(offsetof({}, f_{}) == {}u, \"layout offset mismatch\");\n", String.as_str(ct), f_nm, sl.fields[i].byte_offset))
+                    }
+                }
+            }
+            String.push_str(inout em.out, "\n")
+            if (tp.structs[p].layout_kind == types.LAYOUT_STD140) and sl.valid {
+                for i in 0usize..fn_len {
+                    if (i >= Vec.len(sl.fields)) or (!sl.fields[i].is_strided_std140_array) { continue }
+                    let f_ty = tp.structs[p].fields[i].ty
+                    let f_nm = intern.get(strings, tp.structs[p].fields[i].name)
+                    var ft = f_ty
+                    var unwrap = String.new()
+                    loop {
+                        if types.kind_of(tp, ft) != types.TK_DISTINCT { break }
+                        String.push_str(inout unwrap, ".v")
+                        ft = tp.distincts[usize.from(types.payload_of(tp, ft))].underlying
+                    }
+                    let ai = tp.arrays[usize.from(types.payload_of(tp, ft))]
+                    let fct = emit_c_model.c_type(tp, strings, f_ty)
+                    emit_c_model.push_owned(inout em.out, String.fmt("STRIA_MAYBE_UNUSED static inline {} {}_get_{}({} s) {{\n    {} out = {{0}};\n    for (size_t i = 0; i < {}u; ++i) {{ out{}.data[i] = s.f_{}[i].v; }}\n    return out;\n}}\n", String.as_str(fct), String.as_str(ct), f_nm, String.as_str(ct), String.as_str(fct), ai.length, String.as_str(unwrap), f_nm))
+                    emit_c_model.push_owned(inout em.out, String.fmt("STRIA_MAYBE_UNUSED static inline void {}_set_{}({}* s, {} val) {{\n    for (size_t i = 0; i < {}u; ++i) {{\n        memset(&s->f_{}[i], 0, sizeof(s->f_{}[i]));\n        s->f_{}[i].v = val{}.data[i];\n    }}\n}}\n\n", String.as_str(ct), f_nm, String.as_str(ct), String.as_str(fct), ai.length, f_nm, f_nm, f_nm, String.as_str(unwrap)))
+                }
+            }
+        }
+        if tp.structs[p].is_flat and tp.structs[p].is_zero_pad {
+            emit_c_model.push_owned(inout em.out, String.fmt("STRIA_MAYBE_UNUSED static inline bool {}_eq({} a, {} b) {{\n    (void)a; (void)b;\n", String.as_str(ct), String.as_str(ct), String.as_str(ct)))
+            emit_value_eq_check(inout em.out, tp, strings, "a", "b", tid, 1u32, 0u32)
+            String.push_str(inout em.out, "    return true;\n}\n\n")
+        }
+        return
+    }
+    if k == types.TK_TABLE {
+        emitted[idx] = 1u8
+        let cn_len = Vec.len(tp.tables[p].cols)
+        for ci in 0usize..cn_len {
+            emit_type_def_recursive(inout em, tp, strings, tp.tables[p].cols[ci].ty, inout emitted)
+        }
+        let tn = emit_c_model.c_type(tp, strings, tid)
+        emit_c_model.push_owned(inout em.out, String.fmt("struct {}_row {{\n", String.as_str(tn)))
+        if cn_len == 0usize {
+            String.push_str(inout em.out, "    uint8_t _empty;\n")
+        } else {
+            for ci in 0usize..cn_len {
+                let cc = emit_c_model.c_type(tp, strings, tp.tables[p].cols[ci].ty)
+                let col_nm = intern.get(strings, tp.tables[p].cols[ci].name)
+                emit_c_model.push_owned(inout em.out, String.fmt("    {} c_{};\n", String.as_str(cc), col_nm))
+            }
+        }
+        String.push_str(inout em.out, "};\n\n")
+        emit_c_model.push_owned(inout em.out, String.fmt("struct {} {{\n    size_t len;\n    size_t cap;\n    uint64_t epoch;\n    size_t _alive_count;\n    uint32_t* _gen;\n    uint8_t* _alive;\n    uint32_t* _free;\n    size_t _free_len;\n    size_t _free_cap;\n", String.as_str(tn)))
+        for ci in 0usize..cn_len {
+            let cc = emit_c_model.c_type(tp, strings, tp.tables[p].cols[ci].ty)
+            let col_nm = intern.get(strings, tp.tables[p].cols[ci].name)
+            emit_c_model.push_owned(inout em.out, String.fmt("    {}* c_{};\n", String.as_str(cc), col_nm))
+        }
+        String.push_str(inout em.out, "};\n\n")
+        emit_c_model.push_owned(inout em.out, String.fmt("struct stria_id_{} {{\n    uint32_t slot;\n    uint32_t gen;\n}};\n\n", tid))
+        return
+    }
+    if k == types.TK_TABLE_ROW {
+        emitted[idx] = 1u8
+        emit_type_def_recursive(inout em, tp, strings, tp.table_row_targets[p], inout emitted)
+        return
+    }
+    if k == types.TK_ID {
+        emitted[idx] = 1u8
+        emit_type_def_recursive(inout em, tp, strings, tp.ids[p], inout emitted)
+        return
+    }
+    if k == types.TK_VEC {
+        emitted[idx] = 1u8
+        let elem = tp.vecs[p]
+        emit_type_def_recursive(inout em, tp, strings, elem, inout emitted)
+        let ct = emit_c_model.c_type(tp, strings, tid)
+        let ec = emit_c_model.c_type(tp, strings, elem)
+        emit_c_model.push_owned(inout em.out, String.fmt("struct {} {{\n    {}* data;\n    size_t len;\n    size_t cap;\n}};\n\n", String.as_str(ct), String.as_str(ec)))
+        return
+    }
+    if k == types.TK_TEMP_VEC {
+        emitted[idx] = 1u8
+        let elem = tp.temp_vecs[p]
+        emit_type_def_recursive(inout em, tp, strings, elem, inout emitted)
+        let ct = emit_c_model.c_type(tp, strings, tid)
+        let ec = emit_c_model.c_type(tp, strings, elem)
+        emit_c_model.push_owned(inout em.out, String.fmt("struct {} {{\n    {}* data;\n    size_t len;\n    size_t cap;\n}};\n\n", String.as_str(ct), String.as_str(ec)))
+        return
+    }
+    if k == types.TK_ENUM {
+        emitted[idx] = 1u8
+        if tp.enums[p].is_open_extern_c { return }
+        var has_payload = false
+        let vn = Vec.len(tp.enums[p].variants)
+        for vi in 0usize..vn {
+            let pn = Vec.len(tp.enums[p].variants[vi].payloads)
+            for pi in 0usize..pn {
+                emit_type_def_recursive(inout em, tp, strings, tp.enums[p].variants[vi].payloads[pi], inout emitted)
+                has_payload = true
+            }
+        }
+        let ct = emit_c_model.c_type(tp, strings, tid)
+        emit_c_model.push_owned(inout em.out, String.fmt("struct {} {{\n    uint32_t tag;\n", String.as_str(ct)))
+        if has_payload {
+            String.push_str(inout em.out, "    union {\n")
+            for vi in 0usize..vn {
+                let pn = Vec.len(tp.enums[p].variants[vi].payloads)
+                if pn == 0usize { continue }
+                String.push_str(inout em.out, "        struct { ")
+                for pi in 0usize..pn {
+                    let pc = emit_c_model.c_type(tp, strings, tp.enums[p].variants[vi].payloads[pi])
+                    emit_c_model.push_owned(inout em.out, String.fmt("{} p{}; ", String.as_str(pc), pi))
+                }
+                emit_c_model.push_owned(inout em.out, String.fmt("}} v{};\n", vi))
+            }
+            String.push_str(inout em.out, "    } u;\n")
+        }
+        String.push_str(inout em.out, "};\n\n")
+        return
+    }
+    if k == types.TK_DISTINCT {
+        emitted[idx] = 1u8
+        let inner = tp.distincts[p].underlying
+        emit_type_def_recursive(inout em, tp, strings, inner, inout emitted)
+        let ct = emit_c_model.c_type(tp, strings, tid)
+        let ic = emit_c_model.c_type(tp, strings, inner)
+        emit_c_model.push_owned(inout em.out, String.fmt("struct {} {{\n    {} v;\n}};\n\n", String.as_str(ct), String.as_str(ic)))
+        return
+    }
+    if k == types.TK_TUPLE {
+        emitted[idx] = 1u8
+        let en = Vec.len(tp.tuples[p].elems)
+        for i in 0usize..en {
+            emit_type_def_recursive(inout em, tp, strings, tp.tuples[p].elems[i], inout emitted)
+        }
+        let ct = emit_c_model.c_type(tp, strings, tid)
+        emit_c_model.push_owned(inout em.out, String.fmt("struct {} {{\n", String.as_str(ct)))
+        for i in 0usize..en {
+            let ec = emit_c_model.c_type(tp, strings, tp.tuples[p].elems[i])
+            emit_c_model.push_owned(inout em.out, String.fmt("    {} f{};\n", String.as_str(ec), i))
+        }
+        String.push_str(inout em.out, "};\n\n")
+        return
+    }
+    if k == types.TK_OPTION {
+        emitted[idx] = 1u8
+        let inner = tp.options[p]
+        emit_type_def_recursive(inout em, tp, strings, inner, inout emitted)
+        let ct = emit_c_model.c_type(tp, strings, tid)
+        let ic = emit_c_model.c_type(tp, strings, inner)
+        emit_c_model.push_owned(inout em.out, String.fmt("struct {} {{\n    bool has_value;\n    {} value;\n}};\n\n", String.as_str(ct), String.as_str(ic)))
+        return
+    }
+    if k == types.TK_ARRAY {
+        emitted[idx] = 1u8
+        let ai = tp.arrays[p]
+        emit_type_def_recursive(inout em, tp, strings, ai.elem, inout emitted)
+        let ct = emit_c_model.c_type(tp, strings, tid)
+        let ec = emit_c_model.c_type(tp, strings, ai.elem)
+        let arr_len = if ai.length == 0u64 { 1u64 } else { ai.length }
+        emit_c_model.push_owned(inout em.out, String.fmt("struct {} {{\n    {} data[{}];\n}};\n\n", String.as_str(ct), String.as_str(ec), arr_len))
+        return
+    }
+    if k == types.TK_VIEW_SLICE {
+        emitted[idx] = 1u8
+        let vs = tp.view_slices[p]
+        let non_const = vs.is_mut or types.is_interior_mut(tp, vs.elem)
+        let ct = emit_c_model.c_type(tp, strings, tid)
+        let ec = emit_c_model.c_type(tp, strings, vs.elem)
+        emit_c_model.push_owned(inout em.out, String.fmt("struct {} {{\n    {}{}* data;\n    size_t len;\n}};\n\n", String.as_str(ct), if non_const { "" } else { "const " }, String.as_str(ec)))
+        return
+    }
+    if k == types.TK_ATOMIC {
+        emitted[idx] = 1u8
+        let elem = tp.atomics[p]
+        let ct = emit_c_model.c_type(tp, strings, tid)
+        let ce = emit_c_model.c_type(tp, strings, elem)
+        emit_c_model.push_owned(inout em.out, String.fmt("struct {} {{\n    _Atomic({}) v;\n}};\nSTRIA_MAYBE_UNUSED static inline {} {}_new({} val) {{\n    {} a;\n    atomic_init(&a.v, val);\n    return a;\n}}\n\n", String.as_str(ct), String.as_str(ce), String.as_str(ct), String.as_str(ct), String.as_str(ce), String.as_str(ct)))
+        return
+    }
+    if k == types.TK_ERROR_UNION {
+        emitted[idx] = 1u8
+        let vn = Vec.len(tp.error_unions[p].variants)
+        for i in 0usize..vn {
+            emit_type_def_recursive(inout em, tp, strings, tp.error_unions[p].variants[i], inout emitted)
+        }
+        let ct = emit_c_model.c_type(tp, strings, tid)
+        emit_c_model.push_owned(inout em.out, String.fmt("struct {} {{\n    uint32_t tag;\n    union {{\n", String.as_str(ct)))
+        for i in 0usize..vn {
+            let vc = emit_c_model.c_type(tp, strings, tp.error_unions[p].variants[i])
+            emit_c_model.push_owned(inout em.out, String.fmt("        {} v{};\n", String.as_str(vc), i))
+        }
+        String.push_str(inout em.out, "    } u;\n};\n\n")
+    }
+}
+
+fn add_res_pair(inout ok_tys: Vec[u32], inout err_tys: Vec[u32], ok_ty: u32, err_ty: u32) needs Alloc {
+    if err_ty == types.TY_ERROR { return }
+    let nok = emit_c_model.norm_ok_type(ok_ty)
+    for i in 0usize..Vec.len(ok_tys) {
+        if (ok_tys[i] == nok) and (err_tys[i] == err_ty) { return }
+    }
+    Vec.push(inout ok_tys, nok)
+    Vec.push(inout err_tys, err_ty)
+}
+
+fn fn_types_abi_match(in tp: types.TypePool, a_id: u32, b_id: u32) -> bool {
+    let ap = usize.from(types.payload_of(tp, a_id))
+    let bp = usize.from(types.payload_of(tp, b_id))
+    if (tp.fn_types[ap].ret_type != tp.fn_types[bp].ret_type) or (tp.fn_types[ap].error_type != tp.fn_types[bp].error_type) {
+        return false
+    }
+    let pn = Vec.len(tp.fn_types[ap].param_types)
+    if (pn != Vec.len(tp.fn_types[bp].param_types)) or (pn != Vec.len(tp.fn_types[ap].param_modes)) or (pn != Vec.len(tp.fn_types[bp].param_modes)) {
+        return false
+    }
+    for i in 0usize..pn {
+        if tp.fn_types[ap].param_types[i] != tp.fn_types[bp].param_types[i] { return false }
+        let m1 = tp.fn_types[ap].param_modes[i]
+        let m2 = tp.fn_types[bp].param_modes[i]
+        if m1 != m2 {
+            let both_in = ((m1 == types.PARAM_IN) or (m1 == types.PARAM_IN_BORROW)) and ((m2 == types.PARAM_IN) or (m2 == types.PARAM_IN_BORROW))
+            let pty = tp.fn_types[ap].param_types[i]
+            let plain_in_move = types.is_plain(tp, pty) and ((m1 == types.PARAM_IN) or (m1 == types.PARAM_MOVE)) and ((m2 == types.PARAM_IN) or (m2 == types.PARAM_MOVE))
+            if ((!both_in) and (!plain_in_move)) or (emit_c_model.pass_param_by_ptr(tp, pty, m1) != emit_c_model.pass_param_by_ptr(tp, pty, m2)) or (emit_c_model.pass_param_const_ptr(tp, pty, m1) != emit_c_model.pass_param_const_ptr(tp, pty, m2)) {
+                return false
+            }
+        }
+    }
+    let cn = Vec.len(tp.fn_types[ap].needs_caps)
+    if cn != Vec.len(tp.fn_types[bp].needs_caps) { return false }
+    for i in 0usize..cn {
+        if tp.fn_types[ap].needs_caps[i] != tp.fn_types[bp].needs_caps[i] { return false }
+    }
+    true
+}
+
+pub fn emit_type_defs(inout em: emit_c_model.Emitter, in sr: sema.SemaResult, in strings: intern.StringInterner) needs Alloc {
+    var res_ok = Vec.[u32].new()
+    var res_err = Vec.[u32].new()
+    for fi in 0usize..Vec.len(sr.fns) {
+        add_res_pair(inout res_ok, inout res_err, sr.fns[fi].return_type, sr.fns[fi].error_type)
+    }
+    for ci in 0usize..Vec.len(sr.caps) {
+        for mi in 0usize..Vec.len(sr.caps[ci].methods) {
+            add_res_pair(inout res_ok, inout res_err, sr.caps[ci].methods[mi].return_type, sr.caps[ci].methods[mi].error_type)
+        }
+    }
+    for fti in 0usize..Vec.len(sr.types.fn_type_ids) {
+        let tid = sr.types.fn_type_ids[fti]
+        let p = usize.from(types.payload_of(sr.types, tid))
+        add_res_pair(inout res_ok, inout res_err, sr.types.fn_types[p].ret_type, sr.types.fn_types[p].error_type)
+    }
+
+    // Canonicalize FnType structs deterministically by C ABI signature.
+    let tc = types.count(sr.types)
+    var canon_fn_types = Vec.[u32].new()
+    var fn_type_canon = Vec.[u32].new()
+    Vec.resize(inout fn_type_canon, usize.from(tc), types.TY_ERROR)
+    for fi in 0usize..Vec.len(sr.types.fn_type_ids) {
+        let tid = sr.types.fn_type_ids[fi]
+        var found = types.TY_ERROR
+        for ci in 0usize..Vec.len(canon_fn_types) {
+            if fn_types_abi_match(sr.types, tid, canon_fn_types[ci]) {
+                found = canon_fn_types[ci]
+                break
+            }
+        }
+        if found != types.TY_ERROR {
+            fn_type_canon[usize.from(tid)] = found
+        } else {
+            Vec.push(inout canon_fn_types, tid)
+            fn_type_canon[usize.from(tid)] = tid
+        }
+    }
+
+    var any_fwd = false
+    for tid in 1u32..tc {
+        let k = types.kind_of(sr.types, tid)
+        let p = usize.from(types.payload_of(sr.types, tid))
+        if k == types.TK_TABLE {
+            let tn = emit_c_model.c_type(sr.types, strings, tid)
+            emit_c_model.push_owned(inout em.out, String.fmt("typedef struct {}_row {}_row;\n", String.as_str(tn), String.as_str(tn)))
+            emit_c_model.push_owned(inout em.out, String.fmt("typedef struct {} {};\n", String.as_str(tn), String.as_str(tn)))
+            emit_c_model.push_owned(inout em.out, String.fmt("typedef struct stria_id_{} stria_id_{};\n", tid, tid))
+            any_fwd = true
+        } else if k == types.TK_STRUCT {
+            if !(sr.types.structs[p].is_extern_c and (!sr.types.structs[p].is_opaque)) {
+                let ct = emit_c_model.c_type(sr.types, strings, tid)
+                emit_c_model.push_owned(inout em.out, String.fmt("typedef struct {} {};\n", String.as_str(ct), String.as_str(ct)))
+                any_fwd = true
+            }
+        } else if k == types.TK_ENUM {
+            if !sr.types.enums[p].is_open_extern_c {
+                let ct = emit_c_model.c_type(sr.types, strings, tid)
+                emit_c_model.push_owned(inout em.out, String.fmt("typedef struct {} {};\n", String.as_str(ct), String.as_str(ct)))
+                any_fwd = true
+            }
+        } else if (k == types.TK_DISTINCT) or (k == types.TK_TUPLE) or (k == types.TK_OPTION) or
+            (k == types.TK_ARRAY) or (k == types.TK_VIEW_SLICE) or (k == types.TK_ERROR_UNION) or
+            (k == types.TK_SIMD_VEC) or (k == types.TK_ATOMIC) or (k == types.TK_VEC) or (k == types.TK_TEMP_VEC) {
+            let ct = emit_c_model.c_type(sr.types, strings, tid)
+            emit_c_model.push_owned(inout em.out, String.fmt("typedef struct {} {};\n", String.as_str(ct), String.as_str(ct)))
+            any_fwd = true
+        } else if k == types.TK_FN_TYPE {
+            let cid = fn_type_canon[usize.from(tid)]
+            let ct = emit_c_model.c_type(sr.types, strings, tid)
+            if cid == tid {
+                emit_c_model.push_owned(inout em.out, String.fmt("typedef struct {} {};\n", String.as_str(ct), String.as_str(ct)))
+            } else {
+                let cc = emit_c_model.c_type(sr.types, strings, cid)
+                emit_c_model.push_owned(inout em.out, String.fmt("typedef {} {};\n", String.as_str(cc), String.as_str(ct)))
+            }
+            any_fwd = true
+        }
+    }
+    for ri in 0usize..Vec.len(res_ok) {
+        let rn = emit_c_model.result_c_type(res_ok[ri], res_err[ri])
+        emit_c_model.push_owned(inout em.out, String.fmt("typedef struct {} {};\n", String.as_str(rn), String.as_str(rn)))
+        any_fwd = true
+    }
+    for ci in 0usize..Vec.len(sr.caps) {
+        let cid = sr.caps[ci].id
+        if cid == sema.CAP_SCRATCH { continue }
+        let cn = emit_c_model.cap_c_type(cid)
+        emit_c_model.push_owned(inout em.out, String.fmt("typedef struct {} {};\n", String.as_str(cn), String.as_str(cn)))
+        any_fwd = true
+    }
+    if any_fwd {
+        String.push_str(inout em.out, "\n")
+    }
+
+    // Canonical closure fat-pointer struct definitions.
+    for ci in 0usize..Vec.len(canon_fn_types) {
+        let tid = canon_fn_types[ci]
+        let p = usize.from(types.payload_of(sr.types, tid))
+        let ct = emit_c_model.c_type(sr.types, strings, tid)
+        let rt = emit_c_model.c_fn_return_type(sr.types, strings, sr.types.fn_types[p].ret_type, sr.types.fn_types[p].error_type)
+        emit_c_model.push_owned(inout em.out, String.fmt("struct {} {{\n    {} (*call)(void* _env", String.as_str(ct), String.as_str(rt)))
+        let pn = Vec.len(sr.types.fn_types[p].param_types)
+        for pi in 0usize..pn {
+            String.push_str(inout em.out, ", ")
+            let pm = if pi < Vec.len(sr.types.fn_types[p].param_modes) { sr.types.fn_types[p].param_modes[pi] } else { types.PARAM_IN }
+            emit_c_model.push_param_c_type(sr.types, strings, sr.types.fn_types[p].param_types[pi], pm, false, inout em.out)
+        }
+        for cap_i in 0usize..Vec.len(sr.types.fn_types[p].needs_caps) {
+            let cap_id = sr.types.fn_types[p].needs_caps[cap_i]
+            if emit_c_model.cap_has_handler(sr, cap_id) {
+                let cptr = emit_c_model.cap_ptr_c_type(cap_id)
+                String.push_str(inout em.out, ", ")
+                String.push_str(inout em.out, String.as_str(cptr))
+            }
+        }
+        String.push_str(inout em.out, ");\n    void* env;\n};\n\n")
+    }
+
+    var emitted = Vec.[u8].new()
+    Vec.resize(inout emitted, usize.from(tc), 0u8)
+    for tid in 1u32..tc {
+        emit_type_def_recursive(inout em, sr.types, strings, tid, inout emitted)
+    }
+
+    for ri in 0usize..Vec.len(res_ok) {
+        let rn = emit_c_model.result_c_type(res_ok[ri], res_err[ri])
+        let ok_ct = emit_c_model.c_type(sr.types, strings, res_ok[ri])
+        let err_ct = emit_c_model.c_type(sr.types, strings, res_err[ri])
+        emit_c_model.push_owned(inout em.out, String.fmt("struct {} {{\n    bool is_err;\n    union {{\n        {} ok;\n        {} err;\n    }} u;\n}};\n\n", String.as_str(rn), String.as_str(ok_ct), String.as_str(err_ct)))
+    }
+
+    for ci in 0usize..Vec.len(sr.caps) {
+        let cid = sr.caps[ci].id
+        if cid == sema.CAP_SCRATCH { continue }
+        let cn = emit_c_model.cap_c_type(cid)
+        emit_c_model.push_owned(inout em.out, String.fmt("struct {} {{\n", String.as_str(cn)))
+        let mn = Vec.len(sr.caps[ci].methods)
+        if mn == 0usize {
+            String.push_str(inout em.out, "    uint8_t _empty;\n")
+        } else {
+            for mi in 0usize..mn {
+                let rt = emit_c_model.c_fn_return_type(sr.types, strings, sr.caps[ci].methods[mi].return_type, sr.caps[ci].methods[mi].error_type)
+                let mnm = intern.get(strings, sr.caps[ci].methods[mi].name)
+                emit_c_model.push_owned(inout em.out, String.fmt("    {} (*m_{})(", String.as_str(rt), mnm))
+                let pn = Vec.len(sr.caps[ci].methods[mi].params)
+                if pn == 0usize {
+                    String.push_str(inout em.out, "void")
+                } else {
+                    for pi in 0usize..pn {
+                        if pi > 0usize { String.push_str(inout em.out, ", ") }
+                        emit_c_model.push_param_c_type(sr.types, strings, sr.caps[ci].methods[mi].params[pi].ty, sr.caps[ci].methods[mi].params[pi].mode, false, inout em.out)
+                    }
+                }
+                String.push_str(inout em.out, ");\n")
+            }
+        }
+        String.push_str(inout em.out, "};\n\n")
+    }
+    if emit_c_model.cap_has_handler(sr, sema.CAP_CLOCK) {
+        let cn = emit_c_model.cap_c_type(sema.CAP_CLOCK)
+        emit_c_model.push_owned(inout em.out, String.fmt("STRIA_MAYBE_UNUSED static const {} stria_default_clock = {{ stria_default_clock_now_ns }};\n", String.as_str(cn)))
+    }
+    if emit_c_model.cap_has_handler(sr, sema.CAP_RNG) {
+        let cn = emit_c_model.cap_c_type(sema.CAP_RNG)
+        emit_c_model.push_owned(inout em.out, String.fmt("STRIA_MAYBE_UNUSED static const {} stria_default_rng = {{ stria_default_rng_next_u64 }};\n\n", String.as_str(cn)))
+    }
+
+    // Lifted closure environment structs.
+    for li in 0usize..Vec.len(sr.lambdas) {
+        let lam_id = sr.lambdas[li].id
+        let has_drop_move = emit_c_model.lambda_has_drop_move(em, sr, li)
+        let cap_n = Vec.len(em.lam_captures[li].local_ids)
+        let ccap_n = Vec.len(em.lam_captures[li].captured_caps)
+        let has_any = has_drop_move or (cap_n > 0usize) or (ccap_n > 0usize)
+        emit_c_model.push_owned(inout em.out, String.fmt("typedef struct stria_env_{} {{\n", lam_id))
+        if !has_any {
+            String.push_str(inout em.out, "    uint8_t _empty;\n")
+        } else {
+            if has_drop_move {
+                String.push_str(inout em.out, "    bool _consumed;\n")
+            }
+            for i in 0usize..cap_n {
+                let lid = em.lam_captures[li].local_ids[i]
+                let mode = em.lam_captures[li].modes[i]
+                let cty = sr.locals[usize.from(lid)].ty
+                let cs = emit_c_model.c_type(sr.types, strings, cty)
+                if mode == captures.CAP_MODE_IN {
+                    let non_const = types.is_interior_mut(sr.types, cty)
+                    emit_c_model.push_owned(inout em.out, String.fmt("    {}{}* c_{};\n", if non_const { "" } else { "const " }, String.as_str(cs), lid))
+                } else if mode == captures.CAP_MODE_INOUT {
+                    emit_c_model.push_owned(inout em.out, String.fmt("    {}* c_{};\n", String.as_str(cs), lid))
+                } else {
+                    emit_c_model.push_owned(inout em.out, String.fmt("    {} c_{};\n", String.as_str(cs), lid))
+                }
+            }
+            for i in 0usize..ccap_n {
+                let cid = em.lam_captures[li].captured_caps[i]
+                if emit_c_model.cap_has_handler(sr, cid) {
+                    let cptr = emit_c_model.cap_ptr_c_type(cid)
+                    emit_c_model.push_owned(inout em.out, String.fmt("    {} cap_{};\n", String.as_str(cptr), cid))
+                }
+            }
+        }
+        emit_c_model.push_owned(inout em.out, String.fmt("}} stria_env_{};\n\n", lam_id))
+    }
+}
+
+fn emit_drop_helper_recursive(
+    inout em: emit_c_model.Emitter,
+    in tp: types.TypePool,
+    in strings: intern.StringInterner,
+    tid: u32,
+    inout emitted: Vec[u8],
+) needs Alloc {
+    let idx = usize.from(tid)
+    if (tid == types.TY_ERROR) or (idx >= Vec.len(emitted)) or (emitted[idx] != 0u8) or (!types.needs_drop(tp, tid)) {
+        return
+    }
+    emitted[idx] = 1u8
+    let k = types.kind_of(tp, tid)
+    let p = usize.from(types.payload_of(tp, tid))
+    let dfn = emit_c_model.drop_fn_name(tid)
+    let ct = emit_c_model.c_type(tp, strings, tid)
+    if k == types.TK_TABLE {
+        let cn_len = Vec.len(tp.tables[p].cols)
+        for ci in 0usize..cn_len {
+            emit_drop_helper_recursive(inout em, tp, strings, tp.tables[p].cols[ci].ty, inout emitted)
+        }
+        emit_c_model.push_owned(inout em.out, String.fmt("STRIA_MAYBE_UNUSED static inline void {}({}* t) {{\n    if (!t) return;\n", String.as_str(dfn), String.as_str(ct)))
+        for ci in 0usize..cn_len {
+            let col_ty = tp.tables[p].cols[ci].ty
+            let col_nm = intern.get(strings, tp.tables[p].cols[ci].name)
+            if types.needs_drop(tp, col_ty) {
+                let cdf = emit_c_model.drop_fn_name(col_ty)
+                emit_c_model.push_owned(inout em.out, String.fmt("    if (t->c_{} && t->_alive) {{ for (size_t i = 0; i < t->len; ++i) {{ if (t->_alive[i]) {{ {}(&t->c_{}[i]); }} }} }}\n", col_nm, String.as_str(cdf), col_nm))
+            }
+            emit_c_model.push_owned(inout em.out, String.fmt("    free(t->c_{}); t->c_{} = NULL;\n", col_nm, col_nm))
+        }
+        String.push_str(inout em.out, "    free(t->_gen); t->_gen = NULL;\n    free(t->_alive); t->_alive = NULL;\n    free(t->_free); t->_free = NULL;\n    t->len = 0u; t->cap = 0u; t->_alive_count = 0u; t->_free_len = 0u; t->_free_cap = 0u;\n}\n\n")
+        return
+    }
+    if k == types.TK_STRING {
+        emit_c_model.push_owned(inout em.out, String.fmt("STRIA_MAYBE_UNUSED static inline void {}(stria_string* s) {{\n    stria_string_drop(s);\n}}\n\n", String.as_str(dfn)))
+        return
+    }
+    if k == types.TK_BUMP_ARENA {
+        emit_c_model.push_owned(inout em.out, String.fmt("STRIA_MAYBE_UNUSED static inline void {}(stria_bump_arena* a) {{\n    stria_bump_arena_drop(a);\n}}\n\n", String.as_str(dfn)))
+        return
+    }
+    if k == types.TK_VEC {
+        let elem = tp.vecs[p]
+        emit_drop_helper_recursive(inout em, tp, strings, elem, inout emitted)
+        emit_c_model.push_owned(inout em.out, String.fmt("STRIA_MAYBE_UNUSED static inline void {}({}* v) {{\n    if (!v) return;\n", String.as_str(dfn), String.as_str(ct)))
+        if types.needs_drop(tp, elem) {
+            let edf = emit_c_model.drop_fn_name(elem)
+            emit_c_model.push_owned(inout em.out, String.fmt("    if (v->data) {{ for (size_t i = v->len; i-- > 0;) {{ {}(&v->data[i]); }} }}\n", String.as_str(edf)))
+        }
+        String.push_str(inout em.out, "    free(v->data); v->data = NULL; v->len = 0u; v->cap = 0u;\n}\n")
+        let ect = emit_c_model.c_type(tp, strings, elem)
+        emit_c_model.push_owned(inout em.out, String.fmt("STRIA_MAYBE_UNUSED static inline void {}_stack({}* v, {}* sbuf) {{\n    if (!v) return;\n", String.as_str(dfn), String.as_str(ct), String.as_str(ect)))
+        if types.needs_drop(tp, elem) {
+            let edf = emit_c_model.drop_fn_name(elem)
+            emit_c_model.push_owned(inout em.out, String.fmt("    if (v->data) {{ for (size_t i = v->len; i-- > 0;) {{ {}(&v->data[i]); }} }}\n", String.as_str(edf)))
+        }
+        String.push_str(inout em.out, "    if (v->data != sbuf) { free(v->data); }\n    v->data = NULL; v->len = 0u; v->cap = 0u;\n}\n\n")
+        return
+    }
+    if k == types.TK_TABLE_ROW {
+        let tbl_ty = tp.table_row_targets[p]
+        let tp_idx = usize.from(types.payload_of(tp, tbl_ty))
+        let cn_len = Vec.len(tp.tables[tp_idx].cols)
+        for ci in 0usize..cn_len {
+            emit_drop_helper_recursive(inout em, tp, strings, tp.tables[tp_idx].cols[ci].ty, inout emitted)
+        }
+        emit_c_model.push_owned(inout em.out, String.fmt("STRIA_MAYBE_UNUSED static inline void {}({}* r) {{\n    if (!r) return;\n", String.as_str(dfn), String.as_str(ct)))
+        for ci in 0usize..cn_len {
+            let cty = tp.tables[tp_idx].cols[ci].ty
+            if types.needs_drop(tp, cty) {
+                let cdf = emit_c_model.drop_fn_name(cty)
+                let col_nm = intern.get(strings, tp.tables[tp_idx].cols[ci].name)
+                emit_c_model.push_owned(inout em.out, String.fmt("    {}(&r->c_{});\n", String.as_str(cdf), col_nm))
+            }
+        }
+        String.push_str(inout em.out, "}\n\n")
+        return
+    }
+    if k == types.TK_STRUCT {
+        let fn_len = Vec.len(tp.structs[p].fields)
+        for fi in 0usize..fn_len {
+            emit_drop_helper_recursive(inout em, tp, strings, tp.structs[p].fields[fi].ty, inout emitted)
+        }
+        emit_c_model.push_owned(inout em.out, String.fmt("STRIA_MAYBE_UNUSED static inline void {}({}* s) {{\n    if (!s) return;\n", String.as_str(dfn), String.as_str(ct)))
+        var i = fn_len
+        loop {
+            if i == 0usize { break }
+            i = i - 1usize
+            let fty = tp.structs[p].fields[i].ty
+            if types.needs_drop(tp, fty) {
+                let fdf = emit_c_model.drop_fn_name(fty)
+                let fnm = intern.get(strings, tp.structs[p].fields[i].name)
+                emit_c_model.push_owned(inout em.out, String.fmt("    {}(&s->f_{});\n", String.as_str(fdf), fnm))
+            }
+        }
+        String.push_str(inout em.out, "}\n\n")
+        return
+    }
+    if k == types.TK_TUPLE {
+        let en = Vec.len(tp.tuples[p].elems)
+        for i in 0usize..en {
+            emit_drop_helper_recursive(inout em, tp, strings, tp.tuples[p].elems[i], inout emitted)
+        }
+        emit_c_model.push_owned(inout em.out, String.fmt("STRIA_MAYBE_UNUSED static inline void {}({}* t) {{\n    if (!t) return;\n", String.as_str(dfn), String.as_str(ct)))
+        var i = en
+        loop {
+            if i == 0usize { break }
+            i = i - 1usize
+            let ety = tp.tuples[p].elems[i]
+            if types.needs_drop(tp, ety) {
+                let edf = emit_c_model.drop_fn_name(ety)
+                emit_c_model.push_owned(inout em.out, String.fmt("    {}(&t->f{});\n", String.as_str(edf), i))
+            }
+        }
+        String.push_str(inout em.out, "}\n\n")
+        return
+    }
+    if k == types.TK_ARRAY {
+        let ai = tp.arrays[p]
+        emit_drop_helper_recursive(inout em, tp, strings, ai.elem, inout emitted)
+        let edf = emit_c_model.drop_fn_name(ai.elem)
+        emit_c_model.push_owned(inout em.out, String.fmt("STRIA_MAYBE_UNUSED static inline void {}({}* a) {{\n    if (!a) return;\n    for (size_t i = {}u; i-- > 0;) {{ {}(&a->data[i]); }}\n}}\n\n", String.as_str(dfn), String.as_str(ct), ai.length, String.as_str(edf)))
+        return
+    }
+    if k == types.TK_OPTION {
+        let inner = tp.options[p]
+        emit_drop_helper_recursive(inout em, tp, strings, inner, inout emitted)
+        let idf = emit_c_model.drop_fn_name(inner)
+        emit_c_model.push_owned(inout em.out, String.fmt("STRIA_MAYBE_UNUSED static inline void {}({}* o) {{\n    if (!o || !o->has_value) return;\n    {}(&o->value);\n    o->has_value = false;\n}}\n\n", String.as_str(dfn), String.as_str(ct), String.as_str(idf)))
+        return
+    }
+    if k == types.TK_ENUM {
+        let vn = Vec.len(tp.enums[p].variants)
+        for vi in 0usize..vn {
+            for pi in 0usize..Vec.len(tp.enums[p].variants[vi].payloads) {
+                emit_drop_helper_recursive(inout em, tp, strings, tp.enums[p].variants[vi].payloads[pi], inout emitted)
+            }
+        }
+        emit_c_model.push_owned(inout em.out, String.fmt("STRIA_MAYBE_UNUSED static inline void {}({}* e) {{\n    if (!e) return;\n    switch (e->tag) {{\n", String.as_str(dfn), String.as_str(ct)))
+        for vi in 0usize..vn {
+            var any_drop = false
+            let pn = Vec.len(tp.enums[p].variants[vi].payloads)
+            for pi in 0usize..pn {
+                if types.needs_drop(tp, tp.enums[p].variants[vi].payloads[pi]) {
+                    any_drop = true
+                    break
+                }
+            }
+            if !any_drop { continue }
+            emit_c_model.push_owned(inout em.out, String.fmt("    case {}u:\n", vi))
+            var j = pn
+            loop {
+                if j == 0usize { break }
+                j = j - 1usize
+                let pt = tp.enums[p].variants[vi].payloads[j]
+                if types.needs_drop(tp, pt) {
+                    let pdf = emit_c_model.drop_fn_name(pt)
+                    emit_c_model.push_owned(inout em.out, String.fmt("        {}(&e->u.v{}.p{});\n", String.as_str(pdf), vi, j))
+                }
+            }
+            String.push_str(inout em.out, "        break;\n")
+        }
+        String.push_str(inout em.out, "    default: break;\n    }\n}\n\n")
+        return
+    }
+    if k == types.TK_DISTINCT {
+        let inner = tp.distincts[p].underlying
+        emit_drop_helper_recursive(inout em, tp, strings, inner, inout emitted)
+        emit_c_model.push_owned(inout em.out, String.fmt("STRIA_MAYBE_UNUSED static inline void {}({}* d) {{\n    if (!d) return;\n", String.as_str(dfn), String.as_str(ct)))
+        if types.needs_drop(tp, inner) {
+            let idf = emit_c_model.drop_fn_name(inner)
+            emit_c_model.push_owned(inout em.out, String.fmt("    {}(&d->v);\n", String.as_str(idf)))
+        }
+        String.push_str(inout em.out, "}\n\n")
+        return
+    }
+    if k == types.TK_ERROR_UNION {
+        let vn = Vec.len(tp.error_unions[p].variants)
+        for vi in 0usize..vn {
+            emit_drop_helper_recursive(inout em, tp, strings, tp.error_unions[p].variants[vi], inout emitted)
+        }
+        emit_c_model.push_owned(inout em.out, String.fmt("STRIA_MAYBE_UNUSED static inline void {}({}* e) {{\n    if (!e) return;\n    switch (e->tag) {{\n", String.as_str(dfn), String.as_str(ct)))
+        for vi in 0usize..vn {
+            let vt = tp.error_unions[p].variants[vi]
+            if types.needs_drop(tp, vt) {
+                let vdf = emit_c_model.drop_fn_name(vt)
+                emit_c_model.push_owned(inout em.out, String.fmt("    case {}u: {}(&e->u.v{}); break;\n", vi, String.as_str(vdf), vi))
+            }
+        }
+        String.push_str(inout em.out, "    default: break;\n    }\n}\n\n")
+    }
+}
+
+pub fn emit_drop_helpers(inout em: emit_c_model.Emitter, in sr: sema.SemaResult, in strings: intern.StringInterner) needs Alloc {
+    let tc = types.count(sr.types)
+    var emitted = Vec.[u8].new()
+    Vec.resize(inout emitted, usize.from(tc), 0u8)
+    for tid in 1u32..tc {
+        emit_drop_helper_recursive(inout em, sr.types, strings, tid, inout emitted)
+    }
+    for li in 0usize..Vec.len(sr.lambdas) {
+        if !emit_c_model.lambda_has_drop_move(em, sr, li) { continue }
+        let lam_id = sr.lambdas[li].id
+        emit_c_model.push_owned(inout em.out, String.fmt("STRIA_MAYBE_UNUSED static inline void stria_env_drop_{}(stria_env_{}* e) {{\n    if (!e || e->_consumed) return;\n    e->_consumed = true;\n", lam_id, lam_id))
+        var i = Vec.len(em.lam_captures[li].local_ids)
+        loop {
+            if i == 0usize { break }
+            i = i - 1usize
+            if em.lam_captures[li].modes[i] == captures.CAP_MODE_MOVE {
+                let lid = em.lam_captures[li].local_ids[i]
+                let cty = sr.locals[usize.from(lid)].ty
+                if types.needs_drop(sr.types, cty) {
+                    let df = emit_c_model.drop_fn_name(cty)
+                    emit_c_model.push_owned(inout em.out, String.fmt("    {}(&e->c_{});\n", String.as_str(df), lid))
+                }
+            }
+        }
+        String.push_str(inout em.out, "}\n\n")
+    }
+}
+
+fn find_interned_option(in tp: types.TypePool, inner: u32) -> u32 {
+    for i in 0usize..Vec.len(tp.option_types) {
+        let oid = tp.option_types[i]
+        let p = usize.from(types.payload_of(tp, oid))
+        if tp.options[p] == inner { return oid }
+    }
+    types.TY_ERROR
+}
+
+fn find_interned_table_row(in tp: types.TypePool, tbl_tid: u32) -> u32 {
+    for i in 0usize..Vec.len(tp.option_types) {
+        let oid = tp.option_types[i]
+        let inner = tp.options[usize.from(types.payload_of(tp, oid))]
+        if (types.kind_of(tp, inner) == types.TK_TABLE_ROW) and (tp.table_row_targets[usize.from(types.payload_of(tp, inner))] == tbl_tid) {
+            return inner
+        }
+    }
+    types.TY_ERROR
+}
+
+pub fn emit_table_helpers(inout em: emit_c_model.Emitter, in sr: sema.SemaResult, in strings: intern.StringInterner) needs Alloc {
+    for ti_idx in 0usize..Vec.len(sr.types.table_types) {
+        let tid = sr.types.table_types[ti_idx]
+        let p = usize.from(types.payload_of(sr.types, tid))
+        let tn_s = emit_c_model.c_type(sr.types, strings, tid)
+        let tn = String.as_str(tn_s)
+        let id_tn_s = String.fmt("stria_id_{}", tid)
+        let id_tn = String.as_str(id_tn_s)
+        let cn_len = Vec.len(sr.types.tables[p].cols)
+
+        emit_c_model.push_owned(inout em.out, String.fmt("STRIA_MAYBE_UNUSED static inline {} {}_new(size_t cap) {{\n    {} t;\n    t.len = 0u;\n    t.cap = (cap == 0u) ? 16u : cap;\n    t.epoch = 0u;\n    t._alive_count = 0u;\n    t._gen = (uint32_t*)stria_aligned_alloc64(stria_checked_mul_size(t.cap, sizeof(uint32_t)));\n    t._alive = (uint8_t*)stria_aligned_alloc64(t.cap);\n    t._free = NULL;\n    t._free_len = 0u;\n    t._free_cap = 0u;\n", tn, tn, tn))
+        for ci in 0usize..cn_len {
+            let col_nm = intern.get(strings, sr.types.tables[p].cols[ci].name)
+            let cc = emit_c_model.c_type(sr.types, strings, sr.types.tables[p].cols[ci].ty)
+            emit_c_model.push_owned(inout em.out, String.fmt("    t.c_{} = ({}*)stria_aligned_alloc64(stria_checked_mul_size(t.cap, sizeof({})));\n", col_nm, String.as_str(cc), String.as_str(cc)))
+        }
+        String.push_str(inout em.out, "    return t;\n}\n\n")
+
+        emit_c_model.push_owned(inout em.out, String.fmt("STRIA_MAYBE_UNUSED static inline void {}_grow({}* t) {{\n    if (t->cap > SIZE_MAX / 2u) {{ stria_trap(\"out of memory\"); }}\n    size_t next_cap = (t->cap == 0u) ? 16u : t->cap * 2u;\n    uint32_t* ng = (uint32_t*)stria_aligned_alloc64(stria_checked_mul_size(next_cap, sizeof(uint32_t)));\n    if (t->len > 0u && t->_gen) memcpy(ng, t->_gen, stria_checked_mul_size(t->len, sizeof(uint32_t)));\n    free(t->_gen); t->_gen = ng;\n    uint8_t* na = (uint8_t*)stria_aligned_alloc64(next_cap);\n    if (t->len > 0u && t->_alive) memcpy(na, t->_alive, t->len);\n    free(t->_alive); t->_alive = na;\n", tn, tn))
+        for ci in 0usize..cn_len {
+            let col_nm = intern.get(strings, sr.types.tables[p].cols[ci].name)
+            let cc = emit_c_model.c_type(sr.types, strings, sr.types.tables[p].cols[ci].ty)
+            emit_c_model.push_owned(inout em.out, String.fmt("    {}* nc_{} = ({}*)stria_aligned_alloc64(stria_checked_mul_size(next_cap, sizeof({})));\n    if (t->len > 0u && t->c_{}) memcpy(nc_{}, t->c_{}, stria_checked_mul_size(t->len, sizeof({})));\n    free(t->c_{});\n    t->c_{} = nc_{};\n", String.as_str(cc), col_nm, String.as_str(cc), String.as_str(cc), col_nm, col_nm, col_nm, String.as_str(cc), col_nm, col_nm, col_nm))
+        }
+        String.push_str(inout em.out, "    t->cap = next_cap;\n}\n\n")
+
+        emit_c_model.push_owned(inout em.out, String.fmt("STRIA_MAYBE_UNUSED static inline size_t {}_push({}* t, {}_row row) {{\n    if (t->len == t->cap) {{ {}_grow(t); }}\n    size_t idx = t->len++;\n    t->_gen[idx] = 1u;\n    t->_alive[idx] = 1u;\n    t->_alive_count++;\n    t->epoch++;\n", tn, tn, tn, tn))
+        if cn_len == 0usize { String.push_str(inout em.out, "    (void)row;\n") }
+        for ci in 0usize..cn_len {
+            let col_nm = intern.get(strings, sr.types.tables[p].cols[ci].name)
+            emit_c_model.push_owned(inout em.out, String.fmt("    t->c_{}[idx] = row.c_{};\n", col_nm, col_nm))
+        }
+        String.push_str(inout em.out, "    return idx;\n}\n\n")
+
+        emit_c_model.push_owned(inout em.out, String.fmt("STRIA_MAYBE_UNUSED static inline {} {}_insert({}* t, {}_row row) {{\n    size_t idx = 0u;\n    uint32_t gen = 1u;\n    if (t->_free_len > 0u) {{\n        idx = (size_t)t->_free[--t->_free_len];\n        gen = t->_gen[idx];\n    }} else {{\n        if (STRIA_UNLIKELY(t->len >= (size_t)UINT32_MAX)) {{ stria_trap(\"table slot limit exceeded\"); }}\n        if (t->len == t->cap) {{ {}_grow(t); }}\n        idx = t->len++;\n        t->_gen[idx] = 1u;\n        gen = 1u;\n    }}\n    t->_alive[idx] = 1u;\n    t->_alive_count++;\n    t->epoch++;\n", id_tn, tn, tn, tn, tn))
+        if cn_len == 0usize { String.push_str(inout em.out, "    (void)row;\n") }
+        for ci in 0usize..cn_len {
+            let col_nm = intern.get(strings, sr.types.tables[p].cols[ci].name)
+            emit_c_model.push_owned(inout em.out, String.fmt("    t->c_{}[idx] = row.c_{};\n", col_nm, col_nm))
+        }
+        emit_c_model.push_owned(inout em.out, String.fmt("    return ({}){{ (uint32_t)idx, gen }};\n}}\n\n", id_tn))
+
+        emit_c_model.push_owned(inout em.out, String.fmt("STRIA_MAYBE_UNUSED static inline bool {}_is_alive(const {}* t, {} id) {{\n    if (!t || id.gen == 0u || (size_t)id.slot >= t->len || !t->_alive || !t->_gen) return false;\n    return t->_alive[id.slot] != 0u && t->_gen[id.slot] == id.gen;\n}}\n\n", tn, tn, id_tn))
+
+        emit_c_model.push_owned(inout em.out, String.fmt("STRIA_MAYBE_UNUSED static inline bool {}_remove({}* t, {} id) {{\n    if (!{}_is_alive(t, id)) return false;\n    size_t idx = (size_t)id.slot;\n", tn, tn, id_tn, tn))
+        for ci in 0usize..cn_len {
+            let cty = sr.types.tables[p].cols[ci].ty
+            if types.needs_drop(sr.types, cty) {
+                let col_nm = intern.get(strings, sr.types.tables[p].cols[ci].name)
+                let cdf = emit_c_model.drop_fn_name(cty)
+                emit_c_model.push_owned(inout em.out, String.fmt("    {}(&t->c_{}[idx]);\n", String.as_str(cdf), col_nm))
+            }
+        }
+        String.push_str(inout em.out, "    t->_alive[idx] = 0u;\n    if (t->_alive_count > 0u) t->_alive_count--;\n    t->epoch++;\n    if (t->_gen[idx] < UINT32_MAX) {\n        t->_gen[idx] += 1u;\n        if (t->_free_len == t->_free_cap) {\n            if (t->_free_cap > SIZE_MAX / 2u) { stria_trap(\"out of memory\"); }\n            size_t nc = (t->_free_cap == 0u) ? 16u : t->_free_cap * 2u;\n            uint32_t* nf = (uint32_t*)realloc(t->_free, stria_checked_mul_size(nc, sizeof(uint32_t)));\n            if (STRIA_UNLIKELY(!nf)) { stria_trap(\"out of memory\"); }\n            t->_free = nf;\n            t->_free_cap = nc;\n        }\n        t->_free[t->_free_len++] = (uint32_t)idx;\n    }\n    return true;\n}\n\n")
+
+        let row_ty = find_interned_table_row(sr.types, tid)
+        let opt_row_ty = if row_ty != types.TY_ERROR { find_interned_option(sr.types, row_ty) } else { types.TY_ERROR }
+        if opt_row_ty != types.TY_ERROR {
+            let opt_cn = emit_c_model.c_type(sr.types, strings, opt_row_ty)
+            emit_c_model.push_owned(inout em.out, String.fmt("STRIA_MAYBE_UNUSED static inline {} {}_get(const {}* t, {} id) {{\n    {} res;\n    memset(&res, 0, sizeof(res));\n    if (!{}_is_alive(t, id)) return res;\n    res.has_value = true;\n", String.as_str(opt_cn), tn, tn, id_tn, String.as_str(opt_cn), tn))
+            for ci in 0usize..cn_len {
+                let col_nm = intern.get(strings, sr.types.tables[p].cols[ci].name)
+                emit_c_model.push_owned(inout em.out, String.fmt("    res.value.c_{} = t->c_{}[id.slot];\n", col_nm, col_nm))
+            }
+            String.push_str(inout em.out, "    return res;\n}\n\n")
+        }
+    }
+}
+
+pub fn emit_container_helpers(inout em: emit_c_model.Emitter, in sr: sema.SemaResult, in strings: intern.StringInterner) needs Alloc {
+    for vi in 0usize..Vec.len(sr.types.vec_types) {
+        let tid = sr.types.vec_types[vi]
+        let elem = sr.types.vecs[usize.from(types.payload_of(sr.types, tid))]
+        let vn_s = emit_c_model.c_type(sr.types, strings, tid)
+        let en_s = emit_c_model.c_type(sr.types, strings, elem)
+        let vn = String.as_str(vn_s)
+        let en = String.as_str(en_s)
+        emit_c_model.push_owned(inout em.out, String.fmt("STRIA_MAYBE_UNUSED static inline {} {}_new(void) {{\n    return ({}){{ NULL, 0u, 0u }};\n}}\n", vn, vn, vn))
+        emit_c_model.push_owned(inout em.out, String.fmt("STRIA_MAYBE_UNUSED static inline {} {}_with_capacity(size_t cap) {{\n    if (cap == 0u) return ({}){{ NULL, 0u, 0u }};\n    {}* p = ({}*)malloc(stria_checked_mul_size(cap, sizeof({})));\n    if (STRIA_UNLIKELY(!p)) {{ stria_trap(\"out of memory\"); }}\n    return ({}){{ p, 0u, cap }};\n}}\n", vn, vn, vn, en, en, en, vn))
+        emit_c_model.push_owned(inout em.out, String.fmt("STRIA_MAYBE_UNUSED static inline void {}_reserve({}* v, size_t extra) {{\n    if (STRIA_UNLIKELY(extra > SIZE_MAX - v->len)) {{ stria_trap(\"out of memory\"); }}\n    size_t need = v->len + extra;\n    if (need <= v->cap) return;\n    size_t next_cap = (v->cap == 0u) ? 8u : v->cap;\n    while (next_cap < need) {{\n        if (next_cap > SIZE_MAX / 2u) {{ next_cap = need; break; }}\n        next_cap *= 2u;\n    }}\n    {}* np = ({}*)realloc(v->data, stria_checked_mul_size(next_cap, sizeof({})));\n    if (STRIA_UNLIKELY(!np)) {{ stria_trap(\"out of memory\"); }}\n    v->data = np;\n    v->cap = next_cap;\n}}\n", vn, vn, en, en, en))
+        emit_c_model.push_owned(inout em.out, String.fmt("STRIA_MAYBE_UNUSED static inline void {}_push({}* v, {} val) {{\n    if (v->len == v->cap) {{ {}_reserve(v, 1u); }}\n    v->data[v->len++] = val;\n}}\n", vn, vn, en, vn))
+        emit_c_model.push_owned(inout em.out, String.fmt("STRIA_MAYBE_UNUSED static inline void {}_clear({}* v) {{\n", vn, vn))
+        if types.needs_drop(sr.types, elem) {
+            let edf = emit_c_model.drop_fn_name(elem)
+            emit_c_model.push_owned(inout em.out, String.fmt("    if (v->data) {{ for (size_t i = v->len; i-- > 0;) {{ {}(&v->data[i]); }} }}\n", String.as_str(edf)))
+        }
+        String.push_str(inout em.out, "    v->len = 0u;\n}\n")
+        let opt_elem = find_interned_option(sr.types, elem)
+        if opt_elem != types.TY_ERROR {
+            let opt_cn = emit_c_model.c_type(sr.types, strings, opt_elem)
+            emit_c_model.push_owned(inout em.out, String.fmt("STRIA_MAYBE_UNUSED static inline {} {}_pop({}* v) {{\n    {} res;\n    memset(&res, 0, sizeof(res));\n    if (v->len == 0u) return res;\n    res.has_value = true;\n    res.value = v->data[--v->len];\n    return res;\n}}\n", String.as_str(opt_cn), vn, vn, String.as_str(opt_cn)))
+        }
+        emit_c_model.push_owned(inout em.out, String.fmt("STRIA_MAYBE_UNUSED static inline {} {}_with_capacity_stack(size_t cap, {}* sbuf, size_t scap) {{\n    if (cap <= scap) return ({}){{ sbuf, 0u, scap }};\n    return {}_with_capacity(cap);\n}}\n", vn, vn, en, vn, vn))
+        emit_c_model.push_owned(inout em.out, String.fmt("STRIA_MAYBE_UNUSED static inline void {}_reserve_stack({}* v, size_t extra, {}* sbuf) {{\n    if (STRIA_UNLIKELY(extra > SIZE_MAX - v->len)) {{ stria_trap(\"out of memory\"); }}\n    size_t need = v->len + extra;\n    if (need <= v->cap) return;\n    size_t next_cap = (v->cap == 0u) ? 8u : v->cap;\n    while (next_cap < need) {{\n        if (next_cap > SIZE_MAX / 2u) {{ next_cap = need; break; }}\n        next_cap *= 2u;\n    }}\n    {}* np = NULL;\n    if (v->data == sbuf) {{\n        np = ({}*)malloc(stria_checked_mul_size(next_cap, sizeof({})));\n        if (STRIA_UNLIKELY(!np)) {{ stria_trap(\"out of memory\"); }}\n        if (v->len > 0u) {{ memcpy(np, sbuf, stria_checked_mul_size(v->len, sizeof({}))); }}\n    }} else {{\n        np = ({}*)realloc(v->data, stria_checked_mul_size(next_cap, sizeof({})));\n        if (STRIA_UNLIKELY(!np)) {{ stria_trap(\"out of memory\"); }}\n    }}\n    v->data = np;\n    v->cap = next_cap;\n}}\n", vn, vn, en, en, en, en, en, en, en))
+        emit_c_model.push_owned(inout em.out, String.fmt("STRIA_MAYBE_UNUSED static inline void {}_push_stack({}* v, {} val, {}* sbuf) {{\n    if (v->len == v->cap) {{ {}_reserve_stack(v, 1u, sbuf); }}\n    v->data[v->len++] = val;\n}}\n", vn, vn, en, en, vn))
+        if types.is_plain(sr.types, elem) {
+            emit_c_model.push_owned(inout em.out, String.fmt("STRIA_MAYBE_UNUSED static inline void {}_resize({}* v, size_t new_len, {} fill) {{\n    if (new_len > v->len) {{\n        {}_reserve(v, new_len - v->len);\n        for (size_t i = v->len; i < new_len; ++i) {{ v->data[i] = fill; }}\n    }}\n    v->len = new_len;\n}}\n", vn, vn, en, vn))
+            emit_c_model.push_owned(inout em.out, String.fmt("STRIA_MAYBE_UNUSED static inline void {}_resize_stack({}* v, size_t new_len, {} fill, {}* sbuf) {{\n    if (new_len > v->len) {{\n        {}_reserve_stack(v, new_len - v->len, sbuf);\n        for (size_t i = v->len; i < new_len; ++i) {{ v->data[i] = fill; }}\n    }}\n    v->len = new_len;\n}}\n", vn, vn, en, en, vn))
+            emit_c_model.push_owned(inout em.out, String.fmt("STRIA_MAYBE_UNUSED static inline void {}_extend_from_ptr({}* v, const {}* src, size_t n) {{\n    if (n == 0u) return;\n    {}_reserve(v, n);\n    memcpy(v->data + v->len, src, stria_checked_mul_size(n, sizeof({})));\n    v->len += n;\n}}\n", vn, vn, en, vn, en))
+            emit_c_model.push_owned(inout em.out, String.fmt("STRIA_MAYBE_UNUSED static inline void {}_extend_from_ptr_stack({}* v, const {}* src, size_t n, {}* sbuf) {{\n    if (n == 0u) return;\n    {}_reserve_stack(v, n, sbuf);\n    memcpy(v->data + v->len, src, stria_checked_mul_size(n, sizeof({})));\n    v->len += n;\n}}\n", vn, vn, en, en, vn, en))
+        }
+        String.push_str(inout em.out, "\n")
+    }
+    for vi in 0usize..Vec.len(sr.types.temp_vec_types) {
+        let tid = sr.types.temp_vec_types[vi]
+        let elem = sr.types.temp_vecs[usize.from(types.payload_of(sr.types, tid))]
+        let vn_s = emit_c_model.c_type(sr.types, strings, tid)
+        let en_s = emit_c_model.c_type(sr.types, strings, elem)
+        let vn = String.as_str(vn_s)
+        let en = String.as_str(en_s)
+        emit_c_model.push_owned(inout em.out, String.fmt("STRIA_MAYBE_UNUSED static inline {} {}_new(void) {{\n    return ({}){{ NULL, 0u, 0u }};\n}}\n", vn, vn, vn))
+        emit_c_model.push_owned(inout em.out, String.fmt("STRIA_MAYBE_UNUSED static inline {} {}_with_capacity(stria_bump_arena* a, size_t cap) {{\n    if (cap == 0u) return ({}){{ NULL, 0u, 0u }};\n    {}* p = ({}*)stria_arena_alloc(a, stria_checked_mul_size(cap, sizeof({})), _Alignof({}));\n    return ({}){{ p, 0u, cap }};\n}}\n", vn, vn, vn, en, en, en, en, vn))
+        emit_c_model.push_owned(inout em.out, String.fmt("STRIA_MAYBE_UNUSED static inline void {}_push(stria_bump_arena* a, {}* v, {} val) {{\n    if (v->len == v->cap) {{\n        if (v->cap > SIZE_MAX / 2u) {{ stria_trap(\"bump arena out of memory\"); }}\n        size_t next_cap = (v->cap == 0u) ? 8u : v->cap * 2u;\n        {}* np = ({}*)stria_arena_alloc(a, stria_checked_mul_size(next_cap, sizeof({})), _Alignof({}));\n        if (v->len > 0u) memcpy(np, v->data, stria_checked_mul_size(v->len, sizeof({})));\n        v->data = np;\n        v->cap = next_cap;\n    }}\n    v->data[v->len++] = val;\n}}\n\n", vn, vn, en, en, en, en, en, en))
+    }
+}
+
+pub fn emit_kernel_spirv_data(
+    inout em: emit_c_model.Emitter,
+    in pool: ast.AstPool,
+    in sr: sema.SemaResult,
+    in rm: rvsdg.RvsdgModule,
+    in strings: intern.StringInterner,
+    inout diags: diag.DiagBag,
+) needs Alloc {
+    let kn = Vec.len(sr.kernels)
+    Vec.resize(inout em.kernel_spirv_word_counts, kn, 0u32)
+    if kn == 0usize { return }
+    for ki in 0usize..kn {
+        let k_fn_idx = sr.kernels[ki].fn_idx
+        var rvsdg_idx = sema.INVALID_INDEX
+        for ri in 0usize..Vec.len(rm.functions) {
+            if rm.functions[ri].fn_idx == k_fn_idx {
+                rvsdg_idx = u32.trunc(ri)
+                break
+            }
+        }
+        if rvsdg_idx == sema.INVALID_INDEX {
+            let sp = ast.span_of(pool, sr.fns[usize.from(k_fn_idx)].decl_node)
+            diag.error(inout diags, "E_EMIT_SPIRV", sp, "cannot locate lowered RVSDG for kernel")
+            continue
+        }
+        let spv = spirv_emit.emit_kernel_spirv(rm, rvsdg_idx, sr, strings)
+        if (!spv.ok) or (Vec.len(spv.words) == 0usize) {
+            let sp = ast.span_of(pool, sr.fns[usize.from(k_fn_idx)].decl_node)
+            let msg = if String.is_empty(spv.error) { "cannot emit SPIR-V binary for kernel" } else { String.as_str(spv.error) }
+            diag.error(inout diags, "E_EMIT_SPIRV", sp, msg)
+            continue
+        }
+        let wn = Vec.len(spv.words)
+        em.kernel_spirv_word_counts[ki] = u32.trunc(wn)
+        emit_c_model.push_owned(inout em.out, String.fmt("STRIA_MAYBE_UNUSED static const uint32_t stria_kernel_spirv_{}[{}] = {{\n", ki, wn))
+        for wi in 0usize..wn {
+            if (wi % 8usize) == 0usize {
+                String.push_str(inout em.out, "    ")
+            }
+            emit_c_model.append_u32_hex8(inout em.out, spv.words[wi])
+            if wi + 1usize < wn {
+                String.push_str(inout em.out, ",")
+            }
+            if ((wi % 8usize) == 7usize) or (wi + 1usize == wn) {
+                String.push_str(inout em.out, "\n")
+            } else {
+                String.push_str(inout em.out, " ")
+            }
+        }
+        String.push_str(inout em.out, "};\n\n")
+    }
+}
+
+pub fn emit_fn_signature(in sr: sema.SemaResult, in strings: intern.StringInterner, fn_idx: u32, is_proto: bool, library_mode: bool, inout dst: String) needs Alloc {
+    let fi = usize.from(fn_idx)
+    let is_exact_kernel = sr.fns[fi].is_kernel and (usize.from(sr.fns[fi].kernel_idx) < Vec.len(sr.kernels)) and (!sr.kernels[usize.from(sr.fns[fi].kernel_idx)].is_fast_gpu)
+    if library_mode {
+        String.push_str(inout dst, "STRIA_MAYBE_UNUSED static ")
+    } else if is_proto {
+        String.push_str(inout dst, "extern ")
+    }
+    if is_exact_kernel {
+        String.push_str(inout dst, "STRIA_NOINLINE ")
+    }
+    let rct = emit_c_model.c_fn_return_type(sr.types, strings, sr.fns[fi].return_type, sr.fns[fi].error_type)
+    let fnm = emit_c_model.fn_c_name(sr, strings, fn_idx)
+    String.push_str(inout dst, String.as_str(rct))
+    String.push_str(inout dst, " ")
+    String.push_str(inout dst, String.as_str(fnm))
+    String.push_str(inout dst, "(")
+    var wrote_any = false
+    for pi in 0usize..Vec.len(sr.fns[fi].params) {
+        if wrote_any { String.push_str(inout dst, ", ") }
+        emit_c_model.push_param_c_type(sr.types, strings, sr.fns[fi].params[pi].ty, sr.fns[fi].params[pi].mode, true, inout dst)
+        String.push_str(inout dst, " ")
+        let pnm = emit_c_model.param_c_name(sr, strings, sr.fns[fi].params[pi].local_id, pi)
+        String.push_str(inout dst, String.as_str(pnm))
+        wrote_any = true
+    }
+    for ci in 0usize..Vec.len(sr.fns[fi].needs_caps) {
+        let cid = sr.fns[fi].needs_caps[ci]
+        if !emit_c_model.cap_has_handler(sr, cid) { continue }
+        if wrote_any { String.push_str(inout dst, ", ") }
+        let cptr = emit_c_model.cap_ptr_c_type(cid)
+        String.push_str(inout dst, String.as_str(cptr))
+        String.push_str(inout dst, " _cap_")
+        emit_c_model.append_u64_dec(inout dst, u64.from(cid))
+        wrote_any = true
+    }
+    if !wrote_any {
+        String.push_str(inout dst, "void")
+    }
+    String.push_str(inout dst, ")")
+}
+
+pub fn emit_lambda_signature(in sr: sema.SemaResult, in strings: intern.StringInterner, lam_idx: usize, inout dst: String) needs Alloc {
+    let lam_id = sr.lambdas[lam_idx].id
+    let rct = emit_c_model.c_fn_return_type(sr.types, strings, sr.lambdas[lam_idx].return_type, sr.lambdas[lam_idx].error_type)
+    emit_c_model.push_owned(inout dst, String.fmt("STRIA_MAYBE_UNUSED static {} stria_lam_{}(void* _raw_env", String.as_str(rct), lam_id))
+    for pi in 0usize..Vec.len(sr.lambdas[lam_idx].params) {
+        String.push_str(inout dst, ", ")
+        emit_c_model.push_param_c_type(sr.types, strings, sr.lambdas[lam_idx].params[pi].ty, sr.lambdas[lam_idx].params[pi].mode, true, inout dst)
+        String.push_str(inout dst, " ")
+        let pnm = emit_c_model.param_c_name(sr, strings, sr.lambdas[lam_idx].params[pi].local_id, pi)
+        String.push_str(inout dst, String.as_str(pnm))
+    }
+    for ci in 0usize..Vec.len(sr.lambdas[lam_idx].needs_caps) {
+        let cid = sr.lambdas[lam_idx].needs_caps[ci]
+        if emit_c_model.cap_has_handler(sr, cid) {
+            let cptr = emit_c_model.cap_ptr_c_type(cid)
+            String.push_str(inout dst, ", ")
+            String.push_str(inout dst, String.as_str(cptr))
+            String.push_str(inout dst, " _cap_")
+            emit_c_model.append_u64_dec(inout dst, u64.from(cid))
+        }
+    }
+    String.push_str(inout dst, ")")
+}
+
+pub fn emit_fn_prototypes(inout em: emit_c_model.Emitter, in sr: sema.SemaResult, in strings: intern.StringInterner) needs Alloc {
+    var emitted_externs = Vec.[String].new()
+    for fi in 0usize..Vec.len(sr.fns) {
+        if sr.fns[fi].is_extern_c {
+            if sr.fns[fi].is_from_header { continue }
+            let sym = String.as_str(sr.fns[fi].extern_symbol)
+            var seen = false
+            for ei in 0usize..Vec.len(emitted_externs) {
+                if String.as_str(emitted_externs[ei]) == sym {
+                    seen = true
+                    break
+                }
+            }
+            if seen { continue }
+            Vec.push(inout emitted_externs, String.from_str(sym))
+            let rct = emit_c_model.c_fn_return_type(sr.types, strings, sr.fns[fi].return_type, types.TY_ERROR)
+            emit_c_model.push_owned(inout em.out, String.fmt("extern {} {}(", String.as_str(rct), sym))
+            let pn = Vec.len(sr.fns[fi].params)
+            if pn == 0usize {
+                String.push_str(inout em.out, "void")
+            } else {
+                for pi in 0usize..pn {
+                    if pi > 0usize { String.push_str(inout em.out, ", ") }
+                    let pct = emit_c_model.c_type(sr.types, strings, sr.fns[fi].params[pi].ty)
+                    String.push_str(inout em.out, String.as_str(pct))
+                    if emit_c_model.pass_param_by_ptr(sr.types, sr.fns[fi].params[pi].ty, sr.fns[fi].params[pi].mode) {
+                        String.push_str(inout em.out, "*")
+                    }
+                }
+            }
+            String.push_str(inout em.out, ");\n")
+            continue
+        }
+        if !sr.fns[fi].has_body { continue }
+        let is_lib = em.library_mode
+        emit_fn_signature(sr, strings, u32.trunc(fi), true, is_lib, inout em.out)
+        String.push_str(inout em.out, ";\n")
+    }
+    for li in 0usize..Vec.len(sr.lambdas) {
+        emit_lambda_signature(sr, strings, li, inout em.out)
+        String.push_str(inout em.out, ";\n")
+    }
+    for ci in 0usize..Vec.len(em.coerced_fn_values) {
+        let fn_idx = em.coerced_fn_values[ci]
+        let fi = usize.from(fn_idx)
+        let rct = emit_c_model.c_fn_return_type(sr.types, strings, sr.fns[fi].return_type, sr.fns[fi].error_type)
+        emit_c_model.push_owned(inout em.out, String.fmt("STRIA_MAYBE_UNUSED static {} stria_fnwrap_{}(void* _env", String.as_str(rct), fn_idx))
+        for pi in 0usize..Vec.len(sr.fns[fi].params) {
+            String.push_str(inout em.out, ", ")
+            emit_c_model.push_param_c_type(sr.types, strings, sr.fns[fi].params[pi].ty, sr.fns[fi].params[pi].mode, true, inout em.out)
+            emit_c_model.push_owned(inout em.out, String.fmt(" _p{}", pi))
+        }
+        for capi in 0usize..Vec.len(sr.fns[fi].needs_caps) {
+            let cid = sr.fns[fi].needs_caps[capi]
+            if emit_c_model.cap_has_handler(sr, cid) {
+                let cptr = emit_c_model.cap_ptr_c_type(cid)
+                emit_c_model.push_owned(inout em.out, String.fmt(", {} _cap_{}", String.as_str(cptr), cid))
+            }
+        }
+        String.push_str(inout em.out, ") {\n    (void)_env;\n")
+        if sr.fns[fi].is_extern_c {
+            for capi in 0usize..Vec.len(sr.fns[fi].needs_caps) {
+                let cid = sr.fns[fi].needs_caps[capi]
+                if emit_c_model.cap_has_handler(sr, cid) {
+                    emit_c_model.push_owned(inout em.out, String.fmt("    (void)_cap_{};\n", cid))
+                }
+            }
+        }
+        String.push_str(inout em.out, "    ")
+        if String.as_str(rct) != "void" {
+            String.push_str(inout em.out, "return ")
+        }
+        let fnm = emit_c_model.fn_c_name(sr, strings, fn_idx)
+        String.push_str(inout em.out, String.as_str(fnm))
+        String.push_str(inout em.out, "(")
+        var wrote = false
+        for pi in 0usize..Vec.len(sr.fns[fi].params) {
+            if wrote { String.push_str(inout em.out, ", ") }
+            emit_c_model.push_owned(inout em.out, String.fmt("_p{}", pi))
+            wrote = true
+        }
+        if !sr.fns[fi].is_extern_c {
+            for capi in 0usize..Vec.len(sr.fns[fi].needs_caps) {
+                let cid = sr.fns[fi].needs_caps[capi]
+                if emit_c_model.cap_has_handler(sr, cid) {
+                    if wrote { String.push_str(inout em.out, ", ") }
+                    emit_c_model.push_owned(inout em.out, String.fmt("_cap_{}", cid))
+                    wrote = true
+                }
+            }
+        }
+        String.push_str(inout em.out, ");\n}\n")
+    }
+    if (Vec.len(sr.fns) > 0usize) or (Vec.len(sr.lambdas) > 0usize) or (Vec.len(em.coerced_fn_values) > 0usize) {
+        String.push_str(inout em.out, "\n")
+    }
+}
+
+pub fn emit_overlay_wrapper_body(inout em: emit_c_model.Emitter, in sr: sema.SemaResult, in strings: intern.StringInterner, fn_idx: u32) needs Alloc {
+    let fi = usize.from(fn_idx)
+    let wi = usize.from(sr.fns[fi].overlay_wrapper_idx)
+    let tfi = usize.from(sr.c_overlay_infos[wi].target_fn_idx)
+    let is_lib = em.library_mode
+    emit_fn_signature(sr, strings, fn_idx, false, is_lib, inout em.out)
+    String.push_str(inout em.out, " {\n")
+    for pi in 0usize..Vec.len(sr.fns[fi].params) {
+        let pnm = emit_c_model.param_c_name(sr, strings, sr.fns[fi].params[pi].local_id, pi)
+        emit_c_model.push_owned(inout em.out, String.fmt("    (void){};\n", String.as_str(pnm)))
+    }
+    let is_fallible = sr.fns[fi].error_type != types.TY_ERROR
+    if is_fallible {
+        let rct = emit_c_model.result_c_type(sr.fns[fi].return_type, sr.fns[fi].error_type)
+        emit_c_model.push_owned(inout em.out, String.fmt("    {} _res;\n    memset(&_res, 0, sizeof(_res));\n", String.as_str(rct)))
+    }
+    let out_n = Vec.len(sr.c_overlay_infos[wi].out_types)
+    for oi in 0usize..out_n {
+        let oct = emit_c_model.c_type(sr.types, strings, sr.c_overlay_infos[wi].out_types[oi])
+        emit_c_model.push_owned(inout em.out, String.fmt("    {} _out_{} = {{0}};\n", String.as_str(oct), oi))
+    }
+
+    var call_expr = emit_c_model.fn_c_name(sr, strings, sr.c_overlay_infos[wi].target_fn_idx)
+    String.push_str(inout call_expr, "(")
+    let am_n = Vec.len(sr.c_overlay_infos[wi].c_arg_maps)
+    for ai in 0usize..am_n {
+        if ai > 0usize { String.push_str(inout call_expr, ", ") }
+        let pm = sr.c_overlay_infos[wi].c_arg_maps[ai]
+        let spi = usize.from(pm.stria_param_idx)
+        if pm.kind == sema.OMAP_PASS_VAL {
+            let pnm = emit_c_model.param_c_name(sr, strings, sr.fns[fi].params[spi].local_id, spi)
+            String.push_str(inout call_expr, String.as_str(pnm))
+        } else if pm.kind == sema.OMAP_PASS_ADDR_IN {
+            let pnm = emit_c_model.param_c_name(sr, strings, sr.fns[fi].params[spi].local_id, spi)
+            if emit_c_model.pass_param_by_ptr(sr.types, sr.fns[fi].params[spi].ty, sr.fns[fi].params[spi].mode) {
+                String.push_str(inout call_expr, String.as_str(pnm))
+            } else {
+                String.push_str(inout call_expr, "&")
+                String.push_str(inout call_expr, String.as_str(pnm))
+            }
+        } else if pm.kind == sema.OMAP_PASS_ADDR_INOUT {
+            let pnm = emit_c_model.param_c_name(sr, strings, sr.fns[fi].params[spi].local_id, spi)
+            String.push_str(inout call_expr, String.as_str(pnm))
+        } else if pm.kind == sema.OMAP_PASS_OUT_ADDR {
+            String.push_str(inout call_expr, "&_out_")
+            emit_c_model.append_u64_dec(inout call_expr, u64.from(pm.out_idx))
+        } else if pm.kind == sema.OMAP_PASS_SLICE_DATA {
+            let pnm = emit_c_model.param_c_name(sr, strings, sr.fns[fi].params[spi].local_id, spi)
+            let pct = emit_c_model.c_type(sr.types, strings, pm.c_param_type)
+            emit_c_model.push_owned(inout call_expr, String.fmt("(({})({}.data))", String.as_str(pct), String.as_str(pnm)))
+        } else if pm.kind == sema.OMAP_PASS_SLICE_LEN {
+            let pnm = emit_c_model.param_c_name(sr, strings, sr.fns[fi].params[spi].local_id, spi)
+            let pct = emit_c_model.c_type(sr.types, strings, pm.c_param_type)
+            emit_c_model.push_owned(inout call_expr, String.fmt("(({}){}.len)", String.as_str(pct), String.as_str(pnm)))
+        } else if pm.kind == sema.OMAP_PASS_NULLABLE_ADDR {
+            let pnm = emit_c_model.param_c_name(sr, strings, sr.fns[fi].params[spi].local_id, spi)
+            let pct = emit_c_model.c_type(sr.types, strings, pm.c_param_type)
+            if pm.c_param_type == types.TY_CSTR {
+                emit_c_model.push_owned(inout call_expr, String.fmt("({}.has_value ? {}.value : (const char*)NULL)", String.as_str(pnm), String.as_str(pnm)))
+            } else {
+                emit_c_model.push_owned(inout call_expr, String.fmt("({}.has_value ? &{}.value : (({})NULL))", String.as_str(pnm), String.as_str(pnm), String.as_str(pct)))
+            }
+        } else if pm.kind == sema.OMAP_PASS_OPAQUE_PTR {
+            let pnm = emit_c_model.param_c_name(sr, strings, sr.fns[fi].params[spi].local_id, spi)
+            let by_ptr = emit_c_model.pass_param_by_ptr(sr.types, sr.fns[fi].params[spi].ty, sr.fns[fi].params[spi].mode)
+            let pct = emit_c_model.c_type(sr.types, strings, pm.c_param_type)
+            emit_c_model.push_owned(inout call_expr, String.fmt("(({})({}{}ptr))", String.as_str(pct), String.as_str(pnm), if by_ptr { "->" } else { "." }))
+        }
+    }
+    String.push_str(inout call_expr, ")")
+
+    let has_c_ret = (sr.fns[tfi].return_type != types.TY_UNIT) and (sr.fns[tfi].return_type != types.TY_ERROR)
+    var c_ret_expr = String.new()
+    if has_c_ret {
+        let cret_ty = if sr.c_overlay_infos[wi].wraps_nullable_cstr_return or sr.c_overlay_infos[wi].wraps_cstr_return {
+            String.from_str("const char*")
+        } else {
+            emit_c_model.c_type(sr.types, strings, sr.fns[tfi].return_type)
+        }
+        emit_c_model.push_owned(inout em.out, String.fmt("    {} _cret = {};\n", String.as_str(cret_ty), String.as_str(call_expr)))
+        c_ret_expr = String.from_str("_cret")
+    } else {
+        emit_c_model.push_owned(inout em.out, String.fmt("    {};\n", String.as_str(call_expr)))
+    }
+
+    let err_kind = sr.c_overlay_infos[wi].error_kind
+    let err_ty = sr.c_overlay_infos[wi].error_type
+    if has_c_ret and (err_kind != sema.OERR_NONE) {
+        let cond = if err_kind == sema.OERR_NONZERO { "_cret != 0" }
+        else if err_kind == sema.OERR_NEGATIVE { "_cret < 0" }
+        else { "_cret == NULL" }
+        let code_expr = if err_kind == sema.OERR_NULL { "-1" } else { "_cret" }
+        emit_c_model.push_owned(inout em.out, String.fmt("    if ({}) {{\n        _res.is_err = true;\n", cond))
+        if (types.kind_of(sr.types, err_ty) == types.TK_STRUCT) and (err_ty == sr.c_error_type) {
+            emit_c_model.push_owned(inout em.out, String.fmt("        _res.u.err.f_code = (int32_t)({});\n", code_expr))
+        } else if types.kind_of(sr.types, err_ty) == types.TK_ENUM {
+            emit_c_model.push_owned(inout em.out, String.fmt("        _res.u.err.tag = (uint32_t)({});\n", code_expr))
+        }
+        String.push_str(inout em.out, "        return _res;\n    }\n")
+    }
+
+    if sr.c_overlay_infos[wi].wraps_owned_return and has_c_ret {
+        if err_kind != sema.OERR_NULL {
+            String.push_str(inout em.out, "    if (_cret == NULL) { stria_trap(\"C function returned NULL for owns handle\"); }\n")
+        }
+        let oct = emit_c_model.c_type(sr.types, strings, sr.c_overlay_infos[wi].owned_return_type)
+        emit_c_model.push_owned(inout em.out, String.fmt("    {} _owned = {{ (void*)_cret }};\n", String.as_str(oct)))
+        c_ret_expr = String.from_str("_owned")
+    } else if sr.c_overlay_infos[wi].wraps_nullable_cstr_return and has_c_ret {
+        let oct = emit_c_model.c_type(sr.types, strings, sr.fns[fi].return_type)
+        emit_c_model.push_owned(inout em.out, String.fmt("    {} _opt_cstr = {{0}};\n    if (_cret != NULL) {{\n        _opt_cstr.has_value = true;\n        _opt_cstr.value = (stria_str){{ _cret, strlen(_cret) }};\n    }}\n", String.as_str(oct)))
+        c_ret_expr = String.from_str("_opt_cstr")
+    } else if sr.c_overlay_infos[wi].wraps_cstr_return and has_c_ret {
+        if err_kind != sema.OERR_NULL {
+            String.push_str(inout em.out, "    if (_cret == NULL) { stria_trap(\"C function returned NULL for cstr\"); }\n")
+        }
+        String.push_str(inout em.out, "    stria_str _cstr_ret = { _cret, strlen(_cret) };\n")
+        c_ret_expr = String.from_str("_cstr_ret")
+    }
+
+    let include_c_ret = (!String.is_empty(c_ret_expr)) and (out_n == 0usize) and (sr.fns[fi].return_type != types.TY_UNIT)
+    var final_val = String.new()
+    if include_c_ret {
+        final_val = move c_ret_expr
+    } else if out_n == 1usize {
+        final_val = String.from_str("_out_0")
+    } else if out_n > 1usize {
+        let tct = emit_c_model.c_type(sr.types, strings, sr.fns[fi].return_type)
+        emit_c_model.push_owned(inout em.out, String.fmt("    {} _tup = {{0}};\n", String.as_str(tct)))
+        for oi in 0usize..out_n {
+            emit_c_model.push_owned(inout em.out, String.fmt("    _tup.f{} = _out_{};\n", oi, oi))
+        }
+        final_val = String.from_str("_tup")
+    }
+
+    if is_fallible {
+        if !String.is_empty(final_val) {
+            emit_c_model.push_owned(inout em.out, String.fmt("    _res.u.ok = {};\n", String.as_str(final_val)))
+        }
+        String.push_str(inout em.out, "    return _res;\n")
+    } else if !String.is_empty(final_val) {
+        emit_c_model.push_owned(inout em.out, String.fmt("    return {};\n", String.as_str(final_val)))
+    }
+    String.push_str(inout em.out, "}\n\n")
+}
+
+pub fn emit_main_wrapper(inout em: emit_c_model.Emitter, in sr: sema.SemaResult, in strings: intern.StringInterner) needs Alloc {
+    if (sr.entry_main_fn_idx == sema.INVALID_INDEX) or (usize.from(sr.entry_main_fn_idx) >= Vec.len(sr.fns)) {
+        return
+    }
+    let fi = usize.from(sr.entry_main_fn_idx)
+    if !sr.fns[fi].has_body { return }
+    let pn = Vec.len(sr.fns[fi].params)
+    var has_args = false
+    if pn == 1usize {
+        let p0 = sr.fns[fi].params[0usize].ty
+        if types.kind_of(sr.types, p0) == types.TK_VIEW_SLICE {
+            let vs = sr.types.view_slices[usize.from(types.payload_of(sr.types, p0))]
+            if (!vs.is_mut) and (vs.elem == types.TY_STR) {
+                has_args = true
+            }
+        }
+    }
+    if (pn > 0usize) and (!has_args) { return }
+
+    var main_args = String.new()
+    if has_args {
+        String.push_str(inout main_args, "_stria_args")
+    }
+    for ci in 0usize..Vec.len(sr.fns[fi].needs_caps) {
+        let cid = sr.fns[fi].needs_caps[ci]
+        if !emit_c_model.cap_has_handler(sr, cid) { continue }
+        if !String.is_empty(main_args) { String.push_str(inout main_args, ", ") }
+        if cid == sema.CAP_CLOCK {
+            String.push_str(inout main_args, "&stria_default_clock")
+        } else if cid == sema.CAP_RNG {
+            String.push_str(inout main_args, "&stria_default_rng")
+        }
+    }
+    let fnm = emit_c_model.fn_c_name(sr, strings, sr.entry_main_fn_idx)
+    let main_call = String.fmt("{}({})", String.as_str(fnm), String.as_str(main_args))
+
+    if has_args {
+        let p0ct = emit_c_model.c_type(sr.types, strings, sr.fns[fi].params[0usize].ty)
+        String.push_str(inout em.out, "int main(int argc, char** argv) {\n")
+        String.push_str(inout em.out, "    stria_str _args_stack[64];\n    size_t _argc = (argc > 0) ? (size_t)argc : 0u;\n    stria_str* _args_buf = _args_stack;\n    bool _args_heap = false;\n")
+        String.push_str(inout em.out, "    if (_argc > 64u) {\n        _args_buf = (stria_str*)malloc(stria_checked_mul_size(_argc, sizeof(stria_str)));\n        if (STRIA_UNLIKELY(!_args_buf)) { stria_trap(\"out of memory\"); }\n        _args_heap = true;\n    }\n")
+        String.push_str(inout em.out, "    for (size_t _i = 0u; _i < _argc; ++_i) {\n        const char* _s = (argv && argv[_i]) ? argv[_i] : \"\";\n        _args_buf[_i] = (stria_str){ _s, strlen(_s) };\n    }\n")
+        emit_c_model.push_owned(inout em.out, String.fmt("    {} _stria_args = {{ _args_buf, _argc }};\n", String.as_str(p0ct)))
+    } else {
+        String.push_str(inout em.out, "int main(void) {\n")
+    }
+    String.push_str(inout em.out, "    int _main_rc = 0;\n")
+    if sr.fns[fi].error_type != types.TY_ERROR {
+        let rct = emit_c_model.result_c_type(sr.fns[fi].return_type, sr.fns[fi].error_type)
+        emit_c_model.push_owned(inout em.out, String.fmt("    {} _main_res = {};\n    if (_main_res.is_err) {{\n        fprintf(stderr, \"stria error in main:\\n\");\n        stria_error_trace_print((stria_error_trace){{0u, stria_trace_mark()}});\n", String.as_str(rct), String.as_str(main_call)))
+        if types.needs_drop(sr.types, sr.fns[fi].error_type) {
+            let edf = emit_c_model.drop_fn_name(sr.fns[fi].error_type)
+            emit_c_model.push_owned(inout em.out, String.fmt("        {}(&_main_res.u.err);\n", String.as_str(edf)))
+        }
+        String.push_str(inout em.out, "        _main_rc = 1;\n    } else {\n")
+        if sr.fns[fi].return_type == types.TY_UNIT {
+            String.push_str(inout em.out, "        _main_rc = 0;\n")
+        } else {
+            String.push_str(inout em.out, "        _main_rc = (int)_main_res.u.ok;\n")
+        }
+        String.push_str(inout em.out, "    }\n")
+    } else if sr.fns[fi].return_type == types.TY_UNIT {
+        emit_c_model.push_owned(inout em.out, String.fmt("    {};\n", String.as_str(main_call)))
+    } else {
+        emit_c_model.push_owned(inout em.out, String.fmt("    _main_rc = (int){};\n", String.as_str(main_call)))
+    }
+    if has_args {
+        String.push_str(inout em.out, "    if (_args_heap) { free(_args_buf); }\n")
+    }
+    String.push_str(inout em.out, "    return _main_rc;\n}\n")
+}

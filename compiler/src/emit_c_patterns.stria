@@ -1,0 +1,425 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// Pattern binding, ownership transfer, and match pattern test emission for C11.
+
+module emit_c_patterns
+
+import ast
+import emit_c_model
+import intern
+import sema
+import token
+import types
+
+pub fn emit_bind_pattern(
+    inout em: emit_c_model.Emitter,
+    in pool: ast.AstPool,
+    in sr: sema.SemaResult,
+    in strings: intern.StringInterner,
+    pat: u32,
+    val: Str,
+    ty: u32,
+    inout dst: String,
+    ind: u32,
+    own_values: bool,
+) needs Alloc {
+    if pat == ast.INVALID_NODE { return }
+    let pk = pool.kinds[usize.from(pat)]
+    if pk == ast.NODE_PATTERN_WILD {
+        if own_values {
+            emit_c_model.emit_discard_value(inout em, sr.types, strings, inout dst, val, ty, ind)
+        }
+        return
+    }
+    if pk == ast.NODE_PATTERN_PATH {
+        if emit_c_model.node_tk(sr, pat) == sema.TGT_LOCAL {
+            let lid = emit_c_model.node_tgt(sr, pat)
+            let ct = emit_c_model.c_type(sr.types, strings, ty)
+            let lnm = emit_c_model.local_c_name(sr, strings, lid)
+            emit_c_model.push_indent(inout dst, ind)
+            emit_c_model.push_owned(inout dst, String.fmt("{} {} = {};\n", String.as_str(ct), String.as_str(lnm), val))
+            emit_c_model.push_indent(inout dst, ind)
+            emit_c_model.push_owned(inout dst, String.fmt("(void){};\n", String.as_str(lnm)))
+            if own_values and types.needs_drop(sr.types, ty) {
+                emit_c_model.push_cleanup(inout em, emit_c_model.make_drop_local(lid, ty))
+            }
+        }
+        return
+    }
+    if pk == ast.NODE_PATTERN_TUPLE {
+        let tmp = emit_c_model.fresh_tmp(inout em)
+        let ct = emit_c_model.c_type(sr.types, strings, ty)
+        emit_c_model.push_indent(inout dst, ind)
+        emit_c_model.push_owned(inout dst, String.fmt("{} {} = {};\n", String.as_str(ct), String.as_str(tmp), val))
+        let s = pool.a[usize.from(pat)]
+        let c = pool.b[usize.from(pat)]
+        let tp_idx = usize.from(types.payload_of(sr.types, ty))
+        for i in 0u32..c {
+            let f_val = String.fmt("{}.f{}", String.as_str(tmp), i)
+            emit_bind_pattern(inout em, pool, sr, strings, emit_c_model.list_item(pool, s, i), String.as_str(f_val), sr.types.tuples[tp_idx].elems[usize.from(i)], inout dst, ind, own_values)
+        }
+        return
+    }
+    if pk == ast.NODE_PATTERN_STRUCT {
+        let tmp = emit_c_model.fresh_tmp(inout em)
+        let ct = emit_c_model.c_type(sr.types, strings, ty)
+        emit_c_model.push_indent(inout dst, ind)
+        emit_c_model.push_owned(inout dst, String.fmt("{} {} = {};\n", String.as_str(ct), String.as_str(tmp), val))
+        emit_c_model.push_indent(inout dst, ind)
+        emit_c_model.push_owned(inout dst, String.fmt("(void){};\n", String.as_str(tmp)))
+        let s = pool.a[usize.from(pat)]
+        let c = pool.b[usize.from(pat)]
+        let sp_idx = usize.from(types.payload_of(sr.types, ty))
+        let fn_cnt = Vec.len(sr.types.structs[sp_idx].fields)
+        let pfx = emit_c_model.struct_field_prefix(sr.types, ty)
+        var bound = Vec.[u8].new()
+        Vec.resize(inout bound, fn_cnt, 0u8)
+        for i in 0u32..c {
+            let fp = emit_c_model.list_item(pool, s, i)
+            if fp == ast.INVALID_NODE { continue }
+            let fidx = usize.from(emit_c_model.node_tgt(sr, fp))
+            if fidx < fn_cnt {
+                bound[fidx] = 1u8
+                let fnm = intern.get(strings, sr.types.structs[sp_idx].fields[fidx].name)
+                let f_val = String.fmt("{}.{}{}", String.as_str(tmp), pfx, fnm)
+                emit_bind_pattern(inout em, pool, sr, strings, pool.a[usize.from(fp)], String.as_str(f_val), sr.types.structs[sp_idx].fields[fidx].ty, inout dst, ind, own_values)
+            }
+        }
+        if own_values {
+            for j in 0usize..fn_cnt {
+                if (bound[j] == 0u8) and types.needs_drop(sr.types, sr.types.structs[sp_idx].fields[j].ty) {
+                    let fnm = intern.get(strings, sr.types.structs[sp_idx].fields[j].name)
+                    let f_val = String.fmt("{}.{}{}", String.as_str(tmp), pfx, fnm)
+                    emit_c_model.emit_drop_call(sr.types, inout dst, String.as_str(f_val), sr.types.structs[sp_idx].fields[j].ty, ind)
+                }
+            }
+        }
+    }
+}
+
+fn emit_match_pattern_sub_seq(
+    inout em: emit_c_model.Emitter,
+    in pool: ast.AstPool,
+    in sr: sema.SemaResult,
+    in strings: intern.StringInterner,
+    in sub_pats: Vec[u32],
+    in sub_scruts: Vec[String],
+    in sub_tys: Vec[u32],
+    idx: usize,
+    matched_var: Str,
+    do_bind: bool,
+    inout dst: String,
+    ind: u32,
+) needs Alloc {
+    if idx >= Vec.len(sub_pats) {
+        emit_c_model.push_indent(inout dst, ind)
+        emit_c_model.push_owned(inout dst, String.fmt("{} = true;\n", matched_var))
+        return
+    }
+    let ok_tmp = emit_c_model.fresh_tmp(inout em)
+    emit_c_model.push_indent(inout dst, ind)
+    emit_c_model.push_owned(inout dst, String.fmt("bool {} = false;\n", String.as_str(ok_tmp)))
+    emit_match_pattern_test(inout em, pool, sr, strings, sub_pats[idx], String.as_str(sub_scruts[idx]), sub_tys[idx], String.as_str(ok_tmp), do_bind, inout dst, ind)
+    emit_c_model.push_indent(inout dst, ind)
+    emit_c_model.push_owned(inout dst, String.fmt("if ({}) {{\n", String.as_str(ok_tmp)))
+    emit_match_pattern_sub_seq(inout em, pool, sr, strings, sub_pats, sub_scruts, sub_tys, idx + 1usize, matched_var, do_bind, inout dst, ind + 1u32)
+    emit_c_model.push_indent(inout dst, ind)
+    String.push_str(inout dst, "}\n")
+}
+
+pub fn emit_match_pattern_test(
+    inout em: emit_c_model.Emitter,
+    in pool: ast.AstPool,
+    in sr: sema.SemaResult,
+    in strings: intern.StringInterner,
+    pat: u32,
+    scrut: Str,
+    st: u32,
+    matched_var: Str,
+    do_bind: bool,
+    inout dst: String,
+    ind: u32,
+) needs Alloc {
+    if pat == ast.INVALID_NODE { return }
+    let pi = usize.from(pat)
+    let pk = pool.kinds[pi]
+    if pk == ast.NODE_PATTERN_WILD {
+        emit_c_model.push_indent(inout dst, ind)
+        emit_c_model.push_owned(inout dst, String.fmt("{} = true;\n", matched_var))
+        return
+    }
+    if pk == ast.NODE_PATTERN_OR {
+        let s = pool.a[pi]
+        let c = pool.b[pi]
+        for i in 0u32..c {
+            if i == 0u32 {
+                emit_match_pattern_test(inout em, pool, sr, strings, emit_c_model.list_item(pool, s, i), scrut, st, matched_var, do_bind, inout dst, ind)
+            } else {
+                emit_c_model.push_indent(inout dst, ind)
+                emit_c_model.push_owned(inout dst, String.fmt("if (!{}) {{\n", matched_var))
+                emit_match_pattern_test(inout em, pool, sr, strings, emit_c_model.list_item(pool, s, i), scrut, st, matched_var, do_bind, inout dst, ind + 1u32)
+                emit_c_model.push_indent(inout dst, ind)
+                String.push_str(inout dst, "}\n")
+            }
+        }
+        return
+    }
+    if pk == ast.NODE_PATTERN_LIT {
+        let tk = u8.trunc(pool.c[pi])
+        let pat_ty = emit_c_model.node_ty(sr, pat)
+        let full_lit = if (pool.flags[pi] & ast.FLAG_NEG) != 0u32 {
+            if (tk == token.TOK_INT_LIT) and types.is_signed_int(sr.types, pat_ty) {
+                emit_c_model.emit_signed_neg_int_literal(sr.types, strings, intern.get(strings, pool.names[pi]), pat_ty)
+            } else {
+                let lv = emit_c_model.emit_literal(pool, sr, strings, pat, pat_ty)
+                String.fmt("(-{})", String.as_str(lv))
+            }
+        } else {
+            emit_c_model.emit_literal(pool, sr, strings, pat, pat_ty)
+        }
+        emit_c_model.push_indent(inout dst, ind)
+        if st == types.TY_STR {
+            emit_c_model.push_owned(inout dst, String.fmt("{} = stria_str_eq({}, {});\n", matched_var, scrut, String.as_str(full_lit)))
+        } else {
+            emit_c_model.push_owned(inout dst, String.fmt("{} = ({} == {});\n", matched_var, scrut, String.as_str(full_lit)))
+        }
+        return
+    }
+    if pk == ast.NODE_PATTERN_TUPLE {
+        let s = pool.a[pi]
+        let c = pool.b[pi]
+        let tp_idx = usize.from(types.payload_of(sr.types, st))
+        var sub_pats = Vec.[u32].with_capacity(usize.from(c))
+        var sub_scruts = Vec.[String].with_capacity(usize.from(c))
+        var sub_tys = Vec.[u32].with_capacity(usize.from(c))
+        for i in 0u32..c {
+            Vec.push(inout sub_pats, emit_c_model.list_item(pool, s, i))
+            Vec.push(inout sub_scruts, String.fmt("{}.f{}", scrut, i))
+            Vec.push(inout sub_tys, sr.types.tuples[tp_idx].elems[usize.from(i)])
+        }
+        emit_match_pattern_sub_seq(inout em, pool, sr, strings, sub_pats, sub_scruts, sub_tys, 0usize, matched_var, do_bind, inout dst, ind)
+        return
+    }
+    if pk == ast.NODE_PATTERN_STRUCT {
+        let s = pool.a[pi]
+        let c = pool.b[pi]
+        let sp_idx = usize.from(types.payload_of(sr.types, st))
+        let fn_cnt = Vec.len(sr.types.structs[sp_idx].fields)
+        let pfx = emit_c_model.struct_field_prefix(sr.types, st)
+        var sub_pats = Vec.[u32].with_capacity(usize.from(c))
+        var sub_scruts = Vec.[String].with_capacity(usize.from(c))
+        var sub_tys = Vec.[u32].with_capacity(usize.from(c))
+        for i in 0u32..c {
+            let fp = emit_c_model.list_item(pool, s, i)
+            if fp == ast.INVALID_NODE { continue }
+            let fidx = usize.from(emit_c_model.node_tgt(sr, fp))
+            if fidx < fn_cnt {
+                let fnm = intern.get(strings, sr.types.structs[sp_idx].fields[fidx].name)
+                Vec.push(inout sub_pats, pool.a[usize.from(fp)])
+                Vec.push(inout sub_scruts, String.fmt("{}.{}{}", scrut, pfx, fnm))
+                Vec.push(inout sub_tys, sr.types.structs[sp_idx].fields[fidx].ty)
+            }
+        }
+        emit_match_pattern_sub_seq(inout em, pool, sr, strings, sub_pats, sub_scruts, sub_tys, 0usize, matched_var, do_bind, inout dst, ind)
+        return
+    }
+    if (pk == ast.NODE_PATTERN_DOT_VARIANT) or (pk == ast.NODE_PATTERN_PATH) {
+        let tk = emit_c_model.node_tk(sr, pat)
+        if tk == sema.TGT_LOCAL {
+            if do_bind {
+                let lid = emit_c_model.node_tgt(sr, pat)
+                let lnm = emit_c_model.local_c_name(sr, strings, lid)
+                emit_c_model.push_indent(inout dst, ind)
+                emit_c_model.push_owned(inout dst, String.fmt("{} = {};\n", String.as_str(lnm), scrut))
+            }
+            emit_c_model.push_indent(inout dst, ind)
+            emit_c_model.push_owned(inout dst, String.fmt("{} = true;\n", matched_var))
+            return
+        }
+        if tk == sema.TGT_OPTION_NONE {
+            emit_c_model.push_indent(inout dst, ind)
+            emit_c_model.push_owned(inout dst, String.fmt("{} = !({}.has_value);\n", matched_var, scrut))
+            return
+        }
+        if tk == sema.TGT_OPTION_SOME {
+            emit_c_model.push_indent(inout dst, ind)
+            emit_c_model.push_owned(inout dst, String.fmt("if ({}.has_value) {{\n", scrut))
+            if pool.b[pi] == 1u32 {
+                let inner = sr.types.options[usize.from(types.payload_of(sr.types, st))]
+                let sv = String.fmt("{}.value", scrut)
+                emit_match_pattern_test(inout em, pool, sr, strings, emit_c_model.list_item(pool, pool.a[pi], 0u32), String.as_str(sv), inner, matched_var, do_bind, inout dst, ind + 1u32)
+            } else {
+                emit_c_model.push_indent(inout dst, ind + 1u32)
+                emit_c_model.push_owned(inout dst, String.fmt("{} = true;\n", matched_var))
+            }
+            emit_c_model.push_indent(inout dst, ind)
+            String.push_str(inout dst, "}\n")
+            return
+        }
+        if tk == sema.TGT_ENUM_VARIANT {
+            let vidx = emit_c_model.node_tgt(sr, pat)
+            let sk = types.kind_of(sr.types, st)
+            if sk == types.TK_ENUM {
+                let ep = usize.from(types.payload_of(sr.types, st))
+                if sr.types.enums[ep].is_open_extern_c {
+                    let val = sr.types.enums[ep].variants[usize.from(vidx)].value
+                    emit_c_model.push_indent(inout dst, ind)
+                    emit_c_model.push_owned(inout dst, String.fmt("{} = ((int64_t)({}) == {}LL);\n", matched_var, scrut, val))
+                    return
+                }
+                emit_c_model.push_indent(inout dst, ind)
+                emit_c_model.push_owned(inout dst, String.fmt("if ({}.tag == {}u) {{\n", scrut, vidx))
+                let vi = usize.from(vidx)
+                let pn = Vec.len(sr.types.enums[ep].variants[vi].payloads)
+                let bc = usize.from(pool.b[pi])
+                let n = if bc < pn { bc } else { pn }
+                var sub_pats = Vec.[u32].with_capacity(n)
+                var sub_scruts = Vec.[String].with_capacity(n)
+                var sub_tys = Vec.[u32].with_capacity(n)
+                for j in 0usize..n {
+                    Vec.push(inout sub_pats, emit_c_model.list_item(pool, pool.a[pi], u32.trunc(j)))
+                    Vec.push(inout sub_scruts, String.fmt("{}.u.v{}.p{}", scrut, vidx, j))
+                    Vec.push(inout sub_tys, sr.types.enums[ep].variants[vi].payloads[j])
+                }
+                emit_match_pattern_sub_seq(inout em, pool, sr, strings, sub_pats, sub_scruts, sub_tys, 0usize, matched_var, do_bind, inout dst, ind + 1u32)
+                emit_c_model.push_indent(inout dst, ind)
+                String.push_str(inout dst, "}\n")
+                return
+            }
+            if sk == types.TK_ERROR_UNION {
+                let ep = usize.from(types.payload_of(sr.types, st))
+                let vty = sr.types.error_unions[ep].variants[usize.from(vidx)]
+                emit_c_model.push_indent(inout dst, ind)
+                emit_c_model.push_owned(inout dst, String.fmt("if ({}.tag == {}u) {{\n", scrut, vidx))
+                if pool.b[pi] == 1u32 {
+                    let fld = String.fmt("{}.u.v{}", scrut, vidx)
+                    emit_match_pattern_test(inout em, pool, sr, strings, emit_c_model.list_item(pool, pool.a[pi], 0u32), String.as_str(fld), vty, matched_var, do_bind, inout dst, ind + 1u32)
+                } else {
+                    emit_c_model.push_indent(inout dst, ind + 1u32)
+                    emit_c_model.push_owned(inout dst, String.fmt("{} = true;\n", matched_var))
+                }
+                emit_c_model.push_indent(inout dst, ind)
+                String.push_str(inout dst, "}\n")
+            }
+        }
+    }
+}
+
+pub fn emit_drop_discarded_in_matched_pattern(
+    inout em: emit_c_model.Emitter,
+    in pool: ast.AstPool,
+    in sr: sema.SemaResult,
+    in strings: intern.StringInterner,
+    pat: u32,
+    scrut: Str,
+    st: u32,
+    inout dst: String,
+    ind: u32,
+) needs Alloc {
+    if (pat == ast.INVALID_NODE) or (!types.needs_drop(sr.types, st)) { return }
+    let pi = usize.from(pat)
+    let pk = pool.kinds[pi]
+    if (pk == ast.NODE_PATTERN_WILD) or (pk == ast.NODE_PATTERN_LIT) {
+        emit_c_model.emit_drop_call(sr.types, inout dst, scrut, st, ind)
+        return
+    }
+    if pk == ast.NODE_PATTERN_OR {
+        let s = pool.a[pi]
+        let c = pool.b[pi]
+        let done_tmp = emit_c_model.fresh_tmp(inout em)
+        emit_c_model.push_indent(inout dst, ind)
+        emit_c_model.push_owned(inout dst, String.fmt("bool {} = false;\n", String.as_str(done_tmp)))
+        for i in 0u32..c {
+            let alt = emit_c_model.list_item(pool, s, i)
+            let ok_tmp = emit_c_model.fresh_tmp(inout em)
+            emit_c_model.push_indent(inout dst, ind)
+            emit_c_model.push_owned(inout dst, String.fmt("if (!{}) {{\n", String.as_str(done_tmp)))
+            emit_c_model.push_indent(inout dst, ind + 1u32)
+            emit_c_model.push_owned(inout dst, String.fmt("bool {} = false;\n", String.as_str(ok_tmp)))
+            emit_match_pattern_test(inout em, pool, sr, strings, alt, scrut, st, String.as_str(ok_tmp), false, inout dst, ind + 1u32)
+            emit_c_model.push_indent(inout dst, ind + 1u32)
+            emit_c_model.push_owned(inout dst, String.fmt("if ({}) {{\n", String.as_str(ok_tmp)))
+            emit_c_model.push_indent(inout dst, ind + 2u32)
+            emit_c_model.push_owned(inout dst, String.fmt("{} = true;\n", String.as_str(done_tmp)))
+            emit_drop_discarded_in_matched_pattern(inout em, pool, sr, strings, alt, scrut, st, inout dst, ind + 2u32)
+            emit_c_model.push_indent(inout dst, ind + 1u32)
+            String.push_str(inout dst, "}\n")
+            emit_c_model.push_indent(inout dst, ind)
+            String.push_str(inout dst, "}\n")
+        }
+        return
+    }
+    if pk == ast.NODE_PATTERN_TUPLE {
+        let s = pool.a[pi]
+        let c = pool.b[pi]
+        let tp_idx = usize.from(types.payload_of(sr.types, st))
+        for i in 0u32..c {
+            let fld = String.fmt("{}.f{}", scrut, i)
+            emit_drop_discarded_in_matched_pattern(inout em, pool, sr, strings, emit_c_model.list_item(pool, s, i), String.as_str(fld), sr.types.tuples[tp_idx].elems[usize.from(i)], inout dst, ind)
+        }
+        return
+    }
+    if pk == ast.NODE_PATTERN_STRUCT {
+        let s = pool.a[pi]
+        let c = pool.b[pi]
+        let sp_idx = usize.from(types.payload_of(sr.types, st))
+        let fn_cnt = Vec.len(sr.types.structs[sp_idx].fields)
+        let pfx = emit_c_model.struct_field_prefix(sr.types, st)
+        var listed = Vec.[u8].new()
+        Vec.resize(inout listed, fn_cnt, 0u8)
+        for i in 0u32..c {
+            let fp = emit_c_model.list_item(pool, s, i)
+            if fp == ast.INVALID_NODE { continue }
+            let fidx = usize.from(emit_c_model.node_tgt(sr, fp))
+            if fidx < fn_cnt {
+                listed[fidx] = 1u8
+                let fnm = intern.get(strings, sr.types.structs[sp_idx].fields[fidx].name)
+                let fld = String.fmt("{}.{}{}", scrut, pfx, fnm)
+                emit_drop_discarded_in_matched_pattern(inout em, pool, sr, strings, pool.a[usize.from(fp)], String.as_str(fld), sr.types.structs[sp_idx].fields[fidx].ty, inout dst, ind)
+            }
+        }
+        for j in 0usize..fn_cnt {
+            if (listed[j] == 0u8) and types.needs_drop(sr.types, sr.types.structs[sp_idx].fields[j].ty) {
+                let fnm = intern.get(strings, sr.types.structs[sp_idx].fields[j].name)
+                let fld = String.fmt("{}.{}{}", scrut, pfx, fnm)
+                emit_c_model.emit_drop_call(sr.types, inout dst, String.as_str(fld), sr.types.structs[sp_idx].fields[j].ty, ind)
+            }
+        }
+        return
+    }
+    if (pk == ast.NODE_PATTERN_DOT_VARIANT) or (pk == ast.NODE_PATTERN_PATH) {
+        let tk = emit_c_model.node_tk(sr, pat)
+        if (tk == sema.TGT_LOCAL) or (tk == sema.TGT_OPTION_NONE) { return }
+        if (tk == sema.TGT_OPTION_SOME) and (pool.b[pi] == 1u32) {
+            let inner = sr.types.options[usize.from(types.payload_of(sr.types, st))]
+            let sv = String.fmt("{}.value", scrut)
+            emit_drop_discarded_in_matched_pattern(inout em, pool, sr, strings, emit_c_model.list_item(pool, pool.a[pi], 0u32), String.as_str(sv), inner, inout dst, ind)
+            return
+        }
+        if tk == sema.TGT_ENUM_VARIANT {
+            let vidx = emit_c_model.node_tgt(sr, pat)
+            let sk = types.kind_of(sr.types, st)
+            if sk == types.TK_ENUM {
+                let ep = usize.from(types.payload_of(sr.types, st))
+                let vi = usize.from(vidx)
+                let pn = Vec.len(sr.types.enums[ep].variants[vi].payloads)
+                let bc = usize.from(pool.b[pi])
+                let n = if bc < pn { bc } else { pn }
+                for j in 0usize..n {
+                    let fld = String.fmt("{}.u.v{}.p{}", scrut, vidx, j)
+                    emit_drop_discarded_in_matched_pattern(inout em, pool, sr, strings, emit_c_model.list_item(pool, pool.a[pi], u32.trunc(j)), String.as_str(fld), sr.types.enums[ep].variants[vi].payloads[j], inout dst, ind)
+                }
+            } else if sk == types.TK_ERROR_UNION {
+                let ep = usize.from(types.payload_of(sr.types, st))
+                let vty = sr.types.error_unions[ep].variants[usize.from(vidx)]
+                let fld = String.fmt("{}.u.v{}", scrut, vidx)
+                if pool.b[pi] == 1u32 {
+                    emit_drop_discarded_in_matched_pattern(inout em, pool, sr, strings, emit_c_model.list_item(pool, pool.a[pi], 0u32), String.as_str(fld), vty, inout dst, ind)
+                } else if types.needs_drop(sr.types, vty) {
+                    emit_c_model.emit_drop_call(sr.types, inout dst, String.as_str(fld), vty, ind)
+                }
+            }
+        }
+    }
+}
