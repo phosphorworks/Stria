@@ -5,6 +5,9 @@ module manifest
 
 import diag
 import source
+import std/fs/path as fpath
+import std/text/str as tstr
+import std/toml as toml
 import sys/os as os
 
 pub struct PathDep {
@@ -57,19 +60,10 @@ pub struct Manifest {
     c_sources: Vec[CSourceEntry],
     cpp_headers: Vec[CppHeaderEntry],
     no_tests: String,
+    truncate_diff: u32,
     root_dir: String,
     manifest_path: String,
 }
-
-const SEC_ROOT: u8 = 0u8
-const SEC_PACKAGE: u8 = 1u8
-const SEC_DEPENDENCIES: u8 = 2u8
-const SEC_DEP_RULE: u8 = 3u8
-const SEC_C_HEADER: u8 = 4u8
-const SEC_C_SOURCE: u8 = 5u8
-const SEC_CPP_HEADER: u8 = 6u8
-const SEC_TEST: u8 = 7u8
-const SEC_OTHER: u8 = 8u8
 
 pub fn empty() -> Manifest needs Alloc {
     Manifest.{
@@ -87,201 +81,52 @@ pub fn empty() -> Manifest needs Alloc {
         c_sources: Vec.[CSourceEntry].new(),
         cpp_headers: Vec.[CppHeaderEntry].new(),
         no_tests: String.new(),
+        truncate_diff: 4096u32,
         root_dir: String.new(),
         manifest_path: String.new(),
     }
 }
 
-fn is_ws(c: u8) -> bool {
-    (c == ' ') or (c == '\t') or (c == '\r') or (c == '\n')
-}
-
 pub fn trim(s: Str) -> Str {
-    let n = Slice.len(s)
-    var lo: usize = 0usize
-    loop {
-        if (lo >= n) or (!is_ws(s[lo])) {
-            break
-        }
-        lo = lo + 1usize
-    }
-    var hi = n
-    loop {
-        if (hi <= lo) or (!is_ws(s[hi - 1usize])) {
-            break
-        }
-        hi = hi - 1usize
-    }
-    Slice.sub(s, lo, hi)
+    tstr.trim(s)
 }
 
 pub fn starts_with(s: Str, prefix: Str) -> bool {
-    let sn = Slice.len(s)
-    let pn = Slice.len(prefix)
-    if pn > sn {
-        return false
-    }
-    Slice.sub(s, 0usize, pn) == prefix
+    tstr.starts_with(s, prefix)
 }
 
 pub fn ends_with(s: Str, suffix: Str) -> bool {
-    let sn = Slice.len(s)
-    let pn = Slice.len(suffix)
-    if pn > sn {
-        return false
-    }
-    Slice.sub(s, sn - pn, sn) == suffix
+    tstr.ends_with(s, suffix)
 }
 
 pub fn path_parent(p: Str) -> Str {
-    var n = Slice.len(p)
-    loop {
-        if (n <= 1usize) or (p[n - 1usize] != '/') {
-            break
-        }
-        n = n - 1usize
-    }
-    var i = n
-    loop {
-        if i == 0usize {
-            return ""
-        }
-        i = i - 1usize
-        if p[i] == '/' {
-            if i == 0usize {
-                return "/"
-            }
-            return Slice.sub(p, 0usize, i)
-        }
-    }
-    ""
+    fpath.parent(p) ?? ""
 }
 
 pub fn path_filename(p: Str) -> Str {
-    var n = Slice.len(p)
-    loop {
-        if (n <= 1usize) or (p[n - 1usize] != '/') {
-            break
-        }
-        n = n - 1usize
-    }
-    var i = n
-    loop {
-        if i == 0usize {
-            return Slice.sub(p, 0usize, n)
-        }
-        i = i - 1usize
-        if p[i] == '/' {
-            return Slice.sub(p, i + 1usize, n)
-        }
-    }
-    Slice.sub(p, 0usize, n)
+    fpath.file_name(p) ?? ""
 }
 
 pub fn path_stem(p: Str) -> Str {
-    let fname = path_filename(p)
-    let n = Slice.len(fname)
-    var i = n
-    loop {
-        if i == 0usize {
-            return fname
-        }
-        i = i - 1usize
-        if fname[i] == '.' {
-            if i == 0usize {
-                return fname
-            }
-            return Slice.sub(fname, 0usize, i)
-        }
-    }
-    fname
+    fpath.file_stem(p) ?? ""
 }
 
 pub fn path_join(a: Str, b: Str) -> String needs Alloc {
-    if Slice.len(b) == 0usize {
-        return String.from_str(a)
-    }
-    if b[0usize] == '/' {
+    if (a == ".") and (Slice.len(b) > 0usize) {
         return String.from_str(b)
     }
-    let an = Slice.len(a)
-    if (an == 0usize) or (a == ".") {
-        return String.from_str(b)
-    }
-    var out = String.with_capacity(an + Slice.len(b) + 1usize)
-    String.push_str(inout out, a)
-    if a[an - 1usize] != '/' {
-        String.push_str(inout out, "/")
-    }
-    String.push_str(inout out, b)
-    out
+    fpath.join(a, b)
 }
 
 pub fn path_normalize(p: Str) -> String needs Alloc {
-    let n = Slice.len(p)
-    if n == 0usize {
+    if Slice.len(p) == 0usize {
         return String.new()
     }
-    let is_abs = p[0usize] == '/'
-    var segs = Vec.[String].new()
-    var i: usize = 0usize
-    loop {
-        if i >= n {
-            break
-        }
-        loop {
-            if (i >= n) or (p[i] != '/') {
-                break
-            }
-            i = i + 1usize
-        }
-        let start = i
-        loop {
-            if (i >= n) or (p[i] == '/') {
-                break
-            }
-            i = i + 1usize
-        }
-        if i > start {
-            let seg = Slice.sub(p, start, i)
-            if seg == "." {
-                // Skip redundant current-directory segments.
-            } else if seg == ".." {
-                let cnt = Vec.len(segs)
-                if cnt > 0usize {
-                    if String.as_str(segs[cnt - 1usize]) != ".." {
-                        let _ = Vec.pop(inout segs)
-                    } else if !is_abs {
-                        Vec.push(inout segs, String.from_str(".."))
-                    }
-                } else if !is_abs {
-                    Vec.push(inout segs, String.from_str(".."))
-                }
-            } else {
-                Vec.push(inout segs, String.from_str(seg))
-            }
-        }
-    }
-
-    var out = String.with_capacity(n)
-    if is_abs {
-        String.push_str(inout out, "/")
-    }
-    let sc = Vec.len(segs)
-    for k in 0usize..sc {
-        if k > 0usize {
-            String.push_str(inout out, "/")
-        }
-        String.push_str(inout out, String.as_str(segs[k]))
-    }
-    if String.is_empty(out) {
-        return String.from_str(".")
-    }
-    out
+    fpath.normalize(p)
 }
 
 pub fn path_abs(p: Str) -> String needs Alloc {
-    if (Slice.len(p) > 0usize) and (p[0usize] == '/') {
+    if fpath.is_absolute(p) {
         return path_normalize(p)
     }
     let maybe_cwd = os.cwd()
@@ -294,31 +139,12 @@ pub fn path_abs(p: Str) -> String needs Alloc {
     }
 }
 
-fn split_slashes(s: Str) -> Vec[String] needs Alloc {
-    var out = Vec.[String].new()
-    let n = Slice.len(s)
-    var start: usize = 0usize
-    var i: usize = 0usize
-    loop {
-        if i >= n {
-            Vec.push(inout out, String.from_str(Slice.sub(s, start, n)))
-            break
-        }
-        if s[i] == '/' {
-            Vec.push(inout out, String.from_str(Slice.sub(s, start, i)))
-            start = i + 1usize
-        }
-        i = i + 1usize
-    }
-    out
-}
-
 pub fn match_module_glob(pattern: Str, mod_path: Str) -> bool needs Alloc {
     if (Slice.len(pattern) == 0usize) or (Slice.len(mod_path) == 0usize) {
         return false
     }
-    let pat = split_slashes(pattern)
-    let path = split_slashes(mod_path)
+    let pat = tstr.split(pattern, "/")
+    let path = tstr.split(mod_path, "/")
     let pn = Vec.len(pat)
     let mn = Vec.len(path)
     var pi: usize = 0usize
@@ -331,12 +157,14 @@ pub fn match_module_glob(pattern: Str, mod_path: Str) -> bool needs Alloc {
         if mi >= mn {
             break
         }
-        if (pi < pn) and (String.as_str(pat[pi]) == "**") {
+        if (pi < pn) and (tstr.span_slice(pattern, pat[pi]) == "**") {
             has_star = true
             star_pi = pi
             pi = pi + 1usize
             star_mi = mi
-        } else if (pi < pn) and ((String.as_str(pat[pi]) == "*") or (String.as_str(pat[pi]) == String.as_str(path[mi]))) {
+        } else if (pi < pn) and
+            ((tstr.span_slice(pattern, pat[pi]) == "*") or
+                (tstr.span_slice(pattern, pat[pi]) == tstr.span_slice(mod_path, path[mi]))) {
             pi = pi + 1usize
             mi = mi + 1usize
         } else if has_star {
@@ -348,7 +176,7 @@ pub fn match_module_glob(pattern: Str, mod_path: Str) -> bool needs Alloc {
         }
     }
     loop {
-        if (pi >= pn) or (String.as_str(pat[pi]) != "**") {
+        if (pi >= pn) or (tstr.span_slice(pattern, pat[pi]) != "**") {
             break
         }
         pi = pi + 1usize
@@ -356,7 +184,7 @@ pub fn match_module_glob(pattern: Str, mod_path: Str) -> bool needs Alloc {
     pi == pn
 }
 
-fn is_valid_package_name(name: Str) -> bool {
+pub fn is_valid_package_name(name: Str) -> bool {
     let n = Slice.len(name)
     if (n == 0usize) or (name == ".") or (name == "..") or (name[0usize] == '-') or (name[0usize] == '.') {
         return false
@@ -374,7 +202,7 @@ fn is_valid_package_name(name: Str) -> bool {
     true
 }
 
-fn has_unsafe_path_chars(value: Str) -> bool {
+pub fn has_unsafe_path_chars(value: Str) -> bool {
     let n = Slice.len(value)
     for i in 0usize..n {
         let c = value[i]
@@ -386,7 +214,7 @@ fn has_unsafe_path_chars(value: Str) -> bool {
     false
 }
 
-fn has_traversal_segment(value: Str) -> bool {
+pub fn has_traversal_segment(value: Str) -> bool {
     let n = Slice.len(value)
     var pos: usize = 0usize
     loop {
@@ -416,303 +244,437 @@ pub fn is_safe_relative_path(value: Str) -> bool {
     (!has_unsafe_path_chars(value)) and (!has_traversal_segment(value))
 }
 
-fn strip_comment(line: Str) -> String needs Alloc {
-    let n = Slice.len(line)
-    var out = String.with_capacity(n)
-    var in_str = false
-    var esc = false
-    var i: usize = 0usize
-    loop {
-        if i >= n {
-            break
-        }
-        let c = line[i]
-        if in_str {
-            var b: [u8; 1] = [c]
-            String.push_str(inout out, Slice.as_view(b))
-            if esc {
-                esc = false
-            } else if c == '\\' {
-                esc = true
-            } else if c == '"' {
-                in_str = false
-            }
-        } else {
-            if c == '#' {
-                break
-            }
-            if c == '"' {
-                in_str = true
-            }
-            var b: [u8; 1] = [c]
-            String.push_str(inout out, Slice.as_view(b))
-        }
-        i = i + 1usize
+pub fn is_safe_ffi_identifier(value: Str) -> bool {
+    let n = Slice.len(value)
+    if (n == 0usize) or (value[0usize] == '-') {
+        return false
     }
-    out
-}
-
-fn update_depths(s: Str, inout brackets: i32, inout braces: i32) {
-    let n = Slice.len(s)
-    var in_str = false
-    var esc = false
     for i in 0usize..n {
-        let c = s[i]
-        if in_str {
-            if esc {
-                esc = false
-            } else if c == '\\' {
-                esc = true
-            } else if c == '"' {
-                in_str = false
-            }
-        } else if c == '"' {
-            in_str = true
-        } else if c == '[' {
-            brackets = brackets + 1
-        } else if c == ']' {
-            brackets = brackets - 1
-        } else if c == '{' {
-            braces = braces + 1
-        } else if c == '}' {
-            braces = braces - 1
-        }
-    }
-}
-
-fn parse_toml_string(raw: Str, inout out: String) -> bool needs Alloc {
-    let s = trim(raw)
-    let n = Slice.len(s)
-    if (n < 2usize) or (s[0usize] != '"') or (s[n - 1usize] != '"') {
-        return false
-    }
-    String.clear(inout out)
-    var i: usize = 1usize
-    let limit = n - 1usize
-    loop {
-        if i >= limit {
-            break
-        }
-        let c = s[i]
-        if c == '\\' {
-            if (i + 1usize) >= limit {
-                return false
-            }
-            i = i + 1usize
-            let nxt = s[i]
-            if nxt == 'n' {
-                String.push_str(inout out, "\n")
-            } else if nxt == 'r' {
-                String.push_str(inout out, "\r")
-            } else if nxt == 't' {
-                String.push_str(inout out, "\t")
-            } else if nxt == '\\' {
-                String.push_str(inout out, "\\")
-            } else if nxt == '"' {
-                String.push_str(inout out, "\"")
-            } else {
-                return false
-            }
-        } else if c == '"' {
+        let c = value[i]
+        let ok = ((c >= 'a') and (c <= 'z')) or ((c >= 'A') and (c <= 'Z')) or
+            ((c >= '0') and (c <= '9')) or (c == '_') or (c == '-') or (c == '.') or (c == '+')
+        if !ok {
             return false
-        } else {
-            var b: [u8; 1] = [c]
-            String.push_str(inout out, Slice.as_view(b))
         }
-        i = i + 1usize
     }
     true
 }
 
-fn parse_toml_string_array(raw: Str, inout out: Vec[String]) -> bool needs Alloc {
-    let s = trim(raw)
-    let n = Slice.len(s)
-    if (n < 2usize) or (s[0usize] != '[') or (s[n - 1usize] != ']') {
+pub fn is_safe_define_string(value: Str) -> bool {
+    let n = Slice.len(value)
+    if n == 0usize {
         return false
     }
-    let body = Slice.sub(s, 1usize, n - 1usize)
-    let bn = Slice.len(body)
+    var eq_pos = n
+    for i in 0usize..n {
+        if value[i] == '=' {
+            eq_pos = i
+            break
+        }
+    }
+    let name = Slice.sub(value, 0usize, eq_pos)
+    let nn = Slice.len(name)
+    if nn == 0usize {
+        return false
+    }
+    let first = name[0usize]
+    let first_ok = ((first >= 'a') and (first <= 'z')) or ((first >= 'A') and (first <= 'Z')) or (first == '_')
+    if !first_ok {
+        return false
+    }
+    for i in 0usize..nn {
+        let c = name[i]
+        let ok = ((c >= 'a') and (c <= 'z')) or ((c >= 'A') and (c <= 'Z')) or ((c >= '0') and (c <= '9')) or (c == '_')
+        if !ok {
+            return false
+        }
+    }
+    if eq_pos < n {
+        let rhs = Slice.sub(value, eq_pos + 1usize, n)
+        for i in 0usize..Slice.len(rhs) {
+            let c = rhs[i]
+            if (c < 0x20u8) or (c == 0x7Fu8) or (c == ';') or (c == '|') or (c == '&') or (c == '$') or
+                (c == '`') or (c == '<') or (c == '>') {
+                return false
+            }
+        }
+    }
+    true
+}
+
+pub fn is_safe_cpp_std(value: Str) -> bool {
+    let n = Slice.len(value)
+    if (n < 5usize) or (n > 16usize) {
+        return false
+    }
+    if (!starts_with(value, "c++")) and (!starts_with(value, "gnu++")) {
+        return false
+    }
+    for i in 0usize..n {
+        let c = value[i]
+        let ok = ((c >= 'a') and (c <= 'z')) or ((c >= '0') and (c <= '9')) or (c == '+')
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+fn manifest_err(inout diags: diag.DiagBag, path: Str, detail: Str) needs Alloc {
+    let msg = String.fmt("{}: {}", path, detail)
+    diag.error(inout diags, "E_MANIFEST_PARSE", source.span_invalid(), String.as_str(msg))
+}
+
+fn toml_error_detail(e: toml.TomlError) -> Str {
+    match e {
+        .UnexpectedEof => "unexpected end of input in stria.toml",
+        .UnexpectedToken => "unexpected token in stria.toml",
+        .InvalidKey => "invalid key in stria.toml",
+        .InvalidString => "invalid string in stria.toml",
+        .InvalidEscape => "invalid escape sequence in stria.toml",
+        .InvalidNumber => "invalid number in stria.toml",
+        .DuplicateKey => "duplicate key in stria.toml",
+        .TableRedefinition => "redefined table in stria.toml",
+        .MaxDepthExceeded => "maximum nesting depth exceeded in stria.toml",
+        .CapacityExceeded => "manifest exceeds parser capacity",
+        .InvalidUtf8 => "invalid UTF-8 in stria.toml",
+    }
+}
+
+fn read_string_array(in doc: toml.TomlDoc, node_id: u32, inout out: Vec[String]) -> bool needs Alloc {
+    if toml.TomlDoc.kind(doc, node_id) != toml.ValKind.Array {
+        return false
+    }
     Vec.clear(inout out)
-    var pos: usize = 0usize
-    loop {
-        loop {
-            if (pos >= bn) or (!is_ws(body[pos])) {
-                break
-            }
-            pos = pos + 1usize
-        }
-        if pos >= bn {
-            break
-        }
-        if body[pos] != '"' {
-            return false
-        }
-        let start = pos
-        pos = pos + 1usize
-        var esc = false
-        loop {
-            if pos >= bn {
-                return false
-            }
-            let c = body[pos]
-            pos = pos + 1usize
-            if esc {
-                esc = false
-            } else if c == '\\' {
-                esc = true
-            } else if c == '"' {
-                break
-            }
-        }
-        var item = String.new()
-        if !parse_toml_string(Slice.sub(body, start, pos), inout item) {
-            return false
-        }
-        Vec.push(inout out, move item)
-        loop {
-            if (pos >= bn) or (!is_ws(body[pos])) {
-                break
-            }
-            pos = pos + 1usize
-        }
-        if pos < bn {
-            if body[pos] != ',' {
-                return false
-            }
-            pos = pos + 1usize
-        }
-    }
-    true
-}
-
-fn find_byte(s: Str, target: u8, start: usize) -> Option[usize] {
-    let n = Slice.len(s)
-    var i = start
-    loop {
-        if i >= n {
-            break
-        }
-        if s[i] == target {
-            return Option.[usize].Some(i)
-        }
-        i = i + 1usize
-    }
-    Option.[usize].None
-}
-
-fn parse_inline_path_table(raw: Str, inout path_out: String) -> bool needs Alloc {
-    let s = trim(raw)
-    let n = Slice.len(s)
-    if (n < 2usize) or (s[0usize] != '{') or (s[n - 1usize] != '}') {
-        return false
-    }
-    let body = Slice.sub(s, 1usize, n - 1usize)
-    let bn = Slice.len(body)
-    var found = false
-    var pos: usize = 0usize
-    loop {
-        loop {
-            if (pos >= bn) or (!is_ws(body[pos])) {
-                break
-            }
-            pos = pos + 1usize
-        }
-        if pos >= bn {
-            break
-        }
-        let maybe_eq = find_byte(body, '=', pos)
-        var eq: usize = 0usize
-        match maybe_eq {
-            .Some(idx) => { eq = idx }
+    let count = toml.TomlDoc.array_len(doc, node_id)
+    for i in 0usize..count {
+        match toml.TomlDoc.array_get(doc, node_id, i) {
+            .Some(elem_id) => match toml.TomlDoc.as_str(doc, elem_id) {
+                .Some(s) => { Vec.push(inout out, String.from_str(s)) }
+                .None => { return false }
+            },
             .None => { return false }
         }
-        let key = trim(Slice.sub(body, pos, eq))
-        pos = eq + 1usize
-        loop {
-            if (pos >= bn) or (!is_ws(body[pos])) {
-                break
-            }
-            pos = pos + 1usize
-        }
-        if (pos >= bn) or (body[pos] != '"') {
-            var bd: i32 = 0
-            var brd: i32 = 0
-            var in_s = false
-            var esc = false
-            loop {
-                if pos >= bn {
-                    break
-                }
-                let c = body[pos]
-                pos = pos + 1usize
-                if in_s {
-                    if esc {
-                        esc = false
-                    } else if c == '\\' {
-                        esc = true
-                    } else if c == '"' {
-                        in_s = false
-                    }
-                } else if c == '"' {
-                    in_s = true
-                } else if c == '[' {
-                    bd = bd + 1
-                } else if c == ']' {
-                    if bd > 0 { bd = bd - 1 }
-                } else if c == '{' {
-                    brd = brd + 1
-                } else if c == '}' {
-                    if brd > 0 { brd = brd - 1 }
-                } else if (c == ',') and (bd == 0) and (brd == 0) {
-                    break
-                }
-            }
-            continue
-        }
-        let vstart = pos
-        pos = pos + 1usize
-        var esc = false
-        loop {
-            if pos >= bn {
-                return false
-            }
-            let c = body[pos]
-            pos = pos + 1usize
-            if esc {
-                esc = false
-            } else if c == '\\' {
-                esc = true
-            } else if c == '"' {
-                break
-            }
-        }
-        var val = String.new()
-        if !parse_toml_string(Slice.sub(body, vstart, pos), inout val) {
-            return false
-        }
-        if key == "path" {
-            path_out = move val
-            found = true
-        }
-        loop {
-            if (pos >= bn) or (!is_ws(body[pos])) {
-                break
-            }
-            pos = pos + 1usize
-        }
-        if pos < bn {
-            if body[pos] != ',' {
-                return false
-            }
-            pos = pos + 1usize
-        }
     }
-    found
+    true
 }
 
-fn manifest_err(inout diags: diag.DiagBag, path: Str, line_no: u32, detail: Str) needs Alloc {
-    let msg = String.fmt("{}:{}: {}", path, line_no, detail)
-    diag.error(inout diags, "E_MANIFEST_PARSE", source.span_invalid(), String.as_str(msg))
+fn read_opt_str(in doc: toml.TomlDoc, tbl_id: u32, key: Str, inout out: String, inout found: bool) -> bool needs Alloc {
+    match toml.TomlDoc.get_key(doc, tbl_id, key) {
+        .None => {
+            found = false
+            true
+        }
+        .Some(id) => {
+            found = true
+            match toml.TomlDoc.as_str(doc, id) {
+                .Some(s) => {
+                    out = String.from_str(s)
+                    true
+                }
+                .None => false,
+            }
+        }
+    }
+}
+
+fn read_str_field(in doc: toml.TomlDoc, tbl_id: u32, key: Str, inout out: String, path: Str, err_msg: Str, inout diags: diag.DiagBag) -> bool needs Alloc {
+    var found = false
+    if !read_opt_str(doc, tbl_id, key, inout out, inout found) {
+        manifest_err(inout diags, path, err_msg)
+        return false
+    }
+    true
+}
+
+fn read_nonempty_field(in doc: toml.TomlDoc, tbl_id: u32, key: Str, inout out: String, path: Str, err_msg: Str, inout diags: diag.DiagBag) -> bool needs Alloc {
+    var found = false
+    if (!read_opt_str(doc, tbl_id, key, inout out, inout found)) or (found and String.is_empty(out)) {
+        manifest_err(inout diags, path, err_msg)
+        return false
+    }
+    true
+}
+
+fn read_safe_path_field(in doc: toml.TomlDoc, tbl_id: u32, key: Str, inout out: String, path: Str, err_msg: Str, inout diags: diag.DiagBag) -> bool needs Alloc {
+    var found = false
+    if (!read_opt_str(doc, tbl_id, key, inout out, inout found)) or (found and (!is_safe_relative_path(String.as_str(out)))) {
+        manifest_err(inout diags, path, err_msg)
+        return false
+    }
+    true
+}
+
+fn read_arr_field(in doc: toml.TomlDoc, tbl_id: u32, key: Str, inout out: Vec[String], path: Str, err_msg: Str, inout diags: diag.DiagBag) -> bool needs Alloc {
+    match toml.TomlDoc.get_key(doc, tbl_id, key) {
+        .None => true,
+        .Some(id) => {
+            if !read_string_array(doc, id, inout out) {
+                manifest_err(inout diags, path, err_msg)
+                return false
+            }
+            true
+        }
+    }
+}
+
+const CHECK_REL_PATH: u8 = 0u8
+const CHECK_DEFINE: u8 = 1u8
+const CHECK_FFI_ID: u8 = 2u8
+
+fn read_checked_arr(in doc: toml.TomlDoc, tbl_id: u32, key: Str, inout out: Vec[String], check_kind: u8, path: Str, type_err: Str, item_err: Str, inout diags: diag.DiagBag) -> bool needs Alloc {
+    if !read_arr_field(doc, tbl_id, key, inout out, path, type_err, inout diags) { return false }
+    for i in 0usize..Vec.len(out) {
+        let s = String.as_str(out[i])
+        let ok = if check_kind == CHECK_REL_PATH {
+            is_safe_relative_path(s)
+        } else if check_kind == CHECK_DEFINE {
+            is_safe_define_string(s)
+        } else {
+            is_safe_ffi_identifier(s)
+        }
+        if !ok {
+            manifest_err(inout diags, path, item_err)
+            return false
+        }
+    }
+    true
+}
+
+fn expect_table_elem(in doc: toml.TomlDoc, arr_id: u32, idx: usize, path: Str, err_msg: Str, inout diags: diag.DiagBag) -> Option[u32] needs Alloc {
+    match toml.TomlDoc.array_get(doc, arr_id, idx) {
+        .Some(id) => {
+            if toml.TomlDoc.kind(doc, id) == toml.ValKind.Table { return Option.[u32].Some(id) }
+        }
+        .None => {}
+    }
+    manifest_err(inout diags, path, err_msg)
+    Option.[u32].None
+}
+
+fn parse_package_table(in doc: toml.TomlDoc, tbl_id: u32, path: Str, inout m: Manifest, inout has_explicit_src_dir: bool, inout diags: diag.DiagBag) -> bool needs Alloc {
+    if toml.TomlDoc.kind(doc, tbl_id) != toml.ValKind.Table {
+        manifest_err(inout diags, path, "expected table for 'package'")
+        return false
+    }
+    var found = false
+    var pkg_name = String.new()
+    if (!read_opt_str(doc, tbl_id, "name", inout pkg_name, inout found)) or
+        (found and (!is_valid_package_name(String.as_str(pkg_name)))) {
+        manifest_err(inout diags, path, "invalid 'package.name'")
+        return false
+    }
+    if found { m.package_name = move pkg_name }
+    if !read_str_field(doc, tbl_id, "version", inout m.package_version, path, "expected string for 'package.version'", inout diags) { return false }
+    if !read_str_field(doc, tbl_id, "edition", inout m.edition, path, "expected string for 'package.edition'", inout diags) { return false }
+    if !read_opt_str(doc, tbl_id, "src_dir", inout m.src_dir, inout has_explicit_src_dir) {
+        manifest_err(inout diags, path, "expected string for 'package.src_dir'")
+        return false
+    }
+    if !read_str_field(doc, tbl_id, "entry", inout m.entry, path, "expected string for 'package.entry'", inout diags) { return false }
+    if !read_arr_field(doc, tbl_id, "ffi_modules", inout m.ffi_modules, path, "expected string array for 'package.ffi_modules'", inout diags) { return false }
+    read_arr_field(doc, tbl_id, "allow_ffi_deps", inout m.allow_ffi_deps, path, "expected string array for 'package.allow_ffi_deps'", inout diags)
+}
+
+fn parse_dependencies_table(in doc: toml.TomlDoc, tbl_id: u32, path: Str, inout m: Manifest, inout diags: diag.DiagBag) -> bool needs Alloc {
+    if toml.TomlDoc.kind(doc, tbl_id) != toml.ValKind.Table {
+        manifest_err(inout diags, path, "expected table for 'dependencies'")
+        return false
+    }
+    for i in 0usize..toml.TomlDoc.table_len(doc, tbl_id) {
+        let dep_alias = toml.TomlDoc.table_key_at(doc, tbl_id, i) ?? ""
+        let dep_val = toml.TomlDoc.table_val_at(doc, tbl_id, i) ?? toml.TOML_NONE
+        if Slice.len(dep_alias) == 0usize {
+            manifest_err(inout diags, path, "expected non-empty dependency alias")
+            return false
+        }
+        if (dep_val == toml.TOML_NONE) or (toml.TomlDoc.kind(doc, dep_val) != toml.ValKind.Table) {
+            manifest_err(inout diags, path, "expected '{ path = \"...\" }' for dependency")
+            return false
+        }
+        let path_id = match toml.TomlDoc.get_key(doc, dep_val, "path") {
+            .Some(pid) => pid,
+            .None => {
+                manifest_err(inout diags, path, "expected '{ path = \"...\" }' for dependency")
+                return false
+            }
+        }
+        let rel_path = match toml.TomlDoc.as_str(doc, path_id) {
+            .Some(s) => s,
+            .None => {
+                manifest_err(inout diags, path, "expected string for dependency path")
+                return false
+            }
+        }
+        let joined = path_join(String.as_str(m.root_dir), rel_path)
+        let norm = path_normalize(String.as_str(joined))
+        Vec.push(inout m.path_deps, PathDep.{ alias: String.from_str(dep_alias), path: move norm })
+    }
+    true
+}
+
+fn parse_dep_rules_array(in doc: toml.TomlDoc, arr_id: u32, path: Str, inout m: Manifest, inout diags: diag.DiagBag) -> bool needs Alloc {
+    if toml.TomlDoc.kind(doc, arr_id) != toml.ValKind.Array {
+        manifest_err(inout diags, path, "expected array of tables for 'dep_rules'")
+        return false
+    }
+    for i in 0usize..toml.TomlDoc.array_len(doc, arr_id) {
+        let elem_id = match expect_table_elem(doc, arr_id, i, path, "expected table entry in 'dep_rules'", inout diags) {
+            .Some(id) => id,
+            .None => { return false }
+        }
+        var rule = DepRule.{ from: Vec.[String].new(), forbid_transitive: Vec.[String].new() }
+        match toml.TomlDoc.get_key(doc, elem_id, "from") {
+            .None => {}
+            .Some(fid) => {
+                if toml.TomlDoc.kind(doc, fid) == toml.ValKind.Array {
+                    if !read_string_array(doc, fid, inout rule.from) {
+                        manifest_err(inout diags, path, "expected string array for 'dep_rules.from'")
+                        return false
+                    }
+                } else {
+                    match toml.TomlDoc.as_str(doc, fid) {
+                        .Some(s) => { Vec.push(inout rule.from, String.from_str(s)) }
+                        .None => {
+                            manifest_err(inout diags, path, "expected string for 'dep_rules.from'")
+                            return false
+                        }
+                    }
+                }
+            }
+        }
+        if !read_arr_field(doc, elem_id, "forbid_transitive", inout rule.forbid_transitive, path, "expected string array for 'dep_rules.forbid_transitive'", inout diags) { return false }
+        Vec.push(inout m.dep_rules, move rule)
+    }
+    true
+}
+
+fn parse_c_headers_array(in doc: toml.TomlDoc, arr_id: u32, path: Str, inout m: Manifest, inout diags: diag.DiagBag) -> bool needs Alloc {
+    if toml.TomlDoc.kind(doc, arr_id) != toml.ValKind.Array {
+        manifest_err(inout diags, path, "expected array of tables for 'c_headers'")
+        return false
+    }
+    for i in 0usize..toml.TomlDoc.array_len(doc, arr_id) {
+        let elem_id = match expect_table_elem(doc, arr_id, i, path, "expected table entry in 'c_headers'", inout diags) {
+            .Some(id) => id,
+            .None => { return false }
+        }
+        var entry = CHeaderEntry.{
+            module_name: String.new(),
+            header: String.new(),
+            include_dirs: Vec.[String].new(),
+            defines: Vec.[String].new(),
+            pkg_config: Vec.[String].new(),
+            link_libs: Vec.[String].new(),
+        }
+        if !read_nonempty_field(doc, elem_id, "module", inout entry.module_name, path, "expected non-empty string for 'c_headers.module'", inout diags) { return false }
+        if !read_safe_path_field(doc, elem_id, "header", inout entry.header, path, "invalid header path for 'c_headers.header'", inout diags) { return false }
+        if !read_checked_arr(doc, elem_id, "include_dirs", inout entry.include_dirs, CHECK_REL_PATH, path, "expected string array for 'c_headers.include_dirs'", "unsafe include directory in 'c_headers.include_dirs'", inout diags) { return false }
+        if !read_checked_arr(doc, elem_id, "defines", inout entry.defines, CHECK_DEFINE, path, "expected string array for 'c_headers.defines'", "unsafe define in 'c_headers.defines'", inout diags) { return false }
+        if !read_checked_arr(doc, elem_id, "pkg_config", inout entry.pkg_config, CHECK_FFI_ID, path, "expected string array for 'c_headers.pkg_config'", "unsafe pkg-config name in 'c_headers.pkg_config'", inout diags) { return false }
+        if !read_checked_arr(doc, elem_id, "link_libs", inout entry.link_libs, CHECK_FFI_ID, path, "expected string array for 'c_headers.link_libs'", "unsafe library name in 'c_headers.link_libs'", inout diags) { return false }
+        Vec.push(inout m.c_headers, move entry)
+    }
+    true
+}
+
+fn parse_c_sources_array(in doc: toml.TomlDoc, arr_id: u32, path: Str, inout m: Manifest, inout diags: diag.DiagBag) -> bool needs Alloc {
+    if toml.TomlDoc.kind(doc, arr_id) != toml.ValKind.Array {
+        manifest_err(inout diags, path, "expected array of tables for 'c_sources'")
+        return false
+    }
+    for i in 0usize..toml.TomlDoc.array_len(doc, arr_id) {
+        let elem_id = match expect_table_elem(doc, arr_id, i, path, "expected table entry in 'c_sources'", inout diags) {
+            .Some(id) => id,
+            .None => { return false }
+        }
+        var entry = CSourceEntry.{
+            module_name: String.new(),
+            files: Vec.[String].new(),
+            include_dirs: Vec.[String].new(),
+            defines: Vec.[String].new(),
+        }
+        if !read_nonempty_field(doc, elem_id, "module", inout entry.module_name, path, "expected non-empty string for 'c_sources.module'", inout diags) { return false }
+        if !read_checked_arr(doc, elem_id, "files", inout entry.files, CHECK_REL_PATH, path, "expected string array for 'c_sources.files'", "unsafe source path in 'c_sources.files'", inout diags) { return false }
+        if !read_checked_arr(doc, elem_id, "include_dirs", inout entry.include_dirs, CHECK_REL_PATH, path, "expected string array for 'c_sources.include_dirs'", "unsafe include directory in 'c_sources.include_dirs'", inout diags) { return false }
+        if !read_checked_arr(doc, elem_id, "defines", inout entry.defines, CHECK_DEFINE, path, "expected string array for 'c_sources.defines'", "unsafe define in 'c_sources.defines'", inout diags) { return false }
+        Vec.push(inout m.c_sources, move entry)
+    }
+    true
+}
+
+fn parse_cpp_headers_array(in doc: toml.TomlDoc, arr_id: u32, path: Str, inout m: Manifest, inout diags: diag.DiagBag) -> bool needs Alloc {
+    if toml.TomlDoc.kind(doc, arr_id) != toml.ValKind.Array {
+        manifest_err(inout diags, path, "expected array of tables for 'cpp_headers'")
+        return false
+    }
+    for i in 0usize..toml.TomlDoc.array_len(doc, arr_id) {
+        let elem_id = match expect_table_elem(doc, arr_id, i, path, "expected table entry in 'cpp_headers'", inout diags) {
+            .Some(id) => id,
+            .None => { return false }
+        }
+        var entry = CppHeaderEntry.{
+            module_name: String.new(),
+            header: String.new(),
+            std_ver: String.from_str("c++23"),
+            include_dirs: Vec.[String].new(),
+            defines: Vec.[String].new(),
+            link_libs: Vec.[String].new(),
+        }
+        if !read_nonempty_field(doc, elem_id, "module", inout entry.module_name, path, "expected non-empty string for 'cpp_headers.module'", inout diags) { return false }
+        if !read_safe_path_field(doc, elem_id, "header", inout entry.header, path, "invalid header path for 'cpp_headers.header'", inout diags) { return false }
+        var std_found = false
+        var std_tmp = String.new()
+        if (!read_opt_str(doc, elem_id, "std", inout std_tmp, inout std_found)) or
+            (std_found and (!is_safe_cpp_std(String.as_str(std_tmp)))) {
+            manifest_err(inout diags, path, "invalid C++ standard for 'cpp_headers.std'")
+            return false
+        }
+        if std_found { entry.std_ver = move std_tmp }
+        if !read_checked_arr(doc, elem_id, "include_dirs", inout entry.include_dirs, CHECK_REL_PATH, path, "expected string array for 'cpp_headers.include_dirs'", "unsafe include directory in 'cpp_headers.include_dirs'", inout diags) { return false }
+        if !read_checked_arr(doc, elem_id, "defines", inout entry.defines, CHECK_DEFINE, path, "expected string array for 'cpp_headers.defines'", "unsafe define in 'cpp_headers.defines'", inout diags) { return false }
+        if !read_checked_arr(doc, elem_id, "link_libs", inout entry.link_libs, CHECK_FFI_ID, path, "expected string array for 'cpp_headers.link_libs'", "unsafe library name in 'cpp_headers.link_libs'", inout diags) { return false }
+        Vec.push(inout m.cpp_headers, move entry)
+    }
+    true
+}
+
+fn parse_test_table(in doc: toml.TomlDoc, tbl_id: u32, path: Str, inout m: Manifest, inout diags: diag.DiagBag) -> bool needs Alloc {
+    if toml.TomlDoc.kind(doc, tbl_id) != toml.ValKind.Table {
+        manifest_err(inout diags, path, "expected table for 'test'")
+        return false
+    }
+    var found = false
+    var mode = String.new()
+    if !read_opt_str(doc, tbl_id, "no_tests", inout mode, inout found) {
+        manifest_err(inout diags, path, "expected \"error\", \"ok\", or \"warn\" for 'test.no_tests'")
+        return false
+    }
+    if found {
+        let ms = String.as_str(mode)
+        if (ms != "error") and (ms != "ok") and (ms != "warn") {
+            manifest_err(inout diags, path, "expected \"error\", \"ok\", or \"warn\" for 'test.no_tests'")
+            return false
+        }
+        m.no_tests = move mode
+    }
+    match toml.TomlDoc.get_key(doc, tbl_id, "truncate_diff") {
+        .None => {}
+        .Some(id) => match toml.TomlDoc.as_i64(doc, id) {
+            .Some(v) => {
+                if (v < 0i64) or (v > 4294967295i64) {
+                    manifest_err(inout diags, path, "expected non-negative integer for 'test.truncate_diff'")
+                    return false
+                }
+                m.truncate_diff = u32.trunc(v)
+            }
+            .None => {
+                manifest_err(inout diags, path, "expected non-negative integer for 'test.truncate_diff'")
+                return false
+            }
+        },
+    }
+    true
 }
 
 pub fn parse_manifest_text(text: Str, path: Str, inout diags: diag.DiagBag) -> Manifest needs Alloc {
@@ -723,359 +685,40 @@ pub fn parse_manifest_text(text: Str, path: Str, inout diags: diag.DiagBag) -> M
         m.root_dir = String.from_str(".")
     }
 
-    var section: u8 = SEC_ROOT
-    var logical = String.new()
-    var line_no: u32 = 0u32
-    var stmt_start_line: u32 = 0u32
-    var open_brackets: i32 = 0
-    var open_braces: i32 = 0
-    var has_explicit_src_dir = false
-
-    let total = Slice.len(text)
-    var pos: usize = 0usize
-    loop {
-        if pos > total {
-            break
-        }
-        let line_start = pos
-        var line_end = pos
-        loop {
-            if (line_end >= total) or (text[line_end] == '\n') {
-                break
-            }
-            line_end = line_end + 1usize
-        }
-        let at_end = line_end >= total
-        pos = if at_end { total + 1usize } else { line_end + 1usize }
-        line_no = line_no + 1u32
-
-        let raw_line = Slice.sub(text, line_start, line_end)
-        let stripped = strip_comment(raw_line)
-        let trimmed = trim(String.as_str(stripped))
-        if Slice.len(trimmed) == 0usize {
-            continue
-        }
-        if String.is_empty(logical) {
-            stmt_start_line = line_no
-            String.push_str(inout logical, trimmed)
-        } else {
-            String.push_str(inout logical, " ")
-            String.push_str(inout logical, trimmed)
-        }
-        update_depths(trimmed, inout open_brackets, inout open_braces)
-        if (open_brackets > 0) or (open_braces > 0) {
-            continue
-        }
-
-        let owned_line = String.from_str(String.as_str(logical))
-        String.clear(inout logical)
-        open_brackets = 0
-        open_braces = 0
-        let line = trim(String.as_str(owned_line))
-        let ln = Slice.len(line)
-
-        if (ln >= 4usize) and starts_with(line, "[[") and ends_with(line, "]]") {
-            let sec_name = trim(Slice.sub(line, 2usize, ln - 2usize))
-            if sec_name == "dep_rules" {
-                section = SEC_DEP_RULE
-                Vec.push(
-                    inout m.dep_rules,
-                    DepRule.{ from: Vec.[String].new(), forbid_transitive: Vec.[String].new() },
-                )
-            } else if sec_name == "c_headers" {
-                section = SEC_C_HEADER
-                Vec.push(
-                    inout m.c_headers,
-                    CHeaderEntry.{
-                        module_name: String.new(),
-                        header: String.new(),
-                        include_dirs: Vec.[String].new(),
-                        defines: Vec.[String].new(),
-                        pkg_config: Vec.[String].new(),
-                        link_libs: Vec.[String].new(),
-                    },
-                )
-            } else if sec_name == "c_sources" {
-                section = SEC_C_SOURCE
-                Vec.push(
-                    inout m.c_sources,
-                    CSourceEntry.{
-                        module_name: String.new(),
-                        files: Vec.[String].new(),
-                        include_dirs: Vec.[String].new(),
-                        defines: Vec.[String].new(),
-                    },
-                )
-            } else if sec_name == "cpp_headers" {
-                section = SEC_CPP_HEADER
-                Vec.push(
-                    inout m.cpp_headers,
-                    CppHeaderEntry.{
-                        module_name: String.new(),
-                        header: String.new(),
-                        std_ver: String.from_str("c++23"),
-                        include_dirs: Vec.[String].new(),
-                        defines: Vec.[String].new(),
-                        link_libs: Vec.[String].new(),
-                    },
-                )
-            } else {
-                section = SEC_OTHER
-            }
-            continue
-        }
-
-        if (ln >= 2usize) and (line[0usize] == '[') and (line[ln - 1usize] == ']') {
-            let sec_name = trim(Slice.sub(line, 1usize, ln - 1usize))
-            if sec_name == "package" {
-                section = SEC_PACKAGE
-            } else if sec_name == "dependencies" {
-                section = SEC_DEPENDENCIES
-            } else if sec_name == "test" {
-                section = SEC_TEST
-            } else {
-                section = SEC_OTHER
-            }
-            continue
-        }
-
-        let maybe_eq = find_byte(line, '=', 0usize)
-        var eq: usize = 0usize
-        match maybe_eq {
-            .Some(idx) => { eq = idx }
-            .None => {
-                manifest_err(inout diags, path, stmt_start_line, "expected 'key = value' in stria.toml")
-                return m
-            }
-        }
-        let key = trim(Slice.sub(line, 0usize, eq))
-        let val = trim(Slice.sub(line, eq + 1usize, ln))
-
-        if section == SEC_PACKAGE {
-            if key == "name" {
-                var tmp = String.new()
-                if (!parse_toml_string(val, inout tmp)) or (!is_valid_package_name(String.as_str(tmp))) {
-                    manifest_err(inout diags, path, stmt_start_line, "invalid 'package.name'")
-                    return m
-                }
-                m.package_name = move tmp
-            } else if key == "version" {
-                if !parse_toml_string(val, inout m.package_version) {
-                    manifest_err(inout diags, path, stmt_start_line, "expected string for 'package.version'")
-                    return m
-                }
-            } else if key == "edition" {
-                if !parse_toml_string(val, inout m.edition) {
-                    manifest_err(inout diags, path, stmt_start_line, "expected string for 'package.edition'")
-                    return m
-                }
-            } else if key == "src_dir" {
-                if !parse_toml_string(val, inout m.src_dir) {
-                    manifest_err(inout diags, path, stmt_start_line, "expected string for 'package.src_dir'")
-                    return m
-                }
-                has_explicit_src_dir = true
-            } else if key == "entry" {
-                if !parse_toml_string(val, inout m.entry) {
-                    manifest_err(inout diags, path, stmt_start_line, "expected string for 'package.entry'")
-                    return m
-                }
-            } else if key == "ffi_modules" {
-                if !parse_toml_string_array(val, inout m.ffi_modules) {
-                    manifest_err(inout diags, path, stmt_start_line, "expected string array for 'package.ffi_modules'")
-                    return m
-                }
-            } else if key == "allow_ffi_deps" {
-                if !parse_toml_string_array(val, inout m.allow_ffi_deps) {
-                    manifest_err(inout diags, path, stmt_start_line, "expected string array for 'package.allow_ffi_deps'")
-                    return m
-                }
-            }
-        } else if section == SEC_DEPENDENCIES {
-            var dep_alias = key
-            var rel_path = String.new()
-            if ends_with(key, ".path") {
-                dep_alias = trim(Slice.sub(key, 0usize, Slice.len(key) - 5usize))
-                if (Slice.len(dep_alias) == 0usize) or (!parse_toml_string(val, inout rel_path)) {
-                    manifest_err(inout diags, path, stmt_start_line, "expected string for dependency path")
-                    return m
-                }
-            } else if !parse_inline_path_table(val, inout rel_path) {
-                manifest_err(inout diags, path, stmt_start_line, "expected '{ path = \"...\" }' for dependency")
-                return m
-            }
-            let joined = path_join(String.as_str(m.root_dir), String.as_str(rel_path))
-            let norm = path_normalize(String.as_str(joined))
-            Vec.push(inout m.path_deps, PathDep.{ alias: String.from_str(dep_alias), path: move norm })
-        } else if section == SEC_DEP_RULE {
-            let ridx = Vec.len(m.dep_rules) - 1usize
-            if key == "from" {
-                if (Slice.len(val) > 0usize) and (val[0usize] == '[') {
-                    if !parse_toml_string_array(val, inout m.dep_rules[ridx].from) {
-                        manifest_err(inout diags, path, stmt_start_line, "expected string array for 'dep_rules.from'")
-                        return m
-                    }
-                } else {
-                    var single = String.new()
-                    if !parse_toml_string(val, inout single) {
-                        manifest_err(inout diags, path, stmt_start_line, "expected string for 'dep_rules.from'")
-                        return m
-                    }
-                    Vec.clear(inout m.dep_rules[ridx].from)
-                    Vec.push(inout m.dep_rules[ridx].from, move single)
-                }
-            } else if key == "forbid_transitive" {
-                if !parse_toml_string_array(val, inout m.dep_rules[ridx].forbid_transitive) {
-                    manifest_err(inout diags, path, stmt_start_line, "expected string array for 'dep_rules.forbid_transitive'")
-                    return m
-                }
-            }
-        } else if section == SEC_C_HEADER {
-            let hidx = Vec.len(m.c_headers) - 1usize
-            if key == "module" {
-                var tmp = String.new()
-                if (!parse_toml_string(val, inout tmp)) or String.is_empty(tmp) {
-                    manifest_err(inout diags, path, stmt_start_line, "expected non-empty string for 'c_headers.module'")
-                    return m
-                }
-                m.c_headers[hidx].module_name = move tmp
-            } else if key == "header" {
-                var tmp = String.new()
-                if (!parse_toml_string(val, inout tmp)) or (!is_safe_relative_path(String.as_str(tmp))) {
-                    manifest_err(inout diags, path, stmt_start_line, "invalid header path for 'c_headers.header'")
-                    return m
-                }
-                m.c_headers[hidx].header = move tmp
-            } else if key == "include_dirs" {
-                if !parse_toml_string_array(val, inout m.c_headers[hidx].include_dirs) {
-                    manifest_err(inout diags, path, stmt_start_line, "expected string array for 'c_headers.include_dirs'")
-                    return m
-                }
-                let dn = Vec.len(m.c_headers[hidx].include_dirs)
-                for di in 0usize..dn {
-                    if !is_safe_relative_path(String.as_str(m.c_headers[hidx].include_dirs[di])) {
-                        manifest_err(inout diags, path, stmt_start_line, "unsafe include directory in 'c_headers.include_dirs'")
-                        return m
-                    }
-                }
-            } else if key == "defines" {
-                if !parse_toml_string_array(val, inout m.c_headers[hidx].defines) {
-                    manifest_err(inout diags, path, stmt_start_line, "expected string array for 'c_headers.defines'")
-                    return m
-                }
-            } else if key == "pkg_config" {
-                if !parse_toml_string_array(val, inout m.c_headers[hidx].pkg_config) {
-                    manifest_err(inout diags, path, stmt_start_line, "expected string array for 'c_headers.pkg_config'")
-                    return m
-                }
-            } else if key == "link_libs" {
-                if !parse_toml_string_array(val, inout m.c_headers[hidx].link_libs) {
-                    manifest_err(inout diags, path, stmt_start_line, "expected string array for 'c_headers.link_libs'")
-                    return m
-                }
-            }
-        } else if section == SEC_C_SOURCE {
-            let sidx = Vec.len(m.c_sources) - 1usize
-            if key == "module" {
-                var tmp = String.new()
-                if (!parse_toml_string(val, inout tmp)) or String.is_empty(tmp) {
-                    manifest_err(inout diags, path, stmt_start_line, "expected non-empty string for 'c_sources.module'")
-                    return m
-                }
-                m.c_sources[sidx].module_name = move tmp
-            } else if key == "files" {
-                if !parse_toml_string_array(val, inout m.c_sources[sidx].files) {
-                    manifest_err(inout diags, path, stmt_start_line, "expected string array for 'c_sources.files'")
-                    return m
-                }
-                let fn_len = Vec.len(m.c_sources[sidx].files)
-                for fi in 0usize..fn_len {
-                    if !is_safe_relative_path(String.as_str(m.c_sources[sidx].files[fi])) {
-                        manifest_err(inout diags, path, stmt_start_line, "unsafe source path in 'c_sources.files'")
-                        return m
-                    }
-                }
-            } else if key == "include_dirs" {
-                if !parse_toml_string_array(val, inout m.c_sources[sidx].include_dirs) {
-                    manifest_err(inout diags, path, stmt_start_line, "expected string array for 'c_sources.include_dirs'")
-                    return m
-                }
-                let dn = Vec.len(m.c_sources[sidx].include_dirs)
-                for di in 0usize..dn {
-                    if !is_safe_relative_path(String.as_str(m.c_sources[sidx].include_dirs[di])) {
-                        manifest_err(inout diags, path, stmt_start_line, "unsafe include directory in 'c_sources.include_dirs'")
-                        return m
-                    }
-                }
-            } else if key == "defines" {
-                if !parse_toml_string_array(val, inout m.c_sources[sidx].defines) {
-                    manifest_err(inout diags, path, stmt_start_line, "expected string array for 'c_sources.defines'")
-                    return m
-                }
-            }
-        } else if section == SEC_CPP_HEADER {
-            let cidx = Vec.len(m.cpp_headers) - 1usize
-            if key == "module" {
-                var tmp = String.new()
-                if (!parse_toml_string(val, inout tmp)) or String.is_empty(tmp) {
-                    manifest_err(inout diags, path, stmt_start_line, "expected non-empty string for 'cpp_headers.module'")
-                    return m
-                }
-                m.cpp_headers[cidx].module_name = move tmp
-            } else if key == "header" {
-                var tmp = String.new()
-                if (!parse_toml_string(val, inout tmp)) or (!is_safe_relative_path(String.as_str(tmp))) {
-                    manifest_err(inout diags, path, stmt_start_line, "invalid header path for 'cpp_headers.header'")
-                    return m
-                }
-                m.cpp_headers[cidx].header = move tmp
-            } else if key == "std" {
-                if !parse_toml_string(val, inout m.cpp_headers[cidx].std_ver) {
-                    manifest_err(inout diags, path, stmt_start_line, "expected string for 'cpp_headers.std'")
-                    return m
-                }
-            } else if key == "include_dirs" {
-                if !parse_toml_string_array(val, inout m.cpp_headers[cidx].include_dirs) {
-                    manifest_err(inout diags, path, stmt_start_line, "expected string array for 'cpp_headers.include_dirs'")
-                    return m
-                }
-                let dn = Vec.len(m.cpp_headers[cidx].include_dirs)
-                for di in 0usize..dn {
-                    if !is_safe_relative_path(String.as_str(m.cpp_headers[cidx].include_dirs[di])) {
-                        manifest_err(inout diags, path, stmt_start_line, "unsafe include directory in 'cpp_headers.include_dirs'")
-                        return m
-                    }
-                }
-            } else if key == "defines" {
-                if !parse_toml_string_array(val, inout m.cpp_headers[cidx].defines) {
-                    manifest_err(inout diags, path, stmt_start_line, "expected string array for 'cpp_headers.defines'")
-                    return m
-                }
-            } else if key == "link_libs" {
-                if !parse_toml_string_array(val, inout m.cpp_headers[cidx].link_libs) {
-                    manifest_err(inout diags, path, stmt_start_line, "expected string array for 'cpp_headers.link_libs'")
-                    return m
-                }
-            }
-        } else if section == SEC_TEST {
-            if key == "no_tests" {
-                var mode = String.new()
-                if !parse_toml_string(val, inout mode) {
-                    manifest_err(inout diags, path, stmt_start_line, "expected \"error\", \"ok\", or \"warn\" for 'test.no_tests'")
-                    return m
-                }
-                if (String.as_str(mode) != "error") and (String.as_str(mode) != "ok") and (String.as_str(mode) != "warn") {
-                    manifest_err(inout diags, path, stmt_start_line, "expected \"error\", \"ok\", or \"warn\" for 'test.no_tests'")
-                    return m
-                }
-                m.no_tests = move mode
-            }
-        }
+    let doc = toml.TomlDoc.parse(text) catch |e| {
+        manifest_err(inout diags, path, toml_error_detail(e))
+        return m
     }
 
-    if !String.is_empty(logical) {
-        manifest_err(inout diags, path, stmt_start_line, "unclosed '[' or '{' in stria.toml")
-        return m
+    let root = toml.TomlDoc.root(doc)
+    var has_explicit_src_dir = false
+    match toml.TomlDoc.get_key(doc, root, "package") {
+        .Some(id) => { if !parse_package_table(doc, id, path, inout m, inout has_explicit_src_dir, inout diags) { return m } }
+        .None => {}
+    }
+    match toml.TomlDoc.get_key(doc, root, "dependencies") {
+        .Some(id) => { if !parse_dependencies_table(doc, id, path, inout m, inout diags) { return m } }
+        .None => {}
+    }
+    match toml.TomlDoc.get_key(doc, root, "dep_rules") {
+        .Some(id) => { if !parse_dep_rules_array(doc, id, path, inout m, inout diags) { return m } }
+        .None => {}
+    }
+    match toml.TomlDoc.get_key(doc, root, "c_headers") {
+        .Some(id) => { if !parse_c_headers_array(doc, id, path, inout m, inout diags) { return m } }
+        .None => {}
+    }
+    match toml.TomlDoc.get_key(doc, root, "c_sources") {
+        .Some(id) => { if !parse_c_sources_array(doc, id, path, inout m, inout diags) { return m } }
+        .None => {}
+    }
+    match toml.TomlDoc.get_key(doc, root, "cpp_headers") {
+        .Some(id) => { if !parse_cpp_headers_array(doc, id, path, inout m, inout diags) { return m } }
+        .None => {}
+    }
+    match toml.TomlDoc.get_key(doc, root, "test") {
+        .Some(id) => { if !parse_test_table(doc, id, path, inout m, inout diags) { return m } }
+        .None => {}
     }
 
     if !has_explicit_src_dir {
@@ -1143,14 +786,156 @@ test "manifest parses package c_headers c_sources dep_rules and globs" {
     assert(Vec.len(m.c_sources) == 1usize)
     assert(Vec.len(m.dep_rules) == 1usize)
 
+    assert(m.truncate_diff == 4096u32)
+
     assert(match_module_glob("core/**", "core/math/vec2"))
+    assert(match_module_glob("core/**", "core"))
+    assert(match_module_glob("math/**", "math"))
+    assert(match_module_glob("**/internal", "internal"))
+    assert(match_module_glob("a/**/c", "a/c"))
+    assert(match_module_glob("a/**/c", "a/b/c"))
+    assert(!match_module_glob("a/**/c", "a/b/d"))
+    assert(match_module_glob("**", "core/math/vec2"))
+    assert(match_module_glob("/", "/"))
+    assert(match_module_glob("a/", "a/"))
+    assert(!match_module_glob("a/", "a"))
+    assert(!match_module_glob("", "core"))
+    assert(!match_module_glob("core", ""))
     assert(match_module_glob("sys/*", "sys/os"))
     assert(!match_module_glob("sys/*", "sys/a/b"))
     assert(match_module_glob("sys/os", "sys/os"))
 
-    let norm = path_normalize("/a/b/../c/./d.stria")
-    assert(String.as_str(norm) == "/a/c/d.stria")
+    let norm_in: [Str; 9] = ["/a/b/../c/./d.stria", "", ".", "/", "///a//b/", "a/..", "../a", "/..", "a/.b"]
+    let norm_exp: [Str; 9] = ["/a/c/d.stria", "", ".", "/", "/a/b", ".", "../a", "/", "a/.b"]
+    for i in 0usize..9usize {
+        let res = path_normalize(norm_in[i])
+        assert(String.as_str(res) == norm_exp[i])
+    }
+    let j1 = path_join(".", "src/main.stria")
+    assert(String.as_str(j1) == "src/main.stria")
+    let j2 = path_join(".", "")
+    assert(String.as_str(j2) == ".")
     assert(path_parent("/a/b/c.stria") == "/a/b")
+    assert(path_parent(".") == "")
+    assert(path_parent("/") == "")
+    assert(path_parent("///a//b/") == "///a")
+    assert(path_parent("../a") == "..")
+    assert(path_parent("a/.b") == "a")
+    assert(path_parent("single") == "")
     assert(path_filename("/a/b/c.stria") == "c.stria")
+    assert(path_filename(".") == "")
+    assert(path_filename("/") == "")
+    assert(path_filename("///a//b/") == "b")
+    assert(path_filename("../a") == "a")
+    assert(path_filename("a/.b") == ".b")
     assert(path_stem("/a/b/c.stria") == "c")
+    assert(path_stem(".") == "")
+    assert(path_stem("/") == "")
+    assert(path_stem("///a//b/") == "b")
+    assert(path_stem("../a") == "a")
+    assert(path_stem("a/.b") == ".b")
+    assert(path_stem("/home/.bashrc") == ".bashrc")
+}
+
+test "manifest supports literal strings multiline arrays dep forms cpp_headers and test mode" {
+    var diags = diag.new()
+    let sample = "[package]\nname = 'demo_pkg'\nversion = '0.2.0'\nedition = '2026'\nsrc_dir = 'lib'\nentry = 'lib/app.stria'\nffi_modules = [\n    'sys/os', # literal entry\n    \"sys/*\",\n]\nallow_ffi_deps = ['vk']\n\n[dependencies]\nmathlib = { features = ['simd', 'fast'], path = '../mathlib' }\nutil.path = '../util'\n\n[dependencies.extra]\npath = '../extra'\n\n[[dep_rules]]\nfrom = 'core/**'\nforbid_transitive = [\n    'platform/**',\n]\n\n[[cpp_headers]]\nmodule = 'gpu/vk'\nheader = 'include/vk.hpp'\nstd = 'c++20'\ninclude_dirs = ['include']\ndefines = ['VK_USE_PLATFORM']\nlink_libs = ['vulkan']\n\n[[cpp_headers]]\nmodule = 'gpu/default_std'\nheader = 'include/def.hpp'\n\n[test]\nno_tests = 'warn'\ntruncate_diff = 8192\n"
+    let m = parse_manifest_text(sample, "/work/app/stria.toml", inout diags)
+    assert(m.valid)
+    assert(!diag.has_errors(diags))
+    assert(String.as_str(m.package_name) == "demo_pkg")
+    assert(String.as_str(m.package_version) == "0.2.0")
+    assert(String.as_str(m.edition) == "2026")
+    assert(String.as_str(m.src_dir) == "lib")
+    assert(String.as_str(m.entry) == "lib/app.stria")
+    assert(Vec.len(m.ffi_modules) == 2usize)
+    assert(String.as_str(m.ffi_modules[0usize]) == "sys/os")
+    assert(String.as_str(m.ffi_modules[1usize]) == "sys/*")
+    assert(Vec.len(m.allow_ffi_deps) == 1usize)
+    assert(String.as_str(m.allow_ffi_deps[0usize]) == "vk")
+    assert(Vec.len(m.path_deps) == 3usize)
+    assert(String.as_str(m.path_deps[0usize].alias) == "mathlib")
+    assert(String.as_str(m.path_deps[0usize].path) == "/work/mathlib")
+    assert(String.as_str(m.path_deps[1usize].alias) == "util")
+    assert(String.as_str(m.path_deps[1usize].path) == "/work/util")
+    assert(String.as_str(m.path_deps[2usize].alias) == "extra")
+    assert(String.as_str(m.path_deps[2usize].path) == "/work/extra")
+    assert(Vec.len(m.dep_rules) == 1usize)
+    assert(Vec.len(m.dep_rules[0usize].from) == 1usize)
+    assert(String.as_str(m.dep_rules[0usize].from[0usize]) == "core/**")
+    assert(Vec.len(m.cpp_headers) == 2usize)
+    assert(String.as_str(m.cpp_headers[0usize].std_ver) == "c++20")
+    assert(String.as_str(m.cpp_headers[1usize].std_ver) == "c++23")
+    assert(String.as_str(m.no_tests) == "warn")
+    assert(m.truncate_diff == 8192u32)
+
+    var diags0 = diag.new()
+    let m0 = parse_manifest_text("[test]\ntruncate_diff = 0\n", "/proj/stria.toml", inout diags0)
+    assert(m0.valid and (m0.truncate_diff == 0u32))
+    var diags_max = diag.new()
+    let mmax = parse_manifest_text("[test]\ntruncate_diff = 4294967295\n", "/proj/stria.toml", inout diags_max)
+    assert(mmax.valid and (mmax.truncate_diff == 4294967295u32))
+}
+
+test "manifest rejects invalid toml bad types duplicate keys and unsafe fields" {
+    let bad_cases: [Str; 33] = [
+        "[package]\nname = \"unterminated\\\"\n",
+        "[package]\nname = \"dup\"\nname = \"dup2\"\n",
+        "[package]\nname = \"a\"\n[package]\nversion = \"0.1.0\"\n",
+        "[package]\nname = \"../outside\"\n",
+        "[package]\nname = \"-O2\"\n",
+        "[package]\nversion = 123\n",
+        "[package]\nffi_modules = [\"ok\", 42]\n",
+        "package = \"bad\"\n",
+        "[dependencies]\nbad = { version = \"0.1\" }\n",
+        "[dependencies]\nfoo = \"bar\"\n",
+        "[dependencies]\nfoo = { path = 123 }\n",
+        "[dependencies]\n\"\" = { path = \"../a\" }\n",
+        "[dependencies]\na = { path = \"../a\" }\na = { path = \"../b\" }\n",
+        "dep_rules = \"not_an_array\"\n",
+        "c_headers = [\"not_a_table\"]\n",
+        "c_sources = [\"not_a_table\"]\n",
+        "cpp_headers = [\"not_a_table\"]\n",
+        "[[c_headers]]\nmodule = \"\"\n",
+        "[[c_sources]]\nmodule = \"\"\n",
+        "[[cpp_headers]]\nmodule = \"\"\n",
+        "[[c_headers]]\nmodule = \"sys/os\"\nheader = \"../escape.h\"\n",
+        "[[c_headers]]\nmodule = \"sys/os\"\ndefines = [\"FOO=1;rm\"]\n",
+        "[[c_headers]]\nmodule = \"sys/os\"\npkg_config = [\"-flag\"]\n",
+        "[[c_headers]]\nmodule = \"sys/os\"\nlink_libs = [\"-Wl,--bad\"]\n",
+        "[[c_sources]]\nmodule = \"sys/os\"\nfiles = [\"src/a;rm.c\"]\n",
+        "[[c_sources]]\nmodule = \"sys/os\"\ndefines = [\"1BAD=1\"]\n",
+        "[[cpp_headers]]\nmodule = \"gpu/vk\"\nstd = \"c++23;rm\"\n",
+        "[[cpp_headers]]\nmodule = \"gpu/vk\"\ndefines = [\"BAD$VAL=1\"]\n",
+        "[[cpp_headers]]\nmodule = \"gpu/vk\"\nlink_libs = [\"lib;rm\"]\n",
+        "[test]\nno_tests = \"ignore\"\n",
+        "[test]\ntruncate_diff = -1\n",
+        "[test]\ntruncate_diff = 4294967296\n",
+        "[test]\ntruncate_diff = \"100\"\n",
+    ]
+    for i in 0usize..33usize {
+        var diags = diag.new()
+        let m = parse_manifest_text(bad_cases[i], "/proj/stria.toml", inout diags)
+        assert(!m.valid)
+        assert(diag.has_errors(diags))
+    }
+
+    assert(!is_safe_relative_path("../escape.h"))
+    assert(!is_safe_relative_path("a\\..\\b.h"))
+    assert(!is_safe_relative_path("-flag"))
+    assert(!is_safe_relative_path("/abs/path.h"))
+    assert(has_unsafe_path_chars("a\\b"))
+    let nul_bytes: [u8; 3] = ['a', 0u8, 'b']
+    assert(has_unsafe_path_chars(Slice.as_view(nul_bytes)))
+    assert(has_traversal_segment("a/../b"))
+    assert(has_traversal_segment("a\\..\\b"))
+    assert(is_valid_package_name("good-pkg_1.0"))
+    assert(!is_valid_package_name(".hidden"))
+    assert(is_safe_ffi_identifier("gtk+-3.0"))
+    assert(!is_safe_ffi_identifier("-Wl,--bad"))
+    assert(is_safe_define_string("FOO=42"))
+    assert(!is_safe_define_string("1BAD=1"))
+    assert(is_safe_cpp_std("c++23"))
+    assert(is_safe_cpp_std("gnu++20"))
+    assert(!is_safe_cpp_std("c++"))
 }
