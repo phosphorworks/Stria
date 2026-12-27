@@ -18,6 +18,8 @@ pub fn reset_fn_local_state(inout ck: sema_model.Checker) {
     Vec.clear(inout ck.local_moved)
     Vec.clear(inout ck.local_linear_consumed)
     Vec.clear(inout ck.local_scope_depth)
+    Vec.clear(inout ck.local_alloc_origin_depth)
+    Vec.clear(inout ck.local_has_alloc_origin_depth)
     Vec.clear(inout ck.local_origin_root)
     Vec.clear(inout ck.local_origin_is_param)
     Vec.clear(inout ck.fn_linear_locals)
@@ -27,6 +29,10 @@ pub fn reset_fn_local_state(inout ck: sema_model.Checker) {
     Vec.clear(inout ck.defer_entries)
     Vec.clear(inout ck.cur_defer_reads)
     Vec.clear(inout ck.cur_defer_read_spans)
+    Vec.clear(inout ck.cap_scope_depth)
+    Vec.clear(inout ck.alloc_scope_depths)
+    ck.alloc_return_boundary = 0usize
+    Vec.clear(inout ck.active_pins)
     ck.defer_depth = 0u32
     ck.defer_outer_limit = 0u32
     ck.fn_scope_floor = 0u32
@@ -354,6 +360,14 @@ pub fn add_local(
         Vec.resize(inout ck.local_scope_depth, fn_count, 0u32)
     }
     ck.local_scope_depth[idx] = cur_depth
+    if Vec.len(ck.local_alloc_origin_depth) < fn_count {
+        Vec.resize(inout ck.local_alloc_origin_depth, fn_count, 0u32)
+    }
+    ck.local_alloc_origin_depth[idx] = 0u32
+    if Vec.len(ck.local_has_alloc_origin_depth) < fn_count {
+        Vec.resize(inout ck.local_has_alloc_origin_depth, fn_count, 0u8)
+    }
+    ck.local_has_alloc_origin_depth[idx] = 0u8
     if Vec.len(ck.local_origin_root) < fn_count {
         Vec.resize(inout ck.local_origin_root, fn_count, 0u32)
     }
@@ -429,6 +443,9 @@ pub fn merge_node_origin(inout ck: sema_model.Checker, dst_node: u32, src_node: 
         if (dreg == 0u32) or (sreg > dreg) {
             ck.node_scratch_region[didx] = sreg
         }
+    }
+    if (sidx < Vec.len(ck.node_closure_depth)) and (ck.node_closure_depth[sidx] > ck.node_closure_depth[didx]) {
+        ck.node_closure_depth[didx] = ck.node_closure_depth[sidx]
     }
     let sroot = ck.node_origin_root[sidx]
     if sroot > 0u32 {
@@ -748,10 +765,229 @@ pub fn inspect_place(in ck: sema_model.Checker, in pool: ast.AstPool, expr: u32)
     PlaceInfo.{ is_place: false, is_mut: false, crossed_view_slice: false, root_local: 0u32 }
 }
 
+pub fn check_active_pin_conflict(
+    in ck: sema_model.Checker,
+    lid: u32,
+    sp: source.Span,
+    in strings: intern.StringInterner,
+    inout diags: diag.DiagBag,
+) needs Alloc {
+    if lid == 0u32 { return }
+    for pi in 0usize..Vec.len(ck.active_pins) {
+        if ck.active_pins[pi] == lid {
+            let lname = intern.get(strings, sema_model.local_at(ck.out[0usize], usize.from(lid)).name)
+            let msg = String.fmt("cannot access '{}' while it is borrowed by 'with Alloc'", lname)
+            diag.error(inout diags, "E_SEMA_ALIAS_CONFLICT", sp, String.as_str(msg))
+            return
+        }
+    }
+}
+
+pub fn set_local_alloc_origin_depth(inout ck: sema_model.Checker, lid: u32, depth: u32) needs Alloc {
+    if (lid == 0u32) or (lid < ck.fn_local_base) { return }
+    let idx = usize.from(lid - ck.fn_local_base)
+    if idx >= Vec.len(ck.local_alloc_origin_depth) {
+        Vec.resize(inout ck.local_alloc_origin_depth, idx + 1usize, 0u32)
+    }
+    if idx >= Vec.len(ck.local_has_alloc_origin_depth) {
+        Vec.resize(inout ck.local_has_alloc_origin_depth, idx + 1usize, 0u8)
+    }
+    ck.local_alloc_origin_depth[idx] = depth
+    ck.local_has_alloc_origin_depth[idx] = 1u8
+}
+
+pub fn effective_alloc_depth_of_local(in ck: sema_model.Checker, lid: u32) -> u32 {
+    if (lid == 0u32) or (usize.from(lid) >= sema_model.local_count(ck.out[0usize])) {
+        return 0u32
+    }
+    if lid >= ck.fn_local_base {
+        let idx = usize.from(lid - ck.fn_local_base)
+        if (idx < Vec.len(ck.local_has_alloc_origin_depth)) and (ck.local_has_alloc_origin_depth[idx] != 0u8) {
+            return ck.local_alloc_origin_depth[idx]
+        }
+    }
+    if sema_model.local_at(ck.out[0usize], usize.from(lid)).is_inout_param {
+        return 0u32
+    }
+    local_scope_depth_of(ck, lid)
+}
+
+pub fn propagate_pattern_alloc_origin_depth(
+    inout ck: sema_model.Checker,
+    in pool: ast.AstPool,
+    pat: u32,
+    depth: u32,
+) needs Alloc {
+    if pat == ast.INVALID_NODE { return }
+    let pi = usize.from(pat)
+    let pk = pool.kinds[pi]
+    if pk == ast.NODE_PATTERN_PATH {
+        if (pi < Vec.len(ck.out[0usize].node_target_kinds)) and
+            (ck.out[0usize].node_target_kinds[pi] == sema_model.TGT_LOCAL) {
+            let lid = ck.out[0usize].node_targets[pi]
+            set_local_alloc_origin_depth(inout ck, lid, depth)
+        } else {
+            let s = pool.a[pi]
+            let c = pool.b[pi]
+            for i in 0u32..c {
+                propagate_pattern_alloc_origin_depth(inout ck, pool, sema_model.list_item(pool, s, i), depth)
+            }
+        }
+        return
+    }
+    if (pk == ast.NODE_PATTERN_DOT_VARIANT) or (pk == ast.NODE_PATTERN_TUPLE) or
+        (pk == ast.NODE_PATTERN_STRUCT) or (pk == ast.NODE_PATTERN_OR) {
+        let s = pool.a[pi]
+        let c = pool.b[pi]
+        for i in 0u32..c {
+            propagate_pattern_alloc_origin_depth(inout ck, pool, sema_model.list_item(pool, s, i), depth)
+        }
+        return
+    }
+    if pk == ast.NODE_PATTERN_FIELD {
+        propagate_pattern_alloc_origin_depth(inout ck, pool, pool.a[pi], depth)
+    }
+}
+
+pub fn min_alloc_origin_depth_of_local(in ck: sema_model.Checker, lid: u32) -> u32 {
+    if (lid == 0u32) or (usize.from(lid) >= sema_model.local_count(ck.out[0usize])) {
+        return 0u32
+    }
+    let lty = sema_model.local_at(ck.out[0usize], usize.from(lid)).ty
+    let has_explicit = (lid >= ck.fn_local_base) and
+        (usize.from(lid - ck.fn_local_base) < Vec.len(ck.local_has_alloc_origin_depth)) and
+        (ck.local_has_alloc_origin_depth[usize.from(lid - ck.fn_local_base)] != 0u8)
+    var best = effective_alloc_depth_of_local(ck, lid)
+    if has_explicit and sema_model.contains_fn_type(ck.out[0usize].types, lty) and
+        (!sema_model.contains_mut_view_of_heap_alloc(ck.out[0usize].types, lty)) {
+        return best
+    }
+    var cur = lid
+    var hops: u32 = 0u32
+    var saw_origin = false
+    loop {
+        if hops >= 64u32 { break }
+        let orig = local_origin_root_of(ck, cur)
+        if (orig == 0u32) or (orig == cur) {
+            if (!saw_origin) and (cur == lid) and (!has_explicit) and
+                (sema_model.contains_mut_view_of_heap_alloc(ck.out[0usize].types, lty) or
+                    sema_model.contains_fn_type(ck.out[0usize].types, lty)) {
+                return 0u32
+            }
+            break
+        }
+        saw_origin = true
+        let od = effective_alloc_depth_of_local(ck, orig)
+        if od < best { best = od }
+        cur = orig
+        hops = hops + 1u32
+    }
+    best
+}
+
+pub fn min_alloc_origin_depth_of_expr(in ck: sema_model.Checker, in pool: ast.AstPool, expr: u32) -> u32 {
+    if expr == ast.INVALID_NODE { return 0u32 }
+    var cur = expr
+    var steps: u32 = 0u32
+    loop {
+        if (cur == ast.INVALID_NODE) or (steps >= 16u32) { break }
+        if pool.kinds[usize.from(cur)] != ast.NODE_MOVE_EXPR { break }
+        cur = pool.a[usize.from(cur)]
+        steps = steps + 1u32
+    }
+    if cur == ast.INVALID_NODE { return 0u32 }
+    var found = false
+    var best: u32 = 0xFFFFFFFFu32
+    let p = inspect_place(ck, pool, cur)
+    if p.is_place and (p.root_local != 0u32) {
+        let rl = p.root_local
+        let rty = sema_model.local_at(ck.out[0usize], usize.from(rl)).ty
+        let has_exp = (rl >= ck.fn_local_base) and
+            (usize.from(rl - ck.fn_local_base) < Vec.len(ck.local_has_alloc_origin_depth)) and
+            (ck.local_has_alloc_origin_depth[usize.from(rl - ck.fn_local_base)] != 0u8)
+        if has_exp and sema_model.contains_fn_type(ck.out[0usize].types, rty) and
+            (!sema_model.contains_mut_view_of_heap_alloc(ck.out[0usize].types, rty)) {
+            return effective_alloc_depth_of_local(ck, rl)
+        }
+        let d = min_alloc_origin_depth_of_local(ck, rl)
+        if d < best { best = d }
+        found = true
+    }
+    if usize.from(cur) < Vec.len(ck.node_origin_root) {
+        let nr = ck.node_origin_root[usize.from(cur)]
+        if nr != 0u32 {
+            let d = min_alloc_origin_depth_of_local(ck, nr)
+            if d < best { best = d }
+            found = true
+        }
+    }
+    if usize.from(expr) < Vec.len(ck.node_origin_root) {
+        let nr = ck.node_origin_root[usize.from(expr)]
+        if nr != 0u32 {
+            let d = min_alloc_origin_depth_of_local(ck, nr)
+            if d < best { best = d }
+            found = true
+        }
+    }
+    if found { best } else { 0u32 }
+}
+
+pub fn min_alloc_origin_depth_of_place(
+    in ck: sema_model.Checker,
+    in pool: ast.AstPool,
+    place: u32,
+    root_local: u32,
+    crossed_view_slice: bool,
+) -> u32 {
+    if !crossed_view_slice {
+        return effective_alloc_depth_of_local(ck, root_local)
+    }
+    var found = false
+    var best: u32 = 0xFFFFFFFFu32
+    if root_local != 0u32 {
+        let d = min_alloc_origin_depth_of_local(ck, root_local)
+        if d < best { best = d }
+        found = true
+    }
+    var cur = place
+    var steps: u32 = 0u32
+    loop {
+        if (cur == ast.INVALID_NODE) or (steps >= 64u32) { break }
+        steps = steps + 1u32
+        let nk = pool.kinds[usize.from(cur)]
+        if nk == ast.NODE_INDEX_EXPR {
+            let base = pool.a[usize.from(cur)]
+            if (base != ast.INVALID_NODE) and (usize.from(base) < Vec.len(ck.out[0usize].node_types)) and
+                (types.kind_of(ck.out[0usize].types, ck.out[0usize].node_types[usize.from(base)]) == types.TK_VIEW_SLICE) {
+                let d = min_alloc_origin_depth_of_expr(ck, pool, base)
+                if d < best { best = d }
+                found = true
+            }
+            cur = base
+        } else if (nk == ast.NODE_FIELD_EXPR) or (nk == ast.NODE_TUPLE_INDEX_EXPR) {
+            cur = pool.a[usize.from(cur)]
+        } else {
+            break
+        }
+    }
+    if found { best } else { 0u32 }
+}
+
 pub fn check_mutable_place(
     in ck: sema_model.Checker,
     in pool: ast.AstPool,
     place: u32,
+    in strings: intern.StringInterner,
+    inout diags: diag.DiagBag,
+) -> u32 needs Alloc {
+    check_mutable_place_ext(ck, pool, place, false, strings, inout diags)
+}
+
+pub fn check_mutable_place_ext(
+    in ck: sema_model.Checker,
+    in pool: ast.AstPool,
+    place: u32,
+    allow_outer_alloc_bind: bool,
     in strings: intern.StringInterner,
     inout diags: diag.DiagBag,
 ) -> u32 needs Alloc {
@@ -774,6 +1010,20 @@ pub fn check_mutable_place(
                 String.as_str(msg),
                 "declare the variable with 'var' or pass the parameter as 'inout'",
             )
+        }
+    }
+    check_active_pin_conflict(ck, info.root_local, sp, strings, inout diags)
+    if (!allow_outer_alloc_bind) and (Vec.len(ck.alloc_scope_depths) > 0usize) and
+        (usize.from(place) < Vec.len(ck.out[0usize].node_types)) {
+        let alloc_depth = ck.alloc_scope_depths[Vec.len(ck.alloc_scope_depths) - 1usize]
+        let place_ty = ck.out[0usize].node_types[usize.from(place)]
+        if (place_ty != types.TY_ERROR) and sema_model.contains_heap_alloc(ck.out[0usize].types, place_ty) {
+            let dest_depth = min_alloc_origin_depth_of_place(ck, pool, place, info.root_local, info.crossed_view_slice)
+            if dest_depth < alloc_depth {
+                let ts = types.format_type(ck.out[0usize].types, place_ty, strings)
+                let msg = String.fmt("cannot mutate outer heap-allocated value of type '{}' inside a 'with Alloc' block", String.as_str(ts))
+                diag.error(inout diags, "E_SEMA_ALLOC_ESCAPE", sp, String.as_str(msg))
+            }
         }
     }
     info.root_local
@@ -832,6 +1082,16 @@ pub fn consume_value_if_affine(
                 let msg = String.fmt("cannot move out of borrowed value '{}'", lname)
                 diag.error(inout diags, "E_SEMA_MOVE_FROM_IN", sp, String.as_str(msg))
             } else {
+                check_active_pin_conflict(ck, lid, sp, strings, inout diags)
+                if (Vec.len(ck.alloc_scope_depths) > 0usize) and
+                    sema_model.contains_heap_alloc(ck.out[0usize].types, ty) {
+                    let alloc_depth = ck.alloc_scope_depths[Vec.len(ck.alloc_scope_depths) - 1usize]
+                    let src_depth = effective_alloc_depth_of_local(ck, lid)
+                    if src_depth < alloc_depth {
+                        let msg = String.fmt("cannot move outer heap-allocated value '{}' into a 'with Alloc' block", lname)
+                        diag.error(inout diags, "E_SEMA_ALLOC_ESCAPE", sp, String.as_str(msg))
+                    }
+                }
                 set_local_moved(inout ck, lid, 1u8)
                 set_local_lin_consumed(inout ck, lid, 1u8)
                 invalidate_borrows_of(inout ck, lid, true)
@@ -849,7 +1109,16 @@ pub fn check_returned_view_escape(
     in strings: intern.StringInterner,
     inout diags: diag.DiagBag,
 ) needs Alloc {
-    if (ty == types.TY_ERROR) or (ty == types.TY_NEVER) or (!types.is_view(ck.out[0usize].types, ty)) {
+    if (ty == types.TY_ERROR) or (ty == types.TY_NEVER) {
+        return
+    }
+    if (Vec.len(ck.alloc_scope_depths) > ck.alloc_return_boundary) and
+        sema_model.contains_heap_alloc(ck.out[0usize].types, ty) {
+        let ts = types.format_type(ck.out[0usize].types, ty, strings)
+        let msg = String.fmt("cannot return heap-allocated value of type '{}' out of a 'with Alloc' block", String.as_str(ts))
+        diag.error(inout diags, "E_SEMA_ALLOC_ESCAPE", sp, String.as_str(msg))
+    }
+    if !types.is_view(ck.out[0usize].types, ty) {
         return
     }
     if expr == ast.INVALID_NODE { return }

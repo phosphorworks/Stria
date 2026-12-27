@@ -103,6 +103,7 @@ struct Analyzer
     std::vector<uint8_t> states;
     std::vector<uint32_t> candOrder;
     std::unordered_map<uint32_t, PromotedLocalInfo> candInfos;
+    uint32_t inWithAlloc = 0U;
 
     void markEscaped(uint32_t lid)
     {
@@ -137,7 +138,7 @@ struct Analyzer
 
     void tryAddCandidate(uint32_t lid, NodeId init)
     {
-        if (lid == 0U || lid >= sema.locals.size() || sema.locals[lid].isParam) {
+        if (inWithAlloc > 0U || lid == 0U || lid >= sema.locals.size() || sema.locals[lid].isParam) {
             return;
         }
         if (init == kInvalidNode || init >= ast.kinds.size() || ast.kinds[init] != NodeKind::CallExpr) {
@@ -240,13 +241,23 @@ struct Analyzer
         case NodeKind::WithStmt: {
             const uint32_t s = ast.a[n];
             const uint32_t c = ast.b[n];
+            bool hasAllocBind = false;
             for (uint32_t i = 0; i < c; ++i) {
                 const NodeId bind = listItem(ast, s, i);
                 if (bind != kInvalidNode && bind < ast.a.size()) {
+                    if (nodeTargetKind(sema, bind) == TargetKind::WithAllocBind) {
+                        hasAllocBind = true;
+                    }
                     collectCandidates(ast.a[bind]);
                 }
             }
+            if (hasAllocBind) {
+                ++inWithAlloc;
+            }
             collectCandidates(ast.c[n]);
+            if (hasAllocBind) {
+                --inWithAlloc;
+            }
             return;
         }
         case NodeKind::WeakStmt:

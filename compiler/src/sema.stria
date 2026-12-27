@@ -138,6 +138,7 @@ pub const TGT_SYS_SIGNAL_FLAG_CHECK: u8 = sema_model.TGT_SYS_SIGNAL_FLAG_CHECK
 pub const TGT_SYS_SIGNAL_FLAG_TAKE: u8 = sema_model.TGT_SYS_SIGNAL_FLAG_TAKE
 pub const TGT_SYS_SIGNAL_FLAG_RESTORE: u8 = sema_model.TGT_SYS_SIGNAL_FLAG_RESTORE
 pub const TGT_SYS_OS_ENTROPY: u8 = sema_model.TGT_SYS_OS_ENTROPY
+pub const TGT_WITH_ALLOC_BIND: u8 = sema_model.TGT_WITH_ALLOC_BIND
 pub const KPARAM_GLOBAL_ID_VEC3: u8 = sema_model.KPARAM_GLOBAL_ID_VEC3
 pub const KPARAM_GLOBAL_ID_U32: u8 = sema_model.KPARAM_GLOBAL_ID_U32
 pub const KPARAM_PUSH_CONSTANT: u8 = sema_model.KPARAM_PUSH_CONSTANT
@@ -276,7 +277,7 @@ fn check_block(
                 }
             }
         } else {
-            let st_ty = check_stmt(inout ck, pool, prog, stmt, inout strings, inout diags)
+            let st_ty = check_stmt(inout ck, pool, prog, stmt, is_last, hint, inout strings, inout diags)
             if st_ty == types.TY_NEVER {
                 diverged = true
                 result_ty = types.TY_NEVER
@@ -292,6 +293,7 @@ fn check_block(
         ck.node_origin_root[usize.from(blk)] = ck.node_origin_root[usize.from(result_expr)]
         ck.node_origin_is_temp[usize.from(blk)] = ck.node_origin_is_temp[usize.from(result_expr)]
         ck.node_scratch_region[usize.from(blk)] = ck.node_scratch_region[usize.from(result_expr)]
+        ck.node_closure_depth[usize.from(blk)] = ck.node_closure_depth[usize.from(result_expr)]
     }
 
     sema_ownership.pop_scope(inout ck, !diverged, strings, inout diags)
@@ -304,6 +306,8 @@ fn check_stmt(
     in pool: ast.AstPool,
     in prog: modules.Program,
     stmt: u32,
+    is_tail: bool,
+    tail_hint: u32,
     inout strings: intern.StringInterner,
     inout diags: diag.DiagBag,
 ) -> u32 needs Alloc {
@@ -336,6 +340,16 @@ fn check_stmt(
             sreg = ck.node_scratch_region[usize.from(init)]
         }
         sema_match.bind_pattern(inout ck, pool, prog, pat, final_ty, false, orig_root, orig_is_param, sreg, inout strings, inout diags)
+        if (final_ty != types.TY_ERROR) and (final_ty != types.TY_NEVER) and
+            (sema_model.contains_fn_type(ck.out[0usize].types, final_ty) or
+                sema_model.contains_mut_view_of_heap_alloc(ck.out[0usize].types, final_ty)) {
+            let init_alloc_depth = if is_stateless_or_local_lambda_expr(ck, pool, init) {
+                sema_ownership.current_scope_depth(ck)
+            } else {
+                sema_ownership.min_alloc_origin_depth_of_expr(ck, pool, init)
+            }
+            sema_ownership.propagate_pattern_alloc_origin_depth(inout ck, pool, pat, init_alloc_depth)
+        }
         sema_model.set_node_ty(inout ck, stmt, types.TY_UNIT)
         return if init_ty == types.TY_NEVER { types.TY_NEVER } else { types.TY_UNIT }
     }
@@ -366,6 +380,16 @@ fn check_stmt(
             }
             let init_sreg = ck.node_scratch_region[usize.from(init)]
             sema_ownership.set_local_scratch_region(inout ck, lid, init_sreg)
+        }
+        if (final_ty != types.TY_ERROR) and (final_ty != types.TY_NEVER) and
+            (sema_model.contains_fn_type(ck.out[0usize].types, final_ty) or
+                sema_model.contains_mut_view_of_heap_alloc(ck.out[0usize].types, final_ty)) {
+            let init_alloc_depth = if is_stateless_or_local_lambda_expr(ck, pool, init) {
+                sema_ownership.current_scope_depth(ck)
+            } else {
+                sema_ownership.min_alloc_origin_depth_of_expr(ck, pool, init)
+            }
+            sema_ownership.set_local_alloc_origin_depth(inout ck, lid, init_alloc_depth)
         }
         sema_model.set_node(inout ck, stmt, final_ty, sema_model.TGT_LOCAL, lid)
         return if init_ty == types.TY_NEVER { types.TY_NEVER } else { types.TY_UNIT }
@@ -446,6 +470,18 @@ fn check_stmt(
                 if rhs_reg > sema_ownership.local_scratch_region_of(ck, root_lid) {
                     sema_ownership.set_local_scratch_region(inout ck, root_lid, rhs_reg)
                 }
+            }
+            if (rhs_ty != types.TY_ERROR) and (rhs_ty != types.TY_NEVER) and
+                (sema_model.contains_fn_type(ck.out[0usize].types, rhs_ty) or
+                    sema_model.contains_mut_view_of_heap_alloc(ck.out[0usize].types, rhs_ty)) {
+                let rhs_alloc_depth = if is_stateless_or_local_lambda_expr(ck, pool, rhs) {
+                    sema_ownership.current_scope_depth(ck)
+                } else {
+                    sema_ownership.min_alloc_origin_depth_of_expr(ck, pool, rhs)
+                }
+                let cur_depth = sema_ownership.effective_alloc_depth_of_local(ck, root_lid)
+                let new_depth = if rhs_alloc_depth < cur_depth { rhs_alloc_depth } else { cur_depth }
+                sema_ownership.set_local_alloc_origin_depth(inout ck, root_lid, new_depth)
             }
         }
         sema_model.set_node_ty(inout ck, stmt, types.TY_UNIT)
@@ -541,6 +577,14 @@ fn check_stmt(
             let bval = pool.a[usize.from(stmt)]
             let break_hint = ck.loops[target_idx].break_ty
             let bt = check_expr(inout ck, pool, prog, bval, break_hint, inout strings, inout diags)
+            if (Vec.len(ck.alloc_scope_depths) > 0usize) and
+                (ck.loops[target_idx].scope_depth < ck.alloc_scope_depths[Vec.len(ck.alloc_scope_depths) - 1usize]) and
+                (bt != types.TY_ERROR) and (bt != types.TY_NEVER) and
+                sema_model.contains_heap_alloc(ck.out[0usize].types, bt) {
+                let ts = types.format_type(ck.out[0usize].types, bt, strings)
+                let msg = String.fmt("cannot break with heap-allocated value of type '{}' out of a 'with Alloc' block", String.as_str(ts))
+                diag.error(inout diags, "E_SEMA_ALLOC_ESCAPE", ast.span_of(pool, bval), String.as_str(msg))
+            }
             if !ck.loops[target_idx].has_break_val {
                 ck.loops[target_idx].break_ty = bt
                 ck.loops[target_idx].has_break_val = true
@@ -643,8 +687,12 @@ fn check_stmt(
         let bc = pool.b[usize.from(stmt)]
         let body = pool.c[usize.from(stmt)]
         let saved_caps = sema_model.copy_vec_u32(ck.active_caps)
+        let saved_cap_depths = sema_model.copy_vec_u32(ck.cap_scope_depth)
         let saved_scratch = ck.active_scratch_region
+        let with_depth = sema_ownership.current_scope_depth(ck) + 1u32
         var new_scratch = saved_scratch
+        var has_alloc_bind = false
+        var pushed_pins: usize = 0usize
 
         for i in 0u32..bc {
             let bind = sema_model.list_item(pool, bs, i)
@@ -655,44 +703,105 @@ fn check_stmt(
             let is_inout_bind = (pool.flags[usize.from(bind)] & ast.FLAG_INOUT) != 0u32
             for ci in 0usize..Vec.len(resolved_caps) {
                 let cid = resolved_caps[ci]
-                if cid == sema_model.CAP_SCRATCH {
+                if cid == sema_model.CAP_ALLOC {
+                    let vt = check_expr(inout ck, pool, prog, val_expr, types.TY_ERROR, inout strings, inout diags)
+                    let alloc_pm = sema_ownership.inspect_place(ck, pool, val_expr)
+                    let alid = sema_ownership.check_mutable_place_ext(ck, pool, val_expr, true, strings, inout diags)
+                    if alloc_pm.crossed_view_slice or (alid == 0u32) {
+                        diag.error(inout diags, "E_SEMA_INVALID_PLACE", ast.span_of(pool, val_expr), "'with Alloc' requires a direct mutable local or field place, not a view slice element")
+                    } else if (Vec.len(ck.alloc_scope_depths) > 0usize) and (vt != types.TY_ERROR) and
+                        sema_model.contains_heap_alloc(ck.out[0usize].types, vt) {
+                        let outer_alloc_depth = ck.alloc_scope_depths[Vec.len(ck.alloc_scope_depths) - 1usize]
+                        if sema_ownership.effective_alloc_depth_of_local(ck, alid) >= outer_alloc_depth {
+                            diag.error(inout diags, "E_SEMA_ALLOC_ESCAPE", ast.span_of(pool, val_expr), "cannot bind heap-owning allocator created inside an enclosing 'with Alloc' block")
+                        }
+                    }
+                    sema_ownership.invalidate_borrows_of(inout ck, alid, true)
+                    if alid != 0u32 {
+                        Vec.push(inout ck.active_pins, alid)
+                        pushed_pins = pushed_pins + 1usize
+                    }
+                    let bind_idx = resolve_with_alloc_bind(inout ck, pool, prog, vt, ast.span_of(pool, val_expr), inout strings, inout diags)
+                    sema_model.add_active_cap(inout ck, cid)
+                    sema_model.set_cap_scope_depth(inout ck, cid, with_depth)
+                    if bind_idx != sema_model.INVALID_INDEX {
+                        sema_model.set_node(inout ck, bind, vt, sema_model.TGT_WITH_ALLOC_BIND, bind_idx)
+                    } else {
+                        sema_model.set_node(inout ck, bind, types.TY_ERROR, sema_model.TGT_NONE, cid)
+                    }
+                    has_alloc_bind = true
+                } else if cid == sema_model.CAP_SCRATCH {
                     if !is_inout_bind {
                         diag.error(inout diags, "E_SEMA_INOUT_REQUIRED", ast.span_of(pool, bind), "'with Scratch = inout arena' requires 'inout'")
                     }
                     let at = check_expr(inout ck, pool, prog, val_expr, types.TY_BUMP_ARENA, inout strings, inout diags)
                     sema_model.check_assignable(ck, types.TY_BUMP_ARENA, at, ast.span_of(pool, val_expr), "'with Scratch' binding", strings, inout diags)
-                    let alid = sema_ownership.check_mutable_place(ck, pool, val_expr, strings, inout diags)
+                    let alid = sema_ownership.check_mutable_place_ext(ck, pool, val_expr, true, strings, inout diags)
                     sema_ownership.invalidate_borrows_of(inout ck, alid, true)
                     new_scratch = ck.next_scratch_region
                     ck.next_scratch_region = ck.next_scratch_region + 1u32
-                    let sd = sema_ownership.current_scope_depth(ck) + 1u32
+                    let sd = with_depth
                     if usize.from(new_scratch) >= Vec.len(ck.scratch_region_depth) {
                         Vec.resize(inout ck.scratch_region_depth, usize.from(new_scratch) + 1usize, 0u32)
                     }
                     ck.scratch_region_depth[usize.from(new_scratch)] = sd
+                    sema_model.add_active_cap(inout ck, cid)
+                    sema_model.set_cap_scope_depth(inout ck, cid, with_depth)
+                    sema_model.set_node(inout ck, bind, types.TY_UNIT, sema_model.TGT_NONE, cid)
                 } else {
                     let hty = ck.out[0usize].caps[usize.from(cid)].handler_type
                     let vt = check_expr(inout ck, pool, prog, val_expr, hty, inout strings, inout diags)
                     if !ck.out[0usize].caps[usize.from(cid)].is_builtin {
                         sema_model.check_assignable(ck, hty, vt, ast.span_of(pool, val_expr), "'with' capability handler", strings, inout diags)
                     }
+                    sema_model.add_active_cap(inout ck, cid)
+                    sema_model.set_cap_scope_depth(inout ck, cid, with_depth)
+                    sema_model.set_node(inout ck, bind, types.TY_UNIT, sema_model.TGT_NONE, cid)
                 }
-                sema_model.add_active_cap(inout ck, cid)
-                sema_model.set_node(inout ck, bind, types.TY_UNIT, sema_model.TGT_NONE, cid)
             }
         }
+        if has_alloc_bind {
+            Vec.push(inout ck.alloc_scope_depths, with_depth)
+        }
         ck.active_scratch_region = new_scratch
-        let bty = check_block(inout ck, pool, prog, body, types.TY_ERROR, inout strings, inout diags)
+        let body_hint = if is_tail { tail_hint } else { types.TY_UNIT }
+        let bty = check_block(inout ck, pool, prog, body, body_hint, inout strings, inout diags)
+        if has_alloc_bind and is_tail and (bty != types.TY_NEVER) and (bty != types.TY_ERROR) {
+            if sema_model.contains_heap_alloc(ck.out[0usize].types, bty) {
+                let ts = types.format_type(ck.out[0usize].types, bty, strings)
+                let msg = String.fmt("heap-allocated value of type '{}' cannot escape its 'with Alloc' block", String.as_str(ts))
+                diag.error(inout diags, "E_SEMA_ALLOC_ESCAPE", ast.span_of(pool, body), String.as_str(msg))
+            } else if sema_model.contains_non_escaping_fn(ck.out[0usize].types, bty) and
+                (usize.from(body) < Vec.len(ck.node_closure_depth)) and
+                (ck.node_closure_depth[usize.from(body)] >= with_depth) {
+                diag.error(inout diags, "E_SEMA_ALLOC_ESCAPE", ast.span_of(pool, body), "closure referencing 'with Alloc' state cannot escape its 'with Alloc' block")
+            }
+        }
         if (new_scratch != saved_scratch) and sema_model.contains_temp_arena(ck.out[0usize].types, bty) {
             diag.error(inout diags, "E_SEMA_SCRATCH_REGION", sp, "scratch value cannot escape its 'with Scratch' block")
         }
+        if has_alloc_bind {
+            let _ = Vec.pop(inout ck.alloc_scope_depths)
+        }
+        for _ in 0usize..pushed_pins {
+            let _ = Vec.pop(inout ck.active_pins)
+        }
         ck.active_scratch_region = saved_scratch
         ck.active_caps = move saved_caps
-        sema_model.set_node_ty(inout ck, stmt, bty)
-        return bty
+        ck.cap_scope_depth = move saved_cap_depths
+        let res_ty = if bty == types.TY_NEVER { types.TY_NEVER } else if is_tail { bty } else { types.TY_UNIT }
+        sema_model.set_node_ty(inout ck, stmt, res_ty)
+        if is_tail and (usize.from(body) < Vec.len(ck.node_closure_depth)) {
+            sema_model.ensure_node_slots(inout ck, stmt)
+            ck.node_closure_depth[usize.from(stmt)] = ck.node_closure_depth[usize.from(body)]
+        }
+        return res_ty
     }
 
     if sk == ast.NODE_FOR_STMT {
+        if ((pool.flags[usize.from(stmt)] & ast.FLAG_INDEPENDENT) != 0u32) and (Vec.len(ck.alloc_scope_depths) > 0usize) {
+            diag.error(inout diags, "E_SEMA_ALLOC_CONCURRENT", sp, "'independent for' is forbidden inside a 'with Alloc' block")
+        }
         let pat = pool.a[usize.from(stmt)]
         let iter = pool.b[usize.from(stmt)]
         let body = pool.c[usize.from(stmt)]
@@ -731,6 +840,11 @@ fn check_stmt(
             diag.error(inout diags, "E_SEMA_FOR_NON_PLAIN", ast.span_of(pool, pat), "'for' loop by value requires a Plain element type")
         }
 
+        let iter_alloc_depth = if is_inout {
+            sema_ownership.min_alloc_origin_depth_of_expr(ck, pool, iter)
+        } else {
+            0u32
+        }
         let outer_limit = u32.trunc(sema_model.local_count(ck.out[0usize]))
         let before_moved = sema_model.copy_vec_u8(ck.local_moved)
         sema_ownership.push_scope(inout ck)
@@ -740,6 +854,7 @@ fn check_stmt(
             let flid = ck.out[0usize].node_targets[usize.from(pat)]
             if usize.from(flid) < sema_model.local_count(ck.out[0usize]) {
                 sema_model.set_local_passed_by_ptr(inout ck.out[0usize], usize.from(flid), true)
+                sema_ownership.set_local_alloc_origin_depth(inout ck, flid, iter_alloc_depth)
             }
         }
         let loop_depth = sema_ownership.current_scope_depth(ck)
@@ -796,9 +911,11 @@ fn check_stmt(
         } else if lty != types.TY_ERROR {
             diag.error(inout diags, "E_SEMA_WEAKLOCK_INVALID", ast.span_of(pool, lock_expr), "'weak_section' requires a 'WeakLock[T]' value")
         }
+        let lock_alloc_depth = sema_ownership.min_alloc_origin_depth_of_expr(ck, pool, lock_expr)
         let _ = check_block(inout ck, pool, prog, fast_blk, types.TY_UNIT, inout strings, inout diags)
         sema_ownership.push_scope(inout ck)
-        let _ = sema_ownership.add_local(inout ck, data_name, inner_ty, sp, true, false, false, false)
+        let data_lid = sema_ownership.add_local(inout ck, data_name, inner_ty, sp, true, true, false, false)
+        sema_ownership.set_local_alloc_origin_depth(inout ck, data_lid, lock_alloc_depth)
         let _ = check_block(inout ck, pool, prog, upg_blk, types.TY_UNIT, inout strings, inout diags)
         sema_ownership.pop_scope(inout ck, true, strings, inout diags)
         sema_model.set_node_ty(inout ck, stmt, types.TY_UNIT)
@@ -961,6 +1078,7 @@ fn check_ident_expr(
         let skip_move_check = ck.for_place_write_ident
         ck.for_place_write_ident = false
         if !skip_move_check {
+            sema_ownership.check_active_pin_conflict(ck, lid, sp, strings, inout diags)
             if sema_ownership.local_moved_of(ck, lid) {
                 let lname = intern.get(strings, sym)
                 let msg = String.fmt("use of moved value '{}'", lname)
@@ -976,6 +1094,14 @@ fn check_ident_expr(
             }
         }
         let ty = sema_model.local_at(ck.out[0usize], li).ty
+        if ck.in_lambda and (Vec.len(ck.alloc_scope_depths) > 0usize) and
+            (sema_ownership.local_scope_depth_of(ck, lid) <= ck.fn_scope_floor) {
+            let alloc_depth = ck.alloc_scope_depths[Vec.len(ck.alloc_scope_depths) - 1usize]
+            if (sema_ownership.local_scope_depth_of(ck, lid) >= alloc_depth) or
+                sema_model.contains_heap_alloc(ck.out[0usize].types, ty) {
+                ck.cur_lambda_alloc_escape = true
+            }
+        }
         sema_model.set_node(inout ck, expr, ty, sema_model.TGT_LOCAL, lid)
         sema_model.ensure_node_slots(inout ck, expr)
         let orig_root = sema_ownership.local_origin_root_of(ck, lid)
@@ -985,6 +1111,9 @@ fn check_ident_expr(
             ck.node_origin_root[usize.from(expr)] = lid
         }
         ck.node_scratch_region[usize.from(expr)] = sema_ownership.local_scratch_region_of(ck, lid)
+        if sema_model.contains_non_escaping_fn(ck.out[0usize].types, ty) {
+            ck.node_closure_depth[usize.from(expr)] = sema_ownership.local_scope_depth_of(ck, lid)
+        }
         return ty
     }
 
@@ -1679,6 +1808,13 @@ fn check_expr(
         let val = pool.a[usize.from(expr)]
         let err_hint = if Vec.len(ck.cur_fail_types) == 1usize { ck.cur_fail_types[0usize] } else { types.TY_ERROR }
         let vt = check_expr(inout ck, pool, prog, val, err_hint, inout strings, inout diags)
+        if (Vec.len(ck.alloc_scope_depths) > ck.alloc_return_boundary) and
+            (vt != types.TY_ERROR) and (vt != types.TY_NEVER) and
+            sema_model.contains_heap_alloc(ck.out[0usize].types, vt) {
+            let ts = types.format_type(ck.out[0usize].types, vt, strings)
+            let msg = String.fmt("cannot fail with heap-allocated value of type '{}' out of a 'with Alloc' block", String.as_str(ts))
+            diag.error(inout diags, "E_SEMA_ALLOC_ESCAPE", ast.span_of(pool, val), String.as_str(msg))
+        }
         if ck.infer_lambda_fails {
             if (vt != types.TY_ERROR) and (vt != types.TY_NEVER) {
                 if !types.is_affine(ck.out[0usize].types, vt) {
@@ -1738,6 +1874,12 @@ fn check_expr(
         let it = check_expr(inout ck, pool, prog, inner, hint, inout strings, inout diags)
         ck.allow_fallible_call = prev_allow_fall
         let err_ty = if usize.from(inner) < Vec.len(ck.node_fallible_err) { ck.node_fallible_err[usize.from(inner)] } else { types.TY_ERROR }
+        if (Vec.len(ck.alloc_scope_depths) > ck.alloc_return_boundary) and
+            (err_ty != types.TY_ERROR) and sema_model.contains_heap_alloc(ck.out[0usize].types, err_ty) {
+            let ts = types.format_type(ck.out[0usize].types, err_ty, strings)
+            let msg = String.fmt("cannot propagate heap-allocated error of type '{}' out of a 'with Alloc' block", String.as_str(ts))
+            diag.error(inout diags, "E_SEMA_ALLOC_ESCAPE", sp, String.as_str(msg))
+        }
         if err_ty == types.TY_ERROR {
             if (usize.from(inner) < Vec.len(ck.node_poly_infallible_call)) and
                 (ck.node_poly_infallible_call[usize.from(inner)] != 0u8) {
@@ -1859,6 +2001,7 @@ fn check_expr(
         let first_node = sema_model.list_item(pool, s, 0u32)
         let elem_ty = check_expr(inout ck, pool, prog, first_node, elem_hint, inout strings, inout diags)
         sema_ownership.consume_value_if_affine(inout ck, pool, first_node, strings, inout diags)
+        sema_ownership.merge_node_origin(inout ck, expr, first_node)
         var i: u32 = 1u32
         loop {
             if i >= c { break }
@@ -1866,6 +2009,7 @@ fn check_expr(
             let et = check_expr(inout ck, pool, prog, en, elem_ty, inout strings, inout diags)
             sema_model.check_assignable(ck, elem_ty, et, ast.span_of(pool, en), "array element", strings, inout diags)
             sema_ownership.consume_value_if_affine(inout ck, pool, en, strings, inout diags)
+            sema_ownership.merge_node_origin(inout ck, expr, en)
             i = i + 1u32
         }
         let tid = types.intern_array(inout ck.out[0usize].types, elem_ty, u64.from(c))
@@ -2411,6 +2555,9 @@ fn check_lambda_expr(
     inout diags: diag.DiagBag,
 ) -> u32 needs Alloc {
     let lf = pool.flags[usize.from(expr)]
+    if ((lf & ast.FLAG_PAR) != 0u32) and (Vec.len(ck.alloc_scope_depths) > 0usize) {
+        diag.error(inout diags, "E_SEMA_ALLOC_CONCURRENT", ast.span_of(pool, expr), "'par' closures are forbidden inside a 'with Alloc' block")
+    }
     let ls = pool.a[usize.from(expr)]
     let lc = pool.b[usize.from(expr)]
     let ret_node = pool.c[usize.from(expr)]
@@ -2509,6 +2656,8 @@ fn check_lambda_expr(
     let prev_inferred = sema_model.copy_vec_u32(ck.inferred_lambda_fails)
     let prev_in_contract = ck.in_contract
     let prev_in_lambda = ck.in_lambda
+    let prev_lambda_alloc_escape = ck.cur_lambda_alloc_escape
+    let prev_alloc_boundary = ck.alloc_return_boundary
 
     ck.cur_return_type = if r_hint != types.TY_ERROR { r_hint } else { types.TY_UNIT }
     ck.cur_fail_types = sema_model.copy_vec_u32(lam_fail_types)
@@ -2517,11 +2666,20 @@ fn check_lambda_expr(
     ck.poly_fails_hint = false
     ck.in_contract = false
     ck.in_lambda = true
+    ck.cur_lambda_alloc_escape = false
+    ck.alloc_return_boundary = Vec.len(ck.alloc_scope_depths)
     ck.infer_lambda_fails = (!has_explicit_fails) and prev_poly_hint
     Vec.clear(inout ck.inferred_lambda_fails)
     for ni in 0usize..Vec.len(lam_needs) {
-        if !sema_model.vec_contains_u32(ck.active_caps, lam_needs[ni]) {
-            Vec.push(inout ck.active_caps, lam_needs[ni])
+        let lcid = lam_needs[ni]
+        if (Vec.len(ck.alloc_scope_depths) > 0usize) and
+            ((lcid == sema_model.CAP_TASKS) or (lcid == sema_model.CAP_THREADS)) {
+            let cname = String.as_str(ck.out[0usize].caps[usize.from(lcid)].name_str)
+            let msg = String.fmt("capability '{}' used by closure is forbidden inside a 'with Alloc' block", cname)
+            diag.error(inout diags, "E_SEMA_ALLOC_CONCURRENT", ast.span_of(pool, expr), String.as_str(msg))
+        }
+        if !sema_model.vec_contains_u32(ck.active_caps, lcid) {
+            Vec.push(inout ck.active_caps, lcid)
         }
     }
 
@@ -2540,6 +2698,7 @@ fn check_lambda_expr(
         }
     }
 
+    let lam_alloc_escape = ck.cur_lambda_alloc_escape
     ck.cur_return_type = prev_ret
     ck.cur_fail_types = move prev_fails
     ck.cur_error_type = prev_err
@@ -2548,6 +2707,8 @@ fn check_lambda_expr(
     ck.poly_fails_hint = prev_poly_hint
     ck.in_contract = prev_in_contract
     ck.in_lambda = prev_in_lambda
+    ck.cur_lambda_alloc_escape = prev_lambda_alloc_escape
+    ck.alloc_return_boundary = prev_alloc_boundary
     ck.infer_lambda_fails = prev_infer_fails
     ck.inferred_lambda_fails = move prev_inferred
     sema_ownership.pop_scope(inout ck, body_ty != types.TY_NEVER, strings, inout diags)
@@ -2596,7 +2757,90 @@ fn check_lambda_expr(
         },
     )
     sema_model.set_node(inout ck, expr, fn_ty, sema_model.TGT_LAMBDA, lam_id)
+    if Vec.len(ck.alloc_scope_depths) > 0usize {
+        let cur_alloc_d = ck.alloc_scope_depths[Vec.len(ck.alloc_scope_depths) - 1usize]
+        if lam_alloc_escape or
+            ((ret_ty != types.TY_ERROR) and sema_model.contains_heap_alloc(ck.out[0usize].types, ret_ty)) or
+            sema_model.vec_contains_u32(ck.out[0usize].lambdas[usize.from(lam_id)].needs_caps, sema_model.CAP_ALLOC) {
+            sema_model.ensure_node_slots(inout ck, expr)
+            ck.node_closure_depth[usize.from(expr)] = cur_alloc_d
+        }
+    }
     fn_ty
+}
+
+fn is_stateless_or_local_lambda_expr(in ck: sema_model.Checker, in pool: ast.AstPool, expr: u32) -> bool {
+    var cur = expr
+    var steps: u32 = 0u32
+    loop {
+        if (cur == ast.INVALID_NODE) or (steps >= 16u32) { break }
+        if pool.kinds[usize.from(cur)] != ast.NODE_MOVE_EXPR { break }
+        cur = pool.a[usize.from(cur)]
+        steps = steps + 1u32
+    }
+    if cur == ast.INVALID_NODE { return false }
+    if pool.kinds[usize.from(cur)] == ast.NODE_LAMBDA_EXPR {
+        return true
+    }
+    if usize.from(cur) < Vec.len(ck.out[0usize].node_target_kinds) {
+        let tk = ck.out[0usize].node_target_kinds[usize.from(cur)]
+        if (tk == sema_model.TGT_FN) or (tk == sema_model.TGT_FN_VALUE) {
+            return true
+        }
+    }
+    false
+}
+
+fn check_with_alloc_closure_use(
+    in ck: sema_model.Checker,
+    in pool: ast.AstPool,
+    expr: u32,
+    ty: u32,
+    inout diags: diag.DiagBag,
+) needs Alloc {
+    if (Vec.len(ck.alloc_scope_depths) == 0usize) or (expr == ast.INVALID_NODE) or
+        (ty == types.TY_ERROR) or (ty == types.TY_NEVER) {
+        return
+    }
+    if (types.kind_of(ck.out[0usize].types, ty) != types.TK_FN_TYPE) or
+        is_stateless_or_local_lambda_expr(ck, pool, expr) {
+        return
+    }
+    let alloc_depth = ck.alloc_scope_depths[Vec.len(ck.alloc_scope_depths) - 1usize]
+    if sema_ownership.min_alloc_origin_depth_of_expr(ck, pool, expr) < alloc_depth {
+        diag.error(inout diags, "E_SEMA_ALLOC_ESCAPE", ast.span_of(pool, expr), "cannot call outer closure inside a 'with Alloc' block")
+    }
+}
+
+fn check_with_alloc_call_arg(
+    in ck: sema_model.Checker,
+    in pool: ast.AstPool,
+    arg_expr: u32,
+    arg_ty: u32,
+    param_ty: u32,
+    in strings: intern.StringInterner,
+    inout diags: diag.DiagBag,
+) needs Alloc {
+    if (Vec.len(ck.alloc_scope_depths) == 0usize) or (arg_expr == ast.INVALID_NODE) or
+        (arg_ty == types.TY_NEVER) or (arg_ty == types.TY_ERROR) {
+        return
+    }
+    let alloc_depth = ck.alloc_scope_depths[Vec.len(ck.alloc_scope_depths) - 1usize]
+    if sema_model.contains_mut_view_of_heap_alloc(ck.out[0usize].types, arg_ty) or
+        sema_model.contains_mut_view_of_heap_alloc(ck.out[0usize].types, param_ty) {
+        if sema_ownership.min_alloc_origin_depth_of_expr(ck, pool, arg_expr) < alloc_depth {
+            let ts = types.format_type(ck.out[0usize].types, arg_ty, strings)
+            let msg = String.fmt("cannot pass outer mutable view or WeakLock of heap-allocated type '{}' into a call inside a 'with Alloc' block", String.as_str(ts))
+            diag.error(inout diags, "E_SEMA_ALLOC_ESCAPE", ast.span_of(pool, arg_expr), String.as_str(msg))
+        }
+    }
+    if (!is_stateless_or_local_lambda_expr(ck, pool, arg_expr)) and
+        (sema_model.contains_fn_type(ck.out[0usize].types, arg_ty) or
+            sema_model.contains_fn_type(ck.out[0usize].types, param_ty)) {
+        if sema_ownership.min_alloc_origin_depth_of_expr(ck, pool, arg_expr) < alloc_depth {
+            diag.error(inout diags, "E_SEMA_ALLOC_ESCAPE", ast.span_of(pool, arg_expr), "cannot pass outer closure value into a call inside a 'with Alloc' block")
+        }
+    }
 }
 
 fn check_call_fn_args_impl(
@@ -2695,6 +2939,7 @@ fn check_call_fn_args_impl(
                 if first_view_origin == 0u32 { first_view_origin = lid }
             }
             sema_model.check_inout_assignable(ck, p_ty, at, ast.span_of(pool, arg_expr), "call argument", strings, inout diags)
+            check_with_alloc_call_arg(ck, pool, arg_expr, at, p_ty, strings, inout diags)
         } else {
             if arg_inout {
                 let msg = String.fmt("parameter '{}' is not 'inout'", p_name)
@@ -2711,6 +2956,7 @@ fn check_call_fn_args_impl(
                 check_expr(inout ck, pool, prog, arg_expr, p_ty, inout strings, inout diags)
             }
             sema_model.check_assignable(ck, p_ty, at, ast.span_of(pool, arg_expr), "call argument", strings, inout diags)
+            check_with_alloc_call_arg(ck, pool, arg_expr, at, p_ty, strings, inout diags)
 
             let rlid = sema_ownership.root_local_of_expr(ck, pool, arg_expr)
             if rlid > 0u32 {
@@ -4293,12 +4539,15 @@ fn check_call_expr(
                 if arg_inouts[ai] == 0u8 {
                     diag.error(inout diags, "E_SEMA_INOUT_REQUIRED", ast.span_of(pool, an), "argument for 'inout' closure parameter must be prefixed with 'inout'")
                 }
+                let _ = sema_ownership.check_mutable_place(ck, pool, ae, strings, inout diags)
                 sema_model.check_inout_assignable(ck, pt, at, ast.span_of(pool, ae), "closure argument", strings, inout diags)
+                check_with_alloc_call_arg(ck, pool, ae, at, pt, strings, inout diags)
             } else {
                 if arg_inouts[ai] != 0u8 {
                     diag.error(inout diags, "E_SEMA_INOUT_UNEXPECTED", ast.span_of(pool, an), "closure parameter is not 'inout'")
                 }
                 sema_model.check_assignable(ck, pt, at, ast.span_of(pool, ae), "closure argument", strings, inout diags)
+                check_with_alloc_call_arg(ck, pool, ae, at, pt, strings, inout diags)
                 if (pm == types.PARAM_MOVE) or ((pm == types.PARAM_IN) and (!types.is_param_passed_by_ptr(ck.out[0usize].types, pt, pm))) {
                     sema_ownership.consume_value_if_affine(inout ck, pool, ae, strings, inout diags)
                 }
@@ -4341,6 +4590,7 @@ fn check_closure_call(
         sema_model.require_cap(inout ck, cid, sp, "closure call", inout diags)
     }
     let ckind = ck.out[0usize].types.fn_types[fp].kind
+    check_with_alloc_closure_use(ck, pool, callee, fty, inout diags)
     if (ckind == types.CLOSURE_FN_MUT) or (ckind == types.CLOSURE_OWN_FN_MUT) {
         let pm = sema_ownership.inspect_place(ck, pool, callee)
         if pm.is_place and (!pm.is_mut) {
@@ -4363,12 +4613,15 @@ fn check_closure_call(
             if !arg_io {
                 diag.error(inout diags, "E_SEMA_INOUT_REQUIRED", ast.span_of(pool, an), "argument for 'inout' closure parameter must be prefixed with 'inout'")
             }
+            let _ = sema_ownership.check_mutable_place(ck, pool, ae, strings, inout diags)
             sema_model.check_inout_assignable(ck, pt, at, ast.span_of(pool, ae), "closure argument", strings, inout diags)
+            check_with_alloc_call_arg(ck, pool, ae, at, pt, strings, inout diags)
         } else {
             if arg_io {
                 diag.error(inout diags, "E_SEMA_INOUT_UNEXPECTED", ast.span_of(pool, an), "closure parameter is not 'inout'")
             }
             sema_model.check_assignable(ck, pt, at, ast.span_of(pool, ae), "closure argument", strings, inout diags)
+            check_with_alloc_call_arg(ck, pool, ae, at, pt, strings, inout diags)
         }
     }
     let rty = ck.out[0usize].types.fn_types[fp].ret_type
@@ -4456,8 +4709,10 @@ fn check_cap_method_call(
                 if pm == types.PARAM_INOUT {
                     let _ = sema_ownership.check_mutable_place(ck, pool, ae, strings, inout diags)
                     sema_model.check_inout_assignable(ck, pt, at, ast.span_of(pool, ae), "capability argument", strings, inout diags)
+                    check_with_alloc_call_arg(ck, pool, ae, at, pt, strings, inout diags)
                 } else {
                     sema_model.check_assignable(ck, pt, at, ast.span_of(pool, ae), "capability argument", strings, inout diags)
+                    check_with_alloc_call_arg(ck, pool, ae, at, pt, strings, inout diags)
                 }
             }
             let rty = ck.out[0usize].caps[ci].methods[mi].return_type
@@ -5195,7 +5450,8 @@ fn check_table_builtin(
                 error_type: types.TY_ERROR,
             },
         )
-        let _ = check_expr(inout ck, pool, prog, lam_expr, fn_hint, inout strings, inout diags)
+        let lam_ty = check_expr(inout ck, pool, prog, lam_expr, fn_hint, inout strings, inout diags)
+        check_with_alloc_closure_use(ck, pool, lam_expr, lam_ty, inout diags)
         let eidx = u32.trunc(Vec.len(ck.out[0usize].table_eaches))
         Vec.push(
             inout ck.out[0usize].table_eaches,
@@ -5209,6 +5465,9 @@ fn check_table_builtin(
             },
         )
         sema_model.set_node(inout ck, expr, types.TY_UNIT, if is_par { sema_model.TGT_TABLE_PAR_EACH } else { sema_model.TGT_TABLE_EACH }, eidx)
+        if is_par {
+            sema_model.require_cap(inout ck, sema_model.CAP_TASKS, sp, "'Table.par_each'", inout diags)
+        }
         return types.TY_UNIT
     }
 
@@ -5524,6 +5783,9 @@ fn check_runtime_ns_builtin(
         return wt
     }
     if (bname == "Scope") and (mname == "spawn") and (arg_count == 2u32) {
+        if Vec.len(ck.alloc_scope_depths) > 0usize {
+            diag.error(inout diags, "E_SEMA_ALLOC_CONCURRENT", sp, "'Scope.spawn' is forbidden inside a 'with Alloc' block")
+        }
         let _ = check_expr(inout ck, pool, prog, pool.a[usize.from(sema_model.list_item(pool, arg_start, 0u32))], types.TY_SCOPE_HANDLE, inout strings, inout diags)
         let ft = check_expr(inout ck, pool, prog, pool.a[usize.from(sema_model.list_item(pool, arg_start, 1u32))], types.TY_ERROR, inout strings, inout diags)
         let rty = if types.kind_of(ck.out[0usize].types, ft) == types.TK_FN_TYPE {
@@ -5553,8 +5815,11 @@ fn check_runtime_ns_builtin(
             let kmsg = String.fmt("{} is not allowed inside @kernel", String.as_str(construct))
             diag.error(inout diags, "E_SEMA_KERNEL_UNSUPPORTED_CALL", sp, String.as_str(kmsg))
         }
-        let _ = sema_model.check_sys_intrinsic_access(prog, ck.cur_mod, sp, String.as_str(construct), inout diags)
-        ck.out[0usize].uses_syscall = true
+        let is_ptr_intrinsic = (mname == "slice_ptr") or (mname == "mut_slice_ptr")
+        let _ = sema_model.check_sys_intrinsic_access_ext(prog, ck.cur_mod, sp, String.as_str(construct), is_ptr_intrinsic, inout diags)
+        if (!is_ptr_intrinsic) and (mname != "cstr_ptr") {
+            ck.out[0usize].uses_syscall = true
+        }
         let allow_first_inout = (mname == "raw_copy_from") or (mname == "os_entropy")
         for ai in 0u32..arg_count {
             if allow_first_inout and (ai == 0u32) {
@@ -6582,6 +6847,119 @@ fn check_type_param_trait_method_call(
     }
     diag.error(inout diags, "E_SEMA_UNKNOWN_METHOD", sp, "trait impl is missing method")
     types.TY_ERROR
+}
+
+fn find_std_mem_allocator_trait(in ck: sema_model.Checker, in prog: modules.Program, in strings: intern.StringInterner) -> u32 {
+    let tn = Vec.len(ck.out[0usize].traits)
+    for ti in 0usize..tn {
+        let tr_mod = usize.from(ck.out[0usize].traits[ti].module_id)
+        if intern.equals_str(strings, ck.out[0usize].traits[ti].name, "Allocator") and
+            (tr_mod < Vec.len(prog.modules)) and prog.modules[tr_mod].is_std and
+            (String.as_str(prog.modules[tr_mod].path_str) == "std/mem") {
+            return u32.trunc(ti)
+        }
+    }
+    sema_model.INVALID_INDEX
+}
+
+fn resolve_with_alloc_method(
+    inout ck: sema_model.Checker,
+    in pool: ast.AstPool,
+    in prog: modules.Program,
+    impl_idx: usize,
+    mname: Str,
+    in impl_types: Vec[u32],
+    in impl_consts: Vec[u64],
+    in impl_is_consts: Vec[u8],
+    sp: source.Span,
+    inout strings: intern.StringInterner,
+    inout diags: diag.DiagBag,
+) -> u32 needs Alloc {
+    let imod = ck.trait_impls[impl_idx].module_id
+    let mn = Vec.len(ck.trait_impls[impl_idx].methods)
+    for mi in 0usize..mn {
+        if !intern.equals_str(strings, ck.trait_impls[impl_idx].methods[mi].name, mname) {
+            continue
+        }
+        if !ck.trait_impls[impl_idx].methods[mi].is_generic {
+            return ck.trait_impls[impl_idx].methods[mi].concrete_fn_idx
+        }
+        let mdecl = ck.trait_impls[impl_idx].methods[mi].decl_node
+        let stnode = ck.trait_impls[impl_idx].methods[mi].self_type_node
+        let gp_copy = sema_model.copy_vec_u32(ck.trait_impls[impl_idx].methods[mi].gen_param_nodes)
+        let empty_eff = Vec.[sema_model.PolyEffectArg].new()
+        return sema_traits.instantiate_generic_impl_method(
+            inout ck,
+            pool,
+            prog,
+            mdecl,
+            imod,
+            Vec.as_slice(gp_copy),
+            u32.trunc(Vec.len(gp_copy)),
+            stnode,
+            true,
+            Vec.as_slice(impl_types),
+            Vec.as_slice(impl_consts),
+            Vec.as_slice(impl_is_consts),
+            empty_eff,
+            sp,
+            inout strings,
+            inout diags,
+        )
+    }
+    sema_model.INVALID_INDEX
+}
+
+fn resolve_with_alloc_bind(
+    inout ck: sema_model.Checker,
+    in pool: ast.AstPool,
+    in prog: modules.Program,
+    val_ty: u32,
+    sp: source.Span,
+    inout strings: intern.StringInterner,
+    inout diags: diag.DiagBag,
+) -> u32 needs Alloc {
+    if (val_ty == types.TY_ERROR) or (val_ty == types.TY_NEVER) {
+        return sema_model.INVALID_INDEX
+    }
+    let alloc_tid = find_std_mem_allocator_trait(ck, prog, strings)
+    var matched_impl: u32 = sema_model.INVALID_INDEX
+    var impl_types = Vec.[u32].new()
+    var impl_consts = Vec.[u64].new()
+    var impl_is_consts = Vec.[u8].new()
+    if (alloc_tid == sema_model.INVALID_INDEX) or
+        (!sema_bounds.satisfies_trait(inout ck, pool, prog, val_ty, alloc_tid, inout matched_impl, inout impl_types, inout impl_consts, inout impl_is_consts, inout strings, inout diags)) {
+        let ts = types.format_type(ck.out[0usize].types, val_ty, strings)
+        let msg = String.fmt("type '{}' does not implement 'std/mem.Allocator' required by 'with Alloc'", String.as_str(ts))
+        diag.error(inout diags, "E_SEMA_BOUND_VIOLATION", sp, String.as_str(msg))
+        return sema_model.INVALID_INDEX
+    }
+    let ii = usize.from(matched_impl)
+    let alloc_fn = resolve_with_alloc_method(inout ck, pool, prog, ii, "alloc", impl_types, impl_consts, impl_is_consts, sp, inout strings, inout diags)
+    let realloc_fn = resolve_with_alloc_method(inout ck, pool, prog, ii, "realloc", impl_types, impl_consts, impl_is_consts, sp, inout strings, inout diags)
+    let free_fn = resolve_with_alloc_method(inout ck, pool, prog, ii, "free", impl_types, impl_consts, impl_is_consts, sp, inout strings, inout diags)
+    if (alloc_fn == sema_model.INVALID_INDEX) or (realloc_fn == sema_model.INVALID_INDEX) or (free_fn == sema_model.INVALID_INDEX) {
+        let ts = types.format_type(ck.out[0usize].types, val_ty, strings)
+        let msg = String.fmt("'std/mem.Allocator' impl for '{}' is missing required 'alloc', 'realloc', or 'free' method", String.as_str(ts))
+        diag.error(inout diags, "E_SEMA_BOUND_VIOLATION", sp, String.as_str(msg))
+        return sema_model.INVALID_INDEX
+    }
+    let afi = usize.from(alloc_fn)
+    let blk_ty = ck.out[0usize].fns[afi].return_type
+    let err_ty = ck.out[0usize].fns[afi].error_type
+    let bind_idx = u32.trunc(Vec.len(ck.out[0usize].with_alloc_binds))
+    Vec.push(
+        inout ck.out[0usize].with_alloc_binds,
+        sema_model.WithAllocBindInfo.{
+            allocator_type: val_ty,
+            block_type: blk_ty,
+            error_type: err_ty,
+            alloc_fn_idx: alloc_fn,
+            realloc_fn_idx: realloc_fn,
+            free_fn_idx: free_fn,
+        },
+    )
+    bind_idx
 }
 
 fn check_concrete_type_method_call(
