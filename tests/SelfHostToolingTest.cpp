@@ -931,6 +931,15 @@ TEST(SelfHostToolingTest, LspEndToEndSession)
         negWire += frameRpc(R"({"jsonrpc":"2.0","id":102,"method":"initialize","params":{}})");
         negWire += frameRpc(
             R"({"jsonrpc":"2.0","id":103,"method":"textDocument/hover","params":{"textDocument":{"uri":"file:///tmp/bad%ZZ.stria"},"position":{"line":0,"character":0}}})");
+        negWire +=
+            frameRpc(R"({"jsonrpc":"2.0","id":106,"method":"textDocument/hover","params":{"textDocument":{"uri":)"
+                     + jsonStr(uri) + R"(},"position":{"line":-1,"character":0}}})");
+        negWire +=
+            frameRpc(R"({"jsonrpc":"2.0","id":107,"method":"textDocument/hover","params":{"textDocument":{"uri":)"
+                     + jsonStr(uri) + R"(},"position":{"line":0,"character":1.5}}})");
+        negWire +=
+            frameRpc(R"({"jsonrpc":"2.0","id":108,"method":"textDocument/hover","params":{"textDocument":{"uri":)"
+                     + jsonStr(uri) + R"(},"position":{"line":4294967296,"character":0}}})");
         negWire += frameRpc(R"({"jsonrpc":"2.0","id":104,"method":"shutdown"})");
         negWire += frameRpc(
             R"({"jsonrpc":"2.0","id":105,"method":"textDocument/documentSymbol","params":{"textDocument":{"uri":)"
@@ -956,6 +965,17 @@ TEST(SelfHostToolingTest, LspEndToEndSession)
                         && badUriCode->intVal == -32602);
             EXPECT_TRUE(badUriMsg != nullptr && badUriMsg->kind == JsonValue::Kind::String
                         && badUriMsg->strVal.find("invalid file URI") != std::string::npos);
+
+            for (const int64_t badPosId : {int64_t{106}, int64_t{107}, int64_t{108}}) {
+                const JsonValue* badPosCode = findPath(findResponseById(negMsgs, badPosId), {"error", "code"});
+                const JsonValue* badPosMsg = findPath(findResponseById(negMsgs, badPosId), {"error", "message"});
+                EXPECT_TRUE(badPosCode != nullptr && badPosCode->kind == JsonValue::Kind::Int
+                            && badPosCode->intVal == -32602)
+                    << "badPosId=" << badPosId;
+                EXPECT_TRUE(badPosMsg != nullptr && badPosMsg->kind == JsonValue::Kind::String
+                            && badPosMsg->strVal.find("position") != std::string::npos)
+                    << "badPosId=" << badPosId;
+            }
 
             const JsonValue* postShutCode = findPath(findResponseById(negMsgs, 105), {"error", "code"});
             const JsonValue* postShutMsg = findPath(findResponseById(negMsgs, 105), {"error", "message"});
@@ -1094,6 +1114,17 @@ TEST(SelfHostToolingTest, McpEndToEndNdjsonAndFramedSessions)
                   "\n";
     ndjsonWire += R"({"jsonrpc":"2.0","id":19,"method":"bogus/method"})"
                   "\n";
+    // Exercise exact 64-bit integer, string, null, and invalid fractional JSON-RPC IDs via std/json.
+    ndjsonWire += R"({"jsonrpc":"2.0","id":-9223372036854775808,"method":"ping"})"
+                  "\n";
+    ndjsonWire += R"({"jsonrpc":"2.0","id":18446744073709551615,"method":"ping"})"
+                  "\n";
+    ndjsonWire += R"({"jsonrpc":"2.0","id":"req-str-1","method":"ping"})"
+                  "\n";
+    ndjsonWire += R"({"jsonrpc":"2.0","id":null,"method":"ping"})"
+                  "\n";
+    ndjsonWire += R"({"jsonrpc":"2.0","id":1.5,"method":"ping"})"
+                  "\n";
 
     ProcResult res;
     {
@@ -1201,6 +1232,37 @@ TEST(SelfHostToolingTest, McpEndToEndNdjsonAndFramedSessions)
     EXPECT_TRUE(err19Code != nullptr && err19Code->kind == JsonValue::Kind::Int && err19Code->intVal == -32601);
     EXPECT_TRUE(err19Msg != nullptr && err19Msg->kind == JsonValue::Kind::String
                 && err19Msg->strVal.find("Method not found") != std::string::npos);
+
+    // Verify exact 64-bit integer, string, null, and invalid fractional JSON-RPC IDs.
+    EXPECT_NE(findPath(findResponseById(msgs, INT64_MIN), {"result"}), nullptr);
+    bool sawU64MaxId = false;
+    bool sawStrId = false;
+    bool sawNullIdResult = false;
+    bool sawInvalidIdErr = false;
+    for (const auto& m : msgs) {
+        const JsonValue* idVal = m.find("id");
+        if (idVal != nullptr && idVal->kind == JsonValue::Kind::Uint && idVal->uintVal == UINT64_MAX
+            && m.find("result") != nullptr) {
+            sawU64MaxId = true;
+        }
+        if (idVal != nullptr && idVal->kind == JsonValue::Kind::String && idVal->strVal == "req-str-1"
+            && m.find("result") != nullptr) {
+            sawStrId = true;
+        }
+        if (idVal != nullptr && idVal->kind == JsonValue::Kind::Null && m.find("result") != nullptr) {
+            sawNullIdResult = true;
+        }
+        const JsonValue* code = findPath(&m, {"error", "code"});
+        const JsonValue* msg = findPath(&m, {"error", "message"});
+        if (code != nullptr && code->kind == JsonValue::Kind::Int && code->intVal == -32600 && msg != nullptr
+            && msg->kind == JsonValue::Kind::String && msg->strVal.find("invalid 'id'") != std::string::npos) {
+            sawInvalidIdErr = true;
+        }
+    }
+    EXPECT_TRUE(sawU64MaxId);
+    EXPECT_TRUE(sawStrId);
+    EXPECT_TRUE(sawNullIdResult);
+    EXPECT_TRUE(sawInvalidIdErr);
 
     // Verify Content-Length framing and header error handling on MCP stdio.
     {

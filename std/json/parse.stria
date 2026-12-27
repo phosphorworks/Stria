@@ -3,11 +3,13 @@
 
 module std/json/parse
 
+import std/hash/fnv as fnv
 import std/json/doc as jdoc
 import std/text/parse as tparse
 import std/text/utf8 as utf8
 
 const MAX_DEPTH: usize = 256usize
+const OBJECT_HASH_THRESHOLD: usize = 16usize
 
 pub enum JsonError {
     UnexpectedEof,
@@ -17,6 +19,19 @@ pub enum JsonError {
     InvalidNumber,
     MaxDepthExceeded,
     TrailingTokens,
+}
+
+// Returns a human-readable description for e.
+pub fn error_message(e: JsonError) -> Str {
+    match e {
+        .UnexpectedEof => "unexpected end of JSON input",
+        .UnexpectedToken => "unexpected token in JSON input",
+        .InvalidString => "invalid JSON string",
+        .InvalidEscape => "invalid escape sequence in JSON string",
+        .InvalidNumber => "invalid JSON number",
+        .MaxDepthExceeded => "JSON nesting depth exceeds limit",
+        .TrailingTokens => "unexpected trailing tokens after JSON value",
+    }
 }
 
 @flat
@@ -147,7 +162,9 @@ fn parse_string_raw(input: Str, inout pos: usize) -> Vec[u8] needs Alloc fails J
 fn parse_number_node(inout doc: jdoc.JsonDoc, input: Str, inout pos: usize) -> u32 needs Alloc fails JsonError {
     let n = Slice.len(input)
     let start = pos
+    var is_neg = false
     if (pos < n) and (input[pos] == '-') {
+        is_neg = true
         pos = pos + 1usize
     }
     if pos >= n {
@@ -170,7 +187,9 @@ fn parse_number_node(inout doc: jdoc.JsonDoc, input: Str, inout pos: usize) -> u
         fail JsonError.InvalidNumber
     }
 
+    var has_frac_or_exp = false
     if (pos < n) and (input[pos] == '.') {
+        has_frac_or_exp = true
         pos = pos + 1usize
         if (pos >= n) or (input[pos] < '0') or (input[pos] > '9') {
             fail JsonError.InvalidNumber
@@ -184,6 +203,7 @@ fn parse_number_node(inout doc: jdoc.JsonDoc, input: Str, inout pos: usize) -> u
     }
 
     if (pos < n) and ((input[pos] == 'e') or (input[pos] == 'E')) {
+        has_frac_or_exp = true
         pos = pos + 1usize
         if (pos < n) and ((input[pos] == '+') or (input[pos] == '-')) {
             pos = pos + 1usize
@@ -200,6 +220,38 @@ fn parse_number_node(inout doc: jdoc.JsonDoc, input: Str, inout pos: usize) -> u
     }
 
     let slice = Slice.sub(input, start, pos)
+    if !has_frac_or_exp {
+        let dig_start = if is_neg { 1usize } else { 0usize }
+        let slen = Slice.len(slice)
+        var uv: u64 = 0u64
+        var overflow = false
+        for i in dig_start..slen {
+            let d = u64.from(slice[i] - '0')
+            if uv > ((18446744073709551615u64 - d) / 10u64) {
+                overflow = true
+                break
+            }
+            uv = (uv * 10u64) + d
+        }
+        if !overflow {
+            if is_neg {
+                if uv == 0u64 {
+                    let nid = jdoc.JsonDoc.add_i64(inout doc, 0i64)
+                    doc.nodes[usize.from(nid)].num_val = bitcast.[f64](0x8000000000000000u64)
+                    return nid
+                }
+                if uv <= 9223372036854775808u64 {
+                    let iv = 0i64 -% i64.trunc(uv)
+                    return jdoc.JsonDoc.add_i64(inout doc, iv)
+                }
+            } else if uv <= 9223372036854775807u64 {
+                return jdoc.JsonDoc.add_i64(inout doc, i64.trunc(uv))
+            } else {
+                return jdoc.JsonDoc.add_u64(inout doc, uv)
+            }
+        }
+    }
+
     var ok = true
     let val = tparse.parse_f64(slice) catch |_| {
         ok = false
@@ -211,8 +263,85 @@ fn parse_number_node(inout doc: jdoc.JsonDoc, input: Str, inout pos: usize) -> u
     jdoc.JsonDoc.add_number(inout doc, val)
 }
 
-fn parse_value(inout doc: jdoc.JsonDoc, input: Str, inout pos: usize, depth: usize) -> u32 needs Alloc fails JsonError {
-    if depth > MAX_DEPTH {
+fn obj_slots_insert_existing(in doc: jdoc.JsonDoc, inout slots: Vec[u32], entry_idx: u32) {
+    let slot_cap = Vec.len(slots)
+    let mask = slot_cap - 1usize
+    let key = jdoc.JsonDoc.object_entry_key(doc, entry_idx)
+    var idx = usize.trunc(fnv.hash_bytes(key)) & mask
+    loop {
+        if slots[idx] == jdoc.JSON_NONE {
+            slots[idx] = entry_idx
+            return
+        }
+        idx = (idx + 1usize) & mask
+    }
+}
+
+fn obj_slots_grow(in doc: jdoc.JsonDoc, inout slots: Vec[u32], new_cap: usize) needs Alloc {
+    var next = Vec.[u32].with_capacity(new_cap)
+    for _ in 0usize..new_cap {
+        Vec.push(inout next, jdoc.JSON_NONE)
+    }
+    let old_cap = Vec.len(slots)
+    for i in 0usize..old_cap {
+        let eidx = slots[i]
+        if eidx != jdoc.JSON_NONE {
+            obj_slots_insert_existing(doc, inout next, eidx)
+        }
+    }
+    slots = move next
+}
+
+fn obj_slots_init_from_node(in doc: jdoc.JsonDoc, obj_id: u32, inout slots: Vec[u32]) needs Alloc {
+    let init_cap: usize = 64usize
+    var next = Vec.[u32].with_capacity(init_cap)
+    for _ in 0usize..init_cap {
+        Vec.push(inout next, jdoc.JSON_NONE)
+    }
+    var cur = doc.nodes[usize.from(obj_id)].head
+    loop {
+        if cur == jdoc.JSON_NONE {
+            break
+        }
+        obj_slots_insert_existing(doc, inout next, cur)
+        cur = doc.object_entries[usize.from(cur)].next
+    }
+    slots = move next
+}
+
+fn obj_set_hashed(
+    inout doc: jdoc.JsonDoc,
+    obj_id: u32,
+    key: Str,
+    val_id: u32,
+    inout slots: Vec[u32],
+    inout used: usize,
+) needs Alloc {
+    let slot_cap = Vec.len(slots)
+    if ((used + 1usize) * 2usize) > slot_cap {
+        obj_slots_grow(doc, inout slots, slot_cap * 2usize)
+    }
+    let cur_cap = Vec.len(slots)
+    let mask = cur_cap - 1usize
+    var idx = usize.trunc(fnv.hash_bytes(key)) & mask
+    loop {
+        let eidx = slots[idx]
+        if eidx == jdoc.JSON_NONE {
+            let new_eidx = jdoc.JsonDoc.object_append_entry(inout doc, obj_id, key, val_id)
+            slots[idx] = new_eidx
+            used = used + 1usize
+            return
+        }
+        if jdoc.JsonDoc.object_entry_key(doc, eidx) == key {
+            jdoc.JsonDoc.object_update_entry_val(inout doc, eidx, val_id)
+            return
+        }
+        idx = (idx + 1usize) & mask
+    }
+}
+
+fn parse_value(inout doc: jdoc.JsonDoc, input: Str, inout pos: usize, depth: usize, max_depth: usize) -> u32 needs Alloc fails JsonError {
+    if depth > max_depth {
         fail JsonError.MaxDepthExceeded
     }
     skip_ws(input, inout pos)
@@ -250,7 +379,7 @@ fn parse_value(inout doc: jdoc.JsonDoc, input: Str, inout pos: usize, depth: usi
         return parse_number_node(inout doc, input, inout pos)?
     }
     if ch == '[' {
-        if (depth + 1usize) > MAX_DEPTH {
+        if (depth + 1usize) > max_depth {
             fail JsonError.MaxDepthExceeded
         }
         pos = pos + 1usize
@@ -264,7 +393,7 @@ fn parse_value(inout doc: jdoc.JsonDoc, input: Str, inout pos: usize, depth: usi
             return arr_id
         }
         loop {
-            let elem_id = parse_value(inout doc, input, inout pos, depth + 1usize)?
+            let elem_id = parse_value(inout doc, input, inout pos, depth + 1usize, max_depth)?
             jdoc.JsonDoc.array_push(inout doc, arr_id, elem_id)
             skip_ws(input, inout pos)
             if pos >= n {
@@ -281,7 +410,7 @@ fn parse_value(inout doc: jdoc.JsonDoc, input: Str, inout pos: usize, depth: usi
         }
     }
     if ch == '{' {
-        if (depth + 1usize) > MAX_DEPTH {
+        if (depth + 1usize) > max_depth {
             fail JsonError.MaxDepthExceeded
         }
         pos = pos + 1usize
@@ -294,6 +423,9 @@ fn parse_value(inout doc: jdoc.JsonDoc, input: Str, inout pos: usize, depth: usi
             pos = pos + 1usize
             return obj_id
         }
+        var obj_slots = Vec.[u32].new()
+        var obj_hashed = false
+        var obj_used: usize = 0usize
         loop {
             skip_ws(input, inout pos)
             if pos >= n {
@@ -311,8 +443,18 @@ fn parse_value(inout doc: jdoc.JsonDoc, input: Str, inout pos: usize, depth: usi
                 fail JsonError.UnexpectedToken
             }
             pos = pos + 1usize
-            let val_id = parse_value(inout doc, input, inout pos, depth + 1usize)?
-            jdoc.JsonDoc.object_set(inout doc, obj_id, Vec.as_slice(key_bytes), val_id)
+            let val_id = parse_value(inout doc, input, inout pos, depth + 1usize, max_depth)?
+            let key_slice = Vec.as_slice(key_bytes)
+            if (!obj_hashed) and (jdoc.JsonDoc.object_len(doc, obj_id) >= OBJECT_HASH_THRESHOLD) {
+                obj_slots_init_from_node(doc, obj_id, inout obj_slots)
+                obj_used = jdoc.JsonDoc.object_len(doc, obj_id)
+                obj_hashed = true
+            }
+            if obj_hashed {
+                obj_set_hashed(inout doc, obj_id, key_slice, val_id, inout obj_slots, inout obj_used)
+            } else {
+                jdoc.JsonDoc.object_set(inout doc, obj_id, key_slice, val_id)
+            }
             skip_ws(input, inout pos)
             if pos >= n {
                 fail JsonError.UnexpectedEof
@@ -330,17 +472,22 @@ fn parse_value(inout doc: jdoc.JsonDoc, input: Str, inout pos: usize, depth: usi
     fail JsonError.UnexpectedToken
 }
 
-// Parses an RFC 8259 JSON document into a flat-pool JsonDoc.
-pub fn parse(input: Str) -> jdoc.JsonDoc needs Alloc fails JsonError {
+// Parses an RFC 8259 JSON document into a flat-pool JsonDoc using an explicit nesting depth limit.
+pub fn parse_with_max_depth(input: Str, max_depth: usize) -> jdoc.JsonDoc needs Alloc fails JsonError {
     var doc = jdoc.JsonDoc.new()
     var pos: usize = 0usize
-    let root_id = parse_value(inout doc, input, inout pos, 0usize)?
+    let root_id = parse_value(inout doc, input, inout pos, 0usize, max_depth)?
     skip_ws(input, inout pos)
     if pos != Slice.len(input) {
         fail JsonError.TrailingTokens
     }
     jdoc.JsonDoc.set_root(inout doc, root_id)
     move doc
+}
+
+// Parses an RFC 8259 JSON document into a flat-pool JsonDoc.
+pub fn parse(input: Str) -> jdoc.JsonDoc needs Alloc fails JsonError {
+    parse_with_max_depth(input, MAX_DEPTH)?
 }
 
 test "json parse handles escapes surrogate pairs and nested values" {
@@ -444,4 +591,178 @@ test "json parse rejects malformed inputs surrogates control chars depth and tra
         jdoc.JsonDoc.new()
     }
     assert(saw_depth)
+}
+
+test "json parse exact i64 u64 floats non-finite rejection and custom depth" {
+    let raw: Str = "{\"above53\":9007199254740993,\"imin\":-9223372036854775808,\"imax\":9223372036854775807,\"u64_hi\":9223372036854775808,\"umax\":18446744073709551615,\"neg0\":-0,\"flt\":1.0,\"exp\":1e5,\"big_u\":18446744073709551616,\"big_neg\":-9223372036854775809}"
+    let doc = parse(raw) catch |_| {
+        assert(false)
+        jdoc.JsonDoc.new()
+    }
+    let root = jdoc.JsonDoc.root(doc)
+
+    match jdoc.JsonDoc.get_i64(doc, root, "above53") {
+        .Some(v) => assert(v == 9007199254740993i64),
+        .None => assert(false),
+    }
+    match jdoc.JsonDoc.get_i64(doc, root, "imin") {
+        .Some(v) => assert(v == -9223372036854775808i64),
+        .None => assert(false),
+    }
+    match jdoc.JsonDoc.get_u64(doc, root, "imin") {
+        .Some(_) => assert(false),
+        .None => {},
+    }
+    match jdoc.JsonDoc.get_i64(doc, root, "imax") {
+        .Some(v) => assert(v == 9223372036854775807i64),
+        .None => assert(false),
+    }
+    match jdoc.JsonDoc.get_i64(doc, root, "u64_hi") {
+        .Some(_) => assert(false),
+        .None => {},
+    }
+    match jdoc.JsonDoc.get_u64(doc, root, "u64_hi") {
+        .Some(v) => assert(v == 9223372036854775808u64),
+        .None => assert(false),
+    }
+    match jdoc.JsonDoc.get_u64(doc, root, "umax") {
+        .Some(v) => assert(v == 18446744073709551615u64),
+        .None => assert(false),
+    }
+    match jdoc.JsonDoc.get_i64(doc, root, "neg0") {
+        .Some(v) => assert(v == 0i64),
+        .None => assert(false),
+    }
+    match jdoc.JsonDoc.get_number(doc, root, "neg0") {
+        .Some(v) => assert(bitcast.[u64](v) == 0x8000000000000000u64),
+        .None => assert(false),
+    }
+
+    // Float and out-of-u64/i64-range numbers remain Float nodes (not exact integers).
+    match jdoc.JsonDoc.object_get(doc, root, "flt") {
+        .Some(id) => assert((!jdoc.JsonDoc.is_int(doc, id)) and (!jdoc.JsonDoc.is_uint(doc, id))),
+        .None => assert(false),
+    }
+    match jdoc.JsonDoc.object_get(doc, root, "exp") {
+        .Some(id) => assert((!jdoc.JsonDoc.is_int(doc, id)) and (!jdoc.JsonDoc.is_uint(doc, id))),
+        .None => assert(false),
+    }
+    match jdoc.JsonDoc.object_get(doc, root, "big_u") {
+        .Some(id) => assert((!jdoc.JsonDoc.is_int(doc, id)) and (!jdoc.JsonDoc.is_uint(doc, id))),
+        .None => assert(false),
+    }
+    match jdoc.JsonDoc.object_get(doc, root, "big_neg") {
+        .Some(id) => assert((!jdoc.JsonDoc.is_int(doc, id)) and (!jdoc.JsonDoc.is_uint(doc, id))),
+        .None => assert(false),
+    }
+
+    // Reject NaN, Infinity, leading '+', missing integer part, overflow to Inf, and raw control chars.
+    let bad_nums: [Str; 9] = [
+        "NaN",
+        "Infinity",
+        "-Infinity",
+        "+1",
+        ".5",
+        "-",
+        "1e400",
+        "\"\x01\"",
+        "\"\\uD800\\u0041\"",
+    ]
+    for i in 0usize..9usize {
+        var failed = false
+        let _ = parse(bad_nums[i]) catch |_| {
+            failed = true
+            jdoc.JsonDoc.new()
+        }
+        assert(failed)
+    }
+
+    // Custom depth limit enforcement.
+    let ok_d2 = parse_with_max_depth("[[1]]", 2usize) catch |_| {
+        assert(false)
+        jdoc.JsonDoc.new()
+    }
+    assert(jdoc.JsonDoc.node_kind(ok_d2, jdoc.JsonDoc.root(ok_d2)) == jdoc.JsonKind.Array)
+    var saw_d2 = false
+    let _ = parse_with_max_depth("[[[1]]]", 2usize) catch |e| {
+        match e {
+            .MaxDepthExceeded => { saw_d2 = true },
+            _ => {},
+        }
+        jdoc.JsonDoc.new()
+    }
+    assert(saw_d2)
+
+    // max_depth == 0 accepts scalar roots and rejects any container.
+    let ok_d0 = parse_with_max_depth("1", 0usize) catch |_| {
+        assert(false)
+        jdoc.JsonDoc.new()
+    }
+    match jdoc.JsonDoc.as_i64(ok_d0, jdoc.JsonDoc.root(ok_d0)) {
+        .Some(v) => assert(v == 1i64),
+        .None => assert(false),
+    }
+    var saw_d0_arr = false
+    let _ = parse_with_max_depth("[]", 0usize) catch |e| {
+        match e {
+            .MaxDepthExceeded => { saw_d0_arr = true },
+            _ => {},
+        }
+        jdoc.JsonDoc.new()
+    }
+    assert(saw_d0_arr)
+    var saw_d0_obj = false
+    let _ = parse_with_max_depth("{}", 0usize) catch |e| {
+        match e {
+            .MaxDepthExceeded => { saw_d0_obj = true },
+            _ => {},
+        }
+        jdoc.JsonDoc.new()
+    }
+    assert(saw_d0_obj)
+
+    // Duplicate keys use last-key-wins semantics on both small and hash-indexed objects.
+    let dup_small = parse("{\"a\":1,\"b\":2,\"a\":3}") catch |_| {
+        assert(false)
+        jdoc.JsonDoc.new()
+    }
+    let dup_r = jdoc.JsonDoc.root(dup_small)
+    assert(jdoc.JsonDoc.object_len(dup_small, dup_r) == 2usize)
+    match jdoc.JsonDoc.get_i64(dup_small, dup_r, "a") {
+        .Some(v) => assert(v == 3i64),
+        .None => assert(false),
+    }
+
+    // Parse a 256-key object with duplicate early and late keys to exercise hash deduplication and order preservation.
+    var big = String.with_capacity(4096usize)
+    String.push_str(inout big, "{")
+    for i in 0usize..256usize {
+        if i > 0usize {
+            String.push_str(inout big, ",")
+        }
+        let kv = String.fmt("\"k{}\":{}", i, i)
+        String.push_str(inout big, String.as_str(kv))
+    }
+    String.push_str(inout big, ",\"k0\":9001,\"k200\":9200}")
+    let big_doc = parse(String.as_str(big)) catch |_| {
+        assert(false)
+        jdoc.JsonDoc.new()
+    }
+    let big_r = jdoc.JsonDoc.root(big_doc)
+    assert(jdoc.JsonDoc.object_len(big_doc, big_r) == 256usize)
+    match jdoc.JsonDoc.get_i64(big_doc, big_r, "k0") {
+        .Some(v) => assert(v == 9001i64),
+        .None => assert(false),
+    }
+    match jdoc.JsonDoc.get_i64(big_doc, big_r, "k200") {
+        .Some(v) => assert(v == 9200i64),
+        .None => assert(false),
+    }
+    match jdoc.JsonDoc.get_i64(big_doc, big_r, "k255") {
+        .Some(v) => assert(v == 255i64),
+        .None => assert(false),
+    }
+    // Original first entry stays k0 in insertion order.
+    let first_eidx = big_doc.nodes[usize.from(big_r)].head
+    assert(jdoc.JsonDoc.object_entry_key(big_doc, first_eidx) == "k0")
 }

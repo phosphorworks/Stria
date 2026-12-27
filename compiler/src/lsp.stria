@@ -15,6 +15,8 @@ import parser
 import query
 import sema
 import source
+import std/json/doc as jdoc
+import std/json/parse as jparse
 import sys/os as os
 import token
 import types
@@ -1262,27 +1264,29 @@ fn build_empty_diagnostics(uri: Str) -> String needs Alloc {
     mcp.make_jsonrpc_notification("textDocument/publishDiagnostics", String.as_str(params))
 }
 
-fn extract_text_doc_uri(in doc: mcp.JsonDoc, params: u32) -> Option[String] needs Alloc {
-    let td = mcp.json_find(doc, params, "textDocument")
-    if (td == mcp.JSON_INVALID) or (mcp.json_kind(doc, td) != mcp.JSON_OBJECT) {
-        return Option.[String].None
+fn extract_text_doc_uri(in doc: jdoc.JsonDoc, params: u32) -> Option[String] needs Alloc {
+    let td = match jdoc.JsonDoc.object_get(doc, params, "textDocument") {
+        .Some(node) => node,
+        .None => { return Option.[String].None }
     }
-    let u = mcp.json_find(doc, td, "uri")
-    if (u == mcp.JSON_INVALID) or (mcp.json_kind(doc, u) != mcp.JSON_STRING) or (Slice.len(mcp.json_str(doc, u)) == 0usize) {
-        return Option.[String].None
+    match jdoc.JsonDoc.get_str(doc, td, "uri") {
+        .Some(u) => {
+            if Slice.len(u) == 0usize {
+                return Option.[String].None
+            }
+            Option.[String].Some(String.from_str(u))
+        }
+        .None => Option.[String].None,
     }
-    Option.[String].Some(String.from_str(mcp.json_str(doc, u)))
 }
 
-fn extract_position(in doc: mcp.JsonDoc, params: u32) -> Option[LspPos] {
-    let pos = mcp.json_find(doc, params, "position")
-    if (pos == mcp.JSON_INVALID) or (mcp.json_kind(doc, pos) != mcp.JSON_OBJECT) {
-        return Option.[LspPos].None
+fn extract_position(in doc: jdoc.JsonDoc, params: u32) -> Option[LspPos] {
+    let pos = match jdoc.JsonDoc.object_get(doc, params, "position") {
+        .Some(node) => node,
+        .None => { return Option.[LspPos].None }
     }
-    let ln = mcp.json_as_u32(doc, mcp.json_find(doc, pos, "line"))
-    let ch = mcp.json_as_u32(doc, mcp.json_find(doc, pos, "character"))
-    match ln {
-        .Some(l) => match ch {
+    match jdoc.JsonDoc.get_u32(doc, pos, "line") {
+        .Some(l) => match jdoc.JsonDoc.get_u32(doc, pos, "character") {
             .Some(c) => Option.[LspPos].Some(LspPos.{ line: l, character: c }),
             .None => Option.[LspPos].None,
         },
@@ -4023,7 +4027,7 @@ fn add_builtin_types_and_fns(inout items: Vec[CompletionItem], inout seen: Vec[S
 
 fn handle_completion(
     inout s: LspSession,
-    in req_doc: mcp.JsonDoc,
+    in req_doc: jdoc.JsonDoc,
     id_node: u32,
     params: u32,
 ) -> String needs Alloc {
@@ -4690,41 +4694,61 @@ fn handle_completion(
 }
 
 fn handle_lsp_message(inout s: LspSession, payload: Str, inout out_msgs: Vec[String]) needs Alloc {
-    let parsed = mcp.parse_json(payload, LSP_MAX_MESSAGE_BYTES)
-    if !parsed.ok {
-        let msg = String.fmt("Parse error: {}", String.as_str(parsed.error))
+    if Slice.len(payload) > LSP_MAX_MESSAGE_BYTES {
+        Vec.push(inout out_msgs, mcp.make_jsonrpc_error_null(-32700, "Parse error: message exceeds maximum size limit"))
+        return
+    }
+    var parse_ok = true
+    var parse_err: Str = ""
+    let doc = jparse.parse_with_max_depth(payload, usize.from(mcp.MAX_JSON_DEPTH)) catch |e| {
+        parse_ok = false
+        parse_err = jparse.error_message(e)
+        jdoc.JsonDoc.new()
+    }
+    if !parse_ok {
+        let msg = String.fmt("Parse error: {}", parse_err)
         Vec.push(inout out_msgs, mcp.make_jsonrpc_error_null(-32700, String.as_str(msg)))
         return
     }
-    if mcp.json_kind(parsed.doc, parsed.root) != mcp.JSON_OBJECT {
+    let root = jdoc.JsonDoc.root(doc)
+    if jdoc.JsonDoc.node_kind(doc, root) != jdoc.JsonKind.Object {
         Vec.push(inout out_msgs, mcp.make_jsonrpc_error_null(-32600, "Invalid Request: expected JSON object"))
         return
     }
-    let id_node = mcp.json_find(parsed.doc, parsed.root, "id")
-    if !mcp.is_valid_jsonrpc_id(parsed.doc, id_node) {
+    let id_node = match jdoc.JsonDoc.object_get(doc, root, "id") {
+        .Some(id) => id,
+        .None => jdoc.JSON_NONE,
+    }
+    if !mcp.is_valid_jsonrpc_id(doc, id_node) {
         Vec.push(inout out_msgs, mcp.make_jsonrpc_error_null(-32600, "Invalid Request: invalid 'id' type"))
         return
     }
-    let jsonrpc_node = mcp.json_find(parsed.doc, parsed.root, "jsonrpc")
-    if (jsonrpc_node == mcp.JSON_INVALID) or (mcp.json_kind(parsed.doc, jsonrpc_node) != mcp.JSON_STRING) or
-        (mcp.json_str(parsed.doc, jsonrpc_node) != "2.0") {
-        if id_node != mcp.JSON_INVALID {
-            Vec.push(inout out_msgs, mcp.make_jsonrpc_error(parsed.doc, id_node, -32600, "Invalid Request: missing or unsupported 'jsonrpc' version"))
+    let jsonrpc_ok = match jdoc.JsonDoc.get_str(doc, root, "jsonrpc") {
+        .Some(ver) => ver == "2.0",
+        .None => false,
+    }
+    if !jsonrpc_ok {
+        if id_node != jdoc.JSON_NONE {
+            Vec.push(inout out_msgs, mcp.make_jsonrpc_error(doc, id_node, -32600, "Invalid Request: missing or unsupported 'jsonrpc' version"))
         }
         return
     }
-    let method_node = mcp.json_find(parsed.doc, parsed.root, "method")
-    if (method_node == mcp.JSON_INVALID) or (mcp.json_kind(parsed.doc, method_node) != mcp.JSON_STRING) or
-        (Slice.len(mcp.json_str(parsed.doc, method_node)) == 0usize) {
-        if id_node != mcp.JSON_INVALID {
-            Vec.push(inout out_msgs, mcp.make_jsonrpc_error(parsed.doc, id_node, -32600, "Invalid Request: missing 'method'"))
+    let method = match jdoc.JsonDoc.get_str(doc, root, "method") {
+        .Some(m) => m,
+        .None => "",
+    }
+    if Slice.len(method) == 0usize {
+        if id_node != jdoc.JSON_NONE {
+            Vec.push(inout out_msgs, mcp.make_jsonrpc_error(doc, id_node, -32600, "Invalid Request: missing 'method'"))
         }
         return
     }
 
-    let method = mcp.json_str(parsed.doc, method_node)
-    let is_notification = id_node == mcp.JSON_INVALID
-    let params = mcp.json_find(parsed.doc, parsed.root, "params")
+    let is_notification = id_node == jdoc.JSON_NONE
+    let params = match jdoc.JsonDoc.object_get(doc, root, "params") {
+        .Some(p) => p,
+        .None => jdoc.JSON_NONE,
+    }
 
     if method == "exit" {
         s.exit_requested = true
@@ -4733,14 +4757,14 @@ fn handle_lsp_message(inout s: LspSession, payload: Str, inout out_msgs: Vec[Str
     }
     if s.shutdown_requested {
         if !is_notification {
-            Vec.push(inout out_msgs, mcp.make_jsonrpc_error(parsed.doc, id_node, -32600, "Invalid Request: server is shutting down"))
+            Vec.push(inout out_msgs, mcp.make_jsonrpc_error(doc, id_node, -32600, "Invalid Request: server is shutting down"))
         }
         return
     }
     if !s.initialized {
         if is_notification { return }
         if method != "initialize" {
-            Vec.push(inout out_msgs, mcp.make_jsonrpc_error(parsed.doc, id_node, -32002, "Server not initialized"))
+            Vec.push(inout out_msgs, mcp.make_jsonrpc_error(doc, id_node, -32002, "Server not initialized"))
             return
         }
     }
@@ -4749,21 +4773,25 @@ fn handle_lsp_message(inout s: LspSession, payload: Str, inout out_msgs: Vec[Str
         if (method == "initialized") or (method == "$/cancelRequest") or (method == "$/setTrace") {
             return
         }
-        if (params == mcp.JSON_INVALID) or (mcp.json_kind(parsed.doc, params) != mcp.JSON_OBJECT) {
+        if (params == jdoc.JSON_NONE) or (jdoc.JsonDoc.node_kind(doc, params) != jdoc.JsonKind.Object) {
             return
         }
         if method == "textDocument/didOpen" {
-            let td = mcp.json_find(parsed.doc, params, "textDocument")
-            if (td == mcp.JSON_INVALID) or (mcp.json_kind(parsed.doc, td) != mcp.JSON_OBJECT) { return }
-            let u_node = mcp.json_find(parsed.doc, td, "uri")
-            let t_node = mcp.json_find(parsed.doc, td, "text")
-            if (u_node == mcp.JSON_INVALID) or (mcp.json_kind(parsed.doc, u_node) != mcp.JSON_STRING) or
-                (Slice.len(mcp.json_str(parsed.doc, u_node)) == 0usize) or
-                (t_node == mcp.JSON_INVALID) or (mcp.json_kind(parsed.doc, t_node) != mcp.JSON_STRING) {
+            let td = match jdoc.JsonDoc.object_get(doc, params, "textDocument") {
+                .Some(node) => node,
+                .None => { return }
+            }
+            let uri = match jdoc.JsonDoc.get_str(doc, td, "uri") {
+                .Some(u) => u,
+                .None => { return }
+            }
+            let text = match jdoc.JsonDoc.get_str(doc, td, "text") {
+                .Some(t) => t,
+                .None => { return }
+            }
+            if Slice.len(uri) == 0usize {
                 return
             }
-            let uri = mcp.json_str(parsed.doc, u_node)
-            let text = mcp.json_str(parsed.doc, t_node)
             match decode_file_uri(uri) {
                 .Some(tpath) => {
                     session_set_overlay(inout s, uri, String.as_str(tpath), text)
@@ -4774,24 +4802,32 @@ fn handle_lsp_message(inout s: LspSession, payload: Str, inout out_msgs: Vec[Str
                 .None => {}
             }
         } else if method == "textDocument/didChange" {
-            match extract_text_doc_uri(parsed.doc, params) {
+            match extract_text_doc_uri(doc, params) {
                 .Some(uri) => {
                     let uri_s = String.as_str(uri)
                     match decode_file_uri(uri_s) {
                         .Some(tpath) => {
-                            let changes = mcp.json_find(parsed.doc, params, "contentChanges")
-                            if (changes == mcp.JSON_INVALID) or (mcp.json_kind(parsed.doc, changes) != mcp.JSON_ARRAY) { return }
-                            let clen = mcp.json_arr_len(parsed.doc, changes)
-                            if clen == 0usize { return }
+                            let changes = match jdoc.JsonDoc.object_get(doc, params, "contentChanges") {
+                                .Some(c) => c,
+                                .None => { return }
+                            }
+                            if jdoc.JsonDoc.node_kind(doc, changes) != jdoc.JsonKind.Array { return }
+                            if jdoc.JsonDoc.array_len(doc, changes) == 0usize { return }
                             var updated = false
-                            for ci in 0usize..clen {
-                                let ch = mcp.json_arr_at(parsed.doc, changes, ci)
-                                if mcp.json_kind(parsed.doc, ch) != mcp.JSON_OBJECT { continue }
-                                let tv = mcp.json_find(parsed.doc, ch, "text")
-                                if (tv != mcp.JSON_INVALID) and (mcp.json_kind(parsed.doc, tv) == mcp.JSON_STRING) {
-                                    session_set_overlay(inout s, uri_s, String.as_str(tpath), mcp.json_str(parsed.doc, tv))
-                                    updated = true
+                            var cur = jdoc.JsonDoc.array_head(doc, changes)
+                            loop {
+                                if cur == jdoc.JSON_NONE {
+                                    break
                                 }
+                                let ch = jdoc.JsonDoc.array_item_val(doc, cur)
+                                match jdoc.JsonDoc.get_str(doc, ch, "text") {
+                                    .Some(tv) => {
+                                        session_set_overlay(inout s, uri_s, String.as_str(tpath), tv)
+                                        updated = true
+                                    }
+                                    .None => {}
+                                }
+                                cur = jdoc.JsonDoc.array_item_next(doc, cur)
                             }
                             if updated {
                                 s.overlay_gen = s.overlay_gen + 1u64
@@ -4811,14 +4847,16 @@ fn handle_lsp_message(inout s: LspSession, payload: Str, inout out_msgs: Vec[Str
                 .None => {}
             }
         } else if method == "textDocument/didSave" {
-            match extract_text_doc_uri(parsed.doc, params) {
+            match extract_text_doc_uri(doc, params) {
                 .Some(uri) => {
                     let uri_s = String.as_str(uri)
                     match decode_file_uri(uri_s) {
                         .Some(tpath) => {
-                            let tv = mcp.json_find(parsed.doc, params, "text")
-                            if (tv != mcp.JSON_INVALID) and (mcp.json_kind(parsed.doc, tv) == mcp.JSON_STRING) {
-                                session_set_overlay(inout s, uri_s, String.as_str(tpath), mcp.json_str(parsed.doc, tv))
+                            match jdoc.JsonDoc.get_str(doc, params, "text") {
+                                .Some(tv) => {
+                                    session_set_overlay(inout s, uri_s, String.as_str(tpath), tv)
+                                }
+                                .None => {}
                             }
                             s.overlay_gen = s.overlay_gen + 1u64
                             let did = get_or_analyze_doc_id(inout s, uri_s, String.as_str(tpath), true)
@@ -4831,7 +4869,7 @@ fn handle_lsp_message(inout s: LspSession, payload: Str, inout out_msgs: Vec[Str
                 .None => {}
             }
         } else if method == "textDocument/didClose" {
-            match extract_text_doc_uri(parsed.doc, params) {
+            match extract_text_doc_uri(doc, params) {
                 .Some(uri) => {
                     let uri_s = String.as_str(uri)
                     match decode_file_uri(uri_s) {
@@ -4852,54 +4890,54 @@ fn handle_lsp_message(inout s: LspSession, payload: Str, inout out_msgs: Vec[Str
 
     if method == "initialize" {
         if s.initialized {
-            Vec.push(inout out_msgs, mcp.make_jsonrpc_error(parsed.doc, id_node, -32600, "Invalid Request: server is already initialized"))
+            Vec.push(inout out_msgs, mcp.make_jsonrpc_error(doc, id_node, -32600, "Invalid Request: server is already initialized"))
             return
         }
         s.initialized = true
         var res = String.from_str("{\"capabilities\":{\"textDocumentSync\":{\"openClose\":true,\"change\":1,\"save\":{\"includeText\":true}},\"hoverProvider\":true,\"definitionProvider\":true,\"documentSymbolProvider\":true,\"completionProvider\":{\"triggerCharacters\":[\".\",\"/\"]},\"documentFormattingProvider\":true},\"serverInfo\":{\"name\":\"stria-lsp\",\"version\":")
         diag.push_json_escaped(inout res, STRIA_VERSION)
         String.push_str(inout res, "}}")
-        Vec.push(inout out_msgs, mcp.make_jsonrpc_result(parsed.doc, id_node, String.as_str(res)))
+        Vec.push(inout out_msgs, mcp.make_jsonrpc_result(doc, id_node, String.as_str(res)))
         return
     }
 
     if method == "shutdown" {
         s.shutdown_requested = true
-        Vec.push(inout out_msgs, mcp.make_jsonrpc_result(parsed.doc, id_node, "null"))
+        Vec.push(inout out_msgs, mcp.make_jsonrpc_result(doc, id_node, "null"))
         return
     }
 
-    if (params == mcp.JSON_INVALID) or (mcp.json_kind(parsed.doc, params) != mcp.JSON_OBJECT) {
+    if (params == jdoc.JSON_NONE) or (jdoc.JsonDoc.node_kind(doc, params) != jdoc.JsonKind.Object) {
         if (method == "textDocument/hover") or (method == "textDocument/definition") or
             (method == "textDocument/documentSymbol") or (method == "textDocument/completion") or
             (method == "textDocument/formatting") {
-            Vec.push(inout out_msgs, mcp.make_jsonrpc_error(parsed.doc, id_node, -32602, "Invalid params: expected 'params' object"))
+            Vec.push(inout out_msgs, mcp.make_jsonrpc_error(doc, id_node, -32602, "Invalid params: expected 'params' object"))
             return
         }
         let nf = String.fmt("Method not found: {}", method)
-        Vec.push(inout out_msgs, mcp.make_jsonrpc_error(parsed.doc, id_node, -32601, String.as_str(nf)))
+        Vec.push(inout out_msgs, mcp.make_jsonrpc_error(doc, id_node, -32601, String.as_str(nf)))
         return
     }
 
     if method == "textDocument/hover" {
-        let uri = match extract_text_doc_uri(parsed.doc, params) {
+        let uri = match extract_text_doc_uri(doc, params) {
             .Some(u) => move u,
             .None => {
-                Vec.push(inout out_msgs, mcp.make_jsonrpc_error(parsed.doc, id_node, -32602, "Invalid params: expected textDocument.uri and position"))
+                Vec.push(inout out_msgs, mcp.make_jsonrpc_error(doc, id_node, -32602, "Invalid params: expected textDocument.uri and position"))
                 return
             }
         }
-        let pos = match extract_position(parsed.doc, params) {
+        let pos = match extract_position(doc, params) {
             .Some(p) => p,
             .None => {
-                Vec.push(inout out_msgs, mcp.make_jsonrpc_error(parsed.doc, id_node, -32602, "Invalid params: expected textDocument.uri and position"))
+                Vec.push(inout out_msgs, mcp.make_jsonrpc_error(doc, id_node, -32602, "Invalid params: expected textDocument.uri and position"))
                 return
             }
         }
         let tpath = match decode_file_uri(String.as_str(uri)) {
             .Some(p) => move p,
             .None => {
-                Vec.push(inout out_msgs, mcp.make_jsonrpc_error(parsed.doc, id_node, -32602, "Invalid params: invalid file URI"))
+                Vec.push(inout out_msgs, mcp.make_jsonrpc_error(doc, id_node, -32602, "Invalid params: invalid file URI"))
                 return
             }
         }
@@ -4907,7 +4945,7 @@ fn handle_lsp_message(inout s: LspSession, payload: Str, inout out_msgs: Vec[Str
         let sym = resolve_at_position(s.docs[did], pos.line, pos.character)
         if !sym.has_hover {
             session_release_if_unreferenced(inout s, did)
-            Vec.push(inout out_msgs, mcp.make_jsonrpc_result(parsed.doc, id_node, "null"))
+            Vec.push(inout out_msgs, mcp.make_jsonrpc_result(doc, id_node, "null"))
             return
         }
         var res = String.from_str("{\"contents\":{\"kind\":\"markdown\",\"value\":")
@@ -4919,29 +4957,29 @@ fn handle_lsp_message(inout s: LspSession, payload: Str, inout out_msgs: Vec[Str
         }
         String.push_str(inout res, "}")
         session_release_if_unreferenced(inout s, did)
-        Vec.push(inout out_msgs, mcp.make_jsonrpc_result(parsed.doc, id_node, String.as_str(res)))
+        Vec.push(inout out_msgs, mcp.make_jsonrpc_result(doc, id_node, String.as_str(res)))
         return
     }
 
     if method == "textDocument/definition" {
-        let uri = match extract_text_doc_uri(parsed.doc, params) {
+        let uri = match extract_text_doc_uri(doc, params) {
             .Some(u) => move u,
             .None => {
-                Vec.push(inout out_msgs, mcp.make_jsonrpc_error(parsed.doc, id_node, -32602, "Invalid params: expected textDocument.uri and position"))
+                Vec.push(inout out_msgs, mcp.make_jsonrpc_error(doc, id_node, -32602, "Invalid params: expected textDocument.uri and position"))
                 return
             }
         }
-        let pos = match extract_position(parsed.doc, params) {
+        let pos = match extract_position(doc, params) {
             .Some(p) => p,
             .None => {
-                Vec.push(inout out_msgs, mcp.make_jsonrpc_error(parsed.doc, id_node, -32602, "Invalid params: expected textDocument.uri and position"))
+                Vec.push(inout out_msgs, mcp.make_jsonrpc_error(doc, id_node, -32602, "Invalid params: expected textDocument.uri and position"))
                 return
             }
         }
         let tpath = match decode_file_uri(String.as_str(uri)) {
             .Some(p) => move p,
             .None => {
-                Vec.push(inout out_msgs, mcp.make_jsonrpc_error(parsed.doc, id_node, -32602, "Invalid params: invalid file URI"))
+                Vec.push(inout out_msgs, mcp.make_jsonrpc_error(doc, id_node, -32602, "Invalid params: invalid file URI"))
                 return
             }
         }
@@ -4949,7 +4987,7 @@ fn handle_lsp_message(inout s: LspSession, payload: Str, inout out_msgs: Vec[Str
         let sym = resolve_at_position(s.docs[did], pos.line, pos.character)
         if (!sym.has_def) or (!source.valid_file(s.docs[did].sm, sym.def_span.file_id)) {
             session_release_if_unreferenced(inout s, did)
-            Vec.push(inout out_msgs, mcp.make_jsonrpc_result(parsed.doc, id_node, "null"))
+            Vec.push(inout out_msgs, mcp.make_jsonrpc_result(doc, id_node, "null"))
             return
         }
         let def_uri = encode_file_uri(source.file_path(s.docs[did].sm, sym.def_span.file_id))
@@ -4960,22 +4998,22 @@ fn handle_lsp_message(inout s: LspSession, payload: Str, inout out_msgs: Vec[Str
         append_range_json(inout res, def_range)
         String.push_str(inout res, "}")
         session_release_if_unreferenced(inout s, did)
-        Vec.push(inout out_msgs, mcp.make_jsonrpc_result(parsed.doc, id_node, String.as_str(res)))
+        Vec.push(inout out_msgs, mcp.make_jsonrpc_result(doc, id_node, String.as_str(res)))
         return
     }
 
     if method == "textDocument/documentSymbol" {
-        let uri = match extract_text_doc_uri(parsed.doc, params) {
+        let uri = match extract_text_doc_uri(doc, params) {
             .Some(u) => move u,
             .None => {
-                Vec.push(inout out_msgs, mcp.make_jsonrpc_error(parsed.doc, id_node, -32602, "Invalid params: expected textDocument.uri"))
+                Vec.push(inout out_msgs, mcp.make_jsonrpc_error(doc, id_node, -32602, "Invalid params: expected textDocument.uri"))
                 return
             }
         }
         let tpath = match decode_file_uri(String.as_str(uri)) {
             .Some(p) => move p,
             .None => {
-                Vec.push(inout out_msgs, mcp.make_jsonrpc_error(parsed.doc, id_node, -32602, "Invalid params: invalid file URI"))
+                Vec.push(inout out_msgs, mcp.make_jsonrpc_error(doc, id_node, -32602, "Invalid params: invalid file URI"))
                 return
             }
         }
@@ -4993,64 +5031,64 @@ fn handle_lsp_message(inout s: LspSession, payload: Str, inout out_msgs: Vec[Str
         let cidx = find_str_idx(s.cache_uris, uri_s)
         if (cidx != INVALID_IDX) and (s.cache_hashes[cidx] == hash) and (s.cache_gens[cidx] == s.overlay_gen) {
             let body = render_document_symbols_json(s.docs[s.cache_doc_ids[cidx]])
-            Vec.push(inout out_msgs, mcp.make_jsonrpc_result(parsed.doc, id_node, String.as_str(body)))
+            Vec.push(inout out_msgs, mcp.make_jsonrpc_result(doc, id_node, String.as_str(body)))
             return
         }
         if has_text and session_is_slow_or_large(s, uri_s, String.as_str(cur_text)) {
             let quick = parse_single_file_quick(s, uri_s, String.as_str(tpath))
             if quick.target_file_root != ast.INVALID_NODE {
                 let body = render_document_symbols_json(quick)
-                Vec.push(inout out_msgs, mcp.make_jsonrpc_result(parsed.doc, id_node, String.as_str(body)))
+                Vec.push(inout out_msgs, mcp.make_jsonrpc_result(doc, id_node, String.as_str(body)))
                 return
             }
             let lgi = find_str_idx(s.last_good_uris, uri_s)
             if lgi != INVALID_IDX {
                 let body = render_document_symbols_json(s.docs[s.last_good_doc_ids[lgi]])
-                Vec.push(inout out_msgs, mcp.make_jsonrpc_result(parsed.doc, id_node, String.as_str(body)))
+                Vec.push(inout out_msgs, mcp.make_jsonrpc_result(doc, id_node, String.as_str(body)))
                 return
             }
-            Vec.push(inout out_msgs, mcp.make_jsonrpc_result(parsed.doc, id_node, "[]"))
+            Vec.push(inout out_msgs, mcp.make_jsonrpc_result(doc, id_node, "[]"))
             return
         }
         let did = get_or_analyze_doc_id(inout s, uri_s, String.as_str(tpath), false)
         let body = render_document_symbols_json(s.docs[did])
         session_release_if_unreferenced(inout s, did)
-        Vec.push(inout out_msgs, mcp.make_jsonrpc_result(parsed.doc, id_node, String.as_str(body)))
+        Vec.push(inout out_msgs, mcp.make_jsonrpc_result(doc, id_node, String.as_str(body)))
         return
     }
 
     if method == "textDocument/completion" {
-        let resp = handle_completion(inout s, parsed.doc, id_node, params)
+        let resp = handle_completion(inout s, doc, id_node, params)
         Vec.push(inout out_msgs, move resp)
         return
     }
 
     if method == "textDocument/formatting" {
-        let uri = match extract_text_doc_uri(parsed.doc, params) {
+        let uri = match extract_text_doc_uri(doc, params) {
             .Some(u) => move u,
             .None => {
-                Vec.push(inout out_msgs, mcp.make_jsonrpc_error(parsed.doc, id_node, -32602, "Invalid params: expected textDocument.uri"))
+                Vec.push(inout out_msgs, mcp.make_jsonrpc_error(doc, id_node, -32602, "Invalid params: expected textDocument.uri"))
                 return
             }
         }
         match decode_file_uri(String.as_str(uri)) {
             .Some(_) => {}
             .None => {
-                Vec.push(inout out_msgs, mcp.make_jsonrpc_error(parsed.doc, id_node, -32602, "Invalid params: invalid file URI"))
+                Vec.push(inout out_msgs, mcp.make_jsonrpc_error(doc, id_node, -32602, "Invalid params: invalid file URI"))
                 return
             }
         }
         let orig = match session_load_text(s, String.as_str(uri)) {
             .Some(t) => move t,
             .None => {
-                Vec.push(inout out_msgs, mcp.make_jsonrpc_result(parsed.doc, id_node, "[]"))
+                Vec.push(inout out_msgs, mcp.make_jsonrpc_result(doc, id_node, "[]"))
                 return
             }
         }
         let orig_s = String.as_str(orig)
         let fr = fmt.format_stria_source(orig_s)
         if (!fr.ok) or (String.as_str(fr.formatted) == orig_s) {
-            Vec.push(inout out_msgs, mcp.make_jsonrpc_result(parsed.doc, id_node, "[]"))
+            Vec.push(inout out_msgs, mcp.make_jsonrpc_result(doc, id_node, "[]"))
             return
         }
         let full_range = LspRange.{ start: LspPos.{ line: 0u32, character: 0u32 }, end: end_of_text_pos(orig_s) }
@@ -5060,12 +5098,12 @@ fn handle_lsp_message(inout s: LspSession, payload: Str, inout out_msgs: Vec[Str
         String.push_str(inout res, ",\"newText\":")
         diag.push_json_escaped(inout res, String.as_str(fr.formatted))
         String.push_str(inout res, "}]")
-        Vec.push(inout out_msgs, mcp.make_jsonrpc_result(parsed.doc, id_node, String.as_str(res)))
+        Vec.push(inout out_msgs, mcp.make_jsonrpc_result(doc, id_node, String.as_str(res)))
         return
     }
 
     let nf = String.fmt("Method not found: {}", method)
-    Vec.push(inout out_msgs, mcp.make_jsonrpc_error(parsed.doc, id_node, -32601, String.as_str(nf)))
+    Vec.push(inout out_msgs, mcp.make_jsonrpc_error(doc, id_node, -32601, String.as_str(nf)))
 }
 
 fn emit_lsp_frame(payload: Str) needs Alloc {
