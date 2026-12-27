@@ -1266,6 +1266,7 @@ private:
             SimdVec,
             Array,
             Tuple,
+            ErrorUnion,
             ViewSlice,
             FnType,
         };
@@ -1763,7 +1764,7 @@ private:
                                           "error type '" + m_out.types.format(et, m_strings)
                                               + "' must satisfy 'Affine' (non-view, non-linear)");
                         } else {
-                            failsOut.push_back(et);
+                            appendFlattenedErrorType(et, failsOut);
                         }
                     }
                 }
@@ -2420,14 +2421,35 @@ private:
             for (NodeId decl : m_modules[modId].topDecls) {
                 switch (m_ast.kinds[decl]) {
                 case NodeKind::TypeDecl:
-                    if (!hasGenParams(decl) && (m_ast.flags[decl] & kFlagDistinct) != 0) {
-                        const TypeId tid = m_out.nodeTypes[decl];
-                        if (m_out.types.kindOf(tid) == TypeKind::Distinct) {
-                            const TypeId und = m_out.types.distinctInfo(tid).underlying;
-                            if (und != kErrorType && containsNonEscapingView(und)) {
-                                m_diags.error("E_SEMA_VIEW_ESCAPE", m_ast.spans[decl],
-                                              "distinct type cannot wrap non-escaping closure or CStr type '"
-                                                  + m_out.types.format(und, m_strings) + "'");
+                    if (!hasGenParams(decl)) {
+                        if ((m_ast.flags[decl] & kFlagDistinct) != 0) {
+                            const TypeId tid = m_out.nodeTypes[decl];
+                            if (m_out.types.kindOf(tid) == TypeKind::Distinct) {
+                                const TypeId und = m_out.types.distinctInfo(tid).underlying;
+                                if (und != kErrorType && containsNonEscapingView(und)) {
+                                    m_diags.error("E_SEMA_VIEW_ESCAPE", m_ast.spans[decl],
+                                                  "distinct type cannot wrap non-escaping closure or CStr type '"
+                                                      + m_out.types.format(und, m_strings) + "'");
+                                } else if (und != kErrorType && m_out.types.kindOf(und) == TypeKind::ErrorUnion) {
+                                    m_diags.error("E_SEMA_INVALID_DISTINCT", m_ast.spans[decl],
+                                                  "'distinct' type cannot wrap an error union '"
+                                                      + m_out.types.format(und, m_strings) + "'");
+                                }
+                            }
+                        } else if (m_ast.c[decl] != kInvalidNode
+                                   && m_ast.kinds[m_ast.c[decl]] == NodeKind::TypeErrorUnion) {
+                            const TypeId tid = m_out.nodeTypes[decl];
+                            if (tid != kErrorType) {
+                                m_out.types.invalidatePropertyCache();
+                                if (containsNonEscapingView(tid)) {
+                                    m_diags.error("E_SEMA_VIEW_ESCAPE", m_ast.spans[decl],
+                                                  "error type '" + m_out.types.format(tid, m_strings)
+                                                      + "' cannot contain a non-escaping closure or CStr view");
+                                } else if (!m_out.types.isAffine(tid)) {
+                                    m_diags.error("E_SEMA_INVALID_ERROR_TYPE", m_ast.spans[decl],
+                                                  "error type '" + m_out.types.format(tid, m_strings)
+                                                      + "' must satisfy 'Affine' (non-view, non-linear)");
+                                }
                             }
                         }
                     }
@@ -5367,7 +5389,7 @@ private:
         case TypeKind::ErrorUnion: {
             const auto& eu = m_out.types.errorUnionInfo(tid);
             p.kind = TypePattern::Kind::GenericApp;
-            p.ctorKind = TypePattern::CtorKind::Tuple;
+            p.ctorKind = TypePattern::CtorKind::ErrorUnion;
             for (TypeId v : eu.variants) {
                 p.args.push_back(typeToPattern(v));
             }
@@ -5704,6 +5726,22 @@ private:
             }
             return finish(out);
         }
+        case NodeKind::TypeErrorUnion: {
+            const uint32_t s = m_ast.a[node];
+            const uint32_t c = m_ast.b[node];
+            std::vector<TypePattern> flatArgs;
+            for (uint32_t i = 0; i < c; ++i) {
+                appendErrorUnionPatternArg(
+                    flatArgs, buildTypePattern(listItem(s, i), modId, genParams, selfPat, reportErrors, depth + 1));
+            }
+            if (flatArgs.size() == 1) {
+                return finish(std::move(flatArgs[0]));
+            }
+            out.kind = TypePattern::Kind::GenericApp;
+            out.ctorKind = TypePattern::CtorKind::ErrorUnion;
+            out.args = std::move(flatArgs);
+            return finish(out);
+        }
         case NodeKind::TypeFn: {
             const uint32_t f = m_ast.flags[node];
             ClosureKind ck = ClosureKind::Fn;
@@ -5746,7 +5784,8 @@ private:
                     }
                 } else if (m_ast.kinds[item] == NodeKind::FailsItem) {
                     if ((m_ast.flags[item] & kFlagRest) == 0) {
-                        failPats.push_back(
+                        appendErrorUnionPatternArg(
+                            failPats,
                             buildTypePattern(m_ast.a[item], modId, genParams, selfPat, reportErrors, depth + 1));
                     }
                 }
@@ -5763,7 +5802,7 @@ private:
             } else {
                 TypePattern eu;
                 eu.kind = TypePattern::Kind::GenericApp;
-                eu.ctorKind = TypePattern::CtorKind::Tuple;
+                eu.ctorKind = TypePattern::CtorKind::ErrorUnion;
                 eu.args = std::move(failPats);
                 out.args.push_back(std::move(eu));
             }
@@ -5828,6 +5867,33 @@ private:
                 || a.args.size() != b.args.size()) {
                 return false;
             }
+            if (a.ctorKind == TypePattern::CtorKind::ErrorUnion) {
+                for (size_t i = 0; i < a.args.size(); ++i) {
+                    bool found = false;
+                    for (size_t j = 0; j < b.args.size(); ++j) {
+                        if (patternsEqual(a.args[i], b.args[j])) {
+                            found = true;
+                            break;
+                        }
+                    }
+                    if (!found) {
+                        return false;
+                    }
+                }
+                for (size_t j = 0; j < b.args.size(); ++j) {
+                    bool found = false;
+                    for (size_t i = 0; i < a.args.size(); ++i) {
+                        if (patternsEqual(a.args[i], b.args[j])) {
+                            found = true;
+                            break;
+                        }
+                    }
+                    if (!found) {
+                        return false;
+                    }
+                }
+                return true;
+            }
             for (size_t i = 0; i < a.args.size(); ++i) {
                 if (!patternsEqual(a.args[i], b.args[i])) {
                     return false;
@@ -5838,6 +5904,22 @@ private:
             return true;
         }
         return false;
+    }
+
+    static void appendErrorUnionPatternArg(std::vector<TypePattern>& dst, TypePattern sub)
+    {
+        if (sub.kind == TypePattern::Kind::GenericApp && sub.ctorKind == TypePattern::CtorKind::ErrorUnion) {
+            for (auto& nested : sub.args) {
+                appendErrorUnionPatternArg(dst, std::move(nested));
+            }
+            return;
+        }
+        for (const auto& existing : dst) {
+            if (patternsEqual(existing, sub)) {
+                return;
+            }
+        }
+        dst.push_back(std::move(sub));
     }
 
     static bool patternsUnify(const TypePattern& lhs, const TypePattern& rhs)
@@ -6069,6 +6151,39 @@ private:
             }
             return true;
         }
+        case TypePattern::CtorKind::ErrorUnion: {
+            if (tk != TypeKind::ErrorUnion) {
+                return false;
+            }
+            const auto& variants = m_out.types.errorUnionInfo(concreteTy).variants;
+            if (variants.size() != pat.args.size()) {
+                return false;
+            }
+            std::vector<uint8_t> used(variants.size(), 0U);
+            auto matchSet = [&](auto&& self, size_t pi) -> bool {
+                if (pi == pat.args.size()) {
+                    return true;
+                }
+                for (size_t vi = 0; vi < variants.size(); ++vi) {
+                    if (used[vi] != 0U) {
+                        continue;
+                    }
+                    auto savedTypes = boundTypes;
+                    auto savedConsts = boundConsts;
+                    if (matchPatternToConcreteImpl(pat.args[pi], variants[vi], boundTypes, boundConsts)) {
+                        used[vi] = 1U;
+                        if (self(self, pi + 1)) {
+                            return true;
+                        }
+                        used[vi] = 0U;
+                    }
+                    boundTypes = std::move(savedTypes);
+                    boundConsts = std::move(savedConsts);
+                }
+                return false;
+            };
+            return matchSet(matchSet, 0);
+        }
         case TypePattern::CtorKind::ViewSlice:
             if (tk == TypeKind::Str && !pat.flagBit && pat.args.size() == 1) {
                 return matchPatternToConcreteImpl(pat.args[0], kU8Type, boundTypes, boundConsts);
@@ -6108,19 +6223,6 @@ private:
             }
             if (errPat.kind == TypePattern::Kind::None) {
                 return false;
-            }
-            if (m_out.types.kindOf(fti.errorType) == TypeKind::ErrorUnion
-                && errPat.kind == TypePattern::Kind::GenericApp && errPat.ctorKind == TypePattern::CtorKind::Tuple) {
-                const auto& variants = m_out.types.errorUnionInfo(fti.errorType).variants;
-                if (variants.size() != errPat.args.size()) {
-                    return false;
-                }
-                for (size_t i = 0; i < variants.size(); ++i) {
-                    if (!matchPatternToConcreteImpl(errPat.args[i], variants[i], boundTypes, boundConsts)) {
-                        return false;
-                    }
-                }
-                return true;
             }
             return matchPatternToConcreteImpl(errPat, fti.errorType, boundTypes, boundConsts);
         }
@@ -6692,34 +6794,41 @@ private:
                                           "'needs' clause of method '" + tm.nameStr + "' in impl of trait '"
                                               + trait.nameStr + "' does not match the trait signature");
                         }
+                        auto pushFailPat = [&](auto&& self, std::vector<TypePattern>& dst, TypePattern p) -> void {
+                            if (p.kind == TypePattern::Kind::Concrete
+                                && m_out.types.kindOf(p.concreteType) == TypeKind::ErrorUnion) {
+                                for (TypeId v : m_out.types.errorUnionInfo(p.concreteType).variants) {
+                                    TypePattern vp;
+                                    vp.kind = TypePattern::Kind::Concrete;
+                                    vp.concreteType = v;
+                                    self(self, dst, std::move(vp));
+                                }
+                                return;
+                            }
+                            if (p.kind == TypePattern::Kind::GenericApp
+                                && p.ctorKind == TypePattern::CtorKind::ErrorUnion) {
+                                for (auto& sub : p.args) {
+                                    self(self, dst, std::move(sub));
+                                }
+                                return;
+                            }
+                            for (const auto& existing : dst) {
+                                if (patternsEqual(existing, p)) {
+                                    return;
+                                }
+                            }
+                            dst.push_back(std::move(p));
+                        };
                         std::vector<TypePattern> expFails;
                         for (NodeId efNode : tm.failTypeNodes) {
                             TypePattern p = buildTypePattern(efNode, trait.moduleId, {}, &entry.targetPattern, false);
-                            bool dup = false;
-                            for (const auto& existing : expFails) {
-                                if (patternsEqual(existing, p)) {
-                                    dup = true;
-                                    break;
-                                }
-                            }
-                            if (!dup) {
-                                expFails.push_back(std::move(p));
-                            }
+                            pushFailPat(pushFailPat, expFails, std::move(p));
                         }
                         std::vector<TypePattern> gotFails;
                         for (NodeId gfNode : implFailNodes) {
                             TypePattern p = buildTypePattern(gfNode, modId, entry.implTmpl.params, &entry.targetPattern,
                                                              /*reportErrors=*/entry.isGeneric);
-                            bool dup = false;
-                            for (const auto& existing : gotFails) {
-                                if (patternsEqual(existing, p)) {
-                                    dup = true;
-                                    break;
-                                }
-                            }
-                            if (!dup) {
-                                gotFails.push_back(std::move(p));
-                            }
+                            pushFailPat(pushFailPat, gotFails, std::move(p));
                         }
                         bool failsMatch = (expFails.size() == gotFails.size());
                         if (failsMatch) {
@@ -7377,6 +7486,10 @@ private:
                     m_diags.error("E_SEMA_VIEW_ESCAPE", useSpan,
                                   "distinct type cannot wrap non-escaping closure or CStr type '"
                                       + m_out.types.format(und, m_strings) + "'");
+                } else if (und != kErrorType && m_out.types.kindOf(und) == TypeKind::ErrorUnion) {
+                    m_diags.error("E_SEMA_INVALID_DISTINCT", useSpan,
+                                  "'distinct' type cannot wrap an error union '" + m_out.types.format(und, m_strings)
+                                      + "'");
                 }
                 m_out.types.distinctInfo(result).underlying = und;
                 m_out.types.invalidatePropertyCache();
@@ -7631,6 +7744,43 @@ private:
                 }
             }
             break;
+        case NodeKind::TypeErrorUnion:
+            if (m_out.types.kindOf(actualTy) == TypeKind::ErrorUnion) {
+                const auto& variants = m_out.types.errorUnionInfo(actualTy).variants;
+                const uint32_t pc = m_ast.b[patNode];
+                std::vector<uint8_t> usedVar(variants.size(), 0U);
+                std::vector<NodeId> paramPats;
+                for (uint32_t i = 0; i < pc; ++i) {
+                    const NodeId sub = listItem(m_ast.a[patNode], i);
+                    if (sub == kInvalidNode) {
+                        continue;
+                    }
+                    if (typeNodeMentionsUnresolvedParam(sub, tmpl, inferredTypes, inferredConsts)) {
+                        paramPats.push_back(sub);
+                        continue;
+                    }
+                    if (m_ast.kinds[sub] == NodeKind::TypePath && m_ast.b[sub] == 0) {
+                        const std::string_view sname = m_strings.view(m_ast.names[sub]);
+                        for (size_t vi = 0; vi < variants.size(); ++vi) {
+                            if (usedVar[vi] == 0U && m_out.types.format(variants[vi], m_strings) == sname) {
+                                usedVar[vi] = 1U;
+                                break;
+                            }
+                        }
+                    }
+                }
+                size_t nextUnused = 0;
+                for (NodeId sub : paramPats) {
+                    while (nextUnused < variants.size() && usedVar[nextUnused] != 0U) {
+                        ++nextUnused;
+                    }
+                    if (nextUnused < variants.size()) {
+                        unifyPatternType(sub, variants[nextUnused], tmpl, inferredTypes, inferredConsts);
+                        usedVar[nextUnused] = 1U;
+                    }
+                }
+            }
+            break;
         case NodeKind::TypeArray:
             if (m_out.types.kindOf(actualTy) == TypeKind::Array) {
                 const auto& ai = m_out.types.arrayInfo(actualTy);
@@ -7831,6 +7981,14 @@ private:
             case TypeKind::Tuple:
                 for (TypeId elem : m_out.types.tupleInfo(tid).elems) {
                     if (self(self, elem, originSpan)) {
+                        color[tid] = 2;
+                        return true;
+                    }
+                }
+                break;
+            case TypeKind::ErrorUnion:
+                for (TypeId v : m_out.types.errorUnionInfo(tid).variants) {
+                    if (self(self, v, originSpan)) {
                         color[tid] = 2;
                         return true;
                     }
@@ -9756,6 +9914,42 @@ private:
                 elems.push_back(et);
             }
             const TypeId tid = m_out.types.internTuple(elems);
+            setNode(node, tid);
+            return tid;
+        }
+        case NodeKind::TypeErrorUnion: {
+            const uint32_t s = m_ast.a[node];
+            const uint32_t c = m_ast.b[node];
+            std::vector<TypeId> variants;
+            variants.reserve(c);
+            bool hadError = false;
+            for (uint32_t i = 0; i < c; ++i) {
+                const NodeId item = listItem(s, i);
+                const TypeId et = resolveType(item);
+                if (et == kErrorType) {
+                    hadError = true;
+                    continue;
+                }
+                if (containsNonEscapingView(et)) {
+                    m_diags.error("E_SEMA_VIEW_ESCAPE", m_ast.spans[item],
+                                  "error type '" + m_out.types.format(et, m_strings)
+                                      + "' cannot contain a non-escaping closure or CStr view");
+                    hadError = true;
+                } else if (!m_out.types.isAffine(et)) {
+                    m_diags.error("E_SEMA_INVALID_ERROR_TYPE", m_ast.spans[item],
+                                  "error type '" + m_out.types.format(et, m_strings)
+                                      + "' must satisfy 'Affine' (non-view, non-linear)");
+                    hadError = true;
+                } else {
+                    appendFlattenedErrorType(et, variants);
+                }
+            }
+            if (hadError || variants.empty()) {
+                return kErrorType;
+            }
+            std::sort(variants.begin(), variants.end());
+            variants.erase(std::unique(variants.begin(), variants.end()), variants.end());
+            const TypeId tid = (variants.size() == 1) ? variants[0] : m_out.types.internErrorUnion(std::move(variants));
             setNode(node, tid);
             return tid;
         }
@@ -12083,9 +12277,11 @@ private:
                     }
                 }
             } else if (m_curFailTypes.empty()) {
+                const std::string hint = (et != kErrorType && et != kNeverType)
+                    ? ("add `fails " + m_out.types.format(et, m_strings) + "` to the function signature")
+                    : std::string("add `fails <ErrorType>` to the function signature");
                 m_diags.error("E_SEMA_FAIL_IN_INFALLIBLE", m_ast.spans[id],
-                              "'fail' used in a function without a 'fails' clause",
-                              "add `fails <ErrorType>` to the function signature");
+                              "'fail' used in a function without a 'fails' clause", hint);
             } else if (et != kErrorType && et != kNeverType) {
                 auto isAllowedErr = [&](TypeId candidate) {
                     return std::find(m_curFailTypes.begin(), m_curFailTypes.end(), candidate) != m_curFailTypes.end();
@@ -13034,6 +13230,7 @@ private:
             return false;
         }
         case NodeKind::TypeTuple:
+        case NodeKind::TypeErrorUnion:
             for (uint32_t i = 0; i < m_ast.b[node]; ++i) {
                 if (typeNodeMentionsUnresolvedParam(listItem(m_ast.a[node], i), tmpl, inferredTypes, inferredConsts)) {
                     return true;

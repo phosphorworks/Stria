@@ -1630,6 +1630,279 @@ TEST(SelfHostToolingTest, LspIndexedReceiverAndStrTraitCompletions)
     EXPECT_EQ(findCompletionItem(msgs, 20, "fn"), nullptr);
 }
 
+TEST(SelfHostToolingTest, LspCodeActionsEndToEnd)
+{
+    const auto selfHost = StriaTest::ensureSelfHostNative();
+    ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
+    const StriaTest::ScopedSetEnv stdEnv("STRIA_STD_DIR", (std::filesystem::path(STRIA_SOURCE_DIR) / "std").string());
+
+    const auto root = StriaTest::makeUniqueTempDir("stria_sh_lsp_ca");
+    ASSERT_FALSE(root.empty());
+    const StriaTest::TempDirGuard guard(root);
+
+    ASSERT_TRUE(
+        StriaTest::writeTextFile(guard.path() / "stria.toml", "[package]\nname = \"shca\"\nversion = \"0.1.0\"\n"));
+    ASSERT_TRUE(StriaTest::writeTextFile(guard.path() / "src/hidden.stria",
+                                         "module hidden\n"
+                                         "pub enum HiddenErr { Boom }\n"
+                                         "pub cap HiddenCap { fn ping() }\n"));
+    ASSERT_TRUE(StriaTest::writeTextFile(guard.path() / "src/net.stria",
+                                         "module net\n"
+                                         "import hidden\n"
+                                         "pub enum NetErr { Down }\n"
+                                         "pub cap Socket { fn ping() }\n"
+                                         "pub fn call_net() -> i32 needs Socket fails NetErr {\n"
+                                         "    Socket.ping()\n"
+                                         "    fail NetErr.Down\n"
+                                         "}\n"
+                                         "pub fn call_hidden() -> i32 needs hidden.HiddenCap fails hidden.HiddenErr {\n"
+                                         "    hidden.HiddenCap.ping()\n"
+                                         "    fail hidden.HiddenErr.Boom\n"
+                                         "}\n"));
+    const auto mainPath = guard.path() / "src/main.stria";
+    const std::string uri = Stria::encodeFileUri(mainPath);
+
+    auto applyEdits = [&](const JsonValue& action, std::string& text) -> bool {
+        const JsonValue* changes = findPath(&action, {"edit", "changes"});
+        if (changes == nullptr || changes->kind != JsonValue::Kind::Object) {
+            return false;
+        }
+        const JsonValue* edits = changes->find(uri);
+        if (edits == nullptr || edits->kind != JsonValue::Kind::Array || edits->arrVal.empty()) {
+            return false;
+        }
+        for (auto it = edits->arrVal.rbegin(); it != edits->arrVal.rend(); ++it) {
+            const JsonValue* sl = findPath(&(*it), {"range", "start", "line"});
+            const JsonValue* sc = findPath(&(*it), {"range", "start", "character"});
+            const JsonValue* el = findPath(&(*it), {"range", "end", "line"});
+            const JsonValue* ec = findPath(&(*it), {"range", "end", "character"});
+            const JsonValue* nt = findPath(&(*it), {"newText"});
+            if (sl == nullptr || sc == nullptr || el == nullptr || ec == nullptr || nt == nullptr
+                || sl->kind != JsonValue::Kind::Int || sc->kind != JsonValue::Kind::Int
+                || el->kind != JsonValue::Kind::Int || ec->kind != JsonValue::Kind::Int || sl->intVal < 0
+                || sc->intVal < 0 || el->intVal < 0 || ec->intVal < 0 || nt->kind != JsonValue::Kind::String) {
+                return false;
+            }
+            auto posToOff = [&](uint32_t l0, uint32_t c0) -> size_t {
+                uint32_t ln = 0;
+                size_t i = 0;
+                while (i < text.size() && ln < l0) {
+                    if (text[i] == '\n') {
+                        ++ln;
+                    }
+                    ++i;
+                }
+                return std::min(i + static_cast<size_t>(c0), text.size());
+            };
+            const size_t sOff = posToOff(static_cast<uint32_t>(sl->intVal), static_cast<uint32_t>(sc->intVal));
+            const size_t eOff = posToOff(static_cast<uint32_t>(el->intVal), static_cast<uint32_t>(ec->intVal));
+            if (sOff > eOff || eOff > text.size()) {
+                return false;
+            }
+            text.replace(sOff, eOff - sOff, nt->strVal);
+        }
+        return true;
+    };
+
+    auto runCase = [&](const std::string& src, std::string_view needle, std::string_view expectedTitle,
+                       std::string_view expectedNewTextSubstr, std::string* outFixed = nullptr) {
+        ASSERT_TRUE(StriaTest::writeTextFile(mainPath, src));
+        const uint32_t line = findZeroBasedLine(src, needle);
+        ASSERT_NE(line, UINT32_MAX);
+
+        std::string wire1;
+        wire1 += frameRpc(R"({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}})");
+        wire1 += frameRpc(R"({"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":)"
+                          + jsonStr(uri) + R"(,"languageId":"stria","version":1,"text":)" + jsonStr(src) + R"(}}})");
+        wire1 +=
+            frameRpc(R"({"jsonrpc":"2.0","id":2,"method":"textDocument/codeAction","params":{"textDocument":{"uri":)"
+                     + jsonStr(uri) + R"(},"range":{"start":{"line":)" + std::to_string(line)
+                     + R"(,"character":0},"end":{"line":)" + std::to_string(line)
+                     + R"(,"character":80}},"context":{"diagnostics":[]}}})");
+        wire1 +=
+            frameRpc(R"({"jsonrpc":"2.0","id":3,"method":"textDocument/codeAction","params":{"textDocument":{"uri":)"
+                     + jsonStr(uri) + R"(},"range":{"start":{"line":)" + std::to_string(line)
+                     + R"(,"character":0},"end":{"line":)" + std::to_string(line)
+                     + R"(,"character":80}},"context":{"diagnostics":[],"only":["refactor"]}}})");
+        wire1 +=
+            frameRpc(R"({"jsonrpc":"2.0","id":4,"method":"textDocument/codeAction","params":{"textDocument":{"uri":)"
+                     + jsonStr(uri) + R"(},"range":{"start":{"line":)" + std::to_string(line)
+                     + R"(,"character":0},"end":{"line":)" + std::to_string(line)
+                     + R"(,"character":80}},"context":{"diagnostics":[],"only":["quickfix.organizeImports"]}}})");
+        wire1 += frameRpc(R"({"jsonrpc":"2.0","id":5,"method":"shutdown"})");
+        wire1 += frameRpc(R"({"jsonrpc":"2.0","method":"exit"})");
+
+        const ProcResult res1 = runCommandWithStdin({selfHost->native.string(), "lsp"}, wire1);
+        ASSERT_EQ(res1.exitCode, 0) << res1.stderrText;
+        std::vector<JsonValue> msgs1;
+        std::string decodeErr;
+        ASSERT_TRUE(decodeFramedMessages(res1.stdoutText, msgs1, decodeErr)) << decodeErr;
+
+        // Verify initialize advertises codeActionProvider.
+        const JsonValue* kinds =
+            findPath(findResponseById(msgs1, 1), {"result", "capabilities", "codeActionProvider", "codeActionKinds"});
+        ASSERT_NE(kinds, nullptr);
+        ASSERT_EQ(kinds->kind, JsonValue::Kind::Array);
+        ASSERT_FALSE(kinds->arrVal.empty());
+        EXPECT_EQ(kinds->arrVal[0].strVal, "quickfix");
+
+        // Verify `only: ["refactor"]` and narrower `only: ["quickfix.organizeImports"]` filter out quickfixes.
+        for (int64_t fid : {3, 4}) {
+            const JsonValue* filtered = findPath(findResponseById(msgs1, fid), {"result"});
+            ASSERT_NE(filtered, nullptr);
+            ASSERT_EQ(filtered->kind, JsonValue::Kind::Array);
+            EXPECT_TRUE(filtered->arrVal.empty()) << "filter req=" << fid;
+        }
+
+        const JsonValue* acts = findPath(findResponseById(msgs1, 2), {"result"});
+        ASSERT_NE(acts, nullptr);
+        ASSERT_EQ(acts->kind, JsonValue::Kind::Array);
+        ASSERT_FALSE(acts->arrVal.empty()) << "expected code action for: " << expectedTitle;
+        const JsonValue* chosen = nullptr;
+        for (const auto& act : acts->arrVal) {
+            const JsonValue* t = findPath(&act, {"title"});
+            if (t != nullptr && t->kind == JsonValue::Kind::String && t->strVal == expectedTitle) {
+                chosen = &act;
+                break;
+            }
+        }
+        ASSERT_NE(chosen, nullptr) << "no code action matching: " << expectedTitle;
+        const JsonValue* actKind = findPath(chosen, {"kind"});
+        ASSERT_NE(actKind, nullptr);
+        ASSERT_EQ(actKind->kind, JsonValue::Kind::String);
+        EXPECT_EQ(actKind->strVal, "quickfix");
+        const JsonValue* actPref = findPath(chosen, {"isPreferred"});
+        ASSERT_NE(actPref, nullptr);
+        ASSERT_EQ(actPref->kind, JsonValue::Kind::Bool);
+        EXPECT_TRUE(actPref->boolVal);
+
+        const JsonValue* changes = findPath(chosen, {"edit", "changes"});
+        ASSERT_NE(changes, nullptr);
+        const JsonValue* edits = changes->find(uri);
+        ASSERT_NE(edits, nullptr);
+        ASSERT_EQ(edits->kind, JsonValue::Kind::Array);
+        ASSERT_FALSE(edits->arrVal.empty());
+        const JsonValue* newTextVal = findPath(&edits->arrVal[0], {"newText"});
+        ASSERT_NE(newTextVal, nullptr);
+        ASSERT_EQ(newTextVal->kind, JsonValue::Kind::String);
+        EXPECT_NE(newTextVal->strVal.find(expectedNewTextSubstr), std::string::npos);
+
+        std::string fixed = src;
+        ASSERT_TRUE(applyEdits(*chosen, fixed));
+        if (outFixed != nullptr) {
+            *outFixed = fixed;
+        }
+
+        std::string wire2;
+        wire2 += frameRpc(R"({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}})");
+        wire2 += frameRpc(R"({"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":)"
+                          + jsonStr(uri) + R"(,"languageId":"stria","version":1,"text":)" + jsonStr(src) + R"(}}})");
+        wire2 += frameRpc(R"({"jsonrpc":"2.0","method":"textDocument/didChange","params":{"textDocument":{"uri":)"
+                          + jsonStr(uri) + R"(,"version":2},"contentChanges":[{"text":)" + jsonStr(fixed) + R"(}]}})");
+        wire2 += frameRpc(R"({"jsonrpc":"2.0","id":2,"method":"shutdown"})");
+        wire2 += frameRpc(R"({"jsonrpc":"2.0","method":"exit"})");
+
+        const ProcResult res2 = runCommandWithStdin({selfHost->native.string(), "lsp"}, wire2);
+        ASSERT_EQ(res2.exitCode, 0) << res2.stderrText;
+        std::vector<JsonValue> msgs2;
+        ASSERT_TRUE(decodeFramedMessages(res2.stdoutText, msgs2, decodeErr)) << decodeErr;
+        const JsonValue* lastDiags = nullptr;
+        for (const auto& m : msgs2) {
+            const JsonValue* meth = findPath(&m, {"method"});
+            if (meth != nullptr && meth->kind == JsonValue::Kind::String
+                && meth->strVal == "textDocument/publishDiagnostics") {
+                lastDiags = findPath(&m, {"params", "diagnostics"});
+            }
+        }
+        ASSERT_NE(lastDiags, nullptr);
+        EXPECT_TRUE(lastDiags->arrVal.empty()) << "fixed source still had diagnostics:\n" << fixed;
+    };
+
+    auto runNoActionCase = [&](const std::string& src, std::string_view needle) {
+        ASSERT_TRUE(StriaTest::writeTextFile(mainPath, src));
+        const uint32_t line = findZeroBasedLine(src, needle);
+        ASSERT_NE(line, UINT32_MAX);
+        std::string wire;
+        wire += frameRpc(R"({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}})");
+        wire += frameRpc(R"({"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":)"
+                         + jsonStr(uri) + R"(,"languageId":"stria","version":1,"text":)" + jsonStr(src) + R"(}}})");
+        wire +=
+            frameRpc(R"({"jsonrpc":"2.0","id":2,"method":"textDocument/codeAction","params":{"textDocument":{"uri":)"
+                     + jsonStr(uri) + R"(},"range":{"start":{"line":)" + std::to_string(line)
+                     + R"(,"character":0},"end":{"line":)" + std::to_string(line)
+                     + R"(,"character":80}},"context":{"diagnostics":[]}}})");
+        wire += frameRpc(R"({"jsonrpc":"2.0","id":3,"method":"shutdown"})");
+        wire += frameRpc(R"({"jsonrpc":"2.0","method":"exit"})");
+        const ProcResult res = runCommandWithStdin({selfHost->native.string(), "lsp"}, wire);
+        ASSERT_EQ(res.exitCode, 0) << res.stderrText;
+        std::vector<JsonValue> msgs;
+        std::string decodeErr;
+        ASSERT_TRUE(decodeFramedMessages(res.stdoutText, msgs, decodeErr)) << decodeErr;
+        const JsonValue* acts = findPath(findResponseById(msgs, 2), {"result"});
+        ASSERT_NE(acts, nullptr);
+        ASSERT_EQ(acts->kind, JsonValue::Kind::Array);
+        EXPECT_TRUE(acts->arrVal.empty()) << "expected no quick-fix for needle: " << needle;
+    };
+
+    // 1. Missing `needs` on function with no `needs` clause.
+    runCase("module main\nfn f() -> u64 {\n    Clock.now_ns()\n}\nfn main() {}\n", "Clock.now_ns()",
+            "Add `needs Clock` to function signature", " needs Clock");
+
+    // 2. Missing `needs` on function that already has `needs Alloc`.
+    runCase(
+        "module main\nfn f() -> u64 needs Alloc {\n    let _ = String.from_str(\"a\")\n    Clock.now_ns()\n}\nfn "
+        "main() {}\n",
+        "Clock.now_ns()", "Add `needs Clock` to function signature", ", Clock");
+
+    // 3. Missing `needs` on function with `fails IoErr` (inserts before `fails`).
+    runCase("module main\nenum IoErr { Bad }\nfn f() -> u64 fails IoErr {\n    Clock.now_ns()\n}\nfn main() {}\n",
+            "Clock.now_ns()", "Add `needs Clock` to function signature", " needs Clock");
+
+    // 4. Unhandled `?` on function with no `fails` clause.
+    runCase(
+        "module main\nenum IoErr { Bad }\nfn g() -> i32 fails IoErr { fail IoErr.Bad }\nfn f() -> i32 {\n    "
+        "g()?\n}\nfn main() {}\n",
+        "g()?", "Add `fails IoErr` to function signature", " fails IoErr");
+
+    // 5. Unhandled `?` on function with existing `fails IoErr` calling `fails AppErr` (error-set alias).
+    runCase(
+        "module main\nenum IoErr { Bad }\nenum ParseErr { Bad }\ntype AppErr = IoErr | ParseErr\nfn g() -> i32 fails "
+        "AppErr { fail ParseErr.Bad }\nfn f() -> i32 fails IoErr {\n    g()?\n}\nfn main() {}\n",
+        "g()?", "Add `fails ParseErr` to function signature", " | ParseErr");
+
+    // 6. `fail` in infallible function (`E_SEMA_FAIL_IN_INFALLIBLE`).
+    runCase("module main\nenum IoErr { Bad }\nfn f() {\n    fail IoErr.Bad\n}\nfn main() {}\n", "fail IoErr.Bad",
+            "Add `fails IoErr` to function signature", " fails IoErr");
+
+    // 7. Function with `requires` and `ensures` contracts (inserts before contracts).
+    std::string fixedContracts;
+    runCase(
+        "module main\nenum IoErr { Bad }\nfn g(x: i32) -> i32 fails IoErr { if x == 0 { fail IoErr.Bad } x }\nfn f(x: "
+        "i32) -> i32 needs Alloc requires(x > 0) ensures(true) {\n    let _ = String.from_str(\"ok\")\n    "
+        "g(x)?\n}\nfn main() {}\n",
+        "g(x)?", "Add `fails IoErr` to function signature", " fails IoErr", &fixedContracts);
+    EXPECT_NE(fixedContracts.find("needs Alloc fails IoErr requires(x > 0)"), std::string::npos) << fixedContracts;
+
+    // 8. Module-qualified missing capability and error (`net.Socket`, `net.NetErr`), even when shadowed locally.
+    runCase(
+        "module main\nimport net\ncap Socket { fn ping() }\nfn f() -> i32 fails net.NetErr {\n    net.call_net()?\n}\n"
+        "fn main() {}\n",
+        "net.call_net()?", "Add `needs net.Socket` to function signature", " needs net.Socket");
+    runCase("module main\nimport net\nfn f() -> i32 needs net.Socket {\n    net.call_net()?\n}\nfn main() {}\n",
+            "net.call_net()?", "Add `fails net.NetErr` to function signature", " fails net.NetErr");
+
+    // 9. Suppress outer-function quick-fixes for nested lambda errors, Scratch on main, unimported items, and
+    // non-Affine fail.
+    runNoActionCase(
+        "module main\nenum IoErr { Bad }\nfn run_cb(cb: fn() -> i32) -> i32 { cb() }\nfn outer() -> i32 {\n    "
+        "run_cb(|| { fail IoErr.Bad })\n}\nfn main() {}\n",
+        "fail IoErr.Bad");
+    runNoActionCase("module main\nfn main() {\n    let _ = TempStr.from_str(\"hi\")\n}\n", "TempStr.from_str");
+    runNoActionCase("module main\nimport net\nfn f() -> i32 {\n    net.call_hidden()?\n}\nfn main() {}\n",
+                    "net.call_hidden()?");
+    runNoActionCase("module main\nfn bad() {\n    fail \"msg\"\n}\nfn main() {}\n", "fail \"msg\"");
+}
+
 #endif
 
 } // namespace SelfHostToolingTestDetail

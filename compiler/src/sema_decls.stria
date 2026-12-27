@@ -108,6 +108,28 @@ pub fn instantiate_generic_type(
         }
     }
 
+    // Check active generic type alias instantiations for cycles.
+    if dk == ast.NODE_TYPE_DECL {
+        for ai in 0usize..Vec.len(ck.active_gen_aliases) {
+            if (ck.active_gen_aliases[ai].decl_node == decl) and (Vec.len(ck.active_gen_aliases[ai].arg_types) == gp_count) {
+                var same_a = true
+                for j in 0usize..gp_count {
+                    if (ck.active_gen_aliases[ai].arg_types[j] != resolved_types[j]) or
+                        (ck.active_gen_aliases[ai].arg_consts[j] != resolved_consts[j]) {
+                        same_a = false
+                        break
+                    }
+                }
+                if same_a {
+                    let aname = intern.get(strings, pool.names[usize.from(decl)])
+                    let msg = String.fmt("cyclic generic type alias '{}'", aname)
+                    diag.error(inout diags, "E_SEMA_CYCLIC_TYPE", sp, String.as_str(msg))
+                    return types.TY_ERROR
+                }
+            }
+        }
+    }
+
     // Check instantiation cache.
     for ci in 0usize..Vec.len(ck.gen_type_cache) {
         if (ck.gen_type_cache[ci].decl_node == decl) and (Vec.len(ck.gen_type_cache[ci].arg_types) == gp_count) {
@@ -124,6 +146,14 @@ pub fn instantiate_generic_type(
             }
         }
     }
+
+    if ck.inst_depth >= 64u32 {
+        let aname = intern.get(strings, pool.names[usize.from(decl)])
+        let msg = String.fmt("generic type instantiation depth limit exceeded for '{}'", aname)
+        diag.error(inout diags, "E_SEMA_GENERIC_RECURSION", sp, String.as_str(msg))
+        return types.TY_ERROR
+    }
+    ck.inst_depth = ck.inst_depth + 1u32
 
     let prev_mod = ck.cur_mod
     let prev_gen_len = Vec.len(ck.gen_names)
@@ -199,8 +229,11 @@ pub fn instantiate_generic_type(
             }
         }
     } else if dk == ast.NODE_TYPE_DECL {
-        let underlying = resolve_type(inout ck, pool, prog, pool.c[usize.from(decl)], inout strings, inout diags)
         if (pool.flags[usize.from(decl)] & ast.FLAG_DISTINCT) != 0u32 {
+            let underlying = resolve_type(inout ck, pool, prog, pool.c[usize.from(decl)], inout strings, inout diags)
+            if (underlying != types.TY_ERROR) and (types.kind_of(ck.out[0usize].types, underlying) == types.TK_ERROR_UNION) {
+                diag.error(inout diags, "E_SEMA_INVALID_DISTINCT", sp, "'distinct' type cannot wrap an error union")
+            }
             let is_pub = (pool.flags[usize.from(decl)] & ast.FLAG_PUB) != 0u32
             res_ty = types.add_distinct(
                 inout ck.out[0usize].types,
@@ -214,13 +247,29 @@ pub fn instantiate_generic_type(
                     underlying: underlying,
                 },
             )
+            Vec.push(
+                inout ck.gen_type_cache,
+                sema_model.GenInstCache.{ decl_node: decl, arg_types: move resolved_types, arg_consts: move resolved_consts, effect_args: Vec.[sema_model.PolyEffectArg].new(), result_id: res_ty },
+            )
         } else {
+            var act_types = Vec.[u32].with_capacity(gp_count)
+            var act_consts = Vec.[u64].with_capacity(gp_count)
+            for j in 0usize..gp_count {
+                Vec.push(inout act_types, resolved_types[j])
+                Vec.push(inout act_consts, resolved_consts[j])
+            }
+            Vec.push(
+                inout ck.active_gen_aliases,
+                sema_model.GenInstCache.{ decl_node: decl, arg_types: move act_types, arg_consts: move act_consts, effect_args: Vec.[sema_model.PolyEffectArg].new(), result_id: types.TY_ERROR },
+            )
+            let underlying = resolve_type(inout ck, pool, prog, pool.c[usize.from(decl)], inout strings, inout diags)
+            let _ = Vec.pop(inout ck.active_gen_aliases)
             res_ty = underlying
+            Vec.push(
+                inout ck.gen_type_cache,
+                sema_model.GenInstCache.{ decl_node: decl, arg_types: move resolved_types, arg_consts: move resolved_consts, effect_args: Vec.[sema_model.PolyEffectArg].new(), result_id: res_ty },
+            )
         }
-        Vec.push(
-            inout ck.gen_type_cache,
-            sema_model.GenInstCache.{ decl_node: decl, arg_types: move resolved_types, arg_consts: move resolved_consts, effect_args: Vec.[sema_model.PolyEffectArg].new(), result_id: res_ty },
-        )
     }
 
     loop {
@@ -232,6 +281,7 @@ pub fn instantiate_generic_type(
         let _ = Vec.pop(inout ck.gen_gp_nodes)
         let _ = Vec.pop(inout ck.gen_gp_mods)
     }
+    ck.inst_depth = ck.inst_depth - 1u32
     ck.cur_mod = prev_mod
     res_ty
 }
@@ -262,6 +312,31 @@ pub fn resolve_type(
             Vec.push(inout elems, resolve_type(inout ck, pool, prog, sema_model.list_item(pool, s, i), inout strings, inout diags))
         }
         let tid = types.intern_tuple(inout ck.out[0usize].types, Vec.as_slice(elems))
+        sema_model.set_node_ty(inout ck, node, tid)
+        return tid
+    }
+
+    if nk == ast.NODE_TYPE_ERROR_UNION {
+        let s = pool.a[usize.from(node)]
+        let c = pool.b[usize.from(node)]
+        var variants = Vec.[u32].with_capacity(usize.from(c))
+        var had_err = false
+        for i in 0u32..c {
+            let item = sema_model.list_item(pool, s, i)
+            let et = resolve_type(inout ck, pool, prog, item, inout strings, inout diags)
+            if et == types.TY_ERROR {
+                had_err = true
+            } else if !types.is_affine(ck.out[0usize].types, et) {
+                diag.error(inout diags, "E_SEMA_INVALID_ERROR_TYPE", ast.span_of(pool, item), "error type must be affine (non-view and non-linear)")
+                had_err = true
+            } else {
+                sema_model.append_error_variants(ck.out[0usize].types, et, inout variants)
+            }
+        }
+        if had_err or (Vec.len(variants) == 0usize) {
+            return types.TY_ERROR
+        }
+        let tid = types.intern_error_union(inout ck.out[0usize].types, Vec.as_slice(variants))
         sema_model.set_node_ty(inout ck, node, tid)
         return tid
     }
@@ -652,6 +727,122 @@ pub fn resolve_type(
     types.TY_ERROR
 }
 
+pub fn resolve_capset(
+    inout ck: sema_model.Checker,
+    in pool: ast.AstPool,
+    in prog: modules.Program,
+    csid: u32,
+    inout strings: intern.StringInterner,
+    inout diags: diag.DiagBag,
+) needs Alloc {
+    let idx = usize.from(csid)
+    if idx >= Vec.len(ck.out[0usize].capsets) {
+        return
+    }
+    if idx >= Vec.len(ck.capset_resolve_state) {
+        Vec.resize(inout ck.capset_resolve_state, idx + 1usize, 0u8)
+    }
+    if ck.capset_resolve_state[idx] == 2u8 {
+        return
+    }
+    if ck.capset_resolve_state[idx] == 1u8 {
+        let decl = ck.out[0usize].capsets[idx].decl_node
+        let cname = intern.get(strings, ck.out[0usize].capsets[idx].name)
+        let msg = String.fmt("cyclic capset definition '{}'", cname)
+        diag.error(inout diags, "E_SEMA_CYCLIC_CAPSET", ast.span_of(pool, decl), String.as_str(msg))
+        return
+    }
+    ck.capset_resolve_state[idx] = 1u8
+    let prev_mod = ck.cur_mod
+    ck.cur_mod = ck.out[0usize].capsets[idx].module_id
+    let decl = ck.out[0usize].capsets[idx].decl_node
+    let ls = pool.a[usize.from(decl)]
+    let lc = pool.b[usize.from(decl)]
+    var members = Vec.[u32].new()
+    for j in 0u32..lc {
+        let item = sema_model.list_item(pool, ls, j)
+        if (item == ast.INVALID_NODE) or (pool.kinds[usize.from(item)] != ast.NODE_NEEDS_ITEM) { continue }
+        let _ = resolve_cap_by_path_resolving(inout ck, pool, prog, pool.names[usize.from(item)], ast.span_of(pool, item), inout strings, inout diags, inout members)
+    }
+    ck.cur_mod = prev_mod
+    sema_model.sort_dedup_u32(inout members)
+    ck.out[0usize].capsets[idx].caps = move members
+    ck.capset_resolve_state[idx] = 2u8
+}
+
+pub fn resolve_cap_by_path_resolving(
+    inout ck: sema_model.Checker,
+    in pool: ast.AstPool,
+    in prog: modules.Program,
+    path_sym: u32,
+    sp: source.Span,
+    inout strings: intern.StringInterner,
+    inout diags: diag.DiagBag,
+    inout out_caps: Vec[u32],
+) -> bool needs Alloc {
+    let pcopy = String.from_str(intern.get(strings, path_sym))
+    let pstr = String.as_str(pcopy)
+
+    // Check built-in capabilities first.
+    for ci in 0usize..8usize {
+        if String.as_str(ck.out[0usize].caps[ci].name_str) == pstr {
+            Vec.push(inout out_caps, u32.trunc(ci))
+            return true
+        }
+    }
+
+    match sema_model.find_dot_pos(pstr) {
+        .Some(dot) => {
+            let lhs_sym = intern.intern(inout strings, Slice.sub(pstr, 0usize, dot))
+            let rhs_str = Slice.sub(pstr, dot + 1usize, Slice.len(pstr))
+            let rhs_sym = intern.intern(inout strings, rhs_str)
+            match sema_model.find_import_target(prog, ck.cur_mod, lhs_sym) {
+                .Some(tmod) => {
+                    match sema_model.find_cap_in_env(ck.envs[usize.from(tmod)], rhs_sym) {
+                        .Some(cid) => {
+                            let _ = sema_model.check_pub_visibility(ck, tmod, ck.out[0usize].caps[usize.from(cid)].is_pub, "capability", rhs_str, sp, inout diags)
+                            Vec.push(inout out_caps, cid)
+                            return true
+                        }
+                        .None => {}
+                    }
+                    match sema_model.find_capset_in_env(ck.envs[usize.from(tmod)], rhs_sym) {
+                        .Some(csid) => {
+                            let _ = sema_model.check_pub_visibility(ck, tmod, ck.out[0usize].capsets[usize.from(csid)].is_pub, "capset", rhs_str, sp, inout diags)
+                            resolve_capset(inout ck, pool, prog, csid, inout strings, inout diags)
+                            Vec.extend_from_slice(inout out_caps, Vec.as_slice(ck.out[0usize].capsets[usize.from(csid)].caps))
+                            return true
+                        }
+                        .None => {}
+                    }
+                }
+                .None => {}
+            }
+        }
+        .None => {
+            match sema_model.find_cap_in_env(ck.envs[usize.from(ck.cur_mod)], path_sym) {
+                .Some(cid) => {
+                    Vec.push(inout out_caps, cid)
+                    return true
+                }
+                .None => {}
+            }
+            match sema_model.find_capset_in_env(ck.envs[usize.from(ck.cur_mod)], path_sym) {
+                .Some(csid) => {
+                    resolve_capset(inout ck, pool, prog, csid, inout strings, inout diags)
+                    Vec.extend_from_slice(inout out_caps, Vec.as_slice(ck.out[0usize].capsets[usize.from(csid)].caps))
+                    return true
+                }
+                .None => {}
+            }
+        }
+    }
+
+    let msg = String.fmt("unknown capability or capset '{}'", pstr)
+    diag.error(inout diags, "E_SEMA_UNKNOWN_CAP", sp, String.as_str(msg))
+    false
+}
+
 pub fn resolve_cap_by_path(
     in ck: sema_model.Checker,
     in prog: modules.Program,
@@ -745,7 +936,7 @@ pub fn resolve_fn_effects(
                 }
                 continue
             }
-            let _ = resolve_cap_by_path(ck, prog, pool.names[usize.from(item)], ast.span_of(pool, item), inout strings, inout diags, inout needs_out)
+            let _ = resolve_cap_by_path_resolving(inout ck, pool, prog, pool.names[usize.from(item)], ast.span_of(pool, item), inout strings, inout diags, inout needs_out)
         } else if ik == ast.NODE_FAILS_ITEM {
             if (pool.flags[usize.from(item)] & ast.FLAG_REST) != 0u32 {
                 if !ck.in_poly_sig_resolve {
@@ -1853,6 +2044,9 @@ pub fn resolve_all_decls(
         ck.cur_mod = ck.out[0usize].types.distincts[p].module_id
         let decl = ck.out[0usize].types.distincts[p].decl_node
         let target = resolve_type(inout ck, pool, prog, pool.c[usize.from(decl)], inout strings, inout diags)
+        if (target != types.TY_ERROR) and (types.kind_of(ck.out[0usize].types, target) == types.TK_ERROR_UNION) {
+            diag.error(inout diags, "E_SEMA_INVALID_DISTINCT", ast.span_of(pool, decl), "'distinct' type cannot wrap an error union")
+        }
         ck.out[0usize].types.distincts[p].underlying = target
         types.invalidate_property_cache(inout ck.out[0usize].types)
     }
@@ -1953,19 +2147,23 @@ pub fn resolve_all_decls(
         }
     }
 
+    // 4b. Re-validate error-set type aliases after all nominal fields, variants, and distincts are populated.
+    types.invalidate_property_cache(inout ck.out[0usize].types)
+    for i in 0usize..Vec.len(ck.out[0usize].type_aliases) {
+        let decl = ck.out[0usize].type_aliases[i].decl_node
+        let target = ck.out[0usize].type_aliases[i].target
+        if (decl == ast.INVALID_NODE) or (target == types.TY_ERROR) { continue }
+        let rhs = pool.c[usize.from(decl)]
+        if (rhs != ast.INVALID_NODE) and (pool.kinds[usize.from(rhs)] == ast.NODE_TYPE_ERROR_UNION) {
+            if !types.is_affine(ck.out[0usize].types, target) {
+                diag.error(inout diags, "E_SEMA_INVALID_ERROR_TYPE", ast.span_of(pool, decl), "error type must be affine (non-view and non-linear)")
+            }
+        }
+    }
+
     // 5. Resolve capsets and cap methods.
     for i in 0usize..Vec.len(ck.out[0usize].capsets) {
-        ck.cur_mod = ck.out[0usize].capsets[i].module_id
-        let decl = ck.out[0usize].capsets[i].decl_node
-        let ls = pool.a[usize.from(decl)]
-        let lc = pool.b[usize.from(decl)]
-        var members = Vec.[u32].new()
-        for j in 0u32..lc {
-            let item = sema_model.list_item(pool, ls, j)
-            if (item == ast.INVALID_NODE) or (pool.kinds[usize.from(item)] != ast.NODE_NEEDS_ITEM) { continue }
-            let _ = resolve_cap_by_path(ck, prog, pool.names[usize.from(item)], ast.span_of(pool, item), inout strings, inout diags, inout members)
-        }
-        ck.out[0usize].capsets[i].caps = move members
+        resolve_capset(inout ck, pool, prog, u32.trunc(i), inout strings, inout diags)
     }
 
     for i in 8usize..Vec.len(ck.out[0usize].caps) {
@@ -2254,6 +2452,14 @@ fn check_cyclic_type_dfs(in pool: types.TypePool, ty: u32, inout state: Vec[u8])
         }
     } else if k == types.TK_OPTION {
         cyclic = check_cyclic_type_dfs(pool, pool.options[usize.from(types.payload_of(pool, ty))], inout state)
+    } else if k == types.TK_ERROR_UNION {
+        let p = usize.from(types.payload_of(pool, ty))
+        for i in 0usize..Vec.len(pool.error_unions[p].variants) {
+            if check_cyclic_type_dfs(pool, pool.error_unions[p].variants[i], inout state) {
+                cyclic = true
+                break
+            }
+        }
     }
     state[idx] = 2u8
     cyclic
@@ -2894,6 +3100,73 @@ pub fn unify_generic_param_type(
         }
         return
     }
+    if (pnk == ast.NODE_TYPE_ERROR_UNION) and (ak == types.TK_ERROR_UNION) {
+        let eu_idx = usize.from(types.payload_of(ck.out[0usize].types, aty))
+        let p_vc = pool.b[usize.from(pty_node)]
+        let a_vc = Vec.len(ck.out[0usize].types.error_unions[eu_idx].variants)
+        let cap_vc = if a_vc < 64usize { a_vc } else { 64usize }
+        var used_mask: u64 = 0u64
+        var gp_count = Slice.len(gparams)
+        for pi in 0u32..p_vc {
+            let sub_n = sema_model.list_item(pool, pool.a[usize.from(pty_node)], pi)
+            if (sub_n == ast.INVALID_NODE) or (pool.kinds[usize.from(sub_n)] != ast.NODE_TYPE_PATH) or (pool.b[usize.from(sub_n)] != 0u32) {
+                continue
+            }
+            let ssym = pool.names[usize.from(sub_n)]
+            var is_gp = false
+            for gi in 0usize..gp_count {
+                if (is_consts[gi] == 0u8) and (pool.names[usize.from(gparams[gi])] == ssym) {
+                    is_gp = true
+                    break
+                }
+            }
+            if is_gp { continue }
+            let sname = intern.get(strings, ssym)
+            for vi in 0usize..cap_vc {
+                let bit = 1u64 << u64.from(vi)
+                if (used_mask & bit) != 0u64 { continue }
+                let vt = ck.out[0usize].types.error_unions[eu_idx].variants[vi]
+                let vk = types.kind_of(ck.out[0usize].types, vt)
+                let vp = usize.from(types.payload_of(ck.out[0usize].types, vt))
+                var vsym = intern.INVALID_SYM
+                if vk == types.TK_STRUCT { vsym = ck.out[0usize].types.structs[vp].name }
+                else if vk == types.TK_ENUM { vsym = ck.out[0usize].types.enums[vp].name }
+                else if vk == types.TK_DISTINCT { vsym = ck.out[0usize].types.distincts[vp].name }
+                if (vsym != intern.INVALID_SYM) and (intern.get(strings, vsym) == sname) {
+                    used_mask = used_mask | bit
+                    break
+                }
+            }
+        }
+        var next_unused: usize = 0usize
+        for pi in 0u32..p_vc {
+            let sub_n = sema_model.list_item(pool, pool.a[usize.from(pty_node)], pi)
+            if sub_n == ast.INVALID_NODE { continue }
+            var needs_bind = true
+            if (pool.kinds[usize.from(sub_n)] == ast.NODE_TYPE_PATH) and (pool.b[usize.from(sub_n)] == 0u32) {
+                let ssym = pool.names[usize.from(sub_n)]
+                needs_bind = false
+                for gi in 0usize..gp_count {
+                    if (is_consts[gi] == 0u8) and (pool.names[usize.from(gparams[gi])] == ssym) {
+                        needs_bind = true
+                        break
+                    }
+                }
+            }
+            if !needs_bind { continue }
+            loop {
+                if next_unused >= cap_vc { break }
+                if (used_mask & (1u64 << u64.from(next_unused))) == 0u64 { break }
+                next_unused = next_unused + 1usize
+            }
+            if next_unused < cap_vc {
+                let var_ty = ck.out[0usize].types.error_unions[eu_idx].variants[next_unused]
+                unify_generic_param_type(ck, pool, strings, sub_n, self_type_node, var_ty, gparams, inout rtypes, inout rconsts, is_consts, depth + 1u32)
+                used_mask = used_mask | (1u64 << u64.from(next_unused))
+            }
+        }
+        return
+    }
     if (pnk == ast.NODE_TYPE_FN) and (ak == types.TK_FN_TYPE) {
         let fp_idx = usize.from(types.payload_of(ck.out[0usize].types, aty))
         let fs = pool.a[usize.from(pty_node)]
@@ -2949,7 +3222,7 @@ pub fn type_node_mentions_unresolved_param(
         return false
     }
 
-    if nk == ast.NODE_TYPE_TUPLE {
+    if (nk == ast.NODE_TYPE_TUPLE) or (nk == ast.NODE_TYPE_ERROR_UNION) {
         let s = pool.a[usize.from(node)]
         let c = pool.b[usize.from(node)]
         for i in 0u32..c {

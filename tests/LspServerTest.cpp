@@ -236,6 +236,85 @@ std::string makeDocSymbolFrame(int64_t id, std::string_view uri)
                     + R"(}}})");
 }
 
+std::string makeCodeActionFrame(int64_t id, std::string_view uri, uint32_t startLine, uint32_t startChar,
+                                uint32_t endLine, uint32_t endChar, std::string_view onlyJson = {})
+{
+    std::string ctx = R"({"diagnostics":[])";
+    if (!onlyJson.empty()) {
+        ctx += R"(,"only":)" + std::string(onlyJson);
+    }
+    ctx.push_back('}');
+    return frameLsp(R"({"jsonrpc":"2.0","id":)" + std::to_string(id)
+                    + R"(,"method":"textDocument/codeAction","params":{"textDocument":{"uri":)" + makeJsonStr(uri)
+                    + R"(},"range":{"start":{"line":)" + std::to_string(startLine) + R"(,"character":)"
+                    + std::to_string(startChar) + R"(},"end":{"line":)" + std::to_string(endLine) + R"(,"character":)"
+                    + std::to_string(endChar) + R"(}},"context":)" + ctx + R"(}})");
+}
+
+size_t lspPosToByteOffset(std::string_view text, uint32_t line0, uint32_t char0)
+{
+    uint32_t line = 0;
+    size_t i = 0;
+    while (i < text.size() && line < line0) {
+        if (text[i] == '\n') {
+            ++line;
+        }
+        ++i;
+    }
+    uint32_t utf16 = 0;
+    while (i < text.size() && text[i] != '\n' && utf16 < char0) {
+        const unsigned char b = static_cast<unsigned char>(text[i]);
+        size_t step = 1;
+        uint32_t units = 1;
+        if ((b & 0xE0U) == 0xC0U) {
+            step = 2;
+        } else if ((b & 0xF0U) == 0xE0U) {
+            step = 3;
+        } else if ((b & 0xF8U) == 0xF0U) {
+            step = 4;
+            units = 2;
+        }
+        if (utf16 + units > char0) {
+            break;
+        }
+        i = std::min(i + step, text.size());
+        utf16 += units;
+    }
+    return i;
+}
+
+bool applySingleCodeActionEdit(const JsonValue& action, std::string_view uri, std::string& text)
+{
+    const JsonValue* changes = findPath(&action, {"edit", "changes"});
+    if (changes == nullptr || changes->kind != JsonValue::Kind::Object) {
+        return false;
+    }
+    const JsonValue* edits = changes->find(uri);
+    if (edits == nullptr || edits->kind != JsonValue::Kind::Array || edits->arrVal.empty()) {
+        return false;
+    }
+    for (auto it = edits->arrVal.rbegin(); it != edits->arrVal.rend(); ++it) {
+        const JsonValue* sl = findPath(&(*it), {"range", "start", "line"});
+        const JsonValue* sc = findPath(&(*it), {"range", "start", "character"});
+        const JsonValue* el = findPath(&(*it), {"range", "end", "line"});
+        const JsonValue* ec = findPath(&(*it), {"range", "end", "character"});
+        const JsonValue* nt = findPath(&(*it), {"newText"});
+        if (sl == nullptr || sc == nullptr || el == nullptr || ec == nullptr || nt == nullptr
+            || nt->kind != JsonValue::Kind::String) {
+            return false;
+        }
+        const size_t sOff =
+            lspPosToByteOffset(text, static_cast<uint32_t>(sl->intVal), static_cast<uint32_t>(sc->intVal));
+        const size_t eOff =
+            lspPosToByteOffset(text, static_cast<uint32_t>(el->intVal), static_cast<uint32_t>(ec->intVal));
+        if (sOff > eOff || eOff > text.size()) {
+            return false;
+        }
+        text.replace(sOff, eOff - sOff, nt->strVal);
+    }
+    return true;
+}
+
 std::string makeShutdownExitFrames(int64_t shutdownId)
 {
     return frameLsp(R"({"jsonrpc":"2.0","id":)" + std::to_string(shutdownId) + R"(,"method":"shutdown"})")
@@ -983,4 +1062,284 @@ TEST(LspServerTest, DocumentCacheAndLargeFileDidChangeCompletionAndDidSave)
         }
     }
     EXPECT_TRUE(foundAddedOutline);
+}
+
+TEST(LspServerTest, CodeActionsPropagateMissingNeedsAndUnhandledFails)
+{
+    using namespace LspServerTestDetail;
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
+
+    const auto root = StriaTest::makeUniqueTempDir("stria_lsp_code_actions");
+    ASSERT_FALSE(root.empty());
+    const StriaTest::TempDirGuard guard(root);
+
+    ASSERT_TRUE(
+        StriaTest::writeTextFile(guard.path() / "stria.toml", "[package]\nname = \"caapp\"\nversion = \"0.1.0\"\n"));
+    ASSERT_TRUE(StriaTest::writeTextFile(guard.path() / "src/hidden.stria",
+                                         "module hidden\n"
+                                         "pub enum HiddenErr { Boom }\n"
+                                         "pub cap HiddenCap { fn ping() }\n"));
+    ASSERT_TRUE(StriaTest::writeTextFile(guard.path() / "src/net.stria",
+                                         "module net\n"
+                                         "import hidden\n"
+                                         "pub enum NetErr { Down }\n"
+                                         "pub cap Socket { fn ping() }\n"
+                                         "pub fn call_net() -> i32 needs Socket fails NetErr {\n"
+                                         "    Socket.ping()\n"
+                                         "    fail NetErr.Down\n"
+                                         "}\n"
+                                         "pub fn call_hidden() -> i32 needs hidden.HiddenCap fails hidden.HiddenErr {\n"
+                                         "    hidden.HiddenCap.ping()\n"
+                                         "    fail hidden.HiddenErr.Boom\n"
+                                         "}\n"));
+
+    const auto mainPath = guard.path() / "src/main.stria";
+    const std::string uri = Stria::encodeFileUri(mainPath);
+
+    // Run a quick-fix round-trip (didOpen, codeAction, apply edit, didChange) and verify zero diagnostics.
+    auto verifyQuickFix = [&](std::string src, std::string_view diagNeedle, std::string_view expectedTitleSubstr,
+                              std::string_view expectedNewTextSubstr, std::string* outFixed = nullptr) {
+        ASSERT_TRUE(StriaTest::writeTextFile(mainPath, src));
+        const uint32_t line = findZeroBasedLine(src, diagNeedle);
+        ASSERT_NE(line, UINT32_MAX) << "needle not found: " << diagNeedle;
+
+        const std::string wire1 = makeInitFrame(1) + makeDidOpenFrame(uri, src, 1)
+            + makeCodeActionFrame(2, uri, line, 0, line, 80)
+            + makeCodeActionFrame(3, uri, line, 0, line, 80, R"(["refactor"])")
+            + makeCodeActionFrame(4, uri, line, 0, line, 80, R"(["quickfix.organizeImports"])")
+            + makeShutdownExitFrames(5);
+        std::istringstream iss1(wire1);
+        std::ostringstream oss1;
+        ASSERT_EQ(Stria::runLspServer(iss1, oss1), 0);
+
+        std::vector<JsonValue> msgs1;
+        std::string decodeErr;
+        ASSERT_TRUE(decodeLspFrames(oss1.str(), msgs1, decodeErr)) << decodeErr;
+
+        // Verify initialize advertises codeActionProvider.
+        const JsonValue* kinds =
+            findPath(findResponseById(msgs1, 1), {"result", "capabilities", "codeActionProvider", "codeActionKinds"});
+        ASSERT_NE(kinds, nullptr);
+        ASSERT_EQ(kinds->kind, JsonValue::Kind::Array);
+        ASSERT_FALSE(kinds->arrVal.empty());
+        EXPECT_EQ(kinds->arrVal[0].strVal, "quickfix");
+
+        // Verify `only: ["refactor"]` and narrower `only: ["quickfix.organizeImports"]` filter out quickfixes.
+        for (int64_t fid : {3, 4}) {
+            const JsonValue* filtered = findPath(findResponseById(msgs1, fid), {"result"});
+            ASSERT_NE(filtered, nullptr);
+            ASSERT_EQ(filtered->kind, JsonValue::Kind::Array);
+            EXPECT_TRUE(filtered->arrVal.empty()) << "filter req=" << fid;
+        }
+
+        const JsonValue* actions = findPath(findResponseById(msgs1, 2), {"result"});
+        ASSERT_NE(actions, nullptr);
+        ASSERT_EQ(actions->kind, JsonValue::Kind::Array);
+        ASSERT_FALSE(actions->arrVal.empty()) << "expected code action for needle: " << diagNeedle;
+
+        const JsonValue* chosen = nullptr;
+        for (const auto& act : actions->arrVal) {
+            const JsonValue* title = findPath(&act, {"title"});
+            if (title != nullptr && title->kind == JsonValue::Kind::String
+                && title->strVal.find(expectedTitleSubstr) != std::string::npos) {
+                chosen = &act;
+                break;
+            }
+        }
+        ASSERT_NE(chosen, nullptr) << "no code action matching: " << expectedTitleSubstr;
+        const JsonValue* actKind = findPath(chosen, {"kind"});
+        ASSERT_NE(actKind, nullptr);
+        ASSERT_EQ(actKind->kind, JsonValue::Kind::String);
+        EXPECT_EQ(actKind->strVal, "quickfix");
+        const JsonValue* actPref = findPath(chosen, {"isPreferred"});
+        ASSERT_NE(actPref, nullptr);
+        ASSERT_EQ(actPref->kind, JsonValue::Kind::Bool);
+        EXPECT_TRUE(actPref->boolVal);
+
+        const JsonValue* changes = findPath(chosen, {"edit", "changes"});
+        ASSERT_NE(changes, nullptr);
+        const JsonValue* edits = changes->find(uri);
+        ASSERT_NE(edits, nullptr);
+        ASSERT_EQ(edits->kind, JsonValue::Kind::Array);
+        ASSERT_FALSE(edits->arrVal.empty());
+        const JsonValue* newTextVal = findPath(&edits->arrVal[0], {"newText"});
+        ASSERT_NE(newTextVal, nullptr);
+        ASSERT_EQ(newTextVal->kind, JsonValue::Kind::String);
+        EXPECT_NE(newTextVal->strVal.find(expectedNewTextSubstr), std::string::npos) << newTextVal->strVal;
+
+        std::string fixed = src;
+        ASSERT_TRUE(applySingleCodeActionEdit(*chosen, uri, fixed));
+        if (outFixed != nullptr) {
+            *outFixed = fixed;
+        }
+
+        // Re-check via didOpen and didChange and assert zero diagnostics.
+        const std::string wire2 = makeInitFrame(1) + makeDidOpenFrame(uri, src, 1) + makeDidChangeFrame(uri, fixed, 2)
+            + makeShutdownExitFrames(3);
+        std::istringstream iss2(wire2);
+        std::ostringstream oss2;
+        ASSERT_EQ(Stria::runLspServer(iss2, oss2), 0);
+
+        std::vector<JsonValue> msgs2;
+        ASSERT_TRUE(decodeLspFrames(oss2.str(), msgs2, decodeErr)) << decodeErr;
+        const JsonValue* lastDiags = nullptr;
+        for (const auto& m : msgs2) {
+            const JsonValue* meth = findPath(&m, {"method"});
+            if (meth != nullptr && meth->kind == JsonValue::Kind::String
+                && meth->strVal == "textDocument/publishDiagnostics") {
+                lastDiags = findPath(&m, {"params", "diagnostics"});
+            }
+        }
+        ASSERT_NE(lastDiags, nullptr);
+        ASSERT_EQ(lastDiags->kind, JsonValue::Kind::Array);
+        EXPECT_TRUE(lastDiags->arrVal.empty()) << "fixed source still had diagnostics:\n" << fixed;
+    };
+
+    auto verifyNoQuickFix = [&](const std::string& src, std::string_view diagNeedle) {
+        ASSERT_TRUE(StriaTest::writeTextFile(mainPath, src));
+        const uint32_t line = findZeroBasedLine(src, diagNeedle);
+        ASSERT_NE(line, UINT32_MAX) << "needle not found: " << diagNeedle;
+        const std::string wire = makeInitFrame(1) + makeDidOpenFrame(uri, src, 1)
+            + makeCodeActionFrame(2, uri, line, 0, line, 80) + makeShutdownExitFrames(3);
+        std::istringstream iss(wire);
+        std::ostringstream oss;
+        ASSERT_EQ(Stria::runLspServer(iss, oss), 0);
+        std::vector<JsonValue> msgs;
+        std::string decodeErr;
+        ASSERT_TRUE(decodeLspFrames(oss.str(), msgs, decodeErr)) << decodeErr;
+        const JsonValue* actions = findPath(findResponseById(msgs, 2), {"result"});
+        ASSERT_NE(actions, nullptr);
+        ASSERT_EQ(actions->kind, JsonValue::Kind::Array);
+        EXPECT_TRUE(actions->arrVal.empty()) << "expected no quick-fix for needle: " << diagNeedle;
+    };
+
+    // 1. Missing `needs` on function with no `needs` clause.
+    verifyQuickFix(
+        "module main\n"
+        "fn read_time() -> u64 {\n"
+        "    Clock.now_ns()\n"
+        "}\n"
+        "fn main() {}\n",
+        "Clock.now_ns()", "Add `needs Clock` to function signature", " needs Clock");
+
+    // 2. Missing `needs` on function that already has `needs Alloc`.
+    verifyQuickFix(
+        "module main\n"
+        "fn make_and_time() -> u64 needs Alloc {\n"
+        "    let _ = String.from_str(\"hi\")\n"
+        "    Clock.now_ns()\n"
+        "}\n"
+        "fn main() {}\n",
+        "Clock.now_ns()", "Add `needs Clock` to function signature", ", Clock");
+
+    // 3. Missing `needs` on function that already has `fails IoErr` (inserts before `fails`).
+    verifyQuickFix(
+        "module main\n"
+        "enum IoErr { Bad }\n"
+        "fn step() -> u64 fails IoErr {\n"
+        "    Clock.now_ns()\n"
+        "}\n"
+        "fn main() {}\n",
+        "Clock.now_ns()", "Add `needs Clock` to function signature", " needs Clock");
+
+    // 4. Unhandled `?` on function with no `fails` clause.
+    verifyQuickFix(
+        "module main\n"
+        "enum IoErr { Bad }\n"
+        "fn inner() -> i32 fails IoErr { fail IoErr.Bad }\n"
+        "fn outer() -> i32 {\n"
+        "    inner()?\n"
+        "}\n"
+        "fn main() {}\n",
+        "inner()?", "Add `fails IoErr` to function signature", " fails IoErr");
+
+    // 5. Unhandled `?` on function with existing `fails IoErr` calling `fails AppErr` (error-set alias).
+    verifyQuickFix(
+        "module main\n"
+        "enum IoErr { Bad }\n"
+        "enum ParseErr { Bad }\n"
+        "type AppErr = IoErr | ParseErr\n"
+        "fn inner() -> i32 fails AppErr { fail ParseErr.Bad }\n"
+        "fn outer() -> i32 fails IoErr {\n"
+        "    inner()?\n"
+        "}\n"
+        "fn main() {}\n",
+        "inner()?", "Add `fails ParseErr` to function signature", " | ParseErr");
+
+    // 6. `fail` inside infallible function (`E_SEMA_FAIL_IN_INFALLIBLE`).
+    verifyQuickFix(
+        "module main\n"
+        "enum IoErr { Bad }\n"
+        "fn boom() {\n"
+        "    fail IoErr.Bad\n"
+        "}\n"
+        "fn main() {}\n",
+        "fail IoErr.Bad", "Add `fails IoErr` to function signature", " fails IoErr");
+
+    // 7. Function with `requires(...)` and `ensures(...)` contracts (inserts before contracts).
+    std::string fixedContracts;
+    verifyQuickFix(
+        "module main\n"
+        "enum IoErr { Bad }\n"
+        "fn inner(x: i32) -> i32 fails IoErr { if x == 0 { fail IoErr.Bad } x }\n"
+        "fn guarded(x: i32) -> i32 needs Alloc requires(x > 0) ensures(true) {\n"
+        "    let _ = String.from_str(\"ok\")\n"
+        "    inner(x)?\n"
+        "}\n"
+        "fn main() {}\n",
+        "inner(x)?", "Add `fails IoErr` to function signature", " fails IoErr", &fixedContracts);
+    EXPECT_NE(fixedContracts.find("needs Alloc fails IoErr requires(x > 0)"), std::string::npos) << fixedContracts;
+
+    // 8. Module-qualified missing capability and error type (`net.Socket`, `net.NetErr`), even when shadowed locally.
+    verifyQuickFix(
+        "module main\n"
+        "import net\n"
+        "cap Socket { fn ping() }\n"
+        "fn ping_wrapped() -> i32 fails net.NetErr {\n"
+        "    net.call_net()?\n"
+        "}\n"
+        "fn main() {}\n",
+        "net.call_net()?", "Add `needs net.Socket` to function signature", " needs net.Socket");
+
+    verifyQuickFix(
+        "module main\n"
+        "import net\n"
+        "fn ping_wrapped() -> i32 needs net.Socket {\n"
+        "    net.call_net()?\n"
+        "}\n"
+        "fn main() {}\n",
+        "net.call_net()?", "Add `fails net.NetErr` to function signature", " fails net.NetErr");
+
+    // 9. Suppress outer-function quick-fixes for nested lambda errors, Scratch on main, unimported items, and
+    // non-Affine fail.
+    verifyNoQuickFix(
+        "module main\n"
+        "enum IoErr { Bad }\n"
+        "fn run_cb(cb: fn() -> i32) -> i32 { cb() }\n"
+        "fn outer() -> i32 {\n"
+        "    run_cb(|| { fail IoErr.Bad })\n"
+        "}\n"
+        "fn main() {}\n",
+        "fail IoErr.Bad");
+    verifyNoQuickFix(
+        "module main\n"
+        "fn main() {\n"
+        "    let _ = TempStr.from_str(\"hi\")\n"
+        "}\n",
+        "TempStr.from_str");
+    verifyNoQuickFix(
+        "module main\n"
+        "import net\n"
+        "fn f() -> i32 {\n"
+        "    net.call_hidden()?\n"
+        "}\n"
+        "fn main() {}\n",
+        "net.call_hidden()?");
+    verifyNoQuickFix(
+        "module main\n"
+        "fn bad() {\n"
+        "    fail \"msg\"\n"
+        "}\n"
+        "fn main() {}\n",
+        "fail \"msg\"");
 }

@@ -340,6 +340,23 @@ fn pat_from_ast(
         return r
     }
 
+    if nk == ast.NODE_TYPE_ERROR_UNION {
+        let s = pool.a[usize.from(node)]
+        let c = pool.b[usize.from(node)]
+        var args = Vec.[u32].with_capacity(usize.from(c))
+        for i in 0u32..c {
+            let sub_p = pat_from_ast(inout ck, pool, prog, sema_model.list_item(pool, s, i), mod_id, gp_nodes, self_pat, report_errors, depth + 1u32, inout strings, inout diags)
+            push_fail_pat_flattened(inout ck, sub_p, inout args, 0u32)
+        }
+        let r = if Vec.len(args) == 1usize {
+            args[0usize]
+        } else {
+            sema_bounds.pat_make_app(inout ck, sema_model.CTOR_ERROR_UNION, ast.INVALID_NODE, false, Vec.as_slice(args))
+        }
+        ck.cur_mod = prev_mod
+        return r
+    }
+
     if nk == ast.NODE_TYPE_FN {
         let f = pool.flags[usize.from(node)]
         var ckind = types.CLOSURE_FN
@@ -369,9 +386,14 @@ fn pat_from_ast(
                 Vec.push(inout modes, pm)
                 Vec.push(inout args, pat_from_ast(inout ck, pool, prog, pool.a[usize.from(it)], mod_id, gp_nodes, self_pat, report_errors, depth + 1u32, inout strings, inout diags))
             } else if ik == ast.NODE_NEEDS_ITEM {
-                let _ = sema_decls.resolve_cap_by_path(ck, prog, pool.names[usize.from(it)], ast.span_of(pool, it), inout strings, inout diags, inout caps)
+                if (pool.flags[usize.from(it)] & ast.FLAG_REST) == 0u32 {
+                    let _ = sema_decls.resolve_cap_by_path_resolving(inout ck, pool, prog, pool.names[usize.from(it)], ast.span_of(pool, it), inout strings, inout diags, inout caps)
+                }
             } else if ik == ast.NODE_FAILS_ITEM {
-                Vec.push(inout fail_pats, pat_from_ast(inout ck, pool, prog, pool.a[usize.from(it)], mod_id, gp_nodes, self_pat, report_errors, depth + 1u32, inout strings, inout diags))
+                if (pool.flags[usize.from(it)] & ast.FLAG_REST) == 0u32 {
+                    let fp = pat_from_ast(inout ck, pool, prog, pool.a[usize.from(it)], mod_id, gp_nodes, self_pat, report_errors, depth + 1u32, inout strings, inout diags)
+                    push_fail_pat_flattened(inout ck, fp, inout fail_pats, 0u32)
+                }
             }
         }
         sema_model.sort_dedup_u32(inout caps)
@@ -381,7 +403,7 @@ fn pat_from_ast(
         } else if Vec.len(fail_pats) == 1usize {
             Vec.push(inout args, fail_pats[0usize])
         } else {
-            Vec.push(inout args, sema_bounds.pat_make_app(inout ck, sema_model.CTOR_TUPLE, ast.INVALID_NODE, false, Vec.as_slice(fail_pats)))
+            Vec.push(inout args, sema_bounds.pat_make_app(inout ck, sema_model.CTOR_ERROR_UNION, ast.INVALID_NODE, false, Vec.as_slice(fail_pats)))
         }
         let a_start = u32.trunc(Vec.len(ck.pat_args))
         let a_count = u32.trunc(Vec.len(args))
@@ -468,7 +490,7 @@ pub fn resolve_all_trait_signatures(
                     let _ = pat_from_ast(inout ck, pool, prog, ptn, mod_id, Vec.as_slice(empty_gp), self_placeholder, true, 0u32, inout strings, inout diags)
                     Vec.push(inout params, sema_model.TraitMethodParamSig.{ name: pool.names[usize.from(pit)], mode: pm, type_node: ptn })
                 } else if pk == ast.NODE_NEEDS_ITEM {
-                    let _ = sema_decls.resolve_cap_by_path(ck, prog, pool.names[usize.from(pit)], ast.span_of(pool, pit), inout strings, inout diags, inout needs_caps)
+                    let _ = sema_decls.resolve_cap_by_path_resolving(inout ck, pool, prog, pool.names[usize.from(pit)], ast.span_of(pool, pit), inout strings, inout diags, inout needs_caps)
                 } else if pk == ast.NODE_FAILS_ITEM {
                     let en = pool.a[usize.from(pit)]
                     let _ = pat_from_ast(inout ck, pool, prog, en, mod_id, Vec.as_slice(empty_gp), self_placeholder, true, 0u32, inout strings, inout diags)
@@ -493,6 +515,51 @@ pub fn resolve_all_trait_signatures(
             )
         }
     }
+}
+
+fn push_fail_pat_flattened(
+    inout ck: sema_model.Checker,
+    pat_id: u32,
+    inout dst: Vec[u32],
+    depth: u32,
+) needs Alloc {
+    if depth >= 32u32 { return }
+    let idx = usize.from(pat_id)
+    if idx >= Vec.len(ck.pat_nodes) { return }
+    let pk = ck.pat_nodes[idx].kind
+    if pk == sema_model.PAT_CONCRETE {
+        let ct = ck.pat_nodes[idx].concrete_type
+        if types.kind_of(ck.out[0usize].types, ct) == types.TK_ERROR_UNION {
+            let p = usize.from(types.payload_of(ck.out[0usize].types, ct))
+            let vn = Vec.len(ck.out[0usize].types.error_unions[p].variants)
+            var vars = Vec.[u32].with_capacity(vn)
+            for vi in 0usize..vn {
+                Vec.push(inout vars, ck.out[0usize].types.error_unions[p].variants[vi])
+            }
+            for vi in 0usize..Vec.len(vars) {
+                let vp = sema_bounds.pat_make_concrete(inout ck, vars[vi])
+                push_fail_pat_flattened(inout ck, vp, inout dst, depth + 1u32)
+            }
+            return
+        }
+    } else if (pk == sema_model.PAT_GENERIC_APP) and (ck.pat_nodes[idx].ctor_kind == sema_model.CTOR_ERROR_UNION) {
+        let a_start = ck.pat_nodes[idx].args_start
+        let a_count = ck.pat_nodes[idx].args_count
+        var subs = Vec.[u32].with_capacity(usize.from(a_count))
+        for si in 0u32..a_count {
+            Vec.push(inout subs, ck.pat_args[usize.from(a_start) + usize.from(si)])
+        }
+        for si in 0usize..Vec.len(subs) {
+            push_fail_pat_flattened(inout ck, subs[si], inout dst, depth + 1u32)
+        }
+        return
+    }
+    for ei in 0usize..Vec.len(dst) {
+        if sema_bounds.pat_equal(ck, dst[ei], pat_id, 0u32) {
+            return
+        }
+    }
+    Vec.push(inout dst, pat_id)
 }
 
 pub fn process_all_impls(
@@ -811,7 +878,7 @@ pub fn process_all_impls(
                             Vec.push(inout impl_pmodes, pm)
                             Vec.push(inout impl_ptnodes, pool.a[usize.from(pit)])
                         } else if pk == ast.NODE_NEEDS_ITEM {
-                            let _ = sema_decls.resolve_cap_by_path(ck, prog, pool.names[usize.from(pit)], ast.span_of(pool, pit), inout strings, inout diags, inout impl_needs)
+                            let _ = sema_decls.resolve_cap_by_path_resolving(inout ck, pool, prog, pool.names[usize.from(pit)], ast.span_of(pool, pit), inout strings, inout diags, inout impl_needs)
                         } else if pk == ast.NODE_FAILS_ITEM {
                             Vec.push(inout impl_fnodes, pool.a[usize.from(pit)])
                         }
@@ -855,20 +922,12 @@ pub fn process_all_impls(
                     for j in 0usize..tm_fc {
                         let exp_fn = ck.out[0usize].traits[ti].methods[tmi].fail_type_nodes[j]
                         let exp_fp = pat_from_ast(inout ck, pool, prog, exp_fn, tr_mod, Vec.as_slice(empty_gp), target_pat, false, 0u32, inout strings, inout diags)
-                        var is_dup = false
-                        for ei in 0usize..Vec.len(exp_fails) {
-                            if sema_bounds.pat_equal(ck, exp_fails[ei], exp_fp, 0u32) { is_dup = true break }
-                        }
-                        if !is_dup { Vec.push(inout exp_fails, exp_fp) }
+                        push_fail_pat_flattened(inout ck, exp_fp, inout exp_fails, 0u32)
                     }
                     var got_fails = Vec.[u32].new()
                     for k in 0usize..Vec.len(impl_fnodes) {
                         let got_fp = pat_from_ast(inout ck, pool, prog, impl_fnodes[k], mod_id, Vec.as_slice(impl_gparams), target_pat, is_gen, 0u32, inout strings, inout diags)
-                        var is_dup = false
-                        for gi in 0usize..Vec.len(got_fails) {
-                            if sema_bounds.pat_equal(ck, got_fails[gi], got_fp, 0u32) { is_dup = true break }
-                        }
-                        if !is_dup { Vec.push(inout got_fails, got_fp) }
+                        push_fail_pat_flattened(inout ck, got_fp, inout got_fails, 0u32)
                     }
                     var fails_ok = Vec.len(exp_fails) == Vec.len(got_fails)
                     if fails_ok {
@@ -1117,7 +1176,13 @@ fn walk_bound_methods_rec(
                                 for ci in 0usize..nc {
                                     let req_cap = ck.out[0usize].traits[usize.from(tid)].methods[mi].needs_caps[ci]
                                     if !sema_model.vec_contains_u32(avail_caps, req_cap) {
-                                        diag.error(inout diags, "E_SEMA_MISSING_CAP", ast.span_of(pool, node), "call to trait method requires missing capability")
+                                        let cname = if usize.from(req_cap) < Vec.len(ck.out[0usize].caps) {
+                                            String.as_str(ck.out[0usize].caps[usize.from(req_cap)].name_str)
+                                        } else {
+                                            "<cap>"
+                                        }
+                                        let msg = String.fmt("call to trait method requires capability '{}'", cname)
+                                        diag.error(inout diags, "E_SEMA_MISSING_CAP", ast.span_of(pool, node), String.as_str(msg))
                                     }
                                 }
                                 if Vec.len(ck.out[0usize].traits[usize.from(tid)].methods[mi].fail_type_nodes) > 0usize {

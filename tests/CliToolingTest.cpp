@@ -1852,3 +1852,160 @@ TEST(CliToolingTest, LspBootstrapIndexedReceiverAndStrTraitCompletions)
     EXPECT_FALSE(hasLabel(20, "fn"));
 #endif
 }
+
+TEST(CliToolingTest, LspBootstrapCodeActionsEndToEndOverPipes)
+{
+#if !(defined(__unix__) || defined(__APPLE__))
+    GTEST_SKIP() << "POSIX pipes are required for end-to-end LSP subprocess test";
+#else
+    using namespace CliToolingDetail;
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
+    const auto root = StriaTest::makeUniqueTempDir("stria_boot_lsp_ca");
+    ASSERT_FALSE(root.empty());
+    const StriaTest::TempDirGuard guard(root);
+
+    ASSERT_TRUE(
+        StriaTest::writeTextFile(guard.path() / "stria.toml", "[package]\nname = \"bootca\"\nversion = \"0.1.0\"\n"));
+    const auto mainPath = guard.path() / "src/main.stria";
+    const std::string uri = Stria::encodeFileUri(mainPath);
+
+    auto makeJsonStr = [](std::string_view s) -> std::string {
+        std::string out;
+        Stria::appendJsonString(out, s);
+        return out;
+    };
+
+    auto findLine0 = [](std::string_view src, std::string_view needle) -> uint32_t {
+        const size_t pos = src.find(needle);
+        if (pos == std::string_view::npos) {
+            return UINT32_MAX;
+        }
+        uint32_t ln = 0;
+        for (size_t i = 0; i < pos; ++i) {
+            if (src[i] == '\n') {
+                ++ln;
+            }
+        }
+        return ln;
+    };
+
+    auto applyEdits = [&](const JsonValue& action, std::string& text) -> bool {
+        const JsonValue* changes = findPath(&action, {"edit", "changes"});
+        if (changes == nullptr || changes->kind != JsonValue::Kind::Object) {
+            return false;
+        }
+        const JsonValue* edits = changes->find(uri);
+        if (edits == nullptr || edits->kind != JsonValue::Kind::Array || edits->arrVal.empty()) {
+            return false;
+        }
+        for (auto it = edits->arrVal.rbegin(); it != edits->arrVal.rend(); ++it) {
+            const JsonValue* sl = findPath(&(*it), {"range", "start", "line"});
+            const JsonValue* sc = findPath(&(*it), {"range", "start", "character"});
+            const JsonValue* el = findPath(&(*it), {"range", "end", "line"});
+            const JsonValue* ec = findPath(&(*it), {"range", "end", "character"});
+            const JsonValue* nt = findPath(&(*it), {"newText"});
+            if (sl == nullptr || sc == nullptr || el == nullptr || ec == nullptr || nt == nullptr
+                || sl->kind != JsonValue::Kind::Int || sc->kind != JsonValue::Kind::Int
+                || el->kind != JsonValue::Kind::Int || ec->kind != JsonValue::Kind::Int || sl->intVal < 0
+                || sc->intVal < 0 || el->intVal < 0 || ec->intVal < 0 || nt->kind != JsonValue::Kind::String) {
+                return false;
+            }
+            auto posToOff = [&](uint32_t l0, uint32_t c0) -> size_t {
+                uint32_t ln = 0;
+                size_t i = 0;
+                while (i < text.size() && ln < l0) {
+                    if (text[i] == '\n') {
+                        ++ln;
+                    }
+                    ++i;
+                }
+                return std::min(i + static_cast<size_t>(c0), text.size());
+            };
+            const size_t sOff = posToOff(static_cast<uint32_t>(sl->intVal), static_cast<uint32_t>(sc->intVal));
+            const size_t eOff = posToOff(static_cast<uint32_t>(el->intVal), static_cast<uint32_t>(ec->intVal));
+            if (sOff > eOff || eOff > text.size()) {
+                return false;
+            }
+            text.replace(sOff, eOff - sOff, nt->strVal);
+        }
+        return true;
+    };
+
+    auto runCase = [&](const std::string& src, std::string_view needle, std::string_view expectedTitle) {
+        ASSERT_TRUE(StriaTest::writeTextFile(mainPath, src));
+        const uint32_t line = findLine0(src, needle);
+        ASSERT_NE(line, UINT32_MAX);
+
+        std::string wire1;
+        wire1 += frameLsp(R"({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}})");
+        wire1 +=
+            frameLsp(R"({"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":)"
+                     + makeJsonStr(uri) + R"(,"languageId":"stria","version":1,"text":)" + makeJsonStr(src) + R"(}}})");
+        wire1 +=
+            frameLsp(R"({"jsonrpc":"2.0","id":2,"method":"textDocument/codeAction","params":{"textDocument":{"uri":)"
+                     + makeJsonStr(uri) + R"(},"range":{"start":{"line":)" + std::to_string(line)
+                     + R"(,"character":0},"end":{"line":)" + std::to_string(line)
+                     + R"(,"character":80}},"context":{"diagnostics":[]}}})");
+        wire1 += frameLsp(R"({"jsonrpc":"2.0","id":3,"method":"shutdown"})");
+        wire1 += frameLsp(R"({"jsonrpc":"2.0","method":"exit"})");
+
+        const auto proc1 = runWithStdin({STRIA_BIN_PATH, "lsp"}, wire1);
+        ASSERT_EQ(proc1.exitCode, 0) << proc1.stderrText;
+        std::vector<JsonValue> msgs1;
+        std::string decodeErr;
+        ASSERT_TRUE(decodeLspFrames(proc1.stdoutText, msgs1, decodeErr)) << decodeErr;
+
+        const JsonValue* acts = findPath(findResponseById(msgs1, 2), {"result"});
+        ASSERT_NE(acts, nullptr);
+        ASSERT_EQ(acts->kind, JsonValue::Kind::Array);
+        ASSERT_FALSE(acts->arrVal.empty()) << "expected code action for: " << expectedTitle;
+        const JsonValue* title = findPath(&acts->arrVal[0], {"title"});
+        ASSERT_NE(title, nullptr);
+        EXPECT_EQ(title->strVal, expectedTitle);
+
+        std::string fixed = src;
+        ASSERT_TRUE(applyEdits(acts->arrVal[0], fixed));
+
+        std::string wire2;
+        wire2 += frameLsp(R"({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}})");
+        wire2 +=
+            frameLsp(R"({"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":)"
+                     + makeJsonStr(uri) + R"(,"languageId":"stria","version":1,"text":)" + makeJsonStr(src) + R"(}}})");
+        wire2 += frameLsp(R"({"jsonrpc":"2.0","method":"textDocument/didChange","params":{"textDocument":{"uri":)"
+                          + makeJsonStr(uri) + R"(,"version":2},"contentChanges":[{"text":)" + makeJsonStr(fixed)
+                          + R"(}]}})");
+        wire2 += frameLsp(R"({"jsonrpc":"2.0","id":2,"method":"shutdown"})");
+        wire2 += frameLsp(R"({"jsonrpc":"2.0","method":"exit"})");
+
+        const auto proc2 = runWithStdin({STRIA_BIN_PATH, "lsp"}, wire2);
+        ASSERT_EQ(proc2.exitCode, 0) << proc2.stderrText;
+        std::vector<JsonValue> msgs2;
+        ASSERT_TRUE(decodeLspFrames(proc2.stdoutText, msgs2, decodeErr)) << decodeErr;
+        const JsonValue* lastDiags = nullptr;
+        for (const auto& m : msgs2) {
+            const JsonValue* meth = findPath(&m, {"method"});
+            if (meth != nullptr && meth->kind == JsonValue::Kind::String
+                && meth->strVal == "textDocument/publishDiagnostics") {
+                lastDiags = findPath(&m, {"params", "diagnostics"});
+            }
+        }
+        ASSERT_NE(lastDiags, nullptr);
+        EXPECT_TRUE(lastDiags->arrVal.empty()) << "fixed source had diagnostics:\n" << fixed;
+    };
+
+    runCase("module main\nfn f() -> u64 {\n    Clock.now_ns()\n}\nfn main() {}\n", "Clock.now_ns()",
+            "Add `needs Clock` to function signature");
+    runCase(
+        "module main\nfn f() -> u64 needs Alloc {\n    let _ = String.from_str(\"a\")\n    Clock.now_ns()\n}\nfn "
+        "main() {}\n",
+        "Clock.now_ns()", "Add `needs Clock` to function signature");
+    runCase(
+        "module main\nenum IoErr { Bad }\nfn g() -> i32 fails IoErr { fail IoErr.Bad }\nfn f() -> i32 {\n    "
+        "g()?\n}\nfn main() {}\n",
+        "g()?", "Add `fails IoErr` to function signature");
+    runCase(
+        "module main\nenum IoErr { Bad }\nfn g(x: i32) -> i32 fails IoErr { if x == 0 { fail IoErr.Bad } x }\nfn f(x: "
+        "i32) -> i32 requires(x > 0) ensures(true) {\n    g(x)?\n}\nfn main() {}\n",
+        "g(x)?", "Add `fails IoErr` to function signature");
+#endif
+}

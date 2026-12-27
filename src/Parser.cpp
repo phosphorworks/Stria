@@ -885,7 +885,23 @@ private:
         if (match(TokenKind::KwDistinct)) {
             flagBits |= kFlagDistinct;
         }
-        const NodeId target = parseType(false);
+        NodeId target = parseType(false);
+        if (check(TokenKind::Pipe)) {
+            if ((flagBits & kFlagDistinct) != 0) {
+                errorHere("E_PARSE_DISTINCT_UNION", "'distinct' type cannot be an error union");
+            }
+            const Span uStart = (target != kInvalidNode) ? m_ast.spans[target] : curSpan();
+            ScratchFrame unionFrame(m_scratch);
+            if (target != kInvalidNode) {
+                m_scratch.push_back(target);
+            }
+            while (match(TokenKind::Pipe)) {
+                m_scratch.push_back(parseType(false));
+            }
+            const NodeList uList = flushScratch(unionFrame.mark);
+            target = m_ast.add(NodeKind::TypeErrorUnion, mergeSpans(uStart, prevSpan()), kInvalidSym, 0, uList.start,
+                               uList.count);
+        }
         const NodeList list = flushScratch(itemMark);
         return m_ast.add(NodeKind::TypeDecl, mergeSpans(start, prevSpan()), name, flagBits, list.start, list.count,
                          target);

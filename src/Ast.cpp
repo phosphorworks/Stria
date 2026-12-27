@@ -170,6 +170,8 @@ const char* nodeKindName(NodeKind kind)
         return "TypeArray";
     case NodeKind::TypeTuple:
         return "TypeTuple";
+    case NodeKind::TypeErrorUnion:
+        return "TypeErrorUnion";
     case NodeKind::TypeFn:
         return "TypeFn";
     case NodeKind::Block:
@@ -347,6 +349,7 @@ void dumpNode(const AstPool& ast, NodeId id, const StringPool& strings, std::ost
     case NodeKind::ArrayExpr:
     case NodeKind::RaceExpr:
     case NodeKind::TypeTuple:
+    case NodeKind::TypeErrorUnion:
     case NodeKind::PatternTuple:
     case NodeKind::PatternStruct:
     case NodeKind::PatternOr:
@@ -508,6 +511,7 @@ NodeId cloneSubtreeImpl(AstPool& ast, NodeId root, std::vector<NodeId>& scratch)
     case NodeKind::ArrayExpr:
     case NodeKind::RaceExpr:
     case NodeKind::TypeTuple:
+    case NodeKind::TypeErrorUnion:
     case NodeKind::PatternTuple:
     case NodeKind::PatternStruct:
     case NodeKind::PatternOr:
