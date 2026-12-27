@@ -9,6 +9,7 @@ import ast
 import captures
 import emit_native_model
 import intern
+import native_bce
 import rvsdg
 import rvsdg_native
 import sema
@@ -266,7 +267,7 @@ pub fn is_local_len_mutated_in_expr(
     if nk == ast.NODE_CALL_EXPR {
         if is_local_len_mutated_in_expr(pool, sr, pool.c[idx], target_lid, target_captured) { return true }
         let tk = emit_native_model.node_tk(sr, id)
-        if tk == sema.TGT_CLOSURE_CALL { return true }
+        if (tk == sema.TGT_CLOSURE_CALL) or (tk == sema.TGT_CAP_CALL) { return true }
         if (tk == sema.TGT_FN) and target_captured { return true }
         let s = pool.a[idx]
         let c = pool.b[idx]
@@ -405,7 +406,7 @@ pub fn resolve_len_expr_slice_lid(in em: emit_native_model.NativeEmitter, in poo
     0u32
 }
 
-// Records provably-safe BCE facts implied by `cond_node` (or `!cond_node` when `negated` is true).
+// Records provably-safe BCE window, relational, and integer range facts implied by `cond_node` (or `!cond_node`).
 pub fn record_bce_facts_from_cond(
     inout em: emit_native_model.NativeEmitter,
     in pool: ast.AstPool,
@@ -414,133 +415,7 @@ pub fn record_bce_facts_from_cond(
     cond_node: u32,
     negated: bool,
 ) needs Alloc {
-    if cond_node == ast.INVALID_NODE { return }
-    let idx = usize.from(cond_node)
-    let nk = pool.kinds[idx]
-    if nk == ast.NODE_UNARY_EXPR {
-        if u8.trunc(pool.c[idx]) == token.TOK_BANG {
-            record_bce_facts_from_cond(inout em, pool, sr, strings, pool.a[idx], !negated)
-        }
-        return
-    }
-    if nk != ast.NODE_BINARY_EXPR { return }
-    let op = u8.trunc(pool.c[idx])
-    let lhs = pool.a[idx]
-    let rhs = pool.b[idx]
-
-    if (!negated) and (op == token.TOK_KW_AND) {
-        record_bce_facts_from_cond(inout em, pool, sr, strings, lhs, false)
-        bce_invalidate_mutated_in_expr(inout em, pool, sr, rhs)
-        record_bce_facts_from_cond(inout em, pool, sr, strings, rhs, false)
-        return
-    }
-    if negated and (op == token.TOK_KW_OR) {
-        record_bce_facts_from_cond(inout em, pool, sr, strings, lhs, true)
-        bce_invalidate_mutated_in_expr(inout em, pool, sr, rhs)
-        record_bce_facts_from_cond(inout em, pool, sr, strings, rhs, true)
-        return
-    }
-
-    // Normalize negated comparisons to their positive equivalent.
-    var eff_op = op
-    if negated {
-        if op == token.TOK_LT { eff_op = token.TOK_GT_EQ }
-        else if op == token.TOK_LT_EQ { eff_op = token.TOK_GT }
-        else if op == token.TOK_GT { eff_op = token.TOK_LT_EQ }
-        else if op == token.TOK_GT_EQ { eff_op = token.TOK_LT }
-        else { return }
-    }
-
-    let lty = emit_native_model.unwrap_distinct(sr.types, emit_native_model.node_ty(sr, lhs))
-    if (!emit_native_model.is_scalar_gp(sr.types, lty)) or types.is_signed_int(sr.types, lty) {
-        return
-    }
-
-    // Pattern A: len >= K or K <= len gives min_len(slice, K).
-    // Unsigned local comparisons a >= b also record ge_local(a, b).
-    if eff_op == token.TOK_GT_EQ {
-        let slid = resolve_len_expr_slice_lid(em, pool, sr, lhs)
-        if slid != 0u32 {
-            match emit_native_model.try_eval_const_gp(pool, sr, strings, rhs) {
-                .Some(k) => {
-                    if k > 0u64 { rvsdg_native.bce_record_min_len(inout em.bce, slid, k) }
-                }
-                .None => {}
-            }
-            return
-        }
-        if (lhs != ast.INVALID_NODE) and (pool.kinds[usize.from(lhs)] == ast.NODE_IDENT_EXPR) and
-            (emit_native_model.node_tk(sr, lhs) == sema.TGT_LOCAL) and (rhs != ast.INVALID_NODE) and
-            (pool.kinds[usize.from(rhs)] == ast.NODE_IDENT_EXPR) and (emit_native_model.node_tk(sr, rhs) == sema.TGT_LOCAL) {
-            rvsdg_native.bce_record_ge_local(inout em.bce, emit_native_model.node_tgt(sr, lhs), emit_native_model.node_tgt(sr, rhs))
-            return
-        }
-    }
-    if eff_op == token.TOK_LT_EQ {
-        let slid = resolve_len_expr_slice_lid(em, pool, sr, rhs)
-        if slid != 0u32 {
-            match emit_native_model.try_eval_const_gp(pool, sr, strings, lhs) {
-                .Some(k) => {
-                    if k > 0u64 { rvsdg_native.bce_record_min_len(inout em.bce, slid, k) }
-                }
-                .None => {}
-            }
-        } else if (lhs != ast.INVALID_NODE) and (pool.kinds[usize.from(lhs)] == ast.NODE_IDENT_EXPR) and
-            (emit_native_model.node_tk(sr, lhs) == sema.TGT_LOCAL) and (rhs != ast.INVALID_NODE) and
-            (pool.kinds[usize.from(rhs)] == ast.NODE_IDENT_EXPR) and (emit_native_model.node_tk(sr, rhs) == sema.TGT_LOCAL) {
-            rvsdg_native.bce_record_ge_local(inout em.bce, emit_native_model.node_tgt(sr, rhs), emit_native_model.node_tgt(sr, lhs))
-        }
-    }
-
-    // Pattern B: idx < len  ->  window(idx, slice, 1).
-    if eff_op == token.TOK_LT {
-        let slid = resolve_len_expr_slice_lid(em, pool, sr, rhs)
-        if (slid != 0u32) and (lhs != ast.INVALID_NODE) and (pool.kinds[usize.from(lhs)] == ast.NODE_IDENT_EXPR) and
-            (emit_native_model.node_tk(sr, lhs) == sema.TGT_LOCAL) {
-            rvsdg_native.bce_record_window(inout em.bce, emit_native_model.node_tgt(sr, lhs), slid, 1u64)
-            return
-        }
-    }
-
-    // Pattern C: idx <= (len - K) or idx <= (len -% K) when len >= K is proven -> window(idx, slice, K).
-    if (eff_op == token.TOK_LT_EQ) and (lhs != ast.INVALID_NODE) and
-        (pool.kinds[usize.from(lhs)] == ast.NODE_IDENT_EXPR) and (emit_native_model.node_tk(sr, lhs) == sema.TGT_LOCAL) and
-        (rhs != ast.INVALID_NODE) and (pool.kinds[usize.from(rhs)] == ast.NODE_BINARY_EXPR) {
-        let rop = u8.trunc(pool.c[usize.from(rhs)])
-        if (rop == token.TOK_MINUS) or (rop == token.TOK_MINUS_PERCENT) {
-            let slid = resolve_len_expr_slice_lid(em, pool, sr, pool.a[usize.from(rhs)])
-            if slid != 0u32 {
-                match emit_native_model.try_eval_const_gp(pool, sr, strings, pool.b[usize.from(rhs)]) {
-                    .Some(k) => {
-                        let safe_sub = (rop == token.TOK_MINUS) or rvsdg_native.bce_has_min_len(em.bce, slid, k)
-                        if safe_sub and (k > 0u64) {
-                            rvsdg_native.bce_record_window(inout em.bce, emit_native_model.node_tgt(sr, lhs), slid, k)
-                        }
-                    }
-                    .None => {}
-                }
-            }
-        }
-    }
-
-    // Pattern D: (idx + K) <= len (checked + traps on wrap) -> window(idx, slice, K).
-    if (eff_op == token.TOK_LT_EQ) and (lhs != ast.INVALID_NODE) and
-        (pool.kinds[usize.from(lhs)] == ast.NODE_BINARY_EXPR) and
-        (u8.trunc(pool.c[usize.from(lhs)]) == token.TOK_PLUS) {
-        let slid = resolve_len_expr_slice_lid(em, pool, sr, rhs)
-        let ilhs = pool.a[usize.from(lhs)]
-        if (slid != 0u32) and (ilhs != ast.INVALID_NODE) and
-            (pool.kinds[usize.from(ilhs)] == ast.NODE_IDENT_EXPR) and (emit_native_model.node_tk(sr, ilhs) == sema.TGT_LOCAL) {
-            match emit_native_model.try_eval_const_gp(pool, sr, strings, pool.b[usize.from(lhs)]) {
-                .Some(k) => {
-                    if k > 0u64 {
-                        rvsdg_native.bce_record_window(inout em.bce, emit_native_model.node_tgt(sr, ilhs), slid, k)
-                    }
-                }
-                .None => {}
-            }
-        }
-    }
+    native_bce.bce_record_cond_facts(inout em.bce, pool, sr, strings, cond_node, negated)
 }
 
 // Fail-closed invalidation of all BCE facts referencing locals mutated anywhere in expr.
@@ -636,7 +511,7 @@ pub fn bce_invalidate_mutated_in_expr(inout em: emit_native_model.NativeEmitter,
     if nk == ast.NODE_CALL_EXPR {
         bce_invalidate_mutated_in_expr(inout em, pool, sr, pool.c[idx])
         let tk = emit_native_model.node_tk(sr, id)
-        if (tk == sema.TGT_CLOSURE_CALL) or ((tk == sema.TGT_FN) and em.has_closures) {
+        if (tk == sema.TGT_CLOSURE_CALL) or (tk == sema.TGT_CAP_CALL) or ((tk == sema.TGT_FN) and em.has_closures) {
             rvsdg_native.bce_clear(inout em.bce)
             return
         }
@@ -757,9 +632,12 @@ pub fn bce_invalidate_mutated_in_block(inout em: emit_native_model.NativeEmitter
         } else if (k == ast.NODE_RETURN_STMT) or (k == ast.NODE_BREAK_STMT) or (k == ast.NODE_EXPR_STMT) or
             (k == ast.NODE_DEFER_STMT) or (k == ast.NODE_ERRDEFER_STMT) {
             bce_invalidate_mutated_in_expr(inout em, pool, sr, pool.a[si])
-        } else if (k == ast.NODE_SCOPE_STMT) or (k == ast.NODE_WEAK_STMT) {
+        } else if k == ast.NODE_SCOPE_STMT {
             bce_invalidate_mutated_in_block(inout em, pool, sr, pool.a[si])
+        } else if k == ast.NODE_WEAK_STMT {
+            bce_invalidate_mutated_in_expr(inout em, pool, sr, pool.a[si])
             bce_invalidate_mutated_in_block(inout em, pool, sr, pool.b[si])
+            bce_invalidate_mutated_in_block(inout em, pool, sr, pool.c[si])
         } else if k == ast.NODE_CONTINUE_STMT {
             // No mutations.
         } else if k == ast.NODE_BLOCK {
@@ -771,15 +649,7 @@ pub fn bce_invalidate_mutated_in_block(inout em: emit_native_model.NativeEmitter
 }
 
 pub fn is_block_diverging(in pool: ast.AstPool, in sr: sema.SemaResult, blk: u32) -> bool {
-    if blk == ast.INVALID_NODE { return false }
-    if emit_native_model.node_ty(sr, blk) == types.TY_NEVER { return true }
-    let bi = usize.from(blk)
-    let st_s = pool.a[bi]
-    let st_c = pool.b[bi]
-    if st_c == 0u32 { return false }
-    let last = emit_native_model.list_item(pool, st_s, st_c - 1u32)
-    let lk = pool.kinds[usize.from(last)]
-    (lk == ast.NODE_RETURN_STMT) or (lk == ast.NODE_BREAK_STMT) or (lk == ast.NODE_CONTINUE_STMT)
+    native_bce.bce_is_block_diverging(pool, sr, blk)
 }
 
 pub fn is_index_proven_in_bounds(
@@ -1423,6 +1293,9 @@ pub fn can_emit_sibling_tailcall(
         return false
     }
     if (Vec.len(em.cleanups) != 0usize) or (em.cur_err_ty != types.TY_ERROR) or (sr.fns[fidx].error_type != types.TY_ERROR) {
+        return false
+    }
+    if Vec.len(sr.fns[em.cur_fn_idx].ensures_exprs) != 0usize {
         return false
     }
     if !ret_types_match_for_tailcall(sr.types, em.cur_ret_ty, sr.fns[fidx].return_type) {

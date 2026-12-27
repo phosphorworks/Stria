@@ -453,19 +453,36 @@ fn check_stmt(
     }
 
     if sk == ast.NODE_RETURN_STMT {
+        if ck.in_contract {
+            diag.error(inout diags, "E_SEMA_CONTRACT_CONTROL_FLOW", sp, "'return' is forbidden inside a 'requires' or 'ensures' contract")
+            return types.TY_NEVER
+        }
         if ck.defer_depth > 0u32 {
             diag.error(inout diags, "E_SEMA_DEFER_CONTROL_FLOW", sp, "'return' is forbidden inside 'defer' or 'errdefer'")
             return types.TY_NEVER
         }
         let val = pool.a[usize.from(stmt)]
+        var vt = types.TY_UNIT
         if val != ast.INVALID_NODE {
             let ret_hint = ck.cur_return_type
-            let vt = check_expr(inout ck, pool, prog, val, ret_hint, inout strings, inout diags)
+            vt = check_expr(inout ck, pool, prog, val, ret_hint, inout strings, inout diags)
             sema_model.check_assignable(ck, ck.cur_return_type, vt, ast.span_of(pool, val), "return value", strings, inout diags)
             sema_ownership.check_returned_view_escape(ck, pool, val, vt, ast.span_of(pool, val), strings, inout diags)
             sema_ownership.consume_value_if_affine(inout ck, pool, val, strings, inout diags)
         } else if ck.cur_return_type != types.TY_UNIT {
             diag.error(inout diags, "E_SEMA_MISSING_RETURN_VALUE", sp, "missing return value in function returning non-unit type")
+        }
+        if (vt != types.TY_NEVER) and (!ck.in_lambda) and (ck.cur_fn_idx != sema_model.INVALID_INDEX) and
+            (usize.from(ck.cur_fn_idx) < Vec.len(ck.out[0usize].fns)) {
+            let cfi = usize.from(ck.cur_fn_idx)
+            let pn = Vec.len(ck.out[0usize].fns[cfi].params)
+            for pi in 0usize..pn {
+                let plid = ck.out[0usize].fns[cfi].params[pi].local_id
+                if (plid != 0u32) and sema_ownership.local_moved_of(ck, plid) and
+                    (!sema_model.vec_contains_u32(ck.fn_moved_on_return, plid)) {
+                    Vec.push(inout ck.fn_moved_on_return, plid)
+                }
+            }
         }
         sema_ownership.check_exit_defers(ck, ck.fn_scope_floor, false, strings, inout diags)
         sema_ownership.check_all_linear_consumed_before_return(ck, sp, strings, inout diags)
@@ -474,6 +491,10 @@ fn check_stmt(
     }
 
     if (sk == ast.NODE_BREAK_STMT) or (sk == ast.NODE_CONTINUE_STMT) {
+        if ck.in_contract {
+            diag.error(inout diags, "E_SEMA_CONTRACT_CONTROL_FLOW", sp, "loop control flow is forbidden inside a 'requires' or 'ensures' contract")
+            return types.TY_NEVER
+        }
         if ck.defer_depth > 0u32 {
             diag.error(inout diags, "E_SEMA_DEFER_CONTROL_FLOW", sp, "loop control flow is forbidden inside 'defer' or 'errdefer'")
             return types.TY_NEVER
@@ -1637,6 +1658,10 @@ fn check_expr(
     }
 
     if nk == ast.NODE_FAIL_EXPR {
+        if ck.in_contract {
+            diag.error(inout diags, "E_SEMA_CONTRACT_CONTROL_FLOW", sp, "'fail' is forbidden inside a 'requires' or 'ensures' contract")
+            return types.TY_NEVER
+        }
         if ck.defer_depth > 0u32 {
             diag.error(inout diags, "E_SEMA_DEFER_CONTROL_FLOW", sp, "'fail' is forbidden inside 'defer' or 'errdefer'")
             return types.TY_NEVER
@@ -1676,6 +1701,10 @@ fn check_expr(
     }
 
     if nk == ast.NODE_TRY_EXPR {
+        if ck.in_contract {
+            diag.error(inout diags, "E_SEMA_CONTRACT_CONTROL_FLOW", sp, "'?' is forbidden inside a 'requires' or 'ensures' contract")
+            return types.TY_ERROR
+        }
         if ck.defer_depth > 0u32 {
             diag.error(inout diags, "E_SEMA_DEFER_CONTROL_FLOW", sp, "'?' is forbidden inside 'defer' or 'errdefer'")
             return types.TY_ERROR
@@ -2449,12 +2478,16 @@ fn check_lambda_expr(
     let prev_poly_hint = ck.poly_fails_hint
     let prev_infer_fails = ck.infer_lambda_fails
     let prev_inferred = sema_model.copy_vec_u32(ck.inferred_lambda_fails)
+    let prev_in_contract = ck.in_contract
+    let prev_in_lambda = ck.in_lambda
 
     ck.cur_return_type = if r_hint != types.TY_ERROR { r_hint } else { types.TY_UNIT }
     ck.cur_fail_types = sema_model.copy_vec_u32(lam_fail_types)
     ck.cur_error_type = lam_err_ty
     ck.in_poly_fails_fn = false
     ck.poly_fails_hint = false
+    ck.in_contract = false
+    ck.in_lambda = true
     ck.infer_lambda_fails = (!has_explicit_fails) and prev_poly_hint
     Vec.clear(inout ck.inferred_lambda_fails)
     for ni in 0usize..Vec.len(lam_needs) {
@@ -2484,6 +2517,8 @@ fn check_lambda_expr(
     ck.active_caps = move prev_caps
     ck.in_poly_fails_fn = prev_poly_fn
     ck.poly_fails_hint = prev_poly_hint
+    ck.in_contract = prev_in_contract
+    ck.in_lambda = prev_in_lambda
     ck.infer_lambda_fails = prev_infer_fails
     ck.inferred_lambda_fails = move prev_inferred
     sema_ownership.pop_scope(inout ck, body_ty != types.TY_NEVER, strings, inout diags)
@@ -5843,6 +5878,35 @@ fn check_fn_body(
         p_idx = p_idx + 1usize
     }
 
+    // Type-check requires(...) at entry and collect ensures(...) for post-body checking.
+    ck.in_contract = false
+    ck.contract_local_limit = 0u32
+    ck.in_lambda = false
+    Vec.clear(inout ck.fn_moved_on_return)
+    var ens_exprs = Vec.[u32].new()
+    for i in 0u32..lc {
+        let item = sema_model.list_item(pool, ls, i)
+        if (item == ast.INVALID_NODE) or (pool.kinds[usize.from(item)] != ast.NODE_CONTRACT) { continue }
+        let expr = pool.a[usize.from(item)]
+        if expr == ast.INVALID_NODE { continue }
+        let cname = intern.get(strings, pool.names[usize.from(item)])
+        if cname == "requires" {
+            let saved_moved_req = sema_model.copy_vec_u8(ck.local_moved)
+            let saved_lin_req = sema_model.copy_vec_u8(ck.local_linear_consumed)
+            let prev_contract_limit = ck.contract_local_limit
+            ck.contract_local_limit = u32.trunc(Vec.len(ck.out[0usize].locals))
+            ck.in_contract = true
+            let cty = check_expr(inout ck, pool, prog, expr, types.TY_BOOL, inout strings, inout diags)
+            ck.in_contract = false
+            ck.contract_local_limit = prev_contract_limit
+            sema_ownership.restore_move_state(inout ck, saved_moved_req, saved_lin_req, true)
+            sema_model.check_assignable(ck, types.TY_BOOL, cty, ast.span_of(pool, expr), "'requires' contract", strings, inout diags)
+            Vec.push(inout ck.out[0usize].fns[fi].requires_exprs, expr)
+        } else if cname == "ensures" {
+            Vec.push(inout ens_exprs, expr)
+        }
+    }
+
     let body = pool.extra[usize.from(decl)]
     let ret_hint = ck.cur_return_type
     let body_ty = check_block(inout ck, pool, prog, body, ret_hint, inout strings, inout diags)
@@ -5853,7 +5917,53 @@ fn check_fn_body(
     if ck.out[0usize].fns[fi].is_tailcall {
         sema_ownership.verify_tailcall_body(inout ck, pool, fn_idx, body, strings, inout diags)
     }
+    if Vec.len(ens_exprs) > 0usize {
+        let saved_moved_ens = sema_model.copy_vec_u8(ck.local_moved)
+        let saved_lin_ens = sema_model.copy_vec_u8(ck.local_linear_consumed)
+        if body_ty == types.TY_NEVER {
+            for mi in 0usize..Vec.len(ck.local_moved) {
+                ck.local_moved[mi] = 0u8
+            }
+        }
+        let mr_n = Vec.len(ck.fn_moved_on_return)
+        for mri in 0usize..mr_n {
+            let mlid = ck.fn_moved_on_return[mri]
+            sema_ownership.set_local_moved(inout ck, mlid, 1u8)
+        }
+        sema_ownership.push_scope(inout ck)
+        if (ck.cur_return_type != types.TY_UNIT) and (ck.cur_return_type != types.TY_NEVER) and (ck.cur_return_type != types.TY_ERROR) {
+            let res_sym = intern.intern(inout strings, "result")
+            let res_ret_ty = ck.cur_return_type
+            let res_lid = sema_ownership.add_local(
+                inout ck,
+                res_sym,
+                res_ret_ty,
+                ast.span_of(pool, decl),
+                false,
+                false,
+                false,
+                true,
+            )
+            ck.out[0usize].fns[fi].ensures_result_local_id = res_lid
+        }
+        let prev_contract_limit = ck.contract_local_limit
+        ck.contract_local_limit = u32.trunc(Vec.len(ck.out[0usize].locals))
+        ck.in_contract = true
+        for ei in 0usize..Vec.len(ens_exprs) {
+            let expr = ens_exprs[ei]
+            let cty = check_expr(inout ck, pool, prog, expr, types.TY_BOOL, inout strings, inout diags)
+            sema_model.check_assignable(ck, types.TY_BOOL, cty, ast.span_of(pool, expr), "'ensures' contract", strings, inout diags)
+            Vec.push(inout ck.out[0usize].fns[fi].ensures_exprs, expr)
+        }
+        ck.in_contract = false
+        ck.contract_local_limit = prev_contract_limit
+        sema_ownership.pop_scope(inout ck, false, strings, inout diags)
+        sema_ownership.restore_move_state(inout ck, saved_moved_ens, saved_lin_ens, true)
+    }
     sema_ownership.pop_scope(inout ck, body_ty != types.TY_NEVER, strings, inout diags)
+    Vec.clear(inout ck.fn_moved_on_return)
+    ck.in_contract = false
+    ck.contract_local_limit = 0u32
     ck.cur_fn_idx = sema_model.INVALID_INDEX
     ck.in_kernel = false
 }

@@ -209,11 +209,11 @@ pub fn bce_copy_from(inout dst: BceState, in src: BceState) needs Alloc {
     native_bce.bce_copy_from(inout dst, src)
 }
 
-pub fn bce_mark(in st: BceState) -> BceMark {
+pub fn bce_mark(in st: BceState) -> BceMark needs Alloc {
     native_bce.bce_mark(st)
 }
 
-pub fn bce_restore(inout st: BceState, m: BceMark) {
+pub fn bce_restore(inout st: BceState, in m: BceMark) needs Alloc {
     native_bce.bce_restore(inout st, m)
 }
 
@@ -811,4 +811,38 @@ test "cpuid detection and gvn canonicalization invalidation work cleanly" {
         .Some(_) => assert(false),
         .None => {}
     }
+}
+
+test "native_bce range tracking, relational tightening, and tombstone-safe invalidation" {
+    var st = native_bce.new_bce_state()
+    // Record signed i64 relation local 1 < local 2 so local 1 tightens hi_s to I64_MAX - 1.
+    native_bce.bce_record_lt_local(inout st, 1u32, 2u32, true)
+    assert(native_bce.bce_is_lt_local(st, 1u32, 2u32, true))
+    assert(native_bce.bce_is_le_local(st, 1u32, 2u32, true))
+    assert(!native_bce.bce_is_lt_local(st, 2u32, 1u32, true))
+    let r1 = native_bce.bce_query_local_range(st, 1u32, true, 64u32)
+    assert(r1.valid)
+    assert(r1.hi_s == (9223372036854775807 - 1))
+
+    // Verify that invalidating local 1 in a cloned branch does not leak facts after restore.
+    let saved = native_bce.bce_clone(st)
+    let m = native_bce.bce_mark(st)
+    native_bce.bce_record_range_s(inout st, 3u32, 1, 100, true, true)
+    native_bce.bce_invalidate_local(inout st, 1u32)
+    assert(!native_bce.bce_is_lt_local(st, 1u32, 2u32, true))
+    let r3_in = native_bce.bce_query_local_range(st, 3u32, true, 64u32)
+    assert(r3_in.non_zero and r3_in.not_neg_one and (r3_in.lo_s == 1) and (r3_in.hi_s == 100))
+    native_bce.bce_restore(inout st, m)
+    let r3_after = native_bce.bce_query_local_range(st, 3u32, true, 64u32)
+    assert((!r3_after.non_zero) and (!r3_after.not_neg_one))
+    native_bce.bce_copy_from(inout st, saved)
+    assert(native_bce.bce_is_lt_local(st, 1u32, 2u32, true))
+
+    // Verify that signed d != 0 does not imply d != -1 while d > 0 implies both.
+    native_bce.bce_record_range_s(inout st, 4u32, -9223372036854775807 - 1, 9223372036854775807, true, false)
+    let r4 = native_bce.bce_query_local_range(st, 4u32, true, 64u32)
+    assert(r4.non_zero and (!r4.not_neg_one))
+    native_bce.bce_record_range_s(inout st, 5u32, 1, 9223372036854775807, false, false)
+    let r5 = native_bce.bce_query_local_range(st, 5u32, true, 64u32)
+    assert(r5.non_zero and r5.not_neg_one)
 }
