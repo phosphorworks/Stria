@@ -1,0 +1,1435 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+module c_header
+
+import manifest
+import std/text/str as tstr
+import sys/os as os
+
+const U64_MAX: u64 = 18446744073709551615u64
+
+pub const MACRO_INT: u8 = 0u8
+pub const MACRO_UINT: u8 = 1u8
+pub const MACRO_STR: u8 = 2u8
+
+pub struct CTypeSpec {
+    base_name: String,
+    display_type: String,
+    ptr_depth: u32,
+    is_const: bool,
+    is_pointee_const: bool,
+    is_ref: bool,
+    is_plain_char: bool,
+}
+
+pub struct HeaderParam {
+    name: String,
+    type_spec: CTypeSpec,
+}
+
+pub struct HeaderFunc {
+    name: String,
+    owner: String,
+    is_ctor: bool,
+    is_dtor: bool,
+    is_const: bool,
+    is_deleted: bool,
+    is_static: bool,
+    is_noexcept: bool,
+    is_variadic: bool,
+    return_spec: CTypeSpec,
+    params: Vec[HeaderParam],
+}
+
+pub struct HeaderField {
+    name: String,
+    type_spec: CTypeSpec,
+    is_public: bool,
+}
+
+pub struct HeaderRecord {
+    name: String,
+    kind: String,
+    is_union: bool,
+    is_opaque: bool,
+    trivially_copyable: bool,
+    standard_layout: bool,
+    fields: Vec[HeaderField],
+    ctors: Vec[HeaderFunc],
+    methods: Vec[HeaderFunc],
+}
+
+pub struct HeaderEnumVal {
+    name: String,
+    value: i64,
+}
+
+pub struct HeaderEnum {
+    name: String,
+    is_scoped: bool,
+    underlying_type: String,
+    values: Vec[HeaderEnumVal],
+}
+
+pub struct HeaderTypedef {
+    name: String,
+    target: String,
+}
+
+pub struct HeaderMacro {
+    name: String,
+    kind: u8,
+    int_val: i64,
+    uint_val: u64,
+    str_val: String,
+}
+
+pub struct ParsedHeader {
+    records: Vec[HeaderRecord],
+    enums: Vec[HeaderEnum],
+    typedefs: Vec[HeaderTypedef],
+    funcs: Vec[HeaderFunc],
+    macros: Vec[HeaderMacro],
+}
+
+pub struct HeaderRequest {
+    header_name: String,
+    include_dirs: Vec[String],
+}
+
+pub fn is_c_ident_start(c: u8) -> bool {
+    ((c >= 'a') and (c <= 'z')) or ((c >= 'A') and (c <= 'Z')) or (c == '_')
+}
+
+pub fn is_c_ident_cont(c: u8) -> bool {
+    is_c_ident_start(c) or ((c >= '0') and (c <= '9'))
+}
+
+fn hex_digit_val(c: u8) -> Option[u8] {
+    if (c >= '0') and (c <= '9') {
+        return Option.[u8].Some(c - '0')
+    }
+    if (c >= 'a') and (c <= 'f') {
+        return Option.[u8].Some((c - 'a') + 10u8)
+    }
+    if (c >= 'A') and (c <= 'F') {
+        return Option.[u8].Some((c - 'A') + 10u8)
+    }
+    Option.[u8].None
+}
+
+fn void_type_spec() -> CTypeSpec needs Alloc {
+    CTypeSpec.{
+        base_name: String.from_str("void"),
+        display_type: String.from_str("void"),
+        ptr_depth: 0u32,
+        is_const: false,
+        is_pointee_const: false,
+        is_ref: false,
+        is_plain_char: false,
+    }
+}
+
+pub fn is_safe_system_path(value: Str) -> bool {
+    let n = Slice.len(value)
+    if (n == 0usize) or (value[0usize] == '-') {
+        return false
+    }
+    (!manifest.has_unsafe_path_chars(value)) and (!manifest.has_traversal_segment(value))
+}
+
+pub fn is_direct_header_path(p: Str) -> bool {
+    if !os.file_exists(p) {
+        return false
+    }
+    let fname = manifest.path_filename(p)
+    if fname == "stria.toml" {
+        return false
+    }
+    !manifest.ends_with(fname, ".stria")
+}
+
+pub fn resolve_header_path(
+    header_name: Str,
+    in include_dirs: Vec[String],
+    search_system: bool,
+) -> Option[String] needs Alloc {
+    if !is_safe_system_path(header_name) {
+        return Option.[String].None
+    }
+    if (!search_system) and (!manifest.is_safe_relative_path(header_name)) {
+        return Option.[String].None
+    }
+    if search_system and (Slice.len(header_name) > 0usize) and (header_name[0usize] == '/') and os.file_exists(header_name) {
+        return Option.[String].Some(manifest.path_normalize(header_name))
+    }
+    let dc = Vec.len(include_dirs)
+    for i in 0usize..dc {
+        let cand = manifest.path_join(String.as_str(include_dirs[i]), header_name)
+        if os.file_exists(String.as_str(cand)) {
+            return Option.[String].Some(manifest.path_normalize(String.as_str(cand)))
+        }
+    }
+    if search_system {
+        let sys1 = manifest.path_join("/usr/include", header_name)
+        if os.file_exists(String.as_str(sys1)) {
+            return Option.[String].Some(manifest.path_normalize(String.as_str(sys1)))
+        }
+        let sys2 = manifest.path_join("/usr/local/include", header_name)
+        if os.file_exists(String.as_str(sys2)) {
+            return Option.[String].Some(manifest.path_normalize(String.as_str(sys2)))
+        }
+    }
+    Option.[String].None
+}
+
+pub fn resolve_header_file(in req: HeaderRequest) -> Option[String] needs Alloc {
+    resolve_header_path(String.as_str(req.header_name), req.include_dirs, true)
+}
+
+pub fn strip_c_comments(src: Str) -> String needs Alloc {
+    let n = Slice.len(src)
+    var out = String.with_capacity(n)
+    var i: usize = 0usize
+    loop {
+        if i >= n { break }
+        let c = src[i]
+        if (c == '"') or (c == '\'') {
+            let quote = c
+            String.push_str(inout out, Slice.sub(src, i, i + 1usize))
+            i = i + 1usize
+            loop {
+                if i >= n { break }
+                let ch = src[i]
+                String.push_str(inout out, Slice.sub(src, i, i + 1usize))
+                i = i + 1usize
+                if (ch == '\\') and (i < n) {
+                    String.push_str(inout out, Slice.sub(src, i, i + 1usize))
+                    i = i + 1usize
+                } else if ch == quote {
+                    break
+                }
+            }
+            continue
+        }
+        if (c == '/') and ((i + 1usize) < n) and (src[i + 1usize] == '/') {
+            i = i + 2usize
+            loop {
+                if (i >= n) or (src[i] == '\n') { break }
+                i = i + 1usize
+            }
+            continue
+        }
+        if (c == '/') and ((i + 1usize) < n) and (src[i + 1usize] == '*') {
+            i = i + 2usize
+            var emitted_nl = false
+            loop {
+                if i >= n { break }
+                if (src[i] == '*') and ((i + 1usize) < n) and (src[i + 1usize] == '/') {
+                    i = i + 2usize
+                    break
+                }
+                if src[i] == '\n' {
+                    String.push_str(inout out, "\n")
+                    emitted_nl = true
+                }
+                i = i + 1usize
+            }
+            if !emitted_nl {
+                String.push_str(inout out, " ")
+            }
+            continue
+        }
+        String.push_str(inout out, Slice.sub(src, i, i + 1usize))
+        i = i + 1usize
+    }
+    out
+}
+
+pub fn unquote_c_string(raw: Str) -> Option[String] needs Alloc {
+    let n = Slice.len(raw)
+    if (n < 2usize) or (raw[0usize] != '"') or (raw[n - 1usize] != '"') {
+        return Option.[String].None
+    }
+    var out = String.with_capacity(n - 2usize)
+    var i: usize = 1usize
+    let limit = n - 1usize
+    loop {
+        if i >= limit { break }
+        if raw[i] == '"' {
+            return Option.[String].None
+        }
+        if raw[i] == '\\' {
+            if (i + 1usize) >= limit {
+                return Option.[String].None
+            }
+            i = i + 1usize
+            let ch = raw[i]
+            if ch == 'n' {
+                String.push_str(inout out, "\n")
+            } else if ch == 't' {
+                String.push_str(inout out, "\t")
+            } else if ch == 'r' {
+                String.push_str(inout out, "\r")
+            } else if ch == '0' {
+                var z: [u8; 1] = [0u8]
+                String.push_str(inout out, Slice.as_view(z))
+            } else if (ch == 'x') and ((i + 2usize) < limit) {
+                match (hex_digit_val(raw[i + 1usize]), hex_digit_val(raw[i + 2usize])) {
+                    (.Some(hi), .Some(lo)) => {
+                        var b: [u8; 1] = [(hi << 4u8) | lo]
+                        String.push_str(inout out, Slice.as_view(b))
+                        i = i + 2usize
+                    }
+                    _ => {
+                        String.push_str(inout out, Slice.sub(raw, i, i + 1usize))
+                    }
+                }
+            } else {
+                String.push_str(inout out, Slice.sub(raw, i, i + 1usize))
+            }
+        } else {
+            String.push_str(inout out, Slice.sub(raw, i, i + 1usize))
+        }
+        i = i + 1usize
+    }
+    Option.[String].Some(move out)
+}
+
+pub fn tokenize_c_decl(s: Str) -> Vec[String] needs Alloc {
+    var toks = Vec.[String].new()
+    let n = Slice.len(s)
+    var i: usize = 0usize
+    loop {
+        if i >= n { break }
+        let c = s[i]
+        if (c == ' ') or (c == '\t') or (c == '\r') or (c == '\n') {
+            i = i + 1usize
+            continue
+        }
+        if is_c_ident_start(c) {
+            let st = i
+            loop {
+                if (i >= n) or (!is_c_ident_cont(s[i])) { break }
+                i = i + 1usize
+            }
+            Vec.push(inout toks, String.from_str(Slice.sub(s, st, i)))
+            continue
+        }
+        if (c >= '0') and (c <= '9') {
+            let st = i
+            loop {
+                if (i >= n) or (!is_c_ident_cont(s[i])) { break }
+                i = i + 1usize
+            }
+            Vec.push(inout toks, String.from_str(Slice.sub(s, st, i)))
+            continue
+        }
+        if (c == '"') or (c == '\'') {
+            let quote = c
+            let st = i
+            i = i + 1usize
+            var esc = false
+            loop {
+                if i >= n { break }
+                let ch = s[i]
+                i = i + 1usize
+                if esc {
+                    esc = false
+                } else if ch == '\\' {
+                    esc = true
+                } else if ch == quote {
+                    break
+                }
+            }
+            Vec.push(inout toks, String.from_str(Slice.sub(s, st, i)))
+            continue
+        }
+        if (c == '.') and ((i + 2usize) < n) and (s[i + 1usize] == '.') and (s[i + 2usize] == '.') {
+            Vec.push(inout toks, String.from_str("..."))
+            i = i + 3usize
+            continue
+        }
+        if (c == ':') and ((i + 1usize) < n) and (s[i + 1usize] == ':') {
+            Vec.push(inout toks, String.from_str("::"))
+            i = i + 2usize
+            continue
+        }
+        Vec.push(inout toks, String.from_str(Slice.sub(s, i, i + 1usize)))
+        i = i + 1usize
+    }
+    toks
+}
+
+pub fn parse_c_int_literal(s: Str) -> (bool, bool, i64, u64) {
+    let trimmed = manifest.trim(s)
+    let n = Slice.len(trimmed)
+    if n == 0usize { return (false, false, 0i64, 0u64) }
+    var i: usize = 0usize
+    var neg = false
+    if trimmed[0usize] == '-' {
+        neg = true
+        i = 1usize
+    } else if trimmed[0usize] == '+' {
+        i = 1usize
+    }
+    if i >= n { return (false, false, 0i64, 0u64) }
+    var base: u64 = 10u64
+    var any = false
+    if ((i + 2usize) <= n) and (trimmed[i] == '0') and ((trimmed[i + 1usize] == 'x') or (trimmed[i + 1usize] == 'X')) {
+        base = 16u64
+        i = i + 2usize
+    } else if ((i + 2usize) <= n) and (trimmed[i] == '0') and ((trimmed[i + 1usize] == 'b') or (trimmed[i + 1usize] == 'B')) {
+        base = 2u64
+        i = i + 2usize
+    } else if (trimmed[i] == '0') and ((i + 1usize) < n) and (trimmed[i + 1usize] >= '0') and (trimmed[i + 1usize] <= '9') {
+        base = 8u64
+        i = i + 1usize
+        any = true
+    }
+    var val: u64 = 0u64
+    var saw_u = false
+    var l_cnt: u32 = 0u32
+    var in_suffix = false
+    loop {
+        if i >= n { break }
+        let c = trimmed[i]
+        if (c == 'u') or (c == 'U') {
+            if (!any) or saw_u { return (false, false, 0i64, 0u64) }
+            saw_u = true
+            in_suffix = true
+            i = i + 1usize
+            continue
+        }
+        if (c == 'l') or (c == 'L') {
+            if (!any) or (l_cnt >= 2u32) { return (false, false, 0i64, 0u64) }
+            l_cnt = l_cnt + 1u32
+            in_suffix = true
+            i = i + 1usize
+            continue
+        }
+        if in_suffix {
+            return (false, false, 0i64, 0u64)
+        }
+        var d: u64 = 99u64
+        if (c >= '0') and (c <= '9') {
+            d = u64.from(c - '0')
+        } else if (base == 16u64) and (c >= 'a') and (c <= 'f') {
+            d = 10u64 + u64.from(c - 'a')
+        } else if (base == 16u64) and (c >= 'A') and (c <= 'F') {
+            d = 10u64 + u64.from(c - 'A')
+        } else {
+            return (false, false, 0i64, 0u64)
+        }
+        if d >= base { return (false, false, 0i64, 0u64) }
+        if val > ((U64_MAX - d) / base) { return (false, false, 0i64, 0u64) }
+        val = (val * base) + d
+        any = true
+        i = i + 1usize
+    }
+    if !any { return (false, false, 0i64, 0u64) }
+    if neg {
+        if saw_u or (val > 9223372036854775808u64) {
+            return (false, false, 0i64, 0u64)
+        }
+        let sv = 0i64 -% i64.trunc(val)
+        return (true, false, sv, 0u64)
+    }
+    if saw_u or (val > 9223372036854775807u64) {
+        return (true, true, 0i64, val)
+    }
+    (true, false, i64.trunc(val), val)
+}
+
+pub fn parse_c_type_tokens(in toks: Vec[String], start: usize, end: usize) -> CTypeSpec needs Alloc {
+    var is_const = false
+    var is_pointee_const = false
+    var is_ref = false
+    var is_unsigned = false
+    var is_signed = false
+    var long_cnt: u32 = 0u32
+    var is_short = false
+    var ptr_depth: u32 = 0u32
+    var prev_extern = false
+    var base = String.new()
+    var i = start
+    loop {
+        if i >= end { break }
+        let t = String.as_str(toks[i])
+        if prev_extern and ((t == "\"C\"") or (t == "\"C++\"")) {
+            prev_extern = false
+            i = i + 1usize
+            continue
+        }
+        prev_extern = false
+        if (t == "const") or (t == "__const") {
+            is_const = true
+            if ptr_depth == 0u32 {
+                is_pointee_const = true
+            }
+        } else if t == "extern" {
+            prev_extern = true
+        } else if (t == "static") or (t == "inline") or (t == "__inline") or (t == "__inline__") or
+            (t == "struct") or (t == "enum") or (t == "union") or (t == "class") or
+            (t == "volatile") or (t == "restrict") or (t == "__restrict") or (t == "__restrict__") or
+            (t == "virtual") or (t == "constexpr") or (t == "explicit") {
+            // Skip qualifiers, storage specifiers, and tag keywords.
+        } else if t == "*" {
+            ptr_depth = ptr_depth + 1u32
+        } else if t == "&" {
+            is_ref = true
+        } else if t == "unsigned" {
+            is_unsigned = true
+        } else if t == "signed" {
+            is_signed = true
+        } else if t == "long" {
+            long_cnt = long_cnt + 1u32
+        } else if t == "short" {
+            is_short = true
+        } else {
+            if !String.is_empty(base) {
+                String.push_str(inout base, " ")
+            }
+            String.push_str(inout base, t)
+        }
+        i = i + 1usize
+    }
+    let bs = String.as_str(base)
+    let is_int_or_empty = (bs == "int") or (Slice.len(bs) == 0usize)
+    var norm = String.new()
+    var is_plain_char = false
+    if (bs == "void") or ((Slice.len(bs) == 0usize) and (!is_unsigned) and (!is_signed) and (!is_short) and (long_cnt == 0u32)) {
+        String.push_str(inout norm, "void")
+    } else if (bs == "bool") or (bs == "_Bool") {
+        String.push_str(inout norm, "bool")
+    } else if (bs == "int8_t") or ((bs == "char") and is_signed) {
+        String.push_str(inout norm, "i8")
+    } else if (bs == "uint8_t") or ((bs == "char") and is_unsigned) {
+        String.push_str(inout norm, "u8")
+    } else if bs == "char" {
+        String.push_str(inout norm, "i8")
+        is_plain_char = true
+    } else if (bs == "int16_t") or (is_int_or_empty and is_short and (!is_unsigned)) {
+        String.push_str(inout norm, "i16")
+    } else if (bs == "uint16_t") or (is_int_or_empty and is_short and is_unsigned) {
+        String.push_str(inout norm, "u16")
+    } else if (bs == "int32_t") or (is_int_or_empty and (long_cnt == 0u32) and (!is_unsigned)) {
+        String.push_str(inout norm, "i32")
+    } else if (bs == "uint32_t") or (is_int_or_empty and (long_cnt == 0u32) and is_unsigned) {
+        String.push_str(inout norm, "u32")
+    } else if (bs == "int64_t") or (is_int_or_empty and (long_cnt >= 1u32) and (!is_unsigned)) {
+        String.push_str(inout norm, "i64")
+    } else if (bs == "uint64_t") or (is_int_or_empty and (long_cnt >= 1u32) and is_unsigned) {
+        String.push_str(inout norm, "u64")
+    } else if (bs == "size_t") or (bs == "uintptr_t") {
+        String.push_str(inout norm, "usize")
+    } else if (bs == "ssize_t") or (bs == "ptrdiff_t") or (bs == "intptr_t") {
+        String.push_str(inout norm, "isize")
+    } else if bs == "float" {
+        String.push_str(inout norm, "f32")
+    } else if bs == "double" {
+        String.push_str(inout norm, "f64")
+    } else {
+        String.push_str(inout norm, bs)
+    }
+
+    var display = String.new()
+    if is_const { String.push_str(inout display, "const ") }
+    String.push_str(inout display, String.as_str(norm))
+    for _ in 0u32..ptr_depth { String.push_str(inout display, "*") }
+    if is_ref { String.push_str(inout display, "&") }
+    CTypeSpec.{
+        base_name: move norm,
+        display_type: move display,
+        ptr_depth: ptr_depth,
+        is_const: is_const,
+        is_pointee_const: is_pointee_const,
+        is_ref: is_ref,
+        is_plain_char: is_plain_char,
+    }
+}
+
+fn is_c_type_qualifier_or_tag(t: Str) -> bool {
+    (t == "const") or (t == "__const") or (t == "volatile") or
+        (t == "restrict") or (t == "__restrict") or (t == "__restrict__") or
+        (t == "struct") or (t == "union") or (t == "enum") or (t == "class")
+}
+
+fn first_c_word(s: Str) -> Str {
+    let n = Slice.len(s)
+    if (n == 0usize) or (!is_c_ident_start(s[0usize])) {
+        return ""
+    }
+    var i: usize = 1usize
+    loop {
+        if (i >= n) or (!is_c_ident_cont(s[i])) { break }
+        i = i + 1usize
+    }
+    Slice.sub(s, 0usize, i)
+}
+
+fn parse_header_func_tokens(
+    in toks: Vec[String],
+    start: usize,
+    end: usize,
+    owner: Str,
+) -> Option[HeaderFunc] needs Alloc {
+    var lparen = end
+    var rparen = end
+    var pdepth: i32 = 0
+    for ti in start..end {
+        let tk = String.as_str(toks[ti])
+        if tk == "(" {
+            if pdepth == 0 { lparen = ti }
+            pdepth = pdepth + 1
+        } else if tk == ")" {
+            if pdepth > 0 { pdepth = pdepth - 1 }
+            if (pdepth == 0) and (lparen < end) {
+                rparen = ti
+                break
+            }
+        }
+    }
+    if (lparen <= start) or (lparen >= rparen) or (rparen >= end) {
+        return Option.[HeaderFunc].None
+    }
+    let fn_name = String.as_str(toks[lparen - 1usize])
+    if (Slice.len(fn_name) == 0usize) or (!is_c_ident_start(fn_name[0usize])) {
+        return Option.[HeaderFunc].None
+    }
+    let has_owner = Slice.len(owner) > 0usize
+    let is_dtor = has_owner and ((lparen >= (start + 2usize)) and (String.as_str(toks[lparen - 2usize]) == "~"))
+    let is_ctor = has_owner and (!is_dtor) and (fn_name == owner)
+    var is_static = false
+    let ret_end = if is_dtor { lparen - 2usize } else { lparen - 1usize }
+    for ti in start..ret_end {
+        if String.as_str(toks[ti]) == "static" { is_static = true }
+    }
+    var ret_spec = void_type_spec()
+    if (!is_ctor) and (!is_dtor) {
+        if ret_end <= start {
+            return Option.[HeaderFunc].None
+        }
+        var has_ret_type = false
+        for ti in start..ret_end {
+            let rt = String.as_str(toks[ti])
+            if (!is_c_type_qualifier_or_tag(rt)) and (rt != "extern") and (rt != "static") and
+                (rt != "inline") and (rt != "__inline") and (rt != "__inline__") and
+                (rt != "virtual") and (rt != "constexpr") and (rt != "explicit") and
+                (rt != "\"C\"") and (rt != "\"C++\"") {
+                has_ret_type = true
+                break
+            }
+        }
+        if !has_ret_type {
+            return Option.[HeaderFunc].None
+        }
+        ret_spec = parse_c_type_tokens(toks, start, ret_end)
+    }
+    var params = Vec.[HeaderParam].new()
+    var is_variadic = false
+    let empty_void = ((rparen - lparen) == 1usize) or
+        (((rparen - lparen) == 2usize) and (String.as_str(toks[lparen + 1usize]) == "void"))
+    if !empty_void {
+        var pstart = lparen + 1usize
+        loop {
+            if pstart >= rparen { break }
+            var pend = pstart
+            var arg_depth: i32 = 0
+            loop {
+                if pend >= rparen { break }
+                let tk = String.as_str(toks[pend])
+                if (tk == "(") or (tk == "{") or (tk == "[") or (tk == "<") {
+                    arg_depth = arg_depth + 1
+                } else if (tk == ")") or (tk == "}") or (tk == "]") or (tk == ">") {
+                    if arg_depth > 0 { arg_depth = arg_depth - 1 }
+                } else if (tk == ",") and (arg_depth == 0) {
+                    break
+                }
+                pend = pend + 1usize
+            }
+            if pend > pstart {
+                if String.as_str(toks[pstart]) == "..." {
+                    is_variadic = true
+                } else {
+                    var arg_end = pend
+                    // If a default argument initializer (`= expr`) is present, drop it.
+                    var eq_depth: i32 = 0
+                    for ai in pstart..pend {
+                        let atk = String.as_str(toks[ai])
+                        if (atk == "(") or (atk == "{") or (atk == "[") or (atk == "<") {
+                            eq_depth = eq_depth + 1
+                        } else if (atk == ")") or (atk == "}") or (atk == "]") or (atk == ">") {
+                            if eq_depth > 0 { eq_depth = eq_depth - 1 }
+                        } else if (atk == "=") and (eq_depth == 0) {
+                            arg_end = ai
+                            break
+                        }
+                    }
+                    if arg_end > pstart {
+                        let last_t = String.as_str(toks[arg_end - 1usize])
+                        var has_type_before_last = false
+                        if arg_end >= (pstart + 2usize) {
+                            for bi in pstart..(arg_end - 1usize) {
+                                if !is_c_type_qualifier_or_tag(String.as_str(toks[bi])) {
+                                    has_type_before_last = true
+                                    break
+                                }
+                            }
+                        }
+                        let has_pname = has_type_before_last and
+                            (String.as_str(toks[arg_end - 2usize]) != "::") and
+                            (Slice.len(last_t) > 0usize) and is_c_ident_start(last_t[0usize]) and
+                            (!is_c_type_qualifier_or_tag(last_t)) and (last_t != "unsigned") and
+                            (last_t != "signed") and (last_t != "long") and (last_t != "short") and
+                            (last_t != "int") and (last_t != "char") and (last_t != "double")
+                        let ty_end = if has_pname { arg_end - 1usize } else { arg_end }
+                        let pspec = parse_c_type_tokens(toks, pstart, ty_end)
+                        let pname = if has_pname { String.from_str(last_t) } else { String.new() }
+                        Vec.push(inout params, HeaderParam.{ name: move pname, type_spec: move pspec })
+                    }
+                }
+            }
+            pstart = pend + 1usize
+        }
+    }
+    var is_const = false
+    var is_noexcept = false
+    var is_deleted = false
+    for ti in (rparen + 1usize)..end {
+        let tk = String.as_str(toks[ti])
+        if tk == "const" { is_const = true }
+        else if tk == "noexcept" { is_noexcept = true }
+        else if tk == "delete" { is_deleted = true }
+    }
+    Option.[HeaderFunc].Some(HeaderFunc.{
+        name: String.from_str(fn_name),
+        owner: String.from_str(owner),
+        is_ctor: is_ctor,
+        is_dtor: is_dtor,
+        is_const: is_const,
+        is_deleted: is_deleted,
+        is_static: is_static,
+        is_noexcept: is_noexcept,
+        is_variadic: is_variadic,
+        return_spec: move ret_spec,
+        params: move params,
+    })
+}
+
+fn parse_one_header_decl(decl_str: Str, inout out: ParsedHeader) needs Alloc {
+    let toks = tokenize_c_decl(decl_str)
+    let tn = Vec.len(toks)
+    if tn < 2usize { return }
+    let t0 = String.as_str(toks[0usize])
+
+    // If present, find top-level '{' and matching '}'.
+    var lbrace = tn
+    var rbrace = tn
+    var has_top_lparen = false
+    var depth: i32 = 0
+    for ti in 0usize..tn {
+        let tk = String.as_str(toks[ti])
+        if tk == "{" {
+            if (depth == 0) and (lbrace == tn) { lbrace = ti }
+            depth = depth + 1
+        } else if tk == "}" {
+            if depth > 0 { depth = depth - 1 }
+            if (depth == 0) and (lbrace < tn) and (rbrace == tn) { rbrace = ti }
+        } else if (tk == "(") and (depth == 0) {
+            has_top_lparen = true
+        }
+    }
+
+    let is_typedef = t0 == "typedef"
+    let head_idx = if is_typedef { 1usize } else { 0usize }
+    if head_idx >= tn { return }
+    let head = String.as_str(toks[head_idx])
+
+    if ((head == "struct") or (head == "union") or (head == "class")) and ((lbrace < tn) or (!has_top_lparen)) {
+        let is_union = head == "union"
+        let is_class = head == "class"
+        let is_opaque = lbrace == tn
+        var rec_name = String.new()
+        var alias_td_name = String.new()
+        var alias_td_target = String.new()
+        if (rbrace < tn) and ((rbrace + 1usize) < tn) and is_typedef {
+            let after_tok = String.as_str(toks[rbrace + 1usize])
+            if (Slice.len(after_tok) > 0usize) and is_c_ident_start(after_tok[0usize]) {
+                rec_name = String.from_str(after_tok)
+            } else if (head_idx + 1usize) < lbrace {
+                rec_name = String.from_str(String.as_str(toks[head_idx + 1usize]))
+                let last_tok = String.as_str(toks[tn - 1usize])
+                if (Slice.len(last_tok) > 0usize) and is_c_ident_start(last_tok[0usize]) {
+                    var ptr_str = String.from_str(String.as_str(rec_name))
+                    for pi in (rbrace + 1usize)..(tn - 1usize) {
+                        if String.as_str(toks[pi]) == "*" {
+                            String.push_str(inout ptr_str, "*")
+                        }
+                    }
+                    alias_td_name = String.from_str(last_tok)
+                    alias_td_target = move ptr_str
+                }
+            }
+        } else if is_typedef and is_opaque and (tn >= 4usize) {
+            rec_name = String.from_str(String.as_str(toks[head_idx + 1usize]))
+            let last_tok = String.as_str(toks[tn - 1usize])
+            if (Slice.len(last_tok) > 0usize) and is_c_ident_start(last_tok[0usize]) and
+                ((last_tok != String.as_str(rec_name)) or (tn > 4usize)) {
+                let td_spec = parse_c_type_tokens(toks, 1usize, tn - 1usize)
+                alias_td_name = String.from_str(last_tok)
+                alias_td_target = String.from_str(String.as_str(td_spec.display_type))
+            }
+        } else if (head_idx + 1usize) < lbrace {
+            rec_name = String.from_str(String.as_str(toks[head_idx + 1usize]))
+        } else if is_typedef and (tn >= 3usize) {
+            rec_name = String.from_str(String.as_str(toks[tn - 1usize]))
+        }
+        if String.is_empty(rec_name) { return }
+        if !is_c_ident_start(String.as_str(rec_name)[0usize]) { return }
+        var fields = Vec.[HeaderField].new()
+        var ctors = Vec.[HeaderFunc].new()
+        var methods = Vec.[HeaderFunc].new()
+        var is_pub = !is_class
+        if (!is_opaque) and (lbrace < rbrace) {
+            var cur = lbrace + 1usize
+            loop {
+                if cur >= rbrace { break }
+                if (String.as_str(toks[cur]) == "public") and ((cur + 1usize) < rbrace) and (String.as_str(toks[cur + 1usize]) == ":") {
+                    is_pub = true
+                    cur = cur + 2usize
+                    continue
+                }
+                if ((String.as_str(toks[cur]) == "private") or (String.as_str(toks[cur]) == "protected")) and
+                    ((cur + 1usize) < rbrace) and (String.as_str(toks[cur + 1usize]) == ":") {
+                    is_pub = false
+                    cur = cur + 2usize
+                    continue
+                }
+                var end_tok = cur
+                var sig_end = cur
+                var has_lp = false
+                var bdepth: i32 = 0
+                var mpdepth: i32 = 0
+                var saw_body = false
+                loop {
+                    if end_tok >= rbrace { break }
+                    let tk = String.as_str(toks[end_tok])
+                    if (tk == "(") and (bdepth == 0) {
+                        has_lp = true
+                        mpdepth = mpdepth + 1
+                    } else if (tk == ")") and (bdepth == 0) {
+                        if mpdepth > 0 { mpdepth = mpdepth - 1 }
+                    } else if tk == "{" {
+                        if (bdepth == 0) and (mpdepth == 0) {
+                            sig_end = end_tok
+                            saw_body = true
+                        }
+                        bdepth = bdepth + 1
+                    } else if tk == "}" {
+                        if bdepth > 0 { bdepth = bdepth - 1 }
+                        if (bdepth == 0) and saw_body {
+                            end_tok = end_tok + 1usize
+                            break
+                        }
+                    } else if (tk == ";") and (bdepth == 0) and (mpdepth == 0) {
+                        sig_end = end_tok
+                        end_tok = end_tok + 1usize
+                        break
+                    }
+                    end_tok = end_tok + 1usize
+                }
+                if has_lp {
+                    let mend = if saw_body or (sig_end > cur) { sig_end } else { end_tok }
+                    match parse_header_func_tokens(toks, cur, mend, String.as_str(rec_name)) {
+                        .Some(mf) => {
+                            if mf.is_ctor {
+                                Vec.push(inout ctors, move mf)
+                            } else {
+                                Vec.push(inout methods, move mf)
+                            }
+                        }
+                        .None => {}
+                    }
+                } else if (!saw_body) and (sig_end >= (cur + 2usize)) {
+                    var field_end = sig_end
+                    var fdepth: i32 = 0
+                    for fi in cur..sig_end {
+                        let ftk = String.as_str(toks[fi])
+                        if (ftk == "(") or (ftk == "{") or (ftk == "[") or (ftk == "<") {
+                            fdepth = fdepth + 1
+                        } else if (ftk == ")") or (ftk == "}") or (ftk == "]") or (ftk == ">") {
+                            if fdepth > 0 { fdepth = fdepth - 1 }
+                        } else if (ftk == "=") and (fdepth == 0) {
+                            field_end = fi
+                            break
+                        }
+                    }
+                    if field_end >= (cur + 2usize) {
+                        var name_idx = field_end - 1usize
+                        // Strip trailing fixed-size array dimensions (`T name[N][M];`).
+                        loop {
+                            if (name_idx < (cur + 3usize)) or (String.as_str(toks[name_idx]) != "]") {
+                                break
+                            }
+                            var lb = name_idx
+                            loop {
+                                if (lb <= cur) or (String.as_str(toks[lb]) == "[") { break }
+                                lb = lb - 1usize
+                            }
+                            if lb <= cur { break }
+                            name_idx = lb - 1usize
+                        }
+                        if name_idx > cur {
+                            let fname = String.as_str(toks[name_idx])
+                            if (Slice.len(fname) > 0usize) and is_c_ident_start(fname[0usize]) {
+                                let fspec = parse_c_type_tokens(toks, cur, name_idx)
+                                Vec.push(inout fields, HeaderField.{ name: String.from_str(fname), type_spec: move fspec, is_public: is_pub })
+                            }
+                        }
+                    }
+                }
+                cur = if end_tok > cur { end_tok } else { rbrace }
+            }
+        }
+        Vec.push(
+            inout out.records,
+            HeaderRecord.{
+                name: move rec_name,
+                kind: String.from_str(head),
+                is_union: is_union,
+                is_opaque: is_opaque,
+                trivially_copyable: !is_opaque,
+                standard_layout: !is_opaque,
+                fields: move fields,
+                ctors: move ctors,
+                methods: move methods,
+            },
+        )
+        if !String.is_empty(alias_td_name) {
+            Vec.push(inout out.typedefs, HeaderTypedef.{ name: move alias_td_name, target: move alias_td_target })
+        }
+        return
+    }
+
+    if (head == "enum") and (lbrace < rbrace) and (rbrace < tn) {
+        var idx = head_idx + 1usize
+        var is_scoped = false
+        if (idx < lbrace) and ((String.as_str(toks[idx]) == "class") or (String.as_str(toks[idx]) == "struct")) {
+            is_scoped = true
+            idx = idx + 1usize
+        }
+        var ename = String.new()
+        var underlying = String.new()
+        var colon_idx = lbrace
+        for ci in idx..lbrace {
+            if String.as_str(toks[ci]) == ":" {
+                colon_idx = ci
+                break
+            }
+        }
+        if (colon_idx < lbrace) and ((colon_idx + 1usize) < lbrace) {
+            let ut_spec = parse_c_type_tokens(toks, colon_idx + 1usize, lbrace)
+            underlying = String.from_str(String.as_str(ut_spec.display_type))
+        }
+        if is_typedef and ((rbrace + 1usize) < tn) {
+            let after_tok = String.as_str(toks[rbrace + 1usize])
+            if (Slice.len(after_tok) > 0usize) and is_c_ident_start(after_tok[0usize]) {
+                ename = String.from_str(after_tok)
+            }
+        }
+        if String.is_empty(ename) and (idx < colon_idx) {
+            let tag_tok = String.as_str(toks[idx])
+            if (Slice.len(tag_tok) > 0usize) and is_c_ident_start(tag_tok[0usize]) {
+                ename = String.from_str(tag_tok)
+            }
+        }
+        if String.is_empty(ename) { return }
+        var vals = Vec.[HeaderEnumVal].new()
+        var next_val: i64 = 0i64
+        var cur = lbrace + 1usize
+        loop {
+            if cur >= rbrace { break }
+            var comma = cur
+            loop {
+                if (comma >= rbrace) or (String.as_str(toks[comma]) == ",") { break }
+                comma = comma + 1usize
+            }
+            if comma > cur {
+                let vname = String.as_str(toks[cur])
+                if (Slice.len(vname) > 0usize) and is_c_ident_start(vname[0usize]) {
+                    var v = next_val
+                    if ((cur + 2usize) < comma) and (String.as_str(toks[cur + 1usize]) == "=") {
+                        let t_rhs = String.as_str(toks[cur + 2usize])
+                        var lit_str = String.new()
+                        var is_single_lit = false
+                        if ((t_rhs == "-") or (t_rhs == "+")) and ((cur + 4usize) == comma) {
+                            String.push_str(inout lit_str, t_rhs)
+                            String.push_str(inout lit_str, String.as_str(toks[cur + 3usize]))
+                            is_single_lit = true
+                        } else if (cur + 3usize) == comma {
+                            String.push_str(inout lit_str, t_rhs)
+                            is_single_lit = true
+                        }
+                        if is_single_lit {
+                            let (ok_i, is_u, iv, uv) = parse_c_int_literal(String.as_str(lit_str))
+                            if ok_i {
+                                v = if is_u { i64.trunc(uv) } else { iv }
+                            }
+                        }
+                    }
+                    Vec.push(inout vals, HeaderEnumVal.{ name: String.from_str(vname), value: v })
+                    next_val = v +% 1i64
+                }
+            }
+            cur = if comma < rbrace { comma + 1usize } else { rbrace }
+        }
+        Vec.push(inout out.enums, HeaderEnum.{ name: move ename, is_scoped: is_scoped, underlying_type: move underlying, values: move vals })
+        return
+    }
+
+    if is_typedef and (lbrace == tn) and (tn >= 3usize) {
+        let td_name = String.as_str(toks[tn - 1usize])
+        if (Slice.len(td_name) > 0usize) and is_c_ident_start(td_name[0usize]) {
+            let tgt_spec = parse_c_type_tokens(toks, 1usize, tn - 1usize)
+            Vec.push(inout out.typedefs, HeaderTypedef.{ name: String.from_str(td_name), target: String.from_str(String.as_str(tgt_spec.display_type)) })
+        }
+        return
+    }
+
+    // Function prototype.
+    match parse_header_func_tokens(toks, 0usize, tn, "") {
+        .Some(f) => { Vec.push(inout out.funcs, move f) }
+        .None => {}
+    }
+}
+
+fn parse_header_block(body: Str, depth: u32, inout out: ParsedHeader) needs Alloc {
+    if depth >= 8u32 { return }
+    let bn = Slice.len(body)
+    var stmt_start: usize = 0usize
+    var brace_depth: i32 = 0
+    var paren_depth: i32 = 0
+    var open_pos: usize = bn
+    var i: usize = 0usize
+    loop {
+        if i >= bn { break }
+        let ch = body[i]
+        if (ch == '"') or (ch == '\'') {
+            let quote = ch
+            i = i + 1usize
+            loop {
+                if i >= bn { break }
+                if (body[i] == '\\') and ((i + 1usize) < bn) {
+                    i = i + 2usize
+                    continue
+                }
+                if body[i] == quote {
+                    i = i + 1usize
+                    break
+                }
+                i = i + 1usize
+            }
+            continue
+        }
+        if (ch == '(') and (brace_depth == 0) {
+            paren_depth = paren_depth + 1
+        } else if (ch == ')') and (brace_depth == 0) {
+            if paren_depth > 0 { paren_depth = paren_depth - 1 }
+        } else if (ch == '{') and (paren_depth == 0) {
+            if brace_depth == 0 { open_pos = i }
+            brace_depth = brace_depth + 1
+        } else if (ch == '}') and (paren_depth == 0) {
+            if brace_depth > 0 { brace_depth = brace_depth - 1 }
+            if (brace_depth == 0) and (open_pos < i) {
+                let head = manifest.trim(Slice.sub(body, stmt_start, open_pos))
+                let fw = first_c_word(head)
+                if (fw == "namespace") or ((fw == "extern") and (!tstr.contains(head, "("))) {
+                    let inner = Slice.sub(body, open_pos + 1usize, i)
+                    parse_header_block(inner, depth + 1u32, inout out)
+                    stmt_start = i + 1usize
+                    open_pos = bn
+                } else if (fw != "typedef") and tstr.contains(head, "(") {
+                    if (fw == "struct") or (fw == "union") or (fw == "class") or (fw == "enum") {
+                        let htoks = tokenize_c_decl(head)
+                        match parse_header_func_tokens(htoks, 0usize, Vec.len(htoks), "") {
+                            .Some(f) => {
+                                Vec.push(inout out.funcs, move f)
+                                stmt_start = i + 1usize
+                                open_pos = bn
+                            }
+                            .None => {}
+                        }
+                    } else {
+                        parse_one_header_decl(head, inout out)
+                        stmt_start = i + 1usize
+                        open_pos = bn
+                    }
+                }
+            }
+        } else if (ch == ';') and (brace_depth == 0) and (paren_depth == 0) {
+            let decl_str = manifest.trim(Slice.sub(body, stmt_start, i))
+            stmt_start = i + 1usize
+            open_pos = bn
+            parse_one_header_decl(decl_str, inout out)
+        }
+        i = i + 1usize
+    }
+}
+
+pub fn parse_header(header_text: Str) -> ParsedHeader needs Alloc {
+    var out = ParsedHeader.{
+        records: Vec.[HeaderRecord].new(),
+        enums: Vec.[HeaderEnum].new(),
+        typedefs: Vec.[HeaderTypedef].new(),
+        funcs: Vec.[HeaderFunc].new(),
+        macros: Vec.[HeaderMacro].new(),
+    }
+    let clean = strip_c_comments(header_text)
+    let text = String.as_str(clean)
+    let n = Slice.len(text)
+
+    // Collect simple object-like #define macros and strip preprocessor lines.
+    var no_pp = String.with_capacity(n)
+    var pos: usize = 0usize
+    var in_pp_cont = false
+    loop {
+        if pos >= n { break }
+        let lstart = pos
+        var lend = pos
+        loop {
+            if (lend >= n) or (text[lend] == '\n') { break }
+            lend = lend + 1usize
+        }
+        pos = if lend >= n { n } else { lend + 1usize }
+        let line = manifest.trim(Slice.sub(text, lstart, lend))
+        let ln = Slice.len(line)
+        if ln == 0usize {
+            in_pp_cont = false
+            continue
+        }
+        if in_pp_cont {
+            in_pp_cont = line[ln - 1usize] == '\\'
+            continue
+        }
+        if line[0usize] == '#' {
+            let is_cont = line[ln - 1usize] == '\\'
+            in_pp_cont = is_cont
+            if (!is_cont) and (manifest.starts_with(line, "#define ") or manifest.starts_with(line, "#define\t")) {
+                let rest = manifest.trim(Slice.sub(line, 8usize, ln))
+                let rn = Slice.len(rest)
+                var sp_idx: usize = 0usize
+                loop {
+                    if (sp_idx >= rn) or (rest[sp_idx] == ' ') or (rest[sp_idx] == '\t') or (rest[sp_idx] == '(') { break }
+                    sp_idx = sp_idx + 1usize
+                }
+                if (sp_idx > 0usize) and ((sp_idx >= rn) or (rest[sp_idx] != '(')) {
+                    let mname = Slice.sub(rest, 0usize, sp_idx)
+                    let mval = manifest.trim(Slice.sub(rest, sp_idx, rn))
+                    if Slice.len(mval) > 0usize {
+                        match unquote_c_string(mval) {
+                            .Some(sv) => {
+                                Vec.push(
+                                    inout out.macros,
+                                    HeaderMacro.{ name: String.from_str(mname), kind: MACRO_STR, int_val: 0i64, uint_val: 0u64, str_val: move sv },
+                                )
+                            }
+                            .None => {
+                                let (ok_int, is_u, iv, uv) = parse_c_int_literal(mval)
+                                if ok_int {
+                                    Vec.push(
+                                        inout out.macros,
+                                        HeaderMacro.{
+                                            name: String.from_str(mname),
+                                            kind: if is_u { MACRO_UINT } else { MACRO_INT },
+                                            int_val: iv,
+                                            uint_val: uv,
+                                            str_val: String.new(),
+                                        },
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            continue
+        }
+        String.push_str(inout no_pp, line)
+        String.push_str(inout no_pp, "\n")
+    }
+
+    parse_header_block(String.as_str(no_pp), 0u32, inout out)
+    out
+}
+
+test "c_header strips comments and preserves string and char literals" {
+    let src = "int/*c*/a = 1; // line comment\nconst char* s = \"a // b /* c */ \\\"d\\\"\";\nchar q = '/'; /* multi\nline */ int b = 2;\n"
+    let stripped = strip_c_comments(src)
+    let st = String.as_str(stripped)
+    assert(tstr.contains(st, "int a = 1;"))
+    assert(!tstr.contains(st, "line comment"))
+    assert(tstr.contains(st, "\"a // b /* c */ \\\"d\\\"\""))
+    assert(tstr.contains(st, "char q = '/';"))
+    assert(tstr.contains(st, "int b = 2;"))
+}
+
+test "c_header parses integer literals across bases signs and bounds" {
+    let (ok_dec, u_dec, i_dec, v_dec) = parse_c_int_literal("42")
+    assert(ok_dec and (!u_dec) and (i_dec == 42i64) and (v_dec == 42u64))
+
+    let (ok_neg, u_neg, i_neg, _) = parse_c_int_literal("-17")
+    assert(ok_neg and (!u_neg) and (i_neg == -17i64))
+
+    let (ok_hex, u_hex, i_hex, _) = parse_c_int_literal("0x2A")
+    assert(ok_hex and (!u_hex) and (i_hex == 42i64))
+
+    let (ok_bin, _, i_bin, _) = parse_c_int_literal("0b101010")
+    assert(ok_bin and (i_bin == 42i64))
+
+    let (ok_oct, _, i_oct, _) = parse_c_int_literal("0755")
+    assert(ok_oct and (i_oct == 493i64))
+
+    let (ok_u, is_u, _, v_u) = parse_c_int_literal("0xFFULL")
+    assert(ok_u and is_u and (v_u == 255u64))
+
+    let (ok_min, _, i_min, _) = parse_c_int_literal("-9223372036854775808")
+    assert(ok_min and (i_min == (-9223372036854775807i64 - 1i64)))
+
+    let (bad_oct, _, _, _) = parse_c_int_literal("08")
+    assert(!bad_oct)
+    let (bad_ovf, _, _, _) = parse_c_int_literal("-9223372036854775809")
+    assert(!bad_ovf)
+    let (bad_suf, _, _, _) = parse_c_int_literal("12u34")
+    assert(!bad_suf)
+    let (bad_empty, _, _, _) = parse_c_int_literal("0x")
+    assert(!bad_empty)
+}
+
+test "c_header canonicalizes C and C++ type tokens" {
+    let t1 = tokenize_c_decl("const char*")
+    let s1 = parse_c_type_tokens(t1, 0usize, Vec.len(t1))
+    assert(String.as_str(s1.base_name) == "i8")
+    assert(String.as_str(s1.display_type) == "const i8*")
+    assert((s1.ptr_depth == 1u32) and s1.is_const and s1.is_pointee_const and s1.is_plain_char)
+
+    let t2 = tokenize_c_decl("char* const")
+    let s2 = parse_c_type_tokens(t2, 0usize, Vec.len(t2))
+    assert((s2.ptr_depth == 1u32) and s2.is_const and (!s2.is_pointee_const) and s2.is_plain_char)
+
+    let t3 = tokenize_c_decl("unsigned long long")
+    let s3 = parse_c_type_tokens(t3, 0usize, Vec.len(t3))
+    assert(String.as_str(s3.base_name) == "u64")
+
+    let t4 = tokenize_c_decl("const MyVec2&")
+    let s4 = parse_c_type_tokens(t4, 0usize, Vec.len(t4))
+    assert((String.as_str(s4.base_name) == "MyVec2") and s4.is_const and s4.is_ref)
+    assert(String.as_str(s4.display_type) == "const MyVec2&")
+
+    let t5 = tokenize_c_decl("uintptr_t")
+    let s5 = parse_c_type_tokens(t5, 0usize, Vec.len(t5))
+    assert(String.as_str(s5.base_name) == "usize")
+
+    let t6 = tokenize_c_decl("long double")
+    let s6 = parse_c_type_tokens(t6, 0usize, Vec.len(t6))
+    assert(String.as_str(s6.base_name) == "f64")
+}
+
+test "c_header parses structs unions enums typedefs macros and functions" {
+    let hdr = "#pragma once\n"
+    var src = String.from_str(hdr)
+    String.push_str(inout src, "#define VER 42\n")
+    String.push_str(inout src, "#define NEG_CODE -3\n")
+    String.push_str(inout src, "#define MASK 0x10u\n")
+    String.push_str(inout src, "#define TAG \"demo\\nv1\"\n")
+    String.push_str(inout src, "#define ADD(a, b) ((a) + (b))\n")
+    String.push_str(inout src, "#define MULTI(x) \\\n  ((x) + 1)\n")
+    String.push_str(inout src, "typedef struct Point { float x; float y; char label[16]; } Point;\n")
+    String.push_str(inout src, "union Bits { uint32_t u; float f; };\n")
+    String.push_str(inout src, "typedef struct _Handle Handle;\n")
+    String.push_str(inout src, "typedef struct Handle* HandlePtr;\n")
+    String.push_str(inout src, "typedef uint64_t Id;\n")
+    String.push_str(inout src, "typedef enum Mode { M_NEG = -2, M_NEXT, M_HEX = 0x10, M_OCT = 010 } Mode;\n")
+    String.push_str(inout src, "extern \"C\" {\n")
+    String.push_str(inout src, "  int log_fmt(const char* fmt, ...);\n")
+    String.push_str(inout src, "  struct _Handle* make_handle(void);\n")
+    String.push_str(inout src, "  static inline int add_one(int v) { return v + 1; }\n")
+    String.push_str(inout src, "}\n")
+
+    let p = parse_header(String.as_str(src))
+    assert(Vec.len(p.macros) == 4usize)
+    assert((String.as_str(p.macros[0usize].name) == "VER") and (p.macros[0usize].kind == MACRO_INT) and (p.macros[0usize].int_val == 42i64))
+    assert((String.as_str(p.macros[1usize].name) == "NEG_CODE") and (p.macros[1usize].int_val == -3i64))
+    assert((String.as_str(p.macros[2usize].name) == "MASK") and (p.macros[2usize].kind == MACRO_UINT) and (p.macros[2usize].uint_val == 16u64))
+    assert((String.as_str(p.macros[3usize].name) == "TAG") and (p.macros[3usize].kind == MACRO_STR) and (String.as_str(p.macros[3usize].str_val) == "demo\nv1"))
+
+    assert(Vec.len(p.records) == 4usize)
+    assert((String.as_str(p.records[0usize].name) == "Point") and (Vec.len(p.records[0usize].fields) == 3usize))
+    assert((String.as_str(p.records[0usize].fields[2usize].name) == "label") and (String.as_str(p.records[0usize].fields[2usize].type_spec.base_name) == "i8"))
+    assert((String.as_str(p.records[1usize].name) == "Bits") and p.records[1usize].is_union)
+    assert((String.as_str(p.records[2usize].name) == "_Handle") and p.records[2usize].is_opaque)
+
+    assert(Vec.len(p.typedefs) == 3usize)
+    assert((String.as_str(p.typedefs[0usize].name) == "Handle") and (String.as_str(p.typedefs[0usize].target) == "_Handle"))
+    assert((String.as_str(p.typedefs[1usize].name) == "HandlePtr") and (String.as_str(p.typedefs[1usize].target) == "Handle*"))
+    assert((String.as_str(p.typedefs[2usize].name) == "Id") and (String.as_str(p.typedefs[2usize].target) == "u64"))
+
+    assert(Vec.len(p.enums) == 1usize)
+    assert(String.as_str(p.enums[0usize].name) == "Mode")
+    assert(Vec.len(p.enums[0usize].values) == 4usize)
+    assert(p.enums[0usize].values[0usize].value == -2i64)
+    assert(p.enums[0usize].values[1usize].value == -1i64)
+    assert(p.enums[0usize].values[2usize].value == 16i64)
+    assert(p.enums[0usize].values[3usize].value == 8i64)
+
+    assert(Vec.len(p.funcs) == 3usize)
+    assert((String.as_str(p.funcs[0usize].name) == "log_fmt") and p.funcs[0usize].is_variadic)
+    assert(Vec.len(p.funcs[0usize].params) == 1usize)
+    assert(p.funcs[0usize].params[0usize].type_spec.is_plain_char and p.funcs[0usize].params[0usize].type_spec.is_pointee_const)
+    assert((String.as_str(p.funcs[1usize].name) == "make_handle") and (String.as_str(p.funcs[1usize].return_spec.display_type) == "_Handle*"))
+    assert((String.as_str(p.funcs[2usize].name) == "add_one") and (Vec.len(p.funcs[2usize].params) == 1usize))
+}
+
+test "c_header parses C++ namespaces classes methods scoped enums and handles malformed input" {
+    var src = String.from_str("namespace demo {\n")
+    String.push_str(inout src, "  enum class Err : uint16_t { NEG = -1, ZERO = 0 };\n")
+    String.push_str(inout src, "  class Box {\n")
+    String.push_str(inout src, "  public:\n")
+    String.push_str(inout src, "    explicit Box(int32_t seed) { }\n")
+    String.push_str(inout src, "    Box(const Box&) = delete;\n")
+    String.push_str(inout src, "    ~Box() noexcept;\n")
+    String.push_str(inout src, "    int32_t get() const noexcept { return m_val; }\n")
+    String.push_str(inout src, "    static int32_t zero();\n")
+    String.push_str(inout src, "  private:\n")
+    String.push_str(inout src, "    int32_t m_val;\n")
+    String.push_str(inout src, "  };\n")
+    String.push_str(inout src, "}\n")
+
+    let p = parse_header(String.as_str(src))
+    assert(Vec.len(p.enums) == 1usize)
+    assert(p.enums[0usize].is_scoped and (String.as_str(p.enums[0usize].underlying_type) == "u16"))
+    assert(Vec.len(p.records) == 1usize)
+    assert(String.as_str(p.records[0usize].name) == "Box")
+    assert(Vec.len(p.records[0usize].ctors) == 2usize)
+    assert((!p.records[0usize].ctors[0usize].is_deleted) and p.records[0usize].ctors[1usize].is_deleted)
+    assert(Vec.len(p.records[0usize].methods) == 3usize)
+    assert(p.records[0usize].methods[0usize].is_dtor and p.records[0usize].methods[0usize].is_noexcept)
+    assert((String.as_str(p.records[0usize].methods[1usize].name) == "get") and p.records[0usize].methods[1usize].is_const and p.records[0usize].methods[1usize].is_noexcept)
+    assert((String.as_str(p.records[0usize].methods[2usize].name) == "zero") and p.records[0usize].methods[2usize].is_static)
+    assert((Vec.len(p.records[0usize].fields) == 1usize) and (!p.records[0usize].fields[0usize].is_public))
+
+    // Malformed or truncated input must not crash.
+    let bad = parse_header("/* unterminated\nstruct Broken { int x; ")
+    assert(Vec.len(bad.records) == 0usize)
+    let empty = parse_header("")
+    assert((Vec.len(empty.records) == 0usize) and (Vec.len(empty.funcs) == 0usize))
+}
+
+test "c_header unquotes strings and validates header resolution paths" {
+    match unquote_c_string("\"a\\nb\\tc\\rd\\0\\x41\\\\\\\"\"") {
+        .Some(s) => {
+            let v = String.as_str(s)
+            assert((Slice.len(v) == 11usize) and (v[0usize] == 'a') and (v[1usize] == '\n') and
+                (v[3usize] == '\t') and (v[5usize] == '\r') and (v[7usize] == 0u8) and
+                (v[8usize] == 'A') and (v[9usize] == '\\') and (v[10usize] == '"'))
+        }
+        .None => assert(false),
+    }
+    match unquote_c_string("\"\\xZZ\"") {
+        .Some(s) => assert(String.as_str(s) == "xZZ"),
+        .None => assert(false),
+    }
+    match unquote_c_string("\"abc\\\"") {
+        .Some(_) => assert(false),
+        .None => {},
+    }
+    match unquote_c_string("\"a\", \"b\"") {
+        .Some(_) => assert(false),
+        .None => {},
+    }
+    match unquote_c_string("plain") {
+        .Some(_) => assert(false),
+        .None => {},
+    }
+    match unquote_c_string("\"") {
+        .Some(_) => assert(false),
+        .None => {},
+    }
+
+    assert(is_safe_system_path("stdio.h"))
+    assert(is_safe_system_path("/usr/include/stdio.h"))
+    assert(!is_safe_system_path(""))
+    assert(!is_safe_system_path("-I/tmp"))
+    assert(!is_safe_system_path("../escape.h"))
+    assert(!is_safe_system_path("bad;path.h"))
+    assert(!is_safe_system_path("a\\b.h"))
+    assert(!manifest.is_safe_relative_path("/etc/passwd"))
+
+    let empty_dirs = Vec.[String].new()
+    match resolve_header_path("../escape.h", empty_dirs, true) {
+        .Some(_) => assert(false),
+        .None => {},
+    }
+    match resolve_header_path("bad;path.h", empty_dirs, true) {
+        .Some(_) => assert(false),
+        .None => {},
+    }
+    match resolve_header_path("/etc/passwd", empty_dirs, false) {
+        .Some(_) => assert(false),
+        .None => {},
+    }
+}
+
+test "c_header handles integer edge cases tokenization unnamed params and advanced declarations" {
+    let (z_ok, z_u, z_i, z_v) = parse_c_int_literal("0")
+    assert(z_ok and (!z_u) and (z_i == 0i64) and (z_v == 0u64))
+    let (p_ok, p_u, p_i, _) = parse_c_int_literal("+42")
+    assert(p_ok and (!p_u) and (p_i == 42i64))
+    let (m_ok, m_u, _, m_v) = parse_c_int_literal("18446744073709551615")
+    assert(m_ok and m_u and (m_v == 18446744073709551615u64))
+    let (ovf_ok, _, _, _) = parse_c_int_literal("18446744073709551616")
+    assert(!ovf_ok)
+    let (nu_ok, _, _, _) = parse_c_int_literal("-1u")
+    assert(!nu_ok)
+    let (du_ok, _, _, _) = parse_c_int_literal("1uu")
+    assert(!du_ok)
+    let (dl_ok, _, _, _) = parse_c_int_literal("1ULLL")
+    assert(!dl_ok)
+
+    let sc_toks = tokenize_c_decl("ns::Foo")
+    assert((Vec.len(sc_toks) == 3usize) and (String.as_str(sc_toks[1usize]) == "::"))
+
+    var src = String.from_str("extern \"C\" int single_c_fn(const int32_t, struct Handle, ns::Foo);\n")
+    String.push_str(inout src, "void def_args(int a = make(1, 2), std::pair<int, int> p = {3, 4});\n")
+    String.push_str(inout src, "struct Point make_point(int x) { struct Point p; return p; }\n")
+    String.push_str(inout src, "struct_info make_info(int x) { struct_info i; return i; }\n")
+    String.push_str(inout src, "struct Matrix { float m[4][4]; int32_t m_val = 0; };\n")
+    String.push_str(inout src, "typedef struct Node { int x; } *NodePtr;\n")
+    String.push_str(inout src, "enum Flags { F_ZERO = 0, F_SHIFT = 1 << 2, F_AFTER = 10 };\n")
+    String.push_str(inout src, "namespace a { namespace b { namespace c { namespace d { namespace e { namespace f { namespace g { namespace h { int too_deep(void); } } } } } } } }\n")
+
+    let p = parse_header(String.as_str(src))
+    assert(Vec.len(p.funcs) == 4usize)
+    assert(String.as_str(p.funcs[0usize].name) == "single_c_fn")
+    assert(Vec.len(p.funcs[0usize].params) == 3usize)
+    assert(String.is_empty(p.funcs[0usize].params[0usize].name) and (String.as_str(p.funcs[0usize].params[0usize].type_spec.display_type) == "const i32"))
+    assert(String.is_empty(p.funcs[0usize].params[1usize].name) and (String.as_str(p.funcs[0usize].params[1usize].type_spec.base_name) == "Handle"))
+    assert(String.is_empty(p.funcs[0usize].params[2usize].name) and (String.as_str(p.funcs[0usize].params[2usize].type_spec.base_name) == "ns :: Foo"))
+
+    assert((String.as_str(p.funcs[1usize].name) == "def_args") and (Vec.len(p.funcs[1usize].params) == 2usize))
+    assert((String.as_str(p.funcs[1usize].params[0usize].name) == "a") and (String.as_str(p.funcs[1usize].params[1usize].name) == "p"))
+
+    assert((String.as_str(p.funcs[2usize].name) == "make_point") and (String.as_str(p.funcs[2usize].return_spec.base_name) == "Point"))
+    assert((String.as_str(p.funcs[3usize].name) == "make_info") and (String.as_str(p.funcs[3usize].return_spec.base_name) == "struct_info"))
+
+    assert(Vec.len(p.records) == 2usize)
+    assert((String.as_str(p.records[0usize].name) == "Matrix") and (Vec.len(p.records[0usize].fields) == 2usize))
+    assert((String.as_str(p.records[0usize].fields[0usize].name) == "m") and (String.as_str(p.records[0usize].fields[0usize].type_spec.base_name) == "f32"))
+    assert((String.as_str(p.records[0usize].fields[1usize].name) == "m_val") and (String.as_str(p.records[0usize].fields[1usize].type_spec.base_name) == "i32"))
+    assert((String.as_str(p.records[1usize].name) == "Node") and (Vec.len(p.records[1usize].fields) == 1usize))
+    assert((Vec.len(p.typedefs) == 1usize) and (String.as_str(p.typedefs[0usize].name) == "NodePtr") and (String.as_str(p.typedefs[0usize].target) == "Node*"))
+
+    assert((Vec.len(p.enums) == 1usize) and (Vec.len(p.enums[0usize].values) == 3usize))
+    assert((p.enums[0usize].values[0usize].value == 0i64) and (p.enums[0usize].values[1usize].value == 1i64) and (p.enums[0usize].values[2usize].value == 10i64))
+}

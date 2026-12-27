@@ -4,6 +4,7 @@
 module sema
 
 import ast
+import c_header
 import diag
 import intern
 import manifest
@@ -2246,127 +2247,8 @@ fn hex_digit_val(c: u8) -> u8 {
 }
 
 // ============================================================================
-// C Header Parser and overlay c Resolution
+// C Header Integration and overlay c Resolution
 // ============================================================================
-
-fn strip_c_comments(src: Str) -> String needs Alloc {
-    let n = Slice.len(src)
-    var out = String.with_capacity(n)
-    var i: usize = 0usize
-    var in_str = false
-    var in_chr = false
-    var esc = false
-    loop {
-        if i >= n { break }
-        let c = src[i]
-        if in_str {
-            var b: [u8; 1] = [c]
-            String.push_str(inout out, Slice.as_view(b))
-            if esc { esc = false }
-            else if c == '\\' { esc = true }
-            else if c == '"' { in_str = false }
-            i = i + 1usize
-            continue
-        }
-        if in_chr {
-            var b: [u8; 1] = [c]
-            String.push_str(inout out, Slice.as_view(b))
-            if esc { esc = false }
-            else if c == '\\' { esc = true }
-            else if c == '\'' { in_chr = false }
-            i = i + 1usize
-            continue
-        }
-        if (c == '/') and ((i + 1usize) < n) and (src[i + 1usize] == '/') {
-            i = i + 2usize
-            loop {
-                if (i >= n) or (src[i] == '\n') { break }
-                i = i + 1usize
-            }
-            continue
-        }
-        if (c == '/') and ((i + 1usize) < n) and (src[i + 1usize] == '*') {
-            i = i + 2usize
-            loop {
-                if (i + 1usize) >= n { i = n break }
-                if (src[i] == '*') and (src[i + 1usize] == '/') {
-                    i = i + 2usize
-                    break
-                }
-                i = i + 1usize
-            }
-            String.push_str(inout out, " ")
-            continue
-        }
-        if c == '"' { in_str = true }
-        else if c == '\'' { in_chr = true }
-        var b: [u8; 1] = [c]
-        String.push_str(inout out, Slice.as_view(b))
-        i = i + 1usize
-    }
-    out
-}
-
-fn is_c_ident_start(c: u8) -> bool {
-    ((c >= 'a') and (c <= 'z')) or ((c >= 'A') and (c <= 'Z')) or (c == '_')
-}
-
-fn is_c_ident_cont(c: u8) -> bool {
-    is_c_ident_start(c) or ((c >= '0') and (c <= '9'))
-}
-
-fn tokenize_c_fragment(text: Str) -> Vec[String] needs Alloc {
-    var toks = Vec.[String].new()
-    let n = Slice.len(text)
-    var i: usize = 0usize
-    loop {
-        if i >= n { break }
-        let c = text[i]
-        if (c == ' ') or (c == '\t') or (c == '\r') or (c == '\n') {
-            i = i + 1usize
-            continue
-        }
-        if is_c_ident_start(c) {
-            let start = i
-            i = i + 1usize
-            loop {
-                if (i >= n) or (!is_c_ident_cont(text[i])) { break }
-                i = i + 1usize
-            }
-            Vec.push(inout toks, String.from_str(Slice.sub(text, start, i)))
-            continue
-        }
-        if (c >= '0') and (c <= '9') {
-            let start = i
-            i = i + 1usize
-            loop {
-                if (i >= n) or (!is_c_ident_cont(text[i])) { break }
-                i = i + 1usize
-            }
-            Vec.push(inout toks, String.from_str(Slice.sub(text, start, i)))
-            continue
-        }
-        if c == '"' {
-            let start = i
-            i = i + 1usize
-            var esc = false
-            loop {
-                if i >= n { break }
-                let ch = text[i]
-                i = i + 1usize
-                if esc { esc = false }
-                else if ch == '\\' { esc = true }
-                else if ch == '"' { break }
-            }
-            Vec.push(inout toks, String.from_str(Slice.sub(text, start, i)))
-            continue
-        }
-        var b: [u8; 1] = [c]
-        Vec.push(inout toks, String.from_str(Slice.as_view(b)))
-        i = i + 1usize
-    }
-    toks
-}
 
 fn find_c_header_struct(in hdr: CHeaderData, name_sym: u32) -> Option[u32] {
     let n = Vec.len(hdr.struct_names)
@@ -2398,113 +2280,79 @@ fn find_c_header_macro(in hdr: CHeaderData, name_sym: u32) -> Option[u32] {
     Option.[u32].None
 }
 
-fn resolve_c_type_tokens(
+fn ensure_c_header_struct(
     inout ck: Checker,
     hdr_idx: usize,
-    in toks: Vec[String],
-    start: usize,
-    end: usize,
+    name: Str,
     inout strings: intern.StringInterner,
 ) -> u32 needs Alloc {
-    var is_const = false
-    var ptr_depth: u32 = 0u32
-    var is_unsigned = false
-    var is_signed = false
-    var long_count: u32 = 0u32
-    var is_short = false
-    var base_tok = String.new()
-
-    var i = start
-    loop {
-        if i >= end { break }
-        let t = String.as_str(toks[i])
-        if (t == "const") or (t == "volatile") or (t == "restrict") or (t == "extern") or (t == "static") or (t == "inline") {
-            if (t == "const") and (ptr_depth == 0u32) { is_const = true }
-        } else if t == "*" {
-            ptr_depth = ptr_depth + 1u32
-        } else if t == "struct" {
-            // Skip struct keyword before struct tag name.
-        } else if t == "unsigned" {
-            is_unsigned = true
-        } else if t == "signed" {
-            is_signed = true
-        } else if t == "long" {
-            long_count = long_count + 1u32
-        } else if t == "short" {
-            is_short = true
-        } else {
-            base_tok = String.from_str(t)
+    let sym = intern.intern(inout strings, name)
+    match find_c_header_struct(ck.c_headers[hdr_idx], sym) {
+        .Some(sty) => { sty }
+        .None => {
+            var si = types.make_struct_info(sym, ast.INVALID_NODE, ck.c_headers[hdr_idx].module_id, false)
+            si.is_extern_c = true
+            si.is_opaque = true
+            si.extern_c_name = String.from_str(name)
+            let sty = types.add_struct(inout ck.out[0usize].types, move si)
+            Vec.push(inout ck.c_headers[hdr_idx].struct_names, sym)
+            Vec.push(inout ck.c_headers[hdr_idx].struct_types, sty)
+            sty
         }
-        i = i + 1usize
     }
+}
 
-    let b = String.as_str(base_tok)
+fn resolve_c_type_spec(
+    inout ck: Checker,
+    hdr_idx: usize,
+    in spec: c_header.CTypeSpec,
+    inout strings: intern.StringInterner,
+) -> u32 needs Alloc {
+    let b = String.as_str(spec.base_name)
     var base_ty = types.TY_UNIT
-    var is_plain_char = false
-
     if (b == "void") or (Slice.len(b) == 0usize) {
-        if is_unsigned {
-            base_ty = if long_count >= 1u32 { types.TY_U64 } else if is_short { types.TY_U16 } else { types.TY_U32 }
-        } else if is_signed or (long_count > 0u32) or is_short {
-            base_ty = if long_count >= 1u32 { types.TY_I64 } else if is_short { types.TY_I16 } else { types.TY_I32 }
-        } else {
-            base_ty = types.TY_UNIT
-        }
-    } else if (b == "bool") or (b == "_Bool") {
+        base_ty = types.TY_UNIT
+    } else if b == "bool" {
         base_ty = types.TY_BOOL
-    } else if b == "char" {
-        if is_unsigned { base_ty = types.TY_U8 }
-        else if is_signed { base_ty = types.TY_I8 }
-        else { base_ty = types.TY_I8 is_plain_char = true }
-    } else if b == "int8_t" { base_ty = types.TY_I8 }
-    else if b == "int16_t" { base_ty = types.TY_I16 }
-    else if (b == "int32_t") or (b == "int") {
-        if is_unsigned {
-            base_ty = if long_count >= 1u32 { types.TY_U64 } else if is_short { types.TY_U16 } else { types.TY_U32 }
-        } else if long_count >= 1u32 {
-            base_ty = types.TY_I64
-        } else if is_short {
-            base_ty = types.TY_I16
-        } else {
-            base_ty = types.TY_I32
-        }
-    } else if b == "int64_t" { base_ty = types.TY_I64 }
-    else if b == "uint8_t" { base_ty = types.TY_U8 }
-    else if b == "uint16_t" { base_ty = types.TY_U16 }
-    else if b == "uint32_t" { base_ty = types.TY_U32 }
-    else if b == "uint64_t" { base_ty = types.TY_U64 }
-    else if (b == "size_t") or (b == "uintptr_t") { base_ty = types.TY_USIZE }
-    else if (b == "ssize_t") or (b == "ptrdiff_t") or (b == "intptr_t") { base_ty = types.TY_ISIZE }
-    else if b == "float" { base_ty = types.TY_F32 }
-    else if b == "double" { base_ty = types.TY_F64 }
-    else {
-        let sym = intern.intern(inout strings, b)
-        match find_c_header_struct(ck.c_headers[hdr_idx], sym) {
-            .Some(sty) => { base_ty = sty }
-            .None => {
-                var si = types.make_struct_info(sym, ast.INVALID_NODE, ck.c_headers[hdr_idx].module_id, false)
-                si.is_extern_c = true
-                si.is_opaque = true
-                si.extern_c_name = String.from_str(b)
-                let sty = types.add_struct(inout ck.out[0usize].types, move si)
-                Vec.push(inout ck.c_headers[hdr_idx].struct_names, sym)
-                Vec.push(inout ck.c_headers[hdr_idx].struct_types, sty)
-                base_ty = sty
-            }
-        }
+    } else if b == "i8" {
+        base_ty = types.TY_I8
+    } else if b == "u8" {
+        base_ty = types.TY_U8
+    } else if b == "i16" {
+        base_ty = types.TY_I16
+    } else if b == "u16" {
+        base_ty = types.TY_U16
+    } else if b == "i32" {
+        base_ty = types.TY_I32
+    } else if b == "u32" {
+        base_ty = types.TY_U32
+    } else if b == "i64" {
+        base_ty = types.TY_I64
+    } else if b == "u64" {
+        base_ty = types.TY_U64
+    } else if b == "usize" {
+        base_ty = types.TY_USIZE
+    } else if b == "isize" {
+        base_ty = types.TY_ISIZE
+    } else if b == "f32" {
+        base_ty = types.TY_F32
+    } else if b == "f64" {
+        base_ty = types.TY_F64
+    } else {
+        base_ty = ensure_c_header_struct(inout ck, hdr_idx, b, inout strings)
     }
 
-    if ptr_depth == 0u32 {
+    if spec.ptr_depth == 0u32 {
         return base_ty
     }
-    if (ptr_depth == 1u32) and is_plain_char and is_const {
+    if (spec.ptr_depth == 1u32) and spec.is_plain_char and spec.is_pointee_const {
         return types.TY_CSTR
     }
     var cur = base_ty
     var d: u32 = 0u32
     loop {
-        if d >= ptr_depth { break }
-        let is_mut = if d == 0u32 { !is_const } else { true }
+        if d >= spec.ptr_depth { break }
+        let is_mut = if d == 0u32 { !spec.is_pointee_const } else { true }
         cur = types.intern_c_ptr(inout ck.out[0usize].types, cur, is_mut)
         d = d + 1u32
     }
@@ -2517,6 +2365,7 @@ fn find_c_header_file(in prog: modules.Program, mod_id: u32, header_name: Str) -
     let pkg_root = String.as_str(prog.modules[usize.from(mod_id)].package_root)
     let mod_dir = manifest.path_parent(String.as_str(prog.modules[usize.from(mod_id)].file_path))
 
+    var dirs = Vec.[String].new()
     if prog.has_manifest {
         let hn = Vec.len(prog.manifest_data.c_headers)
         for i in 0usize..hn {
@@ -2526,24 +2375,14 @@ fn find_c_header_file(in prog: modules.Program, mod_id: u32, header_name: Str) -
                 (manifest.match_module_glob(entry_mod, mod_path) or manifest.match_module_glob(entry_mod, local_path)) {
                 let dn = Vec.len(prog.manifest_data.c_headers[i].include_dirs)
                 for di in 0usize..dn {
-                    let inc_dir = manifest.path_join(pkg_root, String.as_str(prog.manifest_data.c_headers[i].include_dirs[di]))
-                    let cand = manifest.path_join(String.as_str(inc_dir), header_name)
-                    if os.file_exists(String.as_str(cand)) {
-                        return Option.[String].Some(move cand)
-                    }
+                    Vec.push(inout dirs, manifest.path_join(pkg_root, String.as_str(prog.manifest_data.c_headers[i].include_dirs[di])))
                 }
             }
         }
     }
-    let c1 = manifest.path_join(mod_dir, header_name)
-    if os.file_exists(String.as_str(c1)) {
-        return Option.[String].Some(move c1)
-    }
-    let c2 = manifest.path_join(pkg_root, header_name)
-    if os.file_exists(String.as_str(c2)) {
-        return Option.[String].Some(move c2)
-    }
-    Option.[String].None
+    Vec.push(inout dirs, String.from_str(mod_dir))
+    Vec.push(inout dirs, String.from_str(pkg_root))
+    c_header.resolve_header_path(header_name, dirs, false)
 }
 
 fn parse_simple_int_u64(s: Str) -> Option[u64] {
@@ -2601,227 +2440,146 @@ fn parse_c_header_into(
     header_text: Str,
     inout strings: intern.StringInterner,
 ) needs Alloc {
-    let clean = strip_c_comments(header_text)
-    let text = String.as_str(clean)
-    let n = Slice.len(text)
+    let parsed = c_header.parse_header(header_text)
 
-    // Scan #define NAME VALUE macros line by line.
-    var pos: usize = 0usize
-    loop {
-        if pos >= n { break }
-        let lstart = pos
-        var lend = pos
-        loop {
-            if (lend >= n) or (text[lend] == '\n') { break }
-            lend = lend + 1usize
-        }
-        pos = if lend >= n { n } else { lend + 1usize }
-        let line = manifest.trim(Slice.sub(text, lstart, lend))
-        if manifest.starts_with(line, "#define ") or manifest.starts_with(line, "#define\t") {
-            let rest = manifest.trim(Slice.sub(line, 8usize, Slice.len(line)))
-            var sp_idx: usize = 0usize
-            let rn = Slice.len(rest)
-            loop {
-                if (sp_idx >= rn) or (rest[sp_idx] == ' ') or (rest[sp_idx] == '\t') or (rest[sp_idx] == '(') { break }
-                sp_idx = sp_idx + 1usize
+    // Register #define macros as synthetic constants.
+    let mn = Vec.len(parsed.macros)
+    for mi in 0usize..mn {
+        let msym = intern.intern(inout strings, String.as_str(parsed.macros[mi].name))
+        if parsed.macros[mi].kind == c_header.MACRO_STR {
+            let sidx = u32.trunc(Vec.len(ck.out[0usize].const_strs))
+            Vec.push(inout ck.out[0usize].const_strs, String.from_str(String.as_str(parsed.macros[mi].str_val)))
+            var cv = empty_const_val()
+            cv.kind = CV_STR
+            cv.str_idx = sidx
+            let vidx = u32.trunc(Vec.len(ck.out[0usize].const_vals))
+            Vec.push(inout ck.out[0usize].const_vals, cv)
+            let cid = u32.trunc(Vec.len(ck.out[0usize].consts))
+            Vec.push(
+                inout ck.out[0usize].consts,
+                ConstInfo.{
+                    name: msym,
+                    decl_node: ast.INVALID_NODE,
+                    module_id: mod_id,
+                    ty: types.TY_STR,
+                    is_pub: false,
+                    val_idx: vidx,
+                    is_synthetic: true,
+                },
+            )
+            Vec.push(inout ck.c_headers[hdr_idx].macro_names, msym)
+            Vec.push(inout ck.c_headers[hdr_idx].macro_const_ids, cid)
+        } else {
+            var cv = empty_const_val()
+            cv.kind = CV_SIGNED
+            if parsed.macros[mi].kind == c_header.MACRO_UINT {
+                cv.signed_val = i64.trunc(parsed.macros[mi].uint_val)
+                cv.unsigned_val = parsed.macros[mi].uint_val
+            } else {
+                cv.signed_val = parsed.macros[mi].int_val
+                cv.unsigned_val = u64.trunc(parsed.macros[mi].int_val)
             }
-            if (sp_idx > 0usize) and ((sp_idx >= rn) or (rest[sp_idx] != '(')) {
-                let mname = Slice.sub(rest, 0usize, sp_idx)
-                let mval = manifest.trim(Slice.sub(rest, sp_idx, rn))
-                if Slice.len(mval) > 0usize {
-                    let msym = intern.intern(inout strings, mname)
-                    if (Slice.len(mval) >= 2usize) and (mval[0usize] == '"') and (mval[Slice.len(mval) - 1usize] == '"') {
-                        let unq = unquote_string_literal(mval)
-                        let sidx = u32.trunc(Vec.len(ck.out[0usize].const_strs))
-                        Vec.push(inout ck.out[0usize].const_strs, move unq)
-                        var cv = empty_const_val()
-                        cv.kind = CV_STR
-                        cv.str_idx = sidx
-                        let vidx = u32.trunc(Vec.len(ck.out[0usize].const_vals))
-                        Vec.push(inout ck.out[0usize].const_vals, cv)
-                        let cid = u32.trunc(Vec.len(ck.out[0usize].consts))
-                        Vec.push(
-                            inout ck.out[0usize].consts,
-                            ConstInfo.{
-                                name: msym,
-                                decl_node: ast.INVALID_NODE,
-                                module_id: mod_id,
-                                ty: types.TY_STR,
-                                is_pub: false,
-                                val_idx: vidx,
-                                is_synthetic: true,
-                            },
-                        )
-                        Vec.push(inout ck.c_headers[hdr_idx].macro_names, msym)
-                        Vec.push(inout ck.c_headers[hdr_idx].macro_const_ids, cid)
-                    } else {
-                        match parse_simple_int_u64(mval) {
-                            .Some(uv) => {
-                                var cv = empty_const_val()
-                                cv.kind = CV_SIGNED
-                                cv.signed_val = i64.trunc(uv)
-                                cv.unsigned_val = uv
-                                let vidx = u32.trunc(Vec.len(ck.out[0usize].const_vals))
-                                Vec.push(inout ck.out[0usize].const_vals, cv)
-                                let cid = u32.trunc(Vec.len(ck.out[0usize].consts))
-                                Vec.push(
-                                    inout ck.out[0usize].consts,
-                                    ConstInfo.{
-                                        name: msym,
-                                        decl_node: ast.INVALID_NODE,
-                                        module_id: mod_id,
-                                        ty: types.TY_I32,
-                                        is_pub: false,
-                                        val_idx: vidx,
-                                        is_synthetic: true,
-                                    },
-                                )
-                                Vec.push(inout ck.c_headers[hdr_idx].macro_names, msym)
-                                Vec.push(inout ck.c_headers[hdr_idx].macro_const_ids, cid)
-                            }
-                            .None => {}
-                        }
-                    }
-                }
-            }
+            let vidx = u32.trunc(Vec.len(ck.out[0usize].const_vals))
+            Vec.push(inout ck.out[0usize].const_vals, cv)
+            let cid = u32.trunc(Vec.len(ck.out[0usize].consts))
+            Vec.push(
+                inout ck.out[0usize].consts,
+                ConstInfo.{
+                    name: msym,
+                    decl_node: ast.INVALID_NODE,
+                    module_id: mod_id,
+                    ty: types.TY_I32,
+                    is_pub: false,
+                    val_idx: vidx,
+                    is_synthetic: true,
+                },
+            )
+            Vec.push(inout ck.c_headers[hdr_idx].macro_names, msym)
+            Vec.push(inout ck.c_headers[hdr_idx].macro_const_ids, cid)
         }
     }
 
-    // Strip preprocessor lines and split top-level declarations by ';'.
-    var no_pp = String.with_capacity(n)
-    pos = 0usize
-    loop {
-        if pos >= n { break }
-        let lstart = pos
-        var lend = pos
-        loop {
-            if (lend >= n) or (text[lend] == '\n') { break }
-            lend = lend + 1usize
-        }
-        pos = if lend >= n { n } else { lend + 1usize }
-        let line = manifest.trim(Slice.sub(text, lstart, lend))
-        if (Slice.len(line) > 0usize) and (line[0usize] != '#') {
-            String.push_str(inout no_pp, line)
-            String.push_str(inout no_pp, "\n")
-        }
+    // Register structs, unions, and typedef aliases to records.
+    let rn = Vec.len(parsed.records)
+    for ri in 0usize..rn {
+        let _ = ensure_c_header_struct(inout ck, hdr_idx, String.as_str(parsed.records[ri].name), inout strings)
     }
-
-    let body = String.as_str(no_pp)
-    let bn = Slice.len(body)
-    var stmt_start: usize = 0usize
-    var brace_depth: i32 = 0
-    var i: usize = 0usize
-    loop {
-        if i >= bn { break }
-        let c = body[i]
-        if c == '{' { brace_depth = brace_depth + 1 }
-        else if c == '}' { if brace_depth > 0 { brace_depth = brace_depth - 1 } }
-        else if (c == ';') and (brace_depth == 0) {
-            let decl_str = manifest.trim(Slice.sub(body, stmt_start, i))
-            stmt_start = i + 1usize
-            let toks = tokenize_c_fragment(decl_str)
-            let tn = Vec.len(toks)
-            if tn >= 3usize {
-                if (String.as_str(toks[0usize]) == "typedef") and (String.as_str(toks[1usize]) == "struct") {
-                    // Forward or complete typedef struct Name Alias;
-                    let alias_str = String.as_str(toks[tn - 1usize])
-                    let asym = intern.intern(inout strings, alias_str)
-                    match find_c_header_struct(ck.c_headers[hdr_idx], asym) {
-                        .Some(_) => {}
-                        .None => {
-                            var si = types.make_struct_info(asym, ast.INVALID_NODE, mod_id, false)
-                            si.is_extern_c = true
-                            si.is_opaque = true
-                            si.extern_c_name = String.from_str(alias_str)
-                            let sty = types.add_struct(inout ck.out[0usize].types, move si)
-                            Vec.push(inout ck.c_headers[hdr_idx].struct_names, asym)
-                            Vec.push(inout ck.c_headers[hdr_idx].struct_types, sty)
-                        }
-                    }
-                } else {
-                    // Look for function prototype: <ret_ty...> <fn_name> ( <params...> )
-                    var lparen: usize = tn
-                    var rparen: usize = tn
-                    for ti in 0usize..tn {
-                        if (lparen == tn) and (String.as_str(toks[ti]) == "(") {
-                            lparen = ti
-                        } else if String.as_str(toks[ti]) == ")" {
-                            rparen = ti
-                        }
-                    }
-                    if (lparen >= 2usize) and (lparen < rparen) and (rparen < tn) {
-                        let fn_name_str = String.as_str(toks[lparen - 1usize])
-                        let ret_ty = resolve_c_type_tokens(inout ck, hdr_idx, toks, 0usize, lparen - 1usize, inout strings)
-                        var params = Vec.[FnParamInfo].new()
-                        let empty_void = ((rparen - lparen) == 1usize) or
-                            (((rparen - lparen) == 2usize) and (String.as_str(toks[lparen + 1usize]) == "void"))
-                        if !empty_void {
-                            var pstart = lparen + 1usize
-                            var p_idx: u32 = 0u32
-                            loop {
-                                if pstart >= rparen { break }
-                                var pend = pstart
-                                loop {
-                                    if (pend >= rparen) or (String.as_str(toks[pend]) == ",") { break }
-                                    pend = pend + 1usize
-                                }
-                                if pend > pstart {
-                                    let last_t = String.as_str(toks[pend - 1usize])
-                                    let has_pname = (pend >= (pstart + 2usize)) and (last_t != "*") and (last_t != "const")
-                                    let ty_end = if has_pname { pend - 1usize } else { pend }
-                                    let pty = resolve_c_type_tokens(inout ck, hdr_idx, toks, pstart, ty_end, inout strings)
-                                    let pname_sym = if has_pname {
-                                        intern.intern(inout strings, last_t)
-                                    } else {
-                                        let gen = String.fmt("arg{}", p_idx)
-                                        intern.intern(inout strings, String.as_str(gen))
-                                    }
-                                    Vec.push(
-                                        inout params,
-                                        FnParamInfo.{ name: pname_sym, ty: pty, mode: types.PARAM_IN, local_id: 0u32 },
-                                    )
-                                    p_idx = p_idx + 1u32
-                                }
-                                pstart = pend + 1usize
-                            }
-                        }
-
-                        let fn_sym = intern.intern(inout strings, fn_name_str)
-                        var c_needs = Vec.[u32].new()
-                        Vec.push(inout c_needs, CAP_FFI)
-                        let fidx = u32.trunc(Vec.len(ck.out[0usize].fns))
-                        Vec.push(
-                            inout ck.out[0usize].fns,
-                            FnInfo.{
-                                name: fn_sym,
-                                decl_node: ast.INVALID_NODE,
-                                module_id: mod_id,
-                                params: move params,
-                                return_type: ret_ty,
-                                needs_caps: move c_needs,
-                                fail_types: Vec.[u32].new(),
-                                error_type: types.TY_ERROR,
-                                is_pub: false,
-                                has_body: false,
-                                is_generic_inst: false,
-                                is_impl_method: false,
-                                is_extern_c: true,
-                                is_from_header: true,
-                                is_overlay_wrapper: false,
-                                overlay_wrapper_idx: INVALID_INDEX,
-                                is_kernel: false,
-                                kernel_idx: INVALID_INDEX,
-                                is_tailcall: false,
-                                extern_symbol: String.from_str(fn_name_str),
-                            },
-                        )
-                        Vec.push(inout ck.c_headers[hdr_idx].fn_names, fn_sym)
-                        Vec.push(inout ck.c_headers[hdr_idx].fn_ids, fidx)
+    let tn = Vec.len(parsed.typedefs)
+    for ti in 0usize..tn {
+        let tgt_str = String.as_str(parsed.typedefs[ti].target)
+        let tgt_sym = intern.intern(inout strings, tgt_str)
+        match find_c_header_struct(ck.c_headers[hdr_idx], tgt_sym) {
+            .Some(sty) => {
+                let alias_str = String.as_str(parsed.typedefs[ti].name)
+                let asym = intern.intern(inout strings, alias_str)
+                let sp = usize.from(types.payload_of(ck.out[0usize].types, sty))
+                if String.as_str(ck.out[0usize].types.structs[sp].extern_c_name) == tgt_str {
+                    ck.out[0usize].types.structs[sp].extern_c_name = String.from_str(alias_str)
+                }
+                match find_c_header_struct(ck.c_headers[hdr_idx], asym) {
+                    .Some(_) => {}
+                    .None => {
+                        Vec.push(inout ck.c_headers[hdr_idx].struct_names, asym)
+                        Vec.push(inout ck.c_headers[hdr_idx].struct_types, sty)
                     }
                 }
             }
+            .None => {}
         }
-        i = i + 1usize
+    }
+
+    // Register function prototypes.
+    let fn_n = Vec.len(parsed.funcs)
+    for fi in 0usize..fn_n {
+        let fn_name_str = String.as_str(parsed.funcs[fi].name)
+        let ret_ty = resolve_c_type_spec(inout ck, hdr_idx, parsed.funcs[fi].return_spec, inout strings)
+        var params = Vec.[FnParamInfo].new()
+        let pn = Vec.len(parsed.funcs[fi].params)
+        for pi in 0usize..pn {
+            let pty = resolve_c_type_spec(inout ck, hdr_idx, parsed.funcs[fi].params[pi].type_spec, inout strings)
+            let pname_str = String.as_str(parsed.funcs[fi].params[pi].name)
+            let pname_sym = if Slice.len(pname_str) > 0usize {
+                intern.intern(inout strings, pname_str)
+            } else {
+                let gen = String.fmt("arg{}", u32.trunc(pi))
+                intern.intern(inout strings, String.as_str(gen))
+            }
+            Vec.push(
+                inout params,
+                FnParamInfo.{ name: pname_sym, ty: pty, mode: types.PARAM_IN, local_id: 0u32 },
+            )
+        }
+        let fn_sym = intern.intern(inout strings, fn_name_str)
+        var c_needs = Vec.[u32].new()
+        Vec.push(inout c_needs, CAP_FFI)
+        let fidx = u32.trunc(Vec.len(ck.out[0usize].fns))
+        Vec.push(
+            inout ck.out[0usize].fns,
+            FnInfo.{
+                name: fn_sym,
+                decl_node: ast.INVALID_NODE,
+                module_id: mod_id,
+                params: move params,
+                return_type: ret_ty,
+                needs_caps: move c_needs,
+                fail_types: Vec.[u32].new(),
+                error_type: types.TY_ERROR,
+                is_pub: false,
+                has_body: false,
+                is_generic_inst: false,
+                is_impl_method: false,
+                is_extern_c: true,
+                is_from_header: true,
+                is_overlay_wrapper: false,
+                overlay_wrapper_idx: INVALID_INDEX,
+                is_kernel: false,
+                kernel_idx: INVALID_INDEX,
+                is_tailcall: false,
+                extern_symbol: String.from_str(fn_name_str),
+            },
+        )
+        Vec.push(inout ck.c_headers[hdr_idx].fn_names, fn_sym)
+        Vec.push(inout ck.c_headers[hdr_idx].fn_ids, fidx)
     }
 }
 
@@ -2865,7 +2623,7 @@ fn process_overlay_c(
         }
         let kind_str = intern.get(strings, pool.a[usize.from(item)])
         let raw_text = intern.get(strings, pool.b[usize.from(item)])
-        let toks = tokenize_c_fragment(raw_text)
+        let toks = c_header.tokenize_c_decl(raw_text)
         let tn = Vec.len(toks)
         if tn < 2usize { continue }
 
