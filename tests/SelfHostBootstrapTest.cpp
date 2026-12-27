@@ -555,6 +555,386 @@ TEST(SelfHostBootstrapTest, SharedSelfHostCacheBuildsAndReusesGen2AndNative)
     EXPECT_NE(chk.stdoutText.find("\"ok\":true"), std::string::npos) << chk.stdoutText;
 }
 
+TEST(SelfHostBootstrapTest, SliceFillCopyAndCopyAtParity)
+{
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
+    const auto dir = StriaTest::makeUniqueTempDir("stria_selfhost_slice_ops");
+    ASSERT_FALSE(dir.empty());
+    const StriaTest::TempDirGuard guard(dir);
+
+    const auto compilers = StriaTest::detectCCompilers();
+    ASSERT_FALSE(compilers.empty());
+
+    const auto selfHost = StriaTest::ensureSelfHostGen2(compilers[0]);
+    ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
+    const auto selfHostNative = StriaTest::ensureSelfHostNative(compilers[0]);
+    ASSERT_TRUE(selfHostNative.has_value()) << selfHostNative.error();
+
+    // Test Slice.fill, Slice.copy, and five-argument Slice.copy_at on u8, i64, and 16-byte struct slices and arrays.
+    constexpr std::string_view kSliceOpsSrc = R"(module slice_ops_parity
+
+@flat
+struct Pair16 {
+    hi: u64,
+    lo: u64,
+}
+
+fn fill_u8_slice(inout dst: view mut [u8], val: u8) {
+    Slice.fill(inout dst, val)
+}
+
+fn fill_i64_slice(inout dst: view mut [i64], val: i64) {
+    Slice.fill(inout dst, val)
+}
+
+fn fill_pair_slice(inout dst: view mut [Pair16], val: Pair16) {
+    Slice.fill(inout dst, val)
+}
+
+fn diverge_slice_copy(inout dst: view mut [u8], flag: bool) -> usize {
+    if flag {
+        let _ = Slice.copy(inout dst, { return 7usize })
+    }
+    0usize
+}
+
+fn diverge_slice_copy_at(inout dst: view mut [u8], src: view [u8], flag: bool) {
+    if flag {
+        Slice.copy_at(inout dst, 0usize, src, 0usize, { return })
+    }
+}
+
+fn diverge_slice_fill(inout dst: view mut [u8], flag: bool) {
+    if flag {
+        Slice.fill(inout dst, { return })
+    }
+}
+
+fn main() -> i32 {
+    assert(size_of.[Pair16]() == 16usize)
+
+    // Exercise u8 slices and arrays with fill, copy, and copy_at.
+    var b_arr: [u8; 8] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    Slice.fill(inout b_arr, 0x5Au8)
+    assert(b_arr[0usize] == 0x5Au8)
+    assert(b_arr[7usize] == 0x5Au8)
+
+    var b_mut = Slice.as_mut(inout b_arr)
+    fill_u8_slice(inout b_mut, 0x2Eu8)
+    assert(b_mut[0usize] == 0x2Eu8)
+    assert(b_mut[7usize] == 0x2Eu8)
+
+    let b_copied = Slice.copy(inout b_mut, "abcd")
+    assert(b_copied == 4usize)
+    Slice.copy_at(inout b_mut, 4usize, "WXYZ", 1usize, 3usize)
+    assert(b_mut[0usize] == 97u8)
+    assert(b_mut[3usize] == 100u8)
+    assert(b_mut[4usize] == 88u8)
+    assert(b_mut[5usize] == 89u8)
+    assert(b_mut[6usize] == 90u8)
+    assert(b_mut[7usize] == 0x2Eu8)
+
+    assert(diverge_slice_copy(inout b_mut, true) == 7usize)
+    assert(diverge_slice_copy(inout b_mut, false) == 0usize)
+    diverge_slice_copy_at(inout b_mut, "xy", true)
+    diverge_slice_fill(inout b_mut, true)
+    assert(b_mut[6usize] == 90u8)
+
+    // Exercise i64 slices and arrays to confirm eight-byte element sizing.
+    var i_dst: [i64; 5] = [0i64, 0i64, 0i64, 0i64, 0i64]
+    let i_src: [i64; 5] = [
+        0x1122334455667701i64,
+        0x2233445566778802i64,
+        0x3344556677889903i64,
+        0x445566778899AA04i64,
+        -0x0102030405060708i64,
+    ]
+    let i_fill_val: i64 = 0x0F1E2D3C4B5A6978i64
+    var i_mut = Slice.as_mut(inout i_dst)
+    fill_i64_slice(inout i_mut, i_fill_val)
+    assert(i_mut[0usize] == i_fill_val)
+    assert(i_mut[4usize] == i_fill_val)
+
+    let i_copied = Slice.copy(inout i_mut, Slice.sub(Slice.as_view(i_src), 0usize, 2usize))
+    assert(i_copied == 2usize)
+    assert(i_mut[0usize] == i_src[0usize])
+    assert(i_mut[1usize] == i_src[1usize])
+    assert(i_mut[2usize] == i_fill_val)
+
+    Slice.copy_at(inout i_mut, 2usize, i_src, 2usize, 3usize)
+    assert(i_mut[2usize] == i_src[2usize])
+    assert(i_mut[3usize] == i_src[3usize])
+    assert(i_mut[4usize] == i_src[4usize])
+
+    var i_arr_dst: [i64; 3] = [0i64, 0i64, 0i64]
+    Slice.fill(inout i_arr_dst, -987654321012345i64)
+    assert(i_arr_dst[0usize] == -987654321012345i64)
+    assert(i_arr_dst[2usize] == -987654321012345i64)
+    let i_arr_copied = Slice.copy(inout i_arr_dst, [1000000000001i64, 2000000000002i64])
+    assert(i_arr_copied == 2usize)
+    assert(i_arr_dst[0usize] == 1000000000001i64)
+    assert(i_arr_dst[1usize] == 2000000000002i64)
+    assert(i_arr_dst[2usize] == -987654321012345i64)
+
+    // Exercise 16-byte struct slices and arrays to confirm full element sizing.
+    let sentinel = Pair16.{ hi: 0xDEADBEEFCAFEBABEu64, lo: 0x0123456789ABCDEFu64 }
+    let p_src: [Pair16; 4] = [
+        Pair16.{ hi: 0x1000000000000001u64, lo: 0xA000000000000001u64 },
+        Pair16.{ hi: 0x2000000000000002u64, lo: 0xB000000000000002u64 },
+        Pair16.{ hi: 0x3000000000000003u64, lo: 0xC000000000000003u64 },
+        Pair16.{ hi: 0x4000000000000004u64, lo: 0xD000000000000004u64 },
+    ]
+    var p_dst: [Pair16; 4] = [
+        Pair16.{ hi: 0u64, lo: 0u64 },
+        Pair16.{ hi: 0u64, lo: 0u64 },
+        Pair16.{ hi: 0u64, lo: 0u64 },
+        Pair16.{ hi: 0u64, lo: 0u64 },
+    ]
+    var p_mut = Slice.as_mut(inout p_dst)
+    fill_pair_slice(inout p_mut, sentinel)
+    assert(p_mut[0usize].hi == sentinel.hi)
+    assert(p_mut[0usize].lo == sentinel.lo)
+    assert(p_mut[3usize].hi == sentinel.hi)
+    assert(p_mut[3usize].lo == sentinel.lo)
+
+    let p_copied = Slice.copy(inout p_mut, Slice.sub(Slice.as_view(p_src), 0usize, 2usize))
+    assert(p_copied == 2usize)
+    assert(p_mut[0usize].hi == p_src[0usize].hi)
+    assert(p_mut[0usize].lo == p_src[0usize].lo)
+    assert(p_mut[1usize].hi == p_src[1usize].hi)
+    assert(p_mut[1usize].lo == p_src[1usize].lo)
+    assert(p_mut[2usize].hi == sentinel.hi)
+    assert(p_mut[2usize].lo == sentinel.lo)
+
+    Slice.copy_at(inout p_mut, 2usize, p_src, 2usize, 2usize)
+    assert(p_mut[2usize].hi == p_src[2usize].hi)
+    assert(p_mut[2usize].lo == p_src[2usize].lo)
+    assert(p_mut[3usize].hi == p_src[3usize].hi)
+    assert(p_mut[3usize].lo == p_src[3usize].lo)
+
+    io.println(b_mut[6usize])
+    io.println(i_mut[4usize])
+    io.println(p_mut[3usize].hi)
+    io.println(p_mut[3usize].lo)
+    0
+}
+)";
+
+    const auto srcPath = guard.path() / "slice_ops_parity.stria";
+    ASSERT_TRUE(StriaTest::writeTextFile(srcPath, kSliceOpsSrc));
+
+    const std::string expectedStdout = "90\n-72623859790382856\n4611686018427387908\n14987979559889010692\n";
+
+    struct EmitDriver
+    {
+        const char* label;
+        std::string compilerBin;
+    };
+    const EmitDriver drivers[] = {
+        {"bootstrap", STRIA_BIN_PATH},
+        {"gen2", selfHost->gen2.string()},
+        {"native_emit_c", selfHostNative->native.string()},
+    };
+
+    std::string buildErr;
+    for (const auto& drv : drivers) {
+        SCOPED_TRACE(drv.label);
+        const auto cPath = guard.path() / (std::string("slice_ops_") + drv.label + ".c");
+        const ProcResult emitRes = runCommand({drv.compilerBin, "emit-c", srcPath.string(), "-o", cPath.string()});
+        EXPECT_EQ(emitRes.exitCode, 0) << drv.label << " emit-c stderr:\n"
+                                       << emitRes.stderrText << "\nstdout:\n"
+                                       << emitRes.stdoutText;
+        EXPECT_TRUE(emitRes.stderrText.empty()) << drv.label << " emit-c stderr:\n" << emitRes.stderrText;
+        if (emitRes.exitCode != 0) {
+            continue;
+        }
+
+        for (size_t ci = 0; ci < compilers.size(); ++ci) {
+            const auto binPath = guard.path() / (std::string("slice_ops_") + drv.label + "_" + std::to_string(ci));
+            if (!buildStandaloneProgram(cPath, compilers[ci], binPath, buildErr)) {
+                ADD_FAILURE() << drv.label << " (" << compilers[ci] << ") build failed:\n" << buildErr;
+                continue;
+            }
+            const ProcResult runRes = runCommand({binPath.string()});
+            EXPECT_EQ(runRes.exitCode, 0) << drv.label << " (" << compilers[ci] << ") stderr:\n" << runRes.stderrText;
+            EXPECT_TRUE(runRes.stderrText.empty()) << drv.label << " (" << compilers[ci] << ") stderr:\n"
+                                                   << runRes.stderrText;
+            EXPECT_EQ(runRes.stdoutText, expectedStdout) << drv.label << " (" << compilers[ci] << ")";
+        }
+    }
+
+    // Verify native x86_64 execution of Slice.fill, Slice.copy, and Slice.copy_at.
+    constexpr std::string_view kNativeSliceFillCopySrc = R"(module slice_fill_copy_native
+
+@flat
+struct Pair16 {
+    hi: u64,
+    lo: u64,
+}
+
+fn main() -> i32 {
+    var b_arr: [u8; 7] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    var b_mut = Slice.as_mut(inout b_arr)
+    Slice.fill(inout b_mut, 0x33u8)
+    assert(b_mut[0usize] == 0x33u8)
+    assert(b_mut[6usize] == 0x33u8)
+    let bc = Slice.copy(inout b_mut, "hi!")
+    assert(bc == 3usize)
+    assert(b_mut[0usize] == 104u8)
+    assert(b_mut[2usize] == 33u8)
+    assert(b_mut[3usize] == 0x33u8)
+    Slice.copy_at(inout b_mut, 3usize, "WXYZ", 1usize, 3usize)
+    Slice.copy_at(inout b_mut, 7usize, "", 0usize, 0usize)
+    assert(b_mut[3usize] == 88u8)
+    assert(b_mut[4usize] == 89u8)
+    assert(b_mut[5usize] == 90u8)
+    assert(b_mut[6usize] == 0x33u8)
+
+    var i_arr: [i64; 4] = [0i64, 0i64, 0i64, 0i64]
+    let i_src: [i64; 3] = [0x1122334455667701i64, -0x0102030405060708i64, 0x3344556677889903i64]
+    var i_mut = Slice.as_mut(inout i_arr)
+    Slice.fill(inout i_mut, 0x0F1E2D3C4B5A6978i64)
+    assert(i_mut[3usize] == 0x0F1E2D3C4B5A6978i64)
+    let ic = Slice.copy(inout i_mut, Slice.sub(Slice.as_view(i_src), 0usize, 2usize))
+    assert(ic == 2usize)
+    assert(i_mut[0usize] == i_src[0usize])
+    assert(i_mut[1usize] == i_src[1usize])
+    assert(i_mut[2usize] == 0x0F1E2D3C4B5A6978i64)
+    Slice.copy_at(inout i_mut, 2usize, i_src, 1usize, 2usize)
+    Slice.copy_at(inout i_mut, 0usize, i_src, 0usize, 0usize)
+    assert(i_mut[2usize] == i_src[1usize])
+    assert(i_mut[3usize] == i_src[2usize])
+
+    let sentinel = Pair16.{ hi: 0xDEADBEEFCAFEBABEu64, lo: 0x0123456789ABCDEFu64 }
+    let p_src: [Pair16; 3] = [
+        Pair16.{ hi: 0x1000000000000001u64, lo: 0xA000000000000001u64 },
+        Pair16.{ hi: 0x2000000000000002u64, lo: 0xB000000000000002u64 },
+        Pair16.{ hi: 0x3000000000000003u64, lo: 0xC000000000000003u64 },
+    ]
+    var p_arr: [Pair16; 4] = [
+        Pair16.{ hi: 0u64, lo: 0u64 },
+        Pair16.{ hi: 0u64, lo: 0u64 },
+        Pair16.{ hi: 0u64, lo: 0u64 },
+        Pair16.{ hi: 0u64, lo: 0u64 },
+    ]
+    var p_mut = Slice.as_mut(inout p_arr)
+    Slice.fill(inout p_mut, sentinel)
+    assert(p_mut[3usize].hi == sentinel.hi)
+    assert(p_mut[3usize].lo == sentinel.lo)
+    let pc = Slice.copy(inout p_mut, Slice.sub(Slice.as_view(p_src), 0usize, 2usize))
+    assert(pc == 2usize)
+    assert(p_mut[0usize].hi == p_src[0usize].hi)
+    assert(p_mut[1usize].lo == p_src[1usize].lo)
+    assert(p_mut[2usize].hi == sentinel.hi)
+    Slice.copy_at(inout p_mut, 2usize, p_src, 1usize, 2usize)
+    Slice.copy_at(inout p_mut, 4usize, p_src, 3usize, 0usize)
+    assert(p_mut[2usize].hi == p_src[1usize].hi)
+    assert(p_mut[2usize].lo == p_src[1usize].lo)
+    assert(p_mut[3usize].hi == p_src[2usize].hi)
+    assert(p_mut[3usize].lo == p_src[2usize].lo)
+
+    io.println(b_mut[5usize])
+    io.println(i_mut[3usize])
+    io.println(p_mut[3usize].hi)
+    io.println(p_mut[3usize].lo)
+    0
+}
+)";
+
+    const auto nativeSrcPath = guard.path() / "slice_fill_copy_native.stria";
+    if (!StriaTest::writeTextFile(nativeSrcPath, kNativeSliceFillCopySrc)) {
+        ADD_FAILURE() << "failed to write " << nativeSrcPath;
+    } else {
+        const auto nativeBinPath = guard.path() / "slice_fill_copy_native_bin";
+        const ProcResult nativeBuild = runCommand(
+            {selfHostNative->native.string(), "build-native", nativeSrcPath.string(), "-o", nativeBinPath.string()});
+        EXPECT_EQ(nativeBuild.exitCode, 0) << "stdout:\n"
+                                           << nativeBuild.stdoutText << "\nstderr:\n"
+                                           << nativeBuild.stderrText;
+        EXPECT_TRUE(nativeBuild.stderrText.empty()) << nativeBuild.stderrText;
+        if (nativeBuild.exitCode == 0) {
+            const ProcResult nativeRun = runCommand({nativeBinPath.string()});
+            EXPECT_EQ(nativeRun.exitCode, 0) << "stdout:\n"
+                                             << nativeRun.stdoutText << "\nstderr:\n"
+                                             << nativeRun.stderrText;
+            EXPECT_TRUE(nativeRun.stderrText.empty()) << nativeRun.stderrText;
+            EXPECT_EQ(nativeRun.stdoutText, "90\n3694171492931115267\n3458764513820540931\n13835058055282163715\n");
+        }
+    }
+
+    // Verify gen2 rejects invalid Slice.copy, Slice.copy_at, and Slice.fill calls.
+    struct SliceNegCase
+    {
+        const char* name;
+        const char* source;
+        const char* expectedCode;
+    };
+    const SliceNegCase negCases[] = {
+        {
+            "slice_copy_elem_mismatch.stria",
+            "module neg_sc\nfn f() {\n    var d: [u8; 4] = [0u8, 0u8, 0u8, 0u8]\n    let s: [i64; 2] = [1i64, 2i64]\n"
+            "    let _ = Slice.copy(inout d, s)\n}\n",
+            "E_SEMA_TYPE_MISMATCH",
+        },
+        {
+            "slice_copy_at_elem_mismatch.stria",
+            "module neg_sca\nfn f() {\n    var d: [i64; 4] = [0i64, 0i64, 0i64, 0i64]\n"
+            "    Slice.copy_at(inout d, 0usize, \"ab\", 0usize, 2usize)\n}\n",
+            "E_SEMA_TYPE_MISMATCH",
+        },
+        {
+            "slice_copy_at_bad_arity.stria",
+            "module neg_sca_arity\nfn f() {\n    var d: [u8; 4] = [0u8, 0u8, 0u8, 0u8]\n"
+            "    Slice.copy_at(inout d, 0usize, \"ab\")\n}\n",
+            "E_SEMA_CALL_ARITY",
+        },
+        {
+            "slice_fill_immut_slice.stria",
+            "module neg_sf_immut\nfn f(s: view [u8]) {\n    var v = s\n    Slice.fill(inout v, 1u8)\n}\n",
+            "E_SEMA_TYPE_MISMATCH",
+        },
+        {
+            "slice_fill_non_plain.stria",
+            "module neg_sf_plain\nfn f() needs Alloc {\n    var xs = Vec.[String].new()\n"
+            "    Vec.push(inout xs, String.from_str(\"a\"))\n    var m = Vec.as_mut_slice(inout xs)\n"
+            "    Slice.fill(inout m, String.from_str(\"b\"))\n}\n",
+            "E_SEMA_NOT_PLAIN",
+        },
+        {
+            "slice_copy_transitive_alias.stria",
+            "module neg_sc_alias2\nfn f() {\n    var arr: [u8; 4] = [1u8, 2u8, 3u8, 4u8]\n"
+            "    let v1 = Slice.as_view(arr)\n    let v2 = Slice.sub(v1, 0usize, 2usize)\n"
+            "    let _ = Slice.copy(inout arr, v2)\n}\n",
+            "E_SEMA_ALIAS_CONFLICT",
+        },
+        {
+            "slice_fill_self_alias.stria",
+            "module neg_sf_alias\nfn f() {\n    var arr: [u8; 4] = [1u8, 2u8, 3u8, 4u8]\n"
+            "    Slice.fill(inout arr, arr[0usize])\n}\n",
+            "E_SEMA_ALIAS_CONFLICT",
+        },
+        {
+            "slice_copy_at_offset_alias.stria",
+            "module neg_sca_off_alias\nfn f() {\n    var arr: [usize; 4] = [0usize, 1usize, 2usize, 3usize]\n"
+            "    let src: [usize; 2] = [9usize, 8usize]\n"
+            "    Slice.copy_at(inout arr, arr[0usize], src, 0usize, 1usize)\n}\n",
+            "E_SEMA_ALIAS_CONFLICT",
+        },
+    };
+    for (const auto& nc : negCases) {
+        SCOPED_TRACE(nc.name);
+        const auto p = guard.path() / nc.name;
+        if (!StriaTest::writeTextFile(p, nc.source)) {
+            ADD_FAILURE() << "failed to write " << nc.name;
+            continue;
+        }
+        const ProcResult r = runCommand({selfHost->gen2.string(), "check", "--json", p.string()});
+        EXPECT_NE(r.exitCode, 0) << nc.name << " stdout:\n" << r.stdoutText;
+        EXPECT_TRUE(r.stderrText.empty()) << nc.name << " stderr:\n" << r.stderrText;
+        EXPECT_NE(r.stdoutText.find(nc.expectedCode), std::string::npos) << nc.name << " stdout:\n" << r.stdoutText;
+    }
+}
+
 #endif
 
 } // namespace SelfHostBootstrapDetail
