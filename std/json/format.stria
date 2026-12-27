@@ -247,6 +247,13 @@ fn append_u64_decimal(inout out: Vec[u8], n: u64) needs Alloc {
     Vec.extend_from_slice(inout out, Slice.sub(Slice.as_view(scratch.bytes), 0usize, written))
 }
 
+fn append_i64_decimal(inout out: Vec[u8], n: i64) needs Alloc {
+    var scratch = NumScratch32.{ ..zeroed }
+    var s = Slice.as_mut(inout scratch.bytes)
+    let written = fmt.format_i64(n, inout s)
+    Vec.extend_from_slice(inout out, Slice.sub(Slice.as_view(scratch.bytes), 0usize, written))
+}
+
 fn append_number(inout out: Vec[u8], v: f64) needs Alloc {
     let bits = bitcast.[u64](v)
     let neg = (bits >> 63u64) != 0u64
@@ -426,7 +433,7 @@ fn append_number(inout out: Vec[u8], v: f64) needs Alloc {
 }
 
 fn serialize_node(in doc: jdoc.JsonDoc, id: u32, inout out: Vec[u8], pretty: bool, indent_step: usize, level: usize) needs Alloc {
-    if id == jdoc.JSON_NONE {
+    if (id == jdoc.JSON_NONE) or (usize.from(id) >= Vec.len(doc.nodes)) {
         Vec.extend_from_slice(inout out, "null")
         return
     }
@@ -440,7 +447,19 @@ fn serialize_node(in doc: jdoc.JsonDoc, id: u32, inout out: Vec[u8], pretty: boo
                 Vec.extend_from_slice(inout out, "false")
             }
         }
-        .Number => append_number(inout out, node.num_val),
+        .Number => {
+            match node.num_kind {
+                .Int => {
+                    if (node.int_val == 0i64) and ((bitcast.[u64](node.num_val) >> 63u64) != 0u64) {
+                        Vec.extend_from_slice(inout out, "-0")
+                    } else {
+                        append_i64_decimal(inout out, node.int_val)
+                    }
+                }
+                .Uint => append_u64_decimal(inout out, node.uint_val),
+                .Float => append_number(inout out, node.num_val),
+            }
+        }
         .String => {
             let s = Slice.sub(Vec.as_slice(doc.strings), node.str_off, node.str_off + node.str_len)
             append_escaped_str(inout out, s)
@@ -511,11 +530,16 @@ fn serialize_node(in doc: jdoc.JsonDoc, id: u32, inout out: Vec[u8], pretty: boo
     }
 }
 
+// Serializes a single node of doc into compact RFC 8259 JSON text.
+pub fn node_to_string(in doc: jdoc.JsonDoc, id: u32) -> String needs Alloc {
+    var out = Vec.[u8].new()
+    serialize_node(doc, id, inout out, false, 0usize, 0usize)
+    String.from_str(Vec.as_slice(out))
+}
+
 // Serializes doc into compact RFC 8259 JSON text.
 pub fn to_string(in doc: jdoc.JsonDoc) -> String needs Alloc {
-    var out = Vec.[u8].new()
-    serialize_node(doc, doc.root, inout out, false, 0usize, 0usize)
-    String.from_str(Vec.as_slice(out))
+    node_to_string(doc, doc.root)
 }
 
 // Serializes doc into pretty-printed JSON text using indent_spaces per nesting level.
@@ -647,4 +671,33 @@ test "json format preserves large integers and full precision floats across roun
         },
         .None => assert(false),
     }
+
+    // Exact 64-bit integer nodes serialize losslessly past f64's 53-bit precision.
+    let exact_raw: Str = "{\"above53\":9007199254740993,\"imin\":-9223372036854775808,\"umax\":18446744073709551615,\"neg0\":-0}"
+    let exact_doc = jparse.parse(exact_raw) catch |_| {
+        assert(false)
+        jdoc.JsonDoc.new()
+    }
+    let exact_out = to_string(exact_doc)
+    assert(String.as_str(exact_out) == exact_raw)
+
+    // node_to_string serializes an individual subnode and returns "null" on out-of-range IDs.
+    match jdoc.JsonDoc.object_get(exact_doc, jdoc.JsonDoc.root(exact_doc), "neg0") {
+        .Some(id) => {
+            let s = node_to_string(exact_doc, id)
+            assert(String.as_str(s) == "-0")
+        }
+        .None => assert(false),
+    }
+    match jdoc.JsonDoc.object_get(exact_doc, jdoc.JsonDoc.root(exact_doc), "imin") {
+        .Some(id) => {
+            let s = node_to_string(exact_doc, id)
+            assert(String.as_str(s) == "-9223372036854775808")
+        }
+        .None => assert(false),
+    }
+    let oob_s = node_to_string(exact_doc, 999999u32)
+    assert(String.as_str(oob_s) == "null")
+    let none_s = node_to_string(exact_doc, jdoc.JSON_NONE)
+    assert(String.as_str(none_s) == "null")
 }
