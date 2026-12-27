@@ -3,13 +3,13 @@
 
 module std/collections/u64_map
 
+import std/collections/hash_seed as hash_seed
 import std/hash/wyhash as wyhash
 
 const STATE_EMPTY: u8 = 0u8
 const STATE_OCCUPIED: u8 = 1u8
 const STATE_TOMBSTONE: u8 = 2u8
 const MIN_MAP_CAP: usize = 16usize
-const HASH_SEED: u64 = 0x9E3779B97F4A7C15u64
 
 fn next_pow2_min(n: usize, min_cap: usize) -> usize {
     var capacity = min_cap
@@ -52,6 +52,7 @@ pub struct U64Map[V: Plain] {
     len: usize,
     tombstones: usize,
     capacity: usize,
+    seed: u64,
 }
 
 fn rehash[V: Plain](inout m: U64Map[V], new_cap: usize) needs Alloc {
@@ -66,7 +67,7 @@ fn rehash[V: Plain](inout m: U64Map[V], new_cap: usize) needs Alloc {
     for i in 0usize..m.capacity {
         if m.states[i] == STATE_OCCUPIED {
             let k = m.keys[i]
-            var idx = usize.trunc(wyhash.hash_u64(k, HASH_SEED)) & mask
+            var idx = usize.trunc(wyhash.hash_u64(k, m.seed)) & mask
             loop {
                 if new_states[idx] == STATE_EMPTY {
                     new_states[idx] = STATE_OCCUPIED
@@ -86,8 +87,13 @@ fn rehash[V: Plain](inout m: U64Map[V], new_cap: usize) needs Alloc {
 }
 
 impl[V: Plain] U64Map[V] {
-    // Creates an empty U64Map without allocating storage.
+    // Creates an empty U64Map with a fresh random seed and no allocated storage.
     pub fn new() -> Self {
+        Self.with_seed(hash_seed.default_hash_seed())
+    }
+
+    // Creates an empty U64Map with an explicit hash seed and no allocated storage.
+    pub fn with_seed(seed: u64) -> Self {
         Self.{
             states: Vec.[u8].new(),
             keys: Vec.[u64].new(),
@@ -95,13 +101,19 @@ impl[V: Plain] U64Map[V] {
             len: 0usize,
             tombstones: 0usize,
             capacity: 0usize,
+            seed: seed,
         }
     }
 
-    // Creates an empty U64Map sized to hold at least items entries before rehashing.
+    // Creates an empty U64Map with a fresh random seed sized to hold at least items entries.
     pub fn with_capacity(items: usize) -> Self needs Alloc {
+        Self.with_capacity_and_seed(items, hash_seed.default_hash_seed())
+    }
+
+    // Creates an empty U64Map with an explicit seed sized to hold at least items entries.
+    pub fn with_capacity_and_seed(items: usize, seed: u64) -> Self needs Alloc {
         let capacity = map_cap_for_items(items)
-        var m = Self.new()
+        var m = Self.with_seed(seed)
         if capacity > 0usize {
             Vec.resize(inout m.states, capacity, STATE_EMPTY)
             Vec.resize(inout m.keys, capacity, 0u64)
@@ -109,6 +121,11 @@ impl[V: Plain] U64Map[V] {
             m.capacity = capacity
         }
         move m
+    }
+
+    // Returns the hash seed of m.
+    pub fn seed(in m: Self) -> u64 {
+        m.seed
     }
 
     // Returns the number of live entries in m.
@@ -143,7 +160,7 @@ impl[V: Plain] U64Map[V] {
             rehash(inout m, new_cap)
         }
         let mask = m.capacity - 1usize
-        var idx = usize.trunc(wyhash.hash_u64(key, HASH_SEED)) & mask
+        var idx = usize.trunc(wyhash.hash_u64(key, m.seed)) & mask
         var first_tomb = m.capacity
         loop {
             let st = m.states[idx]
@@ -177,7 +194,7 @@ impl[V: Plain] U64Map[V] {
             return Option.[V].None
         }
         let mask = m.capacity - 1usize
-        var idx = usize.trunc(wyhash.hash_u64(key, HASH_SEED)) & mask
+        var idx = usize.trunc(wyhash.hash_u64(key, m.seed)) & mask
         loop {
             let st = m.states[idx]
             if st == STATE_EMPTY {
@@ -204,7 +221,7 @@ impl[V: Plain] U64Map[V] {
             return Option.[V].None
         }
         let mask = m.capacity - 1usize
-        var idx = usize.trunc(wyhash.hash_u64(key, HASH_SEED)) & mask
+        var idx = usize.trunc(wyhash.hash_u64(key, m.seed)) & mask
         loop {
             let st = m.states[idx]
             if st == STATE_EMPTY {
@@ -264,4 +281,46 @@ test "U64Map handles tombstones and automatic rehash" {
     assert(U64Map.contains(m, 559u64))
     U64Map.clear(inout m)
     assert(U64Map.is_empty(m))
+}
+
+test "U64Map seeds from OS entropy by default and keeps deterministic with_seed" {
+    let r1 = U64Map.[i32].new()
+    let r2 = U64Map.[i32].new()
+    assert(U64Map.seed(r1) != U64Map.seed(r2))
+
+    let rc1 = U64Map.[i32].with_capacity(8usize)
+    let rc2 = U64Map.[i32].with_capacity(8usize)
+    assert(U64Map.seed(rc1) != U64Map.seed(rc2))
+
+    var d1 = U64Map.[i32].with_seed(0u64)
+    var d2 = U64Map.[i32].with_seed(0u64)
+    var d3 = U64Map.[i32].with_capacity_and_seed(8usize, 123u64)
+    assert(U64Map.seed(d1) == 0u64)
+    assert(U64Map.seed(d2) == 0u64)
+    assert(U64Map.seed(d3) == 123u64)
+
+    for i in 0u64..32u64 {
+        let _ = U64Map.insert(inout d1, i, i32.trunc(i))
+        let _ = U64Map.insert(inout d2, i, i32.trunc(i))
+        let _ = U64Map.insert(inout d3, i, i32.trunc(i))
+    }
+    assert(d1.capacity == d2.capacity)
+    assert(d1.capacity == d3.capacity)
+    for i in 0usize..d1.capacity {
+        assert(d1.states[i] == d2.states[i])
+        assert(d1.keys[i] == d2.keys[i])
+    }
+    var diff_layout = false
+    for i in 0usize..d1.capacity {
+        if (d1.states[i] != d3.states[i]) or (d1.keys[i] != d3.keys[i]) {
+            diff_layout = true
+        }
+    }
+    assert(diff_layout)
+
+    // Rehash and clear preserve the map seed.
+    assert(U64Map.seed(d3) == 123u64)
+    U64Map.clear(inout d3)
+    assert(U64Map.seed(d3) == 123u64)
+    assert(U64Map.is_empty(d3))
 }

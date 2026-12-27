@@ -795,6 +795,18 @@ private:
                   << "#ifndef _ISOC11_SOURCE\n"
                   << "#define _ISOC11_SOURCE\n"
                   << "#endif\n"
+                  << "#elif defined(__APPLE__)\n"
+                  << "#ifndef _DARWIN_C_SOURCE\n"
+                  << "#define _DARWIN_C_SOURCE\n"
+                  << "#endif\n"
+                  << "#elif defined(__OpenBSD__)\n"
+                  << "#ifndef _BSD_SOURCE\n"
+                  << "#define _BSD_SOURCE\n"
+                  << "#endif\n"
+                  << "#elif defined(__NetBSD__)\n"
+                  << "#ifndef _NETBSD_SOURCE\n"
+                  << "#define _NETBSD_SOURCE\n"
+                  << "#endif\n"
                   << "#endif\n";
         }
         if (m_sema.usesConcurrency) {
@@ -828,6 +840,7 @@ private:
         if (m_sema.usesSyscall) {
             m_out << "#if defined(__linux__)\n"
                   << "#include <errno.h>\n"
+                  << "#include <fcntl.h>\n"
                   << "#include <signal.h>\n"
                   << "#include <sys/syscall.h>\n"
                   << "#include <unistd.h>\n"
@@ -837,6 +850,11 @@ private:
                   << "#include <sys/syscall.h>\n"
                   << "#include <sys/types.h>\n"
                   << "#include <unistd.h>\n"
+                  << "#elif defined(_WIN32)\n"
+                  << "#ifndef WIN32_LEAN_AND_MEAN\n"
+                  << "#define WIN32_LEAN_AND_MEAN\n"
+                  << "#endif\n"
+                  << "#include <windows.h>\n"
                   << "#endif\n";
         }
         if (!m_sema.types.allSimdVecTypes().empty() || !m_sema.kernels.empty()) {
@@ -957,6 +975,81 @@ private:
                    "|| (uint64_t)len > (uint64_t)UINTPTR_MAX - dst_addr) { return 0u; }\n"
                 << "    memmove((void*)(uintptr_t)dst_addr, src_data, len);\n"
                 << "    return len;\n"
+                << "}\n"
+                << "#if (defined(__FreeBSD__) || defined(__DragonFly__)) && (!defined(__BSD_VISIBLE) || "
+                   "!__BSD_VISIBLE)\n"
+                << "extern void arc4random_buf(void*, size_t);\n"
+                << "#endif\n"
+                << "STRIA_MAYBE_UNUSED static int64_t stria_sys_os_entropy(uint8_t* ptr, size_t len) {\n"
+                << "    if (len == 0u) { return 0; }\n"
+                << "    if (ptr == NULL) { return -1; }\n"
+                << "    size_t target = len;\n"
+                << "#if SIZE_MAX > INT64_MAX\n"
+                << "    if (target > (size_t)INT64_MAX) { target = (size_t)INT64_MAX; }\n"
+                << "#endif\n"
+                << "#if defined(__linux__)\n"
+                << "    size_t done = 0u;\n"
+                << "    bool use_urandom = false;\n"
+                << "    while (done < target) {\n"
+                << "#if defined(SYS_getrandom)\n"
+                << "        if (!use_urandom) {\n"
+                << "            size_t rem = target - done;\n"
+                << "            if (rem > 256u) { rem = 256u; }\n"
+                << "            errno = 0;\n"
+                << "            long r = syscall((long)SYS_getrandom, (void*)(ptr + done), rem, 0u);\n"
+                << "            if (r > 0) { done += (size_t)r; continue; }\n"
+                << "            if (r == -1L && errno == EINTR) { continue; }\n"
+                << "            if (r == -1L && errno == ENOSYS) { use_urandom = true; }\n"
+                << "            else { return (done > 0u) ? (int64_t)done : ((r == -1L && errno != 0) ? "
+                   "-(int64_t)errno : -1); }\n"
+                << "        }\n"
+                << "#else\n"
+                << "        use_urandom = true;\n"
+                << "#endif\n"
+                << "        if (use_urandom) {\n"
+                << "            int fd;\n"
+                << "            do { fd = open(\"/dev/urandom\", O_RDONLY | O_CLOEXEC); } while (fd < 0 && errno == "
+                   "EINTR);\n"
+                << "            if (fd < 0) { return (done > 0u) ? (int64_t)done : (errno ? -(int64_t)errno : "
+                   "-(int64_t)EIO); }\n"
+                << "            while (done < target) {\n"
+                << "                size_t urem = target - done;\n"
+                << "                if (urem > 4096u) { urem = 4096u; }\n"
+                << "                ssize_t nr = read(fd, (void*)(ptr + done), urem);\n"
+                << "                if (nr > 0) { done += (size_t)nr; }\n"
+                << "                else if (nr < 0 && errno == EINTR) { continue; }\n"
+                << "                else { int err = (nr < 0 && errno != 0) ? errno : EIO; close(fd); return "
+                   "(done > 0u) ? (int64_t)done : -(int64_t)err; }\n"
+                << "            }\n"
+                << "            close(fd);\n"
+                << "        }\n"
+                << "    }\n"
+                << "    return (int64_t)done;\n"
+                << "#elif defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__) "
+                   "|| defined(__DragonFly__)\n"
+                << "    arc4random_buf(ptr, target);\n"
+                << "    return (int64_t)target;\n"
+                << "#elif defined(_WIN32)\n"
+                << "    typedef BOOLEAN (WINAPI *stria_rtl_gen_random_fn)(PVOID, ULONG);\n"
+                << "    HMODULE adv = GetModuleHandleA(\"advapi32.dll\");\n"
+                << "    if (!adv) { adv = LoadLibraryA(\"advapi32.dll\"); }\n"
+                << "    if (!adv) { return -1; }\n"
+                << "    FARPROC proc = GetProcAddress(adv, \"SystemFunction036\");\n"
+                << "    if (!proc) { return -1; }\n"
+                << "    stria_rtl_gen_random_fn fn = (stria_rtl_gen_random_fn)(void (*)(void))proc;\n"
+                << "    size_t done = 0u;\n"
+                << "    while (done < target) {\n"
+                << "        size_t rem = target - done;\n"
+                << "        ULONG chunk = (rem > 0x7FFFFFFFu) ? 0x7FFFFFFFu : (ULONG)rem;\n"
+                << "        if (!fn(ptr + done, chunk)) { return (done > 0u) ? (int64_t)done : -1; }\n"
+                << "        done += (size_t)chunk;\n"
+                << "    }\n"
+                << "    return (int64_t)done;\n"
+                << "#else\n"
+                << "    (void)ptr;\n"
+                << "    (void)target;\n"
+                << "    return -1;\n"
+                << "#endif\n"
                 << "}\n"
                 << "#if defined(__linux__)\n"
                 << "static volatile sig_atomic_t stria_sig_flags[64];\n"
@@ -10565,6 +10658,17 @@ private:
                 : (tk == TargetKind::SysSignalFlagTake)               ? "stria_sys_signal_flag_take"
                                                                       : "stria_sys_signal_flag_restore";
             return std::string(fn) + "((int32_t)(" + av + "))";
+        }
+        if (tk == TargetKind::SysOsEntropy) {
+            const NodeId arg0Expr = m_ast.a[listItem(s, 0)];
+            const std::string av0 = emitExpr(arg0Expr, out, ind);
+            if (m_sema.nodeTypes[arg0Expr] == kNeverType || av0.empty()) {
+                return {};
+            }
+            const std::string dstTmp = freshTmp();
+            indent(out, ind);
+            out << cType(m_sema.nodeTypes[arg0Expr]) << " " << dstTmp << " = " << av0 << ";\n";
+            return "stria_sys_os_entropy((uint8_t*)(" + dstTmp + ".data), " + dstTmp + ".len)";
         }
         if (tk == TargetKind::CPtrNull) {
             return "((" + cType(static_cast<TypeId>(target)) + ")NULL)";

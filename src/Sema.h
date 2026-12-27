@@ -157,6 +157,7 @@ enum class TargetKind : uint8_t {
     SysSignalFlagCheck,
     SysSignalFlagTake,
     SysSignalFlagRestore,
+    SysOsEntropy,
 };
 
 using CapId = uint32_t;

@@ -2952,8 +2952,8 @@ fn main() -> i32 {
                                                        0x00U, 0x00U, 0x48U, 0xF7U, 0xD8U};
     const size_t baseCfCount = countByteSeq(baseFbsdText, kCfNormSeq);
     const size_t fullCfCount = countByteSeq(natFbsdText, kCfNormSeq);
-    EXPECT_EQ(baseCfCount, 3U)
-        << "expected 3 runtime-stub CF error normalizations (write_all, sig_install, sig_restore)";
+    EXPECT_EQ(baseCfCount, 4U)
+        << "expected 4 runtime-stub CF error normalizations (write_all, os_entropy, sig_install, sig_restore)";
     EXPECT_GE(fullCfCount, baseCfCount + 8U)
         << "expected additional FreeBSD Sys.syscall* CF error normalizations beyond runtime stubs";
     EXPECT_EQ(natFbsdBytes.find("__vdso_clock_gettime"), std::string::npos);

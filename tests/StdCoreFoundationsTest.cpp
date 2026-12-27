@@ -57,6 +57,8 @@ TEST(StdCoreFoundationsTest, NewStdModulesPassStriaTest)
         "hash/sha256.stria",
         "rand/pcg32.stria",
         "rand/xoshiro256.stria",
+        "rand/entropy.stria",
+        "collections/hash_seed.stria",
         "collections/u64_map.stria",
         "collections/u64_set.stria",
         "collections/str_map.stria",
@@ -95,7 +97,7 @@ TEST(StdCoreFoundationsTest, NewStdModulesPassStriaTest)
     }
 
 #if defined(__linux__) && defined(__x86_64__)
-    const char* linuxModules[] = {"os/linux.stria", "rand/entropy.stria"};
+    const char* linuxModules[] = {"os/linux.stria"};
     for (const char* mod : linuxModules) {
         SCOPED_TRACE(mod);
         std::string stem(mod);
@@ -398,6 +400,7 @@ TEST(StdCoreFoundationsTest, SelfHostGen2TypechecksAllNewStdModules)
         "rand/pcg32.stria",
         "rand/xoshiro256.stria",
         "rand/entropy.stria",
+        "collections/hash_seed.stria",
         "collections/u64_map.stria",
         "collections/u64_set.stria",
         "collections/str_map.stria",
@@ -430,6 +433,202 @@ TEST(StdCoreFoundationsTest, SelfHostGen2TypechecksAllNewStdModules)
     }
 
     checkSemaRegressionsWithCompiler(gen2Bin.string(), guard.path() / "sema_regs", "stria-gen2");
+}
+
+TEST(StdCoreFoundationsTest, HashCollectionsDefaultSeededAndWithSeedDeterministicAcrossBackends)
+{
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
+    const auto dir = StriaTest::makeUniqueTempDir("stria_seeded_hash");
+    ASSERT_FALSE(dir.empty());
+    const StriaTest::TempDirGuard guard(dir);
+
+    ASSERT_TRUE(StriaTest::writeTextFile(guard.path() / "stria.toml", R"(
+[package]
+name = "seededhash"
+version = "0.1.0"
+)"));
+
+    ASSERT_TRUE(StriaTest::writeTextFile(guard.path() / "src/main.stria", R"(
+module main
+
+import std/collections/hash_map as hash_map
+import std/collections/hash_set as hash_set
+import std/collections/str_map as str_map
+import std/collections/str_set as str_set
+import std/collections/u64_map as u64_map
+import std/collections/u64_set as u64_set
+
+fn main() needs Alloc {
+    var hm1 = hash_map.HashMap.[i32, i32].new()
+    var hm2 = hash_map.HashMap.[i32, i32].new()
+    assert(hash_map.HashMap.seed(hm1) != hash_map.HashMap.seed(hm2))
+
+    var hs1 = hash_set.HashSet.[u64].new()
+    var hs2 = hash_set.HashSet.[u64].new()
+    assert(hash_set.HashSet.seed(hs1) != hash_set.HashSet.seed(hs2))
+
+    var sm1 = str_map.StrMap.[i32].new()
+    var sm2 = str_map.StrMap.[i32].new()
+    assert(str_map.StrMap.seed(sm1) != str_map.StrMap.seed(sm2))
+
+    var ss1 = str_set.StrSet.new()
+    var ss2 = str_set.StrSet.new()
+    assert(str_set.StrSet.seed(ss1) != str_set.StrSet.seed(ss2))
+
+    var um1 = u64_map.U64Map.[i32].new()
+    var um2 = u64_map.U64Map.[i32].new()
+    assert(u64_map.U64Map.seed(um1) != u64_map.U64Map.seed(um2))
+
+    var us1 = u64_set.U64Set.new()
+    var us2 = u64_set.U64Set.new()
+    assert(u64_set.U64Set.seed(us1) != u64_set.U64Set.seed(us2))
+
+    for i in 0..32 {
+        let _ = hash_map.HashMap.insert(inout hm1, i, i * 2)
+        assert(hash_set.HashSet.insert(inout hs1, u64.from(i)))
+        let k = String.fmt("k_{}", i)
+        let _ = str_map.StrMap.insert(inout sm1, String.as_str(k), i)
+        assert(str_set.StrSet.insert(inout ss1, String.as_str(k)))
+        let _ = u64_map.U64Map.insert(inout um1, u64.from(i), i * 3)
+        assert(u64_set.U64Set.insert(inout us1, u64.from(i)))
+    }
+    assert(hash_map.HashMap.len(hm1) == 32usize)
+    assert(hash_set.HashSet.len(hs1) == 32usize)
+    assert(str_map.StrMap.len(sm1) == 32usize)
+    assert(str_set.StrSet.len(ss1) == 32usize)
+    assert(u64_map.U64Map.len(um1) == 32usize)
+    assert(u64_set.U64Set.len(us1) == 32usize)
+
+    // Deterministic with_seed constructors retain the exact seed across growth and clear.
+    var dhm = hash_map.HashMap.[i32, i32].with_seed(0u64)
+    var dhs = hash_set.HashSet.[u64].with_capacity_and_seed(8usize, 0u64)
+    var dsm = str_map.StrMap.[i32].with_seed(0u64)
+    var dss = str_set.StrSet.with_capacity_and_seed(8usize, 0u64)
+    var dum = u64_map.U64Map.[i32].with_seed(0u64)
+    var dus = u64_set.U64Set.with_capacity_and_seed(8usize, 0u64)
+    assert(hash_map.HashMap.seed(dhm) == 0u64)
+    assert(hash_set.HashSet.seed(dhs) == 0u64)
+    assert(str_map.StrMap.seed(dsm) == 0u64)
+    assert(str_set.StrSet.seed(dss) == 0u64)
+    assert(u64_map.U64Map.seed(dum) == 0u64)
+    assert(u64_set.U64Set.seed(dus) == 0u64)
+
+    for i in 0..24 {
+        let _ = hash_map.HashMap.insert(inout dhm, i, i)
+        assert(hash_set.HashSet.insert(inout dhs, u64.from(i)))
+        let k = String.fmt("det_{}", i)
+        let _ = str_map.StrMap.insert(inout dsm, String.as_str(k), i)
+        assert(str_set.StrSet.insert(inout dss, String.as_str(k)))
+        let _ = u64_map.U64Map.insert(inout dum, u64.from(i), i)
+        assert(u64_set.U64Set.insert(inout dus, u64.from(i)))
+    }
+    hash_map.HashMap.clear(inout dhm)
+    hash_set.HashSet.clear(inout dhs)
+    str_map.StrMap.clear(inout dsm)
+    str_set.StrSet.clear(inout dss)
+    u64_map.U64Map.clear(inout dum)
+    u64_set.U64Set.clear(inout dus)
+    assert(hash_map.HashMap.seed(dhm) == 0u64)
+    assert(hash_set.HashSet.seed(dhs) == 0u64)
+    assert(str_map.StrMap.seed(dsm) == 0u64)
+    assert(str_set.StrSet.seed(dss) == 0u64)
+    assert(u64_map.U64Map.seed(dum) == 0u64)
+    assert(u64_set.U64Set.seed(dus) == 0u64)
+
+    let out = String.fmt(
+        "seeds:{}:{}:{}:{}:{}:{}",
+        hash_map.HashMap.seed(hm1),
+        hash_set.HashSet.seed(hs1),
+        str_map.StrMap.seed(sm1),
+        str_set.StrSet.seed(ss1),
+        u64_map.U64Map.seed(um1),
+        u64_set.U64Set.seed(us1),
+    )
+    io.println(String.as_str(out))
+}
+)"));
+
+    const auto splitSeedFields = [](std::string_view line) -> std::vector<std::string> {
+        while (!line.empty() && (line.back() == '\n' || line.back() == '\r')) {
+            line.remove_suffix(1);
+        }
+        std::vector<std::string> fields;
+        if (line.rfind("seeds:", 0) != 0) {
+            return fields;
+        }
+        line.remove_prefix(6);
+        while (true) {
+            const size_t sep = line.find(':');
+            if (sep == std::string_view::npos) {
+                fields.emplace_back(line);
+                break;
+            }
+            fields.emplace_back(line.substr(0, sep));
+            line.remove_prefix(sep + 1);
+        }
+        return fields;
+    };
+
+    const auto verifyTwoRunsDiffer = [&splitSeedFields](const std::filesystem::path& binPath, std::string_view label) {
+        SCOPED_TRACE(std::string(label));
+        const ProcResult r1 = runCommand({binPath.string()});
+        ASSERT_EQ(r1.exitCode, 0) << r1.stderrText;
+        EXPECT_TRUE(r1.stderrText.empty()) << r1.stderrText;
+        const auto f1 = splitSeedFields(r1.stdoutText);
+        ASSERT_EQ(f1.size(), 6u) << r1.stdoutText;
+
+        const ProcResult r2 = runCommand({binPath.string()});
+        ASSERT_EQ(r2.exitCode, 0) << r2.stderrText;
+        EXPECT_TRUE(r2.stderrText.empty()) << r2.stderrText;
+        const auto f2 = splitSeedFields(r2.stdoutText);
+        ASSERT_EQ(f2.size(), 6u) << r2.stdoutText;
+
+        for (size_t i = 0; i < 6u; ++i) {
+            EXPECT_FALSE(f1[i].empty()) << "empty seed field " << i;
+            EXPECT_FALSE(f2[i].empty()) << "empty seed field " << i;
+            EXPECT_NE(f1[i], f2[i]) << "expected distinct OS entropy seed across processes for collection " << i;
+        }
+    };
+
+    const auto compilers = StriaTest::detectCCompilers();
+    ASSERT_FALSE(compilers.empty()) << "no C compiler found in PATH";
+
+    // 1. Bootstrap C11 backend.
+    const auto bootCPath = guard.path() / "seeded_boot.c";
+    const ProcResult bootEmit = runCommand({STRIA_BIN_PATH, "emit-c", guard.path().string(), "-o", bootCPath.string()});
+    ASSERT_EQ(bootEmit.exitCode, 0) << bootEmit.stderrText;
+    const auto bootBin = guard.path() / "seeded_boot";
+    std::string buildErr;
+    ASSERT_TRUE(StriaSelfHost::buildStandaloneProgram(bootCPath, compilers[0], bootBin, buildErr)) << buildErr;
+    verifyTwoRunsDiffer(bootBin, "bootstrap-c11");
+
+    // 2. Self-hosted C11 backend.
+    const auto selfHostGen2 = StriaTest::ensureSelfHostGen2(compilers[0]);
+    ASSERT_TRUE(selfHostGen2.has_value()) << selfHostGen2.error();
+    const auto selfCPath = guard.path() / "seeded_self.c";
+    const ProcResult selfEmit =
+        runCommand({selfHostGen2->gen2.string(), "emit-c", guard.path().string(), "-o", selfCPath.string()});
+    ASSERT_EQ(selfEmit.exitCode, 0) << selfEmit.stderrText;
+    const auto selfCBin = guard.path() / "seeded_self_c";
+    ASSERT_TRUE(StriaSelfHost::buildStandaloneProgram(selfCPath, compilers[0], selfCBin, buildErr)) << buildErr;
+    verifyTwoRunsDiffer(selfCBin, "selfhost-c11");
+
+    // 3. Self-hosted native x86-64 backend.
+    const auto selfHostNative = StriaTest::ensureSelfHostNative(compilers[0]);
+    ASSERT_TRUE(selfHostNative.has_value()) << selfHostNative.error();
+    const auto nativeBin = guard.path() / "seeded_native";
+    const ProcResult nativeBuild = runCommand({
+        selfHostNative->native.string(),
+        "build",
+        guard.path().string(),
+        "--backend=native",
+        "-o",
+        nativeBin.string(),
+    });
+    ASSERT_EQ(nativeBuild.exitCode, 0) << "stdout:\n"
+                                       << nativeBuild.stdoutText << "\nstderr:\n"
+                                       << nativeBuild.stderrText;
+    verifyTwoRunsDiffer(nativeBin, "selfhost-native-x86_64");
 }
 #endif
 

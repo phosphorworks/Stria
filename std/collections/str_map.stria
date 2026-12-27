@@ -3,13 +3,13 @@
 
 module std/collections/str_map
 
+import std/collections/hash_seed as hash_seed
 import std/hash/wyhash as wyhash
 
 const STATE_EMPTY: u8 = 0u8
 const STATE_OCCUPIED: u8 = 1u8
 const STATE_TOMBSTONE: u8 = 2u8
 const MIN_MAP_CAP: usize = 16usize
-const HASH_SEED: u64 = 0x9E3779B97F4A7C15u64
 
 fn next_pow2_min(n: usize, min_cap: usize) -> usize {
     var capacity = min_cap
@@ -56,6 +56,7 @@ pub struct StrMap[V: Plain] {
     len: usize,
     tombstones: usize,
     capacity: usize,
+    seed: u64,
 }
 
 fn slot_eq[V: Plain](in m: StrMap[V], idx: usize, key: Str) -> bool {
@@ -118,8 +119,13 @@ fn rehash[V: Plain](inout m: StrMap[V], new_cap: usize) needs Alloc {
 }
 
 impl[V: Plain] StrMap[V] {
-    // Creates an empty StrMap without allocating storage.
+    // Creates an empty StrMap with a fresh random seed and no allocated storage.
     pub fn new() -> Self {
+        Self.with_seed(hash_seed.default_hash_seed())
+    }
+
+    // Creates an empty StrMap with an explicit hash seed and no allocated storage.
+    pub fn with_seed(seed: u64) -> Self {
         Self.{
             states: Vec.[u8].new(),
             hashes: Vec.[u64].new(),
@@ -131,13 +137,19 @@ impl[V: Plain] StrMap[V] {
             len: 0usize,
             tombstones: 0usize,
             capacity: 0usize,
+            seed: seed,
         }
     }
 
-    // Creates an empty StrMap sized to hold at least items entries before rehashing.
+    // Creates an empty StrMap with a fresh random seed sized to hold at least items entries.
     pub fn with_capacity(items: usize) -> Self needs Alloc {
+        Self.with_capacity_and_seed(items, hash_seed.default_hash_seed())
+    }
+
+    // Creates an empty StrMap with an explicit seed sized to hold at least items entries.
+    pub fn with_capacity_and_seed(items: usize, seed: u64) -> Self needs Alloc {
         let capacity = map_cap_for_items(items)
-        var m = Self.new()
+        var m = Self.with_seed(seed)
         if capacity > 0usize {
             Vec.resize(inout m.states, capacity, STATE_EMPTY)
             Vec.resize(inout m.hashes, capacity, 0u64)
@@ -147,6 +159,11 @@ impl[V: Plain] StrMap[V] {
             m.capacity = capacity
         }
         move m
+    }
+
+    // Returns the hash seed of m.
+    pub fn seed(in m: Self) -> u64 {
+        m.seed
     }
 
     // Returns the number of live entries in m.
@@ -185,7 +202,7 @@ impl[V: Plain] StrMap[V] {
             let cur_cap = m.capacity
             rehash(inout m, cur_cap)
         }
-        let h = wyhash.hash_bytes(key, HASH_SEED)
+        let h = wyhash.hash_bytes(key, m.seed)
         let mask = m.capacity - 1usize
         var idx = usize.trunc(h) & mask
         var first_tomb = m.capacity
@@ -226,7 +243,7 @@ impl[V: Plain] StrMap[V] {
         if (m.capacity == 0usize) or (m.len == 0usize) {
             return Option.[V].None
         }
-        let h = wyhash.hash_bytes(key, HASH_SEED)
+        let h = wyhash.hash_bytes(key, m.seed)
         let mask = m.capacity - 1usize
         var idx = usize.trunc(h) & mask
         loop {
@@ -254,7 +271,7 @@ impl[V: Plain] StrMap[V] {
         if (m.capacity == 0usize) or (m.len == 0usize) {
             return Option.[V].None
         }
-        let h = wyhash.hash_bytes(key, HASH_SEED)
+        let h = wyhash.hash_bytes(key, m.seed)
         let mask = m.capacity - 1usize
         var idx = usize.trunc(h) & mask
         loop {
@@ -312,4 +329,47 @@ test "StrMap handles rehash and compacts key_bytes under churn" {
     assert(StrMap.contains(churn, "anchor_key_stable"))
     assert(Vec.len(churn.key_bytes) <= ((churn.live_key_bytes * 2usize) + 512usize))
     assert(StrMap.capacity(churn) == MIN_MAP_CAP)
+}
+
+test "StrMap seeds from OS entropy by default and keeps deterministic with_seed" {
+    let r1 = StrMap.[i32].new()
+    let r2 = StrMap.[i32].new()
+    assert(StrMap.seed(r1) != StrMap.seed(r2))
+
+    let rc1 = StrMap.[i32].with_capacity(8usize)
+    let rc2 = StrMap.[i32].with_capacity(8usize)
+    assert(StrMap.seed(rc1) != StrMap.seed(rc2))
+
+    var d1 = StrMap.[i32].with_seed(0u64)
+    var d2 = StrMap.[i32].with_seed(0u64)
+    var d3 = StrMap.[i32].with_capacity_and_seed(8usize, 77u64)
+    assert(StrMap.seed(d1) == 0u64)
+    assert(StrMap.seed(d2) == 0u64)
+    assert(StrMap.seed(d3) == 77u64)
+
+    for i in 0u32..32u32 {
+        let k = String.fmt("entry_{}", i)
+        let _ = StrMap.insert(inout d1, String.as_str(k), i32.trunc(i))
+        let _ = StrMap.insert(inout d2, String.as_str(k), i32.trunc(i))
+        let _ = StrMap.insert(inout d3, String.as_str(k), i32.trunc(i))
+    }
+    assert(d1.capacity == d2.capacity)
+    assert(d1.capacity == d3.capacity)
+    for i in 0usize..d1.capacity {
+        assert(d1.states[i] == d2.states[i])
+        assert(d1.hashes[i] == d2.hashes[i])
+    }
+    var diff_layout = false
+    for i in 0usize..d1.capacity {
+        if (d1.states[i] != d3.states[i]) or (d1.hashes[i] != d3.hashes[i]) {
+            diff_layout = true
+        }
+    }
+    assert(diff_layout)
+
+    // Rehash and clear preserve the map seed.
+    assert(StrMap.seed(d3) == 77u64)
+    StrMap.clear(inout d3)
+    assert(StrMap.seed(d3) == 77u64)
+    assert(StrMap.is_empty(d3))
 }
