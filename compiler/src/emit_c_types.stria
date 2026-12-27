@@ -13,6 +13,7 @@ import intern
 import rvsdg
 import sema
 import spirv_emit
+import std/collections/stable_vec as stable_vec
 import types
 
 fn emit_simd_sat_fn(
@@ -932,7 +933,7 @@ pub fn emit_type_defs(inout em: emit_c_model.Emitter, in sr: sema.SemaResult, in
             for i in 0usize..cap_n {
                 let lid = em.lam_captures[li].local_ids[i]
                 let mode = em.lam_captures[li].modes[i]
-                let cty = sr.locals[usize.from(lid)].ty
+                let cty = sema.local_at(sr, usize.from(lid)).ty
                 let cs = emit_c_model.c_type(sr.types, strings, cty)
                 if mode == captures.CAP_MODE_IN {
                     let non_const = types.is_interior_mut(sr.types, cty)
@@ -1166,7 +1167,7 @@ pub fn emit_drop_helpers(inout em: emit_c_model.Emitter, in sr: sema.SemaResult,
             i = i - 1usize
             if em.lam_captures[li].modes[i] == captures.CAP_MODE_MOVE {
                 let lid = em.lam_captures[li].local_ids[i]
-                let cty = sr.locals[usize.from(lid)].ty
+                let cty = sema.local_at(sr, usize.from(lid)).ty
                 if types.needs_drop(sr.types, cty) {
                     let df = emit_c_model.drop_fn_name(cty)
                     emit_c_model.push_owned(inout em.out, String.fmt("    {}(&e->c_{});\n", String.as_str(df), lid))
@@ -1539,7 +1540,8 @@ pub fn emit_fn_prototypes(inout em: emit_c_model.Emitter, in sr: sema.SemaResult
 pub fn emit_overlay_wrapper_body(inout em: emit_c_model.Emitter, in sr: sema.SemaResult, in strings: intern.StringInterner, fn_idx: u32) needs Alloc {
     let fi = usize.from(fn_idx)
     let wi = usize.from(sr.fns[fi].overlay_wrapper_idx)
-    let tfi = usize.from(sr.c_overlay_infos[wi].target_fn_idx)
+    let ov = stable_vec.StableVec.elem_slice(sr.c_overlay_infos, wi)
+    let tfi = usize.from(ov[0usize].target_fn_idx)
     let is_lib = em.library_mode
     emit_fn_signature(sr, strings, fn_idx, false, is_lib, inout em.out)
     String.push_str(inout em.out, " {\n")
@@ -1552,18 +1554,18 @@ pub fn emit_overlay_wrapper_body(inout em: emit_c_model.Emitter, in sr: sema.Sem
         let rct = emit_c_model.result_c_type(sr.fns[fi].return_type, sr.fns[fi].error_type)
         emit_c_model.push_owned(inout em.out, String.fmt("    {} _res;\n    memset(&_res, 0, sizeof(_res));\n", String.as_str(rct)))
     }
-    let out_n = Vec.len(sr.c_overlay_infos[wi].out_types)
+    let out_n = Vec.len(ov[0usize].out_types)
     for oi in 0usize..out_n {
-        let oct = emit_c_model.c_type(sr.types, strings, sr.c_overlay_infos[wi].out_types[oi])
+        let oct = emit_c_model.c_type(sr.types, strings, ov[0usize].out_types[oi])
         emit_c_model.push_owned(inout em.out, String.fmt("    {} _out_{} = {{0}};\n", String.as_str(oct), oi))
     }
 
-    var call_expr = emit_c_model.fn_c_name(sr, strings, sr.c_overlay_infos[wi].target_fn_idx)
+    var call_expr = emit_c_model.fn_c_name(sr, strings, ov[0usize].target_fn_idx)
     String.push_str(inout call_expr, "(")
-    let am_n = Vec.len(sr.c_overlay_infos[wi].c_arg_maps)
+    let am_n = Vec.len(ov[0usize].c_arg_maps)
     for ai in 0usize..am_n {
         if ai > 0usize { String.push_str(inout call_expr, ", ") }
-        let pm = sr.c_overlay_infos[wi].c_arg_maps[ai]
+        let pm = ov[0usize].c_arg_maps[ai]
         let spi = usize.from(pm.stria_param_idx)
         if pm.kind == sema.OMAP_PASS_VAL {
             let pnm = emit_c_model.param_c_name(sr, strings, sr.fns[fi].params[spi].local_id, spi)
@@ -1610,7 +1612,7 @@ pub fn emit_overlay_wrapper_body(inout em: emit_c_model.Emitter, in sr: sema.Sem
     let has_c_ret = (sr.fns[tfi].return_type != types.TY_UNIT) and (sr.fns[tfi].return_type != types.TY_ERROR)
     var c_ret_expr = String.new()
     if has_c_ret {
-        let cret_ty = if sr.c_overlay_infos[wi].wraps_nullable_cstr_return or sr.c_overlay_infos[wi].wraps_cstr_return {
+        let cret_ty = if ov[0usize].wraps_nullable_cstr_return or ov[0usize].wraps_cstr_return {
             String.from_str("const char*")
         } else {
             emit_c_model.c_type(sr.types, strings, sr.fns[tfi].return_type)
@@ -1621,8 +1623,8 @@ pub fn emit_overlay_wrapper_body(inout em: emit_c_model.Emitter, in sr: sema.Sem
         emit_c_model.push_owned(inout em.out, String.fmt("    {};\n", String.as_str(call_expr)))
     }
 
-    let err_kind = sr.c_overlay_infos[wi].error_kind
-    let err_ty = sr.c_overlay_infos[wi].error_type
+    let err_kind = ov[0usize].error_kind
+    let err_ty = ov[0usize].error_type
     if has_c_ret and (err_kind != sema.OERR_NONE) {
         let cond = if err_kind == sema.OERR_NONZERO { "_cret != 0" }
         else if err_kind == sema.OERR_NEGATIVE { "_cret < 0" }
@@ -1637,18 +1639,18 @@ pub fn emit_overlay_wrapper_body(inout em: emit_c_model.Emitter, in sr: sema.Sem
         String.push_str(inout em.out, "        return _res;\n    }\n")
     }
 
-    if sr.c_overlay_infos[wi].wraps_owned_return and has_c_ret {
+    if ov[0usize].wraps_owned_return and has_c_ret {
         if err_kind != sema.OERR_NULL {
             String.push_str(inout em.out, "    if (_cret == NULL) { stria_trap(\"C function returned NULL for owns handle\"); }\n")
         }
-        let oct = emit_c_model.c_type(sr.types, strings, sr.c_overlay_infos[wi].owned_return_type)
+        let oct = emit_c_model.c_type(sr.types, strings, ov[0usize].owned_return_type)
         emit_c_model.push_owned(inout em.out, String.fmt("    {} _owned = {{ (void*)_cret }};\n", String.as_str(oct)))
         c_ret_expr = String.from_str("_owned")
-    } else if sr.c_overlay_infos[wi].wraps_nullable_cstr_return and has_c_ret {
+    } else if ov[0usize].wraps_nullable_cstr_return and has_c_ret {
         let oct = emit_c_model.c_type(sr.types, strings, sr.fns[fi].return_type)
         emit_c_model.push_owned(inout em.out, String.fmt("    {} _opt_cstr = {{0}};\n    if (_cret != NULL) {{\n        _opt_cstr.has_value = true;\n        _opt_cstr.value = (stria_str){{ _cret, strlen(_cret) }};\n    }}\n", String.as_str(oct)))
         c_ret_expr = String.from_str("_opt_cstr")
-    } else if sr.c_overlay_infos[wi].wraps_cstr_return and has_c_ret {
+    } else if ov[0usize].wraps_cstr_return and has_c_ret {
         if err_kind != sema.OERR_NULL {
             String.push_str(inout em.out, "    if (_cret == NULL) { stria_trap(\"C function returned NULL for cstr\"); }\n")
         }

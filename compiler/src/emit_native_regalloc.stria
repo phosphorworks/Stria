@@ -12,6 +12,7 @@ import emit_native_model
 import intern
 import rvsdg_native
 import sema
+import std/collections/stable_vec as stable_vec
 import token
 import types
 import x86_64
@@ -177,7 +178,7 @@ fn scan_touch_local(inout rs: RegScan, in sr: sema.SemaResult, lid: u32, is_addr
         rs.first_pos[li] = rs.pos
         rs.last_pos[li] = rs.pos
         Vec.push(inout rs.seen_locals, lid)
-        let loc = sr.locals[li]
+        let loc = sema.local_at(sr, li)
         if loc.is_inout_param or loc.is_passed_by_ptr {
             rs.addr_taken[li] = 1u8
             rs.local_class[li] = 0u8
@@ -256,7 +257,7 @@ fn scan_pattern_regalloc(inout rs: RegScan, in pool: ast.AstPool, in sr: sema.Se
         if (li < rs.real_local_count) and (rs.sroa_kind[li] != rvsdg_native.SROA_NONE) {
             return
         }
-        let pty = emit_native_model.unwrap_distinct(sr.types, sr.locals[li].ty)
+        let pty = emit_native_model.unwrap_distinct(sr.types, sema.local_at(sr, li).ty)
         if emit_native_model.is_aggregate(sr.types, pty) or types.needs_drop(sr.types, pty) {
             scan_record_scratch_gp(inout rs)
             if (emit_native_model.type_size(sr.types, pty) > 32u64) or types.needs_drop(sr.types, pty) {
@@ -416,7 +417,7 @@ fn scan_expr_regalloc(inout rs: RegScan, in pool: ast.AstPool, in sr: sema.SemaR
             let lid = emit_native_model.node_tgt(sr, lhs)
             let li = usize.from(lid)
             if (lid != 0u32) and (li < Vec.len(rs.last_pos)) and
-                (rs.first_pos[li] != x86_64.INVALID_POS) and (!sr.locals[li].is_mut) {
+                (rs.first_pos[li] != x86_64.INVALID_POS) and (!sema.local_at(sr, li).is_mut) {
                 rs.pos = rs.pos + 1u32
                 if rs.pos > rs.last_pos[li] {
                     rs.last_pos[li] = rs.pos
@@ -816,8 +817,8 @@ fn scan_expr_regalloc(inout rs: RegScan, in pool: ast.AstPool, in sr: sema.SemaR
     if nk == ast.NODE_CATCH_EXPR {
         scan_expr_regalloc(inout rs, pool, sr, strings, inline_cands, cur_fn, pool.a[idx])
         let cidx = usize.from(emit_native_model.node_tgt(sr, id))
-        if cidx < Vec.len(sr.catches) {
-            let elid = sr.catches[cidx].err_local_id
+        if cidx < stable_vec.StableVec.len(sr.catches) {
+            let elid = stable_vec.StableVec.elem_slice(sr.catches, cidx)[0usize].err_local_id
             if elid != 0u32 { scan_touch_local(inout rs, sr, elid, true) }
         }
         scan_expr_regalloc(inout rs, pool, sr, strings, inline_cands, cur_fn, pool.b[idx])
@@ -873,8 +874,9 @@ fn scan_stmt_regalloc(inout rs: RegScan, in pool: ast.AstPool, in sr: sema.SemaR
                 }
                 // Check for immutable small compile-time integer constant eligible for rematerialization.
                 let not_len_alias = (pli >= Vec.len(rs.len_alias_virtual)) or (rs.len_alias_virtual[pli] == 0u32)
-                if not_len_alias and (!sr.locals[pli].is_mut) and (!sr.locals[pli].is_inout_param) and
-                    (!sr.locals[pli].is_passed_by_ptr) and (pli < Vec.len(rs.const_valid)) {
+                let ploc = sema.local_at(sr, pli)
+                if not_len_alias and (!ploc.is_mut) and (!ploc.is_inout_param) and
+                    (!ploc.is_passed_by_ptr) and (pli < Vec.len(rs.const_valid)) {
                     match emit_native_model.try_eval_const_gp(pool, sr, strings, init_e) {
                         .Some(cv) => {
                             if emit_native_model.is_rematerializable_const_u64(cv) {
@@ -913,7 +915,7 @@ fn scan_stmt_regalloc(inout rs: RegScan, in pool: ast.AstPool, in sr: sema.SemaR
         let init_v = pool.b[si]
         let lid = emit_native_model.node_tgt(sr, st)
         let li = usize.from(lid)
-        let vty = emit_native_model.unwrap_distinct(sr.types, sr.locals[li].ty)
+        let vty = emit_native_model.unwrap_distinct(sr.types, sema.local_at(sr, li).ty)
         if (init_v != ast.INVALID_NODE) and (pool.kinds[usize.from(init_v)] == ast.NODE_IDENT_EXPR) and
             (emit_native_model.node_tk(sr, init_v) == sema.TGT_LOCAL) {
             let src_lid = emit_native_model.node_tgt(sr, init_v)
@@ -1049,7 +1051,7 @@ fn scan_stmt_regalloc(inout rs: RegScan, in pool: ast.AstPool, in sr: sema.SemaR
                 rs.for_inout_local[usize.from(plid)] = 1u8
             }
             scan_touch_local(inout rs, sr, plid, is_inout)
-            let pty = emit_native_model.unwrap_distinct(sr.types, sr.locals[usize.from(plid)].ty)
+            let pty = emit_native_model.unwrap_distinct(sr.types, sema.local_at(sr, usize.from(plid)).ty)
             if (!is_inout) and (!emit_native_model.is_scalar_gp(sr.types, pty)) and (!emit_native_model.is_scalar_float(sr.types, pty)) and (!emit_native_model.is_simd_128(sr.types, pty)) {
                 scan_record_scratch_gp(inout rs)
                 if emit_native_model.type_size(sr.types, pty) > 32u64 { scan_record_call(inout rs) }
@@ -1093,7 +1095,7 @@ fn scan_stmt_regalloc(inout rs: RegScan, in pool: ast.AstPool, in sr: sema.SemaR
                 if (end_n != ast.INVALID_NODE) and (pool.kinds[usize.from(end_n)] == ast.NODE_IDENT_EXPR) and
                     (emit_native_model.node_tk(sr, end_n) == sema.TGT_LOCAL) {
                     let end_lid = emit_native_model.node_tgt(sr, end_n)
-                    if !sr.locals[usize.from(end_lid)].is_mut {
+                    if !sema.local_at(sr, usize.from(end_lid)).is_mut {
                         scan_touch_local(inout rs, sr, end_lid, false)
                     }
                 }
@@ -1154,7 +1156,7 @@ fn scan_block_regalloc(inout rs: RegScan, in pool: ast.AstPool, in sr: sema.Sema
                 if types.needs_drop(sr.types, pty) { has_drop_cleanup = true }
             } else if sk == ast.NODE_VAR_STMT {
                 let lid = emit_native_model.node_tgt(sr, st)
-                if types.needs_drop(sr.types, sr.locals[usize.from(lid)].ty) { has_drop_cleanup = true }
+                if types.needs_drop(sr.types, sema.local_at(sr, usize.from(lid)).ty) { has_drop_cleanup = true }
             }
             scan_stmt_regalloc(inout rs, pool, sr, strings, inline_cands, cur_fn, st)
         }
@@ -1201,8 +1203,8 @@ fn collect_len_aliases_block(
             if (pat != ast.INVALID_NODE) and (emit_native_model.node_tk(sr, pat) == sema.TGT_LOCAL) {
                 let lid = emit_native_model.node_tgt(sr, pat)
                 let li = usize.from(lid)
-                if (li < Vec.len(len_alias_virtual)) and (!sr.locals[li].is_mut) and
-                    (!sr.locals[li].is_inout_param) and (!sr.locals[li].is_passed_by_ptr) {
+                if (li < Vec.len(len_alias_virtual)) and (!sema.local_at(sr, li).is_mut) and
+                    (!sema.local_at(sr, li).is_inout_param) and (!sema.local_at(sr, li).is_passed_by_ptr) {
                     let sbase = emit_native_analysis.extract_len_base_local(pool, sr, init)
                     let sbi = usize.from(sbase)
                     if (sbase != 0u32) and (sbi < Vec.len(sroa_kind)) and
@@ -1272,7 +1274,7 @@ pub fn analyze_function_regalloc(
     Vec.clear(inout em.cur_unused_caller_gp)
     Vec.clear(inout em.wild_for_nodes)
     Vec.clear(inout em.wild_for_vlids)
-    let local_count = Vec.len(sr.locals)
+    let local_count = sema.local_count(sr)
     let sroa = rvsdg_native.analyze_function_sroa(pool, sr, em.inline_candidates, em.cur_inline_plan, fidx)
     let total_count = local_count + usize.from(sroa.total_virtuals)
 
@@ -1782,7 +1784,7 @@ pub fn analyze_function_regalloc(
             if (em.local_const_valid[li] != 0u8) or (em.sroa_kind[li] != rvsdg_native.SROA_NONE) { continue }
             if (li < Vec.len(em.len_alias_virtual)) and (em.len_alias_virtual[li] != 0u32) { continue }
             if rs.for_inout_local[li] != 0u8 { continue }
-            let pty = emit_native_model.unwrap_distinct(sr.types, sr.locals[li].ty)
+            let pty = emit_native_model.unwrap_distinct(sr.types, sema.local_at(sr, li).ty)
             if emit_native_model.is_unit_or_never(sr.types, pty) { continue }
             if param_by_ptr[li] != 0u8 {
                 sz = 8u64

@@ -13,6 +13,8 @@ import obj_formats
 import rvsdg_native
 import sema
 import source
+import std/collections/stable_vec as stable_vec
+import std/collections/str_map as str_map
 import token
 import types
 import x86_64
@@ -205,8 +207,7 @@ pub struct NativeEmitter {
     target_os: u8,
     cb: x86_64.CodeBuf,
     rodata: Vec[u8],
-    ro_str_keys: Vec[String],
-    ro_str_vals: Vec[RodataStrEntry],
+    ro_strs: str_map.StrMap[RodataStrEntry],
     fn_labels: Vec[u32],
     const_rodata_offs: Vec[u32],
     rt: RuntimeLabels,
@@ -651,19 +652,15 @@ pub fn align_rodata(inout em: NativeEmitter, al: usize) needs Alloc {
 }
 
 pub fn add_rodata_cstr(inout em: NativeEmitter, s: Str) -> RodataStrEntry needs Alloc {
-    let existing = Vec.len(em.ro_str_keys)
-    let slen = Slice.len(s)
-    for i in 0usize..existing {
-        if (String.len(em.ro_str_keys[i]) == slen) and (String.as_str(em.ro_str_keys[i]) == s) {
-            return em.ro_str_vals[i]
-        }
+    match str_map.StrMap.get(em.ro_strs, s) {
+        .Some(entry) => { return entry }
+        .None => {}
     }
     let off = u32.trunc(Vec.len(em.rodata))
     Vec.extend_from_slice(inout em.rodata, s)
     Vec.push(inout em.rodata, 0u8)
     let entry = RodataStrEntry.{ off: off, len: u32.trunc(Slice.len(s)) }
-    Vec.push(inout em.ro_str_keys, String.from_str(s))
-    Vec.push(inout em.ro_str_vals, entry)
+    let _ = str_map.StrMap.insert(inout em.ro_strs, s, entry)
     entry
 }
 
@@ -1665,7 +1662,7 @@ pub fn ensure_local_slot(inout em: NativeEmitter, in sr: sema.SemaResult, lid: u
         return 0
     }
     if em.local_slots[i] == 0 {
-        let ty = sr.locals[i].ty
+        let ty = sema.local_at(sr, i).ty
         let sz = type_size(sr.types, ty)
         let al = type_align(sr.types, ty)
         let ns = alloc_slot(inout em, sz, al)
@@ -1768,26 +1765,34 @@ pub fn build_x86_64_payload(
     bss_size: u64,
     entry_offset: u32,
 ) -> obj_formats.MachinePayload needs Alloc {
-    var ro_fixups = Vec.[obj_formats.X86RodataFixup].with_capacity(Vec.len(cb.rodata_fixups))
-    let rfn = Vec.len(cb.rodata_fixups)
-    for i in 0usize..rfn {
-        let fx = cb.rodata_fixups[i]
-        Vec.push(inout ro_fixups, obj_formats.X86RodataFixup.{
-            patch_offset: fx.patch_offset,
-            next_ip_offset: fx.next_ip_offset,
-            rodata_offset: fx.rodata_offset,
-        })
+    var ro_fixups = Vec.[obj_formats.X86RodataFixup].with_capacity(stable_vec.StableVec.len(cb.rodata_fixups))
+    let rnc = stable_vec.StableVec.chunk_count(cb.rodata_fixups)
+    for ci in 0usize..rnc {
+        let cs = stable_vec.StableVec.chunk_slice(cb.rodata_fixups, ci)
+        let clen = Slice.len(cs)
+        for i in 0usize..clen {
+            let fx = cs[i]
+            Vec.push(inout ro_fixups, obj_formats.X86RodataFixup.{
+                patch_offset: fx.patch_offset,
+                next_ip_offset: fx.next_ip_offset,
+                rodata_offset: fx.rodata_offset,
+            })
+        }
     }
 
-    var rw_fixups = Vec.[obj_formats.X86RwFixup].with_capacity(Vec.len(cb.rw_fixups))
-    let rwfn = Vec.len(cb.rw_fixups)
-    for i in 0usize..rwfn {
-        let fx = cb.rw_fixups[i]
-        Vec.push(inout rw_fixups, obj_formats.X86RwFixup.{
-            patch_offset: fx.patch_offset,
-            next_ip_offset: fx.next_ip_offset,
-            rw_offset: fx.rw_offset,
-        })
+    var rw_fixups = Vec.[obj_formats.X86RwFixup].with_capacity(stable_vec.StableVec.len(cb.rw_fixups))
+    let rwnc = stable_vec.StableVec.chunk_count(cb.rw_fixups)
+    for ci in 0usize..rwnc {
+        let cs = stable_vec.StableVec.chunk_slice(cb.rw_fixups, ci)
+        let clen = Slice.len(cs)
+        for i in 0usize..clen {
+            let fx = cs[i]
+            Vec.push(inout rw_fixups, obj_formats.X86RwFixup.{
+                patch_offset: fx.patch_offset,
+                next_ip_offset: fx.next_ip_offset,
+                rw_offset: fx.rw_offset,
+            })
+        }
     }
 
     var text_copy = Vec.[u8].with_capacity(Vec.len(cb.bytes))
@@ -1906,7 +1911,7 @@ pub fn new_native_emitter_for_os(
         Vec.push(inout lam_labels, x86_64.new_label(inout cb))
     }
 
-    let local_count = Vec.len(sr.locals)
+    let local_count = sema.local_count(sr)
     var local_slots = Vec.[i32].with_capacity(local_count)
     Vec.resize(inout local_slots, local_count, 0)
     var local_is_ptr = Vec.[u8].with_capacity(local_count)
@@ -1942,8 +1947,7 @@ pub fn new_native_emitter_for_os(
         target_os: target_os,
         cb: move cb,
         rodata: Vec.[u8].with_capacity(512usize),
-        ro_str_keys: Vec.[String].new(),
-        ro_str_vals: Vec.[RodataStrEntry].new(),
+        ro_strs: str_map.StrMap.[RodataStrEntry].with_seed(0u64),
         fn_labels: move fn_labels,
         const_rodata_offs: move const_rodata_offs,
         rt: rt,
