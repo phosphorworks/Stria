@@ -710,6 +710,66 @@ struct LoopFrame {
     scope_depth: u32,
 }
 
+@flat
+struct BorrowInvEntry {
+    lid: u32,
+    owner_lid: u32,
+}
+
+@flat
+struct ScratchRegionEntry {
+    lid: u32,
+    region: u32,
+}
+
+struct DeferEntry {
+    scope_depth: u32,
+    span: source.Span,
+    is_err_only: bool,
+    read_locals: Vec[u32],
+    read_spans: Vec[source.Span],
+    moved_locals: Vec[u32],
+    lin_locals: Vec[u32],
+}
+
+const SEMA_SMALL_SET_CAP: usize = 64usize
+
+struct SemaSmallSet {
+    data: [u32; 64],
+    count: usize,
+}
+
+fn sema_small_set_new() -> SemaSmallSet {
+    SemaSmallSet.{ ..zeroed }
+}
+
+fn sema_small_set_contains(in s: SemaSmallSet, val: u32) -> bool {
+    for i in 0usize..s.count {
+        if s.data[i] == val {
+            return true
+        }
+    }
+    false
+}
+
+fn sema_small_set_insert(inout s: SemaSmallSet, val: u32) -> bool {
+    if sema_small_set_contains(s, val) {
+        return false
+    }
+    if s.count >= SEMA_SMALL_SET_CAP {
+        return false
+    }
+    s.data[s.count] = val
+    s.count = s.count + 1usize
+    true
+}
+
+fn sema_small_set_pop(inout s: SemaSmallSet) {
+    if s.count > 0usize {
+        s.count = s.count - 1usize
+    }
+}
+
 struct Checker {
     out: Vec[SemaResult],
     envs: Vec[ModEnv],
@@ -749,6 +809,8 @@ struct Checker {
     in_kernel: bool,
     in_trust: bool,
     defer_depth: u32,
+    defer_outer_limit: u32,
+    fn_scope_floor: u32,
     for_place_write_ident: bool,
     active_caps: Vec[u32],
     active_scratch_region: u32,
@@ -756,25 +818,25 @@ struct Checker {
     scratch_region_depth: Vec[u32],
     loops: Vec[LoopFrame],
 
-    // Lexical scopes and per-local ownership/borrow tracking.
+    // Lexical scopes and per-function ownership/borrow tracking indexed by (lid - fn_local_base).
     scope_starts: Vec[usize],
     scope_names: Vec[u32],
     scope_locals: Vec[u32],
+    fn_local_base: u32,
     local_moved: Vec[u8],
     local_linear_consumed: Vec[u8],
     local_scope_depth: Vec[u32],
-    local_scratch_region: Vec[u32],
     local_origin_root: Vec[u32],
     local_origin_is_param: Vec[u8],
-    local_borrow_invalidated: Vec[u8],
-    local_borrow_inv_owner: Vec[u32],
+    fn_linear_locals: Vec[u32],
+    fn_borrow_locals: Vec[u32],
+    borrow_invalidated: Vec[BorrowInvEntry],
+    local_scratch_region: Vec[ScratchRegionEntry],
 
-    // Deferred move and linear consumption tracking per lexical scope depth.
-    defer_moved_scopes: Vec[u32],
-    defer_moved_locals: Vec[u32],
-    defer_moved_spans: Vec[source.Span],
-    defer_lin_scopes: Vec[u32],
-    defer_lin_locals: Vec[u32],
+    // Deferred action entries in registration order (executed LIFO on scope exit).
+    defer_entries: Vec[DeferEntry],
+    cur_defer_reads: Vec[u32],
+    cur_defer_read_spans: Vec[source.Span],
 
     // Per-AST-node view origin root local (0 = static/none).
     node_origin_root: Vec[u32],
@@ -841,23 +903,6 @@ fn new_checker(node_count: usize, mod_count: usize, entry_mod: u32, inout string
     for _ in 0usize..mod_count {
         Vec.push(inout envs, new_mod_env())
     }
-
-    var local_moved = Vec.[u8].new()
-    Vec.push(inout local_moved, 0u8)
-    var local_linear_consumed = Vec.[u8].new()
-    Vec.push(inout local_linear_consumed, 0u8)
-    var local_scope_depth = Vec.[u32].new()
-    Vec.push(inout local_scope_depth, 0u32)
-    var local_scratch_region = Vec.[u32].new()
-    Vec.push(inout local_scratch_region, 0u32)
-    var local_origin_root = Vec.[u32].new()
-    Vec.push(inout local_origin_root, 0u32)
-    var local_origin_is_param = Vec.[u8].new()
-    Vec.push(inout local_origin_is_param, 0u8)
-    var local_borrow_invalidated = Vec.[u8].new()
-    Vec.push(inout local_borrow_invalidated, 0u8)
-    var local_borrow_inv_owner = Vec.[u32].new()
-    Vec.push(inout local_borrow_inv_owner, 0u32)
 
     var scratch_region_depth = Vec.[u32].new()
     Vec.push(inout scratch_region_depth, 0u32)
@@ -953,6 +998,8 @@ fn new_checker(node_count: usize, mod_count: usize, entry_mod: u32, inout string
         in_kernel: false,
         in_trust: false,
         defer_depth: 0u32,
+        defer_outer_limit: 0u32,
+        fn_scope_floor: 0u32,
         for_place_write_ident: false,
         active_caps: Vec.[u32].new(),
         active_scratch_region: 0u32,
@@ -962,19 +1009,19 @@ fn new_checker(node_count: usize, mod_count: usize, entry_mod: u32, inout string
         scope_starts: Vec.[usize].new(),
         scope_names: Vec.[u32].new(),
         scope_locals: Vec.[u32].new(),
-        local_moved: move local_moved,
-        local_linear_consumed: move local_linear_consumed,
-        local_scope_depth: move local_scope_depth,
-        local_scratch_region: move local_scratch_region,
-        local_origin_root: move local_origin_root,
-        local_origin_is_param: move local_origin_is_param,
-        local_borrow_invalidated: move local_borrow_invalidated,
-        local_borrow_inv_owner: move local_borrow_inv_owner,
-        defer_moved_scopes: Vec.[u32].new(),
-        defer_moved_locals: Vec.[u32].new(),
-        defer_moved_spans: Vec.[source.Span].new(),
-        defer_lin_scopes: Vec.[u32].new(),
-        defer_lin_locals: Vec.[u32].new(),
+        fn_local_base: 1u32,
+        local_moved: Vec.[u8].new(),
+        local_linear_consumed: Vec.[u8].new(),
+        local_scope_depth: Vec.[u32].new(),
+        local_origin_root: Vec.[u32].new(),
+        local_origin_is_param: Vec.[u8].new(),
+        fn_linear_locals: Vec.[u32].new(),
+        fn_borrow_locals: Vec.[u32].new(),
+        borrow_invalidated: Vec.[BorrowInvEntry].new(),
+        local_scratch_region: Vec.[ScratchRegionEntry].new(),
+        defer_entries: Vec.[DeferEntry].new(),
+        cur_defer_reads: Vec.[u32].new(),
+        cur_defer_read_spans: Vec.[source.Span].new(),
         node_origin_root: move node_origin_root,
         node_origin_is_temp: move node_origin_is_temp,
         node_scratch_region: move node_scratch_region,
@@ -1249,26 +1296,341 @@ fn is_copyable_view(in pool: types.TypePool, ty: u32) -> bool {
     false
 }
 
-fn contains_temp_arena_rec(in pool: types.TypePool, ty: u32, depth: u32) -> bool {
-    if depth >= 32u32 { return false }
+fn contains_temp_arena_impl(in pool: types.TypePool, ty: u32, inout visited: SemaSmallSet) -> bool {
+    if ty == types.TY_ERROR { return false }
     let k = types.kind_of(pool, ty)
     if (k == types.TK_TEMP_STR) or (k == types.TK_TEMP_VEC) { return true }
-    if k == types.TK_OPTION {
-        return contains_temp_arena_rec(pool, pool.options[usize.from(types.payload_of(pool, ty))], depth + 1u32)
+    if (k != types.TK_OPTION) and (k != types.TK_TUPLE) and (k != types.TK_STRUCT) and
+        (k != types.TK_ARRAY) and (k != types.TK_DISTINCT) and (k != types.TK_ENUM) and
+        (k != types.TK_ERROR_UNION) {
+        return false
     }
-    if k == types.TK_TUPLE {
+    if !sema_small_set_insert(inout visited, ty) { return false }
+    var res = false
+    if k == types.TK_OPTION {
+        res = contains_temp_arena_impl(pool, pool.options[usize.from(types.payload_of(pool, ty))], inout visited)
+    } else if k == types.TK_ARRAY {
+        res = contains_temp_arena_impl(pool, pool.arrays[usize.from(types.payload_of(pool, ty))].elem, inout visited)
+    } else if k == types.TK_DISTINCT {
+        res = contains_temp_arena_impl(pool, pool.distincts[usize.from(types.payload_of(pool, ty))].underlying, inout visited)
+    } else if k == types.TK_TUPLE {
         let p = usize.from(types.payload_of(pool, ty))
         for i in 0usize..Vec.len(pool.tuples[p].elems) {
-            if contains_temp_arena_rec(pool, pool.tuples[p].elems[i], depth + 1u32) { return true }
+            if contains_temp_arena_impl(pool, pool.tuples[p].elems[i], inout visited) {
+                res = true
+                break
+            }
         }
-    }
-    if k == types.TK_STRUCT {
+    } else if k == types.TK_STRUCT {
         let p = usize.from(types.payload_of(pool, ty))
         for i in 0usize..Vec.len(pool.structs[p].fields) {
-            if contains_temp_arena_rec(pool, pool.structs[p].fields[i].ty, depth + 1u32) { return true }
+            if contains_temp_arena_impl(pool, pool.structs[p].fields[i].ty, inout visited) {
+                res = true
+                break
+            }
+        }
+    } else if k == types.TK_ENUM {
+        let p = usize.from(types.payload_of(pool, ty))
+        let vn = Vec.len(pool.enums[p].variants)
+        for i in 0usize..vn {
+            let pn = Vec.len(pool.enums[p].variants[i].payloads)
+            for j in 0usize..pn {
+                if contains_temp_arena_impl(pool, pool.enums[p].variants[i].payloads[j], inout visited) {
+                    res = true
+                    break
+                }
+            }
+            if res { break }
+        }
+    } else if k == types.TK_ERROR_UNION {
+        let p = usize.from(types.payload_of(pool, ty))
+        let vn = Vec.len(pool.error_unions[p].variants)
+        for i in 0usize..vn {
+            if contains_temp_arena_impl(pool, pool.error_unions[p].variants[i], inout visited) {
+                res = true
+                break
+            }
+        }
+    }
+    sema_small_set_pop(inout visited)
+    res
+}
+
+fn contains_temp_arena(in pool: types.TypePool, ty: u32) -> bool {
+    let k = types.kind_of(pool, ty)
+    if (k == types.TK_TEMP_STR) or (k == types.TK_TEMP_VEC) { return true }
+    if (k != types.TK_OPTION) and (k != types.TK_TUPLE) and (k != types.TK_STRUCT) and
+        (k != types.TK_ARRAY) and (k != types.TK_DISTINCT) and (k != types.TK_ENUM) and
+        (k != types.TK_ERROR_UNION) {
+        return false
+    }
+    var visited = sema_small_set_new()
+    contains_temp_arena_impl(pool, ty, inout visited)
+}
+
+fn reset_fn_local_state(inout ck: Checker) {
+    ck.fn_local_base = u32.trunc(Vec.len(ck.out[0usize].locals))
+    Vec.clear(inout ck.local_moved)
+    Vec.clear(inout ck.local_linear_consumed)
+    Vec.clear(inout ck.local_scope_depth)
+    Vec.clear(inout ck.local_origin_root)
+    Vec.clear(inout ck.local_origin_is_param)
+    Vec.clear(inout ck.fn_linear_locals)
+    Vec.clear(inout ck.fn_borrow_locals)
+    Vec.clear(inout ck.borrow_invalidated)
+    Vec.clear(inout ck.local_scratch_region)
+    Vec.clear(inout ck.defer_entries)
+    Vec.clear(inout ck.cur_defer_reads)
+    Vec.clear(inout ck.cur_defer_read_spans)
+    ck.defer_depth = 0u32
+    ck.defer_outer_limit = 0u32
+    ck.fn_scope_floor = 0u32
+}
+
+fn fn_local_count(in ck: Checker) -> usize {
+    let total = Vec.len(ck.out[0usize].locals)
+    let base = usize.from(ck.fn_local_base)
+    if total > base { total - base } else { 0usize }
+}
+
+fn is_in_cur_fn(in ck: Checker, lid: u32) -> bool {
+    (lid > 0u32) and (lid >= ck.fn_local_base) and (usize.from(lid - ck.fn_local_base) < Vec.len(ck.local_moved))
+}
+
+fn local_moved_of(in ck: Checker, lid: u32) -> bool {
+    if (lid == 0u32) or (lid < ck.fn_local_base) { return false }
+    let idx = usize.from(lid - ck.fn_local_base)
+    (idx < Vec.len(ck.local_moved)) and (ck.local_moved[idx] != 0u8)
+}
+
+fn set_local_moved(inout ck: Checker, lid: u32, val: u8) {
+    if (lid == 0u32) or (lid < ck.fn_local_base) { return }
+    let idx = usize.from(lid - ck.fn_local_base)
+    if idx < Vec.len(ck.local_moved) {
+        ck.local_moved[idx] = val
+    }
+}
+
+fn local_lin_consumed_of(in ck: Checker, lid: u32) -> bool {
+    if (lid == 0u32) or (lid < ck.fn_local_base) { return false }
+    let idx = usize.from(lid - ck.fn_local_base)
+    (idx < Vec.len(ck.local_linear_consumed)) and (ck.local_linear_consumed[idx] != 0u8)
+}
+
+fn set_local_lin_consumed(inout ck: Checker, lid: u32, val: u8) {
+    if (lid == 0u32) or (lid < ck.fn_local_base) { return }
+    let idx = usize.from(lid - ck.fn_local_base)
+    if idx < Vec.len(ck.local_linear_consumed) {
+        ck.local_linear_consumed[idx] = val
+    }
+}
+
+fn has_local_scope_depth(in ck: Checker, lid: u32) -> bool {
+    (lid > 0u32) and (lid >= ck.fn_local_base) and (usize.from(lid - ck.fn_local_base) < Vec.len(ck.local_scope_depth))
+}
+
+fn local_scope_depth_of(in ck: Checker, lid: u32) -> u32 {
+    if (lid == 0u32) or (lid < ck.fn_local_base) { return 0u32 }
+    let idx = usize.from(lid - ck.fn_local_base)
+    if idx < Vec.len(ck.local_scope_depth) { ck.local_scope_depth[idx] } else { 0u32 }
+}
+
+fn local_origin_root_of(in ck: Checker, lid: u32) -> u32 {
+    if (lid == 0u32) or (lid < ck.fn_local_base) { return 0u32 }
+    let idx = usize.from(lid - ck.fn_local_base)
+    if idx < Vec.len(ck.local_origin_root) { ck.local_origin_root[idx] } else { 0u32 }
+}
+
+fn set_local_origin_root(inout ck: Checker, lid: u32, orig: u32) needs Alloc {
+    if (lid == 0u32) or (lid < ck.fn_local_base) { return }
+    let idx = usize.from(lid - ck.fn_local_base)
+    if idx < Vec.len(ck.local_origin_root) {
+        ck.local_origin_root[idx] = orig
+        if (orig > 0u32) and (!vec_contains_u32(ck.fn_borrow_locals, lid)) {
+            Vec.push(inout ck.fn_borrow_locals, lid)
+        }
+    }
+}
+
+fn local_origin_is_param_of(in ck: Checker, lid: u32) -> bool {
+    if (lid == 0u32) or (lid < ck.fn_local_base) { return false }
+    let idx = usize.from(lid - ck.fn_local_base)
+    (idx < Vec.len(ck.local_origin_is_param)) and (ck.local_origin_is_param[idx] != 0u8)
+}
+
+fn set_local_origin_is_param(inout ck: Checker, lid: u32, val: u8) {
+    if (lid == 0u32) or (lid < ck.fn_local_base) { return }
+    let idx = usize.from(lid - ck.fn_local_base)
+    if idx < Vec.len(ck.local_origin_is_param) {
+        ck.local_origin_is_param[idx] = val
+    }
+}
+
+fn local_scratch_region_of(in ck: Checker, lid: u32) -> u32 {
+    let n = Vec.len(ck.local_scratch_region)
+    if (lid == 0u32) or (n == 0usize) { return 0u32 }
+    for i in 0usize..n {
+        if ck.local_scratch_region[i].lid == lid {
+            return ck.local_scratch_region[i].region
+        }
+    }
+    0u32
+}
+
+fn set_local_scratch_region(inout ck: Checker, lid: u32, reg: u32) needs Alloc {
+    if lid == 0u32 { return }
+    let n = Vec.len(ck.local_scratch_region)
+    if reg == 0u32 {
+        if n == 0usize { return }
+        for i in 0usize..n {
+            if ck.local_scratch_region[i].lid == lid {
+                let last = n - 1usize
+                if i != last {
+                    ck.local_scratch_region[i] = ck.local_scratch_region[last]
+                }
+                let _ = Vec.pop(inout ck.local_scratch_region)
+                return
+            }
+        }
+        return
+    }
+    for i in 0usize..n {
+        if ck.local_scratch_region[i].lid == lid {
+            ck.local_scratch_region[i].region = reg
+            return
+        }
+    }
+    Vec.push(inout ck.local_scratch_region, ScratchRegionEntry.{ lid: lid, region: reg })
+}
+
+fn is_borrow_invalidated(in ck: Checker, lid: u32) -> bool {
+    let n = Vec.len(ck.borrow_invalidated)
+    if (lid == 0u32) or (n == 0usize) { return false }
+    for i in 0usize..n {
+        if ck.borrow_invalidated[i].lid == lid {
+            return true
         }
     }
     false
+}
+
+fn set_borrow_invalidated(inout ck: Checker, lid: u32, owner_lid: u32) needs Alloc {
+    if lid == 0u32 { return }
+    let n = Vec.len(ck.borrow_invalidated)
+    for i in 0usize..n {
+        if ck.borrow_invalidated[i].lid == lid {
+            ck.borrow_invalidated[i].owner_lid = owner_lid
+            return
+        }
+    }
+    Vec.push(inout ck.borrow_invalidated, BorrowInvEntry.{ lid: lid, owner_lid: owner_lid })
+}
+
+fn clear_borrow_invalidated(inout ck: Checker, lid: u32) {
+    let n = Vec.len(ck.borrow_invalidated)
+    if (lid == 0u32) or (n == 0usize) { return }
+    for i in 0usize..n {
+        if ck.borrow_invalidated[i].lid == lid {
+            let last = n - 1usize
+            if i != last {
+                ck.borrow_invalidated[i] = ck.borrow_invalidated[last]
+            }
+            let _ = Vec.pop(inout ck.borrow_invalidated)
+            return
+        }
+    }
+}
+
+fn copy_borrow_inv(in v: Vec[BorrowInvEntry]) -> Vec[BorrowInvEntry] needs Alloc {
+    let n = Vec.len(v)
+    if n == 0usize {
+        return Vec.[BorrowInvEntry].new()
+    }
+    var out = Vec.[BorrowInvEntry].with_capacity(n)
+    Vec.extend_from_slice(inout out, Vec.as_slice(v))
+    out
+}
+
+fn restore_borrow_inv_prefix(inout ck: Checker, in saved: Vec[BorrowInvEntry], outer_limit: u32) needs Alloc {
+    if (Vec.len(ck.borrow_invalidated) == 0usize) and (Vec.len(saved) == 0usize) {
+        return
+    }
+    Vec.clear(inout ck.borrow_invalidated)
+    let sn = Vec.len(saved)
+    for i in 0usize..sn {
+        if saved[i].lid < outer_limit {
+            Vec.push(inout ck.borrow_invalidated, saved[i])
+        }
+    }
+}
+
+fn merge_borrow_inv_into(inout dst: Vec[BorrowInvEntry], in branch: Vec[BorrowInvEntry], outer_limit: u32) needs Alloc {
+    let bn = Vec.len(branch)
+    if bn == 0usize { return }
+    for i in 0usize..bn {
+        let e = branch[i]
+        if e.lid >= outer_limit { continue }
+        var found = false
+        let dn = Vec.len(dst)
+        for j in 0usize..dn {
+            if dst[j].lid == e.lid {
+                found = true
+                break
+            }
+        }
+        if !found {
+            Vec.push(inout dst, e)
+        }
+    }
+}
+
+fn prune_borrow_inv_above(inout ck: Checker, outer_limit: u32) {
+    var i: usize = 0usize
+    loop {
+        let n = Vec.len(ck.borrow_invalidated)
+        if i >= n { break }
+        if ck.borrow_invalidated[i].lid >= outer_limit {
+            let last = n - 1usize
+            if i != last {
+                ck.borrow_invalidated[i] = ck.borrow_invalidated[last]
+            }
+            let _ = Vec.pop(inout ck.borrow_invalidated)
+        } else {
+            i = i + 1usize
+        }
+    }
+}
+
+fn is_owned_linear_local(in ck: Checker, lid: u32) -> bool {
+    if (lid == 0u32) or (usize.from(lid) >= Vec.len(ck.out[0usize].locals)) {
+        return false
+    }
+    let li = usize.from(lid)
+    (!ck.out[0usize].locals[li].is_in_borrow) and types.is_linear(ck.out[0usize].types, ck.out[0usize].locals[li].ty)
+}
+
+fn check_linear_branch_agreement(
+    in ck: Checker,
+    in state_a: Vec[u8],
+    in state_b: Vec[u8],
+    outer_limit: u32,
+    sp: source.Span,
+    msg: Str,
+    inout diags: diag.DiagBag,
+) needs Alloc {
+    let ln = Vec.len(ck.fn_linear_locals)
+    if ln == 0usize { return }
+    let an = Vec.len(state_a)
+    let bn = Vec.len(state_b)
+    for i in 0usize..ln {
+        let lid = ck.fn_linear_locals[i]
+        if lid >= outer_limit { break }
+        let idx = usize.from(lid - ck.fn_local_base)
+        if (idx >= an) or (idx >= bn) { break }
+        if state_a[idx] != state_b[idx] {
+            diag.error(inout diags, "E_SEMA_LINEAR_BRANCH_MISMATCH", sp, msg)
+        }
+    }
 }
 
 fn push_scope(inout ck: Checker) needs Alloc {
@@ -1282,7 +1644,7 @@ fn current_scope_depth(in ck: Checker) -> u32 {
 
 fn add_synthetic_param_local(inout ck: Checker, name: u32, ty: u32, mode: u8) -> u32 needs Alloc {
     let lid = u32.trunc(Vec.len(ck.out[0usize].locals))
-    let by_ptr = types.is_param_passed_by_ptr(ck.out[0usize].types, ty, mode)
+    let by_ptr = types.is_param_passed_by_ptr_cached(inout ck.out[0usize].types, ty, mode)
     let is_mut = (mode == types.PARAM_INOUT) or (mode == types.PARAM_MOVE)
     Vec.push(
         inout ck.out[0usize].locals,
@@ -1297,14 +1659,6 @@ fn add_synthetic_param_local(inout ck: Checker, name: u32, ty: u32, mode: u8) ->
             is_passed_by_ptr: by_ptr,
         },
     )
-    Vec.push(inout ck.local_moved, 0u8)
-    Vec.push(inout ck.local_linear_consumed, 0u8)
-    Vec.push(inout ck.local_scope_depth, 0u32)
-    Vec.push(inout ck.local_scratch_region, 0u32)
-    Vec.push(inout ck.local_origin_root, 0u32)
-    Vec.push(inout ck.local_origin_is_param, 1u8)
-    Vec.push(inout ck.local_borrow_invalidated, 0u8)
-    Vec.push(inout ck.local_borrow_inv_owner, 0u32)
     lid
 }
 
@@ -1328,7 +1682,7 @@ fn add_local(
     } else {
         types.PARAM_IN
     }
-    let by_ptr = is_param and types.is_param_passed_by_ptr(ck.out[0usize].types, ty, mode)
+    let by_ptr = is_param and types.is_param_passed_by_ptr_cached(inout ck.out[0usize].types, ty, mode)
     Vec.push(
         inout ck.out[0usize].locals,
         LocalInfo.{
@@ -1342,15 +1696,34 @@ fn add_local(
             is_passed_by_ptr: by_ptr,
         },
     )
-    Vec.push(inout ck.local_moved, 0u8)
-    Vec.push(inout ck.local_linear_consumed, 0u8)
+    let fn_count = fn_local_count(ck)
+    let idx = usize.from(lid - ck.fn_local_base)
+    if Vec.len(ck.local_moved) < fn_count {
+        Vec.resize(inout ck.local_moved, fn_count, 0u8)
+    }
+    ck.local_moved[idx] = 0u8
+    if Vec.len(ck.local_linear_consumed) < fn_count {
+        Vec.resize(inout ck.local_linear_consumed, fn_count, 0u8)
+    }
+    ck.local_linear_consumed[idx] = 0u8
     let cur_depth = current_scope_depth(ck)
-    Vec.push(inout ck.local_scope_depth, cur_depth)
-    Vec.push(inout ck.local_scratch_region, 0u32)
-    Vec.push(inout ck.local_origin_root, 0u32)
-    Vec.push(inout ck.local_origin_is_param, if is_param { 1u8 } else { 0u8 })
-    Vec.push(inout ck.local_borrow_invalidated, 0u8)
-    Vec.push(inout ck.local_borrow_inv_owner, 0u32)
+    if Vec.len(ck.local_scope_depth) < fn_count {
+        Vec.resize(inout ck.local_scope_depth, fn_count, 0u32)
+    }
+    ck.local_scope_depth[idx] = cur_depth
+    if Vec.len(ck.local_origin_root) < fn_count {
+        Vec.resize(inout ck.local_origin_root, fn_count, 0u32)
+    }
+    ck.local_origin_root[idx] = 0u32
+    if Vec.len(ck.local_origin_is_param) < fn_count {
+        Vec.resize(inout ck.local_origin_is_param, fn_count, 0u8)
+    }
+    ck.local_origin_is_param[idx] = if is_param { 1u8 } else { 0u8 }
+    clear_borrow_invalidated(inout ck, lid)
+    set_local_scratch_region(inout ck, lid, 0u32)
+    if (!is_in_borrow) and types.is_linear_cached(inout ck.out[0usize].types, ty) {
+        Vec.push(inout ck.fn_linear_locals, lid)
+    }
     if name != intern.INVALID_SYM {
         Vec.push(inout ck.scope_names, name)
         Vec.push(inout ck.scope_locals, lid)
@@ -1358,41 +1731,31 @@ fn add_local(
     lid
 }
 
-fn restore_inv_state(inout ck: Checker, in saved_inv: Vec[u8]) needs Alloc {
-    let target_len = Vec.len(ck.out[0usize].locals)
-    if Vec.len(ck.local_borrow_invalidated) < target_len {
-        Vec.resize(inout ck.local_borrow_invalidated, target_len, 0u8)
-    }
-    let sn = Vec.len(saved_inv)
-    for i in 0usize..sn {
-        if i < target_len { ck.local_borrow_invalidated[i] = saved_inv[i] }
-    }
-    for i in sn..target_len {
-        ck.local_borrow_invalidated[i] = 0u8
-    }
-}
-
-fn restore_move_state(inout ck: Checker, in saved_moved: Vec[u8], in saved_lin: Vec[u8]) needs Alloc {
-    let target_len = Vec.len(ck.out[0usize].locals)
+fn restore_move_state(inout ck: Checker, in saved_moved: Vec[u8], in saved_lin: Vec[u8], restore_lin: bool) needs Alloc {
+    let target_len = fn_local_count(ck)
     if Vec.len(ck.local_moved) < target_len {
         Vec.resize(inout ck.local_moved, target_len, 0u8)
     }
-    if Vec.len(ck.local_linear_consumed) < target_len {
-        Vec.resize(inout ck.local_linear_consumed, target_len, 0u8)
-    }
     let mn = Vec.len(saved_moved)
-    for i in 0usize..mn {
-        if i < target_len { ck.local_moved[i] = saved_moved[i] }
+    let mlim = if mn < target_len { mn } else { target_len }
+    for i in 0usize..mlim {
+        ck.local_moved[i] = saved_moved[i]
     }
-    for i in mn..target_len {
+    for i in mlim..target_len {
         ck.local_moved[i] = 0u8
     }
-    let ln = Vec.len(saved_lin)
-    for i in 0usize..ln {
-        if i < target_len { ck.local_linear_consumed[i] = saved_lin[i] }
-    }
-    for i in ln..target_len {
-        ck.local_linear_consumed[i] = 0u8
+    if restore_lin or (Vec.len(ck.fn_linear_locals) > 0usize) {
+        if Vec.len(ck.local_linear_consumed) < target_len {
+            Vec.resize(inout ck.local_linear_consumed, target_len, 0u8)
+        }
+        let ln = Vec.len(saved_lin)
+        let llim = if ln < target_len { ln } else { target_len }
+        for i in 0usize..llim {
+            ck.local_linear_consumed[i] = saved_lin[i]
+        }
+        for i in llim..target_len {
+            ck.local_linear_consumed[i] = 0u8
+        }
     }
 }
 
@@ -1401,7 +1764,7 @@ fn is_origin_from_param(in ck: Checker, lid: u32) -> bool {
         return true
     }
     let li = usize.from(lid)
-    ck.out[0usize].locals[li].is_param or (ck.local_origin_is_param[li] != 0u8)
+    ck.out[0usize].locals[li].is_param or local_origin_is_param_of(ck, lid)
 }
 
 fn merge_node_origin(inout ck: Checker, dst_node: u32, src_node: u32) needs Alloc {
@@ -1435,8 +1798,8 @@ fn merge_node_origin(inout ck: Checker, dst_node: u32, src_node: u32) needs Allo
             if d_param and (!s_param) {
                 ck.node_origin_root[didx] = sroot
             } else if (!d_param) and (!s_param) {
-                let d_dep = if usize.from(droot) < Vec.len(ck.local_scope_depth) { ck.local_scope_depth[usize.from(droot)] } else { 0u32 }
-                let s_dep = if usize.from(sroot) < Vec.len(ck.local_scope_depth) { ck.local_scope_depth[usize.from(sroot)] } else { 0u32 }
+                let d_dep = local_scope_depth_of(ck, droot)
+                let s_dep = local_scope_depth_of(ck, sroot)
                 if s_dep > d_dep {
                     ck.node_origin_root[didx] = sroot
                 }
@@ -1446,32 +1809,102 @@ fn merge_node_origin(inout ck: Checker, dst_node: u32, src_node: u32) needs Allo
 }
 
 fn invalidate_borrows_of(inout ck: Checker, owner_lid: u32, walk_origins: bool) needs Alloc {
-    if (owner_lid == 0u32) or (ck.defer_depth > 0u32) {
+    let bn = Vec.len(ck.fn_borrow_locals)
+    if (owner_lid == 0u32) or (ck.defer_depth > 0u32) or (bn == 0usize) {
         return
     }
-    var affected = Vec.[u32].new()
+    var affected = sema_small_set_new()
     var cur = owner_lid
     var hops: u32 = 0u32
     loop {
         if (cur == 0u32) or (hops >= 64u32) { break }
-        if vec_contains_u32(affected, cur) { break }
-        Vec.push(inout affected, cur)
+        if !sema_small_set_insert(inout affected, cur) { break }
         if !walk_origins { break }
-        if usize.from(cur) < Vec.len(ck.local_origin_root) {
-            cur = ck.local_origin_root[usize.from(cur)]
-        } else {
-            break
-        }
+        cur = local_origin_root_of(ck, cur)
         hops = hops + 1u32
     }
-    let n = Vec.len(ck.local_origin_root)
-    let inv_n = Vec.len(ck.local_borrow_invalidated)
-    for b in 1usize..n {
-        if (u32.trunc(b) == owner_lid) or (b >= inv_n) { continue }
-        let orig = ck.local_origin_root[b]
-        if (orig > 0u32) and vec_contains_u32(affected, orig) {
-            ck.local_borrow_invalidated[b] = 1u8
-            ck.local_borrow_inv_owner[b] = orig
+    for bi in 0usize..bn {
+        let b_lid = ck.fn_borrow_locals[bi]
+        if b_lid == owner_lid { continue }
+        let orig = local_origin_root_of(ck, b_lid)
+        if (orig > 0u32) and sema_small_set_contains(affected, orig) {
+            set_borrow_invalidated(inout ck, b_lid, orig)
+        }
+    }
+}
+
+fn sim_local_moved_of(in ck: Checker, in sim_moved: Vec[u8], lid: u32) -> bool {
+    if (lid == 0u32) or (lid < ck.fn_local_base) { return false }
+    let idx = usize.from(lid - ck.fn_local_base)
+    (idx < Vec.len(sim_moved)) and (sim_moved[idx] != 0u8)
+}
+
+fn check_exit_defers(
+    in ck: Checker,
+    target_depth: u32,
+    is_error_exit: bool,
+    in strings: intern.StringInterner,
+    inout diags: diag.DiagBag,
+) needs Alloc {
+    let n = Vec.len(ck.defer_entries)
+    if n == 0usize {
+        return
+    }
+    var has_active = false
+    var ci = n
+    loop {
+        if ci == 0usize { break }
+        ci = ci - 1usize
+        if ck.defer_entries[ci].scope_depth <= target_depth { break }
+        if is_error_exit or (!ck.defer_entries[ci].is_err_only) {
+            has_active = true
+            break
+        }
+    }
+    if !has_active {
+        return
+    }
+    var sim_moved = copy_vec_u8(ck.local_moved)
+    var i = n
+    loop {
+        if i == 0usize { break }
+        i = i - 1usize
+        if ck.defer_entries[i].scope_depth <= target_depth { break }
+        if (!is_error_exit) and ck.defer_entries[i].is_err_only { continue }
+        let rn = Vec.len(ck.defer_entries[i].read_locals)
+        for ri in 0usize..rn {
+            let rlid = ck.defer_entries[i].read_locals[ri]
+            let rsp = ck.defer_entries[i].read_spans[ri]
+            if (!vec_contains_u32(ck.defer_entries[i].moved_locals, rlid)) and sim_local_moved_of(ck, sim_moved, rlid) {
+                let lname = intern.get(strings, ck.out[0usize].locals[usize.from(rlid)].name)
+                let msg = String.fmt("deferred action uses '{}' after it was moved", lname)
+                diag.error(inout diags, "E_SEMA_DEFER_USE_AFTER_MOVE", rsp, String.as_str(msg))
+            } else if is_borrow_invalidated(ck, rlid) {
+                let lname = intern.get(strings, ck.out[0usize].locals[usize.from(rlid)].name)
+                let msg = String.fmt("cannot use borrowed view '{}' in deferred action after its owner was mutated", lname)
+                diag.error(inout diags, "E_SEMA_ALIAS_CONFLICT", rsp, String.as_str(msg))
+            }
+        }
+        let mn = Vec.len(ck.defer_entries[i].moved_locals)
+        for mi in 0usize..mn {
+            let mlid = ck.defer_entries[i].moved_locals[mi]
+            if is_in_cur_fn(ck, mlid) {
+                if sim_local_moved_of(ck, sim_moved, mlid) {
+                    let lname = intern.get(strings, ck.out[0usize].locals[usize.from(mlid)].name)
+                    let msg = String.fmt("deferred action moves '{}' after it was already moved", lname)
+                    diag.error(inout diags, "E_SEMA_DEFER_USE_AFTER_MOVE", ck.defer_entries[i].span, String.as_str(msg))
+                } else {
+                    if (!vec_contains_u32(ck.defer_entries[i].read_locals, mlid)) and is_borrow_invalidated(ck, mlid) {
+                        let lname = intern.get(strings, ck.out[0usize].locals[usize.from(mlid)].name)
+                        let msg = String.fmt("cannot use borrowed view '{}' in deferred action after its owner was mutated", lname)
+                        diag.error(inout diags, "E_SEMA_ALIAS_CONFLICT", ck.defer_entries[i].span, String.as_str(msg))
+                    }
+                    let idx = usize.from(mlid - ck.fn_local_base)
+                    if idx < Vec.len(sim_moved) {
+                        sim_moved[idx] = 1u8
+                    }
+                }
+            }
         }
     }
 }
@@ -1488,53 +1921,73 @@ fn pop_scope(
     let start = ck.scope_starts[sc - 1usize]
     let _ = Vec.pop(inout ck.scope_starts)
 
-    // Apply deferred moves and linear consumptions registered for the exiting scope in LIFO order.
-    loop {
-        let dn = Vec.len(ck.defer_lin_scopes)
-        if (dn == 0usize) or (ck.defer_lin_scopes[dn - 1usize] < exiting_depth) { break }
-        let dlid = usize.from(ck.defer_lin_locals[dn - 1usize])
-        let _ = Vec.pop(inout ck.defer_lin_scopes)
-        let _ = Vec.pop(inout ck.defer_lin_locals)
-        if check_linear and (dlid > 0usize) and (dlid < Vec.len(ck.local_linear_consumed)) {
-            ck.local_linear_consumed[dlid] = 1u8
-        }
-    }
-    loop {
-        let mn = Vec.len(ck.defer_moved_scopes)
-        if (mn == 0usize) or (ck.defer_moved_scopes[mn - 1usize] < exiting_depth) { break }
-        let mlid = usize.from(ck.defer_moved_locals[mn - 1usize])
-        let msp = ck.defer_moved_spans[mn - 1usize]
-        let _ = Vec.pop(inout ck.defer_moved_scopes)
-        let _ = Vec.pop(inout ck.defer_moved_locals)
-        let _ = Vec.pop(inout ck.defer_moved_spans)
-        if check_linear and (mlid > 0usize) and (mlid < Vec.len(ck.local_moved)) {
-            if ck.local_moved[mlid] != 0u8 {
-                let lname = intern.get(strings, ck.out[0usize].locals[mlid].name)
-                let msg = String.fmt("deferred action moves '{}' after it was already moved", lname)
-                diag.error(inout diags, "E_SEMA_USE_AFTER_MOVE", msp, String.as_str(msg))
-            } else {
-                ck.local_moved[mlid] = 1u8
+    // Fast path when no defer or errdefer entries exist in the exiting scope.
+    let dn_top = Vec.len(ck.defer_entries)
+    if (dn_top > 0usize) and (ck.defer_entries[dn_top - 1usize].scope_depth >= exiting_depth) {
+        // Execute deferred entries for the exiting scope in LIFO order.
+        loop {
+            let dn = Vec.len(ck.defer_entries)
+            if (dn == 0usize) or (ck.defer_entries[dn - 1usize].scope_depth < exiting_depth) { break }
+            match Vec.pop(inout ck.defer_entries) {
+                .Some(entry) => {
+                    if check_linear and (!entry.is_err_only) {
+                        let rn = Vec.len(entry.read_locals)
+                        for ri in 0usize..rn {
+                            let rlid = entry.read_locals[ri]
+                            let rsp = entry.read_spans[ri]
+                            if (!vec_contains_u32(entry.moved_locals, rlid)) and local_moved_of(ck, rlid) {
+                                let lname = intern.get(strings, ck.out[0usize].locals[usize.from(rlid)].name)
+                                let msg = String.fmt("deferred action uses '{}' after it was moved", lname)
+                                diag.error(inout diags, "E_SEMA_DEFER_USE_AFTER_MOVE", rsp, String.as_str(msg))
+                            } else if is_borrow_invalidated(ck, rlid) {
+                                let lname = intern.get(strings, ck.out[0usize].locals[usize.from(rlid)].name)
+                                let msg = String.fmt("cannot use borrowed view '{}' in deferred action after its owner was mutated", lname)
+                                diag.error(inout diags, "E_SEMA_ALIAS_CONFLICT", rsp, String.as_str(msg))
+                            }
+                        }
+                        let mn = Vec.len(entry.moved_locals)
+                        for mi in 0usize..mn {
+                            let mlid = entry.moved_locals[mi]
+                            if is_in_cur_fn(ck, mlid) {
+                                if local_moved_of(ck, mlid) {
+                                    let lname = intern.get(strings, ck.out[0usize].locals[usize.from(mlid)].name)
+                                    let msg = String.fmt("deferred action moves '{}' after it was already moved", lname)
+                                    diag.error(inout diags, "E_SEMA_DEFER_USE_AFTER_MOVE", entry.span, String.as_str(msg))
+                                } else {
+                                    if (!vec_contains_u32(entry.read_locals, mlid)) and is_borrow_invalidated(ck, mlid) {
+                                        let lname = intern.get(strings, ck.out[0usize].locals[usize.from(mlid)].name)
+                                        let msg = String.fmt("cannot use borrowed view '{}' in deferred action after its owner was mutated", lname)
+                                        diag.error(inout diags, "E_SEMA_ALIAS_CONFLICT", entry.span, String.as_str(msg))
+                                    }
+                                    set_local_moved(inout ck, mlid, 1u8)
+                                }
+                            }
+                        }
+                        let ln = Vec.len(entry.lin_locals)
+                        for li in 0usize..ln {
+                            set_local_lin_consumed(inout ck, entry.lin_locals[li], 1u8)
+                        }
+                    }
+                }
+                .None => { break }
             }
         }
     }
 
     let end = Vec.len(ck.scope_locals)
-    if check_linear {
+    if check_linear and (Vec.len(ck.fn_linear_locals) > 0usize) {
         var i = end
         loop {
             if i <= start { break }
             i = i - 1usize
-            let lid = usize.from(ck.scope_locals[i])
-            if (lid > 0usize) and (lid < Vec.len(ck.out[0usize].locals)) {
-                let ty = ck.out[0usize].locals[lid].ty
-                if types.is_linear(ck.out[0usize].types, ty) and
-                    (!ck.out[0usize].locals[lid].is_in_borrow) and
-                    (ck.local_moved[lid] == 0u8) and
-                    (ck.local_linear_consumed[lid] == 0u8) {
-                    let lname = intern.get(strings, ck.out[0usize].locals[lid].name)
-                    let msg = String.fmt("linear binding '{}' is not consumed before scope exit", lname)
-                    diag.error(inout diags, "E_SEMA_LINEAR_UNCONSUMED", ck.out[0usize].locals[lid].span, String.as_str(msg))
-                }
+            let lid_u32 = ck.scope_locals[i]
+            if is_owned_linear_local(ck, lid_u32) and
+                (!local_moved_of(ck, lid_u32)) and
+                (!local_lin_consumed_of(ck, lid_u32)) {
+                let lid = usize.from(lid_u32)
+                let lname = intern.get(strings, ck.out[0usize].locals[lid].name)
+                let msg = String.fmt("linear binding '{}' is not consumed before scope exit", lname)
+                diag.error(inout diags, "E_SEMA_LINEAR_UNCONSUMED", ck.out[0usize].locals[lid].span, String.as_str(msg))
             }
         }
     }
@@ -1558,31 +2011,47 @@ fn lookup_local(in ck: Checker, name: u32) -> u32 {
     0u32
 }
 
+fn is_consumed_by_active_normal_defer(in ck: Checker, lid: u32) -> bool {
+    var i = Vec.len(ck.defer_entries)
+    loop {
+        if i == 0usize { break }
+        i = i - 1usize
+        if ck.defer_entries[i].scope_depth <= ck.fn_scope_floor { break }
+        if ck.defer_entries[i].is_err_only { continue }
+        if vec_contains_u32(ck.defer_entries[i].lin_locals, lid) or
+            vec_contains_u32(ck.defer_entries[i].moved_locals, lid) {
+            return true
+        }
+    }
+    false
+}
+
 fn check_all_linear_consumed_before_return(
     in ck: Checker,
     sp: source.Span,
     in strings: intern.StringInterner,
     inout diags: diag.DiagBag,
 ) needs Alloc {
+    if Vec.len(ck.fn_linear_locals) == 0usize {
+        return
+    }
     let n = Vec.len(ck.scope_locals)
     var i = n
     loop {
         if i == 0usize { break }
         i = i - 1usize
         let lid_u32 = ck.scope_locals[i]
-        let lid = usize.from(lid_u32)
-        if (lid > 0usize) and (lid < Vec.len(ck.out[0usize].locals)) {
-            let ty = ck.out[0usize].locals[lid].ty
-            if types.is_linear(ck.out[0usize].types, ty) and
-                (!ck.out[0usize].locals[lid].is_in_borrow) and
-                (ck.local_moved[lid] == 0u8) and
-                (ck.local_linear_consumed[lid] == 0u8) and
-                (!vec_contains_u32(ck.defer_lin_locals, lid_u32)) and
-                (!vec_contains_u32(ck.defer_moved_locals, lid_u32)) {
-                let lname = intern.get(strings, ck.out[0usize].locals[lid].name)
-                let msg = String.fmt("linear binding '{}' is not consumed before early exit", lname)
-                diag.error(inout diags, "E_SEMA_LINEAR_UNCONSUMED", sp, String.as_str(msg))
-            }
+        if local_scope_depth_of(ck, lid_u32) <= ck.fn_scope_floor {
+            break
+        }
+        if is_owned_linear_local(ck, lid_u32) and
+            (!local_moved_of(ck, lid_u32)) and
+            (!local_lin_consumed_of(ck, lid_u32)) and
+            (!is_consumed_by_active_normal_defer(ck, lid_u32)) {
+            let lid = usize.from(lid_u32)
+            let lname = intern.get(strings, ck.out[0usize].locals[lid].name)
+            let msg = String.fmt("linear binding '{}' is not consumed before early exit", lname)
+            diag.error(inout diags, "E_SEMA_LINEAR_UNCONSUMED", sp, String.as_str(msg))
         }
     }
 }
@@ -2423,6 +2892,7 @@ fn process_overlay_c(
                 let sp_idx = usize.from(types.payload_of(ck.out[0usize].types, sty))
                 ck.out[0usize].types.structs[sp_idx].is_linear = is_lin
                 ck.out[0usize].types.structs[sp_idx].is_pub = is_pub
+                types.invalidate_property_cache(inout ck.out[0usize].types)
                 Vec.push(inout ck.envs[usize.from(mod_id)].type_names, ssym)
                 Vec.push(inout ck.envs[usize.from(mod_id)].type_ids, sty)
                 Vec.push(inout ck.envs[usize.from(mod_id)].type_is_pub, if is_pub { 1u8 } else { 0u8 })
@@ -3259,6 +3729,7 @@ fn instantiate_generic_type(
                     inout ck.out[0usize].types.structs[sp_idx].fields,
                     types.FieldInfo.{ name: pool.names[usize.from(item)], ty: fty, is_cold: false },
                 )
+                types.invalidate_property_cache(inout ck.out[0usize].types)
             }
         }
     } else if dk == ast.NODE_ENUM_DECL {
@@ -3293,6 +3764,7 @@ fn instantiate_generic_type(
                         has_explicit_value: false,
                     },
                 )
+                types.invalidate_property_cache(inout ck.out[0usize].types)
             }
         }
     } else if dk == ast.NODE_TYPE_DECL {
@@ -5139,6 +5611,7 @@ fn resolve_all_decls(
         let decl = ck.out[0usize].types.distincts[p].decl_node
         let target = resolve_type(inout ck, pool, prog, pool.c[usize.from(decl)], inout strings, inout diags)
         ck.out[0usize].types.distincts[p].underlying = target
+        types.invalidate_property_cache(inout ck.out[0usize].types)
     }
 
     // 2. Resolve struct fields.
@@ -5168,13 +5641,14 @@ fn resolve_all_decls(
                 continue
             }
             let fty = resolve_type(inout ck, pool, prog, pool.a[usize.from(item)], inout strings, inout diags)
-            if (!ck.out[0usize].types.structs[p].is_view) and types.is_view(ck.out[0usize].types, fty) {
+            if (!ck.out[0usize].types.structs[p].is_view) and types.is_view_cached(inout ck.out[0usize].types, fty) {
                 diag.error(inout diags, "E_SEMA_VIEW_ESCAPE", ast.span_of(pool, item), "non-view struct cannot contain a 'view' field")
             }
-            if ck.out[0usize].types.structs[p].is_flat and (!types.is_plain(ck.out[0usize].types, fty)) {
+            if ck.out[0usize].types.structs[p].is_flat and (!types.is_plain_cached(inout ck.out[0usize].types, fty)) {
                 diag.error(inout diags, "E_SEMA_NOT_PLAIN", ast.span_of(pool, item), "'@flat' struct field must satisfy Plain")
             }
             Vec.push(inout ck.out[0usize].types.structs[p].fields, types.FieldInfo.{ name: fname, ty: fty, is_cold: false })
+            types.invalidate_property_cache(inout ck.out[0usize].types)
         }
     }
 
@@ -5192,13 +5666,14 @@ fn resolve_all_decls(
             let cname = pool.names[usize.from(item)]
             let cty = resolve_type(inout ck, pool, prog, pool.a[usize.from(item)], inout strings, inout diags)
             let is_cold = (pool.flags[usize.from(item)] & ast.FLAG_COLD) != 0u32
-            if types.is_view(ck.out[0usize].types, cty) {
+            if types.is_view_cached(inout ck.out[0usize].types, cty) {
                 diag.error(inout diags, "E_SEMA_VIEW_ESCAPE", ast.span_of(pool, item), "table column cannot have non-escaping 'view' type")
             }
-            if types.is_linear(ck.out[0usize].types, cty) {
+            if types.is_linear_cached(inout ck.out[0usize].types, cty) {
                 diag.error(inout diags, "E_SEMA_LINEAR_IN_CONTAINER", ast.span_of(pool, item), "table column cannot have linear type")
             }
             Vec.push(inout ck.out[0usize].types.tables[p].cols, types.FieldInfo.{ name: cname, ty: cty, is_cold: is_cold })
+            types.invalidate_property_cache(inout ck.out[0usize].types)
         }
     }
 
@@ -5220,13 +5695,18 @@ fn resolve_all_decls(
             let ps = pool.a[usize.from(item)]
             let pc = pool.b[usize.from(item)]
             for k in 0u32..pc {
-                let pt = resolve_type(inout ck, pool, prog, list_item(pool, ps, k), inout strings, inout diags)
+                let p_node = list_item(pool, ps, k)
+                let pt = resolve_type(inout ck, pool, prog, p_node, inout strings, inout diags)
+                if ck.out[0usize].types.enums[p].is_flat and (!types.is_flat_cached(inout ck.out[0usize].types, pt)) {
+                    diag.error(inout diags, "E_SEMA_LAYOUT_INVALID", ast.span_of(pool, p_node), "'@flat' enum payload must satisfy Flat")
+                }
                 Vec.push(inout payloads, pt)
             }
             Vec.push(
                 inout ck.out[0usize].types.enums[p].variants,
                 types.VariantInfo.{ name: vname, payloads: move payloads, value: 0i64, has_explicit_value: false },
             )
+            types.invalidate_property_cache(inout ck.out[0usize].types)
         }
     }
 
@@ -5684,7 +6164,7 @@ fn consume_value_if_affine(
 ) needs Alloc {
     if expr == ast.INVALID_NODE { return }
     let ty = if usize.from(expr) < Vec.len(ck.out[0usize].node_types) { ck.out[0usize].node_types[usize.from(expr)] } else { types.TY_ERROR }
-    if (ty == types.TY_ERROR) or types.is_plain(ck.out[0usize].types, ty) or is_copyable_view(ck.out[0usize].types, ty) {
+    if (ty == types.TY_ERROR) or types.is_plain_cached(inout ck.out[0usize].types, ty) or is_copyable_view(ck.out[0usize].types, ty) {
         return
     }
     var target = expr
@@ -5693,7 +6173,7 @@ fn consume_value_if_affine(
     }
     if pool.kinds[usize.from(target)] == ast.NODE_IDENT_EXPR {
         let lid = lookup_local(ck, pool.names[usize.from(target)])
-        if (lid > 0u32) and (usize.from(lid) < Vec.len(ck.local_moved)) {
+        if is_in_cur_fn(ck, lid) {
             let li = usize.from(lid)
             let lname = intern.get(strings, ck.out[0usize].locals[li].name)
             let sp = ast.span_of(pool, expr)
@@ -5707,8 +6187,8 @@ fn consume_value_if_affine(
                 let msg = String.fmt("cannot move out of 'in' parameter '{}'", lname)
                 diag.error(inout diags, "E_SEMA_MOVE_FROM_IN", sp, String.as_str(msg))
             } else {
-                ck.local_moved[li] = 1u8
-                ck.local_linear_consumed[li] = 1u8
+                set_local_moved(inout ck, lid, 1u8)
+                set_local_lin_consumed(inout ck, lid, 1u8)
                 invalidate_borrows_of(inout ck, lid, true)
             }
         }
@@ -5737,7 +6217,7 @@ fn check_returned_view_escape(
     let root = ck.node_origin_root[eidx]
     if (root > 0u32) and (usize.from(root) < Vec.len(ck.out[0usize].locals)) {
         let ri = usize.from(root)
-        if (!ck.out[0usize].locals[ri].is_param) and (ck.local_origin_is_param[ri] == 0u8) {
+        if (!ck.out[0usize].locals[ri].is_param) and (!local_origin_is_param_of(ck, root)) {
             let lname = intern.get(strings, ck.out[0usize].locals[ri].name)
             let msg = String.fmt("returned 'view' borrows from local binding '{}' that does not outlive the function", lname)
             diag.error(inout diags, "E_SEMA_VIEW_ESCAPE", sp, String.as_str(msg))
@@ -5852,9 +6332,9 @@ fn bind_pattern(
         let pname = intern.get(strings, sym)
         if (pool.b[usize.from(pat)] == 0u32) and (pname != "_") {
             let lid = add_local(inout ck, sym, ty, sp, is_mut, false, false, false)
-            ck.local_origin_root[usize.from(lid)] = origin_root
-            ck.local_origin_is_param[usize.from(lid)] = if origin_is_param { 1u8 } else { 0u8 }
-            ck.local_scratch_region[usize.from(lid)] = scratch_reg
+            set_local_origin_root(inout ck, lid, origin_root)
+            set_local_origin_is_param(inout ck, lid, if origin_is_param { 1u8 } else { 0u8 })
+            set_local_scratch_region(inout ck, lid, scratch_reg)
             set_node(inout ck, pat, ty, TGT_LOCAL, lid)
             return
         }
@@ -6044,7 +6524,7 @@ fn check_stmt(
         if (init != ast.INVALID_NODE) and (usize.from(init) < Vec.len(ck.node_origin_root)) {
             orig_root = ck.node_origin_root[usize.from(init)]
             if (orig_root > 0u32) and (usize.from(orig_root) < Vec.len(ck.out[0usize].locals)) {
-                orig_is_param = ck.out[0usize].locals[usize.from(orig_root)].is_param or (ck.local_origin_is_param[usize.from(orig_root)] != 0u8)
+                orig_is_param = ck.out[0usize].locals[usize.from(orig_root)].is_param or local_origin_is_param_of(ck, orig_root)
             }
             sreg = ck.node_scratch_region[usize.from(init)]
         }
@@ -6071,13 +6551,14 @@ fn check_stmt(
         let lid = add_local(inout ck, name, final_ty, sp, true, false, false, false)
         if (init != ast.INVALID_NODE) and (usize.from(init) < Vec.len(ck.node_origin_root)) {
             let orig = ck.node_origin_root[usize.from(init)]
-            ck.local_origin_root[usize.from(lid)] = orig
+            set_local_origin_root(inout ck, lid, orig)
             if (orig > 0u32) and (usize.from(orig) < Vec.len(ck.out[0usize].locals)) {
-                if ck.out[0usize].locals[usize.from(orig)].is_param or (ck.local_origin_is_param[usize.from(orig)] != 0u8) {
-                    ck.local_origin_is_param[usize.from(lid)] = 1u8
+                if ck.out[0usize].locals[usize.from(orig)].is_param or local_origin_is_param_of(ck, orig) {
+                    set_local_origin_is_param(inout ck, lid, 1u8)
                 }
             }
-            ck.local_scratch_region[usize.from(lid)] = ck.node_scratch_region[usize.from(init)]
+            let init_sreg = ck.node_scratch_region[usize.from(init)]
+            set_local_scratch_region(inout ck, lid, init_sreg)
         }
         set_node(inout ck, stmt, final_ty, TGT_LOCAL, lid)
         return if init_ty == types.TY_NEVER { types.TY_NEVER } else { types.TY_UNIT }
@@ -6094,20 +6575,20 @@ fn check_stmt(
         let rhs_ty = check_expr(inout ck, pool, prog, rhs, lhs_ty, inout strings, inout diags)
         check_assignable(ck, lhs_ty, rhs_ty, ast.span_of(pool, rhs), "assignment", strings, inout diags)
         consume_value_if_affine(inout ck, pool, rhs, strings, inout diags)
-        if (root_lid > 0u32) and (usize.from(root_lid) < Vec.len(ck.local_moved)) {
+        if is_in_cur_fn(ck, root_lid) {
             let ri = usize.from(root_lid)
             let is_ref_alias = ck.out[0usize].locals[ri].is_inout_param and (!ck.out[0usize].locals[ri].is_param)
-            let dest_depth = if ck.out[0usize].locals[ri].is_inout_param { 0u32 } else { ck.local_scope_depth[ri] }
+            let dest_depth = if ck.out[0usize].locals[ri].is_inout_param { 0u32 } else { local_scope_depth_of(ck, root_lid) }
 
             // Reject assigning a shorter-lived view or inner scratch value into an outer variable or inout parameter.
             if (rhs != ast.INVALID_NODE) and (usize.from(rhs) < Vec.len(ck.node_origin_root)) {
                 let rhs_idx = usize.from(rhs)
-                if (rhs_ty != types.TY_ERROR) and (rhs_ty != types.TY_NEVER) and types.is_view(ck.out[0usize].types, rhs_ty) {
+                if (rhs_ty != types.TY_ERROR) and (rhs_ty != types.TY_NEVER) and types.is_view_cached(inout ck.out[0usize].types, rhs_ty) {
                     let orig = ck.node_origin_root[rhs_idx]
                     if ck.node_origin_is_temp[rhs_idx] != 0u8 {
                         diag.error(inout diags, "E_SEMA_VIEW_ESCAPE", ast.span_of(pool, rhs), "cannot assign temporary view to outer binding")
-                    } else if (orig > 0u32) and (usize.from(orig) < Vec.len(ck.local_scope_depth)) and (!is_origin_from_param(ck, orig)) {
-                        if ck.local_scope_depth[usize.from(orig)] > dest_depth {
+                    } else if has_local_scope_depth(ck, orig) and (!is_origin_from_param(ck, orig)) {
+                        if local_scope_depth_of(ck, orig) > dest_depth {
                             diag.error(inout diags, "E_SEMA_VIEW_ESCAPE", ast.span_of(pool, rhs), "assigned view does not outlive destination binding")
                         }
                     }
@@ -6124,34 +6605,38 @@ fn check_stmt(
             invalidate_borrows_of(inout ck, root_lid, (!is_bare_ident) or is_ref_alias)
 
             if is_bare_ident {
-                if types.is_linear(ck.out[0usize].types, lhs_ty) and (ck.local_moved[ri] == 0u8) and
-                    (ck.local_linear_consumed[ri] == 0u8) {
+                if types.is_linear_cached(inout ck.out[0usize].types, lhs_ty) and (!local_moved_of(ck, root_lid)) and
+                    (!local_lin_consumed_of(ck, root_lid)) {
                     diag.error(inout diags, "E_SEMA_LINEAR_OVERWRITE", sp, "cannot overwrite unconsumed linear binding")
                 }
-                ck.local_moved[ri] = 0u8
-                ck.local_linear_consumed[ri] = 0u8
+                set_local_moved(inout ck, root_lid, 0u8)
+                set_local_lin_consumed(inout ck, root_lid, 0u8)
                 if !is_ref_alias {
                     if (rhs != ast.INVALID_NODE) and (usize.from(rhs) < Vec.len(ck.node_origin_root)) {
                         let orig = ck.node_origin_root[usize.from(rhs)]
-                        ck.local_origin_root[ri] = orig
-                        ck.local_origin_is_param[ri] = if (orig > 0u32) and is_origin_from_param(ck, orig) { 1u8 } else { 0u8 }
-                        ck.local_scratch_region[ri] = ck.node_scratch_region[usize.from(rhs)]
+                        let orig_param_flag = if (orig > 0u32) and is_origin_from_param(ck, orig) { 1u8 } else { 0u8 }
+                        let rhs_sreg = ck.node_scratch_region[usize.from(rhs)]
+                        set_local_origin_root(inout ck, root_lid, orig)
+                        set_local_origin_is_param(inout ck, root_lid, orig_param_flag)
+                        set_local_scratch_region(inout ck, root_lid, rhs_sreg)
                     } else {
-                        ck.local_origin_root[ri] = 0u32
-                        ck.local_origin_is_param[ri] = 0u8
-                        ck.local_scratch_region[ri] = 0u32
+                        set_local_origin_root(inout ck, root_lid, 0u32)
+                        set_local_origin_is_param(inout ck, root_lid, 0u8)
+                        set_local_scratch_region(inout ck, root_lid, 0u32)
                     }
-                    ck.local_borrow_invalidated[ri] = 0u8
+                    clear_borrow_invalidated(inout ck, root_lid)
                 }
             } else if (rhs != ast.INVALID_NODE) and (usize.from(rhs) < Vec.len(ck.node_origin_root)) {
                 let orig = ck.node_origin_root[usize.from(rhs)]
-                if (orig > 0u32) and ((ck.local_origin_root[ri] == 0u32) or (is_origin_from_param(ck, ck.local_origin_root[ri]) and (!is_origin_from_param(ck, orig)))) {
-                    ck.local_origin_root[ri] = orig
-                    ck.local_origin_is_param[ri] = if is_origin_from_param(ck, orig) { 1u8 } else { 0u8 }
+                let cur_orig = local_origin_root_of(ck, root_lid)
+                if (orig > 0u32) and ((cur_orig == 0u32) or (is_origin_from_param(ck, cur_orig) and (!is_origin_from_param(ck, orig)))) {
+                    let orig_param_flag = if is_origin_from_param(ck, orig) { 1u8 } else { 0u8 }
+                    set_local_origin_root(inout ck, root_lid, orig)
+                    set_local_origin_is_param(inout ck, root_lid, orig_param_flag)
                 }
                 let rhs_reg = ck.node_scratch_region[usize.from(rhs)]
-                if rhs_reg > ck.local_scratch_region[ri] {
-                    ck.local_scratch_region[ri] = rhs_reg
+                if rhs_reg > local_scratch_region_of(ck, root_lid) {
+                    set_local_scratch_region(inout ck, root_lid, rhs_reg)
                 }
             }
         }
@@ -6184,6 +6669,7 @@ fn check_stmt(
         } else if ck.cur_return_type != types.TY_UNIT {
             diag.error(inout diags, "E_SEMA_MISSING_RETURN_VALUE", sp, "missing return value in function returning non-unit type")
         }
+        check_exit_defers(ck, ck.fn_scope_floor, false, strings, inout diags)
         check_all_linear_consumed_before_return(ck, sp, strings, inout diags)
         set_node_ty(inout ck, stmt, types.TY_NEVER)
         return types.TY_NEVER
@@ -6234,37 +6720,91 @@ fn check_stmt(
             }
             consume_value_if_affine(inout ck, pool, bval, strings, inout diags)
         }
+        check_exit_defers(ck, ck.loops[target_idx].scope_depth, false, strings, inout diags)
         set_node_ty(inout ck, stmt, types.TY_NEVER)
         return types.TY_NEVER
     }
 
     if (sk == ast.NODE_DEFER_STMT) or (sk == ast.NODE_ERRDEFER_STMT) {
         let e = pool.a[usize.from(stmt)]
+        let had_lin = Vec.len(ck.fn_linear_locals) > 0usize
         let saved_moved = copy_vec_u8(ck.local_moved)
-        let saved_lin = copy_vec_u8(ck.local_linear_consumed)
+        let saved_lin = if had_lin { copy_vec_u8(ck.local_linear_consumed) } else { Vec.[u8].new() }
         let saved_len = Vec.len(saved_moved)
+        let scope_d = current_scope_depth(ck)
+        let my_outer_limit = u32.trunc(Vec.len(ck.out[0usize].locals))
+        let prev_outer_limit = ck.defer_outer_limit
+        let entry_is_err = sk == ast.NODE_ERRDEFER_STMT
+        if ck.defer_depth == 0u32 {
+            ck.defer_outer_limit = my_outer_limit
+        }
+        let read_start = Vec.len(ck.cur_defer_reads)
         ck.defer_depth = ck.defer_depth + 1u32
         let _ = check_expr(inout ck, pool, prog, e, types.TY_ERROR, inout strings, inout diags)
         ck.defer_depth = ck.defer_depth - 1u32
-        if sk == ast.NODE_DEFER_STMT {
-            // Record deferred moves and linear consumptions for application at scope exit.
-            let scope_d = current_scope_depth(ck)
-            for lid in 1usize..saved_len {
-                if (saved_moved[lid] == 0u8) and (ck.local_moved[lid] != 0u8) {
-                    Vec.push(inout ck.defer_moved_scopes, scope_d)
-                    Vec.push(inout ck.defer_moved_locals, u32.trunc(lid))
-                    Vec.push(inout ck.defer_moved_spans, sp)
-                }
-                if (saved_lin[lid] == 0u8) and (ck.local_linear_consumed[lid] != 0u8) {
-                    Vec.push(inout ck.defer_lin_scopes, scope_d)
-                    Vec.push(inout ck.defer_lin_locals, u32.trunc(lid))
+
+        var read_locals = Vec.[u32].new()
+        var read_spans = Vec.[source.Span].new()
+        let read_end = Vec.len(ck.cur_defer_reads)
+        if ck.defer_depth == 0u32 {
+            for ri in read_start..read_end {
+                let rlid = ck.cur_defer_reads[ri]
+                if (rlid < my_outer_limit) and (!vec_contains_u32(read_locals, rlid)) {
+                    Vec.push(inout read_locals, rlid)
+                    Vec.push(inout read_spans, ck.cur_defer_read_spans[ri])
                 }
             }
-            restore_move_state(inout ck, saved_moved, saved_lin)
+            loop {
+                if Vec.len(ck.cur_defer_reads) <= read_start { break }
+                let _ = Vec.pop(inout ck.cur_defer_reads)
+                let _ = Vec.pop(inout ck.cur_defer_read_spans)
+            }
+            ck.defer_outer_limit = prev_outer_limit
         } else {
-            // errdefer runs only on error edges. Restore normal-path move and linear state.
-            restore_move_state(inout ck, saved_moved, saved_lin)
+            var write_pos = read_start
+            for ri in read_start..read_end {
+                let rlid = ck.cur_defer_reads[ri]
+                let rsp = ck.cur_defer_read_spans[ri]
+                if rlid < ck.defer_outer_limit {
+                    ck.cur_defer_reads[write_pos] = rlid
+                    ck.cur_defer_read_spans[write_pos] = rsp
+                    write_pos = write_pos + 1usize
+                } else if (rlid < my_outer_limit) and (!vec_contains_u32(read_locals, rlid)) {
+                    Vec.push(inout read_locals, rlid)
+                    Vec.push(inout read_spans, rsp)
+                }
+            }
+            loop {
+                if Vec.len(ck.cur_defer_reads) <= write_pos { break }
+                let _ = Vec.pop(inout ck.cur_defer_reads)
+                let _ = Vec.pop(inout ck.cur_defer_read_spans)
+            }
         }
+
+        var moved_locals = Vec.[u32].new()
+        var lin_locals = Vec.[u32].new()
+        for idx in 0usize..saved_len {
+            let lid = ck.fn_local_base + u32.trunc(idx)
+            if (saved_moved[idx] == 0u8) and (ck.local_moved[idx] != 0u8) {
+                Vec.push(inout moved_locals, lid)
+            }
+            if (!entry_is_err) and had_lin and (saved_lin[idx] == 0u8) and (ck.local_linear_consumed[idx] != 0u8) {
+                Vec.push(inout lin_locals, lid)
+            }
+        }
+        Vec.push(
+            inout ck.defer_entries,
+            DeferEntry.{
+                scope_depth: scope_d,
+                span: sp,
+                is_err_only: entry_is_err,
+                read_locals: move read_locals,
+                read_spans: move read_spans,
+                moved_locals: move moved_locals,
+                lin_locals: move lin_locals,
+            },
+        )
+        restore_move_state(inout ck, saved_moved, saved_lin, had_lin)
         set_node_ty(inout ck, stmt, types.TY_UNIT)
         return types.TY_UNIT
     }
@@ -6314,7 +6854,7 @@ fn check_stmt(
         }
         ck.active_scratch_region = new_scratch
         let bty = check_block(inout ck, pool, prog, body, types.TY_ERROR, inout strings, inout diags)
-        if (new_scratch != saved_scratch) and contains_temp_arena_rec(ck.out[0usize].types, bty, 0u32) {
+        if (new_scratch != saved_scratch) and contains_temp_arena(ck.out[0usize].types, bty) {
             diag.error(inout diags, "E_SEMA_SCRATCH_REGION", sp, "scratch value cannot escape its 'with Scratch' block")
         }
         ck.active_scratch_region = saved_scratch
@@ -6362,7 +6902,7 @@ fn check_stmt(
             diag.error(inout diags, "E_SEMA_FOR_NON_PLAIN", ast.span_of(pool, pat), "'for' loop by value requires a Plain element type")
         }
 
-        let outer_limit = Vec.len(ck.out[0usize].locals)
+        let outer_limit = u32.trunc(Vec.len(ck.out[0usize].locals))
         let before_moved = copy_vec_u8(ck.local_moved)
         push_scope(inout ck)
         bind_pattern(inout ck, pool, prog, pat, elem_ty, is_inout, 0u32, false, 0u32, inout strings, inout diags)
@@ -6379,12 +6919,23 @@ fn check_stmt(
         let saw_cont = ck.loops[Vec.len(ck.loops) - 1usize].saw_continue
         let _ = Vec.pop(inout ck.loops)
         pop_scope(inout ck, true, strings, inout diags)
+        prune_borrow_inv_above(inout ck, outer_limit)
         if (body_ty != types.TY_NEVER) or saw_cont {
-            for li in 1usize..outer_limit {
-                if (before_moved[li] == 0u8) and (ck.local_moved[li] != 0u8) {
-                    let lname = intern.get(strings, ck.out[0usize].locals[li].name)
+            let bn = Vec.len(before_moved)
+            let cn = Vec.len(ck.local_moved)
+            let lim = if bn < cn { bn } else { cn }
+            for idx in 0usize..lim {
+                let lid = ck.fn_local_base + u32.trunc(idx)
+                let before_m = before_moved[idx] != 0u8
+                let after_m = ck.local_moved[idx] != 0u8
+                if (!before_m) and after_m {
+                    let lname = intern.get(strings, ck.out[0usize].locals[usize.from(lid)].name)
                     let msg = String.fmt("use of moved value '{}' across loop iterations", lname)
                     diag.error(inout diags, "E_SEMA_USE_AFTER_MOVE", sp, String.as_str(msg))
+                } else if before_m and (!after_m) and is_owned_linear_local(ck, lid) {
+                    let lname = intern.get(strings, ck.out[0usize].locals[usize.from(lid)].name)
+                    let msg = String.fmt("linear binding '{}' is re-initialized inside loop without being consumed before next iteration", lname)
+                    diag.error(inout diags, "E_SEMA_LINEAR_UNCONSUMED", sp, String.as_str(msg))
                 }
             }
         }
@@ -6597,12 +7148,15 @@ fn check_ident_expr(
         let skip_move_check = ck.for_place_write_ident
         ck.for_place_write_ident = false
         if !skip_move_check {
-            if ck.local_moved[li] != 0u8 {
+            if local_moved_of(ck, lid) {
                 let lname = intern.get(strings, sym)
                 let msg = String.fmt("use of moved value '{}'", lname)
                 diag.error(inout diags, "E_SEMA_USE_AFTER_MOVE", sp, String.as_str(msg))
             }
-            if (ck.defer_depth == 0u32) and (li < Vec.len(ck.local_borrow_invalidated)) and (ck.local_borrow_invalidated[li] != 0u8) {
+            if ck.defer_depth > 0u32 {
+                Vec.push(inout ck.cur_defer_reads, lid)
+                Vec.push(inout ck.cur_defer_read_spans, sp)
+            } else if is_borrow_invalidated(ck, lid) {
                 let lname = intern.get(strings, sym)
                 let msg = String.fmt("cannot use borrowed view '{}' after its owner was mutated", lname)
                 diag.error(inout diags, "E_SEMA_ALIAS_CONFLICT", sp, String.as_str(msg))
@@ -6611,12 +7165,13 @@ fn check_ident_expr(
         let ty = ck.out[0usize].locals[li].ty
         set_node(inout ck, expr, ty, TGT_LOCAL, lid)
         ensure_node_slots(inout ck, expr)
-        if ck.local_origin_root[li] > 0u32 {
-            ck.node_origin_root[usize.from(expr)] = ck.local_origin_root[li]
-        } else if types.is_view(ck.out[0usize].types, ty) {
+        let orig_root = local_origin_root_of(ck, lid)
+        if orig_root > 0u32 {
+            ck.node_origin_root[usize.from(expr)] = orig_root
+        } else if types.is_view_cached(inout ck.out[0usize].types, ty) {
             ck.node_origin_root[usize.from(expr)] = lid
         }
-        ck.node_scratch_region[usize.from(expr)] = ck.local_scratch_region[li]
+        ck.node_scratch_region[usize.from(expr)] = local_scratch_region_of(ck, lid)
         return ty
     }
 
@@ -7526,12 +8081,14 @@ fn check_match_expr(
     var unguarded_rows = Vec.[Vec[u32]].new()
     let sk = types.kind_of(ck.out[0usize].types, scrut_ty)
 
+    let outer_limit = u32.trunc(Vec.len(ck.out[0usize].locals))
+    let had_lin = Vec.len(ck.fn_linear_locals) > 0usize
     let base_moved = copy_vec_u8(ck.local_moved)
-    let base_lin = copy_vec_u8(ck.local_linear_consumed)
-    let base_inv = copy_vec_u8(ck.local_borrow_invalidated)
+    let base_lin = if had_lin { copy_vec_u8(ck.local_linear_consumed) } else { Vec.[u8].new() }
+    let base_inv = copy_borrow_inv(ck.borrow_invalidated)
     var merged_moved = copy_vec_u8(ck.local_moved)
-    var merged_lin = copy_vec_u8(ck.local_linear_consumed)
-    var merged_inv = copy_vec_u8(ck.local_borrow_invalidated)
+    var merged_lin = if had_lin { copy_vec_u8(ck.local_linear_consumed) } else { Vec.[u8].new() }
+    var merged_inv = copy_borrow_inv(ck.borrow_invalidated)
     var first_normal_arm = true
     var res_ty = if hint != types.TY_ERROR { hint } else { types.TY_NEVER }
     var have_res = false
@@ -7544,8 +8101,8 @@ fn check_match_expr(
         let guard = pool.b[usize.from(arm)]
         let body = pool.c[usize.from(arm)]
 
-        restore_move_state(inout ck, base_moved, base_lin)
-        restore_inv_state(inout ck, base_inv)
+        restore_move_state(inout ck, base_moved, base_lin, had_lin)
+        restore_borrow_inv_prefix(inout ck, base_inv, outer_limit)
         push_scope(inout ck)
 
         let empty_ref = PatBindList.{
@@ -7572,14 +8129,16 @@ fn check_match_expr(
         )
         var guard_diverged = false
         if guard != ast.INVALID_NODE {
+            let guard_had_lin = Vec.len(ck.fn_linear_locals) > 0usize
             let guard_pre_moved = copy_vec_u8(ck.local_moved)
-            let guard_pre_lin = copy_vec_u8(ck.local_linear_consumed)
+            let guard_pre_lin = if guard_had_lin { copy_vec_u8(ck.local_linear_consumed) } else { Vec.[u8].new() }
             let gt = check_expr(inout ck, pool, prog, guard, types.TY_BOOL, inout strings, inout diags)
             check_assignable(ck, types.TY_BOOL, gt, ast.span_of(pool, guard), "match guard", strings, inout diags)
             let gm_n = Vec.len(guard_pre_moved)
             for gli in 0usize..gm_n {
-                if ((ck.local_moved[gli] != 0u8) and (guard_pre_moved[gli] == 0u8)) or
-                    ((ck.local_linear_consumed[gli] != 0u8) and (guard_pre_lin[gli] == 0u8)) {
+                let moved_in_guard = (ck.local_moved[gli] != 0u8) and (guard_pre_moved[gli] == 0u8)
+                let lin_in_guard = guard_had_lin and (ck.local_linear_consumed[gli] != 0u8) and (guard_pre_lin[gli] == 0u8)
+                if moved_in_guard or lin_in_guard {
                     diag.error(inout diags, "E_SEMA_MOVE_IN_GUARD", ast.span_of(pool, guard), "cannot move or consume an affine or linear value inside a match guard")
                     break
                 }
@@ -7614,22 +8173,23 @@ fn check_match_expr(
         if !arm_diverged {
             let bn = Vec.len(base_moved)
             if first_normal_arm {
-                for li in 0usize..bn {
-                    merged_moved[li] = ck.local_moved[li]
-                    merged_lin[li] = ck.local_linear_consumed[li]
-                    merged_inv[li] = ck.local_borrow_invalidated[li]
+                for idx in 0usize..bn {
+                    merged_moved[idx] = ck.local_moved[idx]
+                    if had_lin { merged_lin[idx] = ck.local_linear_consumed[idx] }
                 }
+                Vec.clear(inout merged_inv)
+                merge_borrow_inv_into(inout merged_inv, ck.borrow_invalidated, outer_limit)
                 first_normal_arm = false
             } else {
-                for li in 0usize..bn {
-                    if ck.local_moved[li] != 0u8 { merged_moved[li] = 1u8 }
-                    if ck.local_borrow_invalidated[li] != 0u8 { merged_inv[li] = 1u8 }
-                    if ck.local_linear_consumed[li] != merged_lin[li] {
-                        if types.is_linear(ck.out[0usize].types, ck.out[0usize].locals[li].ty) {
-                            diag.error(inout diags, "E_SEMA_LINEAR_BRANCH_MISMATCH", sp, "match arms disagree on consuming a linear binding")
-                        }
+                for idx in 0usize..bn {
+                    if ck.local_moved[idx] != 0u8 { merged_moved[idx] = 1u8 }
+                }
+                merge_borrow_inv_into(inout merged_inv, ck.borrow_invalidated, outer_limit)
+                if had_lin {
+                    check_linear_branch_agreement(ck, merged_lin, ck.local_linear_consumed, outer_limit, sp, "match arms disagree on consuming a linear binding", inout diags)
+                    for idx in 0usize..bn {
+                        if ck.local_linear_consumed[idx] == 0u8 { merged_lin[idx] = 0u8 }
                     }
-                    if ck.local_linear_consumed[li] == 0u8 { merged_lin[li] = 0u8 }
                 }
             }
         }
@@ -7637,14 +8197,14 @@ fn check_match_expr(
 
     if !first_normal_arm {
         let bn = Vec.len(base_moved)
-        for li in 0usize..bn {
-            ck.local_moved[li] = merged_moved[li]
-            ck.local_linear_consumed[li] = merged_lin[li]
-            ck.local_borrow_invalidated[li] = merged_inv[li]
+        for idx in 0usize..bn {
+            ck.local_moved[idx] = merged_moved[idx]
+            if had_lin { ck.local_linear_consumed[idx] = merged_lin[idx] }
         }
+        restore_borrow_inv_prefix(inout ck, merged_inv, outer_limit)
     } else {
-        restore_move_state(inout ck, base_moved, base_lin)
-        restore_inv_state(inout ck, base_inv)
+        restore_move_state(inout ck, base_moved, base_lin, had_lin)
+        restore_borrow_inv_prefix(inout ck, base_inv, outer_limit)
     }
 
     // Check exhaustiveness via Maranget pattern matrix (guarded arms are excluded).
@@ -7752,16 +8312,18 @@ fn check_expr(
         let ct = check_expr(inout ck, pool, prog, cond, types.TY_BOOL, inout strings, inout diags)
         check_assignable(ck, types.TY_BOOL, ct, ast.span_of(pool, cond), "'if' condition", strings, inout diags)
 
+        let outer_limit = u32.trunc(Vec.len(ck.out[0usize].locals))
+        let had_lin = Vec.len(ck.fn_linear_locals) > 0usize
         let saved_moved = copy_vec_u8(ck.local_moved)
-        let saved_lin = copy_vec_u8(ck.local_linear_consumed)
-        let saved_inv = copy_vec_u8(ck.local_borrow_invalidated)
+        let saved_lin = if had_lin { copy_vec_u8(ck.local_linear_consumed) } else { Vec.[u8].new() }
+        let saved_inv = copy_borrow_inv(ck.borrow_invalidated)
         let then_ty = check_block(inout ck, pool, prog, then_blk, hint, inout strings, inout diags)
         let then_moved = copy_vec_u8(ck.local_moved)
-        let then_lin = copy_vec_u8(ck.local_linear_consumed)
-        let then_inv = copy_vec_u8(ck.local_borrow_invalidated)
+        let then_lin = if had_lin { copy_vec_u8(ck.local_linear_consumed) } else { Vec.[u8].new() }
+        let then_inv = copy_borrow_inv(ck.borrow_invalidated)
 
-        restore_move_state(inout ck, saved_moved, saved_lin)
-        restore_inv_state(inout ck, saved_inv)
+        restore_move_state(inout ck, saved_moved, saved_lin, had_lin)
+        restore_borrow_inv_prefix(inout ck, saved_inv, outer_limit)
 
         if else_br == ast.INVALID_NODE {
             if (then_ty != types.TY_UNIT) and (then_ty != types.TY_NEVER) and (then_ty != types.TY_ERROR) {
@@ -7769,12 +8331,12 @@ fn check_expr(
             }
             let bn = Vec.len(saved_moved)
             if then_ty != types.TY_NEVER {
-                for li in 0usize..bn {
-                    if then_moved[li] != 0u8 { ck.local_moved[li] = 1u8 }
-                    if then_inv[li] != 0u8 { ck.local_borrow_invalidated[li] = 1u8 }
-                    if (then_lin[li] != saved_lin[li]) and types.is_linear(ck.out[0usize].types, ck.out[0usize].locals[li].ty) {
-                        diag.error(inout diags, "E_SEMA_LINEAR_BRANCH_MISMATCH", sp, "'if' branch consumes a linear binding without an 'else' branch")
-                    }
+                for idx in 0usize..bn {
+                    if then_moved[idx] != 0u8 { ck.local_moved[idx] = 1u8 }
+                }
+                merge_borrow_inv_into(inout ck.borrow_invalidated, then_inv, outer_limit)
+                if had_lin {
+                    check_linear_branch_agreement(ck, saved_lin, then_lin, outer_limit, sp, "'if' branch consumes a linear binding without an 'else' branch", inout diags)
                 }
             }
             set_node_ty(inout ck, expr, types.TY_UNIT)
@@ -7786,20 +8348,25 @@ fn check_expr(
 
         let bn = Vec.len(saved_moved)
         if (then_ty != types.TY_NEVER) and (else_ty != types.TY_NEVER) {
-            for li in 0usize..bn {
-                if then_moved[li] != 0u8 { ck.local_moved[li] = 1u8 }
-                if then_inv[li] != 0u8 { ck.local_borrow_invalidated[li] = 1u8 }
-                if (then_lin[li] != ck.local_linear_consumed[li]) and types.is_linear(ck.out[0usize].types, ck.out[0usize].locals[li].ty) {
-                    diag.error(inout diags, "E_SEMA_LINEAR_BRANCH_MISMATCH", sp, "'if' and 'else' branches disagree on consuming a linear binding")
+            for idx in 0usize..bn {
+                if then_moved[idx] != 0u8 { ck.local_moved[idx] = 1u8 }
+            }
+            prune_borrow_inv_above(inout ck, outer_limit)
+            merge_borrow_inv_into(inout ck.borrow_invalidated, then_inv, outer_limit)
+            if had_lin {
+                check_linear_branch_agreement(ck, then_lin, ck.local_linear_consumed, outer_limit, sp, "'if' and 'else' branches disagree on consuming a linear binding", inout diags)
+                for idx in 0usize..bn {
+                    if then_lin[idx] == 0u8 { ck.local_linear_consumed[idx] = 0u8 }
                 }
-                if then_lin[li] == 0u8 { ck.local_linear_consumed[li] = 0u8 }
             }
         } else if (then_ty != types.TY_NEVER) and (else_ty == types.TY_NEVER) {
-            for li in 0usize..bn {
-                ck.local_moved[li] = then_moved[li]
-                ck.local_linear_consumed[li] = then_lin[li]
-                ck.local_borrow_invalidated[li] = then_inv[li]
+            for idx in 0usize..bn {
+                ck.local_moved[idx] = then_moved[idx]
+                if had_lin { ck.local_linear_consumed[idx] = then_lin[idx] }
             }
+            restore_borrow_inv_prefix(inout ck, then_inv, outer_limit)
+        } else {
+            prune_borrow_inv_above(inout ck, outer_limit)
         }
 
         var res = types.TY_UNIT
@@ -7827,7 +8394,7 @@ fn check_expr(
     if nk == ast.NODE_LOOP_EXPR {
         let label = pool.names[usize.from(expr)]
         let body = pool.a[usize.from(expr)]
-        let outer_limit = Vec.len(ck.out[0usize].locals)
+        let outer_limit = u32.trunc(Vec.len(ck.out[0usize].locals))
         let before_moved = copy_vec_u8(ck.local_moved)
         let loop_depth = current_scope_depth(ck)
         Vec.push(inout ck.loops, LoopFrame.{ label: label, break_ty: hint, has_break_val: false, saw_break: false, saw_continue: false, scope_depth: loop_depth })
@@ -7838,12 +8405,23 @@ fn check_expr(
         let bty = ck.loops[frame_idx].break_ty
         let saw_cont = ck.loops[frame_idx].saw_continue
         let _ = Vec.pop(inout ck.loops)
+        prune_borrow_inv_above(inout ck, outer_limit)
         if (body_ty != types.TY_NEVER) or saw_cont {
-            for li in 1usize..outer_limit {
-                if (before_moved[li] == 0u8) and (ck.local_moved[li] != 0u8) {
-                    let lname = intern.get(strings, ck.out[0usize].locals[li].name)
+            let bn = Vec.len(before_moved)
+            let cn = Vec.len(ck.local_moved)
+            let lim = if bn < cn { bn } else { cn }
+            for idx in 0usize..lim {
+                let lid = ck.fn_local_base + u32.trunc(idx)
+                let before_m = before_moved[idx] != 0u8
+                let after_m = ck.local_moved[idx] != 0u8
+                if (!before_m) and after_m {
+                    let lname = intern.get(strings, ck.out[0usize].locals[usize.from(lid)].name)
                     let msg = String.fmt("use of moved value '{}' across loop iterations", lname)
                     diag.error(inout diags, "E_SEMA_USE_AFTER_MOVE", sp, String.as_str(msg))
+                } else if before_m and (!after_m) and is_owned_linear_local(ck, lid) {
+                    let lname = intern.get(strings, ck.out[0usize].locals[usize.from(lid)].name)
+                    let msg = String.fmt("linear binding '{}' is re-initialized inside loop without being consumed before next iteration", lname)
+                    diag.error(inout diags, "E_SEMA_LINEAR_UNCONSUMED", sp, String.as_str(msg))
                 }
             }
         }
@@ -8131,6 +8709,7 @@ fn check_expr(
             }
         }
         consume_value_if_affine(inout ck, pool, val, strings, inout diags)
+        check_exit_defers(ck, ck.fn_scope_floor, true, strings, inout diags)
         set_node_ty(inout ck, expr, types.TY_NEVER)
         return types.TY_NEVER
     }
@@ -8170,6 +8749,9 @@ fn check_expr(
         } else if !error_type_allowed(ck.out[0usize].types, err_ty, ck.cur_fail_types) {
             diag.error(inout diags, "E_SEMA_UNHANDLED_ERROR", sp, "propagated error type is not declared in 'fails' clause")
         }
+        if err_ty != types.TY_ERROR {
+            check_exit_defers(ck, ck.fn_scope_floor, true, strings, inout diags)
+        }
         set_node(inout ck, expr, it, TGT_NONE, err_ty)
         return it
     }
@@ -8187,8 +8769,9 @@ fn check_expr(
         if err_ty == types.TY_ERROR {
             diag.error(inout diags, "E_SEMA_CATCH_NON_FALLIBLE", sp, "'catch' requires a fallible left expression")
         }
+        let had_lin = Vec.len(ck.fn_linear_locals) > 0usize
         let saved_moved = copy_vec_u8(ck.local_moved)
-        let saved_lin = copy_vec_u8(ck.local_linear_consumed)
+        let saved_lin = if had_lin { copy_vec_u8(ck.local_linear_consumed) } else { Vec.[u8].new() }
         push_scope(inout ck)
         var err_lid: u32 = 0u32
         var trace_lid: u32 = 0u32
@@ -8204,7 +8787,7 @@ fn check_expr(
         }
         pop_scope(inout ck, ht != types.TY_NEVER, strings, inout diags)
         if ht == types.TY_NEVER {
-            restore_move_state(inout ck, saved_moved, saved_lin)
+            restore_move_state(inout ck, saved_moved, saved_lin, had_lin)
         }
         let cidx = u32.trunc(Vec.len(ck.out[0usize].catches))
         Vec.push(
@@ -9062,6 +9645,8 @@ fn check_lambda_expr(
     var params = Vec.[FnParamInfo].new()
     var param_idx: usize = 0usize
 
+    let prev_scope_floor = ck.fn_scope_floor
+    ck.fn_scope_floor = current_scope_depth(ck)
     push_scope(inout ck)
     for i in 0u32..lc {
         let item = list_item(pool, ls, i)
@@ -9177,6 +9762,7 @@ fn check_lambda_expr(
     ck.infer_lambda_fails = prev_infer_fails
     ck.inferred_lambda_fails = move prev_inferred
     pop_scope(inout ck, body_ty != types.TY_NEVER, strings, inout diags)
+    ck.fn_scope_floor = prev_scope_floor
 
     var ckind = if (lf & ast.FLAG_PAR) != 0u32 {
         if has_hint_fn and (ck.out[0usize].types.fn_types[hint_fn_p].kind == types.CLOSURE_PAR_FN_ONCE) {
@@ -9301,7 +9887,7 @@ fn check_call_fn_args_impl(
                 }
                 Vec.push(inout mut_roots, lid)
                 Vec.push(inout direct_mut_lids, lid)
-                var cur_orig = ck.local_origin_root[usize.from(lid)]
+                var cur_orig = local_origin_root_of(ck, lid)
                 var prev_orig = lid
                 var orig_hops: u32 = 0u32
                 loop {
@@ -9312,16 +9898,13 @@ fn check_call_fn_args_impl(
                     }
                     Vec.push(inout mut_roots, cur_orig)
                     prev_orig = cur_orig
-                    if usize.from(cur_orig) < Vec.len(ck.local_origin_root) {
-                        cur_orig = ck.local_origin_root[usize.from(cur_orig)]
-                    } else {
-                        break
-                    }
+                    cur_orig = local_origin_root_of(ck, cur_orig)
                     orig_hops = orig_hops + 1u32
                 }
-                if callee_needs_scratch and (ck.local_scratch_region[usize.from(lid)] != 0u32) and
-                    (ck.active_scratch_region != 0u32) and (ck.local_scratch_region[usize.from(lid)] != ck.active_scratch_region) and
-                    (contains_temp_arena_rec(ck.out[0usize].types, p_ty, 0u32) or contains_temp_arena_rec(ck.out[0usize].types, at, 0u32)) {
+                let lid_sreg = local_scratch_region_of(ck, lid)
+                if callee_needs_scratch and (lid_sreg != 0u32) and
+                    (ck.active_scratch_region != 0u32) and (lid_sreg != ck.active_scratch_region) and
+                    (contains_temp_arena(ck.out[0usize].types, p_ty) or contains_temp_arena(ck.out[0usize].types, at)) {
                     diag.error(inout diags, "E_SEMA_SCRATCH_REGION", ast.span_of(pool, arg_node), "cannot pass outer-region scratch value as 'inout' inside inner 'with Scratch'")
                 }
                 if first_view_origin == 0u32 { first_view_origin = lid }
@@ -9351,7 +9934,7 @@ fn check_call_fn_args_impl(
                     diag.error(inout diags, "E_SEMA_ALIAS_CONFLICT", ast.span_of(pool, arg_node), String.as_str(msg))
                 }
                 Vec.push(inout read_roots, rlid)
-                var cur_orig = ck.local_origin_root[usize.from(rlid)]
+                var cur_orig = local_origin_root_of(ck, rlid)
                 var prev_orig = rlid
                 var orig_hops: u32 = 0u32
                 loop {
@@ -9362,22 +9945,18 @@ fn check_call_fn_args_impl(
                     }
                     Vec.push(inout read_roots, cur_orig)
                     prev_orig = cur_orig
-                    if usize.from(cur_orig) < Vec.len(ck.local_origin_root) {
-                        cur_orig = ck.local_origin_root[usize.from(cur_orig)]
-                    } else {
-                        break
-                    }
+                    cur_orig = local_origin_root_of(ck, cur_orig)
                     orig_hops = orig_hops + 1u32
                 }
-                if ret_is_view and (first_view_origin == 0u32) and ((p_mode == types.PARAM_IN_BORROW) or types.is_view(ck.out[0usize].types, at)) {
+                if ret_is_view and (first_view_origin == 0u32) and ((p_mode == types.PARAM_IN_BORROW) or types.is_view_cached(inout ck.out[0usize].types, at)) {
                     first_view_origin = rlid
                 }
-            } else if ret_is_view and (p_mode == types.PARAM_IN_BORROW) and types.needs_drop(ck.out[0usize].types, at) {
+            } else if ret_is_view and (p_mode == types.PARAM_IN_BORROW) and types.needs_drop_cached(inout ck.out[0usize].types, at) {
                 any_temp_origin = true
                 diag.error(inout diags, "E_SEMA_TEMP_TABLE_SLICE", ast.span_of(pool, arg_node), "cannot borrow a returned 'view' from a temporary owning value")
             }
 
-            if (p_mode == types.PARAM_MOVE) or ((p_mode == types.PARAM_IN) and (!types.is_param_passed_by_ptr(ck.out[0usize].types, p_ty, p_mode))) {
+            if (p_mode == types.PARAM_MOVE) or ((p_mode == types.PARAM_IN) and (!types.is_param_passed_by_ptr_cached(inout ck.out[0usize].types, p_ty, p_mode))) {
                 consume_value_if_affine(inout ck, pool, arg_expr, strings, inout diags)
             }
         }
@@ -9410,7 +9989,7 @@ fn check_call_fn_args_impl(
         ck.node_origin_root[usize.from(call_expr)] = first_view_origin
         if any_temp_origin { ck.node_origin_is_temp[usize.from(call_expr)] = 1u8 }
     }
-    if contains_temp_arena_rec(ck.out[0usize].types, ret_ty, 0u32) {
+    if contains_temp_arena(ck.out[0usize].types, ret_ty) {
         ck.node_scratch_region[usize.from(call_expr)] = ck.active_scratch_region
     }
     ret_ty
@@ -11523,42 +12102,32 @@ fn check_cap_method_call(
     types.TY_ERROR
 }
 
-fn roots_alias(in ck: Checker, a: u32, b: u32) -> bool needs Alloc {
+fn roots_alias(in ck: Checker, a: u32, b: u32) -> bool {
     if (a == 0u32) or (b == 0u32) {
         return false
     }
     if a == b {
         return true
     }
-    var a_chain = Vec.[u32].new()
+    var a_chain = sema_small_set_new()
     var cur = a
     var hops: u32 = 0u32
     loop {
         if (cur == 0u32) or (hops >= 64u32) { break }
-        if vec_contains_u32(a_chain, cur) { break }
-        Vec.push(inout a_chain, cur)
-        if usize.from(cur) < Vec.len(ck.local_origin_root) {
-            cur = ck.local_origin_root[usize.from(cur)]
-        } else {
-            break
-        }
+        if !sema_small_set_insert(inout a_chain, cur) { break }
+        cur = local_origin_root_of(ck, cur)
         hops = hops + 1u32
     }
-    var b_seen = Vec.[u32].new()
+    var b_seen = sema_small_set_new()
     cur = b
     hops = 0u32
     loop {
         if (cur == 0u32) or (hops >= 64u32) { break }
-        if vec_contains_u32(a_chain, cur) {
+        if sema_small_set_contains(a_chain, cur) {
             return true
         }
-        if vec_contains_u32(b_seen, cur) { break }
-        Vec.push(inout b_seen, cur)
-        if usize.from(cur) < Vec.len(ck.local_origin_root) {
-            cur = ck.local_origin_root[usize.from(cur)]
-        } else {
-            break
-        }
+        if !sema_small_set_insert(inout b_seen, cur) { break }
+        cur = local_origin_root_of(ck, cur)
         hops = hops + 1u32
     }
     false
@@ -11962,7 +12531,7 @@ fn check_vec_builtin(
         let st = check_expr(inout ck, pool, prog, se, expected_s, inout strings, inout diags)
         check_assignable(ck, expected_s, st, ast.span_of(pool, se), "'Vec.extend_from_slice' slice", strings, inout diags)
         let slid = root_local_of_expr(ck, pool, se)
-        if (vlid > 0u32) and (slid > 0u32) and ((vlid == slid) or (vlid == ck.local_origin_root[usize.from(slid)])) {
+        if (vlid > 0u32) and (slid > 0u32) and ((vlid == slid) or (vlid == local_origin_root_of(ck, slid))) {
             diag.error(inout diags, "E_SEMA_ALIAS_CONFLICT", sp, "cannot extend a Vec from a slice borrowing the same Vec")
         }
         invalidate_borrows_of(inout ck, vlid, true)
@@ -12020,7 +12589,7 @@ fn check_string_builtin(
         let p1 = check_expr(inout ck, pool, prog, p_expr, types.TY_STR, inout strings, inout diags)
         check_assignable(ck, types.TY_STR, p1, ast.span_of(pool, p_expr), "'String.push_str' part", strings, inout diags)
         let plid = root_local_of_expr(ck, pool, p_expr)
-        if (slid > 0u32) and (plid > 0u32) and ((slid == plid) or (slid == ck.local_origin_root[usize.from(plid)])) {
+        if (slid > 0u32) and (plid > 0u32) and ((slid == plid) or (slid == local_origin_root_of(ck, plid))) {
             diag.error(inout diags, "E_SEMA_ALIAS_CONFLICT", sp, "cannot push a String slice into the same String")
         }
         invalidate_borrows_of(inout ck, slid, true)
@@ -12121,8 +12690,9 @@ fn check_temp_vec_builtin(
             diag.error(inout diags, "E_SEMA_INOUT_REQUIRED", ast.span_of(pool, a0), "'TempVec.push' requires 'inout'")
         }
         let lid = check_mutable_place(ck, pool, v_expr, strings, inout diags)
-        if (lid > 0u32) and (ck.local_scratch_region[usize.from(lid)] != 0u32) and
-            (ck.active_scratch_region != 0u32) and (ck.local_scratch_region[usize.from(lid)] != ck.active_scratch_region) {
+        let lid_sreg = local_scratch_region_of(ck, lid)
+        if (lid > 0u32) and (lid_sreg != 0u32) and
+            (ck.active_scratch_region != 0u32) and (lid_sreg != ck.active_scratch_region) {
             diag.error(inout diags, "E_SEMA_SCRATCH_REGION", sp, "cannot push to outer-region 'TempVec' inside inner 'with Scratch'")
         }
         let ve = pool.a[usize.from(list_item(pool, arg_start, 1u32))]
@@ -12178,8 +12748,9 @@ fn check_temp_str_builtin(
         }
         let _ = check_expr(inout ck, pool, prog, pool.a[usize.from(a0)], types.TY_TEMP_STR, inout strings, inout diags)
         let lid = check_mutable_place(ck, pool, pool.a[usize.from(a0)], strings, inout diags)
-        if (lid > 0u32) and (ck.local_scratch_region[usize.from(lid)] != 0u32) and
-            (ck.active_scratch_region != 0u32) and (ck.local_scratch_region[usize.from(lid)] != ck.active_scratch_region) {
+        let lid_sreg = local_scratch_region_of(ck, lid)
+        if (lid > 0u32) and (lid_sreg != 0u32) and
+            (ck.active_scratch_region != 0u32) and (lid_sreg != ck.active_scratch_region) {
             diag.error(inout diags, "E_SEMA_SCRATCH_REGION", sp, "cannot mutate outer-region 'TempStr' inside inner 'with Scratch'")
         }
         let _ = check_expr(inout ck, pool, prog, pool.a[usize.from(list_item(pool, arg_start, 1u32))], types.TY_STR, inout strings, inout diags)
@@ -13214,6 +13785,7 @@ fn check_fn_body(
     if (!ck.out[0usize].fns[fi].has_body) or ck.out[0usize].fns[fi].is_overlay_wrapper or ck.out[0usize].fns[fi].is_from_header {
         return
     }
+    reset_fn_local_state(inout ck)
     ck.cur_mod = ck.out[0usize].fns[fi].module_id
     ck.cur_fn_idx = fn_idx
     ck.cur_return_type = ck.out[0usize].fns[fi].return_type
@@ -13221,16 +13793,10 @@ fn check_fn_body(
     ck.cur_error_type = ck.out[0usize].fns[fi].error_type
     ck.in_kernel = ck.out[0usize].fns[fi].is_kernel
     ck.active_caps = copy_vec_u32(ck.out[0usize].fns[fi].needs_caps)
-    ck.defer_depth = 0u32
     ck.for_place_write_ident = false
     ck.active_scratch_region = if has_cap(ck, CAP_SCRATCH) { 1u32 } else { 0u32 }
     ck.next_scratch_region = 2u32
     Vec.clear(inout ck.loops)
-    Vec.clear(inout ck.defer_moved_scopes)
-    Vec.clear(inout ck.defer_moved_locals)
-    Vec.clear(inout ck.defer_moved_spans)
-    Vec.clear(inout ck.defer_lin_scopes)
-    Vec.clear(inout ck.defer_lin_locals)
     Vec.clear(inout ck.poly_fails_param_lids)
 
     push_scope(inout ck)
@@ -13256,8 +13822,9 @@ fn check_fn_body(
             true,
             pmode == types.PARAM_IN_BORROW,
         )
-        if (ck.active_scratch_region != 0u32) and contains_temp_arena_rec(ck.out[0usize].types, pty, 0u32) {
-            ck.local_scratch_region[usize.from(lid)] = ck.active_scratch_region
+        if (ck.active_scratch_region != 0u32) and contains_temp_arena(ck.out[0usize].types, pty) {
+            let active_sreg = ck.active_scratch_region
+            set_local_scratch_region(inout ck, lid, active_sreg)
         }
         ck.out[0usize].fns[fi].params[p_idx].local_id = lid
         set_node(inout ck, item, pty, TGT_LOCAL, lid)
@@ -13292,6 +13859,7 @@ fn check_test_body(
     inout strings: intern.StringInterner,
     inout diags: diag.DiagBag,
 ) needs Alloc {
+    reset_fn_local_state(inout ck)
     ck.cur_mod = ck.out[0usize].tests[test_idx].module_id
     ck.cur_fn_idx = INVALID_INDEX
     ck.cur_return_type = types.TY_UNIT
@@ -13305,16 +13873,10 @@ fn check_test_body(
     add_active_cap(inout ck, CAP_BLOCKING)
     add_active_cap(inout ck, CAP_CLOCK)
     add_active_cap(inout ck, CAP_RNG)
-    ck.defer_depth = 0u32
     ck.for_place_write_ident = false
     ck.active_scratch_region = 0u32
     ck.next_scratch_region = 1u32
     Vec.clear(inout ck.loops)
-    Vec.clear(inout ck.defer_moved_scopes)
-    Vec.clear(inout ck.defer_moved_locals)
-    Vec.clear(inout ck.defer_moved_spans)
-    Vec.clear(inout ck.defer_lin_scopes)
-    Vec.clear(inout ck.defer_lin_locals)
     Vec.clear(inout ck.poly_fails_param_lids)
 
     let decl = ck.out[0usize].tests[test_idx].decl_node
@@ -16877,6 +17439,7 @@ pub fn check_program(
 
     // Evaluate all constants and top-level static_assert declarations.
     for ci in 0usize..Vec.len(ck.out[0usize].consts) {
+        reset_fn_local_state(inout ck)
         let _ = eval_const_decl(inout ck, pool, prog, u32.trunc(ci), inout strings, inout diags)
     }
     for mi in 0usize..mod_count {
@@ -16887,6 +17450,7 @@ pub fn check_program(
         for i in 0u32..c {
             let decl = list_item(pool, s, i)
             if (decl != ast.INVALID_NODE) and (pool.kinds[usize.from(decl)] == ast.NODE_STATIC_ASSERT_DECL) {
+                reset_fn_local_state(inout ck)
                 check_static_assert(inout ck, pool, prog, pool.a[usize.from(decl)], ast.span_of(pool, decl), inout strings, inout diags)
             }
         }
@@ -16953,6 +17517,7 @@ pub fn check_program(
         gi = gi + 1usize
     }
 
+    types.populate_property_cache(inout ck.out[0usize].types)
     ck.out[0usize].node_fallible_err = copy_vec_u32(ck.node_fallible_err)
     ck.out[0usize].node_is_tailcall = copy_vec_u8(ck.node_is_tailcall)
     match Vec.pop(inout ck.out) {
