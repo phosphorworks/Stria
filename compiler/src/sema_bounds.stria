@@ -1,0 +1,1195 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// Type patterns, unification, concrete matching, and trait bound checks.
+
+module sema_bounds
+
+import ast
+import diag
+import intern
+import modules
+import sema_model
+import sema_ownership
+import source
+import types
+
+pub fn resolve_trait_by_path(
+    in ck: sema_model.Checker,
+    in prog: modules.Program,
+    mod_id: u32,
+    path: Str,
+    sp: source.Span,
+    report_errors: bool,
+    inout strings: intern.StringInterner,
+    inout diags: diag.DiagBag,
+) -> u32 needs Alloc {
+    if usize.from(mod_id) >= Vec.len(ck.envs) {
+        return sema_model.INVALID_INDEX
+    }
+    match sema_model.find_dot_pos(path) {
+        .None => {
+            let sym = intern.intern(inout strings, path)
+            match sema_model.find_trait_in_env(ck.envs[usize.from(mod_id)], sym) {
+                .Some(idx) => ck.envs[usize.from(mod_id)].trait_ids[idx],
+                .None => sema_model.INVALID_INDEX,
+            }
+        }
+        .Some(dot) => {
+            let alias_str = Slice.sub(path, 0usize, dot)
+            let tname_str = Slice.sub(path, dot + 1usize, Slice.len(path))
+            match sema_model.find_dot_pos(tname_str) {
+                .Some(_) => { return sema_model.INVALID_INDEX }
+                .None => {}
+            }
+            let alias_sym = intern.intern(inout strings, alias_str)
+            match sema_model.find_import_target(prog, mod_id, alias_sym) {
+                .Some(tmod) => {
+                    let tsym = intern.intern(inout strings, tname_str)
+                    match sema_model.find_trait_in_env(ck.envs[usize.from(tmod)], tsym) {
+                        .Some(idx) => {
+                            let is_pub = ck.envs[usize.from(tmod)].trait_is_pub[idx] != 0u8
+                            if report_errors and (tmod != mod_id) and (!is_pub) {
+                                let msg = String.fmt("trait '{}' is private", tname_str)
+                                diag.error(inout diags, "E_SEMA_PRIVATE_ITEM", sp, String.as_str(msg))
+                            }
+                            ck.envs[usize.from(tmod)].trait_ids[idx]
+                        }
+                        .None => sema_model.INVALID_INDEX,
+                    }
+                }
+                .None => sema_model.INVALID_INDEX,
+            }
+        }
+    }
+}
+
+pub fn pat_add(inout ck: sema_model.Checker, node: sema_model.PatNode) -> u32 needs Alloc {
+    let id = u32.trunc(Vec.len(ck.pat_nodes))
+    Vec.push(inout ck.pat_nodes, node)
+    id
+}
+
+fn pat_make_invalid(inout ck: sema_model.Checker) -> u32 needs Alloc {
+    0u32
+}
+
+pub fn pat_make_concrete(inout ck: sema_model.Checker, tid: u32) -> u32 needs Alloc {
+    pat_add(
+        inout ck,
+        sema_model.PatNode.{
+            kind: sema_model.PAT_CONCRETE,
+            ctor_kind: 0u8,
+            flag_bit: false,
+            closure_kind: 0u8,
+            concrete_type: tid,
+            param_idx: 0u32,
+            decl_node: ast.INVALID_NODE,
+            const_val: 0u64,
+            args_start: 0u32,
+            args_count: 0u32,
+            modes_start: 0u32,
+            modes_count: 0u32,
+            caps_start: 0u32,
+            caps_count: 0u32,
+        },
+    )
+}
+
+pub fn pat_make_var(inout ck: sema_model.Checker, is_const: bool, idx: u32) -> u32 needs Alloc {
+    pat_add(
+        inout ck,
+        sema_model.PatNode.{
+            kind: if is_const { sema_model.PAT_CONST_VAR } else { sema_model.PAT_PARAM_VAR },
+            ctor_kind: 0u8,
+            flag_bit: false,
+            closure_kind: 0u8,
+            concrete_type: types.TY_ERROR,
+            param_idx: idx,
+            decl_node: ast.INVALID_NODE,
+            const_val: 0u64,
+            args_start: 0u32,
+            args_count: 0u32,
+            modes_start: 0u32,
+            modes_count: 0u32,
+            caps_start: 0u32,
+            caps_count: 0u32,
+        },
+    )
+}
+
+pub fn pat_make_const_val(inout ck: sema_model.Checker, v: u64) -> u32 needs Alloc {
+    pat_add(
+        inout ck,
+        sema_model.PatNode.{
+            kind: sema_model.PAT_CONST_VAL,
+            ctor_kind: 0u8,
+            flag_bit: false,
+            closure_kind: 0u8,
+            concrete_type: types.TY_ERROR,
+            param_idx: 0u32,
+            decl_node: ast.INVALID_NODE,
+            const_val: v,
+            args_start: 0u32,
+            args_count: 0u32,
+            modes_start: 0u32,
+            modes_count: 0u32,
+            caps_start: 0u32,
+            caps_count: 0u32,
+        },
+    )
+}
+
+pub fn pat_make_app(
+    inout ck: sema_model.Checker,
+    ctor_kind: u8,
+    decl_node: u32,
+    flag_bit: bool,
+    args: view [u32],
+) -> u32 needs Alloc {
+    let a_start = u32.trunc(Vec.len(ck.pat_args))
+    let a_count = u32.trunc(Slice.len(args))
+    Vec.extend_from_slice(inout ck.pat_args, args)
+    pat_add(
+        inout ck,
+        sema_model.PatNode.{
+            kind: sema_model.PAT_GENERIC_APP,
+            ctor_kind: ctor_kind,
+            flag_bit: flag_bit,
+            closure_kind: 0u8,
+            concrete_type: types.TY_ERROR,
+            param_idx: 0u32,
+            decl_node: decl_node,
+            const_val: 0u64,
+            args_start: a_start,
+            args_count: a_count,
+            modes_start: 0u32,
+            modes_count: 0u32,
+            caps_start: 0u32,
+            caps_count: 0u32,
+        },
+    )
+}
+
+pub fn pat_from_type(inout ck: sema_model.Checker, tid: u32, depth: u32) -> u32 needs Alloc {
+    if (tid == types.TY_ERROR) or (depth >= 64u32) {
+        return 0u32
+    }
+    let tk = types.kind_of(ck.out[0usize].types, tid)
+    let p = usize.from(types.payload_of(ck.out[0usize].types, tid))
+    if tk == types.TK_STRUCT {
+        if ck.out[0usize].types.structs[p].is_generic_inst and (ck.out[0usize].types.structs[p].decl_node != ast.INVALID_NODE) {
+            let decl = ck.out[0usize].types.structs[p].decl_node
+            let gn = Vec.len(ck.out[0usize].types.structs[p].generic_args)
+            var args = Vec.[u32].with_capacity(gn)
+            for i in 0usize..gn {
+                let ga = ck.out[0usize].types.structs[p].generic_args[i]
+                if ga.is_const {
+                    Vec.push(inout args, pat_make_const_val(inout ck, ga.const_val))
+                } else {
+                    Vec.push(inout args, pat_from_type(inout ck, ga.type_val, depth + 1u32))
+                }
+            }
+            return pat_make_app(inout ck, sema_model.CTOR_USER_DECL, decl, false, Vec.as_slice(args))
+        }
+        return pat_make_concrete(inout ck, tid)
+    }
+    if tk == types.TK_ENUM {
+        if ck.out[0usize].types.enums[p].is_generic_inst and (ck.out[0usize].types.enums[p].decl_node != ast.INVALID_NODE) {
+            let decl = ck.out[0usize].types.enums[p].decl_node
+            let gn = Vec.len(ck.out[0usize].types.enums[p].generic_args)
+            var args = Vec.[u32].with_capacity(gn)
+            for i in 0usize..gn {
+                let ga = ck.out[0usize].types.enums[p].generic_args[i]
+                if ga.is_const {
+                    Vec.push(inout args, pat_make_const_val(inout ck, ga.const_val))
+                } else {
+                    Vec.push(inout args, pat_from_type(inout ck, ga.type_val, depth + 1u32))
+                }
+            }
+            return pat_make_app(inout ck, sema_model.CTOR_USER_DECL, decl, false, Vec.as_slice(args))
+        }
+        return pat_make_concrete(inout ck, tid)
+    }
+    if tk == types.TK_DISTINCT {
+        if ck.out[0usize].types.distincts[p].is_generic_inst and (ck.out[0usize].types.distincts[p].decl_node != ast.INVALID_NODE) {
+            let decl = ck.out[0usize].types.distincts[p].decl_node
+            let gn = Vec.len(ck.out[0usize].types.distincts[p].generic_args)
+            var args = Vec.[u32].with_capacity(gn)
+            for i in 0usize..gn {
+                let ga = ck.out[0usize].types.distincts[p].generic_args[i]
+                if ga.is_const {
+                    Vec.push(inout args, pat_make_const_val(inout ck, ga.const_val))
+                } else {
+                    Vec.push(inout args, pat_from_type(inout ck, ga.type_val, depth + 1u32))
+                }
+            }
+            return pat_make_app(inout ck, sema_model.CTOR_USER_DECL, decl, false, Vec.as_slice(args))
+        }
+        return pat_make_concrete(inout ck, tid)
+    }
+    if tk == types.TK_OPTION {
+        let inner = ck.out[0usize].types.options[p]
+        let a0 = pat_from_type(inout ck, inner, depth + 1u32)
+        var args = Vec.[u32].new()
+        Vec.push(inout args, a0)
+        return pat_make_app(inout ck, sema_model.CTOR_OPTION, ast.INVALID_NODE, false, Vec.as_slice(args))
+    }
+    if tk == types.TK_VEC {
+        let elem = ck.out[0usize].types.vecs[p]
+        let a0 = pat_from_type(inout ck, elem, depth + 1u32)
+        var args = Vec.[u32].new()
+        Vec.push(inout args, a0)
+        return pat_make_app(inout ck, sema_model.CTOR_VEC, ast.INVALID_NODE, false, Vec.as_slice(args))
+    }
+    if tk == types.TK_TEMP_VEC {
+        let elem = ck.out[0usize].types.temp_vecs[p]
+        let a0 = pat_from_type(inout ck, elem, depth + 1u32)
+        var args = Vec.[u32].new()
+        Vec.push(inout args, a0)
+        return pat_make_app(inout ck, sema_model.CTOR_TEMP_VEC, ast.INVALID_NODE, false, Vec.as_slice(args))
+    }
+    if tk == types.TK_ATOMIC {
+        let elem = ck.out[0usize].types.atomics[p]
+        let a0 = pat_from_type(inout ck, elem, depth + 1u32)
+        var args = Vec.[u32].new()
+        Vec.push(inout args, a0)
+        return pat_make_app(inout ck, sema_model.CTOR_ATOMIC, ast.INVALID_NODE, false, Vec.as_slice(args))
+    }
+    if tk == types.TK_WEAK_LOCK {
+        let inner = ck.out[0usize].types.weak_locks[p]
+        let a0 = pat_from_type(inout ck, inner, depth + 1u32)
+        var args = Vec.[u32].new()
+        Vec.push(inout args, a0)
+        return pat_make_app(inout ck, sema_model.CTOR_WEAK_LOCK, ast.INVALID_NODE, false, Vec.as_slice(args))
+    }
+    if tk == types.TK_CPTR {
+        let pointee = ck.out[0usize].types.c_ptrs[p].pointee
+        let is_mut = ck.out[0usize].types.c_ptrs[p].is_mut
+        let a0 = pat_from_type(inout ck, pointee, depth + 1u32)
+        var args = Vec.[u32].new()
+        Vec.push(inout args, a0)
+        return pat_make_app(inout ck, sema_model.CTOR_CPTR, ast.INVALID_NODE, is_mut, Vec.as_slice(args))
+    }
+    if tk == types.TK_ID {
+        let ttbl = ck.out[0usize].types.ids[p]
+        let a0 = pat_from_type(inout ck, ttbl, depth + 1u32)
+        var args = Vec.[u32].new()
+        Vec.push(inout args, a0)
+        return pat_make_app(inout ck, sema_model.CTOR_ID, ast.INVALID_NODE, false, Vec.as_slice(args))
+    }
+    if tk == types.TK_SIMD_VEC {
+        let sv = ck.out[0usize].types.simd_vecs[p]
+        let a0 = pat_from_type(inout ck, sv.elem, depth + 1u32)
+        let a1 = pat_make_const_val(inout ck, u64.from(sv.lanes))
+        var args = Vec.[u32].new()
+        Vec.push(inout args, a0)
+        Vec.push(inout args, a1)
+        return pat_make_app(inout ck, sema_model.CTOR_SIMD_VEC, ast.INVALID_NODE, false, Vec.as_slice(args))
+    }
+    if tk == types.TK_ARRAY {
+        let ai = ck.out[0usize].types.arrays[p]
+        let a0 = pat_from_type(inout ck, ai.elem, depth + 1u32)
+        let a1 = pat_make_const_val(inout ck, ai.length)
+        var args = Vec.[u32].new()
+        Vec.push(inout args, a0)
+        Vec.push(inout args, a1)
+        return pat_make_app(inout ck, sema_model.CTOR_ARRAY, ast.INVALID_NODE, false, Vec.as_slice(args))
+    }
+    if tk == types.TK_TUPLE {
+        let en = Vec.len(ck.out[0usize].types.tuples[p].elems)
+        var args = Vec.[u32].with_capacity(en)
+        for i in 0usize..en {
+            let et = ck.out[0usize].types.tuples[p].elems[i]
+            Vec.push(inout args, pat_from_type(inout ck, et, depth + 1u32))
+        }
+        return pat_make_app(inout ck, sema_model.CTOR_TUPLE, ast.INVALID_NODE, false, Vec.as_slice(args))
+    }
+    if tk == types.TK_VIEW_SLICE {
+        let vi = ck.out[0usize].types.view_slices[p]
+        if (!vi.is_mut) and (vi.elem == types.TY_U8) {
+            return pat_make_concrete(inout ck, types.TY_STR)
+        }
+        let a0 = pat_from_type(inout ck, vi.elem, depth + 1u32)
+        var args = Vec.[u32].new()
+        Vec.push(inout args, a0)
+        return pat_make_app(inout ck, sema_model.CTOR_VIEW_SLICE, ast.INVALID_NODE, vi.is_mut, Vec.as_slice(args))
+    }
+    if tk == types.TK_FN_TYPE {
+        let ckind = ck.out[0usize].types.fn_types[p].kind
+        let pn = Vec.len(ck.out[0usize].types.fn_types[p].param_types)
+        var args = Vec.[u32].with_capacity(pn + 2usize)
+        for i in 0usize..pn {
+            let pt = ck.out[0usize].types.fn_types[p].param_types[i]
+            Vec.push(inout args, pat_from_type(inout ck, pt, depth + 1u32))
+        }
+        let rty = ck.out[0usize].types.fn_types[p].ret_type
+        let ety = ck.out[0usize].types.fn_types[p].error_type
+        Vec.push(inout args, pat_from_type(inout ck, rty, depth + 1u32))
+        Vec.push(inout args, if ety == types.TY_ERROR { sema_model.PAT_ID_NONE } else { pat_from_type(inout ck, ety, depth + 1u32) })
+        let a_start = u32.trunc(Vec.len(ck.pat_args))
+        let a_count = u32.trunc(Vec.len(args))
+        Vec.extend_from_slice(inout ck.pat_args, Vec.as_slice(args))
+        let m_start = u32.trunc(Vec.len(ck.pat_modes))
+        let m_count = u32.trunc(Vec.len(ck.out[0usize].types.fn_types[p].param_modes))
+        for i in 0usize..usize.from(m_count) {
+            let pm = ck.out[0usize].types.fn_types[p].param_modes[i]
+            Vec.push(inout ck.pat_modes, pm)
+        }
+        var caps = sema_model.copy_vec_u32(ck.out[0usize].types.fn_types[p].needs_caps)
+        sema_model.sort_dedup_u32(inout caps)
+        let c_start = u32.trunc(Vec.len(ck.pat_caps))
+        let c_count = u32.trunc(Vec.len(caps))
+        Vec.extend_from_slice(inout ck.pat_caps, Vec.as_slice(caps))
+        return pat_add(
+            inout ck,
+            sema_model.PatNode.{
+                kind: sema_model.PAT_GENERIC_APP,
+                ctor_kind: sema_model.CTOR_FN_TYPE,
+                flag_bit: false,
+                closure_kind: ckind,
+                concrete_type: types.TY_ERROR,
+                param_idx: 0u32,
+                decl_node: ast.INVALID_NODE,
+                const_val: 0u64,
+                args_start: a_start,
+                args_count: a_count,
+                modes_start: m_start,
+                modes_count: m_count,
+                caps_start: c_start,
+                caps_count: c_count,
+            },
+        )
+    }
+    if tk == types.TK_ERROR_UNION {
+        let vn = Vec.len(ck.out[0usize].types.error_unions[p].variants)
+        var args = Vec.[u32].with_capacity(vn)
+        for i in 0usize..vn {
+            let vty = ck.out[0usize].types.error_unions[p].variants[i]
+            Vec.push(inout args, pat_from_type(inout ck, vty, depth + 1u32))
+        }
+        return pat_make_app(inout ck, sema_model.CTOR_TUPLE, ast.INVALID_NODE, false, Vec.as_slice(args))
+    }
+    pat_make_concrete(inout ck, tid)
+}
+
+pub fn pat_subst(inout ck: sema_model.Checker, pat_id: u32, arg_pats: view [u32], depth: u32) -> u32 needs Alloc {
+    if (pat_id == sema_model.PAT_ID_INVALID) or (pat_id == sema_model.PAT_ID_NONE) or (depth >= 32u32) {
+        return pat_id
+    }
+    let pn = ck.pat_nodes[usize.from(pat_id)]
+    if ((pn.kind == sema_model.PAT_PARAM_VAR) or (pn.kind == sema_model.PAT_CONST_VAR)) and (usize.from(pn.param_idx) < Slice.len(arg_pats)) {
+        return arg_pats[usize.from(pn.param_idx)]
+    }
+    if pn.kind != sema_model.PAT_GENERIC_APP {
+        return pat_id
+    }
+    var new_args = Vec.[u32].with_capacity(usize.from(pn.args_count))
+    for i in 0u32..pn.args_count {
+        let orig = ck.pat_args[usize.from(pn.args_start + i)]
+        Vec.push(inout new_args, pat_subst(inout ck, orig, arg_pats, depth + 1u32))
+    }
+    if (pn.ctor_kind == sema_model.CTOR_VIEW_SLICE) and (!pn.flag_bit) and (Vec.len(new_args) == 1usize) {
+        let a0 = ck.pat_nodes[usize.from(new_args[0usize])]
+        if (a0.kind == sema_model.PAT_CONCRETE) and (a0.concrete_type == types.TY_U8) {
+            return pat_make_concrete(inout ck, types.TY_STR)
+        }
+    }
+    let a_start = u32.trunc(Vec.len(ck.pat_args))
+    let a_count = u32.trunc(Vec.len(new_args))
+    Vec.extend_from_slice(inout ck.pat_args, Vec.as_slice(new_args))
+    pat_add(
+        inout ck,
+        sema_model.PatNode.{
+            kind: pn.kind,
+            ctor_kind: pn.ctor_kind,
+            flag_bit: pn.flag_bit,
+            closure_kind: pn.closure_kind,
+            concrete_type: pn.concrete_type,
+            param_idx: pn.param_idx,
+            decl_node: pn.decl_node,
+            const_val: pn.const_val,
+            args_start: a_start,
+            args_count: a_count,
+            modes_start: pn.modes_start,
+            modes_count: pn.modes_count,
+            caps_start: pn.caps_start,
+            caps_count: pn.caps_count,
+        },
+    )
+}
+
+pub fn pat_mentions_param(in ck: sema_model.Checker, pid: u32, param_idx: u32, depth: u32) -> bool {
+    if (pid == 0u32) or (depth >= 64u32) {
+        return false
+    }
+    let pn = ck.pat_nodes[usize.from(pid)]
+    if ((pn.kind == sema_model.PAT_PARAM_VAR) or (pn.kind == sema_model.PAT_CONST_VAR)) and (pn.param_idx == param_idx) {
+        return true
+    }
+    for i in 0u32..pn.args_count {
+        let cid = ck.pat_args[usize.from(pn.args_start + i)]
+        if pat_mentions_param(ck, cid, param_idx, depth + 1u32) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn pat_equal(in ck: sema_model.Checker, a: u32, b: u32, depth: u32) -> bool {
+    if depth >= 64u32 {
+        return false
+    }
+    let pa = ck.pat_nodes[usize.from(a)]
+    let pb = ck.pat_nodes[usize.from(b)]
+    if (pa.kind == sema_model.PAT_INVALID) and (pb.kind == sema_model.PAT_INVALID) {
+        return true
+    }
+    if (pa.kind == sema_model.PAT_INVALID) or (pb.kind == sema_model.PAT_INVALID) {
+        return false
+    }
+    if pa.kind != pb.kind {
+        return false
+    }
+    if pa.kind == sema_model.PAT_NONE {
+        return true
+    }
+    if pa.kind == sema_model.PAT_CONCRETE {
+        return pa.concrete_type == pb.concrete_type
+    }
+    if (pa.kind == sema_model.PAT_PARAM_VAR) or (pa.kind == sema_model.PAT_CONST_VAR) {
+        return pa.param_idx == pb.param_idx
+    }
+    if pa.kind == sema_model.PAT_CONST_VAL {
+        return pa.const_val == pb.const_val
+    }
+    if (pa.ctor_kind != pb.ctor_kind) or (pa.decl_node != pb.decl_node) or (pa.flag_bit != pb.flag_bit) or
+        (pa.closure_kind != pb.closure_kind) or (pa.args_count != pb.args_count) or
+        (pa.modes_count != pb.modes_count) or (pa.caps_count != pb.caps_count) {
+        return false
+    }
+    for i in 0u32..pa.modes_count {
+        if ck.pat_modes[usize.from(pa.modes_start + i)] != ck.pat_modes[usize.from(pb.modes_start + i)] {
+            return false
+        }
+    }
+    for i in 0u32..pa.caps_count {
+        if ck.pat_caps[usize.from(pa.caps_start + i)] != ck.pat_caps[usize.from(pb.caps_start + i)] {
+            return false
+        }
+    }
+    for i in 0u32..pa.args_count {
+        let ca = ck.pat_args[usize.from(pa.args_start + i)]
+        let cb = ck.pat_args[usize.from(pb.args_start + i)]
+        if !pat_equal(ck, ca, cb, depth + 1u32) {
+            return false
+        }
+    }
+    true
+}
+
+fn pat_unify_deref(
+    in ck: sema_model.Checker,
+    side: u8,
+    pid: u32,
+    in sub_key_side: Vec[u8],
+    in sub_key_var: Vec[u32],
+    in sub_val_side: Vec[u8],
+    in sub_val_pat: Vec[u32],
+) -> (u8, u32) {
+    var cs = side
+    var cp = pid
+    for _ in 0u32..64u32 {
+        let pn = ck.pat_nodes[usize.from(cp)]
+        if (pn.kind != sema_model.PAT_PARAM_VAR) and (pn.kind != sema_model.PAT_CONST_VAR) {
+            return (cs, cp)
+        }
+        var found = false
+        for i in 0usize..Vec.len(sub_key_var) {
+            if (sub_key_side[i] == cs) and (sub_key_var[i] == pn.param_idx) {
+                cs = sub_val_side[i]
+                cp = sub_val_pat[i]
+                found = true
+                break
+            }
+        }
+        if !found {
+            return (cs, cp)
+        }
+    }
+    (cs, cp)
+}
+
+fn pat_unify_occurs(
+    in ck: sema_model.Checker,
+    v_side: u8,
+    v_idx: u32,
+    t_side: u8,
+    t_pat: u32,
+    in sub_key_side: Vec[u8],
+    in sub_key_var: Vec[u32],
+    in sub_val_side: Vec[u8],
+    in sub_val_pat: Vec[u32],
+    depth: u32,
+) -> bool {
+    if depth >= 64u32 { return true }
+    let d = pat_unify_deref(ck, t_side, t_pat, sub_key_side, sub_key_var, sub_val_side, sub_val_pat)
+    let pn = ck.pat_nodes[usize.from(d.1)]
+    if (pn.kind == sema_model.PAT_PARAM_VAR) or (pn.kind == sema_model.PAT_CONST_VAR) {
+        return (d.0 == v_side) and (pn.param_idx == v_idx)
+    }
+    for i in 0u32..pn.args_count {
+        let cid = ck.pat_args[usize.from(pn.args_start + i)]
+        if pat_unify_occurs(ck, v_side, v_idx, d.0, cid, sub_key_side, sub_key_var, sub_val_side, sub_val_pat, depth + 1u32) {
+            return true
+        }
+    }
+    false
+}
+
+fn pat_unify_rec(
+    in ck: sema_model.Checker,
+    sa: u8,
+    pa_id: u32,
+    sb: u8,
+    pb_id: u32,
+    inout sub_key_side: Vec[u8],
+    inout sub_key_var: Vec[u32],
+    inout sub_val_side: Vec[u8],
+    inout sub_val_pat: Vec[u32],
+    depth: u32,
+) -> bool needs Alloc {
+    if depth >= 64u32 { return false }
+    let da = pat_unify_deref(ck, sa, pa_id, sub_key_side, sub_key_var, sub_val_side, sub_val_pat)
+    let db = pat_unify_deref(ck, sb, pb_id, sub_key_side, sub_key_var, sub_val_side, sub_val_pat)
+    let a = ck.pat_nodes[usize.from(da.1)]
+    let b = ck.pat_nodes[usize.from(db.1)]
+    if (a.kind == sema_model.PAT_INVALID) or (b.kind == sema_model.PAT_INVALID) {
+        return false
+    }
+    let a_var = (a.kind == sema_model.PAT_PARAM_VAR) or (a.kind == sema_model.PAT_CONST_VAR)
+    let b_var = (b.kind == sema_model.PAT_PARAM_VAR) or (b.kind == sema_model.PAT_CONST_VAR)
+    if a_var and b_var and (da.0 == db.0) and (a.param_idx == b.param_idx) {
+        return true
+    }
+    if a_var {
+        if b.kind == sema_model.PAT_NONE { return false }
+        let a_const = a.kind == sema_model.PAT_CONST_VAR
+        let b_const = (b.kind == sema_model.PAT_CONST_VAR) or (b.kind == sema_model.PAT_CONST_VAL)
+        if a_const != b_const { return false }
+        if pat_unify_occurs(ck, da.0, a.param_idx, db.0, db.1, sub_key_side, sub_key_var, sub_val_side, sub_val_pat, 0u32) {
+            return false
+        }
+        Vec.push(inout sub_key_side, da.0)
+        Vec.push(inout sub_key_var, a.param_idx)
+        Vec.push(inout sub_val_side, db.0)
+        Vec.push(inout sub_val_pat, db.1)
+        return true
+    }
+    if b_var {
+        if a.kind == sema_model.PAT_NONE { return false }
+        let b_const = b.kind == sema_model.PAT_CONST_VAR
+        let a_const = (a.kind == sema_model.PAT_CONST_VAR) or (a.kind == sema_model.PAT_CONST_VAL)
+        if a_const != b_const { return false }
+        if pat_unify_occurs(ck, db.0, b.param_idx, da.0, da.1, sub_key_side, sub_key_var, sub_val_side, sub_val_pat, 0u32) {
+            return false
+        }
+        Vec.push(inout sub_key_side, db.0)
+        Vec.push(inout sub_key_var, b.param_idx)
+        Vec.push(inout sub_val_side, da.0)
+        Vec.push(inout sub_val_pat, da.1)
+        return true
+    }
+    if a.kind != b.kind {
+        return false
+    }
+    if a.kind == sema_model.PAT_NONE {
+        return true
+    }
+    if a.kind == sema_model.PAT_CONCRETE {
+        return a.concrete_type == b.concrete_type
+    }
+    if a.kind == sema_model.PAT_CONST_VAL {
+        return a.const_val == b.const_val
+    }
+    if (a.ctor_kind != b.ctor_kind) or (a.decl_node != b.decl_node) or
+        (a.flag_bit != b.flag_bit) or (a.closure_kind != b.closure_kind) or
+        (a.args_count != b.args_count) or (a.modes_count != b.modes_count) or
+        (a.caps_count != b.caps_count) {
+        return false
+    }
+    for i in 0u32..a.modes_count {
+        if ck.pat_modes[usize.from(a.modes_start + i)] != ck.pat_modes[usize.from(b.modes_start + i)] {
+            return false
+        }
+    }
+    for i in 0u32..a.caps_count {
+        if ck.pat_caps[usize.from(a.caps_start + i)] != ck.pat_caps[usize.from(b.caps_start + i)] {
+            return false
+        }
+    }
+    for i in 0u32..a.args_count {
+        let ca = ck.pat_args[usize.from(a.args_start + i)]
+        let cb = ck.pat_args[usize.from(b.args_start + i)]
+        if !pat_unify_rec(ck, da.0, ca, db.0, cb, inout sub_key_side, inout sub_key_var, inout sub_val_side, inout sub_val_pat, depth + 1u32) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn pat_unify(in ck: sema_model.Checker, a: u32, b: u32) -> bool needs Alloc {
+    var ks = Vec.[u8].new()
+    var kv = Vec.[u32].new()
+    var vs = Vec.[u8].new()
+    var vp = Vec.[u32].new()
+    pat_unify_rec(ck, 0u8, a, 1u8, b, inout ks, inout kv, inout vs, inout vp, 0u32)
+}
+
+fn pat_match_const(
+    in ck: sema_model.Checker,
+    cp_id: u32,
+    val: u64,
+    inout bound_mask: Vec[u8],
+    inout bound_consts: Vec[u64],
+) -> bool {
+    let cp = ck.pat_nodes[usize.from(cp_id)]
+    if cp.kind == sema_model.PAT_CONST_VAL {
+        return cp.const_val == val
+    }
+    if cp.kind == sema_model.PAT_CONST_VAR {
+        let idx = usize.from(cp.param_idx)
+        if idx >= Vec.len(bound_mask) { return false }
+        if bound_mask[idx] != 0u8 {
+            return bound_consts[idx] == val
+        }
+        bound_mask[idx] = 1u8
+        bound_consts[idx] = val
+        return true
+    }
+    false
+}
+
+fn pat_match_concrete_rec(
+    in ck: sema_model.Checker,
+    pat_id: u32,
+    concrete_ty: u32,
+    inout bound_mask: Vec[u8],
+    inout bound_types: Vec[u32],
+    inout bound_consts: Vec[u64],
+    depth: u32,
+) -> bool needs Alloc {
+    if (pat_id == 0u32) or (concrete_ty == types.TY_ERROR) or (depth >= 64u32) {
+        return false
+    }
+    let pn = ck.pat_nodes[usize.from(pat_id)]
+    if pn.kind == sema_model.PAT_PARAM_VAR {
+        let idx = usize.from(pn.param_idx)
+        if idx >= Vec.len(bound_mask) { return false }
+        if bound_mask[idx] != 0u8 {
+            return bound_types[idx] == concrete_ty
+        }
+        bound_mask[idx] = 1u8
+        bound_types[idx] = concrete_ty
+        return true
+    }
+    if pn.kind == sema_model.PAT_CONCRETE {
+        return pn.concrete_type == concrete_ty
+    }
+    if pn.kind != sema_model.PAT_GENERIC_APP {
+        return false
+    }
+    let tk = types.kind_of(ck.out[0usize].types, concrete_ty)
+    let p = usize.from(types.payload_of(ck.out[0usize].types, concrete_ty))
+    if pn.ctor_kind == sema_model.CTOR_USER_DECL {
+        if (tk == types.TK_STRUCT) and ck.out[0usize].types.structs[p].is_generic_inst and
+            (ck.out[0usize].types.structs[p].decl_node == pn.decl_node) {
+            let gn = Vec.len(ck.out[0usize].types.structs[p].generic_args)
+            if gn != usize.from(pn.args_count) { return false }
+            for i in 0usize..gn {
+                let ga = ck.out[0usize].types.structs[p].generic_args[i]
+                let ap = ck.pat_args[usize.from(pn.args_start + u32.trunc(i))]
+                if ga.is_const {
+                    if !pat_match_const(ck, ap, ga.const_val, inout bound_mask, inout bound_consts) { return false }
+                } else {
+                    if !pat_match_concrete_rec(ck, ap, ga.type_val, inout bound_mask, inout bound_types, inout bound_consts, depth + 1u32) { return false }
+                }
+            }
+            return true
+        }
+        if (tk == types.TK_ENUM) and ck.out[0usize].types.enums[p].is_generic_inst and
+            (ck.out[0usize].types.enums[p].decl_node == pn.decl_node) {
+            let gn = Vec.len(ck.out[0usize].types.enums[p].generic_args)
+            if gn != usize.from(pn.args_count) { return false }
+            for i in 0usize..gn {
+                let ga = ck.out[0usize].types.enums[p].generic_args[i]
+                let ap = ck.pat_args[usize.from(pn.args_start + u32.trunc(i))]
+                if ga.is_const {
+                    if !pat_match_const(ck, ap, ga.const_val, inout bound_mask, inout bound_consts) { return false }
+                } else {
+                    if !pat_match_concrete_rec(ck, ap, ga.type_val, inout bound_mask, inout bound_types, inout bound_consts, depth + 1u32) { return false }
+                }
+            }
+            return true
+        }
+        if (tk == types.TK_DISTINCT) and ck.out[0usize].types.distincts[p].is_generic_inst and
+            (ck.out[0usize].types.distincts[p].decl_node == pn.decl_node) {
+            let gn = Vec.len(ck.out[0usize].types.distincts[p].generic_args)
+            if gn != usize.from(pn.args_count) { return false }
+            for i in 0usize..gn {
+                let ga = ck.out[0usize].types.distincts[p].generic_args[i]
+                let ap = ck.pat_args[usize.from(pn.args_start + u32.trunc(i))]
+                if ga.is_const {
+                    if !pat_match_const(ck, ap, ga.const_val, inout bound_mask, inout bound_consts) { return false }
+                } else {
+                    if !pat_match_concrete_rec(ck, ap, ga.type_val, inout bound_mask, inout bound_types, inout bound_consts, depth + 1u32) { return false }
+                }
+            }
+            return true
+        }
+        return false
+    }
+    if (pn.ctor_kind == sema_model.CTOR_OPTION) and (tk == types.TK_OPTION) and (pn.args_count == 1u32) {
+        return pat_match_concrete_rec(ck, ck.pat_args[usize.from(pn.args_start)], ck.out[0usize].types.options[p], inout bound_mask, inout bound_types, inout bound_consts, depth + 1u32)
+    }
+    if (pn.ctor_kind == sema_model.CTOR_VEC) and (tk == types.TK_VEC) and (pn.args_count == 1u32) {
+        return pat_match_concrete_rec(ck, ck.pat_args[usize.from(pn.args_start)], ck.out[0usize].types.vecs[p], inout bound_mask, inout bound_types, inout bound_consts, depth + 1u32)
+    }
+    if (pn.ctor_kind == sema_model.CTOR_TEMP_VEC) and (tk == types.TK_TEMP_VEC) and (pn.args_count == 1u32) {
+        return pat_match_concrete_rec(ck, ck.pat_args[usize.from(pn.args_start)], ck.out[0usize].types.temp_vecs[p], inout bound_mask, inout bound_types, inout bound_consts, depth + 1u32)
+    }
+    if (pn.ctor_kind == sema_model.CTOR_ATOMIC) and (tk == types.TK_ATOMIC) and (pn.args_count == 1u32) {
+        return pat_match_concrete_rec(ck, ck.pat_args[usize.from(pn.args_start)], ck.out[0usize].types.atomics[p], inout bound_mask, inout bound_types, inout bound_consts, depth + 1u32)
+    }
+    if (pn.ctor_kind == sema_model.CTOR_WEAK_LOCK) and (tk == types.TK_WEAK_LOCK) and (pn.args_count == 1u32) {
+        return pat_match_concrete_rec(ck, ck.pat_args[usize.from(pn.args_start)], ck.out[0usize].types.weak_locks[p], inout bound_mask, inout bound_types, inout bound_consts, depth + 1u32)
+    }
+    if (pn.ctor_kind == sema_model.CTOR_CPTR) and (tk == types.TK_CPTR) and (ck.out[0usize].types.c_ptrs[p].is_mut == pn.flag_bit) and (pn.args_count == 1u32) {
+        return pat_match_concrete_rec(ck, ck.pat_args[usize.from(pn.args_start)], ck.out[0usize].types.c_ptrs[p].pointee, inout bound_mask, inout bound_types, inout bound_consts, depth + 1u32)
+    }
+    if (pn.ctor_kind == sema_model.CTOR_ID) and (tk == types.TK_ID) and (pn.args_count == 1u32) {
+        return pat_match_concrete_rec(ck, ck.pat_args[usize.from(pn.args_start)], ck.out[0usize].types.ids[p], inout bound_mask, inout bound_types, inout bound_consts, depth + 1u32)
+    }
+    if (pn.ctor_kind == sema_model.CTOR_SIMD_VEC) and (tk == types.TK_SIMD_VEC) and (pn.args_count == 2u32) {
+        let sv = ck.out[0usize].types.simd_vecs[p]
+        return pat_match_concrete_rec(ck, ck.pat_args[usize.from(pn.args_start)], sv.elem, inout bound_mask, inout bound_types, inout bound_consts, depth + 1u32) and
+            pat_match_const(ck, ck.pat_args[usize.from(pn.args_start + 1u32)], u64.from(sv.lanes), inout bound_mask, inout bound_consts)
+    }
+    if (pn.ctor_kind == sema_model.CTOR_ARRAY) and (tk == types.TK_ARRAY) and (pn.args_count == 2u32) {
+        let ai = ck.out[0usize].types.arrays[p]
+        return pat_match_concrete_rec(ck, ck.pat_args[usize.from(pn.args_start)], ai.elem, inout bound_mask, inout bound_types, inout bound_consts, depth + 1u32) and
+            pat_match_const(ck, ck.pat_args[usize.from(pn.args_start + 1u32)], ai.length, inout bound_mask, inout bound_consts)
+    }
+    if (pn.ctor_kind == sema_model.CTOR_TUPLE) and (tk == types.TK_TUPLE) {
+        let en = Vec.len(ck.out[0usize].types.tuples[p].elems)
+        if en != usize.from(pn.args_count) { return false }
+        for i in 0usize..en {
+            let ap = ck.pat_args[usize.from(pn.args_start + u32.trunc(i))]
+            if !pat_match_concrete_rec(ck, ap, ck.out[0usize].types.tuples[p].elems[i], inout bound_mask, inout bound_types, inout bound_consts, depth + 1u32) {
+                return false
+            }
+        }
+        return true
+    }
+    if pn.ctor_kind == sema_model.CTOR_VIEW_SLICE {
+        if (tk == types.TK_STR) and (!pn.flag_bit) and (pn.args_count == 1u32) {
+            return pat_match_concrete_rec(ck, ck.pat_args[usize.from(pn.args_start)], types.TY_U8, inout bound_mask, inout bound_types, inout bound_consts, depth + 1u32)
+        }
+        if (tk == types.TK_VIEW_SLICE) and (ck.out[0usize].types.view_slices[p].is_mut == pn.flag_bit) and (pn.args_count == 1u32) {
+            return pat_match_concrete_rec(ck, ck.pat_args[usize.from(pn.args_start)], ck.out[0usize].types.view_slices[p].elem, inout bound_mask, inout bound_types, inout bound_consts, depth + 1u32)
+        }
+    }
+    if (pn.ctor_kind == sema_model.CTOR_FN_TYPE) and (tk == types.TK_FN_TYPE) {
+        if ck.out[0usize].types.fn_types[p].kind != pn.closure_kind { return false }
+        let fpn = Vec.len(ck.out[0usize].types.fn_types[p].param_types)
+        if usize.from(pn.args_count) != (fpn + 2usize) { return false }
+        if usize.from(pn.modes_count) != Vec.len(ck.out[0usize].types.fn_types[p].param_modes) { return false }
+        for i in 0usize..usize.from(pn.modes_count) {
+            if ck.out[0usize].types.fn_types[p].param_modes[i] != ck.pat_modes[usize.from(pn.modes_start + u32.trunc(i))] {
+                return false
+            }
+        }
+        var fcaps = sema_model.copy_vec_u32(ck.out[0usize].types.fn_types[p].needs_caps)
+        sema_model.sort_dedup_u32(inout fcaps)
+        if Vec.len(fcaps) != usize.from(pn.caps_count) { return false }
+        for i in 0usize..Vec.len(fcaps) {
+            if fcaps[i] != ck.pat_caps[usize.from(pn.caps_start + u32.trunc(i))] {
+                return false
+            }
+        }
+        for i in 0usize..fpn {
+            let ap = ck.pat_args[usize.from(pn.args_start + u32.trunc(i))]
+            if !pat_match_concrete_rec(ck, ap, ck.out[0usize].types.fn_types[p].param_types[i], inout bound_mask, inout bound_types, inout bound_consts, depth + 1u32) {
+                return false
+            }
+        }
+        let ret_ap = ck.pat_args[usize.from(pn.args_start + u32.trunc(fpn))]
+        if !pat_match_concrete_rec(ck, ret_ap, ck.out[0usize].types.fn_types[p].ret_type, inout bound_mask, inout bound_types, inout bound_consts, depth + 1u32) {
+            return false
+        }
+        let err_ap = ck.pat_args[usize.from(pn.args_start + u32.trunc(fpn) + 1u32)]
+        let err_ty = ck.out[0usize].types.fn_types[p].error_type
+        if err_ty == types.TY_ERROR {
+            return ck.pat_nodes[usize.from(err_ap)].kind == sema_model.PAT_NONE
+        }
+        if ck.pat_nodes[usize.from(err_ap)].kind == sema_model.PAT_NONE {
+            return false
+        }
+        if (types.kind_of(ck.out[0usize].types, err_ty) == types.TK_ERROR_UNION) and
+            (ck.pat_nodes[usize.from(err_ap)].kind == sema_model.PAT_GENERIC_APP) and
+            (ck.pat_nodes[usize.from(err_ap)].ctor_kind == sema_model.CTOR_TUPLE) {
+            let ep_idx = usize.from(types.payload_of(ck.out[0usize].types, err_ty))
+            let ev_n = Vec.len(ck.out[0usize].types.error_unions[ep_idx].variants)
+            if ev_n != usize.from(ck.pat_nodes[usize.from(err_ap)].args_count) { return false }
+            let eas = ck.pat_nodes[usize.from(err_ap)].args_start
+            for i in 0usize..ev_n {
+                if !pat_match_concrete_rec(ck, ck.pat_args[usize.from(eas + u32.trunc(i))], ck.out[0usize].types.error_unions[ep_idx].variants[i], inout bound_mask, inout bound_types, inout bound_consts, depth + 1u32) {
+                    return false
+                }
+            }
+            return true
+        }
+        return pat_match_concrete_rec(ck, err_ap, err_ty, inout bound_mask, inout bound_types, inout bound_consts, depth + 1u32)
+    }
+    false
+}
+
+pub fn pat_match_concrete(
+    in ck: sema_model.Checker,
+    in pool: ast.AstPool,
+    pat_id: u32,
+    concrete_ty: u32,
+    gp_nodes: view [u32],
+    inout out_types: Vec[u32],
+    inout out_consts: Vec[u64],
+    inout out_is_consts: Vec[u8],
+) -> bool needs Alloc {
+    let n = Slice.len(gp_nodes)
+    var mask = Vec.[u8].new()
+    Vec.resize(inout mask, n, 0u8)
+    Vec.clear(inout out_types)
+    Vec.clear(inout out_consts)
+    Vec.clear(inout out_is_consts)
+    Vec.resize(inout out_types, n, types.TY_ERROR)
+    Vec.resize(inout out_consts, n, 0u64)
+    Vec.resize(inout out_is_consts, n, 0u8)
+    for i in 0usize..n {
+        if (pool.flags[usize.from(gp_nodes[i])] & ast.FLAG_CONST) != 0u32 {
+            out_is_consts[i] = 1u8
+            out_types[i] = types.TY_USIZE
+        }
+    }
+    if !pat_match_concrete_rec(ck, pat_id, concrete_ty, inout mask, inout out_types, inout out_consts, 0u32) {
+        return false
+    }
+    for i in 0usize..n {
+        if mask[i] == 0u8 {
+            return false
+        }
+    }
+    true
+}
+
+pub fn satisfies_gp_bounds_quiet(
+    inout ck: sema_model.Checker,
+    in pool: ast.AstPool,
+    in prog: modules.Program,
+    gp_nodes: view [u32],
+    decl_mod: u32,
+    rtypes: view [u32],
+    is_consts: view [u8],
+    inout strings: intern.StringInterner,
+    inout diags: diag.DiagBag,
+) -> bool needs Alloc {
+    for i in 0usize..Slice.len(gp_nodes) {
+        if is_consts[i] != 0u8 { continue }
+        let gp = gp_nodes[i]
+        let aty = rtypes[i]
+        if aty == types.TY_ERROR { return false }
+        let is_lin = (pool.flags[usize.from(gp)] & ast.FLAG_LINEAR) != 0u32
+        if is_lin {
+            if types.is_view(ck.out[0usize].types, aty) { return false }
+        } else if !types.is_affine(ck.out[0usize].types, aty) {
+            return false
+        }
+        let bs = pool.a[usize.from(gp)]
+        let bc = pool.b[usize.from(gp)]
+        for bi in 0u32..bc {
+            let bnode = sema_model.list_item(pool, bs, bi)
+            if bnode == ast.INVALID_NODE { continue }
+            let bname_copy = String.from_str(intern.get(strings, pool.names[usize.from(bnode)]))
+            let bname = String.as_str(bname_copy)
+            if sema_model.is_builtin_bound_name(bname) {
+                if !types.satisfies_bound(ck.out[0usize].types, aty, bname) { return false }
+            } else {
+                let tid = resolve_trait_by_path(ck, prog, decl_mod, bname, ast.span_of(pool, bnode), false, inout strings, inout diags)
+                if tid == sema_model.INVALID_INDEX { return false }
+                var dummy_idx: u32 = sema_model.INVALID_INDEX
+                var dt = Vec.[u32].new()
+                var dc = Vec.[u64].new()
+                var di_c = Vec.[u8].new()
+                if !satisfies_trait(inout ck, pool, prog, aty, tid, inout dummy_idx, inout dt, inout dc, inout di_c, inout strings, inout diags) {
+                    return false
+                }
+            }
+        }
+    }
+    true
+}
+
+pub fn satisfies_trait(
+    inout ck: sema_model.Checker,
+    in pool: ast.AstPool,
+    in prog: modules.Program,
+    ty: u32,
+    trait_id: u32,
+    inout matched_impl_idx: u32,
+    inout out_types: Vec[u32],
+    inout out_consts: Vec[u64],
+    inout out_is_consts: Vec[u8],
+    inout strings: intern.StringInterner,
+    inout diags: diag.DiagBag,
+) -> bool needs Alloc {
+    if (ty == types.TY_ERROR) or (trait_id == sema_model.INVALID_INDEX) or (usize.from(trait_id) >= Vec.len(ck.out[0usize].traits)) {
+        return false
+    }
+    if ck.trait_check_depth >= 64u32 {
+        return false
+    }
+    ck.trait_check_depth = ck.trait_check_depth + 1u32
+    let n = Vec.len(ck.trait_impls)
+    for i in 0usize..n {
+        if ck.trait_impls[i].trait_id != trait_id {
+            continue
+        }
+        if !ck.trait_impls[i].is_generic {
+            if ck.trait_impls[i].concrete_target_type == ty {
+                matched_impl_idx = u32.trunc(i)
+                Vec.clear(inout out_types)
+                Vec.clear(inout out_consts)
+                Vec.clear(inout out_is_consts)
+                ck.trait_check_depth = ck.trait_check_depth - 1u32
+                return true
+            }
+        } else {
+            let tpat = ck.trait_impls[i].target_pat
+            let imod = ck.trait_impls[i].module_id
+            let gp_copy = sema_model.copy_vec_u32(ck.trait_impls[i].gen_param_nodes)
+            var t_args = Vec.[u32].new()
+            var c_args = Vec.[u64].new()
+            var ic_args = Vec.[u8].new()
+            if pat_match_concrete(ck, pool, tpat, ty, Vec.as_slice(gp_copy), inout t_args, inout c_args, inout ic_args) {
+                if satisfies_gp_bounds_quiet(inout ck, pool, prog, Vec.as_slice(gp_copy), imod, Vec.as_slice(t_args), Vec.as_slice(ic_args), inout strings, inout diags) {
+                    matched_impl_idx = u32.trunc(i)
+                    out_types = move t_args
+                    out_consts = move c_args
+                    out_is_consts = move ic_args
+                    ck.trait_check_depth = ck.trait_check_depth - 1u32
+                    return true
+                }
+            }
+        }
+    }
+    ck.trait_check_depth = ck.trait_check_depth - 1u32
+    false
+}
+
+pub fn check_single_gp_bounds(
+    inout ck: sema_model.Checker,
+    in pool: ast.AstPool,
+    in prog: modules.Program,
+    gp: u32,
+    decl_mod: u32,
+    aty: u32,
+    sp: source.Span,
+    inout strings: intern.StringInterner,
+    inout diags: diag.DiagBag,
+) needs Alloc {
+    if aty == types.TY_ERROR {
+        return
+    }
+    let is_lin = (pool.flags[usize.from(gp)] & ast.FLAG_LINEAR) != 0u32
+    if is_lin {
+        if types.is_view(ck.out[0usize].types, aty) {
+            let ts = types.format_type(ck.out[0usize].types, aty, strings)
+            let msg = String.fmt("view type '{}' cannot satisfy 'linear' generic parameter", String.as_str(ts))
+            diag.error(inout diags, "E_SEMA_BOUND_VIOLATION", sp, String.as_str(msg))
+        }
+    } else if !types.is_affine(ck.out[0usize].types, aty) {
+        let ts = types.format_type(ck.out[0usize].types, aty, strings)
+        let msg = String.fmt("type '{}' does not satisfy default 'Affine' bound", String.as_str(ts))
+        diag.error(inout diags, "E_SEMA_BOUND_VIOLATION", sp, String.as_str(msg))
+    }
+    let bs = pool.a[usize.from(gp)]
+    let bc = pool.b[usize.from(gp)]
+    for bi in 0u32..bc {
+        let bnode = sema_model.list_item(pool, bs, bi)
+        if bnode == ast.INVALID_NODE { continue }
+        let bname_copy = String.from_str(intern.get(strings, pool.names[usize.from(bnode)]))
+        let bname = String.as_str(bname_copy)
+        if sema_model.is_builtin_bound_name(bname) {
+            if !types.satisfies_bound(ck.out[0usize].types, aty, bname) {
+                let ts = types.format_type(ck.out[0usize].types, aty, strings)
+                let msg = String.fmt("type '{}' does not satisfy bound '{}'", String.as_str(ts), bname)
+                diag.error(inout diags, "E_SEMA_BOUND_VIOLATION", sp, String.as_str(msg))
+            }
+        } else {
+            let tid = resolve_trait_by_path(ck, prog, decl_mod, bname, ast.span_of(pool, bnode), false, inout strings, inout diags)
+            if tid == sema_model.INVALID_INDEX {
+                continue
+            }
+            var dummy_idx: u32 = sema_model.INVALID_INDEX
+            var dt = Vec.[u32].new()
+            var dc = Vec.[u64].new()
+            var di_c = Vec.[u8].new()
+            if !satisfies_trait(inout ck, pool, prog, aty, tid, inout dummy_idx, inout dt, inout dc, inout di_c, inout strings, inout diags) {
+                let ts = types.format_type(ck.out[0usize].types, aty, strings)
+                let trname = intern.get(strings, ck.out[0usize].traits[usize.from(tid)].name)
+                let msg = String.fmt("type '{}' does not implement trait '{}'", String.as_str(ts), trname)
+                diag.error(inout diags, "E_SEMA_BOUND_VIOLATION", sp, String.as_str(msg))
+            }
+        }
+    }
+}
+
+pub fn validate_decl_gp_bounds(
+    in ck: sema_model.Checker,
+    in pool: ast.AstPool,
+    in prog: modules.Program,
+    decl: u32,
+    decl_mod: u32,
+    inout strings: intern.StringInterner,
+    inout diags: diag.DiagBag,
+) needs Alloc {
+    let ls = pool.a[usize.from(decl)]
+    let lc = pool.b[usize.from(decl)]
+    for i in 0u32..lc {
+        let gp = sema_model.list_item(pool, ls, i)
+        if (gp == ast.INVALID_NODE) or (pool.kinds[usize.from(gp)] != ast.NODE_GEN_PARAM) { continue }
+        if (pool.flags[usize.from(gp)] & ast.FLAG_CONST) != 0u32 { continue }
+        let bs = pool.a[usize.from(gp)]
+        let bc = pool.b[usize.from(gp)]
+        for bi in 0u32..bc {
+            let bnode = sema_model.list_item(pool, bs, bi)
+            if bnode == ast.INVALID_NODE { continue }
+            let bname_copy = String.from_str(intern.get(strings, pool.names[usize.from(bnode)]))
+            let bname = String.as_str(bname_copy)
+            if sema_model.is_builtin_bound_name(bname) { continue }
+            let tid = resolve_trait_by_path(ck, prog, decl_mod, bname, ast.span_of(pool, bnode), true, inout strings, inout diags)
+            if tid == sema_model.INVALID_INDEX {
+                let msg = String.fmt("unknown generic bound '{}'", bname)
+                diag.error(inout diags, "E_SEMA_UNKNOWN_BOUND", ast.span_of(pool, bnode), String.as_str(msg))
+            }
+        }
+    }
+}
+
+pub fn peek_pure_expr_type(in ck: sema_model.Checker, in pool: ast.AstPool, expr: u32, depth: u32) -> u32 {
+    if (expr == ast.INVALID_NODE) or (depth >= 16u32) {
+        return types.TY_ERROR
+    }
+    let nk = pool.kinds[usize.from(expr)]
+    if nk == ast.NODE_IDENT_EXPR {
+        let lid = sema_ownership.lookup_local(ck, pool.names[usize.from(expr)])
+        if (lid != 0u32) and (usize.from(lid) < Vec.len(ck.out[0usize].locals)) {
+            return ck.out[0usize].locals[usize.from(lid)].ty
+        }
+        return types.TY_ERROR
+    }
+    if nk == ast.NODE_MOVE_EXPR {
+        return peek_pure_expr_type(ck, pool, pool.a[usize.from(expr)], depth + 1u32)
+    }
+    if nk == ast.NODE_FIELD_EXPR {
+        let bty = peek_pure_expr_type(ck, pool, pool.a[usize.from(expr)], depth + 1u32)
+        if (bty == types.TY_ERROR) or (types.kind_of(ck.out[0usize].types, bty) != types.TK_STRUCT) {
+            return types.TY_ERROR
+        }
+        let sp_idx = usize.from(types.payload_of(ck.out[0usize].types, bty))
+        let fname = pool.names[usize.from(expr)]
+        for fi in 0usize..Vec.len(ck.out[0usize].types.structs[sp_idx].fields) {
+            if ck.out[0usize].types.structs[sp_idx].fields[fi].name == fname {
+                return ck.out[0usize].types.structs[sp_idx].fields[fi].ty
+            }
+        }
+        return types.TY_ERROR
+    }
+    if nk == ast.NODE_INDEX_EXPR {
+        let bty = peek_pure_expr_type(ck, pool, pool.a[usize.from(expr)], depth + 1u32)
+        if bty == types.TY_ERROR { return types.TY_ERROR }
+        let bk = types.kind_of(ck.out[0usize].types, bty)
+        let bp = usize.from(types.payload_of(ck.out[0usize].types, bty))
+        if bk == types.TK_ARRAY { return ck.out[0usize].types.arrays[bp].elem }
+        if bk == types.TK_VIEW_SLICE { return ck.out[0usize].types.view_slices[bp].elem }
+        if bk == types.TK_VEC { return ck.out[0usize].types.vecs[bp] }
+        return types.TY_ERROR
+    }
+    types.TY_ERROR
+}
+
+pub fn impl_candidate_consistent(
+    inout ck: sema_model.Checker,
+    in pool: ast.AstPool,
+    in prog: modules.Program,
+    is_trait: bool,
+    ii: usize,
+    mi: usize,
+    peeked_args: view [u32],
+    hint: u32,
+    inout strings: intern.StringInterner,
+    inout diags: diag.DiagBag,
+) -> bool needs Alloc {
+    let fn_decl = if is_trait { ck.trait_impls[ii].methods[mi].decl_node } else { ck.inherent_impls[ii].methods[mi].decl_node }
+    let is_gen = if is_trait { ck.trait_impls[ii].is_generic } else { ck.inherent_impls[ii].is_generic }
+    let conc_ty = if is_trait { ck.trait_impls[ii].concrete_target_type } else { ck.inherent_impls[ii].concrete_target_type }
+    let tpat = if is_trait { ck.trait_impls[ii].target_pat } else { ck.inherent_impls[ii].target_pat }
+    let imod = if is_trait { ck.trait_impls[ii].module_id } else { ck.inherent_impls[ii].module_id }
+    let gp_copy = if is_trait { sema_model.copy_vec_u32(ck.trait_impls[ii].gen_param_nodes) } else { sema_model.copy_vec_u32(ck.inherent_impls[ii].gen_param_nodes) }
+
+    let ps = pool.a[usize.from(fn_decl)]
+    let pc = pool.b[usize.from(fn_decl)]
+    var p_idx: usize = 0usize
+    var saw_constraint = false
+    for i in 0u32..pc {
+        if p_idx >= Slice.len(peeked_args) { break }
+        let pit = sema_model.list_item(pool, ps, i)
+        if (pit == ast.INVALID_NODE) or (pool.kinds[usize.from(pit)] != ast.NODE_PARAM) { continue }
+        let pty_node = pool.a[usize.from(pit)]
+        let aty = peeked_args[p_idx]
+        p_idx = p_idx + 1usize
+        if (aty != types.TY_ERROR) and (pty_node != ast.INVALID_NODE) and
+            (pool.kinds[usize.from(pty_node)] == ast.NODE_TYPE_PATH) and
+            (pool.b[usize.from(pty_node)] == 0u32) and
+            (pool.names[usize.from(pty_node)] == ck.self_sym) {
+            saw_constraint = true
+            if !is_gen {
+                if conc_ty != aty { return false }
+            } else {
+                var ta = Vec.[u32].new()
+                var ca = Vec.[u64].new()
+                var ica = Vec.[u8].new()
+                if (!pat_match_concrete(ck, pool, tpat, aty, Vec.as_slice(gp_copy), inout ta, inout ca, inout ica)) or
+                    (!satisfies_gp_bounds_quiet(inout ck, pool, prog, Vec.as_slice(gp_copy), imod, Vec.as_slice(ta), Vec.as_slice(ica), inout strings, inout diags)) {
+                    return false
+                }
+            }
+        }
+    }
+    let ret_node = pool.c[usize.from(fn_decl)]
+    if (!saw_constraint) and (hint != types.TY_ERROR) and (ret_node != ast.INVALID_NODE) and
+        (pool.kinds[usize.from(ret_node)] == ast.NODE_TYPE_PATH) and
+        (pool.b[usize.from(ret_node)] == 0u32) and
+        (pool.names[usize.from(ret_node)] == ck.self_sym) {
+        if !is_gen {
+            if conc_ty != hint { return false }
+        } else {
+            var ta = Vec.[u32].new()
+            var ca = Vec.[u64].new()
+            var ica = Vec.[u8].new()
+            if (!pat_match_concrete(ck, pool, tpat, hint, Vec.as_slice(gp_copy), inout ta, inout ca, inout ica)) or
+                (!satisfies_gp_bounds_quiet(inout ck, pool, prog, Vec.as_slice(gp_copy), imod, Vec.as_slice(ta), Vec.as_slice(ica), inout strings, inout diags)) {
+                return false
+            }
+        }
+    }
+    true
+}

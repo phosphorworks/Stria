@@ -1,0 +1,718 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// C and C++ header integration and overlay c wrapper resolution.
+
+module sema_c_import
+
+import ast
+import c_header
+import diag
+import intern
+import manifest
+import modules
+import sema_model
+import sema_ownership
+import types
+
+pub fn find_c_header_struct(in hdr: sema_model.CHeaderData, name_sym: u32) -> Option[u32] {
+    let n = Vec.len(hdr.struct_names)
+    for i in 0usize..n {
+        if hdr.struct_names[i] == name_sym {
+            return Option.[u32].Some(hdr.struct_types[i])
+        }
+    }
+    Option.[u32].None
+}
+
+pub fn find_c_header_fn(in hdr: sema_model.CHeaderData, name_sym: u32) -> Option[u32] {
+    let n = Vec.len(hdr.fn_names)
+    for i in 0usize..n {
+        if hdr.fn_names[i] == name_sym {
+            return Option.[u32].Some(hdr.fn_ids[i])
+        }
+    }
+    Option.[u32].None
+}
+
+pub fn find_c_header_macro(in hdr: sema_model.CHeaderData, name_sym: u32) -> Option[u32] {
+    let n = Vec.len(hdr.macro_names)
+    for i in 0usize..n {
+        if hdr.macro_names[i] == name_sym {
+            return Option.[u32].Some(hdr.macro_const_ids[i])
+        }
+    }
+    Option.[u32].None
+}
+
+fn ensure_c_header_struct(
+    inout ck: sema_model.Checker,
+    hdr_idx: usize,
+    name: Str,
+    inout strings: intern.StringInterner,
+) -> u32 needs Alloc {
+    let sym = intern.intern(inout strings, name)
+    match find_c_header_struct(ck.c_headers[hdr_idx], sym) {
+        .Some(sty) => { sty }
+        .None => {
+            var si = types.make_struct_info(sym, ast.INVALID_NODE, ck.c_headers[hdr_idx].module_id, false)
+            si.is_extern_c = true
+            si.is_opaque = true
+            si.extern_c_name = String.from_str(name)
+            let sty = types.add_struct(inout ck.out[0usize].types, move si)
+            Vec.push(inout ck.c_headers[hdr_idx].struct_names, sym)
+            Vec.push(inout ck.c_headers[hdr_idx].struct_types, sty)
+            sty
+        }
+    }
+}
+
+fn resolve_c_type_spec(
+    inout ck: sema_model.Checker,
+    hdr_idx: usize,
+    in spec: c_header.CTypeSpec,
+    inout strings: intern.StringInterner,
+) -> u32 needs Alloc {
+    let b = String.as_str(spec.base_name)
+    var base_ty = types.TY_UNIT
+    if (b == "void") or (Slice.len(b) == 0usize) {
+        base_ty = types.TY_UNIT
+    } else if b == "bool" {
+        base_ty = types.TY_BOOL
+    } else if b == "i8" {
+        base_ty = types.TY_I8
+    } else if b == "u8" {
+        base_ty = types.TY_U8
+    } else if b == "i16" {
+        base_ty = types.TY_I16
+    } else if b == "u16" {
+        base_ty = types.TY_U16
+    } else if b == "i32" {
+        base_ty = types.TY_I32
+    } else if b == "u32" {
+        base_ty = types.TY_U32
+    } else if b == "i64" {
+        base_ty = types.TY_I64
+    } else if b == "u64" {
+        base_ty = types.TY_U64
+    } else if b == "usize" {
+        base_ty = types.TY_USIZE
+    } else if b == "isize" {
+        base_ty = types.TY_ISIZE
+    } else if b == "f32" {
+        base_ty = types.TY_F32
+    } else if b == "f64" {
+        base_ty = types.TY_F64
+    } else {
+        base_ty = ensure_c_header_struct(inout ck, hdr_idx, b, inout strings)
+    }
+
+    if spec.ptr_depth == 0u32 {
+        return base_ty
+    }
+    if (spec.ptr_depth == 1u32) and spec.is_plain_char and spec.is_pointee_const {
+        return types.TY_CSTR
+    }
+    var cur = base_ty
+    var d: u32 = 0u32
+    loop {
+        if d >= spec.ptr_depth { break }
+        let is_mut = if d == 0u32 { !spec.is_pointee_const } else { true }
+        cur = types.intern_c_ptr(inout ck.out[0usize].types, cur, is_mut)
+        d = d + 1u32
+    }
+    cur
+}
+
+pub fn find_c_header_file(in prog: modules.Program, mod_id: u32, header_name: Str) -> Option[String] needs Alloc {
+    let mod_path = String.as_str(prog.modules[usize.from(mod_id)].path_str)
+    let local_path = String.as_str(prog.modules[usize.from(mod_id)].local_path)
+    let pkg_root = String.as_str(prog.modules[usize.from(mod_id)].package_root)
+    let mod_dir = manifest.path_parent(String.as_str(prog.modules[usize.from(mod_id)].file_path))
+
+    var dirs = Vec.[String].new()
+    if prog.has_manifest {
+        let hn = Vec.len(prog.manifest_data.c_headers)
+        for i in 0usize..hn {
+            let entry_mod = String.as_str(prog.manifest_data.c_headers[i].module_name)
+            let entry_hdr = String.as_str(prog.manifest_data.c_headers[i].header)
+            if (entry_hdr == header_name) and
+                (manifest.match_module_glob(entry_mod, mod_path) or manifest.match_module_glob(entry_mod, local_path)) {
+                let dn = Vec.len(prog.manifest_data.c_headers[i].include_dirs)
+                for di in 0usize..dn {
+                    Vec.push(inout dirs, manifest.path_join(pkg_root, String.as_str(prog.manifest_data.c_headers[i].include_dirs[di])))
+                }
+            }
+        }
+    }
+    Vec.push(inout dirs, String.from_str(mod_dir))
+    Vec.push(inout dirs, String.from_str(pkg_root))
+    c_header.resolve_header_path(header_name, dirs, false)
+}
+
+pub fn parse_c_header_into(
+    inout ck: sema_model.Checker,
+    hdr_idx: usize,
+    mod_id: u32,
+    header_text: Str,
+    inout strings: intern.StringInterner,
+) needs Alloc {
+    let parsed = c_header.parse_header(header_text)
+
+    // Register #define macros as synthetic constants.
+    let mn = Vec.len(parsed.macros)
+    for mi in 0usize..mn {
+        let msym = intern.intern(inout strings, String.as_str(parsed.macros[mi].name))
+        if parsed.macros[mi].kind == c_header.MACRO_STR {
+            let sidx = u32.trunc(Vec.len(ck.out[0usize].const_strs))
+            Vec.push(inout ck.out[0usize].const_strs, String.from_str(String.as_str(parsed.macros[mi].str_val)))
+            var cv = sema_model.empty_const_val()
+            cv.kind = sema_model.CV_STR
+            cv.str_idx = sidx
+            let vidx = u32.trunc(Vec.len(ck.out[0usize].const_vals))
+            Vec.push(inout ck.out[0usize].const_vals, cv)
+            let cid = u32.trunc(Vec.len(ck.out[0usize].consts))
+            Vec.push(
+                inout ck.out[0usize].consts,
+                sema_model.ConstInfo.{
+                    name: msym,
+                    decl_node: ast.INVALID_NODE,
+                    module_id: mod_id,
+                    ty: types.TY_STR,
+                    is_pub: false,
+                    val_idx: vidx,
+                    is_synthetic: true,
+                },
+            )
+            Vec.push(inout ck.c_headers[hdr_idx].macro_names, msym)
+            Vec.push(inout ck.c_headers[hdr_idx].macro_const_ids, cid)
+        } else {
+            var cv = sema_model.empty_const_val()
+            cv.kind = sema_model.CV_SIGNED
+            if parsed.macros[mi].kind == c_header.MACRO_UINT {
+                cv.signed_val = i64.trunc(parsed.macros[mi].uint_val)
+                cv.unsigned_val = parsed.macros[mi].uint_val
+            } else {
+                cv.signed_val = parsed.macros[mi].int_val
+                cv.unsigned_val = u64.trunc(parsed.macros[mi].int_val)
+            }
+            let vidx = u32.trunc(Vec.len(ck.out[0usize].const_vals))
+            Vec.push(inout ck.out[0usize].const_vals, cv)
+            let cid = u32.trunc(Vec.len(ck.out[0usize].consts))
+            Vec.push(
+                inout ck.out[0usize].consts,
+                sema_model.ConstInfo.{
+                    name: msym,
+                    decl_node: ast.INVALID_NODE,
+                    module_id: mod_id,
+                    ty: types.TY_I32,
+                    is_pub: false,
+                    val_idx: vidx,
+                    is_synthetic: true,
+                },
+            )
+            Vec.push(inout ck.c_headers[hdr_idx].macro_names, msym)
+            Vec.push(inout ck.c_headers[hdr_idx].macro_const_ids, cid)
+        }
+    }
+
+    // Register structs, unions, and typedef aliases to records.
+    let rn = Vec.len(parsed.records)
+    for ri in 0usize..rn {
+        let _ = ensure_c_header_struct(inout ck, hdr_idx, String.as_str(parsed.records[ri].name), inout strings)
+    }
+    let tn = Vec.len(parsed.typedefs)
+    for ti in 0usize..tn {
+        let tgt_str = String.as_str(parsed.typedefs[ti].target)
+        let tgt_sym = intern.intern(inout strings, tgt_str)
+        match find_c_header_struct(ck.c_headers[hdr_idx], tgt_sym) {
+            .Some(sty) => {
+                let alias_str = String.as_str(parsed.typedefs[ti].name)
+                let asym = intern.intern(inout strings, alias_str)
+                let sp = usize.from(types.payload_of(ck.out[0usize].types, sty))
+                if String.as_str(ck.out[0usize].types.structs[sp].extern_c_name) == tgt_str {
+                    ck.out[0usize].types.structs[sp].extern_c_name = String.from_str(alias_str)
+                }
+                match find_c_header_struct(ck.c_headers[hdr_idx], asym) {
+                    .Some(_) => {}
+                    .None => {
+                        Vec.push(inout ck.c_headers[hdr_idx].struct_names, asym)
+                        Vec.push(inout ck.c_headers[hdr_idx].struct_types, sty)
+                    }
+                }
+            }
+            .None => {}
+        }
+    }
+
+    // Register function prototypes.
+    let fn_n = Vec.len(parsed.funcs)
+    for fi in 0usize..fn_n {
+        let fn_name_str = String.as_str(parsed.funcs[fi].name)
+        let ret_ty = resolve_c_type_spec(inout ck, hdr_idx, parsed.funcs[fi].return_spec, inout strings)
+        var params = Vec.[sema_model.FnParamInfo].new()
+        let pn = Vec.len(parsed.funcs[fi].params)
+        for pi in 0usize..pn {
+            let pty = resolve_c_type_spec(inout ck, hdr_idx, parsed.funcs[fi].params[pi].type_spec, inout strings)
+            let pname_str = String.as_str(parsed.funcs[fi].params[pi].name)
+            let pname_sym = if Slice.len(pname_str) > 0usize {
+                intern.intern(inout strings, pname_str)
+            } else {
+                let gen = String.fmt("arg{}", u32.trunc(pi))
+                intern.intern(inout strings, String.as_str(gen))
+            }
+            Vec.push(
+                inout params,
+                sema_model.FnParamInfo.{ name: pname_sym, ty: pty, mode: types.PARAM_IN, local_id: 0u32 },
+            )
+        }
+        let fn_sym = intern.intern(inout strings, fn_name_str)
+        var c_needs = Vec.[u32].new()
+        Vec.push(inout c_needs, sema_model.CAP_FFI)
+        let fidx = u32.trunc(Vec.len(ck.out[0usize].fns))
+        Vec.push(
+            inout ck.out[0usize].fns,
+            sema_model.FnInfo.{
+                name: fn_sym,
+                decl_node: ast.INVALID_NODE,
+                module_id: mod_id,
+                params: move params,
+                return_type: ret_ty,
+                needs_caps: move c_needs,
+                fail_types: Vec.[u32].new(),
+                error_type: types.TY_ERROR,
+                is_pub: false,
+                has_body: false,
+                is_generic_inst: false,
+                is_impl_method: false,
+                is_extern_c: true,
+                is_from_header: true,
+                is_overlay_wrapper: false,
+                overlay_wrapper_idx: sema_model.INVALID_INDEX,
+                is_kernel: false,
+                kernel_idx: sema_model.INVALID_INDEX,
+                is_tailcall: false,
+                extern_symbol: String.from_str(fn_name_str),
+            },
+        )
+        Vec.push(inout ck.c_headers[hdr_idx].fn_names, fn_sym)
+        Vec.push(inout ck.c_headers[hdr_idx].fn_ids, fidx)
+    }
+}
+
+struct OverlayParamSpec {
+    mode: String,
+    len_param: String,
+    name: String,
+}
+
+pub fn process_overlay_c(
+    inout ck: sema_model.Checker,
+    in pool: ast.AstPool,
+    mod_id: u32,
+    decl: u32,
+    inout strings: intern.StringInterner,
+    inout diags: diag.DiagBag,
+) needs Alloc {
+    let raw_hdr = intern.get(strings, pool.names[usize.from(decl)])
+    let hdr_name = sema_model.unquote_string_literal(raw_hdr)
+    let is_pub = (pool.flags[usize.from(decl)] & ast.FLAG_PUB) != 0u32
+
+    var hdr_idx: usize = Vec.len(ck.c_headers)
+    for hi in 0usize..Vec.len(ck.c_headers) {
+        if (ck.c_headers[hi].module_id == mod_id) and (String.as_str(ck.c_headers[hi].header_name) == String.as_str(hdr_name)) {
+            hdr_idx = hi
+            break
+        }
+    }
+    if hdr_idx >= Vec.len(ck.c_headers) {
+        let msg = String.fmt("overlay c header '{}' has no matching cimport", String.as_str(hdr_name))
+        diag.error(inout diags, "E_SEMA_OVERLAY_UNKNOWN", ast.span_of(pool, decl), String.as_str(msg))
+        return
+    }
+
+    let start = pool.a[usize.from(decl)]
+    let count = pool.b[usize.from(decl)]
+    for idx in 0u32..count {
+        let item = sema_model.list_item(pool, start, idx)
+        if (item == ast.INVALID_NODE) or (pool.kinds[usize.from(item)] != ast.NODE_OVERLAY_ITEM) {
+            continue
+        }
+        let kind_str = intern.get(strings, pool.a[usize.from(item)])
+        let raw_text = intern.get(strings, pool.b[usize.from(item)])
+        let toks = c_header.tokenize_c_decl(raw_text)
+        let tn = Vec.len(toks)
+        if tn < 2usize { continue }
+
+        if kind_str == "struct" {
+            let sname = String.as_str(toks[1usize])
+            let ssym = intern.intern(inout strings, sname)
+            var is_lin = false
+            for ti in 2usize..tn {
+                if String.as_str(toks[ti]) == "linear" { is_lin = true }
+            }
+            var sty = types.TY_ERROR
+            match find_c_header_struct(ck.c_headers[hdr_idx], ssym) {
+                .Some(existing) => { sty = existing }
+                .None => {
+                    var si = types.make_struct_info(ssym, item, mod_id, is_pub)
+                    si.is_extern_c = true
+                    si.is_opaque = true
+                    si.extern_c_name = String.from_str(sname)
+                    sty = types.add_struct(inout ck.out[0usize].types, move si)
+                    Vec.push(inout ck.c_headers[hdr_idx].struct_names, ssym)
+                    Vec.push(inout ck.c_headers[hdr_idx].struct_types, sty)
+                }
+            }
+            if sty != types.TY_ERROR {
+                let sp_idx = usize.from(types.payload_of(ck.out[0usize].types, sty))
+                ck.out[0usize].types.structs[sp_idx].is_linear = is_lin
+                ck.out[0usize].types.structs[sp_idx].is_pub = is_pub
+                types.invalidate_property_cache(inout ck.out[0usize].types)
+                Vec.push(inout ck.envs[usize.from(mod_id)].type_names, ssym)
+                Vec.push(inout ck.envs[usize.from(mod_id)].type_ids, sty)
+                Vec.push(inout ck.envs[usize.from(mod_id)].type_is_pub, if is_pub { 1u8 } else { 0u8 })
+            }
+            continue
+        }
+
+        if kind_str == "const" {
+            let cname = String.as_str(toks[1usize])
+            let csym = intern.intern(inout strings, cname)
+            var alias_sym = csym
+            if (tn >= 4usize) and (String.as_str(toks[2usize]) == "as") {
+                alias_sym = intern.intern(inout strings, String.as_str(toks[3usize]))
+            }
+            match find_c_header_macro(ck.c_headers[hdr_idx], csym) {
+                .Some(cid) => {
+                    ck.out[0usize].consts[usize.from(cid)].is_pub = is_pub
+                    Vec.push(inout ck.envs[usize.from(mod_id)].const_names, alias_sym)
+                    Vec.push(inout ck.envs[usize.from(mod_id)].const_ids, cid)
+                }
+                .None => {
+                    let msg = String.fmt("overlay const '{}' not found in header '{}'", cname, String.as_str(hdr_name))
+                    diag.error(inout diags, "E_SEMA_OVERLAY_UNKNOWN", ast.span_of(pool, item), String.as_str(msg))
+                }
+            }
+            continue
+        }
+
+        if kind_str == "fn" {
+            let cname = String.as_str(toks[1usize])
+            let csym = intern.intern(inout strings, cname)
+            var cur: usize = 2usize
+            var wrap_name = String.from_str(cname)
+            if ((cur + 1usize) < tn) and (String.as_str(toks[cur]) == "as") {
+                wrap_name = String.from_str(String.as_str(toks[cur + 1usize]))
+                cur = cur + 2usize
+            }
+            var target_fn_idx = sema_model.INVALID_INDEX
+            match find_c_header_fn(ck.c_headers[hdr_idx], csym) {
+                .Some(fid) => { target_fn_idx = fid }
+                .None => {
+                    let msg = String.fmt("overlay function '{}' not found in header '{}'", cname, String.as_str(hdr_name))
+                    diag.error(inout diags, "E_SEMA_OVERLAY_UNKNOWN", ast.span_of(pool, item), String.as_str(msg))
+                    continue
+                }
+            }
+
+            var specs = Vec.[OverlayParamSpec].new()
+            if (cur < tn) and (String.as_str(toks[cur]) == "(") {
+                cur = cur + 1usize
+                loop {
+                    if (cur >= tn) or (String.as_str(toks[cur]) == ")") { break }
+                    var mode = String.from_str("in")
+                    var len_param = String.new()
+                    var pname = String.new()
+                    let t0 = String.as_str(toks[cur])
+                    if (t0 == "slice") or (t0 == "mut_slice") {
+                        mode = String.from_str(t0)
+                        cur = cur + 1usize
+                        if ((cur + 2usize) < tn) and (String.as_str(toks[cur]) == "(") {
+                            len_param = String.from_str(String.as_str(toks[cur + 1usize]))
+                            cur = cur + 3usize
+                        }
+                        if (cur < tn) and (String.as_str(toks[cur]) != ",") and (String.as_str(toks[cur]) != ")") {
+                            pname = String.from_str(String.as_str(toks[cur]))
+                            cur = cur + 1usize
+                        }
+                    } else if (t0 == "in") or (t0 == "inout") or (t0 == "move") or (t0 == "out") or (t0 == "nullable") or (t0 == "cstr") {
+                        mode = String.from_str(t0)
+                        cur = cur + 1usize
+                        if (cur < tn) and (String.as_str(toks[cur]) != ",") and (String.as_str(toks[cur]) != ")") {
+                            pname = String.from_str(String.as_str(toks[cur]))
+                            cur = cur + 1usize
+                        }
+                    } else {
+                        pname = String.from_str(t0)
+                        cur = cur + 1usize
+                    }
+                    Vec.push(inout specs, OverlayParamSpec.{ mode: move mode, len_param: move len_param, name: move pname })
+                    if (cur < tn) and (String.as_str(toks[cur]) == ",") {
+                        cur = cur + 1usize
+                    }
+                }
+                if (cur < tn) and (String.as_str(toks[cur]) == ")") {
+                    cur = cur + 1usize
+                }
+            }
+
+            var annot_owns = false
+            var annot_cstr = false
+            var annot_nullable_cstr = false
+            var err_kind: u8 = sema_model.OERR_NONE
+            loop {
+                if cur >= tn { break }
+                let kw = String.as_str(toks[cur])
+                if kw == "owns" {
+                    annot_owns = true
+                    cur = cur + 1usize
+                } else if kw == "releases" {
+                    cur = cur + 1usize
+                } else if (kw == "nullable") and ((cur + 1usize) < tn) and (String.as_str(toks[cur + 1usize]) == "cstr") {
+                    annot_nullable_cstr = true
+                    cur = cur + 2usize
+                } else if kw == "cstr" {
+                    annot_cstr = true
+                    cur = cur + 1usize
+                } else if (kw == "error") and ((cur + 3usize) < tn) and (String.as_str(toks[cur + 1usize]) == "(") {
+                    let ek = String.as_str(toks[cur + 2usize])
+                    if ek == "null" { err_kind = sema_model.OERR_NULL }
+                    else if ek == "nonzero" { err_kind = sema_model.OERR_NONZERO }
+                    else if ek == "negative" { err_kind = sema_model.OERR_NEGATIVE }
+                    cur = cur + 4usize
+                } else {
+                    cur = cur + 1usize
+                }
+            }
+
+            // Build Stria wrapper signature from C target params + overlay specs.
+            let tfn_i = usize.from(target_fn_idx)
+            let c_param_count = Vec.len(ck.out[0usize].fns[tfn_i].params)
+            var is_len_param = Vec.[u8].new()
+            var len_spec_idx = Vec.[usize].new()
+            Vec.resize(inout is_len_param, c_param_count, 0u8)
+            Vec.resize(inout len_spec_idx, c_param_count, 0usize)
+
+            for si in 0usize..Vec.len(specs) {
+                let sm = String.as_str(specs[si].mode)
+                if (sm == "slice") or (sm == "mut_slice") {
+                    let lp = String.as_str(specs[si].len_param)
+                    for ci in 0usize..c_param_count {
+                        if intern.equals_str(strings, ck.out[0usize].fns[tfn_i].params[ci].name, lp) {
+                            is_len_param[ci] = 1u8
+                            len_spec_idx[ci] = si
+                            break
+                        }
+                    }
+                }
+            }
+
+            var wrap_params = Vec.[sema_model.FnParamInfo].new()
+            var arg_maps = Vec.[sema_model.COverlayParamMap].new()
+            var out_types = Vec.[u32].new()
+            var spec_to_param = Vec.[u32].new()
+            Vec.resize(inout spec_to_param, Vec.len(specs), 0u32)
+            var spec_cur: usize = 0usize
+
+            for ci in 0usize..c_param_count {
+                let cp_ty = ck.out[0usize].fns[tfn_i].params[ci].ty
+                let cp_name = ck.out[0usize].fns[tfn_i].params[ci].name
+                if is_len_param[ci] != 0u8 {
+                    Vec.push(
+                        inout arg_maps,
+                        sema_model.COverlayParamMap.{
+                            kind: sema_model.OMAP_PASS_SLICE_LEN,
+                            stria_param_idx: u32.trunc(len_spec_idx[ci]),
+                            out_idx: 0u32,
+                            c_param_type: cp_ty,
+                        },
+                    )
+                    continue
+                }
+                let has_spec = spec_cur < Vec.len(specs)
+                let cur_spec = spec_cur
+                if has_spec { spec_cur = spec_cur + 1usize }
+                let smode = if has_spec { String.as_str(specs[cur_spec].mode) } else { "in" }
+                let psym = if has_spec and (!String.is_empty(specs[cur_spec].name)) {
+                    intern.intern(inout strings, String.as_str(specs[cur_spec].name))
+                } else {
+                    cp_name
+                }
+
+                if smode == "out" {
+                    var out_ty = types.TY_ERROR
+                    if types.kind_of(ck.out[0usize].types, cp_ty) == types.TK_CPTR {
+                        out_ty = ck.out[0usize].types.c_ptrs[usize.from(types.payload_of(ck.out[0usize].types, cp_ty))].pointee
+                    }
+                    let oidx = u32.trunc(Vec.len(out_types))
+                    Vec.push(inout out_types, out_ty)
+                    Vec.push(
+                        inout arg_maps,
+                        sema_model.COverlayParamMap.{ kind: sema_model.OMAP_PASS_OUT_ADDR, stria_param_idx: 0u32, out_idx: oidx, c_param_type: cp_ty },
+                    )
+                } else if (smode == "slice") or (smode == "mut_slice") {
+                    let is_mut = smode == "mut_slice"
+                    var elem_ty = types.TY_U8
+                    if types.kind_of(ck.out[0usize].types, cp_ty) == types.TK_CPTR {
+                        elem_ty = ck.out[0usize].types.c_ptrs[usize.from(types.payload_of(ck.out[0usize].types, cp_ty))].pointee
+                    }
+                    let slice_ty = if (!is_mut) and (elem_ty == types.TY_U8) {
+                        types.TY_STR
+                    } else {
+                        types.intern_view_slice(inout ck.out[0usize].types, elem_ty, is_mut)
+                    }
+                    let sp_idx = u32.trunc(Vec.len(wrap_params))
+                    if has_spec { spec_to_param[cur_spec] = sp_idx }
+                    let plid = sema_ownership.add_synthetic_param_local(inout ck, psym, slice_ty, types.PARAM_IN)
+                    Vec.push(inout wrap_params, sema_model.FnParamInfo.{ name: psym, ty: slice_ty, mode: types.PARAM_IN, local_id: plid })
+                    Vec.push(
+                        inout arg_maps,
+                        sema_model.COverlayParamMap.{ kind: sema_model.OMAP_PASS_SLICE_DATA, stria_param_idx: sp_idx, out_idx: 0u32, c_param_type: cp_ty },
+                    )
+                } else if smode == "cstr" {
+                    let sp_idx = u32.trunc(Vec.len(wrap_params))
+                    let plid = sema_ownership.add_synthetic_param_local(inout ck, psym, types.TY_CSTR, types.PARAM_IN)
+                    Vec.push(inout wrap_params, sema_model.FnParamInfo.{ name: psym, ty: types.TY_CSTR, mode: types.PARAM_IN, local_id: plid })
+                    Vec.push(
+                        inout arg_maps,
+                        sema_model.COverlayParamMap.{ kind: sema_model.OMAP_PASS_VAL, stria_param_idx: sp_idx, out_idx: 0u32, c_param_type: cp_ty },
+                    )
+                } else if smode == "nullable" {
+                    var inner_ty = cp_ty
+                    if types.kind_of(ck.out[0usize].types, cp_ty) == types.TK_CPTR {
+                        inner_ty = ck.out[0usize].types.c_ptrs[usize.from(types.payload_of(ck.out[0usize].types, cp_ty))].pointee
+                    }
+                    let opt_ty = types.intern_option(inout ck.out[0usize].types, inner_ty)
+                    let sp_idx = u32.trunc(Vec.len(wrap_params))
+                    let plid = sema_ownership.add_synthetic_param_local(inout ck, psym, opt_ty, types.PARAM_IN)
+                    Vec.push(inout wrap_params, sema_model.FnParamInfo.{ name: psym, ty: opt_ty, mode: types.PARAM_IN, local_id: plid })
+                    Vec.push(
+                        inout arg_maps,
+                        sema_model.COverlayParamMap.{ kind: sema_model.OMAP_PASS_NULLABLE_ADDR, stria_param_idx: sp_idx, out_idx: 0u32, c_param_type: cp_ty },
+                    )
+                } else {
+                    var stria_ty = cp_ty
+                    var pmode = types.PARAM_IN
+                    var map_kind = sema_model.OMAP_PASS_VAL
+                    if types.kind_of(ck.out[0usize].types, cp_ty) == types.TK_CPTR {
+                        let pte = ck.out[0usize].types.c_ptrs[usize.from(types.payload_of(ck.out[0usize].types, cp_ty))].pointee
+                        if (types.kind_of(ck.out[0usize].types, pte) == types.TK_STRUCT) and
+                            ck.out[0usize].types.structs[usize.from(types.payload_of(ck.out[0usize].types, pte))].is_opaque {
+                            stria_ty = pte
+                            map_kind = sema_model.OMAP_PASS_OPAQUE_PTR
+                            if smode == "move" { pmode = types.PARAM_MOVE }
+                            else if smode == "inout" { pmode = types.PARAM_INOUT }
+                            else { pmode = types.PARAM_IN_BORROW }
+                        } else if smode == "inout" {
+                            stria_ty = pte
+                            pmode = types.PARAM_INOUT
+                            map_kind = sema_model.OMAP_PASS_ADDR_INOUT
+                        } else if smode == "in" {
+                            stria_ty = pte
+                            pmode = types.PARAM_IN_BORROW
+                            map_kind = sema_model.OMAP_PASS_ADDR_IN
+                        }
+                    } else if smode == "move" {
+                        pmode = types.PARAM_MOVE
+                    } else if smode == "inout" {
+                        pmode = types.PARAM_INOUT
+                    }
+                    let sp_idx = u32.trunc(Vec.len(wrap_params))
+                    let plid = sema_ownership.add_synthetic_param_local(inout ck, psym, stria_ty, pmode)
+                    Vec.push(inout wrap_params, sema_model.FnParamInfo.{ name: psym, ty: stria_ty, mode: pmode, local_id: plid })
+                    Vec.push(
+                        inout arg_maps,
+                        sema_model.COverlayParamMap.{ kind: map_kind, stria_param_idx: sp_idx, out_idx: 0u32, c_param_type: cp_ty },
+                    )
+                }
+            }
+
+            // Resolve slice-length parameter indices after all slice parameters are mapped.
+            for ami in 0usize..Vec.len(arg_maps) {
+                if arg_maps[ami].kind == sema_model.OMAP_PASS_SLICE_LEN {
+                    let sidx = usize.from(arg_maps[ami].stria_param_idx)
+                    if sidx < Vec.len(spec_to_param) {
+                        arg_maps[ami].stria_param_idx = spec_to_param[sidx]
+                    }
+                }
+            }
+
+            let c_ret = ck.out[0usize].fns[tfn_i].return_type
+            var wrap_ret = c_ret
+            var owned_ret_ty = types.TY_ERROR
+            if annot_owns and (types.kind_of(ck.out[0usize].types, c_ret) == types.TK_CPTR) {
+                owned_ret_ty = ck.out[0usize].types.c_ptrs[usize.from(types.payload_of(ck.out[0usize].types, c_ret))].pointee
+                wrap_ret = owned_ret_ty
+            } else if annot_nullable_cstr {
+                wrap_ret = types.intern_option(inout ck.out[0usize].types, types.TY_STR)
+            } else if annot_cstr {
+                wrap_ret = types.TY_STR
+            } else if (err_kind == sema_model.OERR_NONZERO) or (err_kind == sema_model.OERR_NEGATIVE) {
+                wrap_ret = types.TY_UNIT
+            }
+
+            let out_n = Vec.len(out_types)
+            if out_n == 1usize {
+                wrap_ret = out_types[0usize]
+            } else if out_n > 1usize {
+                wrap_ret = types.intern_tuple(inout ck.out[0usize].types, Vec.as_slice(out_types))
+            }
+
+            var fail_types = Vec.[u32].new()
+            var err_ty = types.TY_ERROR
+            if err_kind != sema_model.OERR_NONE {
+                err_ty = ck.out[0usize].c_error_type
+                Vec.push(inout fail_types, err_ty)
+            }
+
+            let wrap_sym = intern.intern(inout strings, String.as_str(wrap_name))
+            let wrap_fn_idx = u32.trunc(Vec.len(ck.out[0usize].fns))
+            let wrap_info_idx = u32.trunc(Vec.len(ck.out[0usize].c_overlay_infos))
+            Vec.push(
+                inout ck.out[0usize].fns,
+                sema_model.FnInfo.{
+                    name: wrap_sym,
+                    decl_node: item,
+                    module_id: mod_id,
+                    params: move wrap_params,
+                    return_type: wrap_ret,
+                    needs_caps: Vec.[u32].new(),
+                    fail_types: move fail_types,
+                    error_type: err_ty,
+                    is_pub: is_pub,
+                    has_body: true,
+                    is_generic_inst: false,
+                    is_impl_method: false,
+                    is_extern_c: false,
+                    is_from_header: false,
+                    is_overlay_wrapper: true,
+                    overlay_wrapper_idx: wrap_info_idx,
+                    is_kernel: false,
+                    kernel_idx: sema_model.INVALID_INDEX,
+                    is_tailcall: false,
+                    extern_symbol: String.from_str(cname),
+                },
+            )
+            Vec.push(
+                inout ck.out[0usize].c_overlay_infos,
+                sema_model.COverlayWrapperInfo.{
+                    fn_idx: wrap_fn_idx,
+                    target_fn_idx: target_fn_idx,
+                    c_symbol: String.from_str(cname),
+                    header_name: String.from_str(String.as_str(hdr_name)),
+                    wraps_owned_return: annot_owns,
+                    owned_return_type: owned_ret_ty,
+                    wraps_cstr_return: annot_cstr,
+                    wraps_nullable_cstr_return: annot_nullable_cstr,
+                    error_kind: err_kind,
+                    error_type: err_ty,
+                    c_arg_maps: move arg_maps,
+                    out_types: move out_types,
+                },
+            )
+            Vec.push(inout ck.envs[usize.from(mod_id)].fn_names, wrap_sym)
+            Vec.push(inout ck.envs[usize.from(mod_id)].fn_ids, wrap_fn_idx)
+        }
+    }
+}
