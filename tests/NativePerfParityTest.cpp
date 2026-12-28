@@ -1377,14 +1377,17 @@ fn main() -> i32 {
         // Check that no inline trap-message setup or call sits inside the hot loop body.
         EXPECT_EQ(hotWindow.find("lea    rdi,[rip+"), std::string_view::npos) << "hot loop:\n" << hotWindow;
         EXPECT_EQ(hotWindow.find("\tcall"), std::string_view::npos) << "hot loop:\n" << hotWindow;
-        // Check that an outlined cold-trap stub follows checked_sum's epilogue ret.
+        // Check that traps jump out-of-line to shared runtime stubs without per-function stub copies after ret.
+        EXPECT_NE(hotWindow.find("\tjb "), std::string_view::npos)
+            << "expected out-of-line cold-trap jump in hot loop:\n"
+            << hotWindow;
         const size_t retPos = disRes.stdoutText.find("\tret", markPos);
         ASSERT_NE(retPos, std::string::npos) << "expected ret after checked_sum loop";
-        const size_t coldLen = std::min<size_t>(600U, disRes.stdoutText.size() - retPos);
-        const std::string_view coldWindow(disRes.stdoutText.data() + retPos, coldLen);
-        EXPECT_NE(coldWindow.find("lea    rdi,[rip+"), std::string_view::npos)
-            << "expected outlined cold-trap stub after checked_sum ret:\n"
-            << coldWindow;
+        const size_t postLen = std::min<size_t>(120U, disRes.stdoutText.size() - retPos);
+        const std::string_view postWindow(disRes.stdoutText.data() + retPos, postLen);
+        EXPECT_EQ(postWindow.find("lea    rdi,[rip+"), std::string_view::npos)
+            << "expected no duplicate per-function cold-trap stub right after checked_sum ret:\n"
+            << postWindow;
     }
 
     struct OutlinedTrapCase
@@ -4531,7 +4534,7 @@ pub fn api_mul(a: i32, b: i32) -> i32 {
     ASSERT_TRUE(StriaTest::writeTextFile(tinySrc, kTinySrc));
     ASSERT_TRUE(StriaTest::writeTextFile(libSrc, kLibSrc));
 
-    const StriaTest::ScopedSetEnv setStd("STRIA_STD_DIR", selfHost->stdDir.string());
+    const StriaTest::ScopedSetEnv setStd("STRIA_STD_DIR", (std::filesystem::path(STRIA_SOURCE_DIR) / "std").string());
     {
         const StriaTest::ScopedSetEnv emptyPath("PATH", "");
         const ProcResult execBuild =
@@ -4839,7 +4842,7 @@ fn main() -> i32 needs Alloc {
     const auto cBin = guard.path() / "inline_parity_c";
     ASSERT_TRUE(StriaTest::writeTextFile(srcPath, kInlineParitySrc));
 
-    const StriaTest::ScopedSetEnv setStd("STRIA_STD_DIR", selfHost->stdDir.string());
+    const StriaTest::ScopedSetEnv setStd("STRIA_STD_DIR", (std::filesystem::path(STRIA_SOURCE_DIR) / "std").string());
     {
         const StriaTest::ScopedSetEnv emptyPath("PATH", "");
         const ProcResult natBuild =
@@ -5193,7 +5196,7 @@ fn main() -> i32 needs Alloc {
 
     const auto natBin = guard.path() / "reg_pkg_nat";
     const auto cBin = guard.path() / "reg_pkg_c";
-    const StriaTest::ScopedSetEnv setStd("STRIA_STD_DIR", selfHost->stdDir.string());
+    const StriaTest::ScopedSetEnv setStd("STRIA_STD_DIR", (std::filesystem::path(STRIA_SOURCE_DIR) / "std").string());
     {
         const StriaTest::ScopedSetEnv emptyPath("PATH", "");
         const ProcResult natBuild =
@@ -5223,6 +5226,302 @@ fn main() -> i32 needs Alloc {
     EXPECT_NE(natBytes.find("LIVE_MOD_CNST_2!"), std::string::npos);
     EXPECT_NE(natBytes.find("LIVE_CONTRACT_FN_3344"), std::string::npos);
     EXPECT_NE(natBytes.find("LIVE_TABLE_WORKER_5566"), std::string::npos);
+}
+
+TEST(NativePerfParityTest, StructVecOuterRegBorrowingAndCountedForVersioningSoundnessAndDisasm)
+{
+    const auto selfHost = StriaTest::ensureSelfHostNative();
+    ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
+
+    const auto dir = StriaTest::makeUniqueTempDir("stria_struct_vec_borrow_for");
+    ASSERT_FALSE(dir.empty());
+    const StriaTest::TempDirGuard guard(dir);
+    constexpr std::string_view kOkSrc = R"(module struct_vec_opt_ok
+import std/io as io
+
+struct Columns {
+    next_idx: Vec[i32],
+    a: Vec[f32],
+    b: Vec[f32],
+    c: Vec[f32],
+    d: Vec[f32],
+    marks: Vec[u32],
+    flags: Vec[u8],
+    tags: Vec[u64],
+}
+
+fn fill_and_clear(inout cols: Columns, n: usize, seed: u32) -> u64 {
+    for i in 0usize..n {
+        cols.marks[i] = 0x13579BDFu32
+        cols.flags[i] = 7u8
+        cols.tags[i] = 0u64
+    }
+    var acc: u64 = 0u64
+    for i in 0usize..n {
+        let v = seed +% u32.trunc(i)
+        cols.marks[i] = v
+        cols.flags[i] = u8.trunc(v & 0xFFu32)
+        cols.tags[i] = u64.from(v) *% 3u64
+        acc = acc +% cols.tags[i] +% u64.from(cols.flags[i])
+    }
+    acc
+}
+
+// Saturates outer GP registers around a rotated inner loop with boolean short-circuiting and early break.
+fn walk_with_pressure(in cols: Columns, heads: view [i32], limit: u32) -> u64 {
+    var total: u64 = 0u64
+    var o1: u64 = 11u64
+    var o2: u64 = 23u64
+    var o3: u64 = 37u64
+    var o4: u64 = 53u64
+    var o5: u64 = 71u64
+    var o6: u64 = 89u64
+    let hn = Slice.len(heads)
+    for hi in 0usize..hn {
+        var cur = heads[hi]
+        var seen: u32 = 0u32
+        var sum_a: f32 = 0.0f32
+        var sum_b: f32 = 0.0f32
+        loop {
+            if (cur < 0) or (seen >= limit) {
+                break
+            }
+            let j = usize.from(cur)
+            cur = cols.next_idx[j]
+            let x = cols.a[j] + cols.b[j]
+            let y = cols.c[j] - cols.d[j]
+            if (x > 0.25f32) and (y < 100.0f32) {
+                sum_a = sum_a + x
+                sum_b = sum_b + y
+                seen = seen + 1u32
+                if u64.from(seen) == u64.from(hn) {
+                    o1 = o1 +% u64.from(hn)
+                }
+                if seen == 5u32 {
+                    break
+                }
+            }
+        }
+        o1 = o1 +% u64.from(seen) +% u64.from(hi)
+        o2 = o2 ^ (o1 *% 3u64)
+        o3 = o3 +% (o2 >> 1u64)
+        o4 = o4 ^ o3
+        o5 = o5 +% o4
+        o6 = o6 ^ o5
+        total = total +% u64.from(bitcast.[u32](sum_a)) +% u64.from(bitcast.[u32](sum_b)) +% o6
+    }
+    total +% o1 +% o2 +% o3 +% o4 +% o5 +% o6
+}
+
+fn main() -> i32 needs Alloc {
+    let n: usize = 32usize
+    var cols = Columns.{
+        next_idx: Vec.[i32].with_capacity(n),
+        a: Vec.[f32].with_capacity(n),
+        b: Vec.[f32].with_capacity(n),
+        c: Vec.[f32].with_capacity(n),
+        d: Vec.[f32].with_capacity(n),
+        marks: Vec.[u32].with_capacity(n),
+        flags: Vec.[u8].with_capacity(n),
+        tags: Vec.[u64].with_capacity(n),
+    }
+    for i in 0usize..n {
+        let nxt = if i == 0usize { -1 } else { i32.trunc(i - 1usize) }
+        Vec.push(inout cols.next_idx, nxt)
+        Vec.push(inout cols.a, f32.from(i) * 0.5f32 + 0.1f32)
+        Vec.push(inout cols.b, f32.from(i) * 0.25f32 + 0.2f32)
+        Vec.push(inout cols.c, f32.from(i) * 1.5f32)
+        Vec.push(inout cols.d, f32.from(i) * 0.125f32)
+        Vec.push(inout cols.marks, 0u32)
+        Vec.push(inout cols.flags, 0u8)
+        Vec.push(inout cols.tags, 0u64)
+    }
+    io.println(fill_and_clear(inout cols, n, 42u32))
+    let heads: [i32; 4] = [31, 15, 7, 3]
+    io.println(walk_with_pressure(in cols, Slice.as_view(heads), 4u32))
+    io.println(walk_with_pressure(in cols, Slice.as_view(heads), 10u32))
+    0
+}
+)";
+
+    const auto okSrc = guard.path() / "sv_ok.stria";
+    const auto okNat = guard.path() / "sv_ok_nat";
+    const auto okC = guard.path() / "sv_ok_c11";
+    ASSERT_TRUE(StriaTest::writeTextFile(okSrc, kOkSrc));
+
+    const StriaTest::ScopedSetEnv setStd("STRIA_STD_DIR", (std::filesystem::path(STRIA_SOURCE_DIR) / "std").string());
+    {
+        const StriaTest::ScopedSetEnv emptyPath("PATH", "");
+        const ProcResult natBuild =
+            runCommand({selfHost->native.string(), "build-native", okSrc.string(), "-o", okNat.string()});
+        ASSERT_EQ(natBuild.exitCode, 0) << natBuild.stderrText;
+        EXPECT_TRUE(natBuild.stderrText.empty()) << natBuild.stderrText;
+    }
+    const ProcResult cBuild = runCommand({STRIA_BIN_PATH, "build", okSrc.string(), "-o", okC.string()});
+    ASSERT_EQ(cBuild.exitCode, 0) << cBuild.stderrText;
+
+    const ProcResult natRun = runCommand({okNat.string()});
+    const ProcResult cRun = runCommand({okC.string()});
+    ASSERT_EQ(natRun.exitCode, 0) << natRun.stderrText;
+    ASSERT_EQ(cRun.exitCode, 0) << cRun.stderrText;
+    EXPECT_EQ(natRun.stdoutText, cRun.stdoutText);
+
+    if (StriaTest::hasExecutableInPath("objdump")) {
+        const ProcResult disRes = runCommand({"objdump", "-D", "-b", "binary", "-m", "i386:x86-64", "-M", "intel",
+                                              "--adjust-vma=0x400000", okNat.string()});
+        ASSERT_EQ(disRes.exitCode, 0) << disRes.stderrText;
+        // Verify counted `for` struct-Vec versioning emits direct SIB immediate stores with zero bounds traps.
+        const size_t markPos = disRes.stdoutText.find("0x13579bdf");
+        ASSERT_NE(markPos, std::string::npos) << "expected sentinel 0x13579bdf in fill_and_clear";
+        const size_t jnePos = disRes.stdoutText.find("\tjne ", markPos);
+        ASSERT_NE(jnePos, std::string::npos) << "expected unrolled back-edge jne after 0x13579bdf";
+        ASSERT_LT(jnePos - markPos, 1800U) << "expected compact 4x unrolled loop before jne";
+        const size_t fillLen = std::min<size_t>((jnePos - markPos) + 32U, disRes.stdoutText.size() - markPos);
+        const std::string_view fillWindow(disRes.stdoutText.data() + markPos, fillLen);
+        EXPECT_NE(fillWindow.find("BYTE PTR ["), std::string_view::npos) << fillWindow;
+        EXPECT_NE(fillWindow.find("QWORD PTR ["), std::string_view::npos) << fillWindow;
+        EXPECT_EQ(fillWindow.find("\tjae "), std::string_view::npos)
+            << "expected zero bounds traps inside versioned counted for loop:\n"
+            << fillWindow;
+        // Verify the backward loop branch uses the 2-byte rel8 encoding (`75 xx`).
+        const size_t jneLineStart = disRes.stdoutText.rfind('\n', jnePos);
+        ASSERT_NE(jneLineStart, std::string::npos);
+        const size_t jneLineOff = jneLineStart + 1U;
+        const size_t jneLineLen =
+            std::min<size_t>((jnePos - jneLineStart) + 16U, disRes.stdoutText.size() - jneLineOff);
+        const std::string_view jneLine(disRes.stdoutText.data() + jneLineOff, jneLineLen);
+        EXPECT_NE(jneLine.find("\t75 "), std::string_view::npos) << "expected 2-byte rel8 jne back-edge:\n" << jneLine;
+    }
+
+    // Regression: counted `for` fallback loop with repeated GVN expression must not read fast-path GVN slots.
+    constexpr std::string_view kFallbackGvnSrc = R"(module struct_vec_fallback_gvn
+import std/io as io
+struct Cols {
+    a: Vec[u32],
+    b: Vec[u32],
+}
+fn sum_fallback_gvn(inout c: Cols, n: usize, k: u64) -> u64 {
+    var acc: u64 = 0u64
+    for i in 0usize..n {
+        let g1 = (k *% 7u64) +% 13u64
+        let g2 = (k *% 7u64) +% 13u64
+        c.a[i] = u32.trunc(g1 +% g2 +% u64.from(i))
+        acc = acc +% u64.from(c.a[i])
+        if (i + 1usize) == 4usize {
+            break
+        }
+        c.b[i] = c.a[i]
+    }
+    acc
+}
+fn main() -> i32 needs Alloc {
+    var c = Cols.{ a: Vec.[u32].with_capacity(8usize), b: Vec.[u32].with_capacity(4usize) }
+    Vec.resize(inout c.a, 8usize, 0u32)
+    Vec.resize(inout c.b, 4usize, 0u32)
+    io.println(sum_fallback_gvn(inout c, 8usize, 29u64))
+    0
+}
+)";
+    const auto fbGvnSrc = guard.path() / "sv_fb_gvn.stria";
+    const auto fbGvnNat = guard.path() / "sv_fb_gvn_nat";
+    const auto fbGvnC = guard.path() / "sv_fb_gvn_c11";
+    ASSERT_TRUE(StriaTest::writeTextFile(fbGvnSrc, kFallbackGvnSrc));
+    {
+        const StriaTest::ScopedSetEnv emptyPath("PATH", "");
+        const ProcResult b =
+            runCommand({selfHost->native.string(), "build-native", fbGvnSrc.string(), "-o", fbGvnNat.string()});
+        ASSERT_EQ(b.exitCode, 0) << b.stderrText;
+    }
+    const ProcResult bFbC = runCommand({STRIA_BIN_PATH, "build", fbGvnSrc.string(), "-o", fbGvnC.string()});
+    ASSERT_EQ(bFbC.exitCode, 0) << bFbC.stderrText;
+    const ProcResult rFbNat = runCommand({fbGvnNat.string()});
+    const ProcResult rFbC = runCommand({fbGvnC.string()});
+    ASSERT_EQ(rFbNat.exitCode, 0) << rFbNat.stderrText;
+    ASSERT_EQ(rFbC.exitCode, 0) << rFbC.stderrText;
+    EXPECT_EQ(rFbNat.stdoutText, rFbC.stdoutText);
+
+    // Fail-closed OOB test: shorter column in counted `for` must fall back to checked loop and trap.
+    constexpr std::string_view kShortForSrc = R"(module struct_vec_short_for
+struct Cols {
+    a: Vec[u32],
+    b: Vec[u8],
+}
+fn zero_both(inout c: Cols, n: usize) {
+    for i in 0usize..n {
+        c.a[i] = 1u32
+        c.b[i] = 2u8
+    }
+}
+fn main() -> i32 needs Alloc {
+    var c = Cols.{ a: Vec.[u32].with_capacity(8usize), b: Vec.[u8].with_capacity(4usize) }
+    Vec.resize(inout c.a, 8usize, 0u32)
+    Vec.resize(inout c.b, 4usize, 0u8)
+    zero_both(inout c, 8usize)
+    0
+}
+)";
+    const auto shortForSrc = guard.path() / "sv_short_for.stria";
+    const auto shortForNat = guard.path() / "sv_short_for_nat";
+    ASSERT_TRUE(StriaTest::writeTextFile(shortForSrc, kShortForSrc));
+    {
+        const StriaTest::ScopedSetEnv emptyPath("PATH", "");
+        const ProcResult b =
+            runCommand({selfHost->native.string(), "build-native", shortForSrc.string(), "-o", shortForNat.string()});
+        ASSERT_EQ(b.exitCode, 0) << b.stderrText;
+    }
+    const ProcResult rShortFor = runCommand({shortForNat.string()});
+    EXPECT_NE(rShortFor.exitCode, 0);
+    EXPECT_NE(rShortFor.stderrText.find("stria trap: index out of bounds"), std::string::npos) << rShortFor.stderrText;
+
+    // Fail-closed OOB test: shorter sibling Vec in rotated inner `loop` must fall back to checked loop and trap.
+    constexpr std::string_view kShortLoopSrc = R"(module struct_vec_short_loop
+struct Cols {
+    next_idx: Vec[i32],
+    a: Vec[f32],
+    b: Vec[f32],
+}
+fn sum_chain(in c: Cols, start: i32) -> f32 {
+    var cur = start
+    var acc: f32 = 0.0f32
+    var seen: u32 = 0u32
+    loop {
+        if (cur < 0) or (seen >= 10u32) { break }
+        let j = usize.from(cur)
+        cur = c.next_idx[j]
+        acc = acc + c.a[j] + c.b[j]
+        seen = seen + 1u32
+    }
+    acc
+}
+fn main() -> i32 needs Alloc {
+    var c = Cols.{
+        next_idx: Vec.[i32].with_capacity(4usize),
+        a: Vec.[f32].with_capacity(4usize),
+        b: Vec.[f32].with_capacity(2usize),
+    }
+    Vec.push(inout c.next_idx, -1)
+    Vec.push(inout c.next_idx, 0)
+    Vec.push(inout c.next_idx, 1)
+    Vec.push(inout c.next_idx, 2)
+    Vec.resize(inout c.a, 4usize, 1.0f32)
+    Vec.resize(inout c.b, 2usize, 1.0f32)
+    let _ = sum_chain(in c, 3)
+    0
+}
+)";
+    const auto shortLoopSrc = guard.path() / "sv_short_loop.stria";
+    const auto shortLoopNat = guard.path() / "sv_short_loop_nat";
+    ASSERT_TRUE(StriaTest::writeTextFile(shortLoopSrc, kShortLoopSrc));
+    {
+        const StriaTest::ScopedSetEnv emptyPath("PATH", "");
+        const ProcResult b =
+            runCommand({selfHost->native.string(), "build-native", shortLoopSrc.string(), "-o", shortLoopNat.string()});
+        ASSERT_EQ(b.exitCode, 0) << b.stderrText;
+    }
+    const ProcResult rShortLoop = runCommand({shortLoopNat.string()});
+    EXPECT_NE(rShortLoop.exitCode, 0);
+    EXPECT_NE(rShortLoop.stderrText.find("stria trap: index out of bounds"), std::string::npos)
+        << rShortLoop.stderrText;
 }
 
 #endif

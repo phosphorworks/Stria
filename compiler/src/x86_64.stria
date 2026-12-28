@@ -527,6 +527,13 @@ pub fn mov_m32_sib_i32(inout cb: CodeBuf, base: u8, idx: u8, scale: u8, disp: i3
     emit_u32(inout cb, imm)
 }
 
+pub fn mov_m64_sib_i32(inout cb: CodeBuf, base: u8, idx: u8, scale: u8, disp: i32, imm: i32) needs Alloc {
+    emit_rex(inout cb, true, 0u8, idx, base, false)
+    emit_u8(inout cb, 0xC7u8)
+    emit_mem_sib(inout cb, 0u8, base, idx, scale, disp)
+    emit_i32(inout cb, imm)
+}
+
 pub fn mov_rm32_sib(inout cb: CodeBuf, dst: u8, base: u8, idx: u8, scale: u8, disp: i32) needs Alloc {
     emit_rex(inout cb, false, dst, idx, base, false)
     emit_u8(inout cb, 0x8Bu8)
@@ -828,8 +835,21 @@ pub fn sub_ri64(inout cb: CodeBuf, dst: u8, imm: i32) needs Alloc { emit_alu_ri(
 pub fn sub_ri32(inout cb: CodeBuf, dst: u8, imm: i32) needs Alloc { emit_alu_ri(inout cb, false, 5u8, dst, imm) }
 pub fn xor_ri64(inout cb: CodeBuf, dst: u8, imm: i32) needs Alloc { emit_alu_ri(inout cb, true, 6u8, dst, imm) }
 pub fn xor_ri32(inout cb: CodeBuf, dst: u8, imm: i32) needs Alloc { emit_alu_ri(inout cb, false, 6u8, dst, imm) }
-pub fn cmp_ri64(inout cb: CodeBuf, lhs: u8, imm: i32) needs Alloc { emit_alu_ri(inout cb, true, 7u8, lhs, imm) }
-pub fn cmp_ri32(inout cb: CodeBuf, lhs: u8, imm: i32) needs Alloc { emit_alu_ri(inout cb, false, 7u8, lhs, imm) }
+pub fn cmp_ri64(inout cb: CodeBuf, lhs: u8, imm: i32) needs Alloc {
+    if imm == 0 {
+        test_rr64(inout cb, lhs, lhs)
+        return
+    }
+    emit_alu_ri(inout cb, true, 7u8, lhs, imm)
+}
+
+pub fn cmp_ri32(inout cb: CodeBuf, lhs: u8, imm: i32) needs Alloc {
+    if imm == 0 {
+        test_rr32(inout cb, lhs, lhs)
+        return
+    }
+    emit_alu_ri(inout cb, false, 7u8, lhs, imm)
+}
 
 pub fn inc_r64(inout cb: CodeBuf, dst: u8) needs Alloc {
     emit_rex(inout cb, true, 0u8, 0u8, dst, false)
@@ -1199,6 +1219,15 @@ pub fn cmovcc64(inout cb: CodeBuf, cc: u8, dst: u8, src: u8) needs Alloc {
 // ============================================================================
 
 pub fn jmp_label(inout cb: CodeBuf, lbl: u32) needs Alloc {
+    let li = usize.from(lbl)
+    if (li < Vec.len(cb.labels)) and (cb.labels[li] != INVALID_POS) {
+        let rel = i64.from(cb.labels[li]) - i64.from(pos(cb) + 2u32)
+        if (rel >= -128i64) and (rel <= 127i64) {
+            emit_u8(inout cb, 0xEBu8)
+            emit_u8(inout cb, u8.trunc(bitcast.[u32](i32.trunc(rel)) & 0xFFu32))
+            return
+        }
+    }
     emit_u8(inout cb, 0xE9u8)
     let patch_off = pos(cb)
     emit_i32(inout cb, 0)
@@ -1207,6 +1236,15 @@ pub fn jmp_label(inout cb: CodeBuf, lbl: u32) needs Alloc {
 }
 
 pub fn jcc_label(inout cb: CodeBuf, cc: u8, lbl: u32) needs Alloc {
+    let li = usize.from(lbl)
+    if (li < Vec.len(cb.labels)) and (cb.labels[li] != INVALID_POS) {
+        let rel = i64.from(cb.labels[li]) - i64.from(pos(cb) + 2u32)
+        if (rel >= -128i64) and (rel <= 127i64) {
+            emit_u8(inout cb, 0x70u8 | (cc & 0x0Fu8))
+            emit_u8(inout cb, u8.trunc(bitcast.[u32](i32.trunc(rel)) & 0xFFu32))
+            return
+        }
+    }
     emit_u8(inout cb, 0x0Fu8)
     emit_u8(inout cb, 0x80u8 | (cc & 0x0Fu8))
     let patch_off = pos(cb)
@@ -2645,6 +2683,39 @@ test "x86_64 packed SSE2, SIB float, and VEX/FMA encoders match GNU as byte-for-
     ]
     assert(Vec.len(b.bytes) == 148usize)
     for i in 0usize..148usize {
+        assert(b.bytes[i] == exp[i])
+    }
+}
+
+test "x86_64 compact zero compare, backward rel8 branches, and mov_m64_sib_i32" {
+    var b = new_buf()
+    // cmp_ri64(RAX, 0) -> test rax, rax (48 85 C0)
+    cmp_ri64(inout b, RAX, 0)
+    // cmp_ri32(R8, 0) -> test r8d, r8d (45 85 C0)
+    cmp_ri32(inout b, R8, 0)
+    // mov qword ptr [rcx + rbx*8], 0 -> 48 C7 04 D9 00 00 00 00
+    mov_m64_sib_i32(inout b, RCX, RBX, 8u8, 0, 0)
+    // mov qword ptr [r8 + r9*8 + 16], -1 -> 4B C7 44 C8 10 FF FF FF FF
+    mov_m64_sib_i32(inout b, R8, R9, 8u8, 16, -1)
+    let lp = new_label(inout b)
+    bind_label(inout b, lp)
+    nop(inout b)
+    // jcc_label(CC_NE, lp) -> 75 FD (-3)
+    jcc_label(inout b, CC_NE, lp)
+    // jmp_label(lp) -> EB FB (-5)
+    jmp_label(inout b, lp)
+    assert(patch_labels(inout b))
+    let exp: [u8; 28] = [
+        0x48u8, 0x85u8, 0xC0u8,
+        0x45u8, 0x85u8, 0xC0u8,
+        0x48u8, 0xC7u8, 0x04u8, 0xD9u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x4Bu8, 0xC7u8, 0x44u8, 0xC8u8, 0x10u8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+        0x90u8,
+        0x75u8, 0xFDu8,
+        0xEBu8, 0xFBu8,
+    ]
+    assert(Vec.len(b.bytes) == 28usize)
+    for i in 0usize..28usize {
         assert(b.bytes[i] == exp[i])
     }
 }
