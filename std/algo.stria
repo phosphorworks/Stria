@@ -387,9 +387,241 @@ pub fn sort[T: Plain + traits.Ord](inout xs: view mut [T]) {
     sort_by.[T](inout xs, |in a, in b| T.cmp(in a, in b))
 }
 
+// Sorts a mutable slice in ascending order of keys extracted by key_fn.
+pub fn sort_by_key[T: Plain, K: traits.Ord](inout xs: view mut [T], key_fn: fn(in T) -> K) {
+    sort_by.[T](inout xs, |in a, in b| {
+        let ka = key_fn(in a)
+        let kb = key_fn(in b)
+        K.cmp(in ka, in kb)
+    })
+}
+
+// Stably sorts a mutable slice in ascending order of keys extracted by key_fn.
+pub fn sort_stable_by_key[T: Plain, K: traits.Ord](inout xs: view mut [T], key_fn: fn(in T) -> K) needs Alloc {
+    sort_stable_by.[T](inout xs, |in a, in b| {
+        let ka = key_fn(in a)
+        let kb = key_fn(in b)
+        K.cmp(in ka, in kb)
+    })
+}
+
 // Sorts a mutable f64 slice using IEEE-754 total order so NaNs and signed zeros order deterministically.
 pub fn sort_f64(inout xs: view mut [f64]) {
     sort_by(inout xs, cmp_f64_total)
+}
+
+// Partitions xs so xs[nth] holds the nth smallest element under cmp, with <= before and >= after.
+// Uses iterative introselect (3-way quickselect with heapsort fallback) for O(n) average and guaranteed O(n log n) worst case.
+pub fn select_nth_unstable_by[T: Plain](inout xs: view mut [T], nth: usize, cmp: fn(in T, in T) -> i32) {
+    let n = Slice.len(xs)
+    assert(nth < n)
+    if n <= 1usize {
+        return
+    }
+    var lo: usize = 0usize
+    var hi = n
+    var depth = log2_floor_usize(n) * 2u32
+    loop {
+        let len = hi - lo
+        if len <= INSERTION_THRESHOLD {
+            insertion_sort_range(inout xs, lo, hi, cmp)
+            return
+        }
+        if depth == 0u32 {
+            heapsort_range(inout xs, lo, hi, cmp)
+            return
+        }
+        let mid = lo + (len / 2usize)
+        let last = hi - 1usize
+        if cmp(in xs[mid], in xs[lo]) < 0 {
+            slice.swap(inout xs, lo, mid)
+        }
+        if cmp(in xs[last], in xs[lo]) < 0 {
+            slice.swap(inout xs, lo, last)
+        }
+        if cmp(in xs[last], in xs[mid]) < 0 {
+            slice.swap(inout xs, mid, last)
+        }
+        let pivot = xs[mid]
+
+        // 3-way Dutch National Flag partition: [lo..lt) < pivot, [lt..gt) == pivot, [gt..hi) > pivot.
+        var lt = lo
+        var i = lo
+        var gt = hi
+        loop {
+            if i >= gt {
+                break
+            }
+            let ord = cmp(in xs[i], in pivot)
+            if ord < 0 {
+                slice.swap(inout xs, lt, i)
+                lt = lt + 1usize
+                i = i + 1usize
+            } else if ord > 0 {
+                gt = gt - 1usize
+                slice.swap(inout xs, i, gt)
+            } else {
+                i = i + 1usize
+            }
+        }
+
+        if nth < lt {
+            hi = lt
+        } else if nth >= gt {
+            lo = gt
+        } else {
+            return
+        }
+        depth = depth - 1u32
+    }
+}
+
+// Partitions xs so xs[nth] holds the nth smallest element under traits.Ord.
+pub fn select_nth_unstable[T: Plain + traits.Ord](inout xs: view mut [T], nth: usize) {
+    select_nth_unstable_by.[T](inout xs, nth, |in a, in b| T.cmp(in a, in b))
+}
+
+// Reorders xs so the smallest k elements occupy xs[0..k] in sorted order under cmp.
+pub fn partial_sort_by[T: Plain](inout xs: view mut [T], k: usize, cmp: fn(in T, in T) -> i32) {
+    let n = Slice.len(xs)
+    assert(k <= n)
+    if (k == 0usize) or (n <= 1usize) {
+        return
+    }
+    if k == n {
+        sort_by.[T](inout xs, cmp)
+        return
+    }
+    select_nth_unstable_by.[T](inout xs, k - 1usize, cmp)
+    let (head, _tail) = Slice.split_at_mut(inout xs, k)
+    var h = move head
+    sort_by.[T](inout h, cmp)
+}
+
+// Reorders xs so the smallest k elements occupy xs[0..k] in ascending traits.Ord order.
+pub fn partial_sort[T: Plain + traits.Ord](inout xs: view mut [T], k: usize) {
+    partial_sort_by.[T](inout xs, k, |in a, in b| T.cmp(in a, in b))
+}
+
+// Returns the half-open index range [lo, hi) of elements comparing equal to target in sorted xs.
+pub fn equal_range_by[T](xs: view [T], cmp_to_target: fn(in T) -> i32) -> (usize, usize) {
+    (lower_bound_by.[T](xs, cmp_to_target), upper_bound_by.[T](xs, cmp_to_target))
+}
+
+// Returns the half-open index range [lo, hi) of elements equal to target in sorted xs.
+pub fn equal_range[T: traits.Ord](xs: view [T], in target: T) -> (usize, usize) {
+    (lower_bound.[T](xs, in target), upper_bound.[T](xs, in target))
+}
+
+// Reports whether all elements satisfying pred precede all elements not satisfying pred.
+pub fn is_partitioned[T](xs: view [T], pred: fn(in T) -> bool) -> bool {
+    let n = Slice.len(xs)
+    var saw_false = false
+    for i in 0usize..n {
+        if pred(in xs[i]) {
+            if saw_false {
+                return false
+            }
+        } else {
+            saw_false = true
+        }
+    }
+    true
+}
+
+// Stably merges two sorted slices a and b into out under cmp, returning Slice.len(a) + Slice.len(b).
+pub fn merge_by[T: Plain](a: view [T], b: view [T], inout out: view mut [T], cmp: fn(in T, in T) -> i32) -> usize {
+    let al = Slice.len(a)
+    let bl = Slice.len(b)
+    let out_len = Slice.len(out)
+    assert((al <= out_len) and (bl <= (out_len - al)))
+    let total = al + bl
+    var i: usize = 0usize
+    var j: usize = 0usize
+    var k: usize = 0usize
+    loop {
+        if (i >= al) or (j >= bl) {
+            break
+        }
+        if cmp(in a[i], in b[j]) <= 0 {
+            out[k] = a[i]
+            i = i + 1usize
+        } else {
+            out[k] = b[j]
+            j = j + 1usize
+        }
+        k = k + 1usize
+    }
+    loop {
+        if i >= al {
+            break
+        }
+        out[k] = a[i]
+        i = i + 1usize
+        k = k + 1usize
+    }
+    loop {
+        if j >= bl {
+            break
+        }
+        out[k] = b[j]
+        j = j + 1usize
+        k = k + 1usize
+    }
+    total
+}
+
+// Stably merges two sorted slices a and b into out under traits.Ord.
+pub fn merge[T: Plain + traits.Ord](a: view [T], b: view [T], inout out: view mut [T]) -> usize {
+    merge_by.[T](a, b, inout out, |in x, in y| T.cmp(in x, in y))
+}
+
+// Transforms xs into the next lexicographical permutation under cmp.
+// Returns true if a higher permutation existed, or wraps around to the smallest permutation and returns false.
+pub fn next_permutation_by[T: Plain](inout xs: view mut [T], cmp: fn(in T, in T) -> i32) -> bool {
+    let n = Slice.len(xs)
+    if n <= 1usize {
+        return false
+    }
+    var pivot = n - 1usize
+    loop {
+        if pivot == 0usize {
+            slice.reverse(inout xs)
+            return false
+        }
+        if cmp(in xs[pivot - 1usize], in xs[pivot]) < 0 {
+            break
+        }
+        pivot = pivot - 1usize
+    }
+    let left_idx = pivot - 1usize
+    var swap_idx = n - 1usize
+    loop {
+        if (swap_idx == pivot) or (cmp(in xs[left_idx], in xs[swap_idx]) < 0) {
+            break
+        }
+        swap_idx = swap_idx - 1usize
+    }
+    slice.swap(inout xs, left_idx, swap_idx)
+    let (_head, tail) = Slice.split_at_mut(inout xs, pivot)
+    var t = move tail
+    slice.reverse(inout t)
+    true
+}
+
+// Transforms xs into the next lexicographical permutation under traits.Ord.
+pub fn next_permutation[T: Plain + traits.Ord](inout xs: view mut [T]) -> bool {
+    next_permutation_by.[T](inout xs, |in a, in b| T.cmp(in a, in b))
+}
+
+// Returns the index of the first minimum element under traits.Ord, or None when empty.
+pub fn min_element[T: traits.Ord](xs: view [T]) -> Option[usize] {
+    slice.min_by.[T](xs, |in a, in b| T.cmp(in a, in b))
+}
+
+// Returns the index of the first maximum element under traits.Ord, or None when empty.
+pub fn max_element[T: traits.Ord](xs: view [T]) -> Option[usize] {
+    slice.max_by.[T](xs, |in a, in b| T.cmp(in a, in b))
 }
 
 // Returns the first index in sorted xs where cmp_to_target(xs[i]) >= 0.
@@ -675,4 +907,197 @@ test "sort_stable and affine Vec sorts preserve stability without leaks" {
     let _ = (mem.TestingAllocator.check_leaks(in ta) catch |_| {
         assert(false)
     })
+}
+
+test "sort_by_key select_nth_unstable partial_sort equal_range is_partitioned merge next_permutation and min_max" {
+    // sort_by_key and sort_stable_by_key on TaggedVal.
+    var items: [TaggedVal; 5] = [
+        TaggedVal.{ key: 3, seq: 0u32 },
+        TaggedVal.{ key: 1, seq: 1u32 },
+        TaggedVal.{ key: 2, seq: 2u32 },
+        TaggedVal.{ key: 1, seq: 3u32 },
+        TaggedVal.{ key: 2, seq: 4u32 },
+    ]
+    var is = Slice.as_mut(inout items)
+    sort_stable_by_key.[TaggedVal, i32](inout is, |in x| x.key)
+    assert((items[0usize].key == 1) and (items[0usize].seq == 1u32))
+    assert((items[1usize].key == 1) and (items[1usize].seq == 3u32))
+    assert((items[2usize].key == 2) and (items[2usize].seq == 2u32))
+    assert((items[3usize].key == 2) and (items[3usize].seq == 4u32))
+    assert((items[4usize].key == 3) and (items[4usize].seq == 0u32))
+
+    var items2: [TaggedVal; 4] = [
+        TaggedVal.{ key: 9, seq: 0u32 },
+        TaggedVal.{ key: 2, seq: 1u32 },
+        TaggedVal.{ key: 7, seq: 2u32 },
+        TaggedVal.{ key: 4, seq: 3u32 },
+    ]
+    var is2 = Slice.as_mut(inout items2)
+    sort_by_key.[TaggedVal, i32](inout is2, |in x| x.key)
+    assert((items2[0usize].key == 2) and (items2[1usize].key == 4) and (items2[2usize].key == 7) and (items2[3usize].key == 9))
+
+    // select_nth_unstable on pseudo-random 200-element buffer and all-equal buffer.
+    var big = I32Buf200.{ ..zeroed }
+    var state: u64 = 0xCAFEBABE12345678u64
+    for i in 0usize..200usize {
+        state = (state *% 6364136223846793005u64) +% 1u64
+        big.data[i] = i32.trunc((state >> 32u64) & 0x3FFu64) - 512
+    }
+    var sorted_ref = big
+    {
+        var sr = Slice.as_mut(inout sorted_ref.data)
+        sort(inout sr)
+    }
+    var sel_buf = big
+    {
+        var sb = Slice.as_mut(inout sel_buf.data)
+        select_nth_unstable(inout sb, 73usize)
+        let pivot_val = sb[73usize]
+        assert(pivot_val == sorted_ref.data[73usize])
+        for i in 0usize..73usize {
+            assert(sb[i] <= pivot_val)
+        }
+        for i in 74usize..200usize {
+            assert(sb[i] >= pivot_val)
+        }
+    }
+
+    // partial_sort extracts smallest 15 elements in sorted order.
+    var part_buf = big
+    {
+        var pb = Slice.as_mut(inout part_buf.data)
+        partial_sort(inout pb, 15usize)
+        for i in 0usize..15usize {
+            assert(pb[i] == sorted_ref.data[i])
+        }
+        let boundary = pb[14usize]
+        for i in 15usize..200usize {
+            assert(pb[i] >= boundary)
+        }
+    }
+
+    // equal_range and equal_range_by.
+    let dup: [i32; 8] = [1, 2, 2, 2, 5, 7, 7, 9]
+    let (lo2, hi2) = equal_range(Slice.as_view(dup), 2)
+    assert((lo2 == 1usize) and (hi2 == 4usize))
+    let (lo4, hi4) = equal_range(Slice.as_view(dup), 4)
+    assert((lo4 == 4usize) and (hi4 == 4usize))
+    let (lo7, hi7) = equal_range_by(Slice.as_view(dup), |in x| i32.cmp(x, 7))
+    assert((lo7 == 5usize) and (hi7 == 7usize))
+
+    // is_partitioned and partition_point.
+    let part_ok: [i32; 6] = [2, 4, 6, 1, 3, 5]
+    let part_bad: [i32; 6] = [2, 1, 4, 6, 3, 5]
+    assert(is_partitioned(Slice.as_view(part_ok), |in x| (x % 2) == 0))
+    assert(!is_partitioned(Slice.as_view(part_bad), |in x| (x % 2) == 0))
+    assert(partition_point(Slice.as_view(part_ok), |in x| (x % 2) == 0) == 3usize)
+
+    // merge and merge_by.
+    let ma: [i32; 3] = [1, 4, 7]
+    let mb: [i32; 4] = [2, 3, 4, 9]
+    var mout: [i32; 7] = [0, 0, 0, 0, 0, 0, 0]
+    var mos = Slice.as_mut(inout mout)
+    let mlen = merge(Slice.as_view(ma), Slice.as_view(mb), inout mos)
+    assert(mlen == 7usize)
+    assert(is_sorted(Slice.as_view(mout)))
+    assert((mout[0usize] == 1) and (mout[2usize] == 3) and (mout[6usize] == 9))
+
+    // next_permutation visits all 6 permutations of [1, 2, 3] and wraps around cleanly.
+    var perm: [i32; 3] = [1, 2, 3]
+    var ps = Slice.as_mut(inout perm)
+    var pcount: usize = 1usize
+    loop {
+        if !next_permutation(inout ps) {
+            break
+        }
+        pcount = pcount + 1usize
+    }
+    assert(pcount == 6usize)
+    assert((perm[0usize] == 1) and (perm[1usize] == 2) and (perm[2usize] == 3))
+
+    // min_element and max_element.
+    let mm: [i32; 5] = [8, 3, 9, 3, 5]
+    match min_element(Slice.as_view(mm)) {
+        .Some(idx) => assert(idx == 1usize),
+        .None => assert(false),
+    }
+    match max_element(Slice.as_view(mm)) {
+        .Some(idx) => assert(idx == 2usize),
+        .None => assert(false),
+    }
+    let empty_mm = Slice.sub(Slice.as_view(mm), 0usize, 0usize)
+    match min_element(empty_mm) {
+        .Some(_) => assert(false),
+        .None => {},
+    }
+    match max_element(empty_mm) {
+        .Some(_) => assert(false),
+        .None => {},
+    }
+
+    // Verify all-equal select_nth_unstable, partial_sort k==0 and k==n,
+    // next_permutation with duplicates and len 0/1, and merge_by stability.
+    var eq_buf = I32Buf200.{ ..zeroed }
+    for i in 0usize..200usize {
+        eq_buf.data[i] = 42
+    }
+    {
+        var es = Slice.as_mut(inout eq_buf.data)
+        select_nth_unstable(inout es, 100usize)
+        assert(es[100usize] == 42)
+    }
+
+    var ps_edge: [i32; 4] = [4, 1, 3, 2]
+    {
+        var pes = Slice.as_mut(inout ps_edge)
+        partial_sort(inout pes, 0usize)
+        assert((pes[0usize] == 4) and (pes[1usize] == 1))
+        partial_sort(inout pes, 4usize)
+        assert((pes[0usize] == 1) and (pes[1usize] == 2) and (pes[2usize] == 3) and (pes[3usize] == 4))
+    }
+
+    var dup_perm: [i32; 3] = [1, 1, 2]
+    {
+        var dps = Slice.as_mut(inout dup_perm)
+        var dcount: usize = 1usize
+        loop {
+            if !next_permutation(inout dps) {
+                break
+            }
+            dcount = dcount + 1usize
+        }
+        assert(dcount == 3usize)
+        assert((dps[0usize] == 1) and (dps[1usize] == 1) and (dps[2usize] == 2))
+    }
+    {
+        var empty_p = Slice.sub(Slice.as_mut(inout dup_perm), 0usize, 0usize)
+        assert(!next_permutation(inout empty_p))
+    }
+    {
+        var one_p = Slice.sub(Slice.as_mut(inout dup_perm), 0usize, 1usize)
+        assert(!next_permutation(inout one_p))
+    }
+
+    let ta_left: [TaggedVal; 2] = [
+        TaggedVal.{ key: 1, seq: 10u32 },
+        TaggedVal.{ key: 2, seq: 20u32 },
+    ]
+    let ta_right: [TaggedVal; 2] = [
+        TaggedVal.{ key: 1, seq: 11u32 },
+        TaggedVal.{ key: 2, seq: 21u32 },
+    ]
+    var ta_out: [TaggedVal; 4] = [
+        TaggedVal.{ ..zeroed },
+        TaggedVal.{ ..zeroed },
+        TaggedVal.{ ..zeroed },
+        TaggedVal.{ ..zeroed },
+    ]
+    {
+        var tos = Slice.as_mut(inout ta_out)
+        assert(merge_by(Slice.as_view(ta_left), Slice.as_view(ta_right), inout tos, |in a, in b| i32.cmp(a.key, b.key)) == 4usize)
+    }
+    assert((ta_out[0usize].key == 1) and (ta_out[0usize].seq == 10u32))
+    assert((ta_out[1usize].key == 1) and (ta_out[1usize].seq == 11u32))
+    assert((ta_out[2usize].key == 2) and (ta_out[2usize].seq == 20u32))
+    assert((ta_out[3usize].key == 2) and (ta_out[3usize].seq == 21u32))
 }
