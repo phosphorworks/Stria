@@ -3,17 +3,24 @@
 
 module std/time/duration
 
+import std/mem as mem
 import std/traits as traits
 
 const NS_PER_MICRO: u64 = 1000u64
 const NS_PER_MILLI: u64 = 1000000u64
 const NS_PER_SEC: u64 = 1000000000u64
+const NS_PER_MIN: u64 = 60000000000u64
+const NS_PER_HOUR: u64 = 3600000000000u64
 const U64_MAX: u64 = 18446744073709551615u64
+const MAX_SECS_F64_BOUND: f64 = 18446744074.0
 
 @flat
 pub struct Duration {
     ns: u64,
 }
+
+pub const ZERO: Duration = Duration.{ ns: 0u64 }
+pub const MAX: Duration = Duration.{ ns: U64_MAX }
 
 fn sat_mul(a: u64, b: u64) -> u64 {
     if (a == 0u64) or (b == 0u64) {
@@ -23,6 +30,39 @@ fn sat_mul(a: u64, b: u64) -> u64 {
         return U64_MAX
     }
     a * b
+}
+
+fn push_ascii_byte(inout out: String, b: u8) needs Alloc {
+    var one: [u8; 1] = [b]
+    String.push_str(inout out, Slice.as_view(one))
+}
+
+fn append_trimmed_frac(inout out: String, frac: u64, width: usize) needs Alloc {
+    if frac == 0u64 {
+        return
+    }
+    var digits: [u8; 9] = ['0', '0', '0', '0', '0', '0', '0', '0', '0']
+    var v = frac
+    var i = width
+    loop {
+        if i == 0usize {
+            break
+        }
+        i = i - 1usize
+        digits[i] = '0' + u8.trunc(v % 10u64)
+        v = v / 10u64
+    }
+    var end = width
+    loop {
+        if (end == 0usize) or (digits[end - 1usize] != '0') {
+            break
+        }
+        end = end - 1usize
+    }
+    if end > 0usize {
+        push_ascii_byte(inout out, '.')
+        String.push_str(inout out, Slice.sub(Slice.as_view(digits), 0usize, end))
+    }
 }
 
 impl Duration {
@@ -46,6 +86,45 @@ impl Duration {
         Self.{ ns: sat_mul(secs, NS_PER_SEC) }
     }
 
+    // Constructs a Duration from whole minutes, saturating on overflow.
+    pub fn from_mins(mins: u64) -> Self {
+        Self.{ ns: sat_mul(mins, NS_PER_MIN) }
+    }
+
+    // Constructs a Duration from whole hours, saturating on overflow.
+    pub fn from_hours(hours: u64) -> Self {
+        Self.{ ns: sat_mul(hours, NS_PER_HOUR) }
+    }
+
+    // Constructs a Duration from non-negative finite floating-point seconds, or None if invalid or out of range.
+    pub fn from_secs_f64(secs: f64) -> Option[Self] {
+        let bits = bitcast.[u64](secs)
+        let exp = (bits >> 52u64) & 0x7FFu64
+        if (exp == 0x7FFu64) or (secs < 0.0) or (secs > MAX_SECS_F64_BOUND) {
+            return Option.[Self].None
+        }
+        if secs == 0.0 {
+            return Option.[Self].Some(ZERO)
+        }
+        let whole_i = f64.to_i64_sat(secs)
+        var whole_u = u64.trunc(whole_i)
+        let rem = secs - f64.from(whole_u)
+        let frac_i = f64.to_i64_sat((rem * 1000000000.0) + 0.5)
+        var frac_u = if frac_i < 0i64 { 0u64 } else { u64.trunc(frac_i) }
+        if frac_u >= NS_PER_SEC {
+            whole_u = whole_u + 1u64
+            frac_u = frac_u - NS_PER_SEC
+        }
+        if whole_u > (U64_MAX / NS_PER_SEC) {
+            return Option.[Self].None
+        }
+        let sec_ns = whole_u * NS_PER_SEC
+        if frac_u > (U64_MAX - sec_ns) {
+            return Option.[Self].None
+        }
+        Option.[Self].Some(Self.{ ns: sec_ns + frac_u })
+    }
+
     // Returns the total duration in nanoseconds.
     pub fn as_nanos(d: Self) -> u64 {
         d.ns
@@ -64,6 +143,21 @@ impl Duration {
     // Returns the whole seconds contained in d.
     pub fn as_secs(d: Self) -> u64 {
         d.ns / NS_PER_SEC
+    }
+
+    // Returns the fractional nanoseconds component in [0, 999_999_999].
+    pub fn subsec_nanos(d: Self) -> u32 {
+        u32.trunc(d.ns % NS_PER_SEC)
+    }
+
+    // Returns the fractional microseconds component in [0, 999_999].
+    pub fn subsec_micros(d: Self) -> u32 {
+        u32.trunc((d.ns % NS_PER_SEC) / NS_PER_MICRO)
+    }
+
+    // Returns the fractional milliseconds component in [0, 999].
+    pub fn subsec_millis(d: Self) -> u32 {
+        u32.trunc((d.ns % NS_PER_SEC) / NS_PER_MILLI)
     }
 
     // Returns d in floating-point seconds.
@@ -85,6 +179,57 @@ impl Duration {
             return Self.{ ns: 0u64 }
         }
         Self.{ ns: a.ns - b.ns }
+    }
+
+    // Adds two durations, returning None on overflow.
+    pub fn checked_add(a: Self, b: Self) -> Option[Self] {
+        if a.ns > (U64_MAX - b.ns) {
+            return Option.[Self].None
+        }
+        Option.[Self].Some(Self.{ ns: a.ns + b.ns })
+    }
+
+    // Subtracts b from a, returning None when b exceeds a.
+    pub fn checked_sub(a: Self, b: Self) -> Option[Self] {
+        if a.ns < b.ns {
+            return Option.[Self].None
+        }
+        Option.[Self].Some(Self.{ ns: a.ns - b.ns })
+    }
+
+    // Adds two durations, saturating at Duration.MAX on overflow.
+    pub fn saturating_add(a: Self, b: Self) -> Self {
+        Self.add(a, b)
+    }
+
+    // Subtracts b from a, saturating at Duration.ZERO when b exceeds a.
+    pub fn saturating_sub(a: Self, b: Self) -> Self {
+        Self.sub_sat(a, b)
+    }
+
+    // Multiplies d by rhs, saturating at Duration.MAX on overflow.
+    pub fn mul_u32(d: Self, rhs: u32) -> Self {
+        Self.{ ns: sat_mul(d.ns, u64.from(rhs)) }
+    }
+
+    // Multiplies d by rhs, returning None on overflow.
+    pub fn checked_mul_u32(d: Self, rhs: u32) -> Option[Self] {
+        let factor = u64.from(rhs)
+        if (d.ns == 0u64) or (factor == 0u64) {
+            return Option.[Self].Some(ZERO)
+        }
+        if d.ns > (U64_MAX / factor) {
+            return Option.[Self].None
+        }
+        Option.[Self].Some(Self.{ ns: d.ns * factor })
+    }
+
+    // Divides d by rhs, returning None when rhs is zero.
+    pub fn div_u32(d: Self, rhs: u32) -> Option[Self] {
+        if rhs == 0u32 {
+            return Option.[Self].None
+        }
+        Option.[Self].Some(Self.{ ns: d.ns / u64.from(rhs) })
     }
 
     // Returns true when d represents zero elapsed time.
@@ -111,10 +256,95 @@ impl traits.Hash for Duration {
     }
 }
 
+impl traits.Default for Duration {
+    fn default() -> Self {
+        ZERO
+    }
+}
+
+impl traits.Clone for Duration {
+    fn clone(in self: Self) -> Self needs Alloc {
+        self
+    }
+}
+
+impl traits.Display for Duration {
+    fn fmt_display(in self: Self, inout out: String) needs Alloc {
+        if self.ns == 0u64 {
+            String.push_str(inout out, "0s")
+            return
+        }
+        if self.ns >= NS_PER_SEC {
+            let secs = self.ns / NS_PER_SEC
+            let rem = self.ns % NS_PER_SEC
+            u64.fmt_display(in secs, inout out)
+            append_trimmed_frac(inout out, rem, 9usize)
+            push_ascii_byte(inout out, 's')
+            return
+        }
+        if self.ns >= NS_PER_MILLI {
+            let ms = self.ns / NS_PER_MILLI
+            let rem = self.ns % NS_PER_MILLI
+            u64.fmt_display(in ms, inout out)
+            append_trimmed_frac(inout out, rem, 6usize)
+            String.push_str(inout out, "ms")
+            return
+        }
+        if self.ns >= NS_PER_MICRO {
+            let us = self.ns / NS_PER_MICRO
+            let rem = self.ns % NS_PER_MICRO
+            u64.fmt_display(in us, inout out)
+            append_trimmed_frac(inout out, rem, 3usize)
+            String.push_str(inout out, "us")
+            return
+        }
+        u64.fmt_display(in self.ns, inout out)
+        String.push_str(inout out, "ns")
+    }
+}
+
+impl traits.Debug for Duration {
+    fn fmt_debug(in self: Self, inout out: String) needs Alloc {
+        String.push_str(inout out, "Duration(")
+        u64.fmt_display(in self.ns, inout out)
+        String.push_str(inout out, "ns)")
+    }
+}
+
+fn verify_duration_formatting() needs Alloc {
+    let d_zero = traits.default_of.[Duration]()
+    assert(Duration.eq(in d_zero, in ZERO))
+    let s0 = traits.to_display_string(in d_zero)
+    assert(String.as_str(s0) == "0s")
+
+    let d_ns = Duration.from_nanos(42u64)
+    let s_ns = traits.to_display_string(in d_ns)
+    assert(String.as_str(s_ns) == "42ns")
+
+    let d_us = Duration.from_nanos(1250u64)
+    let s_us = traits.to_display_string(in d_us)
+    assert(String.as_str(s_us) == "1.25us")
+
+    let d_ms = Duration.from_nanos(2500000u64)
+    let s_ms = traits.to_display_string(in d_ms)
+    assert(String.as_str(s_ms) == "2.5ms")
+
+    let d_s = Duration.from_millis(1500u64)
+    let s_s = traits.to_display_string(in d_s)
+    assert(String.as_str(s_s) == "1.5s")
+
+    let dbg = traits.to_debug_string(in d_s)
+    assert(String.as_str(dbg) == "Duration(1500000000ns)")
+
+    let cloned = Duration.clone(in d_s)
+    assert(Duration.eq(in cloned, in d_s))
+}
+
 test "duration conversions and saturating arithmetic" {
     let z = Duration.from_nanos(0u64)
     assert(Duration.is_zero(z))
     assert(Duration.as_nanos(z) == 0u64)
+    assert(Duration.eq(in z, in ZERO))
 
     let us = Duration.from_micros(250u64)
     assert(!Duration.is_zero(us))
@@ -124,8 +354,17 @@ test "duration conversions and saturating arithmetic" {
     let ms = Duration.from_millis(1500u64)
     assert(Duration.as_millis(ms) == 1500u64)
     assert(Duration.as_secs(ms) == 1u64)
+    assert(Duration.subsec_millis(ms) == 500u32)
+    assert(Duration.subsec_micros(ms) == 500000u32)
+    assert(Duration.subsec_nanos(ms) == 500000000u32)
     let secs_f = Duration.as_secs_f64(ms)
     assert((secs_f > 1.499) and (secs_f < 1.501))
+
+    let m2 = Duration.from_mins(2u64)
+    assert(Duration.as_secs(m2) == 120u64)
+    let h3 = Duration.from_hours(3u64)
+    assert(Duration.as_secs(h3) == 10800u64)
+    assert(Duration.as_nanos(Duration.from_hours(U64_MAX)) == U64_MAX)
 
     let s = Duration.from_secs(2u64)
     let sum = Duration.add(s, ms)
@@ -139,8 +378,88 @@ test "duration conversions and saturating arithmetic" {
     let clamped = Duration.sub_sat(ms, s)
     assert(Duration.is_zero(clamped))
 
+    // Checked and saturating arithmetic, scaling, and float conversion.
+    match Duration.checked_add(s, ms) {
+        .Some(v) => assert(Duration.as_millis(v) == 3500u64),
+        .None => assert(false),
+    }
+    match Duration.checked_add(MAX, Duration.from_nanos(1u64)) {
+        .Some(_) => assert(false),
+        .None => {},
+    }
+    match Duration.checked_sub(s, ms) {
+        .Some(v) => assert(Duration.as_millis(v) == 500u64),
+        .None => assert(false),
+    }
+    match Duration.checked_sub(ms, s) {
+        .Some(_) => assert(false),
+        .None => {},
+    }
+    assert(Duration.eq(in Duration.saturating_add(MAX, s), in MAX))
+    assert(Duration.eq(in Duration.saturating_sub(ms, s), in ZERO))
+
+    let scaled = Duration.mul_u32(ms, 4u32)
+    assert(Duration.as_secs(scaled) == 6u64)
+    assert(Duration.eq(in Duration.mul_u32(MAX, 2u32), in MAX))
+    match Duration.checked_mul_u32(MAX, 2u32) {
+        .Some(_) => assert(false),
+        .None => {},
+    }
+    match Duration.div_u32(scaled, 3u32) {
+        .Some(q) => assert(Duration.as_secs(q) == 2u64),
+        .None => assert(false),
+    }
+    match Duration.div_u32(scaled, 0u32) {
+        .Some(_) => assert(false),
+        .None => {},
+    }
+
+    match Duration.from_secs_f64(1.25) {
+        .Some(d) => assert(Duration.as_millis(d) == 1250u64),
+        .None => assert(false),
+    }
+    match Duration.from_secs_f64(-0.5) {
+        .Some(_) => assert(false),
+        .None => {},
+    }
+    match Duration.from_secs_f64(bitcast.[f64](0x7FF8000000000000u64)) {
+        .Some(_) => assert(false),
+        .None => {},
+    }
+    match Duration.from_secs_f64(bitcast.[f64](0x7FF0000000000000u64)) {
+        .Some(_) => assert(false),
+        .None => {},
+    }
+    match Duration.from_secs_f64(bitcast.[f64](0xFFF0000000000000u64)) {
+        .Some(_) => assert(false),
+        .None => {},
+    }
+    match Duration.from_secs_f64(18446744073.8) {
+        .Some(_) => assert(false),
+        .None => {},
+    }
+    match Duration.from_secs_f64(1.0e20) {
+        .Some(_) => assert(false),
+        .None => {},
+    }
+
     let huge = Duration.from_secs(U64_MAX)
     assert(Duration.as_nanos(huge) == U64_MAX)
     let sat_sum = Duration.add(huge, Duration.from_nanos(10u64))
     assert(Duration.as_nanos(sat_sum) == U64_MAX)
+}
+
+test "duration display debug default and clone have zero leaks" {
+    var ta = mem.TestingAllocator.with_capacity(65536usize, 512usize)
+    with Alloc = ta {
+        verify_duration_formatting()
+    }
+    let st = mem.TestingAllocator.stats(in ta)
+    assert((st.alloc_count > 0usize) and (st.free_count == st.alloc_count))
+    assert((st.live_allocs == 0usize) and (st.live_bytes == 0usize))
+    assert(mem.TestingAllocator.double_free_count(in ta) == 0usize)
+    assert(mem.TestingAllocator.invalid_free_count(in ta) == 0usize)
+    let _ = (mem.TestingAllocator.check_leaks(in ta) catch |_| {
+        assert(false)
+    })
 }

@@ -1,0 +1,409 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+module std/encoding/csv
+
+// Pure portable RFC 4180 CSV parser and writer with configurable delimiter and line endings.
+
+import std/mem as mem
+import std/traits as traits
+
+// Error returned when parsing or configuring CSV documents.
+@flat
+pub enum CsvError {
+    UnclosedQuote,
+    InvalidQuote,
+    InvalidDelimiter,
+}
+
+impl traits.Eq for CsvError {
+    fn eq(in a: Self, in b: Self) -> bool {
+        match a {
+            .UnclosedQuote => match b { .UnclosedQuote => true, _ => false },
+            .InvalidQuote => match b { .InvalidQuote => true, _ => false },
+            .InvalidDelimiter => match b { .InvalidDelimiter => true, _ => false },
+        }
+    }
+}
+
+impl traits.Display for CsvError {
+    fn fmt_display(in self: Self, inout out: String) needs Alloc {
+        match self {
+            .UnclosedQuote => String.push_str(inout out, "unclosed quoted CSV field"),
+            .InvalidQuote => String.push_str(inout out, "invalid quote in CSV field"),
+            .InvalidDelimiter => String.push_str(inout out, "invalid CSV delimiter or quote option"),
+        }
+    }
+}
+
+impl traits.Debug for CsvError {
+    fn fmt_debug(in self: Self, inout out: String) needs Alloc {
+        match self {
+            .UnclosedQuote => String.push_str(inout out, "CsvError.UnclosedQuote"),
+            .InvalidQuote => String.push_str(inout out, "CsvError.InvalidQuote"),
+            .InvalidDelimiter => String.push_str(inout out, "CsvError.InvalidDelimiter"),
+        }
+    }
+}
+
+// Configuration options for CSV parsing and formatting.
+@flat
+pub struct CsvOptions {
+    delimiter: u8,
+    crlf: bool,
+    quote: u8,
+}
+
+impl CsvOptions {
+    // Returns RFC 4180 defaults: comma delimiter, CRLF line endings, and double-quote escaping.
+    pub fn rfc4180() -> Self {
+        Self.{ delimiter: ',', crlf: true, quote: '"' }
+    }
+
+    // Returns Unix-style CSV defaults: comma delimiter, LF line endings, and double-quote escaping.
+    pub fn unix() -> Self {
+        Self.{ delimiter: ',', crlf: false, quote: '"' }
+    }
+
+    // Returns tab-separated values options with LF line endings.
+    pub fn tsv() -> Self {
+        Self.{ delimiter: '\t', crlf: false, quote: '"' }
+    }
+
+    // Returns CSV options with custom delimiter and line-ending choice.
+    pub fn with_delimiter(delimiter: u8, crlf: bool) -> Self {
+        Self.{ delimiter: delimiter, crlf: crlf, quote: '"' }
+    }
+}
+
+impl traits.Default for CsvOptions {
+    fn default() -> Self {
+        CsvOptions.rfc4180()
+    }
+}
+
+fn validate_options(opts: CsvOptions) fails CsvError {
+    if (opts.delimiter == opts.quote) or
+        (opts.delimiter == '\r') or (opts.delimiter == '\n') or
+        (opts.quote == '\r') or (opts.quote == '\n') {
+        fail CsvError.InvalidDelimiter
+    }
+}
+
+fn push_csv_byte(inout out: String, b: u8) needs Alloc {
+    var one: [u8; 1] = [b]
+    String.push_str(inout out, Slice.as_view(one))
+}
+
+fn field_needs_quotes(s: Str, opts: CsvOptions) -> bool {
+    let n = Slice.len(s)
+    for i in 0usize..n {
+        let ch = s[i]
+        if (ch == opts.delimiter) or (ch == opts.quote) or (ch == '\n') or (ch == '\r') {
+            return true
+        }
+    }
+    false
+}
+
+fn append_csv_field(inout out: String, s: Str, opts: CsvOptions) needs Alloc {
+    if !field_needs_quotes(s, opts) {
+        String.push_str(inout out, s)
+        return
+    }
+    push_csv_byte(inout out, opts.quote)
+    let n = Slice.len(s)
+    for i in 0usize..n {
+        let ch = s[i]
+        if ch == opts.quote {
+            push_csv_byte(inout out, opts.quote)
+            push_csv_byte(inout out, opts.quote)
+        } else {
+            push_csv_byte(inout out, ch)
+        }
+    }
+    push_csv_byte(inout out, opts.quote)
+}
+
+// Parses input as RFC 4180 CSV with default options (comma delimiter, '"' quotes, CRLF or LF rows).
+pub fn parse(input: Str) -> Vec[Vec[String]] needs Alloc fails CsvError {
+    parse_with(input, CsvOptions.default())?
+}
+
+// Parses input as CSV using custom options.
+pub fn parse_with(input: Str, opts: CsvOptions) -> Vec[Vec[String]] needs Alloc fails CsvError {
+    validate_options(opts)?
+    let n = Slice.len(input)
+    var rows = Vec.[Vec[String]].new()
+    if n == 0usize {
+        return move rows
+    }
+
+    var pos: usize = 0usize
+    loop {
+        if pos >= n {
+            break
+        }
+        var row = Vec.[String].new()
+        loop {
+            var field_bytes = Vec.[u8].new()
+            if (pos < n) and (input[pos] == opts.quote) {
+                pos = pos + 1usize
+                var closed = false
+                loop {
+                    if pos >= n {
+                        break
+                    }
+                    let ch = input[pos]
+                    if ch == opts.quote {
+                        if ((pos + 1usize) < n) and (input[pos + 1usize] == opts.quote) {
+                            Vec.push(inout field_bytes, opts.quote)
+                            pos = pos + 2usize
+                        } else {
+                            pos = pos + 1usize
+                            closed = true
+                            break
+                        }
+                    } else {
+                        Vec.push(inout field_bytes, ch)
+                        pos = pos + 1usize
+                    }
+                }
+                if !closed {
+                    fail CsvError.UnclosedQuote
+                }
+                Vec.push(inout row, String.from_str(Vec.as_slice(field_bytes)))
+                if pos >= n {
+                    break
+                }
+                let next_ch = input[pos]
+                if next_ch == opts.delimiter {
+                    pos = pos + 1usize
+                    continue
+                }
+                if next_ch == '\n' {
+                    pos = pos + 1usize
+                    break
+                }
+                if (next_ch == '\r') and (((pos + 1usize) < n) and (input[pos + 1usize] == '\n')) {
+                    pos = pos + 2usize
+                    break
+                }
+                fail CsvError.InvalidQuote
+            } else {
+                let start = pos
+                loop {
+                    if pos >= n {
+                        break
+                    }
+                    let ch = input[pos]
+                    if ch == opts.quote {
+                        fail CsvError.InvalidQuote
+                    }
+                    if (ch == opts.delimiter) or (ch == '\n') {
+                        break
+                    }
+                    if (ch == '\r') and (((pos + 1usize) < n) and (input[pos + 1usize] == '\n')) {
+                        break
+                    }
+                    pos = pos + 1usize
+                }
+                Vec.push(inout row, String.from_str(Slice.sub(input, start, pos)))
+                if pos >= n {
+                    break
+                }
+                let next_ch = input[pos]
+                if next_ch == opts.delimiter {
+                    pos = pos + 1usize
+                    continue
+                }
+                if next_ch == '\n' {
+                    pos = pos + 1usize
+                    break
+                }
+                if (next_ch == '\r') and (((pos + 1usize) < n) and (input[pos + 1usize] == '\n')) {
+                    pos = pos + 2usize
+                    break
+                }
+                break
+            }
+        }
+        Vec.push(inout rows, move row)
+    }
+    move rows
+}
+
+// Formats a single CSV row of owned Strings according to opts without a trailing newline.
+pub fn format_row(fields: view [String], opts: CsvOptions) -> String needs Alloc fails CsvError {
+    validate_options(opts)?
+    var out = String.new()
+    let n = Slice.len(fields)
+    for i in 0usize..n {
+        if i > 0usize {
+            push_csv_byte(inout out, opts.delimiter)
+        }
+        append_csv_field(inout out, String.as_str(fields[i]), opts)
+    }
+    move out
+}
+
+// Formats a single CSV row of borrowed Str slices according to opts without a trailing newline.
+pub fn format_row_strs(fields: view [Str], opts: CsvOptions) -> String needs Alloc fails CsvError {
+    validate_options(opts)?
+    var out = String.new()
+    let n = Slice.len(fields)
+    for i in 0usize..n {
+        if i > 0usize {
+            push_csv_byte(inout out, opts.delimiter)
+        }
+        append_csv_field(inout out, fields[i], opts)
+    }
+    move out
+}
+
+// Formats a table of CSV rows according to opts, terminating each row with CRLF or LF.
+pub fn format_table(in rows: Vec[Vec[String]], opts: CsvOptions) -> String needs Alloc fails CsvError {
+    validate_options(opts)?
+    var out = String.new()
+    let rc = Vec.len(rows)
+    for r in 0usize..rc {
+        let line = format_row(Vec.as_slice(rows[r]), opts)?
+        String.push_str(inout out, String.as_str(line))
+        if opts.crlf {
+            String.push_str(inout out, "\r\n")
+        } else {
+            push_csv_byte(inout out, '\n')
+        }
+    }
+    move out
+}
+
+fn verify_csv_all() needs Alloc {
+    // Empty input yields zero rows.
+    let empty = parse("") catch |_| {
+        assert(false)
+        Vec.[Vec[String]].new()
+    }
+    assert(Vec.is_empty(empty))
+
+    // Quoted fields, doubled quotes, embedded commas and newlines, CRLF and LF.
+    let raw = "name,note,score\r\n\"Ada, Lovelace\",\"says \"\"hi\"\"\",\"line1\nline2\"\r\nBob,,42\n"
+    let rows = parse(raw) catch |_| {
+        assert(false)
+        Vec.[Vec[String]].new()
+    }
+    assert(Vec.len(rows) == 3usize)
+    assert(Vec.len(rows[0usize]) == 3usize)
+    assert(String.as_str(rows[0usize][0usize]) == "name")
+    assert(String.as_str(rows[1usize][0usize]) == "Ada, Lovelace")
+    assert(String.as_str(rows[1usize][1usize]) == "says \"hi\"")
+    assert(String.as_str(rows[1usize][2usize]) == "line1\nline2")
+    assert((String.as_str(rows[2usize][0usize]) == "Bob") and (String.as_str(rows[2usize][1usize]) == "") and (String.as_str(rows[2usize][2usize]) == "42"))
+
+    // Round-trip via format_table (RFC 4180 CRLF) and re-parse.
+    let encoded = format_table(in rows, CsvOptions.rfc4180()) catch |_| {
+        assert(false)
+        String.new()
+    }
+    assert(
+        String.as_str(encoded) ==
+        "name,note,score\r\n\"Ada, Lovelace\",\"says \"\"hi\"\"\",\"line1\nline2\"\r\nBob,,42\r\n"
+    )
+    let reparsed = parse(String.as_str(encoded)) catch |_| {
+        assert(false)
+        Vec.[Vec[String]].new()
+    }
+    assert(Vec.len(reparsed) == 3usize)
+    assert(String.as_str(reparsed[1usize][1usize]) == "says \"hi\"")
+    assert(String.as_str(reparsed[1usize][2usize]) == "line1\nline2")
+
+    // Custom delimiter (semicolon, LF) and format_row_strs.
+    let semi = CsvOptions.with_delimiter(';', false)
+    let sample_row: [Str; 3] = ["x;y", "plain", "q\"uote"]
+    let formatted_semi = format_row_strs(Slice.as_view(sample_row), semi) catch |_| {
+        assert(false)
+        String.new()
+    }
+    assert(String.as_str(formatted_semi) == "\"x;y\";plain;\"q\"\"uote\"")
+    let parsed_semi = parse_with(String.as_str(formatted_semi), semi) catch |_| {
+        assert(false)
+        Vec.[Vec[String]].new()
+    }
+    assert((Vec.len(parsed_semi) == 1usize) and (Vec.len(parsed_semi[0usize]) == 3usize))
+    assert(String.as_str(parsed_semi[0usize][0usize]) == "x;y")
+    assert(String.as_str(parsed_semi[0usize][2usize]) == "q\"uote")
+
+    // Trailing empty field at newline, trailing comma at EOF, empty input, and quoted CRLF field.
+    let trailing = parse("a,\n") catch |_| Vec.[Vec[String]].new()
+    assert((Vec.len(trailing) == 1usize) and (Vec.len(trailing[0usize]) == 2usize) and (String.as_str(trailing[0usize][1usize]) == ""))
+
+    let trailing_eof = parse("a,b,") catch |_| {
+        assert(false)
+        Vec.[Vec[String]].new()
+    }
+    assert((Vec.len(trailing_eof) == 1usize) and (Vec.len(trailing_eof[0usize]) == 3usize))
+    assert(String.as_str(trailing_eof[0usize][0usize]) == "a")
+    assert(String.as_str(trailing_eof[0usize][1usize]) == "b")
+    assert(String.as_str(trailing_eof[0usize][2usize]) == "")
+
+    let empty_table = format_table(in empty, CsvOptions.rfc4180()) catch |_| {
+        assert(false)
+        String.from_str("nonempty")
+    }
+    assert(String.as_str(empty_table) == "")
+
+    let crlf_quoted = parse("\"a\r\nb\",c\r\n") catch |_| {
+        assert(false)
+        Vec.[Vec[String]].new()
+    }
+    assert((Vec.len(crlf_quoted) == 1usize) and (Vec.len(crlf_quoted[0usize]) == 2usize))
+    assert(String.as_str(crlf_quoted[0usize][0usize]) == "a\r\nb")
+    assert(String.as_str(crlf_quoted[0usize][1usize]) == "c")
+
+    // Error cases: unclosed quote, quote in unquoted field, trailing garbage after close quote, bad delimiter.
+    var saw_unclosed = false
+    let _ = parse("\"unterminated") catch |e| {
+        saw_unclosed = CsvError.eq(e, CsvError.UnclosedQuote)
+        Vec.[Vec[String]].new()
+    }
+    assert(saw_unclosed)
+
+    var saw_bad_quote1 = false
+    let _ = parse("ab\"cd") catch |e| {
+        saw_bad_quote1 = CsvError.eq(e, CsvError.InvalidQuote)
+        Vec.[Vec[String]].new()
+    }
+    assert(saw_bad_quote1)
+
+    var saw_bad_quote2 = false
+    let _ = parse("\"ok\"extra") catch |e| {
+        saw_bad_quote2 = CsvError.eq(e, CsvError.InvalidQuote)
+        Vec.[Vec[String]].new()
+    }
+    assert(saw_bad_quote2)
+
+    var saw_bad_delim = false
+    let _ = parse_with("a,b", CsvOptions.{ delimiter: '\n', crlf: false, quote: '"' }) catch |e| {
+        saw_bad_delim = CsvError.eq(e, CsvError.InvalidDelimiter)
+        Vec.[Vec[String]].new()
+    }
+    assert(saw_bad_delim)
+
+    let err_dbg = traits.to_debug_string(CsvError.UnclosedQuote)
+    assert(String.as_str(err_dbg) == "CsvError.UnclosedQuote")
+}
+
+test "csv rfc4180 parse format custom delimiters and errors with zero leaks" {
+    var ta = mem.TestingAllocator.with_capacity(262144usize, 4096usize)
+    with Alloc = ta {
+        verify_csv_all()
+    }
+    let st = mem.TestingAllocator.stats(in ta)
+    assert((st.alloc_count > 0usize) and (st.free_count == st.alloc_count))
+    assert((st.live_allocs == 0usize) and (st.live_bytes == 0usize))
+    assert(mem.TestingAllocator.double_free_count(in ta) == 0usize)
+    assert(mem.TestingAllocator.invalid_free_count(in ta) == 0usize)
+    let _ = (mem.TestingAllocator.check_leaks(in ta) catch |_| {
+        assert(false)
+    })
+}

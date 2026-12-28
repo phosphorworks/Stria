@@ -4,6 +4,10 @@
 module std/log
 
 import std/io/fd as io_fd
+import std/io/stream as stream
+import std/mem as mem
+import std/time/civil as civil
+import std/time/system as system
 import std/traits as traits
 
 // Log severity level ordered from most verbose to disabled.
@@ -73,10 +77,159 @@ impl traits.Debug for Level {
     }
 }
 
-// Structured logger supporting stderr emission and hermetic in-memory capture.
+// Key-value structured field attached to a log record.
+pub struct LogField {
+    key: String,
+    value: String,
+}
+
+impl LogField {
+    // Creates a structured log field with string key and value.
+    pub fn new(key: Str, value: Str) -> Self needs Alloc {
+        Self.{
+            key: String.from_str(key),
+            value: String.from_str(value),
+        }
+    }
+
+    // Creates a string-valued structured log field.
+    pub fn str(key: Str, value: Str) -> Self needs Alloc {
+        Self.new(key, value)
+    }
+
+    // Creates a signed 64-bit integer structured log field.
+    pub fn int(key: Str, value: i64) -> Self needs Alloc {
+        Self.{
+            key: String.from_str(key),
+            value: String.fmt("{}", value),
+        }
+    }
+
+    // Creates an unsigned 64-bit integer structured log field.
+    pub fn uint(key: Str, value: u64) -> Self needs Alloc {
+        Self.{
+            key: String.from_str(key),
+            value: String.fmt("{}", value),
+        }
+    }
+
+    // Creates a boolean structured log field.
+    pub fn flag(key: Str, value: bool) -> Self needs Alloc {
+        Self.{
+            key: String.from_str(key),
+            value: String.from_str(if value { "true" } else { "false" }),
+        }
+    }
+}
+
+impl traits.Eq for LogField {
+    fn eq(in a: Self, in b: Self) -> bool {
+        (String.as_str(a.key) == String.as_str(b.key)) and
+            (String.as_str(a.value) == String.as_str(b.value))
+    }
+}
+
+impl traits.Clone for LogField {
+    fn clone(in self: Self) -> Self needs Alloc {
+        LogField.{
+            key: String.from_str(String.as_str(self.key)),
+            value: String.from_str(String.as_str(self.value)),
+        }
+    }
+}
+
+impl traits.Display for LogField {
+    fn fmt_display(in self: Self, inout out: String) needs Alloc {
+        String.push_str(inout out, String.as_str(self.key))
+        String.push_str(inout out, "=")
+        append_logfmt_value(inout out, String.as_str(self.value))
+    }
+}
+
+impl traits.Debug for LogField {
+    fn fmt_debug(in self: Self, inout out: String) needs Alloc {
+        String.push_str(inout out, "LogField(")
+        String.push_str(inout out, String.as_str(self.key))
+        String.push_str(inout out, "=")
+        Str.fmt_debug(String.as_str(self.value), inout out)
+        String.push_str(inout out, ")")
+    }
+}
+
+fn push_log_byte(inout out: String, b: u8) needs Alloc {
+    var one: [u8; 1] = [b]
+    String.push_str(inout out, Slice.as_view(one))
+}
+
+fn needs_logfmt_quote(s: Str) -> bool {
+    let n = Slice.len(s)
+    if n == 0usize {
+        return true
+    }
+    for i in 0usize..n {
+        let ch = s[i]
+        if (ch <= ' ') or (ch == '"') or (ch == '\\') or (ch == '=') or (ch == 0x7Fu8) {
+            return true
+        }
+    }
+    false
+}
+
+fn append_json_escaped(inout out: String, s: Str) needs Alloc {
+    let hex: Str = "0123456789abcdef"
+    push_log_byte(inout out, '"')
+    let n = Slice.len(s)
+    for i in 0usize..n {
+        let ch = s[i]
+        if ch == '"' {
+            String.push_str(inout out, "\\\"")
+        } else if ch == '\\' {
+            String.push_str(inout out, "\\\\")
+        } else if ch == 0x08u8 {
+            String.push_str(inout out, "\\b")
+        } else if ch == 0x0Cu8 {
+            String.push_str(inout out, "\\f")
+        } else if ch == '\n' {
+            String.push_str(inout out, "\\n")
+        } else if ch == '\r' {
+            String.push_str(inout out, "\\r")
+        } else if ch == '\t' {
+            String.push_str(inout out, "\\t")
+        } else if ch < 0x20u8 {
+            String.push_str(inout out, "\\u00")
+            push_log_byte(inout out, hex[usize.from(ch >> 4u8)])
+            push_log_byte(inout out, hex[usize.from(ch & 0x0Fu8)])
+        } else {
+            push_log_byte(inout out, ch)
+        }
+    }
+    push_log_byte(inout out, '"')
+}
+
+fn append_logfmt_value(inout out: String, s: Str) needs Alloc {
+    if !needs_logfmt_quote(s) {
+        String.push_str(inout out, s)
+        return
+    }
+    append_json_escaped(inout out, s)
+}
+
+fn append_fields_text(inout out: String, fields: view [LogField]) needs Alloc {
+    let n = Slice.len(fields)
+    for i in 0usize..n {
+        push_log_byte(inout out, ' ')
+        String.push_str(inout out, String.as_str(fields[i].key))
+        push_log_byte(inout out, '=')
+        append_logfmt_value(inout out, String.as_str(fields[i].value))
+    }
+}
+
+// Structured logger supporting stderr emission, pluggable stream.Write sinks, and in-memory capture.
 pub struct Logger {
     min_level: Level,
     capture: bool,
+    timestamps: bool,
+    json_format: bool,
     entries: Vec[String],
 }
 
@@ -85,12 +238,108 @@ pub fn format_record(level: Level, target: Str, msg: Str) -> String needs Alloc 
     String.fmt("[{}] {}: {}", Level.name(level), target, msg)
 }
 
+// Formats a log record with optional structured key-value fields.
+pub fn format_record_fields(level: Level, target: Str, msg: Str, fields: view [LogField]) -> String needs Alloc {
+    var out = format_record(level, target, msg)
+    append_fields_text(inout out, fields)
+    move out
+}
+
+// Formats a log record prefixed with a UTC RFC 3339 timestamp and optional key-value fields.
+pub fn format_record_with_time(
+    ts: civil.DateTime,
+    level: Level,
+    target: Str,
+    msg: Str,
+    fields: view [LogField]
+) -> String needs Alloc {
+    let utc_ts = civil.DateTime.to_utc(ts)
+    let ts_str = civil.format_rfc3339(utc_ts)
+    var out = String.fmt("{} [{}] {}: {}", String.as_str(ts_str), Level.name(level), target, msg)
+    append_fields_text(inout out, fields)
+    move out
+}
+
+// Formats a log record as a single-line RFC 8259 JSON object with optional timestamp and fields.
+pub fn format_record_json(
+    ts: Option[civil.DateTime],
+    level: Level,
+    target: Str,
+    msg: Str,
+    fields: view [LogField]
+) -> String needs Alloc {
+    var out = String.with_capacity(96usize)
+    push_log_byte(inout out, '{')
+    match ts {
+        .Some(dt) => {
+            let utc_str = civil.format_rfc3339(civil.DateTime.to_utc(dt))
+            String.push_str(inout out, "\"ts\":")
+            append_json_escaped(inout out, String.as_str(utc_str))
+            push_log_byte(inout out, ',')
+        }
+        .None => {},
+    }
+    String.push_str(inout out, "\"level\":")
+    append_json_escaped(inout out, Level.name(level))
+    String.push_str(inout out, ",\"target\":")
+    append_json_escaped(inout out, target)
+    String.push_str(inout out, ",\"msg\":")
+    append_json_escaped(inout out, msg)
+    let n = Slice.len(fields)
+    if n > 0usize {
+        String.push_str(inout out, ",\"fields\":{")
+        for i in 0usize..n {
+            if i > 0usize {
+                push_log_byte(inout out, ',')
+            }
+            append_json_escaped(inout out, String.as_str(fields[i].key))
+            push_log_byte(inout out, ':')
+            append_json_escaped(inout out, String.as_str(fields[i].value))
+        }
+        push_log_byte(inout out, '}')
+    }
+    push_log_byte(inout out, '}')
+    move out
+}
+
+fn format_for_logger(
+    in l: Logger,
+    ts: Option[civil.DateTime],
+    level: Level,
+    target: Str,
+    msg: Str,
+    fields: view [LogField]
+) -> String needs Alloc {
+    if l.json_format {
+        return format_record_json(ts, level, target, msg, fields)
+    }
+    match ts {
+        .Some(dt) => format_record_with_time(dt, level, target, msg, fields),
+        .None => format_record_fields(level, target, msg, fields),
+    }
+}
+
+// Formats and writes an enabled log record followed by a newline to any stream.Write sink.
+// Reads Linux x86-64 SystemTime.now() when timestamps are enabled on l. Use Logger.write_to_sink_at for portable timestamps.
+pub fn write_to_sink[W: stream.Write](
+    in l: Logger,
+    inout sink: W,
+    level: Level,
+    target: Str,
+    msg: Str,
+    fields: view [LogField]
+) needs Alloc fails stream.IoError {
+    Logger.write_to_sink(in l, inout sink, level, target, msg, fields)?
+}
+
 impl Logger {
     // Creates a logger that writes enabled records to stderr via std/io/fd (Linux x86-64 only).
     pub fn new(min_level: Level) -> Logger {
         Logger.{
             min_level: min_level,
             capture: false,
+            timestamps: false,
+            json_format: false,
             entries: Vec.[String].new(),
         }
     }
@@ -100,8 +349,37 @@ impl Logger {
         Logger.{
             min_level: min_level,
             capture: true,
+            timestamps: false,
+            json_format: false,
             entries: Vec.[String].new(),
         }
+    }
+
+    // Returns a copy of l with UTC RFC 3339 timestamps enabled or disabled.
+    // Enabled timestamps read Linux x86-64 SystemTime.now() in emit_fields and write_to_sink.
+    // Portable callers should pass explicit timestamps via emit_fields_at or write_to_sink_at.
+    pub fn with_timestamps(move l: Logger, enabled: bool) -> Logger {
+        var out = move l
+        out.timestamps = enabled
+        move out
+    }
+
+    // Returns a copy of l with JSON record formatting enabled or disabled.
+    pub fn with_json(move l: Logger, enabled: bool) -> Logger {
+        var out = move l
+        out.json_format = enabled
+        move out
+    }
+
+    // Enables or disables UTC RFC 3339 timestamps on l (uses Linux x86-64 SystemTime.now() when enabled).
+    // Portable callers should use emit_fields_at or write_to_sink_at with explicit timestamps.
+    pub fn set_timestamps(inout l: Logger, enabled: bool) {
+        l.timestamps = enabled
+    }
+
+    // Enables or disables JSON record formatting on l.
+    pub fn set_json(inout l: Logger, enabled: bool) {
+        l.json_format = enabled
     }
 
     // Reports whether records at level pass the logger's minimum severity filter.
@@ -114,18 +392,90 @@ impl Logger {
         l.min_level = level
     }
 
-    // Emits a log record if level is enabled.
-    pub fn emit(inout l: Logger, level: Level, target: Str, msg: Str) needs Alloc {
+    // Emits a structured log record using an explicit timestamp if level is enabled.
+    pub fn emit_fields_at(
+        inout l: Logger,
+        ts: Option[civil.DateTime],
+        level: Level,
+        target: Str,
+        msg: Str,
+        fields: view [LogField]
+    ) needs Alloc {
         if !Logger.is_enabled(in l, level) {
             return
         }
-        var rec = format_record(level, target, msg)
+        var rec = format_for_logger(in l, ts, level, target, msg, fields)
         if l.capture {
             Vec.push(inout l.entries, move rec)
             return
         }
         String.push_str(inout rec, "\n")
         let _ = (io_fd.write_stderr(String.as_bytes(rec)) catch |_| 0usize)
+    }
+
+    // Emits a structured log record if level is enabled.
+    // Reads Linux x86-64 SystemTime.now() when timestamps are enabled on l. Use emit_fields_at for portable timestamps.
+    pub fn emit_fields(
+        inout l: Logger,
+        level: Level,
+        target: Str,
+        msg: Str,
+        fields: view [LogField]
+    ) needs Alloc {
+        if !Logger.is_enabled(in l, level) {
+            return
+        }
+        let ts = if l.timestamps {
+            Option.[civil.DateTime].Some(system.SystemTime.to_utc_datetime(system.SystemTime.now()))
+        } else {
+            Option.[civil.DateTime].None
+        }
+        Logger.emit_fields_at(inout l, ts, level, target, msg, fields)
+    }
+
+    // Emits a log record if level is enabled.
+    pub fn emit(inout l: Logger, level: Level, target: Str, msg: Str) needs Alloc {
+        let empty = Vec.[LogField].new()
+        Logger.emit_fields(inout l, level, target, msg, Vec.as_slice(empty))
+    }
+
+    // Writes an enabled structured log record with an explicit timestamp to any stream.Write sink.
+    pub fn write_to_sink_at[W: stream.Write](
+        in l: Logger,
+        inout sink: W,
+        ts: Option[civil.DateTime],
+        level: Level,
+        target: Str,
+        msg: Str,
+        fields: view [LogField]
+    ) needs Alloc fails stream.IoError {
+        if !Logger.is_enabled(in l, level) {
+            return
+        }
+        var rec = format_for_logger(in l, ts, level, target, msg, fields)
+        String.push_str(inout rec, "\n")
+        stream.write_all(inout sink, String.as_bytes(rec))?
+    }
+
+    // Writes an enabled structured log record to any stream.Write sink.
+    // Reads Linux x86-64 SystemTime.now() when timestamps are enabled on l. Use write_to_sink_at for portable timestamps.
+    pub fn write_to_sink[W: stream.Write](
+        in l: Logger,
+        inout sink: W,
+        level: Level,
+        target: Str,
+        msg: Str,
+        fields: view [LogField]
+    ) needs Alloc fails stream.IoError {
+        if !Logger.is_enabled(in l, level) {
+            return
+        }
+        let ts = if l.timestamps {
+            Option.[civil.DateTime].Some(system.SystemTime.to_utc_datetime(system.SystemTime.now()))
+        } else {
+            Option.[civil.DateTime].None
+        }
+        Logger.write_to_sink_at(in l, inout sink, ts, level, target, msg, fields)?
     }
 
     // Emits a Trace record if enabled.
@@ -153,6 +503,31 @@ impl Logger {
         Logger.emit(inout l, Level.Error, target, msg)
     }
 
+    // Emits a Trace record with structured fields if enabled.
+    pub fn trace_fields(inout l: Logger, target: Str, msg: Str, fields: view [LogField]) needs Alloc {
+        Logger.emit_fields(inout l, Level.Trace, target, msg, fields)
+    }
+
+    // Emits a Debug record with structured fields if enabled.
+    pub fn debug_fields(inout l: Logger, target: Str, msg: Str, fields: view [LogField]) needs Alloc {
+        Logger.emit_fields(inout l, Level.Debug, target, msg, fields)
+    }
+
+    // Emits an Info record with structured fields if enabled.
+    pub fn info_fields(inout l: Logger, target: Str, msg: Str, fields: view [LogField]) needs Alloc {
+        Logger.emit_fields(inout l, Level.Info, target, msg, fields)
+    }
+
+    // Emits a Warn record with structured fields if enabled.
+    pub fn warn_fields(inout l: Logger, target: Str, msg: Str, fields: view [LogField]) needs Alloc {
+        Logger.emit_fields(inout l, Level.Warn, target, msg, fields)
+    }
+
+    // Emits an Error record with structured fields if enabled.
+    pub fn error_fields(inout l: Logger, target: Str, msg: Str, fields: view [LogField]) needs Alloc {
+        Logger.emit_fields(inout l, Level.Error, target, msg, fields)
+    }
+
     // Returns the number of captured records stored in l.
     pub fn captured_len(in l: Logger) -> usize {
         Vec.len(l.entries)
@@ -170,6 +545,109 @@ impl Logger {
     pub fn clear_captured(inout l: Logger) {
         Vec.clear(inout l.entries)
     }
+}
+
+fn verify_structured_logging() needs Alloc {
+    var fields = Vec.[LogField].new()
+    Vec.push(inout fields, LogField.uint("port", 8080u64))
+    Vec.push(inout fields, LogField.flag("tls", true))
+    Vec.push(inout fields, LogField.str("note", "ready now"))
+    let fview = Vec.as_slice(fields)
+
+    let txt = format_record_fields(Level.Info, "net.http", "listening", fview)
+    assert(String.as_str(txt) == "[INFO] net.http: listening port=8080 tls=true note=\"ready now\"")
+
+    let fixed_dt = civil.DateTime.from_unix_secs(1700000000i64)
+    let timed = format_record_with_time(fixed_dt, Level.Warn, "net.http", "slow", fview)
+    assert(
+        String.as_str(timed) ==
+        "2023-11-14T22:13:20Z [WARN] net.http: slow port=8080 tls=true note=\"ready now\""
+    )
+
+    let js = format_record_json(Option.[civil.DateTime].Some(fixed_dt), Level.Error, "db", "bad \"quote\"", fview)
+    assert(
+        String.as_str(js) ==
+        "{\"ts\":\"2023-11-14T22:13:20Z\",\"level\":\"ERROR\",\"target\":\"db\",\"msg\":\"bad \\\"quote\\\"\",\"fields\":{\"port\":\"8080\",\"tls\":\"true\",\"note\":\"ready now\"}}"
+    )
+
+    // Explicit JSON escaping coverage: backslash, quotes, newline, CR, tab, BS (0x08), FF (0x0C), and < 0x20 controls.
+    let ctrl_raw: [u8; 10] = ['\\', '"', '\n', '\r', '\t', 0x08u8, 0x0Cu8, 0x01u8, 0x1Fu8, 'z']
+    var esc_fields = Vec.[LogField].new()
+    Vec.push(inout esc_fields, LogField.str("empty", ""))
+    Vec.push(inout esc_fields, LogField.str("eq", "a=b"))
+    Vec.push(inout esc_fields, LogField.str("bs", "c\\d"))
+    Vec.push(inout esc_fields, LogField.str("qt", "e\"f"))
+    Vec.push(inout esc_fields, LogField.str("sp", "g h"))
+    Vec.push(inout esc_fields, LogField.str("ctl", Slice.as_view(ctrl_raw)))
+    let esc_view = Vec.as_slice(esc_fields)
+
+    let js_esc = format_record_json(Option.[civil.DateTime].None, Level.Info, "esc", Slice.as_view(ctrl_raw), esc_view)
+    assert(
+        String.as_str(js_esc) ==
+        "{\"level\":\"INFO\",\"target\":\"esc\",\"msg\":\"\\\\\\\"\\n\\r\\t\\b\\f\\u0001\\u001fz\",\"fields\":{\"empty\":\"\",\"eq\":\"a=b\",\"bs\":\"c\\\\d\",\"qt\":\"e\\\"f\",\"sp\":\"g h\",\"ctl\":\"\\\\\\\"\\n\\r\\t\\b\\f\\u0001\\u001fz\"}}"
+    )
+
+    let txt_esc = format_record_fields(Level.Info, "esc", "fields", esc_view)
+    assert(
+        String.as_str(txt_esc) ==
+        "[INFO] esc: fields empty=\"\" eq=\"a=b\" bs=\"c\\\\d\" qt=\"e\\\"f\" sp=\"g h\" ctl=\"\\\\\\\"\\n\\r\\t\\b\\f\\u0001\\u001fz\""
+    )
+
+    var cap_log = Logger.with_capture(Level.Debug)
+    Logger.debug_fields(inout cap_log, "app", "dbg", fview)
+    Logger.info_fields(inout cap_log, "app", "inf", fview)
+    Logger.warn_fields(inout cap_log, "app", "wrn", fview)
+    Logger.error_fields(inout cap_log, "app", "err", fview)
+    assert(Logger.captured_len(in cap_log) == 4usize)
+    match Logger.captured_at(in cap_log, 1usize) {
+        .Some(s) => assert(s == "[INFO] app: inf port=8080 tls=true note=\"ready now\""),
+        .None => assert(false),
+    }
+
+    var json_log = Logger.with_json(Logger.with_capture(Level.Info), true)
+    Logger.emit_fields_at(
+        inout json_log,
+        Option.[civil.DateTime].Some(fixed_dt),
+        Level.Info,
+        "svc",
+        "ok",
+        fview
+    )
+    match Logger.captured_at(in json_log, 0usize) {
+        .Some(s) => assert(
+            s ==
+            "{\"ts\":\"2023-11-14T22:13:20Z\",\"level\":\"INFO\",\"target\":\"svc\",\"msg\":\"ok\",\"fields\":{\"port\":\"8080\",\"tls\":\"true\",\"note\":\"ready now\"}}"
+        ),
+        .None => assert(false),
+    }
+
+    // Stream sink dogfooding via stream.Write (Cursor).
+    var sink = stream.Cursor.new()
+    let sink_log = Logger.with_capture(Level.Warn)
+    let _ = (write_to_sink(in sink_log, inout sink, Level.Info, "svc", "filtered", fview) catch |_| assert(false))
+    assert(Slice.len(stream.Cursor.as_slice(in sink)) == 0usize)
+    let _ = (Logger.write_to_sink_at(
+        in sink_log,
+        inout sink,
+        Option.[civil.DateTime].Some(fixed_dt),
+        Level.Error,
+        "svc",
+        "boom",
+        fview
+        ) catch |_| assert(false))
+    assert(
+        stream.Cursor.as_str(in sink) ==
+        "2023-11-14T22:13:20Z [ERROR] svc: boom port=8080 tls=true note=\"ready now\"\n"
+    )
+
+    // LogField traits: Eq, Clone, Display, Debug.
+    let lf = LogField.int("delta", -5i64)
+    let lf_copy = LogField.clone(in lf)
+    assert(LogField.eq(in lf, in lf_copy))
+    let lf_disp = traits.to_display_string(in lf)
+    assert(String.as_str(lf_disp) == "delta=-5")
+    let lf_dbg = traits.to_debug_string(in lf)
+    assert(String.as_str(lf_dbg) == "LogField(delta=\"-5\")")
 }
 
 test "log levels filtering formatting and capture buffer" {
@@ -250,4 +728,19 @@ test "log levels filtering formatting and capture buffer" {
     assert(String.as_str(disp_warn) == "WARN")
     let dbg_err = traits.to_debug_string(Level.Error)
     assert(String.as_str(dbg_err) == "Level.ERROR")
+}
+
+test "structured log fields timestamps json and sink have zero leaks" {
+    var ta = mem.TestingAllocator.with_capacity(131072usize, 2048usize)
+    with Alloc = ta {
+        verify_structured_logging()
+    }
+    let st = mem.TestingAllocator.stats(in ta)
+    assert((st.alloc_count > 0usize) and (st.free_count == st.alloc_count))
+    assert((st.live_allocs == 0usize) and (st.live_bytes == 0usize))
+    assert(mem.TestingAllocator.double_free_count(in ta) == 0usize)
+    assert(mem.TestingAllocator.invalid_free_count(in ta) == 0usize)
+    let _ = (mem.TestingAllocator.check_leaks(in ta) catch |_| {
+        assert(false)
+    })
 }

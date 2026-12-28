@@ -1,0 +1,664 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+module std/testing/layers
+
+// Deterministic in-memory test capability layers: FakeClock, SeededRng, TestEnv, and TestStdio.
+
+import std/algo as algo
+import std/collections/str_map as str_map
+import std/io/stream as stream
+import std/mem as mem
+import std/rand/xoshiro256 as xoshiro
+import std/time/civil as civil
+import std/time/duration as duration
+import std/traits as traits
+
+const NS_PER_MILLI: i64 = 1000000i64
+const NS_PER_SEC: i64 = 1000000000i64
+const I64_MAX_VAL: i64 = 9223372036854775807i64
+const I64_MIN_VAL: i64 = -9223372036854775807i64 - 1i64
+const TEST_ENV_SEED: u64 = 0x54455354454E5601u64
+const ERRNO_ENOSPC: i32 = 28
+
+fn div_floor_i64(a: i64, b: i64) -> i64 {
+    let q = a / b
+    let r = a % b
+    if r < 0i64 { q - 1i64 } else { q }
+}
+
+// ---- FakeClock ----
+
+// Deterministic manually-controlled clock returning Unix timestamps and UTC DateTime values.
+@flat
+pub struct FakeClock {
+    nanos: i64,
+}
+
+impl FakeClock {
+    // Creates a FakeClock initialized to start_nanos since 1970-01-01T00:00:00Z.
+    pub fn new(start_nanos: i64) -> Self {
+        Self.{ nanos: start_nanos }
+    }
+
+    // Creates a FakeClock initialized to the Unix epoch (0 ns).
+    pub fn at_epoch() -> Self {
+        Self.{ nanos: 0i64 }
+    }
+
+    // Returns the current simulated Unix timestamp in nanoseconds.
+    pub fn now_ns(in c: Self) -> i64 {
+        c.nanos
+    }
+
+    // Returns the current simulated Unix timestamp in whole floor-rounded seconds.
+    pub fn now_unix_secs(in c: Self) -> i64 {
+        div_floor_i64(c.nanos, NS_PER_SEC)
+    }
+
+    // Returns the current simulated Unix timestamp in whole floor-rounded milliseconds.
+    pub fn now_unix_millis(in c: Self) -> i64 {
+        div_floor_i64(c.nanos, NS_PER_MILLI)
+    }
+
+    // Returns the current simulated timestamp as a UTC civil DateTime.
+    pub fn now_datetime_utc(in c: Self) -> civil.DateTime {
+        civil.DateTime.from_unix_nanos(c.nanos)
+    }
+
+    // Advances (or rewinds when negative) the simulated clock by delta_ns, saturating at i64 bounds.
+    pub fn advance_ns(inout c: Self, delta_ns: i64) {
+        if delta_ns >= 0i64 {
+            let add_u = u64.trunc(delta_ns)
+            let room = u64.trunc(I64_MAX_VAL) -% u64.trunc(c.nanos)
+            if add_u >= room {
+                c.nanos = I64_MAX_VAL
+            } else {
+                c.nanos = bitcast.[i64](u64.trunc(c.nanos) +% add_u)
+            }
+            return
+        }
+        let sub_u = 0u64 -% u64.trunc(delta_ns)
+        let room = u64.trunc(c.nanos) -% u64.trunc(I64_MIN_VAL)
+        if sub_u >= room {
+            c.nanos = I64_MIN_VAL
+        } else {
+            c.nanos = bitcast.[i64](u64.trunc(c.nanos) -% sub_u)
+        }
+    }
+
+    // Advances the simulated clock forward by dur, saturating at i64 maximum.
+    pub fn advance_duration(inout c: Self, dur: duration.Duration) {
+        let add_u = duration.Duration.as_nanos(dur)
+        let room = u64.trunc(I64_MAX_VAL) -% u64.trunc(c.nanos)
+        if add_u >= room {
+            c.nanos = I64_MAX_VAL
+        } else {
+            c.nanos = bitcast.[i64](u64.trunc(c.nanos) +% add_u)
+        }
+    }
+
+    // Sets the simulated clock directly to nanos.
+    pub fn set_ns(inout c: Self, nanos: i64) {
+        c.nanos = nanos
+    }
+}
+
+impl traits.Eq for FakeClock {
+    fn eq(in a: Self, in b: Self) -> bool {
+        a.nanos == b.nanos
+    }
+}
+
+impl traits.Ord for FakeClock {
+    fn cmp(in a: Self, in b: Self) -> i32 {
+        i64.cmp(a.nanos, b.nanos)
+    }
+}
+
+impl traits.Default for FakeClock {
+    fn default() -> Self {
+        FakeClock.at_epoch()
+    }
+}
+
+impl traits.Clone for FakeClock {
+    fn clone(in self: Self) -> Self needs Alloc {
+        self
+    }
+}
+
+// ---- SeededRng ----
+
+// Deterministic reproducible PRNG test layer wrapping std/rand/xoshiro256.
+@flat
+pub struct SeededRng {
+    inner: xoshiro.Xoshiro256,
+    seed: u64,
+}
+
+impl SeededRng {
+    // Creates a deterministic SeededRng initialized with seed.
+    pub fn new(seed: u64) -> Self {
+        Self.{
+            inner: xoshiro.Xoshiro256.from_seed(seed),
+            seed: seed,
+        }
+    }
+
+    // Returns the initial seed used to create r.
+    pub fn seed(in r: Self) -> u64 {
+        r.seed
+    }
+
+    // Rewinds r back to its initial seed state.
+    pub fn reset(inout r: Self) {
+        r.inner = xoshiro.Xoshiro256.from_seed(r.seed)
+    }
+
+    // Returns the next uniform 64-bit unsigned integer.
+    pub fn next_u64(inout r: Self) -> u64 {
+        xoshiro.Xoshiro256.next_u64(inout r.inner)
+    }
+
+    // Returns the next uniform 32-bit unsigned integer.
+    pub fn next_u32(inout r: Self) -> u32 {
+        xoshiro.Xoshiro256.next_u32(inout r.inner)
+    }
+
+    // Returns a uniform f64 in [0.0, 1.0).
+    pub fn next_f64(inout r: Self) -> f64 {
+        xoshiro.Xoshiro256.next_f64(inout r.inner)
+    }
+
+    // Returns a uniform pseudo-random boolean.
+    pub fn next_bool(inout r: Self) -> bool {
+        (xoshiro.Xoshiro256.next_u64(inout r.inner) >> 63u64) != 0u64
+    }
+
+    // Fills buf with deterministic pseudo-random bytes.
+    pub fn fill_bytes(inout r: Self, inout buf: view mut [u8]) {
+        xoshiro.Xoshiro256.fill_bytes(inout r.inner, inout buf)
+    }
+
+    // Returns an unbiased uniform u64 in [0, bound).
+    pub fn range_u64(inout r: Self, bound: u64) -> u64 {
+        xoshiro.Xoshiro256.range_u64(inout r.inner, bound)
+    }
+}
+
+impl traits.Default for SeededRng {
+    fn default() -> Self {
+        SeededRng.new(0u64)
+    }
+}
+
+impl traits.Clone for SeededRng {
+    fn clone(in self: Self) -> Self needs Alloc {
+        self
+    }
+}
+
+// ---- TestEnv ----
+
+// Owned environment variable key-value entry returned by TestEnv.vars.
+pub struct EnvEntry {
+    key: String,
+    value: String,
+}
+
+impl traits.Eq for EnvEntry {
+    fn eq(in a: Self, in b: Self) -> bool {
+        (String.as_str(a.key) == String.as_str(b.key)) and
+            (String.as_str(a.value) == String.as_str(b.value))
+    }
+}
+
+// Deterministic in-memory environment map backed by Affine StrMap[String].
+pub struct TestEnv {
+    map: str_map.StrMap[String],
+}
+
+impl TestEnv {
+    // Creates an empty in-memory TestEnv with a deterministic hash seed.
+    pub fn new() -> Self {
+        Self.{
+            map: str_map.StrMap.[String].with_seed(TEST_ENV_SEED),
+        }
+    }
+
+    // Inserts or overwrites environment variable key with value.
+    pub fn set(inout self: Self, key: Str, value: Str) needs Alloc {
+        let _ = str_map.StrMap.insert(inout self.map, key, String.from_str(value))
+    }
+
+    // Returns an owned copy of the value bound to key, or None if absent.
+    pub fn get(in self: Self, key: Str) -> Option[String] needs Alloc {
+        str_map.StrMap.with_ref.[String](in self.map, key, |in v| String.from_str(String.as_str(v)))
+    }
+
+    // Removes key from self and returns its previous value, or None if absent.
+    pub fn remove(inout self: Self, key: Str) -> Option[String] {
+        str_map.StrMap.remove(inout self.map, key)
+    }
+
+    // Reports whether key is defined in self.
+    pub fn contains(in self: Self, key: Str) -> bool {
+        str_map.StrMap.contains(in self.map, key)
+    }
+
+    // Removes all variables from self while preserving allocated map capacity.
+    pub fn clear(inout self: Self) {
+        str_map.StrMap.clear(inout self.map)
+    }
+
+    // Returns the number of defined environment variables.
+    pub fn len(in self: Self) -> usize {
+        str_map.StrMap.len(in self.map)
+    }
+
+    // Returns true when no environment variables are defined.
+    pub fn is_empty(in self: Self) -> bool {
+        str_map.StrMap.is_empty(in self.map)
+    }
+
+    // Returns all environment variables sorted deterministically by key.
+    pub fn vars(in self: Self) -> Vec[EnvEntry] needs Alloc {
+        let keys = str_map.StrMap.keys(in self.map)
+        let n = Vec.len(keys)
+        var order = Vec.[usize].with_capacity(n)
+        for i in 0usize..n {
+            Vec.push(inout order, i)
+        }
+        {
+            var ord_slice = Vec.as_mut_slice(inout order)
+            algo.sort_by(inout ord_slice, |a, b| String.cmp(in keys[a], in keys[b]))
+        }
+        var out = Vec.[EnvEntry].with_capacity(n)
+        for oi in 0usize..n {
+            let idx = order[oi]
+            let k = String.as_str(keys[idx])
+            match str_map.StrMap.with_ref.[String](in self.map, k, |in v| String.from_str(String.as_str(v))) {
+                .Some(val) => {
+                    Vec.push(inout out, EnvEntry.{ key: String.from_str(k), value: move val })
+                }
+                .None => {},
+            }
+        }
+        move out
+    }
+}
+
+impl traits.Default for TestEnv {
+    fn default() -> Self {
+        TestEnv.new()
+    }
+}
+
+// ---- TestStdio ----
+
+// Behavior mode for TestStdio deterministic I/O and fault-injection testing.
+@flat
+pub enum StdioMode {
+    Capture,
+    Null,
+    BrokenPipe,
+    Full(usize),
+}
+
+impl traits.Eq for StdioMode {
+    fn eq(in a: Self, in b: Self) -> bool {
+        match a {
+            .Capture => match b { .Capture => true, _ => false },
+            .Null => match b { .Null => true, _ => false },
+            .BrokenPipe => match b { .BrokenPipe => true, _ => false },
+            .Full(la) => match b { .Full(lb) => la == lb, _ => false },
+        }
+    }
+}
+
+// Testable stdio layer implementing stream.Read and stream.Write in Capture, Null, BrokenPipe, or Full mode.
+pub struct TestStdio {
+    mode: StdioMode,
+    input: Vec[u8],
+    read_pos: usize,
+    output: Vec[u8],
+    written_total: usize,
+    flush_count: usize,
+}
+
+impl TestStdio {
+    // Creates a Capture stdio layer with empty input and output buffers.
+    pub fn capture() -> Self {
+        Self.{
+            mode: StdioMode.Capture,
+            input: Vec.[u8].new(),
+            read_pos: 0usize,
+            output: Vec.[u8].new(),
+            written_total: 0usize,
+            flush_count: 0usize,
+        }
+    }
+
+    // Creates a Capture stdio layer preloaded with stdin bytes from src.
+    pub fn capture_with_input(src: view [u8]) -> Self needs Alloc {
+        var inp = Vec.[u8].with_capacity(Slice.len(src))
+        Vec.extend_from_slice(inout inp, src)
+        Self.{
+            mode: StdioMode.Capture,
+            input: move inp,
+            read_pos: 0usize,
+            output: Vec.[u8].new(),
+            written_total: 0usize,
+            flush_count: 0usize,
+        }
+    }
+
+    // Creates a Capture stdio layer preloaded with UTF-8 stdin text from s.
+    pub fn capture_with_str(s: Str) -> Self needs Alloc {
+        Self.capture_with_input(s)
+    }
+
+    // Creates a Null stdio layer that reads immediate EOF and discards all writes.
+    pub fn null() -> Self {
+        Self.{
+            mode: StdioMode.Null,
+            input: Vec.[u8].new(),
+            read_pos: 0usize,
+            output: Vec.[u8].new(),
+            written_total: 0usize,
+            flush_count: 0usize,
+        }
+    }
+
+    // Creates a BrokenPipe stdio layer whose read, write, and flush fail with IoError.BrokenPipe.
+    pub fn broken_pipe() -> Self {
+        Self.{
+            mode: StdioMode.BrokenPipe,
+            input: Vec.[u8].new(),
+            read_pos: 0usize,
+            output: Vec.[u8].new(),
+            written_total: 0usize,
+            flush_count: 0usize,
+        }
+    }
+
+    // Creates a Full stdio layer that accepts at most limit written bytes before failing with OsError(28) (ENOSPC).
+    pub fn full(limit: usize) -> Self {
+        Self.{
+            mode: StdioMode.Full(limit),
+            input: Vec.[u8].new(),
+            read_pos: 0usize,
+            output: Vec.[u8].new(),
+            written_total: 0usize,
+            flush_count: 0usize,
+        }
+    }
+
+    // Replaces the unread stdin buffer with a copy of src and resets the read cursor to 0.
+    pub fn set_input(inout self: Self, src: view [u8]) needs Alloc {
+        Vec.clear(inout self.input)
+        Vec.extend_from_slice(inout self.input, src)
+        self.read_pos = 0usize
+    }
+
+    // Returns the active StdioMode of self.
+    pub fn mode(in self: Self) -> StdioMode {
+        self.mode
+    }
+
+    // Returns a read-only view of all captured output bytes.
+    pub fn written_bytes(in self: Self) -> view [u8] {
+        Vec.as_slice(self.output)
+    }
+
+    // Returns a read-only Str view of all captured output bytes.
+    pub fn written_str(in self: Self) -> Str {
+        Vec.as_slice(self.output)
+    }
+
+    // Returns the total count of bytes accepted by write calls.
+    pub fn bytes_written(in self: Self) -> usize {
+        self.written_total
+    }
+
+    // Returns the number of successful flush calls observed.
+    pub fn flushes(in self: Self) -> usize {
+        self.flush_count
+    }
+
+    // Clears captured output and resets write and flush counters.
+    pub fn clear_output(inout self: Self) {
+        Vec.clear(inout self.output)
+        self.written_total = 0usize
+        self.flush_count = 0usize
+    }
+}
+
+impl traits.Default for TestStdio {
+    fn default() -> Self {
+        TestStdio.capture()
+    }
+}
+
+impl stream.Read for TestStdio {
+    fn read(inout self: Self, inout dst: view mut [u8]) -> usize fails stream.IoError {
+        match self.mode {
+            .Null => { return 0usize }
+            .BrokenPipe => fail stream.IoError.BrokenPipe,
+            .Capture => {},
+            .Full(_) => {},
+        }
+        let want = Slice.len(dst)
+        if want == 0usize {
+            return 0usize
+        }
+        let total = Vec.len(self.input)
+        if self.read_pos >= total {
+            return 0usize
+        }
+        let avail = total - self.read_pos
+        let take = if avail < want { avail } else { want }
+        let src = Vec.as_slice(self.input)
+        let base = self.read_pos
+        for i in 0usize..take {
+            dst[i] = src[base + i]
+        }
+        self.read_pos = base + take
+        take
+    }
+}
+
+impl stream.Write for TestStdio {
+    fn write(inout self: Self, src: view [u8]) -> usize needs Alloc fails stream.IoError {
+        let n = Slice.len(src)
+        match self.mode {
+            .Capture => {
+                if n > 0usize {
+                    Vec.extend_from_slice(inout self.output, src)
+                    self.written_total = self.written_total + n
+                }
+                n
+            }
+            .Null => {
+                self.written_total = self.written_total + n
+                n
+            }
+            .BrokenPipe => fail stream.IoError.BrokenPipe,
+            .Full(limit) => {
+                if n == 0usize {
+                    0usize
+                } else if self.written_total >= limit {
+                    fail stream.IoError.OsError(ERRNO_ENOSPC)
+                } else {
+                    let avail = limit - self.written_total
+                    let take = if n <= avail { n } else { avail }
+                    Vec.extend_from_slice(inout self.output, Slice.sub(src, 0usize, take))
+                    self.written_total = self.written_total + take
+                    take
+                }
+            }
+        }
+    }
+
+    fn flush(inout self: Self) needs Alloc fails stream.IoError {
+        match self.mode {
+            .BrokenPipe => fail stream.IoError.BrokenPipe,
+            _ => {
+                self.flush_count = self.flush_count + 1usize
+            }
+        }
+    }
+}
+
+@flat
+struct LayerBuf16 {
+    bytes: [u8; 16],
+}
+
+fn verify_layers_allocs() needs Alloc {
+    // 1. FakeClock: advance, set, Unix seconds/millis, and UTC DateTime formatting.
+    var clk = FakeClock.new(1700000000000000000i64)
+    assert(FakeClock.now_ns(in clk) == 1700000000000000000i64)
+    assert(FakeClock.now_unix_secs(in clk) == 1700000000i64)
+    assert(FakeClock.now_unix_millis(in clk) == 1700000000000i64)
+    let dt0 = FakeClock.now_datetime_utc(in clk)
+    let dt0_str = civil.format_rfc3339(dt0)
+    assert(String.as_str(dt0_str) == "2023-11-14T22:13:20Z")
+
+    FakeClock.advance_duration(inout clk, duration.Duration.from_secs(40u64))
+    FakeClock.advance_ns(inout clk, 500000000i64)
+    assert(FakeClock.now_unix_secs(in clk) == 1700000040i64)
+    assert(FakeClock.now_unix_millis(in clk) == 1700000040500i64)
+    let dt1 = FakeClock.now_datetime_utc(in clk)
+    let dt1_str = civil.format_rfc3339(dt1)
+    assert(String.as_str(dt1_str) == "2023-11-14T22:14:00.5Z")
+
+    FakeClock.set_ns(inout clk, -1i64)
+    assert(FakeClock.now_unix_secs(in clk) == -1i64)
+    assert(FakeClock.now_unix_millis(in clk) == -1i64)
+    FakeClock.set_ns(inout clk, 0i64)
+    assert(FakeClock.now_ns(in clk) == 0i64)
+    FakeClock.advance_ns(inout clk, I64_MAX_VAL)
+    FakeClock.advance_ns(inout clk, 100i64)
+    assert(FakeClock.now_ns(in clk) == I64_MAX_VAL)
+
+    // 2. SeededRng: reproducibility, reset, bool/u32/f64/range/fill_bytes.
+    var r1 = SeededRng.new(42u64)
+    var r2 = SeededRng.new(42u64)
+    assert(SeededRng.seed(in r1) == 42u64)
+    let a0 = SeededRng.next_u64(inout r1)
+    assert(a0 == SeededRng.next_u64(inout r2))
+    assert(SeededRng.next_u32(inout r1) == SeededRng.next_u32(inout r2))
+    let f1 = SeededRng.next_f64(inout r1)
+    let f2 = SeededRng.next_f64(inout r2)
+    assert((f1 == f2) and (f1 >= 0.0) and (f1 < 1.0))
+    assert(SeededRng.next_bool(inout r1) == SeededRng.next_bool(inout r2))
+    assert(SeededRng.range_u64(inout r1, 17u64) == SeededRng.range_u64(inout r2, 17u64))
+
+    var b1 = LayerBuf16.{ ..zeroed }
+    var b2 = LayerBuf16.{ ..zeroed }
+    var s1 = Slice.as_mut(inout b1.bytes)
+    var s2 = Slice.as_mut(inout b2.bytes)
+    SeededRng.fill_bytes(inout r1, inout s1)
+    SeededRng.fill_bytes(inout r2, inout s2)
+    assert(Slice.as_view(b1.bytes) == Slice.as_view(b2.bytes))
+
+    SeededRng.reset(inout r1)
+    assert(SeededRng.next_u64(inout r1) == a0)
+
+    // 3. TestEnv: Affine StrMap[String] set, get, overwrite, remove, clear, and sorted vars.
+    var env = TestEnv.new()
+    assert(TestEnv.is_empty(in env))
+    TestEnv.set(inout env, "STRIA_MODE", "test")
+    TestEnv.set(inout env, "HOME", "/sandbox")
+    TestEnv.set(inout env, "PATH", "/bin")
+    assert(TestEnv.len(in env) == 3usize)
+    assert(TestEnv.contains(in env, "HOME"))
+    match TestEnv.get(in env, "STRIA_MODE") {
+        .Some(v) => assert(String.as_str(v) == "test"),
+        .None => assert(false),
+    }
+    TestEnv.set(inout env, "STRIA_MODE", "prod")
+    match TestEnv.get(in env, "STRIA_MODE") {
+        .Some(v) => assert(String.as_str(v) == "prod"),
+        .None => assert(false),
+    }
+
+    let entries = TestEnv.vars(in env)
+    assert(Vec.len(entries) == 3usize)
+    assert((String.as_str(entries[0usize].key) == "HOME") and (String.as_str(entries[0usize].value) == "/sandbox"))
+    assert((String.as_str(entries[1usize].key) == "PATH") and (String.as_str(entries[1usize].value) == "/bin"))
+    assert((String.as_str(entries[2usize].key) == "STRIA_MODE") and (String.as_str(entries[2usize].value) == "prod"))
+
+    match TestEnv.remove(inout env, "PATH") {
+        .Some(old) => assert(String.as_str(old) == "/bin"),
+        .None => assert(false),
+    }
+    assert(!TestEnv.contains(in env, "PATH"))
+    assert(TestEnv.len(in env) == 2usize)
+    TestEnv.clear(inout env)
+    assert(TestEnv.is_empty(in env))
+
+    // 4. TestStdio: Capture, Null, BrokenPipe, and Full(limit).
+    var cap_io = TestStdio.capture_with_str("hello layer")
+    assert(StdioMode.eq(TestStdio.mode(in cap_io), StdioMode.Capture))
+    var read_out = String.new()
+    let nr = stream.read_to_string(inout cap_io, inout read_out) catch |_| 0usize
+    assert((nr == 11usize) and (String.as_str(read_out) == "hello layer"))
+    let _ = (stream.write_str(inout cap_io, "captured line\n") catch |_| assert(false))
+    let _ = (TestStdio.flush(inout cap_io) catch |_| assert(false))
+    assert(TestStdio.written_str(in cap_io) == "captured line\n")
+    assert((TestStdio.bytes_written(in cap_io) == 14usize) and (TestStdio.flushes(in cap_io) == 1usize))
+    TestStdio.clear_output(inout cap_io)
+    assert(TestStdio.bytes_written(in cap_io) == 0usize)
+
+    var nul = TestStdio.null()
+    var nb = LayerBuf16.{ ..zeroed }
+    var ndst = Slice.as_mut(inout nb.bytes)
+    assert((TestStdio.read(inout nul, inout ndst) catch |_| 99usize) == 0usize)
+    let _ = (stream.write_str(inout nul, "discarded") catch |_| assert(false))
+    assert((TestStdio.bytes_written(in nul) == 9usize) and (Slice.len(TestStdio.written_bytes(in nul)) == 0usize))
+
+    var bp = TestStdio.broken_pipe()
+    var saw_bp_read = false
+    let _ = (TestStdio.read(inout bp, inout ndst) catch |e| {
+        saw_bp_read = stream.IoError.eq(e, stream.IoError.BrokenPipe)
+        0usize
+    })
+    assert(saw_bp_read)
+    var saw_bp_write = false
+    let _ = (stream.write_str(inout bp, "x") catch |e| {
+        saw_bp_write = stream.IoError.eq(e, stream.IoError.BrokenPipe)
+    })
+    assert(saw_bp_write)
+    var saw_bp_flush = false
+    let _ = (TestStdio.flush(inout bp) catch |e| {
+        saw_bp_flush = stream.IoError.eq(e, stream.IoError.BrokenPipe)
+    })
+    assert(saw_bp_flush)
+
+    var full_io = TestStdio.full(5usize)
+    var saw_enospc = false
+    let _ = (stream.write_str(inout full_io, "abcdefgh") catch |e| {
+        saw_enospc = stream.IoError.eq(e, stream.IoError.OsError(ERRNO_ENOSPC))
+    })
+    assert(saw_enospc)
+    assert(TestStdio.written_str(in full_io) == "abcde")
+    assert(TestStdio.bytes_written(in full_io) == 5usize)
+}
+
+test "testing layers FakeClock SeededRng TestEnv TestStdio with zero leaks" {
+    var ta = mem.TestingAllocator.with_capacity(262144usize, 4096usize)
+    with Alloc = ta {
+        verify_layers_allocs()
+    }
+    let st = mem.TestingAllocator.stats(in ta)
+    assert((st.alloc_count > 0usize) and (st.free_count == st.alloc_count))
+    assert((st.live_allocs == 0usize) and (st.live_bytes == 0usize))
+    assert(mem.TestingAllocator.double_free_count(in ta) == 0usize)
+    assert(mem.TestingAllocator.invalid_free_count(in ta) == 0usize)
+    let _ = (mem.TestingAllocator.check_leaks(in ta) catch |_| {
+        assert(false)
+    })
+}
