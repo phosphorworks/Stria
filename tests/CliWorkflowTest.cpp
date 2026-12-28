@@ -1302,14 +1302,15 @@ pub fn mul_factor(x: i32) -> i32 {
     std::error_code fsEc;
     ASSERT_TRUE(std::filesystem::remove(buildDep, fsEc)) << fsEc.message();
     ASSERT_FALSE(std::filesystem::exists(buildDep));
-    const auto staleOutTime = std::filesystem::file_time_type::clock::now() - std::chrono::seconds(5);
+    const auto inputMtime = std::filesystem::last_write_time(libHelper, fsEc);
+    ASSERT_FALSE(fsEc) << fsEc.message();
+    const auto staleOutTime = inputMtime - std::chrono::seconds(5);
     std::filesystem::last_write_time(staticOut, staleOutTime, fsEc);
     ASSERT_FALSE(fsEc) << fsEc.message();
     std::filesystem::last_write_time(headerOut, staleOutTime, fsEc);
     ASSERT_FALSE(fsEc) << fsEc.message();
-    const auto inputMtime = std::filesystem::last_write_time(libHelper, fsEc);
+    ASSERT_LT(std::filesystem::last_write_time(staticOut, fsEc), inputMtime);
     ASSERT_FALSE(fsEc) << fsEc.message();
-    ASSERT_LT(staleOutTime, inputMtime);
 
     const auto warmBuild = StriaTest::runCommand(buildArgs);
     ASSERT_EQ(warmBuild.exitCode, 0) << compilerBin << " warm stderr:\n" << warmBuild.stderrText;
