@@ -1,0 +1,617 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// Portable data-oriented Structure-of-Arrays (SoA) boids flocking simulation with uniform spatial
+// grid acceleration and an RGBA8888 software renderer.
+
+module sim
+
+pub const PERCEPTION_RADIUS: f32 = 24.0f32
+pub const PERCEPTION_SQ: f32 = 576.0f32
+pub const SEPARATION_RADIUS: f32 = 9.0f32
+pub const SEPARATION_SQ: f32 = 81.0f32
+pub const MAX_SPEED: f32 = 165.0f32
+pub const MIN_SPEED: f32 = 55.0f32
+pub const ALIGN_WEIGHT: f32 = 1.15f32
+pub const COHESION_WEIGHT: f32 = 0.85f32
+pub const SEPARATION_WEIGHT: f32 = 1.95f32
+pub const STEER_RATE: f32 = 3.2f32
+pub const MAX_NEIGHBORS: u32 = 24u32
+pub const EMPTY_CELL: i32 = -1
+pub const MAX_BOID_COUNT: usize = 1_000_000usize
+pub const MIN_WORLD_EXTENT: f32 = 72.0f32
+pub const MAX_WORLD_EXTENT: f32 = 8192.0f32
+pub const MAX_FB_DIM: u32 = 8192u32
+pub const MAX_STEP_DT: f32 = 0.05f32
+
+// Background slate color (#0B101C) for the RGBA8888 framebuffer.
+pub const BG_R: u8 = 11u8
+pub const BG_G: u8 = 16u8
+pub const BG_B: u8 = 28u8
+pub const BG_A: u8 = 255u8
+
+// Holds all SoA boid columns and preallocated spatial-grid buffers with zero per-frame allocations.
+pub struct BoidsSim {
+    px: Vec[f32],
+    py: Vec[f32],
+    vx: Vec[f32],
+    vy: Vec[f32],
+    nvx: Vec[f32],
+    nvy: Vec[f32],
+    cell_head: Vec[i32],
+    cell_next: Vec[i32],
+    fb: Vec[u8],
+    count: usize,
+    world_w: f32,
+    world_h: f32,
+    grid_cols: usize,
+    grid_rows: usize,
+    inv_cell_x: f32,
+    inv_cell_y: f32,
+    fb_width: u32,
+    fb_height: u32,
+    frame: u32,
+}
+
+fn rng_next(inout state: u64) -> u64 {
+    state = state +% 0x9E37_79B9_7F4A_7C15u64
+    var z = state
+    z = (z ^ (z >> 30u64)) *% 0xBF58_476D_1CE4_E5B9u64
+    z = (z ^ (z >> 27u64)) *% 0x94D0_49BB_1331_11EBu64
+    z ^ (z >> 31u64)
+}
+
+fn rng_unit_f32(inout state: u64) -> f32 {
+    let bits = u32.trunc(rng_next(inout state) >> 40u64)
+    f32.from(bits) * (1.0f32 / 16777216.0f32)
+}
+
+fn clamp_world(v: f32) -> f32 {
+    if !(v >= MIN_WORLD_EXTENT) {
+        return MIN_WORLD_EXTENT
+    }
+    if !(v <= MAX_WORLD_EXTENT) {
+        return MAX_WORLD_EXTENT
+    }
+    v
+}
+
+fn clamp_dt(dt: f32) -> f32 {
+    if !(dt > 0.0f32) {
+        return 0.0f32
+    }
+    if !(dt <= MAX_STEP_DT) {
+        return MAX_STEP_DT
+    }
+    dt
+}
+
+fn clamp_cell(coord: f32, limit: usize) -> usize {
+    if (limit == 0usize) or (!(coord >= 0.0f32)) {
+        return 0usize
+    }
+    let max_f = f32.from(limit)
+    if !(coord < max_f) {
+        return limit - 1usize
+    }
+    let ci = i32.trunc(coord)
+    let u = usize.from(ci)
+    if u >= limit {
+        limit - 1usize
+    } else {
+        u
+    }
+}
+
+fn is_sim_valid(in sim: BoidsSim) -> bool {
+    let n = sim.count
+    if (n == 0usize) or (sim.grid_cols < 3usize) or (sim.grid_rows < 3usize) {
+        return false
+    }
+    let cells = sim.grid_cols * sim.grid_rows
+    (Vec.len(sim.px) >= n) and (Vec.len(sim.py) >= n) and (Vec.len(sim.vx) >= n) and
+        (Vec.len(sim.vy) >= n) and (Vec.len(sim.nvx) >= n) and (Vec.len(sim.nvy) >= n) and
+        (Vec.len(sim.cell_next) >= n) and (Vec.len(sim.cell_head) >= cells)
+}
+
+// Initializes a deterministic boids flock and preallocates all spatial-grid buffers.
+pub fn init_flock(count: usize, width: f32, height: f32, seed: u64) -> BoidsSim needs Alloc {
+    let eff_count = if count > MAX_BOID_COUNT { MAX_BOID_COUNT } else { count }
+    let w = clamp_world(width)
+    let h = clamp_world(height)
+
+    // Each cell spans at least PERCEPTION_RADIUS and tiles [0, w) x [0, h) with no undersized wrap strip.
+    var cols = usize.from(i32.trunc(w / PERCEPTION_RADIUS))
+    var rows = usize.from(i32.trunc(h / PERCEPTION_RADIUS))
+    if cols < 3usize {
+        cols = 3usize
+    }
+    if rows < 3usize {
+        rows = 3usize
+    }
+    let inv_cell_x = f32.from(cols) / w
+    let inv_cell_y = f32.from(rows) / h
+    let cell_count = cols * rows
+
+    var px = Vec.[f32].with_capacity(eff_count)
+    var py = Vec.[f32].with_capacity(eff_count)
+    var vx = Vec.[f32].with_capacity(eff_count)
+    var vy = Vec.[f32].with_capacity(eff_count)
+    var nvx = Vec.[f32].with_capacity(eff_count)
+    var nvy = Vec.[f32].with_capacity(eff_count)
+    var cell_head = Vec.[i32].with_capacity(cell_count)
+    var cell_next = Vec.[i32].with_capacity(eff_count)
+
+    Vec.resize(inout cell_head, cell_count, EMPTY_CELL)
+    Vec.resize(inout cell_next, eff_count, EMPTY_CELL)
+
+    var rng = seed
+    for _ in 0usize..eff_count {
+        let x = rng_unit_f32(inout rng) * w
+        let y = rng_unit_f32(inout rng) * h
+        var dx: f32 = 1.0f32
+        var dy: f32 = 0.0f32
+        var d2: f32 = 1.0f32
+        for _attempt in 0u32..16u32 {
+            let cx = (rng_unit_f32(inout rng) * 2.0f32) - 1.0f32
+            let cy = (rng_unit_f32(inout rng) * 2.0f32) - 1.0f32
+            let cand_d2 = (cx * cx) + (cy * cy)
+            if (cand_d2 > 0.01f32) and (cand_d2 <= 1.0f32) {
+                dx = cx
+                dy = cy
+                d2 = cand_d2
+                break
+            }
+        }
+        let inv_len = 1.0f32 / f32.sqrt(d2)
+        let speed = MIN_SPEED + (rng_unit_f32(inout rng) * (MAX_SPEED - MIN_SPEED))
+        let bvx = (dx * inv_len) * speed
+        let bvy = (dy * inv_len) * speed
+
+        Vec.push(inout px, x)
+        Vec.push(inout py, y)
+        Vec.push(inout vx, bvx)
+        Vec.push(inout vy, bvy)
+        Vec.push(inout nvx, bvx)
+        Vec.push(inout nvy, bvy)
+    }
+
+    BoidsSim.{
+        px: move px,
+        py: move py,
+        vx: move vx,
+        vy: move vy,
+        nvx: move nvx,
+        nvy: move nvy,
+        cell_head: move cell_head,
+        cell_next: move cell_next,
+        fb: Vec.[u8].new(),
+        count: eff_count,
+        world_w: w,
+        world_h: h,
+        grid_cols: cols,
+        grid_rows: rows,
+        inv_cell_x: inv_cell_x,
+        inv_cell_y: inv_cell_y,
+        fb_width: 0u32,
+        fb_height: 0u32,
+        frame: 0u32,
+    }
+}
+
+fn rebuild_grid(inout sim: BoidsSim) {
+    let n = sim.count
+    let cols = sim.grid_cols
+    let rows = sim.grid_rows
+    let inv_x = sim.inv_cell_x
+    let inv_y = sim.inv_cell_y
+
+    var head = Vec.as_mut_slice(inout sim.cell_head)
+    Slice.fill(inout head, EMPTY_CELL)
+
+    for i in 0usize..n {
+        let cx = clamp_cell(sim.px[i] * inv_x, cols)
+        let cy = clamp_cell(sim.py[i] * inv_y, rows)
+        let cell = (cy * cols) + cx
+        sim.cell_next[i] = sim.cell_head[cell]
+        sim.cell_head[cell] = i32.trunc(i)
+    }
+}
+
+fn compute_steering(inout sim: BoidsSim, dt: f32) {
+    let n = sim.count
+    let cols = sim.grid_cols
+    let rows = sim.grid_rows
+    let inv_x = sim.inv_cell_x
+    let inv_y = sim.inv_cell_y
+    let w = sim.world_w
+    let h = sim.world_h
+    let half_w = w * 0.5f32
+    let half_h = h * 0.5f32
+    let neg_half_w = -half_w
+    let neg_half_h = -half_h
+    let max_sp2 = MAX_SPEED * MAX_SPEED
+    let min_sp2 = MIN_SPEED * MIN_SPEED
+    let steer_dt = STEER_RATE * dt
+
+    for i in 0usize..n {
+        let xi = sim.px[i]
+        let yi = sim.py[i]
+        let vxi = sim.vx[i]
+        let vyi = sim.vy[i]
+        let cx = clamp_cell(xi * inv_x, cols)
+        let cy = clamp_cell(yi * inv_y, rows)
+
+        var align_x: f32 = 0.0f32
+        var align_y: f32 = 0.0f32
+        var coh_x: f32 = 0.0f32
+        var coh_y: f32 = 0.0f32
+        var sep_x: f32 = 0.0f32
+        var sep_y: f32 = 0.0f32
+        var seen: u32 = 0u32
+
+        for ry in 0usize..3usize {
+            let ny = if ry == 0usize {
+                if cy == 0usize { rows - 1usize } else { cy - 1usize }
+            } else if ry == 1usize {
+                cy
+            } else {
+                if (cy + 1usize) == rows { 0usize } else { cy + 1usize }
+            }
+            let row_base = ny * cols
+
+            for rx in 0usize..3usize {
+                let nx = if rx == 0usize {
+                    if cx == 0usize { cols - 1usize } else { cx - 1usize }
+                } else if rx == 1usize {
+                    cx
+                } else {
+                    if (cx + 1usize) == cols { 0usize } else { cx + 1usize }
+                }
+
+                var j_i32 = sim.cell_head[row_base + nx]
+                loop {
+                    if (j_i32 < 0) or (seen >= MAX_NEIGHBORS) {
+                        break
+                    }
+                    let j = usize.from(j_i32)
+                    j_i32 = sim.cell_next[j]
+                    if j == i {
+                        continue
+                    }
+
+                    var dx = sim.px[j] - xi
+                    var dy = sim.py[j] - yi
+                    if dx > half_w {
+                        dx = dx - w
+                    } else if dx < neg_half_w {
+                        dx = dx + w
+                    }
+                    if dy > half_h {
+                        dy = dy - h
+                    } else if dy < neg_half_h {
+                        dy = dy + h
+                    }
+
+                    let d2 = (dx * dx) + (dy * dy)
+                    if (d2 > 0.0001f32) and (d2 < PERCEPTION_SQ) {
+                        align_x = align_x + sim.vx[j]
+                        align_y = align_y + sim.vy[j]
+                        coh_x = coh_x + dx
+                        coh_y = coh_y + dy
+                        if d2 < SEPARATION_SQ {
+                            let inv_d2 = 1.0f32 / (d2 + 1.0f32)
+                            sep_x = sep_x - (dx * inv_d2)
+                            sep_y = sep_y - (dy * inv_d2)
+                        }
+                        seen = seen + 1u32
+                    }
+                }
+            }
+        }
+
+        var out_vx = vxi
+        var out_vy = vyi
+        if seen > 0u32 {
+            let inv_n = 1.0f32 / f32.from(seen)
+            var ax = ((align_x * inv_n) - vxi) * ALIGN_WEIGHT
+            var ay = ((align_y * inv_n) - vyi) * ALIGN_WEIGHT
+            ax = ax + ((coh_x * inv_n) * COHESION_WEIGHT)
+            ay = ay + ((coh_y * inv_n) * COHESION_WEIGHT)
+            ax = ax + ((sep_x * 36.0f32) * SEPARATION_WEIGHT)
+            ay = ay + ((sep_y * 36.0f32) * SEPARATION_WEIGHT)
+            out_vx = vxi + (ax * steer_dt)
+            out_vy = vyi + (ay * steer_dt)
+        }
+
+        let sp2 = (out_vx * out_vx) + (out_vy * out_vy)
+        if sp2 > max_sp2 {
+            let scale = MAX_SPEED / f32.sqrt(sp2)
+            out_vx = out_vx * scale
+            out_vy = out_vy * scale
+        } else if sp2 < min_sp2 {
+            if sp2 > 0.0001f32 {
+                let scale = MIN_SPEED / f32.sqrt(sp2)
+                out_vx = out_vx * scale
+                out_vy = out_vy * scale
+            } else {
+                out_vx = MIN_SPEED
+                out_vy = 0.0f32
+            }
+        }
+
+        sim.nvx[i] = out_vx
+        sim.nvy[i] = out_vy
+    }
+}
+
+// Rebuilds the spatial grid, computes neighbor steering, and commits velocities.
+// Returns the clamped time step so callers can run target-specific SIMD integration.
+pub fn step_flock_prepare(inout sim: BoidsSim, dt: f32) -> f32 {
+    let eff_dt = clamp_dt(dt)
+    if (eff_dt == 0.0f32) or (!is_sim_valid(sim)) {
+        return 0.0f32
+    }
+    rebuild_grid(inout sim)
+    compute_steering(inout sim, eff_dt)
+    let n = sim.count
+    for i in 0usize..n {
+        sim.vx[i] = sim.nvx[i]
+    }
+    for i in 0usize..n {
+        sim.vy[i] = sim.nvy[i]
+    }
+    eff_dt
+}
+
+// Wraps all boid positions toroidally into [0, world_w) x [0, world_h) and advances the frame counter.
+pub fn wrap_positions(inout sim: BoidsSim) {
+    if !is_sim_valid(sim) {
+        return
+    }
+    let n = sim.count
+    let w = sim.world_w
+    let h = sim.world_h
+
+    for i in 0usize..n {
+        var x = sim.px[i]
+        if x < 0.0f32 {
+            x = x + w
+            if x >= w {
+                x = 0.0f32
+            }
+        } else if x >= w {
+            x = x - w
+            if x >= w {
+                x = 0.0f32
+            }
+        }
+        sim.px[i] = x
+    }
+
+    for i in 0usize..n {
+        var y = sim.py[i]
+        if y < 0.0f32 {
+            y = y + h
+            if y >= h {
+                y = 0.0f32
+            }
+        } else if y >= h {
+            y = y - h
+            if y >= h {
+                y = 0.0f32
+            }
+        }
+        sim.py[i] = y
+    }
+
+    sim.frame = sim.frame + 1u32
+}
+
+// Advances the simulation by one time step across all SoA columns.
+pub fn step_flock(inout sim: BoidsSim, dt: f32) {
+    let eff_dt = step_flock_prepare(inout sim, dt)
+    if eff_dt == 0.0f32 {
+        return
+    }
+    let n = sim.count
+    for i in 0usize..n {
+        sim.px[i] = (sim.vx[i] * eff_dt) + sim.px[i]
+    }
+    for i in 0usize..n {
+        sim.py[i] = (sim.vy[i] * eff_dt) + sim.py[i]
+    }
+    wrap_positions(inout sim)
+}
+
+// Allocates the persistent RGBA8888 framebuffer on sim filled with the clean slate background.
+pub fn init_framebuffer(inout sim: BoidsSim, width: u32, height: u32) needs Alloc {
+    if (width == 0u32) or (height == 0u32) {
+        sim.fb = Vec.[u8].new()
+        sim.fb_width = 0u32
+        sim.fb_height = 0u32
+        return
+    }
+    let eff_w = if width > MAX_FB_DIM { MAX_FB_DIM } else { width }
+    let eff_h = if height > MAX_FB_DIM { MAX_FB_DIM } else { height }
+    let total_px = usize.from(eff_w) * usize.from(eff_h)
+    let total_bytes = total_px * 4usize
+    var fb = Vec.[u8].with_capacity(total_bytes)
+    Vec.resize(inout fb, total_bytes, 0u8)
+    var fb_sl = Vec.as_mut_slice(inout fb)
+    for p in 0usize..total_px {
+        let off = p * 4usize
+        fb_sl[off + 0usize] = BG_R
+        fb_sl[off + 1usize] = BG_G
+        fb_sl[off + 2usize] = BG_B
+        fb_sl[off + 3usize] = BG_A
+    }
+    sim.fb = move fb
+    sim.fb_width = eff_w
+    sim.fb_height = eff_h
+}
+
+fn fade_trails_simd(inout fb: Vec[u8]) {
+    var fb_sl = Vec.as_mut_slice(inout fb)
+    let total = Slice.len(fb_sl)
+    let decay = u8x16.new(
+        10u8,
+        8u8,
+        6u8,
+        0u8,
+        10u8,
+        8u8,
+        6u8,
+        0u8,
+        10u8,
+        8u8,
+        6u8,
+        0u8,
+        10u8,
+        8u8,
+        6u8,
+        0u8,
+    )
+    let floor_bg = u8x16.new(
+        BG_R,
+        BG_G,
+        BG_B,
+        BG_A,
+        BG_R,
+        BG_G,
+        BG_B,
+        BG_A,
+        BG_R,
+        BG_G,
+        BG_B,
+        BG_A,
+        BG_R,
+        BG_G,
+        BG_B,
+        BG_A,
+    )
+    var off: usize = 0usize
+    loop {
+        if (off + 16usize) > total {
+            break
+        }
+        let cur = u8x16.load(fb_sl, off)
+        let faded = vec.max(cur -| decay, floor_bg)
+        u8x16.store(inout fb_sl, off, faded)
+        off = off + 16usize
+    }
+    loop {
+        if (off + 4usize) > total {
+            break
+        }
+        let r = fb_sl[off + 0usize]
+        let g = fb_sl[off + 1usize]
+        let b = fb_sl[off + 2usize]
+        fb_sl[off + 0usize] = if r > (BG_R + 10u8) { r - 10u8 } else { BG_R }
+        fb_sl[off + 1usize] = if g > (BG_G + 8u8) { g - 8u8 } else { BG_G }
+        fb_sl[off + 2usize] = if b > (BG_B + 6u8) { b - 6u8 } else { BG_B }
+        fb_sl[off + 3usize] = BG_A
+        off = off + 4usize
+    }
+}
+
+fn plot_pixel(inout fb: Vec[u8], w: usize, h: usize, x: i32, y: i32, r: u8, g: u8, b: u8) {
+    if (x < 0) or (y < 0) {
+        return
+    }
+    let ux = usize.from(x)
+    let uy = usize.from(y)
+    if (ux >= w) or (uy >= h) {
+        return
+    }
+    let off = ((uy * w) + ux) * 4usize
+    fb[off + 0usize] = r
+    fb[off + 1usize] = g
+    fb[off + 2usize] = b
+    fb[off + 3usize] = 255u8
+}
+
+// Renders fading motion trails and directional velocity-colored boid darts into sim.fb.
+pub fn render_rgba(inout sim: BoidsSim) {
+    if (!is_sim_valid(sim)) or (sim.fb_width == 0u32) or (sim.fb_height == 0u32) {
+        return
+    }
+    let w = usize.from(sim.fb_width)
+    let h = usize.from(sim.fb_height)
+    let need_bytes = (w * h) * 4usize
+    if Vec.len(sim.fb) < need_bytes {
+        return
+    }
+
+    fade_trails_simd(inout sim.fb)
+
+    let scale_x = f32.from(sim.fb_width) / sim.world_w
+    let scale_y = f32.from(sim.fb_height) / sim.world_h
+    let n = sim.count
+    let inv_speed_span = 1.0f32 / (MAX_SPEED - MIN_SPEED)
+
+    for i in 0usize..n {
+        let bx = i32.trunc(sim.px[i] * scale_x)
+        let by = i32.trunc(sim.py[i] * scale_y)
+        let bvx = sim.vx[i]
+        let bvy = sim.vy[i]
+        let sp = f32.sqrt((bvx * bvx) + (bvy * bvy))
+        let inv_sp = if sp > 0.001f32 { 1.0f32 / sp } else { 0.0f32 }
+        let dir_x = bvx * inv_sp
+        let dir_y = bvy * inv_sp
+
+        // Map normalized speed and heading to a crisp ocean-sky-amber palette.
+        var t = (sp - MIN_SPEED) * inv_speed_span
+        if t < 0.0f32 {
+            t = 0.0f32
+        } else if t > 1.0f32 {
+            t = 1.0f32
+        }
+        let h_mix = (dir_x + 1.0f32) * 0.5f32
+        let r = u8.trunc(56.0f32 + (194.0f32 * t))
+        let g = u8.trunc(180.0f32 + (48.0f32 * (1.0f32 - t)))
+        let b = u8.trunc((230.0f32 - (140.0f32 * t)) + (18.0f32 * h_mix))
+
+        // Core body (2x2) in velocity color.
+        plot_pixel(inout sim.fb, w, h, bx, by, r, g, b)
+        plot_pixel(inout sim.fb, w, h, bx + 1, by, r, g, b)
+        plot_pixel(inout sim.fb, w, h, bx, by + 1, r, g, b)
+        plot_pixel(inout sim.fb, w, h, bx + 1, by + 1, r, g, b)
+
+        // Bright forward nose tip.
+        let tip_x = bx + i32.trunc(dir_x * 2.4f32)
+        let tip_y = by + i32.trunc(dir_y * 2.4f32)
+        plot_pixel(inout sim.fb, w, h, tip_x, tip_y, 248u8, 250u8, 252u8)
+
+        // Soft trailing tail marker.
+        let tail_x = bx - i32.trunc(dir_x * 2.0f32)
+        let tail_y = by - i32.trunc(dir_y * 2.0f32)
+        plot_pixel(inout sim.fb, w, h, tail_x, tail_y, r / 2u8, g / 2u8, b / 2u8)
+    }
+}
+
+fn fnv1a_mix_u32(h: u64, word: u32) -> u64 {
+    var acc = h ^ u64.from(word)
+    acc = acc *% 0x0000_0100_0000_01B3u64
+    acc
+}
+
+// Computes a deterministic 64-bit FNV-1a checksum over all boid positions, velocities, and frame count.
+pub fn flock_checksum(in sim: BoidsSim) -> u64 {
+    if !is_sim_valid(sim) {
+        return 0u64
+    }
+    var h: u64 = 0xCBF2_9CE4_8422_2325u64
+    let n = sim.count
+    let px = Vec.as_slice(sim.px)
+    let py = Vec.as_slice(sim.py)
+    let vx = Vec.as_slice(sim.vx)
+    let vy = Vec.as_slice(sim.vy)
+    for i in 0usize..n {
+        h = fnv1a_mix_u32(h, bitcast.[u32](px[i]))
+        h = fnv1a_mix_u32(h, bitcast.[u32](py[i]))
+        h = fnv1a_mix_u32(h, bitcast.[u32](vx[i]))
+        h = fnv1a_mix_u32(h, bitcast.[u32](vy[i]))
+    }
+    fnv1a_mix_u32(h, sim.frame)
+}
