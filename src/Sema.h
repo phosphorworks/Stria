@@ -154,6 +154,8 @@ enum class TargetKind : uint8_t {
     SysCStrPtr,
     SysAtomicLoadU32Acq,
     SysAtomicStoreU32Rel,
+    SysAtomicU32Addr,
+    SysAtomicFetchAddU32SeqCst,
     SysRawCopyFrom,
     SysRawCopyTo,
     SysSignalFlagInstall,

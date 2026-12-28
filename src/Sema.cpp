@@ -20617,6 +20617,57 @@ private:
                         setNode(id, res, TargetKind::SysAtomicStoreU32Rel, 0);
                         return res;
                     }
+                    if (mname == "atomic_u32_addr") {
+                        m_out.usesAtomics = true;
+                        if (c != 1) {
+                            m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[id],
+                                          "'Sys.atomic_u32_addr' takes 1 argument");
+                            return kU64Type;
+                        }
+                        const NodeId arg = listItem(s, 0);
+                        const NodeId argExpr = m_ast.a[arg];
+                        if (argExpr != kInvalidNode && m_ast.kinds[argExpr] == NodeKind::MoveExpr) {
+                            m_diags.error(
+                                "E_SEMA_MOVE_INTO_IN", m_ast.spans[argExpr],
+                                "cannot 'move' Atomic into 'Sys.atomic_u32_addr' because it borrows the atomic");
+                        }
+                        const TypeId at = checkExpr(argExpr, kErrorType);
+                        if (at != kErrorType && at != kNeverType) {
+                            const bool isAtomicU32 = (m_out.types.kindOf(at) == TypeKind::Atomic
+                                                      && m_out.types.atomicInfo(at).elem == kU32Type);
+                            if (!isAtomicU32) {
+                                m_diags.error("E_SEMA_TYPE_MISMATCH", m_ast.spans[arg],
+                                              "'Sys.atomic_u32_addr' expects `Atomic[u32]`, got '"
+                                                  + m_out.types.format(at, m_strings) + "'");
+                            } else if (!inspectPlaceMutability(argExpr).isPlace) {
+                                m_diags.error("E_SEMA_INVALID_PLACE", m_ast.spans[arg],
+                                              "'Sys.atomic_u32_addr' requires an `Atomic[u32]` place");
+                            }
+                        }
+                        const TypeId res = (at == kNeverType) ? kNeverType : kU64Type;
+                        setNode(id, res, TargetKind::SysAtomicU32Addr, 0);
+                        return res;
+                    }
+                    if (mname == "atomic_fetch_add_u32_seq_cst") {
+                        if (c != 2) {
+                            m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[id],
+                                          "'Sys.atomic_fetch_add_u32_seq_cst' takes 2 arguments");
+                            return kU32Type;
+                        }
+                        const NodeId arg0 = listItem(s, 0);
+                        const NodeId arg1 = listItem(s, 1);
+                        const TypeId at0 = checkExpr(m_ast.a[arg0], kU64Type);
+                        const TypeId at1 = checkExpr(m_ast.a[arg1], kU32Type);
+                        if (at0 != kErrorType && at0 != kNeverType) {
+                            checkAssignable(kU64Type, at0, m_ast.spans[arg0], "'Sys.atomic_fetch_add_u32_seq_cst'");
+                        }
+                        if (at1 != kErrorType && at1 != kNeverType) {
+                            checkAssignable(kU32Type, at1, m_ast.spans[arg1], "'Sys.atomic_fetch_add_u32_seq_cst'");
+                        }
+                        const TypeId res = (at0 == kNeverType || at1 == kNeverType) ? kNeverType : kU32Type;
+                        setNode(id, res, TargetKind::SysAtomicFetchAddU32SeqCst, 0);
+                        return res;
+                    }
                     if (mname == "raw_copy_from") {
                         if (c != 3) {
                             m_diags.error("E_SEMA_CALL_ARITY", m_ast.spans[id],

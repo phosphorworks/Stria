@@ -1,0 +1,235 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+module std/sync/futex
+
+// Targets Linux x86-64 via std/os/linux.
+
+import std/os/linux as linux
+
+pub enum WaitOutcome {
+    Woken,
+    Mismatch,
+    TimedOut,
+}
+
+// 4-byte atomic futex word.
+pub struct Futex {
+    val: Atomic[u32],
+}
+
+fn outcome_from_rc(rc: i32) -> WaitOutcome {
+    if rc == 0 {
+        return WaitOutcome.Woken
+    }
+    if rc == -linux.EAGAIN {
+        return WaitOutcome.Mismatch
+    }
+    if rc == -linux.ETIMEDOUT {
+        return WaitOutcome.TimedOut
+    }
+    assert(rc == -linux.EINTR)
+    WaitOutcome.Woken
+}
+
+impl WaitOutcome {
+    // Returns true when the wait wakes normally or spuriously.
+    pub fn is_woken(o: Self) -> bool {
+        match o {
+            .Woken => true,
+            .Mismatch => false,
+            .TimedOut => false,
+        }
+    }
+
+    // Returns true when the futex word differs from the expected value.
+    pub fn is_mismatch(o: Self) -> bool {
+        match o {
+            .Woken => false,
+            .Mismatch => true,
+            .TimedOut => false,
+        }
+    }
+
+    // Returns true when the wait expires before a wake arrives.
+    pub fn is_timed_out(o: Self) -> bool {
+        match o {
+            .Woken => false,
+            .Mismatch => false,
+            .TimedOut => true,
+        }
+    }
+}
+
+impl Futex {
+    // Creates a Futex initialized with initial.
+    pub fn new(initial: u32) -> Self {
+        Self.{ val: Atomic.[u32].new(initial) }
+    }
+
+    // Atomically loads the futex word with acquire ordering.
+    pub fn load(in f: Self) -> u32 {
+        Atomic.load(f.val, .acquire)
+    }
+
+    // Atomically stores val into the futex word with seq_cst ordering.
+    pub fn store(in f: Self, val: u32) {
+        Atomic.store(f.val, val, .seq_cst)
+    }
+
+    // Atomically increments the futex word with seq_cst ordering and returns the new value.
+    pub fn bump(in f: Self) -> u32 {
+        let addr = linux.futex_atomic_u32_addr(in f.val)
+        linux.futex_atomic_fetch_add_u32(addr, 1u32) +% 1u32
+    }
+
+    // Blocks while the futex word equals expected.
+    pub fn wait(in f: Self, expected: u32) -> WaitOutcome {
+        let addr = linux.futex_atomic_u32_addr(in f.val)
+        outcome_from_rc(linux.futex_wait_addr(addr, expected))
+    }
+
+    // Blocks while the futex word equals expected for up to timeout_ns nanoseconds.
+    // Non-positive timeout_ns returns Mismatch or TimedOut immediately.
+    pub fn wait_timeout_ns(in f: Self, expected: u32, timeout_ns: i64) -> WaitOutcome {
+        let addr = linux.futex_atomic_u32_addr(in f.val)
+        outcome_from_rc(linux.futex_wait_addr_timeout(addr, expected, timeout_ns))
+    }
+
+    // Blocks while the futex word equals expected until the absolute monotonic deadline_ns.
+    pub fn wait_deadline_ns(in f: Self, expected: u32, deadline_ns: i64) -> WaitOutcome {
+        let addr = linux.futex_atomic_u32_addr(in f.val)
+        outcome_from_rc(linux.futex_wait_addr_deadline_ns(addr, expected, deadline_ns))
+    }
+
+    // Wakes at most one thread waiting on f without changing the word.
+    pub fn wake_one(in f: Self) -> i32 {
+        linux.futex_wake_addr_one(linux.futex_atomic_u32_addr(in f.val))
+    }
+
+    // Wakes all threads waiting on f without changing the word.
+    pub fn wake_all(in f: Self) -> i32 {
+        linux.futex_wake_addr_all(linux.futex_atomic_u32_addr(in f.val))
+    }
+
+    // Wakes up to count threads waiting on f without changing the word.
+    pub fn wake_n(in f: Self, count: i32) -> i32 {
+        linux.futex_wake_addr_n(linux.futex_atomic_u32_addr(in f.val), count)
+    }
+
+    // Atomically increments the futex word and wakes at most one waiting thread.
+    pub fn notify_one(in f: Self) -> i32 {
+        let _ = Self.bump(in f)
+        Self.wake_one(in f)
+    }
+
+    // Atomically increments the futex word and wakes all waiting threads.
+    pub fn notify_all(in f: Self) -> i32 {
+        let _ = Self.bump(in f)
+        Self.wake_all(in f)
+    }
+
+    // Atomically increments the futex word and wakes up to count waiting threads.
+    pub fn notify_n(in f: Self, count: i32) -> i32 {
+        let _ = Self.bump(in f)
+        Self.wake_n(in f, count)
+    }
+}
+
+// Blocks while f equals expected.
+pub fn wait(in f: Futex, expected: u32) -> WaitOutcome {
+    Futex.wait(in f, expected)
+}
+
+// Blocks while f equals expected for up to timeout_ns nanoseconds.
+pub fn wait_timeout_ns(in f: Futex, expected: u32, timeout_ns: i64) -> WaitOutcome {
+    Futex.wait_timeout_ns(in f, expected, timeout_ns)
+}
+
+// Blocks while f equals expected until the absolute monotonic deadline_ns.
+pub fn wait_deadline_ns(in f: Futex, expected: u32, deadline_ns: i64) -> WaitOutcome {
+    Futex.wait_deadline_ns(in f, expected, deadline_ns)
+}
+
+// Wakes at most one waiter blocked on f.
+pub fn wake_one(in f: Futex) -> i32 {
+    Futex.wake_one(in f)
+}
+
+// Wakes all waiters blocked on f.
+pub fn wake_all(in f: Futex) -> i32 {
+    Futex.wake_all(in f)
+}
+
+// Returns the monotonic clock timestamp in nanoseconds.
+pub fn monotonic_now_ns() -> i64 {
+    linux.clock_monotonic_ns()
+}
+
+// Yields the calling thread to the OS scheduler.
+pub fn yield_now() {
+    let _ = linux.sched_yield()
+}
+
+test "futex direct wait mismatch timeout and multi-thread wake" {
+    let f = Futex.new(11u32)
+    assert(Futex.load(in f) == 11u32)
+    assert(WaitOutcome.is_mismatch(wait(in f, 99u32)))
+    assert(WaitOutcome.is_mismatch(wait_timeout_ns(in f, 99u32, -1i64)))
+    assert(WaitOutcome.is_timed_out(wait_timeout_ns(in f, 11u32, 0i64)))
+    assert(WaitOutcome.is_timed_out(wait_timeout_ns(in f, 11u32, -1i64)))
+    assert(WaitOutcome.is_timed_out(wait_timeout_ns(in f, 11u32, -5000000i64)))
+    assert(WaitOutcome.is_timed_out(wait_timeout_ns(in f, 11u32, 500000i64)))
+
+    // Mixing store() and bump() operates on the same atomic word without drift.
+    Futex.store(in f, 23u32)
+    assert(Futex.load(in f) == 23u32)
+    assert(Futex.bump(in f) == 24u32)
+    assert(Futex.load(in f) == 24u32)
+    assert(wake_one(in f) == 0)
+    assert(wake_all(in f) == 0)
+
+    // Concurrent bump() increments monotonically without regression.
+    let counter = Futex.new(100u32)
+    scope |sc| {
+        for _ in 0..4 {
+            let _ = Scope.spawn(inout sc, par || {
+                for _ in 0..50 {
+                    let _ = Futex.bump(in counter)
+                }
+            })
+        }
+    }
+    assert(Futex.load(in counter) == 300u32)
+
+    // Store followed by notify_all wakes blocked waiters cleanly.
+    let gate = Futex.new(0u32)
+    Futex.store(in gate, 7u32)
+    let ready = Atomic.[u32].new(0u32)
+    let woken = Atomic.[u32].new(0u32)
+
+    scope |sc| {
+        for _ in 0..3 {
+            let _ = Scope.spawn(inout sc, par || {
+                let _ = Atomic.fetch_add(ready, 1u32, .seq_cst)
+                loop {
+                    if Futex.load(in gate) != 7u32 {
+                        break
+                    }
+                    let _ = wait(in gate, 7u32)
+                }
+                let _ = Atomic.fetch_add(woken, 1u32, .acq_rel)
+            })
+        }
+        loop {
+            if Atomic.load(ready, .seq_cst) == 3u32 {
+                break
+            }
+            yield_now()
+        }
+        let _ = Futex.notify_all(in gate)
+    }
+
+    assert(Atomic.load(woken, .seq_cst) == 3u32)
+    assert(Futex.load(in gate) == 8u32)
+}

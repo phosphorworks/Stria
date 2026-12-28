@@ -3,38 +3,33 @@
 
 module std/sync/wait_group
 
-// Targets Linux x86-64 via std/os/linux.
+// Targets Linux x86-64 via std/sync/futex.
 
-import std/os/linux as linux
+import std/sync/barrier as barrier
+import std/sync/futex as futex
 
-const SPIN_LIMIT: u32 = 32u32
-const BACKOFF_SLEEP_NS: i64 = 50000i64
+const SPIN_LIMIT: u32 = 16u32
 const I64_MAX: i64 = 9223372036854775807i64
 const I64_MIN: i64 = -9223372036854775808i64
 
+// Futex-backed countdown synchronization group for waiting on spawned tasks.
 pub struct WaitGroup {
     pending: Atomic[i64],
+    waiters: Atomic[u32],
+    wake: futex.Futex,
 }
 
-// Reusable barrier packing generation (high 32 bits) and arrived count (low 32 bits) in one atomic word.
-pub struct Barrier {
-    parties: u32,
-    state: Atomic[u64],
-}
-
-fn backoff_step(inout spins: u32) {
-    if spins < SPIN_LIMIT {
-        spins = spins + 1u32
-        let _ = linux.sched_yield()
-    } else {
-        let _ = linux.nanosleep_ns(BACKOFF_SLEEP_NS)
-    }
-}
+// Re-exports std/sync/barrier.Barrier for compatibility and full type equivalence.
+pub type Barrier = barrier.Barrier
 
 impl WaitGroup {
     // Creates a WaitGroup with an initial count of zero.
     pub fn new() -> Self {
-        Self.{ pending: Atomic.[i64].new(0i64) }
+        Self.{
+            pending: Atomic.[i64].new(0i64),
+            waiters: Atomic.[u32].new(0u32),
+            wake: futex.Futex.new(0u32),
+        }
     }
 
     // Adds delta to the WaitGroup counter, checking against overflow and negative totals.
@@ -48,16 +43,22 @@ impl WaitGroup {
             }
             let next = cur + delta
             assert(next >= 0i64)
-            if Atomic.compare_exchange(wg.pending, cur, next, .acq_rel, .acquire) {
+            if Atomic.compare_exchange(wg.pending, cur, next, .seq_cst, .acquire) {
+                if (next == 0i64) and (Atomic.load(wg.waiters, .seq_cst) > 0u32) {
+                    let _ = futex.Futex.notify_all(in wg.wake)
+                }
                 return
             }
         }
     }
 
-    // Decrements the WaitGroup counter by one.
+    // Decrements the WaitGroup counter by one and wakes all waiters when it reaches zero.
     pub fn done(in wg: Self) {
-        let prev = Atomic.fetch_sub(wg.pending, 1i64, .acq_rel)
+        let prev = Atomic.fetch_sub(wg.pending, 1i64, .seq_cst)
         assert(prev >= 1i64)
+        if (prev == 1i64) and (Atomic.load(wg.waiters, .seq_cst) > 0u32) {
+            let _ = futex.Futex.notify_all(in wg.wake)
+        }
     }
 
     // Returns the current pending count of wg.
@@ -65,59 +66,56 @@ impl WaitGroup {
         Atomic.load(wg.pending, .acquire)
     }
 
-    // Blocks until the WaitGroup counter reaches zero.
+    // Blocks on a futex until the WaitGroup counter reaches zero.
     pub fn wait(in wg: Self) {
-        var spins: u32 = 0u32
-        loop {
+        if Atomic.load(wg.pending, .acquire) <= 0i64 {
+            return
+        }
+        for _ in 0u32..SPIN_LIMIT {
             if Atomic.load(wg.pending, .acquire) <= 0i64 {
                 return
             }
-            backoff_step(inout spins)
+            futex.yield_now()
         }
-    }
-}
-
-impl Barrier {
-    // Creates a reusable Barrier for parties threads (clamped to at least 1).
-    pub fn new(parties: u32) -> Self {
-        let actual = if parties == 0u32 { 1u32 } else { parties }
-        Self.{
-            parties: actual,
-            state: Atomic.[u64].new(0u64),
+        let _ = Atomic.fetch_add(wg.waiters, 1u32, .seq_cst)
+        loop {
+            let snap = futex.Futex.load(in wg.wake)
+            if Atomic.load(wg.pending, .seq_cst) <= 0i64 {
+                let _ = Atomic.fetch_sub(wg.waiters, 1u32, .acq_rel)
+                return
+            }
+            let _ = futex.Futex.wait(in wg.wake, snap)
         }
     }
 
-    // Waits until all parties reach the barrier. Returns true for the single leader thread per wave.
-    pub fn wait(in b: Self) -> bool {
-        if b.parties <= 1u32 {
+    // Blocks until the WaitGroup counter reaches zero or timeout_ns nanoseconds elapse.
+    // Returns true when the counter reaches zero, and false on timeout.
+    pub fn wait_timeout_ns(in wg: Self, timeout_ns: i64) -> bool {
+        if Atomic.load(wg.pending, .acquire) <= 0i64 {
             return true
         }
-        let target = u64.from(b.parties)
-        var my_gen: u64 = 0u64
-        loop {
-            let cur = Atomic.load(b.state, .acquire)
-            let gen = cur >> 32u64
-            let cnt = cur & 0xFFFFFFFFu64
-            if (cnt + 1u64) == target {
-                let next_gen = (gen +% 1u64) & 0xFFFFFFFFu64
-                let next = next_gen << 32u64
-                if Atomic.compare_exchange(b.state, cur, next, .acq_rel, .acquire) {
-                    return true
-                }
-            } else {
-                let next = (gen << 32u64) | (cnt + 1u64)
-                if Atomic.compare_exchange(b.state, cur, next, .acq_rel, .acquire) {
-                    my_gen = gen
-                    break
-                }
-            }
+        if timeout_ns <= 0i64 {
+            return false
         }
-        var spins: u32 = 0u32
+        let now = futex.monotonic_now_ns()
+        if (now < 0i64) or (now > (I64_MAX - timeout_ns)) {
+            Self.wait(in wg)
+            return true
+        }
+        let deadline = now + timeout_ns
+        let _ = Atomic.fetch_add(wg.waiters, 1u32, .seq_cst)
         loop {
-            if (Atomic.load(b.state, .acquire) >> 32u64) != my_gen {
-                return false
+            let snap = futex.Futex.load(in wg.wake)
+            if Atomic.load(wg.pending, .seq_cst) <= 0i64 {
+                let _ = Atomic.fetch_sub(wg.waiters, 1u32, .acq_rel)
+                return true
             }
-            backoff_step(inout spins)
+            let out = futex.Futex.wait_deadline_ns(in wg.wake, snap, deadline)
+            if futex.WaitOutcome.is_timed_out(out) {
+                let done = Atomic.load(wg.pending, .seq_cst) <= 0i64
+                let _ = Atomic.fetch_sub(wg.waiters, 1u32, .acq_rel)
+                return done
+            }
         }
     }
 }
@@ -126,6 +124,8 @@ test "wait_group and reusable barrier coordinate scoped tasks" {
     let wg = WaitGroup.new()
     let completed = Atomic.[i64].new(0i64)
     WaitGroup.add(in wg, 4i64)
+
+    assert(!WaitGroup.wait_timeout_ns(in wg, 500000i64))
 
     scope |s| {
         for _ in 0..4 {
@@ -138,6 +138,45 @@ test "wait_group and reusable barrier coordinate scoped tasks" {
         assert(Atomic.load(completed, .acquire) == 4i64)
     }
     assert(WaitGroup.count(in wg) == 0i64)
+    assert(WaitGroup.wait_timeout_ns(in wg, 0i64))
+
+    // Multiple waiters wake cleanly when pending drops to zero.
+    let multi = WaitGroup.new()
+    let woke = Atomic.[u32].new(0u32)
+    WaitGroup.add(in multi, 2i64)
+    scope |s| {
+        for _ in 0..3 {
+            let _ = Scope.spawn(inout s, par || {
+                WaitGroup.wait(in multi)
+                let _ = Atomic.fetch_add(woke, 1u32, .acq_rel)
+            })
+        }
+        let _ = Scope.spawn(inout s, par || {
+            WaitGroup.done(in multi)
+            WaitGroup.done(in multi)
+        })
+    }
+    assert(Atomic.load(woke, .seq_cst) == 3u32)
+
+    // Negative add() bringing count to zero wakes blocked waiters.
+    let neg_wg = WaitGroup.new()
+    let neg_woke = Atomic.[u32].new(0u32)
+    WaitGroup.add(in neg_wg, 3i64)
+    scope |s| {
+        let _ = Scope.spawn(inout s, par || {
+            WaitGroup.wait(in neg_wg)
+            let _ = Atomic.fetch_add(neg_woke, 1u32, .acq_rel)
+        })
+        loop {
+            if Atomic.load(neg_wg.waiters, .seq_cst) >= 1u32 {
+                break
+            }
+            futex.yield_now()
+        }
+        WaitGroup.add(in neg_wg, -3i64)
+    }
+    assert(Atomic.load(neg_woke, .seq_cst) == 1u32)
+    assert(WaitGroup.count(in neg_wg) == 0i64)
 
     let bar = Barrier.new(3u32)
     let leaders = Atomic.[u32].new(0u32)

@@ -138,10 +138,12 @@ TEST(StdSysFoundationsTest, NewStdSysModulesPassStriaTest)
 
 #if defined(__linux__) && defined(__x86_64__)
     const char* linuxModules[] = {
-        "os/linux.stria",        "fs/ops.stria",           "io/buf_reader.stria",   "io/buf_writer.stria",
-        "time/instant.stria",    "env/vars.stria",         "process/command.stria", "sync/channel.stria",
-        "sync/wait_group.stria", "net/tcp.stria",          "net/udp.stria",         "net/unix.stria",
-        "sys/slab.stria",        "testing/temp_dir.stria",
+        "os/linux.stria",         "fs/ops.stria",       "io/buf_reader.stria",   "io/buf_writer.stria",
+        "time/instant.stria",     "env/vars.stria",     "process/command.stria", "sync/futex.stria",
+        "sync/barrier.stria",     "sync/rwlock.stria",  "sync/condvar.stria",    "sync/semaphore.stria",
+        "sync/once_lock.stria",   "sync/channel.stria", "sync/wait_group.stria", "sync.stria",
+        "net/tcp.stria",          "net/udp.stria",      "net/unix.stria",        "sys/slab.stria",
+        "testing/temp_dir.stria",
     };
     for (const char* mod : linuxModules) {
         SCOPED_TRACE(mod);
@@ -460,11 +462,33 @@ TEST(StdSysFoundationsTest, SelfHostGen2TypechecksAllNewStdSysModules)
     ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
 
     const char* modules[] = {
-        "mem.stria",           "os/linux.stria",        "fs/path.stria",       "fs/ops.stria",
-        "io/buf_reader.stria", "io/buf_writer.stria",   "time/duration.stria", "time/instant.stria",
-        "env/vars.stria",      "process/command.stria", "sync/atomic.stria",   "sync/mutex.stria",
-        "sync/channel.stria",  "sync/wait_group.stria", "net/addr.stria",      "net/tcp.stria",
-        "net/udp.stria",       "net/unix.stria",        "sys/slab.stria",      "testing/temp_dir.stria",
+        "mem.stria",
+        "os/linux.stria",
+        "fs/path.stria",
+        "fs/ops.stria",
+        "io/buf_reader.stria",
+        "io/buf_writer.stria",
+        "time/duration.stria",
+        "time/instant.stria",
+        "env/vars.stria",
+        "process/command.stria",
+        "sync/atomic.stria",
+        "sync/futex.stria",
+        "sync/barrier.stria",
+        "sync/mutex.stria",
+        "sync/rwlock.stria",
+        "sync/condvar.stria",
+        "sync/semaphore.stria",
+        "sync/once_lock.stria",
+        "sync/channel.stria",
+        "sync/wait_group.stria",
+        "sync.stria",
+        "net/addr.stria",
+        "net/tcp.stria",
+        "net/udp.stria",
+        "net/unix.stria",
+        "sys/slab.stria",
+        "testing/temp_dir.stria",
     };
     for (const char* mod : modules) {
         SCOPED_TRACE(mod);
@@ -3015,6 +3039,243 @@ version = "0.1.0"
     ASSERT_EQ(rNat.exitCode, 0) << rNat.stderrText;
     EXPECT_TRUE(rNat.stderrText.empty()) << rNat.stderrText;
     EXPECT_EQ(rNat.stdoutText, "std-collections-affine-ok\n");
+}
+
+TEST(StdSysFoundationsTest, SyncFutexPrimitivesContentionC11AndNative)
+{
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
+    const auto dir = StriaTest::makeUniqueTempDir("stria_sync_futex_mt");
+    ASSERT_FALSE(dir.empty());
+    const StriaTest::TempDirGuard guard(dir);
+
+    ASSERT_TRUE(StriaTest::writeTextFile(guard.path() / "stria.toml", R"(
+[package]
+name = "syncfutexmt"
+version = "0.1.0"
+)"));
+    ASSERT_TRUE(StriaTest::writeTextFile(guard.path() / "src/main.stria", R"(
+module main
+
+import std/io as io
+import std/sync as sync
+import std/sync/barrier as barrier
+import std/sync/channel as channel
+import std/sync/condvar as condvar
+import std/sync/futex as futex
+import std/sync/mutex as mutex
+import std/sync/once_lock as once_lock
+import std/sync/rwlock as rwlock
+import std/sync/semaphore as semaphore
+import std/sync/wait_group as wg
+
+fn main() needs Alloc, Tasks {
+    // 1. RwLock concurrent readers overlapping on a Barrier inside read locks.
+    let rw = sync.RwLock.[i64].new(100i64)
+    let read_sync = barrier.Barrier.new(2u32)
+    let read_exit = barrier.Barrier.new(3u32)
+    let both_in = barrier.Latch.new(2u32)
+
+    scope |sc| {
+        for _ in 0..2 {
+            let _ = Scope.spawn(inout sc, par || {
+                let got = rwlock.RwLock.read.[i64](in rw, |v| {
+                    let _ = barrier.Barrier.wait(in read_sync)
+                    assert(rwlock.RwLock.reader_count(in rw) >= 2u32)
+                    barrier.Latch.count_down(in both_in)
+                    let _ = barrier.Barrier.wait(in read_exit)
+                    v
+                })
+                assert(got == 100i64)
+            })
+        }
+        let _ = Scope.spawn(inout sc, par || {
+            barrier.Latch.wait(in both_in)
+            match rwlock.RwLock.try_write.[i64](in rw, |inout v| {
+                v = 1i64
+                v
+            }) {
+                .Some(_) => assert(false),
+                .None => {},
+            }
+            let _ = barrier.Barrier.wait(in read_exit)
+        })
+    }
+    let updated = rwlock.RwLock.write.[i64](in rw, |inout v| {
+        v = v + 23i64
+        v
+    })
+    assert(updated == 123i64)
+
+    // 2. Semaphore bounding max concurrency to 2 across 6 tasks.
+    let sem = semaphore.Semaphore.new(2u32)
+    let in_flight = Atomic.[u32].new(0u32)
+    let work_done = Atomic.[u32].new(0u32)
+    scope |sc| {
+        for _ in 0..6 {
+            let _ = Scope.spawn(inout sc, par || {
+                for _ in 0..10 {
+                    semaphore.Semaphore.acquire(in sem)
+                    let cur = Atomic.fetch_add(in_flight, 1u32, .seq_cst) + 1u32
+                    assert(cur <= 2u32)
+                    futex.yield_now()
+                    let _ = Atomic.fetch_sub(in_flight, 1u32, .seq_cst)
+                    let _ = Atomic.fetch_add(work_done, 1u32, .acq_rel)
+                    semaphore.Semaphore.release(in sem, 1u32)
+                }
+            })
+        }
+    }
+    assert(Atomic.load(work_done, .seq_cst) == 60u32)
+
+    // 3. Once and OnceLock racing 8 tasks.
+    let cell = once_lock.OnceLock.[i64].new()
+    let init_count = Atomic.[u32].new(0u32)
+    scope |sc| {
+        for _ in 0..8 {
+            let _ = Scope.spawn(inout sc, par || {
+                let val = once_lock.OnceLock.get_or_init(in cell, || {
+                    let _ = Atomic.fetch_add(init_count, 1u32, .acq_rel)
+                    futex.yield_now()
+                    777i64
+                })
+                assert(val == 777i64)
+            })
+        }
+    }
+    assert(Atomic.load(init_count, .seq_cst) == 1u32)
+
+    // 4. Condvar + WaitGroup + Bounded Channel handoff.
+    let ch = channel.Channel.[i64].bounded(2usize)
+    let group = wg.WaitGroup.new()
+    wg.WaitGroup.add(in group, 2i64)
+    let sum = Atomic.[i64].new(0i64)
+    let ready_m = mutex.Mutex.[bool].new(false)
+    let ready_cv = condvar.Condvar.new()
+
+    scope |sc| {
+        let _ = Scope.spawn(inout sc, par || {
+            condvar.Condvar.wait_while.[bool](in ready_cv, in ready_m, |ok| !ok)
+            for i in 1i64..11i64 {
+                let _ = (channel.Channel.send(in ch, i) catch |_| {
+                    assert(false)
+                })
+            }
+            channel.Channel.close(in ch)
+            wg.WaitGroup.done(in group)
+        })
+        let _ = Scope.spawn(inout sc, par || {
+            loop {
+                match channel.Channel.recv(in ch) {
+                    .Some(v) => {
+                        let _ = Atomic.fetch_add(sum, v, .acq_rel)
+                    }
+                    .None => {
+                        break
+                    }
+                }
+            }
+            wg.WaitGroup.done(in group)
+        })
+        mutex.Mutex.set(in ready_m, true)
+        condvar.Condvar.notify_all(in ready_cv)
+        wg.WaitGroup.wait(in group)
+    }
+    assert(Atomic.load(sum, .seq_cst) == 55i64)
+
+    io.println("sync-futex-mt-ok")
+}
+)"));
+
+    const auto cPath = guard.path() / "sync_futex_mt.c";
+    const ProcResult emitRes = runCommand({STRIA_BIN_PATH, "emit-c", guard.path().string(), "-o", cPath.string()});
+    ASSERT_EQ(emitRes.exitCode, 0) << emitRes.stderrText;
+    EXPECT_TRUE(emitRes.stderrText.empty()) << emitRes.stderrText;
+    compileAndRunStrictC11(cPath, guard.path(), "sync-futex-mt-ok\n", "sync_futex_mt_cc");
+
+    const auto selfHost = StriaTest::ensureSelfHostNative();
+    ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
+
+    // Standalone zero-libc native x86-64 and self-hosted C11 test for futex sync primitives.
+    const auto natDir = StriaTest::makeUniqueTempDir("stria_sync_futex_native");
+    ASSERT_FALSE(natDir.empty());
+    const StriaTest::TempDirGuard natGuard(natDir);
+
+    ASSERT_TRUE(StriaTest::writeTextFile(natGuard.path() / "stria.toml", R"(
+[package]
+name = "syncfutexnat"
+version = "0.1.0"
+)"));
+    ASSERT_TRUE(StriaTest::writeTextFile(natGuard.path() / "src/main.stria", R"(
+module main
+
+import std/io as io
+import std/os/linux as linux
+import std/sync/futex as futex
+
+@flat @align(4)
+struct WordBuf {
+    bytes: [u8; 4],
+}
+
+fn main() {
+    var wb = WordBuf.{ ..zeroed }
+    let wv = Slice.as_view(wb.bytes)
+    linux.futex_word_store(wv, 31u32)
+    assert(linux.futex_word_load(wv) == 31u32)
+    assert(linux.futex_wait_word(wv, 99u32) == -linux.EAGAIN)
+    assert(linux.futex_wait_timeout(wv, 31u32, 0i64) == -linux.ETIMEDOUT)
+    assert(linux.futex_wait_timeout(wv, 31u32, 200000i64) == -linux.ETIMEDOUT)
+    assert(linux.futex_wake_one(wv) == 0)
+    assert(linux.futex_wake_all(wv) == 0)
+    assert(linux.futex_wake_n(wv, 0) == 0)
+
+    let f = futex.Futex.new(5u32)
+    assert(futex.Futex.load(in f) == 5u32)
+    assert(futex.WaitOutcome.is_mismatch(futex.wait(in f, 6u32)))
+    assert(futex.WaitOutcome.is_mismatch(futex.wait_timeout_ns(in f, 6u32, -1i64)))
+    assert(futex.WaitOutcome.is_timed_out(futex.wait_timeout_ns(in f, 5u32, 0i64)))
+    assert(futex.WaitOutcome.is_timed_out(futex.wait_timeout_ns(in f, 5u32, -1i64)))
+    assert(futex.WaitOutcome.is_timed_out(futex.wait_timeout_ns(in f, 5u32, 200000i64)))
+    let now = futex.monotonic_now_ns()
+    assert(now > 0i64)
+    assert(futex.WaitOutcome.is_timed_out(futex.wait_deadline_ns(in f, 5u32, now + 200000i64)))
+    futex.Futex.store(in f, 17u32)
+    assert(futex.Futex.load(in f) == 17u32)
+    assert(futex.Futex.bump(in f) == 18u32)
+    assert(futex.Futex.notify_all(in f) == 0)
+    assert(futex.Futex.load(in f) == 19u32)
+    assert(futex.wake_one(in f) == 0)
+    assert(futex.wake_all(in f) == 0)
+    futex.yield_now()
+
+    io.println("sync-futex-native-ok")
+}
+)"));
+
+    const auto selfNatCPath = natGuard.path() / "sync_futex_native_self.c";
+    {
+        const StriaTest::ScopedSetEnv setStd("STRIA_STD_DIR", selfHost->stdDir.string());
+        const ProcResult selfEmit =
+            runCommand({selfHost->native.string(), "emit-c", natGuard.path().string(), "-o", selfNatCPath.string()});
+        ASSERT_EQ(selfEmit.exitCode, 0) << selfEmit.stderrText;
+        EXPECT_TRUE(selfEmit.stderrText.empty()) << selfEmit.stderrText;
+    }
+    compileAndRunStrictC11(selfNatCPath, natGuard.path(), "sync-futex-native-ok\n", "sync_futex_native_self_cc");
+
+    const auto nativeBin = natGuard.path() / "sync_futex_native";
+    {
+        const StriaTest::ScopedSetEnv setStd("STRIA_STD_DIR", selfHost->stdDir.string());
+        const StriaTest::ScopedSetEnv emptyPath("PATH", "");
+        const ProcResult bNat =
+            runCommand({selfHost->native.string(), "build-native", natGuard.path().string(), "-o", nativeBin.string()});
+        ASSERT_EQ(bNat.exitCode, 0) << bNat.stderrText;
+        EXPECT_TRUE(bNat.stderrText.empty()) << bNat.stderrText;
+    }
+
+    const ProcResult rNat = runCommand({nativeBin.string()});
+    ASSERT_EQ(rNat.exitCode, 0) << rNat.stderrText;
+    EXPECT_TRUE(rNat.stderrText.empty()) << rNat.stderrText;
+    EXPECT_EQ(rNat.stdoutText, "sync-futex-native-ok\n");
 }
 #endif
 

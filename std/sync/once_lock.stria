@@ -1,0 +1,387 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+module std/sync/once_lock
+
+// Targets Linux x86-64 via std/sync/futex.
+
+import std/sync/futex as futex
+
+const ONCE_UNINIT: u32 = 0u32
+const ONCE_RUNNING: u32 = 1u32
+const ONCE_DONE: u32 = 2u32
+const ONCE_WAITING: u32 = 3u32
+
+// One-time initialization primitive backed by a 4-state atomic and futex wait queue.
+pub struct Once {
+    state: Atomic[u32],
+    wake: futex.Futex,
+}
+
+// Thread-safe cell initialized at most once across racing threads.
+pub struct OnceLock[T: Send] {
+    guard: Once,
+    slot: WeakLock[Vec[T]],
+}
+
+// Claims the one-time initialization slot, blocking racing callers on a futex until done.
+// Returns true for the single winner that must run initialization and call finish_once.
+fn begin_once(in o: Once) -> bool {
+    if Atomic.load(o.state, .acquire) == ONCE_DONE {
+        return false
+    }
+    loop {
+        let cur = Atomic.load(o.state, .acquire)
+        if cur == ONCE_DONE {
+            return false
+        }
+        if cur == ONCE_UNINIT {
+            if Atomic.compare_exchange(o.state, ONCE_UNINIT, ONCE_RUNNING, .acq_rel, .acquire) {
+                return true
+            }
+            continue
+        }
+        let snap = futex.Futex.load(in o.wake)
+        let cur2 = Atomic.load(o.state, .acquire)
+        if cur2 == ONCE_DONE {
+            return false
+        }
+        if cur2 == ONCE_RUNNING {
+            if !Atomic.compare_exchange(o.state, ONCE_RUNNING, ONCE_WAITING, .seq_cst, .acquire) {
+                continue
+            }
+        }
+        if Atomic.load(o.state, .seq_cst) == ONCE_DONE {
+            return false
+        }
+        let _ = futex.Futex.wait(in o.wake, snap)
+    }
+}
+
+// Publishes initialization completion and wakes any waiting callers.
+fn finish_once(in o: Once) {
+    let prev = Atomic.swap(o.state, ONCE_DONE, .seq_cst)
+    if prev == ONCE_WAITING {
+        let _ = futex.Futex.notify_all(in o.wake)
+    }
+}
+
+impl Once {
+    // Creates an uninitialized Once primitive.
+    pub fn new() -> Self {
+        Self.{
+            state: Atomic.[u32].new(ONCE_UNINIT),
+            wake: futex.Futex.new(0u32),
+        }
+    }
+
+    // Returns true when initialization is complete.
+    pub fn is_completed(in o: Self) -> bool {
+        Atomic.load(o.state, .acquire) == ONCE_DONE
+    }
+
+    // Runs f at most once across all callers, blocking concurrent callers on a futex until done.
+    pub fn call_once(in o: Self, f: fn mut()) {
+        if begin_once(in o) {
+            var cb = f
+            cb()
+            finish_once(in o)
+        }
+    }
+
+    // Runs an allocating closure f at most once across all callers, blocking others on a futex.
+    pub fn call_once_alloc(in o: Self, f: fn mut() needs Alloc) needs Alloc {
+        if begin_once(in o) {
+            var cb = f
+            cb()
+            finish_once(in o)
+        }
+    }
+}
+
+impl[T: Send] OnceLock[T] {
+    // Creates an empty OnceLock.
+    pub fn new() -> Self {
+        Self.{
+            guard: Once.new(),
+            slot: WeakLock.[Vec[T]].new(Vec.[T].new()),
+        }
+    }
+
+    // Returns true when cell holds an initialized value.
+    pub fn is_initialized(in cell: Self) -> bool {
+        Once.is_completed(in cell.guard)
+    }
+
+    // Initializes cell with val if empty and returns true, or returns false if already set.
+    pub fn set(in cell: Self, move val: T) -> bool needs Alloc {
+        if !begin_once(in cell.guard) {
+            return false
+        }
+        var box = Option.[T].Some(move val)
+        weak_section(cell.slot) {
+        } upgrade |inout slot| {
+            match move box {
+                .Some(item) => Vec.push(inout slot, move item),
+                .None => {},
+            }
+        }
+        finish_once(in cell.guard)
+        true
+    }
+
+    // Runs f on a shared borrow of the stored value if initialized, or returns None.
+    pub fn with_value[R](in cell: Self, f: fn(in T) -> R) -> Option[R] {
+        if !Once.is_completed(in cell.guard) {
+            return Option.[R].None
+        }
+        var out = Option.[R].None
+        weak_section(cell.slot) {
+        } upgrade |inout slot| {
+            if Vec.len(slot) > 0usize {
+                out = Option.[R].Some(f(in slot[0usize]))
+            }
+        }
+        move out
+    }
+
+    // Initializes cell once via init if empty, then runs f on a shared borrow of the stored value.
+    pub fn with_or_init[R](in cell: Self, init: fn mut() -> T, f: fn(in T) -> R) -> R needs Alloc {
+        if begin_once(in cell.guard) {
+            var init_cb = init
+            var box = Option.[T].Some(init_cb())
+            weak_section(cell.slot) {
+            } upgrade |inout slot| {
+                match move box {
+                    .Some(item) => Vec.push(inout slot, move item),
+                    .None => {},
+                }
+            }
+            finish_once(in cell.guard)
+        }
+        var out = Option.[R].None
+        weak_section(cell.slot) {
+        } upgrade |inout slot| {
+            if Vec.len(slot) > 0usize {
+                out = Option.[R].Some(f(in slot[0usize]))
+            }
+        }
+        match move out {
+            .Some(res) => move res,
+            .None => {
+                assert(false)
+                loop {}
+            }
+        }
+    }
+
+    // Initializes cell once via an allocating init closure, then runs f on the stored value.
+    pub fn with_or_init_alloc[R](in cell: Self, init: (fn mut() -> T needs Alloc), f: fn(in T) -> R) -> R needs Alloc {
+        if begin_once(in cell.guard) {
+            var init_cb = init
+            var box = Option.[T].Some(init_cb())
+            weak_section(cell.slot) {
+            } upgrade |inout slot| {
+                match move box {
+                    .Some(item) => Vec.push(inout slot, move item),
+                    .None => {},
+                }
+            }
+            finish_once(in cell.guard)
+        }
+        var out = Option.[R].None
+        weak_section(cell.slot) {
+        } upgrade |inout slot| {
+            if Vec.len(slot) > 0usize {
+                out = Option.[R].Some(f(in slot[0usize]))
+            }
+        }
+        match move out {
+            .Some(res) => move res,
+            .None => {
+                assert(false)
+                loop {}
+            }
+        }
+    }
+}
+
+impl[T: Plain] OnceLock[T] {
+    // Returns a copy of the stored Plain value if initialized, or None.
+    pub fn get(in cell: Self) -> Option[T] {
+        if !Once.is_completed(in cell.guard) {
+            return Option.[T].None
+        }
+        var out = Option.[T].None
+        weak_section(cell.slot) {
+        } upgrade |inout slot| {
+            if Vec.len(slot) > 0usize {
+                out = Option.[T].Some(slot[0usize])
+            }
+        }
+        out
+    }
+
+    // Initializes cell once via init if empty and returns a copy of the stored Plain value.
+    pub fn get_or_init(in cell: Self, init: fn mut() -> T) -> T needs Alloc {
+        if begin_once(in cell.guard) {
+            var init_cb = init
+            let val = init_cb()
+            weak_section(cell.slot) {
+            } upgrade |inout slot| {
+                Vec.push(inout slot, val)
+            }
+            finish_once(in cell.guard)
+        }
+        var out = Option.[T].None
+        weak_section(cell.slot) {
+        } upgrade |inout slot| {
+            if Vec.len(slot) > 0usize {
+                out = Option.[T].Some(slot[0usize])
+            }
+        }
+        match out {
+            .Some(v) => v,
+            .None => {
+                assert(false)
+                loop {}
+            }
+        }
+    }
+
+    // Initializes cell once via an allocating init closure and returns a copy of the Plain value.
+    pub fn get_or_init_alloc(in cell: Self, init: fn mut() -> T needs Alloc) -> T needs Alloc {
+        if begin_once(in cell.guard) {
+            var init_cb = init
+            let val = init_cb()
+            weak_section(cell.slot) {
+            } upgrade |inout slot| {
+                Vec.push(inout slot, val)
+            }
+            finish_once(in cell.guard)
+        }
+        var out = Option.[T].None
+        weak_section(cell.slot) {
+        } upgrade |inout slot| {
+            if Vec.len(slot) > 0usize {
+                out = Option.[T].Some(slot[0usize])
+            }
+        }
+        match out {
+            .Some(v) => v,
+            .None => {
+                assert(false)
+                loop {}
+            }
+        }
+    }
+}
+
+test "once and once_lock initialize strictly once across 8 racing tasks" {
+    let gate = Once.new()
+    assert(!Once.is_completed(in gate))
+    let init_runs = Atomic.[u32].new(0u32)
+    let published = Atomic.[i64].new(0i64)
+    let seen_good = Atomic.[u32].new(0u32)
+
+    scope |sc| {
+        for _ in 0..8 {
+            let _ = Scope.spawn(inout sc, par || {
+                Once.call_once(in gate, || {
+                    let _ = Atomic.fetch_add(init_runs, 1u32, .acq_rel)
+                    futex.yield_now()
+                    Atomic.store(published, 9001i64, .release)
+                })
+                assert(Atomic.load(published, .acquire) == 9001i64)
+                let _ = Atomic.fetch_add(seen_good, 1u32, .acq_rel)
+            })
+        }
+    }
+
+    assert(Once.is_completed(in gate))
+    assert(Atomic.load(init_runs, .seq_cst) == 1u32)
+    assert(Atomic.load(seen_good, .seq_cst) == 8u32)
+
+    // OnceLock[i64] racing 8 threads on get_or_init.
+    let cell = OnceLock.[i64].new()
+    assert(!OnceLock.is_initialized(in cell))
+    match OnceLock.get(in cell) {
+        .Some(_) => assert(false),
+        .None => {},
+    }
+    let cell_inits = Atomic.[u32].new(0u32)
+    let cell_reads = Atomic.[u32].new(0u32)
+
+    scope |sc| {
+        for _ in 0..8 {
+            let _ = Scope.spawn(inout sc, par || {
+                let v = OnceLock.get_or_init(in cell, || {
+                    let _ = Atomic.fetch_add(cell_inits, 1u32, .acq_rel)
+                    futex.yield_now()
+                    12345i64
+                })
+                assert(v == 12345i64)
+                let _ = Atomic.fetch_add(cell_reads, 1u32, .acq_rel)
+            })
+        }
+    }
+
+    assert(OnceLock.is_initialized(in cell))
+    assert(Atomic.load(cell_inits, .seq_cst) == 1u32)
+    assert(Atomic.load(cell_reads, .seq_cst) == 8u32)
+    assert(!OnceLock.set(in cell, 777i64))
+    match OnceLock.get(in cell) {
+        .Some(v) => assert(v == 12345i64),
+        .None => assert(false),
+    }
+
+    // OnceLock[String] racing 8 threads on set verifies Affine ownership without leaks.
+    let str_cell = OnceLock.[String].new()
+    let winners = Atomic.[u32].new(0u32)
+    scope |sc| {
+        for _ in 0..8 {
+            let _ = Scope.spawn(inout sc, par || {
+                if OnceLock.set(in str_cell, String.from_str("initialized")) {
+                    let _ = Atomic.fetch_add(winners, 1u32, .acq_rel)
+                }
+                match OnceLock.with_value.[usize](in str_cell, |s| String.len(s)) {
+                    .Some(n) => assert(n == 11usize),
+                    .None => assert(false),
+                }
+            })
+        }
+    }
+    assert(Atomic.load(winners, .seq_cst) == 1u32)
+
+    // Mixed race between OnceLock.set and OnceLock.with_or_init_alloc runs strictly one initializer.
+    let mixed_cell = OnceLock.[String].new()
+    let set_wins = Atomic.[u32].new(0u32)
+    let alloc_inits = Atomic.[u32].new(0u32)
+    scope |sc| {
+        for _ in 0..4 {
+            let _ = Scope.spawn(inout sc, par || {
+                if OnceLock.set(in mixed_cell, String.from_str("stria-set!")) {
+                    let _ = Atomic.fetch_add(set_wins, 1u32, .acq_rel)
+                }
+                match OnceLock.with_value.[usize](in mixed_cell, |s| String.len(s)) {
+                    .Some(n) => assert(n == 10usize),
+                    .None => assert(false),
+                }
+            })
+        }
+        for _ in 0..4 {
+            let _ = Scope.spawn(inout sc, par || {
+                let n = OnceLock.with_or_init_alloc.[usize](
+                    in mixed_cell,
+                    || {
+                        let _ = Atomic.fetch_add(alloc_inits, 1u32, .acq_rel)
+                        String.from_str("stria-once")
+                    },
+                    |s| String.len(s),
+                )
+                assert(n == 10usize)
+            })
+        }
+    }
+    assert((Atomic.load(set_wins, .seq_cst) + Atomic.load(alloc_inits, .seq_cst)) == 1u32)
+}

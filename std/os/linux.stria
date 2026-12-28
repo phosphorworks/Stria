@@ -209,7 +209,12 @@ pub const CLOSE_RANGE_CLOEXEC: u32 = 4u32
 // Futex operation flags for Linux x86-64.
 pub const FUTEX_WAIT: i32 = 0
 pub const FUTEX_WAKE: i32 = 1
+pub const FUTEX_WAIT_BITSET: i32 = 9
 pub const FUTEX_PRIVATE_FLAG: i32 = 128
+pub const FUTEX_WAIT_PRIVATE: i32 = 128
+pub const FUTEX_WAKE_PRIVATE: i32 = 129
+pub const FUTEX_WAIT_BITSET_PRIVATE: i32 = 137
+pub const FUTEX_BITSET_MATCH_ANY: u32 = 0xFFFF_FFFFu32
 
 // Socket address families, types, flags, and options for Linux x86-64.
 pub const AF_UNIX: i32 = 1
@@ -1809,6 +1814,169 @@ pub fn spawn_pty_exec(
     (pid, 0)
 }
 
+const FUTEX_WAKE_ALL_COUNT: i32 = 2147483647
+const FUTEX_I64_MAX: i64 = 9223372036854775807i64
+
+// Returns the 4-byte aligned address of an Atomic[u32] place for futex syscalls.
+pub fn futex_atomic_u32_addr(in a: Atomic[u32]) -> u64 {
+    Sys.atomic_u32_addr(in a)
+}
+
+// Atomically adds delta to the 4-byte aligned u32 at addr with seq_cst ordering and returns the previous value.
+pub fn futex_atomic_fetch_add_u32(addr: u64, delta: u32) -> u32 {
+    Sys.atomic_fetch_add_u32_seq_cst(addr, delta)
+}
+
+// Atomically loads a 4-byte aligned futex word with acquire ordering.
+pub fn futex_word_load(word_buf: view [u8]) -> u32 {
+    assert(Slice.len(word_buf) >= 4usize)
+    let addr = u64.trunc(Sys.slice_ptr(word_buf))
+    Sys.atomic_load_u32_acq(addr)
+}
+
+// Atomically stores val with release ordering into a writable, 4-byte aligned futex word.
+// Caller must ensure word_buf backs writable memory, not read-only literal storage.
+pub fn futex_word_store(word_buf: view [u8], val: u32) {
+    assert(Slice.len(word_buf) >= 4usize)
+    let addr = u64.trunc(Sys.slice_ptr(word_buf))
+    Sys.atomic_store_u32_rel(addr, val)
+}
+
+// Waits on the 4-byte aligned futex word at addr while it equals expected, retrying EINTR.
+pub fn futex_wait_addr(addr: u64, expected: u32) -> i32 {
+    if (addr == 0u64) or ((addr & 3u64) != 0u64) {
+        return i32.trunc(EINVAL_NEG)
+    }
+    let op = i64.from(FUTEX_WAIT_PRIVATE)
+    let raw_addr = bitcast.[i64](addr)
+    loop {
+        let r = Sys.syscall6(SYS_FUTEX, raw_addr, op, i64.from(expected), 0i64, 0i64, 0i64)
+        if r != EINTR_NEG {
+            return i32.trunc(r)
+        }
+    }
+}
+
+// Waits on the 4-byte aligned futex word at addr until an absolute CLOCK_MONOTONIC deadline in nanoseconds.
+pub fn futex_wait_addr_deadline_ns(addr: u64, expected: u32, deadline_ns: i64) -> i32 {
+    if (addr == 0u64) or ((addr & 3u64) != 0u64) {
+        return i32.trunc(EINVAL_NEG)
+    }
+    if deadline_ns <= 0i64 {
+        if Sys.atomic_load_u32_acq(addr) != expected {
+            return -EAGAIN
+        }
+        return -ETIMEDOUT
+    }
+    var ts = TimespecBuf.{ ..zeroed }
+    var ts_m = Slice.as_mut(inout ts.bytes)
+    write_le_i64(inout ts_m, 0usize, deadline_ns / 1000000000i64)
+    write_le_i64(inout ts_m, 8usize, deadline_ns % 1000000000i64)
+    let ts_ptr = Sys.slice_ptr(Slice.as_view(ts.bytes))
+    let op = i64.from(FUTEX_WAIT_BITSET_PRIVATE)
+    let mask = i64.from(FUTEX_BITSET_MATCH_ANY)
+    let raw_addr = bitcast.[i64](addr)
+    loop {
+        let r = Sys.syscall6(SYS_FUTEX, raw_addr, op, i64.from(expected), ts_ptr, 0i64, mask)
+        if r != EINTR_NEG {
+            return i32.trunc(r)
+        }
+    }
+}
+
+// Waits on the 4-byte aligned futex word at addr for up to timeout_ns nanoseconds.
+// Non-positive timeout_ns returns -EAGAIN on value mismatch or -ETIMEDOUT immediately.
+pub fn futex_wait_addr_timeout(addr: u64, expected: u32, timeout_ns: i64) -> i32 {
+    if (addr == 0u64) or ((addr & 3u64) != 0u64) {
+        return i32.trunc(EINVAL_NEG)
+    }
+    if timeout_ns <= 0i64 {
+        if Sys.atomic_load_u32_acq(addr) != expected {
+            return -EAGAIN
+        }
+        return -ETIMEDOUT
+    }
+    let now = clock_monotonic_ns()
+    if now < 0i64 {
+        var ts = TimespecBuf.{ ..zeroed }
+        var ts_m = Slice.as_mut(inout ts.bytes)
+        write_le_i64(inout ts_m, 0usize, timeout_ns / 1000000000i64)
+        write_le_i64(inout ts_m, 8usize, timeout_ns % 1000000000i64)
+        let ts_ptr = Sys.slice_ptr(Slice.as_view(ts.bytes))
+        let op = i64.from(FUTEX_WAIT_PRIVATE)
+        return i32.trunc(Sys.syscall6(SYS_FUTEX, bitcast.[i64](addr), op, i64.from(expected), ts_ptr, 0i64, 0i64))
+    }
+    if now > (FUTEX_I64_MAX - timeout_ns) {
+        return futex_wait_addr(addr, expected)
+    }
+    futex_wait_addr_deadline_ns(addr, expected, now + timeout_ns)
+}
+
+// Wakes up to count waiters blocked on the 4-byte aligned futex word at addr.
+pub fn futex_wake_addr_n(addr: u64, count: i32) -> i32 {
+    if (addr == 0u64) or ((addr & 3u64) != 0u64) {
+        return i32.trunc(EINVAL_NEG)
+    }
+    if count <= 0 {
+        return 0
+    }
+    let op = i64.from(FUTEX_WAKE_PRIVATE)
+    i32.trunc(Sys.syscall6(SYS_FUTEX, bitcast.[i64](addr), op, i64.from(count), 0i64, 0i64, 0i64))
+}
+
+// Wakes one waiter blocked on the 4-byte aligned futex word at addr.
+pub fn futex_wake_addr_one(addr: u64) -> i32 {
+    futex_wake_addr_n(addr, 1)
+}
+
+// Wakes all waiters blocked on the 4-byte aligned futex word at addr.
+pub fn futex_wake_addr_all(addr: u64) -> i32 {
+    futex_wake_addr_n(addr, FUTEX_WAKE_ALL_COUNT)
+}
+
+// Waits on a 4-byte aligned futex word while it equals expected, retrying EINTR.
+pub fn futex_wait_word(word_buf: view [u8], expected: u32) -> i32 {
+    if Slice.len(word_buf) < 4usize {
+        return i32.trunc(EINVAL_NEG)
+    }
+    futex_wait_addr(u64.trunc(Sys.slice_ptr(word_buf)), expected)
+}
+
+// Waits on a 4-byte aligned futex word until an absolute CLOCK_MONOTONIC deadline in nanoseconds.
+pub fn futex_wait_deadline_ns(word_buf: view [u8], expected: u32, deadline_ns: i64) -> i32 {
+    if Slice.len(word_buf) < 4usize {
+        return i32.trunc(EINVAL_NEG)
+    }
+    futex_wait_addr_deadline_ns(u64.trunc(Sys.slice_ptr(word_buf)), expected, deadline_ns)
+}
+
+// Waits on a 4-byte aligned futex word with a relative timeout in nanoseconds.
+// Non-positive timeout_ns returns -EAGAIN on value mismatch or -ETIMEDOUT immediately.
+pub fn futex_wait_timeout(word_buf: view [u8], expected: u32, timeout_ns: i64) -> i32 {
+    if Slice.len(word_buf) < 4usize {
+        return i32.trunc(EINVAL_NEG)
+    }
+    futex_wait_addr_timeout(u64.trunc(Sys.slice_ptr(word_buf)), expected, timeout_ns)
+}
+
+// Wakes up to count waiters blocked on a 4-byte aligned futex word.
+pub fn futex_wake_n(word_buf: view [u8], count: i32) -> i32 {
+    if Slice.len(word_buf) < 4usize {
+        return i32.trunc(EINVAL_NEG)
+    }
+    futex_wake_addr_n(u64.trunc(Sys.slice_ptr(word_buf)), count)
+}
+
+// Wakes one waiter blocked on a 4-byte aligned futex word.
+pub fn futex_wake_one(word_buf: view [u8]) -> i32 {
+    futex_wake_n(word_buf, 1)
+}
+
+// Wakes all waiters blocked on a 4-byte aligned futex word.
+pub fn futex_wake_all(word_buf: view [u8]) -> i32 {
+    futex_wake_n(word_buf, FUTEX_WAKE_ALL_COUNT)
+}
+
 // Waits on a 4-byte aligned futex word while it equals expected, with optional timeout in nanoseconds.
 pub fn futex_wait(inout word_buf: view mut [u8], expected: u32, timeout_ns: i64) -> i32 {
     if Slice.len(word_buf) < 4usize {
@@ -2912,6 +3080,31 @@ test "clock_realtime pipe2 poll2 futex and sched_yield work" {
     let fw = futex_wait(inout fm, 99u32, 1000000i64)
     assert(fw == -EAGAIN)
     assert(futex_wake(inout fm, 1) == 0)
+
+    let fv = Slice.as_view(fword.bytes)
+    assert(futex_word_load(fv) == 7u32)
+    futex_word_store(fv, 19u32)
+    assert(futex_word_load(fv) == 19u32)
+    assert(futex_wait_word(fv, 7u32) == -EAGAIN)
+    assert(futex_wait_timeout(fv, 7u32, 1000000i64) == -EAGAIN)
+    assert(futex_wait_timeout(fv, 7u32, -1i64) == -EAGAIN)
+    assert(futex_wait_timeout(fv, 19u32, 0i64) == -ETIMEDOUT)
+    assert(futex_wait_timeout(fv, 19u32, -1i64) == -ETIMEDOUT)
+    assert(futex_wait_timeout(fv, 19u32, -5000000i64) == -ETIMEDOUT)
+    assert(futex_wait_timeout(fv, 19u32, 500000i64) == -ETIMEDOUT)
+    assert(futex_wake_one(fv) == 0)
+    assert(futex_wake_all(fv) == 0)
+    assert(futex_wake_n(fv, 0) == 0)
+
+    let atom = Atomic.[u32].new(10u32)
+    let aaddr = futex_atomic_u32_addr(in atom)
+    assert((aaddr != 0u64) and ((aaddr & 3u64) == 0u64))
+    assert(futex_atomic_fetch_add_u32(aaddr, 5u32) == 10u32)
+    assert(Atomic.load(atom, .acquire) == 15u32)
+    assert(futex_wait_addr(aaddr, 10u32) == -EAGAIN)
+    assert(futex_wait_addr_timeout(aaddr, 15u32, -1i64) == -ETIMEDOUT)
+    assert(futex_wake_addr_one(aaddr) == 0)
+    assert(futex_wake_addr_all(aaddr) == 0)
 }
 
 test "mmap mem_read mem_write auxv and epoll wrappers work" {

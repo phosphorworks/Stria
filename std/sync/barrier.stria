@@ -1,0 +1,269 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+module std/sync/barrier
+
+// Targets Linux x86-64 via std/sync/futex.
+
+import std/sync/futex as futex
+
+const I64_MAX: i64 = 9223372036854775807i64
+const SPIN_LIMIT: u32 = 16u32
+
+// Reusable generation-counted barrier packing generation (high 32 bits) and arrived count (low 32 bits).
+pub struct Barrier {
+    parties: u32,
+    state: Atomic[u64],
+    wake: futex.Futex,
+}
+
+// One-shot countdown latch backed by a futex wait queue.
+pub struct Latch {
+    remaining: Atomic[u32],
+    waiters: Atomic[u32],
+    wake: futex.Futex,
+}
+
+impl Barrier {
+    // Creates a reusable Barrier for parties threads, clamped to at least 1.
+    pub fn new(parties: u32) -> Self {
+        let actual = if parties == 0u32 { 1u32 } else { parties }
+        Self.{
+            parties: actual,
+            state: Atomic.[u64].new(0u64),
+            wake: futex.Futex.new(0u32),
+        }
+    }
+
+    // Returns the number of threads required to release each barrier generation.
+    pub fn parties(in b: Self) -> u32 {
+        b.parties
+    }
+
+    // Waits until all parties arrive and returns true for the single leader thread per generation.
+    pub fn wait(in b: Self) -> bool {
+        if b.parties <= 1u32 {
+            return true
+        }
+        let target = u64.from(b.parties)
+        var my_gen: u64 = 0u64
+        loop {
+            let cur = Atomic.load(b.state, .acquire)
+            let gen = cur >> 32u64
+            let cnt = cur & 0xFFFF_FFFFu64
+            if (cnt + 1u64) == target {
+                let next_gen = (gen +% 1u64) & 0xFFFF_FFFFu64
+                let next = next_gen << 32u64
+                if Atomic.compare_exchange(b.state, cur, next, .seq_cst, .acquire) {
+                    let _ = futex.Futex.notify_all(in b.wake)
+                    return true
+                }
+            } else {
+                let next = (gen << 32u64) | (cnt + 1u64)
+                if Atomic.compare_exchange(b.state, cur, next, .seq_cst, .acquire) {
+                    my_gen = gen
+                    break
+                }
+            }
+        }
+        for _ in 0u32..SPIN_LIMIT {
+            if (Atomic.load(b.state, .acquire) >> 32u64) != my_gen {
+                return false
+            }
+            futex.yield_now()
+        }
+        loop {
+            let snap = futex.Futex.load(in b.wake)
+            if (Atomic.load(b.state, .seq_cst) >> 32u64) != my_gen {
+                return false
+            }
+            let _ = futex.Futex.wait(in b.wake, snap)
+        }
+    }
+}
+
+impl Latch {
+    // Creates a one-shot Latch with initial countdown value count.
+    pub fn new(count: u32) -> Self {
+        Self.{
+            remaining: Atomic.[u32].new(count),
+            waiters: Atomic.[u32].new(0u32),
+            wake: futex.Futex.new(0u32),
+        }
+    }
+
+    // Returns the remaining count on l.
+    pub fn count(in l: Self) -> u32 {
+        Atomic.load(l.remaining, .acquire)
+    }
+
+    // Returns true when the countdown reaches zero.
+    pub fn is_ready(in l: Self) -> bool {
+        Atomic.load(l.remaining, .acquire) == 0u32
+    }
+
+    // Decrements the latch count by n and wakes all waiters when it reaches zero.
+    pub fn count_down_by(in l: Self, n: u32) {
+        if n == 0u32 {
+            return
+        }
+        loop {
+            let cur = Atomic.load(l.remaining, .acquire)
+            assert(cur >= n)
+            let next = cur - n
+            if Atomic.compare_exchange(l.remaining, cur, next, .seq_cst, .acquire) {
+                if (next == 0u32) and (Atomic.load(l.waiters, .seq_cst) > 0u32) {
+                    let _ = futex.Futex.notify_all(in l.wake)
+                }
+                return
+            }
+        }
+    }
+
+    // Decrements the latch count by one and wakes all waiters when it reaches zero.
+    pub fn count_down(in l: Self) {
+        Self.count_down_by(in l, 1u32)
+    }
+
+    // Blocks until the latch count reaches zero.
+    pub fn wait(in l: Self) {
+        if Atomic.load(l.remaining, .acquire) == 0u32 {
+            return
+        }
+        for _ in 0u32..SPIN_LIMIT {
+            if Atomic.load(l.remaining, .acquire) == 0u32 {
+                return
+            }
+            futex.yield_now()
+        }
+        let _ = Atomic.fetch_add(l.waiters, 1u32, .seq_cst)
+        loop {
+            let snap = futex.Futex.load(in l.wake)
+            if Atomic.load(l.remaining, .seq_cst) == 0u32 {
+                let _ = Atomic.fetch_sub(l.waiters, 1u32, .acq_rel)
+                return
+            }
+            let _ = futex.Futex.wait(in l.wake, snap)
+        }
+    }
+
+    // Blocks until the latch count reaches zero or timeout_ns nanoseconds elapse.
+    pub fn wait_timeout_ns(in l: Self, timeout_ns: i64) -> bool {
+        if Atomic.load(l.remaining, .acquire) == 0u32 {
+            return true
+        }
+        if timeout_ns <= 0i64 {
+            return false
+        }
+        let now = futex.monotonic_now_ns()
+        if (now < 0i64) or (now > (I64_MAX - timeout_ns)) {
+            Self.wait(in l)
+            return true
+        }
+        let deadline = now + timeout_ns
+        let _ = Atomic.fetch_add(l.waiters, 1u32, .seq_cst)
+        loop {
+            let snap = futex.Futex.load(in l.wake)
+            if Atomic.load(l.remaining, .seq_cst) == 0u32 {
+                let _ = Atomic.fetch_sub(l.waiters, 1u32, .acq_rel)
+                return true
+            }
+            let out = futex.Futex.wait_deadline_ns(in l.wake, snap, deadline)
+            if futex.WaitOutcome.is_timed_out(out) {
+                let ready = Atomic.load(l.remaining, .seq_cst) == 0u32
+                let _ = Atomic.fetch_sub(l.waiters, 1u32, .acq_rel)
+                return ready
+            }
+        }
+    }
+
+    // Decrements the latch count by one and waits until the count reaches zero.
+    pub fn arrive_and_wait(in l: Self) {
+        Self.count_down(in l)
+        Self.wait(in l)
+    }
+}
+
+test "barrier multi-generation reuse elects strictly one leader per wave" {
+    let single = Barrier.new(0u32)
+    assert(Barrier.parties(in single) == 1u32)
+    assert(Barrier.wait(in single))
+
+    let bar = Barrier.new(4u32)
+    assert(Barrier.parties(in bar) == 4u32)
+    let leaders = Atomic.[u32].new(0u32)
+    let arrivals = Atomic.[u32].new(0u32)
+
+    scope |sc| {
+        for _ in 0..4 {
+            let _ = Scope.spawn(inout sc, par || {
+                for wave in 1u32..6u32 {
+                    let _ = Atomic.fetch_add(arrivals, 1u32, .acq_rel)
+                    if Barrier.wait(in bar) {
+                        let _ = Atomic.fetch_add(leaders, 1u32, .acq_rel)
+                    }
+                    assert(Atomic.load(arrivals, .acquire) >= (wave * 4u32))
+                }
+            })
+        }
+    }
+
+    assert(Atomic.load(leaders, .seq_cst) == 5u32)
+    assert(Atomic.load(arrivals, .seq_cst) == 20u32)
+}
+
+test "latch count_down wait timeout and arrive_and_wait coordinate tasks" {
+    let done_latch = Latch.new(0u32)
+    assert(Latch.is_ready(in done_latch))
+    Latch.wait(in done_latch)
+    assert(Latch.wait_timeout_ns(in done_latch, 0i64))
+
+    let pending = Latch.new(1u32)
+    assert(!Latch.is_ready(in pending))
+    assert(!Latch.wait_timeout_ns(in pending, 500000i64))
+    Latch.count_down(in pending)
+    assert(Latch.is_ready(in pending))
+    assert(Latch.wait_timeout_ns(in pending, 0i64))
+
+    let start_latch = Latch.new(4u32)
+    let arrived = Atomic.[u32].new(0u32)
+    let passed = Atomic.[u32].new(0u32)
+
+    scope |sc| {
+        for _ in 0..4 {
+            let _ = Scope.spawn(inout sc, par || {
+                let _ = Atomic.fetch_add(arrived, 1u32, .acq_rel)
+                Latch.arrive_and_wait(in start_latch)
+                assert(Atomic.load(arrived, .acquire) == 4u32)
+                let _ = Atomic.fetch_add(passed, 1u32, .acq_rel)
+            })
+        }
+    }
+
+    assert(Latch.is_ready(in start_latch))
+    assert(Latch.count(in start_latch) == 0u32)
+    assert(Atomic.load(passed, .seq_cst) == 4u32)
+
+    // count_down_by(0) is a no-op and count_down_by(3) wakes blocked waiters.
+    let bulk = Latch.new(3u32)
+    Latch.count_down_by(in bulk, 0u32)
+    assert(Latch.count(in bulk) == 3u32)
+    let bulk_woke = Atomic.[u32].new(0u32)
+    scope |sc| {
+        for _ in 0..2 {
+            let _ = Scope.spawn(inout sc, par || {
+                Latch.wait(in bulk)
+                let _ = Atomic.fetch_add(bulk_woke, 1u32, .acq_rel)
+            })
+        }
+        loop {
+            if Atomic.load(bulk.waiters, .seq_cst) == 2u32 {
+                break
+            }
+            futex.yield_now()
+        }
+        Latch.count_down_by(in bulk, 3u32)
+    }
+    assert(Latch.is_ready(in bulk))
+    assert(Atomic.load(bulk_woke, .seq_cst) == 2u32)
+}

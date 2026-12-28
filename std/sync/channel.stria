@@ -3,9 +3,12 @@
 
 module std/sync/channel
 
-// Targets Linux x86-64 via std/os/linux.
+// Targets Linux x86-64 via std/sync/condvar and std/sync/futex.
 
-import std/os/linux as linux
+import std/sync/condvar as condvar
+import std/sync/futex as futex
+
+const I64_MAX: i64 = 9223372036854775807i64
 
 pub enum SendError {
     Full,
@@ -24,20 +27,11 @@ struct ChannelState[T: Send] {
     closed: bool,
 }
 
+// Bounded multi-producer, multi-consumer FIFO channel backed by futex condition variables.
 pub struct Channel[T: Send] {
     state: WeakLock[ChannelState[T]],
-}
-
-const SPIN_LIMIT: u32 = 32u32
-const BACKOFF_SLEEP_NS: i64 = 50000i64
-
-fn backoff_step(inout spins: u32) {
-    if spins < SPIN_LIMIT {
-        spins = spins + 1u32
-        let _ = linux.sched_yield()
-    } else {
-        let _ = linux.nanosleep_ns(BACKOFF_SLEEP_NS)
-    }
+    not_full: condvar.Condvar,
+    not_empty: condvar.Condvar,
 }
 
 fn refill_outbox[T: Send](inout st: ChannelState[T]) needs Alloc {
@@ -64,13 +58,16 @@ impl[T: Send] Channel[T] {
             capacity: actual,
             closed: false,
         }
-        Self.{ state: WeakLock.[ChannelState[T]].new(move st) }
+        Self.{
+            state: WeakLock.[ChannelState[T]].new(move st),
+            not_full: condvar.Condvar.new(),
+            not_empty: condvar.Condvar.new(),
+        }
     }
 
     // Attempts to send val into ch without blocking, failing with Full or Closed.
     pub fn try_send(in ch: Self, move val: T) needs Alloc fails SendError {
-        var slot = Vec.[T].with_capacity(1usize)
-        Vec.push(inout slot, move val)
+        var slot = Option.[T].Some(move val)
         var status: i32 = 0
         weak_section(ch.state) {
         } upgrade |inout st| {
@@ -79,7 +76,7 @@ impl[T: Send] Channel[T] {
             } else if (Vec.len(st.inbox) + Vec.len(st.outbox)) >= st.capacity {
                 status = 1
             } else {
-                match Vec.pop(inout slot) {
+                match move slot {
                     .Some(item) => {
                         Vec.push(inout st.inbox, move item)
                         status = 0
@@ -88,31 +85,34 @@ impl[T: Send] Channel[T] {
                         status = 2
                     }
                 }
+                slot = Option.[T].None
             }
+        }
+        if status == 0 {
+            condvar.Condvar.notify_one(in ch.not_empty)
+            return
         }
         if status == 1 {
             fail SendError.Full
         }
-        if status == 2 {
-            fail SendError.Closed
-        }
+        fail SendError.Closed
     }
 
-    // Sends val into ch, waiting while the channel is full, or failing when closed.
+    // Sends val into ch, blocking on a futex while full, or failing when closed.
     pub fn send(in ch: Self, move val: T) needs Alloc fails SendError {
-        var slot = Vec.[T].with_capacity(1usize)
-        Vec.push(inout slot, move val)
-        var spins: u32 = 0u32
+        var slot = Option.[T].Some(move val)
         loop {
             var status: i32 = 0
+            var snap: u32 = 0u32
             weak_section(ch.state) {
             } upgrade |inout st| {
                 if st.closed {
                     status = 2
                 } else if (Vec.len(st.inbox) + Vec.len(st.outbox)) >= st.capacity {
+                    snap = condvar.Condvar.epoch(in ch.not_full)
                     status = 1
                 } else {
-                    match Vec.pop(inout slot) {
+                    match move slot {
                         .Some(item) => {
                             Vec.push(inout st.inbox, move item)
                             status = 0
@@ -121,15 +121,91 @@ impl[T: Send] Channel[T] {
                             status = 2
                         }
                     }
+                    slot = Option.[T].None
                 }
             }
             if status == 0 {
+                condvar.Condvar.notify_one(in ch.not_empty)
                 return
             }
             if status == 2 {
                 fail SendError.Closed
             }
-            backoff_step(inout spins)
+            condvar.Condvar.wait(in ch.not_full, snap)
+        }
+    }
+
+    // Sends val into ch up to timeout_ns nanoseconds, failing with Full on timeout or Closed when closed.
+    pub fn send_timeout_ns(in ch: Self, move val: T, timeout_ns: i64) needs Alloc fails SendError {
+        if timeout_ns <= 0i64 {
+            Self.try_send(in ch, move val)?
+            return
+        }
+        let now = futex.monotonic_now_ns()
+        if (now < 0i64) or (now > (I64_MAX - timeout_ns)) {
+            Self.send(in ch, move val)?
+            return
+        }
+        let deadline = now + timeout_ns
+        var slot = Option.[T].Some(move val)
+        loop {
+            var status: i32 = 0
+            var snap: u32 = 0u32
+            weak_section(ch.state) {
+            } upgrade |inout st| {
+                if st.closed {
+                    status = 2
+                } else if (Vec.len(st.inbox) + Vec.len(st.outbox)) >= st.capacity {
+                    snap = condvar.Condvar.epoch(in ch.not_full)
+                    status = 1
+                } else {
+                    match move slot {
+                        .Some(item) => {
+                            Vec.push(inout st.inbox, move item)
+                            status = 0
+                        }
+                        .None => {
+                            status = 2
+                        }
+                    }
+                    slot = Option.[T].None
+                }
+            }
+            if status == 0 {
+                condvar.Condvar.notify_one(in ch.not_empty)
+                return
+            }
+            if status == 2 {
+                fail SendError.Closed
+            }
+            if !condvar.Condvar.wait_deadline_ns(in ch.not_full, snap, deadline) {
+                var final_status: i32 = 1
+                weak_section(ch.state) {
+                } upgrade |inout st| {
+                    if st.closed {
+                        final_status = 2
+                    } else if (Vec.len(st.inbox) + Vec.len(st.outbox)) < st.capacity {
+                        match move slot {
+                            .Some(item) => {
+                                Vec.push(inout st.inbox, move item)
+                                final_status = 0
+                            }
+                            .None => {
+                                final_status = 2
+                            }
+                        }
+                        slot = Option.[T].None
+                    }
+                }
+                if final_status == 0 {
+                    condvar.Condvar.notify_one(in ch.not_empty)
+                    return
+                }
+                if final_status == 2 {
+                    fail SendError.Closed
+                }
+                fail SendError.Full
+            }
         }
     }
 
@@ -144,7 +220,10 @@ impl[T: Send] Channel[T] {
             is_closed_now = st.closed
         }
         match move out {
-            .Some(item) => move item,
+            .Some(item) => {
+                condvar.Condvar.notify_one(in ch.not_full)
+                move item
+            }
             .None => {
                 if is_closed_now {
                     fail RecvError.Closed
@@ -154,20 +233,29 @@ impl[T: Send] Channel[T] {
         }
     }
 
-    // Receives the next item from ch, waiting until an item arrives or returning None when closed and drained.
+    // Receives the next item from ch, blocking on a futex until an item arrives or returning None when closed and drained.
     pub fn recv(in ch: Self) -> Option[T] needs Alloc {
-        var spins: u32 = 0u32
         loop {
             var out = Option.[T].None
             var is_closed_now = false
+            var snap: u32 = 0u32
             weak_section(ch.state) {
             } upgrade |inout st| {
                 refill_outbox(inout st)
                 out = Vec.pop(inout st.outbox)
                 is_closed_now = st.closed
+                match out {
+                    .Some(_) => {},
+                    .None => {
+                        if !is_closed_now {
+                            snap = condvar.Condvar.epoch(in ch.not_empty)
+                        }
+                    }
+                }
             }
             match move out {
                 .Some(item) => {
+                    condvar.Condvar.notify_one(in ch.not_full)
                     return Option.[T].Some(move item)
                 }
                 .None => {
@@ -176,16 +264,70 @@ impl[T: Send] Channel[T] {
                     }
                 }
             }
-            backoff_step(inout spins)
+            condvar.Condvar.wait(in ch.not_empty, snap)
         }
     }
 
-    // Closes ch so future sends fail and receivers drain remaining items before seeing None.
+    // Receives one item from ch up to timeout_ns nanoseconds, failing with Empty on timeout or Closed when drained.
+    pub fn recv_timeout_ns(in ch: Self, timeout_ns: i64) -> T needs Alloc fails RecvError {
+        if timeout_ns <= 0i64 {
+            return Self.try_recv(in ch)?
+        }
+        let now = futex.monotonic_now_ns()
+        if (now < 0i64) or (now > (I64_MAX - timeout_ns)) {
+            match Self.recv(in ch) {
+                .Some(item) => {
+                    return move item
+                }
+                .None => {
+                    fail RecvError.Closed
+                }
+            }
+        }
+        let deadline = now + timeout_ns
+        loop {
+            var out = Option.[T].None
+            var is_closed_now = false
+            var snap: u32 = 0u32
+            weak_section(ch.state) {
+            } upgrade |inout st| {
+                refill_outbox(inout st)
+                out = Vec.pop(inout st.outbox)
+                is_closed_now = st.closed
+                match out {
+                    .Some(_) => {},
+                    .None => {
+                        if !is_closed_now {
+                            snap = condvar.Condvar.epoch(in ch.not_empty)
+                        }
+                    }
+                }
+            }
+            match move out {
+                .Some(item) => {
+                    condvar.Condvar.notify_one(in ch.not_full)
+                    return move item
+                }
+                .None => {
+                    if is_closed_now {
+                        fail RecvError.Closed
+                    }
+                }
+            }
+            if !condvar.Condvar.wait_deadline_ns(in ch.not_empty, snap, deadline) {
+                return Self.try_recv(in ch)?
+            }
+        }
+    }
+
+    // Closes ch and wakes all blocked senders and receivers.
     pub fn close(in ch: Self) {
         weak_section(ch.state) {
         } upgrade |inout st| {
             st.closed = true
         }
+        condvar.Condvar.notify_all(in ch.not_full)
+        condvar.Condvar.notify_all(in ch.not_empty)
     }
 
     // Returns true when ch is closed.
@@ -207,10 +349,38 @@ impl[T: Send] Channel[T] {
         }
         res
     }
+
+    // Returns the maximum capacity of ch.
+    pub fn capacity(in ch: Self) -> usize {
+        var res: usize = 0usize
+        weak_section(ch.state) {
+        } upgrade |inout st| {
+            res = st.capacity
+        }
+        res
+    }
+
+    // Returns true when ch contains no queued items.
+    pub fn is_empty(in ch: Self) -> bool {
+        Self.len(in ch) == 0usize
+    }
+
+    // Returns true when ch is at capacity.
+    pub fn is_full(in ch: Self) -> bool {
+        var res = false
+        weak_section(ch.state) {
+        } upgrade |inout st| {
+            res = (Vec.len(st.inbox) + Vec.len(st.outbox)) >= st.capacity
+        }
+        res
+    }
 }
 
 test "bounded channel transfers values and affine strings across scoped tasks" {
     let ch = Channel.[i64].bounded(4usize)
+    assert(Channel.capacity(in ch) == 4usize)
+    assert(Channel.is_empty(in ch))
+    assert(!Channel.is_full(in ch))
     let sum = Atomic.[i64].new(0i64)
 
     scope |s| {
@@ -264,13 +434,17 @@ test "bounded channel transfers values and affine strings across scoped tasks" {
     let _ = (Channel.try_send(in sch, String.from_str("second")) catch |_| {
         assert(false)
     })
-    let full_hit = (Channel.try_send(in sch, String.from_str("third")) catch |e| {
+    assert(Channel.is_full(in sch))
+    var got_full = false
+    let _ = (Channel.try_send(in sch, String.from_str("third")) catch |e| {
         match e {
-            .Full => {},
+            .Full => {
+                got_full = true
+            }
             .Closed => assert(false),
         }
     })
-    let _ = full_hit
+    assert(got_full)
     let a = Channel.try_recv(in sch) catch |_| {
         assert(false)
         String.new()
@@ -282,4 +456,129 @@ test "bounded channel transfers values and affine strings across scoped tasks" {
     assert(String.as_str(a) == "first")
     assert(String.as_str(b) == "second")
     Channel.close(in sch)
+}
+
+test "channel backpressure mpmc handoff timeouts and close wakeup" {
+    let ch = Channel.[i64].bounded(2usize)
+    let total = Atomic.[i64].new(0i64)
+    let done_producers = Atomic.[u32].new(0u32)
+
+    // Timeout on empty recv fails with Empty.
+    var got_empty = false
+    let _ = (Channel.recv_timeout_ns(in ch, 500000i64) catch |e| {
+        match e {
+            .Empty => {
+                got_empty = true
+            }
+            .Closed => assert(false),
+        }
+        0i64
+    })
+    assert(got_empty)
+
+    // Multi-producer, multi-consumer backpressure across capacity-2 channel.
+    scope |sc| {
+        for _ in 0..3 {
+            let _ = Scope.spawn(inout sc, par || {
+                for i in 1i64..21i64 {
+                    let _ = (Channel.send(in ch, i) catch |_| {
+                        assert(false)
+                    })
+                }
+                let prev = Atomic.fetch_add(done_producers, 1u32, .acq_rel)
+                if prev == 2u32 {
+                    Channel.close(in ch)
+                }
+            })
+        }
+        for _ in 0..3 {
+            let _ = Scope.spawn(inout sc, par || {
+                loop {
+                    match Channel.recv(in ch) {
+                        .Some(v) => {
+                            let _ = Atomic.fetch_add(total, v, .acq_rel)
+                        }
+                        .None => {
+                            break
+                        }
+                    }
+                }
+            })
+        }
+    }
+    // 3 producers * sum(1..=20) = 3 * 210 = 630.
+    assert(Atomic.load(total, .seq_cst) == 630i64)
+
+    // Blocked sender on a full channel wakes immediately with SendError.Closed when closed.
+    let full_ch = Channel.[i64].bounded(1usize)
+    let _ = (Channel.try_send(in full_ch, 1i64) catch |_| {
+        assert(false)
+    })
+    var got_full_timeout = false
+    let _ = (Channel.send_timeout_ns(in full_ch, 2i64, 500000i64) catch |e| {
+        match e {
+            .Full => {
+                got_full_timeout = true
+            }
+            .Closed => assert(false),
+        }
+    })
+    assert(got_full_timeout)
+
+    let sender_closed = Atomic.[bool].new(false)
+    let sender_started = Atomic.[bool].new(false)
+    scope |sc| {
+        let _ = Scope.spawn(inout sc, par || {
+            Atomic.store(sender_started, true, .seq_cst)
+            let _ = (Channel.send(in full_ch, 99i64) catch |e| {
+                match e {
+                    .Closed => Atomic.store(sender_closed, true, .seq_cst),
+                    .Full => assert(false),
+                }
+            })
+        })
+        loop {
+            if Atomic.load(sender_started, .seq_cst) {
+                break
+            }
+            futex.yield_now()
+        }
+        Channel.close(in full_ch)
+    }
+    assert(Atomic.load(sender_closed, .seq_cst))
+
+    // Zero capacity clamps to 1, and dropping a non-empty Channel[String] releases elements cleanly.
+    let clamped = Channel.[String].bounded(0usize)
+    assert(Channel.capacity(in clamped) == 1usize)
+    let _ = (Channel.try_send(in clamped, String.from_str("retained-on-drop")) catch |_| {
+        assert(false)
+    })
+    assert(Channel.len(in clamped) == 1usize)
+
+    // send_timeout_ns and recv_timeout_ns succeed when woken before the deadline expires.
+    let timed = Channel.[i64].bounded(1usize)
+    let _ = (Channel.try_send(in timed, 10i64) catch |_| {
+        assert(false)
+    })
+    let send_ok = Atomic.[bool].new(false)
+    let recv_sum = Atomic.[i64].new(0i64)
+    scope |sc| {
+        let _ = Scope.spawn(inout sc, par || {
+            let _ = (Channel.send_timeout_ns(in timed, 20i64, 500000000i64) catch |_| {
+                assert(false)
+            })
+            Atomic.store(send_ok, true, .seq_cst)
+        })
+        let first = Channel.recv_timeout_ns(in timed, 500000000i64) catch |_| {
+            assert(false)
+            0i64
+        }
+        let second = Channel.recv_timeout_ns(in timed, 500000000i64) catch |_| {
+            assert(false)
+            0i64
+        }
+        Atomic.store(recv_sum, first + second, .seq_cst)
+    }
+    assert(Atomic.load(send_ok, .seq_cst))
+    assert(Atomic.load(recv_sum, .seq_cst) == 30i64)
 }

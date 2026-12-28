@@ -1,0 +1,224 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+module std/sync/semaphore
+
+// Targets Linux x86-64 via std/sync/futex.
+
+import std/sync/futex as futex
+
+const U32_MAX: u32 = 0xFFFF_FFFFu32
+const I32_MAX_U32: u32 = 2147483647u32
+const I64_MAX: i64 = 9223372036854775807i64
+const SPIN_LIMIT: u32 = 16u32
+
+// Counting semaphore backed by a futex wait queue.
+pub struct Semaphore {
+    permits: Atomic[u32],
+    waiters: Atomic[u32],
+    wake: futex.Futex,
+}
+
+impl Semaphore {
+    // Creates a Semaphore initialized with permits available permits.
+    pub fn new(permits: u32) -> Self {
+        Self.{
+            permits: Atomic.[u32].new(permits),
+            waiters: Atomic.[u32].new(0u32),
+            wake: futex.Futex.new(0u32),
+        }
+    }
+
+    // Returns the number of currently available permits.
+    pub fn available_permits(in sem: Self) -> u32 {
+        Atomic.load(sem.permits, .acquire)
+    }
+
+    // Attempts to acquire one permit without blocking and returns true on success.
+    pub fn try_acquire(in sem: Self) -> bool {
+        loop {
+            let cur = Atomic.load(sem.permits, .acquire)
+            if cur == 0u32 {
+                return false
+            }
+            if Atomic.compare_exchange(sem.permits, cur, cur - 1u32, .acq_rel, .acquire) {
+                return true
+            }
+        }
+    }
+
+    // Attempts to acquire n permits without blocking and returns true on success.
+    pub fn try_acquire_many(in sem: Self, n: u32) -> bool {
+        if n == 0u32 {
+            return true
+        }
+        loop {
+            let cur = Atomic.load(sem.permits, .acquire)
+            if cur < n {
+                return false
+            }
+            if Atomic.compare_exchange(sem.permits, cur, cur - n, .acq_rel, .acquire) {
+                return true
+            }
+        }
+    }
+
+    // Acquires one permit, blocking on a futex while zero permits are available.
+    pub fn acquire(in sem: Self) {
+        if Self.try_acquire(in sem) {
+            return
+        }
+        for _ in 0u32..SPIN_LIMIT {
+            if Self.try_acquire(in sem) {
+                return
+            }
+            futex.yield_now()
+        }
+        let _ = Atomic.fetch_add(sem.waiters, 1u32, .seq_cst)
+        loop {
+            let snap = futex.Futex.load(in sem.wake)
+            let cur = Atomic.load(sem.permits, .seq_cst)
+            if cur > 0u32 {
+                if Atomic.compare_exchange(sem.permits, cur, cur - 1u32, .seq_cst, .acquire) {
+                    let _ = Atomic.fetch_sub(sem.waiters, 1u32, .acq_rel)
+                    return
+                }
+                continue
+            }
+            let _ = futex.Futex.wait(in sem.wake, snap)
+        }
+    }
+
+    // Attempts to acquire one permit within timeout_ns nanoseconds.
+    // Returns true when acquiring a permit succeeds, and false on timeout.
+    pub fn acquire_timeout_ns(in sem: Self, timeout_ns: i64) -> bool {
+        if Self.try_acquire(in sem) {
+            return true
+        }
+        if timeout_ns <= 0i64 {
+            return false
+        }
+        let now = futex.monotonic_now_ns()
+        if (now < 0i64) or (now > (I64_MAX - timeout_ns)) {
+            Self.acquire(in sem)
+            return true
+        }
+        let deadline = now + timeout_ns
+        let _ = Atomic.fetch_add(sem.waiters, 1u32, .seq_cst)
+        loop {
+            let snap = futex.Futex.load(in sem.wake)
+            let cur = Atomic.load(sem.permits, .seq_cst)
+            if cur > 0u32 {
+                if Atomic.compare_exchange(sem.permits, cur, cur - 1u32, .seq_cst, .acquire) {
+                    let _ = Atomic.fetch_sub(sem.waiters, 1u32, .acq_rel)
+                    return true
+                }
+                continue
+            }
+            let out = futex.Futex.wait_deadline_ns(in sem.wake, snap, deadline)
+            if futex.WaitOutcome.is_timed_out(out) {
+                let got = Self.try_acquire(in sem)
+                let _ = Atomic.fetch_sub(sem.waiters, 1u32, .acq_rel)
+                return got
+            }
+        }
+    }
+
+    // Releases n permits back to sem, trapping on u32 overflow, and wakes waiting threads.
+    pub fn release(in sem: Self, n: u32) {
+        if n == 0u32 {
+            return
+        }
+        loop {
+            let cur = Atomic.load(sem.permits, .acquire)
+            assert(cur <= (U32_MAX - n))
+            if Atomic.compare_exchange(sem.permits, cur, cur + n, .seq_cst, .acquire) {
+                break
+            }
+        }
+        if Atomic.load(sem.waiters, .seq_cst) > 0u32 {
+            if n == 1u32 {
+                let _ = futex.Futex.notify_one(in sem.wake)
+            } else if n >= I32_MAX_U32 {
+                let _ = futex.Futex.notify_all(in sem.wake)
+            } else {
+                let _ = futex.Futex.notify_n(in sem.wake, i32.trunc(n))
+            }
+        }
+    }
+}
+
+test "semaphore bounds concurrency and supports try_acquire and timeout" {
+    let s = Semaphore.new(2u32)
+    assert(Semaphore.available_permits(in s) == 2u32)
+    assert(Semaphore.try_acquire(in s))
+    assert(Semaphore.available_permits(in s) == 1u32)
+    assert(!Semaphore.try_acquire_many(in s, 2u32))
+    assert(Semaphore.try_acquire(in s))
+    assert(Semaphore.available_permits(in s) == 0u32)
+    assert(!Semaphore.try_acquire(in s))
+    assert(!Semaphore.acquire_timeout_ns(in s, 500000i64))
+    Semaphore.release(in s, 2u32)
+    assert(Semaphore.available_permits(in s) == 2u32)
+
+    // Bound max concurrency to K = 2 across N = 6 worker tasks.
+    let sem = Semaphore.new(2u32)
+    let in_flight = Atomic.[u32].new(0u32)
+    let peak = Atomic.[u32].new(0u32)
+    let done = Atomic.[u32].new(0u32)
+
+    scope |sc| {
+        for _ in 0..6 {
+            let _ = Scope.spawn(inout sc, par || {
+                for _ in 0..20 {
+                    Semaphore.acquire(in sem)
+                    let cur = Atomic.fetch_add(in_flight, 1u32, .seq_cst) + 1u32
+                    assert(cur <= 2u32)
+                    loop {
+                        let prev = Atomic.load(peak, .acquire)
+                        if cur <= prev {
+                            break
+                        }
+                        if Atomic.compare_exchange(peak, prev, cur, .acq_rel, .acquire) {
+                            break
+                        }
+                    }
+                    futex.yield_now()
+                    let _ = Atomic.fetch_sub(in_flight, 1u32, .seq_cst)
+                    let _ = Atomic.fetch_add(done, 1u32, .acq_rel)
+                    Semaphore.release(in sem, 1u32)
+                }
+            })
+        }
+    }
+
+    assert(Atomic.load(done, .seq_cst) == 120u32)
+    assert(Atomic.load(in_flight, .seq_cst) == 0u32)
+    assert(Atomic.load(peak, .seq_cst) <= 2u32)
+    assert(Semaphore.available_permits(in sem) == 2u32)
+
+    // Multi-permit release(3) wakes 3 blocked waiters, including acquire_timeout_ns before deadline.
+    let batch = Semaphore.new(0u32)
+    let woke = Atomic.[u32].new(0u32)
+    scope |sc| {
+        for _ in 0..2 {
+            let _ = Scope.spawn(inout sc, par || {
+                Semaphore.acquire(in batch)
+                let _ = Atomic.fetch_add(woke, 1u32, .acq_rel)
+            })
+        }
+        let _ = Scope.spawn(inout sc, par || {
+            assert(Semaphore.acquire_timeout_ns(in batch, 500000000i64))
+            let _ = Atomic.fetch_add(woke, 1u32, .acq_rel)
+        })
+        loop {
+            if Atomic.load(batch.waiters, .seq_cst) == 3u32 {
+                break
+            }
+            futex.yield_now()
+        }
+        Semaphore.release(in batch, 3u32)
+    }
+    assert(Atomic.load(woke, .seq_cst) == 3u32)
+    assert(Semaphore.available_permits(in batch) == 0u32)
+}
