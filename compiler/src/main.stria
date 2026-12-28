@@ -24,9 +24,22 @@ import rvsdg
 import sema
 import source
 import spirv_emit
+import std/sys/slab as slab
 import sys/os as os
 import token
 import types
+
+const FRONTEND_ARENA_RESERVE: usize = 67108864usize
+const FRONTEND_ARENA_KEEP_HOT: usize = 262144usize
+const FRONTEND_ARENA_MAX_FILE_BYTES: usize = 1048576usize
+
+@flat
+struct FileSyntaxStats {
+    clean: bool,
+    tokens: u64,
+    nodes: u64,
+    decls: u64,
+}
 
 fn print_usage() {
     let _ = os.write_stderr("Usage:\n")
@@ -55,30 +68,12 @@ fn print_usage() {
     let _ = os.write_stderr("  stria mcp\n")
 }
 
-fn load_source_file(inout sm: source.SourceMap, path: Str, inout diags: diag.DiagBag) -> u32 needs Alloc {
-    let maybe_bytes = os.read_file(path)
-    match move maybe_bytes {
-        .Some(bytes) => source.add_file(inout sm, path, move bytes),
-        .None => {
-            let msg = String.fmt("cannot read file '{}'", path)
-            diag.error(inout diags, "E_IO_READ", source.span_invalid(), String.as_str(msg))
-            source.INVALID_FILE
-        }
-    }
+fn emit_read_error(path: Str, inout diags: diag.DiagBag) needs Alloc {
+    let msg = String.fmt("cannot read file '{}'", path)
+    diag.error(inout diags, "E_IO_READ", source.span_invalid(), String.as_str(msg))
 }
 
-fn run_lex(path: Str, json_mode: bool) -> i32 needs Alloc {
-    var sm = source.new()
-    var strings = intern.new()
-    var diags = diag.new()
-    var tok_count: u64 = 0u64
-
-    let fid = load_source_file(inout sm, path, inout diags)
-    if fid != source.INVALID_FILE {
-        let toks = lexer.lex_file(fid, sm, inout strings, inout diags)
-        tok_count = u64.from(token.count(toks))
-    }
-
+fn finish_lex(path: Str, in sm: source.SourceMap, in diags: diag.DiagBag, tok_count: u64, json_mode: bool) -> i32 needs Alloc {
     let ok = !diag.has_errors(diags)
     var write_ok = true
     if json_mode {
@@ -106,25 +101,67 @@ fn run_lex(path: Str, json_mode: bool) -> i32 needs Alloc {
     if ok and write_ok { 0 } else { 1 }
 }
 
-fn run_parse(path: Str, json_mode: bool) -> i32 needs Alloc {
+fn run_lex_bytes(path: Str, content: Str, json_mode: bool) -> i32 needs Alloc {
     var sm = source.new()
     var strings = intern.new()
     var diags = diag.new()
-    var pool = ast.new()
-    var tok_count: u64 = 0u64
-    var decl_count: u64 = 0u64
+    let fid = source.add_file_str(inout sm, path, content)
+    let toks = lexer.lex_file(fid, sm, inout strings, inout diags)
+    let tok_count = u64.from(token.count(toks))
+    finish_lex(path, sm, diags, tok_count, json_mode)
+}
 
-    let fid = load_source_file(inout sm, path, inout diags)
-    if fid != source.INVALID_FILE {
-        let toks = lexer.lex_file(fid, sm, inout strings, inout diags)
-        tok_count = u64.from(token.count(toks))
-        let root = parser.parse_file(toks, sm, inout strings, inout pool, inout diags)
-        if root != ast.INVALID_NODE {
-            decl_count = u64.from(pool.b[usize.from(root)])
+fn run_lex_owned(path: Str, move content: Vec[u8], json_mode: bool) -> i32 needs Alloc {
+    var sm = source.new()
+    var strings = intern.new()
+    var diags = diag.new()
+    let fid = source.add_file(inout sm, path, move content)
+    let toks = lexer.lex_file(fid, sm, inout strings, inout diags)
+    let tok_count = u64.from(token.count(toks))
+    finish_lex(path, sm, diags, tok_count, json_mode)
+}
+
+fn run_lex(path: Str, json_mode: bool) -> i32 needs Alloc {
+    let maybe_bytes = os.read_file(path)
+    var bytes = Vec.[u8].new()
+    match move maybe_bytes {
+        .Some(b) => { bytes = move b }
+        .None => {
+            let sm = source.new()
+            var diags = diag.new()
+            emit_read_error(path, inout diags)
+            return finish_lex(path, sm, diags, 0u64, json_mode)
         }
     }
+    if Vec.len(bytes) <= FRONTEND_ARENA_MAX_FILE_BYTES {
+        var arena_ok = true
+        var arena = slab.PageArena.new(FRONTEND_ARENA_RESERVE) catch |_| {
+            arena_ok = false
+            slab.PageArena.empty()
+        }
+        if arena_ok {
+            let content = Vec.as_slice(bytes)
+            let rc: i32 = {
+                with Alloc = arena {
+                    run_lex_bytes(path, content, json_mode)
+                }
+            }
+            let _ = slab.PageArena.destroy(inout arena)
+            return rc
+        }
+    }
+    run_lex_owned(path, move bytes, json_mode)
+}
 
-    let node_count = u64.from(ast.node_count(pool))
+fn finish_parse(
+    path: Str,
+    in sm: source.SourceMap,
+    in diags: diag.DiagBag,
+    tok_count: u64,
+    node_count: u64,
+    decl_count: u64,
+    json_mode: bool,
+) -> i32 needs Alloc {
     let ok = !diag.has_errors(diags)
     var write_ok = true
     if json_mode {
@@ -156,6 +193,96 @@ fn run_parse(path: Str, json_mode: bool) -> i32 needs Alloc {
     if ok and write_ok { 0 } else { 1 }
 }
 
+fn run_parse_bytes(path: Str, content: Str, json_mode: bool) -> i32 needs Alloc {
+    var sm = source.new()
+    var strings = intern.new()
+    var diags = diag.new()
+    var pool = ast.new()
+    var decl_count: u64 = 0u64
+
+    let fid = source.add_file_str(inout sm, path, content)
+    let toks = lexer.lex_file(fid, sm, inout strings, inout diags)
+    let tok_count = u64.from(token.count(toks))
+    let root = parser.parse_file(toks, sm, inout strings, inout pool, inout diags)
+    if root != ast.INVALID_NODE {
+        decl_count = u64.from(pool.b[usize.from(root)])
+    }
+    let node_count = u64.from(ast.node_count(pool))
+    finish_parse(path, sm, diags, tok_count, node_count, decl_count, json_mode)
+}
+
+fn run_parse_owned(path: Str, move content: Vec[u8], json_mode: bool) -> i32 needs Alloc {
+    var sm = source.new()
+    var strings = intern.new()
+    var diags = diag.new()
+    var pool = ast.new()
+    var decl_count: u64 = 0u64
+
+    let fid = source.add_file(inout sm, path, move content)
+    let toks = lexer.lex_file(fid, sm, inout strings, inout diags)
+    let tok_count = u64.from(token.count(toks))
+    let root = parser.parse_file(toks, sm, inout strings, inout pool, inout diags)
+    if root != ast.INVALID_NODE {
+        decl_count = u64.from(pool.b[usize.from(root)])
+    }
+    let node_count = u64.from(ast.node_count(pool))
+    finish_parse(path, sm, diags, tok_count, node_count, decl_count, json_mode)
+}
+
+fn run_parse(path: Str, json_mode: bool) -> i32 needs Alloc {
+    let maybe_bytes = os.read_file(path)
+    var bytes = Vec.[u8].new()
+    match move maybe_bytes {
+        .Some(b) => { bytes = move b }
+        .None => {
+            let sm = source.new()
+            var diags = diag.new()
+            emit_read_error(path, inout diags)
+            return finish_parse(path, sm, diags, 0u64, 0u64, 0u64, json_mode)
+        }
+    }
+    if Vec.len(bytes) <= FRONTEND_ARENA_MAX_FILE_BYTES {
+        var arena_ok = true
+        var arena = slab.PageArena.new(FRONTEND_ARENA_RESERVE) catch |_| {
+            arena_ok = false
+            slab.PageArena.empty()
+        }
+        if arena_ok {
+            let content = Vec.as_slice(bytes)
+            let rc: i32 = {
+                with Alloc = arena {
+                    run_parse_bytes(path, content, json_mode)
+                }
+            }
+            let _ = slab.PageArena.destroy(inout arena)
+            return rc
+        }
+    }
+    run_parse_owned(path, move bytes, json_mode)
+}
+
+fn check_syntax_bytes(path: Str, content: Str) -> FileSyntaxStats needs Alloc {
+    var sm = source.new()
+    var strings = intern.new()
+    var diags = diag.new()
+    var pool = ast.new()
+    var decl_count: u64 = 0u64
+
+    let fid = source.add_file_str(inout sm, path, content)
+    let toks = lexer.lex_file(fid, sm, inout strings, inout diags)
+    let tok_count = u64.from(token.count(toks))
+    let root = parser.parse_file(toks, sm, inout strings, inout pool, inout diags)
+    if root != ast.INVALID_NODE {
+        decl_count = u64.from(pool.b[usize.from(root)])
+    }
+    FileSyntaxStats.{
+        clean: Vec.len(diags.items) == 0usize,
+        tokens: tok_count,
+        nodes: u64.from(ast.node_count(pool)),
+        decls: decl_count,
+    }
+}
+
 fn run_check_syntax(args: view [Str], path_indices: view [usize], json_mode: bool) -> i32 needs Alloc {
     var sm = source.new()
     var strings = intern.new()
@@ -163,24 +290,62 @@ fn run_check_syntax(args: view [Str], path_indices: view [usize], json_mode: boo
     var pool = ast.new()
     var total_files: u64 = 0u64
     var total_tokens: u64 = 0u64
+    var total_nodes: u64 = 0u64
     var total_decls: u64 = 0u64
 
     let n = Slice.len(path_indices)
-    for i in 0usize..n {
-        let p = args[path_indices[i]]
-        total_files = total_files + 1u64
-        let fid = load_source_file(inout sm, p, inout diags)
-        if fid != source.INVALID_FILE {
-            let toks = lexer.lex_file(fid, sm, inout strings, inout diags)
-            total_tokens = total_tokens + u64.from(token.count(toks))
-            let root = parser.parse_file(toks, sm, inout strings, inout pool, inout diags)
-            if root != ast.INVALID_NODE {
-                total_decls = total_decls + u64.from(pool.b[usize.from(root)])
-            }
+    var arena_ok = false
+    var arena = slab.PageArena.empty()
+    if n > 0usize {
+        arena_ok = true
+        arena = slab.PageArena.new(FRONTEND_ARENA_RESERVE) catch |_| {
+            arena_ok = false
+            slab.PageArena.empty()
         }
     }
 
-    let total_nodes = u64.from(ast.node_count(pool))
+    for i in 0usize..n {
+        let p = args[path_indices[i]]
+        total_files = total_files + 1u64
+        let maybe_bytes = os.read_file(p)
+        var bytes = Vec.[u8].new()
+        match move maybe_bytes {
+            .Some(b) => { bytes = move b }
+            .None => {
+                emit_read_error(p, inout diags)
+                continue
+            }
+        }
+        if arena_ok and (Vec.len(bytes) <= FRONTEND_ARENA_MAX_FILE_BYTES) {
+            let content = Vec.as_slice(bytes)
+            let st: FileSyntaxStats = {
+                with Alloc = arena {
+                    check_syntax_bytes(p, content)
+                }
+            }
+            let _ = slab.PageArena.reset_and_trim(inout arena, FRONTEND_ARENA_KEEP_HOT)
+            if st.clean {
+                total_tokens = total_tokens + st.tokens
+                total_nodes = total_nodes + st.nodes
+                total_decls = total_decls + st.decls
+                continue
+            }
+        }
+        let prev_nodes = u64.from(ast.node_count(pool))
+        let fid = source.add_file(inout sm, p, move bytes)
+        let toks = lexer.lex_file(fid, sm, inout strings, inout diags)
+        total_tokens = total_tokens + u64.from(token.count(toks))
+        let root = parser.parse_file(toks, sm, inout strings, inout pool, inout diags)
+        if root != ast.INVALID_NODE {
+            total_decls = total_decls + u64.from(pool.b[usize.from(root)])
+        }
+        total_nodes = total_nodes + (u64.from(ast.node_count(pool)) - prev_nodes)
+    }
+
+    if arena_ok {
+        let _ = slab.PageArena.destroy(inout arena)
+    }
+
     let ok = !diag.has_errors(diags)
     var write_ok = true
     if json_mode {

@@ -8,8 +8,13 @@ import intern
 import lexer
 import manifest
 import source
+import std/sys/slab as slab
 import sys/os as os
 import token
+
+const FMT_ARENA_RESERVE: usize = 67108864usize
+const FMT_ARENA_KEEP_HOT: usize = 262144usize
+const FMT_ARENA_MAX_FILE_BYTES: usize = 1048576usize
 
 @flat
 struct LineRange {
@@ -498,6 +503,29 @@ pub fn collect_stria_files(in inputs: Vec[String]) -> CollectFilesResult needs A
     }
 }
 
+// Formats or checks one already-loaded file and returns 0 when clean, 1 when check mode detects changes, or 2 on error.
+fn format_one_bytes(file: Str, original: Str, check_only: bool) -> i32 needs Alloc {
+    let res = format_stria_source(original)
+    if !res.ok {
+        let msg = String.fmt("stria fmt: failed to format '{}':\n{}", file, String.as_str(res.error))
+        let _ = os.write_stderr(String.as_str(msg))
+        return 2
+    }
+    if String.as_str(res.formatted) != original {
+        if check_only {
+            let line = String.fmt("{}\n", file)
+            let _ = os.write_stdout(String.as_str(line))
+            return 1
+        }
+        if !os.write_file_atomic(file, String.as_str(res.formatted)) {
+            let msg = String.fmt("stria fmt: failed to write '{}'\n", file)
+            let _ = os.write_stderr(String.as_str(msg))
+            return 2
+        }
+    }
+    0
+}
+
 pub fn run_fmt(args: view [Str]) -> i32 needs Alloc {
     let argc = Slice.len(args)
     var check_only = false
@@ -526,39 +554,56 @@ pub fn run_fmt(args: view [Str]) -> i32 needs Alloc {
         return 1
     }
 
-    var needs_formatting = false
     let fcount = Vec.len(collected.files)
+    if fcount == 0usize {
+        return 0
+    }
+
+    var arena_ok = true
+    var arena = slab.PageArena.new(FMT_ARENA_RESERVE) catch |_| {
+        arena_ok = false
+        slab.PageArena.empty()
+    }
+    var needs_formatting = false
     for fi in 0usize..fcount {
         let file = String.as_str(collected.files[fi])
-        let maybe_orig = os.read_file_string(file)
-        var original = String.new()
-        match move maybe_orig {
-            .Some(s) => { original = move s }
+        let maybe_bytes = os.read_file(file)
+        var orig_bytes = Vec.[u8].new()
+        match move maybe_bytes {
+            .Some(b) => { orig_bytes = move b }
             .None => {
                 let msg = String.fmt("stria fmt: failed to open '{}'\n", file)
                 let _ = os.write_stderr(String.as_str(msg))
+                if arena_ok {
+                    let _ = slab.PageArena.destroy(inout arena)
+                }
                 return 1
             }
         }
-        let res = format_stria_source(String.as_str(original))
-        if !res.ok {
-            let msg = String.fmt("stria fmt: failed to format '{}':\n{}", file, String.as_str(res.error))
-            let _ = os.write_stderr(String.as_str(msg))
-            return 1
-        }
-        if String.as_str(res.formatted) != String.as_str(original) {
-            if check_only {
-                let line = String.fmt("{}\n", file)
-                let _ = os.write_stdout(String.as_str(line))
-                needs_formatting = true
-            } else {
-                if !os.write_file_atomic(file, String.as_str(res.formatted)) {
-                    let msg = String.fmt("stria fmt: failed to write '{}'\n", file)
-                    let _ = os.write_stderr(String.as_str(msg))
-                    return 1
+        let orig_slice = Vec.as_slice(orig_bytes)
+        let rc = if arena_ok and (Slice.len(orig_slice) <= FMT_ARENA_MAX_FILE_BYTES) {
+            let file_rc: i32 = {
+                with Alloc = arena {
+                    format_one_bytes(file, orig_slice, check_only)
                 }
             }
+            let _ = slab.PageArena.reset_and_trim(inout arena, FMT_ARENA_KEEP_HOT)
+            file_rc
+        } else {
+            format_one_bytes(file, orig_slice, check_only)
         }
+        if rc == 2 {
+            if arena_ok {
+                let _ = slab.PageArena.destroy(inout arena)
+            }
+            return 1
+        }
+        if rc == 1 {
+            needs_formatting = true
+        }
+    }
+    if arena_ok {
+        let _ = slab.PageArena.destroy(inout arena)
     }
     if check_only and needs_formatting { 1 } else { 0 }
 }

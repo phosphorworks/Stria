@@ -6,6 +6,7 @@
 
 #include <gtest/gtest.h>
 
+#include <cstdint>
 #include <cstdlib>
 #include <filesystem>
 #include <string>
@@ -55,13 +56,15 @@ std::string moduleFilterForRelPath(std::string_view relPath)
     return "std/" + std::string(relPath) + "::";
 }
 
-void compileAndRunStrictC11(const std::filesystem::path& cPath, const std::filesystem::path& workDir,
-                            std::string_view expectedStdout, const std::string& binPrefix)
+void compileAndRunStrictC11WithOomModes(const std::filesystem::path& cPath, const std::filesystem::path& workDir,
+                                        std::string_view expectedStdout, const std::vector<std::string>& oomModes,
+                                        const std::string& binPrefix)
 {
     const auto compilers = StriaTest::detectCCompilers();
     ASSERT_FALSE(compilers.empty()) << "no C compiler found in PATH";
 
     for (size_t i = 0; i < compilers.size(); ++i) {
+        SCOPED_TRACE(compilers[i]);
         const auto outBin = workDir / (binPrefix + "_" + std::to_string(i));
         std::vector<std::string> ccArgs = {
             compilers[i], "-std=c11", "-Wall", "-Wextra", "-Wpedantic", "-Werror", "-O1", "-pthread",
@@ -81,7 +84,30 @@ void compileAndRunStrictC11(const std::filesystem::path& cPath, const std::files
         EXPECT_EQ(ccRun.exitCode, 0) << compilers[i] << ":\n" << ccRun.stderrText;
         EXPECT_TRUE(ccRun.stderrText.empty()) << compilers[i] << ":\n" << ccRun.stderrText;
         EXPECT_EQ(ccRun.stdoutText, expectedStdout) << compilers[i];
+
+        for (const auto& mode : oomModes) {
+            SCOPED_TRACE(mode);
+            const ProcResult oomRun = runCommand({outBin.string(), mode});
+            EXPECT_NE(oomRun.exitCode, 0) << compilers[i] << " mode=" << mode << " must trap on OOM";
+            EXPECT_TRUE(oomRun.stdoutText.empty()) << compilers[i] << " mode=" << mode << " stdout:\n"
+                                                   << oomRun.stdoutText;
+            EXPECT_NE(oomRun.stderrText.find("stria trap: out of memory"), std::string::npos)
+                << compilers[i] << " mode=" << mode << " stderr:\n"
+                << oomRun.stderrText;
+            EXPECT_EQ(oomRun.stderrText.find("AddressSanitizer"), std::string::npos)
+                << compilers[i] << " mode=" << mode << " stderr:\n"
+                << oomRun.stderrText;
+            EXPECT_EQ(oomRun.stderrText.find("runtime error:"), std::string::npos)
+                << compilers[i] << " mode=" << mode << " stderr:\n"
+                << oomRun.stderrText;
+        }
     }
+}
+
+void compileAndRunStrictC11(const std::filesystem::path& cPath, const std::filesystem::path& workDir,
+                            std::string_view expectedStdout, const std::string& binPrefix)
+{
+    compileAndRunStrictC11WithOomModes(cPath, workDir, expectedStdout, {}, binPrefix);
 }
 
 TEST(StdSysFoundationsTest, NewStdSysModulesPassStriaTest)
@@ -1997,5 +2023,707 @@ fn main() needs Alloc {
     EXPECT_TRUE(extraEmit.stderrText.empty()) << extraEmit.stderrText;
     compileAndRunStrictC11(extraCPath, extraGuard.path(), "c11-extra-scoped-alloc-ok\n", "extra_scoped_cc");
 }
+
+const char* stdModulesScopedAllocProgramSource()
+{
+    return R"STRIA(
+module main
+
+import std/compress/deflate as deflate
+import std/compress/gzip as gzip
+import std/http as http
+import std/io as io
+import std/json/doc as jdoc
+import std/json/format as jfmt
+import std/json/parse as jparse
+import std/mem as mem
+import std/regex as regex
+import std/toml as toml
+
+fn assert_clean_ta(in ta: mem.TestingAllocator) {
+    let st = mem.TestingAllocator.stats(in ta)
+    assert(st.alloc_count > 0usize)
+    assert(st.free_count == st.alloc_count)
+    assert(st.live_allocs == 0usize)
+    assert(st.live_bytes == 0usize)
+    assert(mem.TestingAllocator.double_free_count(in ta) == 0usize)
+    assert(mem.TestingAllocator.invalid_free_count(in ta) == 0usize)
+    let _ = (mem.TestingAllocator.check_leaks(in ta) catch |_| {
+        assert(false)
+    })
+}
+
+fn json_valid_roundtrip() -> bool needs Alloc {
+    let src = "{\"name\":\"stria\",\"version\":3,\"active\":true,\"empty\":null,\"tags\":[\"fast\",\"safe\"],\"nested\":{\"count\":42}}"
+    let doc = jparse.parse(src) catch |_| {
+        return false
+    }
+    let root = jdoc.JsonDoc.root(in doc)
+    match jdoc.JsonDoc.object_get(in doc, root, "version") {
+        .Some(vid) => {
+            match jdoc.JsonDoc.as_i64(in doc, vid) {
+                .Some(v) => {
+                    if v != 3i64 {
+                        return false
+                    }
+                }
+                .None => {
+                    return false
+                }
+            }
+        }
+        .None => {
+            return false
+        }
+    }
+    let compact = jfmt.to_string(in doc)
+    let pretty = jfmt.to_pretty_string(in doc, 2usize)
+    if (String.len(compact) == 0usize) or (String.len(pretty) <= String.len(compact)) {
+        return false
+    }
+    let doc2 = jparse.parse(String.as_str(pretty)) catch |_| {
+        return false
+    }
+    jdoc.JsonDoc.root(in doc2) != jdoc.JSON_NONE
+}
+
+fn json_malformed_fails() -> bool needs Alloc {
+    let bad = "{\"name\":\"stria\",\"items\":[1,2,{\"broken\":\"unterminated"
+    let _ = jparse.parse(bad) catch |_| {
+        return true
+    }
+    false
+}
+
+fn toml_valid_roundtrip() -> bool needs Alloc {
+    let src = "title = \"Stria\"\n[package]\nname = \"demo\"\nversion = 3\nenabled = true\ntags = [\"a\", \"b\", \"c\"]\n[[targets]]\nname = \"native\"\n[[targets]]\nname = \"c11\"\n"
+    let doc = toml.TomlDoc.parse(src) catch |_| {
+        return false
+    }
+    match toml.TomlDoc.get_path(in doc, "package.version") {
+        .Some(vid) => {
+            match toml.TomlDoc.as_i64(in doc, vid) {
+                .Some(v) => {
+                    if v != 3i64 {
+                        return false
+                    }
+                }
+                .None => {
+                    return false
+                }
+            }
+        }
+        .None => {
+            return false
+        }
+    }
+    match toml.TomlDoc.get_path(in doc, "package.name") {
+        .Some(nid) => {
+            match toml.TomlDoc.as_str(in doc, nid) {
+                .Some(s) => {
+                    if s != "demo" {
+                        return false
+                    }
+                }
+                .None => {
+                    return false
+                }
+            }
+        }
+        .None => {
+            return false
+        }
+    }
+    let formatted = toml.TomlDoc.format(in doc)
+    String.len(formatted) > 0usize
+}
+
+fn toml_malformed_fails() -> bool needs Alloc {
+    let dup = "[package]\nname = \"a\"\nname = \"b\"\n"
+    let dup_ok = {
+        var saw_dup = false
+        let _ = (toml.TomlDoc.parse(dup) catch |e| {
+            saw_dup = e == toml.TomlError.DuplicateKey
+            toml.TomlDoc.parse("ok = 1\n") catch |_| {
+                return false
+            }
+        })
+        saw_dup
+    }
+    if !dup_ok {
+        return false
+    }
+    let redef = "[pkg]\na = 1\n[pkg]\nb = 2\n"
+    let _ = toml.TomlDoc.parse(redef) catch |e| {
+        return e == toml.TomlError.TableRedefinition
+    }
+    false
+}
+
+fn http_valid_parse_and_route() -> bool needs Alloc {
+    let raw_post = "POST /items/42/details?fmt=json HTTP/1.1\r\nHost: example.com\r\nContent-Length: 11\r\nX-Trace: abc\r\n\r\nhello-world"
+    let req = http.Request.parse(raw_post) catch |_| {
+        return false
+    }
+    if (String.as_str(req.method) != "POST") or (Vec.as_slice(req.body) != "hello-world") {
+        return false
+    }
+    var router = http.Router.new()
+    http.Router.add_literal(inout router, "GET", "/health", 1u32)
+    let _ = (http.Router.add_regex(inout router, "POST", "/items/([0-9]+)/([a-z]+)", 2u32) catch |_| {
+        return false
+    })
+    match http.Router.match_request(in router, in req) {
+        .Some(m) => {
+            if http.RouteMatch.route_id(in m) != 2u32 {
+                return false
+            }
+            match http.RouteMatch.param(in m, 1usize, String.as_str(req.target)) {
+                .Some(id_s) => {
+                    if id_s != "42" {
+                        return false
+                    }
+                }
+                .None => {
+                    return false
+                }
+            }
+            match http.RouteMatch.param(in m, 2usize, String.as_str(req.target)) {
+                .Some(sec_s) => {
+                    if sec_s != "details" {
+                        return false
+                    }
+                }
+                .None => {
+                    return false
+                }
+            }
+        }
+        .None => {
+            return false
+        }
+    }
+    let raw_get = "GET /health HTTP/1.1\r\nHost: example.com\r\n\r\n"
+    let req2 = http.Request.parse(raw_get) catch |_| {
+        return false
+    }
+    match http.Router.match_request(in router, in req2) {
+        .Some(m2) => http.RouteMatch.route_id(in m2) == 1u32,
+        .None => false,
+    }
+}
+
+fn http_malformed_fails() -> bool needs Alloc {
+    let bad_req = "GET /bad HTTP/1.1\r\nHost: ok\r\nBrokenHeaderWithoutColon\r\n\r\n"
+    var saw_http_err = false
+    let _ = (http.Request.parse(bad_req) catch |_| {
+        saw_http_err = true
+        http.Request.parse("GET / HTTP/1.1\r\nHost: ok\r\n\r\n") catch |_| {
+            return false
+        }
+    })
+    if !saw_http_err {
+        return false
+    }
+    var router = http.Router.new()
+    let _ = (http.Router.add_regex(inout router, "GET", "/bad/(unclosed", 9u32) catch |_| {
+        return true
+    })
+    false
+}
+
+fn compress_valid_roundtrip() -> bool needs Alloc {
+    let payload = "stria-compress-payload-0123456789-stria-compress-payload-0123456789-stria-compress-payload-0123456789"
+    let raw_comp = deflate.deflate(payload)
+    let raw_back = deflate.inflate(Vec.as_slice(raw_comp)) catch |_| {
+        return false
+    }
+    if Vec.as_slice(raw_back) != payload {
+        return false
+    }
+    let z_comp = deflate.zlib_compress(payload)
+    let z_back = deflate.zlib_decompress(Vec.as_slice(z_comp)) catch |_| {
+        return false
+    }
+    if Vec.as_slice(z_back) != payload {
+        return false
+    }
+    let gz_comp = gzip.compress(payload)
+    let gz_back = gzip.decompress(Vec.as_slice(gz_comp)) catch |_| {
+        return false
+    }
+    Vec.as_slice(gz_back) == payload
+}
+
+fn compress_malformed_fails() -> bool needs Alloc {
+    let payload = "stria-compress-payload-0123456789-stria-compress-payload-0123456789"
+    let raw_comp = deflate.deflate(payload)
+    let trunc_len = if Vec.len(raw_comp) > 3usize { 3usize } else { 1usize }
+    var saw_deflate_err = false
+    let _ = (deflate.inflate(Slice.sub(Vec.as_slice(raw_comp), 0usize, trunc_len)) catch |_| {
+        saw_deflate_err = true
+        Vec.[u8].new()
+    })
+    if !saw_deflate_err {
+        return false
+    }
+    let gz_comp = gzip.compress(payload)
+    let gz_trunc = if Vec.len(gz_comp) > 12usize { 12usize } else { 4usize }
+    let _ = (gzip.decompress(Slice.sub(Vec.as_slice(gz_comp), 0usize, gz_trunc)) catch |_| {
+        return true
+    })
+    false
+}
+
+fn regex_valid_match() -> bool needs Alloc {
+    let re = regex.Regex.compile("([a-z]+)=([0-9]+)") catch |_| {
+        return false
+    }
+    let text = "id=42, port=8080, retries=3"
+    match regex.Regex.captures(in re, text) {
+        .Some(caps) => {
+            match regex.Captures.get_str(in caps, 1usize, text) {
+                .Some(k) => {
+                    if k != "id" {
+                        return false
+                    }
+                }
+                .None => {
+                    return false
+                }
+            }
+            match regex.Captures.get_str(in caps, 2usize, text) {
+                .Some(v) => {
+                    if v != "42" {
+                        return false
+                    }
+                }
+                .None => {
+                    return false
+                }
+            }
+        }
+        .None => {
+            return false
+        }
+    }
+    let all = regex.Regex.find_all(in re, text)
+    if Vec.len(all) != 3usize {
+        return false
+    }
+    regex.Match.as_str(all[1usize], text) == "port=8080"
+}
+
+fn regex_malformed_fails() -> bool needs Alloc {
+    var saw_unclosed = false
+    let _ = (regex.Regex.compile("([a-z]+([0-9]+") catch |e| {
+        saw_unclosed = e == regex.RegexError.UnclosedGroup
+        regex.Regex.compile("ok") catch |_| {
+            return false
+        }
+    })
+    if !saw_unclosed {
+        return false
+    }
+    let _ = regex.Regex.compile("[z-a]+") catch |e| {
+        return e == regex.RegexError.InvalidRange
+    }
+    false
+}
+
+fn verify_all_modules() needs Alloc {
+    var ta = mem.TestingAllocator.with_capacity(524288usize, 1024usize)
+
+    // 1. std/json (valid + malformed + FixedBufferAllocator)
+    let j_ok: bool = {
+        with Alloc = ta {
+            json_valid_roundtrip()
+        }
+    }
+    assert(j_ok)
+    assert_clean_ta(in ta)
+
+    mem.TestingAllocator.reset(inout ta)
+    let j_bad: bool = {
+        with Alloc = ta {
+            json_malformed_fails()
+        }
+    }
+    assert(j_bad)
+    assert_clean_ta(in ta)
+
+    var fba = mem.FixedBufferAllocator.new(131072usize)
+    let j_fba: bool = {
+        with Alloc = fba {
+            json_valid_roundtrip()
+        }
+    }
+    assert(j_fba)
+    let fba_st = mem.FixedBufferAllocator.stats(in fba)
+    assert(fba_st.alloc_count > 0usize)
+    assert(fba_st.live_allocs == 0usize)
+    assert(fba_st.live_bytes == 0usize)
+
+    // 2. std/toml (valid + malformed)
+    mem.TestingAllocator.reset(inout ta)
+    let t_ok: bool = {
+        with Alloc = ta {
+            toml_valid_roundtrip()
+        }
+    }
+    assert(t_ok)
+    assert_clean_ta(in ta)
+
+    mem.TestingAllocator.reset(inout ta)
+    let t_bad: bool = {
+        with Alloc = ta {
+            toml_malformed_fails()
+        }
+    }
+    assert(t_bad)
+    assert_clean_ta(in ta)
+
+    // 3. std/http (valid Request.parse + Router + malformed)
+    mem.TestingAllocator.reset(inout ta)
+    let h_ok: bool = {
+        with Alloc = ta {
+            http_valid_parse_and_route()
+        }
+    }
+    assert(h_ok)
+    assert_clean_ta(in ta)
+
+    mem.TestingAllocator.reset(inout ta)
+    let h_bad: bool = {
+        with Alloc = ta {
+            http_malformed_fails()
+        }
+    }
+    assert(h_bad)
+    assert_clean_ta(in ta)
+
+    // 4. std/compress/deflate & std/compress/gzip (valid + malformed)
+    mem.TestingAllocator.reset(inout ta)
+    let c_ok: bool = {
+        with Alloc = ta {
+            compress_valid_roundtrip()
+        }
+    }
+    assert(c_ok)
+    assert_clean_ta(in ta)
+
+    mem.TestingAllocator.reset(inout ta)
+    let c_bad: bool = {
+        with Alloc = ta {
+            compress_malformed_fails()
+        }
+    }
+    assert(c_bad)
+    assert_clean_ta(in ta)
+
+    // 5. std/regex (valid compile + captures + find_all + malformed)
+    mem.TestingAllocator.reset(inout ta)
+    let r_ok: bool = {
+        with Alloc = ta {
+            regex_valid_match()
+        }
+    }
+    assert(r_ok)
+    assert_clean_ta(in ta)
+
+    mem.TestingAllocator.reset(inout ta)
+    let r_bad: bool = {
+        with Alloc = ta {
+            regex_malformed_fails()
+        }
+    }
+    assert(r_bad)
+    assert_clean_ta(in ta)
+}
+
+fn main(args: view [Str]) -> i32 needs Alloc {
+    if Slice.len(args) >= 2usize {
+        let mode = args[1usize]
+        var ta = mem.TestingAllocator.with_capacity(524288usize, 1024usize)
+        if mode == "oom-json" {
+            mem.TestingAllocator.fail_after(inout ta, 2usize)
+            let _: bool = {
+                with Alloc = ta {
+                    json_valid_roundtrip()
+                }
+            }
+            assert(false)
+            return 1
+        }
+        if mode == "oom-toml" {
+            mem.TestingAllocator.fail_after(inout ta, 2usize)
+            let _: bool = {
+                with Alloc = ta {
+                    toml_valid_roundtrip()
+                }
+            }
+            assert(false)
+            return 1
+        }
+        if mode == "oom-http" {
+            mem.TestingAllocator.fail_after(inout ta, 2usize)
+            let _: bool = {
+                with Alloc = ta {
+                    http_valid_parse_and_route()
+                }
+            }
+            assert(false)
+            return 1
+        }
+        if mode == "oom-deflate" {
+            mem.TestingAllocator.fail_after(inout ta, 1usize)
+            let _: bool = {
+                with Alloc = ta {
+                    let _ = deflate.deflate("stria-oom-deflate-payload-stria-oom-deflate-payload")
+                    true
+                }
+            }
+            assert(false)
+            return 1
+        }
+        if mode == "oom-gzip" {
+            // Allow deflate.deflate's 3 internal allocations so gzip.compress's own buffer triggers OOM.
+            mem.TestingAllocator.fail_after(inout ta, 3usize)
+            let _: bool = {
+                with Alloc = ta {
+                    let _ = gzip.compress("stria-oom-gzip-payload-stria-oom-gzip-payload")
+                    true
+                }
+            }
+            assert(false)
+            return 1
+        }
+        if mode == "oom-gzip-decompress" {
+            let compressed = gzip.compress("stria-oom-gzip-decompress-payload-stria-oom-gzip-decompress-payload")
+            let comp_slice = Vec.as_slice(compressed)
+            mem.TestingAllocator.fail_after(inout ta, 1usize)
+            let _: bool = {
+                with Alloc = ta {
+                    let _ = (gzip.decompress(comp_slice) catch |_| {
+                        Vec.[u8].new()
+                    })
+                    true
+                }
+            }
+            assert(false)
+            return 1
+        }
+        if mode == "oom-regex" {
+            mem.TestingAllocator.fail_after(inout ta, 2usize)
+            let _: bool = {
+                with Alloc = ta {
+                    regex_valid_match()
+                }
+            }
+            assert(false)
+            return 1
+        }
+        assert(false)
+        return 1
+    }
+
+    verify_all_modules()
+    io.println("std-modules-scoped-alloc-ok")
+    0
+}
+)STRIA";
+}
+
+TEST(StdSysFoundationsTest, ScopedWithAllocStdModulesLeakAndOomPortableC11)
+{
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
+    const auto dir = StriaTest::makeUniqueTempDir("stria_std_mod_alloc_c11");
+    ASSERT_FALSE(dir.empty());
+    const StriaTest::TempDirGuard guard(dir);
+
+    ASSERT_TRUE(StriaTest::writeTextFile(guard.path() / "stria.toml", R"(
+[package]
+name = "stdmodalloc"
+version = "0.1.0"
+)"));
+    ASSERT_TRUE(StriaTest::writeTextFile(guard.path() / "src/main.stria", stdModulesScopedAllocProgramSource()));
+
+    const auto cPath = guard.path() / "std_mod_alloc.c";
+    const ProcResult emitRes = runCommand({STRIA_BIN_PATH, "emit-c", guard.path().string(), "-o", cPath.string()});
+    ASSERT_EQ(emitRes.exitCode, 0) << emitRes.stderrText;
+    EXPECT_TRUE(emitRes.stderrText.empty()) << emitRes.stderrText;
+
+    const std::vector<std::string> oomModes = {
+        "oom-json", "oom-toml", "oom-http", "oom-deflate", "oom-gzip", "oom-gzip-decompress", "oom-regex",
+    };
+    compileAndRunStrictC11WithOomModes(cPath, guard.path(), "std-modules-scoped-alloc-ok\n", oomModes,
+                                       "std_mod_alloc_cc");
+}
+
+#if defined(__linux__) && defined(__x86_64__)
+TEST(StdSysFoundationsTest, ScopedWithAllocStdModulesLeakAndOomSelfHostC11AndNative)
+{
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
+    const auto dir = StriaTest::makeUniqueTempDir("stria_std_mod_alloc_native");
+    ASSERT_FALSE(dir.empty());
+    const StriaTest::TempDirGuard guard(dir);
+
+    ASSERT_TRUE(StriaTest::writeTextFile(guard.path() / "stria.toml", R"(
+[package]
+name = "stdmodallocnat"
+version = "0.1.0"
+)"));
+    ASSERT_TRUE(StriaTest::writeTextFile(guard.path() / "src/main.stria", stdModulesScopedAllocProgramSource()));
+
+    const auto selfHost = StriaTest::ensureSelfHostNative();
+    ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
+
+    const std::vector<std::string> oomModes = {
+        "oom-json", "oom-toml", "oom-http", "oom-deflate", "oom-gzip", "oom-gzip-decompress", "oom-regex",
+    };
+
+    // 1. Self-hosted C11 emitter compiled with strict C11 GCC/Clang and active sanitizers.
+    const auto selfCPath = guard.path() / "std_mod_alloc_self.c";
+    {
+        const StriaTest::ScopedSetEnv setStd("STRIA_STD_DIR", selfHost->stdDir.string());
+        const ProcResult selfEmit =
+            runCommand({selfHost->native.string(), "emit-c", guard.path().string(), "-o", selfCPath.string()});
+        ASSERT_EQ(selfEmit.exitCode, 0) << selfEmit.stderrText;
+        EXPECT_TRUE(selfEmit.stderrText.empty()) << selfEmit.stderrText;
+    }
+    compileAndRunStrictC11WithOomModes(selfCPath, guard.path(), "std-modules-scoped-alloc-ok\n", oomModes,
+                                       "std_mod_alloc_self_cc");
+
+    // 2. Standalone native x86-64 ELF64 binary with empty PATH.
+    const auto nativeBin = guard.path() / "std_mod_alloc_native";
+    {
+        const StriaTest::ScopedSetEnv setStd("STRIA_STD_DIR", selfHost->stdDir.string());
+        const StriaTest::ScopedSetEnv emptyPath("PATH", "");
+        const ProcResult bNat =
+            runCommand({selfHost->native.string(), "build-native", guard.path().string(), "-o", nativeBin.string()});
+        ASSERT_EQ(bNat.exitCode, 0) << bNat.stderrText;
+        EXPECT_TRUE(bNat.stderrText.empty()) << bNat.stderrText;
+    }
+
+    const ProcResult rNat = runCommand({nativeBin.string()});
+    ASSERT_EQ(rNat.exitCode, 0) << rNat.stderrText;
+    EXPECT_TRUE(rNat.stderrText.empty()) << rNat.stderrText;
+    EXPECT_EQ(rNat.stdoutText, "std-modules-scoped-alloc-ok\n");
+
+    for (const auto& mode : oomModes) {
+        SCOPED_TRACE(mode);
+        const ProcResult oomRun = runCommand({nativeBin.string(), mode});
+        EXPECT_NE(oomRun.exitCode, 0) << "native x86-64 mode=" << mode << " must trap on OOM";
+        EXPECT_TRUE(oomRun.stdoutText.empty()) << "native x86-64 mode=" << mode << " stdout:\n" << oomRun.stdoutText;
+        EXPECT_NE(oomRun.stderrText.find("stria trap: allocation failed"), std::string::npos)
+            << "native x86-64 mode=" << mode << " stderr:\n"
+            << oomRun.stderrText;
+    }
+}
+
+TEST(StdSysFoundationsTest, SelfHostPageArenaOversizedFallbackAndCheckSyntaxMixedBatch)
+{
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
+    const auto dir = StriaTest::makeUniqueTempDir("stria_page_arena_edge");
+    ASSERT_FALSE(dir.empty());
+    const StriaTest::TempDirGuard guard(dir);
+
+    const auto selfHost = StriaTest::ensureSelfHostNative();
+    ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
+    const StriaTest::ScopedSetEnv setStd("STRIA_STD_DIR", selfHost->stdDir.string());
+
+    // 1. Oversized valid file (> 1 MiB arena cap) falls back cleanly to ambient Alloc across fmt, lex, parse, and
+    // check-syntax without hitting fixed-capacity arena OOM.
+    std::string bigSrc = "module big\n\n";
+    bigSrc.reserve(1300000);
+    const std::string padLine = "// 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n";
+    while (bigSrc.size() < 1200000) {
+        bigSrc += padLine;
+    }
+    bigSrc += "\nfn answer() -> i32 {\n    42\n}\n";
+    const auto bigFile = guard.path() / "big.stria";
+    ASSERT_TRUE(StriaTest::writeTextFile(bigFile, bigSrc));
+
+    const ProcResult fmtBig = runCommand({selfHost->native.string(), "fmt", "--check", bigFile.string()});
+    EXPECT_EQ(fmtBig.exitCode, 0) << "stdout:\n" << fmtBig.stdoutText << "\nstderr:\n" << fmtBig.stderrText;
+    EXPECT_TRUE(fmtBig.stdoutText.empty()) << fmtBig.stdoutText;
+    EXPECT_TRUE(fmtBig.stderrText.empty()) << fmtBig.stderrText;
+
+    const ProcResult lexBig = runCommand({selfHost->native.string(), "lex", bigFile.string()});
+    EXPECT_EQ(lexBig.exitCode, 0) << lexBig.stderrText;
+    EXPECT_NE(lexBig.stdoutText.find("lex ok:"), std::string::npos) << lexBig.stdoutText;
+
+    const ProcResult parseBig = runCommand({selfHost->native.string(), "parse", bigFile.string()});
+    EXPECT_EQ(parseBig.exitCode, 0) << parseBig.stderrText;
+    EXPECT_NE(parseBig.stdoutText.find("parse ok:"), std::string::npos) << parseBig.stdoutText;
+
+    const ProcResult synBig = runCommand({selfHost->native.string(), "check-syntax", bigFile.string()});
+    EXPECT_EQ(synBig.exitCode, 0) << synBig.stderrText;
+    EXPECT_NE(synBig.stdoutText.find("check-syntax ok: 1 files,"), std::string::npos) << synBig.stdoutText;
+
+    // 2. Empty directory passed to fmt returns 0 cleanly without needing an arena mapping.
+    const auto emptyDir = guard.path() / "empty_dir";
+    ASSERT_TRUE(std::filesystem::create_directories(emptyDir));
+    const ProcResult fmtEmpty = runCommand({selfHost->native.string(), "fmt", "--check", emptyDir.string()});
+    EXPECT_EQ(fmtEmpty.exitCode, 0) << fmtEmpty.stderrText;
+    EXPECT_TRUE(fmtEmpty.stdoutText.empty()) << fmtEmpty.stdoutText;
+    EXPECT_TRUE(fmtEmpty.stderrText.empty()) << fmtEmpty.stderrText;
+
+    // 3. check-syntax over a mixed batch of clean + syntax-error + empty + missing files preserves exact counts and
+    // diagnostics in both human and JSON modes.
+    const auto cleanFile = guard.path() / "clean.stria";
+    const auto brokenFile = guard.path() / "broken.stria";
+    const auto emptyFile = guard.path() / "empty.stria";
+    const auto missingFile = guard.path() / "missing.stria";
+    ASSERT_TRUE(StriaTest::writeTextFile(cleanFile, "module clean\nfn ok() -> i32 {\n    1\n}\n"));
+    ASSERT_TRUE(StriaTest::writeTextFile(brokenFile, "module broken\nfn bad(x: 'a) {}\n"));
+    ASSERT_TRUE(StriaTest::writeTextFile(emptyFile, ""));
+
+    const ProcResult mixedHuman = runCommand({selfHost->native.string(), "check-syntax", cleanFile.string(),
+                                              brokenFile.string(), emptyFile.string(), missingFile.string()});
+    EXPECT_NE(mixedHuman.exitCode, 0);
+    EXPECT_TRUE(mixedHuman.stdoutText.empty()) << mixedHuman.stdoutText;
+    EXPECT_NE(mixedHuman.stderrText.find("E_PRIOR_RUST_LIFETIME"), std::string::npos) << mixedHuman.stderrText;
+    EXPECT_NE(mixedHuman.stderrText.find("E_IO_READ"), std::string::npos) << mixedHuman.stderrText;
+
+    const ProcResult mixedJson = runCommand({selfHost->native.string(), "check-syntax", "--json", cleanFile.string(),
+                                             brokenFile.string(), emptyFile.string(), missingFile.string()});
+    EXPECT_NE(mixedJson.exitCode, 0);
+    EXPECT_TRUE(mixedJson.stderrText.empty()) << mixedJson.stderrText;
+    EXPECT_NE(mixedJson.stdoutText.find("\"ok\":false"), std::string::npos) << mixedJson.stdoutText;
+    EXPECT_NE(mixedJson.stdoutText.find("\"files\":4,"), std::string::npos) << mixedJson.stdoutText;
+    EXPECT_NE(mixedJson.stdoutText.find("\"E_PRIOR_RUST_LIFETIME\""), std::string::npos) << mixedJson.stdoutText;
+    EXPECT_NE(mixedJson.stdoutText.find("\"E_PARSE_EXPECTED_MODULE\""), std::string::npos) << mixedJson.stdoutText;
+    EXPECT_NE(mixedJson.stdoutText.find("\"E_IO_READ\""), std::string::npos) << mixedJson.stdoutText;
+
+    // Cross-check aggregate JSON counts against individual single-file parse runs on the same files.
+    const auto extractJsonU64 = [](const std::string& json, std::string_view key) -> uint64_t {
+        const std::string needle = "\"" + std::string(key) + "\":";
+        const size_t pos = json.find(needle);
+        if (pos == std::string::npos) {
+            return UINT64_MAX;
+        }
+        size_t i = pos + needle.size();
+        uint64_t val = 0;
+        while (i < json.size() && json[i] >= '0' && json[i] <= '9') {
+            val = (val * 10) + static_cast<uint64_t>(json[i] - '0');
+            ++i;
+        }
+        return val;
+    };
+    uint64_t sumTokens = 0;
+    uint64_t sumNodes = 0;
+    uint64_t sumDecls = 0;
+    for (const auto& f : {cleanFile, brokenFile, emptyFile}) {
+        const ProcResult pJson = runCommand({selfHost->native.string(), "parse", "--json", f.string()});
+        sumTokens += extractJsonU64(pJson.stdoutText, "tokens");
+        sumNodes += extractJsonU64(pJson.stdoutText, "nodes");
+        sumDecls += extractJsonU64(pJson.stdoutText, "decls");
+    }
+    EXPECT_EQ(extractJsonU64(mixedJson.stdoutText, "tokens"), sumTokens) << mixedJson.stdoutText;
+    EXPECT_EQ(extractJsonU64(mixedJson.stdoutText, "nodes"), sumNodes) << mixedJson.stdoutText;
+    EXPECT_EQ(extractJsonU64(mixedJson.stdoutText, "decls"), sumDecls) << mixedJson.stdoutText;
+}
+#endif
 
 } // namespace StdSysFoundationsDetail
