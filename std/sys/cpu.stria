@@ -3,9 +3,19 @@
 
 module std/sys/cpu
 
-// Targets Linux x86-64 via std/os/linux.
+// Dispatches host CPU feature and logical core detection across Linux, FreeBSD, macOS, Windows, and WASI.
 
+@target(os = .Linux)
 import std/os/linux as linux
+
+@target(os = .FreeBSD)
+import std/os/freebsd as freebsd
+
+@target(os = .MacOS)
+import std/os/macos as macos
+
+@target(os = .Windows)
+import std/os/windows as windows
 
 const MAX_CPUINFO_BYTES: usize = 4194304usize
 const X86_HWCAP_SSE2_BIT: u64 = 1u64 << 26u64
@@ -149,45 +159,66 @@ pub fn parse_cpuinfo(text: Str) -> Features {
     out
 }
 
-// Detects host CPU features from /proc/cpuinfo with /proc/self/auxv fallback.
+// Detects host CPU features and logical core count for the compilation target.
 pub fn detect() -> Features needs Alloc {
-    var raw = Vec.[u8].with_capacity(8192usize)
-    let fd = linux.openat(linux.AT_FDCWD, "/proc/cpuinfo", linux.O_RDONLY | linux.O_CLOEXEC, 0u32)
-    if fd >= 0 {
-        var chunk = CpuReadBuf.{ ..zeroed }
-        loop {
-            let nr = linux.read(fd, Slice.as_mut(inout chunk.bytes))
-            if nr <= 0i64 {
-                break
-            }
-            let got = usize.trunc(nr)
-            if (Vec.len(raw) + got) > MAX_CPUINFO_BYTES {
-                break
-            }
-            Vec.extend_from_slice(inout raw, Slice.sub(Slice.as_view(chunk.bytes), 0usize, got))
-        }
-        let _ = linux.close(fd)
-    }
-    var feats = parse_cpuinfo(Vec.as_slice(raw))
-    if !feats.sse2 {
-        match linux.auxv_get(linux.AT_HWCAP) {
-            .Some(hwcap) => {
-                if (hwcap & X86_HWCAP_SSE2_BIT) != 0u64 {
-                    feats.sse2 = true
+    if target.os == .Linux {
+        var raw = Vec.[u8].with_capacity(8192usize)
+        let fd = linux.openat(linux.AT_FDCWD, "/proc/cpuinfo", linux.O_RDONLY | linux.O_CLOEXEC, 0u32)
+        if fd >= 0 {
+            var chunk = CpuReadBuf.{ ..zeroed }
+            loop {
+                let nr = linux.read(fd, Slice.as_mut(inout chunk.bytes))
+                if nr <= 0i64 {
+                    break
                 }
+                let got = usize.trunc(nr)
+                if (Vec.len(raw) + got) > MAX_CPUINFO_BYTES {
+                    break
+                }
+                Vec.extend_from_slice(inout raw, Slice.sub(Slice.as_view(chunk.bytes), 0usize, got))
             }
-            .None => {},
+            let _ = linux.close(fd)
         }
+        var feats = parse_cpuinfo(Vec.as_slice(raw))
+        if (target.arch == .X86_64) and (!feats.sse2) {
+            match linux.auxv_get(linux.AT_HWCAP) {
+                .Some(hwcap) => {
+                    if (hwcap & X86_HWCAP_SSE2_BIT) != 0u64 {
+                        feats.sse2 = true
+                    }
+                }
+                .None => {},
+            }
+        }
+        if feats.logical_cores == 0u32 {
+            feats.logical_cores = 1u32
+        }
+        return feats
     }
-    if feats.logical_cores == 0u32 {
-        feats.logical_cores = 1u32
+    let cores = match target.os {
+        .Linux => 1u32,
+        .FreeBSD => freebsd.logical_cores(),
+        .MacOS => macos.logical_cores(),
+        .Windows => windows.logical_cores(),
+        .Wasi => 1u32,
     }
-    feats
+    Features.{
+        sse2: target.arch == .X86_64,
+        sse4_2: false,
+        avx: false,
+        avx2: false,
+        fma: false,
+        popcnt: false,
+        aes: false,
+        neon: target.arch == .Aarch64,
+        sve: false,
+        logical_cores: if cores == 0u32 { 1u32 } else { cores },
+    }
 }
 
 test "portable parse_cpuinfo decodes x86_64 and aarch64 features" {
     let x86_sample =
-        "processor\t: 0\nvendor_id\t: AuthenticAMD\nflags\t\t: fpu sse2 sse4_2 popcnt aes avx avx2 fma\n\nprocessor\t: 1\nflags\t\t: fpu sse2\n"
+    "processor\t: 0\nvendor_id\t: AuthenticAMD\nflags\t\t: fpu sse2 sse4_2 popcnt aes avx avx2 fma\n\nprocessor\t: 1\nflags\t\t: fpu sse2\n"
     let x86 = parse_cpuinfo(x86_sample)
     assert(x86.logical_cores == 2u32)
     assert(x86.sse2 and x86.sse4_2 and x86.avx and x86.avx2 and x86.fma and x86.popcnt and x86.aes)
@@ -200,15 +231,19 @@ test "portable parse_cpuinfo decodes x86_64 and aarch64 features" {
     assert((!tf.aes) and (!tf.avx) and (!tf.avx2) and (!tf.sse4_2))
 
     let arm_sample =
-        "processor\t: 0\nFeatures\t: fp asimd evtstrm aes pmull sve\n\nprocessor\t: 1\nprocessor\t: 2\nprocessor\t: 3\n"
+    "processor\t: 0\nFeatures\t: fp asimd evtstrm aes pmull sve\n\nprocessor\t: 1\nprocessor\t: 2\nprocessor\t: 3\n"
     let arm = parse_cpuinfo(arm_sample)
     assert(arm.logical_cores == 4u32)
     assert(arm.neon and arm.sve and arm.aes)
     assert((!arm.sse2) and (!arm.avx2))
 }
 
-test "linux detect reports host logical cores and sse2" {
+test "linux detect reports host logical cores and baseline isa" {
     let live = detect()
     assert(live.logical_cores >= 1u32)
-    assert(live.sse2)
+    match target.arch {
+        .X86_64 => assert(live.sse2),
+        .Aarch64 => assert(live.neon),
+        _ => {},
+    }
 }

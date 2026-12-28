@@ -142,7 +142,7 @@ struct SinglePassResult
     bool hasSyntaxErrors = false;
 };
 
-SinglePassResult runSingleLintPass(std::string_view filePath, std::string_view content)
+SinglePassResult runSingleLintPass(std::string_view filePath, std::string_view content, TargetInfo target)
 {
     SinglePassResult result;
     auto& out = result.diagnostics;
@@ -279,6 +279,9 @@ SinglePassResult runSingleLintPass(std::string_view filePath, std::string_view c
             }
             const NodeId decl = ast.listPool[static_cast<size_t>(idx)];
             if (decl == kInvalidNode || decl >= ast.kinds.size() || ast.kinds[decl] != NodeKind::ImportDecl) {
+                continue;
+            }
+            if (!evalDeclTargetAttrs(ast, strings, decl, target, nullptr)) {
                 continue;
             }
             if (ast.names[decl] == kInvalidSym) {
@@ -525,20 +528,20 @@ SinglePassResult runSingleLintPass(std::string_view filePath, std::string_view c
 
 } // namespace LinterDetail
 
-LintFileResult lintStriaSource(std::string_view filePath, std::string_view content, bool applyFixes)
+LintFileResult lintStriaSource(std::string_view filePath, std::string_view content, bool applyFixes, TargetInfo target)
 {
     LintFileResult res;
     res.updatedContent = std::string(content);
 
     if (!applyFixes) {
-        auto pass = LinterDetail::runSingleLintPass(filePath, content);
+        auto pass = LinterDetail::runSingleLintPass(filePath, content, target);
         res.hasSyntaxErrors = pass.hasSyntaxErrors;
         res.diagnostics = std::move(pass.diagnostics);
         return res;
     }
 
     for (int passIdx = 0; passIdx < 4; ++passIdx) {
-        auto pass = LinterDetail::runSingleLintPass(filePath, res.updatedContent);
+        auto pass = LinterDetail::runSingleLintPass(filePath, res.updatedContent, target);
         if (pass.hasSyntaxErrors) {
             res.hasSyntaxErrors = true;
             res.diagnostics = std::move(pass.diagnostics);
@@ -596,7 +599,7 @@ LintFileResult lintStriaSource(std::string_view filePath, std::string_view conte
         }
     }
 
-    auto finalPass = LinterDetail::runSingleLintPass(filePath, res.updatedContent);
+    auto finalPass = LinterDetail::runSingleLintPass(filePath, res.updatedContent, target);
     res.hasSyntaxErrors = finalPass.hasSyntaxErrors;
     res.diagnostics = std::move(finalPass.diagnostics);
     return res;

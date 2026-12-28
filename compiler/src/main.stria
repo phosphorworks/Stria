@@ -26,6 +26,7 @@ import source
 import spirv_emit
 import std/sys/slab as slab
 import sys/os as os
+import target_info
 import token
 import types
 
@@ -46,8 +47,8 @@ fn print_usage() {
     let _ = os.write_stderr("  stria lex <file.stria> [--json]\n")
     let _ = os.write_stderr("  stria parse <file.stria> [--json]\n")
     let _ = os.write_stderr("  stria check-syntax <file1.stria> [file2.stria ...] [--json]\n")
-    let _ = os.write_stderr("  stria check <file.stria | dir | stria.toml> [--cache-dir <dir>] [--no-cache] [--offline] [--override <name>=<path>] [--json]\n")
-    let _ = os.write_stderr("  stria emit-c <file.stria | dir | stria.toml> [-o <out.c>] [--lib] [--emit-header <out.h>] [--depfile <out.d>] [--offline] [--override <name>=<path>]\n")
+    let _ = os.write_stderr("  stria check <file.stria | dir | stria.toml> [--target <triple>] [--cache-dir <dir>] [--no-cache] [--offline] [--override <name>=<path>] [--json]\n")
+    let _ = os.write_stderr("  stria emit-c <file.stria | dir | stria.toml> [-o <out.c>] [--target <triple>] [--lib] [--emit-header <out.h>] [--depfile <out.d>] [--offline] [--override <name>=<path>]\n")
     let _ = os.write_stderr("  stria build-native <file.stria | dir | stria.toml> -o <out_exe> [--target <target>] [--emit-obj | --emit-staticlib] [--depfile <out.d>] [--cache-dir <dir>] [--no-cache] [--offline] [--override <name>=<path>]\n")
     let _ = os.write_stderr("  stria build [path] [-o <out>] [--backend=native|c] [--target <triple>] [--emit-obj | --emit-staticlib] [--release] [--emit <exe|staticlib|cdylib>] [--emit-lib] [--emit-header <out.h>] [--depfile <out.d>] [--cache-dir <dir>] [--no-cache] [--offline] [--override <name>=<path>]\n")
     let _ = os.write_stderr("  stria run [path] [--backend=native|c] [--cache-dir <dir>] [--no-cache] [--offline] [--override <name>=<path>] [-- <args>...]\n")
@@ -411,7 +412,7 @@ fn run_check_single(target: Str, json_mode: bool, cache_dir_arg: Str, no_cache: 
             let req = build_cache.BuildCacheRequest.{
                 command: String.from_str("check"),
                 backend: String.new(),
-                target_triple: String.new(),
+                target_triple: target_info.target_cache_key(load_opts.target),
                 emit_kind: String.new(),
                 emit_obj: false,
                 release_mode: false,
@@ -860,6 +861,8 @@ fn main(args: view [Str]) -> i32 needs Alloc {
         var depfile_path = ""
         var has_depfile = false
         var offline = false
+        var target_triple = ""
+        var has_target_triple = false
         var overrides = Vec.[lockfile.DepOverride].new()
         var i: usize = 2usize
         loop {
@@ -902,6 +905,18 @@ fn main(args: view [Str]) -> i32 needs Alloc {
                 i = i + 1usize
             } else if arg == "--offline" {
                 offline = true
+                i = i + 1usize
+            } else if arg == "--target" {
+                if (i + 1usize) >= argc {
+                    let _ = os.write_stderr("stria emit-c: missing value for '--target'\n")
+                    return 1
+                }
+                target_triple = args[i + 1usize]
+                has_target_triple = true
+                i = i + 2usize
+            } else if (Slice.len(arg) >= 9usize) and (Slice.sub(arg, 0usize, 9usize) == "--target=") {
+                target_triple = Slice.sub(arg, 9usize, Slice.len(arg))
+                has_target_triple = true
                 i = i + 1usize
             } else if arg == "--override" {
                 if (i + 1usize) >= argc {
@@ -954,7 +969,18 @@ fn main(args: view [Str]) -> i32 needs Alloc {
             print_usage()
             return 1
         }
-        let load_opts = modules.LoadOptions.{ offline: offline, overrides: move overrides }
+        var emit_target = target_info.host_target_info()
+        if has_target_triple {
+            let parsed_t = target_info.parse_target_triple(target_triple)
+            if parsed_t.ok {
+                emit_target = parsed_t.info
+            } else {
+                let msg = String.fmt("stria emit-c: E_TARGET_UNSUPPORTED: unknown target '{}'\n", target_triple)
+                let _ = os.write_stderr(String.as_str(msg))
+                return 1
+            }
+        }
+        let load_opts = modules.LoadOptions.{ offline: offline, overrides: move overrides, target: emit_target }
         return run_emit_c(
             target,
             out_path,
@@ -1080,7 +1106,20 @@ fn main(args: view [Str]) -> i32 needs Alloc {
             print_usage()
             return 1
         }
-        let load_opts = modules.LoadOptions.{ offline: offline, overrides: move overrides }
+        var native_target = target_info.host_target_info()
+        let parsed_nt = target_info.parse_target_triple(target_triple)
+        if parsed_nt.ok {
+            native_target = parsed_nt.info
+        } else {
+            let msg = String.fmt(
+                "error: unknown target '{}' (supported: {})\n",
+                target_triple,
+                cli_workflows.supported_native_targets_str(),
+            )
+            let _ = os.write_stderr(String.as_str(msg))
+            return 1
+        }
+        let load_opts = modules.LoadOptions.{ offline: offline, overrides: move overrides, target: native_target }
         return run_build_native(
             target,
             out_path,
@@ -1099,6 +1138,8 @@ fn main(args: view [Str]) -> i32 needs Alloc {
     var cache_dir_arg = ""
     var no_cache = false
     var offline = false
+    var check_target_triple = ""
+    var has_check_target = false
     var overrides = Vec.[lockfile.DepOverride].new()
     var path_indices = Vec.[usize].new()
     var i: usize = 2usize
@@ -1125,6 +1166,18 @@ fn main(args: view [Str]) -> i32 needs Alloc {
             i = i + 1usize
         } else if (cmd == "check") and (arg == "--offline") {
             offline = true
+            i = i + 1usize
+        } else if (cmd == "check") and (arg == "--target") {
+            if (i + 1usize) >= argc {
+                let _ = os.write_stderr("stria check: missing value for '--target'\n")
+                return 1
+            }
+            check_target_triple = args[i + 1usize]
+            has_check_target = true
+            i = i + 2usize
+        } else if (cmd == "check") and (Slice.len(arg) >= 9usize) and (Slice.sub(arg, 0usize, 9usize) == "--target=") {
+            check_target_triple = Slice.sub(arg, 9usize, Slice.len(arg))
+            has_check_target = true
             i = i + 1usize
         } else if (cmd == "check") and (arg == "--override") {
             if (i + 1usize) >= argc {
@@ -1181,7 +1234,27 @@ fn main(args: view [Str]) -> i32 needs Alloc {
             print_usage()
             return 1
         }
-        let load_opts = modules.LoadOptions.{ offline: offline, overrides: move overrides }
+        var check_target = target_info.host_target_info()
+        if has_check_target {
+            let parsed_ct = target_info.parse_target_triple(check_target_triple)
+            if parsed_ct.ok {
+                check_target = parsed_ct.info
+            } else {
+                if json_mode {
+                    var out = String.with_capacity(128usize)
+                    String.push_str(inout out, "{\"ok\":false,\"modules\":0,\"types\":0,\"fns\":0,\"diagnostics\":[{\"code\":\"E_TARGET_UNSUPPORTED\",\"severity\":\"error\",\"message\":")
+                    let msg = String.fmt("unknown target '{}'", check_target_triple)
+                    diag.push_json_escaped(inout out, String.as_str(msg))
+                    String.push_str(inout out, "}]}\n")
+                    let _ = os.write_stdout(String.as_str(out))
+                } else {
+                    let msg = String.fmt("stria check: E_TARGET_UNSUPPORTED: unknown target '{}'\n", check_target_triple)
+                    let _ = os.write_stderr(String.as_str(msg))
+                }
+                return 1
+            }
+        }
+        let load_opts = modules.LoadOptions.{ offline: offline, overrides: move overrides, target: check_target }
         return run_check(args[path_indices[0usize]], json_mode, cache_dir_arg, no_cache, load_opts)
     }
 

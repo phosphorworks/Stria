@@ -3,6 +3,8 @@
 
 #pragma once
 
+#include "TargetInfo.h"
+
 #include <cstdint>
 #include <string>
 #include <string_view>
@@ -41,7 +43,8 @@ struct LintFileResult
 
 // Analyze a single Stria source file and optionally compute safe autofixes.
 // Files with lex or parse errors report syntax diagnostics and never apply autofixes.
-LintFileResult lintStriaSource(std::string_view filePath, std::string_view content, bool applyFixes);
+LintFileResult lintStriaSource(std::string_view filePath, std::string_view content, bool applyFixes,
+                               TargetInfo target = hostTargetInfo());
 
 // Render lint diagnostics in human-readable format.
 std::string renderLintHuman(const std::vector<LintDiagnostic>& diags, bool dryRun);

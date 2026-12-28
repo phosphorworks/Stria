@@ -1,0 +1,218 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+module std/os
+
+// Portable cross-OS facade dispatching at compile time via target.os and target.arch.
+
+@target(os = .Linux)
+import std/os/linux as linux
+
+@target(os = .FreeBSD)
+import std/os/freebsd as freebsd
+
+@target(os = .MacOS)
+import std/os/macos as macos
+
+@target(os = .Windows)
+import std/os/windows as windows
+
+// Returns the lowercase name of the compilation target operating system.
+pub fn os_name() -> Str {
+    match target.os {
+        .Linux => "linux",
+        .FreeBSD => "freebsd",
+        .MacOS => "macos",
+        .Windows => "windows",
+        .Wasi => "wasi",
+    }
+}
+
+// Returns the lowercase name of the compilation target architecture.
+pub fn arch_name() -> Str {
+    match target.arch {
+        .X86_64 => "x86_64",
+        .Aarch64 => "aarch64",
+        .Wasm32 => "wasm32",
+        .Wasm64 => "wasm64",
+    }
+}
+
+// Returns true when targeting a POSIX operating system.
+pub fn is_posix() -> bool {
+    (target.os == .Linux) or (target.os == .FreeBSD) or (target.os == .MacOS)
+}
+
+// Returns true when targeting Windows.
+pub fn is_windows() -> bool {
+    target.os == .Windows
+}
+
+// Returns the platform PATH list separator byte (';' on Windows, ':' elsewhere).
+pub fn path_list_separator() -> u8 {
+    if target.os == .Windows { ';' } else { ':' }
+}
+
+// Returns a monotonic clock timestamp in nanoseconds.
+pub fn clock_monotonic_ns() -> i64 {
+    match target.os {
+        .Linux => linux.clock_monotonic_ns(),
+        .FreeBSD => freebsd.clock_monotonic_ns(),
+        .MacOS => macos.clock_monotonic_ns(),
+        .Windows => windows.clock_monotonic_ns(),
+        .Wasi => 0i64,
+    }
+}
+
+// Returns wall-clock nanoseconds since the Unix epoch.
+pub fn clock_realtime_ns() -> i64 {
+    match target.os {
+        .Linux => linux.clock_realtime_ns(),
+        .FreeBSD => freebsd.clock_realtime_ns(),
+        .MacOS => macos.clock_realtime_ns(),
+        .Windows => windows.clock_realtime_ns(),
+        .Wasi => 0i64,
+    }
+}
+
+// Suspends the calling thread for at least ns nanoseconds.
+pub fn sleep_ns(ns: i64) {
+    if ns <= 0i64 {
+        return
+    }
+    match target.os {
+        .Linux => {
+            let _ = linux.nanosleep_ns(ns)
+        }
+        .FreeBSD => {
+            let _ = freebsd.nanosleep_ns(ns)
+        }
+        .MacOS => {
+            let _ = macos.nanosleep_ns(ns)
+        }
+        .Windows => {
+            windows.sleep_ns(ns)
+        }
+        .Wasi => {}
+    }
+}
+
+// Returns the calling process identifier.
+pub fn getpid() -> i32 {
+    match target.os {
+        .Linux => linux.getpid(),
+        .FreeBSD => freebsd.getpid(),
+        .MacOS => macos.getpid(),
+        .Windows => i32.trunc(windows.get_current_process_id()),
+        .Wasi => 0,
+    }
+}
+
+@flat
+struct RandChunk {
+    bytes: [u8; 256],
+}
+
+// Fills buf with OS cryptographic random bytes and returns 0 on success or a negative error code.
+pub fn fill_random(inout buf: view mut [u8]) -> i32 {
+    let total = Slice.len(buf)
+    if total == 0usize {
+        return 0
+    }
+    match target.os {
+        .Linux => {
+            var chunk = RandChunk.{ ..zeroed }
+            var done: usize = 0usize
+            loop {
+                if done >= total {
+                    break
+                }
+                let rem = total - done
+                let want = if rem < 256usize { rem } else { 256usize }
+                var sub = Slice.sub(Slice.as_mut(inout chunk.bytes), 0usize, want)
+                let got = linux.getrandom(inout sub, 0u32)
+                if got < 0i64 {
+                    return i32.trunc(got)
+                }
+                if got == 0i64 {
+                    return -linux.EIO
+                }
+                let n = usize.trunc(got)
+                let copy_n = if n < want { n } else { want }
+                for i in 0usize..copy_n {
+                    buf[done + i] = chunk.bytes[i]
+                }
+                done = done + copy_n
+            }
+            0
+        }
+        .FreeBSD => {
+            var chunk = RandChunk.{ ..zeroed }
+            var done: usize = 0usize
+            loop {
+                if done >= total {
+                    break
+                }
+                let rem = total - done
+                let want = if rem < 256usize { rem } else { 256usize }
+                var sub = Slice.sub(Slice.as_mut(inout chunk.bytes), 0usize, want)
+                let got = freebsd.getrandom(inout sub, 0u32)
+                if got < 0i64 {
+                    return i32.trunc(got)
+                }
+                if got == 0i64 {
+                    return -freebsd.EIO
+                }
+                let n = usize.trunc(got)
+                let copy_n = if n < want { n } else { want }
+                for i in 0usize..copy_n {
+                    buf[done + i] = chunk.bytes[i]
+                }
+                done = done + copy_n
+            }
+            0
+        }
+        .MacOS => {
+            macos.arc4random_buf(inout buf)
+            0
+        }
+        .Windows => {
+            let status = windows.bcrypt_gen_random(inout buf)
+            if status < 0 { status } else { 0 }
+        }
+        .Wasi => -1,
+    }
+}
+
+// Returns the online logical CPU core count, or 1 when unavailable.
+pub fn logical_cores() -> u32 {
+    match target.os {
+        .Linux => linux.logical_cores(),
+        .FreeBSD => freebsd.logical_cores(),
+        .MacOS => macos.logical_cores(),
+        .Windows => windows.logical_cores(),
+        .Wasi => 1u32,
+    }
+}
+
+test "std/os facade reports target metadata clock pid and random bytes" {
+    assert(Slice.len(os_name()) > 0usize)
+    assert(Slice.len(arch_name()) > 0usize)
+    if target.os == .Windows {
+        assert(is_windows() and (!is_posix()))
+        assert(path_list_separator() == ';')
+    } else if target.os == .Wasi {
+        assert((!is_windows()) and (!is_posix()))
+        assert(path_list_separator() == ':')
+    } else {
+        assert(is_posix() and (!is_windows()))
+        assert(path_list_separator() == ':')
+        assert(getpid() > 0)
+        assert(logical_cores() >= 1u32)
+        assert(clock_monotonic_ns() >= 0i64)
+        assert(clock_realtime_ns() > 1577836800000000000i64)
+        var rnd: [u8; 16] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+        var rm = Slice.as_mut(inout rnd)
+        assert(fill_random(inout rm) == 0)
+    }
+}

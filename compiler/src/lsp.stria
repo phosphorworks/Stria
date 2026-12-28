@@ -20,6 +20,7 @@ import std/json/doc as jdoc
 import std/json/parse as jparse
 import std/text/str as tstr
 import sys/os as os
+import target_info
 
 const FAST_DID_CHANGE_THRESHOLD_MS: i64 = 150i64
 const LARGE_FILE_BYTES: usize = 81920usize // 80 KiB
@@ -31,6 +32,7 @@ struct LspSession {
     exit_requested: bool,
     exit_code: i32,
     overlay_gen: u64,
+    target: target_info.TargetInfo,
 
     overlay_uris: Vec[String],
     overlay_paths: Vec[String],
@@ -64,6 +66,7 @@ fn session_new() -> LspSession needs Alloc {
         exit_requested: false,
         exit_code: 0,
         overlay_gen: 0u64,
+        target: target_info.host_target_info(),
         overlay_uris: Vec.[String].new(),
         overlay_paths: Vec.[String].new(),
         overlay_texts: Vec.[String].new(),
@@ -287,10 +290,13 @@ fn analyze_uri(in s: LspSession, uri: Str, target_path: Str) -> lsp_features.Ana
     var pool = ast.new()
     var diags = diag.new()
     let norm_target = manifest.path_abs(target_path)
-    let prog = modules.load_program_with_overlays(
+    var load_opts = modules.default_load_options()
+    load_opts.target = s.target
+    let prog = modules.load_program_with_overlays_and_options(
         String.as_str(norm_target),
         Vec.as_slice(s.overlay_paths),
         Vec.as_slice(s.overlay_texts),
+        load_opts,
         inout sm,
         inout strings,
         inout pool,
@@ -945,13 +951,43 @@ fn handle_lsp_message(inout s: LspSession, payload: Str, inout out_msgs: Vec[Str
 }
 
 pub fn run_lsp(args: view [Str]) -> i32 needs Alloc {
-    if Slice.len(args) > 2usize {
-        let msg = String.fmt("stria lsp: unexpected argument '{}'\n", args[2usize])
-        let _ = os.write_stderr(String.as_str(msg))
-        return 1
+    let argc = Slice.len(args)
+    var lsp_target = target_info.host_target_info()
+    var i: usize = 2usize
+    loop {
+        if i >= argc { break }
+        let arg = args[i]
+        if arg == "--target" {
+            if (i + 1usize) >= argc {
+                let _ = os.write_stderr("stria lsp: missing value for '--target'\n")
+                return 1
+            }
+            let parsed = target_info.parse_target_triple(args[i + 1usize])
+            if !parsed.ok {
+                let msg = String.fmt("stria lsp: {}\n", String.as_str(parsed.error))
+                let _ = os.write_stderr(String.as_str(msg))
+                return 1
+            }
+            lsp_target = parsed.info
+            i = i + 2usize
+        } else if (Slice.len(arg) >= 9usize) and (Slice.sub(arg, 0usize, 9usize) == "--target=") {
+            let parsed = target_info.parse_target_triple(Slice.sub(arg, 9usize, Slice.len(arg)))
+            if !parsed.ok {
+                let msg = String.fmt("stria lsp: {}\n", String.as_str(parsed.error))
+                let _ = os.write_stderr(String.as_str(msg))
+                return 1
+            }
+            lsp_target = parsed.info
+            i = i + 1usize
+        } else {
+            let msg = String.fmt("stria lsp: unexpected argument '{}'\n", arg)
+            let _ = os.write_stderr(String.as_str(msg))
+            return 1
+        }
     }
 
     var session = session_new()
+    session.target = lsp_target
     var reader = os.stdin_reader_new()
 
     loop {

@@ -128,6 +128,7 @@ public:
     bool load(const std::filesystem::path& entryInput)
     {
         const size_t errsBefore = m_diags.diagnostics().size();
+        m_out.target = m_opts.target;
         m_stdDir = resolveStdDir();
         std::error_code ec;
         std::filesystem::path entryFile = entryInput;
@@ -512,6 +513,9 @@ private:
             }
             const NodeId decl = m_ast.listPool[static_cast<size_t>(pos)];
             if (m_ast.kinds[decl] != NodeKind::ImportDecl) {
+                continue;
+            }
+            if (!evalDeclTargetAttrs(m_ast, m_strings, decl, m_opts.target, &m_diags)) {
                 continue;
             }
             const SymId targetSym = m_ast.names[decl];

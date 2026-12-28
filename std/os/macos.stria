@@ -184,6 +184,7 @@ pub const SIGUSR1: i32 = 30
 pub const SIGUSR2: i32 = 31
 pub const WNOHANG: i32 = 1
 pub const RLIMIT_NOFILE: i32 = 8
+pub const SC_NPROCESSORS_ONLN: i32 = 58
 pub const IUTF8: u32 = 0x4000u32
 pub const TCIFLUSH: i32 = 1
 pub const TCOFLUSH: i32 = 2
@@ -441,6 +442,37 @@ fn darwin_ioctl(fd: i32, request: u64, argp: CPtr[mut ()]) -> i32 needs Ffi
 
 @extern("C", symbol = "getpid")
 fn darwin_getpid() -> i32 needs Ffi
+
+@extern("C", symbol = "pselect")
+fn darwin_pselect(
+    nfds: i32,
+    readfds: CPtr[mut ()],
+    writefds: CPtr[mut ()],
+    errorfds: CPtr[mut ()],
+    timeout: CPtr[()],
+    sigmask: CPtr[()],
+) -> i32 needs Ffi
+
+@extern("C", symbol = "getcwd")
+fn darwin_getcwd(buf: CPtr[mut ()], size: usize) -> CPtr[mut ()] needs Ffi
+
+@extern("C", symbol = "chdir")
+fn darwin_chdir(path: CStr) -> i32 needs Ffi
+
+@extern("C", symbol = "_NSGetExecutablePath")
+fn darwin_ns_get_executable_path(buf: CPtr[mut ()], inout bufsize: u32) -> i32 needs Ffi
+
+@extern("C", symbol = "sysconf")
+fn darwin_sysconf(name: i32) -> i64 needs Ffi
+
+@extern("C", symbol = "_NSGetEnviron")
+fn darwin_ns_get_environ() -> CPtr[()] needs Ffi
+
+@extern("C", symbol = "_NSGetArgc")
+fn darwin_ns_get_argc() -> CPtr[()] needs Ffi
+
+@extern("C", symbol = "_NSGetArgv")
+fn darwin_ns_get_argv() -> CPtr[()] needs Ffi
 
 fn read_le_u16(buf: view [u8], off: usize) -> u16 {
     u16.from(buf[off]) | (u16.from(buf[off + 1usize]) << 8u16)
@@ -1797,6 +1829,272 @@ pub fn getpid() -> i32 {
     trust("getpid is always safe and cannot fail") {
         darwin_getpid()
     }
+}
+
+// Returns a monotonic timestamp in nanoseconds via mach_absolute_time.
+pub fn clock_monotonic_ns() -> i64 {
+    let ticks = mach_absolute_time()
+    let (rc, info) = mach_timebase_info()
+    if (rc == 0) and (info.denom > 0u32) {
+        return i64.trunc(mach_ticks_to_ns(ticks, info))
+    }
+    i64.trunc(clock_gettime_nsec_np(CLOCK_MONOTONIC))
+}
+
+// Returns wall-clock nanoseconds since the Unix epoch via CLOCK_REALTIME.
+pub fn clock_realtime_ns() -> i64 {
+    i64.trunc(clock_gettime_nsec_np(CLOCK_REALTIME))
+}
+
+// Sleeps for at least ns nanoseconds via libSystem pselect with TimespecBytes, retrying EINTR against monotonic clock.
+pub fn nanosleep_ns(ns: i64) -> i32 {
+    if ns <= 0i64 {
+        return 0
+    }
+    let start_ns = clock_monotonic_ns()
+    var rem_ns = ns
+    loop {
+        if rem_ns <= 0i64 {
+            return 0
+        }
+        var ts = TimespecBytes.{ ..zeroed }
+        var tm = Slice.as_mut(inout ts.bytes)
+        write_le_i64(inout tm, 0usize, rem_ns / 1_000_000_000i64)
+        write_le_i64(inout tm, 8usize, rem_ns % 1_000_000_000i64)
+        let ts_ptr = CPtr.from_addr.[()](u64.trunc(Sys.slice_ptr(Slice.as_view(ts.bytes))))
+        let nul_mut = CPtr.null_mut.[()]()
+        let nul_const = CPtr.null.[()]()
+        let rc = trust("ts is a 16-byte, 8-byte aligned Darwin struct timespec buffer for pselect") {
+            darwin_pselect(0, nul_mut, nul_mut, nul_mut, ts_ptr, nul_const)
+        }
+        if rc == 0 {
+            return 0
+        }
+        let ecode = read_darwin_errno()
+        if ecode != EINTR {
+            return -ecode
+        }
+        let now_ns = clock_monotonic_ns()
+        if now_ns <= start_ns {
+            continue
+        }
+        let elapsed = now_ns - start_ns
+        if elapsed >= ns {
+            return 0
+        }
+        rem_ns = ns - elapsed
+    }
+}
+
+// Copies the current working directory into buf and returns byte length without NUL, or negative errno.
+pub fn getcwd(inout buf: view mut [u8]) -> i64 {
+    let n = Slice.len(buf)
+    if n == 0usize {
+        return i64.from(-EINVAL)
+    }
+    let ptr = CPtr.from_addr_mut.[()](u64.trunc(Sys.mut_slice_ptr(buf)))
+    let res = trust("buf pointer and length come from a live mutable byte slice") {
+        darwin_getcwd(ptr, n)
+    }
+    if CPtr.is_null(res) {
+        return i64.from(-read_darwin_errno())
+    }
+    var len: usize = 0usize
+    loop {
+        if (len >= n) or (buf[len] == 0u8) {
+            break
+        }
+        len = len + 1usize
+    }
+    i64.trunc(len)
+}
+
+// Changes the current working directory and returns 0 or negative errno.
+pub fn chdir(path: Str) -> i32 {
+    var pbuf = PathBuf.{ ..zeroed }
+    let cp_rc = copy_path_nul(path, inout pbuf)
+    if cp_rc < 0 {
+        return cp_rc
+    }
+    let cpath = CPtr.as_cstr(CPtr.from_addr.[()](u64.trunc(Sys.slice_ptr(Slice.as_view(pbuf.bytes)))))
+    let rc = trust("pbuf holds a NUL-terminated path") {
+        darwin_chdir(cpath)
+    }
+    if rc < 0 {
+        return -read_darwin_errno()
+    }
+    0
+}
+
+fn read_cstr_from_addr(addr: u64, inout dst: Vec[u8]) needs Alloc {
+    if addr == 0u64 {
+        return
+    }
+    var b: [u8; 1] = [0u8]
+    var off: usize = 0usize
+    let max_bytes: usize = 1_048_576usize
+    loop {
+        if off >= max_bytes {
+            break
+        }
+        var m = Slice.as_mut(inout b)
+        let got = Sys.raw_copy_from(inout m, addr +% u64.from(off), 1usize)
+        if (got != 1usize) or (b[0usize] == 0u8) {
+            break
+        }
+        Vec.push(inout dst, b[0usize])
+        off = off + 1usize
+    }
+}
+
+fn read_u64_from_addr(addr: u64) -> u64 {
+    if addr == 0u64 {
+        return 0u64
+    }
+    var raw: [u8; 8] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    var m = Slice.as_mut(inout raw)
+    if Sys.raw_copy_from(inout m, addr, 8usize) != 8usize {
+        return 0u64
+    }
+    let lo = u64.from(read_le_u32(Slice.as_view(raw), 0usize))
+    let hi = u64.from(read_le_u32(Slice.as_view(raw), 4usize))
+    lo | (hi << 32u64)
+}
+
+// Looks up environment variable name from the Darwin process environment via _NSGetEnviron.
+pub fn read_env(name: Str) -> Option[String] needs Alloc {
+    let nlen = Slice.len(name)
+    if nlen == 0usize {
+        return Option.[String].None
+    }
+    let (rc, raw) = read_environ_checked()
+    if rc < 0 {
+        return Option.[String].None
+    }
+    let bytes = Vec.as_slice(raw)
+    let total = Slice.len(bytes)
+    var pos: usize = 0usize
+    loop {
+        if pos >= total {
+            break
+        }
+        var end = pos
+        loop {
+            if (end >= total) or (bytes[end] == 0u8) {
+                break
+            }
+            end = end + 1usize
+        }
+        if ((end - pos) > nlen) and (bytes[pos + nlen] == '=') and (Slice.sub(bytes, pos, pos + nlen) == name) {
+            return Option.[String].Some(String.from_str(Slice.sub(bytes, pos + nlen + 1usize, end)))
+        }
+        pos = end + 1usize
+    }
+    Option.[String].None
+}
+
+// Reads the executable path via _NSGetExecutablePath into buf, returning length without NUL or negative errno.
+pub fn read_exe_path(inout buf: view mut [u8]) -> i64 {
+    let n = Slice.len(buf)
+    if n == 0usize {
+        return i64.from(-EINVAL)
+    }
+    var sz: u32 = if n > 0x7FFF_FFFFusize { 0x7FFF_FFFFu32 } else { u32.trunc(n) }
+    let ptr = CPtr.from_addr_mut.[()](u64.trunc(Sys.mut_slice_ptr(buf)))
+    let rc = trust("buf pointer and bufsize match a live mutable byte slice") {
+        darwin_ns_get_executable_path(ptr, inout sz)
+    }
+    if rc != 0 {
+        return i64.from(-ERANGE)
+    }
+    var len: usize = 0usize
+    loop {
+        if (len >= n) or (buf[len] == 0u8) {
+            break
+        }
+        len = len + 1usize
+    }
+    i64.trunc(len)
+}
+
+// Reads NUL-delimited process command-line arguments via _NSGetArgc and _NSGetArgv.
+pub fn read_cmdline_raw() -> (i32, Vec[u8]) needs Alloc {
+    let argc_p = trust("_NSGetArgc returns a pointer to the process argc") {
+        darwin_ns_get_argc()
+    }
+    let argv_p = trust("_NSGetArgv returns a pointer to the process argv") {
+        darwin_ns_get_argv()
+    }
+    if CPtr.is_null(argc_p) or CPtr.is_null(argv_p) {
+        return (-EIO, Vec.[u8].new())
+    }
+    var abuf = IntBuf.{ ..zeroed }
+    var am = Slice.as_mut(inout abuf.bytes)
+    if Sys.raw_copy_from(inout am, CPtr.to_addr(argc_p), 4usize) != 4usize {
+        return (-EIO, Vec.[u8].new())
+    }
+    let argc = read_le_i32(Slice.as_view(abuf.bytes), 0usize)
+    if argc <= 0 {
+        return (0, Vec.[u8].new())
+    }
+    let argv_addr = read_u64_from_addr(CPtr.to_addr(argv_p))
+    if argv_addr == 0u64 {
+        return (0, Vec.[u8].new())
+    }
+    var out = Vec.[u8].new()
+    let limit = usize.trunc(argc)
+    for i in 0usize..limit {
+        let s_addr = read_u64_from_addr(argv_addr +% u64.from(i * 8usize))
+        if s_addr == 0u64 {
+            break
+        }
+        read_cstr_from_addr(s_addr, inout out)
+        Vec.push(inout out, 0u8)
+    }
+    (0, move out)
+}
+
+// Reads NUL-delimited process environment entries via _NSGetEnviron.
+pub fn read_environ_checked() -> (i32, Vec[u8]) needs Alloc {
+    let env_pp = trust("_NSGetEnviron returns a pointer to the process environ array") {
+        darwin_ns_get_environ()
+    }
+    if CPtr.is_null(env_pp) {
+        return (-EIO, Vec.[u8].new())
+    }
+    let env_arr = read_u64_from_addr(CPtr.to_addr(env_pp))
+    if env_arr == 0u64 {
+        return (0, Vec.[u8].new())
+    }
+    var out = Vec.[u8].new()
+    var i: usize = 0usize
+    loop {
+        if i >= 65536usize {
+            break
+        }
+        let s_addr = read_u64_from_addr(env_arr +% u64.from(i * 8usize))
+        if s_addr == 0u64 {
+            break
+        }
+        read_cstr_from_addr(s_addr, inout out)
+        Vec.push(inout out, 0u8)
+        i = i + 1usize
+    }
+    (0, move out)
+}
+
+// Queries the online logical CPU count via sysconf(_SC_NPROCESSORS_ONLN), returning at least 1.
+pub fn logical_cores() -> u32 {
+    let n = trust("sysconf(_SC_NPROCESSORS_ONLN) queries the online CPU count") {
+        darwin_sysconf(SC_NPROCESSORS_ONLN)
+    }
+    if n <= 0i64 {
+        return 1u32
+    }
+    if n > 0xFFFF_FFFFi64 {
+        return 0xFFFF_FFFFu32
+    }
+    u32.trunc(n)
 }
 
 test "macos darwin lp64 struct layouts and constants match specification" {
