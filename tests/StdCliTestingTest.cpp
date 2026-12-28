@@ -78,7 +78,7 @@ fn main() -> i32 needs Alloc {
     let bash_out = complete.bash(in spec)
     let zsh_out = complete.zsh(in spec)
     let fish_out = complete.fish(in spec)
-    asserts.assert_contains_str(String.as_str(bash_out), "complete -F _stria_demo_completions stria-demo")
+    asserts.assert_contains_str(String.as_str(bash_out), "complete -F _stria_demo_completions -- stria-demo")
     asserts.assert_contains_str(String.as_str(zsh_out), "#compdef stria-demo")
     asserts.assert_contains_str(String.as_str(fish_out), "complete -c 'stria-demo'")
 
@@ -285,5 +285,249 @@ TEST(StdCliTestingTest, SelfHostGen2ChecksAndEmitsCliAndAsserts)
     }
 }
 #endif
+
+constexpr std::string_view kCliCompleteParitySrc = R"stria(
+module main
+
+import std/cli/complete as complete
+import std/cli/parser as cli
+import std/text/str as tstr
+
+fn main() -> i32 needs Alloc {
+    var add_spec = cli.Spec.new("add", "Add a named remote")
+    cli.Spec.add_flag(inout add_spec, "fetch", 'f', "Fetch immediately")
+    cli.Spec.add_flag(inout add_spec, "hidden-add", 0u8, "Internal flag")
+    assert(cli.Spec.hidden(inout add_spec, "hidden-add"))
+    cli.Spec.positional_spec(inout add_spec, "name", "Remote name", true, false)
+    cli.Spec.positional_spec(inout add_spec, "urls", "Remote URLs", true, true)
+
+    var rem_spec = cli.Spec.new("remote", "Manage remotes")
+    cli.Spec.add_flag(inout rem_spec, "verbose", 'v', "Verbose remote output")
+    assert(cli.Spec.subcommand_spec(inout rem_spec, move add_spec))
+    assert(cli.Spec.alias(inout rem_spec, "add", "create"))
+
+    var spec = cli.Spec.new("cli-parity", "Full CLI parity app")
+    cli.Spec.set_version(inout spec, "2.1.0")
+    cli.Spec.add_flag(inout spec, "verbose", 'v', "Verbose root output")
+    cli.Spec.multi_option(inout spec, "tag", 't', "TAG", "Tag item")
+    cli.Spec.required_option(inout spec, "token", 0u8, "TOK", "API token")
+    assert(cli.Spec.option_with_env(inout spec, "token", "PARITY_TOKEN"))
+    cli.Spec.option_with_default(inout spec, "mode", 'm', "MODE", "debug", "Build mode")
+    let modes: [Str; 2] = ["debug", "release"]
+    assert(cli.Spec.option_possible_values(inout spec, "mode", Slice.as_view(modes)))
+    assert(cli.Spec.alias(inout spec, "mode", "profile"))
+    cli.Spec.add_option(inout spec, "count", 0u8, "N", "-7", false, "Signed count")
+    cli.Spec.add_option(inout spec, "port", 'p', "PORT", "8080", false, "Port")
+    cli.Spec.add_option(inout spec, "scale", 0u8, "F", "2.5", false, "Scale")
+    cli.Spec.add_option(inout spec, "color", 0u8, "BOOL", "true", false, "Color")
+    cli.Spec.add_flag(inout spec, "secret", 0u8, "Hidden global flag")
+    assert(cli.Spec.hidden(inout spec, "secret"))
+    assert(cli.Spec.subcommand_spec(inout spec, move rem_spec))
+    assert(cli.Spec.alias(inout spec, "remote", "rem"))
+
+    let argv: [Str; 14] = [
+        "-vvv",
+        "-t",
+        "alpha",
+        "--tag=beta",
+        "--profile=release",
+        "--secret",
+        "rem",
+        "-vv",
+        "create",
+        "-f",
+        "origin",
+        "https://a.example",
+        "https://b.example",
+        "--",
+    ]
+    let m = cli.Spec.parse_with_env(in spec, Slice.as_view(argv), |k| {
+        if k == "PARITY_TOKEN" {
+            Option.[String].Some(String.from_str("tok-99"))
+        } else {
+            Option.[String].None
+        }
+    }) catch |_| {
+        return 1
+    }
+
+    assert(cli.Matches.flag_count(in m, "verbose") == 3usize)
+    assert(cli.Matches.has_flag(in m, "secret"))
+    let tags = cli.Matches.get_option_all(in m, "tag")
+    assert(Vec.len(tags) == 2usize)
+    assert(String.as_str(tags[0usize]) == "alpha")
+    assert(String.as_str(tags[1usize]) == "beta")
+    match cli.Matches.get_option(in m, "token") {
+        .Some(v) => assert(v == "tok-99"),
+        .None => { return 2 },
+    }
+    match cli.Matches.get_option(in m, "mode") {
+        .Some(v) => assert(v == "release"),
+        .None => { return 3 },
+    }
+    let iv = cli.Matches.get_i64(in m, "count") catch |_| {
+        return 4
+    }
+    match iv {
+        .Some(v) => assert(v == -7i64),
+        .None => { return 5 },
+    }
+    let uv = cli.Matches.get_u64(in m, "port") catch |_| {
+        return 6
+    }
+    match uv {
+        .Some(v) => assert(v == 8080u64),
+        .None => { return 7 },
+    }
+    let fv = cli.Matches.get_f64(in m, "scale") catch |_| {
+        return 8
+    }
+    match fv {
+        .Some(v) => assert((v > 2.49) and (v < 2.51)),
+        .None => { return 9 },
+    }
+    let bv = cli.Matches.get_bool(in m, "color") catch |_| {
+        return 10
+    }
+    match bv {
+        .Some(v) => assert(v),
+        .None => { return 11 },
+    }
+
+    let spath = cli.Matches.subcommand_path(in m)
+    assert((Vec.len(spath) == 2usize) and (String.as_str(spath[0usize]) == "remote") and (String.as_str(spath[1usize]) == "add"))
+    match cli.Matches.subcommand_matches(in m) {
+        .Some(m_rem) => {
+            assert(cli.Matches.flag_count(in m_rem, "verbose") == 2usize)
+            match cli.Matches.subcommand_matches(in m_rem) {
+                .Some(m_add) => {
+                    assert(cli.Matches.has_flag(in m_add, "fetch"))
+                    match cli.Matches.positional_by_name(in m_add, "name") {
+                        .Some(v) => assert(v == "origin"),
+                        .None => { return 12 },
+                    }
+                    let urls = cli.Matches.positional_tail(in m_add, "urls")
+                    assert(Vec.len(urls) == 2usize)
+                    assert(String.as_str(urls[0usize]) == "https://a.example")
+                    assert(String.as_str(urls[1usize]) == "https://b.example")
+                },
+                .None => { return 13 },
+            }
+        },
+        .None => { return 14 },
+    }
+
+    let h = cli.Spec.format_help(in spec)
+    assert(!tstr.contains(String.as_str(h), "secret"))
+    assert(tstr.contains(String.as_str(h), "[env: PARITY_TOKEN]"))
+    assert(tstr.contains(String.as_str(h), "[possible values: debug, release]"))
+
+    let hpath: [Str; 2] = ["remote", "add"]
+    match cli.Spec.format_subcommand_help(in spec, Slice.as_view(hpath)) {
+        .Some(sh) => assert(tstr.contains(String.as_str(sh), "Usage: cli-parity remote add [OPTIONS] <name> <urls>...")),
+        .None => { return 15 },
+    }
+
+    let b = complete.bash(in spec)
+    let z = complete.zsh(in spec)
+    let f = complete.fish(in spec)
+    let ps = complete.generate_powershell(in spec)
+    assert(tstr.contains(String.as_str(b), "remote/add"))
+    assert(!tstr.contains(String.as_str(b), "secret"))
+    assert(tstr.contains(String.as_str(z), "_cli_parity_remote_add_1()"))
+    assert(tstr.contains(String.as_str(f), "-f -a 'debug release'"))
+    assert(tstr.contains(String.as_str(ps), "Register-ArgumentCompleter -Native -CommandName 'cli-parity'"))
+    assert(tstr.contains(String.as_str(ps), "'remote/add'"))
+    assert(!tstr.contains(String.as_str(ps), "hidden-add"))
+
+    io.println("cli complete parity ok")
+    0
+}
+)stria";
+
+TEST(StdCliTestingTest, StdCliCompleteDualCompilerParity)
+{
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
+    const auto dir = StriaTest::makeUniqueTempDir("stria_std_cli_parity");
+    ASSERT_FALSE(dir.empty());
+    const StriaTest::TempDirGuard guard(dir);
+
+    const auto mainPath = guard.path() / "main.stria";
+    ASSERT_TRUE(StriaTest::writeTextFile(mainPath, kCliCompleteParitySrc));
+
+    const auto compilers = StriaTest::detectCCompilers();
+    ASSERT_FALSE(compilers.empty()) << "no C compiler found in PATH";
+    std::string buildErr;
+
+    // 1. Bootstrap C11 emission and strict C11 execution.
+    const auto bootC = guard.path() / "cli_boot.c";
+    const ProcResult bootEmit = runCommand({STRIA_BIN_PATH, "emit-c", mainPath.string(), "-o", bootC.string()});
+    ASSERT_EQ(bootEmit.exitCode, 0) << bootEmit.stderrText;
+    EXPECT_TRUE(bootEmit.stderrText.empty()) << bootEmit.stderrText;
+    for (size_t i = 0; i < compilers.size(); ++i) {
+        SCOPED_TRACE(compilers[i]);
+        const auto binPath = guard.path() / ("cli_boot_cc_" + std::to_string(i));
+        const bool built = buildStandaloneProgram(bootC, compilers[i], binPath, buildErr);
+        EXPECT_TRUE(built) << compilers[i] << ":\n" << buildErr;
+        if (!built) {
+            continue;
+        }
+        const ProcResult execRes = runCommand({binPath.string()});
+        EXPECT_EQ(execRes.exitCode, 0) << compilers[i] << ":\n" << execRes.stderrText;
+        EXPECT_TRUE(execRes.stderrText.empty()) << compilers[i] << ":\n" << execRes.stderrText;
+        EXPECT_EQ(execRes.stdoutText, "cli complete parity ok\n") << compilers[i];
+    }
+
+#if defined(__linux__) && defined(__x86_64__)
+    const auto selfHost = StriaTest::ensureSelfHostNative();
+    ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
+    const StriaTest::ScopedSetEnv setStd("STRIA_STD_DIR", selfHost->stdDir.string());
+
+    // 2. Self-hosted C11 emission and strict C11 execution.
+    const auto selfC = guard.path() / "cli_self.c";
+    const ProcResult selfEmit =
+        runCommand({selfHost->native.string(), "emit-c", mainPath.string(), "-o", selfC.string()});
+    ASSERT_EQ(selfEmit.exitCode, 0) << selfEmit.stdoutText << "\n" << selfEmit.stderrText;
+    EXPECT_TRUE(selfEmit.stderrText.empty()) << selfEmit.stderrText;
+    for (size_t i = 0; i < compilers.size(); ++i) {
+        SCOPED_TRACE(compilers[i]);
+        const auto binPath = guard.path() / ("cli_self_cc_" + std::to_string(i));
+        const bool built = buildStandaloneProgram(selfC, compilers[i], binPath, buildErr);
+        EXPECT_TRUE(built) << compilers[i] << ":\n" << buildErr;
+        if (!built) {
+            continue;
+        }
+        const ProcResult execRes = runCommand({binPath.string()});
+        EXPECT_EQ(execRes.exitCode, 0) << compilers[i] << ":\n" << execRes.stderrText;
+        EXPECT_TRUE(execRes.stderrText.empty()) << compilers[i] << ":\n" << execRes.stderrText;
+        EXPECT_EQ(execRes.stdoutText, "cli complete parity ok\n") << compilers[i];
+    }
+
+    // 3. Self-hosted standalone native build + inline module tests with empty PATH.
+    const auto nativeBin = guard.path() / "cli_native";
+    {
+        const StriaTest::ScopedSetEnv emptyPath("PATH", "");
+        const ProcResult buildRes =
+            runCommand({selfHost->native.string(), "build-native", mainPath.string(), "-o", nativeBin.string()});
+        ASSERT_EQ(buildRes.exitCode, 0) << buildRes.stdoutText << "\n" << buildRes.stderrText;
+        EXPECT_TRUE(buildRes.stderrText.empty()) << buildRes.stderrText;
+
+        const ProcResult nativeRun = runCommand({nativeBin.string()});
+        EXPECT_EQ(nativeRun.exitCode, 0) << nativeRun.stdoutText << "\n" << nativeRun.stderrText;
+        EXPECT_TRUE(nativeRun.stderrText.empty()) << nativeRun.stderrText;
+        EXPECT_EQ(nativeRun.stdoutText, "cli complete parity ok\n");
+
+        for (const auto& mod : kStdSubmodules) {
+            SCOPED_TRACE(mod.relPath);
+            const ProcResult modTest =
+                runCommand({selfHost->native.string(), "test", (selfHost->stdDir / mod.relPath).string(),
+                            "--no-tests=error", "--filter", mod.testFilter});
+            EXPECT_EQ(modTest.exitCode, 0) << modTest.stdoutText << "\n" << modTest.stderrText;
+            EXPECT_TRUE(modTest.stderrText.empty()) << modTest.stderrText;
+            EXPECT_NE(modTest.stdoutText.find("test result: ok."), std::string::npos) << modTest.stdoutText;
+        }
+    }
+#endif
+}
 
 } // namespace StdCliTestingDetail

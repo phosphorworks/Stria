@@ -6,6 +6,7 @@
 
 #include <gtest/gtest.h>
 
+#include <cstddef>
 #include <filesystem>
 #include <string>
 #include <string_view>
@@ -512,6 +513,138 @@ version = "0.1.0"
     EXPECT_EQ(nativeRun.exitCode, 0) << nativeRun.stdoutText << "\n" << nativeRun.stderrText;
     EXPECT_TRUE(nativeRun.stderrText.empty()) << nativeRun.stderrText;
     EXPECT_EQ(nativeRun.stdoutText, "std regex ok\n");
+#endif
+}
+
+constexpr std::string_view kRegexCompleteParitySrc = R"stria(
+module main
+
+import std/regex as regex
+
+fn main() needs Alloc {
+    let opts = regex.CompileOptions.{
+        case_insensitive: true,
+        multi_line: true,
+        dot_matches_new_line: false,
+        ignore_whitespace: true,
+    }
+    let re = regex.compile_with(
+        "^(?P<key>\\p{L}+) \\ =\\  (?<val>\\p{Nd}+)$ # kv entry",
+        in opts,
+    ) catch |_| {
+        assert(false)
+        return
+    }
+    let names = regex.Regex.capture_names(in re)
+    assert(Slice.len(names) == 3usize)
+    assert(String.as_str(names[1usize]) == "key")
+    assert(String.as_str(names[2usize]) == "val")
+    match regex.Regex.group_index(in re, "val") {
+        .Some(idx) => assert(idx == 2usize),
+        .None => assert(false),
+    }
+
+    let doc: Str = "Alpha = 10\nCafé = 20\n"
+    assert(regex.is_match_at(in re, doc, 0usize))
+    assert(!regex.is_match_at(in re, doc, 2usize))
+    let caps = regex.captures_all(in re, doc)
+    assert(Vec.len(caps) == 2usize)
+    match regex.Captures.name_str(in caps[1usize], in re, doc, "key") {
+        .Some(s) => assert(s == "Café"),
+        .None => assert(false),
+    }
+    let exp = regex.replace_all_expand(in re, doc, "${val}:${key}:$$")
+    assert(String.as_str(exp) == "10:Alpha:$\n20:Café:$\n")
+
+    var count: usize = 0usize
+    let cb_out = regex.replace_all_with(in re, doc, |in c| {
+        count = count + 1usize
+        let k = match regex.Captures.name_str(in c, in re, doc, "key") {
+            .Some(s) => s,
+            .None => "",
+        }
+        String.fmt("{}:{}", count, k)
+    })
+    assert(count == 2usize)
+    assert(String.as_str(cb_out) == "1:Alpha\n2:Café\n")
+
+    var each_cnt: usize = 0usize
+    regex.find_each(in re, doc, |in m| {
+        assert(m.end > m.start)
+        each_cnt = each_cnt + 1usize
+    })
+    assert(each_cnt == 2usize)
+
+    let re_scoped = regex.compile("(?s:a.b)(?i:xy)z") catch |_| {
+        assert(false)
+        return
+    }
+    assert(regex.is_match(in re_scoped, "a\nbXYz"))
+    assert(!regex.is_match(in re_scoped, "a\nbXYZ"))
+
+    let lit = regex.escape("a[0]+b(c)*$# ")
+    let re_lit = regex.compile(String.as_str(lit)) catch |_| {
+        assert(false)
+        return
+    }
+    assert(regex.is_match(in re_lit, "a[0]+b(c)*$# "))
+    assert(!regex.is_match(in re_lit, "a0b(c)$# "))
+
+    let re_uni = regex.compile("^\\p{Lu}\\p{Ll}+\\p{P}\\P{ASCII}+$") catch |_| {
+        assert(false)
+        return
+    }
+    assert(regex.is_match(in re_uni, "Über,Ω中"))
+    assert(!regex.is_match(in re_uni, "über,Ω中"))
+
+    io.println("regex complete parity ok")
+}
+)stria";
+
+TEST(StdUnicodeTomlBigintTest, StdRegexCompleteDualCompilerParity)
+{
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
+    const auto dir = StriaTest::makeUniqueTempDir("stria_std_regex_parity");
+    ASSERT_FALSE(dir.empty());
+    const StriaTest::TempDirGuard guard(dir);
+
+    const auto mainPath = guard.path() / "main.stria";
+    ASSERT_TRUE(StriaTest::writeTextFile(mainPath, kRegexCompleteParitySrc));
+
+    // 1. Bootstrap C11 emission and strict C11 execution.
+    const auto bootC = guard.path() / "regex_boot.c";
+    const ProcResult bootEmit = runCommand({STRIA_BIN_PATH, "emit-c", mainPath.string(), "-o", bootC.string()});
+    ASSERT_EQ(bootEmit.exitCode, 0) << bootEmit.stderrText;
+    EXPECT_TRUE(bootEmit.stderrText.empty()) << bootEmit.stderrText;
+    compileAndRunStrictC11(bootC, guard.path(), "regex complete parity ok\n", "regex_boot_cc");
+
+#if defined(__linux__) && defined(__x86_64__)
+    const auto selfHost = StriaTest::ensureSelfHostNative();
+    ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
+    const StriaTest::ScopedSetEnv setStd("STRIA_STD_DIR", selfHost->stdDir.string());
+
+    // 2. Self-hosted C11 emission and strict C11 execution.
+    const auto selfC = guard.path() / "regex_self.c";
+    const ProcResult selfEmit =
+        runCommand({selfHost->native.string(), "emit-c", mainPath.string(), "-o", selfC.string()});
+    ASSERT_EQ(selfEmit.exitCode, 0) << selfEmit.stdoutText << "\n" << selfEmit.stderrText;
+    EXPECT_TRUE(selfEmit.stderrText.empty()) << selfEmit.stderrText;
+    compileAndRunStrictC11(selfC, guard.path(), "regex complete parity ok\n", "regex_self_cc");
+
+    // 3. Self-hosted standalone native build and execution with empty PATH.
+    const auto nativeBin = guard.path() / "regex_native";
+    {
+        const StriaTest::ScopedSetEnv emptyPath("PATH", "");
+        const ProcResult buildRes =
+            runCommand({selfHost->native.string(), "build-native", mainPath.string(), "-o", nativeBin.string()});
+        ASSERT_EQ(buildRes.exitCode, 0) << buildRes.stdoutText << "\n" << buildRes.stderrText;
+        EXPECT_TRUE(buildRes.stderrText.empty()) << buildRes.stderrText;
+
+        const ProcResult nativeRun = runCommand({nativeBin.string()});
+        EXPECT_EQ(nativeRun.exitCode, 0) << nativeRun.stdoutText << "\n" << nativeRun.stderrText;
+        EXPECT_TRUE(nativeRun.stderrText.empty()) << nativeRun.stderrText;
+        EXPECT_EQ(nativeRun.stdoutText, "regex complete parity ok\n");
+    }
 #endif
 }
 
