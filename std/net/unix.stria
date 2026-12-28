@@ -5,17 +5,30 @@ module std/net/unix
 
 // Targets Linux x86-64 via std/os/linux.
 
+import std/io/stream as stream
+import std/mem as mem
+import std/net/tcp as tcp
 import std/os/linux as linux
 
 const DEFAULT_BACKLOG: i32 = 128
 pub const MAX_SCM_FDS: usize = 64usize
 const SCM_CONTROL_BUF_SIZE: usize = 272usize
+const MAX_TIMEOUT_MS_U64: u64 = 0x7FFF_FFFF_FFFF_FFFFu64
 
+pub type Shutdown = tcp.Shutdown
+
+// Owning handle for a listening AF_UNIX stream socket descriptor on Linux x86-64.
+// Dropping UnixListener does not close its descriptor because Stria has no user-defined Drop hooks.
+// Close handles via UnixListener.close(inout l) or defer { let _ = UnixListener.close(inout l) } across '?' paths.
 @flat
 pub struct UnixListener {
     fd: i32,
 }
 
+// Owning handle for a connected AF_UNIX stream socket descriptor on Linux x86-64.
+// Dropping UnixStream does not close its descriptor because Stria has no user-defined Drop hooks.
+// Close handles via UnixStream.close(inout s) or defer { let _ = UnixStream.close(inout s) } across '?' paths.
+// When wrapping UnixStream in BufStreamWriter, call flush before into_inner so flush errors do not leak the descriptor.
 @flat
 pub struct UnixStream {
     fd: i32,
@@ -90,6 +103,24 @@ fn close_and_drop_fds(inout fds: Vec[i32], start_len: usize) {
     }
 }
 
+fn set_timeout_option(fd: i32, optname: i32, timeout_ms: u64) fails i32 {
+    if timeout_ms > MAX_TIMEOUT_MS_U64 {
+        fail linux.EINVAL
+    }
+    let rc = linux.setsockopt_timeval_ms(fd, optname, i64.trunc(timeout_ms))
+    if rc < 0 {
+        fail -rc
+    }
+}
+
+fn shutdown_to_linux(how: Shutdown) -> i32 {
+    match how {
+        .Read => linux.SHUT_RD,
+        .Write => linux.SHUT_WR,
+        .Both => linux.SHUT_RDWR,
+    }
+}
+
 impl UnixListener {
     // Binds and listens for AF_UNIX stream connections at path with SOCK_CLOEXEC.
     pub fn bind(p: Str) -> Self fails i32 {
@@ -117,6 +148,24 @@ impl UnixListener {
             fail -cfd
         }
         UnixStream.{ fd: cfd }
+    }
+
+    // Returns the underlying raw file descriptor.
+    pub fn raw_fd(in l: Self) -> i32 {
+        l.fd
+    }
+
+    // Sets SO_RCVTIMEO on listener l in milliseconds (0 disables the timeout).
+    pub fn set_read_timeout_ms(in l: Self, timeout_ms: u64) fails i32 {
+        set_timeout_option(l.fd, linux.SO_RCVTIMEO, timeout_ms)?
+    }
+
+    // Enables or disables O_NONBLOCK on listener l.
+    pub fn set_nonblocking(in l: Self, nonblocking: bool) fails i32 {
+        let rc = linux.set_nonblocking(l.fd, nonblocking)
+        if rc < 0 {
+            fail -rc
+        }
     }
 
     // Closes listener l and marks its descriptor invalid.
@@ -310,6 +359,37 @@ impl UnixStream {
         usize.trunc(nr)
     }
 
+    // Returns the underlying raw file descriptor.
+    pub fn raw_fd(in s: Self) -> i32 {
+        s.fd
+    }
+
+    // Sets SO_RCVTIMEO on stream s in milliseconds (0 disables the timeout).
+    pub fn set_read_timeout_ms(in s: Self, timeout_ms: u64) fails i32 {
+        set_timeout_option(s.fd, linux.SO_RCVTIMEO, timeout_ms)?
+    }
+
+    // Sets SO_SNDTIMEO on stream s in milliseconds (0 disables the timeout).
+    pub fn set_write_timeout_ms(in s: Self, timeout_ms: u64) fails i32 {
+        set_timeout_option(s.fd, linux.SO_SNDTIMEO, timeout_ms)?
+    }
+
+    // Enables or disables O_NONBLOCK on stream s.
+    pub fn set_nonblocking(in s: Self, nonblocking: bool) fails i32 {
+        let rc = linux.set_nonblocking(s.fd, nonblocking)
+        if rc < 0 {
+            fail -rc
+        }
+    }
+
+    // Shuts down the read, write, or both halves of stream s.
+    pub fn shutdown(in s: Self, how: Shutdown) fails i32 {
+        let rc = linux.shutdown(s.fd, shutdown_to_linux(how))
+        if rc < 0 {
+            fail -rc
+        }
+    }
+
     // Closes stream s and marks its descriptor invalid.
     pub fn close(inout s: Self) -> i32 {
         if s.fd < 0 {
@@ -318,6 +398,38 @@ impl UnixStream {
         let rc = linux.close(s.fd)
         s.fd = -1
         rc
+    }
+}
+
+impl stream.Read for UnixStream {
+    fn read(inout self: Self, inout dst: view mut [u8]) -> usize fails stream.IoError {
+        if Slice.len(dst) == 0usize {
+            return 0usize
+        }
+        let nr = linux.read_mut(self.fd, inout dst)
+        if nr < 0i64 {
+            fail stream.io_error_from_linux_errno(i32.trunc(-nr))
+        }
+        usize.trunc(nr)
+    }
+}
+
+impl stream.Write for UnixStream {
+    fn write(inout self: Self, src: view [u8]) -> usize needs Alloc fails stream.IoError {
+        if Slice.len(src) == 0usize {
+            return 0usize
+        }
+        let nw = linux.send(self.fd, src, linux.MSG_NOSIGNAL)
+        if nw < 0i64 {
+            fail stream.io_error_from_linux_errno(i32.trunc(-nw))
+        }
+        usize.trunc(nw)
+    }
+
+    fn flush(inout self: Self) needs Alloc fails stream.IoError {
+        if self.fd < 0 {
+            fail stream.io_error_from_linux_errno(linux.EBADF)
+        }
     }
 }
 
@@ -519,4 +631,90 @@ test "unix socketpair passes descriptors via SCM_RIGHTS with FD_CLOEXEC" {
     assert(linux.close(pw) == 0)
     assert(UnixStream.close(inout a) == 0)
     assert(UnixStream.close(inout b) == 0)
+}
+
+fn verify_unix_stream_traits_and_timeouts() needs Alloc {
+    let (a0, b0) = UnixStream.pair() catch |_| {
+        assert(false)
+        (UnixStream.{ fd: -1 }, UnixStream.{ fd: -1 })
+    }
+    var a = a0
+    var b = b0
+    assert((UnixStream.raw_fd(in a) >= 0) and (UnixStream.raw_fd(in b) >= 0))
+    UnixStream.set_nonblocking(in a, true) catch |_| { assert(false) }
+    UnixStream.set_nonblocking(in a, false) catch |_| { assert(false) }
+
+    // Timeout on idle socket returns IoError.WouldBlock via stream.Read.
+    UnixStream.set_read_timeout_ms(in b, 30u64) catch |_| { assert(false) }
+    UnixStream.set_write_timeout_ms(in a, 500u64) catch |_| { assert(false) }
+    var tbuf = UnixEchoBuf.{ ..zeroed }
+    var tsub = Slice.sub(Slice.as_mut(inout tbuf.bytes), 0usize, 4usize)
+    var saw_timeout = false
+    let _ = (stream.read_exact(inout b, inout tsub) catch |e| {
+        saw_timeout = stream.IoError.eq(in e, in stream.IoError.WouldBlock)
+    })
+    assert(saw_timeout)
+    UnixStream.set_read_timeout_ms(in b, 0u64) catch |_| { assert(false) }
+
+    // Buffered writer, shutdown(Write), buffered reader, read_line, and copy.
+    var bw = stream.BufStreamWriter.[UnixStream].with_capacity(move a, 12usize)
+    stream.write_str(inout bw, "unix-line\nrest-bytes") catch |_| { assert(false) }
+    var a_back = stream.BufStreamWriter.[UnixStream].into_inner(move bw) catch |_| {
+        assert(false)
+        UnixStream.{ fd: -1 }
+    }
+    UnixStream.shutdown(in a_back, Shutdown.Write) catch |_| { assert(false) }
+
+    var br = stream.BufStreamReader.[UnixStream].with_capacity(move b, 8usize)
+    var line = String.new()
+    let ln = stream.read_line(inout br, inout line) catch |_| {
+        assert(false)
+        0usize
+    }
+    assert((ln == 10usize) and (String.as_str(line) == "unix-line\n"))
+
+    var sink = stream.Cursor.new()
+    let copied = stream.copy(inout br, inout sink) catch |_| {
+        assert(false)
+        0u64
+    }
+    assert((copied == 10u64) and (stream.Cursor.as_str(in sink) == "rest-bytes"))
+
+    var b_back = stream.BufStreamReader.[UnixStream].into_inner(move br)
+    assert(UnixStream.close(inout a_back) == 0)
+    assert(UnixStream.raw_fd(in a_back) == -1)
+    assert(UnixStream.close(inout b_back) == 0)
+    assert(UnixStream.raw_fd(in b_back) == -1)
+
+    // Exercise UnixListener raw_fd, timeout, and nonblocking helpers on a temporary socket path.
+    let sock_dir = make_test_sock_dir()
+    let sock_path = String.fmt("{}/opt.sock", String.as_str(sock_dir))
+    var ulis = UnixListener.bind(String.as_str(sock_path)) catch |_| {
+        assert(false)
+        UnixListener.{ fd: -1 }
+    }
+    assert(UnixListener.raw_fd(in ulis) >= 0)
+    UnixListener.set_read_timeout_ms(in ulis, 100u64) catch |_| { assert(false) }
+    UnixListener.set_read_timeout_ms(in ulis, 0u64) catch |_| { assert(false) }
+    UnixListener.set_nonblocking(in ulis, true) catch |_| { assert(false) }
+    UnixListener.set_nonblocking(in ulis, false) catch |_| { assert(false) }
+    assert(UnixListener.close(inout ulis) == 0)
+    assert(UnixListener.raw_fd(in ulis) == -1)
+    assert(linux.unlinkat(linux.AT_FDCWD, String.as_str(sock_path), 0) == 0)
+    assert(linux.unlinkat(linux.AT_FDCWD, String.as_str(sock_dir), linux.AT_REMOVEDIR) == 0)
+}
+
+test "unix stream timeouts shutdown and stream traits have zero leaks" {
+    var ta = mem.TestingAllocator.with_capacity(65536usize, 1024usize)
+    with Alloc = ta {
+        verify_unix_stream_traits_and_timeouts()
+    }
+    let st = mem.TestingAllocator.stats(in ta)
+    assert((st.alloc_count > 0usize) and (st.free_count == st.alloc_count))
+    assert((st.live_allocs == 0usize) and (st.live_bytes == 0usize))
+    assert(mem.TestingAllocator.double_free_count(in ta) == 0usize)
+    assert(mem.TestingAllocator.invalid_free_count(in ta) == 0usize)
+    let _ = (mem.TestingAllocator.check_leaks(in ta) catch |_| {
+        assert(false)
+    })
 }

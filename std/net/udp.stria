@@ -8,6 +8,11 @@ module std/net/udp
 import std/net/addr as addr
 import std/os/linux as linux
 
+const MAX_TIMEOUT_MS_U64: u64 = 0x7FFF_FFFF_FFFF_FFFFu64
+
+// Owning handle for a UDP socket descriptor on Linux x86-64.
+// Dropping UdpSocket does not close its descriptor because Stria has no user-defined Drop hooks.
+// Close handles via UdpSocket.close(inout s) or defer { let _ = UdpSocket.close(inout s) } across '?' paths.
 @flat
 pub struct UdpSocket {
     fd: i32,
@@ -18,22 +23,73 @@ struct DgramBuf {
     bytes: [u8; 64],
 }
 
+fn socket_addr_from_any(raw: linux.SockAddrAnyRaw) -> addr.SocketAddr fails i32 {
+    if raw.family == u16.trunc(linux.AF_INET) {
+        return addr.SocketAddr.V4(addr.SocketAddrV4.new(addr.IpV4.from_u32_be(raw.ipv4_be), raw.port))
+    }
+    if raw.family == u16.trunc(linux.AF_INET6) {
+        return addr.SocketAddr.V6(addr.SocketAddrV6.new(
+            addr.Ipv6Addr.from_octets(raw.ipv6),
+            raw.port,
+            raw.flowinfo,
+            raw.scope_id,
+        ))
+    }
+    fail linux.EAFNOSUPPORT
+}
+
+fn set_timeout_option(fd: i32, optname: i32, timeout_ms: u64) fails i32 {
+    if timeout_ms > MAX_TIMEOUT_MS_U64 {
+        fail linux.EINVAL
+    }
+    let rc = linux.setsockopt_timeval_ms(fd, optname, i64.trunc(timeout_ms))
+    if rc < 0 {
+        fail -rc
+    }
+}
+
 impl UdpSocket {
     // Binds an IPv4 UDP socket to sa with SOCK_CLOEXEC.
     pub fn bind(sa: addr.SocketAddrV4) -> Self fails i32 {
-        let fd = linux.socket(linux.AF_INET, linux.SOCK_DGRAM | linux.SOCK_CLOEXEC, 0)
-        if fd < 0 {
-            fail -fd
-        }
-        let brc = linux.bind_ipv4(fd, addr.IpV4.to_u32_be(sa.ip), sa.port)
-        if brc < 0 {
-            let _ = linux.close(fd)
-            fail -brc
-        }
-        Self.{ fd: fd }
+        Self.bind_addr(addr.SocketAddr.V4(sa))?
     }
 
-    // Returns the bound local socket address of s.
+    // Binds an IPv4 or IPv6 UDP socket to sa with SOCK_CLOEXEC.
+    pub fn bind_addr(sa: addr.SocketAddr) -> Self fails i32 {
+        match sa {
+            .V4(v4) => {
+                let fd = linux.socket(linux.AF_INET, linux.SOCK_DGRAM | linux.SOCK_CLOEXEC, 0)
+                if fd < 0 {
+                    fail -fd
+                }
+                let brc = linux.bind_ipv4(fd, addr.IpV4.to_u32_be(v4.ip), v4.port)
+                if brc < 0 {
+                    let _ = linux.close(fd)
+                    fail -brc
+                }
+                Self.{ fd: fd }
+            }
+            .V6(v6) => {
+                let fd = linux.socket(linux.AF_INET6, linux.SOCK_DGRAM | linux.SOCK_CLOEXEC, 0)
+                if fd < 0 {
+                    fail -fd
+                }
+                let brc = linux.bind_v6(fd, v6.ip.octets, v6.port, v6.flowinfo, v6.scope_id)
+                if brc < 0 {
+                    let _ = linux.close(fd)
+                    fail -brc
+                }
+                Self.{ fd: fd }
+            }
+        }
+    }
+
+    // Returns the underlying raw file descriptor.
+    pub fn raw_fd(in s: Self) -> i32 {
+        s.fd
+    }
+
+    // Returns the bound local IPv4 socket address of s.
     pub fn local_addr(in s: Self) -> addr.SocketAddrV4 fails i32 {
         let (rc, ip_be, port) = linux.getsockname_ipv4(s.fd)
         if rc < 0 {
@@ -42,13 +98,31 @@ impl UdpSocket {
         addr.SocketAddrV4.new(addr.IpV4.from_u32_be(ip_be), port)
     }
 
-    // Returns the bound local UDP port of s.
-    pub fn local_port(in s: Self) -> u16 fails i32 {
-        let sa = Self.local_addr(in s)?
-        sa.port
+    // Returns the bound local IPv4 or IPv6 socket address of s.
+    pub fn local_addr_any(in s: Self) -> addr.SocketAddr fails i32 {
+        let (rc, raw) = linux.getsockname_any(s.fd)
+        if rc < 0 {
+            fail -rc
+        }
+        socket_addr_from_any(raw)?
     }
 
-    // Sends a datagram to target and returns the byte count sent.
+    // Returns the connected remote peer IPv4 or IPv6 socket address of s.
+    pub fn peer_addr_any(in s: Self) -> addr.SocketAddr fails i32 {
+        let (rc, raw) = linux.getpeername_any(s.fd)
+        if rc < 0 {
+            fail -rc
+        }
+        socket_addr_from_any(raw)?
+    }
+
+    // Returns the bound local UDP port of s for either IPv4 or IPv6.
+    pub fn local_port(in s: Self) -> u16 fails i32 {
+        let sa = Self.local_addr_any(in s)?
+        addr.SocketAddr.port(in sa)
+    }
+
+    // Sends a datagram to IPv4 target and returns the byte count sent.
     pub fn send_to(in s: Self, data: view [u8], target: addr.SocketAddrV4) -> usize fails i32 {
         let nw = linux.sendto_ipv4(s.fd, data, 0, addr.IpV4.to_u32_be(target.ip), target.port)
         if nw < 0i64 {
@@ -57,13 +131,82 @@ impl UdpSocket {
         usize.trunc(nw)
     }
 
-    // Receives a datagram into buf and returns the byte count and sender address.
+    // Sends a datagram to an IPv4 or IPv6 destination and returns the byte count sent.
+    pub fn send_to_addr(in s: Self, data: view [u8], dest: addr.SocketAddr) -> usize fails i32 {
+        let nw = match dest {
+            .V4(v4) => linux.sendto_ipv4(s.fd, data, 0, addr.IpV4.to_u32_be(v4.ip), v4.port),
+            .V6(v6) => linux.sendto_v6(s.fd, data, 0, v6.ip.octets, v6.port, v6.flowinfo, v6.scope_id),
+        }
+        if nw < 0i64 {
+            fail i32.trunc(-nw)
+        }
+        usize.trunc(nw)
+    }
+
+    // Receives an IPv4 datagram into buf and returns the byte count and sender address.
     pub fn recv_from(in s: Self, inout buf: view mut [u8]) -> (usize, addr.SocketAddrV4) fails i32 {
         let (nr, ip_be, port) = linux.recvfrom_ipv4(s.fd, inout buf, 0)
         if nr < 0i64 {
             fail i32.trunc(-nr)
         }
         (usize.trunc(nr), addr.SocketAddrV4.new(addr.IpV4.from_u32_be(ip_be), port))
+    }
+
+    // Receives an IPv4 or IPv6 datagram into buf and returns the byte count and sender address.
+    pub fn recv_from_addr(in s: Self, inout buf: view mut [u8]) -> (usize, addr.SocketAddr) fails i32 {
+        let (nr, raw) = linux.recvfrom_any(s.fd, inout buf, 0)
+        if nr < 0i64 {
+            fail i32.trunc(-nr)
+        }
+        let sender = socket_addr_from_any(raw)?
+        (usize.trunc(nr), sender)
+    }
+
+    // Connects UDP socket s to default remote peer dest for send and recv.
+    pub fn connect_addr(in s: Self, dest: addr.SocketAddr) fails i32 {
+        let rc = match dest {
+            .V4(v4) => linux.connect_ipv4(s.fd, addr.IpV4.to_u32_be(v4.ip), v4.port),
+            .V6(v6) => linux.connect_v6(s.fd, v6.ip.octets, v6.port, v6.flowinfo, v6.scope_id),
+        }
+        if rc < 0 {
+            fail -rc
+        }
+    }
+
+    // Sends a datagram on a connected UDP socket and returns the byte count sent.
+    pub fn send(in s: Self, data: view [u8]) -> usize fails i32 {
+        let nw = linux.send(s.fd, data, linux.MSG_NOSIGNAL)
+        if nw < 0i64 {
+            fail i32.trunc(-nw)
+        }
+        usize.trunc(nw)
+    }
+
+    // Receives a datagram on a connected UDP socket into buf and returns the byte count received.
+    pub fn recv(in s: Self, inout buf: view mut [u8]) -> usize fails i32 {
+        let nr = linux.recv(s.fd, inout buf, 0)
+        if nr < 0i64 {
+            fail i32.trunc(-nr)
+        }
+        usize.trunc(nr)
+    }
+
+    // Sets SO_RCVTIMEO on socket s in milliseconds (0 disables the timeout).
+    pub fn set_read_timeout_ms(in s: Self, timeout_ms: u64) fails i32 {
+        set_timeout_option(s.fd, linux.SO_RCVTIMEO, timeout_ms)?
+    }
+
+    // Sets SO_SNDTIMEO on socket s in milliseconds (0 disables the timeout).
+    pub fn set_write_timeout_ms(in s: Self, timeout_ms: u64) fails i32 {
+        set_timeout_option(s.fd, linux.SO_SNDTIMEO, timeout_ms)?
+    }
+
+    // Enables or disables O_NONBLOCK on socket s.
+    pub fn set_nonblocking(in s: Self, nonblocking: bool) fails i32 {
+        let rc = linux.set_nonblocking(s.fd, nonblocking)
+        if rc < 0 {
+            fail -rc
+        }
     }
 
     // Closes socket s and marks its descriptor invalid.
@@ -129,4 +272,117 @@ test "udp loopback sockets exchange datagrams on ephemeral ports" {
 
     assert(UdpSocket.close(inout a) == 0)
     assert(UdpSocket.close(inout b) == 0)
+}
+
+test "udp dual-stack connected sockets and timeouts work on ipv4 and ipv6" {
+    var a4 = UdpSocket.bind_addr(addr.SocketAddr.V4(addr.SocketAddrV4.localhost(0u16))) catch |_| {
+        assert(false)
+        UdpSocket.{ fd: -1 }
+    }
+    var b4 = UdpSocket.bind_addr(addr.SocketAddr.V4(addr.SocketAddrV4.localhost(0u16))) catch |_| {
+        assert(false)
+        UdpSocket.{ fd: -1 }
+    }
+    let la4 = UdpSocket.local_addr_any(in a4) catch |_| {
+        assert(false)
+        addr.SocketAddr.V4(addr.SocketAddrV4.localhost(0u16))
+    }
+    let lb4 = UdpSocket.local_addr_any(in b4) catch |_| {
+        assert(false)
+        addr.SocketAddr.V4(addr.SocketAddrV4.localhost(0u16))
+    }
+
+    // Timeout on silent socket fails with EAGAIN / EWOULDBLOCK.
+    UdpSocket.set_read_timeout_ms(in b4, 30u64) catch |_| { assert(false) }
+    UdpSocket.set_write_timeout_ms(in a4, 500u64) catch |_| { assert(false) }
+    var buf = DgramBuf.{ ..zeroed }
+    var bs = Slice.as_mut(inout buf.bytes)
+    var saw_timeout = false
+    let _ = UdpSocket.recv_from_addr(in b4, inout bs) catch |e| {
+        saw_timeout = (e == linux.EAGAIN) or (e == linux.EWOULDBLOCK)
+        (0usize, lb4)
+    }
+    assert(saw_timeout)
+    UdpSocket.set_read_timeout_ms(in b4, 0u64) catch |_| { assert(false) }
+
+    // Connected UDP exchange.
+    UdpSocket.connect_addr(in a4, lb4) catch |_| { assert(false) }
+    UdpSocket.connect_addr(in b4, la4) catch |_| { assert(false) }
+    let peer_a = UdpSocket.peer_addr_any(in a4) catch |_| {
+        assert(false)
+        la4
+    }
+    assert(addr.SocketAddr.eq(in peer_a, in lb4))
+
+    assert((UdpSocket.send(in a4, "conn-v4") catch |_| {
+        assert(false)
+        0usize
+        }) == 7usize)
+    var bs2 = Slice.as_mut(inout buf.bytes)
+    let got4 = UdpSocket.recv(in b4, inout bs2) catch |_| {
+        assert(false)
+        0usize
+    }
+    assert((got4 == 7usize) and (Slice.sub(Slice.as_view(buf.bytes), 0usize, 7usize) == "conn-v4"))
+
+    // Verify 0-byte datagram transmits and receives cleanly on a connected UDP socket.
+    assert((UdpSocket.send(in a4, "") catch |_| {
+        assert(false)
+        1usize
+        }) == 0usize)
+    var bs0 = Slice.as_mut(inout buf.bytes)
+    let got0 = UdpSocket.recv(in b4, inout bs0) catch |_| {
+        assert(false)
+        1usize
+    }
+    assert(got0 == 0usize)
+
+    assert(UdpSocket.raw_fd(in a4) >= 0)
+    UdpSocket.set_nonblocking(in a4, true) catch |_| { assert(false) }
+    UdpSocket.set_nonblocking(in a4, false) catch |_| { assert(false) }
+    assert(UdpSocket.close(inout a4) == 0)
+    assert(UdpSocket.raw_fd(in a4) == -1)
+    assert(UdpSocket.close(inout b4) == 0)
+
+    // IPv6 loopback UDP exchange (skips only if kernel disables IPv6).
+    var v6_unavailable = false
+    var a6 = UdpSocket.bind_addr(addr.SocketAddr.V6(addr.SocketAddrV6.localhost(0u16))) catch |e| {
+        if (e == linux.EAFNOSUPPORT) or (e == linux.EADDRNOTAVAIL) {
+            v6_unavailable = true
+        } else {
+            assert(false)
+        }
+        UdpSocket.{ fd: -1 }
+    }
+    if !v6_unavailable {
+        var b6 = UdpSocket.bind_addr(addr.SocketAddr.V6(addr.SocketAddrV6.localhost(0u16))) catch |_| {
+            assert(false)
+            UdpSocket.{ fd: -1 }
+        }
+        let la6 = UdpSocket.local_addr_any(in a6) catch |_| {
+            assert(false)
+            addr.SocketAddr.V6(addr.SocketAddrV6.localhost(0u16))
+        }
+        let lb6 = UdpSocket.local_addr_any(in b6) catch |_| {
+            assert(false)
+            addr.SocketAddr.V6(addr.SocketAddrV6.localhost(0u16))
+        }
+        assert(addr.IpAddr.is_ipv6(in addr.SocketAddr.ip(in la6)))
+        assert(addr.SocketAddr.port(in lb6) > 0u16)
+
+        assert((UdpSocket.send_to_addr(in a6, "dgram-v6", lb6) catch |_| {
+            assert(false)
+            0usize
+            }) == 8usize)
+        var bs6 = Slice.as_mut(inout buf.bytes)
+        let (n6, src6) = UdpSocket.recv_from_addr(in b6, inout bs6) catch |_| {
+            assert(false)
+            (0usize, lb6)
+        }
+        assert((n6 == 8usize) and addr.SocketAddr.eq(in src6, in la6))
+        assert(Slice.sub(Slice.as_view(buf.bytes), 0usize, 8usize) == "dgram-v6")
+
+        assert(UdpSocket.close(inout a6) == 0)
+        assert(UdpSocket.close(inout b6) == 0)
+    }
 }

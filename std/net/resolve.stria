@@ -1,0 +1,1164 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+module std/net/resolve
+
+// Zero-libc system hostname resolver targeting Linux x86-64 via std/fs, std/dns, and std/net/udp.
+
+import std/dns as dns
+import std/fs/ops as fs
+import std/mem as mem
+import std/net/addr as addr
+import std/net/udp as udp
+import std/os/linux as linux
+import std/rand/entropy as entropy
+import std/text/str as str
+import std/traits as traits
+
+const DEFAULT_DNS_PORT: u16 = 53u16
+const MAX_STRAY_PACKETS: usize = 8usize
+const MAX_HOSTNAME_LEN: usize = 253usize
+const MAX_DNS_LABEL_LEN: usize = 63usize
+const MAX_RESOLVE_TIMEOUT_MS: u64 = 3600000u64
+const MAX_I64: i64 = 9223372036854775807i64
+
+// Classifies failures returned by hostname and socket address resolution.
+@flat
+pub enum ResolveError {
+    EmptyHost,
+    InvalidHost,
+    InvalidPort,
+    InvalidHostPort,
+    NoAddresses,
+    Timeout,
+    DnsFailed,
+    Io(i32),
+}
+
+impl traits.Eq for ResolveError {
+    pub fn eq(in a: Self, in b: Self) -> bool {
+        match a {
+            .EmptyHost => match b { .EmptyHost => true, _ => false },
+            .InvalidHost => match b { .InvalidHost => true, _ => false },
+            .InvalidPort => match b { .InvalidPort => true, _ => false },
+            .InvalidHostPort => match b { .InvalidHostPort => true, _ => false },
+            .NoAddresses => match b { .NoAddresses => true, _ => false },
+            .Timeout => match b { .Timeout => true, _ => false },
+            .DnsFailed => match b { .DnsFailed => true, _ => false },
+            .Io(ca) => match b { .Io(cb) => ca == cb, _ => false },
+        }
+    }
+}
+
+impl traits.Display for ResolveError {
+    fn fmt_display(in self: Self, inout out: String) needs Alloc {
+        match self {
+            .EmptyHost => String.push_str(inout out, "empty hostname"),
+            .InvalidHost => String.push_str(inout out, "invalid hostname"),
+            .InvalidPort => String.push_str(inout out, "invalid port"),
+            .InvalidHostPort => String.push_str(inout out, "invalid host:port"),
+            .NoAddresses => String.push_str(inout out, "no addresses found"),
+            .Timeout => String.push_str(inout out, "dns resolution timed out"),
+            .DnsFailed => String.push_str(inout out, "dns server failure"),
+            .Io(code) => {
+                String.push_str(inout out, "network io error ")
+                i32.fmt_display(in code, inout out)
+            }
+        }
+    }
+}
+
+impl traits.Debug for ResolveError {
+    fn fmt_debug(in self: Self, inout out: String) needs Alloc {
+        match self {
+            .EmptyHost => String.push_str(inout out, "ResolveError.EmptyHost"),
+            .InvalidHost => String.push_str(inout out, "ResolveError.InvalidHost"),
+            .InvalidPort => String.push_str(inout out, "ResolveError.InvalidPort"),
+            .InvalidHostPort => String.push_str(inout out, "ResolveError.InvalidHostPort"),
+            .NoAddresses => String.push_str(inout out, "ResolveError.NoAddresses"),
+            .Timeout => String.push_str(inout out, "ResolveError.Timeout"),
+            .DnsFailed => String.push_str(inout out, "ResolveError.DnsFailed"),
+            .Io(code) => {
+                String.push_str(inout out, "ResolveError.Io(")
+                i32.fmt_debug(in code, inout out)
+                String.push_str(inout out, ")")
+            }
+        }
+    }
+}
+
+@flat
+enum QueryStatus {
+    Ok,
+    NoRecords,
+    Timeout,
+    DnsFailed,
+    InvalidName,
+    Io(i32),
+}
+
+@flat
+struct TxidBuf {
+    bytes: [u8; 2],
+}
+
+@flat
+struct DnsRecvBuf {
+    bytes: [u8; 4096],
+}
+
+fn parse_port_strict(s: Str) -> Option[u16] {
+    let n = Slice.len(s)
+    if (n == 0usize) or (n > 5usize) {
+        return Option.[u16].None
+    }
+    if (n > 1usize) and (s[0usize] == '0') {
+        return Option.[u16].None
+    }
+    var acc: u32 = 0u32
+    for i in 0usize..n {
+        let ch = s[i]
+        if (ch < '0') or (ch > '9') {
+            return Option.[u16].None
+        }
+        acc = (acc * 10u32) + u32.from(ch - '0')
+        if acc > 65535u32 {
+            return Option.[u16].None
+        }
+    }
+    Option.[u16].Some(u16.trunc(acc))
+}
+
+// Splits a "host:port" or "[ipv6]:port" string into its host substring and parsed port.
+pub fn split_host_port(host_port: Str) -> (Str, u16) fails ResolveError {
+    let n = Slice.len(host_port)
+    if n == 0usize {
+        fail ResolveError.InvalidHostPort
+    }
+    if host_port[0usize] == '[' {
+        var close_idx: usize = n
+        for i in 1usize..n {
+            if host_port[i] == ']' {
+                close_idx = i
+                break
+            }
+        }
+        if (close_idx == n) or ((close_idx + 2usize) > n) or (host_port[close_idx + 1usize] != ':') {
+            fail ResolveError.InvalidHostPort
+        }
+        if close_idx == 1usize {
+            fail ResolveError.EmptyHost
+        }
+        let inner = Slice.sub(host_port, 1usize, close_idx)
+        let _ = addr.Ipv6Addr.parse(inner) catch |_| {
+            fail ResolveError.InvalidHost
+        }
+        let port = match parse_port_strict(Slice.sub(host_port, close_idx + 2usize, n)) {
+            .Some(p) => p,
+            .None => fail ResolveError.InvalidPort,
+        }
+        return (inner, port)
+    }
+
+    var colon_idx: usize = n
+    var colon_count: usize = 0usize
+    for i in 0usize..n {
+        let ch = host_port[i]
+        if (ch == '[') or (ch == ']') {
+            fail ResolveError.InvalidHostPort
+        }
+        if ch == ':' {
+            colon_idx = i
+            colon_count = colon_count + 1usize
+        }
+    }
+    if colon_count != 1usize {
+        fail ResolveError.InvalidHostPort
+    }
+    if colon_idx == 0usize {
+        fail ResolveError.EmptyHost
+    }
+    let port = match parse_port_strict(Slice.sub(host_port, colon_idx + 1usize, n)) {
+        .Some(p) => p,
+        .None => fail ResolveError.InvalidPort,
+    }
+    (Slice.sub(host_port, 0usize, colon_idx), port)
+}
+
+fn is_valid_hostname(name: Str) -> bool {
+    let n = Slice.len(name)
+    if n == 0usize {
+        return false
+    }
+    let eff_len = if name[n - 1usize] == '.' { n - 1usize } else { n }
+    if (eff_len == 0usize) or (eff_len > MAX_HOSTNAME_LEN) {
+        return false
+    }
+    if (name[0usize] == '.') or (name[eff_len - 1usize] == '.') {
+        return false
+    }
+    var label_len: usize = 0usize
+    for i in 0usize..eff_len {
+        let b = name[i]
+        if b == '.' {
+            if label_len == 0usize {
+                return false
+            }
+            label_len = 0usize
+            continue
+        }
+        if (b < 0x21u8) or (b > 0x7Eu8) or (b == ':') or (b == '[') or (b == ']') or (b == '/') or (b == '\\') {
+            return false
+        }
+        label_len = label_len + 1usize
+        if label_len > MAX_DNS_LABEL_LEN {
+            return false
+        }
+    }
+    label_len > 0usize
+}
+
+fn validate_hostname(hostname: Str) fails ResolveError {
+    if !is_valid_hostname(hostname) {
+        fail ResolveError.InvalidHost
+    }
+}
+
+fn trim_edge_dots(s: Str) -> Str {
+    let n = Slice.len(s)
+    var start: usize = 0usize
+    loop {
+        if (start >= n) or (s[start] != '.') {
+            break
+        }
+        start = start + 1usize
+    }
+    var end: usize = n
+    loop {
+        if (end <= start) or (s[end - 1usize] != '.') {
+            break
+        }
+        end = end - 1usize
+    }
+    Slice.sub(s, start, end)
+}
+
+fn try_parse_ip_literal(hostname: Str) -> Option[addr.IpAddr] fails ResolveError {
+    let n = Slice.len(hostname)
+    if n == 0usize {
+        fail ResolveError.EmptyHost
+    }
+    if hostname[0usize] == '[' {
+        if (n < 3usize) or (hostname[n - 1usize] != ']') {
+            fail ResolveError.InvalidHost
+        }
+        let inner = Slice.sub(hostname, 1usize, n - 1usize)
+        let v6 = addr.Ipv6Addr.parse(inner) catch |_| {
+            fail ResolveError.InvalidHost
+        }
+        return Option.[addr.IpAddr].Some(addr.IpAddr.V6(v6))
+    }
+    var ok = true
+    let parsed = addr.IpAddr.parse(hostname) catch |_| {
+        ok = false
+        addr.IpAddr.V4(addr.IPV4_UNSPECIFIED)
+    }
+    if ok {
+        return Option.[addr.IpAddr].Some(parsed)
+    }
+    Option.[addr.IpAddr].None
+}
+
+fn push_unique_ip(inout out: Vec[addr.IpAddr], ip: addr.IpAddr) needs Alloc {
+    let n = Vec.len(out)
+    for i in 0usize..n {
+        if addr.IpAddr.eq(in out[i], in ip) {
+            return
+        }
+    }
+    Vec.push(inout out, ip)
+}
+
+fn strip_trailing_dot(s: Str) -> Str {
+    let n = Slice.len(s)
+    if (n > 0usize) and (s[n - 1usize] == '.') {
+        Slice.sub(s, 0usize, n - 1usize)
+    } else {
+        s
+    }
+}
+
+fn count_dots(s: Str) -> u32 {
+    let eff = strip_trailing_dot(s)
+    let n = Slice.len(eff)
+    var dots: u32 = 0u32
+    for i in 0usize..n {
+        if eff[i] == '.' {
+            dots = dots + 1u32
+        }
+    }
+    dots
+}
+
+fn random_txid() -> u16 {
+    var tb = TxidBuf.{ ..zeroed }
+    var ts = Slice.as_mut(inout tb.bytes)
+    if entropy.fill(inout ts) {
+        return (u16.from(tb.bytes[0usize]) << 8u16) | u16.from(tb.bytes[1usize])
+    }
+    let ns = bitcast.[u64](linux.clock_monotonic_ns())
+    let pid = u64.from(u32.trunc(linux.getpid()))
+    u16.trunc((ns ^ (ns >> 16u64) ^ pid) & 0xFFFFu64)
+}
+
+fn question_matches(in resp: dns.Message, want_name: Str, want_qtype: u16) -> bool {
+    if Vec.len(resp.questions) != 1usize {
+        return false
+    }
+    if (resp.questions[0usize].qtype != want_qtype) or (resp.questions[0usize].qclass != dns.CLASS_IN) {
+        return false
+    }
+    let got_name = strip_trailing_dot(String.as_str(resp.questions[0usize].name))
+    let expected = strip_trailing_dot(want_name)
+    str.eq_ignore_ascii_case(got_name, expected)
+}
+
+fn query_udp_records(
+    ns_ip: addr.IpAddr,
+    ns_port: u16,
+    name: Str,
+    qtype: u16,
+    timeout_ms: u64,
+    attempts: u32,
+    inout out_ips: Vec[addr.IpAddr],
+) -> QueryStatus needs Alloc {
+    let (bind_addr, target_addr) = match ns_ip {
+        .V4(v4) => (
+            addr.SocketAddr.V4(addr.SocketAddrV4.new(addr.IPV4_UNSPECIFIED, 0u16)),
+            addr.SocketAddr.V4(addr.SocketAddrV4.new(v4, ns_port)),
+        ),
+        .V6(v6) => (
+            addr.SocketAddr.V6(addr.SocketAddrV6.new(addr.IPV6_UNSPECIFIED, 0u16, 0u32, 0u32)),
+            addr.SocketAddr.V6(addr.SocketAddrV6.new(v6, ns_port, 0u32, 0u32)),
+        ),
+    }
+
+    var sock = udp.UdpSocket.bind_addr(bind_addr) catch |e| {
+        return QueryStatus.Io(e)
+    }
+    defer {
+        let _ = udp.UdpSocket.close(inout sock)
+    }
+
+    let eff_timeout = if timeout_ms == 0u64 {
+        1000u64
+    } else if timeout_ms > MAX_RESOLVE_TIMEOUT_MS {
+        MAX_RESOLVE_TIMEOUT_MS
+    } else {
+        timeout_ms
+    }
+    let eff_attempts = if attempts == 0u32 { 1u32 } else { attempts }
+    udp.UdpSocket.set_write_timeout_ms(in sock, eff_timeout) catch |e| {
+        return QueryStatus.Io(e)
+    }
+
+    var rbuf = DnsRecvBuf.{ ..zeroed }
+    var saw_timeout = false
+
+    for _ in 0u32..eff_attempts {
+        let txid = random_txid()
+        var enc_invalid = false
+        let pkt = dns.Message.encode_query(txid, name, qtype) catch |_| {
+            enc_invalid = true
+            Vec.[u8].new()
+        }
+        if enc_invalid {
+            return QueryStatus.InvalidName
+        }
+
+        let sent = udp.UdpSocket.send_to_addr(in sock, Vec.as_slice(pkt), target_addr) catch |e| {
+            return QueryStatus.Io(e)
+        }
+        if sent != Vec.len(pkt) {
+            return QueryStatus.Io(linux.EIO)
+        }
+
+        let start_ns = linux.clock_monotonic_ns()
+        let timeout_ns = i64.trunc(eff_timeout) * 1000000i64
+        let deadline_ns = if start_ns < 0i64 {
+            0i64
+        } else if start_ns > (MAX_I64 - timeout_ns) {
+            MAX_I64
+        } else {
+            start_ns + timeout_ns
+        }
+        var cur_timeout_ms = eff_timeout
+
+        for _ in 0usize..MAX_STRAY_PACKETS {
+            udp.UdpSocket.set_read_timeout_ms(in sock, cur_timeout_ms) catch |e| {
+                return QueryStatus.Io(e)
+            }
+            var rslice = Slice.as_mut(inout rbuf.bytes)
+            var recv_err: i32 = 0
+            let (nr, peer) = udp.UdpSocket.recv_from_addr(in sock, inout rslice) catch |e| {
+                recv_err = e
+                (0usize, target_addr)
+            }
+            if recv_err != 0 {
+                if (recv_err == linux.EAGAIN) or (recv_err == linux.EWOULDBLOCK) or (recv_err == linux.ETIMEDOUT) {
+                    saw_timeout = true
+                    break
+                }
+                return QueryStatus.Io(recv_err)
+            }
+
+            let peer_ip = addr.SocketAddr.ip(in peer)
+            if addr.IpAddr.eq(in peer_ip, in ns_ip) and (addr.SocketAddr.port(in peer) == ns_port) {
+                var dec_ok = true
+                let resp = dns.Message.decode(Slice.sub(Slice.as_view(rbuf.bytes), 0usize, nr)) catch |_| {
+                    dec_ok = false
+                    dns.Message.{
+                        header: dns.Header.{
+                            id: 0u16,
+                            is_response: false,
+                            opcode: 0u8,
+                            authoritative: false,
+                            truncated: false,
+                            recursion_desired: false,
+                            recursion_available: false,
+                            rcode: dns.RCode.FormatError,
+                            qd_count: 0u16,
+                            an_count: 0u16,
+                            ns_count: 0u16,
+                            ar_count: 0u16,
+                        },
+                        questions: Vec.[dns.Question].new(),
+                        answers: Vec.[dns.Record].new(),
+                        authorities: Vec.[dns.Record].new(),
+                        additionals: Vec.[dns.Record].new(),
+                    }
+                }
+                if dec_ok and resp.header.is_response and (resp.header.opcode == 0u8) and (resp.header.id == txid) and question_matches(in resp, name, qtype) {
+                    match resp.header.rcode {
+                        .NoError => {
+                            var added: usize = 0usize
+                            let an = Vec.len(resp.answers)
+                            for i in 0usize..an {
+                                if resp.answers[i].rclass != dns.CLASS_IN {
+                                    continue
+                                }
+                                if qtype == dns.TYPE_A {
+                                    match dns.Record.as_ipv4(in resp.answers[i]) {
+                                        .Some(v4) => {
+                                            push_unique_ip(inout out_ips, addr.IpAddr.V4(v4))
+                                            added = added + 1usize
+                                        }
+                                        .None => {},
+                                    }
+                                } else if qtype == dns.TYPE_AAAA {
+                                    match dns.Record.as_ipv6(in resp.answers[i]) {
+                                        .Some(v6) => {
+                                            push_unique_ip(inout out_ips, addr.IpAddr.V6(v6))
+                                            added = added + 1usize
+                                        }
+                                        .None => {},
+                                    }
+                                }
+                            }
+                            if added > 0usize {
+                                return QueryStatus.Ok
+                            }
+                            if resp.header.truncated {
+                                return QueryStatus.DnsFailed
+                            }
+                            return QueryStatus.NoRecords
+                        }
+                        .NameError => {
+                            return QueryStatus.NoRecords
+                        }
+                        _ => {
+                            return QueryStatus.DnsFailed
+                        }
+                    }
+                }
+            }
+
+            // Recompute remaining timeout before looping after an unrelated or spoofed packet.
+            if start_ns >= 0i64 {
+                let now = linux.clock_monotonic_ns()
+                if (now < 0i64) or (now >= deadline_ns) {
+                    saw_timeout = true
+                    break
+                }
+                let rem_ns = deadline_ns - now
+                let rem_ms = u64.trunc((rem_ns / 1000000i64) + (if (rem_ns % 1000000i64) > 0i64 { 1i64 } else { 0i64 }))
+                cur_timeout_ms = if rem_ms == 0u64 { 1u64 } else { rem_ms }
+            }
+        }
+    }
+
+    if saw_timeout {
+        return QueryStatus.Timeout
+    }
+    QueryStatus.DnsFailed
+}
+
+fn build_search_candidates(hostname: Str, in cfg: dns.ResolvConfig) -> Vec[String] needs Alloc {
+    var out = Vec.[String].new()
+    let n = Slice.len(hostname)
+    let is_fqdn = (n > 0usize) and (hostname[n - 1usize] == '.')
+    let search_count = Vec.len(cfg.search)
+    if is_fqdn or (search_count == 0usize) {
+        Vec.push(inout out, String.from_str(hostname))
+        return move out
+    }
+    let try_bare_first = count_dots(hostname) >= cfg.ndots
+    if try_bare_first {
+        Vec.push(inout out, String.from_str(hostname))
+    }
+    for i in 0usize..search_count {
+        let dom = trim_edge_dots(String.as_str(cfg.search[i]))
+        let dlen = Slice.len(dom)
+        if (dlen == 0usize) or ((n + 1usize + dlen) > MAX_HOSTNAME_LEN) {
+            continue
+        }
+        var fq = String.with_capacity(n + 1usize + dlen)
+        String.push_str(inout fq, hostname)
+        String.push_str(inout fq, ".")
+        String.push_str(inout fq, dom)
+        if is_valid_hostname(String.as_str(fq)) {
+            Vec.push(inout out, move fq)
+        }
+    }
+    if !try_bare_first {
+        Vec.push(inout out, String.from_str(hostname))
+    }
+    move out
+}
+
+fn resolve_host_impl(
+    hostname: Str,
+    hosts_text: Str,
+    resolv_text: Str,
+    nameserver_port: u16,
+    timeout_ms_override: u64,
+) -> Vec[addr.IpAddr] needs Alloc fails ResolveError {
+    // 1. Fast-path IPv4 and IPv6 literals with zero syscalls, then validate hostname syntax.
+    match try_parse_ip_literal(hostname)? {
+        .Some(ip) => {
+            var one = Vec.[addr.IpAddr].with_capacity(1usize)
+            Vec.push(inout one, ip)
+            return move one
+        }
+        .None => {},
+    }
+    validate_hostname(hostname)?
+
+    // 2. Check hosts table entries before issuing network DNS queries.
+    if Slice.len(hosts_text) > 0usize {
+        let entries = dns.parse_hosts_file(hosts_text)
+        let host_ips = dns.lookup_hosts(Vec.as_slice(entries), hostname)
+        let hc = Vec.len(host_ips)
+        if hc > 0usize {
+            var dedup = Vec.[addr.IpAddr].with_capacity(hc)
+            for i in 0usize..hc {
+                push_unique_ip(inout dedup, host_ips[i])
+            }
+            return move dedup
+        }
+    }
+
+    if nameserver_port == 0u16 {
+        fail ResolveError.InvalidPort
+    }
+
+    // 3. Parse resolv.conf and query configured nameservers over UDP (A and AAAA).
+    var cfg = dns.parse_resolv_conf(resolv_text)
+    if Vec.len(cfg.nameservers) == 0usize {
+        Vec.push(inout cfg.nameservers, addr.IpAddr.V4(addr.IPV4_LOCALHOST))
+    }
+    let timeout_ms = if timeout_ms_override > 0u64 {
+        timeout_ms_override
+    } else {
+        u64.from(cfg.timeout_secs) * 1000u64
+    }
+    let candidates = build_search_candidates(hostname, in cfg)
+    let cand_count = Vec.len(candidates)
+    let ns_count = Vec.len(cfg.nameservers)
+
+    var saw_timeout = false
+    var saw_dns_failed = false
+    var saw_invalid_name = false
+    var all_candidates_clean_none = cand_count > 0usize
+    var has_io_err = false
+    var last_io_err: i32 = 0
+
+    for ci in 0usize..cand_count {
+        let cname = String.as_str(candidates[ci])
+        var cand_clean_none = false
+        for ni in 0usize..ns_count {
+            let ns_ip = cfg.nameservers[ni]
+            var results = Vec.[addr.IpAddr].new()
+            let st_a = query_udp_records(ns_ip, nameserver_port, cname, dns.TYPE_A, timeout_ms, cfg.attempts, inout results)
+
+            var a_clean_none = false
+            var skip_aaaa = false
+            match st_a {
+                .Ok => {},
+                .NoRecords => { a_clean_none = true },
+                .Timeout => {
+                    saw_timeout = true
+                    skip_aaaa = true
+                }
+                .DnsFailed => { saw_dns_failed = true },
+                .InvalidName => {
+                    saw_invalid_name = true
+                    skip_aaaa = true
+                }
+                .Io(e) => {
+                    has_io_err = true
+                    last_io_err = e
+                    skip_aaaa = true
+                }
+            }
+
+            var aaaa_clean_none = false
+            if !skip_aaaa {
+                let st_aaaa = query_udp_records(ns_ip, nameserver_port, cname, dns.TYPE_AAAA, timeout_ms, cfg.attempts, inout results)
+                match st_aaaa {
+                    .Ok => {},
+                    .NoRecords => { aaaa_clean_none = true },
+                    .Timeout => { saw_timeout = true },
+                    .DnsFailed => { saw_dns_failed = true },
+                    .InvalidName => { saw_invalid_name = true },
+                    .Io(e) => {
+                        has_io_err = true
+                        last_io_err = e
+                    }
+                }
+            }
+
+            if Vec.len(results) > 0usize {
+                return move results
+            }
+            if a_clean_none and aaaa_clean_none {
+                cand_clean_none = true
+                break
+            }
+        }
+        if !cand_clean_none {
+            all_candidates_clean_none = false
+        }
+    }
+
+    if all_candidates_clean_none {
+        fail ResolveError.NoAddresses
+    }
+    if saw_invalid_name and (!saw_timeout) {
+        fail ResolveError.InvalidHost
+    }
+    if saw_timeout {
+        fail ResolveError.Timeout
+    }
+    if saw_dns_failed {
+        fail ResolveError.DnsFailed
+    }
+    if has_io_err {
+        fail ResolveError.Io(last_io_err)
+    }
+    fail ResolveError.NoAddresses
+}
+
+// Resolves hostname using explicit hosts text, resolv.conf text, custom nameserver port, and timeout override in ms.
+// Passing timeout_ms == 0 uses timeout_secs from resolv_text.
+pub fn resolve_host_with_timeout_ms(
+    hostname: Str,
+    hosts_text: Str,
+    resolv_text: Str,
+    nameserver_port: u16,
+    timeout_ms: u64,
+) -> Vec[addr.IpAddr] needs Alloc fails ResolveError {
+    resolve_host_impl(hostname, hosts_text, resolv_text, nameserver_port, timeout_ms)?
+}
+
+// Resolves hostname using explicit hosts text, resolv.conf text, and custom nameserver port.
+pub fn resolve_host_with_config(
+    hostname: Str,
+    hosts_text: Str,
+    resolv_text: Str,
+    nameserver_port: u16,
+) -> Vec[addr.IpAddr] needs Alloc fails ResolveError {
+    resolve_host_impl(hostname, hosts_text, resolv_text, nameserver_port, 0u64)?
+}
+
+fn attach_port(in ips: Vec[addr.IpAddr], port: u16) -> Vec[addr.SocketAddr] needs Alloc {
+    let n = Vec.len(ips)
+    var out = Vec.[addr.SocketAddr].with_capacity(n)
+    for i in 0usize..n {
+        match ips[i] {
+            .V4(v4) => Vec.push(inout out, addr.SocketAddr.V4(addr.SocketAddrV4.new(v4, port))),
+            .V6(v6) => Vec.push(inout out, addr.SocketAddr.V6(addr.SocketAddrV6.new(v6, port, 0u32, 0u32))),
+        }
+    }
+    move out
+}
+
+// Resolves host and attaches port using explicit hosts text, resolv.conf text, and nameserver port.
+pub fn resolve_host_port_with_config(
+    host: Str,
+    port: u16,
+    hosts_text: Str,
+    resolv_text: Str,
+    nameserver_port: u16,
+) -> Vec[addr.SocketAddr] needs Alloc fails ResolveError {
+    let ips = resolve_host_with_config(host, hosts_text, resolv_text, nameserver_port)?
+    attach_port(in ips, port)
+}
+
+// Resolves a "host:port" or "[ipv6]:port" string using explicit hosts text, resolv.conf text, and nameserver port.
+pub fn resolve_socket_addrs_with_config(
+    host_port: Str,
+    hosts_text: Str,
+    resolv_text: Str,
+    nameserver_port: u16,
+) -> Vec[addr.SocketAddr] needs Alloc fails ResolveError {
+    let (host, port) = split_host_port(host_port)?
+    resolve_host_port_with_config(host, port, hosts_text, resolv_text, nameserver_port)?
+}
+
+// Resolves hostname via literal IP fast path, /etc/hosts, and /etc/resolv.conf nameservers.
+pub fn lookup_host(hostname: Str) -> Vec[addr.IpAddr] needs Alloc fails ResolveError {
+    match try_parse_ip_literal(hostname)? {
+        .Some(ip) => {
+            var one = Vec.[addr.IpAddr].with_capacity(1usize)
+            Vec.push(inout one, ip)
+            return move one
+        }
+        .None => {},
+    }
+    validate_hostname(hostname)?
+    let hosts_text = fs.read_to_string("/etc/hosts") catch |_| {
+        String.new()
+    }
+    let resolv_text = fs.read_to_string("/etc/resolv.conf") catch |_| {
+        String.new()
+    }
+    resolve_host_with_config(hostname, String.as_str(hosts_text), String.as_str(resolv_text), DEFAULT_DNS_PORT)?
+}
+
+// Resolves host via lookup_host and attaches port to each returned address.
+pub fn lookup_host_port(host: Str, port: u16) -> Vec[addr.SocketAddr] needs Alloc fails ResolveError {
+    let ips = lookup_host(host)?
+    attach_port(in ips, port)
+}
+
+// Parses "host:port" or "[ipv6]:port" and resolves it to one or more dual-stack SocketAddr values.
+pub fn resolve_socket_addrs(host_port: Str) -> Vec[addr.SocketAddr] needs Alloc fails ResolveError {
+    let (host, port) = split_host_port(host_port)?
+    lookup_host_port(host, port)?
+}
+
+fn verify_resolve_offline_and_timeout() needs Alloc {
+    // ResolveError Eq, Display, and Debug checks.
+    assert(ResolveError.eq(in ResolveError.Timeout, in ResolveError.Timeout))
+    assert(!ResolveError.eq(in ResolveError.Timeout, in ResolveError.NoAddresses))
+    assert(ResolveError.eq(in ResolveError.Io(11), in ResolveError.Io(11)))
+    assert(!ResolveError.eq(in ResolveError.Io(11), in ResolveError.Io(12)))
+    let disp_to = traits.to_display_string(in ResolveError.Timeout)
+    assert(String.as_str(disp_to) == "dns resolution timed out")
+    let dbg_na = traits.to_debug_string(in ResolveError.NoAddresses)
+    assert(String.as_str(dbg_na) == "ResolveError.NoAddresses")
+
+    // Fast-path IP literals require zero network syscalls.
+    let v4_ips = lookup_host("127.0.0.1") catch |_| {
+        assert(false)
+        Vec.[addr.IpAddr].new()
+    }
+    assert((Vec.len(v4_ips) == 1usize) and addr.IpAddr.eq(in v4_ips[0usize], in addr.IpAddr.V4(addr.IPV4_LOCALHOST)))
+
+    let v6_ips = lookup_host("::1") catch |_| {
+        assert(false)
+        Vec.[addr.IpAddr].new()
+    }
+    assert((Vec.len(v6_ips) == 1usize) and addr.IpAddr.eq(in v6_ips[0usize], in addr.IpAddr.V6(addr.IPV6_LOCALHOST)))
+
+    let br_v6 = lookup_host("[2001:db8::42]") catch |_| {
+        assert(false)
+        Vec.[addr.IpAddr].new()
+    }
+    let want_v6 = addr.Ipv6Addr.parse("2001:db8::42") catch |_| {
+        assert(false)
+        addr.IPV6_UNSPECIFIED
+    }
+    assert((Vec.len(br_v6) == 1usize) and addr.IpAddr.eq(in br_v6[0usize], in addr.IpAddr.V6(want_v6)))
+
+    // Reject empty host, malformed bracketed literals, and invalid hostnames upfront before I/O.
+    var saw_empty = false
+    let _ = lookup_host("") catch |e| {
+        saw_empty = ResolveError.eq(in e, in ResolveError.EmptyHost)
+        Vec.[addr.IpAddr].new()
+    }
+    assert(saw_empty)
+
+    let bad_hosts: [Str; 7] = [
+        "[not-ipv6]",
+        ".",
+        "foo..bar",
+        ".foo",
+        "foo..",
+        "bad:host",
+        "bad host",
+    ]
+    for i in 0usize..7usize {
+        var saw_inv = false
+        let _ = lookup_host(bad_hosts[i]) catch |e| {
+            saw_inv = ResolveError.eq(in e, in ResolveError.InvalidHost)
+            Vec.[addr.IpAddr].new()
+        }
+        assert(saw_inv)
+    }
+
+    // Search expansion skips oversized combined candidates without failing with InvalidHost.
+    var long_host = String.with_capacity(245usize)
+    for g in 0usize..4usize {
+        if g > 0usize {
+            String.push_str(inout long_host, ".")
+        }
+        for _ in 0usize..60usize {
+            String.push_str(inout long_host, "a")
+        }
+    }
+    let long_cfg = dns.parse_resolv_conf("search .very-long-search-domain.example.internal.\noptions ndots:1\n")
+    let long_cands = build_search_candidates(String.as_str(long_host), in long_cfg)
+    assert(Vec.len(long_cands) == 1usize)
+    assert(String.as_str(long_cands[0usize]) == String.as_str(long_host))
+
+    // split_host_port and resolve_socket_addrs on literals.
+    let (h1, p1) = split_host_port("127.0.0.1:8080") catch |_| {
+        assert(false)
+        ("", 0u16)
+    }
+    assert((h1 == "127.0.0.1") and (p1 == 8080u16))
+    let (h2, p2) = split_host_port("[::1]:443") catch |_| {
+        assert(false)
+        ("", 0u16)
+    }
+    assert((h2 == "::1") and (p2 == 443u16))
+    let (h3, p3) = split_host_port("localhost:0") catch |_| {
+        assert(false)
+        ("", 1u16)
+    }
+    assert((h3 == "localhost") and (p3 == 0u16))
+
+    let bad_hp: [Str; 11] = [
+        "",
+        "localhost",
+        ":80",
+        "[]:80",
+        "::1:80",
+        "localhost:65536",
+        "localhost:01",
+        "[127.0.0.1]:80",
+        "[localhost]:80",
+        "bad[host:80",
+        "bad]host:80",
+    ]
+    for i in 0usize..11usize {
+        var failed = false
+        let _ = split_host_port(bad_hp[i]) catch |_| {
+            failed = true
+            ("", 0u16)
+        }
+        assert(failed)
+    }
+    var saw_bracket_v4 = false
+    let _ = split_host_port("[127.0.0.1]:80") catch |e| {
+        saw_bracket_v4 = ResolveError.eq(in e, in ResolveError.InvalidHost)
+        ("", 0u16)
+    }
+    assert(saw_bracket_v4)
+    var saw_stray_br = false
+    let _ = split_host_port("bad[host:80") catch |e| {
+        saw_stray_br = ResolveError.eq(in e, in ResolveError.InvalidHostPort)
+        ("", 0u16)
+    }
+    assert(saw_stray_br)
+
+    let lit_sas = resolve_socket_addrs("[::1]:9000") catch |_| {
+        assert(false)
+        Vec.[addr.SocketAddr].new()
+    }
+    assert((Vec.len(lit_sas) == 1usize) and (addr.SocketAddr.port(in lit_sas[0usize]) == 9000u16))
+    assert(addr.IpAddr.is_ipv6(in addr.SocketAddr.ip(in lit_sas[0usize])))
+
+    // Synthetic /etc/hosts lookup returns deduplicated IPv4 and IPv6 addresses.
+    let hosts_cfg: Str = "# synthetic hosts\n127.0.0.1 api.internal API.INTERNAL\n::1 api.internal\n127.0.0.1 api.internal\n"
+    let host_sas = resolve_socket_addrs_with_config("API.INTERNAL:8443", hosts_cfg, "", 53u16) catch |_| {
+        assert(false)
+        Vec.[addr.SocketAddr].new()
+    }
+    assert(Vec.len(host_sas) == 2usize)
+    assert(addr.SocketAddr.eq(in host_sas[0usize], in addr.SocketAddr.V4(addr.SocketAddrV4.localhost(8443u16))))
+    assert(addr.SocketAddr.eq(in host_sas[1usize], in addr.SocketAddr.V6(addr.SocketAddrV6.localhost(8443u16))))
+
+    // Silent loopback UDP socket triggers ResolveError.Timeout cleanly.
+    var silent = udp.UdpSocket.bind_addr(addr.SocketAddr.V4(addr.SocketAddrV4.localhost(0u16))) catch |_| {
+        assert(false)
+        udp.UdpSocket.{ fd: -1 }
+    }
+    let silent_port = udp.UdpSocket.local_port(in silent) catch |_| {
+        assert(false)
+        0u16
+    }
+    let resolv_to: Str = "nameserver 127.0.0.1\noptions timeout:1 attempts:1\n"
+    var saw_to = false
+    let _ = resolve_host_with_timeout_ms("timeout.example.invalid", "", resolv_to, silent_port, 40u64) catch |e| {
+        saw_to = ResolveError.eq(in e, in ResolveError.Timeout)
+        Vec.[addr.IpAddr].new()
+    }
+    assert(saw_to)
+    assert(udp.UdpSocket.close(inout silent) == 0)
+}
+
+test "resolve literals hosts split_host_port timeouts and zero leaks" {
+    var ta = mem.TestingAllocator.with_capacity(131072usize, 2048usize)
+    with Alloc = ta {
+        verify_resolve_offline_and_timeout()
+    }
+    let st = mem.TestingAllocator.stats(in ta)
+    assert((st.alloc_count > 0usize) and (st.free_count == st.alloc_count))
+    assert((st.live_allocs == 0usize) and (st.live_bytes == 0usize))
+    assert(mem.TestingAllocator.double_free_count(in ta) == 0usize)
+    assert(mem.TestingAllocator.invalid_free_count(in ta) == 0usize)
+    let _ = (mem.TestingAllocator.check_leaks(in ta) catch |_| {
+        assert(false)
+    })
+}
+
+fn empty_dns_msg_test() -> dns.Message {
+    dns.Message.{
+        header: dns.Header.{
+            id: 0u16,
+            is_response: false,
+            opcode: 0u8,
+            authoritative: false,
+            truncated: false,
+            recursion_desired: false,
+            recursion_available: false,
+            rcode: dns.RCode.NoError,
+            qd_count: 0u16,
+            an_count: 0u16,
+            ns_count: 0u16,
+            ar_count: 0u16,
+        },
+        questions: Vec.[dns.Question].new(),
+        answers: Vec.[dns.Record].new(),
+        authorities: Vec.[dns.Record].new(),
+        additionals: Vec.[dns.Record].new(),
+    }
+}
+
+fn serve_mock_dns_packet(in srv: udp.UdpSocket, inject_bad_txid: bool) needs Alloc {
+    var sbuf = DnsRecvBuf.{ ..zeroed }
+    var sslice = Slice.as_mut(inout sbuf.bytes)
+    let (nr, peer) = udp.UdpSocket.recv_from_addr(in srv, inout sslice) catch |_| {
+        assert(false)
+        (0usize, addr.SocketAddr.V4(addr.SocketAddrV4.localhost(0u16)))
+    }
+    let req = dns.Message.decode(Slice.sub(Slice.as_view(sbuf.bytes), 0usize, nr)) catch |_| {
+        assert(false)
+        empty_dns_msg_test()
+    }
+    assert(Vec.len(req.questions) == 1usize)
+    let qname = String.as_str(req.questions[0usize].name)
+    let qtype = req.questions[0usize].qtype
+
+    if inject_bad_txid {
+        var bqs = Vec.[dns.Question].new()
+        Vec.push(inout bqs, dns.Question.{
+            name: String.from_str(qname),
+            qtype: qtype,
+            qclass: dns.CLASS_IN,
+        })
+        let bogus = dns.Message.{
+            header: dns.Header.{
+                id: req.header.id ^ 0xFFFFu16,
+                is_response: true,
+                opcode: 0u8,
+                authoritative: true,
+                truncated: false,
+                recursion_desired: true,
+                recursion_available: true,
+                rcode: dns.RCode.NoError,
+                qd_count: 1u16,
+                an_count: 0u16,
+                ns_count: 0u16,
+                ar_count: 0u16,
+            },
+            questions: move bqs,
+            answers: Vec.[dns.Record].new(),
+            authorities: Vec.[dns.Record].new(),
+            additionals: Vec.[dns.Record].new(),
+        }
+        let bwire = dns.Message.encode(in bogus) catch |_| {
+            assert(false)
+            Vec.[u8].new()
+        }
+        let _ = udp.UdpSocket.send_to_addr(in srv, Vec.as_slice(bwire), peer) catch |_| {
+            assert(false)
+            0usize
+        }
+    }
+
+    var rqs = Vec.[dns.Question].new()
+    Vec.push(inout rqs, dns.Question.{
+        name: String.from_str(qname),
+        qtype: qtype,
+        qclass: dns.CLASS_IN,
+    })
+    var rans = Vec.[dns.Record].new()
+    var rcode = dns.RCode.NoError
+
+    if str.eq_ignore_ascii_case(qname, "app.svc.local") {
+        if qtype == dns.TYPE_A {
+            var r4 = Vec.[u8].new()
+            Vec.push(inout r4, 10u8)
+            Vec.push(inout r4, 1u8)
+            Vec.push(inout r4, 2u8)
+            Vec.push(inout r4, 3u8)
+            Vec.push(inout rans, dns.Record.{
+                name: String.from_str(qname),
+                rtype: dns.TYPE_A,
+                rclass: dns.CLASS_IN,
+                ttl: 60u32,
+                rdata: move r4,
+            })
+        } else if qtype == dns.TYPE_AAAA {
+            let v6 = addr.Ipv6Addr.parse("2001:db8::7") catch |_| {
+                assert(false)
+                addr.IPV6_UNSPECIFIED
+            }
+            let r6 = dns.encode_aaaa(in v6)
+            Vec.push(inout rans, dns.Record.{
+                name: String.from_str(qname),
+                rtype: dns.TYPE_AAAA,
+                rclass: dns.CLASS_IN,
+                ttl: 60u32,
+                rdata: move r6,
+            })
+        }
+    } else {
+        rcode = dns.RCode.NameError
+    }
+
+    let reply = dns.Message.{
+        header: dns.Header.{
+            id: req.header.id,
+            is_response: true,
+            opcode: 0u8,
+            authoritative: true,
+            truncated: false,
+            recursion_desired: true,
+            recursion_available: true,
+            rcode: rcode,
+            qd_count: 1u16,
+            an_count: u16.trunc(Vec.len(rans)),
+            ns_count: 0u16,
+            ar_count: 0u16,
+        },
+        questions: move rqs,
+        answers: move rans,
+        authorities: Vec.[dns.Record].new(),
+        additionals: Vec.[dns.Record].new(),
+    }
+    let wire = dns.Message.encode(in reply) catch |_| {
+        assert(false)
+        Vec.[u8].new()
+    }
+    let _ = udp.UdpSocket.send_to_addr(in srv, Vec.as_slice(wire), peer) catch |_| {
+        assert(false)
+        0usize
+    }
+}
+
+test "resolve mock udp dns server returns A and AAAA over ipv4 and ipv6 nameservers" {
+    // 1. IPv4 mock UDP DNS server with search domain, txid verification, A+AAAA, and NXDOMAIN.
+    var srv4 = udp.UdpSocket.bind_addr(addr.SocketAddr.V4(addr.SocketAddrV4.localhost(0u16))) catch |_| {
+        assert(false)
+        udp.UdpSocket.{ fd: -1 }
+    }
+    udp.UdpSocket.set_read_timeout_ms(in srv4, 5000u64) catch |_| { assert(false) }
+    let port4 = udp.UdpSocket.local_port(in srv4) catch |_| {
+        assert(false)
+        0u16
+    }
+    let resolv4: Str = "nameserver 127.0.0.1\nsearch svc.local\noptions ndots:1 timeout:2 attempts:1\n"
+
+    scope |sc| {
+        let task = Scope.spawn(inout sc, par || {
+            // Serve A and AAAA for "app.svc.local" (first reply preceded by a spoofed wrong-txid packet).
+            serve_mock_dns_packet(in srv4, true)
+            serve_mock_dns_packet(in srv4, false)
+            // Serve A and AAAA for "missing.example.invalid" (NXDOMAIN).
+            serve_mock_dns_packet(in srv4, false)
+            serve_mock_dns_packet(in srv4, false)
+        })
+
+        let ips = resolve_host_with_config("app", "", resolv4, port4) catch |_| {
+            assert(false)
+            Vec.[addr.IpAddr].new()
+        }
+        assert(Vec.len(ips) == 2usize)
+        assert(addr.IpAddr.eq(in ips[0usize], in addr.IpAddr.V4(addr.IpV4.new(10u8, 1u8, 2u8, 3u8))))
+        let want_v6 = addr.Ipv6Addr.parse("2001:db8::7") catch |_| {
+            assert(false)
+            addr.IPV6_UNSPECIFIED
+        }
+        assert(addr.IpAddr.eq(in ips[1usize], in addr.IpAddr.V6(want_v6)))
+
+        var saw_nx = false
+        let _ = resolve_host_with_config("missing.example.invalid.", "", resolv4, port4) catch |e| {
+            saw_nx = ResolveError.eq(in e, in ResolveError.NoAddresses)
+            Vec.[addr.IpAddr].new()
+        }
+        assert(saw_nx)
+
+        Task.join(move task)
+    }
+    assert(udp.UdpSocket.close(inout srv4) == 0)
+
+    // 2. IPv6 nameserver loopback test (skips only if kernel disables IPv6).
+    var v6_unavailable = false
+    var srv6 = udp.UdpSocket.bind_addr(addr.SocketAddr.V6(addr.SocketAddrV6.localhost(0u16))) catch |e| {
+        if (e == linux.EAFNOSUPPORT) or (e == linux.EADDRNOTAVAIL) {
+            v6_unavailable = true
+        } else {
+            assert(false)
+        }
+        udp.UdpSocket.{ fd: -1 }
+    }
+    if !v6_unavailable {
+        udp.UdpSocket.set_read_timeout_ms(in srv6, 5000u64) catch |_| { assert(false) }
+        let port6 = udp.UdpSocket.local_port(in srv6) catch |_| {
+            assert(false)
+            0u16
+        }
+        let resolv6: Str = "nameserver ::1\noptions timeout:2 attempts:1\n"
+        scope |sc| {
+            let task6 = Scope.spawn(inout sc, par || {
+                serve_mock_dns_packet(in srv6, false)
+                serve_mock_dns_packet(in srv6, false)
+            })
+
+            let sas6 = resolve_socket_addrs_with_config("app.svc.local:9443", "", resolv6, port6) catch |_| {
+                assert(false)
+                Vec.[addr.SocketAddr].new()
+            }
+            assert(Vec.len(sas6) == 2usize)
+            assert(addr.SocketAddr.port(in sas6[0usize]) == 9443u16)
+            assert(addr.SocketAddr.port(in sas6[1usize]) == 9443u16)
+            Task.join(move task6)
+        }
+        assert(udp.UdpSocket.close(inout srv6) == 0)
+    }
+}

@@ -33,6 +33,7 @@ pub const SYS_SHUTDOWN: i64 = 48i64
 pub const SYS_BIND: i64 = 49i64
 pub const SYS_LISTEN: i64 = 50i64
 pub const SYS_GETSOCKNAME: i64 = 51i64
+pub const SYS_GETPEERNAME: i64 = 52i64
 pub const SYS_SOCKETPAIR: i64 = 53i64
 pub const SYS_SETSOCKOPT: i64 = 54i64
 pub const SYS_GETSOCKOPT: i64 = 55i64
@@ -229,14 +230,22 @@ pub const FUTEX_BITSET_MATCH_ANY: u32 = 0xFFFF_FFFFu32
 // Socket address families, types, flags, and options for Linux x86-64.
 pub const AF_UNIX: i32 = 1
 pub const AF_INET: i32 = 2
+pub const AF_INET6: i32 = 10
 pub const SOCK_STREAM: i32 = 1
 pub const SOCK_DGRAM: i32 = 2
 pub const SOCK_NONBLOCK: i32 = 0x800
 pub const SOCK_CLOEXEC: i32 = 0x80000
 pub const SOL_SOCKET: i32 = 1
+pub const IPPROTO_TCP: i32 = 6
+pub const IPPROTO_IPV6: i32 = 41
 pub const SCM_RIGHTS: i32 = 1
 pub const SO_REUSEADDR: i32 = 2
 pub const SO_ERROR: i32 = 4
+pub const SO_KEEPALIVE: i32 = 9
+pub const SO_RCVTIMEO: i32 = 20
+pub const SO_SNDTIMEO: i32 = 21
+pub const TCP_NODELAY: i32 = 1
+pub const IPV6_V6ONLY: i32 = 26
 pub const SHUT_RD: i32 = 0
 pub const SHUT_WR: i32 = 1
 pub const SHUT_RDWR: i32 = 2
@@ -245,6 +254,9 @@ pub const MSG_NOSIGNAL: i32 = 0x4000
 pub const MSG_CMSG_CLOEXEC: i32 = 0x40000000
 pub const MSGHDR_SIZE: usize = 56usize
 pub const CMSGHDR_SIZE: usize = 16usize
+pub const SOCKADDR_IN_SIZE: usize = 16usize
+pub const SOCKADDR_IN6_SIZE: usize = 28usize
+pub const TIMEVAL_SIZE: usize = 16usize
 
 // Common Linux x86-64 positive error numbers.
 pub const EPERM: i32 = 1
@@ -276,10 +288,16 @@ pub const ENOSYS: i32 = 38
 pub const ENOTEMPTY: i32 = 39
 pub const ELOOP: i32 = 40
 pub const EMSGSIZE: i32 = 90
+pub const EAFNOSUPPORT: i32 = 97
 pub const EADDRINUSE: i32 = 98
+pub const EADDRNOTAVAIL: i32 = 99
+pub const ENETUNREACH: i32 = 101
 pub const ECONNRESET: i32 = 104
+pub const ENOTCONN: i32 = 107
 pub const ETIMEDOUT: i32 = 110
 pub const ECONNREFUSED: i32 = 111
+pub const EHOSTUNREACH: i32 = 113
+pub const EINPROGRESS: i32 = 115
 
 // Linux x86-64 signal numbers, sigprocmask operations, and signalfd flags.
 pub const SIGHUP: i32 = 1
@@ -411,6 +429,61 @@ struct Poll2Buf {
 // Linux x86-64 struct sockaddr_in (16 bytes).
 @flat @align(4)
 struct SockAddrInBuf {
+    bytes: [u8; 16],
+}
+
+// Linux x86-64 struct sockaddr_in6 (28 bytes, 4-byte aligned).
+@flat @repr(C) @align(4)
+pub struct SockAddrIn6 {
+    sin6_family: u16,
+    sin6_port: u16,
+    sin6_flowinfo: u32,
+    sin6_addr: [u8; 16],
+    sin6_scope_id: u32,
+}
+
+// Linux x86-64 struct timeval (16 bytes, 8-byte aligned).
+@flat @repr(C) @align(8)
+pub struct Timeval {
+    tv_sec: i64,
+    tv_usec: i64,
+}
+
+// Decoded IPv6 socket address components returned by Linux v6 socket wrappers.
+@flat
+pub struct SockAddrV6Raw {
+    addr: [u8; 16],
+    port: u16,
+    flowinfo: u32,
+    scope_id: u32,
+}
+
+// Decoded IPv4 or IPv6 socket address components returned by dual-stack Linux wrappers.
+@flat
+pub struct SockAddrAnyRaw {
+    family: u16,
+    port: u16,
+    ipv4_be: u32,
+    ipv6: [u8; 16],
+    flowinfo: u32,
+    scope_id: u32,
+}
+
+// Raw 28-byte Linux x86-64 struct sockaddr_in6 buffer.
+@flat @align(4)
+struct SockAddrIn6Buf {
+    bytes: [u8; 28],
+}
+
+// Raw 128-byte Linux x86-64 struct sockaddr_storage buffer.
+@flat @align(8)
+struct SockAddrStorageBuf {
+    bytes: [u8; 128],
+}
+
+// Raw 16-byte Linux x86-64 struct timeval buffer.
+@flat @align(8)
+struct TimevalBuf {
     bytes: [u8; 16],
 }
 
@@ -2276,7 +2349,85 @@ pub fn getsockopt_i32(fd: i32, level: i32, optname: i32) -> (i32, i32) {
     if r < 0i64 {
         return (i32.trunc(r), 0)
     }
+    let out_len = read_le_u32(Slice.as_view(lbuf.bytes), 0usize)
+    if out_len < 4u32 {
+        return (-EINVAL, 0)
+    }
     (0, read_le_i32(Slice.as_view(vbuf.bytes), 0usize))
+}
+
+// Encodes a non-negative millisecond timeout into a 16-byte Linux x86-64 struct timeval buffer.
+pub fn encode_timeval_ms(inout dst: view mut [u8], timeout_ms: i64) -> i32 {
+    if (timeout_ms < 0i64) or (Slice.len(dst) < TIMEVAL_SIZE) {
+        return -EINVAL
+    }
+    let sec = timeout_ms / 1000i64
+    let usec = (timeout_ms % 1000i64) * 1000i64
+    write_le_i64(inout dst, 0usize, sec)
+    write_le_i64(inout dst, 8usize, usec)
+    0
+}
+
+// Decodes a 16-byte Linux x86-64 struct timeval buffer into milliseconds and returns (rc, timeout_ms).
+pub fn decode_timeval_ms(src: view [u8]) -> (i32, i64) {
+    if Slice.len(src) < TIMEVAL_SIZE {
+        return (-EINVAL, 0i64)
+    }
+    let sec = read_le_i64(src, 0usize)
+    let usec = read_le_i64(src, 8usize)
+    if (sec < 0i64) or (usec < 0i64) or (usec >= 1000000i64) {
+        return (-EINVAL, 0i64)
+    }
+    if sec > 9223372036854774i64 {
+        return (-ERANGE, 0i64)
+    }
+    (0, (sec * 1000i64) + ((usec + 999i64) / 1000i64))
+}
+
+// Sets a struct timeval socket option (SO_RCVTIMEO or SO_SNDTIMEO) in milliseconds.
+// Pass 0 to disable the timeout. Negative timeout_ms fails with -EINVAL.
+pub fn setsockopt_timeval_ms(fd: i32, optname: i32, timeout_ms: i64) -> i32 {
+    var tv = TimevalBuf.{ ..zeroed }
+    var tvm = Slice.as_mut(inout tv.bytes)
+    let enc_rc = encode_timeval_ms(inout tvm, timeout_ms)
+    if enc_rc < 0 {
+        return enc_rc
+    }
+    let ptr = Sys.slice_ptr(Slice.as_view(tv.bytes))
+    i32.trunc(Sys.syscall5(SYS_SETSOCKOPT, i64.from(fd), i64.from(SOL_SOCKET), i64.from(optname), ptr, 16i64))
+}
+
+// Reads a struct timeval socket option (SO_RCVTIMEO or SO_SNDTIMEO) and returns (rc, timeout_ms).
+pub fn getsockopt_timeval_ms(fd: i32, optname: i32) -> (i32, i64) {
+    var tv = TimevalBuf.{ ..zeroed }
+    var lbuf = IntBuf.{ ..zeroed }
+    var lm = Slice.as_mut(inout lbuf.bytes)
+    write_le_u32(inout lm, 0usize, 16u32)
+    let tv_ptr = Sys.mut_slice_ptr(Slice.as_mut(inout tv.bytes))
+    let l_ptr = Sys.mut_slice_ptr(lm)
+    let r = Sys.syscall5(SYS_GETSOCKOPT, i64.from(fd), i64.from(SOL_SOCKET), i64.from(optname), tv_ptr, l_ptr)
+    if r < 0i64 {
+        return (i32.trunc(r), 0i64)
+    }
+    let out_len = read_le_u32(Slice.as_view(lbuf.bytes), 0usize)
+    if out_len < 16u32 {
+        return (-EINVAL, 0i64)
+    }
+    decode_timeval_ms(Slice.as_view(tv.bytes))
+}
+
+// Enables or disables O_NONBLOCK on file descriptor fd via fcntl F_GETFL and F_SETFL.
+pub fn set_nonblocking(fd: i32, nonblocking: bool) -> i32 {
+    let flags = fcntl_getfl(fd)
+    if flags < 0 {
+        return flags
+    }
+    let next = if nonblocking {
+        flags | O_NONBLOCK
+    } else {
+        flags & ~O_NONBLOCK
+    }
+    fcntl_setfl(fd, next)
 }
 
 fn wait_connect_complete(fd: i32) -> i32 {
@@ -2309,12 +2460,21 @@ fn wait_connect_complete(fd: i32) -> i32 {
 // Sends bytes on a connected socket with flags, retrying EINTR.
 pub fn send(fd: i32, data: view [u8], flags: i32) -> i64 {
     let len = i64.trunc(Slice.len(data))
-    if len == 0i64 {
-        return 0i64
-    }
-    let ptr = Sys.slice_ptr(data)
+    let ptr = if len == 0i64 { 0i64 } else { Sys.slice_ptr(data) }
     loop {
         let r = Sys.syscall6(SYS_SENDTO, i64.from(fd), ptr, len, i64.from(flags), 0i64, 0i64)
+        if r != EINTR_NEG {
+            return r
+        }
+    }
+}
+
+// Receives bytes on a connected socket with flags, retrying EINTR.
+pub fn recv(fd: i32, inout buf: view mut [u8], flags: i32) -> i64 {
+    let len = i64.trunc(Slice.len(buf))
+    let ptr = if len == 0i64 { 0i64 } else { Sys.mut_slice_ptr(buf) }
+    loop {
+        let r = Sys.syscall6(SYS_RECVFROM, i64.from(fd), ptr, len, i64.from(flags), 0i64, 0i64)
         if r != EINTR_NEG {
             return r
         }
@@ -2372,7 +2532,12 @@ pub fn accept4_ipv4(fd: i32, flags: i32) -> (i32, u32, u16) {
             if r < 0i64 {
                 return (i32.trunc(r), 0u32, 0u16)
             }
+            let out_len = read_le_u32(Slice.as_view(slen.bytes), 0usize)
             let v = Slice.as_view(sa.bytes)
+            if (out_len < 16u32) or (read_le_u16(v, 0usize) != u16.trunc(AF_INET)) {
+                let _ = close(i32.trunc(r))
+                return (-EAFNOSUPPORT, 0u32, 0u16)
+            }
             return (i32.trunc(r), read_be_u32(v, 4usize), read_be_u16(v, 2usize))
         }
     }
@@ -2390,7 +2555,31 @@ pub fn getsockname_ipv4(fd: i32) -> (i32, u32, u16) {
     if r < 0i64 {
         return (i32.trunc(r), 0u32, 0u16)
     }
+    let out_len = read_le_u32(Slice.as_view(slen.bytes), 0usize)
     let v = Slice.as_view(sa.bytes)
+    if (out_len < 16u32) or (read_le_u16(v, 0usize) != u16.trunc(AF_INET)) {
+        return (-EAFNOSUPPORT, 0u32, 0u16)
+    }
+    (0, read_be_u32(v, 4usize), read_be_u16(v, 2usize))
+}
+
+// Reads the peer IPv4 address of connected socket fd and returns (rc, ip_be, port).
+pub fn getpeername_ipv4(fd: i32) -> (i32, u32, u16) {
+    var sa = SockAddrInBuf.{ ..zeroed }
+    var slen = IntBuf.{ ..zeroed }
+    var slen_m = Slice.as_mut(inout slen.bytes)
+    write_le_u32(inout slen_m, 0usize, 16u32)
+    let sa_ptr = Sys.mut_slice_ptr(Slice.as_mut(inout sa.bytes))
+    let len_ptr = Sys.mut_slice_ptr(slen_m)
+    let r = Sys.syscall3(SYS_GETPEERNAME, i64.from(fd), sa_ptr, len_ptr)
+    if r < 0i64 {
+        return (i32.trunc(r), 0u32, 0u16)
+    }
+    let out_len = read_le_u32(Slice.as_view(slen.bytes), 0usize)
+    let v = Slice.as_view(sa.bytes)
+    if (out_len < 16u32) or (read_le_u16(v, 0usize) != u16.trunc(AF_INET)) {
+        return (-EAFNOSUPPORT, 0u32, 0u16)
+    }
     (0, read_be_u32(v, 4usize), read_be_u16(v, 2usize))
 }
 
@@ -2425,8 +2614,357 @@ pub fn recvfrom_ipv4(fd: i32, inout buf: view mut [u8], flags: i32) -> (i64, u32
             if r < 0i64 {
                 return (r, 0u32, 0u16)
             }
+            let out_len = read_le_u32(Slice.as_view(slen.bytes), 0usize)
             let v = Slice.as_view(sa.bytes)
+            if (out_len < 16u32) or (read_le_u16(v, 0usize) != u16.trunc(AF_INET)) {
+                return (i64.from(-EAFNOSUPPORT), 0u32, 0u16)
+            }
             return (r, read_be_u32(v, 4usize), read_be_u16(v, 2usize))
+        }
+    }
+}
+
+fn empty_v6_raw() -> SockAddrV6Raw {
+    SockAddrV6Raw.{
+        addr: [
+            0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+            0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        ],
+        port: 0u16,
+        flowinfo: 0u32,
+        scope_id: 0u32,
+    }
+}
+
+fn empty_any_raw() -> SockAddrAnyRaw {
+    SockAddrAnyRaw.{
+        family: 0u16,
+        port: 0u16,
+        ipv4_be: 0u32,
+        ipv6: [
+            0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+            0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        ],
+        flowinfo: 0u32,
+        scope_id: 0u32,
+    }
+}
+
+// Encodes an IPv6 socket address into a 28-byte Linux x86-64 struct sockaddr_in6 buffer.
+pub fn encode_sockaddr_in6(
+    inout dst: view mut [u8],
+    ip6: [u8; 16],
+    port: u16,
+    flowinfo: u32,
+    scope_id: u32,
+) -> i32 {
+    if Slice.len(dst) < SOCKADDR_IN6_SIZE {
+        return -EINVAL
+    }
+    write_le_u16(inout dst, 0usize, u16.trunc(AF_INET6))
+    write_be_u16(inout dst, 2usize, port)
+    write_be_u32(inout dst, 4usize, flowinfo)
+    for i in 0usize..16usize {
+        dst[8usize + i] = ip6[i]
+    }
+    write_le_u32(inout dst, 24usize, scope_id)
+    0
+}
+
+// Decodes a 28-byte Linux x86-64 struct sockaddr_in6 buffer into SockAddrV6Raw.
+pub fn decode_sockaddr_in6(src: view [u8]) -> (i32, SockAddrV6Raw) {
+    if Slice.len(src) < SOCKADDR_IN6_SIZE {
+        return (-EINVAL, empty_v6_raw())
+    }
+    if read_le_u16(src, 0usize) != u16.trunc(AF_INET6) {
+        return (-EAFNOSUPPORT, empty_v6_raw())
+    }
+    var ip6: [u8; 16] = [
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    ]
+    for i in 0usize..16usize {
+        ip6[i] = src[8usize + i]
+    }
+    (0, SockAddrV6Raw.{
+        addr: ip6,
+        port: read_be_u16(src, 2usize),
+        flowinfo: read_be_u32(src, 4usize),
+        scope_id: read_le_u32(src, 24usize),
+    })
+}
+
+fn decode_sockaddr_any(src: view [u8], out_len: u32) -> (i32, SockAddrAnyRaw) {
+    if (out_len < 2u32) or (Slice.len(src) < 2usize) {
+        return (-EINVAL, empty_any_raw())
+    }
+    let fam = read_le_u16(src, 0usize)
+    if fam == u16.trunc(AF_INET) {
+        if (out_len < 16u32) or (Slice.len(src) < SOCKADDR_IN_SIZE) {
+            return (-EINVAL, empty_any_raw())
+        }
+        return (0, SockAddrAnyRaw.{
+            family: fam,
+            port: read_be_u16(src, 2usize),
+            ipv4_be: read_be_u32(src, 4usize),
+            ipv6: [
+                0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+                0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+            ],
+            flowinfo: 0u32,
+            scope_id: 0u32,
+        })
+    }
+    if fam == u16.trunc(AF_INET6) {
+        if (out_len < 28u32) or (Slice.len(src) < SOCKADDR_IN6_SIZE) {
+            return (-EINVAL, empty_any_raw())
+        }
+        let (rc, v6) = decode_sockaddr_in6(src)
+        if rc < 0 {
+            return (rc, empty_any_raw())
+        }
+        return (0, SockAddrAnyRaw.{
+            family: fam,
+            port: v6.port,
+            ipv4_be: 0u32,
+            ipv6: v6.addr,
+            flowinfo: v6.flowinfo,
+            scope_id: v6.scope_id,
+        })
+    }
+    (-EAFNOSUPPORT, empty_any_raw())
+}
+
+// Binds an IPv6 socket to 16-byte ip6, host-order port, flowinfo, and scope_id.
+pub fn bind_v6(fd: i32, ip6: [u8; 16], port: u16, flowinfo: u32, scope_id: u32) -> i32 {
+    var sa = SockAddrIn6Buf.{ ..zeroed }
+    var m = Slice.as_mut(inout sa.bytes)
+    let enc_rc = encode_sockaddr_in6(inout m, ip6, port, flowinfo, scope_id)
+    if enc_rc < 0 {
+        return enc_rc
+    }
+    let ptr = Sys.slice_ptr(Slice.as_view(sa.bytes))
+    i32.trunc(Sys.syscall3(SYS_BIND, i64.from(fd), ptr, 28i64))
+}
+
+// Connects an IPv6 socket to ip6 and host-order port, completing via poll and SO_ERROR on EINTR.
+pub fn connect_v6(fd: i32, ip6: [u8; 16], port: u16, flowinfo: u32, scope_id: u32) -> i32 {
+    var sa = SockAddrIn6Buf.{ ..zeroed }
+    var m = Slice.as_mut(inout sa.bytes)
+    let enc_rc = encode_sockaddr_in6(inout m, ip6, port, flowinfo, scope_id)
+    if enc_rc < 0 {
+        return enc_rc
+    }
+    let ptr = Sys.slice_ptr(Slice.as_view(sa.bytes))
+    let r = Sys.syscall3(SYS_CONNECT, i64.from(fd), ptr, 28i64)
+    if r == EINTR_NEG {
+        return wait_connect_complete(fd)
+    }
+    i32.trunc(r)
+}
+
+// Accepts an IPv6 connection via accept4 and returns (client_fd_or_neg_errno, peer_addr).
+pub fn accept_v6(fd: i32, flags: i32) -> (i32, SockAddrV6Raw) {
+    var sa = SockAddrIn6Buf.{ ..zeroed }
+    var slen = IntBuf.{ ..zeroed }
+    let sa_ptr = Sys.mut_slice_ptr(Slice.as_mut(inout sa.bytes))
+    loop {
+        var slen_m = Slice.as_mut(inout slen.bytes)
+        write_le_u32(inout slen_m, 0usize, 28u32)
+        let len_ptr = Sys.mut_slice_ptr(slen_m)
+        let r = Sys.syscall4(SYS_ACCEPT4, i64.from(fd), sa_ptr, len_ptr, i64.from(flags))
+        if r != EINTR_NEG {
+            if r < 0i64 {
+                return (i32.trunc(r), empty_v6_raw())
+            }
+            let out_len = read_le_u32(Slice.as_view(slen.bytes), 0usize)
+            if out_len < 28u32 {
+                let _ = close(i32.trunc(r))
+                return (-EINVAL, empty_v6_raw())
+            }
+            let (drc, v6) = decode_sockaddr_in6(Slice.as_view(sa.bytes))
+            if drc < 0 {
+                let _ = close(i32.trunc(r))
+                return (drc, empty_v6_raw())
+            }
+            return (i32.trunc(r), v6)
+        }
+    }
+}
+
+// Reads the bound IPv6 address of fd and returns (rc, local_addr).
+pub fn getsockname_v6(fd: i32) -> (i32, SockAddrV6Raw) {
+    var sa = SockAddrIn6Buf.{ ..zeroed }
+    var slen = IntBuf.{ ..zeroed }
+    var slen_m = Slice.as_mut(inout slen.bytes)
+    write_le_u32(inout slen_m, 0usize, 28u32)
+    let sa_ptr = Sys.mut_slice_ptr(Slice.as_mut(inout sa.bytes))
+    let len_ptr = Sys.mut_slice_ptr(slen_m)
+    let r = Sys.syscall3(SYS_GETSOCKNAME, i64.from(fd), sa_ptr, len_ptr)
+    if r < 0i64 {
+        return (i32.trunc(r), empty_v6_raw())
+    }
+    let out_len = read_le_u32(Slice.as_view(slen.bytes), 0usize)
+    if out_len < 28u32 {
+        return (-EINVAL, empty_v6_raw())
+    }
+    decode_sockaddr_in6(Slice.as_view(sa.bytes))
+}
+
+// Reads the peer IPv6 address of connected socket fd and returns (rc, peer_addr).
+pub fn getpeername_v6(fd: i32) -> (i32, SockAddrV6Raw) {
+    var sa = SockAddrIn6Buf.{ ..zeroed }
+    var slen = IntBuf.{ ..zeroed }
+    var slen_m = Slice.as_mut(inout slen.bytes)
+    write_le_u32(inout slen_m, 0usize, 28u32)
+    let sa_ptr = Sys.mut_slice_ptr(Slice.as_mut(inout sa.bytes))
+    let len_ptr = Sys.mut_slice_ptr(slen_m)
+    let r = Sys.syscall3(SYS_GETPEERNAME, i64.from(fd), sa_ptr, len_ptr)
+    if r < 0i64 {
+        return (i32.trunc(r), empty_v6_raw())
+    }
+    let out_len = read_le_u32(Slice.as_view(slen.bytes), 0usize)
+    if out_len < 28u32 {
+        return (-EINVAL, empty_v6_raw())
+    }
+    decode_sockaddr_in6(Slice.as_view(sa.bytes))
+}
+
+// Sends a datagram on fd to an IPv6 peer, retrying EINTR.
+pub fn sendto_v6(
+    fd: i32,
+    data: view [u8],
+    flags: i32,
+    ip6: [u8; 16],
+    port: u16,
+    flowinfo: u32,
+    scope_id: u32,
+) -> i64 {
+    var sa = SockAddrIn6Buf.{ ..zeroed }
+    var m = Slice.as_mut(inout sa.bytes)
+    let enc_rc = encode_sockaddr_in6(inout m, ip6, port, flowinfo, scope_id)
+    if enc_rc < 0 {
+        return i64.from(enc_rc)
+    }
+    let buf_ptr = if Slice.len(data) == 0usize { 0i64 } else { Sys.slice_ptr(data) }
+    let sa_ptr = Sys.slice_ptr(Slice.as_view(sa.bytes))
+    let len = i64.trunc(Slice.len(data))
+    loop {
+        let r = Sys.syscall6(SYS_SENDTO, i64.from(fd), buf_ptr, len, i64.from(flags), sa_ptr, 28i64)
+        if r != EINTR_NEG {
+            return r
+        }
+    }
+}
+
+// Receives a datagram on fd into buf and returns (bytes_or_neg_errno, src_addr_v6).
+pub fn recvfrom_v6(fd: i32, inout buf: view mut [u8], flags: i32) -> (i64, SockAddrV6Raw) {
+    var sa = SockAddrIn6Buf.{ ..zeroed }
+    var slen = IntBuf.{ ..zeroed }
+    let buf_ptr = if Slice.len(buf) == 0usize { 0i64 } else { Sys.mut_slice_ptr(buf) }
+    let sa_ptr = Sys.mut_slice_ptr(Slice.as_mut(inout sa.bytes))
+    let len = i64.trunc(Slice.len(buf))
+    loop {
+        var slen_m = Slice.as_mut(inout slen.bytes)
+        write_le_u32(inout slen_m, 0usize, 28u32)
+        let len_ptr = Sys.mut_slice_ptr(slen_m)
+        let r = Sys.syscall6(SYS_RECVFROM, i64.from(fd), buf_ptr, len, i64.from(flags), sa_ptr, len_ptr)
+        if r != EINTR_NEG {
+            if r < 0i64 {
+                return (r, empty_v6_raw())
+            }
+            let out_len = read_le_u32(Slice.as_view(slen.bytes), 0usize)
+            if out_len < 28u32 {
+                return (i64.from(-EINVAL), empty_v6_raw())
+            }
+            let (drc, v6) = decode_sockaddr_in6(Slice.as_view(sa.bytes))
+            if drc < 0 {
+                return (i64.from(drc), empty_v6_raw())
+            }
+            return (r, v6)
+        }
+    }
+}
+
+// Accepts an IPv4 or IPv6 connection via accept4 and returns (client_fd_or_neg_errno, peer_addr).
+pub fn accept4_any(fd: i32, flags: i32) -> (i32, SockAddrAnyRaw) {
+    var sa = SockAddrStorageBuf.{ ..zeroed }
+    var slen = IntBuf.{ ..zeroed }
+    let sa_ptr = Sys.mut_slice_ptr(Slice.as_mut(inout sa.bytes))
+    loop {
+        var slen_m = Slice.as_mut(inout slen.bytes)
+        write_le_u32(inout slen_m, 0usize, 128u32)
+        let len_ptr = Sys.mut_slice_ptr(slen_m)
+        let r = Sys.syscall4(SYS_ACCEPT4, i64.from(fd), sa_ptr, len_ptr, i64.from(flags))
+        if r != EINTR_NEG {
+            if r < 0i64 {
+                return (i32.trunc(r), empty_any_raw())
+            }
+            let out_len = read_le_u32(Slice.as_view(slen.bytes), 0usize)
+            let (drc, raw) = decode_sockaddr_any(Slice.as_view(sa.bytes), out_len)
+            if drc < 0 {
+                let _ = close(i32.trunc(r))
+                return (drc, empty_any_raw())
+            }
+            return (i32.trunc(r), raw)
+        }
+    }
+}
+
+// Reads the bound IPv4 or IPv6 address of fd and returns (rc, local_addr).
+pub fn getsockname_any(fd: i32) -> (i32, SockAddrAnyRaw) {
+    var sa = SockAddrStorageBuf.{ ..zeroed }
+    var slen = IntBuf.{ ..zeroed }
+    var slen_m = Slice.as_mut(inout slen.bytes)
+    write_le_u32(inout slen_m, 0usize, 128u32)
+    let sa_ptr = Sys.mut_slice_ptr(Slice.as_mut(inout sa.bytes))
+    let len_ptr = Sys.mut_slice_ptr(slen_m)
+    let r = Sys.syscall3(SYS_GETSOCKNAME, i64.from(fd), sa_ptr, len_ptr)
+    if r < 0i64 {
+        return (i32.trunc(r), empty_any_raw())
+    }
+    let out_len = read_le_u32(Slice.as_view(slen.bytes), 0usize)
+    decode_sockaddr_any(Slice.as_view(sa.bytes), out_len)
+}
+
+// Reads the peer IPv4 or IPv6 address of connected socket fd and returns (rc, peer_addr).
+pub fn getpeername_any(fd: i32) -> (i32, SockAddrAnyRaw) {
+    var sa = SockAddrStorageBuf.{ ..zeroed }
+    var slen = IntBuf.{ ..zeroed }
+    var slen_m = Slice.as_mut(inout slen.bytes)
+    write_le_u32(inout slen_m, 0usize, 128u32)
+    let sa_ptr = Sys.mut_slice_ptr(Slice.as_mut(inout sa.bytes))
+    let len_ptr = Sys.mut_slice_ptr(slen_m)
+    let r = Sys.syscall3(SYS_GETPEERNAME, i64.from(fd), sa_ptr, len_ptr)
+    if r < 0i64 {
+        return (i32.trunc(r), empty_any_raw())
+    }
+    let out_len = read_le_u32(Slice.as_view(slen.bytes), 0usize)
+    decode_sockaddr_any(Slice.as_view(sa.bytes), out_len)
+}
+
+// Receives a datagram on fd into buf and returns (bytes_or_neg_errno, src_addr_any).
+pub fn recvfrom_any(fd: i32, inout buf: view mut [u8], flags: i32) -> (i64, SockAddrAnyRaw) {
+    var sa = SockAddrStorageBuf.{ ..zeroed }
+    var slen = IntBuf.{ ..zeroed }
+    let buf_ptr = if Slice.len(buf) == 0usize { 0i64 } else { Sys.mut_slice_ptr(buf) }
+    let sa_ptr = Sys.mut_slice_ptr(Slice.as_mut(inout sa.bytes))
+    let len = i64.trunc(Slice.len(buf))
+    loop {
+        var slen_m = Slice.as_mut(inout slen.bytes)
+        write_le_u32(inout slen_m, 0usize, 128u32)
+        let len_ptr = Sys.mut_slice_ptr(slen_m)
+        let r = Sys.syscall6(SYS_RECVFROM, i64.from(fd), buf_ptr, len, i64.from(flags), sa_ptr, len_ptr)
+        if r != EINTR_NEG {
+            if r < 0i64 {
+                return (r, empty_any_raw())
+            }
+            let out_len = read_le_u32(Slice.as_view(slen.bytes), 0usize)
+            let (drc, raw) = decode_sockaddr_any(Slice.as_view(sa.bytes), out_len)
+            if drc < 0 {
+                return (i64.from(drc), empty_any_raw())
+            }
+            return (r, raw)
         }
     }
 }
@@ -3456,4 +3994,154 @@ test "linux lseek fsync fdatasync linkat fchmodat and proc readers work" {
 
     let (env_rc, _) = read_environ_checked()
     assert(env_rc == 0)
+}
+
+test "linux sockaddr_in6 timeval layouts and socket option helpers work" {
+    assert(size_of.[SockAddrIn6]() == SOCKADDR_IN6_SIZE)
+    assert(align_of.[SockAddrIn6]() == 4usize)
+    assert(offset_of.[SockAddrIn6, sin6_family]() == 0usize)
+    assert(offset_of.[SockAddrIn6, sin6_port]() == 2usize)
+    assert(offset_of.[SockAddrIn6, sin6_flowinfo]() == 4usize)
+    assert(offset_of.[SockAddrIn6, sin6_addr]() == 8usize)
+    assert(offset_of.[SockAddrIn6, sin6_scope_id]() == 24usize)
+
+    assert(size_of.[Timeval]() == TIMEVAL_SIZE)
+    assert(align_of.[Timeval]() == 8usize)
+    assert(offset_of.[Timeval, tv_sec]() == 0usize)
+    assert(offset_of.[Timeval, tv_usec]() == 8usize)
+
+    // Verify exact byte encoding and decoding for sockaddr_in6.
+    let ip6: [u8; 16] = [
+        0x20u8, 0x01u8, 0x0Du8, 0xB8u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x42u8,
+    ]
+    var sabuf = SockAddrIn6Buf.{ ..zeroed }
+    var sam = Slice.as_mut(inout sabuf.bytes)
+    assert(encode_sockaddr_in6(inout sam, ip6, 8443u16, 0x0001_0203u32, 7u32) == 0)
+    let sav = Slice.as_view(sabuf.bytes)
+    assert(read_le_u16(sav, 0usize) == u16.trunc(AF_INET6))
+    assert(read_be_u16(sav, 2usize) == 8443u16)
+    assert(read_be_u32(sav, 4usize) == 0x0001_0203u32)
+    assert((sav[8usize] == 0x20u8) and (sav[9usize] == 0x01u8) and (sav[23usize] == 0x42u8))
+    assert(read_le_u32(sav, 24usize) == 7u32)
+
+    let (drc, dec6) = decode_sockaddr_in6(sav)
+    assert(drc == 0)
+    assert((dec6.port == 8443u16) and (dec6.flowinfo == 0x0001_0203u32) and (dec6.scope_id == 7u32))
+    assert((dec6.addr[0usize] == 0x20u8) and (dec6.addr[15usize] == 0x42u8))
+
+    // Reject undersized buffer and wrong family.
+    var small = IntBuf.{ ..zeroed }
+    var sm = Slice.as_mut(inout small.bytes)
+    assert(encode_sockaddr_in6(inout sm, ip6, 80u16, 0u32, 0u32) == -EINVAL)
+    let (short_rc, _) = decode_sockaddr_in6(Slice.as_view(small.bytes))
+    assert(short_rc == -EINVAL)
+    var wrong_fam = SockAddrIn6Buf.{ ..zeroed }
+    var wfm = Slice.as_mut(inout wrong_fam.bytes)
+    write_le_u16(inout wfm, 0usize, u16.trunc(AF_INET))
+    let (wf_rc, _) = decode_sockaddr_in6(Slice.as_view(wrong_fam.bytes))
+    assert(wf_rc == -EAFNOSUPPORT)
+
+    // Verify timeval millisecond encoding, decoding, and negative rejection.
+    var tvbuf = TimevalBuf.{ ..zeroed }
+    var tvm0 = Slice.as_mut(inout tvbuf.bytes)
+    assert(encode_timeval_ms(inout tvm0, -1i64) == -EINVAL)
+    assert(encode_timeval_ms(inout tvm0, 0i64) == 0)
+    let (tv0_rc, tv0_ms) = decode_timeval_ms(Slice.as_view(tvbuf.bytes))
+    assert((tv0_rc == 0) and (tv0_ms == 0i64))
+    var tvm1 = Slice.as_mut(inout tvbuf.bytes)
+    assert(encode_timeval_ms(inout tvm1, 1250i64) == 0)
+    assert((read_le_i64(Slice.as_view(tvbuf.bytes), 0usize) == 1i64) and (read_le_i64(Slice.as_view(tvbuf.bytes), 8usize) == 250000i64))
+    let (tv1_rc, tv1_ms) = decode_timeval_ms(Slice.as_view(tvbuf.bytes))
+    assert((tv1_rc == 0) and (tv1_ms == 1250i64))
+
+    // Exercise setsockopt_timeval_ms, getsockopt_timeval_ms, setsockopt_i32, and set_nonblocking on a socket.
+    let sfd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0)
+    assert(sfd >= 0)
+    assert(setsockopt_timeval_ms(sfd, SO_RCVTIMEO, -5i64) == -EINVAL)
+    assert(setsockopt_timeval_ms(sfd, SO_RCVTIMEO, 150i64) == 0)
+    let (trc, got_ms) = getsockopt_timeval_ms(sfd, SO_RCVTIMEO)
+    assert((trc == 0) and (got_ms >= 150i64))
+    assert(setsockopt_timeval_ms(sfd, SO_RCVTIMEO, 0i64) == 0)
+    let (trc0, got_ms0) = getsockopt_timeval_ms(sfd, SO_RCVTIMEO)
+    assert((trc0 == 0) and (got_ms0 == 0i64))
+
+    assert(setsockopt_i32(sfd, IPPROTO_TCP, TCP_NODELAY, 1) == 0)
+    let (nd_rc, nd_val) = getsockopt_i32(sfd, IPPROTO_TCP, TCP_NODELAY)
+    assert((nd_rc == 0) and (nd_val != 0))
+    assert(setsockopt_i32(sfd, SOL_SOCKET, SO_KEEPALIVE, 1) == 0)
+    let (ka_rc, ka_val) = getsockopt_i32(sfd, SOL_SOCKET, SO_KEEPALIVE)
+    assert((ka_rc == 0) and (ka_val != 0))
+
+    assert(set_nonblocking(sfd, true) == 0)
+    assert((fcntl_getfl(sfd) & O_NONBLOCK) != 0)
+    assert(set_nonblocking(sfd, false) == 0)
+    assert((fcntl_getfl(sfd) & O_NONBLOCK) == 0)
+    assert(close(sfd) == 0)
+
+    // Verify 0-byte send on invalid fd returns -EBADF instead of short-circuiting.
+    assert(send(-1, "", 0) == i64.from(-EBADF))
+
+    // Exercise getpeername_ipv4 on a loopback IPv4 TCP connection.
+    let l4 = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0)
+    assert(l4 >= 0)
+    assert(bind_ipv4(l4, 0x7F000001u32, 0u16) == 0)
+    assert(listen(l4, 8) == 0)
+    let (gn4_rc, _, l4_port) = getsockname_ipv4(l4)
+    assert((gn4_rc == 0) and (l4_port > 0u16))
+    let c4 = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0)
+    assert(c4 >= 0)
+    assert(connect_ipv4(c4, 0x7F000001u32, l4_port) == 0)
+    let (a4, _, a4_port) = accept4_ipv4(l4, SOCK_CLOEXEC)
+    assert((a4 >= 0) and (a4_port > 0u16))
+    let (p4_rc, p4_ip, p4_port) = getpeername_ipv4(c4)
+    assert((p4_rc == 0) and (p4_ip == 0x7F000001u32) and (p4_port == l4_port))
+    assert(close(a4) == 0)
+    assert(close(c4) == 0)
+    assert(close(l4) == 0)
+
+    // Exercise direct v6 socket wrappers when the kernel enables IPv6 loopback.
+    let lo6: [u8; 16] = [
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8,
+    ]
+    let l6 = socket(AF_INET6, SOCK_STREAM | SOCK_CLOEXEC, 0)
+    if l6 >= 0 {
+        let b6_rc = bind_v6(l6, lo6, 0u16, 0u32, 0u32)
+        if b6_rc == 0 {
+            assert(listen(l6, 8) == 0)
+            let (gn6_rc, gn6) = getsockname_v6(l6)
+            assert((gn6_rc == 0) and (gn6.port > 0u16) and (gn6.addr[15usize] == 1u8))
+            let c6 = socket(AF_INET6, SOCK_STREAM | SOCK_CLOEXEC, 0)
+            assert(c6 >= 0)
+            assert(connect_v6(c6, lo6, gn6.port, 0u32, 0u32) == 0)
+            let (a6, peer_a6) = accept_v6(l6, SOCK_CLOEXEC)
+            assert((a6 >= 0) and (peer_a6.port > 0u16) and (peer_a6.addr[15usize] == 1u8))
+            let (p6_rc, p6) = getpeername_v6(c6)
+            assert((p6_rc == 0) and (p6.port == gn6.port) and (p6.addr[15usize] == 1u8))
+            assert(close(a6) == 0)
+            assert(close(c6) == 0)
+
+            let u6a = socket(AF_INET6, SOCK_DGRAM | SOCK_CLOEXEC, 0)
+            let u6b = socket(AF_INET6, SOCK_DGRAM | SOCK_CLOEXEC, 0)
+            assert((u6a >= 0) and (u6b >= 0))
+            assert(bind_v6(u6a, lo6, 0u16, 0u32, 0u32) == 0)
+            assert(bind_v6(u6b, lo6, 0u16, 0u32, 0u32) == 0)
+            let (u6b_rc, u6b_addr) = getsockname_v6(u6b)
+            assert((u6b_rc == 0) and (u6b_addr.port > 0u16))
+            assert(sendto_v6(u6a, "v6", 0, lo6, u6b_addr.port, 0u32, 0u32) == 2i64)
+            var rx6 = IntBuf.{ ..zeroed }
+            var rx6m = Slice.as_mut(inout rx6.bytes)
+            let (nr6, src6) = recvfrom_v6(u6b, inout rx6m, 0)
+            assert((nr6 == 2i64) and (src6.port > 0u16) and (src6.addr[15usize] == 1u8))
+            assert(Slice.sub(Slice.as_view(rx6.bytes), 0usize, 2usize) == "v6")
+            assert(close(u6a) == 0)
+            assert(close(u6b) == 0)
+        } else {
+            assert((b6_rc == -EAFNOSUPPORT) or (b6_rc == -EADDRNOTAVAIL))
+        }
+        assert(close(l6) == 0)
+    } else {
+        assert(l6 == -EAFNOSUPPORT)
+    }
 }
