@@ -2504,6 +2504,45 @@ fn wait_connect_complete(fd: i32) -> i32 {
     -so_err
 }
 
+fn wait_connect_complete_timeout_ms(fd: i32, timeout_ms: u64) -> i32 {
+    let start_ns = clock_monotonic_ns()
+    let budget_ns = i64.trunc(timeout_ms) * 1000000i64
+    var pfd = Poll1Buf.{ ..zeroed }
+    var pm = Slice.as_mut(inout pfd.bytes)
+    write_le_i32(inout pm, 0usize, fd)
+    write_le_u16(inout pm, 4usize, u16.trunc(POLLOUT))
+    write_le_u16(inout pm, 6usize, 0u16)
+    let ptr = Sys.mut_slice_ptr(pm)
+    loop {
+        let elapsed_ns = clock_monotonic_ns() - start_ns
+        if elapsed_ns >= budget_ns {
+            return -ETIMEDOUT
+        }
+        let rem_ns = budget_ns - elapsed_ns
+        let rem_ms_i64 = (rem_ns + 999999i64) / 1000000i64
+        let wait_ms = if rem_ms_i64 > 2147483647i64 { 2147483647i64 } else { rem_ms_i64 }
+        let r = Sys.syscall3(SYS_POLL, ptr, 1i64, wait_ms)
+        if r == EINTR_NEG {
+            continue
+        }
+        if r < 0i64 {
+            return i32.trunc(r)
+        }
+        if r == 0i64 {
+            return -ETIMEDOUT
+        }
+        break
+    }
+    let (grc, so_err) = getsockopt_i32(fd, SOL_SOCKET, SO_ERROR)
+    if grc < 0 {
+        return grc
+    }
+    if so_err == 0 {
+        return 0
+    }
+    -so_err
+}
+
 // Sends bytes on a connected socket with flags, retrying EINTR.
 pub fn send(fd: i32, data: view [u8], flags: i32) -> i64 {
     let len = i64.trunc(Slice.len(data))
@@ -2558,6 +2597,36 @@ pub fn connect_ipv4(fd: i32, ip_be: u32, port: u16) -> i32 {
         return wait_connect_complete(fd)
     }
     i32.trunc(r)
+}
+
+// Connects an IPv4 socket with a monotonic-clock-bounded non-blocking timeout in milliseconds.
+pub fn connect_ipv4_timeout_ms(fd: i32, ip_be: u32, port: u16, timeout_ms: u64) -> i32 {
+    if timeout_ms == 0u64 {
+        return connect_ipv4(fd, ip_be, port)
+    }
+    if timeout_ms > 2147483647u64 {
+        return -EINVAL
+    }
+    let nb_rc = set_nonblocking(fd, true)
+    if nb_rc < 0 {
+        return nb_rc
+    }
+    var sa = SockAddrInBuf.{ ..zeroed }
+    fill_sockaddr_in(inout sa, ip_be, port)
+    let ptr = Sys.slice_ptr(Slice.as_view(sa.bytes))
+    let r = Sys.syscall3(SYS_CONNECT, i64.from(fd), ptr, 16i64)
+    var res: i32 = i32.trunc(r)
+    if (r == EINTR_NEG) or (res == -EINPROGRESS) {
+        res = wait_connect_complete_timeout_ms(fd, timeout_ms)
+    }
+    let restore_rc = set_nonblocking(fd, false)
+    if res < 0 {
+        return res
+    }
+    if restore_rc < 0 {
+        return restore_rc
+    }
+    0
 }
 
 // Marks a stream socket as passive to accept incoming connections.
@@ -2808,6 +2877,48 @@ pub fn connect_v6(fd: i32, ip6: [u8; 16], port: u16, flowinfo: u32, scope_id: u3
         return wait_connect_complete(fd)
     }
     i32.trunc(r)
+}
+
+// Connects an IPv6 socket with a monotonic-clock-bounded non-blocking timeout in milliseconds.
+pub fn connect_v6_timeout_ms(
+    fd: i32,
+    ip6: [u8; 16],
+    port: u16,
+    flowinfo: u32,
+    scope_id: u32,
+    timeout_ms: u64,
+) -> i32 {
+    if timeout_ms == 0u64 {
+        return connect_v6(fd, ip6, port, flowinfo, scope_id)
+    }
+    if timeout_ms > 2147483647u64 {
+        return -EINVAL
+    }
+    let nb_rc = set_nonblocking(fd, true)
+    if nb_rc < 0 {
+        return nb_rc
+    }
+    var sa = SockAddrIn6Buf.{ ..zeroed }
+    var m = Slice.as_mut(inout sa.bytes)
+    let enc_rc = encode_sockaddr_in6(inout m, ip6, port, flowinfo, scope_id)
+    if enc_rc < 0 {
+        let _ = set_nonblocking(fd, false)
+        return enc_rc
+    }
+    let ptr = Sys.slice_ptr(Slice.as_view(sa.bytes))
+    let r = Sys.syscall3(SYS_CONNECT, i64.from(fd), ptr, 28i64)
+    var res: i32 = i32.trunc(r)
+    if (r == EINTR_NEG) or (res == -EINPROGRESS) {
+        res = wait_connect_complete_timeout_ms(fd, timeout_ms)
+    }
+    let restore_rc = set_nonblocking(fd, false)
+    if res < 0 {
+        return res
+    }
+    if restore_rc < 0 {
+        return restore_rc
+    }
+    0
 }
 
 // Accepts an IPv6 connection via accept4 and returns (client_fd_or_neg_errno, peer_addr).

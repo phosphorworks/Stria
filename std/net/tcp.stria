@@ -276,15 +276,18 @@ impl TcpStream {
         Self.connect_addr(addr.SocketAddr.V4(sa))?
     }
 
-    // Connects a TCP stream to IPv4 or IPv6 socket address sa with SOCK_CLOEXEC.
-    pub fn connect_addr(sa: addr.SocketAddr) -> Self fails i32 {
+    // Connects a TCP stream to IPv4 or IPv6 socket address sa with SOCK_CLOEXEC and an optional connect timeout in ms.
+    pub fn connect_addr_timeout_ms(sa: addr.SocketAddr, timeout_ms: u64) -> Self fails i32 {
+        if timeout_ms > 2147483647u64 {
+            fail linux.EINVAL
+        }
         match sa {
             .V4(v4) => {
                 let fd = linux.socket(linux.AF_INET, linux.SOCK_STREAM | linux.SOCK_CLOEXEC, 0)
                 if fd < 0 {
                     fail -fd
                 }
-                let rc = linux.connect_ipv4(fd, addr.IpV4.to_u32_be(v4.ip), v4.port)
+                let rc = linux.connect_ipv4_timeout_ms(fd, addr.IpV4.to_u32_be(v4.ip), v4.port, timeout_ms)
                 if rc < 0 {
                     let _ = linux.close(fd)
                     fail -rc
@@ -296,7 +299,7 @@ impl TcpStream {
                 if fd < 0 {
                     fail -fd
                 }
-                let rc = linux.connect_v6(fd, v6.ip.octets, v6.port, v6.flowinfo, v6.scope_id)
+                let rc = linux.connect_v6_timeout_ms(fd, v6.ip.octets, v6.port, v6.flowinfo, v6.scope_id, timeout_ms)
                 if rc < 0 {
                     let _ = linux.close(fd)
                     fail -rc
@@ -304,6 +307,11 @@ impl TcpStream {
                 Self.{ fd: fd }
             }
         }
+    }
+
+    // Connects a TCP stream to IPv4 or IPv6 socket address sa with SOCK_CLOEXEC.
+    pub fn connect_addr(sa: addr.SocketAddr) -> Self fails i32 {
+        Self.connect_addr_timeout_ms(sa, 0u64)?
     }
 
     // Returns the underlying raw file descriptor.
@@ -710,6 +718,39 @@ fn verify_tcp_stream_and_options() needs Alloc {
         assert(TcpStream.close(inout cli6) == 0)
         assert(TcpListener.close(inout lis6) == 0)
     }
+
+    // Exercise connect_addr_timeout_ms with a nonzero timeout and reject oversized timeouts with EINVAL.
+    var lis_to = TcpListener.bind_addr(addr.SocketAddr.V4(addr.SocketAddrV4.localhost(0u16))) catch |_| {
+        assert(false)
+        TcpListener.{ fd: -1 }
+    }
+    let to_addr = TcpListener.local_addr_any(in lis_to) catch |_| {
+        assert(false)
+        addr.SocketAddr.V4(addr.SocketAddrV4.localhost(0u16))
+    }
+    var cli_to = TcpStream.connect_addr_timeout_ms(to_addr, 500u64) catch |_| {
+        assert(false)
+        TcpStream.{ fd: -1 }
+    }
+    let (srv_to0, _) = TcpListener.accept_addr(in lis_to) catch |_| {
+        assert(false)
+        (TcpStream.{ fd: -1 }, to_addr)
+    }
+    var srv_to = srv_to0
+    TcpStream.write_all(in cli_to, "to-ok") catch |_| { assert(false) }
+    var rbuf_to = EchoBuf.{ ..zeroed }
+    let nto = read_exact_test(in srv_to, inout rbuf_to, 5usize)
+    assert((nto == 5usize) and (Slice.sub(Slice.as_view(rbuf_to.bytes), 0usize, 5usize) == "to-ok"))
+    assert(TcpStream.close(inout srv_to) == 0)
+    assert(TcpStream.close(inout cli_to) == 0)
+
+    var saw_oversized_einval = false
+    let _ = TcpStream.connect_addr_timeout_ms(to_addr, 2147483648u64) catch |e| {
+        saw_oversized_einval = (e == linux.EINVAL)
+        TcpStream.{ fd: -1 }
+    }
+    assert(saw_oversized_einval)
+    assert(TcpListener.close(inout lis_to) == 0)
 }
 
 test "tcp dual-stack options timeouts shutdown and stream traits have zero leaks" {

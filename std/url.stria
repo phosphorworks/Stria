@@ -4,6 +4,7 @@
 module std/url
 
 import std/encoding/percent as percent
+import std/mem as mem
 import std/slice as slice
 import std/text/str as str
 import std/text/utf8 as utf8
@@ -21,6 +22,7 @@ const MAX_U32: u32 = 0xFFFFFFFFu32
 const MAX_LABEL_LEN: usize = 63usize
 const MAX_DOMAIN_LEN: usize = 253usize
 
+@flat
 pub enum UrlError {
     InvalidScheme,
     InvalidHost,
@@ -29,6 +31,48 @@ pub enum UrlError {
     InvalidPath,
     InvalidPercent,
     InvalidInput,
+}
+
+impl traits.Eq for UrlError {
+    pub fn eq(in a: Self, in b: Self) -> bool {
+        match a {
+            .InvalidScheme => match b { .InvalidScheme => true, _ => false },
+            .InvalidHost => match b { .InvalidHost => true, _ => false },
+            .InvalidPort => match b { .InvalidPort => true, _ => false },
+            .InvalidPunycode => match b { .InvalidPunycode => true, _ => false },
+            .InvalidPath => match b { .InvalidPath => true, _ => false },
+            .InvalidPercent => match b { .InvalidPercent => true, _ => false },
+            .InvalidInput => match b { .InvalidInput => true, _ => false },
+        }
+    }
+}
+
+impl traits.Display for UrlError {
+    fn fmt_display(in self: Self, inout out: String) needs Alloc {
+        match self {
+            .InvalidScheme => String.push_str(inout out, "invalid URL scheme"),
+            .InvalidHost => String.push_str(inout out, "invalid URL host"),
+            .InvalidPort => String.push_str(inout out, "invalid URL port"),
+            .InvalidPunycode => String.push_str(inout out, "invalid URL punycode"),
+            .InvalidPath => String.push_str(inout out, "invalid URL path"),
+            .InvalidPercent => String.push_str(inout out, "invalid URL percent encoding"),
+            .InvalidInput => String.push_str(inout out, "invalid URL input"),
+        }
+    }
+}
+
+impl traits.Debug for UrlError {
+    fn fmt_debug(in self: Self, inout out: String) needs Alloc {
+        match self {
+            .InvalidScheme => String.push_str(inout out, "UrlError.InvalidScheme"),
+            .InvalidHost => String.push_str(inout out, "UrlError.InvalidHost"),
+            .InvalidPort => String.push_str(inout out, "UrlError.InvalidPort"),
+            .InvalidPunycode => String.push_str(inout out, "UrlError.InvalidPunycode"),
+            .InvalidPath => String.push_str(inout out, "UrlError.InvalidPath"),
+            .InvalidPercent => String.push_str(inout out, "UrlError.InvalidPercent"),
+            .InvalidInput => String.push_str(inout out, "UrlError.InvalidInput"),
+        }
+    }
 }
 
 pub struct Url {
@@ -86,19 +130,24 @@ fn is_scheme_char(b: u8) -> bool {
     is_ascii_alpha(b) or is_ascii_digit(b) or (b == '+') or (b == '-') or (b == '.')
 }
 
-fn is_special_scheme(scheme: Str) -> bool {
-    (scheme == "http") or (scheme == "https") or (scheme == "ws") or (scheme == "wss") or (scheme == "ftp")
+// Reports whether scheme is one of the network special schemes (http, https, ws, wss, ftp).
+pub fn is_special_scheme(scheme: Str) -> bool {
+    str.eq_ignore_ascii_case(scheme, "http") or
+        str.eq_ignore_ascii_case(scheme, "https") or
+        str.eq_ignore_ascii_case(scheme, "ws") or
+        str.eq_ignore_ascii_case(scheme, "wss") or
+        str.eq_ignore_ascii_case(scheme, "ftp")
 }
 
 // Returns the default port for known URL schemes, or 0 for unknown schemes.
 pub fn default_port(scheme: Str) -> u16 {
-    if (scheme == "http") or (scheme == "ws") {
+    if str.eq_ignore_ascii_case(scheme, "http") or str.eq_ignore_ascii_case(scheme, "ws") {
         return 80u16
     }
-    if (scheme == "https") or (scheme == "wss") {
+    if str.eq_ignore_ascii_case(scheme, "https") or str.eq_ignore_ascii_case(scheme, "wss") {
         return 443u16
     }
-    if scheme == "ftp" {
+    if str.eq_ignore_ascii_case(scheme, "ftp") {
         return 21u16
     }
     0u16
@@ -744,6 +793,115 @@ fn validate_and_lower_ipv6(inner: Str) -> String needs Alloc fails UrlError {
     String.from_str(Vec.as_slice(out))
 }
 
+fn is_valid_ipv6_inner(inner: Str) -> bool {
+    let n = Slice.len(inner)
+    if (n < 2usize) or (n > 45usize) {
+        return false
+    }
+    var groups: usize = 0usize
+    var seen_compress = false
+    var pos: usize = 0usize
+
+    if inner[0usize] == ':' {
+        if (n < 2usize) or (inner[1usize] != ':') {
+            return false
+        }
+        seen_compress = true
+        pos = 2usize
+    }
+
+    loop {
+        if pos >= n {
+            break
+        }
+        var end = pos
+        var saw_dot = false
+        loop {
+            if (end >= n) or (inner[end] == ':') {
+                break
+            }
+            if inner[end] == '.' {
+                saw_dot = true
+            }
+            end = end + 1usize
+        }
+        if saw_dot {
+            if (end != n) or (!parse_ipv4_tail(Slice.sub(inner, pos, n))) {
+                return false
+            }
+            groups = groups + 2usize
+            pos = n
+            break
+        }
+        let glen = end - pos
+        if (glen == 0usize) or (glen > 4usize) {
+            return false
+        }
+        for i in pos..end {
+            if !is_ascii_hex(inner[i]) {
+                return false
+            }
+        }
+        groups = groups + 1usize
+        if end >= n {
+            break
+        }
+        if (end + 1usize) >= n {
+            return false
+        }
+        if inner[end + 1usize] == ':' {
+            if seen_compress {
+                return false
+            }
+            seen_compress = true
+            pos = end + 2usize
+            if (pos < n) and (inner[pos] == ':') {
+                return false
+            }
+        } else {
+            pos = end + 1usize
+        }
+    }
+
+    if seen_compress {
+        groups < 8usize
+    } else {
+        groups == 8usize
+    }
+}
+
+// Reports whether host is a valid bracketed IPv6 literal such as "[::1]".
+pub fn is_ipv6_host(host: Str) -> bool {
+    let n = Slice.len(host)
+    if (n < 4usize) or (host[0usize] != '[') or (host[n - 1usize] != ']') {
+        return false
+    }
+    is_valid_ipv6_inner(Slice.sub(host, 1usize, n - 1usize))
+}
+
+// Validates and formats an IPv6 literal (bare or bracketed) in lowercase bracketed URL host form.
+pub fn bracket_ipv6_host(host: Str) -> String needs Alloc fails UrlError {
+    let n = Slice.len(host)
+    if n < 2usize {
+        fail UrlError.InvalidHost
+    }
+    if (host[0usize] == '[') or (host[n - 1usize] == ']') {
+        if (n < 4usize) or (host[0usize] != '[') or (host[n - 1usize] != ']') {
+            fail UrlError.InvalidHost
+        }
+        return validate_and_lower_ipv6(Slice.sub(host, 1usize, n - 1usize))?
+    }
+    validate_and_lower_ipv6(host)?
+}
+
+// Strips outer square brackets from a valid bracketed IPv6 host literal, or returns host unchanged.
+pub fn unbracket_ipv6_host(host: Str) -> Str {
+    if is_ipv6_host(host) {
+        return Slice.sub(host, 1usize, Slice.len(host) - 1usize)
+    }
+    host
+}
+
 fn parse_port_str(s: Str) -> u16 fails UrlError {
     let n = Slice.len(s)
     if n == 0usize {
@@ -1167,6 +1325,546 @@ impl Url {
             String.push_str(inout out, String.as_str(u.fragment))
         }
         move out
+    }
+
+    // Reports whether u uses one of the network special schemes.
+    pub fn is_special_scheme(in u: Url) -> bool {
+        is_special_scheme(String.as_str(u.scheme))
+    }
+
+    // Returns the host component of u (preserving brackets on IPv6 literals).
+    pub fn host_str(in u: Url) -> Str {
+        String.as_str(u.host)
+    }
+
+    // Returns the host component of u with outer IPv6 square brackets stripped.
+    pub fn host_unbracketed(in u: Url) -> Str {
+        unbracket_ipv6_host(String.as_str(u.host))
+    }
+
+    // Formats the host and explicit non-default port for HTTP Host headers.
+    pub fn authority_host_port(in u: Url) -> String needs Alloc {
+        let host_s = String.as_str(u.host)
+        let scheme_s = String.as_str(u.scheme)
+        var out = String.with_capacity(Slice.len(host_s) + 8usize)
+        String.push_str(inout out, host_s)
+        if u.has_port {
+            let def_p = default_port(scheme_s)
+            if (def_p == 0u16) or (u.port != def_p) {
+                let ps = String.fmt(":{}", u64.from(u.port))
+                String.push_str(inout out, String.as_str(ps))
+            }
+        }
+        move out
+    }
+
+    // Returns the RFC 9112 origin-form request target (path plus optional query, never fragment).
+    pub fn request_target(in u: Url) -> String needs Alloc {
+        let p = String.as_str(u.path)
+        let base_p = if Slice.len(p) == 0usize { "/" } else { p }
+        var out = String.with_capacity(Slice.len(base_p) + String.len(u.query) + 2usize)
+        String.push_str(inout out, base_p)
+        if u.has_query {
+            String.push_str(inout out, "?")
+            String.push_str(inout out, String.as_str(u.query))
+        }
+        move out
+    }
+
+    // Returns the RFC 6454 tuple origin ("scheme://host[:port]") for special schemes, or "null".
+    pub fn origin(in u: Url) -> String needs Alloc {
+        let scheme_s = String.as_str(u.scheme)
+        let host_s = String.as_str(u.host)
+        if (!is_special_scheme(scheme_s)) or (Slice.len(host_s) == 0usize) {
+            return String.from_str("null")
+        }
+        var out = String.with_capacity(Slice.len(scheme_s) + 3usize + Slice.len(host_s) + 8usize)
+        String.push_str(inout out, scheme_s)
+        String.push_str(inout out, "://")
+        String.push_str(inout out, host_s)
+        if u.has_port {
+            let def_p = default_port(scheme_s)
+            if (def_p == 0u16) or (u.port != def_p) {
+                let ps = String.fmt(":{}", u64.from(u.port))
+                String.push_str(inout out, String.as_str(ps))
+            }
+        }
+        move out
+    }
+
+    // Returns the first raw query parameter value matching key without allocating.
+    pub fn query_get(in u: Url, key: Str) -> Option[Str] {
+        if !u.has_query {
+            return Option.[Str].None
+        }
+        let s = String.as_str(u.query)
+        let n = Slice.len(s)
+        if n == 0usize {
+            return Option.[Str].None
+        }
+        var pos: usize = 0usize
+        loop {
+            var end = pos
+            loop {
+                if (end >= n) or (s[end] == '&') {
+                    break
+                }
+                end = end + 1usize
+            }
+            if end > pos {
+                let part = Slice.sub(s, pos, end)
+                match find_byte(part, '=') {
+                    .Some(eq) => {
+                        if Slice.sub(part, 0usize, eq) == key {
+                            return Option.[Str].Some(Slice.sub(part, eq + 1usize, Slice.len(part)))
+                        }
+                    }
+                    .None => {
+                        if part == key {
+                            return Option.[Str].Some("")
+                        }
+                    }
+                }
+            }
+            if end >= n {
+                break
+            }
+            pos = end + 1usize
+        }
+        Option.[Str].None
+    }
+
+    // Returns the first percent-decoded query parameter value whose decoded key matches key.
+    pub fn query_get_decoded(in u: Url, key: Str) -> Option[String] needs Alloc fails UrlError {
+        if !u.has_query {
+            return Option.[String].None
+        }
+        let params = parse_query(String.as_str(u.query))?
+        let n = Vec.len(params)
+        for i in 0usize..n {
+            if String.as_str(params[i].key) == key {
+                return Option.[String].Some(String.from_str(String.as_str(params[i].value)))
+            }
+        }
+        Option.[String].None
+    }
+
+    // Returns all percent-decoded query parameter values whose decoded key matches key.
+    pub fn query_get_all(in u: Url, key: Str) -> Vec[String] needs Alloc fails UrlError {
+        var out = Vec.[String].new()
+        if !u.has_query {
+            return move out
+        }
+        let params = parse_query(String.as_str(u.query))?
+        let n = Vec.len(params)
+        for i in 0usize..n {
+            if String.as_str(params[i].key) == key {
+                Vec.push(inout out, String.from_str(String.as_str(params[i].value)))
+            }
+        }
+        move out
+    }
+
+    // Converts an absolute POSIX file path into a canonical file:// URL.
+    // Rejects empty, relative, non-UTF-8, or control-byte paths.
+    pub fn from_file_path(path: Str) -> Url needs Alloc fails UrlError {
+        validate_raw_input(path)?
+        let n = Slice.len(path)
+        if (n == 0usize) or (path[0usize] != '/') {
+            fail UrlError.InvalidPath
+        }
+        let norm = normalize_path(path)
+        let encoded = percent.encode_path(String.as_str(norm))
+        Url.{
+            scheme: String.from_str("file"),
+            has_authority: true,
+            username: String.new(),
+            password: String.new(),
+            host: String.new(),
+            has_port: false,
+            port: 0u16,
+            path: move encoded,
+            has_query: false,
+            query: String.new(),
+            has_fragment: false,
+            fragment: String.new(),
+        }
+    }
+
+    // Converts a local file:// URL back into an absolute POSIX file path.
+    // Rejects non-file schemes, remote hosts, userinfo, ports, query/fragment, encoded slashes, control bytes, and ".." segments.
+    pub fn to_file_path(in u: Url) -> String needs Alloc fails UrlError {
+        if !str.eq_ignore_ascii_case(String.as_str(u.scheme), "file") {
+            fail UrlError.InvalidScheme
+        }
+        let h = String.as_str(u.host)
+        if (Slice.len(h) > 0usize) and (!str.eq_ignore_ascii_case(h, "localhost")) {
+            fail UrlError.InvalidHost
+        }
+        if (String.len(u.username) > 0usize) or (String.len(u.password) > 0usize) or u.has_port {
+            fail UrlError.InvalidHost
+        }
+        if u.has_query or u.has_fragment {
+            fail UrlError.InvalidPath
+        }
+        let p = String.as_str(u.path)
+        let pn = Slice.len(p)
+        if (pn == 0usize) or (p[0usize] != '/') {
+            fail UrlError.InvalidPath
+        }
+        var pi: usize = 0usize
+        loop {
+            if (pi + 2usize) >= pn {
+                break
+            }
+            if (p[pi] == '%') and (p[pi + 1usize] == '2') and ((p[pi + 2usize] == 'f') or (p[pi + 2usize] == 'F')) {
+                fail UrlError.InvalidPath
+            }
+            pi = pi + 1usize
+        }
+        let decoded = percent.decode(p) catch |_| {
+            fail UrlError.InvalidPercent
+        }
+        let dec_s = String.as_str(decoded)
+        let dn = Slice.len(dec_s)
+        if (dn == 0usize) or (dec_s[0usize] != '/') {
+            fail UrlError.InvalidPath
+        }
+        var seg_start: usize = 1usize
+        for i in 0usize..dn {
+            let b = dec_s[i]
+            if (b < 0x20u8) or (b == 0x7Fu8) {
+                fail UrlError.InvalidPath
+            }
+            if (i > 0usize) and (b == '/') {
+                let seg = Slice.sub(dec_s, seg_start, i)
+                if seg == ".." {
+                    fail UrlError.InvalidPath
+                }
+                seg_start = i + 1usize
+            }
+        }
+        if Slice.sub(dec_s, seg_start, dn) == ".." {
+            fail UrlError.InvalidPath
+        }
+        move decoded
+    }
+}
+
+// Mutable builder for constructing and modifying canonical Url values.
+pub struct UrlBuilder {
+    scheme: String,
+    has_authority: bool,
+    username: String,
+    password: String,
+    host: String,
+    has_port: bool,
+    port: u16,
+    path: String,
+    has_query: bool,
+    query: String,
+    has_fragment: bool,
+    fragment: String,
+}
+
+fn validate_scheme_str(scheme: Str) fails UrlError {
+    let n = Slice.len(scheme)
+    if (n == 0usize) or (!is_ascii_alpha(scheme[0usize])) {
+        fail UrlError.InvalidScheme
+    }
+    for i in 1usize..n {
+        if !is_scheme_char(scheme[i]) {
+            fail UrlError.InvalidScheme
+        }
+    }
+}
+
+fn validate_userinfo_component(s: Str, is_username: bool) fails UrlError {
+    validate_raw_input(s)?
+    let n = Slice.len(s)
+    for i in 0usize..n {
+        let b = s[i]
+        if (b == '@') or (b == '/') or (b == '?') or (b == '#') or (b == ' ') or (b == '\\') {
+            fail UrlError.InvalidInput
+        }
+        if is_username and (b == ':') {
+            fail UrlError.InvalidInput
+        }
+    }
+}
+
+impl UrlBuilder {
+    // Creates a new UrlBuilder starting with scheme.
+    pub fn new(scheme: Str) -> Self needs Alloc {
+        Self.{
+            scheme: String.from_str(scheme),
+            has_authority: is_special_scheme(scheme),
+            username: String.new(),
+            password: String.new(),
+            host: String.new(),
+            has_port: false,
+            port: 0u16,
+            path: String.new(),
+            has_query: false,
+            query: String.new(),
+            has_fragment: false,
+            fragment: String.new(),
+        }
+    }
+
+    // Creates a UrlBuilder initialized from an existing Url.
+    pub fn from_url(in u: Url) -> Self needs Alloc {
+        Self.{
+            scheme: String.from_str(String.as_str(u.scheme)),
+            has_authority: u.has_authority,
+            username: String.from_str(String.as_str(u.username)),
+            password: String.from_str(String.as_str(u.password)),
+            host: String.from_str(String.as_str(u.host)),
+            has_port: u.has_port,
+            port: u.port,
+            path: String.from_str(String.as_str(u.path)),
+            has_query: u.has_query,
+            query: String.from_str(String.as_str(u.query)),
+            has_fragment: u.has_fragment,
+            fragment: String.from_str(String.as_str(u.fragment)),
+        }
+    }
+
+    // Parses raw into a UrlBuilder.
+    pub fn parse(raw: Str) -> Self needs Alloc fails UrlError {
+        let u = Url.parse(raw)?
+        Self.from_url(in u)
+    }
+
+    // Replaces the URL scheme.
+    pub fn set_scheme(inout b: Self, scheme: Str) needs Alloc {
+        b.scheme = String.from_str(scheme)
+        if is_special_scheme(scheme) {
+            b.has_authority = true
+        }
+    }
+
+    // Sets the authority username.
+    pub fn set_username(inout b: Self, username: Str) needs Alloc {
+        b.username = String.from_str(username)
+        if Slice.len(username) > 0usize {
+            b.has_authority = true
+        }
+    }
+
+    // Sets the authority password.
+    pub fn set_password(inout b: Self, password: Str) needs Alloc {
+        b.password = String.from_str(password)
+        if Slice.len(password) > 0usize {
+            b.has_authority = true
+        }
+    }
+
+    // Clears both username and password.
+    pub fn clear_userinfo(inout b: Self) {
+        String.clear(inout b.username)
+        String.clear(inout b.password)
+    }
+
+    // Sets the host (domain name, IPv4, bare IPv6, or bracketed IPv6).
+    pub fn set_host(inout b: Self, host: Str) needs Alloc {
+        b.host = String.from_str(host)
+        if Slice.len(host) > 0usize {
+            b.has_authority = true
+        }
+    }
+
+    // Sets an explicit port number.
+    pub fn set_port(inout b: Self, port: u16) {
+        b.has_port = true
+        b.port = port
+        b.has_authority = true
+    }
+
+    // Clears any explicit port number.
+    pub fn clear_port(inout b: Self) {
+        b.has_port = false
+        b.port = 0u16
+    }
+
+    // Replaces the path component.
+    pub fn set_path(inout b: Self, path: Str) needs Alloc {
+        b.path = String.from_str(path)
+    }
+
+    // Percent-encodes segment and appends it as a new path segment.
+    // Encodes "." as "%2E" and ".." as "%2E%2E" so single-segment escaping cannot traverse paths.
+    pub fn push_path_segment(inout b: Self, segment: Str) needs Alloc {
+        let cur = String.as_str(b.path)
+        let clen = Slice.len(cur)
+        if (clen == 0usize) or (cur[clen - 1usize] != '/') {
+            String.push_str(inout b.path, "/")
+        }
+        if segment == "." {
+            String.push_str(inout b.path, "%2E")
+            return
+        }
+        if segment == ".." {
+            String.push_str(inout b.path, "%2E%2E")
+            return
+        }
+        let enc = percent.encode(segment)
+        String.push_str(inout b.path, String.as_str(enc))
+    }
+
+    // Sets the raw query string, stripping an optional leading '?'.
+    pub fn set_query(inout b: Self, query: Str) needs Alloc {
+        let q = if (Slice.len(query) > 0usize) and (query[0usize] == '?') {
+            Slice.sub(query, 1usize, Slice.len(query))
+        } else {
+            query
+        }
+        b.has_query = true
+        b.query = String.from_str(q)
+    }
+
+    // Appends a percent-encoded key=value pair to the query string.
+    pub fn append_query_param(inout b: Self, key: Str, value: Str) needs Alloc {
+        let ek = percent.encode_query(key)
+        let ev = percent.encode_query(value)
+        if b.has_query and (String.len(b.query) > 0usize) {
+            String.push_str(inout b.query, "&")
+        }
+        b.has_query = true
+        String.push_str(inout b.query, String.as_str(ek))
+        String.push_str(inout b.query, "=")
+        String.push_str(inout b.query, String.as_str(ev))
+    }
+
+    // Clears the query component.
+    pub fn clear_query(inout b: Self) {
+        b.has_query = false
+        String.clear(inout b.query)
+    }
+
+    // Sets the fragment component, stripping an optional leading '#'.
+    pub fn set_fragment(inout b: Self, fragment: Str) needs Alloc {
+        let f = if (Slice.len(fragment) > 0usize) and (fragment[0usize] == '#') {
+            Slice.sub(fragment, 1usize, Slice.len(fragment))
+        } else {
+            fragment
+        }
+        b.has_fragment = true
+        b.fragment = String.from_str(f)
+    }
+
+    // Clears the fragment component.
+    pub fn clear_fragment(inout b: Self) {
+        b.has_fragment = false
+        String.clear(inout b.fragment)
+    }
+
+    // Validates and normalizes all components and builds a canonical Url.
+    pub fn build(in b: Self) -> Url needs Alloc fails UrlError {
+        let raw_scheme = String.as_str(b.scheme)
+        validate_scheme_str(raw_scheme)?
+        let scheme = str.to_ascii_lower(raw_scheme)
+        let scheme_s = String.as_str(scheme)
+        let special = is_special_scheme(scheme_s)
+
+        let raw_user = String.as_str(b.username)
+        let raw_pass = String.as_str(b.password)
+        validate_userinfo_component(raw_user, true)?
+        validate_userinfo_component(raw_pass, false)?
+
+        let raw_host = String.as_str(b.host)
+        validate_raw_input(raw_host)?
+        var host = String.new()
+        let hlen = Slice.len(raw_host)
+        if hlen == 0usize {
+            if special or b.has_port or (Slice.len(raw_user) > 0usize) or (Slice.len(raw_pass) > 0usize) {
+                fail UrlError.InvalidHost
+            }
+        } else if (raw_host[0usize] == '[') or (raw_host[hlen - 1usize] == ']') {
+            host = bracket_ipv6_host(raw_host)?
+        } else {
+            match find_byte(raw_host, ':') {
+                .Some(_) => {
+                    host = bracket_ipv6_host(raw_host)?
+                }
+                .None => {
+                    host = idna_to_ascii(raw_host)?
+                }
+            }
+        }
+
+        var has_port = false
+        var port: u16 = 0u16
+        if b.has_port {
+            let def_p = default_port(scheme_s)
+            if (def_p == 0u16) or (b.port != def_p) {
+                has_port = true
+                port = b.port
+            }
+        }
+
+        let has_auth = b.has_authority or
+            (String.len(host) > 0usize) or
+            (Slice.len(raw_user) > 0usize) or
+            (Slice.len(raw_pass) > 0usize) or
+            has_port or
+            special
+
+        let raw_path = String.as_str(b.path)
+        validate_raw_input(raw_path)?
+        for i in 0usize..Slice.len(raw_path) {
+            if (raw_path[i] == '?') or (raw_path[i] == '#') or (raw_path[i] == ' ') {
+                fail UrlError.InvalidPath
+            }
+        }
+        if has_auth and (Slice.len(raw_path) > 0usize) and (raw_path[0usize] != '/') {
+            fail UrlError.InvalidPath
+        }
+        if (!has_auth) and str.starts_with(raw_path, "//") {
+            fail UrlError.InvalidPath
+        }
+        var norm_path = normalize_path(raw_path)
+        if (!has_auth) and str.starts_with(String.as_str(norm_path), "//") {
+            fail UrlError.InvalidPath
+        }
+        if special and (String.len(norm_path) == 0usize) {
+            norm_path = String.from_str("/")
+        }
+
+        let raw_query = String.as_str(b.query)
+        if b.has_query {
+            validate_raw_input(raw_query)?
+            for i in 0usize..Slice.len(raw_query) {
+                if (raw_query[i] == '#') or (raw_query[i] == ' ') {
+                    fail UrlError.InvalidInput
+                }
+            }
+        }
+
+        let raw_frag = String.as_str(b.fragment)
+        if b.has_fragment {
+            validate_raw_input(raw_frag)?
+            for i in 0usize..Slice.len(raw_frag) {
+                if raw_frag[i] == ' ' {
+                    fail UrlError.InvalidInput
+                }
+            }
+        }
+
+        Url.{
+            scheme: move scheme,
+            has_authority: has_auth,
+            username: String.from_str(raw_user),
+            password: String.from_str(raw_pass),
+            host: move host,
+            has_port: has_port,
+            port: port,
+            path: move norm_path,
+            has_query: b.has_query,
+            query: if b.has_query { String.from_str(raw_query) } else { String.new() },
+            has_fragment: b.has_fragment,
+            fragment: if b.has_fragment { String.from_str(raw_frag) } else { String.new() },
+        }
     }
 }
 
@@ -1629,4 +2327,268 @@ test "punycode rfc3492 vectors idna ipv6 resolution path normalization and query
         empty_url_test()
     }
     assert(saw_bad_port)
+}
+
+fn verify_url_builder_and_helpers() needs Alloc {
+    // UrlBuilder construction, mutation, IPv6 auto-bracketing, default-port elision, and query helpers.
+    var b = UrlBuilder.new("HTTPS")
+    UrlBuilder.set_host(inout b, "2001:DB8::1")
+    UrlBuilder.set_port(inout b, 8443u16)
+    UrlBuilder.push_path_segment(inout b, "api")
+    UrlBuilder.push_path_segment(inout b, "v1/items")
+    UrlBuilder.append_query_param(inout b, "tag", "hello world")
+    UrlBuilder.append_query_param(inout b, "tag", "a&b")
+    UrlBuilder.append_query_param(inout b, "page", "2")
+    UrlBuilder.set_fragment(inout b, "#top")
+    let built = UrlBuilder.build(in b) catch |_| {
+        assert(false)
+        empty_url_test()
+    }
+    assert(Url.is_special_scheme(in built))
+    assert(is_ipv6_host(Url.host_str(in built)))
+    assert(Url.host_str(in built) == "[2001:db8::1]")
+    assert(Url.host_unbracketed(in built) == "2001:db8::1")
+    let ahp = Url.authority_host_port(in built)
+    assert(String.as_str(ahp) == "[2001:db8::1]:8443")
+    let orig = Url.origin(in built)
+    assert(String.as_str(orig) == "https://[2001:db8::1]:8443")
+    let built_s = Url.format(in built)
+    assert(String.as_str(built_s) == "https://[2001:db8::1]:8443/api/v1%2Fitems?tag=hello+world&tag=a%26b&page=2#top")
+    let req_t = Url.request_target(in built)
+    assert(String.as_str(req_t) == "/api/v1%2Fitems?tag=hello+world&tag=a%26b&page=2")
+
+    // query_get (raw) and query_get_decoded / query_get_all (decoded).
+    match Url.query_get(in built, "page") {
+        .Some(v) => assert(v == "2"),
+        .None => assert(false),
+    }
+    match Url.query_get(in built, "missing") {
+        .Some(_) => assert(false),
+        .None => {},
+    }
+    let dec_tag = Url.query_get_decoded(in built, "tag") catch |_| {
+        assert(false)
+        Option.[String].None
+    }
+    match dec_tag {
+        .Some(v) => assert(String.as_str(v) == "hello world"),
+        .None => assert(false),
+    }
+    let all_tags = Url.query_get_all(in built, "tag") catch |_| {
+        assert(false)
+        Vec.[String].new()
+    }
+    assert(Vec.len(all_tags) == 2usize)
+    assert((String.as_str(all_tags[0usize]) == "hello world") and (String.as_str(all_tags[1usize]) == "a&b"))
+
+    // Mutators: from_url, set_scheme, clear_port, set_path, clear_query, clear_fragment.
+    var b2 = UrlBuilder.from_url(in built)
+    UrlBuilder.set_scheme(inout b2, "http")
+    UrlBuilder.set_host(inout b2, "Example.COM")
+    UrlBuilder.set_port(inout b2, 80u16)
+    UrlBuilder.set_path(inout b2, "/a/b/../c")
+    UrlBuilder.clear_query(inout b2)
+    UrlBuilder.clear_fragment(inout b2)
+    let u2 = UrlBuilder.build(in b2) catch |_| {
+        assert(false)
+        empty_url_test()
+    }
+    assert(!u2.has_port)
+    let orig2 = Url.origin(in u2)
+    assert(String.as_str(orig2) == "http://example.com")
+    let u2_s = Url.format(in u2)
+    assert(String.as_str(u2_s) == "http://example.com/a/c")
+
+    UrlBuilder.set_port(inout b2, 8080u16)
+    UrlBuilder.clear_port(inout b2)
+    UrlBuilder.set_query(inout b2, "?k=v")
+    let u2_q = UrlBuilder.build(in b2) catch |_| {
+        assert(false)
+        empty_url_test()
+    }
+    assert((!u2_q.has_port) and u2_q.has_query and (String.as_str(u2_q.query) == "k=v"))
+
+    // Opaque origins for non-special schemes return "null".
+    let mail = Url.parse("mailto:user@example.com") catch |_| {
+        assert(false)
+        empty_url_test()
+    }
+    assert(!Url.is_special_scheme(in mail))
+    let mail_orig = Url.origin(in mail)
+    assert(String.as_str(mail_orig) == "null")
+
+    // IPv6 host bracketing helpers.
+    let br = bracket_ipv6_host("::1") catch |_| {
+        assert(false)
+        String.new()
+    }
+    assert(String.as_str(br) == "[::1]")
+    assert(unbracket_ipv6_host(String.as_str(br)) == "::1")
+    assert(unbracket_ipv6_host("example.com") == "example.com")
+    assert(!is_ipv6_host("example.com"))
+    assert(!is_ipv6_host("[not-ip]"))
+
+    // from_file_path and to_file_path round-trip and strict rejections.
+    let fu = Url.from_file_path("/tmp/dir/../my file #1.txt") catch |_| {
+        assert(false)
+        empty_url_test()
+    }
+    let fu_s = Url.format(in fu)
+    assert(String.as_str(fu_s) == "file:///tmp/my%20file%20%231.txt")
+    let fu_orig = Url.origin(in fu)
+    assert(String.as_str(fu_orig) == "null")
+    let back_path = Url.to_file_path(in fu) catch |_| {
+        assert(false)
+        String.new()
+    }
+    assert(String.as_str(back_path) == "/tmp/my file #1.txt")
+
+    // Reject relative file paths, remote file URLs, and non-file schemes.
+    var saw_rel_path = false
+    let _ = Url.from_file_path("relative/path.txt") catch |e| {
+        saw_rel_path = UrlError.eq(in e, in UrlError.InvalidPath)
+        empty_url_test()
+    }
+    assert(saw_rel_path)
+
+    let remote_file = Url.parse("file://remote.example/etc/hosts") catch |_| {
+        assert(false)
+        empty_url_test()
+    }
+    var saw_remote_host = false
+    let _ = Url.to_file_path(in remote_file) catch |e| {
+        saw_remote_host = UrlError.eq(in e, in UrlError.InvalidHost)
+        String.new()
+    }
+    assert(saw_remote_host)
+
+    var saw_non_file = false
+    let _ = Url.to_file_path(in u2) catch |e| {
+        saw_non_file = UrlError.eq(in e, in UrlError.InvalidScheme)
+        String.new()
+    }
+    assert(saw_non_file)
+
+    let nul_file = Url.parse("file:///tmp/bad%00name") catch |_| {
+        assert(false)
+        empty_url_test()
+    }
+    var saw_nul_file = false
+    let _ = Url.to_file_path(in nul_file) catch |e| {
+        saw_nul_file = UrlError.eq(in e, in UrlError.InvalidPath)
+        String.new()
+    }
+    assert(saw_nul_file)
+
+    // Builder rejects invalid scheme and relative path with authority.
+    var bad_b = UrlBuilder.new("1bad")
+    var saw_bad_scheme = false
+    let _ = UrlBuilder.build(in bad_b) catch |e| {
+        saw_bad_scheme = UrlError.eq(in e, in UrlError.InvalidScheme)
+        empty_url_test()
+    }
+    assert(saw_bad_scheme)
+
+    var bad_p = UrlBuilder.new("https")
+    UrlBuilder.set_host(inout bad_p, "example.com")
+    UrlBuilder.set_path(inout bad_p, "relative")
+    var saw_bad_bp = false
+    let _ = UrlBuilder.build(in bad_p) catch |e| {
+        saw_bad_bp = UrlError.eq(in e, in UrlError.InvalidPath)
+        empty_url_test()
+    }
+    assert(saw_bad_bp)
+
+    // Regression: push_path_segment encodes "." and ".." so they cannot traverse paths.
+    var seg_b = UrlBuilder.new("https")
+    UrlBuilder.set_host(inout seg_b, "example.com")
+    UrlBuilder.push_path_segment(inout seg_b, "files")
+    UrlBuilder.push_path_segment(inout seg_b, "..")
+    UrlBuilder.push_path_segment(inout seg_b, ".")
+    let seg_u = UrlBuilder.build(in seg_b) catch |_| {
+        assert(false)
+        empty_url_test()
+    }
+    assert(String.as_str(seg_u.path) == "/files/%2E%2E/%2E")
+
+    // Regression: default_port is case-insensitive.
+    assert((default_port("HTTPS") == 443u16) and (default_port("WS") == 80u16) and (default_port("FTP") == 21u16))
+
+    // Regression: UrlBuilder rejects colon in username, empty host with userinfo, leading // without authority, and raw spaces.
+    var bad_user = UrlBuilder.new("https")
+    UrlBuilder.set_host(inout bad_user, "example.com")
+    UrlBuilder.set_username(inout bad_user, "a:b")
+    var saw_bad_user = false
+    let _ = UrlBuilder.build(in bad_user) catch |e| {
+        saw_bad_user = UrlError.eq(in e, in UrlError.InvalidInput)
+        empty_url_test()
+    }
+    assert(saw_bad_user)
+
+    var no_host_user = UrlBuilder.new("custom")
+    UrlBuilder.set_username(inout no_host_user, "alice")
+    var saw_no_host_user = false
+    let _ = UrlBuilder.build(in no_host_user) catch |e| {
+        saw_no_host_user = UrlError.eq(in e, in UrlError.InvalidHost)
+        empty_url_test()
+    }
+    assert(saw_no_host_user)
+
+    let spoof_paths: [Str; 3] = ["//spoof.example/x", ".///spoof.example/x", "a/..///spoof.example/x"]
+    for i in 0usize..3usize {
+        var bad_no_auth_path = UrlBuilder.new("custom")
+        UrlBuilder.set_path(inout bad_no_auth_path, spoof_paths[i])
+        var saw_spoof = false
+        let _ = UrlBuilder.build(in bad_no_auth_path) catch |e| {
+            saw_spoof = UrlError.eq(in e, in UrlError.InvalidPath)
+            empty_url_test()
+        }
+        assert(saw_spoof)
+    }
+
+    var space_q = UrlBuilder.new("https")
+    UrlBuilder.set_host(inout space_q, "example.com")
+    UrlBuilder.set_query(inout space_q, "a=1 2")
+    var saw_space_q = false
+    let _ = UrlBuilder.build(in space_q) catch |e| {
+        saw_space_q = UrlError.eq(in e, in UrlError.InvalidInput)
+        empty_url_test()
+    }
+    assert(saw_space_q)
+
+    // Regression: to_file_path rejects %2F, query, fragment, control bytes, and decoded ".." segments.
+    let bad_f_urls: [Str; 5] = [
+        "file:///tmp/a%2Fb",
+        "file:///tmp/a?q=1",
+        "file:///tmp/a#frag",
+        "file:///tmp/a%0Ab",
+        "file:///tmp/%2E%2E/etc/passwd",
+    ]
+    for i in 0usize..5usize {
+        let fu_bad = Url.parse(bad_f_urls[i]) catch |_| {
+            assert(false)
+            empty_url_test()
+        }
+        var saw_fp_err = false
+        let _ = Url.to_file_path(in fu_bad) catch |e| {
+            saw_fp_err = UrlError.eq(in e, in UrlError.InvalidPath)
+            String.new()
+        }
+        assert(saw_fp_err)
+    }
+}
+
+test "url builder origin query helpers ipv6 brackets and file paths with zero leaks" {
+    var ta = mem.TestingAllocator.with_capacity(262144usize, 4096usize)
+    with Alloc = ta {
+        verify_url_builder_and_helpers()
+    }
+    let st = mem.TestingAllocator.stats(in ta)
+    assert((st.alloc_count > 0usize) and (st.free_count == st.alloc_count))
+    assert((st.live_allocs == 0usize) and (st.live_bytes == 0usize))
+    assert(mem.TestingAllocator.double_free_count(in ta) == 0usize)
+    assert(mem.TestingAllocator.invalid_free_count(in ta) == 0usize)
+    let _ = (mem.TestingAllocator.check_leaks(in ta) catch |_| {
+        assert(false)
+    })
 }

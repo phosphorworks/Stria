@@ -1,0 +1,2481 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+module std/http/client
+
+// Full HTTP/1.1 and HTTPS/TLS 1.3 client with generic stream core, CookieJar, redirects,
+// bounded Content-Encoding decompression, timeouts, and keep-alive connection reuse.
+// CookieJar, decompress_body, and send_on_stream are portable. HttpClient targets Linux x86-64 via std/net/{tcp,resolve} and std/time/system.
+
+import std/compress/deflate as deflate
+import std/compress/gzip as gzip
+import std/compress/zstd as zstd
+import std/crypto/ed25519 as ed25519
+import std/crypto/tls13 as tls13
+import std/crypto/x509 as x509
+import std/http as http
+import std/io/stream as stream
+import std/mem as mem
+import std/net/addr as addr
+import std/net/resolve as resolve
+import std/net/tcp as tcp
+import std/os/linux as linux
+import std/rand/csprng as csprng
+import std/text/str as str
+import std/time/civil as civil
+import std/time/system as systime
+import std/traits as traits
+import std/url as url
+
+pub const DEFAULT_MAX_REDIRECTS: u32 = 10u32
+pub const DEFAULT_CONNECT_TIMEOUT_MS: u64 = 10000u64
+pub const DEFAULT_READ_TIMEOUT_MS: u64 = 30000u64
+pub const DEFAULT_WRITE_TIMEOUT_MS: u64 = 30000u64
+pub const DEFAULT_MAX_JAR_COOKIES: usize = 512usize
+pub const MAX_COOKIE_BYTES: usize = 4096usize
+const MAX_ENCODINGS_CHAIN: usize = 4usize
+const MAX_INFO_RESPONSES: usize = 4usize
+const I64_MAX_VAL: i64 = 9223372036854775807i64
+
+// Error returned by HTTP/HTTPS client, redirect, cookie, and decompression operations.
+@flat
+pub enum ClientError {
+    InvalidUrl(url.UrlError),
+    UnsupportedScheme,
+    ResolveFailed(resolve.ResolveError),
+    ConnectFailed(i32),
+    TlsFailed(tls13.TlsError),
+    HttpFailed(http.HttpError),
+    TooManyRedirects,
+    InvalidRedirect,
+    DecompressFailed,
+    BodyTooLarge,
+    UnsupportedEncoding,
+    InvalidConfig,
+    Timeout,
+    Io(stream.IoError),
+}
+
+impl traits.Eq for ClientError {
+    pub fn eq(in a: Self, in b: Self) -> bool {
+        match a {
+            .InvalidUrl(ua) => match b { .InvalidUrl(ub) => url.UrlError.eq(in ua, in ub), _ => false },
+            .UnsupportedScheme => match b { .UnsupportedScheme => true, _ => false },
+            .ResolveFailed(ra) => match b { .ResolveFailed(rb) => resolve.ResolveError.eq(in ra, in rb), _ => false },
+            .ConnectFailed(ca) => match b { .ConnectFailed(cb) => ca == cb, _ => false },
+            .TlsFailed(ta) => match b { .TlsFailed(tb) => tls13.TlsError.eq(in ta, in tb), _ => false },
+            .HttpFailed(ha) => match b { .HttpFailed(hb) => http.HttpError.eq(in ha, in hb), _ => false },
+            .TooManyRedirects => match b { .TooManyRedirects => true, _ => false },
+            .InvalidRedirect => match b { .InvalidRedirect => true, _ => false },
+            .DecompressFailed => match b { .DecompressFailed => true, _ => false },
+            .BodyTooLarge => match b { .BodyTooLarge => true, _ => false },
+            .UnsupportedEncoding => match b { .UnsupportedEncoding => true, _ => false },
+            .InvalidConfig => match b { .InvalidConfig => true, _ => false },
+            .Timeout => match b { .Timeout => true, _ => false },
+            .Io(ia) => match b { .Io(ib) => stream.IoError.eq(in ia, in ib), _ => false },
+        }
+    }
+}
+
+impl traits.Display for ClientError {
+    fn fmt_display(in self: Self, inout out: String) needs Alloc {
+        match self {
+            .InvalidUrl(e) => {
+                String.push_str(inout out, "invalid URL: ")
+                url.UrlError.fmt_display(in e, inout out)
+            }
+            .UnsupportedScheme => String.push_str(inout out, "unsupported URL scheme"),
+            .ResolveFailed(e) => {
+                String.push_str(inout out, "DNS resolution failed: ")
+                resolve.ResolveError.fmt_display(in e, inout out)
+            }
+            .ConnectFailed(code) => {
+                String.push_str(inout out, "TCP connect failed with errno ")
+                i32.fmt_display(in code, inout out)
+            }
+            .TlsFailed(e) => {
+                String.push_str(inout out, "TLS handshake or I/O failed: ")
+                tls13.TlsError.fmt_display(in e, inout out)
+            }
+            .HttpFailed(e) => {
+                String.push_str(inout out, "HTTP protocol error: ")
+                http.HttpError.fmt_display(in e, inout out)
+            }
+            .TooManyRedirects => String.push_str(inout out, "maximum redirect limit exceeded"),
+            .InvalidRedirect => String.push_str(inout out, "invalid redirect Location header"),
+            .DecompressFailed => String.push_str(inout out, "HTTP response decompression failed"),
+            .BodyTooLarge => String.push_str(inout out, "HTTP response body exceeds size limit"),
+            .UnsupportedEncoding => String.push_str(inout out, "unsupported Content-Encoding"),
+            .InvalidConfig => String.push_str(inout out, "invalid HTTP client configuration"),
+            .Timeout => String.push_str(inout out, "HTTP operation timed out"),
+            .Io(e) => {
+                String.push_str(inout out, "HTTP I/O error: ")
+                stream.IoError.fmt_display(in e, inout out)
+            }
+        }
+    }
+}
+
+impl traits.Debug for ClientError {
+    fn fmt_debug(in self: Self, inout out: String) needs Alloc {
+        String.push_str(inout out, "ClientError(")
+        ClientError.fmt_display(in self, inout out)
+        String.push_str(inout out, ")")
+    }
+}
+
+// ---- RFC 6265 CookieJar ----
+
+// Single stored cookie entry in a CookieJar.
+pub struct StoredCookie {
+    name: String,
+    value: String,
+    domain: String,
+    host_only: bool,
+    path: String,
+    secure: bool,
+    http_only: bool,
+    has_expiry: bool,
+    expiry_unix_secs: i64,
+}
+
+// RFC 6265 cookie jar performing domain, path, secure-scheme, and expiry matching.
+pub struct CookieJar {
+    cookies: Vec[StoredCookie],
+    max_cookies: usize,
+}
+
+fn is_ip_literal_str(host: Str) -> bool {
+    var ok = true
+    let _ = addr.IpAddr.parse(host) catch |_| {
+        ok = false
+        addr.IpAddr.V4(addr.IPV4_UNSPECIFIED)
+    }
+    ok
+}
+
+fn cookie_domain_matches(req_host: Str, cookie_domain: Str, host_only: bool) -> bool {
+    if str.eq_ignore_ascii_case(req_host, cookie_domain) {
+        return true
+    }
+    if host_only or is_ip_literal_str(req_host) {
+        return false
+    }
+    let rlen = Slice.len(req_host)
+    let dlen = Slice.len(cookie_domain)
+    if rlen <= dlen {
+        return false
+    }
+    let dot_idx = rlen - dlen - 1usize
+    if req_host[dot_idx] != '.' {
+        return false
+    }
+    str.eq_ignore_ascii_case(Slice.sub(req_host, dot_idx + 1usize, rlen), cookie_domain)
+}
+
+fn default_cookie_path(req_path: Str) -> Str {
+    let n = Slice.len(req_path)
+    if (n == 0usize) or (req_path[0usize] != '/') {
+        return "/"
+    }
+    var last_slash: usize = 0usize
+    for i in 1usize..n {
+        if req_path[i] == '/' {
+            last_slash = i
+        }
+    }
+    if last_slash == 0usize {
+        return "/"
+    }
+    Slice.sub(req_path, 0usize, last_slash)
+}
+
+fn cookie_path_matches(req_path: Str, cookie_path: Str) -> bool {
+    let eff_req = if Slice.len(req_path) == 0usize { "/" } else { req_path }
+    let rlen = Slice.len(eff_req)
+    let clen = Slice.len(cookie_path)
+    if clen == 0usize {
+        return true
+    }
+    if eff_req == cookie_path {
+        return true
+    }
+    if (rlen > clen) and str.starts_with(eff_req, cookie_path) {
+        if cookie_path[clen - 1usize] == '/' {
+            return true
+        }
+        if eff_req[clen] == '/' {
+            return true
+        }
+    }
+    false
+}
+
+fn strip_leading_dot(s: Str) -> Str {
+    if (Slice.len(s) > 0usize) and (s[0usize] == '.') {
+        Slice.sub(s, 1usize, Slice.len(s))
+    } else {
+        s
+    }
+}
+
+fn clone_stored_cookie(in c: StoredCookie) -> StoredCookie needs Alloc {
+    StoredCookie.{
+        name: String.from_str(String.as_str(c.name)),
+        value: String.from_str(String.as_str(c.value)),
+        domain: String.from_str(String.as_str(c.domain)),
+        host_only: c.host_only,
+        path: String.from_str(String.as_str(c.path)),
+        secure: c.secure,
+        http_only: c.http_only,
+        has_expiry: c.has_expiry,
+        expiry_unix_secs: c.expiry_unix_secs,
+    }
+}
+
+impl CookieJar {
+    // Creates an empty CookieJar with the default capacity limit.
+    pub fn new() -> Self {
+        Self.{
+            cookies: Vec.[StoredCookie].new(),
+            max_cookies: DEFAULT_MAX_JAR_COOKIES,
+        }
+    }
+
+    // Returns the number of stored cookies in jar.
+    pub fn len(in jar: Self) -> usize {
+        Vec.len(jar.cookies)
+    }
+
+    // Reports whether jar holds no cookies.
+    pub fn is_empty(in jar: Self) -> bool {
+        Vec.len(jar.cookies) == 0usize
+    }
+
+    // Removes all stored cookies from jar.
+    pub fn clear(inout jar: Self) {
+        Vec.clear(inout jar.cookies)
+    }
+
+    // Removes all expired cookies at now_unix_secs from jar.
+    pub fn purge_expired(inout jar: Self, now_unix_secs: i64) needs Alloc {
+        let n = Vec.len(jar.cookies)
+        var kept = Vec.[StoredCookie].with_capacity(n)
+        for i in 0usize..n {
+            let expired = jar.cookies[i].has_expiry and (jar.cookies[i].expiry_unix_secs <= now_unix_secs)
+            if !expired {
+                Vec.push(inout kept, clone_stored_cookie(in jar.cookies[i]))
+            }
+        }
+        jar.cookies = move kept
+    }
+
+    // Parses one Set-Cookie header value against request_url at now_unix_secs and updates jar.
+    pub fn store_from_header(
+        inout jar: Self,
+        in request_url: url.Url,
+        set_cookie_val: Str,
+        now_unix_secs: i64,
+    ) needs Alloc {
+        var parse_ok = true
+        let ck = http.parse_set_cookie(set_cookie_val) catch |_| {
+            parse_ok = false
+            http.Cookie.new("", "")
+        }
+        if !parse_ok {
+            return
+        }
+        // RFC 6265 Section 6.1 minimum per-cookie size cap.
+        if (String.len(ck.name) + String.len(ck.value)) > MAX_COOKIE_BYTES {
+            return
+        }
+
+        let req_scheme = String.as_str(request_url.scheme)
+        let is_secure_req = str.eq_ignore_ascii_case(req_scheme, "https") or str.eq_ignore_ascii_case(req_scheme, "wss")
+        if (!is_secure_req) and ck.secure {
+            return
+        }
+
+        let req_host_raw = url.Url.host_unbracketed(in request_url)
+        if Slice.len(req_host_raw) == 0usize {
+            return
+        }
+        let req_host_l = str.to_ascii_lower(req_host_raw)
+        let req_host = String.as_str(req_host_l)
+
+        var host_only = true
+        var eff_domain = String.from_str(req_host)
+        match http.Cookie.domain_str(in ck) {
+            .Some(raw_dom) => {
+                let dom_clean = strip_leading_dot(raw_dom)
+                let dom_l = str.to_ascii_lower(dom_clean)
+                let dom_s = String.as_str(dom_l)
+                let dlen = Slice.len(dom_s)
+                if dlen == 0usize {
+                    return
+                }
+                if is_ip_literal_str(req_host) or is_ip_literal_str(dom_s) {
+                    if !str.eq_ignore_ascii_case(req_host, dom_s) {
+                        return
+                    }
+                    host_only = true
+                    eff_domain = String.from_str(req_host)
+                } else {
+                    var has_inner_dot = false
+                    if (dlen >= 3usize) and (dom_s[dlen - 1usize] != '.') {
+                        for di in 1usize..(dlen - 1usize) {
+                            if dom_s[di] == '.' {
+                                has_inner_dot = true
+                                break
+                            }
+                        }
+                    }
+                    if !has_inner_dot {
+                        if !str.eq_ignore_ascii_case(req_host, dom_s) {
+                            return
+                        }
+                        host_only = true
+                        eff_domain = String.from_str(req_host)
+                    } else {
+                        if !cookie_domain_matches(req_host, dom_s, false) {
+                            return
+                        }
+                        host_only = false
+                        eff_domain = move dom_l
+                    }
+                }
+            }
+            .None => {},
+        }
+
+        var eff_path = String.new()
+        match http.Cookie.path_str(in ck) {
+            .Some(p) => {
+                if (Slice.len(p) > 0usize) and (p[0usize] == '/') {
+                    eff_path = String.from_str(p)
+                } else {
+                    eff_path = String.from_str(default_cookie_path(String.as_str(request_url.path)))
+                }
+            }
+            .None => {
+                eff_path = String.from_str(default_cookie_path(String.as_str(request_url.path)))
+            }
+        }
+
+        var has_expiry = false
+        var expiry_unix: i64 = 0i64
+        var already_expired = false
+        match ck.max_age {
+            .Some(ma) => {
+                has_expiry = true
+                if ma <= 0i64 {
+                    already_expired = true
+                } else if now_unix_secs > (I64_MAX_VAL - ma) {
+                    expiry_unix = I64_MAX_VAL
+                } else {
+                    expiry_unix = now_unix_secs + ma
+                }
+            }
+            .None => {
+                match ck.expires {
+                    .Some(dt) => {
+                        has_expiry = true
+                        expiry_unix = civil.DateTime.to_unix_secs(dt)
+                        if expiry_unix <= now_unix_secs {
+                            already_expired = true
+                        }
+                    }
+                    .None => {},
+                }
+            }
+        }
+
+        let cname = String.as_str(ck.name)
+        let dom_s = String.as_str(eff_domain)
+        let path_s = String.as_str(eff_path)
+
+        let n = Vec.len(jar.cookies)
+        var next = Vec.[StoredCookie].with_capacity(n + 1usize)
+        for i in 0usize..n {
+            if jar.cookies[i].has_expiry and (jar.cookies[i].expiry_unix_secs <= now_unix_secs) {
+                continue
+            }
+            let same = (String.as_str(jar.cookies[i].name) == cname) and
+                (String.as_str(jar.cookies[i].domain) == dom_s) and
+                (String.as_str(jar.cookies[i].path) == path_s)
+            if same {
+                if (!is_secure_req) and jar.cookies[i].secure {
+                    return
+                }
+            } else {
+                Vec.push(inout next, clone_stored_cookie(in jar.cookies[i]))
+            }
+        }
+
+        if (!already_expired) and (Vec.len(next) < jar.max_cookies) {
+            Vec.push(inout next, StoredCookie.{
+                name: String.from_str(cname),
+                value: String.from_str(String.as_str(ck.value)),
+                domain: move eff_domain,
+                host_only: host_only,
+                path: move eff_path,
+                secure: ck.secure,
+                http_only: ck.http_only,
+                has_expiry: has_expiry,
+                expiry_unix_secs: expiry_unix,
+            })
+        }
+        jar.cookies = move next
+    }
+
+    // Extracts and stores every Set-Cookie header from resp against request_url.
+    pub fn store_from_response(
+        inout jar: Self,
+        in request_url: url.Url,
+        in resp: http.Response,
+        now_unix_secs: i64,
+    ) needs Alloc {
+        let all_sc = http.get_all_headers(in resp.headers, "Set-Cookie")
+        let n = Vec.len(all_sc)
+        for i in 0usize..n {
+            Self.store_from_header(inout jar, in request_url, String.as_str(all_sc[i]), now_unix_secs)
+        }
+    }
+
+    // Builds the RFC 6265 Cookie request header value for request_url at now_unix_secs, ordered longest path first.
+    pub fn cookie_header_for_url(
+        in jar: Self,
+        in request_url: url.Url,
+        now_unix_secs: i64,
+    ) -> Option[String] needs Alloc {
+        let req_host_raw = url.Url.host_unbracketed(in request_url)
+        if Slice.len(req_host_raw) == 0usize {
+            return Option.[String].None
+        }
+        let req_host_l = str.to_ascii_lower(req_host_raw)
+        let req_host = String.as_str(req_host_l)
+        let req_path = String.as_str(request_url.path)
+        let scheme_s = String.as_str(request_url.scheme)
+        let is_secure = str.eq_ignore_ascii_case(scheme_s, "https") or str.eq_ignore_ascii_case(scheme_s, "wss")
+
+        var indices = Vec.[usize].new()
+        let n = Vec.len(jar.cookies)
+        for i in 0usize..n {
+            if jar.cookies[i].has_expiry and (jar.cookies[i].expiry_unix_secs <= now_unix_secs) {
+                continue
+            }
+            if jar.cookies[i].secure and (!is_secure) {
+                continue
+            }
+            if !cookie_domain_matches(req_host, String.as_str(jar.cookies[i].domain), jar.cookies[i].host_only) {
+                continue
+            }
+            if !cookie_path_matches(req_path, String.as_str(jar.cookies[i].path)) {
+                continue
+            }
+            Vec.push(inout indices, i)
+        }
+
+        let m = Vec.len(indices)
+        if m == 0usize {
+            return Option.[String].None
+        }
+
+        // Insertion sort by descending path length (stable for equal lengths per RFC 6265 Section 5.4).
+        for i in 1usize..m {
+            let key_idx = indices[i]
+            let key_plen = String.len(jar.cookies[key_idx].path)
+            var j = i
+            loop {
+                if j == 0usize {
+                    break
+                }
+                let prev_idx = indices[j - 1usize]
+                if String.len(jar.cookies[prev_idx].path) >= key_plen {
+                    break
+                }
+                indices[j] = prev_idx
+                j = j - 1usize
+            }
+            indices[j] = key_idx
+        }
+
+        var out = String.with_capacity(m * 32usize)
+        for i in 0usize..m {
+            if i > 0usize {
+                String.push_str(inout out, "; ")
+            }
+            let idx = indices[i]
+            String.push_str(inout out, String.as_str(jar.cookies[idx].name))
+            String.push_str(inout out, "=")
+            String.push_str(inout out, String.as_str(jar.cookies[idx].value))
+        }
+        Option.[String].Some(move out)
+    }
+}
+
+// ---- Bounded Content-Encoding Decompression ----
+
+fn trim_http_ows(s: Str) -> Str {
+    let n = Slice.len(s)
+    var start: usize = 0usize
+    loop {
+        if (start >= n) or ((s[start] != ' ') and (s[start] != '\t')) {
+            break
+        }
+        start = start + 1usize
+    }
+    var end = n
+    loop {
+        if (end <= start) or ((s[end - 1usize] != ' ') and (s[end - 1usize] != '\t')) {
+            break
+        }
+        end = end - 1usize
+    }
+    Slice.sub(s, start, end)
+}
+
+fn decompress_one_encoding(enc: Str, data: view [u8], max_body_size: usize) -> Vec[u8] needs Alloc fails ClientError {
+    if (Slice.len(enc) == 0usize) or str.eq_ignore_ascii_case(enc, "identity") {
+        if Slice.len(data) > max_body_size {
+            fail ClientError.BodyTooLarge
+        }
+        var copy = Vec.[u8].with_capacity(Slice.len(data))
+        Vec.extend_from_slice(inout copy, data)
+        return move copy
+    }
+    if str.eq_ignore_ascii_case(enc, "gzip") or str.eq_ignore_ascii_case(enc, "x-gzip") {
+        let out = gzip.decompress_limited(data, max_body_size) catch |e| {
+            match e {
+                .OutputLimitExceeded => fail ClientError.BodyTooLarge,
+                _ => fail ClientError.DecompressFailed,
+            }
+        }
+        return move out
+    }
+    if str.eq_ignore_ascii_case(enc, "deflate") {
+        var zlib_ok = true
+        var bomb = false
+        let z_out = deflate.zlib_decompress_limited(data, max_body_size) catch |e| {
+            zlib_ok = false
+            match e {
+                .OutputLimitExceeded => { bomb = true },
+                _ => {},
+            }
+            Vec.[u8].new()
+        }
+        if bomb {
+            fail ClientError.BodyTooLarge
+        }
+        if zlib_ok {
+            return move z_out
+        }
+        let r_out = deflate.inflate_limited(data, max_body_size) catch |e| {
+            match e {
+                .OutputLimitExceeded => fail ClientError.BodyTooLarge,
+                _ => fail ClientError.DecompressFailed,
+            }
+        }
+        return move r_out
+    }
+    if str.eq_ignore_ascii_case(enc, "zstd") {
+        let out = zstd.decompress_limited(data, max_body_size) catch |e| {
+            match e {
+                .OutputLimitExceeded => fail ClientError.BodyTooLarge,
+                _ => fail ClientError.DecompressFailed,
+            }
+        }
+        return move out
+    }
+    fail ClientError.UnsupportedEncoding
+}
+
+// Decompresses an HTTP response body according to Content-Encoding with a strict max_body_size bomb cap.
+pub fn decompress_body(encoding: Str, raw: view [u8], max_body_size: usize) -> Vec[u8] needs Alloc fails ClientError {
+    var tokens = Vec.[String].new()
+    let n = Slice.len(encoding)
+    var pos: usize = 0usize
+    loop {
+        if pos >= n {
+            break
+        }
+        var end = pos
+        loop {
+            if (end >= n) or (encoding[end] == ',') {
+                break
+            }
+            end = end + 1usize
+        }
+        let tok = trim_http_ows(Slice.sub(encoding, pos, end))
+        if Slice.len(tok) > 0usize {
+            if Vec.len(tokens) >= MAX_ENCODINGS_CHAIN {
+                fail ClientError.UnsupportedEncoding
+            }
+            Vec.push(inout tokens, String.from_str(tok))
+        }
+        if end >= n {
+            break
+        }
+        pos = end + 1usize
+    }
+
+    let tcount = Vec.len(tokens)
+    if (tcount == 0usize) and (Slice.len(raw) > max_body_size) {
+        fail ClientError.BodyTooLarge
+    }
+    var cur = Vec.[u8].with_capacity(Slice.len(raw))
+    Vec.extend_from_slice(inout cur, raw)
+    var idx = tcount
+    loop {
+        if idx == 0usize {
+            break
+        }
+        idx = idx - 1usize
+        cur = decompress_one_encoding(String.as_str(tokens[idx]), Vec.as_slice(cur), max_body_size)?
+    }
+    move cur
+}
+
+fn decompress_response_in_place(
+    inout resp: http.Response,
+    max_body_size: usize,
+    is_head: bool,
+) needs Alloc fails ClientError {
+    if is_head or Vec.is_empty(resp.body) {
+        return
+    }
+    let ce_vals = http.get_all_headers(in resp.headers, "Content-Encoding")
+    if Vec.is_empty(ce_vals) {
+        return
+    }
+    var combined = String.new()
+    for i in 0usize..Vec.len(ce_vals) {
+        if i > 0usize {
+            String.push_str(inout combined, ", ")
+        }
+        String.push_str(inout combined, String.as_str(ce_vals[i]))
+    }
+    let decoded = decompress_body(String.as_str(combined), Vec.as_slice(resp.body), max_body_size)?
+    resp.body = move decoded
+    let _ = http.remove_header(inout resp.headers, "Content-Encoding")
+    let new_cl = String.fmt("{}", u64.from(Vec.len(resp.body)))
+    http.set_header(inout resp.headers, "Content-Length", String.as_str(new_cl)) catch |e| {
+        fail ClientError.HttpFailed(e)
+    }
+}
+
+// ---- Portable Generic Stream Transport ----
+
+fn connection_token_present(in headers: Vec[http.Header], target: Str) -> bool needs Alloc {
+    let vals = http.get_all_headers(in headers, "Connection")
+    for vi in 0usize..Vec.len(vals) {
+        let s = String.as_str(vals[vi])
+        let n = Slice.len(s)
+        var pos: usize = 0usize
+        loop {
+            if pos >= n {
+                break
+            }
+            var end = pos
+            loop {
+                if (end >= n) or (s[end] == ',') {
+                    break
+                }
+                end = end + 1usize
+            }
+            let tok = trim_http_ows(Slice.sub(s, pos, end))
+            if str.eq_ignore_ascii_case(tok, target) {
+                return true
+            }
+            if end >= n {
+                break
+            }
+            pos = end + 1usize
+        }
+    }
+    false
+}
+
+fn response_allows_keep_alive(in req: http.Request, in resp: http.Response, close_delimited: bool) -> bool needs Alloc {
+    if close_delimited {
+        return false
+    }
+    if resp.status < 200u16 {
+        return false
+    }
+    if resp.status == http.STATUS_NO_CONTENT {
+        if has_header_ci(in resp.headers, "Transfer-Encoding") {
+            return false
+        }
+        match http.get_header(in resp.headers, "Content-Length") {
+            .Some(cl) => {
+                if trim_http_ows(cl) != "0" {
+                    return false
+                }
+            }
+            .None => {},
+        }
+    }
+    if connection_token_present(in req.headers, "close") {
+        return false
+    }
+    if connection_token_present(in resp.headers, "close") {
+        return false
+    }
+    if String.as_str(resp.version) == "HTTP/1.0" {
+        return connection_token_present(in resp.headers, "keep-alive")
+    }
+    true
+}
+
+fn map_http_err(e: http.HttpError) -> ClientError {
+    match e {
+        .BodyTooLarge => ClientError.BodyTooLarge,
+        .Io(io_e) => match io_e {
+            .WouldBlock => ClientError.Timeout,
+            _ => ClientError.Io(io_e),
+        },
+        _ => ClientError.HttpFailed(e),
+    }
+}
+
+// Sends req over any std/io/stream.Read + Write transport using read_buf, returning (response, can_keep_alive).
+pub fn send_on_stream_buffered[S: stream.Read + stream.Write](
+    inout transport: S,
+    inout read_buf: Vec[u8],
+    in req: http.Request,
+    max_body_size: usize,
+    auto_decompress: bool,
+) -> (http.Response, bool) needs Alloc fails ClientError {
+    http.write_request(inout transport, in req) catch |e| {
+        fail map_http_err(e)
+    }
+    S.flush(inout transport) catch |e| {
+        match e {
+            .WouldBlock => fail ClientError.Timeout,
+            _ => fail ClientError.Io(e),
+        }
+    }
+
+    let is_head = str.eq_ignore_ascii_case(String.as_str(req.method), "HEAD")
+    var info_count: usize = 0usize
+    loop {
+        let (resp0, close_delimited) = http.read_response_buffered(inout transport, inout read_buf, max_body_size, is_head) catch |e| {
+            fail map_http_err(e)
+        }
+        var resp = move resp0
+        // Skip interim 1xx responses other than 101 Switching Protocols.
+        if (resp.status >= 100u16) and (resp.status < 200u16) and (resp.status != http.STATUS_SWITCHING_PROTOCOLS) {
+            info_count = info_count + 1usize
+            if info_count > MAX_INFO_RESPONSES {
+                fail ClientError.HttpFailed(http.HttpError.InvalidStatusLine)
+            }
+            continue
+        }
+        if auto_decompress {
+            decompress_response_in_place(inout resp, max_body_size, is_head)?
+        }
+        let can_ka = response_allows_keep_alive(in req, in resp, close_delimited)
+        return (move resp, can_ka)
+    }
+}
+
+// Sends req over any portable std/io/stream.Read + Write transport and returns the parsed HTTP/1.1 response.
+pub fn send_on_stream[S: stream.Read + stream.Write](
+    inout transport: S,
+    in req: http.Request,
+    max_body_size: usize,
+    auto_decompress: bool,
+) -> http.Response needs Alloc fails ClientError {
+    var read_buf = Vec.[u8].with_capacity(1024usize)
+    let (resp, _) = send_on_stream_buffered(inout transport, inout read_buf, in req, max_body_size, auto_decompress)?
+    move resp
+}
+
+// ---- Client Configuration ----
+
+// Configuration for HttpClient connections, redirects, limits, timeouts, and TLS trust anchors.
+pub struct ClientConfig {
+    max_redirects: u32,
+    max_body_size: usize,
+    connect_timeout_ms: u64,
+    read_timeout_ms: u64,
+    write_timeout_ms: u64,
+    auto_decompress: bool,
+    keep_alive: bool,
+    user_agent: String,
+    trust_anchors: Vec[x509.Certificate],
+    now_unix_secs_override: Option[i64],
+}
+
+impl ClientConfig {
+    // Returns the default HttpClient configuration.
+    pub fn default() -> Self needs Alloc {
+        Self.{
+            max_redirects: DEFAULT_MAX_REDIRECTS,
+            max_body_size: http.DEFAULT_MAX_BODY,
+            connect_timeout_ms: DEFAULT_CONNECT_TIMEOUT_MS,
+            read_timeout_ms: DEFAULT_READ_TIMEOUT_MS,
+            write_timeout_ms: DEFAULT_WRITE_TIMEOUT_MS,
+            auto_decompress: true,
+            keep_alive: true,
+            user_agent: String.from_str("stria-http/1.0"),
+            trust_anchors: Vec.[x509.Certificate].new(),
+            now_unix_secs_override: Option.[i64].None,
+        }
+    }
+
+    // Adds a parsed X.509 trust anchor certificate for HTTPS verification.
+    pub fn add_trust_anchor(inout cfg: Self, move cert: x509.Certificate) needs Alloc {
+        Vec.push(inout cfg.trust_anchors, move cert)
+    }
+
+    // Parses one or more PEM certificates and adds them as HTTPS trust anchors.
+    pub fn add_trust_anchors_pem(inout cfg: Self, pem_text: Str) needs Alloc fails ClientError {
+        var certs = x509.parse_pem_chain(pem_text) catch |e| {
+            fail ClientError.TlsFailed(tls13.TlsError.BadCertificate(e))
+        }
+        loop {
+            match Vec.pop(inout certs) {
+                .Some(c) => Vec.push(inout cfg.trust_anchors, move c),
+                .None => { break }
+            }
+        }
+    }
+
+    pub fn set_max_redirects(inout cfg: Self, max_redirects: u32) {
+        cfg.max_redirects = max_redirects
+    }
+
+    pub fn set_max_body_size(inout cfg: Self, max_body_size: usize) {
+        cfg.max_body_size = max_body_size
+    }
+
+    pub fn set_connect_timeout_ms(inout cfg: Self, timeout_ms: u64) {
+        cfg.connect_timeout_ms = timeout_ms
+    }
+
+    pub fn set_read_timeout_ms(inout cfg: Self, timeout_ms: u64) {
+        cfg.read_timeout_ms = timeout_ms
+    }
+
+    pub fn set_write_timeout_ms(inout cfg: Self, timeout_ms: u64) {
+        cfg.write_timeout_ms = timeout_ms
+    }
+
+    pub fn set_auto_decompress(inout cfg: Self, enabled: bool) {
+        cfg.auto_decompress = enabled
+    }
+
+    pub fn set_keep_alive(inout cfg: Self, enabled: bool) {
+        cfg.keep_alive = enabled
+    }
+
+    pub fn set_user_agent(inout cfg: Self, ua: Str) needs Alloc {
+        cfg.user_agent = String.from_str(ua)
+    }
+
+    // Overrides wall-clock UTC seconds used for X.509 validity and cookie expiry checks.
+    pub fn set_now_unix_secs(inout cfg: Self, unix_secs: i64) {
+        cfg.now_unix_secs_override = Option.[i64].Some(unix_secs)
+    }
+}
+
+// ---- HTTP/1.1 + HTTPS/TLS 1.3 Client ----
+
+// HTTP/1.1 and HTTPS/TLS 1.3 client with keep-alive reuse, redirects, CookieJar, and auto-decompression.
+// Call HttpClient.close(inout client) when done so any pooled TCP socket descriptor is closed cleanly.
+pub struct HttpClient {
+    config: ClientConfig,
+    cookies: CookieJar,
+    pool_plain: Option[tcp.TcpStream],
+    pool_tls: Vec[tls13.TlsStream[tcp.TcpStream]],
+    pool_origin: String,
+    pool_read_buf: Vec[u8],
+    connections_opened: u64,
+    connections_reused: u64,
+}
+
+fn clone_headers(in src: Vec[http.Header]) -> Vec[http.Header] needs Alloc {
+    let n = Vec.len(src)
+    var out = Vec.[http.Header].with_capacity(n)
+    for i in 0usize..n {
+        Vec.push(inout out, http.Header.{
+            name: String.from_str(String.as_str(src[i].name)),
+            value: String.from_str(String.as_str(src[i].value)),
+        })
+    }
+    move out
+}
+
+fn has_header_ci(in headers: Vec[http.Header], name: Str) -> bool {
+    match http.get_header(in headers, name) {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+fn is_redirect_status(status: u16) -> bool {
+    (status == http.STATUS_MOVED_PERMANENTLY) or
+        (status == http.STATUS_FOUND) or
+        (status == http.STATUS_SEE_OTHER) or
+        (status == http.STATUS_TEMPORARY_REDIRECT) or
+        (status == http.STATUS_PERMANENT_REDIRECT)
+}
+
+fn is_idempotent_method(method: Str) -> bool {
+    str.eq_ignore_ascii_case(method, "GET") or
+        str.eq_ignore_ascii_case(method, "HEAD") or
+        str.eq_ignore_ascii_case(method, "PUT") or
+        str.eq_ignore_ascii_case(method, "DELETE") or
+        str.eq_ignore_ascii_case(method, "OPTIONS") or
+        str.eq_ignore_ascii_case(method, "TRACE")
+}
+
+fn open_tcp_connection(
+    host: Str,
+    port: u16,
+    connect_timeout_ms: u64,
+    read_timeout_ms: u64,
+    write_timeout_ms: u64,
+) -> tcp.TcpStream needs Alloc fails ClientError {
+    let addrs = resolve.lookup_host_port(host, port) catch |e| {
+        fail ClientError.ResolveFailed(e)
+    }
+    let n = Vec.len(addrs)
+    if n == 0usize {
+        fail ClientError.ResolveFailed(resolve.ResolveError.NoAddresses)
+    }
+    var last_err: i32 = 0
+    for i in 0usize..n {
+        var connected = true
+        let s = tcp.TcpStream.connect_addr_timeout_ms(addrs[i], connect_timeout_ms) catch |e| {
+            connected = false
+            last_err = e
+            tcp.TcpStream.{ fd: -1 }
+        }
+        if connected {
+            if read_timeout_ms > 0u64 {
+                tcp.TcpStream.set_read_timeout_ms(in s, read_timeout_ms) catch |e| {
+                    var sc = s
+                    let _ = tcp.TcpStream.close(inout sc)
+                    fail ClientError.ConnectFailed(e)
+                }
+            }
+            if write_timeout_ms > 0u64 {
+                tcp.TcpStream.set_write_timeout_ms(in s, write_timeout_ms) catch |e| {
+                    var sc = s
+                    let _ = tcp.TcpStream.close(inout sc)
+                    fail ClientError.ConnectFailed(e)
+                }
+            }
+            return s
+        }
+    }
+    if last_err == linux.ETIMEDOUT {
+        fail ClientError.Timeout
+    }
+    fail ClientError.ConnectFailed(last_err)
+}
+
+fn upgrade_tcp_to_tls(
+    tcp_stream: tcp.TcpStream,
+    server_name: Str,
+    in cfg: ClientConfig,
+    now_unix_secs: i64,
+) -> tls13.TlsStream[tcp.TcpStream] needs Alloc fails ClientError {
+    var sock = tcp_stream
+    var tls_cfg = tls13.ClientConfig.new(server_name, now_unix_secs) catch |e| {
+        let _ = tcp.TcpStream.close(inout sock)
+        fail ClientError.TlsFailed(e)
+    }
+    for i in 0usize..Vec.len(cfg.trust_anchors) {
+        let der = x509.Certificate.der_bytes(in cfg.trust_anchors[i])
+        let cloned = x509.parse_der(der) catch |e| {
+            let _ = tcp.TcpStream.close(inout sock)
+            fail ClientError.TlsFailed(tls13.TlsError.BadCertificate(e))
+        }
+        tls13.ClientConfig.add_trust_anchor(inout tls_cfg, move cloned)
+    }
+    var rng = csprng.Csprng.from_os_entropy() catch |_| {
+        let _ = tcp.TcpStream.close(inout sock)
+        fail ClientError.InvalidConfig
+    }
+    let sess = tls13.perform_client_handshake(inout sock, in tls_cfg, inout rng) catch |e| {
+        csprng.Csprng.zeroize(inout rng)
+        let _ = tcp.TcpStream.close(inout sock)
+        fail ClientError.TlsFailed(e)
+    }
+    csprng.Csprng.zeroize(inout rng)
+    tls13.TlsStream.[tcp.TcpStream].from_session(move sock, move sess)
+}
+
+fn empty_http_resp() -> http.Response {
+    http.Response.{
+        version: String.new(),
+        status: 0u16,
+        reason: String.new(),
+        headers: Vec.[http.Header].new(),
+        body: Vec.[u8].new(),
+    }
+}
+
+impl HttpClient {
+    // Creates an HttpClient with default configuration.
+    pub fn new() -> Self needs Alloc {
+        Self.with_config(ClientConfig.default())
+    }
+
+    // Creates an HttpClient with caller-supplied configuration.
+    pub fn with_config(move cfg: ClientConfig) -> Self needs Alloc {
+        Self.{
+            config: move cfg,
+            cookies: CookieJar.new(),
+            pool_plain: Option.[tcp.TcpStream].None,
+            pool_tls: Vec.[tls13.TlsStream[tcp.TcpStream]].new(),
+            pool_origin: String.new(),
+            pool_read_buf: Vec.[u8].new(),
+            connections_opened: 0u64,
+            connections_reused: 0u64,
+        }
+    }
+
+    // Closes any idle keep-alive connection held by client.
+    pub fn close(inout client: Self) needs Alloc {
+        match client.pool_plain {
+            .Some(s) => {
+                var ts = s
+                let _ = tcp.TcpStream.close(inout ts)
+            }
+            .None => {},
+        }
+        client.pool_plain = Option.[tcp.TcpStream].None
+        loop {
+            match Vec.pop(inout client.pool_tls) {
+                .Some(tls_s) => {
+                    var ts = move tls_s
+                    let _ = (tls13.TlsStream.[tcp.TcpStream].close_notify(inout ts) catch |_| {})
+                    var inner_tcp = tls13.TlsStream.[tcp.TcpStream].into_inner(move ts)
+                    let _ = tcp.TcpStream.close(inout inner_tcp)
+                }
+                .None => {
+                    break
+                }
+            }
+        }
+        String.clear(inout client.pool_origin)
+        Vec.clear(inout client.pool_read_buf)
+    }
+
+    // Returns the number of cookies currently stored in client's CookieJar.
+    pub fn cookie_count(in client: Self) -> usize {
+        CookieJar.len(in client.cookies)
+    }
+
+    // Clears all cookies stored in client's CookieJar.
+    pub fn clear_cookies(inout client: Self) {
+        CookieJar.clear(inout client.cookies)
+    }
+
+    // Returns the number of fresh TCP/TLS connections opened by client.
+    pub fn connections_opened(in client: Self) -> u64 {
+        client.connections_opened
+    }
+
+    // Returns the number of requests served over a reused keep-alive connection.
+    pub fn connections_reused(in client: Self) -> u64 {
+        client.connections_reused
+    }
+
+    fn current_unix_secs(in client: Self) -> i64 {
+        match client.config.now_unix_secs_override {
+            .Some(v) => v,
+            .None => systime.SystemTime.unix_secs(systime.SystemTime.now()),
+        }
+    }
+
+    fn send_once_on_conn(
+        inout client: Self,
+        in target_url: url.Url,
+        in req: http.Request,
+        origin_s: Str,
+        now_unix_secs: i64,
+    ) -> http.Response needs Alloc fails ClientError {
+        let scheme_s = String.as_str(target_url.scheme)
+        let is_https = str.eq_ignore_ascii_case(scheme_s, "https")
+        let host = url.Url.host_unbracketed(in target_url)
+        let port = url.Url.effective_port(in target_url)
+        if (Slice.len(host) == 0usize) or (port == 0u16) {
+            fail ClientError.InvalidUrl(url.UrlError.InvalidHost)
+        }
+
+        // Attempt keep-alive reuse if pooled connection matches origin.
+        let has_plain = match client.pool_plain {
+            .Some(_) => true,
+            .None => false,
+        }
+        let has_tls = !Vec.is_empty(client.pool_tls)
+        let has_pool = has_plain or has_tls
+        if client.config.keep_alive and has_pool and (String.as_str(client.pool_origin) == origin_s) {
+            var rbuf = Vec.[u8].with_capacity(Vec.len(client.pool_read_buf))
+            if !Vec.is_empty(client.pool_read_buf) {
+                Vec.extend_from_slice(inout rbuf, Vec.as_slice(client.pool_read_buf))
+                Vec.clear(inout client.pool_read_buf)
+            }
+
+            var ok_reuse = true
+            var reuse_err = ClientError.InvalidConfig
+            var got_resp = empty_http_resp()
+            var can_ka = false
+            if has_plain {
+                let s0 = match client.pool_plain {
+                    .Some(s) => s,
+                    .None => tcp.TcpStream.{ fd: -1 },
+                }
+                client.pool_plain = Option.[tcp.TcpStream].None
+                var ts = s0
+                let (r, ka) = send_on_stream_buffered(
+                    inout ts,
+                    inout rbuf,
+                    in req,
+                    client.config.max_body_size,
+                    client.config.auto_decompress,
+                ) catch |e| {
+                    ok_reuse = false
+                    reuse_err = e
+                    (empty_http_resp(), false)
+                }
+                if ok_reuse {
+                    got_resp = move r
+                    can_ka = ka
+                    client.connections_reused = client.connections_reused + 1u64
+                    if can_ka and client.config.keep_alive {
+                        client.pool_plain = Option.[tcp.TcpStream].Some(ts)
+                        client.pool_origin = String.from_str(origin_s)
+                        client.pool_read_buf = move rbuf
+                    } else {
+                        let _ = tcp.TcpStream.close(inout ts)
+                    }
+                } else {
+                    let _ = tcp.TcpStream.close(inout ts)
+                }
+            } else {
+                match Vec.pop(inout client.pool_tls) {
+                    .Some(tls_s) => {
+                        var ts = move tls_s
+                        let (r, ka) = send_on_stream_buffered(
+                            inout ts,
+                            inout rbuf,
+                            in req,
+                            client.config.max_body_size,
+                            client.config.auto_decompress,
+                        ) catch |e| {
+                            ok_reuse = false
+                            reuse_err = e
+                            (empty_http_resp(), false)
+                        }
+                        if ok_reuse {
+                            got_resp = move r
+                            can_ka = ka
+                            client.connections_reused = client.connections_reused + 1u64
+                            let tls_reusable = can_ka and
+                                client.config.keep_alive and
+                                (!tls13.TlsStream.[tcp.TcpStream].is_peer_closed(in ts)) and
+                                (!tls13.TlsStream.[tcp.TcpStream].is_failed(in ts))
+                            if tls_reusable {
+                                Vec.push(inout client.pool_tls, move ts)
+                                client.pool_origin = String.from_str(origin_s)
+                                client.pool_read_buf = move rbuf
+                            } else {
+                                let _ = (tls13.TlsStream.[tcp.TcpStream].close_notify(inout ts) catch |_| {})
+                                var inner_tcp = tls13.TlsStream.[tcp.TcpStream].into_inner(move ts)
+                                let _ = tcp.TcpStream.close(inout inner_tcp)
+                            }
+                        } else {
+                            var inner_tcp = tls13.TlsStream.[tcp.TcpStream].into_inner(move ts)
+                            let _ = tcp.TcpStream.close(inout inner_tcp)
+                        }
+                    }
+                    .None => {
+                        ok_reuse = false
+                    }
+                }
+            }
+            if ok_reuse {
+                return move got_resp
+            }
+            // Retry once on a fresh connection for idempotent methods when an idle keep-alive socket hit EOF/BrokenPipe.
+            let err_retryable = match reuse_err {
+                .HttpFailed(he) => http.HttpError.eq(in he, in http.HttpError.UnexpectedEof),
+                .Io(ie) => stream.IoError.eq(in ie, in stream.IoError.BrokenPipe) or
+                    stream.IoError.eq(in ie, in stream.IoError.UnexpectedEof),
+                _ => false,
+            }
+            if (!is_idempotent_method(String.as_str(req.method))) or (!err_retryable) {
+                fail reuse_err
+            }
+        } else if has_pool {
+            Self.close(inout client)
+        }
+
+        // Open a fresh TCP (and optional TLS 1.3) connection.
+        var tcp_s = open_tcp_connection(
+            host,
+            port,
+            client.config.connect_timeout_ms,
+            client.config.read_timeout_ms,
+            client.config.write_timeout_ms,
+        )?
+        client.connections_opened = client.connections_opened + 1u64
+
+        var fresh_buf = Vec.[u8].with_capacity(1024usize)
+        if is_https {
+            var tls_s = upgrade_tcp_to_tls(tcp_s, host, in client.config, now_unix_secs)?
+            var send_ok = true
+            var send_err = ClientError.InvalidConfig
+            let (resp, can_ka) = send_on_stream_buffered(
+                inout tls_s,
+                inout fresh_buf,
+                in req,
+                client.config.max_body_size,
+                client.config.auto_decompress,
+            ) catch |e| {
+                send_ok = false
+                send_err = e
+                (empty_http_resp(), false)
+            }
+            if !send_ok {
+                var inner_tcp = tls13.TlsStream.[tcp.TcpStream].into_inner(move tls_s)
+                let _ = tcp.TcpStream.close(inout inner_tcp)
+                fail send_err
+            }
+            let tls_reusable = can_ka and
+                client.config.keep_alive and
+                (!tls13.TlsStream.[tcp.TcpStream].is_peer_closed(in tls_s)) and
+                (!tls13.TlsStream.[tcp.TcpStream].is_failed(in tls_s))
+            if tls_reusable {
+                Vec.push(inout client.pool_tls, move tls_s)
+                client.pool_origin = String.from_str(origin_s)
+                client.pool_read_buf = move fresh_buf
+            } else {
+                let _ = (tls13.TlsStream.[tcp.TcpStream].close_notify(inout tls_s) catch |_| {})
+                var inner_tcp = tls13.TlsStream.[tcp.TcpStream].into_inner(move tls_s)
+                let _ = tcp.TcpStream.close(inout inner_tcp)
+            }
+            return move resp
+        }
+
+        var send_ok = true
+        var send_err = ClientError.InvalidConfig
+        let (resp, can_ka) = send_on_stream_buffered(
+            inout tcp_s,
+            inout fresh_buf,
+            in req,
+            client.config.max_body_size,
+            client.config.auto_decompress,
+        ) catch |e| {
+            send_ok = false
+            send_err = e
+            (empty_http_resp(), false)
+        }
+        if !send_ok {
+            let _ = tcp.TcpStream.close(inout tcp_s)
+            fail send_err
+        }
+        if can_ka and client.config.keep_alive {
+            client.pool_plain = Option.[tcp.TcpStream].Some(tcp_s)
+            client.pool_origin = String.from_str(origin_s)
+            client.pool_read_buf = move fresh_buf
+        } else {
+            let _ = tcp.TcpStream.close(inout tcp_s)
+        }
+        move resp
+    }
+
+    // Executes an HTTP/1.1 or HTTPS/TLS 1.3 request with redirect following, CookieJar, and decompression.
+    pub fn request(
+        inout client: Self,
+        method: Str,
+        raw_url: Str,
+        in headers: Vec[http.Header],
+        body: view [u8],
+    ) -> http.Response needs Alloc fails ClientError {
+        var cur_url = url.Url.parse(raw_url) catch |e| {
+            fail ClientError.InvalidUrl(e)
+        }
+        var cur_method = String.from_str(method)
+        var cur_headers = clone_headers(in headers)
+        var cur_body = Vec.[u8].with_capacity(Slice.len(body))
+        if Slice.len(body) > 0usize {
+            Vec.extend_from_slice(inout cur_body, body)
+        }
+
+        var redirects: u32 = 0u32
+        loop {
+            let scheme_s = String.as_str(cur_url.scheme)
+            if (!str.eq_ignore_ascii_case(scheme_s, "http")) and (!str.eq_ignore_ascii_case(scheme_s, "https")) {
+                fail ClientError.UnsupportedScheme
+            }
+
+            let now_secs = Self.current_unix_secs(in client)
+            let cur_origin = url.Url.origin(in cur_url)
+            let target = url.Url.request_target(in cur_url)
+            let host_hdr = url.Url.authority_host_port(in cur_url)
+
+            var req_headers = clone_headers(in cur_headers)
+            if !has_header_ci(in req_headers, "Host") {
+                http.set_header(inout req_headers, "Host", String.as_str(host_hdr)) catch |e| {
+                    fail ClientError.HttpFailed(e)
+                }
+            }
+            if (!String.is_empty(client.config.user_agent)) and (!has_header_ci(in req_headers, "User-Agent")) {
+                http.set_header(inout req_headers, "User-Agent", String.as_str(client.config.user_agent)) catch |e| {
+                    fail ClientError.HttpFailed(e)
+                }
+            }
+            if !has_header_ci(in req_headers, "Connection") {
+                let conn_val = if client.config.keep_alive { "keep-alive" } else { "close" }
+                http.set_header(inout req_headers, "Connection", conn_val) catch |e| {
+                    fail ClientError.HttpFailed(e)
+                }
+            }
+            if client.config.auto_decompress and (!has_header_ci(in req_headers, "Accept-Encoding")) {
+                http.set_header(inout req_headers, "Accept-Encoding", "gzip, deflate, zstd") catch |e| {
+                    fail ClientError.HttpFailed(e)
+                }
+            }
+            if !has_header_ci(in req_headers, "Cookie") {
+                match CookieJar.cookie_header_for_url(in client.cookies, in cur_url, now_secs) {
+                    .Some(ck_hdr) => {
+                        http.set_header(inout req_headers, "Cookie", String.as_str(ck_hdr)) catch |e| {
+                            fail ClientError.HttpFailed(e)
+                        }
+                    }
+                    .None => {},
+                }
+            }
+
+            var send_body = Vec.[u8].with_capacity(Vec.len(cur_body))
+            if !Vec.is_empty(cur_body) {
+                Vec.extend_from_slice(inout send_body, Vec.as_slice(cur_body))
+            }
+            let req = http.Request.{
+                method: String.from_str(String.as_str(cur_method)),
+                target: move target,
+                version: String.from_str("HTTP/1.1"),
+                headers: move req_headers,
+                body: move send_body,
+            }
+
+            let resp = Self.send_once_on_conn(inout client, in cur_url, in req, String.as_str(cur_origin), now_secs)?
+            CookieJar.store_from_response(inout client.cookies, in cur_url, in resp, now_secs)
+
+            if is_redirect_status(resp.status) {
+                let loc_opt = http.get_header(in resp.headers, "Location")
+                match loc_opt {
+                    .None => {
+                        return move resp
+                    }
+                    .Some(loc) => {
+                        if redirects >= client.config.max_redirects {
+                            fail ClientError.TooManyRedirects
+                        }
+                        let next_url = url.Url.resolve(in cur_url, loc) catch |_| {
+                            fail ClientError.InvalidRedirect
+                        }
+                        let next_scheme = String.as_str(next_url.scheme)
+                        if (!str.eq_ignore_ascii_case(next_scheme, "http")) and (!str.eq_ignore_ascii_case(next_scheme, "https")) {
+                            fail ClientError.UnsupportedScheme
+                        }
+
+                        // Reject HTTPS to HTTP redirect downgrades and strip Referer.
+                        if str.eq_ignore_ascii_case(scheme_s, "https") and str.eq_ignore_ascii_case(next_scheme, "http") {
+                            let _ = http.remove_header(inout cur_headers, "Referer")
+                            fail ClientError.InvalidRedirect
+                        }
+
+                        // Always recompute Host on redirect.
+                        let _ = http.remove_header(inout cur_headers, "Host")
+
+                        // Strip sensitive Authorization, Proxy-Authorization, and Cookie headers on cross-origin redirects.
+                        let next_origin = url.Url.origin(in next_url)
+                        if String.as_str(next_origin) != String.as_str(cur_origin) {
+                            let _ = http.remove_header(inout cur_headers, "Authorization")
+                            let _ = http.remove_header(inout cur_headers, "Proxy-Authorization")
+                            let _ = http.remove_header(inout cur_headers, "Cookie")
+                        }
+
+                        // RFC 9110 Section 15.4 method and body rewrite rules.
+                        let m_s = String.as_str(cur_method)
+                        let rewrite_to_get = if resp.status == http.STATUS_SEE_OTHER {
+                            (!str.eq_ignore_ascii_case(m_s, "GET")) and (!str.eq_ignore_ascii_case(m_s, "HEAD"))
+                        } else if (resp.status == http.STATUS_MOVED_PERMANENTLY) or (resp.status == http.STATUS_FOUND) {
+                            str.eq_ignore_ascii_case(m_s, "POST")
+                        } else {
+                            false
+                        }
+                        if rewrite_to_get {
+                            cur_method = String.from_str("GET")
+                            Vec.clear(inout cur_body)
+                            let _ = http.remove_header(inout cur_headers, "Content-Length")
+                            let _ = http.remove_header(inout cur_headers, "Content-Type")
+                            let _ = http.remove_header(inout cur_headers, "Content-Encoding")
+                            let _ = http.remove_header(inout cur_headers, "Transfer-Encoding")
+                        }
+
+                        cur_url = move next_url
+                        redirects = redirects + 1u32
+                        continue
+                    }
+                }
+            }
+
+            return move resp
+        }
+    }
+
+    // Sends an HTTP/HTTPS GET request to raw_url.
+    pub fn get(inout client: Self, raw_url: Str) -> http.Response needs Alloc fails ClientError {
+        let empty_hdrs = Vec.[http.Header].new()
+        Self.request(inout client, "GET", raw_url, in empty_hdrs, "")?
+    }
+
+    // Sends an HTTP/HTTPS HEAD request to raw_url.
+    pub fn head(inout client: Self, raw_url: Str) -> http.Response needs Alloc fails ClientError {
+        let empty_hdrs = Vec.[http.Header].new()
+        Self.request(inout client, "HEAD", raw_url, in empty_hdrs, "")?
+    }
+
+    // Sends an HTTP/HTTPS DELETE request to raw_url.
+    pub fn delete(inout client: Self, raw_url: Str) -> http.Response needs Alloc fails ClientError {
+        let empty_hdrs = Vec.[http.Header].new()
+        Self.request(inout client, "DELETE", raw_url, in empty_hdrs, "")?
+    }
+
+    // Sends an HTTP/HTTPS POST request with Content-Type and body to raw_url.
+    pub fn post(
+        inout client: Self,
+        raw_url: Str,
+        content_type: Str,
+        body: view [u8],
+    ) -> http.Response needs Alloc fails ClientError {
+        var hdrs = Vec.[http.Header].new()
+        if Slice.len(content_type) > 0usize {
+            http.set_header(inout hdrs, "Content-Type", content_type) catch |e| {
+                fail ClientError.HttpFailed(e)
+            }
+        }
+        Self.request(inout client, "POST", raw_url, in hdrs, body)?
+    }
+
+    // Sends an HTTP/HTTPS PUT request with Content-Type and body to raw_url.
+    pub fn put(
+        inout client: Self,
+        raw_url: Str,
+        content_type: Str,
+        body: view [u8],
+    ) -> http.Response needs Alloc fails ClientError {
+        var hdrs = Vec.[http.Header].new()
+        if Slice.len(content_type) > 0usize {
+            http.set_header(inout hdrs, "Content-Type", content_type) catch |e| {
+                fail ClientError.HttpFailed(e)
+            }
+        }
+        Self.request(inout client, "PUT", raw_url, in hdrs, body)?
+    }
+}
+
+// ---- Inline Tests ----
+
+struct ClientMemDuplex {
+    rx: Vec[u8],
+    rx_pos: usize,
+    tx: Vec[u8],
+}
+
+impl ClientMemDuplex {
+    fn from_rx(data: view [u8]) -> Self needs Alloc {
+        var rx = Vec.[u8].with_capacity(Slice.len(data))
+        Vec.extend_from_slice(inout rx, data)
+        Self.{
+            rx: move rx,
+            rx_pos: 0usize,
+            tx: Vec.[u8].new(),
+        }
+    }
+}
+
+impl stream.Read for ClientMemDuplex {
+    fn read(inout self: Self, inout dst: view mut [u8]) -> usize fails stream.IoError {
+        let avail = Vec.len(self.rx) - self.rx_pos
+        if avail == 0usize {
+            return 0usize
+        }
+        let want = Slice.len(dst)
+        let take = if avail < want { avail } else { want }
+        for i in 0usize..take {
+            dst[i] = self.rx[self.rx_pos + i]
+        }
+        self.rx_pos = self.rx_pos + take
+        take
+    }
+}
+
+impl stream.Write for ClientMemDuplex {
+    fn write(inout self: Self, src: view [u8]) -> usize needs Alloc fails stream.IoError {
+        Vec.extend_from_slice(inout self.tx, src)
+        Slice.len(src)
+    }
+
+    fn flush(inout self: Self) needs Alloc fails stream.IoError {}
+}
+
+fn fill_client_test_seed(tag: u8) -> [u8; 32] {
+    var out: [u8; 32] = [
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    ]
+    for i in 0usize..32usize {
+        out[i] = tag +% u8.trunc((i * 7usize) + 3usize)
+    }
+    out
+}
+
+fn empty_test_url() -> url.Url {
+    url.Url.{
+        scheme: String.new(),
+        has_authority: false,
+        username: String.new(),
+        password: String.new(),
+        host: String.new(),
+        has_port: false,
+        port: 0u16,
+        path: String.new(),
+        has_query: false,
+        query: String.new(),
+        has_fragment: false,
+        fragment: String.new(),
+    }
+}
+
+fn verify_cookie_jar_and_compression() needs Alloc {
+    // 1. CookieJar domain, path, Secure, Max-Age, Expires, and cross-domain rejection.
+    var jar = CookieJar.new()
+    assert(CookieJar.is_empty(in jar))
+    let u_https = url.Url.parse("https://api.example.com/v1/items") catch |_| {
+        assert(false)
+        url.Url.from_file_path("/") catch |_| url.UrlBuilder.build(in url.UrlBuilder.new("http")) catch |_| {
+            assert(false)
+            url.Url.{
+                scheme: String.new(),
+                has_authority: false,
+                username: String.new(),
+                password: String.new(),
+                host: String.new(),
+                has_port: false,
+                port: 0u16,
+                path: String.new(),
+                has_query: false,
+                query: String.new(),
+                has_fragment: false,
+                fragment: String.new(),
+            }
+        }
+    }
+    let u_http = url.Url.parse("http://api.example.com/v1/items") catch |_| {
+        assert(false)
+        url.UrlBuilder.build(in url.UrlBuilder.from_url(in u_https)) catch |_| {
+            assert(false)
+            url.UrlBuilder.build(in url.UrlBuilder.from_url(in u_https)) catch |_| {
+                assert(false)
+                url.Url.{
+                    scheme: String.new(),
+                    has_authority: false,
+                    username: String.new(),
+                    password: String.new(),
+                    host: String.new(),
+                    has_port: false,
+                    port: 0u16,
+                    path: String.new(),
+                    has_query: false,
+                    query: String.new(),
+                    has_fragment: false,
+                    fragment: String.new(),
+                }
+            }
+        }
+    }
+    let u_sub = url.Url.parse("https://sub.example.com/v1/items") catch |_| {
+        assert(false)
+        url.UrlBuilder.build(in url.UrlBuilder.from_url(in u_https)) catch |_| {
+            assert(false)
+            url.Url.{
+                scheme: String.new(),
+                has_authority: false,
+                username: String.new(),
+                password: String.new(),
+                host: String.new(),
+                has_port: false,
+                port: 0u16,
+                path: String.new(),
+                has_query: false,
+                query: String.new(),
+                has_fragment: false,
+                fragment: String.new(),
+            }
+        }
+    }
+
+    let now_t: i64 = 1770000000i64
+    // Domain cookie + Secure cookie + host-only cookie + cross-domain rejected cookie.
+    CookieJar.store_from_header(inout jar, in u_https, "sid=abc; Domain=example.com; Path=/; Secure; Max-Age=300", now_t)
+    CookieJar.store_from_header(inout jar, in u_https, "pref=dark; Path=/v1", now_t)
+    CookieJar.store_from_header(inout jar, in u_https, "evil=1; Domain=other.org; Path=/", now_t)
+    assert(CookieJar.len(in jar) == 2usize)
+
+    // HTTPS on api.example.com/v1/items gets both cookies, longest path (/v1) first.
+    match CookieJar.cookie_header_for_url(in jar, in u_https, now_t + 10i64) {
+        .Some(h) => assert(String.as_str(h) == "pref=dark; sid=abc"),
+        .None => assert(false),
+    }
+    // Plain HTTP skips Secure cookie (sid), keeps non-Secure pref.
+    match CookieJar.cookie_header_for_url(in jar, in u_http, now_t + 10i64) {
+        .Some(h) => assert(String.as_str(h) == "pref=dark"),
+        .None => assert(false),
+    }
+    // Sibling subdomain sub.example.com gets Domain=example.com cookie (sid), not host-only pref.
+    match CookieJar.cookie_header_for_url(in jar, in u_sub, now_t + 10i64) {
+        .Some(h) => assert(String.as_str(h) == "sid=abc"),
+        .None => assert(false),
+    }
+    // After expiry (now_t + 301), sid expires while session cookie pref remains.
+    CookieJar.purge_expired(inout jar, now_t + 301i64)
+    assert(CookieJar.len(in jar) == 1usize)
+    // Max-Age=0 deletes pref immediately.
+    CookieJar.store_from_header(inout jar, in u_https, "pref=gone; Path=/v1; Max-Age=0", now_t + 302i64)
+    assert(CookieJar.is_empty(in jar))
+
+    // Expires IMF-fixdate parsing via std/http + std/time/civil.
+    let exp_dt = civil.DateTime.utc(
+        civil.Date.new(2030, 1u8, 1u8) catch |_| civil.Date.default(),
+        civil.Time.hms(0u8, 0u8, 0u8) catch |_| civil.Time.midnight(),
+    ) catch |_| civil.DateTime.default()
+    let exp_s = http.format_http_date(in exp_dt)
+    var sc_exp = String.from_str("tok=valid; Path=/; Expires=")
+    String.push_str(inout sc_exp, String.as_str(exp_s))
+    CookieJar.store_from_header(inout jar, in u_https, String.as_str(sc_exp), now_t)
+    assert(CookieJar.len(in jar) == 1usize)
+
+    // Regression: TLD supercookies, IP-literal wildcarding, insecure-origin Secure cookie protection, 4096-byte cap, and dot/path boundaries.
+    var sec_jar = CookieJar.new()
+    // Single-label TLD Domain=com rejected.
+    CookieJar.store_from_header(inout sec_jar, in u_https, "super=1; Domain=com; Path=/", now_t)
+    assert(CookieJar.is_empty(in sec_jar))
+    // IP-literal Domain wildcarding rejected, exact IP stays host-only.
+    let u_ip = url.Url.parse("http://127.0.0.1/app") catch |_| {
+        assert(false)
+        empty_test_url()
+    }
+    CookieJar.store_from_header(inout sec_jar, in u_ip, "ipbad=1; Domain=0.0.1; Path=/", now_t)
+    assert(CookieJar.is_empty(in sec_jar))
+    // Insecure http:// cannot set a Secure cookie.
+    CookieJar.store_from_header(inout sec_jar, in u_http, "sec=bad; Path=/; Secure", now_t)
+    assert(CookieJar.is_empty(in sec_jar))
+    // https:// sets a Secure cookie. http:// cannot overwrite or delete it.
+    CookieJar.store_from_header(inout sec_jar, in u_https, "auth=real; Path=/; Secure", now_t)
+    assert(CookieJar.len(in sec_jar) == 1usize)
+    CookieJar.store_from_header(inout sec_jar, in u_http, "auth=spoof; Path=/", now_t)
+    CookieJar.store_from_header(inout sec_jar, in u_http, "auth=gone; Path=/; Max-Age=0", now_t)
+    match CookieJar.cookie_header_for_url(in sec_jar, in u_https, now_t + 1i64) {
+        .Some(h) => assert(String.as_str(h) == "auth=real"),
+        .None => assert(false),
+    }
+    // Over-4096-byte cookie rejected per RFC 6265 Section 6.1.
+    var big_ck = String.with_capacity(4200usize)
+    String.push_str(inout big_ck, "huge=")
+    for _ in 0usize..4100usize {
+        String.push_str(inout big_ck, "x")
+    }
+    CookieJar.store_from_header(inout sec_jar, in u_https, String.as_str(big_ck), now_t)
+    assert(CookieJar.len(in sec_jar) == 1usize)
+    // Domain dot-boundary (evil-example.com != example.com) and path boundary (/app != /application).
+    CookieJar.store_from_header(inout sec_jar, in u_https, "scoped=1; Domain=example.com; Path=/app", now_t)
+    let u_evil = url.Url.parse("https://evil-example.com/app") catch |_| {
+        assert(false)
+        empty_test_url()
+    }
+    let u_app_prefix = url.Url.parse("https://sub.example.com/application") catch |_| {
+        assert(false)
+        empty_test_url()
+    }
+    let u_app_sub = url.Url.parse("https://sub.example.com/app/items") catch |_| {
+        assert(false)
+        empty_test_url()
+    }
+    match CookieJar.cookie_header_for_url(in sec_jar, in u_evil, now_t + 1i64) {
+        .Some(_) => assert(false),
+        .None => {},
+    }
+    match CookieJar.cookie_header_for_url(in sec_jar, in u_app_prefix, now_t + 1i64) {
+        .Some(_) => assert(false),
+        .None => {},
+    }
+    match CookieJar.cookie_header_for_url(in sec_jar, in u_app_sub, now_t + 1i64) {
+        .Some(h) => assert(String.as_str(h) == "scoped=1"),
+        .None => assert(false),
+    }
+
+    // 2. Bounded decompression: gzip, deflate, zstd, empty encoding cap, and decompression-bomb cap rejection.
+    var saw_empty_enc_big = false
+    let _ = decompress_body("", "1234567890", 4usize) catch |e| {
+        saw_empty_enc_big = ClientError.eq(in e, in ClientError.BodyTooLarge)
+        Vec.[u8].new()
+    }
+    assert(saw_empty_enc_big)
+    var payload = Vec.[u8].with_capacity(2048usize)
+    for _ in 0usize..2048usize {
+        Vec.push(inout payload, 'A')
+    }
+    let gz = gzip.compress(Vec.as_slice(payload))
+    let gz_out = decompress_body("gzip", Vec.as_slice(gz), 4096usize) catch |_| {
+        assert(false)
+        Vec.[u8].new()
+    }
+    assert(Vec.as_slice(gz_out) == Vec.as_slice(payload))
+
+    var saw_gz_bomb = false
+    let _ = decompress_body("gzip", Vec.as_slice(gz), 512usize) catch |e| {
+        saw_gz_bomb = ClientError.eq(in e, in ClientError.BodyTooLarge)
+        Vec.[u8].new()
+    }
+    assert(saw_gz_bomb)
+
+    let zl = deflate.zlib_compress(Vec.as_slice(payload))
+    let zl_out = decompress_body("deflate", Vec.as_slice(zl), 4096usize) catch |_| {
+        assert(false)
+        Vec.[u8].new()
+    }
+    assert(Vec.as_slice(zl_out) == Vec.as_slice(payload))
+
+    let zs = zstd.compress_with_checksum(Vec.as_slice(payload))
+    let zs_out = decompress_body("zstd", Vec.as_slice(zs), 4096usize) catch |_| {
+        assert(false)
+        Vec.[u8].new()
+    }
+    assert(Vec.as_slice(zs_out) == Vec.as_slice(payload))
+
+    var saw_zs_bomb = false
+    let _ = decompress_body("zstd", Vec.as_slice(zs), 512usize) catch |e| {
+        saw_zs_bomb = ClientError.eq(in e, in ClientError.BodyTooLarge)
+        Vec.[u8].new()
+    }
+    assert(saw_zs_bomb)
+
+    var saw_bad_enc = false
+    let _ = decompress_body("br", "raw", 1024usize) catch |e| {
+        saw_bad_enc = ClientError.eq(in e, in ClientError.UnsupportedEncoding)
+        Vec.[u8].new()
+    }
+    assert(saw_bad_enc)
+
+    // 3. Portable send_on_stream with gzipped response over in-memory duplex stream.
+    let small_gz = gzip.compress("hello from generic stream")
+    var resp_hdrs = Vec.[http.Header].new()
+    http.set_header(inout resp_hdrs, "Content-Encoding", "gzip") catch |_| { assert(false) }
+    let wire_resp = http.Response.format(in http.Response.{
+        version: String.from_str("HTTP/1.1"),
+        status: http.STATUS_OK,
+        reason: String.from_str("OK"),
+        headers: move resp_hdrs,
+        body: move small_gz,
+    }) catch |_| Vec.[u8].new()
+
+    var duplex = ClientMemDuplex.from_rx(Vec.as_slice(wire_resp))
+    var req_hdrs = Vec.[http.Header].new()
+    http.set_header(inout req_hdrs, "Host", "mem.test") catch |_| { assert(false) }
+    let mem_req = http.Request.{
+        method: String.from_str("GET"),
+        target: String.from_str("/ping"),
+        version: String.from_str("HTTP/1.1"),
+        headers: move req_hdrs,
+        body: Vec.[u8].new(),
+    }
+    let mem_resp = send_on_stream(inout duplex, in mem_req, 4096usize, true) catch |_| {
+        assert(false)
+        empty_http_resp()
+    }
+    assert((mem_resp.status == http.STATUS_OK) and (Vec.as_slice(mem_resp.body) == "hello from generic stream"))
+
+    // 3b. Keep-alive eligibility for 101 Switching Protocols, dirty 204, clean 204, 304, and HEAD.
+    let head_req = http.Request.{
+        method: String.from_str("HEAD"),
+        target: String.from_str("/info"),
+        version: String.from_str("HTTP/1.1"),
+        headers: Vec.[http.Header].new(),
+        body: Vec.[u8].new(),
+    }
+    var dx_head = ClientMemDuplex.from_rx("HTTP/1.1 200 OK\r\nContent-Length: 999\r\n\r\n")
+    var rb_head = Vec.[u8].new()
+    let (r_head, ka_head) = send_on_stream_buffered(inout dx_head, inout rb_head, in head_req, 128usize, true) catch |_| {
+        assert(false)
+        (empty_http_resp(), false)
+    }
+    assert((r_head.status == http.STATUS_OK) and Vec.is_empty(r_head.body) and ka_head)
+
+    var dx_101 = ClientMemDuplex.from_rx("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n")
+    var rb_101 = Vec.[u8].new()
+    let (r_101, ka_101) = send_on_stream_buffered(inout dx_101, inout rb_101, in mem_req, 128usize, true) catch |_| {
+        assert(false)
+        (empty_http_resp(), true)
+    }
+    assert((r_101.status == http.STATUS_SWITCHING_PROTOCOLS) and (!ka_101))
+
+    var dx_204_dirty = ClientMemDuplex.from_rx("HTTP/1.1 204 No Content\r\nContent-Length: 5\r\n\r\n")
+    var rb_204_d = Vec.[u8].new()
+    let (r_204_d, ka_204_d) = send_on_stream_buffered(inout dx_204_dirty, inout rb_204_d, in mem_req, 128usize, true) catch |_| {
+        assert(false)
+        (empty_http_resp(), true)
+    }
+    assert((r_204_d.status == http.STATUS_NO_CONTENT) and (!ka_204_d))
+
+    var dx_304 = ClientMemDuplex.from_rx("HTTP/1.1 304 Not Modified\r\nETag: \"v1\"\r\n\r\n")
+    var rb_304 = Vec.[u8].new()
+    let (r_304, ka_304) = send_on_stream_buffered(inout dx_304, inout rb_304, in mem_req, 128usize, true) catch |_| {
+        assert(false)
+        (empty_http_resp(), false)
+    }
+    assert((r_304.status == http.STATUS_NOT_MODIFIED) and Vec.is_empty(r_304.body) and ka_304)
+}
+
+fn verify_loopback_http_and_https_client() needs Alloc, Tasks {
+    // 1. Real loopback HTTP/1.1 server: keep-alive reuse, gzip/zstd auto-decompress, CookieJar, and 302 cross-origin redirect stripping Authorization.
+    var lis1 = tcp.TcpListener.bind(addr.SocketAddrV4.localhost(0u16)) catch |_| {
+        assert(false)
+        tcp.TcpListener.{ fd: -1 }
+    }
+    let port1 = tcp.TcpListener.local_port(in lis1) catch |_| {
+        assert(false)
+        0u16
+    }
+
+    var lis2 = tcp.TcpListener.bind(addr.SocketAddrV4.localhost(0u16)) catch |_| {
+        assert(false)
+        tcp.TcpListener.{ fd: -1 }
+    }
+    let port2 = tcp.TcpListener.local_port(in lis2) catch |_| {
+        assert(false)
+        0u16
+    }
+
+    scope |sc| {
+        let srv1 = Scope.spawn(inout sc, par || {
+            // Connection 1 handles two keep-alive requests (/set-cookie then /check-cookie-zstd).
+            let (c1_0, _) = tcp.TcpListener.accept(in lis1) catch |_| {
+                assert(false)
+                (tcp.TcpStream.{ fd: -1 }, addr.SocketAddrV4.localhost(0u16))
+            }
+            var c1 = c1_0
+            var buf1 = Vec.[u8].new()
+
+            let r1 = http.read_request_buffered(inout c1, inout buf1, 4096usize) catch |_| {
+                assert(false)
+                http.Request.{
+                    method: String.new(),
+                    target: String.new(),
+                    version: String.new(),
+                    headers: Vec.[http.Header].new(),
+                    body: Vec.[u8].new(),
+                }
+            }
+            assert(String.as_str(r1.target) == "/set-cookie")
+            var h1 = Vec.[http.Header].new()
+            http.add_header(inout h1, "Set-Cookie", "session=s123; Path=/") catch |_| { assert(false) }
+            http.set_header(inout h1, "Content-Encoding", "gzip") catch |_| { assert(false) }
+            let gz_b = gzip.compress("cookie-set-ok")
+            http.write_response(inout c1, in http.Response.{
+                version: String.from_str("HTTP/1.1"),
+                status: http.STATUS_OK,
+                reason: String.from_str("OK"),
+                headers: move h1,
+                body: move gz_b,
+            }) catch |_| { assert(false) }
+
+            let r2 = http.read_request_buffered(inout c1, inout buf1, 4096usize) catch |_| {
+                assert(false)
+                http.Request.{
+                    method: String.new(),
+                    target: String.new(),
+                    version: String.new(),
+                    headers: Vec.[http.Header].new(),
+                    body: Vec.[u8].new(),
+                }
+            }
+            assert(String.as_str(r2.target) == "/check-cookie")
+            match http.get_header(in r2.headers, "Cookie") {
+                .Some(cv) => assert(cv == "session=s123"),
+                .None => assert(false),
+            }
+            var h2 = Vec.[http.Header].new()
+            http.set_header(inout h2, "Content-Encoding", "zstd") catch |_| { assert(false) }
+            http.set_header(inout h2, "Connection", "close") catch |_| { assert(false) }
+            let zs_b = zstd.compress_with_checksum("zstd-keepalive-ok")
+            http.write_response(inout c1, in http.Response.{
+                version: String.from_str("HTTP/1.1"),
+                status: http.STATUS_OK,
+                reason: String.from_str("OK"),
+                headers: move h2,
+                body: move zs_b,
+            }) catch |_| { assert(false) }
+            let _ = tcp.TcpStream.close(inout c1)
+
+            // Connection 2: POST /start redirects 302 cross-origin to http://127.0.0.1:<port2>/final.
+            let (c2_0, _) = tcp.TcpListener.accept(in lis1) catch |_| {
+                assert(false)
+                (tcp.TcpStream.{ fd: -1 }, addr.SocketAddrV4.localhost(0u16))
+            }
+            var c2 = c2_0
+            let r3 = http.read_request(inout c2, 4096usize) catch |_| {
+                assert(false)
+                http.Request.{
+                    method: String.new(),
+                    target: String.new(),
+                    version: String.new(),
+                    headers: Vec.[http.Header].new(),
+                    body: Vec.[u8].new(),
+                }
+            }
+            assert((String.as_str(r3.method) == "POST") and (Vec.as_slice(r3.body) == "secret-post"))
+            match http.get_header(in r3.headers, "Authorization") {
+                .Some(av) => assert(av == "Bearer top-secret"),
+                .None => assert(false),
+            }
+            match http.get_header(in r3.headers, "Cookie") {
+                .Some(cv) => assert(cv == "manual=secret"),
+                .None => assert(false),
+            }
+            var h3 = Vec.[http.Header].new()
+            let redir_loc = String.fmt("http://127.0.0.1:{}/final", u64.from(port2))
+            http.set_header(inout h3, "Location", String.as_str(redir_loc)) catch |_| { assert(false) }
+            http.set_header(inout h3, "Connection", "close") catch |_| { assert(false) }
+            http.write_response(inout c2, in http.Response.{
+                version: String.from_str("HTTP/1.1"),
+                status: http.STATUS_FOUND,
+                reason: String.from_str("Found"),
+                headers: move h3,
+                body: Vec.[u8].new(),
+            }) catch |_| { assert(false) }
+            let _ = tcp.TcpStream.close(inout c2)
+        })
+
+        let srv2 = Scope.spawn(inout sc, par || {
+            let (c_0, _) = tcp.TcpListener.accept(in lis2) catch |_| {
+                assert(false)
+                (tcp.TcpStream.{ fd: -1 }, addr.SocketAddrV4.localhost(0u16))
+            }
+            var c = c_0
+            let r = http.read_request(inout c, 4096usize) catch |_| {
+                assert(false)
+                http.Request.{
+                    method: String.new(),
+                    target: String.new(),
+                    version: String.new(),
+                    headers: Vec.[http.Header].new(),
+                    body: Vec.[u8].new(),
+                }
+            }
+            // Verify 302 converted POST to GET and cross-origin redirect stripped Authorization and Cookie.
+            assert((String.as_str(r.method) == "GET") and (String.as_str(r.target) == "/final") and Vec.is_empty(r.body))
+            match http.get_header(in r.headers, "Authorization") {
+                .Some(_) => assert(false),
+                .None => {},
+            }
+            match http.get_header(in r.headers, "Cookie") {
+                .Some(_) => assert(false),
+                .None => {},
+            }
+            var rh = Vec.[http.Header].new()
+            http.set_header(inout rh, "Connection", "close") catch |_| { assert(false) }
+            var rb = Vec.[u8].new()
+            Vec.extend_from_slice(inout rb, "redirect-stripped-ok")
+            http.write_response(inout c, in http.Response.{
+                version: String.from_str("HTTP/1.1"),
+                status: http.STATUS_OK,
+                reason: String.from_str("OK"),
+                headers: move rh,
+                body: move rb,
+            }) catch |_| { assert(false) }
+            let _ = tcp.TcpStream.close(inout c)
+        })
+
+        var cli = HttpClient.new()
+        let u1 = String.fmt("http://127.0.0.1:{}/set-cookie", u64.from(port1))
+        let resp1 = HttpClient.get(inout cli, String.as_str(u1)) catch |_| {
+            assert(false)
+            empty_http_resp()
+        }
+        assert((resp1.status == http.STATUS_OK) and (Vec.as_slice(resp1.body) == "cookie-set-ok"))
+        assert(HttpClient.cookie_count(in cli) == 1usize)
+
+        let u2 = String.fmt("http://127.0.0.1:{}/check-cookie", u64.from(port1))
+        let resp2 = HttpClient.get(inout cli, String.as_str(u2)) catch |_| {
+            assert(false)
+            empty_http_resp()
+        }
+        assert((resp2.status == http.STATUS_OK) and (Vec.as_slice(resp2.body) == "zstd-keepalive-ok"))
+        assert(HttpClient.connections_reused(in cli) == 1u64)
+
+        HttpClient.clear_cookies(inout cli)
+        var auth_hdrs = Vec.[http.Header].new()
+        http.set_header(inout auth_hdrs, "Authorization", "Bearer top-secret") catch |_| { assert(false) }
+        http.set_header(inout auth_hdrs, "Cookie", "manual=secret") catch |_| { assert(false) }
+        let u3 = String.fmt("http://127.0.0.1:{}/start", u64.from(port1))
+        let resp3 = HttpClient.request(inout cli, "POST", String.as_str(u3), in auth_hdrs, "secret-post") catch |_| {
+            assert(false)
+            empty_http_resp()
+        }
+        assert((resp3.status == http.STATUS_OK) and (Vec.as_slice(resp3.body) == "redirect-stripped-ok"))
+        HttpClient.close(inout cli)
+
+        Task.join(move srv1)
+        Task.join(move srv2)
+    }
+    assert(tcp.TcpListener.close(inout lis1) == 0)
+    assert(tcp.TcpListener.close(inout lis2) == 0)
+
+    // 2. Real loopback HTTPS/TLS 1.3 server with pure-Stria x509 CA + leaf cert (IP SAN 127.0.0.1).
+    let t_start = civil.DateTime.utc(
+        civil.Date.new(2025, 1u8, 1u8) catch |_| civil.Date.default(),
+        civil.Time.hms(0u8, 0u8, 0u8) catch |_| civil.Time.midnight(),
+    ) catch |_| civil.DateTime.default()
+    let t_end = civil.DateTime.utc(
+        civil.Date.new(2030, 1u8, 1u8) catch |_| civil.Date.default(),
+        civil.Time.hms(0u8, 0u8, 0u8) catch |_| civil.Time.midnight(),
+    ) catch |_| civil.DateTime.default()
+    let now_valid = civil.DateTime.to_unix_secs(
+        civil.DateTime.utc(
+            civil.Date.new(2026, 6u8, 15u8) catch |_| civil.Date.default(),
+            civil.Time.hms(12u8, 0u8, 0u8) catch |_| civil.Time.midnight(),
+        ) catch |_| civil.DateTime.default(),
+    )
+
+    let ca_seed = fill_client_test_seed(0xA1u8)
+    let ca_pub = x509.PublicKey.Ed25519(ed25519.public_key(ca_seed))
+    let ca_params = x509.CertParams.ca(1u64, "Stria Test CA", "Stria Test CA", t_start, t_end, true, 0u32)
+    let ca_der = x509.build_certificate_ed25519(in ca_params, ca_pub, ca_seed) catch |_| {
+        assert(false)
+        Vec.[u8].new()
+    }
+
+    let srv_seed = fill_client_test_seed(0xB2u8)
+    let srv_pub = x509.PublicKey.Ed25519(ed25519.public_key(srv_seed))
+    var leaf_params = x509.CertParams.leaf(2u64, "127.0.0.1", "Stria Test CA", t_start, t_end)
+    x509.CertParams.add_ip(inout leaf_params, addr.IpAddr.V4(addr.IPV4_LOCALHOST))
+    let leaf_der = x509.build_certificate_ed25519(in leaf_params, srv_pub, ca_seed) catch |_| {
+        assert(false)
+        Vec.[u8].new()
+    }
+
+    var tls_lis = tcp.TcpListener.bind(addr.SocketAddrV4.localhost(0u16)) catch |_| {
+        assert(false)
+        tcp.TcpListener.{ fd: -1 }
+    }
+    let tls_port = tcp.TcpListener.local_port(in tls_lis) catch |_| {
+        assert(false)
+        0u16
+    }
+
+    scope |sc| {
+        let tls_srv = Scope.spawn(inout sc, par || {
+            var leaf_copy1 = Vec.[u8].with_capacity(Vec.len(leaf_der))
+            Vec.extend_from_slice(inout leaf_copy1, Vec.as_slice(leaf_der))
+            var s_cfg = tls13.ServerConfig.new(move leaf_copy1, tls13.ServerPrivateKey.Ed25519(srv_seed))
+            var s_rng = csprng.Csprng.from_seed(fill_client_test_seed(0xC3u8))
+
+            // Accept 1: trusted client sends GET /secure over TLS 1.3 (leak-free perform_server_handshake + from_session).
+            let (raw1, _) = tcp.TcpListener.accept(in tls_lis) catch |_| {
+                assert(false)
+                (tcp.TcpStream.{ fd: -1 }, addr.SocketAddrV4.localhost(0u16))
+            }
+            var raw1_m = raw1
+            let sess1 = tls13.perform_server_handshake(inout raw1_m, in s_cfg, inout s_rng) catch |_| {
+                let _ = tcp.TcpStream.close(inout raw1_m)
+                assert(false)
+                return
+            }
+            var ts1 = tls13.TlsStream.[tcp.TcpStream].from_session(move raw1_m, move sess1)
+            let req = http.read_request(inout ts1, 4096usize) catch |_| {
+                assert(false)
+                var s_err = tls13.TlsStream.[tcp.TcpStream].into_inner(move ts1)
+                let _ = tcp.TcpStream.close(inout s_err)
+                return
+            }
+            assert((String.as_str(req.method) == "GET") and (String.as_str(req.target) == "/secure"))
+            var rh = Vec.[http.Header].new()
+            http.set_header(inout rh, "Connection", "close") catch |_| { assert(false) }
+            var rb = Vec.[u8].new()
+            Vec.extend_from_slice(inout rb, "https-tls13-ok")
+            http.write_response(inout ts1, in http.Response.{
+                version: String.from_str("HTTP/1.1"),
+                status: http.STATUS_OK,
+                reason: String.from_str("OK"),
+                headers: move rh,
+                body: move rb,
+            }) catch |_| { assert(false) }
+            let _ = (tls13.TlsStream.[tcp.TcpStream].close_notify(inout ts1) catch |_| {})
+            var inner1 = tls13.TlsStream.[tcp.TcpStream].into_inner(move ts1)
+            let _ = tcp.TcpStream.close(inout inner1)
+
+            // Accept 2: HTTPS -> HTTP redirect downgrade rejected with InvalidRedirect.
+            let (raw_dg, _) = tcp.TcpListener.accept(in tls_lis) catch |_| {
+                assert(false)
+                (tcp.TcpStream.{ fd: -1 }, addr.SocketAddrV4.localhost(0u16))
+            }
+            var raw_dg_m = raw_dg
+            let sess_dg = tls13.perform_server_handshake(inout raw_dg_m, in s_cfg, inout s_rng) catch |_| {
+                let _ = tcp.TcpStream.close(inout raw_dg_m)
+                assert(false)
+                return
+            }
+            var ts_dg = tls13.TlsStream.[tcp.TcpStream].from_session(move raw_dg_m, move sess_dg)
+            let _ = http.read_request(inout ts_dg, 4096usize) catch |_| {
+                assert(false)
+                http.Request.{
+                    method: String.new(),
+                    target: String.new(),
+                    version: String.new(),
+                    headers: Vec.[http.Header].new(),
+                    body: Vec.[u8].new(),
+                }
+            }
+            var rhdg = Vec.[http.Header].new()
+            http.set_header(inout rhdg, "Location", "http://127.0.0.1:80/downgraded") catch |_| { assert(false) }
+            http.set_header(inout rhdg, "Connection", "close") catch |_| { assert(false) }
+            http.write_response(inout ts_dg, in http.Response.{
+                version: String.from_str("HTTP/1.1"),
+                status: http.STATUS_FOUND,
+                reason: String.from_str("Found"),
+                headers: move rhdg,
+                body: Vec.[u8].new(),
+            }) catch |_| { assert(false) }
+            let _ = (tls13.TlsStream.[tcp.TcpStream].close_notify(inout ts_dg) catch |_| {})
+            var inner_dg = tls13.TlsStream.[tcp.TcpStream].into_inner(move ts_dg)
+            let _ = tcp.TcpStream.close(inout inner_dg)
+
+            // Accept 3: untrusted client rejects cert and closes socket during handshake.
+            let (raw2, _) = tcp.TcpListener.accept(in tls_lis) catch |_| {
+                assert(false)
+                (tcp.TcpStream.{ fd: -1 }, addr.SocketAddrV4.localhost(0u16))
+            }
+            var raw2_m = raw2
+            let _ = (tls13.perform_server_handshake(inout raw2_m, in s_cfg, inout s_rng) catch |_| {
+                let _ = tcp.TcpStream.close(inout raw2_m)
+                tls13.ServerConfig.zeroize_key(inout s_cfg)
+                csprng.Csprng.zeroize(inout s_rng)
+                return
+            })
+            let _ = tcp.TcpStream.close(inout raw2_m)
+            tls13.ServerConfig.zeroize_key(inout s_cfg)
+            csprng.Csprng.zeroize(inout s_rng)
+        })
+
+        // Trusted HTTPS request succeeds.
+        var cfg_ok = ClientConfig.default()
+        ClientConfig.set_now_unix_secs(inout cfg_ok, now_valid)
+        let anchor = x509.parse_der(Vec.as_slice(ca_der)) catch |_| {
+            assert(false)
+            return
+        }
+        ClientConfig.add_trust_anchor(inout cfg_ok, move anchor)
+        var https_cli = HttpClient.with_config(move cfg_ok)
+        let https_url = String.fmt("https://127.0.0.1:{}/secure", u64.from(tls_port))
+        let https_resp = HttpClient.get(inout https_cli, String.as_str(https_url)) catch |_| {
+            assert(false)
+            empty_http_resp()
+        }
+        assert((https_resp.status == http.STATUS_OK) and (Vec.as_slice(https_resp.body) == "https-tls13-ok"))
+
+        // HTTPS -> HTTP downgrade redirect rejected with InvalidRedirect.
+        let dg_url = String.fmt("https://127.0.0.1:{}/downgrade", u64.from(tls_port))
+        var saw_downgrade = false
+        let _ = HttpClient.get(inout https_cli, String.as_str(dg_url)) catch |e| {
+            saw_downgrade = ClientError.eq(in e, in ClientError.InvalidRedirect)
+            empty_http_resp()
+        }
+        assert(saw_downgrade)
+        HttpClient.close(inout https_cli)
+
+        // Untrusted HTTPS client (empty trust anchors) rejects with TlsFailed(BadCertificate(UntrustedRoot)).
+        var cfg_bad = ClientConfig.default()
+        ClientConfig.set_now_unix_secs(inout cfg_bad, now_valid)
+        var bad_cli = HttpClient.with_config(move cfg_bad)
+        var saw_untrusted = false
+        let _ = HttpClient.get(inout bad_cli, String.as_str(https_url)) catch |e| {
+            saw_untrusted = ClientError.eq(
+                in e,
+                in ClientError.TlsFailed(tls13.TlsError.BadCertificate(x509.X509Error.UntrustedRoot)),
+            )
+            empty_http_resp()
+        }
+        assert(saw_untrusted)
+        HttpClient.close(inout bad_cli)
+
+        Task.join(move tls_srv)
+    }
+    assert(tcp.TcpListener.close(inout tls_lis) == 0)
+}
+
+fn verify_http_redirect_and_retry_regressions() needs Alloc, Tasks {
+    var lis = tcp.TcpListener.bind(addr.SocketAddrV4.localhost(0u16)) catch |_| {
+        assert(false)
+        tcp.TcpListener.{ fd: -1 }
+    }
+    let port = tcp.TcpListener.local_port(in lis) catch |_| {
+        assert(false)
+        0u16
+    }
+
+    scope |sc| {
+        let srv = Scope.spawn(inout sc, par || {
+            // 1. 307 preserves POST + body -> /307-dest.
+            let (c1_0, _) = tcp.TcpListener.accept(in lis) catch |_| {
+                assert(false)
+                (tcp.TcpStream.{ fd: -1 }, addr.SocketAddrV4.localhost(0u16))
+            }
+            var c1 = c1_0
+            let _ = http.read_request(inout c1, 4096usize) catch |_| {
+                assert(false)
+                http.Request.{ method: String.new(), target: String.new(), version: String.new(), headers: Vec.[http.Header].new(), body: Vec.[u8].new() }
+            }
+            var h1 = Vec.[http.Header].new()
+            http.set_header(inout h1, "Location", "/307-dest") catch |_| { assert(false) }
+            http.set_header(inout h1, "Connection", "close") catch |_| { assert(false) }
+            http.write_response(inout c1, in http.Response.{
+                version: String.from_str("HTTP/1.1"),
+                status: http.STATUS_TEMPORARY_REDIRECT,
+                reason: String.from_str("Temporary Redirect"),
+                headers: move h1,
+                body: Vec.[u8].new(),
+            }) catch |_| { assert(false) }
+            let _ = tcp.TcpStream.close(inout c1)
+
+            let (c2_0, _) = tcp.TcpListener.accept(in lis) catch |_| {
+                assert(false)
+                (tcp.TcpStream.{ fd: -1 }, addr.SocketAddrV4.localhost(0u16))
+            }
+            var c2 = c2_0
+            let r2 = http.read_request(inout c2, 4096usize) catch |_| {
+                assert(false)
+                http.Request.{ method: String.new(), target: String.new(), version: String.new(), headers: Vec.[http.Header].new(), body: Vec.[u8].new() }
+            }
+            assert((String.as_str(r2.method) == "POST") and (String.as_str(r2.target) == "/307-dest") and (Vec.as_slice(r2.body) == "keep-body"))
+            var h2 = Vec.[http.Header].new()
+            http.set_header(inout h2, "Connection", "close") catch |_| { assert(false) }
+            var b2 = Vec.[u8].new()
+            Vec.extend_from_slice(inout b2, "307-ok")
+            http.write_response(inout c2, in http.Response.{
+                version: String.from_str("HTTP/1.1"),
+                status: http.STATUS_OK,
+                reason: String.from_str("OK"),
+                headers: move h2,
+                body: move b2,
+            }) catch |_| { assert(false) }
+            let _ = tcp.TcpStream.close(inout c2)
+
+            // 2. 303 converts PUT -> GET and strips Content-Encoding.
+            let (c3_0, _) = tcp.TcpListener.accept(in lis) catch |_| {
+                assert(false)
+                (tcp.TcpStream.{ fd: -1 }, addr.SocketAddrV4.localhost(0u16))
+            }
+            var c3 = c3_0
+            let _ = http.read_request(inout c3, 4096usize) catch |_| {
+                assert(false)
+                http.Request.{ method: String.new(), target: String.new(), version: String.new(), headers: Vec.[http.Header].new(), body: Vec.[u8].new() }
+            }
+            var h3 = Vec.[http.Header].new()
+            http.set_header(inout h3, "Location", "/303-dest") catch |_| { assert(false) }
+            http.set_header(inout h3, "Connection", "close") catch |_| { assert(false) }
+            http.write_response(inout c3, in http.Response.{
+                version: String.from_str("HTTP/1.1"),
+                status: http.STATUS_SEE_OTHER,
+                reason: String.from_str("See Other"),
+                headers: move h3,
+                body: Vec.[u8].new(),
+            }) catch |_| { assert(false) }
+            let _ = tcp.TcpStream.close(inout c3)
+
+            let (c4_0, _) = tcp.TcpListener.accept(in lis) catch |_| {
+                assert(false)
+                (tcp.TcpStream.{ fd: -1 }, addr.SocketAddrV4.localhost(0u16))
+            }
+            var c4 = c4_0
+            let r4 = http.read_request(inout c4, 4096usize) catch |_| {
+                assert(false)
+                http.Request.{ method: String.new(), target: String.new(), version: String.new(), headers: Vec.[http.Header].new(), body: Vec.[u8].new() }
+            }
+            assert((String.as_str(r4.method) == "GET") and (String.as_str(r4.target) == "/303-dest") and Vec.is_empty(r4.body))
+            match http.get_header(in r4.headers, "Content-Encoding") {
+                .Some(_) => assert(false),
+                .None => {},
+            }
+            var h4 = Vec.[http.Header].new()
+            http.set_header(inout h4, "Connection", "close") catch |_| { assert(false) }
+            var b4 = Vec.[u8].new()
+            Vec.extend_from_slice(inout b4, "303-ok")
+            http.write_response(inout c4, in http.Response.{
+                version: String.from_str("HTTP/1.1"),
+                status: http.STATUS_OK,
+                reason: String.from_str("OK"),
+                headers: move h4,
+                body: move b4,
+            }) catch |_| { assert(false) }
+            let _ = tcp.TcpStream.close(inout c4)
+
+            // 3. file:// redirect rejected with UnsupportedScheme.
+            let (c5_0, _) = tcp.TcpListener.accept(in lis) catch |_| {
+                assert(false)
+                (tcp.TcpStream.{ fd: -1 }, addr.SocketAddrV4.localhost(0u16))
+            }
+            var c5 = c5_0
+            let _ = http.read_request(inout c5, 4096usize) catch |_| {
+                assert(false)
+                http.Request.{ method: String.new(), target: String.new(), version: String.new(), headers: Vec.[http.Header].new(), body: Vec.[u8].new() }
+            }
+            var h5 = Vec.[http.Header].new()
+            http.set_header(inout h5, "Location", "file:///etc/hosts") catch |_| { assert(false) }
+            http.set_header(inout h5, "Connection", "close") catch |_| { assert(false) }
+            http.write_response(inout c5, in http.Response.{
+                version: String.from_str("HTTP/1.1"),
+                status: http.STATUS_FOUND,
+                reason: String.from_str("Found"),
+                headers: move h5,
+                body: Vec.[u8].new(),
+            }) catch |_| { assert(false) }
+            let _ = tcp.TcpStream.close(inout c5)
+
+            // 4. TooManyRedirects (2 hops against max_redirects=1).
+            for _ in 0usize..2usize {
+                let (cl_0, _) = tcp.TcpListener.accept(in lis) catch |_| {
+                    assert(false)
+                    (tcp.TcpStream.{ fd: -1 }, addr.SocketAddrV4.localhost(0u16))
+                }
+                var cl = cl_0
+                let _ = http.read_request(inout cl, 4096usize) catch |_| {
+                    assert(false)
+                    http.Request.{ method: String.new(), target: String.new(), version: String.new(), headers: Vec.[http.Header].new(), body: Vec.[u8].new() }
+                }
+                var hl = Vec.[http.Header].new()
+                http.set_header(inout hl, "Location", "/loop") catch |_| { assert(false) }
+                http.set_header(inout hl, "Connection", "close") catch |_| { assert(false) }
+                http.write_response(inout cl, in http.Response.{
+                    version: String.from_str("HTTP/1.1"),
+                    status: http.STATUS_FOUND,
+                    reason: String.from_str("Found"),
+                    headers: move hl,
+                    body: Vec.[u8].new(),
+                }) catch |_| { assert(false) }
+                let _ = tcp.TcpStream.close(inout cl)
+            }
+
+            // 5. Stale keep-alive socket: server replies 200 OK (no Connection: close) then immediately closes socket.
+            // Next non-idempotent POST must NOT retry on a second connection.
+            let (cs_0, _) = tcp.TcpListener.accept(in lis) catch |_| {
+                assert(false)
+                (tcp.TcpStream.{ fd: -1 }, addr.SocketAddrV4.localhost(0u16))
+            }
+            var cs = cs_0
+            let _ = http.read_request(inout cs, 4096usize) catch |_| {
+                assert(false)
+                http.Request.{ method: String.new(), target: String.new(), version: String.new(), headers: Vec.[http.Header].new(), body: Vec.[u8].new() }
+            }
+            var bs = Vec.[u8].new()
+            Vec.extend_from_slice(inout bs, "prime")
+            http.write_response(inout cs, in http.Response.{
+                version: String.from_str("HTTP/1.1"),
+                status: http.STATUS_OK,
+                reason: String.from_str("OK"),
+                headers: Vec.[http.Header].new(),
+                body: move bs,
+            }) catch |_| { assert(false) }
+            let _ = tcp.TcpStream.close(inout cs)
+        })
+
+        var cli = HttpClient.new()
+        let u307 = String.fmt("http://127.0.0.1:{}/307", u64.from(port))
+        let resp307 = HttpClient.post(inout cli, String.as_str(u307), "text/plain", "keep-body") catch |_| {
+            assert(false)
+            empty_http_resp()
+        }
+        assert((resp307.status == http.STATUS_OK) and (Vec.as_slice(resp307.body) == "307-ok"))
+
+        var put_hdrs = Vec.[http.Header].new()
+        http.set_header(inout put_hdrs, "Content-Encoding", "gzip") catch |_| { assert(false) }
+        let u303 = String.fmt("http://127.0.0.1:{}/303", u64.from(port))
+        let resp303 = HttpClient.request(inout cli, "PUT", String.as_str(u303), in put_hdrs, "put-body") catch |_| {
+            assert(false)
+            empty_http_resp()
+        }
+        assert((resp303.status == http.STATUS_OK) and (Vec.as_slice(resp303.body) == "303-ok"))
+
+        let ufile = String.fmt("http://127.0.0.1:{}/to-file", u64.from(port))
+        var saw_file_rej = false
+        let _ = HttpClient.get(inout cli, String.as_str(ufile)) catch |e| {
+            saw_file_rej = ClientError.eq(in e, in ClientError.UnsupportedScheme)
+            empty_http_resp()
+        }
+        assert(saw_file_rej)
+        HttpClient.close(inout cli)
+
+        var lim_cfg = ClientConfig.default()
+        ClientConfig.set_max_redirects(inout lim_cfg, 1u32)
+        var lim_cli = HttpClient.with_config(move lim_cfg)
+        let uloop = String.fmt("http://127.0.0.1:{}/loop", u64.from(port))
+        var saw_too_many = false
+        let _ = HttpClient.get(inout lim_cli, String.as_str(uloop)) catch |e| {
+            saw_too_many = ClientError.eq(in e, in ClientError.TooManyRedirects)
+            empty_http_resp()
+        }
+        assert(saw_too_many)
+        HttpClient.close(inout lim_cli)
+
+        // Prime keep-alive pool, then send non-idempotent POST after server closes socket. It must fail without retry.
+        var nr_cli = HttpClient.new()
+        let uprime = String.fmt("http://127.0.0.1:{}/prime", u64.from(port))
+        let rprime = HttpClient.get(inout nr_cli, String.as_str(uprime)) catch |_| {
+            assert(false)
+            empty_http_resp()
+        }
+        assert(Vec.as_slice(rprime.body) == "prime")
+        assert(HttpClient.connections_opened(in nr_cli) == 1u64)
+        var post_failed = false
+        let _ = HttpClient.post(inout nr_cli, String.as_str(uprime), "text/plain", "no-retry") catch |_| {
+            post_failed = true
+            empty_http_resp()
+        }
+        assert(post_failed and (HttpClient.connections_opened(in nr_cli) == 1u64))
+        HttpClient.close(inout nr_cli)
+
+        Task.join(move srv)
+    }
+    assert(tcp.TcpListener.close(inout lis) == 0)
+}
+
+test "http client cookie jar compression generic stream and loopback http https with zero leaks" {
+    var ta = mem.TestingAllocator.with_capacity(2097152usize, 16384usize)
+    with Alloc = ta {
+        verify_cookie_jar_and_compression()
+    }
+    let st = mem.TestingAllocator.stats(in ta)
+    assert((st.alloc_count > 0usize) and (st.free_count == st.alloc_count))
+    assert((st.live_allocs == 0usize) and (st.live_bytes == 0usize))
+    assert(mem.TestingAllocator.double_free_count(in ta) == 0usize)
+    assert(mem.TestingAllocator.invalid_free_count(in ta) == 0usize)
+    let _ = (mem.TestingAllocator.check_leaks(in ta) catch |_| {
+        assert(false)
+    })
+
+    // Exercise live loopback HTTP and HTTPS/TLS 1.3 end-to-end.
+    verify_loopback_http_and_https_client()
+    verify_http_redirect_and_retry_regressions()
+}

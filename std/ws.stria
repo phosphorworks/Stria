@@ -4,8 +4,12 @@
 module std/ws
 
 import std/encoding/base64 as base64
+import std/io/stream as stream
+import std/mem as mem
+import std/rand/csprng as csprng
 import std/text/str as str
 import std/text/utf8 as utf8
+import std/traits as traits
 
 pub const OP_CONT: u8 = 0u8
 pub const OP_TEXT: u8 = 1u8
@@ -14,9 +18,24 @@ pub const OP_CLOSE: u8 = 8u8
 pub const OP_PING: u8 = 9u8
 pub const OP_PONG: u8 = 10u8
 
+pub const CLOSE_NORMAL: u16 = 1000u16
+pub const CLOSE_GOING_AWAY: u16 = 1001u16
+pub const CLOSE_PROTOCOL_ERROR: u16 = 1002u16
+pub const CLOSE_UNSUPPORTED_DATA: u16 = 1003u16
+pub const CLOSE_NO_STATUS: u16 = 1005u16
+pub const CLOSE_INVALID_PAYLOAD: u16 = 1007u16
+pub const CLOSE_POLICY_VIOLATION: u16 = 1008u16
+pub const CLOSE_MESSAGE_TOO_BIG: u16 = 1009u16
+pub const CLOSE_INTERNAL_ERROR: u16 = 1011u16
+
+pub const DEFAULT_MAX_FRAME_SIZE: usize = 1048576usize
+pub const DEFAULT_MAX_MESSAGE_SIZE: usize = 4194304usize
+pub const MAX_HANDSHAKE_BYTES: usize = 16384usize
+
 const WS_GUID: Str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 const B64_STD: Str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
 
+@flat
 pub enum WsError {
     InvalidOpcode,
     InvalidControlFrame,
@@ -25,6 +44,71 @@ pub enum WsError {
     TruncatedFrame,
     PayloadTooLarge,
     InvalidHandshake,
+    MessageTooLarge,
+    ProtocolError,
+    Closed,
+    Io(stream.IoError),
+}
+
+impl traits.Eq for WsError {
+    pub fn eq(in a: Self, in b: Self) -> bool {
+        match a {
+            .InvalidOpcode => match b { .InvalidOpcode => true, _ => false },
+            .InvalidControlFrame => match b { .InvalidControlFrame => true, _ => false },
+            .InvalidMask => match b { .InvalidMask => true, _ => false },
+            .InvalidUtf8 => match b { .InvalidUtf8 => true, _ => false },
+            .TruncatedFrame => match b { .TruncatedFrame => true, _ => false },
+            .PayloadTooLarge => match b { .PayloadTooLarge => true, _ => false },
+            .InvalidHandshake => match b { .InvalidHandshake => true, _ => false },
+            .MessageTooLarge => match b { .MessageTooLarge => true, _ => false },
+            .ProtocolError => match b { .ProtocolError => true, _ => false },
+            .Closed => match b { .Closed => true, _ => false },
+            .Io(ia) => match b { .Io(ib) => stream.IoError.eq(in ia, in ib), _ => false },
+        }
+    }
+}
+
+impl traits.Display for WsError {
+    fn fmt_display(in self: Self, inout out: String) needs Alloc {
+        match self {
+            .InvalidOpcode => String.push_str(inout out, "invalid WebSocket opcode or RSV bits"),
+            .InvalidControlFrame => String.push_str(inout out, "invalid WebSocket control frame"),
+            .InvalidMask => String.push_str(inout out, "invalid WebSocket masking bit"),
+            .InvalidUtf8 => String.push_str(inout out, "invalid UTF-8 in WebSocket payload"),
+            .TruncatedFrame => String.push_str(inout out, "truncated WebSocket frame"),
+            .PayloadTooLarge => String.push_str(inout out, "WebSocket frame payload exceeds limit"),
+            .InvalidHandshake => String.push_str(inout out, "invalid WebSocket handshake"),
+            .MessageTooLarge => String.push_str(inout out, "WebSocket message exceeds size limit"),
+            .ProtocolError => String.push_str(inout out, "WebSocket protocol error"),
+            .Closed => String.push_str(inout out, "WebSocket connection closed"),
+            .Io(io_e) => {
+                String.push_str(inout out, "WebSocket I/O error: ")
+                stream.IoError.fmt_display(in io_e, inout out)
+            }
+        }
+    }
+}
+
+impl traits.Debug for WsError {
+    fn fmt_debug(in self: Self, inout out: String) needs Alloc {
+        match self {
+            .InvalidOpcode => String.push_str(inout out, "WsError.InvalidOpcode"),
+            .InvalidControlFrame => String.push_str(inout out, "WsError.InvalidControlFrame"),
+            .InvalidMask => String.push_str(inout out, "WsError.InvalidMask"),
+            .InvalidUtf8 => String.push_str(inout out, "WsError.InvalidUtf8"),
+            .TruncatedFrame => String.push_str(inout out, "WsError.TruncatedFrame"),
+            .PayloadTooLarge => String.push_str(inout out, "WsError.PayloadTooLarge"),
+            .InvalidHandshake => String.push_str(inout out, "WsError.InvalidHandshake"),
+            .MessageTooLarge => String.push_str(inout out, "WsError.MessageTooLarge"),
+            .ProtocolError => String.push_str(inout out, "WsError.ProtocolError"),
+            .Closed => String.push_str(inout out, "WsError.Closed"),
+            .Io(io_e) => {
+                String.push_str(inout out, "WsError.Io(")
+                stream.IoError.fmt_debug(in io_e, inout out)
+                String.push_str(inout out, ")")
+            }
+        }
+    }
 }
 
 pub struct Frame {
@@ -242,7 +326,13 @@ fn validate_handshake_token_str(s: Str) fails WsError {
     }
 }
 
+const MAX_CONTROL_FRAMES_PER_MSG: usize = 64usize
+const MAX_EMPTY_FRAGMENTS: usize = 64usize
+
 fn validate_client_key(client_key: Str) needs Alloc fails WsError {
+    if Slice.len(client_key) != 24usize {
+        fail WsError.InvalidHandshake
+    }
     validate_handshake_token_str(client_key)?
     let decoded = base64.decode(client_key) catch |_| {
         fail WsError.InvalidHandshake
@@ -252,34 +342,76 @@ fn validate_client_key(client_key: Str) needs Alloc fails WsError {
     }
 }
 
-// Builds an RFC 6455 HTTP/1.1 WebSocket client upgrade request after strict input validation.
-pub fn build_handshake_request(host: Str, path: Str, key: Str) -> String needs Alloc fails WsError {
+// Builds an RFC 6455 HTTP/1.1 WebSocket client upgrade request with optional subprotocol list.
+pub fn build_handshake_request_with_protocols(
+    host: Str,
+    path: Str,
+    key: Str,
+    protocols: view [Str],
+) -> String needs Alloc fails WsError {
     validate_handshake_token_str(host)?
     validate_handshake_token_str(path)?
     if path[0usize] != '/' {
         fail WsError.InvalidHandshake
     }
     validate_client_key(key)?
-    var out = String.with_capacity(160usize + Slice.len(host) + Slice.len(path) + Slice.len(key))
+    let pcount = Slice.len(protocols)
+    for i in 0usize..pcount {
+        if !is_valid_http_header_name(protocols[i]) {
+            fail WsError.InvalidHandshake
+        }
+    }
+    var out = String.with_capacity(192usize + Slice.len(host) + Slice.len(path) + Slice.len(key))
     String.push_str(inout out, "GET ")
     String.push_str(inout out, path)
     String.push_str(inout out, " HTTP/1.1\r\nHost: ")
     String.push_str(inout out, host)
     String.push_str(inout out, "\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: ")
     String.push_str(inout out, key)
-    String.push_str(inout out, "\r\nSec-WebSocket-Version: 13\r\n\r\n")
+    String.push_str(inout out, "\r\nSec-WebSocket-Version: 13\r\n")
+    if pcount > 0usize {
+        String.push_str(inout out, "Sec-WebSocket-Protocol: ")
+        for i in 0usize..pcount {
+            if i > 0usize {
+                String.push_str(inout out, ", ")
+            }
+            String.push_str(inout out, protocols[i])
+        }
+        String.push_str(inout out, "\r\n")
+    }
+    String.push_str(inout out, "\r\n")
+    move out
+}
+
+// Builds an RFC 6455 HTTP/1.1 WebSocket client upgrade request after strict input validation.
+pub fn build_handshake_request(host: Str, path: Str, key: Str) -> String needs Alloc fails WsError {
+    let dummy: [Str; 1] = [""]
+    build_handshake_request_with_protocols(host, path, key, Slice.sub(Slice.as_view(dummy), 0usize, 0usize))?
+}
+
+// Builds an RFC 6455 HTTP/1.1 101 Switching Protocols server response with optional negotiated subprotocol.
+pub fn build_handshake_response_with_protocol(client_key: Str, protocol: Str) -> String needs Alloc fails WsError {
+    validate_client_key(client_key)?
+    if (Slice.len(protocol) > 0usize) and (!is_valid_http_header_name(protocol)) {
+        fail WsError.InvalidHandshake
+    }
+    let accept = compute_accept_key(client_key)
+    var out = String.with_capacity(192usize + Slice.len(protocol))
+    String.push_str(inout out, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ")
+    String.push_str(inout out, String.as_str(accept))
+    String.push_str(inout out, "\r\n")
+    if Slice.len(protocol) > 0usize {
+        String.push_str(inout out, "Sec-WebSocket-Protocol: ")
+        String.push_str(inout out, protocol)
+        String.push_str(inout out, "\r\n")
+    }
+    String.push_str(inout out, "\r\n")
     move out
 }
 
 // Builds an RFC 6455 HTTP/1.1 101 Switching Protocols server handshake response.
 pub fn build_handshake_response(client_key: Str) -> String needs Alloc fails WsError {
-    validate_client_key(client_key)?
-    let accept = compute_accept_key(client_key)
-    var out = String.with_capacity(160usize)
-    String.push_str(inout out, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ")
-    String.push_str(inout out, String.as_str(accept))
-    String.push_str(inout out, "\r\n\r\n")
-    move out
+    build_handshake_response_with_protocol(client_key, "")?
 }
 
 fn trim_ows(s: Str) -> Str {
@@ -446,6 +578,10 @@ pub fn verify_handshake_response(resp_raw: Str, client_key: Str) -> bool {
                 return false
             }
             saw_accept = true
+        } else if str.eq_ignore_ascii_case(name, "Sec-WebSocket-Extensions") {
+            if Slice.len(val) > 0usize {
+                return false
+            }
         }
         if (pos + line_len) >= hdr_end {
             break
@@ -748,6 +884,1095 @@ impl Frame {
             masked: false,
             mask_key: [0u8, 0u8, 0u8, 0u8],
             payload: move payload,
+        }
+    }
+}
+
+// ---- Generic Stream-Oriented RFC 6455 WebSocket Connection ----
+
+// Configuration limits and behavior for WsConn.
+@flat
+pub struct WsConfig {
+    max_frame_size: usize,
+    max_message_size: usize,
+    auto_pong: bool,
+}
+
+impl WsConfig {
+    // Returns the default WebSocket configuration (1 MiB frame, 4 MiB message, auto-pong enabled).
+    pub fn default() -> Self {
+        Self.{
+            max_frame_size: DEFAULT_MAX_FRAME_SIZE,
+            max_message_size: DEFAULT_MAX_MESSAGE_SIZE,
+            auto_pong: true,
+        }
+    }
+}
+
+// Reassembled WebSocket message returned by WsConn.recv_message.
+pub enum Message {
+    Text(String),
+    Binary(Vec[u8]),
+    Ping(Vec[u8]),
+    Pong(Vec[u8]),
+    Close(u16, String),
+}
+
+@flat
+struct WsReadScratch {
+    bytes: [u8; 4096],
+}
+
+@flat
+struct WsKeyBytes16 {
+    bytes: [u8; 16],
+}
+
+@flat
+struct WsMaskBytes4 {
+    bytes: [u8; 4],
+}
+
+fn find_ws_header_end(buf: view [u8]) -> Option[usize] {
+    let n = Slice.len(buf)
+    let limit = if n < MAX_HANDSHAKE_BYTES { n } else { MAX_HANDSHAKE_BYTES }
+    if limit < 4usize {
+        return Option.[usize].None
+    }
+    let last = limit - 3usize
+    for i in 0usize..last {
+        if (buf[i] == '\r') and (buf[i + 1usize] == '\n') and (buf[i + 2usize] == '\r') and (buf[i + 3usize] == '\n') {
+            return Option.[usize].Some(i)
+        }
+    }
+    Option.[usize].None
+}
+
+fn read_ws_handshake_head[R: stream.Read](inout reader: R, inout buf: Vec[u8]) -> usize needs Alloc fails WsError {
+    var scratch = WsReadScratch.{ ..zeroed }
+    loop {
+        match find_ws_header_end(Vec.as_slice(buf)) {
+            .Some(idx) => {
+                return idx
+            }
+            .None => {},
+        }
+        if Vec.len(buf) >= MAX_HANDSHAKE_BYTES {
+            fail WsError.InvalidHandshake
+        }
+        let rem_cap = MAX_HANDSHAKE_BYTES - Vec.len(buf)
+        let want = if rem_cap < 4096usize { rem_cap } else { 4096usize }
+        var interrupted = false
+        var sub = Slice.sub(Slice.as_mut(inout scratch.bytes), 0usize, want)
+        let nr = R.read(inout reader, inout sub) catch |e| {
+            match e {
+                .Interrupted => {
+                    interrupted = true
+                    0usize
+                }
+                _ => fail WsError.Io(e),
+            }
+        }
+        if interrupted {
+            continue
+        }
+        if nr == 0usize {
+            fail WsError.InvalidHandshake
+        }
+        Vec.extend_from_slice(inout buf, Slice.sub(Slice.as_view(scratch.bytes), 0usize, nr))
+    }
+}
+
+fn verify_and_extract_response_protocol(
+    resp_raw: Str,
+    client_key: Str,
+    offered_protocols: view [Str],
+) -> String needs Alloc fails WsError {
+    if !verify_handshake_response(resp_raw, client_key) {
+        fail WsError.InvalidHandshake
+    }
+    let hdr_end = match str.find(resp_raw, "\r\n\r\n") {
+        .Some(idx) => idx,
+        .None => fail WsError.InvalidHandshake,
+    }
+    let first_crlf = match str.find(Slice.sub(resp_raw, 0usize, hdr_end + 2usize), "\r\n") {
+        .Some(idx) => idx,
+        .None => fail WsError.InvalidHandshake,
+    }
+
+    var saw_proto = false
+    var negotiated = String.new()
+    var pos = first_crlf + 2usize
+    loop {
+        if pos >= hdr_end {
+            break
+        }
+        let rem = Slice.sub(resp_raw, pos, hdr_end)
+        let line_len = match str.find(rem, "\r\n") {
+            .Some(rel) => rel,
+            .None => Slice.len(rem),
+        }
+        let line = Slice.sub(resp_raw, pos, pos + line_len)
+        var colon = Slice.len(line)
+        for i in 0usize..Slice.len(line) {
+            if line[i] == ':' {
+                colon = i
+                break
+            }
+        }
+        if colon == Slice.len(line) {
+            fail WsError.InvalidHandshake
+        }
+        let name = Slice.sub(line, 0usize, colon)
+        let val = trim_ows(Slice.sub(line, colon + 1usize, Slice.len(line)))
+        if str.eq_ignore_ascii_case(name, "Sec-WebSocket-Protocol") {
+            if saw_proto or (!is_valid_http_header_name(val)) {
+                fail WsError.InvalidHandshake
+            }
+            var matched = false
+            for pi in 0usize..Slice.len(offered_protocols) {
+                if offered_protocols[pi] == val {
+                    matched = true
+                    break
+                }
+            }
+            if !matched {
+                fail WsError.InvalidHandshake
+            }
+            saw_proto = true
+            negotiated = String.from_str(val)
+        }
+        if (pos + line_len) >= hdr_end {
+            break
+        }
+        pos = pos + line_len + 2usize
+    }
+    move negotiated
+}
+
+fn parse_client_handshake_request(
+    req_raw: Str,
+    supported_protocols: view [Str],
+) -> (String, String) needs Alloc fails WsError {
+    let hdr_end = match str.find(req_raw, "\r\n\r\n") {
+        .Some(idx) => idx,
+        .None => fail WsError.InvalidHandshake,
+    }
+    let first_crlf = match str.find(Slice.sub(req_raw, 0usize, hdr_end + 2usize), "\r\n") {
+        .Some(idx) => idx,
+        .None => fail WsError.InvalidHandshake,
+    }
+    let req_line = Slice.sub(req_raw, 0usize, first_crlf)
+    if has_crlf_or_nul(req_line) {
+        fail WsError.InvalidHandshake
+    }
+    let rlen = Slice.len(req_line)
+    var sp1 = rlen
+    for i in 0usize..rlen {
+        if req_line[i] == ' ' {
+            sp1 = i
+            break
+        }
+    }
+    if (sp1 == rlen) or ((sp1 + 1usize) >= rlen) {
+        fail WsError.InvalidHandshake
+    }
+    var sp2 = rlen
+    for i in (sp1 + 1usize)..rlen {
+        if req_line[i] == ' ' {
+            sp2 = i
+            break
+        }
+    }
+    if (sp2 == rlen) or ((sp2 + 1usize) >= rlen) {
+        fail WsError.InvalidHandshake
+    }
+    let method = Slice.sub(req_line, 0usize, sp1)
+    let target = Slice.sub(req_line, sp1 + 1usize, sp2)
+    let version = Slice.sub(req_line, sp2 + 1usize, rlen)
+    if (method != "GET") or (version != "HTTP/1.1") {
+        fail WsError.InvalidHandshake
+    }
+    validate_handshake_token_str(target)?
+    if target[0usize] != '/' {
+        fail WsError.InvalidHandshake
+    }
+
+    var saw_host = false
+    var saw_upgrade = false
+    var saw_connection = false
+    var saw_version = false
+    var saw_key = false
+    var client_key = String.new()
+    var client_protos = Vec.[String].new()
+    var pos = first_crlf + 2usize
+
+    loop {
+        if pos >= hdr_end {
+            break
+        }
+        let rem = Slice.sub(req_raw, pos, hdr_end)
+        let line_len = match str.find(rem, "\r\n") {
+            .Some(rel) => rel,
+            .None => Slice.len(rem),
+        }
+        let line = Slice.sub(req_raw, pos, pos + line_len)
+        if has_crlf_or_nul(line) {
+            fail WsError.InvalidHandshake
+        }
+        var colon = Slice.len(line)
+        for i in 0usize..Slice.len(line) {
+            if line[i] == ':' {
+                colon = i
+                break
+            }
+        }
+        if colon == Slice.len(line) {
+            fail WsError.InvalidHandshake
+        }
+        let name = Slice.sub(line, 0usize, colon)
+        if !is_valid_http_header_name(name) {
+            fail WsError.InvalidHandshake
+        }
+        let val = trim_ows(Slice.sub(line, colon + 1usize, Slice.len(line)))
+        if !is_valid_http_header_value(val) {
+            fail WsError.InvalidHandshake
+        }
+
+        if str.eq_ignore_ascii_case(name, "Host") {
+            if saw_host {
+                fail WsError.InvalidHandshake
+            }
+            validate_handshake_token_str(val)?
+            saw_host = true
+        } else if str.eq_ignore_ascii_case(name, "Upgrade") {
+            if token_list_contains_ci(val, "websocket") {
+                saw_upgrade = true
+            }
+        } else if str.eq_ignore_ascii_case(name, "Connection") {
+            if token_list_contains_ci(val, "upgrade") {
+                saw_connection = true
+            }
+        } else if str.eq_ignore_ascii_case(name, "Sec-WebSocket-Version") {
+            if saw_version or (val != "13") {
+                fail WsError.InvalidHandshake
+            }
+            saw_version = true
+        } else if str.eq_ignore_ascii_case(name, "Sec-WebSocket-Key") {
+            if saw_key {
+                fail WsError.InvalidHandshake
+            }
+            validate_client_key(val)?
+            client_key = String.from_str(val)
+            saw_key = true
+        } else if str.eq_ignore_ascii_case(name, "Sec-WebSocket-Protocol") {
+            let vlen = Slice.len(val)
+            if vlen == 0usize {
+                fail WsError.InvalidHandshake
+            }
+            var ppos: usize = 0usize
+            loop {
+                var pend = ppos
+                loop {
+                    if (pend >= vlen) or (val[pend] == ',') {
+                        break
+                    }
+                    pend = pend + 1usize
+                }
+                let tok = trim_ows(Slice.sub(val, ppos, pend))
+                if !is_valid_http_header_name(tok) {
+                    fail WsError.InvalidHandshake
+                }
+                for existing in 0usize..Vec.len(client_protos) {
+                    if String.as_str(client_protos[existing]) == tok {
+                        fail WsError.InvalidHandshake
+                    }
+                }
+                Vec.push(inout client_protos, String.from_str(tok))
+                if pend >= vlen {
+                    break
+                }
+                ppos = pend + 1usize
+                if ppos >= vlen {
+                    fail WsError.InvalidHandshake
+                }
+            }
+        }
+
+        if (pos + line_len) >= hdr_end {
+            break
+        }
+        pos = pos + line_len + 2usize
+    }
+
+    if (!saw_host) or (!saw_upgrade) or (!saw_connection) or (!saw_version) or (!saw_key) {
+        fail WsError.InvalidHandshake
+    }
+
+    var chosen_proto = String.new()
+    let ccount = Vec.len(client_protos)
+    let scount = Slice.len(supported_protocols)
+    for ci in 0usize..ccount {
+        let cp = String.as_str(client_protos[ci])
+        var matched = false
+        for si in 0usize..scount {
+            if cp == supported_protocols[si] {
+                chosen_proto = String.from_str(cp)
+                matched = true
+                break
+            }
+        }
+        if matched {
+            break
+        }
+    }
+
+    (move client_key, move chosen_proto)
+}
+
+fn compact_ws_buf(inout buf: Vec[u8], pos: usize) {
+    let total = Vec.len(buf)
+    if pos == 0usize {
+        return
+    }
+    if pos >= total {
+        Vec.clear(inout buf)
+        return
+    }
+    let rem = total - pos
+    for i in 0usize..rem {
+        buf[i] = buf[pos + i]
+    }
+    var drop_n = total - rem
+    loop {
+        if drop_n == 0usize {
+            break
+        }
+        let _ = Vec.pop(inout buf)
+        drop_n = drop_n - 1usize
+    }
+}
+
+// Result of a completed RFC 6455 HTTP/1.1 upgrade handshake on a borrowed stream.
+// Pair with WsConn.from_handshaked_stream or from_handshaked_stream_os so owning transports can close on handshake failure.
+pub struct WsHandshakeResult {
+    is_client: bool,
+    negotiated_protocol: String,
+    read_buf: Vec[u8],
+}
+
+// Performs an RFC 6455 client upgrade handshake on a borrowed stream with a caller-supplied CSPRNG.
+pub fn perform_client_handshake_with_rng[S: stream.Read + stream.Write](
+    inout transport: S,
+    host: Str,
+    path: Str,
+    protocols: view [Str],
+    inout rng: csprng.Csprng,
+) -> WsHandshakeResult needs Alloc fails WsError {
+    var key_raw = WsKeyBytes16.{ ..zeroed }
+    {
+        var km = Slice.as_mut(inout key_raw.bytes)
+        csprng.Csprng.fill_bytes(inout rng, inout km)
+    }
+    let key_b64 = base64.encode(Slice.as_view(key_raw.bytes))
+    let req_str = build_handshake_request_with_protocols(host, path, String.as_str(key_b64), protocols)?
+    stream.write_all(inout transport, String.as_str(req_str)) catch |e| {
+        fail WsError.Io(e)
+    }
+    S.flush(inout transport) catch |e| {
+        fail WsError.Io(e)
+    }
+
+    var read_buf = Vec.[u8].with_capacity(512usize)
+    let hdr_end = read_ws_handshake_head(inout transport, inout read_buf)?
+    let head_slice = Slice.sub(Vec.as_slice(read_buf), 0usize, hdr_end + 4usize)
+    let negotiated = verify_and_extract_response_protocol(head_slice, String.as_str(key_b64), protocols)?
+    compact_ws_buf(inout read_buf, hdr_end + 4usize)
+
+    WsHandshakeResult.{
+        is_client: true,
+        negotiated_protocol: move negotiated,
+        read_buf: move read_buf,
+    }
+}
+
+// Performs an RFC 6455 client upgrade handshake on a borrowed stream using OS entropy.
+pub fn perform_client_handshake[S: stream.Read + stream.Write](
+    inout transport: S,
+    host: Str,
+    path: Str,
+    protocols: view [Str],
+) -> WsHandshakeResult needs Alloc fails WsError {
+    var rng = csprng.Csprng.from_os_entropy() catch |_| {
+        fail WsError.ProtocolError
+    }
+    let res = perform_client_handshake_with_rng(inout transport, host, path, protocols, inout rng) catch |e| {
+        csprng.Csprng.zeroize(inout rng)
+        fail e
+    }
+    csprng.Csprng.zeroize(inout rng)
+    move res
+}
+
+// Performs an RFC 6455 server upgrade handshake on a borrowed stream.
+pub fn perform_server_handshake[S: stream.Read + stream.Write](
+    inout transport: S,
+    supported_protocols: view [Str],
+) -> WsHandshakeResult needs Alloc fails WsError {
+    var read_buf = Vec.[u8].with_capacity(512usize)
+    let hdr_end = read_ws_handshake_head(inout transport, inout read_buf)?
+    let head_slice = Slice.sub(Vec.as_slice(read_buf), 0usize, hdr_end + 4usize)
+    let (client_key, negotiated) = parse_client_handshake_request(head_slice, supported_protocols)?
+    let resp_str = build_handshake_response_with_protocol(String.as_str(client_key), String.as_str(negotiated))?
+    stream.write_all(inout transport, String.as_str(resp_str)) catch |e| {
+        fail WsError.Io(e)
+    }
+    S.flush(inout transport) catch |e| {
+        fail WsError.Io(e)
+    }
+
+    compact_ws_buf(inout read_buf, hdr_end + 4usize)
+
+    WsHandshakeResult.{
+        is_client: false,
+        negotiated_protocol: move negotiated,
+        read_buf: move read_buf,
+    }
+}
+
+// Generic RFC 6455 WebSocket connection over any std/io/stream.Read + Write transport.
+pub struct WsConn[S] {
+    inner: S,
+    is_client: bool,
+    rng: csprng.Csprng,
+    config: WsConfig,
+    negotiated_protocol: String,
+    read_buf: Vec[u8],
+    read_pos: usize,
+    close_sent: bool,
+    close_received: bool,
+    failed: bool,
+}
+
+impl[S: stream.Read + stream.Write] WsConn[S] {
+    // Wraps a stream after perform_client_handshake or perform_server_handshake with a caller CSPRNG.
+    pub fn from_handshaked_stream(
+        move inner: S,
+        move hs: WsHandshakeResult,
+        move rng: csprng.Csprng,
+        config: WsConfig,
+    ) -> Self {
+        let WsHandshakeResult { is_client, negotiated_protocol, read_buf } = move hs
+        Self.{
+            inner: move inner,
+            is_client: is_client,
+            rng: move rng,
+            config: config,
+            negotiated_protocol: move negotiated_protocol,
+            read_buf: move read_buf,
+            read_pos: 0usize,
+            close_sent: false,
+            close_received: false,
+            failed: false,
+        }
+    }
+
+    // Wraps a stream after perform_client_handshake or perform_server_handshake using OS entropy.
+    pub fn from_handshaked_stream_os(
+        move inner: S,
+        move hs: WsHandshakeResult,
+        config: WsConfig,
+    ) -> Self fails WsError {
+        let rng = csprng.Csprng.from_os_entropy() catch |_| {
+            fail WsError.ProtocolError
+        }
+        Self.from_handshaked_stream(move inner, move hs, move rng, config)
+    }
+
+    // Wraps an already-upgraded stream with a caller-provided CSPRNG and configuration.
+    pub fn from_stream(move inner: S, is_client: bool, move rng: csprng.Csprng, config: WsConfig) -> Self {
+        Self.{
+            inner: move inner,
+            is_client: is_client,
+            rng: move rng,
+            config: config,
+            negotiated_protocol: String.new(),
+            read_buf: Vec.[u8].new(),
+            read_pos: 0usize,
+            close_sent: false,
+            close_received: false,
+            failed: false,
+        }
+    }
+
+    // Wraps an already-upgraded stream using OS entropy for the CSPRNG.
+    pub fn from_stream_os(move inner: S, is_client: bool, config: WsConfig) -> Self fails WsError {
+        let rng = csprng.Csprng.from_os_entropy() catch |_| {
+            fail WsError.ProtocolError
+        }
+        Self.from_stream(move inner, is_client, move rng, config)
+    }
+
+    // Performs an RFC 6455 client HTTP/1.1 upgrade handshake over inner with a caller-supplied CSPRNG.
+    // Owning transports (such as TcpStream or TlsStream) should use perform_client_handshake + from_handshaked_stream_os so errors close/zeroize cleanly.
+    pub fn client_handshake_with_rng(
+        move inner: S,
+        host: Str,
+        path: Str,
+        protocols: view [Str],
+        config: WsConfig,
+        move rng: csprng.Csprng,
+    ) -> Self needs Alloc fails WsError {
+        var transport = move inner
+        var local_rng = move rng
+        let hs = perform_client_handshake_with_rng(inout transport, host, path, protocols, inout local_rng) catch |e| {
+            csprng.Csprng.zeroize(inout local_rng)
+            fail e
+        }
+        Self.from_handshaked_stream(move transport, move hs, move local_rng, config)
+    }
+
+    // Performs an RFC 6455 client HTTP/1.1 upgrade handshake over inner using OS entropy.
+    // Owning transports should prefer perform_client_handshake + from_handshaked_stream_os.
+    pub fn client_handshake(
+        move inner: S,
+        host: Str,
+        path: Str,
+        protocols: view [Str],
+        config: WsConfig,
+    ) -> Self needs Alloc fails WsError {
+        let rng = csprng.Csprng.from_os_entropy() catch |_| {
+            fail WsError.ProtocolError
+        }
+        Self.client_handshake_with_rng(move inner, host, path, protocols, config, move rng)?
+    }
+
+    // Performs an RFC 6455 server HTTP/1.1 upgrade handshake over inner with a caller-supplied CSPRNG.
+    // Owning transports should prefer perform_server_handshake + from_handshaked_stream_os.
+    pub fn server_handshake_with_rng(
+        move inner: S,
+        supported_protocols: view [Str],
+        config: WsConfig,
+        move rng: csprng.Csprng,
+    ) -> Self needs Alloc fails WsError {
+        var transport = move inner
+        var local_rng = move rng
+        let hs = perform_server_handshake(inout transport, supported_protocols) catch |e| {
+            csprng.Csprng.zeroize(inout local_rng)
+            fail e
+        }
+        Self.from_handshaked_stream(move transport, move hs, move local_rng, config)
+    }
+
+    // Performs an RFC 6455 server HTTP/1.1 upgrade handshake over inner using OS entropy.
+    // Owning transports should prefer perform_server_handshake + from_handshaked_stream_os.
+    pub fn server_handshake(
+        move inner: S,
+        supported_protocols: view [Str],
+        config: WsConfig,
+    ) -> Self needs Alloc fails WsError {
+        let rng = csprng.Csprng.from_os_entropy() catch |_| {
+            fail WsError.ProtocolError
+        }
+        Self.server_handshake_with_rng(move inner, supported_protocols, config, move rng)?
+    }
+
+    // Returns the negotiated Sec-WebSocket-Protocol value, or "" if none was negotiated.
+    pub fn negotiated_protocol(in self: Self) -> Str {
+        String.as_str(self.negotiated_protocol)
+    }
+
+    // Reports whether this endpoint operates in client mode (masked outbound, unmasked inbound).
+    pub fn is_client(in self: Self) -> bool {
+        self.is_client
+    }
+
+    // Reports whether the connection has closed (sent or received Close, or failed).
+    pub fn is_closed(in self: Self) -> bool {
+        self.failed or (self.close_sent and self.close_received)
+    }
+
+    // Reports whether the connection entered a fail-closed error state.
+    pub fn is_failed(in self: Self) -> bool {
+        self.failed
+    }
+
+    // Zeroizes internal CSPRNG state and returns the underlying transport stream.
+    pub fn into_inner(move self: Self) -> S {
+        var s = move self
+        csprng.Csprng.zeroize(inout s.rng)
+        let Self { inner, .. } = move s
+        move inner
+    }
+
+    fn next_mask_key(inout self: Self) -> [u8; 4] {
+        var mk = WsMaskBytes4.{ ..zeroed }
+        if self.is_client {
+            var mm = Slice.as_mut(inout mk.bytes)
+            csprng.Csprng.fill_bytes(inout self.rng, inout mm)
+        }
+        mk.bytes
+    }
+
+    fn try_send_close_best_effort(inout self: Self, code: u16) needs Alloc {
+        if self.close_sent {
+            return
+        }
+        var payload = Vec.[u8].with_capacity(2usize)
+        Vec.push(inout payload, u8.trunc((code >> 8u16) & 0xFFu16))
+        Vec.push(inout payload, u8.trunc(code & 0xFFu16))
+        let mask_key = Self.next_mask_key(inout self)
+        let frame = Frame.{
+            fin: true,
+            opcode: OP_CLOSE,
+            masked: self.is_client,
+            mask_key: mask_key,
+            payload: move payload,
+        }
+        let wire = Frame.encode(in frame) catch |_| {
+            return
+        }
+        self.close_sent = true
+        let _ = (stream.write_all(inout self.inner, Vec.as_slice(wire)) catch |_| {})
+        let _ = (S.flush(inout self.inner) catch |_| {})
+    }
+
+    fn fail_with_close(inout self: Self, code: u16) needs Alloc {
+        Self.try_send_close_best_effort(inout self, code)
+        self.failed = true
+    }
+
+    // Encodes and writes one WebSocket frame with automatic CSPRNG client masking.
+    pub fn send_frame(inout self: Self, fin: bool, opcode: u8, payload: view [u8]) needs Alloc fails WsError {
+        if self.failed or self.close_sent {
+            fail WsError.Closed
+        }
+        if !is_valid_opcode(opcode) {
+            fail WsError.InvalidOpcode
+        }
+        let plen = Slice.len(payload)
+        if is_control_opcode(opcode) and ((!fin) or (plen > 125usize)) {
+            fail WsError.InvalidControlFrame
+        }
+        if opcode == OP_CLOSE {
+            if plen == 1usize {
+                fail WsError.InvalidControlFrame
+            }
+            if plen >= 2usize {
+                let code = (u16.from(payload[0usize]) << 8u16) | u16.from(payload[1usize])
+                if !is_valid_close_code(code) {
+                    fail WsError.InvalidControlFrame
+                }
+                if !utf8.is_valid_utf8(Slice.sub(payload, 2usize, plen)) {
+                    fail WsError.InvalidUtf8
+                }
+            }
+        }
+        var pvec = Vec.[u8].with_capacity(plen)
+        if plen > 0usize {
+            Vec.extend_from_slice(inout pvec, payload)
+        }
+        let mask_key = Self.next_mask_key(inout self)
+        let frame = Frame.{
+            fin: fin,
+            opcode: opcode,
+            masked: self.is_client,
+            mask_key: mask_key,
+            payload: move pvec,
+        }
+        let wire = Frame.encode(in frame)?
+        stream.write_all(inout self.inner, Vec.as_slice(wire)) catch |e| {
+            self.failed = true
+            fail WsError.Io(e)
+        }
+        S.flush(inout self.inner) catch |e| {
+            self.failed = true
+            fail WsError.Io(e)
+        }
+        if opcode == OP_CLOSE {
+            self.close_sent = true
+        }
+    }
+
+    // Sends a validated UTF-8 text message as a single final frame.
+    pub fn send_text(inout self: Self, text: Str) needs Alloc fails WsError {
+        if !utf8.is_valid_utf8(text) {
+            fail WsError.InvalidUtf8
+        }
+        Self.send_frame(inout self, true, OP_TEXT, text)?
+    }
+
+    // Sends a binary message as a single final frame.
+    pub fn send_binary(inout self: Self, data: view [u8]) needs Alloc fails WsError {
+        Self.send_frame(inout self, true, OP_BINARY, data)?
+    }
+
+    // Sends a UTF-8 text message split into chunk_size-byte fragments (OP_TEXT followed by OP_CONT frames).
+    pub fn send_fragmented_text(inout self: Self, text: Str, chunk_size: usize) needs Alloc fails WsError {
+        if !utf8.is_valid_utf8(text) {
+            fail WsError.InvalidUtf8
+        }
+        if chunk_size == 0usize {
+            fail WsError.ProtocolError
+        }
+        let n = Slice.len(text)
+        if n <= chunk_size {
+            Self.send_frame(inout self, true, OP_TEXT, text)?
+            return
+        }
+        var off: usize = 0usize
+        var first = true
+        loop {
+            if off >= n {
+                break
+            }
+            let rem = n - off
+            let step = if rem < chunk_size { rem } else { chunk_size }
+            let is_last = (off + step) >= n
+            let op = if first { OP_TEXT } else { OP_CONT }
+            Self.send_frame(inout self, is_last, op, Slice.sub(text, off, off + step))?
+            first = false
+            off = off + step
+        }
+    }
+
+    // Sends a binary message split into chunk_size-byte fragments (OP_BINARY followed by OP_CONT frames).
+    pub fn send_fragmented_binary(inout self: Self, data: view [u8], chunk_size: usize) needs Alloc fails WsError {
+        if chunk_size == 0usize {
+            fail WsError.ProtocolError
+        }
+        let n = Slice.len(data)
+        if n <= chunk_size {
+            Self.send_frame(inout self, true, OP_BINARY, data)?
+            return
+        }
+        var off: usize = 0usize
+        var first = true
+        loop {
+            if off >= n {
+                break
+            }
+            let rem = n - off
+            let step = if rem < chunk_size { rem } else { chunk_size }
+            let is_last = (off + step) >= n
+            let op = if first { OP_BINARY } else { OP_CONT }
+            Self.send_frame(inout self, is_last, op, Slice.sub(data, off, off + step))?
+            first = false
+            off = off + step
+        }
+    }
+
+    // Sends a WebSocket Ping control frame.
+    pub fn send_ping(inout self: Self, payload: view [u8]) needs Alloc fails WsError {
+        Self.send_frame(inout self, true, OP_PING, payload)?
+    }
+
+    // Sends a WebSocket Pong control frame.
+    pub fn send_pong(inout self: Self, payload: view [u8]) needs Alloc fails WsError {
+        Self.send_frame(inout self, true, OP_PONG, payload)?
+    }
+
+    // Sends an RFC 6455 Close control frame with a validated status code and UTF-8 reason.
+    pub fn send_close(inout self: Self, code: u16, reason: Str) needs Alloc fails WsError {
+        if (!is_valid_close_code(code)) or ((2usize + Slice.len(reason)) > 125usize) {
+            fail WsError.InvalidControlFrame
+        }
+        if !utf8.is_valid_utf8(reason) {
+            fail WsError.InvalidUtf8
+        }
+        var payload = Vec.[u8].with_capacity(2usize + Slice.len(reason))
+        Vec.push(inout payload, u8.trunc((code >> 8u16) & 0xFFu16))
+        Vec.push(inout payload, u8.trunc(code & 0xFFu16))
+        Vec.extend_from_slice(inout payload, reason)
+        Self.send_frame(inout self, true, OP_CLOSE, Vec.as_slice(payload))?
+    }
+
+    fn ensure_buffered(inout self: Self, need: usize) needs Alloc fails WsError {
+        var scratch = WsReadScratch.{ ..zeroed }
+        loop {
+            let avail = Vec.len(self.read_buf) - self.read_pos
+            if avail >= need {
+                return
+            }
+            if self.read_pos > 0usize {
+                let rp = self.read_pos
+                compact_ws_buf(inout self.read_buf, rp)
+                self.read_pos = 0usize
+            }
+            var interrupted = false
+            var dst = Slice.as_mut(inout scratch.bytes)
+            let nr = S.read(inout self.inner, inout dst) catch |e| {
+                match e {
+                    .Interrupted => {
+                        interrupted = true
+                        0usize
+                    }
+                    _ => {
+                        self.failed = true
+                        fail WsError.Io(e)
+                    }
+                }
+            }
+            if interrupted {
+                continue
+            }
+            if nr == 0usize {
+                if (Vec.len(self.read_buf) == self.read_pos) and self.close_received {
+                    fail WsError.Closed
+                }
+                self.failed = true
+                fail WsError.TruncatedFrame
+            }
+            Vec.extend_from_slice(inout self.read_buf, Slice.sub(Slice.as_view(scratch.bytes), 0usize, nr))
+        }
+    }
+
+    fn recv_frame_limited(
+        inout self: Self,
+        max_data_payload: usize,
+        limit_is_message: bool,
+    ) -> Frame needs Alloc fails WsError {
+        if self.failed or self.close_received {
+            fail WsError.Closed
+        }
+        Self.ensure_buffered(inout self, 2usize)?
+        let b0 = self.read_buf[self.read_pos]
+        let b1 = self.read_buf[self.read_pos + 1usize]
+
+        if (b0 & 0x70u8) != 0u8 {
+            Self.fail_with_close(inout self, CLOSE_PROTOCOL_ERROR)
+            fail WsError.InvalidOpcode
+        }
+        let fin = (b0 & 0x80u8) != 0u8
+        let opcode = b0 & 0x0Fu8
+        if !is_valid_opcode(opcode) {
+            Self.fail_with_close(inout self, CLOSE_PROTOCOL_ERROR)
+            fail WsError.InvalidOpcode
+        }
+        let masked = (b1 & 0x80u8) != 0u8
+        let require_masked = !self.is_client
+        if masked != require_masked {
+            Self.fail_with_close(inout self, CLOSE_PROTOCOL_ERROR)
+            fail WsError.InvalidMask
+        }
+
+        let len7 = b1 & 0x7Fu8
+        var hdr_len: usize = 2usize
+        if len7 == 126u8 {
+            hdr_len = hdr_len + 2usize
+        } else if len7 == 127u8 {
+            hdr_len = hdr_len + 8usize
+        }
+        if masked {
+            hdr_len = hdr_len + 4usize
+        }
+        Self.ensure_buffered(inout self, hdr_len)?
+
+        var plen_u64: u64 = 0u64
+        if len7 <= 125u8 {
+            plen_u64 = u64.from(len7)
+        } else if len7 == 126u8 {
+            plen_u64 = (u64.from(self.read_buf[self.read_pos + 2usize]) << 8u64) |
+            u64.from(self.read_buf[self.read_pos + 3usize])
+            if plen_u64 < 126u64 {
+                Self.fail_with_close(inout self, CLOSE_PROTOCOL_ERROR)
+                fail WsError.InvalidControlFrame
+            }
+        } else {
+            if (self.read_buf[self.read_pos + 2usize] & 0x80u8) != 0u8 {
+                Self.fail_with_close(inout self, CLOSE_PROTOCOL_ERROR)
+                fail WsError.PayloadTooLarge
+            }
+            for i in 0usize..8usize {
+                plen_u64 = (plen_u64 << 8u64) | u64.from(self.read_buf[self.read_pos + 2usize + i])
+            }
+            if plen_u64 < 65536u64 {
+                Self.fail_with_close(inout self, CLOSE_PROTOCOL_ERROR)
+                fail WsError.InvalidControlFrame
+            }
+        }
+
+        if is_control_opcode(opcode) {
+            if (!fin) or (plen_u64 > 125u64) {
+                Self.fail_with_close(inout self, CLOSE_PROTOCOL_ERROR)
+                fail WsError.InvalidControlFrame
+            }
+        }
+        if (opcode == OP_CLOSE) and (plen_u64 == 1u64) {
+            Self.fail_with_close(inout self, CLOSE_PROTOCOL_ERROR)
+            fail WsError.InvalidControlFrame
+        }
+        if (!is_control_opcode(opcode)) and (plen_u64 > u64.from(max_data_payload)) {
+            Self.fail_with_close(inout self, CLOSE_MESSAGE_TOO_BIG)
+            if limit_is_message {
+                fail WsError.MessageTooLarge
+            }
+            fail WsError.PayloadTooLarge
+        }
+        if plen_u64 > u64.from(self.config.max_frame_size) {
+            Self.fail_with_close(inout self, CLOSE_MESSAGE_TOO_BIG)
+            fail WsError.PayloadTooLarge
+        }
+
+        let plen = usize.trunc(plen_u64)
+        if plen > ((~0usize) - hdr_len) {
+            Self.fail_with_close(inout self, CLOSE_MESSAGE_TOO_BIG)
+            fail WsError.PayloadTooLarge
+        }
+        let total_frame = hdr_len + plen
+        Self.ensure_buffered(inout self, total_frame)?
+
+        let frame_slice = Slice.sub(Vec.as_slice(self.read_buf), self.read_pos, self.read_pos + total_frame)
+        let decoded = decode_frame_impl(frame_slice, self.config.max_frame_size, true, require_masked) catch |e| {
+            let close_c = match e {
+                .InvalidUtf8 => CLOSE_INVALID_PAYLOAD,
+                .PayloadTooLarge => CLOSE_MESSAGE_TOO_BIG,
+                _ => CLOSE_PROTOCOL_ERROR,
+            }
+            Self.fail_with_close(inout self, close_c)
+            fail e
+        }
+        let DecodedFrame { frame, consumed } = move decoded
+        self.read_pos = self.read_pos + consumed
+        if self.read_pos >= Vec.len(self.read_buf) {
+            Vec.clear(inout self.read_buf)
+            self.read_pos = 0usize
+        }
+        move frame
+    }
+
+    // Reads and validates one RFC 6455 frame from the underlying stream, enforcing role masking rules.
+    pub fn recv_frame(inout self: Self) -> Frame needs Alloc fails WsError {
+        Self.recv_frame_limited(inout self, self.config.max_frame_size, false)?
+    }
+
+    // Receives the next complete WebSocket message, reassembling fragments, auto-echoing Ping -> Pong,
+    // validating UTF-8 on Text messages, and running the graceful Close state machine.
+    pub fn recv_message(inout self: Self) -> Message needs Alloc fails WsError {
+        if self.failed or self.close_received {
+            fail WsError.Closed
+        }
+        var in_frag = false
+        var frag_opcode: u8 = 0u8
+        var frag_buf = Vec.[u8].new()
+        var control_count: usize = 0usize
+        var empty_frag_count: usize = 0usize
+
+        loop {
+            let rem_budget = self.config.max_message_size - Vec.len(frag_buf)
+            let frame0 = Self.recv_frame_limited(inout self, rem_budget, true)?
+            let Frame { fin, opcode, payload, .. } = move frame0
+            if opcode == OP_PING {
+                if self.config.auto_pong and (!self.close_sent) {
+                    control_count = control_count + 1usize
+                    if control_count > MAX_CONTROL_FRAMES_PER_MSG {
+                        Self.fail_with_close(inout self, CLOSE_POLICY_VIOLATION)
+                        fail WsError.ProtocolError
+                    }
+                    Self.send_pong(inout self, Vec.as_slice(payload))?
+                    continue
+                }
+                if !in_frag {
+                    return Message.Ping(move payload)
+                }
+                control_count = control_count + 1usize
+                if control_count > MAX_CONTROL_FRAMES_PER_MSG {
+                    Self.fail_with_close(inout self, CLOSE_POLICY_VIOLATION)
+                    fail WsError.ProtocolError
+                }
+                continue
+            }
+            if opcode == OP_PONG {
+                if !in_frag {
+                    return Message.Pong(move payload)
+                }
+                control_count = control_count + 1usize
+                if control_count > MAX_CONTROL_FRAMES_PER_MSG {
+                    Self.fail_with_close(inout self, CLOSE_POLICY_VIOLATION)
+                    fail WsError.ProtocolError
+                }
+                continue
+            }
+            if opcode == OP_CLOSE {
+                self.close_received = true
+                let plen = Vec.len(payload)
+                var code: u16 = CLOSE_NO_STATUS
+                var reason = String.new()
+                if plen >= 2usize {
+                    code = (u16.from(payload[0usize]) << 8u16) | u16.from(payload[1usize])
+                    if plen > 2usize {
+                        reason = String.from_str(Slice.sub(Vec.as_slice(payload), 2usize, plen))
+                    }
+                }
+                if !self.close_sent {
+                    let reply_code = if code == CLOSE_NO_STATUS { CLOSE_NORMAL } else { code }
+                    Self.try_send_close_best_effort(inout self, reply_code)
+                }
+                return Message.Close(code, move reason)
+            }
+            if opcode == OP_CONT {
+                if !in_frag {
+                    Self.fail_with_close(inout self, CLOSE_PROTOCOL_ERROR)
+                    fail WsError.ProtocolError
+                }
+                let add_len = Vec.len(payload)
+                if add_len > (self.config.max_message_size - Vec.len(frag_buf)) {
+                    Self.fail_with_close(inout self, CLOSE_MESSAGE_TOO_BIG)
+                    fail WsError.MessageTooLarge
+                }
+                if add_len == 0usize {
+                    empty_frag_count = empty_frag_count + 1usize
+                    if empty_frag_count > MAX_EMPTY_FRAGMENTS {
+                        Self.fail_with_close(inout self, CLOSE_POLICY_VIOLATION)
+                        fail WsError.ProtocolError
+                    }
+                } else {
+                    Vec.extend_from_slice(inout frag_buf, Vec.as_slice(payload))
+                }
+                if fin {
+                    if frag_opcode == OP_TEXT {
+                        let s = Vec.as_slice(frag_buf)
+                        if !utf8.is_valid_utf8(s) {
+                            Self.fail_with_close(inout self, CLOSE_INVALID_PAYLOAD)
+                            fail WsError.InvalidUtf8
+                        }
+                        return Message.Text(String.from_str(s))
+                    }
+                    return Message.Binary(move frag_buf)
+                }
+                continue
+            }
+            // Data frame: OP_TEXT or OP_BINARY.
+            if in_frag {
+                Self.fail_with_close(inout self, CLOSE_PROTOCOL_ERROR)
+                fail WsError.ProtocolError
+            }
+            let plen = Vec.len(payload)
+            if plen > self.config.max_message_size {
+                Self.fail_with_close(inout self, CLOSE_MESSAGE_TOO_BIG)
+                fail WsError.MessageTooLarge
+            }
+            if fin {
+                if opcode == OP_TEXT {
+                    let s = Vec.as_slice(payload)
+                    if !utf8.is_valid_utf8(s) {
+                        Self.fail_with_close(inout self, CLOSE_INVALID_PAYLOAD)
+                        fail WsError.InvalidUtf8
+                    }
+                    return Message.Text(String.from_str(s))
+                }
+                return Message.Binary(move payload)
+            }
+            if plen == 0usize {
+                empty_frag_count = empty_frag_count + 1usize
+                if empty_frag_count > MAX_EMPTY_FRAGMENTS {
+                    Self.fail_with_close(inout self, CLOSE_POLICY_VIOLATION)
+                    fail WsError.ProtocolError
+                }
+            }
+            in_frag = true
+            frag_opcode = opcode
+            frag_buf = move payload
         }
     }
 }
@@ -1062,4 +2287,424 @@ test "websocket rfc6455 accept key handshake masking lengths control limits and 
         empty_decoded()
     }
     assert((d_pong.frame.opcode == OP_PONG) and (Vec.as_slice(d_pong.frame.payload) == "hb"))
+}
+
+// In-memory half-duplex pipe pair helper for portable WsConn testing.
+struct WsMemStream {
+    rx: Vec[u8],
+    rx_pos: usize,
+    tx: Vec[u8],
+}
+
+impl WsMemStream {
+    fn new() -> Self {
+        Self.{
+            rx: Vec.[u8].new(),
+            rx_pos: 0usize,
+            tx: Vec.[u8].new(),
+        }
+    }
+
+    fn feed_rx(inout s: Self, data: view [u8]) needs Alloc {
+        Vec.extend_from_slice(inout s.rx, data)
+    }
+
+    fn take_tx(inout s: Self) -> Vec[u8] needs Alloc {
+        var out = Vec.[u8].with_capacity(Vec.len(s.tx))
+        Vec.extend_from_slice(inout out, Vec.as_slice(s.tx))
+        Vec.clear(inout s.tx)
+        move out
+    }
+}
+
+impl stream.Read for WsMemStream {
+    fn read(inout self: Self, inout dst: view mut [u8]) -> usize fails stream.IoError {
+        let avail = Vec.len(self.rx) - self.rx_pos
+        if avail == 0usize {
+            return 0usize
+        }
+        let want = Slice.len(dst)
+        let take = if avail < want { avail } else { want }
+        for i in 0usize..take {
+            dst[i] = self.rx[self.rx_pos + i]
+        }
+        self.rx_pos = self.rx_pos + take
+        if self.rx_pos >= Vec.len(self.rx) {
+            Vec.clear(inout self.rx)
+            self.rx_pos = 0usize
+        }
+        take
+    }
+}
+
+impl stream.Write for WsMemStream {
+    fn write(inout self: Self, src: view [u8]) -> usize needs Alloc fails stream.IoError {
+        Vec.extend_from_slice(inout self.tx, src)
+        Slice.len(src)
+    }
+
+    fn flush(inout self: Self) needs Alloc fails stream.IoError {}
+}
+
+fn fill_ws_seed(tag: u8) -> [u8; 32] {
+    var out: [u8; 32] = [
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    ]
+    for i in 0usize..32usize {
+        out[i] = tag +% u8.trunc(i * 3usize + 1usize)
+    }
+    out
+}
+
+fn verify_ws_conn_portable() needs Alloc {
+    let cfg = WsConfig.default()
+
+    // 1. Handshake with subprotocol negotiation + pipelined server frame preservation.
+    let cli_protos: [Str; 2] = ["chat.v2", "chat.v1"]
+    let srv_protos: [Str; 2] = ["chat.v1", "json"]
+    let c_key: Str = "dGhlIHNhbXBsZSBub25jZQ=="
+    let req_wire = build_handshake_request_with_protocols("example.com", "/ws", c_key, Slice.as_view(cli_protos)) catch |_| {
+        assert(false)
+        String.new()
+    }
+    var srv_io = WsMemStream.new()
+    WsMemStream.feed_rx(inout srv_io, String.as_str(req_wire))
+    var srv_conn = WsConn.[WsMemStream].server_handshake_with_rng(
+        move srv_io,
+        Slice.as_view(srv_protos),
+        cfg,
+        csprng.Csprng.from_seed(fill_ws_seed(0x11u8)),
+    ) catch |_| {
+        assert(false)
+        WsConn.[WsMemStream].from_stream(WsMemStream.new(), false, csprng.Csprng.from_seed(fill_ws_seed(0x01u8)), cfg)
+    }
+    assert(WsConn.[WsMemStream].negotiated_protocol(in srv_conn) == "chat.v1")
+    // Server sends a text message right after handshake so response and frame arrive together.
+    WsConn.[WsMemStream].send_text(inout srv_conn, "welcome") catch |_| { assert(false) }
+    var srv_io_after = WsConn.[WsMemStream].into_inner(move srv_conn)
+    let srv_out = WsMemStream.take_tx(inout srv_io_after)
+    assert(str.contains(Vec.as_slice(srv_out), "Sec-WebSocket-Protocol: chat.v1\r\n"))
+
+    // Verify client_handshake_with_rng with matching pre-populated response + pipelined frame.
+    // Run deterministic RNG twice to know the exact key client_handshake_with_rng generates.
+    var probe_rng = csprng.Csprng.from_seed(fill_ws_seed(0x22u8))
+    var probe_key = WsKeyBytes16.{ ..zeroed }
+    {
+        var km = Slice.as_mut(inout probe_key.bytes)
+        csprng.Csprng.fill_bytes(inout probe_rng, inout km)
+    }
+    let probe_b64 = base64.encode(Slice.as_view(probe_key.bytes))
+    csprng.Csprng.zeroize(inout probe_rng)
+
+    let resp_for_cli = build_handshake_response_with_protocol(String.as_str(probe_b64), "chat.v1") catch |_| {
+        assert(false)
+        String.new()
+    }
+    let pipelined_frame = Frame.text("hello-pipelined", false, [0u8, 0u8, 0u8, 0u8])
+    let pipelined_wire = Frame.encode(in pipelined_frame) catch |_| Vec.[u8].new()
+
+    var cli_io = WsMemStream.new()
+    WsMemStream.feed_rx(inout cli_io, String.as_str(resp_for_cli))
+    WsMemStream.feed_rx(inout cli_io, Vec.as_slice(pipelined_wire))
+    var cli_conn = WsConn.[WsMemStream].client_handshake_with_rng(
+        move cli_io,
+        "example.com",
+        "/ws",
+        Slice.as_view(cli_protos),
+        cfg,
+        csprng.Csprng.from_seed(fill_ws_seed(0x22u8)),
+    ) catch |_| {
+        assert(false)
+        WsConn.[WsMemStream].from_stream(WsMemStream.new(), true, csprng.Csprng.from_seed(fill_ws_seed(0x02u8)), cfg)
+    }
+    assert(WsConn.[WsMemStream].negotiated_protocol(in cli_conn) == "chat.v1")
+    let msg0 = WsConn.[WsMemStream].recv_message(inout cli_conn) catch |_| {
+        assert(false)
+        Message.Text(String.new())
+    }
+    match msg0 {
+        .Text(t) => assert(String.as_str(t) == "hello-pipelined"),
+        _ => assert(false),
+    }
+
+    // 2. Fragmented UTF-8 text (splitting multi-byte UTF-8 sequence across fragments) + interleaved Ping + auto-Pong + Close.
+    // The string "hi😀!" has a 4-byte emoji F0 9F 98 80 at bytes 2..6. A chunk_size of 3 splits it across fragments.
+    let utf8_msg: [u8; 7] = [0x68u8, 0x69u8, 0xF0u8, 0x9Fu8, 0x98u8, 0x80u8, 0x21u8]
+    WsConn.[WsMemStream].send_fragmented_text(inout cli_conn, Slice.as_view(utf8_msg), 3usize) catch |_| { assert(false) }
+    WsConn.[WsMemStream].send_ping(inout cli_conn, "hb-1") catch |_| { assert(false) }
+    WsConn.[WsMemStream].send_fragmented_binary(inout cli_conn, "binary-payload", 5usize) catch |_| { assert(false) }
+    WsConn.[WsMemStream].send_close(inout cli_conn, CLOSE_NORMAL, "bye") catch |_| { assert(false) }
+
+    // After client sends Close, further sends fail with WsError.Closed.
+    var saw_send_after_close = false
+    WsConn.[WsMemStream].send_text(inout cli_conn, "nope") catch |e| {
+        saw_send_after_close = WsError.eq(in e, in WsError.Closed)
+    }
+    assert(saw_send_after_close)
+
+    var cli_io_done = WsConn.[WsMemStream].into_inner(move cli_conn)
+    let cli_bytes = WsMemStream.take_tx(inout cli_io_done)
+    // Skip HTTP upgrade request prefix in cli_bytes.
+    let req_end = match find_ws_header_end(Vec.as_slice(cli_bytes)) {
+        .Some(idx) => idx + 4usize,
+        .None => {
+            assert(false)
+            0usize
+        }
+    }
+
+    var srv_io2 = WsMemStream.new()
+    WsMemStream.feed_rx(inout srv_io2, Slice.sub(Vec.as_slice(cli_bytes), req_end, Vec.len(cli_bytes)))
+    var srv_conn2 = WsConn.[WsMemStream].from_stream(
+        move srv_io2,
+        false,
+        csprng.Csprng.from_seed(fill_ws_seed(0x33u8)),
+        cfg,
+    )
+
+    let r_txt = WsConn.[WsMemStream].recv_message(inout srv_conn2) catch |_| {
+        assert(false)
+        Message.Text(String.new())
+    }
+    match r_txt {
+        .Text(t) => assert(String.as_str(t) == Slice.as_view(utf8_msg)),
+        _ => assert(false),
+    }
+
+    // Ping echoes as Pong transparently while waiting for the next data message.
+    let r_bin = WsConn.[WsMemStream].recv_message(inout srv_conn2) catch |_| {
+        assert(false)
+        Message.Binary(Vec.[u8].new())
+    }
+    match r_bin {
+        .Binary(b) => assert(Vec.as_slice(b) == "binary-payload"),
+        _ => assert(false),
+    }
+
+    let r_close = WsConn.[WsMemStream].recv_message(inout srv_conn2) catch |_| {
+        assert(false)
+        Message.Close(0u16, String.new())
+    }
+    match r_close {
+        .Close(code, reason) => assert((code == CLOSE_NORMAL) and (String.as_str(reason) == "bye")),
+        _ => assert(false),
+    }
+    assert(WsConn.[WsMemStream].is_closed(in srv_conn2))
+
+    // Fail-closed after Close received.
+    var saw_recv_after_close = false
+    let _ = WsConn.[WsMemStream].recv_message(inout srv_conn2) catch |e| {
+        saw_recv_after_close = WsError.eq(in e, in WsError.Closed)
+        Message.Close(0u16, String.new())
+    }
+    assert(saw_recv_after_close)
+
+    // Verify server wrote unmasked Pong("hb-1") followed by unmasked Close(1000).
+    var srv_io2_done = WsConn.[WsMemStream].into_inner(move srv_conn2)
+    let srv_replies = WsMemStream.take_tx(inout srv_io2_done)
+    var cli_rx = WsMemStream.new()
+    WsMemStream.feed_rx(inout cli_rx, Vec.as_slice(srv_replies))
+    var cli_check = WsConn.[WsMemStream].from_stream(
+        move cli_rx,
+        true,
+        csprng.Csprng.from_seed(fill_ws_seed(0x44u8)),
+        cfg,
+    )
+    let got_pong = WsConn.[WsMemStream].recv_message(inout cli_check) catch |_| {
+        assert(false)
+        Message.Pong(Vec.[u8].new())
+    }
+    match got_pong {
+        .Pong(p) => assert(Vec.as_slice(p) == "hb-1"),
+        _ => assert(false),
+    }
+    let got_close = WsConn.[WsMemStream].recv_message(inout cli_check) catch |_| {
+        assert(false)
+        Message.Close(0u16, String.new())
+    }
+    match got_close {
+        .Close(c, _) => assert(c == CLOSE_NORMAL),
+        _ => assert(false),
+    }
+    let _ = WsConn.[WsMemStream].into_inner(move cli_check)
+
+    // 3. Protocol error rejections: unmasked client frame, masked server frame, interleaved data frame, unexpected OP_CONT, MessageTooLarge, invalid fragmented UTF-8.
+    // 3a. Server rejects unmasked client frame.
+    let unmasked_cli = Frame.encode(in Frame.text("bad", false, [0u8, 0u8, 0u8, 0u8])) catch |_| Vec.[u8].new()
+    var bad_s1 = WsMemStream.new()
+    WsMemStream.feed_rx(inout bad_s1, Vec.as_slice(unmasked_cli))
+    var sc1 = WsConn.[WsMemStream].from_stream(move bad_s1, false, csprng.Csprng.from_seed(fill_ws_seed(0x51u8)), cfg)
+    var saw_unmask = false
+    let _ = WsConn.[WsMemStream].recv_message(inout sc1) catch |e| {
+        saw_unmask = WsError.eq(in e, in WsError.InvalidMask)
+        Message.Close(0u16, String.new())
+    }
+    assert(saw_unmask and WsConn.[WsMemStream].is_failed(in sc1))
+    let _ = WsConn.[WsMemStream].into_inner(move sc1)
+
+    // 3b. Client rejects masked server frame.
+    let masked_srv = Frame.encode(in Frame.text("bad", true, [1u8, 2u8, 3u8, 4u8])) catch |_| Vec.[u8].new()
+    var bad_c1 = WsMemStream.new()
+    WsMemStream.feed_rx(inout bad_c1, Vec.as_slice(masked_srv))
+    var cc1 = WsConn.[WsMemStream].from_stream(move bad_c1, true, csprng.Csprng.from_seed(fill_ws_seed(0x52u8)), cfg)
+    var saw_masked_srv = false
+    let _ = WsConn.[WsMemStream].recv_message(inout cc1) catch |e| {
+        saw_masked_srv = WsError.eq(in e, in WsError.InvalidMask)
+        Message.Close(0u16, String.new())
+    }
+    assert(saw_masked_srv and WsConn.[WsMemStream].is_failed(in cc1))
+    let _ = WsConn.[WsMemStream].into_inner(move cc1)
+
+    // 3c. Reject interleaved data frame inside fragmentation.
+    var f_start_p = Vec.[u8].new()
+    Vec.extend_from_slice(inout f_start_p, "abc")
+    let f_start = Frame.{ fin: false, opcode: OP_TEXT, masked: false, mask_key: [0u8, 0u8, 0u8, 0u8], payload: move f_start_p }
+    let f_inter = Frame.text("interleaved", false, [0u8, 0u8, 0u8, 0u8])
+    let w_start = Frame.encode(in f_start) catch |_| Vec.[u8].new()
+    let w_inter = Frame.encode(in f_inter) catch |_| Vec.[u8].new()
+    var bad_c2 = WsMemStream.new()
+    WsMemStream.feed_rx(inout bad_c2, Vec.as_slice(w_start))
+    WsMemStream.feed_rx(inout bad_c2, Vec.as_slice(w_inter))
+    var cc2 = WsConn.[WsMemStream].from_stream(move bad_c2, true, csprng.Csprng.from_seed(fill_ws_seed(0x53u8)), cfg)
+    var saw_inter = false
+    let _ = WsConn.[WsMemStream].recv_message(inout cc2) catch |e| {
+        saw_inter = WsError.eq(in e, in WsError.ProtocolError)
+        Message.Close(0u16, String.new())
+    }
+    assert(saw_inter and WsConn.[WsMemStream].is_failed(in cc2))
+    let _ = WsConn.[WsMemStream].into_inner(move cc2)
+
+    // 3d. Reject unexpected OP_CONT without starting data frame.
+    let f_cont = Frame.{ fin: true, opcode: OP_CONT, masked: false, mask_key: [0u8, 0u8, 0u8, 0u8], payload: Vec.[u8].new() }
+    let w_cont = Frame.encode(in f_cont) catch |_| Vec.[u8].new()
+    var bad_c3 = WsMemStream.new()
+    WsMemStream.feed_rx(inout bad_c3, Vec.as_slice(w_cont))
+    var cc3 = WsConn.[WsMemStream].from_stream(move bad_c3, true, csprng.Csprng.from_seed(fill_ws_seed(0x54u8)), cfg)
+    var saw_bad_cont = false
+    let _ = WsConn.[WsMemStream].recv_message(inout cc3) catch |e| {
+        saw_bad_cont = WsError.eq(in e, in WsError.ProtocolError)
+        Message.Close(0u16, String.new())
+    }
+    assert(saw_bad_cont)
+    let _ = WsConn.[WsMemStream].into_inner(move cc3)
+
+    // 3e. Reject fragmented message exceeding max_message_size and invalid UTF-8 across fragments.
+    var small_cfg = WsConfig.default()
+    small_cfg.max_message_size = 5usize
+    var fp1 = Vec.[u8].new()
+    Vec.extend_from_slice(inout fp1, "1234")
+    var fp2 = Vec.[u8].new()
+    Vec.extend_from_slice(inout fp2, "56")
+    let f_m1 = Frame.{ fin: false, opcode: OP_BINARY, masked: false, mask_key: [0u8, 0u8, 0u8, 0u8], payload: move fp1 }
+    let f_m2 = Frame.{ fin: true, opcode: OP_CONT, masked: false, mask_key: [0u8, 0u8, 0u8, 0u8], payload: move fp2 }
+    let w_m1 = Frame.encode(in f_m1) catch |_| Vec.[u8].new()
+    let w_m2 = Frame.encode(in f_m2) catch |_| Vec.[u8].new()
+    var bad_c4 = WsMemStream.new()
+    WsMemStream.feed_rx(inout bad_c4, Vec.as_slice(w_m1))
+    WsMemStream.feed_rx(inout bad_c4, Vec.as_slice(w_m2))
+    var cc4 = WsConn.[WsMemStream].from_stream(move bad_c4, true, csprng.Csprng.from_seed(fill_ws_seed(0x55u8)), small_cfg)
+    var saw_too_big = false
+    let _ = WsConn.[WsMemStream].recv_message(inout cc4) catch |e| {
+        saw_too_big = WsError.eq(in e, in WsError.MessageTooLarge)
+        Message.Close(0u16, String.new())
+    }
+    assert(saw_too_big)
+    let _ = WsConn.[WsMemStream].into_inner(move cc4)
+
+    var bad_u1 = Vec.[u8].new()
+    Vec.push(inout bad_u1, 0xC3u8)
+    var bad_u2 = Vec.[u8].new()
+    Vec.push(inout bad_u2, 0x28u8)
+    let f_u1 = Frame.{ fin: false, opcode: OP_TEXT, masked: false, mask_key: [0u8, 0u8, 0u8, 0u8], payload: move bad_u1 }
+    let f_u2 = Frame.{ fin: true, opcode: OP_CONT, masked: false, mask_key: [0u8, 0u8, 0u8, 0u8], payload: move bad_u2 }
+    let w_u1 = Frame.encode(in f_u1) catch |_| Vec.[u8].new()
+    let w_u2 = Frame.encode(in f_u2) catch |_| Vec.[u8].new()
+    var bad_c5 = WsMemStream.new()
+    WsMemStream.feed_rx(inout bad_c5, Vec.as_slice(w_u1))
+    WsMemStream.feed_rx(inout bad_c5, Vec.as_slice(w_u2))
+    var cc5 = WsConn.[WsMemStream].from_stream(move bad_c5, true, csprng.Csprng.from_seed(fill_ws_seed(0x56u8)), cfg)
+    var saw_bad_utf8 = false
+    let _ = WsConn.[WsMemStream].recv_message(inout cc5) catch |e| {
+        saw_bad_utf8 = WsError.eq(in e, in WsError.InvalidUtf8)
+        Message.Close(0u16, String.new())
+    }
+    assert(saw_bad_utf8)
+    let _ = WsConn.[WsMemStream].into_inner(move cc5)
+
+    // 3f. Reject unsolicited Sec-WebSocket-Extensions, duplicate Host, duplicate protocol, and non-24-byte key.
+    let key_v: Str = "dGhlIHNhbXBsZSBub25jZQ=="
+    let ext_resp: Str = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\nSec-WebSocket-Extensions: permessage-deflate\r\n\r\n"
+    assert(!verify_handshake_response(ext_resp, key_v))
+
+    let dup_host_req: Str = "GET /ws HTTP/1.1\r\nHost: a.test\r\nHost: b.test\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+    var dh_stream = WsMemStream.new()
+    WsMemStream.feed_rx(inout dh_stream, dup_host_req)
+    var saw_dup_host = false
+    let empty_ps_dummy: [Str; 1] = [""]
+    let empty_ps = Slice.sub(Slice.as_view(empty_ps_dummy), 0usize, 0usize)
+    let _ = perform_server_handshake(inout dh_stream, empty_ps) catch |e| {
+        saw_dup_host = WsError.eq(in e, in WsError.InvalidHandshake)
+        WsHandshakeResult.{ is_client: false, negotiated_protocol: String.new(), read_buf: Vec.[u8].new() }
+    }
+    assert(saw_dup_host)
+
+    let dup_proto_req: Str = "GET /ws HTTP/1.1\r\nHost: a.test\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: chat, chat\r\n\r\n"
+    var dp_stream = WsMemStream.new()
+    WsMemStream.feed_rx(inout dp_stream, dup_proto_req)
+    var saw_dup_proto = false
+    let _ = perform_server_handshake(inout dp_stream, empty_ps) catch |e| {
+        saw_dup_proto = WsError.eq(in e, in WsError.InvalidHandshake)
+        WsHandshakeResult.{ is_client: false, negotiated_protocol: String.new(), read_buf: Vec.[u8].new() }
+    }
+    assert(saw_dup_proto)
+
+    // 3g. max_message_size < max_frame_size rejects oversized frame header BEFORE buffering payload bytes.
+    var cap_cfg = WsConfig.default()
+    cap_cfg.max_frame_size = 65536usize
+    cap_cfg.max_message_size = 8usize
+    // Header-only unmasked server binary frame claiming 10000 bytes (no payload bytes follow).
+    let huge_hdr: [u8; 4] = [0x82u8, 126u8, 0x27u8, 0x10u8]
+    var cap_stream = WsMemStream.new()
+    WsMemStream.feed_rx(inout cap_stream, Slice.as_view(huge_hdr))
+    var cc6 = WsConn.[WsMemStream].from_stream(move cap_stream, true, csprng.Csprng.from_seed(fill_ws_seed(0x57u8)), cap_cfg)
+    var saw_prebuf_big = false
+    let _ = WsConn.[WsMemStream].recv_message(inout cc6) catch |e| {
+        saw_prebuf_big = WsError.eq(in e, in WsError.MessageTooLarge)
+        Message.Close(0u16, String.new())
+    }
+    assert(saw_prebuf_big and WsConn.[WsMemStream].is_failed(in cc6))
+    let _ = WsConn.[WsMemStream].into_inner(move cc6)
+
+    // 3h. Control-frame flood cap rejects > MAX_CONTROL_FRAMES_PER_MSG pings with ProtocolError.
+    var flood_stream = WsMemStream.new()
+    let ping_hdr: [u8; 2] = [0x89u8, 0x00u8]
+    for _ in 0usize..(MAX_CONTROL_FRAMES_PER_MSG + 2usize) {
+        WsMemStream.feed_rx(inout flood_stream, Slice.as_view(ping_hdr))
+    }
+    var cc7 = WsConn.[WsMemStream].from_stream(move flood_stream, true, csprng.Csprng.from_seed(fill_ws_seed(0x58u8)), cfg)
+    var saw_ping_flood = false
+    let _ = WsConn.[WsMemStream].recv_message(inout cc7) catch |e| {
+        saw_ping_flood = WsError.eq(in e, in WsError.ProtocolError)
+        Message.Close(0u16, String.new())
+    }
+    assert(saw_ping_flood and WsConn.[WsMemStream].is_failed(in cc7))
+    let _ = WsConn.[WsMemStream].into_inner(move cc7)
+}
+
+test "ws conn handshake subprotocol fragmentation ping pong close and errors with zero leaks" {
+    var ta = mem.TestingAllocator.with_capacity(524288usize, 8192usize)
+    with Alloc = ta {
+        verify_ws_conn_portable()
+    }
+    let st = mem.TestingAllocator.stats(in ta)
+    assert((st.alloc_count > 0usize) and (st.free_count == st.alloc_count))
+    assert((st.live_allocs == 0usize) and (st.live_bytes == 0usize))
+    assert(mem.TestingAllocator.double_free_count(in ta) == 0usize)
+    assert(mem.TestingAllocator.invalid_free_count(in ta) == 0usize)
+    let _ = (mem.TestingAllocator.check_leaks(in ta) catch |_| {
+        assert(false)
+    })
 }

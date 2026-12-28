@@ -417,6 +417,53 @@ fn gcm_open_with_rk(
     move pt_buf
 }
 
+fn gcm_open_in_place_with_rk(
+    inout rk: AesRoundKeys,
+    nonce: [u8; 12],
+    aad: view [u8],
+    inout buf: view mut [u8],
+    tag: [u8; 16],
+) fails AeadError {
+    let j0 = gcm_j0(nonce)
+    var expected = gcm_tag(inout rk, j0, aad, Slice.as_view(buf))
+    let ok = ct.eq_bytes(Slice.as_view(expected), Slice.as_view(tag))
+    var exp_mut = Slice.as_mut(inout expected)
+    ct.zeroize(inout exp_mut)
+    if !ok {
+        ct.zeroize(inout buf)
+        zeroize_round_keys(inout rk)
+        fail AeadError.AuthFailed
+    }
+    gcm_gctr(inout rk, j0, inout buf)
+    zeroize_round_keys(inout rk)
+}
+
+// Verifies the AES-128-GCM tag in constant time and decrypts buf in place without heap allocation.
+pub fn open_128_in_place(
+    key: [u8; 16],
+    nonce: [u8; 12],
+    aad: view [u8],
+    inout buf: view mut [u8],
+    tag: [u8; 16],
+) fails AeadError {
+    check_gcm_lengths(Slice.len(buf), Slice.len(aad))?
+    var rk = expand_key_128(key)
+    gcm_open_in_place_with_rk(inout rk, nonce, aad, inout buf, tag)?
+}
+
+// Verifies the AES-256-GCM tag in constant time and decrypts buf in place without heap allocation.
+pub fn open_256_in_place(
+    key: [u8; 32],
+    nonce: [u8; 12],
+    aad: view [u8],
+    inout buf: view mut [u8],
+    tag: [u8; 16],
+) fails AeadError {
+    check_gcm_lengths(Slice.len(buf), Slice.len(aad))?
+    var rk = expand_key_256(key)
+    gcm_open_in_place_with_rk(inout rk, nonce, aad, inout buf, tag)?
+}
+
 // Encrypts and authenticates plaintext and aad under NIST SP 800-38D AES-128-GCM.
 // Fails with AeadError.InputTooLong if plaintext or aad exceeds NIST SP 800-38D length limits.
 pub fn seal_128(
@@ -676,4 +723,59 @@ test "aes128 and aes256 gcm match nist sp 800-38d test cases and reject tamperin
         Vec.[u8].new()
     }
     assert(rej256)
+
+    // In-place open_128_in_place and open_256_in_place: valid decrypt and tamper zeroization.
+    var ip128 = Buf60.{ ..zeroed }
+    for i in 0usize..60usize {
+        ip128.bytes[i] = c4[i]
+    }
+    var ip128_m = Slice.as_mut(inout ip128.bytes)
+    open_128_in_place(k_fe16.bytes, iv_ca12.bytes, Slice.as_view(aad20.bytes), inout ip128_m, t4) catch |_| {
+        assert(false)
+    }
+    assert(ct.eq_bytes(Slice.as_view(ip128.bytes), Slice.as_view(pt60.bytes)))
+
+    var ip128_bad = Buf60.{ ..zeroed }
+    for i in 0usize..60usize {
+        ip128_bad.bytes[i] = c4[i]
+    }
+    var ip128_bad_m = Slice.as_mut(inout ip128_bad.bytes)
+    var rej128_ip = false
+    open_128_in_place(k_fe16.bytes, iv_ca12.bytes, Slice.as_view(aad20.bytes), inout ip128_bad_m, bad_t4) catch |e| {
+        match e {
+            .AuthFailed => { rej128_ip = true },
+            .InputTooLong => { assert(false) },
+        }
+    }
+    assert(rej128_ip)
+    for i in 0usize..60usize {
+        assert(ip128_bad.bytes[i] == 0u8)
+    }
+
+    var ip256 = Buf60.{ ..zeroed }
+    for i in 0usize..60usize {
+        ip256.bytes[i] = c16[i]
+    }
+    var ip256_m = Slice.as_mut(inout ip256.bytes)
+    open_256_in_place(k_fe32.bytes, iv_ca12.bytes, Slice.as_view(aad20.bytes), inout ip256_m, t16) catch |_| {
+        assert(false)
+    }
+    assert(ct.eq_bytes(Slice.as_view(ip256.bytes), Slice.as_view(pt60.bytes)))
+
+    var ip256_bad = Buf60.{ ..zeroed }
+    for i in 0usize..60usize {
+        ip256_bad.bytes[i] = bad_c16[i]
+    }
+    var ip256_bad_m = Slice.as_mut(inout ip256_bad.bytes)
+    var rej256_ip = false
+    open_256_in_place(k_fe32.bytes, iv_ca12.bytes, Slice.as_view(aad20.bytes), inout ip256_bad_m, t16) catch |e| {
+        match e {
+            .AuthFailed => { rej256_ip = true },
+            .InputTooLong => { assert(false) },
+        }
+    }
+    assert(rej256_ip)
+    for i in 0usize..60usize {
+        assert(ip256_bad.bytes[i] == 0u8)
+    }
 }

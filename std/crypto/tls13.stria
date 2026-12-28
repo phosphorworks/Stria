@@ -334,6 +334,44 @@ struct Buf64 {
     bytes: [u8; 64],
 }
 
+@flat
+struct Buf4 {
+    bytes: [u8; 4],
+}
+
+@flat
+struct Buf4096 {
+    bytes: [u8; 4096],
+}
+
+fn hkdf_expand_label_fixed_32(secret: [u8; 32], label: Str, out_len: usize) -> [u8; 32] {
+    let l_len = Slice.len(label)
+    let full_label_len = 6usize + l_len
+    var info = Buf64.{ ..zeroed }
+    info.bytes[0usize] = u8.trunc((out_len >> 8usize) & 0xFFusize)
+    info.bytes[1usize] = u8.trunc(out_len & 0xFFusize)
+    info.bytes[2usize] = u8.trunc(full_label_len)
+    let prefix: Str = "tls13 "
+    for i in 0usize..6usize {
+        info.bytes[3usize + i] = prefix[i]
+    }
+    for i in 0usize..l_len {
+        info.bytes[9usize + i] = label[i]
+    }
+    let ctx_off = 9usize + l_len
+    info.bytes[ctx_off] = 0u8
+    info.bytes[ctx_off + 1usize] = 1u8
+    hmac.sha256(Slice.as_view(secret), Slice.sub(Slice.as_view(info.bytes), 0usize, ctx_off + 2usize))
+}
+
+fn tls_error_to_io_error(e: TlsError) -> stream.IoError {
+    match e {
+        .Io(io_e) => io_e,
+        .Closed => stream.IoError.BrokenPipe,
+        _ => stream.IoError.InvalidData,
+    }
+}
+
 // ---- RFC 8446 Section 7.1 Key Schedule ----
 
 // Computes RFC 8446 HKDF-Expand-Label(Secret, Label, Context, Length) with SHA-256.
@@ -533,16 +571,32 @@ impl RecordCipher {
     }
 
     pub fn rotate_secret(inout c: Self) needs Alloc fails TlsError {
+        Self.rotate_secret_no_alloc(inout c)?
+    }
+
+    fn rotate_secret_no_alloc(inout c: Self) fails TlsError {
         if !c.active {
             fail TlsError.InvalidKeyUpdate
         }
         let suite = c.suite
-        var next_s = next_traffic_secret(c.secret)?
-        Self.install_secret(inout c, suite, next_s) catch |e| {
-            zeroize_32(inout next_s)
-            fail e
+        let klen = CipherSuite.key_len(suite)
+        var next_s = hkdf_expand_label_fixed_32(c.secret, "traffic upd", 32usize)
+        var next_k = hkdf_expand_label_fixed_32(next_s, "key", klen)
+        var next_iv_full = hkdf_expand_label_fixed_32(next_s, "iv", 12usize)
+        Self.zeroize(inout c)
+        c.active = true
+        c.suite = suite
+        c.secret = next_s
+        for i in 0usize..klen {
+            c.key[i] = next_k[i]
         }
+        for i in 0usize..12usize {
+            c.iv[i] = next_iv_full[i]
+        }
+        c.seq = 0u64
         zeroize_32(inout next_s)
+        zeroize_32(inout next_k)
+        zeroize_32(inout next_iv_full)
     }
 
     // Encrypts content_type and payload into a complete 5-byte-header + AEAD TLSCiphertext record.
@@ -663,6 +717,69 @@ impl RecordCipher {
         var pt = Vec.[u8].with_capacity(pt_len)
         Vec.extend_from_slice(inout pt, Slice.sub(Vec.as_slice(inner), 0usize, pt_len))
         (inner_type, move pt)
+    }
+
+    // Decrypts a TLSCiphertext payload slice in place without heap allocation and returns (inner_type, pt_len).
+    fn decrypt_record_in_place(
+        inout c: Self,
+        header: [u8; 5],
+        inout ct_slice: view mut [u8],
+        tag: [u8; 16],
+    ) -> (u8, usize) fails TlsError {
+        if !c.active {
+            fail TlsError.Closed
+        }
+        if (header[0usize] != CT_APPLICATION_DATA) or (header[1usize] != 0x03u8) or (header[2usize] != 0x03u8) {
+            fail TlsError.InvalidRecord
+        }
+        let ct_len = Slice.len(ct_slice)
+        if (ct_len == 0usize) or (ct_len > (MAX_CIPHERTEXT_LEN - 16usize)) {
+            fail TlsError.RecordOverflow
+        }
+        if c.seq >= MAX_RECORD_SEQ {
+            fail TlsError.SequenceOverflow
+        }
+        let nonce = build_record_nonce(c.iv, c.seq)
+        match c.suite {
+            .Aes128GcmSha256 => {
+                var k16 = Buf16.{ ..zeroed }
+                for i in 0usize..16usize {
+                    k16.bytes[i] = c.key[i]
+                }
+                aes_gcm.open_128_in_place(k16.bytes, nonce, Slice.as_view(header), inout ct_slice, tag) catch |_| {
+                    var km = Slice.as_mut(inout k16.bytes)
+                    ct.zeroize(inout km)
+                    fail TlsError.DecryptError
+                }
+                var km = Slice.as_mut(inout k16.bytes)
+                ct.zeroize(inout km)
+            }
+            .ChaCha20Poly1305Sha256 => {
+                chacha20.open_in_place(c.key, nonce, Slice.as_view(header), inout ct_slice, tag) catch |_| {
+                    fail TlsError.DecryptError
+                }
+            }
+        }
+        c.seq = c.seq + 1u64
+
+        var end = ct_len
+        loop {
+            if end == 0usize {
+                ct.zeroize(inout ct_slice)
+                fail TlsError.UnexpectedMessage
+            }
+            if ct_slice[end - 1usize] != 0u8 {
+                break
+            }
+            end = end - 1usize
+        }
+        let inner_type = ct_slice[end - 1usize]
+        let pt_len = end - 1usize
+        if pt_len > MAX_PLAINTEXT_LEN {
+            ct.zeroize(inout ct_slice)
+            fail TlsError.RecordOverflow
+        }
+        (inner_type, pt_len)
     }
 }
 
@@ -2010,6 +2127,25 @@ impl ClientHandshake {
         (move sess, move cf_rec)
     }
 
+    // Flight 2 + 3 over a full-duplex Read + Write stream: reads ServerHello..ServerFinished and sends Client Finished.
+    pub fn read_server_flight_and_finish_stream[S: stream.Read + stream.Write](
+        inout hs: Self,
+        inout transport: S,
+        trust_anchors: view [x509.Certificate],
+    ) -> TlsSession needs Alloc fails TlsError {
+        let (session_raw, cf_rec) = Self.process_server_flight(inout hs, inout transport, trust_anchors)?
+        var session = move session_raw
+        write_all_tls(inout transport, Vec.as_slice(cf_rec)) catch |e| {
+            TlsSession.zeroize(inout session)
+            fail e
+        }
+        S.flush(inout transport) catch |e| {
+            TlsSession.zeroize(inout session)
+            fail TlsError.Io(e)
+        }
+        move session
+    }
+
     // Flight 2 + 3: receives and verifies ServerHello..ServerFinished, writes ClientFinished, returns TlsSession.
     pub fn read_server_flight_and_finish[R: stream.Read, W: stream.Write](
         inout hs: Self,
@@ -2620,6 +2756,24 @@ impl ServerHandshake {
         hs.sent_flight = true
     }
 
+    // Flight 1 + 2 over a full-duplex Read + Write stream: reads ClientHello and writes ServerHello..ServerFinished.
+    pub fn read_client_hello_and_write_flight_stream[S: stream.Read + stream.Write](
+        inout hs: Self,
+        inout transport: S,
+        in cfg: ServerConfig,
+        inout rng: csprng.Csprng,
+    ) needs Alloc fails TlsError {
+        let flight = Self.process_client_hello(inout hs, inout transport, in cfg, inout rng)?
+        write_all_tls(inout transport, Vec.as_slice(flight)) catch |e| {
+            Self.abort_handshake(inout hs)
+            fail e
+        }
+        S.flush(inout transport) catch |e| {
+            Self.abort_handshake(inout hs)
+            fail TlsError.Io(e)
+        }
+    }
+
     // Flight 1 + 2: reads ClientHello, sends ServerHello..ServerFinished, installs server app write key.
     pub fn read_client_hello_and_write_flight[R: stream.Read, W: stream.Write](
         inout hs: Self,
@@ -2722,62 +2876,116 @@ impl ServerHandshake {
 
 // ---- High-Level Generic TLS 1.3 Stream over any Read + Write transport ----
 
-pub struct TlsStream[S: stream.Read + stream.Write] {
+pub struct TlsStream[S] {
     inner: S,
     session: TlsSession,
+    stream_buf: Vec[u8],
+    stream_pos: usize,
+    stream_len: usize,
+    post_hs_hdr: [u8; 4],
+    post_hs_hdr_len: usize,
+    post_hs_skip_rem: usize,
+    post_hs_need_ku_byte: bool,
+    pending_key_update_reply: bool,
+}
+
+fn alloc_tls_stream_buf() -> Vec[u8] needs Alloc {
+    var b = Vec.[u8].new()
+    Vec.resize(inout b, MAX_CIPHERTEXT_LEN, 0u8)
+    move b
+}
+
+// Runs a complete synchronous TLS 1.3 client handshake on a borrowed transport stream.
+// Callers owning OS resources (such as TcpStream) keep transport on error and can close it without leaking.
+pub fn perform_client_handshake[S: stream.Read + stream.Write](
+    inout transport: S,
+    in cfg: ClientConfig,
+    inout rng: csprng.Csprng,
+) -> TlsSession needs Alloc fails TlsError {
+    var hs = ClientHandshake.new(in cfg, inout rng)
+    ClientHandshake.write_client_hello(inout hs, inout transport, inout rng) catch |e| {
+        ClientHandshake.zeroize(inout hs)
+        fail e
+    }
+    let (session_raw, cf_rec) = ClientHandshake.process_server_flight(
+        inout hs,
+        inout transport,
+        Vec.as_slice(cfg.trust_anchors),
+    ) catch |e| {
+        ClientHandshake.zeroize(inout hs)
+        fail e
+    }
+    ClientHandshake.zeroize(inout hs)
+    var session = move session_raw
+    write_all_tls(inout transport, Vec.as_slice(cf_rec)) catch |e| {
+        TlsSession.zeroize(inout session)
+        fail e
+    }
+    S.flush(inout transport) catch |e| {
+        TlsSession.zeroize(inout session)
+        fail TlsError.Io(e)
+    }
+    move session
+}
+
+// Runs a complete synchronous TLS 1.3 server handshake on a borrowed transport stream.
+// Callers owning OS resources (such as TcpStream) keep transport on error and can close it without leaking.
+pub fn perform_server_handshake[S: stream.Read + stream.Write](
+    inout transport: S,
+    in cfg: ServerConfig,
+    inout rng: csprng.Csprng,
+) -> TlsSession needs Alloc fails TlsError {
+    var hs = ServerHandshake.new()
+    let flight = ServerHandshake.process_client_hello(inout hs, inout transport, in cfg, inout rng) catch |e| {
+        ServerHandshake.abort_handshake(inout hs)
+        fail e
+    }
+    write_all_tls(inout transport, Vec.as_slice(flight)) catch |e| {
+        ServerHandshake.abort_handshake(inout hs)
+        fail e
+    }
+    S.flush(inout transport) catch |e| {
+        ServerHandshake.abort_handshake(inout hs)
+        fail TlsError.Io(e)
+    }
+    let session = ServerHandshake.read_client_finish(inout hs, inout transport) catch |e| {
+        ServerHandshake.abort_handshake(inout hs)
+        fail e
+    }
+    ServerHandshake.zeroize(inout hs)
+    move session
 }
 
 impl[S: stream.Read + stream.Write] TlsStream[S] {
     // Runs a complete synchronous TLS 1.3 client handshake over inner.
+    // Owning transports (such as TcpStream) should prefer perform_client_handshake + from_session so errors close the socket.
     pub fn connect(move inner: S, in cfg: ClientConfig, inout rng: csprng.Csprng) -> Self needs Alloc fails TlsError {
         var transport = move inner
-        var hs = ClientHandshake.new(in cfg, inout rng)
-        ClientHandshake.write_client_hello(inout hs, inout transport, inout rng)?
-        let (session_raw, cf_rec) = ClientHandshake.process_server_flight(
-            inout hs,
-            inout transport,
-            Vec.as_slice(cfg.trust_anchors),
-        )?
-        var session = move session_raw
-        write_all_tls(inout transport, Vec.as_slice(cf_rec)) catch |e| {
-            TlsSession.zeroize(inout session)
-            fail e
-        }
-        S.flush(inout transport) catch |e| {
-            TlsSession.zeroize(inout session)
-            fail TlsError.Io(e)
-        }
-        Self.{
-            inner: move transport,
-            session: move session,
-        }
+        let session = perform_client_handshake(inout transport, in cfg, inout rng)?
+        Self.from_session(move transport, move session)
     }
 
     // Runs a complete synchronous TLS 1.3 server handshake over inner.
+    // Owning transports (such as TcpStream) should prefer perform_server_handshake + from_session so errors close the socket.
     pub fn accept(move inner: S, in cfg: ServerConfig, inout rng: csprng.Csprng) -> Self needs Alloc fails TlsError {
         var transport = move inner
-        var hs = ServerHandshake.new()
-        let flight = ServerHandshake.process_client_hello(inout hs, inout transport, in cfg, inout rng)?
-        write_all_tls(inout transport, Vec.as_slice(flight)) catch |e| {
-            ServerHandshake.abort_handshake(inout hs)
-            fail e
-        }
-        S.flush(inout transport) catch |e| {
-            ServerHandshake.abort_handshake(inout hs)
-            fail TlsError.Io(e)
-        }
-        let session = ServerHandshake.read_client_finish(inout hs, inout transport)?
-        Self.{
-            inner: move transport,
-            session: move session,
-        }
+        let session = perform_server_handshake(inout transport, in cfg, inout rng)?
+        Self.from_session(move transport, move session)
     }
 
     // Wraps an already-established TlsSession with a transport stream.
-    pub fn from_session(move inner: S, move session: TlsSession) -> Self {
+    pub fn from_session(move inner: S, move session: TlsSession) -> Self needs Alloc {
         Self.{
             inner: move inner,
             session: move session,
+            stream_buf: alloc_tls_stream_buf(),
+            stream_pos: 0usize,
+            stream_len: 0usize,
+            post_hs_hdr: (Buf4.{ ..zeroed }).bytes,
+            post_hs_hdr_len: 0usize,
+            post_hs_skip_rem: 0usize,
+            post_hs_need_ku_byte: false,
+            pending_key_update_reply: false,
         }
     }
 
@@ -2789,6 +2997,308 @@ impl[S: stream.Read + stream.Write] TlsStream[S] {
         TlsSession.peer_sni(in self.session)
     }
 
+    pub fn is_peer_closed(in self: Self) -> bool {
+        TlsSession.is_peer_closed(in self.session)
+    }
+
+    pub fn is_failed(in self: Self) -> bool {
+        TlsSession.is_failed(in self.session)
+    }
+
+    fn zeroize_stream_prefix(inout self: Self, count: usize) {
+        if count == 0usize {
+            return
+        }
+        let lim = if count <= Vec.len(self.stream_buf) { count } else { Vec.len(self.stream_buf) }
+        var wipe = Slice.sub(Vec.as_mut_slice(inout self.stream_buf), 0usize, lim)
+        ct.zeroize(inout wipe)
+    }
+
+    fn drain_stream_buf(inout self: Self, inout dst: view mut [u8]) -> usize {
+        if self.stream_pos >= self.stream_len {
+            return 0usize
+        }
+        let avail = self.stream_len - self.stream_pos
+        let want = Slice.len(dst)
+        let take = if avail < want { avail } else { want }
+        let base = self.stream_pos
+        for i in 0usize..take {
+            dst[i] = self.stream_buf[base + i]
+        }
+        self.stream_pos = base + take
+        if self.stream_pos >= self.stream_len {
+            let slen = self.stream_len
+            Self.zeroize_stream_prefix(inout self, slen)
+            self.stream_pos = 0usize
+            self.stream_len = 0usize
+        }
+        take
+    }
+
+    fn flush_pending_key_update(inout self: Self) needs Alloc fails TlsError {
+        if !self.pending_key_update_reply {
+            return
+        }
+        self.pending_key_update_reply = false
+        if (!self.session.failed) and (!self.session.self_closed) {
+            let rec = TlsSession.encode_key_update(inout self.session, false) catch |e| {
+                Self.zeroize(inout self)
+                fail e
+            }
+            write_all_tls(inout self.inner, Vec.as_slice(rec)) catch |e| {
+                Self.zeroize(inout self)
+                fail e
+            }
+            S.flush(inout self.inner) catch |e| {
+                Self.zeroize(inout self)
+                fail TlsError.Io(e)
+            }
+        }
+    }
+
+    fn apply_received_key_update(inout self: Self, req: u8) fails TlsError {
+        if (req != 0u8) and (req != 1u8) {
+            Self.zeroize(inout self)
+            fail TlsError.InvalidKeyUpdate
+        }
+        var rc2 = self.session.read_cipher
+        RecordCipher.rotate_secret_no_alloc(inout rc2) catch |e| {
+            RecordCipher.zeroize(inout rc2)
+            Self.zeroize(inout self)
+            fail e
+        }
+        self.session.read_cipher = rc2
+        RecordCipher.zeroize(inout rc2)
+        self.session.key_updates_received = self.session.key_updates_received + 1u32
+        if (req == 1u8) and (!self.session.self_closed) {
+            self.pending_key_update_reply = true
+        }
+    }
+
+    // Reads and processes one TLS 1.3 record without heap allocation.
+    // Returns (true, n) when application data (n > 0) or clean EOF (n == 0) is produced,
+    // or (false, 0) after handling a non-application record (KeyUpdate or NewSessionTicket).
+    fn step_read_record_no_alloc(inout self: Self, inout dst: view mut [u8]) -> (bool, usize) fails TlsError {
+        let got_sess = TlsSession.drain_app_buf(inout self.session, inout dst)
+        if got_sess > 0usize {
+            return (true, got_sess)
+        }
+        let got_local = Self.drain_stream_buf(inout self, inout dst)
+        if got_local > 0usize {
+            return (true, got_local)
+        }
+        if self.session.peer_closed {
+            return (true, 0usize)
+        }
+        var hdr = Buf5.{ ..zeroed }
+        {
+            var hm = Slice.as_mut(inout hdr.bytes)
+            read_exact_tls(inout self.inner, inout hm) catch |e| {
+                Self.zeroize(inout self)
+                fail e
+            }
+        }
+        if (hdr.bytes[0usize] != CT_APPLICATION_DATA) or (hdr.bytes[1usize] != 0x03u8) or (hdr.bytes[2usize] != 0x03u8) {
+            Self.zeroize(inout self)
+            fail TlsError.InvalidRecord
+        }
+        let rec_len = usize.from(bin.read_u16_be(Slice.as_view(hdr.bytes), 3usize))
+        if (rec_len < 17usize) or (rec_len > MAX_CIPHERTEXT_LEN) {
+            Self.zeroize(inout self)
+            fail TlsError.RecordOverflow
+        }
+        {
+            var tmp = Buf4096.{ ..zeroed }
+            var done: usize = 0usize
+            loop {
+                if done >= rec_len {
+                    break
+                }
+                let rem = rec_len - done
+                let step = if rem < 4096usize { rem } else { 4096usize }
+                {
+                    var sub = Slice.sub(Slice.as_mut(inout tmp.bytes), 0usize, step)
+                    read_exact_tls(inout self.inner, inout sub) catch |e| {
+                        var wipe = Slice.as_mut(inout tmp.bytes)
+                        ct.zeroize(inout wipe)
+                        Self.zeroize(inout self)
+                        fail e
+                    }
+                }
+                {
+                    let dst_buf = Vec.as_mut_slice(inout self.stream_buf)
+                    for i in 0usize..step {
+                        dst_buf[done + i] = tmp.bytes[i]
+                    }
+                }
+                done = done + step
+            }
+            var wipe = Slice.as_mut(inout tmp.bytes)
+            ct.zeroize(inout wipe)
+        }
+        var rc = self.session.read_cipher
+        var inner_type: u8 = 0u8
+        var pt_len: usize = 0usize
+        let ct_len = rec_len - 16usize
+        var tag = Buf16.{ ..zeroed }
+        for i in 0usize..16usize {
+            tag.bytes[i] = self.stream_buf[ct_len + i]
+        }
+        {
+            var ct_mut = Slice.sub(Vec.as_mut_slice(inout self.stream_buf), 0usize, ct_len)
+            let (it, pl) = RecordCipher.decrypt_record_in_place(inout rc, hdr.bytes, inout ct_mut, tag.bytes) catch |e| {
+                RecordCipher.zeroize(inout rc)
+                Self.zeroize(inout self)
+                fail e
+            }
+            inner_type = it
+            pt_len = pl
+        }
+        self.session.read_cipher = rc
+        RecordCipher.zeroize(inout rc)
+
+        let in_post_hs = (self.post_hs_hdr_len > 0usize) or
+            (self.post_hs_skip_rem > 0usize) or
+            self.post_hs_need_ku_byte or
+            (Vec.len(self.session.post_hs_buf) > self.session.post_hs_pos)
+        if inner_type == CT_APPLICATION_DATA {
+            if in_post_hs {
+                Self.zeroize(inout self)
+                fail TlsError.UnexpectedMessage
+            }
+            if pt_len > 0usize {
+                self.stream_pos = 0usize
+                self.stream_len = pt_len
+                return (true, Self.drain_stream_buf(inout self, inout dst))
+            }
+            return (false, 0usize)
+        }
+        if inner_type == CT_ALERT {
+            if in_post_hs {
+                Self.zeroize(inout self)
+                fail TlsError.UnexpectedMessage
+            }
+            if pt_len != 2usize {
+                Self.zeroize(inout self)
+                fail TlsError.InvalidRecord
+            }
+            let desc = self.stream_buf[1usize]
+            Self.zeroize_stream_prefix(inout self, pt_len)
+            if desc == ALERT_CLOSE_NOTIFY {
+                self.session.peer_closed = true
+                return (true, 0usize)
+            }
+            Self.zeroize(inout self)
+            fail TlsError.AlertReceived(desc)
+        }
+        if inner_type == CT_HANDSHAKE {
+            if pt_len == 0usize {
+                Self.zeroize(inout self)
+                fail TlsError.UnexpectedMessage
+            }
+            var pos: usize = 0usize
+            loop {
+                if pos >= pt_len {
+                    break
+                }
+                if self.post_hs_need_ku_byte {
+                    if (pos + 1usize) != pt_len {
+                        Self.zeroize(inout self)
+                        fail TlsError.InvalidKeyUpdate
+                    }
+                    let req = self.stream_buf[pos]
+                    pos = pos + 1usize
+                    self.post_hs_need_ku_byte = false
+                    Self.apply_received_key_update(inout self, req)?
+                    continue
+                }
+                if self.post_hs_skip_rem > 0usize {
+                    let rem = pt_len - pos
+                    let step = if rem < self.post_hs_skip_rem { rem } else { self.post_hs_skip_rem }
+                    pos = pos + step
+                    self.post_hs_skip_rem = self.post_hs_skip_rem - step
+                    continue
+                }
+                loop {
+                    if (self.post_hs_hdr_len >= 4usize) or (pos >= pt_len) {
+                        break
+                    }
+                    self.post_hs_hdr[self.post_hs_hdr_len] = self.stream_buf[pos]
+                    self.post_hs_hdr_len = self.post_hs_hdr_len + 1usize
+                    pos = pos + 1usize
+                }
+                if self.post_hs_hdr_len < 4usize {
+                    break
+                }
+                let hs_type = self.post_hs_hdr[0usize]
+                let hs_len = read_u24_be(Slice.as_view(self.post_hs_hdr), 1usize)
+                self.post_hs_hdr_len = 0usize
+                if hs_len > MAX_HANDSHAKE_MSG_LEN {
+                    Self.zeroize(inout self)
+                    fail TlsError.RecordOverflow
+                }
+                if hs_type == HS_KEY_UPDATE {
+                    if hs_len != 1usize {
+                        Self.zeroize(inout self)
+                        fail TlsError.InvalidKeyUpdate
+                    }
+                    if pos == pt_len {
+                        self.post_hs_need_ku_byte = true
+                        break
+                    }
+                    if (pos + 1usize) != pt_len {
+                        Self.zeroize(inout self)
+                        fail TlsError.InvalidKeyUpdate
+                    }
+                    let req = self.stream_buf[pos]
+                    pos = pos + 1usize
+                    Self.apply_received_key_update(inout self, req)?
+                } else if hs_type == HS_NEW_SESSION_TICKET {
+                    if self.session.is_server {
+                        Self.zeroize(inout self)
+                        fail TlsError.UnexpectedMessage
+                    }
+                    self.post_hs_skip_rem = hs_len
+                } else {
+                    Self.zeroize(inout self)
+                    fail TlsError.UnexpectedMessage
+                }
+            }
+            Self.zeroize_stream_prefix(inout self, pt_len)
+            return (false, 0usize)
+        }
+        Self.zeroize(inout self)
+        fail TlsError.UnexpectedMessage
+    }
+
+    // Reads decrypted application bytes without heap allocation (used by stream.Read).
+    // Any KeyUpdate(request_update=1) reply is deferred until the next write_app, flush, or read_app call.
+    fn read_stream_no_alloc(inout self: Self, inout dst: view mut [u8]) -> usize fails TlsError {
+        if self.session.failed {
+            fail TlsError.Closed
+        }
+        if Slice.len(dst) == 0usize {
+            return 0usize
+        }
+        if Vec.len(self.stream_buf) < MAX_CIPHERTEXT_LEN {
+            Self.zeroize(inout self)
+            fail TlsError.Closed
+        }
+        var zero_app_count: usize = 0usize
+        loop {
+            let (done, got) = Self.step_read_record_no_alloc(inout self, inout dst)?
+            if done {
+                return got
+            }
+            zero_app_count = zero_app_count + 1usize
+            if zero_app_count > MAX_ZERO_APP_RECORDS {
+                Self.zeroize(inout self)
+                fail TlsError.UnexpectedMessage
+            }
+        }
+    }
+
+    // Reads decrypted application bytes and flushes any pending KeyUpdate reply immediately.
     pub fn read_app(inout self: Self, inout dst: view mut [u8]) -> usize needs Alloc fails TlsError {
         if self.session.failed {
             fail TlsError.Closed
@@ -2796,45 +3306,21 @@ impl[S: stream.Read + stream.Write] TlsStream[S] {
         if Slice.len(dst) == 0usize {
             return 0usize
         }
-        var pending = Vec.[u8].new()
+        if Vec.len(self.stream_buf) < MAX_CIPHERTEXT_LEN {
+            Self.zeroize(inout self)
+            fail TlsError.Closed
+        }
         var zero_app_count: usize = 0usize
         loop {
-            let got = TlsSession.drain_app_buf(inout self.session, inout dst)
-            if got > 0usize {
+            Self.flush_pending_key_update(inout self)?
+            let (done, got) = Self.step_read_record_no_alloc(inout self, inout dst)?
+            Self.flush_pending_key_update(inout self)?
+            if done {
                 return got
-            }
-            if self.session.peer_closed {
-                return 0usize
-            }
-            var rc = self.session.read_cipher
-            let (inner_type, payload) = read_record(inout self.inner, inout rc, false, false, false) catch |e| {
-                RecordCipher.zeroize(inout rc)
-                TlsSession.abort_session(inout self.session)
-                fail e
-            }
-            self.session.read_cipher = rc
-            let eof = TlsSession.ingest_decrypted_record(inout self.session, inner_type, Vec.as_slice(payload), inout pending)?
-            if !Vec.is_empty(pending) {
-                write_all_tls(inout self.inner, Vec.as_slice(pending)) catch |e| {
-                    TlsSession.abort_session(inout self.session)
-                    fail e
-                }
-                S.flush(inout self.inner) catch |e| {
-                    TlsSession.abort_session(inout self.session)
-                    fail TlsError.Io(e)
-                }
-                Vec.clear(inout pending)
-            }
-            if eof {
-                return 0usize
-            }
-            let got_after = TlsSession.drain_app_buf(inout self.session, inout dst)
-            if got_after > 0usize {
-                return got_after
             }
             zero_app_count = zero_app_count + 1usize
             if zero_app_count > MAX_ZERO_APP_RECORDS {
-                TlsSession.abort_session(inout self.session)
+                Self.zeroize(inout self)
                 fail TlsError.UnexpectedMessage
             }
         }
@@ -2844,13 +3330,17 @@ impl[S: stream.Read + stream.Write] TlsStream[S] {
         if self.session.failed or self.session.self_closed {
             fail TlsError.Closed
         }
+        Self.flush_pending_key_update(inout self)?
         let n = Slice.len(data)
         if n == 0usize {
             return 0usize
         }
-        let wire = TlsSession.encode_app_records(inout self.session, data)?
+        let wire = TlsSession.encode_app_records(inout self.session, data) catch |e| {
+            Self.zeroize(inout self)
+            fail e
+        }
         write_all_tls(inout self.inner, Vec.as_slice(wire)) catch |e| {
-            TlsSession.abort_session(inout self.session)
+            Self.zeroize(inout self)
             fail e
         }
         n
@@ -2860,26 +3350,35 @@ impl[S: stream.Read + stream.Write] TlsStream[S] {
         if self.session.failed {
             fail TlsError.Closed
         }
+        Self.flush_pending_key_update(inout self)?
         S.flush(inout self.inner) catch |e| {
-            TlsSession.abort_session(inout self.session)
+            Self.zeroize(inout self)
             fail TlsError.Io(e)
         }
     }
 
     pub fn key_update(inout self: Self, request_peer_update: bool) needs Alloc fails TlsError {
-        let rec = TlsSession.encode_key_update(inout self.session, request_peer_update)?
+        self.pending_key_update_reply = false
+        let rec = TlsSession.encode_key_update(inout self.session, request_peer_update) catch |e| {
+            Self.zeroize(inout self)
+            fail e
+        }
         write_all_tls(inout self.inner, Vec.as_slice(rec)) catch |e| {
-            TlsSession.abort_session(inout self.session)
+            Self.zeroize(inout self)
             fail e
         }
         Self.flush(inout self)?
     }
 
     pub fn close_notify(inout self: Self) needs Alloc fails TlsError {
-        let rec = TlsSession.encode_close_notify(inout self.session)?
+        self.pending_key_update_reply = false
+        let rec = TlsSession.encode_close_notify(inout self.session) catch |e| {
+            Self.zeroize(inout self)
+            fail e
+        }
         if !Vec.is_empty(rec) {
             write_all_tls(inout self.inner, Vec.as_slice(rec)) catch |e| {
-                TlsSession.abort_session(inout self.session)
+                Self.zeroize(inout self)
                 fail e
             }
             Self.flush(inout self)?
@@ -2888,13 +3387,47 @@ impl[S: stream.Read + stream.Write] TlsStream[S] {
 
     pub fn zeroize(inout self: Self) {
         TlsSession.zeroize(inout self.session)
+        if !Vec.is_empty(self.stream_buf) {
+            var bm = Vec.as_mut_slice(inout self.stream_buf)
+            ct.zeroize(inout bm)
+        }
+        var hm = Slice.as_mut(inout self.post_hs_hdr)
+        ct.zeroize(inout hm)
+        self.stream_pos = 0usize
+        self.stream_len = 0usize
+        self.post_hs_hdr_len = 0usize
+        self.post_hs_skip_rem = 0usize
+        self.post_hs_need_ku_byte = false
+        self.pending_key_update_reply = false
     }
 
     pub fn into_inner(move self: Self) -> S {
         var s = move self
-        TlsSession.zeroize(inout s.session)
+        Self.zeroize(inout s)
         let Self { inner, .. } = move s
         move inner
+    }
+}
+
+impl[S: stream.Read + stream.Write] stream.Read for TlsStream[S] {
+    fn read(inout self: Self, inout dst: view mut [u8]) -> usize fails stream.IoError {
+        Self.read_stream_no_alloc(inout self, inout dst) catch |e| {
+            fail tls_error_to_io_error(e)
+        }
+    }
+}
+
+impl[S: stream.Read + stream.Write] stream.Write for TlsStream[S] {
+    fn write(inout self: Self, src: view [u8]) -> usize needs Alloc fails stream.IoError {
+        Self.write_app(inout self, src) catch |e| {
+            fail tls_error_to_io_error(e)
+        }
+    }
+
+    fn flush(inout self: Self) needs Alloc fails stream.IoError {
+        Self.flush(inout self) catch |e| {
+            fail tls_error_to_io_error(e)
+        }
     }
 }
 
@@ -3904,25 +4437,122 @@ fn verify_tls13_handshake_and_attacks() needs Alloc fails TlsError {
         let s_sess = ServerHandshake.read_client_finish(inout s_hs, inout c2s)?
 
         var tls_client = TlsStream.[MemPipe].from_session(move c2s, move c_sess)
-        let _ = TlsStream.[MemPipe].write_app(inout tls_client, "via TlsStream")?
+        stream.write_str(inout tls_client, "via TlsStream") catch |e| {
+            fail TlsError.Io(e)
+        }
+        TlsStream.[MemPipe].key_update(inout tls_client, false)?
+        stream.write_str(inout tls_client, " + stream traits") catch |e| {
+            fail TlsError.Io(e)
+        }
         TlsStream.[MemPipe].close_notify(inout tls_client)?
         let wire_pipe = TlsStream.[MemPipe].into_inner(move tls_client)
 
         var tls_server = TlsStream.[MemPipe].from_session(move wire_pipe, move s_sess)
-        var rbuf = Buf64.{ ..zeroed }
-        var nr: usize = 0usize
-        {
-            var rm = Slice.as_mut(inout rbuf.bytes)
-            nr = TlsStream.[MemPipe].read_app(inout tls_server, inout rm)?
+        var got_all = String.new()
+        let got_n = stream.read_to_string(inout tls_server, inout got_all) catch |e| {
+            fail TlsError.Io(e)
         }
-        assert(Slice.sub(Slice.as_view(rbuf.bytes), 0usize, nr) == "via TlsStream")
-        var eof_n: usize = 1usize
-        {
-            var rm = Slice.as_mut(inout rbuf.bytes)
-            eof_n = TlsStream.[MemPipe].read_app(inout tls_server, inout rm)?
-        }
-        assert(eof_n == 0usize)
+        assert((got_n == 29usize) and (String.as_str(got_all) == "via TlsStream + stream traits"))
+        assert(TlsStream.[MemPipe].is_peer_closed(in tls_server))
         let _ = TlsStream.[MemPipe].into_inner(move tls_server)
+        ServerConfig.zeroize_key(inout s_cfg)
+        csprng.Csprng.zeroize(inout c_rng)
+        csprng.Csprng.zeroize(inout s_rng)
+    }
+
+    // 11b. TlsStream KeyUpdate(req=1) deferred reply, fragmented KeyUpdate across 2 records, and tamper rejection via stream.Read.
+    {
+        var c_rng = csprng.Csprng.from_seed(fill_seed_tls(0xB3u8))
+        var s_rng = csprng.Csprng.from_seed(fill_seed_tls(0xB4u8))
+        var c2s = MemPipe.new()
+        var s2c = MemPipe.new()
+        var c_cfg = ClientConfig.new("tls.example.test", now_valid)?
+        ClientConfig.add_trust_anchor(inout c_cfg, x509.parse_der(Vec.as_slice(ca_der)) catch |e| {
+            fail TlsError.BadCertificate(e)
+        })
+        var srv_der_copy = Vec.[u8].with_capacity(Vec.len(srv_ed_der))
+        Vec.extend_from_slice(inout srv_der_copy, Vec.as_slice(srv_ed_der))
+        var s_cfg = ServerConfig.new(move srv_der_copy, ServerPrivateKey.Ed25519(srv_ed_seed))
+        var c_hs = ClientHandshake.new(in c_cfg, inout c_rng)
+        var s_hs = ServerHandshake.new()
+        ClientHandshake.write_client_hello(inout c_hs, inout c2s, inout c_rng)?
+        ServerHandshake.read_client_hello_and_write_flight(inout s_hs, inout c2s, inout s2c, in s_cfg, inout s_rng)?
+        var c_sess = ClientHandshake.read_server_flight_and_finish(
+            inout c_hs,
+            inout s2c,
+            inout c2s,
+            Vec.as_slice(c_cfg.trust_anchors),
+        )?
+        var s_sess = ServerHandshake.read_client_finish(inout s_hs, inout c2s)?
+
+        // Send a fragmented KeyUpdate(req=1) across two CT_HANDSHAKE records, followed by rotated app data.
+        let ku_hdr: [u8; 4] = [HS_KEY_UPDATE, 0u8, 0u8, 1u8]
+        let ku_body: [u8; 1] = [1u8]
+        let rec_ku1 = RecordCipher.encrypt_record(inout c_sess.write_cipher, CT_HANDSHAKE, Slice.as_view(ku_hdr))?
+        let rec_ku2 = RecordCipher.encrypt_record(inout c_sess.write_cipher, CT_HANDSHAKE, Slice.as_view(ku_body))?
+        RecordCipher.rotate_secret(inout c_sess.write_cipher)?
+        let rec_app = RecordCipher.encrypt_record(inout c_sess.write_cipher, CT_APPLICATION_DATA, "after-frag-ku")?
+
+        var wire_in = MemPipe.new()
+        write_all_tls(inout wire_in, Vec.as_slice(rec_ku1))?
+        write_all_tls(inout wire_in, Vec.as_slice(rec_ku2))?
+        write_all_tls(inout wire_in, Vec.as_slice(rec_app))?
+
+        var tls_srv = TlsStream.[MemPipe].from_session(move wire_in, move s_sess)
+        var rbuf = Buf64.{ ..zeroed }
+        var rm = Slice.sub(Slice.as_mut(inout rbuf.bytes), 0usize, 13usize)
+        stream.read_exact(inout tls_srv, inout rm) catch |e| {
+            fail TlsError.Io(e)
+        }
+        assert(Slice.sub(Slice.as_view(rbuf.bytes), 0usize, 13usize) == "after-frag-ku")
+        // Pending KeyUpdate(0) reply flushes cleanly on flush, and subsequent write uses rotated server write key.
+        assert(tls_srv.pending_key_update_reply)
+        TlsStream.[MemPipe].flush(inout tls_srv)?
+        assert(!tls_srv.pending_key_update_reply)
+        stream.write_str(inout tls_srv, "srv-rotated") catch |e| {
+            fail TlsError.Io(e)
+        }
+        TlsStream.[MemPipe].close_notify(inout tls_srv)?
+        let srv_out_pipe = TlsStream.[MemPipe].into_inner(move tls_srv)
+
+        // Client reads the KeyUpdate(0) reply + rotated server app data cleanly.
+        var tls_cli = TlsStream.[MemPipe].from_session(move srv_out_pipe, move c_sess)
+        var got_srv = String.new()
+        let gn = stream.read_to_string(inout tls_cli, inout got_srv) catch |e| {
+            fail TlsError.Io(e)
+        }
+        assert((gn == 11usize) and (String.as_str(got_srv) == "srv-rotated"))
+        assert(tls_cli.session.key_updates_received == 1u32)
+        let _ = TlsStream.[MemPipe].into_inner(move tls_cli)
+
+        // Tampered record via stream.Read fails closed with IoError.InvalidData.
+        var c2s_b = MemPipe.new()
+        var s2c_b = MemPipe.new()
+        var c_hs_b = ClientHandshake.new(in c_cfg, inout c_rng)
+        var s_hs_b = ServerHandshake.new()
+        ClientHandshake.write_client_hello(inout c_hs_b, inout c2s_b, inout c_rng)?
+        ServerHandshake.read_client_hello_and_write_flight(inout s_hs_b, inout c2s_b, inout s2c_b, in s_cfg, inout s_rng)?
+        var c_sess_b = ClientHandshake.read_server_flight_and_finish(
+            inout c_hs_b,
+            inout s2c_b,
+            inout c2s_b,
+            Vec.as_slice(c_cfg.trust_anchors),
+        )?
+        let s_sess_b = ServerHandshake.read_client_finish(inout s_hs_b, inout c2s_b)?
+        var bad_rec = RecordCipher.encrypt_record(inout c_sess_b.write_cipher, CT_APPLICATION_DATA, "tamper-me")?
+        bad_rec[6usize] = bad_rec[6usize] ^ 0xFFu8
+        var bad_pipe = MemPipe.new()
+        write_all_tls(inout bad_pipe, Vec.as_slice(bad_rec))?
+        var bad_srv = TlsStream.[MemPipe].from_session(move bad_pipe, move s_sess_b)
+        var tb = Buf16.{ ..zeroed }
+        var tm = Slice.as_mut(inout tb.bytes)
+        var saw_bad_io = false
+        stream.read_exact(inout bad_srv, inout tm) catch |e| {
+            saw_bad_io = stream.IoError.eq(in e, in stream.IoError.InvalidData)
+        }
+        assert(saw_bad_io and TlsStream.[MemPipe].is_failed(in bad_srv))
+        let _ = TlsStream.[MemPipe].into_inner(move bad_srv)
+        TlsSession.zeroize(inout c_sess_b)
         ServerConfig.zeroize_key(inout s_cfg)
         csprng.Csprng.zeroize(inout c_rng)
         csprng.Csprng.zeroize(inout s_rng)
