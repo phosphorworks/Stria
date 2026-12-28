@@ -1,0 +1,123 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+module std/archive
+
+// Portable facade re-exporting tar and zip archive types and path validation helpers.
+
+import std/archive/tar as tar
+import std/archive/zip as zip
+import std/io/stream as stream
+import std/mem as mem
+
+pub const DEFAULT_MAX_ENTRY_BYTES: u64 = tar.DEFAULT_MAX_ENTRY_BYTES
+
+pub type TarEntryKind = tar.TarEntryKind
+pub type TarHeader = tar.TarHeader
+pub type TarError = tar.TarError
+pub type TarWriter[W] = tar.TarWriter[W]
+pub type TarReader[R] = tar.TarReader[R]
+
+pub type CompressionMethod = zip.CompressionMethod
+pub type ZipEntryInfo = zip.ZipEntryInfo
+pub type ZipError = zip.ZipError
+pub type ZipWriter[W] = zip.ZipWriter[W]
+pub type ZipReader = zip.ZipReader
+
+// Returns true when path is a safe relative archive path free of traversal, drives, controls, and backslashes.
+pub fn is_safe_archive_path(path: Str) -> bool {
+    tar.is_safe_archive_path(path)
+}
+
+// Finishes a Cursor-backed ZipWriter and returns the archive bytes as a Vec[u8].
+pub fn finish_zip_to_vec(move writer: ZipWriter[stream.Cursor]) -> Vec[u8] needs Alloc fails ZipError {
+    zip.finish_to_vec(move writer)?
+}
+
+test "std archive facade re-exports all tar zip types constants and helpers" {
+    var ta = mem.TestingAllocator.with_capacity(2097152usize, 4096usize)
+    with Alloc = ta {
+        assert(DEFAULT_MAX_ENTRY_BYTES == 67108864u64)
+        assert(is_safe_archive_path("ok/file.txt"))
+        assert(!is_safe_archive_path("../bad.txt"))
+
+        // Exercise TarWriter, TarReader, TarHeader, TarEntryKind, and TarError aliases.
+        var tw: TarWriter[stream.Cursor] = tar.TarWriter.[stream.Cursor].new(stream.Cursor.new())
+        let hdr: TarHeader = tar.TarHeader.new_file("a.txt", 3u64)
+        let k: TarEntryKind = hdr.kind
+        assert(tar.TarEntryKind.eq(in k, in tar.TarEntryKind.RegularFile))
+        let _ = (tar.TarWriter.[stream.Cursor].append_entry(inout tw, in hdr, "abc") catch |_| assert(false))
+        let tc = tar.TarWriter.[stream.Cursor].finish(move tw) catch |_| {
+            assert(false)
+            stream.Cursor.new()
+        }
+        var tr: TarReader[stream.Cursor] = tar.TarReader.[stream.Cursor].new(
+            stream.Cursor.from_bytes(stream.Cursor.as_slice(in tc)),
+        )
+        match tar.TarReader.[stream.Cursor].next_entry(inout tr) catch |_| {
+            assert(false)
+            Option.[TarHeader].None
+        } {
+            .Some(h) => assert(String.as_str(h.path) == "a.txt"),
+            .None => assert(false),
+        }
+        var bad_tr: TarReader[stream.Cursor] = tar.TarReader.[stream.Cursor].new(stream.Cursor.from_str("short"))
+        var saw_tar_err = false
+        let _ = tar.TarReader.[stream.Cursor].next_entry(inout bad_tr) catch |e| {
+            let ev: TarError = e
+            saw_tar_err = tar.TarError.eq(in ev, in tar.TarError.UnexpectedEof)
+            Option.[TarHeader].None
+        }
+        assert(saw_tar_err)
+
+        // Exercise ZipWriter, ZipReader, ZipEntryInfo, CompressionMethod, and ZipError aliases.
+        let method: CompressionMethod = zip.CompressionMethod.Deflated
+        var zw: ZipWriter[stream.Cursor] = zip.ZipWriter.[stream.Cursor].new(stream.Cursor.new())
+        let _ = (zip.ZipWriter.[stream.Cursor].add_file(inout zw, "b.txt", "xyz", method) catch |_| assert(false))
+        let zbytes = finish_zip_to_vec(move zw) catch |_| {
+            assert(false)
+            Vec.[u8].new()
+        }
+        let zr: ZipReader = zip.ZipReader.from_vec(move zbytes) catch |_| {
+            assert(false)
+            zip.ZipReader.empty()
+        }
+        assert(zip.ZipReader.len(in zr) == 1usize)
+        let info: ZipEntryInfo = zip.ZipReader.entry_at(in zr, 0usize) catch |_| {
+            assert(false)
+            zip.ZipEntryInfo.{
+                name: String.new(),
+                method: zip.CompressionMethod.Stored,
+                crc32: 0u32,
+                compressed_size: 0u64,
+                uncompressed_size: 0u64,
+                dos_time: 0u16,
+                dos_date: 0u16,
+                external_attrs: 0u32,
+                local_header_offset: 0u64,
+                comment: String.new(),
+            }
+        }
+        assert(String.as_str(info.name) == "b.txt")
+        let got = zip.ZipReader.read_entry_by_name(in zr, "b.txt") catch |_| {
+            assert(false)
+            Vec.[u8].new()
+        }
+        assert(Vec.as_slice(got) == "xyz")
+        var saw_zip_err = false
+        let _ = zip.ZipReader.read_entry_by_name(in zr, "missing.txt") catch |e| {
+            let ev: ZipError = e
+            saw_zip_err = zip.ZipError.eq(in ev, in zip.ZipError.EntryNotFound)
+            Vec.[u8].new()
+        }
+        assert(saw_zip_err)
+    }
+    let st = mem.TestingAllocator.stats(in ta)
+    assert(st.alloc_count > 0usize)
+    assert(st.free_count == st.alloc_count)
+    assert(st.live_allocs == 0usize)
+    assert(st.live_bytes == 0usize)
+    assert(mem.TestingAllocator.double_free_count(in ta) == 0usize)
+    assert(mem.TestingAllocator.invalid_free_count(in ta) == 0usize)
+    let _ = (mem.TestingAllocator.check_leaks(in ta) catch |_| assert(false))
+}

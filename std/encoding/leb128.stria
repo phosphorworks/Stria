@@ -1,0 +1,659 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+module std/encoding/leb128
+
+// Portable ULEB128 and SLEB128 variable-length integer codecs for byte slices and streams.
+
+import std/io/stream as stream
+import std/mem as mem
+import std/traits as traits
+
+const MAX_LEB128_BYTES: usize = 10usize
+
+// Error returned when decoding an LEB128 integer fails.
+@flat
+pub enum Leb128Error {
+    UnexpectedEof,
+    Overflow,
+}
+
+impl traits.Eq for Leb128Error {
+    fn eq(in a: Self, in b: Self) -> bool {
+        match a {
+            .UnexpectedEof => match b { .UnexpectedEof => true, _ => false },
+            .Overflow => match b { .Overflow => true, _ => false },
+        }
+    }
+}
+
+impl traits.Display for Leb128Error {
+    fn fmt_display(in self: Self, inout out: String) needs Alloc {
+        match self {
+            .UnexpectedEof => String.push_str(inout out, "unexpected end of LEB128 input"),
+            .Overflow => String.push_str(inout out, "LEB128 integer overflow"),
+        }
+    }
+}
+
+impl traits.Debug for Leb128Error {
+    fn fmt_debug(in self: Self, inout out: String) needs Alloc {
+        match self {
+            .UnexpectedEof => String.push_str(inout out, "Leb128Error.UnexpectedEof"),
+            .Overflow => String.push_str(inout out, "Leb128Error.Overflow"),
+        }
+    }
+}
+
+@flat
+struct LebScratch {
+    bytes: [u8; 10],
+}
+
+@flat
+struct OneByte {
+    bytes: [u8; 1],
+}
+
+fn read_stream_byte[R: stream.Read](inout reader: R) -> u8 fails stream.IoError {
+    var one = OneByte.{ ..zeroed }
+    var dst = Slice.as_mut(inout one.bytes)
+    stream.read_exact(inout reader, inout dst)?
+    one.bytes[0usize]
+}
+
+fn encode_u64_buf(val: u64, inout buf: LebScratch) -> usize {
+    var v = val
+    var n: usize = 0usize
+    loop {
+        var b = u8.trunc(v & 0x7Fu64)
+        v = v >> 7u64
+        if v != 0u64 {
+            b = b | 0x80u8
+        }
+        buf.bytes[n] = b
+        n = n + 1usize
+        if v == 0u64 {
+            break
+        }
+    }
+    n
+}
+
+fn encode_i64_buf(val: i64, inout buf: LebScratch) -> usize {
+    var v = val
+    var n: usize = 0usize
+    loop {
+        let b = u8.trunc(bitcast.[u64](v) & 0x7Fu64)
+        v = v >> 7i64
+        let sign_bit = (b & 0x40u8) != 0u8
+        let done = ((v == 0i64) and (!sign_bit)) or ((v == -1i64) and sign_bit)
+        if done {
+            buf.bytes[n] = b
+            n = n + 1usize
+            break
+        }
+        buf.bytes[n] = b | 0x80u8
+        n = n + 1usize
+    }
+    n
+}
+
+// Returns the encoded ULEB128 byte length of val.
+pub fn encoded_len_u64(val: u64) -> usize {
+    var v = val
+    var n: usize = 1usize
+    loop {
+        v = v >> 7u64
+        if v == 0u64 {
+            return n
+        }
+        n = n + 1usize
+    }
+}
+
+// Returns the encoded SLEB128 byte length of val.
+pub fn encoded_len_i64(val: i64) -> usize {
+    var v = val
+    var n: usize = 0usize
+    loop {
+        let b = u8.trunc(bitcast.[u64](v) & 0x7Fu64)
+        v = v >> 7i64
+        n = n + 1usize
+        let sign_bit = (b & 0x40u8) != 0u8
+        if ((v == 0i64) and (!sign_bit)) or ((v == -1i64) and sign_bit) {
+            return n
+        }
+    }
+}
+
+// Returns the encoded ULEB128 byte length of a 32-bit unsigned integer.
+pub fn encoded_len_u32(val: u32) -> usize {
+    encoded_len_u64(u64.from(val))
+}
+
+// Returns the encoded SLEB128 byte length of a 32-bit signed integer.
+pub fn encoded_len_i32(val: i32) -> usize {
+    encoded_len_i64(i64.from(val))
+}
+
+// Appends the ULEB128 encoding of val to out.
+pub fn encode_u64(val: u64, inout out: Vec[u8]) needs Alloc {
+    var v = val
+    loop {
+        var b = u8.trunc(v & 0x7Fu64)
+        v = v >> 7u64
+        if v != 0u64 {
+            b = b | 0x80u8
+        }
+        Vec.push(inout out, b)
+        if v == 0u64 {
+            break
+        }
+    }
+}
+
+// Appends the SLEB128 encoding of val to out.
+pub fn encode_i64(val: i64, inout out: Vec[u8]) needs Alloc {
+    var v = val
+    loop {
+        let b = u8.trunc(bitcast.[u64](v) & 0x7Fu64)
+        v = v >> 7i64
+        let sign_bit = (b & 0x40u8) != 0u8
+        if ((v == 0i64) and (!sign_bit)) or ((v == -1i64) and sign_bit) {
+            Vec.push(inout out, b)
+            break
+        }
+        Vec.push(inout out, b | 0x80u8)
+    }
+}
+
+// Appends the ULEB128 encoding of a 32-bit unsigned integer to out.
+pub fn encode_u32(val: u32, inout out: Vec[u8]) needs Alloc {
+    encode_u64(u64.from(val), inout out)
+}
+
+// Appends the SLEB128 encoding of a 32-bit signed integer to out.
+pub fn encode_i32(val: i32, inout out: Vec[u8]) needs Alloc {
+    encode_i64(i64.from(val), inout out)
+}
+
+// Decodes a ULEB128 u64 from the start of data, returning the value and bytes consumed.
+pub fn decode_u64(data: view [u8]) -> (u64, usize) fails Leb128Error {
+    let n = Slice.len(data)
+    var res: u64 = 0u64
+    var shift: u32 = 0u32
+    var i: usize = 0usize
+    loop {
+        if i >= n {
+            fail Leb128Error.UnexpectedEof
+        }
+        let b = data[i]
+        i = i + 1usize
+        if shift == 63u32 {
+            if b > 1u8 {
+                fail Leb128Error.Overflow
+            }
+            res = res | (u64.from(b) << 63u64)
+            return (res, i)
+        }
+        res = res | (u64.from(b & 0x7Fu8) << u64.from(shift))
+        if (b & 0x80u8) == 0u8 {
+            return (res, i)
+        }
+        shift = shift + 7u32
+    }
+}
+
+// Decodes an SLEB128 i64 from the start of data, returning the value and bytes consumed.
+pub fn decode_i64(data: view [u8]) -> (i64, usize) fails Leb128Error {
+    let n = Slice.len(data)
+    var res: u64 = 0u64
+    var shift: u32 = 0u32
+    var i: usize = 0usize
+    loop {
+        if i >= n {
+            fail Leb128Error.UnexpectedEof
+        }
+        let b = data[i]
+        i = i + 1usize
+        if shift == 63u32 {
+            if (b != 0x00u8) and (b != 0x7Fu8) {
+                fail Leb128Error.Overflow
+            }
+            res = res | (u64.from(b & 1u8) << 63u64)
+            return (bitcast.[i64](res), i)
+        }
+        res = res | (u64.from(b & 0x7Fu8) << u64.from(shift))
+        shift = shift + 7u32
+        if (b & 0x80u8) == 0u8 {
+            if (b & 0x40u8) != 0u8 {
+                res = res | ((~0u64) << u64.from(shift))
+            }
+            return (bitcast.[i64](res), i)
+        }
+    }
+}
+
+// Decodes a ULEB128 u32 (at most 5 bytes) from the start of data, returning the value and bytes consumed.
+pub fn decode_u32(data: view [u8]) -> (u32, usize) fails Leb128Error {
+    let n = Slice.len(data)
+    var res: u32 = 0u32
+    var shift: u32 = 0u32
+    var i: usize = 0usize
+    loop {
+        if i >= n {
+            fail Leb128Error.UnexpectedEof
+        }
+        let b = data[i]
+        i = i + 1usize
+        if shift == 28u32 {
+            if b > 0x0Fu8 {
+                fail Leb128Error.Overflow
+            }
+            res = res | (u32.from(b) << 28u32)
+            return (res, i)
+        }
+        res = res | (u32.from(b & 0x7Fu8) << shift)
+        if (b & 0x80u8) == 0u8 {
+            return (res, i)
+        }
+        shift = shift + 7u32
+    }
+}
+
+// Decodes an SLEB128 i32 (at most 5 bytes) from the start of data, returning the value and bytes consumed.
+pub fn decode_i32(data: view [u8]) -> (i32, usize) fails Leb128Error {
+    let n = Slice.len(data)
+    var res: u32 = 0u32
+    var shift: u32 = 0u32
+    var i: usize = 0usize
+    loop {
+        if i >= n {
+            fail Leb128Error.UnexpectedEof
+        }
+        let b = data[i]
+        i = i + 1usize
+        if shift == 28u32 {
+            let valid_pos = b <= 0x07u8
+            let valid_neg = (b >= 0x78u8) and (b <= 0x7Fu8)
+            if (!valid_pos) and (!valid_neg) {
+                fail Leb128Error.Overflow
+            }
+            res = res | (u32.from(b & 0x0Fu8) << 28u32)
+            return (bitcast.[i32](res), i)
+        }
+        res = res | (u32.from(b & 0x7Fu8) << shift)
+        shift = shift + 7u32
+        if (b & 0x80u8) == 0u8 {
+            if (b & 0x40u8) != 0u8 {
+                res = res | ((~0u32) << shift)
+            }
+            return (bitcast.[i32](res), i)
+        }
+    }
+}
+
+// Reads a ULEB128 u64 from reader, failing InvalidData on overflow or UnexpectedEof on truncation.
+pub fn read_u64[R: stream.Read](inout reader: R) -> u64 fails stream.IoError {
+    var res: u64 = 0u64
+    var shift: u32 = 0u32
+    loop {
+        let b = read_stream_byte(inout reader)?
+        if shift == 63u32 {
+            if b > 1u8 {
+                fail stream.IoError.InvalidData
+            }
+            return res | (u64.from(b) << 63u64)
+        }
+        res = res | (u64.from(b & 0x7Fu8) << u64.from(shift))
+        if (b & 0x80u8) == 0u8 {
+            return res
+        }
+        shift = shift + 7u32
+    }
+}
+
+// Reads an SLEB128 i64 from reader, failing InvalidData on overflow or UnexpectedEof on truncation.
+pub fn read_i64[R: stream.Read](inout reader: R) -> i64 fails stream.IoError {
+    var res: u64 = 0u64
+    var shift: u32 = 0u32
+    loop {
+        let b = read_stream_byte(inout reader)?
+        if shift == 63u32 {
+            if (b != 0x00u8) and (b != 0x7Fu8) {
+                fail stream.IoError.InvalidData
+            }
+            res = res | (u64.from(b & 1u8) << 63u64)
+            return bitcast.[i64](res)
+        }
+        res = res | (u64.from(b & 0x7Fu8) << u64.from(shift))
+        shift = shift + 7u32
+        if (b & 0x80u8) == 0u8 {
+            if (b & 0x40u8) != 0u8 {
+                res = res | ((~0u64) << u64.from(shift))
+            }
+            return bitcast.[i64](res)
+        }
+    }
+}
+
+// Reads a ULEB128 u32 from reader, failing InvalidData on overflow or UnexpectedEof on truncation.
+pub fn read_u32[R: stream.Read](inout reader: R) -> u32 fails stream.IoError {
+    var res: u32 = 0u32
+    var shift: u32 = 0u32
+    loop {
+        let b = read_stream_byte(inout reader)?
+        if shift == 28u32 {
+            if b > 0x0Fu8 {
+                fail stream.IoError.InvalidData
+            }
+            return res | (u32.from(b) << 28u32)
+        }
+        res = res | (u32.from(b & 0x7Fu8) << shift)
+        if (b & 0x80u8) == 0u8 {
+            return res
+        }
+        shift = shift + 7u32
+    }
+}
+
+// Reads an SLEB128 i32 from reader, failing InvalidData on overflow or UnexpectedEof on truncation.
+pub fn read_i32[R: stream.Read](inout reader: R) -> i32 fails stream.IoError {
+    var res: u32 = 0u32
+    var shift: u32 = 0u32
+    loop {
+        let b = read_stream_byte(inout reader)?
+        if shift == 28u32 {
+            let valid_pos = b <= 0x07u8
+            let valid_neg = (b >= 0x78u8) and (b <= 0x7Fu8)
+            if (!valid_pos) and (!valid_neg) {
+                fail stream.IoError.InvalidData
+            }
+            res = res | (u32.from(b & 0x0Fu8) << 28u32)
+            return bitcast.[i32](res)
+        }
+        res = res | (u32.from(b & 0x7Fu8) << shift)
+        shift = shift + 7u32
+        if (b & 0x80u8) == 0u8 {
+            if (b & 0x40u8) != 0u8 {
+                res = res | ((~0u32) << shift)
+            }
+            return bitcast.[i32](res)
+        }
+    }
+}
+
+// Writes val as ULEB128 into writer and returns the number of bytes written.
+pub fn write_u64[W: stream.Write](inout writer: W, val: u64) -> usize needs Alloc fails stream.IoError {
+    var scratch = LebScratch.{ ..zeroed }
+    let n = encode_u64_buf(val, inout scratch)
+    stream.write_all(inout writer, Slice.sub(Slice.as_view(scratch.bytes), 0usize, n))?
+    n
+}
+
+// Writes val as SLEB128 into writer and returns the number of bytes written.
+pub fn write_i64[W: stream.Write](inout writer: W, val: i64) -> usize needs Alloc fails stream.IoError {
+    var scratch = LebScratch.{ ..zeroed }
+    let n = encode_i64_buf(val, inout scratch)
+    stream.write_all(inout writer, Slice.sub(Slice.as_view(scratch.bytes), 0usize, n))?
+    n
+}
+
+// Writes a 32-bit unsigned integer as ULEB128 into writer and returns the number of bytes written.
+pub fn write_u32[W: stream.Write](inout writer: W, val: u32) -> usize needs Alloc fails stream.IoError {
+    write_u64(inout writer, u64.from(val))?
+}
+
+// Writes a 32-bit signed integer as SLEB128 into writer and returns the number of bytes written.
+pub fn write_i32[W: stream.Write](inout writer: W, val: i32) -> usize needs Alloc fails stream.IoError {
+    write_i64(inout writer, i64.from(val))?
+}
+
+// ---- Inline Tests ----
+
+test "uleb128 and sleb128 slice round-trips and known vectors" {
+    // Known DWARF and WebAssembly test vectors.
+    var v624485 = Vec.[u8].new()
+    encode_u64(624485u64, inout v624485)
+    assert(Vec.len(v624485) == 3usize)
+    assert((v624485[0usize] == 0xE5u8) and (v624485[1usize] == 0x8Eu8) and (v624485[2usize] == 0x26u8))
+    let (dec_u, used_u) = decode_u64(Vec.as_slice(v624485)) catch |_| {
+        assert(false)
+        (0u64, 0usize)
+    }
+    assert((dec_u == 624485u64) and (used_u == 3usize))
+
+    var vneg = Vec.[u8].new()
+    encode_i64(-123456i64, inout vneg)
+    assert(Vec.len(vneg) == 3usize)
+    assert((vneg[0usize] == 0xC0u8) and (vneg[1usize] == 0xBBu8) and (vneg[2usize] == 0x78u8))
+    let (dec_i, used_i) = decode_i64(Vec.as_slice(vneg)) catch |_| {
+        assert(false)
+        (0i64, 0usize)
+    }
+    assert((dec_i == -123456i64) and (used_i == 3usize))
+
+    // Boundary values for u64.
+    let u64_vals: [u64; 10] = [
+        0u64,
+        1u64,
+        127u64,
+        128u64,
+        16383u64,
+        16384u64,
+        4294967295u64,
+        4294967296u64,
+        9223372036854775807u64,
+        18446744073709551615u64,
+    ]
+    for idx in 0usize..10usize {
+        let val = u64_vals[idx]
+        var buf = Vec.[u8].new()
+        encode_u64(val, inout buf)
+        assert(Vec.len(buf) == encoded_len_u64(val))
+        assert(Vec.len(buf) <= MAX_LEB128_BYTES)
+        let (got, used) = decode_u64(Vec.as_slice(buf)) catch |_| {
+            assert(false)
+            (0u64, 0usize)
+        }
+        assert((got == val) and (used == Vec.len(buf)))
+    }
+
+    // Boundary values for i64 including min and max.
+    let i64_min = bitcast.[i64](0x8000000000000000u64)
+    let i64_vals: [i64; 12] = [
+        0i64,
+        1i64,
+        -1i64,
+        63i64,
+        64i64,
+        -64i64,
+        -65i64,
+        8191i64,
+        -8192i64,
+        -2147483648i64,
+        9223372036854775807i64,
+        i64_min,
+    ]
+    for idx in 0usize..12usize {
+        let val = i64_vals[idx]
+        var buf = Vec.[u8].new()
+        encode_i64(val, inout buf)
+        assert(Vec.len(buf) == encoded_len_i64(val))
+        assert(Vec.len(buf) <= MAX_LEB128_BYTES)
+        let (got, used) = decode_i64(Vec.as_slice(buf)) catch |_| {
+            assert(false)
+            (0i64, 0usize)
+        }
+        assert((got == val) and (used == Vec.len(buf)))
+    }
+
+    // Checked u32 and i32 boundaries.
+    let u32_vals: [u32; 5] = [0u32, 127u32, 128u32, 16384u32, 4294967295u32]
+    for idx in 0usize..5usize {
+        let val = u32_vals[idx]
+        var buf = Vec.[u8].new()
+        encode_u32(val, inout buf)
+        assert(Vec.len(buf) == encoded_len_u32(val))
+        let (got, used) = decode_u32(Vec.as_slice(buf)) catch |_| {
+            assert(false)
+            (0u32, 0usize)
+        }
+        assert((got == val) and (used == Vec.len(buf)))
+    }
+
+    let i32_min = bitcast.[i32](0x80000000u32)
+    let i32_vals: [i32; 7] = [0, 1, -1, 63, -64, 2147483647, i32_min]
+    for idx in 0usize..7usize {
+        let val = i32_vals[idx]
+        var buf = Vec.[u8].new()
+        encode_i32(val, inout buf)
+        assert(Vec.len(buf) == encoded_len_i32(val))
+        let (got, used) = decode_i32(Vec.as_slice(buf)) catch |_| {
+            assert(false)
+            (0, 0usize)
+        }
+        assert((got == val) and (used == Vec.len(buf)))
+    }
+}
+
+test "leb128 strict overflow and truncation checks" {
+    // Empty and truncated inputs fail UnexpectedEof.
+    var saw_u64_eof = false
+    let _ = decode_u64("") catch |e| {
+        saw_u64_eof = Leb128Error.eq(in e, in Leb128Error.UnexpectedEof)
+        (0u64, 0usize)
+    }
+    assert(saw_u64_eof)
+
+    let trunc_bytes: [u8; 2] = [0x80u8, 0x81u8]
+    var saw_i64_eof = false
+    let _ = decode_i64(Slice.as_view(trunc_bytes)) catch |e| {
+        saw_i64_eof = Leb128Error.eq(in e, in Leb128Error.UnexpectedEof)
+        (0i64, 0usize)
+    }
+    assert(saw_i64_eof)
+
+    // ULEB128 u64 10th byte with unused upper bits (0x02) or continuation bit (0x80) fails Overflow.
+    let bad_u64_1: [u8; 10] = [0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x02u8]
+    var saw_u64_ov1 = false
+    let _ = decode_u64(Slice.as_view(bad_u64_1)) catch |e| {
+        saw_u64_ov1 = Leb128Error.eq(in e, in Leb128Error.Overflow)
+        (0u64, 0usize)
+    }
+    assert(saw_u64_ov1)
+
+    let bad_u64_2: [u8; 11] = [0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x00u8]
+    var saw_u64_ov2 = false
+    let _ = decode_u64(Slice.as_view(bad_u64_2)) catch |e| {
+        saw_u64_ov2 = Leb128Error.eq(in e, in Leb128Error.Overflow)
+        (0u64, 0usize)
+    }
+    assert(saw_u64_ov2)
+
+    // SLEB128 i64 10th byte must be 0x00 (positive) or 0x7F (negative).
+    let bad_i64_pos: [u8; 10] = [0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x01u8]
+    var saw_i64_ov1 = false
+    let _ = decode_i64(Slice.as_view(bad_i64_pos)) catch |e| {
+        saw_i64_ov1 = Leb128Error.eq(in e, in Leb128Error.Overflow)
+        (0i64, 0usize)
+    }
+    assert(saw_i64_ov1)
+
+    let bad_i64_neg: [u8; 10] = [0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x7Eu8]
+    var saw_i64_ov2 = false
+    let _ = decode_i64(Slice.as_view(bad_i64_neg)) catch |e| {
+        saw_i64_ov2 = Leb128Error.eq(in e, in Leb128Error.Overflow)
+        (0i64, 0usize)
+    }
+    assert(saw_i64_ov2)
+
+    // ULEB128 u32 5th byte > 0x0F fails Overflow (rejects 2^32 and 6-byte overlong forms).
+    let bad_u32: [u8; 5] = [0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x10u8]
+    var saw_u32_ov = false
+    let _ = decode_u32(Slice.as_view(bad_u32)) catch |e| {
+        saw_u32_ov = Leb128Error.eq(in e, in Leb128Error.Overflow)
+        (0u32, 0usize)
+    }
+    assert(saw_u32_ov)
+
+    // SLEB128 i32 5th byte in 0x08..=0x77 fails Overflow.
+    let bad_i32_pos: [u8; 5] = [0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x08u8]
+    var saw_i32_ov1 = false
+    let _ = decode_i32(Slice.as_view(bad_i32_pos)) catch |e| {
+        saw_i32_ov1 = Leb128Error.eq(in e, in Leb128Error.Overflow)
+        (0, 0usize)
+    }
+    assert(saw_i32_ov1)
+
+    let bad_i32_neg: [u8; 5] = [0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0x77u8]
+    var saw_i32_ov2 = false
+    let _ = decode_i32(Slice.as_view(bad_i32_neg)) catch |e| {
+        saw_i32_ov2 = Leb128Error.eq(in e, in Leb128Error.Overflow)
+        (0, 0usize)
+    }
+    assert(saw_i32_ov2)
+
+    // Valid padded 5-byte SLEB128 for -1i32 succeeds.
+    let padded_neg1: [u8; 5] = [0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0x7Fu8]
+    let (p_val, p_used) = decode_i32(Slice.as_view(padded_neg1)) catch |_| {
+        assert(false)
+        (0, 0usize)
+    }
+    assert((p_val == -1) and (p_used == 5usize))
+}
+
+test "leb128 stream read write and leak check under TestingAllocator" {
+    var ta = mem.TestingAllocator.new()
+    with Alloc = ta {
+        var cur = stream.Cursor.new()
+        let i64_min = bitcast.[i64](0x8000000000000000u64)
+        let n1 = write_u64(inout cur, 18446744073709551615u64) catch |_| 0usize
+        let n2 = write_i64(inout cur, i64_min) catch |_| 0usize
+        let n3 = write_u32(inout cur, 624485u32) catch |_| 0usize
+        let n4 = write_i32(inout cur, -123456) catch |_| 0usize
+        assert((n1 == 10usize) and (n2 == 10usize) and (n3 == 3usize) and (n4 == 3usize))
+
+        let _ = (stream.rewind(inout cur) catch |_| assert(false))
+        let r1 = read_u64(inout cur) catch |_| 0u64
+        let r2 = read_i64(inout cur) catch |_| 0i64
+        let r3 = read_u32(inout cur) catch |_| 0u32
+        let r4 = read_i32(inout cur) catch |_| 0
+        assert(r1 == 18446744073709551615u64)
+        assert(r2 == i64_min)
+        assert(r3 == 624485u32)
+        assert(r4 == -123456)
+
+        // Next read hits EOF cleanly.
+        var saw_stream_eof = false
+        let _ = read_u64(inout cur) catch |e| {
+            saw_stream_eof = stream.IoError.eq(in e, in stream.IoError.UnexpectedEof)
+            0u64
+        }
+        assert(saw_stream_eof)
+
+        // Overflow on stream fails InvalidData.
+        let bad: [u8; 10] = [0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x05u8]
+        var bad_cur = stream.Cursor.from_bytes(Slice.as_view(bad))
+        var saw_stream_ov = false
+        let _ = read_u64(inout bad_cur) catch |e| {
+            saw_stream_ov = stream.IoError.eq(in e, in stream.IoError.InvalidData)
+            0u64
+        }
+        assert(saw_stream_ov)
+
+        let d1 = traits.to_display_string(Leb128Error.Overflow)
+        assert(String.as_str(d1) == "LEB128 integer overflow")
+        let d2 = traits.to_debug_string(Leb128Error.UnexpectedEof)
+        assert(String.as_str(d2) == "Leb128Error.UnexpectedEof")
+    }
+    let st = mem.TestingAllocator.stats(in ta)
+    assert(st.alloc_count > 0usize)
+    assert(st.free_count == st.alloc_count)
+    assert(st.live_allocs == 0usize)
+    assert(st.live_bytes == 0usize)
+    assert(mem.TestingAllocator.double_free_count(in ta) == 0usize)
+    assert(mem.TestingAllocator.invalid_free_count(in ta) == 0usize)
+    let _ = (mem.TestingAllocator.check_leaks(in ta) catch |_| assert(false))
+}

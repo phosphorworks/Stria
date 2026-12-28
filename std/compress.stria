@@ -1,0 +1,204 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+module std/compress
+
+// Portable facade re-exporting streaming and one-shot DEFLATE, gzip, and Zstandard codecs.
+
+import std/compress/deflate as deflate
+import std/compress/gzip as gzip
+import std/compress/zstd as zstd
+import std/io/stream as stream
+import std/mem as mem
+
+pub const DEFAULT_MAX_OUTPUT: usize = deflate.DEFAULT_MAX_OUTPUT
+
+pub type DeflateError = deflate.DeflateError
+pub type DeflateReader[R] = deflate.DeflateReader[R]
+pub type DeflateWriter[W] = deflate.DeflateWriter[W]
+
+pub type GzipError = gzip.GzipError
+pub type GzipReader[R] = gzip.GzipReader[R]
+pub type GzipWriter[W] = gzip.GzipWriter[W]
+
+pub type ZstdError = zstd.ZstdError
+pub type ZstdReader[R] = zstd.ZstdReader[R]
+pub type ZstdWriter[W] = zstd.ZstdWriter[W]
+
+// Compresses bytes into a raw RFC 1951 DEFLATE stream.
+pub fn deflate_compress(data: view [u8]) -> Vec[u8] needs Alloc {
+    deflate.deflate(data)
+}
+
+// Inflates a complete raw RFC 1951 DEFLATE stream with the default 64 MiB output limit.
+pub fn deflate_decompress(data: view [u8]) -> Vec[u8] needs Alloc fails DeflateError {
+    deflate.inflate(data)?
+}
+
+// Compresses bytes into an RFC 1950 zlib stream.
+pub fn zlib_compress(data: view [u8]) -> Vec[u8] needs Alloc {
+    deflate.zlib_compress(data)
+}
+
+// Decompresses an RFC 1950 zlib stream with the default 64 MiB output limit.
+pub fn zlib_decompress(data: view [u8]) -> Vec[u8] needs Alloc fails DeflateError {
+    deflate.zlib_decompress(data)?
+}
+
+// Compresses bytes into a single RFC 1952 gzip member.
+pub fn gzip_compress(data: view [u8]) -> Vec[u8] needs Alloc {
+    gzip.compress(data)
+}
+
+// Decompresses one or more concatenated RFC 1952 gzip members with the default 64 MiB limit.
+pub fn gzip_decompress(data: view [u8]) -> Vec[u8] needs Alloc fails GzipError {
+    gzip.decompress(data)?
+}
+
+// Compresses bytes into an RFC 8878 Zstandard frame without a content checksum.
+pub fn zstd_compress(data: view [u8]) -> Vec[u8] needs Alloc {
+    zstd.compress(data)
+}
+
+// Compresses bytes into an RFC 8878 Zstandard frame with a 32-bit xxHash64 content checksum.
+pub fn zstd_compress_with_checksum(data: view [u8]) -> Vec[u8] needs Alloc {
+    zstd.compress_with_checksum(data)
+}
+
+// Decompresses one or more RFC 8878 Zstandard frames with the default 64 MiB limit.
+pub fn zstd_decompress(data: view [u8]) -> Vec[u8] needs Alloc fails ZstdError {
+    zstd.decompress(data)?
+}
+
+test "std compress facade re-exports all types constants and one-shot wrappers" {
+    var ta = mem.TestingAllocator.with_capacity(4194304usize, 4096usize)
+    with Alloc = ta {
+        assert(DEFAULT_MAX_OUTPUT == 67108864usize)
+
+        // One-shot wrappers + error type aliases.
+        let d_raw = deflate_compress("facade deflate one-shot")
+        let d_out = deflate_decompress(Vec.as_slice(d_raw)) catch |_| {
+            assert(false)
+            Vec.[u8].new()
+        }
+        assert(Vec.as_slice(d_out) == "facade deflate one-shot")
+
+        var saw_def_err = false
+        let _ = deflate_decompress("") catch |e| {
+            let ev: DeflateError = e
+            match ev {
+                .UnexpectedEof => { saw_def_err = true }
+                _ => assert(false),
+            }
+            Vec.[u8].new()
+        }
+        assert(saw_def_err)
+
+        let zl_raw = zlib_compress("facade zlib one-shot")
+        let zl_out = zlib_decompress(Vec.as_slice(zl_raw)) catch |_| {
+            assert(false)
+            Vec.[u8].new()
+        }
+        assert(Vec.as_slice(zl_out) == "facade zlib one-shot")
+
+        let gz_raw = gzip_compress("facade gzip one-shot")
+        let gz_out = gzip_decompress(Vec.as_slice(gz_raw)) catch |_| {
+            assert(false)
+            Vec.[u8].new()
+        }
+        assert(Vec.as_slice(gz_out) == "facade gzip one-shot")
+
+        var saw_gz_err = false
+        let _ = gzip_decompress("") catch |e| {
+            let ev: GzipError = e
+            match ev {
+                .UnexpectedEof => { saw_gz_err = true }
+                _ => assert(false),
+            }
+            Vec.[u8].new()
+        }
+        assert(saw_gz_err)
+
+        let zs_raw = zstd_compress("facade zstd plain")
+        let zs_out = zstd_decompress(Vec.as_slice(zs_raw)) catch |_| {
+            assert(false)
+            Vec.[u8].new()
+        }
+        assert(Vec.as_slice(zs_out) == "facade zstd plain")
+
+        let zsc_raw = zstd_compress_with_checksum("facade zstd chk")
+        let zsc_out = zstd_decompress(Vec.as_slice(zsc_raw)) catch |_| {
+            assert(false)
+            Vec.[u8].new()
+        }
+        assert(Vec.as_slice(zsc_out) == "facade zstd chk")
+
+        var saw_zs_err = false
+        let _ = zstd_decompress("") catch |e| {
+            let ev: ZstdError = e
+            match ev {
+                .UnexpectedEof => { saw_zs_err = true }
+                _ => assert(false),
+            }
+            Vec.[u8].new()
+        }
+        assert(saw_zs_err)
+
+        // Streaming reader and writer generic type aliases.
+        var dw: DeflateWriter[stream.Cursor] = deflate.DeflateWriter.[stream.Cursor].new(stream.Cursor.new())
+        let _ = (stream.write_str(inout dw, "facade deflate stream") catch |_| assert(false))
+        let df_cur = deflate.DeflateWriter.[stream.Cursor].finish(move dw) catch |_| {
+            assert(false)
+            stream.Cursor.new()
+        }
+        var dr: DeflateReader[stream.Cursor] = deflate.DeflateReader.[stream.Cursor].new(
+            stream.Cursor.from_bytes(stream.Cursor.as_slice(in df_cur)),
+        )
+        var df_s = String.new()
+        let _ = (stream.read_to_string(inout dr, inout df_s) catch |_| {
+            assert(false)
+            0usize
+        })
+        assert(String.as_str(df_s) == "facade deflate stream")
+
+        var gw: GzipWriter[stream.Cursor] = gzip.GzipWriter.[stream.Cursor].new(stream.Cursor.new())
+        let _ = (stream.write_str(inout gw, "facade gzip test") catch |_| assert(false))
+        let gz_cur = gzip.GzipWriter.[stream.Cursor].finish(move gw) catch |_| {
+            assert(false)
+            stream.Cursor.new()
+        }
+        var gr: GzipReader[stream.Cursor] = gzip.GzipReader.[stream.Cursor].new(
+            stream.Cursor.from_bytes(stream.Cursor.as_slice(in gz_cur)),
+        )
+        var out_s = String.new()
+        let _ = (stream.read_to_string(inout gr, inout out_s) catch |_| {
+            assert(false)
+            0usize
+        })
+        assert(String.as_str(out_s) == "facade gzip test")
+
+        var zw: ZstdWriter[stream.Cursor] = zstd.ZstdWriter.[stream.Cursor].new(stream.Cursor.new())
+        let _ = (stream.write_str(inout zw, "facade zstd test") catch |_| assert(false))
+        let zs_cur = zstd.ZstdWriter.[stream.Cursor].finish(move zw) catch |_| {
+            assert(false)
+            stream.Cursor.new()
+        }
+        var zr: ZstdReader[stream.Cursor] = zstd.ZstdReader.[stream.Cursor].new(
+            stream.Cursor.from_bytes(stream.Cursor.as_slice(in zs_cur)),
+        )
+        var zs_s = String.new()
+        let _ = (stream.read_to_string(inout zr, inout zs_s) catch |_| {
+            assert(false)
+            0usize
+        })
+        assert(String.as_str(zs_s) == "facade zstd test")
+    }
+    let st = mem.TestingAllocator.stats(in ta)
+    assert(st.alloc_count > 0usize)
+    assert(st.free_count == st.alloc_count)
+    assert(st.live_allocs == 0usize)
+    assert(st.live_bytes == 0usize)
+    assert(mem.TestingAllocator.double_free_count(in ta) == 0usize)
+    assert(mem.TestingAllocator.invalid_free_count(in ta) == 0usize)
+    let _ = (mem.TestingAllocator.check_leaks(in ta) catch |_| assert(false))
+}

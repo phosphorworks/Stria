@@ -6,6 +6,8 @@ module std/compress/gzip
 import std/compress/deflate as deflate
 import std/encoding/bin as bin
 import std/hash/crc32 as crc32
+import std/io/stream as stream
+import std/mem as mem
 
 const GZIP_ID1: u8 = 0x1Fu8
 const GZIP_ID2: u8 = 0x8Bu8
@@ -15,6 +17,13 @@ const FLG_FEXTRA: u8 = 0x04u8
 const FLG_FNAME: u8 = 0x08u8
 const FLG_FCOMMENT: u8 = 0x10u8
 const FLG_RESERVED: u8 = 0xE0u8
+const CRC32_POLY: u32 = 0xEDB88320u32
+const MAX_GZIP_HEADER_FIELD_BYTES: usize = 65536usize
+
+const GR_STATE_HEADER_FIRST: u8 = 0u8
+const GR_STATE_HEADER_NEXT: u8 = 1u8
+const GR_STATE_BODY: u8 = 2u8
+const GR_STATE_DONE: u8 = 3u8
 
 pub enum GzipError {
     InvalidHeader,
@@ -168,6 +177,332 @@ pub fn decompress_limited(data: view [u8], max_out: usize) -> Vec[u8] needs Allo
 // Decompresses one or more concatenated RFC 1952 gzip members with the default 64 MiB limit.
 pub fn decompress(data: view [u8]) -> Vec[u8] needs Alloc fails GzipError {
     decompress_limited(data, deflate.DEFAULT_MAX_OUTPUT)?
+}
+
+// ---- Streaming GZIP Adapters ----
+
+fn crc32_update_byte(crc_in: u32, b: u8) -> u32 {
+    var crc = crc_in ^ u32.from(b)
+    for _ in 0u32..8u32 {
+        let mask = 0u32 -% (crc & 1u32)
+        crc = (crc >> 1u32) ^ (CRC32_POLY & mask)
+    }
+    crc
+}
+
+fn crc32_update(crc_in: u32, data: view [u8]) -> u32 {
+    var crc = crc_in
+    let n = Slice.len(data)
+    for i in 0usize..n {
+        crc = crc32_update_byte(crc, data[i])
+    }
+    crc
+}
+
+@flat
+struct GzipHdrBuf {
+    bytes: [u8; 10],
+}
+
+@flat
+struct GzipTrailerBuf {
+    bytes: [u8; 8],
+}
+
+@flat
+struct GzipU16Buf {
+    bytes: [u8; 2],
+}
+
+fn gr_read_byte[R: stream.Read](inout dr: deflate.DeflateReader[R]) -> u8 fails stream.IoError {
+    match deflate.DeflateReader.[R].read_raw_byte(inout dr)? {
+        .Some(b) => b,
+        .None => fail stream.IoError.UnexpectedEof,
+    }
+}
+
+// Streaming RFC 1952 gzip decompressor implementing std/io/stream.Read.
+pub struct GzipReader[R] {
+    deflate: deflate.DeflateReader[R],
+    state: u8,
+    member_crc: u32,
+    member_size: u32,
+    total_out: usize,
+    max_output_bytes: usize,
+}
+
+impl[R: stream.Read] GzipReader[R] {
+    // Creates a streaming gzip reader with the default 64 MiB decompression output limit.
+    pub fn new(move inner: R) -> Self needs Alloc {
+        Self.{
+            deflate: deflate.DeflateReader.[R].new(move inner),
+            state: GR_STATE_HEADER_FIRST,
+            member_crc: 0xFFFFFFFFu32,
+            member_size: 0u32,
+            total_out: 0usize,
+            max_output_bytes: deflate.DEFAULT_MAX_OUTPUT,
+        }
+    }
+
+    // Configures the maximum cumulative decompressed byte count allowed before failing InvalidData.
+    pub fn with_max_output(move self: Self, max_bytes: usize) -> Self {
+        let Self { deflate: dr, state, member_crc, member_size, total_out, .. } = move self
+        let rem = if total_out > max_bytes { 0usize } else { max_bytes - total_out }
+        Self.{
+            deflate: deflate.DeflateReader.[R].with_max_output(move dr, rem),
+            state: state,
+            member_crc: member_crc,
+            member_size: member_size,
+            total_out: total_out,
+            max_output_bytes: max_bytes,
+        }
+    }
+
+    // Returns the total number of decompressed bytes emitted so far.
+    pub fn total_out(in self: Self) -> usize {
+        self.total_out
+    }
+
+    // Consumes the adapter and returns the underlying reader.
+    pub fn into_inner(move self: Self) -> R {
+        let Self { deflate, .. } = move self
+        deflate.DeflateReader.[R].into_inner(move deflate)
+    }
+}
+
+fn gr_parse_member_header[R: stream.Read](
+    inout self: GzipReader[R],
+    allow_eof: bool,
+) -> bool fails stream.IoError {
+    let first_opt = deflate.DeflateReader.[R].read_raw_byte(inout self.deflate)?
+    var b0: u8 = 0u8
+    match first_opt {
+        .Some(v) => { b0 = v }
+        .None => {
+            if allow_eof {
+                return false
+            }
+            fail stream.IoError.UnexpectedEof
+        }
+    }
+
+    var hdr = GzipHdrBuf.{ ..zeroed }
+    hdr.bytes[0usize] = b0
+    {
+        var rest = Slice.sub(Slice.as_mut(inout hdr.bytes), 1usize, 10usize)
+        deflate.DeflateReader.[R].read_raw_exact(inout self.deflate, inout rest)?
+    }
+    if (hdr.bytes[0usize] != GZIP_ID1) or (hdr.bytes[1usize] != GZIP_ID2) {
+        fail stream.IoError.InvalidData
+    }
+    if hdr.bytes[2usize] != GZIP_CM_DEFLATE {
+        fail stream.IoError.InvalidData
+    }
+    let flg = hdr.bytes[3usize]
+    if (flg & FLG_RESERVED) != 0u8 {
+        fail stream.IoError.InvalidData
+    }
+
+    let check_hcrc = (flg & FLG_FHCRC) != 0u8
+    var hdr_crc: u32 = 0xFFFFFFFFu32
+    if check_hcrc {
+        hdr_crc = crc32_update(hdr_crc, Slice.as_view(hdr.bytes))
+    }
+
+    if (flg & FLG_FEXTRA) != 0u8 {
+        var xbuf = GzipU16Buf.{ ..zeroed }
+        {
+            var xs = Slice.as_mut(inout xbuf.bytes)
+            deflate.DeflateReader.[R].read_raw_exact(inout self.deflate, inout xs)?
+        }
+        if check_hcrc {
+            hdr_crc = crc32_update(hdr_crc, Slice.as_view(xbuf.bytes))
+        }
+        let xlen = usize.from(bin.read_u16_le(Slice.as_view(xbuf.bytes), 0usize))
+        for _ in 0usize..xlen {
+            let b = gr_read_byte(inout self.deflate)?
+            if check_hcrc {
+                hdr_crc = crc32_update_byte(hdr_crc, b)
+            }
+        }
+    }
+
+    if (flg & FLG_FNAME) != 0u8 {
+        var scanned: usize = 0usize
+        loop {
+            let b = gr_read_byte(inout self.deflate)?
+            if check_hcrc {
+                hdr_crc = crc32_update_byte(hdr_crc, b)
+            }
+            if b == 0u8 {
+                break
+            }
+            scanned = scanned + 1usize
+            if scanned > MAX_GZIP_HEADER_FIELD_BYTES {
+                fail stream.IoError.InvalidData
+            }
+        }
+    }
+
+    if (flg & FLG_FCOMMENT) != 0u8 {
+        var scanned: usize = 0usize
+        loop {
+            let b = gr_read_byte(inout self.deflate)?
+            if check_hcrc {
+                hdr_crc = crc32_update_byte(hdr_crc, b)
+            }
+            if b == 0u8 {
+                break
+            }
+            scanned = scanned + 1usize
+            if scanned > MAX_GZIP_HEADER_FIELD_BYTES {
+                fail stream.IoError.InvalidData
+            }
+        }
+    }
+
+    if check_hcrc {
+        var hbuf = GzipU16Buf.{ ..zeroed }
+        {
+            var hs = Slice.as_mut(inout hbuf.bytes)
+            deflate.DeflateReader.[R].read_raw_exact(inout self.deflate, inout hs)?
+        }
+        let want_hcrc = u32.from(bin.read_u16_le(Slice.as_view(hbuf.bytes), 0usize))
+        let got_hcrc = (hdr_crc ^ 0xFFFFFFFFu32) & 0xFFFFu32
+        if got_hcrc != want_hcrc {
+            fail stream.IoError.InvalidData
+        }
+    }
+
+    if self.total_out > self.max_output_bytes {
+        fail stream.IoError.InvalidData
+    }
+    let rem_limit = self.max_output_bytes - self.total_out
+    deflate.DeflateReader.[R].reset_stream(inout self.deflate, rem_limit)
+    self.member_crc = 0xFFFFFFFFu32
+    self.member_size = 0u32
+    true
+}
+
+impl[R: stream.Read] stream.Read for GzipReader[R] {
+    fn read(inout self: Self, inout dst: view mut [u8]) -> usize fails stream.IoError {
+        if Slice.len(dst) == 0usize {
+            return 0usize
+        }
+        loop {
+            if self.state == GR_STATE_DONE {
+                return 0usize
+            }
+            if (self.state == GR_STATE_HEADER_FIRST) or (self.state == GR_STATE_HEADER_NEXT) {
+                let allow_eof = self.state == GR_STATE_HEADER_NEXT
+                let has_member = gr_parse_member_header(inout self, allow_eof)?
+                if !has_member {
+                    self.state = GR_STATE_DONE
+                    return 0usize
+                }
+                self.state = GR_STATE_BODY
+            }
+            let nr = deflate.DeflateReader.[R].read(inout self.deflate, inout dst)?
+            if nr > 0usize {
+                self.member_crc = crc32_update(self.member_crc, Slice.sub(Slice.as_view(dst), 0usize, nr))
+                self.member_size = self.member_size +% u32.trunc(nr)
+                self.total_out = self.total_out + nr
+                return nr
+            }
+            // Validate the 8-byte gzip trailer (CRC32 + ISIZE) after the deflate member finishes.
+            var tr = GzipTrailerBuf.{ ..zeroed }
+            {
+                var ts = Slice.as_mut(inout tr.bytes)
+                deflate.DeflateReader.[R].read_raw_exact(inout self.deflate, inout ts)?
+            }
+            let tv = Slice.as_view(tr.bytes)
+            let want_crc = bin.read_u32_le(tv, 0usize)
+            let want_isize = bin.read_u32_le(tv, 4usize)
+            let got_crc = self.member_crc ^ 0xFFFFFFFFu32
+            if (got_crc != want_crc) or (self.member_size != want_isize) {
+                fail stream.IoError.InvalidData
+            }
+            self.state = GR_STATE_HEADER_NEXT
+        }
+    }
+}
+
+// Streaming RFC 1952 gzip compressor implementing std/io/stream.Write.
+pub struct GzipWriter[W] {
+    deflate: deflate.DeflateWriter[W],
+    header_written: bool,
+    crc: u32,
+    total_in: u64,
+    finished: bool,
+}
+
+fn ensure_gzip_header[W: stream.Write](inout self: GzipWriter[W]) needs Alloc fails stream.IoError {
+    if self.header_written {
+        return
+    }
+    var hdr = GzipHdrBuf.{ ..zeroed }
+    hdr.bytes[0usize] = GZIP_ID1
+    hdr.bytes[1usize] = GZIP_ID2
+    hdr.bytes[2usize] = GZIP_CM_DEFLATE
+    hdr.bytes[9usize] = 0xFFu8
+    deflate.DeflateWriter.[W].write_raw_prefix(inout self.deflate, Slice.as_view(hdr.bytes))?
+    self.header_written = true
+}
+
+impl[W: stream.Write] GzipWriter[W] {
+    // Creates a streaming gzip writer targeting inner.
+    pub fn new(move inner: W) -> Self needs Alloc {
+        Self.{
+            deflate: deflate.DeflateWriter.[W].new(move inner),
+            header_written: false,
+            crc: 0xFFFFFFFFu32,
+            total_in: 0u64,
+            finished: false,
+        }
+    }
+
+    // Returns the total number of uncompressed bytes written so far.
+    pub fn total_in(in self: Self) -> u64 {
+        self.total_in
+    }
+
+    // Writes the final DEFLATE block and gzip CRC32+ISIZE trailer, flushes inner, and returns it.
+    pub fn finish(move self: Self) -> W needs Alloc fails stream.IoError {
+        var s = move self
+        ensure_gzip_header(inout s)?
+        let final_crc = s.crc ^ 0xFFFFFFFFu32
+        let final_isize = u32.trunc(s.total_in)
+        s.finished = true
+        let Self { deflate, .. } = move s
+        var inner = deflate.DeflateWriter.[W].finish(move deflate)?
+        var tr = GzipTrailerBuf.{ ..zeroed }
+        {
+            var ms = Slice.as_mut(inout tr.bytes)
+            bin.write_u32_le(inout ms, 0usize, final_crc)
+            bin.write_u32_le(inout ms, 4usize, final_isize)
+        }
+        stream.write_all(inout inner, Slice.as_view(tr.bytes))?
+        W.flush(inout inner)?
+        move inner
+    }
+}
+
+impl[W: stream.Write] stream.Write for GzipWriter[W] {
+    fn write(inout self: Self, src: view [u8]) -> usize needs Alloc fails stream.IoError {
+        if self.finished {
+            fail stream.IoError.InvalidInput
+        }
+        ensure_gzip_header(inout self)?
+        let n = deflate.DeflateWriter.[W].write(inout self.deflate, src)?
+        self.crc = crc32_update(self.crc, Slice.sub(src, 0usize, n))
+        self.total_in = self.total_in +% u64.from(n)
+        n
+    }
+
+    fn flush(inout self: Self) needs Alloc fails stream.IoError {
+        ensure_gzip_header(inout self)?
+        deflate.DeflateWriter.[W].flush(inout self.deflate)?
+    }
 }
 
 fn bytes_eq(a: view [u8], b: view [u8]) -> bool {
@@ -331,4 +666,143 @@ test "gzip round-trip header flags concatenated members and error checks" {
         Vec.[u8].new()
     }
     assert(bytes_eq(Vec.as_slice(d_extra), "extra-ok"))
+}
+
+@flat
+struct GzipTinyBuf64 {
+    bytes: [u8; 64],
+}
+
+fn gzip_read_chunked[R: stream.Read](inout reader: R, chunk_size: usize) -> Vec[u8] needs Alloc fails stream.IoError {
+    var out = Vec.[u8].new()
+    var scratch = GzipTinyBuf64.{ ..zeroed }
+    loop {
+        var sub = Slice.sub(Slice.as_mut(inout scratch.bytes), 0usize, chunk_size)
+        let nr = R.read(inout reader, inout sub)?
+        if nr == 0usize {
+            break
+        }
+        Vec.extend_from_slice(inout out, Slice.sub(Slice.as_view(scratch.bytes), 0usize, nr))
+    }
+    move out
+}
+
+test "streaming GzipWriter and GzipReader multi-chunk concatenated members limit and leak check" {
+    var ta = mem.TestingAllocator.with_capacity(2097152usize, 4096usize)
+    with Alloc = ta {
+        // Verify incremental CRC32 matches std/hash/crc32.ieee.
+        let crc_split = crc32_update(crc32_update(0xFFFFFFFFu32, "12345"), "6789") ^ 0xFFFFFFFFu32
+        assert(crc_split == crc32.ieee("123456789"))
+
+        // Streaming GzipWriter with multiple chunks and explicit flushes.
+        var payload = Vec.[u8].with_capacity(4096usize)
+        for i in 0usize..96usize {
+            Vec.extend_from_slice(inout payload, "streaming gzip verification line ")
+            Vec.push(inout payload, u8.trunc((i % 26usize) + 65usize))
+            Vec.push(inout payload, '\n')
+        }
+        let pview = Vec.as_slice(payload)
+
+        var gw = GzipWriter.[stream.Cursor].new(stream.Cursor.new())
+        let s1 = Slice.len(pview) / 4usize
+        let s2 = (Slice.len(pview) * 3usize) / 4usize
+        let _ = (stream.write_all(inout gw, Slice.sub(pview, 0usize, s1)) catch |_| assert(false))
+        let _ = (GzipWriter.[stream.Cursor].flush(inout gw) catch |_| assert(false))
+        let _ = (stream.write_all(inout gw, Slice.sub(pview, s1, s2)) catch |_| assert(false))
+        let _ = (GzipWriter.[stream.Cursor].flush(inout gw) catch |_| assert(false))
+        let _ = (stream.write_all(inout gw, Slice.sub(pview, s2, Slice.len(pview))) catch |_| assert(false))
+        assert(GzipWriter.[stream.Cursor].total_in(in gw) == u64.from(Slice.len(pview)))
+        let gz_cur = GzipWriter.[stream.Cursor].finish(move gw) catch |_| {
+            assert(false)
+            stream.Cursor.new()
+        }
+        let gz_bytes = stream.Cursor.as_slice(in gz_cur)
+
+        // One-shot decompress must validate the streamed gzip member.
+        let dec1 = decompress(gz_bytes) catch |_| {
+            assert(false)
+            Vec.[u8].new()
+        }
+        assert(bytes_eq(Vec.as_slice(dec1), pview))
+
+        // Streaming reads with 1-byte, 7-byte, and 64-byte buffers.
+        let sizes: [usize; 3] = [1usize, 7usize, 64usize]
+        for si in 0usize..3usize {
+            var gr = GzipReader.[stream.Cursor].new(stream.Cursor.from_bytes(gz_bytes))
+            let got = gzip_read_chunked(inout gr, sizes[si]) catch |_| {
+                assert(false)
+                Vec.[u8].new()
+            }
+            assert(GzipReader.[stream.Cursor].total_out(in gr) == Slice.len(pview))
+            assert(bytes_eq(Vec.as_slice(got), pview))
+        }
+
+        // Concatenated gzip members via stream.copy.
+        let m1 = compress("alpha-member:")
+        let m2 = compress("beta-member")
+        var concat = Vec.[u8].with_capacity(Vec.len(m1) + Vec.len(m2))
+        Vec.extend_from_slice(inout concat, Vec.as_slice(m1))
+        Vec.extend_from_slice(inout concat, Vec.as_slice(m2))
+        var gr_cat = GzipReader.[stream.Cursor].new(stream.Cursor.from_vec(move concat))
+        var dst_cat = stream.Cursor.new()
+        let copied = stream.copy(inout gr_cat, inout dst_cat) catch |_| 0u64
+        assert(copied == 24u64)
+        assert(stream.Cursor.as_str(in dst_cat) == "alpha-member:beta-member")
+
+        // Decompression limit enforcement.
+        var gr_lim = GzipReader.[stream.Cursor].with_max_output(
+            GzipReader.[stream.Cursor].new(stream.Cursor.from_bytes(gz_bytes)),
+            48usize,
+        )
+        var out_lim = Vec.[u8].new()
+        var saw_lim = false
+        let _ = stream.read_to_end(inout gr_lim, inout out_lim) catch |e| {
+            saw_lim = stream.IoError.eq(in e, in stream.IoError.InvalidData)
+            0usize
+        }
+        assert(saw_lim)
+
+        // Corrupted CRC trailer detection.
+        var bad_gz = Vec.[u8].new()
+        Vec.extend_from_slice(inout bad_gz, gz_bytes)
+        let glen = Vec.len(bad_gz)
+        bad_gz[glen - 6usize] = bad_gz[glen - 6usize] ^ 0xFFu8
+        var gr_bad = GzipReader.[stream.Cursor].new(stream.Cursor.from_vec(move bad_gz))
+        var out_bad = Vec.[u8].new()
+        var saw_bad = false
+        let _ = stream.read_to_end(inout gr_bad, inout out_bad) catch |e| {
+            saw_bad = stream.IoError.eq(in e, in stream.IoError.InvalidData)
+            0usize
+        }
+        assert(saw_bad)
+
+        // Oversized unterminated FNAME header field fails InvalidData cleanly.
+        var bad_fname = Vec.[u8].with_capacity(MAX_GZIP_HEADER_FIELD_BYTES + 24usize)
+        Vec.push(inout bad_fname, GZIP_ID1)
+        Vec.push(inout bad_fname, GZIP_ID2)
+        Vec.push(inout bad_fname, GZIP_CM_DEFLATE)
+        Vec.push(inout bad_fname, FLG_FNAME)
+        for _ in 0usize..6usize {
+            Vec.push(inout bad_fname, 0u8)
+        }
+        for _ in 0usize..(MAX_GZIP_HEADER_FIELD_BYTES + 8usize) {
+            Vec.push(inout bad_fname, 'a')
+        }
+        var gr_fname = GzipReader.[stream.Cursor].new(stream.Cursor.from_vec(move bad_fname))
+        var out_fname = Vec.[u8].new()
+        var saw_fname = false
+        let _ = stream.read_to_end(inout gr_fname, inout out_fname) catch |e| {
+            saw_fname = stream.IoError.eq(in e, in stream.IoError.InvalidData)
+            0usize
+        }
+        assert(saw_fname)
+    }
+    let st = mem.TestingAllocator.stats(in ta)
+    assert(st.alloc_count > 0usize)
+    assert(st.free_count == st.alloc_count)
+    assert(st.live_allocs == 0usize)
+    assert(st.live_bytes == 0usize)
+    assert(mem.TestingAllocator.double_free_count(in ta) == 0usize)
+    assert(mem.TestingAllocator.invalid_free_count(in ta) == 0usize)
+    let _ = (mem.TestingAllocator.check_leaks(in ta) catch |_| assert(false))
 }

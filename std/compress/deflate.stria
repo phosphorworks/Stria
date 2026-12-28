@@ -4,6 +4,8 @@
 module std/compress/deflate
 
 import std/encoding/bin as bin
+import std/io/stream as stream
+import std/mem as mem
 
 pub const DEFAULT_MAX_OUTPUT: usize = 67108864usize
 
@@ -22,6 +24,14 @@ const MAX_CHAIN: usize = 48usize
 const MAX_MATCH: usize = 258usize
 const MIN_MATCH: usize = 3usize
 const NO_POS: u32 = 0xFFFFFFFFu32
+const STREAM_IN_BUF_CAP: usize = 4096usize
+const STREAM_WRITER_CHUNK: usize = 32768usize
+
+const DR_STATE_BLOCK_HDR: u8 = 0u8
+const DR_STATE_STORED: u8 = 1u8
+const DR_STATE_HUFF: u8 = 2u8
+const DR_STATE_MATCH: u8 = 3u8
+const DR_STATE_DONE: u8 = 4u8
 
 const LEN_BASE: [u16; 29] = [
     3u16, 4u16, 5u16, 6u16, 7u16, 8u16, 9u16, 10u16,
@@ -101,6 +111,11 @@ struct ClLenBuf {
 @flat
 struct OffsetScratch {
     offs: [u16; 16],
+}
+
+@flat
+struct StreamScratch4096 {
+    bytes: [u8; 4096],
 }
 
 // Computes the RFC 1950 Adler-32 checksum of a byte slice.
@@ -597,8 +612,8 @@ fn find_dist_code(dist: usize) -> usize {
 
 fn hash3(data: view [u8], pos: usize) -> usize {
     let v = (u32.from(data[pos]) << 16u32) |
-        (u32.from(data[pos + 1usize]) << 8u32) |
-        u32.from(data[pos + 2usize])
+    (u32.from(data[pos + 1usize]) << 8u32) |
+    u32.from(data[pos + 2usize])
     usize.from(((v *% 0x1E35A7BDu32) >> (32u32 - HASH_BITS)) & u32.trunc(HASH_MASK))
 }
 
@@ -636,20 +651,16 @@ pub fn deflate_stored(data: view [u8]) -> Vec[u8] needs Alloc {
     move out
 }
 
-// Compresses bytes into a raw RFC 1951 DEFLATE stream using LZ77 and fixed Huffman coding.
-pub fn deflate(data: view [u8]) -> Vec[u8] needs Alloc {
+fn deflate_fixed_body(
+    data: view [u8],
+    is_final: bool,
+    inout w: BitWriterState,
+    inout out: Vec[u8],
+) needs Alloc {
     let n = Slice.len(data)
-    if n == 0usize {
-        var empty_out = Vec.[u8].with_capacity(2usize)
-        Vec.push(inout empty_out, 0x03u8)
-        Vec.push(inout empty_out, 0x00u8)
-        return move empty_out
-    }
-
-    var out = Vec.[u8].with_capacity(n + 16usize)
-    var w = BitWriterState.{ ..zeroed }
-    // Emit BFINAL=1, BTYPE=01 (fixed Huffman).
-    bw_write_bits(inout out, inout w, 1u32, 1u32)
+    let bfinal_bit: u32 = if is_final { 1u32 } else { 0u32 }
+    // Emit BFINAL and BTYPE=01 (fixed Huffman).
+    bw_write_bits(inout out, inout w, bfinal_bit, 1u32)
     bw_write_bits(inout out, inout w, 1u32, 2u32)
 
     var head = Vec.[u32].new()
@@ -747,6 +758,61 @@ pub fn deflate(data: view [u8]) -> Vec[u8] needs Alloc {
     }
 
     bw_write_fixed_litlen(inout out, inout w, 256u32)
+}
+
+fn deflate_chunk_into(
+    data: view [u8],
+    is_final: bool,
+    inout w: BitWriterState,
+    inout out: Vec[u8],
+) needs Alloc {
+    let n = Slice.len(data)
+    if n == 0usize {
+        if is_final {
+            bw_write_bits(inout out, inout w, 1u32, 1u32)
+            bw_write_bits(inout out, inout w, 1u32, 2u32)
+            bw_write_fixed_litlen(inout out, inout w, 256u32)
+            bw_flush(inout out, inout w)
+        }
+        return
+    }
+    var tmp_out = Vec.[u8].with_capacity(n + 16usize)
+    var tmp_w = w
+    deflate_fixed_body(data, is_final, inout tmp_w, inout tmp_out)
+    if is_final {
+        bw_flush(inout tmp_out, inout tmp_w)
+    }
+    if Vec.len(tmp_out) < (n + 5usize) {
+        w = tmp_w
+        Vec.extend_from_slice(inout out, Vec.as_slice(tmp_out))
+        return
+    }
+    let bfinal_bit: u32 = if is_final { 1u32 } else { 0u32 }
+    bw_write_bits(inout out, inout w, bfinal_bit, 1u32)
+    bw_write_bits(inout out, inout w, 0u32, 2u32)
+    bw_flush(inout out, inout w)
+    let len_u16 = u16.trunc(n)
+    let nlen_u16 = len_u16 ^ 0xFFFFu16
+    Vec.push(inout out, u8.trunc(len_u16 & 0xFFu16))
+    Vec.push(inout out, u8.trunc((len_u16 >> 8u16) & 0xFFu16))
+    Vec.push(inout out, u8.trunc(nlen_u16 & 0xFFu16))
+    Vec.push(inout out, u8.trunc((nlen_u16 >> 8u16) & 0xFFu16))
+    Vec.extend_from_slice(inout out, data)
+}
+
+// Compresses bytes into a raw RFC 1951 DEFLATE stream using LZ77 and fixed Huffman coding.
+pub fn deflate(data: view [u8]) -> Vec[u8] needs Alloc {
+    let n = Slice.len(data)
+    if n == 0usize {
+        var empty_out = Vec.[u8].with_capacity(2usize)
+        Vec.push(inout empty_out, 0x03u8)
+        Vec.push(inout empty_out, 0x00u8)
+        return move empty_out
+    }
+
+    var out = Vec.[u8].with_capacity(n + 16usize)
+    var w = BitWriterState.{ ..zeroed }
+    deflate_fixed_body(data, true, inout w, inout out)
     bw_flush(inout out, inout w)
 
     let stored_size = n + (((n + 65534usize) / 65535usize) * 5usize)
@@ -769,6 +835,610 @@ pub fn zlib_compress(data: view [u8]) -> Vec[u8] needs Alloc {
     Vec.push(inout out, u8.trunc((chk >> 8u32) & 0xFFu32))
     Vec.push(inout out, u8.trunc(chk & 0xFFu32))
     move out
+}
+
+// ---- Streaming DEFLATE Adapters ----
+
+// Streaming RFC 1951 DEFLATE decompressor implementing std/io/stream.Read.
+pub struct DeflateReader[R] {
+    inner: R,
+    in_buf: Vec[u8],
+    in_pos: usize,
+    in_len: usize,
+    bit_buf: u64,
+    bit_cnt: u32,
+    win: Vec[u8],
+    win_pos: usize,
+    win_filled: usize,
+    state: u8,
+    bfinal: bool,
+    lit_tree: HuffmanTree,
+    dist_tree: HuffmanTree,
+    fixed_ready: bool,
+    fixed_lit: HuffmanTree,
+    fixed_dist: HuffmanTree,
+    stored_rem: usize,
+    match_rem: usize,
+    match_dist: usize,
+    total_out: usize,
+    max_output_bytes: usize,
+}
+
+impl[R: stream.Read] DeflateReader[R] {
+    // Creates a streaming DEFLATE reader with the default 64 MiB decompression output limit.
+    pub fn new(move inner: R) -> Self needs Alloc {
+        var in_buf = Vec.[u8].new()
+        Vec.resize(inout in_buf, STREAM_IN_BUF_CAP, 0u8)
+        var win = Vec.[u8].new()
+        Vec.resize(inout win, WINDOW_SIZE, 0u8)
+        Self.{
+            inner: move inner,
+            in_buf: move in_buf,
+            in_pos: 0usize,
+            in_len: 0usize,
+            bit_buf: 0u64,
+            bit_cnt: 0u32,
+            win: move win,
+            win_pos: 0usize,
+            win_filled: 0usize,
+            state: DR_STATE_BLOCK_HDR,
+            bfinal: false,
+            lit_tree: HuffmanTree.{ ..zeroed },
+            dist_tree: HuffmanTree.{ ..zeroed },
+            fixed_ready: false,
+            fixed_lit: HuffmanTree.{ ..zeroed },
+            fixed_dist: HuffmanTree.{ ..zeroed },
+            stored_rem: 0usize,
+            match_rem: 0usize,
+            match_dist: 0usize,
+            total_out: 0usize,
+            max_output_bytes: DEFAULT_MAX_OUTPUT,
+        }
+    }
+
+    // Configures the maximum decompressed byte count allowed before failing with InvalidData.
+    pub fn with_max_output(move self: Self, max_bytes: usize) -> Self {
+        var s = move self
+        s.max_output_bytes = max_bytes
+        move s
+    }
+
+    // Returns the total number of decompressed bytes emitted so far.
+    pub fn total_out(in self: Self) -> usize {
+        self.total_out
+    }
+
+    // Returns true after the reader decodes the final DEFLATE block.
+    pub fn is_finished(in self: Self) -> bool {
+        self.state == DR_STATE_DONE
+    }
+
+    // Reads one raw byte from the internal input buffer or underlying reader, returning None at EOF.
+    pub fn read_raw_byte(inout self: Self) -> Option[u8] fails stream.IoError {
+        dr_next_byte_opt(inout self)?
+    }
+
+    // Reads exact Slice.len(dst) raw bytes from the internal input buffer and underlying reader.
+    pub fn read_raw_exact(inout self: Self, inout dst: view mut [u8]) fails stream.IoError {
+        let total = Slice.len(dst)
+        for i in 0usize..total {
+            dst[i] = dr_next_byte(inout self)?
+        }
+    }
+
+    // Resets DEFLATE decoder state for a new concatenated stream while preserving buffered unread bytes.
+    pub fn reset_stream(inout self: Self, max_bytes: usize) {
+        self.bit_buf = 0u64
+        self.bit_cnt = 0u32
+        self.win_pos = 0usize
+        self.win_filled = 0usize
+        self.state = DR_STATE_BLOCK_HDR
+        self.bfinal = false
+        self.stored_rem = 0usize
+        self.match_rem = 0usize
+        self.match_dist = 0usize
+        self.total_out = 0usize
+        self.max_output_bytes = max_bytes
+    }
+
+    // Consumes the adapter and returns the underlying reader.
+    pub fn into_inner(move self: Self) -> R {
+        let Self { inner, .. } = move self
+        move inner
+    }
+}
+
+fn dr_fill_in[R: stream.Read](inout self: DeflateReader[R]) -> usize fails stream.IoError {
+    if self.in_pos < self.in_len {
+        return self.in_len - self.in_pos
+    }
+    self.in_pos = 0usize
+    self.in_len = 0usize
+    var tmp = StreamScratch4096.{ ..zeroed }
+    loop {
+        var interrupted = false
+        var sub = Slice.as_mut(inout tmp.bytes)
+        let nr = R.read(inout self.inner, inout sub) catch |e| {
+            match e {
+                .Interrupted => {
+                    interrupted = true
+                    0usize
+                }
+                _ => fail e,
+            }
+        }
+        if interrupted {
+            continue
+        }
+        if nr > 0usize {
+            let dst = Vec.as_mut_slice(inout self.in_buf)
+            for i in 0usize..nr {
+                dst[i] = tmp.bytes[i]
+            }
+        }
+        self.in_len = nr
+        return nr
+    }
+}
+
+fn dr_next_byte_opt[R: stream.Read](inout self: DeflateReader[R]) -> Option[u8] fails stream.IoError {
+    if self.in_pos >= self.in_len {
+        let nr = dr_fill_in(inout self)?
+        if nr == 0usize {
+            return Option.[u8].None
+        }
+    }
+    let b = self.in_buf[self.in_pos]
+    self.in_pos = self.in_pos + 1usize
+    Option.[u8].Some(b)
+}
+
+fn dr_next_byte[R: stream.Read](inout self: DeflateReader[R]) -> u8 fails stream.IoError {
+    match dr_next_byte_opt(inout self)? {
+        .Some(b) => b,
+        .None => fail stream.IoError.UnexpectedEof,
+    }
+}
+
+fn dr_read_bit[R: stream.Read](inout self: DeflateReader[R]) -> u32 fails stream.IoError {
+    if self.bit_cnt == 0u32 {
+        let b = dr_next_byte(inout self)?
+        self.bit_buf = u64.from(b)
+        self.bit_cnt = 8u32
+    }
+    let bit = u32.trunc(self.bit_buf & 1u64)
+    self.bit_buf = self.bit_buf >> 1u64
+    self.bit_cnt = self.bit_cnt - 1u32
+    bit
+}
+
+fn dr_read_bits[R: stream.Read](inout self: DeflateReader[R], count: u32) -> u32 fails stream.IoError {
+    if count == 0u32 {
+        return 0u32
+    }
+    loop {
+        if self.bit_cnt >= count {
+            break
+        }
+        let b = dr_next_byte(inout self)?
+        self.bit_buf = self.bit_buf | (u64.from(b) << u64.from(self.bit_cnt))
+        self.bit_cnt = self.bit_cnt + 8u32
+    }
+    let mask = (1u64 << u64.from(count)) - 1u64
+    let val = u32.trunc(self.bit_buf & mask)
+    self.bit_buf = self.bit_buf >> u64.from(count)
+    self.bit_cnt = self.bit_cnt - count
+    val
+}
+
+fn dr_huff_decode_tree[R: stream.Read](
+    inout self: DeflateReader[R],
+    in tree: HuffmanTree,
+) -> u16 fails stream.IoError {
+    if tree.total_syms == 0u16 {
+        fail stream.IoError.InvalidData
+    }
+    var code: i32 = 0
+    var first: i32 = 0
+    var index: usize = 0usize
+    for l in 1usize..=MAX_BITS {
+        let b = dr_read_bit(inout self)?
+        code = code | i32.trunc(b)
+        let cnt = i32.from(tree.counts[l])
+        if (code - cnt) < first {
+            let off = usize.trunc(code - first)
+            return tree.symbols[index + off]
+        }
+        index = index + usize.from(tree.counts[l])
+        first = (first + cnt) * 2
+        code = code * 2
+    }
+    fail stream.IoError.InvalidData
+}
+
+fn dr_huff_decode_lit[R: stream.Read](inout self: DeflateReader[R]) -> u16 fails stream.IoError {
+    if self.lit_tree.total_syms == 0u16 {
+        fail stream.IoError.InvalidData
+    }
+    var code: i32 = 0
+    var first: i32 = 0
+    var index: usize = 0usize
+    for l in 1usize..=MAX_BITS {
+        let b = dr_read_bit(inout self)?
+        code = code | i32.trunc(b)
+        let cnt = i32.from(self.lit_tree.counts[l])
+        if (code - cnt) < first {
+            let off = usize.trunc(code - first)
+            return self.lit_tree.symbols[index + off]
+        }
+        index = index + usize.from(self.lit_tree.counts[l])
+        first = (first + cnt) * 2
+        code = code * 2
+    }
+    fail stream.IoError.InvalidData
+}
+
+fn dr_huff_decode_dist[R: stream.Read](inout self: DeflateReader[R]) -> u16 fails stream.IoError {
+    if self.dist_tree.total_syms == 0u16 {
+        fail stream.IoError.InvalidData
+    }
+    var code: i32 = 0
+    var first: i32 = 0
+    var index: usize = 0usize
+    for l in 1usize..=MAX_BITS {
+        let b = dr_read_bit(inout self)?
+        code = code | i32.trunc(b)
+        let cnt = i32.from(self.dist_tree.counts[l])
+        if (code - cnt) < first {
+            let off = usize.trunc(code - first)
+            return self.dist_tree.symbols[index + off]
+        }
+        index = index + usize.from(self.dist_tree.counts[l])
+        first = (first + cnt) * 2
+        code = code * 2
+    }
+    fail stream.IoError.InvalidData
+}
+
+fn dr_load_dynamic_trees[R: stream.Read](inout self: DeflateReader[R]) fails stream.IoError {
+    let hlit = usize.from(dr_read_bits(inout self, 5u32)?) + 257usize
+    let hdist = usize.from(dr_read_bits(inout self, 5u32)?) + 1usize
+    let hclen = usize.from(dr_read_bits(inout self, 4u32)?) + 4usize
+    if (hlit > 286usize) or (hdist > 30usize) {
+        fail stream.IoError.InvalidData
+    }
+
+    var cl_buf = ClLenBuf.{ ..zeroed }
+    for i in 0usize..hclen {
+        let bits = dr_read_bits(inout self, 3u32)?
+        cl_buf.lens[usize.from(CL_ORDER[i])] = u8.trunc(bits)
+    }
+    let cl_tree = (huff_build(Slice.as_view(cl_buf.lens), MAX_CL_SYMS, false, false) catch |_| {
+        fail stream.IoError.InvalidData
+    })
+
+    let total_codes = hlit + hdist
+    var all_lens = CodeLenBuf.{ ..zeroed }
+    var idx: usize = 0usize
+    loop {
+        if idx >= total_codes {
+            break
+        }
+        let sym = dr_huff_decode_tree(inout self, in cl_tree)?
+        if sym < 16u16 {
+            all_lens.lens[idx] = u8.trunc(sym)
+            idx = idx + 1usize
+        } else if sym == 16u16 {
+            if idx == 0usize {
+                fail stream.IoError.InvalidData
+            }
+            let rep = usize.from(dr_read_bits(inout self, 2u32)?) + 3usize
+            if (idx + rep) > total_codes {
+                fail stream.IoError.InvalidData
+            }
+            let prev = all_lens.lens[idx - 1usize]
+            for _ in 0usize..rep {
+                all_lens.lens[idx] = prev
+                idx = idx + 1usize
+            }
+        } else if sym == 17u16 {
+            let rep = usize.from(dr_read_bits(inout self, 3u32)?) + 3usize
+            if (idx + rep) > total_codes {
+                fail stream.IoError.InvalidData
+            }
+            for _ in 0usize..rep {
+                all_lens.lens[idx] = 0u8
+                idx = idx + 1usize
+            }
+        } else if sym == 18u16 {
+            let rep = usize.from(dr_read_bits(inout self, 7u32)?) + 11usize
+            if (idx + rep) > total_codes {
+                fail stream.IoError.InvalidData
+            }
+            for _ in 0usize..rep {
+                all_lens.lens[idx] = 0u8
+                idx = idx + 1usize
+            }
+        } else {
+            fail stream.IoError.InvalidData
+        }
+    }
+
+    if all_lens.lens[256usize] == 0u8 {
+        fail stream.IoError.InvalidData
+    }
+    let all_view = Slice.as_view(all_lens.lens)
+    self.lit_tree = (huff_build(Slice.sub(all_view, 0usize, hlit), hlit, false, true) catch |_| {
+        fail stream.IoError.InvalidData
+    })
+    self.dist_tree = (huff_build(Slice.sub(all_view, hlit, total_codes), hdist, true, true) catch |_| {
+        fail stream.IoError.InvalidData
+    })
+}
+
+fn dr_emit_byte[R: stream.Read](
+    inout self: DeflateReader[R],
+    b: u8,
+    inout dst: view mut [u8],
+    inout written: usize,
+) fails stream.IoError {
+    if self.total_out >= self.max_output_bytes {
+        fail stream.IoError.InvalidData
+    }
+    dst[written] = b
+    written = written + 1usize
+    self.total_out = self.total_out + 1usize
+    let wpos = self.win_pos
+    {
+        let w = Vec.as_mut_slice(inout self.win)
+        w[wpos] = b
+    }
+    self.win_pos = (wpos + 1usize) & WINDOW_MASK
+    if self.win_filled < WINDOW_SIZE {
+        self.win_filled = self.win_filled + 1usize
+    }
+}
+
+impl[R: stream.Read] stream.Read for DeflateReader[R] {
+    fn read(inout self: Self, inout dst: view mut [u8]) -> usize fails stream.IoError {
+        let dst_len = Slice.len(dst)
+        if dst_len == 0usize {
+            return 0usize
+        }
+        var written: usize = 0usize
+        loop {
+            if written >= dst_len {
+                return written
+            }
+            if self.state == DR_STATE_DONE {
+                return written
+            }
+            if self.state == DR_STATE_BLOCK_HDR {
+                if (written > 0usize) and (self.bit_cnt == 0u32) and (self.in_pos >= self.in_len) {
+                    return written
+                }
+                let bfinal = dr_read_bit(inout self)?
+                let btype = dr_read_bits(inout self, 2u32)?
+                self.bfinal = bfinal == 1u32
+                if btype == 0u32 {
+                    self.bit_buf = 0u64
+                    self.bit_cnt = 0u32
+                    let b0 = dr_next_byte(inout self)?
+                    let b1 = dr_next_byte(inout self)?
+                    let b2 = dr_next_byte(inout self)?
+                    let b3 = dr_next_byte(inout self)?
+                    let len_u16 = u16.from(b0) | (u16.from(b1) << 8u16)
+                    let nlen_u16 = u16.from(b2) | (u16.from(b3) << 8u16)
+                    if (len_u16 ^ nlen_u16) != 0xFFFFu16 {
+                        fail stream.IoError.InvalidData
+                    }
+                    self.stored_rem = usize.from(len_u16)
+                    if self.stored_rem == 0usize {
+                        if self.bfinal {
+                            self.state = DR_STATE_DONE
+                        } else {
+                            self.state = DR_STATE_BLOCK_HDR
+                        }
+                    } else {
+                        self.state = DR_STATE_STORED
+                    }
+                } else if btype == 1u32 {
+                    if !self.fixed_ready {
+                        self.fixed_lit = (build_fixed_litlen() catch |_| {
+                            fail stream.IoError.InvalidData
+                        })
+                        self.fixed_dist = (build_fixed_dist() catch |_| {
+                            fail stream.IoError.InvalidData
+                        })
+                        self.fixed_ready = true
+                    }
+                    self.lit_tree = self.fixed_lit
+                    self.dist_tree = self.fixed_dist
+                    self.state = DR_STATE_HUFF
+                } else if btype == 2u32 {
+                    dr_load_dynamic_trees(inout self)?
+                    self.state = DR_STATE_HUFF
+                } else {
+                    fail stream.IoError.InvalidData
+                }
+            } else if self.state == DR_STATE_STORED {
+                loop {
+                    if (self.stored_rem == 0usize) or (written >= dst_len) {
+                        break
+                    }
+                    let b = dr_next_byte(inout self)?
+                    dr_emit_byte(inout self, b, inout dst, inout written)?
+                    self.stored_rem = self.stored_rem - 1usize
+                }
+                if self.stored_rem == 0usize {
+                    if self.bfinal {
+                        self.state = DR_STATE_DONE
+                    } else {
+                        self.state = DR_STATE_BLOCK_HDR
+                    }
+                }
+            } else if self.state == DR_STATE_MATCH {
+                loop {
+                    if (self.match_rem == 0usize) or (written >= dst_len) {
+                        break
+                    }
+                    let src_idx = (self.win_pos + WINDOW_SIZE - self.match_dist) & WINDOW_MASK
+                    let b = self.win[src_idx]
+                    dr_emit_byte(inout self, b, inout dst, inout written)?
+                    self.match_rem = self.match_rem - 1usize
+                }
+                if self.match_rem == 0usize {
+                    self.state = DR_STATE_HUFF
+                }
+            } else {
+                // DR_STATE_HUFF
+                let sym = dr_huff_decode_lit(inout self)?
+                if sym < 256u16 {
+                    dr_emit_byte(inout self, u8.trunc(sym), inout dst, inout written)?
+                } else if sym == 256u16 {
+                    if self.bfinal {
+                        self.bit_buf = 0u64
+                        self.bit_cnt = 0u32
+                        self.state = DR_STATE_DONE
+                    } else {
+                        self.state = DR_STATE_BLOCK_HDR
+                    }
+                } else {
+                    if sym > 285u16 {
+                        fail stream.IoError.InvalidData
+                    }
+                    let lidx = usize.from(sym - 257u16)
+                    let lextra = dr_read_bits(inout self, u32.from(LEN_EXTRA[lidx]))?
+                    let match_len = usize.from(LEN_BASE[lidx]) + usize.from(lextra)
+
+                    let dsym = dr_huff_decode_dist(inout self)?
+                    if dsym >= 30u16 {
+                        fail stream.IoError.InvalidData
+                    }
+                    let didx = usize.from(dsym)
+                    let dextra = dr_read_bits(inout self, u32.from(DIST_EXTRA[didx]))?
+                    let dist = usize.from(DIST_BASE[didx]) + usize.from(dextra)
+
+                    if (dist == 0usize) or (dist > self.win_filled) {
+                        fail stream.IoError.InvalidData
+                    }
+                    if (self.total_out > self.max_output_bytes) or (match_len > (self.max_output_bytes - self.total_out)) {
+                        fail stream.IoError.InvalidData
+                    }
+                    self.match_rem = match_len
+                    self.match_dist = dist
+                    self.state = DR_STATE_MATCH
+                }
+            }
+        }
+    }
+}
+
+// Streaming RFC 1951 DEFLATE compressor implementing std/io/stream.Write.
+pub struct DeflateWriter[W] {
+    inner: W,
+    buf: Vec[u8],
+    bit_w: BitWriterState,
+    total_in: u64,
+    finished: bool,
+}
+
+impl[W: stream.Write] DeflateWriter[W] {
+    // Creates a streaming DEFLATE writer targeting inner.
+    pub fn new(move inner: W) -> Self needs Alloc {
+        Self.{
+            inner: move inner,
+            buf: Vec.[u8].with_capacity(STREAM_WRITER_CHUNK),
+            bit_w: BitWriterState.{ ..zeroed },
+            total_in: 0u64,
+            finished: false,
+        }
+    }
+
+    // Returns the total number of uncompressed bytes written so far.
+    pub fn total_in(in self: Self) -> u64 {
+        self.total_in
+    }
+
+    // Writes raw header bytes directly to the underlying writer before compressed output starts.
+    pub fn write_raw_prefix(inout self: Self, data: view [u8]) needs Alloc fails stream.IoError {
+        stream.write_all(inout self.inner, data)?
+    }
+
+    // Emits the final DEFLATE block, flushes the underlying writer, and returns inner.
+    pub fn finish(move self: Self) -> W needs Alloc fails stream.IoError {
+        let Self { inner, buf, bit_w, finished, .. } = move self
+        var out_inner = move inner
+        if !finished {
+            var bw = bit_w
+            var chunk_out = Vec.[u8].new()
+            deflate_chunk_into(Vec.as_slice(buf), true, inout bw, inout chunk_out)
+            if Vec.len(chunk_out) > 0usize {
+                stream.write_all(inout out_inner, Vec.as_slice(chunk_out))?
+            }
+            W.flush(inout out_inner)?
+        }
+        move out_inner
+    }
+}
+
+impl[W: stream.Write] stream.Write for DeflateWriter[W] {
+    fn write(inout self: Self, src: view [u8]) -> usize needs Alloc fails stream.IoError {
+        if self.finished {
+            fail stream.IoError.InvalidInput
+        }
+        let n = Slice.len(src)
+        if n == 0usize {
+            return 0usize
+        }
+        var pos: usize = 0usize
+        loop {
+            if pos >= n {
+                break
+            }
+            let space = STREAM_WRITER_CHUNK - Vec.len(self.buf)
+            let rem = n - pos
+            let take = if rem < space { rem } else { space }
+            Vec.extend_from_slice(inout self.buf, Slice.sub(src, pos, pos + take))
+            pos = pos + take
+            if Vec.len(self.buf) >= STREAM_WRITER_CHUNK {
+                var bw = self.bit_w
+                var chunk_out = Vec.[u8].new()
+                deflate_chunk_into(Vec.as_slice(self.buf), false, inout bw, inout chunk_out)
+                self.bit_w = bw
+                Vec.clear(inout self.buf)
+                if Vec.len(chunk_out) > 0usize {
+                    stream.write_all(inout self.inner, Vec.as_slice(chunk_out))?
+                }
+            }
+        }
+        self.total_in = self.total_in +% u64.from(n)
+        n
+    }
+
+    fn flush(inout self: Self) needs Alloc fails stream.IoError {
+        if self.finished {
+            W.flush(inout self.inner)?
+            return
+        }
+        var bw = self.bit_w
+        var chunk_out = Vec.[u8].new()
+        if Vec.len(self.buf) > 0usize {
+            deflate_chunk_into(Vec.as_slice(self.buf), false, inout bw, inout chunk_out)
+            Vec.clear(inout self.buf)
+        }
+        // Emit a Z_SYNC_FLUSH empty stored block to byte-align the output stream.
+        bw_write_bits(inout chunk_out, inout bw, 0u32, 1u32)
+        bw_write_bits(inout chunk_out, inout bw, 0u32, 2u32)
+        bw_flush(inout chunk_out, inout bw)
+        Vec.push(inout chunk_out, 0x00u8)
+        Vec.push(inout chunk_out, 0x00u8)
+        Vec.push(inout chunk_out, 0xFFu8)
+        Vec.push(inout chunk_out, 0xFFu8)
+        self.bit_w = bw
+        stream.write_all(inout self.inner, Vec.as_slice(chunk_out))?
+        W.flush(inout self.inner)?
+    }
 }
 
 fn bytes_eq(a: view [u8], b: view [u8]) -> bool {
@@ -1035,4 +1705,109 @@ test "zlib dynamic huffman vector and error handling" {
         Vec.[u8].new()
     }
     assert(saw_single_cl)
+}
+
+@flat
+struct TinyBuf64 {
+    bytes: [u8; 64],
+}
+
+fn read_all_chunked[R: stream.Read](inout reader: R, chunk_size: usize) -> Vec[u8] needs Alloc fails stream.IoError {
+    var out = Vec.[u8].new()
+    var scratch = TinyBuf64.{ ..zeroed }
+    loop {
+        var sub = Slice.sub(Slice.as_mut(inout scratch.bytes), 0usize, chunk_size)
+        let nr = R.read(inout reader, inout sub)?
+        if nr == 0usize {
+            break
+        }
+        Vec.extend_from_slice(inout out, Slice.sub(Slice.as_view(scratch.bytes), 0usize, nr))
+    }
+    move out
+}
+
+test "streaming DeflateWriter and DeflateReader multi-chunk flush limit and leak check" {
+    var ta = mem.TestingAllocator.with_capacity(2097152usize, 4096usize)
+    with Alloc = ta {
+        // Multi-chunk streaming write with explicit sync flush and 1-byte, 7-byte, and 64-byte reads.
+        var payload = Vec.[u8].with_capacity(4096usize)
+        for i in 0usize..128usize {
+            Vec.extend_from_slice(inout payload, "streaming deflate chunk payload! ")
+            Vec.push(inout payload, u8.trunc((i & 63usize) + 32usize))
+        }
+        let pview = Vec.as_slice(payload)
+
+        var dw = DeflateWriter.[stream.Cursor].new(stream.Cursor.new())
+        let split1 = Slice.len(pview) / 3usize
+        let split2 = (Slice.len(pview) * 2usize) / 3usize
+        let _ = (stream.write_all(inout dw, Slice.sub(pview, 0usize, split1)) catch |_| assert(false))
+        let _ = (DeflateWriter.[stream.Cursor].flush(inout dw) catch |_| assert(false))
+        let _ = (stream.write_all(inout dw, Slice.sub(pview, split1, split2)) catch |_| assert(false))
+        let _ = (DeflateWriter.[stream.Cursor].flush(inout dw) catch |_| assert(false))
+        let _ = (stream.write_all(inout dw, Slice.sub(pview, split2, Slice.len(pview))) catch |_| assert(false))
+        assert(DeflateWriter.[stream.Cursor].total_in(in dw) == u64.from(Slice.len(pview)))
+        let compressed_cur = DeflateWriter.[stream.Cursor].finish(move dw) catch |_| {
+            assert(false)
+            stream.Cursor.new()
+        }
+        let cbytes = stream.Cursor.as_slice(in compressed_cur)
+
+        // One-shot inflate must accept the streamed DEFLATE output.
+        let dec_oneshot = inflate(cbytes) catch |_| {
+            assert(false)
+            Vec.[u8].new()
+        }
+        assert(bytes_eq(Vec.as_slice(dec_oneshot), pview))
+
+        // Read back with 1-byte, 7-byte, and 64-byte buffers plus stream.copy.
+        let chunk_sizes: [usize; 3] = [1usize, 7usize, 64usize]
+        for ci in 0usize..3usize {
+            var dr = DeflateReader.[stream.Cursor].new(stream.Cursor.from_bytes(cbytes))
+            let got = read_all_chunked(inout dr, chunk_sizes[ci]) catch |_| {
+                assert(false)
+                Vec.[u8].new()
+            }
+            assert(DeflateReader.[stream.Cursor].is_finished(in dr))
+            assert(DeflateReader.[stream.Cursor].total_out(in dr) == Slice.len(pview))
+            assert(bytes_eq(Vec.as_slice(got), pview))
+        }
+
+        // Compose stream.copy with DeflateReader -> stream.Cursor.
+        var dr_copy = DeflateReader.[stream.Cursor].new(stream.Cursor.from_bytes(cbytes))
+        var dst_cur = stream.Cursor.new()
+        let copied = stream.copy(inout dr_copy, inout dst_cur) catch |_| 0u64
+        assert(copied == u64.from(Slice.len(pview)))
+        assert(bytes_eq(stream.Cursor.as_slice(in dst_cur), pview))
+
+        // Decompression bomb limit check with with_max_output.
+        var dr_lim = DeflateReader.[stream.Cursor].with_max_output(
+            DeflateReader.[stream.Cursor].new(stream.Cursor.from_bytes(cbytes)),
+            64usize,
+        )
+        var saw_lim = false
+        var out_lim = Vec.[u8].new()
+        let _ = stream.read_to_end(inout dr_lim, inout out_lim) catch |e| {
+            saw_lim = stream.IoError.eq(in e, in stream.IoError.InvalidData)
+            0usize
+        }
+        assert(saw_lim)
+
+        // Empty streaming round-trip.
+        let dw_empty = DeflateWriter.[stream.Cursor].new(stream.Cursor.new())
+        var c_empty_cur = DeflateWriter.[stream.Cursor].finish(move dw_empty) catch |_| stream.Cursor.new()
+        let _ = (stream.rewind(inout c_empty_cur) catch |_| assert(false))
+        var dr_empty = DeflateReader.[stream.Cursor].new(move c_empty_cur)
+        var empty_out = Vec.[u8].new()
+        let empty_n = stream.read_to_end(inout dr_empty, inout empty_out) catch |_| 99usize
+        assert(empty_n == 0usize)
+        assert(DeflateReader.[stream.Cursor].is_finished(in dr_empty))
+    }
+    let st = mem.TestingAllocator.stats(in ta)
+    assert(st.alloc_count > 0usize)
+    assert(st.free_count == st.alloc_count)
+    assert(st.live_allocs == 0usize)
+    assert(st.live_bytes == 0usize)
+    assert(mem.TestingAllocator.double_free_count(in ta) == 0usize)
+    assert(mem.TestingAllocator.invalid_free_count(in ta) == 0usize)
+    let _ = (mem.TestingAllocator.check_leaks(in ta) catch |_| assert(false))
 }
