@@ -1,0 +1,1168 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+module std/archive/zip
+
+// Portable ZIP archive reader and writer supporting Stored and Deflated entries.
+
+import std/archive/tar as tar
+import std/compress/deflate as deflate
+import std/encoding/bin as bin
+import std/hash/crc32 as crc32
+import std/io/stream as stream
+import std/mem as mem
+import std/traits as traits
+
+const SIG_LOCAL_FILE_HDR: u32 = 0x04034B50u32
+const SIG_CENTRAL_DIR_HDR: u32 = 0x02014B50u32
+const SIG_EOCD: u32 = 0x06054B50u32
+
+const ZIP_VERSION_NEEDED: u16 = 20u16
+const ZIP_VERSION_MADE_BY: u16 = 0x0314u16
+const ZIP_FLAG_UTF8: u16 = 0x0800u16
+const ZIP_FLAG_ENCRYPTED: u16 = 0x0001u16
+const ZIP_FLAG_DATA_DESCRIPTOR: u16 = 0x0008u16
+const ZIP_FLAG_STRONG_ENCRYPTED: u16 = 0x0040u16
+const ZIP_FLAGS_ANY_ENCRYPTION: u16 = ZIP_FLAG_ENCRYPTED | ZIP_FLAG_STRONG_ENCRYPTED
+const DEFAULT_DOS_DATE: u16 = 0x0021u16
+const DEFAULT_FILE_EXT_ATTRS: u32 = 0x81A40000u32
+const DEFAULT_DIR_EXT_ATTRS: u32 = 0x41ED0010u32
+const MAX_ZIP32_U32: u64 = 0xFFFFFFFFu64
+const MAX_ZIP_U16: usize = 0xFFFFusize
+const EOCD_MIN_LEN: usize = 22usize
+const EOCD_MAX_SEARCH: usize = 65557usize
+
+// Compression method used for a ZIP archive entry.
+@flat
+pub enum CompressionMethod {
+    Stored,
+    Deflated,
+}
+
+impl CompressionMethod {
+    // Converts this compression method to its PKWARE numeric identifier.
+    pub fn to_u16(self: Self) -> u16 {
+        match self {
+            .Stored => 0u16,
+            .Deflated => 8u16,
+        }
+    }
+
+    // Converts a PKWARE numeric identifier to a supported CompressionMethod.
+    pub fn from_u16(code: u16) -> CompressionMethod fails ZipError {
+        if code == 0u16 {
+            return CompressionMethod.Stored
+        }
+        if code == 8u16 {
+            return CompressionMethod.Deflated
+        }
+        fail ZipError.UnsupportedMethod(code)
+    }
+}
+
+impl traits.Eq for CompressionMethod {
+    fn eq(in a: Self, in b: Self) -> bool {
+        match a {
+            .Stored => match b { .Stored => true, _ => false },
+            .Deflated => match b { .Deflated => true, _ => false },
+        }
+    }
+}
+
+impl traits.Display for CompressionMethod {
+    fn fmt_display(in self: Self, inout out: String) needs Alloc {
+        match self {
+            .Stored => String.push_str(inout out, "stored"),
+            .Deflated => String.push_str(inout out, "deflated"),
+        }
+    }
+}
+
+impl traits.Debug for CompressionMethod {
+    fn fmt_debug(in self: Self, inout out: String) needs Alloc {
+        match self {
+            .Stored => String.push_str(inout out, "CompressionMethod.Stored"),
+            .Deflated => String.push_str(inout out, "CompressionMethod.Deflated"),
+        }
+    }
+}
+
+// Metadata for a single ZIP central directory entry.
+pub struct ZipEntryInfo {
+    name: String,
+    method: CompressionMethod,
+    crc32: u32,
+    compressed_size: u64,
+    uncompressed_size: u64,
+    dos_time: u16,
+    dos_date: u16,
+    external_attrs: u32,
+    local_header_offset: u64,
+    comment: String,
+}
+
+impl ZipEntryInfo {
+    // Returns true when this entry's name passes archive path traversal checks.
+    pub fn is_safe_path(in self: Self) -> bool {
+        is_safe_archive_path(String.as_str(self.name))
+    }
+
+    // Returns true when this entry name ends with '/'.
+    pub fn is_dir(in self: Self) -> bool {
+        let s = String.as_str(self.name)
+        let n = Slice.len(s)
+        (n > 0usize) and (s[n - 1usize] == '/')
+    }
+}
+
+impl traits.Clone for ZipEntryInfo {
+    fn clone(in self: Self) -> Self needs Alloc {
+        Self.{
+            name: String.from_str(String.as_str(self.name)),
+            method: self.method,
+            crc32: self.crc32,
+            compressed_size: self.compressed_size,
+            uncompressed_size: self.uncompressed_size,
+            dos_time: self.dos_time,
+            dos_date: self.dos_date,
+            external_attrs: self.external_attrs,
+            local_header_offset: self.local_header_offset,
+            comment: String.from_str(String.as_str(self.comment)),
+        }
+    }
+}
+
+// Error returned when reading or writing a ZIP archive fails.
+@flat
+pub enum ZipError {
+    Io(stream.IoError),
+    InvalidArchive,
+    UnsupportedMethod(u16),
+    UnsupportedFeature,
+    CorruptHeader,
+    Crc32Mismatch,
+    SizeMismatch,
+    OutputLimitExceeded,
+    UnsafePath,
+    EntryNotFound,
+    DeflateFailed,
+    ArchiveTooLarge,
+}
+
+impl traits.Eq for ZipError {
+    fn eq(in a: Self, in b: Self) -> bool {
+        match a {
+            .Io(ia) => match b { .Io(ib) => stream.IoError.eq(in ia, in ib), _ => false },
+            .InvalidArchive => match b { .InvalidArchive => true, _ => false },
+            .UnsupportedMethod(ma) => match b { .UnsupportedMethod(mb) => ma == mb, _ => false },
+            .UnsupportedFeature => match b { .UnsupportedFeature => true, _ => false },
+            .CorruptHeader => match b { .CorruptHeader => true, _ => false },
+            .Crc32Mismatch => match b { .Crc32Mismatch => true, _ => false },
+            .SizeMismatch => match b { .SizeMismatch => true, _ => false },
+            .OutputLimitExceeded => match b { .OutputLimitExceeded => true, _ => false },
+            .UnsafePath => match b { .UnsafePath => true, _ => false },
+            .EntryNotFound => match b { .EntryNotFound => true, _ => false },
+            .DeflateFailed => match b { .DeflateFailed => true, _ => false },
+            .ArchiveTooLarge => match b { .ArchiveTooLarge => true, _ => false },
+        }
+    }
+}
+
+impl traits.Display for ZipError {
+    fn fmt_display(in self: Self, inout out: String) needs Alloc {
+        match self {
+            .Io(e) => {
+                String.push_str(inout out, "zip I/O error: ")
+                stream.IoError.fmt_display(in e, inout out)
+            }
+            .InvalidArchive => String.push_str(inout out, "invalid ZIP archive"),
+            .UnsupportedMethod(code) => {
+                String.push_str(inout out, "unsupported ZIP compression method ")
+                u16.fmt_display(in code, inout out)
+            }
+            .UnsupportedFeature => String.push_str(inout out, "unsupported ZIP archive feature"),
+            .CorruptHeader => String.push_str(inout out, "corrupt ZIP header"),
+            .Crc32Mismatch => String.push_str(inout out, "ZIP entry CRC-32 mismatch"),
+            .SizeMismatch => String.push_str(inout out, "ZIP entry size mismatch"),
+            .OutputLimitExceeded => String.push_str(inout out, "ZIP entry exceeds output size limit"),
+            .UnsafePath => String.push_str(inout out, "unsafe archive path"),
+            .EntryNotFound => String.push_str(inout out, "ZIP entry not found"),
+            .DeflateFailed => String.push_str(inout out, "ZIP DEFLATE decompression failed"),
+            .ArchiveTooLarge => String.push_str(inout out, "ZIP archive exceeds 32-bit format limits"),
+        }
+    }
+}
+
+impl traits.Debug for ZipError {
+    fn fmt_debug(in self: Self, inout out: String) needs Alloc {
+        match self {
+            .Io(e) => {
+                String.push_str(inout out, "ZipError.Io(")
+                stream.IoError.fmt_debug(in e, inout out)
+                String.push_str(inout out, ")")
+            }
+            .InvalidArchive => String.push_str(inout out, "ZipError.InvalidArchive"),
+            .UnsupportedMethod(code) => {
+                String.push_str(inout out, "ZipError.UnsupportedMethod(")
+                u16.fmt_debug(in code, inout out)
+                String.push_str(inout out, ")")
+            }
+            .UnsupportedFeature => String.push_str(inout out, "ZipError.UnsupportedFeature"),
+            .CorruptHeader => String.push_str(inout out, "ZipError.CorruptHeader"),
+            .Crc32Mismatch => String.push_str(inout out, "ZipError.Crc32Mismatch"),
+            .SizeMismatch => String.push_str(inout out, "ZipError.SizeMismatch"),
+            .OutputLimitExceeded => String.push_str(inout out, "ZipError.OutputLimitExceeded"),
+            .UnsafePath => String.push_str(inout out, "ZipError.UnsafePath"),
+            .EntryNotFound => String.push_str(inout out, "ZipError.EntryNotFound"),
+            .DeflateFailed => String.push_str(inout out, "ZipError.DeflateFailed"),
+            .ArchiveTooLarge => String.push_str(inout out, "ZipError.ArchiveTooLarge"),
+        }
+    }
+}
+
+// Re-exports tar's safe relative path check so ZIP and TAR enforce identical path traversal rules.
+pub fn is_safe_archive_path(path: Str) -> bool {
+    tar.is_safe_archive_path(path)
+}
+
+@flat
+struct ZipEntryRec {
+    name_off: usize,
+    name_len: usize,
+    comment_off: usize,
+    comment_len: usize,
+    method: CompressionMethod,
+    crc32: u32,
+    compressed_size: u64,
+    uncompressed_size: u64,
+    dos_time: u16,
+    dos_date: u16,
+    external_attrs: u32,
+    local_header_offset: u64,
+}
+
+@flat
+struct LocalHdrBuf {
+    bytes: [u8; 30],
+}
+
+@flat
+struct CentralHdrBuf {
+    bytes: [u8; 46],
+}
+
+@flat
+struct EocdBuf {
+    bytes: [u8; 22],
+}
+
+// Streaming ZIP archive writer targeting any W implementing std/io/stream.Write.
+pub struct ZipWriter[W] {
+    inner: W,
+    written: u64,
+    entries: Vec[ZipEntryRec],
+    text_pool: Vec[u8],
+    archive_comment: String,
+    finished: bool,
+}
+
+impl[W: stream.Write] ZipWriter[W] {
+    // Creates a ZIP archive writer targeting inner.
+    pub fn new(move inner: W) -> Self {
+        Self.{
+            inner: move inner,
+            written: 0u64,
+            entries: Vec.[ZipEntryRec].new(),
+            text_pool: Vec.[u8].new(),
+            archive_comment: String.new(),
+            finished: false,
+        }
+    }
+
+    // Sets the archive-level EOCD comment (at most 65535 bytes).
+    pub fn set_comment(inout self: Self, comment: Str) needs Alloc fails ZipError {
+        if Slice.len(comment) > MAX_ZIP_U16 {
+            fail ZipError.ArchiveTooLarge
+        }
+        self.archive_comment = String.from_str(comment)
+    }
+
+    // Appends a file entry using Stored or Deflated compression with default metadata.
+    pub fn add_file(
+        inout self: Self,
+        name: Str,
+        data: view [u8],
+        method: CompressionMethod,
+    ) needs Alloc fails ZipError {
+        Self.add_file_with_options(
+            inout self,
+            name,
+            data,
+            method,
+            0u16,
+            DEFAULT_DOS_DATE,
+            DEFAULT_FILE_EXT_ATTRS,
+            "",
+        )?
+    }
+
+    // Appends a file entry with explicit DOS timestamp, external attributes, and entry comment.
+    pub fn add_file_with_options(
+        inout self: Self,
+        name: Str,
+        data: view [u8],
+        method: CompressionMethod,
+        dos_time: u16,
+        dos_date: u16,
+        external_attrs: u32,
+        comment: Str,
+    ) needs Alloc fails ZipError {
+        if self.finished {
+            fail ZipError.InvalidArchive
+        }
+        if !is_safe_archive_path(name) {
+            fail ZipError.UnsafePath
+        }
+        let name_len = Slice.len(name)
+        let comment_len = Slice.len(comment)
+        if (name_len > MAX_ZIP_U16) or (comment_len > MAX_ZIP_U16) {
+            fail ZipError.ArchiveTooLarge
+        }
+        if Vec.len(self.entries) >= (MAX_ZIP_U16 - 1usize) {
+            fail ZipError.ArchiveTooLarge
+        }
+        let uncomp_u64 = u64.from(Slice.len(data))
+        if (uncomp_u64 >= MAX_ZIP32_U32) or (self.written >= MAX_ZIP32_U32) {
+            fail ZipError.ArchiveTooLarge
+        }
+
+        let crc = crc32.ieee(data)
+        var comp_buf = Vec.[u8].new()
+        let is_deflated = match method {
+            .Deflated => true,
+            .Stored => false,
+        }
+        if is_deflated {
+            comp_buf = deflate.deflate(data)
+        }
+        let comp_slice = if is_deflated { Vec.as_slice(comp_buf) } else { data }
+        let comp_u64 = u64.from(Slice.len(comp_slice))
+        if comp_u64 >= MAX_ZIP32_U32 {
+            fail ZipError.ArchiveTooLarge
+        }
+        let entry_bytes = 30u64 + u64.from(name_len) + comp_u64
+        if entry_bytes >= (MAX_ZIP32_U32 - self.written) {
+            fail ZipError.ArchiveTooLarge
+        }
+
+        let local_off = self.written
+        var lhdr = LocalHdrBuf.{ ..zeroed }
+        {
+            var ms = Slice.as_mut(inout lhdr.bytes)
+            bin.write_u32_le(inout ms, 0usize, SIG_LOCAL_FILE_HDR)
+            bin.write_u16_le(inout ms, 4usize, ZIP_VERSION_NEEDED)
+            bin.write_u16_le(inout ms, 6usize, ZIP_FLAG_UTF8)
+            bin.write_u16_le(inout ms, 8usize, CompressionMethod.to_u16(method))
+            bin.write_u16_le(inout ms, 10usize, dos_time)
+            bin.write_u16_le(inout ms, 12usize, dos_date)
+            bin.write_u32_le(inout ms, 14usize, crc)
+            bin.write_u32_le(inout ms, 18usize, u32.trunc(comp_u64))
+            bin.write_u32_le(inout ms, 22usize, u32.trunc(uncomp_u64))
+            bin.write_u16_le(inout ms, 26usize, u16.trunc(name_len))
+            bin.write_u16_le(inout ms, 28usize, 0u16)
+        }
+
+        stream.write_all(inout self.inner, Slice.as_view(lhdr.bytes)) catch |e| {
+            fail ZipError.Io(e)
+        }
+        stream.write_all(inout self.inner, name) catch |e| {
+            fail ZipError.Io(e)
+        }
+        if Slice.len(comp_slice) > 0usize {
+            stream.write_all(inout self.inner, comp_slice) catch |e| {
+                fail ZipError.Io(e)
+            }
+        }
+        self.written = self.written + 30u64 + u64.from(name_len) + comp_u64
+
+        let name_off = Vec.len(self.text_pool)
+        Vec.extend_from_slice(inout self.text_pool, name)
+        let comment_off = Vec.len(self.text_pool)
+        if comment_len > 0usize {
+            Vec.extend_from_slice(inout self.text_pool, comment)
+        }
+
+        Vec.push(inout self.entries, ZipEntryRec.{
+            name_off: name_off,
+            name_len: name_len,
+            comment_off: comment_off,
+            comment_len: comment_len,
+            method: method,
+            crc32: crc,
+            compressed_size: comp_u64,
+            uncompressed_size: uncomp_u64,
+            dos_time: dos_time,
+            dos_date: dos_date,
+            external_attrs: external_attrs,
+            local_header_offset: local_off,
+        })
+    }
+
+    // Appends a directory entry (adding a trailing '/' if absent).
+    pub fn add_directory(inout self: Self, name: Str) needs Alloc fails ZipError {
+        if !is_safe_archive_path(name) {
+            fail ZipError.UnsafePath
+        }
+        let n = Slice.len(name)
+        if (n > 0usize) and (name[n - 1usize] == '/') {
+            Self.add_file_with_options(
+                inout self,
+                name,
+                "",
+                CompressionMethod.Stored,
+                0u16,
+                DEFAULT_DOS_DATE,
+                DEFAULT_DIR_EXT_ATTRS,
+                "",
+            )?
+            return
+        }
+        var dir_name = String.with_capacity(n + 1usize)
+        String.push_str(inout dir_name, name)
+        String.push_str(inout dir_name, "/")
+        Self.add_file_with_options(
+            inout self,
+            String.as_str(dir_name),
+            "",
+            CompressionMethod.Stored,
+            0u16,
+            DEFAULT_DOS_DATE,
+            DEFAULT_DIR_EXT_ATTRS,
+            "",
+        )?
+    }
+
+    // Writes the central directory and EOCD record, flushes inner, and returns it.
+    pub fn finish(move self: Self) -> W needs Alloc fails ZipError {
+        let Self { inner, written, entries, text_pool, archive_comment, finished } = move self
+        var out_inner = move inner
+        if !finished {
+            let cd_offset = written
+            let count = Vec.len(entries)
+            if (cd_offset >= MAX_ZIP32_U32) or (count >= MAX_ZIP_U16) {
+                fail ZipError.ArchiveTooLarge
+            }
+            // Pre-compute total central directory size before writing any bytes.
+            var cd_size: u64 = 0u64
+            for i in 0usize..count {
+                let rec = entries[i]
+                let rec_len = 46u64 + u64.from(rec.name_len) + u64.from(rec.comment_len)
+                if rec_len >= (MAX_ZIP32_U32 - cd_size) {
+                    fail ZipError.ArchiveTooLarge
+                }
+                cd_size = cd_size + rec_len
+            }
+            let pool_view = Vec.as_slice(text_pool)
+            for i in 0usize..count {
+                let rec = entries[i]
+                var chdr = CentralHdrBuf.{ ..zeroed }
+                {
+                    var ms = Slice.as_mut(inout chdr.bytes)
+                    bin.write_u32_le(inout ms, 0usize, SIG_CENTRAL_DIR_HDR)
+                    bin.write_u16_le(inout ms, 4usize, ZIP_VERSION_MADE_BY)
+                    bin.write_u16_le(inout ms, 6usize, ZIP_VERSION_NEEDED)
+                    bin.write_u16_le(inout ms, 8usize, ZIP_FLAG_UTF8)
+                    bin.write_u16_le(inout ms, 10usize, CompressionMethod.to_u16(rec.method))
+                    bin.write_u16_le(inout ms, 12usize, rec.dos_time)
+                    bin.write_u16_le(inout ms, 14usize, rec.dos_date)
+                    bin.write_u32_le(inout ms, 16usize, rec.crc32)
+                    bin.write_u32_le(inout ms, 20usize, u32.trunc(rec.compressed_size))
+                    bin.write_u32_le(inout ms, 24usize, u32.trunc(rec.uncompressed_size))
+                    bin.write_u16_le(inout ms, 28usize, u16.trunc(rec.name_len))
+                    bin.write_u16_le(inout ms, 30usize, 0u16)
+                    bin.write_u16_le(inout ms, 32usize, u16.trunc(rec.comment_len))
+                    bin.write_u16_le(inout ms, 34usize, 0u16)
+                    bin.write_u16_le(inout ms, 36usize, 0u16)
+                    bin.write_u32_le(inout ms, 38usize, rec.external_attrs)
+                    bin.write_u32_le(inout ms, 42usize, u32.trunc(rec.local_header_offset))
+                }
+                stream.write_all(inout out_inner, Slice.as_view(chdr.bytes)) catch |e| {
+                    fail ZipError.Io(e)
+                }
+                let nslice = Slice.sub(pool_view, rec.name_off, rec.name_off + rec.name_len)
+                stream.write_all(inout out_inner, nslice) catch |e| {
+                    fail ZipError.Io(e)
+                }
+                if rec.comment_len > 0usize {
+                    let cslice = Slice.sub(pool_view, rec.comment_off, rec.comment_off + rec.comment_len)
+                    stream.write_all(inout out_inner, cslice) catch |e| {
+                        fail ZipError.Io(e)
+                    }
+                }
+            }
+
+            let comment_bytes = String.as_bytes(archive_comment)
+            let clen = Slice.len(comment_bytes)
+            var eocd = EocdBuf.{ ..zeroed }
+            {
+                var ms = Slice.as_mut(inout eocd.bytes)
+                bin.write_u32_le(inout ms, 0usize, SIG_EOCD)
+                bin.write_u16_le(inout ms, 4usize, 0u16)
+                bin.write_u16_le(inout ms, 6usize, 0u16)
+                bin.write_u16_le(inout ms, 8usize, u16.trunc(count))
+                bin.write_u16_le(inout ms, 10usize, u16.trunc(count))
+                bin.write_u32_le(inout ms, 12usize, u32.trunc(cd_size))
+                bin.write_u32_le(inout ms, 16usize, u32.trunc(cd_offset))
+                bin.write_u16_le(inout ms, 20usize, u16.trunc(clen))
+            }
+            stream.write_all(inout out_inner, Slice.as_view(eocd.bytes)) catch |e| {
+                fail ZipError.Io(e)
+            }
+            if clen > 0usize {
+                stream.write_all(inout out_inner, comment_bytes) catch |e| {
+                    fail ZipError.Io(e)
+                }
+            }
+            W.flush(inout out_inner) catch |e| {
+                fail ZipError.Io(e)
+            }
+        }
+        move out_inner
+    }
+}
+
+// Finishes a Cursor-backed ZipWriter and returns the resulting archive bytes directly as a Vec[u8].
+pub fn finish_to_vec(move writer: ZipWriter[stream.Cursor]) -> Vec[u8] needs Alloc fails ZipError {
+    let cur = ZipWriter.[stream.Cursor].finish(move writer)?
+    stream.Cursor.into_inner(move cur)
+}
+
+// ---- ZipReader ----
+
+// In-memory ZIP archive reader with central directory validation, CRC-32 checks, and output limits.
+pub struct ZipReader {
+    data: Vec[u8],
+    entries: Vec[ZipEntryRec],
+    cd_offset: u64,
+    comment_off: usize,
+    comment_len: usize,
+    max_output_bytes: usize,
+}
+
+fn find_eocd(data: view [u8]) -> usize fails ZipError {
+    let n = Slice.len(data)
+    if n < EOCD_MIN_LEN {
+        fail ZipError.InvalidArchive
+    }
+    let min_pos = if n > EOCD_MAX_SEARCH { n - EOCD_MAX_SEARCH } else { 0usize }
+    var pos = n - EOCD_MIN_LEN
+    loop {
+        if bin.read_u32_le(data, pos) == SIG_EOCD {
+            let clen = usize.from(bin.read_u16_le(data, pos + 20usize))
+            if (pos + EOCD_MIN_LEN + clen) == n {
+                return pos
+            }
+        }
+        if pos <= min_pos {
+            break
+        }
+        pos = pos - 1usize
+    }
+    fail ZipError.InvalidArchive
+}
+
+impl ZipReader {
+    // Creates an empty ZipReader with zero entries.
+    pub fn empty() -> Self {
+        Self.{
+            data: Vec.[u8].new(),
+            entries: Vec.[ZipEntryRec].new(),
+            cd_offset: 0u64,
+            comment_off: 0usize,
+            comment_len: 0usize,
+            max_output_bytes: deflate.DEFAULT_MAX_OUTPUT,
+        }
+    }
+
+    // Opens a ZIP archive from an owned byte vector and parses its EOCD and central directory.
+    pub fn from_vec(move data: Vec[u8]) -> Self needs Alloc fails ZipError {
+        var entries = Vec.[ZipEntryRec].new()
+        var cd_off_val: u64 = 0u64
+        var comment_off: usize = 0usize
+        var comment_len: usize = 0usize
+
+        {
+            let dv = Vec.as_slice(data)
+            let eocd_pos = find_eocd(dv)?
+            let disk_num = bin.read_u16_le(dv, eocd_pos + 4usize)
+            let cd_disk = bin.read_u16_le(dv, eocd_pos + 6usize)
+            let disk_entries = bin.read_u16_le(dv, eocd_pos + 8usize)
+            let total_entries = bin.read_u16_le(dv, eocd_pos + 10usize)
+            let cd_size = u64.from(bin.read_u32_le(dv, eocd_pos + 12usize))
+            let cd_offset = u64.from(bin.read_u32_le(dv, eocd_pos + 16usize))
+            let clen = usize.from(bin.read_u16_le(dv, eocd_pos + 20usize))
+
+            if (disk_num == 0xFFFFu16) or (cd_disk == 0xFFFFu16) or
+                (disk_entries == 0xFFFFu16) or (total_entries == 0xFFFFu16) or
+                (cd_size == MAX_ZIP32_U32) or (cd_offset == MAX_ZIP32_U32) {
+                fail ZipError.UnsupportedFeature
+            }
+            if (disk_num != 0u16) or (cd_disk != 0u16) or (disk_entries != total_entries) {
+                fail ZipError.UnsupportedFeature
+            }
+            let eocd_u64 = u64.from(eocd_pos)
+            if (cd_offset > eocd_u64) or (cd_size > (eocd_u64 - cd_offset)) {
+                fail ZipError.CorruptHeader
+            }
+
+            cd_off_val = cd_offset
+            comment_off = eocd_pos + EOCD_MIN_LEN
+            comment_len = clen
+
+            let cd_end = usize.trunc(cd_offset + cd_size)
+            var pos = usize.trunc(cd_offset)
+            let num_entries = usize.from(total_entries)
+            for _ in 0usize..num_entries {
+                if (cd_end - pos) < 46usize {
+                    fail ZipError.CorruptHeader
+                }
+                if bin.read_u32_le(dv, pos) != SIG_CENTRAL_DIR_HDR {
+                    fail ZipError.CorruptHeader
+                }
+                let flags = bin.read_u16_le(dv, pos + 8usize)
+                if (flags & ZIP_FLAGS_ANY_ENCRYPTION) != 0u16 {
+                    fail ZipError.UnsupportedFeature
+                }
+                let method_raw = bin.read_u16_le(dv, pos + 10usize)
+                let method = CompressionMethod.from_u16(method_raw)?
+                let dos_time = bin.read_u16_le(dv, pos + 12usize)
+                let dos_date = bin.read_u16_le(dv, pos + 14usize)
+                let crc = bin.read_u32_le(dv, pos + 16usize)
+                let comp_sz = u64.from(bin.read_u32_le(dv, pos + 20usize))
+                let uncomp_sz = u64.from(bin.read_u32_le(dv, pos + 24usize))
+                let nlen = usize.from(bin.read_u16_le(dv, pos + 28usize))
+                let elen = usize.from(bin.read_u16_le(dv, pos + 30usize))
+                let cmlen = usize.from(bin.read_u16_le(dv, pos + 32usize))
+                let disk_start = bin.read_u16_le(dv, pos + 34usize)
+                if disk_start != 0u16 {
+                    fail ZipError.UnsupportedFeature
+                }
+                let ext_attrs = bin.read_u32_le(dv, pos + 38usize)
+                let local_off = u64.from(bin.read_u32_le(dv, pos + 42usize))
+
+                if (comp_sz == MAX_ZIP32_U32) or (uncomp_sz == MAX_ZIP32_U32) or (local_off == MAX_ZIP32_U32) {
+                    fail ZipError.UnsupportedFeature
+                }
+                let var_len = nlen + elen + cmlen
+                if var_len > (cd_end - (pos + 46usize)) {
+                    fail ZipError.CorruptHeader
+                }
+                let name_off = pos + 46usize
+                let cm_off = name_off + nlen + elen
+                Vec.push(inout entries, ZipEntryRec.{
+                    name_off: name_off,
+                    name_len: nlen,
+                    comment_off: cm_off,
+                    comment_len: cmlen,
+                    method: method,
+                    crc32: crc,
+                    compressed_size: comp_sz,
+                    uncompressed_size: uncomp_sz,
+                    dos_time: dos_time,
+                    dos_date: dos_date,
+                    external_attrs: ext_attrs,
+                    local_header_offset: local_off,
+                })
+                pos = pos + 46usize + var_len
+            }
+            if pos != cd_end {
+                fail ZipError.CorruptHeader
+            }
+        }
+
+        Self.{
+            data: move data,
+            entries: move entries,
+            cd_offset: cd_off_val,
+            comment_off: comment_off,
+            comment_len: comment_len,
+            max_output_bytes: deflate.DEFAULT_MAX_OUTPUT,
+        }
+    }
+
+    // Opens a ZIP archive by copying a byte slice.
+    pub fn from_bytes(data: view [u8]) -> Self needs Alloc fails ZipError {
+        var copy = Vec.[u8].with_capacity(Slice.len(data))
+        Vec.extend_from_slice(inout copy, data)
+        Self.from_vec(move copy)?
+    }
+
+    // Configures the default maximum uncompressed byte size allowed per entry read.
+    pub fn with_max_output(move self: Self, max_bytes: usize) -> Self {
+        var s = move self
+        s.max_output_bytes = max_bytes
+        move s
+    }
+
+    // Returns the number of entries in the central directory.
+    pub fn len(in self: Self) -> usize {
+        Vec.len(self.entries)
+    }
+
+    // Returns true when the archive contains zero entries.
+    pub fn is_empty(in self: Self) -> bool {
+        Vec.len(self.entries) == 0usize
+    }
+
+    // Returns the archive-level EOCD comment.
+    pub fn comment(in self: Self) -> Str {
+        Slice.sub(Vec.as_slice(self.data), self.comment_off, self.comment_off + self.comment_len)
+    }
+
+    // Returns metadata for the entry at index.
+    pub fn entry_at(in self: Self, index: usize) -> ZipEntryInfo needs Alloc fails ZipError {
+        if index >= Vec.len(self.entries) {
+            fail ZipError.EntryNotFound
+        }
+        let rec = self.entries[index]
+        let dv = Vec.as_slice(self.data)
+        let name_s = Slice.sub(dv, rec.name_off, rec.name_off + rec.name_len)
+        let cm_s = Slice.sub(dv, rec.comment_off, rec.comment_off + rec.comment_len)
+        ZipEntryInfo.{
+            name: String.from_str(name_s),
+            method: rec.method,
+            crc32: rec.crc32,
+            compressed_size: rec.compressed_size,
+            uncompressed_size: rec.uncompressed_size,
+            dos_time: rec.dos_time,
+            dos_date: rec.dos_date,
+            external_attrs: rec.external_attrs,
+            local_header_offset: rec.local_header_offset,
+            comment: String.from_str(cm_s),
+        }
+    }
+
+    // Finds the first central directory entry whose name equals name.
+    pub fn find_entry(in self: Self, name: Str) -> Option[usize] {
+        let count = Vec.len(self.entries)
+        let dv = Vec.as_slice(self.data)
+        for i in 0usize..count {
+            let rec = self.entries[i]
+            let s = Slice.sub(dv, rec.name_off, rec.name_off + rec.name_len)
+            if s == name {
+                return Option.[usize].Some(i)
+            }
+        }
+        Option.[usize].None
+    }
+
+    // Reads and verifies entry index using an explicit decompression output limit.
+    pub fn read_entry_limited(
+        in self: Self,
+        index: usize,
+        max_output_bytes: usize,
+    ) -> Vec[u8] needs Alloc fails ZipError {
+        if index >= Vec.len(self.entries) {
+            fail ZipError.EntryNotFound
+        }
+        let rec = self.entries[index]
+        let dv = Vec.as_slice(self.data)
+        let name_s = Slice.sub(dv, rec.name_off, rec.name_off + rec.name_len)
+        if !is_safe_archive_path(name_s) {
+            fail ZipError.UnsafePath
+        }
+        if rec.uncompressed_size > u64.from(max_output_bytes) {
+            fail ZipError.OutputLimitExceeded
+        }
+        if (rec.local_header_offset > self.cd_offset) or ((self.cd_offset - rec.local_header_offset) < 30u64) {
+            fail ZipError.CorruptHeader
+        }
+        let lpos = usize.trunc(rec.local_header_offset)
+        if bin.read_u32_le(dv, lpos) != SIG_LOCAL_FILE_HDR {
+            fail ZipError.CorruptHeader
+        }
+        let lflags = bin.read_u16_le(dv, lpos + 6usize)
+        if (lflags & ZIP_FLAGS_ANY_ENCRYPTION) != 0u16 {
+            fail ZipError.UnsupportedFeature
+        }
+        let lmethod = bin.read_u16_le(dv, lpos + 8usize)
+        if lmethod != CompressionMethod.to_u16(rec.method) {
+            fail ZipError.CorruptHeader
+        }
+        let lcrc = bin.read_u32_le(dv, lpos + 14usize)
+        let lcomp = u64.from(bin.read_u32_le(dv, lpos + 18usize))
+        let luncomp = u64.from(bin.read_u32_le(dv, lpos + 22usize))
+        let lnlen = u64.from(bin.read_u16_le(dv, lpos + 26usize))
+        let lelen = u64.from(bin.read_u16_le(dv, lpos + 28usize))
+        let hdr_total = 30u64 + lnlen + lelen
+        if hdr_total > (self.cd_offset - rec.local_header_offset) {
+            fail ZipError.CorruptHeader
+        }
+        let lname_start = lpos + 30usize
+        let lname = Slice.sub(dv, lname_start, lname_start + usize.trunc(lnlen))
+        if lname != name_s {
+            fail ZipError.CorruptHeader
+        }
+        if (lflags & ZIP_FLAG_DATA_DESCRIPTOR) == 0u16 {
+            if (lcrc != rec.crc32) or (lcomp != rec.compressed_size) or (luncomp != rec.uncompressed_size) {
+                fail ZipError.CorruptHeader
+            }
+        }
+        let data_off = rec.local_header_offset + hdr_total
+        if rec.compressed_size > (self.cd_offset - data_off) {
+            fail ZipError.CorruptHeader
+        }
+        let dstart = usize.trunc(data_off)
+        let dend = usize.trunc(data_off + rec.compressed_size)
+        let raw_payload = Slice.sub(dv, dstart, dend)
+
+        var out = Vec.[u8].new()
+        match rec.method {
+            .Stored => {
+                if rec.compressed_size != rec.uncompressed_size {
+                    fail ZipError.SizeMismatch
+                }
+                Vec.extend_from_slice(inout out, raw_payload)
+            }
+            .Deflated => {
+                let inflate_cap = usize.trunc(rec.uncompressed_size)
+                out = (deflate.inflate_limited(raw_payload, inflate_cap) catch |e| {
+                    match e {
+                        .OutputLimitExceeded => {
+                            if rec.uncompressed_size < u64.from(max_output_bytes) {
+                                fail ZipError.SizeMismatch
+                            }
+                            fail ZipError.OutputLimitExceeded
+                        }
+                        _ => fail ZipError.DeflateFailed,
+                    }
+                })
+            }
+        }
+
+        if u64.from(Vec.len(out)) != rec.uncompressed_size {
+            fail ZipError.SizeMismatch
+        }
+        let got_crc = crc32.ieee(Vec.as_slice(out))
+        if got_crc != rec.crc32 {
+            fail ZipError.Crc32Mismatch
+        }
+        move out
+    }
+
+    // Reads and verifies entry index using this reader's configured max_output_bytes limit.
+    pub fn read_entry(in self: Self, index: usize) -> Vec[u8] needs Alloc fails ZipError {
+        Self.read_entry_limited(in self, index, self.max_output_bytes)?
+    }
+
+    // Looks up an entry by name and reads its verified payload.
+    pub fn read_entry_by_name(in self: Self, name: Str) -> Vec[u8] needs Alloc fails ZipError {
+        match Self.find_entry(in self, name) {
+            .Some(idx) => Self.read_entry(in self, idx)?,
+            .None => fail ZipError.EntryNotFound,
+        }
+    }
+}
+
+// ---- Inline Tests ----
+
+fn zip_bytes_eq(a: view [u8], b: view [u8]) -> bool {
+    let n = Slice.len(a)
+    if n != Slice.len(b) {
+        return false
+    }
+    for i in 0usize..n {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+test "zip round-trip stored deflated directories comments bomb cap crc and path traversal" {
+    var ta = mem.TestingAllocator.with_capacity(2097152usize, 4096usize)
+    with Alloc = ta {
+        var rep = Vec.[u8].with_capacity(2048usize)
+        for _ in 0usize..64usize {
+            Vec.extend_from_slice(inout rep, "ZIP deflated entry payload test! ")
+        }
+
+        var zw = ZipWriter.[stream.Cursor].new(stream.Cursor.new())
+        let _ = (ZipWriter.[stream.Cursor].set_comment(inout zw, "Stria archive comment") catch |_| assert(false))
+        let _ = (ZipWriter.[stream.Cursor].add_directory(inout zw, "assets") catch |_| assert(false))
+        let _ = (ZipWriter.[stream.Cursor].add_file(inout zw, "assets/plain.txt", "stored hello", CompressionMethod.Stored) catch |_| assert(false))
+        let _ = (ZipWriter.[stream.Cursor].add_file_with_options(
+            inout zw,
+            "assets/compressed.txt",
+            Vec.as_slice(rep),
+            CompressionMethod.Deflated,
+            0x4820u16,
+            0x5821u16,
+            DEFAULT_FILE_EXT_ATTRS,
+            "entry note",
+            ) catch |_| assert(false))
+
+        // Writer rejects path traversal attempts immediately.
+        var saw_w_unsafe = false
+        let _ = (ZipWriter.[stream.Cursor].add_file(inout zw, "../escape.txt", "no", CompressionMethod.Stored) catch |e| {
+            saw_w_unsafe = ZipError.eq(in e, in ZipError.UnsafePath)
+        })
+        assert(saw_w_unsafe)
+
+        let archive = finish_to_vec(move zw) catch |_| {
+            assert(false)
+            Vec.[u8].new()
+        }
+
+        let zr = ZipReader.from_bytes(Vec.as_slice(archive)) catch |_| {
+            assert(false)
+            ZipReader.from_vec(Vec.[u8].new()) catch |_| {
+                assert(false)
+                ZipReader.{
+                    data: Vec.[u8].new(),
+                    entries: Vec.[ZipEntryRec].new(),
+                    cd_offset: 0u64,
+                    comment_off: 0usize,
+                    comment_len: 0usize,
+                    max_output_bytes: 0usize,
+                }
+            }
+        }
+
+        assert(ZipReader.len(in zr) == 3usize)
+        assert(!ZipReader.is_empty(in zr))
+        assert(ZipReader.comment(in zr) == "Stria archive comment")
+
+        let e0 = ZipReader.entry_at(in zr, 0usize) catch |_| {
+            assert(false)
+            ZipEntryInfo.{
+                name: String.new(),
+                method: CompressionMethod.Stored,
+                crc32: 0u32,
+                compressed_size: 0u64,
+                uncompressed_size: 0u64,
+                dos_time: 0u16,
+                dos_date: 0u16,
+                external_attrs: 0u32,
+                local_header_offset: 0u64,
+                comment: String.new(),
+            }
+        }
+        assert((String.as_str(e0.name) == "assets/") and ZipEntryInfo.is_dir(in e0) and ZipEntryInfo.is_safe_path(in e0))
+
+        let plain = ZipReader.read_entry_by_name(in zr, "assets/plain.txt") catch |_| Vec.[u8].new()
+        assert(zip_bytes_eq(Vec.as_slice(plain), "stored hello"))
+
+        let comp_idx = match ZipReader.find_entry(in zr, "assets/compressed.txt") {
+            .Some(idx) => idx,
+            .None => {
+                assert(false)
+                0usize
+            }
+        }
+        let e2 = ZipReader.entry_at(in zr, comp_idx) catch |_| ZipEntryInfo.clone(in e0)
+        assert(CompressionMethod.eq(in e2.method, in CompressionMethod.Deflated))
+        assert(e2.compressed_size < 200u64)
+        assert(e2.uncompressed_size == u64.from(Vec.len(rep)))
+        assert(String.as_str(e2.comment) == "entry note")
+        let dec = ZipReader.read_entry(in zr, comp_idx) catch |_| Vec.[u8].new()
+        assert(zip_bytes_eq(Vec.as_slice(dec), Vec.as_slice(rep)))
+
+        // Zip bomb output limit enforcement.
+        var saw_bomb = false
+        let _ = ZipReader.read_entry_limited(in zr, comp_idx, 64usize) catch |e| {
+            saw_bomb = ZipError.eq(in e, in ZipError.OutputLimitExceeded)
+            Vec.[u8].new()
+        }
+        assert(saw_bomb)
+
+        // Corrupted CRC-32 detection.
+        var bad_crc = Vec.[u8].new()
+        Vec.extend_from_slice(inout bad_crc, Vec.as_slice(archive))
+        let plain_idx = match ZipReader.find_entry(in zr, "assets/plain.txt") {
+            .Some(i) => i,
+            .None => {
+                assert(false)
+                0usize
+            }
+        }
+        let e1 = ZipReader.entry_at(in zr, plain_idx) catch |_| ZipEntryInfo.clone(in e0)
+        let data_byte_pos = usize.trunc(e1.local_header_offset) + 30usize + String.len(e1.name)
+        bad_crc[data_byte_pos] = bad_crc[data_byte_pos] ^ 0xFFu8
+        let zr_bad_crc = ZipReader.from_vec(move bad_crc) catch |_| {
+            assert(false)
+            ZipReader.from_bytes(Vec.as_slice(archive)) catch |_| {
+                assert(false)
+                ZipReader.{
+                    data: Vec.[u8].new(),
+                    entries: Vec.[ZipEntryRec].new(),
+                    cd_offset: 0u64,
+                    comment_off: 0usize,
+                    comment_len: 0usize,
+                    max_output_bytes: 0usize,
+                }
+            }
+        }
+        var saw_crc = false
+        let _ = ZipReader.read_entry(in zr_bad_crc, plain_idx) catch |e| {
+            saw_crc = ZipError.eq(in e, in ZipError.Crc32Mismatch)
+            Vec.[u8].new()
+        }
+        assert(saw_crc)
+
+        // Path traversal detection in ZipReader by mutating "aa/evil.txt" to "../evil.txt" in raw archive bytes.
+        var zw_trav = ZipWriter.[stream.Cursor].new(stream.Cursor.new())
+        let _ = (ZipWriter.[stream.Cursor].add_file(inout zw_trav, "aa/evil.txt", "boom", CompressionMethod.Stored) catch |_| assert(false))
+        var trav_bytes = finish_to_vec(move zw_trav) catch |_| Vec.[u8].new()
+        let tlen = Vec.len(trav_bytes)
+        for p in 0usize..(tlen - 2usize) {
+            if (trav_bytes[p] == 'a') and (trav_bytes[p + 1usize] == 'a') and (trav_bytes[p + 2usize] == '/') {
+                trav_bytes[p] = '.'
+                trav_bytes[p + 1usize] = '.'
+            }
+        }
+        let zr_trav = ZipReader.from_vec(move trav_bytes) catch |_| {
+            assert(false)
+            ZipReader.{
+                data: Vec.[u8].new(),
+                entries: Vec.[ZipEntryRec].new(),
+                cd_offset: 0u64,
+                comment_off: 0usize,
+                comment_len: 0usize,
+                max_output_bytes: 0usize,
+            }
+        }
+        var saw_r_unsafe = false
+        let _ = ZipReader.read_entry(in zr_trav, 0usize) catch |e| {
+            saw_r_unsafe = ZipError.eq(in e, in ZipError.UnsafePath)
+            Vec.[u8].new()
+        }
+        assert(saw_r_unsafe)
+
+        // Parser-differential checks: local/central mismatches and encryption flags fail cleanly.
+        var zw_diff = ZipWriter.[stream.Cursor].new(stream.Cursor.new())
+        let _ = (ZipWriter.[stream.Cursor].add_file(inout zw_diff, "safe.txt", "payload-for-diff-test!", CompressionMethod.Deflated) catch |_| assert(false))
+        let base_zip = finish_to_vec(move zw_diff) catch |_| {
+            assert(false)
+            Vec.[u8].new()
+        }
+
+        // Local filename mismatch vs central directory.
+        var bad_lname = Vec.[u8].new()
+        Vec.extend_from_slice(inout bad_lname, Vec.as_slice(base_zip))
+        bad_lname[30usize] = 'X'
+        let zr_lname = ZipReader.from_vec(move bad_lname) catch |_| {
+            assert(false)
+            ZipReader.empty()
+        }
+        var saw_lname = false
+        let _ = ZipReader.read_entry(in zr_lname, 0usize) catch |e| {
+            saw_lname = ZipError.eq(in e, in ZipError.CorruptHeader)
+            Vec.[u8].new()
+        }
+        assert(saw_lname)
+
+        // Local compression method mismatch.
+        var bad_lmeth = Vec.[u8].new()
+        Vec.extend_from_slice(inout bad_lmeth, Vec.as_slice(base_zip))
+        bad_lmeth[8usize] = 0u8
+        let zr_lmeth = ZipReader.from_vec(move bad_lmeth) catch |_| {
+            assert(false)
+            ZipReader.empty()
+        }
+        var saw_lmeth = false
+        let _ = ZipReader.read_entry(in zr_lmeth, 0usize) catch |e| {
+            saw_lmeth = ZipError.eq(in e, in ZipError.CorruptHeader)
+            Vec.[u8].new()
+        }
+        assert(saw_lmeth)
+
+        // Local CRC mismatch when data-descriptor bit 3 is clear.
+        var bad_lcrc = Vec.[u8].new()
+        Vec.extend_from_slice(inout bad_lcrc, Vec.as_slice(base_zip))
+        bad_lcrc[14usize] = bad_lcrc[14usize] ^ 0xFFu8
+        let zr_lcrc = ZipReader.from_vec(move bad_lcrc) catch |_| {
+            assert(false)
+            ZipReader.empty()
+        }
+        var saw_lcrc = false
+        let _ = ZipReader.read_entry(in zr_lcrc, 0usize) catch |e| {
+            saw_lcrc = ZipError.eq(in e, in ZipError.CorruptHeader)
+            Vec.[u8].new()
+        }
+        assert(saw_lcrc)
+
+        // Local uncompressed size mismatch when data-descriptor bit 3 is clear.
+        var bad_lsize = Vec.[u8].new()
+        Vec.extend_from_slice(inout bad_lsize, Vec.as_slice(base_zip))
+        bad_lsize[22usize] = bad_lsize[22usize] ^ 0x01u8
+        let zr_lsize = ZipReader.from_vec(move bad_lsize) catch |_| {
+            assert(false)
+            ZipReader.empty()
+        }
+        var saw_lsize = false
+        let _ = ZipReader.read_entry(in zr_lsize, 0usize) catch |e| {
+            saw_lsize = ZipError.eq(in e, in ZipError.CorruptHeader)
+            Vec.[u8].new()
+        }
+        assert(saw_lsize)
+
+        // Local encryption bit 6 (strong encryption) rejected as UnsupportedFeature.
+        var bad_lenc = Vec.[u8].new()
+        Vec.extend_from_slice(inout bad_lenc, Vec.as_slice(base_zip))
+        bad_lenc[6usize] = bad_lenc[6usize] | 0x40u8
+        let zr_lenc = ZipReader.from_vec(move bad_lenc) catch |_| {
+            assert(false)
+            ZipReader.empty()
+        }
+        var saw_lenc = false
+        let _ = ZipReader.read_entry(in zr_lenc, 0usize) catch |e| {
+            saw_lenc = ZipError.eq(in e, in ZipError.UnsupportedFeature)
+            Vec.[u8].new()
+        }
+        assert(saw_lenc)
+
+        // Spoofed small uncompressed size in both local and central headers stops inflate early with SizeMismatch.
+        var spoof = Vec.[u8].new()
+        Vec.extend_from_slice(inout spoof, Vec.as_slice(base_zip))
+        let zr_base = ZipReader.from_bytes(Vec.as_slice(base_zip)) catch |_| {
+            assert(false)
+            ZipReader.empty()
+        }
+        let cd_pos = usize.trunc(zr_base.cd_offset)
+        {
+            var ms = Vec.as_mut_slice(inout spoof)
+            bin.write_u32_le(inout ms, 22usize, 4u32)
+            bin.write_u32_le(inout ms, cd_pos + 24usize, 4u32)
+        }
+        let zr_spoof = ZipReader.from_vec(move spoof) catch |_| {
+            assert(false)
+            ZipReader.empty()
+        }
+        var saw_spoof = false
+        let _ = ZipReader.read_entry(in zr_spoof, 0usize) catch |e| {
+            saw_spoof = ZipError.eq(in e, in ZipError.SizeMismatch)
+            Vec.[u8].new()
+        }
+        assert(saw_spoof)
+
+        // Central directory disk_start != 0 rejected as UnsupportedFeature.
+        var bad_disk = Vec.[u8].new()
+        Vec.extend_from_slice(inout bad_disk, Vec.as_slice(base_zip))
+        bad_disk[cd_pos + 34usize] = 1u8
+        var saw_disk = false
+        let _ = ZipReader.from_vec(move bad_disk) catch |e| {
+            saw_disk = ZipError.eq(in e, in ZipError.UnsupportedFeature)
+            ZipReader.empty()
+        }
+        assert(saw_disk)
+    }
+    let st = mem.TestingAllocator.stats(in ta)
+    assert(st.alloc_count > 0usize)
+    assert(st.free_count == st.alloc_count)
+    assert(st.live_allocs == 0usize)
+    assert(st.live_bytes == 0usize)
+    assert(mem.TestingAllocator.double_free_count(in ta) == 0usize)
+    assert(mem.TestingAllocator.invalid_free_count(in ta) == 0usize)
+    let _ = (mem.TestingAllocator.check_leaks(in ta) catch |_| assert(false))
+}

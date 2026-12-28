@@ -1,0 +1,1760 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+module std/archive/tar
+
+// Portable USTAR and PAX tar archive reader and writer over std/io/stream.
+
+import std/compress/gzip as gzip
+import std/io/stream as stream
+import std/mem as mem
+import std/traits as traits
+
+pub const DEFAULT_MAX_ENTRY_BYTES: u64 = 67108864u64
+
+const TAR_BLOCK_SIZE: usize = 512usize
+const MAX_USTAR_OCTAL_7: u64 = 2097151u64
+const MAX_USTAR_OCTAL_11: u64 = 8589934591u64
+const MAX_META_PAYLOAD: u64 = 1048576u64
+const U64_MAX: u64 = 18446744073709551615u64
+const MAX_USIZE: usize = ~0usize
+
+// Classification of a tar archive entry.
+@flat
+pub enum TarEntryKind {
+    RegularFile,
+    Directory,
+    Symlink,
+    HardLink,
+    Other(u8),
+}
+
+impl traits.Eq for TarEntryKind {
+    fn eq(in a: Self, in b: Self) -> bool {
+        match a {
+            .RegularFile => match b { .RegularFile => true, _ => false },
+            .Directory => match b { .Directory => true, _ => false },
+            .Symlink => match b { .Symlink => true, _ => false },
+            .HardLink => match b { .HardLink => true, _ => false },
+            .Other(va) => match b { .Other(vb) => va == vb, _ => false },
+        }
+    }
+}
+
+impl traits.Display for TarEntryKind {
+    fn fmt_display(in self: Self, inout out: String) needs Alloc {
+        match self {
+            .RegularFile => String.push_str(inout out, "regular file"),
+            .Directory => String.push_str(inout out, "directory"),
+            .Symlink => String.push_str(inout out, "symlink"),
+            .HardLink => String.push_str(inout out, "hard link"),
+            .Other(code) => {
+                String.push_str(inout out, "other(")
+                u8.fmt_display(in code, inout out)
+                String.push_str(inout out, ")")
+            }
+        }
+    }
+}
+
+impl traits.Debug for TarEntryKind {
+    fn fmt_debug(in self: Self, inout out: String) needs Alloc {
+        match self {
+            .RegularFile => String.push_str(inout out, "TarEntryKind.RegularFile"),
+            .Directory => String.push_str(inout out, "TarEntryKind.Directory"),
+            .Symlink => String.push_str(inout out, "TarEntryKind.Symlink"),
+            .HardLink => String.push_str(inout out, "TarEntryKind.HardLink"),
+            .Other(code) => {
+                String.push_str(inout out, "TarEntryKind.Other(")
+                u8.fmt_debug(in code, inout out)
+                String.push_str(inout out, ")")
+            }
+        }
+    }
+}
+
+// Metadata describing a single tar entry.
+pub struct TarHeader {
+    path: String,
+    size: u64,
+    mode: u32,
+    mtime: u64,
+    uid: u64,
+    gid: u64,
+    kind: TarEntryKind,
+    link_name: String,
+    uname: String,
+    gname: String,
+}
+
+impl TarHeader {
+    // Creates a regular file header with mode 0644 and the given byte size.
+    pub fn new_file(path: Str, size: u64) -> Self needs Alloc {
+        Self.{
+            path: String.from_str(path),
+            size: size,
+            mode: 420u32,
+            mtime: 0u64,
+            uid: 0u64,
+            gid: 0u64,
+            kind: TarEntryKind.RegularFile,
+            link_name: String.new(),
+            uname: String.new(),
+            gname: String.new(),
+        }
+    }
+
+    // Creates a directory header with mode 0755 and zero size.
+    pub fn new_dir(path: Str) -> Self needs Alloc {
+        Self.{
+            path: String.from_str(path),
+            size: 0u64,
+            mode: 493u32,
+            mtime: 0u64,
+            uid: 0u64,
+            gid: 0u64,
+            kind: TarEntryKind.Directory,
+            link_name: String.new(),
+            uname: String.new(),
+            gname: String.new(),
+        }
+    }
+
+    // Creates a symbolic link header with mode 0777 pointing to target.
+    pub fn new_symlink(path: Str, target: Str) -> Self needs Alloc {
+        Self.{
+            path: String.from_str(path),
+            size: 0u64,
+            mode: 511u32,
+            mtime: 0u64,
+            uid: 0u64,
+            gid: 0u64,
+            kind: TarEntryKind.Symlink,
+            link_name: String.from_str(target),
+            uname: String.new(),
+            gname: String.new(),
+        }
+    }
+
+    // Creates a hard link header referencing target.
+    pub fn new_hardlink(path: Str, target: Str) -> Self needs Alloc {
+        Self.{
+            path: String.from_str(path),
+            size: 0u64,
+            mode: 420u32,
+            mtime: 0u64,
+            uid: 0u64,
+            gid: 0u64,
+            kind: TarEntryKind.HardLink,
+            link_name: String.from_str(target),
+            uname: String.new(),
+            gname: String.new(),
+        }
+    }
+
+    // Returns true when this header's path passes archive path traversal checks.
+    pub fn is_safe_path(in self: Self) -> bool {
+        is_safe_archive_path(String.as_str(self.path))
+    }
+}
+
+impl traits.Clone for TarHeader {
+    fn clone(in self: Self) -> Self needs Alloc {
+        Self.{
+            path: String.from_str(String.as_str(self.path)),
+            size: self.size,
+            mode: self.mode,
+            mtime: self.mtime,
+            uid: self.uid,
+            gid: self.gid,
+            kind: self.kind,
+            link_name: String.from_str(String.as_str(self.link_name)),
+            uname: String.from_str(String.as_str(self.uname)),
+            gname: String.from_str(String.as_str(self.gname)),
+        }
+    }
+}
+
+// Error returned when reading or writing a tar archive fails.
+@flat
+pub enum TarError {
+    Io(stream.IoError),
+    InvalidHeader,
+    ChecksumMismatch,
+    InvalidOctal,
+    InvalidPaxHeader,
+    EntryTooLarge,
+    UnsafePath,
+    UnexpectedEof,
+    SizeMismatch,
+}
+
+impl traits.Eq for TarError {
+    fn eq(in a: Self, in b: Self) -> bool {
+        match a {
+            .Io(ia) => match b { .Io(ib) => stream.IoError.eq(in ia, in ib), _ => false },
+            .InvalidHeader => match b { .InvalidHeader => true, _ => false },
+            .ChecksumMismatch => match b { .ChecksumMismatch => true, _ => false },
+            .InvalidOctal => match b { .InvalidOctal => true, _ => false },
+            .InvalidPaxHeader => match b { .InvalidPaxHeader => true, _ => false },
+            .EntryTooLarge => match b { .EntryTooLarge => true, _ => false },
+            .UnsafePath => match b { .UnsafePath => true, _ => false },
+            .UnexpectedEof => match b { .UnexpectedEof => true, _ => false },
+            .SizeMismatch => match b { .SizeMismatch => true, _ => false },
+        }
+    }
+}
+
+impl traits.Display for TarError {
+    fn fmt_display(in self: Self, inout out: String) needs Alloc {
+        match self {
+            .Io(e) => {
+                String.push_str(inout out, "tar I/O error: ")
+                stream.IoError.fmt_display(in e, inout out)
+            }
+            .InvalidHeader => String.push_str(inout out, "invalid tar header"),
+            .ChecksumMismatch => String.push_str(inout out, "tar header checksum mismatch"),
+            .InvalidOctal => String.push_str(inout out, "invalid octal field in tar header"),
+            .InvalidPaxHeader => String.push_str(inout out, "invalid PAX extended header"),
+            .EntryTooLarge => String.push_str(inout out, "tar entry exceeds size limit"),
+            .UnsafePath => String.push_str(inout out, "unsafe archive path"),
+            .UnexpectedEof => String.push_str(inout out, "unexpected end of tar archive"),
+            .SizeMismatch => String.push_str(inout out, "tar entry payload size mismatch"),
+        }
+    }
+}
+
+impl traits.Debug for TarError {
+    fn fmt_debug(in self: Self, inout out: String) needs Alloc {
+        match self {
+            .Io(e) => {
+                String.push_str(inout out, "TarError.Io(")
+                stream.IoError.fmt_debug(in e, inout out)
+                String.push_str(inout out, ")")
+            }
+            .InvalidHeader => String.push_str(inout out, "TarError.InvalidHeader"),
+            .ChecksumMismatch => String.push_str(inout out, "TarError.ChecksumMismatch"),
+            .InvalidOctal => String.push_str(inout out, "TarError.InvalidOctal"),
+            .InvalidPaxHeader => String.push_str(inout out, "TarError.InvalidPaxHeader"),
+            .EntryTooLarge => String.push_str(inout out, "TarError.EntryTooLarge"),
+            .UnsafePath => String.push_str(inout out, "TarError.UnsafePath"),
+            .UnexpectedEof => String.push_str(inout out, "TarError.UnexpectedEof"),
+            .SizeMismatch => String.push_str(inout out, "TarError.SizeMismatch"),
+        }
+    }
+}
+
+fn is_ascii_alpha(b: u8) -> bool {
+    ((b >= 'A') and (b <= 'Z')) or ((b >= 'a') and (b <= 'z'))
+}
+
+// Returns true when path is a safe relative archive path free of traversal, drives, controls, and backslashes.
+pub fn is_safe_archive_path(path: Str) -> bool {
+    let n = Slice.len(path)
+    if n == 0usize {
+        return false
+    }
+    if path[0usize] == '/' {
+        return false
+    }
+    if (n >= 2usize) and is_ascii_alpha(path[0usize]) and (path[1usize] == ':') {
+        return false
+    }
+    var comp_start: usize = 0usize
+    for i in 0usize..n {
+        let b = path[i]
+        if (b < 0x20u8) or (b == 0x7Fu8) or (b == '\\') {
+            return false
+        }
+        if b == '/' {
+            let clen = i - comp_start
+            if (clen == 2usize) and (path[comp_start] == '.') and (path[comp_start + 1usize] == '.') {
+                return false
+            }
+            comp_start = i + 1usize
+        }
+    }
+    let tail_len = n - comp_start
+    if (tail_len == 2usize) and (path[comp_start] == '.') and (path[comp_start + 1usize] == '.') {
+        return false
+    }
+    true
+}
+
+@flat
+struct TarBlock {
+    bytes: [u8; 512],
+}
+
+@flat
+struct U64Buf {
+    bytes: [u8; 24],
+}
+
+fn is_zero_block(in blk: TarBlock) -> bool {
+    for i in 0usize..TAR_BLOCK_SIZE {
+        if blk.bytes[i] != 0u8 {
+            return false
+        }
+    }
+    true
+}
+
+fn write_octal(inout dst: view mut [u8], val: u64) {
+    let n = Slice.len(dst)
+    if n == 0usize {
+        return
+    }
+    dst[n - 1usize] = 0u8
+    var v = val
+    var idx = n - 1usize
+    loop {
+        if idx == 0usize {
+            break
+        }
+        idx = idx - 1usize
+        dst[idx] = '0' + u8.trunc(v & 7u64)
+        v = v >> 3u64
+    }
+}
+
+fn write_checksum(inout blk: TarBlock) {
+    for i in 148usize..156usize {
+        blk.bytes[i] = ' '
+    }
+    var sum: u32 = 0u32
+    for i in 0usize..TAR_BLOCK_SIZE {
+        sum = sum + u32.from(blk.bytes[i])
+    }
+    var v = sum
+    var idx: usize = 6usize
+    loop {
+        if idx == 0usize {
+            break
+        }
+        idx = idx - 1usize
+        blk.bytes[148usize + idx] = '0' + u8.trunc(v & 7u32)
+        v = v >> 3u32
+    }
+    blk.bytes[154usize] = 0u8
+    blk.bytes[155usize] = ' '
+}
+
+fn copy_trunc(inout blk: TarBlock, off: usize, max_len: usize, src: view [u8]) {
+    let n = Slice.len(src)
+    let take = if n < max_len { n } else { max_len }
+    for i in 0usize..take {
+        blk.bytes[off + i] = src[i]
+    }
+}
+
+fn kind_to_typeflag(kind: TarEntryKind) -> u8 {
+    match kind {
+        .RegularFile => '0',
+        .Directory => '5',
+        .Symlink => '2',
+        .HardLink => '1',
+        .Other(b) => b,
+    }
+}
+
+fn typeflag_to_kind(tf: u8) -> TarEntryKind {
+    if (tf == '0') or (tf == 0u8) {
+        return TarEntryKind.RegularFile
+    }
+    if tf == '5' {
+        return TarEntryKind.Directory
+    }
+    if tf == '2' {
+        return TarEntryKind.Symlink
+    }
+    if tf == '1' {
+        return TarEntryKind.HardLink
+    }
+    TarEntryKind.Other(tf)
+}
+
+fn split_ustar_path(path: Str) -> Option[usize] {
+    let n = Slice.len(path)
+    if n <= 100usize {
+        return Option.[usize].Some(0usize)
+    }
+    if n > 256usize {
+        return Option.[usize].None
+    }
+    // Find a '/' split where prefix <= 155 and remaining name (1..=100) fits USTAR.
+    let min_slash = if n > 101usize { n - 101usize } else { 1usize }
+    let max_slash = if n < 156usize { n - 1usize } else { 155usize }
+    if min_slash > max_slash {
+        return Option.[usize].None
+    }
+    var pos = max_slash
+    loop {
+        if path[pos] == '/' {
+            let name_len = (n - pos) - 1usize
+            if (pos > 0usize) and (pos <= 155usize) and (name_len > 0usize) and (name_len <= 100usize) {
+                return Option.[usize].Some(pos)
+            }
+        }
+        if pos <= min_slash {
+            break
+        }
+        pos = pos - 1usize
+    }
+    Option.[usize].None
+}
+
+fn format_decimal_u64(val: u64, inout buf: U64Buf) -> usize {
+    if val == 0u64 {
+        buf.bytes[0usize] = '0'
+        return 1usize
+    }
+    var rev = U64Buf.{ ..zeroed }
+    var v = val
+    var len: usize = 0usize
+    loop {
+        if v == 0u64 {
+            break
+        }
+        rev.bytes[len] = '0' + u8.trunc(v % 10u64)
+        len = len + 1usize
+        v = v / 10u64
+    }
+    for i in 0usize..len {
+        buf.bytes[i] = rev.bytes[(len - 1usize) - i]
+    }
+    len
+}
+
+fn decimal_len_usize(val: usize) -> usize {
+    var v = val
+    var n: usize = 1usize
+    loop {
+        if v < 10usize {
+            return n
+        }
+        v = v / 10usize
+        n = n + 1usize
+    }
+}
+
+fn append_pax_record(inout out: Vec[u8], key: Str, val: Str) needs Alloc {
+    let base = 1usize + Slice.len(key) + 1usize + Slice.len(val) + 1usize
+    var digits: usize = 1usize
+    var total = digits + base
+    loop {
+        let need = decimal_len_usize(total)
+        if need == digits {
+            break
+        }
+        digits = need
+        total = digits + base
+    }
+    var lbuf = U64Buf.{ ..zeroed }
+    let ldigits = format_decimal_u64(u64.from(total), inout lbuf)
+    Vec.extend_from_slice(inout out, Slice.sub(Slice.as_view(lbuf.bytes), 0usize, ldigits))
+    Vec.push(inout out, ' ')
+    Vec.extend_from_slice(inout out, key)
+    Vec.push(inout out, '=')
+    Vec.extend_from_slice(inout out, val)
+    Vec.push(inout out, '\n')
+}
+
+fn build_ustar_block(
+    name: Str,
+    prefix: Str,
+    link_name: Str,
+    uname: Str,
+    gname: Str,
+    mode: u32,
+    uid: u64,
+    gid: u64,
+    size: u64,
+    mtime: u64,
+    typeflag: u8,
+) -> TarBlock {
+    var blk = TarBlock.{ ..zeroed }
+    copy_trunc(inout blk, 0usize, 100usize, name)
+    {
+        var s = Slice.sub(Slice.as_mut(inout blk.bytes), 100usize, 108usize)
+        write_octal(inout s, u64.from(mode & 0xFFFFu32))
+    }
+    {
+        var s = Slice.sub(Slice.as_mut(inout blk.bytes), 108usize, 116usize)
+        write_octal(inout s, if uid <= MAX_USTAR_OCTAL_7 { uid } else { 0u64 })
+    }
+    {
+        var s = Slice.sub(Slice.as_mut(inout blk.bytes), 116usize, 124usize)
+        write_octal(inout s, if gid <= MAX_USTAR_OCTAL_7 { gid } else { 0u64 })
+    }
+    {
+        var s = Slice.sub(Slice.as_mut(inout blk.bytes), 124usize, 136usize)
+        write_octal(inout s, if size <= MAX_USTAR_OCTAL_11 { size } else { 0u64 })
+    }
+    {
+        var s = Slice.sub(Slice.as_mut(inout blk.bytes), 136usize, 148usize)
+        write_octal(inout s, if mtime <= MAX_USTAR_OCTAL_11 { mtime } else { 0u64 })
+    }
+    blk.bytes[156usize] = typeflag
+    copy_trunc(inout blk, 157usize, 100usize, link_name)
+    // USTAR magic "ustar\0" and version "00".
+    blk.bytes[257usize] = 'u'
+    blk.bytes[258usize] = 's'
+    blk.bytes[259usize] = 't'
+    blk.bytes[260usize] = 'a'
+    blk.bytes[261usize] = 'r'
+    blk.bytes[262usize] = 0u8
+    blk.bytes[263usize] = '0'
+    blk.bytes[264usize] = '0'
+    copy_trunc(inout blk, 265usize, 32usize, uname)
+    copy_trunc(inout blk, 297usize, 32usize, gname)
+    {
+        var s = Slice.sub(Slice.as_mut(inout blk.bytes), 329usize, 337usize)
+        write_octal(inout s, 0u64)
+    }
+    {
+        var s = Slice.sub(Slice.as_mut(inout blk.bytes), 337usize, 345usize)
+        write_octal(inout s, 0u64)
+    }
+    copy_trunc(inout blk, 345usize, 155usize, prefix)
+    write_checksum(inout blk)
+    blk
+}
+
+fn write_zero_pad[W: stream.Write](inout writer: W, byte_count: u64) needs Alloc fails TarError {
+    let rem = usize.trunc(byte_count % 512u64)
+    if rem == 0usize {
+        return
+    }
+    let pad_len = TAR_BLOCK_SIZE - rem
+    let zeros = TarBlock.{ ..zeroed }
+    stream.write_all(inout writer, Slice.sub(Slice.as_view(zeros.bytes), 0usize, pad_len)) catch |e| {
+        fail TarError.Io(e)
+    }
+}
+
+// Streaming USTAR and PAX tar archive writer over any W implementing std/io/stream.Write.
+pub struct TarWriter[W] {
+    inner: W,
+    pending_rem: u64,
+    pending_size: u64,
+    in_entry: bool,
+    finished: bool,
+}
+
+impl[W: stream.Write] TarWriter[W] {
+    // Creates a tar archive writer targeting inner.
+    pub fn new(move inner: W) -> Self {
+        Self.{
+            inner: move inner,
+            pending_rem: 0u64,
+            pending_size: 0u64,
+            in_entry: false,
+            finished: false,
+        }
+    }
+
+    // Writes a tar entry header and emits a PAX extended header when values exceed USTAR limits.
+    pub fn append_header(inout self: Self, in hdr: TarHeader) needs Alloc fails TarError {
+        if self.finished or self.in_entry {
+            fail TarError.SizeMismatch
+        }
+        let path_str = String.as_str(hdr.path)
+        let link_str = String.as_str(hdr.link_name)
+        let uname_str = String.as_str(hdr.uname)
+        let gname_str = String.as_str(hdr.gname)
+        if Slice.len(path_str) == 0usize {
+            fail TarError.InvalidHeader
+        }
+        for i in 0usize..Slice.len(path_str) {
+            if path_str[i] == 0u8 {
+                fail TarError.InvalidHeader
+            }
+        }
+
+        var pax = Vec.[u8].new()
+        var ustar_name = path_str
+        var ustar_prefix: Str = ""
+
+        match split_ustar_path(path_str) {
+            .Some(split_pos) => {
+                if split_pos > 0usize {
+                    ustar_prefix = Slice.sub(path_str, 0usize, split_pos)
+                    ustar_name = Slice.sub(path_str, split_pos + 1usize, Slice.len(path_str))
+                }
+            }
+            .None => {
+                append_pax_record(inout pax, "path", path_str)
+                ustar_name = Slice.sub(path_str, 0usize, 100usize)
+                ustar_prefix = ""
+            }
+        }
+
+        if Slice.len(link_str) > 100usize {
+            append_pax_record(inout pax, "linkpath", link_str)
+        }
+        if hdr.size > MAX_USTAR_OCTAL_11 {
+            var db = U64Buf.{ ..zeroed }
+            let dl = format_decimal_u64(hdr.size, inout db)
+            append_pax_record(inout pax, "size", Slice.sub(Slice.as_view(db.bytes), 0usize, dl))
+        }
+        if hdr.mtime > MAX_USTAR_OCTAL_11 {
+            var db = U64Buf.{ ..zeroed }
+            let dl = format_decimal_u64(hdr.mtime, inout db)
+            append_pax_record(inout pax, "mtime", Slice.sub(Slice.as_view(db.bytes), 0usize, dl))
+        }
+        if hdr.uid > MAX_USTAR_OCTAL_7 {
+            var db = U64Buf.{ ..zeroed }
+            let dl = format_decimal_u64(hdr.uid, inout db)
+            append_pax_record(inout pax, "uid", Slice.sub(Slice.as_view(db.bytes), 0usize, dl))
+        }
+        if hdr.gid > MAX_USTAR_OCTAL_7 {
+            var db = U64Buf.{ ..zeroed }
+            let dl = format_decimal_u64(hdr.gid, inout db)
+            append_pax_record(inout pax, "gid", Slice.sub(Slice.as_view(db.bytes), 0usize, dl))
+        }
+        if Slice.len(uname_str) > 32usize {
+            append_pax_record(inout pax, "uname", uname_str)
+        }
+        if Slice.len(gname_str) > 32usize {
+            append_pax_record(inout pax, "gname", gname_str)
+        }
+
+        if Vec.len(pax) > 0usize {
+            let pax_len = u64.from(Vec.len(pax))
+            let pax_blk = build_ustar_block(
+                "PaxHeaders.0/entry",
+                "",
+                "",
+                "",
+                "",
+                420u32,
+                0u64,
+                0u64,
+                pax_len,
+                0u64,
+                'x',
+            )
+            stream.write_all(inout self.inner, Slice.as_view(pax_blk.bytes)) catch |e| {
+                fail TarError.Io(e)
+            }
+            stream.write_all(inout self.inner, Vec.as_slice(pax)) catch |e| {
+                fail TarError.Io(e)
+            }
+            write_zero_pad(inout self.inner, pax_len)?
+        }
+
+        let blk = build_ustar_block(
+            ustar_name,
+            ustar_prefix,
+            link_str,
+            uname_str,
+            gname_str,
+            hdr.mode,
+            hdr.uid,
+            hdr.gid,
+            hdr.size,
+            hdr.mtime,
+            kind_to_typeflag(hdr.kind),
+        )
+        stream.write_all(inout self.inner, Slice.as_view(blk.bytes)) catch |e| {
+            fail TarError.Io(e)
+        }
+        if hdr.size > 0u64 {
+            self.pending_rem = hdr.size
+            self.pending_size = hdr.size
+            self.in_entry = true
+        }
+    }
+
+    // Streams payload bytes for the entry started by append_header.
+    pub fn write_entry_data(inout self: Self, data: view [u8]) needs Alloc fails TarError {
+        if !self.in_entry {
+            fail TarError.SizeMismatch
+        }
+        let n = u64.from(Slice.len(data))
+        if n > self.pending_rem {
+            fail TarError.SizeMismatch
+        }
+        if n > 0u64 {
+            stream.write_all(inout self.inner, data) catch |e| {
+                fail TarError.Io(e)
+            }
+            self.pending_rem = self.pending_rem - n
+        }
+    }
+
+    // Completes a streamed entry payload and writes its 512-byte alignment padding.
+    pub fn finish_entry(inout self: Self) needs Alloc fails TarError {
+        if !self.in_entry {
+            return
+        }
+        if self.pending_rem != 0u64 {
+            fail TarError.SizeMismatch
+        }
+        let psize = self.pending_size
+        write_zero_pad(inout self.inner, psize)?
+        self.in_entry = false
+        self.pending_size = 0u64
+    }
+
+    // Writes a header, its exact payload slice, and 512-byte zero padding in one step.
+    pub fn append_entry(inout self: Self, in hdr: TarHeader, data: view [u8]) needs Alloc fails TarError {
+        if u64.from(Slice.len(data)) != hdr.size {
+            fail TarError.SizeMismatch
+        }
+        Self.append_header(inout self, in hdr)?
+        if hdr.size > 0u64 {
+            Self.write_entry_data(inout self, data)?
+            Self.finish_entry(inout self)?
+        }
+    }
+
+    // Appends a regular file entry with default mode 0644.
+    pub fn append_file(inout self: Self, path: Str, data: view [u8]) needs Alloc fails TarError {
+        let hdr = TarHeader.new_file(path, u64.from(Slice.len(data)))
+        Self.append_entry(inout self, in hdr, data)?
+    }
+
+    // Appends a directory entry with default mode 0755.
+    pub fn append_dir(inout self: Self, path: Str) needs Alloc fails TarError {
+        let hdr = TarHeader.new_dir(path)
+        Self.append_header(inout self, in hdr)?
+    }
+
+    // Writes two 512-byte zero end-of-archive blocks, flushes inner, and returns it.
+    pub fn finish(move self: Self) -> W needs Alloc fails TarError {
+        var s = move self
+        if s.in_entry {
+            fail TarError.SizeMismatch
+        }
+        if !s.finished {
+            let zeros = TarBlock.{ ..zeroed }
+            stream.write_all(inout s.inner, Slice.as_view(zeros.bytes)) catch |e| {
+                fail TarError.Io(e)
+            }
+            stream.write_all(inout s.inner, Slice.as_view(zeros.bytes)) catch |e| {
+                fail TarError.Io(e)
+            }
+            W.flush(inout s.inner) catch |e| {
+                fail TarError.Io(e)
+            }
+            s.finished = true
+        }
+        let Self { inner, .. } = move s
+        move inner
+    }
+}
+
+// ---- TarReader ----
+
+struct PaxOverrides {
+    has_path: bool,
+    path: String,
+    has_linkpath: bool,
+    linkpath: String,
+    has_size: bool,
+    size: u64,
+    has_mtime: bool,
+    mtime: u64,
+    has_uid: bool,
+    uid: u64,
+    has_gid: bool,
+    gid: u64,
+    has_uname: bool,
+    uname: String,
+    has_gname: bool,
+    gname: String,
+}
+
+fn pax_empty() -> PaxOverrides {
+    PaxOverrides.{
+        has_path: false,
+        path: String.new(),
+        has_linkpath: false,
+        linkpath: String.new(),
+        has_size: false,
+        size: 0u64,
+        has_mtime: false,
+        mtime: 0u64,
+        has_uid: false,
+        uid: 0u64,
+        has_gid: false,
+        gid: 0u64,
+        has_uname: false,
+        uname: String.new(),
+        has_gname: false,
+        gname: String.new(),
+    }
+}
+
+fn parse_octal_or_bin(field: view [u8]) -> u64 fails TarError {
+    let n = Slice.len(field)
+    if n == 0usize {
+        return 0u64
+    }
+    // GNU base-256 positive binary encoding (bit 7 set, bit 6 clear).
+    if (field[0usize] & 0x80u8) != 0u8 {
+        if (field[0usize] & 0x40u8) != 0u8 {
+            fail TarError.InvalidOctal
+        }
+        var acc: u64 = u64.from(field[0usize] & 0x7Fu8)
+        for i in 1usize..n {
+            if acc > (U64_MAX >> 8u64) {
+                fail TarError.InvalidOctal
+            }
+            acc = (acc << 8u64) | u64.from(field[i])
+        }
+        return acc
+    }
+    var i: usize = 0usize
+    loop {
+        if (i >= n) or ((field[i] != ' ') and (field[i] != 0u8)) {
+            break
+        }
+        i = i + 1usize
+    }
+    var val: u64 = 0u64
+    loop {
+        if i >= n {
+            break
+        }
+        let b = field[i]
+        if (b == 0u8) or (b == ' ') {
+            break
+        }
+        if (b < '0') or (b > '7') {
+            fail TarError.InvalidOctal
+        }
+        if val > (U64_MAX >> 3u64) {
+            fail TarError.InvalidOctal
+        }
+        val = (val << 3u64) | u64.from(b - '0')
+        i = i + 1usize
+    }
+    val
+}
+
+fn parse_decimal_u64_strict(s: Str) -> u64 fails TarError {
+    let n = Slice.len(s)
+    if n == 0usize {
+        fail TarError.InvalidPaxHeader
+    }
+    var acc: u64 = 0u64
+    for i in 0usize..n {
+        let b = s[i]
+        if (b < '0') or (b > '9') {
+            fail TarError.InvalidPaxHeader
+        }
+        let d = u64.from(b - '0')
+        if acc > ((U64_MAX - d) / 10u64) {
+            fail TarError.InvalidPaxHeader
+        }
+        acc = (acc * 10u64) + d
+    }
+    acc
+}
+
+fn parse_pax_mtime(s: Str) -> u64 fails TarError {
+    let n = Slice.len(s)
+    if n == 0usize {
+        fail TarError.InvalidPaxHeader
+    }
+    var end = n
+    for i in 0usize..n {
+        if s[i] == '.' {
+            end = i
+            break
+        }
+    }
+    if end == 0usize {
+        return 0u64
+    }
+    parse_decimal_u64_strict(Slice.sub(s, 0usize, end))?
+}
+
+fn parse_pax_records(data: view [u8], inout ov: PaxOverrides) needs Alloc fails TarError {
+    let n = Slice.len(data)
+    var pos: usize = 0usize
+    loop {
+        if pos >= n {
+            return
+        }
+        var sp = pos
+        loop {
+            if (sp >= n) or (data[sp] == ' ') {
+                break
+            }
+            sp = sp + 1usize
+        }
+        if (sp == pos) or (sp >= n) {
+            fail TarError.InvalidPaxHeader
+        }
+        let rec_len_u64 = parse_decimal_u64_strict(Slice.sub(data, pos, sp))?
+        if rec_len_u64 > u64.from(MAX_USIZE) {
+            fail TarError.InvalidPaxHeader
+        }
+        let rec_len = usize.trunc(rec_len_u64)
+        let prefix_len = (sp - pos) + 1usize
+        if (rec_len < (prefix_len + 2usize)) or (rec_len > (n - pos)) {
+            fail TarError.InvalidPaxHeader
+        }
+        let rec_end = pos + rec_len
+        if data[rec_end - 1usize] != '\n' {
+            fail TarError.InvalidPaxHeader
+        }
+        var eq_pos = sp + 1usize
+        loop {
+            if (eq_pos >= (rec_end - 1usize)) or (data[eq_pos] == '=') {
+                break
+            }
+            eq_pos = eq_pos + 1usize
+        }
+        if eq_pos >= (rec_end - 1usize) {
+            fail TarError.InvalidPaxHeader
+        }
+        let key = Slice.sub(data, sp + 1usize, eq_pos)
+        let val = Slice.sub(data, eq_pos + 1usize, rec_end - 1usize)
+
+        if key == "path" {
+            ov.has_path = true
+            ov.path = String.from_str(val)
+        } else if key == "linkpath" {
+            ov.has_linkpath = true
+            ov.linkpath = String.from_str(val)
+        } else if key == "size" {
+            ov.has_size = true
+            ov.size = parse_decimal_u64_strict(val)?
+        } else if key == "mtime" {
+            ov.has_mtime = true
+            ov.mtime = parse_pax_mtime(val)?
+        } else if key == "uid" {
+            ov.has_uid = true
+            ov.uid = parse_decimal_u64_strict(val)?
+        } else if key == "gid" {
+            ov.has_gid = true
+            ov.gid = parse_decimal_u64_strict(val)?
+        } else if key == "uname" {
+            ov.has_uname = true
+            ov.uname = String.from_str(val)
+        } else if key == "gname" {
+            ov.has_gname = true
+            ov.gname = String.from_str(val)
+        }
+        pos = rec_end
+    }
+}
+
+fn trim_cstr_slice(field: view [u8]) -> Str {
+    let n = Slice.len(field)
+    var end: usize = 0usize
+    loop {
+        if (end >= n) or (field[end] == 0u8) {
+            break
+        }
+        end = end + 1usize
+    }
+    Slice.sub(field, 0usize, end)
+}
+
+fn verify_header_checksum(in blk: TarBlock) fails TarError {
+    let chk_field = Slice.sub(Slice.as_view(blk.bytes), 148usize, 156usize)
+    let want = parse_octal_or_bin(chk_field)?
+    var sum: u64 = 0u64
+    for i in 0usize..TAR_BLOCK_SIZE {
+        if (i >= 148usize) and (i < 156usize) {
+            sum = sum + 32u64
+        } else {
+            sum = sum + u64.from(blk.bytes[i])
+        }
+    }
+    if sum != want {
+        fail TarError.ChecksumMismatch
+    }
+}
+
+fn read_block_opt[R: stream.Read](inout inner: R, inout blk: TarBlock) -> bool fails TarError {
+    var filled: usize = 0usize
+    loop {
+        if filled >= TAR_BLOCK_SIZE {
+            return true
+        }
+        var interrupted = false
+        var sub = Slice.sub(Slice.as_mut(inout blk.bytes), filled, TAR_BLOCK_SIZE)
+        let nr = R.read(inout inner, inout sub) catch |e| {
+            match e {
+                .Interrupted => {
+                    interrupted = true
+                    0usize
+                }
+                _ => fail TarError.Io(e),
+            }
+        }
+        if interrupted {
+            continue
+        }
+        if nr == 0usize {
+            if filled == 0usize {
+                return false
+            }
+            fail TarError.UnexpectedEof
+        }
+        filled = filled + nr
+    }
+}
+
+fn skip_exact_bytes[R: stream.Read](inout inner: R, count: u64) fails TarError {
+    var rem = count
+    var tmp = TarBlock.{ ..zeroed }
+    loop {
+        if rem == 0u64 {
+            return
+        }
+        let step = if rem < u64.from(TAR_BLOCK_SIZE) { usize.trunc(rem) } else { TAR_BLOCK_SIZE }
+        var sub = Slice.sub(Slice.as_mut(inout tmp.bytes), 0usize, step)
+        stream.read_exact(inout inner, inout sub) catch |e| {
+            match e {
+                .UnexpectedEof => fail TarError.UnexpectedEof,
+                _ => fail TarError.Io(e),
+            }
+        }
+        rem = rem - u64.from(step)
+    }
+}
+
+@flat
+struct MetaScratch4096 {
+    bytes: [u8; 4096],
+}
+
+fn read_meta_payload[R: stream.Read](inout inner: R, size: u64) -> Vec[u8] needs Alloc fails TarError {
+    if size > MAX_META_PAYLOAD {
+        fail TarError.EntryTooLarge
+    }
+    var rem = usize.trunc(size)
+    var out = Vec.[u8].new()
+    var scratch = MetaScratch4096.{ ..zeroed }
+    loop {
+        if rem == 0usize {
+            break
+        }
+        let step = if rem < 4096usize { rem } else { 4096usize }
+        {
+            var sub = Slice.sub(Slice.as_mut(inout scratch.bytes), 0usize, step)
+            stream.read_exact(inout inner, inout sub) catch |e| {
+                match e {
+                    .UnexpectedEof => fail TarError.UnexpectedEof,
+                    _ => fail TarError.Io(e),
+                }
+            }
+        }
+        Vec.extend_from_slice(inout out, Slice.sub(Slice.as_view(scratch.bytes), 0usize, step))
+        rem = rem - step
+    }
+    let pad = (512u64 - (size % 512u64)) % 512u64
+    skip_exact_bytes(inout inner, pad)?
+    move out
+}
+
+// Streaming USTAR and PAX tar archive reader over any R implementing std/io/stream.Read.
+pub struct TarReader[R] {
+    inner: R,
+    max_entry_bytes: u64,
+    require_safe_paths: bool,
+    entry_rem: u64,
+    entry_pad: u64,
+    global_pax: PaxOverrides,
+    eof: bool,
+}
+
+impl[R: stream.Read] TarReader[R] {
+    // Creates a streaming tar archive reader with the default 64 MiB per-entry size cap.
+    pub fn new(move inner: R) -> Self {
+        Self.{
+            inner: move inner,
+            max_entry_bytes: DEFAULT_MAX_ENTRY_BYTES,
+            require_safe_paths: false,
+            entry_rem: 0u64,
+            entry_pad: 0u64,
+            global_pax: pax_empty(),
+            eof: false,
+        }
+    }
+
+    // Configures the maximum allowed byte size per archive entry.
+    pub fn with_max_entry_bytes(move self: Self, max_bytes: u64) -> Self {
+        var s = move self
+        s.max_entry_bytes = max_bytes
+        move s
+    }
+
+    // When enabled, next_entry fails with TarError.UnsafePath on any entry failing is_safe_archive_path.
+    pub fn with_require_safe_paths(move self: Self, enabled: bool) -> Self {
+        var s = move self
+        s.require_safe_paths = enabled
+        move s
+    }
+
+    // Returns the number of unread payload bytes remaining in the current entry.
+    pub fn entry_remaining(in self: Self) -> u64 {
+        self.entry_rem
+    }
+
+    // Advances to the next archive entry, skipping any unread bytes and 512-byte padding from the previous entry.
+    pub fn next_entry(inout self: Self) -> Option[TarHeader] needs Alloc fails TarError {
+        if self.eof {
+            return Option.[TarHeader].None
+        }
+        if (self.entry_rem > 0u64) or (self.entry_pad > 0u64) {
+            let rem = self.entry_rem
+            let pad = self.entry_pad
+            self.entry_rem = 0u64
+            self.entry_pad = 0u64
+            if rem > 0u64 {
+                skip_exact_bytes(inout self.inner, rem)?
+            }
+            if pad > 0u64 {
+                skip_exact_bytes(inout self.inner, pad)?
+            }
+        }
+
+        var local_pax = pax_empty()
+        var has_gnu_name = false
+        var gnu_name = String.new()
+        var has_gnu_link = false
+        var gnu_link = String.new()
+
+        loop {
+            var blk = TarBlock.{ ..zeroed }
+            let got = read_block_opt(inout self.inner, inout blk)?
+            if !got {
+                self.eof = true
+                return Option.[TarHeader].None
+            }
+            if is_zero_block(in blk) {
+                var blk2 = TarBlock.{ ..zeroed }
+                let got2 = read_block_opt(inout self.inner, inout blk2)?
+                if (!got2) or is_zero_block(in blk2) {
+                    self.eof = true
+                    return Option.[TarHeader].None
+                }
+                fail TarError.InvalidHeader
+            }
+
+            verify_header_checksum(in blk)?
+
+            let bv = Slice.as_view(blk.bytes)
+            let raw_mode = parse_octal_or_bin(Slice.sub(bv, 100usize, 108usize))?
+            let raw_uid = parse_octal_or_bin(Slice.sub(bv, 108usize, 116usize))?
+            let raw_gid = parse_octal_or_bin(Slice.sub(bv, 116usize, 124usize))?
+            let raw_size = parse_octal_or_bin(Slice.sub(bv, 124usize, 136usize))?
+            let raw_mtime = parse_octal_or_bin(Slice.sub(bv, 136usize, 148usize))?
+            let tf = blk.bytes[156usize]
+
+            if tf == 'x' {
+                let payload = read_meta_payload(inout self.inner, raw_size)?
+                parse_pax_records(Vec.as_slice(payload), inout local_pax)?
+                continue
+            }
+            if tf == 'g' {
+                let payload = read_meta_payload(inout self.inner, raw_size)?
+                parse_pax_records(Vec.as_slice(payload), inout self.global_pax)?
+                continue
+            }
+            if tf == 'L' {
+                let payload = read_meta_payload(inout self.inner, raw_size)?
+                gnu_name = String.from_str(trim_cstr_slice(Vec.as_slice(payload)))
+                has_gnu_name = true
+                continue
+            }
+            if tf == 'K' {
+                let payload = read_meta_payload(inout self.inner, raw_size)?
+                gnu_link = String.from_str(trim_cstr_slice(Vec.as_slice(payload)))
+                has_gnu_link = true
+                continue
+            }
+
+            let raw_name = trim_cstr_slice(Slice.sub(bv, 0usize, 100usize))
+            let raw_link = trim_cstr_slice(Slice.sub(bv, 157usize, 257usize))
+            let raw_uname = trim_cstr_slice(Slice.sub(bv, 265usize, 297usize))
+            let raw_gname = trim_cstr_slice(Slice.sub(bv, 297usize, 329usize))
+            let is_ustar = (blk.bytes[257usize] == 'u') and (blk.bytes[258usize] == 's') and
+                (blk.bytes[259usize] == 't') and (blk.bytes[260usize] == 'a') and
+                (blk.bytes[261usize] == 'r') and (blk.bytes[262usize] == 0u8)
+            let raw_prefix = if is_ustar { trim_cstr_slice(Slice.sub(bv, 345usize, 500usize)) } else { "" }
+
+            var final_path = String.new()
+            if local_pax.has_path {
+                final_path = String.from_str(String.as_str(local_pax.path))
+            } else if has_gnu_name {
+                final_path = String.from_str(String.as_str(gnu_name))
+            } else if self.global_pax.has_path {
+                final_path = String.from_str(String.as_str(self.global_pax.path))
+            } else if Slice.len(raw_prefix) > 0usize {
+                String.push_str(inout final_path, raw_prefix)
+                if Slice.len(raw_name) > 0usize {
+                    String.push_str(inout final_path, "/")
+                    String.push_str(inout final_path, raw_name)
+                }
+            } else {
+                final_path = String.from_str(raw_name)
+            }
+
+            var final_link = String.new()
+            if local_pax.has_linkpath {
+                final_link = String.from_str(String.as_str(local_pax.linkpath))
+            } else if has_gnu_link {
+                final_link = String.from_str(String.as_str(gnu_link))
+            } else if self.global_pax.has_linkpath {
+                final_link = String.from_str(String.as_str(self.global_pax.linkpath))
+            } else {
+                final_link = String.from_str(raw_link)
+            }
+
+            var final_uname = String.new()
+            if local_pax.has_uname {
+                final_uname = String.from_str(String.as_str(local_pax.uname))
+            } else if self.global_pax.has_uname {
+                final_uname = String.from_str(String.as_str(self.global_pax.uname))
+            } else {
+                final_uname = String.from_str(raw_uname)
+            }
+
+            var final_gname = String.new()
+            if local_pax.has_gname {
+                final_gname = String.from_str(String.as_str(local_pax.gname))
+            } else if self.global_pax.has_gname {
+                final_gname = String.from_str(String.as_str(self.global_pax.gname))
+            } else {
+                final_gname = String.from_str(raw_gname)
+            }
+
+            let final_size = if local_pax.has_size {
+                local_pax.size
+            } else if self.global_pax.has_size {
+                self.global_pax.size
+            } else {
+                raw_size
+            }
+            let final_mtime = if local_pax.has_mtime {
+                local_pax.mtime
+            } else if self.global_pax.has_mtime {
+                self.global_pax.mtime
+            } else {
+                raw_mtime
+            }
+            let final_uid = if local_pax.has_uid {
+                local_pax.uid
+            } else if self.global_pax.has_uid {
+                self.global_pax.uid
+            } else {
+                raw_uid
+            }
+            let final_gid = if local_pax.has_gid {
+                local_pax.gid
+            } else if self.global_pax.has_gid {
+                self.global_pax.gid
+            } else {
+                raw_gid
+            }
+
+            if self.require_safe_paths {
+                if !is_safe_archive_path(String.as_str(final_path)) {
+                    fail TarError.UnsafePath
+                }
+                if (tf == '1') and (!is_safe_archive_path(String.as_str(final_link))) {
+                    fail TarError.UnsafePath
+                }
+            }
+            if final_size > self.max_entry_bytes {
+                fail TarError.EntryTooLarge
+            }
+
+            self.entry_rem = final_size
+            self.entry_pad = (512u64 - (final_size % 512u64)) % 512u64
+
+            let hdr = TarHeader.{
+                path: move final_path,
+                size: final_size,
+                mode: u32.trunc(raw_mode),
+                mtime: final_mtime,
+                uid: final_uid,
+                gid: final_gid,
+                kind: typeflag_to_kind(tf),
+                link_name: move final_link,
+                uname: move final_uname,
+                gname: move final_gname,
+            }
+            return Option.[TarHeader].Some(move hdr)
+        }
+    }
+
+    // Reads up to Slice.len(dst) bytes from the current entry's payload, returning 0 at end of entry.
+    pub fn read_entry_bytes(inout self: Self, inout dst: view mut [u8]) -> usize fails TarError {
+        let n = Self.read(inout self, inout dst) catch |e| {
+            match e {
+                .UnexpectedEof => fail TarError.UnexpectedEof,
+                _ => fail TarError.Io(e),
+            }
+        }
+        n
+    }
+
+    // Reads all remaining bytes of the current entry incrementally into a byte vector.
+    pub fn read_entry_to_vec(inout self: Self) -> Vec[u8] needs Alloc fails TarError {
+        if self.entry_rem > u64.from(MAX_USIZE) {
+            fail TarError.EntryTooLarge
+        }
+        var out = Vec.[u8].new()
+        let _ = (stream.read_to_end(inout self, inout out) catch |e| {
+            match e {
+                .UnexpectedEof => fail TarError.UnexpectedEof,
+                _ => fail TarError.Io(e),
+            }
+        })
+        move out
+    }
+
+    // Consumes the reader and returns the underlying stream.
+    pub fn into_inner(move self: Self) -> R {
+        let Self { inner, .. } = move self
+        move inner
+    }
+}
+
+impl[R: stream.Read] stream.Read for TarReader[R] {
+    fn read(inout self: Self, inout dst: view mut [u8]) -> usize fails stream.IoError {
+        if self.entry_rem == 0u64 {
+            return 0usize
+        }
+        let want = Slice.len(dst)
+        if want == 0usize {
+            return 0usize
+        }
+        if u64.from(want) <= self.entry_rem {
+            let nr = R.read(inout self.inner, inout dst)?
+            if nr == 0usize {
+                fail stream.IoError.UnexpectedEof
+            }
+            self.entry_rem = self.entry_rem - u64.from(nr)
+            return nr
+        }
+        let rem_cap = usize.trunc(self.entry_rem)
+        let step = if rem_cap < TAR_BLOCK_SIZE { rem_cap } else { TAR_BLOCK_SIZE }
+        var tmp = TarBlock.{ ..zeroed }
+        var sub = Slice.sub(Slice.as_mut(inout tmp.bytes), 0usize, step)
+        let nr = R.read(inout self.inner, inout sub)?
+        if nr == 0usize {
+            fail stream.IoError.UnexpectedEof
+        }
+        for i in 0usize..nr {
+            dst[i] = tmp.bytes[i]
+        }
+        self.entry_rem = self.entry_rem - u64.from(nr)
+        nr
+    }
+}
+
+// ---- Inline Tests ----
+
+fn tar_bytes_eq(a: view [u8], b: view [u8]) -> bool {
+    let n = Slice.len(a)
+    if n != Slice.len(b) {
+        return false
+    }
+    for i in 0usize..n {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+test "is_safe_archive_path rejects traversal drives backslashes and NUL" {
+    assert(is_safe_archive_path("file.txt"))
+    assert(is_safe_archive_path("dir/sub/file.txt"))
+    assert(is_safe_archive_path("dir/"))
+    assert(is_safe_archive_path("./dir/file.txt"))
+    assert(is_safe_archive_path("..hidden/foo..bar"))
+
+    assert(!is_safe_archive_path(""))
+    assert(!is_safe_archive_path("/"))
+    assert(!is_safe_archive_path("/etc/passwd"))
+    assert(!is_safe_archive_path("C:/Windows/System32"))
+    assert(!is_safe_archive_path("c:relative.txt"))
+    assert(!is_safe_archive_path("dir\\file.txt"))
+    assert(!is_safe_archive_path(".."))
+    assert(!is_safe_archive_path("../secret.txt"))
+    assert(!is_safe_archive_path("a/b/../../secret.txt"))
+    assert(!is_safe_archive_path("a/b/.."))
+
+    let nul_path: [u8; 4] = ['a', 0u8, 'b', 'c']
+    assert(!is_safe_archive_path(Slice.as_view(nul_path)))
+    assert(!is_safe_archive_path("dir/line\nbreak.txt"))
+    let ctrl_path: [u8; 4] = ['a', 0x1Fu8, 'b', 'c']
+    assert(!is_safe_archive_path(Slice.as_view(ctrl_path)))
+    let del_path: [u8; 4] = ['a', 0x7Fu8, 'b', 'c']
+    assert(!is_safe_archive_path(Slice.as_view(del_path)))
+}
+
+test "tar USTAR PAX GNU extensions skip unread checksum and size cap" {
+    // Build an archive with regular file, directory, symlink, and PAX long path (> 260 bytes) + long linkname.
+    var long_path = String.with_capacity(320usize)
+    String.push_str(inout long_path, "deep/")
+    for _ in 0usize..12usize {
+        String.push_str(inout long_path, "segment_with_long_name/")
+    }
+    String.push_str(inout long_path, "leaf_payload.txt")
+    assert(String.len(long_path) > 260usize)
+
+    var long_link = String.with_capacity(160usize)
+    String.push_str(inout long_link, "targets/")
+    for _ in 0usize..8usize {
+        String.push_str(inout long_link, "chained_subdir/")
+    }
+    String.push_str(inout long_link, "real_file.bin")
+    assert(String.len(long_link) > 110usize)
+
+    var tw = TarWriter.[stream.Cursor].new(stream.Cursor.new())
+    let _ = (TarWriter.[stream.Cursor].append_dir(inout tw, "docs/") catch |_| assert(false))
+    let _ = (TarWriter.[stream.Cursor].append_file(inout tw, "docs/hello.txt", "Hello USTAR!") catch |_| assert(false))
+    var long_hdr = TarHeader.new_file(String.as_str(long_path), 11u64)
+    long_hdr.uid = 5000000u64
+    long_hdr.gid = 6000000u64
+    long_hdr.mtime = 1700000000u64
+    let _ = (TarWriter.[stream.Cursor].append_entry(inout tw, in long_hdr, "PAX payload") catch |_| assert(false))
+    let sym_hdr = TarHeader.new_symlink("docs/link", String.as_str(long_link))
+    let _ = (TarWriter.[stream.Cursor].append_header(inout tw, in sym_hdr) catch |_| assert(false))
+    let _ = (TarWriter.[stream.Cursor].append_file(inout tw, "docs/skipped.bin", "unread bytes skipped cleanly") catch |_| assert(false))
+    let _ = (TarWriter.[stream.Cursor].append_file(inout tw, "docs/final.txt", "after skip") catch |_| assert(false))
+
+    let tar_cur = TarWriter.[stream.Cursor].finish(move tw) catch |_| {
+        assert(false)
+        stream.Cursor.new()
+    }
+    let tar_bytes = stream.Cursor.as_slice(in tar_cur)
+    assert((Slice.len(tar_bytes) % 512usize) == 0usize)
+
+    // Read all entries back, deliberately skipping "docs/skipped.bin" payload to test auto-skip.
+    var tr = TarReader.[stream.Cursor].new(stream.Cursor.from_bytes(tar_bytes))
+    match TarReader.[stream.Cursor].next_entry(inout tr) catch |_| Option.[TarHeader].None {
+        .Some(h) => {
+            assert(String.as_str(h.path) == "docs/")
+            assert(TarEntryKind.eq(in h.kind, in TarEntryKind.Directory))
+        }
+        .None => assert(false),
+    }
+    match TarReader.[stream.Cursor].next_entry(inout tr) catch |_| Option.[TarHeader].None {
+        .Some(h) => {
+            assert(String.as_str(h.path) == "docs/hello.txt")
+            assert(h.size == 12u64)
+            let data = TarReader.[stream.Cursor].read_entry_to_vec(inout tr) catch |_| Vec.[u8].new()
+            assert(tar_bytes_eq(Vec.as_slice(data), "Hello USTAR!"))
+        }
+        .None => assert(false),
+    }
+    match TarReader.[stream.Cursor].next_entry(inout tr) catch |_| Option.[TarHeader].None {
+        .Some(h) => {
+            assert(String.as_str(h.path) == String.as_str(long_path))
+            assert((h.uid == 5000000u64) and (h.gid == 6000000u64) and (h.mtime == 1700000000u64))
+            let data = TarReader.[stream.Cursor].read_entry_to_vec(inout tr) catch |_| Vec.[u8].new()
+            assert(tar_bytes_eq(Vec.as_slice(data), "PAX payload"))
+        }
+        .None => assert(false),
+    }
+    match TarReader.[stream.Cursor].next_entry(inout tr) catch |_| Option.[TarHeader].None {
+        .Some(h) => {
+            assert(String.as_str(h.path) == "docs/link")
+            assert(TarEntryKind.eq(in h.kind, in TarEntryKind.Symlink))
+            assert(String.as_str(h.link_name) == String.as_str(long_link))
+        }
+        .None => assert(false),
+    }
+    match TarReader.[stream.Cursor].next_entry(inout tr) catch |_| Option.[TarHeader].None {
+        .Some(h) => {
+            assert(String.as_str(h.path) == "docs/skipped.bin")
+            assert(h.size == 28u64)
+            // Do not read payload here to verify next_entry drains unread bytes + padding.
+        }
+        .None => assert(false),
+    }
+    match TarReader.[stream.Cursor].next_entry(inout tr) catch |_| Option.[TarHeader].None {
+        .Some(h) => {
+            assert(String.as_str(h.path) == "docs/final.txt")
+            var out_s = String.new()
+            let _ = (stream.read_to_string(inout tr, inout out_s) catch |_| 0usize)
+            assert(String.as_str(out_s) == "after skip")
+        }
+        .None => assert(false),
+    }
+    match TarReader.[stream.Cursor].next_entry(inout tr) catch |_| {
+        assert(false)
+        Option.[TarHeader].None
+    } {
+        .Some(_) => assert(false),
+        .None => {}
+    }
+
+    // Old-GNU magic "ustar  \0" must not interpret bytes 345..500 as a POSIX USTAR prefix.
+    var oldgnu_blk = build_ustar_block("oldgnu.txt", "", "", "", "", 420u32, 0u64, 0u64, 0u64, 0u64, '0')
+    oldgnu_blk.bytes[262usize] = ' '
+    oldgnu_blk.bytes[263usize] = ' '
+    oldgnu_blk.bytes[264usize] = 0u8
+    oldgnu_blk.bytes[345usize] = '1'
+    oldgnu_blk.bytes[346usize] = '2'
+    oldgnu_blk.bytes[347usize] = '3'
+    oldgnu_blk.bytes[348usize] = '4'
+    write_checksum(inout oldgnu_blk)
+    var oldgnu_cur = stream.Cursor.new()
+    let _ = (stream.write_all(inout oldgnu_cur, Slice.as_view(oldgnu_blk.bytes)) catch |_| assert(false))
+    let z_oldgnu = TarBlock.{ ..zeroed }
+    let _ = (stream.write_all(inout oldgnu_cur, Slice.as_view(z_oldgnu.bytes)) catch |_| assert(false))
+    let _ = (stream.write_all(inout oldgnu_cur, Slice.as_view(z_oldgnu.bytes)) catch |_| assert(false))
+    let _ = (stream.rewind(inout oldgnu_cur) catch |_| assert(false))
+    var tr_oldgnu = TarReader.[stream.Cursor].new(move oldgnu_cur)
+    match TarReader.[stream.Cursor].next_entry(inout tr_oldgnu) catch |_| {
+        assert(false)
+        Option.[TarHeader].None
+    } {
+        .Some(h) => assert(String.as_str(h.path) == "oldgnu.txt"),
+        .None => assert(false),
+    }
+
+    // Negative GNU base-256 binary field (0xC0..0xFF) fails InvalidOctal.
+    let neg_b256: [u8; 8] = [0xC0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8]
+    var saw_neg_b256 = false
+    let _ = parse_octal_or_bin(Slice.as_view(neg_b256)) catch |e| {
+        saw_neg_b256 = TarError.eq(in e, in TarError.InvalidOctal)
+        0u64
+    }
+    assert(saw_neg_b256)
+
+    // Unsafe hardlink target is rejected when require_safe_paths is enabled.
+    var tw_hl = TarWriter.[stream.Cursor].new(stream.Cursor.new())
+    let bad_hl = TarHeader.new_hardlink("safe_link.txt", "../outside.txt")
+    let _ = (TarWriter.[stream.Cursor].append_header(inout tw_hl, in bad_hl) catch |_| assert(false))
+    let hl_cur = TarWriter.[stream.Cursor].finish(move tw_hl) catch |_| {
+        assert(false)
+        stream.Cursor.new()
+    }
+    var tr_hl = TarReader.[stream.Cursor].with_require_safe_paths(
+        TarReader.[stream.Cursor].new(stream.Cursor.from_bytes(stream.Cursor.as_slice(in hl_cur))),
+        true,
+    )
+    var saw_hl_unsafe = false
+    let _ = TarReader.[stream.Cursor].next_entry(inout tr_hl) catch |e| {
+        saw_hl_unsafe = TarError.eq(in e, in TarError.UnsafePath)
+        Option.[TarHeader].None
+    }
+    assert(saw_hl_unsafe)
+
+    // GNU 'L' longname + 'K' longlink parsing.
+    var gnu_cur = stream.Cursor.new()
+    let gnu_name_str = "gnu/very/long/name/that/exceeds/standard/tar/field/limits/item.txt"
+    let gnu_link_str = "gnu/target/path/for/symlink.txt"
+    let l_blk = build_ustar_block("././@LongLink", "", "", "", "", 0u32, 0u64, 0u64, u64.from(Slice.len(gnu_name_str) + 1usize), 0u64, 'L')
+    let _ = (stream.write_all(inout gnu_cur, Slice.as_view(l_blk.bytes)) catch |_| assert(false))
+    let _ = (stream.write_all(inout gnu_cur, gnu_name_str) catch |_| assert(false))
+    let nul1: [u8; 1] = [0u8]
+    let _ = (stream.write_all(inout gnu_cur, Slice.as_view(nul1)) catch |_| assert(false))
+    let _ = (write_zero_pad(inout gnu_cur, u64.from(Slice.len(gnu_name_str) + 1usize)) catch |_| assert(false))
+    let k_blk = build_ustar_block("././@LongLink", "", "", "", "", 0u32, 0u64, 0u64, u64.from(Slice.len(gnu_link_str) + 1usize), 0u64, 'K')
+    let _ = (stream.write_all(inout gnu_cur, Slice.as_view(k_blk.bytes)) catch |_| assert(false))
+    let _ = (stream.write_all(inout gnu_cur, gnu_link_str) catch |_| assert(false))
+    let _ = (stream.write_all(inout gnu_cur, Slice.as_view(nul1)) catch |_| assert(false))
+    let _ = (write_zero_pad(inout gnu_cur, u64.from(Slice.len(gnu_link_str) + 1usize)) catch |_| assert(false))
+    let e_blk = build_ustar_block("short", "", "short_link", "", "", 511u32, 0u64, 0u64, 0u64, 0u64, '2')
+    let _ = (stream.write_all(inout gnu_cur, Slice.as_view(e_blk.bytes)) catch |_| assert(false))
+    let zblk = TarBlock.{ ..zeroed }
+    let _ = (stream.write_all(inout gnu_cur, Slice.as_view(zblk.bytes)) catch |_| assert(false))
+    let _ = (stream.write_all(inout gnu_cur, Slice.as_view(zblk.bytes)) catch |_| assert(false))
+    let _ = (stream.rewind(inout gnu_cur) catch |_| assert(false))
+
+    var tr_gnu = TarReader.[stream.Cursor].new(move gnu_cur)
+    match TarReader.[stream.Cursor].next_entry(inout tr_gnu) catch |_| Option.[TarHeader].None {
+        .Some(h) => {
+            assert(String.as_str(h.path) == gnu_name_str)
+            assert(String.as_str(h.link_name) == gnu_link_str)
+            assert(TarEntryKind.eq(in h.kind, in TarEntryKind.Symlink))
+        }
+        .None => assert(false),
+    }
+
+    // Corrupted checksum fails ChecksumMismatch.
+    var bad_chk = Vec.[u8].new()
+    Vec.extend_from_slice(inout bad_chk, tar_bytes)
+    bad_chk[0usize] = bad_chk[0usize] ^ 0xFFu8
+    var tr_bad = TarReader.[stream.Cursor].new(stream.Cursor.from_vec(move bad_chk))
+    var saw_chk = false
+    let _ = TarReader.[stream.Cursor].next_entry(inout tr_bad) catch |e| {
+        saw_chk = TarError.eq(in e, in TarError.ChecksumMismatch)
+        Option.[TarHeader].None
+    }
+    assert(saw_chk)
+
+    // Entry size cap enforcement.
+    var tr_cap = TarReader.[stream.Cursor].with_max_entry_bytes(
+        TarReader.[stream.Cursor].new(stream.Cursor.from_bytes(tar_bytes)),
+        8u64,
+    )
+    let _ = TarReader.[stream.Cursor].next_entry(inout tr_cap) catch |_| {
+        assert(false)
+        Option.[TarHeader].None
+    }
+    var saw_cap = false
+    let _ = TarReader.[stream.Cursor].next_entry(inout tr_cap) catch |e| {
+        saw_cap = TarError.eq(in e, in TarError.EntryTooLarge)
+        Option.[TarHeader].None
+    }
+    assert(saw_cap)
+}
+
+test "streaming tar.gz composition over GzipWriter and GzipReader with TestingAllocator" {
+    var ta = mem.TestingAllocator.with_capacity(2097152usize, 4096usize)
+    with Alloc = ta {
+        // Compose TarWriter[GzipWriter[Cursor]] -> compressed .tar.gz bytes.
+        let gz_w = gzip.GzipWriter.[stream.Cursor].new(stream.Cursor.new())
+        var tw = TarWriter.[gzip.GzipWriter[stream.Cursor]].new(move gz_w)
+        let _ = (TarWriter.[gzip.GzipWriter[stream.Cursor]].append_dir(inout tw, "pkg/") catch |_| assert(false))
+        let _ = (TarWriter.[gzip.GzipWriter[stream.Cursor]].append_file(inout tw, "pkg/readme.txt", "streaming tar.gz works cleanly!") catch |_| assert(false))
+        var big = Vec.[u8].with_capacity(2048usize)
+        for _ in 0usize..64usize {
+            Vec.extend_from_slice(inout big, "repetitive archive payload 0123456789\n")
+        }
+        let _ = (TarWriter.[gzip.GzipWriter[stream.Cursor]].append_file(inout tw, "pkg/data.log", Vec.as_slice(big)) catch |_| assert(false))
+        let gz_w_done = TarWriter.[gzip.GzipWriter[stream.Cursor]].finish(move tw) catch |_| {
+            assert(false)
+            gzip.GzipWriter.[stream.Cursor].new(stream.Cursor.new())
+        }
+        let tgz_cur = gzip.GzipWriter.[stream.Cursor].finish(move gz_w_done) catch |_| {
+            assert(false)
+            stream.Cursor.new()
+        }
+        assert(Slice.len(stream.Cursor.as_slice(in tgz_cur)) < 300usize)
+
+        // Compose TarReader[GzipReader[Cursor]] to stream entries back out.
+        let gz_r = gzip.GzipReader.[stream.Cursor].new(stream.Cursor.from_bytes(stream.Cursor.as_slice(in tgz_cur)))
+        var tr = TarReader.[gzip.GzipReader[stream.Cursor]].with_require_safe_paths(
+            TarReader.[gzip.GzipReader[stream.Cursor]].new(move gz_r),
+            true,
+        )
+        match TarReader.[gzip.GzipReader[stream.Cursor]].next_entry(inout tr) catch |_| Option.[TarHeader].None {
+            .Some(h) => assert((String.as_str(h.path) == "pkg/") and TarHeader.is_safe_path(in h)),
+            .None => assert(false),
+        }
+        match TarReader.[gzip.GzipReader[stream.Cursor]].next_entry(inout tr) catch |_| Option.[TarHeader].None {
+            .Some(h) => {
+                assert(String.as_str(h.path) == "pkg/readme.txt")
+                let d = TarReader.[gzip.GzipReader[stream.Cursor]].read_entry_to_vec(inout tr) catch |_| Vec.[u8].new()
+                assert(tar_bytes_eq(Vec.as_slice(d), "streaming tar.gz works cleanly!"))
+            }
+            .None => assert(false),
+        }
+        match TarReader.[gzip.GzipReader[stream.Cursor]].next_entry(inout tr) catch |_| Option.[TarHeader].None {
+            .Some(h) => {
+                assert(String.as_str(h.path) == "pkg/data.log")
+                let d = TarReader.[gzip.GzipReader[stream.Cursor]].read_entry_to_vec(inout tr) catch |_| Vec.[u8].new()
+                assert(tar_bytes_eq(Vec.as_slice(d), Vec.as_slice(big)))
+            }
+            .None => assert(false),
+        }
+        match TarReader.[gzip.GzipReader[stream.Cursor]].next_entry(inout tr) catch |_| {
+            assert(false)
+            Option.[TarHeader].None
+        } {
+            .Some(_) => assert(false),
+            .None => {}
+        }
+
+        // Exercise TarReader error paths under TestingAllocator to confirm leak-free cleanup.
+        // 1. ChecksumMismatch
+        var bad_chk_blk = build_ustar_block("err.txt", "", "", "", "", 420u32, 0u64, 0u64, 0u64, 0u64, '0')
+        bad_chk_blk.bytes[0usize] = 'X'
+        var tr_e1 = TarReader.[stream.Cursor].new(stream.Cursor.from_bytes(Slice.as_view(bad_chk_blk.bytes)))
+        var got_e1 = false
+        let _ = TarReader.[stream.Cursor].next_entry(inout tr_e1) catch |e| {
+            got_e1 = TarError.eq(in e, in TarError.ChecksumMismatch)
+            Option.[TarHeader].None
+        }
+        assert(got_e1)
+
+        // 2. InvalidOctal
+        var bad_oct_blk = build_ustar_block("oct.txt", "", "", "", "", 420u32, 0u64, 0u64, 0u64, 0u64, '0')
+        bad_oct_blk.bytes[124usize] = '9'
+        write_checksum(inout bad_oct_blk)
+        var tr_e2 = TarReader.[stream.Cursor].new(stream.Cursor.from_bytes(Slice.as_view(bad_oct_blk.bytes)))
+        var got_e2 = false
+        let _ = TarReader.[stream.Cursor].next_entry(inout tr_e2) catch |e| {
+            got_e2 = TarError.eq(in e, in TarError.InvalidOctal)
+            Option.[TarHeader].None
+        }
+        assert(got_e2)
+
+        // 3. InvalidPaxHeader
+        let pax_blk = build_ustar_block("PaxHeaders.0/bad", "", "", "", "", 420u32, 0u64, 0u64, 5u64, 0u64, 'x')
+        var pax_cur = stream.Cursor.new()
+        let _ = (stream.write_all(inout pax_cur, Slice.as_view(pax_blk.bytes)) catch |_| assert(false))
+        let _ = (stream.write_all(inout pax_cur, "bad!\n") catch |_| assert(false))
+        let _ = (write_zero_pad(inout pax_cur, 5u64) catch |_| assert(false))
+        let _ = (stream.rewind(inout pax_cur) catch |_| assert(false))
+        var tr_e3 = TarReader.[stream.Cursor].new(move pax_cur)
+        var got_e3 = false
+        let _ = TarReader.[stream.Cursor].next_entry(inout tr_e3) catch |e| {
+            got_e3 = TarError.eq(in e, in TarError.InvalidPaxHeader)
+            Option.[TarHeader].None
+        }
+        assert(got_e3)
+
+        // 4. EntryTooLarge
+        let big_blk = build_ustar_block("huge.bin", "", "", "", "", 420u32, 0u64, 0u64, 1024u64, 0u64, '0')
+        var tr_e4 = TarReader.[stream.Cursor].with_max_entry_bytes(
+            TarReader.[stream.Cursor].new(stream.Cursor.from_bytes(Slice.as_view(big_blk.bytes))),
+            16u64,
+        )
+        var got_e4 = false
+        let _ = TarReader.[stream.Cursor].next_entry(inout tr_e4) catch |e| {
+            got_e4 = TarError.eq(in e, in TarError.EntryTooLarge)
+            Option.[TarHeader].None
+        }
+        assert(got_e4)
+
+        // 5. UnsafePath
+        let unsafe_blk = build_ustar_block("../bad.txt", "", "", "", "", 420u32, 0u64, 0u64, 0u64, 0u64, '0')
+        var tr_e5 = TarReader.[stream.Cursor].with_require_safe_paths(
+            TarReader.[stream.Cursor].new(stream.Cursor.from_bytes(Slice.as_view(unsafe_blk.bytes))),
+            true,
+        )
+        var got_e5 = false
+        let _ = TarReader.[stream.Cursor].next_entry(inout tr_e5) catch |e| {
+            got_e5 = TarError.eq(in e, in TarError.UnsafePath)
+            Option.[TarHeader].None
+        }
+        assert(got_e5)
+
+        // 6. UnexpectedEof on truncated entry payload (without pre-allocating untrusted size)
+        let trunc_blk = build_ustar_block("trunc.bin", "", "", "", "", 420u32, 0u64, 0u64, 65536u64, 0u64, '0')
+        var tr_e6 = TarReader.[stream.Cursor].new(stream.Cursor.from_bytes(Slice.as_view(trunc_blk.bytes)))
+        match TarReader.[stream.Cursor].next_entry(inout tr_e6) catch |_| {
+            assert(false)
+            Option.[TarHeader].None
+        } {
+            .Some(_) => {
+                var got_e6 = false
+                let _ = TarReader.[stream.Cursor].read_entry_to_vec(inout tr_e6) catch |e| {
+                    got_e6 = TarError.eq(in e, in TarError.UnexpectedEof)
+                    Vec.[u8].new()
+                }
+                assert(got_e6)
+            }
+            .None => assert(false),
+        }
+    }
+    let st = mem.TestingAllocator.stats(in ta)
+    assert(st.alloc_count > 0usize)
+    assert(st.free_count == st.alloc_count)
+    assert(st.live_allocs == 0usize)
+    assert(st.live_bytes == 0usize)
+    assert(mem.TestingAllocator.double_free_count(in ta) == 0usize)
+    assert(mem.TestingAllocator.invalid_free_count(in ta) == 0usize)
+    let _ = (mem.TestingAllocator.check_leaks(in ta) catch |_| assert(false))
+}

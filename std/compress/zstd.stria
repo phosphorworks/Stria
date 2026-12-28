@@ -4,6 +4,8 @@
 module std/compress/zstd
 
 import std/encoding/bin as bin
+import std/io/stream as stream
+import std/mem as mem
 
 pub const DEFAULT_MAX_OUTPUT: usize = 67108864usize
 
@@ -26,6 +28,12 @@ const ENC_WINDOW_SIZE: usize = 65536usize
 const ENC_WINDOW_MASK: usize = 65535usize
 const MAX_CHAIN: usize = 32usize
 const NO_POS: u32 = 0xFFFFFFFFu32
+const DEFAULT_STREAM_RING_CAP: usize = 524288usize
+
+const ZR_STATE_FRAME_FIRST: u8 = 0u8
+const ZR_STATE_FRAME_NEXT: u8 = 1u8
+const ZR_STATE_BLOCKS: u8 = 2u8
+const ZR_STATE_DONE: u8 = 3u8
 
 const LL_PREDEF: [i32; 36] = [
     4, 3, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 1, 1, 1,
@@ -736,8 +744,8 @@ fn decode_literals(
                 fail ZstdError.UnexpectedEof
             }
             regen_size = usize.from(b0 >> 4u8) |
-                (usize.from(block[pos + 1usize]) << 4usize) |
-                (usize.from(block[pos + 2usize]) << 12usize)
+            (usize.from(block[pos + 1usize]) << 4usize) |
+            (usize.from(block[pos + 2usize]) << 12usize)
             pos = pos + 3usize
         }
         if regen_size > block_max_size {
@@ -772,8 +780,8 @@ fn decode_literals(
             fail ZstdError.UnexpectedEof
         }
         let v = u32.from(b0) |
-            (u32.from(block[pos + 1usize]) << 8u32) |
-            (u32.from(block[pos + 2usize]) << 16u32)
+        (u32.from(block[pos + 1usize]) << 8u32) |
+        (u32.from(block[pos + 2usize]) << 16u32)
         regen_size = usize.from((v >> 4u32) & 0x3FFu32)
         comp_size = usize.from((v >> 14u32) & 0x3FFu32)
         if size_fmt == 0u8 {
@@ -1224,8 +1232,8 @@ pub fn decompress_limited(data: view [u8], max_out: usize) -> Vec[u8] needs Allo
                 fail ZstdError.UnexpectedEof
             }
             let bhdr = u32.from(data[pos]) |
-                (u32.from(data[pos + 1usize]) << 8u32) |
-                (u32.from(data[pos + 2usize]) << 16u32)
+            (u32.from(data[pos + 1usize]) << 8u32) |
+            (u32.from(data[pos + 2usize]) << 16u32)
             pos = pos + 3usize
 
             let is_last = (bhdr & 1u32) != 0u32
@@ -1827,6 +1835,1312 @@ pub fn compress_with_checksum(data: view [u8]) -> Vec[u8] needs Alloc {
     compress_frame(data, true)
 }
 
+// ---- Streaming xxHash64 and Zstandard Adapters ----
+
+@flat
+struct Xxh64State {
+    v1: u64,
+    v2: u64,
+    v3: u64,
+    v4: u64,
+    total_len: u64,
+    buf: [u8; 32],
+    buf_len: usize,
+    seed: u64,
+}
+
+fn xxh64_init(seed: u64) -> Xxh64State {
+    var st = Xxh64State.{ ..zeroed }
+    st.v1 = seed +% PRIME64_1 +% PRIME64_2
+    st.v2 = seed +% PRIME64_2
+    st.v3 = seed
+    st.v4 = seed -% PRIME64_1
+    st.seed = seed
+    st
+}
+
+fn xxh64_update(inout st: Xxh64State, data: view [u8]) {
+    let n = Slice.len(data)
+    if n == 0usize {
+        return
+    }
+    st.total_len = st.total_len +% u64.from(n)
+    var pos: usize = 0usize
+
+    if (st.buf_len + n) < 32usize {
+        for i in 0usize..n {
+            st.buf[st.buf_len + i] = data[i]
+        }
+        st.buf_len = st.buf_len + n
+        return
+    }
+
+    if st.buf_len > 0usize {
+        let fill = 32usize - st.buf_len
+        for i in 0usize..fill {
+            st.buf[st.buf_len + i] = data[i]
+        }
+        let bv = Slice.as_view(st.buf)
+        let w0 = bin.read_u64_le(bv, 0usize)
+        let w1 = bin.read_u64_le(bv, 8usize)
+        let w2 = bin.read_u64_le(bv, 16usize)
+        let w3 = bin.read_u64_le(bv, 24usize)
+        st.v1 = xxh_round(st.v1, w0)
+        st.v2 = xxh_round(st.v2, w1)
+        st.v3 = xxh_round(st.v3, w2)
+        st.v4 = xxh_round(st.v4, w3)
+        pos = fill
+        st.buf_len = 0usize
+    }
+
+    loop {
+        if (pos + 32usize) > n {
+            break
+        }
+        st.v1 = xxh_round(st.v1, bin.read_u64_le(data, pos))
+        st.v2 = xxh_round(st.v2, bin.read_u64_le(data, pos + 8usize))
+        st.v3 = xxh_round(st.v3, bin.read_u64_le(data, pos + 16usize))
+        st.v4 = xxh_round(st.v4, bin.read_u64_le(data, pos + 24usize))
+        pos = pos + 32usize
+    }
+
+    let rem = n - pos
+    for i in 0usize..rem {
+        st.buf[i] = data[pos + i]
+    }
+    st.buf_len = rem
+}
+
+fn xxh64_digest(in st: Xxh64State) -> u64 {
+    var h64: u64 = 0u64
+    if st.total_len >= 32u64 {
+        h64 = rotl64(st.v1, 1u64) +% rotl64(st.v2, 7u64) +% rotl64(st.v3, 12u64) +% rotl64(st.v4, 18u64)
+        h64 = xxh_merge_round(h64, st.v1)
+        h64 = xxh_merge_round(h64, st.v2)
+        h64 = xxh_merge_round(h64, st.v3)
+        h64 = xxh_merge_round(h64, st.v4)
+    } else {
+        h64 = st.seed +% PRIME64_5
+    }
+
+    h64 = h64 +% st.total_len
+    let bv = Slice.as_view(st.buf)
+    let n = st.buf_len
+    var pos: usize = 0usize
+
+    loop {
+        if (pos + 8usize) > n {
+            break
+        }
+        let k1 = xxh_round(0u64, bin.read_u64_le(bv, pos))
+        h64 = h64 ^ k1
+        h64 = (rotl64(h64, 27u64) *% PRIME64_1) +% PRIME64_4
+        pos = pos + 8usize
+    }
+    if (pos + 4usize) <= n {
+        h64 = h64 ^ (u64.from(bin.read_u32_le(bv, pos)) *% PRIME64_1)
+        h64 = (rotl64(h64, 23u64) *% PRIME64_2) +% PRIME64_3
+        pos = pos + 4usize
+    }
+    loop {
+        if pos >= n {
+            break
+        }
+        h64 = h64 ^ (u64.from(bv[pos]) *% PRIME64_5)
+        h64 = rotl64(h64, 11u64) *% PRIME64_1
+        pos = pos + 1usize
+    }
+
+    h64 = h64 ^ (h64 >> 33u64)
+    h64 = h64 *% PRIME64_2
+    h64 = h64 ^ (h64 >> 29u64)
+    h64 = h64 *% PRIME64_3
+    h64 = h64 ^ (h64 >> 32u64)
+    h64
+}
+
+@flat
+struct ZstdSmallBuf8 {
+    bytes: [u8; 8],
+}
+
+@flat
+struct ZstdSkipScratch {
+    bytes: [u8; 256],
+}
+
+@flat
+struct ZstdReadScratch {
+    bytes: [u8; 4096],
+}
+
+fn zr_read_into_block_in[R: stream.Read](inout self: ZstdReader[R], count: usize) fails stream.IoError {
+    var done: usize = 0usize
+    var tmp = ZstdReadScratch.{ ..zeroed }
+    loop {
+        if done >= count {
+            return
+        }
+        let rem = count - done
+        let step = if rem < 4096usize { rem } else { 4096usize }
+        {
+            var sub = Slice.sub(Slice.as_mut(inout tmp.bytes), 0usize, step)
+            stream.read_exact(inout self.inner, inout sub)?
+        }
+        {
+            let dst = Vec.as_mut_slice(inout self.block_in)
+            for i in 0usize..step {
+                dst[done + i] = tmp.bytes[i]
+            }
+        }
+        done = done + step
+    }
+}
+
+fn zr_copy_lits_to_win[R: stream.Read](
+    inout self: ZstdReader[R],
+    src_off: usize,
+    count: usize,
+    inout wp: usize,
+) {
+    let wmask = self.win_mask
+    var done: usize = 0usize
+    var tmp = ZstdSkipScratch.{ ..zeroed }
+    loop {
+        if done >= count {
+            return
+        }
+        let rem = count - done
+        let step = if rem < 256usize { rem } else { 256usize }
+        {
+            let lv = Vec.as_slice(self.lits_buf)
+            for i in 0usize..step {
+                tmp.bytes[i] = lv[src_off + done + i]
+            }
+        }
+        {
+            let w = Vec.as_mut_slice(inout self.win)
+            for i in 0usize..step {
+                w[wp] = tmp.bytes[i]
+                wp = (wp + 1usize) & wmask
+            }
+        }
+        done = done + step
+    }
+}
+
+fn zr_rbr_init_bits(data: view [u8]) -> usize fails stream.IoError {
+    let n = Slice.len(data)
+    if n == 0usize {
+        fail stream.IoError.InvalidData
+    }
+    let last = data[n - 1usize]
+    if last == 0u8 {
+        fail stream.IoError.InvalidData
+    }
+    let hi = high_bit_u32(u32.from(last))
+    ((n - 1usize) * 8usize) + usize.from(hi)
+}
+
+fn zr_rbr_read_bits(data: view [u8], inout bit_pos: usize, count: u32) -> u32 fails stream.IoError {
+    if count == 0u32 {
+        return 0u32
+    }
+    let c = usize.from(count)
+    if c > bit_pos {
+        fail stream.IoError.InvalidData
+    }
+    let start_bit = bit_pos - c
+    let val = rbr_extract(data, start_bit, count)
+    bit_pos = start_bit
+    val
+}
+
+fn zr_rbr_peek_padded(data: view [u8], bit_pos: usize, max_bits: u32) -> u32 {
+    let mb = usize.from(max_bits)
+    if bit_pos >= mb {
+        return rbr_extract(data, bit_pos - mb, max_bits)
+    }
+    let avail = u32.trunc(bit_pos)
+    let low = rbr_extract(data, 0usize, avail)
+    low << (max_bits - avail)
+}
+
+fn zr_huff_decode_block_in[R: stream.Read](
+    inout self: ZstdReader[R],
+    stream_start: usize,
+    stream_end: usize,
+    in ht: HuffTable,
+    out_len: usize,
+    inout lits_len: usize,
+) fails stream.IoError {
+    if out_len > (Vec.len(self.lits_buf) - lits_len) {
+        fail stream.IoError.InvalidData
+    }
+    var bit_pos = zr_rbr_init_bits(Slice.sub(Vec.as_slice(self.block_in), stream_start, stream_end))?
+    for _ in 0usize..out_len {
+        let peek = usize.from(
+            zr_rbr_peek_padded(Slice.sub(Vec.as_slice(self.block_in), stream_start, stream_end), bit_pos, ht.max_bits),
+        )
+        let nb = u32.from(ht.bits[peek])
+        if (nb == 0u32) or (usize.from(nb) > bit_pos) {
+            fail stream.IoError.InvalidData
+        }
+        {
+            let lm = Vec.as_mut_slice(inout self.lits_buf)
+            lm[lits_len] = ht.sym[peek]
+        }
+        lits_len = lits_len + 1usize
+        bit_pos = bit_pos - usize.from(nb)
+    }
+    if bit_pos != 0usize {
+        fail stream.IoError.InvalidData
+    }
+}
+
+fn zr_decode_literals[R: stream.Read](
+    inout self: ZstdReader[R],
+    bsize: usize,
+    inout pos: usize,
+    inout lits_len: usize,
+) fails stream.IoError {
+    if pos >= bsize {
+        fail stream.IoError.InvalidData
+    }
+    let b0 = self.block_in[pos]
+    let lit_type = b0 & 3u8
+    let size_fmt = (b0 >> 2u8) & 3u8
+    let bmax = self.block_max_size
+
+    if (lit_type == 0u8) or (lit_type == 1u8) {
+        var regen_size: usize = 0usize
+        if (size_fmt == 0u8) or (size_fmt == 2u8) {
+            regen_size = usize.from(b0 >> 3u8)
+            pos = pos + 1usize
+        } else if size_fmt == 1u8 {
+            if (bsize - pos) < 2usize {
+                fail stream.IoError.InvalidData
+            }
+            regen_size = usize.from(b0 >> 4u8) | (usize.from(self.block_in[pos + 1usize]) << 4usize)
+            pos = pos + 2usize
+        } else {
+            if (bsize - pos) < 3usize {
+                fail stream.IoError.InvalidData
+            }
+            regen_size = usize.from(b0 >> 4u8) |
+            (usize.from(self.block_in[pos + 1usize]) << 4usize) |
+            (usize.from(self.block_in[pos + 2usize]) << 12usize)
+            pos = pos + 3usize
+        }
+        if (regen_size > bmax) or (regen_size > Vec.len(self.lits_buf)) {
+            fail stream.IoError.InvalidData
+        }
+        if lit_type == 0u8 {
+            if (bsize - pos) < regen_size {
+                fail stream.IoError.InvalidData
+            }
+            var copied: usize = 0usize
+            var tmp = ZstdSkipScratch.{ ..zeroed }
+            loop {
+                if copied >= regen_size {
+                    break
+                }
+                let rem = regen_size - copied
+                let step = if rem < 256usize { rem } else { 256usize }
+                {
+                    let bv = Vec.as_slice(self.block_in)
+                    for i in 0usize..step {
+                        tmp.bytes[i] = bv[pos + copied + i]
+                    }
+                }
+                {
+                    let lm = Vec.as_mut_slice(inout self.lits_buf)
+                    for i in 0usize..step {
+                        lm[lits_len + copied + i] = tmp.bytes[i]
+                    }
+                }
+                copied = copied + step
+            }
+            lits_len = lits_len + regen_size
+            pos = pos + regen_size
+        } else {
+            if pos >= bsize {
+                fail stream.IoError.InvalidData
+            }
+            let b = self.block_in[pos]
+            pos = pos + 1usize
+            {
+                let lm = Vec.as_mut_slice(inout self.lits_buf)
+                for i in 0usize..regen_size {
+                    lm[lits_len + i] = b
+                }
+            }
+            lits_len = lits_len + regen_size
+        }
+        return
+    }
+
+    var regen_size: usize = 0usize
+    var comp_size: usize = 0usize
+    var num_streams: usize = 4usize
+
+    if (size_fmt == 0u8) or (size_fmt == 1u8) {
+        if (bsize - pos) < 3usize {
+            fail stream.IoError.InvalidData
+        }
+        let v = u32.from(b0) |
+        (u32.from(self.block_in[pos + 1usize]) << 8u32) |
+        (u32.from(self.block_in[pos + 2usize]) << 16u32)
+        regen_size = usize.from((v >> 4u32) & 0x3FFu32)
+        comp_size = usize.from((v >> 14u32) & 0x3FFu32)
+        if size_fmt == 0u8 {
+            num_streams = 1usize
+        }
+        pos = pos + 3usize
+    } else if size_fmt == 2u8 {
+        if (bsize - pos) < 4usize {
+            fail stream.IoError.InvalidData
+        }
+        let v = bin.read_u32_le(Vec.as_slice(self.block_in), pos)
+        regen_size = usize.from((v >> 4u32) & 0x3FFFu32)
+        comp_size = usize.from((v >> 18u32) & 0x3FFFu32)
+        pos = pos + 4usize
+    } else {
+        if (bsize - pos) < 5usize {
+            fail stream.IoError.InvalidData
+        }
+        let bv = Vec.as_slice(self.block_in)
+        let v = u64.from(bin.read_u32_le(bv, pos)) | (u64.from(bv[pos + 4usize]) << 32u64)
+        regen_size = usize.trunc((v >> 4u64) & 0x3FFFFu64)
+        comp_size = usize.trunc((v >> 22u64) & 0x3FFFFu64)
+        pos = pos + 5usize
+    }
+
+    if (regen_size > bmax) or (regen_size > Vec.len(self.lits_buf)) {
+        fail stream.IoError.InvalidData
+    }
+    if (bsize - pos) < comp_size {
+        fail stream.IoError.InvalidData
+    }
+    let section_end = pos + comp_size
+
+    if lit_type == 2u8 {
+        var tree_bytes: usize = 0usize
+        let ht = (huff_read_tree(Slice.sub(Vec.as_slice(self.block_in), pos, section_end), inout tree_bytes) catch |_| {
+            fail stream.IoError.InvalidData
+        })
+        self.frame_st.huff = ht
+        pos = pos + tree_bytes
+    } else if !self.frame_st.huff.valid {
+        fail stream.IoError.InvalidData
+    }
+
+    let ht_copy = self.frame_st.huff
+    if num_streams == 1usize {
+        zr_huff_decode_block_in(inout self, pos, section_end, in ht_copy, regen_size, inout lits_len)?
+    } else {
+        if (regen_size < 6usize) or ((section_end - pos) < 6usize) {
+            fail stream.IoError.InvalidData
+        }
+        let s1 = usize.from(bin.read_u16_le(Vec.as_slice(self.block_in), pos))
+        let s2 = usize.from(bin.read_u16_le(Vec.as_slice(self.block_in), pos + 2usize))
+        let s3 = usize.from(bin.read_u16_le(Vec.as_slice(self.block_in), pos + 4usize))
+        pos = pos + 6usize
+        if (s1 + s2 + s3) > (section_end - pos) {
+            fail stream.IoError.InvalidData
+        }
+        let s4 = (section_end - pos) - (s1 + s2 + s3)
+        let chunk = (regen_size + 3usize) / 4usize
+        if (chunk * 3usize) > regen_size {
+            fail stream.IoError.InvalidData
+        }
+        let last_chunk = regen_size - (chunk * 3usize)
+
+        zr_huff_decode_block_in(inout self, pos, pos + s1, in ht_copy, chunk, inout lits_len)?
+        pos = pos + s1
+        zr_huff_decode_block_in(inout self, pos, pos + s2, in ht_copy, chunk, inout lits_len)?
+        pos = pos + s2
+        zr_huff_decode_block_in(inout self, pos, pos + s3, in ht_copy, chunk, inout lits_len)?
+        pos = pos + s3
+        zr_huff_decode_block_in(inout self, pos, pos + s4, in ht_copy, last_chunk, inout lits_len)?
+    }
+    pos = section_end
+}
+
+fn round_up_pow2_ring(v: usize) -> usize {
+    var ring_cap = 262144usize
+    loop {
+        if (ring_cap >= v) or (ring_cap >= 134217728usize) {
+            return ring_cap
+        }
+        ring_cap = ring_cap << 1usize
+    }
+}
+
+// Streaming RFC 8878 Zstandard decompressor implementing std/io/stream.Read.
+pub struct ZstdReader[R] {
+    inner: R,
+    block_in: Vec[u8],
+    lits_buf: Vec[u8],
+    win: Vec[u8],
+    win_cap: usize,
+    win_mask: usize,
+    win_pos: usize,
+    out_avail: usize,
+    frame_produced: u64,
+    total_out: usize,
+    max_output_bytes: usize,
+    state: u8,
+    has_fcs: bool,
+    fcs: u64,
+    has_checksum: bool,
+    window_size: u64,
+    block_max_size: usize,
+    frame_st: FrameState,
+    xxh: Xxh64State,
+}
+
+impl[R: stream.Read] ZstdReader[R] {
+    // Creates a streaming Zstandard reader with a 64 MiB output limit and 512 KiB ring window.
+    // Frames with match offsets larger than 512 KiB require with_window_capacity.
+    pub fn new(move inner: R) -> Self needs Alloc {
+        Self.with_window_capacity(move inner, DEFAULT_STREAM_RING_CAP)
+    }
+
+    // Creates a streaming Zstandard reader with a power-of-two ring window (at least 256 KiB).
+    // Frames referencing back-reference offsets above the chosen ring size fail with InvalidData.
+    pub fn with_window_capacity(move inner: R, window_bytes: usize) -> Self needs Alloc {
+        let ring_cap = round_up_pow2_ring(window_bytes)
+        var block_in = Vec.[u8].new()
+        Vec.resize(inout block_in, MAX_BLOCK_SIZE, 0u8)
+        var lits_buf = Vec.[u8].new()
+        Vec.resize(inout lits_buf, MAX_BLOCK_SIZE, 0u8)
+        var win = Vec.[u8].new()
+        Vec.resize(inout win, ring_cap, 0u8)
+        Self.{
+            inner: move inner,
+            block_in: move block_in,
+            lits_buf: move lits_buf,
+            win: move win,
+            win_cap: ring_cap,
+            win_mask: ring_cap - 1usize,
+            win_pos: 0usize,
+            out_avail: 0usize,
+            frame_produced: 0u64,
+            total_out: 0usize,
+            max_output_bytes: DEFAULT_MAX_OUTPUT,
+            state: ZR_STATE_FRAME_FIRST,
+            has_fcs: false,
+            fcs: 0u64,
+            has_checksum: false,
+            window_size: 0u64,
+            block_max_size: MAX_BLOCK_SIZE,
+            frame_st: FrameState.{ ..zeroed },
+            xxh: xxh64_init(0u64),
+        }
+    }
+
+    // Configures the maximum cumulative decompressed byte count allowed before failing InvalidData.
+    pub fn with_max_output(move self: Self, max_bytes: usize) -> Self {
+        var s = move self
+        s.max_output_bytes = max_bytes
+        move s
+    }
+
+    // Returns the total number of decompressed bytes emitted so far.
+    pub fn total_out(in self: Self) -> usize {
+        self.total_out
+    }
+
+    // Consumes the adapter and returns the underlying reader.
+    pub fn into_inner(move self: Self) -> R {
+        let Self { inner, .. } = move self
+        move inner
+    }
+}
+
+fn zr_read_u8[R: stream.Read](inout inner: R) -> u8 fails stream.IoError {
+    var buf = ZstdSmallBuf8.{ ..zeroed }
+    var sub = Slice.sub(Slice.as_mut(inout buf.bytes), 0usize, 1usize)
+    stream.read_exact(inout inner, inout sub)?
+    buf.bytes[0usize]
+}
+
+fn zr_read_magic_opt[R: stream.Read](inout inner: R, allow_eof: bool) -> Option[u32] fails stream.IoError {
+    var buf = ZstdSmallBuf8.{ ..zeroed }
+    var filled: usize = 0usize
+    loop {
+        if filled >= 4usize {
+            break
+        }
+        var interrupted = false
+        var sub = Slice.sub(Slice.as_mut(inout buf.bytes), filled, 4usize)
+        let nr = R.read(inout inner, inout sub) catch |e| {
+            match e {
+                .Interrupted => {
+                    interrupted = true
+                    0usize
+                }
+                _ => fail e,
+            }
+        }
+        if interrupted {
+            continue
+        }
+        if nr == 0usize {
+            if (filled == 0usize) and allow_eof {
+                return Option.[u32].None
+            }
+            fail stream.IoError.UnexpectedEof
+        }
+        filled = filled + nr
+    }
+    Option.[u32].Some(bin.read_u32_le(Slice.as_view(buf.bytes), 0usize))
+}
+
+fn zr_skip_bytes[R: stream.Read](inout inner: R, count: usize) fails stream.IoError {
+    var rem = count
+    var tmp = ZstdSkipScratch.{ ..zeroed }
+    loop {
+        if rem == 0usize {
+            return
+        }
+        let step = if rem < 256usize { rem } else { 256usize }
+        var sub = Slice.sub(Slice.as_mut(inout tmp.bytes), 0usize, step)
+        stream.read_exact(inout inner, inout sub)?
+        rem = rem - step
+    }
+}
+
+fn zr_parse_frame_header[R: stream.Read](
+    inout self: ZstdReader[R],
+    allow_eof: bool,
+) -> bool fails stream.IoError {
+    var can_eof = allow_eof
+    loop {
+        let magic_opt = zr_read_magic_opt(inout self.inner, can_eof)?
+        var magic: u32 = 0u32
+        match magic_opt {
+            .Some(m) => { magic = m }
+            .None => { return false }
+        }
+        if (magic & SKIPPABLE_MAGIC_MASK) == SKIPPABLE_MAGIC_BASE {
+            var sbuf = ZstdSmallBuf8.{ ..zeroed }
+            {
+                var sub = Slice.sub(Slice.as_mut(inout sbuf.bytes), 0usize, 4usize)
+                stream.read_exact(inout self.inner, inout sub)?
+            }
+            let skip_len = usize.from(bin.read_u32_le(Slice.as_view(sbuf.bytes), 0usize))
+            zr_skip_bytes(inout self.inner, skip_len)?
+            can_eof = true
+            continue
+        }
+        if magic != ZSTD_MAGIC {
+            fail stream.IoError.InvalidData
+        }
+
+        let fhd = zr_read_u8(inout self.inner)?
+        let fcs_flag = (fhd >> 6u8) & 3u8
+        let single_seg = ((fhd >> 5u8) & 1u8) != 0u8
+        let reserved = (fhd >> 3u8) & 1u8
+        self.has_checksum = ((fhd >> 2u8) & 1u8) != 0u8
+        let dict_id_flag = fhd & 3u8
+        if reserved != 0u8 {
+            fail stream.IoError.InvalidData
+        }
+
+        var window_size: u64 = 0u64
+        if !single_seg {
+            let wd = zr_read_u8(inout self.inner)?
+            let exp = u64.from(wd >> 3u8)
+            let mant = u64.from(wd & 7u8)
+            if exp > 30u64 {
+                fail stream.IoError.InvalidData
+            }
+            let base = 1u64 << (10u64 + exp)
+            window_size = base + ((base >> 3u64) * mant)
+            if window_size > MAX_WINDOW_SIZE {
+                fail stream.IoError.InvalidData
+            }
+        }
+
+        var dict_id: u32 = 0u32
+        if dict_id_flag == 1u8 {
+            dict_id = u32.from(zr_read_u8(inout self.inner)?)
+        } else if dict_id_flag == 2u8 {
+            var db = ZstdSmallBuf8.{ ..zeroed }
+            {
+                var sub = Slice.sub(Slice.as_mut(inout db.bytes), 0usize, 2usize)
+                stream.read_exact(inout self.inner, inout sub)?
+            }
+            dict_id = u32.from(bin.read_u16_le(Slice.as_view(db.bytes), 0usize))
+        } else if dict_id_flag == 3u8 {
+            var db = ZstdSmallBuf8.{ ..zeroed }
+            {
+                var sub = Slice.sub(Slice.as_mut(inout db.bytes), 0usize, 4usize)
+                stream.read_exact(inout self.inner, inout sub)?
+            }
+            dict_id = bin.read_u32_le(Slice.as_view(db.bytes), 0usize)
+        }
+        if dict_id != 0u32 {
+            fail stream.IoError.InvalidData
+        }
+
+        self.has_fcs = false
+        self.fcs = 0u64
+        if fcs_flag == 0u8 {
+            if single_seg {
+                let fcs_b = zr_read_u8(inout self.inner)?
+                self.fcs = u64.from(fcs_b)
+                self.has_fcs = true
+            }
+        } else if fcs_flag == 1u8 {
+            var fb = ZstdSmallBuf8.{ ..zeroed }
+            {
+                var sub = Slice.sub(Slice.as_mut(inout fb.bytes), 0usize, 2usize)
+                stream.read_exact(inout self.inner, inout sub)?
+            }
+            self.fcs = u64.from(bin.read_u16_le(Slice.as_view(fb.bytes), 0usize)) + 256u64
+            self.has_fcs = true
+        } else if fcs_flag == 2u8 {
+            var fb = ZstdSmallBuf8.{ ..zeroed }
+            {
+                var sub = Slice.sub(Slice.as_mut(inout fb.bytes), 0usize, 4usize)
+                stream.read_exact(inout self.inner, inout sub)?
+            }
+            self.fcs = u64.from(bin.read_u32_le(Slice.as_view(fb.bytes), 0usize))
+            self.has_fcs = true
+        } else {
+            var fb = ZstdSmallBuf8.{ ..zeroed }
+            {
+                var sub = Slice.as_mut(inout fb.bytes)
+                stream.read_exact(inout self.inner, inout sub)?
+            }
+            self.fcs = bin.read_u64_le(Slice.as_view(fb.bytes), 0usize)
+            self.has_fcs = true
+        }
+
+        if self.has_fcs {
+            if (self.total_out > self.max_output_bytes) or (self.fcs > u64.from(self.max_output_bytes - self.total_out)) {
+                fail stream.IoError.InvalidData
+            }
+            if single_seg {
+                window_size = self.fcs
+                if window_size > MAX_WINDOW_SIZE {
+                    fail stream.IoError.InvalidData
+                }
+            }
+        }
+        self.window_size = window_size
+        self.block_max_size = if window_size < u64.from(MAX_BLOCK_SIZE) {
+            usize.trunc(window_size)
+        } else {
+            MAX_BLOCK_SIZE
+        }
+        self.frame_produced = 0u64
+        self.frame_st = FrameState.{ ..zeroed }
+        self.frame_st.rep1 = 1usize
+        self.frame_st.rep2 = 4usize
+        self.frame_st.rep3 = 8usize
+        self.xxh = xxh64_init(0u64)
+        return true
+    }
+}
+
+fn zr_feed_xxh_ring(
+    in win: Vec[u8],
+    win_cap: usize,
+    win_mask: usize,
+    start_pos: usize,
+    count: usize,
+    inout xxh: Xxh64State,
+) {
+    if count == 0usize {
+        return
+    }
+    let wv = Vec.as_slice(win)
+    let first = win_cap - start_pos
+    if count <= first {
+        xxh64_update(inout xxh, Slice.sub(wv, start_pos, start_pos + count))
+    } else {
+        xxh64_update(inout xxh, Slice.sub(wv, start_pos, win_cap))
+        xxh64_update(inout xxh, Slice.sub(wv, 0usize, count - first))
+    }
+}
+
+fn zr_decode_compressed_block_ring[R: stream.Read](
+    inout self: ZstdReader[R],
+    bsize: usize,
+) fails stream.IoError {
+    var pos: usize = 0usize
+    var total_lits: usize = 0usize
+    zr_decode_literals(inout self, bsize, inout pos, inout total_lits)?
+
+    if pos >= bsize {
+        fail stream.IoError.InvalidData
+    }
+    let b0 = self.block_in[pos]
+    pos = pos + 1usize
+    var num_seq: usize = 0usize
+    if b0 == 0u8 {
+        num_seq = 0usize
+    } else if b0 < 128u8 {
+        num_seq = usize.from(b0)
+    } else if b0 < 255u8 {
+        if pos >= bsize {
+            fail stream.IoError.InvalidData
+        }
+        num_seq = (usize.from(b0 - 128u8) << 8usize) + usize.from(self.block_in[pos])
+        pos = pos + 1usize
+    } else {
+        if (bsize - pos) < 2usize {
+            fail stream.IoError.InvalidData
+        }
+        num_seq = usize.from(self.block_in[pos]) + (usize.from(self.block_in[pos + 1usize]) << 8usize) + 0x7F00usize
+        pos = pos + 2usize
+    }
+
+    let wcap = self.win_cap
+    let wmask = self.win_mask
+    var block_produced: usize = 0usize
+
+    if num_seq == 0usize {
+        if pos != bsize {
+            fail stream.IoError.InvalidData
+        }
+        if total_lits > self.block_max_size {
+            fail stream.IoError.InvalidData
+        }
+        if (self.total_out > self.max_output_bytes) or (total_lits > (self.max_output_bytes - self.total_out)) {
+            fail stream.IoError.InvalidData
+        }
+        var wp = self.win_pos
+        zr_copy_lits_to_win(inout self, 0usize, total_lits, inout wp)
+        self.win_pos = wp
+        self.out_avail = self.out_avail + total_lits
+        self.total_out = self.total_out + total_lits
+        self.frame_produced = self.frame_produced + u64.from(total_lits)
+        return
+    }
+
+    if pos >= bsize {
+        fail stream.IoError.InvalidData
+    }
+    let modes = self.block_in[pos]
+    pos = pos + 1usize
+    if (modes & 3u8) != 0u8 {
+        fail stream.IoError.InvalidData
+    }
+    let ll_mode = (modes >> 6u8) & 3u8
+    let of_mode = (modes >> 4u8) & 3u8
+    let ml_mode = (modes >> 2u8) & 3u8
+
+    var ll_tbl = self.frame_st.ll
+    var of_tbl = self.frame_st.of
+    var ml_tbl = self.frame_st.ml
+    {
+        let block = Slice.sub(Vec.as_slice(self.block_in), 0usize, bsize)
+        load_seq_table(block, inout pos, ll_mode, 0u32, inout ll_tbl) catch |_| {
+            fail stream.IoError.InvalidData
+        }
+        load_seq_table(block, inout pos, of_mode, 1u32, inout of_tbl) catch |_| {
+            fail stream.IoError.InvalidData
+        }
+        load_seq_table(block, inout pos, ml_mode, 2u32, inout ml_tbl) catch |_| {
+            fail stream.IoError.InvalidData
+        }
+    }
+    self.frame_st.ll = ll_tbl
+    self.frame_st.of = of_tbl
+    self.frame_st.ml = ml_tbl
+
+    if pos >= bsize {
+        fail stream.IoError.InvalidData
+    }
+    let stream_start = pos
+    var bit_pos = zr_rbr_init_bits(Slice.sub(Vec.as_slice(self.block_in), stream_start, bsize))?
+    var ll_st = usize.from(zr_rbr_read_bits(Slice.sub(Vec.as_slice(self.block_in), stream_start, bsize), inout bit_pos, ll_tbl.acc_log)?)
+    var of_st = usize.from(zr_rbr_read_bits(Slice.sub(Vec.as_slice(self.block_in), stream_start, bsize), inout bit_pos, of_tbl.acc_log)?)
+    var ml_st = usize.from(zr_rbr_read_bits(Slice.sub(Vec.as_slice(self.block_in), stream_start, bsize), inout bit_pos, ml_tbl.acc_log)?)
+
+    var lit_pos: usize = 0usize
+    var wp = self.win_pos
+    var fprod = self.frame_produced
+    var tot = self.total_out
+    let max_out = self.max_output_bytes
+    let win_lim = self.window_size
+    let bmax = self.block_max_size
+
+    for seq_i in 0usize..num_seq {
+        let of_code = u32.from(of_tbl.sym[of_st])
+        let ml_code = usize.from(ml_tbl.sym[ml_st])
+        let ll_code = usize.from(ll_tbl.sym[ll_st])
+        if (of_code > 31u32) or (ml_code >= 53usize) or (ll_code >= 36usize) {
+            fail stream.IoError.InvalidData
+        }
+
+        let of_extra = zr_rbr_read_bits(Slice.sub(Vec.as_slice(self.block_in), stream_start, bsize), inout bit_pos, of_code)?
+        let of_val = (1u32 << of_code) + of_extra
+        let ml_extra = zr_rbr_read_bits(Slice.sub(Vec.as_slice(self.block_in), stream_start, bsize), inout bit_pos, u32.from(ML_BITS[ml_code]))?
+        let match_len = usize.from(ML_BASE[ml_code] + ml_extra)
+        let ll_extra = zr_rbr_read_bits(Slice.sub(Vec.as_slice(self.block_in), stream_start, bsize), inout bit_pos, u32.from(LL_BITS[ll_code]))?
+        let lit_len = usize.from(LL_BASE[ll_code] + ll_extra)
+
+        if (seq_i + 1usize) < num_seq {
+            let ll_add = zr_rbr_read_bits(Slice.sub(Vec.as_slice(self.block_in), stream_start, bsize), inout bit_pos, u32.from(ll_tbl.bits[ll_st]))?
+            ll_st = usize.from(ll_tbl.base[ll_st]) + usize.from(ll_add)
+            let ml_add = zr_rbr_read_bits(Slice.sub(Vec.as_slice(self.block_in), stream_start, bsize), inout bit_pos, u32.from(ml_tbl.bits[ml_st]))?
+            ml_st = usize.from(ml_tbl.base[ml_st]) + usize.from(ml_add)
+            let of_add = zr_rbr_read_bits(Slice.sub(Vec.as_slice(self.block_in), stream_start, bsize), inout bit_pos, u32.from(of_tbl.bits[of_st]))?
+            of_st = usize.from(of_tbl.base[of_st]) + usize.from(of_add)
+        }
+
+        var offset: usize = 0usize
+        if of_val > 3u32 {
+            offset = usize.from(of_val - 3u32)
+            self.frame_st.rep3 = self.frame_st.rep2
+            self.frame_st.rep2 = self.frame_st.rep1
+            self.frame_st.rep1 = offset
+        } else if lit_len == 0usize {
+            if of_val == 1u32 {
+                offset = self.frame_st.rep2
+                self.frame_st.rep2 = self.frame_st.rep1
+                self.frame_st.rep1 = offset
+            } else if of_val == 2u32 {
+                offset = self.frame_st.rep3
+                self.frame_st.rep3 = self.frame_st.rep2
+                self.frame_st.rep2 = self.frame_st.rep1
+                self.frame_st.rep1 = offset
+            } else {
+                if self.frame_st.rep1 <= 1usize {
+                    fail stream.IoError.InvalidData
+                }
+                offset = self.frame_st.rep1 - 1usize
+                self.frame_st.rep3 = self.frame_st.rep2
+                self.frame_st.rep2 = self.frame_st.rep1
+                self.frame_st.rep1 = offset
+            }
+        } else {
+            if of_val == 1u32 {
+                offset = self.frame_st.rep1
+            } else if of_val == 2u32 {
+                offset = self.frame_st.rep2
+                self.frame_st.rep2 = self.frame_st.rep1
+                self.frame_st.rep1 = offset
+            } else {
+                offset = self.frame_st.rep3
+                self.frame_st.rep3 = self.frame_st.rep2
+                self.frame_st.rep2 = self.frame_st.rep1
+                self.frame_st.rep1 = offset
+            }
+        }
+
+        if lit_len > (total_lits - lit_pos) {
+            fail stream.IoError.InvalidData
+        }
+        if (lit_len + match_len) > (bmax - block_produced) {
+            fail stream.IoError.InvalidData
+        }
+        if (tot > max_out) or ((lit_len + match_len) > (max_out - tot)) {
+            fail stream.IoError.InvalidData
+        }
+
+        if lit_len > 0usize {
+            zr_copy_lits_to_win(inout self, lit_pos, lit_len, inout wp)
+            lit_pos = lit_pos + lit_len
+            block_produced = block_produced + lit_len
+            fprod = fprod + u64.from(lit_len)
+            tot = tot + lit_len
+        }
+
+        if (offset == 0usize) or (u64.from(offset) > fprod) or (u64.from(offset) > win_lim) or (offset > wcap) {
+            fail stream.IoError.InvalidData
+        }
+        {
+            let w = Vec.as_mut_slice(inout self.win)
+            for _ in 0usize..match_len {
+                let src_idx = (wp + wcap - offset) & wmask
+                let b = w[src_idx]
+                w[wp] = b
+                wp = (wp + 1usize) & wmask
+            }
+        }
+        block_produced = block_produced + match_len
+        fprod = fprod + u64.from(match_len)
+        tot = tot + match_len
+    }
+
+    if bit_pos != 0usize {
+        fail stream.IoError.InvalidData
+    }
+    let rem_lits = total_lits - lit_pos
+    if rem_lits > (bmax - block_produced) {
+        fail stream.IoError.InvalidData
+    }
+    if (tot > max_out) or (rem_lits > (max_out - tot)) {
+        fail stream.IoError.InvalidData
+    }
+    if rem_lits > 0usize {
+        zr_copy_lits_to_win(inout self, lit_pos, rem_lits, inout wp)
+        block_produced = block_produced + rem_lits
+        fprod = fprod + u64.from(rem_lits)
+        tot = tot + rem_lits
+    }
+
+    self.win_pos = wp
+    self.out_avail = self.out_avail + block_produced
+    self.total_out = tot
+    self.frame_produced = fprod
+}
+
+fn zr_decode_next_block[R: stream.Read](inout self: ZstdReader[R]) fails stream.IoError {
+    var hdr_buf = ZstdSmallBuf8.{ ..zeroed }
+    {
+        var sub = Slice.sub(Slice.as_mut(inout hdr_buf.bytes), 0usize, 3usize)
+        stream.read_exact(inout self.inner, inout sub)?
+    }
+    let bhdr = u32.from(hdr_buf.bytes[0usize]) |
+    (u32.from(hdr_buf.bytes[1usize]) << 8u32) |
+    (u32.from(hdr_buf.bytes[2usize]) << 16u32)
+    let is_last = (bhdr & 1u32) != 0u32
+    let btype = (bhdr >> 1u32) & 3u32
+    let bsize = usize.from(bhdr >> 3u32)
+
+    if bsize > self.block_max_size {
+        fail stream.IoError.InvalidData
+    }
+
+    let block_start_pos = self.win_pos
+    let prev_avail = self.out_avail
+
+    if btype == 0u32 {
+        if (self.total_out > self.max_output_bytes) or (bsize > (self.max_output_bytes - self.total_out)) {
+            fail stream.IoError.InvalidData
+        }
+        if bsize > 0usize {
+            zr_read_into_block_in(inout self, bsize)?
+            var wp = self.win_pos
+            let wmask = self.win_mask
+            var copied: usize = 0usize
+            var tmp = ZstdSkipScratch.{ ..zeroed }
+            loop {
+                if copied >= bsize {
+                    break
+                }
+                let rem = bsize - copied
+                let step = if rem < 256usize { rem } else { 256usize }
+                {
+                    let src = Vec.as_slice(self.block_in)
+                    for i in 0usize..step {
+                        tmp.bytes[i] = src[copied + i]
+                    }
+                }
+                {
+                    let w = Vec.as_mut_slice(inout self.win)
+                    for i in 0usize..step {
+                        w[wp] = tmp.bytes[i]
+                        wp = (wp + 1usize) & wmask
+                    }
+                }
+                copied = copied + step
+            }
+            self.win_pos = wp
+            self.out_avail = self.out_avail + bsize
+            self.total_out = self.total_out + bsize
+            self.frame_produced = self.frame_produced + u64.from(bsize)
+        }
+    } else if btype == 1u32 {
+        let val = zr_read_u8(inout self.inner)?
+        if (self.total_out > self.max_output_bytes) or (bsize > (self.max_output_bytes - self.total_out)) {
+            fail stream.IoError.InvalidData
+        }
+        if bsize > 0usize {
+            var wp = self.win_pos
+            let wmask = self.win_mask
+            {
+                let w = Vec.as_mut_slice(inout self.win)
+                for _ in 0usize..bsize {
+                    w[wp] = val
+                    wp = (wp + 1usize) & wmask
+                }
+            }
+            self.win_pos = wp
+            self.out_avail = self.out_avail + bsize
+            self.total_out = self.total_out + bsize
+            self.frame_produced = self.frame_produced + u64.from(bsize)
+        }
+    } else if btype == 2u32 {
+        if bsize > 0usize {
+            zr_read_into_block_in(inout self, bsize)?
+        }
+        zr_decode_compressed_block_ring(inout self, bsize)?
+    } else {
+        fail stream.IoError.InvalidData
+    }
+
+    let produced = self.out_avail - prev_avail
+    if self.has_checksum and (produced > 0usize) {
+        var xxh_copy = self.xxh
+        let wcap = self.win_cap
+        let wmask = self.win_mask
+        zr_feed_xxh_ring(in self.win, wcap, wmask, block_start_pos, produced, inout xxh_copy)
+        self.xxh = xxh_copy
+    }
+
+    if is_last {
+        if self.has_fcs and (self.frame_produced != self.fcs) {
+            fail stream.IoError.InvalidData
+        }
+        if self.has_checksum {
+            var cb = ZstdSmallBuf8.{ ..zeroed }
+            {
+                var sub = Slice.sub(Slice.as_mut(inout cb.bytes), 0usize, 4usize)
+                stream.read_exact(inout self.inner, inout sub)?
+            }
+            let want_chk = bin.read_u32_le(Slice.as_view(cb.bytes), 0usize)
+            let got_chk = u32.trunc(xxh64_digest(in self.xxh) & 0xFFFFFFFFu64)
+            if got_chk != want_chk {
+                fail stream.IoError.InvalidData
+            }
+        }
+        self.state = ZR_STATE_FRAME_NEXT
+    }
+}
+
+impl[R: stream.Read] stream.Read for ZstdReader[R] {
+    fn read(inout self: Self, inout dst: view mut [u8]) -> usize fails stream.IoError {
+        let want = Slice.len(dst)
+        if want == 0usize {
+            return 0usize
+        }
+        loop {
+            if self.out_avail > 0usize {
+                let take = if want < self.out_avail { want } else { self.out_avail }
+                let read_start = (self.win_pos + self.win_cap - self.out_avail) & self.win_mask
+                let wmask = self.win_mask
+                {
+                    let wv = Vec.as_slice(self.win)
+                    var rp = read_start
+                    for i in 0usize..take {
+                        dst[i] = wv[rp]
+                        rp = (rp + 1usize) & wmask
+                    }
+                }
+                self.out_avail = self.out_avail - take
+                return take
+            }
+            if self.state == ZR_STATE_DONE {
+                return 0usize
+            }
+            if (self.state == ZR_STATE_FRAME_FIRST) or (self.state == ZR_STATE_FRAME_NEXT) {
+                let allow_eof = self.state == ZR_STATE_FRAME_NEXT
+                let ok = zr_parse_frame_header(inout self, allow_eof)?
+                if !ok {
+                    self.state = ZR_STATE_DONE
+                    return 0usize
+                }
+                self.state = ZR_STATE_BLOCKS
+            }
+            zr_decode_next_block(inout self)?
+        }
+    }
+}
+
+// Streaming RFC 8878 Zstandard compressor implementing std/io/stream.Write.
+pub struct ZstdWriter[W] {
+    inner: W,
+    buf: Vec[u8],
+    header_written: bool,
+    checksum_enabled: bool,
+    xxh: Xxh64State,
+    rep1: usize,
+    rep2: usize,
+    rep3: usize,
+    ll_tbl: FseTable,
+    of_tbl: FseTable,
+    ml_tbl: FseTable,
+    total_in: u64,
+    finished: bool,
+}
+
+fn zw_ensure_header[W: stream.Write](inout self: ZstdWriter[W]) needs Alloc fails stream.IoError {
+    if self.header_written {
+        return
+    }
+    var hdr = ZstdSmallBuf8.{ ..zeroed }
+    {
+        var ms = Slice.as_mut(inout hdr.bytes)
+        bin.write_u32_le(inout ms, 0usize, ZSTD_MAGIC)
+    }
+    let chk_bit: u8 = if self.checksum_enabled { 0x04u8 } else { 0x00u8 }
+    hdr.bytes[4usize] = chk_bit
+    // Window_Descriptor 0x38 sets Window_Size to 128 KiB.
+    hdr.bytes[5usize] = 0x38u8
+    stream.write_all(inout self.inner, Slice.sub(Slice.as_view(hdr.bytes), 0usize, 6usize))?
+    self.header_written = true
+}
+
+fn zw_emit_block[W: stream.Write](inout self: ZstdWriter[W], is_last: bool) needs Alloc fails stream.IoError {
+    zw_ensure_header(inout self)?
+    let blen = Vec.len(self.buf)
+    let last_bit: u32 = if is_last { 1u32 } else { 0u32 }
+
+    if blen == 0usize {
+        if is_last {
+            var bh = ZstdSmallBuf8.{ ..zeroed }
+            bh.bytes[0usize] = 1u8
+            bh.bytes[1usize] = 0u8
+            bh.bytes[2usize] = 0u8
+            stream.write_all(inout self.inner, Slice.sub(Slice.as_view(bh.bytes), 0usize, 3usize))?
+        }
+        return
+    }
+
+    if self.checksum_enabled {
+        var xxh_copy = self.xxh
+        xxh64_update(inout xxh_copy, Vec.as_slice(self.buf))
+        self.xxh = xxh_copy
+    }
+
+    var out = Vec.[u8].with_capacity(blen + 4usize)
+    let is_uni = (blen >= 4usize) and is_uniform_slice(Vec.as_slice(self.buf))
+    if is_uni {
+        let bhdr = last_bit | (1u32 << 1u32) | (u32.trunc(blen) << 3u32)
+        push_u24_le(inout out, bhdr)
+        Vec.push(inout out, self.buf[0usize])
+    } else {
+        var head = Vec.[u32].new()
+        Vec.resize(inout head, HASH_SIZE, NO_POS)
+        var prev = Vec.[u32].new()
+        Vec.resize(inout prev, ENC_WINDOW_SIZE, NO_POS)
+        let ll_t = self.ll_tbl
+        let of_t = self.of_tbl
+        let ml_t = self.ml_tbl
+        var r1 = self.rep1
+        var r2 = self.rep2
+        var r3 = self.rep3
+        let comp = encode_compressed_block(
+            Vec.as_slice(self.buf), 0usize, blen, inout head, inout prev,
+            ll_t, of_t, ml_t,
+            inout r1, inout r2, inout r3,
+        )
+        self.rep1 = r1
+        self.rep2 = r2
+        self.rep3 = r3
+        let clen = Vec.len(comp)
+        if (clen > 0usize) and (clen < blen) {
+            let bhdr = last_bit | (2u32 << 1u32) | (u32.trunc(clen) << 3u32)
+            push_u24_le(inout out, bhdr)
+            Vec.extend_from_slice(inout out, Vec.as_slice(comp))
+        } else {
+            let bhdr = last_bit | (u32.trunc(blen) << 3u32)
+            push_u24_le(inout out, bhdr)
+            Vec.extend_from_slice(inout out, Vec.as_slice(self.buf))
+        }
+    }
+    Vec.clear(inout self.buf)
+    stream.write_all(inout self.inner, Vec.as_slice(out))?
+}
+
+impl[W: stream.Write] ZstdWriter[W] {
+    // Creates a streaming Zstandard writer targeting inner with content checksum enabled.
+    pub fn new(move inner: W) -> Self needs Alloc {
+        let ll_tbl = fse_build_predef_ll() catch |_| FseTable.{ ..zeroed }
+        let of_tbl = fse_build_predef_of() catch |_| FseTable.{ ..zeroed }
+        let ml_tbl = fse_build_predef_ml() catch |_| FseTable.{ ..zeroed }
+        Self.{
+            inner: move inner,
+            buf: Vec.[u8].with_capacity(MAX_BLOCK_SIZE),
+            header_written: false,
+            checksum_enabled: true,
+            xxh: xxh64_init(0u64),
+            rep1: 1usize,
+            rep2: 4usize,
+            rep3: 8usize,
+            ll_tbl: ll_tbl,
+            of_tbl: of_tbl,
+            ml_tbl: ml_tbl,
+            total_in: 0u64,
+            finished: false,
+        }
+    }
+
+    // Enables or disables the 32-bit xxHash64 frame content checksum before writing begins.
+    pub fn with_checksum(move self: Self, enabled: bool) -> Self {
+        var s = move self
+        if !s.header_written {
+            s.checksum_enabled = enabled
+        }
+        move s
+    }
+
+    // Returns the total number of uncompressed bytes written so far.
+    pub fn total_in(in self: Self) -> u64 {
+        self.total_in
+    }
+
+    // Writes the final block and optional checksum trailer, flushes inner, and returns it.
+    pub fn finish(move self: Self) -> W needs Alloc fails stream.IoError {
+        var s = move self
+        if !s.finished {
+            zw_emit_block(inout s, true)?
+            if s.checksum_enabled {
+                let chk = u32.trunc(xxh64_digest(in s.xxh) & 0xFFFFFFFFu64)
+                var cb = ZstdSmallBuf8.{ ..zeroed }
+                {
+                    var ms = Slice.as_mut(inout cb.bytes)
+                    bin.write_u32_le(inout ms, 0usize, chk)
+                }
+                stream.write_all(inout s.inner, Slice.sub(Slice.as_view(cb.bytes), 0usize, 4usize))?
+            }
+            W.flush(inout s.inner)?
+            s.finished = true
+        }
+        let Self { inner, .. } = move s
+        move inner
+    }
+}
+
+impl[W: stream.Write] stream.Write for ZstdWriter[W] {
+    fn write(inout self: Self, src: view [u8]) -> usize needs Alloc fails stream.IoError {
+        if self.finished {
+            fail stream.IoError.InvalidInput
+        }
+        let n = Slice.len(src)
+        if n == 0usize {
+            return 0usize
+        }
+        var pos: usize = 0usize
+        loop {
+            if pos >= n {
+                break
+            }
+            let space = MAX_BLOCK_SIZE - Vec.len(self.buf)
+            let rem = n - pos
+            let take = if rem < space { rem } else { space }
+            Vec.extend_from_slice(inout self.buf, Slice.sub(src, pos, pos + take))
+            pos = pos + take
+            if Vec.len(self.buf) >= MAX_BLOCK_SIZE {
+                zw_emit_block(inout self, false)?
+            }
+        }
+        self.total_in = self.total_in +% u64.from(n)
+        n
+    }
+
+    fn flush(inout self: Self) needs Alloc fails stream.IoError {
+        if self.finished {
+            W.flush(inout self.inner)?
+            return
+        }
+        zw_ensure_header(inout self)?
+        if Vec.len(self.buf) > 0usize {
+            zw_emit_block(inout self, false)?
+        }
+        W.flush(inout self.inner)?
+    }
+}
+
 fn bytes_eq(a: view [u8], b: view [u8]) -> bool {
     let n = Slice.len(a)
     if n != Slice.len(b) {
@@ -2065,4 +3379,139 @@ test "zstd decodes real reference frames with fse sequences and huffman literals
         Vec.[u8].new()
     }
     assert(bytes_eq(Vec.as_slice(dec_huff), Vec.as_slice(exp_huff)))
+}
+
+@flat
+struct ZstdTinyBuf64 {
+    bytes: [u8; 64],
+}
+
+fn zstd_read_chunked[R: stream.Read](inout reader: R, chunk_size: usize) -> Vec[u8] needs Alloc fails stream.IoError {
+    var out = Vec.[u8].new()
+    var scratch = ZstdTinyBuf64.{ ..zeroed }
+    loop {
+        var sub = Slice.sub(Slice.as_mut(inout scratch.bytes), 0usize, chunk_size)
+        let nr = R.read(inout reader, inout sub)?
+        if nr == 0usize {
+            break
+        }
+        Vec.extend_from_slice(inout out, Slice.sub(Slice.as_view(scratch.bytes), 0usize, nr))
+    }
+    move out
+}
+
+test "streaming ZstdWriter and ZstdReader multi-chunk flush limit checksum and leak check" {
+    var ta = mem.TestingAllocator.with_capacity(4194304usize, 4096usize)
+    with Alloc = ta {
+        // Verify incremental xxHash64 matches one-shot xxhash64 across chunk boundaries.
+        let sample = "0123456789abcdef0123456789abcdef0123456789"
+        var xs = xxh64_init(12345u64)
+        xxh64_update(inout xs, Slice.sub(sample, 0usize, 5usize))
+        xxh64_update(inout xs, Slice.sub(sample, 5usize, 19usize))
+        xxh64_update(inout xs, Slice.sub(sample, 19usize, 37usize))
+        xxh64_update(inout xs, Slice.sub(sample, 37usize, 42usize))
+        assert(xxh64_digest(in xs) == xxhash64(sample, 12345u64))
+
+        // Multi-chunk streaming ZstdWriter with flush and checksum.
+        var payload = Vec.[u8].with_capacity(4096usize)
+        for i in 0usize..96usize {
+            Vec.extend_from_slice(inout payload, "streaming zstd frame block test! ")
+            Vec.push(inout payload, u8.trunc((i % 26usize) + 65usize))
+        }
+        let pview = Vec.as_slice(payload)
+
+        var zw = ZstdWriter.[stream.Cursor].new(stream.Cursor.new())
+        let split1 = Slice.len(pview) / 3usize
+        let split2 = (Slice.len(pview) * 2usize) / 3usize
+        let _ = (stream.write_all(inout zw, Slice.sub(pview, 0usize, split1)) catch |_| assert(false))
+        let _ = (ZstdWriter.[stream.Cursor].flush(inout zw) catch |_| assert(false))
+        let _ = (stream.write_all(inout zw, Slice.sub(pview, split1, split2)) catch |_| assert(false))
+        let _ = (ZstdWriter.[stream.Cursor].flush(inout zw) catch |_| assert(false))
+        let _ = (stream.write_all(inout zw, Slice.sub(pview, split2, Slice.len(pview))) catch |_| assert(false))
+        assert(ZstdWriter.[stream.Cursor].total_in(in zw) == u64.from(Slice.len(pview)))
+        let zcur = ZstdWriter.[stream.Cursor].finish(move zw) catch |_| {
+            assert(false)
+            stream.Cursor.new()
+        }
+        let zbytes = stream.Cursor.as_slice(in zcur)
+
+        // One-shot decompress must validate the streamed frame and checksum.
+        let dec1 = decompress(zbytes) catch |_| {
+            assert(false)
+            Vec.[u8].new()
+        }
+        assert(bytes_eq(Vec.as_slice(dec1), pview))
+
+        // Streaming reads with 1-byte, 7-byte, and 64-byte buffers plus stream.copy.
+        let sizes: [usize; 3] = [1usize, 7usize, 64usize]
+        for si in 0usize..3usize {
+            var zr = ZstdReader.[stream.Cursor].new(stream.Cursor.from_bytes(zbytes))
+            let got = zstd_read_chunked(inout zr, sizes[si]) catch |_| {
+                assert(false)
+                Vec.[u8].new()
+            }
+            assert(ZstdReader.[stream.Cursor].total_out(in zr) == Slice.len(pview))
+            assert(bytes_eq(Vec.as_slice(got), pview))
+        }
+
+        // Stream copy with concatenated frames.
+        let f1 = compress_with_checksum("first-frame|")
+        let f2 = compress_with_checksum("second-frame")
+        var cat = Vec.[u8].with_capacity(Vec.len(f1) + Vec.len(f2))
+        Vec.extend_from_slice(inout cat, Vec.as_slice(f1))
+        Vec.extend_from_slice(inout cat, Vec.as_slice(f2))
+        var zr_cat = ZstdReader.[stream.Cursor].new(stream.Cursor.from_vec(move cat))
+        var dst_cat = stream.Cursor.new()
+        let copied = stream.copy(inout zr_cat, inout dst_cat) catch |_| 0u64
+        assert(copied == 24u64)
+        assert(stream.Cursor.as_str(in dst_cat) == "first-frame|second-frame")
+
+        // Decompression limit enforcement.
+        var zr_lim = ZstdReader.[stream.Cursor].with_max_output(
+            ZstdReader.[stream.Cursor].new(stream.Cursor.from_bytes(zbytes)),
+            64usize,
+        )
+        var out_lim = Vec.[u8].new()
+        var saw_lim = false
+        let _ = stream.read_to_end(inout zr_lim, inout out_lim) catch |e| {
+            saw_lim = stream.IoError.eq(in e, in stream.IoError.InvalidData)
+            0usize
+        }
+        assert(saw_lim)
+
+        // Checksum mismatch detection.
+        var bad_z = Vec.[u8].new()
+        Vec.extend_from_slice(inout bad_z, zbytes)
+        let zlen = Vec.len(bad_z)
+        bad_z[zlen - 1usize] = bad_z[zlen - 1usize] ^ 0x01u8
+        var zr_bad = ZstdReader.[stream.Cursor].new(stream.Cursor.from_vec(move bad_z))
+        var out_bad = Vec.[u8].new()
+        var saw_bad = false
+        let _ = stream.read_to_end(inout zr_bad, inout out_bad) catch |e| {
+            saw_bad = stream.IoError.eq(in e, in stream.IoError.InvalidData)
+            0usize
+        }
+        assert(saw_bad)
+
+        // Skippable-only stream yields clean EOF (0 bytes) matching RFC 8878 section 3.1.2.
+        var skip_only = Vec.[u8].new()
+        push_u32_le(inout skip_only, 0x184D2A53u32)
+        push_u32_le(inout skip_only, 4u32)
+        Vec.extend_from_slice(inout skip_only, "META")
+        var zr_skip = ZstdReader.[stream.Cursor].new(stream.Cursor.from_vec(move skip_only))
+        var skip_out = Vec.[u8].new()
+        let skip_n = stream.read_to_end(inout zr_skip, inout skip_out) catch |_| {
+            assert(false)
+            99usize
+        }
+        assert((skip_n == 0usize) and (Vec.len(skip_out) == 0usize))
+    }
+    let st = mem.TestingAllocator.stats(in ta)
+    assert(st.alloc_count > 0usize)
+    assert(st.free_count == st.alloc_count)
+    assert(st.live_allocs == 0usize)
+    assert(st.live_bytes == 0usize)
+    assert(mem.TestingAllocator.double_free_count(in ta) == 0usize)
+    assert(mem.TestingAllocator.invalid_free_count(in ta) == 0usize)
+    let _ = (mem.TestingAllocator.check_leaks(in ta) catch |_| assert(false))
 }
