@@ -679,14 +679,15 @@ fn scan_ext_inline_block(
     true
 }
 
-// Computes multi-level acyclic inlineable functions (depth 1..3, single-caller budget boost).
-// Direct and mutual recursion cycles can never reach a finite bottom-up depth and stay 0.
-pub fn compute_inline_analysis(
+// Computes multi-level acyclic inlineable functions using precomputed reachability and call counts.
+pub fn compute_inline_analysis_with_counts(
     in pool: ast.AstPool,
     in sr: sema.SemaResult,
+    in reach_fns: Vec[u8],
+    in call_counts: Vec[u32],
 ) -> InlineAnalysis needs Alloc {
     let fn_count = Vec.len(sr.fns)
-    let call_counts = compute_fn_call_counts(pool, sr)
+    let use_reach = Vec.len(reach_fns) == fn_count
     var out = Vec.[u8].with_capacity(fn_count)
     Vec.resize(inout out, fn_count, 0u8)
     var costs = Vec.[u32].with_capacity(fn_count)
@@ -699,6 +700,7 @@ pub fn compute_inline_analysis(
         Vec.extend_from_slice(inout next_costs, Vec.as_slice(costs))
         for fi in 0usize..fn_count {
             if out[fi] != 0u8 { continue }
+            if use_reach and (reach_fns[fi] == 0u8) { continue }
             if fi == usize.from(sr.entry_main_fn_idx) { continue }
             if (!sr.fns[fi].has_body) or sr.fns[fi].is_extern_c or sr.fns[fi].is_overlay_wrapper or
                 sr.fns[fi].is_kernel or sr.fns[fi].is_tailcall {
@@ -733,7 +735,7 @@ pub fn compute_inline_analysis(
             }
             if !params_ok { continue }
 
-            let single_caller = call_counts[fi] == 1u32
+            let single_caller = (fi < Vec.len(call_counts)) and (call_counts[fi] == 1u32)
             let max_raw = if single_caller { MAX_INLINE_SINGLE_CALLER_NODES } else { MAX_INLINE_RAW_NODES }
             let max_exp = if single_caller { MAX_INLINE_SINGLE_CALLER_EXPANDED } else { MAX_INLINE_EXPANDED_NODES }
             let body = pool.extra[usize.from(sr.fns[fi].decl_node)]
@@ -778,6 +780,17 @@ pub fn compute_inline_analysis(
     InlineAnalysis.{ cands: move out, node_costs: move costs }
 }
 
+// Computes multi-level acyclic inlineable functions (depth 1..3, single-caller budget boost).
+// Direct and mutual recursion cycles can never reach a finite bottom-up depth and stay 0.
+pub fn compute_inline_analysis(
+    in pool: ast.AstPool,
+    in sr: sema.SemaResult,
+) -> InlineAnalysis needs Alloc {
+    let call_counts = compute_fn_call_counts(pool, sr)
+    let empty_reach = Vec.[u8].new()
+    compute_inline_analysis_with_counts(pool, sr, empty_reach, call_counts)
+}
+
 pub fn compute_extended_inline_candidates(
     in pool: ast.AstPool,
     in sr: sema.SemaResult,
@@ -793,6 +806,7 @@ struct CallerInlineSite {
     call_node: u32,
     cost: u32,
     loop_depth: u32,
+    is_hot_ext: bool,
 }
 
 // Bounds total inlined AST nodes per caller function so SROA, regalloc, and codegen stay in sync.
@@ -807,24 +821,37 @@ pub fn compute_caller_inline_plan(
     let body = pool.extra[usize.from(sr.fns[caller_fi].decl_node)]
     walk_call_edges_block(pool, sr, body, 0u32, CALL_SCAN_INLINE_SITES, inout edges)
     var sites = Vec.[CallerInlineSite].new()
+    var skipped_cold_site = false
     for ei in 0usize..Vec.len(edges) {
         let e = edges[ei]
         if e.kind == EDGE_DIRECT_CALL {
             let fi = usize.from(e.target)
             if (fi != caller_fi) and (fi < Vec.len(info.cands)) and (info.cands[fi] != 0u8) {
+                let tag = info.cands[fi]
+                let is_hot_only = ((tag > 3u8) and (tag <= 6u8)) or (tag > 30u8)
+                if is_hot_only and (e.loop_depth == 0u32) {
+                    skipped_cold_site = true
+                    continue
+                }
+                let is_hot = tag > 30u8
                 Vec.push(
                     inout sites,
-                    CallerInlineSite.{ call_node: e.node, cost: info.node_costs[fi], loop_depth: e.loop_depth },
+                    CallerInlineSite.{ call_node: e.node, cost: info.node_costs[fi], loop_depth: e.loop_depth, is_hot_ext: is_hot },
                 )
             }
         }
     }
     let n = Vec.len(sites)
     var total_cost: u32 = 0u32
+    var total_hot_ext_cost: u32 = 0u32
     for i in 0usize..n {
         total_cost = total_cost +| sites[i].cost
+        if sites[i].is_hot_ext {
+            total_hot_ext_cost = total_hot_ext_cost +| sites[i].cost
+        }
     }
-    if total_cost <= max_inlined_nodes {
+    let max_hot_ext_nodes: u32 = 32u32
+    if (!skipped_cold_site) and (total_cost <= max_inlined_nodes) and (total_hot_ext_cost <= max_hot_ext_nodes) {
         return CallerInlinePlan.{ all_approved: true, approved_call_nodes: Vec.[u32].new() }
     }
     // Sort by loop_depth descending, then cost ascending, then call_node ascending.
@@ -845,9 +872,16 @@ pub fn compute_caller_inline_plan(
     }
     var approved = Vec.[u32].new()
     var used: u32 = 0u32
+    var used_hot_ext: u32 = 0u32
     for i in 0usize..n {
         if (used +| sites[i].cost) <= max_inlined_nodes {
+            if sites[i].is_hot_ext and ((used_hot_ext +| sites[i].cost) > max_hot_ext_nodes) {
+                continue
+            }
             used = used +| sites[i].cost
+            if sites[i].is_hot_ext {
+                used_hot_ext = used_hot_ext +| sites[i].cost
+            }
             Vec.push(inout approved, sites[i].call_node)
         }
     }
