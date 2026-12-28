@@ -4395,6 +4395,836 @@ fn main() -> i32 needs Alloc {
     }
 }
 
+TEST(NativePerfParityTest, DeadFunctionStrippingPreservesAllLiveRootsAndObjectExports)
+{
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
+    const auto selfHost = StriaTest::ensureSelfHostNative();
+    ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
+
+    const auto dir = StriaTest::makeUniqueTempDir("stria_native_dce_roots");
+    ASSERT_FALSE(dir.empty());
+    const StriaTest::TempDirGuard guard(dir);
+
+    constexpr std::string_view kExecSrc = R"(module dce_roots
+
+const DEAD_CONST_TABLE: [u8; 16] = [
+    'D', 'E', 'A', 'D', '_', 'C', 'O', 'N',
+    'S', 'T', '_', '8', '8', '2', '2', '!',
+]
+
+const LIVE_CONST_TABLE: [u8; 16] = [
+    'L', 'I', 'V', 'E', '_', 'C', 'O', 'N',
+    'S', 'T', '_', '7', '7', '1', '1', '!',
+]
+
+view struct CallbackHolder {
+    cb: fn(i32) -> i32,
+}
+
+struct Item {
+    base: i32,
+}
+
+trait Scorer {
+    fn score(in self: Self, bonus: i32) -> i32
+}
+
+impl Scorer for Item {
+    fn score(in self: Self, bonus: i32) -> i32 {
+        let s = "LIVE_TRAIT_6606"
+        self.base + bonus + i32.trunc(Slice.len(s))
+    }
+}
+
+fn dead_private_helper(x: i32) -> i32 {
+    let s = "DEAD_FN_SENTINEL_7711"
+    x + dead_generic.[i32](1) + i32.trunc(Slice.len(s)) + i32.from(DEAD_CONST_TABLE[0usize])
+}
+
+fn dead_generic[T](x: T) -> T {
+    let _ = "DEAD_GENERIC_SENTINEL_9900"
+    x
+}
+
+fn direct_live(x: i32) -> i32 {
+    let s = "LIVE_DIRECT_1101"
+    x + i32.trunc(Slice.len(s)) + i32.from(LIVE_CONST_TABLE[0usize])
+}
+
+fn fnptr_live(x: i32) -> i32 {
+    let s = "LIVE_FNPTR_2202"
+    x + i32.trunc(Slice.len(s))
+}
+
+fn fnptr_field_live(x: i32) -> i32 {
+    let s = "LIVE_FIELD_FNPTR_3303"
+    x + i32.trunc(Slice.len(s))
+}
+
+fn closure_target(x: i32) -> i32 {
+    let s = "LIVE_CLOSURE_4404"
+    x + i32.trunc(Slice.len(s))
+}
+
+fn generic_live[T](x: T, tag: i32) -> (T, i32) {
+    let s = "LIVE_GENERIC_5505"
+    (x, tag + i32.trunc(Slice.len(s)))
+}
+
+fn apply_scorer[S: Scorer](in s: S, bonus: i32) -> i32 {
+    S.score(in s, bonus)
+}
+
+fn main() -> i32 {
+    let a = direct_live(10)
+    let fp: fn(i32) -> i32 = fnptr_live
+    let b = fp(20)
+    let holder = CallbackHolder.{ cb: fnptr_field_live }
+    let c = (holder.cb)(30)
+    let bias = 5
+    let clos = |v: i32| -> i32 { closure_target(v + bias) }
+    let d = clos(40)
+    let (_, e) = generic_live.[i64](99i64, 50)
+    let it = Item.{ base: 60 }
+    let f = apply_scorer(in it, 7)
+    io.println(a + b + c + d + e + f)
+    0
+}
+)";
+
+    constexpr std::string_view kTinySrc = R"(module tiny_exec
+fn main() -> i32 {
+    0
+}
+)";
+
+    constexpr std::string_view kLibSrc = R"(module dce_obj_lib
+
+fn dead_obj_helper() -> i32 {
+    let s = "DEAD_OBJ_PRIV_9933"
+    i32.trunc(Slice.len(s))
+}
+
+fn live_obj_helper(x: i32) -> i32 {
+    let s = "LIVE_OBJ_PRIV_4411"
+    x + i32.trunc(Slice.len(s))
+}
+
+pub fn api_add(a: i32, b: i32) -> i32 {
+    live_obj_helper(a) + b
+}
+
+pub fn api_mul(a: i32, b: i32) -> i32 {
+    a * b
+}
+)";
+
+    const auto execSrc = guard.path() / "dce_roots.stria";
+    const auto execNat = guard.path() / "dce_roots_nat";
+    const auto execC = guard.path() / "dce_roots_c";
+    const auto tinySrc = guard.path() / "tiny.stria";
+    const auto tinyNat = guard.path() / "tiny_nat";
+    const auto libSrc = guard.path() / "dce_obj_lib.stria";
+    const auto libObj = guard.path() / "dce_obj_lib.o";
+    const auto libAr = guard.path() / "libdce_obj_lib.a";
+    ASSERT_TRUE(StriaTest::writeTextFile(execSrc, kExecSrc));
+    ASSERT_TRUE(StriaTest::writeTextFile(tinySrc, kTinySrc));
+    ASSERT_TRUE(StriaTest::writeTextFile(libSrc, kLibSrc));
+
+    const StriaTest::ScopedSetEnv setStd("STRIA_STD_DIR", selfHost->stdDir.string());
+    {
+        const StriaTest::ScopedSetEnv emptyPath("PATH", "");
+        const ProcResult execBuild =
+            runCommand({selfHost->native.string(), "build-native", execSrc.string(), "-o", execNat.string()});
+        ASSERT_EQ(execBuild.exitCode, 0) << execBuild.stderrText;
+        EXPECT_TRUE(execBuild.stderrText.empty()) << execBuild.stderrText;
+
+        const ProcResult tinyBuild =
+            runCommand({selfHost->native.string(), "build-native", tinySrc.string(), "-o", tinyNat.string()});
+        ASSERT_EQ(tinyBuild.exitCode, 0) << tinyBuild.stderrText;
+        EXPECT_TRUE(tinyBuild.stderrText.empty()) << tinyBuild.stderrText;
+
+        const ProcResult objBuild = runCommand({selfHost->native.string(), "build-native", libSrc.string(), "--target",
+                                                "x86_64-linux-elf", "--emit-obj", "-o", libObj.string()});
+        ASSERT_EQ(objBuild.exitCode, 0) << objBuild.stderrText;
+        EXPECT_TRUE(objBuild.stderrText.empty()) << objBuild.stderrText;
+
+        const ProcResult arBuild = runCommand({selfHost->native.string(), "build-native", libSrc.string(), "--target",
+                                               "x86_64-linux-elf", "--emit-staticlib", "-o", libAr.string()});
+        ASSERT_EQ(arBuild.exitCode, 0) << arBuild.stderrText;
+        EXPECT_TRUE(arBuild.stderrText.empty()) << arBuild.stderrText;
+    }
+
+    const ProcResult cBuild = runCommand({STRIA_BIN_PATH, "build", execSrc.string(), "-o", execC.string()});
+    ASSERT_EQ(cBuild.exitCode, 0) << cBuild.stderrText;
+    const ProcResult natRun = runCommand({execNat.string()});
+    const ProcResult cRun = runCommand({execC.string()});
+    ASSERT_EQ(natRun.exitCode, 0) << natRun.stderrText;
+    EXPECT_TRUE(natRun.stderrText.empty()) << natRun.stderrText;
+    EXPECT_EQ(natRun.exitCode, cRun.exitCode);
+    EXPECT_EQ(natRun.stdoutText, cRun.stdoutText);
+
+    std::string execBytes;
+    ASSERT_TRUE(readFileBytes(execNat, execBytes));
+    EXPECT_EQ(execBytes.find("DEAD_FN_SENTINEL_7711"), std::string::npos);
+    EXPECT_EQ(execBytes.find("DEAD_CONST_8822!"), std::string::npos);
+    EXPECT_EQ(execBytes.find("DEAD_GENERIC_SENTINEL_9900"), std::string::npos);
+    EXPECT_NE(execBytes.find("LIVE_CONST_7711!"), std::string::npos);
+    EXPECT_NE(execBytes.find("LIVE_DIRECT_1101"), std::string::npos);
+    EXPECT_NE(execBytes.find("LIVE_FNPTR_2202"), std::string::npos);
+    EXPECT_NE(execBytes.find("LIVE_FIELD_FNPTR_3303"), std::string::npos);
+    EXPECT_NE(execBytes.find("LIVE_CLOSURE_4404"), std::string::npos);
+    EXPECT_NE(execBytes.find("LIVE_GENERIC_5505"), std::string::npos);
+    EXPECT_NE(execBytes.find("LIVE_TRAIT_6606"), std::string::npos);
+
+    // A minimal executable stays compact with dead functions stripped.
+    const ProcResult tinyRun = runCommand({tinyNat.string()});
+    ASSERT_EQ(tinyRun.exitCode, 0) << tinyRun.stderrText;
+    std::string tinyBytes;
+    ASSERT_TRUE(readFileBytes(tinyNat, tinyBytes));
+    EXPECT_LE(tinyBytes.size(), 16384U);
+
+    // Object and staticlib outputs strip dead private helpers while preserving all pub APIs.
+    std::string objBytes;
+    std::string arBytes;
+    ASSERT_TRUE(readFileBytes(libObj, objBytes));
+    ASSERT_TRUE(readFileBytes(libAr, arBytes));
+    EXPECT_EQ(objBytes.find("DEAD_OBJ_PRIV_9933"), std::string::npos);
+    EXPECT_EQ(arBytes.find("DEAD_OBJ_PRIV_9933"), std::string::npos);
+    EXPECT_NE(objBytes.find("LIVE_OBJ_PRIV_4411"), std::string::npos);
+    EXPECT_NE(arBytes.find("LIVE_OBJ_PRIV_4411"), std::string::npos);
+
+    const auto compilers = StriaTest::detectCCompilers();
+    if (!compilers.empty()) {
+        constexpr std::string_view kDriverC = R"(
+#include <stdio.h>
+extern int api_add(int a, int b);
+extern int api_mul(int a, int b);
+int main(void) {
+    int r1 = api_add(10, 5);
+    int r2 = api_mul(6, 7);
+    if (r1 != 33 || r2 != 42) {
+        fprintf(stderr, "unexpected results: %d %d\n", r1, r2);
+        return 1;
+    }
+    return 0;
+}
+)";
+        const auto driverPath = guard.path() / "driver.c";
+        const auto linkedObj = guard.path() / "linked_obj";
+        const auto linkedAr = guard.path() / "linked_ar";
+        ASSERT_TRUE(StriaTest::writeTextFile(driverPath, kDriverC));
+        const std::string& cc = compilers.front();
+
+        const ProcResult linkObjRes =
+            runCommand({cc, "-std=c11", driverPath.string(), libObj.string(), "-o", linkedObj.string()});
+        ASSERT_EQ(linkObjRes.exitCode, 0) << linkObjRes.stderrText;
+        const ProcResult runObjRes = runCommand({linkedObj.string()});
+        ASSERT_EQ(runObjRes.exitCode, 0) << runObjRes.stderrText;
+
+        const ProcResult linkArRes =
+            runCommand({cc, "-std=c11", driverPath.string(), libAr.string(), "-o", linkedAr.string()});
+        ASSERT_EQ(linkArRes.exitCode, 0) << linkArRes.stderrText;
+        const ProcResult runArRes = runCommand({linkedAr.string()});
+        ASSERT_EQ(runArRes.exitCode, 0) << runArRes.stderrText;
+    }
+}
+
+TEST(NativePerfParityTest, SmallHelperInliningParityAffineDropsAndEvalOrder)
+{
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
+    const auto selfHost = StriaTest::ensureSelfHostNative();
+    ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
+
+    const auto dir = StriaTest::makeUniqueTempDir("stria_native_inline_parity");
+    ASSERT_FALSE(dir.empty());
+    const StriaTest::TempDirGuard guard(dir);
+
+    constexpr std::string_view kInlineParitySrc = R"(module inline_parity
+import std/mem as mem
+
+@flat
+struct SpanLike {
+    file: u32,
+    off: u32,
+    len: u32,
+}
+
+struct Bag {
+    kinds: Vec[u8],
+    vals: Vec[u32],
+    tag: String,
+}
+
+struct Counter {
+    ticks: i32,
+    total: i32,
+}
+
+fn bag_len(in b: Bag) -> usize {
+    Vec.len(b.vals)
+}
+
+fn bag_kind_of(in b: Bag, idx: u32) -> u8 {
+    let i = usize.from(idx)
+    if i >= Vec.len(b.kinds) {
+        return 0u8
+    }
+    b.kinds[i]
+}
+
+fn bag_val_of(in b: Bag, idx: u32) -> u32 {
+    let i = usize.from(idx)
+    if i >= Vec.len(b.vals) {
+        return 0u32
+    }
+    b.vals[i]
+}
+
+fn bag_span(in b: Bag, idx: u32) -> SpanLike {
+    let i = usize.from(idx)
+    if i >= Vec.len(b.vals) {
+        return SpanLike.{ file: 0u32, off: 0u32, len: 0u32 }
+    }
+    SpanLike.{ file: 1u32, off: b.vals[i], len: u32.from(b.kinds[i]) }
+}
+
+fn bag_tag_str(in b: Bag) -> Str {
+    String.as_str(b.tag)
+}
+
+fn bag_push_item(inout b: Bag, k: u8, v: u32) needs Alloc {
+    Vec.push(inout b.kinds, k)
+    Vec.push(inout b.vals, v)
+}
+
+fn bump_counter(inout c: Counter, delta: i32) -> i32 {
+    c.ticks = c.ticks + 1
+    c.total = c.total + delta
+    c.ticks * 100 + delta
+}
+
+fn combine_twice(x: i32, y: i32) -> i32 {
+    (x * 3 + x) + (y * 5 + y)
+}
+
+fn take_owned_string_len(s: String, early: bool) -> usize {
+    if early {
+        return String.len(s) + 100usize
+    }
+    String.len(s)
+}
+
+fn take_owned_vec_first(v: Vec[u32]) -> u32 {
+    if Vec.len(v) == 0usize {
+        return 777u32
+    }
+    v[0usize] + u32.trunc(Vec.len(v))
+}
+
+fn fact_rec(n: u64) -> u64 {
+    if n <= 1u64 {
+        return 1u64
+    }
+    n * fact_rec(n - 1u64)
+}
+
+fn is_even_rec(n: u32) -> bool {
+    if n == 0u32 {
+        return true
+    }
+    is_odd_rec(n - 1u32)
+}
+
+fn is_odd_rec(n: u32) -> bool {
+    if n == 0u32 {
+        return false
+    }
+    is_even_rec(n - 1u32)
+}
+
+fn hot_bag_scan(in b: Bag) -> u64 {
+    var acc: u64 = 0x51a9d1u64
+    let n = bag_len(in b)
+    for i in 0usize..n {
+        let k = bag_kind_of(in b, u32.trunc(i))
+        let v = bag_val_of(in b, u32.trunc(i))
+        acc = acc +% (u64.from(v) *% (u64.from(k) +% 1u64))
+    }
+    acc ^ 0x51a9d1u64
+}
+
+fn hot_span_scan(in b: Bag) -> u64 {
+    var acc: u64 = 0x63b7e2u64
+    for j in 0u32..2u32 {
+        let idx = if j == 0u32 { 4u32 } else { 99u32 }
+        let sp = bag_span(in b, idx)
+        acc = acc +% u64.from(sp.file + sp.off + sp.len)
+    }
+    acc ^ 0x63b7e2u64
+}
+
+fn main() -> i32 needs Alloc {
+    var ta = mem.TestingAllocator.new()
+    var sum_all: u64 = 0u64
+    with Alloc = ta {
+        var b = Bag.{
+            kinds: Vec.[u8].new(),
+            vals: Vec.[u32].new(),
+            tag: String.from_str("inline_tag_ok"),
+        }
+        for i in 0u32..16u32 {
+            bag_push_item(inout b, u8.trunc((i % 5u32) + 1u32), i * 10u32 + 3u32)
+        }
+        sum_all = sum_all +% hot_bag_scan(in b)
+        sum_all = sum_all +% hot_span_scan(in b)
+        sum_all = sum_all +% u64.from(Slice.len(bag_tag_str(in b)))
+
+        // Side-effecting argument evaluation order must evaluate each argument once, left to right.
+        var ctr = Counter.{ ticks: 0, total: 0 }
+        let eval_res = combine_twice(bump_counter(inout ctr, 10), bump_counter(inout ctr, 20))
+        assert(ctr.ticks == 2)
+        assert(ctr.total == 30)
+        sum_all = sum_all +% u64.from(eval_res)
+
+        // By-value affine String and Vec helpers inline in loops and drop cleanly on normal and early returns.
+        for iter in 0u32..2u32 {
+            let is_early = iter == 1u32
+            let s_owned = if is_early {
+                String.from_str("hello_affine_early")
+            } else {
+                String.from_str("hello_affine_normal")
+            }
+            let slen = take_owned_string_len(move s_owned, is_early)
+            var v_owned = Vec.[u32].new()
+            if !is_early {
+                Vec.push(inout v_owned, 11u32)
+                Vec.push(inout v_owned, 22u32)
+            }
+            let v_res = take_owned_vec_first(move v_owned)
+            sum_all = sum_all +% u64.from(slen) +% u64.from(v_res)
+        }
+
+        // Recursive and mutually-recursive calls remain cycle-safe.
+        sum_all = sum_all +% fact_rec(10u64)
+        if is_even_rec(18u32) and (!is_even_rec(19u32)) and is_odd_rec(17u32) {
+            sum_all = sum_all +% 1u64
+        }
+    }
+
+    let st = mem.TestingAllocator.stats(in ta)
+    assert(st.alloc_count > 0usize)
+    assert(st.alloc_count == st.free_count)
+    assert(st.live_allocs == 0usize)
+    assert(st.live_bytes == 0usize)
+    assert(st.peak_bytes > 0usize)
+    assert(st.failed_allocs == 0usize)
+    assert(mem.TestingAllocator.double_free_count(in ta) == 0usize)
+    assert(mem.TestingAllocator.invalid_free_count(in ta) == 0usize)
+
+    io.println(sum_all)
+    io.println(st.alloc_count)
+    io.println(st.free_count)
+    io.println(st.live_allocs)
+    io.println(st.live_bytes)
+    io.println(st.failed_allocs)
+    io.println(mem.TestingAllocator.double_free_count(in ta))
+    io.println(mem.TestingAllocator.invalid_free_count(in ta))
+    0
+}
+)";
+
+    const auto srcPath = guard.path() / "inline_parity.stria";
+    const auto natBin = guard.path() / "inline_parity_nat";
+    const auto cBin = guard.path() / "inline_parity_c";
+    ASSERT_TRUE(StriaTest::writeTextFile(srcPath, kInlineParitySrc));
+
+    const StriaTest::ScopedSetEnv setStd("STRIA_STD_DIR", selfHost->stdDir.string());
+    {
+        const StriaTest::ScopedSetEnv emptyPath("PATH", "");
+        const ProcResult natBuild =
+            runCommand({selfHost->native.string(), "build-native", srcPath.string(), "-o", natBin.string()});
+        ASSERT_EQ(natBuild.exitCode, 0) << natBuild.stderrText;
+        EXPECT_TRUE(natBuild.stderrText.empty()) << natBuild.stderrText;
+    }
+
+    const ProcResult cBuild = runCommand({STRIA_BIN_PATH, "build", srcPath.string(), "-o", cBin.string()});
+    ASSERT_EQ(cBuild.exitCode, 0) << cBuild.stderrText;
+
+    const ProcResult natRun = runCommand({natBin.string()});
+    const ProcResult cRun = runCommand({cBin.string()});
+    ASSERT_EQ(natRun.exitCode, 0) << natRun.stderrText;
+    EXPECT_TRUE(natRun.stderrText.empty()) << natRun.stderrText;
+    EXPECT_EQ(natRun.exitCode, cRun.exitCode);
+    EXPECT_EQ(natRun.stdoutText, cRun.stdoutText);
+
+    if (StriaTest::hasExecutableInPath("objdump")) {
+        const ProcResult disRes = runCommand({"objdump", "-D", "-b", "binary", "-m", "i386:x86-64", "-M", "intel",
+                                              "--adjust-vma=0x400000", natBin.string()});
+        ASSERT_EQ(disRes.exitCode, 0) << disRes.stderrText;
+        const size_t p1 = disRes.stdoutText.find("0x51a9d1");
+        ASSERT_NE(p1, std::string::npos) << "expected entry sentinel 0x51a9d1 in hot_bag_scan";
+        const size_t p2 = disRes.stdoutText.find("0x51a9d1", p1 + 8U);
+        ASSERT_NE(p2, std::string::npos) << "expected exit sentinel 0x51a9d1 in hot_bag_scan";
+        const std::string_view scanWin(disRes.stdoutText.data() + p1, p2 - p1);
+        EXPECT_EQ(scanWin.find("\tcall "), std::string_view::npos)
+            << "expected hot_bag_scan getters (bag_len, bag_kind_of, bag_val_of) to inline without call:\n"
+            << scanWin;
+        EXPECT_EQ(scanWin.find("call   "), std::string_view::npos)
+            << "expected hot_bag_scan getters (bag_len, bag_kind_of, bag_val_of) to inline without call:\n"
+            << scanWin;
+        const size_t s1 = disRes.stdoutText.find("0x63b7e2");
+        ASSERT_NE(s1, std::string::npos) << "expected entry sentinel 0x63b7e2 in hot_span_scan";
+        const size_t s2 = disRes.stdoutText.find("0x63b7e2", s1 + 8U);
+        ASSERT_NE(s2, std::string::npos) << "expected exit sentinel 0x63b7e2 in hot_span_scan";
+        const std::string_view spanWin(disRes.stdoutText.data() + s1, s2 - s1);
+        EXPECT_EQ(spanWin.find("\tcall "), std::string_view::npos)
+            << "expected hot_span_scan to inline bag_span without call:\n"
+            << spanWin;
+        EXPECT_EQ(spanWin.find("call   "), std::string_view::npos)
+            << "expected hot_span_scan to inline bag_span without call:\n"
+            << spanWin;
+    }
+}
+
+TEST(NativePerfParityTest, NativeDceAndInliningSoundnessRegressions)
+{
+    const StriaTest::ScopedUnsetEnv unsetStd("STRIA_STD_DIR");
+    const auto selfHost = StriaTest::ensureSelfHostNative();
+    ASSERT_TRUE(selfHost.has_value()) << selfHost.error();
+
+    const auto dir = StriaTest::makeUniqueTempDir("stria_native_dce_inline_regressions");
+    ASSERT_FALSE(dir.empty());
+    const StriaTest::TempDirGuard guard(dir);
+
+    // Multi-file package exercising cross-module deferred DCE, lambda capture reset in std/algo.sort_vec_by,
+    // Table.each, match-pattern consts, requires/ensures, and every inliner regalloc/aliasing/drop edge case.
+    const auto pkgDir = guard.path() / "reg_pkg";
+    const auto pkgSrcDir = pkgDir / "src";
+    std::error_code ec;
+    ASSERT_TRUE(std::filesystem::create_directories(pkgSrcDir, ec)) << ec.message();
+
+    constexpr std::string_view kManifest = R"(name = "reg_pkg"
+version = "0.1.0"
+edition = "2026"
+)";
+
+    constexpr std::string_view kModHelpers = R"(module helpers
+
+pub const LIVE_MATCH_KEY: u32 = 77u32
+
+pub const LIVE_IMPORTED_CONST: [u8; 16] = [
+    'L', 'I', 'V', 'E', '_', 'M', 'O', 'D',
+    '_', 'C', 'N', 'S', 'T', '_', '2', '!',
+]
+
+pub const DEAD_IMPORTED_CONST: [u8; 16] = [
+    'D', 'E', 'A', 'D', '_', 'M', 'O', 'D',
+    '_', 'C', 'N', 'S', 'T', '_', '1', '!',
+]
+
+pub fn dead_imported_fn() -> u32 {
+    let s = "DEAD_IMPORTED_FN_8899"
+    u32.trunc(Slice.len(s)) + u32.from(DEAD_IMPORTED_CONST[0usize])
+}
+
+// Fully inlined across modules so its out-of-line body is omitted by demand-driven fixup DCE.
+pub fn tiny_imported_add(a: u64, b: u64) -> u64 {
+    a +% b +% 1u64
+}
+
+pub fn contract_guard_check(x: u32) -> bool {
+    let s = "LIVE_CONTRACT_FN_3344"
+    x < u32.trunc(Slice.len(s)) + 1000u32
+}
+
+pub fn table_each_worker(x: u32) -> u32 {
+    let s = "LIVE_TABLE_WORKER_5566"
+    x + u32.trunc(Slice.len(s))
+}
+)";
+
+    constexpr std::string_view kModMain = R"(module main
+import helpers
+import std/algo as algo
+import std/mem as mem
+
+@flat
+@zero_pad
+struct Pair2 {
+    a: u64,
+    b: u64,
+}
+
+@flat
+@align(64)
+struct Aligned64 {
+    x: u64,
+    y: u64,
+}
+
+@flat
+struct VecPair {
+    first: u64,
+    second: u64,
+}
+
+struct Bag2 {
+    items: Vec[Pair2],
+}
+
+table Row {
+    val: u32,
+    out: u32,
+}
+
+enum RegErr {
+    Boom,
+}
+
+// Extended helper taking a by-value aggregate argument and a scalar argument.
+fn sum_pair_and_k(p: Pair2, k: u64) -> u64 {
+    p.a +% p.b +% k
+}
+
+// Borrowed struct argument followed by a side-effecting argument.
+fn bag_item_a(in b: Bag2, idx: usize) -> u64 {
+    if idx >= Vec.len(b.items) {
+        return 0u64
+    }
+    b.items[idx].a
+}
+
+fn side_idx(inout ticks: u32, raw: usize) -> usize {
+    ticks = ticks + 1u32
+    raw
+}
+
+// Scalar argument followed by Str equality (calls rt.str_eq and clobbers R8/R9).
+fn select_on_eq(v: u64, eq: bool) -> u64 {
+    if eq {
+        v +% 100u64
+    } else {
+        v +% 7u64
+    }
+}
+
+// By-value affine String argument followed by a diverging try argument.
+fn consume_str_and_num(s: String, n: u64) -> u64 {
+    u64.from(String.len(s)) +% n
+}
+
+fn may_fail(flag: bool) -> u64 fails RegErr {
+    if flag {
+        fail .Boom
+    }
+    19u64
+}
+
+fn call_with_diverging_arg(flag: bool) -> u64 needs Alloc fails RegErr {
+    let owned = String.from_str("must_drop_on_try_fail_1234567890")
+    consume_str_and_num(move owned, may_fail(flag)?)
+}
+
+// Aggregate return value compared against a mutating and reallocating RHS.
+fn get_pair_elem(in b: Bag2, idx: usize) -> Pair2 {
+    b.items[idx]
+}
+
+fn push_realloc_and_get(inout b: Bag2, n: u64) -> Pair2 needs Alloc {
+    for i in 0u64..16u64 {
+        Vec.push(inout b.items, Pair2.{ a: n +% i, b: i })
+    }
+    Pair2.{ a: 10u64, b: 20u64 }
+}
+
+// Over-aligned struct keeps call-clobber recording intact.
+fn bump_aligned64(v: Aligned64, delta: u64) -> Aligned64 {
+    Aligned64.{ x: v.x +% delta, y: v.y +% delta }
+}
+
+// Nested inout use inside tuple and struct literal expressions in an extended helper.
+fn bump_u64_inout(inout x: u64, d: u64) -> u64 {
+    x = x +% d
+    x
+}
+
+fn helper_nested_inout(in b: Bag2, seed: u64) -> u64 {
+    var local_v = seed
+    let t = (bump_u64_inout(inout local_v, 5u64), b.items[0usize].a)
+    let vp = VecPair.{ first: bump_u64_inout(inout local_v, 3u64), second: t.0 +% t.1 }
+    vp.first +% vp.second +% local_v
+}
+
+fn checked_contract_fn(x: u32) -> u32 requires(helpers.contract_guard_check(x)) {
+    x + 1u32
+}
+
+fn main() -> i32 needs Alloc {
+    var ta = mem.TestingAllocator.new()
+    var total: u64 = 0u64
+    with Alloc = ta {
+        // Sorts 75 Strings via deferred imported std/algo.sort_vec and its closure.
+        let digits = "0123456789"
+        var names = Vec.[String].with_capacity(75usize)
+        for i in 0u32..75u32 {
+            var s = String.from_str("file_")
+            let code = usize.from((i * 37u32 + 13u32) % 75u32)
+            let d1 = code / 10usize
+            let d2 = code % 10usize
+            String.push_str(inout s, Slice.sub(digits, d1, d1 + 1usize))
+            String.push_str(inout s, Slice.sub(digits, d2, d2 + 1usize))
+            Vec.push(inout names, move s)
+        }
+        algo.sort_vec.[String](inout names)
+        for i in 1usize..Vec.len(names) {
+            let a = String.as_str(names[i - 1usize])
+            let b = String.as_str(names[i])
+            assert((a[5usize] < b[5usize]) or ((a[5usize] == b[5usize]) and (a[6usize] <= b[6usize])))
+        }
+        total = total +% u64.from(Slice.len(String.as_str(names[0usize]))) +% u64.from(String.as_str(names[74usize])[5usize])
+
+        // Cross-module tiny helper, requires contract, match-pattern const, and Table.each.
+        total = total +% helpers.tiny_imported_add(10u64, 20u64)
+        total = total +% u64.from(checked_contract_fn(41u32))
+        let mk: u32 = 77u32
+        let mres = match mk {
+            v if v == helpers.LIVE_MATCH_KEY => 55u64 +% u64.from(helpers.LIVE_IMPORTED_CONST[0usize]),
+            _ => 0u64,
+        }
+        total = total +% mres
+
+        var rows = Row.new(4usize)
+        let r0 = Table.insert(inout rows, Row.{ val: 10u32, out: 0u32 })
+        let r1 = Table.insert(inout rows, Row.{ val: 25u32, out: 0u32 })
+        Table.each(in rows.col.val, inout rows.col.out, |_, v, inout o| {
+            o = helpers.table_each_worker(v)
+        })
+        let o0 = match Table.get(in rows, r0) {
+            .Some(row) => row.out,
+            .None => 0u32,
+        }
+        let o1 = match Table.get(in rows, r1) {
+            .Some(row) => row.out,
+            .None => 0u32,
+        }
+        total = total +% u64.from(o0 + o1)
+
+        // Aggregate arg 0 with a live register scalar arg 1 inside a loop.
+        var reg_k: u64 = 11u64
+        for i in 0u64..8u64 {
+            let p = Pair2.{ a: i +% 1u64, b: i *% 3u64 }
+            let r = sum_pair_and_k(p, reg_k)
+            reg_k = reg_k +% 2u64
+            total = total +% r +% reg_k
+        }
+
+        // Borrowed struct arg 0 with an impure call as arg 1.
+        var bag = Bag2.{ items: Vec.[Pair2].with_capacity(2usize) }
+        Vec.push(inout bag.items, Pair2.{ a: 10u64, b: 20u64 })
+        Vec.push(inout bag.items, Pair2.{ a: 30u64, b: 40u64 })
+        var ticks: u32 = 0u32
+        for i in 0usize..2usize {
+            total = total +% bag_item_a(in bag, side_idx(inout ticks, i))
+        }
+        assert(ticks == 2u32)
+
+        // Scalar arg 0 with Str equality as arg 1 inside a loop.
+        let s_lhs = String.from_str("alpha_beta")
+        let s_rhs = String.from_str("alpha_beta")
+        var keep_v: u64 = 50u64
+        for i in 0u64..4u64 {
+            let v_arg = keep_v +% i
+            total = total +% select_on_eq(v_arg, String.as_str(s_lhs) == String.as_str(s_rhs))
+            keep_v = keep_v +% 1u64
+        }
+
+        // Affine arg 0 drops cleanly when arg 1 diverges via try.
+        for i in 0u32..2u32 {
+            let r_val = call_with_diverging_arg(i == 0u32) catch |_| { 5u64 }
+            total = total +% r_val
+        }
+
+        // Aggregate return value survives RHS reallocation during == comparison.
+        let eq_ok = get_pair_elem(in bag, 0usize) == push_realloc_and_get(inout bag, 100u64)
+        assert(eq_ok)
+        if eq_ok {
+            total = total +% 1u64
+        }
+
+        // Over-aligned struct inside a loop with live scalar locals.
+        var a64 = Aligned64.{ x: 3u64, y: 9u64 }
+        var live_a: u64 = 17u64
+        var live_b: u64 = 29u64
+        for i in 0u64..4u64 {
+            a64 = bump_aligned64(a64, i +% 1u64)
+            live_a = live_a +% 3u64
+            live_b = live_b +% 5u64
+        }
+        total = total +% a64.x +% a64.y +% live_a +% live_b
+
+        // Nested inout inside tuple and struct expressions in an extended helper.
+        for i in 0u64..3u64 {
+            total = total +% helper_nested_inout(in bag, i +% 4u64)
+        }
+    }
+
+    let st = mem.TestingAllocator.stats(in ta)
+    assert(st.alloc_count > 0usize)
+    assert(st.alloc_count == st.free_count)
+    assert(st.live_allocs == 0usize)
+    assert(st.live_bytes == 0usize)
+    assert(st.failed_allocs == 0usize)
+    assert(mem.TestingAllocator.double_free_count(in ta) == 0usize)
+    assert(mem.TestingAllocator.invalid_free_count(in ta) == 0usize)
+
+    io.println(total)
+    io.println(st.live_allocs)
+    io.println(st.live_bytes)
+    io.println(mem.TestingAllocator.double_free_count(in ta))
+    io.println(mem.TestingAllocator.invalid_free_count(in ta))
+    0
+}
+)";
+
+    ASSERT_TRUE(StriaTest::writeTextFile(pkgDir / "stria.toml", kManifest));
+    ASSERT_TRUE(StriaTest::writeTextFile(pkgSrcDir / "helpers.stria", kModHelpers));
+    ASSERT_TRUE(StriaTest::writeTextFile(pkgSrcDir / "main.stria", kModMain));
+
+    const auto natBin = guard.path() / "reg_pkg_nat";
+    const auto cBin = guard.path() / "reg_pkg_c";
+    const StriaTest::ScopedSetEnv setStd("STRIA_STD_DIR", selfHost->stdDir.string());
+    {
+        const StriaTest::ScopedSetEnv emptyPath("PATH", "");
+        const ProcResult natBuild =
+            runCommand({selfHost->native.string(), "build-native", pkgDir.string(), "-o", natBin.string()});
+        ASSERT_EQ(natBuild.exitCode, 0) << natBuild.stderrText;
+        EXPECT_TRUE(natBuild.stderrText.empty()) << natBuild.stderrText;
+
+        // Also run native `stria lint` on the multi-file package (exercises sort_vec_by in lint).
+        const ProcResult lintRes = runCommand({selfHost->native.string(), "lint", pkgDir.string()});
+        ASSERT_EQ(lintRes.exitCode, 0) << lintRes.stderrText;
+    }
+
+    const ProcResult cBuild = runCommand({STRIA_BIN_PATH, "build", pkgDir.string(), "-o", cBin.string()});
+    ASSERT_EQ(cBuild.exitCode, 0) << cBuild.stderrText;
+
+    const ProcResult natRun = runCommand({natBin.string()});
+    const ProcResult cRun = runCommand({cBin.string()});
+    ASSERT_EQ(natRun.exitCode, 0) << natRun.stderrText;
+    EXPECT_TRUE(natRun.stderrText.empty()) << natRun.stderrText;
+    EXPECT_EQ(natRun.exitCode, cRun.exitCode);
+    EXPECT_EQ(natRun.stdoutText, cRun.stdoutText);
+
+    std::string natBytes;
+    ASSERT_TRUE(readFileBytes(natBin, natBytes));
+    EXPECT_EQ(natBytes.find("DEAD_IMPORTED_FN_8899"), std::string::npos);
+    EXPECT_EQ(natBytes.find("DEAD_MOD_CNST_1!"), std::string::npos);
+    EXPECT_NE(natBytes.find("LIVE_MOD_CNST_2!"), std::string::npos);
+    EXPECT_NE(natBytes.find("LIVE_CONTRACT_FN_3344"), std::string::npos);
+    EXPECT_NE(natBytes.find("LIVE_TABLE_WORKER_5566"), std::string::npos);
+}
+
 #endif
 
 } // namespace NativePerfParityDetail

@@ -1,0 +1,823 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// Extended small-helper inline analysis and lowering support for the native x86-64 backend.
+
+module emit_native_inline
+
+import ast
+import emit_native_dce
+import native_common
+import native_inline
+import sema
+import types
+
+// Candidate tag encoding in InlineAnalysis.cands[fi]:
+//   0      : not inlineable
+//   1..3   : always-inline classic scalar/SROA-struct helper (depth 1..3)
+//   4..6   : hot-loop-only (loop_depth >= 1) classic scalar/SROA-struct helper (depth 1..3)
+//   11..13 : always-inline extended helper, memory/aggregate with no calls or drops (depth 1..3)
+//   21..23 : always-inline extended helper, with drops or runtime calls (depth 1..3)
+//   31..33 : hot-loop-only (loop_depth >= 1) extended helper, no calls or drops (depth 1..3)
+//   41..43 : hot-loop-only (loop_depth >= 1) extended helper, with drops or runtime calls (depth 1..3)
+pub const CAND_CLASSIC_MAX: u8 = 6u8
+pub const CAND_CLASSIC_HOT_BASE: u8 = 3u8
+pub const CAND_EXT_MEM_BASE: u8 = 10u8
+pub const CAND_EXT_CALL_BASE: u8 = 20u8
+pub const CAND_EXT_HOT_MEM_BASE: u8 = 30u8
+pub const CAND_EXT_HOT_CALL_BASE: u8 = 40u8
+
+// Size-aware node budgets:
+//   Tiny helpers (<= 6 raw / 8 exp) and small single-caller helpers (<= 32 raw / 48 exp) always inline
+//   because they shrink binary size once their out-of-line body is stripped.
+//   Small multi-caller helpers (<= 18 raw / 24 exp) inline only inside loops (loop_depth >= 1).
+pub const MAX_TINY_HELPER_RAW_NODES: u32 = 6u32
+pub const MAX_TINY_HELPER_EXP_NODES: u32 = 8u32
+pub const MAX_HOT_HELPER_RAW_NODES: u32 = 18u32
+pub const MAX_HOT_HELPER_EXP_NODES: u32 = 24u32
+pub const MAX_SINGLE_HELPER_RAW_NODES: u32 = 32u32
+pub const MAX_SINGLE_HELPER_EXP_NODES: u32 = 48u32
+
+@flat
+struct InlineScanCtx {
+    self_fi: usize,
+    raw_nodes: u32,
+    exp_nodes: u32,
+    max_raw: u32,
+    max_exp: u32,
+    max_callee_depth: u8,
+    has_call_or_drop: bool,
+}
+
+pub fn is_classic_cand(tag: u8) -> bool {
+    (tag >= 1u8) and (tag <= CAND_CLASSIC_MAX)
+}
+
+pub fn is_ext_cand(tag: u8) -> bool {
+    tag > CAND_CLASSIC_MAX
+}
+
+pub fn is_ext_call_cand(tag: u8) -> bool {
+    ((tag > CAND_EXT_CALL_BASE) and (tag <= CAND_EXT_HOT_MEM_BASE)) or (tag > CAND_EXT_HOT_CALL_BASE)
+}
+
+pub fn is_hot_only_cand(tag: u8) -> bool {
+    ((tag > CAND_CLASSIC_HOT_BASE) and (tag <= CAND_CLASSIC_MAX)) or (tag > CAND_EXT_HOT_MEM_BASE)
+}
+
+pub fn cand_depth(tag: u8) -> u8 {
+    if tag == 0u8 {
+        return 0u8
+    }
+    if tag <= CAND_CLASSIC_HOT_BASE {
+        return tag
+    }
+    if tag <= CAND_CLASSIC_MAX {
+        return tag - CAND_CLASSIC_HOT_BASE
+    }
+    if tag <= CAND_EXT_CALL_BASE {
+        return tag - CAND_EXT_MEM_BASE
+    }
+    if tag <= CAND_EXT_HOT_MEM_BASE {
+        return tag - CAND_EXT_CALL_BASE
+    }
+    if tag <= CAND_EXT_HOT_CALL_BASE {
+        return tag - CAND_EXT_HOT_MEM_BASE
+    }
+    tag - CAND_EXT_HOT_CALL_BASE
+}
+
+fn is_scalar_or_float_ty(in pool: types.TypePool, ty: u32) -> bool {
+    let u = native_common.unwrap_distinct(pool, ty)
+    native_common.is_scalar_gp_ty(pool, u) or native_common.is_scalar_float_ty(pool, u)
+}
+
+// Fast O(1) non-allocating check for scalar or small flat non-dropping aggregates (<= 32 bytes).
+fn is_small_flat_value_ty(in pool: types.TypePool, ty: u32) -> bool {
+    let u = native_common.unwrap_distinct(pool, ty)
+    if types.needs_drop(pool, u) {
+        return false
+    }
+    if !native_common.is_aggregate_ty(pool, u) {
+        return true
+    }
+    let k = types.kind_of(pool, u)
+    if (k == types.TK_STR) or (k == types.TK_VIEW_SLICE) {
+        return true
+    }
+    if k == types.TK_OPTION {
+        let inner = pool.options[usize.from(types.payload_of(pool, u))]
+        return is_scalar_or_float_ty(pool, inner)
+    }
+    if k == types.TK_STRUCT {
+        let sp = usize.from(types.payload_of(pool, u))
+        if pool.structs[sp].is_union or pool.structs[sp].is_opaque or (pool.structs[sp].explicit_align > 32u64) {
+            return false
+        }
+        let fn_n = Vec.len(pool.structs[sp].fields)
+        if fn_n > 4usize {
+            return false
+        }
+        for i in 0usize..fn_n {
+            if !is_scalar_or_float_ty(pool, pool.structs[sp].fields[i].ty) {
+                return false
+            }
+        }
+        return true
+    }
+    if k == types.TK_TUPLE {
+        let tp = usize.from(types.payload_of(pool, u))
+        let en = Vec.len(pool.tuples[tp].elems)
+        if en > 4usize {
+            return false
+        }
+        for i in 0usize..en {
+            if !is_scalar_or_float_ty(pool, pool.tuples[tp].elems[i]) {
+                return false
+            }
+        }
+        return true
+    }
+    false
+}
+
+// Fast O(1) check for small by-value droppable affine types (String or Vec[T], each 24 bytes).
+fn is_small_affine_param_ty(in pool: types.TypePool, ty: u32) -> bool {
+    let u = native_common.unwrap_distinct(pool, ty)
+    if types.is_linear(pool, u) {
+        return false
+    }
+    let k = types.kind_of(pool, u)
+    (k == types.TK_STRING) or (k == types.TK_VEC)
+}
+
+fn is_inline_view_builtin(tk: u8) -> bool {
+    (tk == sema.TGT_VEC_AS_SLICE) or (tk == sema.TGT_VEC_AS_MUT_SLICE) or
+        (tk == sema.TGT_STRING_AS_STR) or (tk == sema.TGT_STRING_AS_BYTES) or
+        (tk == sema.TGT_SLICE_AS_VIEW) or (tk == sema.TGT_SLICE_AS_MUT) or
+        (tk == sema.TGT_TEMP_VEC_AS_SLICE) or (tk == sema.TGT_TEMP_VEC_AS_MUT_SLICE) or
+        (tk == sema.TGT_TEMP_STR_AS_STR)
+}
+
+fn is_inline_mut_container_builtin(tk: u8) -> bool {
+    (tk == sema.TGT_VEC_PUSH) or (tk == sema.TGT_STRING_PUSH_STR) or
+        (tk == sema.TGT_VEC_RESERVE) or (tk == sema.TGT_VEC_CLEAR)
+}
+
+fn has_only_alloc_cap(in caps: Vec[u32]) -> bool {
+    let n = Vec.len(caps)
+    for i in 0usize..n {
+        if caps[i] != sema.CAP_ALLOC {
+            return false
+        }
+    }
+    true
+}
+
+fn is_valid_place_expr(in pool: ast.AstPool, in sr: sema.SemaResult, id: u32) -> bool {
+    if id == ast.INVALID_NODE {
+        return false
+    }
+    let idx = usize.from(id)
+    let nk = pool.kinds[idx]
+    if nk == ast.NODE_IDENT_EXPR {
+        return native_common.node_tk(sr, id) == sema.TGT_LOCAL
+    }
+    if (nk == ast.NODE_FIELD_EXPR) or (nk == ast.NODE_TUPLE_INDEX_EXPR) or (nk == ast.NODE_INDEX_EXPR) {
+        return is_valid_place_expr(pool, sr, pool.a[idx])
+    }
+    false
+}
+
+fn is_indexable_base_ty(in pool: types.TypePool, ty: u32) -> bool {
+    let k = types.kind_of(pool, native_common.unwrap_distinct(pool, ty))
+    (k == types.TK_ARRAY) or (k == types.TK_STR) or (k == types.TK_VIEW_SLICE) or
+        (k == types.TK_VEC) or (k == types.TK_TEMP_VEC) or (k == types.TK_STRING) or (k == types.TK_TEMP_STR)
+}
+
+fn scan_helper_expr(
+    in pool: ast.AstPool,
+    in sr: sema.SemaResult,
+    in prev_cands: Vec[u8],
+    in prev_costs: Vec[u32],
+    id: u32,
+    allow_place_ref: bool,
+    inout ctx: InlineScanCtx,
+) -> bool {
+    if id == ast.INVALID_NODE {
+        return true
+    }
+    ctx.raw_nodes = ctx.raw_nodes + 1u32
+    ctx.exp_nodes = ctx.exp_nodes + 1u32
+    if (ctx.raw_nodes > ctx.max_raw) or (ctx.exp_nodes > ctx.max_exp) {
+        return false
+    }
+    let idx = usize.from(id)
+    let nk = pool.kinds[idx]
+    let ty = native_common.unwrap_distinct(sr.types, native_common.node_ty(sr, id))
+    if (!allow_place_ref) and (!is_small_flat_value_ty(sr.types, ty)) {
+        return false
+    }
+
+    if (nk == ast.NODE_LITERAL_EXPR) or (nk == ast.NODE_DOT_VARIANT_EXPR) {
+        return is_small_flat_value_ty(sr.types, ty)
+    }
+    if nk == ast.NODE_IDENT_EXPR {
+        let tk = native_common.node_tk(sr, id)
+        if tk == sema.TGT_LOCAL {
+            return allow_place_ref or is_small_flat_value_ty(sr.types, ty)
+        }
+        return ((tk == sema.TGT_CONST) or (tk == sema.TGT_CONST_PARAM)) and is_small_flat_value_ty(sr.types, ty)
+    }
+    if (nk == ast.NODE_UNARY_EXPR) or (nk == ast.NODE_MOVE_EXPR) {
+        if types.needs_drop(sr.types, ty) {
+            return false
+        }
+        return scan_helper_expr(pool, sr, prev_cands, prev_costs, pool.a[idx], false, inout ctx)
+    }
+    if nk == ast.NODE_FIELD_EXPR {
+        let ftk = native_common.node_tk(sr, id)
+        if (ftk == sema.TGT_CONST) or (ftk == sema.TGT_ENUM_VARIANT) or (ftk == sema.TGT_OPTION_NONE) {
+            return is_small_flat_value_ty(sr.types, ty)
+        }
+        let base = pool.a[idx]
+        if base == ast.INVALID_NODE {
+            return false
+        }
+        let bty = native_common.unwrap_distinct(sr.types, native_common.node_ty(sr, base))
+        if types.kind_of(sr.types, bty) != types.TK_STRUCT {
+            return false
+        }
+        return scan_helper_expr(pool, sr, prev_cands, prev_costs, base, true, inout ctx)
+    }
+    if nk == ast.NODE_TUPLE_INDEX_EXPR {
+        let base = pool.a[idx]
+        if base == ast.INVALID_NODE {
+            return false
+        }
+        return scan_helper_expr(pool, sr, prev_cands, prev_costs, base, true, inout ctx)
+    }
+    if nk == ast.NODE_INDEX_EXPR {
+        let base = pool.a[idx]
+        let idx_e = pool.b[idx]
+        if (base == ast.INVALID_NODE) or (idx_e == ast.INVALID_NODE) {
+            return false
+        }
+        let bty = native_common.unwrap_distinct(sr.types, native_common.node_ty(sr, base))
+        if !is_indexable_base_ty(sr.types, bty) {
+            return false
+        }
+        return scan_helper_expr(pool, sr, prev_cands, prev_costs, base, true, inout ctx) and
+            scan_helper_expr(pool, sr, prev_cands, prev_costs, idx_e, false, inout ctx)
+    }
+    if nk == ast.NODE_BINARY_EXPR {
+        let lty = native_common.unwrap_distinct(sr.types, native_common.node_ty(sr, pool.a[idx]))
+        if native_common.is_aggregate_ty(sr.types, lty) {
+            if types.kind_of(sr.types, lty) != types.TK_STR {
+                return false
+            }
+            ctx.has_call_or_drop = true
+        }
+        return scan_helper_expr(pool, sr, prev_cands, prev_costs, pool.a[idx], false, inout ctx) and
+            scan_helper_expr(pool, sr, prev_cands, prev_costs, pool.b[idx], false, inout ctx)
+    }
+    if nk == ast.NODE_STRUCT_LIT_EXPR {
+        if (types.kind_of(sr.types, ty) != types.TK_STRUCT) or (!is_small_flat_value_ty(sr.types, ty)) {
+            return false
+        }
+        let fs = pool.a[idx]
+        let fc = pool.b[idx]
+        for fi in 0u32..fc {
+            let finit = native_common.list_item(pool, fs, fi)
+            if !scan_helper_expr(pool, sr, prev_cands, prev_costs, pool.a[usize.from(finit)], false, inout ctx) {
+                return false
+            }
+        }
+        return true
+    }
+    if nk == ast.NODE_TUPLE_EXPR {
+        if !is_small_flat_value_ty(sr.types, ty) {
+            return false
+        }
+        let es = pool.a[idx]
+        let ec = pool.b[idx]
+        for ei in 0u32..ec {
+            if !scan_helper_expr(pool, sr, prev_cands, prev_costs, native_common.list_item(pool, es, ei), false, inout ctx) {
+                return false
+            }
+        }
+        return true
+    }
+    if nk == ast.NODE_BLOCK {
+        return scan_helper_block(pool, sr, prev_cands, prev_costs, id, inout ctx)
+    }
+    if nk == ast.NODE_IF_EXPR {
+        if !scan_helper_expr(pool, sr, prev_cands, prev_costs, pool.a[idx], false, inout ctx) {
+            return false
+        }
+        if !scan_helper_block(pool, sr, prev_cands, prev_costs, pool.b[idx], inout ctx) {
+            return false
+        }
+        let en = pool.c[idx]
+        if en != ast.INVALID_NODE {
+            if pool.kinds[usize.from(en)] == ast.NODE_BLOCK {
+                return scan_helper_block(pool, sr, prev_cands, prev_costs, en, inout ctx)
+            }
+            return scan_helper_expr(pool, sr, prev_cands, prev_costs, en, false, inout ctx)
+        }
+        return true
+    }
+    if nk == ast.NODE_CALL_EXPR {
+        let tk = native_common.node_tk(sr, id)
+        let s = pool.a[idx]
+        let c = pool.b[idx]
+        if tk == sema.TGT_FN {
+            let callee = usize.from(native_common.node_tgt(sr, id))
+            if (callee == ctx.self_fi) or (callee >= Vec.len(prev_cands)) or (prev_cands[callee] == 0u8) {
+                return false
+            }
+            let ctag = prev_cands[callee]
+            let cdepth = cand_depth(ctag)
+            if cdepth >= native_inline.MAX_INLINE_DEPTH {
+                return false
+            }
+            if is_ext_call_cand(ctag) {
+                ctx.has_call_or_drop = true
+            }
+            if cdepth > ctx.max_callee_depth {
+                ctx.max_callee_depth = cdepth
+            }
+            ctx.exp_nodes = ctx.exp_nodes + prev_costs[callee]
+            if ctx.exp_nodes > ctx.max_exp {
+                return false
+            }
+            let cpcount = Vec.len(sr.fns[callee].params)
+            for ai in 0u32..c {
+                let arg = native_common.list_item(pool, s, ai)
+                let ae = pool.a[usize.from(arg)]
+                let is_io = (pool.flags[usize.from(arg)] & ast.FLAG_INOUT) != 0u32
+                var arg_by_ptr = is_io
+                if usize.from(ai) < cpcount {
+                    let cp = sr.fns[callee].params[usize.from(ai)]
+                    let cpty = native_common.unwrap_distinct(sr.types, cp.ty)
+                    if types.is_param_passed_by_ptr(sr.types, cpty, cp.mode) {
+                        arg_by_ptr = true
+                    } else if types.needs_drop(sr.types, cpty) {
+                        return false
+                    }
+                }
+                if is_io and (!is_valid_place_expr(pool, sr, ae)) {
+                    return false
+                }
+                if !scan_helper_expr(pool, sr, prev_cands, prev_costs, ae, arg_by_ptr, inout ctx) {
+                    return false
+                }
+            }
+            return true
+        }
+        if (tk == sema.TGT_OPTION_SOME) or (tk == sema.TGT_OPTION_NONE) or (tk == sema.TGT_ENUM_VARIANT) {
+            if !is_small_flat_value_ty(sr.types, ty) {
+                return false
+            }
+            for ai in 0u32..c {
+                let arg = native_common.list_item(pool, s, ai)
+                if (pool.flags[usize.from(arg)] & ast.FLAG_INOUT) != 0u32 {
+                    return false
+                }
+                if !scan_helper_expr(pool, sr, prev_cands, prev_costs, pool.a[usize.from(arg)], false, inout ctx) {
+                    return false
+                }
+            }
+            return true
+        }
+        if tk == sema.TGT_SLICE_SUB {
+            ctx.has_call_or_drop = true
+            for ai in 0u32..c {
+                let arg = native_common.list_item(pool, s, ai)
+                if (pool.flags[usize.from(arg)] & ast.FLAG_INOUT) != 0u32 {
+                    return false
+                }
+                if !scan_helper_expr(pool, sr, prev_cands, prev_costs, pool.a[usize.from(arg)], false, inout ctx) {
+                    return false
+                }
+            }
+            return true
+        }
+        if is_inline_mut_container_builtin(tk) {
+            ctx.has_call_or_drop = true
+            for ai in 0u32..c {
+                let arg = native_common.list_item(pool, s, ai)
+                let ae = pool.a[usize.from(arg)]
+                let is_io = (pool.flags[usize.from(arg)] & ast.FLAG_INOUT) != 0u32
+                if is_io and (!is_valid_place_expr(pool, sr, ae)) {
+                    return false
+                }
+                if (!is_io) and types.needs_drop(sr.types, native_common.unwrap_distinct(sr.types, native_common.node_ty(sr, ae))) {
+                    return false
+                }
+                if !scan_helper_expr(pool, sr, prev_cands, prev_costs, ae, is_io, inout ctx) {
+                    return false
+                }
+            }
+            return true
+        }
+        if is_inline_view_builtin(tk) {
+            for ai in 0u32..c {
+                let arg = native_common.list_item(pool, s, ai)
+                let ae = pool.a[usize.from(arg)]
+                let is_io = (pool.flags[usize.from(arg)] & ast.FLAG_INOUT) != 0u32
+                if is_io and (!is_valid_place_expr(pool, sr, ae)) {
+                    return false
+                }
+                if !scan_helper_expr(pool, sr, prev_cands, prev_costs, ae, true, inout ctx) {
+                    return false
+                }
+            }
+            return true
+        }
+        if !native_inline.is_inline_pure_builtin(tk) {
+            return false
+        }
+        if tk == sema.TGT_BUILTIN_BITCAST {
+            if native_common.is_aggregate_ty(sr.types, ty) {
+                return false
+            }
+            if c > 0u32 {
+                let b_ae = pool.a[usize.from(native_common.list_item(pool, s, 0u32))]
+                if native_common.is_aggregate_ty(sr.types, native_common.unwrap_distinct(sr.types, native_common.node_ty(sr, b_ae))) {
+                    return false
+                }
+            }
+        }
+        let allow_arg_place = native_inline.is_inline_len_or_ptr(tk)
+        for ai in 0u32..c {
+            let arg = native_common.list_item(pool, s, ai)
+            if (pool.flags[usize.from(arg)] & ast.FLAG_INOUT) != 0u32 {
+                return false
+            }
+            if !scan_helper_expr(pool, sr, prev_cands, prev_costs, pool.a[usize.from(arg)], allow_arg_place, inout ctx) {
+                return false
+            }
+        }
+        return true
+    }
+    false
+}
+
+fn scan_helper_block(
+    in pool: ast.AstPool,
+    in sr: sema.SemaResult,
+    in prev_cands: Vec[u8],
+    in prev_costs: Vec[u32],
+    blk: u32,
+    inout ctx: InlineScanCtx,
+) -> bool {
+    if blk == ast.INVALID_NODE {
+        return true
+    }
+    let bi = usize.from(blk)
+    let st_s = pool.a[bi]
+    let st_c = pool.b[bi]
+    for i in 0u32..st_c {
+        ctx.raw_nodes = ctx.raw_nodes + 1u32
+        ctx.exp_nodes = ctx.exp_nodes + 1u32
+        if (ctx.raw_nodes > ctx.max_raw) or (ctx.exp_nodes > ctx.max_exp) {
+            return false
+        }
+        let st = native_common.list_item(pool, st_s, i)
+        let si = usize.from(st)
+        let k = pool.kinds[si]
+        if k == ast.NODE_LET_STMT {
+            let pat = pool.a[si]
+            if (pat == ast.INVALID_NODE) or (native_common.node_tk(sr, pat) != sema.TGT_LOCAL) {
+                return false
+            }
+            let pty = native_common.unwrap_distinct(sr.types, native_common.node_ty(sr, pat))
+            if (!is_small_flat_value_ty(sr.types, pty)) or
+                (!scan_helper_expr(pool, sr, prev_cands, prev_costs, pool.c[si], false, inout ctx)) {
+                return false
+            }
+        } else if k == ast.NODE_VAR_STMT {
+            let lid = native_common.node_tgt(sr, st)
+            let vty = native_common.unwrap_distinct(sr.types, sema.local_at(sr, usize.from(lid)).ty)
+            if (!is_small_flat_value_ty(sr.types, vty)) or
+                (!scan_helper_expr(pool, sr, prev_cands, prev_costs, pool.b[si], false, inout ctx)) {
+                return false
+            }
+        } else if k == ast.NODE_ASSIGN_STMT {
+            let lhs = pool.a[si]
+            let lty = native_common.unwrap_distinct(sr.types, native_common.node_ty(sr, lhs))
+            if (!is_small_flat_value_ty(sr.types, lty)) or (!is_valid_place_expr(pool, sr, lhs)) or
+                (!scan_helper_expr(pool, sr, prev_cands, prev_costs, lhs, true, inout ctx)) or
+                (!scan_helper_expr(pool, sr, prev_cands, prev_costs, pool.b[si], false, inout ctx)) {
+                return false
+            }
+        } else if (k == ast.NODE_RETURN_STMT) or (k == ast.NODE_EXPR_STMT) {
+            if !scan_helper_expr(pool, sr, prev_cands, prev_costs, pool.a[si], false, inout ctx) {
+                return false
+            }
+        } else if k == ast.NODE_BLOCK {
+            if !scan_helper_block(pool, sr, prev_cands, prev_costs, st, inout ctx) {
+                return false
+            }
+        } else {
+            return false
+        }
+    }
+    true
+}
+
+// Computes combined classic and extended small-helper inline analysis using precomputed DCE reachability.
+pub fn compute_combined_inline_analysis(
+    in pool: ast.AstPool,
+    in sr: sema.SemaResult,
+    in dce: emit_native_dce.DceReachability,
+) -> native_inline.InlineAnalysis needs Alloc {
+    let classic = native_inline.compute_inline_analysis_with_counts(pool, sr, dce.fns, dce.direct_call_counts)
+    let fn_count = Vec.len(sr.fns)
+    var out = Vec.[u8].with_capacity(fn_count)
+    Vec.extend_from_slice(inout out, Vec.as_slice(classic.cands))
+    var costs = Vec.[u32].with_capacity(fn_count)
+    Vec.extend_from_slice(inout costs, Vec.as_slice(classic.node_costs))
+    // Gate large multi-caller classic helpers (cost > 20) to loop sites so cold code stays compact.
+    for fi in 0usize..fn_count {
+        let c = out[fi]
+        if (c >= 1u8) and (c <= CAND_CLASSIC_HOT_BASE) and (costs[fi] > 20u32) {
+            let single_caller = (fi < Vec.len(dce.direct_call_counts)) and (dce.direct_call_counts[fi] == 1u32) and
+                ((fi >= Vec.len(dce.addr_taken)) or (dce.addr_taken[fi] == 0u8))
+            if !single_caller {
+                out[fi] = CAND_CLASSIC_HOT_BASE + c
+            }
+        }
+    }
+
+    for _ in 0u32..3u32 {
+        var next = Vec.[u8].with_capacity(fn_count)
+        Vec.extend_from_slice(inout next, Vec.as_slice(out))
+        var next_costs = Vec.[u32].with_capacity(fn_count)
+        Vec.extend_from_slice(inout next_costs, Vec.as_slice(costs))
+        var changed = false
+        for fi in 0usize..fn_count {
+            if (out[fi] != 0u8) or ((fi < Vec.len(dce.fns)) and (dce.fns[fi] == 0u8)) or (fi == usize.from(sr.entry_main_fn_idx)) {
+                continue
+            }
+            if (!sr.fns[fi].has_body) or sr.fns[fi].is_extern_c or sr.fns[fi].is_overlay_wrapper or
+                sr.fns[fi].is_kernel or sr.fns[fi].is_tailcall {
+                continue
+            }
+            if (!has_only_alloc_cap(sr.fns[fi].needs_caps)) or (sr.fns[fi].error_type != types.TY_ERROR) {
+                continue
+            }
+            let ret_ty = native_common.unwrap_distinct(sr.types, sr.fns[fi].return_type)
+            if !is_small_flat_value_ty(sr.types, ret_ty) {
+                continue
+            }
+            let pcount = Vec.len(sr.fns[fi].params)
+            if pcount > 6usize {
+                continue
+            }
+
+            var params_ok = true
+            var has_drop_param = false
+            for pi in 0usize..pcount {
+                let param = sr.fns[fi].params[pi]
+                let pty = native_common.unwrap_distinct(sr.types, param.ty)
+                if types.is_param_passed_by_ptr(sr.types, pty, param.mode) {
+                    continue
+                }
+                if types.needs_drop(sr.types, pty) {
+                    if !is_small_affine_param_ty(sr.types, pty) {
+                        params_ok = false
+                        break
+                    }
+                    has_drop_param = true
+                } else if !is_small_flat_value_ty(sr.types, pty) {
+                    params_ok = false
+                    break
+                }
+            }
+            if !params_ok {
+                continue
+            }
+
+            let call_cnt = if fi < Vec.len(dce.direct_call_counts) { dce.direct_call_counts[fi] } else { 0u32 }
+            let single_caller = (call_cnt == 1u32) and
+                ((fi >= Vec.len(dce.addr_taken)) or (dce.addr_taken[fi] == 0u8))
+            var ctx = InlineScanCtx.{
+                self_fi: fi,
+                raw_nodes: 0u32,
+                exp_nodes: 0u32,
+                max_raw: if single_caller { MAX_SINGLE_HELPER_RAW_NODES } else { MAX_HOT_HELPER_RAW_NODES },
+                max_exp: if single_caller { MAX_SINGLE_HELPER_EXP_NODES } else { MAX_HOT_HELPER_EXP_NODES },
+                max_callee_depth: 0u8,
+                has_call_or_drop: has_drop_param,
+            }
+            let body = pool.extra[usize.from(sr.fns[fi].decl_node)]
+            var contracts_ok = true
+            for ri in 0usize..Vec.len(sr.fns[fi].requires_exprs) {
+                if !scan_helper_expr(pool, sr, out, costs, sr.fns[fi].requires_exprs[ri], false, inout ctx) {
+                    contracts_ok = false
+                    break
+                }
+            }
+            if contracts_ok {
+                for ei in 0usize..Vec.len(sr.fns[fi].ensures_exprs) {
+                    if !scan_helper_expr(pool, sr, out, costs, sr.fns[fi].ensures_exprs[ei], false, inout ctx) {
+                        contracts_ok = false
+                        break
+                    }
+                }
+            }
+            if contracts_ok and scan_helper_block(pool, sr, out, costs, body, inout ctx) {
+                let depth = ctx.max_callee_depth + 1u8
+                if depth <= native_inline.MAX_INLINE_DEPTH {
+                    let is_always = single_caller or
+                        ((!ctx.has_call_or_drop) and (ctx.raw_nodes <= MAX_TINY_HELPER_RAW_NODES) and (ctx.exp_nodes <= MAX_TINY_HELPER_EXP_NODES))
+                    let base_tag = if is_always {
+                        if ctx.has_call_or_drop { CAND_EXT_CALL_BASE } else { CAND_EXT_MEM_BASE }
+                    } else if ctx.has_call_or_drop {
+                        if call_cnt <= 8u32 { CAND_EXT_HOT_CALL_BASE } else { 0u8 }
+                    } else {
+                        CAND_EXT_HOT_MEM_BASE
+                    }
+                    if base_tag != 0u8 {
+                        next[fi] = base_tag + depth
+                        next_costs[fi] = if ctx.exp_nodes == 0u32 { 1u32 } else { ctx.exp_nodes }
+                        changed = true
+                    }
+                }
+            }
+        }
+        out = move next
+        costs = move next_costs
+        if !changed {
+            break
+        }
+    }
+    native_inline.InlineAnalysis.{ cands: move out, node_costs: move costs }
+}
+
+fn collect_helper_locals_expr(
+    in pool: ast.AstPool,
+    in sr: sema.SemaResult,
+    id: u32,
+    inout out: Vec[u32],
+) needs Alloc {
+    if id == ast.INVALID_NODE {
+        return
+    }
+    let idx = usize.from(id)
+    let nk = pool.kinds[idx]
+    if (nk == ast.NODE_UNARY_EXPR) or (nk == ast.NODE_MOVE_EXPR) or
+        (nk == ast.NODE_FIELD_EXPR) or (nk == ast.NODE_TUPLE_INDEX_EXPR) {
+        collect_helper_locals_expr(pool, sr, pool.a[idx], inout out)
+        return
+    }
+    if (nk == ast.NODE_BINARY_EXPR) or (nk == ast.NODE_INDEX_EXPR) {
+        collect_helper_locals_expr(pool, sr, pool.a[idx], inout out)
+        collect_helper_locals_expr(pool, sr, pool.b[idx], inout out)
+        return
+    }
+    if nk == ast.NODE_STRUCT_LIT_EXPR {
+        let fs = pool.a[idx]
+        let fc = pool.b[idx]
+        for fi in 0u32..fc {
+            let finit = native_common.list_item(pool, fs, fi)
+            collect_helper_locals_expr(pool, sr, pool.a[usize.from(finit)], inout out)
+        }
+        return
+    }
+    if nk == ast.NODE_TUPLE_EXPR {
+        let es = pool.a[idx]
+        let ec = pool.b[idx]
+        for ei in 0u32..ec {
+            collect_helper_locals_expr(pool, sr, native_common.list_item(pool, es, ei), inout out)
+        }
+        return
+    }
+    if nk == ast.NODE_BLOCK {
+        collect_helper_locals_block(pool, sr, id, inout out)
+        return
+    }
+    if nk == ast.NODE_IF_EXPR {
+        collect_helper_locals_expr(pool, sr, pool.a[idx], inout out)
+        collect_helper_locals_block(pool, sr, pool.b[idx], inout out)
+        let en = pool.c[idx]
+        if en != ast.INVALID_NODE {
+            if pool.kinds[usize.from(en)] == ast.NODE_BLOCK {
+                collect_helper_locals_block(pool, sr, en, inout out)
+            } else {
+                collect_helper_locals_expr(pool, sr, en, inout out)
+            }
+        }
+        return
+    }
+    if nk == ast.NODE_CALL_EXPR {
+        let s = pool.a[idx]
+        let c = pool.b[idx]
+        for ai in 0u32..c {
+            let arg = native_common.list_item(pool, s, ai)
+            collect_helper_locals_expr(pool, sr, pool.a[usize.from(arg)], inout out)
+        }
+    }
+}
+
+// Collects all local ids bound inside blk.
+pub fn collect_helper_locals_block(
+    in pool: ast.AstPool,
+    in sr: sema.SemaResult,
+    blk: u32,
+    inout out: Vec[u32],
+) needs Alloc {
+    if blk == ast.INVALID_NODE {
+        return
+    }
+    let bi = usize.from(blk)
+    let st_s = pool.a[bi]
+    let st_c = pool.b[bi]
+    for i in 0u32..st_c {
+        let st = native_common.list_item(pool, st_s, i)
+        let si = usize.from(st)
+        let k = pool.kinds[si]
+        if k == ast.NODE_LET_STMT {
+            let pat = pool.a[si]
+            if (pat != ast.INVALID_NODE) and (native_common.node_tk(sr, pat) == sema.TGT_LOCAL) {
+                Vec.push(inout out, native_common.node_tgt(sr, pat))
+            }
+            collect_helper_locals_expr(pool, sr, pool.c[si], inout out)
+        } else if k == ast.NODE_VAR_STMT {
+            Vec.push(inout out, native_common.node_tgt(sr, st))
+            collect_helper_locals_expr(pool, sr, pool.b[si], inout out)
+        } else if k == ast.NODE_ASSIGN_STMT {
+            collect_helper_locals_expr(pool, sr, pool.a[si], inout out)
+            collect_helper_locals_expr(pool, sr, pool.b[si], inout out)
+        } else if (k == ast.NODE_RETURN_STMT) or (k == ast.NODE_EXPR_STMT) {
+            collect_helper_locals_expr(pool, sr, pool.a[si], inout out)
+        } else if k == ast.NODE_BLOCK {
+            collect_helper_locals_block(pool, sr, st, inout out)
+        }
+    }
+}
+
+fn expr_preserves_r8910(in pool: ast.AstPool, in sr: sema.SemaResult, id: u32) -> bool {
+    if id == ast.INVALID_NODE {
+        return true
+    }
+    let idx = usize.from(id)
+    let nk = pool.kinds[idx]
+    if (nk == ast.NODE_LITERAL_EXPR) or (nk == ast.NODE_IDENT_EXPR) or (nk == ast.NODE_DOT_VARIANT_EXPR) {
+        return true
+    }
+    if (nk == ast.NODE_UNARY_EXPR) or (nk == ast.NODE_MOVE_EXPR) or
+        (nk == ast.NODE_FIELD_EXPR) or (nk == ast.NODE_TUPLE_INDEX_EXPR) {
+        return expr_preserves_r8910(pool, sr, pool.a[idx])
+    }
+    if nk == ast.NODE_INDEX_EXPR {
+        return expr_preserves_r8910(pool, sr, pool.a[idx]) and expr_preserves_r8910(pool, sr, pool.b[idx])
+    }
+    if nk == ast.NODE_BINARY_EXPR {
+        let lty = native_common.unwrap_distinct(sr.types, native_common.node_ty(sr, pool.a[idx]))
+        if native_common.is_aggregate_ty(sr.types, lty) {
+            return false
+        }
+        return expr_preserves_r8910(pool, sr, pool.a[idx]) and expr_preserves_r8910(pool, sr, pool.b[idx])
+    }
+    if nk == ast.NODE_CALL_EXPR {
+        let tk = native_common.node_tk(sr, id)
+        if (!native_inline.is_inline_pure_builtin(tk)) and (!is_inline_view_builtin(tk)) {
+            return false
+        }
+        let s = pool.a[idx]
+        let c = pool.b[idx]
+        for ai in 0u32..c {
+            let arg = native_common.list_item(pool, s, ai)
+            if !expr_preserves_r8910(pool, sr, pool.a[usize.from(arg)]) {
+                return false
+            }
+        }
+        return true
+    }
+    false
+}
+
+// Returns true when every argument after pi preserves caller-saved R8, R9, and R10.
+pub fn subsequent_args_preserve_r8910(
+    in pool: ast.AstPool,
+    in sr: sema.SemaResult,
+    s: u32,
+    pcount: usize,
+    pi: usize,
+) -> bool {
+    var pj = pi + 1usize
+    loop {
+        if pj >= pcount {
+            break
+        }
+        let arg = native_common.list_item(pool, s, u32.trunc(pj))
+        if !expr_preserves_r8910(pool, sr, pool.a[usize.from(arg)]) {
+            return false
+        }
+        pj = pj + 1usize
+    }
+    true
+}

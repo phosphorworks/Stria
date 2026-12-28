@@ -1,0 +1,394 @@
+// SPDX-FileCopyrightText: 2026 Phosphor Works Team
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// Call-graph reachability and dead-function, dead-lambda, and dead-constant stripping for x86-64.
+
+module emit_native_dce
+
+import ast
+import native_common
+import sema
+import std/collections/stable_vec as stable_vec
+import x86_64
+
+// Root selection modes for reachability analysis.
+pub const DCE_MODE_EXECUTABLE: u8 = 0u8
+pub const DCE_MODE_OBJECT: u8 = 1u8
+pub const DCE_MODE_CONTAINER: u8 = 2u8
+
+pub struct DceReachability {
+    fns: Vec[u8],
+    lambdas: Vec[u8],
+    consts: Vec[u8],
+    addr_taken: Vec[u8],
+    direct_call_counts: Vec[u32],
+}
+
+struct DceWorklists {
+    fns: Vec[usize],
+    lambdas: Vec[usize],
+}
+
+fn is_emittable_fn(in sr: sema.SemaResult, fidx: usize) -> bool {
+    if fidx >= Vec.len(sr.fns) {
+        return false
+    }
+    sr.fns[fidx].has_body and (!sr.fns[fidx].is_extern_c) and (!sr.fns[fidx].is_overlay_wrapper) and (!sr.fns[fidx].is_kernel)
+}
+
+fn mark_fn_reachable(in sr: sema.SemaResult, fidx: usize, mark_addr_taken: bool, inout out: DceReachability, inout wl: DceWorklists) needs Alloc {
+    if !is_emittable_fn(sr, fidx) {
+        return
+    }
+    if mark_addr_taken and (fidx < Vec.len(out.addr_taken)) {
+        out.addr_taken[fidx] = 1u8
+    }
+    if out.fns[fidx] != 0u8 {
+        return
+    }
+    out.fns[fidx] = 1u8
+    Vec.push(inout wl.fns, fidx)
+}
+
+fn mark_lambda_reachable(in sr: sema.SemaResult, li: usize, inout out: DceReachability, inout wl: DceWorklists) needs Alloc {
+    if (li >= Vec.len(sr.lambdas)) or (li >= Vec.len(out.lambdas)) or (out.lambdas[li] != 0u8) {
+        return
+    }
+    out.lambdas[li] = 1u8
+    Vec.push(inout wl.lambdas, li)
+}
+
+fn mark_const_reachable(in sr: sema.SemaResult, ci: usize, inout out: DceReachability) {
+    if (ci < Vec.len(sr.consts)) and (ci < Vec.len(out.consts)) {
+        out.consts[ci] = 1u8
+    }
+}
+
+fn walk_pattern_dce(in pool: ast.AstPool, in sr: sema.SemaResult, pat: u32, inout out: DceReachability) {
+    if pat == ast.INVALID_NODE {
+        return
+    }
+    let pi = usize.from(pat)
+    let pk = pool.kinds[pi]
+    if native_common.node_tk(sr, pat) == sema.TGT_CONST {
+        mark_const_reachable(sr, usize.from(native_common.node_tgt(sr, pat)), inout out)
+    }
+    if (pk == ast.NODE_PATTERN_WILD) or (pk == ast.NODE_PATTERN_LIT) {
+        return
+    }
+    if (pk == ast.NODE_PATTERN_TUPLE) or (pk == ast.NODE_PATTERN_OR) or
+        (pk == ast.NODE_PATTERN_DOT_VARIANT) or (pk == ast.NODE_PATTERN_PATH) {
+        let ps = pool.a[pi]
+        let pc = pool.b[pi]
+        for i in 0u32..pc {
+            walk_pattern_dce(pool, sr, native_common.list_item(pool, ps, i), inout out)
+        }
+        return
+    }
+    if pk == ast.NODE_PATTERN_STRUCT {
+        let ps = pool.a[pi]
+        let pc = pool.b[pi]
+        for i in 0u32..pc {
+            let fp = native_common.list_item(pool, ps, i)
+            if fp != ast.INVALID_NODE {
+                walk_pattern_dce(pool, sr, pool.a[usize.from(fp)], inout out)
+            }
+        }
+    }
+}
+
+fn walk_node_dce(in pool: ast.AstPool, in sr: sema.SemaResult, id: u32, inout out: DceReachability, inout wl: DceWorklists) needs Alloc {
+    if id == ast.INVALID_NODE {
+        return
+    }
+    if pool.kinds[usize.from(id)] == ast.NODE_BLOCK {
+        walk_block_dce(pool, sr, id, inout out, inout wl)
+    } else {
+        walk_expr_dce(pool, sr, id, inout out, inout wl)
+    }
+}
+
+fn walk_expr_dce(in pool: ast.AstPool, in sr: sema.SemaResult, id: u32, inout out: DceReachability, inout wl: DceWorklists) needs Alloc {
+    if id == ast.INVALID_NODE {
+        return
+    }
+    let idx = usize.from(id)
+    let nk = pool.kinds[idx]
+    let tk = native_common.node_tk(sr, id)
+    let tgt_i = usize.from(native_common.node_tgt(sr, id))
+
+    if tk == sema.TGT_FN_VALUE {
+        mark_fn_reachable(sr, tgt_i, true, inout out, inout wl)
+        if tgt_i < Vec.len(out.direct_call_counts) {
+            out.direct_call_counts[tgt_i] = out.direct_call_counts[tgt_i] +| 2u32
+        }
+    } else if tk == sema.TGT_FN {
+        let is_direct_call = nk == ast.NODE_CALL_EXPR
+        mark_fn_reachable(sr, tgt_i, !is_direct_call, inout out, inout wl)
+        if tgt_i < Vec.len(out.direct_call_counts) {
+            out.direct_call_counts[tgt_i] = out.direct_call_counts[tgt_i] +| (if is_direct_call { 1u32 } else { 2u32 })
+        }
+    } else if tk == sema.TGT_LAMBDA {
+        mark_lambda_reachable(sr, tgt_i, inout out, inout wl)
+    } else if tk == sema.TGT_CONST {
+        mark_const_reachable(sr, tgt_i, inout out)
+    }
+
+    if (nk == ast.NODE_LITERAL_EXPR) or (nk == ast.NODE_IDENT_EXPR) or (nk == ast.NODE_DOT_VARIANT_EXPR) {
+        return
+    }
+    if (nk == ast.NODE_UNARY_EXPR) or (nk == ast.NODE_MOVE_EXPR) or (nk == ast.NODE_FIELD_EXPR) or
+        (nk == ast.NODE_TUPLE_INDEX_EXPR) or (nk == ast.NODE_TRY_EXPR) or (nk == ast.NODE_FAIL_EXPR) {
+        walk_expr_dce(pool, sr, pool.a[idx], inout out, inout wl)
+        return
+    }
+    if (nk == ast.NODE_BINARY_EXPR) or (nk == ast.NODE_COALESCE_EXPR) or (nk == ast.NODE_RANGE_EXPR) or
+        (nk == ast.NODE_INDEX_EXPR) or (nk == ast.NODE_CATCH_EXPR) {
+        walk_expr_dce(pool, sr, pool.a[idx], inout out, inout wl)
+        walk_expr_dce(pool, sr, pool.b[idx], inout out, inout wl)
+        return
+    }
+    if (nk == ast.NODE_TRUST_EXPR) or (nk == ast.NODE_LOOP_EXPR) {
+        walk_block_dce(pool, sr, pool.a[idx], inout out, inout wl)
+        return
+    }
+    if nk == ast.NODE_BLOCK {
+        walk_block_dce(pool, sr, id, inout out, inout wl)
+        return
+    }
+    if nk == ast.NODE_IF_EXPR {
+        walk_expr_dce(pool, sr, pool.a[idx], inout out, inout wl)
+        walk_block_dce(pool, sr, pool.b[idx], inout out, inout wl)
+        walk_node_dce(pool, sr, pool.c[idx], inout out, inout wl)
+        return
+    }
+    if nk == ast.NODE_MATCH_EXPR {
+        walk_expr_dce(pool, sr, pool.c[idx], inout out, inout wl)
+        let as_ = pool.a[idx]
+        let ac = pool.b[idx]
+        for ai in 0u32..ac {
+            let arm = native_common.list_item(pool, as_, ai)
+            walk_pattern_dce(pool, sr, pool.a[usize.from(arm)], inout out)
+            walk_expr_dce(pool, sr, pool.b[usize.from(arm)], inout out, inout wl)
+            walk_node_dce(pool, sr, pool.c[usize.from(arm)], inout out, inout wl)
+        }
+        return
+    }
+    if nk == ast.NODE_STRUCT_LIT_EXPR {
+        let fs = pool.a[idx]
+        let fc = pool.b[idx]
+        for fi in 0u32..fc {
+            let finit = native_common.list_item(pool, fs, fi)
+            walk_expr_dce(pool, sr, pool.a[usize.from(finit)], inout out, inout wl)
+        }
+        return
+    }
+    if (nk == ast.NODE_TUPLE_EXPR) or (nk == ast.NODE_ARRAY_EXPR) {
+        let es = pool.a[idx]
+        let ec = pool.b[idx]
+        for ei in 0u32..ec {
+            walk_expr_dce(pool, sr, native_common.list_item(pool, es, ei), inout out, inout wl)
+        }
+        return
+    }
+    if nk == ast.NODE_GENERIC_APPLY_EXPR {
+        walk_expr_dce(pool, sr, pool.c[idx], inout out, inout wl)
+        return
+    }
+    if nk == ast.NODE_LAMBDA_EXPR {
+        if tk != sema.TGT_LAMBDA {
+            walk_node_dce(pool, sr, pool.extra[idx], inout out, inout wl)
+        }
+        return
+    }
+    if nk == ast.NODE_CALL_EXPR {
+        // Direct TGT_FN calls never evaluate pool.c[idx]. Walking it would mark callee paths as address-taken.
+        if tk != sema.TGT_FN {
+            walk_expr_dce(pool, sr, pool.c[idx], inout out, inout wl)
+        }
+        if ((tk == sema.TGT_TABLE_EACH) or (tk == sema.TGT_TABLE_PAR_EACH)) and (tgt_i < Vec.len(sr.table_eaches)) {
+            walk_expr_dce(pool, sr, sr.table_eaches[tgt_i].table_expr, inout out, inout wl)
+            walk_expr_dce(pool, sr, sr.table_eaches[tgt_i].lambda_expr, inout out, inout wl)
+        } else {
+            let s = pool.a[idx]
+            let c = pool.b[idx]
+            for ai in 0u32..c {
+                let arg = native_common.list_item(pool, s, ai)
+                walk_expr_dce(pool, sr, pool.a[usize.from(arg)], inout out, inout wl)
+            }
+        }
+    }
+}
+
+fn walk_block_dce(in pool: ast.AstPool, in sr: sema.SemaResult, blk: u32, inout out: DceReachability, inout wl: DceWorklists) needs Alloc {
+    if blk == ast.INVALID_NODE {
+        return
+    }
+    let bi = usize.from(blk)
+    let st_s = pool.a[bi]
+    let st_c = pool.b[bi]
+    for i in 0u32..st_c {
+        let node = native_common.list_item(pool, st_s, i)
+        let si = usize.from(node)
+        let k = pool.kinds[si]
+        if k == ast.NODE_LET_STMT {
+            walk_pattern_dce(pool, sr, pool.a[si], inout out)
+            walk_expr_dce(pool, sr, pool.c[si], inout out, inout wl)
+        } else if k == ast.NODE_VAR_STMT {
+            walk_expr_dce(pool, sr, pool.b[si], inout out, inout wl)
+        } else if k == ast.NODE_ASSIGN_STMT {
+            walk_expr_dce(pool, sr, pool.a[si], inout out, inout wl)
+            walk_expr_dce(pool, sr, pool.b[si], inout out, inout wl)
+        } else if k == ast.NODE_FOR_STMT {
+            walk_pattern_dce(pool, sr, pool.a[si], inout out)
+            walk_expr_dce(pool, sr, pool.b[si], inout out, inout wl)
+            walk_block_dce(pool, sr, pool.c[si], inout out, inout wl)
+        } else if k == ast.NODE_WITH_STMT {
+            let bs = pool.a[si]
+            let bc = pool.b[si]
+            for bi2 in 0u32..bc {
+                let bind = native_common.list_item(pool, bs, bi2)
+                if (bind != ast.INVALID_NODE) and (native_common.node_tk(sr, bind) == sema.TGT_WITH_ALLOC_BIND) {
+                    let bidx = usize.from(native_common.node_tgt(sr, bind))
+                    if bidx < Vec.len(sr.with_alloc_binds) {
+                        let wb = sr.with_alloc_binds[bidx]
+                        mark_fn_reachable(sr, usize.from(wb.alloc_fn_idx), true, inout out, inout wl)
+                        mark_fn_reachable(sr, usize.from(wb.realloc_fn_idx), true, inout out, inout wl)
+                        mark_fn_reachable(sr, usize.from(wb.free_fn_idx), true, inout out, inout wl)
+                    }
+                }
+                walk_expr_dce(pool, sr, pool.a[usize.from(bind)], inout out, inout wl)
+            }
+            walk_block_dce(pool, sr, pool.c[si], inout out, inout wl)
+        } else if (k == ast.NODE_RETURN_STMT) or (k == ast.NODE_BREAK_STMT) or (k == ast.NODE_EXPR_STMT) or
+            (k == ast.NODE_DEFER_STMT) or (k == ast.NODE_ERRDEFER_STMT) {
+            walk_expr_dce(pool, sr, pool.a[si], inout out, inout wl)
+        } else if k == ast.NODE_SCOPE_STMT {
+            walk_block_dce(pool, sr, pool.a[si], inout out, inout wl)
+        } else if k == ast.NODE_WEAK_STMT {
+            walk_expr_dce(pool, sr, pool.a[si], inout out, inout wl)
+            walk_block_dce(pool, sr, pool.b[si], inout out, inout wl)
+            walk_block_dce(pool, sr, pool.c[si], inout out, inout wl)
+        } else if k == ast.NODE_BLOCK {
+            walk_block_dce(pool, sr, node, inout out, inout wl)
+        }
+    }
+}
+
+// Computes reachable functions, lambdas, constants, address-taken flags, and direct call counts.
+pub fn compute_dce_reachability(
+    in pool: ast.AstPool,
+    in sr: sema.SemaResult,
+    mode: u8,
+) -> DceReachability needs Alloc {
+    let fn_count = Vec.len(sr.fns)
+    let lam_count = Vec.len(sr.lambdas)
+    let const_count = Vec.len(sr.consts)
+
+    var out = DceReachability.{
+        fns: Vec.[u8].with_capacity(fn_count),
+        lambdas: Vec.[u8].with_capacity(lam_count),
+        consts: Vec.[u8].with_capacity(const_count),
+        addr_taken: Vec.[u8].with_capacity(fn_count),
+        direct_call_counts: Vec.[u32].with_capacity(fn_count),
+    }
+    Vec.resize(inout out.fns, fn_count, 0u8)
+    Vec.resize(inout out.lambdas, lam_count, 0u8)
+    Vec.resize(inout out.consts, const_count, 0u8)
+    Vec.resize(inout out.addr_taken, fn_count, 0u8)
+    Vec.resize(inout out.direct_call_counts, fn_count, 0u32)
+
+    var wl = DceWorklists.{
+        fns: Vec.[usize].with_capacity(64usize),
+        lambdas: Vec.[usize].with_capacity(16usize),
+    }
+
+    if (sr.entry_main_fn_idx != sema.INVALID_INDEX) and (usize.from(sr.entry_main_fn_idx) < fn_count) {
+        mark_fn_reachable(sr, usize.from(sr.entry_main_fn_idx), true, inout out, inout wl)
+    }
+
+    if (mode == DCE_MODE_OBJECT) or (mode == DCE_MODE_CONTAINER) {
+        for fi in 0usize..fn_count {
+            if !is_emittable_fn(sr, fi) {
+                continue
+            }
+            if mode == DCE_MODE_OBJECT {
+                let is_obj_export = (sr.fns[fi].module_id == sr.entry_module_id) and sr.fns[fi].is_pub and
+                    (!sr.fns[fi].is_generic_inst) and (!sr.fns[fi].is_impl_method)
+                if is_obj_export {
+                    mark_fn_reachable(sr, fi, true, inout out, inout wl)
+                }
+            } else if sr.fns[fi].is_pub {
+                mark_fn_reachable(sr, fi, true, inout out, inout wl)
+            }
+        }
+    }
+
+    var fn_cursor: usize = 0usize
+    var lam_cursor: usize = 0usize
+    loop {
+        if fn_cursor < Vec.len(wl.fns) {
+            let fi = wl.fns[fn_cursor]
+            fn_cursor = fn_cursor + 1usize
+            let body = pool.extra[usize.from(sr.fns[fi].decl_node)]
+            for ri in 0usize..Vec.len(sr.fns[fi].requires_exprs) {
+                walk_node_dce(pool, sr, sr.fns[fi].requires_exprs[ri], inout out, inout wl)
+            }
+            walk_block_dce(pool, sr, body, inout out, inout wl)
+            for ei in 0usize..Vec.len(sr.fns[fi].ensures_exprs) {
+                walk_node_dce(pool, sr, sr.fns[fi].ensures_exprs[ei], inout out, inout wl)
+            }
+            continue
+        }
+        if lam_cursor < Vec.len(wl.lambdas) {
+            let li = wl.lambdas[lam_cursor]
+            lam_cursor = lam_cursor + 1usize
+            let lbody = pool.extra[usize.from(sr.lambdas[li].expr_node)]
+            walk_node_dce(pool, sr, lbody, inout out, inout wl)
+            continue
+        }
+        break
+    }
+
+    out
+}
+
+// Builds a reverse map from code buffer label id to function index (or sema.INVALID_INDEX).
+pub fn build_label_to_fn_map(in fn_labels: Vec[u32], label_count: usize) -> Vec[u32] needs Alloc {
+    var map = Vec.[u32].with_capacity(label_count)
+    Vec.resize(inout map, label_count, sema.INVALID_INDEX)
+    let n = Vec.len(fn_labels)
+    for fi in 0usize..n {
+        let lid = usize.from(fn_labels[fi])
+        if lid < label_count {
+            map[lid] = u32.trunc(fi)
+        }
+    }
+    map
+}
+
+// Scans new code buffer label fixups starting at fixup_cursor and marks referenced functions needed.
+pub fn scan_new_fn_fixups(
+    in cb: x86_64.CodeBuf,
+    in label_to_fn: Vec[u32],
+    inout fixup_cursor: usize,
+    inout needed: Vec[u8],
+) {
+    let total = stable_vec.StableVec.len(cb.fixups)
+    let map_len = Vec.len(label_to_fn)
+    let need_len = Vec.len(needed)
+    loop {
+        if fixup_cursor >= total {
+            break
+        }
+        let fx = stable_vec.StableVec.elem_slice(cb.fixups, fixup_cursor)[0usize]
+        fixup_cursor = fixup_cursor + 1usize
+        let lid = usize.from(fx.label_id)
+        if lid < map_len {
+            let fi = label_to_fn[lid]
+            if (fi != sema.INVALID_INDEX) and (usize.from(fi) < need_len) {
+                needed[usize.from(fi)] = 1u8
+            }
+        }
+    }
+}
